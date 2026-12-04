@@ -360,8 +360,8 @@ bool image_file_of(tt_module *m, dev_t *dev, ino_t *ino)
 
 /* ================================================================== sections */
 
-static WINAPI NTSTATUS tt_NtCreateSectionEx(HANDLE *out, DWORD access, const OA *oa, const LARGE_INTEGER *max, ULONG prot, ULONG attrs,
-                                            HANDLE file, const EXT_PARAM *params, ULONG count)
+static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LARGE_INTEGER *max, ULONG prot, ULONG attrs,
+                               HANDLE file, const EXT_PARAM *params, ULONG count)
 {
     if (!out) return ST_ACCESS_VIOLATION;
     ADDR_REQ req;
@@ -422,11 +422,20 @@ static WINAPI NTSTATUS tt_NtCreateSectionEx(HANDLE *out, DWORD access, const OA 
     *out = h;
     return existed ? ST_OBJECT_NAME_EXISTS : ST_SUCCESS;
 }
+static WINAPI NTSTATUS tt_NtCreateSectionEx(HANDLE *out, DWORD access, const OA *oa, const LARGE_INTEGER *max, ULONG prot, ULONG attrs,
+                                            HANDLE file, const EXT_PARAM *params, ULONG count)
+{
+    NTSTATUS st = create_section(out, access, oa, max, prot, attrs, file, params, count);
+    if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtCreateSectionEx", oa, access, out, st, true, __builtin_return_address(0));
+    return st;
+}
 static WINAPI NTSTATUS tt_NtCreateSection(HANDLE *out, DWORD access, const OA *oa, const LARGE_INTEGER *max, ULONG prot, ULONG attrs, HANDLE file)
 {
-    return tt_NtCreateSectionEx(out, access, oa, max, prot, attrs, file, NULL, 0);
+    NTSTATUS st = create_section(out, access, oa, max, prot, attrs, file, NULL, 0);
+    if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtCreateSection", oa, access, out, st, true, __builtin_return_address(0));
+    return st;
 }
-static WINAPI NTSTATUS tt_NtOpenSection(HANDLE *out, DWORD access, const OA *oa)
+static NTSTATUS open_section(HANDLE *out, DWORD access, const OA *oa)
 {
     if (!out) return ST_ACCESS_VIOLATION;
     std::u16string n;
@@ -438,6 +447,12 @@ static WINAPI NTSTATUS tt_NtOpenSection(HANDLE *out, DWORD access, const OA *oa)
     if (!h) return from_error(tt_get_last_error());
     *out = h;
     return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_NtOpenSection(HANDLE *out, DWORD access, const OA *oa)
+{
+    NTSTATUS st = open_section(out, access, oa);
+    if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtOpenSection", oa, access, out, st, false, __builtin_return_address(0));
+    return st;
 }
 static WINAPI NTSTATUS tt_NtMapViewOfSection(HANDLE sec, HANDLE process, void **base, ULONG_PTR zero_bits, SIZE_T commit,
                                              const LARGE_INTEGER *offset, SIZE_T *size, int inherit, ULONG alloc_type, ULONG prot)
@@ -666,24 +681,34 @@ static WINAPI void *tt_MapViewOfFileNuma2(HANDLE h, HANDLE process, ULONG64 offs
     if (!numa_ok(node)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     return tt_MapViewOfFile3(h, process, base, offset, size, type, prot, NULL, 0);
 }
-static WINAPI HANDLE tt_CreateFileMappingNumaW(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, const WCHAR *name, DWORD node)
+static HANDLE create_mapping(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, const WCHAR *name, DWORD node)
 {
     if (!numa_ok(node)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     API(cfm, "kernel32", CreateFileMappingW, HANDLE (WINAPI *CreateFileMappingW_t)(HANDLE, void *, DWORD, DWORD, DWORD, const WCHAR *));
     return cfm(file, sa, prot, hi, lo, name);
 }
+#define TRACE_MAP(fn, name, access, h) do { \
+    if (__builtin_expect(tt_debug, 0)) tt_trace_obj(fn, name, (size_t)-1, access, h, tt_get_last_error(), false, true, __builtin_return_address(0)); \
+} while (0)
+static WINAPI HANDLE tt_CreateFileMappingNumaW(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, const WCHAR *name, DWORD node)
+{ HANDLE h = create_mapping(file, sa, prot, hi, lo, name, node); TRACE_MAP("CreateFileMappingNumaW", name, 0, h); return h; }
 static WINAPI HANDLE tt_CreateFileMappingFromApp(HANDLE file, void *sa, ULONG prot, ULONG64 size, const WCHAR *name)
 {
-    if (prot & 0xF0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    return tt_CreateFileMappingNumaW(file, sa, prot, (DWORD)(size >> 32), (DWORD)size, name, 0);
+    HANDLE h = NULL;
+    if (prot & 0xF0) tt_set_last_error(ERROR_INVALID_PARAMETER);
+    else h = create_mapping(file, sa, prot, (DWORD)(size >> 32), (DWORD)size, name, 0);
+    TRACE_MAP("CreateFileMappingFromApp", name, 0, h);
+    return h;
 }
 static WINAPI HANDLE tt_CreateFileMapping2(HANDLE file, void *sa, ULONG access, ULONG prot, ULONG attrs, ULONG64 size, const WCHAR *name, EXT_PARAM *params, ULONG count)
 {
     ADDR_REQ req;
     NTSTATUS st = ext_params(params, count, &req);
-    if (st || req.Alignment || req.LowestStartingAddress) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    HANDLE h = tt_CreateFileMappingNumaW(file, sa, prot | attrs, (DWORD)(size >> 32), (DWORD)size, name, 0);
+    HANDLE h = NULL;
+    if (st || req.Alignment || req.LowestStartingAddress) tt_set_last_error(ERROR_INVALID_PARAMETER);
+    else h = create_mapping(file, sa, prot | attrs, (DWORD)(size >> 32), (DWORD)size, name, 0);
     if (h) tt_handle_set_access(h, tt_section_access(access));
+    TRACE_MAP("CreateFileMapping2", name, access, h);
     return h;
 }
 static WINAPI void *tt_VirtualAlloc2(HANDLE process, void *base, SIZE_T size, ULONG type, ULONG prot, EXT_PARAM *params, ULONG count)

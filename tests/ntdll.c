@@ -540,7 +540,7 @@ static void test_sections(void)
     {   /* a named section of a file: a second NtCreateSection of the name without OBJ_OPENIF collides (file or
          * pagefile), with OBJ_OPENIF it opens the first (review 244 L4d) */
         USTR fn; OA foa = { sizeof foa, NULL, &fn, 0 }; HANDLE fs = NULL, fs2 = (HANDLE)0xdead; LARGE_INTEGER one = { .QuadPart = 0x1000 };
-        us(&fn, L"\\BaseNamedObjects\\tt_nt_file_section");
+        us(&fn, L"\\Sessions\\1\\BaseNamedObjects\\tt_nt_file_section");
         CHECK(pNtCreateSection(&fs, SECTION_ALL_ACCESS, &foa, NULL, PAGE_READONLY, SEC_COMMIT, f) == 0 && fs);
         CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, NULL, PAGE_READONLY, SEC_COMMIT, f) == ST_NAME_COLLISION && fs2 == (HANDLE)0xdead);
         CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, &one, PAGE_READWRITE, SEC_COMMIT, NULL) == ST_NAME_COLLISION && fs2 == (HANDLE)0xdead);
@@ -556,7 +556,7 @@ static void test_sections(void)
         /* another type's name: STATUS_OBJECT_TYPE_MISMATCH (review 244 L3: STATUS_INVALID_HANDLE) */
         HANDLE ev = CreateEventW(NULL, TRUE, FALSE, L"tt_nt_section_event");
         CHECK(ev != NULL);
-        us(&fn, L"\\BaseNamedObjects\\tt_nt_section_event");
+        us(&fn, L"\\Sessions\\1\\BaseNamedObjects\\tt_nt_section_event");
         CHECK(pNtOpenSection(&fs2, SECTION_MAP_READ, &foa) == ST_TYPE_MISMATCH && fs2 == (HANDLE)0xdead);
         CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, NULL, PAGE_READONLY, SEC_COMMIT, f) == ST_TYPE_MISMATCH && fs2 == (HANDLE)0xdead);
         CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, &one, PAGE_READWRITE, SEC_COMMIT, NULL) == ST_TYPE_MISMATCH && fs2 == (HANDLE)0xdead);
@@ -564,7 +564,7 @@ static void test_sections(void)
         CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, &one, PAGE_READWRITE, SEC_COMMIT, NULL) == ST_TYPE_MISMATCH && fs2 == (HANDLE)0xdead);
         CloseHandle(ev);
         /* and a section's name for an event: the event side already maps it (ntdll_obj.cpp) */
-        us(&fn, L"\\BaseNamedObjects\\tt_nt_file_section");
+        us(&fn, L"\\Sessions\\1\\BaseNamedObjects\\tt_nt_file_section");
         foa.Attributes = 0;
         CHECK(pNtCreateSection(&fs, SECTION_ALL_ACCESS, &foa, NULL, PAGE_READONLY, SEC_COMMIT, f) == 0 && fs);
         SetLastError(0xdeadbeef);
@@ -810,7 +810,7 @@ static void test_sync_objects(void)
     USTR name; OA oa = { sizeof oa, NULL, &name, 0 }; HANDLE h = NULL, h2 = NULL; LONG prev = 77; NTSTATUS st;
     struct { int type; LONG state; } ei;
     /* ---- events ---- */
-    us(&name, L"\\BaseNamedObjects\\tt_nt_event");
+    us(&name, L"\\Sessions\\1\\BaseNamedObjects\\tt_nt_event");
     CHECK(pNtCreateEvent(&h, EVENT_ALL_ACCESS, &oa, 2, FALSE) == ST_INVALID_PARAMETER);       /* no such EVENT_TYPE */
     CHECK(pNtCreateEvent(NULL, EVENT_ALL_ACCESS, &oa, 0, FALSE) == (NTSTATUS)0xC0000005);
     SetLastError(0xdead);
@@ -864,15 +864,64 @@ static void test_sync_objects(void)
     CHECK(pNtOpenDirectoryObject(&d2, 0xF000F, &oa) == 0); CloseHandle(d2);
     us(&name, L"\\NoSuchDirectory"); CHECK(pNtOpenDirectoryObject(&d2, 0xF000F, &oa) == ST_NAME_NOT_FOUND);
     CloseHandle(h);
+    /* \BaseNamedObjects is kernel32's Global\, \Sessions\1\BaseNamedObjects its session namespace; directory handles
+     * remember which they are; NtQueryObject names the real directory; path components are case-sensitive without
+     * OBJ_CASE_INSENSITIVE; \Sessions\2 does not exist (review 265 H1, L2, M1; Wine ntdll/tests/om.c) */
+    {
+        NTSTATUS (WINAPI *pQuery)(HANDLE, int, void *, ULONG, ULONG *) = ntfn("NtQueryObject");
+        struct { USTR u; WCHAR text[128]; } ni; ULONG got;
+        HANDLE g = NULL, g2 = NULL, k = NULL, sdir = NULL;
+        us(&name, L"\\BaseNamedObjects\\tt_nt_glob");
+        CHECK(pNtCreateEvent(&g, EVENT_ALL_ACCESS, &oa, 0, FALSE) == 0 && g);
+        k = OpenEventW(EVENT_ALL_ACCESS, FALSE, L"Global\\tt_nt_glob");
+        CHECK(k != NULL); if (k) CloseHandle(k);
+        SetLastError(0xdeadbeef); CHECK(!OpenEventW(EVENT_ALL_ACCESS, FALSE, L"tt_nt_glob") && GetLastError() == ERROR_FILE_NOT_FOUND);
+        us(&name, L"\\Sessions\\1\\BaseNamedObjects\\tt_nt_glob");
+        CHECK(pNtOpenEvent(&g2, EVENT_ALL_ACCESS, &oa) == ST_NAME_NOT_FOUND);
+        us(&name, L"\\Sessions\\1\\BaseNamedObjects\\Global\\tt_nt_glob");   /* the session directory's Global link */
+        CHECK(pNtOpenEvent(&g2, EVENT_ALL_ACCESS, &oa) == 0 && g2); if (g2) CloseHandle(g2);
+        memset(&ni, 0, sizeof ni);
+        CHECK(pQuery(g, 1, &ni, sizeof ni, &got) == 0 && ni.u.Length == wcslen(L"\\BaseNamedObjects\\tt_nt_glob") * 2 &&
+              !memcmp(ni.u.Buffer, L"\\BaseNamedObjects\\tt_nt_glob", ni.u.Length));
+        us(&name, L"\\Sessions\\1\\BaseNamedObjects\\tt_nt_sess");
+        CHECK(pNtCreateEvent(&h, EVENT_ALL_ACCESS, &oa, 0, FALSE) == 0);
+        memset(&ni, 0, sizeof ni);
+        CHECK(pQuery(h, 1, &ni, sizeof ni, &got) == 0 && ni.u.Length == wcslen(L"\\Sessions\\1\\BaseNamedObjects\\tt_nt_sess") * 2 &&
+              !memcmp(ni.u.Buffer, L"\\Sessions\\1\\BaseNamedObjects\\tt_nt_sess", ni.u.Length));
+        us(&name, L"\\BaseNamedObjects\\tt_nt_sess");
+        CHECK(pNtOpenEvent(&g2, EVENT_ALL_ACCESS, &oa) == ST_NAME_NOT_FOUND);
+        k = OpenEventW(EVENT_ALL_ACCESS, FALSE, L"tt_nt_sess"); CHECK(k != NULL); if (k) CloseHandle(k);
+        /* the global directory's handle: relative names are global ones */
+        us(&name, L"\\BaseNamedObjects"); CHECK(pNtOpenDirectoryObject(&sdir, 0xF000F, &oa) == 0 && sdir);
+        OA grel = { sizeof grel, sdir, &name, 0 };
+        us(&name, L"tt_nt_glob"); CHECK(pNtOpenEvent(&g2, EVENT_ALL_ACCESS, &grel) == 0 && g2); if (g2) CloseHandle(g2);
+        us(&name, L"tt_nt_sess"); CHECK(pNtOpenEvent(&g2, EVENT_ALL_ACCESS, &grel) == ST_NAME_NOT_FOUND);
+        us(&name, L"Local\\tt_nt_glob"); CHECK(pNtOpenEvent(&g2, EVENT_ALL_ACCESS, &grel) == 0 && g2); if (g2) CloseHandle(g2);
+        if (sdir) CloseHandle(sdir);
+        OA srel = { sizeof srel, dir, &name, 0 };   /* the session's (BaseGetNamedObjectDirectory) */
+        us(&name, L"tt_nt_glob"); CHECK(pNtOpenEvent(&g2, EVENT_ALL_ACCESS, &srel) == ST_NAME_NOT_FOUND);
+        us(&name, L"tt_nt_sess"); CHECK(pNtOpenEvent(&g2, EVENT_ALL_ACCESS, &srel) == 0 && g2); if (g2) CloseHandle(g2);
+        /* case */
+        us(&name, L"\\BASENamedObjects\\tt_nt_glob"); CHECK(pNtOpenEvent(&g2, EVENT_ALL_ACCESS, &oa) == ST_PATH_NOT_FOUND);
+        oa.Attributes = 0x40;   /* OBJ_CASE_INSENSITIVE: the path in any case (Titania: the object's name still exact) */
+        CHECK(pNtOpenEvent(&g2, EVENT_ALL_ACCESS, &oa) == 0 && g2); if (g2) CloseHandle(g2);
+        oa.Attributes = 0;
+        us(&name, L"\\Sessions\\1\\BaseNamedObjects\\global\\tt_nt_glob"); CHECK(pNtOpenEvent(&g2, EVENT_ALL_ACCESS, &oa) == ST_PATH_NOT_FOUND);
+        /* a session that does not exist */
+        us(&name, L"\\Sessions\\2\\BaseNamedObjects\\tt_nt_glob"); CHECK(pNtOpenEvent(&g2, EVENT_ALL_ACCESS, &oa) == ST_PATH_NOT_FOUND);
+        CHECK(pNtCreateEvent(&g2, EVENT_ALL_ACCESS, &oa, 0, FALSE) == ST_PATH_NOT_FOUND);
+        us(&name, L"\\Sessions\\2\\BaseNamedObjects"); CHECK(pNtOpenDirectoryObject(&sdir, 0xF000F, &oa) == ST_PATH_NOT_FOUND);
+        CloseHandle(h); CloseHandle(g);
+    }
 
     /* ---- a NUL inside an object name is a character like any other (Wine ntdll/tests/om.c test_null_in_object_name).
      * Bug: names ended at the first NUL: "name" and "name\0" were one object, "na\0me" was "na". ---- */
     {
-        static const WCHAR base[] = L"\\BaseNamedObjects\\tt_nul_name";
-        WCHAR mid[64]; memcpy(mid, base, sizeof base); mid[22] = 0;            /* ...\tt_n\0l_name */
+        static const WCHAR base[] = L"\\Sessions\\1\\BaseNamedObjects\\tt_nul_name";
+        WCHAR mid[64]; memcpy(mid, base, sizeof base); mid[33] = 0;            /* ...\tt_n\0l_name */
         /* a real U+FFFF is a character too. Bug: NUL travelled as a bare U+FFFF inside Titania, so "name\xFFFF" and
          * "name\0" were one object and NtQueryObject returned a NUL for the U+FFFF. */
-        static WCHAR ffff[] = L"\\BaseNamedObjects\\tt_nul_name\xFFFF";
+        static WCHAR ffff[] = L"\\Sessions\\1\\BaseNamedObjects\\tt_nul_name\xFFFF";
         USTR plain, term, inner, real;
         us(&real, ffff);
         us(&plain, base);
@@ -958,7 +1007,7 @@ static void test_sync_objects(void)
     /* ---- timers ---- */
     struct { LARGE_INTEGER left; BOOLEAN state; } ti;
     BOOLEAN bprev = 9;
-    us(&name, L"\\BaseNamedObjects\\tt_nt_timer");
+    us(&name, L"\\Sessions\\1\\BaseNamedObjects\\tt_nt_timer");
     CHECK(pNtCreateTimer(&h, TIMER_ALL_ACCESS, &oa, 2) == ST_INVALID_PARAMETER);
     CHECK(pNtCreateTimer(&h, TIMER_ALL_ACCESS, &oa, 0 /* NotificationTimer */) == 0);
     CHECK(pNtQueryTimer(h, 0, &ti, sizeof ti, &ret) == 0 && ti.left.QuadPart == 0 && !ti.state && ret == 16);

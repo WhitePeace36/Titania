@@ -42,6 +42,7 @@
 extern void tt_obj_wake(tt_object *o);   /* sync.cpp: run the wake logic for this process's waiters */
 uint64_t tt_pidns_id(void);              /* hbroker.cpp */
 
+
 namespace {
 /* the page layout's version: "TSBJ" held a pthread mutex (another layout per architecture), "TSB2" a futex word.
  * A runtime that finds another version opens nothing (ERROR_INVALID_HANDLE, an inherited handle is dropped),
@@ -238,7 +239,7 @@ std::string ns_dir(void)
     char t[PATH_MAX];
     return tt_tmp_private_dir(b, t, sizeof t) ? t : "/nonexistent/" + std::string(b);
 }
-/* "Global\x", "Local\x", "Session\1\x" share one namespace here (one session) */
+/* the leaf of a name: what follows "Global\", "Local\" or "Session\<n>\" (its own subdirectories are checked on it) */
 const char *strip_namespace(const char *n)
 {
     if (!strncmp(n, "Global\\", 7)) return n + 7;
@@ -250,7 +251,7 @@ const char *strip_namespace(const char *n)
 std::string ns_path(const char *kind, const char *name)
 {
     std::string n = kind;
-    for (const char *p = strip_namespace(name); *p; p++) {
+    for (const char *p = name; *p; p++) {   /* name: canonical (tt_pns_translate) */
         if (*p == '/' || *p == '%' || *p == '\\') { char e[4]; snprintf(e, sizeof e, "%%%02X", (unsigned char)*p); n += e; }
         else n += *p;
     }
@@ -930,26 +931,54 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create)
 }
 }
 
+/* A kernel32 object name in the one form every layer keys it by (this process's index, the shared files, jobs,
+ * NtQueryObject): "x" for the session-1 namespace (\Sessions\1\BaseNamedObjects), "Global\x" for the global one
+ * (\BaseNamedObjects). Windows (kernelbase BaseFormatObjectAttributes; Wine kernel32/tests/sync.c, ntdll/tests/om.c):
+ * a program in session 1 has "x", "Local\x" and "Session\1\x" in its session's directory, "Global\x" and "Session\0\x"
+ * in the global one; a service (session 0) has "x", "Local\x" and "Global\x" in the global directory, so a client's
+ * "Global\x" meets a service's "x". "Session\<n>\" of a session that does not exist (here: all but 0 and 1) is
+ * ERROR_PATH_NOT_FOUND. Names and prefixes are case-sensitive (kernel32 sets no OBJ_CASE_INSENSITIVE).
+ * (Services still report session 1 from ProcessIdToSessionId/TokenSessionId/the PEB; only the namespace is session 0's.)
+ * Bug (topic 265): every prefix was one namespace, so OpenMutex("Global\x") opened the program's own "x". */
+static char *ns_canon(const char *name, DWORD *err)
+{
+    bool global;
+    const char *leaf;
+    if (!strncmp(name, "Global\\", 7)) { global = true; leaf = name + 7; }
+    else if (!strncmp(name, "Local\\", 6)) { global = tt_service_name != nullptr; leaf = name + 6; }
+    else if (!strncmp(name, "Session\\", 8)) {
+        const char *d = name + 8, *e = d;
+        while (*e >= '0' && *e <= '9') e++;
+        if (e == d || *e != '\\' || e - d != 1 || (*d != '0' && *d != '1')) { *err = ERROR_PATH_NOT_FOUND; return NULL; }
+        global = *d == '0'; leaf = e + 1;
+    } else { global = tt_service_name != nullptr; leaf = name; }
+    std::string c = global ? std::string("Global\\") + leaf : std::string(leaf);
+    return c == name ? NULL : strdup(c.c_str());
+}
+/* name in the canonical form above, or in a private namespace this process opened ("alias\x" -> "\1<key>\x"):
+ * NULL when name already is (the common case: no allocation), else malloc'd; *err set when Windows fails it */
 char *tt_pns_translate(const char *name, DWORD *err)
 {
     *err = 0;
-    if (!name || name[0] == '\1') return NULL;   /* already a namespace's (ntdll: RootDirectory a namespace) */
+    if (!name || !*name || name[0] == '\1') return NULL;   /* unnamed, or already a namespace's (ntdll: RootDirectory a namespace) */
     const char *bs = strchr(name, '\\');
-    if (!bs) return NULL;
+    if (!bs) return tt_service_name ? ns_canon(name, err) : NULL;
+    char *out = NULL;
+    if (__atomic_load_n(&pns_count, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&pns_lock);
+        for (pns *n = pns_list; n; n = n->next)
+            if (n->alias.size() == (size_t)(bs - name) && !memcmp(n->alias.data(), name, n->alias.size())) {
+                std::string t = "\1" + n->key + bs;
+                out = strdup(t.c_str());
+                break;
+            }
+        pthread_mutex_unlock(&pns_lock);
+        if (out) return out;
+    }
     /* no subdirectories but Global\, Local\ and Session\<n>\: another "a\b" (an unknown or closed alias) fails
      * as Windows' (STATUS_OBJECT_PATH_NOT_FOUND) instead of naming a global object */
-    if (!__atomic_load_n(&pns_count, __ATOMIC_ACQUIRE)) { if (strchr(strip_namespace(name), '\\')) *err = ERROR_PATH_NOT_FOUND; return NULL; }
-    char *out = NULL;
-    pthread_mutex_lock(&pns_lock);
-    for (pns *n = pns_list; n; n = n->next)
-        if (n->alias.size() == (size_t)(bs - name) && !memcmp(n->alias.data(), name, n->alias.size())) {
-            std::string t = "\1" + n->key + bs;
-            out = strdup(t.c_str());
-            break;
-        }
-    pthread_mutex_unlock(&pns_lock);
-    if (!out && strchr(strip_namespace(name), '\\')) *err = ERROR_PATH_NOT_FOUND;
-    return out;
+    if (strchr(strip_namespace(name), '\\')) { *err = ERROR_PATH_NOT_FOUND; return NULL; }
+    return ns_canon(name, err);
 }
 /* a namespace handle's object: the prefix its objects' shared names have ("\1<key>"), else NULL (malloc'd) */
 char *tt_pns_prefix(tt_object *o)

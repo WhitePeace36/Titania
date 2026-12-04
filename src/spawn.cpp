@@ -1335,7 +1335,7 @@ constexpr NTSTATUS J_SUCCESS = 0, J_MORE_ENTRIES = 0x105, J_PROCESS_NOT_IN_JOB =
     J_OBJECT_NAME_EXISTS = 0x40000000, J_INFO_LENGTH_MISMATCH = (NTSTATUS)0xC0000004, J_ACCESS_VIOLATION = (NTSTATUS)0xC0000005,
     J_INVALID_HANDLE = (NTSTATUS)0xC0000008, J_INVALID_PARAMETER = (NTSTATUS)0xC000000D, J_NO_MEMORY = (NTSTATUS)0xC0000017,
     J_OBJECT_TYPE_MISMATCH = (NTSTATUS)0xC0000024, J_OBJECT_NAME_NOT_FOUND = (NTSTATUS)0xC0000034,
-    J_OBJECT_NAME_COLLISION = (NTSTATUS)0xC0000035;
+    J_OBJECT_NAME_COLLISION = (NTSTATUS)0xC0000035, J_OBJECT_PATH_NOT_FOUND = (NTSTATUS)0xC000003A;
 constexpr ULONG J_OBJ_INHERIT = 0x2, J_OBJ_OPENIF = 0x80;
 struct JOA { ULONG Length; HANDLE RootDirectory; void *ObjectName; ULONG Attributes; void *SecurityDescriptor, *SecurityQualityOfService; };
 /* JOBOBJECT_BASIC_LIMIT_INFORMATION / _EXTENDED_: 64 / 144 bytes on x64, 48 / 112 on x86 (LimitFlags at 16 on both) */
@@ -1363,12 +1363,16 @@ HANDLE job_handle(tt_object *o, bool inherit)
 NTSTATUS job_create(HANDLE *out, const char *name, bool inherit, bool openif)
 {
     if (name && !*name) name = NULL;
+    DWORD err = 0;
+    char *cn = name ? tt_pns_translate(name, &err) : NULL;   /* the key every named object has ("Local\\x" is "x") */
+    if (err) return J_OBJECT_PATH_NOT_FOUND;
+    if (cn) name = cn;
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     job *j = new job();
     o->u.custom.kind = 'J'; o->u.custom.data = j; o->u.custom.destroy = job_destroy;
     { tt::ScopedLock l(job_lock); j->id = ++job_serial; all_jobs.push_back(j); }
     if (name) {
-        o->name = strdup(name);
+        o->name = cn ? cn : strdup(name);
         if (tt_object *ex = tt_named_insert(o)) {   /* atomic: two creators get one job */
             tt_object_release(o);
             if (!is_job(ex)) { tt_object_release(ex); return J_OBJECT_TYPE_MISMATCH; }
@@ -1386,7 +1390,11 @@ NTSTATUS job_create(HANDLE *out, const char *name, bool inherit, bool openif)
 }
 NTSTATUS job_open(HANDLE *out, const char *name, bool inherit)
 {
-    tt_object *o = name && *name ? tt_named_lookup(name) : NULL;
+    DWORD err = 0;
+    char *cn = name && *name ? tt_pns_translate(name, &err) : NULL;
+    if (err) return J_OBJECT_PATH_NOT_FOUND;
+    tt_object *o = name && *name ? tt_named_lookup(cn ? cn : name) : NULL;
+    free(cn);
     if (!o) return J_OBJECT_NAME_NOT_FOUND;
     if (!is_job(o)) { tt_object_release(o); return J_OBJECT_TYPE_MISMATCH; }
     HANDLE h = job_handle(o, inherit);
@@ -1537,6 +1545,7 @@ DWORD job_error(NTSTATUS st)
     case J_ACCESS_VIOLATION: return 998;   /* ERROR_NOACCESS */
     case J_MORE_ENTRIES: return ERROR_MORE_DATA;
     case J_OBJECT_NAME_NOT_FOUND: return ERROR_FILE_NOT_FOUND;
+    case J_OBJECT_PATH_NOT_FOUND: return ERROR_PATH_NOT_FOUND;
     case J_NO_MEMORY: return ERROR_NOT_ENOUGH_MEMORY;
     case (NTSTATUS)0xC0000002: return ERROR_INVALID_FUNCTION;
     default: return ERROR_INVALID_PARAMETER;
@@ -1547,7 +1556,7 @@ BOOL job_bool(NTSTATUS st) { if (st) { tt_set_last_error(job_error(st)); return 
 
 /* ------------------------------------------------------------------ kernel32 */
 
-static WINAPI HANDLE tt_CreateJobObjectW(void *sa, const WCHAR *name)
+static HANDLE create_job(void *sa, const WCHAR *name)
 {
     tt::U8 n(name);
     HANDLE h = NULL;
@@ -1557,10 +1566,8 @@ static WINAPI HANDLE tt_CreateJobObjectW(void *sa, const WCHAR *name)
     tt_set_last_error(0);
     return h;
 }
-static WINAPI HANDLE tt_CreateJobObjectA(void *sa, const char *name) { tt::A16 n(name); return tt_CreateJobObjectW(sa, n); }
-static WINAPI HANDLE tt_OpenJobObjectW(DWORD access, BOOL inherit, const WCHAR *name)
+static HANDLE open_job(BOOL inherit, const WCHAR *name)
 {
-    (void)access;
     if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     tt::U8 n(name);
     HANDLE h = NULL;
@@ -1568,12 +1575,17 @@ static WINAPI HANDLE tt_OpenJobObjectW(DWORD access, BOOL inherit, const WCHAR *
     if (st) { tt_set_last_error(job_error(st)); return NULL; }
     return h;
 }
-static WINAPI HANDLE tt_OpenJobObjectA(DWORD access, BOOL inherit, const char *name)
-{
-    if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    tt::A16 n(name);
-    return tt_OpenJobObjectW(access, inherit, n);
-}
+#define TRACE_JOB(fn, name, access, h, create) do { \
+    if (__builtin_expect(tt_debug, 0)) tt_trace_obj(fn, name, (size_t)-1, access, h, tt_get_last_error(), false, create, __builtin_return_address(0)); \
+} while (0)
+static TT_TRACE_NI WINAPI HANDLE tt_CreateJobObjectW(void *sa, const WCHAR *name)
+{ HANDLE h = create_job(sa, name); TRACE_JOB("CreateJobObjectW", name, 0, h, true); return h; }
+static TT_TRACE_NI WINAPI HANDLE tt_CreateJobObjectA(void *sa, const char *name)
+{ tt::A16 n(name); HANDLE h = create_job(sa, n); TRACE_JOB("CreateJobObjectA", n, 0, h, true); return h; }
+static TT_TRACE_NI WINAPI HANDLE tt_OpenJobObjectW(DWORD access, BOOL inherit, const WCHAR *name)
+{ HANDLE h = open_job(inherit, name); TRACE_JOB("OpenJobObjectW", name, access, h, false); return h; }
+static TT_TRACE_NI WINAPI HANDLE tt_OpenJobObjectA(DWORD access, BOOL inherit, const char *name)
+{ tt::A16 n(name); HANDLE h = open_job(inherit, n); TRACE_JOB("OpenJobObjectA", n, access, h, false); return h; }
 static WINAPI BOOL tt_AssignProcessToJobObject(HANDLE jh, HANDLE ph) { return job_bool(job_assign(jh, ph)); }
 static WINAPI BOOL tt_IsProcessInJob(HANDLE ph, HANDLE jh, BOOL *result)
 {
@@ -1596,7 +1608,7 @@ static WINAPI BOOL tt_TerminateJobObject(HANDLE jh, UINT code) { return job_bool
 /* ------------------------------------------------------------------ ntdll */
 
 extern NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need_name);   /* ntdll_obj.cpp */
-static WINAPI NTSTATUS tt_NtCreateJobObject(HANDLE *out, DWORD access, const JOA *oa)
+static NTSTATUS create_job_nt(HANDLE *out, DWORD access, const JOA *oa)
 {
     (void)access;
     if (!out) return J_ACCESS_VIOLATION;
@@ -1605,7 +1617,7 @@ static WINAPI NTSTATUS tt_NtCreateJobObject(HANDLE *out, DWORD access, const JOA
     tt::U8 name(n.empty() ? NULL : (const WCHAR *)n.c_str());
     return job_create(out, name, oa && (oa->Attributes & J_OBJ_INHERIT), oa && (oa->Attributes & J_OBJ_OPENIF));
 }
-static WINAPI NTSTATUS tt_NtOpenJobObject(HANDLE *out, DWORD access, const JOA *oa)
+static NTSTATUS open_job_nt(HANDLE *out, DWORD access, const JOA *oa)
 {
     (void)access;
     if (!out) return J_ACCESS_VIOLATION;
@@ -1614,6 +1626,18 @@ static WINAPI NTSTATUS tt_NtOpenJobObject(HANDLE *out, DWORD access, const JOA *
     if (NTSTATUS st = tt_nt_object_name(oa, n, true)) return st;
     tt::U8 name((const WCHAR *)n.c_str());
     return job_open(out, name, oa->Attributes & J_OBJ_INHERIT);
+}
+static WINAPI NTSTATUS tt_NtCreateJobObject(HANDLE *out, DWORD access, const JOA *oa)
+{
+    NTSTATUS st = create_job_nt(out, access, oa);
+    if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtCreateJobObject", oa, access, out, st, true, __builtin_return_address(0));
+    return st;
+}
+static WINAPI NTSTATUS tt_NtOpenJobObject(HANDLE *out, DWORD access, const JOA *oa)
+{
+    NTSTATUS st = open_job_nt(out, access, oa);
+    if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtOpenJobObject", oa, access, out, st, false, __builtin_return_address(0));
+    return st;
 }
 static WINAPI NTSTATUS tt_NtAssignProcessToJobObject(HANDLE jh, HANDLE ph) { return job_assign(jh, ph); }
 static WINAPI NTSTATUS tt_NtIsProcessInJob(HANDLE ph, HANDLE jh) { return job_contains(ph, jh); }

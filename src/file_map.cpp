@@ -315,7 +315,12 @@ WINAPI HANDLE tt_file::u8_OpenFileMapping(DWORD access, BOOL inherit, LPCSTR nam
     tt_handle_set_access(h, tt_section_access(access));
     return h;
 }
-static WINAPI HANDLE tt_CreateFileMappingW(HANDLE f, void *sa, DWORD p, DWORD hi, DWORD lo, LPCWSTR n) { char *a = tt_w2u(n, -1); HANDLE h = u8_CreateFileMapping(f, sa, p, hi, lo, a); free(a); return h; }
+static TT_TRACE_NI WINAPI HANDLE tt_CreateFileMappingW(HANDLE f, void *sa, DWORD p, DWORD hi, DWORD lo, LPCWSTR n)
+{
+    char *a = tt_w2u(n, -1); HANDLE h = u8_CreateFileMapping(f, sa, p, hi, lo, a); free(a);
+    if (__builtin_expect(tt_debug, 0)) tt_trace_obj("CreateFileMappingW", n, (size_t)-1, 0, h, tt_get_last_error(), false, true, __builtin_return_address(0));
+    return h;
+}
 static WINAPI void *tt_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE_T n, void *addr)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_MAPPING);
@@ -424,7 +429,12 @@ static WINAPI BOOL tt_FlushViewOfFile(const void *p, SIZE_T n)
     if (st) { tt_set_last_error(nt_error(st)); return FALSE; }
     return TRUE;
 }
-static WINAPI HANDLE tt_OpenFileMappingW(DWORD a, BOOL i, LPCWSTR n) { char *u = n ? tt_w2u(n, -1) : NULL; HANDLE h = u8_OpenFileMapping(a, i, u); free(u); return h; }
+static TT_TRACE_NI WINAPI HANDLE tt_OpenFileMappingW(DWORD a, BOOL i, LPCWSTR n)
+{
+    char *u = n ? tt_w2u(n, -1) : NULL; HANDLE h = u8_OpenFileMapping(a, i, u); free(u);
+    if (__builtin_expect(tt_debug, 0)) tt_trace_obj("OpenFileMappingW", n, (size_t)-1, a, h, tt_get_last_error(), false, false, __builtin_return_address(0));
+    return h;
+}
 
 TT_EXPORTS("kernel32", file_map, TT_X(CreateFileMappingW), TT_X(MapViewOfFile), TT_X(MapViewOfFileEx), TT_X(UnmapViewOfFile), TT_X(UnmapViewOfFileEx),
     TT_X(FlushViewOfFile), TT_X(OpenFileMappingW))

@@ -1350,9 +1350,14 @@ static WINAPI NTSTATUS_ tt_NtQueryObject(HANDLE h, int cls, void *buf, ULONG len
         if (cls == 2) s = wide(object_type_name(o->type));
         else if (o->type == TT_OBJ_FILE && o->u.file.path) { std::u16string w = win_name(o->u.file.path); s = w.size() > 2 ? tt_fp::nt_path(w) : w; }
         else if (o->name) {   /* U+FFFF U+0001 is a NUL in the name, U+FFFF U+FFFF a U+FFFF (ntdll_obj.cpp object_name) */
+            /* the canonical name (shobj.cpp tt_pns_translate): "Global\x" in \BaseNamedObjects, "x" in the session's
+             * directory (Wine ntdll/tests/om.c); a private namespace's "\1<key>\x" as before */
             std::u16string w = wide(o->name);
-            s = u"\\BaseNamedObjects\\";
-            for (size_t i = 0; i < w.size(); i++)
+            size_t at = 0;
+            if (!w.compare(0, 7, u"Global\\")) { s = u"\\BaseNamedObjects\\"; at = 7; }
+            else if (!w.empty() && w[0] == 1) s = u"\\BaseNamedObjects\\";
+            else s = u"\\Sessions\\1\\BaseNamedObjects\\";
+            for (size_t i = at; i < w.size(); i++)
                 if (w[i] == 0xFFFF && i + 1 < w.size() && (w[i + 1] == 1 || w[i + 1] == 0xFFFF)) s += w[++i] == 1 ? u'\0' : u'\xFFFF';
                 else s += w[i];
         }

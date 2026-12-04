@@ -728,11 +728,21 @@ void tt_shobj_destroy(tt_object *o);
 void tt_shobj_unname(tt_object *o);     /* the last handle closed: the name hold goes (the page stays) */
 /* named events/mutexes/semaphores: init holds the initial state; *existed tells ERROR_ALREADY_EXISTS */
 tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, bool create, bool *existed, DWORD *err);
-/* "alias\\name" in a private namespace this process opened (CreatePrivateNamespace): the shared name it stands
- * for (malloc'd), NULL for any other name; *err ERROR_PATH_NOT_FOUND for another name with a subdirectory
- * (an unknown alias). tt_pns_prefix: a namespace handle's object -> the prefix of its objects' names (shobj.cpp) */
+/* a kernel32 object name in its canonical form, the key of every layer ("x": the session's namespace, "Global\\x":
+ * the global one), or "alias\\name" in a private namespace this process opened (CreatePrivateNamespace) as the shared
+ * name it stands for: malloc'd, NULL when name already is canonical; *err ERROR_PATH_NOT_FOUND for a subdirectory (an
+ * unknown alias) or a session that does not exist. tt_pns_prefix: a namespace handle's object -> the prefix of its
+ * objects' names (shobj.cpp) */
 char *tt_pns_translate(const char *name, DWORD *err);
 char *tt_pns_prefix(tt_object *o);
+/* TITANIA_DEBUG=1 traces of named-object calls (sync.cpp); callers test tt_debug first. n: the name's WCHARs,
+ * (size_t)-1 for NUL-terminated; oa: an OBJECT_ATTRIBUTES. TT_TRACE_NI on a traced export that others call: an
+ * inlined copy would log Titania's call under the program's caller. */
+void tt_trace_obj(const char *fn, const WCHAR *name, size_t n, DWORD access, HANDLE h, DWORD code, bool nt, bool create,
+                  const void *caller);
+void tt_trace_objA(const char *fn, const char *name, DWORD access, HANDLE h, bool create, const void *caller);
+void tt_trace_obj_nt(const char *fn, const void *oa, DWORD access, const HANDLE *out, NTSTATUS st, bool create, const void *caller);
+#define TT_TRACE_NI __attribute__((noinline))
 /* named sections (shobj.cpp "named sections"), pagefile- and file-backed. file_fd >= 0 (with create): a section of
  * that file (the caller's descriptor; the result's fd is the reachable copy of it, never the caller's); size/prot: the
  * new section's. Any section already of that name is opened instead (out->existed), with its creator's size and

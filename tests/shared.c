@@ -526,9 +526,9 @@ static int child(int argc, char **argv)
         memcpy((char *)p + 64, "world", 6);
         for (int i = 0; i < 1000 && p[128] != '!'; i++) Sleep(10);   /* the parent's answer */
         if (p[128] != '!') return 162;
-        SetLastError(0xdeadbeef);   /* Global\ and Local\ are one namespace; a second creator gets the section: the
+        SetLastError(0xdeadbeef);   /* Session\1\ and Local\ are one namespace (session 1); a second creator gets the section: the
                                      * file's, the creator's protection (PAGE_READWRITE: FILE_MAP_WRITE maps) */
-        HANDLE g = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READONLY, 0, 0x1000, L"Global\\TitaniaFileSection");
+        HANDLE g = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READONLY, 0, 0x1000, L"Session\\1\\TitaniaFileSection");
         if (!g || GetLastError() != ERROR_ALREADY_EXISTS) return 163;
         char *w = (char *)MapViewOfFile(g, FILE_MAP_WRITE, 0, 0, 0x1000);
         if (!w || strcmp(w + 64, "world")) return 164;
@@ -606,7 +606,7 @@ static int child(int argc, char **argv)
         return 0;
     }
     if (!strcmp(mode, "fsecthird")) {   /* a third process after the creator died: the file through B */
-        HANDLE s = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, L"Global\\TitaniaFsecDead");
+        HANDLE s = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, L"Session\\1\\TitaniaFsecDead");
         if (!s) return 220 + (GetLastError() == ERROR_FILE_NOT_FOUND);
         char *p = (char *)MapViewOfFile(s, FILE_MAP_ALL_ACCESS, 0, 0, 0);
         if (!p || strcmp(p, "alive") || strcmp(p + 100, "B")) return 222;
@@ -1021,7 +1021,7 @@ static void test_file_sections(void)
     p[0x2FFF] = 'e';
     CHECK(q && q[0x2FFF] == 'e');   /* the last byte of the section, written through the other view */
     SetLastError(0xdeadbeef);
-    HANDLE s2 = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x1000, L"Global\\TitaniaFileSection");
+    HANDLE s2 = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x1000, L"Session\\1\\TitaniaFileSection");
     CHECK(s2 && GetLastError() == ERROR_ALREADY_EXISTS);
     char *p2 = s2 ? (char *)MapViewOfFile(s2, FILE_MAP_WRITE, 0, 0, 0x3000) : NULL;   /* its size is the section's */
     CHECK(p2 && !strcmp(p2, "hello"));

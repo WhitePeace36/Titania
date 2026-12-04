@@ -1367,6 +1367,20 @@ else skip "xaudio2 xWMA" "no ffmpeg(1), or no FFmpeg for this runtime (titania -
 fi
 #@ xwma
 run "sync (events, mutexes, semaphores, waits, SignalObjectAndWait, APCs; per-object lock stress)" "SYNC OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sync.exe 3
+# topic 265: TITANIA_DEBUG=1 logs the named objects a program opens (and creates that exist or fail): name escaped, access,
+# handle, error/status, caller; Titania's own calls (ntdll's through kernel32) and new objects are left out
+run "sync: TITANIA_DEBUG traces named object opens with the caller (topic 265)" "OBJTRACE DIAG OK" sh -c "env TITANIA_DEBUG=1 ../titania sync.exe objtrace 2>&1 | tr -d '\r' > objtrace.out; ok=1
+  grep -q 'OBJTRACE x64\|OBJTRACE i386' objtrace.out || ok=0
+  grep -q 'CreateMutexW(\"TtTraceMx\", access 0) = 0x[0-9a-f]*, error 0xb7 from sync.exe+0x' objtrace.out || ok=0
+  grep -qF 'OpenMutexW(\"Global\\TtTrace\\x22Q\\x01'\$(printf '\303\251')'\", access 0x100000) = (nil), error 0x2 from sync.exe+0x' objtrace.out || ok=0
+  grep -q 'OpenEventA(\"TtTraceMx\", access 0x2) = (nil), error 0x6 from sync.exe+0x' objtrace.out || ok=0
+  grep -q 'OpenMutexA(NULL, access 0x100000) = (nil), error 0x57 from sync.exe+0x' objtrace.out || ok=0
+  grep -qF 'NtOpenMutant(\"\\Sessions\\1\\BaseNamedObjects\\TtTraceMx\", access 0x100000) = 0x' objtrace.out || ok=0
+  grep -qF 'NtOpenMutant(\"\\BaseNamedObjects\\TtTraceMx\", access 0x100000) = (nil), status 0xc0000034 from sync.exe+0x' objtrace.out || ok=0
+  grep -qF 'NtOpenMutant(NULL, access 0x100000) = (nil), status 0xc0000005 from sync.exe+0x' objtrace.out || ok=0
+  grep -qF 'NtOpenMutant[root 0xdead0](NULL, access 0x100000) = (nil), status 0xc0000005' objtrace.out || ok=0
+  grep -q 'CreateMutexA(\|OpenMutexW(\"TtTraceMx\"' objtrace.out && ok=0
+  [ \$ok = 1 ] && echo 'OBJTRACE DIAG OK' || cat objtrace.out; rm -f objtrace.out"
 run "iocp async files on io_uring (every request pends: TITANIA_IO_URING=always)" "IOCP ASYNC OK" env TITANIA_STRICT=1 TITANIA_IO_URING=always ../titania iocp.exe async
 run "iocp thread-pool I/O on io_uring (every file request pends: completions from the ring thread)" "IOCP TPIO OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_IO_URING=always ../titania iocp.exe tpio
 run "iocp async files without io_uring (TITANIA_IO_URING=0)" "IOCP ASYNC OK" env TITANIA_STRICT=1 TITANIA_IO_URING=0 ../titania iocp.exe async

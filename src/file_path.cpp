@@ -1012,8 +1012,18 @@ static WINAPI UINT tt_GetTempFileNameA(LPCSTR dir, LPCSTR pre, UINT unique, LPST
     free(u);
     return r;
 }
-static WINAPI HANDLE tt_CreateFileMappingA(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name) { return u8_CreateFileMapping(file, sa, prot, hi, lo, tt::AU(name)); }
-static WINAPI HANDLE tt_OpenFileMappingA(DWORD access, BOOL inherit, LPCSTR name) { return u8_OpenFileMapping(access, inherit, tt::AU(name)); }
+static TT_TRACE_NI WINAPI HANDLE tt_CreateFileMappingA(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name)
+{
+    HANDLE h = u8_CreateFileMapping(file, sa, prot, hi, lo, tt::AU(name));
+    if (__builtin_expect(tt_debug, 0)) tt_trace_objA("CreateFileMappingA", name, 0, h, true, __builtin_return_address(0));
+    return h;
+}
+static TT_TRACE_NI WINAPI HANDLE tt_OpenFileMappingA(DWORD access, BOOL inherit, LPCSTR name)
+{
+    HANDLE h = u8_OpenFileMapping(access, inherit, tt::AU(name));
+    if (__builtin_expect(tt_debug, 0)) tt_trace_objA("OpenFileMappingA", name, access, h, false, __builtin_return_address(0));
+    return h;
+}
 #undef FCP
 
 TT_EXPORTS("kernel32", file_path, TT_X(DeleteFileA), TT_X(DeleteFileW), TT_X(RemoveDirectoryA), TT_X(RemoveDirectoryW), TT_X(CreateDirectoryA),

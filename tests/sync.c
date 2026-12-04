@@ -3,6 +3,7 @@
  * protocol (wait-all atomicity under concurrent signals, handoff exactness, mutex abandonment
  * under contention). Expected values follow Windows (Wine's kernel32/tests/sync.c). */
 #include <windows.h>
+#include <winternl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1732,8 +1733,201 @@ static void test_rtl_sync(void)
     _aligned_free(e); _aligned_free(h);
 }
 
+/* ------------------------------------------------------------------ the named namespace (session 1) */
+
+/* Windows (a program in session 1): "x", "Local\x" and "Session\1\x" are one object of the session's namespace,
+ * "Global\x" another one (\BaseNamedObjects), "Session\2\x" another session's; names and prefixes are case-sensitive.
+ * Bug (topic 265): all prefixes were one namespace, so OpenMutex("Global\x") opened the program's own "x". */
+static void nm(WCHAR *out, const char *pfx, const char *base)
+{
+    char b[200]; snprintf(b, sizeof b, "%s%sTtNs%lu", pfx, base, GetCurrentProcessId());
+    MultiByteToWideChar(CP_ACP, 0, b, -1, out, 200);
+}
+static void test_named_namespaces(void)
+{
+    WCHAR plain[200], local[200], sess1[200], global[200], sess2[200], lower[200];
+    nm(plain, "", "Mx"); nm(local, "Local\\", "Mx"); nm(sess1, "Session\\1\\", "Mx"); nm(global, "Global\\", "Mx");
+    nm(sess2, "Session\\2\\", "Mx"); nm(lower, "", "mx");
+    SetLastError(0xdeadbeef);
+    HANDLE m = CreateMutexW(NULL, FALSE, plain);
+    CHECK(m && GetLastError() == 0);
+    /* the session's namespace: one object */
+    HANDLE l = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, local), s1 = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, sess1);
+    CHECK(l && s1);
+    CHECK(WaitForSingleObject(l, 0) == WAIT_OBJECT_0);   /* owned through one handle: owned through all */
+    CHECK(ReleaseMutex(s1) && ReleaseMutex(m) == FALSE && GetLastError() == ERROR_NOT_OWNER);
+    SetLastError(0xdeadbeef);
+    HANDLE c = CreateMutexW(NULL, TRUE, sess1);   /* exists: opened, not owned */
+    CHECK(c && GetLastError() == ERROR_ALREADY_EXISTS);
+    SetLastError(0xdeadbeef); CHECK(!ReleaseMutex(c) && GetLastError() == ERROR_NOT_OWNER);
+    CloseHandle(c); CloseHandle(l); CloseHandle(s1);
+    /* the global namespace, another session's and other cases: not this object */
+    SetLastError(0xdeadbeef); CHECK(!OpenMutexW(SYNCHRONIZE, FALSE, global) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    /* sessions that do not exist (0 and 1 do): no directory (review 265 M1) */
+    SetLastError(0xdeadbeef); CHECK(!OpenMutexW(SYNCHRONIZE, FALSE, sess2) && GetLastError() == ERROR_PATH_NOT_FOUND);
+    SetLastError(0xdeadbeef); CHECK(!CreateMutexW(NULL, FALSE, sess2) && GetLastError() == ERROR_PATH_NOT_FOUND);
+    SetLastError(0xdeadbeef); CHECK(!CreateEventA(NULL, TRUE, FALSE, "Session\\12\\TtNsX") && GetLastError() == ERROR_PATH_NOT_FOUND);
+    SetLastError(0xdeadbeef); CHECK(!CreateEventA(NULL, TRUE, FALSE, "Session\\x\\TtNsX") && GetLastError() == ERROR_PATH_NOT_FOUND);
+    SetLastError(0xdeadbeef); CHECK(!OpenMutexW(SYNCHRONIZE, FALSE, lower) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    char ga[200]; snprintf(ga, sizeof ga, "Global\\MxTtNs%lu", GetCurrentProcessId());
+    SetLastError(0xdeadbeef); CHECK(!OpenMutexA(SYNCHRONIZE, FALSE, ga) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    /* a global object of the same name is a new one, of any type; then both exist */
+    SetLastError(0xdeadbeef);
+    HANDLE g = CreateEventW(NULL, TRUE, FALSE, global);
+    CHECK(g && GetLastError() == 0);
+    SetLastError(0xdeadbeef); CHECK(!OpenMutexW(SYNCHRONIZE, FALSE, global) && GetLastError() == ERROR_INVALID_HANDLE);   /* another type */
+    HANDLE ge = OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, TRUE, global);
+    CHECK(ge != NULL);
+    DWORD fl = 0; CHECK(ge && GetHandleInformation(ge, &fl) && (fl & HANDLE_FLAG_INHERIT));
+    HANDLE m2 = OpenMutexW(SYNCHRONIZE, FALSE, plain);
+    CHECK(m2 && GetHandleInformation(m2, &fl) && !(fl & HANDLE_FLAG_INHERIT));
+    CloseHandle(m2);
+    SetLastError(0xdeadbeef); CHECK(!OpenEventW(SYNCHRONIZE, FALSE, plain) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(SetEvent(ge) && WaitForSingleObject(g, 0) == WAIT_OBJECT_0);
+    CloseHandle(ge); CloseHandle(g);
+    SetLastError(0xdeadbeef); CHECK(!OpenEventW(SYNCHRONIZE, FALSE, global) && GetLastError() == ERROR_FILE_NOT_FOUND);   /* gone */
+    /* semaphores, timers and file mappings: the same namespaces */
+    WCHAR sp[200], sg[200], tp[200], tg[200], fp[200], fg[200], fl1[200];
+    nm(sp, "", "Sx"); nm(sg, "Global\\", "Sx"); nm(tp, "Local\\", "Tx"); nm(tg, "Global\\", "Tx"); nm(fp, "", "Fx"); nm(fg, "Global\\", "Fx");
+    nm(fl1, "Session\\1\\", "Fx");
+    HANDLE s = CreateSemaphoreW(NULL, 1, 2, sp), t = CreateWaitableTimerW(NULL, TRUE, tp);
+    HANDLE f = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, fp);
+    CHECK(s && t && f);
+    SetLastError(0xdeadbeef); CHECK(!OpenSemaphoreW(SYNCHRONIZE, FALSE, sg) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    SetLastError(0xdeadbeef); CHECK(!OpenWaitableTimerW(SYNCHRONIZE, FALSE, tg) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    SetLastError(0xdeadbeef); CHECK(!OpenFileMappingW(FILE_MAP_READ, FALSE, fg) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    HANDLE f2 = OpenFileMappingW(FILE_MAP_READ, FALSE, fl1);
+    CHECK(f2 != NULL); CloseHandle(f2);
+    SetLastError(0xdeadbeef);
+    HANDLE fg2 = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, fg);
+    CHECK(fg2 && GetLastError() == 0); CloseHandle(fg2);
+    CloseHandle(s); CloseHandle(t); CloseHandle(f);
+    /* job objects: Local\ is the plain name, Global\ another */
+    WCHAR jp[200], jl[200], jg[200];
+    nm(jp, "", "Jx"); nm(jl, "Local\\", "Jx"); nm(jg, "Global\\", "Jx");
+    HANDLE j = CreateJobObjectW(NULL, jp);
+    CHECK(j != NULL);
+    HANDLE jo = OpenJobObjectW(JOB_OBJECT_QUERY, FALSE, jl);
+    CHECK(jo != NULL); CloseHandle(jo);
+    SetLastError(0xdeadbeef); CHECK(!OpenJobObjectW(JOB_OBJECT_QUERY, FALSE, jg) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    /* one key per object whatever prefix form names it: a job's name is taken for a mutex and the other way round
+     * (review 265 M2: "Local\x" missed the job "x") */
+    SetLastError(0xdeadbeef); CHECK(!CreateMutexW(NULL, FALSE, jl) && GetLastError() == ERROR_INVALID_HANDLE);
+    WCHAR ml[200], mp[200]; nm(ml, "Local\\", "Jm"); nm(mp, "", "Jm");
+    HANDLE jm = CreateMutexW(NULL, FALSE, ml);
+    CHECK(jm != NULL);
+    SetLastError(0xdeadbeef); CHECK(!CreateJobObjectW(NULL, mp) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!OpenJobObjectW(JOB_OBJECT_QUERY, FALSE, mp) && GetLastError() == ERROR_INVALID_HANDLE);
+    CloseHandle(jm);
+    SetLastError(0xdeadbeef); CHECK(!CreateJobObjectA(NULL, "Session\\2\\TtNsJ") && GetLastError() == ERROR_PATH_NOT_FOUND);
+    CloseHandle(j);
+    /* Session\0\ is the global directory */
+    WCHAR g0[200], gg[200]; nm(g0, "Session\\0\\", "G0"); nm(gg, "Global\\", "G0");
+    HANDLE e0 = CreateEventW(NULL, TRUE, FALSE, g0), e1 = OpenEventW(EVENT_MODIFY_STATE, FALSE, gg);
+    CHECK(e0 && e1);
+    CHECK(e1 && SetEvent(e1) && WaitForSingleObject(e0, 0) == WAIT_OBJECT_0);
+    CloseHandle(e0); CloseHandle(e1);
+    /* misuse: NULL names */
+    SetLastError(0xdeadbeef); CHECK(!OpenMutexW(SYNCHRONIZE, FALSE, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!OpenMutexA(SYNCHRONIZE, FALSE, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!OpenEventW(SYNCHRONIZE, FALSE, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!OpenSemaphoreW(SYNCHRONIZE, FALSE, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CloseHandle(m);
+    SetLastError(0xdeadbeef); CHECK(!OpenMutexW(SYNCHRONIZE, FALSE, local) && GetLastError() == ERROR_FILE_NOT_FOUND);   /* gone */
+}
+
+/* TITANIA_DEBUG=1 (run_tests.sh greps the log): opens, and creates of existing names or failing ones, name the
+ * caller; a new object is not logged */
+static int objtrace(void)
+{
+    HANDLE m = CreateMutexA(NULL, FALSE, "TtTraceMx");                       /* new: not logged */
+    HANDLE e = CreateMutexW(NULL, FALSE, L"TtTraceMx");                      /* exists: logged */
+    HANDLE x = OpenMutexW(SYNCHRONIZE, FALSE, L"Global\\TtTrace\"Q\x01\x00e9"); /* not found: logged, escaped */
+    HANDLE y = OpenEventA(EVENT_MODIFY_STATE, FALSE, "TtTraceMx");           /* another type */
+    HANDLE z = OpenMutexA(SYNCHRONIZE, FALSE, NULL);
+    typedef LONG (WINAPI *open_t)(HANDLE *, ACCESS_MASK, void *);
+    open_t nt_open = (open_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtOpenMutant");
+    if (!nt_open) return 1;
+    UNICODE_STRING us; WCHAR nb[] = L"\\Sessions\\1\\BaseNamedObjects\\TtTraceMx";
+    us.Buffer = nb; us.Length = (USHORT)(wcslen(nb) * 2); us.MaximumLength = us.Length + 2;
+    OBJECT_ATTRIBUTES oa; InitializeObjectAttributes(&oa, &us, 0, NULL, NULL);
+    HANDLE n = NULL, g = NULL;
+    LONG st = nt_open(&n, SYNCHRONIZE, &oa);
+    WCHAR gb[] = L"\\BaseNamedObjects\\TtTraceMx";   /* the global directory: not the session's object */
+    us.Buffer = gb; us.Length = (USHORT)(wcslen(gb) * 2); us.MaximumLength = us.Length + 2;
+    LONG stg = nt_open(&g, SYNCHRONIZE, &oa);
+    /* garbage attributes: the call fails (no out pointer first), the trace reads nothing it cannot (review 265 L4) */
+    LONG stx = nt_open(NULL, SYNCHRONIZE, (void *)(ULONG_PTR)0x10);
+    OBJECT_ATTRIBUTES bad; InitializeObjectAttributes(&bad, (UNICODE_STRING *)(ULONG_PTR)0x20, 0, (HANDLE)(ULONG_PTR)0xdead0, NULL);
+    LONG sty = nt_open(NULL, SYNCHRONIZE, &bad);
+    printf("objtrace: %p %p %p %p %p %lx %p %lx %lx %lx\n", m, e, x, y, z, (unsigned long)st, n, (unsigned long)stg,
+           (unsigned long)stx, (unsigned long)sty);
+    if (!m || !e || x || y || z || st || !n || stg != (LONG)0xC0000034 || stx != (LONG)0xC0000005 || sty != (LONG)0xC0000005) return 1;
+    printf("OBJTRACE %s\n", sizeof(void *) == 8 ? "x64" : "i386");
+    return 0;
+}
+
+/* A service (session 0, TITANIA_SERVICE set by the SCM): its "x" and "Local\x" are the global "Global\x" a session-1
+ * client opens, its "Session\1\x" the client's "x" (review 265 H2: the split left services alone in their own space). */
+static int svcns_child(const char *tag)
+{
+    char a[120], b[120];
+    snprintf(a, sizeof a, "TtSvcMx%s", tag);
+    HANDLE m = CreateMutexA(NULL, FALSE, a);
+    if (!m || GetLastError()) return 10;
+    snprintf(b, sizeof b, "Global\\TtSvcMx%s", tag);
+    HANDLE g = OpenMutexA(SYNCHRONIZE, FALSE, b);
+    snprintf(b, sizeof b, "Local\\TtSvcMx%s", tag);
+    HANDLE l = OpenMutexA(SYNCHRONIZE, FALSE, b);
+    if (!g || !l) return 11;
+    snprintf(b, sizeof b, "TtSvcGo%s", tag);   /* the client's session event: not in the service's namespace */
+    SetLastError(0xdeadbeef);
+    if (OpenEventA(SYNCHRONIZE, FALSE, b) || GetLastError() != ERROR_FILE_NOT_FOUND) return 12;
+    snprintf(b, sizeof b, "Session\\1\\TtSvcGo%s", tag);
+    HANDLE go = OpenEventA(SYNCHRONIZE, FALSE, b);
+    snprintf(b, sizeof b, "Session\\1\\TtSvcRdy%s", tag);
+    HANDLE rdy = OpenEventA(EVENT_MODIFY_STATE, FALSE, b);
+    if (!go || !rdy) return 13;
+    SetEvent(rdy);
+    if (WaitForSingleObject(go, 20000)) return 14;
+    return 0;
+}
+static void test_service_namespace(const char *self)
+{
+    char tag[32], v[160], cmd[400];
+    snprintf(tag, sizeof tag, "%lu", GetCurrentProcessId());
+    snprintf(v, sizeof v, "TtSvcGo%s", tag);
+    HANDLE go = CreateEventA(NULL, TRUE, FALSE, v);
+    snprintf(v, sizeof v, "TtSvcRdy%s", tag);
+    HANDLE rdy = CreateEventA(NULL, TRUE, FALSE, v);
+    CHECK(go && rdy);
+    snprintf(cmd, sizeof cmd, "\"%s\" svcns %s", self, tag);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+    SetEnvironmentVariableA("TITANIA_SERVICE", "TitaniaTestNsService");
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    SetEnvironmentVariableA("TITANIA_SERVICE", NULL);
+    CHECK(ok);
+    if (!ok) return;
+    HANDLE w[2] = { rdy, pi.hProcess };
+    CHECK(WaitForMultipleObjects(2, w, FALSE, 20000) == WAIT_OBJECT_0);
+    snprintf(v, sizeof v, "Global\\TtSvcMx%s", tag);
+    HANDLE m = OpenMutexA(SYNCHRONIZE, FALSE, v);
+    CHECK(m != NULL);
+    snprintf(v, sizeof v, "TtSvcMx%s", tag);
+    SetLastError(0xdeadbeef); CHECK(!OpenMutexA(SYNCHRONIZE, FALSE, v) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    SetEvent(go);
+    DWORD code = 99;
+    CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code));
+    if (code) printf("service child: %lu\n", code);
+    CHECK(code == 0);
+    if (m) CloseHandle(m);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(go); CloseHandle(rdy);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "objtrace")) return objtrace();
+    if (argc > 2 && !strcmp(argv[1], "svcns")) return svcns_child(argv[2]);
     int stress_reps = argc > 1 ? atoi(argv[1]) : 1;
     test_events();
     test_mutexes();
@@ -1754,6 +1948,8 @@ int main(int argc, char **argv)
     test_condvars();
     test_init_once();
     test_rtl_sync();
+    test_named_namespaces();
+    test_service_namespace(argv[0]);
     for (int i = 0; i < stress_reps; i++) {
         stress_wait_all();
         stress_handoff();

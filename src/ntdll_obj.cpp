@@ -35,7 +35,7 @@ constexpr NTSTATUS ST_SUCCESS = 0, ST_ALERTED = 0x101, ST_TIMEOUT = 0x102, ST_US
     ST_OBJECT_PATH_NOT_FOUND = (NTSTATUS)0xC000003A, ST_OBJECT_PATH_SYNTAX_BAD = (NTSTATUS)0xC000003B,
     ST_MUTANT_NOT_OWNED = (NTSTATUS)0xC0000046, ST_SEMAPHORE_LIMIT_EXCEEDED = (NTSTATUS)0xC0000047,
     ST_INVALID_PARAMETER_1 = (NTSTATUS)0xC00000EF;
-constexpr ULONG OBJ_INHERIT = 0x2, OBJ_OPENIF = 0x80;
+constexpr ULONG OBJ_INHERIT = 0x2, OBJ_CASE_INSENSITIVE = 0x40, OBJ_OPENIF = 0x80;
 constexpr int DIR_KIND = 0x4E544449, KEYED_KIND = 0x4E544B45;   /* custom object kinds */
 
 struct OA { ULONG Length; HANDLE RootDirectory; UNICODE_STRING *ObjectName; ULONG Attributes; void *SecurityDescriptor, *SecurityQualityOfService; };
@@ -56,55 +56,82 @@ bool ieq_prefix(const WCHAR *s, size_t n, const char *p, size_t *used)
     *used = i;
     return true;
 }
-/* "\BaseNamedObjects" or "\Sessions\<n>\BaseNamedObjects" (whole string, any case): its length */
-size_t bno_prefix(const WCHAR *s, size_t n)
+/* s starts with p (ASCII); any case only with ci (OBJ_CASE_INSENSITIVE) */
+static bool eq_prefix(const WCHAR *s, size_t n, const char *p, size_t *used, bool ci)
+{
+    if (ci) return ieq_prefix(s, n, p, used);
+    size_t i = 0;
+    for (; p[i]; i++) if (i >= n || s[i] != (WCHAR)(unsigned char)p[i]) return false;
+    *used = i;
+    return true;
+}
+/* "\BaseNamedObjects" (*dir -1, the global directory) or "\Sessions\<n>\BaseNamedObjects" (*dir n): its length, else
+ * 0. Path components are case-sensitive unless OBJ_CASE_INSENSITIVE (Wine ntdll/tests/om.c: "\BASENamedObjects\x"
+ * without it is STATUS_OBJECT_PATH_NOT_FOUND). */
+size_t bno_prefix(const WCHAR *s, size_t n, bool ci, int *dir)
 {
     size_t u;
-    if (ieq_prefix(s, n, "\\BaseNamedObjects", &u)) return u;
-    if (!ieq_prefix(s, n, "\\Sessions\\", &u)) return 0;
-    size_t i = u;
-    while (i < n && s[i] >= '0' && s[i] <= '9') i++;
+    if (eq_prefix(s, n, "\\BaseNamedObjects", &u, ci)) { *dir = -1; return u; }
+    if (!eq_prefix(s, n, "\\Sessions\\", &u, ci)) return 0;
+    size_t i = u; int v = 0;
+    while (i < n && s[i] >= '0' && s[i] <= '9' && i - u < 6) v = v * 10 + (s[i++] - '0');
     if (i == u) return 0;
-    size_t v;
-    if (!ieq_prefix(s + i, n - i, "\\BaseNamedObjects", &v)) return 0;
-    return i + v;
+    size_t w;
+    if (!eq_prefix(s + i, n - i, "\\BaseNamedObjects", &w, ci)) return 0;
+    *dir = v;
+    return i + w;
 }
-/* the kernel32 name (UTF-16, may be empty: unnamed) of an object's OBJECT_ATTRIBUTES */
+/* the sessions whose directories exist: 0 and this one (1); the directory handles remember theirs (dir + 2) */
+static bool session_exists(int dir) { return dir <= 1; }
+static int dir_of(const tt_object *o) { return (int)(intptr_t)o->u.custom.data - 2; }
+/* The kernel32 name (UTF-16, may be empty: unnamed) of an object's OBJECT_ATTRIBUTES. The directory becomes the
+ * kernel32 prefix that names it whatever the caller's session: \BaseNamedObjects\x is "Global\x",
+ * \Sessions\<n>\BaseNamedObjects\x "Session\<n>\x" (kernel32 makes "Session\1\x" the plain "x", shobj.cpp
+ * tt_pns_translate). Inside either directory "Global\" links to \BaseNamedObjects and "Local\" to the directory
+ * itself. Bug (review 265 H1): every directory was the session's one, so NtOpenMutant("\BaseNamedObjects\x") opened
+ * the session's "x" where Windows fails with STATUS_OBJECT_NAME_NOT_FOUND. */
 NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name)
 {
     out.clear();
     if (!oa || !oa->ObjectName || (!oa->ObjectName->Length && !oa->RootDirectory)) return need_name ? ST_OBJECT_PATH_SYNTAX_BAD : ST_SUCCESS;
     const WCHAR *s = oa->ObjectName->Buffer;
     size_t n = oa->ObjectName->Length / 2;
+    bool ci = (oa->Attributes & OBJ_CASE_INSENSITIVE) != 0;
     std::u16string ns;   /* RootDirectory a private namespace (CreatePrivateNamespace): its objects' prefix */
+    int dir = 1;
     if (oa->RootDirectory) {
         tt::Ref r = tt::handle(oa->RootDirectory, 0);
         if (!r) return ST_INVALID_HANDLE;
         if (char *pfx = tt_pns_prefix(r.get())) { for (char *c = pfx; *c; c++) ns += (char16_t)*c; ns += u'\\'; free(pfx); }
         else if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != DIR_KIND) return ST_OBJECT_TYPE_MISMATCH;
+        else dir = dir_of(r.get());
         if (n && s[0] == '\\') return ST_OBJECT_PATH_SYNTAX_BAD;
     } else {
         if (!n || s[0] != '\\') return ST_OBJECT_PATH_SYNTAX_BAD;
-        size_t p = bno_prefix(s, n);
-        if (!p) return ST_OBJECT_PATH_NOT_FOUND;
+        size_t p = bno_prefix(s, n, ci, &dir);
+        if (!p || !session_exists(dir)) return ST_OBJECT_PATH_NOT_FOUND;
         if (p == n) return ST_OBJECT_TYPE_MISMATCH;   /* the directory itself */
         if (s[p] != '\\') return ST_OBJECT_PATH_NOT_FOUND;
         s += p + 1; n -= p + 1;
     }
     if (!n) return ST_OBJECT_NAME_INVALID;
-    /* Global\, Local\ and Session\ are the namespace's own links; other '\' would be subdirectories */
+    /* Global\ and Local\ are the directory's own links; other '\' would be subdirectories */
     size_t u;
-    const WCHAR *rest = s; size_t rn = n;
-    if (ns.empty() && (ieq_prefix(s, n, "Global\\", &u) || ieq_prefix(s, n, "Local\\", &u))) { rest = s + u; rn = n - u; }
-    for (size_t i = 0; i < rn; i++) if (rest[i] == '\\') return ST_OBJECT_PATH_NOT_FOUND;
-    if (!rn) return ST_OBJECT_NAME_INVALID;
-    out = ns; out.append((const char16_t *)s, n);
+    if (ns.empty() && eq_prefix(s, n, "Global\\", &u, ci)) { dir = -1; s += u; n -= u; }
+    else if (ns.empty() && eq_prefix(s, n, "Local\\", &u, ci)) { s += u; n -= u; }
+    for (size_t i = 0; i < n; i++) if (s[i] == '\\') return ST_OBJECT_PATH_NOT_FOUND;
+    if (!n) return ST_OBJECT_NAME_INVALID;
+    if (!ns.empty()) out = ns;
+    else if (dir < 0) out = u"Global\\";
+    else { out = u"Session\\"; for (char c : std::to_string(dir)) out += (char16_t)c; out += u'\\'; }
+    size_t from = out.size();
+    out.append((const char16_t *)s, n);
     /* A NUL is a character like any other in an NT object name: "name" and "name\0" (a Length that counts the
      * terminator) are two objects, "wine\0test" is a valid name. The namespace below keeps C strings, so a NUL
      * travels as U+FFFF U+0001 and a real U+FFFF as U+FFFF U+FFFF (NtQueryObject turns both back). Bug: the name
      * ended at the first NUL; then: NUL was a bare U+FFFF, one object with a real U+FFFF in that place.
      * (kernel32's Create*W pass a U+FFFF through unescaped: such a name is not the Nt call's object of that name.) */
-    for (size_t i = 0; i < out.size(); i++)
+    for (size_t i = from; i < out.size(); i++)
         if (!out[i]) { out[i] = 0xFFFF; out.insert(++i, 1, (char16_t)1); }
         else if (out[i] == 0xFFFF) out.insert(++i, 1, (char16_t)0xFFFF);
     return ST_SUCCESS;
@@ -117,6 +144,7 @@ NTSTATUS created(HANDLE h, const OA *oa, HANDLE *out)
         case ERROR_INVALID_HANDLE: return ST_OBJECT_TYPE_MISMATCH;   /* the name belongs to another type */
         case ERROR_INVALID_PARAMETER: return ST_INVALID_PARAMETER;
         case ERROR_ACCESS_DENIED: return ST_ACCESS_DENIED;
+        case ERROR_PATH_NOT_FOUND: return ST_OBJECT_PATH_NOT_FOUND;
         default: return ST_NO_MEMORY;
         }
     }
@@ -133,7 +161,8 @@ NTSTATUS opened(HANDLE h, HANDLE *out)
     if (h) { *out = h; return ST_SUCCESS; }
     switch (tt_get_last_error()) {
     case ERROR_INVALID_HANDLE: return ST_OBJECT_TYPE_MISMATCH;
-    case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND: return ST_OBJECT_NAME_NOT_FOUND;
+    case ERROR_FILE_NOT_FOUND: return ST_OBJECT_NAME_NOT_FOUND;
+    case ERROR_PATH_NOT_FOUND: return ST_OBJECT_PATH_NOT_FOUND;
     case ERROR_ACCESS_DENIED: return ST_ACCESS_DENIED;
     default: return ST_INVALID_PARAMETER;
     }
@@ -201,9 +230,11 @@ static WINAPI NTSTATUS tt_NtOpenDirectoryObject(HANDLE *out, ACCESS_MASK access,
     const WCHAR *s = oa->ObjectName->Buffer; size_t n = oa->ObjectName->Length / 2;
     if (oa->RootDirectory || !n || s[0] != '\\') return ST_OBJECT_PATH_SYNTAX_BAD;
     while (n > 1 && s[n - 1] == '\\') n--;
-    if (bno_prefix(s, n) != n) return ST_OBJECT_NAME_NOT_FOUND;
+    int dir;
+    if (bno_prefix(s, n, (oa->Attributes & OBJ_CASE_INSENSITIVE) != 0, &dir) != n) return ST_OBJECT_NAME_NOT_FOUND;
+    if (!session_exists(dir)) return ST_OBJECT_PATH_NOT_FOUND;
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-    o->u.custom.kind = DIR_KIND; o->u.custom.data = NULL; o->u.custom.destroy = dir_destroy;
+    o->u.custom.kind = DIR_KIND; o->u.custom.data = (void *)(intptr_t)(dir + 2); o->u.custom.destroy = dir_destroy;   /* which one (dir_of) */
     HANDLE h = tt_handle_alloc(o);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     if (oa->Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
@@ -232,7 +263,7 @@ static WINAPI NTSTATUS tt_BaseGetNamedObjectDirectory(HANDLE *out)
 
 /* ================================================================== events */
 
-static WINAPI NTSTATUS tt_NtCreateEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, int type, BOOLEAN initial)
+static NTSTATUS nt_NtCreateEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, int type, BOOLEAN initial)
 {
     KeepLastError keep;
     if (!out) return ST_ACCESS_VIOLATION;
@@ -243,7 +274,13 @@ static WINAPI NTSTATUS tt_NtCreateEvent(HANDLE *out, ACCESS_MASK access, const O
     SA sa = sa_of(oa);
     return created(ce(&sa, wname(n), (type == 0 ? 1u : 0u) | (initial ? 2u : 0u), access), oa, out);
 }
-static WINAPI NTSTATUS tt_NtOpenEvent(HANDLE *out, ACCESS_MASK access, const OA *oa)
+static WINAPI NTSTATUS tt_NtCreateEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, int type, BOOLEAN initial)
+{
+    NTSTATUS st = nt_NtCreateEvent(out, access, oa, type, initial);
+    if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtCreateEvent", oa, access, out, st, true, __builtin_return_address(0));
+    return st;
+}
+static NTSTATUS nt_NtOpenEvent(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
     KeepLastError keep;
     if (!out) return ST_ACCESS_VIOLATION;
@@ -251,6 +288,12 @@ static WINAPI NTSTATUS tt_NtOpenEvent(HANDLE *out, ACCESS_MASK access, const OA 
     if (st) return st;
     API(oe, "kernel32", OpenEventW, HANDLE (WINAPI *OpenEventW_t)(DWORD, BOOL, const WCHAR *));
     return opened(oe(access, (oa->Attributes & OBJ_INHERIT) != 0, wname(n)), out);
+}
+static WINAPI NTSTATUS tt_NtOpenEvent(HANDLE *out, ACCESS_MASK access, const OA *oa)
+{
+    NTSTATUS st = nt_NtOpenEvent(out, access, oa);
+    if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtOpenEvent", oa, access, out, st, false, __builtin_return_address(0));
+    return st;
 }
 static NTSTATUS event_op(HANDLE h, int op, LONG *prev)
 {
@@ -282,7 +325,7 @@ static WINAPI NTSTATUS tt_NtQueryEvent(HANDLE h, int cls, void *buf, ULONG len, 
 
 /* ================================================================== mutants */
 
-static WINAPI NTSTATUS tt_NtCreateMutant(HANDLE *out, ACCESS_MASK access, const OA *oa, BOOLEAN owner)
+static NTSTATUS nt_NtCreateMutant(HANDLE *out, ACCESS_MASK access, const OA *oa, BOOLEAN owner)
 {
     KeepLastError keep;
     if (!out) return ST_ACCESS_VIOLATION;
@@ -292,7 +335,13 @@ static WINAPI NTSTATUS tt_NtCreateMutant(HANDLE *out, ACCESS_MASK access, const 
     SA sa = sa_of(oa);
     return created(cm(&sa, wname(n), owner ? 1 : 0, access), oa, out);
 }
-static WINAPI NTSTATUS tt_NtOpenMutant(HANDLE *out, ACCESS_MASK access, const OA *oa)
+static WINAPI NTSTATUS tt_NtCreateMutant(HANDLE *out, ACCESS_MASK access, const OA *oa, BOOLEAN owner)
+{
+    NTSTATUS st = nt_NtCreateMutant(out, access, oa, owner);
+    if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtCreateMutant", oa, access, out, st, true, __builtin_return_address(0));
+    return st;
+}
+static NTSTATUS nt_NtOpenMutant(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
     KeepLastError keep;
     if (!out) return ST_ACCESS_VIOLATION;
@@ -300,6 +349,12 @@ static WINAPI NTSTATUS tt_NtOpenMutant(HANDLE *out, ACCESS_MASK access, const OA
     if (st) return st;
     API(om, "kernel32", OpenMutexW, HANDLE (WINAPI *OpenMutexW_t)(DWORD, BOOL, const WCHAR *));
     return opened(om(access, (oa->Attributes & OBJ_INHERIT) != 0, wname(n)), out);
+}
+static WINAPI NTSTATUS tt_NtOpenMutant(HANDLE *out, ACCESS_MASK access, const OA *oa)
+{
+    NTSTATUS st = nt_NtOpenMutant(out, access, oa);
+    if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtOpenMutant", oa, access, out, st, false, __builtin_return_address(0));
+    return st;
 }
 /* MUTANT_BASIC_INFORMATION.CurrentCount: 1 free, 0 owned once, -(n-1) owned n times */
 static void mutant_state(tt_object *o, LONG *count, bool *mine, bool *abandoned)
@@ -340,7 +395,7 @@ static WINAPI NTSTATUS tt_NtQueryMutant(HANDLE h, int cls, void *buf, ULONG len,
 
 /* ================================================================== semaphores */
 
-static WINAPI NTSTATUS tt_NtCreateSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa, LONG init, LONG max)
+static NTSTATUS nt_NtCreateSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa, LONG init, LONG max)
 {
     KeepLastError keep;
     if (!out) return ST_ACCESS_VIOLATION;
@@ -351,7 +406,13 @@ static WINAPI NTSTATUS tt_NtCreateSemaphore(HANDLE *out, ACCESS_MASK access, con
     SA sa = sa_of(oa);
     return created(cs(&sa, init, max, wname(n), 0, access), oa, out);
 }
-static WINAPI NTSTATUS tt_NtOpenSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa)
+static WINAPI NTSTATUS tt_NtCreateSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa, LONG init, LONG max)
+{
+    NTSTATUS st = nt_NtCreateSemaphore(out, access, oa, init, max);
+    if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtCreateSemaphore", oa, access, out, st, true, __builtin_return_address(0));
+    return st;
+}
+static NTSTATUS nt_NtOpenSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
     KeepLastError keep;
     if (!out) return ST_ACCESS_VIOLATION;
@@ -359,6 +420,12 @@ static WINAPI NTSTATUS tt_NtOpenSemaphore(HANDLE *out, ACCESS_MASK access, const
     if (st) return st;
     API(os, "kernel32", OpenSemaphoreW, HANDLE (WINAPI *OpenSemaphoreW_t)(DWORD, BOOL, const WCHAR *));
     return opened(os(access, (oa->Attributes & OBJ_INHERIT) != 0, wname(n)), out);
+}
+static WINAPI NTSTATUS tt_NtOpenSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa)
+{
+    NTSTATUS st = nt_NtOpenSemaphore(out, access, oa);
+    if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtOpenSemaphore", oa, access, out, st, false, __builtin_return_address(0));
+    return st;
 }
 static WINAPI NTSTATUS tt_NtReleaseSemaphore(HANDLE h, LONG n, LONG *prev)
 {
@@ -388,7 +455,7 @@ static WINAPI NTSTATUS tt_NtQuerySemaphore(HANDLE h, int cls, void *buf, ULONG l
 
 /* ================================================================== timers */
 
-static WINAPI NTSTATUS tt_NtCreateTimer(HANDLE *out, ACCESS_MASK access, const OA *oa, int type)
+static NTSTATUS nt_NtCreateTimer(HANDLE *out, ACCESS_MASK access, const OA *oa, int type)
 {
     KeepLastError keep;
     if (!out) return ST_ACCESS_VIOLATION;
@@ -399,7 +466,13 @@ static WINAPI NTSTATUS tt_NtCreateTimer(HANDLE *out, ACCESS_MASK access, const O
     SA sa = sa_of(oa);
     return created(ct(&sa, wname(n), type == 0 ? 1 : 0, access), oa, out);
 }
-static WINAPI NTSTATUS tt_NtOpenTimer(HANDLE *out, ACCESS_MASK access, const OA *oa)
+static WINAPI NTSTATUS tt_NtCreateTimer(HANDLE *out, ACCESS_MASK access, const OA *oa, int type)
+{
+    NTSTATUS st = nt_NtCreateTimer(out, access, oa, type);
+    if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtCreateTimer", oa, access, out, st, true, __builtin_return_address(0));
+    return st;
+}
+static NTSTATUS nt_NtOpenTimer(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
     KeepLastError keep;
     if (!out) return ST_ACCESS_VIOLATION;
@@ -407,6 +480,12 @@ static WINAPI NTSTATUS tt_NtOpenTimer(HANDLE *out, ACCESS_MASK access, const OA 
     if (st) return st;
     API(ot, "kernel32", OpenWaitableTimerW, HANDLE (WINAPI *OpenWaitableTimerW_t)(DWORD, BOOL, const WCHAR *));
     return opened(ot(access, (oa->Attributes & OBJ_INHERIT) != 0, wname(n)), out);
+}
+static WINAPI NTSTATUS tt_NtOpenTimer(HANDLE *out, ACCESS_MASK access, const OA *oa)
+{
+    NTSTATUS st = nt_NtOpenTimer(out, access, oa);
+    if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtOpenTimer", oa, access, out, st, false, __builtin_return_address(0));
+    return st;
 }
 static bool timer_signaled(tt_object *o) { tt_obj_lock(o); tt_shobj_lock(o); bool s = tt_tms(o)->signaled; tt_shobj_unlock(o); tt_obj_unlock(o); return s; }
 /* the APC routine has the PTIMERAPCROUTINE signature; period in ms */
@@ -548,13 +627,17 @@ static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, co
     if (st) return st;
     /* named keyed events share this process's namespace index with the other named objects; the
      * lookup and the creation are one step (two creators racing get one object) */
-    tt::U8 name(wname(n));
+    tt::U8 u(wname(n));
+    DWORD err = 0;
+    char *cn = u ? tt_pns_translate(u, &err) : NULL;   /* the key every named object has (shobj.cpp) */
+    if (err) return ST_OBJECT_PATH_NOT_FOUND;
+    const char *name = cn ? cn : u.c_str();
     keyed_event *k = new keyed_event;
     pthread_mutex_init(&k->lock, NULL); k->head = NULL;
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     o->u.custom.kind = KEYED_KIND; o->u.custom.data = k; o->u.custom.destroy = keyed_destroy;
     if (name) {
-        o->name = strdup(name);
+        o->name = cn ? cn : strdup(name);
         if (tt_object *ex = tt_named_insert(o)) {
             tt_object_release(o);
             bool keyed = ex->type == TT_OBJ_CUSTOM && ex->u.custom.kind == KEYED_KIND;
@@ -580,8 +663,12 @@ static WINAPI NTSTATUS tt_NtOpenKeyedEvent(HANDLE *out, ACCESS_MASK access, cons
     if (!out) return ST_ACCESS_VIOLATION;
     std::u16string n; NTSTATUS st = object_name(oa, n, true);
     if (st) return st;
-    tt::U8 name(wname(n));
-    tt_object *o = tt_named_lookup(name);
+    tt::U8 u(wname(n));
+    DWORD err = 0;
+    char *cn = tt_pns_translate(u, &err);
+    if (err) return ST_OBJECT_PATH_NOT_FOUND;
+    tt_object *o = tt_named_lookup(cn ? cn : u.c_str());
+    free(cn);
     if (!o) return ST_OBJECT_NAME_NOT_FOUND;
     if (o->type != TT_OBJ_CUSTOM || o->u.custom.kind != KEYED_KIND) { tt_object_release(o); return ST_OBJECT_TYPE_MISMATCH; }
     HANDLE h = tt_handle_alloc(o);
