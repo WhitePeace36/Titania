@@ -371,6 +371,7 @@ constexpr uint32_t TT_PAGE_WAITERS = 0x80000000u, TT_PAGE_TID = 0x3FFFFFFFu;
 static __thread uint32_t page_tid;
 static uint32_t page_pid;
 static bool page_test_hooks;   /* TITANIA_TEST_HOOKS=1, read by tt_shobj_named */
+static bool test_hooks() { static const bool h = [] { const char *e = getenv("TITANIA_TEST_HOOKS"); return e && e[0] == '1'; }(); return h; }
 static void page_tid_forget(void) { page_tid = 0; }
 __attribute__((constructor)) static void page_tid_init(void) { pthread_atfork(NULL, NULL, page_tid_forget); }
 static inline uint32_t my_tid(void)
@@ -574,7 +575,6 @@ static bool page_ready(int fd)
     uint32_t m = 0;
     return pread(fd, &m, sizeof m, offsetof(tt_shared_page, magic)) == (ssize_t)sizeof m && m;
 }
-static bool section_ready(int fd) { struct stat st; return !fstat(fd, &st) && st.st_size > 0; }
 static bool pns_ready(int fd) { uint8_t id[16]; return pread(fd, id, sizeof id, 0) == (ssize_t)sizeof id; }
 tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, bool create, bool *existed, DWORD *err)
 {
@@ -604,7 +604,7 @@ tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, boo
     tt_object *o = wrap(fd, p, path.c_str());
     /* test hook (TITANIA_TEST_HOOKS=1): a process that opens (not creates) "TitaniaDieLocked<ms>" holds that
      * object's page lock ms at its first use and exits (tests/shared.c test_die_locked) */
-    static const bool hooks = [] { const char *h = getenv("TITANIA_TEST_HOOKS"); return h && h[0] == '1'; }();
+    bool hooks = test_hooks();
     page_test_hooks = hooks;
     if (hooks && !create && !strncmp(name, "TitaniaDieLocked", 16)) o->sh->die_ms = atoi(name + 16) + 1;
     o->name = strdup(name);
@@ -631,6 +631,17 @@ static_assert(sizeof(fsec_page) <= PAGE_SIZE_, "record page");
 constexpr mode_t FSEC_MODE = 0640;
 const char PROT_XATTR[] = "user.titania.prot";
 bool is_fsec(int fd) { struct stat st; return !fstat(fd, &st) && (st.st_mode & 0777) == FSEC_MODE; }
+/* a section's creator finished: a pagefile section has its size; a file-backed record (mode 0640, set before its
+ * size) its magic, written last. Bug (review 244 L2): a creator killed between the record's resize and its chmod
+ * left a 4 KiB 0600 file, which openers took for a zero-filled pagefile section. */
+bool section_ready(int fd)
+{
+    struct stat st;
+    if (fstat(fd, &st) || st.st_size <= 0) return false;
+    if ((st.st_mode & 0777) != FSEC_MODE) return true;
+    uint32_t m = 0;
+    return pread(fd, &m, sizeof m, offsetof(fsec_page, magic)) == (ssize_t)sizeof m && m == FSEC_MAGIC;
+}
 bool writable_prot(DWORD prot) { return (prot & 0xFF) == 0x04 || (prot & 0xFF) == 0x40; }
 /* our entry in a record: its index + 1, 0 when the list is full (others then cannot reach the file through us) */
 int fsec_add(int nsfd, int data)
@@ -660,12 +671,17 @@ int fsec_reach(const fsec_page &h, DWORD *err)
         char p[64];
         if (pid == self) snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
         else snprintf(p, sizeof p, "/proc/%d/fd/%d", (int)pid, fd);
-        struct stat st;   /* the inode first: a reused pid's descriptor may be a FIFO, whose open would block */
+        struct stat st;   /* the inode first: a reused pid's descriptor may be a FIFO or a device */
         if (stat(p, &st)) { denied |= errno == EACCES || errno == EPERM; continue; }
         if (!S_ISREG(st.st_mode) || st.st_dev != (dev_t)h.dev || st.st_ino != (ino_t)h.ino) continue;
-        int d = open(p, mode | O_CLOEXEC | O_NOCTTY);
+        /* non-blocking until the opened inode is checked: the descriptor can be closed and its number reused for a
+         * FIFO between the stat and the open, and a FIFO's O_RDONLY open without a writer blocks forever (inside a
+         * no-suspend region, holding the name's shared lock; review 244 L1) */
+        int d = open(p, mode | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
         if (d < 0) { denied |= errno == EACCES || errno == EPERM || errno == EROFS; continue; }
-        if (!fstat(d, &st) && st.st_dev == (dev_t)h.dev && st.st_ino == (ino_t)h.ino) return d;
+        int fl;
+        if (!fstat(d, &st) && S_ISREG(st.st_mode) && st.st_dev == (dev_t)h.dev && st.st_ino == (ino_t)h.ino
+            && (fl = fcntl(d, F_GETFL)) >= 0 && !fcntl(d, F_SETFL, fl & ~O_NONBLOCK)) return d;
         close(d);
     }
     *err = denied ? ERROR_ACCESS_DENIED : ERROR_FILE_NOT_FOUND;   /* (no holder left that we can reach) */
@@ -693,13 +709,18 @@ bool tt_named_section_open(const char *name, int file_fd, uint64_t size, DWORD p
         }
         struct stat st;
         int data = fcntl(file_fd, F_DUPFD_CLOEXEC, 0);
-        void *m = data < 0 || fstat(data, &st) || ftruncate(fd, PAGE_SIZE_) ? MAP_FAILED : mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (m == MAP_FAILED) { if (data >= 0) close(data); ns_discard(fd, path); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+        /* the record's mode before its size (section_ready: a 0640 file is ready only with its magic, written last) */
+        bool nomem = data < 0 || fstat(data, &st);
+        if (nomem || fchmod(fd, FSEC_MODE)) { if (data >= 0) close(data); ns_discard(fd, path); close(fd); *err = nomem ? ERROR_NOT_ENOUGH_MEMORY : ERROR_ACCESS_DENIED; return false; }
+        void *m = ftruncate(fd, PAGE_SIZE_) ? MAP_FAILED : mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (m == MAP_FAILED) { close(data); ns_discard(fd, path); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
+        /* test hook (TITANIA_TEST_HOOKS=1): the creator of "TitaniaDieFsecInit" dies before the record's magic, after
+         * 500 ms in which openers block on its lock (tests/shared.c test_file_section_holders) */
+        if (test_hooks() && !strcmp(strip_namespace(name), "TitaniaDieFsecInit")) { usleep(500000); _exit(77); }
         fsec_page *p = (fsec_page *)m;
         p->prot = prot; p->size = size; p->dev = (uint64_t)st.st_dev; p->ino = (uint64_t)st.st_ino;
         __atomic_store_n(&p->magic, FSEC_MAGIC, __ATOMIC_RELEASE);
         munmap(m, PAGE_SIZE_);
-        if (fchmod(fd, FSEC_MODE)) { close(data); ns_discard(fd, path); close(fd); *err = ERROR_ACCESS_DENIED; return false; }
         out->slot = fsec_add(fd, data);
         flock(fd, LOCK_SH);
         out->fd = data; out->hold = fd; out->size = size; out->prot = prot;

@@ -537,6 +537,40 @@ static void test_sections(void)
         CloseHandle(is);
     }
     CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, NULL, NULL, PAGE_READONLY, SEC_COMMIT, (HANDLE)0xdead0) == ST_INVALID_HANDLE);
+    {   /* a named section of a file: a second NtCreateSection of the name without OBJ_OPENIF collides (file or
+         * pagefile), with OBJ_OPENIF it opens the first (review 244 L4d) */
+        USTR fn; OA foa = { sizeof foa, NULL, &fn, 0 }; HANDLE fs = NULL, fs2 = (HANDLE)0xdead; LARGE_INTEGER one = { .QuadPart = 0x1000 };
+        us(&fn, L"\\BaseNamedObjects\\tt_nt_file_section");
+        CHECK(pNtCreateSection(&fs, SECTION_ALL_ACCESS, &foa, NULL, PAGE_READONLY, SEC_COMMIT, f) == 0 && fs);
+        CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, NULL, PAGE_READONLY, SEC_COMMIT, f) == ST_NAME_COLLISION && fs2 == (HANDLE)0xdead);
+        CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, &one, PAGE_READWRITE, SEC_COMMIT, NULL) == ST_NAME_COLLISION && fs2 == (HANDLE)0xdead);
+        foa.Attributes = 0x80;   /* OBJ_OPENIF */
+        CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, &one, PAGE_READWRITE, SEC_COMMIT, NULL) == ST_OBJECT_NAME_EXISTS && fs2 && fs2 != (HANDLE)0xdead && fs2 != fs);
+        const char *fv = fs2 && fs2 != (HANDLE)0xdead ? (const char *)MapViewOfFile(fs2, FILE_MAP_READ, 0, 0, 0) : NULL;
+        CHECK(fv && !memcmp(fv, "file data", 9));   /* the file's section, not a new pagefile one */
+        if (fv) UnmapViewOfFile(fv);
+        if (fs2 && fs2 != (HANDLE)0xdead) CloseHandle(fs2);
+        CloseHandle(fs);
+        foa.Attributes = 0; fs2 = (HANDLE)0xdead;
+        CHECK(pNtOpenSection(&fs2, SECTION_MAP_READ, &foa) == ST_NAME_NOT_FOUND && fs2 == (HANDLE)0xdead);   /* gone with its last handle */
+        /* another type's name: STATUS_OBJECT_TYPE_MISMATCH (review 244 L3: STATUS_INVALID_HANDLE) */
+        HANDLE ev = CreateEventW(NULL, TRUE, FALSE, L"tt_nt_section_event");
+        CHECK(ev != NULL);
+        us(&fn, L"\\BaseNamedObjects\\tt_nt_section_event");
+        CHECK(pNtOpenSection(&fs2, SECTION_MAP_READ, &foa) == ST_TYPE_MISMATCH && fs2 == (HANDLE)0xdead);
+        CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, NULL, PAGE_READONLY, SEC_COMMIT, f) == ST_TYPE_MISMATCH && fs2 == (HANDLE)0xdead);
+        CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, &one, PAGE_READWRITE, SEC_COMMIT, NULL) == ST_TYPE_MISMATCH && fs2 == (HANDLE)0xdead);
+        foa.Attributes = 0x80;   /* OBJ_OPENIF does not open another type */
+        CHECK(pNtCreateSection(&fs2, SECTION_ALL_ACCESS, &foa, &one, PAGE_READWRITE, SEC_COMMIT, NULL) == ST_TYPE_MISMATCH && fs2 == (HANDLE)0xdead);
+        CloseHandle(ev);
+        /* and a section's name for an event: the event side already maps it (ntdll_obj.cpp) */
+        us(&fn, L"\\BaseNamedObjects\\tt_nt_file_section");
+        foa.Attributes = 0;
+        CHECK(pNtCreateSection(&fs, SECTION_ALL_ACCESS, &foa, NULL, PAGE_READONLY, SEC_COMMIT, f) == 0 && fs);
+        SetLastError(0xdeadbeef);
+        CHECK(!OpenEventW(SYNCHRONIZE, FALSE, L"tt_nt_file_section") && GetLastError() == ERROR_INVALID_HANDLE);
+        CloseHandle(fs);
+    }
     CHECK(pNtCreateSection(&s, SECTION_ALL_ACCESS, NULL, NULL, PAGE_READONLY, SEC_COMMIT, f) == 0);
     v = NULL; vs = 0;
     CHECK(pNtMapViewOfSection(s, self, &v, 0, 0, NULL, &vs, 1, 0, PAGE_READWRITE) == (NTSTATUS)0xC000004E);   /* read-only section */

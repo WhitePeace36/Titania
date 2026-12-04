@@ -582,6 +582,56 @@ static int child(int argc, char **argv)
         if (CreateEventW(NULL, TRUE, FALSE, L"TitaniaFileSection") || GetLastError() != ERROR_INVALID_HANDLE) return 193;
         return 0;
     }
+    /* ---- test_file_section_holders: who holds a file's named section, and who reaches the file through whom ---- */
+    if (!strcmp(mode, "fsecdeadA") && argc >= 4) {   /* the creator: killed by the parent while B holds the name */
+        HANDLE s = CreateFileMappingW(H(argv[3]), NULL, PAGE_READWRITE, 0, 0x1000, L"TitaniaFsecDead");
+        if (!s || GetLastError()) return 200;
+        char *p = (char *)MapViewOfFile(s, FILE_MAP_WRITE, 0, 0, 0);
+        if (!p) return 201;
+        strcpy(p, "alive");
+        HANDLE e = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"TitaniaFsecDeadA");
+        if (!e || !SetEvent(e)) return 202;
+        Sleep(INFINITE);
+    }
+    if (!strcmp(mode, "fsecdeadB")) {   /* a second holder: outlives the creator, sees the others' writes */
+        HANDLE s = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, L"TitaniaFsecDead");
+        if (!s) return 210;
+        volatile char *p = (volatile char *)MapViewOfFile(s, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+        if (!p || strcmp((const char *)p, "alive")) return 211;
+        strcpy((char *)p + 100, "B");
+        HANDLE e = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"TitaniaFsecDeadB"), go = OpenEventW(SYNCHRONIZE, FALSE, L"TitaniaFsecDeadGo");
+        if (!e || !go || !SetEvent(e)) return 212;
+        if (WaitForSingleObject(go, 20000)) return 213;
+        if (strcmp((const char *)p + 200, "C") || strcmp((const char *)p + 300, "parent")) return 214;
+        return 0;
+    }
+    if (!strcmp(mode, "fsecthird")) {   /* a third process after the creator died: the file through B */
+        HANDLE s = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, L"Global\\TitaniaFsecDead");
+        if (!s) return 220 + (GetLastError() == ERROR_FILE_NOT_FOUND);
+        char *p = (char *)MapViewOfFile(s, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+        if (!p || strcmp(p, "alive") || strcmp(p + 100, "B")) return 222;
+        strcpy(p + 200, "C");
+        return 0;
+    }
+    if (!strcmp(mode, "fsecdup")) {   /* gets a file section by DuplicateHandle; the parent closes its handle first */
+        HANDLE box = OpenFileMappingW(FILE_MAP_READ, FALSE, L"TitaniaFsecDupBox"), go = OpenEventW(SYNCHRONIZE, FALSE, L"TitaniaFsecDupGo");
+        const volatile ULONG64 *b = box ? (const volatile ULONG64 *)MapViewOfFile(box, FILE_MAP_READ, 0, 0, 0) : NULL;
+        if (!b || !go) return 230;
+        if (WaitForSingleObject(go, 20000)) return 231;
+        HANDLE s = (HANDLE)(ULONG_PTR)b[0];
+        char *p = (char *)MapViewOfFile(s, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+        if (!p || strcmp(p, "dup")) return 232;
+        strcpy(p + 64, "child");
+        HANDLE o = OpenFileMappingW(FILE_MAP_READ, FALSE, L"TitaniaFsecDup");   /* the name: held by our duplicate */
+        const char *q = o ? (const char *)MapViewOfFile(o, FILE_MAP_READ, 0, 0, 0) : NULL;
+        if (!q || strcmp(q + 64, "child")) return 233;
+        UnmapViewOfFile(q); UnmapViewOfFile(p); CloseHandle(o); CloseHandle(s);
+        return 0;
+    }
+    if (!strcmp(mode, "fsecdieinit") && argc >= 4) {   /* dies in the creation (test hook): exit 77 */
+        CreateFileMappingW(H(argv[3]), NULL, PAGE_READWRITE, 0, 0x1000, L"TitaniaDieFsecInit");
+        return 240;
+    }
     if (!strcmp(mode, "hammer")) { int r = die_hammer(); return r; }
     if (!strcmp(mode, "lag") && argc >= 4) return lag_child(!strcmp(argv[3], "set"));
     if (!strcmp(mode, "rundown")) {   /* sets the parent's timer with a routine, and ends */
@@ -1067,6 +1117,111 @@ static void test_file_sections(void)
     if (p) UnmapViewOfFile(p);
     CloseHandle(xs);
 }
+/* review 244 L2/L4: a creator killed with TerminateProcess while another process holds the name, a third process that
+ * reaches the file through that non-creator holder, a cross-process DuplicateHandle, and a creator that dies while it
+ * initialises the record */
+static void test_file_section_holders(void)
+{
+    WCHAR tmp[MAX_PATH], fn[MAX_PATH];
+    char a[96];
+    GetTempPathW(MAX_PATH, tmp); GetTempFileNameW(tmp, L"fsd", 0, fn);
+    SECURITY_ATTRIBUTES inh = { sizeof inh, NULL, TRUE };
+    HANDLE f = CreateFileW(fn, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &inh, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    if (f == INVALID_HANDLE_VALUE) return;
+    HANDLE ea = CreateEventW(NULL, TRUE, FALSE, L"TitaniaFsecDeadA"), eb = CreateEventW(NULL, TRUE, FALSE, L"TitaniaFsecDeadB"), go = CreateEventW(NULL, TRUE, FALSE, L"TitaniaFsecDeadGo");
+    snprintf(a, sizeof a, "fsecdeadA %p", (void *)f);
+    HANDLE pa = (HANDLE)(ULONG_PTR)run(a, TRUE, NULL, 0);
+    CHECK(pa != (HANDLE)0xDEAD && WaitForSingleObject(ea, 20000) == WAIT_OBJECT_0);
+    HANDLE pb = (HANDLE)(ULONG_PTR)run("fsecdeadB", FALSE, NULL, 0);
+    CHECK(pb != (HANDLE)0xDEAD && WaitForSingleObject(eb, 20000) == WAIT_OBJECT_0);
+    /* the creator dies without closing anything: its entry in the holder list stays, stale */
+    CHECK(TerminateProcess(pa, 9) && WaitForSingleObject(pa, 20000) == WAIT_OBJECT_0);
+    CloseHandle(pa);
+    /* (b) a third process reaches the file through B, the only live holder (bug class: only /proc/self was tried) */
+    DWORD c = finish(run("fsecthird", FALSE, NULL, 0));
+    if (c) printf("fsecthird child exit %lu\n", c);
+    CHECK(c == 0);
+    /* (a) and this process: past two dead entries (A killed, the third process exited) to B */
+    HANDLE s = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, L"TitaniaFsecDead");
+    char *p = s ? (char *)MapViewOfFile(s, FILE_MAP_ALL_ACCESS, 0, 0, 0) : NULL;
+    CHECK(p && !strcmp(p, "alive") && !strcmp(p + 100, "B") && !strcmp(p + 200, "C"));
+    if (p) strcpy(p + 300, "parent");
+    SetEvent(go);
+    c = finish((DWORD)(ULONG_PTR)pb);
+    if (c) printf("fsecdeadB child exit %lu\n", c);
+    CHECK(c == 0);
+    /* B gone: we are the last holder; with our handle the name goes, a new creator gets a fresh section */
+    if (p) UnmapViewOfFile(p);
+    if (s) CloseHandle(s);
+    SetLastError(0xdeadbeef);
+    CHECK(!OpenFileMappingW(FILE_MAP_READ, FALSE, L"TitaniaFsecDead") && GetLastError() == ERROR_FILE_NOT_FOUND);
+    SetLastError(0xdeadbeef);
+    s = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x1000, L"TitaniaFsecDead");
+    CHECK(s && GetLastError() == ERROR_SUCCESS);
+    p = s ? (char *)MapViewOfFile(s, FILE_MAP_READ, 0, 0, 0) : NULL;
+    CHECK(p && !p[0] && !p[100]);   /* zero-filled: not the old file's data */
+    if (p) UnmapViewOfFile(p);
+    CloseHandle(s);
+    CloseHandle(ea); CloseHandle(eb); CloseHandle(go);
+
+    /* (c) DuplicateHandle of a file section into another process: the source closes, the duplicate keeps the
+     * section and its name (hbroker's export of the file and a hold of its own) */
+    SetFilePointer(f, 0, NULL, FILE_BEGIN);
+    DWORD n; CHECK(WriteFile(f, "dup", 4, &n, NULL));
+    s = CreateFileMappingW(f, NULL, PAGE_READWRITE, 0, 0x1000, L"TitaniaFsecDup");
+    p = s ? (char *)MapViewOfFile(s, FILE_MAP_READ, 0, 0, 0) : NULL;
+    CHECK(p && !strcmp(p, "dup"));
+    HANDLE box = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, L"TitaniaFsecDupBox");
+    ULONG64 *b = box ? (ULONG64 *)MapViewOfFile(box, FILE_MAP_WRITE, 0, 0, 0) : NULL;
+    HANDLE dgo = CreateEventW(NULL, TRUE, FALSE, L"TitaniaFsecDupGo");
+    CHECK(b && dgo);
+    HANDLE pd = (HANDLE)(ULONG_PTR)run("fsecdup", FALSE, NULL, 0), hc = NULL;
+    CHECK(pd != (HANDLE)0xDEAD && DuplicateHandle(GetCurrentProcess(), s, pd, &hc, 0, FALSE, DUPLICATE_SAME_ACCESS) && hc);
+    if (b) b[0] = (ULONG64)(ULONG_PTR)hc;
+    CloseHandle(s);   /* before the child uses its duplicate */
+    SetEvent(dgo);
+    c = finish((DWORD)(ULONG_PTR)pd);
+    if (c) printf("fsecdup child exit %lu\n", c);
+    CHECK(c == 0);
+    CHECK(p && !strcmp(p + 64, "child"));   /* its write, through our view of the one file */
+    SetLastError(0xdeadbeef);
+    CHECK(!OpenFileMappingW(FILE_MAP_READ, FALSE, L"TitaniaFsecDup") && GetLastError() == ERROR_FILE_NOT_FOUND);   /* every handle closed */
+    if (p) UnmapViewOfFile(p);
+    if (b) UnmapViewOfFile(b);
+    CloseHandle(box); CloseHandle(dgo);
+
+    /* a creator that dies while it initialises the record (L2: an opener blocked on the creator's lock then took the
+     * resized record without its mode or magic for a 4 KiB zero-filled pagefile section): every open fails with
+     * ERROR_FILE_NOT_FOUND, also the ones that waited for the dead creator, and the name is free afterwards */
+    snprintf(a, sizeof a, "fsecdieinit %p", (void *)f);
+    HANDLE pi = (HANDLE)(ULONG_PTR)run(a, TRUE, NULL, 0);
+    CHECK(pi != (HANDLE)0xDEAD);
+    BOOL blocked = FALSE, wrong = FALSE;
+    for (DWORD t0 = GetTickCount(); pi != (HANDLE)0xDEAD && GetTickCount() - t0 < 20000;) {
+        BOOL dead = WaitForSingleObject(pi, 0) == WAIT_OBJECT_0;
+        DWORD t1 = GetTickCount();
+        SetLastError(0xdeadbeef);
+        HANDLE o = OpenFileMappingW(FILE_MAP_READ, FALSE, L"TitaniaDieFsecInit");
+        if (GetTickCount() - t1 >= 200) blocked = TRUE;   /* waited for the creator */
+        if (o || GetLastError() != ERROR_FILE_NOT_FOUND) { wrong = TRUE; if (o) CloseHandle(o); break; }
+        if (dead) break;
+    }
+    CHECK(!wrong);
+    if (!blocked) printf("fsecdieinit: no open waited for the creator (slow start), the L2 race was not exercised\n");
+    c = finish((DWORD)(ULONG_PTR)pi);
+    CHECK(c == 77);
+    SetLastError(0xdeadbeef);
+    CHECK(!OpenFileMappingW(FILE_MAP_READ, FALSE, L"TitaniaDieFsecInit") && GetLastError() == ERROR_FILE_NOT_FOUND);
+    SetLastError(0xdeadbeef);
+    s = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x2000, L"TitaniaDieFsecInit");
+    CHECK(s && GetLastError() == ERROR_SUCCESS);
+    p = s ? (char *)MapViewOfFile(s, FILE_MAP_WRITE, 0, 0, 0x2000) : NULL;   /* its own size, not the dead record's */
+    CHECK(p != NULL);
+    if (p) UnmapViewOfFile(p);
+    CloseHandle(s);
+    CloseHandle(f);
+}
 static void test_many_shared(void)
 {
     LONG64 med[4], worst[4], cpu[4], idle = -1;
@@ -1168,6 +1323,7 @@ int main(int argc, char **argv)
         test_timer_lag();
         test_inherited_name();
         test_file_sections();
+        test_file_section_holders();
         int rc = xt_a("", TRUE);   /* timers and a private namespace with a child of this architecture */
         if (rc) printf("timers: %d\n", rc);
         CHECK(rc == 0);

@@ -412,6 +412,9 @@ static WINAPI NTSTATUS tt_NtCreateSectionEx(HANDLE *out, DWORD access, const OA 
     SA sa = { sizeof sa, oa ? oa->SecurityDescriptor : NULL, oa && (oa->Attributes & OBJ_INHERIT) };
     HANDLE h = cfm(file ? file : INVALID_HANDLE_VALUE, &sa, prot | (attrs & (SEC_COMMIT | SEC_RESERVE)), (DWORD)(size >> 32), (DWORD)size,
                    n.empty() ? NULL : (const WCHAR *)n.c_str());
+    /* the name belongs to another type (kernel32's ERROR_INVALID_HANDLE; the file handle was checked above), as
+     * ntdll_obj.cpp's created() maps it (review 244 L3: STATUS_INVALID_HANDLE) */
+    if (!h && !n.empty() && tt_get_last_error() == ERROR_INVALID_HANDLE) return ST_OBJECT_TYPE_MISMATCH;
     if (!h) return from_error(tt_get_last_error());
     if (tt_get_last_error() == ERROR_ALREADY_EXISTS && !(oa && (oa->Attributes & OBJ_OPENIF))) { tt_handle_close(h); return ST_OBJECT_NAME_COLLISION; }
     bool existed = tt_get_last_error() == ERROR_ALREADY_EXISTS;
@@ -431,6 +434,7 @@ static WINAPI NTSTATUS tt_NtOpenSection(HANDLE *out, DWORD access, const OA *oa)
     API(ofm, "kernel32", OpenFileMappingW, HANDLE (WINAPI *OpenFileMappingW_t)(DWORD, BOOL, const WCHAR *));
     KeepLastError keep;
     HANDLE h = ofm(access, (oa->Attributes & OBJ_INHERIT) != 0, (const WCHAR *)n.c_str());
+    if (!h && tt_get_last_error() == ERROR_INVALID_HANDLE) return ST_OBJECT_TYPE_MISMATCH;   /* another type's name (review 244 L3) */
     if (!h) return from_error(tt_get_last_error());
     *out = h;
     return ST_SUCCESS;
