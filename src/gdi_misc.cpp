@@ -403,8 +403,31 @@ static WINAPI int tt_ExtEscape(HDC h, int esc, int n, const void *in, int on, vo
 static WINAPI BOOL tt_GetICMProfileW(HDC h, DWORD *n, LPWSTR name) { (void)h; (void)n; (void)name; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
 static WINAPI BOOL tt_GetICMProfileA(HDC h, DWORD *n, LPSTR name) { (void)h; (void)n; (void)name; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
 static WINAPI int tt_SetICMMode(HDC h, int m) { (void)h; return m == 1 ? 1 : 0; }
-static WINAPI BOOL tt_GetDeviceGammaRamp(HDC dc, WORD *r) { (void)dc; if (!r) return FALSE; for (int c = 0; c < 3; c++) for (int i = 0; i < 256; i++) r[c * 256 + i] = (WORD)(i * 257); return TRUE; }
-static WINAPI BOOL tt_SetDeviceGammaRamp(HDC dc, const WORD *r) { (void)dc; (void)r; return TRUE; }
+/* Gamma ramps. Wayland gives ordinary clients no gamma control, and Titania never changes the user's
+   display gamma globally, so the ramp in effect is always the identity: GetDeviceGammaRamp reports it,
+   SetDeviceGammaRamp accepts a ramp that maps every 8-bit level to itself (a game restoring the ramp it
+   saved, i*257 or i<<8) and fails any other one, as Windows does on a device without gamma support.
+   D3D gamma (IDirect3DDevice9::SetGammaRamp, IDXGIOutput::SetGammaControl) is DXVK's own, in its
+   swap chain. Only DCs of the display have a ramp: not metafiles or printers. */
+static bool gamma_dc_ok(HDC h)
+{
+    gdi_guard g;
+    gdi_dc *dc = gdi_get_dc(h);
+    return dc && dc->kind != 4 && dc->kind != 5 && dc->kind != 6 && !dc->print;
+}
+static WINAPI BOOL tt_GetDeviceGammaRamp(HDC dc, WORD *r)
+{
+    if (!r || !gamma_dc_ok(dc)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    for (int c = 0; c < 3; c++) for (int i = 0; i < 256; i++) r[c * 256 + i] = (WORD)(i * 257);
+    return TRUE;
+}
+static WINAPI BOOL tt_SetDeviceGammaRamp(HDC dc, const WORD *r)
+{
+    if (!r || !gamma_dc_ok(dc)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    for (int i = 0; i < 3 * 256; i++)
+        if ((r[i] >> 8) != (i & 255)) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+    return TRUE;
+}
 static WINAPI BOOL tt_GdiIsMetaPrintDC(HDC h) { (void)h; return FALSE; }
 
 static WINAPI BOOL tt_GetColorAdjustment(HDC h, void *ca) { (void)h; if (ca) memset(ca, 0, 24); return TRUE; }

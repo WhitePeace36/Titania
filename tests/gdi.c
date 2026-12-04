@@ -943,6 +943,48 @@ static void test_robust_r2(void)
     DeleteObject(SelectObject(dc, oldf));
     DeleteDC(dc);
 }
+/* Gamma ramps: no gamma control on Wayland, never the user's display: the identity is reported, a
+   ramp keeping every 8-bit level is accepted, any other one fails; metafile/NULL DCs and NULL ramps fail. */
+static void test_gamma_ramp(void)
+{
+    static WORD ramp[3 * 256], ramp2[3 * 256];
+    HDC screen = GetDC(NULL), mem = CreateCompatibleDC(NULL), emf = CreateEnhMetaFileW(NULL, NULL, NULL, NULL);
+    int i;
+    memset(ramp, 0xcc, sizeof(ramp));
+    CHECK(GetDeviceGammaRamp(screen, ramp));
+    for (i = 0; i < 3 * 256; i++) if (ramp[i] != (WORD)((i & 255) * 257)) break;
+    CHECK(i == 3 * 256);
+    CHECK(GetDeviceGammaRamp(mem, ramp2));
+    CHECK(!memcmp(ramp, ramp2, sizeof(ramp)));
+    CHECK(SetDeviceGammaRamp(screen, ramp));                    /* restoring the saved ramp */
+    for (i = 0; i < 3 * 256; i++) ramp2[i] = (WORD)((i & 255) << 8);
+    CHECK(SetDeviceGammaRamp(screen, ramp2));                   /* i << 8: same 8-bit levels */
+    for (i = 0; i < 3 * 256; i++) ramp2[i] = (WORD)((i & 255) * 257 + 255 - (i & 255));
+    CHECK(SetDeviceGammaRamp(screen, ramp2));                   /* top of each level's range */
+    ramp2[511] = 0xfeff;                                        /* green 255 -> 254: a real change */
+    SetLastError(0xdeadbeef);
+    CHECK(!SetDeviceGammaRamp(screen, ramp2));
+    CHECK(GetLastError() != 0xdeadbeef);
+    for (i = 0; i < 3 * 256; i++) ramp2[i] = (WORD)min(65535, (i & 255) * 257 * 2);  /* brighter */
+    CHECK(!SetDeviceGammaRamp(screen, ramp2));
+    memset(ramp2, 0, sizeof(ramp2));                            /* all black */
+    CHECK(!SetDeviceGammaRamp(screen, ramp2));
+    memset(ramp2, 0xff, sizeof(ramp2));                         /* all white */
+    CHECK(!SetDeviceGammaRamp(screen, ramp2));
+    CHECK(GetDeviceGammaRamp(screen, ramp2));                   /* still the identity */
+    CHECK(!memcmp(ramp, ramp2, sizeof(ramp)));
+    CHECK(!GetDeviceGammaRamp(screen, NULL));
+    CHECK(!SetDeviceGammaRamp(screen, NULL));
+    CHECK(!GetDeviceGammaRamp(NULL, ramp2));
+    CHECK(!SetDeviceGammaRamp(NULL, ramp));
+    CHECK(!GetDeviceGammaRamp((HDC)(ULONG_PTR)0xdead0, ramp2));
+    CHECK(!GetDeviceGammaRamp(emf, ramp2));
+    CHECK(!SetDeviceGammaRamp(emf, ramp));
+    DeleteEnhMetaFile(CloseEnhMetaFile(emf));
+    DeleteDC(mem);
+    ReleaseDC(NULL, screen);
+}
+
 int main(void)
 {
     /* stock objects */
@@ -1302,6 +1344,7 @@ int main(void)
     test_huge_shapes();
     test_robust_r2();
     test_huge_window_surface();
+    test_gamma_ramp();
     if (!fails) printf("GDI OK\n");
     return fails;
 }
