@@ -623,6 +623,15 @@ static DWORD best_interface(const sockaddr_storage &dst, socklen_t dl, DWORD *id
         }
     return ERR_FILE_NOT_FOUND;
 }
+uint64_t tt_netlist_route_speed(const sockaddr *dst, unsigned dstlen)
+{
+    sockaddr_storage s = {}; DWORD idx = 0;
+    if (dstlen > sizeof s) return 0;
+    memcpy(&s, dst, dstlen);
+    if (best_interface(s, dstlen, &idx) != NO_ERROR_) return 0;
+    for (const ifc &i : interfaces()) if (i.index == idx) return i.speed ? i.speed : 1;
+    return 0;
+}
 static WINAPI DWORD tt_GetBestInterface(DWORD dst, DWORD *idx)
 {
     if (!idx) return ERR_INVALID_PARAMETER;
@@ -773,8 +782,9 @@ static WINAPI DWORD tt_GetBestRoute2(const uint64_t *luid, DWORD index, const SO
     put_inet(best_src, fam, src, fam == AF_INET6 && src[0] == 0xFE && (src[1] & 0xC0) == 0x80 ? out->index : 0);
     return NO_ERROR_;
 }
-static WINAPI DWORD tt_IpReleaseAddress(void *a) { (void)a; return ERR_NOT_SUPPORTED; }
-static WINAPI DWORD tt_IpRenewAddress(void *a) { (void)a; return ERR_NOT_SUPPORTED; }
+/* the host's DHCP client owns the lease; a Windows program cannot drive it */
+static WINAPI DWORD tt_IpReleaseAddress(void *a) { return a ? ERR_NOT_SUPPORTED : ERR_INVALID_PARAMETER; }
+static WINAPI DWORD tt_IpRenewAddress(void *a) { return a ? ERR_NOT_SUPPORTED : ERR_INVALID_PARAMETER; }
 
 /* ------------------------------------------------------------------ change notifications */
 

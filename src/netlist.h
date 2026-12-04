@@ -27,6 +27,9 @@ struct tt_netlist_if {
 };
 /* the connected adapters (loopback excluded), in interface order */
 std::vector<tt_netlist_if> tt_netlist_connected();
+/* the link speed (bits/s) of the interface a packet to dst leaves by; 0 when no route leads there */
+struct sockaddr;
+uint64_t tt_netlist_route_speed(const struct sockaddr *dst, unsigned dstlen);
 /* fn(ctx) once, on the IP Helper monitor thread (a Windows thread), at the next change of addresses or of
  * an adapter's connected state */
 void tt_iphlp_on_addr_change(void (*fn)(void *), void *ctx);

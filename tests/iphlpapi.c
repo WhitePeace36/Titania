@@ -381,6 +381,23 @@ static void conversions(void)
     MIB_IPFORWARDROW fr = { 0 };
     CHECK(CreateIpForwardEntry(&fr) == ERROR_ACCESS_DENIED && CreateIpForwardEntry(NULL) == ERROR_INVALID_PARAMETER);
     CHECK(SetIpTTL(64) == ERROR_ACCESS_DENIED);
+    CHECK(DeleteIPAddress(1) == ERROR_ACCESS_DENIED && FlushIpNetTable(lo) == ERROR_ACCESS_DENIED);
+    CHECK(CreateProxyArpEntry(htonl(0x0A000001), 0xFFFFFFFF, lo) == ERROR_ACCESS_DENIED && DeleteProxyArpEntry(htonl(0x0A000001), 0xFFFFFFFF, lo) == ERROR_ACCESS_DENIED);
+    HANDLE rh = NULL; OVERLAPPED rov = { 0 }; DWORD rcount = 0;
+    CHECK(EnableRouter(&rh, &rov) == ERROR_ACCESS_DENIED && UnenableRouter(&rov, &rcount) == ERROR_ACCESS_DENIED);
+    /* DHCP leases belong to the host's DHCP client */
+    IP_ADAPTER_INDEX_MAP im = { lo, L"lo" };
+    CHECK(IpReleaseAddress(&im) == ERROR_NOT_SUPPORTED && IpRenewAddress(&im) == ERROR_NOT_SUPPORTED);
+    CHECK(IpReleaseAddress(NULL) == ERROR_INVALID_PARAMETER && IpRenewAddress(NULL) == ERROR_INVALID_PARAMETER);
+    /* the Windows 2000 packet filter: creating an interface needs administrator rights, so no handle exists */
+    typedef DWORD (WINAPI *pf1_t)(HANDLE);
+    typedef DWORD (WINAPI *pfbind_t)(HANDLE, int, BYTE *);
+    HMODULE ip = GetModuleHandleA("iphlpapi.dll");
+    pf1_t pdel = (pf1_t)(void *)GetProcAddress(ip, "_PfDeleteInterface@4"), punbind = (pf1_t)(void *)GetProcAddress(ip, "_PfUnBindInterface@4");
+    pfbind_t pbind = (pfbind_t)(void *)GetProcAddress(ip, "_PfBindInterfaceToIPAddress@12");
+    BYTE a4[4] = { 127, 0, 0, 1 };
+    CHECK(pdel && punbind && pbind);
+    if (pdel && punbind && pbind) CHECK(pdel(NULL) == ERROR_INVALID_HANDLE && punbind(NULL) == ERROR_INVALID_HANDLE && pbind(NULL, 0, a4) == ERROR_INVALID_HANDLE);
 }
 
 /* ICMP echo over loopback */
@@ -388,6 +405,10 @@ static int apc_calls;
 static void NTAPI on_echo(PVOID ctx, PIO_STATUS_BLOCK iosb, ULONG reserved) { (void)iosb; (void)reserved; if (ctx == (PVOID)0x1234) apc_calls++; }
 static void icmp(void)
 {
+    /* icmp.dll: the pre-Vista home of the ICMP API, now iphlpapi's */
+    HMODULE im = LoadLibraryA("icmp.dll");
+    CHECK(im && GetProcAddress(im, "IcmpCreateFile") == GetProcAddress(GetModuleHandleA("iphlpapi.dll"), "IcmpCreateFile"));
+    CHECK(im && GetProcAddress(im, "IcmpSendEcho2") && GetProcAddress(im, "IcmpParseReplies") && GetProcAddress(im, "IcmpCloseHandle"));
     HANDLE h = IcmpCreateFile();
     CHECK(h != INVALID_HANDLE_VALUE);
     char req[] = "titania ping", reply[sizeof(ICMP_ECHO_REPLY) + sizeof req + 64];

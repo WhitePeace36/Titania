@@ -162,6 +162,35 @@ static int count_networks(INetworkListManager *m, NLM_ENUM_NETWORK f)
 
 /* ------------------------------------------------------------------ API cases on the host */
 
+/* sensapi agrees with the Network List Manager: alive while an adapter other than loopback is connected */
+typedef struct { DWORD dwSize, dwFlags, dwInSpeed, dwOutSpeed; } QOC;
+static void sensapi(int up)
+{
+    HMODULE h = LoadLibraryA("sensapi.dll");
+    BOOL (WINAPI *alive)(DWORD *) = (void *)GetProcAddress(h, "IsNetworkAlive");
+    BOOL (WINAPI *reach_a)(const char *, QOC *) = (void *)GetProcAddress(h, "IsDestinationReachableA");
+    BOOL (WINAPI *reach_w)(const WCHAR *, QOC *) = (void *)GetProcAddress(h, "IsDestinationReachableW");
+    CHECK(h && alive && reach_a && reach_w);
+    if (!alive || !reach_a || !reach_w) return;
+    DWORD f = 7;
+    SetLastError(0xdead);
+    BOOL r = alive(&f);
+    CHECK(r == (up ? TRUE : FALSE) && f == (up ? 1u /* NETWORK_ALIVE_LAN */ : 0u) && GetLastError() == 0);
+    SetLastError(0xdead);
+    CHECK(!alive(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* loopback is always routed: as an address, a name, a URL with port and credentials, a UNC name, IPv6 */
+    QOC q; memset(&q, 0xcc, sizeof q);
+    CHECK(reach_a("127.0.0.1", &q) && q.dwSize == sizeof q && q.dwFlags == 1 && q.dwInSpeed && q.dwInSpeed == q.dwOutSpeed);
+    CHECK(reach_a("localhost", NULL) && reach_a("localhost:443", NULL) && reach_a("127.0.0.1:8080", NULL));
+    CHECK(reach_w(L"http://user:pw@127.0.0.1:8080/path?x=1", NULL) && reach_w(L"\\\\127.0.0.1\\share", NULL));
+    CHECK(reach_w(L"[::1]", NULL) == reach_w(L"::1", NULL) && reach_w(L"http://[::1]:80/", NULL) == reach_w(L"::1", NULL));   /* brackets stripped; ::1 may be absent in a sandbox */
+    SetLastError(0xdead);
+    CHECK(!reach_a(NULL, &q) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdead);
+    CHECK(!reach_w(L"", NULL) && GetLastError() == ERROR_HOST_UNREACHABLE);
+    SetLastError(0xdead);
+    CHECK(!reach_w(L"http:///nohost", NULL) && GetLastError() == ERROR_HOST_UNREACHABLE);
+}
 static void api(void)
 {
     INetworkListManager *m = manager();
@@ -193,6 +222,7 @@ static void api(void)
     CHECK(!!(c & (NLM_CONNECTIVITY_IPV4_INTERNET | NLM_CONNECTIVITY_IPV6_INTERNET)) == (bi == VARIANT_TRUE));
     CHECK(count_networks(m, NLM_ENUM_NETWORK_CONNECTED) == up && count_networks(m, NLM_ENUM_NETWORK_ALL) == up);
     CHECK(count_networks(m, NLM_ENUM_NETWORK_DISCONNECTED) == 0);
+    sensapi(up);
 
     /* every connection: its adapter is an up adapter; its network and the ID lookups agree */
     IEnumNetworkConnections *ec = NULL;
@@ -434,6 +464,7 @@ static void check_state(INetworkListManager *m, int carrier, int internet)
     VARIANT_BOOL b = 7;
     CHECK(INetworkListManager_IsConnectedToInternet(m, &b) == S_OK && b == (internet ? VARIANT_TRUE : VARIANT_FALSE));
     CHECK(count_networks(m, NLM_ENUM_NETWORK_CONNECTED) == 1 + 2 * carrier);   /* tvc1 has the carrier too */
+    sensapi(1);   /* tvd0 is up either way */
 }
 /* a single-threaded apartment that subscribes and pumps messages until sta_stop */
 static DWORD WINAPI sta_thread(void *arg)
