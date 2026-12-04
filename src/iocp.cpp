@@ -55,6 +55,7 @@ struct port {
     waiter *waiters = nullptr;           /* most recent first */
     bool closed = false;                 /* its last handle was closed: waiters return ERROR_ABANDONED_WAIT_0 */
     tt_object *obj = nullptr;            /* the port object (u.iocp.queued mirrors count) */
+    tt_iocp_sink_fn sink = nullptr;      /* a thread pool's port: packets go to it, not to the queue */
     ~port() { free(ring); }
 };
 port *port_of(tt_object *o) { return o && o->type == TT_OBJ_IOCP ? (port *)o->u.iocp.port : NULL; }
@@ -200,6 +201,7 @@ void tt_iocp_post(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR
 {
     port *p = port_of(o);
     if (!p) return;
+    if (p->sink) { p->sink(key, ov, status, bytes); return; }
     packet pk = { key, ov, status, bytes };
     port_lock(p);
     waiter *w = p->waiters;
@@ -217,6 +219,35 @@ void tt_iocp_post(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR
     __atomic_store_n(&w->state, (uint32_t)W_PACKET, __ATOMIC_RELEASE);
     port_unlock(p);
     wake_thread(t);
+}
+/* threadpool.cpp: the port of thread-pool I/O (CreateThreadpoolIo, BindIoCompletionCallback). It has no handle,
+ * so only completions of the files bound to it reach it, and each goes straight to sink (on the completing thread:
+ * no thread waits on a queue, a completion costs no extra thread switch) */
+tt_object *tt_iocp_new_sink(tt_iocp_sink_fn sink)
+{
+    tt_object *o = tt_object_new(TT_OBJ_IOCP);
+    port *p = new port();
+    p->obj = o; p->sink = sink;
+    o->u.iocp.port = p;
+    return o;
+}
+/* binds a file or socket handle to port with key, as CreateIoCompletionPort does: 0, or the error (an invalid
+ * handle, one bound to a port already) */
+DWORD tt_iocp_bind(HANDLE file, tt_object *port_obj, ULONG_PTR key)
+{
+    static pthread_mutex_t bind_lock = PTHREAD_MUTEX_INITIALIZER;
+    tt::Ref f = file && file != (HANDLE)(LONG_PTR)-1 ? tt::handle(file, 0) : tt::Ref();
+    if (!f || (f->type != TT_OBJ_FILE && f->type != TT_OBJ_SOCKET)) return ERROR_INVALID_HANDLE;
+    pthread_mutex_lock(&bind_lock);
+    DWORD err = 0;
+    if (__atomic_load_n(&f->port, __ATOMIC_ACQUIRE)) err = ERROR_INVALID_PARAMETER;
+    else {
+        __atomic_add_fetch(&port_obj->refs, 1, __ATOMIC_ACQ_REL);   /* the association's reference (sync.cpp drops it) */
+        f->port_key = key;
+        __atomic_store_n(&f->port, port_obj, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&bind_lock);
+    return err;
 }
 void tt_iocp_destroy(tt_object *o) { delete port_of(o); o->u.iocp.port = NULL; }
 /* sync.cpp: the last handle of the port was closed: threads waiting on it return */

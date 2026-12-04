@@ -1,6 +1,6 @@
 /*
- * Vista+ thread pool (CreateThreadpoolWork/Timer/Wait, cleanup groups, callback instances) and
- * the legacy QueueUserWorkItem / timer-queue / RegisterWaitForSingleObject APIs built on it.
+ * Vista+ thread pool (CreateThreadpoolWork/Timer/Wait/Io, cleanup groups, callback instances) and
+ * the legacy QueueUserWorkItem / timer-queue / RegisterWaitForSingleObject / BindIoCompletionCallback APIs built on it.
  *
  * Workers are ordinary Titania threads (CreateThread), so callbacks run with a TEB like any PE
  * thread. Each pool (the default one, CreateThreadpool's) has its own queue and workers, started on demand
@@ -16,6 +16,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <deque>
+#include <unordered_map>
 #include <vector>
 
 void tt_mutex_give_back(tt_object *o, bool abandoned);   /* sync.cpp: the owner releases it once; abandoned: WAIT_ABANDONED for the next */
@@ -58,6 +59,9 @@ struct item_owner {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t idle = PTHREAD_COND_INITIALIZER;
     int queued = 0, running = 0;
+    int started = 0;   /* thread-pool I/O: StartThreadpoolIo'd operations whose completion has not come (outstanding too) */
+    int skipped = 0;   /* thread-pool I/O: completions WaitForThreadpoolIoCallbacks(TRUE) cancelled, dropped when they come */
+    void (*free_arg)(void *) = nullptr;   /* frees a dropped job's argument (thread-pool I/O: its completion) */
     struct cleanup_group *group = nullptr;
     HMODULE race_dll = nullptr;
     void (*run)(item_owner *, instance *, void *) = nullptr;   /* invoke the PE callback */
@@ -73,12 +77,13 @@ struct item_owner {
 };
 /* the pool object whose callback this thread runs (Close* from inside it must not wait for itself) */
 __thread item_owner *tp_current;
-enum { DONE_QUEUED, DONE_RUNNING };
+enum { DONE_QUEUED, DONE_RUNNING, DONE_STARTED };
+bool outstanding(const item_owner *o) { return o->queued || o->running || o->started; }   /* o->lock held */
 void owner_done(item_owner *o, int what)
 {
     pthread_mutex_lock(&o->lock);
-    if (what == DONE_RUNNING) o->running--; else o->queued--;
-    bool idle = !o->queued && !o->running, reap = idle && o->closed;
+    if (what == DONE_RUNNING) o->running--; else if (what == DONE_QUEUED) o->queued--; else if (o->started > 0) o->started--;
+    bool idle = !outstanding(o), reap = idle && o->closed;
     /* (drop: an unregister from the object's own callback waits for the others to return, not for idle) */
     if ((idle || o->drop) && !reap) pthread_cond_broadcast(&o->idle);   /* under the lock: a closer woken by it frees o */
     pthread_mutex_unlock(&o->lock);
@@ -93,8 +98,8 @@ bool close_async(item_owner *o, int *others = nullptr)
     pthread_mutex_lock(&o->lock);
     bool was = o->closed;   /* closed before: owner_done reaps it (review 246 M1: a second close of an idle one freed it twice) */
     o->closed = true;
-    bool idle = !was && !o->queued && !o->running;
-    if (others) *others = o->queued + o->running - (tp_current == o ? 1 : 0);
+    bool idle = !was && !outstanding(o);
+    if (others) *others = o->queued + o->running + o->started - (tp_current == o ? 1 : 0);
     pthread_mutex_unlock(&o->lock);
     if (idle) o->destroy(o);
     return idle;
@@ -180,7 +185,7 @@ DWORD WINAPI worker_main(void *arg)
         pthread_mutex_unlock(&q_lock);
         item_owner *o = j.owner;
         pthread_mutex_lock(&o->lock); o->queued--; o->running++; bool drop = o->drop; pthread_mutex_unlock(&o->lock);
-        if (drop) { owner_done(o, DONE_RUNNING); pthread_mutex_lock(&q_lock); continue; }   /* (may free o) */
+        if (drop) { if (o->free_arg) o->free_arg(j.arg); owner_done(o, DONE_RUNNING); pthread_mutex_lock(&q_lock); continue; }   /* (may free o) */
         instance in; in.owner = o; in.pool = p;
         tp_current = o;
         o->run(o, &in, j.arg);
@@ -247,7 +252,7 @@ void submit(item_owner *o, void *arg, tp_pool *pool = nullptr, bool counted = fa
     if (!counted) { pthread_mutex_lock(&o->lock); o->queued++; pthread_mutex_unlock(&o->lock); }
     else {   /* a fire counted before a cancel (review 235 L3): dropped here, as a worker would (may free o) */
         pthread_mutex_lock(&o->lock); bool drop = o->drop; pthread_mutex_unlock(&o->lock);
-        if (drop) { owner_done(o, DONE_QUEUED); return; }
+        if (drop) { if (o->free_arg) o->free_arg(arg); owner_done(o, DONE_QUEUED); return; }
     }
     pthread_mutex_lock(&q_lock);
     tp_pool *p = pool ? pool : o->pool ? o->pool : default_pool_get();
@@ -266,7 +271,10 @@ void cancel_queued(item_owner *o)
     pthread_mutex_lock(&q_lock);
     tp_pool *p = o->pool ? o->pool : default_pool_get();
     for (auto it = p->jobs.begin(); it != p->jobs.end();) {
-        if (it->owner == o) { it = p->jobs.erase(it); pthread_mutex_lock(&o->lock); o->queued--; pthread_mutex_unlock(&o->lock); }
+        if (it->owner == o) {
+            if (o->free_arg) o->free_arg(it->arg);
+            it = p->jobs.erase(it); pthread_mutex_lock(&o->lock); o->queued--; pthread_mutex_unlock(&o->lock);
+        }
         else ++it;
     }
     pthread_mutex_unlock(&q_lock);
@@ -281,7 +289,7 @@ void wait_idle(item_owner *o, bool cancel)
 {
     if (cancel) cancel_queued(o);
     pthread_mutex_lock(&o->lock);
-    while (o->queued || o->running) pthread_cond_wait(&o->idle, &o->lock);
+    while (outstanding(o)) pthread_cond_wait(&o->idle, &o->lock);
     pthread_mutex_unlock(&o->lock);
 }
 
@@ -824,6 +832,138 @@ static WINAPI void tt_WaitForThreadpoolWaitCallbacks(wait_state *w, BOOL cancel)
 static void close_wait_async(wait_state *w, int *others) { wait_shutdown(w); close_async(&w->owner, others); }
 static WINAPI void tt_CloseThreadpoolWait(wait_state *w) { if (w) close_wait_async(w, nullptr); }
 
+/* ------------------------------------------------------------------ I/O (CreateThreadpoolIo, BindIoCompletionCallback)
+ * Every bound handle is associated with one handle-less completion port (iocp.cpp tt_iocp_new_sink) whose packets
+ * come to io_sink on the completing thread, which queues the callback to the object's pool. The key is a binding id,
+ * never a pointer: a completion for a handle whose TP_IO is gone (an I/O never started, Windows' undefined case) finds
+ * nothing and is dropped instead of touching freed memory.
+ * TP_IO counts: StartThreadpoolIo adds one started operation, its completion (or CancelThreadpoolIo, for an
+ * operation that failed or completed synchronously without a packet) takes it. A completion with nothing started
+ * runs nothing (Windows: "the thread pool ignores the I/O completion"). Started operations count as outstanding:
+ * WaitForThreadpoolIoCallbacks(FALSE) waits for their callbacks, and CloseThreadpoolIo frees the object only after
+ * them (their callbacks still run); WaitForThreadpoolIoCallbacks(TRUE) cancels the queued callbacks and the started
+ * operations (their completions are dropped when they come). */
+
+struct tp_io { item_owner owner; uint64_t id = 0; };
+struct io_packet { void *ov; DWORD status; ULONG_PTR bytes; };
+struct io_binding { tp_io *io; void *legacy_fn; };   /* one of them */
+typedef void (WINAPI *TP_IO_CALLBACK)(instance *, void *, void *, ULONG, ULONG_PTR, tp_io *);
+typedef void (WINAPI *OVERLAPPED_COMPLETION)(DWORD, DWORD, void *);
+static pthread_mutex_t io_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<uint64_t, io_binding> *io_bindings;   /* io_lock */
+static uint64_t io_next_id = 1;
+static tt_object *io_port;
+
+static DWORD io_error(DWORD status)   /* the Win32 error of a completion's NTSTATUS (0: success) */
+{
+    if (!status || status == 0x103 /* STATUS_PENDING */) return 0;
+    typedef DWORD (WINAPI *conv_t)(LONG);
+    static conv_t conv = (conv_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError");
+    return conv ? conv((LONG)status) : 31 /* ERROR_GEN_FAILURE */;
+}
+static void io_free_packet(void *arg) { delete (io_packet *)arg; }
+static void run_io(item_owner *o, instance *in, void *arg)
+{
+    io_packet pk = *(io_packet *)arg; delete (io_packet *)arg;
+    ((TP_IO_CALLBACK)o->cb)(in, o->ctx, pk.ov, io_error(pk.status), pk.bytes, (tp_io *)o);
+}
+/* BindIoCompletionCallback's callbacks share one owner; the routine travels with the packet */
+struct legacy_io_packet { io_packet pk; void *fn; };
+static void run_legacy_io(item_owner *, instance *, void *arg)
+{
+    legacy_io_packet q = *(legacy_io_packet *)arg; delete (legacy_io_packet *)arg;
+    ((OVERLAPPED_COMPLETION)q.fn)(io_error(q.pk.status), (DWORD)q.pk.bytes, q.pk.ov);
+}
+static item_owner make_legacy_io_owner(void) { item_owner o; o.kind = 'S'; o.run = run_legacy_io; return o; }
+static item_owner legacy_io_owner = make_legacy_io_owner();
+
+/* a completion of a bound handle (any thread, also a native one) */
+static void io_sink(ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes)
+{
+    pthread_mutex_lock(&io_lock);
+    auto it = io_bindings->find((uint64_t)key);   /* (set up before the port exists) */
+    if (it == io_bindings->end()) { pthread_mutex_unlock(&io_lock); return; }
+    io_binding b = it->second;
+    if (b.legacy_fn) {
+        pthread_mutex_unlock(&io_lock);
+        submit(&legacy_io_owner, new legacy_io_packet{ { ov, status, bytes }, b.legacy_fn });
+        return;
+    }
+    /* the TP_IO lives while io_lock is held: its destroy takes it off the map first */
+    item_owner *o = &b.io->owner;
+    pthread_mutex_lock(&o->lock);
+    bool run = false;
+    if (o->skipped) o->skipped--;
+    else if (o->started) { o->started--; o->queued++; run = true; }   /* stays outstanding: started -> queued */
+    pthread_mutex_unlock(&o->lock);
+    pthread_mutex_unlock(&io_lock);
+    if (run) submit(o, new io_packet{ ov, status, bytes }, nullptr, true);
+}
+/* binds h to the thread-pool port: 0 or the Win32 error */
+static DWORD io_bind(HANDLE h, io_binding b, uint64_t *id_out)
+{
+    pthread_mutex_lock(&io_lock);
+    if (!io_port) io_port = tt_iocp_new_sink(io_sink);
+    if (!io_bindings) io_bindings = new std::unordered_map<uint64_t, io_binding>();
+    uint64_t id = io_next_id++;
+    (*io_bindings)[id] = b;   /* before the bind: a completion may come at once */
+    pthread_mutex_unlock(&io_lock);
+    DWORD err = tt_iocp_bind(h, io_port, (ULONG_PTR)id);
+    if (err) { pthread_mutex_lock(&io_lock); io_bindings->erase(id); pthread_mutex_unlock(&io_lock); }
+    else if (id_out) *id_out = id;
+    return err;
+}
+static void destroy_io(item_owner *o)
+{
+    tp_io *io = (tp_io *)((uint8_t *)o - offsetof(tp_io, owner));
+    pthread_mutex_lock(&io_lock); io_bindings->erase(io->id); pthread_mutex_unlock(&io_lock);
+    destroy_common(o);
+    delete io;
+}
+static WINAPI tp_io *tt_CreateThreadpoolIo(HANDLE h, TP_IO_CALLBACK cb, void *ctx, const callback_env *env)
+{
+    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    tp_io *io = new tp_io();
+    io->owner.kind = 'I'; io->owner.cb = (void *)cb; io->owner.ctx = ctx; io->owner.run = run_io;
+    io->owner.destroy = destroy_io; io->owner.free_arg = io_free_packet;
+    if (DWORD err = io_bind(h, { io, nullptr }, &io->id)) { delete io; tt_set_last_error(err); return nullptr; }
+    apply_env(&io->owner, env);
+    return io;
+}
+static WINAPI void tt_StartThreadpoolIo(tp_io *io)
+{
+    if (!io) return;
+    pthread_mutex_lock(&io->owner.lock); io->owner.started++; pthread_mutex_unlock(&io->owner.lock);
+}
+/* an operation StartThreadpoolIo counted will not complete to the port (it failed, or completed synchronously on a
+ * FILE_SKIP_COMPLETION_PORT_ON_SUCCESS handle). Without one started: nothing (no count below 0) */
+static WINAPI void tt_CancelThreadpoolIo(tp_io *io)
+{
+    if (io) owner_done(&io->owner, DONE_STARTED);   /* (under the lock: never below 0; may free a closed one) */
+}
+/* the started operations' completions are dropped when they come (o->lock taken here) */
+static void io_skip_started(item_owner *o)
+{
+    pthread_mutex_lock(&o->lock); o->skipped += o->started; o->started = 0; pthread_mutex_unlock(&o->lock);
+}
+static WINAPI void tt_WaitForThreadpoolIoCallbacks(tp_io *io, BOOL cancel)
+{
+    if (!io) return;
+    if (cancel) io_skip_started(&io->owner);
+    wait_idle(&io->owner, cancel);
+}
+/* asynchronous: started operations still call back; the object goes after the last one */
+static WINAPI void tt_CloseThreadpoolIo(tp_io *io) { if (io) close_async(&io->owner); }
+
+/* the legacy pool: func(error, bytes, overlapped) for every completion of h; flags is reserved */
+static WINAPI BOOL tt_BindIoCompletionCallback(HANDLE h, OVERLAPPED_COMPLETION fn, ULONG flags)
+{
+    (void)flags;
+    DWORD err = fn ? io_bind(h, { nullptr, (void *)fn }, nullptr) : ERROR_INVALID_PARAMETER;
+    if (err) { tt_set_last_error(err); return FALSE; }
+    return TRUE;
+}
+
 /* ------------------------------------------------------------------ pools and cleanup groups */
 
 static WINAPI tp_pool *tt_CreateThreadpool(void *reserved)
@@ -901,6 +1041,7 @@ static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL 
          * was invisible to cancel_queued and ran after the call) */
         case 'W': if (cancel) { owner_drop(o); cancel_queued(o); } close_wait(o); break;
         case 'T': { tp_timer *t = (tp_timer *)((uint8_t *)o - offsetof(tp_timer, owner)); timer_arm(&t->entry, 0, 0, false); timer_forget(&t->entry); if (cancel) { owner_drop(o); cancel_queued(o); } close_wait(o); break; }
+        case 'I': if (cancel) { owner_drop(o); cancel_queued(o); io_skip_started(o); } close_wait(o); break;
         case 'A': { wait_state *w = (wait_state *)((uint8_t *)o - offsetof(wait_state, owner)); wait_shutdown(w); if (cancel) { owner_drop(o); cancel_queued(o); } close_wait(o); break; }
         default: break;
         }
@@ -1167,4 +1308,6 @@ TT_EXPORTS("kernel32", threadpool,
     TT_X(CloseThreadpool), TT_X(SetThreadpoolThreadMaximum), TT_X(SetThreadpoolThreadMinimum), TT_X(SetThreadpoolStackInformation),
     TT_X(CreateThreadpoolCleanupGroup), TT_X(CloseThreadpoolCleanupGroupMembers), TT_X(CloseThreadpoolCleanupGroup),
     TT_X(CreateTimerQueue), TT_X(CreateTimerQueueTimer), TT_X(ChangeTimerQueueTimer), TT_X(DeleteTimerQueueTimer),
-    TT_X(DeleteTimerQueueEx), TT_X(DeleteTimerQueue), TT_X(RegisterWaitForSingleObject), TT_X(UnregisterWaitEx), TT_X(UnregisterWait))
+    TT_X(DeleteTimerQueueEx), TT_X(DeleteTimerQueue), TT_X(RegisterWaitForSingleObject), TT_X(UnregisterWaitEx), TT_X(UnregisterWait),
+    TT_X(CreateThreadpoolIo), TT_X(StartThreadpoolIo), TT_X(CancelThreadpoolIo), TT_X(WaitForThreadpoolIoCallbacks),
+    TT_X(CloseThreadpoolIo), TT_X(BindIoCompletionCallback))

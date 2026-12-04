@@ -1122,6 +1122,11 @@ bool tt_spawn_thread_caller_ok(pid_t peer);   /* spawn.cpp: the peer is the proc
 /* ---- I/O completion ports (iocp.cpp); posting uses only pthread primitives, so native threads may post ---- */
 void tt_iocp_post(tt_object *port, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes);
 void tt_iocp_destroy(tt_object *port);
+/* thread-pool I/O (threadpool.cpp): a handle-less port whose packets go to sink on the completing thread (which may
+ * be a native one), and binding a file/socket handle to it (0 or the Win32 error) */
+typedef void (*tt_iocp_sink_fn)(ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes);
+tt_object *tt_iocp_new_sink(tt_iocp_sink_fn sink);
+DWORD tt_iocp_bind(HANDLE file, tt_object *port, ULONG_PTR key);
 /* finish an OVERLAPPED operation on a file/socket object: status/bytes into the OVERLAPPED, wake
  * GetOverlappedResult, set its event, queue a packet to the object's port (sync_success: the call
  * itself returns TRUE, so FILE_SKIP_COMPLETION_PORT_ON_SUCCESS applies) */

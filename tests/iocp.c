@@ -725,8 +725,191 @@ static void test_cancel_sync(void)
     CloseHandle(wr); CloseHandle(rd);
 }
 
+/* thread-pool I/O: CreateThreadpoolIo & co and BindIoCompletionCallback (Wine's kernel32/ntdll threadpool tests as
+ * the reference for the counting rules) */
+#define TP_PIPE "\\\\.\\pipe\\titania_iocp_tpio"
+static volatile LONG tp_calls; static void *tp_ov; static ULONG tp_res; static ULONG_PTR tp_bytes; static PTP_IO tp_io_seen;
+static void *tp_ctx; static DWORD tp_thread; static HANDLE tp_sem;
+static void CALLBACK tp_io_cb(PTP_CALLBACK_INSTANCE in, void *ctx, void *ov, ULONG res, ULONG_PTR bytes, PTP_IO io)
+{
+    (void)in;
+    tp_ctx = ctx; tp_ov = ov; tp_res = res; tp_bytes = bytes; tp_io_seen = io; tp_thread = GetCurrentThreadId();
+    InterlockedIncrement(&tp_calls);
+    ReleaseSemaphore(tp_sem, 1, NULL);
+}
+static DWORD WINAPI tp_waiter(void *io) { WaitForThreadpoolIoCallbacks((PTP_IO)io, FALSE); return 0; }
+static volatile LONG bind_calls; static DWORD bind_err, bind_bytes; static OVERLAPPED *bind_ov; static DWORD bind_thread;
+static void WINAPI bind_cb(DWORD err, DWORD bytes, OVERLAPPED *ov)
+{
+    bind_err = err; bind_bytes = bytes; bind_ov = ov; bind_thread = GetCurrentThreadId();
+    InterlockedIncrement(&bind_calls);
+    ReleaseSemaphore(tp_sem, 1, NULL);
+}
+static void tp_pipe(HANDLE *srv, HANDLE *cli)
+{
+    *srv = CreateNamedPipeA(TP_PIPE, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 1024, 1024, 0, NULL);
+    *cli = CreateFileA(TP_PIPE, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(*srv != INVALID_HANDLE_VALUE && *cli != INVALID_HANDLE_VALUE);
+}
+/* a 1-byte overlapped read on the server end that pends */
+static void tp_read(HANDLE srv, OVERLAPPED *ov, char *buf)
+{
+    memset(ov, 0, sizeof *ov);
+    CHECK(!ReadFile(srv, buf, 1, NULL, ov) && GetLastError() == ERROR_IO_PENDING);
+}
+static void test_threadpool_io(void)
+{
+    tp_sem = CreateSemaphoreA(NULL, 0, 100, NULL);
+    DWORD n; char buf[16]; OVERLAPPED ov;
+    /* argument checks */
+    SetLastError(0xdeadbeef); CHECK(!CreateThreadpoolIo(INVALID_HANDLE_VALUE, tp_io_cb, NULL, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!CreateThreadpoolIo(NULL, tp_io_cb, NULL, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!CreateThreadpoolIo(GetCurrentProcess(), tp_io_cb, NULL, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    HANDLE srv, cli; tp_pipe(&srv, &cli);
+    SetLastError(0xdeadbeef); CHECK(!CreateThreadpoolIo(srv, NULL, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    PTP_IO io = CreateThreadpoolIo(srv, tp_io_cb, (void *)0x1234, NULL);
+    CHECK(io != NULL);
+    /* a handle is bound once: another TP_IO, a port or BindIoCompletionCallback fail */
+    SetLastError(0xdeadbeef); CHECK(!CreateThreadpoolIo(srv, tp_io_cb, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!CreateIoCompletionPort(srv, NULL, 1, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!BindIoCompletionCallback(srv, bind_cb, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* nothing started: WaitForThreadpoolIoCallbacks returns at once, CancelThreadpoolIo does not go below 0 */
+    CancelThreadpoolIo(io);
+    WaitForThreadpoolIoCallbacks(io, FALSE);
+
+    /* a started read: the wait blocks until its callback has run; the callback gets the OVERLAPPED, NO_ERROR, the
+     * byte count, the TP_IO and the context on a pool thread */
+    StartThreadpoolIo(io);
+    tp_read(srv, &ov, buf);
+    HANDLE th = CreateThread(NULL, 0, tp_waiter, io, 0, NULL);
+    CHECK(WaitForSingleObject(th, 200) == WAIT_TIMEOUT);
+    CHECK(WriteFile(cli, "x", 1, &n, NULL) && n == 1);
+    CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0); CloseHandle(th);
+    CHECK(tp_calls == 1 && tp_ov == &ov && tp_res == NO_ERROR && tp_bytes == 1 && tp_io_seen == io && tp_ctx == (void *)0x1234);
+    CHECK(tp_thread && tp_thread != GetCurrentThreadId() && buf[0] == 'x');
+    WaitForSingleObject(tp_sem, 0);
+
+    /* a completion nothing was started for runs no callback */
+    tp_read(srv, &ov, buf);
+    CHECK(WriteFile(cli, "y", 1, &n, NULL));
+    CHECK(GetOverlappedResult(srv, &ov, &n, TRUE) && n == 1);
+    CHECK(WaitForSingleObject(tp_sem, 200) == WAIT_TIMEOUT && tp_calls == 1);
+
+    /* a failed operation: the result is the Win32 error (CancelIoEx: ERROR_OPERATION_ABORTED, 0 bytes) */
+    StartThreadpoolIo(io);
+    tp_read(srv, &ov, buf);
+    CHECK(CancelIoEx(srv, &ov));
+    CHECK(WaitForSingleObject(tp_sem, 5000) == WAIT_OBJECT_0);
+    CHECK(tp_calls == 2 && tp_ov == &ov && tp_res == ERROR_OPERATION_ABORTED && tp_bytes == 0);
+
+    /* StartThreadpoolIo then a synchronous failure: CancelThreadpoolIo takes the count back, the wait returns */
+    StartThreadpoolIo(io);
+    CancelThreadpoolIo(io);
+    th = CreateThread(NULL, 0, tp_waiter, io, 0, NULL);
+    CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0); CloseHandle(th);
+
+    /* WaitForThreadpoolIoCallbacks(TRUE): a started operation's callback never runs; the next one's does */
+    StartThreadpoolIo(io);
+    tp_read(srv, &ov, buf);
+    WaitForThreadpoolIoCallbacks(io, TRUE);
+    CHECK(WriteFile(cli, "z", 1, &n, NULL));
+    CHECK(GetOverlappedResult(srv, &ov, &n, TRUE) && n == 1 && buf[0] == 'z');
+    CHECK(WaitForSingleObject(tp_sem, 200) == WAIT_TIMEOUT && tp_calls == 2);
+    StartThreadpoolIo(io);
+    tp_read(srv, &ov, buf);
+    CHECK(WriteFile(cli, "w", 1, &n, NULL));
+    CHECK(WaitForSingleObject(tp_sem, 5000) == WAIT_OBJECT_0 && tp_calls == 3 && tp_bytes == 1);
+
+    /* two started at once: two callbacks */
+    OVERLAPPED ov2; char buf2[4];
+    StartThreadpoolIo(io); StartThreadpoolIo(io);
+    tp_read(srv, &ov, buf); tp_read(srv, &ov2, buf2);
+    CHECK(WriteFile(cli, "ab", 2, &n, NULL) && n == 2);
+    CHECK(WaitForSingleObject(tp_sem, 5000) == WAIT_OBJECT_0 && WaitForSingleObject(tp_sem, 5000) == WAIT_OBJECT_0);
+    WaitForThreadpoolIoCallbacks(io, FALSE);
+    CHECK(tp_calls == 5);
+
+    /* CloseThreadpoolIo with a started read: asynchronous, its callback still runs */
+    StartThreadpoolIo(io);
+    tp_read(srv, &ov, buf);
+    CloseThreadpoolIo(io);
+    CHECK(WriteFile(cli, "c", 1, &n, NULL));
+    CHECK(WaitForSingleObject(tp_sem, 5000) == WAIT_OBJECT_0 && tp_calls == 6 && tp_io_seen == io);
+    /* the handle stays bound after the close: a stray completion is dropped (no use of the freed TP_IO) */
+    Sleep(50);
+    tp_read(srv, &ov, buf);
+    CHECK(WriteFile(cli, "d", 1, &n, NULL) && GetOverlappedResult(srv, &ov, &n, TRUE));
+    CHECK(WaitForSingleObject(tp_sem, 100) == WAIT_TIMEOUT && tp_calls == 6);
+    CloseHandle(cli); CloseHandle(srv);
+
+    /* a file: a write and a read at exactly the end (ERROR_HANDLE_EOF, as a pended failure or at once) */
+    HANDLE f = CreateFileA("iocp_tpio.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                           FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    io = CreateThreadpoolIo(f, tp_io_cb, NULL, NULL);
+    CHECK(io != NULL);
+    static char data[4096];
+    memset(data, 7, sizeof data);
+    StartThreadpoolIo(io);
+    memset(&ov, 0, sizeof ov);
+    CHECK(WriteFile(f, data, sizeof data, NULL, &ov) || GetLastError() == ERROR_IO_PENDING);
+    CHECK(WaitForSingleObject(tp_sem, 5000) == WAIT_OBJECT_0 && tp_calls == 7 && tp_res == NO_ERROR && tp_bytes == sizeof data);
+    StartThreadpoolIo(io);
+    memset(&ov, 0, sizeof ov); ov.Offset = sizeof data;
+    if (ReadFile(f, data, 16, NULL, &ov)) CHECK(!"read at the end succeeded");
+    else if (GetLastError() == ERROR_IO_PENDING) {
+        CHECK(WaitForSingleObject(tp_sem, 5000) == WAIT_OBJECT_0 && tp_calls == 8 && tp_res == ERROR_HANDLE_EOF && tp_bytes == 0);
+    } else { CHECK(GetLastError() == ERROR_HANDLE_EOF); CancelThreadpoolIo(io); InterlockedIncrement(&tp_calls); }
+    WaitForThreadpoolIoCallbacks(io, FALSE);
+    CloseThreadpoolIo(io);
+    CloseHandle(f);
+
+    /* a cleanup group with cancel: the started operation is dropped and the call does not wait for it */
+    tp_pipe(&srv, &cli);
+    TP_CALLBACK_ENVIRON env; InitializeThreadpoolEnvironment(&env);
+    PTP_CLEANUP_GROUP g = CreateThreadpoolCleanupGroup();
+    SetThreadpoolCallbackCleanupGroup(&env, g, NULL);
+    io = CreateThreadpoolIo(srv, tp_io_cb, NULL, &env);
+    CHECK(io != NULL);
+    StartThreadpoolIo(io);
+    tp_read(srv, &ov, buf);
+    DWORD t0 = GetTickCount();
+    CloseThreadpoolCleanupGroupMembers(g, TRUE, NULL);
+    CHECK(GetTickCount() - t0 < 2000);
+    CHECK(WriteFile(cli, "e", 1, &n, NULL) && GetOverlappedResult(srv, &ov, &n, TRUE));
+    CHECK(WaitForSingleObject(tp_sem, 100) == WAIT_TIMEOUT && tp_calls == 8);
+    CloseThreadpoolCleanupGroup(g);
+    CloseHandle(cli); CloseHandle(srv);
+
+    /* BindIoCompletionCallback: every completion of the handle calls back (error, bytes, OVERLAPPED) on a pool thread */
+    SetLastError(0xdeadbeef); CHECK(!BindIoCompletionCallback(INVALID_HANDLE_VALUE, bind_cb, 0) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!BindIoCompletionCallback(NULL, bind_cb, 0) && GetLastError() == ERROR_INVALID_HANDLE);
+    f = CreateFileA("iocp_bind.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    CHECK(BindIoCompletionCallback(f, bind_cb, 0));
+    SetLastError(0xdeadbeef); CHECK(!BindIoCompletionCallback(f, bind_cb, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!BindIoCompletionCallback(f, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!CreateIoCompletionPort(f, NULL, 1, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    memset(&ov, 0, sizeof ov);
+    CHECK(WriteFile(f, data, 100, NULL, &ov) || GetLastError() == ERROR_IO_PENDING);
+    CHECK(WaitForSingleObject(tp_sem, 5000) == WAIT_OBJECT_0);
+    CHECK(bind_calls == 1 && bind_err == 0 && bind_bytes == 100 && bind_ov == &ov && bind_thread != GetCurrentThreadId());
+    memset(&ov, 0, sizeof ov); ov.Offset = 100;   /* exactly at the end */
+    if (!ReadFile(f, data, 16, NULL, &ov) && GetLastError() == ERROR_IO_PENDING) {
+        CHECK(WaitForSingleObject(tp_sem, 5000) == WAIT_OBJECT_0);
+        CHECK(bind_calls == 2 && bind_err == ERROR_HANDLE_EOF && bind_bytes == 0 && bind_ov == &ov);
+    }
+    CloseHandle(f);
+    /* a handle without FILE_FLAG_OVERLAPPED binds too */
+    f = CreateFileA("iocp_bind2.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE && BindIoCompletionCallback(f, bind_cb, 0));
+    CloseHandle(f);
+    CloseHandle(tp_sem);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "tpio")) { test_threadpool_io(); if (!fails) printf("IOCP TPIO OK\n"); return fails != 0; }
     if (argc > 1 && !strcmp(argv[1], "child")) return 3;
     if (argc > 1 && !strcmp(argv[1], "unbuffered")) { test_unbuffered(); if (!fails) printf("IOCP UNBUFFERED OK\n"); return fails != 0; }
     if (argc > 1 && !strcmp(argv[1], "async")) { test_async_files(); if (!fails) printf("IOCP ASYNC OK\n"); return fails != 0; }
