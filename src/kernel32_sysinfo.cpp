@@ -80,21 +80,40 @@ static WINAPI BOOL tt_IsProcessorFeaturePresent(DWORD f) { return tt_processor_f
 
 typedef struct { DWORD dwOSVersionInfoSize, dwMajorVersion, dwMinorVersion, dwBuildNumber, dwPlatformId; char szCSDVersion[128]; WORD wSP[2], wSuiteMask; BYTE wProductType, wReserved; } OSVERSIONINFOEXA;
 typedef struct { DWORD dwOSVersionInfoSize, dwMajorVersion, dwMinorVersion, dwBuildNumber, dwPlatformId; WCHAR szCSDVersion[128]; WORD wSP[2], wSuiteMask; BYTE wProductType, wReserved; } OSVERSIONINFOEXW;
-static WINAPI BOOL tt_GetVersionExA(OSVERSIONINFOEXA *v)
+/* the version into the OSVERSIONINFO(EX) of `sz` bytes (base: the non-Ex size): the Ex part only when there is room
+ * for it, nothing past the structure (bug: memset of dwOSVersionInfoSize bytes, whatever the caller put there) */
+template <class V> static void fill_version(V *v, DWORD sz, DWORD base)
 {
-    DWORD sz = v->dwOSVersionInfoSize; memset(v, 0, sz); v->dwOSVersionInfoSize = sz;
+    memset(v, 0, sz >= sizeof *v ? sizeof *v : base);
+    v->dwOSVersionInfoSize = sz;
     v->dwMajorVersion = TT_WIN_MAJOR; v->dwMinorVersion = TT_WIN_MINOR; v->dwBuildNumber = TT_WIN_BUILD; v->dwPlatformId = 2;
     if (sz >= sizeof *v) { v->wSuiteMask = 0x100 /* VER_SUITE_SINGLEUSERTS, as Windows 10 Pro */; v->wProductType = 1; }
+}
+/* GetVersionEx: only the two sizes of the structure, else ERROR_INSUFFICIENT_BUFFER, as Windows */
+static WINAPI BOOL tt_GetVersionExA(OSVERSIONINFOEXA *v)
+{
+    DWORD sz = v->dwOSVersionInfoSize, base = offsetof(OSVERSIONINFOEXA, wSP);
+    if (sz != base && sz != sizeof *v) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    fill_version(v, sz, base);
     return TRUE;
 }
 static WINAPI BOOL tt_GetVersionExW(OSVERSIONINFOEXW *v)
 {
-    DWORD sz = v->dwOSVersionInfoSize; memset(v, 0, sz); v->dwOSVersionInfoSize = sz;
-    v->dwMajorVersion = TT_WIN_MAJOR; v->dwMinorVersion = TT_WIN_MINOR; v->dwBuildNumber = TT_WIN_BUILD; v->dwPlatformId = 2;
-    if (sz >= sizeof *v) { v->wSuiteMask = 0x100 /* VER_SUITE_SINGLEUSERTS, as Windows 10 Pro */; v->wProductType = 1; }
+    DWORD sz = v->dwOSVersionInfoSize, base = offsetof(OSVERSIONINFOEXW, wSP);
+    if (sz != base && sz != sizeof *v) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    fill_version(v, sz, base);
     return TRUE;
 }
-static WINAPI NTSTATUS tt_RtlGetVersion(OSVERSIONINFOEXW *v) { tt_GetVersionExW(v); return 0; }
+/* RtlGetVersion: always succeeds and fills the base structure, whatever the size says (as Wine; programs pass a zeroed
+ * RTL_OSVERSIONINFOW without its size and ignore the status); the Ex fields only for exactly the Ex size (as
+ * Windows/ReactOS), never anything past the Ex structure. The size field keeps what the caller wrote. */
+static WINAPI NTSTATUS tt_RtlGetVersion(OSVERSIONINFOEXW *v)
+{
+    DWORD sz = v->dwOSVersionInfoSize, base = offsetof(OSVERSIONINFOEXW, wSP);
+    fill_version(v, sz == sizeof *v ? sz : base, base);
+    v->dwOSVersionInfoSize = sz;
+    return 0;
+}
 static WINAPI DWORD tt_GetVersion(void) { return ((DWORD)TT_WIN_BUILD << 16) | TT_WIN_MINOR << 8 | TT_WIN_MAJOR; }
 /* VerSetConditionMask: three bits of condition per VER_* type bit, in bit order */
 static WINAPI ULONGLONG tt_VerSetConditionMask(ULONGLONG m, DWORD types, BYTE cond)
