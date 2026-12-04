@@ -343,9 +343,9 @@ static DWORD zone_for_year(int year, TIME_ZONE_INFORMATION *tz, WCHAR *key)
     pthread_mutex_unlock(&zcache_lock);
     return c.id;
 }
-/* the host zone as the registry keeps it (src/registry.cpp seed_locale; plain code, no TEB): REG_TZI_FORMAT (Bias,
+/* the host zone as the registry keeps it (src/registry.cpp seed_zone; plain code, no TEB): REG_TZI_FORMAT (Bias,
  * StandardBias, DaylightBias, StandardDate, DaylightDate: 44 bytes) and the key, standard and daylight names */
-void tt_tz_host_registry(uint8_t tzi[44], WCHAR key[128], WCHAR std_name[32], WCHAR dlt_name[32])
+bool tt_tz_host_registry(uint8_t tzi[44], WCHAR key[128], WCHAR std_name[32], WCHAR dlt_name[32])
 {
     time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
     TIME_ZONE_INFORMATION tz;
@@ -353,6 +353,8 @@ void tt_tz_host_registry(uint8_t tzi[44], WCHAR key[128], WCHAR std_name[32], WC
     memcpy(tzi, &tz.Bias, 4); memcpy(tzi + 4, &tz.StandardBias, 4); memcpy(tzi + 8, &tz.DaylightBias, 4);
     memcpy(tzi + 12, &tz.StandardDate, 16); memcpy(tzi + 28, &tz.DaylightDate, 16);
     memcpy(std_name, tz.StandardName, sizeof tz.StandardName); memcpy(dlt_name, tz.DaylightName, sizeof tz.DaylightName);
+    WCHAR win[128];
+    return tt_nls_tz_key(win, 128) > 0;   /* false: the key is tzname's ("+03"), not a Windows zone ID */
 }
 static WINAPI DWORD tt_GetTimeZoneInformation(TIME_ZONE_INFORMATION *tz)
 {

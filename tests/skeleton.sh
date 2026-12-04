@@ -62,6 +62,17 @@ for c in "TITANIA_LOCALE=de-DE TZ=Europe/Berlin|de-DE 1252 850 10000|W. Europe S
     snap "$P" >"$T/lc2.txt"
     cmp -s "$T/lc1.txt" "$T/lc2.txt" || { diff "$T/lc1.txt" "$T/lc2.txt" | head; fail "locale $e: the second start wrote again"; }
 done
+# International follows only the format locale (review 260 M2): a program's sShortDate survives a new zone and UI
+# language (the zone follows); a new format locale resets it, as Windows does
+for c in "set|TITANIA_LOCALE=de-DE TZ=Europe/Berlin|W. Europe Standard Time" \
+         "kept|TITANIA_LOCALE=de-DE TZ=Asia/Tokyo TITANIA_UI_LANGUAGE=ja-JP|Tokyo Standard Time" \
+         "reset|TITANIA_LOCALE=fr-FR TZ=Asia/Tokyo|Tokyo Standard Time"; do
+    s=${c%%|*}; e=${c#*|}; z=${e#*|}; e=${e%%|*}
+    # shellcheck disable=SC2086
+    env $e TITANIA_PREFIX=$P "$R" "$EXE" fmt $s "$z" >"$T/fmt.txt" 2>&1 || { cat "$T/fmt.txt"; fail "International $s ($e)"; }
+done
+# a fresh prefix on a UTC host (review 260 M1): Time Zones\UTC has Windows' names (the list's), not the host zone's
+env TITANIA_LOCALE=en-US TZ=UTC TITANIA_PREFIX=$T/utc "$R" "$EXE" locale en-US 1252 437 10000 UTC >"$T/utc.txt" 2>&1 || { cat "$T/utc.txt"; fail "a fresh prefix with TZ=UTC"; }
 # a value removed by hand comes back at the next start
 TITANIA_PREFIX=$P "$R" 'C:\windows\system32\reg.exe' delete 'HKLM\System\CurrentControlSet\Control\Nls\CodePage' /v ACP /f >/dev/null 2>&1
 TITANIA_PREFIX=$P "$R" "$EXE" >"$T/fresh3.txt" 2>&1 || { cat "$T/fresh3.txt"; fail "back to the host's locale and zone (or ACP not restored)"; }

@@ -140,6 +140,8 @@ static void consistent(void)
     n = sizeof tzi; memset(&tzi, 0x55, sizeof tzi);
     CHECK(RegGetValueA(HKEY_LOCAL_MACHINE, UTC, "TZI", RRF_RT_REG_BINARY, NULL, &tzi, &n) == ERROR_SUCCESS && n == 44 && !tzi.bias && !tzi.dbias && !tzi.s.wMonth && !tzi.dl.wMonth);
     CHECK(get_sz(HKEY_LOCAL_MACHINE, UTC, "Display", 0, v, sizeof v) == ERROR_SUCCESS && !strcmp(v, "(UTC) Coordinated Universal Time"));
+    CHECK(get_sz(HKEY_LOCAL_MACHINE, UTC, "Std", 0, v, sizeof v) == ERROR_SUCCESS && !strcmp(v, "Coordinated Universal Time"));
+    CHECK(get_sz(HKEY_LOCAL_MACHINE, UTC, "Dlt", 0, v, sizeof v) == ERROR_SUCCESS && !strcmp(v, "Coordinated Universal Time"));
     CHECK(!key_exists(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones\\No Such Standard Time", 0));
 
     /* HARDWARE: a floating-point unit per processor, with the processor's identifier */
@@ -204,6 +206,25 @@ static void locale(char **a)
     CHECK(get_sz(HKEY_LOCAL_MACHINE, "System\\CurrentControlSet\\Control\\Nls\\CodePage", "MACCP", 0, v, sizeof v) == ERROR_SUCCESS && !strcmp(v, a[3]));
     MultiByteToWideChar(CP_UTF8, 0, a[4], -1, want, 128);
     CHECK(get_w(HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Control\\TimeZoneInformation", L"TimeZoneKeyName", w, 128) == ERROR_SUCCESS && !wcscmp(w, want));
+}
+
+/* Control Panel\International keeps a program's value until the format locale changes (review 260 M2):
+ * "set" writes sShortDate, "kept" finds it, "reset" finds the locale's again; zone: the TimeZoneKeyName expected */
+static const char MY_DATE[] = "yy/MM/dd!";
+static void fmt(const char *step, const char *zone)
+{
+    char v[128];
+    WCHAR w[128], l[128] = L"?";
+    if (!strcmp(step, "set")) {
+        CHECK(RegSetKeyValueA(HKEY_CURRENT_USER, "Control Panel\\International", "sShortDate", REG_SZ, MY_DATE, sizeof MY_DATE) == ERROR_SUCCESS);
+    } else if (!strcmp(step, "kept")) {
+        CHECK(get_sz(HKEY_CURRENT_USER, "Control Panel\\International", "sShortDate", 0, v, sizeof v) == ERROR_SUCCESS && !strcmp(v, MY_DATE));
+    } else {
+        CHECK(GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SSHORTDATE, l, 128) > 0);
+        CHECK(get_w(HKEY_CURRENT_USER, L"Control Panel\\International", L"sShortDate", w, 128) == ERROR_SUCCESS && !wcscmp(w, l));
+    }
+    /* the zone follows its own sources in every step */
+    CHECK(get_sz(HKEY_LOCAL_MACHINE, "System\\CurrentControlSet\\Control\\TimeZoneInformation", "TimeZoneKeyName", 0, v, sizeof v) == ERROR_SUCCESS && !strcmp(v, zone));
 }
 
 static void fresh(void)
@@ -398,6 +419,7 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "remove")) remove_entries();
     else if (!strcmp(mode, "restored")) restored();
     else if (!strcmp(mode, "locale") && argc == 7) locale(argv + 2);
+    else if (!strcmp(mode, "fmt") && argc == 4) fmt(argv[2], argv[3]);
     else { printf("unknown mode %s\n", mode); return 2; }
     if (fails) { printf("%d failure(s)\n", fails); return 1; }
     printf("SKELETON %s OK\n", *mode ? mode : "FRESH");

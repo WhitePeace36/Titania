@@ -42,9 +42,13 @@ A prefix whose root is not writable gets no walk at all; folders that cannot be 
 are not retried at every start.
 Locale and zone (`seed_locale`): Nls\CodePage/Language/Locale, Control Panel\International (+Geo),
 TimeZoneInformation and the host zone's `Time Zones` key mirror what the locale, code page and zone functions report
-(the host's TITANIA_LOCALE/LC_*/LANG, TITANIA_ACP, TZ, /etc/localtime). They are recomputed (ICU, a zone scan) only
-when those sources differ from `SECURITY\Runtime` `LocaleSource` or ACP/TimeZoneKeyName/Locale is gone; a value is written only when
-it changed. The standard services' `Services` keys (gen/skeleton.txt) match `src/services.cpp` builtins.
+(the host's TITANIA_LOCALE/LC_*/LANG, TITANIA_ACP, TZ, /etc/localtime). Each of the three parts (Nls, International,
+zone) is recomputed (ICU, a zone scan) only when its own sources differ from `SECURITY\Runtime` `LocaleSourceNls`/`Intl`/`Zone`
+or its marker value (ACP, Locale, TimeZoneKeyName) is gone; a value is written only when it changed. International follows
+only the format locale (TITANIA_LOCALE/LC_ALL/LC_TIME/LANG), as Windows resets it only for a new format locale: a new TZ or
+UI language keeps a program's sShortDate. The zone's source has /etc/localtime's link, inode, mtime and the year. It runs
+after the skeleton list, whose `Time Zones\UTC` keeps Windows' names on a UTC host; a zone without a Windows ID gets no
+`Time Zones` key. The standard services' `Services` keys (gen/skeleton.txt) match `src/services.cpp` builtins.
 
 ## WOW64 views
 

@@ -491,13 +491,13 @@ value HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters | Hostname | sz | 
 # Services: the standard services Titania's service control manager reports (src/services.cpp builtins; keep the two
 # in step): their keys as a fresh Windows has them, for programs that read Start/ImagePath instead of asking the SCM
 value HKLM\SYSTEM\CurrentControlSet\Services\Audiosrv | DisplayName | sz | Windows Audio
-value HKLM\SYSTEM\CurrentControlSet\Services\Audiosrv | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k LocalServiceNetworkRestricted -p
+value HKLM\SYSTEM\CurrentControlSet\Services\Audiosrv | ImagePath | expand | %SystemRoot%\System32\svchost.exe -k LocalServiceNetworkRestricted -p
 value HKLM\SYSTEM\CurrentControlSet\Services\Audiosrv | ObjectName | sz | NT AUTHORITY\LocalService
 value HKLM\SYSTEM\CurrentControlSet\Services\Audiosrv | Start | dword | 2
 value HKLM\SYSTEM\CurrentControlSet\Services\Audiosrv | Type | dword | 32
 value HKLM\SYSTEM\CurrentControlSet\Services\Audiosrv | ErrorControl | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Services\BITS | DisplayName | sz | Background Intelligent Transfer Service
-value HKLM\SYSTEM\CurrentControlSet\Services\BITS | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k netsvcs -p
+value HKLM\SYSTEM\CurrentControlSet\Services\BITS | ImagePath | expand | %SystemRoot%\System32\svchost.exe -k netsvcs -p
 value HKLM\SYSTEM\CurrentControlSet\Services\BITS | ObjectName | sz | LocalSystem
 value HKLM\SYSTEM\CurrentControlSet\Services\BITS | Start | dword | 3
 value HKLM\SYSTEM\CurrentControlSet\Services\BITS | Type | dword | 32
@@ -521,13 +521,13 @@ value HKLM\SYSTEM\CurrentControlSet\Services\Dnscache | Start | dword | 2
 value HKLM\SYSTEM\CurrentControlSet\Services\Dnscache | Type | dword | 32
 value HKLM\SYSTEM\CurrentControlSet\Services\Dnscache | ErrorControl | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Services\EventLog | DisplayName | sz | Windows Event Log
-value HKLM\SYSTEM\CurrentControlSet\Services\EventLog | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k LocalServiceNetworkRestricted -p
+value HKLM\SYSTEM\CurrentControlSet\Services\EventLog | ImagePath | expand | %SystemRoot%\System32\svchost.exe -k LocalServiceNetworkRestricted -p
 value HKLM\SYSTEM\CurrentControlSet\Services\EventLog | ObjectName | sz | NT AUTHORITY\LocalService
 value HKLM\SYSTEM\CurrentControlSet\Services\EventLog | Start | dword | 2
 value HKLM\SYSTEM\CurrentControlSet\Services\EventLog | Type | dword | 32
 value HKLM\SYSTEM\CurrentControlSet\Services\EventLog | ErrorControl | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation | DisplayName | sz | Workstation
-value HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k NetworkService -p
+value HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation | ImagePath | expand | %SystemRoot%\System32\svchost.exe -k NetworkService -p
 value HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation | ObjectName | sz | NT AUTHORITY\NetworkService
 value HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation | Start | dword | 2
 value HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation | Type | dword | 32
@@ -575,7 +575,7 @@ value HKLM\SYSTEM\CurrentControlSet\Services\seclogon | Start | dword | 3
 value HKLM\SYSTEM\CurrentControlSet\Services\seclogon | Type | dword | 32
 value HKLM\SYSTEM\CurrentControlSet\Services\seclogon | ErrorControl | dword | 1
 value HKLM\SYSTEM\CurrentControlSet\Services\Themes | DisplayName | sz | Themes
-value HKLM\SYSTEM\CurrentControlSet\Services\Themes | ImagePath | expand | %SystemRoot%\system32\svchost.exe -k netsvcs -p
+value HKLM\SYSTEM\CurrentControlSet\Services\Themes | ImagePath | expand | %SystemRoot%\System32\svchost.exe -k netsvcs -p
 value HKLM\SYSTEM\CurrentControlSet\Services\Themes | ObjectName | sz | LocalSystem
 value HKLM\SYSTEM\CurrentControlSet\Services\Themes | Start | dword | 2
 value HKLM\SYSTEM\CurrentControlSet\Services\Themes | Type | dword | 32
