@@ -145,6 +145,135 @@ static void test_default(void)
     CHECK(!RegQueryValueExW(k, L"Device", NULL, NULL, (BYTE *)v, &vn) && !wcscmp(v, L"Microsoft Print to PDF,winspool,PORTPROMPT:"));
     RegCloseKey(k);
     CHECK(SetDefaultPrinterA(NULL));   /* NULL: the first printer */
+    /* ordinals #201-#204 (delay-loaded by Chromium/Unity Hub as winspool.drv!#203) */
+    HMODULE ws = LoadLibraryA("winspool.drv");
+    CHECK(ws != NULL);
+    if (ws) {
+        typedef BOOL (WINAPI *fn_gdpw)(LPWSTR, LPDWORD);
+        FARPROC p201 = GetProcAddress(ws, MAKEINTRESOURCEA(201));
+        FARPROC p202 = GetProcAddress(ws, MAKEINTRESOURCEA(202));
+        FARPROC p203 = GetProcAddress(ws, MAKEINTRESOURCEA(203));
+        FARPROC p204 = GetProcAddress(ws, MAKEINTRESOURCEA(204));
+        CHECK(p201 && p201 == GetProcAddress(ws, "GetDefaultPrinterA"));
+        CHECK(p202 && p202 == GetProcAddress(ws, "SetDefaultPrinterA"));
+        CHECK(p203 && p203 == GetProcAddress(ws, "GetDefaultPrinterW"));
+        CHECK(p204 && p204 == GetProcAddress(ws, "SetDefaultPrinterW"));
+        if (p203) {
+            WCHAR bo[100]; DWORD no = 100;
+            CHECK(((fn_gdpw)p203)(bo, &no) && no == wcslen(bo) + 1);
+        }
+        FreeLibrary(ws);
+    }
+}
+
+static void test_printer_driver(void)
+{
+    /* Pin Windows SDK DRIVER_INFO sizes/offsets on both x64 and i386 */
+    _Static_assert(sizeof(DRIVER_INFO_1W) == (sizeof(void *) == 8 ? 8 : 4), "DRIVER_INFO_1W");
+    _Static_assert(sizeof(DRIVER_INFO_2W) == (sizeof(void *) == 8 ? 48 : 24), "DRIVER_INFO_2W");
+    _Static_assert(sizeof(DRIVER_INFO_3W) == (sizeof(void *) == 8 ? 80 : 40), "DRIVER_INFO_3W");
+    _Static_assert(sizeof(DRIVER_INFO_4W) == (sizeof(void *) == 8 ? 88 : 44), "DRIVER_INFO_4W");
+    _Static_assert(sizeof(DRIVER_INFO_5W) == (sizeof(void *) == 8 ? 64 : 36), "DRIVER_INFO_5W");
+    _Static_assert(sizeof(DRIVER_INFO_6W) == (sizeof(void *) == 8 ? 136 : 80), "DRIVER_INFO_6W");
+    _Static_assert(sizeof(DRIVER_INFO_8W) == (sizeof(void *) == 8 ? 200 : 120), "DRIVER_INFO_8W");
+    HANDLE h = NULL, srv = NULL;
+    DWORD need = 0;
+    CHECK(OpenPrinterW((WCHAR *)PDF, &h, NULL) && h);
+    /* Invalid handle, server handle, closed handle */
+    SetLastError(0xdeadbeef);
+    CHECK(!GetPrinterDriverW(NULL, NULL, 2, NULL, 0, &need) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetPrinterDriverW((HANDLE)0x1234, NULL, 2, NULL, 0, &need) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(OpenPrinterW(NULL, &srv, NULL) && srv);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetPrinterDriverW(srv, NULL, 2, NULL, 0, &need) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(ClosePrinter(srv));
+    /* Invalid levels (0, 7, 9, -1) */
+    const DWORD bad_levels[] = { 0, 7, 9, 0xFFFFFFFFu };
+    for (size_t i = 0; i < sizeof(bad_levels) / sizeof(bad_levels[0]); i++) {
+        SetLastError(0xdeadbeef);
+        CHECK(!GetPrinterDriverW(h, NULL, bad_levels[i], NULL, 0, &need) && GetLastError() == ERROR_INVALID_LEVEL);
+    }
+    /* Invalid environment, NULL pcbNeeded, NULL buf with nonzero cbBuf */
+    SetLastError(0xdeadbeef);
+    CHECK(!GetPrinterDriverW(h, L"NoSuchEnv", 2, NULL, 0, &need) && GetLastError() == ERROR_INVALID_ENVIRONMENT);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetPrinterDriverA(h, "NoSuchEnv", 2, NULL, 0, &need) && GetLastError() == ERROR_INVALID_ENVIRONMENT);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetPrinterDriverW(h, NULL, 2, NULL, 0, NULL) && GetLastError() == RPC_X_NULL_REF_POINTER);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetPrinterDriverW(h, NULL, 2, NULL, 128, &need) && GetLastError() == ERROR_INVALID_USER_BUFFER);
+    /* Valid levels 1, 2, 3, 4, 5, 6, 8 (W and A) */
+    const DWORD levels[] = { 1, 2, 3, 4, 5, 6, 8 };
+    const WCHAR *exp_env_w = sizeof(void *) == 8 ? L"Windows x64" : L"Windows NT x86";
+    const char *exp_env_a = sizeof(void *) == 8 ? "Windows x64" : "Windows NT x86";
+    for (size_t i = 0; i < sizeof(levels) / sizeof(levels[0]); i++) {
+        DWORD lv = levels[i], n2 = 0;
+        need = 0;
+        SetLastError(0xdeadbeef);
+        CHECK(!GetPrinterDriverW(h, NULL, lv, NULL, 0, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need > 0);
+        BYTE *buf = malloc(need);
+        memset(buf, 0xAA, need);
+        /* Undersized buffer fails AND zeroes the caller buffer */
+        SetLastError(0xdeadbeef);
+        CHECK(!GetPrinterDriverW(h, NULL, lv, buf, need - 1, &n2) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && n2 == need);
+        CHECK(buf[0] == 0 && buf[need - 2] == 0);
+        CHECK(GetPrinterDriverW(h, NULL, lv, buf, need, &n2) && n2 == need);
+        if (lv == 1) {
+            DRIVER_INFO_1W *d = (DRIVER_INFO_1W *)buf;
+            CHECK(d->pName && d->pName[0]);
+        } else if (lv == 2) {
+            DRIVER_INFO_2W *d = (DRIVER_INFO_2W *)buf;
+            CHECK(d->cVersion == 3 && d->pName && d->pName[0] && d->pEnvironment && !wcscmp(d->pEnvironment, exp_env_w));
+            CHECK(d->pDriverPath && d->pDataFile && d->pConfigFile);
+            HANDLE hf = CreateFileW(d->pDriverPath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            CHECK(hf != INVALID_HANDLE_VALUE);
+            if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+        } else if (lv == 3) {
+            DRIVER_INFO_3W *d = (DRIVER_INFO_3W *)buf;
+            CHECK(d->cVersion == 3 && d->pDefaultDataType && !wcscmp(d->pDefaultDataType, L"RAW"));
+        } else if (lv == 5) {
+            DRIVER_INFO_5W *d = (DRIVER_INFO_5W *)buf;
+            CHECK(d->cVersion == 3 && d->dwConfigVersion == 3 && d->dwDriverVersion == 3);
+        } else if (lv == 6) {
+            DRIVER_INFO_6W *d = (DRIVER_INFO_6W *)buf;
+            CHECK(d->cVersion == 3 && d->dwlDriverVersion != 0 && d->pszMfgName && !wcscmp(d->pszMfgName, L"Microsoft") &&
+                  d->pszProvider && !wcscmp(d->pszProvider, L"Microsoft"));
+        } else if (lv == 8) {
+            DRIVER_INFO_8W *d = (DRIVER_INFO_8W *)buf;
+            CHECK(d->cVersion == 3 && d->dwlDriverVersion != 0 && d->dwPrinterDriverAttributes == 0 &&
+                  d->pszPrintProcessor && !wcscmp(d->pszPrintProcessor, L"winprint"));
+        }
+        free(buf);
+        /* ANSI variant */
+        need = 0;
+        SetLastError(0xdeadbeef);
+        CHECK(!GetPrinterDriverA(h, NULL, lv, NULL, 0, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need > 0);
+        buf = malloc(need);
+        CHECK(GetPrinterDriverA(h, NULL, lv, buf, need, &n2) && n2 == need);
+        if (lv == 2) {
+            DRIVER_INFO_2A *d = (DRIVER_INFO_2A *)buf;
+            CHECK(d->cVersion == 3 && d->pName && d->pName[0] && d->pEnvironment && !strcmp(d->pEnvironment, exp_env_a));
+        } else if (lv == 6) {
+            DRIVER_INFO_6A *d = (DRIVER_INFO_6A *)buf;
+            CHECK(d->cVersion == 3 && d->dwlDriverVersion != 0 && d->pszMfgName && !strcmp(d->pszMfgName, "Microsoft"));
+        } else if (lv == 8) {
+            DRIVER_INFO_8A *d = (DRIVER_INFO_8A *)buf;
+            CHECK(d->cVersion == 3 && d->pszPrintProcessor && !strcmp(d->pszPrintProcessor, "winprint"));
+        }
+        free(buf);
+    }
+    /* Explicit environment strings (case-insensitive and empty string) */
+    need = 0;
+    CHECK(!GetPrinterDriverW(h, L"windows x64", 2, NULL, 0, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need > 0);
+    BYTE *eb = malloc(need);
+    DWORD en = 0;
+    CHECK(GetPrinterDriverW(h, L"windows x64", 2, eb, need, &en) && !wcscmp(((DRIVER_INFO_2W *)eb)->pEnvironment, L"Windows x64"));
+    free(eb);
+    CHECK(ClosePrinter(h));
+    /* Closed handle rejected */
+    SetLastError(0xdeadbeef);
+    CHECK(!GetPrinterDriverW(h, NULL, 2, NULL, 0, &need) && GetLastError() == ERROR_INVALID_HANDLE);
 }
 
 static void test_open_get(void)
@@ -936,6 +1065,7 @@ int main(void)
     GetTempPathW(MAX_PATH, tmpdir);
     test_enum();
     test_default();
+    test_printer_driver();
     test_open_get();
     test_devmode();
     test_device_caps();

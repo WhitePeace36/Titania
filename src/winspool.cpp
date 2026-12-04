@@ -43,6 +43,7 @@
 #define ERROR_INVALID_FLAGS_ 1004
 #define ERROR_INVALID_PRINTER_NAME_ 1801
 #define ERROR_INVALID_DATATYPE_ 1804
+#define ERROR_INVALID_ENVIRONMENT_ 1805
 #define ERROR_INVALID_FORM_NAME_ 1902
 #define ERROR_SPL_NO_STARTDOC_ 3003
 #define ERROR_INVALID_PRINTER_STATE_ 1906
@@ -823,6 +824,168 @@ static BOOL get_printer(HANDLE hp, DWORD level, void *buf, DWORD cb, DWORD *need
 static WINAPI BOOL tt_GetPrinterW(HANDLE h, DWORD level, BYTE *buf, DWORD cb, DWORD *needed) { return get_printer(h, level, buf, cb, needed, true); }
 static WINAPI BOOL tt_GetPrinterA(HANDLE h, DWORD level, BYTE *buf, DWORD cb, DWORD *needed) { return get_printer(h, level, buf, cb, needed, false); }
 
+namespace {
+struct driver_info_1 { void *pName; };
+struct driver_info_2 { DWORD cVersion; void *pName, *pEnvironment, *pDriverPath, *pDataFile, *pConfigFile; };
+struct driver_info_3 { DWORD cVersion; void *pName, *pEnvironment, *pDriverPath, *pDataFile, *pConfigFile,
+                       *pHelpFile, *pDependentFiles, *pMonitorName, *pDefaultDataType; };
+struct driver_info_4 { DWORD cVersion; void *pName, *pEnvironment, *pDriverPath, *pDataFile, *pConfigFile,
+                       *pHelpFile, *pDependentFiles, *pMonitorName, *pDefaultDataType, *pszzPreviousNames; };
+struct driver_info_5 { DWORD cVersion; void *pName, *pEnvironment, *pDriverPath, *pDataFile, *pConfigFile;
+                       DWORD dwDriverAttributes, dwConfigVersion, dwDriverVersion; };
+struct driver_info_6 { DWORD cVersion; void *pName, *pEnvironment, *pDriverPath, *pDataFile, *pConfigFile,
+                       *pHelpFile, *pDependentFiles, *pMonitorName, *pDefaultDataType, *pszzPreviousNames;
+                       DWORD ftLow, ftHigh; alignas(8) uint64_t dwlDriverVersion;
+                       void *pszMfgName, *pszOEMUrl, *pszHardwareID, *pszProvider; };
+struct driver_info_8 { DWORD cVersion; void *pName, *pEnvironment, *pDriverPath, *pDataFile, *pConfigFile,
+                       *pHelpFile, *pDependentFiles, *pMonitorName, *pDefaultDataType, *pszzPreviousNames;
+                       DWORD ftLow, ftHigh; alignas(8) uint64_t dwlDriverVersion;
+                       void *pszMfgName, *pszOEMUrl, *pszHardwareID, *pszProvider;
+                       void *pszPrintProcessor, *pszVendorSetup, *pszzColorProfiles, *pszInfPath;
+                       DWORD dwPrinterDriverAttributes; void *pszzCoreDriverDependencies;
+                       DWORD minFtLow, minFtHigh; alignas(8) uint64_t dwlMinInboxDriverVerVersion; };
+static_assert(sizeof(driver_info_1) == (TT_64 ? 8 : 4), "DRIVER_INFO_1 size");
+static_assert(sizeof(driver_info_2) == (TT_64 ? 48 : 24), "DRIVER_INFO_2 size");
+static_assert(sizeof(driver_info_3) == (TT_64 ? 80 : 40), "DRIVER_INFO_3 size");
+static_assert(sizeof(driver_info_4) == (TT_64 ? 88 : 44), "DRIVER_INFO_4 size");
+static_assert(sizeof(driver_info_5) == (TT_64 ? 64 : 36), "DRIVER_INFO_5 size");
+static_assert(sizeof(driver_info_6) == (TT_64 ? 136 : 80) && offsetof(driver_info_6, dwlDriverVersion) == (TT_64 ? 96 : 56), "DRIVER_INFO_6 ABI");
+static_assert(sizeof(driver_info_8) == (TT_64 ? 200 : 120) && offsetof(driver_info_8, dwlMinInboxDriverVerVersion) == (TT_64 ? 192 : 112), "DRIVER_INFO_8 ABI");
+
+size_t driver_info_size(DWORD level)
+{
+    switch (level) {
+    case 1: return sizeof(driver_info_1); case 2: return sizeof(driver_info_2); case 3: return sizeof(driver_info_3);
+    case 4: return sizeof(driver_info_4); case 5: return sizeof(driver_info_5); case 6: return sizeof(driver_info_6);
+    case 8: return sizeof(driver_info_8);
+    }
+    return 0;
+}
+/* Validate pEnvironment against Windows print environments; NULL/"" picks the process architecture. */
+const char16_t *validate_driver_env(const WCHAR *env)
+{
+    static const char16_t *const envs[] = { u"Windows x64", u"Windows NT x86", u"Windows ARM", u"Windows ARM64", u"Windows 4.0" };
+    const char16_t *def = TT_64 ? u"Windows x64" : u"Windows NT x86";
+    if (!env || !*env) return def;
+    if (same_name(wstr_of(u"all"), env)) return def;
+    for (const char16_t *e : envs) if (same_name(wstr_of(e), env)) return e;
+    tt_set_last_error(ERROR_INVALID_ENVIRONMENT_);
+    return nullptr;
+}
+void pack_driver(packer &pk, uint8_t *at, DWORD level, const tt_printer_desc &p, const char16_t *env_name)
+{
+    bool w = pk.fits();
+    tt_wstr drv_path = wstr_of(u"C:\\Windows\\system32\\winspool.drv");
+    tt_wstr env = wstr_of(env_name);
+    tt_wstr raw = wstr_of(u"RAW");
+    tt_wstr mfg = wstr_of(u"Microsoft");
+    tt_wstr proc = wstr_of(u"winprint");
+    tt_wstr empty;
+    /* 2006-06-21 00:00:00 UTC (Windows inbox driver timestamp) and 10.0.19041.1 */
+    constexpr DWORD DRV_DATE_LO = 0x3D62B800u, DRV_DATE_HI = 0x01C694C5u;
+    constexpr uint64_t DRV_VER = (10ull << 48) | (0ull << 32) | (19041ull << 16) | 1ull;
+    switch (level) {
+    case 1: {
+        driver_info_1 i = {};
+        i.pName = pk.str(p.driver);
+        if (w && pk.fits()) memcpy(at, &i, sizeof i);
+        break;
+    }
+    case 2: {
+        driver_info_2 i = {};
+        i.cVersion = 3;
+        i.pName = pk.str(p.driver); i.pEnvironment = pk.str(env);
+        i.pDriverPath = pk.str(drv_path); i.pDataFile = pk.str(drv_path); i.pConfigFile = pk.str(drv_path);
+        if (w && pk.fits()) memcpy(at, &i, sizeof i);
+        break;
+    }
+    case 3: {
+        driver_info_3 i = {};
+        i.cVersion = 3;
+        i.pName = pk.str(p.driver); i.pEnvironment = pk.str(env);
+        i.pDriverPath = pk.str(drv_path); i.pDataFile = pk.str(drv_path); i.pConfigFile = pk.str(drv_path);
+        i.pHelpFile = pk.str(empty); i.pDefaultDataType = pk.str(raw);
+        if (w && pk.fits()) memcpy(at, &i, sizeof i);
+        break;
+    }
+    case 4: {
+        driver_info_4 i = {};
+        i.cVersion = 3;
+        i.pName = pk.str(p.driver); i.pEnvironment = pk.str(env);
+        i.pDriverPath = pk.str(drv_path); i.pDataFile = pk.str(drv_path); i.pConfigFile = pk.str(drv_path);
+        i.pHelpFile = pk.str(empty); i.pDefaultDataType = pk.str(raw);
+        if (w && pk.fits()) memcpy(at, &i, sizeof i);
+        break;
+    }
+    case 5: {
+        driver_info_5 i = {};
+        i.cVersion = 3;
+        i.pName = pk.str(p.driver); i.pEnvironment = pk.str(env);
+        i.pDriverPath = pk.str(drv_path); i.pDataFile = pk.str(drv_path); i.pConfigFile = pk.str(drv_path);
+        i.dwConfigVersion = 3; i.dwDriverVersion = 3;
+        if (w && pk.fits()) memcpy(at, &i, sizeof i);
+        break;
+    }
+    case 6: {
+        driver_info_6 i = {};
+        i.cVersion = 3;
+        i.pName = pk.str(p.driver); i.pEnvironment = pk.str(env);
+        i.pDriverPath = pk.str(drv_path); i.pDataFile = pk.str(drv_path); i.pConfigFile = pk.str(drv_path);
+        i.pHelpFile = pk.str(empty); i.pDefaultDataType = pk.str(raw);
+        i.ftLow = DRV_DATE_LO; i.ftHigh = DRV_DATE_HI; i.dwlDriverVersion = DRV_VER;
+        i.pszMfgName = pk.str(mfg); i.pszProvider = pk.str(mfg);
+        if (w && pk.fits()) memcpy(at, &i, sizeof i);
+        break;
+    }
+    case 8: {
+        driver_info_8 i = {};
+        i.cVersion = 3;
+        i.pName = pk.str(p.driver); i.pEnvironment = pk.str(env);
+        i.pDriverPath = pk.str(drv_path); i.pDataFile = pk.str(drv_path); i.pConfigFile = pk.str(drv_path);
+        i.pHelpFile = pk.str(empty); i.pDefaultDataType = pk.str(raw);
+        i.ftLow = DRV_DATE_LO; i.ftHigh = DRV_DATE_HI; i.dwlDriverVersion = DRV_VER;
+        i.pszMfgName = pk.str(mfg); i.pszProvider = pk.str(mfg); i.pszPrintProcessor = pk.str(proc);
+        if (w && pk.fits()) memcpy(at, &i, sizeof i);
+        break;
+    }
+    }
+}
+}   /* namespace */
+
+static BOOL get_printer_driver(HANDLE hp, const WCHAR *env, DWORD level, void *buf, DWORD cb, DWORD *needed, bool wide)
+{
+    if (!buf && cb) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
+    if (buf && cb) memset(buf, 0, cb);   /* Windows zeroes the caller buffer even on failure */
+    handle_use h(hp);
+    if (!h) return FALSE;
+    if (!needed) { tt_set_last_error(RPC_X_NULL_REF_POINTER_); return FALSE; }
+    if (h->server) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    size_t sz = driver_info_size(level);
+    if (!sz) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
+    const char16_t *env_name = validate_driver_env(env);
+    if (!env_name) return FALSE;
+    tt_printer_desc p;
+    if (!tt_printer_find(h->p.name.c_str(), &p)) p = h->p;
+    packer pk(buf, cb, sz, wide);
+    pack_driver(pk, (uint8_t *)buf, level, p, env_name);
+    *needed = (DWORD)pk.need;
+    if (!pk.fits()) {
+        if (buf && cb) memset(buf, 0, cb);
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    return TRUE;
+}
+static WINAPI BOOL tt_GetPrinterDriverW(HANDLE h, LPWSTR env, DWORD level, BYTE *buf, DWORD cb, DWORD *needed)
+{
+    return get_printer_driver(h, env, level, buf, cb, needed, true);
+}
+static WINAPI BOOL tt_GetPrinterDriverA(HANDLE h, LPSTR env, DWORD level, BYTE *buf, DWORD cb, DWORD *needed)
+{
+    tt_wstr w = from_acp(env);
+    return get_printer_driver(h, env ? w.c_str() : nullptr, level, buf, cb, needed, false);
+}
+
 /* ---- the default printer */
 static WINAPI BOOL tt_GetDefaultPrinterW(LPWSTR buf, DWORD *size)
 {
@@ -1148,6 +1311,7 @@ static WINAPI BOOL tt_ScheduleJob(HANDLE hp, DWORD id)
 TT_EXPORTS("winspool.drv", winspool,
     TT_X(OpenPrinterW), TT_X(OpenPrinterA), TT_X(OpenPrinter2W), TT_X(OpenPrinter2A), TT_X(ClosePrinter),
     TT_X(EnumPrintersW), TT_X(EnumPrintersA), TT_X(GetPrinterW), TT_X(GetPrinterA),
+    TT_X(GetPrinterDriverW), TT_X(GetPrinterDriverA),
     TT_X(GetDefaultPrinterW), TT_X(GetDefaultPrinterA), TT_X(SetDefaultPrinterW), TT_X(SetDefaultPrinterA),
     TT_X(DocumentPropertiesW), TT_X(DocumentPropertiesA), TT_X(AdvancedDocumentPropertiesW), TT_X(IsValidDevmodeW), TT_X(IsValidDevmodeA),
     TT_X(DeviceCapabilitiesW), TT_X(DeviceCapabilitiesA), TT_X(EnumFormsW), TT_X(EnumFormsA), TT_X(GetFormW), TT_X(GetFormA),

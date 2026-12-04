@@ -247,7 +247,16 @@ static void test_dll(void)
     CHECK(m != NULL, "mmdevapi.dll loads");
     if (!m) return;
     HRESULT (WINAPI *gco)(REFCLSID, REFIID, void **) = (void *)GetProcAddress(m, "DllGetClassObject");
-    CHECK(gco && GetProcAddress(m, "ActivateAudioInterfaceAsync") && GetProcAddress(m, "DllCanUnloadNow"), "exports");
+    FARPROC act_name = GetProcAddress(m, "ActivateAudioInterfaceAsync");
+    FARPROC act_ord = GetProcAddress(m, MAKEINTRESOURCEA(17));
+    CHECK(gco && act_name && act_ord && act_ord == act_name && GetProcAddress(m, "DllCanUnloadNow"),
+          "exports + ordinal #17");
+    if (act_ord) {
+        /* Calling via ordinal #17 (delay-loaded by Chromium/CEF/xaudio2_9redist) behaves identically */
+        typedef HRESULT (WINAPI *fn_act)(LPCWSTR, REFIID, PROPVARIANT *, IActivateAudioInterfaceCompletionHandler *, IActivateAudioInterfaceAsyncOperation **);
+        CHECK(((fn_act)act_ord)(NULL, &IID_IAudioClient, NULL, NULL, NULL) == E_INVALIDARG ||
+              ((fn_act)act_ord)(NULL, &IID_IAudioClient, NULL, NULL, NULL) == E_POINTER, "ordinal #17 callable");
+    }
     if (!gco) return;
     IClassFactory *cf = (void *)0x1; IMMDeviceEnumerator *en = NULL;
     HRESULT hr = gco(&CLSID_MMDeviceEnumerator, &IID_IClassFactory, (void **)&cf);
