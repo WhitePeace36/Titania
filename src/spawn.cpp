@@ -281,6 +281,7 @@ void tt_spawn_child_init(void)
     tt_spawn_info = (tt_spawn_shared *)m;
     tt_elevated = (tt_spawn_info->flags & TT_SPAWN_ELEVATED) != 0;   /* the parent's token (or Explorer's filtered one) in either mode */
     if (tt_spawn_info->flags & TT_SPAWN_CTRL_C_OFF) tt_ctrl_c_set_ignored(true);
+    if (tt_spawn_info->flags & TT_SPAWN_SESSION0) tt_session0 = true;
     need_crt_fds = tt_spawn_info->size >= sizeof(tt_spawn_shared) && tt_spawn_info->reserved2_size;
 
     TT_TRACE("started by CreateProcess: %u inherited handles\n", tt_spawn_info->inherit_count);
@@ -838,6 +839,8 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     if (!inh_paths.empty()) memcpy((BYTE *)sh + paths_base, inh_paths.data(), inh_paths.size());
     if (r2_size) { memcpy((BYTE *)sh + r2_off, si->lpReserved2, r2_size); sh->reserved2_off = r2_off; sh->reserved2_size = r2_size; }
     sh->flags |= TT_SPAWN_HAS_TOKEN;
+    extern bool tt_spawn_session0(void);
+    if (tt_spawn_session0()) sh->flags |= TT_SPAWN_SESSION0;   /* a service's child stays in session 0 (review 265b M1) */
     /* DEBUG_PROCESS / DEBUG_ONLY_THIS_PROCESS, or a debuggee's child that is debugged with it: it waits for the port
      * (debugapi.cpp) before any DllMain */
     bool debugged = (flags & 3) || tt_dbg_inherited(flags);

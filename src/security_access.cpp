@@ -416,6 +416,14 @@ uint32_t tt_spawn_token_blob(uint8_t *buf, uint32_t cap)
     token *t = process_token();
     return token_restricted(t) ? token_blob(t, buf, cap) : 0;
 }
+/* a child in session 0: a session-0 parent's, unless CreateProcessAsUser's token is the console session's (review 277 M1) */
+bool tt_spawn_session0(void)
+{
+    if (!tt_session0) return false;
+    if (!spawn_token) return true;
+    tt::ScopedLock l(spawn_token->lock);
+    return !spawn_token->session1;
+}
 /* the elevation a token blob gives its process: 1, 0, -1 (not a blob) */
 int tt_token_blob_elevated(const uint8_t *blob, uint32_t size)
 {

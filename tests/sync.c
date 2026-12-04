@@ -1909,8 +1909,56 @@ static int svcns_child(const char *tag)
     OBJECT_ATTRIBUTES oa; InitializeObjectAttributes(&oa, &us, 0, dir, NULL);
     if (nt_open(&rel, SYNCHRONIZE, &oa) || !rel) return 16;
     CloseHandle(rel);
+    /* review 265b M1, 277 M1: a service's child is in its token's session: CreateProcess and CreateProcessAsUser with a
+     * duplicate of the service's own token give session 0; WTSQueryUserToken's token, or one moved with
+     * SetTokenInformation(TokenSessionId), session 1 */
+    typedef BOOL (WINAPI *wtsq_t)(ULONG, HANDLE *);
+    wtsq_t wtsq = (wtsq_t)GetProcAddress(LoadLibraryA("wtsapi32.dll"), "WTSQueryUserToken");
+    HANDLE tok = NULL, own = NULL, dup = NULL, moved = NULL;
+    if (!wtsq || !wtsq(1, &tok) || !tok) return 17;
+    DWORD console = 1;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &own) ||
+        !DuplicateTokenEx(own, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenPrimary, &dup) ||
+        !DuplicateTokenEx(own, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenPrimary, &moved) ||
+        !SetTokenInformation(moved, TokenSessionId, &console, sizeof console)) return 22;
+    WCHAR self[MAX_PATH], cmd[MAX_PATH + 64];
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    HANDLE toks[4] = { NULL, tok, dup, moved };
+    for (int i = 0; i < 4; i++) {
+        int user = toks[i] == tok || toks[i] == moved;
+        swprintf(cmd, MAX_PATH + 64, L"\"%ls\" svcgc %lu%d %d", self, strtoul(tag, NULL, 10), i, user);
+        STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
+        if (!(toks[i] ? CreateProcessAsUserW(toks[i], NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)
+                      : CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))) return 18;
+        DWORD code = 99;
+        WaitForSingleObject(pi.hProcess, 20000); GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+        if (code) { printf("service grandchild %d: %lu\n", i, code); return 19; }
+    }
+    CloseHandle(tok); CloseHandle(own); CloseHandle(dup); CloseHandle(moved);
     SetEvent(rdy);
     if (WaitForSingleObject(go, 20000)) return 14;
+    return 0;
+}
+/* a service's child: "x" is the global "Global\x" in session 0 (user 0), not in session 1 (CreateProcessAsUser) */
+static int svcgc_child(const char *tag, int user)
+{
+    char a[120], b[120];
+    snprintf(a, sizeof a, "TtSvcGc%s", tag);
+    HANDLE m = CreateMutexA(NULL, FALSE, a);
+    if (!m || GetLastError()) return 20;
+    snprintf(b, sizeof b, "Global\\TtSvcGc%s", tag);
+    SetLastError(0xdeadbeef);
+    HANDLE g = OpenMutexA(SYNCHRONIZE, FALSE, b);
+    if (user ? g || GetLastError() != ERROR_FILE_NOT_FOUND : !g) return 21;
+    /* review 277 L1: a session-0 child runs as LocalSystem (SeTcbPrivilege): it has the user's token, a session-1 one not */
+    typedef BOOL (WINAPI *wtsq_t)(ULONG, HANDLE *);
+    wtsq_t wtsq = (wtsq_t)GetProcAddress(LoadLibraryA("wtsapi32.dll"), "WTSQueryUserToken");
+    HANDLE tok = NULL;
+    SetLastError(0xdeadbeef);
+    BOOL ok = wtsq && wtsq(1, &tok);
+    if (user ? ok || GetLastError() != 1314 /* ERROR_PRIVILEGE_NOT_HELD */ : !ok || !tok) return 23;
+    if (tok) CloseHandle(tok);
     return 0;
 }
 static void test_service_namespace(const char *self)
@@ -1949,6 +1997,7 @@ int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "objtrace")) return objtrace();
     if (argc > 2 && !strcmp(argv[1], "svcns")) return svcns_child(argv[2]);
+    if (argc > 3 && !strcmp(argv[1], "svcgc")) return svcgc_child(argv[2], atoi(argv[3]));
     int stress_reps = argc > 1 ? atoi(argv[1]) : 1;
     test_events();
     test_mutexes();

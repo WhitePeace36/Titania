@@ -250,9 +250,9 @@ static WINAPI NTSTATUS tt_BaseGetNamedObjectDirectory(HANDLE *out)
     if (!d) {
         /* a service is in session 0: its directory is the global one (review 265 R-L1) */
         static const char16_t sess[] = u"\\Sessions\\1\\BaseNamedObjects", glob[] = u"\\BaseNamedObjects";
-        const char16_t *name = tt_service_name ? glob : sess;
+        const char16_t *name = tt_session0 ? glob : sess;
         UNICODE_STRING us = {};
-        us.Length = (USHORT)((tt_service_name ? sizeof glob : sizeof sess) - 2); us.MaximumLength = us.Length + 2; us.Buffer = (WCHAR *)name;
+        us.Length = (USHORT)((tt_session0 ? sizeof glob : sizeof sess) - 2); us.MaximumLength = us.Length + 2; us.Buffer = (WCHAR *)name;
         OA oa = { sizeof oa, NULL, &us, 0, NULL, NULL };
         NTSTATUS st = tt_NtOpenDirectoryObject(&d, 0xF000F, &oa);
         if (st) return st;

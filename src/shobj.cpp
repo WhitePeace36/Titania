@@ -935,8 +935,8 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create)
  * NtQueryObject): "x" for the session-1 namespace (\Sessions\1\BaseNamedObjects), "Global\x" for the global one
  * (\BaseNamedObjects). Windows (kernelbase BaseFormatObjectAttributes; Wine kernel32/tests/sync.c, ntdll/tests/om.c):
  * a program in session 1 has "x", "Local\x" and "Session\1\x" in its session's directory, "Global\x" and "Session\0\x"
- * in the global one; a service (session 0) has "x", "Local\x" and "Global\x" in the global directory, so a client's
- * "Global\x" meets a service's "x". "Session\<n>\" of a session that does not exist (here: all but 0 and 1) is
+ * in the global one; a service or its CreateProcess child (session 0, tt_session0) has "x", "Local\x" and "Global\x"
+ * in the global directory, so a client's "Global\x" meets a service's "x". "Session\<n>\" of a session that does not exist (here: all but 0 and 1) is
  * ERROR_PATH_NOT_FOUND. Names and prefixes are case-sensitive (kernel32 sets no OBJ_CASE_INSENSITIVE).
  * (Services still report session 1 from ProcessIdToSessionId/TokenSessionId/the PEB; only the namespace is session 0's.)
  * Bug (topic 265): every prefix was one namespace, so OpenMutex("Global\x") opened the program's own "x". */
@@ -945,13 +945,13 @@ static char *ns_canon(const char *name, DWORD *err)
     bool global;
     const char *leaf;
     if (!strncmp(name, "Global\\", 7)) { global = true; leaf = name + 7; }
-    else if (!strncmp(name, "Local\\", 6)) { global = tt_service_name != nullptr; leaf = name + 6; }
+    else if (!strncmp(name, "Local\\", 6)) { global = tt_session0; leaf = name + 6; }
     else if (!strncmp(name, "Session\\", 8)) {
         const char *d = name + 8, *e = d;
         while (*e >= '0' && *e <= '9') e++;
         if (e == d || *e != '\\' || e - d != 1 || (*d != '0' && *d != '1')) { *err = ERROR_PATH_NOT_FOUND; return NULL; }
         global = *d == '0'; leaf = e + 1;
-    } else { global = tt_service_name != nullptr; leaf = name; }
+    } else { global = tt_session0; leaf = name; }
     /* "Local\", "Global\": no object name (as ntdll's STATUS_OBJECT_NAME_INVALID), not an unnamed object */
     if (!*leaf) { *err = ERROR_INVALID_NAME; return NULL; }
     std::string c = global ? std::string("Global\\") + leaf : std::string(leaf);
@@ -964,18 +964,19 @@ char *tt_pns_translate(const char *name, DWORD *err)
     *err = 0;
     if (!name || !*name || name[0] == '\1') return NULL;   /* unnamed, or already a namespace's (ntdll: RootDirectory a namespace) */
     const char *bs = strchr(name, '\\');
-    if (!bs) return tt_service_name ? ns_canon(name, err) : NULL;
+    if (!bs) return tt_session0 ? ns_canon(name, err) : NULL;
     char *out = NULL;
     if (__atomic_load_n(&pns_count, __ATOMIC_ACQUIRE)) {
         pthread_mutex_lock(&pns_lock);
         for (pns *n = pns_list; n; n = n->next)
             if (n->alias.size() == (size_t)(bs - name) && !memcmp(n->alias.data(), name, n->alias.size())) {
+                if (!bs[1]) { *err = ERROR_INVALID_NAME; break; }   /* "alias\": no object name, as "Local\" (review 265b L2) */
                 std::string t = "\1" + n->key + bs;
                 out = strdup(t.c_str());
                 break;
             }
         pthread_mutex_unlock(&pns_lock);
-        if (out) return out;
+        if (out || *err) return out;
     }
     /* no subdirectories but Global\, Local\ and Session\<n>\: another "a\b" (an unknown or closed alias) fails
      * as Windows' (STATUS_OBJECT_PATH_NOT_FOUND) instead of naming a global object */

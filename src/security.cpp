@@ -214,6 +214,7 @@ token *token_copy(token *src, DWORD kind)
     t->nprivs = src->nprivs; memcpy(t->p, src->p, sizeof t->p);
     t->deny_only = src->deny_only; t->nrestrict = src->nrestrict; t->restrict_sids = src->restrict_sids;
     t->filtered = src->filtered; t->elevated = src->elevated; t->owner_admins = src->owner_admins; t->group = src->group; t->il = src->il;
+    t->session1 = src->session1;
     if (src->dacl) t->dacl = new std::vector<BYTE>(*src->dacl);
     return t;
 }
@@ -651,11 +652,11 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
     case 17: { DWORD *v = (DWORD *)reserve(o, 8, 4); if (v) { v[0] = 0x3e7; v[1] = 0; } return TRUE; }   /* TokenOrigin */
     case 18: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = tk->elevated ? 2 : 3; return TRUE; }   /* TokenElevationType: Full / Limited (an admin under UAC) */
     case 19: {   /* TokenLinkedToken: the other half of the split token, at SecurityIdentification; a primary token for a
-                  * caller with SeTcbPrivilege (LocalSystem: here a process the SCM started, TITANIA_SERVICE), as on Windows */
+                  * caller with SeTcbPrivilege (LocalSystem: here a session-0 process, a service or its child), as on Windows */
         HANDLE *v = (HANDLE *)reserve(o, sizeof(HANDLE));
         if (v) {   /* a fresh token: privilege changes of this one do not carry over */
-            token *n = token_new(tt_service_name ? KIND_PRIMARY : imp_kind(1));
-            n->elevated = !tk->elevated;
+            token *n = token_new(tt_session0 ? KIND_PRIMARY : imp_kind(1));
+            n->elevated = !tk->elevated; n->session1 = tk->session1;
             n->nprivs = n->elevated ? MAX_PRIVS : STANDARD_PRIVS;
             for (int i = 0; i < n->nprivs; i++) { n->p[i].luid = privs[i].luid; n->p[i].attrs = privs[i].attrs; }
             n->group = none_group_sid();
@@ -724,8 +725,9 @@ static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int cls, void *info, DWORD l
 /* SetTokenInformation: the owner (the user or a group with SE_GROUP_OWNER), the primary group (the
  * user or one of its groups), the default DACL; the classes Windows refuses to change are
  * ERROR_INVALID_PARAMETER; the integrity level can be lowered (Chromium's sandbox runs its children at
- * Low or Untrusted), raising it needs SeTcbPrivilege; the rest are accepted and have no effect here
- * (session id, origin, virtualization, mandatory policy) */
+ * Low or Untrusted), raising it needs SeTcbPrivilege; the session id moves a token between session 0 and the console
+ * session for CreateProcessAsUser (SeTcbPrivilege: a session-0 process); the rest are accepted and have no effect here
+ * (origin, virtualization, mandatory policy) */
 static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD len)
 {
     TokRef tk(t, 0x80 /* TOKEN_ADJUST_DEFAULT */);
@@ -771,6 +773,14 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         if (rid > token_il(tk.t) && !tcb) { tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */); return FALSE; }
         tk->il = (int)rid;
         if (rid < 12288) tt_sec_limited = true;   /* (the process's token, or one a thread may use) */
+        return TRUE;
+    }
+    case 12: {   /* TokenSessionId: DWORD; only 0 and the console session 1 exist (another id counts as 1) */
+        if (len < sizeof(DWORD)) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
+        if (!info) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        if (!tt_session0) { tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */); return FALSE; }
+        DWORD s; memcpy(&s, info, sizeof s);
+        tt::ScopedLock l(tk->lock); tk->session1 = s != 0;
         return TRUE;
     }
     case 1: case 2: case 3: case 7: case 8: case 9: case 10: case 11: case 13: case 14: case 15: case 16: case 18: case 20: case 21: case 22: case 23:

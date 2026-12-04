@@ -880,14 +880,18 @@ static void split_command_line(const char *cl)
  * files where these point (EdgeUpdate in Program Files (x86)\Microsoft). */
 /* TITANIA_SERVICE: the SCM names the service a process runs (src/services.cpp). Taken out of the environment at
  * process start, so the service's children (a user-session program from CreateProcessAsUser) are not services:
- * WTSQueryUserToken and StartServiceCtrlDispatcher fail there as on Windows (review 133 R1) */
+ * StartServiceCtrlDispatcher fails there as on Windows (review 133 R1). Session 0 is apart (tt_session0): a service's
+ * child keeps session 0 unless CreateProcessAsUser gives it a console-session token (spawn.cpp TT_SPAWN_SESSION0);
+ * WTSQueryUserToken works in every session-0 process (LocalSystem's SeTcbPrivilege). */
 const char *tt_service_name;
+bool tt_session0;
 static void service_marker(void)
 {
     free((void *)tt_service_name);
     char *v = tt_env_get("TITANIA_SERVICE");
     tt_service_name = v && *v ? v : nullptr;
     if (!tt_service_name) free(v);
+    else tt_session0 = true;
     tt_env_set("TITANIA_SERVICE", nullptr);
     unsetenv("TITANIA_SERVICE");
 }

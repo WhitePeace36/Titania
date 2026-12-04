@@ -361,14 +361,14 @@ static WINAPI BOOL tt_WTSEnumerateSessionsW(HANDLE srv, DWORD reserved, DWORD ve
 static WINAPI BOOL tt_WTSEnumerateSessionsA(HANDLE srv, DWORD reserved, DWORD version, void **out, DWORD *count) { (void)srv; return enum_sessions<char>(reserved, version, out, count); }
 /* the primary token of the session's user: the console session's is this user's (Titania's services run as
  * the user); session 0 has no user. Windows lets only callers with SeTcbPrivilege (LocalSystem: services) have it,
- * and launchers use the call to find out whether they run as a service: here a process the SCM started
- * (TITANIA_SERVICE, src/services.cpp). With TITANIA_UAC=1 the user's token is the filtered one (the linked token of
+ * and launchers use the call to find out whether they run as a service: here a session-0 process (one the SCM
+ * started, TITANIA_SERVICE, or its CreateProcess child). The token is the console session's (TokenSessionId). With TITANIA_UAC=1 the user's token is the filtered one (the linked token of
  * an elevated caller), as a logged-on administrator's under UAC. */
 static WINAPI BOOL tt_WTSQueryUserToken(ULONG session, HANDLE *out)
 {
     if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *out = nullptr;
-    if (!tt_service_name) { tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */); return FALSE; }
+    if (!tt_session0) { tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */); return FALSE; }
     if (session == 0) { tt_set_last_error(1008 /* ERROR_NO_TOKEN */); return FALSE; }
     if (session != 1) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     typedef BOOL (WINAPI *opt_t)(HANDLE, DWORD, HANDLE *);
@@ -387,6 +387,10 @@ static WINAPI BOOL tt_WTSQueryUserToken(ULONG session, HANDLE *out)
     }
     BOOL ok = ((dup_t)tt_builtin_lookup("advapi32", "DuplicateTokenEx"))(tok, 0xF01FF /* TOKEN_ALL_ACCESS */, nullptr, 2 /* SecurityImpersonation */, 1 /* TokenPrimary */, out);
     close(tok);
+    DWORD console = 1;   /* the token is the console session's: CreateProcessAsUser with it starts a session-1 program */
+    if (ok && !((BOOL (WINAPI *)(HANDLE, int, void *, DWORD))tt_builtin_lookup("advapi32", "SetTokenInformation"))(*out, 12 /* TokenSessionId */, &console, sizeof console)) {
+        DWORD e = tt_get_last_error(); close(*out); *out = nullptr; tt_set_last_error(e); return FALSE;
+    }
     return ok;
 }
 

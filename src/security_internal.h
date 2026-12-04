@@ -124,6 +124,8 @@ struct token {
     sid_buf group;               /* TokenPrimaryGroup */
     std::vector<BYTE> *dacl;     /* TokenDefaultDacl set by SetTokenInformation (NULL: the built-in one); empty: none */
     int il;                      /* integrity RID set by SetTokenInformation (only ever lowered), -1: by elevation */
+    bool session1;               /* a session-0 process's token for the console session (WTSQueryUserToken, TokenSessionId):
+                                  * CreateProcessAsUser with it starts a session-1 child, with any other token a session-0 one */
 };
 struct out_buf { uint8_t *p; DWORD cap, len; };
 }

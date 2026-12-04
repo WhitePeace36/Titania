@@ -24,7 +24,6 @@
 #include <stddef.h>
 #include <string.h>
 
-#define ERROR_INVALID_NAME 123
 #define ERROR_BUFFER_TOO_SMALL 603
 #define ERROR_CANNOT_OPEN_PHONEBOOK 621
 #define ERROR_CANNOT_FIND_PHONEBOOK_ENTRY 623

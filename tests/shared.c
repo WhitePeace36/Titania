@@ -253,6 +253,8 @@ static void test_private_namespaces(void)
     HANDLE e = CreateEventW(NULL, TRUE, FALSE, L"p\\obj"), plain = CreateEventW(NULL, TRUE, FALSE, L"obj");
     CHECK(e && plain && plain != e && GetLastError() == 0);   /* "obj" is another object */
     CHECK(SetEvent(e) && WaitForSingleObject(plain, 0) == WAIT_TIMEOUT);
+    SetLastError(0xdeadbeef);   /* "alias\": no object name, as "Local\" (review 265b L2) */
+    CHECK(!CreateEventW(NULL, TRUE, FALSE, L"p\\") && GetLastError() == ERROR_INVALID_NAME);
     HANDLE ns2 = OpenPrivateNamespaceA(bd2, "q");             /* a second alias in this process */
     CHECK(ns2 != NULL);
     HANDLE e2 = OpenEventW(SYNCHRONIZE, FALSE, L"q\\obj");

@@ -1014,6 +1014,7 @@ bool tt_wl_child_token_end(void *h, char *buf, size_t cap);   /* collect it (or 
 #define TT_SPAWN_HAS_TOKEN 16                 /* the parent's page has token_* and imp_* */
 #define TT_SPAWN_DEBUG 32                     /* created with DEBUG_PROCESS / DEBUG_ONLY_THIS_PROCESS: waits for its debugger's port */
 #define TT_SPAWN_DEBUG_ONLY_THIS 64           /* DEBUG_ONLY_THIS_PROCESS: its own children are not debugged with it */
+#define TT_SPAWN_SESSION0 128                 /* a session-0 parent's child without CreateProcessAsUser's token: session 0 too */
 /* access tokens across CreateProcess (security.cpp): the blob of the token a child starts with (CreateProcessAsUser's,
  * else ours when it is restricted; 0: the default token), and the child's side */
 uint32_t tt_spawn_token_blob(uint8_t *buf, uint32_t cap);
@@ -1312,6 +1313,7 @@ const char *tt_user_name(void);
 void   tt_shortcuts_changed_unix(const char *unix_path);
 char  *tt_env_get(const char *name);             /* Windows environment, malloc'd or NULL */
 extern const char *tt_service_name;              /* the service this process runs (SCM-started), else NULL (src/process.cpp) */
+extern bool tt_session0;                         /* in session 0: a service, or its CreateProcess child (no user token; process_env.cpp) */
 void   tt_env_set(const char *name, const char *value);
 extern int tt_argc;
 extern char **tt_argv;
