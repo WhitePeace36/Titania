@@ -382,7 +382,7 @@ void tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable)
     ww->app_w = w; ww->app_h = h;
     ww->resizable = resizable;
     if (!ww->fullscreen && !ww->maximized) { ww->surf_w = w; ww->surf_h = h; }
-    if (ww->top && !resizable) { xdg_toplevel_set_min_size(ww->top, w, h); xdg_toplevel_set_max_size(ww->top, w, h); }
+    size_limits(ww);
     if (ww->configured && ww->shown && ww->surface) {
         update_vk_viewport(ww);
         attach_background(ww);
@@ -392,6 +392,16 @@ void tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable)
     flush();
 }
 
+/* under the lock. A fixed size is taken back once the window may change size (WS_THICKFRAME, fullscreen): kept,
+ * it pinned a fullscreen window to its old floating size (bug: SDL's borderless fullscreen stayed a floating window) */
+void tt_wl::size_limits(struct tt_wl_window *ww)
+{
+    bool fixed = !ww->resizable && !ww->fullscreen;
+    if (!ww->top || (!fixed && !ww->size_fixed)) return;
+    int w = fixed ? ww->app_w : 0, h = fixed ? ww->app_h : 0;
+    xdg_toplevel_set_min_size(ww->top, w, h); xdg_toplevel_set_max_size(ww->top, w, h);
+    ww->size_fixed = fixed;
+}
 void tt_wl_get_client_size(struct tt_wl_window *ww, int *w, int *h) { *w = ww->app_w; *h = ww->app_h; }
 void tt_wl_set_content_offset(struct tt_wl_window *ww, int x, int y)
 {
@@ -433,6 +443,7 @@ uint32_t tt_wl_set_fullscreen(struct tt_wl_window *ww, bool fs, int monitor)
     if (ww->top && !fs_refuse_test) {
         if (fs) xdg_toplevel_set_fullscreen(ww->top, (struct wl_output *)tt_wl_monitor(monitor)->output);
         else xdg_toplevel_unset_fullscreen(ww->top);
+        size_limits(ww);
     }
     do fs_seq++; while (!(fs_seq & 0x0FFFFFFF));
     ww->fs_req = fs_seq; ww->fs_req_ns = mono_ns();

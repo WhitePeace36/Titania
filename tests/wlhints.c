@@ -722,6 +722,21 @@ static void test_proto_reshow(void)
     RECT c; GetClientRect(g, &c);
     CHECK(c.right == sw && c.bottom == sh);
     DestroyWindow(g);
+    /* SDL's borderless fullscreen: a visible monitor-sized window without WS_THICKFRAME (a fixed size) loses WS_CAPTION
+     * by SetWindowLong alone, no SWP_FRAMECHANGED. Its client area covers the monitor now: fullscreen, and the fixed
+     * size goes (bug: a floating toplevel pinned to its old size, the swapchain recreated at 30 FPS) */
+    HWND s = CreateWindowExW(0, L"WlHints", L"sdlfs", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE, 0, 0, sw, sh, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    pump_for(400);
+    expect("sdlfs mapped=1 fs=0 fixed=1");
+    SetWindowLongW(s, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+    pump_for(400);
+    expect("sdlfs mapped=1 fs=1 fixed=0");
+    GetClientRect(s, &c);
+    CHECK(c.right == sw && c.bottom == sh);
+    SetWindowLongW(s, GWL_STYLE, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE);   /* back: decorated, fixed */
+    pump_for(400);
+    expect("sdlfs mapped=1 fs=0 fixed=1");
+    DestroyWindow(s);
     pump_for(100);
 }
 

@@ -254,6 +254,7 @@ void  tt_wl_popup_update(struct tt_wl_window *ww);   /* the popup window moved o
 /* sized: the size is the compositor's (maximized, fullscreen, an interactive resize), not the echo of Titania's own;
  * settled: the fullscreen request (tt_wl_set_fullscreen) the compositor had answered when this arrived, 0 none */
 void tt_user_on_configure(tt_window *w, int width, int height, bool fullscreen, bool maximized, bool activated, bool sized, uint32_t settled);
+void tt_user_monitor_size(int mon, int *w, int *h);   /* a monitor's size in the process's pixels (display mode, DPI awareness) */
 void tt_user_on_close(tt_window *w);
 void tt_user_on_focus(tt_window *w, bool focused);
 void tt_user_on_key(tt_window *w, uint32_t evdev, bool down, uint32_t keysym_lower, uint32_t utf32, bool repeat);

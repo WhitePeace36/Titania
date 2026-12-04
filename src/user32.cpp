@@ -431,6 +431,7 @@ static WINAPI WORD tt_SetClassWord(HWND h, int idx, WORD v) { if (idx < 0) { tt_
 
 int tt_user32::monitor_w(tt_monitor *m) { return m->emu_w ? m->emu_w : (proc_dpi_aware() ? m->native_w : m->logical_w); }
 int tt_user32::monitor_h(tt_monitor *m) { return m->emu_h ? m->emu_h : (proc_dpi_aware() ? m->native_h : m->logical_h); }
+void tt_user_monitor_size(int mon, int *w, int *h) { tt_monitor *m = tt_wl_monitor(mon); *w = monitor_w(m); *h = monitor_h(m); }
 RECT tt_user32::monitor_rect(int i)
 {
     tt_monitor *m = tt_wl_monitor(i), *p = tt_wl_monitor(0);

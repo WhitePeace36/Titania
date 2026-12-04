@@ -9,6 +9,7 @@ that title (titles identify the windows, so a toplevel made again without its ti
                 not mapped is a null parent, xdg-shell), handed on to the grandparent when the parent
                 is unmapped or destroyed (and not restored when it maps again)
   max=0|1 fs=0|1 app=<app id>   set_maximized/set_fullscreen/set_app_id on this toplevel object
+  fixed=0|1     set_min_size equal to set_max_size and not 0x0 (a fixed-size toplevel)
   dialog=0|1 modal=0|1   xdg_dialog_v1 on it, set_modal (only checked when xdg_wm_dialog_v1 is bound)
 A set_parent that would make a toplevel its own ancestor (invalid_parent) fails at once.
 The program's own "FAIL ..." lines count as failures, and its "WLHINTS OK" must come.
@@ -30,6 +31,7 @@ class Top:
         self.title = self.app = None
         self.parent = None
         self.mapped = self.max = self.fs = False
+        self.min_size = self.max_size = (0, 0)
         self.dialog = None
         self.modal = False
         self.alive = True
@@ -104,6 +106,8 @@ def check(line):
             got = '1' if t.fs else '0'
         elif k == 'app':
             got = t.app
+        elif k == 'fixed':
+            got = '1' if t.min_size == t.max_size != (0, 0) else '0'
         elif k in ('dialog', 'modal'):
             if not dialog_mgr:
                 continue
@@ -172,6 +176,12 @@ for raw in sys.stdin:
             t.fs = True
         elif req == 'unset_fullscreen':
             t.fs = False
+        elif req in ('set_min_size', 'set_max_size'):
+            v = tuple(int(x) for x in re.findall(r'-?\d+', rest)[:2])
+            if req == 'set_min_size':
+                t.min_size = v
+            else:
+                t.max_size = v
         elif req == 'set_parent':
             p = tops.get(a[0][1]) if a and a[0] else None
             if p is not None and t in ancestors(p):

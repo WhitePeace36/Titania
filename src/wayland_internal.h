@@ -84,6 +84,7 @@ struct tt_wl_window {
     int content_x, content_y;     /* the client area's offset in the surface (menu bar, left scroll bar) */
     double scale;
     bool configured, shown, fullscreen, maximized, activated, resizable, decorated;
+    bool size_fixed;   /* xdg_toplevel min = max size sent on the current toplevel */
     int pending_w, pending_h;
     bool pending_fs, pending_max, pending_act;
     uint32_t fs_req = 0;      /* the last set_(un)fullscreen request (fs_seq), 0 none */
@@ -339,6 +340,7 @@ extern const struct wl_surface_listener surface_listener;
 void update_inhibit(struct tt_wl_window *ww);
 void update_lock(void);
 void update_vk_viewport(struct tt_wl_window *ww);
+void size_limits(struct tt_wl_window *ww);   /* the toplevel's min/max size: fixed (no WS_THICKFRAME, floating) or none */
 struct wl_surface *top_content(struct tt_wl_window *ww);
 void attach_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra *x);
 void warp_dispatch(void);

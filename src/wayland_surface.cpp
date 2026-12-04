@@ -983,10 +983,10 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     /* a floating window follows the app's size; tiled/maximized/fullscreen follows the compositor */
     bool compositor_sized = ww->pending_w > 0 && ww->pending_h > 0 && (ww->fullscreen || ww->maximized);
     int report_w = compositor_sized ? ww->surf_w : ww->app_w, report_h = compositor_sized ? ww->surf_h : ww->app_h;
-    if (ww->fullscreen && ww->win) {
-        tt_monitor *m = tt_wl_monitor(ww->win->fs_monitor);
-        if (m->emu_w) { report_w = m->emu_w; report_h = m->emu_h; }   /* mode emulation: app keeps its mode */
-    }
+    /* fullscreen, the app keeps the monitor's size in its own pixels: its display mode (mode emulation), or the
+     * native size of a scaled output for a DPI-aware app; the viewport maps that onto the logical surface (bug: a
+     * DPI-aware app's native-size swapchain shown unscaled on a logical-size surface) */
+    if (ww->fullscreen && ww->win) tt_user_monitor_size(ww->win->fs_monitor, &report_w, &report_h);
     bool sized = compositor_sized;
     if (!compositor_sized && !ww->fullscreen && ww->pending_w > 0) {
         /* compositor suggested a size for a floating window (e.g. interactive resize) */
@@ -1047,7 +1047,8 @@ void tt_wl::create_roles(struct tt_wl_window *ww)
         zxdg_toplevel_decoration_v1_set_mode(ww->deco, ww->decorated ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
     }
     if (ww->win && ww->win->title) { char *t = tt_w2u(ww->win->title, -1); xdg_toplevel_set_title(ww->top, t); free(t); }
-    if (!ww->resizable) { xdg_toplevel_set_min_size(ww->top, ww->app_w, ww->app_h); xdg_toplevel_set_max_size(ww->top, ww->app_w, ww->app_h); }
+    ww->size_fixed = false;   /* a new toplevel has no limits yet */
+    size_limits(ww);
     if (ww->fullscreen) {
         tt_monitor *m = tt_wl_monitor(ww->win ? ww->win->fs_monitor : 0);
         xdg_toplevel_set_fullscreen(ww->top, ((wl_output*)m->output));
