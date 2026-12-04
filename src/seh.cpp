@@ -40,6 +40,7 @@ extern WINAPI void tt_RtlUnwind(PVOID, PVOID, EXCEPTION_RECORD *, PVOID);
 extern void tt_KiUserExceptionDispatcher(void);
 extern CDECL int tt__setjmp(void *, void *);
 extern CDECL void __attribute__((noreturn)) tt_longjmp_raw(void *, int);
+extern void tt___chkstk(void);
 }
 /* longjmp: Winsock calls in the frames it leaves end (their pins are dropped), then the registers */
 static CDECL void __attribute__((noreturn)) tt_longjmp(void *buf, int v)
@@ -1495,9 +1496,11 @@ TT_EXPORTS("kernel32", seh,
     TT_X(RemoveVectoredContinueHandler), TT_X(SetUnhandledExceptionFilter), TT_X(UnhandledExceptionFilter),
     { "RtlAddVectoredExceptionHandler", (void *)tt_AddVectoredExceptionHandler },
     { "RtlRemoveVectoredExceptionHandler", (void *)tt_RemoveVectoredExceptionHandler },
-    TT_X(RtlExitUserThread), TT_X(RaiseFailFastException), TT_X(__C_specific_handler))
+    TT_X(RtlExitUserThread), TT_X(RaiseFailFastException), TT_X(__C_specific_handler),
+    { "__chkstk", (void *)tt___chkstk })
 TT_EXPORTS("ntdll", seh_nt, TT_X(NtContinue), { "ZwContinue", (void *)tt_NtContinue },
-           { "KiUserExceptionDispatcher", (void *)tt_KiUserExceptionDispatcher })
+           { "KiUserExceptionDispatcher", (void *)tt_KiUserExceptionDispatcher },
+           { "__chkstk", (void *)tt___chkstk })
 TT_EXPORTS("kernel32", seh_test, TT_X(TitaniaSehGuardTest))
 
 TT_EXPORTS("msvcrt", seh_crt,

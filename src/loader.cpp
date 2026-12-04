@@ -1586,11 +1586,32 @@ static bool relay_enabled(void)
     if (relay_on < 0) { const char *r = getenv("TITANIA_RELAY"); relay_on = !r ? 0 : !strcmp(r, "count") ? 2 : 1; if (relay_on == 2) relay_start_timer(); }
     return relay_on > 0;
 }
+/* Custom-ABI stack probe helpers (-norelay in Wine): relay trampolines clobber R10/R11/RAX/RFLAGS
+ * (x64) or EFLAGS (i386), which violates __chkstk/_chkstk/_alloca_probe's register-preserving ABI. */
+#ifdef __x86_64__
+extern "C" void tt___chkstk(void);
+#else
+extern "C" void tt__chkstk(void);
+extern "C" void tt__alloca_probe(void);
+#endif
+static bool relay_norelay(void *target, const char *name)
+{
+    if (name && (!strcmp(name, "__chkstk") || !strcmp(name, "_chkstk") ||
+                 !strcmp(name, "_alloca_probe") || !strcmp(name, "_alloca_probe_16") ||
+                 !strcmp(name, "_alloca_probe_8")))
+        return true;
+#ifdef __x86_64__
+    if (target == (void *)tt___chkstk) return true;
+#else
+    if (target == (void *)tt__chkstk || target == (void *)tt__alloca_probe) return true;
+#endif
+    return false;
+}
 static void *relay_wrap(void *target, const char *dll, const char *name, WORD ord)
 {
     /* code only: a data export (ntdll's __wine_unix_call_dispatcher, the CRT's variables) is read, not called; a
      * trampoline in its place reads as a garbage pointer (topic 268: winecrt0's jmp through it faulted) */
-    if (!relay_enabled() || !tt_code_is_titania(target)) return target;
+    if (!relay_enabled() || !tt_code_is_titania(target) || relay_norelay(target, name)) return target;
     tt::ScopedLock l(relay_lock);
     /* per DLL: a function ntdll, kernel32 and kernelbase all list (their export directories, built at load under
      * TITANIA_RELAY=1) is named after the DLL the program took it from */

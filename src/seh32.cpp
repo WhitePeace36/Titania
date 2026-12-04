@@ -47,6 +47,8 @@ extern "C" void __attribute__((noreturn)) tt_restore_context32_iret(CONTEXT *);
 extern "C" CDECL int tt__setjmp(void *);
 extern "C" CDECL int tt__setjmp3(void *, int, ...);
 extern "C" CDECL void tt_longjmp(void *, int);
+extern "C" void tt__chkstk(void);
+extern "C" void tt__alloca_probe(void);
 
 /* ------------------------------------------------------------------ vectored handlers */
 
@@ -720,6 +722,8 @@ TT_EXPORTS("kernel32", seh,
     { "RtlAddVectoredExceptionHandler", (void *)tt_AddVectoredExceptionHandler },
     { "RtlRemoveVectoredExceptionHandler", (void *)tt_RemoveVectoredExceptionHandler },
     TT_X(RtlExitUserThread), TT_X(RaiseFailFastException))
+TT_EXPORTS("ntdll", seh_nt32,
+    { "_chkstk", (void *)tt__chkstk }, { "_alloca_probe", (void *)tt__alloca_probe })
 TT_EXPORTS("kernel32", seh_test, TT_X(TitaniaSehGuardTest))
 
 TT_EXPORTS("msvcrt", seh_crt,

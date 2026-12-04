@@ -1795,6 +1795,247 @@ static int query_attributes_host(const char *dir)
     printf(fails ? "NTDLL QATTR FAIL\n" : "NTDLL QATTR OK\n");
     return fails;
 }
+
+/* ---- ntdll!__chkstk (x64) / _chkstk & _alloca_probe (i386) ---- */
+#ifdef _WIN64
+typedef struct {
+    void *fn;
+    unsigned long long size;
+    unsigned long long in_flags;
+    unsigned long long rax, rcx, rdx, r8, r9, r10, r11, flags, sp_before, sp_after;
+} chkstk64_state;
+
+static __attribute__((noinline)) void run_chkstk64(chkstk64_state *s)
+{
+    __asm__ __volatile__(
+        "pushfq\n\t"
+        "andq $-0x08d6, (%%rsp)\n\t"
+        "movq 16(%%rbx), %%rax\n\t"
+        "orq %%rax, (%%rsp)\n\t"
+        "popfq\n\t"
+        "movq 8(%%rbx), %%rax\n\t"
+        "movabs $0x1122334455667788, %%rcx\n\t"
+        "movabs $0x99aabbccddeeff01, %%rdx\n\t"
+        "movabs $0x0203040506070809, %%r8\n\t"
+        "movabs $0x1020304050607080, %%r9\n\t"
+        "movabs $0xa1b2c3d4e5f60718, %%r10\n\t"
+        "movabs $0xf0e1d2c3b4a59687, %%r11\n\t"
+        "movq %%rsp, 88(%%rbx)\n\t"
+        "call *0(%%rbx)\n\t"
+        "movq %%rsp, 96(%%rbx)\n\t"
+        "pushfq\n\t"
+        "movq %%rax, 24(%%rbx)\n\t"
+        "movq %%rcx, 32(%%rbx)\n\t"
+        "movq %%rdx, 40(%%rbx)\n\t"
+        "movq %%r8,  48(%%rbx)\n\t"
+        "movq %%r9,  56(%%rbx)\n\t"
+        "movq %%r10, 64(%%rbx)\n\t"
+        "movq %%r11, 72(%%rbx)\n\t"
+        "popq 80(%%rbx)\n\t"
+        :
+        : "b"(s)
+        : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "cc", "memory");
+}
+#else
+typedef struct {
+    void *fn;
+    unsigned int size;
+    unsigned int in_flags;
+    unsigned int eax, ecx, edx, flags, sp_before, sp_after;
+} chkstk32_state;
+
+static __attribute__((noinline)) void run_chkstk32(chkstk32_state *s)
+{
+    __asm__ __volatile__(
+        "pushfl\n\t"
+        "andl $-0x08d6, (%%esp)\n\t"
+        "movl 8(%%esi), %%eax\n\t"
+        "orl %%eax, (%%esp)\n\t"
+        "popfl\n\t"
+        "movl 4(%%esi), %%eax\n\t"
+        "movl $0x11223344, %%ecx\n\t"
+        "movl $0x55667788, %%edx\n\t"
+        "movl %%esp, 28(%%esi)\n\t"
+        "call *0(%%esi)\n\t"
+        "movl %%esp, 32(%%esi)\n\t"
+        "pushfl\n\t"
+        "movl %%eax, 12(%%esi)\n\t"
+        "movl %%ecx, 16(%%esi)\n\t"
+        "movl %%edx, 20(%%esi)\n\t"
+        "popl 24(%%esi)\n\t"
+        "movl 28(%%esi), %%esp\n\t"
+        :
+        : "S"(s)
+        : "eax", "ecx", "edx", "cc", "memory");
+}
+#endif
+
+static __attribute__((noinline)) void fill_below_stack(void)
+{
+    unsigned char buf[0x16000];
+    memset(buf, 0xA5, sizeof buf);
+    __asm__ __volatile__("" : : "r"(buf) : "memory");
+}
+
+static DWORD WINAPI chkstk_worker(void *arg)
+{
+    (void)arg;
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    volatile int anchor = 0;
+    uintptr_t sp_page = ((uintptr_t)&anchor) & ~(uintptr_t)0xFFF;
+    unsigned char *p1 = (unsigned char *)(sp_page - 0x8000);
+    unsigned char *p2 = (unsigned char *)(sp_page - 0x12000);
+#ifdef _WIN64
+    void *fns[2] = { (void *)GetProcAddress(nt, "__chkstk"), (void *)GetProcAddress(k32, "__chkstk") };
+    CHECK(fns[0] != NULL && fns[1] != NULL);
+    for (int f = 0; f < 2; f++) {
+        if (!fns[f]) continue;
+        unsigned long long sizes[] = { 0, 1, 123, 4096, 4104, 0x14000 };
+        unsigned long long fls[] = { 0x08d5, 0 };
+        for (size_t si = 0; si < sizeof sizes / sizeof sizes[0]; si++) {
+            for (size_t fi = 0; fi < 2; fi++) {
+                if (sizes[si] == 0x14000) {
+                    fill_below_stack();
+                    DWORD old1 = 0, old2 = 0;
+                    MEMORY_BASIC_INFORMATION m1 = {0}, m2 = {0};
+                    CHECK(VirtualProtect(p1, 4096, PAGE_READWRITE | PAGE_GUARD, &old1));
+                    CHECK(VirtualProtect(p2, 4096, PAGE_READWRITE | PAGE_GUARD, &old2));
+                    CHECK(VirtualQuery(p1, &m1, sizeof m1) && (m1.Protect & PAGE_GUARD));
+                    CHECK(VirtualQuery(p2, &m2, sizeof m2) && (m2.Protect & PAGE_GUARD));
+                }
+                chkstk64_state st;
+                memset(&st, 0, sizeof st);
+                st.fn = fns[f]; st.size = sizes[si]; st.in_flags = fls[fi];
+                run_chkstk64(&st);
+                CHECK(st.sp_before == st.sp_after);
+                CHECK(st.rax == sizes[si]);
+                CHECK(st.rcx == 0x1122334455667788ULL);
+                CHECK(st.rdx == 0x99aabbccddeeff01ULL);
+                CHECK(st.r8  == 0x0203040506070809ULL);
+                CHECK(st.r9  == 0x1020304050607080ULL);
+                CHECK(st.r10 == 0xa1b2c3d4e5f60718ULL);
+                CHECK(st.r11 == 0xf0e1d2c3b4a59687ULL);
+                CHECK((st.flags & 0x08d5ULL) == fls[fi]);
+                if (sizes[si] == 0x14000) {
+                    MEMORY_BASIC_INFORMATION m1 = {0}, m2 = {0};
+                    CHECK(VirtualQuery(p1, &m1, sizeof m1) && !(m1.Protect & PAGE_GUARD));
+                    CHECK(VirtualQuery(p2, &m2, sizeof m2) && !(m2.Protect & PAGE_GUARD));
+                    int intact = 1;
+                    for (int k = 0; k < 4096; k++) if (p1[k] != 0xA5 || p2[k] != 0xA5) { intact = 0; break; }
+                    CHECK(intact);
+                    DWORD old = 0;
+                    VirtualProtect(p1, 4096, PAGE_READWRITE, &old);
+                    VirtualProtect(p2, 4096, PAGE_READWRITE, &old);
+                }
+            }
+        }
+    }
+#else
+    (void)k32;
+    void *fns[2] = { (void *)GetProcAddress(nt, "_chkstk"), (void *)GetProcAddress(nt, "_alloca_probe") };
+    CHECK(fns[0] != NULL && fns[1] != NULL);
+    for (int f = 0; f < 2; f++) {
+        if (!fns[f]) continue;
+        unsigned int sizes[] = { 0, 1, 4, 8, 12, 15, 16, 20, 23, 24, 4096, 0x14000 };
+        unsigned int fls[] = { 0x08d5, 0 };
+        for (size_t si = 0; si < sizeof sizes / sizeof sizes[0]; si++) {
+            for (size_t fi = 0; fi < 2; fi++) {
+                if (sizes[si] == 0x14000) {
+                    fill_below_stack();
+                    DWORD old1 = 0, old2 = 0;
+                    MEMORY_BASIC_INFORMATION m1 = {0}, m2 = {0};
+                    CHECK(VirtualProtect(p1, 4096, PAGE_READWRITE | PAGE_GUARD, &old1));
+                    CHECK(VirtualProtect(p2, 4096, PAGE_READWRITE | PAGE_GUARD, &old2));
+                    CHECK(VirtualQuery(p1, &m1, sizeof m1) && (m1.Protect & PAGE_GUARD));
+                    CHECK(VirtualQuery(p2, &m2, sizeof m2) && (m2.Protect & PAGE_GUARD));
+                }
+                chkstk32_state st;
+                memset(&st, 0, sizeof st);
+                st.fn = fns[f]; st.size = sizes[si]; st.in_flags = fls[fi];
+                run_chkstk32(&st);
+                CHECK(st.sp_before - st.sp_after == sizes[si]);
+                CHECK(st.eax == sizes[si]);
+                CHECK(st.ecx == 0x11223344u);
+                CHECK(st.edx == 0x55667788u);
+                CHECK((st.flags & 0x08d5u) == fls[fi]);
+                if (sizes[si] == 0x14000) {
+                    MEMORY_BASIC_INFORMATION m1 = {0}, m2 = {0};
+                    CHECK(VirtualQuery(p1, &m1, sizeof m1) && !(m1.Protect & PAGE_GUARD));
+                    CHECK(VirtualQuery(p2, &m2, sizeof m2) && !(m2.Protect & PAGE_GUARD));
+                    DWORD old = 0;
+                    VirtualProtect(p1, 4096, PAGE_READWRITE, &old);
+                    VirtualProtect(p2, 4096, PAGE_READWRITE, &old);
+                }
+            }
+        }
+    }
+#endif
+    return 0;
+}
+
+static volatile LONG chkstk_so_caught;
+static CONTEXT chkstk_so_ctx;
+static void chkstk_so_recover(void) { ExitThread(chkstk_so_caught == 1 ? 0 : 1); }
+static LONG CALLBACK chkstk_so_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != STATUS_STACK_OVERFLOW) return EXCEPTION_CONTINUE_SEARCH;
+    InterlockedIncrement(&chkstk_so_caught);
+#ifdef _WIN64
+    ep->ContextRecord->Rsp = (chkstk_so_ctx.Rsp & ~(ULONG_PTR)15) - 8;
+    ep->ContextRecord->Rip = (ULONG_PTR)chkstk_so_recover;
+#else
+    ep->ContextRecord->Esp = (chkstk_so_ctx.Esp & ~(ULONG_PTR)15) - 4;
+    ep->ContextRecord->Eip = (ULONG_PTR)chkstk_so_recover;
+#endif
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+static DWORD WINAPI chkstk_overflow_worker(void *arg)
+{
+    (void)arg;
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    RtlCaptureContext(&chkstk_so_ctx);
+#ifdef _WIN64
+    void *fn = (void *)GetProcAddress(nt, "__chkstk");
+    if (!fn) return 3;
+    chkstk64_state st;
+    memset(&st, 0, sizeof st);
+    st.fn = fn; st.size = ~0ULL;
+    run_chkstk64(&st);
+#else
+    void *fn = (void *)GetProcAddress(nt, "_chkstk");
+    if (!fn) return 3;
+    chkstk32_state st;
+    memset(&st, 0, sizeof st);
+    st.fn = fn; st.size = 0xFFFFFFFFu;
+    run_chkstk32(&st);
+#endif
+    return 2;
+}
+
+static void test_chkstk(void)
+{
+    HANDLE th = CreateThread(NULL, 512 * 1024, chkstk_worker, NULL, 0, NULL);
+    CHECK(th != NULL);
+    if (th) {
+        CHECK(WaitForSingleObject(th, 10000) == WAIT_OBJECT_0);
+        CloseHandle(th);
+    }
+    /* Underflow/oversized allocation (~0) must raise STATUS_STACK_OVERFLOW cleanly, not crash */
+    chkstk_so_caught = 0;
+    PVOID veh = AddVectoredExceptionHandler(1, chkstk_so_veh);
+    HANDLE th2 = CreateThread(NULL, 512 * 1024, chkstk_overflow_worker, NULL, 0, NULL);
+    CHECK(th2 != NULL);
+    if (th2) {
+        DWORD ec = 99;
+        CHECK(WaitForSingleObject(th2, 10000) == WAIT_OBJECT_0);
+        CHECK(GetExitCodeThread(th2, &ec) && ec == 0 && chkstk_so_caught == 1);
+        CloseHandle(th2);
+    }
+    if (veh) RemoveVectoredExceptionHandler(veh);
+}
+
 int main(int argc, char **argv)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -1816,6 +2057,12 @@ int main(int argc, char **argv)
         printf(fails ? "NTDLL PATH FAIL\n" : "NTDLL PATH OK\n");
         return fails;
     }
+    if (argc > 1 && !strcmp(argv[1], "chkstk")) {
+        test_chkstk();
+        printf(fails ? "NTDLL CHKSTK FAIL\n" : "NTDLL CHKSTK OK\n");
+        return fails;
+    }
+    test_chkstk();
     test_rtl_path();
     test_query_attributes();
 
