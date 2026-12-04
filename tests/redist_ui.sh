@@ -4,7 +4,8 @@
 # (tests/vcredist_fake.c signed under a test root) behind file:// URLs. Covers the CLI preinstall, the stderr lines
 # of a headless start, the window's states (TITANIA_REDIST_UI=1 shows it on headless windows; the test hooks
 # trace what it shows and press its buttons), a cached installer offline, an offline failure with Retry and
-# Cancel, a recent failure shown with Retry, and the blocking trigger of vcruntime140 (no builtin any more).
+# Cancel, a recent failure shown with Retry, the blocking trigger of vcruntime140 (no builtin any more), LoadLibrary of
+# a DLL needing it (window, Cancel: 126, Retry, headless, two threads) and waiting for a running background install.
 # Run from the repository root: tests/redist_ui.sh [build-dir]. Prints REDIST UI OK.
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
@@ -30,6 +31,7 @@ urls() {  # vc2015 and directx from $S/$1
 }
 oldp() { mkdir -p "$1" && : >"$1/system.reg"; }   # a prefix from before: no new-prefix install
 lstate() { grep -q "^state=$3\$" "$1/$([ "$2" = vc2015 ] && echo vcredist || echo "redist-$2").state" 2>/dev/null; }
+aged() { sed -i "s/^time=.*/time=$(( $(date +%s) - 120 ))/" "$1"; }   # a failure older than the headless retry's minute
 prog() { _p=$1; shift; (cd "$B/tests/redist_vc140" && TITANIA_PREFIX=$_p "$R" redist_vc140.exe >"$T/out" 2>"$T/err"); }
 
 # the CLI preinstall: TITANIA_PREFIX names the prefix, one stderr line per step
@@ -68,22 +70,34 @@ ck "offline without a cached installer: the reason, Retry, then Cancel: the prog
     grep -q "^ui: Failed: the download failed (offline? curl exit code 37) and no installer of it is cached. Retry, or later: titania --install-vcredist $P$" "$T/err" &&
     [ "$(grep -c "^ui: asking: Retry or Cancel$" "$T/err")" -eq 2 ] && grep -q "^ui: retry$" "$T/err" && grep -q "^ui: result 1$" "$T/err" &&
     grep -q "the runtimes were not installed" "$T/err" && grep -q "cannot load dependency vcruntime140.dll" "$T/err" || { cat "$T/err"; false; }'
-ck "...Retry ran the install again whatever the retry limit (attempts 2)" 'grep -q "^attempts=2$" "$P/vcredist.state" && lstate "$P" vc2015 failed'
+ck "...Retry ran the install again; foreground attempts leave the background retry budget alone (review 267 L3)" 'grep -q "^attempts=0$" "$P/vcredist.state" && lstate "$P" vc2015 failed'
 # that failure is recent: the next start does not try on its own, the window shows the failure with Retry; now the
 # installer is reachable again and Retry installs it
 urls good.exe
 TITANIA_REDIST_UI=1 TITANIA_REDIST_UI_TRACE=1 TITANIA_REDIST_UI_ANSWER=retry prog "$P"
 ck "a recent failure at the next start: shown with Retry, Retry installs, the program starts" 'grep -q "REDIST VC140 OK" "$T/out" &&
-    grep -q "^ui: Failed: the download failed" "$T/err" && grep -q "^ui: retry$" "$T/err" && lstate "$P" vc2015 installed && grep -q "^attempts=3$" "$P/vcredist.state" || { cat "$T/err"; false; }'
+    grep -q "^ui: Failed: the download failed" "$T/err" && grep -q "^ui: retry$" "$T/err" && lstate "$P" vc2015 installed && grep -q "^attempts=0$" "$P/vcredist.state" || { cat "$T/err"; false; }'
 # headless, the same recent failure: the reason and the retry command, the program does not start
 rm -rf "$C"; P=$T/offline2; oldp "$P"; urls missing.exe
 prog "$P"; rc=$?
 ck "headless, offline: the failure on stderr, the program does not start" '! grep -q "REDIST VC140" "$T/out" && grep -q "was not installed: the download failed (offline?" "$T/err" &&
     grep -q "cannot load dependency vcruntime140.dll" "$T/err"'
 ck "...its exit status is STATUS_DLL_NOT_FOUND (0xC0000135; the low byte here), as on Windows (review 120 L2)" '[ $rc -eq 53 ]'
-urls good.exe; prog "$P"
-ck "...the next start a moment later does not retry by itself (the day limit), the reason is said" '! grep -q "REDIST VC140" "$T/out" && grep -q "could not be installed into this prefix: the download failed" "$T/err" &&
-    grep -q "^attempts=1$" "$P/vcredist.state"'
+urls good.exe; TITANIA_LOG=$T/tlog prog "$P"
+# review 267 M1: not again in every process of a launcher chain or restart loop
+ck "...the next start within a minute does not install again: the reason and the retry command, it does not start" '! grep -q "REDIST VC140" "$T/out" &&
+    grep -q "could not be installed into this prefix earlier: the download failed .*(retry: titania --install-vcredist $P); the program does not start" "$T/err" &&
+    ! grep -q "trying again now" "$T/err" && ! grep -q "for $P$" "$T/err" && lstate "$P" vc2015 failed || { cat "$T/err"; false; }'
+ck "...and with TITANIA_LOG (PROTON_LOG under Steam) the log says so too" 'grep -q "redist: the Microsoft Visual C++ runtime could not be installed into this prefix earlier" "$T/tlog"'
+aged "$P/vcredist.state"; aged "$P/redist-directx.state"; prog "$P"
+ck "...a minute later the start needs it now: tried again whatever the day limit (that is for background retries), the program starts" 'grep -q "REDIST VC140 OK" "$T/out" &&
+    grep -q "could not be installed into this prefix earlier (the download failed .*): trying again now" "$T/err" && grep -q "^attempts=0$" "$P/vcredist.state" &&
+    lstate "$P" vc2015 installed || { cat "$T/err"; false; }'
+# a failure whose background attempts are used up: headless says it only
+P=$T/offline3; oldp "$P"; printf 'state=failed\ntime=%s\nattempts=5\nreason=x\n' "$(( $(date +%s) - 120 ))" >"$P/vcredist.state"
+prog "$P"
+ck "...with the five background attempts used up, a headless start does not try again" '! grep -q "REDIST VC140" "$T/out" && grep -q "could not be installed into this prefix earlier: x (retry: " "$T/err" &&
+    ! grep -q "trying again now" "$T/err" && lstate "$P" vc2015 failed || { cat "$T/err"; false; }'
 
 # offline with the installers cached: the cache serves
 urls good.exe; TITANIA_PREFIX=$T/seed "$R" --install-redist vc2015,directx >/dev/null 2>&1   # fills the cache
@@ -114,6 +128,68 @@ ck "LoadLibrary(vcruntime140.dll) waits for the install and loads the installed 
 P=$T/load2; oldp "$P"
 out=$(cd "$B/tests" && TITANIA_PREFIX=$P TITANIA_VCREDIST=0 "$R" redist_load.exe vcruntime140.dll 2>"$T/err")
 ck "TITANIA_VCREDIST=0: LoadLibrary(vcruntime140.dll) fails (no builtin any more)" 'printf "%s" "$out" | grep -q "^FAILED vcruntime140.dll 126" && [ ! -e "$P/vcredist.state" ]'
+
+# a running program's LoadLibrary of a DLL whose static imports need a runtime (bug: BattleBit's opus.dll, which imports
+# vcruntime140.dll, failed with 126), in a prefix without state files: the window shows, the load waits, then succeeds
+VV="Z:$(printf %s "$(cd "$B" && pwd)/tests/redist_vc140/rvvc.dll" | tr / '\\')"
+rl() { _p=$1; shift; out=$(cd "$B/tests" && TITANIA_PREFIX=$_p "$R" redist_load.exe "$@" 2>"$T/err" | tr -d "\r"); }   # the program writes CRLF
+rm -rf "$C"; urls good.exe; P=$T/plug; oldp "$P"
+TITANIA_REDIST_UI=1 TITANIA_REDIST_UI_TRACE=1 rl "$P" "$VV" rvdep_x
+ck "LoadLibrary of a DLL importing vcruntime140.dll: the window, then the load succeeds" 'printf "%s" "$out" | grep -q "^LOADED .*rvvc.dll native" && printf "%s" "$out" | grep -q "^rvdep_x=100$" &&
+    grep -q "^ui: Microsoft Visual C++ 2015-2022 runtime (x64, x86)$" "$T/err" && grep -q "^ui: result 0$" "$T/err" && lstate "$P" vc2015 installed || { cat "$T/err"; printf "%s\n" "$out"; false; }'
+# offline: the install fails, Cancel: the load fails with 126 (what the missing DLL gives); a second load of it in the
+# process fails at once, without a second window
+rm -rf "$C"; urls missing.exe; P=$T/plugc; oldp "$P"
+TITANIA_REDIST_UI=1 TITANIA_REDIST_UI_TRACE=1 TITANIA_REDIST_UI_ANSWER=cancel rl "$P" "$VV|$VV"
+ck "LoadLibrary, the install fails, Cancel: ERROR_MOD_NOT_FOUND (126), once per process" 'printf "%s" "$out" | grep -q "^FAILED .*rvvc.dll$" && printf "%s" "$out" | grep -q "^FAILED .*rvvc.dll 126$" &&
+    [ "$(grep -c "^ui: result" "$T/err")" -eq 1 ] && grep -q "^ui: result 1$" "$T/err" && grep -q "does not load (error 126" "$T/err" && lstate "$P" vc2015 failed || { cat "$T/err"; printf "%s\n" "$out"; false; }'
+# that failure is recent: a later load shows it with Retry (the day limit holds for background retries only); Retry
+# installs, the load succeeds
+urls good.exe
+TITANIA_REDIST_UI=1 TITANIA_REDIST_UI_TRACE=1 TITANIA_REDIST_UI_ANSWER=retry rl "$P" "$VV" rvdep_x
+ck "LoadLibrary after a recent failure: the window with Retry, Retry installs, the load succeeds" 'printf "%s" "$out" | grep -q "^rvdep_x=100$" && grep -q "^ui: Failed: the download failed" "$T/err" &&
+    grep -q "^ui: retry$" "$T/err" && lstate "$P" vc2015 installed || { cat "$T/err"; printf "%s\n" "$out"; false; }'
+# headless, the same: the load tries again now, on stderr
+rm -rf "$C"; urls missing.exe; P=$T/plugh; oldp "$P"
+rl "$P" "$VV" rvdep_x
+ck "headless LoadLibrary offline: the failure on stderr, 126" 'printf "%s" "$out" | grep -q "^FAILED .*rvvc.dll 126$" && grep -q "was not installed: the download failed" "$T/err" || { cat "$T/err"; false; }'
+urls good.exe; rl "$P" "$VV" rvdep_x
+ck "...a headless load within a minute: 126 at once with the reason, no install" 'printf "%s" "$out" | grep -q "^FAILED .*rvvc.dll 126$" &&
+    grep -q "could not be installed into this prefix earlier: the download failed .*does not load (error 126" "$T/err" && ! grep -q "trying again now" "$T/err" || { cat "$T/err"; false; }'
+aged "$P/vcredist.state"; rl "$P" "$VV" rvdep_x
+ck "...a minute later a headless load tries again now and succeeds" 'printf "%s" "$out" | grep -q "^rvdep_x=100$" && grep -q "trying again now" "$T/err" && grep -q "^attempts=0$" "$P/vcredist.state" || { cat "$T/err"; false; }'
+# two threads load it at the same time: one window; the other thread waits for that install and loads too
+rm -rf "$C"; urls good.exe; P=$T/two; oldp "$P"
+VCFAKE_SLEEP=1500 TITANIA_REDIST_UI=1 TITANIA_REDIST_UI_TRACE=1 rl "$P" --two "$VV" rvdep_x
+ck "two threads need the same runtime: one window, both loads succeed" 'printf "%s" "$out" | grep -q "^TWO 100 100$" && [ "$(grep -c "^ui: result 0$" "$T/err")" -eq 1 ] || { cat "$T/err"; printf "%s\n" "$out"; false; }'
+# review 267 L2: the other thread's wait for that install is bounded (its claimer may never end it: TerminateThread)
+rm -rf "$C"; urls good.exe; P=$T/two2; oldp "$P"
+VCFAKE_SLEEP=3000 TITANIA_REDIST_FG_RESULT_WAIT=1 rl "$P" --two "$VV" rvdep_x
+ck "...the waiting thread gives up after its bound: 126, the other thread's load succeeds" 'printf "%s" "$out" | grep -Eq "^TWO (100 2126|2126 100)$" || { cat "$T/err"; printf "%s\n" "$out"; false; }'
+# a new prefix's background install runs (its head start): a program that needs it waits for that job in its window,
+# which shows the job's progress; no second install
+attach() {  # $1 prefix: a new prefix whose background vc2015 job is running (6 s of installers)
+    (cd "$B/tests" && VCFAKE_SLEEP=3000 TITANIA_PREFIX=$1 "$R" hello.exe >/dev/null 2>&1)
+    i=0; while [ $i -lt 100 ] && [ ! -e "$1/vcredist.progress" ]; do sleep 0.1; i=$((i+1)); done
+}
+rm -rf "$C"; urls good.exe; P=$T/attach; attach "$P"
+TITANIA_REDIST_UI=1 TITANIA_REDIST_UI_TRACE=1 rl "$P" "$VV" rvdep_x
+ck "a background install is running: the load waits in the window, which shows the job's steps" 'printf "%s" "$out" | grep -q "^rvdep_x=100$" &&
+    grep -q "^ui: Waiting for another install in this prefix$" "$T/err" && grep -q "^ui: Installing (x" "$T/err" && grep -q "^ui: result 0$" "$T/err" &&
+    grep -q "is installed (.*by the install that was running)" "$T/err" || { cat "$T/err"; printf "%s\n" "$out"; false; }'
+ck "...one install only (the job), its progress file removed" '[ "$(grep -c -- "---- background install" "$P/vcredist.log")" -eq 1 ] && ! grep -q -- "---- foreground install" "$P/vcredist.log" && [ ! -e "$P/vcredist.progress" ]'
+rm -rf "$C"; urls good.exe; P=$T/attach2; attach "$P"
+rl "$P" "$VV" rvdep_x
+ck "...headless: the job's steps on stderr, then the load succeeds" 'printf "%s" "$out" | grep -q "^rvdep_x=100$" && grep -q "(the background install)$" "$T/err" &&
+    ! grep -q -- "---- foreground install" "$P/vcredist.log" || { cat "$T/err"; printf "%s\n" "$out"; false; }'
+# review 267 L1: a killed job's progress file is left behind; another install holds the lock (no progress file of its
+# own): the waiting load does not show the dead job's steps as that install's
+rm -rf "$C"; urls good.exe; P=$T/stale; oldp "$P"
+printf 'step\tvc2015\tx64\tinstall\tstale step of a killed job\n' >"$P/vcredist.progress"
+flock "$P/vcredist.lock" sleep 2 & lpid=$!
+sleep 0.5; rl "$P" "$VV" rvdep_x; wait $lpid
+ck "...a killed job's stale progress file is not forwarded" 'printf "%s" "$out" | grep -q "^rvdep_x=100$" && grep -q "waits for the runtime install that is running" "$T/err" &&
+    ! grep -q "stale step of a killed job" "$T/err" || { cat "$T/err"; printf "%s\n" "$out"; false; }'
 
 # a running program's LoadLibrary waits for the install with the loader free: another thread starts (DLL_THREAD_ATTACH
 # takes the loader lock) and loads a DLL meanwhile (review 120 H1: they waited for the whole install)

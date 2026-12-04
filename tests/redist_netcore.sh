@@ -186,7 +186,14 @@ P=$T/p7; old "$P"; desk 8.0.0
 VCFAKE_EXIT=1603 run "$P"
 ck "a failed install: said, the apphost finds no runtime" 'state "$P" failed dotnet8 && grep -q "installer failed with exit code 1603" "$T/out" && grep -q "^APPHOST RAN 0 dotnet=0" "$T/out"'
 run "$P"
-ck "not retried before a day has passed" 'grep -q "could not be installed into this prefix: x64 installer failed with exit code 1603; see .* (retry: titania --install-redist dotnet8 " "$T/out" && [ "$(wc -l <"$P/drive_c/netfake_x64.txt")" -eq 1 ]'
+# within a minute: said, not installed again (review 267 M1: not again in every process of a launcher chain)
+ck "the next start within a minute does not install again (headless): the reason" 'grep -q "could not be installed into this prefix earlier: x64 installer failed with exit code 1603" "$T/out" &&
+    state "$P" failed dotnet8 && [ "$(wc -l <"$P/drive_c/netfake_x64.txt")" -eq 1 ] || { cat "$T/out"; false; }'
+sed -i "s/^time=.*/time=$(( $(date +%s) - 120 ))/" "$P/redist-dotnet8.state"
+run "$P"
+# the program needs it now: tried again, whatever the per-day limit (that holds for background retries only)
+ck "a minute later the start tries again (headless), the installer works now" 'grep -q "could not be installed into this prefix earlier (x64 installer failed with exit code 1603.*trying again now" "$T/out" &&
+    state "$P" installed dotnet8 && [ "$(wc -l <"$P/drive_c/netfake_x64.txt")" -eq 2 ] || { cat "$T/out"; false; }'
 # a 32-bit apphost: the x86 runtime, into Program Files (x86)
 if [ -n "$B32" ] && [ -x "$B32/titania" ] && [ -f "$B32/tests/netcore_apphost.exe" ]; then
     P=$T/p8; old "$P"; desk 8.0.0

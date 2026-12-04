@@ -169,7 +169,7 @@ rm -rf "$C"; P=$T/g2
 TITANIA_REDIST_SHA256_VC2015_X64=$(printf %064d 0) "$R" --install-redist vc2015 "$P" >"$T/out" 2>&1; rc=$?
 ck "a file that does not have the pinned SHA-256 is refused" '[ $rc -ne 0 ] && grep -q "does not have the expected SHA-256" "$T/out" && [ ! -e "$C/vc_redist.x64.exe" ] && [ ! -e "$P/drive_c/vcfake_x64.txt" ] && state "$P" failed'
 TITANIA_REDIST_SHA256_VC2015_X64=$sum TITANIA_REDIST_SHA256_VC2015_X86=$sum "$R" --install-redist vc2015 "$P" >"$T/out" 2>&1; rc=$?
-ck "the pinned file installs" '[ $rc -eq 0 ] && state "$P" installed && grep -q "^attempts=2$" "$P/vcredist.state"'
+ck "the pinned file installs (foreground installs leave the background retry count alone)" '[ $rc -eq 0 ] && state "$P" installed && grep -q "^attempts=0$" "$P/vcredist.state"'
 # a pinned cache entry is never re-checked against the link (its file cannot change), however old it is
 sed -i 's/^checked=.*/checked=1000/' "$C/vc_redist.x64.exe.meta" "$C/vc_redist.x86.exe.meta"
 P=$T/g3; TITANIA_REDIST_URL_VC2015_X64="file://$S/missing.exe" TITANIA_REDIST_SHA256_VC2015_X64=$sum TITANIA_REDIST_SHA256_VC2015_X86=$sum \
@@ -328,14 +328,22 @@ out=$(VCFAKE_EXIT=1603 runp "$P" redist_load.exe mfc120.dll)
 ck "a failed install: LoadLibrary fails with ERROR_MOD_NOT_FOUND" 'printf "%s" "$out" | grep -q "^FAILED mfc120.dll 126"'
 i=0; while [ $i -lt 150 ] && ! lstate "$P" vc2013 failed; do sleep 0.2; i=$((i+1)); done
 ck "...the background job records the failure" 'lstate "$P" vc2013 failed && grep -q "failed: x64 installer failed with exit code 1603" "$P/redist-vc2013.log"'
+# a failure less than a minute old: a load that needs it fails at once with the reason and the retry command, without
+# running the installer again (review 267 M1: not again in every process of a launcher chain)
+aged() { sed -i "s/^time=.*/time=$(( $(date +%s) - 120 ))/" "$1"; }
+out=$(VCFAKE_EXIT=1603 runp "$P" redist_load.exe mfc120.dll)
+ck "a fresh failure: the load fails at once; the message names the reason and the retry command" 'printf "%s" "$out" | grep -q "^FAILED mfc120.dll 126" &&
+    [ "$(wc -l <"$P/drive_c/vc2013fake_x64.txt")" -eq 1 ] && ! grep -q "trying again now" "$T/err" &&
+    grep -q "could not be installed into this prefix earlier: x64 installer failed with exit code 1603.*(retry: titania --install-redist vc2013 $P)" "$T/err" || { cat "$T/err"; false; }'
+# a minute later a program that needs it now tries again (the day limit holds for background retries only); it fails again
+aged "$P/redist-vc2013.state"
+out=$(VCFAKE_EXIT=1603 runp "$P" redist_load.exe mfc120.dll)
+ck "a failure a minute old is tried again when a load needs it; failing again, 126 with the reason and the retry command" 'printf "%s" "$out" | grep -q "^FAILED mfc120.dll 126" &&
+    [ "$(wc -l <"$P/drive_c/vc2013fake_x64.txt")" -eq 2 ] && grep -q "could not be installed into this prefix earlier (x64 installer failed with exit code 1603.*trying again now" "$T/err" &&
+    grep -q "was not installed: x64 installer failed with exit code 1603.*(retry: titania --install-redist vc2013 $P)" "$T/err" || { cat "$T/err"; false; }'
+aged "$P/redist-vc2013.state"
 out=$(runp "$P" redist_load.exe mfc120.dll)
-ck "a recent failure is not retried; the message names the reason and the retry command" 'printf "%s" "$out" | grep -q "^FAILED mfc120.dll 126" && [ "$(wc -l <"$P/drive_c/vc2013fake_x64.txt")" -eq 1 ] &&
-    grep -q "mfc120.dll is part of the Microsoft Visual C++ 2013 runtime, which could not be installed into this prefix: x64 installer failed with exit code 1603.*(retry: titania --install-redist vc2013 $P)" "$T/err"'
-sed -i "s/^time=.*/time=$(( $(date +%s) - 90000 ))/" "$P/redist-vc2013.state"
-out=$(runp "$P" redist_load.exe mfc120.dll)
-i=0; while [ $i -lt 150 ] && ! lstate "$P" vc2013 installed; do sleep 0.2; i=$((i+1)); done
-out=$(runp "$P" redist_load.exe mfc120.dll)
-ck "a day later it is tried again" 'printf "%s" "$out" | grep -qi "^LOADED mfc120.dll native" && lstate "$P" vc2013 installed && grep -q "^attempts=2$" "$P/redist-vc2013.state"'
+ck "...the next load installs it (the installer works again); the loads' foreground attempts left the background count at 0" 'printf "%s" "$out" | grep -qi "^LOADED mfc120.dll native" && lstate "$P" vc2013 installed && grep -q "^attempts=0$" "$P/redist-vc2013.state" || { cat "$T/err" "$P/redist-vc2013.state"; false; }'
 # side-by-side runtimes: a program whose manifest names Microsoft.VC90.CRT (tests/sxs.manifest: 9.0.21022.8) asks for
 # msvcp90.dll; the VC++ 2008 runtime is installed at that point and the DLL then comes from its assembly in winsxs,
 # through the publisher policy the installer brought. Without a manifest the name is not redirected (as on Windows).

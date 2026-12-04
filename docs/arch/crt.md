@@ -59,8 +59,19 @@ elsewhere); nothing below the table knows an entry by name. What the generic par
   code of 0/3010/1641/1638 and the entry's checks.
 - *State*: `<prefix>/<state_stem>.state` records pending/installed/failed with attempts and the reason,
   `<state_stem>.log` the job's output; flock on `<prefix>/vcredist.lock` serialises all installs of a
-  prefix (installers do not run side by side). A failed automatic install is retried after a day, five
-  attempts at most.
+  prefix (installers do not run side by side). A failed automatic background install is retried after a
+  day, five attempts at most (only background attempts count); a load that needs it now ignores the day (the
+  window offers Retry; headless it is tried again once the failure is a minute old and while background attempts
+  remain, else only said, so a chain of child processes does not rerun a failing install each). A background job
+  also writes its events to `<state_stem>.progress` (removed before it unlocks, shared-flocked while the job
+  lives, so a killed job's file is ignored): a foreground install that waits for the lock forwards the same entry's step and bytes events to
+  its window or stderr and, when the job installed it meanwhile, ends without a second install.
+- *Waiting in the program*: the loader asks with the loader lock released (`scan_install`); the window and
+  the installer are processes of their own, so the waiting thread holds no lock of the program. Per process
+  and entry the first thread that can wait claims the install (`fg_claim`); other threads that need it wait
+  for its result (`fg_result`) after their own claims ended, so two threads never wait for each other. A
+  load under the loader lock (a `DllMain`'s) only starts a background job and fails with 126; a later load
+  that can wait still gets the window. After a Cancel later loads fail at once.
 - *When*: `titania --install-redist ID[,ID...]|all [prefix]` in the foreground (`--list-redist` shows ids
   and state); entries with `new_prefix` once per new prefix (no registry hive yet) from `prefix_init`, as
   a detached job (`titania --vcredist-job PREFIX [ID]`, double fork, its own session; the program does

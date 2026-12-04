@@ -84,6 +84,7 @@ constexpr time_t STALE_PENDING_SECS = 2 * 3600;   /* "pending" without a running
 constexpr int MAX_ATTEMPTS = 5;
 constexpr int INSTALL_TIMEOUT = 20 * 60;
 constexpr int FG_WAIT = 120;   /* the longest a starting program waits for a foreground install (review 73b M2) */
+constexpr time_t HEADLESS_RETRY_SECS = 60;   /* a load without a window retries a failed install no sooner (review 267 M1) */
 const char *const USER_AGENT = "Titania";
 const char *const ARCHS[2] = { "x64", "x86" };
 
@@ -482,10 +483,22 @@ void fg_detach(int)
  *   fail  ID REASON RETRY         not installed: why, and the command that retries
  * A write that fails (the window is gone) turns the events off; the install goes on. */
 int progress_fd = -1;
+/* A background job's events also go to <prefix>/<stem>.progress (job_progress_path): a program that needs the entry
+ * while the job runs waits for the job in its window instead of starting a second install, and shows the job's
+ * progress from that file (attach_wait). The job truncates it when it takes the prefix lock and removes it before it
+ * lets go; plain writes of whole lines (O_APPEND): readers only skip a torn last line. The job holds a shared flock on
+ * it while it lives: a file nobody holds is a killed job's (review 267 L1) and is not read. */
+int job_events_fd = -1;
 const char *progress_id = "-";   /* the entry being installed */
+void event_write(int &fd, const std::string &l)
+{
+    ssize_t r;
+    while ((r = write(fd, l.data(), l.size())) < 0 && errno == EINTR) {}
+    if (r != (ssize_t)l.size()) { close(fd); fd = -1; }
+}
 void event(std::initializer_list<std::string> fields)
 {
-    if (progress_fd < 0) return;
+    if (progress_fd < 0 && job_events_fd < 0) return;
     std::string l;
     for (const std::string &f : fields) {
         if (!l.empty()) l += '\t';
@@ -494,9 +507,8 @@ void event(std::initializer_list<std::string> fields)
     l += '\n';
     /* one write: the window reads whole lines (a pipe write up to PIPE_BUF is atomic) */
     if (l.size() > 4000) { l.resize(3999); l += '\n'; }
-    ssize_t r;
-    while ((r = write(progress_fd, l.data(), l.size())) < 0 && errno == EINTR) {}
-    if (r != (ssize_t)l.size()) { close(progress_fd); progress_fd = -1; }
+    if (progress_fd >= 0) event_write(progress_fd, l);
+    if (job_events_fd >= 0) event_write(job_events_fd, l);
 }
 struct Out {
     bool fg = false;     /* foreground: progress and results on stderr */
@@ -1884,6 +1896,66 @@ template <class F> void each_need(const Entry &e, F fn)
     }
 }
 
+std::string job_progress_path(const Entry &e, const std::string &prefix) { return prefix + "/" + e.state_stem + ".progress"; }
+
+/* a line of a background job's progress file (see job_events_fd) for the foreground install waiting for it: the job's
+ * steps and download bytes of this entry go to the window as its own; on stderr (no window) the steps' text */
+void forward_job_event(const Entry &e, const std::string &line)
+{
+    std::vector<std::string> f;
+    for (size_t s = 0;;) {
+        size_t t = line.find('\t', s);
+        f.push_back(line.substr(s, t == std::string::npos ? std::string::npos : t - s));
+        if (t == std::string::npos) break;
+        s = t + 1;
+    }
+    if (f.size() < 5 || f[1] != e.id || (f[0] != "step" && f[0] != "bytes")) return;
+    if (f[0] == "step" && f[3] == "wait") return;   /* the job's own wait: this one says it already */
+    if (progress_fd >= 0) event_write(progress_fd, line + "\n");
+    if (f[0] == "step" && f[3] != "detail" && !fg_detached) fprintf(stderr, "%s (the background install)\n", f[4].c_str());
+}
+
+/* Wait for the prefix lock another install holds. A background job just waits. A foreground install (a program waits
+ * for it, in its window or on stderr) shows what the install holding the lock does when that is a background job of the
+ * same entry (a new prefix's head start, a retry): the job's events from its progress file. flock has no timeout, so
+ * this polls, 5 times a second; it ends when the lock is free, or with the process (Cancel, Ctrl-C: fg_stop). The
+ * waiter never holds the loader lock: it is `titania --install-redist`, a process of its own. 0: locked; -1: errno. */
+int wait_lock(int lk, const Entry &e, const std::string &prefix, bool fg)
+{
+    int lr;
+    if (!fg) {
+        /* review 73b N1: SIGUSR1 at the loader's limit interrupted this wait (EINTR) and the install went on without
+         * the lock, beside the install that held it. Never install without it. */
+        while ((lr = flock(lk, LOCK_EX)) && errno == EINTR) {}
+        return lr;
+    }
+    std::string path = job_progress_path(e, prefix), part;
+    int fd = -1;
+    off_t off = 0;
+    while ((lr = flock(lk, LOCK_EX | LOCK_NB))) {
+        if (errno != EWOULDBLOCK && errno != EINTR) break;
+        if (fd < 0 && (fd = open(path.c_str(), O_RDONLY | O_CLOEXEC)) >= 0) {
+            off = 0; part.clear();
+            if (!flock(fd, LOCK_EX | LOCK_NB)) { close(fd); fd = -1; }   /* no job holds it: a killed job's stale file */
+        }
+        struct stat st, now;
+        /* removed (the job ended) or replaced by a new job's file: read the new one from its start next time */
+        if (fd >= 0 && (fstat(fd, &st) || stat(path.c_str(), &now) || st.st_ino != now.st_ino || st.st_size < off)) { close(fd); fd = -1; }
+        char b[4096];
+        ssize_t n;
+        while (fd >= 0 && (n = pread(fd, b, sizeof b, off)) > 0) {
+            off += n;
+            part.append(b, (size_t)n);
+            for (size_t nl; (nl = part.find('\n')) != std::string::npos; part.erase(0, nl + 1)) forward_job_event(e, part.substr(0, nl));
+            if (part.size() > 8192) part.clear();   /* no line is that long (event() cuts them at 4000) */
+        }
+        struct timespec ts = { 0, 200 * 1000 * 1000 };
+        nanosleep(&ts, nullptr);
+    }
+    if (fd >= 0) close(fd);
+    return lr;
+}
+
 /* the whole install of one entry for one prefix; 0 = installed (or already there) */
 int install_entry(const Entry &e, std::string prefix, bool fg)
 {
@@ -1914,20 +1986,28 @@ int install_entry(const Entry &e, std::string prefix, bool fg)
         time_t since = time(nullptr);
         if (fg) fprintf(stderr, "titania: %s waits for the runtime install that is running in %s\n", e.name, prefix.c_str());
         event({ "step", e.id, "-", "wait", "waiting for another install in this prefix" });
-        /* review 73b N1: SIGUSR1 at the loader's limit interrupted this wait (EINTR) and the install went on
-         * without the lock, beside the install that held it. Never install without it. */
-        int lr;
-        while ((lr = flock(lk, LOCK_EX)) && errno == EINTR) {}
-        if (lr) {
+        if (wait_lock(lk, e, prefix, fg)) {
             fprintf(stderr, "titania: cannot lock %s: %s\n", lock_path(prefix).c_str(), strerror(errno));
             event({ "fail", e.id, "cannot lock " + lock_path(prefix), std::string(e.retry) + " " + prefix });
             close(lk);
             return 1;
         }
-        if (!fg) {   /* a background job that had to wait: another job of this entry may have done (or failed at) it meanwhile */
-            State s = load_state(e, prefix);
-            if (s.state == "installed" || (s.state == "failed" && s.time >= since)) { close(lk); return s.state == "installed" ? 0 : 1; }
+        /* another job of this entry may have done (or failed at) it meanwhile. A background job takes either result; a
+         * foreground install (a program needs it now) takes a fresh success and tries again after a failure (the
+         * user is there: the window offers Retry/Cancel after it) */
+        State s = load_state(e, prefix);
+        if (!fg && (s.state == "installed" || (s.state == "failed" && s.time >= since))) { close(lk); return s.state == "installed" ? 0 : 1; }
+        if (fg && s.state == "installed" && s.time >= since) {
+            fprintf(stderr, "titania: %s is installed (%s, by the install that was running)\n", e.name, s.version.c_str());
+            event({ "done", e.id, s.version });
+            close(lk);
+            return 0;
         }
+    }
+    if (!fg) {   /* this job's events for a program that waits for it (wait_lock); a new file: the old job's are stale */
+        if (job_events_fd >= 0) close(job_events_fd);
+        job_events_fd = open(job_progress_path(e, prefix).c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
+        if (job_events_fd >= 0) flock(job_events_fd, LOCK_SH);
     }
     Out out; out.fg = fg;
     std::string logp = log_path(e, prefix);
@@ -1937,7 +2017,7 @@ int install_entry(const Entry &e, std::string prefix, bool fg)
     if (out.log) { out.fg = false; out.say("---- %s install into %s", fg ? "foreground" : "background", prefix.c_str()); out.fg = fg; }
     { bool f = out.fg; out.fg = false; sweep_copies(prefix, out); out.fg = f; }
     State st = load_state(e, prefix);
-    st.attempts++;
+    if (!fg) st.attempts++;   /* review 267 L3: a program's foreground retries do not use up the background ones */
     st.state = "pending"; st.time = time(nullptr); st.reason.clear();
     save_state(e, prefix, st);
 
@@ -1997,6 +2077,7 @@ int install_entry(const Entry &e, std::string prefix, bool fg)
         event({ "fail", e.id, why, std::string(e.retry) + " " + prefix });
     }
     if (out.log) fclose(out.log);
+    if (job_events_fd >= 0) { unlink(job_progress_path(e, prefix).c_str()); close(job_events_fd); job_events_fd = -1; }   /* before the lock: no stale file for the next waiter */
     close(lk);
     return ok ? 0 : 1;
 }
@@ -2017,6 +2098,7 @@ bool job_running(const std::string &prefix)
  * SIGHUP or job control from the caller's shell), stdin from /dev/null, stdout and stderr appended
  * to the entry's log in the prefix, no other descriptor; the intermediate child exits at once, so
  * nothing waits for the job. */
+void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void spawn_job(const Entry &e, const std::string &prefix, const char *notice)
 {
     std::string self = self_exe();
@@ -2028,7 +2110,7 @@ void spawn_job(const Entry &e, const std::string &prefix, const char *notice)
     if (logfd < 0) logfd = nullfd;   /* an unwritable prefix: the job fails there anyway */
     /* vc2015 keeps the two-argument form (tools look for "--vcredist-job PREFIX" at the end) */
     const char *argv[] = { self.c_str(), "--vcredist-job", prefix.c_str(), strcmp(e.id, "vc2015") ? e.id : nullptr, nullptr };
-    fprintf(stderr, "titania: %s\n", notice);
+    note("%s", notice);
     int pfd[2];   /* the job's pid, for the trace */
     if (pipe2(pfd, O_CLOEXEC)) pfd[0] = pfd[1] = -1;
     pid_t pid = fork();
@@ -2063,7 +2145,69 @@ void spawn_job(const Entry &e, const std::string &prefix, const char *notice)
 
 bool automatic() { const char *v = getenv("TITANIA_VCREDIST"); return !(v && !strcmp(v, "0")); }
 
-unsigned char dll_asked[N_ENTRIES];   /* tt_redist_dll_missing: once per process and entry */
+/* Per process and entry: what was asked for already (tt_redist_start, entry_missing). ASK_BACKGROUND: a background job
+ * was started (or its failure said) for a load that cannot wait (under the loader lock, a registry key): a later load
+ * that can wait still gets the window (bug: BattleBit's LoadLibrary of opus.dll, which imports vcruntime140.dll, failed
+ * with 126 and showed nothing). ASK_FOREGROUND: an install the program waited for, running or ended: other threads
+ * that need the entry meanwhile wait for its result (fg_wait) instead of a second window; after a Cancel or failure
+ * later loads fail at once, as the missing DLL does on Windows. */
+enum : unsigned char { ASK_NONE, ASK_BACKGROUND, ASK_FOREGROUND };
+unsigned char dll_asked[N_ENTRIES];
+bool fg_busy[N_ENTRIES], fg_ok[N_ENTRIES];   /* under ask_mu */
+pthread_mutex_t ask_mu = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t ask_cv = PTHREAD_COND_INITIALIZER;
+/* a load that cannot wait asks for e: true the first time (start the background job, or say why not) */
+bool ask_background(const Entry *e)
+{
+    unsigned char none = ASK_NONE;
+    return __atomic_compare_exchange_n(&dll_asked[e - ENTRIES], &none, ASK_BACKGROUND, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+/* a load that waits asks for e: true: this thread installs it (fg_end after); false: asked before (fg_result) */
+bool fg_claim(const Entry *e)
+{
+    size_t i = (size_t)(e - ENTRIES);
+    pthread_mutex_lock(&ask_mu);
+    bool mine = __atomic_exchange_n(&dll_asked[i], ASK_FOREGROUND, __ATOMIC_ACQ_REL) != ASK_FOREGROUND;
+    if (mine) fg_busy[i] = true;
+    pthread_mutex_unlock(&ask_mu);
+    return mine;
+}
+/* the result of the install another thread claimed, after it ended. A thread waits here only while it has no claim of
+ * its own running (fg_end first): two threads cannot wait for each other's entries. */
+bool fg_result(const Entry *e)
+{
+    size_t i = (size_t)(e - ENTRIES);
+    /* review 267 L2: bounded, the claiming thread may never get to fg_end (TerminateThread, an exception) */
+    int wait = INSTALL_TIMEOUT;
+    if (const char *w = test_hooks() ? getenv("TITANIA_REDIST_FG_RESULT_WAIT") : nullptr) wait = std::max(1, atoi(w));   /* tests */
+    struct timespec until;
+    clock_gettime(CLOCK_MONOTONIC, &until);
+    until.tv_sec += wait;
+    pthread_mutex_lock(&ask_mu);
+    while (fg_busy[i])   /* the other thread's window or stderr install */
+        if (pthread_cond_clockwait(&ask_cv, &ask_mu, CLOCK_MONOTONIC, &until) == ETIMEDOUT) { pthread_mutex_unlock(&ask_mu); return false; }
+    bool ok = fg_ok[i];
+    pthread_mutex_unlock(&ask_mu);
+    return ok;
+}
+void fg_end(const Entry *e, bool ok)
+{
+    pthread_mutex_lock(&ask_mu);
+    fg_busy[e - ENTRIES] = false;
+    fg_ok[e - ENTRIES] = ok;
+    pthread_cond_broadcast(&ask_cv);
+    pthread_mutex_unlock(&ask_mu);
+}
+/* what the program is told about a runtime install: on stderr and, when it goes elsewhere (Steam's console), in
+ * TITANIA_LOG too (PROTON_LOG=1), so that a failed load there says why (twice when stderr is that file: harmless) */
+void note(const char *fmt, ...)
+{
+    char b[2048];
+    va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+    fprintf(stderr, "titania: %s\n", b);
+    const char *l = getenv("TITANIA_LOG");
+    if (l && *l) tt_log("redist: %s\n", b);
+}
 unsigned char path_reread[N_ENTRIES];   /* ... and the Path re-read after an install, once as well */
 /* the prefix hook's background installs (a new prefix, a retry), held back until the program's imports are known
  * (tt_redist_start): an entry the program needs is installed in its install window instead; "" none */
@@ -2137,9 +2281,9 @@ bool tt_redist_describe(const char *id, std::string &label, std::string &archs, 
  * loader installs a load's whole import closure before it maps anything, with the lock free, tt_redist_start; what is
  * asked for under the lock, a DllMain's LoadLibrary or CoCreateInstance, installs in the background and fails, as a
  * missing DLL does on Windows); neither do registry keys that ask for an entry (tt_redist_key_missing).
- * An install that failed less than a day ago (five attempts at most) is not tried again on its own: the load fails with
- * the reason; at the program's start the window shows it with Retry (which tries again). Ctrl-C ends the foreground
- * install with the program. */
+ * An install that failed less than a day ago (five attempts at most) is not tried again in the background; a load that
+ * can wait shows it in the window with Retry (headless: tries again now after a minute; see install_set). Ctrl-C ends the
+ * foreground install with the program. */
 extern bool tt_loader_lock_held(void);   /* src/loader.cpp */
 namespace {
 /* does the entry install anything for this process's architecture (DirectX: one 32-bit package for both) */
@@ -2189,22 +2333,42 @@ std::string program_name()
     return b ? b + 1 : u ? u : tt_main_module->name;
 }
 
-/* install these entries now, the program waiting: the window, or `--install-redist` on stderr (FG_WAIT at most).
- * failed: entries whose recent failure the window shows with Retry (id, reason). true: all of `ids` installed. */
-bool install_set(const std::vector<const Entry *> &ids, const std::vector<std::pair<const Entry *, std::string>> &failed,
-                 const std::vector<std::string> &whats = {})
+/* Install these entries now, the program waiting: the window, or `--install-redist` on stderr (FG_WAIT at most). Both
+ * run as processes of their own: the caller waits for their exit, holding no lock of this process (the loader lock is
+ * released by the caller, scan_install). failed: entries that failed recently (id, reason): the window shows them with
+ * Retry; without a window they are installed again now when the failure is HEADLESS_RETRY_SECS old and the background
+ * attempts are not used up, else only said (a launcher -> game -> crash handler chain or a restart loop would run the
+ * whole failing install again in each process). at_start: the program's start (else a LoadLibrary or a COM activation), for the
+ * messages. true: all installed. */
+bool install_set(std::vector<const Entry *> ids, const std::vector<std::pair<const Entry *, std::string>> &failed,
+                 std::vector<std::string> whats, bool at_start)
 {
-    std::string p = tt_prefix, self = self_exe(), list;
+    std::string p = tt_prefix, self = self_exe();
     if (self.empty()) return false;
-    for (const Entry *e : ids) list += (list.empty() ? "" : ",") + std::string(e->id);
+    whats.resize(ids.size());
     bool ui = ui_wanted();
     int rc, wait_s = 0;
+    bool skipped = false;
     for (;;) {
         if (!ui) {
-            for (auto &f : failed)
-                fprintf(stderr, "titania: %s could not be installed into this prefix: %s (retry: %s %s)\n", f.first->name, f.second.c_str(), f.first->retry, p.c_str());
-            if (ids.empty()) return false;
+            time_t now = time(nullptr);
+            for (auto &f : failed) {
+                if (std::find(ids.begin(), ids.end(), f.first) != ids.end()) continue;
+                State s = load_state(*f.first, p);
+                if ((now >= s.time && now - s.time < HEADLESS_RETRY_SECS) || s.attempts >= MAX_ATTEMPTS) {
+                    note("%s could not be installed into this prefix earlier: %s (retry: %s %s); %s", f.first->name, f.second.c_str(), f.first->retry, p.c_str(),
+                         at_start ? "the program does not start" : "the DLL that needs it does not load (error 126, as a missing DLL)");
+                    skipped = true;
+                    continue;
+                }
+                note("%s could not be installed into this prefix earlier (%s): trying again now, the program needs it", f.first->name, f.second.c_str());
+                ids.push_back(f.first);
+                whats.push_back("");
+            }
         }
+        std::string list;
+        for (const Entry *e : ids) list += (list.empty() ? "" : ",") + std::string(e->id);
+        if (list.empty() && (!ui || failed.empty())) return false;
         std::vector<std::string> argv = { self };
         RunOpts o;
         o.out_fd = 2;   /* nothing of the install goes to the program's stdout */
@@ -2222,32 +2386,36 @@ bool install_set(const std::vector<const Entry *> &ids, const std::vector<std::p
             argv.insert(argv.end(), { ulist, p });
             std::string names;
             for (const Entry *e : ids) names += (names.empty() ? "" : ", ") + std::string(e->poss);
-            if (!names.empty()) fprintf(stderr, "titania: installing %s into this prefix now (a window shows the progress; TITANIA_VCREDIST=0 turns this off)\n", names.c_str());
+            if (!names.empty()) note("installing %s into this prefix now (a window shows the progress; TITANIA_VCREDIST=0 turns this off)", names.c_str());
+            else note("a runtime this program needs failed to install recently: the window offers Retry");
         } else {
             o.detach_after = FG_WAIT;
             if (const char *w = test_hooks() ? getenv("TITANIA_REDIST_FG_WAIT") : nullptr) o.detach_after = std::max(1, atoi(w));   /* tests */
             argv.insert(argv.end(), { "--install-redist", list, p });
             wait_s = o.detach_after;
             for (size_t i = 0; i < ids.size(); i++)   /* what asked for it (a DLL), as the program would name it */
-                fprintf(stderr, "titania: %s is not in this prefix: installing %s now, once (TITANIA_VCREDIST=0 turns this off)\n",
-                        i < whats.size() ? whats[i].c_str() : ids[i]->name, ids[i]->poss);
+                if (!whats[i].empty())
+                    note("%s is not in this prefix: installing %s now, once (TITANIA_VCREDIST=0 turns this off)", whats[i].c_str(), ids[i]->poss);
         }
+        TT_TRACE("redist: %s %s for %s\n", ui ? "window" : "stderr install", list.c_str(), at_start ? "the program's start" : "a load");
         rc = run(argv, o);
         /* the window could not be shown (no compositor after all, review 120 M1: exit code 3) or died: the install on
          * stderr instead (an install the window started finishes on its own, this one waits for it) */
         if (ui && (rc == 3 || (rc > 128 && rc != 128 + SIGINT && rc != 128 + SIGTERM && rc != 128 + SIGHUP))) {
-            fprintf(stderr, "titania: the install window could not be shown (%d): the install goes on here\n", rc);
+            note("the install window could not be shown (%d): the install goes on here", rc);
             ui = false;
             continue;
         }
         break;
     }
     if (rc == -2)
-        fprintf(stderr, "titania: the install of %s takes longer than %d s: it goes on in the background (log: %s); start the program again when it is done\n",
-                ids.size() == 1 ? ids[0]->name : "the runtimes", wait_s, log_path(*ids[0], p).c_str());
+        note("the install of %s takes longer than %d s: it goes on in the background (log: %s); start the program again when it is done",
+             ids.size() == 1 ? ids[0]->name : "the runtimes", wait_s, log_path(*ids[0], p).c_str());
     if (rc == 0) { tt_registry_environment(true); }   /* a directory it added to the Path */
-    else if (ui && rc != -2) fprintf(stderr, "titania: the runtimes were not installed (the window was cancelled or the install failed); the program does not start\n");
-    return rc == 0;
+    else if (rc != -2)
+        note("the runtimes were not installed (%s); %s", ui ? "the window was cancelled or the install failed" : "the install failed",
+             at_start ? "the program does not start" : "the DLL that needs them does not load (error 126, as a missing DLL)");
+    return rc == 0 && !skipped;
 }
 
 /* the entry asked for (a trigger DLL or one of its COM classes) is missing: see tt_redist_dll_missing;
@@ -2268,18 +2436,17 @@ int entry_missing(const Entry *e, const std::string &what, int at_start, bool ba
         return tt_registry_environment(true) ? 1 : 0;
     }
     if (!automatic()) return 0;
-    if (__atomic_exchange_n(&dll_asked[e - ENTRIES], 1, __ATOMIC_ACQ_REL)) return 0;
     time_t now = time(nullptr);
-    bool running = s.state == "pending" && !retry_due(s, now);
-    bool blocking = !background_only && !tt_loader_lock_held();
-    if (s.state == "failed" && !retry_due(s, now)) {
-        if (blocking && at_start) return install_set({}, { { e, s.reason } }) ? 1 : 0;   /* the window offers Retry */
-        fprintf(stderr, "titania: %s is part of %s, which could not be installed into this prefix: %s (retry: %s %s)\n", what.c_str(), e->name,
-                s.reason.c_str(), e->retry, p.c_str());
-        return 0;
-    }
-    if (!blocking) {
-        if (running) return 0;
+    bool recent_failure = s.state == "failed" && !retry_due(s, now);
+    if (background_only || tt_loader_lock_held()) {
+        /* this load cannot wait (a DllMain's load under the loader lock, a registry key): a background job, and the
+         * load fails as the missing DLL does on Windows; a later load that can wait gets the window */
+        if (!ask_background(e)) return 0;
+        if (recent_failure) {
+            note("%s is part of %s, which could not be installed into this prefix: %s (retry: %s %s)", what.c_str(), e->name, s.reason.c_str(), e->retry, p.c_str());
+            return 0;
+        }
+        if (s.state == "pending" && !retry_due(s, now)) return 0;   /* its job runs */
         s.state = "pending"; s.time = now;   /* other processes starting now do not start a job as well */
         save_state(*e, p, s);
         bool key = !what.compare(0, 17, "the registry key ");
@@ -2290,8 +2457,12 @@ int entry_missing(const Entry *e, const std::string &what, int at_start, bool ba
         spawn_job(*e, p, n.c_str());
         return 0;
     }
+    if (!fg_claim(e)) return fg_result(e) ? 1 : 0;   /* asked before in this process: that install's result */
     if (!deferred[e - ENTRIES].empty()) deferred[e - ENTRIES].clear();   /* installed here, not by a background job */
-    return install_set({ e }, {}, { what }) ? 1 : 0;
+    /* a running background job (pending): the install waits for it in the window and shows its progress (wait_lock) */
+    bool ok = recent_failure ? install_set({}, { { e, s.reason } }, {}, at_start) : install_set({ e }, {}, { what }, at_start);
+    fg_end(e, ok);
+    return ok ? 1 : 0;
 }
 
 /* a COM class (lowercase "{clsid}" or ProgID) some entry lists */
@@ -2324,43 +2495,52 @@ int tt_redist_dll_missing(const char *lname, int at_start)
 /* Before a load maps anything (src/loader.cpp: the program's start, tt_load_exe, at_start 1; a LoadLibrary, 0): `names`
  * (lowercase, no extension) are the trigger DLLs that the files it would map need, that have no builtin and that no
  * search found, and "mscoree" for a .NET program without the framework. Their entries install now, in one window (or
- * one run on stderr), the caller waiting without the loader lock. At the start, the entries the prefix hook held back
- * install with them when they are among them, else in the background; an entry that failed recently is shown with
- * Retry (later loads only say why). Held under the loader lock: background installs only. 1: something was installed,
- * the loader searches again. */
+ * one run on stderr), the caller waiting without the loader lock; in any prefix (one from before, without state
+ * files, too). An entry whose background job runs (a new prefix's head start) is waited for in that window, which
+ * shows the job's progress; one that failed recently is shown with Retry (headless: tried again, see install_set). At the start, the
+ * entries the prefix hook held back install with them when they are among them, else in the background. An entry
+ * another thread's window installs is waited for after this thread's own (fg_result). Held under the loader lock:
+ * background installs only. 1: something was installed, the loader searches again. */
 int tt_redist_start(const char *const *names, int n, int at_start)
 {
     if (tt_loader_lock_held()) {
         for (int i = 0; i < n; i++) tt_redist_dll_missing(names[i], at_start);
         n = 0;
     }
-    std::vector<const Entry *> want;
+    std::vector<const Entry *> want, others;
     std::vector<std::string> whats;
     std::vector<std::pair<const Entry *, std::string>> failed;
+    auto listed = [&](const Entry *e) {
+        return std::find(want.begin(), want.end(), e) != want.end() || std::find(others.begin(), others.end(), e) != others.end() ||
+               std::find_if(failed.begin(), failed.end(), [&](const std::pair<const Entry *, std::string> &f) { return f.first == e; }) != failed.end();
+    };
     if (tt_prefix && automatic()) {
         std::string p = tt_prefix;
         time_t now = time(nullptr);
         for (int i = 0; i < n; i++) {
             const Entry *e = trigger_entry(names[i]);
-            if (!e || !for_this_arch(*e) || std::find(want.begin(), want.end(), e) != want.end()) continue;
-            if (std::find_if(failed.begin(), failed.end(), [&](const std::pair<const Entry *, std::string> &f) { return f.first == e; }) != failed.end()) continue;
+            if (!e || !for_this_arch(*e) || listed(e)) continue;
             State s = load_state(*e, p);
             if (s.state == "installed") continue;   /* its DLL elsewhere (Path): the loader's own search handles it */
-            if (__atomic_exchange_n(&dll_asked[e - ENTRIES], 1, __ATOMIC_ACQ_REL)) continue;
+            if (!fg_claim(e)) { others.push_back(e); continue; }
             if (!deferred[e - ENTRIES].empty()) deferred[e - ENTRIES].clear();
-            if (s.state == "failed" && !retry_due(s, now)) {
-                if (at_start) failed.push_back({ e, s.reason });
-                else fprintf(stderr, "titania: %s is part of %s, which could not be installed into this prefix: %s (retry: %s %s)\n", asked_what(names[i]).c_str(),
-                             e->name, s.reason.c_str(), e->retry, p.c_str());
-            } else { want.push_back(e); whats.push_back(asked_what(names[i])); }
+            if (s.state == "failed" && !retry_due(s, now)) failed.push_back({ e, s.reason });
+            else { want.push_back(e); whats.push_back(asked_what(names[i])); }
+            TT_TRACE("redist %s: %s needs it (state \"%s\")\n", e->id, asked_what(names[i]).c_str(), s.state.c_str());
         }
     }
     if (at_start && __atomic_exchange_n(&deferred_set, false, __ATOMIC_ACQ_REL)) {   /* the main thread, before the program's */
         for (int i = 0; i < N_ENTRIES; i++)
             if (!deferred[i].empty()) { spawn_job(ENTRIES[i], tt_prefix, deferred[i].c_str()); deferred[i].clear(); }
     }
-    if (want.empty() && failed.empty()) return 0;
-    return install_set(want, failed, whats) ? 1 : 0;
+    bool ok = false;
+    if (!want.empty() || !failed.empty()) {
+        ok = install_set(want, failed, whats, at_start);
+        for (const Entry *e : want) fg_end(e, ok);
+        for (auto &f : failed) fg_end(f.first, ok);
+    }
+    for (const Entry *e : others) ok |= fg_result(e);
+    return ok ? 1 : 0;
 }
 
 /* COM activation (src/com_runtime.cpp, CLSIDFromProgID in src/misc.cpp); name: a lowercase "{clsid}" or a ProgID.

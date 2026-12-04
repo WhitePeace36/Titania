@@ -201,11 +201,14 @@ is installed silently, while a window lists the components with their progress (
 install, done); the program starts when they are all there. A failure shows its reason with Retry and
 Cancel (the program does not start on Cancel); offline, a cached installer is used. Without a compositor the
 same steps go to stderr, one line each (`TITANIA_REDIST_UI=0|1` chooses). A DLL or COM class asked for
-while the program runs waits for its install the same way. An automatic attempt that failed is retried a
-day later (five attempts at most; Retry in the window tries at once). `titania --install-redist
+while the program runs waits for its install the same way (a load from inside a `DllMain`, under the loader lock,
+cannot wait: it fails like the missing DLL and the install runs in the background). An automatic background
+attempt that failed is retried a day later (five attempts at most); a program that needs the runtime now gets
+the window with Retry (without a compositor it is tried again once the failure is a minute old). `titania --install-redist
 ID[,ID...]|all [prefix]` installs ahead of time (also `TITANIA_PREFIX`), `titania --list-redist [prefix]`
 shows what is installed; `TITANIA_VCREDIST=0` turns the automatic install off. A new prefix gets the VC++
-2015-2022 runtime in the background unless a program needs it at once. The verified installers are cached
+2015-2022 runtime in the background unless a program needs it at once; a program that needs it while that
+install runs waits for it in the window, which shows its progress. The verified installers are cached
 in `~/.cache/titania/redist` for all prefixes. The installers are 32-bit programs, so this needs the
 32-bit runtime. The 2005 and 2008 runtimes are side-by-side assemblies (`C:\windows\winsxs`): a program
 finds them through its manifest, as on Windows. MSXML 4.0 is 32-bit only (Microsoft never shipped a 64-bit
