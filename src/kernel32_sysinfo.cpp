@@ -598,9 +598,36 @@ static WINAPI BOOL tt_GetFirmwareType(DWORD *type)
     *type = access("/sys/firmware/efi", F_OK) == 0 ? 2 : 1;
     return TRUE;
 }
+/* QueryIdleProcessorCycleTime(Ex): each logical processor's idle time (/proc/stat idle + iowait, as
+ * SystemProcessorPerformanceInformation counts it) in cycles of the reported clock (~MHz). The length is in bytes:
+ * 0 (or no buffer) asks for the size; a buffer too small fails with ERROR_INSUFFICIENT_BUFFER and the size. One
+ * processor group: group 0 only. */
+static BOOL idle_cycles(ULONG *len, ULONG64 *times)
+{
+    if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    int n = tt_ncpus();
+    ULONG need = (ULONG)n * 8;
+    if (!*len || !times) { *len = need; return TRUE; }
+    if (*len < need) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    std::vector<tt_cpu_time> c((size_t)n);
+    tt_cpu_times(c.data(), n);
+    uint64_t mhz = tt_fp::cpu_mhz(); if (!mhz) mhz = 1000;
+    for (int i = 0; i < n; i++) {
+        uint64_t idle = c[(size_t)i].idle;   /* 100 ns units: cycles = idle * MHz / 10 */
+        times[i] = idle / 10 * mhz + idle % 10 * mhz / 10;
+    }
+    *len = need;
+    return TRUE;
+}
+static WINAPI BOOL tt_QueryIdleProcessorCycleTime(ULONG *len, ULONG64 *times) { return idle_cycles(len, times); }
+static WINAPI BOOL tt_QueryIdleProcessorCycleTimeEx(USHORT group, ULONG *len, ULONG64 *times)
+{
+    if (group) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return idle_cycles(len, times);
+}
 static WINAPI BOOL tt_SetThreadExecutionState(DWORD s) { extern void tt_wl_idle_inhibit(bool on); tt_wl_idle_inhibit((s & 0x3) != 0 && (s & 0x80000000)); return TRUE; }
 
-TT_EXPORTS("kernel32", k32misc_sysinfo, TT_X(GetSystemInfo), TT_X(GetNativeSystemInfo), TT_X(GetSystemTimeAdjustment),
+TT_EXPORTS("kernel32", k32misc_sysinfo, TT_X(QueryIdleProcessorCycleTime), TT_X(QueryIdleProcessorCycleTimeEx), TT_X(GetSystemInfo), TT_X(GetNativeSystemInfo), TT_X(GetSystemTimeAdjustment),
     TT_X(IsProcessorFeaturePresent), TT_X(GetVersionExA), TT_X(GetVersionExW), TT_X(RtlGetVersion), TT_X(GetVersion), TT_X(VerifyVersionInfoW),
     TT_X(RtlVerifyVersionInfo), TT_X(VerSetConditionMask), TT_X(RtlGetNtVersionNumbers), TT_X(RtlGetDeviceFamilyInfoEnum), TT_X(GetComputerNameA),
     TT_X(GetComputerNameW), TT_X(GetComputerNameExW), TT_X(GetUserNameA), TT_X(GetUserNameW), TT_X(GetLogicalProcessorInformation),

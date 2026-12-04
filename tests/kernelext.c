@@ -4349,9 +4349,79 @@ static void test_gap_files(void)
     VirtualFree(mem, 0, MEM_RELEASE);
 }
 
+static DWORD WINAPI gap_idle_thread(void *e) { WaitForSingleObject((HANDLE)e, 10000); return 0; }
+static void test_gap_cpu(void)
+{
+    BOOL (WINAPI *pGetThreadIOPendingFlag)(HANDLE, BOOL *) = K32("GetThreadIOPendingFlag");
+    BOOL (WINAPI *pQueryIdleProcessorCycleTime)(ULONG *, ULONG64 *) = K32("QueryIdleProcessorCycleTime");
+    BOOL (WINAPI *pQueryIdleProcessorCycleTimeEx)(USHORT, ULONG *, ULONG64 *) = K32("QueryIdleProcessorCycleTimeEx");
+    BOOL (WINAPI *pGetNumaProximityNode)(ULONG, UCHAR *) = K32("GetNumaProximityNode");
+    BOOL (WINAPI *pGetNumaNodeNumberFromHandle)(HANDLE, USHORT *) = K32("GetNumaNodeNumberFromHandle");
+    CHECK(pGetThreadIOPendingFlag && pQueryIdleProcessorCycleTime && pQueryIdleProcessorCycleTimeEx && pGetNumaProximityNode && pGetNumaNodeNumberFromHandle);
+    CHECK(KB("GetThreadIOPendingFlag") && KB("QueryIdleProcessorCycleTimeEx"));
+    if (!pGetThreadIOPendingFlag || !pQueryIdleProcessorCycleTime || !pQueryIdleProcessorCycleTimeEx || !pGetNumaProximityNode || !pGetNumaNodeNumberFromHandle) return;
+
+    /* GetThreadIOPendingFlag: this thread and another one; bad handles */
+    BOOL pend = 7;
+    CHECK(pGetThreadIOPendingFlag(GetCurrentThread(), &pend) && pend == FALSE);
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE th = CreateThread(NULL, 0, gap_idle_thread, ev, 0, NULL);
+    pend = 7; CHECK(pGetThreadIOPendingFlag(th, &pend) && pend == FALSE);
+    SetLastError(0xdeadbeef); CHECK(!pGetThreadIOPendingFlag((HANDLE)0xdead0, &pend) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!pGetThreadIOPendingFlag(ev, &pend) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!pGetThreadIOPendingFlag(GetCurrentThread(), NULL) && GetLastError() == ERROR_NOACCESS);
+    SetEvent(ev); WaitForSingleObject(th, 5000); CloseHandle(th);
+
+    /* QueryIdleProcessorCycleTime(Ex): 8 bytes per logical processor; the idle time in cycles of ~MHz */
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    ULONG need = si.dwNumberOfProcessors * 8, len = 0;
+    CHECK(pQueryIdleProcessorCycleTime(&len, NULL) && len == need);
+    len = 0; CHECK(pQueryIdleProcessorCycleTimeEx(0, &len, NULL) && len == need);
+    ULONG64 *c1 = calloc(si.dwNumberOfProcessors + 1, 8), *c2 = calloc(si.dwNumberOfProcessors + 1, 8);
+    len = 4;
+    SetLastError(0xdeadbeef); CHECK(!pQueryIdleProcessorCycleTime(&len, c1) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len == need);
+    len = need - 1;
+    SetLastError(0xdeadbeef); CHECK(!pQueryIdleProcessorCycleTime(&len, c1) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len == need);
+    SetLastError(0xdeadbeef); CHECK(!pQueryIdleProcessorCycleTime(NULL, c1) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!pQueryIdleProcessorCycleTimeEx(1, &len, c1) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!pQueryIdleProcessorCycleTimeEx(0xFFFF, &len, c1) && GetLastError() == ERROR_INVALID_PARAMETER);
+    DWORD mhz = 0, sz = sizeof mhz;
+    CHECK(!RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", L"~MHz", RRF_RT_REG_DWORD, NULL, &mhz, &sz) && mhz);
+    FILETIME i1, i2, k, u;
+    CHECK(GetSystemTimes(&i1, &k, &u));
+    c1[si.dwNumberOfProcessors] = 0x5A5A5A5A5A5A5A5AULL;
+    len = need + 8;   /* larger than needed: the size written */
+    CHECK(pQueryIdleProcessorCycleTime(&len, c1) && len == need && c1[si.dwNumberOfProcessors] == 0x5A5A5A5A5A5A5A5AULL);
+    CHECK(GetSystemTimes(&i2, &k, &u));
+    ULONG64 sum = 0; BOOL any = FALSE;
+    for (DWORD i = 0; i < si.dwNumberOfProcessors; i++) { sum += c1[i] / mhz * 10 + c1[i] % mhz * 10 / mhz; any |= c1[i] != 0; }
+    ULONG64 lo = ((ULONG64)i1.dwHighDateTime << 32 | i1.dwLowDateTime), hi = ((ULONG64)i2.dwHighDateTime << 32 | i2.dwLowDateTime);
+    ULONG64 slack = 10 * si.dwNumberOfProcessors;
+    if (!(any && sum + slack >= lo && sum <= hi + slack)) { printf("FAIL idle cycles: %llu (100 ns) not in %llu..%llu\n", sum, lo, hi); fails++; }
+    Sleep(50);
+    len = need; CHECK(pQueryIdleProcessorCycleTimeEx(0, &len, c2) && len == need);
+    for (DWORD i = 0; i < si.dwNumberOfProcessors; i++) if (c2[i] < c1[i]) { printf("FAIL idle cycles of CPU %lu went back\n", i); fails++; }
+    free(c1); free(c2);
+
+    /* NUMA: one node, proximity 0 */
+    UCHAR node = 0xAA;
+    CHECK(pGetNumaProximityNode(0, &node) && node == 0);
+    SetLastError(0xdeadbeef); CHECK(!pGetNumaProximityNode(1, &node) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!pGetNumaProximityNode(0xFFFFFFFF, &node) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!pGetNumaProximityNode(0, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    char path[MAX_PATH]; GetTempPathA(MAX_PATH, path); strcat(path, "titania numa 251.bin");
+    HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    USHORT un = 0xAAAA;
+    CHECK(f != INVALID_HANDLE_VALUE && pGetNumaNodeNumberFromHandle(f, &un) && un == 0);
+    SetLastError(0xdeadbeef); CHECK(!pGetNumaNodeNumberFromHandle(f, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!pGetNumaNodeNumberFromHandle(INVALID_HANDLE_VALUE, &un) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0xdeadbeef); CHECK(!pGetNumaNodeNumberFromHandle(ev, &un) && GetLastError() == ERROR_INVALID_HANDLE);
+    CloseHandle(f); CloseHandle(ev);
+}
+
 int main(int argc, char **argv)
 {
-    if (argc > 1 && !strcmp(argv[1], "gaps")) { test_gap_a_forms(); test_gap_files(); if (!fails) printf("KERNELEXT GAPS OK\n"); return fails; }
+    if (argc > 1 && !strcmp(argv[1], "gaps")) { test_gap_a_forms(); test_gap_files(); test_gap_cpu(); if (!fails) printf("KERNELEXT GAPS OK\n"); return fails; }
     if (argc > 2 && !strcmp(argv[1], "ctrl")) return ctrl_child(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "uef-crash")) return uef_crash_child();
     if (argc > 1 && !strcmp(argv[1], "tz")) { test_time_zone_berlin(); if (!fails) printf("KERNELEXT TZ OK\n"); return fails; }

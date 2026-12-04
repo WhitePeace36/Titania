@@ -1452,6 +1452,23 @@ static WINAPI BOOL tt_GetNumaAvailableMemoryNodeEx(USHORT node, ULONGLONG *bytes
 }
 static WINAPI BOOL tt_GetNumaAvailableMemoryNode(UCHAR node, ULONGLONG *bytes) { return tt_GetNumaAvailableMemoryNodeEx(node, bytes); }
 static WINAPI BOOL tt_GetNumaProximityNodeEx(ULONG prox, USHORT *node) { if (!node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); *node = 0; return prox == 0 ? TRUE : set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }
+static WINAPI BOOL tt_GetNumaProximityNode(ULONG prox, UCHAR *node)
+{
+    USHORT n = 0;
+    if (!node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    BOOL r = tt_GetNumaProximityNodeEx(prox, &n);
+    *node = (UCHAR)n;
+    return r;
+}
+/* the node of a file's or socket's device: node 0, the only one */
+static WINAPI BOOL tt_GetNumaNodeNumberFromHandle(HANDLE h, USHORT *node)
+{
+    tt::Ref o = h && h != INVALID_HANDLE_VALUE ? tt::handle(h, 0) : tt::Ref();
+    if (!o || (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+    if (!node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    *node = 0;
+    return TRUE;
+}
 static WINAPI void *tt_VirtualAllocExNuma(HANDLE p, void *a, SIZE_T n, DWORD type, DWORD prot, DWORD node)
 {
     (void)node;
@@ -1661,7 +1678,7 @@ static WINAPI BOOL tt_GetXStateFeaturesMask(CONTEXT *c, DWORD64 *mask) { if (!c 
 
 TT_EXPORTS("kernel32", kernel32_runtime,
     TT_X(GetNumaHighestNodeNumber), TT_X(GetNumaProcessorNode), TT_X(GetNumaProcessorNodeEx), TT_X(GetNumaNodeProcessorMask),
-    TT_X(GetNumaNodeProcessorMaskEx), TT_X(GetNumaAvailableMemoryNode), TT_X(GetNumaAvailableMemoryNodeEx), TT_X(GetNumaProximityNodeEx),
+    TT_X(GetNumaNodeProcessorMaskEx), TT_X(GetNumaAvailableMemoryNode), TT_X(GetNumaAvailableMemoryNodeEx), TT_X(GetNumaProximityNodeEx), TT_X(GetNumaProximityNode), TT_X(GetNumaNodeNumberFromHandle),
     TT_X(VirtualAllocExNuma), TT_X(WerRegisterRuntimeExceptionModule), TT_X(WerUnregisterRuntimeExceptionModule), TT_X(WerSetFlags),
     TT_X(WerRegisterCustomMetadata), TT_X(WerUnregisterCustomMetadata), TT_X(QuirkIsEnabled),
     TT_X(WerRegisterMemoryBlock), TT_X(WerUnregisterMemoryBlock), TT_X(WerRegisterFile), TT_X(CreateMemoryResourceNotification),

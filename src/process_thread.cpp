@@ -733,6 +733,18 @@ static WINAPI BOOL tt_GetThreadIdealProcessorEx(HANDLE h, PROCESSOR_NUMBER_ *p)
     return TRUE;
 }
 
+/* GetThreadIOPendingFlag: on Windows a thread's I/O requests are queued to it, and the flag tells a thread pool whether
+ * retiring the thread would cancel I/O. Titania's pending I/O belongs to the file object and completes on its worker
+ * or io_uring whatever the issuing thread does, so no thread ever has I/O that depends on it: FALSE for every thread */
+static WINAPI BOOL tt_GetThreadIOPendingFlag(HANDLE h, BOOL *pending)
+{
+    tt::Ref href; tt_thread *t = thread_of(h, href);
+    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!pending) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    *pending = FALSE;
+    return TRUE;
+}
+
 /* SetProcessPriorityBoost / GetProcessPriorityBoost: the flag is kept and reads back (Linux has no dynamic
  * boost to turn off); another process's: not reachable from here, ERROR_ACCESS_DENIED */
 static WINAPI BOOL tt_SetProcessPriorityBoost(HANDLE h, BOOL disable)
@@ -876,5 +888,5 @@ TT_EXPORTS("kernel32", process_thread, TT_X(SetProcessAffinityMask), TT_X(SetThr
     TT_X(SetPriorityClass), TT_X(GetPriorityClass), TT_X(SetThreadAffinityMask), TT_X(GetProcessAffinityMask), TT_X(SwitchToThread),
     TT_X(GetCurrentProcessorNumber), TT_X(SetThreadDescription), TT_X(GetThreadDescription), TT_X(IsWow64Process), TT_X(ExitProcess),
     TT_X(TerminateProcess), TT_X(TerminateThread), TT_X(SetThreadIdealProcessor), TT_X(SetThreadIdealProcessorEx),
-    TT_X(GetThreadIdealProcessorEx), TT_X(SetProcessPriorityBoost), TT_X(GetProcessPriorityBoost),
+    TT_X(GetThreadIdealProcessorEx), TT_X(GetThreadIOPendingFlag), TT_X(SetProcessPriorityBoost), TT_X(GetProcessPriorityBoost),
     TT_X(SetThreadInformation), TT_X(GetThreadInformation))
