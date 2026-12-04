@@ -489,6 +489,7 @@ run "process: no TITANIA_* host setting and no host-only variable (HOME, PWD, LD
 run "process: unimplemented-import stubs are never writable and executable (review S2)" "PROCESS STUBPAGE OK" ../titania process.exe stubpage
 run "process: an unimplemented-import stub aborts under TITANIA_STRICT" "TITANIA_STRICT set, aborting" env TITANIA_STRICT=1 ../titania process.exe stubpage
 run "process: an unimplemented-import stub logs the failure it returns (audit 5.1)" "unimplemented: KERNEL32.dll!ApplicationRecoveryInProgress called, returning E_NOTIMPL" ../titania process.exe stubpage
+run "process: an unresolved import is logged at load, before any call (topic 231)" "stubpage_dll.dll: import kernel32.dll!TtNoSuchExportS2 unresolved, stubbing" ../titania process.exe stubpage
 run "process: a stub of a function with no known prototype says so under TITANIA_DEBUG (audit 5.1)" "TtNoSuchExportS2: no prototype known" env TITANIA_DEBUG=1 ../titania process.exe stubpage
 run "process: the handle broker refuses a non-Titania program of the user (GET, PUT, CLOSE; review S1)" "HBROKER INTRUDER OK" sh -c "rm -f hbhold.txt hbhold.done; TITANIA_STRICT=1 ../titania process.exe hbhold >../hbhold.log 2>&1 & P=\$!; i=0; until [ -s hbhold.txt ] || [ \$i -ge 300 ]; do sleep 0.1; i=\$((i+1)); done; ./hbroker_intruder \$(cat hbhold.txt); R=\$?; : >hbhold.done; wait \$P; H=\$?; cat ../hbhold.log; [ \$R = 0 ] && [ \$H = 0 ] && echo HBROKER INTRUDER OK"
 # review 141 H1 and M2: 8 silent clients from a Titania process (hbroker_stall.so preloaded into a runtime) do not hold

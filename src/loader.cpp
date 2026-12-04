@@ -1680,7 +1680,10 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
                 fn = stub_all ? NULL : find_export(dep, n, 0, 0);
             }
             if (!fn) {
-                TT_TRACE("%s: import %s!%s unresolved, stubbing\n", m->name, dll, fname);
+                /* at the default log level (topic 231): a program that quits before it calls the stub (AION 2) still
+                 * leaves the missing names in its log; the redirected Steam client's expected stubs stay at debug */
+                if (stub_all) TT_TRACE("%s: import %s!%s unresolved, stubbing\n", m->name, dll, fname);
+                else tt_log("%s: import %s!%s unresolved, stubbing\n", m->name, dll, fname);
                 if (tt_list_imports) printf("%s!%s\t%s\tunresolved\n", dll, fname, m->name);
                 fn = make_stub(dll, fname);
                 if (!fn) { if (err_out) *err_out = 8 /* ERROR_NOT_ENOUGH_MEMORY */; return false; }   /* (no memory for the stub: the load fails, never a 0 in the IAT; review 141 L5) */
