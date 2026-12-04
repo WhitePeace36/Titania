@@ -39,7 +39,7 @@ struct Stream {
     bool demux_eof = false, flushed = false, eos = false, type_changed = false;
 };
 
-struct ReadRequest { DWORD stream, flags; };
+struct ReadRequest { DWORD stream, flags; bool flush; };   /* flush: an asynchronous Flush, run in order */
 
 class SourceReader final : public tt::Com<SourceReader, IMFSourceReader_> {
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
@@ -50,6 +50,7 @@ class SourceReader final : public tt::Com<SourceReader, IMFSourceReader_> {
     IMFSourceReaderCallback_ *callback_ = nullptr;   /* asynchronous mode */
     std::deque<ReadRequest> requests_;
     bool worker_ = false;
+    int flushes_ = 0;                                /* asynchronous flushes queued, not yet done */
     IMFDXGIDeviceManager_ *dxgi_ = nullptr;          /* MF_SOURCE_READER_D3D_MANAGER: video into D3D11 textures */
     HANDLE dxgi_handle_ = nullptr;
     TtTexturePool *pool_ = nullptr;
@@ -203,6 +204,11 @@ class SourceReader final : public tt::Com<SourceReader, IMFSourceReader_> {
                 if (r->requests_.empty()) { r->worker_ = false; break; }
                 q = r->requests_.front();
                 r->requests_.pop_front();
+            }
+            if (q.flush) {   /* after the reads before it, before those after it; OnFlush on this thread */
+                { tt::ScopedLock l(r->lock_); r->flush_locked(q.stream); r->flushes_--; }
+                r->callback_->OnFlush(q.stream);
+                continue;
             }
             DWORD actual, flags; LONGLONG ts; IMFSample_ *s;
             HRESULT hr;
@@ -365,7 +371,8 @@ public:
             if (actual || sflags || ts || sample) return MF_E_INVALIDREQUEST;
             tt::ScopedLock l(lock_);
             if (index != ALL_STREAMS && !stream(index)) return MF_E_INVALIDSTREAMNUMBER;
-            requests_.push_back({ index, flags });
+            if (flushes_) return MF_E_NOTACCEPTING;   /* a flush is pending */
+            requests_.push_back({ index, flags, false });
             if (!worker_) { worker_ = true; AddRef(); tt_mf_queue_work(worker, this); }
             return S_OK;
         }
@@ -377,13 +384,30 @@ public:
         if (ts) *ts = t;
         return hr;
     }
+    void flush_locked(DWORD index)
+    {
+        auto flush = [&](Stream &s) { clear_packets(s); if (s.dec) av.avcodec_flush_buffers(s.dec); s.flushed = false; };
+        if (index == ALL_STREAMS) for (auto &s : streams_) flush(s);
+        else if (Stream *s = stream(index)) flush(*s);
+    }
+    /* Asynchronous mode, as Windows: returns at once; the stream's pending reads are cancelled without OnReadSample;
+       a read already running delivers its sample first, then the worker flushes and calls OnFlush. */
     HRESULT WINAPI Flush(DWORD index) override
     {
         tt::ScopedLock l(lock_);
-        auto flush = [&](Stream &s) { clear_packets(s); if (s.dec) av.avcodec_flush_buffers(s.dec); s.flushed = false; };
-        if (index == ALL_STREAMS) for (auto &s : streams_) flush(s);
-        else { Stream *s = stream(index); if (!s) return MF_E_INVALIDSTREAMNUMBER; flush(*s); }
-        if (callback_) { requests_.clear(); l.unlock(); callback_->OnFlush(index); }
+        Stream *target = index == ALL_STREAMS ? nullptr : stream(index);
+        if (index != ALL_STREAMS && !target) return MF_E_INVALIDSTREAMNUMBER;
+        if (!callback_) { flush_locked(index); return S_OK; }
+        if (flushes_) return MF_E_INVALIDREQUEST;   /* one flush at a time, as Wine (SOURCE_READER_FLUSHING) */
+        if (target) index = index_of(target);       /* OnFlush names the real stream */
+        /* only the flushed stream's reads are cancelled; ANY_STREAM reads only by a flush of all */
+        std::deque<ReadRequest> keep;
+        for (const ReadRequest &q : requests_)
+            if (target && q.stream != ALL_STREAMS && stream(q.stream) != target) keep.push_back(q);
+        requests_.swap(keep);
+        requests_.push_back({ index, 0, true });
+        flushes_++;
+        if (!worker_) { worker_ = true; AddRef(); tt_mf_queue_work(worker, this); }
         return S_OK;
     }
     HRESULT WINAPI GetServiceForStream(DWORD, const GUID &, const GUID &, void **out) override { if (out) *out = nullptr; return MF_E_UNSUPPORTED_SERVICE; }

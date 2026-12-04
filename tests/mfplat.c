@@ -329,14 +329,41 @@ static HRESULT WINAPI rcb_qi(IMFSourceReaderCallback *t, REFIID iid, void **out)
 }
 static ULONG WINAPI rcb_addref(IMFSourceReaderCallback *t) { (void)t; return 2; }
 static ULONG WINAPI rcb_release(IMFSourceReaderCallback *t) { (void)t; return 1; }
+/* Flush ordering: the callbacks in order ('R' read, 'F' flush); a read can be held in OnReadSample, and
+   OnFlush takes an application lock (non-recursive) the Flush caller may hold */
+static char cb_log[64];
+static volatile LONG cb_log_n;
+static HANDLE read_gate, read_entered, flush_done;
+static SRWLOCK app_lock = SRWLOCK_INIT;
+static volatile DWORD flush_tid;
+static volatile LONG flush_lock_failed;
+static DWORD cb_stream[64];
+static void cb_note(char c, DWORD stream) { LONG i = InterlockedIncrement(&cb_log_n) - 1; if (i < (LONG)sizeof cb_log - 1) { cb_log[i] = c; cb_stream[i] = stream; } }
 static HRESULT WINAPI rcb_read(IMFSourceReaderCallback *t, HRESULT hr, DWORD stream, DWORD flags, LONGLONG ts, IMFSample *s)
 {
-    (void)t; (void)stream; (void)flags;
+    (void)t; (void)flags;
+    if (read_gate) {
+        cb_note('R', stream);
+        SetEvent(read_entered);
+        WaitForSingleObject(read_gate, 5000);
+        return S_OK;
+    }
     if (hr == S_OK && s) { async_ts = ts; async_sample = s; IMFSample_AddRef(s); }
     SetEvent(read_done);
     return S_OK;
 }
-static HRESULT WINAPI rcb_flush(IMFSourceReaderCallback *t, DWORD stream) { (void)t; (void)stream; return S_OK; }
+static HRESULT WINAPI rcb_flush(IMFSourceReaderCallback *t, DWORD stream)
+{
+    (void)t; (void)stream;
+    DWORD t0 = GetTickCount();
+    BOOL got;
+    while (!(got = TryAcquireSRWLockExclusive(&app_lock)) && GetTickCount() - t0 < 3000) Sleep(1);
+    if (got) ReleaseSRWLockExclusive(&app_lock); else InterlockedIncrement(&flush_lock_failed);
+    flush_tid = GetCurrentThreadId();
+    cb_note('F', stream);
+    if (flush_done) SetEvent(flush_done);
+    return S_OK;
+}
 static HRESULT WINAPI rcb_event(IMFSourceReaderCallback *t, DWORD stream, IMFMediaEvent *e) { (void)t; (void)stream; (void)e; return S_OK; }
 static IMFSourceReaderCallbackVtbl rcb_vtbl = { rcb_qi, rcb_addref, rcb_release, rcb_read, rcb_flush, rcb_event };
 static IMFSourceReaderCallback reader_callback = { &rcb_vtbl };
@@ -591,7 +618,54 @@ static void test_reader(void)
     CHECK(IMFSourceReader_ReadSample(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &idx, &flags, &ts, &s) == MF_E_INVALIDREQUEST);
     CHECK(IMFSourceReader_ReadSample(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, NULL, NULL, NULL, NULL) == S_OK);
     CHECK(WaitForSingleObject(read_done, 5000) == WAIT_OBJECT_0 && async_sample && async_ts == 0);
-    if (async_sample) IMFSample_Release(async_sample);
+    if (async_sample) { IMFSample_Release(async_sample); async_sample = NULL; }
+    /* Flush returns at once (the caller holds a lock OnFlush takes); the running read's OnReadSample
+       comes first, the pending reads are cancelled without one, OnFlush comes on the reader's thread */
+    read_gate = CreateEventW(NULL, TRUE, FALSE, NULL);
+    read_entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+    flush_done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    CHECK(IMFSourceReader_Flush(r, 77) == MF_E_INVALIDSTREAMNUMBER);
+    CHECK(IMFSourceReader_ReadSample(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, NULL, NULL, NULL, NULL) == S_OK);
+    CHECK(WaitForSingleObject(read_entered, 5000) == WAIT_OBJECT_0);
+    for (int i = 0; i < 3; i++) CHECK(IMFSourceReader_ReadSample(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, NULL, NULL, NULL, NULL) == S_OK);
+    AcquireSRWLockExclusive(&app_lock);
+    DWORD t0 = GetTickCount();
+    CHECK(IMFSourceReader_Flush(r, MF_SOURCE_READER_ALL_STREAMS) == S_OK && GetTickCount() - t0 < 1000);
+    CHECK(IMFSourceReader_ReadSample(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, NULL, NULL, NULL, NULL) == MF_E_NOTACCEPTING);
+    PROPVARIANT zero; PropVariantInit(&zero); zero.vt = VT_I8; zero.hVal.QuadPart = 0;
+    CHECK(cb_log_n == 1);   /* no OnFlush yet */
+    ReleaseSRWLockExclusive(&app_lock);
+    SetEvent(read_gate);
+    CHECK(WaitForSingleObject(flush_done, 5000) == WAIT_OBJECT_0);
+    Sleep(100);
+    CHECK(cb_log_n == 2 && !memcmp(cb_log, "RF", 2) && !flush_lock_failed);
+    CHECK(flush_tid && flush_tid != GetCurrentThreadId());
+    CHECK(cb_stream[1] == MF_SOURCE_READER_ALL_STREAMS);
+    /* flushing one stream cancels only its reads: the audio read still comes, then OnFlush with the real
+       video stream number; a second flush while one is pending is refused */
+    CHECK(IMFSourceReader_SetStreamSelection(r, MF_SOURCE_READER_ALL_STREAMS, TRUE) == S_OK);
+    ResetEvent(read_gate); ResetEvent(read_entered);
+    cb_log_n = 0; memset(cb_log, 0, sizeof cb_log);
+    CHECK(IMFSourceReader_ReadSample(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, NULL, NULL, NULL, NULL) == S_OK);
+    CHECK(WaitForSingleObject(read_entered, 5000) == WAIT_OBJECT_0);
+    CHECK(IMFSourceReader_ReadSample(r, MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, NULL, NULL, NULL, NULL) == S_OK);
+    CHECK(IMFSourceReader_ReadSample(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, NULL, NULL, NULL, NULL) == S_OK);
+    CHECK(IMFSourceReader_Flush(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM) == S_OK);
+    CHECK(IMFSourceReader_Flush(r, MF_SOURCE_READER_ALL_STREAMS) == MF_E_INVALIDREQUEST);
+    CHECK(IMFSourceReader_Flush(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM) == MF_E_INVALIDREQUEST);
+    SetEvent(read_gate);
+    CHECK(WaitForSingleObject(flush_done, 5000) == WAIT_OBJECT_0);
+    Sleep(100);
+    CHECK(cb_log_n == 3 && !memcmp(cb_log, "RRF", 3));
+    CHECK(cb_stream[0] == cb_stream[2] && cb_stream[2] < 8 && cb_stream[1] < 8 && cb_stream[1] != cb_stream[2]);   /* video, audio, video */
+    CloseHandle(read_gate); read_gate = NULL;
+    CHECK(IMFSourceReader_SetCurrentPosition(r, &null_guid, &zero) == S_OK);
+    async_ts = -1;
+    CHECK(IMFSourceReader_ReadSample(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, NULL, NULL, NULL, NULL) == S_OK);
+    CHECK(WaitForSingleObject(read_done, 5000) == WAIT_OBJECT_0 && async_sample && async_ts == 0);
+    if (async_sample) { IMFSample_Release(async_sample); async_sample = NULL; }
+    CloseHandle(read_entered); CloseHandle(flush_done);
+    flush_done = NULL;
     IMFSourceReader_Release(r);
 
     /* from an application byte stream */
