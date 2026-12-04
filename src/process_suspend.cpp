@@ -770,7 +770,20 @@ static int64_t cfi_sleb(const uint8_t **p, const uint8_t *e)
     if (s < 64 && (b & 0x40)) v |= ~(uint64_t)0 << s;
     return (int64_t)v;
 }
-struct cfi_xmm { uint16_t saved; int32_t off[10]; };   /* xmm6+i is saved at CFA + off[i] (bit i of saved) */
+/* xmm6+i is saved (bit i of saved) at off[i] + the CFA (base[i] -1) or + DWARF register base[i] of the frame */
+struct cfi_xmm { uint16_t saved; int32_t off[10]; int8_t base[10]; };
+/* DW_CFA_expression's [p, e): a register + offset (DW_OP_breg0-15, DW_OP_bregx), the form GCC gives saves at the
+ * realigned stack (-mincoming-stack-boundary=3: ms_abi functions that save xmm6-15). false: any other expression */
+static bool cfi_breg(const uint8_t *p, const uint8_t *e, uint64_t *reg, int64_t *off)
+{
+    if (p == e) return false;
+    uint8_t op = *p++;
+    if (op >= 0x70 && op <= 0x7F) *reg = op - 0x70u;
+    else if (op == 0x92) *reg = cfi_uleb(&p, e);
+    else return false;
+    *off = cfi_sleb(&p, e);
+    return p == e && *reg < 16;
+}
 /* the instructions [p, e) from loc while loc < limit, keeping only the rules of xmm6-15 (init: the CIE's, for
  * DW_CFA_restore). false: something not understood (DW_CFA_set_loc, an unknown opcode) */
 static bool cfi_run(const uint8_t *p, const uint8_t *e, uintptr_t loc, uintptr_t limit, uint64_t caf, int64_t daf,
@@ -782,7 +795,8 @@ static bool cfi_run(const uint8_t *p, const uint8_t *e, uintptr_t loc, uintptr_t
         uint8_t op = *p++;
         uint64_t reg = ~(uint64_t)0, n;
         int64_t off = 0;
-        int rule;   /* 1 saved at off, 2 any other rule, 3 back to the CIE's */
+        int base = -1;
+        int rule;   /* 1 saved at off from base, 2 any other rule, 3 back to the CIE's */
         switch (op & 0xC0) {
         case 0x40: loc += (op & 0x3F) * caf; continue;
         case 0x80: reg = op & 0x3F; off = (int64_t)cfi_uleb(&p, e) * daf; rule = 1; break;
@@ -805,7 +819,15 @@ static bool cfi_run(const uint8_t *p, const uint8_t *e, uintptr_t loc, uintptr_t
             case 0x12: cfi_uleb(&p, e); cfi_sleb(&p, e); continue;
             case 0x13: cfi_sleb(&p, e); continue;
             case 0x0F: n = cfi_uleb(&p, e); if (n > (uint64_t)(e - p)) return false; p += n; continue;
-            case 0x10: case 0x16: reg = cfi_uleb(&p, e); n = cfi_uleb(&p, e); if (n > (uint64_t)(e - p)) return false; p += n; rule = 2; break;
+            case 0x10: case 0x16: {   /* DW_CFA_expression: where it is saved; DW_CFA_val_expression: the value itself */
+                reg = cfi_uleb(&p, e); n = cfi_uleb(&p, e);
+                if (n > (uint64_t)(e - p)) return false;
+                uint64_t b = 0;
+                rule = op == 0x10 && cfi_breg(p, p + n, &b, &off) ? 1 : 2;
+                base = (int)b;
+                p += n;
+                break;
+            }
             case 0x11: reg = cfi_uleb(&p, e); off = cfi_sleb(&p, e) * daf; rule = 1; break;
             case 0x2F: reg = cfi_uleb(&p, e); off = -(int64_t)cfi_uleb(&p, e) * daf; rule = 1; break;
             default: return false;
@@ -814,8 +836,8 @@ static bool cfi_run(const uint8_t *p, const uint8_t *e, uintptr_t loc, uintptr_t
         if (reg < 23 || reg > 32) continue;
         unsigned i = (unsigned)reg - 23;
         uint16_t bit = (uint16_t)(1u << i);
-        if (rule == 1) { st->saved |= bit; st->off[i] = (int32_t)off; }
-        else if (rule == 3 && init) { st->saved = (uint16_t)((st->saved & ~bit) | (init->saved & bit)); st->off[i] = init->off[i]; }
+        if (rule == 1) { st->saved |= bit; st->off[i] = (int32_t)off; st->base[i] = (int8_t)base; }
+        else if (rule == 3 && init) { st->saved = (uint16_t)((st->saved & ~bit) | (init->saved & bit)); st->off[i] = init->off[i]; st->base[i] = init->base[i]; }
         else st->saved &= (uint16_t)~bit;
     }
     return true;
@@ -832,17 +854,19 @@ struct pe_walk {
     bool started, pend;
     int frames, rec;
 #ifdef __x86_64__
-    uintptr_t x_ip;     /* the host frame whose saves of xmm6-15 are read at the next frame (which has its CFA) */
-    bool x_exact;       /* x_ip: the interrupted instruction itself, not a return address */
+    uintptr_t sp0;      /* the stack pointer where the thread stopped */
+    uint16_t x_pend;    /* the last host frame's saves of xmm6-15 at its CFA + x_off[], read at the next frame (which has it) */
+    int32_t x_off[10];
     uint16_t xmm_set;   /* the registers of xmm[] found saved */
     M128A xmm[10];      /* xmm6-15: the outermost host frame's save of each, the program's own value */
 #endif
 };
 #ifdef __x86_64__
-/* the host frame at pc ip (exact: interrupted there; else a return address) with its CFA: the xmm6-15 it saved
- * go to w->xmm. Inner frames come first, so the outermost frame's save, the program's value, is what stays. Under
- * the walk's tt_unwind_guard. */
-static void pe_xmm_frame(pe_walk *w, uintptr_t ip, bool exact, uintptr_t cfa)
+static void pe_xmm_take(pe_walk *w, unsigned i, uintptr_t at) { memcpy(&w->xmm[i], (const void *)at, 16); w->xmm_set |= (uint16_t)(1u << i); }
+/* the host frame uc at pc ip (exact: interrupted there, its stack pointer w->sp0; else a return address): the
+ * xmm6-15 it saved go to w->xmm, those at its CFA at the next frame (w->x_pend). Inner frames come first, so the
+ * outermost frame's save, the program's value, is what stays. Under the walk's tt_unwind_guard. */
+static void pe_xmm_frame(pe_walk *w, struct _Unwind_Context *uc, uintptr_t ip, bool exact)
 {
     tt_eh_bases b = {};
     const uint8_t *f = (const uint8_t *)_Unwind_Find_FDE((void *)(exact ? ip : ip - 1), &b);
@@ -883,8 +907,16 @@ static void pe_xmm_frame(pe_walk *w, uintptr_t ip, bool exact, uintptr_t cfa)
     if (!cfi_run(p, ce, (uintptr_t)b.func, ~(uintptr_t)0, caf, daf, &init, NULL)) return;
     st = init;
     if (!cfi_run(q, fe, (uintptr_t)b.func, exact ? ip + 1 : ip, caf, daf, &st, &init)) return;
-    for (unsigned i = 0; i < 10; i++)
-        if (st.saved >> i & 1) { memcpy(&w->xmm[i], (const void *)(cfa + (intptr_t)st.off[i]), 16); w->xmm_set |= (uint16_t)(1u << i); }
+    for (unsigned i = 0; i < 10; i++) {
+        if (!(st.saved >> i & 1)) continue;
+        int r = st.base[i];
+        w->x_off[i] = st.off[i];
+        if (r < 0) w->x_pend |= (uint16_t)(1u << i);
+        /* the frame's stack pointer is the inner frame's CFA (libgcc's GetGR of it faults); other registers: only
+         * those libgcc always tracks (SysV callee-saved), GetGR of an untracked one faults */
+        else if (r == 7) pe_xmm_take(w, i, (exact ? w->sp0 : (uintptr_t)_Unwind_GetCFA(uc)) + (intptr_t)st.off[i]);
+        else if (r == 3 || r == 6 || r >= 12) pe_xmm_take(w, i, (uintptr_t)_Unwind_GetGR(uc, r) + (intptr_t)st.off[i]);
+    }
 }
 #endif
 /* SetThreadContexts pending on a return to the program, keyed by the slot of that return address (on the stack of
@@ -984,12 +1016,13 @@ static _Unwind_Reason_Code pe_frame(struct _Unwind_Context *uc, void *arg)
         /* SwitchToFiber: the program's frame may be on the stack it leaves; the host context is shown */
         if (tt_fiber_switch_fn((uintptr_t)_Unwind_GetRegionStart(uc))) return _URC_END_OF_STACK;
 #ifdef __x86_64__
-        w->x_ip = ip; w->x_exact = true;
+        pe_xmm_frame(w, uc, ip, true);
 #endif
         return _URC_NO_REASON;
     }
 #ifdef __x86_64__
-    if (w->x_ip) { pe_xmm_frame(w, w->x_ip, w->x_exact, (uintptr_t)_Unwind_GetCFA(uc)); w->x_ip = 0; }
+    for (unsigned i = 0; w->x_pend && i < 10; i++)
+        if (w->x_pend >> i & 1) { pe_xmm_take(w, i, (uintptr_t)_Unwind_GetCFA(uc) + (intptr_t)w->x_off[i]); w->x_pend &= (uint16_t)~(1u << i); }
 #endif
     if (before) return _URC_END_OF_STACK;   /* a signal handler's code: not a call that returns to the program */
     uintptr_t *slot = (uintptr_t *)_Unwind_GetCFA(uc) - 1;   /* the callee's CFA: right above this return address */
@@ -998,7 +1031,7 @@ static _Unwind_Reason_Code pe_frame(struct _Unwind_Context *uc, void *arg)
         if (tt_fiber_switch_fn((uintptr_t)_Unwind_GetRegionStart(uc))) return _URC_END_OF_STACK;
         w->host_ip = ip - 1;
 #ifdef __x86_64__
-        w->x_ip = ip; w->x_exact = false;
+        pe_xmm_frame(w, uc, ip, false);
 #endif
         return _URC_NO_REASON;
     }
@@ -1017,6 +1050,9 @@ static bool pe_find(tt_thread *t, void *uc, pe_walk *w)
     if (ss->ss_size && sp - (uintptr_t)ss->ss_sp < ss->ss_size) return false;
     memset(w, 0, sizeof *w);
     w->pc = pc;
+#ifdef __x86_64__
+    w->sp0 = sp;
+#endif
     int e = errno;
     extern __thread sigjmp_buf *tt_unwind_guard;
     sigjmp_buf jb, *outer = tt_unwind_guard;
