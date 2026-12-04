@@ -372,7 +372,7 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
 }
 /* a file of the Steam client install (STEAM_COMPAT_CLIENT_INSTALL_PATH, resolved like unix_path), not of a game in its
  * steamapps library */
-static bool steam_client_file(const char *p)
+bool tt_steam_client_file(const char *p)
 {
     static const char *const dir = [] {
         const char *e = getenv("STEAM_COMPAT_CLIENT_INSTALL_PATH");
@@ -417,7 +417,7 @@ static bool wine_caller_module(tt_module *c)
     /* Steam's own Windows helpers run through the tool (legacycompat/iscriptevaluator.exe asks kernel32 for
      * wine_get_dos_file_name, as under Proton); only in their own processes: the overlay DLL from the same dir hooks
      * GetProcAddress in games */
-    if (steam_client_file(p) && tt_main_module && steam_client_file(tt_main_module->unix_path)) return true;
+    if (tt_steam_client_file(p) && tt_main_module && tt_steam_client_file(tt_main_module->unix_path)) return true;
     const char *env = getenv("TITANIA_WINE_DLLS");
     if (env && *env) {
         for (const char *d = env; *d;) {

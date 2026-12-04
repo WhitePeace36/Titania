@@ -2267,9 +2267,11 @@ void tt_vcredist_prefix_hook(const char *prefix, bool fresh)
         State s = load_state(e, p);
         time_t now = time(nullptr);
         if (!retry_due(s, now) || job_running(p)) continue;
+        bool first = s.state == "pending" && !s.time;   /* a new prefix's install that a Steam helper left (tt_redist_start) */
         s.time = now;   /* other processes starting now do not retry as well */
         save_state(e, p, s);
-        deferred[&e - ENTRIES] = std::string("retrying the install of ") + e.poss + " into this prefix in the background";
+        deferred[&e - ENTRIES] = first ? std::string("installing ") + e.poss + " into this new prefix in the background (TITANIA_VCREDIST=0 turns this off)"
+                                       : std::string("retrying the install of ") + e.poss + " into this prefix in the background";
         deferred_set = true;
     }
 }
@@ -2309,6 +2311,7 @@ bool tt_redist_describe(const char *id, std::string &label, std::string &archs, 
  * can wait shows it in the window with Retry (headless: tries again now after a minute; see install_set). Ctrl-C ends the
  * foreground install with the program. */
 extern bool tt_loader_lock_held(void);   /* src/loader.cpp */
+extern bool tt_steam_client_file(const char *unix_path);   /* src/loader_api.cpp */
 namespace {
 /* does the entry install anything for this process's architecture (DirectX: one 32-bit package for both) */
 bool for_this_arch(const Entry &e) { return e.all_archs ? e.src[1].url : e.any_bitness ? e.src[0].url : e.src[sizeof(void *) == 8 ? 0 : 1].url; }
@@ -2557,8 +2560,18 @@ int tt_redist_start(const char *const *names, int n, int at_start)
         }
     }
     if (at_start && __atomic_exchange_n(&deferred_set, false, __ATOMIC_ACQ_REL)) {   /* the main thread, before the program's */
-        for (int i = 0; i < N_ENTRIES; i++)
-            if (!deferred[i].empty()) { spawn_job(ENTRIES[i], tt_prefix, deferred[i].c_str()); deferred[i].clear(); }
+        /* Steam's own helpers (legacycompat/iscriptevaluator.exe, the first `run` in a new prefix) end at once and run in
+         * Steam's bare environment: a poor parent for a long job. The next program starts it: time 0 makes it due. */
+        bool helper = tt_main_module && tt_steam_client_file(tt_main_module->unix_path);
+        for (int i = 0; i < N_ENTRIES; i++) {
+            if (deferred[i].empty()) continue;
+            if (helper) {
+                State s = load_state(ENTRIES[i], tt_prefix);
+                if (s.state == "pending" || s.state == "failed") { s.time = 0; save_state(ENTRIES[i], tt_prefix, s); }   /* not one done meanwhile */
+                TT_TRACE("redist %s: not started from Steam's helper %s\n", ENTRIES[i].id, tt_main_module->unix_path);
+            } else spawn_job(ENTRIES[i], tt_prefix, deferred[i].c_str());
+            deferred[i].clear();
+        }
     }
     bool ok = false;
     if (!want.empty() || !failed.empty()) {

@@ -75,7 +75,8 @@ elsewhere); nothing below the table knows an entry by name. What the generic par
 - *When*: `titania --install-redist ID[,ID...]|all [prefix]` in the foreground (`--list-redist` shows ids
   and state); entries with `new_prefix` once per new prefix (no registry hive yet) from `prefix_init`, as
   a detached job (`titania --vcredist-job PREFIX [ID]`, double fork, its own session; the program does
-  not wait); entries with `triggers` when the loader misses one of their DLLs (`tt_redist_dll_missing`).
+  not wait; not from Steam's own helpers such as `legacycompat/iscriptevaluator.exe`, which end at once: the
+  next program starts it); entries with `triggers` when the loader misses one of their DLLs (`tt_redist_dll_missing`).
   `TITANIA_VCREDIST=0` turns everything automatic off.
 
 ## VC++ runtimes

@@ -129,6 +129,16 @@ i=0; while [ $i -lt 150 ] && ! state "$P" installed 2>/dev/null; do sleep 0.2; i
 ck "background install done" 'state "$P" installed && reg "$P" X64 && reg "$P" X86 && grep -q "background install" "$P/vcredist.log"'
 out=$(TITANIA_PREFIX=$P "$R" "$B/tests/hello.exe" a 2>&1)
 ck "no second notice" '! printf "%s" "$out" | grep -q "Visual C++"'
+# a new prefix whose first program is one of Steam's helpers (legacycompat/iscriptevaluator.exe): no job from it, the
+# next program starts it
+SR=$T/steamroot; mkdir -p "$SR/legacycompat"; cp "$B/tests/hello.exe" "$SR/legacycompat/helper.exe"
+P=$T/steamhelper
+out=$(STEAM_COMPAT_CLIENT_INSTALL_PATH=$SR TITANIA_PREFIX=$P "$R" "$SR/legacycompat/helper.exe" a 2>&1)
+ck "Steam helper on a new prefix: no job" '! printf "%s" "$out" | grep -q "Visual C++" && state "$P" pending && grep -qx "time=0" "$P/vcredist.state"'
+out=$(STEAM_COMPAT_CLIENT_INSTALL_PATH=$SR TITANIA_PREFIX=$P "$R" "$B/tests/hello.exe" a 2>&1)
+ck "the next program starts it" 'printf "%s" "$out" | grep -q "installing Microsoft.s Visual C++ runtime into this new prefix in the background"'
+i=0; while [ $i -lt 150 ] && ! state "$P" installed 2>/dev/null; do sleep 0.2; i=$((i+1)); done
+ck "Steam helper prefix: installed by the next program" 'state "$P" installed'
 # opt-out, and prefixes from before (a registry hive, no state) are left alone
 P=$T/optout; out=$(TITANIA_VCREDIST=0 TITANIA_PREFIX=$P "$R" "$B/tests/hello.exe" 2>&1)
 ck "TITANIA_VCREDIST=0" '! printf "%s" "$out" | grep -q "Visual C++" && [ ! -e "$P/vcredist.state" ]'
