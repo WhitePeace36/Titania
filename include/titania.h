@@ -744,6 +744,7 @@ void tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg);   
  * thread whose PC is inside libc unless it sleeps in a system call (process.cpp, suspend_handler). */
 int tt_mutex_lock_blocked(pthread_mutex_t *m);                     /* process.cpp: the contended path */
 int tt_cond_wait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abs);   /* abs: CLOCK_REALTIME, NULL: no timeout */
+int tt_cond_clockwait(pthread_cond_t *c, pthread_mutex_t *m, clockid_t clock, const struct timespec *abs);   /* abs on clock (REALTIME or MONOTONIC; a condattr clock is ignored: CLOCK_MONOTONIC deadlines go here) */
 void tt_cond_wake(pthread_cond_t *c, bool all);
 bool tt_mutex_region_named(const pthread_mutex_t *m);              /* a recursive mutex given to tt_mutex_region */
 void tt_mutex_region(pthread_mutex_t *m);                          /* make a recursive mutex a region (before threads use it) */
@@ -793,6 +794,7 @@ static inline int tt_mutex_unlock_plain(pthread_mutex_t *m) { return pthread_mut
 #define pthread_mutex_unlock(m) tt_mutex_unlock_ns(m)
 #define pthread_cond_wait(c, m) tt_cond_wait(c, m, NULL)
 #define pthread_cond_timedwait(c, m, t) tt_cond_wait(c, m, t)
+#define pthread_cond_clockwait(c, m, k, t) tt_cond_clockwait(c, m, k, t)
 static inline int tt_cond_signal_ns(pthread_cond_t *c) { tt_cond_wake(c, false); return 0; }
 static inline int tt_cond_broadcast_ns(pthread_cond_t *c) { tt_cond_wake(c, true); return 0; }
 #define pthread_cond_signal(c) tt_cond_signal_ns(c)

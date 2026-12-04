@@ -672,6 +672,13 @@ static void test_thread_ordering(void)
     CHECK(AvRtWaitOnThreadOrderingGroup(ctx));
     Sleep(100);
     CHECK(WaitForSingleObject(t3, 5000) == WAIT_OBJECT_0);
+    {   /* the waiter slept: bug (topic 234), its CLOCK_MONOTONIC deadline went to a CLOCK_REALTIME wait, which
+         * returned at once, so it spun a core for the whole wait */
+        FILETIME c, e, k, u;
+        CHECK(GetThreadTimes(t3, &c, &e, &k, &u));
+        ULONGLONG cpu = ((ULONGLONG)k.dwHighDateTime << 32 | k.dwLowDateTime) + ((ULONGLONG)u.dwHighDateTime << 32 | u.dwLowDateTime);
+        if (cpu > 500000) { printf("FAIL: the ordering-group waiter used %llu ms of CPU time in ~100 ms (spinning)\n", cpu / 10000); fails++; }
+    }
     CloseHandle(t3);
     CHECK(order_waiter_err == ERROR_ACCESS_DENIED);
     SetLastError(0xdead);

@@ -886,7 +886,7 @@ static WINAPI BOOL tt_AvRtWaitOnThreadOrderingGroup(HANDLE ctx)
         if (when == INT64_MAX) pthread_cond_wait(&to_cond, &to_lock);
         else {
             timespec ts = { (time_t)(when / 1000000000), (long)(when % 1000000000) };
-            pthread_cond_timedwait(&to_cond, &to_lock, &ts);
+            pthread_cond_clockwait(&to_cond, &to_lock, CLOCK_MONOTONIC, &ts);   /* (bug: a timedwait, on CLOCK_REALTIME: spun) */
         }
     }
     if (!--c->waiters && c->closed) delete c;

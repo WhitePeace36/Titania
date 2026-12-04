@@ -1267,13 +1267,17 @@ int tt_mutex_lock_blocked(pthread_mutex_t *m)
  * region wrapper, so a waiter is outside every region and is stopped like any thread that sleeps in the
  * kernel: an idle worker shows its real context and takes SetThreadContext. (glibc's own condition variables
  * cannot be waited on that way: a waiter parked inside one holds a group reference its signallers wait for.) */
-int tt_cond_wait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abs)
+int tt_cond_wait(pthread_cond_t *c, pthread_mutex_t *m, const struct timespec *abs) { return tt_cond_clockwait(c, m, CLOCK_REALTIME, abs); }
+/* (pthread_cond_clockwait: CLOCK_MONOTONIC deadlines, which a wall-clock set does not move; audit2 9.12) */
+int tt_cond_clockwait(pthread_cond_t *c, pthread_mutex_t *m, clockid_t clock, const struct timespec *abs)
 {
     uint32_t *w = (uint32_t *)c;
     uint32_t seq = __atomic_load_n(&w[0], __ATOMIC_ACQUIRE);
     __atomic_add_fetch(&w[1], 1, __ATOMIC_ACQ_REL);
     pthread_mutex_unlock(m);
-    long r = syscall(SYS_futex, &w[0], FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME, seq, abs, NULL, 0xFFFFFFFFu);
+    /* the futex knows MONOTONIC and REALTIME only: any other clock is taken as REALTIME (callers pass these two) */
+    int op = FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG | (clock == CLOCK_MONOTONIC ? 0 : FUTEX_CLOCK_REALTIME);
+    long r = syscall(SYS_futex, &w[0], op, seq, abs, NULL, 0xFFFFFFFFu);
     int e = r < 0 ? errno : 0;
     __atomic_sub_fetch(&w[1], 1, __ATOMIC_ACQ_REL);
     pthread_mutex_lock(m);

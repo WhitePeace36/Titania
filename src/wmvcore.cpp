@@ -1764,7 +1764,7 @@ struct AsyncState {
                     clock_gettime(CLOCK_MONOTONIC, &ts);
                     double end = (double)ts.tv_sec + ts.tv_nsec / 1e9 + std::min(wait, 1.0);
                     ts.tv_sec = (time_t)end; ts.tv_nsec = (long)((end - (double)ts.tv_sec) * 1e9);
-                    pthread_cond_timedwait(&cond, &lock, &ts);
+                    pthread_cond_clockwait(&cond, &lock, CLOCK_MONOTONIC, &ts);   /* (bug: a timedwait, on CLOCK_REALTIME: spun) */
                 }
                 continue;
             }
