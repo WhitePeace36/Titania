@@ -1068,6 +1068,10 @@ int tt_ncpus(void);   /* CPUs the process may run on (affinity mask; PROTON_CPU_
    dpc = softirq, irq = irq. Unknown CPUs stay 0. One definition for GetSystemTimes and
    SystemProcessorPerformanceInformation. */
 struct tt_cpu_time { uint64_t idle, kernel, user, dpc, irq; };
+/* physical memory (bytes) and commit (kB) as every memory API reports them, from one read of /proc/meminfo (ntdll_sysinfo.cpp) */
+struct tt_mem { unsigned long long total, avail, charge_kb, limit_kb, cache_kb, paged_kb, nonpaged_kb; };
+void tt_mem_snapshot(struct tt_mem *m);
+unsigned long long tt_phys_total(void);
 void tt_cpu_times(struct tt_cpu_time *out, int n);
 extern struct tt_spawn_shared *tt_spawn_info;   /* non-NULL in a process started by CreateProcess */
 void tt_spawn_child_init(void);         /* main(): pick up the shared page */

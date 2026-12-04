@@ -747,8 +747,7 @@ static WINAPI NTSTATUS_ tt_NtQuerySystemInformation(int cls, void *buf, ULONG le
         if (!need(sizeof(SBI))) return ST_INFO_LENGTH_MISMATCH;
         SBI *o = (SBI *)b;
         memset(o, 0, sizeof *o);
-        struct sysinfo si; sysinfo(&si);
-        ULONG pages = (ULONG)((uint64_t)si.totalram * si.mem_unit / 4096);
+        ULONG pages = (ULONG)(tt_phys_total() / 4096);
         o->TimerResolution = 156250; o->PageSize = 4096; o->NumberOfPhysicalPages = pages;
         o->LowestPhysicalPageNumber = 1; o->HighestPhysicalPageNumber = pages; o->AllocationGranularity = 0x10000;
         o->MinimumUserModeAddress = 0x10000;

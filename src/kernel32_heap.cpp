@@ -1284,13 +1284,15 @@ static ULONGLONG mapped_bytes(uintptr_t lo, uintptr_t hi)
 static WINAPI BOOL tt_GlobalMemoryStatusEx(MEMORYSTATUSEX *m)
 {
     if (!m || m->dwLength != sizeof *m) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    struct sysinfo si; sysinfo(&si);
-    ULONGLONG tot = (ULONGLONG)si.totalram * si.mem_unit, avail = (ULONGLONG)(si.freeram + si.bufferram) * si.mem_unit;
-    FILE *f = fopen("/proc/meminfo", "r");
-    if (f) { char l[128]; unsigned long kb; while (fgets(l, sizeof l, f)) if (sscanf(l, "MemAvailable: %lu kB", &kb) == 1) { avail = (ULONGLONG)kb * 1024; break; } fclose(f); }
+    /* the values GetPerformanceInfo, SystemPerformanceInformation and WMI report: the page file pair is the commit limit
+     * and what is left of it (bug: RAM + swap and MemAvailable + free swap, while GetPerformanceInfo's CommitLimit and
+     * CommitTotal came from tt_commit_kb: ullAvailPageFile disagreed with CommitLimit - CommitTotal by gigabytes) */
+    tt_mem mem; tt_mem_snapshot(&mem);
+    ULONGLONG tot = mem.total, avail = mem.avail;
+    unsigned long long charge = mem.charge_kb, limit = mem.limit_kb;
     m->dwMemoryLoad = tot ? (DWORD)(100 - avail * 100 / tot) : 0;
     m->ullTotalPhys = tot; m->ullAvailPhys = avail;
-    m->ullTotalPageFile = tot + (ULONGLONG)si.totalswap * si.mem_unit; m->ullAvailPageFile = avail + (ULONGLONG)si.freeswap * si.mem_unit;
+    m->ullTotalPageFile = (ULONGLONG)limit * 1024; m->ullAvailPageFile = (ULONGLONG)(limit - charge) * 1024;
     uintptr_t lo = 0x10000, hi = tt_max_app_address() + 1;
     m->ullTotalVirtual = hi - lo;
     ULONGLONG used = mapped_bytes(lo, hi);

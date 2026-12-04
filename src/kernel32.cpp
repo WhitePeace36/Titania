@@ -842,7 +842,14 @@ static WINAPI SIZE_T tt_RtlCompareMemory(const void *a, const void *b, SIZE_T n)
 static WINAPI void tt_RtlInitUnicodeString(UNICODE_STRING *u, LPCWSTR s) { u->Buffer = (WCHAR *)s; u->Length = (USHORT)(tt_wcslen(s) * 2); u->MaximumLength = s ? u->Length + 2 : 0; }
 static WINAPI BOOL tt_QueryThreadCycleTime(HANDLE h, ULONG64 *c) { (void)h; *c = __builtin_ia32_rdtsc(); return TRUE; }
 static WINAPI BOOL tt_QueryProcessCycleTime(HANDLE h, ULONG64 *c) { (void)h; *c = __builtin_ia32_rdtsc(); return TRUE; }
-static WINAPI BOOL tt_GetPhysicallyInstalledSystemMemory(ULONGLONG *kb) { struct sysinfo si; sysinfo(&si); *kb = (ULONGLONG)si.totalram * si.mem_unit / 1024; return TRUE; }
+/* the installed memory in kB: at least what the system reports usable (tt_phys_total; Windows' installed figure is
+ * the SMBIOS one, never below it); NULL fails with ERROR_INVALID_PARAMETER (bug: wrote through NULL) */
+static WINAPI BOOL tt_GetPhysicallyInstalledSystemMemory(ULONGLONG *kb)
+{
+    if (!kb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *kb = tt_phys_total() / 1024;
+    return TRUE;
+}
 /* not booted from a VHD; Wine's version reports failure instead */
 static WINAPI BOOL tt_IsNativeVhdBoot(BOOL *native)
 {

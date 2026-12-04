@@ -22,6 +22,8 @@
 #include "titania.h"
 #include "fingerprint.h"
 #include <cpuid.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <sched.h>
 #include <stdio.h>
 #include <sys/sysinfo.h>
@@ -46,18 +48,19 @@ template <class F> F api(const char *dll, const char *name) { return (F)tt_built
 #define API(var, dll, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t var = (name##_t)tt_cached_builtin(&var##_slot_, dll, #name)
 struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
 
-/* /proc/meminfo field in kB (-1 if absent). The test hook (TITANIA_TEST_HOOKS=1): TITANIA_TEST_MEMINFO
- * names a file read instead. */
-long long meminfo_kb(const char *field)
+/* the meminfo tt_mem_snapshot reads: /proc/meminfo; the test hook (TITANIA_TEST_HOOKS=1): TITANIA_TEST_MEMINFO names a
+ * file read instead. Resolved once (two getenv per call cost more than the parse). */
+const char *meminfo_path()
 {
-    const char *path = "/proc/meminfo", *h = getenv("TITANIA_TEST_HOOKS"), *m = getenv("TITANIA_TEST_MEMINFO");
-    if (h && *h == '1' && m && *m) path = m;
-    FILE *f = fopen(path, "r");
-    if (!f) return -1;
-    char line[256]; long long v = -1; size_t n = strlen(field);
-    while (fgets(line, sizeof line, f)) if (!strncmp(line, field, n) && line[n] == ':') { v = atoll(line + n + 1); break; }
-    fclose(f);
-    return v;
+    static const char *path;   /* nullptr: not resolved yet */
+    const char *p = __atomic_load_n(&path, __ATOMIC_ACQUIRE);
+    if (p) return p;
+    const char *h = getenv("TITANIA_TEST_HOOKS"), *m = getenv("TITANIA_TEST_MEMINFO");
+    char *own = h && *h == '1' && m && *m ? strdup(m) : nullptr;
+    const char *want = own ? own : "/proc/meminfo", *expected = nullptr;
+    if (__atomic_compare_exchange_n(&path, &expected, want, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return want;
+    free(own);
+    return expected;
 }
 unsigned long long file_counter(const char *path, const char *key)
 {
@@ -129,11 +132,10 @@ NTSTATUS performance_info(void *buf, ULONG len, ULONG *ret)
         *(LONGLONG *)b = (LONGLONG)idle;
     }
     ULONG *w = (ULONG *)(b + 32);   /* ReadOperationCount, ... */
-    long long avail = meminfo_kb("MemAvailable");
-    unsigned long long charge, limit; tt_commit_kb(&charge, &limit);
-    w[3] = (ULONG)(avail > 0 ? avail / 4 : 0);                                     /* AvailablePages */
-    w[4] = (ULONG)(charge / 4);                                                    /* TotalCommittedPages */
-    w[5] = (ULONG)(limit / 4);                                                     /* TotalCommitLimit (tt_commit_kb) */
+    tt_mem mem; tt_mem_snapshot(&mem);   /* one sample, the values GlobalMemoryStatusEx reports */
+    w[3] = (ULONG)(mem.avail / 4096);                                              /* AvailablePages */
+    w[4] = (ULONG)(mem.charge_kb / 4);                                             /* TotalCommittedPages */
+    w[5] = (ULONG)(mem.limit_kb / 4);                                              /* TotalCommitLimit */
     static ULONG peak;
     ULONG p = __atomic_load_n(&peak, __ATOMIC_RELAXED);
     while (w[4] > p && !__atomic_compare_exchange_n(&peak, &p, w[4], false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
@@ -141,7 +143,7 @@ NTSTATUS performance_info(void *buf, ULONG len, ULONG *ret)
     w[7] = (ULONG)file_counter("/proc/vmstat", "pgfault");                          /* PageFaults */
     w[12] = (ULONG)file_counter("/proc/vmstat", "pgmajfault");                      /* PagesRead */
     w[13] = w[12];                                                                  /* PageReadIos */
-    w[21] = (ULONG)(meminfo_kb("SUnreclaim") > 0 ? meminfo_kb("SUnreclaim") / 4 : 0);   /* NonPagedPoolUsage (pages) */
+    w[21] = (ULONG)(mem.nonpaged_kb / 4);                                          /* NonPagedPoolUsage (pages) */
     w[66] = (ULONG)file_counter("/proc/stat", "ctxt");                             /* ContextSwitches (offset 296) */
     return ST_SUCCESS;
 }
@@ -307,20 +309,75 @@ NTSTATUS supported_architectures(HANDLE process, void *buf, ULONG len, ULONG *re
 
 } // namespace
 
-/* a /proc/meminfo field in kB, -1 if absent (with meminfo_kb's test hook) for K32GetPerformanceInfo */
-long long tt_meminfo_kb(const char *field) { return meminfo_kb(field); }
+/* physical memory and commit, one definition for every API that reports them (SystemBasicInformation,
+ * SystemPerformanceInformation, KUSER_SHARED_DATA, GlobalMemoryStatusEx, GetPerformanceInfo, PDH, WMI, NUMA, memory
+ * resource notifications): MemTotal, MemAvailable as what is free (Windows' available = free + standby), the charge
+ * Committed_AS against a limit of RAM + swap. Bug: GlobalMemoryStatusEx, SystemBasicInformation and WMI read sysinfo
+ * (WMI's free memory: MemFree without the cache) next to GetPerformanceInfo's meminfo. Games poll GlobalMemoryStatusEx
+ * every frame: one open + read into a stack buffer (the kernel builds the whole file on every read from the start),
+ * no stdio. */
+void tt_mem_snapshot(tt_mem *m)
+{
+    static const struct { const char *name; size_t len; } names[] = {
+        { "MemTotal", 8 }, { "MemAvailable", 12 }, { "Committed_AS", 12 }, { "SwapTotal", 9 }, { "SwapFree", 8 },
+        { "Cached", 6 }, { "Buffers", 7 }, { "SReclaimable", 12 }, { "SUnreclaim", 10 } };
+    enum { TOTAL, AVAIL, COMMIT, SWAP, SWAPFREE, CACHED, BUFFERS, SRECL, SUNRECL };
+    constexpr size_t N = sizeof names / sizeof *names;
+    long long v[N]; for (long long &x : v) x = -1;
+    int fd = open(meminfo_path(), O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        char buf[4096]; size_t have = 0, left = N; bool eof = false;
+        while (left && !eof) {
+            ssize_t r = read(fd, buf + have, sizeof buf - 2 - have);   /* room for an added '\n' and the NUL */
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) { if (!have) break; buf[have++] = '\n'; eof = true; }   /* a last line without its newline */
+            else have += (size_t)r;
+            buf[have] = 0;
+            char *s = buf, *e;
+            while (left && (e = (char *)memchr(s, '\n', (size_t)(buf + have - s)))) {
+                if (char *c = (char *)memchr(s, ':', (size_t)(e - s)))
+                    for (size_t i = 0; i < N; i++)
+                        if (v[i] < 0 && names[i].len == (size_t)(c - s) && !memcmp(s, names[i].name, names[i].len)) { v[i] = strtoll(c + 1, nullptr, 10); left--; break; }
+                s = e + 1;
+            }
+            have = (size_t)(buf + have - s);   /* keep a partial line for the next read */
+            if (have >= sizeof buf - 2) break; /* one line longer than the buffer: not meminfo */
+            memmove(buf, s, have);
+        }
+        close(fd);
+    }
+    auto kb = [&](int i) { return v[i] > 0 ? (unsigned long long)v[i] : 0ull; };
+    struct sysinfo si;
+    if (v[TOTAL] <= 0 || v[AVAIL] < 0) sysinfo(&si);
+    m->total = v[TOTAL] > 0 ? kb(TOTAL) * 1024 : (unsigned long long)si.totalram * si.mem_unit;
+    m->avail = v[AVAIL] >= 0 ? kb(AVAIL) * 1024 : (unsigned long long)(si.freeram + si.bufferram) * si.mem_unit;
+    if (m->avail > m->total) m->avail = m->total;
+    /* Linux' Committed_AS counts overcommitted private writable mappings Windows would not charge: on a swapless
+     * machine with a browser open it reaches RAM and ullAvailPageFile became 0 next to gigabytes of ullAvailPhys.
+     * What is left of the limit never stands below what is free (MemAvailable + free swap), so the charge never
+     * exceeds the limit either (Windows' limit grows with the page file). */
+    unsigned long long l = m->total / 1024 + kb(SWAP), c = kb(COMMIT), free_kb = m->avail / 1024 + kb(SWAPFREE);
+    if (free_kb > l) free_kb = l;
+    if (c > l - free_kb) c = l - free_kb;
+    m->charge_kb = c; m->limit_kb = l;
+    m->cache_kb = kb(CACHED) + kb(BUFFERS);
+    m->paged_kb = kb(SRECL); m->nonpaged_kb = kb(SUNRECL);
+}
+/* NumberOfPhysicalPages: constant per boot (as on Windows), read once */
+unsigned long long tt_phys_total(void)
+{
+    static unsigned long long total;   /* 0: not read yet */
+    unsigned long long t = __atomic_load_n(&total, __ATOMIC_RELAXED);
+    if (!t) { tt_mem m; tt_mem_snapshot(&m); t = m.total; __atomic_store_n(&total, t, __ATOMIC_RELAXED); }
+    return t;
+}
 
-/* the commit charge and limit in kB, one definition for SystemPerformanceInformation,
- * K32GetPerformanceInfo and PDH: the charge is Committed_AS, the limit RAM + swap. Linux overcommits
- * (Committed_AS beyond RAM + swap under memory pressure); Windows' limit grows with the page file and
- * never stands below the charge, so neither does this one. */
+/* the commit charge and limit in kB for SystemPerformanceInformation, K32GetPerformanceInfo and PDH: tt_mem_snapshot's */
 void tt_commit_kb(unsigned long long *charge, unsigned long long *limit)
 {
-    long long c = meminfo_kb("Committed_AS"), t = meminfo_kb("MemTotal"), sw = meminfo_kb("SwapTotal");
-    unsigned long long cc = c > 0 ? (unsigned long long)c : 0, l = (t > 0 ? (unsigned long long)t : 0) + (sw > 0 ? (unsigned long long)sw : 0);
-    if (l < cc) l = cc;
-    if (charge) *charge = cc;
-    if (limit) *limit = l;
+    tt_mem m; tt_mem_snapshot(&m);
+    if (charge) *charge = m.charge_kb;
+    if (limit) *limit = m.limit_kb;
 }
 
 /* the classes ntdll.cpp's NtQuerySystemInformation does not handle itself */

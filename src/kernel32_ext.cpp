@@ -774,20 +774,18 @@ static DWORD count_processes(void)
 static WINAPI BOOL tt_K32GetPerformanceInfo(PERFORMANCE_INFORMATION_ *pi, DWORD cb)
 {
     if (!pi || cb < sizeof *pi) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
-    extern long long tt_meminfo_kb(const char *field);                                   /* ntdll_sysinfo.cpp */
-    extern void tt_commit_kb(unsigned long long *charge, unsigned long long *limit);   /* ntdll_sysinfo.cpp */
     struct sysinfo si; sysinfo(&si);
     const SIZE_T pg = 4096;
     auto pages = [](long long kb) { return kb > 0 ? (SIZE_T)(kb / 4) : (SIZE_T)0; };
     memset(pi, 0, sizeof *pi);
     pi->cb = sizeof *pi; pi->PageSize = pg;
-    long long total = tt_meminfo_kb("MemTotal"), avail = tt_meminfo_kb("MemAvailable");
-    pi->PhysicalTotal = total > 0 ? pages(total) : (SIZE_T)((unsigned long long)si.totalram * si.mem_unit / pg);
-    pi->PhysicalAvailable = avail >= 0 ? pages(avail) : (SIZE_T)((unsigned long long)(si.freeram + si.bufferram) * si.mem_unit / pg);
-    pi->SystemCache = pages(tt_meminfo_kb("Cached")) + pages(tt_meminfo_kb("Buffers"));
-    pi->KernelPaged = pages(tt_meminfo_kb("SReclaimable")); pi->KernelNonpaged = pages(tt_meminfo_kb("SUnreclaim"));
+    tt_mem mem; tt_mem_snapshot(&mem);   /* one read of meminfo, the values GlobalMemoryStatusEx reports */
+    pi->PhysicalTotal = (SIZE_T)(mem.total / pg);
+    pi->PhysicalAvailable = (SIZE_T)(mem.avail / pg);
+    pi->SystemCache = pages((long long)mem.cache_kb);
+    pi->KernelPaged = pages((long long)mem.paged_kb); pi->KernelNonpaged = pages((long long)mem.nonpaged_kb);
     pi->KernelTotal = pi->KernelPaged + pi->KernelNonpaged;
-    unsigned long long charge, limit; tt_commit_kb(&charge, &limit);
+    unsigned long long charge = mem.charge_kb, limit = mem.limit_kb;
     /* the same charge and limit as SystemPerformanceInformation (bug: RAM + swap from sysinfo next to
      * a charge of its own, the limit could stand below the charge) */
     pi->CommitLimit = (SIZE_T)(limit * 1024 / pg);
@@ -1488,8 +1486,8 @@ static WINAPI BOOL tt_GetNumaNodeProcessorMaskEx(USHORT node, GROUP_AFFINITY_ *g
 static WINAPI BOOL tt_GetNumaAvailableMemoryNodeEx(USHORT node, ULONGLONG *bytes)
 {
     if (!bytes || node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    struct sysinfo si; sysinfo(&si);
-    *bytes = (ULONGLONG)si.freeram * si.mem_unit;
+    tt_mem mem; tt_mem_snapshot(&mem);   /* the one node's: GlobalMemoryStatusEx's ullAvailPhys (bug: sysinfo's MemFree) */
+    *bytes = mem.avail;
     return TRUE;
 }
 static WINAPI BOOL tt_GetNumaAvailableMemoryNode(UCHAR node, ULONGLONG *bytes) { return tt_GetNumaAvailableMemoryNodeEx(node, bytes); }
@@ -1559,11 +1557,8 @@ static WINAPI BOOL tt_QuirkIsEnabled(ULONG quirk) { (void)quirk; return FALSE; }
  * MemAvailable at creation (low < 6.25 %, high > 50 %, Windows' thresholds scale similarly) */
 static int memory_state(void)
 {
-    struct sysinfo si; sysinfo(&si);
-    unsigned long long total = (unsigned long long)si.totalram * si.mem_unit, avail = 0;
-    FILE *f = fopen("/proc/meminfo", "r");
-    if (f) { char line[128]; while (fgets(line, sizeof line, f)) if (sscanf(line, "MemAvailable: %llu kB", &avail) == 1) { avail *= 1024; break; } fclose(f); }
-    if (!avail) avail = (unsigned long long)si.freeram * si.mem_unit;
+    tt_mem mem; tt_mem_snapshot(&mem);   /* GlobalMemoryStatusEx's figures */
+    unsigned long long total = mem.total, avail = mem.avail;
     return avail * 16 < total ? 0 : avail * 2 > total ? 1 : -1;
 }
 static WINAPI HANDLE tt_CreateMemoryResourceNotification(int type)

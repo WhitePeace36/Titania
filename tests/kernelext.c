@@ -2075,9 +2075,9 @@ static void test_global_local_memory(void)
 
 /* "kernelext.exe commit" with TITANIA_TEST_HOOKS=1 and TITANIA_TEST_MEMINFO naming a meminfo of an
  * overcommitted machine (tests/run_tests.sh: Committed_AS 2000000 kB beyond MemTotal 1000000 + SwapTotal
- * 500000 kB): SystemPerformanceInformation, K32GetPerformanceInfo and PDH report one charge and one
- * limit, and the limit never stands below the charge, as on Windows (whose limit grows with the page
- * file). Bug: the limit was RAM + swap below the charge; GetPerformanceInfo and PDH ("Commit Limit" was
+ * 500000 kB, MemAvailable 400000 kB, no SwapFree): SystemPerformanceInformation, K32GetPerformanceInfo and PDH
+ * report one charge and one limit; the charge is clamped so that limit - charge is what is free (400000 kB),
+ * so it never stands above the limit, as on Windows. Bug: the limit was RAM + swap below the charge; GetPerformanceInfo and PDH ("Commit Limit" was
  * Linux' CommitLimit) each had figures of their own. */
 static void test_commit_figures(void)
 {
@@ -2086,7 +2086,7 @@ static void test_commit_figures(void)
     CHECK(nqsi && nqsi(2, buf, 312, &ret) == 0);
     ULONG commit = *(ULONG *)(buf + 32 + 16), limit = *(ULONG *)(buf + 32 + 20);
     printf("commit: %lu of %lu pages\n", commit, limit);
-    CHECK(commit == 2000000 / 4 && limit == commit);
+    CHECK(commit == (1500000 - 400000) / 4 && limit == 1500000 / 4);
     PERFORMANCE_INFORMATION pi = { sizeof pi };
     CHECK(GetPerformanceInfo(&pi, sizeof pi));
     CHECK(pi.CommitTotal == commit && pi.CommitLimit == limit && pi.PageSize == 4096);
@@ -2108,8 +2108,8 @@ static void test_commit_figures(void)
     CHECK(PdhAddEnglishCounterW(q, L"\\Memory\\Committed Bytes", 0, &cc) == ERROR_SUCCESS);
     CHECK(PdhAddEnglishCounterW(q, L"\\Memory\\Commit Limit", 0, &cl) == ERROR_SUCCESS);
     CHECK(PdhCollectQueryData(q) == ERROR_SUCCESS);
-    CHECK(PdhGetFormattedCounterValue(cc, PDH_FMT_LARGE, NULL, &v) == ERROR_SUCCESS && v.largeValue == 2000000LL * 1024);
-    CHECK(PdhGetFormattedCounterValue(cl, PDH_FMT_LARGE, NULL, &v) == ERROR_SUCCESS && v.largeValue == 2000000LL * 1024);
+    CHECK(PdhGetFormattedCounterValue(cc, PDH_FMT_LARGE, NULL, &v) == ERROR_SUCCESS && v.largeValue == 1100000LL * 1024);
+    CHECK(PdhGetFormattedCounterValue(cl, PDH_FMT_LARGE, NULL, &v) == ERROR_SUCCESS && v.largeValue == 1500000LL * 1024);
     PdhCloseQuery(q);
 }
 

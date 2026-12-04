@@ -284,8 +284,7 @@ void tt_kuser_init(void)
     put<uint32_t>(0x2D0, 0x100);                    /* SuiteMask: VER_SUITE_SINGLEUSERTS */
     put<uint16_t>(0x2D6, 1);                        /* CyclesPerYield */
     put<uint32_t>(0x2D8, 1);                        /* ActiveConsoleId */
-    long pages = sysconf(_SC_PHYS_PAGES);
-    put<uint32_t>(0x2E8, (uint32_t)(pages > 0 ? pages : 0));   /* NumberOfPhysicalPages */
+    put<uint32_t>(0x2E8, (uint32_t)(tt_phys_total() / 4096));   /* NumberOfPhysicalPages */
     put<uint64_t>(0x2F8, 0xC3);                     /* TestRetInstruction: ret */
     put<int64_t>(0x300, 10000000);                  /* QpcFrequency */
     /* per boot, the same in every process, as on Windows (was random per process): from the host's boot id */

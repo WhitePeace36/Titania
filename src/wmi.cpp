@@ -186,8 +186,11 @@ static std::string cim_time(long long unix_utc)   /* CIM datetime in UTC ("+000"
 
 static void collect(const std::string &cls, std::vector<object> &out)
 {
-    struct sysinfo si; sysinfo(&si);
-    unsigned long long total = (unsigned long long)si.totalram * si.mem_unit, free_ = (unsigned long long)si.freeram * si.mem_unit;
+    /* the memory GlobalMemoryStatusEx and GetPerformanceInfo report (ntdll_sysinfo.cpp): FreePhysicalMemory is the
+     * available memory (bug: MemFree, without the cache Windows counts as standby), the virtual pair the commit limit
+     * and what is left of it (bug: RAM + swap, free + free swap) */
+    tt_mem mem; tt_mem_snapshot(&mem);
+    unsigned long long total = mem.total, free_ = mem.avail, charge_kb = mem.charge_kb, limit_kb = mem.limit_kb;
     if (ieq(cls, "Win32_Processor")) {
         unsigned a = 0, b = 0, c = 0, d = 0;
         __get_cpuid(1, &a, &b, &c, &d);
@@ -299,8 +302,8 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_i(o, "ServicePackMajorVersion", 0, CIM_UINT16);
         add_u64(o, "TotalVisibleMemorySize", total / 1024);
         add_u64(o, "FreePhysicalMemory", free_ / 1024);
-        add_u64(o, "TotalVirtualMemorySize", (total + (unsigned long long)si.totalswap * si.mem_unit) / 1024);
-        add_u64(o, "FreeVirtualMemory", (free_ + (unsigned long long)si.freeswap * si.mem_unit) / 1024);
+        add_u64(o, "TotalVirtualMemorySize", limit_kb);
+        add_u64(o, "FreeVirtualMemory", limit_kb - charge_kb);
         add_b(o, "Primary", true);
         add_s(o, "Status", "OK");
         out.push_back(o);
