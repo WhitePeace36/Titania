@@ -461,7 +461,7 @@ int cal_attr(const char *loc, UCalendarAttribute a)
 ustr num(long v) { char b[24]; snprintf(b, sizeof b, "%ld", v); return widen(b); }
 ustr hex4(DWORD v) { char b[16]; snprintf(b, sizeof b, "%04x", (unsigned)v); return widen(b); }
 
-/* fields Windows has and CLDR lacks: the 3-letter abbreviation, the dialing code, the GeoID */
+/* fields Windows has and CLDR lacks: the 3-letter abbreviation (the dialing code and GeoID: nls_geo.cpp) */
 const struct { const char *name, *abbr; } abbrevs[] = {
     { "en-US", "ENU" }, { "en-GB", "ENG" }, { "en-AU", "ENA" }, { "en-CA", "ENC" }, { "en-NZ", "ENZ" }, { "en-IE", "ENI" },
     { "en-ZA", "ENS" }, { "en-IN", "ENN" }, { "de-DE", "DEU" }, { "de-AT", "DEA" }, { "de-CH", "DES" }, { "fr-FR", "FRA" },
@@ -472,15 +472,6 @@ const struct { const char *name, *abbr; } abbrevs[] = {
     { "nb-NO", "NOR" }, { "hu-HU", "HUN" }, { "el-GR", "ELL" }, { "uk-UA", "UKR" }, { "ar-SA", "ARA" }, { "he-IL", "HEB" },
     { "th-TH", "THA" }, { "ro-RO", "ROM" }, { "sk-SK", "SKY" }, { "sl-SI", "SLV" }, { "hr-HR", "HRV" }, { "bg-BG", "BGR" },
     { "lt-LT", "LTH" }, { "lv-LV", "LVI" }, { "et-EE", "ETI" }, { "vi-VN", "VIT" }, { "id-ID", "IND" }, { "hi-IN", "HIN" },
-};
-const struct { const char *region; int dial, geo; } regions[] = {
-    { "US", 1, 244 }, { "CA", 2, 39 }, { "GB", 44, 242 }, { "DE", 49, 94 }, { "FR", 33, 84 }, { "ES", 34, 217 }, { "IT", 39, 118 },
-    { "NL", 31, 176 }, { "BE", 32, 21 }, { "AT", 43, 14 }, { "CH", 41, 223 }, { "PT", 351, 193 }, { "BR", 55, 32 }, { "MX", 52, 166 },
-    { "PL", 48, 191 }, { "RU", 7, 203 }, { "SE", 46, 221 }, { "NO", 47, 177 }, { "DK", 45, 61 }, { "FI", 358, 77 }, { "TR", 90, 235 },
-    { "JP", 81, 122 }, { "KR", 82, 134 }, { "CN", 86, 45 }, { "TW", 886, 237 }, { "HK", 852, 104 }, { "SG", 65, 215 }, { "CZ", 420, 75 },
-    { "HU", 36, 109 }, { "GR", 30, 98 }, { "UA", 380, 241 }, { "SA", 966, 205 }, { "IL", 972, 117 }, { "TH", 66, 227 }, { "IN", 91, 113 },
-    { "AU", 61, 12 }, { "NZ", 64, 183 }, { "IE", 353, 68 }, { "ZA", 27, 209 }, { "RO", 40, 200 }, { "SK", 421, 143 }, { "SI", 386, 212 },
-    { "HR", 385, 108 }, { "BG", 359, 35 }, { "AR", 54, 11 }, { "CL", 56, 46 }, { "CO", 57, 51 }, { "VN", 84, 251 }, { "ID", 62, 111 },
 };
 const char *region_of(const tt_nls_locale *L, char *buf, size_t n)
 {
@@ -579,9 +570,10 @@ ustr compute(const tt_nls_locale *L, DWORD t, bool gen, bool *ok)
     case 0x06: case 0x1002: return icu_str(uloc_getDisplayCountry, full, "en");  /* SLOCALIZED/SENGLISH COUNTRYNAME */
     case 0x08: return icu_str(uloc_getDisplayCountry, full, icu);                /* SNATIVECTRYNAME */
     case 0x05: case 0x0A: case 0x5B: {                                           /* ICOUNTRY / IDEFAULTCOUNTRY / IGEOID */
-        region_of(L, region, sizeof region);
-        for (const auto &r : regions) if (!strcmp(r.region, region)) return num(t == 0x5B ? r.geo : r.dial);
-        return t == 0x5B ? u"39070" : u"1";
+        int dial = 1;
+        LONG geo = tt_geo_of_region(region_of(L, region, sizeof region), &dial);
+        if (t == 0x5B) return num(geo ? geo : 39070);
+        return num(!strcmp(region, "CA") ? 2 : geo ? dial : 1);   /* Windows' ICOUNTRY for Canada is 2, not its dialing code */
     }
     case 0x07: return upper_ascii(uloc_getISO3Country(full));                    /* SABBREVCTRYNAME */
     case 0x09: return hex4(L->lcid & 0x3FF ? L->lcid & 0xFFFF : 0x409);          /* IDEFAULTLANGUAGE */

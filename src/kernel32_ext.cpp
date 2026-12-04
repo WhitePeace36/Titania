@@ -2,7 +2,7 @@
  * kernel32 / kernelbase / psapi functions programs commonly import, found by scanning real
  * software with `titania --imports` (Chromium, Electron, Unity, Godot, Python, Paint.NET, VLC, ...):
  * toolhelp snapshots, psapi, own-process memory access, stack limits, processor groups,
- * process-thread attribute lists, power requests, geo ids, links, logical drives, SearchPath,
+ * process-thread attribute lists, power requests, links, logical drives, SearchPath,
  * DLL directories, date/time formatting, locale enumeration, time-zone conversion, console input.
  *
  * Titania runs one Windows process, so process enumeration reports exactly that process.
@@ -184,33 +184,6 @@ static WINAPI BOOL tt_PowerClearRequest(HANDLE h, int type)
     if (ste) ste(0x80000000u);
     return TRUE;
 }
-
-/* geo ids: United States, matching the en-US locale */
-static WINAPI LONG tt_GetUserGeoID(DWORD cls) { (void)cls; return 244; }
-static WINAPI int tt_GetGeoInfoW(LONG id, DWORD type, WCHAR *buf, int len, WORD lang)
-{
-    (void)lang;
-    if (id != 244) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    const char *v = NULL;
-    switch (type) {
-    case 1: v = "39.45"; break;               /* GEO_LATITUDE */
-    case 2: v = "-98.908"; break;             /* GEO_LONGITUDE */
-    case 4: v = "US"; break;                  /* GEO_ISO2 */
-    case 5: v = "USA"; break;                 /* GEO_ISO3 */
-    case 6: v = "1"; break;                   /* GEO_RFC1766 */
-    case 7: v = "0409"; break;                /* GEO_LCID */
-    case 8: case 13: v = "United States"; break;   /* GEO_FRIENDLYNAME / OFFICIALNAME */
-    case 12: v = "840"; break;                /* GEO_ISO_UN_NUMBER */
-    case 14: v = "USD"; break;                /* GEO_CURRENCYCODE */
-    case 15: v = "$"; break;                  /* GEO_CURRENCYSYMBOL */
-    case 9: v = "244"; break;                 /* GEO_NATION */
-    default: return (int)set_error_ret(ERROR_INVALID_FLAGS, 0);
-    }
-    WCHAR w[32]; size_t n = 0;
-    for (; v[n]; n++) w[n] = (WCHAR)v[n];
-    return put_wide(w, n, buf, len);
-}
-static WINAPI int tt_GetUserDefaultGeoName(WCHAR *buf, int len) { WCHAR us[] = { 'U', 'S' }; return put_wide(us, 2, buf, len); }
 
 static WINAPI DWORD tt_GetConsoleProcessList(DWORD *list, DWORD n) { if (n && list) list[0] = (DWORD)getpid(); return 1; }
 
@@ -2232,7 +2205,7 @@ TT_EXPORTS("kernel32", kernel32_ext,
     TT_X(GetMaximumProcessorCount), 
     TT_X(GetCurrentProcessorNumberEx), TT_X(InitializeProcThreadAttributeList), TT_X(UpdateProcThreadAttribute),
     TT_X(DeleteProcThreadAttributeList), TT_X(HeapQueryInformation), TT_X(PowerCreateRequest), TT_X(PowerSetRequest),
-    TT_X(PowerClearRequest), TT_X(GetUserGeoID), TT_X(GetGeoInfoW), TT_X(GetUserDefaultGeoName), TT_X(GetConsoleProcessList),
+    TT_X(PowerClearRequest), TT_X(GetConsoleProcessList),
     TT_X(CreateHardLinkW), TT_X(CreateHardLinkA), TT_X(CreateSymbolicLinkW), TT_X(CreateSymbolicLinkA),
     TT_X(GetLogicalDriveStringsW), TT_X(GetLogicalDriveStringsA), TT_X(SearchPathW), TT_X(SearchPathA), TT_X(NeedCurrentDirectoryForExePathW), TT_X(NeedCurrentDirectoryForExePathA), TT_X(AddDllDirectory),
     TT_X(RemoveDllDirectory), TT_X(SetDefaultDllDirectories), TT_X(SetDllDirectoryW), TT_X(SetDllDirectoryA), TT_X(GetDllDirectoryW), TT_X(GetDllDirectoryA), TT_X(PssWalkMarkerCreate), TT_X(PssWalkMarkerFree),

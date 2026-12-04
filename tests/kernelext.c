@@ -4548,11 +4548,138 @@ static void test_gap_pss(void)
     CHECK(pCreate(NULL, &m) == ERROR_SUCCESS && pGet(m, NULL) == ERROR_INVALID_PARAMETER && pFree(m) == ERROR_SUCCESS);
 }
 
+/* ---- geo ids: runs as "kernelext.exe geo" with TITANIA_LOCALE=de-DE, TITANIA_UI_LANGUAGE=en-US ---- */
+static int geo_count; static GEOID geo_seen_parent_bad;
+static BOOL CALLBACK geo_count_proc(GEOID id) { geo_count++; return TRUE; }
+static BOOL CALLBACK geo_child_proc(GEOID id)
+{
+    char b[16]; geo_count++;
+    if (!GetGeoInfoA(id, GEO_PARENT, b, sizeof b, 0) || strcmp(b, "47610")) geo_seen_parent_bad = id;
+    return TRUE;
+}
+static BOOL CALLBACK geo_stop_proc(GEOID id) { return ++geo_count < 3; }
+static void test_geo(void)
+{
+    typedef int (WINAPI *ex_t)(WCHAR *, GEOTYPE, WCHAR *, int);
+    typedef int (WINAPI *name_t)(WCHAR *, int);
+    typedef BOOL (WINAPI *setname_t)(WCHAR *);
+    HMODULE k = GetModuleHandleA("kernel32.dll");
+    ex_t pEx = (ex_t)GetProcAddress(k, "GetGeoInfoEx");
+    name_t pName = (name_t)GetProcAddress(k, "GetUserDefaultGeoName");
+    setname_t pSetName = (setname_t)GetProcAddress(k, "SetUserGeoName");
+    CHECK(pEx && pName && pSetName);
+    if (!pEx || !pName || !pSetName) return;
+    char a[64]; WCHAR w[64];
+    /* the user's nation follows the host locale (de-DE): Germany, seeded into HKCU\...\Geo */
+    CHECK(GetUserGeoID(GEOCLASS_NATION) == 94);
+    CHECK(GetUserGeoID(GEOCLASS_REGION) == 39070);
+    CHECK(GetUserGeoID(GEOCLASS_ALL) == GEOID_NOT_AVAILABLE && GetUserGeoID(7) == GEOID_NOT_AVAILABLE);
+    CHECK(pName(NULL, 0) == 3 && pName(w, 64) == 3 && !wcscmp(w, L"DE"));
+    DWORD sz = sizeof w;
+    CHECK(!RegGetValueW(HKEY_CURRENT_USER, L"Control Panel\\International\\Geo", L"Nation", RRF_RT_REG_SZ, NULL, w, &sz) && !wcscmp(w, L"94"));
+    int lc = GetLocaleInfoA(LOCALE_USER_DEFAULT, LOCALE_IGEOID, a, sizeof a);
+    CHECK(lc == 3 && !strcmp(a, "94"));
+    /* GetGeoInfo: Wine's test vectors (observed on Windows) */
+    SetLastError(0xdead);
+    CHECK(GetGeoInfoA(344, GEO_ISO2, NULL, 0, 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(GetGeoInfoA(203, GEO_ISO2, NULL, 0, 0) == 3 && GetGeoInfoA(203, GEO_ISO3, NULL, 0, 0) == 4);
+    CHECK(GetGeoInfoA(203, GEO_ISO2, a, 3, 0) == 3 && !strcmp(a, "RU"));
+    a[0] = 'a';
+    CHECK(GetGeoInfoA(203, GEO_ISO2, a, 0, 0) == 3 && a[0] == 'a');
+    a[1] = a[2] = 0; SetLastError(0xdead);
+    CHECK(GetGeoInfoA(203, GEO_ISO2, a, 2, 0) == 0 && !strcmp(a, "RU") && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    w[2] = 0; SetLastError(0xdead);
+    CHECK(GetGeoInfoW(203, GEO_ISO3, w, 3, 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && !wcsncmp(w, L"RUS", 3));
+    CHECK(GetGeoInfoW(203, GEO_ISO3, w, 4, 0) == 4 && !wcscmp(w, L"RUS"));
+    CHECK(GetGeoInfoA(203, GEO_NATION, a, 64, 0) == 4 && !strcmp(a, "203"));
+    a[0] = 0; SetLastError(0xdead);
+    CHECK(GetGeoInfoA(39070, GEO_NATION, a, 64, 0) == 0 && !a[0] && GetLastError() == 0xdead);   /* a region: no error */
+    CHECK(GetGeoInfoA(333, GEO_NATION, a, 64, 0) == 0 && GetGeoInfoA(333, GEO_ID, a, 64, 0) == 4 && !strcmp(a, "333"));
+    CHECK(GetGeoInfoA(47610, GEO_ID, a, 64, 0) == 6 && !strcmp(a, "47610"));
+    CHECK(GetGeoInfoA(203, GEO_PARENT, a, 64, 0) == 6 && !strcmp(a, "47609"));
+    CHECK(GetGeoInfoA(203, GEO_ISO_UN_NUMBER, a, 64, 0) == 4 && !strcmp(a, "643"));
+    CHECK(GetGeoInfoA(14, GEO_ISO_UN_NUMBER, a, 64, 0) == 4 && !strcmp(a, "040"));         /* Austria: 3 digits */
+    CHECK(GetGeoInfoA(203, GEO_RFC1766, a, 64, 0x143b) == 7 && !strcmp(a, "smj-ru"));
+    CHECK(GetGeoInfoA(203, GEO_RFC1766, a, 64, 0) == 6 && !strcmp(a, "de-ru"));             /* the user's language */
+    SetLastError(0xdead);
+    CHECK(!GetGeoInfoA(203, GEO_RFC1766, a, 64, 0x2c3b) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(GetGeoInfoA(203, GEO_LCID, a, 64, 0x143b) == 9 && !strcmp(a, "0000143B"));
+    CHECK(GetGeoInfoA(203, GEO_LCID, a, 64, 0) == 9 && !strcmp(a, "00000407"));
+    SetLastError(0xdead);
+    CHECK(!GetGeoInfoA(203, GEO_LCID, a, 64, 0x2c3b) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(GetGeoInfoA(203, GEO_FRIENDLYNAME, a, 64, 0) == 7 && !strcmp(a, "Russia"));
+    CHECK(GetGeoInfoA(122, GEO_FRIENDLYNAME, a, 64, 0) == 6 && !strcmp(a, "Japan"));
+    CHECK(GetGeoInfoA(127, GEO_FRIENDLYNAME, a, 64, 0) && !strcmp(a, "Johnston Atoll"));   /* no ISO code */
+    SetLastError(0xdead);
+    CHECK(!GetGeoInfoA(203, GEO_TIMEZONES, a, 64, 0) && !GetGeoInfoA(203, GEO_OFFICIALLANGUAGES, a, 64, 0) && GetLastError() == 0xdead);
+    CHECK(GetGeoInfoA(203, GEO_NAME, a, 64, 0) == 3 && !strcmp(a, "RU"));
+    CHECK(GetGeoInfoA(47610, GEO_NAME, a, 64, 0) == 4 && !strcmp(a, "039"));
+    CHECK(GetGeoInfoA(244, GEO_DIALINGCODE, a, 64, 0) == 2 && !strcmp(a, "1"));
+    CHECK(GetGeoInfoA(94, GEO_DIALINGCODE, a, 64, 0) == 3 && !strcmp(a, "49"));
+    CHECK(GetGeoInfoA(94, GEO_CURRENCYCODE, a, 64, 0) == 4 && !strcmp(a, "EUR"));
+    CHECK(GetGeoInfoW(94, GEO_CURRENCYSYMBOL, w, 64, 0) == 2 && w[0] == 0x20AC);
+    CHECK(GetGeoInfoW(244, GEO_CURRENCYSYMBOL, w, 64, 0) == 2 && w[0] == '$');
+    CHECK(GetGeoInfoA(244, GEO_LATITUDE, a, 64, 0) && !strcmp(a, "39.45"));
+    SetLastError(0xdead);
+    CHECK(GetGeoInfoA(203, GEO_ID + 1, NULL, 0, 0) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
+    CHECK(GetGeoInfoA(203, 0, NULL, 0, 0) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
+    /* GetGeoInfoEx: by ISO 3166 name or a region's M.49 code, not a nation's */
+    CHECK(pEx(L"AR", GEO_ISO3, w, 64) == 4 && !wcscmp(w, L"ARG"));
+    CHECK(pEx(L"ar", GEO_ID, w, 64) == 3 && !wcscmp(w, L"11"));
+    CHECK(pEx(L"039", GEO_ID, w, 64) == 6 && !wcscmp(w, L"47610"));
+    SetLastError(0xdead);
+    CHECK(!pEx(L"032", GEO_ISO3, w, 64) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdead);
+    CHECK(!pEx(NULL, GEO_ISO3, w, 64) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdead);
+    CHECK(!pEx(L"AR", GEO_LCID, w, 64) && GetLastError() == ERROR_INVALID_FLAGS);
+    /* EnumSystemGeoID */
+    SetLastError(0xdead);
+    CHECK(!EnumSystemGeoID(GEOCLASS_NATION, 0, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdead);
+    CHECK(!EnumSystemGeoID(GEOCLASS_NATION + 1, 0, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdead);
+    CHECK(!EnumSystemGeoID(GEOCLASS_NATION + 1, 0, geo_count_proc) && GetLastError() == ERROR_INVALID_FLAGS);
+    int nations, regions, all;
+    geo_count = 0; CHECK(EnumSystemGeoID(GEOCLASS_NATION, 0, geo_count_proc)); nations = geo_count;
+    geo_count = 0; CHECK(EnumSystemGeoID(GEOCLASS_REGION, 0, geo_count_proc)); regions = geo_count;
+    geo_count = 0; CHECK(EnumSystemGeoID(GEOCLASS_ALL, 0, geo_count_proc)); all = geo_count;
+    CHECK(nations > 240 && regions > 20 && all == nations + regions);
+    geo_count = 0; geo_seen_parent_bad = 0;
+    CHECK(EnumSystemGeoID(GEOCLASS_NATION, 47610, geo_child_proc) && geo_count > 10 && !geo_seen_parent_bad);   /* direct children only */
+    geo_count = 0; CHECK(EnumSystemGeoID(GEOCLASS_ALL, 0, geo_stop_proc) && geo_count == 3);    /* FALSE stops */
+    /* SetUserGeoID / SetUserGeoName: stored per prefix; put back at the end */
+    SetLastError(0xdead);
+    CHECK(!SetUserGeoID(344) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(SetUserGeoID(21) && GetUserGeoID(GEOCLASS_NATION) == 21 && pName(w, 64) == 3 && !wcscmp(w, L"BE"));
+    CHECK(SetUserGeoID(47610) && GetUserGeoID(GEOCLASS_REGION) == 47610 && GetUserGeoID(GEOCLASS_NATION) == 21
+          && pName(w, 64) == 4 && !wcscmp(w, L"039"));                                       /* a region: its UN number */
+    SetLastError(0xdead);
+    CHECK(!pSetName(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdead);
+    CHECK(!pSetName(L"QQ") && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(pSetName(L"Xx") && GetUserGeoID(GEOCLASS_REGION) == 39070 && pName(w, 64) == 4 && !wcscmp(w, L"001"));
+    CHECK(pSetName(L"ca") && GetUserGeoID(GEOCLASS_NATION) == 39 && pName(w, 64) == 3 && !wcscmp(w, L"CA"));
+    SetLastError(0xdead);
+    CHECK(pName(w, 2) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    SetLastError(0xdead);
+    CHECK(pName(NULL, 1) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(SetUserGeoID(94) && pName(w, 64) == 3 && !wcscmp(w, L"DE"));
+    /* without the stored values: the nation of the user locale, "DE" */
+    CHECK(!RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Control Panel\\International\\Geo", L"Name"));
+    CHECK(!RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Control Panel\\International\\Geo", L"Nation"));
+    CHECK(GetUserGeoID(GEOCLASS_NATION) == 94 && pName(w, 64) == 3 && !wcscmp(w, L"DE"));
+    CHECK(SetUserGeoID(94));
+    /* friendly names in the display language */
+    CHECK(GetGeoInfoW(94, GEO_FRIENDLYNAME, w, 64, 0) == 8 && !wcscmp(w, L"Germany"));
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "gaps")) { test_gap_a_forms(); test_gap_files(); test_gap_cpu(); test_gap_pss(); if (!fails) printf("KERNELEXT GAPS OK\n"); return fails; }
     if (argc > 2 && !strcmp(argv[1], "ctrl")) return ctrl_child(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "uef-crash")) return uef_crash_child();
+    if (argc > 1 && !strcmp(argv[1], "geo")) { test_geo(); if (!fails) printf("KERNELEXT GEO OK\n"); return fails; }
     if (argc > 1 && !strcmp(argv[1], "tz")) { test_time_zone_berlin(); if (!fails) printf("KERNELEXT TZ OK\n"); return fails; }
     /* tests/run_tests.sh: TITANIA_LOCALE=de-DE kernelext.exe nls-de */
     if (argc > 1 && !strcmp(argv[1], "nls-de")) return nls_german_user();

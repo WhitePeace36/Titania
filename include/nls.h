@@ -42,3 +42,6 @@ int tt_nls_case(const tt_nls_locale *l, bool upper, const WCHAR *s, int len, WCH
 /* the day and month names the C runtime and msvcp use: day 0 = Sunday */
 const WCHAR *tt_nls_day(const tt_nls_locale *l, int day, bool abbrev);
 const WCHAR *tt_nls_month(const tt_nls_locale *l, int month, bool abbrev);   /* month 0 = January */
+
+/* src/nls_geo.cpp: the GeoID and dialing code of an ISO 3166 alpha-2 region, 0 when it is no known nation */
+LONG tt_geo_of_region(const char *iso2, int *dial);
