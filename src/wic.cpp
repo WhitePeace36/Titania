@@ -317,6 +317,24 @@ static bool stream_length(IStream_ *s, uint64_t *len)
     *len = have_end && end ? end : st.cbSize ? st.cbSize : 0;
     return have_end || st.cbSize;
 }
+/* The first bytes of a program's stream (signature sniffing), from its start: never a Read crossing its end, a program's
+ * stream may assert on that (the strict test stream of topic 215; gdiplus loads a 82-byte PNG through here). The
+ * length is stream_length's; known and 0: an empty stream, no Read at its end; unknown: up to max. The position is left
+ * wherever the Read leaves it. */
+HRESULT wic_stream_head(IStream_ *s, BYTE *head, ULONG max, ULONG *got)
+{
+    *got = 0;
+    uint64_t np, size;
+    HRESULT hr = s->Seek(0, 0, &np);
+    if (FAILED(hr)) return hr;
+    if (!stream_length(s, &size)) size = max;
+    ULONG want = size < max ? (ULONG)size : max;
+    if (!want) return S_OK;
+    hr = s->Read(head, want, got);
+    if (FAILED(hr)) { *got = 0; return hr; }
+    if (*got > want) *got = want;   /* a Read that reports more than it was asked for */
+    return S_OK;
+}
 HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out)
 {
     if (!s) return E_INVALIDARG;
@@ -1257,19 +1275,9 @@ public:
         if (!s || !d) return E_INVALIDARG;
         *d = nullptr;
         BYTE head[128]; ULONG got = 0; uint64_t np;
-        HRESULT hr = s->Seek(0, 0, &np);
-        if (FAILED(hr)) return hr;
-        /* the signature bytes the stream has, never a Read crossing its end: a program's stream may assert on that
-         * (the strict test stream of topic 215; gdiplus loads a 82-byte PNG through here) */
-        ULONG want = sizeof head;
-        /* the length (stream_length); known and 0: an empty stream, no Read at its end; unknown: up to sizeof head */
-        uint64_t size;
-        if (!stream_length(s, &size)) size = sizeof head;
-        if (size < want) want = (ULONG)size;
-        if (want) hr = s->Read(head, want, &got);
+        HRESULT hr = wic_stream_head(s, head, sizeof head, &got);
         s->Seek(0, 0, &np);
         if (FAILED(hr)) return hr;
-        if (got > want) got = want;   /* a Read that reports more than it was asked for */
         size_t n;
         const wic_codec *list = wic_codecs(&n);
         for (size_t i = 0; i < n; i++) {

@@ -206,9 +206,8 @@ public:
         if (init) return WINCODEC_ERR_WRONGSTATE;
         uint64_t pos = 0, np;
         s->Seek(0, 1, &pos);
-        s->Seek(0, 0, &np);
         BYTE head[128]; ULONG got = 0;
-        HRESULT hr = s->Read(head, sizeof head, &got);
+        HRESULT hr = wic_stream_head(s, head, sizeof head, &got);   /* bug: a Read of sizeof head crossed a short stream's end */
         s->Seek((int64_t)pos, 0, &np);
         if (FAILED(hr)) return hr;
         *caps = wic_codec_matches(codec, head, got) ? be->caps() : 0;
@@ -1498,9 +1497,8 @@ public:
         if (!s || !r) return E_INVALIDARG;
         uint64_t pos = 0, np;
         s->Seek(0, 1, &pos);
-        s->Seek(0, 0, &np);
         BYTE head[16]; ULONG got = 0;
-        HRESULT hr = s->Read(head, sizeof head, &got);
+        HRESULT hr = wic_stream_head(s, head, sizeof head, &got);   /* bug: a Read of sizeof head crossed a short stream's end */
         s->Seek((int64_t)pos, 0, &np);
         if (FAILED(hr)) return hr;
         *r = wic_codec_matches(c, head, got);

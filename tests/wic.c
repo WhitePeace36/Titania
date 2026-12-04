@@ -11,6 +11,7 @@
 #include <wincodec.h>
 #include <initguid.h>   /* wincodecsdk.h GUIDs are not in libuuid */
 #include <wincodecsdk.h>
+#include "strict_stream.h"
 
 static int fails, jpeg_ok;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -57,8 +58,16 @@ static HRESULT convert(REFGUID sf, const void *src, UINT w, UINT h, UINT sstride
     IWICBitmap_Release(b);
     return hr;
 }
+/* every small file a test decodes, kept for test_truncated (each prefix and each corrupted byte of it decoded) */
+static struct { BYTE *p; size_t n; } kept[96];
+static unsigned nkept;
 static IWICBitmapDecoder *decode_bytes(const void *data, size_t n, HRESULT *phr)
 {
+    if (n && n <= 2048 && nkept < sizeof kept / sizeof kept[0]) {
+        unsigned i;
+        for (i = 0; i < nkept && (kept[i].n != n || memcmp(kept[i].p, data, n)); i++) ;
+        if (i == nkept && (kept[nkept].p = malloc(n))) { memcpy(kept[nkept].p, data, n); kept[nkept++].n = n; }
+    }
     IStream *s = stream_of(data, n);
     IWICBitmapDecoder *d = NULL;
     HRESULT hr = IWICImagingFactory_CreateDecoderFromStream(fac, s, NULL, WICDecodeMetadataCacheOnLoad, &d);
@@ -1659,8 +1668,8 @@ static void bench(int iters)
  * Array.h: "Index: 332324, Count: 332324" decoding its splash image from a resource through WIC). Windows' decoders
  * never Read at or past the end of the stream; Titania's read the whole stream in 64 KiB parts until a Read returned
  * nothing, which is a Read at the end (bug). This stream counts every Read that starts at or beyond the end. */
-typedef struct { IStream iface; LONG ref; const BYTE *data; ULONG size, pos; int bad_reads, reads; ULONG stat_size; } strict_stream;
-static strict_stream *ss_of(IStream *s) { return (strict_stream *)s; }
+typedef struct { IStream iface; LONG ref; const BYTE *data; ULONG size, pos; int bad_reads, reads; ULONG stat_size; } wic_strict_stream;
+static wic_strict_stream *ss_of(IStream *s) { return (wic_strict_stream *)s; }
 static HRESULT STDMETHODCALLTYPE ss_qi(IStream *s, REFIID iid, void **o)
 {
     if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IStream) || IsEqualIID(iid, &IID_ISequentialStream)) { *o = s; IStream_AddRef(s); return S_OK; }
@@ -1670,7 +1679,7 @@ static ULONG STDMETHODCALLTYPE ss_addref(IStream *s) { return InterlockedIncreme
 static ULONG STDMETHODCALLTYPE ss_release(IStream *s) { return InterlockedDecrement(&ss_of(s)->ref); }   /* on the stack */
 static HRESULT STDMETHODCALLTYPE ss_read(IStream *s, void *buf, ULONG n, ULONG *got)
 {
-    strict_stream *t = ss_of(s);
+    wic_strict_stream *t = ss_of(s);
     t->reads++;
     if (t->pos >= t->size) { t->bad_reads++; if (got) *got = 0; return E_FAIL; }   /* the program's assertion */
     ULONG k = n < t->size - t->pos ? n : t->size - t->pos;
@@ -1681,7 +1690,7 @@ static HRESULT STDMETHODCALLTYPE ss_read(IStream *s, void *buf, ULONG n, ULONG *
 static HRESULT STDMETHODCALLTYPE ss_write(IStream *s, const void *b, ULONG n, ULONG *w) { return STG_E_ACCESSDENIED; }
 static HRESULT STDMETHODCALLTYPE ss_seek(IStream *s, LARGE_INTEGER move, DWORD origin, ULARGE_INTEGER *np)
 {
-    strict_stream *t = ss_of(s);
+    wic_strict_stream *t = ss_of(s);
     LONGLONG base = origin == STREAM_SEEK_SET ? 0 : origin == STREAM_SEEK_CUR ? t->pos : origin == STREAM_SEEK_END ? t->size : -1;
     if (base < 0) return STG_E_INVALIDFUNCTION;
     LONGLONG p = base + move.QuadPart;
@@ -1703,6 +1712,116 @@ static HRESULT STDMETHODCALLTYPE ss_stat(IStream *s, STATSTG *st, DWORD f)
 static HRESULT STDMETHODCALLTYPE ss_clone(IStream *s, IStream **o) { *o = NULL; return E_NOTIMPL; }
 static IStreamVtbl ss_vtbl = { ss_qi, ss_addref, ss_release, ss_read, ss_write, ss_seek, ss_setsize, ss_copyto, ss_commit, ss_revert,
                                ss_lock, ss_lock, ss_stat, ss_clone };
+/* Decodes everything a decoder offers (frames, pixels, palette, metadata) from data ending exactly at a no-access page:
+ * a decoder that reads past the end of the program's memory faults here. */
+static void decode_all_guarded(const BYTE *data, size_t n)
+{
+    HRESULT hr; BYTE *base;
+    IWICBitmapDecoder *d = decode_guarded(data, n, &hr, &base);
+    if (d) {
+        UINT fc = 0;
+        IWICBitmapDecoder_GetFrameCount(d, &fc);
+        IWICPalette *pal = NULL;
+        IWICImagingFactory_CreatePalette(fac, &pal);
+        if (pal) { IWICBitmapDecoder_CopyPalette(d, pal); }
+        for (UINT i = 0; i < fc && i < 4; i++) {
+            IWICBitmapFrameDecode *fr = NULL;
+            if (IWICBitmapDecoder_GetFrame(d, i, &fr) != S_OK || !fr) continue;
+            UINT w = 0, h = 0;
+            IWICBitmapFrameDecode_GetSize(fr, &w, &h);
+            if (pal) IWICBitmapFrameDecode_CopyPalette(fr, pal);
+            IWICMetadataQueryReader *q = NULL;
+            if (IWICBitmapFrameDecode_GetMetadataQueryReader(fr, &q) == S_OK && q) {
+                IEnumString *en = NULL;
+                if (IWICMetadataQueryReader_GetEnumerator(q, &en) == S_OK && en) {
+                    LPOLESTR name; ULONG k;
+                    for (int j = 0; j < 64 && IEnumString_Next(en, 1, &name, &k) == S_OK; j++) {
+                        PROPVARIANT v; PropVariantInit(&v);
+                        IWICMetadataQueryReader_GetMetadataByName(q, name, &v);
+                        PropVariantClear(&v); CoTaskMemFree(name);
+                    }
+                    IEnumString_Release(en);
+                }
+                IWICMetadataQueryReader_Release(q);
+            }
+            IWICBitmapSource *c = NULL;
+            if (w && h && w <= 4096 && h <= 4096 && WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, (IWICBitmapSource *)fr, &c) == S_OK && c) {
+                BYTE *px = malloc((size_t)w * h * 4);
+                if (px) IWICBitmapSource_CopyPixels(c, NULL, w * 4, w * h * 4, px);
+                free(px);
+                IWICBitmapSource_Release(c);
+            }
+            IWICBitmapFrameDecode_Release(fr);
+        }
+        if (pal) IWICPalette_Release(pal);
+        IWICBitmapDecoder_Release(d);
+    }
+    VirtualFree(base, 0, MEM_RELEASE);
+}
+/* Every file the tests decoded, cut at every length and with each byte set to 0x00, 0x7f, 0xff in turn (size and
+ * offset fields inside the data), the data ending at a no-access page: no decoder reads past the end or crashes. */
+static void test_truncated(void)
+{
+    unsigned runs = 0;
+    for (unsigned i = 0; i < nkept; i++) {
+        const BYTE *p = kept[i].p; size_t n = kept[i].n;
+        for (size_t len = 0; len < n; len++, runs++) decode_all_guarded(p, len);
+        BYTE *c = malloc(n);
+        static const BYTE vals[] = { 0x00, 0x7f, 0xff };
+        for (size_t at = 0; at < n && n <= 1024; at++)
+            for (unsigned v = 0; v < sizeof vals; v++) {
+                if (p[at] == vals[v]) continue;
+                memcpy(c, p, n); c[at] = vals[v];
+                decode_all_guarded(c, n); runs++;
+            }
+        free(c); free(kept[i].p);
+    }
+    printf("truncated/corrupted decodes: %u of %u files\n", runs, nkept);
+    CHECK(nkept >= 10);
+}
+/* QueryCapability and IWICBitmapDecoderInfo::MatchesPattern on a stream shorter than their signature buffers (128 and
+ * 16 bytes): bug: one Read of the whole buffer crossed the end of the program's stream (Guild Wars 2's asserts); now
+ * the signature bytes the stream has. Also a 1-byte, an empty and a forward-only stream, Stat failing or saying 0. */
+static void test_sniff_short_streams(void)
+{
+    BYTE px[4] = { 1, 2, 3, 255 };
+    IWICBitmap *b = bitmap_of(1, 1, &GUID_WICPixelFormat32bppBGRA, 4, px);
+    size_t n = 0;
+    BYTE *png = encode(&GUID_ContainerFormatPng, (IWICBitmapSource *)b, &GUID_WICPixelFormat32bppBGRA, NULL, 0, &n, NULL, NULL, 0);
+    IWICBitmap_Release(b);
+    CHECK(png && n > 16 && n < 128);
+    if (!png) return;
+    IWICBitmapDecoder *d = NULL;
+    CHECKHR(IWICImagingFactory_CreateDecoder(fac, &GUID_ContainerFormatPng, NULL, &d), S_OK);
+    IWICComponentInfo *ci = NULL; IWICBitmapDecoderInfo *di = NULL;
+    CHECKHR(IWICImagingFactory_CreateComponentInfo(fac, &CLSID_WICPngDecoder, &ci), S_OK);
+    if (ci) { CHECKHR(IWICComponentInfo_QueryInterface(ci, &IID_IWICBitmapDecoderInfo, (void **)&di), S_OK); IWICComponentInfo_Release(ci); }
+    for (int how = 0; how < 6; how++) {
+        /* 0: whole (shorter than 128), 1: 12 bytes (shorter than 16), 2: 1 byte, 3: empty, 4: Stat fails, 5: Stat says 0 */
+        ULONG len = how == 1 ? 12 : how == 2 ? 1 : how == 3 ? 0 : (ULONG)n;
+        strict_stream t; strict_stream_init(&t, png, len);
+        if (how == 4) t.stat_hr = E_NOTIMPL;
+        if (how == 5) { t.stat_override = TRUE; t.stat_size = 0; }
+        LARGE_INTEGER z = { { 0 } }; ULARGE_INTEGER np;
+        IStream_Seek(&t.iface, z, STREAM_SEEK_SET, &np);
+        if (d) {
+            DWORD caps = 0xdeadbeef;
+            CHECKHR(IWICBitmapDecoder_QueryCapability(d, &t.iface, &caps), S_OK);
+            CHECK(how == 2 || how == 3 ? caps == 0 : caps != 0 && caps != 0xdeadbeef);
+            CHECK(t.pos == 0);   /* put back where it was */
+        }
+        if (di) {
+            BOOL m = 2;
+            CHECKHR(IWICBitmapDecoderInfo_MatchesPattern(di, &t.iface, &m), S_OK);
+            CHECK(m == !(how == 2 || how == 3));
+        }
+        if (!strict_stream_ok(&t)) printf("sniff %d: %d bad reads, %d bad seeks\n", how, t.bad_reads, t.bad_seeks);
+        CHECK(strict_stream_ok(&t) && t.ref == 1);
+    }
+    if (di) IWICBitmapDecoderInfo_Release(di);
+    if (d) IWICBitmapDecoder_Release(d);
+    free(png);
+}
 static void test_stream_end_reads(void)
 {
     /* noise compresses badly: the files are several 64 KiB parts long */
@@ -1724,7 +1843,7 @@ static void test_stream_end_reads(void)
          * then one whose Stat claims half its data (a growing or lazily sized stream): decoded whole, as Windows'
          * decoders read what the format needs (the Read at the end that finds the end is unavoidable there) */
         for (int how = 0; how < 4; how++) {
-            strict_stream t = { { &ss_vtbl }, 1, file, (ULONG)n, 0, 0, 0, how == 3 ? (ULONG)n / 2 : 0 };
+            wic_strict_stream t = { { &ss_vtbl }, 1, file, (ULONG)n, 0, 0, 0, how == 3 ? (ULONG)n / 2 : 0 };
             IStream *in = &t.iface;
             IWICStream *ws = NULL;
             if (how == 1 || how == 2) {
@@ -1790,6 +1909,8 @@ int main(int argc, char **argv)
     test_malformed();
     test_huge_png();
     test_stream_end_reads();
+    test_sniff_short_streams();
+    test_truncated();
     test_info();
     IWICImagingFactory_Release(fac);
     if (!fails) printf("WIC OK\n");
