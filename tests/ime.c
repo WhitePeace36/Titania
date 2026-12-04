@@ -142,6 +142,20 @@ int main(void)
     CHECK(ImmSetCandidateWindow(def, &cand) && ImmGetCandidateWindow(def, 1, &gc) && gc.ptCurrentPos.x == 5);
     cand.dwIndex = 4;
     CHECK(!ImmSetCandidateWindow(def, &cand) && !ImmGetCandidateWindow(def, 2, &gc));   /* failures: bad index, never set */
+    /* candidate lists: the compositor's input method shows its own candidates, a context holds none (topic 231:
+     * ImmGetCandidateListA/W were missing); every index, size and context gives 0 and leaves the buffer alone */
+    {
+        BYTE cl[256]; memset(cl, 0xcc, sizeof cl);
+        CHECK(ImmGetCandidateListW(def, 0, NULL, 0) == 0 && ImmGetCandidateListA(def, 0, NULL, 0) == 0);
+        CHECK(ImmGetCandidateListW(def, 0, (CANDIDATELIST *)cl, sizeof cl) == 0 && cl[0] == 0xcc);
+        CHECK(ImmGetCandidateListA(def, 3, (CANDIDATELIST *)cl, sizeof cl) == 0 && cl[0] == 0xcc);
+        CHECK(ImmGetCandidateListW(def, 0xffffffff, (CANDIDATELIST *)cl, 1) == 0 && cl[0] == 0xcc);
+        CHECK(ImmGetCandidateListW(NULL, 0, (CANDIDATELIST *)cl, sizeof cl) == 0 && ImmGetCandidateListA(NULL, 0, NULL, 0) == 0);
+        CHECK(ImmGetCandidateListW((HIMC)0x1234, 0, (CANDIDATELIST *)cl, sizeof cl) == 0 && cl[0] == 0xcc);
+        HIMC own = ImmCreateContext();
+        CHECK(own && ImmGetCandidateListW(own, 0, (CANDIDATELIST *)cl, sizeof cl) == 0 && cl[0] == 0xcc);
+        ImmDestroyContext(own);
+    }
 
     /* the default IME window */
     HWND imew = ImmGetDefaultIMEWnd(w);

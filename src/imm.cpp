@@ -9,7 +9,8 @@
  *    GCS_CURSORPOS, GCS_DELTASTART, GCS_RESULTSTR, GCS_RESULTCLAUSE; sizes in bytes, ANSI in the
  *    code page), ImmSetCompositionStringA/W (SCS_SETSTR), ImmNotifyIME (NI_COMPOSITIONSTR: complete
  *    or cancel), ImmSetCompositionWindow / ImmSetCandidateWindow (and Get), which also tell the
- *    compositor where the text cursor is (set_cursor_rectangle).
+ *    compositor where the text cursor is (set_cursor_rectangle). ImmGetCandidateListA/W: no lists (the
+ *    input method's own popup shows the candidates; text-input-v3 does not send them).
  *  - The input method's preedit and commit strings become WM_IME_STARTCOMPOSITION,
  *    WM_IME_COMPOSITION (GCS_* flags in lParam) and WM_IME_ENDCOMPOSITION on the focus window's
  *    thread; DefWindowProc turns a result into WM_IME_CHAR and that into WM_CHAR (user32.cpp), so
@@ -385,6 +386,13 @@ static WINAPI BOOL tt_ImmGetCandidateWindow(void *himc, DWORD index, CANDIDATEFO
     *cand = c->cand[index];
     return TRUE;
 }
+/* The candidate lists of a context. The compositor's input method draws its own candidate popup and
+ * text-input-v3 does not hand the candidates to clients, so a Titania input context holds none: 0 (no list
+ * at that index, as Windows returns for an index >= the context's list count) for every context, and the
+ * buffer stays untouched. An invalid context is 0 as well (seen missing in a real game, topic 231). */
+static DWORD candidate_list(void *himc, DWORD index, void *buf, DWORD len) { (void)himc; (void)index; (void)buf; (void)len; return 0; }
+static WINAPI DWORD tt_ImmGetCandidateListW(void *himc, DWORD index, void *buf, DWORD len) { return candidate_list(himc, index, buf, len); }
+static WINAPI DWORD tt_ImmGetCandidateListA(void *himc, DWORD index, void *buf, DWORD len) { return candidate_list(himc, index, buf, len); }
 /* the thread's hidden IME window */
 static WINAPI HWND tt_ImmGetDefaultIMEWnd(HWND h)
 {
@@ -431,5 +439,5 @@ TT_EXPORTS("imm32", imm32_core,
     TT_X(ImmAssociateContextEx), TT_X(ImmDisableIME), TT_X(ImmIsIME), TT_X(ImmGetOpenStatus), TT_X(ImmSetOpenStatus),
     TT_X(ImmGetConversionStatus), TT_X(ImmSetConversionStatus), TT_X(ImmGetCompositionStringW), TT_X(ImmGetCompositionStringA),
     TT_X(ImmSetCompositionStringW), TT_X(ImmSetCompositionStringA), TT_X(ImmNotifyIME), TT_X(ImmSetCompositionWindow),
-    TT_X(ImmGetCompositionWindow), TT_X(ImmSetCandidateWindow), TT_X(ImmGetCandidateWindow), TT_X(ImmGetDefaultIMEWnd),
+    TT_X(ImmGetCompositionWindow), TT_X(ImmSetCandidateWindow), TT_X(ImmGetCandidateWindow), TT_X(ImmGetCandidateListW), TT_X(ImmGetCandidateListA), TT_X(ImmGetDefaultIMEWnd),
     TT_X(ImmGetIMEFileNameW), TT_X(ImmGetIMEFileNameA), TT_X(ImmGetProperty), TT_X(TitaniaInjectIme))
