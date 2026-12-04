@@ -466,8 +466,13 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
     }
     if (level == IPPROTO_TCP) switch (opt) {
     case 3: case 17: { if (v <= 0) v = 1; return sso(s, IPPROTO_TCP, ho, &v, sizeof v); }
-    case 5: { int ms = v == -1 ? 0 : v * 1000; return sso(s, IPPROTO_TCP, TCP_USER_TIMEOUT, &ms, sizeof ms); }   /* -1: never time out */
-    case 14: { int ms = v == 0xFFFF || v == -1 ? 0 : v; return sso(s, IPPROTO_TCP, TCP_USER_TIMEOUT, &ms, sizeof ms); }
+    case 5: case 14: {   /* TCP_MAXRT (s) / TCP_MAXRTMS (ms); -1 (and 0xFFFF for MAXRTMS): never time out */
+        /* The value is a DWORD: values past INT_MAX ms clamp instead of wrapping negative
+           (bug: v * 1000 overflowed for v > 2147483 s and Linux failed with EINVAL). */
+        uint64_t ms = v == -1 || (opt == 14 && v == 0xFFFF) ? 0 : (uint64_t)(DWORD)v * (opt == 5 ? 1000 : 1);
+        int hms = ms > INT_MAX ? INT_MAX : (int)ms;
+        return sso(s, IPPROTO_TCP, TCP_USER_TIMEOUT, &hms, sizeof hms);
+    }
     case 8: set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR;
     }
     if (level == IPPROTO_UDP) {

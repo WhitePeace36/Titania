@@ -591,6 +591,38 @@ static void socket_options(void)
     CHECK(setsockopt(s, IPPROTO_TCP, TCP_MAXRT, (char *)&v, sizeof v) == 0);
     len = sizeof v;
     CHECK(getsockopt(s, IPPROTO_TCP, TCP_MAXRT, (char *)&v, &len) == 0 && v == 9);
+    /* TCP_MAXRT is a DWORD of seconds: values past INT_MAX ms clamp (bug: v * 1000 wrapped
+       negative for v > 2147483 and setsockopt failed with WSAEINVAL) */
+    v = 2147484;
+    CHECK(setsockopt(s, IPPROTO_TCP, TCP_MAXRT, (char *)&v, sizeof v) == 0);
+    v = 0; len = sizeof v;
+    CHECK(getsockopt(s, IPPROTO_TCP, TCP_MAXRT, (char *)&v, &len) == 0 && v == 2147483);
+    v = 0x7FFFFFFF;
+    CHECK(setsockopt(s, IPPROTO_TCP, TCP_MAXRT, (char *)&v, sizeof v) == 0);
+    v = (int)0xFFFFFFFE;   /* DWORD 4294967294 s */
+    CHECK(setsockopt(s, IPPROTO_TCP, TCP_MAXRT, (char *)&v, sizeof v) == 0);
+    v = 0; len = sizeof v;
+    CHECK(getsockopt(s, IPPROTO_TCP, TCP_MAXRT, (char *)&v, &len) == 0 && v == 2147483);
+    v = -1;   /* never time out */
+    CHECK(setsockopt(s, IPPROTO_TCP, TCP_MAXRT, (char *)&v, sizeof v) == 0);
+    v = 0; len = sizeof v;
+    CHECK(getsockopt(s, IPPROTO_TCP, TCP_MAXRT, (char *)&v, &len) == 0 && v == -1);
+    v = 0;
+    CHECK(setsockopt(s, IPPROTO_TCP, TCP_MAXRT, (char *)&v, sizeof v) == 0);
+    v = 1; len = sizeof v;
+    CHECK(getsockopt(s, IPPROTO_TCP, TCP_MAXRT, (char *)&v, &len) == 0 && v == -1);
+    v = (int)0x80000000;   /* TCP_MAXRTMS: DWORD ms past INT_MAX clamps too */
+    CHECK(setsockopt(s, IPPROTO_TCP, 14 /* TCP_MAXRTMS */, (char *)&v, sizeof v) == 0);
+    v = 0; len = sizeof v;
+    CHECK(getsockopt(s, IPPROTO_TCP, 14, (char *)&v, &len) == 0 && v == 0x7FFFFFFF);
+    v = 1500;
+    CHECK(setsockopt(s, IPPROTO_TCP, 14, (char *)&v, sizeof v) == 0);
+    v = 0; len = sizeof v;
+    CHECK(getsockopt(s, IPPROTO_TCP, 14, (char *)&v, &len) == 0 && v == 1500);
+    v = 0xFFFF;
+    CHECK(setsockopt(s, IPPROTO_TCP, 14, (char *)&v, sizeof v) == 0);
+    v = 0; len = sizeof v;
+    CHECK(getsockopt(s, IPPROTO_TCP, 14, (char *)&v, &len) == 0 && v == 0xFFFF);
     v = 1;
     CHECK(setsockopt(s, IPPROTO_TCP, TCP_TIMESTAMPS, (char *)&v, sizeof v) == 0);
     v = 0; len = sizeof v;
