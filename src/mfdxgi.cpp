@@ -11,135 +11,47 @@
  */
 #include "mf_d3d.h"
 #include "mf_attr.h"
+#include "video_device_handles.h"
 #include <pthread.h>
 #include <vector>
 
 using namespace tt_mfattr;
 
-static DWORD current_tid(void)
-{
-    typedef DWORD (WINAPI *gcti_t)(void);
-    static gcti_t fn;   /* set once; a racing second lookup writes the same pointer */
-    gcti_t f = __atomic_load_n(&fn, __ATOMIC_ACQUIRE);
-    if (!f) { f = (gcti_t)tt_builtin_lookup("kernel32", "GetCurrentThreadId"); __atomic_store_n(&fn, f, __ATOMIC_RELEASE); }
-    return f();
-}
-
 /* ================================================================== the DXGI device manager */
 
 namespace {
-enum : unsigned { H_OPEN = 1, H_INVALID = 2, H_LOCKED = 4 };
-
 class DeviceManager final : public tt::Com<DeviceManager, IMFDXGIDeviceManager_> {
-    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    pthread_cond_t unlocked_ = PTHREAD_COND_INITIALIZER;
-    tt::IUnknown *device_ = nullptr;   /* the ID3D11Device or ID3D12Device interface */
-    std::vector<unsigned> handles_;    /* handle i+1 */
-    unsigned locks_ = 0;               /* handles locked by locking_tid_ */
-    DWORD locking_tid_ = 0;
-
-    unsigned *handle(HANDLE h) { uintptr_t i = (uintptr_t)h; return i && i <= handles_.size() ? &handles_[i - 1] : nullptr; }
-    void lock_handle(unsigned *f) { if (!(*f & H_LOCKED)) { *f |= H_LOCKED; locks_++; } }
-    void unlock_handle(unsigned *f)
-    {
-        if (!(*f & H_LOCKED)) return;
-        *f &= ~H_LOCKED;
-        if (!--locks_) { locking_tid_ = 0; pthread_cond_broadcast(&unlocked_); }
-    }
+    VideoDeviceHandles h_{false};   /* locked per thread */
 public:
     const UINT token;
     explicit DeviceManager(UINT t) : token(t) {}
-    ~DeviceManager() { if (device_) device_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFDXGIDeviceManager }); }
-    HRESULT WINAPI CloseDeviceHandle(HANDLE h) override
-    {
-        tt::ScopedLock l(lock_);
-        unsigned *f = handle(h);
-        if (!f || !(*f & H_OPEN)) return E_HANDLE_;
-        unlock_handle(f);   /* closing unlocks */
-        *f = 0;
-        while (!handles_.empty() && !handles_.back()) handles_.pop_back();
-        pthread_cond_broadcast(&unlocked_);
-        return S_OK;
-    }
+    HRESULT WINAPI CloseDeviceHandle(HANDLE h) override { return h_.close(h); }
     HRESULT WINAPI GetVideoService(HANDLE h, const GUID &iid, void **out) override
     {
-        tt::ScopedLock l(lock_);
-        if (!device_) return MF_E_DXGI_DEVICE_NOT_INITIALIZED;
-        unsigned *f = handle(h);
-        if (!f) return E_HANDLE_;
-        if (*f & H_INVALID) return MF_E_DXGI_NEW_VIDEO_DEVICE;
-        if (!(*f & H_OPEN)) return E_HANDLE_;
-        return device_->QueryInterface(iid, out);   /* ID3D11Device, ID3D11VideoDevice (DXVK), IDXGIDevice, ... */
-    }
-    HRESULT WINAPI LockDevice(HANDLE h, const GUID &iid, void **out, BOOL block) override
-    {
-        tt::ScopedLock l(lock_);
-        unsigned *f = handle(h);
-        if (!f || !(*f & H_OPEN)) return E_HANDLE_;
-        if (!device_) return MF_E_DXGI_DEVICE_NOT_INITIALIZED;
-        DWORD tid = current_tid();
-        if (locking_tid_ && locking_tid_ != tid) {
-            if (!block) return MF_E_DXGI_VIDEO_DEVICE_LOCKED;
-            while (locking_tid_ && locking_tid_ != tid) pthread_cond_wait(&unlocked_, &lock_);
-            f = handle(h);   /* the handle may have been closed (or the device reset) meanwhile */
-            if (!f || !(*f & H_OPEN)) return E_HANDLE_;
-            if (!device_) return MF_E_DXGI_DEVICE_NOT_INITIALIZED;
-        }
-        if (*f & H_INVALID) return MF_E_DXGI_NEW_VIDEO_DEVICE;
-        HRESULT hr = device_->QueryInterface(iid, out);
+        tt::IUnknown *d;
+        HRESULT hr = h_.device(h, &d);
         if (hr < 0) return hr;
-        locking_tid_ = tid;
-        lock_handle(f);
-        return S_OK;
+        hr = d->QueryInterface(iid, out);   /* ID3D11Device, ID3D11VideoDevice (DXVK), IDXGIDevice, ... */
+        d->Release();
+        return hr;
     }
-    HRESULT WINAPI OpenDeviceHandle(HANDLE *h) override
-    {
-        if (!h) return E_POINTER;
-        *h = nullptr;
-        tt::ScopedLock l(lock_);
-        if (!device_) return MF_E_DXGI_DEVICE_NOT_INITIALIZED;
-        for (size_t i = 0; i < handles_.size(); i++)
-            if (!handles_[i]) { handles_[i] = H_OPEN; *h = (HANDLE)(uintptr_t)(i + 1); return S_OK; }
-        handles_.push_back(H_OPEN);
-        *h = (HANDLE)(uintptr_t)handles_.size();
-        return S_OK;
-    }
+    HRESULT WINAPI LockDevice(HANDLE h, const GUID &iid, void **out, BOOL block) override { return h_.lock(h, block, iid, out); }
+    HRESULT WINAPI OpenDeviceHandle(HANDLE *h) override { return h_.open(h); }
     HRESULT WINAPI ResetDevice(tt::IUnknown *device, UINT t) override
     {
         if (!device || t != token) return E_INVALIDARG;
         tt::IUnknown *d = nullptr;
         if (device->QueryInterface(IID_ID3D11Device, (void **)&d) < 0 && device->QueryInterface(IID_ID3D12Device, (void **)&d) < 0)
             return E_INVALIDARG;
-        tt::IUnknown *old;
-        {
-            tt::ScopedLock l(lock_);
-            for (auto &f : handles_) if (f) { f |= H_INVALID; f &= ~H_LOCKED; }
-            locks_ = 0; locking_tid_ = 0;
-            old = device_;
-            device_ = d;
-            pthread_cond_broadcast(&unlocked_);
-        }
-        if (old) old->Release();
+        h_.reset(d);
         return S_OK;
     }
-    HRESULT WINAPI TestDevice(HANDLE h) override
-    {
-        tt::ScopedLock l(lock_);
-        unsigned *f = handle(h);
-        if (!f) return E_HANDLE_;
-        if (*f & H_INVALID) return MF_E_DXGI_NEW_VIDEO_DEVICE;
-        if (!(*f & H_OPEN)) return E_HANDLE_;
-        return S_OK;
-    }
+    HRESULT WINAPI TestDevice(HANDLE h) override { return h_.test(h); }
     HRESULT WINAPI UnlockDevice(HANDLE h, BOOL) override
     {
-        tt::ScopedLock l(lock_);
-        unsigned *f = handle(h);
-        if (!f) return E_FAIL;
-        if (!(*f & H_LOCKED)) return E_INVALIDARG;
-        unlock_handle(f);   /* any thread may unlock, as on Windows */
-        return S_OK;
+        HRESULT hr = h_.unlock(h);   /* any thread may unlock, as on Windows */
+        return hr == VideoDeviceHandles::E_HANDLE_INVALID ? E_FAIL : hr;
     }
 };
 

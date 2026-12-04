@@ -2,7 +2,7 @@
  * DLLs whose features Titania does not offer, present so the programs importing them load and
  * take their fallback paths: every function reports failure the way its API does when the
  * feature is unavailable (no credential UI, no certificate dialogs, no DHCP options, no ESE
- * databases, no event log queries, no DXVA2 video acceleration).
+ * databases, no event log queries).
  */
 #include "titania.h"
 #include "com.h"
@@ -27,9 +27,6 @@ static WINAPI void tt_DhcpCApiCleanup(void) {}
 struct dhcp_params_array { ULONG count; void *params; };   /* DHCPCAPI_PARAMS_ARRAY, passed by value (x86: 8 bytes on the stack) */
 static WINAPI DWORD tt_DhcpRequestParams(DWORD f, void *r, const WCHAR *a, void *c, dhcp_params_array s, dhcp_params_array rq, BYTE *b, DWORD *n, const WCHAR *t)
 { (void)f; (void)r; (void)a; (void)c; (void)s; (void)rq; (void)b; (void)n; (void)t; return ERROR_NOT_SUPPORTED_; }
-/* dxva2: video acceleration goes through DXVK/VKD3D-Proton's own paths, not DXVA2 */
-static WINAPI HRESULT tt_DXVA2CreateDirect3DDeviceManager9(UINT *token, void **mgr) { if (token) *token = 0; if (mgr) *mgr = nullptr; return E_NOTIMPL_; }
-static WINAPI HRESULT tt_DXVA2CreateVideoService(void *dev, const GUID *iid, void **out) { (void)dev; (void)iid; if (out) *out = nullptr; return E_NOTIMPL_; }
 /* esent: no Extensible Storage Engine databases */
 static WINAPI LONG tt_JetCreateInstanceW(void *inst, const WCHAR *name) { (void)inst; (void)name; return JET_errFeatureNotAvailable; }
 static WINAPI LONG tt_JetSetSystemParameterW(void *inst, ULONG_PTR s, ULONG p, ULONG_PTR l, const WCHAR *v) { (void)inst; (void)s; (void)p; (void)l; (void)v; return JET_errFeatureNotAvailable; }
@@ -65,7 +62,6 @@ static WINAPI HANDLE tt_EvtSubscribe(HANDLE s, HANDLE ev, const WCHAR *path, con
 TT_EXPORTS("kernel32", optional_dlls,
     TT_X(CredUIPromptForWindowsCredentialsW), TT_X(CredUIPromptForCredentialsW), TT_X(CryptUIDlgCertMgr), TT_X(CryptUIDlgViewCertificateW),
     TT_X(CryptUIDlgViewContext), TT_X(DhcpCApiInitialize), TT_X(DhcpCApiCleanup), TT_X(DhcpRequestParams),
-    TT_X(DXVA2CreateDirect3DDeviceManager9), TT_X(DXVA2CreateVideoService),
     TT_X(JetCreateInstanceW), TT_X(JetSetSystemParameterW), TT_X(JetInit), TT_X(JetTerm), TT_X(JetBeginSessionW), TT_X(JetAttachDatabase2W),
     TT_X(JetOpenDatabaseW), TT_X(JetOpenTableW), TT_X(JetCloseTable), TT_X(JetMove), TT_X(JetRetrieveColumn), TT_X(JetGetTableColumnInfoW),
     TT_X(EvtQuery), TT_X(EvtCreateRenderContext), TT_X(EvtNext), TT_X(EvtRender), TT_X(EvtClose), TT_X(EvtSubscribe))

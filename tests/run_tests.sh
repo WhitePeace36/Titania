@@ -359,6 +359,7 @@ else skip "wtsapi" "dbus-run-session or python3-dbus/gi missing"; fi
 run "filedlg without a portal (dialogs fail cleanly)" "FILEDLG NOPORTAL OK" env DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent TITANIA_STRICT=1 ../titania filedlg.exe noportal
 run "marshal (CoMarshalInterface, free-threaded marshaller, BSTR/VARIANT/SAFEARRAY/handle wire formats, proxy/stub DLLs)" "MARSHAL OK" env TITANIA_STRICT=1 ../titania marshal.exe
 run "mfplat (Media Foundation attributes, media types, buffers, samples, async results, events, MFTs, PropVariantTo*)" "MFPLAT OK" env TITANIA_STRICT=1 ../titania mfplat.exe
+run "dxva2 (Direct3D 9 device manager, video services without decoders, physical monitors without DDC/CI)" "DXVA2 OK" env TITANIA_STRICT=1 ../titania dxva2.exe
 run "mfwriter (2D buffers, MFCreateMediaBufferFromMediaType, tracked samples, video sample allocator, sink writer arguments)" "MFWRITER OK" env TITANIA_STRICT=1 ../titania mfwriter.exe
 # where FFmpeg comes from: TITANIA_FFMPEG=0, TITANIA_FFMPEG_PATH (the 32-bit deps, or the 64-bit system's directory), no half sets
 FFDIR=${TITANIA_FFMPEG_PATH:-}; [ -z "$FFDIR" ] && [ "$B" = build ] && [ -n "$HAVE_AV" ] && [ -d /usr/lib ] && ls /usr/lib/libavcodec.so.* >/dev/null 2>&1 && FFDIR=/usr/lib
