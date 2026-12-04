@@ -1,0 +1,262 @@
+/*
+ * winmm installable drivers (OpenDriver, SendDriverMessage, CloseDriver, DefDriverProc, DriverCallback,
+ * GetDriverModuleHandle and the Drv* aliases) and the mmTask helpers drivers use.
+ *
+ * OpenDriver loads a DLL exporting DriverProc: the name is a file name or a value of the registry
+ * section (HKLM\Software\Microsoft\Windows NT\CurrentVersion\<section>, default Drivers32) or of
+ * system.ini's [<section>]. With no section the name is tried as a file first, as on Windows. The first
+ * instance of a module gets DRV_LOAD and DRV_ENABLE, every instance DRV_OPEN (its return value is the
+ * driver ID passed back on each message; 0 fails the open); the last close sends DRV_DISABLE and
+ * DRV_FREE and unloads the module. Handles are checked against the open list before use, never
+ * dereferenced; driver procedures run without the list lock. Opens and closes are serialised (one recursive
+ * lock), messages are not; a close while messages are in flight finishes when the last one returns.
+ */
+#include "titania.h"
+#include "com.h"
+#include <algorithm>
+#include <mutex>
+#include <vector>
+
+namespace {
+
+template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
+#define K32(T, n) api<T>("kernel32", n)
+
+enum : UINT {
+    DRV_LOAD = 1, DRV_ENABLE = 2, DRV_OPEN = 3, DRV_CLOSE = 4, DRV_DISABLE = 5, DRV_FREE = 6, DRV_INSTALL = 9, DRV_REMOVE = 10,
+    DCB_NULL = 0, DCB_WINDOW = 1, DCB_TASK = 2, DCB_FUNCTION = 3, DCB_EVENT = 5, DCB_TYPEMASK = 7,
+    WM_USER_ = 0x400, TASKERR_OUTOFMEMORY = 1,
+};
+constexpr DWORD GDF_EXIST = 0x80000000;   /* GetDriverFlags: a live driver (the only flag of 32-bit drivers) */
+
+typedef LRESULT (WINAPI *DRIVERPROC)(DWORD_PTR, HANDLE, UINT, LPARAM, LPARAM);
+struct Driver {
+    HANDLE h;                 /* a counter, not the address: a closed handle never names a later driver */
+    HMODULE mod;
+    DRIVERPROC proc;
+    DWORD_PTR id = 0;
+    bool ready = false;       /* DRV_OPEN succeeded */
+    bool closing = false;     /* CloseDriver called: no new messages, torn down when the last one returns */
+    int inflight = 0;         /* SendDriverMessage calls inside proc */
+    LPARAM close_lp1 = 0, close_lp2 = 0;
+};
+
+std::mutex lock;              /* the list and the fields above; never held while a driver runs */
+std::recursive_mutex seq;     /* open and close sequences (recursive: a DriverProc may open or close drivers) */
+std::vector<Driver *> drivers;   /* includes instances being opened or closed: they hold the module */
+ULONG_PTR next_handle = 0x1000;
+
+Driver *find(HANDLE h) { for (auto *d : drivers) if (d->h == h && d->ready && !d->closing) return d; return nullptr; }
+bool module_in_use(HMODULE m, const Driver *except)
+{
+    for (auto *d : drivers) if (d != except && d->mod == m) return true;
+    return false;
+}
+void unlist(Driver *d)
+{
+    std::lock_guard<std::mutex> l(lock);
+    drivers.erase(std::find(drivers.begin(), drivers.end(), d));
+}
+
+/* the DLL a driver name stands for in a section: registry first, then system.ini (32-bit processes read
+ * the registry's WOW64 view, as RegGetValueW gives it) */
+bool lib_name(const WCHAR *name, const WCHAR *section, WCHAR *out, DWORD n)
+{
+    const char *prefix = "Software\\Microsoft\\Windows NT\\CurrentVersion\\";
+    WCHAR key[160];
+    size_t k = 0, i = 0;
+    while (prefix[k]) { key[k] = (WCHAR)prefix[k]; k++; }
+    for (; section[i]; i++) { if (k + 1 >= sizeof key / sizeof *key) return false; key[k++] = section[i]; }   /* too long: no such key */
+    key[k] = 0;
+    DWORD sz = n * sizeof(WCHAR);
+    if (!api<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)>("advapi32", "RegGetValueW")(
+            (HANDLE)(ULONG_PTR)0x80000002 /* HKLM */, key, name, 2 /* RRF_RT_REG_SZ */, nullptr, out, &sz) && out[0]) return true;
+    return K32(DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD, const WCHAR *), "GetPrivateProfileStringW")(
+               section, name, (const WCHAR *)u"", out, n, (const WCHAR *)u"system.ini") > 0;
+}
+
+/* DRV_CLOSE, and DRV_DISABLE + DRV_FREE for the module's last instance, then its reference; under seq */
+void teardown(Driver *d)
+{
+    std::lock_guard<std::recursive_mutex> s(seq);
+    d->proc(d->id, d->h, DRV_CLOSE, d->close_lp1, d->close_lp2);
+    bool last;
+    { std::lock_guard<std::mutex> l(lock); last = !module_in_use(d->mod, d); }
+    if (last) { d->proc(d->id, d->h, DRV_DISABLE, 0, 0); d->proc(d->id, d->h, DRV_FREE, 0, 0); }
+    unlist(d);
+    K32(BOOL (WINAPI *)(HMODULE), "FreeLibrary")(d->mod);
+    delete d;
+}
+
+/* "file.dll args": the arguments after the blanks reach DRV_OPEN as lParam1 (none: NULL) */
+HANDLE try_open(const WCHAR *spec, LPARAM lp2)
+{
+    WCHAR file[MAX_PATH];
+    size_t i = 0;
+    while (spec[i] && spec[i] != ' ' && i + 1 < MAX_PATH) { file[i] = spec[i]; i++; }
+    file[i] = 0;
+    while (spec[i] == ' ') i++;
+    const WCHAR *args = spec[i] ? spec + i : nullptr;
+    if (!file[0]) return nullptr;
+    HMODULE m = K32(HMODULE (WINAPI *)(const WCHAR *), "LoadLibraryW")(file);
+    if (!m) return nullptr;
+    DRIVERPROC proc = (DRIVERPROC)K32(void *(WINAPI *)(HMODULE, const char *), "GetProcAddress")(m, "DriverProc");
+    if (!proc) { K32(BOOL (WINAPI *)(HMODULE), "FreeLibrary")(m); return nullptr; }
+    Driver *d = new Driver{ nullptr, m, proc };
+    /* one sequence at a time: a failed DRV_LOAD fails openers that waited for it, and no DRV_LOAD runs
+     * between another instance's DRV_DISABLE and DRV_FREE */
+    std::lock_guard<std::recursive_mutex> s(seq);
+    bool first;
+    {
+        std::lock_guard<std::mutex> l(lock);
+        first = !module_in_use(m, nullptr);
+        d->h = (HANDLE)(next_handle += 4);
+        drivers.push_back(d);
+    }
+    bool ok = !first || (proc(0, d->h, DRV_LOAD, 0, 0) && (proc(0, d->h, DRV_ENABLE, 0, 0), true));
+    DWORD_PTR id = ok ? (DWORD_PTR)proc(0, d->h, DRV_OPEN, (LPARAM)args, lp2) : 0;
+    if (id) {
+        std::lock_guard<std::mutex> l(lock);
+        d->id = id; d->ready = true;
+        return d->h;
+    }
+    if (ok && first) { proc(0, d->h, DRV_DISABLE, 0, 0); proc(0, d->h, DRV_FREE, 0, 0); }
+    unlist(d);
+    delete d;
+    K32(BOOL (WINAPI *)(HMODULE), "FreeLibrary")(m);
+    return nullptr;
+}
+
+} // namespace
+
+static WINAPI HANDLE tt_OpenDriver(const WCHAR *name, const WCHAR *section, LPARAM lp2)
+{
+    if (!name || !name[0]) return nullptr;
+    if (!section) {
+        if (HANDLE h = try_open(name, lp2)) return h;
+        section = (const WCHAR *)u"Drivers32";
+    }
+    WCHAR lib[MAX_PATH];
+    return lib_name(name, section, lib, MAX_PATH) ? try_open(lib, lp2) : nullptr;
+}
+static WINAPI HANDLE tt_OpenDriverA(const char *name, const char *section, LPARAM lp2)
+{
+    auto mb = K32(int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int), "MultiByteToWideChar");
+    WCHAR wn[MAX_PATH], ws[MAX_PATH];
+    if (!name || !mb(0, 0, name, -1, wn, MAX_PATH)) return nullptr;
+    if (section && !mb(0, 0, section, -1, ws, MAX_PATH)) return nullptr;
+    return tt_OpenDriver(wn, section ? ws : nullptr, lp2);
+}
+/* the call counts as in flight: a CloseDriver meanwhile (another thread, or the driver itself) is
+ * finished by the last call to return, so the module stays loaded while its code runs */
+static WINAPI LRESULT tt_SendDriverMessage(HANDLE h, UINT msg, LPARAM lp1, LPARAM lp2)
+{
+    Driver *d;
+    { std::lock_guard<std::mutex> l(lock); d = find(h); if (!d) return 0; d->inflight++; }
+    LRESULT r = d->proc(d->id, h, msg, lp1, lp2);
+    bool finish;
+    { std::lock_guard<std::mutex> l(lock); finish = !--d->inflight && d->closing; }
+    if (finish) teardown(d);
+    return r;
+}
+static WINAPI LRESULT tt_CloseDriver(HANDLE h, LPARAM lp1, LPARAM lp2)
+{
+    Driver *d;
+    bool now;
+    {
+        std::lock_guard<std::mutex> l(lock);
+        d = find(h);
+        if (!d) return FALSE;
+        d->closing = true; d->close_lp1 = lp1; d->close_lp2 = lp2;
+        now = !d->inflight;
+    }
+    if (now) teardown(d);
+    return TRUE;
+}
+static WINAPI HMODULE tt_GetDriverModuleHandle(HANDLE h)
+{
+    std::lock_guard<std::mutex> l(lock);
+    Driver *d = find(h);
+    return d ? d->mod : nullptr;
+}
+static WINAPI DWORD tt_GetDriverFlags(HANDLE h)
+{
+    std::lock_guard<std::mutex> l(lock);
+    return find(h) ? GDF_EXIST : 0;
+}
+/* what a driver answers for messages it does not handle */
+static WINAPI LRESULT tt_DefDriverProc(DWORD_PTR, HANDLE, UINT msg, LPARAM, LPARAM)
+{
+    switch (msg) {
+    case DRV_LOAD: case DRV_FREE: case DRV_ENABLE: case DRV_DISABLE: return 1;
+    case DRV_INSTALL: case DRV_REMOVE: return 1;   /* DRV_OK */
+    default: return 0;
+    }
+}
+/* a driver notifies its client: window and task get (msg, device, param1), a function all five values */
+static WINAPI BOOL tt_DriverCallback(DWORD_PTR cb, DWORD flags, HANDLE dev, DWORD msg, DWORD_PTR user, DWORD_PTR p1, DWORD_PTR p2)
+{
+    switch (flags & DCB_TYPEMASK) {
+    case DCB_NULL: return TRUE;
+    case DCB_WINDOW:
+        return api<BOOL (WINAPI *)(HANDLE, UINT, UINT_PTR, LONG_PTR)>("user32", "PostMessageW")((HANDLE)cb, msg, (UINT_PTR)dev, (LONG_PTR)p1);
+    case DCB_TASK:
+        return api<BOOL (WINAPI *)(DWORD, UINT, UINT_PTR, LONG_PTR)>("user32", "PostThreadMessageW")((DWORD)cb, msg, (UINT_PTR)dev, (LONG_PTR)p1);
+    case DCB_FUNCTION:
+        if (!cb) return TRUE;   /* nothing to call */
+        ((void (WINAPI *)(HANDLE, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR))cb)(dev, msg, user, p1, p2);
+        return TRUE;
+    case DCB_EVENT: return K32(BOOL (WINAPI *)(HANDLE), "SetEvent")((HANDLE)cb);
+    default: return FALSE;
+    }
+}
+
+/* mmTask: a driver's worker thread that sleeps in mmTaskBlock until mmTaskSignal (a WM_USER thread message) */
+struct TaskStart { void (CDECL *cb)(DWORD_PTR); DWORD_PTR inst; HANDLE ready; };   /* TASKCALLBACK is cdecl (mmddk.h) */
+static WINAPI DWORD task_main(void *p)
+{
+    TaskStart s = *(TaskStart *)p;   /* the creator's copy lives until ready is set */
+    char msg[48];
+    /* the message queue exists before mmTaskCreate returns: a signal sent right after is not lost */
+    api<BOOL (WINAPI *)(void *, HANDLE, UINT, UINT, UINT)>("user32", "PeekMessageW")(msg, nullptr, 0, 0, 0 /* PM_NOREMOVE */);
+    K32(BOOL (WINAPI *)(HANDLE), "SetEvent")(s.ready);
+    s.cb(s.inst);
+    return 0;
+}
+static WINAPI UINT tt_mmTaskCreate(void (CDECL *cb)(DWORD_PTR), HANDLE *out, DWORD_PTR inst)
+{
+    if (!cb) return TASKERR_OUTOFMEMORY;
+    TaskStart s{ cb, inst, K32(HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *), "CreateEventW")(nullptr, TRUE, FALSE, nullptr) };
+    if (!s.ready) return TASKERR_OUTOFMEMORY;
+    auto close = K32(BOOL (WINAPI *)(HANDLE), "CloseHandle");
+    HANDLE t = K32(HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *), "CreateThread")(nullptr, 0, task_main, &s, 0, nullptr);
+    if (t) {
+        HANDLE both[2] = { s.ready, t };   /* the thread ending early (process exit) must not hang us */
+        K32(DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD), "WaitForMultipleObjects")(2, both, FALSE, 0xFFFFFFFF);
+    }
+    close(s.ready);
+    if (!t) return TASKERR_OUTOFMEMORY;
+    if (out) *out = t; else close(t);
+    return 0;
+}
+static WINAPI void tt_mmTaskBlock(DWORD tid)
+{
+    (void)tid;   /* Windows blocks the calling task, whatever the ID */
+    struct { HANDLE hwnd; UINT message; WPARAM w; LPARAM l; DWORD time; LONG x, y; } m;   /* MSG */
+    auto get = api<BOOL (WINAPI *)(void *, HANDLE, UINT, UINT)>("user32", "GetMessageW");
+    auto dispatch = api<LRESULT (WINAPI *)(const void *)>("user32", "DispatchMessageW");
+    while (get(&m, nullptr, 0, 0) > 0 && m.message != WM_USER_) dispatch(&m);   /* only mmTaskSignal's WM_USER ends it */
+}
+static WINAPI BOOL tt_mmTaskSignal(DWORD tid)
+{
+    return api<BOOL (WINAPI *)(DWORD, UINT, UINT_PTR, LONG_PTR)>("user32", "PostThreadMessageW")(tid, WM_USER_, 0, 0);
+}
+static WINAPI void tt_mmTaskYield(void) {}   /* preemptive threads: nothing to yield to (Windows does nothing either) */
+static WINAPI DWORD tt_mmGetCurrentTask(void) { return K32(DWORD (WINAPI *)(void), "GetCurrentThreadId")(); }
+
+TT_EXPORTS("winmm", winmm_driver,
+    TT_X(OpenDriver), TT_X(OpenDriverA), TT_X(SendDriverMessage), TT_X(CloseDriver), TT_X(GetDriverModuleHandle), TT_X(GetDriverFlags),
+    TT_X(DefDriverProc), TT_X(DriverCallback), { "DrvOpen", (void *)tt_OpenDriver }, { "DrvOpenA", (void *)tt_OpenDriverA },
+    { "DrvSendMessage", (void *)tt_SendDriverMessage }, { "DrvClose", (void *)tt_CloseDriver },
+    { "DrvGetModuleHandle", (void *)tt_GetDriverModuleHandle }, { "DrvDefDriverProc", (void *)tt_DefDriverProc },
+    TT_X(mmTaskCreate), TT_X(mmTaskBlock), TT_X(mmTaskSignal), TT_X(mmTaskYield), TT_X(mmGetCurrentTask))

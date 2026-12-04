@@ -9,6 +9,7 @@
 #include <initguid.h>
 #include <windows.h>
 #include <mmsystem.h>
+#include <mmddk.h>
 #include <mmreg.h>
 #include <ks.h>
 #include <ksmedia.h>
@@ -885,6 +886,151 @@ static void test_wave_messages(void)
     if (en) IMMDeviceEnumerator_Release(en);
 }
 
+/* installable drivers (bug: OpenDriver and friends were missing imports): tests/drvtest_dll.c logs its messages */
+#define DRV_SLOW (DRV_USER + 1)
+#define DRV_SELFCLOSE (DRV_USER + 2)
+static HDRVR slow_h; static HANDLE slow_inside; static volatile LRESULT slow_ret;
+static DWORD WINAPI slow_sender(void *p) { slow_ret = SendDriverMessage(slow_h, DRV_SLOW, (LPARAM)slow_inside, 300); return 0; }
+static DWORD WINAPI failing_opener(void *p) { return OpenDriver(L"drvtest.dll", NULL, 0) != NULL; }
+static void test_drivers(void)
+{
+    UINT *msgs; LPARAM *p1;
+    CHECK(OpenDriver(NULL, NULL, 0) == NULL && OpenDriver(L"", NULL, 0) == NULL);
+    CHECK(OpenDriver(L"tt_no_such_driver.dll", NULL, 0) == NULL);
+    CHECK(OpenDriver(L"kernel32.dll", NULL, 0) == NULL);   /* no DriverProc */
+    HMODULE keep = LoadLibraryA("drvtest.dll");             /* keeps the log readable after the last close */
+    CHECK(keep != NULL);
+    if (!keep) return;
+    volatile LONG *(*drvlog)(UINT **, LPARAM **) = (void *)GetProcAddress(keep, "DrvTestLog");
+    void (*fail_load)(LONG, HANDLE) = (void *)GetProcAddress(keep, "DrvTestFailLoad");
+    volatile LONG *n = drvlog(&msgs, &p1);
+    HDRVR h1 = OpenDriver(L"drvtest.dll", NULL, 0x77);
+    CHECK(h1 != NULL && *n == 3 && msgs[0] == DRV_LOAD && msgs[1] == DRV_ENABLE && msgs[2] == DRV_OPEN && p1[2] == 0);
+    CHECK(GetDriverModuleHandle(h1) == keep);
+    LRESULT id1 = SendDriverMessage(h1, DRV_USER, 0, 0);
+    CHECK(id1 == 0x5003);   /* the ID DRV_OPEN returned comes back with every message */
+    HDRVR (WINAPI *open_a)(const char *, const char *, LPARAM) = (void *)GetProcAddress(GetModuleHandleA("winmm.dll"), "OpenDriverA");
+    HDRVR h2 = open_a ? open_a("drvtest.dll", NULL, 1) : NULL;   /* second instance: DRV_OPEN only */
+    CHECK(h2 != NULL && h2 != h1 && *n == 5 && msgs[4] == DRV_OPEN && SendDriverMessage(h2, DRV_USER, 0, 0) == 0x5005);
+    CHECK(OpenDriver(L"drvtest.dll", NULL, 0xBAD) == NULL && msgs[*n - 1] == DRV_OPEN);   /* DRV_OPEN returned 0 */
+    /* a name in the Drivers32 section, with arguments for DRV_OPEN (the blanks before them skipped) */
+    static const WCHAR key[] = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Drivers32";
+    CHECK(RegSetKeyValueW(HKEY_LOCAL_MACHINE, key, L"msacm.ttdrv", REG_SZ, L"drvtest.dll  myargs", sizeof L"drvtest.dll  myargs") == 0);
+    HDRVR h3 = OpenDriver(L"msacm.ttdrv", NULL, 2);
+    CHECK(h3 != NULL && msgs[*n - 1] == DRV_OPEN && p1[*n - 1] && !lstrcmpW((const WCHAR *)p1[*n - 1], L"myargs"));
+    CHECK(OpenDriver(L"msacm.ttdrv", L"TtNoSuchSection", 0) == NULL);
+    CHECK(h3 && CloseDriver(h3, 0, 0));
+    RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, key, L"msacm.ttdrv");
+    CHECK(OpenDriver(L"msacm.ttdrv", NULL, 0) == NULL);
+#ifndef _WIN64
+    /* a 32-bit process reads the WOW64 view: a value only in the 64-bit view is not its driver */
+    HKEY k64;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, key, 0, NULL, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, NULL, &k64, NULL) == 0) {
+        CHECK(RegSetValueExW(k64, L"msacm.tt64", 0, REG_SZ, (const BYTE *)L"drvtest.dll", sizeof L"drvtest.dll") == 0);
+        CHECK(OpenDriver(L"msacm.tt64", NULL, 0) == NULL);
+        RegDeleteValueW(k64, L"msacm.tt64");
+        RegCloseKey(k64);
+    } else CHECK(!"64-bit view of Drivers32");
+#endif
+    LONG before = *n;
+    CHECK(CloseDriver(h2, 0, 0) && *n == before + 1 && msgs[before] == DRV_CLOSE);
+    CHECK(CloseDriver(h1, 0, 0) && *n == before + 4 && msgs[before + 1] == DRV_CLOSE && msgs[before + 2] == DRV_DISABLE && msgs[before + 3] == DRV_FREE);
+    CHECK(p1[before + 1] == 0x5003);   /* DRV_CLOSE gets the instance's ID */
+    CHECK(!CloseDriver(h1, 0, 0) && SendDriverMessage(h1, DRV_USER, 0, 0) == 0 && GetDriverModuleHandle(h1) == NULL);
+    CHECK(!CloseDriver((HDRVR)(ULONG_PTR)0xdead0, 0, 0) && SendDriverMessage(NULL, DRV_USER, 0, 0) == 0);
+    DWORD (WINAPI *flags)(HDRVR) = (void *)GetProcAddress(GetModuleHandleA("winmm.dll"), "GetDriverFlags");
+    CHECK(flags && flags(h1) == 0);
+    /* a closed handle never names a later driver (bug class: the handle was the heap address) */
+    HDRVR h4 = OpenDriver(L"drvtest.dll", NULL, 3);
+    CHECK(h4 && h4 != h1 && h4 != h2 && h4 != h3 && SendDriverMessage(h1, DRV_USER, 0, 0) == 0);
+    CHECK(flags && flags(h4) == 0x80000000);
+    /* CloseDriver while another thread is inside a message: the close finishes when that message returns
+     * (bug: DRV_FREE and FreeLibrary ran under the running message) */
+    slow_h = h4; slow_inside = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE t = CreateThread(NULL, 0, slow_sender, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(slow_inside, 5000) == WAIT_OBJECT_0);
+    before = *n;
+    CHECK(CloseDriver(h4, 0, 0));
+    CHECK(*n == before && SendDriverMessage(h4, DRV_USER, 0, 0) == 0);   /* not torn down yet, but closed */
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && slow_ret == 7);
+    CHECK(*n == before + 3 && msgs[before] == DRV_CLOSE && msgs[before + 1] == DRV_DISABLE && msgs[before + 2] == DRV_FREE);
+    CloseHandle(t); CloseHandle(slow_inside);
+    /* a driver closing itself inside a message */
+    HDRVR h5 = OpenDriver(L"drvtest.dll", NULL, 4);
+    before = *n;
+    CHECK(h5 && SendDriverMessage(h5, DRV_SELFCLOSE, 0, 0) == 42);
+    CHECK(*n == before + 4 && msgs[before] == DRV_SELFCLOSE && msgs[before + 1] == DRV_CLOSE && msgs[before + 3] == DRV_FREE);
+    CHECK(GetDriverModuleHandle(h5) == NULL);
+    /* a failing DRV_LOAD fails an opener that came in meanwhile (bug: it opened on a module never loaded) */
+    HANDLE in_load = CreateEventA(NULL, TRUE, FALSE, NULL);
+    fail_load(1, in_load);
+    t = CreateThread(NULL, 0, failing_opener, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(in_load, 5000) == WAIT_OBJECT_0);
+    HDRVR h6 = OpenDriver(L"drvtest.dll", NULL, 5);
+    DWORD other = 1;
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &other) && other == 0);
+    CHECK(h6 == NULL);
+    if (h6) CloseDriver(h6, 0, 0);
+    fail_load(0, NULL);
+    CloseHandle(t); CloseHandle(in_load);
+    FreeLibrary(keep);
+    /* DefDriverProc */
+    CHECK(DefDriverProc(0, NULL, DRV_LOAD, 0, 0) == 1 && DefDriverProc(0, NULL, DRV_FREE, 0, 0) == 1);
+    CHECK(DefDriverProc(0, NULL, DRV_INSTALL, 0, 0) == DRV_OK && DefDriverProc(0, NULL, DRV_QUERYCONFIGURE, 0, 0) == 0);
+    CHECK(DefDriverProc(0, NULL, DRV_OPEN, 0, 0) == 0 && DefDriverProc(0, NULL, DRV_USER, 0, 0) == 0);
+    /* the Drv* names are the same functions */
+    HMODULE w = GetModuleHandleA("winmm.dll");
+    CHECK(GetProcAddress(w, "DrvOpen") && GetProcAddress(w, "DrvClose") && GetProcAddress(w, "DrvSendMessage") && GetProcAddress(w, "DrvDefDriverProc"));
+    CHECK(GetProcAddress(w, "PlaySound") == GetProcAddress(w, "PlaySoundA"));
+}
+
+static volatile LONG cb_hits; static DWORD_PTR cb_user, cb_p2;
+static void CALLBACK dcb_fn(HDRVR h, UINT msg, DWORD_PTR user, DWORD_PTR p1, DWORD_PTR p2)
+{
+    if (h == (HDRVR)0x10 && msg == 0x3C1 && p1 == 3) { cb_user = user; cb_p2 = p2; InterlockedIncrement(&cb_hits); }
+}
+static volatile LONG task_woke;
+static void task_fn(DWORD_PTR inst)
+{
+    if (inst == 0x56) Sleep(50);   /* signalled before it blocks */
+    mmTaskBlock(mmGetCurrentTask());
+    InterlockedIncrement(&task_woke);
+}
+static void test_driver_callback_and_tasks(void)
+{
+    CHECK(DriverCallback((DWORD_PTR)dcb_fn, DCB_FUNCTION, (HDRVR)0x10, 0x3C1, 0x77, 3, 4) && cb_hits == 1 && cb_user == 0x77 && cb_p2 == 4);
+    CHECK(DriverCallback(0, DCB_FUNCTION, NULL, 0, 0, 0, 0));   /* nothing to call */
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    CHECK(DriverCallback((DWORD_PTR)ev, DCB_EVENT, NULL, 0, 0, 0, 0) && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0);
+    CloseHandle(ev);
+    MSG m; PeekMessageA(&m, NULL, 0, 0, PM_NOREMOVE);
+    CHECK(DriverCallback(GetCurrentThreadId(), DCB_TASK, (HDRVR)0x20, WM_USER + 9, 0, 5, 0));
+    CHECK(PeekMessageA(&m, NULL, WM_USER + 9, WM_USER + 9, PM_REMOVE) && m.wParam == 0x20 && m.lParam == 5);
+    CHECK(DriverCallback(0, DCB_NULL, NULL, 0, 0, 0, 0) && !DriverCallback(0, 4, NULL, 0, 0, 0, 0));
+    /* mmTask: the task blocks until mmTaskSignal's WM_USER; other messages (WM_USER + 1 too) do not end it */
+    CHECK(mmGetCurrentTask() == GetCurrentThreadId());
+    CHECK(mmTaskCreate(NULL, NULL, 0) != 0);
+    HANDLE t = NULL;
+    CHECK(mmTaskCreate(task_fn, &t, 0x55) == 0 && t);
+    if (t) {
+        DWORD tid = GetThreadId(t);
+        CHECK(PostThreadMessageA(tid, WM_USER + 1, 0, 0) && PostThreadMessageA(tid, WM_TIMER, 0, 0));
+        CHECK(WaitForSingleObject(t, 150) == WAIT_TIMEOUT && !task_woke);   /* blocked */
+        CHECK(mmTaskSignal(tid));
+        CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && task_woke == 1);
+        CloseHandle(t);
+    }
+    /* a signal right after mmTaskCreate, before the task blocks, is not lost (its queue exists) */
+    t = NULL;
+    CHECK(mmTaskCreate(task_fn, &t, 0x56) == 0 && t);
+    if (t) {
+        CHECK(mmTaskSignal(GetThreadId(t)));
+        CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && task_woke == 2);
+        CloseHandle(t);
+    }
+    mmTaskYield();
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "exitdetach")) return exit_child();
@@ -1129,6 +1275,8 @@ int main(int argc, char **argv)
     test_mixer();
     test_codecs();
     test_wave_messages();
+    test_drivers();
+    test_driver_callback_and_tasks();
     /* timeGetDevCaps: NULL or a short size is TIMERR_NOCANDO (bug: NULL crashed) */
     TIMECAPS tc = { 0 };
     CHECK(timeGetDevCaps(&tc, sizeof tc) == MMSYSERR_NOERROR && tc.wPeriodMin == 1 && tc.wPeriodMax >= 1000);

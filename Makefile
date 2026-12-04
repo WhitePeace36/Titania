@@ -410,6 +410,10 @@ $(BUILD)/tests/gameinput_os.exe: tests/gameinput_os.c $(BUILD)/tests/gameinput_f
 	$(MINGW) -O2 -static -o $@ $< -lwtsapi32 -lruntimeobject $(TEST_LIBS)
 $(BUILD)/tests/gameinput_fake.dll: tests/gameinput_fake_dll.c | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -Wl,--kill-at -o $@ $<
+# an installable driver for OpenDriver (tests/winmm.c)
+$(BUILD)/tests/winmm.exe: $(BUILD)/tests/drvtest.dll
+$(BUILD)/tests/drvtest.dll: tests/drvtest_dll.c | $(BUILD)/tests
+	$(MINGW) -O2 -shared -static -Wl,--kill-at -o $@ $< -lwinmm
 $(BUILD)/tests/redist_dx.exe: TEST_LIBS += -ld3dx9_43 -ld3dcompiler_43
 $(BUILD)/tests/activeds.exe: TEST_LIBS += -lactiveds -ladsiid
 $(BUILD)/tests/usp10.exe: TEST_LIBS += -lusp10
