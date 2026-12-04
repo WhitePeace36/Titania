@@ -11,6 +11,7 @@
  *  - RacingWheel and FlightStick: wheels (ABS_WHEEL, gear buttons or "wheel" in the name) and
  *    joysticks (a trigger button and X/Y) that are no gamepads;
  *  - ArcadeStick: registered, with no devices (no evdev driver tells arcade sticks apart).
+ * Windows.Gaming.UI.GameBar answers "not visible, no input redirected" (Titania has no Game Bar).
  * Wheels and joysticks with evdev force feedback have a ForceFeedbackMotor (RacingWheel.WheelMotor,
  * RawGameController.ForceFeedbackMotors; src/wgi_ff.cpp with the effect classes).
  * Every controller object also answers IGameController and IGameControllerBatteryInfo: the battery
@@ -958,6 +959,49 @@ template <int K> HRESULT get_factory(const GUID &iid, void **out)
     return factories[K].QueryInterface(iid, out);
 }
 
+/* ------------------------------------------------------------------ Windows.Gaming.UI.GameBar */
+
+/* Titania has no Game Bar overlay: never visible, never redirecting input, so the change events never fire
+ * (handlers are kept until removed) */
+struct IGameBarStatics : IInspectable {
+    virtual HRESULT WINAPI add_VisibilityChanged(tt::IUnknown *h, EventRegistrationToken *t) = 0;
+    virtual HRESULT WINAPI remove_VisibilityChanged(EventRegistrationToken t) = 0;
+    virtual HRESULT WINAPI add_IsInputRedirectedChanged(tt::IUnknown *h, EventRegistrationToken *t) = 0;
+    virtual HRESULT WINAPI remove_IsInputRedirectedChanged(EventRegistrationToken t) = 0;
+    virtual HRESULT WINAPI get_Visible(BYTE *v) = 0;
+    virtual HRESULT WINAPI get_IsInputRedirected(BYTE *v) = 0;
+};
+TT_GUID(IID_IGameBarStatics, 0x1DB9A292, 0xCC78, 0x4173, 0xBE, 0x45, 0xB6, 0x1E, 0x67, 0x28, 0x3E, 0xA7);
+
+class GameBarFactory final : public tt::IActivationFactory {
+public:
+    Handlers visibility, redirect;
+    struct S final : Part<IGameBarStatics, GameBarFactory> {
+        using Part::Part;
+        HRESULT WINAPI add_VisibilityChanged(tt::IUnknown *h, EventRegistrationToken *t) override { return add_handler(o_->visibility, h, t); }
+        HRESULT WINAPI remove_VisibilityChanged(EventRegistrationToken t) override { return remove_handler(o_->visibility, t); }
+        HRESULT WINAPI add_IsInputRedirectedChanged(tt::IUnknown *h, EventRegistrationToken *t) override { return add_handler(o_->redirect, h, t); }
+        HRESULT WINAPI remove_IsInputRedirectedChanged(EventRegistrationToken t) override { return remove_handler(o_->redirect, t); }
+        HRESULT WINAPI get_Visible(BYTE *v) override { if (!v) return E_POINTER; *v = 0; return S_OK; }
+        HRESULT WINAPI get_IsInputRedirected(BYTE *v) override { if (!v) return E_POINTER; *v = 0; return S_OK; }
+    } statics{ this };
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override   /* a static object: references do not matter */
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject || iid == IID_IActivationFactory) *out = static_cast<tt::IActivationFactory *>(this);
+        else if (iid == IID_IGameBarStatics) *out = static_cast<IGameBarStatics *>(&statics);
+        else { *out = nullptr; return E_NOINTERFACE; }
+        return S_OK;
+    }
+    ULONG WINAPI AddRef() override { return 2; }
+    ULONG WINAPI Release() override { return 1; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IActivationFactory, &IID_IGameBarStatics }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Gaming.UI.GameBar", n); }
+    HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
+    HRESULT WINAPI ActivateInstance(IInspectable **out) override { if (out) *out = nullptr; return E_NOTIMPL; }   /* a static class */
+} gamebar;
+HRESULT get_gamebar(const GUID &iid, void **out) { return gamebar.QueryInterface(iid, out); }
+
 } // namespace
 
 TT_WINRT_CLASS(wgi_gamepad, u"Windows.Gaming.Input.Gamepad", get_factory<K_GAMEPAD>)
@@ -965,3 +1009,4 @@ TT_WINRT_CLASS(wgi_raw, u"Windows.Gaming.Input.RawGameController", get_factory<K
 TT_WINRT_CLASS(wgi_wheel, u"Windows.Gaming.Input.RacingWheel", get_factory<K_WHEEL>)
 TT_WINRT_CLASS(wgi_stick, u"Windows.Gaming.Input.FlightStick", get_factory<K_STICK>)
 TT_WINRT_CLASS(wgi_arcade, u"Windows.Gaming.Input.ArcadeStick", get_factory<K_ARCADE>)
+TT_WINRT_CLASS(wgi_gamebar, u"Windows.Gaming.UI.GameBar", get_gamebar)

@@ -9,6 +9,7 @@
 #define WIDL_using_Windows_Foundation_Numerics
 #define WIDL_using_Windows_Gaming_Input
 #define WIDL_using_Windows_Gaming_Input_ForceFeedback
+#define WIDL_using_Windows_Gaming_UI
 #include <windows.h>
 #include <initguid.h>
 #include <mmsystem.h>
@@ -19,6 +20,7 @@
 #include <winstring.h>
 #include <windows.gaming.input.h>
 #include <windows.gaming.input.forcefeedback.h>
+#include <windows.gaming.ui.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -128,6 +130,39 @@ static void test_activation(void)
     WindowsCreateString(RuntimeClass_Windows_Gaming_Input_Gamepad, (UINT32)wcslen(RuntimeClass_Windows_Gaming_Input_Gamepad), &s);
     CHECK_HR(RoActivateInstance(s, &insp), E_NOTIMPL);
     WindowsDeleteString(s);
+}
+
+/* Windows.Gaming.UI.GameBar: no Game Bar, so never visible and no input redirected */
+static void test_gamebar(void)
+{
+    IGameBarStatics *gb = NULL;
+    IActivationFactory *af = NULL;
+    IInspectable *insp = (IInspectable *)1;
+    Handler h = { { &h_vtbl } };
+    EventRegistrationToken t1 = { 0 }, t2 = { 0 };
+    boolean b = 7;
+    CHECK_HR(factory(L"Windows.Gaming.UI.GameBar", &IID_IGameBarStatics, (void **)&gb), S_OK);
+    if (!gb) return;
+    CHECK_HR(IGameBarStatics_get_Visible(gb, &b), S_OK);
+    CHECK(b == 0);
+    b = 7;
+    CHECK_HR(IGameBarStatics_get_IsInputRedirected(gb, &b), S_OK);
+    CHECK(b == 0);
+    CHECK_HR(IGameBarStatics_get_Visible(gb, NULL), E_POINTER);
+    CHECK_HR(IGameBarStatics_add_VisibilityChanged(gb, NULL, &t1), E_INVALIDARG);
+    CHECK_HR(IGameBarStatics_add_VisibilityChanged(gb, (IEventHandler_IInspectable *)&h, &t1), S_OK);
+    CHECK_HR(IGameBarStatics_add_IsInputRedirectedChanged(gb, (IEventHandler_IInspectable *)&h, &t2), S_OK);
+    CHECK(h.refs == 2 && t1.value != t2.value);
+    CHECK_HR(IGameBarStatics_remove_VisibilityChanged(gb, t1), S_OK);
+    CHECK_HR(IGameBarStatics_remove_IsInputRedirectedChanged(gb, t2), S_OK);
+    CHECK(h.refs == 0 && h.calls == 0);
+    CHECK_HR(IGameBarStatics_QueryInterface(gb, &IID_IActivationFactory, (void **)&af), S_OK);
+    if (af) {
+        CHECK(class_is((IInspectable *)af, L"Windows.Gaming.UI.GameBar"));
+        CHECK_HR(IActivationFactory_ActivateInstance(af, &insp), E_NOTIMPL);
+        IActivationFactory_Release(af);
+    }
+    IGameBarStatics_Release(gb);
 }
 
 static void test_empty_and_events(void)
@@ -795,6 +830,7 @@ int main(void)
 {
     RoInitialize(RO_INIT_MULTITHREADED);
     test_activation();
+    test_gamebar();
     if (pads && pads2 && raws && wheels && wheels2 && sticks && arcades) {
         test_empty_and_events();
         touch("gi-ready");
