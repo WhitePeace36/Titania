@@ -1225,15 +1225,12 @@ static void host_private(const void *a, uintptr_t lo, uintptr_t hi, DWORD wp, ME
     pthread_mutex_unlock(&tt_threads_lock);
     mbi->BaseAddress = (void *)lo; mbi->AllocationBase = (void *)abase; mbi->RegionSize = hi - lo;
     mbi->State = MEM_COMMIT; mbi->Protect = wp; mbi->AllocationProtect = wp; mbi->Type = MEM_PRIVATE;
-    if (in_stack) {
-        /* the stack's allocation is PAGE_READWRITE; its pages without access are the zone at its end
-         * (tt_stack_guard_arm: the first touch is STATUS_STACK_OVERFLOW), which is to the program what
-         * the not yet committed end of a stack is on Windows: reserved. (Not "committed, no access": the
-         * fault handlers' table would disagree with the pages, and a scanner of committed stack memory
-         * would run into the zone.) A guard page the program put there itself: see tt_VirtualQuery. */
-        mbi->AllocationProtect = 0x04;
-        if (wp == 0x01) { mbi->State = MEM_RESERVE; mbi->Protect = 0; }
-    }
+    /* Linux PROT_NONE host mappings (pthread stack guard pages, glibc malloc arena reserves, Titania's stack overflow
+     * zone) are uncommitted reservations to Windows programs: reporting them MEM_COMMIT + PAGE_NOACCESS makes memory
+     * scanners that walk MEM_COMMIT regions fault on them (AION 2 at 0x7fff76ff000). Real PAGE_GUARD pages set on
+     * host memory via VirtualProtect are restored to MEM_COMMIT | PAGE_GUARD by hguard in tt_virtual_query. */
+    if (wp == 0x01) { mbi->State = MEM_RESERVE; mbi->Protect = 0; }
+    if (in_stack) mbi->AllocationProtect = 0x04;
 }
 /* the parse of /proc/self/maps, for kernels without PROCMAP_QUERY (query_maps) */
 static bool query_maps_parse(const void *a, MEMORY_BASIC_INFORMATION *mbi)

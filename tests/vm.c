@@ -913,6 +913,19 @@ static void test_host_query(void)
         }
         CHECK(VirtualQuery(pg, &m2, sizeof m2) == sizeof m2 && m2.Protect == PAGE_EXECUTE_READWRITE);   /* unchanged */
     }
+    /* host PROT_NONE mappings (pthread guard pages, glibc malloc arena reserves) must report MEM_RESERVE, not
+     * MEM_COMMIT + PAGE_NOACCESS: a scanner walking MEM_COMMIT regions faults if they look committed (AION 2). */
+    {
+        ULONG_PTR p = 0;
+        int bad_host_noaccess = 0;
+        while (VirtualQuery((void *)p, &m2, sizeof m2) == sizeof m2 && m2.RegionSize) {
+            if (m2.State == MEM_COMMIT && m2.Protect == PAGE_NOACCESS && m2.Type == MEM_PRIVATE) bad_host_noaccess++;
+            ULONG_PTR next = (ULONG_PTR)m2.BaseAddress + m2.RegionSize;
+            if (next <= p) break;
+            p = next;
+        }
+        CHECK_EQ(bad_host_noaccess, 0);
+    }
     /* the heap gives the block back to the host (munmap behind the runtime's back): free at once, no stale answer */
     BYTE *page = (BYTE *)(((ULONG_PTR)blk + BLK / 2) & ~(ULONG_PTR)0xFFF);
     CHECK(HeapFree(GetProcessHeap(), 0, blk));

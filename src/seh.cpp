@@ -524,10 +524,18 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
     char by[128]; raise_caller(rec, ctx, by, sizeof by);
     tt_log("unhandled exception %#x at %p (%s+%#lx%s)", rec->ExceptionCode, rec->ExceptionAddress, m ? m->name : "?",
            m ? (unsigned long)((uint8_t *)rec->ExceptionAddress - m->base) : 0ul, by);
-    if (rec->ExceptionCode == (DWORD)STATUS_ACCESS_VIOLATION && rec->NumberParameters >= 2)
+    if (rec->ExceptionCode == (DWORD)STATUS_ACCESS_VIOLATION && rec->NumberParameters >= 2) {
+        const void *fa = (const void *)(uintptr_t)rec->ExceptionInformation[1];
         tt_log("  %s of address %#llx\n", rec->ExceptionInformation[0] == 8 ? "execute" : rec->ExceptionInformation[0] ? "write" : "read",
                (unsigned long long)rec->ExceptionInformation[1]);
-    else tt_log("\n");
+        if (tt_debug) {
+            struct { void *base, *abase; DWORD aprot; TT_PAD64(p0) SIZE_T size; DWORD state, prot, type; TT_PAD64(p1) } mbi = {};
+            DWORD err = 0;
+            if (tt_virtual_query(fa, &mbi, sizeof mbi, &err))
+                tt_log("  VirtualQuery(%p): base=%p abase=%p size=%#zx state=%#x prot=%#x type=%#x\n",
+                       fa, mbi.base, mbi.abase, (size_t)mbi.size, (unsigned)mbi.state, (unsigned)mbi.prot, (unsigned)mbi.type);
+        }
+    } else tt_log("\n");
     tt_exit_process((int)rec->ExceptionCode);
 }
 
