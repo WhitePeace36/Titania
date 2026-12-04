@@ -1494,12 +1494,79 @@ static WINAPI void *tt_VirtualAllocExNuma(HANDLE p, void *a, SIZE_T n, DWORD typ
 
 /* ------------------------------------------------------------------ Windows Error Reporting (nothing is reported) */
 
-static WINAPI LONG tt_WerRegisterRuntimeExceptionModule(const WCHAR *dll, void *ctx) { (void)dll; (void)ctx; return 0; }
-static WINAPI LONG tt_WerUnregisterRuntimeExceptionModule(const WCHAR *dll, void *ctx) { (void)dll; (void)ctx; return 0; }
-static WINAPI LONG tt_WerSetFlags(DWORD f) { (void)f; return 0; }
-static WINAPI LONG tt_WerRegisterMemoryBlock(void *p, DWORD n) { (void)p; (void)n; return 0; }
-static WINAPI LONG tt_WerUnregisterMemoryBlock(void *p) { (void)p; return 0; }
-static WINAPI LONG tt_WerRegisterFile(const WCHAR *f, int t, DWORD fl) { (void)f; (void)t; (void)fl; return 0; }
+/* What a crash report would carry: registered memory blocks and files (WER_MAX_REGISTERED_ENTRIES = 512 together),
+ * runtime exception modules (at most 16) and the WerSetFlags flags. Titania makes no reports, but the registrations
+ * are real: limits, duplicates and unregistering an unknown entry fail as on Windows, WerGetFlags reads the flags */
+namespace {
+struct wer_entry { void *block; DWORD size; std::u16string name; void *ctx; };   /* block: memory, ctx: module, else file */
+pthread_mutex_t wer_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<wer_entry> *wer_regs, *wer_modules;
+DWORD wer_flags;
+constexpr LONG wer_invalidarg = (LONG)0x80070057, wer_not_found = (LONG)0x80070490 /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */,
+               wer_full = (LONG)0x8007007A /* (ERROR_INSUFFICIENT_BUFFER) */, wer_exists = (LONG)0x800700B7 /* (ERROR_ALREADY_EXISTS) */;
+LONG wer_add(std::vector<wer_entry> *&list, size_t max, wer_entry e, bool (*same)(const wer_entry &, const wer_entry &))
+{
+    tt::ScopedLock l(wer_lock);
+    if (!list) list = new std::vector<wer_entry>;
+    for (auto &x : *list) if (same(x, e)) return wer_exists;
+    if (list->size() >= max) return wer_full;
+    list->push_back(std::move(e));
+    return 0;
+}
+LONG wer_remove(std::vector<wer_entry> *list, const wer_entry &e, bool (*same)(const wer_entry &, const wer_entry &))
+{
+    tt::ScopedLock l(wer_lock);
+    if (list) for (size_t i = 0; i < list->size(); i++) if (same((*list)[i], e)) { list->erase(list->begin() + (long)i); return 0; }
+    return wer_not_found;
+}
+bool wer_same_block(const wer_entry &a, const wer_entry &b) { return a.block && a.block == b.block; }
+bool wer_same_name(const std::u16string &a, const std::u16string &b)   /* paths: case-insensitive */
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++) if (towupper(a[i]) != towupper(b[i])) return false;
+    return true;
+}
+bool wer_same_file(const wer_entry &a, const wer_entry &b) { return !a.block && wer_same_name(a.name, b.name); }
+bool wer_same_module(const wer_entry &a, const wer_entry &b) { return a.ctx == b.ctx && wer_same_name(a.name, b.name); }
+}
+static WINAPI LONG tt_WerRegisterRuntimeExceptionModule(const WCHAR *dll, void *ctx)
+{
+    if (!dll || !*dll) return wer_invalidarg;
+    return wer_add(wer_modules, 16 /* WER_MAX_REGISTERED_RUNTIME_EXCEPTION_MODULES */, { nullptr, 0, (const char16_t *)dll, ctx }, wer_same_module);
+}
+static WINAPI LONG tt_WerUnregisterRuntimeExceptionModule(const WCHAR *dll, void *ctx)
+{
+    if (!dll) return wer_invalidarg;
+    return wer_remove(wer_modules, { nullptr, 0, (const char16_t *)dll, ctx }, wer_same_module);
+}
+static WINAPI LONG tt_WerSetFlags(DWORD f) { __atomic_store_n(&wer_flags, f, __ATOMIC_RELAXED); return 0; }
+/* the calling process only: another process's flags live in its own memory */
+static WINAPI LONG tt_WerGetFlags(HANDLE p, DWORD *f)
+{
+    if (!f) return wer_invalidarg;
+    typedef DWORD (WINAPI *gpid_t)(HANDLE);
+    static void *gpid_slot_; gpid_t const gpid = (gpid_t)tt_cached_builtin(&gpid_slot_, "kernel32", "GetProcessId");
+    if (p != (HANDLE)(LONG_PTR)-1 && gpid(p) != (DWORD)getpid()) return (LONG)0x80070032;   /* (ERROR_NOT_SUPPORTED) */
+    *f = __atomic_load_n(&wer_flags, __ATOMIC_RELAXED);
+    return 0;
+}
+static WINAPI LONG tt_WerRegisterMemoryBlock(void *p, DWORD n)
+{
+    if (!p || !n || n > 64 * 1024 /* WER_MAX_MEM_BLOCK_SIZE */) return wer_invalidarg;
+    return wer_add(wer_regs, 512, { p, n, {}, nullptr }, wer_same_block);
+}
+static WINAPI LONG tt_WerUnregisterMemoryBlock(void *p) { return wer_remove(wer_regs, { p, 0, {}, nullptr }, wer_same_block); }
+/* type: WerRegFileTypeUserDocument 1, WerRegFileTypeOther 2; flags: WER_FILE_DELETE_WHEN_DONE 1, ANONYMOUS_DATA 2, COMPRESSED 4 */
+static WINAPI LONG tt_WerRegisterFile(const WCHAR *f, int t, DWORD fl)
+{
+    if (!f || !*f || tt_wcslen(f) >= MAX_PATH || t < 1 || t > 2 || (fl & ~7u)) return wer_invalidarg;
+    return wer_add(wer_regs, 512, { nullptr, 0, (const char16_t *)f, nullptr }, wer_same_file);
+}
+static WINAPI LONG tt_WerUnregisterFile(const WCHAR *f)
+{
+    if (!f) return wer_invalidarg;
+    return wer_remove(wer_regs, { nullptr, 0, (const char16_t *)f, nullptr }, wer_same_file);
+}
 /* WerRegisterCustomMetadata: key/value pairs a report would carry; kept (no report is ever made).
  * Keys are unique (a second registration replaces the value); removing an unknown key is ERROR_NOT_FOUND */
 static pthread_mutex_t wer_meta_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1693,7 +1760,7 @@ TT_EXPORTS("kernel32", kernel32_runtime,
     TT_X(GetNumaNodeProcessorMaskEx), TT_X(GetNumaAvailableMemoryNode), TT_X(GetNumaAvailableMemoryNodeEx), TT_X(GetNumaProximityNodeEx), TT_X(GetNumaProximityNode), TT_X(GetNumaNodeNumberFromHandle),
     TT_X(VirtualAllocExNuma), TT_X(WerRegisterRuntimeExceptionModule), TT_X(WerUnregisterRuntimeExceptionModule), TT_X(WerSetFlags),
     TT_X(WerRegisterCustomMetadata), TT_X(WerUnregisterCustomMetadata), TT_X(QuirkIsEnabled),
-    TT_X(WerRegisterMemoryBlock), TT_X(WerUnregisterMemoryBlock), TT_X(WerRegisterFile), TT_X(CreateMemoryResourceNotification),
+    TT_X(WerRegisterMemoryBlock), TT_X(WerUnregisterMemoryBlock), TT_X(WerRegisterFile), TT_X(WerUnregisterFile), TT_X(WerGetFlags), TT_X(CreateMemoryResourceNotification),
     TT_X(QueryMemoryResourceNotification), TT_X(GetEnabledXStateFeatures), TT_X(InitializeContext), TT_X(InitializeContext2),
     TT_X(CopyContext), TT_X(LocateXStateFeature), TT_X(SetXStateFeaturesMask), TT_X(GetXStateFeaturesMask))
 TT_EXPORTS("ntdll", ntdll_runtime, TT_X(RtlGetEnabledExtendedFeatures))

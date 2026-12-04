@@ -2775,6 +2775,60 @@ static void test_tp_worker_per_job(void)
 typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } KE_USTR;
 static void tt_init_us(KE_USTR *u, const WCHAR *w) { u->Buffer = (WCHAR *)w; u->Length = (USHORT)(wcslen(w) * 2); u->MaximumLength = u->Length + 2; }
 /* IsApiSetImplemented, QuirkIsEnabled, WerRegister/UnregisterCustomMetadata (unresolved before) */
+/* WER registrations: were ignored (S_OK for anything, nothing kept) */
+static void test_wer_registrations(void)
+{
+    HMODULE k = GetModuleHandleA("kernelbase.dll");
+    HRESULT (WINAPI *rmem)(void *, DWORD) = (void *)GetProcAddress(k, "WerRegisterMemoryBlock");
+    HRESULT (WINAPI *umem)(void *) = (void *)GetProcAddress(k, "WerUnregisterMemoryBlock");
+    HRESULT (WINAPI *rfile)(PCWSTR, int, DWORD) = (void *)GetProcAddress(k, "WerRegisterFile");
+    HRESULT (WINAPI *ufile)(PCWSTR) = (void *)GetProcAddress(k, "WerUnregisterFile");
+    HRESULT (WINAPI *rmod)(PCWSTR, void *) = (void *)GetProcAddress(k, "WerRegisterRuntimeExceptionModule");
+    HRESULT (WINAPI *umod)(PCWSTR, void *) = (void *)GetProcAddress(k, "WerUnregisterRuntimeExceptionModule");
+    HRESULT (WINAPI *setf)(DWORD) = (void *)GetProcAddress(k, "WerSetFlags");
+    HRESULT (WINAPI *getf)(HANDLE, DWORD *) = (void *)GetProcAddress(k, "WerGetFlags");
+    CHECK(rmem && umem && rfile && ufile && rmod && umod && setf && getf);
+    CHECK(GetProcAddress(GetModuleHandleA("kernel32.dll"), "WerRegisterMemoryBlock") != NULL);
+    if (!rmem || !umem || !rfile || !ufile || !rmod || !umod || !setf || !getf) return;
+    static char blocks[600];
+    CHECK(rmem(blocks, 16) == S_OK);
+    CHECK(rmem(blocks, 16) == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS));
+    CHECK(rmem(NULL, 16) == E_INVALIDARG && rmem(blocks + 1, 0) == E_INVALIDARG);
+    CHECK(rmem(blocks + 1, 64 * 1024 + 1) == E_INVALIDARG && rmem(blocks + 1, 64 * 1024) == S_OK);   /* WER_MAX_MEM_BLOCK_SIZE */
+    CHECK(umem(blocks + 1) == S_OK && umem(blocks) == S_OK);
+    CHECK(umem(blocks) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) && umem(NULL) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
+    /* files and memory blocks share WER_MAX_REGISTERED_ENTRIES (512) */
+    CHECK(rfile(L"C:\\game\\log.txt", 2 /* WerRegFileTypeOther */, 1 /* WER_FILE_DELETE_WHEN_DONE */) == S_OK);
+    CHECK(rfile(L"c:\\GAME\\LOG.TXT", 1, 0) == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS));
+    CHECK(rfile(NULL, 1, 0) == E_INVALIDARG && rfile(L"", 1, 0) == E_INVALIDARG);
+    CHECK(rfile(L"x", 0, 0) == E_INVALIDARG && rfile(L"x", 3, 0) == E_INVALIDARG && rfile(L"x", 1, 8) == E_INVALIDARG);
+    int n = 0;
+    while (n < 600 && rmem(blocks + n, 1) == S_OK) n++;
+    CHECK(n == 511);
+    CHECK(rmem(blocks + n, 1) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
+    CHECK(rfile(L"C:\\other.txt", 2, 0) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
+    while (n--) CHECK(umem(blocks + n) == S_OK);
+    CHECK(ufile(L"C:\\GAME\\log.txt") == S_OK && ufile(L"C:\\game\\log.txt") == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
+    /* runtime exception modules: the (dll, context) pair, at most 16 */
+    int ctx[17];
+    for (int i = 0; i < 16; i++) CHECK(rmod(L"C:\\clr\\mscordacwks.dll", &ctx[i]) == S_OK);
+    CHECK(rmod(L"C:\\clr\\mscordacwks.dll", &ctx[16]) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
+    CHECK(rmod(L"C:\\clr\\mscordacwks.dll", &ctx[0]) == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS));
+    CHECK(rmod(NULL, ctx) == E_INVALIDARG && umod(NULL, ctx) == E_INVALIDARG);
+    CHECK(umod(L"C:\\clr\\other.dll", &ctx[0]) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
+    for (int i = 0; i < 16; i++) CHECK(umod(L"c:\\CLR\\mscordacwks.dll", &ctx[i]) == S_OK);
+    CHECK(umod(L"C:\\clr\\mscordacwks.dll", &ctx[0]) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
+    /* flags round-trip through WerGetFlags */
+    DWORD f = 0xdead;
+    CHECK(setf(2 /* WER_FAULT_REPORTING_FLAG_QUEUE */ | 4) == S_OK);
+    CHECK(getf(GetCurrentProcess(), &f) == S_OK && f == 6);
+    HANDLE self = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+    f = 0; CHECK(self && getf(self, &f) == S_OK && f == 6);
+    if (self) CloseHandle(self);
+    CHECK(getf(GetCurrentProcess(), NULL) == E_INVALIDARG);
+    CHECK(setf(0) == S_OK && getf(GetCurrentProcess(), &f) == S_OK && f == 0);
+}
+
 static void test_apiset_quirks_wer(void)
 {
     HMODULE k = GetModuleHandleA("kernelbase.dll");
@@ -2836,6 +2890,7 @@ static void test_apiset_quirks_wer(void)
     CHECK(unreg(L"Build") == S_OK);
     CHECK(unreg(L"Build") == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
     CHECK(unreg(NULL) == E_INVALIDARG);
+    test_wer_registrations();
 }
 
 /* ---- SetConsoleCtrlHandler / GenerateConsoleCtrlEvent: bug: handlers were never registered or called ---- */
