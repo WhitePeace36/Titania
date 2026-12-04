@@ -18,6 +18,8 @@
 #include <deque>
 #include <vector>
 
+void tt_mutex_give_back(tt_object *o, bool abandoned);   /* sync.cpp: the owner releases it once; abandoned: WAIT_ABANDONED for the next */
+
 namespace {
 
 template <class F> F k32(const char *name) { return (F)tt_builtin_lookup("kernel32", name); }
@@ -438,16 +440,29 @@ void waiter_fire_locked(waiter *t, int i, DWORD result, int64_t now, std::vector
     if (w->handle) t->stale.push_back(w->handle);
     w->handle = nullptr; w->wt = nullptr;
 }
-/* undoes what a satisfied wait took from h (the waiter's own duplicate) */
-void give_back_signal(HANDLE h, uint8_t kind)
+/* undoes what a satisfied wait took from h (the waiter's own duplicate). Through the objects, not SetEvent/
+ * ReleaseSemaphore (review 237 L2: those need EVENT_MODIFY_STATE/SEMAPHORE_MODIFY_STATE, and a wait on a handle
+ * opened with SYNCHRONIZE only must not lose its signal); abandoned: a mutex nobody got stays abandoned (237 L1) */
+void give_back_signal(HANDLE h, uint8_t kind, bool abandoned = false)
 {
-    typedef BOOL (WINAPI *RelSem_fn)(HANDLE, LONG, LONG *);
-    static Handle_fn rm = k32<Handle_fn>("ReleaseMutex"), se = k32<Handle_fn>("SetEvent");
-    static RelSem_fn rs = k32<RelSem_fn>("ReleaseSemaphore");
     switch (kind) {
-    case GB_MUTEX: rm(h); break;
-    case GB_EVENT: se(h); break;
-    case GB_SEMAPHORE: rs(h, 1, nullptr); break;
+    case GB_MUTEX:
+        if (tt::Ref o = tt::handle(h, TT_OBJ_MUTEX)) tt_mutex_give_back(o.get(), abandoned);
+        break;
+    case GB_EVENT:
+        if (tt::Ref o = tt::handle(h, TT_OBJ_EVENT)) tt_event_set(o.get());
+        break;
+    case GB_SEMAPHORE:
+        if (tt::Ref o = tt::handle(h, TT_OBJ_SEMAPHORE)) {
+            tt_obj_lock(o.get()); tt_shobj_lock(o.get());
+            tt_sem_state *st = tt_sms(o.get());
+            bool more = st->count < st->max;   /* (released up to the maximum meanwhile: that count stands for it) */
+            if (more) { st->count++; tt_obj_wake_locked(o.get()); }
+            tt_shobj_unlock(o.get());
+            if (more && o->sh) tt_shobj_notify(o.get());
+            tt_obj_unlock(o.get());
+        }
+        break;
     case GB_TIMER:
         if (tt::Ref o = tt::handle(h, TT_OBJ_TIMER)) {   /* a synchronization timer: signalled again, as it was */
             tt_obj_lock(o.get()); tt_shobj_lock(o.get());
@@ -464,10 +479,10 @@ DWORD WINAPI waiter_main(void *arg)
 {
     waiter *t = (waiter *)arg;
     static WaitMulti_fn wmo = k32<WaitMulti_fn>("WaitForMultipleObjects");
-    static WaitOne_fn wso = k32<WaitOne_fn>("WaitForSingleObject");
     static Handle_fn ch = k32<Handle_fn>("CloseHandle");
     HANDLE hs[WAITER_MAX + 1]; uint64_t ids[WAITER_MAX + 1]; uint8_t kinds[WAITER_MAX + 1];
     std::vector<fired> fire; std::vector<HANDLE> stale;
+    int no_progress = 0;   /* failed multi-object waits in a row with no handle found */
     pthread_mutex_lock(&wq_lock);
     for (;;) {
         stale.swap(t->stale);
@@ -504,24 +519,34 @@ DWORD WINAPI waiter_main(void *arg)
             }
             /* disarmed or re-armed meanwhile: nobody gets this signal; give back what the wait consumed (bug, 235 L1:
              * an auto-reset event or a semaphore count was lost, and an app re-arming on it hung) */
-            for (int k = 1; k < cnt; k++) if (ids[k] == id) { give_back_signal(hs[k], kinds[k]); break; }
+            for (int k = 1; k < cnt; k++) if (ids[k] == id) { give_back_signal(hs[k], kinds[k], result == WAIT_ABANDONED_0); break; }
         };
         if (r >= WAIT_OBJECT_0 + 1 && r < WAIT_OBJECT_0 + (DWORD)cnt) fire_id(ids[r - WAIT_OBJECT_0], WAIT_OBJECT_0);
         /* an abandoned mutex: WAIT_ABANDONED_0 (bug: reported as WAIT_TIMEOUT) */
         else if (r >= WAIT_ABANDONED_0 + 1 && r < WAIT_ABANDONED_0 + (DWORD)cnt) fire_id(ids[r - WAIT_ABANDONED_0], WAIT_ABANDONED_0);
         else if (r == WAIT_FAILED) {
-            /* an object that cannot be waited for fails the whole wait: find it; it only times out (bug: a failed wait
-             * was reported as a timeout) */
+            /* an object that cannot be waited for fails the whole wait: find it, each handle alone through the same
+             * multi-object wait (review 235 L5: WaitForSingleObject accepts handles the multi-object wait rejects, and
+             * none was found: a 1 kHz poll for good); it only times out (bug: a failed wait was reported as a timeout) */
             bool progress = false;
             for (int k = 1; k < cnt; k++) {
-                DWORD s = wso(hs[k], 0);
+                DWORD s = wmo(1, &hs[k], FALSE, 0);
                 if (s == WAIT_FAILED) {
                     progress = true;
                     for (int i = 0; i < t->n; i++) if (t->ents[i]->id == ids[k] && t->ents[i]->handle == hs[k]) { t->stale.push_back(hs[k]); t->ents[i]->handle = nullptr; }
                 } else if (s == WAIT_OBJECT_0 || s == WAIT_ABANDONED_0) { progress = true; fire_id(ids[k], s); }
             }
-            if (!progress) { pthread_mutex_unlock(&wq_lock); usleep(1000); pthread_mutex_lock(&wq_lock); }   /* no spin */
-        }
+            if (!progress && ++no_progress >= 50) {
+                /* still failing as a whole, every handle fine alone (a transient failure that lasts): this snapshot's
+                 * waits only time out from now on, rather than polling for good */
+                tt_log("threadpool: a wait on %d handles keeps failing; they only time out\n", cnt - 1);
+                for (int k = 1; k < cnt; k++)
+                    for (int i = 0; i < t->n; i++) if (t->ents[i]->id == ids[k] && t->ents[i]->handle == hs[k]) { t->stale.push_back(hs[k]); t->ents[i]->handle = nullptr; }
+                progress = true;
+            }
+            if (progress) no_progress = 0;
+            else { pthread_mutex_unlock(&wq_lock); usleep(1000); pthread_mutex_lock(&wq_lock); }   /* no spin */
+        } else no_progress = 0;
         uint64_t due[WAITER_MAX]; int nd = 0;   /* timeouts (by id: a fired registered wait moves to the end) */
         for (int i = 0; i < t->n; i++) if (t->ents[i]->deadline <= now) due[nd++] = t->ents[i]->id;
         for (int d = 0; d < nd; d++) for (int i = 0; i < t->n; i++) if (t->ents[i]->id == due[d]) { waiter_fire_locked(t, i, WAIT_TIMEOUT, now, fire); break; }
@@ -1006,6 +1031,15 @@ static WINAPI BOOL tt_UnregisterWaitEx(HANDLE wait, HANDLE completion)
     if (completion == (HANDLE)(LONG_PTR)-1 && tp_current != &w->owner) {
         wait_shutdown(w);
         close_wait(&w->owner);
+        return TRUE;
+    }
+    if (completion == (HANDLE)(LONG_PTR)-1) {
+        /* the blocking form from its own callback: a fire queued meanwhile (a repeating wait re-arms while its callback
+         * runs) is dropped, it must not run after the unregister anyway, and the call succeeds (review 235 L2: FALSE
+         * with ERROR_IO_PENDING, which callers of the blocking form take as a failure). It cannot wait for itself. */
+        wait_shutdown(w);
+        cancel_queued(&w->owner);
+        close_async(&w->owner);   /* may free l and w */
         return TRUE;
     }
     if (completion != (HANDLE)(LONG_PTR)-1) w->owner.done_event = completion;

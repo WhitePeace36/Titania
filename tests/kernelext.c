@@ -3460,6 +3460,101 @@ static void tpw_signal(int kind, HANDLE h)
     else if (kind == 2) ReleaseMutex(h);   /* the test thread owns it */
     else SetWaitableTimer(h, &due, 0, NULL, NULL, FALSE);
 }
+/* review 237 L1: an abandoned mutex the waiter took for a wait disarmed meanwhile stays abandoned (bug: given back
+ * with ReleaseMutex, the next owner saw WAIT_OBJECT_0) */
+static HANDLE tpa_got, tpa_go;
+static DWORD WINAPI tpa_hold(void *m) { WaitForSingleObject((HANDLE)m, INFINITE); SetEvent(tpa_got); WaitForSingleObject(tpa_go, 5000); return 0; }   /* then abandons it */
+/* review 235 L2: UnregisterWaitEx(INVALID_HANDLE_VALUE) from the wait's own callback while a second fire is queued or
+ * running: TRUE (bug: FALSE with ERROR_IO_PENDING, a failure for callers of the blocking form); a queued one never runs */
+static HANDLE uw_rw, uw_ev, uw_release, uw_done;
+static volatile LONG uw_calls, uw_ret = -1, uw_err, uw_after;
+static void CALLBACK uw_cb(void *ctx, BOOLEAN fired)
+{
+    (void)ctx; (void)fired;
+    if (InterlockedIncrement(&uw_calls) != 1) { WaitForSingleObject(uw_release, 3000); return; }
+    SetEvent(uw_ev);   /* the re-armed wait fires again: queued, or running on another worker */
+    Sleep(100);
+    SetLastError(0xdeadbeef);
+    uw_ret = UnregisterWaitEx(uw_rw, INVALID_HANDLE_VALUE);
+    uw_err = GetLastError();
+    uw_after = uw_calls;
+    SetEvent(uw_done);
+}
+static void test_tp_wait_followups(BOOL (WINAPI *set_ex)(PTP_WAIT, HANDLE, PFILETIME, void *))
+{
+    HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    PTP_WAIT w = CreateThreadpoolWait(tpw_cb, done, NULL);
+    /* 1. abandoned mutex, disarmed right after its owner died */
+    HANDLE m = CreateMutexW(NULL, FALSE, NULL);
+    tpa_got = CreateEventW(NULL, FALSE, FALSE, NULL); tpa_go = CreateEventW(NULL, FALSE, FALSE, NULL);
+    int cancelled = 0, fired = 0, bad = 0;
+    for (int it = 0; it < 200 && !bad; it++) {
+        HANDLE t = CreateThread(NULL, 0, tpa_hold, m, 0, NULL);
+        CHECK(WaitForSingleObject(tpa_got, 3000) == WAIT_OBJECT_0);
+        tpw_last_result = -1;
+        ResetEvent(done);
+        SetThreadpoolWait(w, m, NULL);
+        SetEvent(tpa_go);
+        WaitForSingleObject(t, 3000); CloseHandle(t);
+        if (set_ex(w, NULL, NULL, NULL)) {
+            cancelled++;
+            DWORD r = WaitForSingleObject(m, 2000);
+            if (r != WAIT_ABANDONED_0) { bad++; printf("abandoned mutex, wait cancelled: the next owner got %lu (%d)\n", r, it); }
+        } else {
+            fired++;
+            if (WaitForSingleObject(done, 2000) != WAIT_OBJECT_0 || tpw_last_result != WAIT_ABANDONED_0) { bad++; printf("abandoned mutex: callback result %ld (%d)\n", tpw_last_result, it); }
+            DWORD r = WaitForSingleObject(m, 2000);
+            if (r != WAIT_OBJECT_0) { bad++; printf("abandoned mutex, fired: the next owner got %lu (%d)\n", r, it); }
+        }
+        ReleaseMutex(m);
+        WaitForThreadpoolWaitCallbacks(w, FALSE);
+    }
+    CHECK(!bad && cancelled + fired == 200);
+    CHECK(WaitForSingleObject(m, 0) == WAIT_OBJECT_0 && ReleaseMutex(m) && !ReleaseMutex(m));   /* owned once, not more */
+    CloseHandle(m); CloseHandle(tpa_got); CloseHandle(tpa_go);
+
+    /* 2. handles opened with SYNCHRONIZE only (cross-process events): a signal the waiter took for a cancelled wait
+     * is still given back (review 237 L2: through SetEvent/ReleaseSemaphore, which need the MODIFY_STATE right) */
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, L"tt_kernelext_tpw_sync_ev"), sem = CreateSemaphoreW(NULL, 0, 1, L"tt_kernelext_tpw_sync_sem");
+    HANDLE evs = OpenEventW(SYNCHRONIZE, FALSE, L"tt_kernelext_tpw_sync_ev"), sems = OpenSemaphoreW(SYNCHRONIZE, FALSE, L"tt_kernelext_tpw_sync_sem");
+    CHECK(evs && sems);
+    int lost = 0;
+    for (int kind = 0; kind < 2 && evs && sems; kind++) {
+        HANDLE h = kind ? sem : ev, hs = kind ? sems : evs;
+        for (int it = 0; it < 200 && !lost; it++) {
+            ResetEvent(done);
+            SetThreadpoolWait(w, hs, NULL);
+            if (kind) ReleaseSemaphore(h, 1, NULL); else SetEvent(h);
+            if (set_ex(w, NULL, NULL, NULL)) { if (WaitForSingleObject(h, 2000) != WAIT_OBJECT_0) { lost++; printf("SYNCHRONIZE-only %s: signal lost (%d)\n", kind ? "semaphore" : "event", it); } }
+            else if (WaitForSingleObject(done, 2000) != WAIT_OBJECT_0) lost++;
+            CHECK(WaitForSingleObject(h, 0) == WAIT_TIMEOUT);   /* no extra count */
+            WaitForThreadpoolWaitCallbacks(w, FALSE);
+        }
+    }
+    CHECK(!lost);
+    LONG prev = -1;   /* the semaphore's maximum still holds */
+    CHECK(ReleaseSemaphore(sem, 1, &prev) && prev == 0 && !ReleaseSemaphore(sem, 1, NULL) && GetLastError() == ERROR_TOO_MANY_POSTS);
+    CloseHandle(evs); CloseHandle(sems); CloseHandle(ev); CloseHandle(sem);
+    SetThreadpoolWait(w, NULL, NULL);
+    WaitForThreadpoolWaitCallbacks(w, TRUE);
+    CloseThreadpoolWait(w);
+
+    /* 3. UnregisterWaitEx(INVALID_HANDLE_VALUE) from its own callback with a second fire outstanding */
+    uw_ev = CreateEventW(NULL, FALSE, FALSE, NULL); uw_release = CreateEventW(NULL, TRUE, FALSE, NULL); uw_done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    uw_calls = 0; uw_ret = -1; uw_err = 0; uw_after = 0;
+    CHECK(RegisterWaitForSingleObject(&uw_rw, uw_ev, uw_cb, NULL, INFINITE, 0));
+    SetEvent(uw_ev);
+    CHECK(WaitForSingleObject(uw_done, 5000) == WAIT_OBJECT_0);
+    if (uw_ret != TRUE) printf("UnregisterWaitEx(INVALID_HANDLE_VALUE) from its callback: %ld, error %lu\n", uw_ret, uw_err);
+    CHECK(uw_ret == TRUE);
+    SetEvent(uw_release);   /* a second callback already running ends */
+    Sleep(100);
+    SetEvent(uw_ev);        /* unregistered: no callback */
+    Sleep(50);
+    CHECK(uw_calls == uw_after && uw_after <= 2);
+    CloseHandle(uw_ev); CloseHandle(uw_release); CloseHandle(uw_done);
+    CloseHandle(done);
+}
 static void test_tp_wait_give_back(BOOL (WINAPI *set_ex)(PTP_WAIT, HANDLE, PFILETIME, void *))
 {
     static const char *names[] = { "auto-reset event", "semaphore", "mutex", "synchronization timer" };
@@ -3715,6 +3810,7 @@ static void test_tp_waits(void)
     CloseThreadpoolWait(pw);
     CloseHandle(ev); CloseHandle(done);
     test_tp_wait_give_back(set_ex);
+    test_tp_wait_followups(set_ex);
 }
 
 int main(int argc, char **argv)

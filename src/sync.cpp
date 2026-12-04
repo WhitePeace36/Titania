@@ -1579,6 +1579,28 @@ static WINAPI BOOL tt_ReleaseMutex(HANDLE h)
     return ok;
 }
 
+/* the threadpool's waiter gives back a mutex its wait acquired for nobody (threadpool.cpp): released by the waiter
+ * thread, its owner; abandoned again if the wait took it abandoned, so the next owner still sees WAIT_ABANDONED
+ * (review 237 L1: ReleaseMutex cleared it) */
+void tt_mutex_give_back(tt_object *o, bool abandoned)
+{
+    tt_thread *me = tt_current();
+    bool freed = false, changed = false;
+    olock(o); plock(o);
+    tt_mutex_state *m = tt_mxs(o);
+    if (m->owner == me->tid && --m->recursion == 0) {
+        m->owner = 0;
+        m->abandoned = abandoned;
+        freed = own_unlink(me, o);
+        if (o->wait_head) wake_locked(o);
+        changed = true;
+    }
+    punlock(o);
+    if (changed && o->sh) ms_page_notify(o);
+    ounlock(o);
+    if (freed) oref_drop(o);   /* the owned list's reference */
+}
+
 static WINAPI HANDLE u8_CreateSemaphore(void *sa, LONG init, LONG max, LPCSTR name)
 {
     if (max <= 0 || init < 0 || init > max) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
