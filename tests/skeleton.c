@@ -76,8 +76,9 @@ static void fresh(void)
     CHECK(f != NULL);
     if (f) {
         char b[16384]; size_t r = fread(b, 1, sizeof b - 1, f); b[r] = 0; fclose(f);
-        CHECK(strstr(b, "\r\nhttp               80/tcp") != NULL);
-        CHECK(strstr(b, "\r\nhttps             443/tcp") != NULL);
+        CHECK(strstr(b, "\r\nhttp            80/tcp\r\n") != NULL);
+        CHECK(strstr(b, "\r\nhttps           443/tcp\r\n") != NULL);
+        CHECK(strstr(b, "MCom") == NULL);   /* port numbers only, no text of Windows' file */
     }
     /* 32-bit view of the file system: drivers\etc is not redirected, SysWOW64 has its own folders */
     CHECK(is_file("C:\\Windows\\System32\\drivers\\etc\\hosts"));
@@ -113,6 +114,42 @@ static void fresh(void)
     DWORD d = 99;
     CHECK(get_sz(HKEY_LOCAL_MACHINE, p, "ProfileImagePath", 0, v, sizeof v) == ERROR_SUCCESS && !_stricmp(v, w));
     CHECK(get_dword(HKEY_LOCAL_MACHINE, p, "State", &d) == ERROR_SUCCESS && d == 0);
+    CHECK(get_dword(HKEY_LOCAL_MACHINE, p, "FullProfile", &d) == ERROR_SUCCESS && d == 1);
+    /* "Sid": the binary form of the token's SID (programs find a profile by it); ProfileList is shared, so the
+     * 32-bit view has it too */
+    {
+        HANDLE tok; BYTE tu[256], sb[128]; DWORD len = 0, sn = sizeof sb, st = 0;
+        CHECK(RegGetValueA(HKEY_LOCAL_MACHINE, p, "Sid", RRF_RT_REG_BINARY | RRF_SUBKEY_WOW6432KEY, &st, sb, &sn) == ERROR_SUCCESS && st == REG_BINARY);
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+            CHECK(GetTokenInformation(tok, TokenUser, tu, sizeof tu, &len));
+            PSID us = ((TOKEN_USER *)tu)->User.Sid;
+            CHECK(sn == GetLengthSid(us) && IsValidSid((PSID)sb) && EqualSid((PSID)sb, us));
+            CloseHandle(tok);
+        }
+        /* too small a buffer: ERROR_MORE_DATA and the size needed */
+        DWORD small = 4;
+        CHECK(RegGetValueA(HKEY_LOCAL_MACHINE, p, "Sid", RRF_RT_REG_BINARY, NULL, sb, &small) == ERROR_MORE_DATA && small == sn);
+    }
+    /* the system profiles of a fresh Windows: LocalSystem (Flags 12, its binary SID), LocalService, NetworkService */
+    static const char *const LIST = "Software\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\";
+    snprintf(p, sizeof p, "%sS-1-5-18", LIST);
+    CHECK(get_sz(HKEY_LOCAL_MACHINE, p, "ProfileImagePath", 0, v, sizeof v) == ERROR_SUCCESS && !strcmp(v, "%systemroot%\\system32\\config\\systemprofile"));
+    CHECK(get_dword(HKEY_LOCAL_MACHINE, p, "Flags", &d) == ERROR_SUCCESS && d == 12);
+    {
+        BYTE sb[64]; DWORD sn = sizeof sb; PSID sys = NULL;
+        CHECK(ConvertStringSidToSidA("S-1-5-18", &sys));
+        CHECK(RegGetValueA(HKEY_LOCAL_MACHINE, p, "Sid", RRF_RT_REG_BINARY, NULL, sb, &sn) == ERROR_SUCCESS && sys && sn == GetLengthSid(sys) && EqualSid((PSID)sb, sys));
+        LocalFree(sys);
+    }
+    snprintf(p, sizeof p, "%sS-1-5-19", LIST);
+    CHECK(get_sz(HKEY_LOCAL_MACHINE, p, "ProfileImagePath", 0, v, sizeof v) == ERROR_SUCCESS && !strcmp(v, "%systemroot%\\ServiceProfiles\\LocalService"));
+    snprintf(p, sizeof p, "%sS-1-5-20", LIST);
+    CHECK(get_sz(HKEY_LOCAL_MACHINE, p, "ProfileImagePath", RRF_SUBKEY_WOW6432KEY, v, sizeof v) == ERROR_SUCCESS && !strcmp(v, "%systemroot%\\ServiceProfiles\\NetworkService"));
+    CHECK(get_dword(HKEY_LOCAL_MACHINE, p, "State", &d) == ERROR_SUCCESS && d == 0);
+    /* cmd, reg, regedit: the builtins' stub files where Windows has the programs */
+    static const char *const progs[] = { "C:\\Windows\\System32\\cmd.exe", "C:\\Windows\\System32\\reg.exe", "C:\\Windows\\regedit.exe",
+                                         "C:\\Windows\\SysWOW64\\cmd.exe", "C:\\Windows\\SysWOW64\\regedit.exe" };
+    for (size_t i = 0; i < sizeof progs / sizeof *progs; i++) if (!is_file(progs[i])) { printf("FAIL: no file %s\n", progs[i]); fails++; }
     CHECK(get_sz(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList", "ProfilesDirectory", 0, v, sizeof v) == ERROR_SUCCESS &&
           !strcmp(v, "%SystemDrive%\\users"));
     CHECK(get_dword(HKEY_LOCAL_MACHINE, "System\\Setup", "SystemSetupInProgress", &d) == ERROR_SUCCESS && d == 0);

@@ -34,7 +34,12 @@ files too, created by `src/skeleton.cpp` from `prefix_init`), applied once per v
 `HKLM\SECURITY\Runtime` `Skeleton`, the files' `.titania-skeleton`), so existing prefixes get new entries at
 their first start. An entry marked `@seed` is made by other code, `@<topic>`/`@redist`/`@gap` by pending work, a
 redistributable or nobody yet; `titania --check-prefix [prefix]` lists what a prefix lacks (loads the registry
-without defaults, writes nothing; exit 1 when something Titania provides is missing).
+without defaults and read-only: log, lock and registry.gen are opened O_RDONLY or not at all, so a read-only or
+another user's prefix is checked as it is; exit 1 when something Titania provides is missing; entries behind a
+symbolic link, which the start never creates, are listed as "linked"). The stamps include the user name: two users
+or two Titania builds alternating on one prefix re-run the pass at each switch (harmless, nothing is overwritten).
+A prefix whose root is not writable gets no walk at all; folders that cannot be created for lack of permission
+are not retried at every start.
 
 ## WOW64 views
 

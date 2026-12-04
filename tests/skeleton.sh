@@ -3,6 +3,9 @@
 #  1. A fresh prefix has every entry Titania provides: --check-prefix reports nothing missing, tests/skeleton.c sees
 #     the folders, drivers\etc files and registry entries through the APIs.
 #  2. A second start changes nothing (no file, no registry write); --check-prefix writes nothing.
+#  Edge cases: --check-prefix creates nothing and reads a read-only prefix's log; links (a user folder linked out, a
+#     dangling one, a linked file), a file where a folder is listed, a folder without write permission, two starts at
+#     once, a prefix path with spaces, a 20-character user name.
 #  3. An existing prefix of an older list (the test hook TITANIA_TEST_SKELETON_VERSION) that lacks entries gets them at
 #     the first start of this list, once; the user's files and values stay as they are.
 # Run from the repository root: tests/skeleton.sh [build-dir]. Prints SKELETON SH OK.
@@ -52,6 +55,81 @@ mkdir -p "$T/outside" "$P/drive_c" && ln -s "$T/outside" "$P/drive_c/Program Fil
 TITANIA_PREFIX=$P "$R" "$(dirname "$EXE")/hello.exe" >"$T/link.txt" 2>&1
 [ -z "$(ls -A "$T/outside")" ] || { ls -A "$T/outside"; fail "created through a link out of the prefix"; }
 [ -d "$P/drive_c/Program Files/Common Files" ] || fail "with a linked folder: the others are created"
+
+# ---- --check-prefix is read-only (M1): a prefix without a registry gets no lock, gen or log file; a read-only prefix
+# whose log has records not yet folded into the snapshot is checked as the writable one (the log is read)
+P=$T/bare
+mkdir -p "$P/drive_c"
+snapall() { (cd "$1" && find . -printf '%p %y %s %T@ %m\n' | sort); }
+snapall "$P" >"$T/b1.txt"
+"$R" --check-prefix "$P" >"$T/cb.txt" 2>&1; rc=$?
+snapall "$P" >"$T/b2.txt"
+cmp -s "$T/b1.txt" "$T/b2.txt" || { diff "$T/b1.txt" "$T/b2.txt" | head; fail "--check-prefix of a prefix without a registry created files"; }
+[ $rc = 1 ] && grep -q '^MISSING  value HKLM\\SYSTEM\\Setup | SystemSetupInProgress$' "$T/cb.txt" || { tail -5 "$T/cb.txt"; fail "--check-prefix of a bare prefix: exit 1 with the registry missing (got $rc)"; }
+P=$T/rolog
+TITANIA_PREFIX=$P "$R" "$EXE" >"$T/r1.txt" 2>&1 || { cat "$T/r1.txt"; fail "rolog: fresh start"; }
+# a record not yet folded into the snapshot (a process still running, or one that crashed): the value deleted
+printf 'V 1 "System\\\\Setup" "SystemSetupInProgress"\n' >>"$P/system.reg.log"
+"$R" --check-prefix "$P" | grep -v '^prefix ' >"$T/rw.txt" 2>&1
+chmod -R a-w "$P"
+snapall "$P" >"$T/r3.txt"
+"$R" --check-prefix "$P" | grep -v '^prefix ' >"$T/ro.txt" 2>&1
+snapall "$P" >"$T/r4.txt"
+grep -q '^MISSING  value HKLM\\SYSTEM\\Setup | SystemSetupInProgress$' "$T/rw.txt" || fail "rolog: the writable check does not list the removed value"
+cmp -s "$T/rw.txt" "$T/ro.txt" || { diff "$T/rw.txt" "$T/ro.txt" | head; fail "--check-prefix of a read-only prefix differs from the writable one (log not applied?)"; }
+cmp -s "$T/r3.txt" "$T/r4.txt" || fail "--check-prefix changed a read-only prefix"
+# a start on the read-only prefix: works (hello.exe exits 7) (the skeleton walk is skipped: no stamp can be written)
+TITANIA_PREFIX=$P "$R" "$(dirname "$EXE")/hello.exe" >"$T/r5.txt" 2>&1; [ $? = 7 ] || { tail -5 "$T/r5.txt"; fail "a start on a read-only prefix"; }
+chmod -R u+w "$P"
+
+# ---- the user's folders linked out of the prefix (Wine-, Steam-made prefixes), a dangling link, a file in a file's place
+# linked, a file where a folder is listed; a prefix path with spaces and a 20-character user name with . and -
+U=skel.test-user-20chr
+P="$T/with space/pfx"
+H="$T/home dir"
+mkdir -p "$P/drive_c/users/$U" "$H/Desktop" "$H/Public" "$P/drive_c/windows/system32/drivers/etc" "$P/drive_c/windows/system32"
+echo 'host file' >"$H/hosts"
+ln -s "$H/Desktop" "$P/drive_c/users/$U/Desktop"
+ln -s "$H/no-such-music" "$P/drive_c/users/$U/Music"
+ln -s "$H/Public" "$P/drive_c/users/Public"
+ln -s "$H/hosts" "$P/drive_c/windows/system32/drivers/etc/hosts"
+echo 'not a folder' >"$P/drive_c/windows/system32/spool"
+export TITANIA_USERNAME=$U
+TITANIA_PREFIX=$P "$R" "$(dirname "$EXE")/hello.exe" >"$T/l1.txt" 2>&1; [ $? = 7 ] || { tail -5 "$T/l1.txt"; fail "links: start"; }
+[ -z "$(find "$H/Desktop" "$H/Public" -mindepth 1)" ] || { ls -AR "$H"; fail "links: created through a link"; }
+[ "$(cat "$H/hosts")" = 'host file' ] && [ ! -e "$H/no-such-music" ] || fail "links: a link's target changed or created"
+[ -f "$P/drive_c/windows/system32/spool" ] && [ "$(cat "$P/drive_c/windows/system32/spool")" = 'not a folder' ] || fail "links: the file in a folder's place changed"
+[ -f "$P/.titania-skeleton" ] || fail "links: no stamp (the walk would repeat at every start)"
+[ -d "$P/drive_c/users/$U/Documents" ] || fail "links: the other folders of the user are created"
+"$R" --check-prefix "$P" >"$T/l2.txt" 2>&1; rc=$?
+[ $rc = 0 ] && ! grep -q '^MISSING' "$T/l2.txt" || { grep -v '^absent' "$T/l2.txt"; fail "links: --check-prefix exit 0, nothing missing (got $rc)"; }
+for e in "dir   C:\\\\users\\\\$U\\\\Music " 'dir   C:\\users\\Public\\Music ' 'dir   C:\\users\\Public\\Documents '; do
+    grep -q "^linked   $e(behind a symbolic link, left alone)" "$T/l2.txt" || fail "links: no linked line for $e"
+done
+grep -q "linked   dir   C:\\\\users\\\\$U\\\\Desktop" "$T/l2.txt" && fail "links: a link to an existing folder is the folder (not 'linked')"
+grep -q '^differs  dir   C:\\Windows\\System32\\spool: a file (left alone)' "$T/l2.txt" &&
+    grep -q '^differs  dir   C:\\Windows\\System32\\spool\\drivers: below the file spool (left alone)' "$T/l2.txt" || { grep spool "$T/l2.txt"; fail "links: the file in a folder's place"; }
+unset TITANIA_USERNAME
+
+# ---- a folder the user cannot write (EACCES): not retried at every start; the stamp is written
+P=$T/noperm
+mkdir -p "$P/drive_c/users/Public"
+chmod a-w "$P/drive_c/users/Public"
+TITANIA_PREFIX=$P "$R" "$(dirname "$EXE")/hello.exe" >"$T/n1.txt" 2>&1; [ $? = 7 ] || { tail -5 "$T/n1.txt"; fail "noperm: start"; }
+[ -f "$P/.titania-skeleton" ] || fail "noperm: no stamp: every start would walk again"
+"$R" --check-prefix "$P" >"$T/n2.txt" 2>&1; rc=$?
+[ $rc = 1 ] && grep -q '^MISSING  dir   C:\\users\\Public\\Music$' "$T/n2.txt" || fail "noperm: --check-prefix lists the folder it could not create (exit $rc)"
+chmod u+w "$P/drive_c/users/Public"
+
+# ---- two starts on a fresh prefix at once
+P=$T/race
+TITANIA_PREFIX=$P "$R" "$(dirname "$EXE")/hello.exe" >"$T/x1.txt" 2>&1 & p1=$!
+TITANIA_PREFIX=$P "$R" "$(dirname "$EXE")/hello.exe" >"$T/x2.txt" 2>&1 & p2=$!
+wait $p1; r1=$?; wait $p2; r2=$?
+[ $r1 = 7 ] && [ $r2 = 7 ] || { cat "$T/x1.txt" "$T/x2.txt" | tail -6; fail "race: both starts exit 7 as hello.exe does (got $r1 $r2)"; }
+[ -f "$P/.titania-skeleton" ] || fail "race: no stamp"
+[ -z "$(find "$P" -name '.tt-skel-*' -o -name '.titania-skeleton.tt-*')" ] || { find "$P" -name '.tt-*'; fail "race: temporary files left"; }
+"$R" --check-prefix "$P" >"$T/x3.txt" 2>&1 || { grep '^MISSING' "$T/x3.txt"; fail "race: --check-prefix"; }
 
 # ---- 3: an existing prefix of an older list
 P=$T/old

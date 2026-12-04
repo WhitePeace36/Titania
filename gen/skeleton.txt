@@ -1,6 +1,8 @@
 # The Windows skeleton: what a fresh Windows 10 22H2 x64 install has that programs commonly look for
 # (directories, loose files, registry keys and values). Names, paths and values only; no Microsoft file is
-# copied (the drivers\etc files below are written for Titania, in the format Windows uses).
+# copied (the drivers\etc files below are written for Titania, in the format Windows uses). Note: Titania's
+# getservbyname/getservbyport and name resolution read the host's /etc/services and /etc/hosts, so edits to these
+# prefix files have no effect (unlike on Windows); the files are here for programs that read them directly.
 #
 # gen/gen_skeleton.py turns this into $(BUILD)/skeleton.inc. src/skeleton.cpp creates the directories and files
 # when a prefix starts (once per version of this list: the stamp file .titania-skeleton), src/registry.cpp the keys
@@ -14,12 +16,16 @@
 #                                           binary (only with DATA "*"); DATA "*": any value (only checked)
 # A trailing "@owner" says who creates the entry instead of the skeleton code (the check still lists it):
 #   @seed   existing Titania code (prefix_init, registry seed_defaults, builtin program stubs): must be there
-#   @212b @216  pending topics (cmd/reg/regedit; system32 DLL files)
+#   @216    a pending topic (system32 DLL files)
 #   @redist installed by a redistributable when a program needs it (not on a fresh Windows either)
 #   @gap    on Windows, nothing in Titania provides it yet
 # Placeholders: {USER} the prefix's user name, {SID} the user's SID. Paths are matched without regard to case;
 # a directory is created with the case written here only when no directory of that name exists.
-# HKLM\Software\Wow6432Node: only keys that are not shared between the registry views (src/registry.cpp sh_software).
+# HKLM\Software\Wow6432Node: only keys that are not shared between the registry views (src/registry.cpp sh_software;
+# the generator refuses shared ones). Paths use Titania's spelling C:\windows, %SystemDrive%\users (registry.cpp
+# SystemRoot); should that move to Windows' C:\Windows, change these together. Binary DATA: hex bytes "01 02 ...",
+# {SIDBIN} (the user's SID), or "*". The stamps include the user name: two users (or two Titania builds) alternating
+# on one prefix re-run the pass at each switch (harmless: nothing existing is overwritten).
 # Nothing Wine-specific (no HKLM\Software\Wine).
 
 # ---------------------------------------------------------------- C:\ProgramData
@@ -209,11 +215,12 @@ file C:\Windows\System32\taskschd.dll @seed
 file C:\Windows\SysWOW64\taskschd.dll @seed
 file C:\Windows\System32\stdole2.tlb @seed
 file C:\Windows\SysWOW64\stdole2.tlb @seed
-file C:\Windows\System32\cmd.exe @212b
-file C:\Windows\SysWOW64\cmd.exe @212b
-file C:\Windows\System32\reg.exe @212b
-file C:\Windows\SysWOW64\reg.exe @212b
-file C:\Windows\regedit.exe @212b
+file C:\Windows\System32\cmd.exe @seed
+file C:\Windows\SysWOW64\cmd.exe @seed
+file C:\Windows\System32\reg.exe @seed
+file C:\Windows\SysWOW64\reg.exe @seed
+file C:\Windows\regedit.exe @seed
+file C:\Windows\SysWOW64\regedit.exe @seed
 file C:\Windows\notepad.exe @gap
 file C:\Windows\System32\notepad.exe @gap
 file C:\Windows\System32\rundll32.exe @gap
@@ -294,6 +301,19 @@ value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList | ProgramDat
 value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{SID} | ProfileImagePath | expand | C:\users\{USER}
 value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{SID} | Flags | dword | 0
 value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{SID} | State | dword | 0
+value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{SID} | FullProfile | dword | 1
+value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{SID} | Sid | binary | {SIDBIN}
+value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-18 | ProfileImagePath | expand | %systemroot%\system32\config\systemprofile
+value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-18 | Flags | dword | 12
+value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-18 | State | dword | 0
+value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-18 | RefCount | dword | 1
+value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-18 | Sid | binary | 01 01 00 00 00 00 00 05 12 00 00 00
+value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-19 | ProfileImagePath | expand | %systemroot%\ServiceProfiles\LocalService
+value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-19 | Flags | dword | 0
+value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-19 | State | dword | 0
+value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-20 | ProfileImagePath | expand | %systemroot%\ServiceProfiles\NetworkService
+value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-20 | Flags | dword | 0
+value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-20 | State | dword | 0
 key HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones\UTC @gap
 value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows | AppInit_DLLs | sz |
 value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows | LoadAppInit_DLLs | dword | 0
@@ -384,6 +404,8 @@ value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | PSModu
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | TEMP | expand | %SystemRoot%\TEMP
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | TMP | expand | %SystemRoot%\TEMP
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment | windir | expand | %SystemRoot%
+# KnownDLLs: a partial list (the common ones; Windows 10 also has clbcatq, gdiplus, IMAGEHLP, MSCTF, NORMALIZ, NSI,
+# PSAPI, SECHOST, Setupapi, wow64*, ...)
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | advapi32 | sz | advapi32.dll
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | combase | sz | combase.dll
 value HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\KnownDLLs | COMDLG32 | sz | COMDLG32.dll
@@ -464,102 +486,101 @@ content networks
 loopback                 127
 end
 content protocol
-# protocol: Internet protocols as named in the Assigned Numbers list, one per line:
-#   <protocol name>  <assigned number>  [aliases...]   [#<comment>]
-ip       0     IP       # Internet protocol
-icmp     1     ICMP     # Internet control message protocol
-ggp      3     GGP      # Gateway-gateway protocol
-tcp      6     TCP      # Transmission control protocol
-egp      8     EGP      # Exterior gateway protocol
-pup      12    PUP      # PARC universal packet protocol
-udp      17    UDP      # User datagram protocol
-hmp      20    HMP      # Host monitoring protocol
-xns-idp  22    XNS-IDP  # Xerox NS IDP
-rdp      27    RDP      # "reliable datagram" protocol
-ipv6     41    IPv6     # Internet protocol IPv6
-ipv6-route  43  IPv6-Route  # Routing header for IPv6
-ipv6-frag   44  IPv6-Frag   # Fragment header for IPv6
-esp      50    ESP      # Encapsulating security payload
-ah       51    AH       # Authentication header
-ipv6-icmp   58  IPv6-ICMP   # ICMP for IPv6
-ipv6-nonxt  59  IPv6-NoNxt  # No next header for IPv6
-ipv6-opts   60  IPv6-Opts   # Destination options for IPv6
-rvd      66    RVD      # MIT remote virtual disk
+# protocol: IP protocol numbers (IANA "Assigned Internet Protocol Numbers"). Format: <name> <number> [aliases]
+ip            0  IP
+icmp          1  ICMP
+ggp           3  GGP
+tcp           6  TCP
+egp           8  EGP
+pup          12  PUP
+udp          17  UDP
+hmp          20  HMP
+xns-idp      22  XNS-IDP
+rdp          27  RDP
+ipv6         41  IPv6
+ipv6-route   43  IPv6-Route
+ipv6-frag    44  IPv6-Frag
+esp          50  ESP
+ah           51  AH
+ipv6-icmp    58  IPv6-ICMP
+ipv6-nonxt   59  IPv6-NoNxt
+ipv6-opts    60  IPv6-Opts
+rvd          66  RVD
 end
 content services
-# services: Internet services and their ports as in the IANA registry, one per line:
-#   <service name>  <port number>/<protocol>  [aliases...]   [#<comment>]
-echo                7/tcp
-echo                7/udp
-discard             9/tcp    sink null
-discard             9/udp    sink null
-systat             11/tcp    users                  #Active users
-daytime            13/tcp
-daytime            13/udp
-qotd               17/tcp    quote                  #Quote of the day
-chargen            19/tcp    ttytst source          #Character generator
-chargen            19/udp    ttytst source          #Character generator
-ftp-data           20/tcp                           #FTP, data
-ftp                21/tcp                           #FTP. control
-ssh                22/tcp                           #SSH Remote Login Protocol
-telnet             23/tcp
-smtp               25/tcp    mail                   #Simple Mail Transfer Protocol
-time               37/tcp    timserver
-time               37/udp    timserver
-nameserver         42/udp    name                   #Host Name Server
-nicname            43/tcp    whois
-domain             53/tcp                           #Domain Name Server
-domain             53/udp                           #Domain Name Server
-bootps             67/udp    dhcps                  #Bootstrap Protocol Server
-bootpc             68/udp    dhcpc                  #Bootstrap Protocol Client
-tftp               69/udp                           #Trivial File Transfer
-gopher             70/tcp
-finger             79/tcp
-http               80/tcp    www www-http           #World Wide Web
-kerberos           88/tcp    krb5 kerberos-sec      #Kerberos
-kerberos           88/udp    krb5 kerberos-sec      #Kerberos
-pop3              110/tcp                           #Post Office Protocol - Version 3
-sunrpc            111/tcp    rpcbind portmap        #SUN Remote Procedure Call
-sunrpc            111/udp    rpcbind portmap        #SUN Remote Procedure Call
-auth              113/tcp    ident tap              #Identification Protocol
-nntp              119/tcp    usenet                 #Network News Transfer Protocol
-ntp               123/udp                           #Network Time Protocol
-epmap             135/tcp    loc-srv                #DCE endpoint resolution
-epmap             135/udp    loc-srv                #DCE endpoint resolution
-netbios-ns        137/tcp    nbname                 #NETBIOS Name Service
-netbios-ns        137/udp    nbname                 #NETBIOS Name Service
-netbios-dgm       138/udp    nbdatagram             #NETBIOS Datagram Service
-netbios-ssn       139/tcp    nbsession              #NETBIOS Session Service
-imap              143/tcp    imap4                  #Internet Message Access Protocol
-snmp              161/udp                           #SNMP
-snmptrap          162/udp    snmp-trap              #SNMP trap
-bgp               179/tcp                           #Border Gateway Protocol
-irc               194/tcp                           #Internet Relay Chat Protocol
-ldap              389/tcp                           #Lightweight Directory Access Protocol
-https             443/tcp    MCom                   #HTTP over TLS/SSL
-https             443/udp    MCom                   #HTTP over TLS/SSL
-microsoft-ds      445/tcp
-microsoft-ds      445/udp
-kpasswd           464/tcp                           # Kerberos (v5)
-kpasswd           464/udp                           # Kerberos (v5)
-isakmp            500/udp    ike                    #Internet Key Exchange
-syslog            514/udp
-printer           515/tcp    spooler
-submission        587/tcp                           #Message submission
-ldaps             636/tcp    sldap                  #LDAP over TLS/SSL
-ftps-data         989/tcp                           #FTP data, over TLS/SSL
-ftps              990/tcp                           #FTP control, over TLS/SSL
-imaps             993/tcp                           #IMAP over TLS/SSL
-pop3s             995/tcp    spop3                  #pop3 protocol over TLS/SSL
-ms-sql-s         1433/tcp                           #Microsoft-SQL-Server
-ms-sql-m         1434/udp                           #Microsoft-SQL-Monitor
-l2tp             1701/udp                           #Layer Two Tunneling Protocol
-pptp             1723/tcp                           #Point-to-point tunnelling protocol
-ssdp             1900/udp
-msft-gc          3268/tcp                           #Microsoft Global Catalog
-ms-wbt-server    3389/tcp                           #MS WBT Server
-ipsec-msft       4500/udp                           #Microsoft IPsec NAT-T
-llmnr            5355/udp                           #LLMNR
-wsd              5357/tcp                           #Web Services for Devices
-wsd              5358/tcp                           #Web Services for Devices
+# services: well-known service names and their port numbers (IANA "Service Name and Transport Protocol Port
+# Number Registry"). Format: <name> <port>/<protocol> [aliases] [#comment]
+echo            7/tcp
+echo            7/udp
+discard         9/tcp
+discard         9/udp
+systat          11/tcp
+daytime         13/tcp
+daytime         13/udp
+qotd            17/tcp
+chargen         19/tcp
+chargen         19/udp
+ftp-data        20/tcp
+ftp             21/tcp
+ssh             22/tcp
+telnet          23/tcp
+smtp            25/tcp
+time            37/tcp
+time            37/udp
+nameserver      42/udp
+nicname         43/tcp
+domain          53/tcp
+domain          53/udp
+bootps          67/udp
+bootpc          68/udp
+tftp            69/udp
+gopher          70/tcp
+finger          79/tcp
+http            80/tcp
+kerberos        88/tcp
+kerberos        88/udp
+pop3            110/tcp
+sunrpc          111/tcp
+sunrpc          111/udp
+auth            113/tcp
+nntp            119/tcp
+ntp             123/udp
+epmap           135/tcp
+epmap           135/udp
+netbios-ns      137/tcp
+netbios-ns      137/udp
+netbios-dgm     138/udp
+netbios-ssn     139/tcp
+imap            143/tcp
+snmp            161/udp
+snmptrap        162/udp
+bgp             179/tcp
+irc             194/tcp
+ldap            389/tcp
+https           443/tcp
+https           443/udp
+microsoft-ds    445/tcp
+microsoft-ds    445/udp
+kpasswd         464/tcp
+kpasswd         464/udp
+isakmp          500/udp
+syslog          514/udp
+printer         515/tcp
+submission      587/tcp
+ldaps           636/tcp
+ftps-data       989/tcp
+ftps            990/tcp
+imaps           993/tcp
+pop3s           995/tcp
+ms-sql-s        1433/tcp
+ms-sql-m        1434/udp
+l2tp            1701/udp
+pptp            1723/tcp
+ssdp            1900/udp
+msft-gc         3268/tcp
+ms-wbt-server   3389/tcp
+ipsec-msft      4500/udp
+llmnr           5355/udp
+wsd             5357/tcp
+wsd             5358/tcp
 end

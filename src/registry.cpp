@@ -675,7 +675,8 @@ void prune_volatile(Key *k)
 void load_hive(Key *root, int hive, int *fd, dev_t *dev, ino_t *ino, off_t *off)
 {
     uint64_t epoch = load_file(root, hive);
-    *fd = open(log_path(hive).c_str(), O_RDWR | O_APPEND | O_CLOEXEC);
+    /* titania --check-prefix: read only (a read-only or another user's prefix still has its log applied) */
+    *fd = open(log_path(hive).c_str(), (reg.no_seed ? O_RDONLY : O_RDWR | O_APPEND) | O_CLOEXEC);
     *dev = 0; *ino = 0; *off = 0;
     if (*fd < 0) return;
     struct stat st;
@@ -693,7 +694,9 @@ void load_hive(Key *root, int hive, int *fd, dev_t *dev, ino_t *ino, off_t *off)
 int lock_fd(int hive)
 {
     Registry::Hive &h = reg.hv[hive];
-    if (h.lock_fd < 0) h.lock_fd = open((hive_path(hive) + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    /* titania --check-prefix creates nothing: flock works on a read-only descriptor, and no lock file means no writer */
+    if (h.lock_fd < 0) h.lock_fd = reg.no_seed ? open((hive_path(hive) + ".lock").c_str(), O_RDONLY | O_CLOEXEC)
+                                               : open((hive_path(hive) + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     return h.lock_fd;
 }
 void hive_lock(int hive, bool exclusive)
@@ -1316,9 +1319,15 @@ Key *skeleton_key(const tt_skel_entry &e, bool create)
     Key *root = !strncmp(p.c_str(), "HKCU\\", 5) ? reg.current_user : &reg.machine;
     return walk(root, utf16(p.c_str() + 5).c_str(), create);
 }
+/* a REG_BINARY entry's bytes: the list's, or the user's binary SID for "{SIDBIN}" */
+std::string skeleton_binary(const tt_skel_entry &e)
+{
+    if (e.len == 8 && !memcmp(e.data, "{SIDBIN}", 8)) return tt_skeleton_sid_binary();
+    return std::string(e.data, e.len);
+}
 /* The keys and values of the Windows skeleton (gen/skeleton.txt, src/skeleton.cpp) the registry lacks, once per version of
  * the list (HKLM\SECURITY\Runtime "Skeleton"): new and existing prefixes; a key or value that exists stays as it is. */
-void seed_skeleton(Key *m, Key *tk)
+void seed_skeleton(Key *tk)
 {
     std::string stamp = tt_skeleton_stamp(), have;
     if (get_sz(tk, u"Skeleton", &have) && have == stamp) return;
@@ -1332,6 +1341,7 @@ void seed_skeleton(Key *m, Key *tk)
         u16 name = utf16(e.name);
         if (has(k, name.c_str())) continue;
         if (e.type == REG_DWORD) { uint32_t d; memcpy(&d, e.data, 4); set_dword(k, name.c_str(), d); }
+        else if (e.type == REG_BINARY) { std::string b = skeleton_binary(e); set_binary(k, name.c_str(), b.data(), b.size()); }
         else set_sz(k, name.c_str(), tt_skeleton_expand(e.data), e.type);
     }
     set_sz(tk, u"Skeleton", stamp);
@@ -1636,7 +1646,7 @@ void seed_defaults()
     seed_shell_folders(walk(m, u"Software\\Wow6432Node", true), common_shell_folders, sizeof common_shell_folders / sizeof *common_shell_folders, false, profile, u"");
     if (migrate) migrate_wow64();
     if (!has(tk, u"Wow64Views")) set_dword(tk, u"Wow64Views", 1);
-    seed_skeleton(m, tk);
+    seed_skeleton(tk);
 }
 
 void ensure_loaded()
@@ -1652,7 +1662,8 @@ void ensure_loaded()
         reg.boot_id[strcspn(reg.boot_id, "\n")] = 0;
         fclose(b);
     }
-    int gfd = open((std::string(tt_prefix) + "/registry.gen").c_str(), O_RDWR | (reg.no_seed ? 0 : O_CREAT) | O_CLOEXEC, 0644);
+    /* titania --check-prefix never watches nor writes: no registry.gen (it would be created or extended) */
+    int gfd = reg.no_seed ? -1 : open((std::string(tt_prefix) + "/registry.gen").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (gfd >= 0) {
         struct stat st;
         if (!fstat(gfd, &st) && (st.st_size >= 4096 || !ftruncate(gfd, 4096))) {
@@ -3054,10 +3065,16 @@ bool tt_reg_skeleton_check(void (*report)(const tt_skel_entry &e, int state, con
         auto it = k->values.find(lower(utf16(e.name)));
         if (it == k->values.end()) { report(e, TT_SKEL_MISSING, ""); continue; }
         const Value &v = it->second;
-        if (!strcmp(e.data, "*")) { report(e, TT_SKEL_OK, ""); continue; }
+        if (e.len == 1 && e.data[0] == '*') { report(e, TT_SKEL_OK, ""); continue; }   /* any (a dword 42 is 2A 00 00 00, len 4) */
         std::string have;
         bool same;
-        if (e.type == REG_DWORD) {
+        if (e.type == REG_BINARY) {
+            std::string want = skeleton_binary(e);
+            same = v.type == REG_BINARY && v.data.size() == want.size() && !memcmp(v.data.data(), want.data(), want.size());
+            char hx[4];
+            for (size_t j = 0; j < v.data.size() && j < 32; j++) { snprintf(hx, sizeof hx, "%02x", (unsigned char)v.data[j]); have += hx; }
+            have = "binary " + have + (v.type != REG_BINARY ? " (type " + std::to_string(v.type) + ")" : "");
+        } else if (e.type == REG_DWORD) {
             uint32_t d = 0, want;
             memcpy(&want, e.data, 4);
             same = get_dword(k, utf16(e.name).c_str(), &d) && d == want;

@@ -253,8 +253,8 @@ $(BUILD)/codepage_tables.inc: gen/gen_codepages.py $(wildcard gen/codepages/*.tx
 $(BUILD)/codepage.o: $(BUILD)/codepage_tables.inc
 
 # the Windows skeleton reference list (gen/skeleton.txt: what a fresh Windows 10 has; src/skeleton.cpp)
-$(BUILD)/skeleton.inc: gen/gen_skeleton.py gen/skeleton.txt | $(BUILD)
-	python3 -I gen/gen_skeleton.py $@ gen/skeleton.txt
+$(BUILD)/skeleton.inc: gen/gen_skeleton.py gen/skeleton.txt src/registry.cpp | $(BUILD)
+	python3 -I gen/gen_skeleton.py $@ gen/skeleton.txt src/registry.cpp
 $(BUILD)/skeleton.o: $(BUILD)/skeleton.inc
 
 # Vulkan bridge thunks are generated from the vendored Vulkan headers (third_party/vulkan)

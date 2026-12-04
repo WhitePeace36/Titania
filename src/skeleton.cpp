@@ -11,9 +11,10 @@
  *    Directories are matched without regard to case (a prefix has "windows", "users"); a missing one
  *    gets the list's case. The keys and values: src/registry.cpp (seed_skeleton).
  *  - titania --check-prefix [PREFIX]: what the prefix lacks or has differently, for maintainers and bug
- *    reports. Writes nothing (the registry loads without its defaults). Exit 1 when something Titania
- *    itself provides is missing; entries other work provides (pending topics, redistributables, known
- *    gaps) are listed apart.
+ *    reports. Writes and creates nothing (the registry loads read-only, without its defaults). Exit 1 when
+ *    something Titania itself provides is missing; entries other work provides (pending topics,
+ *    redistributables, known gaps) and entries behind a symbolic link (never created through one) are
+ *    listed apart.
  */
 #include "titania.h"
 #include "skeleton.h"
@@ -57,6 +58,15 @@ std::string tt_skeleton_expand(const char *s)
         else r += *p++;
     }
     return r;
+}
+
+/* {SIDBIN}: the user's SID as a binary SID (ProfileList\<sid> "Sid") */
+std::string tt_skeleton_sid_binary(void)
+{
+    uint32_t sub[5] = { 21, tt_fp::sid_part(0), tt_fp::sid_part(1), tt_fp::sid_part(2), 1000 };
+    std::string b("\x01\x05\0\0\0\0\0\x05", 8);   /* revision 1, 5 sub-authorities, SECURITY_NT_AUTHORITY */
+    for (uint32_t v : sub) for (int i = 0; i < 4; i++) b += (char)(v >> (8 * i));
+    return b;
 }
 
 std::string tt_skeleton_stamp(void)
@@ -107,16 +117,23 @@ std::vector<std::string> components(const std::string &win)
     return c;
 }
 
+/* a pattern component (the last one of a checked-only entry; gen/gen_skeleton.py allows no other '*', '?' or '[') */
+bool is_pattern(const std::string &c) { return c.find('*') != std::string::npos; }
+
+/* creation failures a later start cannot fix by itself (a read-only or another user's folder): not retried, so a
+ * start does not repeat the walk; titania --check-prefix lists what is missing */
+bool lasting_error(int e) { return e == EACCES || e == EPERM || e == EROFS; }
+
 /* the directory of the first n components, opened (-1: missing); create: missing ones made */
 int open_dir(int root, const std::vector<std::string> &c, size_t n, bool create, bool *failed)
 {
     int fd = dup(root);
     for (size_t i = 0; i < n && fd >= 0; i++) {
-        bool pat = c[i].find_first_of("*?[") != std::string::npos;
+        bool pat = is_pattern(c[i]);
         std::string have = find_ci(fd, c[i], pat);
         if (have.empty()) {
             if (!create || pat) { close(fd); return -1; }
-            if (mkdirat(fd, c[i].c_str(), 0755) && errno != EEXIST) { *failed = true; close(fd); return -1; }
+            if (mkdirat(fd, c[i].c_str(), 0755) && errno != EEXIST) { if (!lasting_error(errno)) *failed = true; close(fd); return -1; }
             have = c[i];
         }
         /* creating: never through a symbolic link (a folder linked out of the prefix, as Steam's or a user's own: bug,
@@ -125,7 +142,7 @@ int open_dir(int root, const std::vector<std::string> &c, size_t n, bool create,
         int err = errno;
         close(fd);
         fd = next;
-        if (fd < 0 && create && err != ENOTDIR && err != ELOOP) *failed = true;
+        if (fd < 0 && create && err != ENOTDIR && err != ELOOP && !lasting_error(err)) *failed = true;
     }
     return fd;
 }
@@ -138,7 +155,7 @@ bool write_missing_at(int dfd, const std::string &name, const char *data, size_t
     snprintf(tmp, sizeof tmp, ".tt-skel-%d.tmp", (int)getpid());
     unlinkat(dfd, tmp, 0);   /* ours, left by a process of this pid that died */
     int fd = openat(dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
-    if (fd < 0) return false;
+    if (fd < 0) return lasting_error(errno);
     bool ok = write(fd, data, len) == (ssize_t)len;
     if (close(fd)) ok = false;
     /* never over a file another process made meanwhile: link fails with EEXIST then */
@@ -150,22 +167,41 @@ bool write_missing_at(int dfd, const std::string &name, const char *data, size_t
     return ok;
 }
 
-/* whether a dir/file entry is in the prefix (drive_c opened as root) */
-bool present(int root, const tt_skel_entry &e)
+/* a dir/file entry's state in the prefix (drive_c opened as root): TT_SKEL_OK when a program finds it (links followed),
+ * TT_SKEL_LINKED when it lies behind a symbolic link or is one that does not lead to it (a folder linked to $HOME by
+ * Steam or Wine, a dangling link: the start leaves those alone), TT_SKEL_DIFFERS when a file stands where a directory
+ * is listed or the other way round (have: what is there), else TT_SKEL_MISSING */
+int present(int root, const tt_skel_entry &e, std::string *have)
 {
     std::vector<std::string> c = components(tt_skeleton_expand(e.path));
-    if (c.empty()) return true;
+    if (c.empty() || root < 0) return c.empty() ? TT_SKEL_OK : TT_SKEL_MISSING;
     bool failed = false;
     int fd = open_dir(root, c, c.size() - 1, false, &failed);
-    if (fd < 0) return false;
-    const std::string &last = c.back();
-    bool pat = last.find_first_of("*?[") != std::string::npos;
-    std::string have = find_ci(fd, last, pat);
-    bool ok = false;
-    struct stat st;
-    if (!have.empty() && !fstatat(fd, have.c_str(), &st, 0)) ok = e.kind == TT_SKEL_DIR ? S_ISDIR(st.st_mode) : !S_ISDIR(st.st_mode);
-    close(fd);
-    return ok;
+    if (fd >= 0) {
+        std::string name = find_ci(fd, c.back(), is_pattern(c.back()));
+        struct stat st;
+        bool there = !name.empty() && !fstatat(fd, name.c_str(), &st, 0);
+        close(fd);
+        if (there) {
+            if (S_ISDIR(st.st_mode) == (e.kind == TT_SKEL_DIR)) return TT_SKEL_OK;
+            *have = S_ISDIR(st.st_mode) ? "a directory (left alone)" : "a file (left alone)";
+            return TT_SKEL_DIFFERS;
+        }
+    }
+    /* why not: the path as the start walks it, never through a link */
+    fd = dup(root);
+    for (size_t i = 0; i < c.size() && fd >= 0; i++) {
+        std::string name = find_ci(fd, c[i], is_pattern(c[i]));
+        struct stat st;
+        if (name.empty() || fstatat(fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW)) break;
+        if (S_ISLNK(st.st_mode)) { close(fd); return TT_SKEL_LINKED; }
+        if (i + 1 < c.size() && !S_ISDIR(st.st_mode)) { close(fd); *have = "below the file " + name + " (left alone)"; return TT_SKEL_DIFFERS; }
+        int next = i + 1 < c.size() ? openat(fd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1;
+        close(fd);
+        fd = next;
+    }
+    if (fd >= 0) close(fd);
+    return TT_SKEL_MISSING;
 }
 
 std::string stamp_path(const char *prefix) { return std::string(prefix) + "/.titania-skeleton"; }
@@ -175,13 +211,16 @@ std::string stamp_path(const char *prefix) { return std::string(prefix) + "/.tit
 void tt_skeleton_prefix_init(const char *prefix)
 {
     std::string stamp = tt_skeleton_stamp(), sp = stamp_path(prefix);
-    char have[256];
+    std::string have(stamp.size() + 1, 0);
     int sfd = open(sp.c_str(), O_RDONLY | O_CLOEXEC);
     if (sfd >= 0) {
-        ssize_t r = read(sfd, have, sizeof have - 1);
+        ssize_t r = read(sfd, &have[0], have.size());
         close(sfd);
-        if (r > 0) { have[r] = 0; if (stamp == have) return; }
+        if (r == (ssize_t)stamp.size() && !memcmp(have.data(), stamp.data(), stamp.size())) return;
     }
+    /* a prefix whose stamp cannot be written (read-only, another user's): no walk at every start; the check lists what
+     * it lacks */
+    if (access(prefix, W_OK)) return;
     int root = open((std::string(prefix) + "/drive_c").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (root < 0) return;
     bool failed = false;
@@ -203,7 +242,7 @@ void tt_skeleton_prefix_init(const char *prefix)
         close(fd);
     }
     close(root);
-    if (failed) return;   /* tried again at the next start */
+    if (failed) return;   /* tried again at the next start (not for lasting_error: those stay missing) */
     std::string tmp = sp + ".tt-" + std::to_string((int)getpid());
     int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) return;
@@ -216,7 +255,7 @@ void tt_skeleton_prefix_init(const char *prefix)
 
 namespace {
 
-struct check_counts { int ok = 0, missing = 0, differs = 0, elsewhere = 0; };
+struct check_counts { int ok = 0, missing = 0, differs = 0, elsewhere = 0, linked = 0; };
 check_counts counts;
 
 const char *owner_note(const char *owner)
@@ -240,6 +279,11 @@ void report(const tt_skel_entry &e, int state, const std::string &have)
     if (e.kind == TT_SKEL_VALUE) what += std::string(" | ") + (*e.name ? e.name : "(default)");
     bool elsewhere = *e.owner && strcmp(e.owner, "seed");
     if (state == TT_SKEL_OK) { counts.ok++; return; }
+    if (state == TT_SKEL_LINKED) {   /* never created through a link: not missing */
+        counts.linked++;
+        printf("linked   %-5s %s (behind a symbolic link, left alone)\n", kind_name(e.kind), what.c_str());
+        return;
+    }
     if (elsewhere && state == TT_SKEL_MISSING) {
         counts.elsewhere++;
         printf("absent   %-5s %s (%s)\n", kind_name(e.kind), what.c_str(), owner_note(e.owner));
@@ -274,15 +318,21 @@ int tt_check_prefix_main(int argc, char **argv, int ai)
     size_t n;
     const tt_skel_entry *t = tt_skeleton_entries(&n);
     for (size_t i = 0; i < n; i++)
-        if (t[i].kind == TT_SKEL_DIR || t[i].kind == TT_SKEL_FILE) report(t[i], present(root, t[i]) ? TT_SKEL_OK : TT_SKEL_MISSING, "");
+        if (t[i].kind == TT_SKEL_DIR || t[i].kind == TT_SKEL_FILE) {
+            std::string have;
+            int st = present(root, t[i], &have);
+            report(t[i], st, have);
+        }
     if (root >= 0) close(root);
-    char have[256] = "";
+    std::string have(stamp.size() + 1, 0);
+    ssize_t r = -1;
     int sfd = open(stamp_path(tt_prefix).c_str(), O_RDONLY | O_CLOEXEC);
-    if (sfd >= 0) { ssize_t r = read(sfd, have, sizeof have - 1); if (r > 0) have[r] = 0; close(sfd); }
-    bool files_current = stamp == have;
+    if (sfd >= 0) { r = read(sfd, &have[0], have.size()); close(sfd); }
+    bool files_current = r == (ssize_t)stamp.size() && !memcmp(have.data(), stamp.data(), stamp.size());
     bool reg_current = tt_reg_skeleton_check(report);
     printf("files: %s; registry: %s\n", files_current ? "up to date" : "not yet brought up to date (the next start does it)",
            reg_current ? "up to date" : "not yet brought up to date (the next start does it)");
-    printf("%d of %zu entries there, %d missing, %d different, %d provided elsewhere\n", counts.ok, n, counts.missing, counts.differs, counts.elsewhere);
+    printf("%d of %zu entries there, %d missing, %d different, %d provided elsewhere, %d behind links\n", counts.ok, n, counts.missing,
+           counts.differs, counts.elsewhere, counts.linked);
     return counts.missing ? 1 : 0;
 }

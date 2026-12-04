@@ -269,8 +269,11 @@ const char *tt_user_name(void)
         fprintf(stderr, "titania: TITANIA_USERNAME '%s' ignored (letters, digits, . _ -, at most 20 characters)\n", u);
         u = NULL;
     }
-    if (!u || !*u) u = getenv("USER");
-    if (!u || !*u) { struct passwd *pw = getpwuid(getuid()); u = pw ? pw->pw_name : "user"; }
+    /* the host's name: anything a folder name can hold (a '/' or "..": C:\users\<name> would lie elsewhere) */
+    auto usable = [](const char *n) { return n && *n && !strpbrk(n, "/\\:") && strcmp(n, ".") && strcmp(n, "..") && strlen(n) < 128; };
+    if (!usable(u)) u = getenv("USER");
+    if (!usable(u)) { struct passwd *pw = getpwuid(getuid()); u = pw ? pw->pw_name : nullptr; }
+    if (!usable(u)) u = "user";
     char *d = strdup(u);
     const char *expect = NULL;
     if (!cached.compare_exchange_strong(expect, d, std::memory_order_acq_rel)) { free(d); return expect; }
