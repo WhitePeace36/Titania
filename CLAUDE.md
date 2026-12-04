@@ -8,6 +8,9 @@ comment of a `src/` file says what it holds). Testing detail: `docs/arch/testing
 - Performance first: the goal is to beat Wine/Proton and ideally Windows. Keep hot paths (syscalls, waits,
   locks, timers, memory, graphics/audio thunks) lean; measure before and after a change that touches one
   (`docs/BENCHMARKS.md`). Zero cost for features that are off (debug traces: one flag check).
+- Stability: a crash or hang in the runtime is worse than a missing feature. Handle every error path, never
+  trust program input (pointers, sizes, handles), no races or lock-order inversions, no leaks over long
+  sessions; fail like Windows (error code) instead of crashing.
 - Serviceability: code a later maintainer can understand, diagnose and change. Small focused functions and
   files, clear names, a short comment on why (Windows behaviour, a trade-off, a bug it guards), failures
   that say what went wrong (`TITANIA_DEBUG` traces, honest error codes), no hidden global coupling.
