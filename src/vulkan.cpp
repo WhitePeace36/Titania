@@ -524,8 +524,13 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
     }
     VkResult r = tt_real_vkCreateSwapchainKHR(dev, ci, NULL, out);
     if (slot) { tt::ScopedLock l(wsi_lock); slot->sc = r == VK_SUCCESS ? *out : VK_NULL_HANDLE; }
-    TT_TRACE("vkCreateSwapchainKHR(surface %#llx, hwnd %p, old %#llx, mode %d) -> %d, swapchain %#llx\n", (unsigned long long)ci->surface,
-             hwnd, (unsigned long long)ci->oldSwapchain, ci->presentMode, r, r == VK_SUCCESS ? (unsigned long long)*out : 0ull);
+    if (tt_debug) {   /* a recreation loop shows as a stream of these: the extent against the window's client size and state */
+        tt_window *w = tt_window_get(hwnd);
+        tt_log("vkCreateSwapchainKHR(surface %#llx, hwnd %p, old %#llx, mode %d, extent %ux%u, client %dx%d, fullscreen %d) -> %d, swapchain %#llx\n",
+               (unsigned long long)ci->surface, hwnd, (unsigned long long)ci->oldSwapchain, ci->presentMode, ci->imageExtent.width, ci->imageExtent.height,
+               w ? (int)(w->client.right - w->client.left) : -1, w ? (int)(w->client.bottom - w->client.top) : -1, w ? (int)w->fullscreen : -1,
+               r, r == VK_SUCCESS ? (unsigned long long)*out : 0ull);
+    }
     return r;
 }
 /* vkDestroySwapchainKHR of a swapchain on a window of this process */
@@ -558,6 +563,19 @@ static inline void wsi_present_check(const VkPresentInfoKHR *pi)
     if (__builtin_expect(tt_wl_vulkan_stacked(), 0) &&
         !(pi->swapchainCount == 1 && pi->pSwapchains[0] == __atomic_load_n(&wsi_top_sc, __ATOMIC_RELAXED))) wsi_presenting(pi);
 }
+/* TITANIA_DEBUG: the first results other than VK_SUCCESS of presents (and acquires) on this process's windows: VK_SUBOPTIMAL_KHR
+ * or VK_ERROR_OUT_OF_DATE_KHR is Mesa's WSI asking for a new swapchain, so a recreation loop shows whether it starts there */
+static __attribute__((noinline)) void wsi_result_trace(const char *what, VkResult r)
+{
+    static int n;
+    int k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
+    if (k <= 16) tt_log("vulkan: %s -> %d%s\n", what, (int)r, k == 16 ? " (no more of these logged)" : "");
+}
+static inline VkResult wsi_result(const char *what, VkResult r)
+{
+    if (__builtin_expect(r != VK_SUCCESS && tt_debug, 0)) wsi_result_trace(what, r);
+    return r;
+}
 #ifndef __x86_64__   /* 64-bit: the same through the remote-swapchain wrappers below */
 static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, const VkAllocationCallbacks *a, VkSwapchainKHR *out)
 {
@@ -572,7 +590,7 @@ static VKT_WINAPI void tt_vk_special_vkDestroySwapchainKHR(VkDevice dev, VkSwapc
 static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi)
 {
     wsi_present_check(pi);
-    return tt_real_vkQueuePresentKHR(q, pi);
+    return wsi_result("vkQueuePresentKHR", tt_real_vkQueuePresentKHR(q, pi));
 }
 #endif
 
@@ -1084,13 +1102,13 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
 static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImageKHR(VkDevice dev, VkSwapchainKHR s, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t *idx)
 {
     rswap *r = rswap_of(s);
-    if (!r) return tt_real_vkAcquireNextImageKHR(dev, s, timeout, sem, fence, idx);
+    if (!r) return wsi_result("vkAcquireNextImageKHR", tt_real_vkAcquireNextImageKHR(dev, s, timeout, sem, fence, idx));
     return remote_acquire(r, dev, timeout, sem, fence, idx);
 }
 static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImage2KHR(VkDevice dev, const VkAcquireNextImageInfoKHR *ai, uint32_t *idx)
 {
     rswap *r = rswap_of(ai->swapchain);
-    if (!r) return tt_real_vkAcquireNextImage2KHR(dev, ai, idx);
+    if (!r) return wsi_result("vkAcquireNextImage2KHR", tt_real_vkAcquireNextImage2KHR(dev, ai, idx));
     return remote_acquire(r, dev, ai->timeout, ai->semaphore, ai->fence, idx);
 }
 /* The pNext chain of a vkQueuePresentKHR for some of its swapchains (`pos`: their indices in the
@@ -1153,10 +1171,10 @@ const void *slice_present_chain(const void *chain, const std::vector<uint32_t> &
 static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi)
 {
     wsi_present_check(pi);
-    if (!__atomic_load_n(&nremote, __ATOMIC_ACQUIRE)) return tt_real_vkQueuePresentKHR(q, pi);
+    if (!__atomic_load_n(&nremote, __ATOMIC_ACQUIRE)) return wsi_result("vkQueuePresentKHR", tt_real_vkQueuePresentKHR(q, pi));
     rswap *first = NULL;
     for (uint32_t i = 0; i < pi->swapchainCount && !first; i++) first = rswap_of(pi->pSwapchains[i]);
-    if (!first) return tt_real_vkQueuePresentKHR(q, pi);
+    if (!first) return wsi_result("vkQueuePresentKHR", tt_real_vkQueuePresentKHR(q, pi));
     /* the rendering this present waits for: an empty submission with a fence. Implicit sync (and
      * swapchains of this process's own windows in the same call, presented without semaphores below)
      * waits for it here; with explicit sync on every swapchain the fence leaves as a sync file and
