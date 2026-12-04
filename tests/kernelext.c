@@ -1590,6 +1590,65 @@ static void test_calendars(void)
     CHECK(!EnumSystemLanguageGroupsW(lgrp_proc, 7, 0) && GetLastError() == ERROR_INVALID_FLAGS);
 }
 
+/* the full Windows zone list (HKLM\...\Time Zones from gen/gen_timezones.py) and other zones' rules */
+static void test_time_zone_list(void)
+{
+    typedef DWORD (WINAPI *enum_t)(DWORD, DYNAMIC_TIME_ZONE_INFORMATION *);
+    enum_t pEnum = (enum_t)GetProcAddress(GetModuleHandleA("advapi32.dll"), "EnumDynamicTimeZoneInformation");
+    CHECK(pEnum && !GetProcAddress(GetModuleHandleA("kernel32.dll"), "EnumDynamicTimeZoneInformation"));
+    CHECK(GetProcAddress(LoadLibraryA("kernelbase.dll"), "EnumDynamicTimeZoneInformation") != NULL);   /* kernelbase, not kernel32 */
+    if (!pEnum) return;
+    DYNAMIC_TIME_ZONE_INFORMATION d, bogus;
+    SetLastError(0xdead);
+    CHECK(pEnum(0, NULL) == ERROR_INVALID_PARAMETER && GetLastError() == 0xdead);
+    memset(&d, 0xcc, sizeof d); memset(&bogus, 0xcc, sizeof bogus);
+    CHECK(pEnum((DWORD)-1, &d) == ERROR_NO_MORE_ITEMS && !memcmp(&d, &bogus, sizeof d));
+    HKEY root;
+    CHECK(!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones", 0, KEY_READ, &root));
+    int n = 0, weu = 0, pac = 0, utc = 0, order = 1;
+    WCHAR key[128], prev[128] = L"";
+    for (DWORD i = 0; ; i++) {
+        DWORD len = 128;
+        LONG r = RegEnumKeyExW(root, i, key, &len, NULL, NULL, NULL, NULL);
+        DWORD e = pEnum(i, &d);
+        if (r) { CHECK(e == ERROR_NO_MORE_ITEMS); break; }
+        CHECK(e == ERROR_SUCCESS && !wcscmp(d.TimeZoneKeyName, key) && d.StandardName[0] && d.DaylightName[0] && !d.DynamicDaylightTimeDisabled);
+        if (prev[0] && _wcsicmp(prev, key) >= 0) order = 0;
+        wcscpy(prev, key);
+        WCHAR disp[128]; DWORD sz = sizeof disp;
+        CHECK(!RegGetValueW(root, key, L"Display", RRF_RT_REG_SZ, NULL, disp, &sz) && !wcsncmp(disp, L"(UTC", 4));
+        if (!wcscmp(key, L"W. Europe Standard Time"))
+            weu = d.Bias == -60 && d.DaylightBias == -60 && d.DaylightDate.wMonth == 3 && d.StandardDate.wMonth == 10
+                  && !wcscmp(d.StandardName, L"W. Europe Standard Time") && !wcscmp(d.DaylightName, L"W. Europe Daylight Time")
+                  && !wcscmp(disp, L"(UTC+01:00) Amsterdam, Berlin, Bern, Rome, Stockholm, Vienna");
+        if (!wcscmp(key, L"Pacific Standard Time")) pac = d.Bias == 480 && d.DaylightDate.wMonth == 3 && d.DaylightDate.wDay == 2;
+        if (!wcscmp(key, L"UTC")) utc = d.Bias == 0 && d.DaylightBias == 0 && !wcscmp(d.StandardName, L"Coordinated Universal Time");
+        n++;
+    }
+    RegCloseKey(root);
+    CHECK(n >= 140 && weu && pac && utc && order);
+    /* another zone's rules by year, from its Dynamic DST (the host zone stays Europe/Berlin) */
+    DYNAMIC_TIME_ZONE_INFORMATION p = { 0 };
+    TIME_ZONE_INFORMATION y;
+    lstrcpyW(p.TimeZoneKeyName, L"Pacific Standard Time");
+    DWORD first = 0, last = 0;
+    CHECK(GetDynamicTimeZoneInformationEffectiveYears(&p, &first, &last) == ERROR_SUCCESS && first <= 2006 && last == 2007);
+    CHECK(GetTimeZoneInformationForYear(2006, &p, &y) && y.Bias == 480 && y.DaylightDate.wMonth == 4 && y.DaylightDate.wDay == 1
+          && y.StandardDate.wMonth == 10 && y.StandardDate.wDay == 5 && !wcscmp(y.StandardName, L"Pacific Standard Time"));
+    CHECK(GetTimeZoneInformationForYear(2024, &p, &y) && y.DaylightDate.wMonth == 3 && y.DaylightDate.wDay == 2 && y.StandardDate.wMonth == 11);
+    CHECK(GetTimeZoneInformationForYear(1990, &p, &y) && y.DaylightDate.wMonth == 4);   /* before FirstEntry: the first entry */
+    /* Moscow: 2014 switched once (+04 -> +03 on 26 Oct), Windows' form: "daylight" from 1 January to the switch */
+    lstrcpyW(p.TimeZoneKeyName, L"Russian Standard Time");
+    CHECK(GetTimeZoneInformationForYear(2013, &p, &y) && y.Bias == -240 && y.DaylightDate.wMonth == 0);
+    CHECK(GetTimeZoneInformationForYear(2014, &p, &y) && y.Bias == -180 && y.DaylightBias == -60 && y.DaylightDate.wMonth == 1
+          && y.StandardDate.wMonth == 10 && y.StandardDate.wDayOfWeek == 0 && y.StandardDate.wHour == 2);
+    CHECK(GetTimeZoneInformationForYear(2020, &p, &y) && y.Bias == -180 && y.DaylightDate.wMonth == 0);
+    /* a zone the registry lacks: the rules given by value, or ERROR_FILE_NOT_FOUND without them */
+    lstrcpyW(p.TimeZoneKeyName, L"No Such Standard Time");
+    SetLastError(0xdead);
+    CHECK(!GetTimeZoneInformationForYear(2024, &p, &y) && GetLastError() == ERROR_FILE_NOT_FOUND);
+}
+
 /* ---- time zones: runs as "kernelext.exe tz" with TZ=Europe/Berlin ---- */
 static volatile LONG tz_bad;
 static DWORD WINAPI tz_thread(void *p)
@@ -1633,9 +1692,12 @@ static void test_time_zone_berlin(void)
     SetLastError(0xdead);
     CHECK(!GetTimeZoneInformationForYear(2024, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
     DWORD first = 0, last = 0;
-    CHECK(GetDynamicTimeZoneInformationEffectiveYears(&dtz, &first, &last) == ERROR_SUCCESS && first <= 2024 && last >= 2024);
+    /* W. Europe's rules have not changed since 1996: no Dynamic DST, as on Windows (was 1970..2037 for the host zone) */
+    CHECK(GetDynamicTimeZoneInformationEffectiveYears(&dtz, &first, &last) == ERROR_FILE_NOT_FOUND);
     lstrcpyW(dtz.TimeZoneKeyName, L"No Such Standard Time");
     CHECK(GetDynamicTimeZoneInformationEffectiveYears(&dtz, &first, &last) == ERROR_FILE_NOT_FOUND);
+    CHECK(GetDynamicTimeZoneInformationEffectiveYears(NULL, &first, &last) == ERROR_INVALID_PARAMETER);
+    test_time_zone_list();
     /* bug: GetTimeZoneInformation had no transition dates, so a NULL zone meant "standard time all
      * year" and summer conversions were an hour off */
     SYSTEMTIME utc = { 2024, 7, 1, 1, 12, 0, 0, 0 }, loc;
@@ -4674,12 +4736,48 @@ static void test_geo(void)
     CHECK(GetGeoInfoW(94, GEO_FRIENDLYNAME, w, 64, 0) == 8 && !wcscmp(w, L"Germany"));
 }
 
+/* TZ=Asia/Tomsk: the host zone's Time Zones key (seeded from the tzdata of now) gives every year what kernel32 does,
+ * also the years Windows' two-offset form has to fold: 2002 (three offsets), 2016 (one permanent change) */
+static void test_time_zone_host_key(void)
+{
+    DYNAMIC_TIME_ZONE_INFORMATION d;
+    GetDynamicTimeZoneInformation(&d);
+    CHECK(!wcscmp(d.TimeZoneKeyName, L"Tomsk Standard Time"));
+    HKEY z;
+    CHECK(!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones\\Tomsk Standard Time", 0, KEY_READ, &z));
+    DWORD first = 0, last = 0, sz = 4;
+    CHECK(!RegGetValueW(z, L"Dynamic DST", L"FirstEntry", RRF_RT_REG_DWORD, NULL, &first, &sz) && first >= 2000 && first <= 2002);
+    sz = 4;
+    CHECK(!RegGetValueW(z, L"Dynamic DST", L"LastEntry", RRF_RT_REG_DWORD, NULL, &last, &sz) && last >= 2016 && last <= 2037);
+    int same = 1;
+    for (int y = 2000; y <= 2037; y++) {   /* the keys' years (outside them kernel32 keeps the tzdata's own rules) */
+        BYTE row[44]; WCHAR name[8]; sz = sizeof row;
+        wsprintfW(name, L"%d", y < (int)first ? (int)first : y > (int)last ? (int)last : y);
+        TIME_ZONE_INFORMATION t;
+        if (RegGetValueW(z, L"Dynamic DST", name, RRF_RT_REG_BINARY, NULL, row, &sz) || !GetTimeZoneInformationForYear((USHORT)y, NULL, &t)
+            || memcmp(row, &t.Bias, 4) || memcmp(row + 4, &t.StandardBias, 4) || memcmp(row + 8, &t.DaylightBias, 4)
+            || memcmp(row + 12, &t.StandardDate, 16) || memcmp(row + 28, &t.DaylightDate, 16)) { printf("  year %d differs\n", y); same = 0; }
+        if (y == 2016)   /* +06 -> +07 on 29 May: the lower offset standard, "daylight" from the change, 1 January the other date */
+            CHECK(t.Bias == -360 && t.DaylightBias == -60 && t.DaylightDate.wMonth == 5 && t.DaylightDate.wDay == 5
+                  && t.StandardDate.wMonth == 1 && t.StandardDate.wDay == 1 && !t.StandardDate.wHour);
+        if (y == 2002)   /* +07, +08 (31 March), +07 (1 May, now DST of +06), +06 (27 October): the longer two-offset part */
+            CHECK(t.Bias == -420 && t.DaylightBias == -60 && t.DaylightDate.wMonth == 3 && t.StandardDate.wMonth == 5);
+    }
+    CHECK(same);
+    BYTE tzi[44]; sz = sizeof tzi;
+    TIME_ZONE_INFORMATION now;
+    CHECK(GetTimeZoneInformation(&now) == TIME_ZONE_ID_UNKNOWN);
+    CHECK(!RegGetValueW(z, NULL, L"TZI", RRF_RT_REG_BINARY, NULL, tzi, &sz) && !memcmp(tzi, &now.Bias, 4) && !memcmp(tzi + 8, &now.DaylightBias, 4));
+    RegCloseKey(z);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "gaps")) { test_gap_a_forms(); test_gap_files(); test_gap_cpu(); test_gap_pss(); if (!fails) printf("KERNELEXT GAPS OK\n"); return fails; }
     if (argc > 2 && !strcmp(argv[1], "ctrl")) return ctrl_child(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "uef-crash")) return uef_crash_child();
     if (argc > 1 && !strcmp(argv[1], "geo")) { test_geo(); if (!fails) printf("KERNELEXT GEO OK\n"); return fails; }
+    if (argc > 1 && !strcmp(argv[1], "tz-key")) { test_time_zone_host_key(); if (!fails) printf("KERNELEXT TZ KEY OK\n"); return fails; }
     if (argc > 1 && !strcmp(argv[1], "tz")) { test_time_zone_berlin(); if (!fails) printf("KERNELEXT TZ OK\n"); return fails; }
     /* tests/run_tests.sh: TITANIA_LOCALE=de-DE kernelext.exe nls-de */
     if (argc > 1 && !strcmp(argv[1], "nls-de")) return nls_german_user();

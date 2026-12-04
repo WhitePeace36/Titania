@@ -46,9 +46,13 @@ TimeZoneInformation and the host zone's `Time Zones` key mirror what the locale,
 zone) is recomputed (ICU, a zone scan) only when its own sources differ from `SECURITY\Runtime` `LocaleSourceNls`/`Intl`/`Zone`
 or its marker value (ACP, Locale, TimeZoneKeyName) is gone; a value is written only when it changed. International follows
 only the format locale (TITANIA_LOCALE/LC_ALL/LC_TIME/LANG), as Windows resets it only for a new format locale: a new TZ or
-UI language keeps a program's sShortDate. The zone's source has /etc/localtime's link, inode, mtime and the year. It runs
-after the skeleton list, whose `Time Zones\UTC` keeps Windows' names on a UTC host; a zone without a Windows ID gets no
-`Time Zones` key. The standard services' `Services` keys (gen/skeleton.txt) match `src/services.cpp` builtins.
+UI language keeps a program's sShortDate. The zone's source has /etc/localtime's link, inode, mtime, the year and the
+table hash. It runs after the skeleton list and the full `Time Zones` list (`seed_time_zones`: every Windows zone from
+gen/windows_zones.txt with TZI and Dynamic DST from the build host's tzdata, gen/gen_timezones.py; rewritten once per
+table hash and tzdata version, `SECURITY\Runtime` `TimeZonesTable`), and rewrites the host zone's TZI and Dynamic DST
+from the tzdata of now with kernel32's scan (the same rules as the generator), so the key and GetTimeZoneInformation
+agree after a tzdata update without a rebuild; a zone without a Windows ID gets no `Time Zones` key. EnumDynamicTimeZoneInformation and other zones' rules for
+GetTimeZoneInformationForYear / ...EffectiveYears read these keys (src/timezones.cpp). The standard services' `Services` keys (gen/skeleton.txt) match `src/services.cpp` builtins.
 
 ## WOW64 views
 

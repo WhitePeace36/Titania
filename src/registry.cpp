@@ -26,6 +26,7 @@
 #include "fingerprint.h"
 #include "skeleton.h"
 #include "nls.h"
+#include "timezones.h"
 #include <algorithm>
 #include <initializer_list>
 #include <map>
@@ -1117,7 +1118,7 @@ unsigned mac_cp(unsigned acp)
     return 10000;
 }
 } // namespace
-bool tt_tz_host_registry(uint8_t tzi[44], WCHAR key[128], WCHAR std_name[32], WCHAR dlt_name[32]);   /* kernel32.cpp */
+bool tt_tz_host_registry(uint8_t tzi[44], uint8_t years[][44], WCHAR key[128], WCHAR std_name[32], WCHAR dlt_name[32]);   /* kernel32.cpp */
 namespace {
 /* What Titania's locale, code page and zone functions report, mirrored where Windows keeps it. These follow the host, so
  * each of three parts is rewritten only when its own host sources differ from the last seeding (SECURITY\Runtime
@@ -1183,9 +1184,26 @@ void seed_international(Key *tk)
     put_sz(geo, u"Name", w16(tt_nls_str(user, 0x5A)));     /* LOCALE_SISO3166CTRYNAME */
     set_sz(tk, u"LocaleSourceIntl", src);
 }
-/* TimeZoneInformation (GetDynamicTimeZoneInformation's zone) and its Time Zones key (TZI) unless one is there. The source
- * has /etc/localtime's link target and its inode and mtime (a copied file, a tzdata update) and the year (the rules are
- * the current year's). No ActiveTimeBias: Windows updates it at every DST switch, a seeded one would go stale. */
+/* a zone key's Dynamic DST: rows of years first..last, replaced as a whole (no stale years); none when first == last */
+static void put_dynamic_dst(Key *k, const uint8_t (*rows)[44], int first, int last)
+{
+    if (Key *old = walk(k, u"Dynamic DST", false)) {
+        record(OP_DELKEY, old);
+        k->children.erase(lower(old->name));
+        free_tree(old);
+        touch(k);
+    }
+    if (first == last) return;
+    Key *d = walk(k, u"Dynamic DST", true);
+    for (int y = first; y <= last; y++) put_value(d, utf16(std::to_string(y)).c_str(), REG_BINARY, rows[y - first], 44);
+    uint32_t f = first, l = last;
+    put_value(d, u"FirstEntry", REG_DWORD, &f, 4); put_value(d, u"LastEntry", REG_DWORD, &l, 4);
+}
+/* TimeZoneInformation (GetDynamicTimeZoneInformation's zone) and its Time Zones key's rules (TZI, Dynamic DST) from the
+ * tzdata of now, as kernel32 sees it: a tzdata update after the build must not split the two (.NET's TimeZoneInfo.Local
+ * reads the key). The source has /etc/localtime's link target and its inode and mtime (a copied file, a tzdata update),
+ * the year (the rules are the current year's) and the table (seed_time_zones rewrote the key). No ActiveTimeBias:
+ * Windows updates it at every DST switch, a seeded one would go stale. */
 void seed_zone(Key *m, Key *tk)
 {
     std::string src = env_source({ "TZ" });
@@ -1194,12 +1212,14 @@ void seed_zone(Key *m, Key *tk)
     struct stat st = {};
     if (stat("/etc/localtime", &st)) st = {};
     time_t now = time(nullptr); struct tm tm; localtime_r(&now, &tm);
+    size_t nz; uint64_t hash; tt_tz_zones(&nz, &hash);
     src += '|'; src += zone;
-    src += '|' + std::to_string((unsigned long long)st.st_ino) + '|' + std::to_string((long long)st.st_mtime) + '|' + std::to_string(tm.tm_year + 1900);
+    src += '|' + std::to_string((unsigned long long)st.st_ino) + '|' + std::to_string((long long)st.st_mtime) + '|' + std::to_string(tm.tm_year + 1900)
+         + '|' + std::to_string((unsigned long long)hash);
     Key *tzk = walk(m, u"System\\CurrentControlSet\\Control\\TimeZoneInformation", true);
     if (source_current(tk, u"LocaleSourceZone", src) && has(tzk, u"TimeZoneKeyName")) return;
-    uint8_t tzi[44]; WCHAR key[128] = {}, sn[32] = {}, dn[32] = {};
-    bool windows_id = tt_tz_host_registry(tzi, key, sn, dn);
+    uint8_t tzi[44], years[TT_TZ_LAST - TT_TZ_FIRST + 1][44]; WCHAR key[128] = {}, sn[32] = {}, dn[32] = {};
+    bool windows_id = tt_tz_host_registry(tzi, years, key, sn, dn);
     put_sz(tzk, u"TimeZoneKeyName", w16(key));
     put_sz(tzk, u"StandardName", w16(sn)); put_sz(tzk, u"DaylightName", w16(dn));
     put_value(tzk, u"Bias", REG_DWORD, tzi, 4); put_value(tzk, u"StandardBias", REG_DWORD, tzi + 4, 4);
@@ -1209,17 +1229,42 @@ void seed_zone(Key *m, Key *tk)
     /* a zone ICU has no Windows ID for ("+03", "CET" from tzname) gets no Time Zones key: Windows has none by that name */
     if (windows_id && key[0] && w16(key).find(u'\\') == std::u16string::npos) {
         Key *z = walk(m, (u16(u"Software\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones\\") + w16(key)).c_str(), true);
-        if (!has(z, u"TZI")) {
-            int32_t bias; memcpy(&bias, tzi, 4);
+        const int n = TT_TZ_LAST - TT_TZ_FIRST;
+        int first = 0, last = n;                     /* the span as gen/gen_timezones.py cuts it */
+        while (last > 0 && !memcmp(years[last], years[last - 1], 44)) last--;
+        while (first < last && !memcmp(years[first], years[first + 1], 44)) first++;
+        if (!has(z, u"Display")) {                   /* a zone the list lacks */
+            int32_t bias; memcpy(&bias, years[n], 4);
             int off = -bias;
             char b[32];
             snprintf(b, sizeof b, "(UTC%c%02d:%02d) ", off < 0 ? '-' : '+', abs(off) / 60, abs(off) % 60);
             put_sz(z, u"Display", utf16(b) + w16(key));
             put_sz(z, u"Std", w16(sn)); put_sz(z, u"Dlt", w16(dn));
-            put_value(z, u"TZI", REG_BINARY, tzi, 44);
         }
+        put_value(z, u"TZI", REG_BINARY, years[n], 44);
+        put_dynamic_dst(z, years + first, TT_TZ_FIRST + first, TT_TZ_FIRST + last);
     }
     set_sz(tk, u"LocaleSourceZone", src);
+}
+/* Windows' Time Zones keys (src/timezones.cpp: every Windows zone, rules from the build host's tzdata), written once per
+ * version of the table as Windows Update does: a newer tzdata replaces TZI, names and Dynamic DST of every listed zone
+ * (Dynamic DST as a whole: no stale years); other keys stay. Before seed_zone, which then rewrites the host zone's key
+ * from the tzdata of now. */
+void seed_time_zones(Key *m, Key *tk)
+{
+    size_t n; uint64_t hash;
+    const tt_tz_zone *z = tt_tz_zones(&n, &hash);
+    char src[48]; snprintf(src, sizeof src, "%016llx %s", (unsigned long long)hash, tt_tz_tzdata);
+    if (source_current(tk, u"TimeZonesTable", src)) return;
+    Key *root = walk(m, u"Software\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones", true);
+    for (size_t i = 0; i < n; i++) {
+        Key *k = walk(root, z[i].key, true);
+        put_sz(k, u"Display", std::u16string(z[i].display));
+        put_sz(k, u"Std", std::u16string(z[i].std)); put_sz(k, u"Dlt", std::u16string(z[i].dlt));
+        put_value(k, u"TZI", REG_BINARY, z[i].tzi, 44);
+        put_dynamic_dst(k, z[i].dyn, z[i].first, z[i].last);
+    }
+    set_sz(tk, u"TimeZonesTable", src);
 }
 void seed_locale(Key *m, Key *tk)
 {
@@ -1788,6 +1833,7 @@ void seed_defaults()
     seed_skeleton(tk);
     /* after the list: its entries (Time Zones\UTC) fill only what is missing, so the host zone's key of the same name
      * must not be made before them (a UTC host got "(UTC+00:00) UTC" instead of Windows' names) */
+    seed_time_zones(m, tk);
     seed_locale(m, tk);
 }
 

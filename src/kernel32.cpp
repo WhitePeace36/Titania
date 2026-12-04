@@ -5,6 +5,7 @@
  * information, versions, processor topology).
  */
 #include "kernel32_internal.h"
+#include "timezones.h"
 /* ------------------------------------------------------------------ last error */
 
 static WINAPI DWORD tt_GetLastError(void) { return tt_get_last_error(); }
@@ -280,29 +281,53 @@ static void rule_date(time_t utc, long off_before, SYSTEMTIME *st)
     st->wHour = (WORD)tm.tm_hour; st->wMinute = (WORD)tm.tm_min; st->wSecond = (WORD)tm.tm_sec;
 }
 static void copy_name(WCHAR *dst, const WCHAR *src) { size_t n = tt_wcslen(src); if (n > 31) n = 31; memcpy(dst, src, n * 2); dst[n] = 0; }
-/* fills tz for a year; returns TIME_ZONE_ID_STANDARD (1) / DAYLIGHT (2) for now, TIME_ZONE_ID_UNKNOWN (0) without DST */
+/* fills tz for a year; returns TIME_ZONE_ID_STANDARD (1) / DAYLIGHT (2) for now, TIME_ZONE_ID_UNKNOWN (0) without DST.
+ * The same rules as gen/gen_timezones.py year_tzi (the Time Zones keys): keep both in step. */
 static DWORD zone_for_year_uncached(int year, TIME_ZONE_INFORMATION *tz, WCHAR *key)
 {
     tzset();
     memset(tz, 0, sizeof *tz);
     struct tm jan = {}; jan.tm_year = year - 1900; jan.tm_mday = 1;
-    time_t start = timegm(&jan) - 86400, end;
-    struct tm dec = jan; dec.tm_year++; end = timegm(&dec) + 86400;
-    long std_off = gmtoff_at(start), dst_off = std_off;
-    time_t on = 0, off = 0;
-    for (time_t t = start; t < end; ) {       /* day steps; DST periods are never shorter than a day */
-        time_t n = t + 86400 < end ? t + 86400 : end;
-        if (gmtoff_at(n) != gmtoff_at(t)) {
-            time_t c = offset_change(t, n);
-            long before = gmtoff_at(c - 1), after = gmtoff_at(c);
-            if (after > before) { if (!on) { on = c; dst_off = after; std_off = before; } }
-            else if (!off) { off = c; std_off = after; dst_off = before; }
+    struct tm dec = jan; dec.tm_year++;
+    time_t start = timegm(&jan), end = timegm(&dec);
+    /* the year's offsets: segment k from beg[k] with off[k]; change k (k >= 1) at beg[k], from off[k - 1] */
+    enum { MAXSEG = 32 };
+    long off[MAXSEG]; time_t beg[MAXSEG + 1];
+    int n = 1;
+    off[0] = gmtoff_at(start); beg[0] = start;
+    for (time_t t = start; t < end && n < MAXSEG; ) {       /* day steps; DST periods are never shorter than a day */
+        time_t nx = t + 86400 < end ? t + 86400 : end - 1;
+        if (gmtoff_at(nx) != off[n - 1]) {
+            t = offset_change(t, nx);                       /* on from the change: two changes may share a day */
+            off[n] = gmtoff_at(t); beg[n++] = t;
+            continue;
         }
-        t = n;
+        t = nx == end - 1 ? end : nx;
+    }
+    beg[n] = end;
+    /* Windows holds two offsets a year: with more (Samoa 2011) the longest run with at most two stands for the year */
+    int bi = 0, bj = 0; time_t best = 0;
+    for (int i = 0; i < n; i++) {
+        long a = off[i], b = off[i];
+        for (int j = i; j < n; j++) {
+            if (off[j] != a && off[j] != b) { if (a != b) break; b = off[j]; }
+            if (beg[j + 1] - beg[i] > best) { best = beg[j + 1] - beg[i]; bi = i; bj = j; }
+        }
+    }
+    long first = off[bi], std_off = first, dst_off = first;
+    int std_first = 0, std_last = 0, dst_first = 0, dst_last = 0;   /* the changes to each offset (0: none) */
+    for (int k = bi + 1; k <= bj; k++) {
+        if (off[k] < std_off) std_off = off[k];
+        if (off[k] > dst_off) dst_off = off[k];
+    }
+    for (int k = bi + 1; k <= bj; k++) {
+        int &f = off[k] == std_off ? std_first : dst_first, &l = off[k] == std_off ? std_last : dst_last;
+        if (!f) f = k;
+        l = k;
     }
     tz->Bias = (LONG)(-std_off / 60);
     WCHAR k[128] = {};
-    if (!tt_nls_tz_key(k, 128)) { WCHAR *n = tt_u2w(tzname[0], -1); copy_name(k, n); free(n); }
+    if (!tt_nls_tz_key(k, 128)) { WCHAR *nm = tt_u2w(tzname[0], -1); copy_name(k, nm); free(nm); }
     if (key) memcpy(key, k, sizeof k);
     copy_name(tz->StandardName, k);
     WCHAR d[128]; memcpy(d, k, sizeof d);
@@ -313,12 +338,19 @@ static DWORD zone_for_year_uncached(int year, TIME_ZONE_INFORMATION *tz, WCHAR *
         memcpy(d + kl - 13, day_w, sizeof day_w);
     }
     copy_name(tz->DaylightName, d);
-    if (!on || !off) return 0;                                         /* no DST this year */
+    if (bi == bj) {                                                    /* no DST this year */
+        static const WCHAR utc[] = { 'U', 'T', 'C', 0 };
+        tz->DaylightBias = wcs_eq(k, utc) ? 0 : -60;                   /* as Windows' Time Zones keys */
+        return 0;
+    }
     tz->DaylightBias = (LONG)(-(dst_off - std_off) / 60);
-    rule_date(on, std_off, &tz->DaylightDate);
-    rule_date(off, dst_off, &tz->StandardDate);
-    time_t now = time(NULL);
-    return gmtoff_at(now) == dst_off && dst_off != std_off ? 2 : 1;
+    /* more than two changes (Ramadan breaks): the other offset's period from its first start to its last end */
+    int to_std = first == std_off ? std_last : std_first, to_dst = first == std_off ? dst_first : dst_last;
+    SYSTEMTIME jan1 = {}; jan1.wMonth = 1; jan1.wDay = 1;                /* one change (a new offset): Windows' 1 January form */
+    struct tm j1; gmtime_r(&start, &j1); jan1.wDayOfWeek = (WORD)j1.tm_wday;
+    if (to_std) rule_date(beg[to_std], off[to_std - 1], &tz->StandardDate); else tz->StandardDate = jan1;
+    if (to_dst) rule_date(beg[to_dst], off[to_dst - 1], &tz->DaylightDate); else tz->DaylightDate = jan1;
+    return gmtoff_at(time(NULL)) == dst_off ? 2 : 1;
 }
 /* the year's rules take a scan of the year (~370 localtime calls + ICU): programs that ask per log line
  * get the answer of the last minute for the same year and TZ; whether DST is on now is worked out each time */
@@ -347,15 +379,21 @@ static DWORD zone_for_year(int year, TIME_ZONE_INFORMATION *tz, WCHAR *key)
     pthread_mutex_unlock(&zcache_lock);
     return c.id;
 }
+static void pack_tzi(const TIME_ZONE_INFORMATION &tz, uint8_t tzi[44])
+{
+    memcpy(tzi, &tz.Bias, 4); memcpy(tzi + 4, &tz.StandardBias, 4); memcpy(tzi + 8, &tz.DaylightBias, 4);
+    memcpy(tzi + 12, &tz.StandardDate, 16); memcpy(tzi + 28, &tz.DaylightDate, 16);
+}
 /* the host zone as the registry keeps it (src/registry.cpp seed_zone; plain code, no TEB): REG_TZI_FORMAT (Bias,
- * StandardBias, DaylightBias, StandardDate, DaylightDate: 44 bytes) and the key, standard and daylight names */
-bool tt_tz_host_registry(uint8_t tzi[44], WCHAR key[128], WCHAR std_name[32], WCHAR dlt_name[32])
+ * StandardBias, DaylightBias, StandardDate, DaylightDate: 44 bytes) of this year and of TT_TZ_FIRST..TT_TZ_LAST (its
+ * Time Zones key, from the tzdata of now), the key, standard and daylight names */
+bool tt_tz_host_registry(uint8_t tzi[44], uint8_t years[][44], WCHAR key[128], WCHAR std_name[32], WCHAR dlt_name[32])
 {
     time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
     TIME_ZONE_INFORMATION tz;
+    for (int y = TT_TZ_FIRST; y <= TT_TZ_LAST; y++) { zone_for_year_uncached(y, &tz, nullptr); pack_tzi(tz, years[y - TT_TZ_FIRST]); }
     zone_for_year(tm.tm_year + 1900, &tz, key);
-    memcpy(tzi, &tz.Bias, 4); memcpy(tzi + 4, &tz.StandardBias, 4); memcpy(tzi + 8, &tz.DaylightBias, 4);
-    memcpy(tzi + 12, &tz.StandardDate, 16); memcpy(tzi + 28, &tz.DaylightDate, 16);
+    pack_tzi(tz, tzi);
     memcpy(std_name, tz.StandardName, sizeof tz.StandardName); memcpy(dlt_name, tz.DaylightName, sizeof tz.DaylightName);
     WCHAR win[128];
     return tt_nls_tz_key(win, 128) > 0;   /* false: the key is tzname's ("+03"), not a Windows zone ID */
@@ -373,8 +411,9 @@ static WINAPI DWORD tt_GetDynamicTimeZoneInformation(DYNAMIC_TIME_ZONE_INFORMATI
     time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
     return zone_for_year(tm.tm_year + 1900, &dtz->tz, dtz->TimeZoneKeyName);
 }
-/* the rules for one year: the host zone's (dtz NULL, or its key name); another zone given by value
- * keeps its own static rules */
+/* the rules for one year: the host zone's (dtz NULL, or its key name) from the host's tz database; another
+ * zone's from its Time Zones key (Dynamic DST, src/timezones.cpp); a key the registry lacks keeps the rules
+ * given by value */
 static WINAPI BOOL tt_GetTimeZoneInformationForYear(USHORT year, DYNAMIC_TIME_ZONE_INFORMATION *dtz, TIME_ZONE_INFORMATION *out)
 {
     if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -382,6 +421,13 @@ static WINAPI BOOL tt_GetTimeZoneInformationForYear(USHORT year, DYNAMIC_TIME_ZO
     TIME_ZONE_INFORMATION tz;
     zone_for_year(year, &tz, key);
     if (dtz && dtz->TimeZoneKeyName[0] && !wcs_eq(dtz->TimeZoneKeyName, key)) {
+        uint8_t tzi[44];
+        if (tt_tz_registry_year(dtz->TimeZoneKeyName, year, tzi, tz.StandardName, tz.DaylightName)) {
+            memcpy(&tz.Bias, tzi, 4); memcpy(&tz.StandardBias, tzi + 4, 4); memcpy(&tz.DaylightBias, tzi + 8, 4);
+            memcpy(&tz.StandardDate, tzi + 12, 16); memcpy(&tz.DaylightDate, tzi + 28, 16);
+            *out = tz;
+            return TRUE;
+        }
         if (dtz->DynamicDaylightTimeDisabled || !dtz->tz.StandardName[0]) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
         *out = dtz->tz;
         return TRUE;
@@ -389,15 +435,12 @@ static WINAPI BOOL tt_GetTimeZoneInformationForYear(USHORT year, DYNAMIC_TIME_ZO
     *out = tz;
     return TRUE;
 }
+/* the zone key's Dynamic DST years (FirstEntry..LastEntry); ERROR_FILE_NOT_FOUND for a zone without (one whose
+ * rules never changed, W. Europe) or an unknown key, as on Windows */
 static WINAPI DWORD tt_GetDynamicTimeZoneInformationEffectiveYears(const DYNAMIC_TIME_ZONE_INFORMATION *dtz, DWORD *first, DWORD *last)
 {
     if (!dtz || !first || !last) return ERROR_INVALID_PARAMETER;
-    WCHAR key[128] = {}; TIME_ZONE_INFORMATION tz;
-    time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
-    zone_for_year(tm.tm_year + 1900, &tz, key);
-    if (!wcs_eq(dtz->TimeZoneKeyName, key)) return ERROR_FILE_NOT_FOUND;
-    *first = 1970; *last = 2037;                      /* the span the host's tz database describes per year */
-    return ERROR_SUCCESS;
+    return tt_tz_registry_years(dtz->TimeZoneKeyName, first, last);
 }
 
 /* ------------------------------------------------------------------ NLS / strings */

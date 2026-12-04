@@ -356,8 +356,8 @@ value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-19 | S
 value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-20 | ProfileImagePath | expand | %systemroot%\ServiceProfiles\NetworkService
 value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-20 | Flags | dword | 0
 value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\S-1-5-20 | State | dword | 0
-# Time Zones: UTC here (.NET's TimeZoneInfo.FindSystemTimeZoneById("UTC") reads it), the host's zone from its rules
-# (src/registry.cpp seed_locale); Windows has all ~140 zones. TZI: Bias, StandardBias, DaylightBias, two SYSTEMTIMEs
+# Time Zones: UTC here (.NET's TimeZoneInfo.FindSystemTimeZoneById("UTC") reads it); all ~140 Windows zones come from
+# src/registry.cpp seed_time_zones (gen/gen_timezones.py). TZI: Bias, StandardBias, DaylightBias, two SYSTEMTIMEs
 value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones\UTC | Display | sz | (UTC) Coordinated Universal Time
 value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones\UTC | Dlt | sz | Coordinated Universal Time
 value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones\UTC | Std | sz | Coordinated Universal Time

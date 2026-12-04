@@ -264,6 +264,11 @@ $(BUILD)/skeleton.inc: gen/gen_skeleton.py gen/skeleton.txt src/registry.cpp | $
 	python3 -I gen/gen_skeleton.py $@ gen/skeleton.txt src/registry.cpp
 $(BUILD)/skeleton.o: $(BUILD)/skeleton.inc
 
+# Windows' Time Zones keys: CLDR's Windows zones (gen/windows_zones.txt) with the rules of the build host's tzdata
+$(BUILD)/timezones.inc: gen/gen_timezones.py gen/windows_zones.txt $(wildcard /usr/share/zoneinfo/tzdata.zi) | $(BUILD)
+	python3 -I gen/gen_timezones.py $@ gen/windows_zones.txt
+$(BUILD)/timezones.o: $(BUILD)/timezones.inc
+
 # Vulkan bridge thunks are generated from the vendored Vulkan headers (third_party/vulkan)
 VK_CORE := third_party/vulkan/vulkan/vulkan_core.h
 # i386: stdcall thunks with Windows <-> Linux struct layout conversion (gen_vulkan32.py)
@@ -824,7 +829,7 @@ d2d1-shaders: src/d2d1_shaders.hlsl
 
 # compile_commands.json for clangd (go to definition, references): the real flags of this ARCH; the
 # generated headers it needs are built first
-compile-commands: $(PROTO_H) $(BUILD)/codepage_tables.inc $(BUILD)/skeleton.inc $(BUILD)/vk_thunks.inc $(BUILD)/gl_thunks.inc
+compile-commands: $(PROTO_H) $(BUILD)/codepage_tables.inc $(BUILD)/skeleton.inc $(BUILD)/timezones.inc $(BUILD)/vk_thunks.inc $(BUILD)/gl_thunks.inc
 	python3 -I gen/compile_commands.py compile_commands.json $(BUILD) '$(CXX)' '$(CXXFLAGS)' $(SRCS)
 
 clean:
