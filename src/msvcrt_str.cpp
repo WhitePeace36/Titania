@@ -123,6 +123,7 @@ static CDECL void tt_srand(unsigned s) { rand_state = s; }
 static CDECL int tt_rand(void) { rand_state = rand_state * 214013 + 2531011; return (rand_state >> 16) & 0x7FFF; }
 static CDECL int tt_rand_s(unsigned *v) { return syscall(318 /* getrandom */, v, 4, 0) == 4 ? 0 : 22; }
 
+void tt_trace_env(const char *api, const char *name, const void *caller, bool found);   /* process_env.cpp (TITANIA_DEBUG=1) */
 /* names and values in the ANSI code page */
 static char *env_get_a(const char *n) { char *v = tt_env_get(tt::AU(n)); if (v && !tt_au_same(v, tt_acp)) { char *a = tt_u2a(v, -1, tt_acp); free(v); v = a; } return v; }
 /* getenv/_wgetenv: Windows returns a pointer into the CRT's environment table, valid until that
@@ -155,17 +156,19 @@ static CDECL char *tt_getenv(const char *n)
 {
     if (!n) { tt_crt_invalid_parameter(); errno = EINVAL; return nullptr; }
     char *v = env_get_a(n);
+    if (tt_debug) tt_trace_env("getenv", n, __builtin_return_address(0), v);
     if (!v) return nullptr;
     char *r = (char *)env_intern(&env_intern_a, n, v, strlen(v) + 1);
     free(v); return r;
 }
-static CDECL int tt_getenv_s(size_t *len, char *buf, size_t n, const char *name) { char *v = env_get_a(name); if (!v) { *len = 0; if (buf && n) buf[0] = 0; return 0; } *len = strlen(v) + 1; if (buf && n >= *len) memcpy(buf, v, *len); free(v); return 0; }
-static CDECL int tt__dupenv_s(char **out, size_t *len, const char *name) { *out = NULL; char *v = env_get_a(name); if (v) { size_t l = strlen(v) + 1; *out = ((char*)malloc(l)); memcpy(*out, v, l); if (len) *len = l; free(v); } else if (len) *len = 0; return 0; }
+static CDECL int tt_getenv_s(size_t *len, char *buf, size_t n, const char *name) { char *v = env_get_a(name); if (tt_debug) tt_trace_env("getenv_s", name, __builtin_return_address(0), v); if (!v) { *len = 0; if (buf && n) buf[0] = 0; return 0; } *len = strlen(v) + 1; if (buf && n >= *len) memcpy(buf, v, *len); free(v); return 0; }
+static CDECL int tt__dupenv_s(char **out, size_t *len, const char *name) { *out = NULL; char *v = env_get_a(name); if (tt_debug) tt_trace_env("_dupenv_s", name, __builtin_return_address(0), v); if (v) { size_t l = strlen(v) + 1; *out = ((char*)malloc(l)); memcpy(*out, v, l); if (len) *len = l; free(v); } else if (len) *len = 0; return 0; }
 static size_t wcslen16(const WCHAR *s) { size_t n = 0; while (s[n]) n++; return n; }
 CDECL WCHAR *tt_crt::tt__wgetenv(const WCHAR *n)
 {
     if (!n) { tt_crt_invalid_parameter(); errno = EINVAL; return nullptr; }
     char *a = tt_w2u(n, -1), *v = tt_env_get(a);
+    if (tt_debug) tt_trace_env("_wgetenv", a, __builtin_return_address(0), v);
     WCHAR *r = nullptr;
     if (v) { WCHAR *w = tt_u2w(v, -1); r = (WCHAR *)env_intern(&env_intern_w, a, w, (wcslen16(w) + 1) * sizeof(WCHAR)); free(w); free(v); }
     free(a); return r;

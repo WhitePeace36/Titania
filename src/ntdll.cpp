@@ -1448,6 +1448,7 @@ static WINAPI NTSTATUS_ tt_NtProtectVirtualMemory(HANDLE p, void **base, SIZE_T 
  * Bug: only class 0; a short buffer and an address beyond user space were both STATUS_INVALID_PARAMETER. */
 static WINAPI NTSTATUS_ tt_NtQueryVirtualMemory(HANDLE p, const void *base, int cls, void *buf, SIZE_T len, SIZE_T *ret)
 {
+    if (tt_debug) { void tt_trace_builtin_probe(const char *, const void *, const void *); tt_trace_builtin_probe("NtQueryVirtualMemory", base, __builtin_return_address(0)); }
     pid_t pid;
     if (NTSTATUS_ st = vm_target(p, 0x400 /* PROCESS_QUERY_INFORMATION */, &pid)) return st;
     if (pid) {   /* another process: MemoryBasicInformation; the other classes are not answered for it (never with ours) */

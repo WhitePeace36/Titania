@@ -603,12 +603,19 @@ static void terminate_other_threads(UINT code)
         pthread_mutex_unlock(&suspend_lock);
     }
 }
-static WINAPI void tt_ExitProcess(UINT code) { TT_TRACE("ExitProcess(%u)\n", code); if (tt_debug && getenv("TITANIA_RELAY")) { extern void tt_relay_dump(int n); tt_relay_dump(150); } tt_process_shutdown(code); }
+void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned code);   /* loader.cpp (TITANIA_DEBUG=1) */
+static WINAPI void tt_ExitProcess(UINT code)
+{
+    if (tt_debug) tt_trace_exit("ExitProcess", __builtin_return_address(0), NULL, code);
+    tt_process_shutdown(code);
+}
 static WINAPI BOOL tt_TerminateProcess(HANDLE h, UINT code)
 {
     TT_TRACE("TerminateProcess(%p, %u)\n", h, code);
-    { static int n; if (tt_debug && getenv("TITANIA_RELAY") && n++ < 2) { extern void tt_relay_dump(int n); tt_relay_dump(120); } }
-    if (h == (HANDLE)(LONG_PTR)-1) { if (tt_debug && getenv("TITANIA_RELAY")) { extern void tt_relay_dump(int n); tt_relay_dump(150); } tt_exit_process((int)code); }
+    if (h == (HANDLE)(LONG_PTR)-1) {
+        if (tt_debug) tt_trace_exit("TerminateProcess", __builtin_return_address(0), h, code);
+        tt_exit_process((int)code);
+    }
     extern bool tt_spawn_terminate(HANDLE h, UINT code);
     if (tt::handle(h, TT_OBJ_PROCESS) && !tt_process_access_ok(h, 0x1 /* PROCESS_TERMINATE */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (tt_spawn_terminate(h, code)) return TRUE;

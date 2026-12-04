@@ -261,7 +261,7 @@ says which one a runtime uses; `TITANIA_FFMPEG=0` turns FFmpeg off. The bundled 
 |---|---|
 | `TITANIA_PREFIX` | prefix directory (default `~/.local/share/titania/default`); `C:` is `$PREFIX/drive_c`, `Z:` is `/` |
 | `TITANIA_USERNAME` | the Windows user name (`C:\users\<name>`, `USERNAME`, `GetUserName`; default `$USER`): letters, digits, `. _ -`, at most 20 characters; the Steam tool sets `steamuser` |
-| `TITANIA_RELAY` | `1`: ring of recent builtin calls, printed on crashes (with `TITANIA_DEBUG`); `count`: call counts per function, printed at exit |
+| `TITANIA_RELAY` | `1`: ring of recent builtin calls (also ntdll/kernel32 exports found by walking their export directories, and the program's own system calls), printed on crashes and when the process ends itself, for every thread (with `TITANIA_DEBUG`); `count`: call counts per function, printed at exit |
 | `TITANIA_DLL_PATH` | colon-separated directories searched for native DLLs (DXVK, VKD3D-Proton, redistributables); before Titania's own DXVK/VKD3D-Proton |
 | `TITANIA_BUNDLED` | `0` = do not use Titania's own DXVK/VKD3D-Proton/dxvk-nvapi |
 | `TITANIA_NVNGX_DIR` | the absolute path of the directory with the NVIDIA driver's `nvngx.dll` (default: found next to `libGLX_nvidia`); `0` = do not link it into `system32` |

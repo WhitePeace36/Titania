@@ -7,6 +7,7 @@
  * loader_api.cpp (LoadLibrary, GetModuleHandle, GetProcAddress, resources, Ldr*).
  */
 #include "loader_internal.h"
+#include <sys/uio.h>
 tt_module *tt_modules, *tt_main_module;
 unsigned tt_modlist_epoch, tt_modlist_readers[2];
 pthread_mutex_t tt_loader_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
@@ -269,6 +270,8 @@ extern "C" { uintptr_t tt_raise_return_pc; }   /* src/seh.cpp */
 #endif
 int tt_syscall_stub_index(const char *name);
 static int lazy_dir_count;
+static void *relay_wrap(void *target, const char *dll, const char *name, WORD ord);
+static bool relay_enabled(void);
 static uint8_t *scratch_map(size_t n) { void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); return p == MAP_FAILED ? NULL : (uint8_t *)p; }
 /* a private mapping p of `span` bytes, filled by the caller, moves over [at, at + span) in one step: a reader on
  * another thread sees the reservation or all of it */
@@ -281,9 +284,10 @@ static bool lazy_place(uint8_t *at, uint8_t *p, size_t span, int prot)
 }
 /* the directory at RVA LAZY_DIR_AT into dir (span bytes), on x86-64 the thunks into thunks and the functions into table
  * (at table_rva; null: the system32 file, whose table is zeros); stubs: ntdll's Nt and Zw names are its system call
- * stubs. false: nothing to list or it does not fit */
+ * stubs; relay (TITANIA_RELAY=1, never in a fault handler): the table gets relay trampolines. false: nothing to list or it
+ * does not fit */
 static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, uint8_t *dir, size_t span, uint8_t *thunks,
-                          uint8_t *table, uint32_t table_rva)
+                          uint8_t *table, uint32_t table_rva, bool relay = false)
 {
     size_t cap = 0;
     for (tt_export_table *t = export_tables; t; t = t->next) cap += t->count;
@@ -297,6 +301,8 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
     if (!strcmp(lname, "kernelbase")) scan_order("shlwapi", sc, nullptr);
     for (size_t i = 0; i < sc.n; i++) pos[i] = i;
     dir_sort(sc.ex, pos, sc.n);
+    char label[24];   /* the relay's "kernel32.dll!Name" */
+    snprintf(label, sizeof label, "%s.dll", lname);
     size_t n = 0;   /* one entry per name: the first */
     for (size_t i = 0; i < sc.n; i++) if (!n || strcmp(sc.ex[n - 1]->name, sc.ex[i]->name)) sc.ex[n++] = sc.ex[i];
     const uint32_t at = LAZY_DIR_AT;
@@ -326,7 +332,12 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
             int32_t disp = (int32_t)((int64_t)table_rva + 8 * (int64_t)i - (LAZY_DIR_END + (int64_t)i * LAZY_THUNK + 6));
             memcpy(jmp + 2, &disp, 4);
             memcpy(thunks + i * LAZY_THUNK, jmp, LAZY_THUNK);
-            if (table) memcpy(table + 8 * i, &fn, 8);
+            if (table) {
+                /* TITANIA_RELAY=1 (built at load by builtin_module): a program that walks the directory by hand (a
+                 * protector resolving kernel32 and ntdll itself) calls through the relay as GetProcAddress's do */
+                void *to = relay ? relay_wrap(fn, label, sc.ex[i]->name, 0) : fn;
+                memcpy(table + 8 * i, &to, 8);
+            }
             f = LAZY_DIR_END + (uint32_t)(i * LAZY_THUNK);
             int sn = stubs ? tt_syscall_stub_index(sc.ex[i]->name) : -1;
             if (sn >= 0) f = LAZY_END + 32u * (uint32_t)sn;   /* the system call stub, the address GetProcAddress gives */
@@ -345,7 +356,7 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
     munmap(mem, scratch);
     return ok;
 }
-static void lazy_dir_build(lazy_dir &d)
+static void lazy_dir_build(lazy_dir &d, bool relay = false)
 {
     size_t span = LAZY_DIR_END - LAZY_DIR_AT, tspan = LAZY_END - LAZY_DIR_END;
     uint8_t *dir = scratch_map(span), *thunks = TT_64 ? scratch_map(tspan) : NULL, *table = TT_64 ? scratch_map(LAZY_TABLE) : NULL;
@@ -354,7 +365,7 @@ static void lazy_dir_build(lazy_dir &d)
     stubs = d.base + LAZY_END == __atomic_load_n(&ntdll_stubs, __ATOMIC_ACQUIRE);
 #endif
     bool ok = dir && (!TT_64 || (thunks && table)) &&
-              lazy_dir_fill(d.lname, d.base, stubs, dir, span, thunks, table, (uint32_t)(d.table - d.base));
+              lazy_dir_fill(d.lname, d.base, stubs, dir, span, thunks, table, (uint32_t)(d.table - d.base), relay);
     /* the table, then the thunks: whoever reads an RVA finds its thunk in place, and the thunk its function */
     if (ok && TT_64) { ok = lazy_place(d.table, table, LAZY_TABLE, PROT_READ); table = NULL; }
     if (ok && TT_64) { ok = lazy_place(d.base + LAZY_DIR_END, thunks, tspan, PROT_READ | PROT_EXEC); thunks = NULL; }
@@ -623,9 +634,13 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             __atomic_store_n(&tt_raise_return_pc32, (uintptr_t)at + 3, __ATOMIC_RELEASE);
 #endif
         }
-        lazy_dirs[lazy_dir_count].base = m->base;
-        lazy_dirs[lazy_dir_count].table = m->base + L.table_rva;
-        lazy_dirs[lazy_dir_count].lname = !strcmp(lname_noext, "ntdll") ? "ntdll" : !strcmp(lname_noext, "kernel32") ? "kernel32" : "kernelbase";
+        lazy_dir &d = lazy_dirs[lazy_dir_count];
+        d.base = m->base;
+        d.table = m->base + L.table_rva;
+        d.lname = !strcmp(lname_noext, "ntdll") ? "ntdll" : !strcmp(lname_noext, "kernel32") ? "kernel32" : "kernelbase";
+        /* TITANIA_RELAY=1: built now, outside a fault handler and before the directory is published, so the thunks can
+         * go through the relay (relay_wrap locks and allocates) and no fault handler builds it meanwhile (review 258 L4) */
+        if (relay_enabled()) { lazy_dir_build(d, true); d.state = 2; }
         __atomic_store_n(&lazy_dir_count, lazy_dir_count + 1, __ATOMIC_RELEASE);
     }
     mprotect(m->base, 0x1000, PROT_READ);
@@ -1331,16 +1346,43 @@ static void *resolve_forwarder(tt_module *m, const char *fwd, int depth)
 /* TITANIA_RELAY=1: builtin functions handed to PE code go through a trampoline that records
  * their name in a ring buffer (no call, only r10/r11/rax and flags, which the Windows x64
  * convention lets a callee clobber); tt_relay_dump prints the most recent calls. */
+extern int tt_relay_ring_on;
 namespace {
 struct relay_ring { uint64_t idx; const char *names[4096]; uint32_t tids[4096]; };
 relay_ring *relay;
 int relay_on = -1;
+/* a DLL name for relay_entry, kept for the process: one copy per name */
+const char *relay_intern(const char *dll)
+{
+    static std::vector<const char *> names;
+    if (!dll) dll = "";
+    for (const char *n : names) if (!strcasecmp(n, dll)) return n;
+    const char *n = strdup(dll);
+    if (!n) return "";
+    names.push_back(n);
+    return n;
+}
 pthread_mutex_t relay_lock = PTHREAD_MUTEX_INITIALIZER;
-struct relay_entry { void *target; void *tramp; };
+/* one trampoline per function and DLL name (the label); dll interned whole (review 258 M2: a char[24] cut api-set names,
+ * so they never matched again and every lookup made a new trampoline) */
+struct relay_entry { void *target; void *tramp; const char *dll; };
 std::vector<relay_entry> relay_cache;
 uint8_t *relay_pool; size_t relay_used, relay_cap;
 }
 static unsigned ordinal_or(WORD o) { return o; }
+/* the relay's trampoline pools (at most 64 recorded): tt_code_name says "relay" for an address in one */
+static struct { uintptr_t at; size_t n; } relay_pools[64]; static int relay_npools;
+static void relay_pool_note(uint8_t *p, size_t n)
+{
+    if (relay_npools < 64) { relay_pools[relay_npools] = { (uintptr_t)p, n }; __atomic_store_n(&relay_npools, relay_npools + 1, __ATOMIC_RELEASE); }
+}
+static bool in_relay_pool(const void *a, uintptr_t *off)
+{
+    int n = __atomic_load_n(&relay_npools, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++)
+        if ((uintptr_t)a - relay_pools[i].at < relay_pools[i].n) { *off = (uintptr_t)a - relay_pools[i].at; return true; }
+    return false;
+}
 /* TITANIA_RELAY=count: a call counter per function instead of the ring; tt_relay_counts_dump
  * prints the busiest ones at exit (profiling without perf) */
 struct relay_counter { const char *name; uint64_t n; };
@@ -1351,6 +1393,7 @@ static void *relay_count_wrap(void *target, const char *dll, const char *name, W
         relay_cap = 1 << 20; relay_used = 0;
         relay_pool = (uint8_t *)mmap(NULL, relay_cap, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (relay_pool == MAP_FAILED) { relay_pool = NULL; return target; }
+        relay_pool_note(relay_pool, relay_cap);
     }
     char label[160];
     if (name) snprintf(label, sizeof label, "%s!%s", dll, name); else snprintf(label, sizeof label, "%s!#%u", dll, ordinal_or(ord));
@@ -1371,7 +1414,7 @@ static void *relay_count_wrap(void *target, const char *dll, const char *name, W
     *c++ = 0xF0; *c++ = 0x83; *c++ = 0x15; imm32(lo + 4); *c++ = 0;             /* lock adc dword [counter+4], 0 */
     *c++ = 0xE9; imm32((uint32_t)((uintptr_t)target - ((uintptr_t)c + 4)));     /* jmp target */
 #endif
-    relay_cache.push_back({ target, t });
+    relay_cache.push_back(relay_entry{ target, t, relay_intern(dll) });
     return t;
 }
 void tt_relay_counts_dump(void)
@@ -1396,18 +1439,28 @@ static void relay_start_timer(void)
     pthread_create(&t, &a, relay_dump_timer, (void *)(uintptr_t)atoi(s));
     pthread_attr_destroy(&a);
 }
-static void *relay_wrap(void *target, const char *dll, const char *name, WORD ord)
+static bool relay_enabled(void)
 {
     if (relay_on < 0) { const char *r = getenv("TITANIA_RELAY"); relay_on = !r ? 0 : !strcmp(r, "count") ? 2 : 1; if (relay_on == 2) relay_start_timer(); }
-    if (!relay_on || !target) return target;
+    return relay_on > 0;
+}
+static void *relay_wrap(void *target, const char *dll, const char *name, WORD ord)
+{
+    if (!relay_enabled() || !target) return target;
     tt::ScopedLock l(relay_lock);
-    for (relay_entry &e : relay_cache) if (e.target == target) return e.tramp;
+    /* per DLL: a function ntdll, kernel32 and kernelbase all list (their export directories, built at load under
+     * TITANIA_RELAY=1) is named after the DLL the program took it from */
+    for (relay_entry &e : relay_cache) if (e.target == target && !strcasecmp(e.dll, dll ? dll : "")) return e.tramp;
     if (relay_on == 2) return relay_count_wrap(target, dll, name, ord);
-    if (!relay) relay = (relay_ring *)calloc(1, sizeof *relay);
+    if (!relay) {
+        relay = (relay_ring *)calloc(1, sizeof *relay);
+        __atomic_store_n(&tt_relay_ring_on, relay != nullptr, __ATOMIC_RELEASE);   /* syscall.cpp records into it from now */
+    }
     if (!relay_pool || relay_used + 80 > relay_cap) {
         relay_cap = 1 << 20; relay_used = 0;
         relay_pool = (uint8_t *)mmap(NULL, relay_cap, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (relay_pool == MAP_FAILED) { relay_pool = NULL; return target; }
+        relay_pool_note(relay_pool, relay_cap);
     }
     char label[160];
     if (name) snprintf(label, sizeof label, "%s!%s", dll, name); else snprintf(label, sizeof label, "%s!#%u", dll, ordinal_or(ord));
@@ -1426,7 +1479,7 @@ static void *relay_wrap(void *target, const char *dll, const char *name, WORD or
     *c++ = 0x89; *c++ = 0x0C; *c++ = 0x85; imm32(ring + 0x4008);                /* mov [eax*4+tids], ecx */
     *c++ = 0x59; *c++ = 0x58;                                                   /* pop ecx; pop eax */
     *c++ = 0xE9; imm32((uint32_t)((uintptr_t)target - ((uintptr_t)c + 4)));     /* jmp target */
-    relay_cache.push_back({ target, t });
+    relay_cache.push_back(relay_entry{ target, t, relay_intern(dll) });
     return t;
 #endif
     auto imm64 = [&](uint64_t v) { memcpy(c, &v, 8); c += 8; };
@@ -1440,33 +1493,174 @@ static void *relay_wrap(void *target, const char *dll, const char *name, WORD or
     *c++ = 0x45; *c++ = 0x89; *c++ = 0x94; *c++ = 0x83; *c++ = 0x08; *c++ = 0x80; *c++ = 0; *c++ = 0;              /* mov [r11 + rax*4 + 0x8008], r10d */
     *c++ = 0x49; *c++ = 0xBB; imm64((uint64_t)(uintptr_t)target);               /* mov r11, target */
     *c++ = 0x41; *c++ = 0xFF; *c++ = 0xE3;                                       /* jmp r11 */
-    relay_cache.push_back({ target, t });
+    relay_cache.push_back(relay_entry{ target, t, relay_intern(dll) });
     return t;
 }
-/* the calling thread's most recent relayed calls, without the very frequent ones */
-void tt_relay_dump(int n)
+/* TITANIA_RELAY=1 for ntdll's system call table (syscall.cpp stubs_init): the stubs' builtins through the relay */
+void *tt_relay_wrap_export(void *fn, const char *dll, const char *name)
 {
-    if (!relay) return;
+    if (!relay_enabled()) return fn;
+    return relay_wrap(fn, dll, name, 0);
+}
+/* a system call the program made with its own syscall instruction (syscall.cpp, in the SIGSYS handler: no locks, no
+ * allocation): name, a static string, goes into the ring as a relayed call would */
+int tt_relay_ring_on;   /* the ring exists: syscall.cpp tests it inline before calling tt_relay_note (review 258 M1) */
+void tt_relay_note(const char *name)
+{
+    relay_ring *r = __atomic_load_n(&relay, __ATOMIC_ACQUIRE);
+    if (!r || !name) return;
+    uint64_t k = __atomic_fetch_add(&r->idx, 1, __ATOMIC_ACQ_REL) & 4095;
+    /* the owner first, then the name with release: a dump that sees the name sees its thread */
+    __atomic_store_n(&r->tids[k], (uint32_t)syscall(SYS_gettid), __ATOMIC_RELAXED);
+    __atomic_store_n(&r->names[k], name, __ATOMIC_RELEASE);
+}
+/* thread tid's most recent relayed calls (at most n), without the very frequent ones, after head */
+static void relay_dump_tid(uint32_t tid, int n, const char *head)
+{
     static const char *const noise[] = { "!GetLastError", "!SetLastError", "SRWLock", "!timeGetTime", "!FlsGetValue", "!TlsGetValue", "!TlsSetValue",
         "!GetCurrentThreadId", "!GetCurrentProcessId", "!InitOnceExecuteOnce", "CriticalSection", "!QueryPerformanceCounter", "ConditionVariable",
         "!GetTickCount", "!HeapAlloc", "!HeapFree", "!HeapReAlloc", "!HeapSize", "!GetProcessHeap", "!RtlCaptureStackBackTrace", "!FlsSetValue" };
-    uint32_t me = (uint32_t)syscall(SYS_gettid);
     uint64_t end = __atomic_load_n(&relay->idx, __ATOMIC_ACQUIRE);
     std::vector<const char *> picked;
     for (uint64_t i = end; i > 0 && end - i < 4096 && (int)picked.size() < n; i--) {
         uint64_t k = (i - 1) & 4095;
         const char *nm = relay->names[k];
-        if (!nm || relay->tids[k] != me) continue;
+        if (!nm || relay->tids[k] != tid) continue;
         bool skip = false;
         for (const char *z : noise) if (strstr(nm, z)) { skip = true; break; }
         if (!skip) picked.push_back(nm);
     }
-    std::string line = "relay, this thread (oldest first):";
+    std::string line = head;
     for (size_t i = picked.size(); i > 0; i--) {
         line += ' '; line += picked[i - 1];
         if (line.size() > 900) { tt_log("%s\n", line.c_str()); line = "  "; }
     }
     tt_log("%s\n", line.c_str());
+}
+/* the calling thread's most recent relayed calls, without the very frequent ones */
+void tt_relay_dump(int n)
+{
+    if (!relay) return;
+    relay_dump_tid((uint32_t)syscall(SYS_gettid), n, "relay, this thread (oldest first):");
+}
+/* the same for every thread in the ring, the most recently active first (at most 32 threads) */
+void tt_relay_dump_all(int n)
+{
+    if (!relay) return;
+    uint32_t me = (uint32_t)syscall(SYS_gettid), tids[32];
+    int nt = 0;
+    uint64_t end = __atomic_load_n(&relay->idx, __ATOMIC_ACQUIRE);
+    for (uint64_t i = end; i > 0 && end - i < 4096 && nt < 32; i--) {
+        uint64_t k = (i - 1) & 4095;
+        uint32_t t = relay->tids[k];
+        if (!relay->names[k] || t == me) continue;
+        int j = 0;
+        while (j < nt && tids[j] != t) j++;
+        if (j == nt) tids[nt++] = t;
+    }
+    for (int j = 0; j < nt; j++) {
+        char head[80];
+        snprintf(head, sizeof head, "relay, thread %u (oldest first):", tids[j]);
+        relay_dump_tid(tids[j], n, head);
+    }
+}
+
+/* "module+0xoffset" for a code address ("titania+0x..." for Titania's own code, the bare address outside any module) */
+void tt_code_name(const void *pc, char *out, size_t n)
+{
+    if (tt_code_is_titania(pc)) { snprintf(out, n, "titania+%#lx", (unsigned long)((const char *)pc - __executable_start)); return; }
+    uintptr_t off;
+    if (in_relay_pool(pc, &off)) { snprintf(out, n, "relay+%#lx", (unsigned long)off); return; }   /* TITANIA_RELAY's trampoline */
+    tt::ModListRead rd;
+    tt_module *m = tt_find_module_by_addr(pc);
+    if (m) snprintf(out, n, "%s+%#lx", m->name, (unsigned long)((const uint8_t *)pc - m->base));
+    else snprintf(out, n, "%p", pc);
+}
+/* TITANIA_DEBUG=1: a program asked about the address of a builtin function (Titania's own code: what GetProcAddress
+ * and imports give for every builtin DLL but ntdll's and kernel32's walked exports), with VirtualQuery,
+ * NtQueryVirtualMemory, GetModuleHandleEx(FROM_ADDRESS) or RtlPcToFileHeader. On Windows that address lies in its DLL's
+ * image; a protector that checks its imports that way sees the difference here. First 50. */
+void tt_trace_builtin_probe(const char *api, const void *addr, const void *caller)
+{
+    static int n;
+    uintptr_t off;
+    if (!tt_debug || (!tt_code_is_titania(addr) && !in_relay_pool(addr, &off)) || tt_code_is_titania(caller) ||
+        __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) >= 50) return;
+    char c[96], a[96];
+    tt_code_name(caller, c, sizeof c);
+    tt_code_name(addr, a, sizeof a);
+    tt_log("%s(%s) from %s: an address of a builtin function, outside every module image\n", api, a, c);
+}
+/* the executable sections of a PE module, from a copy of its headers (process_vm_readv: never faults). Protectors zero
+ * their headers or make them PAGE_NOACCESS (review 258 M3: the exit trace read them live and crashed); headers that cannot
+ * be read or make no sense leave `known` false and every address in the module counts as code. */
+struct exec_ranges { const uint8_t *base; bool known; unsigned n; uint32_t lo[96], hi[96]; };
+static bool self_read(const void *src, void *dst, size_t n)
+{
+    struct iovec l = { dst, n }, r = { const_cast<void *>(src), n };
+    return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == (ssize_t)n;
+}
+static void exec_ranges_of(tt_module *m, exec_ranges &x)
+{
+    x.base = m->base; x.known = false; x.n = 0;
+    uint32_t lfanew;
+    uint8_t fh[24];   /* Signature and IMAGE_FILE_HEADER */
+    if (!self_read(m->base + 0x3c, &lfanew, 4) || lfanew > m->size || m->size - lfanew < sizeof fh ||
+        !self_read(m->base + lfanew, fh, sizeof fh) || memcmp(fh, "PE\0\0", 4)) return;
+    WORD nsec, opt;
+    memcpy(&nsec, fh + 6, 2); memcpy(&opt, fh + 20, 2);
+    size_t at = (size_t)lfanew + sizeof fh + opt;
+    if (nsec > 96 || at > m->size || (m->size - at) / sizeof(IMAGE_SECTION_HEADER) < nsec) return;
+    IMAGE_SECTION_HEADER sec[96];
+    if (nsec && !self_read(m->base + at, sec, nsec * sizeof *sec)) return;
+    for (unsigned i = 0; i < nsec; i++)
+        if (sec[i].Characteristics & 0x20000000 /* IMAGE_SCN_MEM_EXECUTE */) {
+            x.lo[x.n] = sec[i].VirtualAddress; x.hi[x.n] = sec[i].VirtualAddress + sec[i].VirtualSize; x.n++;
+        }
+    x.known = true;
+}
+/* v lies in an executable section of PE module m (a return address, not data); x caches the last module's sections */
+static bool in_exec_section(tt_module *m, const void *v, exec_ranges &x)
+{
+    if (x.base != m->base) exec_ranges_of(m, x);
+    if (!x.known) return true;
+    size_t rva = (size_t)((const uint8_t *)v - m->base);
+    for (unsigned i = 0; i < x.n; i++) if (rva >= x.lo[i] && rva < x.hi[i]) return true;
+    return false;
+}
+/* TITANIA_DEBUG=1: who ends the process (ExitProcess, TerminateProcess or NtTerminateProcess on itself, RtlExitUserProcess):
+ * the caller as module+offset, the return addresses into program modules found on the calling thread's stack (a scan,
+ * so frames of functions that already returned can show up), and with TITANIA_RELAY=1 the recent calls of this thread and
+ * of every other one. Once per process: the outer function (NtTerminateProcess) reports, not the kernel32 one it calls.
+ * A protector that ends the process silently leaves only this. */
+void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned code)
+{
+    static int done;
+    if (!tt_debug || __atomic_exchange_n(&done, 1, __ATOMIC_ACQ_REL)) return;
+    char c[96];
+    tt_code_name(caller, c, sizeof c);
+    tt_log("%s(%p, %u) from %s, thread %u\n", what, h, code, c, (unsigned)syscall(SYS_gettid));
+    /* the stack's bounds from the TEB: a thread without one (Titania's own) has no program frames (review 258 L5) */
+    uintptr_t lo = 0, hi = 0;
+    if (tt_thread_has_teb()) { lo = TEB_FIELD(uintptr_t, TEB_StackLimit); hi = TEB_FIELD(uintptr_t, TEB_StackBase); }
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+    if (lo && hi > lo && sp >= lo && sp < hi) {
+        std::string line = "  stack (return addresses into program modules, innermost first):";
+        int found = 0;
+        static exec_ranges x;   /* once per process (done): not on the stack being scanned, no 800 bytes more of it */
+        x.base = nullptr;
+        for (uintptr_t p = sp & ~(uintptr_t)(sizeof(void *) - 1); p + sizeof(void *) <= hi && found < 24; p += sizeof(void *)) {
+            const void *v = *(const void *const *)p;
+            bool pe;
+            { tt::ModListRead rd; tt_module *m = tt_find_module_by_addr(v); pe = m && !m->builtin && in_exec_section(m, v, x); }
+            if (!pe) continue;
+            tt_code_name(v, c, sizeof c);
+            line += ' '; line += c;
+            found++;
+        }
+        tt_log("%s\n", line.c_str());
+    }
+    if (relay) { tt_relay_dump(80); tt_relay_dump_all(40); }
 }
 
 /* Proton's Steam integration: a Windows steamclient(64).dll or gameoverlayrenderer(64).dll gets a jump

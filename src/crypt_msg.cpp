@@ -1082,9 +1082,29 @@ wvt_state *wvt_make(const std::vector<unsigned char> &f, void *data, const GUID 
     return s;
 }
 }
+static LONG win_verify_trust(const GUID *action, void *data);
+/* TITANIA_DEBUG=1: every WinVerifyTrust call with its subject, action and answer (a protector that checks its own
+ * signature, or a system file's, ends the process quietly when the answer is not 0) */
 static WINAPI LONG tt_WinVerifyTrust(HWND h, const GUID *action, void *data)
 {
     (void)h;
+    LONG r = win_verify_trust(action, data);
+    if (tt_debug) {
+        const WINTRUST_DATA_ *d = (const WINTRUST_DATA_ *)data;
+        std::string subj = "?";
+        if (d && d->dwUnionChoice == 1 && d->pChoice) {
+            const WINTRUST_FILE_INFO_ *fi = (const WINTRUST_FILE_INFO_ *)d->pChoice;
+            subj = fi->pcwszFilePath ? wstr8(fi->pcwszFilePath) : "(handle)";
+        } else if (d) subj = "union choice " + std::to_string(d->dwUnionChoice) + (d->dwUnionChoice == 2 ? " (catalog)" : "");
+        char g[40] = "NULL";
+        if (action) snprintf(g, sizeof g, "%08x-%04x-%04x-%02x%02x", (unsigned)action->a, action->b, action->c, action->d[0], action->d[1]);
+        tt_log("WinVerifyTrust(%s, action %s, state action %u, prov flags %#x) from %p -> %#lx\n", subj.c_str(), g,
+               d ? (unsigned)d->dwStateAction : 0u, d ? (unsigned)d->dwProvFlags : 0u, __builtin_return_address(0), (long)r);
+    }
+    return r;
+}
+static LONG win_verify_trust(const GUID *action, void *data)
+{
     WINTRUST_DATA_ *d = (WINTRUST_DATA_ *)data;
     if (!d) return (LONG)0x80070057;
     if (d->dwStateAction == 2 /* WTD_STATEACTION_CLOSE */) {
@@ -1195,17 +1215,26 @@ static WINAPI BOOL tt_CryptCATAdminReleaseContext(void *h, DWORD flags)
     tt::kill_magic(c->magic); delete c;
     return TRUE;
 }
-static WINAPI BOOL tt_CryptCATAdminCalcHashFromFileHandle(HANDLE file, DWORD *len, BYTE *out, DWORD flags) { return calc_hash(EVP_sha1(), file, len, out, flags); }
+static WINAPI BOOL tt_CryptCATAdminCalcHashFromFileHandle(HANDLE file, DWORD *len, BYTE *out, DWORD flags)
+{
+    BOOL r = calc_hash(EVP_sha1(), file, len, out, flags);
+    TT_TRACE("CryptCATAdminCalcHashFromFileHandle(%p) -> %d\n", file, r);
+    return r;
+}
 static WINAPI BOOL tt_CryptCATAdminCalcHashFromFileHandle2(void *h, HANDLE file, DWORD *len, BYTE *out, DWORD flags)
 {
     cat_admin *c = as_cat(h);
     if (!c) return fail(ERROR_INVALID_PARAMETER);
-    return calc_hash(c->md, file, len, out, flags);
+    BOOL r = calc_hash(c->md, file, len, out, flags);
+    TT_TRACE("CryptCATAdminCalcHashFromFileHandle2(%p) -> %d\n", file, r);
+    return r;
 }
 static WINAPI void *tt_CryptCATAdminEnumCatalogFromHash(void *h, BYTE *hash, DWORD len, DWORD flags, void **prev)
 {
     (void)flags; (void)prev;
     if (!as_cat(h) || !hash || !len) return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
+    TT_TRACE("CryptCATAdminEnumCatalogFromHash(%u-byte hash %02x%02x%02x%02x...) from %p: no catalog holds it\n", len, hash[0],
+             len > 1 ? hash[1] : 0, len > 2 ? hash[2] : 0, len > 3 ? hash[3] : 0, __builtin_return_address(0));
     tt_set_last_error(1168 /* ERROR_NOT_FOUND */);
     return nullptr;
 }

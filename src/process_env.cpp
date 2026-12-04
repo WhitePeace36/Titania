@@ -1088,11 +1088,24 @@ void tt_init_environment(int argc, char **argv, const char *exe_unix)
 
 /* ------------------------------------------------------------------ environment APIs */
 
+/* TITANIA_DEBUG=1: the variables a program asks for (getenv, _wgetenv, getenv_s, _dupenv_s, GetEnvironmentVariableA/W),
+ * with the caller and whether it is set; the first 300 lookups, Titania's own ones left out. A program that tests for
+ * an environment (Wine's WINE*, a debugger's, a launcher's token) shows here what it looked at. */
+void tt_trace_env(const char *api, const char *name, const void *caller, bool found)
+{
+    static int n;
+    if (!tt_debug || !name || tt_code_is_titania(caller) || __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) >= 300) return;
+    void tt_code_name(const void *pc, char *out, size_t n);   /* loader.cpp */
+    char c[96];
+    tt_code_name(caller, c, sizeof c);
+    tt_log("%s(%s) from %s: %s\n", api, name, c, found ? "set" : "not set");
+}
 /* the A functions: names and values in the ANSI code page (the environment itself is UTF-8) */
 static WINAPI DWORD tt_GetEnvironmentVariableA(LPCSTR name, LPSTR buf, DWORD size)
 {
     if (!name || !*name) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }   /* not the "=C:" entries either */
     char *v = tt_env_get(tt::AU(name));
+    if (tt_debug) tt_trace_env("GetEnvironmentVariableA", tt::AU(name), __builtin_return_address(0), v);
     if (!v) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
     if (!tt_au_same(v, tt_acp)) { char *a = tt_u2a(v, -1, tt_acp); free(v); v = a; }   /* ASCII needs no copy */
     DWORD n = (DWORD)strlen(v);
@@ -1103,7 +1116,9 @@ static WINAPI DWORD tt_GetEnvironmentVariableA(LPCSTR name, LPSTR buf, DWORD siz
 static WINAPI DWORD tt_GetEnvironmentVariableW(LPCWSTR name, LPWSTR buf, DWORD size)
 {
     if (!name || !*name) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
-    char *n8 = tt_w2u(name, -1), *v = tt_env_get(n8); free(n8);
+    char *n8 = tt_w2u(name, -1), *v = tt_env_get(n8);
+    if (tt_debug) tt_trace_env("GetEnvironmentVariableW", n8, __builtin_return_address(0), v);
+    free(n8);
     if (!v) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
     WCHAR *w = tt_u2w(v, -1); free(v);
     DWORD n = (DWORD)tt_wcslen(w);

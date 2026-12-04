@@ -231,10 +231,18 @@ static WINAPI NTSTATUS tt_NtTerminateProcess(HANDLE h, LONG code)
     /* a NULL handle: every other thread of this process ends, the caller goes on (bug: STATUS_NOT_SUPPORTED) */
     if (!h) { extern void tt_terminate_other_threads(UINT code); tt_terminate_other_threads((UINT)code); return ST_SUCCESS; }
     API(tp, "kernel32", TerminateProcess, BOOL (WINAPI *TerminateProcess_t)(HANDLE, UINT));
+    extern void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned code);   /* loader.cpp */
+    if (tt_debug && is_self_process(h)) tt_trace_exit("NtTerminateProcess", __builtin_return_address(0), h, (unsigned)code);
     KeepLastError keep;
     return tp(h, (UINT)code) ? ST_SUCCESS : last_status();
 }
-static WINAPI void tt_RtlExitUserProcess(DWORD code) { API(ep, "kernel32", ExitProcess, void (WINAPI *ExitProcess_t)(UINT)); ep(code); }
+static WINAPI void tt_RtlExitUserProcess(DWORD code)
+{
+    API(ep, "kernel32", ExitProcess, void (WINAPI *ExitProcess_t)(UINT));
+    extern void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned code);   /* loader.cpp */
+    if (tt_debug) tt_trace_exit("RtlExitUserProcess", __builtin_return_address(0), NULL, code);
+    ep(code);
+}
 static WINAPI BOOLEAN tt_RtlIsCurrentProcess(HANDLE h) { return is_self_process(h); }
 static WINAPI BOOLEAN tt_RtlIsCurrentThread(HANDLE h)
 {

@@ -3474,11 +3474,65 @@ static int no_titania_env(int child)
     return fails;
 }
 
+/* "exittrace": what TITANIA_DEBUG=1 TITANIA_RELAY=1 report when a protector ends the process quietly (topic 258): it
+ * resolves kernel32 by walking the export directory (no GetProcAddress, so the relay saw none of its calls), asks for
+ * an environment variable, looks at a builtin function's address, and ends with TerminateProcess(-1, 0). A second
+ * thread made calls of its own before. The runner checks the log lines; the exit code is the 0 it passes. */
+static void *walk_export(HMODULE m, const char *name)
+{
+    BYTE *b = (BYTE *)m;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
+    IMAGE_DATA_DIRECTORY *dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!dd->Size) return NULL;
+    IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)(b + dd->VirtualAddress);
+    DWORD *names = (DWORD *)(b + ed->AddressOfNames), *funcs = (DWORD *)(b + ed->AddressOfFunctions);
+    WORD *ords = (WORD *)(b + ed->AddressOfNameOrdinals);
+    for (DWORD i = 0; i < ed->NumberOfNames; i++) {   /* compared by hand, as a protector does (no relayed strcmp) */
+        const char *n = (const char *)(b + names[i]), *w = name;
+        while (*n && *n == *w) { n++; w++; }
+        if (*n == *w) return b + funcs[ords[i]];
+    }
+    return NULL;
+}
+static DWORD WINAPI exittrace_thread(void *arg) { (void)arg; Sleep(1); GetVersion(); return 0; }
+/* damage (review 258 M3): before ending, the program zeroes its own PE header and makes it PAGE_NOACCESS, as protectors do;
+ * the trace read the live headers of every module on the stack and crashed */
+static __attribute__((noinline)) int exit_trace(int damage)
+{
+    HMODULE k = GetModuleHandleA("kernel32.dll");
+    typedef DWORD (WINAPI *gev_t)(const char *, char *, DWORD);
+    typedef BOOL (WINAPI *tp_t)(HANDLE, UINT);
+    gev_t gev = (gev_t)walk_export(k, "GetEnvironmentVariableA");
+    tp_t tp = (tp_t)walk_export(k, "TerminateProcess");
+    if (!gev || !tp) { printf("EXITTRACE FAIL: no export directory\n"); return 1; }
+    HANDLE t = CreateThread(NULL, 0, exittrace_thread, NULL, 0, NULL);
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(t);
+    char v[16];
+    gev("TT_EXITTRACE_PROBE", v, sizeof v);
+    MEMORY_BASIC_INFORMATION mbi;
+    VirtualQuery((void *)GetProcAddress(GetModuleHandleA("user32.dll") ? GetModuleHandleA("user32.dll") : LoadLibraryA("user32.dll"), "GetSystemMetrics"), &mbi, sizeof mbi);
+    if (damage) {
+        BYTE *hdr = (BYTE *)GetModuleHandleA(NULL);
+        DWORD old;
+        if (!VirtualProtect(hdr, 0x1000, PAGE_READWRITE, &old)) { printf("EXITTRACE FAIL: VirtualProtect %lu\n", GetLastError()); return 1; }
+        memset(hdr, 0, 0x1000);
+        ((IMAGE_DOS_HEADER *)hdr)->e_lfanew = 0x7FFFFFF0;   /* far outside the image */
+        if (!VirtualProtect(hdr, 0x1000, PAGE_NOACCESS, &old)) { printf("EXITTRACE FAIL: PAGE_NOACCESS %lu\n", GetLastError()); return 1; }
+    }
+    printf("EXITTRACE %s%s\n", sizeof(void *) == 8 ? "x64" : "i386", damage ? " noheader" : "");
+    fflush(stdout);
+    tp((HANDLE)(LONG_PTR)-1, 0);
+    printf("EXITTRACE FAIL: still running\n");
+    return 1;
+}
+
 int wmain(int argc, wchar_t **argv)
 {
     if (argc > 1 && !wcscmp(argv[1], L"noenv")) return no_titania_env(argc > 2);
     if (argc > 2 && !wcscmp(argv[1], L"xarch")) return xarch(argv[2]);
     if (argc > 1 && !wcscmp(argv[1], L"stubpage")) return stub_page();
+    if (argc > 1 && !wcscmp(argv[1], L"exittrace")) return exit_trace(argc > 2 && !wcscmp(argv[2], L"noheader"));
     if (argc > 1 && !wcscmp(argv[1], L"stubpage-reload")) return stub_reload();
     if (argc > 1 && !wcscmp(argv[1], L"hbhold")) return hb_hold();
     if (argc > 2 && !wcscmp(argv[1], L"child")) return child(argc, argv);

@@ -221,7 +221,9 @@ static void stubs_init(void)
         return;
     }
     void **t = (void **)p;
-    for (unsigned i = 0; i < NSYS; i++) t[i] = tt_nt_syscall_fn[i] ? tt_nt_syscall_fn[i] : (void *)tt_syscall_unimpl_stub;
+    extern void *tt_relay_wrap_export(void *fn, const char *dll, const char *name);   /* TITANIA_RELAY=1: through the relay */
+    for (unsigned i = 0; i < NSYS; i++)
+        t[i] = tt_nt_syscall_fn[i] ? tt_relay_wrap_export(tt_nt_syscall_fn[i], "ntdll.dll", sc_list[i].name) : (void *)tt_syscall_unimpl_stub;
     mprotect(p, 0x1000, PROT_READ);
     tt_kuser_put32(0x308, 1);   /* SystemCall: the stubs take the jne */
     unnamed_register();
@@ -801,6 +803,10 @@ static bool host_code(uintptr_t pc)
 void tt_syscall_redirect(void *ucv, uintptr_t resume)
 {
     greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
+    /* TITANIA_RELAY=1: the program's own system calls in the ring; off, a flag load and nothing else (review 258 M1) */
+    extern void tt_relay_note(const char *name);
+    extern int tt_relay_ring_on;
+    if (__builtin_expect(__atomic_load_n(&tt_relay_ring_on, __ATOMIC_RELAXED), 0) && (uint64_t)g[REG_RAX] < NSYS) tt_relay_note(sc_list[g[REG_RAX]].name);
     g[REG_RCX] = g[REG_R10];   /* argument 1: the stub's "mov r10, rcx" */
     g[REG_R11] = (greg_t)resume;
     g[REG_RIP] = (greg_t)(uintptr_t)tt_sud_nt_entry;

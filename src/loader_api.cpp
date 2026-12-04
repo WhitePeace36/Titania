@@ -296,9 +296,15 @@ static BOOL module_handle_ex(DWORD flags, const void *name, bool wide, HMODULE *
     *out = h;
     return TRUE;
 }
-static WINAPI BOOL tt_GetModuleHandleExW(DWORD flags, LPCWSTR name, HMODULE *out) { return module_handle_ex(flags, name, true, out); }
+void tt_trace_builtin_probe(const char *api, const void *addr, const void *caller);   /* loader.cpp (TITANIA_DEBUG=1) */
+static WINAPI BOOL tt_GetModuleHandleExW(DWORD flags, LPCWSTR name, HMODULE *out)
+{
+    if (tt_debug && (flags & 4)) tt_trace_builtin_probe("GetModuleHandleExW", name, __builtin_return_address(0));
+    return module_handle_ex(flags, name, true, out);
+}
 static WINAPI BOOL tt_GetModuleHandleExA(DWORD flags, LPCSTR name, HMODULE *out)
 {
+    if (tt_debug && (flags & 4)) tt_trace_builtin_probe("GetModuleHandleExA", name, __builtin_return_address(0));
     if (flags & 4 /* GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS */) return module_handle_ex(flags, name, false, out);
     return module_handle_ex(flags, tt::AU(name), false, out);
 }
@@ -659,6 +665,7 @@ static WINAPI BOOL tt_DisableThreadLibraryCalls(HMODULE h)
 /* RtlPcToFileHeader / RtlImageNtHeader */
 static WINAPI PVOID tt_RtlPcToFileHeader(PVOID pc, PVOID *base)
 {
+    if (tt_debug) { void tt_trace_builtin_probe(const char *, const void *, const void *); tt_trace_builtin_probe("RtlPcToFileHeader", pc, __builtin_return_address(0)); }
     void *b = module_base_by_addr(pc);
     *base = b;
     return b;

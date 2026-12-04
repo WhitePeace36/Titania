@@ -1393,6 +1393,7 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
 static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION *mbi, SIZE_T len)
 {
     DWORD e;
+    if (tt_debug) { void tt_trace_builtin_probe(const char *, const void *, const void *); tt_trace_builtin_probe("VirtualQuery", addr, __builtin_return_address(0)); }
     SIZE_T r = tt_virtual_query(addr, mbi, len, &e);
     if (!r) tt_set_last_error(e);
     return r;

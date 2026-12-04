@@ -509,6 +509,25 @@ run "process: an unimplemented-import stub aborts under TITANIA_STRICT" "TITANIA
 run "process: an unimplemented-import stub logs the failure it returns (audit 5.1)" "unimplemented: KERNEL32.dll!ApplicationRecoveryInProgress called, returning E_NOTIMPL" ../titania process.exe stubpage
 run "process: an unresolved import is logged at load, before any call (topic 231)" "stubpage_dll.dll: import kernel32.dll!TtNoSuchExportS2 unresolved, stubbing" ../titania process.exe stubpage
 run "process: an unresolved import is logged once per process, reloads count it (review 231 L3)" "^1 2 OK$" sh -c "../titania process.exe stubpage-reload 2>&1 | tr -d '\\r' > stubreload.out; printf '%s %s %s\\n' \"\$(grep -c 'import kernel32.dll!TtNoSuchExportS2 unresolved' stubreload.out)\" \"\$(grep -c 'more unresolved imports, already logged' stubreload.out)\" \"\$(grep -o 'STUBRELOAD OK' stubreload.out | cut -c12-)\"; rm -f stubreload.out"
+# topic 258: a protector that resolves kernel32 itself and ends the process quietly; under TITANIA_DEBUG=1 TITANIA_RELAY=1 the log
+# names the caller, the stack, the variable asked for, the builtin address looked at and every thread's recent calls (x86-64: the
+# walked exports through the relay too)
+run "process: TITANIA_DEBUG names who ended the process, with stack, env lookups, builtin-address probes, all threads' relay (topic 258)" "EXITTRACE DIAG OK" sh -c "env TITANIA_DEBUG=1 TITANIA_RELAY=1 ../titania process.exe exittrace 2>&1 | tr -d '\r' > exittrace.out; ok=1
+  grep -q 'EXITTRACE x64\|EXITTRACE i386' exittrace.out || ok=0
+  grep -q '^\[titania:[0-9]*\] TerminateProcess(0xffffffffffffffff, 0) from process.exe+0x[0-9a-f]*, thread' exittrace.out || grep -q '^\[titania:[0-9]*\] TerminateProcess(0xffffffff, 0) from process.exe+0x[0-9a-f]*, thread' exittrace.out || ok=0
+  grep -q 'stack (return addresses into program modules, innermost first):.* process.exe+0x' exittrace.out || ok=0
+  grep -q 'GetEnvironmentVariableA(TT_EXITTRACE_PROBE) from process.exe+0x[0-9a-f]*: not set' exittrace.out || ok=0
+  grep -q 'VirtualQuery(\\(titania\\|relay\\)+0x[0-9a-f]*) from process.exe+0x[0-9a-f]*: an address of a builtin function' exittrace.out || ok=0
+  grep -q 'relay, thread [0-9]* (oldest first):.*!Sleep .*kernel32.dll!GetVersion' exittrace.out || ok=0
+  if grep -q 'EXITTRACE x64' exittrace.out; then grep -q 'kernel32.dll!CloseHandle kernel32.dll!GetEnvironmentVariableA' exittrace.out || ok=0; fi
+  [ \$ok = 1 ] && echo 'EXITTRACE DIAG OK' || cat exittrace.out; rm -f exittrace.out"
+# review 258 M3: the program's own PE header zeroed and PAGE_NOACCESS (a protector's): the trace still names the caller and the stack
+run "process: TITANIA_DEBUG exit trace survives a zeroed, inaccessible PE header (review 258 M3)" "EXITTRACE NOHEADER OK" sh -c "env TITANIA_DEBUG=1 TITANIA_RELAY=1 ../titania process.exe exittrace noheader 2>&1 | tr -d '\r' > exittrace2.out; ok=1
+  grep -q 'EXITTRACE \\(x64\\|i386\\) noheader' exittrace2.out || ok=0
+  grep -q '^\\[titania:[0-9]*\\] TerminateProcess(0xf*, 0) from process.exe+0x[0-9a-f]*, thread' exittrace2.out || ok=0
+  grep -q 'stack (return addresses into program modules, innermost first):.* process.exe+0x' exittrace2.out || ok=0
+  grep -q 'relay, thread [0-9]* (oldest first):' exittrace2.out || ok=0
+  [ \$ok = 1 ] && echo 'EXITTRACE NOHEADER OK' || cat exittrace2.out; rm -f exittrace2.out"
 run "process: a stub of a function with no known prototype says so under TITANIA_DEBUG (audit 5.1)" "TtNoSuchExportS2: no prototype known" env TITANIA_DEBUG=1 ../titania process.exe stubpage
 run "process: the handle broker refuses a non-Titania program of the user (GET, PUT, CLOSE; review S1)" "HBROKER INTRUDER OK" sh -c "rm -f hbhold.txt hbhold.done; TITANIA_STRICT=1 ../titania process.exe hbhold >../hbhold.log 2>&1 & P=\$!; i=0; until [ -s hbhold.txt ] || [ \$i -ge 300 ]; do sleep 0.1; i=\$((i+1)); done; ./hbroker_intruder \$(cat hbhold.txt); R=\$?; : >hbhold.done; wait \$P; H=\$?; cat ../hbhold.log; [ \$R = 0 ] && [ \$H = 0 ] && echo HBROKER INTRUDER OK"
 # review 141 H1 and M2: 8 silent clients from a Titania process (hbroker_stall.so preloaded into a runtime) do not hold
