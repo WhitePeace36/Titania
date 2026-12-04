@@ -1736,6 +1736,44 @@ static void test_device_loss(create_t create)
     CoTaskMemFree(id);
 }
 
+/* 233 L4: the first OnCriticalError releases the engine (its last reference, on the engine thread): the callbacks
+ * registered after it are not called any more (bug: device_lost went on through its copy of the list, into callbacks
+ * of an application that may have freed them with the engine) */
+static IXAudio2 *volatile lr_xa;
+static volatile LONG lr_first, lr_second;
+static void WINAPI lr_nop(IXAudio2EngineCallback *This) { (void)This; }
+static void WINAPI lr_err1(IXAudio2EngineCallback *This, HRESULT e)
+{
+    (void)This; (void)e;
+    InterlockedIncrement(&lr_first);
+    IXAudio2 *x = InterlockedExchangePointer((void *volatile *)&lr_xa, NULL);
+    if (x) IXAudio2_Release(x);
+}
+static void WINAPI lr_err2(IXAudio2EngineCallback *This, HRESULT e) { (void)This; (void)e; InterlockedIncrement(&lr_second); }
+static IXAudio2EngineCallbackVtbl lr_vtbl1 = { lr_nop, lr_nop, lr_err1 }, lr_vtbl2 = { lr_nop, lr_nop, lr_err2 };
+static IXAudio2EngineCallback lr_cb1 = { &lr_vtbl1 }, lr_cb2 = { &lr_vtbl2 };
+static void test_device_loss_release(create_t create)
+{
+    IXAudio2 *xa = NULL;
+    WCHAR *id = default_render_id();
+    CHECK(create(&xa, 0, XAUDIO2_DEFAULT_PROCESSOR) == S_OK && xa);
+    if (!xa || !audio_hook || !id) { if (xa) IXAudio2_Release(xa); CoTaskMemFree(id); return; }
+    CHECK(IXAudio2_RegisterForCallbacks(xa, &lr_cb1) == S_OK);
+    CHECK(IXAudio2_RegisterForCallbacks(xa, &lr_cb2) == S_OK);
+    IXAudio2MasteringVoice *m = NULL;
+    CHECK(IXAudio2_CreateMasteringVoice(xa, &m, 2, 48000, 0, id, NULL, AudioCategory_GameEffects) == S_OK && m);
+    lr_first = lr_second = 0;
+    lr_xa = xa;   /* the only reference from here on: the voices go with the engine */
+    CHECK(audio_hook(1) == 0);
+    CHECK(wait_for(&lr_first, 1, 2000));
+    Sleep(200);
+    CHECK(lr_first == 1);
+    CHECK(lr_second == 0);
+    CHECK(lr_xa == NULL);
+    CHECK(audio_hook(2) == 0);
+    CoTaskMemFree(id);
+}
+
 /* 10.4: the final Release from a callback (the engine thread) and while a callback runs elsewhere */
 static volatile LONG slow_in, slow_out;
 static void WINAPI slow_pass_end(IXAudio2EngineCallback *This)
@@ -2095,6 +2133,7 @@ static void test_lifetime(HMODULE xa_dll)
     test_release(create);
     test_graph_in_callback(create);
     test_device_loss(create);
+    test_device_loss_release(create);
 }
 
 int main(int argc, char **argv)
