@@ -98,7 +98,26 @@ static void test_timing_info(UINT hz)
     HWND w = CreateWindowA("static", "t", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
     t.cbSize = sizeof t;
     CHECK(DwmGetCompositionTimingInfo(w, &t) == E_INVALIDARG && t.qpcVBlank == 0xababababababababULL);
+    /* DwmSetWindowAttribute. Audit 5.5: S_OK for an invalid window, attribute or size */
+    BOOL on = TRUE; DWORD corner = 2 /* DWMWCP_ROUND */; RECT rc = { 0 };
+    CHECK(DwmSetWindowAttribute(w, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &on, sizeof on) == S_OK);
+    CHECK(DwmSetWindowAttribute(w, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &corner, sizeof corner) == S_OK);
+    CHECK(DwmSetWindowAttribute(w, DWMWA_NCRENDERING_POLICY, &corner, 4) == S_OK);
+    CHECK(DwmSetWindowAttribute(w, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */, &corner, 4) == S_OK);
+    CHECK(DwmSetWindowAttribute(NULL, 20, &on, sizeof on) == E_HANDLE);
+    CHECK(DwmSetWindowAttribute((HWND)(ULONG_PTR)0xdead0, 20, &on, sizeof on) == E_HANDLE);
+    CHECK(DwmSetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof rc) == E_INVALIDARG);   /* get-only */
+    CHECK(DwmSetWindowAttribute(w, DWMWA_NCRENDERING_ENABLED, &on, sizeof on) == E_INVALIDARG);
+    CHECK(DwmSetWindowAttribute(w, 14 /* DWMWA_CLOAKED */, &on, sizeof on) == E_INVALIDARG);
+    CHECK(DwmSetWindowAttribute(w, 0, &on, sizeof on) == E_INVALIDARG);
+    CHECK(DwmSetWindowAttribute(w, 39, &on, sizeof on) == S_OK && DwmSetWindowAttribute(w, 1029, &on, sizeof on) == S_OK);
+    CHECK(DwmSetWindowAttribute(w, 40, &on, sizeof on) == E_INVALIDARG && DwmSetWindowAttribute(w, 1028, &on, sizeof on) == E_INVALIDARG &&
+          DwmSetWindowAttribute(w, 1030, &on, sizeof on) == E_INVALIDARG && DwmSetWindowAttribute(w, 0xFFFFFFFF, &on, sizeof on) == E_INVALIDARG);
+    CHECK(DwmSetWindowAttribute(w, 1029, &on, 8) == E_INVALIDARG && DwmSetWindowAttribute(w, 39, NULL, sizeof on) == E_INVALIDARG);
+    CHECK(DwmSetWindowAttribute(w, 20, &on, 0) == E_INVALIDARG && DwmSetWindowAttribute(w, 20, &on, 2) == E_INVALIDARG);
+    CHECK(DwmSetWindowAttribute(w, 20, &rc, 8) == E_INVALIDARG && DwmSetWindowAttribute(w, 20, NULL, 4) == E_INVALIDARG);
     DestroyWindow(w);
+    CHECK(DwmSetWindowAttribute(w, 20, &on, sizeof on) == E_HANDLE);   /* destroyed */
 
     LONGLONG before = qpc();
     CHECK(timing(&t));

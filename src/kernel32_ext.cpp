@@ -127,9 +127,6 @@ static WINAPI WORD tt_GetMaximumProcessorGroupCount(void) { return 1; }
 static WINAPI DWORD tt_GetActiveProcessorCount(WORD group) { return group == 0 || group == 0xFFFF ? (DWORD)tt_ncpus() : 0; }
 static WINAPI DWORD tt_GetMaximumProcessorCount(WORD group) { return group == 0 || group == 0xFFFF ? (DWORD)get_nprocs_conf() : 0; }
 struct PROCESSOR_NUMBER_ { WORD Group; BYTE Number, Reserved; };
-static WINAPI DWORD tt_SetThreadIdealProcessor(HANDLE h, DWORD p) { (void)h; (void)p; return 0; }
-static WINAPI BOOL tt_SetThreadIdealProcessorEx(HANDLE h, PROCESSOR_NUMBER_ *p, PROCESSOR_NUMBER_ *prev) { (void)h; (void)p; if (prev) memset(prev, 0, sizeof *prev); return TRUE; }
-static WINAPI BOOL tt_GetThreadIdealProcessorEx(HANDLE h, PROCESSOR_NUMBER_ *p) { (void)h; if (p) memset(p, 0, sizeof *p); return TRUE; }
 static WINAPI void tt_GetCurrentProcessorNumberEx(PROCESSOR_NUMBER_ *p) { if (p) { int c = sched_getcpu(); p->Group = 0; p->Number = (BYTE)(c < 0 ? 0 : c); p->Reserved = 0; } }
 
 /* ProcThreadAttributeList: an opaque buffer the caller allocates; CreateProcess reads it */
@@ -2115,7 +2112,7 @@ TT_EXPORTS("kernel32", kernel32_ext,
     TT_X(MulDiv), TT_X(GetCurrentThreadStackLimits),
     TT_X(SetThreadStackGuarantee), TT_X(GetThreadGroupAffinity), TT_X(SetThreadGroupAffinity), TT_X(GetProcessGroupAffinity),
     TT_X(GetActiveProcessorGroupCount), TT_X(GetMaximumProcessorGroupCount), TT_X(GetActiveProcessorCount),
-    TT_X(GetMaximumProcessorCount), TT_X(SetThreadIdealProcessor), TT_X(SetThreadIdealProcessorEx), TT_X(GetThreadIdealProcessorEx),
+    TT_X(GetMaximumProcessorCount), 
     TT_X(GetCurrentProcessorNumberEx), TT_X(InitializeProcThreadAttributeList), TT_X(UpdateProcThreadAttribute),
     TT_X(DeleteProcThreadAttributeList), TT_X(HeapQueryInformation), TT_X(PowerCreateRequest), TT_X(PowerSetRequest),
     TT_X(PowerClearRequest), TT_X(GetUserGeoID), TT_X(GetGeoInfoW), TT_X(GetUserDefaultGeoName), TT_X(GetConsoleProcessList),

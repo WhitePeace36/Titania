@@ -379,6 +379,48 @@ static void test_hotkeys(void)
     pump();
 }
 
+/* ---- WaitForInputIdle, GetGuiResources. Audit 5.5: both returned 0 for any handle and flags ---- */
+static void test_gui_resources(void)
+{
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    SetLastError(0);
+    CHECK(WaitForInputIdle(NULL, 0) == WAIT_FAILED && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0);
+    CHECK(WaitForInputIdle((HANDLE)(ULONG_PTR)0xdead0, INFINITE) == WAIT_FAILED && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0);
+    CHECK(WaitForInputIdle(ev, 0) == WAIT_FAILED && GetLastError() == ERROR_INVALID_HANDLE);   /* not a process */
+    CHECK(WaitForInputIdle(GetCurrentProcess(), 0) == 0);
+
+    HANDLE me = GetCurrentProcess();
+    DWORD g0 = GetGuiResources(me, GR_GDIOBJECTS), u0 = GetGuiResources(me, GR_USEROBJECTS);
+    HBRUSH br = CreateSolidBrush(RGB(1, 2, 3));
+    CHECK(br && GetGuiResources(me, GR_GDIOBJECTS) == g0 + 1);
+    CHECK(GetGuiResources(me, GR_GDIOBJECTS_PEAK) >= g0 + 1);
+    CHECK(GetGuiResources((HANDLE)(LONG_PTR)-2 /* GR_GLOBAL */, GR_GDIOBJECTS) >= g0 + 1);
+    GetStockObject(BLACK_BRUSH);
+    CHECK(GetGuiResources(me, GR_GDIOBJECTS) == g0 + 1);   /* stock objects are not the process's */
+    DeleteObject(br);
+    CHECK(GetGuiResources(me, GR_GDIOBJECTS) == g0 && GetGuiResources(me, GR_GDIOBJECTS_PEAK) >= g0 + 1);
+    HWND w = CreateWindowA("static", "gr", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    CHECK(w && GetGuiResources(me, GR_USEROBJECTS) == u0 + 1 && GetGuiResources(me, GR_USEROBJECTS_PEAK) >= u0 + 1);
+    DestroyWindow(w);
+    CHECK(GetGuiResources(me, GR_USEROBJECTS) == u0);
+    /* a real handle to this process counts the same */
+    HANDLE self = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, GetCurrentProcessId());
+    CHECK(self && GetGuiResources(self, GR_GDIOBJECTS) == g0);
+    if (self) CloseHandle(self);
+    DWORD bad_flags[] = { 3, 5, 8, 0x10000, 0xFFFFFFFF };
+    for (int i = 0; i < 5; i++) {
+        SetLastError(0);
+        CHECK(GetGuiResources(me, bad_flags[i]) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
+    SetLastError(0);
+    CHECK(GetGuiResources(NULL, GR_GDIOBJECTS) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0);
+    CHECK(GetGuiResources(ev, GR_USEROBJECTS) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
+    CloseHandle(ev);
+}
+
 int main(void)
 {
     if (strstr(GetCommandLineA(), " lastinput-child")) {   /* how long since the last input, at the first call */
@@ -388,6 +430,7 @@ int main(void)
     }
     HINSTANCE inst = GetModuleHandleW(NULL);
     test_last_input();
+    test_gui_resources();
     test_callback_dead_sender();
     test_hotkeys();
     /* strings */

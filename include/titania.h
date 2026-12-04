@@ -345,6 +345,7 @@ typedef struct tt_thread {
     pid_t tid;
     int priority;                   /* SetThreadPriority value (THREAD_PRIORITY_*) */
     bool background;                /* THREAD_MODE_BACKGROUND_BEGIN */
+    uint8_t ideal_cpu;              /* SetThreadIdealProcessor (a hint; process_thread.cpp) */
     bool counted;                   /* keeps the process alive (process.cpp live_threads): program threads, not Titania's own */
     DWORD_PTR affinity;             /* SetThreadAffinityMask, 0: the process mask */
     uint64_t cpu_sets;              /* SetThreadSelectedCpuSets as logical CPU indexes, 0: the process default (soft) */

@@ -140,7 +140,6 @@ static WINAPI int tt_TranslateAcceleratorW(HWND h, HANDLE ha, MSG *m)
 
 /* ------------------------------------------------------------------ smaller pieces */
 
-static WINAPI DWORD tt_GetGuiResources(HANDLE p, DWORD flags) { (void)p; (void)flags; return 0; }
 /* the active layout's KLID ("00000407" for German), from the xkb keymap */
 static WINAPI BOOL tt_GetKeyboardLayoutNameW(LPWSTR buf) { if (!buf) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } return tt_kbd_name(NULL, buf); }
 static WINAPI BOOL tt_GetKeyboardLayoutNameA(LPSTR buf)
@@ -402,7 +401,7 @@ TT_EXPORTS("user32", user32_ext,
     TT_X(LoadStringW), TT_X(LoadStringA),
     TT_X(LoadAcceleratorsW), TT_X(LoadAcceleratorsA), TT_X(CreateAcceleratorTableW), TT_X(DestroyAcceleratorTable), TT_X(CopyAcceleratorTableW),
     TT_X(TranslateAcceleratorW), { "TranslateAccelerator", (void *)tt_TranslateAcceleratorW }, { "TranslateAcceleratorA", (void *)tt_TranslateAcceleratorW },
-    TT_X(GetGuiResources), TT_X(GetKeyboardLayoutNameW), TT_X(GetKeyboardLayoutNameA), TT_X(GetLayeredWindowAttributes), TT_X(SetLayeredWindowAttributes), TT_X(SetWindowRgn),
+    TT_X(GetKeyboardLayoutNameW), TT_X(GetKeyboardLayoutNameA), TT_X(GetLayeredWindowAttributes), TT_X(SetLayeredWindowAttributes), TT_X(SetWindowRgn),
     TT_X(UpdateLayeredWindow), TT_X(UpdateLayeredWindowIndirect), TT_X(GetPointerDevices), TT_X(GetPointerDevice), TT_X(GetPointerType), TT_X(SkipPointerFrameMessages), TT_X(GetPointerPenInfo),
     TT_X(RegisterPointerDeviceNotifications), TT_X(CloseTouchInputHandle), TT_X(GetWindowDisplayAffinity), TT_X(SetWindowDisplayAffinity),
     TT_X(GetWindowRgn), TT_X(GetWindowRgnBox), TT_X(IsWindowArranged),

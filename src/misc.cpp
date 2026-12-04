@@ -1058,7 +1058,18 @@ static WINAPI LONG tt_DwmGetWindowAttribute(HWND h, DWORD a, void *v, DWORD n)
     if (n >= 4) memset(v, 0, n);
     return S_OK;
 }
-static WINAPI LONG tt_DwmSetWindowAttribute(HWND h, DWORD a, const void *v, DWORD n) { (void)h; (void)a; (void)v; (void)n; return S_OK; }
+/* Audit 5.5 (was S_OK for anything): an invalid window is E_HANDLE; an attribute that cannot be set (the get-only
+ * NCRENDERING_ENABLED 1, CAPTION_BUTTON_BOUNDS 5, EXTENDED_FRAME_BOUNDS 9, CLOAKED 14, VISIBLE_FRAME_BORDER_THICKNESS 37;
+ * 0 and unknown ones), a size other than the 4 bytes of every settable one, or no value is E_INVALIDARG, as on Windows.
+ * Known: 2-38, DWMWA_REDIRECTIONBITMAP_ALPHA 39 (SDK 26100) and the undocumented Mica switch 1029 (Windows 11 22000),
+ * which apps still set by build number. Accepted values do not change how the compositor draws the window (no
+ * server-side frame) */
+static WINAPI LONG tt_DwmSetWindowAttribute(HWND h, DWORD a, const void *v, DWORD n)
+{
+    if (!tt_window_get(h)) return (LONG)0x80070006;   /* E_HANDLE */
+    if (!a || (a > 39 && a != 1029) || a == 1 || a == 5 || a == 9 || a == 14 || a == 37 || !v || n != 4) return E_INVALIDARG;
+    return S_OK;
+}
 static WINAPI LONG tt_DwmExtendFrameIntoClientArea(HWND h, const void *m) { (void)h; (void)m; return S_OK; }
 static WINAPI LONG tt_DwmEnableMMCSS(BOOL e) { (void)e; return S_OK; }
 /* DWM_TIMING_INFO (pack 1, 292 bytes): the vblank grid DwmFlush waits on (dwm_monitor) as QPC

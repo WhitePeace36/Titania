@@ -18,6 +18,19 @@ std::vector<gdi_obj *> tt_gdi::table(1);   /* slot 0 unused */
 static std::vector<uint8_t> gens(1);
 static std::vector<uint32_t> free_slots;
 
+static DWORD gdi_peak;   /* most objects at once (GetGuiResources GR_GDIOBJECTS_PEAK) */
+static DWORD gdi_live_locked(void)
+{
+    DWORD n = (DWORD)(table.size() - 1 - free_slots.size()), stock_n = 0;
+    for (HGDIOBJ h : tt_gdi::stock) stock_n += h != nullptr;   /* (stock objects are the system's, not counted) */
+    return n > stock_n ? n - stock_n : 0;
+}
+DWORD gdi_object_count(bool peak)
+{
+    gdi_guard g;
+    DWORD n = gdi_live_locked();
+    return peak && gdi_peak > n ? gdi_peak : n;
+}
 HGDIOBJ gdi_add(gdi_obj *o)
 {
     gdi_guard g;
@@ -25,6 +38,7 @@ HGDIOBJ gdi_add(gdi_obj *o)
     if (!free_slots.empty()) { i = free_slots.back(); free_slots.pop_back(); }
     else { i = (uint32_t)table.size(); if (i >= (1u << 20)) return nullptr; table.push_back(nullptr); gens.push_back(0); }
     table[i] = o;
+    if (DWORD n = gdi_live_locked(); n > gdi_peak) gdi_peak = n;
     gens[i] = (uint8_t)((gens[i] + 1) & 0x7F);
     o->handle = (HGDIOBJ)(uintptr_t)(((uint32_t)gens[i] << 24) | ((uint32_t)(o->type & 0xF) << 20) | i);
     return o->handle;

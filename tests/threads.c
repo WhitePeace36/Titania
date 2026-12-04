@@ -24,6 +24,7 @@ static DWORD WINAPI worker(LPVOID arg) {
 }
 /* SuspendThread / GetThreadContext / SetThreadContext */
 static volatile LONG64 spins; static volatile LONG redirected; static volatile LONG stop_spin;
+static DWORD WINAPI ideal_thread(void *p) { (void)p; return 0; }
 static DWORD WINAPI spinner(LPVOID arg) { (void)arg; while (!stop_spin) spins++; return 7; }
 static DWORD WINAPI waiter(LPVOID arg) { return WaitForSingleObject((HANDLE)arg, 10000) == WAIT_OBJECT_0 ? 11 : 12; }
 static void __attribute__((noreturn)) landing(void) { InterlockedExchange(&redirected, 1); ExitThread(9); }
@@ -161,6 +162,51 @@ static int test_priority_affinity(void)
     SetLastError(0);
     PCHECK(!SetThreadAffinityMask(me, 2) && GetLastError() == ERROR_INVALID_PARAMETER || sm == 1);   /* outside the process mask */
     PCHECK(SetProcessAffinityMask(GetCurrentProcess(), sm));
+    /* ideal processor. Audit 5.5: SetThreadIdealProcessor returned 0 for any handle and processor */
+    {
+        DWORD ncpu = GetActiveProcessorCount(0), maxp = MAXIMUM_PROCESSORS;
+        PROCESSOR_NUMBER pn, prev;
+        PCHECK(SetThreadIdealProcessor(me, 0) != (DWORD)-1);
+        PCHECK(SetThreadIdealProcessor(me, maxp) == 0);                               /* MAXIMUM_PROCESSORS: query only */
+        PCHECK(SetThreadIdealProcessor(me, ncpu - 1) == 0 && SetThreadIdealProcessor(me, maxp) == ncpu - 1);
+        DWORD bad_cpu[] = { ncpu, maxp + 1, 0x7FFFFFFF, 0xFFFFFFFF };
+        for (int i = 0; i < 4; i++) {
+            if (bad_cpu[i] == maxp) continue;
+            SetLastError(0);
+            PCHECK(SetThreadIdealProcessor(me, bad_cpu[i]) == (DWORD)-1 && GetLastError() == ERROR_INVALID_PARAMETER);
+        }
+        PCHECK(SetThreadIdealProcessor(me, maxp) == ncpu - 1);                        /* failures change nothing */
+        SetLastError(0);
+        PCHECK(SetThreadIdealProcessor(bad, 0) == (DWORD)-1 && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0);
+        PCHECK(SetThreadIdealProcessor(NULL, 0) == (DWORD)-1 && GetLastError() == ERROR_INVALID_HANDLE);
+        /* the Ex functions share it */
+        memset(&pn, 0x5a, sizeof pn);
+        PCHECK(GetThreadIdealProcessorEx(me, &pn) && pn.Group == 0 && pn.Number == ncpu - 1 && pn.Reserved == 0);
+        pn.Group = 0; pn.Number = 0; pn.Reserved = 0; memset(&prev, 0x5a, sizeof prev);
+        PCHECK(SetThreadIdealProcessorEx(me, &pn, &prev) && prev.Group == 0 && prev.Number == ncpu - 1 && prev.Reserved == 0);
+        PCHECK(SetThreadIdealProcessorEx(me, &pn, NULL) && SetThreadIdealProcessor(me, maxp) == 0);
+        pn.Group = 1; memset(&prev, 0x5a, sizeof prev); SetLastError(0);
+        PCHECK(!SetThreadIdealProcessorEx(me, &pn, &prev) && GetLastError() == ERROR_INVALID_PARAMETER && prev.Group == 0x5a5a);
+        pn.Group = 0; pn.Number = (BYTE)(ncpu < 255 ? ncpu : 255); SetLastError(0);
+        PCHECK(ncpu > 255 || (!SetThreadIdealProcessorEx(me, &pn, NULL) && GetLastError() == ERROR_INVALID_PARAMETER));
+        SetLastError(0);
+        PCHECK(!SetThreadIdealProcessorEx(me, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+        pn.Number = 0; SetLastError(0);
+        PCHECK(!SetThreadIdealProcessorEx(bad, &pn, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0);
+        PCHECK(!GetThreadIdealProcessorEx(bad, &pn) && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0);
+        PCHECK(!GetThreadIdealProcessorEx(me, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+        /* per thread: another thread's does not move ours */
+        HANDLE t = CreateThread(NULL, 0, ideal_thread, NULL, CREATE_SUSPENDED, NULL);
+        PCHECK(t != NULL);
+        if (t) {
+            PCHECK(SetThreadIdealProcessor(t, ncpu - 1) != (DWORD)-1 && SetThreadIdealProcessor(t, maxp) == ncpu - 1);
+            PCHECK(SetThreadIdealProcessor(me, maxp) == 0);
+            ResumeThread(t); WaitForSingleObject(t, 5000); CloseHandle(t);
+        }
+    }
     /* The process mask reaches every Linux thread of the process, not only the Windows threads. Bug: the
      * process's original thread (the pid: what taskset -p and /proc/<pid>/status show) and Titania's own
      * threads stayed on every CPU. */

@@ -905,7 +905,14 @@ static WINAPI DWORD tt_XInputGetAudioDeviceIds(DWORD i, LPWSTR render, UINT *rn,
 static WINAPI DWORD tt_XInputWaitForGuideButton(DWORD i, DWORD flags, void *ev)
 { (void)i; (void)flags; (void)ev; TT_FIXME("XInputWaitForGuideButton\n"); return 0; }
 static WINAPI DWORD tt_XInputCancelGuideButtonWait(DWORD i) { (void)i; return 0; }
-static WINAPI DWORD tt_XInputPowerOffController(DWORD i) { (void)i; return 0; }
+/* (audit 5.5: returned ERROR_SUCCESS for any index; a pad cannot be switched off from here, a connected one succeeds) */
+static WINAPI DWORD tt_XInputPowerOffController(DWORD i)
+{
+    if (i >= 4) return ERROR_BAD_ARGUMENTS;
+    Pad *p = pad_locked(i);
+    pthread_mutex_unlock(&xi.lock);
+    return p ? ERROR_SUCCESS : ERROR_DEVICE_NOT_CONNECTED;
+}
 static WINAPI DWORD tt_XInputGetBaseBusInformation(DWORD i, void *info) { (void)i; (void)info; return 50; /* ERROR_NOT_SUPPORTED */ }
 
 /* ------------------------------------------------------------------ joystick API (src/joystick.h) */

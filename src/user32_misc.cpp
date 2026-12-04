@@ -143,7 +143,35 @@ TT_EXPORTS("user32", user32_winsta,
     TT_X(EnumWindowStationsW), TT_X(EnumDesktopsW), TT_X(GetUserObjectInformationA), TT_X(SetUserObjectInformationW),
     TT_X(GetUserObjectSecurity), TT_X(SetUserObjectSecurity))
 static WINAPI BOOL tt_IsHungAppWindow(HWND h) { (void)h; return FALSE; }
-static WINAPI DWORD tt_WaitForInputIdle(HANDLE p, DWORD ms) { (void)p; (void)ms; return 0; }
+static bool process_handle_ok(HANDLE p) { return p == (HANDLE)(LONG_PTR)-1 || tt::handle(p, TT_OBJ_PROCESS); }
+/* (audit 5.5: returned 0 for any handle.) A handle that is no process fails as on Windows. A valid process counts as
+ * idle at once: Titania does not track when another process's GUI thread first waits for input (open item) */
+static WINAPI DWORD tt_WaitForInputIdle(HANDLE p, DWORD ms)
+{
+    (void)ms;
+    if (!process_handle_ok(p)) { tt_set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
+    return 0;
+}
+/* GDI and USER objects of this process (audit 5.5: was always 0): GR_GDIOBJECTS 0, GR_USEROBJECTS 1, their peaks 2 and
+ * 4. The USER count is the windows (Titania's only USER objects in a table); peak = current. Another process: 0 */
+extern DWORD gdi_object_count(bool peak);
+static WINAPI DWORD tt_GetGuiResources(HANDLE p, DWORD flags)
+{
+    if (flags != 0 && flags != 1 && flags != 2 && flags != 4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (p != (HANDLE)(LONG_PTR)-2 /* GR_GLOBAL */ && !process_handle_ok(p)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (p != (HANDLE)(LONG_PTR)-1 && p != (HANDLE)(LONG_PTR)-2) {
+        typedef DWORD (WINAPI *pid_fn)(HANDLE);
+        static void *slot;
+        pid_fn pid = (pid_fn)tt_cached_builtin(&slot, "kernel32", "GetProcessId");
+        if (pid(p) != pid((HANDLE)(LONG_PTR)-1)) return 0;   /* another process: its objects are not known here */
+    }
+    if (!(flags & 1) && !(flags & 4)) return gdi_object_count(flags == 2);
+    DWORD n = 0;
+    pthread_mutex_lock(&win_lock);
+    for (int i = 1; i < MAX_WINDOWS; i++) { tt_window *w = windows[i]; if (w && !w->destroyed) n++; }
+    pthread_mutex_unlock(&win_lock);
+    return n;
+}
 /* LASTINPUTINFO { cbSize, dwTime }; bug: dwTime was the time of the call. A NULL pointer fails here (Windows faults) */
 static WINAPI BOOL tt_GetLastInputInfo(DWORD *li)
 {
@@ -875,7 +903,7 @@ TT_EXPORTS("user32", user32_more,
 TT_EXPORTS("user32", user32_misc, TT_X(MessageBeep), TT_X(RegisterWindowMessageW), TT_X(RegisterWindowMessageA),
     TT_X(RegisterPowerSettingNotification), TT_X(UnregisterPowerSettingNotification), TT_X(RegisterTouchWindow), TT_X(AllowSetForegroundWindow),
     TT_X(LockSetForegroundWindow), TT_X(GetUserObjectInformationW), TT_X(GetProcessWindowStation), TT_X(GetThreadDesktop), TT_X(IsHungAppWindow),
-    TT_X(WaitForInputIdle), TT_X(GetLastInputInfo), TT_X(ChangeWindowMessageFilter), TT_X(ChangeWindowMessageFilterEx), TT_X(SetPropW),
+    TT_X(WaitForInputIdle), TT_X(GetGuiResources), TT_X(GetLastInputInfo), TT_X(ChangeWindowMessageFilter), TT_X(ChangeWindowMessageFilterEx), TT_X(SetPropW),
     TT_X(GetPropW), TT_X(RemovePropW), TT_X(SetPropA), TT_X(GetPropA), TT_X(RemovePropA), TT_X(GetWindowInfo), TT_X(GetTitleBarInfo),
     TT_X(WindowFromPoint), TT_X(ChildWindowFromPoint), TT_X(ChildWindowFromPointEx), TT_X(RealChildWindowFromPoint), TT_X(OffsetRect), TT_X(SetRect),
     TT_X(SetRectEmpty), TT_X(IsRectEmpty), TT_X(CopyRect), TT_X(EqualRect), TT_X(PtInRect), TT_X(InflateRect), TT_X(IntersectRect), TT_X(UnionRect),

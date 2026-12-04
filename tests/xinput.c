@@ -109,6 +109,14 @@ int main(int argc, char **argv) {
     XINPUT_STATE st = { 0 };
     CHECK(XInputGetState(4, &st) == ERROR_BAD_ARGUMENTS, "index 4");
     CHECK(XInputGetState(0, &st) == ERROR_DEVICE_NOT_CONNECTED, "no pad yet");
+    /* XInputPowerOffController (ordinal 103). Audit 5.5: ERROR_SUCCESS for any index */
+    typedef DWORD (WINAPI *poweroff_fn)(DWORD);
+    poweroff_fn poweroff = (poweroff_fn)GetProcAddress(xi, (LPCSTR)103);
+    CHECK(poweroff != NULL, "XInputPowerOffController (ordinal 103)");
+    if (poweroff) {
+        CHECK(poweroff(4) == ERROR_BAD_ARGUMENTS && poweroff(0xFFFFFFFF) == ERROR_BAD_ARGUMENTS, "power off: index 4, -1");
+        CHECK(poweroff(0) == ERROR_DEVICE_NOT_CONNECTED && poweroff(3) == ERROR_DEVICE_NOT_CONNECTED, "power off: no pad");
+    }
     WNDCLASSW wc = { 0, devproc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"xidev" };
     RegisterClassW(&wc);
     HWND devwin = CreateWindowExW(0, L"xidev", L"dev", 0, 0, 0, 1, 1, HWND_MESSAGE, NULL, NULL, NULL);
@@ -116,6 +124,7 @@ int main(int argc, char **argv) {
     CHECK(devwin && RegisterRawInputDevices(rid, 2, sizeof rid[0]), "RIDEV_DEVNOTIFY registration");
 
     WAIT(0, st, 1, "pad 0 hotplugged");
+    if (poweroff) CHECK(poweroff(0) == ERROR_SUCCESS && poweroff(3) == ERROR_DEVICE_NOT_CONNECTED, "power off: pad 0 connected, 3 not");
     /* the hotplugged pad: GIDC_ARRIVAL with its raw input handle, a HID gamepad (bug: only devices
      * present at registration were reported) */
     {

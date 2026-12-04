@@ -678,8 +678,40 @@ uint32_t tt_thread_list_ids(tt_rthread_ent *e, uint32_t max, uint32_t skip)
     pthread_mutex_unlock(&tt_threads_lock);
     return n;
 }
+/* The ideal processor: a scheduling hint Linux has no equivalent of, kept per thread so the calls report it back.
+ * Audit 5.5: SetThreadIdealProcessor returned 0 for any handle and processor; Windows fails an invalid handle
+ * (ERROR_INVALID_HANDLE) and a processor past the group's (ERROR_INVALID_PARAMETER) with (DWORD)-1;
+ * MAXIMUM_PROCESSORS (64, 32 for 32-bit programs) only queries. */
+struct PROCESSOR_NUMBER_ { WORD Group; BYTE Number, Reserved; };
+static WINAPI DWORD tt_SetThreadIdealProcessor(HANDLE h, DWORD p)
+{
+    tt::Ref href; tt_thread *t = thread_of(h, href);
+    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return (DWORD)-1; }
+    DWORD prev = __atomic_load_n(&t->ideal_cpu, __ATOMIC_RELAXED);
+    if (p == (TT_64 ? 64u : 32u)) return prev;
+    if (p >= (DWORD)tt_ncpus()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (DWORD)-1; }
+    return __atomic_exchange_n(&t->ideal_cpu, (uint8_t)p, __ATOMIC_RELAXED);
+}
+static WINAPI BOOL tt_SetThreadIdealProcessorEx(HANDLE h, PROCESSOR_NUMBER_ *p, PROCESSOR_NUMBER_ *prev)
+{
+    tt::Ref href; tt_thread *t = thread_of(h, href);
+    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!p || p->Group || p->Number >= tt_ncpus()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    uint8_t old = __atomic_exchange_n(&t->ideal_cpu, p->Number, __ATOMIC_RELAXED);
+    if (prev) { prev->Group = 0; prev->Number = old; prev->Reserved = 0; }
+    return TRUE;
+}
+static WINAPI BOOL tt_GetThreadIdealProcessorEx(HANDLE h, PROCESSOR_NUMBER_ *p)
+{
+    tt::Ref href; tt_thread *t = thread_of(h, href);
+    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    p->Group = 0; p->Number = __atomic_load_n(&t->ideal_cpu, __ATOMIC_RELAXED); p->Reserved = 0;
+    return TRUE;
+}
 
 TT_EXPORTS("kernel32", process_thread, TT_X(SetProcessAffinityMask), TT_X(SetThreadPriority), TT_X(GetThreadPriority), TT_X(SetThreadPriorityBoost),
     TT_X(SetPriorityClass), TT_X(GetPriorityClass), TT_X(SetThreadAffinityMask), TT_X(GetProcessAffinityMask), TT_X(SwitchToThread),
     TT_X(GetCurrentProcessorNumber), TT_X(SetThreadDescription), TT_X(GetThreadDescription), TT_X(IsWow64Process), TT_X(ExitProcess),
-    TT_X(TerminateProcess), TT_X(TerminateThread))
+    TT_X(TerminateProcess), TT_X(TerminateThread), TT_X(SetThreadIdealProcessor), TT_X(SetThreadIdealProcessorEx),
+    TT_X(GetThreadIdealProcessorEx))
