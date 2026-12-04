@@ -14,6 +14,10 @@ comment of a `src/` file says what it holds). Testing detail: `docs/arch/testing
 - Serviceability: code a later maintainer can understand, diagnose and change. Small focused functions and
   files, clear names, a short comment on why (Windows behaviour, a trade-off, a bug it guards), failures
   that say what went wrong (`TITANIA_DEBUG` traces, honest error codes), no hidden global coupling.
+- Survives updates: games, anti-cheats, Steam/Proton runtimes, DXVK/VKD3D, Mesa, compositors and kernels
+  change. Implement Windows' documented or observed behaviour, not what one version of one program happens
+  to need; no hard-coded versions, byte patterns, addresses or file layouts of third-party code; detect
+  features at run time and fall back cleanly; keep host interfaces behind one small layer each.
 
 ## Reading (token budget)
 - Never read a whole file in `src/` or `tests/` (or `run_tests.sh`, `Makefile`, `README.md`): `grep -n`, then
