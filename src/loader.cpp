@@ -273,6 +273,7 @@ static bool is_stub_base(const uint8_t *at) { return at == __atomic_load_n(&ntdl
 uint8_t *tt_ntdll_stubs(void) { return __atomic_load_n(&ntdll_stubs, __ATOMIC_ACQUIRE); }
 extern "C" { uintptr_t tt_raise_return_pc; }   /* src/seh.cpp */
 extern "C" void *tt_instr_continue;   /* src/instrcb.cpp */
+extern "C" uint8_t *tt_instr_w32_stub_base;   /* src/instrcb.cpp */
 #endif
 static int lazy_dir_count;
 static void *relay_wrap(void *target, const char *dll, const char *name, WORD ord);
@@ -523,6 +524,7 @@ static void raise_page_code(uint8_t *at)
  * process, so a 32-bit file has an empty directory. Other builtins: their header page. */
 bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
 {
+    if (!strcmp(lname, "win32u")) tt_win32u_init();
     builtin_layout L = layout_of(lname, true);
     size_t fsize = !L.dir ? 0x1000 : L.data_rva ? L.data_rva : L.size;
     out.assign(fsize, 0);
@@ -573,6 +575,7 @@ int tt_builtin_image_view_fill(uint8_t *base, size_t size)
     if (dl > 4 && dl - 4 < sizeof lname && !strcasecmp(dll + dl - 4, ".dll"))
         for (size_t i = 0; i < dl - 4; i++) lname[i] = (char)tolower((unsigned char)dll[i]);
     if (!has_export_dir(lname)) return 0;
+    if (!strcmp(lname, "win32u")) tt_win32u_init();
     /* from here it is one: filled cleanly or refused */
     if ((table_rva & 0xFFF) || table_rva > size || table_size > size - table_rva) return -1;
     size_t n = ed->NumberOfNames;
@@ -629,6 +632,7 @@ int tt_builtin_image_view_fill(uint8_t *base, size_t size)
  * served from the registry. */
 static tt_module *builtin_module(const char *lname_noext, const char *stands_for = nullptr)
 {
+    if (!strcmp(lname_noext, "win32u")) tt_win32u_init();
     tt_module *m = ((tt_module*)calloc(1, sizeof *m));
     snprintf(m->name, sizeof m->name, "%s.dll", lname_noext);
     m->builtin = true;
@@ -658,6 +662,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             tt_syscall_write_stubs(set, at);
             mprotect(at, span, PROT_READ | PROT_EXEC);
             tt_memory_register(at, span, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base);
+            if (set == TT_STUBS_WIN32U) __atomic_store_n(&tt_instr_w32_stub_base, at, __ATOMIC_RELEASE);
             __atomic_store_n(set == TT_STUBS_NTDLL ? &ntdll_stubs : &win32u_stubs, at, __ATOMIC_RELEASE);
             /* the APC and thread start dispatchers' NtContinue: through its stub from now on (instrcb.cpp) */
             if (set == TT_STUBS_NTDLL)

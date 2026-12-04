@@ -1,8 +1,10 @@
-/* win32u.dll's system calls (the win32k service table: numbers 0x1000 + the line's index), with each call's number
- * of arguments (-1: not known; only for calls no builtin serves). The names are those of Windows 10/11's win32u.dll,
- * from Wine's dlls/win32u/win32u.spec (wine 6a4bd25), in C-locale name order: Windows' numbers change with every
- * build, programs read them from the stubs (src/syscall.cpp). Regenerate: the spec's "-syscall" entries, name and
- * argument count, sorted with LC_ALL=C. TT_WIN32U(name, arguments) */
+/* win32u.dll's system calls (the win32k service table: numbers 0x1000 + the line's index), with each call's argument
+ * count (-1: unknown; only for unimplemented calls). The list and argument counts come from Wine's
+ * dlls/win32u/win32u.spec (wine 6a4bd25) — a subset of Windows 10/11's win32u exports — sorted in C-locale name order.
+ * Unlike ntdll's Windows 10 19045 table, these use sequential 0x1000 + index numbers because win32k numbers shift
+ * across Windows builds and programs normally read them from win32u's stubs (hard-coded 19045 win32k numbers are a
+ * known limitation). Regenerate: the spec's "-syscall" entries, name and argument count, sorted with LC_ALL=C.
+ * TT_WIN32U(name, arguments) */
 TT_WIN32U(NtBindCompositionSurface, -1)
 TT_WIN32U(NtCloseCompositionInputSink, -1)
 TT_WIN32U(NtCompositionInputThread, -1)

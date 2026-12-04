@@ -662,6 +662,57 @@ static int bench(void)
     return 0;
 }
 
+/* win32u.dll system call stubs through ProcessInstrumentationCallback (review 271 L1, M2):
+ * both when the callback is installed BEFORE win32u is first loaded (lazy init sees instr_active) and
+ * when toggled off/on AFTER win32u is loaded. */
+static void test_win32u_instr(void)
+{
+    CHECK(GetModuleHandleA("win32u.dll") == NULL);
+    CHECK(set_cb((void *)instr_cb) == 0);
+    HMODULE w = LoadLibraryA("win32u.dll");
+    CHECK(w != NULL);
+    if (!w) { set_cb(NULL); return; }
+    typedef SHORT (WINAPI *ks_t)(int);
+    typedef HWND (WINAPI *fwe_t)(HWND, HWND, void *, void *, ULONG);
+    typedef ULONG_PTR (WINAPI *u0_t)(void);
+    typedef NTSTATUS (WINAPI *s0_t)(void);
+    ks_t ks = (ks_t)GetProcAddress(w, "NtUserGetKeyState");
+    fwe_t fwe = (fwe_t)GetProcAddress(w, "NtUserFindWindowEx");
+    u0_t zap = (u0_t)GetProcAddress(w, "NtUserZapActiveAndFocus");
+    s0_t dcomp = (s0_t)GetProcAddress(w, "NtDCompositionBeginFrame");
+    CHECK(ks && fwe && zap && dcomp);
+    if (ks && fwe && zap && dcomp) {
+        reset();
+        SHORT kv = ks(VK_SHIFT);
+        CHECK(cb_count == 1 && cb_r10[0] == (ULONG_PTR)stub_ret((void *)ks) && (SHORT)cb_rax[0] == kv);
+        /* 5-arg win32u call (stack argument copied by tt_instr_nt_entry) */
+        struct { USHORT len, max; WCHAR *buf; } none = { 24, 24, L"NoSuchInstrW" };
+        reset();
+        CHECK(fwe(NULL, NULL, &none, NULL, 0) == NULL);
+        CHECK(cb_count == 1 && cb_r10[0] == (ULONG_PTR)stub_ret((void *)fwe) && cb_rax[0] == 0);
+        /* unimplemented win32u: 0 vs ST_NOT_IMPLEMENTED */
+        reset();
+        CHECK(zap() == 0);
+        CHECK(cb_count == 1 && cb_r10[0] == (ULONG_PTR)stub_ret((void *)zap) && cb_rax[0] == 0);
+        reset();
+        CHECK(dcomp() == (NTSTATUS)0xC0000002);
+        CHECK(cb_count == 1 && cb_r10[0] == (ULONG_PTR)stub_ret((void *)dcomp) && cb_rax[0] == 0xC0000002u);
+        /* off: win32u stubs no longer call the callback */
+        CHECK(set_cb(NULL) == 0);
+        reset();
+        ks(VK_SHIFT);
+        zap();
+        CHECK(cb_count == 0);
+        /* back on with win32u already loaded */
+        CHECK(set_cb((void *)instr_cb) == 0);
+        reset();
+        ks(VK_SHIFT);
+        CHECK(cb_count == 1 && cb_r10[0] == (ULONG_PTR)stub_ret((void *)ks));
+    }
+    CHECK(set_cb(NULL) == 0);
+    FreeLibrary(w);
+}
+
 int main(int argc, char **argv)
 {
     resolve();
@@ -695,6 +746,7 @@ int main(int argc, char **argv)
     CHECK(cb_count == 0);
     test_hooks();
     test_other_process();
+    test_win32u_instr();
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("INSTRCB OK\n");
     return 0;

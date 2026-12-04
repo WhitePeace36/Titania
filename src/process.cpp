@@ -1464,6 +1464,7 @@ int main(int argc, char **argv)
             return tt_check_prefix_main(argc, argv, ai);
         }
         else if (!strcmp(argv[ai], "--check-exports")) {
+            tt_win32u_init();
             extern int tt_check_exports(void);
             return tt_check_exports();
         }
@@ -1488,6 +1489,7 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(argv[ai], "--resolve")) {
             /* stdin: "dll!name" lines; stdout: the ones no builtin table resolves (gen/wine_gap.py) */
+            tt_win32u_init();
             char line[512];
             while (fgets(line, sizeof line, stdin)) {
                 line[strcspn(line, "\r\n")] = 0;

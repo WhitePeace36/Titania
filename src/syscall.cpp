@@ -114,6 +114,13 @@ constexpr bool w32_sorted()
 }
 static_assert(w32_sorted(), "win32u_table.inc: names in C order, each once");
 static_assert(NW32 < 0x1000, "the win32k table's numbers are W32_BASE + 0..0xFFF");
+constexpr int w32_max_nargs()
+{
+    int m = 0;
+    for (unsigned i = 0; i < NW32; i++) if (w32_list[i].nargs > m) m = w32_list[i].nargs;
+    return m;
+}
+static_assert(w32_max_nargs() <= 17, "i386 unimplemented win32u thunks cover every known argument count");
 }
 
 /* the dispatch table (tt_sud_nt_entry, tt_wow64_transition): the builtin of each number, NULL where there is none */
@@ -133,21 +140,40 @@ const uint32_t tt_w32_syscall_end = W32_BASE + NW32;
 static uint16_t by_name[NSYS];   /* sc_list indices sorted by name (tt_syscall_stub_index: no locks, no allocation) */
 static bool table_ready;
 
-/* a number without a builtin: STATUS_NOT_IMPLEMENTED, logged once per number */
-extern "C" __attribute__((visibility("hidden"))) WINAPI NTSTATUS tt_syscall_unimplemented(ULONG num)
+/* Most win32k calls return HWND, BOOL, HDC, DWORD_PTR or int where 0 means failure; only specific NTSTATUS-returning
+ * families (D3DKMT, DXGK, DComposition/Composition/Compositor, FlipObject, TokenManager, RIM/MIT/Moderncore/KST,
+ * NtUserBuild*List, NtUserGetPointerInfoList) return an NTSTATUS. Returning 0xC0000002 from NtUser* calls would look
+ * like a valid HWND/TRUE/pointer to callers (review 271 H1). */
+static bool w32_returns_ntstatus(const char *name)
+{
+    if (!strncmp(name, "NtUser", 6))
+        return !strncmp(name, "NtUserBuild", 11) || !strcmp(name, "NtUserGetPointerInfoList");
+    if (!strncmp(name, "NtGdi", 5))
+        return !strncmp(name, "NtGdiDdDDI", 10);
+    return !strncmp(name, "NtDComposition", 14) || !strncmp(name, "NtComposition", 13) ||
+           !strncmp(name, "NtCompositor", 12) || strstr(name, "Composition") != nullptr ||
+           !strncmp(name, "NtDxgk", 6) || !strncmp(name, "NtFlipObject", 12) ||
+           !strncmp(name, "NtTokenManager", 14) || !strncmp(name, "NtRIM", 5) ||
+           !strncmp(name, "NtMIT", 5) || !strncmp(name, "NtModerncore", 12) || !strncmp(name, "NtKST", 5);
+}
+
+/* a number without a builtin: STATUS_NOT_IMPLEMENTED for ntdll and NTSTATUS-returning win32k families, 0 for other
+ * win32k calls; logged once per number */
+extern "C" __attribute__((visibility("hidden"))) WINAPI ULONG_PTR tt_syscall_unimplemented(ULONG num)
 {
     static uint64_t seen[(NSYS + 63) / 64], seen_w32[(NW32 + 63) / 64];
     uint64_t *bits = num < NSYS ? seen : seen_w32;
     unsigned i = num < NSYS ? num : num - W32_BASE;
     if ((num < NSYS || (num >= W32_BASE && i < NW32)) && !(__atomic_fetch_or(&bits[i / 64], 1ull << (i % 64), __ATOMIC_RELAXED) & (1ull << (i % 64))))
         tt_log("fixme: system call %#x (%s) is not implemented\n", num, num < NSYS ? sc_list[i].name : w32_list[i].name);
-    return ST_NOT_IMPLEMENTED;
+    if (num >= W32_BASE && i < NW32 && !w32_returns_ntstatus(w32_list[i].name))
+        return 0;
+    return (ULONG)ST_NOT_IMPLEMENTED;
 }
 
-/* win32u's calls that a user32 or gdi32 builtin serves: on Windows those functions are thin wrappers of these, with the
- * same arguments (gdi32's CreateSolidBrush and CreatePen ignore the extra brush argument, as their stubs do). The others
- * answer STATUS_NOT_IMPLEMENTED: a program sees the export and its stub, as on Windows, but no NtUser or NtGdi
- * implementation of its own (Titania's window manager and GDI live in user32 and gdi32). */
+/* win32u's calls that a user32 or gdi32 builtin serves directly: same argument count and types on both x64 and i386
+ * (Windows 10's NtUserGetThreadDesktop takes 1 arg, matching GetThreadDesktop; NtGdiCreateSolidBrush takes 2 args and
+ * goes through an adapter below). Other unimplemented calls answer 0 (or STATUS_NOT_IMPLEMENTED for NTSTATUS families). */
 static const struct { const char *nt, *dll, *fn; } w32_forward[] = {
     { "NtUserCloseClipboard", "user32", "CloseClipboard" }, { "NtUserCountClipboardFormats", "user32", "CountClipboardFormats" },
     { "NtUserDestroyWindow", "user32", "DestroyWindow" }, { "NtUserEmptyClipboard", "user32", "EmptyClipboard" },
@@ -170,7 +196,7 @@ static const struct { const char *nt, *dll, *fn; } w32_forward[] = {
     { "NtGdiCombineRgn", "gdi32", "CombineRgn" }, { "NtGdiCreateBitmap", "gdi32", "CreateBitmap" },
     { "NtGdiCreateCompatibleBitmap", "gdi32", "CreateCompatibleBitmap" }, { "NtGdiCreateCompatibleDC", "gdi32", "CreateCompatibleDC" },
     { "NtGdiCreateEllipticRgn", "gdi32", "CreateEllipticRgn" }, { "NtGdiCreateRectRgn", "gdi32", "CreateRectRgn" },
-    { "NtGdiCreateSolidBrush", "gdi32", "CreateSolidBrush" }, { "NtGdiDeleteObjectApp", "gdi32", "DeleteObject" },
+    { "NtGdiDeleteObjectApp", "gdi32", "DeleteObject" },
     { "NtGdiDescribePixelFormat", "gdi32", "DescribePixelFormat" }, { "NtGdiEqualRgn", "gdi32", "EqualRgn" },
     { "NtGdiGetBitmapBits", "gdi32", "GetBitmapBits" }, { "NtGdiGetDeviceCaps", "gdi32", "GetDeviceCaps" },
     { "NtGdiGetDeviceGammaRamp", "gdi32", "GetDeviceGammaRamp" }, { "NtGdiGetFontData", "gdi32", "GetFontData" },
@@ -178,6 +204,143 @@ static const struct { const char *nt, *dll, *fn; } w32_forward[] = {
     { "NtGdiOffsetRgn", "gdi32", "OffsetRgn" }, { "NtGdiPatBlt", "gdi32", "PatBlt" },
     { "NtGdiSetDeviceGammaRamp", "gdi32", "SetDeviceGammaRamp" },
 };
+
+/* adapters for win32u calls whose signature differs from user32/gdi32 (anti-debug window queries and 2-arg brush) */
+typedef BOOL (WINAPI *w32_enum_cb_t)(HWND, LPARAM);
+static HANDLE (WINAPI *w32_CreateSolidBrush)(DWORD);
+static HWND (WINAPI *w32_FindWindowExW)(HWND, HWND, LPCWSTR, LPCWSTR);
+static DWORD (WINAPI *w32_GetWindowThreadProcessId)(HWND, DWORD *);
+static BOOL (WINAPI *w32_EnumWindows)(w32_enum_cb_t, LPARAM);
+static BOOL (WINAPI *w32_EnumChildWindows)(HWND, w32_enum_cb_t, LPARAM);
+static BOOL (WINAPI *w32_EnumThreadWindows)(DWORD, w32_enum_cb_t, LPARAM);
+static HWND (WINAPI *w32_GetAncestor)(HWND, UINT);
+static HWND (WINAPI *w32_GetDesktopWindow)(void);
+
+/* NtGdiCreateSolidBrush(color, hbr): 2 args on Windows (pops 8 bytes on i386), ignoring the second argument */
+static WINAPI HANDLE tt_NtGdiCreateSolidBrush(DWORD color, HANDLE hbr)
+{
+    (void)hbr;
+    return w32_CreateSolidBrush ? w32_CreateSolidBrush(color) : nullptr;
+}
+static bool w32_us_to_wstr(const UNICODE_STRING *us, bool allow_atom, WCHAR *sbuf, size_t scap, const WCHAR **out, WCHAR **heap)
+{
+    *out = nullptr; *heap = nullptr;
+    if (!us || (!us->Length && !us->Buffer)) return true;
+    if (allow_atom && !us->Length && (uintptr_t)us->Buffer <= 0xFFFF) { *out = us->Buffer; return true; }
+    if (us->Length && !us->Buffer) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    size_t n = us->Length / sizeof(WCHAR);
+    WCHAR *dst = n < scap ? sbuf : (WCHAR *)malloc((n + 1) * sizeof(WCHAR));
+    if (!dst) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    if (n) memcpy(dst, us->Buffer, n * sizeof(WCHAR));
+    dst[n] = 0;
+    *out = dst;
+    if (dst != sbuf) *heap = dst;
+    return true;
+}
+/* NtUserFindWindowEx(parent, after, cls, title, type): maps counted UNICODE_STRINGs (or class atom) to FindWindowExW */
+static WINAPI HWND tt_NtUserFindWindowEx(HWND parent, HWND after, UNICODE_STRING *cls, UNICODE_STRING *title, ULONG type)
+{
+    (void)type;
+    if (!w32_FindWindowExW) return nullptr;
+    WCHAR cbuf[256], tbuf[256];
+    const WCHAR *c = nullptr, *t = nullptr;
+    WCHAR *ch = nullptr, *th = nullptr;
+    if (!w32_us_to_wstr(cls, true, cbuf, 256, &c, &ch)) return nullptr;
+    if (!w32_us_to_wstr(title, false, tbuf, 256, &t, &th)) { free(ch); return nullptr; }
+    HWND r = w32_FindWindowExW(parent, after, c, t);
+    free(ch);
+    free(th);
+    return r;
+}
+/* NtUserQueryWindow(hwnd, cls): WindowProcess(0) / WindowProcess2(1) -> PID, WindowThread(2) -> TID */
+static WINAPI ULONG_PTR tt_NtUserQueryWindow(HWND hwnd, ULONG cls)
+{
+    DWORD pid = 0;
+    DWORD tid = w32_GetWindowThreadProcessId ? w32_GetWindowThreadProcessId(hwnd, &pid) : 0;
+    if (!tid) return 0;
+    switch (cls) {
+    case 0: /* WindowProcess */
+    case 1: /* WindowProcess2 */
+        return (ULONG_PTR)pid;
+    case 2: /* WindowThread */
+        return (ULONG_PTR)tid;
+    default:
+        return 0;
+    }
+}
+struct w32_hwnd_buf {
+    HWND stack[64];
+    HWND *data;
+    ULONG count, cap;
+    bool oom;
+    HWND filter_parent;
+    DWORD filter_tid;
+};
+static WINAPI BOOL w32_collect_hwnd(HWND h, LPARAM lp)
+{
+    w32_hwnd_buf *b = (w32_hwnd_buf *)lp;
+    if (b->filter_parent && (!w32_GetAncestor || w32_GetAncestor(h, 1 /* GA_PARENT */) != b->filter_parent))
+        return TRUE;
+    if (b->filter_tid && (!w32_GetWindowThreadProcessId || w32_GetWindowThreadProcessId(h, nullptr) != b->filter_tid))
+        return TRUE;
+    if (b->count == b->cap) {
+        ULONG ncap = b->cap * 2;
+        HWND *p = b->data == b->stack ? (HWND *)malloc((size_t)ncap * sizeof(HWND)) : (HWND *)realloc(b->data, (size_t)ncap * sizeof(HWND));
+        if (!p) { b->oom = true; return FALSE; }
+        if (b->data == b->stack) memcpy(p, b->stack, b->count * sizeof(HWND));
+        b->data = p;
+        b->cap = ncap;
+    }
+    b->data[b->count++] = h;
+    return TRUE;
+}
+/* NtUserBuildHwndList(desktop, parent, children, hide_immersive, tid, max_count, list, needed):
+ * returns STATUS_SUCCESS (0) or STATUS_BUFFER_TOO_SMALL (0xC0000023) with *needed set to the required count */
+static WINAPI NTSTATUS tt_NtUserBuildHwndList(HANDLE desktop, HWND parent, BOOLEAN children,
+    BOOLEAN hide_immersive, ULONG tid, ULONG max_count, HWND *list, ULONG *needed)
+{
+    (void)desktop; (void)hide_immersive;
+    if (!needed || (max_count && !list)) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
+    w32_hwnd_buf b;
+    b.data = b.stack; b.count = 0; b.cap = 64; b.oom = false;
+    b.filter_parent = nullptr; b.filter_tid = 0;
+    bool top = !parent || (w32_GetDesktopWindow && parent == w32_GetDesktopWindow());
+    if (top) {
+        if (tid) {
+            if (w32_EnumThreadWindows) w32_EnumThreadWindows(tid, w32_collect_hwnd, (LPARAM)&b);
+        } else {
+            if (w32_EnumWindows) w32_EnumWindows(w32_collect_hwnd, (LPARAM)&b);
+        }
+    } else {
+        b.filter_parent = children ? nullptr : parent;
+        b.filter_tid = tid;
+        tt_set_last_error(0);
+        BOOL ok = w32_EnumChildWindows ? w32_EnumChildWindows(parent, w32_collect_hwnd, (LPARAM)&b) : FALSE;
+        if (!ok && !b.oom && tt_get_last_error() == ERROR_INVALID_WINDOW_HANDLE) {
+            if (b.data != b.stack) free(b.data);
+            *needed = 0;
+            return (NTSTATUS)0xC0000008;   /* STATUS_INVALID_HANDLE */
+        }
+    }
+    NTSTATUS st = 0;
+    if (b.oom) {
+        *needed = 0;
+        st = (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
+    } else {
+        *needed = b.count;
+        if (b.count > max_count) st = (NTSTATUS)0xC0000023;   /* STATUS_BUFFER_TOO_SMALL */
+        else if (b.count) memcpy(list, b.data, b.count * sizeof(HWND));
+    }
+    if (b.data != b.stack) free(b.data);
+    return st;
+}
+static const struct { const char *nt; void *fn; } w32_adapters[] = {
+    { "NtGdiCreateSolidBrush", (void *)tt_NtGdiCreateSolidBrush },
+    { "NtUserFindWindowEx", (void *)tt_NtUserFindWindowEx },
+    { "NtUserQueryWindow", (void *)tt_NtUserQueryWindow },
+    { "NtUserBuildHwndList", (void *)tt_NtUserBuildHwndList },
+};
+
 static int w32_index(const char *name)
 {
     unsigned lo = 0, hi = NW32;
@@ -189,32 +352,110 @@ static int w32_index(const char *name)
     }
     return -1;
 }
-/* win32u's export of a call without a builtin; GetProcAddress, imports and the directory give its stub where there are
- * stubs (x86-64), this function only where there are none (x86, or the table page was not available) */
-static WINAPI NTSTATUS tt_w32_unimplemented(void) { return ST_NOT_IMPLEMENTED; }
-#ifndef __x86_64__
+/* win32u's export of a call without a builtin: on x86-64 GetProcAddress/imports/directory give its stub when
+ * stubs are on, these only when stubs are off; on i386 stdcall thunks indexed by known arity (0..17) pop 4*n bytes
+ * (unknown arity -1 pops 0), returning 0 or STATUS_NOT_IMPLEMENTED according to family (review 271 H1, M1). */
+#ifdef __x86_64__
+static WINAPI ULONG_PTR tt_w32_unimpl_zero(void) { return 0; }
+static WINAPI ULONG_PTR tt_w32_unimpl_ntstatus(void) { return (ULONG)ST_NOT_IMPLEMENTED; }
+static void *w32_unimpl_export(unsigned i)
+{
+    return w32_returns_ntstatus(w32_list[i].name) ? (void *)tt_w32_unimpl_ntstatus : (void *)tt_w32_unimpl_zero;
+}
+#else
+#define W32_THUNK(n, ...) \
+    static WINAPI ULONG_PTR tt_w32_z##n(__VA_ARGS__) { return 0; } \
+    static WINAPI ULONG_PTR tt_w32_s##n(__VA_ARGS__) { return (ULONG)ST_NOT_IMPLEMENTED; }
+#define W32_A ULONG_PTR
+W32_THUNK(0, void)
+W32_THUNK(1, W32_A)
+W32_THUNK(2, W32_A, W32_A)
+W32_THUNK(3, W32_A, W32_A, W32_A)
+W32_THUNK(4, W32_A, W32_A, W32_A, W32_A)
+W32_THUNK(5, W32_A, W32_A, W32_A, W32_A, W32_A)
+W32_THUNK(6, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A)
+W32_THUNK(7, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A)
+W32_THUNK(8, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A)
+W32_THUNK(9, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A)
+W32_THUNK(10, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A)
+W32_THUNK(11, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A)
+W32_THUNK(12, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A)
+W32_THUNK(13, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A)
+W32_THUNK(14, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A)
+W32_THUNK(15, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A)
+W32_THUNK(16, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A)
+W32_THUNK(17, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A, W32_A)
+#undef W32_A
+#undef W32_THUNK
+static void *const w32_unimpl_z[18] = {
+    (void *)tt_w32_z0, (void *)tt_w32_z1, (void *)tt_w32_z2, (void *)tt_w32_z3, (void *)tt_w32_z4, (void *)tt_w32_z5,
+    (void *)tt_w32_z6, (void *)tt_w32_z7, (void *)tt_w32_z8, (void *)tt_w32_z9, (void *)tt_w32_z10, (void *)tt_w32_z11,
+    (void *)tt_w32_z12, (void *)tt_w32_z13, (void *)tt_w32_z14, (void *)tt_w32_z15, (void *)tt_w32_z16, (void *)tt_w32_z17,
+};
+static void *const w32_unimpl_s[18] = {
+    (void *)tt_w32_s0, (void *)tt_w32_s1, (void *)tt_w32_s2, (void *)tt_w32_s3, (void *)tt_w32_s4, (void *)tt_w32_s5,
+    (void *)tt_w32_s6, (void *)tt_w32_s7, (void *)tt_w32_s8, (void *)tt_w32_s9, (void *)tt_w32_s10, (void *)tt_w32_s11,
+    (void *)tt_w32_s12, (void *)tt_w32_s13, (void *)tt_w32_s14, (void *)tt_w32_s15, (void *)tt_w32_s16, (void *)tt_w32_s17,
+};
+static void *w32_unimpl_export(unsigned i)
+{
+    int a = w32_list[i].nargs;
+    unsigned idx = (a >= 0 && a <= 17) ? (unsigned)a : 0;
+    return w32_returns_ntstatus(w32_list[i].name) ? w32_unimpl_s[idx] : w32_unimpl_z[idx];
+}
 extern "C" char tt_wow64_transition[];
 static void *w32_wow64_transition = tt_wow64_transition;   /* WOW64's win32u has its own Wow64Transition */
 #endif
-/* win32u.dll's exports: every name of win32u_table.inc (registered before anything looks one up: lookups are memoised) */
-static void w32_register(void)
-{
-    for (const auto &f : w32_forward) {
-        int i = w32_index(f.nt);
-        void *fn = i >= 0 ? tt_builtin_lookup(f.dll, f.fn) : nullptr;
-        if (i < 0 || !fn || w32_list[i].nargs < 0) { tt_log("syscall: win32u!%s: no %s!%s\n", f.nt, f.dll, f.fn); continue; }
-        tt_w32_syscall_fn[i] = fn;
-        tt_w32_syscall_nargs[i] = (uint8_t)w32_list[i].nargs;
-    }
-    static tt_export ex[NW32 + 1];
-    static tt_export_table tab = { "win32u", ex, 0, NULL };
-    size_t n = 0;
-    for (unsigned i = 0; i < NW32; i++) ex[n++] = (tt_export){ w32_list[i].name, tt_w32_syscall_fn[i] ? tt_w32_syscall_fn[i] : (void *)tt_w32_unimplemented };
-#ifndef __x86_64__
-    ex[n++] = (tt_export){ "Wow64Transition", (void *)&w32_wow64_transition };
+/* win32u.dll's export table is registered cheaply from a constructor and populated lazily on the first load or
+ * system32 image read of win32u (tt_win32u_init), so processes that never touch win32u pay zero startup cost
+ * (review 271 M2, L4). */
+static tt_export w32_exports[NW32 + 1];
+static tt_export_table w32_export_tab = { "win32u", w32_exports, 0, NULL };
+__attribute__((constructor)) static void w32_export_tab_register(void) { tt_register_exports(&w32_export_tab); }
+static pthread_mutex_t w32_init_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool w32_ready;
+#ifdef __x86_64__
+static void w32_fill_table_pages(void);
 #endif
-    tab.count = n;
-    tt_register_exports(&tab);
+void tt_win32u_init(void)
+{
+    if (__atomic_load_n(&w32_ready, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&w32_init_lock);
+    if (!w32_ready) {
+        w32_CreateSolidBrush = (HANDLE (WINAPI *)(DWORD))tt_builtin_lookup("gdi32", "CreateSolidBrush");
+        w32_FindWindowExW = (HWND (WINAPI *)(HWND, HWND, LPCWSTR, LPCWSTR))tt_builtin_lookup("user32", "FindWindowExW");
+        w32_GetWindowThreadProcessId = (DWORD (WINAPI *)(HWND, DWORD *))tt_builtin_lookup("user32", "GetWindowThreadProcessId");
+        w32_EnumWindows = (BOOL (WINAPI *)(w32_enum_cb_t, LPARAM))tt_builtin_lookup("user32", "EnumWindows");
+        w32_EnumChildWindows = (BOOL (WINAPI *)(HWND, w32_enum_cb_t, LPARAM))tt_builtin_lookup("user32", "EnumChildWindows");
+        w32_EnumThreadWindows = (BOOL (WINAPI *)(DWORD, w32_enum_cb_t, LPARAM))tt_builtin_lookup("user32", "EnumThreadWindows");
+        w32_GetAncestor = (HWND (WINAPI *)(HWND, UINT))tt_builtin_lookup("user32", "GetAncestor");
+        w32_GetDesktopWindow = (HWND (WINAPI *)(void))tt_builtin_lookup("user32", "GetDesktopWindow");
+        for (const auto &f : w32_forward) {
+            int i = w32_index(f.nt);
+            void *fn = i >= 0 ? tt_builtin_lookup(f.dll, f.fn) : nullptr;
+            if (i < 0 || !fn || w32_list[i].nargs < 0) { tt_log("syscall: win32u!%s: no %s!%s\n", f.nt, f.dll, f.fn); continue; }
+            tt_w32_syscall_fn[i] = fn;
+            tt_w32_syscall_nargs[i] = (uint8_t)w32_list[i].nargs;
+        }
+        for (const auto &a : w32_adapters) {
+            int i = w32_index(a.nt);
+            if (i < 0 || w32_list[i].nargs < 0) { tt_log("syscall: win32u!%s: adapter missing from table\n", a.nt); continue; }
+            tt_w32_syscall_fn[i] = a.fn;
+            tt_w32_syscall_nargs[i] = (uint8_t)w32_list[i].nargs;
+        }
+        size_t n = 0;
+        for (unsigned i = 0; i < NW32; i++)
+            w32_exports[n++] = (tt_export){ w32_list[i].name, tt_w32_syscall_fn[i] ? tt_w32_syscall_fn[i] : w32_unimpl_export(i) };
+#ifndef __x86_64__
+        w32_exports[n++] = (tt_export){ "Wow64Transition", (void *)&w32_wow64_transition };
+#endif
+        __atomic_store_n(&w32_export_tab.count, n, __ATOMIC_RELEASE);
+#ifdef __x86_64__
+        w32_fill_table_pages();
+#endif
+        __atomic_store_n(&w32_ready, true, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&w32_init_lock);
 }
 
 static void table_init(void)
@@ -229,7 +470,6 @@ static void table_init(void)
     }
     qsort(by_name, NSYS, sizeof by_name[0], [](const void *a, const void *b) {
         return strcmp(sc_list[*(const uint16_t *)a].name, sc_list[*(const uint16_t *)b].name); });
-    w32_register();
     table_ready = true;
 }
 
@@ -258,6 +498,9 @@ static bool stubs_on;
 bool tt_syscall_stubs_active(void) { return stubs_on; }
 /* the table: one pointer per number of both tables (win32u's at 8 * (W32_BASE + i)), inside KUSER_SHARED_DATA's 64 KiB */
 static const size_t TABLE_SPAN = (8 * (W32_BASE + NW32) + 0xFFF) & ~(size_t)0xFFF;
+static const size_t W32_TABLE_OFF = 8 * W32_BASE;
+static const size_t W32_TABLE_SPAN = (8 * NW32 + 0xFFF) & ~(size_t)0xFFF;
+static_assert((W32_TABLE_OFF & 0xFFF) == 0 && W32_TABLE_OFF + W32_TABLE_SPAN == TABLE_SPAN, "win32u table pages are page-aligned");
 static_assert(TABLE_PAGE + TABLE_SPAN <= 0x7FFF0000, "the table stays inside the 64 KiB at 0x7FFE0000");
 size_t tt_syscall_stub_span(int set) { return ((set == TT_STUBS_WIN32U ? NW32 : NSYS) * 32 + 0xFFF) & ~(size_t)0xFFF; }
 /* the stubs of every number of the set into at (tt_syscall_stub_span() bytes): ntdll's in number order, win32u's in
@@ -314,7 +557,11 @@ static void unnamed_register(void)
     tab.count = n;
     if (n) tt_register_exports(&tab);
 }
-/* the table page at 0x7FFE1000 and KUSER_SHARED_DATA.SystemCall = 1; needs the page at 0x7FFE0000 */
+/* the table page at 0x7FFE1000 and KUSER_SHARED_DATA.SystemCall = 1; needs the page at 0x7FFE0000.
+ * Only ntdll's page is populated here; win32u's pages (0x7FFE9000..) stay untouched until tt_win32u_init. */
+extern "C" char tt_instr_nt_entry[];
+static pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool instr_active, w32_table_filled;
 static void stubs_init(void)
 {
     extern bool tt_kuser_page(void);
@@ -331,29 +578,57 @@ static void stubs_init(void)
     extern void *tt_relay_wrap_export(void *fn, const char *dll, const char *name);   /* TITANIA_RELAY=1: through the relay */
     for (unsigned i = 0; i < NSYS; i++)
         t[i] = tt_nt_syscall_fn[i] ? tt_relay_wrap_export(tt_nt_syscall_fn[i], "ntdll.dll", sc_list[i].name) : (void *)tt_syscall_unimpl_stub;
-    for (unsigned i = 0; i < NW32; i++)
-        t[W32_BASE + i] = tt_w32_syscall_fn[i] ? tt_relay_wrap_export(tt_w32_syscall_fn[i], "win32u.dll", w32_list[i].name) : (void *)tt_syscall_unimpl_stub;
     mprotect(p, TABLE_SPAN, PROT_READ);
     tt_kuser_put32(0x308, 1);   /* SystemCall: the stubs take the jne */
     unnamed_register();
     stubs_on = true;
 }
-/* ProcessInstrumentationCallback (instrcb.cpp): while a callback is set every system call stub goes through
- * tt_instr_nt_entry; the stubs of exports that are no system calls on Windows keep their builtin. NtContinue keeps
- * its builtin only to save the detour: it never returns, so it would never reach the callback through
+/* populate win32u's table pages once (called under w32_init_lock from tt_win32u_init) */
+static void w32_fill_table_pages(void)
+{
+    pthread_mutex_lock(&table_lock);
+    if (stubs_on && !w32_table_filled) {
+        void **t = (void **)TABLE_PAGE;
+        extern void *tt_relay_wrap_export(void *fn, const char *dll, const char *name);
+        if (!mprotect(t + W32_BASE, W32_TABLE_SPAN, PROT_READ | PROT_WRITE)) {
+            for (unsigned i = 0; i < NW32; i++) {
+                void *plain = tt_w32_syscall_fn[i] ? tt_relay_wrap_export(tt_w32_syscall_fn[i], "win32u.dll", w32_list[i].name) : (void *)tt_syscall_unimpl_stub;
+                __atomic_store_n(&t[W32_BASE + i], instr_active ? (void *)tt_instr_nt_entry : plain, __ATOMIC_RELEASE);
+            }
+            mprotect(t + W32_BASE, W32_TABLE_SPAN, PROT_READ);
+            w32_table_filled = true;
+        }
+    }
+    pthread_mutex_unlock(&table_lock);
+}
+/* ProcessInstrumentationCallback (instrcb.cpp): while a callback is set every system call stub (ntdll and win32u)
+ * goes through tt_instr_nt_entry; the stubs of exports that are no system calls on Windows keep their builtin.
+ * NtContinue keeps its builtin only to save the detour: it never returns, so it would never reach the callback through
  * tt_instr_nt_entry either (Windows does not call it there; NtContinueEx would behave the same). Off: the plain table. */
-extern "C" char tt_instr_nt_entry[];
 bool tt_syscall_instrument(bool on)
 {
     if (!stubs_on) return false;
+    extern void *tt_relay_wrap_export(void *fn, const char *dll, const char *name);
+    pthread_mutex_lock(&table_lock);
     void **t = (void **)TABLE_PAGE;
-    if (mprotect(t, 0x1000, PROT_READ | PROT_WRITE)) return false;
+    if (mprotect(t, 0x1000, PROT_READ | PROT_WRITE)) { pthread_mutex_unlock(&table_lock); return false; }
     for (unsigned i = 0; i < NSYS; i++) {
         if (!sc_list[i].stub || !strcmp(sc_list[i].name, "NtContinue")) continue;
-        void *plain = tt_nt_syscall_fn[i] ? tt_nt_syscall_fn[i] : (void *)tt_syscall_unimpl_stub;
+        void *plain = tt_nt_syscall_fn[i] ? tt_relay_wrap_export(tt_nt_syscall_fn[i], "ntdll.dll", sc_list[i].name) : (void *)tt_syscall_unimpl_stub;
         __atomic_store_n(&t[i], on ? (void *)tt_instr_nt_entry : plain, __ATOMIC_RELEASE);
     }
     mprotect(t, 0x1000, PROT_READ);
+    if (w32_table_filled) {
+        if (!mprotect(t + W32_BASE, W32_TABLE_SPAN, PROT_READ | PROT_WRITE)) {
+            for (unsigned i = 0; i < NW32; i++) {
+                void *plain = tt_w32_syscall_fn[i] ? tt_relay_wrap_export(tt_w32_syscall_fn[i], "win32u.dll", w32_list[i].name) : (void *)tt_syscall_unimpl_stub;
+                __atomic_store_n(&t[W32_BASE + i], on ? (void *)tt_instr_nt_entry : plain, __ATOMIC_RELEASE);
+            }
+            mprotect(t + W32_BASE, W32_TABLE_SPAN, PROT_READ);
+        }
+    }
+    instr_active = on;
+    pthread_mutex_unlock(&table_lock);
     return true;
 }
 

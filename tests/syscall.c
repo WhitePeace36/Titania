@@ -714,15 +714,74 @@ static void test_image_write(void)
 }
 
 /* win32u.dll (src/syscall.cpp, win32u_table.inc): Windows always has it; programs and anti-cheats load it and read
- * its NtUser and NtGdi stubs. Bug: "module win32u.dll not found", ARC Raiders quit at start. x86-64: Windows' stub
- * bytes with numbers of the second table (bit 12), inside the module's image, the export directory agreeing; the calls
- * user32 and gdi32 serve work through the stub, a copy, an indirect and a direct system call; the others answer
- * STATUS_NOT_IMPLEMENTED. x86: plain exports and Wow64Transition. */
+ * its NtUser and NtGdi stubs. Bug: "module win32u.dll not found", ARC Raiders quit at start.
+ * Covers: lazy init (not loaded before LoadLibrary, concurrent first load), x86-64 stubs/direct/indirect calls,
+ * unimplemented return values (0 for HWND/BOOL/int calls vs STATUS_NOT_IMPLEMENTED for NTSTATUS families),
+ * adapters (NtUserFindWindowEx, NtUserQueryWindow, NtUserBuildHwndList, NtGdiCreateSolidBrush), and i386 stdcall
+ * stack alignment for known-arity unimplemented exports and adapters. */
+typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } W32_US;
+typedef struct { HANDLE go; HMODULE mod; SHORT ks; int ok; } w32_thr_arg;
+static DWORD WINAPI w32_load_thread(void *p)
+{
+    w32_thr_arg *a = (w32_thr_arg *)p;
+    WaitForSingleObject(a->go, 10000);
+    a->mod = LoadLibraryA("win32u.dll");
+    if (!a->mod) return 0;
+    typedef SHORT (WINAPI *ks_t)(int);
+    ks_t ks = (ks_t)GetProcAddress(a->mod, "NtUserGetKeyState");
+    if (ks) { a->ks = ks(VK_SHIFT); a->ok = 1; }
+    return 1;
+}
+#ifndef _WIN64
+/* call a stdcall export with 0..8 dummy arguments and verify esp is unchanged on return (review 271 M1, L2) */
+static ULONG_PTR call_stdcall_check_esp(void *fn, int nargs, const ULONG_PTR *args, int *esp_ok)
+{
+    ULONG_PTR ret = 0, before = 0, after = 0;
+    __asm__ volatile(
+        "movl %%esp, %1\n\t"
+        "movl %4, %%ecx\n\t"
+        "testl %%ecx, %%ecx\n\t"
+        "jz 2f\n\t"
+        "1:\n\t"
+        "decl %%ecx\n\t"
+        "pushl (%5,%%ecx,4)\n\t"
+        "testl %%ecx, %%ecx\n\t"
+        "jnz 1b\n\t"
+        "2:\n\t"
+        "call *%3\n\t"
+        "movl %%esp, %2\n\t"
+        "movl %1, %%esp\n\t"
+        : "=a"(ret), "=&r"(before), "=&r"(after)
+        : "r"(fn), "r"(nargs), "r"(args)
+        : "ecx", "edx", "memory", "cc");
+    *esp_ok = (before == after);
+    return ret;
+}
+#endif
 static void test_win32u(void)
 {
     printf("win32u\n");
-    HMODULE w = LoadLibraryA("win32u.dll");
+    /* lazy init: not loaded before first LoadLibrary */
+    CHECK(GetModuleHandleA("win32u.dll") == NULL);
+    /* concurrent first load from 4 threads */
+    HANDLE go = CreateEventA(NULL, TRUE, FALSE, NULL);
+    w32_thr_arg ta[4];
+    HANDLE th[4];
+    for (int i = 0; i < 4; i++) {
+        memset(&ta[i], 0, sizeof ta[i]);
+        ta[i].go = go;
+        th[i] = CreateThread(NULL, 0, w32_load_thread, &ta[i], 0, NULL);
+        CHECK(th[i] != NULL);
+    }
+    SetEvent(go);
+    WaitForMultipleObjects(4, th, TRUE, 10000);
+    HMODULE w = ta[0].mod;
     CHECK(w != NULL);
+    for (int i = 0; i < 4; i++) {
+        CHECK(ta[i].mod == w && ta[i].ok == 1);
+        CloseHandle(th[i]);
+    }
+    CloseHandle(go);
     if (!w) return;
     CHECK(GetModuleHandleA("WIN32U.DLL") == w);
     char path[MAX_PATH] = "", want[MAX_PATH];
@@ -736,21 +795,133 @@ static void test_win32u(void)
     if (_stricmp(path, want)) { printf("FAIL: win32u's file %s, want %s\n", path, want); fails++; }
     typedef SHORT (WINAPI *ks_t)(int);
     typedef int (WINAPI *dc_t)(HDC, int);
+    typedef HBRUSH (WINAPI *csb_t)(COLORREF, HBRUSH);
+    typedef HWND (WINAPI *fwe_t)(HWND, HWND, W32_US *, W32_US *, ULONG);
+    typedef ULONG_PTR (WINAPI *qw_t)(HWND, ULONG);
+    typedef NTSTATUS (WINAPI *bhl_t)(HANDLE, HWND, BOOLEAN, BOOLEAN, ULONG, ULONG, HWND *, ULONG *);
+    typedef ULONG_PTR (WINAPI *u0_t)(void);
+    typedef ULONG_PTR (WINAPI *u2_t)(ULONG_PTR, ULONG_PTR);
+    typedef NTSTATUS (WINAPI *s1_t)(ULONG_PTR);
+    typedef NTSTATUS (WINAPI *s4_t)(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR);
+    typedef NTSTATUS (WINAPI *s8_t)(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR);
     ks_t ks = (ks_t)GetProcAddress(w, "NtUserGetKeyState");
     dc_t dc = (dc_t)GetProcAddress(w, "NtGdiGetDeviceCaps");
-    f0 zap = (f0)GetProcAddress(w, "NtUserZapActiveAndFocus");   /* no builtin serves it */
-    CHECK(ks && dc && zap && GetProcAddress(w, "NtUserGetAsyncKeyState") && GetProcAddress(w, "NtGdiBitBlt"));
+    csb_t csb = (csb_t)GetProcAddress(w, "NtGdiCreateSolidBrush");
+    fwe_t fwe = (fwe_t)GetProcAddress(w, "NtUserFindWindowEx");
+    qw_t qw = (qw_t)GetProcAddress(w, "NtUserQueryWindow");
+    bhl_t bhl = (bhl_t)GetProcAddress(w, "NtUserBuildHwndList");
+    u0_t zap = (u0_t)GetProcAddress(w, "NtUserZapActiveAndFocus");   /* unimplemented non-NTSTATUS -> 0 */
+    u0_t wca = (u0_t)GetProcAddress(w, "NtUserGetWindowCompositionAttribute");   /* NtUser* BOOL, not NTSTATUS -> 0 */
+    s1_t ddddi = (s1_t)GetProcAddress(w, "NtGdiDdDDICloseAdapter");              /* NTSTATUS family -> ST_NOT_IMPLEMENTED */
+    s4_t bnl = (s4_t)GetProcAddress(w, "NtUserBuildNameList");                   /* NtUserBuild*List -> ST_NOT_IMPLEMENTED */
+    f0 dcomp = (f0)GetProcAddress(w, "NtDCompositionBeginFrame");                /* NtDComposition* -> ST_NOT_IMPLEMENTED */
+    s8_t pil = (s8_t)GetProcAddress(w, "NtUserGetPointerInfoList");              /* NTSTATUS -> ST_NOT_IMPLEMENTED */
+    CHECK(ks && dc && csb && fwe && qw && bhl && zap && wca && ddddi && bnl && dcomp && pil);
+    CHECK(GetProcAddress(w, "NtUserGetAsyncKeyState") && GetProcAddress(w, "NtGdiBitBlt"));
     CHECK(!GetProcAddress(w, "ZwUserGetKeyState") && !GetProcAddress(w, "GetKeyState"));   /* only Windows' names */
-    if (!ks || !dc || !zap) return;
+    if (!ks || !dc || !csb || !fwe || !qw || !bhl || !zap || !wca || !ddddi || !bnl || !dcomp || !pil) goto out;
     HDC screen = GetDC(NULL);
     CHECKX(ks(VK_SHIFT), GetKeyState(VK_SHIFT));
     CHECKX(dc(screen, HORZRES), GetDeviceCaps(screen, HORZRES));
     CHECKX(dc(screen, BITSPIXEL), GetDeviceCaps(screen, BITSPIXEL));
-    CHECKX(zap(), ST_NOT_IMPLEMENTED);
+    /* NtGdiCreateSolidBrush: 2-arg adapter */
+    HBRUSH br = csb(RGB(10, 20, 30), NULL);
+    CHECK(br != NULL && DeleteObject(br));
+    /* unimplemented calls: 0 for non-NTSTATUS, ST_NOT_IMPLEMENTED for NTSTATUS families (review 271 H1) */
+    CHECKX(zap(), 0);
+    CHECKX(wca(), 0);
+    CHECKX(ddddi(0), ST_NOT_IMPLEMENTED);
+    CHECKX(bnl(0, 0, 0, 0), ST_NOT_IMPLEMENTED);
+    CHECKX(dcomp(), ST_NOT_IMPLEMENTED);
+    CHECKX(pil(0, 0, 0, 0, 0, 0, 0, 0), ST_NOT_IMPLEMENTED);
+
+    /* anti-debug window adapters: NtUserFindWindowEx, NtUserQueryWindow, NtUserBuildHwndList */
+    {
+        WNDCLASSW wc;
+        memset(&wc, 0, sizeof wc);
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.lpszClassName = L"TitaniaW32UTestCls";
+        ATOM cls_atom = RegisterClassW(&wc);
+        CHECK(cls_atom != 0);
+        HWND w1 = CreateWindowExW(0, L"TitaniaW32UTestCls", L"W32U Title One", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, wc.hInstance, NULL);
+        HWND w2 = CreateWindowExW(0, L"TitaniaW32UTestCls", L"W32U Title Two", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, wc.hInstance, NULL);
+        HWND ch = CreateWindowExW(0, L"TitaniaW32UTestCls", L"W32U Child", WS_CHILD, 0, 0, 50, 50, w1, NULL, wc.hInstance, NULL);
+        HWND gc = CreateWindowExW(0, L"TitaniaW32UTestCls", L"W32U Grandchild", WS_CHILD, 0, 0, 20, 20, ch, NULL, wc.hInstance, NULL);
+        CHECK(w1 && w2 && ch && gc);
+
+        /* NtUserFindWindowEx: counted UNICODE_STRING (non-NUL-terminated slice), atom, missing -> NULL, invalid -> NULL */
+        WCHAR cls_slice[] = L"TitaniaW32UTestClsEXTRA";
+        WCHAR tit_slice[] = L"W32U Title OneEXTRA";
+        W32_US us_cls = { 18 * 2, 18 * 2, cls_slice };
+        W32_US us_tit = { 14 * 2, 14 * 2, tit_slice };
+        W32_US us_atom = { 0, 0, (WCHAR *)(ULONG_PTR)cls_atom };
+        W32_US us_none = { 12 * 2, 12 * 2, L"NoSuchWindow" };
+        W32_US us_empty = { 0, 0, NULL };
+        W32_US us_bad = { 8, 8, NULL };
+        CHECK(fwe(NULL, NULL, &us_cls, &us_tit, 0) == w1);
+        CHECK(fwe(NULL, NULL, &us_atom, &us_tit, 0) == w1);
+        CHECK(fwe(NULL, NULL, &us_empty, &us_tit, 0) == w1);
+        CHECK(fwe(w1, NULL, &us_cls, NULL, 0) == ch);
+        CHECK(fwe(NULL, NULL, &us_none, NULL, 0) == NULL);
+        CHECK(fwe(NULL, NULL, &us_bad, NULL, 0) == NULL);
+
+        /* NtUserQueryWindow: WindowProcess (0), WindowProcess2 (1), WindowThread (2), unknown class, invalid HWND */
+        CHECKX(qw(w1, 0), GetCurrentProcessId());
+        CHECKX(qw(w1, 1), GetCurrentProcessId());
+        CHECKX(qw(w1, 2), GetCurrentThreadId());
+        CHECKX(qw(w1, 99), 0);
+        CHECKX(qw((HWND)(ULONG_PTR)0xdeadbeef, 0), 0);
+        CHECKX(qw(NULL, 2), 0);
+
+        /* NtUserBuildHwndList: small buffer -> STATUS_BUFFER_TOO_SMALL + needed; success; child vs recursive; errors */
+        ULONG needed = 0xdeadbeef;
+        HWND one[1] = { NULL };
+        CHECKX(bhl(NULL, NULL, FALSE, TRUE, 0, 0, NULL, &needed), (NTSTATUS)0xC0000023);
+        CHECK(needed >= 2);
+        ULONG need2 = 0;
+        CHECKX(bhl(NULL, NULL, FALSE, TRUE, 0, 1, one, &need2), (NTSTATUS)0xC0000023);
+        CHECK(need2 == needed);
+        HWND *buf = (HWND *)calloc(needed + 8, sizeof(HWND));
+        ULONG got = 0;
+        CHECKX(bhl(NULL, NULL, FALSE, TRUE, 0, needed + 8, buf, &got), ST_SUCCESS);
+        int found1 = 0, found2 = 0;
+        for (ULONG i = 0; i < got; i++) {
+            if (buf[i] == w1) found1 = 1;
+            if (buf[i] == w2) found2 = 1;
+        }
+        CHECK(found1 && found2);
+        free(buf);
+        /* thread-filtered top-level list */
+        HWND tbuf[32];
+        ULONG tgot = 0;
+        CHECKX(bhl(NULL, NULL, FALSE, TRUE, GetCurrentThreadId(), 32, tbuf, &tgot), ST_SUCCESS);
+        found1 = found2 = 0;
+        for (ULONG i = 0; i < tgot; i++) { if (tbuf[i] == w1) found1 = 1; if (tbuf[i] == w2) found2 = 1; }
+        CHECK(found1 && found2);
+        /* child enumeration: children=FALSE -> direct child only (ch); children=TRUE -> descendants (ch + gc) */
+        HWND cbuf[8];
+        ULONG cgot = 0;
+        CHECKX(bhl(NULL, w1, FALSE, TRUE, 0, 8, cbuf, &cgot), ST_SUCCESS);
+        CHECK(cgot == 1 && cbuf[0] == ch);
+        cgot = 0;
+        CHECKX(bhl(NULL, w1, TRUE, TRUE, 0, 8, cbuf, &cgot), ST_SUCCESS);
+        CHECK(cgot == 2 && ((cbuf[0] == ch && cbuf[1] == gc) || (cbuf[0] == gc && cbuf[1] == ch)));
+        /* error/misuse paths: NULL needed, non-zero max_count with NULL list, invalid parent handle */
+        CHECKX(bhl(NULL, NULL, FALSE, TRUE, 0, 0, NULL, NULL), (NTSTATUS)0xC000000D);
+        CHECKX(bhl(NULL, NULL, FALSE, TRUE, 0, 4, NULL, &cgot), (NTSTATUS)0xC000000D);
+        cgot = 0xdeadbeef;
+        CHECKX(bhl(NULL, (HWND)(ULONG_PTR)0xdeadbeef, TRUE, TRUE, 0, 8, cbuf, &cgot), ST_INVALID_HANDLE);
+        CHECK(cgot == 0);
+
+        DestroyWindow(gc); DestroyWindow(ch); DestroyWindow(w2); DestroyWindow(w1);
+        UnregisterClassW(L"TitaniaW32UTestCls", wc.hInstance);
+    }
+
 #ifdef _WIN64
-    static const char *const st[] = { "NtUserGetKeyState", "NtGdiGetDeviceCaps", "NtUserZapActiveAndFocus" };
-    DWORD num[3] = { 0 };
-    for (int i = 0; i < 3; i++) {
+    static const char *const st[] = { "NtUserGetKeyState", "NtGdiGetDeviceCaps", "NtUserZapActiveAndFocus", "NtDCompositionBeginFrame" };
+    DWORD num[4] = { 0 };
+    for (int i = 0; i < 4; i++) {
         unsigned char *p = (unsigned char *)GetProcAddress(w, st[i]);
         static const unsigned char head[] = { 0x4C, 0x8B, 0xD1, 0xB8 }, mid[] = { 0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01, 0x75, 0x03, 0x0F, 0x05, 0xC3 };
         if (memcmp(p, head, 4) || memcmp(p + 8, mid, sizeof mid)) { printf("FAIL: %s: not Windows' stub bytes\n", st[i]); fails++; }
@@ -768,17 +939,41 @@ static void test_win32u(void)
     CHECKX((SHORT)((u1)emit(20 * 64, kp, 32))(VK_SHIFT), want_ks);                  /* a copy of the stub */
     CHECKX((SHORT)((u1)indirect_stub(21, num[0], kp + 0x12))(VK_SHIFT), want_ks);   /* an indirect system call */
     CHECKX((SHORT)((u1)raw_stub(22, num[0]))(VK_SHIFT), want_ks);                   /* a direct one */
-    CHECKX(((f0)raw_stub(23, num[2]))(), ST_NOT_IMPLEMENTED);
-    CHECKX(((f0)indirect_stub(24, num[2], (unsigned char *)zap + 0x12))(), ST_NOT_IMPLEMENTED);
+    /* unimplemented direct/indirect: non-NTSTATUS -> 0, NTSTATUS -> ST_NOT_IMPLEMENTED */
+    CHECKX(((u0_t)raw_stub(23, num[2]))(), 0);
+    CHECKX(((u0_t)indirect_stub(24, num[2], (unsigned char *)zap + 0x12))(), 0);
+    CHECKX(((f0)raw_stub(26, num[3]))(), ST_NOT_IMPLEMENTED);
+    CHECKX(((f0)indirect_stub(27, num[3], (unsigned char *)dcomp + 0x12))(), ST_NOT_IMPLEMENTED);
     /* NtGdiGetDeviceCaps from a direct system call: two arguments */
     typedef int (WINAPI *dc2)(HDC, int);
     CHECKX(((dc2)raw_stub(25, num[1]))(screen, HORZRES), GetDeviceCaps(screen, HORZRES));
+    /* NtUserQueryWindow through a direct system call */
+    DWORD qnum = 0;
+    memcpy(&qnum, (unsigned char *)qw + 4, 4);
+    CHECKX(((qw_t)raw_stub(28, qnum))(NULL, 0), 0);
 #else
     void **tr = (void **)GetProcAddress(w, "Wow64Transition");
     CHECK(tr != NULL && *tr == ((void **)NtCurrentTeb())[0xC0 / 4]);
+    /* i386 stdcall stack alignment for known-arity unimplemented exports and 2-arg NtGdiCreateSolidBrush (review 271 M1, L2) */
+    {
+        ULONG_PTR z[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+        int ok = 0;
+        ULONG_PTR r;
+        void *vr = (void *)GetProcAddress(w, "NtUserValidateRect");    /* nargs = 2, returns 0 */
+        void *swl = (void *)GetProcAddress(w, "NtUserSetWindowLong");  /* nargs = 4, returns 0 */
+        CHECK(vr && swl);
+        if (vr) { r = call_stdcall_check_esp(vr, 2, z, &ok); CHECK(ok && r == 0); }
+        if (swl) { r = call_stdcall_check_esp(swl, 4, z, &ok); CHECK(ok && r == 0); }
+        r = call_stdcall_check_esp((void *)ddddi, 1, z, &ok); CHECK(ok && (NTSTATUS)r == ST_NOT_IMPLEMENTED);
+        r = call_stdcall_check_esp((void *)bnl, 4, z, &ok); CHECK(ok && (NTSTATUS)r == ST_NOT_IMPLEMENTED);
+        r = call_stdcall_check_esp((void *)pil, 8, z, &ok); CHECK(ok && (NTSTATUS)r == ST_NOT_IMPLEMENTED);
+        ULONG_PTR bargs[2] = { RGB(1, 2, 3), 0 };
+        r = call_stdcall_check_esp((void *)csb, 2, bargs, &ok); CHECK(ok && r != 0 && DeleteObject((HGDIOBJ)r));
+    }
 #endif
     ReleaseDC(NULL, screen);
-    CHECK(FreeLibrary(w));
+out:
+    for (int i = 0; i < 4; i++) CHECK(FreeLibrary(w));
 }
 
 int main(void)

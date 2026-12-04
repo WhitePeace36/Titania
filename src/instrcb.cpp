@@ -33,9 +33,10 @@
 #include <pthread.h>
 
 extern "C" {
-/* the process's callback (NULL: none); ntdll's system call stubs; read by the assembly below, syscall.cpp, seh.cpp */
+/* the process's callback (NULL: none); ntdll's and win32u's system call stubs; read by the assembly below, syscall.cpp, seh.cpp */
 __attribute__((visibility("hidden"))) void *tt_instr_callback;
 __attribute__((visibility("hidden"))) uint8_t *tt_instr_stub_base;
+__attribute__((visibility("hidden"))) uint8_t *tt_instr_w32_stub_base;
 }
 #ifdef __x86_64__
 extern "C" WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert);   /* seh.cpp */
@@ -65,9 +66,11 @@ __asm__(".pushsection .text\n"
         "    .cfi_def_cfa_register %rbp\n"
         "    movl %eax, %eax\n"
         "    pushq %rax\n"                       /* [rbp - 8]: the number */
+        "    cmpl $0x1000, %eax\n"               /* bit 12: win32u's table */
+        "    jae 7f\n"
         "    leaq tt_nt_syscall_fn(%rip), %r11\n"
-        "    movq (%r11,%rax,8), %r11\n"
         "    leaq tt_nt_syscall_nargs(%rip), %r10\n"
+        "8:  movq (%r11,%rax,8), %r11\n"
         "    movzbl (%r10,%rax), %eax\n"
         "    subl $4, %eax\n"                    /* stack arguments */
         "    jbe 2f\n"
@@ -85,6 +88,9 @@ __asm__(".pushsection .text\n"
         "    jz 4f\n"
         "    call *%r11\n"
         "    jmp 5f\n"
+        "7:  leaq tt_w32_syscall_fn-0x8000(%rip), %r11\n"
+        "    leaq tt_w32_syscall_nargs-0x1000(%rip), %r10\n"
+        "    jmp 8b\n"
         "4:  movl -8(%rbp), %ecx\n"              /* a number without a builtin */
         "    call tt_syscall_unimplemented\n"
         "5:  movq -8(%rbp), %r10\n"
@@ -94,12 +100,18 @@ __asm__(".pushsection .text\n"
         "    movq tt_instr_callback(%rip), %rcx\n"
         "    testq %rcx, %rcx\n"
         "    jz 6f\n"
+        "    cmpq $0x1000, %r10\n"
+        "    jae 9f\n"
         "    shlq $5, %r10\n"
         "    addq tt_instr_stub_base(%rip), %r10\n"
-        "    addq $0x14, %r10\n"                 /* the stub's \"ret\" after its \"syscall\" */
+        "10: addq $0x14, %r10\n"                 /* the stub's \"ret\" after its \"syscall\" */
         "    pushfq\n"
         "    popq %r11\n"
         "    jmp *%rcx\n"
+        "9:  subq $0x1000, %r10\n"
+        "    shlq $5, %r10\n"
+        "    addq tt_instr_w32_stub_base(%rip), %r10\n"
+        "    jmp 10b\n"
         "6:  ret\n"
         "    .cfi_endproc\n"
         ".size tt_instr_nt_entry, .-tt_instr_nt_entry\n"

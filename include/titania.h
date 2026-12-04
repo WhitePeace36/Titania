@@ -617,6 +617,7 @@ enum { TT_STUBS_NTDLL = 0, TT_STUBS_WIN32U = 1 };
 int tt_syscall_stub_index(int set, const char *name);   /* -1: not a stub of the set */
 size_t tt_syscall_stub_span(int set);
 void tt_syscall_write_stubs(int set, uint8_t *at);
+void tt_win32u_init(void);   /* lazy win32u setup on first load / system32 image read */
 /* a builtin export looked up once into *slot (constant-initialised, no guard). The slow path is an ms_abi
  * function: an export whose body only calls through the pointer spills no xmm6-15 (a guarded static's
  * __cxa_guard_acquire, or tt_builtin_lookup, is SysV and would make it do so on every call) */

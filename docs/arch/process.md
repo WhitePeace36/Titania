@@ -159,7 +159,8 @@ numbers from ntdll's stubs, run copies of them or jump to the `syscall` inside o
   no locks) the handler sends the
   thread to `tt_sud_nt_entry`: the builtin of `eax & 0xFFF` with the Windows x64 convention (`r10`, `rdx`, `r8`,
   `r9`, stack arguments copied by count), NTSTATUS in `rax`, back after the instruction. Bit 12: win32u's table.
-  Unknown numbers: `STATUS_INVALID_SYSTEM_SERVICE`; known but unimplemented: `STATUS_NOT_IMPLEMENTED` (logged).
+  Unknown numbers: `STATUS_INVALID_SYSTEM_SERVICE`; known but unimplemented: `STATUS_NOT_IMPLEMENTED` for ntdll and
+  NTSTATUS-returning win32u families, `0` for other win32u calls (logged once per number).
   From host code (ld.so, the vDSO's fallback, a library's inline system call): `tt_sud_host_entry` repeats it
   with the selector at ALLOW for one instruction (~0.7 us; a resume stack of 8 for nested SIGSYS). The selector
   is a function of the PC (`tt_syscall_pc_set`): a stopped thread whose context is replaced, NtContinue and the
@@ -173,11 +174,17 @@ numbers from ntdll's stubs, run copies of them or jump to the `syscall` inside o
   `KUSER_SHARED_DATA.SystemCall` is 1, so the `jne` leads to `jmp [0x7FFE1000 + 8n]` (a table page next to
   KUSER_SHARED_DATA) into the builtin. Absolute, so a copy runs the same way.
 - **Numbers**: `src/syscall_table.inc`, Windows 10 2004-22H2 (Titania reports 19045), with argument counts.
-- **win32u.dll** (`src/win32u_table.inc`): every NtUser/NtGdi name of Windows 10/11's win32u, numbers 0x1000 + the
-  index in name order (Windows' change per build; programs read them from the stubs), stubs as ntdll's (x86-64: in its
-  image, export directory, system32 file; table slots at 0x7FFE1000 + 8 * number). The calls with a user32/gdi32 builtin
-  of the same arguments (`w32_forward`) go there, the rest answer `STATUS_NOT_IMPLEMENTED`. x86: plain exports (arguments
-  of unimplemented ones unknown: they pop none) and `Wow64Transition`.
+- **win32u.dll** (`src/win32u_table.inc`): Wine's `win32u.spec` subset of Windows 10/11's win32u exports and argument
+  counts, numbered `0x1000 + index` in C-locale name order (unlike ntdll's Windows 10 19045 numbers; win32k numbers
+  shift between Windows builds and programs normally read them from the stubs; hard-coded 19045 win32k numbers are a
+  known limit). Initialised lazily on the first load or system32 image read of `win32u` (`tt_win32u_init`: zero startup
+  cost for processes that never touch it), with stubs as ntdll's (x86-64: in its image, export directory, system32 file;
+  table slots at `0x7FFE1000 + 8 * number`). Calls served directly by user32/gdi32 builtins (`w32_forward`) plus
+  adapters (`NtGdiCreateSolidBrush`, `NtUserFindWindowEx`, `NtUserQueryWindow`, `NtUserBuildHwndList`) go there;
+  unimplemented NTSTATUS-returning families (`NtGdiDdDDI*`, `NtDxgk*`, `NtDComposition*`/`NtComposition*`/`NtCompositor*`
+  and `*Composition*`, `NtFlipObject*`, `NtTokenManager*`, `NtRIM*`, `NtMIT*`, `NtModerncore*`, `NtKST*`,
+  `NtUserBuild*List`, `NtUserGetPointerInfoList`) answer `STATUS_NOT_IMPLEMENTED`, the rest `0`. x86: plain exports
+  (stdcall unimplemented thunks pop `4n` bytes for known arities `0..17`, `0` for unknown `-1`) and `Wow64Transition`.
 - **WOW64**: 32-bit `call fs:[0xC0]` (`WOW32Reserved`, also exported as `ntdll!Wow64Transition`) goes to
   `tt_wow64_transition` (same table, stdcall).
 - Off: `TITANIA_SYSCALL_DISPATCH=0`, a kernel without it (one `TITANIA_DEBUG` line), the EOS anti-cheat
@@ -185,9 +192,10 @@ numbers from ntdll's stubs, run copies of them or jump to the `syscall` inside o
   thread is not supported; a host library that installs its own SIGSYS handler later takes dispatch over (as in
   Wine); with a clocksource the vDSO cannot read every clock read pays the host round trip.
 - **Instrumentation callback** (`src/instrcb.cpp`, NtSetInformationProcess class 40, x86-64): while one is set the
-  table page sends every system call stub to `tt_instr_nt_entry` (none set: the plain table, no cost), which calls
-  the builtin and goes on in the callback with r10 = the stub's `ret` (stub + 0x14), rax = the status, rcx = the
-  callback, r11 = the flags; `tt_sud_nt_entry` the same with r10 = after the program's own instruction. Hardware
+  table page sends every system call stub (ntdll and win32u) to `tt_instr_nt_entry` (none set: the plain table, no
+  cost), which calls the builtin and goes on in the callback with r10 = the stub's `ret` (ntdll or win32u stub + 0x14),
+  rax = the status/return value, rcx = the callback, r11 = the flags; `tt_sud_nt_entry` the same with r10 = after the
+  program's own instruction. Hardware
   exceptions enter the exported `KiUserExceptionDispatcher` with Windows' stack (CONTEXT at rsp, EXCEPTION_RECORD at
   rsp + 0x4f0, trap flag off as Windows clears it), through the callback when one is set; user APCs and a new
   thread's start always go through `KiUserApcDispatcher`/`LdrInitializeThunk` (a captured CONTEXT, NtContinue back
