@@ -236,6 +236,7 @@ run "LoadLibraryEx APPLICATION_DIR|DEFAULT_DIRS of a system-directory path: TITA
 rm -rf "${PX:?}" "${SA:?}"
 [ -f "$T/msvceh32.exe" ] && run "msvceh32 (MSVC x86 SEH and C++ EH via msvcrt helpers)" "MSVCEH32 OK" env TITANIA_STRICT=1 ../titania msvceh32.exe
 run "appmodel (package IDs/names/paths, Proton-only kernel32/version/setupapi calls)" "APPMODEL OK" env TITANIA_STRICT=1 ../titania appmodel.exe
+run "urlmon (FindMimeFromData: signatures, proposals, extensions, scan limits)" "URLMON OK" env TITANIA_STRICT=1 ../titania urlmon.exe
 run "rtl (Ldr (resources, loader lock, DLL notifications, directories, relocations, IFEO), environment blocks, Rtl strings/CRC/GUID/time/image/bitmaps/random/IPv4, DOS time, code pages, number formats)" "RTL OK" env TITANIA_STRICT=1 ../titania rtl.exe
 run "rtl race (16 threads read an unbuilt export directory while being suspended and resumed: built once, nobody stuck)" "RTL RACE OK" env TITANIA_STRICT=1 ../titania rtl.exe race
 run "dialog (templates, modal/modeless dialogs, DefDlgProc, navigation, BUTTON/STATIC/EDIT, caret, z-order)" "DIALOG OK" env TITANIA_STRICT=1 ../titania dialog.exe

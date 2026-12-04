@@ -128,9 +128,9 @@ GetTimeZoneInformation (no DST rules), SHGetFileInfoW (returned 0), ExtractIcon
 | wininet | 1 | 6 | GetUrlCacheEntryInfoExW |
 | bcrypt | 1 | 1 | BCryptKeyDerivation |
 
-Other builtin DLLs (by binaries): imm32 7 functions / 19 binaries (ImmGetCandidateListW 12),
+Other builtin DLLs (by binaries): imm32 7 functions / 19 binaries (ImmGetCandidateListW 12; done in topic 231),
 winspool 14/15 (EnumPrintersW, GetPrinterW, DeviceCapabilitiesW, #203), comdlg32 4/11
-(PrintDlgExW), ncrypt 13/10, propsys 6/10, wintrust 9/10 (CryptCATAdmin*, WTHelper*), urlmon 3/9,
+(PrintDlgExW), ncrypt 13/10, propsys 6/10, wintrust 9/10 (CryptCATAdmin*, WTHelper*), urlmon 3/9 (FindMimeFromData done in topic 231),
 dnsapi 3/7, mfplat 7/7 + mf 2/7 (DXGI device manager, device sources), mpr 9/6, msimg32
 GradientFill 1/6, iphlpapi 8/6, winmm 13/4, usp10 7/4, cfgmgr32 1/5.
 
