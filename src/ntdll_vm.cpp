@@ -25,6 +25,7 @@
 NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need_name);
 uintptr_t tt_max_app_address(void);   /* kernel32.cpp */
 void *tt_virtual_alloc_placed(SIZE_T size, DWORD type, DWORD prot, uintptr_t lo, uintptr_t hi, size_t align);
+bool tt_valid_alloc_prot(DWORD p);   /* kernel32_vm.cpp */
 int tt_host_vma_range(uintptr_t a, uintptr_t *lo, uintptr_t *hi);   /* kernel32_vm.cpp */
 uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down);
 
@@ -84,18 +85,6 @@ NTSTATUS alloc_remote(pid_t pid, void **base, SIZE_T *size, ULONG type, ULONG pr
     *base = (void *)(uintptr_t)at;
     *size = end - (uintptr_t)at;
     return ST_SUCCESS;
-}
-/* VirtualAlloc protections: one access value (no write-copy: private memory), PAGE_GUARD/PAGE_NOCACHE/
- * PAGE_WRITECOMBINE modifiers (not on PAGE_NOACCESS, not NOCACHE with WRITECOMBINE), PAGE_TARGETS_* on executable pages */
-bool valid_alloc_prot(ULONG p)
-{
-    ULONG acc = p & 0xFF, mod = p & 0x700, targets = p & 0x40000000;
-    if (acc != 1 && acc != 2 && acc != 4 && acc != 0x10 && acc != 0x20 && acc != 0x40) return false;
-    if (p & ~(0xFFu | 0x700u | 0x40000000u)) return false;
-    if (mod && acc == 1) return false;
-    if ((mod & 0x600) == 0x600) return false;
-    if (targets && !(acc & 0xF0)) return false;
-    return true;
 }
 bool valid_section_prot(ULONG p) { return p == 2 || p == 4 || p == 8 || p == 0x10 || p == 0x20 || p == 0x40 || p == 0x80; }
 SIZE_T page_up(uint64_t n) { return (SIZE_T)((n + 0xFFF) & ~(uint64_t)0xFFF); }
@@ -521,7 +510,7 @@ static WINAPI NTSTATUS tt_NtAllocateVirtualMemory(HANDLE process, void **base, U
     const ULONG known = MEM_COMMIT_ | MEM_RESERVE_ | 0x80000 /* MEM_RESET */ | 0x1000000 /* MEM_RESET_UNDO */ | 0x100000 /* MEM_TOP_DOWN */ |
                         0x200000 /* MEM_WRITE_WATCH */ | 0x400000 /* MEM_PHYSICAL */ | 0x20000000 /* MEM_LARGE_PAGES */;
     if ((type & ~known) || !(type & (MEM_COMMIT_ | MEM_RESERVE_ | 0x80000 | 0x1000000))) return ST_INVALID_PARAMETER_5;   /* AT_ROUND_TO_PAGE, placeholders: not here */
-    if ((type & (MEM_COMMIT_ | MEM_RESERVE_)) && !valid_alloc_prot(prot)) return ST_INVALID_PAGE_PROTECTION;
+    if ((type & (MEM_COMMIT_ | MEM_RESERVE_)) && !tt_valid_alloc_prot(prot)) return ST_INVALID_PAGE_PROTECTION;
     ADDR_REQ req = {};
     if (limit && !*base) {   /* with an address the caller chose, zero_bits places nothing */
         uintptr_t max = tt_max_app_address();
@@ -537,7 +526,7 @@ static WINAPI NTSTATUS tt_NtAllocateVirtualMemoryEx(HANDLE process, void **base,
     pid_t pid;
     if (NTSTATUS st = alloc_target(process, &pid)) return st;
     if (!(type & (MEM_COMMIT_ | MEM_RESERVE_ | 0x80000 /* MEM_RESET */))) return ST_INVALID_PARAMETER;
-    if ((type & (MEM_COMMIT_ | MEM_RESERVE_)) && !valid_alloc_prot(prot)) return ST_INVALID_PAGE_PROTECTION;
+    if ((type & (MEM_COMMIT_ | MEM_RESERVE_)) && !tt_valid_alloc_prot(prot)) return ST_INVALID_PAGE_PROTECTION;
     ADDR_REQ req;
     if (NTSTATUS st = ext_params(params, count, &req)) return st;
     if (type & (0x40000 /* MEM_RESERVE_PLACEHOLDER */ | 0x4000 /* MEM_REPLACE_PLACEHOLDER */)) {

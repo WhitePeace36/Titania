@@ -1160,6 +1160,8 @@ static WINAPI NTSTATUS_ tt_NtFreeVirtualMemory(HANDLE p, void **base, SIZE_T *si
 static WINAPI NTSTATUS_ tt_NtProtectVirtualMemory(HANDLE p, void **base, SIZE_T *size, ULONG prot, ULONG *old)
 {
     if (!base || !size || !old) return ST_INVALID_PARAMETER;
+    extern bool tt_valid_protect_prot(DWORD p);   /* kernel32_vm.cpp */
+    if (!tt_valid_protect_prot(prot)) return (NTSTATUS_)0xC0000045;   /* STATUS_INVALID_PAGE_PROTECTION, any process */
     pid_t pid;
     if (NTSTATUS_ st = vm_target(p, 0x8 /* PROCESS_VM_OPERATION */, &pid)) return st;
     if (pid) {

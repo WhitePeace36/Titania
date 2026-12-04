@@ -643,6 +643,24 @@ void *tt_virtual_alloc_placed(SIZE_T size, DWORD type, DWORD prot, uintptr_t lo,
     mem_lock_leave();
     return res;
 }
+/* VirtualAlloc protections: one access value (no write-copy: private memory), PAGE_GUARD/PAGE_NOCACHE/
+ * PAGE_WRITECOMBINE modifiers (not on PAGE_NOACCESS, not NOCACHE with WRITECOMBINE), PAGE_TARGETS_* on executable pages */
+bool tt_valid_alloc_prot(DWORD p)
+{
+    DWORD acc = p & 0xFF, mod = p & 0x700, targets = p & 0x40000000;
+    if (acc != 1 && acc != 2 && acc != 4 && acc != 0x10 && acc != 0x20 && acc != 0x40) return false;
+    if (p & ~(0xFFu | 0x700u | 0x40000000u)) return false;
+    if (mod && acc == 1) return false;
+    if ((mod & 0x600) == 0x600) return false;
+    if (targets && !(acc & 0xF0)) return false;
+    return true;
+}
+/* VirtualProtect protections: as VirtualAlloc's, write-copy too (views of file mappings and images) */
+bool tt_valid_protect_prot(DWORD p)
+{
+    DWORD acc = p & 0xFF;
+    return tt_valid_alloc_prot(acc == 0x08 ? (p & ~0xFFu) | 0x04 : acc == 0x80 ? (p & ~0xFFu) | 0x40 : p);
+}
 /* VirtualAlloc's work, the error in *err (no TEB needed: the handle broker serves VirtualAllocEx from other processes) */
 void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err)
 {
@@ -654,6 +672,9 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
     /* Bug: an address beyond user space was tried like any other (32-bit: and granted, above the 2 GiB of a
      * program that is not large-address-aware). Windows: STATUS_INVALID_PARAMETER_2/_4. */
     if (addr && beyond_limit(addr, size)) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
+    /* exactly one access value and allowed modifiers (bug: any value was taken, 0x12345678 too; NtAllocateVirtualMemory
+     * checked, VirtualAlloc did not) */
+    if ((type & (MEM_COMMIT | MEM_RESERVE)) && !tt_valid_alloc_prot(prot)) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
     /* PAGE_GUARD goes with an access: not with PAGE_NOACCESS (Windows: ERROR_INVALID_PARAMETER) */
     if ((type & MEM_COMMIT) && (prot & 0x100) && (prot & 0xFF) == 0x01) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
     /* MEM_WRITE_WATCH (src/writewatch.cpp) only with a new reservation */
@@ -907,6 +928,9 @@ extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);
 DWORD tt_virtual_protect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 {
     vm_change changed_;   /* (when it returns) */
+    /* exactly one access value and allowed modifiers, before the address is looked at (bug: 0x12345678 was taken, on
+     * host memory and on the program's own; Windows: ERROR_INVALID_PARAMETER, STATUS_INVALID_PAGE_PROTECTION) */
+    if (!tt_valid_protect_prot(prot)) return ERROR_INVALID_PARAMETER;
     tt_lazy_export_dir(addr, size ? size : 1);   /* a builtin's export directory not built yet: its real contents first */
     uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
     size_t len = (((uintptr_t)addr + size + 0xFFF) & ~0xFFFul) - (uintptr_t)a;

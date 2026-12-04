@@ -905,6 +905,13 @@ static void test_host_query(void)
         CHECK(!VirtualProtect(pg, 0x1000, PAGE_READWRITE, NULL) && GetLastError() == ERROR_NOACCESS);
         old = 0xdeadbeef; SetLastError(0xdeadbeef);
         CHECK(!VirtualProtect(pg, 0x1000, PAGE_NOACCESS | PAGE_GUARD, &old) && GetLastError() == ERROR_INVALID_PARAMETER && old == 0xdeadbeef);
+        /* an invalid protection value (bug: taken on host memory, the page was changed) */
+        static const DWORD bad[] = { 0, 0x12345678, 0xFFFFFFFF, PAGE_READONLY | PAGE_READWRITE, PAGE_READWRITE | PAGE_NOCACHE | PAGE_WRITECOMBINE };
+        for (int i = 0; i < (int)(sizeof bad / sizeof *bad); i++) {
+            old = 0xdeadbeef; SetLastError(0xdeadbeef);
+            CHECK(!VirtualProtect(pg, 0x1000, bad[i], &old) && GetLastError() == ERROR_INVALID_PARAMETER && old == 0xdeadbeef);
+        }
+        CHECK(VirtualQuery(pg, &m2, sizeof m2) == sizeof m2 && m2.Protect == PAGE_EXECUTE_READWRITE);   /* unchanged */
     }
     /* the heap gives the block back to the host (munmap behind the runtime's back): free at once, no stale answer */
     BYTE *page = (BYTE *)(((ULONG_PTR)blk + BLK / 2) & ~(ULONG_PTR)0xFFF);
@@ -1135,6 +1142,80 @@ static void test_mapping_edges(void)
     DeleteFileW(file);
 }
 
+/* VirtualProtect / NtProtectVirtualMemory / VirtualAlloc take exactly one access value plus PAGE_GUARD / PAGE_NOCACHE /
+ * PAGE_WRITECOMBINE (not with PAGE_NOACCESS, not NOCACHE with WRITECOMBINE), PAGE_TARGETS_* on executable pages only.
+ * Bug: VirtualProtect took any value (0x12345678: the pages changed to whatever win_to_prot made of it), VirtualAlloc too. */
+static const DWORD bad_prots[] = {
+    0, 0x12345678, 0xFFFFFFFF, 0x80000000, PAGE_READONLY | PAGE_READWRITE, PAGE_NOACCESS | PAGE_READONLY,
+    PAGE_EXECUTE | PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE | PAGE_READWRITE, 0x03, 0x100 /* only PAGE_GUARD */,
+    PAGE_NOACCESS | PAGE_NOCACHE, PAGE_NOACCESS | PAGE_WRITECOMBINE, PAGE_NOACCESS | PAGE_GUARD,
+    PAGE_READWRITE | PAGE_NOCACHE | PAGE_WRITECOMBINE, PAGE_READWRITE | 0x800, PAGE_READWRITE | 0x1000,
+    PAGE_READWRITE | 0x20000000 /* PAGE_ENCLAVE_THREAD_CONTROL */, PAGE_READWRITE | 0x40000000 /* PAGE_TARGETS_*: not executable */,
+};
+static void test_protect_values(void)
+{
+    typedef NTSTATUS (WINAPI *NtProtect_fn)(HANDLE, void **, SIZE_T *, ULONG, ULONG *);
+    NtProtect_fn ntp = (NtProtect_fn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtProtectVirtualMemory");
+    CHECK(ntp != NULL);
+    BYTE *p = VirtualAlloc(NULL, 0x3000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(p != NULL);
+    if (!p || !ntp) return;
+    MEMORY_BASIC_INFORMATION mbi;
+    for (int i = 0; i < (int)(sizeof bad_prots / sizeof *bad_prots); i++) {
+        DWORD prot = bad_prots[i], old = 0xdeadbeef;
+        SetLastError(0xdeadbeef);
+        BOOL ok = VirtualProtect(p + 0x1000, 0x1000, prot, &old);
+        if (ok || GetLastError() != ERROR_INVALID_PARAMETER || old != 0xdeadbeef)
+            printf("VirtualProtect(%#lx): %d, error %lu, old %#lx\n", prot, ok, GetLastError(), old);
+        CHECK(!ok && GetLastError() == ERROR_INVALID_PARAMETER && old == 0xdeadbeef);
+        SetLastError(0xdeadbeef);
+        CHECK(!VirtualProtectEx(GetCurrentProcess(), p + 0x1000, 0x1000, prot, &old) && GetLastError() == ERROR_INVALID_PARAMETER);
+        void *base = p + 0x1000; SIZE_T size = 0x1000; ULONG nold = 0xdeadbeef;
+        NTSTATUS st = ntp(GetCurrentProcess(), &base, &size, prot, &nold);
+        if (st != (NTSTATUS)0xC0000045) printf("NtProtectVirtualMemory(%#lx): %#lx\n", prot, st);
+        CHECK(st == (NTSTATUS)0xC0000045 /* STATUS_INVALID_PAGE_PROTECTION */ && nold == 0xdeadbeef && base == p + 0x1000 && size == 0x1000);
+        /* VirtualAlloc: a new allocation, and a commit of reserved pages */
+        SetLastError(0xdeadbeef);
+        void *q = VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, prot);
+        if (q) printf("VirtualAlloc(%#lx) succeeded\n", prot);
+        CHECK(!q && GetLastError() == ERROR_INVALID_PARAMETER);
+        if (q) VirtualFree(q, 0, MEM_RELEASE);
+        SetLastError(0xdeadbeef);
+        CHECK(!VirtualAllocEx(GetCurrentProcess(), NULL, 0x1000, MEM_RESERVE, prot) && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
+    /* the pages did not change */
+    CHECK(VirtualQuery(p + 0x1000, &mbi, sizeof mbi) == sizeof mbi && mbi.Protect == PAGE_READWRITE && mbi.RegionSize == 0x2000);
+    p[0x1000] = 1;
+    /* VirtualAlloc: write-copy is for views only (private memory: ERROR_INVALID_PARAMETER) */
+    SetLastError(0xdeadbeef);
+    CHECK(!VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_WRITECOPY) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_WRITECOPY) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* every valid value, with the allowed modifiers; each old value is the previous one */
+    static const DWORD good[] = { PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+                                  PAGE_READWRITE | PAGE_NOCACHE, PAGE_READONLY | PAGE_WRITECOMBINE, PAGE_READWRITE | PAGE_GUARD,
+                                  PAGE_EXECUTE_READ | 0x40000000 /* PAGE_TARGETS_NO_UPDATE */, PAGE_READWRITE };
+    DWORD prev = PAGE_READWRITE;
+    for (int i = 0; i < (int)(sizeof good / sizeof *good); i++) {
+        DWORD old = 0xdeadbeef;
+        BOOL ok = VirtualProtect(p + 0x1000, 0x1000, good[i], &old);
+        if (!ok) printf("VirtualProtect(%#lx) failed: %lu\n", good[i], GetLastError());
+        CHECK(ok);
+        CHECK((old & 0xFF) == (prev & 0xFF));
+        prev = good[i] & ~0x40000000u;
+        /* VirtualAlloc takes them too (a reservation with PAGE_GUARD and the like, then released) */
+        if (good[i] & 0x700 || good[i] == PAGE_NOACCESS) continue;   /* (modifiers: committed pages only, checked above) */
+        void *q = VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, good[i]);
+        if (!q) printf("VirtualAlloc(%#lx) failed: %lu\n", good[i], GetLastError());
+        CHECK(q != NULL);
+        if (q) CHECK(VirtualFree(q, 0, MEM_RELEASE));
+    }
+    p[0x1000] = 2;   /* read-write again */
+    /* MEM_RESET ignores the protection */
+    CHECK(VirtualAlloc(p, 0x1000, MEM_RESET, PAGE_NOACCESS) == p);
+    CHECK(VirtualFree(p, 0, MEM_RELEASE));
+}
+
 int main(int argc, char **argv)
 {
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
@@ -1156,6 +1237,7 @@ int main(int argc, char **argv)
     test_ranges();
     test_image();
     test_mapping_edges();
+    test_protect_values();
     test_stack_overflow(argv[0]);
     printf(fails ? "VM FAILED (%d)\n" : "VM OK\n", fails);
     return fails != 0;
