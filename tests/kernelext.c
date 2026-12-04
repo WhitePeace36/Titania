@@ -4077,6 +4077,40 @@ static void test_tq_delete_races(void)
     CHECK(DeleteTimerQueueEx(l1_q, INVALID_HANDLE_VALUE));   /* (its timer is gone; the queue was not deleted) */
     CloseHandle(l1_go2); CloseHandle(l1_done);
 }
+/* the handle is in the caller's variable before the callback can run (bug: due time 0 or a signalled object ran the
+ * callback before CreateTimerQueueTimer/RegisterWaitForSingleObject stored it; a callback deleting itself through the
+ * variable deleted the previous, freed timer: heap corruption, seen as a tcache abort under load) */
+static volatile HANDLE hv_handle;
+static volatile LONG hv_unset, hv_runs;
+static HANDLE hv_done;
+static void CALLBACK hv_cb(void *ctx, BOOLEAN fired)
+{
+    (void)ctx; (void)fired;
+    if (hv_handle == NULL) InterlockedIncrement(&hv_unset);
+    InterlockedIncrement(&hv_runs);
+    SetEvent(hv_done);
+}
+static void test_tq_handle_before_callback(void)
+{
+    hv_done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HANDLE sig = CreateEventW(NULL, TRUE, TRUE, NULL), q = CreateTimerQueue(), h;
+    hv_unset = hv_runs = 0;
+    for (int i = 0; i < 200; i++) {
+        hv_handle = NULL;
+        CHECK(CreateTimerQueueTimer((HANDLE *)&hv_handle, q, hv_cb, NULL, 0, 0, WT_EXECUTEDEFAULT));
+        CHECK(WaitForSingleObject(hv_done, 5000) == WAIT_OBJECT_0);
+        h = hv_handle;
+        CHECK(DeleteTimerQueueTimer(q, h, INVALID_HANDLE_VALUE));
+        hv_handle = NULL;
+        CHECK(RegisterWaitForSingleObject((HANDLE *)&hv_handle, sig, hv_cb, NULL, INFINITE, WT_EXECUTEONLYONCE));
+        CHECK(WaitForSingleObject(hv_done, 5000) == WAIT_OBJECT_0);
+        h = hv_handle;
+        CHECK(UnregisterWaitEx(h, INVALID_HANDLE_VALUE));
+    }
+    CHECK(hv_runs == 400 && hv_unset == 0);
+    CHECK(DeleteTimerQueueEx(q, INVALID_HANDLE_VALUE));
+    CloseHandle(sig); CloseHandle(hv_done);
+}
 static void test_tq_delete_from_callback(void)
 {
     tq_done = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -4408,6 +4442,7 @@ static void test_tp_waits(void)
     test_tp_unregister_races();
     test_tq_delete_from_callback();
     test_tq_delete_races();
+    test_tq_handle_before_callback();
 }
 
 /* topic 251: kernel functions engines use (looked up by name: also checks the exports) */
