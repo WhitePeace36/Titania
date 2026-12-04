@@ -39,12 +39,14 @@ comment of a `src/` file says what it holds). Testing detail: `docs/arch/testing
 
 ## Verification
 - Run only the tests your change affects: iterate with `make check-affected`; before delivering also
-  `make check32-affected`. Never a plain `make check`/`check32` unless `tests/affected.py` says FULL; a file that
-  falls to FULL without reason gets a line in `tests/affected.map`. Never trust a binary from
+  `make check32-affected`. Never the full suite (no plain `make check`/`check32`), also not when `tests/affected.py`
+  says FULL: then take `tests/affected.py --files` of the changed source files without the wide header and run that
+  set via `TITANIA_TEST_ONLY`. A file that falls to FULL without reason gets a line in `tests/affected.map`. Never trust a binary from
   before a failed build.
-- Every API you add or change: tests for success, failure (return value and error code) and misuse. Every bug
-  gets a regression test that fails without the fix. New test programs go into `TESTS` (Makefile) and
-  `tests/run_tests.sh`.
+- Every API you add or change: tests for success, failure (return value and error code) and misuse. Bugs need no
+  proof first: think the cause through, fix it, then test that the wrong behaviour is gone; if it is, the fix
+  is good (no before-run without the fix). The test stays as the bug's regression test.
+  New test programs go into `TESTS` (Makefile) and `tests/run_tests.sh`.
 - Review your whole diff before delivering; say what is unverified.
 
 ## Rules

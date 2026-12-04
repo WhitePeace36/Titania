@@ -9,7 +9,7 @@
   buffer, missing object, ...); check the return value *and* `GetLastError()`/NTSTATUS/HRESULT
   against the documented or Windows-observed value. Successful case: the return value and every output.
 - Every bug found gets a regression test that reproduces exactly the input, state or sequence that
-  was wrong, fails without the fix, and names the bug in a comment next to the check (also for bugs
+  was wrong, passes with the fix (no run without the fix needed: the bug needs no proof first), and names the bug in a comment next to the check (also for bugs
   found while working on something else).
 - Misuse: for every function you add or change, list the incorrect or unusual ways a program can call
   it and test each: NULL or dangling pointers, zero/too-small/huge sizes and counts, integer overflow
