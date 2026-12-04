@@ -247,9 +247,11 @@ void release_fx(Voice *v)
 }
 
 /* DestroyVoice: synchronous, as on Windows: once it returns the voice makes no callbacks and its
- * pending operations are gone (bug: CommitChanges ran them on the freed voice). From a callback (the
- * engine thread, inside a pass; Windows forbids it, games do it) the voice leaves the engine at once and
- * its memory goes at the end of the pass, so the pass never reads a freed voice. */
+ * pending operations are gone (bug: CommitChanges ran them on the freed voice). During a pass (from a
+ * callback on the engine thread, which Windows forbids and games do, or from another thread while the
+ * engine runs application code without the lock) the voice leaves the engine at once and its memory
+ * goes at the end of the pass, so the pass never reads a freed voice; another thread then waits for a
+ * callback of the voice still running (VoiceImpl::DestroyVoice, wait_idle). */
 void Engine::destroy(Voice *v, bool force)
 {
     tt::ScopedLock l(lock);
@@ -288,10 +290,15 @@ void Engine::free_voice(Voice *v)
     delete v;
 }
 
-/* XAPO effect chain: in place when the effect allows it and keeps the channel count */
+/* XAPO effect chain: in place when the effect allows it and keeps the channel count. Process runs
+ * without the lock (application XAPOs may wait for the application); fx_busy keeps the chain itself
+ * (and the voice) until the whole chain is done. Stops after the final Release. */
 void Engine::apply_fx(Voice *v, std::vector<float> *&buf, UINT32 frames, UINT32 *ch)
 {
-    for (Fx &f : v->fx) {
+    if (v->fx.empty()) return;
+    set_busy(&fx_busy, v);
+    for (size_t i = 0; i < v->fx.size() && !quit; i++) {
+        Fx &f = v->fx[i];
         std::vector<float> *outb = buf == &v->a ? &v->b : &v->a;
         XAPO_PROCESS_BUFFER_PARAMETERS in = { buf->data(), 1 /* XAPO_BUFFER_VALID */, frames }, out;
         if (f.inplace && f.out_ch == *ch) out = in;
@@ -299,10 +306,14 @@ void Engine::apply_fx(Voice *v, std::vector<float> *&buf, UINT32 frames, UINT32 
             outb->assign((size_t)frames * f.out_ch, 0.0f);
             out = { outb->data(), 1, frames };
         }
-        f.xapo->Process(1, &in, 1, &out, f.enabled);
+        IXAPO *x = f.xapo;
+        BOOL en = f.enabled;
+        UINT32 och = f.out_ch;
+        callout([&]() { x->Process(1, &in, 1, &out, en); });
         if (out.pBuffer != in.pBuffer) buf = outb;
-        *ch = f.out_ch;
+        *ch = och;
     }
+    clear_busy(&fx_busy);
 }
 
 void Engine::mix_to_sends(Voice *v, float *buf, UINT32 frames, UINT32 ch)
@@ -342,7 +353,7 @@ UINT32 buffer_frames(const SrcFormat &f, UINT32 bytes, const XAUDIO2_BUFFER_WMA 
 /* frames [s, s + n) of a compressed buffer into dst, decoding packets as needed; returns the frames
  * there are (fewer when the data ends first). A jump backwards (a loop, PlayBegin) or another buffer
  * restarts the decoder at the packet the table says holds frame s. */
-UINT32 fetch_compressed(Voice *v, QBuf &qb, UINT32 s, UINT32 n, float *dst)
+UINT32 fetch_compressed(Voice *v, QBuf &qb, UINT32 s, UINT32 n, float *dst, bool *err)
 {
     const SrcFormat &f = v->fmt;
     const UINT32 ch = f.ch, pkt = packet_bytes(f), npkt = qb.b.AudioBytes / pkt;
@@ -369,7 +380,7 @@ UINT32 fetch_compressed(Voice *v, QBuf &qb, UINT32 s, UINT32 n, float *dst)
         v->next_pkt++;
         if (r < 0) {
             TT_FIXME("xaudio2: undecodable packet in a compressed buffer\n");
-            if (v->cb) v->cb->OnVoiceError(qb.b.pContext, (HRESULT)0x88960002 /* XAUDIO2_E_XMA_DECODER_ERROR */);
+            *err = true;   /* OnVoiceError from decode, once qb is no longer used */
             v->ceof = true;
         }
     }
@@ -389,9 +400,9 @@ bool Engine::decode(Voice *v, UINT32 need)
         if (!qb.started) {
             qb.started = true;
             qb.pos = qb.b.PlayBegin;
-            if (v->cb) v->cb->OnBufferStart(ctx);
+            voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnBufferStart(ctx); });
             if (v->dead || quit) return false;
-            continue;   /* Stop+FlushSourceBuffers from the callback may have freed qb: read the front again */
+            continue;   /* Stop+FlushSourceBuffers (from the callback or another thread) may have freed qb: read the front again */
         }
         bool looping = qb.b.LoopCount && !qb.exit_loop && (qb.b.LoopCount == XAUDIO2_LOOP_INFINITE || qb.loops < qb.b.LoopCount);
         UINT32 end = looping ? qb.loop_end : qb.play_end;
@@ -403,7 +414,8 @@ bool Engine::decode(Voice *v, UINT32 need)
             const BYTE *data = qb.b.pAudioData;
             UINT32 ch = f.ch;
             if (compressed(f)) {
-                UINT32 got = fetch_compressed(v, qb, qb.pos, n, dst);
+                bool err = false;
+                UINT32 got = fetch_compressed(v, qb, qb.pos, n, dst, &err);
                 if (got < n) {   /* the data ends before the region: that is the end of the buffer */
                     v->rs.frames -= n - got;
                     v->rs.fifo.resize((size_t)v->rs.frames * ch);
@@ -412,6 +424,7 @@ bool Engine::decode(Voice *v, UINT32 need)
                     if (qb.loop_begin >= qb.loop_end) qb.loop_begin = 0;
                 }
                 qb.pos += got;
+                if (err) voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnVoiceError(ctx, (HRESULT)0x88960002 /* XAUDIO2_E_XMA_DECODER_ERROR */); });
                 continue;
             }
             switch (f.tag == 2 ? 0 : f.tag == 3 ? 32 + 1 : f.bits) {
@@ -444,15 +457,15 @@ bool Engine::decode(Voice *v, UINT32 need)
         if (looping) {   /* end of the loop region */
             qb.loops++;
             qb.pos = qb.loop_begin;
-            if (v->cb) v->cb->OnLoopEnd(ctx);
+            voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnLoopEnd(ctx); });
             continue;
         }
         bool eos = qb.b.Flags & XAUDIO2_END_OF_STREAM;
         v->q.pop_front();
         v->cdata = nullptr;   /* the next buffer may reuse the memory: decode it afresh */
-        if (v->cb) v->cb->OnBufferEnd(ctx);
+        voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnBufferEnd(ctx); });
         if (eos) {
-            if (v->cb && !v->dead && !quit) v->cb->OnStreamEnd();
+            voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnStreamEnd(); });
             return false;   /* the stream ends here: no data from later buffers in this pass */
         }
     }
@@ -480,15 +493,21 @@ UINT32 Engine::bytes_required(Voice *v, UINT32 need)
 
 void Engine::process_source(Voice *v)
 {
-    for (size_t i = 0; i < v->flushed.size() && v->cb && !v->dead && !quit; i++) v->cb->OnBufferEnd(v->flushed[i]);   /* may flush again */
+    for (size_t i = 0; i < v->flushed.size() && v->cb && !v->dead && !quit; i++) {   /* may flush again */
+        void *ctx = v->flushed[i];
+        voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnBufferEnd(ctx); });
+    }
     v->flushed.clear();
     if (!v->started || quit) return;   /* also destroyed from the callback */
     UINT32 orate = out_rate(v), n = pass_frames(orate, pass), ch = v->in_ch;
     double step = (double)v->in_rate * v->ratio / orate;
     UINT32 need = v->rs.need(n, step);
-    if (v->cb) v->cb->OnVoiceProcessingPassStart(bytes_required(v, need));
+    if (v->cb) {
+        UINT32 req = bytes_required(v, need);
+        voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnVoiceProcessingPassStart(req); });
+    }
     if (v->dead || quit) return;
-    if (!v->started) { if (v->cb) v->cb->OnVoiceProcessingPassEnd(); return; }   /* stopped from the callback */
+    if (!v->started) { voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnVoiceProcessingPassEnd(); }); return; }   /* stopped meanwhile */
     v->rs.unpad();
     bool more = decode(v, need);
     if (v->dead || quit) return;   /* destroyed from a buffer callback: its buffers may be gone */
@@ -508,9 +527,10 @@ void Engine::process_source(Voice *v)
     UINT32 c = ch;
     if (v->flags & XAUDIO2_VOICE_USEFILTER) run_filter(v->filt, v->fstate, buf->data(), n, c);
     apply_fx(v, buf, n, &c);
+    if (v->dead || quit) return;   /* destroyed by another thread while its effects ran */
     for (UINT32 i = 0; i < n; i++) for (UINT32 k = 0; k < c; k++) (*buf)[(size_t)i * c + k] *= v->vol * v->chvol[k];
     mix_to_sends(v, buf->data(), n, c);
-    if (v->cb) v->cb->OnVoiceProcessingPassEnd();
+    voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnVoiceProcessingPassEnd(); });
 }
 
 /* submix and mastering voices: their mixed input -> filter -> effects -> volume -> rate conversion -> sends */
@@ -520,6 +540,7 @@ void Engine::process_mix(Voice *v)
     std::vector<float> *buf = &v->in;
     if (v->kind == SUBMIX && (v->flags & XAUDIO2_VOICE_USEFILTER)) run_filter(v->filt, v->fstate, buf->data(), n, c);
     apply_fx(v, buf, n, &c);
+    if (v->dead || quit) return;   /* destroyed by another thread while its effects ran */
     for (UINT32 i = 0; i < n; i++) for (UINT32 k = 0; k < c; k++) (*buf)[(size_t)i * c + k] *= v->vol * v->chvol[k];
     if (v->kind == MASTER) return;
     UINT32 orate = out_rate(v);
@@ -534,7 +555,8 @@ void Engine::process_mix(Voice *v)
 }
 
 /* callbacks may create and destroy voices (destroyed ones stay allocated until the end: Engine::destroy),
- * register and unregister engine callbacks, or release the engine (quit) */
+ * register and unregister engine callbacks, or release the engine (quit); other threads may do the same
+ * whenever application code runs (the lock is dropped there): everything is re-checked after it */
 void Engine::process_pass(float *out, UINT32 frames)
 {
     in_pass = true;
@@ -545,8 +567,9 @@ void Engine::process_pass(float *out, UINT32 frames)
         for (IXAudio2EngineCallback *cb : pass_cbs) {
             if (quit) return;   /* released from a callback: the application may have freed the others */
             if (std::find(cbs.begin(), cbs.end(), cb) == cbs.end()) continue;
-            if (start) cb->OnProcessingPassStart();
-            else cb->OnProcessingPassEnd();
+            set_busy(&cb_busy, cb);
+            callout([&]() { if (start) cb->OnProcessingPassStart(); else cb->OnProcessingPassEnd(); });
+            clear_busy(&cb_busy);
         }
     };
     engine_cbs(true);
@@ -558,9 +581,9 @@ void Engine::process_pass(float *out, UINT32 frames)
         for (Voice *v : order) if (v->kind == SUBMIX && !v->dead) subs.push_back(v);
         for (size_t i = 1; i < subs.size(); i++)   /* stable sort by processing stage */
             for (size_t j = i; j > 0 && subs[j - 1]->stage > subs[j]->stage; j--) std::swap(subs[j - 1], subs[j]);
-        for (Voice *v : subs) process_mix(v);
-        if (m && master == m && !m->dead) {
-            process_mix(m);
+        for (Voice *v : subs) if (!v->dead && !quit) process_mix(v);
+        if (m && master == m && !m->dead && !quit) process_mix(m);
+        if (m && master == m && !m->dead && !quit) {   /* not destroyed while its effects ran */
             UINT32 c = m->out_ch ? m->out_ch : m->in_ch;
             std::vector<float> *buf = &m->in;
             if (!m->fx.empty()) buf = m->fx.back().inplace && m->fx.back().out_ch == m->in_ch ? &m->in : &m->a;
@@ -585,8 +608,14 @@ void Engine::device_lost()
 {
     master->lost = true;
     tt_log("xaudio2: the audio device was invalidated; OnCriticalError\n");
-    std::vector<IXAudio2EngineCallback *> list = cbs;   /* callbacks may unregister */
-    for (auto *cb : list) cb->OnCriticalError(XAUDIO2_E_DEVICE_INVALIDATED);
+    pass_cbs.assign(cbs.begin(), cbs.end());   /* callbacks (and other threads meanwhile) may unregister */
+    for (IXAudio2EngineCallback *cb : pass_cbs) {
+        if (quit) break;   /* released meanwhile: the application may have freed the others */
+        if (std::find(cbs.begin(), cbs.end(), cb) == cbs.end()) continue;
+        set_busy(&cb_busy, cb);
+        callout([&]() { cb->OnCriticalError(XAUDIO2_E_DEVICE_INVALIDATED); });
+        clear_busy(&cb_busy);
+    }
 }
 
 void Engine::run()

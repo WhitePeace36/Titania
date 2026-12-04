@@ -163,6 +163,12 @@ ALSA path (maintainer decision, Dec 2026; the libpulse backend was removed).
   voice on an explicit endpoint id whose device goes away gets `OnCriticalError(XAUDIO2_E_DEVICE_INVALIDATED)`
   once and the engine stops until a new mastering voice exists; one on the default device follows the
   default (a PipeWire stream without a target) and sees no error. Test hook: `mmdevapi!TitaniaAudioTest`.
+- Callbacks (voice, engine, XAPO `Process`) run on the engine thread without the engine lock, so API
+  calls from other threads never wait for a running callback (a callback waiting for an app mutex
+  whose owner calls `SubmitSourceBuffer` froze games). Only `DestroyVoice`, `UnregisterForCallbacks`
+  and effect chain changes (`SetEffectChain`, `SetOutputVoices` re-locking effects) from another
+  thread wait until the callback or effect of that voice/callback returns, as on Windows; from the
+  callback itself they do not wait. The engine re-checks the voice and its queue after each callback.
 
 ## DirectSound
 

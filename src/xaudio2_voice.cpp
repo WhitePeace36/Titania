@@ -110,10 +110,16 @@ public:
         tt::ScopedLock l(e()->lock);
         d->CreationFlags = v_->flags; d->ActiveFlags = v_->flags & XAUDIO2_VOICE_USEFILTER; d->InputChannels = v_->in_ch; d->InputSampleRate = v_->in_rate;
     }
-    HRESULT WINAPI SetOutputVoices(const XAUDIO2_VOICE_SENDS *sends) override { tt::ScopedLock l(e()->lock); return set_sends(e(), v_, sends); }
+    HRESULT WINAPI SetOutputVoices(const XAUDIO2_VOICE_SENDS *sends) override
+    {
+        tt::ScopedLock l(e()->lock);
+        if (!v_->fx.empty()) e()->wait_idle(v_, false, true);   /* a new output rate locks the effects again */
+        return set_sends(e(), v_, sends);
+    }
     HRESULT WINAPI SetEffectChain(const XAUDIO2_EFFECT_CHAIN *chain) override
     {
         tt::ScopedLock l(e()->lock);
+        e()->wait_idle(v_, false, true);   /* the engine thread may be running the old chain */
         HRESULT hr = set_chain(v_, chain, v_->kind == SOURCE ? e()->out_rate(v_) : v_->in_rate);
         if (hr == S_OK) for (Send &s : v_->sends) {   /* the output channel count may have changed */
             if (s.m.size() != (size_t)v_->out_ch * s.dst->in_ch) {
@@ -221,7 +227,11 @@ public:
         Engine *en = e();
         tt::ScopedLock l(en->lock);
         if (!en->find(this)) return;
-        en->destroy(v_, false);   /* frees this object too, unless the voice must stay */
+        Voice *v = v_;
+        en->destroy(v, false);   /* frees this object too, unless the voice must stay */
+        /* synchronous: no callback or effect of it still runs on the engine thread when this returns
+         * (v is only compared: it may be freed already) */
+        if (std::find(en->voices.begin(), en->voices.end(), v) == en->voices.end()) en->wait_idle(v, true, true);
     }
 protected:
     HRESULT enable(UINT32 i, bool on, UINT32 opset)
@@ -384,6 +394,7 @@ public:
     {
         tt::ScopedLock l(e->lock);
         for (size_t i = 0; i < e->cbs.size(); i++) if (e->cbs[i] == cb) { e->cbs.erase(e->cbs.begin() + i); break; }
+        e->wait_idle(cb, true, false);   /* the application may free it once this returns */
     }
     HRESULT create_source(IXAudio2SourceVoice **out, const WAVEFORMATEX *wf, UINT32 flags, float max_ratio, IXAudio2VoiceCallback *cb,
                           const XAUDIO2_VOICE_SENDS *sends, const XAUDIO2_EFFECT_CHAIN *chain)

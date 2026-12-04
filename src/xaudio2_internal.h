@@ -393,6 +393,17 @@ public:
     UINT32 glitches = 0;
     HANDLE thread = nullptr, wake = nullptr;
     DWORD thread_id = 0;
+    /* Application code (voice and engine callbacks, XAPO Process) runs on the engine thread WITHOUT
+     * the lock, so API calls from other threads never wait for it (bug: a callback waiting for an app
+     * mutex whose owner called SubmitSourceBuffer/SetVolume/GetState froze the game). Set under the
+     * lock by the engine thread: cb_busy = the voice or engine callback being called, fx_busy = the
+     * voice whose effect chain runs. DestroyVoice, UnregisterForCallbacks and effect chain changes from
+     * other threads wait (wait_idle) until it is no longer theirs; everything else just takes the lock. */
+    const void *cb_busy = nullptr;
+    const void *fx_busy = nullptr;
+    int busy_waiters = 0;   /* under lock */
+    pthread_mutex_t busy_mx = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t busy_cv = PTHREAD_COND_INITIALIZER;
 
     Engine()
     {
@@ -468,6 +479,53 @@ public:
     {
         for (Voice *v : voices) for (Send &s : v->sends) if (s.dst == d) return true;
         return false;
+    }
+    bool on_engine_thread() { return api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == thread_id; }
+    /* engine thread, lock held exactly once (run()): drops the lock around application code f */
+    template <class F> void callout(F f)
+    {
+        pthread_mutex_unlock(&lock);
+        f();
+        pthread_mutex_lock(&lock);
+    }
+    void set_busy(const void **slot, const void *obj) { __atomic_store_n(slot, obj, __ATOMIC_RELEASE); }
+    void clear_busy(const void **slot)
+    {
+        __atomic_store_n(slot, nullptr, __ATOMIC_RELEASE);
+        if (busy_waiters) {
+            pthread_mutex_lock(&busy_mx);
+            pthread_cond_broadcast(&busy_cv);
+            pthread_mutex_unlock(&busy_mx);
+        }
+    }
+    /* a voice callback (none for a destroyed voice; cb read under the lock) */
+    template <class F> void voice_cb(Voice *v, F f)
+    {
+        if (!v->cb || v->dead || quit) return;
+        IXAudio2VoiceCallback *cb = v->cb;
+        set_busy(&cb_busy, v);
+        callout([&]() { f(cb); });
+        clear_busy(&cb_busy);
+    }
+    /* any thread but the engine's, lock held exactly once: returns (locked) once the engine thread
+     * runs no callback (cbs) / effect (fx) of obj; from the engine thread itself (obj's own callback)
+     * it cannot wait and returns at once */
+    void wait_idle(const void *obj, bool cbs, bool fx)
+    {
+        auto busy = [&]() {
+            return (cbs && __atomic_load_n(&cb_busy, __ATOMIC_ACQUIRE) == obj) ||
+                   (fx && __atomic_load_n(&fx_busy, __ATOMIC_ACQUIRE) == obj);
+        };
+        if (!obj || !busy() || on_engine_thread()) return;
+        busy_waiters++;
+        while (busy()) {
+            pthread_mutex_lock(&busy_mx);
+            pthread_mutex_unlock(&lock);
+            while (busy()) pthread_cond_wait(&busy_cv, &busy_mx);
+            pthread_mutex_unlock(&busy_mx);
+            pthread_mutex_lock(&lock);   /* the engine may have started another one meanwhile */
+        }
+        busy_waiters--;
     }
     void destroy(Voice *v, bool force);
     void free_voice(Voice *v);

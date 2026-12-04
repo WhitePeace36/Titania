@@ -1791,6 +1791,286 @@ static void test_release(create_t create)
     IXAudio2_Release(xa);
 }
 
+/* ------------------------------------------------------------------ callbacks without the engine lock
+ * Bug: the engine lock was held across every callback. A streaming thread holding an app mutex and
+ * calling SubmitSourceBuffer/SetVolume/GetState waited for the lock while a callback waited for the
+ * mutex: the game froze. On Windows only DestroyVoice (and Release) wait for a running callback. */
+static CRITICAL_SECTION cbl_cs;
+static volatile LONG cbl_where, cbl_waiting, cbl_got;   /* where: the callback that takes cbl_cs once */
+static void cbl_take(LONG where)
+{
+    if (InterlockedCompareExchange(&cbl_where, 0, where) != where) return;
+    InterlockedIncrement(&cbl_waiting);
+    EnterCriticalSection(&cbl_cs);
+    LeaveCriticalSection(&cbl_cs);
+    InterlockedIncrement(&cbl_got);
+}
+enum { CBL_PASS_START = 1, CBL_BUF_START, CBL_BUF_END, CBL_LOOP_END, CBL_PASS_END, CBL_ENGINE_START, CBL_ENGINE_END, CBL_XAPO };
+static void WINAPI cbl_vpass_start(IXAudio2VoiceCallback *This, UINT32 n) { (void)This; (void)n; cbl_take(CBL_PASS_START); }
+static void WINAPI cbl_vpass_end(IXAudio2VoiceCallback *This) { (void)This; cbl_take(CBL_PASS_END); }
+static void WINAPI cbl_nop(IXAudio2VoiceCallback *This) { (void)This; }
+static void WINAPI cbl_buf_start(IXAudio2VoiceCallback *This, void *c) { (void)This; (void)c; cbl_take(CBL_BUF_START); }
+static IXAudio2SourceVoice *volatile cbl_fed;   /* kept fed from its own OnBufferEnd */
+static void WINAPI cbl_buf_end(IXAudio2VoiceCallback *This, void *c)
+{
+    (void)This; (void)c;
+    cbl_take(CBL_BUF_END);
+    if (cbl_fed) IXAudio2SourceVoice_SubmitSourceBuffer(cbl_fed, &life_xb, NULL);
+}
+static void WINAPI cbl_loop_end(IXAudio2VoiceCallback *This, void *c) { (void)This; (void)c; cbl_take(CBL_LOOP_END); }
+static void WINAPI cbl_err(IXAudio2VoiceCallback *This, void *c, HRESULT e) { (void)This; (void)c; (void)e; }
+static IXAudio2VoiceCallbackVtbl cbl_vtbl = { cbl_vpass_start, cbl_vpass_end, cbl_nop, cbl_buf_start, cbl_buf_end, cbl_loop_end, cbl_err };
+static IXAudio2VoiceCallback cbl_vcb = { &cbl_vtbl };
+static void WINAPI cbl_estart(IXAudio2EngineCallback *This) { (void)This; cbl_take(CBL_ENGINE_START); }
+static void WINAPI cbl_eend(IXAudio2EngineCallback *This) { (void)This; cbl_take(CBL_ENGINE_END); }
+static IXAudio2EngineCallbackVtbl cbl_evtbl = { cbl_estart, cbl_eend, le_err };
+static IXAudio2EngineCallback cbl_ecb = { &cbl_evtbl };
+/* an application XAPO: Process takes cbl_cs (CBL_XAPO), or blocks on lx_ev (lx_block) */
+static volatile LONG lx_calls, lx_block, lx_in, lx_out;
+static HANDLE lx_ev;
+static void WINAPI lx_process(IXAPO *This, UINT32 ni, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32 no, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL en)
+{
+    (void)This; (void)ni; (void)no; (void)en; (void)in;
+    InterlockedIncrement(&lx_calls);
+    cbl_take(CBL_XAPO);
+    if (InterlockedCompareExchange(&lx_block, 0, 1) == 1) { lx_in = 1; WaitForSingleObject(lx_ev, 3000); lx_out = 1; }
+    out->ValidFrameCount = in->ValidFrameCount;
+}
+static IXAPOVtbl lx_vtbl;
+static IXAPO lx = { &lx_vtbl };
+
+static IXAudio2 *cbl_xa;
+static IXAudio2SourceVoice *volatile cbl_victim;   /* the voice whose callback waits */
+static volatile LONG cbl_ok;
+/* the streaming thread: holds cbl_cs while a callback waits for it and calls the API */
+static DWORD WINAPI cbl_app(void *arg)
+{
+    LONG where = (LONG)(INT_PTR)arg, ok = 0;
+    IXAudio2SourceVoice *a = cbl_victim, *b = NULL, *c = NULL;
+    EnterCriticalSection(&cbl_cs);
+    LONG w0 = cbl_waiting;
+    cbl_where = where;
+    if (wait_for(&cbl_waiting, w0 + 1, 3000)) {
+        XAUDIO2_VOICE_STATE st = { (void *)1, 99, 99 };
+        float vol = 0, r = 0;
+        XAUDIO2_PERFORMANCE_DATA pd;
+        ok = IXAudio2SourceVoice_SubmitSourceBuffer(a, &life_xb, NULL) == S_OK;
+        ok &= IXAudio2SourceVoice_SetVolume(a, 0.5f, XAUDIO2_COMMIT_NOW) == S_OK;
+        IXAudio2SourceVoice_GetVolume(a, &vol);
+        ok &= vol == 0.5f;
+        ok &= IXAudio2SourceVoice_SetVolume(a, 0.25f, 7) == S_OK && IXAudio2_CommitChanges(cbl_xa, 7) == S_OK;
+        IXAudio2SourceVoice_GetVolume(a, &vol);
+        ok &= vol == 0.25f;
+        ok &= IXAudio2SourceVoice_SetVolume(a, -INFINITY, XAUDIO2_COMMIT_NOW) == XAUDIO2_E_INVALID_CALL;   /* still validated */
+        ok &= IXAudio2SourceVoice_SetFrequencyRatio(a, 1.0f, XAUDIO2_COMMIT_NOW) == S_OK;
+        IXAudio2SourceVoice_GetFrequencyRatio(a, &r);
+        ok &= r == 1.0f;
+        IXAudio2SourceVoice_GetState(a, &st, 0);
+        ok &= st.BuffersQueued >= 1 && st.BuffersQueued <= XAUDIO2_MAX_QUEUED_BUFFERS;
+        ok &= IXAudio2SourceVoice_Start(a, 0, XAUDIO2_COMMIT_NOW) == S_OK;
+        IXAudio2_GetPerformanceData(cbl_xa, &pd);
+        ok &= pd.TotalSourceVoiceCount >= 1;
+        /* other voices: created, started, flushed and destroyed meanwhile */
+        ok &= IXAudio2_CreateSourceVoice(cbl_xa, &b, &life_fmt, 0, 2.0f, NULL, NULL, NULL) == S_OK && b;
+        ok &= IXAudio2_CreateSourceVoice(cbl_xa, &c, &life_fmt, 0, 2.0f, NULL, NULL, NULL) == S_OK && c;
+        if (b && c) {
+            ok &= IXAudio2SourceVoice_SubmitSourceBuffer(b, &life_loop, NULL) == S_OK;
+            ok &= IXAudio2SourceVoice_Start(b, 0, XAUDIO2_COMMIT_NOW) == S_OK;
+            ok &= IXAudio2SourceVoice_FlushSourceBuffers(c) == S_OK;
+            IXAudio2SourceVoice_DestroyVoice(c);
+        }
+    }
+    LeaveCriticalSection(&cbl_cs);
+    if (b) IXAudio2SourceVoice_DestroyVoice(b);
+    cbl_ok = ok;
+    return 0;
+}
+static void cbl_run(LONG where, const char *what)
+{
+    LONG got = cbl_got;
+    cbl_ok = 0;
+    HANDLE t = CreateThread(NULL, 0, cbl_app, (void *)(INT_PTR)where, 0, NULL);
+    if (WaitForSingleObject(t, 5000) != WAIT_OBJECT_0) {   /* the watchdog: a deadlock cannot be undone */
+        printf("FAIL: deadlock: API call from a thread holding the app lock %s waits for\n", what);
+        fflush(stdout);
+        TerminateProcess(GetCurrentProcess(), 1);
+    }
+    CloseHandle(t);
+    if (!cbl_ok) printf("FAIL: API calls while %s waits for the app lock\n", what);
+    CHECK(cbl_ok);
+    CHECK(wait_for(&cbl_got, got + 1, 2000));
+    cbl_where = 0;
+}
+
+/* DestroyVoice from another thread while that voice's OnBufferEnd runs: waits for it, then no callback */
+static volatile LONG dcb_block, dcb_in, dcb_out, dcb_gone, dcb_after, dcb_ret, dcb_ret_out;
+static HANDLE dcb_ev;
+static void dcb_any(void) { if (dcb_gone) InterlockedIncrement(&dcb_after); }
+static void WINAPI dcb_pass_start(IXAudio2VoiceCallback *This, UINT32 n) { (void)This; (void)n; dcb_any(); }
+static void WINAPI dcb_void(IXAudio2VoiceCallback *This) { (void)This; dcb_any(); }
+static void WINAPI dcb_ctx(IXAudio2VoiceCallback *This, void *c) { (void)This; (void)c; dcb_any(); }
+static IXAudio2SourceVoice *volatile dcb_self;
+static void WINAPI dcb_buf_end(IXAudio2VoiceCallback *This, void *c)
+{
+    (void)This; (void)c;
+    dcb_any();
+    if (InterlockedCompareExchange(&dcb_block, 0, 1) == 1) { dcb_in = 1; WaitForSingleObject(dcb_ev, 3000); Sleep(20); dcb_out = 1; return; }
+    if (!dcb_gone) IXAudio2SourceVoice_SubmitSourceBuffer(dcb_self, &life_xb, NULL);
+}
+static void WINAPI dcb_err(IXAudio2VoiceCallback *This, void *c, HRESULT e) { (void)This; (void)c; (void)e; dcb_any(); }
+static IXAudio2VoiceCallbackVtbl dcb_vtbl = { dcb_pass_start, dcb_void, dcb_void, dcb_ctx, dcb_buf_end, dcb_ctx, dcb_err };
+static IXAudio2VoiceCallback dcb_cb = { &dcb_vtbl };
+static DWORD WINAPI dcb_destroy(void *arg)
+{
+    IXAudio2SourceVoice_DestroyVoice((IXAudio2SourceVoice *)arg);
+    dcb_ret_out = dcb_out;
+    dcb_gone = 1;
+    dcb_ret = 1;
+    return 0;
+}
+/* UnregisterForCallbacks from another thread while that engine callback runs */
+static volatile LONG ucb_block, ucb_in, ucb_out, ucb_gone, ucb_after, ucb_ret, ucb_ret_out;
+static HANDLE ucb_ev;
+static void WINAPI ucb_start(IXAudio2EngineCallback *This) { (void)This; if (ucb_gone) InterlockedIncrement(&ucb_after); }
+static void WINAPI ucb_end(IXAudio2EngineCallback *This)
+{
+    (void)This;
+    if (ucb_gone) InterlockedIncrement(&ucb_after);
+    if (InterlockedCompareExchange(&ucb_block, 0, 1) == 1) { ucb_in = 1; WaitForSingleObject(ucb_ev, 3000); Sleep(20); ucb_out = 1; }
+}
+static IXAudio2EngineCallbackVtbl ucb_vtbl = { ucb_start, ucb_end, le_err };
+static IXAudio2EngineCallback ucb_cb = { &ucb_vtbl };
+static DWORD WINAPI ucb_unregister(void *arg)
+{
+    IXAudio2_UnregisterForCallbacks((IXAudio2 *)arg, &ucb_cb);
+    ucb_ret_out = ucb_out;
+    ucb_gone = 1;
+    ucb_ret = 1;
+    return 0;
+}
+/* SetEffectChain from another thread while the old chain's Process runs */
+static volatile LONG sfx_ret, sfx_ret_out;
+static IXAudio2SourceVoice *sfx_voice;
+static DWORD WINAPI sfx_set(void *arg)
+{
+    (void)arg;
+    sfx_ret_out = IXAudio2SourceVoice_SetEffectChain(sfx_voice, NULL) == S_OK ? lx_out : -1;
+    sfx_ret = 1;
+    return 0;
+}
+/* a thread that blocks until `ret`, while `out` must not be set before it: checks both, then frees */
+static void blocked_until(HANDLE t, volatile LONG *ret, HANDLE ev, volatile LONG *ret_out, const char *what)
+{
+    Sleep(150);
+    if (*ret) printf("FAIL: %s returned while the callback still ran\n", what);
+    CHECK(!*ret);
+    SetEvent(ev);
+    CHECK(WaitForSingleObject(t, 3000) == WAIT_OBJECT_0);
+    CloseHandle(t);
+    if (*ret_out != 1) printf("FAIL: %s returned before the callback did (%ld)\n", what, *ret_out);
+    CHECK(*ret && *ret_out == 1);
+}
+
+static void test_callbacks_unlocked(IXAudio2 *xa)
+{
+    InitializeCriticalSection(&cbl_cs);
+    lx_vtbl = tap_vtbl;
+    lx_vtbl.Process = lx_process;
+    cbl_xa = xa;
+    IXAudio2SourceVoice *a = NULL, *fx = NULL;
+    /* 1. the app-lock pattern with every kind of callback */
+    CHECK(IXAudio2_CreateSourceVoice(xa, &a, &life_fmt, 0, 2.0f, &cbl_vcb, NULL, NULL) == S_OK && a);
+    if (!a) return;
+    cbl_victim = cbl_fed = a;
+    for (int i = 0; i < 3; i++) IXAudio2SourceVoice_SubmitSourceBuffer(a, &life_xb, NULL);
+    CHECK(IXAudio2SourceVoice_Start(a, 0, XAUDIO2_COMMIT_NOW) == S_OK);
+    cbl_run(CBL_PASS_START, "OnVoiceProcessingPassStart");
+    cbl_run(CBL_BUF_START, "OnBufferStart");
+    cbl_run(CBL_BUF_END, "OnBufferEnd");
+    cbl_run(CBL_PASS_END, "OnVoiceProcessingPassEnd");
+    cbl_fed = NULL;
+    IXAudio2SourceVoice_FlushSourceBuffers(a);
+    XAUDIO2_BUFFER loop = life_loop;   /* a short loop: OnLoopEnd every 2.5 ms */
+    loop.LoopLength = loop.PlayLength = 120;
+    IXAudio2SourceVoice_SubmitSourceBuffer(a, &loop, NULL);
+    cbl_run(CBL_LOOP_END, "OnLoopEnd");
+    CHECK(IXAudio2_RegisterForCallbacks(xa, &cbl_ecb) == S_OK);
+    cbl_run(CBL_ENGINE_START, "OnProcessingPassStart");
+    cbl_run(CBL_ENGINE_END, "OnProcessingPassEnd");
+    IXAudio2_UnregisterForCallbacks(xa, &cbl_ecb);
+    /* an application effect's Process */
+    XAUDIO2_EFFECT_DESCRIPTOR d = { (IUnknown *)&lx, TRUE, 2 };
+    XAUDIO2_EFFECT_CHAIN ch = { 1, &d };
+    CHECK(IXAudio2_CreateSourceVoice(xa, &fx, &life_fmt, 0, 2.0f, NULL, NULL, &ch) == S_OK && fx);
+    if (fx) {
+        IXAudio2SourceVoice_SubmitSourceBuffer(fx, &life_loop, NULL);
+        IXAudio2SourceVoice_Start(fx, 0, XAUDIO2_COMMIT_NOW);
+        CHECK(wait_for(&lx_calls, 1, 2000));
+        cbl_victim = fx;
+        cbl_run(CBL_XAPO, "an XAPO's Process");
+        /* 4. SetEffectChain from another thread waits for the running Process, and the old effect is out */
+        lx_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+        lx_in = lx_out = sfx_ret = 0; sfx_ret_out = 0;
+        lx_block = 1;
+        CHECK(wait_for(&lx_in, 1, 2000));
+        sfx_voice = fx;
+        HANDLE t = CreateThread(NULL, 0, sfx_set, NULL, 0, NULL);
+        float vol = 0;   /* no wait for anything else on that voice */
+        CHECK(IXAudio2SourceVoice_SetVolume(fx, 0.75f, XAUDIO2_COMMIT_NOW) == S_OK);
+        IXAudio2SourceVoice_GetVolume(fx, &vol);
+        CHECK(vol == 0.75f);
+        blocked_until(t, &sfx_ret, lx_ev, &sfx_ret_out, "SetEffectChain");
+        LONG n = lx_calls;
+        CHECK(le_settle(3));
+        CHECK(lx_calls == n);
+        IXAudio2SourceVoice_DestroyVoice(fx);
+        CloseHandle(lx_ev);
+    }
+    IXAudio2SourceVoice_DestroyVoice(a);
+
+    /* 2. DestroyVoice from another thread while the voice's OnBufferEnd runs */
+    for (int round = 0; round < 3; round++) {
+        IXAudio2SourceVoice *v = NULL;
+        dcb_block = dcb_in = dcb_out = dcb_gone = dcb_after = dcb_ret = dcb_ret_out = 0;
+        dcb_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+        CHECK(IXAudio2_CreateSourceVoice(xa, &v, &life_fmt, 0, 2.0f, &dcb_cb, NULL, NULL) == S_OK && v);
+        if (!v) break;
+        dcb_self = v;
+        IXAudio2SourceVoice_SubmitSourceBuffer(v, &life_xb, NULL);
+        IXAudio2SourceVoice_SubmitSourceBuffer(v, &life_xb, NULL);
+        IXAudio2SourceVoice_Start(v, 0, XAUDIO2_COMMIT_NOW);
+        dcb_block = 1;
+        CHECK(wait_for(&dcb_in, 1, 2000));
+        HANDLE t = CreateThread(NULL, 0, dcb_destroy, v, 0, NULL);
+        if (round == 1) {   /* meanwhile: other voices and engine calls do not wait */
+            IXAudio2SourceVoice *o = NULL;
+            CHECK(IXAudio2_CreateSourceVoice(xa, &o, &life_fmt, 0, 2.0f, NULL, NULL, NULL) == S_OK && o);
+            if (o) IXAudio2SourceVoice_DestroyVoice(o);
+            CHECK(IXAudio2_CommitChanges(xa, XAUDIO2_COMMIT_ALL) == S_OK);
+        }
+        blocked_until(t, &dcb_ret, dcb_ev, &dcb_ret_out, "DestroyVoice");
+        CHECK(le_settle(3));
+        if (dcb_after) printf("FAIL: %ld callbacks after DestroyVoice returned\n", dcb_after);
+        CHECK(dcb_after == 0);
+        CloseHandle(dcb_ev);
+    }
+
+    /* 3. UnregisterForCallbacks from another thread while that engine callback runs */
+    ucb_block = ucb_in = ucb_out = ucb_gone = ucb_after = ucb_ret = ucb_ret_out = 0;
+    ucb_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    CHECK(IXAudio2_RegisterForCallbacks(xa, &ucb_cb) == S_OK);
+    ucb_block = 1;
+    CHECK(wait_for(&ucb_in, 1, 2000));
+    HANDLE t = CreateThread(NULL, 0, ucb_unregister, xa, 0, NULL);
+    IXAudio2_UnregisterForCallbacks(xa, &cbl_ecb);   /* not registered, and NULL: no wait */
+    IXAudio2_UnregisterForCallbacks(xa, NULL);
+    blocked_until(t, &ucb_ret, ucb_ev, &ucb_ret_out, "UnregisterForCallbacks");
+    CHECK(le_settle(3));
+    CHECK(ucb_after == 0);
+    CloseHandle(ucb_ev);
+    DeleteCriticalSection(&cbl_cs);
+}
+
 static void test_lifetime(HMODULE xa_dll)
 {
     create_t create = (create_t)GetProcAddress(xa_dll, "XAudio2Create");
@@ -1809,6 +2089,7 @@ static void test_lifetime(HMODULE xa_dll)
         test_destroy_in_callback(xa);
         test_flush_in_callback(xa);
         test_stress(xa);
+        test_callbacks_unlocked(xa);
     }
     IXAudio2_Release(xa);
     test_release(create);
