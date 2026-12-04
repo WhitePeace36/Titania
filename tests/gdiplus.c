@@ -3242,6 +3242,258 @@ static DWORD WINAPI rotated_plane(void *arg)
     return 0;
 }
 
+/* region data: Windows' format (header, prefix-order nodes, EMF+ paths) and a round trip through CreateRegionRgnData */
+static DWORD test_crc32(const BYTE *p, size_t n)
+{
+    DWORD c = 0xffffffff;
+    for (size_t i = 0; i < n; i++) { c ^= p[i]; for (int k = 0; k < 8; k++) c = c & 1 ? (c >> 1) ^ 0xedb88320 : c >> 1; }
+    return ~c;
+}
+static BYTE *region_data(GpRegion *r, UINT *n)
+{
+    *n = 0;
+    EXPECT(GdipGetRegionDataSize(r, n), Ok);
+    BYTE *d = calloc(1, *n + 16);
+    UINT got = 0xdead;
+    EXPECT(GdipGetRegionData(r, d, *n, &got), Ok);
+    CHECK(got == *n);
+    DWORD h[4];
+    memcpy(h, d, 16);
+    CHECK(h[0] == *n - 8 && h[2] == 0xdbc01002);
+    CHECK(h[1] == test_crc32(d + 8, *n - 8));
+    CHECK(d[*n] == 0);   /* nothing written past it */
+    return d;
+}
+static DWORD dw(const BYTE *d, UINT i) { DWORD v; memcpy(&v, d + 4 * i, 4); return v; }
+static REAL fl(const BYTE *d, UINT i) { REAL v; memcpy(&v, d + 4 * i, 4); return v; }
+/* fills r into a 64x64 bitmap; the pixels as a fresh array */
+static ARGB *region_pixels(GpRegion *r)
+{
+    GpBitmap *b = new_bitmap(64, 64, PixelFormat32bppARGB);
+    GpGraphics *g = NULL;
+    GpSolidFill *br = NULL;
+    ARGB *px = calloc(64 * 64, sizeof *px);
+    if (!b) return px;
+    GdipGetImageGraphicsContext((GpImage *)b, &g);
+    GdipCreateSolidFill(0xff000000, &br);
+    EXPECT(GdipFillRegion(g, (GpBrush *)br, r), Ok);
+    for (int i = 0; i < 64 * 64; i++) GdipBitmapGetPixel(b, i % 64, i / 64, &px[i]);
+    GdipDeleteBrush((GpBrush *)br);
+    GdipDeleteGraphics(g);
+    GdipDisposeImage((GpImage *)b);
+    return px;
+}
+/* data -> region -> same pixels and data as r */
+static void round_trip_(GpRegion *r, int line)
+{
+    UINT n, n2;
+    BYTE *d = region_data(r, &n);
+    GpRegion *r2 = NULL;
+    GpStatus st = GdipCreateRegionRgnData(d, (INT)n, &r2);
+    if (st != Ok || !r2) { printf("FAIL line %d: CreateRegionRgnData %d\n", line, st); fails++; free(d); return; }
+    ARGB *a = region_pixels(r), *b = region_pixels(r2);
+    int bad = 0, ink = 0;
+    for (int i = 0; i < 64 * 64; i++) { bad += a[i] != b[i]; ink += a[i] != 0; }
+    if (bad) { printf("FAIL line %d: %d pixels differ after the round trip\n", line, bad); fails++; }
+    BYTE *d2 = region_data(r2, &n2);
+    if (n2 != n || memcmp(d, d2, n)) { printf("FAIL line %d: the data changed in the round trip\n", line); fails++; }
+    free(a); free(b); free(d); free(d2);
+    GdipDeleteRegion(r2);
+    (void)ink;
+}
+#define round_trip(r) round_trip_(r, __LINE__)
+static DWORD WINAPI deep_rgn_data(void *arg)
+{
+    /* 200000 nested combines straight from data, left-deep (all ops first) or right-deep (op, rect, op, rect ...) */
+    const UINT k = 200000;
+    UINT n = 16 + k * 4 + (k + 1) * 20;
+    BYTE *d = malloc(n), *w = d + 16;
+    DWORD h[4] = { n - 8, 0, 0xdbc01002, 2 * k };
+    memcpy(d, h, 16);
+    for (UINT i = 0; i <= k; i++) {
+        if (arg && i < k) { DWORD op = (i & 1) ? CombineModeXor : CombineModeUnion; memcpy(w, &op, 4); w += 4; }
+        if (!arg && i == 0) for (UINT j = 0; j < k; j++) { DWORD op = (j & 1) ? CombineModeXor : CombineModeUnion; memcpy(w, &op, 4); w += 4; }
+        DWORD t = 0x10000000;
+        REAL rc[4] = { (REAL)(i % 50), 2, 1, 1 };
+        memcpy(w, &t, 4); memcpy(w + 4, rc, 16); w += 20;
+    }
+    GpRegion *r = NULL;
+    EXPECT(GdipCreateRegionRgnData(d, (INT)n, &r), Ok);
+    if (r) {
+        GpRectF b;
+        GpGraphics *g = NULL;
+        GpBitmap *bm = new_bitmap(4, 4, PixelFormat32bppARGB);
+        GdipGetImageGraphicsContext((GpImage *)bm, &g);
+        EXPECT(GdipGetRegionBounds(r, g, &b), Ok);
+        UINT n2 = 0;
+        EXPECT(GdipGetRegionDataSize(r, &n2), Ok);
+        CHECK(n2 > 16);
+        BYTE *d2 = malloc(n2);
+        EXPECT(GdipGetRegionData(r, d2, n2, NULL), Ok);
+        GpRegion *r2 = NULL;
+        EXPECT(GdipCreateRegionRgnData(d2, (INT)n2, &r2), Ok);
+        BOOL eq = FALSE;
+        EXPECT(GdipIsEqualRegion(r, r2, g, &eq), Ok);
+        CHECK(eq);
+        GdipDeleteRegion(r2);
+        free(d2);
+        GdipDeleteGraphics(g);
+        GdipDisposeImage((GpImage *)bm);
+        GdipDeleteRegion(r);
+    }
+    free(d);
+    return 0;
+}
+static void test_region_data(void)
+{
+    GpRegion *r = NULL;
+    UINT n = 0;
+    BYTE *d;
+    EXPECT(GdipCreateRegion(&r), Ok);
+    d = region_data(r, &n);
+    CHECK(n == 20 && dw(d, 3) == 0 && dw(d, 4) == 0x10000003);
+    free(d);
+    round_trip(r);
+    EXPECT(GdipSetEmpty(r), Ok);
+    d = region_data(r, &n);
+    CHECK(n == 20 && dw(d, 4) == 0x10000002);
+    free(d);
+    round_trip(r);
+    GdipDeleteRegion(r);
+    GpRectF rc = { 10, 20, 30, 40 }, rc2 = { 45, 5, 10, 10 };
+    EXPECT(GdipCreateRegionRect(&rc, &r), Ok);
+    d = region_data(r, &n);
+    CHECK(n == 36 && dw(d, 3) == 0 && dw(d, 4) == 0x10000000 && fl(d, 5) == 10 && fl(d, 6) == 20 && fl(d, 7) == 30 && fl(d, 8) == 40);
+    /* errors: the size given is reported back when it is too small */
+    UINT got = 0xdead;
+    EXPECT(GdipGetRegionData(r, d, n - 1, &got), InsufficientBuffer);
+    CHECK(got == n - 1);
+    EXPECT(GdipGetRegionData(r, d, n - 1, NULL), InsufficientBuffer);
+    EXPECT(GdipGetRegionData(r, d, 0, &got), InvalidParameter);
+    EXPECT(GdipGetRegionData(r, NULL, n, &got), InvalidParameter);
+    EXPECT(GdipGetRegionData(NULL, d, n, &got), InvalidParameter);
+    EXPECT(GdipGetRegionDataSize(r, NULL), InvalidParameter);
+    EXPECT(GdipGetRegionDataSize(NULL, &got), InvalidParameter);
+    EXPECT(GdipGetRegionData(r, d, n + 100, &got), Ok);
+    CHECK(got == n);
+    free(d);
+    /* a combine: its mode, then the left and the right operand */
+    EXPECT(GdipCombineRegionRect(r, &rc2, CombineModeUnion), Ok);
+    d = region_data(r, &n);
+    CHECK(n == 60 && dw(d, 3) == 2 && dw(d, 4) == CombineModeUnion && dw(d, 5) == 0x10000000 && fl(d, 6) == 10 && dw(d, 10) == 0x10000000 && fl(d, 11) == 45);
+    free(d);
+    round_trip(r);
+    /* paths: integer points as INT16 pairs (flag 0x4000), others as REAL */
+    GpPath *p = NULL;
+    EXPECT(GdipCreatePath(FillModeAlternate, &p), Ok);
+    GpPointF tri[3] = { { 0, 0 }, { 40, 0 }, { 0, 40 } };
+    EXPECT(GdipAddPathPolygon(p, tri, 3), Ok);
+    GpRegion *pr = NULL;
+    EXPECT(GdipCreateRegionPath(p, &pr), Ok);
+    d = region_data(pr, &n);
+    CHECK(n == 16 + 8 + 28 && dw(d, 4) == 0x10000001 && dw(d, 5) == 28 && dw(d, 6) == 0xdbc01001 && dw(d, 7) == 3 && dw(d, 8) == 0x4000);
+    if (n == 52) {
+        SHORT xy[6];
+        memcpy(xy, d + 36, 12);
+        CHECK(xy[0] == 0 && xy[1] == 0 && xy[2] == 40 && xy[3] == 0 && xy[4] == 0 && xy[5] == 40);
+        CHECK(d[48] == 0 && d[49] == 1 && d[50] == 0x81 && d[51] == 0);
+    }
+    free(d);
+    round_trip(pr);
+    GdipResetPath(p);
+    GpPointF trf[3] = { { 0.5f, 0 }, { 40000, 0 }, { 0, 40 } };
+    EXPECT(GdipAddPathPolygon(p, trf, 3), Ok);
+    GpRegion *pr2 = NULL;
+    EXPECT(GdipCreateRegionPath(p, &pr2), Ok);
+    d = region_data(pr2, &n);
+    CHECK(n == 16 + 8 + 40 && dw(d, 8) == 0 && fl(d, 9) == 0.5f && fl(d, 11) == 40000);
+    free(d);
+    round_trip(pr2);
+    /* every mode, paths and rects mixed */
+    EXPECT(GdipCombineRegionRegion(r, pr, CombineModeXor), Ok);
+    EXPECT(GdipCombineRegionRect(r, &rc2, CombineModeExclude), Ok);
+    GpRectF rc3 = { 5, 5, 50, 20 };
+    EXPECT(GdipCombineRegionRect(r, &rc3, CombineModeComplement), Ok);
+    EXPECT(GdipCombineRegionRegion(r, pr2, CombineModeIntersect), Ok);
+    round_trip(r);
+    /* malformed data: InvalidParameter, never a read past the size given */
+    d = region_data(r, &n);
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    SIZE_T span = ((n + si.dwPageSize - 1) / si.dwPageSize + 1) * si.dwPageSize;
+    BYTE *pg = VirtualAlloc(NULL, span, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    DWORD old;
+    GpRegion *bad = (GpRegion *)0xdeadbeef;
+    if (pg) {
+        VirtualProtect(pg + span - si.dwPageSize, si.dwPageSize, PAGE_NOACCESS, &old);
+        BYTE *end = pg + span - si.dwPageSize;
+        int wrong = 0;
+        for (UINT k = 0; k < n; k++) {   /* every truncation, the data ending right at the guard page */
+            memcpy(end - k, d, k);
+            if (GdipCreateRegionRgnData(end - k, (INT)k, &bad) != InvalidParameter) wrong++;
+        }
+        CHECK(wrong == 0 && bad == (GpRegion *)0xdeadbeef);
+        memcpy(end - n, d, n);
+        GpRegion *ok = NULL;
+        EXPECT(GdipCreateRegionRgnData(end - n, (INT)n, &ok), Ok);
+        if (ok) GdipDeleteRegion(ok);
+        VirtualFree(pg, 0, MEM_RELEASE);
+    }
+    EXPECT(GdipCreateRegionRgnData(NULL, (INT)n, &bad), InvalidParameter);
+    EXPECT(GdipCreateRegionRgnData(d, (INT)n, NULL), InvalidParameter);
+    EXPECT(GdipCreateRegionRgnData(d, 0, &bad), InvalidParameter);
+    EXPECT(GdipCreateRegionRgnData(d, -1, &bad), InvalidParameter);
+    BYTE *m = malloc(n);
+    memcpy(m, d, n); m[11] ^= 0x01;   /* the version (0xdac01002) */
+    EXPECT(GdipCreateRegionRgnData(m, (INT)n, &bad), InvalidParameter);
+    memcpy(m, d, n); m[16] = 9;      /* an unknown node */
+    EXPECT(GdipCreateRegionRgnData(m, (INT)n, &bad), InvalidParameter);
+    free(m);
+    CHECK(bad == (GpRegion *)0xdeadbeef);
+    free(d);
+    /* a rect with NaN, a path claiming more points than it has, a relative path */
+    BYTE nr[36] = { 0 };
+    DWORD hh[5] = { 28, 0, 0xdbc01002, 0, 0x10000000 };
+    REAL nv[4] = { NAN, 0, 1, 1 };
+    memcpy(nr, hh, 20); memcpy(nr + 20, nv, 16);
+    EXPECT(GdipCreateRegionRgnData(nr, 36, &bad), InvalidParameter);
+    BYTE np[44] = { 0 };
+    DWORD ph[8] = { 36, 0, 0xdbc01002, 0, 0x10000001, 20, 0xdbc01001, 0x10000000 };
+    memcpy(np, ph, 32);
+    EXPECT(GdipCreateRegionRgnData(np, 44, &bad), InvalidParameter);
+    ph[7] = 1; ph[5] = 20;
+    DWORD fl8 = 0x0800;
+    memcpy(np, ph, 32); memcpy(np + 32, &fl8, 4);
+    EXPECT(GdipCreateRegionRgnData(np, 44, &bad), InvalidParameter);
+    CHECK(bad == (GpRegion *)0xdeadbeef);
+    /* the data's own size wins over a larger buffer */
+    d = region_data(pr, &n);
+    BYTE *big = calloc(1, n + 64);
+    memcpy(big, d, n);
+    GpRegion *ok = NULL;
+    EXPECT(GdipCreateRegionRgnData(big, (INT)n + 64, &ok), Ok);
+    if (ok) GdipDeleteRegion(ok);
+    free(big); free(d);
+    /* a deep chain built by the API: written and read back without recursion */
+    run_bounded(deep_rgn_data, NULL, 256 * 1024, 30000);
+    run_bounded(deep_rgn_data, (void *)1, 256 * 1024, 30000);
+    /* two regions absorbing each other: a shared tree that expands exponentially is refused, quickly */
+    GpRegion *a = NULL, *b = NULL;
+    GpRectF ra = { 0, 0, 10, 10 }, rb = { 5, 5, 10, 10 };
+    GdipCreateRegionRect(&ra, &a);
+    GdipCreateRegionRect(&rb, &b);
+    for (int i = 0; i < 60; i++) { GdipCombineRegionRegion(a, b, CombineModeUnion); GdipCombineRegionRegion(b, a, CombineModeUnion); }
+    DWORD t0 = GetTickCount();
+    EXPECT(GdipGetRegionDataSize(a, &n), OutOfMemory);
+    if (GetTickCount() - t0 > 5000) { printf("FAIL: GetRegionDataSize of a shared tree took %lu ms\n", GetTickCount() - t0); fails++; }
+    GdipDeleteRegion(a);
+    GdipDeleteRegion(b);
+    GdipDeletePath(p);
+    GdipDeleteRegion(pr);
+    GdipDeleteRegion(pr2);
+    GdipDeleteRegion(r);
+}
+
 static void test_bounded(void)
 {
     run_bounded(huge_arcs, NULL, 0, 20000);
@@ -3297,6 +3549,7 @@ int main(void)
     test_regions();
     test_clip();
     test_bounded();
+    test_region_data();
     GdiplusShutdown(tok);
     RemoveDirectoryW(dir);
     if (!fails) printf("GDIPLUS OK\n");

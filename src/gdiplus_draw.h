@@ -237,6 +237,8 @@ void flatten(const GpPath &p, const GpMatrix &m, REAL tol, std::vector<Poly> &fi
 /* the arc of the ellipse (x, y, w, h) from start sweeping sweep degrees as Bezier points (first point included) */
 void arc_beziers(REAL x, REAL y, REAL w, REAL h, REAL start, REAL sweep, std::vector<GpPointF> &out);
 bool path_bounds(const GpPath &p, const GpMatrix *m, GpRectF *r);
+/* a type sequence GdipCreatePath2 accepts (else it makes an empty path) */
+bool path_types_valid(const BYTE *t, INT n);
 
 /* regions (gdiplus_region.cpp) */
 RTree rn_rect(REAL x, REAL y, REAL w, REAL h);

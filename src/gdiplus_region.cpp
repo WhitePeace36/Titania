@@ -674,6 +674,197 @@ template<class R> static GpStatus scans(GpRegion *r, R *out, INT *n, GpMatrix *m
 }
 static WINAPI GpStatus tt_GdipGetRegionScans(GpRegion *r, GpRectF *out, INT *n, GpMatrix *m) { return scans(r, out, n, m); }
 static WINAPI GpStatus tt_GdipGetRegionScansI(GpRegion *r, GpRect *out, INT *n, GpMatrix *m) { return scans(r, out, n, m); }
+
+/* ================================================================== region data (GdipGetRegionData, GdipCreateRegionRgnData)
+ * Windows' format: a header { DWORD size (of what follows the first two fields), DWORD checksum (CRC-32 of what follows
+ * it), DWORD version 0xdbc01002, DWORD child count (2 per combine) } and the nodes in prefix order: a combine node is
+ * its CombineMode (1..5) followed by its left and right operand, a leaf is RegionDataRect + x, y, w, h (REAL),
+ * RegionDataPath + DWORD size + an EMF+ path (version, count, flags, points as REAL or, flag 0x4000, as int16_t pairs,
+ * types, padding to 4 bytes), RegionDataEmptyRect or RegionDataInfiniteRect. The tree written is Titania's (already
+ * simplified, operands possibly swapped with Exclude <-> Complement): the same region, not always the same nodes as
+ * the sequence of calls that built it would give on Windows. */
+namespace {
+enum : DWORD { RGN_VERSION = 0xdbc01002, RGNDATA_RECT = 0x10000000, RGNDATA_PATH = 0x10000001, RGNDATA_EMPTY = 0x10000002,
+               RGNDATA_INFINITE = 0x10000003, PATH_COMPRESSED = 0x4000, PATH_RELATIVE = 0x0800 };
+const size_t RGNDATA_NODES = 1 << 24;   /* expanded nodes (shared subtrees count each time): a bound on size and work */
+bool int16_path(const GpPath &p)
+{
+    for (const GpPointF &q : p.pts)
+        if (!(q.X >= -32768 && q.X <= 32767 && q.Y >= -32768 && q.Y <= 32767) || q.X != (REAL)(INT)q.X || q.Y != (REAL)(INT)q.Y) return false;
+    return true;
+}
+uint64_t path_data_size(const GpPath &p)
+{
+    uint64_t n = p.pts.size();
+    return (12 + n * (int16_path(p) ? 4 : 8) + n + 3) & ~(uint64_t)3;
+}
+/* the nodes of t in prefix order, iteratively; false: more than RGNDATA_NODES */
+template<class F> bool prefix_walk(const RTree &t, F f)
+{
+    std::vector<const RNode *> st{ t.get() };
+    size_t budget = RGNDATA_NODES;
+    while (!st.empty()) {
+        const RNode *n = st.back();
+        st.pop_back();
+        if (!budget--) return false;
+        f(n);
+        if (n->kind == RN_COMBINE) { st.push_back(n->b.get()); st.push_back(n->a.get()); }
+    }
+    return true;
+}
+/* the whole size of t's data; 0: too large */
+uint64_t region_data_size(const RTree &t, DWORD *children)
+{
+    uint64_t sz = 16;
+    DWORD ch = 0;
+    bool ok = prefix_walk(t, [&](const RNode *n) {
+        switch (n->kind) {
+        case RN_COMBINE: sz += 4; ch += 2; break;
+        case RN_RECT: sz += 20; break;
+        case RN_PATH: sz += 8 + path_data_size(n->path); break;
+        default: sz += 4; break;
+        }
+    });
+    if (!ok || sz > 0x7fffffff) return 0;
+    if (children) *children = ch;
+    return sz;
+}
+DWORD crc32(const BYTE *p, size_t n)
+{
+    DWORD c = 0xffffffff;
+    for (size_t i = 0; i < n; i++) {
+        c ^= p[i];
+        for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xedb88320 & (0 - (c & 1)));
+    }
+    return ~c;
+}
+void put32(BYTE *&w, DWORD v) { memcpy(w, &v, 4); w += 4; }
+void putf(BYTE *&w, REAL v) { memcpy(w, &v, 4); w += 4; }
+}
+static WINAPI GpStatus tt_GdipGetRegionDataSize(GpRegion *r, UINT *size)
+{
+    if (!r || !size) return InvalidParameter;
+    uint64_t sz = region_data_size(r->t, nullptr);
+    if (!sz) return OutOfMemory;
+    *size = (UINT)sz;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetRegionData(GpRegion *r, BYTE *buf, UINT size, UINT *needed)
+{
+    if (!r || !buf || !size) return InvalidParameter;
+    DWORD children = 0;
+    uint64_t sz = region_data_size(r->t, &children);
+    if (!sz) return OutOfMemory;
+    if (size < sz) { if (needed) *needed = size; return InsufficientBuffer; }   /* Windows reports the size given */
+    BYTE *w = buf;
+    put32(w, (DWORD)sz - 8); put32(w, 0); put32(w, RGN_VERSION); put32(w, children);
+    prefix_walk(r->t, [&](const RNode *n) {
+        switch (n->kind) {
+        case RN_COMBINE: put32(w, (DWORD)n->op); break;
+        case RN_RECT: put32(w, RGNDATA_RECT); putf(w, n->rc.X); putf(w, n->rc.Y); putf(w, n->rc.Width); putf(w, n->rc.Height); break;
+        case RN_EMPTY: put32(w, RGNDATA_EMPTY); break;
+        case RN_INFINITE: put32(w, RGNDATA_INFINITE); break;
+        case RN_PATH: {
+            const GpPath &p = n->path;
+            DWORD cnt = (DWORD)p.pts.size(), psz = (DWORD)path_data_size(p);
+            bool c16 = int16_path(p);
+            BYTE *start = w + 8;
+            /* the EMF+ path object (version, count, point flags, points, types) has no fill mode field: the record or
+             * the reader decides it (Wine's EMF+ reader too makes FillModeAlternate paths), so a FillModeWinding path's
+             * region comes back from its data with the alternate rule, as on Windows */
+            put32(w, RGNDATA_PATH); put32(w, psz);
+            put32(w, 0xdbc01001); put32(w, cnt); put32(w, c16 ? (DWORD)PATH_COMPRESSED : 0);
+            for (const GpPointF &q : p.pts) {
+                if (c16) { int16_t xy[2] = { (int16_t)q.X, (int16_t)q.Y }; memcpy(w, xy, 4); w += 4; }
+                else { putf(w, q.X); putf(w, q.Y); }
+            }
+            if (cnt) memcpy(w, p.types.data(), cnt);
+            w += cnt;
+            while (w < start + psz) *w++ = 0;
+            break;
+        }
+        }
+    });
+    DWORD crc = crc32(buf + 8, (size_t)sz - 8);
+    memcpy(buf + 4, &crc, 4);
+    if (needed) *needed = (UINT)sz;
+    return Ok;
+}
+/* parses Windows' region data (iteratively: the data decides the depth) */
+static GpStatus parse_region_data(const BYTE *d, size_t n, RTree &out)
+{
+    DWORD hdr[4];
+    if (n < 16) return InvalidParameter;
+    memcpy(hdr, d, 16);
+    if ((hdr[2] & 0xfffff000) != 0xdbc01000) return InvalidParameter;
+    if ((uint64_t)hdr[0] + 8 < n) n = (size_t)hdr[0] + 8;   /* the data's own size, when smaller than the buffer */
+    size_t pos = 16;
+    auto get32 = [&](DWORD &v) { if (n - pos < 4) return false; memcpy(&v, d + pos, 4); pos += 4; return true; };
+    auto getf = [&](REAL &v) { DWORD u; if (!get32(u)) return false; memcpy(&v, &u, 4); return isfinite(v) != 0; };
+    struct Frame { int op; RTree left; bool has_left; };
+    std::vector<Frame> st;
+    for (;;) {
+        DWORD type;
+        if (!get32(type)) return InvalidParameter;
+        RTree leaf;
+        if (type >= CombineModeIntersect && type <= CombineModeComplement) {
+            if (st.size() >= RGNDATA_NODES) return InvalidParameter;
+            st.push_back({ (int)type, nullptr, false });
+            continue;
+        }
+        switch (type) {
+        case RGNDATA_RECT: {
+            REAL r[4];
+            for (REAL &v : r) if (!getf(v)) return InvalidParameter;
+            leaf = rn_rect(r[0], r[1], r[2], r[3]);
+            break;
+        }
+        case RGNDATA_EMPTY: leaf = rn_empty(); break;
+        case RGNDATA_INFINITE: leaf = rn_infinite(); break;
+        case RGNDATA_PATH: {
+            DWORD psz, ver, cnt, flags;
+            if (!get32(psz) || psz > n - pos || psz < 12) return InvalidParameter;
+            size_t end = pos + psz;
+            if (!get32(ver) || !get32(cnt) || !get32(flags) || (ver & 0xfffff000) != 0xdbc01000 || (flags & PATH_RELATIVE)) return InvalidParameter;
+            size_t ps = flags & PATH_COMPRESSED ? 4 : 8;
+            if (cnt > (end - pos) / (ps + 1)) return InvalidParameter;
+            GpPath p;
+            p.pts.resize(cnt);
+            for (DWORD i = 0; i < cnt; i++) {
+                if (ps == 4) { int16_t xy[2]; memcpy(xy, d + pos, 4); p.pts[i] = { (REAL)xy[0], (REAL)xy[1] }; pos += 4; }
+                else if (!getf(p.pts[i].X) || !getf(p.pts[i].Y)) return InvalidParameter;
+            }
+            p.types.assign(d + pos, d + pos + cnt);
+            pos = end;
+            if (cnt && path_types_valid(p.types.data(), (INT)cnt)) {
+                p.types[0] = (BYTE)((p.types[0] & ~PathPointTypePathTypeMask) | PathPointTypeStart);
+            } else {   /* like GdipCreatePath2: an invalid sequence gives an empty path */
+                p.pts.clear(); p.types.clear();
+            }
+            leaf = rn_path(p);
+            break;
+        }
+        default: return InvalidParameter;
+        }
+        /* a complete operand: the left one of its combine, or with the left one done, the combine itself */
+        for (;;) {
+            if (st.empty()) { out = std::move(leaf); return Ok; }
+            Frame &f = st.back();
+            if (!f.has_left) { f.left = std::move(leaf); f.has_left = true; break; }
+            leaf = rn_combine(f.left, leaf, f.op);
+            st.pop_back();
+        }
+    }
+}
+static WINAPI GpStatus tt_GdipCreateRegionRgnData(const BYTE *d, INT size, GpRegion **out)
+{
+    if (!d || !out || size <= 0) return InvalidParameter;
+    RTree t;
+    GpStatus st = parse_region_data(d, (size_t)size, t);
+    if (st != Ok) return st;
+    *out = new GpRegion{ t };
+    return Ok;
+}
 static WINAPI GpStatus tt_GdipGetRegionHRgn(GpRegion *r, GpGraphics *g, HANDLE *out)
 {
     if (!r || !out) return InvalidParameter; GP_LOCK(g);
@@ -904,6 +1095,7 @@ TT_EXPORTS("gdiplus", gdiplus_region,
     TT_X(GdipGetRegionBounds), TT_X(GdipGetRegionBoundsI), TT_X(GdipIsEmptyRegion), TT_X(GdipIsInfiniteRegion), TT_X(GdipIsEqualRegion),
     TT_X(GdipIsVisibleRegionPoint), TT_X(GdipIsVisibleRegionPointI), TT_X(GdipIsVisibleRegionRect), TT_X(GdipIsVisibleRegionRectI),
     TT_X(GdipGetRegionScansCount), TT_X(GdipGetRegionScans), TT_X(GdipGetRegionScansI), TT_X(GdipGetRegionHRgn),
+    TT_X(GdipGetRegionDataSize), TT_X(GdipGetRegionData), TT_X(GdipCreateRegionRgnData),
     TT_X(GdipTransformRegion), TT_X(GdipTranslateRegion), TT_X(GdipTranslateRegionI), TT_X(GdipFillRegion),
     TT_X(GdipSetClipRect), TT_X(GdipSetClipRectI), TT_X(GdipSetClipPath), TT_X(GdipSetClipRegion), TT_X(GdipSetClipHrgn),
     TT_X(GdipSetClipGraphics), TT_X(GdipResetClip), TT_X(GdipGetClip), TT_X(GdipGetClipBounds), TT_X(GdipGetClipBoundsI),

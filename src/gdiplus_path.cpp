@@ -200,6 +200,7 @@ static bool types_valid(const BYTE *t, INT n)
     }
     return bez % 3 == 0;
 }
+bool gp::path_types_valid(const BYTE *t, INT n) { return types_valid(t, n); }
 static WINAPI GpStatus tt_GdipCreatePath2(const GpPointF *pts, const BYTE *types, INT n, INT fill, GpPath **out)
 {
     if (!pts || !types || !out) return InvalidParameter;
