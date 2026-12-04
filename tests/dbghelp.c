@@ -345,6 +345,39 @@ static void test_imagehlp(void)
     CHECK(mfcsw(wpath, &hs3, &cs3) == 0 && hs3 == hs1 && cs3 == cs1);
     CHECK(mfcs("C:\\no\\such\\file.exe", &hs3, &cs3) == 1 /* CHECKSUM_OPEN_FAILURE */);
     CHECK(mfcsw(L"C:\\no\\such\\file.exe", &hs3, &cs3) == 1);
+    /* the symbol functions Windows' imagehlp forwards to dbghelp: the same functions (review 231 L4; older i386 games
+     * import SymGetSymFromAddr & co. from imagehlp) */
+    static const char *const fwd[] = { "SymInitialize", "SymCleanup", "SymSetOptions", "SymGetOptions", "SymSetSearchPath",
+        "SymGetSearchPath", "SymLoadModule", "SymLoadModule64", "SymUnloadModule", "SymUnloadModule64", "SymGetModuleBase",
+        "SymGetModuleBase64", "SymGetModuleInfo64", "SymGetModuleInfoW64", "SymFunctionTableAccess", "SymFunctionTableAccess64",
+        "SymFromAddr", "SymFromName", "SymGetSymFromAddr", "SymGetSymFromAddr64", "SymGetSymFromName64", "SymEnumSymbols",
+        "SymEnumSymbolsW", "SymGetLineFromAddr", "SymGetLineFromAddr64", "SymRegisterCallback64", "UnDecorateSymbolName",
+        "StackWalk", "StackWalk64", "EnumerateLoadedModules", "EnumerateLoadedModules64", "EnumerateLoadedModulesW64",
+        "ImageNtHeader", "ImageDirectoryEntryToData", "ImageDirectoryEntryToDataEx", "ImageRvaToSection", "ImageRvaToVa",
+        "GetTimestampForLoadedLibrary", "MakeSureDirectoryPathExists", "ImagehlpApiVersion", "ImagehlpApiVersionEx" };
+    HMODULE dh = LoadLibraryA("dbghelp.dll");
+    for (size_t i = 0; i < sizeof fwd / sizeof *fwd; i++) {
+        FARPROC a = GetProcAddress(ih, fwd[i]), b = GetProcAddress(dh, fwd[i]);
+        if (!a || a != b) { printf("imagehlp!%s %p, dbghelp %p\n", fwd[i], (void *)a, (void *)b); CHECK(a && a == b); }
+    }
+    /* through imagehlp: this program's export, the 32-bit form */
+    typedef BOOL (WINAPI *init_t)(HANDLE, const char *, BOOL);
+    typedef BOOL (WINAPI *clean_t)(HANDLE);
+    init_t init = (init_t)GetProcAddress(ih, "SymInitialize");
+    clean_t clean = (clean_t)GetProcAddress(ih, "SymCleanup");
+    symaddr32_fn get = (symaddr32_fn)GetProcAddress(ih, "SymGetSymFromAddr");
+    ULONG_PTR two = (ULONG_PTR)dbg_exported_two;
+    HANDLE me = OpenProcess(PROCESS_ALL_ACCESS, FALSE, GetCurrentProcessId());   /* a session of its own */
+    if (me && init && clean && get && (ULONG_PTR)(DWORD)two == two) {
+        CHECK(init(me, NULL, TRUE));
+        char sb[sizeof(struct sym32) + 64]; struct sym32 *sy = (struct sym32 *)sb; DWORD disp = 0xdeadbeef;
+        memset(sb, 0xcc, sizeof sb); sy->SizeOfStruct = sizeof *sy; sy->MaxNameLength = 64;
+        CHECK(get(me, (DWORD)two + 1, &disp, sy) && !strcmp(sy->Name, "dbg_exported_two") && disp == 1);
+        CHECK(clean(me));
+        SetLastError(0xdeadbeef);   /* the session is gone */
+        CHECK(!get(me, (DWORD)two, &disp, sy));
+    }
+    if (me) CloseHandle(me);
 }
 
 int main(void)
