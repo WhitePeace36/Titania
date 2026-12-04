@@ -1217,6 +1217,7 @@ char  *tt_u2a(const char *s, int len, unsigned cp);   /* UTF-8 -> malloc'd code 
 /* a locale's ("ja-JP", "de_DE.UTF-8") OEM and ANSI code page as Windows pairs them: 65001 when Unicode-only */
 unsigned tt_locale_oem_cp(const char *locale);
 unsigned tt_locale_ansi_cp(const char *locale);
+void tt_system_code_pages(unsigned *acp, unsigned *oem);   /* the system's: TITANIA_LOCALE, LC_ALL, LC_CTYPE, LANG, TITANIA_ACP; no manifest */
 /* a DBCS lead byte of the ANSI code page (IsDBCSLeadByte) */
 bool tt_acp_lead(unsigned char b);
 bool tt_acp_dbcs(void);                              /* the ANSI code page is a double-byte one (932, 936, 949, 950, 1361) */
