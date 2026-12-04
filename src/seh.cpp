@@ -76,6 +76,8 @@ static RUNTIME_FUNCTION *search_table(RUNTIME_FUNCTION *t, DWORD n, DWORD rva)
     return NULL;
 }
 
+static __thread volatile sig_atomic_t in_fatal_crash;
+
 static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_code)
 {
     *known_code = false;
@@ -85,7 +87,7 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
         *known_code = true;
         *base = (DWORD64)m->base;
         if (m->pdata) fe = search_table(m->pdata, m->npdata, (DWORD)(pc - *base));
-    } else if (__atomic_load_n(&dyn_tables, __ATOMIC_ACQUIRE)) {   /* no JIT tables: no lock (host frames) */
+    } else if (!in_fatal_crash && __atomic_load_n(&dyn_tables, __ATOMIC_ACQUIRE)) {   /* no JIT tables / fatal crash: no lock or JIT callback */
         pthread_mutex_lock(&dyn_lock);
         for (dyn_table *d = dyn_tables; d; d = d->next) {
             if (pc < d->start || pc >= d->end) continue;
@@ -1290,7 +1292,16 @@ static _Unwind_Reason_Code host_frame(struct _Unwind_Context *uc, void *arg)
         w->found = true;
         return _URC_END_OF_STACK;
     }
-    { Dl_info di; if (*w->len < w->cap - 80 && dladdr((void *)ip, &di)) *w->len += snprintf(w->line + *w->len, w->cap - *w->len, " <%s:%#lx %s>", strrchr(di.dli_fname, 0x2f) ? strrchr(di.dli_fname, 0x2f) + 1 : di.dli_fname, (unsigned long)(ip - (DWORD64)di.dli_fbase), di.dli_sname ? di.dli_sname : ""); }
+    {
+        Dl_info di;
+        if (*w->len < w->cap - 80 && dladdr((void *)ip, &di) && di.dli_fname) {
+            const char *fn = strrchr(di.dli_fname, 0x2f);
+            int r = snprintf(w->line + *w->len, (size_t)(w->cap - *w->len), " <%s:%#lx %s>",
+                             fn ? fn + 1 : di.dli_fname, (unsigned long)(ip - (DWORD64)di.dli_fbase),
+                             di.dli_sname ? di.dli_sname : "");
+            if (r > 0) *w->len += r < w->cap - *w->len ? r : w->cap - *w->len - 1;
+        }
+    }
     w->prev_cfa = (DWORD64)_Unwind_GetCFA(uc);
     return _URC_NO_REASON;
 }
@@ -1299,8 +1310,10 @@ static void pe_frames(CONTEXT ctx, char *line, int *len, int cap)
 {
     for (int depth = 0; depth < 24 && *len < cap - 64; depth++) {
         tt_module *m = tt_find_module_by_addr((void *)ctx.Rip);
-        if (m) *len += snprintf(line + *len, cap - *len, " %s+%#llx", m->name, (unsigned long long)(ctx.Rip - (DWORD64)m->base));
-        else *len += snprintf(line + *len, cap - *len, " %#llx", (unsigned long long)ctx.Rip);
+        int r;
+        if (m) r = snprintf(line + *len, (size_t)(cap - *len), " %s+%#llx", m->name, (unsigned long long)(ctx.Rip - (DWORD64)m->base));
+        else r = snprintf(line + *len, (size_t)(cap - *len), " %#llx", (unsigned long long)ctx.Rip);
+        if (r > 0) *len += r < cap - *len ? r : cap - *len - 1;
         DWORD64 base; bool known;
         lookup_entry(ctx.Rip, &base, &known);
         if (!known) break;
@@ -1329,8 +1342,19 @@ static void stackdump_handler(int sig, siginfo_t *si, void *ucv)
     pe_frames(ctx, line, &len, (int)sizeof line);
     tt_log("%s\n", line);
 }
+namespace tt_process { int tt_log_fd(void); }
 static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc)
 {
+    /* Guard against re-entry (SA_NODEFER is set on fault_handler): if logging itself faults
+     * (e.g. corrupt host heap/state), never recurse infinitely. */
+    if (in_fatal_crash) {
+        static const char msg[] = "titania: fatal signal while logging host crash, aborting\n";
+        int fd = tt_process::tt_log_fd();
+        if (fd >= 0 && fd != 2 && write(fd, msg, sizeof msg - 1) < 0) {}
+        if (write(2, msg, sizeof msg - 1) < 0) {}
+        _exit(128 + sig);
+    }
+    in_fatal_crash = 1;
     DWORD64 pc = (DWORD64)uc->uc_mcontext.gregs[REG_RIP];
     DWORD64 rsp = (DWORD64)uc->uc_mcontext.gregs[REG_RSP];
     Dl_info di = {};

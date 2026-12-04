@@ -1679,53 +1679,107 @@ void tt_relay_note(const char *name)
     __atomic_store_n(&r->tids[k], (uint32_t)syscall(SYS_gettid), __ATOMIC_RELAXED);
     __atomic_store_n(&r->names[k], name, __ATOMIC_RELEASE);
 }
-/* thread tid's most recent relayed calls (at most n), without the very frequent ones, after head */
+namespace tt_process { int tt_log_fd(void); }
+static size_t relay_append_str(char *buf, size_t cap, size_t pos, const char *s)
+{
+    if (!s) return pos;
+    while (*s && pos + 1 < cap) buf[pos++] = *s++;
+    return pos;
+}
+static size_t relay_append_u32(char *buf, size_t cap, size_t pos, uint32_t v)
+{
+    char d[16];
+    int k = 0;
+    do { d[k++] = (char)('0' + v % 10); v /= 10; } while (v);
+    while (k > 0 && pos + 1 < cap) buf[pos++] = d[--k];
+    return pos;
+}
+static void relay_write_line(int fd, uint32_t caller_tid, const char *text, size_t n)
+{
+    char out[1100];
+    size_t p = 0;
+    p = relay_append_str(out, sizeof out, p, "[titania:");
+    p = relay_append_u32(out, sizeof out, p, caller_tid);
+    p = relay_append_str(out, sizeof out, p, "] ");
+    size_t room = sizeof out - p - 1;
+    if (n > room) n = room;
+    if (n) { memcpy(out + p, text, n); p += n; }
+    out[p++] = '\n';
+    if (write(fd, out, p) < 0) {}
+}
+/* thread tid's most recent relayed calls (at most n), without the very frequent ones, after head.
+ * Async-signal-safe (fixed stack buffers, write(2) only): called from fatal crash / __fastfail handlers
+ * where glibc malloc/heap may already be corrupted. */
 static void relay_dump_tid(uint32_t tid, int n, const char *head)
 {
     static const char *const noise[] = { "!GetLastError", "!SetLastError", "SRWLock", "!timeGetTime", "!FlsGetValue", "!TlsGetValue", "!TlsSetValue",
         "!GetCurrentThreadId", "!GetCurrentProcessId", "!InitOnceExecuteOnce", "CriticalSection", "!QueryPerformanceCounter", "ConditionVariable",
         "!GetTickCount", "!HeapAlloc", "!HeapFree", "!HeapReAlloc", "!HeapSize", "!GetProcessHeap", "!RtlCaptureStackBackTrace", "!FlsSetValue" };
-    uint64_t end = __atomic_load_n(&relay->idx, __ATOMIC_ACQUIRE);
-    std::vector<const char *> picked;
-    for (uint64_t i = end; i > 0 && end - i < 4096 && (int)picked.size() < n; i--) {
+    enum { MAX_PICK = 300 };
+    relay_ring *r = __atomic_load_n(&relay, __ATOMIC_ACQUIRE);
+    if (!r || n <= 0) return;
+    if (n > MAX_PICK) n = MAX_PICK;
+    uint64_t end = __atomic_load_n(&r->idx, __ATOMIC_ACQUIRE);
+    const char *picked[MAX_PICK];
+    int npicked = 0;
+    for (uint64_t i = end; i > 0 && end - i < 4096 && npicked < n; i--) {
         uint64_t k = (i - 1) & 4095;
-        const char *nm = relay->names[k];
-        if (!nm || relay->tids[k] != tid) continue;
+        const char *nm = __atomic_load_n(&r->names[k], __ATOMIC_ACQUIRE);
+        if (!nm || __atomic_load_n(&r->tids[k], __ATOMIC_RELAXED) != tid) continue;
         bool skip = false;
         for (const char *z : noise) if (strstr(nm, z)) { skip = true; break; }
-        if (!skip) picked.push_back(nm);
+        if (!skip) picked[npicked++] = nm;
     }
-    std::string line = head;
-    for (size_t i = picked.size(); i > 0; i--) {
-        line += ' '; line += picked[i - 1];
-        if (line.size() > 900) { tt_log("%s\n", line.c_str()); line = "  "; }
+    int fd = tt_process::tt_log_fd();
+    if (fd < 0) fd = 2;
+    uint32_t caller_tid = (uint32_t)syscall(SYS_gettid);
+    char line[1024];
+    size_t len = relay_append_str(line, sizeof line, 0, head);
+    for (int i = npicked; i > 0; i--) {
+        const char *nm = picked[i - 1];
+        size_t nlen = strlen(nm);
+        if (len > 2 && len + 1 + nlen >= sizeof line) {
+            relay_write_line(fd, caller_tid, line, len);
+            len = relay_append_str(line, sizeof line, 0, "  ");
+        }
+        len = relay_append_str(line, sizeof line, len, " ");
+        len = relay_append_str(line, sizeof line, len, nm);
+        if (len > 900) {
+            relay_write_line(fd, caller_tid, line, len);
+            len = relay_append_str(line, sizeof line, 0, "  ");
+        }
     }
-    tt_log("%s\n", line.c_str());
+    relay_write_line(fd, caller_tid, line, len);
 }
 /* the calling thread's most recent relayed calls, without the very frequent ones */
 void tt_relay_dump(int n)
 {
-    if (!relay) return;
+    if (!__atomic_load_n(&relay, __ATOMIC_ACQUIRE)) return;
     relay_dump_tid((uint32_t)syscall(SYS_gettid), n, "relay, this thread (oldest first):");
 }
 /* the same for every thread in the ring, the most recently active first (at most 32 threads) */
 void tt_relay_dump_all(int n)
 {
-    if (!relay) return;
+    relay_ring *r = __atomic_load_n(&relay, __ATOMIC_ACQUIRE);
+    if (!r) return;
     uint32_t me = (uint32_t)syscall(SYS_gettid), tids[32];
     int nt = 0;
-    uint64_t end = __atomic_load_n(&relay->idx, __ATOMIC_ACQUIRE);
+    uint64_t end = __atomic_load_n(&r->idx, __ATOMIC_ACQUIRE);
     for (uint64_t i = end; i > 0 && end - i < 4096 && nt < 32; i--) {
         uint64_t k = (i - 1) & 4095;
-        uint32_t t = relay->tids[k];
-        if (!relay->names[k] || t == me) continue;
+        const char *nm = __atomic_load_n(&r->names[k], __ATOMIC_ACQUIRE);
+        uint32_t t = __atomic_load_n(&r->tids[k], __ATOMIC_RELAXED);
+        if (!nm || t == me) continue;
         int j = 0;
         while (j < nt && tids[j] != t) j++;
         if (j == nt) tids[nt++] = t;
     }
     for (int j = 0; j < nt; j++) {
         char head[80];
-        snprintf(head, sizeof head, "relay, thread %u (oldest first):", tids[j]);
+        size_t hp = relay_append_str(head, sizeof head, 0, "relay, thread ");
+        hp = relay_append_u32(head, sizeof head, hp, tids[j]);
+        hp = relay_append_str(head, sizeof head, hp, " (oldest first):");
+        head[hp] = '\0';
         relay_dump_tid(tids[j], n, head);
     }
 }

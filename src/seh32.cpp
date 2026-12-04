@@ -546,7 +546,16 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
             g[REG_EFL] &= ~(greg_t)0x100;
             return;
         }
-        if (pe_thread && tt_debug) tt_log("fatal signal %d in host code at %#lx (addr %p)\n", sig, (unsigned long)pc, si->si_addr);
+        if (pe_thread && tt_debug) {
+            static __thread volatile sig_atomic_t in_fatal;
+            if (in_fatal) {
+                static const char msg[] = "titania: fatal signal while logging host crash, aborting\n";
+                if (write(2, msg, sizeof msg - 1) < 0) {}
+                _exit(128 + sig);
+            }
+            in_fatal = 1;
+            tt_log("fatal signal %d in host code at %#lx (addr %p)\n", sig, (unsigned long)pc, si->si_addr);
+        }
         sigaction(sig, &prev_actions[sig], NULL);
         return;
     }
