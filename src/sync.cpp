@@ -415,11 +415,36 @@ static WINAPI BOOL tt_SetHandleInformation(HANDLE h, DWORD m, DWORD f)
  * (refs 0) is skipped, and object_destroy removes its entry before freeing it. */
 static std::unordered_map<std::string, tt_object *> named_index;
 static pthread_mutex_t named_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Proton's lsteamclient signals the named manual-reset event "__wine_steamclient_GameOverlayActivated" while
+ * the Steam overlay is open; builtin xinput and dinput test this single byte with a relaxed atomic load
+ * (zero lock / syscall cost on input hot paths). Maintained under named_lock (registration) and plock (state). */
+uint8_t tt_steam_overlay_active;
+static tt_object *steam_overlay_ev;
+static bool is_steam_overlay_event(const tt_object *o)
+{
+    if (!o || o->type != TT_OBJ_EVENT || !o->name) return false;
+    const char *n = o->name;
+    if (!strncmp(n, "Global\\", 7)) n += 7;
+    else if (!strncmp(n, "Local\\", 6)) n += 6;
+    return !strcasecmp(n, "__wine_steamclient_GameOverlayActivated");
+}
+/* only the registered object counts: named_index holds one object per name (no per-op name compare) */
+static inline __attribute__((always_inline)) void overlay_sync(const tt_object *o, bool sig)
+{
+    if (__builtin_expect(o == __atomic_load_n(&steam_overlay_ev, __ATOMIC_RELAXED), 0))
+        __atomic_store_n(&tt_steam_overlay_active, sig ? 1 : 0, __ATOMIC_RELEASE);
+}
+
 void tt_named_register(tt_object *o)
 {
     if (!o || !o->name) return;
     pthread_mutex_lock(&named_lock);
-    named_index.emplace(o->name, o);   /* the first object of a name stays the one found */
+    auto [it, added] = named_index.emplace(o->name, o);   /* the first object of a name stays the one found */
+    if (added && is_steam_overlay_event(o)) {
+        __atomic_store_n(&steam_overlay_ev, o, __ATOMIC_RELEASE);
+        __atomic_store_n(&tt_steam_overlay_active, __atomic_load_n(&tt_evs(o)->signaled, __ATOMIC_ACQUIRE) ? 1 : 0, __ATOMIC_RELEASE);
+    }
     pthread_mutex_unlock(&named_lock);
 }
 static void named_unregister(tt_object *o)
@@ -427,6 +452,10 @@ static void named_unregister(tt_object *o)
     pthread_mutex_lock(&named_lock);
     auto it = named_index.find(o->name);
     if (it != named_index.end() && it->second == o) named_index.erase(it);
+    if (o == __atomic_load_n(&steam_overlay_ev, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&steam_overlay_ev, NULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&tt_steam_overlay_active, 0, __ATOMIC_RELEASE);
+    }
     pthread_mutex_unlock(&named_lock);
 }
 static tt_object *named_find(const char *name, int type)
@@ -449,12 +478,22 @@ tt_object *tt_named_insert(tt_object *o)
 {
     tt::ScopedLock l(named_lock);
     auto [it, added] = named_index.emplace(o->name, o);
-    if (added) return NULL;
+    if (added) {
+        if (is_steam_overlay_event(o)) {
+            __atomic_store_n(&steam_overlay_ev, o, __ATOMIC_RELEASE);
+            __atomic_store_n(&tt_steam_overlay_active, __atomic_load_n(&tt_evs(o)->signaled, __ATOMIC_ACQUIRE) ? 1 : 0, __ATOMIC_RELEASE);
+        }
+        return NULL;
+    }
     tt_object *ex = it->second;
     auto n = __atomic_load_n(&ex->refs, __ATOMIC_ACQUIRE);
     while (n > 0 && !__atomic_compare_exchange_n(&ex->refs, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
     if (n > 0) return ex;
     it->second = o;   /* the old one is being destroyed (its unregister skips an entry that is no longer its own) */
+    if (is_steam_overlay_event(o)) {
+        __atomic_store_n(&steam_overlay_ev, o, __ATOMIC_RELEASE);
+        __atomic_store_n(&tt_steam_overlay_active, __atomic_load_n(&tt_evs(o)->signaled, __ATOMIC_ACQUIRE) ? 1 : 0, __ATOMIC_RELEASE);
+    }
     return NULL;
 }
 
@@ -696,7 +735,7 @@ static TT_AI bool own_unlink(tt_thread *t, tt_object *o)   /* true: the caller d
 static TT_AI void satisfy(tt_object *o, pid_t tid, tt_thread *t)
 {
     switch (o->type) {
-    case TT_OBJ_EVENT: if (!tt_evs(o)->manual) tt_evs(o)->signaled = false; break;
+    case TT_OBJ_EVENT: if (!tt_evs(o)->manual) { tt_evs(o)->signaled = false; overlay_sync(o, false); } break;
     case TT_OBJ_TIMER: if (!tt_tms(o)->manual) tt_tms(o)->signaled = false; break;   /* synchronization timer */
     case TT_OBJ_MUTEX: {
         tt_mutex_state *m = tt_mxs(o);
@@ -769,7 +808,12 @@ void tt_obj_wake(tt_object *o)
 {
     if (o->type == TT_OBJ_TIMER) tt_timer_sync(o);   /* set or cancelled there: this process's timer list follows */
     olock(o);
-    if (o->wait_head) { plock(o); wake_locked(o); punlock(o); }
+    if (o->wait_head || __builtin_expect(o == __atomic_load_n(&steam_overlay_ev, __ATOMIC_RELAXED), 0)) {
+        plock(o);
+        if (o->type == TT_OBJ_EVENT) overlay_sync(o, tt_evs(o)->signaled);
+        if (o->wait_head) wake_locked(o);
+        punlock(o);
+    }
     ounlock(o);
 }
 
@@ -812,6 +856,7 @@ static WINAPI __attribute__((noinline)) void event_op_shared(tt_object *o, int o
     tt_evs(o)->signaled = op != 1;
     if (op != 1 && o->wait_head) wake_locked(o);
     if (op == 2) tt_evs(o)->signaled = false;
+    overlay_sync(o, tt_evs(o)->signaled);
     punlock(o);
     if (op != 1) ms_page_notify(o);
     ounlock(o);
@@ -825,6 +870,7 @@ bool tt_event_op_prev(tt_object *o, int op)
     tt_evs(o)->signaled = op != 1;
     if (op != 1 && o->wait_head) wake_locked(o);
     if (op == 2) tt_evs(o)->signaled = false;
+    overlay_sync(o, tt_evs(o)->signaled);
     punlock(o);
     if (o->sh && op != 1) ms_page_notify(o);
     ounlock(o);
@@ -841,7 +887,7 @@ void tt_event_reset(tt_object *o)
 static WINAPI bool signal_apply_locked(tt_object *o, tt_thread *me, DWORD *err, bool *freed)
 {
     switch (o->type) {
-    case TT_OBJ_EVENT: tt_evs(o)->signaled = true; return true;
+    case TT_OBJ_EVENT: tt_evs(o)->signaled = true; overlay_sync(o, true); return true;
     case TT_OBJ_SEMAPHORE: {
         tt_sem_state *s = tt_sms(o);
         if (s->count >= s->max) { *err = ERROR_TOO_MANY_POSTS; return false; }

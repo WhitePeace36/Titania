@@ -547,6 +547,19 @@ static void test_joystick(IDirectInput8A *di)
     int saw_trigger = 0, saw_pov = 0;
     for (DWORD i = 0; i < n; i++) { if (od[i].dwOfs == DIJOFS_BUTTON0 && od[i].dwData == 0x80) saw_trigger = 1; if (od[i].dwOfs == DIJOFS_POV(0)) saw_pov = 1; }
     CHECK(n >= 8 && saw_trigger && saw_pov);
+    /* Steam overlay active while stick is deflected: neutral state (centred axes, centred POV, buttons 0) and empty buffer */
+    {
+        HANDLE ov = CreateEventA(NULL, TRUE, TRUE, "__wine_steamclient_GameOverlayActivated");
+        CHECK(ov != NULL);
+        DIJOYSTATE2 ovs; memset(&ovs, 0x55, sizeof ovs);
+        CHECK_HR(IDirectInputDevice8_GetDeviceState(j, sizeof ovs, &ovs), DI_OK);
+        CHECK(ovs.lX == 0 && ovs.lY == 0 && ovs.lRz == 0 && ovs.rglSlider[0] == 0 &&
+              ovs.rgdwPOV[0] == 0xFFFFFFFF && ovs.rgbButtons[0] == 0 && ovs.rgbButtons[4] == 0);
+        DWORD ovn = 64;
+        CHECK_HR(IDirectInputDevice8_GetDeviceData(j, sizeof od[0], od, &ovn, 0), DI_OK);
+        CHECK(ovn == 0);
+        CloseHandle(ov);
+    }
     CHECK(wait_state(j, &s, 0));
     CHECK(s.lY == 0 && s.rgdwPOV[0] == 0xFFFFFFFF && s.rgbButtons[0] == 0 && s.rgbButtons[4] == 0);
 
@@ -921,6 +934,90 @@ static int test_gap(void)
     if (!fails) printf("DINPUT GAP OK\n");
     return fails;
 }
+/* ---- Steam overlay input gate (__wine_steamclient_GameOverlayActivated): keyboard + mouse ---- */
+static void test_overlay(IDirectInput8A *di)
+{
+    HWND hwnd = CreateWindowA("static", "ov", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, inst, NULL);
+    IDirectInputDevice8A *kb = NULL, *ms = NULL;
+    CHECK_HR(IDirectInput8_CreateDevice(di, &GUID_SysKeyboard, &kb, NULL), DI_OK);
+    CHECK_HR(IDirectInput8_CreateDevice(di, &GUID_SysMouse, &ms, NULL), DI_OK);
+    if (!kb || !ms) { if (kb) IDirectInputDevice8_Release(kb); if (ms) IDirectInputDevice8_Release(ms); DestroyWindow(hwnd); return; }
+    CHECK_HR(IDirectInputDevice8_SetDataFormat(kb, &c_dfDIKeyboard), DI_OK);
+    CHECK_HR(IDirectInputDevice8_SetDataFormat(ms, &c_dfDIMouse2), DI_OK);
+    CHECK_HR(IDirectInputDevice8_SetCooperativeLevel(kb, hwnd, DISCL_NONEXCLUSIVE | DISCL_BACKGROUND), DI_OK);
+    CHECK_HR(IDirectInputDevice8_SetCooperativeLevel(ms, hwnd, DISCL_NONEXCLUSIVE | DISCL_BACKGROUND), DI_OK);
+    DIPROPDWORD bs = { { sizeof bs, sizeof(DIPROPHEADER), 0, DIPH_DEVICE }, 32 };
+    CHECK_HR(IDirectInputDevice8_SetProperty(kb, DIPROP_BUFFERSIZE, &bs.diph), DI_OK);
+    CHECK_HR(IDirectInputDevice8_SetProperty(ms, DIPROP_BUFFERSIZE, &bs.diph), DI_OK);
+    HANDLE ke = CreateEventA(NULL, FALSE, FALSE, NULL);
+    CHECK_HR(IDirectInputDevice8_SetEventNotification(kb, ke), DI_OK);
+    CHECK_HR(IDirectInputDevice8_Acquire(kb), DI_OK);
+    CHECK_HR(IDirectInputDevice8_Acquire(ms), DI_OK);
+
+    HANDLE ov = CreateEventA(NULL, TRUE, FALSE, "__wine_steamclient_GameOverlayActivated");
+    CHECK(ov != NULL);
+    /* unsignaled: normal input works */
+    key('D', 0, 0);
+    BYTE ks[256];
+    CHECK_HR(IDirectInputDevice8_GetDeviceState(kb, sizeof ks, ks), DI_OK);
+    CHECK(ks[DIK_D] == 0x80);
+    CHECK(WaitForSingleObject(ke, 200) == WAIT_OBJECT_0);
+    /* activate overlay while D is held: GetDeviceState reports neutral, GetDeviceData still has the D press from before it */
+    CHECK(SetEvent(ov));
+    memset(ks, 0xcc, sizeof ks);
+    CHECK_HR(IDirectInputDevice8_GetDeviceState(kb, sizeof ks, ks), DI_OK);
+    CHECK(ks[DIK_D] == 0);
+    CHECK_HR(IDirectInputDevice8_GetDeviceState(kb, 255, ks), DIERR_INVALIDPARAM);
+    CHECK_HR(IDirectInputDevice8_GetDeviceState(kb, sizeof ks, NULL), E_POINTER);
+    DIDEVICEOBJECTDATA od[16]; DWORD n = 16;
+    CHECK_HR(IDirectInputDevice8_GetDeviceData(kb, sizeof od[0], od, &n, 0), DI_OK);
+    CHECK(n == 1 && od[0].dwOfs == DIK_D && od[0].dwData == 0x80);
+    /* input while overlay is open: ignored by GetDeviceState; presses are not buffered, but the release of D (held before
+     * the overlay) is, and signals the notification, so the game's D does not stay down */
+    ResetEvent(ke);
+    key('E', 0, 0); key('E', 0, KEYEVENTF_KEYUP); key('D', 0, KEYEVENTF_KEYUP);
+    INPUT mi[3] = {
+        { INPUT_MOUSE, .mi = { 25, -15, 0, MOUSEEVENTF_MOVE, 0, 0 } },
+        { INPUT_MOUSE, .mi = { 0, 0, 0, MOUSEEVENTF_LEFTDOWN, 0, 0 } },
+        { INPUT_MOUSE, .mi = { 0, 0, 0, MOUSEEVENTF_LEFTUP, 0, 0 } },
+    };
+    SendInput(3, mi, sizeof mi[0]);
+    CHECK(WaitForSingleObject(ke, 0) == WAIT_OBJECT_0);
+    n = 16;
+    CHECK_HR(IDirectInputDevice8_GetDeviceData(kb, sizeof od[0], od, &n, 0), DI_OK);
+    CHECK(n == 1 && od[0].dwOfs == DIK_D && od[0].dwData == 0);
+    DIMOUSESTATE2 mstate; memset(&mstate, 0xcc, sizeof mstate);
+    CHECK_HR(IDirectInputDevice8_GetDeviceState(ms, sizeof mstate, &mstate), DI_OK);
+    CHECK(mstate.lX == 0 && mstate.lY == 0 && mstate.rgbButtons[0] == 0);
+    n = 16;
+    CHECK_HR(IDirectInputDevice8_GetDeviceData(ms, sizeof od[0], od, &n, 0), DI_OK);
+    CHECK(n == 0);
+    /* close overlay: D was released during overlay (not stuck), relative mouse motion did not accumulate, overlay events were not buffered */
+    CHECK(ResetEvent(ov));
+    CHECK_HR(IDirectInputDevice8_GetDeviceState(kb, sizeof ks, ks), DI_OK);
+    CHECK(ks[DIK_D] == 0 && ks[DIK_E] == 0);
+    CHECK_HR(IDirectInputDevice8_GetDeviceState(ms, sizeof mstate, &mstate), DI_OK);
+    CHECK(mstate.lX == 0 && mstate.lY == 0 && mstate.rgbButtons[0] == 0);
+    n = 16;
+    CHECK_HR(IDirectInputDevice8_GetDeviceData(ms, sizeof od[0], od, &n, 0), DI_OK);
+    CHECK(n == 0);
+    n = 16;
+    CHECK_HR(IDirectInputDevice8_GetDeviceData(kb, sizeof od[0], od, &n, 0), DI_OK);
+    CHECK(n == 0);   /* the E press/release inside the overlay left nothing */
+    key('F', 0, 0); key('F', 0, KEYEVENTF_KEYUP);
+    n = 16;
+    CHECK_HR(IDirectInputDevice8_GetDeviceData(kb, sizeof od[0], od, &n, 0), DI_OK);
+    CHECK(n == 2 && od[0].dwOfs == DIK_F && od[0].dwData == 0x80 && od[1].dwOfs == DIK_F && od[1].dwData == 0);
+
+    CloseHandle(ov);
+    CloseHandle(ke);
+    IDirectInputDevice8_Unacquire(kb);
+    IDirectInputDevice8_Unacquire(ms);
+    IDirectInputDevice8_Release(kb);
+    IDirectInputDevice8_Release(ms);
+    DestroyWindow(hwnd);
+}
+
 int main(int argc, char **argv)
 {
     inst = GetModuleHandleA(NULL);
@@ -933,6 +1030,7 @@ int main(int argc, char **argv)
         test_enum(di);
         test_keyboard(di);
         test_mouse(di);
+        test_overlay(di);
         test_joystick(di);
         IDirectInput8_Release(di);
     }

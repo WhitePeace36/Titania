@@ -103,6 +103,7 @@ struct Pad {
     /* published */
     XINPUT_GAMEPAD cur = {};
     bool guide = false;
+    WORD ks_down = 0;                /* XInputGetKeystroke: buttons reported down (bits 10/11: LT/RT past the threshold) */
     DWORD packet = 0;
     uint16_t bus = BUS_VIRTUAL;      /* EVIOCGID's bus type (synthetic devices: "bus N", else virtual) */
     /* XInputGetBatteryInformation: the power supply is found by the input thread (bat_resolve_at: when
@@ -224,7 +225,7 @@ void apply(Pad &p, int type, int code, int v)
 }
 
 const WORD vk_for_bit[16] = { 0x5810, 0x5811, 0x5812, 0x5813, 0x5814, 0x5815, 0x5816, 0x5817,
-                              0x5805, 0x5804, 0, 0, 0x5800, 0x5801, 0x5802, 0x5803 };
+                              0x5805, 0x5804, 0x5806, 0x5807, 0x5800, 0x5801, 0x5802, 0x5803 };
 
 void push_key(int slot, WORD vk, bool down)
 {
@@ -242,12 +243,13 @@ void commit(Pad &p)
     if (p.hat_y < 0) n.wButtons |= DPAD_UP;
     if (p.hat_y > 0) n.wButtons |= DPAD_DOWN;
     if (!memcmp(&n, &p.cur, sizeof n) && p.guide == p.guide_pend) return;
-    if (p.slot >= 0) {   /* XInputGetKeystroke events */
-        WORD diff = n.wButtons ^ p.cur.wButtons;
+    if (p.slot >= 0) {   /* XInputGetKeystroke events; Steam overlay: presses go to it, releases of reported presses still come */
+        bool overlay = __atomic_load_n(&tt_steam_overlay_active, __ATOMIC_RELAXED);
+        WORD now = (WORD)((n.wButtons & ~0x0C00) | (n.bLeftTrigger > TRIGGER_THRESHOLD ? 0x0400 : 0) | (n.bRightTrigger > TRIGGER_THRESHOLD ? 0x0800 : 0));
+        WORD diff = now ^ p.ks_down;
+        if (overlay) diff &= p.ks_down;
         for (int b = 0; b < 16; b++)
-            if ((diff & (1 << b)) && vk_for_bit[b]) push_key(p.slot, vk_for_bit[b], n.wButtons & (1 << b));
-        if ((n.bLeftTrigger > TRIGGER_THRESHOLD) != (p.cur.bLeftTrigger > TRIGGER_THRESHOLD)) push_key(p.slot, 0x5806, n.bLeftTrigger > TRIGGER_THRESHOLD);
-        if ((n.bRightTrigger > TRIGGER_THRESHOLD) != (p.cur.bRightTrigger > TRIGGER_THRESHOLD)) push_key(p.slot, 0x5807, n.bRightTrigger > TRIGGER_THRESHOLD);
+            if (diff & (1 << b)) { push_key(p.slot, vk_for_bit[b], now & (1 << b)); p.ks_down ^= (WORD)(1 << b); }
     }
     p.cur = n;
     p.guide = p.guide_pend;
@@ -608,6 +610,11 @@ WINAPI __attribute__((noinline, cold)) DWORD state_locked(DWORD i, XINPUT_STATE 
     Snap c = snap[i];
     pthread_mutex_unlock(&xi.lock);
     if (!c.connected) return ERROR_DEVICE_NOT_CONNECTED;
+    if (__builtin_expect(__atomic_load_n(&tt_steam_overlay_active, __ATOMIC_RELAXED) != 0, 0)) {
+        s->dwPacketNumber = c.packet;
+        s->Gamepad = {};
+        return 0;
+    }
     s->dwPacketNumber = c.packet;
     s->Gamepad = c.pad;
     if (ex && c.guide) s->Gamepad.wButtons |= GUIDE;
@@ -634,6 +641,11 @@ inline __attribute__((always_inline)) DWORD get_state(DWORD i, XINPUT_STATE *s, 
         __builtin_ia32_pause();
     }
     if (!c.connected) return ERROR_DEVICE_NOT_CONNECTED;
+    if (__builtin_expect(__atomic_load_n(&tt_steam_overlay_active, __ATOMIC_RELAXED) != 0, 0)) {
+        s->dwPacketNumber = c.packet;
+        s->Gamepad = {};
+        return 0;
+    }
     s->dwPacketNumber = c.packet;
     s->Gamepad = c.pad;
     if (ex && c.guide) s->Gamepad.wButtons |= GUIDE;
@@ -650,7 +662,16 @@ static WINAPI DWORD tt_XInputSetState(DWORD i, XINPUT_VIBRATION *v)
     if (i >= 4 || !v) return ERROR_BAD_ARGUMENTS;
     Pad *p = pad_locked(i);
     DWORD r = ERROR_DEVICE_NOT_CONNECTED;
-    if (p) { p->vib = *v; rumble(*p); r = 0; }
+    if (p) {
+        p->vib = *v;
+        if (__atomic_load_n(&tt_steam_overlay_active, __ATOMIC_RELAXED)) {   /* overlay: motors off, the game's value kept */
+            XINPUT_VIBRATION keep = p->vib;
+            p->vib = {};
+            rumble(*p);
+            p->vib = keep;
+        } else rumble(*p);
+        r = 0;
+    }
     pthread_mutex_unlock(&xi.lock);
     return r;
 }

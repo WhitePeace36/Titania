@@ -183,6 +183,42 @@ int main(int argc, char **argv) {
     WAIT(1, st, 1, "pad 1 (DualSense) hotplugged");
     WAIT(1, st, st.Gamepad.wButtons == XINPUT_GAMEPAD_Y, "triangle -> Y (gamepad-spec layout)");
     CHECK(st.Gamepad.sThumbLX >= -128 && st.Gamepad.sThumbLX <= 128 && st.Gamepad.sThumbLY >= -128 && st.Gamepad.sThumbLY <= 128, "0..255 stick centred (%d,%d)", st.Gamepad.sThumbLX, st.Gamepad.sThumbLY);
+    /* Steam overlay input gate (__wine_steamclient_GameOverlayActivated): while signaled, XInputGetState(Ex)
+     * returns a zeroed gamepad (the packet number kept) on connected controllers, XInputSetState keeps the motors
+     * off, and XInputGetKeystroke gets no new presses; resetting or closing the event restores live input. */
+    {
+        HANDLE ov = CreateEventA(NULL, TRUE, FALSE, "__wine_steamclient_GameOverlayActivated");
+        CHECK(ov != NULL, "create overlay event");
+        XINPUT_STATE os = { 0 };
+        CHECK(XInputGetState(1, &os) == 0 && os.Gamepad.wButtons == XINPUT_GAMEPAD_Y, "overlay unsignaled: Y still seen");
+        while (XInputGetKeystroke(XUSER_INDEX_ANY, 0, &ks) == 0) {}
+        CHECK(SetEvent(ov), "signal overlay");
+        memset(&os, 0xcc, sizeof os);
+        CHECK(XInputGetState(1, &os) == 0 && os.dwPacketNumber != 0xcccccccc && os.Gamepad.wButtons == 0 && os.Gamepad.sThumbLX == 0 && os.Gamepad.bLeftTrigger == 0,
+              "overlay active: XInputGetState pad 1 zeroed");
+        memset(&os, 0xcc, sizeof os);
+        CHECK(get_state_ex(1, &os) == 0 && os.dwPacketNumber != 0xcccccccc && os.Gamepad.wButtons == 0, "overlay active: XInputGetStateEx pad 1 zeroed");
+        memset(&os, 0xcc, sizeof os);
+        CHECK(XInputGetState(0, &os) == 0 && os.dwPacketNumber != 0xcccccccc && os.Gamepad.wButtons == 0, "overlay active: pad 0 zeroed too");
+        CHECK(XInputGetState(3, &os) == ERROR_DEVICE_NOT_CONNECTED, "overlay active: empty slot still disconnected");
+        CHECK(XInputGetState(4, &os) == ERROR_BAD_ARGUMENTS, "overlay active: invalid slot still rejected");
+        CHECK(XInputGetKeystroke(1, 0, &ks) == ERROR_EMPTY, "overlay active: keystroke empty");
+        XINPUT_VIBRATION ov_vib = { 40000, 20000 };
+        CHECK(XInputSetState(0, &ov_vib) == 0, "overlay active: XInputSetState succeeds");
+        CHECK(XInputSetState(3, &ov_vib) == ERROR_DEVICE_NOT_CONNECTED, "overlay active: XInputSetState empty slot");
+        CHECK(XInputSetState(4, &ov_vib) == ERROR_BAD_ARGUMENTS, "overlay active: XInputSetState invalid slot");
+        Sleep(120);   /* fake_pad polls event7.ff every 50 ms; if rumble leaked through, pad 1 switches from Y to START */
+        CHECK(ResetEvent(ov), "reset overlay");
+        CHECK(XInputGetState(1, &os) == 0 && os.Gamepad.wButtons == XINPUT_GAMEPAD_Y, "overlay reset: Y restored and rumble was suppressed");
+        CloseHandle(ov);
+        /* initial-signaled event gates immediately, and closing the last handle clears the gate */
+        ov = CreateEventA(NULL, TRUE, TRUE, "__wine_steamclient_GameOverlayActivated");
+        CHECK(ov != NULL, "create overlay event initially signaled");
+        memset(&os, 0xcc, sizeof os);
+        CHECK(XInputGetState(1, &os) == 0 && os.dwPacketNumber != 0xcccccccc && os.Gamepad.wButtons == 0, "overlay initial-signaled: neutral");
+        CloseHandle(ov);
+        CHECK(XInputGetState(1, &os) == 0 && os.Gamepad.wButtons == XINPUT_GAMEPAD_Y, "overlay handle closed: Y restored");
+    }
     XINPUT_VIBRATION vib = { 40000, 20000 };
     CHECK(XInputSetState(0, &vib) == 0, "XInputSetState");
     WAIT(1, st, st.Gamepad.wButtons == XINPUT_GAMEPAD_START, "rumble delivered (fake pad answered with START)");

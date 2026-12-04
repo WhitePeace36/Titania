@@ -388,6 +388,7 @@ struct Device {
     void signal_locked();
     bool foreground_ok() const { return !(coop & DISCL_FOREGROUND) || tt_user_active_window() == hwnd; }
     void sync_state_locked();
+    void fill_neutral_state(void *data, DWORD size) const;
     void unacquire_locked();
     HRESULT check_input_lost();
 };
@@ -487,18 +488,40 @@ void Device::put(int obj, DWORD value, bool rel_delta)
 {
     dobj &o = objs[(size_t)obj];
     if (o.ofs < 0) return;
+    bool overlay = __builtin_expect(__atomic_load_n(&tt_steam_overlay_active, __ATOMIC_RELAXED) != 0, 0);
+    bool button = !(o.type & (DIDFT_AXIS | DIDFT_POV));
+    /* Steam overlay: presses go to the overlay; releases of keys/buttons the game saw down still reach it (no stuck keys) */
+    if (overlay && button && ((value & 0x80) || !state[(size_t)o.ofs])) return;
     DWORD stored = value;
     if (o.type & DIDFT_AXIS) {
         LONG *slot = (LONG *)&state[(size_t)o.ofs];
-        if (rel_delta) { *slot += (LONG)value; if (!relative) stored = (DWORD)*slot; }
+        if (rel_delta) { if (!overlay) { *slot += (LONG)value; if (!relative) stored = (DWORD)*slot; } }
         else *slot = (LONG)value;
     } else if (o.type & DIDFT_POV) *(DWORD *)&state[(size_t)o.ofs] = value;
     else state[(size_t)o.ofs] = (BYTE)value;
+    if (overlay && !button) return;
     if (buffer_size) {
         if (queue.size() >= buffer_size) { queue.erase(queue.begin()); overflow = true; }
         queue.push_back({ (DWORD)o.ofs, stored, now_ms(), g_seq++, o.appdata });
     }
     signal_locked();
+}
+/* neutral device state reported while the Steam overlay is active: zeroed keys/buttons/mouse, centred joystick axes and POVs */
+void Device::fill_neutral_state(void *data, DWORD size) const
+{
+    memset(data, 0, size);
+    if (d.kind != JOY) return;
+    BYTE *b = (BYTE *)data;
+    for (const dobj &o : objs) {
+        if (o.ofs < 0) continue;
+        if (o.type & DIDFT_POV) {
+            if ((size_t)o.ofs + 4 <= size) *(DWORD *)(b + o.ofs) = 0xFFFFFFFF;
+        } else if ((o.type & DIDFT_AXIS) && !relative) {
+            LONG mid = raw_cal ? (LONG)(((int64_t)o.raw_min + o.raw_max) / 2)
+                               : (LONG)llround(o.lmin + 0.5 * ((double)o.lmax - o.lmin));
+            if ((size_t)o.ofs + 4 <= size) *(LONG *)(b + o.ofs) = mid;
+        }
+    }
 }
 /* state when acquiring: what is held/positioned right now */
 void Device::sync_state_locked()
@@ -972,9 +995,13 @@ public:
         if (!hr && !data) hr = E_POINTER_;
         if (!hr && size != dv->data_size) hr = DIERR_INVALIDPARAM;
         if (!hr) {
-            memcpy(data, dv->state.data(), size);
-            if (dv->relative)                                 /* relative axes report the motion since the last call */
-                for (dobj &o : dv->objs) if ((o.type & DIDFT_AXIS) && o.ofs >= 0) *(LONG *)&dv->state[(size_t)o.ofs] = 0;
+            if (__builtin_expect(__atomic_load_n(&tt_steam_overlay_active, __ATOMIC_RELAXED) != 0, 0)) {
+                dv->fill_neutral_state(data, size);
+            } else {
+                memcpy(data, dv->state.data(), size);
+                if (dv->relative)                                 /* relative axes report the motion since the last call */
+                    for (dobj &o : dv->objs) if ((o.type & DIDFT_AXIS) && o.ofs >= 0) *(LONG *)&dv->state[(size_t)o.ofs] = 0;
+            }
         }
         pthread_mutex_unlock(&di_lock);
         return hr;
