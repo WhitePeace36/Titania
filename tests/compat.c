@@ -449,6 +449,301 @@ static void test_actctx_settings(void)
     }
 }
 
+/* ---- custom I/O procedures: a game's "PAK " archive with WAVs in it, opened as "game.pak+boom.wav" (bug:
+ * mmioInstallIOProc was a stub returning NULL and mmioOpen of such a name failed: no sound) */
+static BYTE pak_wav[44 + 32];
+static struct { int opens, closes, reads, bad_reads, seeks, renames, user; char name[64]; WCHAR wname[64]; LPARAM a, b; } pak;
+static LRESULT pak_io(MMIOINFO *mi, UINT msg, LPARAM a, LPARAM b, BOOL wide)
+{
+    LONG size = sizeof pak_wav;
+    switch (msg) {
+    case MMIOM_OPEN:
+        pak.opens++;
+        if (wide) lstrcpynW(pak.wname, (const WCHAR *)a, 64); else lstrcpynA(pak.name, (const char *)a, 64);
+        if (wide ? !wcsstr((const WCHAR *)a, L"+boom.wav") : !strstr((const char *)a, "boom.wav")) return MMIOERR_FILENOTFOUND;
+        mi->lDiskOffset = 0;
+        mi->adwInfo[1] = 0x1234;   /* the procedure's own state */
+        return 0;
+    case MMIOM_CLOSE: pak.closes++; pak.a = a; return 0;
+    case MMIOM_READ: {
+        pak.reads++;
+        if (mi->lDiskOffset >= size) { pak.bad_reads++; return 0; }
+        LONG n = (LONG)b < size - mi->lDiskOffset ? (LONG)b : size - mi->lDiskOffset;
+        memcpy((char *)a, pak_wav + mi->lDiskOffset, n);
+        mi->lDiskOffset += n;
+        return n;
+    }
+    case MMIOM_WRITE: case MMIOM_WRITEFLUSH: return -1;
+    case MMIOM_SEEK: {
+        pak.seeks++;
+        LONG base = b == SEEK_SET ? 0 : b == SEEK_CUR ? mi->lDiskOffset : size;
+        if (base + (LONG)a < 0 || base + (LONG)a > size) return -1;
+        return mi->lDiskOffset = base + (LONG)a;
+    }
+    case MMIOM_RENAME: pak.renames++; lstrcpynA(pak.name, (const char *)a, 64); return 0;
+    default: pak.user = msg; pak.a = a; pak.b = b; return 42;
+    }
+}
+static LRESULT CALLBACK pak_proc(LPSTR mi, UINT msg, LPARAM a, LPARAM b) { return pak_io((MMIOINFO *)mi, msg, a, b, FALSE); }
+static LRESULT CALLBACK pak_procw(LPSTR mi, UINT msg, LPARAM a, LPARAM b) { return pak_io((MMIOINFO *)mi, msg, a, b, TRUE); }
+static LRESULT CALLBACK other_proc(LPSTR mi, UINT msg, LPARAM a, LPARAM b) { (void)mi; (void)msg; (void)a; (void)b; return MMIOERR_CANNOTOPEN; }
+/* a "CPK " archive procedure that chains to the system's DOS procedure (MMIO_FINDPROC): the element is pak_wav at
+ * offset 16 of a real file; opens, reads, seeks and closes are forwarded with the file's own MMIOINFO */
+static LPMMIOPROC chain_dos;
+static char chain_path[MAX_PATH];
+static int chain_reads;
+static LRESULT CALLBACK chain_proc(LPSTR s, UINT msg, LPARAM a, LPARAM b)
+{
+    MMIOINFO *mi = (MMIOINFO *)s;
+    LRESULT r;
+    switch (msg) {
+    case MMIOM_OPEN:
+        if ((r = chain_dos(s, MMIOM_OPEN, (LPARAM)chain_path, 0))) return r;
+        if (chain_dos(s, MMIOM_SEEK, 16, SEEK_SET) != 16) { chain_dos(s, MMIOM_CLOSE, 0, 0); return MMIOERR_CANNOTOPEN; }
+        mi->lDiskOffset = 0;
+        return 0;
+    case MMIOM_READ: chain_reads++; return chain_dos(s, MMIOM_READ, a, b);   /* the DOS procedure advances lDiskOffset */
+    case MMIOM_SEEK:
+        r = chain_dos(s, MMIOM_SEEK, b == SEEK_SET ? a + 16 : a, b);
+        if (r == -1 || r < 16) return -1;
+        return mi->lDiskOffset = (LONG)r - 16;
+    case MMIOM_CLOSE: return chain_dos(s, MMIOM_CLOSE, a, b);
+    default: return MMSYSERR_NOTSUPPORTED;
+    }
+}
+/* a writable memory-backed procedure ("WMP "): logs the MMIOM_SEEK / MMIOM_WRITE it gets */
+static BYTE wmp_data[64];
+static LONG wmp_size;
+static struct { int n; UINT msg[16]; LONG a[16], b[16]; } wmp;
+static LRESULT CALLBACK wmp_proc(LPSTR s, UINT msg, LPARAM a, LPARAM b)
+{
+    MMIOINFO *mi = (MMIOINFO *)s;
+    switch (msg) {
+    case MMIOM_OPEN: mi->lDiskOffset = 0; if (mi->dwFlags & MMIO_CREATE) wmp_size = 0; return 0;
+    case MMIOM_CLOSE: return 0;
+    case MMIOM_READ: {
+        LONG n = mi->lDiskOffset >= wmp_size ? 0 : (LONG)b < wmp_size - mi->lDiskOffset ? (LONG)b : wmp_size - mi->lDiskOffset;
+        memcpy((char *)a, wmp_data + mi->lDiskOffset, n);
+        mi->lDiskOffset += n;
+        return n;
+    }
+    case MMIOM_WRITE: case MMIOM_WRITEFLUSH:
+        if (wmp.n < 16) { wmp.msg[wmp.n] = MMIOM_WRITE; wmp.a[wmp.n] = mi->lDiskOffset; wmp.b[wmp.n++] = (LONG)b; }
+        if (b < 0 || mi->lDiskOffset + (LONG)b > (LONG)sizeof wmp_data) return -1;
+        memcpy(wmp_data + mi->lDiskOffset, (const char *)a, b);
+        mi->lDiskOffset += (LONG)b;
+        if (mi->lDiskOffset > wmp_size) wmp_size = mi->lDiskOffset;
+        return b;
+    case MMIOM_SEEK: {
+        if (wmp.n < 16) { wmp.msg[wmp.n] = MMIOM_SEEK; wmp.a[wmp.n] = (LONG)a; wmp.b[wmp.n++] = (LONG)b; }
+        LONG base = b == SEEK_SET ? 0 : b == SEEK_CUR ? mi->lDiskOffset : wmp_size;
+        if (base + (LONG)a < 0 || base + (LONG)a > (LONG)sizeof wmp_data) return -1;
+        return mi->lDiskOffset = base + (LONG)a;
+    }
+    default: return MMSYSERR_NOTSUPPORTED;
+    }
+}
+static int read_pak_wav(HMMIO h)
+{
+    MMCKINFO riff = { 0 }, ck = { 0 };
+    BYTE data[32];
+    riff.fccType = mmioFOURCC('W', 'A', 'V', 'E');
+    if (mmioDescend(h, &riff, NULL, MMIO_FINDRIFF)) return 0;
+    ck.ckid = mmioFOURCC('d', 'a', 't', 'a');
+    if (mmioDescend(h, &ck, &riff, MMIO_FINDCHUNK) || ck.cksize != sizeof data) return 0;
+    return mmioRead(h, (char *)data, sizeof data) == sizeof data && !memcmp(data, pak_wav + 44, sizeof data);
+}
+static void test_mmio_ioproc(void)
+{
+    const FOURCC PAK = mmioFOURCC('P', 'A', 'K', ' ');
+    memcpy(pak_wav, "RIFF", 4); *(DWORD *)(pak_wav + 4) = sizeof pak_wav - 8; memcpy(pak_wav + 8, "WAVEfmt ", 8);
+    *(DWORD *)(pak_wav + 16) = 16; *(WORD *)(pak_wav + 20) = 1; *(WORD *)(pak_wav + 22) = 1; *(DWORD *)(pak_wav + 24) = 8000;
+    *(DWORD *)(pak_wav + 28) = 8000; *(WORD *)(pak_wav + 32) = 1; *(WORD *)(pak_wav + 34) = 8;
+    memcpy(pak_wav + 36, "data", 4); *(DWORD *)(pak_wav + 40) = 32;
+    for (int i = 0; i < 32; i++) pak_wav[44 + i] = (BYTE)(i * 7);
+
+    /* nothing installed yet: a '+' name is a file (not found), finding fails, odd requests fail */
+    CHECK(mmioInstallIOProcA(PAK, NULL, MMIO_FINDPROC) == NULL);
+    CHECK(mmioOpenA((char *)"game.pak+boom.wav", NULL, MMIO_READ) == NULL);
+    CHECK(mmioInstallIOProcA(PAK, NULL, MMIO_INSTALLPROC) == NULL);   /* no procedure */
+    CHECK(mmioInstallIOProcA(PAK, pak_proc, 0) == NULL);               /* no action */
+    CHECK(mmioInstallIOProcA(PAK, NULL, MMIO_REMOVEPROC) == NULL);     /* none installed */
+
+    CHECK(mmioInstallIOProcA(PAK, pak_proc, MMIO_INSTALLPROC) == pak_proc);
+    CHECK(mmioInstallIOProcA(PAK, NULL, MMIO_FINDPROC) == pak_proc);
+    CHECK(mmioInstallIOProcA(mmioFOURCC('X', 'Y', 'Z', ' '), NULL, MMIO_FINDPROC) == NULL);
+
+    /* unbuffered and buffered (MMIO_ALLOCBUF) reads through the procedure; the procedure's MMIOINFO is the file's */
+    for (int buffered = 0; buffered < 2; buffered++) {
+        memset(&pak, 0, sizeof pak);
+        HMMIO h = mmioOpenA((char *)"game.pak+boom.wav", NULL, MMIO_READ | (buffered ? MMIO_ALLOCBUF : 0));
+        CHECK(h && pak.opens == 1 && !strcmp(pak.name, "game.pak+boom.wav"));
+        if (!h) continue;
+        MMIOINFO info;
+        CHECK(mmioGetInfo(h, &info, 0) == 0 && info.fccIOProc == PAK && info.pIOProc == pak_proc && info.adwInfo[1] == 0x1234);
+        CHECK(read_pak_wav(h));
+        CHECK(mmioSeek(h, 0, SEEK_END) == sizeof pak_wav);
+        CHECK(mmioSeek(h, 8, SEEK_SET) == 8);
+        char wave[4];
+        CHECK(mmioRead(h, wave, 4) == 4 && !memcmp(wave, "WAVE", 4));
+        if (!buffered) CHECK(pak.bad_reads == 0);   /* exact reads stay inside the element */
+        CHECK(mmioWrite(h, wave, 4) == -1);           /* read-only */
+        /* user messages reach the procedure; the standard ones are refused */
+        CHECK(mmioSendMessage(h, MMIOM_USER + 1, 5, 6) == 42 && pak.user == MMIOM_USER + 1 && pak.a == 5 && pak.b == 6);
+        CHECK(mmioSendMessage(h, MMIOM_READ, 0, 0) == MMSYSERR_INVALPARAM);
+        /* in use: not removable */
+        CHECK(mmioInstallIOProcA(PAK, NULL, MMIO_REMOVEPROC) == NULL);
+        CHECK(mmioClose(h, 0) == 0 && pak.closes == 1);
+    }
+    /* invalid and closed handles (bug: read through as the file's state) */
+    CHECK(mmioSendMessage((HMMIO)0xdead, MMIOM_USER, 0, 0) == MMSYSERR_INVALHANDLE);
+    CHECK(mmioClose((HMMIO)0xdead, 0) == MMSYSERR_INVALHANDLE);
+    CHECK(mmioRead((HMMIO)0xdead, (char *)&pak, 4) == -1 && mmioSeek((HMMIO)0xdead, 0, SEEK_SET) == -1);
+    {
+        HMMIO h = mmioOpenA((char *)"game.pak+boom.wav", NULL, MMIO_READ);
+        CHECK(h && mmioClose(h, 0) == 0);
+        CHECK(mmioClose(h, 0) == MMSYSERR_INVALHANDLE && mmioSendMessage(h, MMIOM_USER, 0, 0) == MMSYSERR_INVALHANDLE);
+    }
+    /* a built-in (memory) file knows no user messages */
+    {
+        MMIOINFO mi = { 0 };
+        char mem[16] = { 0 };
+        mi.fccIOProc = FOURCC_MEM; mi.pchBuffer = mem; mi.cchBuffer = sizeof mem;
+        HMMIO h = mmioOpenA(NULL, &mi, MMIO_READ);
+        CHECK(h && mmioSendMessage(h, MMIOM_USER, 0, 0) == MMSYSERR_NOTSUPPORTED);
+        if (h) mmioClose(h, 0);
+    }
+    /* the procedure's open error is mmioOpen's */
+    MMIOINFO mi = { 0 };
+    memset(&pak, 0, sizeof pak);
+    CHECK(mmioOpenA((char *)"game.pak+missing.wav", &mi, MMIO_READ) == NULL && mi.wErrorRet == MMIOERR_FILENOTFOUND && pak.opens == 1);
+    /* the FOURCC in the MMIOINFO, a name without '+' */
+    memset(&mi, 0, sizeof mi); mi.fccIOProc = PAK; mi.adwInfo[0] = 77;
+    HMMIO h = mmioOpenA((char *)"boom.wav", &mi, MMIO_READ);
+    CHECK(h && read_pak_wav(h));
+    if (h) CHECK(mmioClose(h, MMIO_FHOPEN) == 0 && pak.a == MMIO_FHOPEN);   /* the close flags reach it */
+    /* an unknown FOURCC in the MMIOINFO fails */
+    memset(&mi, 0, sizeof mi); mi.fccIOProc = mmioFOURCC('X', 'Y', 'Z', ' ');
+    CHECK(mmioOpenA((char *)"boom.wav", &mi, MMIO_READ) == NULL && mi.wErrorRet != 0);
+    /* a procedure given in the MMIOINFO, installed or not */
+    memset(&mi, 0, sizeof mi); mi.pIOProc = pak_proc;
+    h = mmioOpenA((char *)"x+boom.wav", &mi, MMIO_READ);
+    CHECK(h && read_pak_wav(h));
+    if (h) mmioClose(h, 0);
+    /* rename through the procedure */
+    memset(&pak, 0, sizeof pak);
+    CHECK(mmioRenameA("game.pak+boom.wav", "game.pak+bang.wav", NULL, 0) == 0 && pak.renames == 1 && !strcmp(pak.name, "game.pak+boom.wav"));
+    /* the most recent procedure for a FOURCC shadows the older one; removing it brings the older one back */
+    CHECK(mmioInstallIOProcA(PAK, other_proc, MMIO_INSTALLPROC) == other_proc);
+    CHECK(mmioInstallIOProcA(PAK, NULL, MMIO_FINDPROC) == other_proc);
+    memset(&mi, 0, sizeof mi);
+    CHECK(mmioOpenA((char *)"game.pak+boom.wav", &mi, MMIO_READ) == NULL && mi.wErrorRet == MMIOERR_CANNOTOPEN);
+    CHECK(mmioInstallIOProcA(PAK, pak_proc, MMIO_REMOVEPROC) == pak_proc);   /* a given procedure: that one */
+    CHECK(mmioInstallIOProcA(PAK, NULL, MMIO_FINDPROC) == other_proc);
+    CHECK(mmioInstallIOProcA(PAK, NULL, MMIO_REMOVEPROC) == other_proc);
+    CHECK(mmioInstallIOProcA(PAK, NULL, MMIO_FINDPROC) == NULL);
+    CHECK(mmioOpenA((char *)"game.pak+boom.wav", NULL, MMIO_READ) == NULL);   /* a file again */
+    /* a Unicode procedure gets the name as WCHAR, from mmioOpenA too */
+    const FOURCC WPK = mmioFOURCC('W', 'P', 'K', ' ');
+    CHECK(mmioInstallIOProcW(WPK, pak_procw, MMIO_INSTALLPROC) == pak_procw);
+    memset(&pak, 0, sizeof pak);
+    h = mmioOpenA((char *)"Data.wpk+boom.wav", NULL, MMIO_READ);
+    CHECK(h && !wcscmp(pak.wname, L"Data.wpk+boom.wav") && read_pak_wav(h));
+    if (h) mmioClose(h, 0);
+    memset(&pak, 0, sizeof pak);
+    h = mmioOpenW((WCHAR *)L"data.WPK+boom.wav", NULL, MMIO_READ);   /* the extension is case-insensitive */
+    CHECK(h && !wcscmp(pak.wname, L"data.WPK+boom.wav"));
+    if (h) mmioClose(h, 0);
+    CHECK(mmioInstallIOProcW(WPK, NULL, MMIO_REMOVEPROC) == pak_procw);
+
+    /* the system's DOS and MEM procedures are found (programs chain to them) and cannot be removed (bug: NULL, and
+     * the program called it) */
+    chain_dos = mmioInstallIOProcA(FOURCC_DOS, NULL, MMIO_FINDPROC);
+    LPMMIOPROC memp = mmioInstallIOProcA(FOURCC_MEM, NULL, MMIO_FINDPROC);
+    CHECK(chain_dos != NULL && memp != NULL && memp != chain_dos);
+    CHECK(mmioInstallIOProcW(FOURCC_DOS, NULL, MMIO_FINDPROC) == chain_dos);
+    CHECK(mmioInstallIOProcA(FOURCC_DOS, NULL, MMIO_REMOVEPROC) == NULL && mmioInstallIOProcA(FOURCC_MEM, memp, MMIO_REMOVEPROC) == NULL);
+    CHECK(mmioInstallIOProcA(FOURCC_DOS, NULL, MMIO_FINDPROC) == chain_dos);
+    if (chain_dos) {
+        GetTempPathA(MAX_PATH, chain_path); strcat(chain_path, "titania_compat.cpk");
+        HANDLE f = CreateFileA(chain_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        DWORD w = 0;
+        CHECK(f != INVALID_HANDLE_VALUE && WriteFile(f, "CPK archive head", 16, &w, NULL) && WriteFile(f, pak_wav, sizeof pak_wav, &w, NULL));
+        CloseHandle(f);
+        /* a missing file through the DOS procedure directly */
+        MMIOINFO dm = { 0 };
+        CHECK(chain_dos((LPSTR)&dm, MMIOM_OPEN, (LPARAM)"titania-no-such-dir\\none.cpk", 0) == MMIOERR_FILENOTFOUND);
+        const FOURCC CPK = mmioFOURCC('C', 'P', 'K', ' ');
+        CHECK(mmioInstallIOProcA(CPK, chain_proc, MMIO_INSTALLPROC) == chain_proc);
+        for (int buffered = 0; buffered < 2; buffered++) {
+            chain_reads = 0;
+            h = mmioOpenA((char *)"data.cpk+boom.wav", NULL, MMIO_READ | (buffered ? MMIO_ALLOCBUF : 0));
+            CHECK(h != NULL);
+            if (!h) continue;
+            CHECK(read_pak_wav(h) && chain_reads > 0);
+            CHECK(mmioSeek(h, 0, SEEK_END) == sizeof pak_wav);
+            CHECK(mmioSeek(h, 8, SEEK_SET) == 8);
+            char wave[4] = { 0 };
+            CHECK(mmioRead(h, wave, 4) == 4 && !memcmp(wave, "WAVE", 4));
+            CHECK(mmioSeek(h, sizeof pak_wav, SEEK_SET) == sizeof pak_wav && mmioRead(h, wave, 4) == 0);   /* the end */
+            CHECK(mmioClose(h, 0) == 0);
+        }
+        CHECK(mmioInstallIOProcA(CPK, NULL, MMIO_REMOVEPROC) == chain_proc);
+        DeleteFileA(chain_path);
+    }
+    /* the built-in procedures given by pointer are the file and memory files */
+    {
+        char mem[8] = "abcdefg", got[8] = { 0 };
+        memset(&mi, 0, sizeof mi); mi.pIOProc = memp; mi.pchBuffer = mem; mi.cchBuffer = sizeof mem;
+        h = mmioOpenA(NULL, &mi, MMIO_READ);
+        CHECK(h && mmioRead(h, got, 8) == 8 && !memcmp(got, mem, 8));
+        if (h) mmioClose(h, 0);
+    }
+
+    /* buffered writes through a procedure: each mmioAdvance(MMIO_WRITE) writes the buffer at the procedure's disk
+     * offset, a jump elsewhere seeks first, MMIO_DIRTY is cleared after the write */
+    const FOURCC WMP = mmioFOURCC('W', 'M', 'P', ' ');
+    CHECK(mmioInstallIOProcA(WMP, wmp_proc, MMIO_INSTALLPROC) == wmp_proc);
+    memset(&wmp, 0, sizeof wmp); memset(wmp_data, 0, sizeof wmp_data);
+    memset(&mi, 0, sizeof mi); mi.cchBuffer = 8;
+    h = mmioOpenA((char *)"out.wmp+a.wav", &mi, MMIO_READWRITE | MMIO_CREATE | MMIO_ALLOCBUF);
+    CHECK(h != NULL);
+    if (h) {
+        MMIOINFO info;
+        CHECK(mmioGetInfo(h, &info, 0) == 0 && info.cchBuffer == 8);
+        for (int k = 0; k < 3; k++) {
+            CHECK(info.pchEndWrite - info.pchNext == 8);
+            for (int i = 0; info.pchNext < info.pchEndWrite; i++) *info.pchNext++ = (char)(k * 8 + i + 1);
+            info.dwFlags |= MMIO_DIRTY;
+            CHECK(mmioAdvance(h, &info, MMIO_WRITE) == 0 && !(info.dwFlags & MMIO_DIRTY));
+        }
+        CHECK(mmioSetInfo(h, &info, 0) == 0);
+        CHECK(mmioSeek(h, 0, SEEK_END) == 24 && wmp_size == 24);
+        CHECK(mmioSeek(h, 4, SEEK_SET) == 4 && mmioWrite(h, "WXYZ", 4) == 4 && mmioFlush(h, 0) == 0);
+        CHECK(mmioGetInfo(h, &info, 0) == 0 && !(info.dwFlags & MMIO_DIRTY));
+        int ok = 1;
+        for (int i = 0; i < 24; i++) ok &= wmp_data[i] == (i >= 4 && i < 8 ? (BYTE)"WXYZ"[i - 4] : (BYTE)(i + 1));
+        CHECK(ok);
+        /* WRITE 8 at 0, 8, 16 (no seeks between consecutive buffers), SEEK END, SEEK 4, WRITE 4 at 4 */
+        static const UINT want_msg[] = { MMIOM_WRITE, MMIOM_WRITE, MMIOM_WRITE, MMIOM_SEEK, MMIOM_SEEK, MMIOM_WRITE };
+        static const LONG want_a[] = { 0, 8, 16, 0, 4, 4 }, want_b[] = { 8, 8, 8, SEEK_END, SEEK_SET, 4 };
+        CHECK(wmp.n == 6);
+        for (int i = 0; i < wmp.n && i < 6; i++) {
+            CHECK(wmp.msg[i] == want_msg[i] && wmp.a[i] == want_a[i] && wmp.b[i] == want_b[i]);
+            if (wmp.msg[i] != want_msg[i] || wmp.a[i] != want_a[i] || wmp.b[i] != want_b[i])
+                printf("wmp %d: msg %u a %ld b %ld\n", i, wmp.msg[i], (long)wmp.a[i], (long)wmp.b[i]);
+        }
+        CHECK(mmioClose(h, 0) == 0);
+    }
+    CHECK(mmioInstallIOProcA(WMP, NULL, MMIO_REMOVEPROC) == wmp_proc);
+
+    /* the procedure's extension is in the last path component only (a '.' in a directory name is no FOURCC) */
+    CHECK(mmioInstallIOProcA(mmioFOURCC('V', '2', '\\', 'N'), pak_proc, MMIO_INSTALLPROC) == pak_proc);
+    memset(&pak, 0, sizeof pak);
+    CHECK(mmioOpenA((char *)"titania-no-such.v2\\Notepad++\\a.wav", NULL, MMIO_READ) == NULL && pak.opens == 0);
+    CHECK(mmioInstallIOProcA(mmioFOURCC('V', '2', '\\', 'N'), NULL, MMIO_REMOVEPROC) == pak_proc);
+}
+
 static void test_mmio(void)
 {
     /* write a WAV into a growable memory file, read it back with chunk navigation */
@@ -925,6 +1220,7 @@ int main(int argc, char **argv)
     test_actctx();
     test_actctx_settings();
     test_mmio();
+    test_mmio_ioproc();
     test_normalize();
     test_topology();
     test_wmi();
