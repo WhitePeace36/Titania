@@ -220,6 +220,25 @@ int main(void)
         CHECK(!SetupDiGetDeviceInterfaceAlias((HANDLE)(ULONG_PTR)0x1234, NULL, &g, &b) && GetLastError() == ERROR_INVALID_PARAMETER);
     }
 
+    /* AppPolicyGetClrCompat (kernelbase only; topic 231: it was missing): a desktop app is ClassicDesktop (1) */
+    {
+        typedef LONG (WINAPI *ClrCompat_t)(HANDLE, int *);
+        ClrCompat_t AppPolicyGetClrCompat = (ClrCompat_t)fn("kernelbase.dll", "AppPolicyGetClrCompat");
+        CHECK(GetProcAddress(GetModuleHandleA("kernel32.dll"), "AppPolicyGetClrCompat") == NULL);   /* not a kernel32 export */
+        if (AppPolicyGetClrCompat) {
+            int v = -1;
+            CHECK(AppPolicyGetClrCompat((HANDLE)(LONG_PTR)-6 /* GetCurrentThreadEffectiveToken */, &v) == ERROR_SUCCESS && v == 1);
+            v = -1;
+            CHECK(AppPolicyGetClrCompat(NULL, &v) == ERROR_SUCCESS && v == 1);
+            HANDLE tok = NULL;
+            CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok));
+            v = 0x7fffffff;
+            CHECK(AppPolicyGetClrCompat(tok, &v) == ERROR_SUCCESS && v == 1);
+            CloseHandle(tok);
+            CHECK(AppPolicyGetClrCompat(NULL, NULL) == ERROR_INVALID_PARAMETER);
+        }
+    }
+
     if (!fails) printf("APPMODEL OK\n");
     return fails;
 }

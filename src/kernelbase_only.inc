@@ -21,6 +21,7 @@
 "AdjustTokenPrivileges",
 "AllocateAndInitializeSid",
 "AllocateLocallyUniqueId",
+"AppPolicyGetClrCompat",
 "AppPolicyGetProcessTerminationMethod",
 "AppPolicyGetShowDeveloperDiagnostic",
 "AppPolicyGetThreadInitializationType",
