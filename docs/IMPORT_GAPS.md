@@ -242,13 +242,12 @@ GetHGlobalFromILockBytes, `_ismbblead`, `_controlfp`.
 
 Honest failures waiting for a planned topic:
 
-- NtSetInformationProcess(ProcessInstrumentationCallback, 40) returns STATUS_NOT_SUPPORTED for the
-  current process (another one without SeDebugPrivilege: STATUS_PRIVILEGE_NOT_HELD, as on Windows).
-  Windows 10+ and Proton accept it and call the callback on every return to user mode (r10 = the
-  return address, the TEB's InstrumentationCallbackPreviousPc/Sp set). Accepting it without calling
-  the callback would hide Titania's system calls from anti-cheat that watches them, so it stays a
-  failure until the real implementation: invoke the callback at Titania's syscall returns, exception
-  dispatch, APC delivery and user callbacks with that state.
+- 32-bit (WOW64) processes: NtSetInformationProcess(ProcessInstrumentationCallback, 40) returns
+  STATUS_NOT_SUPPORTED (another process without SeDebugPrivilege: STATUS_PRIVILEGE_NOT_HELD). WOW64
+  defines no 32-bit callback (Windows calls a 64-bit one from its 64-bit side; Wine's WOW64 claims
+  success and never calls it). x86-64 has the real callback (src/instrcb.cpp); it is not called for
+  KiUserCallbackDispatcher (Titania's user32 makes no win32k system calls) nor for Win32 functions,
+  whose ntdll calls are direct calls inside the runtime.
 
 ## Other findings
 

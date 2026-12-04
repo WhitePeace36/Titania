@@ -54,6 +54,8 @@ checks on Weston; `make check32` runs the suite as 32-bit programs):
 - System calls the program makes itself (`syscall.cpp`): a `syscall`/`int 0x2e` with Windows 10's numbers
   in the program's code (Syscall User Dispatch, Linux 5.11+), ntdll's `Nt`/`Zw` exports as Windows' stubs
   (numbers readable, copies and indirect calls work), WOW64's `call fs:[0xC0]` in 32-bit programs.
+- ProcessInstrumentationCallback (`instrcb.cpp`, x86-64): called after ntdll's system call stubs, direct system
+  calls, exception and APC dispatch and a new thread's start, as Windows 10; also set in another process.
 - ntdll system calls (`ntdll.cpp`), MSXML (`msxml.cpp`), OLE Automation, security, CNG,
   crypt32, DPAPI, shlwapi, rpcrt4. `GetProcAddress(kernel32, ...)` refuses names Windows
   exports only from kernelbase/API sets (`kernelbase_only.inc`, generated from Wine's specs).

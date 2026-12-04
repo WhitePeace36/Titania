@@ -1,0 +1,672 @@
+/* ProcessInstrumentationCallback (NtSetInformationProcess class 40; src/instrcb.cpp). Windows 10 sends every return
+ * from the kernel to user mode to the process's callback, r10 = where the thread goes on, rax = the system call's
+ * status; the callback ends with "jmp r10". Here: after ntdll's system call stubs (r10 = the stub's "ret"), a
+ * "syscall" or "int 0x2e" of the program's own (r10 = after it), KiUserExceptionDispatcher (the CONTEXT at rsp, the
+ * EXCEPTION_RECORD at rsp + 0x4f0), KiUserApcDispatcher, a new thread's LdrInitializeThunk; never after NtContinue.
+ * The TEB's InstrumentationCallback* fields are the callback's own. Bug: class 40 was STATUS_NOT_SUPPORTED (and in
+ * Wine's WOW64 a success that never calls it). 32-bit: no WOW64 callback, STATUS_NOT_SUPPORTED. Also:
+ * The trap flag: one EXCEPTION_SINGLE_STEP, callback or not. LdrInitializeThunk and KiUserApcDispatcher are on the
+ * path without a callback too (inline hooks on them fire). Also: "instrcb.exe bench" (10M NtQueryPerformanceCounter
+ * without and with a callback, APC and thread start costs), "instrcb.exe child <pid>". */
+#include <windows.h>
+#include <stdio.h>
+#include <string.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+#define CHECKX(v, want) do { ULONG_PTR v_ = (ULONG_PTR)(v), w_ = (ULONG_PTR)(want); if (v_ != w_) { printf("FAIL line %d: %s = %#llx, want %#llx\n", __LINE__, #v, (unsigned long long)v_, (unsigned long long)w_); fails++; } } while (0)
+
+typedef LONG NTSTATUS;
+typedef NTSTATUS (WINAPI *sip_fn)(HANDLE, ULONG, void *, ULONG);
+typedef NTSTATUS (WINAPI *qip_fn)(HANDLE, ULONG, void *, ULONG, ULONG *);
+typedef NTSTATUS (WINAPI *yield_fn)(void);
+typedef NTSTATUS (WINAPI *close_fn)(HANDLE);
+typedef NTSTATUS (WINAPI *qpc_fn)(LARGE_INTEGER *, LARGE_INTEGER *);
+typedef NTSTATUS (WINAPI *cont_fn)(CONTEXT *, BOOLEAN);
+typedef void (WINAPI *cap_fn)(CONTEXT *);
+static sip_fn sip; static qip_fn qip; static yield_fn yield; static close_fn nclose; static qpc_fn nqpc;
+static cont_fn ncontinue; static cap_fn capture;
+static HMODULE nt;
+#define ST_INFO_LENGTH_MISMATCH ((NTSTATUS)0xC0000004)
+#define ST_INVALID_INFO_CLASS ((NTSTATUS)0xC0000003)
+#define ST_NOT_SUPPORTED ((NTSTATUS)0xC00000BB)
+#define ST_INVALID_HANDLE ((NTSTATUS)0xC0000008)
+typedef struct { ULONG version, reserved; void *cb; } ICB;
+
+static void resolve(void)
+{
+    nt = GetModuleHandleA("ntdll.dll");
+    sip = (sip_fn)GetProcAddress(nt, "NtSetInformationProcess");
+    qip = (qip_fn)GetProcAddress(nt, "NtQueryInformationProcess");
+    yield = (yield_fn)GetProcAddress(nt, "NtYieldExecution");
+    nclose = (close_fn)GetProcAddress(nt, "NtClose");
+    nqpc = (qpc_fn)GetProcAddress(nt, "NtQueryPerformanceCounter");
+    ncontinue = (cont_fn)GetProcAddress(nt, "NtContinue");
+    capture = (cap_fn)GetProcAddress(nt, "RtlCaptureContext");
+}
+
+#ifdef _WIN64
+/* the callback: counts and records r10, rax, rcx, rsp (at its entry) and the thread of each call in 256 slots;
+ * with the TEB's InstrumentationCallbackDisabled set it only counts in cb_skipped, as callbacks do */
+volatile LONG cb_count, cb_skipped;
+volatile ULONG_PTR cb_r10[256], cb_rax[256], cb_rcx[256], cb_rsp[256], cb_tid[256];
+volatile LONG cb_raise_count, cb_raise_arm;
+void instr_cb(void);
+void instr_cb_raise(void);
+void instr_cb_pass(void);
+__asm__(".text\n.globl instr_cb\ninstr_cb:\n"
+        "    cmpb $0, %gs:0x2ec\n"
+        "    jne 8f\n"
+        "    pushfq\n"
+        "    pushq %rax\n"
+        "    pushq %rdx\n"
+        "    pushq %rcx\n"
+        "    movl $1, %edx\n"
+        "    lock xaddl %edx, cb_count(%rip)\n"
+        "    andl $255, %edx\n"
+        "    leaq cb_r10(%rip), %rcx\n"
+        "    movq %r10, (%rcx,%rdx,8)\n"
+        "    movq 16(%rsp), %rax\n"
+        "    leaq cb_rax(%rip), %rcx\n"
+        "    movq %rax, (%rcx,%rdx,8)\n"
+        "    movq 0(%rsp), %rax\n"
+        "    leaq cb_rcx(%rip), %rcx\n"
+        "    movq %rax, (%rcx,%rdx,8)\n"
+        "    leaq 32(%rsp), %rax\n"
+        "    leaq cb_rsp(%rip), %rcx\n"
+        "    movq %rax, (%rcx,%rdx,8)\n"
+        "    movq %gs:0x48, %rax\n"
+        "    leaq cb_tid(%rip), %rcx\n"
+        "    movq %rax, (%rcx,%rdx,8)\n"
+        "    popq %rcx\n"
+        "    popq %rdx\n"
+        "    popq %rax\n"
+        "    popfq\n"
+        "    jmp *%r10\n"
+        "8:  lock incl cb_skipped(%rip)\n"
+        "    jmp *%r10\n"
+        /* a callback that raises a breakpoint inside itself once armed (InstrumentationCallbackDisabled set around it:
+         * the exception's own transition passes through) */
+        ".globl instr_cb_raise\ninstr_cb_raise:\n"
+        "    cmpb $0, %gs:0x2ec\n"
+        "    jne 9f\n"
+        "    movb $1, %gs:0x2ec\n"
+        "    lock incl cb_raise_count(%rip)\n"
+        "    cmpl $0, cb_raise_arm(%rip)\n"
+        "    je 1f\n"
+        "    movl $0, cb_raise_arm(%rip)\n"
+        ".globl instr_cb_int3\ninstr_cb_int3:\n"
+        "    int3\n"
+        "1:  movb $0, %gs:0x2ec\n"
+        "9:  jmp *%r10\n"
+        ".globl instr_cb_pass\ninstr_cb_pass:\n"
+        "    jmp *%r10\n");
+extern char instr_cb_int3[];
+
+static NTSTATUS set_cb(void *cb) { ICB i = { 0, 0, cb }; return sip(GetCurrentProcess(), 40, &i, sizeof i); }
+static void reset(void) { cb_count = 0; cb_skipped = 0; memset((void *)cb_r10, 0xCC, sizeof cb_r10); }
+static char *stub_ret(void *stub) { return (char *)stub + 0x14; }   /* the stub's "ret" after its "syscall" */
+
+/* the edge cases of the call itself */
+static void test_args(void)
+{
+    ICB i = { 0, 0, NULL };
+    void *p = NULL;
+    CHECK(sip(GetCurrentProcess(), 40, &i, 0) == ST_INFO_LENGTH_MISMATCH);
+    CHECK(sip(GetCurrentProcess(), 40, &i, 4) == ST_INFO_LENGTH_MISMATCH);
+    CHECK(sip(GetCurrentProcess(), 40, &i, 12) == ST_INFO_LENGTH_MISMATCH);
+    CHECK(sip(GetCurrentProcess(), 40, &i, sizeof i + 8) == ST_INFO_LENGTH_MISMATCH);
+    CHECK(sip(GetCurrentProcess(), 40, NULL, sizeof i) == ST_INFO_LENGTH_MISMATCH);
+    CHECK(sip(GetCurrentProcess(), 40, &i, 0xFFFFFFFF) == ST_INFO_LENGTH_MISMATCH);
+    CHECK(sip(GetCurrentProcess(), 40, &i, sizeof i) == 0);   /* none set: taking none away succeeds */
+    CHECK(sip(GetCurrentProcess(), 40, &p, sizeof p) == 0);
+    CHECK(sip((HANDLE)(ULONG_PTR)0x1234, 40, &i, sizeof i) == ST_INVALID_HANDLE);
+    ULONG ret = 77; char out[16]; memset(out, 0x5A, sizeof out);
+    CHECK(qip(GetCurrentProcess(), 40, out, sizeof out, &ret) == ST_INVALID_INFO_CLASS);   /* set only */
+}
+
+static void test_stubs(void)
+{
+    /* the call that sets it is not called back (it was not set when the call came in), as on Windows */
+    reset();
+    CHECK(set_cb((void *)instr_cb) == 0);
+    CHECK(cb_count == 0);
+    /* the next one is: r10 the stub's "ret", rax the status */
+    reset();
+    char out[16]; ULONG ret;
+    NTSTATUS st = qip(GetCurrentProcess(), 40, out, sizeof out, &ret);
+    CHECK(st == ST_INVALID_INFO_CLASS);
+    CHECK(cb_count == 1);
+    CHECKX(cb_r10[0], stub_ret((void *)qip));
+    CHECKX(cb_rax[0], (ULONG)ST_INVALID_INFO_CLASS);
+    CHECK(cb_rcx[0] != cb_r10[0]);
+    CHECKX(cb_tid[0], GetCurrentThreadId());
+    CHECK((cb_rsp[0] & 15) == 8);   /* the stub's caller's return address at rsp, as after a call */
+    /* setting it again: called on the way out of that call */
+    reset();
+    CHECK(set_cb((void *)instr_cb) == 0);
+    CHECK(cb_count == 1 && cb_r10[0] == (ULONG_PTR)stub_ret((void *)sip) && cb_rax[0] == 0);
+    /* every call, the right status; an error status too */
+    reset();
+    for (int k = 0; k < 100; k++) yield();
+    CHECK(cb_count == 100);
+    CHECKX(cb_r10[99], stub_ret((void *)yield));
+    reset();
+    CHECK(nclose((HANDLE)(ULONG_PTR)0x7FF0) == ST_INVALID_HANDLE);
+    CHECK(cb_count == 1 && cb_rax[0] == (ULONG)ST_INVALID_HANDLE && cb_r10[0] == (ULONG_PTR)stub_ret((void *)nclose));
+    /* the Zw export is the same stub */
+    reset();
+    yield_fn zw = (yield_fn)GetProcAddress(nt, "ZwYieldExecution");
+    CHECK(zw == yield);
+    /* a stub with stack arguments (NtQueryInformationProcess: 5) gets them all */
+    reset();
+    struct { LONG exit; void *peb; ULONG_PTR aff; LONG prio; ULONG_PTR pid, ppid; } pbi;
+    ret = 0;
+    CHECK(qip(GetCurrentProcess(), 0, &pbi, sizeof pbi, &ret) == 0 && ret == sizeof pbi && pbi.pid == GetCurrentProcessId());
+    CHECK(cb_count == 1);
+    /* six (NtAllocateVirtualMemory: two on the stack, the type and the protection) */
+    typedef NTSTATUS (WINAPI *nalloc_fn)(HANDLE, void **, ULONG_PTR, SIZE_T *, ULONG, ULONG);
+    typedef NTSTATUS (WINAPI *nfree_fn)(HANDLE, void **, SIZE_T *, ULONG);
+    nalloc_fn nalloc = (nalloc_fn)GetProcAddress(nt, "NtAllocateVirtualMemory");
+    nfree_fn nfree = (nfree_fn)GetProcAddress(nt, "NtFreeVirtualMemory");
+    void *va = NULL; SIZE_T vs = 0x2000;
+    MEMORY_BASIC_INFORMATION mbi = { 0 };
+    reset();
+    CHECK(nalloc(GetCurrentProcess(), &va, 0, &vs, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY) == 0 && va && vs == 0x2000);
+    CHECK(cb_count == 1 && cb_rax[0] == 0);
+    CHECK(VirtualQuery(va, &mbi, sizeof mbi) && mbi.Protect == PAGE_READONLY && mbi.State == MEM_COMMIT);
+    vs = 0;
+    CHECK(nfree(GetCurrentProcess(), &va, &vs, MEM_RELEASE) == 0);
+    /* NtQueryPerformanceCounter's two arguments, its result */
+    LARGE_INTEGER c = { 0 }, f = { 0 };
+    reset();
+    CHECK(nqpc(&c, &f) == 0 && c.QuadPart > 0 && f.QuadPart > 0);
+    CHECK(cb_count == 1);
+    /* a Win32 call is no system call here: no transition (kernel32 calls ntdll's functions inside the runtime) */
+    reset();
+    SwitchToThread();
+    CHECK(cb_count == 0);
+    /* InstrumentationCallbackDisabled is the callback's: the call still goes to it, it passes it on */
+    BYTE *teb = (BYTE *)NtCurrentTeb();
+    reset();
+    teb[0x2ec] = 1;
+    yield();
+    CHECK(cb_count == 0 && cb_skipped == 1);
+    CHECK(teb[0x2ec] == 1);   /* left alone */
+    teb[0x2ec] = 0;
+    /* nor does the runtime write InstrumentationCallbackSp/PreviousPc/PreviousSp */
+    CHECK(*(ULONG_PTR *)(teb + 0x2d0) == 0 && *(ULONG_PTR *)(teb + 0x2d8) == 0 && *(ULONG_PTR *)(teb + 0x2e0) == 0);
+}
+
+/* "syscall" and "int 0x2e" of the program's own: r10 = the address after the instruction */
+static void test_direct(void)
+{
+    unsigned char *code = VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    CHECK(code != NULL);
+    if (!code) return;
+    DWORD n_yield = *(DWORD *)((char *)yield + 4);   /* the number from the stub's "mov eax, n" */
+    static const unsigned char sc[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0, 0x0F, 0x05, 0xC3 };
+    static const unsigned char i2e[] = { 0x4C, 0x8B, 0xD1, 0xB8, 0, 0, 0, 0, 0xCD, 0x2E, 0xC3 };
+    memcpy(code, sc, sizeof sc); memcpy(code + 4, &n_yield, 4);
+    memcpy(code + 64, i2e, sizeof i2e); memcpy(code + 68, &n_yield, 4);
+    DWORD n_close = *(DWORD *)((char *)nclose + 4);
+    memcpy(code + 128, sc, sizeof sc); memcpy(code + 132, &n_close, 4);
+    FlushInstructionCache(GetCurrentProcess(), code, 0x1000);
+    reset();
+    NTSTATUS st = ((yield_fn)code)();
+    CHECK(cb_count == 1);
+    CHECKX(cb_r10[0], code + 10);
+    CHECKX(cb_rax[0], (ULONG)st);
+    reset();
+    st = ((yield_fn)(code + 64))();
+    CHECK(cb_count == 1);
+    CHECKX(cb_r10[0], code + 74);
+    CHECKX(cb_rax[0], (ULONG)st);
+    reset();
+    CHECK(((close_fn)(code + 128))((HANDLE)(ULONG_PTR)0x7FF0) == ST_INVALID_HANDLE);
+    CHECK(cb_count == 1 && cb_rax[0] == (ULONG)ST_INVALID_HANDLE && cb_r10[0] == (ULONG_PTR)(code + 138));
+    /* a jump to the "syscall" inside ntdll's stub (an indirect system call) comes back to the stub's "ret" */
+    VirtualFree(code, 0, MEM_RELEASE);
+}
+
+/* KiUserExceptionDispatcher: once per exception, Windows' stack layout */
+static volatile LONG veh_hits, veh_layout_ok, veh_ctx_same, veh_ctx_ex_ok;
+static LONG CALLBACK bp_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_BREAKPOINT) return EXCEPTION_CONTINUE_SEARCH;
+    veh_hits++;
+    if (cb_count >= 1) {
+        CONTEXT *c = (CONTEXT *)cb_rsp[0];
+        EXCEPTION_RECORD *r = (EXCEPTION_RECORD *)((char *)c + 0x4f0);
+        veh_layout_ok = ((ULONG_PTR)c & 15) == 0 && c->Rip == ep->ContextRecord->Rip && r->ExceptionCode == EXCEPTION_BREAKPOINT
+                        && r->ExceptionAddress == ep->ExceptionRecord->ExceptionAddress;
+        veh_ctx_same = c == ep->ContextRecord && r == ep->ExceptionRecord;
+        /* the CONTEXT_EX after it, as Windows' kernel fills it without XSTATE: All, Legacy, XState (offset, length) */
+        const LONG *x = (const LONG *)(c + 1);
+        veh_ctx_ex_ok = x[0] == -0x4d0 && x[1] == 0x4d0 + 24 && x[2] == -0x4d0 && x[3] == 0x4d0 && x[4] == 0 && x[5] == 25;
+    }
+    ep->ContextRecord->Rip++;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static void test_exception(void)
+{
+    void *kued = (void *)GetProcAddress(nt, "KiUserExceptionDispatcher");
+    CHECK(kued != NULL);
+    void *h = AddVectoredExceptionHandler(1, bp_veh);
+    reset(); veh_hits = 0; veh_layout_ok = 0;
+    __debugbreak();
+    CHECK(veh_hits == 1);
+    CHECK(cb_count == 1);   /* the dispatch only: going on after the handler is NtContinue's way */
+    CHECKX(cb_r10[0], kued);
+    CHECK(veh_layout_ok);
+    CHECK(veh_ctx_same);
+    CHECK(veh_ctx_ex_ok);
+    RemoveVectoredExceptionHandler(h);
+}
+
+/* the trap flag: one EXCEPTION_SINGLE_STEP after the instruction that follows the popfq, TF off in the CONTEXT and
+ * off in the dispatcher and the callback (bug: with a callback the thread stepped through the callback, each step
+ * another exception through it, until the stack was gone); without a callback the same */
+static volatile LONG ss_hits, ss_tf; static void *volatile ss_addr;
+void tf_step(void);
+extern char tf_after[];
+__asm__(".text\n.globl tf_step\ntf_step:\n"
+        "    pushfq\n"
+        "    orq $0x100, (%rsp)\n"
+        "    popfq\n"
+        "    nop\n"
+        ".globl tf_after\ntf_after:\n"
+        "    nop\n"
+        "    nop\n"
+        "    ret\n");
+static LONG CALLBACK ss_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
+    if (++ss_hits > 8) ep->ContextRecord->Rip = (ULONG_PTR)tf_after + 2;   /* (stepping on: end it) */
+    ss_addr = ep->ExceptionRecord->ExceptionAddress;
+    ss_tf |= ep->ContextRecord->EFlags & 0x100;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static void test_trap_flag(int with_cb)
+{
+    void *kued = (void *)GetProcAddress(nt, "KiUserExceptionDispatcher");
+    void *h = AddVectoredExceptionHandler(1, ss_veh);
+    CHECK(set_cb(with_cb ? (void *)instr_cb : NULL) == 0);
+    reset(); ss_hits = 0; ss_tf = 0; ss_addr = NULL;
+    tf_step();
+    LONG n = cb_count;
+    CHECK(set_cb(NULL) == 0);
+    CHECK(ss_hits == 1);
+    CHECKX(ss_addr, tf_after);
+    CHECK(ss_tf == 0);
+    if (with_cb) CHECK(n >= 1 && cb_r10[0] == (ULONG_PTR)kued);
+    else CHECK(n == 0);
+    RemoveVectoredExceptionHandler(h);
+}
+
+/* NtContinue: never called back */
+static void test_continue(void)
+{
+    static CONTEXT ctx;
+    static volatile LONG pass;
+    pass = 0;
+    capture(&ctx);
+    if (InterlockedIncrement(&pass) == 1) {
+        reset();
+        ncontinue(&ctx, FALSE);
+        CHECK(0);   /* not reached */
+    }
+    CHECK(pass == 2);
+    CHECK(cb_count == 0);
+}
+
+/* user APCs: KiUserApcDispatcher with its arguments; a system call inside the APC is called back as well */
+static volatile ULONG_PTR apc_arg; static volatile LONG apc_calls;
+static void WINAPI apc_fn(ULONG_PTR a) { apc_arg = a; apc_calls++; yield(); }
+static void test_apc(void)
+{
+    void *kuad = (void *)GetProcAddress(nt, "KiUserApcDispatcher");
+    CHECK(kuad != NULL);
+    apc_calls = 0;
+    CHECK(QueueUserAPC(apc_fn, GetCurrentThread(), 0x1234));
+    reset();
+    CHECK(SleepEx(0, TRUE) == WAIT_IO_COMPLETION);
+    CHECK(apc_calls == 1 && apc_arg == 0x1234);
+    CHECK(cb_count == 2);
+    CHECKX(cb_r10[0], kuad);
+    CHECK((cb_rsp[0] & 15) == 0);   /* the CONTEXT at rsp */
+    CHECKX(cb_r10[1], stub_ret((void *)yield));
+    /* two queued: two transitions (and the yields inside) */
+    apc_calls = 0;
+    CHECK(QueueUserAPC(apc_fn, GetCurrentThread(), 1) && QueueUserAPC(apc_fn, GetCurrentThread(), 2));
+    reset();
+    CHECK(SleepEx(0, TRUE) == WAIT_IO_COMPLETION);
+    CHECK(apc_calls == 2 && apc_arg == 2);
+    CHECK(cb_count == 4 && cb_r10[0] == (ULONG_PTR)kuad && cb_r10[2] == (ULONG_PTR)kuad);
+}
+
+/* a thread created afterwards: LdrInitializeThunk before its start routine, then its own system calls */
+static volatile LONG thr_found_ldr, thr_found_yield;
+static DWORD WINAPI thread_fn(void *p)
+{
+    void *ldr = (void *)GetProcAddress(nt, "LdrInitializeThunk");
+    ULONG_PTR me = GetCurrentThreadId();
+    LONG n = cb_count < 256 ? cb_count : 256;
+    for (LONG i = 0; i < n; i++) if (cb_tid[i] == me && cb_r10[i] == (ULONG_PTR)ldr) thr_found_ldr = 1;
+    LONG before = cb_count;
+    yield();
+    for (LONG i = before; i < cb_count && i < 256; i++) if (cb_tid[i] == me && cb_r10[i] == (ULONG_PTR)stub_ret((void *)yield)) thr_found_yield = 1;
+    return (DWORD)(ULONG_PTR)p;
+}
+static void test_thread(void)
+{
+    CHECK(GetProcAddress(nt, "LdrInitializeThunk") != NULL);
+    reset();
+    HANDLE t = CreateThread(NULL, 0, thread_fn, (void *)7, 0, NULL);
+    DWORD code = 0;
+    CHECK(t && WaitForSingleObject(t, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 7);
+    CloseHandle(t);
+    CHECK(thr_found_ldr);
+    CHECK(thr_found_yield);
+}
+
+/* hooks on ntdll!LdrInitializeThunk and KiUserApcDispatcher fire without a callback too (anti-cheat hooks them to see
+ * new threads and APC injection): a one-shot inline hook (mov rax, imm64; jmp rax) that records the CONTEXT at rsp and
+ * the rsp, puts the bytes back and jumps to the export */
+static unsigned char hook_saved[2][12]; void *hook_target[2]; static volatile LONG hook_hits[2];
+static CONTEXT hook_ctx[2]; static ULONG_PTR hook_rsp[2];
+void hook_ldr(void); void hook_apc(void);
+void hook_c(int which, CONTEXT *c)
+{
+    DWORD old;
+    hook_hits[which]++;
+    hook_ctx[which] = *c;
+    hook_rsp[which] = (ULONG_PTR)c;
+    VirtualProtect(hook_target[which], 12, PAGE_EXECUTE_READWRITE, &old);
+    memcpy(hook_target[which], hook_saved[which], 12);
+    VirtualProtect(hook_target[which], 12, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), hook_target[which], 12);
+}
+__asm__(".text\n.globl hook_ldr\nhook_ldr:\n"
+        "    movq %rsp, %rdx\n    xorl %ecx, %ecx\n    subq $0x20, %rsp\n    call hook_c\n    addq $0x20, %rsp\n"
+        "    jmp *hook_target(%rip)\n"
+        ".globl hook_apc\nhook_apc:\n"
+        "    movq %rsp, %rdx\n    movl $1, %ecx\n    subq $0x20, %rsp\n    call hook_c\n    addq $0x20, %rsp\n"
+        "    jmp *hook_target+8(%rip)\n");
+static int hook_set(int which, const char *name, void (*fn)(void))
+{
+    unsigned char *t = (unsigned char *)GetProcAddress(nt, name);
+    DWORD old;
+    if (!t || !VirtualProtect(t, 12, PAGE_EXECUTE_READWRITE, &old)) return 0;
+    hook_target[which] = t; hook_hits[which] = 0;
+    memcpy(hook_saved[which], t, 12);
+    t[0] = 0x48; t[1] = 0xB8; memcpy(t + 2, &fn, 8); t[10] = 0xFF; t[11] = 0xE0;
+    VirtualProtect(t, 12, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), t, 12);
+    return 1;
+}
+static DWORD WINAPI start_a(void *p) { return (DWORD)(ULONG_PTR)p; }
+static DWORD WINAPI start_b(void *p) { return (DWORD)(ULONG_PTR)p + 100; }
+static void test_hooks(void)
+{
+    CHECK(set_cb(NULL) == 0);
+    void *uts = (void *)GetProcAddress(nt, "RtlUserThreadStart");
+    /* a plain thread: the CONTEXT has the start routine and argument, Rip RtlUserThreadStart */
+    CHECK(hook_set(0, "LdrInitializeThunk", hook_ldr));
+    HANDLE t = CreateThread(NULL, 0, start_a, (void *)5, 0, NULL);
+    DWORD code = 0;
+    CHECK(t && WaitForSingleObject(t, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 5);
+    CloseHandle(t);
+    CHECK(hook_hits[0] == 1);
+    CHECKX(hook_ctx[0].Rcx, start_a);
+    CHECKX(hook_ctx[0].Rdx, 5);
+    CHECK((hook_rsp[0] & 15) == 0);
+    if (uts) CHECKX(hook_ctx[0].Rip, uts);
+    /* created suspended and given another start routine and argument: the CONTEXT has those, and the thunk runs
+     * below the stack pointer the program's context has (what the program put above it stays) */
+    CHECK(hook_set(0, "LdrInitializeThunk", hook_ldr));
+    t = CreateThread(NULL, 0, start_a, (void *)6, CREATE_SUSPENDED, NULL);
+    CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL;
+    CHECK(t && GetThreadContext(t, &c));
+    DWORD64 init_rip = c.Rip;
+    c.Rcx = (DWORD64)(ULONG_PTR)start_b; c.Rdx = 7;
+    CHECK(SetThreadContext(t, &c));
+    CHECK(ResumeThread(t) == 1);
+    code = 0;
+    CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 107);
+    CloseHandle(t);
+    CHECK(hook_hits[0] == 1);
+    CHECKX(hook_ctx[0].Rcx, start_b);
+    CHECKX(hook_ctx[0].Rdx, 7);
+    CHECKX(hook_ctx[0].Rip, init_rip);
+    CHECK(hook_rsp[0] < c.Rsp && hook_ctx[0].Rsp < c.Rsp);
+    /* a user APC: P1Home the argument, P4Home the routine */
+    CHECK(hook_set(1, "KiUserApcDispatcher", hook_apc));
+    apc_calls = 0;
+    CHECK(QueueUserAPC(apc_fn, GetCurrentThread(), 0x77));
+    CHECK(SleepEx(0, TRUE) == WAIT_IO_COMPLETION);
+    CHECK(apc_calls == 1 && apc_arg == 0x77);
+    CHECK(hook_hits[1] == 1);
+    CHECKX(hook_ctx[1].P1Home, 0x77);
+    CHECKX(hook_ctx[1].P4Home, apc_fn);
+    CHECK((hook_rsp[1] & 15) == 0);
+}
+
+/* a callback that raises an exception inside itself (Disabled set: the exception's transition passes through) */
+static volatile LONG raise_veh_hits;
+static LONG CALLBACK raise_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_BREAKPOINT || ep->ExceptionRecord->ExceptionAddress != instr_cb_int3)
+        return EXCEPTION_CONTINUE_SEARCH;
+    raise_veh_hits++;
+    ep->ContextRecord->Rip++;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static void test_raise(void)
+{
+    void *h = AddVectoredExceptionHandler(1, raise_veh);
+    CHECK(set_cb((void *)instr_cb_raise) == 0);
+    cb_raise_count = 0; raise_veh_hits = 0; cb_raise_arm = 1;
+    NTSTATUS st = nclose((HANDLE)(ULONG_PTR)0x7FF0);
+    CHECK(st == ST_INVALID_HANDLE);   /* rax kept across the exception */
+    CHECK(raise_veh_hits == 1);
+    CHECK(cb_raise_count == 1);
+    CHECK(((BYTE *)NtCurrentTeb())[0x2ec] == 0);
+    RemoveVectoredExceptionHandler(h);
+}
+
+/* a callback in memory that is gone: the program gets the access violation at its address (not the callback again,
+ * for ever); a handler that takes it away and goes on at r10 continues the system call's caller */
+static volatile LONG gone_hits; static void *gone_at;
+static LONG CALLBACK gone_veh(EXCEPTION_POINTERS *ep)
+{
+    EXCEPTION_RECORD *r = ep->ExceptionRecord;
+    if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r->ExceptionAddress != gone_at) return EXCEPTION_CONTINUE_SEARCH;
+    gone_hits++;
+    if (r->NumberParameters != 2 || r->ExceptionInformation[0] != 8 || r->ExceptionInformation[1] != (ULONG_PTR)gone_at) gone_hits += 100;
+    set_cb(NULL);
+    ep->ContextRecord->Rip = ep->ContextRecord->R10;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static void test_gone(void)
+{
+    unsigned char *p = VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    CHECK(p != NULL);
+    if (!p) return;
+    p[0] = 0x41; p[1] = 0xFF; p[2] = 0xE2;   /* jmp r10 */
+    FlushInstructionCache(GetCurrentProcess(), p, 3);
+    CHECK(set_cb(p) == 0);
+    CHECK(nclose((HANDLE)(ULONG_PTR)0x7FF0) == ST_INVALID_HANDLE);
+    CHECK(VirtualFree(p, 0, MEM_RELEASE));
+    gone_at = p; gone_hits = 0;
+    void *h = AddVectoredExceptionHandler(1, gone_veh);
+    CHECK(nclose((HANDLE)(ULONG_PTR)0x7FF0) == ST_INVALID_HANDLE);
+    CHECK(gone_hits == 1);
+    RemoveVectoredExceptionHandler(h);
+}
+
+/* another process: through its handle broker, with SeDebugPrivilege; the address is the child's */
+static int enable_privilege(const char *name, BOOL on)
+{
+    HANDLE tok; TOKEN_PRIVILEGES tp = { 1, { { { 0, 0 }, on ? SE_PRIVILEGE_ENABLED : 0 } } };
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &tok)) return 0;
+    int ok = LookupPrivilegeValueA(NULL, name, &tp.Privileges[0].Luid) && AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL)
+             && GetLastError() == ERROR_SUCCESS;
+    CloseHandle(tok);
+    return ok;
+}
+static void names(DWORD pid, char *ready, char *go, char *map)
+{
+    sprintf(ready, "Local\\instrcb_ready_%lu", pid); sprintf(go, "Local\\instrcb_go_%lu", pid); sprintf(map, "Local\\instrcb_map_%lu", pid);
+}
+static int child_main(DWORD ppid)
+{
+    char rn[64], gn[64], mn[64]; names(ppid, rn, gn, mn);
+    HANDLE ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, rn), go = OpenEventA(SYNCHRONIZE, FALSE, gn);
+    HANDLE map = OpenFileMappingA(FILE_MAP_WRITE, FALSE, mn);
+    if (!ready || !go || !map) return 10;
+    void **v = MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, 16);
+    if (!v) return 11;
+    v[0] = (void *)instr_cb;
+    reset();
+    SetEvent(ready);
+    if (WaitForSingleObject(go, 10000)) return 12;
+    LONG before = cb_count;
+    yield(); yield(); yield();
+    if (cb_count - before != 3) return 13;
+    if (cb_r10[(cb_count - 1) & 255] != (ULONG_PTR)stub_ret((void *)yield)) return 14;
+    if (set_cb(NULL)) return 15;
+    before = cb_count;
+    yield();
+    return cb_count == before ? 0 : 16;
+}
+static void test_other_process(void)
+{
+    char rn[64], gn[64], mn[64]; names(GetCurrentProcessId(), rn, gn, mn);
+    HANDLE ready = CreateEventA(NULL, TRUE, FALSE, rn), go = CreateEventA(NULL, TRUE, FALSE, gn);
+    HANDLE map = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, mn);
+    CHECK(ready && go && map);
+    void **v = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 16);
+    char exe[MAX_PATH], cmd[MAX_PATH + 32];
+    GetModuleFileNameA(NULL, exe, MAX_PATH);
+    snprintf(cmd, sizeof cmd, "\"%s\" child %lu", exe, GetCurrentProcessId());
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi = { 0 };
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    if (!pi.hProcess) return;
+    CHECK(WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0);
+    void *cb = v ? v[0] : NULL;
+    CHECK(cb != NULL);
+    enable_privilege("SeDebugPrivilege", FALSE);
+    CHECK(sip(pi.hProcess, 40, &cb, sizeof cb) == (NTSTATUS)0xC0000061);   /* STATUS_PRIVILEGE_NOT_HELD */
+    CHECK(sip(pi.hProcess, 40, &cb, 3) == ST_INFO_LENGTH_MISMATCH);
+    if (enable_privilege("SeDebugPrivilege", TRUE)) {
+        CHECK(sip(pi.hProcess, 40, &cb, sizeof cb) == 0);
+        enable_privilege("SeDebugPrivilege", FALSE);
+    } else printf("instrcb: no SeDebugPrivilege, another process's callback not tested\n");
+    SetEvent(go);
+    DWORD code = 99;
+    CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code));
+    if (code) printf("instrcb: child exit code %lu\n", code);
+    CHECK(code == 0);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    if (v) UnmapViewOfFile(v);
+    CloseHandle(map); CloseHandle(ready); CloseHandle(go);
+}
+
+static void WINAPI bench_apc(ULONG_PTR a) { (void)a; }
+static DWORD WINAPI bench_thread(void *p) { (void)p; return 0; }
+static double bench_once(void)
+{
+    LARGE_INTEGER c, f, t0, t1;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t0);
+    for (int i = 0; i < 10000000; i++) nqpc(&c, NULL);
+    QueryPerformanceCounter(&t1);
+    return (double)(t1.QuadPart - t0.QuadPart) * 1e9 / f.QuadPart / 1e7;
+}
+static int bench(void)
+{
+    double off = 1e9, on = 1e9, on2 = 1e9;
+    for (int r = 0; r < 3; r++) { double v = bench_once(); if (v < off) off = v; }
+    set_cb((void *)instr_cb_pass);
+    for (int r = 0; r < 3; r++) { double v = bench_once(); if (v < on) on = v; }
+    set_cb(NULL);
+    for (int r = 0; r < 3; r++) { double v = bench_once(); if (v < on2) on2 = v; }
+    printf("INSTRCB BENCH NtQueryPerformanceCounter: %.2f ns without a callback, %.2f ns with \"jmp r10\", %.2f ns after taking it away\n", off, on, on2);
+    /* the paths that always go through KiUserApcDispatcher / LdrInitializeThunk: a user APC, a thread's start */
+    double apc = 1e9, thr = 1e9;
+    for (int r = 0; r < 3; r++) {
+        LARGE_INTEGER f, t0, t1;
+        QueryPerformanceFrequency(&f);
+        QueryPerformanceCounter(&t0);
+        for (int i = 0; i < 1000000; i++) { QueueUserAPC(bench_apc, GetCurrentThread(), 0); SleepEx(0, TRUE); }
+        QueryPerformanceCounter(&t1);
+        double v = (double)(t1.QuadPart - t0.QuadPart) * 1e9 / f.QuadPart / 1e6; if (v < apc) apc = v;
+        QueryPerformanceCounter(&t0);
+        for (int i = 0; i < 2000; i++) { HANDLE h = CreateThread(NULL, 0, bench_thread, NULL, 0, NULL); WaitForSingleObject(h, INFINITE); CloseHandle(h); }
+        QueryPerformanceCounter(&t1);
+        v = (double)(t1.QuadPart - t0.QuadPart) * 1e9 / f.QuadPart / 2000; if (v < thr) thr = v;
+    }
+    printf("INSTRCB BENCH QueueUserAPC + SleepEx: %.1f ns, CreateThread + wait: %.0f ns\n", apc, thr);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    resolve();
+    if (argc > 2 && !strcmp(argv[1], "child")) return child_main((DWORD)strtoul(argv[2], NULL, 10));
+    if (argc > 1 && !strcmp(argv[1], "bench")) return bench();
+    test_args();
+    test_stubs();
+    test_direct();
+    test_exception();
+    test_trap_flag(1);
+    test_trap_flag(0);
+    CHECK(set_cb((void *)instr_cb) == 0);
+    test_continue();
+    test_apc();
+    test_thread();
+    /* the bare pointer form, and taking it away: no call on the way out of that call, none after */
+    void *p = (void *)instr_cb;
+    reset();
+    CHECK(sip(GetCurrentProcess(), 40, &p, sizeof p) == 0 && cb_count == 1);
+    reset();
+    CHECK(set_cb(NULL) == 0);
+    CHECK(cb_count == 0);
+    yield(); yield();
+    CHECK(cb_count == 0);
+    test_raise();
+    CHECK(set_cb(NULL) == 0);
+    test_gone();
+    CHECK(set_cb(NULL) == 0);
+    reset();
+    yield();
+    CHECK(cb_count == 0);
+    test_hooks();
+    test_other_process();
+    if (fails) { printf("%d failures\n", fails); return 1; }
+    printf("INSTRCB OK\n");
+    return 0;
+}
+#else
+int main(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    resolve();
+    /* WOW64 has no 32-bit instrumentation callback: an honest failure, not a success that never calls it */
+    void *cb = (void *)main;
+    ICB i = { 0, 0, cb };
+    CHECK(sip(GetCurrentProcess(), 40, &cb, sizeof cb) == ST_NOT_SUPPORTED);
+    CHECK(sip(GetCurrentProcess(), 40, &i, sizeof i) == ST_NOT_SUPPORTED);
+    CHECK(sip(GetCurrentProcess(), 40, &i, 8) == ST_INFO_LENGTH_MISMATCH);
+    CHECK(sip(GetCurrentProcess(), 40, &i, 16) == ST_INFO_LENGTH_MISMATCH);
+    CHECK(sip(GetCurrentProcess(), 40, &i, 0) == ST_INFO_LENGTH_MISMATCH);
+    CHECK(sip(GetCurrentProcess(), 40, NULL, 4) == ST_INFO_LENGTH_MISMATCH);
+    CHECK(sip((HANDLE)(ULONG_PTR)0x1234, 40, &cb, sizeof cb) == ST_INVALID_HANDLE);
+    char out[16]; ULONG ret;
+    CHECK(qip(GetCurrentProcess(), 40, out, sizeof out, &ret) == ST_INVALID_INFO_CLASS);
+    if (fails) { printf("%d failures\n", fails); return 1; }
+    printf("INSTRCB OK\n");
+    return 0;
+}
+#endif

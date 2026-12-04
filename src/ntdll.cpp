@@ -913,6 +913,13 @@ LONG tt_process_info_serve(bool set, int cls, uint8_t d[24], DWORD il)
         return ST_SUCCESS;
     case 18: case 21: case 22: case 33: return tt_process_sched_serve(set, cls, d, il);
     case 1: return tt_ws_serve(set, d);
+    case 40: {   /* ProcessInstrumentationCallback: uint64 the callback (an address in this process), 0 none; set only */
+        extern LONG tt_instr_set(void *cb);
+        if (!set) return ST_INVALID_INFO_CLASS;
+        uint64_t cb; memcpy(&cb, d, 8);
+        if (!TT_64 && cb > 0xFFFFFFFFull) return ST_INVALID_PARAMETER;
+        return tt_instr_set((void *)(uintptr_t)cb);
+    }
     }
     return ST_INVALID_INFO_CLASS;
 }
@@ -1166,16 +1173,21 @@ static WINAPI NTSTATUS_ tt_NtSetInformationProcess(HANDLE h, int cls, void *buf,
         if (!buf || !ulong_in(v)) return ST_INFO_LENGTH_MISMATCH;
         if (v > 5) return ST_INVALID_PARAMETER;
         return set_hint(h, cls, &v, 4);
-    case 40:   /* ProcessInstrumentationCallback: a bare callback pointer or PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION
-                * {Version, Reserved, Callback}. Another process needs SeDebugPrivilege, as on Windows. Not implemented:
-                * accepting the callback without calling it would hide Titania's system calls from anti-cheat that
-                * watches them, so the current process gets an honest STATUS_NOT_SUPPORTED. A real implementation
-                * (the callback invoked on each return to user mode with r10 = the return address and
-                * the TEB's InstrumentationCallbackPreviousPc/Sp set, as Windows and Proton do) is a
-                * planned topic (docs/IMPORT_GAPS.md). */
+    case 40: {   /* ProcessInstrumentationCallback: a bare callback pointer or PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION
+                  * {Version, Reserved, Callback} (Version and Reserved not checked, as under Wine); NULL takes it away.
+                  * Called on every return to user mode (instrcb.cpp). Another process needs SeDebugPrivilege, as on
+                  * Windows; the callback is set in it through its handle broker (an address there). 32-bit: WOW64
+                  * defines no 32-bit callback, so STATUS_NOT_SUPPORTED stays (docs/IMPORT_GAPS.md). */
         if (!buf || (len != sizeof(void *) && len != 2 * sizeof(ULONG) + sizeof(void *))) return ST_INFO_LENGTH_MISMATCH;
         if (!self_process(h) && !tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
-        return ST_NOT_SUPPORTED;
+        if (!TT_64) return ST_NOT_SUPPORTED;
+        void *cb; memcpy(&cb, (uint8_t *)buf + (len == sizeof(void *) ? 0 : 2 * sizeof(ULONG)), sizeof cb);
+        extern LONG tt_instr_set(void *cb);
+        if (self_process(h)) return tt_instr_set(cb);
+        uint8_t d[24] = {}; uint64_t v = (uint64_t)(uintptr_t)cb; memcpy(d, &v, 8);
+        bool reached; NTSTATUS_ st = tt_process_info_remote(h, true, cls, d, &reached);
+        return reached ? st : ST_NOT_SUPPORTED;   /* not a Titania process (or one that does not answer) */
+    }
     case 31:   /* ProcessDebugFlags: PROCESS_DEBUG_INHERIT (1) or 0 (NoDebugInherit), read back by the query */
         if (!buf || !ulong_in(v)) return ST_INFO_LENGTH_MISMATCH;
         if (v > 1) return ST_INVALID_PARAMETER;

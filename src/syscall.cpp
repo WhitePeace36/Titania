@@ -229,6 +229,24 @@ static void stubs_init(void)
     unnamed_register();
     stubs_on = true;
 }
+/* ProcessInstrumentationCallback (instrcb.cpp): while a callback is set every system call stub goes through
+ * tt_instr_nt_entry; the stubs of exports that are no system calls on Windows keep their builtin. NtContinue keeps
+ * its builtin only to save the detour: it never returns, so it would never reach the callback through
+ * tt_instr_nt_entry either (Windows does not call it there; NtContinueEx would behave the same). Off: the plain table. */
+extern "C" char tt_instr_nt_entry[];
+bool tt_syscall_instrument(bool on)
+{
+    if (!stubs_on) return false;
+    void **t = (void **)TABLE_PAGE;
+    if (mprotect(t, 0x1000, PROT_READ | PROT_WRITE)) return false;
+    for (unsigned i = 0; i < NSYS; i++) {
+        if (!sc_list[i].stub || !strcmp(sc_list[i].name, "NtContinue")) continue;
+        void *plain = tt_nt_syscall_fn[i] ? tt_nt_syscall_fn[i] : (void *)tt_syscall_unimpl_stub;
+        __atomic_store_n(&t[i], on ? (void *)tt_instr_nt_entry : plain, __ATOMIC_RELEASE);
+    }
+    mprotect(t, 0x1000, PROT_READ);
+    return true;
+}
 
 /* ---- Syscall User Dispatch (x86-64) ---- */
 /* tt_sud_resume: where host code goes on after its system call, a small stack (a signal delivered right after the
@@ -297,12 +315,12 @@ __asm__(".pushsection .text\n"
         "    movq %rbp, %rsp\n"
         "    popq %rbp\n"
         "    .cfi_def_cfa %rsp, 8\n"
-        "    ret\n"
+        "    jmp 6f\n"
         "    .cfi_def_cfa %rbp, 16\n"
         "3:  movl $0xC000001C, %eax\n"          /* STATUS_INVALID_SYSTEM_SERVICE */
         "    popq %rbp\n"
         "    .cfi_def_cfa %rsp, 8\n"
-        "    ret\n"
+        "    jmp 6f\n"
         "    .cfi_def_cfa %rbp, 16\n"
         "4:  movl %r10d, %ecx\n"
         "    subq $0x20, %rsp\n"
@@ -311,7 +329,18 @@ __asm__(".pushsection .text\n"
         "    movq %rbp, %rsp\n"
         "    popq %rbp\n"
         "    .cfi_def_cfa %rsp, 8\n"
+        /* ProcessInstrumentationCallback (instrcb.cpp): the program goes on in the callback with r10 = the address
+         * after its instruction, rcx = the callback, r11 = the flags (sysret's) */
+        "6:  movq tt_instr_callback(%rip), %rcx\n"
+        "    testq %rcx, %rcx\n"
+        "    jnz 7f\n"
         "    ret\n"
+        "7:  popq %r10\n"
+        "    .cfi_def_cfa_offset 0\n"
+        "    .cfi_register %rip, %r10\n"
+        "    pushfq\n"
+        "    popq %r11\n"
+        "    jmp *%rcx\n"
         "    .cfi_endproc\n"
         ".size tt_sud_nt_entry, .-tt_sud_nt_entry\n"
         /* host code's own system call, again, with the selector at ALLOW from tt_sud_host_syscall up to
@@ -1082,6 +1111,7 @@ int tt_syscall_host_entry_pc(uintptr_t, uintptr_t *) { return 0; }
 bool tt_signal_host_chain(int, siginfo_t *, void *) { return false; }
 bool tt_signal_foreign(int, siginfo_t *, void *) { return false; }
 bool tt_syscall_dispatch_active(void) { return false; }
+bool tt_syscall_instrument(bool) { return false; }
 /* (no longjmp of the executable's own on i386: libc's) */
 extern "C" void tt_real_siglongjmp(struct __jmp_buf_tag *env, int val) { siglongjmp(env, val); }
 #endif

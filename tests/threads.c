@@ -704,12 +704,18 @@ static int process_info_tests(void)
 #else
     PCHECK(GetLastError() == ERROR_ACCESS_DENIED);
 #endif
-    /* ProcessInstrumentationCallback: never a success without the callback being called (it would hide system calls
-     * from anti-cheat); another process needs SeDebugPrivilege first (Windows) */
-    struct { ULONG version, reserved; void *cb; } icb = { 0, 0, (void *)idle_thread };
-    PCHECK(sip(self, 40, &icb, sizeof icb) == (LONG)0xC00000BB);
-    PCHECK(sip(self, 40, &icb.cb, sizeof icb.cb) == (LONG)0xC00000BB);
-    PCHECK(sip(full, 40, &icb.cb, sizeof icb.cb) == (LONG)0xC00000BB);
+    /* ProcessInstrumentationCallback (tests/instrcb.c calls one): NULL takes it away, a success on x86-64; never a
+     * success on 32-bit without the callback being called (it would hide system calls from anti-cheat); another
+     * process needs SeDebugPrivilege first (Windows) */
+    struct { ULONG version, reserved; void *cb; } icb = { 0, 0, NULL };
+#ifdef _WIN64
+    const LONG icb_set = 0;
+#else
+    const LONG icb_set = (LONG)0xC00000BB;
+#endif
+    PCHECK(sip(self, 40, &icb, sizeof icb) == icb_set);
+    PCHECK(sip(self, 40, &icb.cb, sizeof icb.cb) == icb_set);
+    PCHECK(sip(full, 40, &icb.cb, sizeof icb.cb) == icb_set);
     PCHECK(sip(self, 40, &icb, 2) == (LONG)0xC0000004);
     PCHECK(sip(self, 40, &icb, sizeof icb + 1) == (LONG)0xC0000004);
     PCHECK(sip(self, 40, &icb, sizeof icb - 1) == (LONG)0xC0000004);
@@ -727,7 +733,7 @@ static int process_info_tests(void)
         PCHECK(sip(child, 40, &icb, sizeof icb) == (LONG)0xC0000061);
         PCHECK(sip(child, 40, &icb, 3) == (LONG)0xC0000004);
         if (enable_privilege("SeDebugPrivilege", TRUE)) {
-            PCHECK(sip(child, 40, &icb, sizeof icb) == (LONG)0xC00000BB);
+            PCHECK(sip(child, 40, &icb, sizeof icb) == icb_set);
             enable_privilege("SeDebugPrivilege", FALSE);
         }
         /* another process's settings are kept there and read back, ours stay (bug: its hints were dropped and read as

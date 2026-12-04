@@ -493,6 +493,7 @@ if [ "$B" = build32 ]; then
 fi
 run "heapexec (HeapCreate(HEAP_CREATE_ENABLE_EXECUTE): blocks run code, as Mono's JIT needs for dynamic methods; other heaps stay non-executable)" "HEAPEXEC OK" env TITANIA_STRICT=1 ../titania heapexec.exe
 run "syscall (Windows system calls the program makes itself: syscall/int 0x2e with Windows numbers, ntdll's Nt stubs, copies, indirect calls; WOW64 call fs:[0xC0])" "SYSCALL OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania syscall.exe
+run "instrcb (ProcessInstrumentationCallback: called after ntdll's system call stubs, direct system calls, exception and APC dispatch, a new thread's start; never after NtContinue; another process's; 32-bit: STATUS_NOT_SUPPORTED)" "INSTRCB OK" env TITANIA_STRICT=1 ../titania instrcb.exe
 run "perflib (performance counter providers v2: counter sets, instances, values by reference and direct; error codes)" "PERFLIB OK" env TITANIA_STRICT=1 ../titania perflib.exe
 run "rpcrt4 (UUIDs, kernel32/kernelbase GetProcAddress split)" "RPCRT4 OK" env TITANIA_STRICT=1 ../titania rpcrt4.exe
 run "rpcndr (NDR engine: stubless proxies, interpreted stubs, every type class, hostile messages; plain RPC over ncalrpc/ncacn_np, endpoint mapper, context handle rundown; COM through a proxy/stub DLL)" "RPCNDR OK" env TITANIA_STRICT=1 ../titania rpcndr.exe

@@ -179,6 +179,18 @@ numbers from ntdll's stubs, run copies of them or jump to the `syscall` inside o
   bootstrapper (it makes Linux system calls itself). Limits: a thread-creating `clone` outside libc on a Windows
   thread is not supported; a host library that installs its own SIGSYS handler later takes dispatch over (as in
   Wine); with a clocksource the vDSO cannot read every clock read pays the host round trip.
+- **Instrumentation callback** (`src/instrcb.cpp`, NtSetInformationProcess class 40, x86-64): while one is set the
+  table page sends every system call stub to `tt_instr_nt_entry` (none set: the plain table, no cost), which calls
+  the builtin and goes on in the callback with r10 = the stub's `ret` (stub + 0x14), rax = the status, rcx = the
+  callback, r11 = the flags; `tt_sud_nt_entry` the same with r10 = after the program's own instruction. Hardware
+  exceptions enter the exported `KiUserExceptionDispatcher` with Windows' stack (CONTEXT at rsp, EXCEPTION_RECORD at
+  rsp + 0x4f0, trap flag off as Windows clears it), through the callback when one is set; user APCs and a new
+  thread's start always go through `KiUserApcDispatcher`/`LdrInitializeThunk` (a captured CONTEXT, NtContinue back;
+  hooks on them fire), through the callback when one is set. NtContinue: never. The TEB's InstrumentationCallback*
+  fields are the callback's. A fault at the callback's own address is dispatched without it. Not covered:
+  KiUserCallbackDispatcher, Win32 functions (no system calls inside the runtime), NtRaiseException (no kernel
+  round trip), the main thread's start, r10 of a stub copy outside ntdll (ntdll's own stub); 32-bit:
+  STATUS_NOT_SUPPORTED. Another process: its handle broker.
 
 ## Calling-convention bridging
 

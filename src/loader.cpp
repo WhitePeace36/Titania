@@ -266,6 +266,8 @@ static lazy_dir lazy_dirs[3];
 #ifdef __x86_64__
 /* ntdll's system call stubs (base + LAZY_END, syscall.cpp), once its module has them */
 static uint8_t *ntdll_stubs;
+/* instrcb.cpp: ntdll's system call stubs (NULL: none, the Nt exports are the builtins) */
+uint8_t *tt_ntdll_stubs(void) { return __atomic_load_n(&ntdll_stubs, __ATOMIC_ACQUIRE); }
 extern "C" { uintptr_t tt_raise_return_pc; }   /* src/seh.cpp */
 #endif
 int tt_syscall_stub_index(const char *name);

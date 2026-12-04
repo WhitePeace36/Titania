@@ -36,7 +36,7 @@ extern WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 extern WINAPI void tt_RtlRaiseException(EXCEPTION_RECORD *);
 extern WINAPI void tt_RtlUnwindEx(PVOID, PVOID, EXCEPTION_RECORD *, PVOID, CONTEXT *, void *);
 extern WINAPI void tt_RtlUnwind(PVOID, PVOID, EXCEPTION_RECORD *, PVOID);
-extern void tt_signal_trampoline(void);
+extern void tt_KiUserExceptionDispatcher(void);
 extern CDECL int tt__setjmp(void *, void *);
 extern CDECL void __attribute__((noreturn)) tt_longjmp_raw(void *, int);
 }
@@ -909,8 +909,13 @@ static CDECL EXCEPTION_DISPOSITION tt___C_specific_handler(EXCEPTION_RECORD *rec
 }
 
 /* ------------------------------------------------------------------ hardware faults */
+extern "C" void *tt_instr_callback;   /* instrcb.cpp: the instrumentation callback, NULL: none */
 
-typedef struct { EXCEPTION_RECORD rec; CONTEXT ctx; } fault_frame;
+/* Windows' layout at KiUserExceptionDispatcher (code that reads it from an instrumentation callback, instrcb.cpp): the
+ * CONTEXT at rsp, a CONTEXT_EX after it, the EXCEPTION_RECORD at rsp + 0x4f0 */
+struct ctx_ex_part { LONG Offset; DWORD Length; };
+typedef struct { CONTEXT ctx; struct ctx_ex_part all, legacy, xstate; DWORD64 pad; EXCEPTION_RECORD rec; } fault_frame;
+static_assert(sizeof(CONTEXT) == 0x4d0 && offsetof(fault_frame, rec) == 0x4f0, "KiUserExceptionDispatcher's stack");
 
 /* (a breakpoint from the signal handler is an int3: the debugger sees the instruction pointer after it) */
 extern "C" void tt_dispatch_signal(EXCEPTION_RECORD *rec, CONTEXT *ctx) { dispatch_exception(rec, ctx, rec->ExceptionCode == (DWORD)STATUS_BREAKPOINT && rec->NumberParameters == 1); }
@@ -1171,11 +1176,28 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         rec->NumberParameters = 1;
         break;
     }
-    /* continue in tt_signal_trampoline on the faulting thread's own stack */
-    uc->uc_mcontext.gregs[REG_RSP] = (greg_t)(((DWORD64)ff - 64) & ~15ul);
-    uc->uc_mcontext.gregs[REG_RIP] = (greg_t)tt_signal_trampoline;
-    uc->uc_mcontext.gregs[REG_RDI] = (greg_t)&ff->rec;
-    uc->uc_mcontext.gregs[REG_RSI] = (greg_t)&ff->ctx;
+    /* the CONTEXT_EX Windows' kernel puts there without XSTATE (Wine's tests of it, unix/signal_x86_64.c
+     * context_init_xstate): All the CONTEXT and CONTEXT_EX without its 8 alignment bytes, XState offset 0 length 25 */
+    ff->all = { -(LONG)sizeof(CONTEXT), (DWORD)(sizeof(CONTEXT) + 24) };
+    ff->legacy = { -(LONG)sizeof(CONTEXT), (DWORD)sizeof(CONTEXT) };
+    ff->xstate = { 0, 25 };
+    ff->pad = 0;
+    /* continue in KiUserExceptionDispatcher on the faulting thread's own stack, the CONTEXT at rsp. With an
+     * instrumentation callback (instrcb.cpp) through it first, r10 = the dispatcher, as Windows' kernel goes there; not
+     * for a fault of the callback's own first instruction (gone, or a breakpoint there): Windows would call it again for
+     * ever until the stack was used up, here the program gets the exception. The trap flag goes off as Windows'
+     * KiDispatchException clears it (the CONTEXT keeps the program's flags without it): with it the dispatcher, or the
+     * callback, would single-step itself (bug: with a callback a "pushfq; or TF; popfq" recursed in the callback until
+     * the stack was gone). r11 = the flags, as on the system call paths. */
+    uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x100;
+    uc->uc_mcontext.gregs[REG_R11] = uc->uc_mcontext.gregs[REG_EFL];
+    uc->uc_mcontext.gregs[REG_RSP] = (greg_t)&ff->ctx;
+    uc->uc_mcontext.gregs[REG_RIP] = (greg_t)tt_KiUserExceptionDispatcher;
+    if (void *cb = __atomic_load_n(&tt_instr_callback, __ATOMIC_ACQUIRE); cb && rec->ExceptionAddress != cb) {
+        uc->uc_mcontext.gregs[REG_R10] = (greg_t)tt_KiUserExceptionDispatcher;
+        uc->uc_mcontext.gregs[REG_RCX] = (greg_t)cb;
+        uc->uc_mcontext.gregs[REG_RIP] = (greg_t)cb;
+    }
 }
 /* syscall.cpp: "int N" that Windows refuses with a #GP (error code: the gate, N << 3 | 2) but Linux runs (int 0x80, a
  * Linux system call) in the program's code: the access violation the program would get */
@@ -1314,13 +1336,14 @@ static WINAPI void __attribute__((noreturn)) tt_RtlExitUserThread(DWORD code)
 /* NtContinue: the thread goes on with ctx (RtlRestoreContext's restore); alert: user APCs first, as NtTestAlert.
  * Programs call it through a direct system call too (syscall.cpp). Bad pointer: STATUS_ACCESS_VIOLATION, as the
  * kernel's probe of the record answers. */
-static WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert)
+extern void tt_syscall_pc_set(uintptr_t pc);   /* syscall.cpp: the dispatch selector that goes with the new PC */
+extern "C" __attribute__((visibility("hidden"))) WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert);   /* (instrcb.cpp) */
+extern "C" WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert)
 {
     size_t w;
     if (!ctx || !tt_peek_word((const size_t *)ctx, &w) || !tt_peek_word((const size_t *)((const uint8_t *)ctx + sizeof *ctx - 8), &w))
         return (NTSTATUS)0xC0000005;
     if (alert) { typedef NTSTATUS (WINAPI *test_t)(void); if (test_t t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert")) t(); }
-    extern void tt_syscall_pc_set(uintptr_t pc);   /* syscall.cpp: the dispatch selector that goes with the new PC */
     tt_syscall_pc_set((uintptr_t)ctx->Rip);
     tt_RtlRestoreContext(ctx, NULL);
 }
@@ -1386,7 +1409,8 @@ TT_EXPORTS("kernel32", seh,
     { "RtlAddVectoredExceptionHandler", (void *)tt_AddVectoredExceptionHandler },
     { "RtlRemoveVectoredExceptionHandler", (void *)tt_RemoveVectoredExceptionHandler },
     TT_X(RtlExitUserThread), TT_X(RaiseFailFastException), TT_X(__C_specific_handler))
-TT_EXPORTS("ntdll", seh_nt, TT_X(NtContinue), { "ZwContinue", (void *)tt_NtContinue })
+TT_EXPORTS("ntdll", seh_nt, TT_X(NtContinue), { "ZwContinue", (void *)tt_NtContinue },
+           { "KiUserExceptionDispatcher", (void *)tt_KiUserExceptionDispatcher })
 TT_EXPORTS("kernel32", seh_test, TT_X(TitaniaSehGuardTest))
 
 TT_EXPORTS("msvcrt", seh_crt,

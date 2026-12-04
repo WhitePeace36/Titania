@@ -232,13 +232,33 @@ tt_RtlUnwind:
     addq $0x518, %rsp
     ret
 
-/* Signal dispatch trampoline: entered (by rewriting the signal frame) with
- * %rdi = EXCEPTION_RECORD*, %rsi = CONTEXT*, stack 16-byte aligned. SysV C call. */
-    .globl tt_signal_trampoline
-    .type tt_signal_trampoline, @function
-tt_signal_trampoline:
+/* ntdll!KiUserExceptionDispatcher: entered from the fault handler (by rewriting the signal frame; seh.cpp) with
+ * Windows' layout, the CONTEXT at rsp (16-byte aligned) and the EXCEPTION_RECORD at rsp + 0x4f0. SysV C call.
+ * Its unwind information (DWARF: the host's walkers, gdb) leads into the faulting frame through the CONTEXT, as
+ * Windows' (a machine frame) and Wine's do: CFA = the CONTEXT's Rsp, rip and the non-volatile registers from it. It
+ * is a signal frame: the faulting Rip is no return address. (Builtin code has no .pdata: a program's
+ * RtlVirtualUnwind continues at host frames as seh.cpp's header describes.) */
+    .globl tt_KiUserExceptionDispatcher
+    .type tt_KiUserExceptionDispatcher, @function
+tt_KiUserExceptionDispatcher:
+    .cfi_startproc
+    .cfi_signal_frame
+    .cfi_escape 0x0f,0x04,0x77,0x98,0x01,0x06   /* DW_CFA_def_cfa_expression: [rsp + 0x98] (Rsp) */
+    .cfi_escape 0x10,0x10,0x03,0x77,0xf8,0x01   /* DW_CFA_expression rip: rsp + 0xf8 */
+    .cfi_escape 0x10,0x03,0x03,0x77,0x90,0x01   /* rbx: rsp + 0x90 */
+    .cfi_escape 0x10,0x06,0x03,0x77,0xa0,0x01   /* rbp: rsp + 0xa0 */
+    .cfi_escape 0x10,0x04,0x03,0x77,0xa8,0x01   /* rsi: rsp + 0xa8 */
+    .cfi_escape 0x10,0x05,0x03,0x77,0xb0,0x01   /* rdi: rsp + 0xb0 */
+    .cfi_escape 0x10,0x0c,0x03,0x77,0xd8,0x01   /* r12: rsp + 0xd8 */
+    .cfi_escape 0x10,0x0d,0x03,0x77,0xe0,0x01   /* r13: rsp + 0xe0 */
+    .cfi_escape 0x10,0x0e,0x03,0x77,0xe8,0x01   /* r14: rsp + 0xe8 */
+    .cfi_escape 0x10,0x0f,0x03,0x77,0xf0,0x01   /* r15: rsp + 0xf0 */
+    cld
+    leaq 0x4f0(%rsp), %rdi
+    movq %rsp, %rsi
     call tt_dispatch_signal
     ud2
+    .cfi_endproc
 
 /* MS x64 _JUMP_BUFFER: Frame Rbx Rsp Rbp Rsi Rdi R12-R15 Rip MxCsr FpCsr Spare Xmm6-15 */
     .globl tt__setjmp

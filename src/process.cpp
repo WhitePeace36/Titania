@@ -705,7 +705,8 @@ void tt_process::drop_live(tt_thread *t, DWORD code)
 #define TT_CTX_SP Esp
 #endif
 #ifdef __x86_64__
-static WINAPI void __attribute__((noreturn)) tt_RtlUserThreadStart(DWORD (WINAPI *start)(void *), void *arg) { tt_ExitThread(start(arg)); }
+extern "C" __attribute__((visibility("hidden"), noreturn)) WINAPI void tt_RtlUserThreadStart(DWORD (WINAPI *start)(void *), void *arg);
+extern "C" WINAPI void tt_RtlUserThreadStart(DWORD (WINAPI *start)(void *), void *arg) { tt_ExitThread(start(arg)); }   /* (instrcb.cpp too) */
 #else
 /* x86: Windows' RtlUserThreadStart takes the start routine in eax and its argument in ebx, as the initial context
  * shows them. (Bug: it was a stdcall function of two arguments. A program that saves the initial Eip, points Eip
@@ -779,6 +780,19 @@ static void thread_attach_calls(void *p)
     if (tt_dbg_on) tt_dbg_thread_start(t);   /* CREATE_THREAD_DEBUG_EVENT, before DLL_THREAD_ATTACH as on Windows */
     tt_thread_attach_all(t, 2 /* DLL_THREAD_ATTACH */);
 }
+/* A thread's first way into user mode, then thread_attach_calls. x86-64: through ntdll!LdrInitializeThunk with the
+ * start routine and argument of the initial context, the ones a SetThreadContext before the first resume set
+ * (instrcb.cpp: its hooks and the instrumentation callback see them as on Windows). */
+static void thread_init_calls(void *p)
+{
+#ifdef __x86_64__
+    tt_thread *t = (tt_thread *)p;
+    extern void tt_instr_thread_start(void *start, void *arg);
+    if (const CONTEXT *ic = t->init_ctx) tt_instr_thread_start((void *)(uintptr_t)ic->Rcx, (void *)(uintptr_t)ic->Rdx);
+    else tt_instr_thread_start((void *)t->start, t->arg);
+#endif
+    thread_attach_calls(p);
+}
 /* fn(arg) with the stack pointer at sp (16-byte aligned) */
 extern "C" void tt_call_at_sp(void (*fn)(void *), void *arg, uintptr_t sp);
 #ifdef __x86_64__
@@ -836,8 +850,8 @@ static void *thread_trampoline(void *p)
          * thread initialisation runs below the initial context: what the program put on the stack above it (the
          * arguments of the code it starts the thread at) is still there when that code runs. (Bug: they ran in
          * the 32 KiB above it, and a DllMain that used enough stack overwrote it.) */
-        if (t->init_ctx) tt_call_at_sp(thread_attach_calls, t, (t->init_sp - 1024) & ~(uintptr_t)15);
-        else thread_attach_calls(t);
+        if (t->init_ctx) tt_call_at_sp(thread_init_calls, t, (t->init_sp - 1024) & ~(uintptr_t)15);
+        else thread_init_calls(t);
         st = START_GO;
         __atomic_compare_exchange_n(&t->resume_futex, &st, START_RUNNING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
     }
