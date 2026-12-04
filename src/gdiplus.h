@@ -81,5 +81,7 @@ GpStatus gp_status(HRESULT hr);
 GpStatus gp_bitmap_new(UINT w, UINT h, PixelFormat fmt, GpBitmap **out);
 /* copies rc of b converted to dst (a WIC format) into d */
 GpStatus gp_bitmap_read(GpBitmap *b, const GpRect &rc, const wic_pf *dst, BYTE *d, INT dstride);
+/* a new bitmap with the pixels of rc of src in src's format (GdipCloneBitmapAreaI with PixelFormatDontCare) */
+GpStatus gp_bitmap_clone_area(GpBitmap *src, const GpRect &rc, GpBitmap **out);
 GpStatus gp_bitmap_write(GpBitmap *b, const GpRect &rc, const wic_pf *src, const BYTE *s, INT sstride);
 void *gp_api(const char *dll, const char *name);

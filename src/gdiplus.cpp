@@ -441,6 +441,7 @@ static WINAPI GpStatus tt_GdipCloneBitmapAreaI(INT x, INT y, INT w, INT h, Pixel
     *out = b;
     return Ok;
 }
+GpStatus gp_bitmap_clone_area(GpBitmap *src, const GpRect &rc, GpBitmap **out) { return tt_GdipCloneBitmapAreaI(rc.X, rc.Y, rc.Width, rc.Height, src->fmt, src, out); }
 static WINAPI GpStatus tt_GdipCloneBitmapArea(REAL x, REAL y, REAL w, REAL h, PixelFormat fmt, GpBitmap *src, GpBitmap **out)
 {
     return tt_GdipCloneBitmapAreaI((INT)lrintf(x), (INT)lrintf(y), (INT)lrintf(w), (INT)lrintf(h), fmt, src, out);

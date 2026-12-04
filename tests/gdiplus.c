@@ -7,6 +7,7 @@
 #include <math.h>
 #include <float.h>
 #include <string.h>
+#include <limits.h>
 #include <windows.h>
 #include <objbase.h>
 #include <gdiplus.h>
@@ -114,9 +115,10 @@ static void test_startup(void)
 /* an export Titania does not implement answers NotImplemented (STUB_GPSTATUS), never Ok with an unset output */
 static void test_unimplemented(void)
 {
-    GpHatch *h = (GpHatch *)0xdeadbeef;
-    EXPECT(GdipCreateHatchBrush(HatchStyleCross, 0xff000000, 0xffffffff, &h), NotImplemented);
-    CHECK(h == (GpHatch *)0xdeadbeef);
+    GpPathGradient *pg = (GpPathGradient *)0xdeadbeef;
+    GpPointF pts[3] = { { 0, 0 }, { 10, 0 }, { 0, 10 } };
+    EXPECT(GdipCreatePathGradient(pts, 3, WrapModeTile, &pg), NotImplemented);
+    CHECK(pg == (GpPathGradient *)0xdeadbeef);
 }
 
 static void test_decode_png(void)
@@ -2551,6 +2553,449 @@ static void test_path_iter(void)
     GdipDeletePath(p);
 }
 
+/* fills a w x h transparent bitmap with brush (after setup(g) when given) */
+static GpBitmap *brush_fill(GpBrush *br, INT w, INT h, void (*setup)(GpGraphics *))
+{
+    GpBitmap *b = new_bitmap(w, h, PixelFormat32bppARGB);
+    GpGraphics *g = NULL;
+    if (!b) return NULL;
+    EXPECT(GdipGetImageGraphicsContext((GpImage *)b, &g), Ok);
+    if (setup) setup(g);
+    EXPECT(GdipFillRectangleI(g, br, 0, 0, w, h), Ok);
+    GdipDeleteGraphics(g);
+    return b;
+}
+static void origin_extreme(GpGraphics *g) { EXPECT(GdipSetRenderingOrigin(g, INT_MIN, INT_MAX), Ok); }
+static void origin_1_0(GpGraphics *g) { EXPECT(GdipSetRenderingOrigin(g, 1, 0), Ok); }
+static void world_shift_3(GpGraphics *g) { EXPECT(GdipTranslateWorldTransform(g, 3, 0, MatrixOrderPrepend), Ok); }
+#define F 0xff000000
+#define B 0xffffffff
+static void test_hatch(void)
+{
+    GpHatch *h = (GpHatch *)0xdeadbeef;
+    EXPECT(GdipCreateHatchBrush(HatchStyleCross, F, B, NULL), InvalidParameter);
+    EXPECT(GdipCreateHatchBrush(53, F, B, &h), InvalidParameter);
+    EXPECT(GdipCreateHatchBrush(-1, F, B, &h), InvalidParameter);
+    CHECK(h == (GpHatch *)0xdeadbeef);
+    /* every style: created, its getters, both colours somewhere in a tile */
+    for (int st = HatchStyleMin; st <= HatchStyleMax; st++) {
+        GpHatch *hb = NULL;
+        EXPECT(GdipCreateHatchBrush(st, F, B, &hb), Ok);
+        if (!hb) continue;
+        HatchStyle got = -1;
+        ARGB fc = 0, bc = 0;
+        GpBrushType bt = -1;
+        EXPECT(GdipGetHatchStyle(hb, &got), Ok);
+        EXPECT(GdipGetHatchForegroundColor(hb, &fc), Ok);
+        EXPECT(GdipGetHatchBackgroundColor(hb, &bc), Ok);
+        EXPECT(GdipGetBrushType((GpBrush *)hb, &bt), Ok);
+        CHECK(got == st && fc == F && bc == B && bt == BrushTypeHatchFill);
+        GpBitmap *b = brush_fill((GpBrush *)hb, 16, 16, NULL);
+        int nf = 0, nb = 0, other = 0, rep = 0;
+        for (int y = 0; y < 8; y++)
+            for (int x = 0; x < 8; x++) {
+                ARGB c = pixel(b, x, y);
+                nf += c == F; nb += c == B; other += c != F && c != B;
+                rep += c != pixel(b, x + 8, y + 8);   /* an 8x8 tile */
+            }
+        if (!nf || !nb || other || rep) { printf("FAIL: hatch style %d: %d fore, %d back, %d other, %d off the 8x8 tile\n", st, nf, nb, other, rep); fails++; }
+        GdipDisposeImage((GpImage *)b);
+        GdipDeleteBrush((GpBrush *)hb);
+    }
+    struct { int style; int x, y; BOOL fore; } px[] = {
+        { HatchStyleHorizontal, 3, 0, 1 }, { HatchStyleHorizontal, 3, 1, 0 }, { HatchStyleHorizontal, 3, 8, 1 },
+        { HatchStyleVertical, 0, 3, 1 }, { HatchStyleVertical, 1, 3, 0 }, { HatchStyleVertical, 8, 5, 1 },
+        { HatchStyleCross, 0, 5, 1 }, { HatchStyleCross, 5, 0, 1 }, { HatchStyleCross, 5, 5, 0 },
+        { HatchStyleForwardDiagonal, 2, 2, 1 }, { HatchStyleForwardDiagonal, 3, 2, 0 }, { HatchStyleForwardDiagonal, 10, 2, 1 },
+        { HatchStyleBackwardDiagonal, 7, 0, 1 }, { HatchStyleBackwardDiagonal, 0, 7, 1 }, { HatchStyleBackwardDiagonal, 0, 0, 0 },
+        { HatchStyle50Percent, 0, 0, 1 }, { HatchStyle50Percent, 1, 0, 0 }, { HatchStyle50Percent, 1, 1, 1 },
+        { HatchStyleLargeCheckerBoard, 0, 0, 1 }, { HatchStyleLargeCheckerBoard, 4, 0, 0 }, { HatchStyleLargeCheckerBoard, 4, 4, 1 },
+        { HatchStyleSmallGrid, 4, 1, 1 }, { HatchStyleSmallGrid, 1, 1, 0 }, { HatchStyleNarrowHorizontal, 0, 2, 1 },
+        { HatchStyleNarrowHorizontal, 0, 3, 0 }, { HatchStyleDarkVertical, 1, 0, 1 }, { HatchStyleDarkVertical, 2, 0, 0 },
+    };
+    for (size_t i = 0; i < sizeof px / sizeof px[0]; i++) {
+        GpHatch *hb = NULL;
+        GdipCreateHatchBrush(px[i].style, F, B, &hb);
+        GpBitmap *b = brush_fill((GpBrush *)hb, 16, 16, NULL);
+        if (pixel(b, px[i].x, px[i].y) != (px[i].fore ? F : B)) { printf("FAIL: hatch style %d pixel (%d,%d)\n", px[i].style, px[i].x, px[i].y); fails++; }
+        GdipDisposeImage((GpImage *)b);
+        GdipDeleteBrush((GpBrush *)hb);
+    }
+    /* the pattern follows the rendering origin, not the world transform */
+    GpHatch *v = NULL;
+    GdipCreateHatchBrush(HatchStyleVertical, F, B, &v);
+    GpBitmap *b = brush_fill((GpBrush *)v, 16, 16, origin_1_0);
+    CHECK(pixel(b, 1, 3) == F && pixel(b, 0, 3) == B && pixel(b, 9, 3) == F);
+    GdipDisposeImage((GpImage *)b);
+    b = brush_fill((GpBrush *)v, 16, 16, world_shift_3);
+    CHECK(pixel(b, 8, 3) == F && pixel(b, 11, 3) == B && pixel(b, 2, 3) == 0);
+    GdipDisposeImage((GpImage *)b);
+    /* an origin at the INT extremes: INT_MIN is 0 modulo 8, INT_MAX 7 */
+    b = brush_fill((GpBrush *)v, 16, 16, origin_extreme);
+    CHECK(pixel(b, 0, 3) == F && pixel(b, 1, 3) == B && pixel(b, 8, 3) == F);
+    GdipDisposeImage((GpImage *)b);
+    GpHatch *hz = NULL;
+    GdipCreateHatchBrush(HatchStyleHorizontal, F, B, &hz);
+    b = brush_fill((GpBrush *)hz, 16, 16, origin_extreme);
+    CHECK(pixel(b, 3, 7) == F && pixel(b, 3, 0) == B && pixel(b, 3, 15) == F);
+    GdipDisposeImage((GpImage *)b);
+    GdipDeleteBrush((GpBrush *)hz);
+    /* Windows' bitmaps for styles the pictures alone leave open (rows top down, bit 7 left) */
+    static const struct { HatchStyle st; BYTE r0, r1, r7; } rowsw[] = {
+        { HatchStyle05Percent, 0x80, 0x00, 0x00 }, { HatchStyle30Percent, 0xAA, 0x44, 0x11 }, { HatchStyle90Percent, 0xFF, 0xFF, 0x7F },
+        { HatchStyleOutlinedDiamond, 0x82, 0x44, 0x01 }, { HatchStyleDiagonalCross, 0x81, 0x42, 0x81 }, { HatchStyleDivot, 0x00, 0x10, 0x80 },
+        { HatchStyleWave, 0x00, 0x18, 0xC0 },
+    };
+    for (size_t i = 0; i < sizeof rowsw / sizeof rowsw[0]; i++) {
+        GpHatch *hb = NULL;
+        GdipCreateHatchBrush(rowsw[i].st, F, B, &hb);
+        b = brush_fill((GpBrush *)hb, 8, 8, NULL);
+        BYTE got[8] = { 0 };
+        for (INT y = 0; y < 8; y++) for (INT x = 0; x < 8; x++) if (pixel(b, x, y) == F) got[y] |= (BYTE)(0x80 >> x);
+        if (got[0] != rowsw[i].r0 || got[1] != rowsw[i].r1 || got[7] != rowsw[i].r7) {
+            printf("FAIL: hatch style %d rows %02x %02x %02x\n", rowsw[i].st, got[0], got[1], got[7]); fails++;
+        }
+        GdipDisposeImage((GpImage *)b);
+        GdipDeleteBrush((GpBrush *)hb);
+    }
+    /* a translucent foreground blends; a pen with a hatch brush */
+    GpHatch *t = NULL;
+    GdipCreateHatchBrush(HatchStyleHorizontal, 0x80ff0000, 0x00000000, &t);
+    b = brush_fill((GpBrush *)t, 8, 8, NULL);
+    CHECK(pixel(b, 0, 0) >> 24 == 0x80 && pixel(b, 0, 1) == 0);
+    GdipDisposeImage((GpImage *)b);
+    GpPen *pen = NULL;
+    GdipCreatePen2((GpBrush *)v, 4, UnitPixel, &pen);
+    {
+        GpBitmap *pb = new_bitmap(16, 16, PixelFormat32bppARGB);
+        GpGraphics *g = NULL;
+        GdipGetImageGraphicsContext((GpImage *)pb, &g);
+        EXPECT(GdipDrawLineI(g, pen, 0, 8, 16, 8), Ok);
+        CHECK(pixel(pb, 8, 8) == F && pixel(pb, 9, 8) == B && pixel(pb, 9, 2) == 0);
+        GdipDeleteGraphics(g);
+        GdipDisposeImage((GpImage *)pb);
+    }
+    GpBrush *cl = NULL;
+    EXPECT(GdipCloneBrush((GpBrush *)v, &cl), Ok);
+    HatchStyle hs = -1;
+    EXPECT(GdipGetHatchStyle((GpHatch *)cl, &hs), Ok);
+    CHECK(hs == HatchStyleVertical);
+    /* the hatch getters on other brushes */
+    GpSolidFill *sf = NULL;
+    GdipCreateSolidFill(F, &sf);
+    EXPECT(GdipGetHatchStyle((GpHatch *)sf, &hs), InvalidParameter);
+    EXPECT(GdipGetHatchStyle(v, NULL), InvalidParameter);
+    GdipDeleteBrush((GpBrush *)sf);
+    GdipDeleteBrush(cl);
+    GdipDeletePen(pen);
+    GdipDeleteBrush((GpBrush *)t);
+    GdipDeleteBrush((GpBrush *)v);
+}
+#undef F
+#undef B
+
+/* a 2x2 texture: red, green / blue, white */
+#define RD 0xffff0000
+#define GR 0xff00ff00
+#define BL 0xff0000ff
+#define WH 0xffffffff
+static GpTexture *tex_brush(GpBitmap *src, WrapMode wrap)
+{
+    GpTexture *t = NULL;
+    EXPECT(GdipCreateTexture((GpImage *)src, wrap, &t), Ok);
+    return t;
+}
+static void interp_nearest(GpGraphics *g) { EXPECT(GdipSetInterpolationMode(g, InterpolationModeNearestNeighbor), Ok); }
+static void tex_expect_(GpTexture *t, const ARGB *want, int line)
+{
+    GpBitmap *b = brush_fill((GpBrush *)t, 4, 4, interp_nearest);
+    for (int i = 0; i < 16; i++) {
+        ARGB c = pixel(b, i % 4, i / 4);
+        if (c != want[i]) { printf("FAIL line %d: texture pixel (%d,%d) %08lx, want %08lx\n", line, i % 4, i / 4, (unsigned long)c, (unsigned long)want[i]); fails++; }
+    }
+    GdipDisposeImage((GpImage *)b);
+}
+#define tex_expect(t, ...) do { static const ARGB w_[16] = { __VA_ARGS__ }; tex_expect_(t, w_, __LINE__); } while (0)
+static void test_texture(void)
+{
+    GpBitmap *src = new_bitmap(2, 2, PixelFormat32bppARGB);
+    if (!src) return;
+    GdipBitmapSetPixel(src, 0, 0, RD); GdipBitmapSetPixel(src, 1, 0, GR);
+    GdipBitmapSetPixel(src, 0, 1, BL); GdipBitmapSetPixel(src, 1, 1, WH);
+    GpTexture *t = (GpTexture *)0xdeadbeef;
+    EXPECT(GdipCreateTexture(NULL, WrapModeTile, &t), InvalidParameter);
+    EXPECT(GdipCreateTexture((GpImage *)src, WrapModeTile, NULL), InvalidParameter);
+    EXPECT(GdipCreateTexture((GpImage *)src, 5, &t), InvalidParameter);
+    EXPECT(GdipCreateTexture2((GpImage *)src, WrapModeTile, 1, 0, 2, 1, &t), InvalidParameter);   /* past the image */
+    EXPECT(GdipCreateTexture2((GpImage *)src, WrapModeTile, -1, 0, 1, 1, &t), InvalidParameter);
+    EXPECT(GdipCreateTexture2((GpImage *)src, WrapModeTile, 0, 0, 0, 1, &t), InvalidParameter);
+    EXPECT(GdipCreateTexture2((GpImage *)src, WrapModeTile, NAN, 0, 1, 1, &t), InvalidParameter);
+    EXPECT(GdipCreateTexture2I((GpImage *)src, WrapModeTile, 0, 0, 3, 3, &t), InvalidParameter);
+    CHECK(t == (GpTexture *)0xdeadbeef);
+    /* the wrap modes */
+    t = tex_brush(src, WrapModeTile);
+    GpBrushType bt = -1;
+    EXPECT(GdipGetBrushType((GpBrush *)t, &bt), Ok);
+    CHECK(bt == BrushTypeTextureFill);
+    GdipDisposeImage((GpImage *)NULL);
+    tex_expect(t, RD, GR, RD, GR, BL, WH, BL, WH, RD, GR, RD, GR, BL, WH, BL, WH);
+    WrapMode wm = -1;
+    EXPECT(GdipSetTextureWrapMode(t, WrapModeTileFlipX), Ok);
+    EXPECT(GdipGetTextureWrapMode(t, &wm), Ok);
+    CHECK(wm == WrapModeTileFlipX);
+    tex_expect(t, RD, GR, GR, RD, BL, WH, WH, BL, RD, GR, GR, RD, BL, WH, WH, BL);
+    EXPECT(GdipSetTextureWrapMode(t, WrapModeTileFlipY), Ok);
+    tex_expect(t, RD, GR, RD, GR, BL, WH, BL, WH, BL, WH, BL, WH, RD, GR, RD, GR);
+    EXPECT(GdipSetTextureWrapMode(t, WrapModeTileFlipXY), Ok);
+    tex_expect(t, RD, GR, GR, RD, BL, WH, WH, BL, BL, WH, WH, BL, RD, GR, GR, RD);
+    EXPECT(GdipSetTextureWrapMode(t, WrapModeClamp), Ok);
+    tex_expect(t, RD, GR, 0, 0, BL, WH, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    EXPECT(GdipSetTextureWrapMode(t, 5), InvalidParameter);
+    EXPECT(GdipSetTextureWrapMode(t, -1), InvalidParameter);
+    EXPECT(GdipGetTextureWrapMode(t, &wm), Ok);
+    CHECK(wm == WrapModeClamp);
+    EXPECT(GdipSetTextureWrapMode(t, WrapModeTile), Ok);
+    /* the transform: texture space -> world */
+    GpMatrix *m = NULL;
+    GdipCreateMatrix(&m);
+    EXPECT(GdipScaleTextureTransform(t, 2, 2, MatrixOrderPrepend), Ok);
+    tex_expect(t, RD, RD, GR, GR, RD, RD, GR, GR, BL, BL, WH, WH, BL, BL, WH, WH);
+    EXPECT(GdipGetTextureTransform(t, m), Ok);
+    REAL e[6];
+    GdipGetMatrixElements(m, e);
+    CHECK(e[0] == 2 && e[3] == 2 && e[4] == 0);
+    EXPECT(GdipResetTextureTransform(t), Ok);
+    EXPECT(GdipTranslateTextureTransform(t, 1, 0, MatrixOrderAppend), Ok);
+    tex_expect(t, GR, RD, GR, RD, WH, BL, WH, BL, GR, RD, GR, RD, WH, BL, WH, BL);
+    EXPECT(GdipResetTextureTransform(t), Ok);
+    EXPECT(GdipRotateTextureTransform(t, 90, MatrixOrderPrepend), Ok);   /* texel (u, v) at world (-v, u) */
+    tex_expect(t, BL, RD, BL, RD, WH, GR, WH, GR, BL, RD, BL, RD, WH, GR, WH, GR);
+    /* a transform that cannot be inverted is refused and the old one stays */
+    EXPECT(GdipScaleTextureTransform(t, 0, 1, MatrixOrderPrepend), InvalidParameter);
+    EXPECT(GdipTranslateTextureTransform(t, NAN, 0, MatrixOrderPrepend), InvalidParameter);
+    EXPECT(GdipTranslateTextureTransform(t, 0, 0, 7), InvalidParameter);
+    GdipSetMatrixElements(m, 0, 0, 0, 0, 0, 0);
+    EXPECT(GdipSetTextureTransform(t, m), InvalidParameter);
+    EXPECT(GdipMultiplyTextureTransform(t, m, MatrixOrderPrepend), InvalidParameter);
+    EXPECT(GdipSetTextureTransform(t, NULL), InvalidParameter);
+    tex_expect(t, BL, RD, BL, RD, WH, GR, WH, GR, BL, RD, BL, RD, WH, GR, WH, GR);
+    GdipSetMatrixElements(m, 1, 0, 0, 1, 1, 1);
+    EXPECT(GdipSetTextureTransform(t, m), Ok);
+    tex_expect(t, WH, BL, WH, BL, GR, RD, GR, RD, WH, BL, WH, BL, GR, RD, GR, RD);
+    /* extreme transforms finish and paint texels (nearest: bilinear blends the wrapped neighbours) */
+    GdipSetMatrixElements(m, 1e30f, 0, 0, 1e30f, 0, 0);
+    EXPECT(GdipSetTextureTransform(t, m), Ok);
+    GpBitmap *b = brush_fill((GpBrush *)t, 4, 4, interp_nearest);
+    CHECK(pixel(b, 1, 1) == RD);
+    GdipDisposeImage((GpImage *)b);
+    GdipSetMatrixElements(m, 1e-30f, 0, 0, 1e-30f, 1e-20f, 0);
+    EXPECT(GdipSetTextureTransform(t, m), InvalidParameter);   /* a determinant this small counts as singular */
+    GdipSetMatrixElements(m, 1e-5f, 0, 0, 1e-5f, 1e-20f, 0);   /* device pixels 1e5 texels apart */
+    EXPECT(GdipSetTextureTransform(t, m), Ok);
+    b = brush_fill((GpBrush *)t, 4, 4, interp_nearest);
+    ARGB c = pixel(b, 1, 1);
+    CHECK(c == RD || c == GR || c == BL || c == WH);
+    GdipDisposeImage((GpImage *)b);
+    EXPECT(GdipResetTextureTransform(t), Ok);
+    /* the world transform moves the texture with it */
+    b = brush_fill((GpBrush *)t, 4, 4, world_shift_3);
+    CHECK(pixel(b, 3, 0) == RD && pixel(b, 0, 0) == 0);
+    GdipDisposeImage((GpImage *)b);
+    /* the brush keeps its own copy: the source changed or gone, the image it hands out its own */
+    GdipBitmapSetPixel(src, 0, 0, 0xff123456);
+    tex_expect(t, RD, GR, RD, GR, BL, WH, BL, WH, RD, GR, RD, GR, BL, WH, BL, WH);
+    GpImage *img = NULL;
+    EXPECT(GdipGetTextureImage(t, &img), Ok);
+    UINT iw = 0;
+    GdipGetImageWidth(img, &iw);
+    CHECK(iw == 2 && pixel((GpBitmap *)img, 1, 1) == WH);
+    GdipBitmapSetPixel((GpBitmap *)img, 0, 0, 0xff000000);
+    GdipDisposeImage(img);
+    tex_expect(t, RD, GR, RD, GR, BL, WH, BL, WH, RD, GR, RD, GR, BL, WH, BL, WH);
+    EXPECT(GdipGetTextureImage(t, NULL), InvalidParameter);
+    /* a clone shares nothing the caller can change */
+    GpBrush *cl = NULL;
+    EXPECT(GdipCloneBrush((GpBrush *)t, &cl), Ok);
+    EXPECT(GdipSetTextureWrapMode((GpTexture *)cl, WrapModeClamp), Ok);
+    tex_expect(t, RD, GR, RD, GR, BL, WH, BL, WH, RD, GR, RD, GR, BL, WH, BL, WH);
+    tex_expect((GpTexture *)cl, RD, GR, 0, 0, BL, WH, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    GdipDeleteBrush(cl);
+    /* a pen with a texture */
+    GpPen *pen = NULL;
+    GdipCreatePen2((GpBrush *)t, 2, UnitPixel, &pen);
+    {
+        GpBitmap *pb = new_bitmap(4, 4, PixelFormat32bppARGB);
+        GpGraphics *g = NULL;
+        GdipGetImageGraphicsContext((GpImage *)pb, &g);
+        EXPECT(GdipDrawLineI(g, pen, 0, 2, 4, 2), Ok);
+        CHECK(pixel(pb, 0, 1) == BL && pixel(pb, 1, 2) == GR && pixel(pb, 0, 0) == 0);
+        GdipDeleteGraphics(g);
+        GdipDisposeImage((GpImage *)pb);
+    }
+    GdipDeletePen(pen);
+    /* texture getters on other brushes */
+    GpSolidFill *sf = NULL;
+    GdipCreateSolidFill(RD, &sf);
+    EXPECT(GdipGetTextureWrapMode((GpTexture *)sf, &wm), InvalidParameter);
+    EXPECT(GdipSetTextureTransform((GpTexture *)sf, m), InvalidParameter);
+    GdipDeleteBrush((GpBrush *)sf);
+    GdipDeleteBrush((GpBrush *)t);
+    /* a part of the image */
+    EXPECT(GdipCreateTexture2((GpImage *)src, WrapModeTile, 1, 0, 1, 2, &t), Ok);
+    tex_expect(t, GR, GR, GR, GR, WH, WH, WH, WH, GR, GR, GR, GR, WH, WH, WH, WH);
+    GdipDeleteBrush((GpBrush *)t);
+    /* ImageAttributes: their wrap mode (Clamp by default) and color matrix; none: tiled */
+    GpImageAttributes *ia = NULL;
+    GdipCreateImageAttributes(&ia);
+    ColorMatrix cm = { { { 0, 0, 0, 0, 0 }, { 0, 1, 0, 0, 0 }, { 0, 0, 1, 0, 0 }, { 0, 0, 0, 1, 0 }, { 0, 0, 0, 0, 1 } } };   /* no red */
+    EXPECT(GdipSetImageAttributesColorMatrix(ia, ColorAdjustTypeDefault, TRUE, &cm, NULL, ColorMatrixFlagsDefault), Ok);
+    EXPECT(GdipCreateTextureIA((GpImage *)src, ia, 0, 0, 2, 2, &t), Ok);
+    tex_expect(t, 0xff003456, GR, 0, 0, BL, 0xff00ffff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    GdipDeleteBrush((GpBrush *)t);
+    EXPECT(GdipCreateTextureIAI((GpImage *)src, NULL, 0, 0, 2, 2, &t), Ok);
+    tex_expect(t, 0xff123456, GR, 0xff123456, GR, BL, WH, BL, WH, 0xff123456, GR, 0xff123456, GR, BL, WH, BL, WH);
+    GdipDeleteBrush((GpBrush *)t);
+    EXPECT(GdipCreateTextureIA((GpImage *)src, ia, 0, 0, 3, 2, &t), InvalidParameter);
+    GdipDisposeImageAttributes(ia);
+    /* an indexed source */
+    GpBitmap *ix = new_bitmap(2, 1, PixelFormat8bppIndexed);
+    if (ix) {
+        t = NULL;
+        EXPECT(GdipCreateTexture((GpImage *)ix, WrapModeTile, &t), Ok);
+        GpBitmap *fb = brush_fill((GpBrush *)t, 4, 4, NULL);
+        CHECK(pixel(fb, 0, 0) == pixel(fb, 2, 3) && (pixel(fb, 0, 0) >> 24) == 0xff);
+        GdipDisposeImage((GpImage *)fb);
+        GdipDeleteBrush((GpBrush *)t);
+        GdipDisposeImage((GpImage *)ix);
+    }
+    GdipDeleteMatrix(m);
+    GdipDisposeImage((GpImage *)src);
+}
+#undef RD
+#undef GR
+#undef BL
+#undef WH
+
+/* the texel a device pixel shows: its centre through the inverse transform, floored, wrapped (0: clamped outside) */
+static ARGB tex_ref(GpBitmap *src, INT tw, INT th, const REAL *inv, WrapMode wrap, INT x, INT y)
+{
+    double px = x + 0.5, py = y + 0.5;
+    double u = px * inv[0] + py * inv[2] + inv[4], v = px * inv[1] + py * inv[3] + inv[5];
+    long long iu = (long long)floor(u), iv = (long long)floor(v);
+    if (wrap == WrapModeClamp) {
+        if (iu < 0 || iu >= tw || iv < 0 || iv >= th) return 0;
+    } else {
+        long long qu = ((iu % tw) + tw) % tw, qv = ((iv % th) + th) % th;
+        if ((wrap == WrapModeTileFlipX || wrap == WrapModeTileFlipXY) && (((iu - qu) / tw) & 1)) qu = tw - 1 - qu;
+        if ((wrap == WrapModeTileFlipY || wrap == WrapModeTileFlipXY) && (((iv - qv) / th) & 1)) qv = th - 1 - qv;
+        iu = qu; iv = qv;
+    }
+    return pixel(src, (INT)iu, (INT)iv);
+}
+static double qpc_ms(void)
+{
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return c.QuadPart * 1000.0 / f.QuadPart;
+}
+/* texture sampling: the stepped and the integer paths give each pixel the texel its centre maps to, for every wrap mode;
+ * bilinear sampling (the default interpolation) blends; a translated tile fill costs about what a solid fill does */
+static void test_texture_sampling(void)
+{
+    static const ARGB cols[6] = { 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffff00, 0xff00ffff, 0xffff00ff };
+    GpBitmap *src = new_bitmap(3, 2, PixelFormat32bppARGB);
+    if (!src) return;
+    for (int i = 0; i < 6; i++) GdipBitmapSetPixel(src, i % 3, i / 3, cols[i]);
+    static const REAL xfs[][6] = {
+        { 1, 0, 0, 1, 0, 0 }, { 1, 0, 0, 1, -7, 5 }, { 1, 0, 0, 1, -1000003, 7 }, { 1, 0, 0, 1, 2.5f, -1.25f },
+        { 2, 0, 0, 3, 1, 0 }, { -1, 0, 0, 1, 0, 0 }, { 0.8660254f, 0.5f, -0.5f, 0.8660254f, 3, -2 }, { 1.5f, 0.25f, -0.75f, 2, 0, 0 },
+    };
+    static const WrapMode wraps[] = { WrapModeTile, WrapModeTileFlipX, WrapModeTileFlipY, WrapModeTileFlipXY, WrapModeClamp };
+    GpMatrix *m = NULL;
+    GdipCreateMatrix(&m);
+    for (size_t i = 0; i < sizeof xfs / sizeof xfs[0]; i++) {
+        for (size_t k = 0; k < sizeof wraps / sizeof wraps[0]; k++) {
+            GpTexture *t = NULL;
+            EXPECT(GdipCreateTexture((GpImage *)src, wraps[k], &t), Ok);
+            if (!t) continue;
+            GdipSetMatrixElements(m, xfs[i][0], xfs[i][1], xfs[i][2], xfs[i][3], xfs[i][4], xfs[i][5]);
+            EXPECT(GdipSetTextureTransform(t, m), Ok);
+            REAL inv[6];
+            EXPECT(GdipInvertMatrix(m), Ok);
+            GdipGetMatrixElements(m, inv);
+            GpBitmap *b = brush_fill((GpBrush *)t, 23, 17, interp_nearest);
+            int bad = 0;
+            for (INT y = 0; y < 17 && b; y++)
+                for (INT x = 0; x < 23; x++)
+                    if (pixel(b, x, y) != tex_ref(src, 3, 2, inv, wraps[k], x, y)) bad++;
+            /* a rotation's centres can land on a texel edge within float rounding: a pixel or two may differ */
+            BOOL rot = xfs[i][1] != 0 || xfs[i][2] != 0;
+            if (bad > (rot ? 2 : 0)) { printf("FAIL: texture transform %u wrap %u: %d pixels differ\n", (unsigned)i, (unsigned)wraps[k], bad); fails++; }
+            if (b) GdipDisposeImage((GpImage *)b);
+            GdipDeleteBrush((GpBrush *)t);
+        }
+    }
+    GdipDeleteMatrix(m);
+    GdipDisposeImage((GpImage *)src);
+
+    /* bilinear: a black and white texel pair stretched 4 times; the pixel centres 0.375 and 0.875 texels in */
+    GpBitmap *bw = new_bitmap(2, 1, PixelFormat32bppARGB);
+    GdipBitmapSetPixel(bw, 0, 0, 0xff000000); GdipBitmapSetPixel(bw, 1, 0, 0xffffffff);
+    GpTexture *t = NULL;
+    EXPECT(GdipCreateTexture((GpImage *)bw, WrapModeTile, &t), Ok);
+    EXPECT(GdipScaleTextureTransform(t, 4, 1, MatrixOrderPrepend), Ok);
+    GpBitmap *b = brush_fill((GpBrush *)t, 8, 2, NULL);
+    ARGB c1 = pixel(b, 1, 0), c3 = pixel(b, 3, 0), c5 = pixel(b, 5, 0);
+    CHECK((c3 & 0xff) >= 0x5e && (c3 & 0xff) <= 0x62 && c3 >> 24 == 0xff);   /* 37.5 % white */
+    CHECK((c1 & 0xff) >= 0x1e && (c1 & 0xff) <= 0x22);                      /* 12.5 %, from the wrapped white texel */
+    CHECK((c5 & 0xff) >= 0xdd && (c5 & 0xff) <= 0xe1);                      /* 87.5 % */
+    GdipDisposeImage((GpImage *)b);
+    b = brush_fill((GpBrush *)t, 8, 2, interp_nearest);
+    CHECK(pixel(b, 1, 0) == 0xff000000 && pixel(b, 3, 0) == 0xff000000 && pixel(b, 5, 0) == 0xffffffff);
+    GdipDisposeImage((GpImage *)b);
+    /* a whole-texel translation samples exactly with bilinear too */
+    EXPECT(GdipResetTextureTransform(t), Ok);
+    EXPECT(GdipTranslateTextureTransform(t, 1, 0, MatrixOrderAppend), Ok);
+    b = brush_fill((GpBrush *)t, 4, 1, NULL);
+    CHECK(pixel(b, 0, 0) == 0xffffffff && pixel(b, 1, 0) == 0xff000000 && pixel(b, 3, 0) == 0xff000000);
+    GdipDisposeImage((GpImage *)b);
+    GdipDeleteBrush((GpBrush *)t);
+    GdipDisposeImage((GpImage *)bw);
+
+    /* timing: a 1920x1080 fill with a 64x64 tile translated by whole pixels (WinForms' tiled background) */
+    GpBitmap *tile = new_bitmap(64, 64, PixelFormat32bppARGB);
+    for (INT y = 0; y < 64; y++) for (INT x = 0; x < 64; x++) GdipBitmapSetPixel(tile, x, y, 0xff000000 | (x * 4) << 16 | (y * 4));
+    EXPECT(GdipCreateTexture((GpImage *)tile, WrapModeTile, &t), Ok);
+    EXPECT(GdipTranslateTextureTransform(t, 13, -5, MatrixOrderAppend), Ok);
+    GpSolidFill *sf = NULL;
+    GdipCreateSolidFill(0xff336699, &sf);
+    GpBitmap *big = new_bitmap(1920, 1080, PixelFormat32bppPARGB);
+    GpGraphics *g = NULL;
+    if (big && t && sf) {
+        EXPECT(GdipGetImageGraphicsContext((GpImage *)big, &g), Ok);
+        double best_s = 1e9, best_t = 1e9;
+        for (int r = 0; r < 3; r++) {
+            double a = qpc_ms();
+            GdipFillRectangleI(g, (GpBrush *)sf, 0, 0, 1920, 1080);
+            double m1 = qpc_ms();
+            GdipFillRectangleI(g, (GpBrush *)t, 0, 0, 1920, 1080);
+            double m2 = qpc_ms();
+            if (m1 - a < best_s) best_s = m1 - a;
+            if (m2 - m1 < best_t) best_t = m2 - m1;
+        }
+        GdipDeleteGraphics(g);
+        if (best_t > 2 * best_s + 15) { printf("FAIL: tiled texture fill %.1f ms, solid %.1f ms\n", best_t, best_s); fails++; }
+        /* the fill is right too: the texel at (x - 13, y + 5) */
+        ARGB want = 0xff000000 | (((100 - 13) & 63) * 4) << 16 | (((50 + 5) & 63) * 4);
+        CHECK(pixel(big, 100, 50) == want && pixel(big, 1919, 1079) == (0xff000000 | (((1919 - 13) & 63) * 4) << 16 | (((1079 + 5) & 63) * 4)));
+    }
+    if (big) GdipDisposeImage((GpImage *)big);
+    GdipDeleteBrush((GpBrush *)sf);
+    if (t) GdipDeleteBrush((GpBrush *)t);
+    GdipDisposeImage((GpImage *)tile);
+}
+
 static void test_regions(void)
 {
     GpRegion *r = NULL, *r2 = NULL;
@@ -3700,6 +4145,9 @@ int main(void)
     test_dash();
     test_caps_joins();
     test_path_iter();
+    test_hatch();
+    test_texture();
+    test_texture_sampling();
     test_regions();
     test_clip();
     test_bounded();

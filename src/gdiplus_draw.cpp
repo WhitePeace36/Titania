@@ -177,31 +177,227 @@ inline void blend(BYTE *d, uint32_t s, UINT cov /* 0..256 */, bool copy)
     d[2] = (BYTE)(sr + (d[2] * ia + 127) / 255); d[3] = (BYTE)(sa + (d[3] * ia + 127) / 255);
 }
 
+/* the 8x8 pattern of a hatch style, rows top to bottom, bit 7 the left pixel: Windows' bitmaps (as recorded from its
+ * output; Wine's HatchBrushes table holds the same rows, bottom to top) */
+void hatch_rows(INT style, BYTE rows[8])
+{
+    static const BYTE pat[53][8] = {
+        { 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },   /* 0 Horizontal */
+        { 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80 },   /* 1 Vertical */
+        { 0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01 },   /* 2 ForwardDiagonal */
+        { 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80 },   /* 3 BackwardDiagonal */
+        { 0xFF, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80 },   /* 4 Cross */
+        { 0x81, 0x42, 0x24, 0x18, 0x18, 0x24, 0x42, 0x81 },   /* 5 DiagonalCross */
+        { 0x80, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00 },   /* 6 05Percent */
+        { 0x80, 0x00, 0x08, 0x00, 0x80, 0x00, 0x08, 0x00 },   /* 7 10Percent */
+        { 0x88, 0x00, 0x22, 0x00, 0x88, 0x00, 0x22, 0x00 },   /* 8 20Percent */
+        { 0x88, 0x22, 0x88, 0x22, 0x88, 0x22, 0x88, 0x22 },   /* 9 25Percent */
+        { 0xAA, 0x44, 0xAA, 0x11, 0xAA, 0x44, 0xAA, 0x11 },   /* 10 30Percent */
+        { 0xAA, 0x55, 0xAA, 0x51, 0xAA, 0x55, 0xAA, 0x15 },   /* 11 40Percent */
+        { 0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55 },   /* 12 50Percent */
+        { 0xEE, 0x55, 0xBB, 0x55, 0xEE, 0x55, 0xBB, 0x55 },   /* 13 60Percent */
+        { 0x77, 0xDD, 0x77, 0xDD, 0x77, 0xDD, 0x77, 0xDD },   /* 14 70Percent */
+        { 0x77, 0xFF, 0xDD, 0xFF, 0x77, 0xFF, 0xDD, 0xFF },   /* 15 75Percent */
+        { 0xEF, 0xFF, 0xFE, 0xFF, 0xEF, 0xFF, 0xFE, 0xFF },   /* 16 80Percent */
+        { 0xFF, 0xFF, 0xFF, 0xF7, 0xFF, 0xFF, 0xFF, 0x7F },   /* 17 90Percent */
+        { 0x88, 0x44, 0x22, 0x11, 0x88, 0x44, 0x22, 0x11 },   /* 18 LightDownwardDiagonal */
+        { 0x11, 0x22, 0x44, 0x88, 0x11, 0x22, 0x44, 0x88 },   /* 19 LightUpwardDiagonal */
+        { 0xCC, 0x66, 0x33, 0x99, 0xCC, 0x66, 0x33, 0x99 },   /* 20 DarkDownwardDiagonal */
+        { 0x33, 0x66, 0xCC, 0x99, 0x33, 0x66, 0xCC, 0x99 },   /* 21 DarkUpwardDiagonal */
+        { 0xC1, 0xE0, 0x70, 0x38, 0x1C, 0x0E, 0x07, 0x83 },   /* 22 WideDownwardDiagonal */
+        { 0x83, 0x07, 0x0E, 0x1C, 0x38, 0x70, 0xE0, 0xC1 },   /* 23 WideUpwardDiagonal */
+        { 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88, 0x88 },   /* 24 LightVertical */
+        { 0xFF, 0x00, 0x00, 0x00, 0xFF, 0x00, 0x00, 0x00 },   /* 25 LightHorizontal */
+        { 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55 },   /* 26 NarrowVertical */
+        { 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00 },   /* 27 NarrowHorizontal */
+        { 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC },   /* 28 DarkVertical */
+        { 0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00 },   /* 29 DarkHorizontal */
+        { 0x00, 0x00, 0x88, 0x44, 0x22, 0x11, 0x00, 0x00 },   /* 30 DashedDownwardDiagonal */
+        { 0x00, 0x00, 0x11, 0x22, 0x44, 0x88, 0x00, 0x00 },   /* 31 DashedUpwardDiagonal */
+        { 0xF0, 0x00, 0x00, 0x00, 0x0F, 0x00, 0x00, 0x00 },   /* 32 DashedHorizontal */
+        { 0x80, 0x80, 0x80, 0x80, 0x08, 0x08, 0x08, 0x08 },   /* 33 DashedVertical */
+        { 0x80, 0x08, 0x40, 0x02, 0x10, 0x01, 0x20, 0x04 },   /* 34 SmallConfetti */
+        { 0xB1, 0x30, 0x03, 0x1B, 0xD8, 0xC0, 0x0C, 0x8D },   /* 35 LargeConfetti */
+        { 0x81, 0x42, 0x24, 0x18, 0x81, 0x42, 0x24, 0x18 },   /* 36 ZigZag */
+        { 0x00, 0x18, 0x25, 0xC0, 0x00, 0x18, 0x25, 0xC0 },   /* 37 Wave */
+        { 0x01, 0x02, 0x04, 0x08, 0x18, 0x24, 0x42, 0x81 },   /* 38 DiagonalBrick */
+        { 0xFF, 0x80, 0x80, 0x80, 0xFF, 0x08, 0x08, 0x08 },   /* 39 HorizontalBrick */
+        { 0x88, 0x54, 0x22, 0x45, 0x88, 0x14, 0x22, 0x51 },   /* 40 Weave */
+        { 0xAA, 0x55, 0xAA, 0x55, 0xF0, 0xF0, 0xF0, 0xF0 },   /* 41 Plaid */
+        { 0x00, 0x10, 0x08, 0x10, 0x00, 0x80, 0x01, 0x80 },   /* 42 Divot */
+        { 0xAA, 0x00, 0x80, 0x00, 0x80, 0x00, 0x80, 0x00 },   /* 43 DottedGrid */
+        { 0x80, 0x00, 0x22, 0x00, 0x08, 0x00, 0x22, 0x00 },   /* 44 DottedDiamond */
+        { 0x03, 0x84, 0x48, 0x30, 0x0C, 0x02, 0x01, 0x01 },   /* 45 Shingle */
+        { 0xFF, 0x66, 0xFF, 0x99, 0xFF, 0x66, 0xFF, 0x99 },   /* 46 Trellis */
+        { 0x77, 0x89, 0x8F, 0x8F, 0x77, 0x98, 0xF8, 0xF8 },   /* 47 Sphere */
+        { 0xFF, 0x88, 0x88, 0x88, 0xFF, 0x88, 0x88, 0x88 },   /* 48 SmallGrid */
+        { 0x99, 0x66, 0x66, 0x99, 0x99, 0x66, 0x66, 0x99 },   /* 49 SmallCheckerBoard */
+        { 0xF0, 0xF0, 0xF0, 0xF0, 0x0F, 0x0F, 0x0F, 0x0F },   /* 50 LargeCheckerBoard */
+        { 0x82, 0x44, 0x28, 0x10, 0x28, 0x44, 0x82, 0x01 },   /* 51 OutlinedDiamond */
+        { 0x10, 0x38, 0x7C, 0xFE, 0x7C, 0x38, 0x10, 0x00 },   /* 52 SolidDiamond */
+    };
+    memcpy(rows, pat[style >= 0 && style < 53 ? style : 0], 8);
+}
+
+/* what a brush paints at device pixels, premultiplied. span() is the fast form: textures step their coordinates along
+ * the row instead of transforming every pixel, and a pure translation (the tiled background case) copies texel runs. */
 struct Paint {
     const GpBrush *b;
     uint32_t solid;
     /* gradient: t = (x * gx + y * gy + g0) in device pixel centres */
     REAL gx = 0, gy = 0, g0 = 0;
     uint32_t c1 = 0, c2 = 0;
-    Paint(const GpBrush *br, const GpMatrix &dm) : b(br), solid(premul(br->color))
+    /* hatch: the pattern from the rendering origin */
+    BYTE rows[8] = {};
+    INT ox = 0, oy = 0;
+    /* texture: device -> texture space, the premultiplied texels */
+    GpMatrix inv;
+    const BYTE *tex = nullptr;
+    INT tstride = 0, tw = 0, th = 0;
+    bool clamp = false, flipx = false, flipy = false, bilinear = false;
+    bool shift = false;      /* inv is a translation by whole texels: the integer path */
+    int64_t du = 0, dv = 0;  /* that translation (texel = device pixel + d) */
+    Paint(const GpBrush *br, const GpMatrix &dm, INT origin_x = 0, INT origin_y = 0, INT interp = 5 /* NearestNeighbor */)
+        : b(br), solid(premul(br->color))
     {
+        if (b->type == BrushTypeHatchFill) {
+            hatch_rows(b->hatch, rows);
+            ox = origin_x; oy = origin_y;
+            c1 = premul(b->color); c2 = premul(b->color2);
+            return;
+        }
+        if (b->type == BrushTypeTextureFill) {
+            if (b->tex && invert(mul(b->tex_m, dm), inv)) {
+                tex = b->tex->source_pbgra(&tstride);   /* NULL (out of memory): transparent */
+                tw = (INT)b->tex->w; th = (INT)b->tex->h;
+                clamp = b->wrap == WrapModeClamp;
+                flipx = b->wrap == WrapModeTileFlipX || b->wrap == WrapModeTileFlipXY;
+                flipy = b->wrap == WrapModeTileFlipY || b->wrap == WrapModeTileFlipXY;
+                /* the Graphics' interpolation mode samples the texture (Windows); nearest only when asked for */
+                bilinear = interp != 5 /* NearestNeighbor */ && interp != -1 /* Invalid */;
+                const REAL *m = inv.m;
+                if (m[0] == 1 && m[1] == 0 && m[2] == 0 && m[3] == 1 && fabsf(m[4]) < 1e9f && fabsf(m[5]) < 1e9f) {
+                    /* the pixel centre x + 0.5 lands on texel floor(x + 0.5 + m4) = x + floor(0.5 + m4); bilinear
+                     * sampling there equals nearest when the offset is whole */
+                    bool whole = m[4] == floorf(m[4]) && m[5] == floorf(m[5]);
+                    if (!bilinear || whole) { shift = true; du = (int64_t)floor(0.5 + m[4]); dv = (int64_t)floor(0.5 + m[5]); }
+                }
+            }
+            return;
+        }
         if (b->type != BrushTypeLinearGradient) return;
         GpPointF a = xf(dm, b->p1.X, b->p1.Y), e = xf(dm, b->p2.X, b->p2.Y);
         REAL dx = e.X - a.X, dy = e.Y - a.Y, l2 = dx * dx + dy * dy;
         if (l2 > 0) { gx = dx / l2; gy = dy / l2; g0 = -(a.X * gx + a.Y * gy); }
         c1 = b->color; c2 = b->color2;
     }
+    /* the texel index of texel coordinate i in a texture n wide: tiled, every other tile mirrored when flip; -1: outside (clamp) */
+    static INT wrap_i(int64_t i, INT n, bool clamp, bool flip)
+    {
+        if (clamp) return i >= 0 && i < n ? (INT)i : -1;
+        int64_t q = i % n;
+        if (q < 0) q += n;
+        if (flip && (((i - q) / n) & 1)) q = n - 1 - q;
+        return (INT)q;
+    }
+    /* the same for a real coordinate, floored */
+    static INT wrap_coord(double v, INT n, bool clamp, bool flip)
+    {
+        if (!(v >= -1e15 && v <= 1e15)) return -1;   /* NaN, or so far out that tiles stop being exact */
+        return wrap_i((int64_t)floor(v), n, clamp, flip);
+    }
+    uint32_t texel(INT u, INT v) const
+    {
+        if (u < 0 || v < 0) return 0;
+        uint32_t c;
+        memcpy(&c, tex + (ptrdiff_t)v * tstride + (size_t)u * 4, 4);
+        return c;
+    }
+    /* the texture at texture-space point (u, v) (a device pixel centre mapped through inv) */
+    uint32_t sample(double u, double v) const
+    {
+        if (!bilinear) return texel(wrap_coord(u, tw, clamp, flipx), wrap_coord(v, th, clamp, flipy));
+        /* bilinear between the four texel centres around (u, v); texels outside a clamped texture are transparent */
+        u -= 0.5; v -= 0.5;
+        if (!(u >= -1e15 && u <= 1e15 && v >= -1e15 && v <= 1e15)) return 0;
+        double fu = floor(u), fv = floor(v);
+        int64_t iu = (int64_t)fu, iv = (int64_t)fv;
+        UINT wx = (UINT)((u - fu) * 256 + 0.5), wy = (UINT)((v - fv) * 256 + 0.5);
+        INT u0 = wrap_i(iu, tw, clamp, flipx), u1 = wrap_i(iu + 1, tw, clamp, flipx);
+        INT v0 = wrap_i(iv, th, clamp, flipy), v1 = wrap_i(iv + 1, th, clamp, flipy);
+        uint32_t a = texel(u0, v0), c = texel(u1, v0), d = texel(u0, v1), e = texel(u1, v1);
+        uint32_t r = 0;
+        for (int sh = 0; sh < 32; sh += 8) {
+            UINT top = ((a >> sh) & 0xff) * (256 - wx) + ((c >> sh) & 0xff) * wx;
+            UINT bot = ((d >> sh) & 0xff) * (256 - wx) + ((e >> sh) & 0xff) * wx;
+            r |= ((top * (256 - wy) + bot * wy + 32768) >> 16) << sh;
+        }
+        return r;
+    }
     uint32_t at(INT x, INT y) const
     {
-        if (b->type != BrushTypeLinearGradient) return solid;
-        REAL t = (x + 0.5f) * gx + (y + 0.5f) * gy + g0;
-        REAL f = t - floorf(t);
-        if (b->wrap == WrapModeTileFlipX || b->wrap == WrapModeTileFlipXY) { if (((long)floorf(t)) & 1) f = 1 - f; }
-        else if (b->wrap == WrapModeClamp) f = t < 0 ? 0 : t > 1 ? 1 : t;
-        UINT k = (UINT)(f * 256);
-        if (k > 256) k = 256;
-        auto lerp = [k](uint32_t p, uint32_t q, int sh) { return ((((p >> sh) & 0xff) * (256 - k) + ((q >> sh) & 0xff) * k) >> 8) << sh; };
-        return premul(lerp(c1, c2, 0) | lerp(c1, c2, 8) | lerp(c1, c2, 16) | lerp(c1, c2, 24));
+        uint32_t c;
+        span(x, x + 1, y, &c);
+        return c;
+    }
+    /* the pixels [x0, x1) of row y into out */
+    void span(INT x0, INT x1, INT y, uint32_t *out) const
+    {
+        INT n = x1 - x0;
+        if (n <= 0) return;
+        switch (b->type) {
+        case BrushTypeLinearGradient: break;
+        case BrushTypeHatchFill: {
+            BYTE r = rows[((UINT)y - (UINT)oy) & 7];
+            for (INT i = 0; i < n; i++) out[i] = r & (0x80 >> (((UINT)x0 + (UINT)i - (UINT)ox) & 7)) ? c1 : c2;
+            return;
+        }
+        case BrushTypeTextureFill: {
+            if (!tex) { memset(out, 0, (size_t)n * 4); return; }
+            if (shift) {
+                INT v = wrap_i((int64_t)y + dv, th, clamp, flipy);
+                if (v < 0) { memset(out, 0, (size_t)n * 4); return; }
+                const uint32_t *row = (const uint32_t *)(tex + (ptrdiff_t)v * tstride);
+                int64_t u = (int64_t)x0 + du;
+                if (clamp) {
+                    for (INT i = 0; i < n; i++, u++) out[i] = u >= 0 && u < tw ? row[u] : 0;
+                    return;
+                }
+                int64_t q = u % tw;
+                if (q < 0) q += tw;
+                bool odd = flipx && (((u - q) / tw) & 1);
+                INT i = 0;
+                while (i < n) {   /* whole texel runs to the end of each tile */
+                    INT run = (INT)std::min<int64_t>(tw - q, n - i);
+                    if (!odd) memcpy(out + i, row + q, (size_t)run * 4);
+                    else for (INT j = 0; j < run; j++) out[i + j] = row[tw - 1 - (q + j)];
+                    i += run; q = 0;
+                    if (flipx) odd = !odd;
+                }
+                return;
+            }
+            /* the general transform: the coordinates step by the matrix' x column per pixel */
+            const REAL *m = inv.m;
+            double px = x0 + 0.5, py = y + 0.5;
+            double u = px * m[0] + py * m[2] + m[4], v = px * m[1] + py * m[3] + m[5];
+            for (INT i = 0; i < n; i++, u += m[0], v += m[1]) out[i] = sample(u, v);
+            return;
+        }
+        default:
+            for (INT i = 0; i < n; i++) out[i] = solid;
+            return;
+        }
+        for (INT i = 0; i < n; i++) {
+            INT x = x0 + i;
+            REAL t = (x + 0.5f) * gx + (y + 0.5f) * gy + g0;
+            REAL f = t - floorf(t);
+            if (b->wrap == WrapModeTileFlipX || b->wrap == WrapModeTileFlipXY) { if (((long)floorf(t)) & 1) f = 1 - f; }
+            else if (b->wrap == WrapModeClamp) f = t < 0 ? 0 : t > 1 ? 1 : t;
+            UINT k = (UINT)(f * 256);
+            if (k > 256) k = 256;
+            auto lerp = [k](uint32_t p, uint32_t q, int sh) { return ((((p >> sh) & 0xff) * (256 - k) + ((q >> sh) & 0xff) * k) >> 8) << sh; };
+            out[i] = premul(lerp(c1, c2, 0) | lerp(c1, c2, 8) | lerp(c1, c2, 16) | lerp(c1, c2, 24));
+        }
     }
 };
 
@@ -233,9 +429,10 @@ GpStatus fill_polys(GpGraphics *g, const std::vector<Poly> &polys, bool winding,
     GpStatus st = surf_begin(g, x0, y0, x1, y1, s);
     if (st != Ok) return st;
     bool aa = antialias(g), copy = g->st.compositing == CompositingModeSourceCopy;
-    Paint paint(brush, device_matrix(g));
+    Paint paint(brush, device_matrix(g), g->st.origin_x, g->st.origin_y, g->st.interp);
     INT w = x1 - x0;
     std::vector<REAL> cov(w + 1);
+    std::vector<uint32_t> src(w);
     std::vector<std::pair<REAL, int>> xs;
     int nsub = aa ? 4 : 1;
     REAL wsub = 1.0f / nsub;
@@ -281,10 +478,14 @@ GpStatus fill_polys(GpGraphics *g, const std::vector<Poly> &polys, bool winding,
         if (!any) continue;
         BYTE *row = s.p + (size_t)(y - y0) * s.stride;
         cc.row(y, x0, x1, [&](INT ra, INT rb) {
+            while (ra < rb && cov[ra - x0] <= 0) ra++;   /* the covered part only */
+            while (rb > ra && cov[rb - 1 - x0] <= 0) rb--;
+            if (ra >= rb) return;
+            paint.span(ra, rb, y, src.data());
             for (INT x = ra - x0; x < rb - x0; x++) {
                 if (cov[x] <= 0) continue;
                 UINT c = (UINT)(std::min(cov[x], 1.f) * 256 + 0.5f);
-                if (c) blend(row + x * 4, paint.at(x + x0, y), c, copy);
+                if (c) blend(row + x * 4, src[x - (ra - x0)], c, copy);
             }
         });
     }
@@ -342,11 +543,15 @@ GpStatus fill_bands(GpGraphics *g, const Bands &rb, const GpBrush *brush)
     GpStatus st = surf_begin(g, x0, y0, x1, y1, s);
     if (st != Ok) return st;
     bool copy = g->st.compositing == CompositingModeSourceCopy;
-    Paint paint(brush, device_matrix(g));
+    Paint paint(brush, device_matrix(g), g->st.origin_x, g->st.origin_y, g->st.interp);
+    std::vector<uint32_t> src((size_t)(x1 - x0));
     for (INT y = y0; y < y1; y++) {
         BYTE *row = s.p + (size_t)(y - y0) * s.stride;
         rc.row(y, x0, x1, [&](INT a, INT b) {
-            cc.row(y, a, b, [&](INT ra, INT rb2) { for (INT x = ra; x < rb2; x++) blend(row + (x - x0) * 4, paint.at(x, y), 256, copy); });
+            cc.row(y, a, b, [&](INT ra, INT rb2) {
+                paint.span(ra, rb2, y, src.data());
+                for (INT x = ra; x < rb2; x++) blend(row + (x - x0) * 4, src[x - ra], 256, copy);
+            });
         });
     }
     return surf_end(g, s);
@@ -1102,6 +1307,19 @@ static WINAPI GpStatus tt_GdipSetLineColors(GpBrush *b, ARGB c1, ARGB c2)
     return Ok;
 }
 
+/* hatch brushes: an 8x8 pattern in device pixels from the rendering origin (no world transform) */
+static WINAPI GpStatus tt_GdipCreateHatchBrush(INT style, ARGB fore, ARGB back, GpBrush **out)
+{
+    if (!out || style < HatchStyleMin || style > HatchStyleMax) return InvalidParameter;
+    GpBrush *b = new GpBrush();
+    b->type = BrushTypeHatchFill; b->hatch = style; b->color = fore; b->color2 = back;
+    *out = b;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipGetHatchStyle(GpBrush *b, INT *v) { if (!b || !v || b->type != BrushTypeHatchFill) return InvalidParameter; *v = b->hatch; return Ok; }
+static WINAPI GpStatus tt_GdipGetHatchForegroundColor(GpBrush *b, ARGB *c) { if (!b || !c || b->type != BrushTypeHatchFill) return InvalidParameter; *c = b->color; return Ok; }
+static WINAPI GpStatus tt_GdipGetHatchBackgroundColor(GpBrush *b, ARGB *c) { if (!b || !c || b->type != BrushTypeHatchFill) return InvalidParameter; *c = b->color2; return Ok; }
+
 static bool pen_unit_ok(INT u) { return u >= UnitWorld && u <= UnitMillimeter && u != UnitDisplay; }
 static WINAPI GpStatus tt_GdipCreatePen1(ARGB c, REAL w, INT unit, GpPen **out)
 {
@@ -1565,6 +1783,92 @@ void natural_size(GpGraphics *g, GpBitmap *b, REAL sw, REAL sh, REAL *w, REAL *h
     *h = sh * g->dpiy / b->dpiy / uy / g->st.page_scale;
 }
 }
+/* ---------------------------------------------------------------- texture brushes
+ * The brush keeps its own copy of the image rectangle (in the image's format; with ImageAttributes' color matrix
+ * baked in, 32bppPARGB). Texture space (texels) -> texture transform -> world; nearest texel per pixel centre. */
+static bool wrap_ok(INT w) { return w >= WrapModeTile && w <= WrapModeClamp; }
+static GpStatus new_texture(GpImage *img, const GpImageAttributes *a, INT wrap, REAL x, REAL y, REAL w, REAL h, GpBrush **out)
+{
+    if (!img || !out || !wrap_ok(wrap)) return InvalidParameter;
+    if (img->type != ImageTypeBitmap) return NotImplemented;
+    if (!(x >= 0 && y >= 0 && w > 0 && h > 0 && x <= 1e9f && y <= 1e9f && w <= 1e9f && h <= 1e9f)) return InvalidParameter;   /* NaN too */
+    GpBitmap *src = (GpBitmap *)img, *copy = nullptr;
+    GpRect rc{ (INT)lrintf(x), (INT)lrintf(y), (INT)lrintf(w), (INT)lrintf(h) };
+    GpStatus st;
+    if (a && a->has_matrix) {
+        if (rc.Width <= 0 || rc.Height <= 0 || (uint64_t)rc.X + rc.Width > src->w || (uint64_t)rc.Y + rc.Height > src->h) return InvalidParameter;
+        st = gp_bitmap_new((UINT)rc.Width, (UINT)rc.Height, PF_32bppPARGB, &copy);
+        if (st != Ok) return st;
+        st = gp_bitmap_read(src, rc, pf_pbgra(), copy->bits, copy->stride);
+        if (st != Ok) { delete copy; return st; }
+        for (INT j = 0; j < rc.Height; j++) {
+            uint32_t *row = (uint32_t *)(copy->bits + (ptrdiff_t)j * copy->stride);
+            for (INT i = 0; i < rc.Width; i++) row[i] = color_matrix(row[i], a->cm);
+        }
+        copy->dpix = src->dpix; copy->dpiy = src->dpiy;
+    } else {
+        st = gp_bitmap_clone_area(src, rc, &copy);
+        if (st != Ok) return st;
+    }
+    GpBrush *b = new GpBrush();
+    b->type = BrushTypeTextureFill; b->wrap = wrap;
+    b->tex.reset(copy);
+    *out = b;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipCreateTexture(GpImage *img, INT wrap, GpBrush **out)
+{
+    if (!img) return InvalidParameter;
+    if (img->type != ImageTypeBitmap) return NotImplemented;
+    GpBitmap *b = (GpBitmap *)img;
+    return new_texture(img, nullptr, wrap, 0, 0, (REAL)b->w, (REAL)b->h, out);
+}
+static WINAPI GpStatus tt_GdipCreateTexture2(GpImage *img, INT wrap, REAL x, REAL y, REAL w, REAL h, GpBrush **out) { return new_texture(img, nullptr, wrap, x, y, w, h, out); }
+static WINAPI GpStatus tt_GdipCreateTexture2I(GpImage *img, INT wrap, INT x, INT y, INT w, INT h, GpBrush **out) { return new_texture(img, nullptr, wrap, (REAL)x, (REAL)y, (REAL)w, (REAL)h, out); }
+/* ImageAttributes: their wrap mode and color matrix; none: tiled */
+static WINAPI GpStatus tt_GdipCreateTextureIA(GpImage *img, const GpImageAttributes *a, REAL x, REAL y, REAL w, REAL h, GpBrush **out)
+{
+    return new_texture(img, a, a ? a->wrap : WrapModeTile, x, y, w, h, out);
+}
+static WINAPI GpStatus tt_GdipCreateTextureIAI(GpImage *img, const GpImageAttributes *a, INT x, INT y, INT w, INT h, GpBrush **out)
+{
+    return tt_GdipCreateTextureIA(img, a, (REAL)x, (REAL)y, (REAL)w, (REAL)h, out);
+}
+static GpBrush *texture(GpBrush *b) { return b && b->type == BrushTypeTextureFill ? b : nullptr; }
+static WINAPI GpStatus tt_GdipGetTextureImage(GpBrush *b, GpImage **out)
+{
+    if (!texture(b) || !out || !b->tex) return InvalidParameter;
+    GpBitmap *c = nullptr;
+    GpStatus st = gp_bitmap_clone_area(b->tex.get(), GpRect{ 0, 0, (INT)b->tex->w, (INT)b->tex->h }, &c);   /* the caller disposes it */
+    if (st == Ok) *out = c;
+    return st;
+}
+static WINAPI GpStatus tt_GdipGetTextureWrapMode(GpBrush *b, INT *w) { if (!texture(b) || !w) return InvalidParameter; *w = b->wrap; return Ok; }
+static WINAPI GpStatus tt_GdipSetTextureWrapMode(GpBrush *b, INT w) { if (!texture(b) || !wrap_ok(w)) return InvalidParameter; b->wrap = w; return Ok; }
+static WINAPI GpStatus tt_GdipGetTextureTransform(GpBrush *b, GpMatrix *m) { if (!texture(b) || !m) return InvalidParameter; *m = b->tex_m; return Ok; }
+/* a transform that cannot be inverted (or is not finite) is refused, the old one stays */
+static GpStatus set_tex_m(GpBrush *b, const GpMatrix &m)
+{
+    GpMatrix inv;
+    for (REAL v : m.m) if (!isfinite(v)) return InvalidParameter;
+    if (!invert(m, inv)) return InvalidParameter;
+    b->tex_m = m;
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipSetTextureTransform(GpBrush *b, const GpMatrix *m) { if (!texture(b) || !m) return InvalidParameter; return set_tex_m(b, *m); }
+static WINAPI GpStatus tt_GdipResetTextureTransform(GpBrush *b) { if (!texture(b)) return InvalidParameter; b->tex_m = GpMatrix(); return Ok; }
+static GpStatus tex_op(GpBrush *b, const GpMatrix &op, INT order)
+{
+    if (!texture(b) || !order_ok(order)) return InvalidParameter;
+    GpMatrix m = b->tex_m;
+    apply(m, op, order);
+    return set_tex_m(b, m);
+}
+static WINAPI GpStatus tt_GdipMultiplyTextureTransform(GpBrush *b, const GpMatrix *m, INT order) { if (!m) return InvalidParameter; return tex_op(b, *m, order); }
+static WINAPI GpStatus tt_GdipTranslateTextureTransform(GpBrush *b, REAL x, REAL y, INT order) { return tex_op(b, translation(x, y), order); }
+static WINAPI GpStatus tt_GdipScaleTextureTransform(GpBrush *b, REAL x, REAL y, INT order) { return tex_op(b, scaling(x, y), order); }
+static WINAPI GpStatus tt_GdipRotateTextureTransform(GpBrush *b, REAL a, INT order) { return tex_op(b, rotation(a), order); }
+
 static WINAPI GpStatus tt_GdipDrawImageRectRect(GpGraphics *g, GpImage *img, REAL x, REAL y, REAL w, REAL h, REAL sx, REAL sy, REAL sw, REAL sh,
                                                 INT unit, const GpImageAttributes *a, void *cb, void *cbdata)
 {
@@ -1870,15 +2174,17 @@ static WINAPI GpStatus tt_GdipDrawString(GpGraphics *g, const WCHAR *s, INT n, c
             Surf sf;
             st = surf_begin(g, x0, y0, x1, y1, sf);
             if (st == Ok) {
-                Paint paint(brush, dm);
+                Paint paint(brush, dm, g->st.origin_x, g->st.origin_y, g->st.interp);
                 bool copy = g->st.compositing == CompositingModeSourceCopy;
+                std::vector<uint32_t> src((size_t)w);
                 for (INT y = 0; y < h; y++) {
                     const BYTE *m = (const BYTE *)bits + (size_t)y * w * 4;
                     BYTE *row = sf.p + (size_t)y * sf.stride;
                     cc.row(y + y0, x0, x1, [&](INT ra, INT rb) {
+                        paint.span(ra, rb, y + y0, src.data());
                         for (INT x = ra - x0; x < rb - x0; x++) {
                             UINT c = std::max({ m[x * 4], m[x * 4 + 1], m[x * 4 + 2] });
-                            if (c) blend(row + x * 4, paint.at(x + x0, y + y0), c == 255 ? 256 : c, copy);
+                            if (c) blend(row + x * 4, src[x - (ra - x0)], c == 255 ? 256 : c, copy);
                         }
                     });
                 }
@@ -2004,6 +2310,11 @@ TT_EXPORTS("gdiplus", gdiplus_draw,
     TT_X(GdipCreateSolidFill), TT_X(GdipGetSolidFillColor), TT_X(GdipSetSolidFillColor), TT_X(GdipGetBrushType), TT_X(GdipCloneBrush), TT_X(GdipDeleteBrush),
     TT_X(GdipCreateLineBrush), TT_X(GdipCreateLineBrushI), TT_X(GdipCreateLineBrushFromRect), TT_X(GdipCreateLineBrushFromRectI),
     TT_X(GdipGetLineColors), TT_X(GdipSetLineColors),
+    TT_X(GdipCreateHatchBrush), TT_X(GdipGetHatchStyle), TT_X(GdipGetHatchForegroundColor), TT_X(GdipGetHatchBackgroundColor),
+    TT_X(GdipCreateTexture), TT_X(GdipCreateTexture2), TT_X(GdipCreateTexture2I), TT_X(GdipCreateTextureIA), TT_X(GdipCreateTextureIAI),
+    TT_X(GdipGetTextureImage), TT_X(GdipGetTextureWrapMode), TT_X(GdipSetTextureWrapMode), TT_X(GdipGetTextureTransform),
+    TT_X(GdipSetTextureTransform), TT_X(GdipResetTextureTransform), TT_X(GdipMultiplyTextureTransform), TT_X(GdipTranslateTextureTransform),
+    TT_X(GdipScaleTextureTransform), TT_X(GdipRotateTextureTransform),
     TT_X(GdipCreatePen1), TT_X(GdipCreatePen2), TT_X(GdipClonePen), TT_X(GdipDeletePen), TT_X(GdipGetPenWidth), TT_X(GdipSetPenWidth), TT_X(GdipGetPenUnit),
     TT_X(GdipGetPenColor), TT_X(GdipSetPenColor), TT_X(GdipSetPenBrushFill), TT_X(GdipSetPenDashStyle), TT_X(GdipGetPenDashStyle),
     TT_X(GdipSetPenDashArray), TT_X(GdipGetPenDashArray), TT_X(GdipGetPenDashCount), TT_X(GdipSetPenDashOffset), TT_X(GdipGetPenDashOffset),

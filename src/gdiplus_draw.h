@@ -18,7 +18,8 @@
 
 enum { UnitWorld, UnitDisplay, UnitPixel, UnitPoint, UnitInch, UnitDocument, UnitMillimeter };
 enum { MatrixOrderPrepend, MatrixOrderAppend };
-enum { BrushTypeSolidColor = 0, BrushTypeLinearGradient = 4 };
+enum { BrushTypeSolidColor = 0, BrushTypeHatchFill = 1, BrushTypeTextureFill = 2, BrushTypeLinearGradient = 4 };
+enum { HatchStyleMin = 0, HatchStyleMax = 52 };
 enum { WrapModeTile, WrapModeTileFlipX, WrapModeTileFlipY, WrapModeTileFlipXY, WrapModeClamp };
 enum { CompositingModeSourceOver, CompositingModeSourceCopy };
 enum { FillModeAlternate, FillModeWinding };
@@ -67,6 +68,9 @@ struct GpBrush {
     ARGB color = 0, color2 = 0;
     GpPointF p1{}, p2{};      /* linear gradient: world points of colour 1 and colour 2 */
     INT wrap = WrapModeTile;
+    INT hatch = 0;                    /* HatchStyle: color is the foreground, color2 the background */
+    std::shared_ptr<GpBitmap> tex;    /* texture: its own copy of the image (shared by brush copies, never written) */
+    GpMatrix tex_m;                   /* texture space -> world */
 };
 enum { LineCapFlat = 0, LineCapSquare = 1, LineCapRound = 2, LineCapTriangle = 3, LineCapNoAnchor = 0x10, LineCapSquareAnchor = 0x11,
        LineCapRoundAnchor = 0x12, LineCapDiamondAnchor = 0x13, LineCapArrowAnchor = 0x14, LineCapCustom = 0xff };
