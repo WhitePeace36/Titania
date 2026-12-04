@@ -4048,6 +4048,9 @@ static void test_tq_delete_races(void)
     SetLastError(0xdeadbeef); CHECK(!DeleteTimerQueueEx(mr_q, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0xdeadbeef); t2 = (HANDLE)0x1234;
     CHECK(!CreateTimerQueueTimer(&t2, mr_q, mr_cb, NULL, 0, 0, WT_EXECUTEDEFAULT) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(t2 == (HANDLE)0x1234);   /* a failure leaves the caller's variable alone */
+    SetLastError(0xdeadbeef);
+    CHECK(!CreateTimerQueueTimer(&t2, NULL, NULL, NULL, 0, 0, WT_EXECUTEDEFAULT) && GetLastError() == ERROR_INVALID_PARAMETER && t2 == (HANDLE)0x1234);
     CHECK(WaitForSingleObject(comp, 100) == WAIT_TIMEOUT);
     SetEvent(l2_release);
     CHECK(WaitForSingleObject(comp, 5000) == WAIT_OBJECT_0 && mr_ended == 1);
@@ -4080,7 +4083,7 @@ static void test_tq_delete_races(void)
 /* the handle is in the caller's variable before the callback can run (bug: due time 0 or a signalled object ran the
  * callback before CreateTimerQueueTimer/RegisterWaitForSingleObject stored it; a callback deleting itself through the
  * variable deleted the previous, freed timer: heap corruption, seen as a tcache abort under load) */
-static volatile HANDLE hv_handle;
+static HANDLE hv_handle;
 static volatile LONG hv_unset, hv_runs;
 static HANDLE hv_done;
 static void CALLBACK hv_cb(void *ctx, BOOLEAN fired)
@@ -4097,12 +4100,12 @@ static void test_tq_handle_before_callback(void)
     hv_unset = hv_runs = 0;
     for (int i = 0; i < 200; i++) {
         hv_handle = NULL;
-        CHECK(CreateTimerQueueTimer((HANDLE *)&hv_handle, q, hv_cb, NULL, 0, 0, WT_EXECUTEDEFAULT));
+        CHECK(CreateTimerQueueTimer(&hv_handle, q, hv_cb, NULL, 0, 0, WT_EXECUTEDEFAULT));
         CHECK(WaitForSingleObject(hv_done, 5000) == WAIT_OBJECT_0);
         h = hv_handle;
         CHECK(DeleteTimerQueueTimer(q, h, INVALID_HANDLE_VALUE));
         hv_handle = NULL;
-        CHECK(RegisterWaitForSingleObject((HANDLE *)&hv_handle, sig, hv_cb, NULL, INFINITE, WT_EXECUTEONLYONCE));
+        CHECK(RegisterWaitForSingleObject(&hv_handle, sig, hv_cb, NULL, INFINITE, WT_EXECUTEONLYONCE));
         CHECK(WaitForSingleObject(hv_done, 5000) == WAIT_OBJECT_0);
         h = hv_handle;
         CHECK(UnregisterWaitEx(h, INVALID_HANDLE_VALUE));
@@ -4325,6 +4328,8 @@ static void test_tp_waits(void)
     CHECK(UnregisterWaitEx(rw, INVALID_HANDLE_VALUE));
     /* invalid arguments */
     SetLastError(0); CHECK(!RegisterWaitForSingleObject(NULL, ev, tpw_legacy_cb, NULL, INFINITE, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    rw = (HANDLE)0x1234; SetLastError(0);
+    CHECK(!RegisterWaitForSingleObject(&rw, ev, NULL, NULL, INFINITE, 0) && GetLastError() == ERROR_INVALID_PARAMETER && rw == (HANDLE)0x1234);
     SetLastError(0); CHECK(!UnregisterWaitEx(NULL, INVALID_HANDLE_VALUE) && GetLastError() == ERROR_INVALID_HANDLE);
 
     /* SetThreadpoolWait: NULL cancels; re-arm after a cancel; SetThreadpoolWaitEx reports whether it was armed */
@@ -4893,6 +4898,26 @@ static void test_geo(void)
 
 /* TZ=Asia/Tomsk: the host zone's Time Zones key (seeded from the tzdata of now) gives every year what kernel32 does,
  * also the years Windows' two-offset form has to fold: 2002 (three offsets), 2016 (one permanent change) */
+/* a child process seeds the zone again: TimeZoneKeyName deleted, so seed_zone runs even with the same TZ; *before and
+ * *after are Dynamic DST's last-write times around it */
+static void tz_reseed(HKEY z, FILETIME *before, FILETIME *after)
+{
+    HKEY tzk, dyn;
+    WCHAR name[64]; DWORD sz = sizeof name;
+    memset(before, 0, sizeof *before); memset(after, 0xff, sizeof *after);
+    CHECK(!RegOpenKeyExW(z, L"Dynamic DST", 0, KEY_READ, &dyn)
+          && !RegQueryInfoKeyW(dyn, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, before));
+    RegCloseKey(dyn);
+    CHECK(!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Control\\TimeZoneInformation", 0, KEY_READ | KEY_WRITE, &tzk));
+    CHECK(!RegDeleteValueW(tzk, L"TimeZoneKeyName"));
+    Sleep(20);   /* the FILETIMEs apart */
+    CHECK(run_self("tz-key-touch", NULL, NULL) == 0);
+    CHECK(!RegQueryValueExW(tzk, L"TimeZoneKeyName", NULL, NULL, (BYTE *)name, &sz) && !wcscmp(name, L"Tomsk Standard Time"));   /* seed_zone ran */
+    RegCloseKey(tzk);
+    CHECK(!RegOpenKeyExW(z, L"Dynamic DST", 0, KEY_READ, &dyn)
+          && !RegQueryInfoKeyW(dyn, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, after));
+    RegCloseKey(dyn);
+}
 static void test_time_zone_host_key(void)
 {
     DYNAMIC_TIME_ZONE_INFORMATION d;
@@ -4923,20 +4948,33 @@ static void test_time_zone_host_key(void)
     TIME_ZONE_INFORMATION now;
     CHECK(GetTimeZoneInformation(&now) == TIME_ZONE_ID_UNKNOWN);
     CHECK(!RegGetValueW(z, NULL, L"TZI", RRF_RT_REG_BINARY, NULL, tzi, &sz) && !memcmp(tzi, &now.Bias, 4) && !memcmp(tzi + 8, &now.DaylightBias, 4));
-    /* review 278 L6: a process in another zone, then one in this zone again, reseed; identical rows stay as they are
-     * (were deleted and rewritten, growing the registry log at every TZ change) */
-    HKEY dyn;
-    FILETIME before = {0}, after = {0};
-    CHECK(!RegOpenKeyExW(z, L"Dynamic DST", 0, KEY_READ, &dyn)
-          && !RegQueryInfoKeyW(dyn, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &before));
-    RegCloseKey(dyn);
-    Sleep(20);
-    CHECK(SetEnvironmentVariableA("TZ", "UTC") && run_self("tz-key-touch", NULL, NULL) == 0);
-    CHECK(SetEnvironmentVariableA("TZ", "Asia/Tomsk") && run_self("tz-key-touch", NULL, NULL) == 0);
-    CHECK(!RegOpenKeyExW(z, L"Dynamic DST", 0, KEY_READ, &dyn)
-          && !RegQueryInfoKeyW(dyn, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &after));
-    RegCloseKey(dyn);
+    /* review 278 L6: a reseed keeps identical Dynamic DST rows as they are (they were deleted and rewritten, growing the
+     * registry log at every TZ change); stale or changed rows are rewritten whole */
+    FILETIME before, after;
+    BYTE row[44]; WCHAR fname[8]; DWORD one = 1; HKEY dyn, sub;
+    wsprintfW(fname, L"%d", (int)first);
+    tz_reseed(z, &before, &after);
     CHECK(!CompareFileTime(&before, &after));
+    for (int mode = 0; mode < 3; mode++) {
+        CHECK(!RegOpenKeyExW(z, L"Dynamic DST", 0, KEY_READ | KEY_WRITE, &dyn));
+        if (mode == 0) CHECK(!RegSetValueExW(dyn, L"1999", 0, REG_DWORD, (BYTE *)&one, 4));   /* a stale year */
+        if (mode == 1) { CHECK(!RegCreateKeyExW(dyn, L"stale", 0, NULL, 0, KEY_READ, NULL, &sub, NULL)); RegCloseKey(sub); }
+        if (mode == 2) {   /* a changed row */
+            sz = sizeof row;
+            CHECK(!RegQueryValueExW(dyn, fname, NULL, NULL, row, &sz) && sz == 44);
+            row[0] ^= 1; CHECK(!RegSetValueExW(dyn, fname, 0, REG_BINARY, row, 44)); row[0] ^= 1;
+        }
+        RegCloseKey(dyn);
+        tz_reseed(z, &before, &after);
+        CHECK(CompareFileTime(&before, &after) < 0);
+        DWORD subs = 9, vals = 0; BYTE now_row[44]; sz = sizeof now_row;
+        CHECK(!RegOpenKeyExW(z, L"Dynamic DST", 0, KEY_READ, &dyn)
+              && !RegQueryInfoKeyW(dyn, NULL, NULL, NULL, &subs, NULL, NULL, &vals, NULL, NULL, NULL, NULL));
+        CHECK(subs == 0 && vals == (DWORD)(last - first + 3));
+        CHECK(RegQueryValueExW(dyn, L"1999", NULL, NULL, NULL, NULL) == ERROR_FILE_NOT_FOUND);
+        CHECK(!RegQueryValueExW(dyn, fname, NULL, NULL, now_row, &sz) && sz == 44 && (mode < 2 || !memcmp(now_row, row, 44)));
+        RegCloseKey(dyn);
+    }
     RegCloseKey(z);
 }
 
@@ -4946,7 +4984,7 @@ int main(int argc, char **argv)
     if (argc > 2 && !strcmp(argv[1], "ctrl")) return ctrl_child(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "uef-crash")) return uef_crash_child();
     if (argc > 1 && !strcmp(argv[1], "geo")) { test_geo(); if (!fails) printf("KERNELEXT GEO OK\n"); return fails; }
-    if (argc > 1 && !strcmp(argv[1], "tz-key-touch")) { HKEY k; return RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE", 0, KEY_READ, &k) != 0; }   /* loads (and seeds) the registry */
+    if (argc > 1 && !strcmp(argv[1], "tz-key-touch")) { HKEY k; if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE", 0, KEY_READ, &k)) return 1; RegCloseKey(k); return 0; }   /* loads (and seeds) the registry */
     if (argc > 1 && !strcmp(argv[1], "tz-key")) { test_time_zone_host_key(); if (!fails) printf("KERNELEXT TZ KEY OK\n"); return fails; }
     if (argc > 1 && !strcmp(argv[1], "tz")) { test_time_zone_berlin(); if (!fails) printf("KERNELEXT TZ OK\n"); return fails; }
     /* tests/run_tests.sh: TITANIA_LOCALE=de-DE kernelext.exe nls-de */

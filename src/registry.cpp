@@ -179,6 +179,10 @@ void record(OpKind kind, Key *k, const Value *v = nullptr)
     mark_dirty(k);   /* a loaded hive's file is written back */
     if (reg.loading) return;
     Op op; op.kind = kind; op.time = now_ft(); op.vol = k->vol;
+    /* the time another process's replay of this op gives the key (apply): a sync must not move it (bug: seeded values
+     * kept the key's creation time here, a reload in a process that seeded them changed it) */
+    if (kind == OP_SET || kind == OP_DELVAL || kind == OP_CLEAR || kind == OP_RENAME) k->write_time = op.time;
+    else if (kind == OP_DELKEY && k->parent) k->parent->write_time = op.time;
     int hive;
     if (!key_path(k, &hive, &op.path)) return;
     if (v) op.val = *v;
@@ -1095,11 +1099,15 @@ void seed_shell_folders(Key *root, const char *const (*defs)[2], size_t n, bool 
         set_sz(sf, u"!Do not use this registry key", "Use the SHGetFolderPath or SHGetKnownFolderPath function instead");
 }
 
+bool value_is(const Key *k, const u16 &lname, DWORD type, const void *data, size_t n)
+{
+    auto it = k->values.find(lname);
+    return it != k->values.end() && it->second.type == type && it->second.data.size() == n && !memcmp(it->second.data.data(), data, n);
+}
 /* a value set only when its type or data differ (a start that changes nothing writes nothing) */
 void put_value(Key *k, const char16_t *name, DWORD type, const void *data, size_t n)
 {
-    auto it = k->values.find(lower(name));
-    if (it != k->values.end() && it->second.type == type && it->second.data.size() == n && !memcmp(it->second.data.data(), data, n)) return;
+    if (value_is(k, lower(name), type, data, n)) return;
     Value v; v.name = name; v.type = type; v.data.assign((const uint8_t *)data, (const uint8_t *)data + n);
     record(OP_SET, k, &v);
     k->values[lower(name)] = std::move(v);
@@ -1184,22 +1192,17 @@ void seed_international(Key *tk)
     put_sz(geo, u"Name", w16(tt_nls_str(user, 0x5A)));     /* LOCALE_SISO3166CTRYNAME */
     set_sz(tk, u"LocaleSourceIntl", src);
 }
-/* a zone key's Dynamic DST: rows of years first..last, replaced as a whole (no stale years); none when first == last */
-static bool value_is(const Key *k, const u16 &lname, DWORD type, const void *data, size_t n)
-{
-    auto it = k->values.find(lname);
-    return it != k->values.end() && it->second.type == type && it->second.data.size() == n && !memcmp(it->second.data.data(), data, n);
-}
 /* d already holds exactly these rows: seed_zone runs at every TZ change, an unchanged key must not grow the log (review 278 L6) */
 static bool dynamic_dst_same(const Key *d, const uint8_t (*rows)[44], int first, int last)
 {
     uint32_t f = first, l = last;
-    if (first == last || d->values.size() != (size_t)(last - first + 3) || !d->children.empty()) return false;
+    if (first >= last || d->values.size() != (size_t)(last - first + 3) || !d->children.empty()) return false;
     if (!value_is(d, u"firstentry", REG_DWORD, &f, 4) || !value_is(d, u"lastentry", REG_DWORD, &l, 4)) return false;
     for (int y = first; y <= last; y++)
         if (!value_is(d, utf16(std::to_string(y)), REG_BINARY, rows[y - first], 44)) return false;
     return true;
 }
+/* a zone key's Dynamic DST: rows of years first..last, replaced as a whole (no stale years); none when first >= last */
 static void put_dynamic_dst(Key *k, const uint8_t (*rows)[44], int first, int last)
 {
     if (Key *old = walk(k, u"Dynamic DST", false)) {
@@ -1207,9 +1210,8 @@ static void put_dynamic_dst(Key *k, const uint8_t (*rows)[44], int first, int la
         record(OP_DELKEY, old);
         k->children.erase(lower(old->name));
         free_tree(old);
-        touch(k);
     }
-    if (first == last) return;
+    if (first >= last) return;
     Key *d = walk(k, u"Dynamic DST", true);
     for (int y = first; y <= last; y++) put_value(d, utf16(std::to_string(y)).c_str(), REG_BINARY, rows[y - first], 44);
     uint32_t f = first, l = last;

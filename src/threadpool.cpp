@@ -1159,12 +1159,14 @@ static WINAPI BOOL tt_CreateTimerQueueTimer(HANDLE *out, HANDLE queue, WAITORTIM
     }
     l->tp->owner.legacy = l; l->tp->owner.free_legacy = legacy_timer_free;
     q->timers.push_back(l);
-    pthread_mutex_unlock(&q->lock);
     /* the handle first: a due time of 0 runs the callback at once, and one that deletes its timer through the
-     * caller's variable must find it there (bug: it read the previous timer's freed handle, a use-after-free) */
-    *out = (HANDLE)l;
+     * caller's variable must find it there (bug: it read the previous timer's freed handle, a use-after-free).
+     * memcpy: the caller's HANDLE may sit unaligned in a packed struct. Armed under q->lock (order q->lock ->
+     * t_lock, never the reverse): a DeleteTimerQueueEx in between would free l before the arm */
+    HANDLE h = (HANDLE)l; memcpy(out, &h, sizeof h);
     int64_t rel = -(int64_t)due * 10000;
     tt_SetThreadpoolTimer(l->tp, &rel, period, 0);
+    pthread_mutex_unlock(&q->lock);
     return TRUE;
 }
 static WINAPI BOOL tt_ChangeTimerQueueTimer(HANDLE queue, HANDLE timer, ULONG due, ULONG period)
@@ -1305,7 +1307,8 @@ static WINAPI BOOL tt_RegisterWaitForSingleObject(HANDLE *out, HANDLE h, WAITORT
     l->w = tt_CreateThreadpoolWait(legacy_wait_cb, l, nullptr);
     l->w->owner.legacy = l; l->w->owner.free_legacy = [](void *p) { delete (legacy_wait *)p; };
     l->w->repeat = !(flags & 0x8 /* WT_EXECUTEONLYONCE */); l->w->repeat_ms = ms;   /* before it is armed: no lock */
-    *out = (HANDLE)l;   /* before the arm: a signalled object runs the callback at once (as CreateTimerQueueTimer) */
+    HANDLE hl = (HANDLE)l;   /* before the arm: a signalled object runs the callback at once (as CreateTimerQueueTimer) */
+    memcpy(out, &hl, sizeof hl);
     int64_t rel = -(int64_t)ms * 10000;
     wait_arm(l->w, h, ms == 0xFFFFFFFF ? nullptr : &rel);
     return TRUE;
