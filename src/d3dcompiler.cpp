@@ -14,7 +14,9 @@
  *     D3DCreateBlob, which need no compiler and work without vkd3d.
  * These DLLs are fallback builtins: a d3dcompiler_NN.dll shipped with the program still wins.
  * d3dcompiler_33 ... _43 are the DirectX End-User Runtime's: Titania installs Microsoft's (src/redist.cpp).
- * Without libvkd3d-utils.so.1 the functions fail with HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND).
+ * Without libvkd3d-utils.so.1 for the runtime's architecture (the 32-bit runtime needs the multilib one,
+ * lib32-vkd3d) the functions that compile, preprocess, reflect or disassemble fail with
+ * HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND) and the runtime logs why once.
  */
 #include "titania.h"
 #include "com.h"
@@ -51,6 +53,8 @@ typedef HRESULT (VK_WINAPI *compile2vkd3d_t)(const void *, SIZE_T, const char *,
                                              UINT, UINT, UINT, const void *, SIZE_T, ID3DBlob_ **, ID3DBlob_ **, unsigned);
 typedef HRESULT (VK_WINAPI *preprocessvkd3d_t)(const void *, SIZE_T, const char *, const SHADER_MACRO *, ID3DInclude_ *, ID3DBlob_ **, ID3DBlob_ **, unsigned);
 typedef HRESULT (VK_WINAPI *reflectvkd3d_t)(const void *, SIZE_T, const GUID &, void **, unsigned);
+typedef HRESULT (VK_WINAPI *preprocess_t)(const void *, SIZE_T, const char *, const SHADER_MACRO *, ID3DInclude_ *, ID3DBlob_ **, ID3DBlob_ **);
+typedef HRESULT (VK_WINAPI *reflect_t)(const void *, SIZE_T, const GUID &, void **);
 typedef HRESULT (VK_WINAPI *createblob_t)(SIZE_T, ID3DBlob_ **);
 typedef HRESULT (VK_WINAPI *blobpart_t)(const void *, SIZE_T, int, UINT, ID3DBlob_ **);
 typedef HRESULT (VK_WINAPI *blob1_t)(const void *, SIZE_T, ID3DBlob_ **);
@@ -63,6 +67,8 @@ struct vkd3d_utils {
     compile2vkd3d_t compile2;
     preprocessvkd3d_t preprocess;
     reflectvkd3d_t reflect;
+    preprocess_t preprocess47;   /* vkd3d before 2.1 (the multilib lib32-vkd3d may lag): no *VKD3D variants */
+    reflect_t reflect47;
     createblob_t create_blob;
     blobpart_t blob_part;
     blob1_t debug_info, input_sig, output_sig, io_sig;
@@ -71,22 +77,59 @@ struct vkd3d_utils {
 } vk;
 pthread_mutex_t vk_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* The distribution's vkd3d for this runtime's architecture (the 32-bit runtime finds the multilib one, /usr/lib32
+ * or /usr/lib/i386-linux-gnu, through the same soname). TITANIA_VKD3D_PATH=<absolute directory> loads
+ * libvkd3d-utils.so.1 and its libvkd3d-shader.so.1 and libvkd3d.so.1 from there instead (a vkd3d build outside the library path);
+ * TITANIA_VKD3D_PATH=0 disables the compiler. */
+#if defined(__i386__)
+#define VKD3D_PACKAGE "lib32-vkd3d (Arch multilib) or libvkd3d-utils1:i386"
+#else
+#define VKD3D_PACKAGE "vkd3d or libvkd3d-utils1"
+#endif
+void *open_lib()
+{
+    const char *dir = getenv("TITANIA_VKD3D_PATH");
+    if (!dir || !dir[0]) return dlopen("libvkd3d-utils.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!strcmp(dir, "0")) { tt_log("d3dcompiler: disabled by TITANIA_VKD3D_PATH=0\n"); return nullptr; }
+    if (dir[0] != '/') { tt_log("d3dcompiler: TITANIA_VKD3D_PATH=%s is not an absolute path\n", dir); return nullptr; }
+    std::string d(dir);
+    if (d.back() != '/') d += '/';
+    /* libvkd3d-utils needs libvkd3d-shader.so.1 and libvkd3d.so.1: loaded from there first, their sonames
+     * satisfy its dependencies (one missing there: the library path's, or dlopen says which is missing) */
+    static const char *const deps[2] = { "libvkd3d-shader.so.1", "libvkd3d.so.1" };
+    void *dep[2];
+    for (int i = 0; i < 2; i++)
+        if (!(dep[i] = dlopen((d + deps[i]).c_str(), RTLD_NOW | RTLD_LOCAL)))
+            tt_log("d3dcompiler: TITANIA_VKD3D_PATH=%s: %s (the library path's %s, if any, instead)\n", dir, dlerror(), deps[i]);
+    void *lib = dlopen((d + "libvkd3d-utils.so.1").c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!lib) tt_log("d3dcompiler: TITANIA_VKD3D_PATH=%s: %s\n", dir, dlerror());
+    for (void *h : dep)
+        if (h) dlclose(h); /* utils keeps its own references */
+    return lib;
+}
+
 bool load()
 {
     pthread_mutex_lock(&vk_lock);
     if (!vk.tried) {
         vk.tried = true;
-        vk.lib = dlopen("libvkd3d-utils.so.1", RTLD_NOW | RTLD_LOCAL);
+        vk.lib = open_lib();
         if (vk.lib) {
 #define SYM(f, n) vk.f = (decltype(vk.f))dlsym(vk.lib, n)
             SYM(compile2, "D3DCompile2VKD3D"); SYM(preprocess, "D3DPreprocessVKD3D"); SYM(reflect, "D3DReflectVKD3D");
             SYM(create_blob, "D3DCreateBlob"); SYM(blob_part, "D3DGetBlobPart"); SYM(debug_info, "D3DGetDebugInfo");
             SYM(input_sig, "D3DGetInputSignatureBlob"); SYM(output_sig, "D3DGetOutputSignatureBlob");
             SYM(io_sig, "D3DGetInputAndOutputSignatureBlob"); SYM(strip, "D3DStripShader"); SYM(disassemble, "D3DDisassemble");
+            SYM(preprocess47, "D3DPreprocess"); SYM(reflect47, "D3DReflect");
 #undef SYM
             if (!vk.compile2 || !vk.create_blob) { dlclose(vk.lib); vk.lib = nullptr; }
+            else if (!vk.reflect)
+                tt_log("d3dcompiler: libvkd3d-utils older than vkd3d 2.1 (no D3DReflectVKD3D): ID3D11ShaderReflection is a "
+                       "wrapper of its ID3D12ShaderReflection, the 46 and 47 compilers reflect alike\n");
         }
-        if (!vk.lib) tt_log("d3dcompiler: libvkd3d-utils.so.1 (vkd3d) not found or too old; shader compilation is unavailable\n");
+        if (!vk.lib)
+            tt_log("d3dcompiler: no usable %s-bit libvkd3d-utils.so.1 (install %s); D3DCompile, D3DPreprocess, D3DReflect and "
+                   "D3DDisassemble fail with ERROR_MOD_NOT_FOUND\n", sizeof(void *) == 8 ? "64" : "32", VKD3D_PACKAGE);
     }
     pthread_mutex_unlock(&vk_lock);
     return vk.lib != nullptr;
@@ -308,17 +351,158 @@ template <unsigned V> static WINAPI HRESULT tt_D3DPreprocess_v(const void *d, SI
     if (out) *out = nullptr;
     if (err) *err = nullptr;
     if (!d || !out) return E_INVALIDARG_;
-    if (!load() || !vk.preprocess) return MOD_NOT_FOUND;
+    if (!load() || (!vk.preprocess && !vk.preprocess47)) return MOD_NOT_FOUND;
     std_include si;
     if (inc == STANDARD_INCLUDE) { si.base = dir_of(widen(file)); inc = &si; }
-    return vk.preprocess(d, n, file, defs, inc, out, err, V);
+    /* vkd3d before 2.1 preprocesses like 47 only; the preprocessor is the same for 46 */
+    return vk.preprocess ? vk.preprocess(d, n, file, defs, inc, out, err, V) : vk.preprocess47(d, n, file, defs, inc, out, err);
 }
+namespace {
+/* vkd3d before 2.1 (Arch's lib32-vkd3d 2.0) reflects into ID3D12ShaderReflection only. ID3D11ShaderReflection (47)
+ * has the same methods in the same order, and its shader, signature, constant buffer, variable and type
+ * descriptions have the D3D12 layout; only D3D12_SHADER_INPUT_BIND_DESC is longer (BindSpace, uID at the end). The
+ * constant buffer, variable and type objects (no IUnknown, the same methods) are handed out unchanged. */
+TT_GUID(IID_ID3D11ShaderReflection_, 0x8d536ca1, 0x0cca, 0x4956, 0xa8, 0x37, 0x78, 0x69, 0x63, 0x75, 0x55, 0x84);
+TT_GUID(IID_ID3D11ShaderReflection46_, 0x0a233719, 0x3960, 0x4578, 0x9d, 0x7c, 0x20, 0x3b, 0x8b, 0x1d, 0x9c, 0xc1);   /* _43 ... _46 */
+TT_GUID(IID_ID3D12ShaderReflection_, 0x5a58797d, 0xa72c, 0x478d, 0x8b, 0xa2, 0xef, 0xc6, 0xb0, 0xef, 0xe8, 0x8e);
+} // namespace
+/* vkd3d's ID3D12ShaderReflection: declared outside the anonymous namespace, else GCC devirtualises calls on it
+ * to refl11, the only implementation in this file (CLAUDE.md, known gotchas) */
+namespace tt_d3dc {
+struct ShaderRefl : tt::IUnknown {
+    virtual HRESULT WINAPI GetDesc(void *desc) = 0;
+    virtual void *WINAPI GetConstantBufferByIndex(UINT i) = 0;
+    virtual void *WINAPI GetConstantBufferByName(const char *name) = 0;
+    virtual HRESULT WINAPI GetResourceBindingDesc(UINT i, void *desc) = 0;
+    virtual HRESULT WINAPI GetInputParameterDesc(UINT i, void *desc) = 0;
+    virtual HRESULT WINAPI GetOutputParameterDesc(UINT i, void *desc) = 0;
+    virtual HRESULT WINAPI GetPatchConstantParameterDesc(UINT i, void *desc) = 0;
+    virtual void *WINAPI GetVariableByName(const char *name) = 0;
+    virtual HRESULT WINAPI GetResourceBindingDescByName(const char *name, void *desc) = 0;
+    virtual UINT WINAPI GetMovInstructionCount() = 0;
+    virtual UINT WINAPI GetMovcInstructionCount() = 0;
+    virtual UINT WINAPI GetConversionInstructionCount() = 0;
+    virtual UINT WINAPI GetBitwiseInstructionCount() = 0;
+    virtual int WINAPI GetGSInputPrimitive() = 0;
+    virtual BOOL WINAPI IsSampleFrequencyShader() = 0;
+    virtual UINT WINAPI GetNumInterfaceSlots() = 0;
+    virtual HRESULT WINAPI GetMinFeatureLevel(int *level) = 0;
+    virtual UINT WINAPI GetThreadGroupSize(UINT *x, UINT *y, UINT *z) = 0;
+    virtual uint64_t WINAPI GetRequiresFlags() = 0;
+};
+struct ShaderReflVar {   /* ID3D12ShaderReflectionVariable (no IUnknown) */
+    virtual HRESULT WINAPI GetDesc(void *desc) = 0;
+};
+struct ShaderReflCB {    /* ID3D12ShaderReflectionConstantBuffer (no IUnknown) */
+    virtual HRESULT WINAPI GetDesc(void *desc) = 0;
+    virtual ShaderReflVar *WINAPI GetVariableByIndex(UINT i) = 0;
+    virtual ShaderReflVar *WINAPI GetVariableByName(const char *name) = 0;
+};
+}
+using tt_d3dc::ShaderRefl;
+using tt_d3dc::ShaderReflCB;
+using tt_d3dc::ShaderReflVar;
+namespace {
+/* the descriptions of a shader (D3D12_SHADER_DESC: counts at fixed offsets), a constant buffer and a variable
+ * (the name first); room for all */
+struct shader_desc { UINT Version; const char *Creator; UINT Flags, ConstantBuffers, BoundResources; UINT rest[64]; };
+struct named_desc { const char *Name; UINT rest[32]; };
+struct bind_desc12 { const char *Name; UINT Type, BindPoint, BindCount, uFlags, ReturnType, Dimension, NumSamples, Space, uID; };
+constexpr size_t BIND_DESC11 = offsetof(bind_desc12, Space);   /* D3D11_SHADER_INPUT_BIND_DESC */
+
+struct refl11 final : tt::Com<refl11, ShaderRefl> {
+    ShaderRefl *in;   /* vkd3d's ID3D12ShaderReflection, one reference */
+    explicit refl11(ShaderRefl *r) : in(r) {}
+    ~refl11() { in->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID3D11ShaderReflection_, &IID_ID3D11ShaderReflection46_ }); }
+    HRESULT WINAPI GetDesc(void *d) override { return in->GetDesc(d); }
+    void *WINAPI GetConstantBufferByIndex(UINT i) override { return in->GetConstantBufferByIndex(i); }
+    /* not found: vkd3d's own answer (its invalid object, whose methods fail, like Windows') */
+    void *WINAPI GetConstantBufferByName(const char *n) override { ShaderReflCB *c = cb_named(n); return c ? c : in->GetConstantBufferByName(n); }
+    static HRESULT bind11(HRESULT hr, const bind_desc12 &b, void *d) { if (hr >= 0) memcpy(d, &b, BIND_DESC11); return hr; }
+    HRESULT WINAPI GetResourceBindingDesc(UINT i, void *d) override
+    { if (!d) return E_INVALIDARG_; bind_desc12 b{}; return bind11(in->GetResourceBindingDesc(i, &b), b, d); }
+    /* vkd3d 2.0 answers the lookups by index only: the by-name ones search those */
+    HRESULT WINAPI GetResourceBindingDescByName(const char *n, void *d) override
+    {
+        if (!d || !n) return E_INVALIDARG_;
+        shader_desc sd{};
+        if (in->GetDesc(&sd) < 0) return E_FAIL_;
+        for (UINT i = 0; i < sd.BoundResources; i++) {
+            bind_desc12 b{};
+            if (in->GetResourceBindingDesc(i, &b) >= 0 && b.Name && !strcmp(b.Name, n)) return bind11(S_OK, b, d);
+        }
+        return E_INVALIDARG_;
+    }
+    ShaderReflCB *cb_named(const char *n)
+    {
+        shader_desc sd{};
+        if (!n || in->GetDesc(&sd) < 0) return nullptr;
+        for (UINT i = 0; i < sd.ConstantBuffers; i++) {
+            auto *cb = (ShaderReflCB *)in->GetConstantBufferByIndex(i);
+            named_desc nd{};
+            if (cb && cb->GetDesc(&nd) >= 0 && nd.Name && !strcmp(nd.Name, n)) return cb;
+        }
+        return nullptr;
+    }
+    ShaderReflVar *var_named(const char *n)
+    {
+        shader_desc sd{};
+        if (!n || in->GetDesc(&sd) < 0) return nullptr;
+        for (UINT i = 0; i < sd.ConstantBuffers; i++) {
+            auto *cb = (ShaderReflCB *)in->GetConstantBufferByIndex(i);
+            named_desc bd{};
+            if (!cb || cb->GetDesc(&bd) < 0) continue;
+            for (UINT j = 0; j < bd.rest[1]; j++) {   /* D3D12_SHADER_BUFFER_DESC: Name, Type, Variables */
+                ShaderReflVar *v = cb->GetVariableByIndex(j);
+                named_desc vd{};
+                if (v && v->GetDesc(&vd) >= 0 && vd.Name && !strcmp(vd.Name, n)) return v;
+            }
+        }
+        return nullptr;
+    }
+    HRESULT WINAPI GetInputParameterDesc(UINT i, void *d) override { return in->GetInputParameterDesc(i, d); }
+    HRESULT WINAPI GetOutputParameterDesc(UINT i, void *d) override { return in->GetOutputParameterDesc(i, d); }
+    HRESULT WINAPI GetPatchConstantParameterDesc(UINT i, void *d) override { return in->GetPatchConstantParameterDesc(i, d); }
+    void *WINAPI GetVariableByName(const char *n) override { ShaderReflVar *v = var_named(n); return v ? v : in->GetVariableByName(n); }
+    UINT WINAPI GetMovInstructionCount() override { return in->GetMovInstructionCount(); }
+    UINT WINAPI GetMovcInstructionCount() override { return in->GetMovcInstructionCount(); }
+    UINT WINAPI GetConversionInstructionCount() override { return in->GetConversionInstructionCount(); }
+    UINT WINAPI GetBitwiseInstructionCount() override { return in->GetBitwiseInstructionCount(); }
+    int WINAPI GetGSInputPrimitive() override { return in->GetGSInputPrimitive(); }
+    BOOL WINAPI IsSampleFrequencyShader() override { return in->IsSampleFrequencyShader(); }
+    UINT WINAPI GetNumInterfaceSlots() override { return in->GetNumInterfaceSlots(); }
+    HRESULT WINAPI GetMinFeatureLevel(int *l) override { return in->GetMinFeatureLevel(l); }
+    UINT WINAPI GetThreadGroupSize(UINT *x, UINT *y, UINT *z) override { return in->GetThreadGroupSize(x, y, z); }
+    uint64_t WINAPI GetRequiresFlags() override { return in->GetRequiresFlags(); }
+};
+
+HRESULT reflect_vkd3d20(const void *d, SIZE_T n, const GUID &iid, void **out)
+{
+    if (iid == IID_ID3D12ShaderReflection_) return vk.reflect47(d, n, iid, out);
+    /* 43 ... 46's interface is 47's without GetRequiresFlags at the end: the same wrapper serves */
+    if (!(iid == IID_ID3D11ShaderReflection_ || iid == IID_ID3D11ShaderReflection46_)) return E_NOINTERFACE;
+    ShaderRefl *r = nullptr;
+    HRESULT hr = vk.reflect47(d, n, IID_ID3D12ShaderReflection_, (void **)&r);
+    if (hr < 0 || !r) return hr < 0 ? hr : E_FAIL_;
+    refl11 *w = new (std::nothrow) refl11(r);
+    if (!w) { r->Release(); return E_OUTOFMEMORY_; }
+    *out = static_cast<ShaderRefl *>(w);
+    return S_OK;
+}
+} // namespace
+
 template <unsigned V> static WINAPI HRESULT tt_D3DReflect_v(const void *d, SIZE_T n, const GUID &iid, void **out)
 {
     if (!out) return E_INVALIDARG_;
     *out = nullptr;
     if (!d || n < 32) return E_INVALIDARG_;
-    if (!load() || !vk.reflect) return MOD_NOT_FOUND;
+    /* an interface no d3dcompiler reflects into: E_NOINTERFACE like Windows (vkd3d says E_INVALIDARG) */
+    if (!(iid == IID_ID3D11ShaderReflection_ || iid == IID_ID3D11ShaderReflection46_ || iid == IID_ID3D12ShaderReflection_))
+        return E_NOINTERFACE;
+    if (!load() || (!vk.reflect && !vk.reflect47)) return MOD_NOT_FOUND;
+    /* vkd3d before 2.1: the same reflection for 46 and 47 (47's interface) */
+    if (!vk.reflect) return reflect_vkd3d20(d, n, iid, out);
     return vk.reflect(d, n, iid, out, V);
 }
 /* D3DCompileFromFile (d3dcompiler_47): the file is read through Titania's file system */

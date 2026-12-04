@@ -255,11 +255,22 @@ if [ -n "$fsl" ]; then
 else skip "midi on FluidSynth" "install fluidsynth (libfluidsynth.so.3) for this architecture"; fi
 run "winmm timers raise the KUSER_SHARED_DATA tick for their lifetime (TITANIA_TICK_MS=15.625, a 1 ms timeSetEvent)" "WINMM KUSER OK" env TITANIA_STRICT=1 TITANIA_TICK_MS=15.625 ../titania winmm.exe kuser
 run "d3d10 (state-block mask helpers in d3d10 and d3d10_1)" "D3D10 OK" env TITANIA_STRICT=1 ../titania d3d10.exe
-# d3dcompiler needs vkd3d's libvkd3d-utils.so.1 for this runtime's architecture
-if [ "$B" = build32 ]; then VKU=/usr/lib32/libvkd3d-utils.so.1; else VKU=/usr/lib/libvkd3d-utils.so.1; fi
-if [ -e "$VKU" ]; then
-    run "d3dcompiler (HLSL on vkd3d-shader: compile, preprocess, includes, reflection, blobs, files)" "D3DCOMPILER OK" env TITANIA_STRICT=1 ../titania d3dcompiler.exe
-else skip "d3dcompiler" "install vkd3d (libvkd3d-utils.so.1) for this architecture"; fi
+# d3dcompiler needs vkd3d's libvkd3d-utils.so.1 for this runtime's architecture (32-bit: lib32-vkd3d), or
+# TITANIA_VKD3D_PATH=<directory> with one in it
+vku=
+if [ -n "$TITANIA_VKD3D_PATH" ] && [ "$TITANIA_VKD3D_PATH" != 0 ]; then
+    [ -e "$TITANIA_VKD3D_PATH/libvkd3d-utils.so.1" ] && vku="$TITANIA_VKD3D_PATH/libvkd3d-utils.so.1"   # (may hold spaces)
+else
+    if [ "$B" = build32 ]; then VKU="/usr/lib32/libvkd3d-utils.so.1 /usr/lib/i386-linux-gnu/libvkd3d-utils.so.1"
+    else VKU="/usr/lib/libvkd3d-utils.so.1 /usr/lib/x86_64-linux-gnu/libvkd3d-utils.so.1"; fi
+    for f in $VKU; do [ -e "$f" ] && vku=$f; done
+fi
+if [ -n "$vku" ] && [ "$TITANIA_VKD3D_PATH" != 0 ]; then
+    run "d3dcompiler (HLSL on vkd3d-shader: compile SM4/5, ImGui's shaders, preprocess, includes, reflection, blobs, files)" "D3DCOMPILER OK" env TITANIA_STRICT=1 ../titania d3dcompiler.exe
+else skip "d3dcompiler" "no libvkd3d-utils.so.1 for this architecture: install vkd3d (32-bit: lib32-vkd3d) or set TITANIA_VKD3D_PATH"; fi
+run "d3dcompiler without vkd3d (TITANIA_VKD3D_PATH=0: ERROR_MOD_NOT_FOUND, cleared outputs, blobs still work)" "D3DCOMPILER NOLIB OK" env TITANIA_STRICT=1 TITANIA_VKD3D_PATH=0 ../titania d3dcompiler.exe nolib
+run "d3dcompiler with TITANIA_VKD3D_PATH not absolute (ignored like a missing library)" "D3DCOMPILER NOLIB OK" env TITANIA_STRICT=1 TITANIA_VKD3D_PATH=lib32 ../titania d3dcompiler.exe nolib
+run "d3dcompiler with TITANIA_VKD3D_PATH without vkd3d in it" "D3DCOMPILER NOLIB OK" env TITANIA_STRICT=1 "TITANIA_VKD3D_PATH=/no such dir/" ../titania d3dcompiler.exe nolib
 run "d3dcompiler DXBC (blobs, private data, container checksum; no compiler needed)" "D3DCOMPILER DXBC OK" env TITANIA_STRICT=1 ../titania d3dcompiler_dxbc.exe
 # (TITANIA_WINE_DLLS: proton.exe stands for one of Proton's modules, which alone resolve the wine_* names, DECISIONS 46)
 run "proton (Proton-only ntdll/kernel32/opengl32 exports: unix env, paths, ftrace, UTF-8, tokens, dmabuf)" "PROTON OK" env TITANIA_STRICT=1 TITANIA_WINE_DLLS="$PWD/$T" ../titania proton.exe

@@ -103,6 +103,10 @@ At runtime: a Vulkan loader and driver; OpenGL needs `libEGL.so.1`, `libOpenGL.s
 at run time; without a server programs get a silent null endpoint). The 32-bit runtime (`make all32`) needs the same libraries for i386 (Arch multilib:
 `lib32-wayland lib32-libxkbcommon lib32-libpipewire lib32-pixman lib32-freetype2 lib32-fontconfig
 lib32-libxml2 lib32-libpng lib32-openssl lib32-icu lib32-zlib`, see `packaging/arch/PKGBUILD`).
+HLSL compilation (the builtin `d3dcompiler_46`/`_47`: `D3DCompile`, `D3DReflect`, ...) loads vkd3d's
+`libvkd3d-utils.so.1` for each runtime: `vkd3d` and, for 32-bit programs, `lib32-vkd3d` (Debian:
+`libvkd3d-utils1`, `libvkd3d-utils1:i386`); without it those functions fail with `ERROR_MOD_NOT_FOUND`.
+`TITANIA_VKD3D_PATH=<directory>` loads vkd3d from elsewhere, `TITANIA_VKD3D_PATH=0` turns it off.
 
 `make` uses every CPU core by default (`-j$(nproc)`); an explicit `-jN` or `JOBS=N` overrides it.
 
