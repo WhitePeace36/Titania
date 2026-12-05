@@ -346,6 +346,7 @@ bool pace_commit(struct tt_wl_window *ww);
 void pace_detach(struct tt_wl_window *ww);
 extern const struct wl_pointer_listener pointer_listener;
 void flush_pointer_rel(void);
+void reset_pointer_frame(void);
 void pres_request(struct tt_wl_window *ww, bool content);
 void ptr_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t button, uint32_t state);
 extern const struct zwp_relative_pointer_v1_listener relptr_listener;

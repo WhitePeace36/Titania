@@ -35,8 +35,8 @@ struct cursor_buf {
     uint64_t gen;      /* monotonic cursoricon gen (0 = uncached) */
     int w, h;
     uint64_t lru;      /* monotonic access counter for LRU eviction */
-    bool busy;         /* committed to compositor, release not yet received */
-    bool retire;       /* evicted/invalidated/replaced; destroy once !busy */
+    uint32_t busy;     /* in-flight wl_surface_attach commits awaiting wl_buffer.release */
+    bool retire;       /* evicted/invalidated/replaced; destroy once busy == 0 */
     bool cached;       /* owned by ccur.cache[] */
 };
 static struct {
@@ -57,8 +57,8 @@ static void cursor_buf_release(void *d, struct wl_buffer *b)
     (void)b;
     tt_wl_lock();
     cursor_buf *cb = (cursor_buf *)d;
-    cb->busy = false;
-    if (cb->retire) {
+    if (cb->busy) cb->busy--;
+    if (cb->retire && cb->busy == 0) {
         wl_buffer_destroy(cb->buf);
         delete cb;
     }
@@ -71,7 +71,7 @@ static bool retire_cursor_buf(cursor_buf *cb)
 {
     if (!cb) return false;
     cb->retire = true;
-    if (!cb->busy) {
+    if (cb->busy == 0) {
         wl_buffer_destroy(cb->buf);
         delete cb;
         return true;
@@ -103,7 +103,9 @@ void tt_wl::clear_cursor_cache(void)
     if (ccur.viewport) { wp_viewport_destroy(ccur.viewport); ccur.viewport = NULL; }
     if (ccur.surface) { wl_surface_destroy(ccur.surface); ccur.surface = NULL; }
     ccur.attached_buf = NULL;
+    ccur.on = false;
     ccur.dirty = false;
+    if (wl.cursor_idc < 0) wl.cursor_idc = 32512;
     cursor_buf *active = ccur.buf;
     ccur.buf = NULL;
     for (size_t i = 0; i < ccur.cache_n; i++) {
@@ -158,7 +160,7 @@ static void apply_cursor(void)
             wl_surface_attach(ccur.surface, ccur.buf->buf, 0, 0);
             if (sver >= 4) wl_surface_damage_buffer(ccur.surface, 0, 0, ccur.w, ccur.h);
             else wl_surface_damage(ccur.surface, 0, 0, dw, dh);
-            ccur.buf->busy = true;
+            ccur.buf->busy++;
             ccur.attached_buf = ccur.buf;
             ccur.dirty = false;
         }
@@ -281,18 +283,18 @@ void tt_wl_set_cursor_image_keyed(uintptr_t handle, uint64_t gen, const uint32_t
             struct wl_buffer *b = pool ? wl_shm_pool_create_buffer(pool, 0, w, h, (int32_t)stride, WL_SHM_FORMAT_ARGB8888) : NULL;
             if (pool) wl_shm_pool_destroy(pool);
             if (b) {
-                cb = new cursor_buf{ b, handle, gen, w, h, ++ccur.lru_seq, false, false, false };
+                cb = new cursor_buf{ b, handle, gen, w, h, ++ccur.lru_seq, 0, false, false };
                 wl_buffer_add_listener(b, &cursor_buf_listener, cb);
                 if (want_cache) {
                     if (ccur.cache_n >= CURSOR_CACHE_MAX) {
-                        /* Evict the least-recently-used non-active cached buffer, preferring !busy */
+                        /* Evict the least-recently-used non-active cached buffer, preferring busy == 0 */
                         size_t ev = CURSOR_CACHE_MAX;
                         for (size_t i = 0; i < ccur.cache_n; i++) {
                             cursor_buf *e = ccur.cache[i];
                             if (e == ccur.buf) continue;
                             if (ev == CURSOR_CACHE_MAX ||
-                                (!e->busy && ccur.cache[ev]->busy) ||
-                                (e->busy == ccur.cache[ev]->busy && e->lru < ccur.cache[ev]->lru))
+                                (e->busy == 0 && ccur.cache[ev]->busy != 0) ||
+                                ((e->busy == 0) == (ccur.cache[ev]->busy == 0) && e->lru < ccur.cache[ev]->lru))
                                 ev = i;
                         }
                         if (ev < ccur.cache_n) {
@@ -684,6 +686,12 @@ void tt_wl::flush_pointer_rel(void)
         pframe.rdx = pframe.rdy = pframe.rudx = pframe.rudy = 0.0;
         tt_user_on_pointer_relative(rdx, rdy, rudx, rudy, frame_abs_seen);
     }
+}
+
+void tt_wl::reset_pointer_frame(void)
+{
+    pframe = {};
+    frame_abs_seen = false;
 }
 
 static void ptr_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y)
