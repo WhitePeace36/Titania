@@ -427,12 +427,19 @@ struct SwapChain final : IDXGISwapChain4_ {
     {
         if (!out) return E_INVALIDARG;
         *out = NULL;
-        /* flip model on D3D11: buffer 0 is the one the program draws into */
-        if (i >= desc.buffers) return DXGI_ERROR_INVALID_CALL_;
-        if (d12) return qi(d12->bufs[i], iid, out);   /* D3D12: every buffer, the program draws into GetCurrentBackBufferIndex's */
-        if (i) return DXGI_ERROR_INVALID_CALL_;
-        Lock l;
-        return qi(back, iid, out);
+        void *buf = NULL;
+        {
+            Lock l;
+            if (i >= desc.buffers) return DXGI_ERROR_INVALID_CALL_;
+            if (d12) buf = d12->bufs[i];   /* D3D12: every buffer, the program draws into GetCurrentBackBufferIndex's */
+            else if (!i) buf = back;       /* flip model on D3D11: buffer 0 is the one the program draws into */
+            else return DXGI_ERROR_INVALID_CALL_;
+            if (!buf) return DXGI_ERROR_INVALID_CALL_;
+            ref(buf);
+        }
+        HRESULT hr = qi(buf, iid, out);
+        rel(buf);
+        return hr;
     }
     HRESULT WINAPI SetFullscreenState(BOOL fs, void *) override { return fs ? DXGI_ERROR_INVALID_CALL_ : S_OK; }
     HRESULT WINAPI GetFullscreenState(BOOL *fs, void **output_) override { if (fs) *fs = FALSE; if (output_) *output_ = NULL; return S_OK; }
@@ -508,7 +515,12 @@ struct SwapChain final : IDXGISwapChain4_ {
         Lock l; matrix = *m; return S_OK;
     }
     HRESULT WINAPI GetMatrixTransform(M3x2 *m) override { if (!m) return E_INVALIDARG; Lock l; *m = matrix; return S_OK; }
-    UINT WINAPI GetCurrentBackBufferIndex() override { return d12 ? d12->index : 0; }
+    UINT WINAPI GetCurrentBackBufferIndex() override
+    {
+        if (!d12) return 0;
+        Lock l;
+        return d12->index;
+    }
     HRESULT WINAPI CheckColorSpaceSupport(UINT cs, UINT *support) override
     {
         if (!support) return E_INVALIDARG;
@@ -593,7 +605,9 @@ void d12_free(D12 *d)
 HRESULT d12_resize(SwapChain *sc, UINT count, UINT w, UINT h, UINT fmt, UINT flags)
 {
     D12 *d = sc->d12;
-    d12_wait(d, d->fv);   /* (up to 5 s: not under the lock) */
+    uint64_t fv;
+    { Lock l; fv = d->fv; }
+    d12_wait(d, fv);   /* (up to 5 s: not under the lock) */
     Lock l;
     for (UINT i = 0; i < sc->desc.buffers; i++) if (d->bufs[i]) { ref(d->bufs[i]); if (rel(d->bufs[i]) > 1) return DXGI_ERROR_INVALID_CALL_; }   /* the program must have let go of them */
     for (void *&b : d->bufs) { rel(b); b = NULL; }
@@ -1404,44 +1418,86 @@ bool offset_of(Visual *v, void *sc, float x, float y, float *ox, float *oy, int 
 HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
 {
     D12 *d = sc->d12;
-    UINT slot = d->frame % 3;
-    if (!d->bufs[d->index]) return DXGI_ERROR_INVALID_CALL_;   /* a failed ResizeBuffers left none */
-    if ((flags & 8 /* DO_NOT_WAIT */) && d->fence && vf<uint64_t (WINAPI *)(void *)>(d->fence, FN_GetCompletedValue)(d->fence) < d->slot_fv[slot]) return DXGI_ERROR_WAS_STILL_DRAWING_;
-    HWND h = NULL; float fx = 0, fy = 0;
-    UINT cw = 0, ch = 0;
+    void *src = NULL, *win = NULL;
+    UINT slot = 0, cw = 0, ch = 0, src_w = 0, src_h = 0, ww = 0, wh = 0, wfmt = 0;
+    SwapDesc1 sd = {};
+    HWND h = NULL, cur_hwnd = NULL;
+    float fx = 0, fy = 0;
+    uint64_t slot_fv = 0, cur_fv = 0;
     {
         Lock l;
+        slot = d->frame % 3;
+        if (d->index >= sc->desc.buffers || !d->bufs[d->index]) return DXGI_ERROR_INVALID_CALL_;   /* a failed ResizeBuffers left none */
+        src = d->bufs[d->index];
+        ref(src);   /* hold ref across GPU submit/present so concurrent d12_resize cannot UAF src */
+        slot_fv = d->slot_fv[slot];
+        cur_fv = d->fv;
+        sd = sc->desc;
+        src_w = sc->src_w; src_h = sc->src_h;
         tt::IUnknown *me = static_cast<IDXGISwapChain4_ *>(sc);
         for (Target *t : targets) if (t->root && offset_of(t->root, me, 0, 0, &fx, &fy, 0)) { h = t->hwnd; break; }
         tt_window *w = h ? tt_window_get(h) : NULL;
         if (w && !w->destroyed) { cw = (UINT)std::max(0L, (long)(w->client.right - w->client.left)); ch = (UINT)std::max(0L, (long)(w->client.bottom - w->client.top)); }
         fx += sc->matrix.dx; fy += sc->matrix.dy;
+        win = d->win;
+        if (win) ref(win);
+        cur_hwnd = d->hwnd; ww = d->ww; wh = d->wh; wfmt = d->wfmt;
+    }
+    if ((flags & 8 /* DO_NOT_WAIT */) && d->fence && vf<uint64_t (WINAPI *)(void *)>(d->fence, FN_GetCompletedValue)(d->fence) < slot_fv) {
+        rel(win); rel(src);
+        return DXGI_ERROR_WAS_STILL_DRAWING_;
     }
     if (!cw || !ch) h = NULL;
-    if (d->win && (d->hwnd != h || d->wfmt != sc->desc.format)) { d12_wait(d, d->fv); rel(d->win); d->win = NULL; d->hwnd = NULL; }   /* (shown elsewhere, or nowhere, or the format changed: a copy needs the same format) */
-    if (h && !d->win) {
-        SwapDesc1 wd = { cw, ch, sc->desc.format, FALSE, 1, 0, 0x20 /* RENDER_TARGET_OUTPUT */, std::max(2u, std::min(sc->desc.buffers, 3u)), 0 /* STRETCH */, 4 /* FLIP_DISCARD */, 0, sc->desc.flags & 0x800 /* ALLOW_TEARING */ };
-        HRESULT hr = vf<HRESULT (WINAPI *)(void *, void *, HWND, const SwapDesc1 *, const void *, void *, void **)>(sc->factory, FAC_CreateSwapChainForHwnd)(sc->factory, d->queue, h, &wd, NULL, NULL, &d->win);
-        if (hr < 0 || !d->win) {
-            d->win = NULL;
+    if (win && (cur_hwnd != h || wfmt != sd.format)) {   /* (shown elsewhere, or nowhere, or the format changed: a copy needs the same format) */
+        d12_wait(d, cur_fv);
+        void *old_win = NULL;
+        {
+            Lock l;
+            if (d->win == win) { old_win = d->win; d->win = NULL; d->hwnd = NULL; }
+        }
+        rel(old_win);
+        rel(win);
+        win = NULL; cur_hwnd = NULL;
+    }
+    if (h && !win) {
+        SwapDesc1 wd = { cw, ch, sd.format, FALSE, 1, 0, 0x20 /* RENDER_TARGET_OUTPUT */, std::max(2u, std::min(sd.buffers, 3u)), 0 /* STRETCH */, 4 /* FLIP_DISCARD */, 0, sd.flags & 0x800 /* ALLOW_TEARING */ };
+        void *nw = NULL;
+        HRESULT hr = vf<HRESULT (WINAPI *)(void *, void *, HWND, const SwapDesc1 *, const void *, void *, void **)>(sc->factory, FAC_CreateSwapChainForHwnd)(sc->factory, d->queue, h, &wd, NULL, NULL, &nw);
+        if (hr < 0 || !nw) {
             if (!d->warned) { d->warned = true; TT_TRACE("dcomp: no D3D12 swapchain on window %p: %#x\n", h, (unsigned)hr); }
             h = NULL;
-        } else { d->hwnd = h; d->ww = cw; d->wh = ch; d->wfmt = sc->desc.format; __atomic_add_fetch(&d12_made, 1, __ATOMIC_RELAXED); TT_TRACE("dcomp: D3D12 composition swapchain %p shown in window %p (%ux%u)\n", (void *)sc, h, cw, ch); }
-    } else if (h && (cw != d->ww || ch != d->wh)) {
-        d12_wait(d, d->fv);
-        if (vf<HRESULT (WINAPI *)(void *, UINT, UINT, UINT, UINT, UINT)>(d->win, SC_ResizeBuffers)(d->win, 0, cw, ch, 0, sc->desc.flags & 0x800) >= 0) { d->ww = cw; d->wh = ch; }
+        } else {
+            void *old_win = NULL;
+            {
+                Lock l;
+                old_win = d->win;
+                d->win = nw; d->hwnd = h; d->ww = cw; d->wh = ch; d->wfmt = sd.format;
+                win = nw; ref(win);
+                ww = cw; wh = ch;
+            }
+            rel(old_win);
+            __atomic_add_fetch(&d12_made, 1, __ATOMIC_RELAXED);
+            TT_TRACE("dcomp: D3D12 composition swapchain %p shown in window %p (%ux%u)\n", (void *)sc, h, cw, ch);
+        }
+    } else if (h && win && (cw != ww || ch != wh)) {
+        d12_wait(d, cur_fv);
+        if (vf<HRESULT (WINAPI *)(void *, UINT, UINT, UINT, UINT, UINT)>(win, SC_ResizeBuffers)(win, 0, cw, ch, 0, sd.flags & 0x800) >= 0) {
+            Lock l;
+            if (d->win == win) { d->ww = cw; d->wh = ch; }
+            ww = cw; wh = ch;
+        }
     }
     HRESULT hr = S_OK;
     void *dst = NULL;
-    if (h && d->win) {
+    if (h && win) {
         void *sc3 = NULL;
         UINT bi = 0;
-        if (qi(d->win, IID_IDXGISwapChain3, &sc3) >= 0 && sc3) { bi = vf<UINT (WINAPI *)(void *)>(sc3, SC3_GetCurrentBackBufferIndex)(sc3); rel(sc3); }
-        vf<HRESULT (WINAPI *)(void *, UINT, const GUID *, void **)>(d->win, SC_GetBuffer)(d->win, bi, &IID_ID3D12Resource, &dst);
+        if (qi(win, IID_IDXGISwapChain3, &sc3) >= 0 && sc3) { bi = vf<UINT (WINAPI *)(void *)>(sc3, SC3_GetCurrentBackBufferIndex)(sc3); rel(sc3); }
+        vf<HRESULT (WINAPI *)(void *, UINT, const GUID *, void **)>(win, SC_GetBuffer)(win, bi, &IID_ID3D12Resource, &dst);
     }
     if (dst) {
-        d12_wait(d, d->slot_fv[slot]);
-        void *src = d->bufs[d->index], *list = d->list;
+        d12_wait(d, slot_fv);
+        void *list = d->list;
         vf<HRESULT (WINAPI *)(void *)>(d->alloc[slot], CA_Reset)(d->alloc[slot]);
         vf<HRESULT (WINAPI *)(void *, void *, void *)>(list, CL_Reset)(list, d->alloc[slot], NULL);
         Barrier b[2] = { { 0, 0, src, 0xFFFFFFFFu, RS_PRESENT, RS_COPY_SOURCE }, { 0, 0, dst, 0xFFFFFFFFu, RS_PRESENT, RS_COPY_DEST } };
@@ -1449,7 +1505,7 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
         /* the part of the buffer (its source size) that lands in the window */
         LONG ox = (LONG)floorf(fx), oy = (LONG)floorf(fy);
         LONG sx = std::max(0L, (long)-ox), sy = std::max(0L, (long)-oy), dx = std::max(0L, (long)ox), dy = std::max(0L, (long)oy);
-        LONG w = std::min((LONG)sc->src_w - sx, (LONG)d->ww - dx), hh = std::min((LONG)sc->src_h - sy, (LONG)d->wh - dy);
+        LONG w = std::min((LONG)src_w - sx, (LONG)ww - dx), hh = std::min((LONG)src_h - sy, (LONG)wh - dy);
         if (w > 0 && hh > 0) {
             CopyLoc dl = { dst, 0 /* SUBRESOURCE_INDEX */, 0, {} }, sl = { src, 0, 0, {} };
             Box box = { (UINT)sx, (UINT)sy, 0, (UINT)(sx + w), (UINT)(sy + hh), 1 };
@@ -1459,14 +1515,24 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
         vf<void (WINAPI *)(void *, UINT, const Barrier *)>(list, CL_ResourceBarrier)(list, 2, b);
         vf<HRESULT (WINAPI *)(void *)>(list, CL_Close)(list);
         vf<void (WINAPI *)(void *, UINT, void *const *)>(d->queue, Q_ExecuteCommandLists)(d->queue, 1, &list);
-        vf<HRESULT (WINAPI *)(void *, void *, uint64_t)>(d->queue, Q_Signal)(d->queue, d->fence, ++d->fv);
-        d->slot_fv[slot] = d->fv;
-        d->frame++;
+        uint64_t next_fv;
+        {
+            Lock l;
+            next_fv = ++d->fv;
+            d->slot_fv[slot] = next_fv;
+            d->frame++;
+        }
+        vf<HRESULT (WINAPI *)(void *, void *, uint64_t)>(d->queue, Q_Signal)(d->queue, d->fence, next_fv);
         rel(dst);
-        hr = vf<HRESULT (WINAPI *)(void *, UINT, UINT)>(d->win, SC_Present)(d->win, sync, flags & 0x200 /* ALLOW_TEARING */);
+        hr = vf<HRESULT (WINAPI *)(void *, UINT, UINT)>(win, SC_Present)(win, sync, flags & 0x200 /* ALLOW_TEARING */);
         __atomic_add_fetch(&composed, 1, __ATOMIC_RELAXED);
     }
-    d->index = (d->index + 1) % sc->desc.buffers;
+    rel(win);
+    rel(src);
+    {
+        Lock l;
+        if (sc->desc.buffers) d->index = (d->index + 1) % sc->desc.buffers;
+    }
     __atomic_add_fetch(&sc->presents, 1, __ATOMIC_RELAXED);
     if (sc->waitable) k32<BOOL (WINAPI *)(HANDLE, LONG, LONG *)>("ReleaseSemaphore")(sc->waitable, 1, NULL);
     return hr == (HRESULT)0x887A0005 /* DEVICE_REMOVED */ || hr == (HRESULT)0x887A0007 /* DEVICE_RESET */ ? hr : S_OK;

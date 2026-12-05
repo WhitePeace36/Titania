@@ -83,14 +83,144 @@ static void *vk32_chain_in(vk32_arena *a, const void *w)
     }
     return NULL;
 }
+/* Spec-ignored pointer guards for structs whose pointers are only valid under specific enum/stage/state discriminants
+ * (calling code is allowed by the Vulkan spec to leave inactive pointers uninitialized). */
+static bool vk32_write_desc_ptr_active(const char *w, int woff)
+{
+    static_assert(offsetof(VkWriteDescriptorSet, descriptorType) == 28, "VkWriteDescriptorSet.descriptorType offset");
+    static_assert(offsetof(VkWriteDescriptorSet, pImageInfo) == 32, "VkWriteDescriptorSet.pImageInfo offset");
+    static_assert(offsetof(VkWriteDescriptorSet, pBufferInfo) == 36, "VkWriteDescriptorSet.pBufferInfo offset");
+    static_assert(offsetof(VkWriteDescriptorSet, pTexelBufferView) == 40, "VkWriteDescriptorSet.pTexelBufferView offset");
+    VkDescriptorType dt;
+    memcpy(&dt, w + 28, sizeof dt);
+    if (woff == 32) {
+        switch (dt) {
+        case VK_DESCRIPTOR_TYPE_SAMPLER:
+        case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+        case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+        case VK_DESCRIPTOR_TYPE_SAMPLE_WEIGHT_IMAGE_QCOM:
+        case VK_DESCRIPTOR_TYPE_BLOCK_MATCH_IMAGE_QCOM:
+            return true;
+        default:
+            return false;
+        }
+    }
+    if (woff == 36) {
+        switch (dt) {
+        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+            return true;
+        default:
+            return false;
+        }
+    }
+    if (woff == 40)
+        return dt == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || dt == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+    return true;
+}
+
+static uint32_t vk32_gfx_pipe_active_mask(const char *w)
+{
+    static_assert(offsetof(VkGraphicsPipelineCreateInfo, flags) == 8, "VkGraphicsPipelineCreateInfo.flags");
+    static_assert(offsetof(VkGraphicsPipelineCreateInfo, stageCount) == 12, "VkGraphicsPipelineCreateInfo.stageCount");
+    static_assert(offsetof(VkGraphicsPipelineCreateInfo, pStages) == 16, "VkGraphicsPipelineCreateInfo.pStages");
+    static_assert(offsetof(VkGraphicsPipelineCreateInfo, pVertexInputState) == 20, "VkGraphicsPipelineCreateInfo.pVertexInputState");
+    static_assert(offsetof(VkGraphicsPipelineCreateInfo, pInputAssemblyState) == 24, "VkGraphicsPipelineCreateInfo.pInputAssemblyState");
+    static_assert(offsetof(VkGraphicsPipelineCreateInfo, pTessellationState) == 28, "VkGraphicsPipelineCreateInfo.pTessellationState");
+    static_assert(offsetof(VkGraphicsPipelineCreateInfo, pViewportState) == 32, "VkGraphicsPipelineCreateInfo.pViewportState");
+    static_assert(offsetof(VkGraphicsPipelineCreateInfo, pRasterizationState) == 36, "VkGraphicsPipelineCreateInfo.pRasterizationState");
+    static_assert(offsetof(VkGraphicsPipelineCreateInfo, pMultisampleState) == 40, "VkGraphicsPipelineCreateInfo.pMultisampleState");
+    static_assert(offsetof(VkGraphicsPipelineCreateInfo, pDepthStencilState) == 44, "VkGraphicsPipelineCreateInfo.pDepthStencilState");
+    static_assert(offsetof(VkGraphicsPipelineCreateInfo, pColorBlendState) == 48, "VkGraphicsPipelineCreateInfo.pColorBlendState");
+    static_assert(offsetof(VkGraphicsPipelineCreateInfo, pDynamicState) == 52, "VkGraphicsPipelineCreateInfo.pDynamicState");
+    static_assert(offsetof(VkGraphicsPipelineCreateInfo, renderPass) == 64, "VkGraphicsPipelineCreateInfo.renderPass");
+    static_assert(offsetof(VkPipelineShaderStageCreateInfo, stage) == 12, "VkPipelineShaderStageCreateInfo.stage");
+
+    VkPipelineCreateFlags flags = 0;
+    uint32_t stage_count = 0;
+    const char *stages_ptr = NULL;
+    const VkPipelineRasterizationStateCreateInfo *rast = NULL;
+    const VkPipelineDynamicStateCreateInfo *dyn = NULL;
+    VkRenderPass render_pass = VK_NULL_HANDLE;
+    const vk32_base *pnext = NULL;
+    memcpy(&pnext, w + 4, sizeof pnext);
+    memcpy(&flags, w + 8, sizeof flags);
+    memcpy(&stage_count, w + 12, sizeof stage_count);
+    memcpy(&stages_ptr, w + 16, sizeof stages_ptr);
+    memcpy(&rast, w + 36, sizeof rast);
+    memcpy(&dyn, w + 52, sizeof dyn);
+    memcpy(&render_pass, w + 64, sizeof render_pass);
+
+    bool has_vi = true, has_prerast = true, has_frag = true, has_fo = true;
+    bool dyn_rend_found = false, dyn_rend_has_ds = true, dyn_rend_has_color = true;
+    int lim = 0;
+    for (const vk32_base *p = pnext; p && lim < 256; p = (const vk32_base *)p->pNext, lim++) {
+        if (p->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT &&
+            (flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR)) {
+            const VkGraphicsPipelineLibraryCreateInfoEXT *lib = (const VkGraphicsPipelineLibraryCreateInfoEXT *)p;
+            has_vi = (lib->flags & VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT) != 0;
+            has_prerast = (lib->flags & VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT) != 0;
+            has_frag = (lib->flags & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) != 0;
+            has_fo = (lib->flags & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT) != 0;
+        } else if (p->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
+            const VkPipelineRenderingCreateInfo *rc = (const VkPipelineRenderingCreateInfo *)p;
+            dyn_rend_found = true;
+            dyn_rend_has_ds = rc->depthAttachmentFormat != VK_FORMAT_UNDEFINED || rc->stencilAttachmentFormat != VK_FORMAT_UNDEFINED;
+            dyn_rend_has_color = rc->colorAttachmentCount > 0;
+        }
+    }
+
+    VkShaderStageFlags stage_bits = 0;
+    if (stages_ptr && stage_count) {
+        unsigned stride = vk32_structs[VK32_S_VkPipelineShaderStageCreateInfo].wsize;
+        for (uint32_t k = 0; k < stage_count; k++) {
+            VkShaderStageFlagBits st_bit = (VkShaderStageFlagBits)0;
+            memcpy(&st_bit, stages_ptr + (size_t)k * stride + 12, sizeof st_bit);
+            stage_bits |= (VkShaderStageFlags)st_bit;
+        }
+    }
+    bool dyn_raster_discard = false, dyn_vertex_input = false;
+    if (dyn && dyn->dynamicStateCount && dyn->pDynamicStates) {
+        for (uint32_t k = 0; k < dyn->dynamicStateCount; k++) {
+            if (dyn->pDynamicStates[k] == VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE) dyn_raster_discard = true;
+            else if (dyn->pDynamicStates[k] == VK_DYNAMIC_STATE_VERTEX_INPUT_EXT) dyn_vertex_input = true;
+        }
+    }
+    bool has_mesh = (stage_bits & (VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_NV)) != 0;
+    bool has_tess = (stage_bits & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)) != 0;
+    bool rast_discard_static = has_prerast && rast && rast->rasterizerDiscardEnable && !dyn_raster_discard;
+
+    uint32_t mask = 0;
+    if (has_vi && !has_mesh && !dyn_vertex_input) mask |= 1u << 0;  /* pVertexInputState (20) */
+    if (has_vi && !has_mesh) mask |= 1u << 1;                       /* pInputAssemblyState (24) */
+    if (has_prerast && has_tess) mask |= 1u << 2;                   /* pTessellationState (28) */
+    if (has_prerast && !rast_discard_static) mask |= 1u << 3;       /* pViewportState (32) */
+    if (has_prerast) mask |= 1u << 4;                               /* pRasterizationState (36) */
+    if ((has_frag || has_fo) && !rast_discard_static) mask |= 1u << 5; /* pMultisampleState (40) */
+    if (has_frag && !rast_discard_static && (render_pass != VK_NULL_HANDLE || !dyn_rend_found || dyn_rend_has_ds))
+        mask |= 1u << 6;                                            /* pDepthStencilState (44) */
+    if (has_fo && !rast_discard_static && (render_pass != VK_NULL_HANDLE || !dyn_rend_found || dyn_rend_has_color))
+        mask |= 1u << 7;                                            /* pColorBlendState (48) */
+    mask |= 1u << 8;                                                /* pDynamicState (52) */
+    return mask;
+}
+
 static void vk32_conv_in(vk32_arena *a, int s, const char *w, char *h)
 {
     const vk32_struct *st = &vk32_structs[s];
     memset(h, 0, st->hsize);
+    uint32_t gfx_mask = s == VK32_S_VkGraphicsPipelineCreateInfo ? vk32_gfx_pipe_active_mask(w) : ~0u;
     for (int i = 0; i < st->nm; i++) {
         const vk32_member *m = &vk32_members[st->first + i];
         switch (m->kind) {
-        case VK32_COPY: memcpy(h + m->hoff, w + m->woff, (size_t)m->n); break;
+        case VK32_COPY:
+            if (s == VK32_S_VkWriteDescriptorSet && !vk32_write_desc_ptr_active(w, m->woff)) break;
+            memcpy(h + m->hoff, w + m->woff, (size_t)m->n);
+            break;
         case VK32_INLINE: {
             const vk32_struct *e = &vk32_structs[m->aux];
             for (int k = 0; k < m->n; k++) vk32_conv_in(a, m->aux, w + m->woff + k * e->wsize, h + m->hoff + k * e->hsize);
@@ -98,6 +228,11 @@ static void vk32_conv_in(vk32_arena *a, int s, const char *w, char *h)
         }
         case VK32_PTR:
         case VK32_OUTPTR: {
+            if (s == VK32_S_VkWriteDescriptorSet && !vk32_write_desc_ptr_active(w, m->woff)) break;
+            if (s == VK32_S_VkGraphicsPipelineCreateInfo && m->woff >= 20 && m->woff <= 52) {
+                unsigned bit = (unsigned)((m->woff - 20) / 4);
+                if (!(gfx_mask & (1u << bit))) break;
+            }
             uint32_t cnt = m->count_woff >= 0 ? *(const uint32_t *)(w + m->count_woff) : 1;
             *(void **)(h + m->hoff) = vk32_in(a, m->aux, *(void *const *)(w + m->woff), cnt);
             break;
