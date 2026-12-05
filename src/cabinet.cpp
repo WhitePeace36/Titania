@@ -138,11 +138,12 @@ static CDECL BOOL tt_FDICopy(void *h, char *cabinet, char *cabpath, int flags, n
             m.cb = 0; m.psz1 = (char *)cf.name.c_str(); m.pv = user; m.hf = fh;
             m.date = cf.date; m.time = cf.time; m.attribs = cf.attribs & ~0x80; m.iFolder = cf.folder; m.setID = c.set_id; m.iCabinet = c.index;
             if (cf.attribs & 0x80) m.cb = 1;   /* _A_NAME_IS_UTF: cb is TRUE when the name is UTF-8 */
+            handles[i] = 0;   /* callback owns closing m.hf */
             if (!notify(fdintCLOSE_FILE_INFO, &m)) { abort = true; return false; }
-            handles[i] = 0;
         }
         return true;
     });
+    for (INT_PTR fh : handles) if (fh && fh != -1) f->close(fh);
     f->close(hf);
     if (!ok) {
         set_erf(f, abort ? FDIERROR_USER_ABORT : target_error ? FDIERROR_TARGET_FILE : c.error.find("compress") != std::string::npos ? FDIERROR_BAD_COMPR_TYPE : FDIERROR_CORRUPT_CABINET);

@@ -187,10 +187,6 @@ bool tt_lzx::frame_impl(const uint8_t *in, size_t n, uint8_t *out, size_t ulen)
     if (st.pend_len && !copy(st.pend_off, st.pend_len)) return false;
     while (todo) {
         if (!st.block_left) {
-            if (st.block_type == 3) {
-                /* an uncompressed block of odd size is followed by a padding byte */
-                if (st.block_size & 1) { if (b.p >= b.end) return false; b.p++; }
-            }
             st.block_type = (int)b.get(3);
             uint32_t hi = b.get(16), lo = b.get(8);
             st.block_size = st.block_left = hi << 8 | lo;
@@ -222,6 +218,12 @@ bool tt_lzx::frame_impl(const uint8_t *in, size_t n, uint8_t *out, size_t ulen)
             if ((size_t)(b.end - b.p) < run) return false;
             for (uint32_t i = 0; i < run; i++) put(b.p[i]);
             b.p += run; todo -= run; st.block_left -= run;
+            if (!st.block_left && (st.block_size & 1)) {
+                /* an odd-length uncompressed block has a trailing alignment pad byte within its own frame;
+                 * if it ends exactly at the frame boundary, do not consume byte 0 of the next frame */
+                if (b.p < b.end) b.p++;
+                else if (todo) return false;
+            }
             continue;
         }
         while (todo && st.block_left) {

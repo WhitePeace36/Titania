@@ -571,7 +571,8 @@ bool Database::stream_reader(const ustr &name, std::function<bool(uint64_t, void
     if (n == new_streams.end()) {
         auto x = ext_streams.find(name);
         auto s = stored_streams.find(name);
-        if (x == ext_streams.end() && s == stored_streams.end()) return false;
+        bool stored_ok = s != stored_streams.end() && !std::count(deleted_streams.begin(), deleted_streams.end(), name);
+        if (x == ext_streams.end() && !stored_ok) return false;
         Database *owner = x != ext_streams.end() ? x->second.owner.get() : this;
         uint32_t idx = x != ext_streams.end() ? x->second.idx : s->second;
         std::vector<uint32_t> secs;
@@ -1097,7 +1098,7 @@ bool select_rows(Database *db, Query &q, const Record *params, std::vector<std::
         int ci = (idx_left[d] ? idx[d]->l : idx[d]->r)->col.ci;
         for (size_t r = 0; r < x.tabs[d]->rows.size(); r++) {
             const Field &f = x.tabs[d]->rows[r]->v[ci];
-            if (!f.null()) index[d][fkey(f)].push_back(r);
+            index[d][fkey(f)].push_back(r);
         }
     }
     x.cur.assign(nt, nullptr);
@@ -1117,12 +1118,13 @@ bool select_rows(Database *db, Query &q, const Record *params, std::vector<std::
         };
         if (idx[d]) {
             Field key = x.val((idx_left[d] ? idx[d]->r : idx[d]->l).get());
-            if (key.null()) return;
-            /* integer columns compare numerically with string keys too */
             Field k2 = key;
-            int ci = (idx_left[d] ? idx[d]->l : idx[d]->r)->col.ci;
-            if (!is_string(x.tabs[d]->cols[ci].type)) { int v = key.integer(); if (v == NULLINT) return; k2 = Field::of(v); }
-            else if (key.k == Field::INT) k2 = Field::of(key.str());
+            if (!key.null()) {
+                /* integer columns compare numerically with string keys too */
+                int ci = (idx_left[d] ? idx[d]->l : idx[d]->r)->col.ci;
+                if (!is_string(x.tabs[d]->cols[ci].type)) { int v = key.integer(); if (v == NULLINT) return; k2 = Field::of(v); }
+                else if (key.k == Field::INT) k2 = Field::of(key.str());
+            }
             auto it = index[d].find(fkey(k2));
             if (it == index[d].end()) return;
             std::vector<size_t> rows = it->second;
@@ -1403,10 +1405,20 @@ UINT Database::run(const ustr &sql, const Record *params, std::vector<Ptr<Record
 UINT view_modify(View *v, int mode, Record *rec)
 {
     Database *db = v->db.get();
+    tt::ScopedLock l(db->lock);
+    v->last_error = 0;
+    v->last_error_col = -1;
     Table *t;
     if (!sql_single_table(*v->q, &t, db)) return E_FUNCTION_FAILED;
-    tt::ScopedLock l(db->lock);
     Query &q = *v->q;
+    bool streams = t->name == u"_Streams";
+    auto to_rec_field = [&](int ci, const Field &f) -> Field {
+        if ((is_binary(t->cols[ci].type) || (streams && ci == 1)) && !f.null()) {
+            Field s; s.k = Field::STREAM; s.s = f.s; s.blob = db->stream(f.s);
+            return s;
+        }
+        return f;
+    };
     /* the record's fields map to the selected columns */
     auto to_row = [&](Row &r) -> UINT {
         for (size_t i = 0; i < q.sel.size() && i + 1 < rec->f.size(); i++) {
@@ -1418,16 +1430,20 @@ UINT view_modify(View *v, int mode, Record *rec)
                 if (!ff.blob) ff = Field();
             }
             UINT e = store_field(db, t, r, q.sel[i].ci, ff);
-            if (e) return e;
+            if (e) { v->last_error = 2 /* MSIDBERROR_REQUIRED */; v->last_error_col = q.sel[i].ci; return e; }
         }
         return ERROR_SUCCESS;
+    };
+    auto first_key_col = [&]() -> int {
+        for (size_t c = 0; c < t->cols.size(); c++) if (t->cols[c].type & T_KEY) return (int)c;
+        return -1;
     };
     auto keys_of = [&](Row &r) { std::vector<Field> k; for (size_t c = 0; c < t->cols.size(); c++) if (t->cols[c].type & T_KEY) k.push_back(r.v[c]); return k; };
     auto keys_selected = [&]() { for (size_t c = 0; c < t->cols.size(); c++) if (t->cols[c].type & T_KEY) { bool s = false; for (auto &x : q.sel) if (x.ci == (int)c) s = true; if (!s) return false; } return true; };
     switch (mode) {
     case 0: {   /* MSIMODIFY_REFRESH */
         if (!rec->row) return E_FUNCTION_FAILED;
-        for (size_t i = 0; i < q.sel.size() && i + 1 < rec->f.size(); i++) rec->f[i + 1] = rec->row->v[q.sel[i].ci];
+        for (size_t i = 0; i < q.sel.size() && i + 1 < rec->f.size(); i++) rec->f[i + 1] = to_rec_field(q.sel[i].ci, rec->row->v[q.sel[i].ci]);
         return ERROR_SUCCESS;
     }
     case 1: case 7: case 3: case 4: case 5: {   /* INSERT, INSERT_TEMPORARY, ASSIGN, REPLACE, MERGE */
@@ -1437,7 +1453,7 @@ UINT view_modify(View *v, int mode, Record *rec)
         if (to_row(*r)) return E_FUNCTION_FAILED;
         auto old = t->find(keys_of(*r));
         if (old) {
-            if (mode == 1 || mode == 7) return E_FUNCTION_FAILED;
+            if (mode == 1 || mode == 7) { v->last_error = 1 /* MSIDBERROR_DUPLICATEKEY */; v->last_error_col = first_key_col(); return E_FUNCTION_FAILED; }
             if (mode == 5) {   /* MERGE: fails when non-key data differ */
                 for (size_t c = 0; c < t->cols.size(); c++) if (!(t->cols[c].type & T_KEY) && old->v[c].str() != r->v[c].str() && !is_binary(t->cols[c].type)) return E_FUNCTION_FAILED;
                 return ERROR_SUCCESS;
@@ -1482,7 +1498,7 @@ UINT view_modify(View *v, int mode, Record *rec)
         if (!keys_selected() || to_row(probe)) return E_FUNCTION_FAILED;
         auto r = t->find(keys_of(probe));
         if (!r) return E_FUNCTION_FAILED;
-        for (size_t i = 0; i < q.sel.size() && i + 1 < rec->f.size(); i++) rec->f[i + 1] = r->v[q.sel[i].ci];
+        for (size_t i = 0; i < q.sel.size() && i + 1 < rec->f.size(); i++) rec->f[i + 1] = to_rec_field(q.sel[i].ci, r->v[q.sel[i].ci]);
         rec->row = r.get(); rec->row_keep = r; rec->table = t;
         return ERROR_SUCCESS;
     }

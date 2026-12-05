@@ -318,6 +318,7 @@ struct Journal {
     std::string dir;                         /* this journal's backup folder */
     std::vector<std::string> dirs;           /* backup folders handed over by nested installations */
     std::vector<int> locks;                  /* the folders' locks (flock): held while the installation runs */
+    std::vector<Ptr<Obj>> keep;              /* nested packages kept alive while outer journal owns their undo steps */
     Journal *parent = nullptr;               /* the installation this one runs in (RemoveExistingProducts) */
 };
 extern __thread Journal *journal;            /* the running action's; null: nothing is recorded */
@@ -339,7 +340,7 @@ void rb_dir_removed(const ustr &win);
 void rb_push(std::function<void()> undo);
 void rb_replay(Journal &j, Package *log = nullptr);   /* undo everything, newest first (failures go to log's log) */
 void rb_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));   /* from an undo step: the replaying package's log */
-void rb_commit(Journal &j);                  /* keep everything (or hand it to the parent installation) */
+void rb_commit(Journal &j, Package *owner = nullptr);  /* keep everything (or hand it to the parent installation) */
 void rb_sweep();                             /* at an installation's start: backup folders of runs that died go */
 
 struct Package : Obj {

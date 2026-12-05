@@ -34,6 +34,34 @@ static ustr S(const char *s) { return ustr(s, s + strlen(s)); }
 static bool ends_with_bs(const ustr &s) { return !s.empty() && s.back() == u'\\'; }
 static ustr with_bs(const ustr &s) { return s.empty() || ends_with_bs(s) ? s : s + u"\\"; }
 static ustr long_name(const ustr &n) { size_t b = n.find(u'|'); return b == ustr::npos ? n : n.substr(b + 1); }
+/* single path component from an MSI table: no separators, drive colons, NULs, "." or ".." */
+static bool safe_component(const ustr &s)
+{
+    if (s.empty() || s == u"." || s == u"..") return false;
+    for (char16_t c : s) if (c == u'\\' || c == u'/' || c == u':' || c == u'\0') return false;
+    return true;
+}
+static std::string norm_unix(const std::string &p)
+{
+    if (p.empty() || p[0] != '/') return {};
+    std::vector<std::string> parts;
+    size_t i = 0;
+    while (i < p.size()) {
+        while (i < p.size() && p[i] == '/') i++;
+        size_t j = i;
+        while (j < p.size() && p[j] != '/') j++;
+        if (j > i) {
+            std::string seg = p.substr(i, j - i);
+            if (seg == "..") { if (!parts.empty()) parts.pop_back(); }
+            else if (seg != ".") parts.push_back(std::move(seg));
+        }
+        i = j;
+    }
+    std::string out;
+    for (auto &seg : parts) { out += '/'; out += seg; }
+    return out.empty() ? std::string("/") : out;
+}
+static bool under_drive_c(const ustr &win);
 template <class F> static F k32(const char *n) { return api<F>("kernel32", n); }
 
 std::string unix_path(const ustr &win)
@@ -42,6 +70,38 @@ std::string unix_path(const ustr &win)
     std::string r = u ? u : "";
     free(u);
     return r;
+}
+static bool under_drive_c(const ustr &win)
+{
+    if (win.empty() || !tt_prefix || !tt_prefix[0]) return false;
+    if (win.size() >= 2 && (win[0] == u'\\' || win[0] == u'/') && (win[1] == u'\\' || win[1] == u'/')) return false;
+    for (size_t i = 0; i < win.size(); ) {
+        while (i < win.size() && (win[i] == u'\\' || win[i] == u'/')) i++;
+        size_t j = i;
+        while (j < win.size() && win[j] != u'\\' && win[j] != u'/') j++;
+        if (j - i == 2 && win[i] == u'.' && win[i + 1] == u'.') return false;
+        i = j;
+    }
+    std::string u = unix_path(win);
+    if (u.empty()) return false;
+    std::string nu = norm_unix(u);
+    std::string root = norm_unix(std::string(tt_prefix) + "/drive_c");
+    if (root.empty()) return false;
+    if (nu != root && !(nu.size() > root.size() && nu.compare(0, root.size(), root) == 0 && nu[root.size()] == '/'))
+        return false;
+    char rroot[4096];
+    std::string croot = realpath(root.c_str(), rroot) ? std::string(rroot) : root;
+    std::string probe = nu;
+    for (;;) {
+        char rp[4096];
+        if (realpath(probe.c_str(), rp)) {
+            std::string cr(rp);
+            return cr == croot || (cr.size() > croot.size() && cr.compare(0, croot.size(), croot) == 0 && cr[croot.size()] == '/');
+        }
+        size_t sl = probe.rfind('/');
+        if (sl == std::string::npos || sl == 0) return false;
+        probe.resize(sl);
+    }
 }
 static bool file_exists(const ustr &win) { struct stat st; std::string u = unix_path(win); return !u.empty() && !stat(u.c_str(), &st) && S_ISREG(st.st_mode); }
 static bool dir_exists(const ustr &win) { struct stat st; std::string u = unix_path(win); return !u.empty() && !stat(u.c_str(), &st) && S_ISDIR(st.st_mode); }
@@ -520,8 +580,14 @@ void Package::resolve_dirs()
         else { src_parent = with_bs(prop(u"SourceDir")); if (src_parent.empty()) src_parent = with_bs(prop(u"SOURCEDIR")); }
         if (pv != props.end() && !pv->second.empty() && dir_set[id]) d.target = with_bs(pv->second);
         else if (root) d.target = with_bs(id == u"TARGETDIR" ? (prop(u"ROOTDRIVE").empty() ? ustr(u"C:\\") : prop(u"ROOTDRIVE")) : prop(id));
-        else d.target = d.target_name == u"." || d.target_name.empty() ? tgt_parent : tgt_parent + d.target_name + u"\\";
-        d.source = root ? src_parent : (d.source_name == u"." || d.source_name.empty() ? src_parent : src_parent + d.source_name + u"\\");
+        else if (d.target_name == u"." || d.target_name.empty()) d.target = tgt_parent;
+        else if (!tgt_parent.empty() && safe_component(d.target_name)) d.target = tgt_parent + d.target_name + u"\\";
+        else d.target.clear();
+        if (!d.target.empty() && !under_drive_c(d.target)) d.target.clear();
+        if (root) d.source = src_parent;
+        else if (d.source_name == u"." || d.source_name.empty()) d.source = src_parent;
+        else if (!src_parent.empty() && safe_component(d.source_name)) d.source = src_parent + d.source_name + u"\\";
+        else d.source.clear();
         d.resolved = true;
         d.busy = false;
         props[id] = d.target;
@@ -709,7 +775,11 @@ UINT Package::costing()
     /* file targets */
     for (auto &f : files) {
         auto it = comps.find(f.comp);
-        if (it != comps.end()) f.target = target_path(it->second.dir) + f.name;
+        if (it != comps.end() && safe_component(f.name)) {
+            ustr dir = target_path(it->second.dir);
+            ustr t = dir.empty() ? ustr() : dir + f.name;
+            f.target = under_drive_c(t) ? t : ustr();
+        } else f.target.clear();
     }
     costed = true;
     return ERROR_SUCCESS;
@@ -840,8 +910,12 @@ static UINT install_medium(Package *p, const InstallJob &job)
     }
     for (size_t fi : from_tree) {
         const File &f = p->files[fi];
+        if (!safe_component(f.name) || f.target.empty() || !under_drive_c(f.target))
+            return fail(p, u"Invalid installation path for file " + f.key);
         auto it = p->comps.find(f.comp);
-        ustr src = (it != p->comps.end() ? p->source_path(it->second.dir) : srcdir) + f.name;
+        ustr sdir = it != p->comps.end() ? p->source_path(it->second.dir) : srcdir;
+        if (sdir.empty()) return fail(p, u"Invalid source path for file " + f.key);
+        ustr src = sdir + f.name;
         if (!file_exists(src)) return fail(p, u"The installation source for this product is not available: " + src);
         make_dirs(f.target.substr(0, f.target.find_last_of(u'\\')));
         rb_file(f.target);
@@ -907,6 +981,7 @@ static UINT install_medium(Package *p, const InstallJob &job)
         if (!last) return true;
         for (size_t fi : targets[idx]) {
             const File &f = p->files[fi];
+            if (!safe_component(f.name) || f.target.empty() || !under_drive_c(f.target)) { p->log("invalid target path for %s", u8(f.key).c_str()); return false; }
             make_dirs(f.target.substr(0, f.target.find_last_of(u'\\')));
             std::string u = unix_path(f.target);
             rb_file(f.target);
@@ -928,6 +1003,8 @@ static UINT act_install_files(Package *p)
         File &f = p->files[i];
         auto it = p->comps.find(f.comp);
         if (it == p->comps.end() || it->second.action != IS_LOCAL || p->patch_gone_files.count(f.key)) continue;
+        if (!safe_component(f.name) || f.target.empty() || !under_drive_c(f.target))
+            return fail(p, u"Invalid installation path for file " + f.key);
         if (!should_write(p, f)) { p->log("File: %s not overwritten (newer or same version present)", u8(f.target).c_str()); continue; }
         int m = -1;
         for (size_t k = 0; k < media.size(); k++) if (f.seq <= media[k].last) { m = (int)k; break; }
@@ -1008,9 +1085,10 @@ static UINT act_remove_files(Package *p)
             bool on = (it->second.action == IS_LOCAL && (mode & 1)) || (it->second.action == IS_ABSENT && (mode & 2));
             if (!on) continue;
             ustr dir = with_bs(p->prop(r->str(3)));
-            if (dir.empty()) continue;
+            if (dir.empty() || !under_drive_c(dir)) continue;
             ustr pat = long_name(r->str(2));
             if (pat.empty()) { dirs.push_back(dir); continue; }
+            if (!safe_component(pat)) continue;
             /* expand wildcards */
             std::string ud = unix_path(dir);
             ustr upat = upper(pat);
@@ -1057,6 +1135,10 @@ static UINT act_duplicate_files(Package *p, bool remove)
         ustr dest = r->null(4) ? p->target_path(c->second.dir) : with_bs(p->prop(r->str(4)));
         ustr name = r->null(3) ? f.name : long_name(r->str(3));
         ustr src = f.target, to = dest + name;
+        if (!safe_component(name) || dest.empty() || !under_drive_c(to)) {
+            if (!remove) return fail(p, u"Invalid duplicate file path: " + name);
+            continue;
+        }
         if (remove) schedule(p, [p, to]() { delete_file(p, to); return (UINT)ERROR_SUCCESS; });
         else schedule(p, [p, src, to, dest]() {
             make_dirs(dest);
@@ -1127,12 +1209,12 @@ static NetAsmInfo net_asm_info(const ustr &file)
         return (size_t)-1;
     };
     size_t cor = cor_rva ? off(cor_rva) : (size_t)-1;
-    if (cor == (size_t)-1 || cor + 24 > d.size()) return r;
+    if (cor == (size_t)-1 || cor > d.size() || d.size() - cor < 24) return r;
     uint32_t flags = rd32(cor + 16);
     size_t md = off(rd32(cor + 8));
-    if (md == (size_t)-1 || rd32(md) != 0x424A5342 /* BSJB */) return r;
+    if (md == (size_t)-1 || md > d.size() || d.size() - md < 16 || rd32(md) != 0x424A5342 /* BSJB */) return r;
     uint32_t len = rd32(md + 12);
-    if (len > 255 || md + 16 + len > d.size()) return r;
+    if (len < 2 || len > 255 || d.size() - md < 16 + (size_t)len) return r;
     r.v4 = d[md + 16] == 'v' && d[md + 17] >= '4' && d[md + 17] <= '9';
     if (pe64 || machine == 0x8664) r.arch = "64";
     else if ((flags & 0x2 /* 32BITREQUIRED */) || !(flags & 0x1 /* ILONLY */)) r.arch = "32";
@@ -1307,7 +1389,7 @@ static UINT act_create_folders(Package *p, bool remove)
         auto c = p->comps.find(r->str(2));
         if (c == p->comps.end()) continue;
         ustr d = p->target_path(r->str(1));
-        if (d.empty()) continue;
+        if (d.empty() || !under_drive_c(d)) continue;
         if (!remove && c->second.action == IS_LOCAL) schedule(p, [d]() { make_dirs(d); return (UINT)ERROR_SUCCESS; });
         if (remove && really_remove(p, c->second)) schedule(p, [p, d]() { remove_empty_dirs(p, d); return (UINT)ERROR_SUCCESS; });
     }
@@ -1484,8 +1566,7 @@ UINT install_service(Package *p, const ustr &name, const ustr &display, DWORD ty
     HANDLE svc = adv<create_t>("CreateServiceW")(scm, wc(name), dn, 0xF01FF /* SERVICE_ALL_ACCESS */, type, start, errctl, wc(cmd), g, nullptr, d, u, pw);
     DWORD err = svc ? 0 : last_error();
     if (svc) {   /* a failed install deletes it again */
-        Ptr<Package> pp = ref(p);
-        rb_push([pp, name]() { control_service(pp.get(), name, 2, ustr(), true); control_service(pp.get(), name, 8, ustr(), false); });
+        rb_push([name]() { control_service(nullptr, name, 2, ustr(), true); control_service(nullptr, name, 8, ustr(), false); });
     }
     if (!svc && err == ERROR_SERVICE_EXISTS_) {
         svc = svc_open(scm, name);
@@ -1509,7 +1590,7 @@ UINT control_service(Package *p, const ustr &name, int what, const ustr &args, b
     HANDLE svc = adv<HANDLE (WINAPI *)(HANDLE, const WCHAR *, DWORD)>("OpenServiceW")(scm, wc(name), 0xF01FF);
     UINT r = ERROR_SUCCESS;
     if (!svc) {
-        if (what == 1) r = fail(p, u"Service " + name + u" could not be started: it is not installed.");
+        if (what == 1 && p) r = fail(p, u"Service " + name + u" could not be started: it is not installed.");
         svc_close(scm);
         return r;
     }
@@ -1554,7 +1635,8 @@ UINT control_service(Package *p, const ustr &name, int what, const ustr &args, b
             if (was == 4 /* running */) rb_service_state(name, true);
             wait_for(1);
         }
-        p->log("StopServices: %s", u8(name).c_str());
+        if (p) p->log("StopServices: %s", u8(name).c_str());
+        else rb_log("StopServices: %s", u8(name).c_str());
     } else {
         /* the service's key goes with it (Parameters, Environment...: review 189 M1); the undo of this tree runs
          * after the service's, over the key the recreated service has */
@@ -1562,7 +1644,8 @@ UINT control_service(Package *p, const ustr &name, int what, const ustr &args, b
         SvcConfig old;
         if (svc_config(svc, old)) rb_service_config(name, old);
         adv<BOOL (WINAPI *)(HANDLE)>("DeleteService")(svc);
-        p->log("DeleteServices: %s", u8(name).c_str());
+        if (p) p->log("DeleteServices: %s", u8(name).c_str());
+        else rb_log("DeleteServices: %s", u8(name).c_str());
     }
     svc_close(svc);
     svc_close(scm);
@@ -1745,6 +1828,46 @@ static UINT act_remove_registry(Package *p)
 }
 
 /* Environment table: [=+-!*]NAME, values with [~] for append/prepend */
+static bool env_has_entry(const ustr &cur, const ustr &entry)
+{
+    for (size_t a = 0; a <= cur.size(); ) {
+        size_t b = cur.find(u';', a);
+        if (b == ustr::npos) b = cur.size();
+        if (b > a && ieq(cur.substr(a, b - a), entry)) return true;
+        a = b + 1;
+    }
+    return false;
+}
+static ustr env_strip_entries(const ustr &cur, const ustr &entries, bool &changed)
+{
+    changed = false;
+    std::vector<ustr> targets;
+    for (size_t a = 0; a <= entries.size(); ) {
+        size_t b = entries.find(u';', a);
+        if (b == ustr::npos) b = entries.size();
+        if (b > a) targets.push_back(entries.substr(a, b - a));
+        a = b + 1;
+    }
+    if (targets.empty()) return cur;
+    std::vector<ustr> kept;
+    for (size_t a = 0; a <= cur.size(); ) {
+        size_t b = cur.find(u';', a);
+        if (b == ustr::npos) b = cur.size();
+        ustr seg = cur.substr(a, b - a);
+        bool drop = false;
+        for (auto &t : targets) if (ieq(seg, t)) { drop = true; break; }
+        if (drop) changed = true;
+        else if (!seg.empty()) kept.push_back(seg);
+        a = b + 1;
+    }
+    if (!changed) return cur;
+    ustr out;
+    for (size_t i = 0; i < kept.size(); i++) {
+        if (i) out += u';';
+        out += kept[i];
+    }
+    return out;
+}
 static UINT act_environment(Package *p, bool remove)
 {
     if (!has_table(p, "Environment")) return ERROR_SUCCESS;
@@ -1754,31 +1877,74 @@ static UINT act_environment(Package *p, bool remove)
         auto c = p->comps.find(r->str(3));
         if (c == p->comps.end()) continue;
         ustr name = r->str(1);
-        bool sys = false, del_on_remove = false, set_install = true, create_only = false;
+        bool sys = false, del_on_remove = false, del_on_install = false, has_set = false, create_only = false;
         size_t k = 0;
         for (; k < name.size() && (name[k] == u'=' || name[k] == u'+' || name[k] == u'-' || name[k] == u'!' || name[k] == u'*'); k++) {
             if (name[k] == u'*') sys = true;
             if (name[k] == u'-') del_on_remove = true;
-            if (name[k] == u'!') set_install = false;
-            if (name[k] == u'+') create_only = true;
+            if (name[k] == u'!') del_on_install = true;
+            if (name[k] == u'=') has_set = true;
+            if (name[k] == u'+') { has_set = true; create_only = true; }
         }
         name = name.substr(k);
+        if (name.empty()) continue;
         HKEY_ root = reg_root(sys ? 2 : 1);
         ustr key = sys ? u"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment" : u"Environment";
         ustr value = p->format(r->str(2));
+        bool append = !value.empty() && value[0] == u'\0';
+        bool prepend = !append && !value.empty() && value.back() == u'\0';
+        bool is_part = append || prepend;
+        ustr part;
+        if (append) { part = value.substr(1); if (!part.empty() && part[0] == u';') part.erase(0, 1); }
+        else if (prepend) { part = value.substr(0, value.size() - 1); if (!part.empty() && part.back() == u';') part.pop_back(); }
         if (!remove && c->second.action == IS_LOCAL) {
-            if (!set_install) { schedule(p, [root, key, name]() { reg_delete_value(root, key, name); return (UINT)ERROR_SUCCESS; }); continue; }
-            schedule(p, [root, key, name, value, create_only]() {
+            if (del_on_install) {
+                if (is_part && !part.empty()) {
+                    schedule(p, [root, key, name, part]() {
+                        ustr old;
+                        if (!reg_get_str(root, key, name, old)) return (UINT)ERROR_SUCCESS;
+                        bool changed = false;
+                        ustr updated = env_strip_entries(old, part, changed);
+                        if (!changed) return (UINT)ERROR_SUCCESS;
+                        if (updated.empty()) reg_delete_value(root, key, name);
+                        else reg_set(root, key, name, updated.find(u'%') != ustr::npos ? 2 : 1, updated.c_str(), (DWORD)(updated.size() + 1) * 2);
+                        return (UINT)ERROR_SUCCESS;
+                    });
+                } else {
+                    schedule(p, [root, key, name]() { reg_delete_value(root, key, name); return (UINT)ERROR_SUCCESS; });
+                }
+                continue;
+            }
+            if (!has_set && del_on_remove) continue;   /* '-' alone: delete on uninstall only */
+            schedule(p, [root, key, name, value, part, append, prepend, is_part, create_only]() {
                 ustr old, v = value;
                 bool had = reg_get_str(root, key, name, old);
-                if (create_only && had) return (UINT)ERROR_SUCCESS;
-                if (!v.empty() && v[0] == u'\0') v = old.empty() ? v.substr(1) : old + u";" + v.substr(1);            /* [~];value: append */
-                else if (!v.empty() && v.back() == u'\0') { v.pop_back(); if (!old.empty()) v += u";" + old; }   /* value;[~]: prepend */
+                if (create_only && had && !is_part) return (UINT)ERROR_SUCCESS;
+                if (is_part) {
+                    if (part.empty()) return (UINT)ERROR_SUCCESS;
+                    if (had && env_has_entry(old, part)) return (UINT)ERROR_SUCCESS;
+                    if (old.empty()) v = part;
+                    else if (append) v = old.back() == u';' ? old + part : old + u";" + part;
+                    else v = old[0] == u';' ? part + old : part + u";" + old;
+                }
                 reg_set(root, key, name, v.find(u'%') != ustr::npos ? 2 : 1, v.c_str(), (DWORD)(v.size() + 1) * 2);
                 return (UINT)ERROR_SUCCESS;
             });
-        } else if (remove && really_remove(p, c->second) && (del_on_remove || true)) {
-            schedule(p, [root, key, name]() { reg_delete_value(root, key, name); return (UINT)ERROR_SUCCESS; });
+        } else if (remove && really_remove(p, c->second) && del_on_remove) {
+            if (is_part && !part.empty()) {
+                schedule(p, [root, key, name, part]() {
+                    ustr old;
+                    if (!reg_get_str(root, key, name, old)) return (UINT)ERROR_SUCCESS;
+                    bool changed = false;
+                    ustr updated = env_strip_entries(old, part, changed);
+                    if (!changed) return (UINT)ERROR_SUCCESS;
+                    if (updated.empty()) reg_delete_value(root, key, name);
+                    else reg_set(root, key, name, updated.find(u'%') != ustr::npos ? 2 : 1, updated.c_str(), (DWORD)(updated.size() + 1) * 2);
+                    return (UINT)ERROR_SUCCESS;
+                });
+            } else if (!is_part) {
+                schedule(p, [root, key, name]() { reg_delete_value(root, key, name); return (UINT)ERROR_SUCCESS; });
+            }
         }
     }
     return ERROR_SUCCESS;
@@ -1794,7 +1960,12 @@ static UINT act_ini(Package *p, bool remove)
         if (c == p->comps.end()) continue;
         if (remove ? !really_remove(p, c->second) : c->second.action != IS_LOCAL) continue;
         ustr dir = r->null(2) ? p->prop(u"WindowsFolder") : with_bs(p->prop(r->str(2)));
-        ustr file = dir + long_name(r->str(1)), sec = p->format(r->str(3)), key = p->format(r->str(4)), val = p->format(r->str(5));
+        ustr fname = long_name(r->str(1));
+        ustr file = dir + fname, sec = p->format(r->str(3)), key = p->format(r->str(4)), val = p->format(r->str(5));
+        if (!safe_component(fname) || dir.empty() || !under_drive_c(file)) {
+            if (!remove) return fail(p, u"Invalid INI file path: " + fname);
+            continue;
+        }
         bool del = remove;
         schedule(p, [file, sec, key, val, del]() {
             rb_file(file, true);
@@ -1841,7 +2012,11 @@ template <class F> F vfn(void *obj, int i) { return (F)((IUnknown_ *)obj)->vt[i]
 static bool save_shortcut(const ustr &lnk, const ustr &target, const ustr &args, const ustr &desc, const ustr &wkdir, const ustr &icon, int icon_index, int show, WORD hotkey)
 {
     typedef LONG (WINAPI *cci_t)(const GUID_ *, void *, DWORD, const GUID_ *, void **);
-    api<LONG (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 2);
+    LONG co_hr = api<LONG (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 2);
+    struct CoGuard {
+        bool init;
+        ~CoGuard() { if (init) api<void (WINAPI *)(void)>("ole32", "CoUninitialize")(); }
+    } co_guard{ co_hr >= 0 };
     void *sl = nullptr, *pf = nullptr;
     if (api<cci_t>("ole32", "CoCreateInstance")(&CLSID_ShellLink_, nullptr, 1, &IID_IShellLinkW_, &sl) || !sl) return false;
     /* IShellLinkW: 7 SetDescription 9 SetWorkingDirectory 11 SetArguments 13 SetHotkey 15 SetShowCmd 17 SetIconLocation 20 SetPath */
@@ -1865,8 +2040,10 @@ static bool save_shortcut(const ustr &lnk, const ustr &target, const ustr &args,
 /* the icon of a shortcut: Icon table streams go to %WINDIR%\Installer\{ProductCode}\ */
 static ustr extract_icon(Package *p, const ustr &icon)
 {
-    if (icon.empty()) return ustr();
-    ustr dir = u"C:\\windows\\Installer\\" + product_code(p) + u"\\", path = dir + icon;
+    ustr pc = product_code(p);
+    if (!safe_component(icon) || !safe_component(pc)) return ustr();
+    ustr dir = u"C:\\windows\\Installer\\" + pc + u"\\", path = dir + icon;
+    if (!under_drive_c(path)) return ustr();
     std::shared_ptr<Blob> b;
     {
         tt::ScopedLock l(p->db->lock);
@@ -1890,7 +2067,12 @@ static UINT act_shortcuts(Package *p, bool remove)
         if (c == p->comps.end()) continue;
         ustr dir = p->target_path(r->str(2));
         if (dir.empty()) dir = with_bs(p->prop(r->str(2)));
-        ustr lnk = dir + long_name(r->str(3)) + u".lnk";
+        ustr sname = long_name(r->str(3));
+        ustr lnk = dir + sname + u".lnk";
+        if (!safe_component(sname) || dir.empty() || !under_drive_c(dir) || !under_drive_c(lnk)) {
+            if (!remove && c->second.action == IS_LOCAL) return fail(p, u"Invalid shortcut path: " + sname);
+            continue;
+        }
         if (remove) {
             if (really_remove(p, c->second)) schedule(p, [p, lnk, dir]() {
                 if (!rb_file(lnk)) k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(wc(lnk));
@@ -2355,7 +2537,14 @@ static UINT run_custom(Package *p, const ustr &action, int type, const ustr &sou
         p->dir_set[source] = !v.empty();
         for (auto &d : p->dirs) d.second.resolved = false;
         p->resolve_dirs();
-        for (auto &f : p->files) { auto it = p->comps.find(f.comp); if (it != p->comps.end()) f.target = p->target_path(it->second.dir) + f.name; }
+        for (auto &f : p->files) {
+            auto it = p->comps.find(f.comp);
+            if (it != p->comps.end() && safe_component(f.name)) {
+                ustr dir = p->target_path(it->second.dir);
+                ustr t = dir.empty() ? ustr() : dir + f.name;
+                f.target = under_drive_c(t) ? t : ustr();
+            } else f.target.clear();
+        }
         return ERROR_SUCCESS;
     }
     case 51:     /* set a property */
@@ -2409,13 +2598,12 @@ static UINT custom_action(Package *p, const ustr &action, bool &handled)
         };
         if (type & 0x100) {
             /* rollback (msidbCustomActionTypeRollback): runs only when the installation is undone, and only when
-             * the script got this far; its result is ignored */
-            Ptr<Package> pp = ref(p);
-            auto rec = [pp, op]() {
-                Package *q = pp.get();
-                q->rollback_mode = true;
-                q->log("Rollback custom action: result %u", op());
-                q->rollback_mode = false;
+             * the script got this far; its result is ignored. Capture raw Package* to avoid a self-ref cycle;
+             * nested installations keep the package alive via outer->keep in rb_commit(). */
+            auto rec = [p, op]() {
+                p->rollback_mode = true;
+                p->log("Rollback custom action: result %u", op());
+                p->rollback_mode = false;
             };
             if (p->script_mode) p->script.push_back([p, rec]() { if (!p->rb_off) rb_push(rec); return (UINT)ERROR_SUCCESS; });
             else if (!p->rb_off) rb_push(rec);
@@ -2535,7 +2723,7 @@ UINT Package::do_action(const ustr &a)
         UINT r = run_script(this);
         script_mode = false;
         if (r) return r;
-        rb_commit(rb);   /* the installation stands: commit actions run, rollback is over */
+        rb_commit(rb, this);   /* the installation stands: commit actions run, rollback is over */
         std::vector<std::function<UINT()>> c;
         c.swap(commit_script);
         if (rb_off) c.clear();   /* as Windows: "rollback and commit custom actions do not run when rollback is disabled" */
@@ -2619,14 +2807,14 @@ UINT Package::sequence(const ustr &table)
          * its rollback script for a resume, Titania commits) (bug, review 182 F5: it was rolled back) */
         script.clear();
         commit_script.clear();
-        rb_commit(rb);
+        rb_commit(rb, this);
     } else if (result) {
         /* failed or cancelled: what ran is undone (also after an immediate action that failed after InstallExecute).
          * The run's result is 1602 for a cancel, else 1603 (bug: an action's own error, such as 1612 from
          * RemoveExistingProducts, was the result) */
         do_action(u"Rollback");
         if (result != E_INSTALL_USEREXIT) result = E_INSTALL_FAILURE;
-    } else rb_commit(rb);
+    } else rb_commit(rb, this);
     /* terminal actions: -1 success, -2 user exit, -3 failure, -4 suspend */
     int term = result == ERROR_SUCCESS ? -1 : result == E_INSTALL_USEREXIT ? -2 : result == E_INSTALL_SUSPEND ? -4 : -3;
     std::vector<Ptr<Record>> fin;
@@ -2801,16 +2989,39 @@ static WORD ca_machine(Package *p)
     }
     return m;
 }
-/* run a program and return its exit code */
-static UINT run_exe_code(Package *p, const ustr &cmdline)
+/* run a program and return its exit code; extra_env ("KEY=VAL") is passed only to the child */
+static UINT run_exe_code(Package *p, const ustr &cmdline, const ustr *extra_env = nullptr)
 {
     struct { DWORD cb; WCHAR *r, *desk, *title; DWORD x, y, w, h, cx, cy, fill, flags; WORD show, r2; void *r3; HANDLE in, out, err; } si = {};
     si.cb = sizeof si;
     struct { HANDLE p, t; DWORD pid, tid; } pi = {};
     std::vector<WCHAR> buf(cmdline.begin(), cmdline.end());
     buf.push_back(0);
+    std::vector<WCHAR> envblk;
+    DWORD flags = 0;
+    void *envp = nullptr;
+    if (extra_env && !extra_env->empty()) {
+        size_t eq = extra_env->find(u'=');
+        ustr kpre = eq == ustr::npos ? *extra_env : extra_env->substr(0, eq + 1);
+        WCHAR *cur = k32<WCHAR *(WINAPI *)(void)>("GetEnvironmentStringsW")();
+        if (cur) {
+            for (const WCHAR *s = cur; *s; ) {
+                size_t len = 0;
+                while (s[len]) len++;
+                bool dup = len >= kpre.size() && ieq(ustr((const char16_t *)s, kpre.size()), kpre);
+                if (!dup) envblk.insert(envblk.end(), s, s + len + 1);
+                s += len + 1;
+            }
+            k32<BOOL (WINAPI *)(WCHAR *)>("FreeEnvironmentStringsW")(cur);
+        }
+        envblk.insert(envblk.end(), extra_env->begin(), extra_env->end());
+        envblk.push_back(0);
+        envblk.push_back(0);
+        flags = 0x400 /* CREATE_UNICODE_ENVIRONMENT */;
+        envp = envblk.data();
+    }
     typedef BOOL (WINAPI *cp_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
-    if (!k32<cp_t>("CreateProcessW")(nullptr, buf.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) return E_INSTALL_FAILURE;
+    if (!k32<cp_t>("CreateProcessW")(nullptr, buf.data(), nullptr, nullptr, TRUE, flags, envp, nullptr, &si, &pi)) return E_INSTALL_FAILURE;
     k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(pi.t);
     DWORD code = E_INSTALL_FAILURE;
     k32<DWORD (WINAPI *)(HANDLE, DWORD)>("WaitForSingleObject")(pi.p, 0xFFFFFFFF);
@@ -2863,7 +3074,7 @@ static UINT install_package_run(const ustr &path, const ustr &cmdline)
      * other architecture (WiX's x86 custom actions in a 64-bit msiexec) is installed by the
      * other architecture's msiexec instead */
     WORD machine = ca_machine(p.get());
-    if (machine && machine != (TT_64 ? 0x8664 : 0x14C) && !getenv("TITANIA_MSI_DELEGATED")) {
+    if (machine && machine != (TT_64 ? 0x8664 : 0x14C) && env(u"TITANIA_MSI_DELEGATED").empty() && !getenv("TITANIA_MSI_DELEGATED")) {
         int lvl = p->ui_level & 0xF;
         ustr exe = machine == 0x14C ? u"C:\\windows\\SysWOW64\\msiexec.exe" : u"C:\\windows\\system32\\msiexec.exe";
         ustr cl = u"\"" + exe + u"\" /i \"" + full + u"\" " + (lvl == 2 ? u"/qn" : lvl == 0 || lvl == 1 || lvl == 5 ? u"" : u"/qb");
@@ -2873,18 +3084,16 @@ static UINT install_package_run(const ustr &path, const ustr &cmdline)
         }
         cl += u" " + cmdline;
         p->log("Custom action DLLs are %s: continuing in %s", machine == 0x14C ? "32-bit" : "64-bit", u8(exe).c_str());
-        setenv("TITANIA_MSI_DELEGATED", "1", 1);
-        k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *)>("SetEnvironmentVariableW")((const WCHAR *)u"TITANIA_MSI_DELEGATED", (const WCHAR *)u"1");
         /* the 64-bit msiexec from a 32-bit process: system32 must not become SysWOW64 for this spawn (the
-         * Windows Installer service is 64-bit; a 32-bit caller reaches it, never the 32-bit msiexec) */
+         * Windows Installer service is 64-bit; a 32-bit caller reaches it, never the 32-bit msiexec).
+         * Pass TITANIA_MSI_DELEGATED in the child environment instead of mutating process-global environ. */
+        ustr deleg = u"TITANIA_MSI_DELEGATED=1";
         UINT code;
         {
             Wow64Redir redir(machine == 0x8664 ? true : tt_wow64_fsredir_off);
-            code = run_exe_code(p.get(), cl);
+            code = run_exe_code(p.get(), cl, &deleg);
         }
         if (log_depth == 1) log_handed_over = true;   /* a nested run's frame is the outer one's (review 122 F5) */
-        k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *)>("SetEnvironmentVariableW")((const WCHAR *)u"TITANIA_MSI_DELEGATED", nullptr);
-        unsetenv("TITANIA_MSI_DELEGATED");
         return code;
     }
     r = p->sequence(u"InstallExecuteSequence");
@@ -3058,7 +3267,14 @@ static UINT set_target(DWORD h, const ustr &dir, const ustr &path)
     p->dir_set[dir] = true;
     for (auto &d : p->dirs) d.second.resolved = false;
     p->resolve_dirs();
-    for (auto &f : p->files) { auto it = p->comps.find(f.comp); if (it != p->comps.end()) f.target = p->target_path(it->second.dir) + f.name; }
+    for (auto &f : p->files) {
+        auto it = p->comps.find(f.comp);
+        if (it != p->comps.end() && safe_component(f.name)) {
+            ustr dir = p->target_path(it->second.dir);
+            ustr t = dir.empty() ? ustr() : dir + f.name;
+            f.target = under_drive_c(t) ? t : ustr();
+        } else f.target.clear();
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiSetTargetPathW(DWORD h, const WCHAR *d, const WCHAR *path) { if (!d || !path) return ERROR_INVALID_PARAMETER; return set_target(h, wz(d), wz(path)); }

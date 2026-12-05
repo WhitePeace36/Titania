@@ -257,12 +257,25 @@ static WINAPI int tt_MsiViewGetErrorW(DWORD hv, WCHAR *buf, DWORD *len)
         ustr col;
         int e = r_view_error(rh, col);
         if (e < 0) return e;
-        return copy_out_w(col, buf, len) == ERROR_MORE_DATA ? -1 : e;
+        return copy_out_w(col, buf, len) == ERROR_MORE_DATA ? -2 : e;
     }
     Ptr<View> v = get<View>(hv, O_VIEW);
-    if (!v) return -2;     /* MSIDBERROR_FUNCTIONERROR */
-    if (copy_out_w(ustr(), buf, len) == ERROR_MORE_DATA) return -1;   /* MSIDBERROR_MOREDATA */
-    return 0;              /* MSIDBERROR_NOERROR */
+    if (!v) return -1;     /* MSIDBERROR_FUNCTIONERROR */
+    int err = 0;
+    ustr col;
+    {
+        tt::ScopedLock l(v->db->lock);
+        err = (int)v->last_error;
+        if (v->last_error_col >= 0 && v->q) {
+            Table *t = nullptr;
+            if (sql_single_table(*v->q, &t, v->db.get()) && v->last_error_col < (int)t->cols.size())
+                col = t->cols[v->last_error_col].name;
+        }
+        if (copy_out_w(col, buf, len) == ERROR_MORE_DATA) return -2;   /* MSIDBERROR_MOREDATA */
+        v->last_error = 0;
+        v->last_error_col = -1;
+    }
+    return err;
 }
 static WINAPI int tt_MsiViewGetErrorA(DWORD hv, char *buf, DWORD *len)
 {
@@ -271,12 +284,25 @@ static WINAPI int tt_MsiViewGetErrorA(DWORD hv, char *buf, DWORD *len)
         ustr col;
         int e = r_view_error(rh, col);
         if (e < 0) return e;
-        return copy_out_a(col, buf, len) == ERROR_MORE_DATA ? -1 : e;
+        return copy_out_a(col, buf, len) == ERROR_MORE_DATA ? -2 : e;
     }
     Ptr<View> v = get<View>(hv, O_VIEW);
-    if (!v) return -2;
-    if (copy_out_a(ustr(), buf, len) == ERROR_MORE_DATA) return -1;
-    return 0;
+    if (!v) return -1;
+    int err = 0;
+    ustr col;
+    {
+        tt::ScopedLock l(v->db->lock);
+        err = (int)v->last_error;
+        if (v->last_error_col >= 0 && v->q) {
+            Table *t = nullptr;
+            if (sql_single_table(*v->q, &t, v->db.get()) && v->last_error_col < (int)t->cols.size())
+                col = t->cols[v->last_error_col].name;
+        }
+        if (copy_out_a(col, buf, len) == ERROR_MORE_DATA) return -2;
+        v->last_error = 0;
+        v->last_error_col = -1;
+    }
+    return err;
 }
 
 static UINT primary_keys(DWORD hdb, const ustr &table, DWORD *phrec)

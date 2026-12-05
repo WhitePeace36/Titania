@@ -61,9 +61,10 @@ struct Wire {
     ustr gs()
     {
         uint32_t n = gu();
+        if (bad || (size_t)n > (b.size() - pos) / 2) { bad = true; return ustr(); }
         if (!need((size_t)n * 2)) return ustr();
         ustr v(n, u'\0');
-        memcpy(&v[0], b.data() + pos, (size_t)n * 2);
+        if (n) memcpy(&v[0], b.data() + pos, (size_t)n * 2);
         pos += (size_t)n * 2;
         return v;
     }

@@ -294,7 +294,7 @@ static void clear(Journal &j)
     if (!j.dir.empty()) j.dirs.push_back(j.dir);
     for (auto &d : j.dirs) { rmdir(d.c_str()); rmdir(d.substr(0, d.rfind('/')).c_str()); }
     for (int fd : j.locks) close(fd);
-    j.undo.clear(); j.seen.clear(); j.backups.clear(); j.dirs.clear(); j.dir.clear(); j.locks.clear();
+    j.undo.clear(); j.seen.clear(); j.backups.clear(); j.dirs.clear(); j.dir.clear(); j.locks.clear(); j.keep.clear();
 }
 void rb_replay(Journal &j, Package *log)
 {
@@ -310,25 +310,27 @@ void rb_replay(Journal &j, Package *log)
     journal = prev;
     replaying = prev_log;
 }
-void rb_commit(Journal &j)
+void rb_commit(Journal &j, Package *owner)
 {
     if (Journal *outer = j.parent) {
         /* a nested installation's changes are the outer one's to undo; its backups stay where they are until then */
+        bool had_undo = !j.undo.empty();
         for (auto &f : j.undo) outer->undo.push_back(std::move(f));
         for (auto &b : j.backups) outer->backups.push_back(b);
         for (auto &d : j.dirs) outer->dirs.push_back(d);
         if (!j.dir.empty()) outer->dirs.push_back(j.dir);
         for (int fd : j.locks) outer->locks.push_back(fd);
-        j.undo.clear(); j.seen.clear(); j.backups.clear(); j.dirs.clear(); j.dir.clear(); j.locks.clear();
+        for (auto &k : j.keep) outer->keep.push_back(std::move(k));
+        if (had_undo && owner) outer->keep.push_back(ref<Obj>(owner));
+        j.undo.clear(); j.seen.clear(); j.backups.clear(); j.dirs.clear(); j.dir.clear(); j.locks.clear(); j.keep.clear();
         return;
     }
     clear(j);
 }
 
-/* undo steps that hold the package keep it alive, so a package that dies has only plain ones left */
 Package::~Package()
 {
-    if (!rb.undo.empty() || !rb.backups.empty() || !rb.dir.empty() || !rb.locks.empty()) rb_commit(rb);
+    if (!rb.undo.empty() || !rb.backups.empty() || !rb.dir.empty() || !rb.locks.empty() || !rb.keep.empty()) rb_commit(rb);
 }
 
 }  // namespace msi
