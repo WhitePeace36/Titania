@@ -330,8 +330,60 @@ int SummaryInfo::integer(UINT pid, int def) const
 
 static const ustr SUMINFO_NAME = u"\005SummaryInformation";
 
+static void encode_key_field(ustr &out, const Field &f)
+{
+    if (f.null()) { out.push_back(u'N'); return; }
+    out.push_back(u'V');
+    ustr s = f.str();
+    uint32_t len = (uint32_t)s.size();
+    out.push_back((char16_t)(len >> 16));
+    out.push_back((char16_t)(len & 0xFFFF));
+    out.append(s);
+}
+static ustr encode_row_key(const Row &r, const std::vector<size_t> &pk_cols)
+{
+    ustr k;
+    for (size_t c : pk_cols) encode_key_field(k, r.v[c]);
+    return k;
+}
+void Table::ensure_index() const
+{
+    if (pk_built) return;
+    pk_cols.clear();
+    for (size_t c = 0; c < cols.size(); c++) if (cols[c].type & T_KEY) pk_cols.push_back(c);
+    pk_index.clear();
+    if (!pk_cols.empty()) {
+        pk_index.reserve(rows.size() * 2 + 8);
+        for (auto &r : rows) pk_index.emplace(encode_row_key(*r, pk_cols), r);
+    }
+    pk_built = true;
+}
+void Table::add_row(const std::shared_ptr<Row> &r)
+{
+    rows.push_back(r);
+    if (pk_built && !pk_cols.empty()) pk_index.emplace(encode_row_key(*r, pk_cols), r);
+}
+void Table::unindex_row(const Row &r)
+{
+    if (pk_built && !pk_cols.empty()) {
+        auto it = pk_index.find(encode_row_key(r, pk_cols));
+        if (it != pk_index.end() && it->second.get() == &r) pk_index.erase(it);
+    }
+}
+void Table::remove_row(const std::shared_ptr<Row> &r)
+{
+    unindex_row(*r);
+    rows.erase(std::remove(rows.begin(), rows.end(), r), rows.end());
+}
 std::shared_ptr<Row> Table::find(const std::vector<Field> &keys) const
 {
+    ensure_index();
+    if (!pk_cols.empty() && keys.size() == pk_cols.size()) {
+        ustr k;
+        for (const Field &f : keys) encode_key_field(k, f);
+        auto it = pk_index.find(k);
+        return it == pk_index.end() ? nullptr : it->second;
+    }
     for (auto &r : rows) {
         bool m = true;
         for (size_t c = 0, k = 0; c < cols.size() && k < keys.size(); c++) {
@@ -1257,6 +1309,8 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
         }
         if (!out) return ERROR_SUCCESS;
         bool streams = q.from.size() == 1 && q.from[0] == u"_Streams";
+        std::unordered_set<ustr> seen;
+        if (q.distinct) seen.reserve(rows.size() * 2 + 8);
         for (auto &tu : rows) {
             Ptr<Record> rec(new Record(q.sel.size()));
             for (size_t i = 0; i < q.sel.size(); i++) {
@@ -1270,13 +1324,9 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
             }
             if (q.from.size() == 1) { rec->table = db->table(q.from[0]); rec->row_keep = tu[0]; rec->row = tu[0].get(); }
             if (q.distinct) {
-                bool dup = false;
-                for (auto &o : *out) {
-                    bool same = true;
-                    for (size_t i = 1; i < rec->f.size() && same; i++) same = o->f[i].null() == rec->f[i].null() && o->f[i].str() == rec->f[i].str();
-                    if (same) { dup = true; break; }
-                }
-                if (dup) continue;
+                ustr dk;
+                for (size_t i = 1; i < rec->f.size(); i++) encode_key_field(dk, rec->f[i]);
+                if (!seen.insert(std::move(dk)).second) continue;
             }
             out->push_back(rec);
         }
@@ -1309,7 +1359,7 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
         if (t->find(keys)) return E_FUNCTION_FAILED;
         r->temporary = q.temporary || t->temporary;
         commit_streams(db, t, *r);
-        t->rows.push_back(r);
+        t->add_row(r);
         db->dirty = true;
         return ERROR_SUCCESS;
     }
@@ -1320,12 +1370,19 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
         if (!select_rows(db, q, params, rows)) return E_BAD_QUERY_SYNTAX;
         Table *t = db->table(q.from[0]);
         if (!t) return E_BAD_QUERY_SYNTAX;
+        bool touches_key = false;
+        for (size_t i = 0; i < q.set_cols.size(); i++)
+            if (t->cols[q.set_cols[i].ci].type & T_KEY) touches_key = true;
         /* UPDATE parameters come first in the query, the WHERE parameters after them */
         for (auto &tu : rows) {
             for (size_t i = 0; i < q.set_cols.size(); i++)
-                if (store_field(db, t, *tu[0], q.set_cols[i].ci, param_or_const(q.values[i].get(), params))) return E_FUNCTION_FAILED;
+                if (store_field(db, t, *tu[0], q.set_cols[i].ci, param_or_const(q.values[i].get(), params))) {
+                    if (touches_key) t->invalidate_index();
+                    return E_FUNCTION_FAILED;
+                }
             commit_streams(db, t, *tu[0]);
         }
+        if (touches_key) t->invalidate_index();
         db->dirty = true;
         return ERROR_SUCCESS;
     }
@@ -1337,9 +1394,17 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
         Table *t = db->table(q.from[0]);
         if (!t) return E_BAD_QUERY_SYNTAX;
         if (t->name == u"_Streams") { for (auto &tu : rows) db->delete_stream(tu[0]->v[0].str()); return ERROR_SUCCESS; }
+        std::unordered_set<const Row *> gone;
+        gone.reserve(rows.size() * 2 + 8);
         for (auto &tu : rows) {
             for (size_t c = 0; c < t->cols.size(); c++) if (is_binary(t->cols[c].type) && !tu[0]->v[c].null()) db->delete_stream(tu[0]->v[c].s);
-            t->rows.erase(std::remove(t->rows.begin(), t->rows.end(), tu[0]), t->rows.end());
+            t->unindex_row(*tu[0]);
+            gone.insert(tu[0].get());
+        }
+        if (!gone.empty()) {
+            t->rows.erase(std::remove_if(t->rows.begin(), t->rows.end(),
+                                         [&](const std::shared_ptr<Row> &r) { return gone.count(r.get()) != 0; }),
+                          t->rows.end());
         }
         db->dirty = true;
         return ERROR_SUCCESS;
@@ -1382,6 +1447,7 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
             if (t->col(q.create[0].name) >= 0) return E_BAD_QUERY_SYNTAX;
             t->cols.push_back(q.create[0]);
             for (auto &r : t->rows) r->v.emplace_back();
+            if (q.create[0].type & T_KEY) t->invalidate_index();
             if (db->columns.count(t->name) && !(q.create[0].type & T_TEMPORARY)) db->columns[t->name] = t->cols;
             db->dirty = true;
         }
@@ -1465,7 +1531,7 @@ UINT view_modify(View *v, int mode, Record *rec)
             if (mode == 4) return E_FUNCTION_FAILED;   /* REPLACE needs an existing row */
             r->temporary = mode == 7 || t->temporary;
             commit_streams(db, t, *r);
-            t->rows.push_back(r);
+            t->add_row(r);
             rec->row = r.get(); rec->row_keep = r; rec->table = t;
         }
         db->dirty = true;
@@ -1489,7 +1555,7 @@ UINT view_modify(View *v, int mode, Record *rec)
             r = t->find(keys_of(probe));
         }
         if (!r) return E_FUNCTION_FAILED;
-        t->rows.erase(std::remove(t->rows.begin(), t->rows.end(), r), t->rows.end());
+        t->remove_row(r);
         db->dirty = true;
         return ERROR_SUCCESS;
     }

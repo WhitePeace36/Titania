@@ -15,8 +15,10 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <stdio.h>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 typedef std::u16string ustr;
@@ -179,8 +181,16 @@ struct Table {
     std::vector<std::shared_ptr<Row>> rows;
     bool temporary = false;     /* CREATE TABLE ... HOLD with only temporary columns, or a table made at run time */
     int hold = 0;
+    mutable std::unordered_map<ustr, std::shared_ptr<Row>> pk_index;
+    mutable std::vector<size_t> pk_cols;
+    mutable bool pk_built = false;
     int col(const ustr &n) const { for (size_t i = 0; i < cols.size(); i++) if (cols[i].name == n) return (int)i; return -1; }
     int nkeys() const { int n = 0; for (auto &c : cols) if (c.type & T_KEY) n++; return n; }
+    void invalidate_index() { pk_index.clear(); pk_cols.clear(); pk_built = false; }
+    void ensure_index() const;
+    void add_row(const std::shared_ptr<Row> &r);
+    void unindex_row(const Row &r);
+    void remove_row(const std::shared_ptr<Row> &r);
     /* the row with these primary key values (as in r's key fields), or null */
     std::shared_ptr<Row> find(const std::vector<Field> &keys) const;
 };
@@ -373,6 +383,14 @@ struct Package : Obj {
     int reboot = 0;                          /* 1: at end, 2: now */
     int ui_level = 5;
     pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    struct LogFile {
+        FILE *fp = nullptr;
+        std::string path;
+        unsigned lines = 0;
+        pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+        void close() { tt::ScopedLock l(lock); if (fp) { fflush(fp); fclose(fp); fp = nullptr; path.clear(); lines = 0; } }
+        ~LogFile() { close(); }
+    } log_file;
     Package() : Obj(O_PACKAGE) {}
     ~Package() override;                     /* a journal no sequence ended is kept (its backups go) */
 

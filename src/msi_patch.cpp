@@ -180,6 +180,17 @@ static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int
         /* Bug: a broken record ended only its table, the rest of the transform was applied and it
          * reported success (and a Patch stream that did not parse slipped past the delta check). */
         size_t n = 0;
+        std::unordered_set<const Row *> deleted;
+        struct Compact {
+            Table *t; std::unordered_set<const Row *> &deleted;
+            ~Compact()
+            {
+                if (t && !deleted.empty())
+                    t->rows.erase(std::remove_if(t->rows.begin(), t->rows.end(),
+                                                 [&](const std::shared_ptr<Row> &r) { return deleted.count(r.get()) != 0; }),
+                                  t->rows.end());
+            }
+        } compact{ t, deleted };
         for (; n + 2 <= d.size();) {
             uint32_t mask = rd16(&d[n]);
             size_t ncols = (mask & 1) ? (mask >> 8) : cols.size();
@@ -267,6 +278,7 @@ static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int
                     size_t pos = pers.empty() ? 0 : pers.back() + 1;
                     x->cols.insert(x->cols.begin() + pos, Column{ rec[2].str(), rec[3].integer() });
                     for (auto &r : x->rows) r->v.insert(r->v.begin() + pos, Field());
+                    x->invalidate_index();
                 } else return malformed(why, "column " + u8(rec[2].str()) + " of " + u8(tn) + " out of order");
                 std::vector<Column> pc;
                 for (auto &c : x->cols) if (!(c.type & T_TEMPORARY)) pc.push_back(c);
@@ -291,7 +303,7 @@ static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int
                 std::vector<Field> k{ rec[disk_col] };
                 if (t->find(k)) {
                     int mx = 0;
-                    for (auto &r : t->rows) mx = std::max(mx, r->v[at[disk_col]].integer());
+                    for (auto &r : t->rows) if (!deleted.count(r.get())) mx = std::max(mx, r->v[at[disk_col]].integer());
                     tr->disk_map[rec[disk_col].integer()] = mx + 1;
                     rec[disk_col] = Field::of(mx + 1);
                 }
@@ -303,7 +315,8 @@ static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int
             std::shared_ptr<Row> row = t->find(keys);
             if (!mask) {
                 if (!row) { met |= XE_DELMISSINGROW; continue; }
-                t->rows.erase(std::remove(t->rows.begin(), t->rows.end(), row), t->rows.end());
+                t->unindex_row(*row);
+                deleted.insert(row.get());
                 continue;
             }
             for (auto &b : blobs) db->set_stream(b.first, b.second);
@@ -315,7 +328,7 @@ static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int
                 auto r = std::make_shared<Row>();
                 r->v.resize(t->cols.size());
                 for (size_t c = 0; c < cols.size(); c++) r->v[at[c]] = rec[c];
-                t->rows.push_back(r);
+                t->add_row(r);
             }
             if (tr && seq_col >= 0 && key_col >= 0 && present[seq_col] && !rec[seq_col].null()) tr->file_seq[rec[key_col].str()] = rec[seq_col].integer();
         }
@@ -754,7 +767,7 @@ UINT package_apply_customizations(Package *p, std::vector<std::pair<ustr, ustr>>
                 if (keys.empty() || t->find(keys)) continue;
                 auto row = std::make_shared<Row>();
                 row->v = a.second;
-                t->rows.push_back(row);
+                t->add_row(row);
                 if (pass == 0) p->patch_gone_comps.insert(keys[0].str());
                 else {
                     int cc = t->col(u"Component_");

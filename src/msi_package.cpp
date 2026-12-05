@@ -227,7 +227,28 @@ void Package::log(const char *fmt, ...)
     vsnprintf(b, sizeof b, fmt, a);
     va_end(a);
     TT_TRACE("msi: %s\n", b);
-    log_write(false, b);
+    std::string path;
+    {
+        tt::ScopedLock l(ui_lock);
+        path = ui.log_path;
+    }
+    tt::ScopedLock fl(log_file.lock);
+    if (path.empty()) {
+        if (log_file.fp) { fflush(log_file.fp); fclose(log_file.fp); log_file.fp = nullptr; log_file.path.clear(); log_file.lines = 0; }
+        return;
+    }
+    if (!log_file.fp || log_file.path != path) {
+        if (log_file.fp) { fflush(log_file.fp); fclose(log_file.fp); log_file.fp = nullptr; }
+        log_file.fp = fopen(path.c_str(), "ae");
+        if (!log_file.fp) { log_file.path.clear(); return; }
+        log_file.path = path;
+        log_file.lines = 0;
+    }
+    time_t t = time(nullptr);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    fprintf(log_file.fp, "MSI (s) [%02d:%02d:%02d]: %s\n", tm.tm_hour, tm.tm_min, tm.tm_sec, b);
+    if (++log_file.lines >= 32) { fflush(log_file.fp); log_file.lines = 0; }
 }
 
 /* Windows' verbose log frames every engine run, failed ones too: "=== Verbose logging started: ... Calling
@@ -956,23 +977,27 @@ static UINT install_medium(Package *p, const InstallJob &job)
     }
     struct Closer { int fd; ~Closer() { if (fd >= 0) close(fd); } } closer{ fd };
     if (!cab.open()) return fail(p, u"The cabinet " + job.cabinet + u" is corrupt: " + u16(cab.error.c_str()));
-    /* cabinet member names are File keys */
-    std::map<ustr, std::vector<size_t>> by_key;
-    for (size_t fi : from_cab) by_key[p->files[fi].key].push_back(fi);
+    /* cabinet member names are File keys (normalized to uppercase for O(1) case-insensitive lookup) */
+    std::unordered_map<ustr, std::vector<size_t>> by_key;
+    std::unordered_map<ustr, ustr> orig_key;
+    by_key.reserve(from_cab.size() * 2 + 8);
+    for (size_t fi : from_cab) {
+        ustr k = upper(p->files[fi].key);
+        by_key[k].push_back(fi);
+        orig_key.emplace(k, p->files[fi].key);
+    }
     std::vector<bool> want(cab.files.size());
     std::vector<std::vector<size_t>> targets(cab.files.size());
     for (size_t i = 0; i < cab.files.size(); i++) {
-        ustr n = u16(cab.files[i].name.c_str());
+        ustr n = upper(u16(cab.files[i].name.c_str()));
         auto it = by_key.find(n);
-        if (it == by_key.end()) {
-            for (auto &kv : by_key) if (ieq(kv.first, n)) { it = by_key.find(kv.first); break; }
-        }
         if (it == by_key.end()) continue;
         want[i] = true;
-        targets[i] = it->second;
+        targets[i] = std::move(it->second);
+        orig_key.erase(it->first);
         by_key.erase(it);
     }
-    if (!by_key.empty()) return fail(p, u"The file " + by_key.begin()->first + u" is missing from cabinet " + job.cabinet);
+    if (!by_key.empty()) return fail(p, u"The file " + orig_key[by_key.begin()->first] + u" is missing from cabinet " + job.cabinet);
     /* one buffer per member: members may share their data (the .NET Framework's cabinet has three entries at
      * one folder offset for one file installed in three places), and then their parts arrive interleaved.
      * Bug: one buffer, reset whenever the member changed: each such file got only its last block. */
@@ -1092,14 +1117,19 @@ static UINT act_remove_files(Package *p)
             ustr pat = long_name(r->str(2));
             if (pat.empty()) { dirs.push_back(dir); continue; }
             if (!safe_component(pat)) continue;
-            /* expand wildcards */
+            /* expand wildcards: iterative two-pointer O(|P|+|S|) matcher (avoids exponential backtracking) */
             std::string ud = unix_path(dir);
             ustr upat = upper(pat);
-            std::function<bool(const ustr &, size_t, const ustr &, size_t)> match = [&](const ustr &s, size_t i, const ustr &q, size_t j) -> bool {
-                if (j == q.size()) return i == s.size();
-                if (q[j] == u'*') { for (size_t k = i; k <= s.size(); k++) if (match(s, k, q, j + 1)) return true; return false; }
-                if (i < s.size() && (q[j] == u'?' || q[j] == s[i])) return match(s, i + 1, q, j + 1);
-                return false;
+            auto match_wild = [](const ustr &s, const ustr &q) -> bool {
+                size_t si = 0, qi = 0, star = ustr::npos, msi = 0;
+                while (si < s.size()) {
+                    if (qi < q.size() && (q[qi] == u'?' || q[qi] == s[si])) { si++; qi++; }
+                    else if (qi < q.size() && q[qi] == u'*') { star = qi++; msi = si; }
+                    else if (star != ustr::npos) { qi = star + 1; si = ++msi; }
+                    else return false;
+                }
+                while (qi < q.size() && q[qi] == u'*') qi++;
+                return qi == q.size();
             };
             if (DIR *dh = ud.empty() ? nullptr : opendir(ud.c_str())) {
                 while (struct dirent *e = readdir(dh)) {
@@ -1109,7 +1139,7 @@ static UINT act_remove_files(Package *p)
                     if (e->d_type != DT_REG && ((e->d_type != DT_UNKNOWN && e->d_type != DT_LNK) ||
                                                 fstatat(dirfd(dh), e->d_name, &st, 0) != 0 || !S_ISREG(st.st_mode))) continue;
                     ustr n = u16(e->d_name);
-                    if (match(upper(n), 0, upat, 0)) gone.push_back(dir + n);
+                    if (match_wild(upper(n), upat)) gone.push_back(dir + n);
                 }
                 closedir(dh);
             }
@@ -3101,6 +3131,7 @@ static UINT install_package_run(const ustr &path, const ustr &cmdline)
         }
         cl += u" " + cmdline;
         p->log("Custom action DLLs are %s: continuing in %s", machine == 0x14C ? "32-bit" : "64-bit", u8(exe).c_str());
+        p->log_file.close();   /* flush and close before child msiexec writes to the same log file */
         /* the 64-bit msiexec from a 32-bit process: system32 must not become SysWOW64 for this spawn (the
          * Windows Installer service is 64-bit; a 32-bit caller reaches it, never the 32-bit msiexec).
          * Pass TITANIA_MSI_DELEGATED in the child environment instead of mutating process-global environ. */

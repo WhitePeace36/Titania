@@ -12,6 +12,7 @@
  */
 #include "titania.h"
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include <wctype.h>
 
@@ -95,56 +96,86 @@ DWORD sfgao(const item &it)
     if (it.attrs & FILE_ATTRIBUTE_HIDDEN_) a |= 0x80000;
     return a;
 }
-/* icon groups of a module: their names, in resource order */
-std::vector<ustr> icon_group_names(const ustr &file)
+/* icon groups of an already-loaded module: their names, in resource order */
+std::vector<ustr> icon_group_names_mod(HMODULE h)
 {
     std::vector<ustr> names;
-    FN("kernel32", LoadLibraryExW, HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD));
-    FN("kernel32", FreeLibrary, BOOL (WINAPI *)(HMODULE));
-    FN("kernel32", EnumResourceNamesW, BOOL (WINAPI *)(HMODULE, const WCHAR *, BOOL (WINAPI *)(HMODULE, const WCHAR *, WCHAR *, LONG_PTR), LONG_PTR));
-    HMODULE h = LoadLibraryExW_(W(file), nullptr, 0x2 /* LOAD_LIBRARY_AS_DATAFILE */);
     if (!h) return names;
+    FN("kernel32", EnumResourceNamesW, BOOL (WINAPI *)(HMODULE, const WCHAR *, BOOL (WINAPI *)(HMODULE, const WCHAR *, WCHAR *, LONG_PTR), LONG_PTR));
     EnumResourceNamesW_(h, (const WCHAR *)(uintptr_t)14 /* RT_GROUP_ICON */, [](HMODULE, const WCHAR *, WCHAR *n, LONG_PTR p) WINAPI -> BOOL {
         auto *v = (std::vector<ustr> *)p;
         if ((uintptr_t)n >> 16) v->push_back((const char16_t *)n);
         else { ustr id = u"#"; char b[16]; snprintf(b, sizeof b, "%u", (unsigned)(uintptr_t)n); id += U(b); v->push_back(id); }
         return TRUE;
     }, (LONG_PTR)&names);
-    FreeLibrary_(h);
     return names;
 }
 bool is_ico(const ustr &f) { ustr l = lower(f); return l.size() > 4 && l.compare(l.size() - 4, 4, u".ico") == 0; }
+/* RAII datafile module handle shared across icon_location / load_icon / sys_index / ExtractIconEx
+ * so a single SHGetFileInfo or ExtractIconEx call loads an .exe/.dll at most once. */
+struct LoadedMod {
+    ustr path;
+    HMODULE h = nullptr;
+    std::vector<ustr> names;
+    bool names_loaded = false;
+    LoadedMod() = default;
+    LoadedMod(const LoadedMod &) = delete;
+    void close()
+    {
+        if (h) {
+            FN("kernel32", FreeLibrary, BOOL (WINAPI *)(HMODULE));
+            FreeLibrary_(h);
+            h = nullptr;
+        }
+        path.clear();
+        names.clear();
+        names_loaded = false;
+    }
+    ~LoadedMod() { close(); }
+    bool open(const ustr &f)
+    {
+        if (h && path == f) return true;
+        close();
+        if (f.empty() || is_ico(f)) return false;
+        FN("kernel32", LoadLibraryExW, HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD));
+        h = LoadLibraryExW_(W(f), nullptr, 0x2 /* LOAD_LIBRARY_AS_DATAFILE */);
+        if (h) path = f;
+        return h != nullptr;
+    }
+    const std::vector<ustr> &groups()
+    {
+        if (!names_loaded) { names = icon_group_names_mod(h); names_loaded = true; }
+        return names;
+    }
+};
 /* one icon of a file at the given size: index >= 0 counts icon groups, < 0 is a resource id */
-HANDLE load_icon(const ustr &file, int index, int size)
+HANDLE load_icon_mod(const ustr &file, int index, int size, LoadedMod *mod)
 {
     FN("user32", LoadImageW, HANDLE (WINAPI *)(HMODULE, const WCHAR *, UINT, int, int, UINT));
     if (is_ico(file)) return index == 0 || index == -1 ? LoadImageW_(nullptr, W(file), 1 /* IMAGE_ICON */, size, size, 0x10 /* LR_LOADFROMFILE */) : nullptr;
-    FN("kernel32", LoadLibraryExW, HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD));
-    FN("kernel32", FreeLibrary, BOOL (WINAPI *)(HMODULE));
+    LoadedMod local;
+    LoadedMod &m = mod ? *mod : local;
+    if (!m.open(file)) return nullptr;
     const WCHAR *name = nullptr; ustr n;
     if (index < 0) {
         if (index < -65535) return nullptr;   /* rejects INT_MIN UB and non-IS_INTRESOURCE ordinals > 0xFFFF */
         name = (const WCHAR *)(uintptr_t)(-index);
-    }
-    else {
-        std::vector<ustr> names = icon_group_names(file);
+    } else {
+        const auto &names = m.groups();
         if ((size_t)index >= names.size()) return nullptr;
         n = names[(size_t)index];
         name = n[0] == u'#' ? (const WCHAR *)(uintptr_t)atoi(std::string(n.begin() + 1, n.end()).c_str()) : W(n);
     }
-    HMODULE h = LoadLibraryExW_(W(file), nullptr, 0x2);
-    if (!h) return nullptr;
-    HANDLE icon = LoadImageW_(h, name, 1, size, size, 0);
-    FreeLibrary_(h);
-    return icon;
+    return LoadImageW_(m.h, name, 1, size, size, 0);
 }
 /* where the item's icon comes from: "file", index */
-void icon_location(const item &it, ustr *file, int *index)
+void icon_location(const item &it, ustr *file, int *index, LoadedMod *mod)
 {
     *file = u""; *index = 0;
     ustr di;
     if (!it.folder && !it.drive) {
-        if ((it.ext == u".exe" || it.ext == u".dll" || it.ext == u".ico") && (is_ico(it.path) || !icon_group_names(it.path).empty())) { *file = it.path; return; }
+        if (it.ext == u".ico") { *file = it.path; return; }
+        if ((it.ext == u".exe" || it.ext == u".dll") && mod->open(it.path) && !mod->groups().empty()) { *file = it.path; return; }
         ustr pid = progid_of(it.ext);
         if (!pid.empty() && reg_string(HKCR, pid + u"\\DefaultIcon", nullptr, &di) && !di.empty()) {
             size_t comma = di.rfind(u',');
@@ -157,10 +188,10 @@ void icon_location(const item &it, ustr *file, int *index)
     }
 }
 /* the system image lists: one icon per location, added on first use */
-struct syslist { void *small = nullptr, *large = nullptr; std::vector<ustr> keys; };
+struct syslist { void *small = nullptr, *large = nullptr; std::unordered_map<ustr, int> key_map; };
 syslist sys;
 pthread_mutex_t sys_lock = PTHREAD_MUTEX_INITIALIZER;
-int sys_index(const ustr &file, int index)
+int sys_index(const ustr &file, int index, LoadedMod *mod)
 {
     FN("comctl32", ImageList_Create, void *(WINAPI *)(int, int, UINT, int, int));
     FN("comctl32", ImageList_ReplaceIcon, int (WINAPI *)(void *, int, HANDLE));
@@ -173,14 +204,16 @@ int sys_index(const ustr &file, int index)
         sys.small = ImageList_Create_(16, 16, 0x20 | 0x1 /* ILC_COLOR32 | ILC_MASK */, 0, 16);
         sys.large = ImageList_Create_(32, 32, 0x20 | 0x1, 0, 16);
     }
-    for (size_t i = 0; i < sys.keys.size(); i++) if (sys.keys[i] == key) return (int)i;
-    HANDLE s = file.empty() ? nullptr : load_icon(file, index, 16), g = file.empty() ? nullptr : load_icon(file, index, 32);
+    auto it = sys.key_map.find(key);
+    if (it != sys.key_map.end()) return it->second;
+    HANDLE s = file.empty() ? nullptr : load_icon_mod(file, index, 16, mod);
+    HANDLE g = file.empty() ? nullptr : load_icon_mod(file, index, 32, mod);
     HANDLE stock = LoadIconW_(nullptr, (const WCHAR *)(uintptr_t)32512 /* IDI_APPLICATION */);
     int i = ImageList_ReplaceIcon_(sys.small, -1, s ? s : stock);
     ImageList_ReplaceIcon_(sys.large, -1, g ? g : stock);
     if (s) DestroyIcon_(s);
     if (g) DestroyIcon_(g);
-    if (i >= 0) sys.keys.push_back(key);
+    if (i >= 0) sys.key_map.emplace(std::move(key), i);
     return i;
 }
 /* SHGFI_EXETYPE: 'PE' with the subsystem version for GUI programs, 0 in the high word for console ones */
@@ -230,9 +263,10 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoW(const WCHAR *path, DWORD attrs, SHFILE
     bool large = !(flags & SHGFI_SMALLICON);
     DWORD_PTR ret = 1;
     ustr ifile; int iidx = 0;
-    if (flags & (SHGFI_ICON | SHGFI_ICONLOCATION | SHGFI_SYSICONINDEX)) icon_location(it, &ifile, &iidx);
+    LoadedMod mod;
+    if (flags & (SHGFI_ICON | SHGFI_ICONLOCATION | SHGFI_SYSICONINDEX)) icon_location(it, &ifile, &iidx, &mod);
     if (flags & SHGFI_SYSICONINDEX) {
-        int i = sys_index(ifile, iidx);
+        int i = sys_index(ifile, iidx, &mod);
         if (info && cb) info->iIcon = i;
         ret = (DWORD_PTR)(large ? sys.large : sys.small);
     }
@@ -240,11 +274,11 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoW(const WCHAR *path, DWORD attrs, SHFILE
     auto put = [](WCHAR *dst, size_t cap, const ustr &s) { size_t n = s.size() < cap - 1 ? s.size() : cap - 1; memcpy(dst, s.data(), n * 2); dst[n] = 0; };
     if (flags & SHGFI_ICON) {
         int size = large ? 32 : 16;
-        HANDLE h = ifile.empty() ? nullptr : load_icon(ifile, iidx, size);
+        HANDLE h = ifile.empty() ? nullptr : load_icon_mod(ifile, iidx, size, &mod);
         if (!h) { FN("user32", CopyImage, HANDLE (WINAPI *)(HANDLE, UINT, int, int, UINT)); FN("user32", LoadIconW, HANDLE (WINAPI *)(HMODULE, const WCHAR *));
                   h = CopyImage_(LoadIconW_(nullptr, (const WCHAR *)(uintptr_t)32512), 1, size, size, 0); }
         info->hIcon = h;
-        info->iIcon = sys_index(ifile, iidx);
+        info->iIcon = sys_index(ifile, iidx, &mod);
     }
     if (flags & SHGFI_DISPLAYNAME) put(info->szDisplayName, 260, display_name(it));
     if (flags & SHGFI_TYPENAME) put(info->szTypeName, 80, type_name(it));
@@ -258,14 +292,16 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoW(const WCHAR *path, DWORD attrs, SHFILE
 
 /* ExtractIcon(Ex): real icons. ExtractIcon: one large icon; index -1 counts the icons; 1 (as a
  * HICON) when the file is not an icon source */
-static UINT icon_count(const WCHAR *file) { ustr f((const char16_t *)file); return is_ico(f) ? 1u : (UINT)icon_group_names(f).size(); }
+static UINT icon_count_mod(const ustr &f, LoadedMod *mod) { return is_ico(f) ? 1u : (mod->open(f) ? (UINT)mod->groups().size() : 0u); }
 static WINAPI HANDLE tt_ExtractIconW(HINSTANCE inst, const WCHAR *file, UINT index)
 {
     (void)inst;
     if (!file) return nullptr;
-    if ((int)index == -1) return (HANDLE)(uintptr_t)icon_count(file);
+    ustr f((const char16_t *)file);
+    LoadedMod mod;
+    if ((int)index == -1) return (HANDLE)(uintptr_t)icon_count_mod(f, &mod);
     FN("user32", GetSystemMetrics, int (WINAPI *)(int));
-    return load_icon((const char16_t *)file, (int)index, GetSystemMetrics_(11 /* SM_CXICON */));
+    return load_icon_mod(f, (int)index, GetSystemMetrics_(11 /* SM_CXICON */), &mod);
 }
 static WINAPI HANDLE tt_ExtractIconA(HINSTANCE inst, const char *file, UINT index)
 {
@@ -275,7 +311,9 @@ static WINAPI HANDLE tt_ExtractIconA(HINSTANCE inst, const char *file, UINT inde
 static WINAPI UINT tt_ExtractIconExW(const WCHAR *file, int index, HANDLE *large, HANDLE *small, UINT n)
 {
     if (!file) return 0;
-    UINT total = icon_count(file);
+    ustr f((const char16_t *)file);
+    LoadedMod mod;
+    UINT total = icon_count_mod(f, &mod);
     if (index == -1 && !large && !small) return total;
     FN("user32", GetSystemMetrics, int (WINAPI *)(int));
     int cl = GetSystemMetrics_(11), cs = GetSystemMetrics_(49 /* SM_CXSMICON */);
@@ -283,7 +321,7 @@ static WINAPI UINT tt_ExtractIconExW(const WCHAR *file, int index, HANDLE *large
     UINT got = 0;
     for (UINT i = 0; i < n; i++) {
         int k = index < 0 ? index : index + (int)i;
-        HANDLE l = large ? load_icon((const char16_t *)file, k, cl) : nullptr, s = small ? load_icon((const char16_t *)file, k, cs) : nullptr;
+        HANDLE l = large ? load_icon_mod(f, k, cl, &mod) : nullptr, s = small ? load_icon_mod(f, k, cs, &mod) : nullptr;
         if ((large && !l) || (small && !s)) {
             if (l) DestroyIcon_(l);
             if (s) DestroyIcon_(s);

@@ -17,6 +17,7 @@
  */
 #include "nls.h"
 #include <initializer_list>
+#include <unordered_map>
 #define U_SHOW_CPLUSPLUS_API 0
 #define U_HIDE_OBSOLETE_UTF_OLD_H 1
 #include <unicode/ucal.h>
@@ -90,10 +91,26 @@ bool ieq(const WCHAR *a, const WCHAR *b)
 void widen(const char *s, WCHAR *w, size_t cap) { size_t i = 0; for (; s[i] && i + 1 < cap; i++) w[i] = (WCHAR)(unsigned char)s[i]; w[i] = 0; }
 ustr widen(const char *s) { ustr r; for (; *s; s++) r += (char16_t)(unsigned char)*s; return r; }
 
+static constexpr int NAME_CACHE_SZ = 8;
+__thread struct { WCHAR name[86]; tt_nls_locale *l; } name_cache[NAME_CACHE_SZ];
+__thread unsigned name_cache_next;
+
 tt_nls_locale *lookup_name(const WCHAR *name)
 {
+    for (int i = 0; i < NAME_CACHE_SZ; i++)
+        if (name_cache[i].l && ieq(name_cache[i].name, name)) return name_cache[i].l;
     int n = nlocs.load(std::memory_order_acquire);
-    for (int i = 0; i < n; i++) if (ieq(locs[i]->name, name)) return locs[i];
+    for (int i = 0; i < n; i++) {
+        if (ieq(locs[i]->name, name)) {
+            tt_nls_locale *r = locs[i];
+            unsigned slot = name_cache_next++ & (NAME_CACHE_SZ - 1);
+            size_t k = 0;
+            for (; k + 1 < 86 && r->name[k]; k++) name_cache[slot].name[k] = r->name[k];
+            name_cache[slot].name[k] = 0;
+            name_cache[slot].l = r;
+            return r;
+        }
+    }
     return nullptr;
 }
 tt_nls_locale *lookup_lcid(DWORD lcid)
@@ -842,6 +859,28 @@ static const tt_nls_locale *from_crt(const char *s, UINT *cp, bool *ok)
     const char *name = nullptr;
     if (!ctry[0]) for (const auto &a : aliases) if (!strcasecmp(a.alias, lang)) name = a.name;
     if (name) { WCHAR w[16]; widen(name, w, 16); return tt_nls_from_name(w); }
+    /* Static cache for non-aliased CRT locale names so repeated setlocale() avoids scanning 800+ ICU locales. */
+    static pthread_mutex_t crt_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+    static std::unordered_map<std::string, const tt_nls_locale *> crt_cache;
+    std::string ckey;
+    ckey.reserve(strlen(lang) + strlen(ctry) + 1);
+    for (const char *p = lang; *p; p++) ckey.push_back((char)tolower((unsigned char)*p));
+    ckey.push_back('|');
+    for (const char *p = ctry; *p; p++) ckey.push_back((char)tolower((unsigned char)*p));
+    {
+        tt::ScopedLock l(crt_cache_lock);
+        auto it = crt_cache.find(ckey);
+        if (it != crt_cache.end()) {
+            if (!it->second) *ok = false;
+            return it->second;
+        }
+    }
+    auto cache_put = [&](const tt_nls_locale *res) -> const tt_nls_locale * {
+        tt::ScopedLock l(crt_cache_lock);
+        if (crt_cache.size() < 256) crt_cache.emplace(ckey, res);
+        if (!res) *ok = false;
+        return res;
+    };
     /* English names and 3-letter abbreviations, matched against ICU's locales */
     static const struct { const char *alias, *region; } ctry_aliases[] = {
         { "america", "US" }, { "usa", "US" }, { "us", "US" }, { "united-states", "US" }, { "britain", "GB" }, { "great britain", "GB" },
@@ -876,7 +915,7 @@ static const tt_nls_locale *from_crt(const char *s, UINT *cp, bool *ok)
         if (!ctry[0]) {
             if (!reg[0]) {
                 char full[100]; e = U_ZERO_ERROR; uloc_addLikelySubtags(id.c_str(), full, sizeof full, &e);
-                WCHAR wn[86]; if (windows_name(full, wn, 86)) if ((loc = tt_nls_from_name(wn))) return loc;
+                WCHAR wn[86]; if (windows_name(full, wn, 86)) if ((loc = tt_nls_from_name(wn))) return cache_put(loc);
             }
             continue;
         }
@@ -893,11 +932,10 @@ static const tt_nls_locale *from_crt(const char *s, UINT *cp, bool *ok)
             if (!rmatch && strlen(ctry) == 3) rmatch = !strcasecmp(uloc_getISO3Country(id.c_str()), ctry);
             if (!rmatch && strlen(ctry) == 2) rmatch = !strcasecmp(reg, ctry);
         }
-        if (rmatch) { WCHAR wn[86]; if (windows_name(id.c_str(), wn, 86)) if ((loc = tt_nls_from_name(wn))) return loc; }
+        if (rmatch) { WCHAR wn[86]; if (windows_name(id.c_str(), wn, 86)) if ((loc = tt_nls_from_name(wn))) return cache_put(loc); }
     }
     (void)lang_only;
-    *ok = false;
-    return nullptr;
+    return cache_put(nullptr);
 }
 
 /* ================================================================== collation */
@@ -1147,6 +1185,20 @@ static int lcmap(const tt_nls_locale *L, DWORD flags, const WCHAR *s, int sl, WC
     }
     DWORD casef = flags & (LCMAP_LOWERCASE | LCMAP_UPPERCASE);
     DWORD base = flags & ~(LCMAP_BYTEREV | LCMAP_LOWERCASE | LCMAP_UPPERCASE | LCMAP_LINGUISTIC_CASING);
+    /* Stack fast path (<= 256 WCHAR) for length-preserving case / byte-rev mappings: zero heap allocations. */
+    if (base == 0 && casef != (LCMAP_LOWERCASE | LCMAP_UPPERCASE)) {
+        if (!casef && !(flags & LCMAP_BYTEREV)) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
+        if (!dl) return sl;
+        if (dl < sl) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+        if (sl <= 256) {
+            WCHAR sb[256];
+            memcpy(sb, s, (size_t)sl * sizeof(WCHAR));
+            if (casef) case_map((flags & LCMAP_LINGUISTIC_CASING) ? L : nullptr, casef == LCMAP_UPPERCASE, sb, sl);
+            if (flags & LCMAP_BYTEREV) for (int i = 0; i < sl; i++) sb[i] = (WCHAR)((sb[i] >> 8) | (sb[i] << 8));
+            memcpy(d, sb, (size_t)sl * sizeof(WCHAR));
+            return sl;
+        }
+    }
     ustr r((const char16_t *)s, (size_t)sl);
     switch (base) {
     case 0:
@@ -1430,13 +1482,51 @@ static int find_nls(const tt_nls_locale *l, DWORD flags, const WCHAR *src, int s
     UCollator *c = collator(l, flags, &native);
     if (!c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
     if (mode == STARTS || mode == ENDS) {
-        /* the shortest prefix/suffix that compares equal */
-        for (int n = 0; n <= sl; n++) {
-            const WCHAR *p = mode == STARTS ? src : src + sl - n;
-            if (ucol_strcoll(c, U(p), n, U(val), vl) == UCOL_EQUAL) { if (found) *found = n; tt_set_last_error(0); return mode == STARTS ? 0 : sl - n; }
+        if (sl == 0 || vl == 0) {
+            if (ucol_strcoll(c, U(src), 0, U(val), vl) == UCOL_EQUAL) {
+                if (found) *found = 0;
+                tt_set_last_error(0);
+                return mode == STARTS ? 0 : sl;
+            }
+            tt_set_last_error(0);
+            return -1;
         }
+        UErrorCode e = U_ZERO_ERROR;
+        UStringSearch *ss = usearch_openFromCollator(U(val), vl, U(src), sl, c, nullptr, &e);
+        if (U_FAILURE(e)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+        int32_t res = -1, mlen = 0;
+        if (mode == STARTS) {
+            int32_t at = usearch_first(ss, &e);
+            if (U_SUCCESS(e) && at == 0) {
+                res = 0;
+                mlen = usearch_getMatchedLength(ss);
+            } else if (U_SUCCESS(e) && at > 0 && ucol_strcoll(c, U(src), at, U(src), 0) == UCOL_EQUAL) {
+                res = 0;
+                mlen = at + usearch_getMatchedLength(ss);
+            } else if (at < 0 && ucol_strcoll(c, U(src), 0, U(val), vl) == UCOL_EQUAL) {
+                res = 0;
+                mlen = 0;
+            }
+        } else {
+            int32_t at = usearch_last(ss, &e);
+            if (U_SUCCESS(e) && at >= 0) {
+                int32_t len = usearch_getMatchedLength(ss);
+                if (at + len == sl) {
+                    res = at;
+                    mlen = len;
+                } else if (at + len < sl && ucol_strcoll(c, U(src + at + len), sl - (at + len), U(src), 0) == UCOL_EQUAL) {
+                    res = at;
+                    mlen = sl - at;
+                }
+            } else if (at < 0 && ucol_strcoll(c, U(src), 0, U(val), vl) == UCOL_EQUAL) {
+                res = sl;
+                mlen = 0;
+            }
+        }
+        usearch_close(ss);
         tt_set_last_error(0);
-        return -1;
+        if (res >= 0 && found) *found = mlen;
+        return res;
     }
     UErrorCode e = U_ZERO_ERROR;
     UStringSearch *ss = usearch_openFromCollator(U(val), vl, U(src), sl, c, nullptr, &e);
