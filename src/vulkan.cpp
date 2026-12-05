@@ -567,8 +567,9 @@ static inline void wsi_present_check(const VkPresentInfoKHR *pi)
  * or VK_ERROR_OUT_OF_DATE_KHR is Mesa's WSI asking for a new swapchain, so a recreation loop shows whether it starts there */
 static __attribute__((noinline)) void wsi_result_trace(const char *what, VkResult r)
 {
-    static int n;
-    int k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
+    static unsigned n;
+    if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 16) return;
+    unsigned k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
     if (k <= 16) tt_log("vulkan: %s -> %d%s\n", what, (int)r, k == 16 ? " (no more of these logged)" : "");
 }
 static inline VkResult wsi_result(const char *what, VkResult r)
@@ -1251,7 +1252,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPr
         std::vector<VkResult> lr(local_sc.size());
         present_chain chain;   /* their entries of the per-swapchain structures (ids, fences, modes, timings, regions) */
         VkPresentInfoKHR p = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, slice_present_chain(pi->pNext, local_pos, &chain), 0, NULL, (uint32_t)local_sc.size(), local_sc.data(), local_idx.data(), lr.data() };
-        VkResult r2 = tt_real_vkQueuePresentKHR(q, &p);
+        VkResult r2 = wsi_result("vkQueuePresentKHR", tt_real_vkQueuePresentKHR(q, &p));
         for (size_t k = 0; k < lr.size(); k++) if (pi->pResults) pi->pResults[local_pos[k]] = lr[k];
         if (r2 < 0 || (worst == VK_SUCCESS && r2 != VK_SUCCESS)) worst = r2;
     }

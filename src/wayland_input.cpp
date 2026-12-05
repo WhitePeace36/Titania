@@ -192,12 +192,12 @@ void tt_wl::warp_forget(struct tt_wl_window *ww)
 int tt_wl_test_warps(int *hints, int *pending) { if (hints) *hints = pw.hints; if (pending) *pending = __atomic_load_n(&pw.pending, __ATOMIC_ACQUIRE); return pw.warps; }
 
 /* under the lock: the pointer lock goes (unlock: the pointer comes back where the virtual cursor is) */
-static void drop_lock(bool unlock)
+void tt_wl::drop_lock(bool unlock)
 {
-    /* a hint on the content surface waits for its next commit, which Mesa's WSI makes with the next
-     * frame: without pointer-warp nothing else puts the pointer there, so it is committed now (desync
-     * subsurface: only pending state, a frame Mesa attached is shown a moment earlier at most) */
-    if (unlock && pw.hint_vk_pending && !pw.mgr && pw.lock_ww && pw.lock_ww->vk_surface) wl_surface_commit(pw.lock_ww->vk_surface);
+    /* a hint on the content surface waits for its next commit: without pointer-warp nothing else puts the pointer
+     * there, so commit it for EGL/local content; never commit a Vulkan WSI-owned surface (races syncobj/fifo) */
+    if (unlock && pw.hint_vk_pending && !pw.mgr && pw.lock_ww && pw.lock_ww->vk_surface && !pw.lock_ww->wsi_surfaces)
+        wl_surface_commit(pw.lock_ww->vk_surface);
     pw.hint_vk_pending = false;
     zwp_locked_pointer_v1_destroy(wl.locked);
     wl.locked = NULL; wl.locked_surface = NULL;
@@ -215,47 +215,59 @@ static bool confine_region(struct tt_wl_window *ww, bool vk, int r[4], bool *emp
     app_to_surface(ww, wl.confine_rect[0], wl.confine_rect[1], vk, &x0, &y0);
     app_to_surface(ww, wl.confine_rect[2], wl.confine_rect[3], vk, &x1, &y1);
     int w = vk && ww->vk_w > 0 ? ww->vk_w : ww->surf_w, h = vk && ww->vk_h > 0 ? ww->vk_h : ww->surf_h;
-    /* rounded outward (as winewayland): up to one logical unit more than asked, never a pixel of it cut off */
-    r[0] = std::max(0, (int)floor(x0)); r[1] = std::max(0, (int)floor(y0));
-    r[2] = std::min(w, (int)ceil(x1)); r[3] = std::min(h, (int)ceil(y1));
+    if (w <= 0 || h <= 0) { *empty = true; return false; }
+    /* rounded outward (as winewayland): up to one logical unit more than asked, never a pixel of it cut off;
+     * clamp in double before narrowing to int so extreme clips (e.g. INT_MAX on an upscaled surface) never overflow */
+    r[0] = (int)std::clamp(floor(x0), 0.0, (double)w);
+    r[1] = (int)std::clamp(floor(y0), 0.0, (double)h);
+    r[2] = (int)std::clamp(ceil(x1), 0.0, (double)w);
+    r[3] = (int)std::clamp(ceil(y1), 0.0, (double)h);
     if (r[2] <= r[0] || r[3] <= r[1]) { *empty = true; return false; }
     return r[0] > 0 || r[1] > 0 || r[2] < w || r[3] < h;
 }
+/* prefer the content subsurface only while something actually presents on it (a destroyed probe VkSurfaceKHR leaves
+ * vk_surface allocated but unmapped, so constraints on it would never activate) */
+static bool use_vk_surface(struct tt_wl_window *ww) { return ww->vk_surface && (ww->local_presenters > 0 || ww->remote_content); }
 /* The one pointer constraint, locked (mouse-look) or confined (ClipCursor), on the surface that gets the pointer: the content
- * subsurface when there is one (a Vulkan or OpenGL window), else the toplevel's. Bug: the confinement went on the toplevel's
+ * subsurface when active (Vulkan, OpenGL, remote frames), else the toplevel's. Bug: the confinement went on the toplevel's
  * surface, which never has the pointer over a Vulkan window (it stayed free, stuck on the window's border), and a lock taken
  * meanwhile made it a second constraint. Never both: the lock wins. Decided on the event thread (focus, enter) and the
  * application's threads alike, under the lock: a second constraint for a surface is the fatal already_constrained. */
-void tt_wl::update_constraint(void)
+void tt_wl::update_constraint(struct tt_wl_window *no_commit)
 {
     tt_wl_lock();
     struct tt_wl_window *f = wl.pointer_focus ? wl.pointer_focus : wl.keyboard_focus;
     /* a seat without a pointer has nothing to constrain (the NULL wl_pointer was a marshalling error that
      * closed the connection: KWin's virtual backend has no pointer) */
     bool can = wl.constraints && wl.pointer;
-    struct tt_wl_window *lw = can && wl.want_lock && f && f->surface ? f : NULL;
-    struct tt_wl_window *cw = can && !lw && wl.confine_ww && wl.confine_ww->surface ? wl.confine_ww : NULL;
-    struct wl_surface *ls = lw ? (lw->vk_surface ? lw->vk_surface : lw->surface) : NULL;
-    struct wl_surface *cs = cw ? (cw->vk_surface ? cw->vk_surface : cw->surface) : NULL;
+    struct tt_wl_window *lw = can && wl.want_lock && f && f->surface && f->shown ? f : NULL;
+    /* gate on !wl.want_lock (not !lw) so losing focus while pointer-locked never creates a spurious confinement on the
+     * unfocused window; never create a constraint on an unshown toplevel either */
+    struct tt_wl_window *cw = can && !wl.want_lock && wl.confine_ww && wl.confine_ww->surface && wl.confine_ww->shown ? wl.confine_ww : NULL;
+    bool l_vk = lw && use_vk_surface(lw), c_vk = cw && use_vk_surface(cw);
+    struct wl_surface *ls = lw ? (l_vk ? lw->vk_surface : lw->surface) : NULL;
+    struct wl_surface *cs = cw ? (c_vk ? cw->vk_surface : cw->surface) : NULL;
     int rgn[4] = { 0, 0, 0, 0 };
-    bool empty = false, has_rgn = cw && confine_region(cw, cw->vk_surface != NULL, rgn, &empty);
+    bool empty = false, has_rgn = cw && confine_region(cw, c_vk, rgn, &empty);
     if (empty) cs = NULL;   /* the rectangle is off the window: nothing of it to confine to */
     if (wl.locked && wl.locked_surface != ls) drop_lock(!ls);   /* gone, or onto another surface (no unlock warp then) */
-    if (wl.confined && wl.confined_surface != cs) {
+    bool rgn_changed = wl.confined && (wl.confined_has_rgn != has_rgn || (has_rgn && memcmp(wl.confined_rgn, rgn, sizeof rgn)));
+    /* never commit vk_surface (Mesa WSI/EGL owns its commits; a commit here races linux-drm-syncobj-v1 and wp_viewport):
+     * when a vk_surface confinement's region changes, recreate the constraint so idle surfaces update immediately too */
+    if (wl.confined && (wl.confined_surface != cs || (rgn_changed && c_vk))) {
         zwp_confined_pointer_v1_destroy(wl.confined);
         wl.confined = NULL; wl.confined_surface = NULL;
-    } else if (wl.confined && (wl.confined_has_rgn != has_rgn || (has_rgn && memcmp(wl.confined_rgn, rgn, sizeof rgn)))) {
-        /* same surface, other rectangle: the confinement stays engaged (re-made, it would wait for the pointer to come
-         * back inside first); the region applies with the surface's next commit (a content subsurface is desync) */
+    } else if (rgn_changed) {
+        /* same toplevel surface, other rectangle: the confinement stays engaged; double-buffered on our surface */
         struct wl_region *r = NULL;
         if (has_rgn) { r = wl_compositor_create_region(wl.compositor); wl_region_add(r, rgn[0], rgn[1], rgn[2] - rgn[0], rgn[3] - rgn[1]); }
         zwp_confined_pointer_v1_set_region(wl.confined, r);
         if (r) wl_region_destroy(r);
-        wl_surface_commit(cs);
+        if (cw->configured && cw->shown && cw != no_commit) wl_surface_commit(cs);
         wl.confined_has_rgn = has_rgn; memcpy(wl.confined_rgn, rgn, sizeof rgn);
     }
     if (ls && !wl.locked) {
-        pw.lock_ww = lw; pw.lock_vk = lw->vk_surface != NULL; pw.hint_ww = NULL; pw.hint_vk_pending = false;
+        pw.lock_ww = lw; pw.lock_vk = l_vk; pw.hint_ww = NULL; pw.hint_vk_pending = false;
         wl.locked_surface = ls;
         wl.locked = zwp_pointer_constraints_v1_lock_pointer(wl.constraints, ls, wl.pointer, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
         zwp_locked_pointer_v1_add_listener(wl.locked, &locked_listener, NULL);

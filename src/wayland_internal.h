@@ -83,8 +83,9 @@ struct tt_wl_window {
     int vk_x, vk_y, vk_w, vk_h;   /* placement of the scaled client area (letterboxing) */
     int content_x, content_y;     /* the client area's offset in the surface (menu bar, left scroll bar) */
     double scale;
-    bool configured, shown, fullscreen, maximized, activated, resizable, decorated;
-    bool size_fixed;   /* xdg_toplevel min = max size sent on the current toplevel */
+    bool configured, shown, fullscreen, maximized, cfg_fullscreen, cfg_maximized, activated, resizable, decorated;
+    int fixed_w, fixed_h;   /* xdg_toplevel min = max size last sent (0: cleared) */
+    bool remote_content;    /* another process has presented a frame on vk_surface */
     int pending_w, pending_h;
     bool pending_fs, pending_max, pending_act;
     uint32_t fs_req = 0;      /* the last set_(un)fullscreen request (fs_seq), 0 none */
@@ -315,6 +316,7 @@ extern const struct zwp_linux_dmabuf_v1_listener dmabuf_listener;
 extern std::string drag_marker;
 void drag_refused(void);
 void drop_dialog(struct tt_wl_window *ww);
+void drop_lock(bool unlock);
 void embeds_detach(struct wl_surface *s);
 void ensure_text_input(void);
 void ensure_vk_surface(struct tt_wl_window *ww);
@@ -343,9 +345,9 @@ extern const struct zwp_relative_pointer_v1_listener relptr_listener;
 void stop_repeat(void);
 extern const struct wl_surface_listener surface_listener;
 void update_inhibit(struct tt_wl_window *ww);
-void update_constraint(void);   /* the pointer lock or confinement wanted now (focus, surfaces) */
+void update_constraint(struct tt_wl_window *no_commit = NULL);   /* the pointer lock or confinement wanted now (focus, surfaces) */
 void update_vk_viewport(struct tt_wl_window *ww);
-void size_limits(struct tt_wl_window *ww);   /* the toplevel's min/max size: fixed (no WS_THICKFRAME, floating) or none */
+bool size_limits(struct tt_wl_window *ww);   /* the toplevel's min/max size: fixed (no WS_THICKFRAME, floating) or none */
 struct wl_surface *top_content(struct tt_wl_window *ww);
 void attach_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra *x);
 void warp_dispatch(void);

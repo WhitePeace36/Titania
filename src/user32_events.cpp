@@ -468,7 +468,8 @@ void tt_user_on_focus(tt_window *w, bool focused)
         if (!back) queue_post(w->thread, keep, WM_SETFOCUS, 0, 0);
         /* a clip or hidden cursor set while inactive takes effect now (on the window's thread, which owns that state). Not
          * on deactivation: the compositor ends the constraint itself then, and an unlock from here would warp the pointer */
-        tt_post_thread_call(w->thread, [](void *) { update_pointer_mode(); }, NULL);
+        if (!tt_post_thread_call(w->thread, [](void *) { update_pointer_mode(); }, NULL))
+            TT_TRACE("user32: focus pointer-mode update dropped (queue full)\n");
     }
     else {
         for (uint8_t &k : key_state) k &= 1;   /* avoid stuck keys (Alt+Tab); Caps/Num/Scroll Lock stay toggled */
@@ -892,10 +893,12 @@ bool tt_user32::pointer_locked;
 void tt_user32::clamp_clip(void)
 {
     if (!clip_active) return;
-    if (vcur_x < clip_rect.left) vcur_x = clip_rect.left;
-    if (vcur_x > clip_rect.right - 1) vcur_x = clip_rect.right - 1;
-    if (vcur_y < clip_rect.top) vcur_y = clip_rect.top;
-    if (vcur_y > clip_rect.bottom - 1) vcur_y = clip_rect.bottom - 1;
+    double lo_x = (double)clip_rect.left, hi_x = (double)std::max((int64_t)clip_rect.left, (int64_t)clip_rect.right - 1);
+    double lo_y = (double)clip_rect.top, hi_y = (double)std::max((int64_t)clip_rect.top, (int64_t)clip_rect.bottom - 1);
+    if (vcur_x < lo_x) vcur_x = lo_x;
+    if (vcur_x > hi_x) vcur_x = hi_x;
+    if (vcur_y < lo_y) vcur_y = lo_y;
+    if (vcur_y > hi_y) vcur_y = hi_y;
 }
 
 /* Mouse input goes to the capture window, else to the deepest window under the pointer inside the

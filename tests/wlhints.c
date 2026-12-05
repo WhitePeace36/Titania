@@ -12,6 +12,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <wchar.h>
 #include <GL/gl.h>
 
@@ -108,6 +109,11 @@ static void test_cursor_api(void)
     CHECK(SetCursorPos(150, 150) && pos_is(150, 150));
     RECT inv = { 300, 100, 100, 200 }, inv2 = { 100, 200, 300, 100 };   /* inverted: FALSE, as on Windows; the clip stays */
     CHECK(!ClipCursor(&inv) && !ClipCursor(&inv2) && GetClipCursor(&got) && EqualRect(&got, &big));
+    /* extreme clip rects must not overflow 32-bit signed arithmetic or drop clamping */
+    RECT ext1 = { INT_MIN, INT_MIN, INT_MAX, INT_MAX }, ext2 = { 0, 0, INT_MAX, INT_MAX }, ext0 = { INT_MIN, INT_MIN, INT_MIN, INT_MIN };
+    CHECK(ClipCursor(&ext1) && SetCursorPos(100, 100) && pos_is(100, 100));
+    CHECK(ClipCursor(&ext2) && SetCursorPos(50, 50) && pos_is(50, 50));
+    CHECK(ClipCursor(&ext0));
     CHECK(ClipCursor(NULL));
     CHECK(SetCursorPos(1000, 700) && pos_is(1000, 700));   /* free again */
 }
@@ -391,6 +397,7 @@ static void test_content_type(void)
  * compositors without pointer-warp): only the locked pointer's hint can put the pointer back, it must
  * reach the content surface before the lock goes */
 static void test_cursor_constraints(HWND h, BOOL content);
+static void test_cursor_focus_and_resize(void);
 static void test_gl_pointer(BOOL nowarp)
 {
     int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
@@ -436,6 +443,7 @@ static void test_gl_pointer(BOOL nowarp)
     wglMakeCurrent(NULL, NULL); wglDeleteContext(rc); ReleaseDC(g, dc);
     DestroyWindow(g);
     pump_for(100);
+    if (!nowarp) test_cursor_focus_and_resize();
 }
 
 /* the constraints made for h's surfaces (TitaniaWlTestPace value 13): 1 confinement, 4 pointer lock, 8 on the content
@@ -478,14 +486,25 @@ static void test_cursor_constraints(HWND h, BOOL content)
     DeleteObject(color); DeleteObject(mask);
     LONGLONG on = content ? 8 : 0;
     RECT wr; GetWindowRect(h, &wr);
-    RECT inner = { wr.left + 20, wr.top + 20, wr.right - 20, wr.bottom - 20 }, all = { -100000, -100000, 100000, 100000 };
+    RECT inner = { wr.left + 20, wr.top + 20, wr.right - 20, wr.bottom - 20 };
+    RECT inner2 = { wr.left + 40, wr.top + 40, wr.right - 40, wr.bottom - 40 };
+    RECT all = { -100000, -100000, 100000, 100000 };
+    RECT huge = { 0, 0, INT_MAX, INT_MAX }, huge2 = { INT_MIN, INT_MIN, INT_MAX, INT_MAX };
     SetCursor(arrow);
     CHECK(fake(0, 200, 200));
     pump_for(100);
     CHECK(ClipCursor(&inner));
     CHECK((constraints_until(h, 31, 1 | 16 | on, 3000) & 31) == (1 | 16 | on));   /* confined to the rectangle, nothing else */
+    /* changing region on the same surface (including vk_surface without committing it) keeps confinement active */
+    CHECK(ClipCursor(&inner2));
+    CHECK((constraints_until(h, 31, 1 | 16 | on, 3000) & 31) == (1 | 16 | on));
     CHECK(ClipCursor(&all));
     CHECK((constraints_until(h, 31, 1 | on, 3000) & 31) == (1 | on));             /* the whole surface: no region */
+    /* extreme INT_MAX / INT_MIN clip rects must stay confined to the whole surface, never overflow to empty */
+    CHECK(ClipCursor(&huge));
+    CHECK((constraints_until(h, 31, 1 | on, 3000) & 31) == (1 | on));
+    CHECK(ClipCursor(&huge2));
+    CHECK((constraints_until(h, 31, 1 | on, 3000) & 31) == (1 | on));
     /* hidden + clip: mouse-look, the lock replaces the confinement */
     SetCursor(NULL);
     CHECK((constraints_until(h, 13, 4 | on, 3000) & 13) == (4 | on));
@@ -525,6 +544,72 @@ static void test_cursor_constraints(HWND h, BOOL content)
     CHECK(DestroyCursor(blank) && DestroyCursor(blank32));
     printf("cursor constraints checked (content subsurface: %d)\n", content);
     pump_for(50);
+}
+
+/* Focus loss while locked (M1: no spurious confinement on unfocused window), focus-gain posted update (N4a),
+ * floating resize refreshing confinement region (L3), and constraint migration when a content subsurface attaches (N4b) */
+static void test_cursor_focus_and_resize(void)
+{
+    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    HWND m = CreateWindowExW(0, L"WlHints", L"cfocus", WS_POPUP | WS_VISIBLE, 40, 40, 240, 180, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    pump_for(300);
+    /* move the fake pointer off m so pointer_focus is NULL when kb_leave fires */
+    CHECK(fake(0, sw - 10, sh - 10));
+    pump_for(100);
+    CHECK(hints(m, 12) >= 0);   /* kb_enter: keyboard_focus = m, active_hwnd = m */
+    pump_for(100);
+    /* M1: 1x1 clip locks the pointer; losing focus must drop the lock WITHOUT creating a spurious confinement */
+    RECT one = { 100, 100, 101, 101 };
+    CHECK(ClipCursor(&one));
+    CHECK((constraints_until(m, 5, 4, 3000) & 5) == 4);
+    CHECK(hints(m, 11) >= 0);   /* kb_leave: f becomes NULL */
+    pump_for(100);
+    CHECK((constraints_until(m, 5, 0, 3000) & 5) == 0);   /* neither locked nor confined! */
+    CHECK(hints(m, 12) >= 0);   /* kb_enter: lock returns, still not confined */
+    pump_for(100);
+    CHECK((constraints_until(m, 5, 4, 3000) & 5) == 4);
+    CHECK(ClipCursor(NULL));
+    CHECK((constraints_until(m, 5, 0, 3000) & 5) == 0);
+    /* N4a: ClipCursor while inactive takes effect on focus gain via the posted update_pointer_mode call */
+    RECT mr; GetWindowRect(m, &mr);
+    RECT sub = { mr.left + 10, mr.top + 10, mr.left + 120, mr.top + 100 };
+    CHECK(hints(m, 11) >= 0);
+    pump_for(100);
+    CHECK(ClipCursor(&sub));
+    CHECK((constraints_until(m, 5, 0, 500) & 5) == 0);
+    CHECK(hints(m, 12) >= 0);
+    pump_for(150);
+    CHECK((constraints_until(m, 17, 1 | 16, 3000) & 17) == (1 | 16));
+    /* L3: a clip wider than the floating surface gets a region once SetWindowPos grows the window past it */
+    RECT wide = { mr.left, mr.top, mr.left + 300, mr.top + 220 };
+    CHECK(ClipCursor(&wide));
+    CHECK((constraints_until(m, 17, 1, 3000) & 17) == 1);
+    CHECK(SetWindowPos(m, NULL, 0, 0, 420, 320, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+    pump_for(150);
+    CHECK((constraints_until(m, 17, 1 | 16, 3000) & 17) == (1 | 16));
+    /* N4b + H1/H2: attaching a GL content surface migrates the existing confinement to vk_surface;
+     * resizing the confined GL window and changing its clip rect must not disconnect */
+    HDC dc = GetDC(m);
+    PIXELFORMATDESCRIPTOR pfd = { sizeof pfd, 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 32 };
+    int pf = ChoosePixelFormat(dc, &pfd);
+    SetPixelFormat(dc, pf, &pfd);
+    HGLRC rc = wglCreateContext(dc);
+    if (rc && wglMakeCurrent(dc, rc)) {
+        CHECK((constraints_until(m, 25, 1 | 8 | 16, 3000) & 25) == (1 | 8 | 16));   /* migrated to vk_surface */
+        glClearColor(0.2f, 0.6f, 0.3f, 1); glClear(GL_COLOR_BUFFER_BIT); SwapBuffers(dc);
+        CHECK(SetWindowPos(m, NULL, 0, 0, 520, 380, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+        pump_for(150);
+        RECT sub2 = { mr.left + 20, mr.top + 20, mr.left + 200, mr.top + 160 };
+        CHECK(ClipCursor(&sub2));
+        CHECK((constraints_until(m, 25, 1 | 8 | 16, 3000) & 25) == (1 | 8 | 16));
+        glClear(GL_COLOR_BUFFER_BIT); SwapBuffers(dc);
+        wglMakeCurrent(NULL, NULL); wglDeleteContext(rc);
+    }
+    ReleaseDC(m, dc);
+    CHECK(ClipCursor(NULL));
+    DestroyWindow(m);
+    pump_for(100);
+    printf("cursor focus/resize/migration checked\n");
 }
 
 /* pump until hints(h, what) == v, at most ms */
@@ -821,6 +906,12 @@ static void test_proto_reshow(void)
     HWND s = CreateWindowExW(0, L"WlHints", L"sdlfs", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE, 0, 0, sw, sh, NULL, NULL, GetModuleHandleW(NULL), NULL);
     pump_for(400);
     expect("sdlfs mapped=1 fs=0 fixed=1");
+    /* N4d: unrelated GWL_STYLE bits send no backend style/size-limit/decoration requests */
+    LONG st0 = GetWindowLongW(s, GWL_STYLE);
+    expect("sdlfs mapped=1 fs=0 fixed=1 style_mark=1");
+    SetWindowLongW(s, GWL_STYLE, st0 ^ WS_MINIMIZEBOX);
+    pump_for(200);
+    expect("sdlfs mapped=1 fs=0 fixed=1 style_delta=0");
     SetWindowLongW(s, GWL_STYLE, WS_POPUP | WS_VISIBLE);
     pump_for(400);
     expect("sdlfs mapped=1 fs=1 fixed=0");
@@ -829,7 +920,55 @@ static void test_proto_reshow(void)
     SetWindowLongW(s, GWL_STYLE, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE);   /* back: decorated, fixed */
     pump_for(400);
     expect("sdlfs mapped=1 fs=0 fixed=1");
+    /* L4: maximizing a non-resizable window lifts its fixed size limits; restoring brings them back */
+    ShowWindow(s, SW_SHOWMAXIMIZED);
+    pump_for(400);
+    expect("sdlfs mapped=1 max=1 fs=0 fixed=0");
+    ShowWindow(s, SW_RESTORE);
+    pump_for(400);
+    expect("sdlfs mapped=1 max=0 fs=0 fixed=1");
     DestroyWindow(s);
+    /* H1: changing ClipCursor while a toplevel is hidden must never commit/map the hidden toplevel */
+    HWND hid = CreateWindowExW(0, L"WlHints", L"cliphid", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 40, 200, 150, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    pump_for(400);
+    expect("cliphid mapped=1");
+    RECT cr1 = { 50, 50, 150, 120 }, cr2 = { 60, 60, 140, 110 };
+    CHECK(ClipCursor(&cr1));
+    ShowWindow(hid, SW_HIDE);
+    pump_for(200);
+    CHECK(ClipCursor(&cr2));
+    pump_for(200);
+    expect("cliphid mapped=0");
+    CHECK(ClipCursor(NULL));
+    DestroyWindow(hid);
+    /* H2: scaled content subsurface (smaller buffer attached while mode-emulated fullscreen has app_w != surf_w)
+     * must leave wp_viewport source unset (never wp_viewport::out_of_buffer) */
+    HWND vpg = CreateWindowExW(0, L"WlHints", L"vpgfs", WS_POPUP | WS_VISIBLE, 0, 0, 200, 150, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    pump_for(300);
+    HDC vdc = GetDC(vpg);
+    PIXELFORMATDESCRIPTOR vpfd = { sizeof vpfd, 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 32 };
+    int vpf = ChoosePixelFormat(vdc, &vpfd);
+    SetPixelFormat(vdc, vpf, &vpfd);
+    HGLRC vrc = wglCreateContext(vdc);
+    if (vrc && wglMakeCurrent(vdc, vrc)) {
+        glClearColor(0.1f, 0.2f, 0.8f, 1); glClear(GL_COLOR_BUFFER_BIT); SwapBuffers(vdc);
+        pump_for(150);
+        /* mode-emulated fullscreen with app_w != surf_w while the 200x150 GL buffer is still attached */
+        int mw = (sw == 640 && sh == 480) ? 800 : 640, mh = (sw == 640 && sh == 480) ? 600 : 480;
+        DEVMODEW dm; memset(&dm, 0, sizeof dm);
+        dm.dmSize = sizeof dm; dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT; dm.dmPelsWidth = (DWORD)mw; dm.dmPelsHeight = (DWORD)mh;
+        if (ChangeDisplaySettingsW(&dm, CDS_FULLSCREEN) == DISP_CHANGE_SUCCESSFUL) {
+            SetWindowPos(vpg, NULL, 0, 0, mw, mh, SWP_NOZORDER);
+            pump_for(300);
+            glClear(GL_COLOR_BUFFER_BIT); SwapBuffers(vdc);   /* commits with smaller/resizing swapchain: must not disconnect */
+            pump_for(150);
+            expect("vpgfs mapped=1 content_src=0");
+            ChangeDisplaySettingsW(NULL, 0);
+        }
+        wglMakeCurrent(NULL, NULL); wglDeleteContext(vrc);
+    }
+    ReleaseDC(vpg, vdc);
+    DestroyWindow(vpg);
     pump_for(100);
 }
 

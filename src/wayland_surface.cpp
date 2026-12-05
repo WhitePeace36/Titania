@@ -275,7 +275,7 @@ bool tt_wl_commit_alpha(struct tt_wl_window *ww)
 {
     if (!ww || !wl.ok || !wl.alpha_mgr) return false;
     tt_wl_lock();
-    bool done = ww->surface && ww->configured && ww->gdi_last >= 0 && ww->gdi[ww->gdi_last].b;
+    bool done = ww->surface && ww->configured && ww->shown && ww->gdi_last >= 0 && ww->gdi[ww->gdi_last].b;
     if (done) {
         uint32_t before = ww->amod_sent;
         apply_alpha_modifier(ww);
@@ -297,8 +297,10 @@ static void send_input_region(struct tt_wl_window *ww)
         /* surface coordinates: the buffer may be scaled to the surface (viewport) */
         double sx = ww->app_w > 0 && ww->surf_w > 0 ? (double)ww->surf_w / ww->app_w : 1.0, sy = ww->app_h > 0 && ww->surf_h > 0 ? (double)ww->surf_h / ww->app_h : 1.0;
         for (int i = 0; i < n; i++) {
-            int x1 = (int)floor(b[i].x1 * sx), y1 = (int)floor(b[i].y1 * sy), x2 = (int)ceil(b[i].x2 * sx), y2 = (int)ceil(b[i].y2 * sy);
-            wl_region_add(r, x1, y1, x2 - x1, y2 - y1);
+            double lo = (double)(INT32_MIN / 2), hi = (double)(INT32_MAX / 2);
+            int x1 = (int)std::clamp(floor(b[i].x1 * sx), lo, hi), y1 = (int)std::clamp(floor(b[i].y1 * sy), lo, hi);
+            int x2 = (int)std::clamp(ceil(b[i].x2 * sx), lo, hi), y2 = (int)std::clamp(ceil(b[i].y2 * sy), lo, hi);
+            if (x2 > x1 && y2 > y1) wl_region_add(r, x1, y1, x2 - x1, y2 - y1);
         }
         wl_surface_set_input_region(ww->surface, r);
         wl_region_destroy(r);
@@ -314,7 +316,7 @@ void tt_wl_set_input_region(struct tt_wl_window *ww, const pixman_region32_t *rg
     if (rgn) { pixman_region32_init(&ww->in_rgn); pixman_region32_copy(&ww->in_rgn, (pixman_region32_t *)rgn); }
     bool sent = ww->surface && !ww->popup;
     send_input_region(ww);
-    if (sent && ww->configured) wl_surface_commit(ww->surface);
+    if (sent && ww->configured && ww->shown) wl_surface_commit(ww->surface);
     tt_wl_unlock();
     if (sent) flush();
 }
@@ -383,6 +385,7 @@ static void compute_placement(struct tt_wl_window *ww)
 {
     ww->vk_x = ww->vk_y = 0; ww->vk_w = ww->surf_w; ww->vk_h = ww->surf_h;
     if (ww->app_w == ww->surf_w && ww->app_h == ww->surf_h) { ww->vk_x = ww->content_x; ww->vk_y = ww->content_y; return; }
+    if (ww->app_w <= 0 || ww->app_h <= 0 || ww->surf_w <= 0 || ww->surf_h <= 0) return;
     const char *mode = getenv("TITANIA_SCALING");
     if (mode && !strcmp(mode, "stretch")) return;
     /* aspect-preserving fit (the default GPU-scaling mode on Windows drivers) */
@@ -398,13 +401,13 @@ static void place_content(struct tt_wl_window *ww, struct wl_subsurface *sub, st
 {
     if (!vp) return;
     if (sub) wl_subsurface_set_position(sub, ww->vk_x, ww->vk_y);
-    if (ww->app_w != ww->surf_w || ww->app_h != ww->surf_h) {
-        wp_viewport_set_source(vp, wl_fixed_from_int(0), wl_fixed_from_int(0), wl_fixed_from_int(ww->app_w), wl_fixed_from_int(ww->app_h));
+    /* leave the source rectangle unset (-1,-1,-1,-1) so the whole attached buffer scales to vk_w x vk_h:
+     * setting source = app_w x app_h raises fatal wp_viewport::out_of_buffer whenever a resize or
+     * DPI-scaled fullscreen transition precedes the swapchain's recreation */
+    if ((ww->app_w != ww->surf_w || ww->app_h != ww->surf_h) && ww->vk_w > 0 && ww->vk_h > 0)
         wp_viewport_set_destination(vp, ww->vk_w, ww->vk_h);
-    } else {
-        wp_viewport_set_source(vp, wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1));
+    else
         wp_viewport_set_destination(vp, -1, -1);
-    }
 }
 /* the content subsurfaces (vk_surface and its siblings) */
 void tt_wl::update_vk_viewport(struct tt_wl_window *ww)
@@ -970,14 +973,14 @@ static const struct xdg_toplevel_listener toplevel_listener = { top_configure, t
  * hidden the window (new role objects) or destroyed it. Under the Wayland lock the event's
  * xdg_surface must still be the window's current one, with its surface, else the proxy is dead and
  * acking it or committing the surface is a protocol error or a crash. tt_wl_destroy clears them. */
-bool tt_wl::configure_current(struct tt_wl_window *ww, struct xdg_surface *x) { return ww->xdg == x && ww->surface; }
+bool tt_wl::configure_current(struct tt_wl_window *ww, struct xdg_surface *x) { return ww->xdg == x && ww->surface && ww->shown; }
 static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
 {
     struct tt_wl_window *ww = ((tt_wl_window*)d);
     tt_wl_lock();
     if (!configure_current(ww, x)) { tt_wl_unlock(); return; }
     xdg_surface_ack_configure(x, serial);
-    ww->fullscreen = ww->pending_fs; ww->maximized = ww->pending_max; ww->activated = ww->pending_act;
+    ww->fullscreen = ww->cfg_fullscreen = ww->pending_fs; ww->maximized = ww->cfg_maximized = ww->pending_max; ww->activated = ww->pending_act;
     if (ww->pending_w > 0 && ww->pending_h > 0) { ww->surf_w = ww->pending_w; ww->surf_h = ww->pending_h; }
     else { ww->surf_w = ww->app_w; ww->surf_h = ww->app_h; }
     /* a floating window follows the app's size; tiled/maximized/fullscreen follows the compositor */
@@ -990,7 +993,11 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
         /* user32's own request names its monitor; a fullscreen the compositor made (its shortcut, a window rule) is on
          * the output the surface is on (bug: letterboxed to fs_monitor's size, a stale monitor) */
         int mon = ww->win->fullscreen ? ww->win->fs_monitor : tt_wl_window_monitor(ww);
-        if (mon >= 0) tt_user_monitor_size(mon, &report_w, &report_h);
+        if (mon >= 0) {
+            int mw = 0, mh = 0;
+            tt_user_monitor_size(mon, &mw, &mh);
+            if (mw > 0 && mh > 0) { report_w = mw; report_h = mh; }
+        }
     }
     bool sized = compositor_sized;
     if (!compositor_sized && !ww->fullscreen && ww->pending_w > 0) {
@@ -1003,8 +1010,8 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     update_vk_viewport(ww);
     attach_background(ww);
     pres_request(ww, false);
+    update_constraint(ww);   /* clip region in surface units follows the new size/scale; committed right below */
     wl_surface_commit(ww->surface);
-    update_constraint();   /* the clip rectangle in surface units follows the new size and scale */
     bool mapped_now = !ww->configured;
     ww->configured = true;
     if (mapped_now) { owner_mapped(ww); activate_mapped(ww); }
@@ -1054,7 +1061,7 @@ void tt_wl::create_roles(struct tt_wl_window *ww)
         zxdg_toplevel_decoration_v1_set_mode(ww->deco, ww->decorated ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
     }
     if (ww->win && ww->win->title) { char *t = tt_w2u(ww->win->title, -1); xdg_toplevel_set_title(ww->top, t); free(t); }
-    ww->size_fixed = false;   /* a new toplevel has no limits yet */
+    ww->fixed_w = ww->fixed_h = 0;   /* a new toplevel has no limits yet */
     size_limits(ww);
     if (ww->fullscreen) {
         tt_monitor *m = tt_wl_monitor(ww->win ? ww->win->fs_monitor : 0);

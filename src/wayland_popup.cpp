@@ -236,7 +236,7 @@ static int replace_surface(struct tt_wl_window *ww)
         wl.idle_inhibitor = ww->surface ? zwp_idle_inhibit_manager_v1_create_inhibitor(wl.idle_mgr, ww->surface) : NULL;
     }
     if (wl.confined && wl.confined_surface == old) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; wl.confined_surface = NULL; }
-    if (wl.locked && wl.locked_surface == old) { zwp_locked_pointer_v1_destroy(wl.locked); wl.locked = NULL; wl.locked_surface = NULL; }
+    if (wl.locked && wl.locked_surface == old) drop_lock(false);
     update_constraint();   /* made again on the new surface, following the focus */
     if (ww->ctype) { wp_content_type_v1_destroy(ww->ctype); ww->ctype = NULL; content_type_swapchain(ww); }   /* the content type moves too */
     wl_callback_add_listener(wl_display_sync(wl.display), &old_surface_listener, o);
@@ -265,6 +265,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
     } else if (!show && ww->shown) {
         ww->shown = false;
         ww->configured = false;   /* the new role objects get their own first configure */
+        ww->cfg_fullscreen = ww->cfg_maximized = false;
         /* a paced frame may still wait in the compositor: the unmapping commit would queue behind it
          * and the new xdg_surface would meet its buffer (replace_surface) */
         update_inhibit(ww);
@@ -280,7 +281,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
         owner_gone(ww);
         if (ww->xdg) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; }
         if (queued) lost = replace_surface(ww);
-        else if (ww->surface) create_roles(ww);
+        else if (ww->surface) { create_roles(ww); update_constraint(); }
     }
     tt_window *w = ww->win;
     tt_wl_unlock();
@@ -312,7 +313,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
         auto mine = [ww](struct wl_surface *s) { return s && (s == ww->surface || s == ww->vk_surface); };
         if (wl.confined && mine(wl.confined_surface)) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; }
         if (wl.idle_inhibitor && mine(wl.inhibit_surface)) { zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor); wl.idle_inhibitor = NULL; }
-        if (wl.locked && mine(wl.locked_surface)) { zwp_locked_pointer_v1_destroy(wl.locked); wl.locked = NULL; }
+        if (wl.locked && mine(wl.locked_surface)) drop_lock(false);
         if (mine(wl.confined_surface)) wl.confined_surface = NULL;
         if (mine(wl.inhibit_surface)) wl.inhibit_surface = NULL;
         if (mine(wl.locked_surface)) wl.locked_surface = NULL;
@@ -356,7 +357,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     if (ww->bg) wl_buffer_destroy(ww->bg);
     /* in-flight events (configure_current) see a dead window: nothing left to use */
     ww->tearing = NULL; ww->vk_viewport = NULL; ww->vk_sub = NULL; ww->vk_surface = NULL; ww->deco = NULL; ww->popup = NULL; ww->top = NULL;
-    ww->xdg = NULL; ww->fscale = NULL; ww->viewport = NULL; ww->surface = NULL; ww->bg = NULL; ww->shown = false;
+    ww->xdg = NULL; ww->fscale = NULL; ww->viewport = NULL; ww->surface = NULL; ww->bg = NULL; ww->shown = false; ww->remote_content = false; ww->cfg_fullscreen = ww->cfg_maximized = false;
     tt_wl_unlock();
     if (grab_win) tt_user_on_grab_end(grab_win);
     flush();
@@ -378,26 +379,30 @@ void tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable)
     if (h <= 0) h = 1;
     ww->app_w = w; ww->app_h = h;
     ww->resizable = resizable;
-    if (!ww->fullscreen && !ww->maximized) { ww->surf_w = w; ww->surf_h = h; }
+    /* keep the compositor-configured surface size while maximized/fullscreen until xdg_configure confirms exit */
+    if (!ww->cfg_fullscreen && !ww->cfg_maximized) { ww->surf_w = w; ww->surf_h = h; }
     size_limits(ww);
     if (ww->configured && ww->shown && ww->surface) {
         update_vk_viewport(ww);
         attach_background(ww);
+        update_constraint(ww);   /* clip region in surface units follows the new floating size; committed right below */
         wl_surface_commit(ww->surface);
     }
     tt_wl_unlock();
     flush();
 }
 
-/* under the lock. A fixed size is taken back once the window may change size (WS_THICKFRAME, fullscreen): kept,
- * it pinned a fullscreen window to its old floating size (bug: SDL's borderless fullscreen stayed a floating window) */
-void tt_wl::size_limits(struct tt_wl_window *ww)
+/* under the lock. A fixed size is taken back once the window may change size (WS_THICKFRAME, fullscreen, maximized):
+ * kept, it pinned a fullscreen window to its old floating size (bug: SDL's borderless fullscreen stayed floating) */
+bool tt_wl::size_limits(struct tt_wl_window *ww)
 {
-    bool fixed = !ww->resizable && !ww->fullscreen;
-    if (!ww->top || (!fixed && !ww->size_fixed)) return;
+    if (!ww->top) return false;
+    bool fixed = !ww->resizable && !ww->fullscreen && !ww->maximized && !ww->cfg_fullscreen && !ww->cfg_maximized;
     int w = fixed ? ww->app_w : 0, h = fixed ? ww->app_h : 0;
+    if (w == ww->fixed_w && h == ww->fixed_h) return false;
     xdg_toplevel_set_min_size(ww->top, w, h); xdg_toplevel_set_max_size(ww->top, w, h);
-    ww->size_fixed = fixed;
+    ww->fixed_w = w; ww->fixed_h = h;
+    return true;
 }
 void tt_wl_get_client_size(struct tt_wl_window *ww, int *w, int *h) { *w = ww->app_w; *h = ww->app_h; }
 void tt_wl_set_content_offset(struct tt_wl_window *ww, int x, int y)
@@ -405,7 +410,7 @@ void tt_wl_set_content_offset(struct tt_wl_window *ww, int x, int y)
     if (!ww || (ww->content_x == x && ww->content_y == y)) return;
     tt_wl_lock();
     ww->content_x = x; ww->content_y = y;
-    if (ww->configured && ww->shown && ww->surface && ww->vk_sub) { update_vk_viewport(ww); wl_surface_commit(ww->surface); }
+    if (ww->configured && ww->shown && ww->surface && ww->vk_sub) { update_vk_viewport(ww); update_constraint(ww); wl_surface_commit(ww->surface); }
     tt_wl_unlock();
     flush();
 }
@@ -438,9 +443,10 @@ uint32_t tt_wl_set_fullscreen(struct tt_wl_window *ww, bool fs, int monitor)
     tt_wl_lock();
     ww->fullscreen = fs;
     if (ww->top && !fs_refuse_test) {
+        /* min/max size is double-buffered while set_fullscreen is immediate: lift fixed limits before asking */
+        if (fs && size_limits(ww) && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
         if (fs) xdg_toplevel_set_fullscreen(ww->top, (struct wl_output *)tt_wl_monitor(monitor)->output);
-        else xdg_toplevel_unset_fullscreen(ww->top);
-        size_limits(ww);
+        else xdg_toplevel_unset_fullscreen(ww->top);   /* xdg_configure restores fixed limits once unfullscreened */
     }
     do fs_seq++; while (!(fs_seq & 0x0FFFFFFF));
     ww->fs_req = fs_seq; ww->fs_req_ns = mono_ns();
@@ -470,7 +476,12 @@ void tt_wl_set_maximized(struct tt_wl_window *ww, bool m)
     if (!ww) return;
     tt_wl_lock();
     ww->maximized = m;   /* until the compositor's configure says otherwise; a later mapping asks again */
-    if (ww->top) { if (m) xdg_toplevel_set_maximized(ww->top); else xdg_toplevel_unset_maximized(ww->top); }
+    if (ww->top) {
+        /* min/max size is double-buffered while set_maximized is immediate: lift fixed limits before asking */
+        if (m && size_limits(ww) && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
+        if (m) xdg_toplevel_set_maximized(ww->top);
+        else xdg_toplevel_unset_maximized(ww->top);   /* xdg_configure restores fixed limits once unmaximized */
+    }
     tt_wl_unlock();
     flush();
 }
@@ -543,7 +554,6 @@ void tt_wl::ensure_vk_surface(struct tt_wl_window *ww)
         update_vk_viewport(ww);
         if (ww->configured && ww->shown) wl_surface_commit(ww->surface);
         pres_request(ww, true);
-        update_constraint();   /* the pointer is on the content surface now: a lock or confinement goes there */
     }
 }
 /* TITANIA_ALLOW_TEARING: async presentation for what Titania presents itself on the content surface
@@ -671,6 +681,7 @@ static void *content_surface(struct tt_wl_window *ww, void **display, bool wsi)
      * a protocol error. GL surfaces are never given back, so they count for good. */
     ww->local_presenters++;   /* the channels of other processes on the window see it (xwindow.cpp) */
     if (ww->syncobj) { wp_linux_drm_syncobj_surface_v1_destroy(ww->syncobj); ww->syncobj = NULL; }
+    update_constraint();   /* the pointer is on the content surface now: a lock or confinement goes there */
     *display = wl.display;
     struct wl_surface *s = ww->vk_surface;
     tt_wl_unlock();
@@ -686,13 +697,15 @@ void tt_wl_vulkan_surface_gone(struct tt_wl_window *ww, void *wls)
     tt_wl_lock();
     tt_wl_window::vk_extra *x = ww->vk_extras;
     while (x && x->s != wls) x = x->next;
+    bool changed = x != NULL;
     if (x) destroy_extra(ww, x);
     else {
         if (ww->local_presenters > 0) ww->local_presenters--;
         if (ww->wsi_surfaces > 0) ww->wsi_surfaces--;
+        if (!ww->local_presenters && !ww->remote_content) { update_constraint(); changed = true; }
     }
     tt_wl_unlock();
-    if (x) flush();
+    if (changed) flush();
 }
 /* a swapchain on wls presents: its content surface goes above the others (only when it is not on top
  * already: nothing in the steady state) */

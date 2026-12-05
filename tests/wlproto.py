@@ -10,6 +10,8 @@ that title (titles identify the windows, so a toplevel made again without its ti
                 is unmapped or destroyed (and not restored when it maps again)
   max=0|1 fs=0|1 app=<app id>   set_maximized/set_fullscreen/set_app_id on this toplevel object
   fixed=0|1     set_min_size equal to set_max_size and not 0x0 (a fixed-size toplevel)
+  style_delta=N style/size-limit/decoration requests on this toplevel since the previous check (resets counter)
+  content_src=0|1  any non-unset wp_viewport.set_source sent on a content subsurface of this toplevel
   dialog=0|1 modal=0|1   xdg_dialog_v1 on it, set_modal (only checked when xdg_wm_dialog_v1 is bound)
 A set_parent that would make a toplevel its own ancestor (invalid_parent) fails at once.
 The program's own "FAIL ..." lines count as failures, and its "WLHINTS OK" must come.
@@ -32,6 +34,8 @@ class Top:
         self.parent = None
         self.mapped = self.max = self.fs = False
         self.min_size = self.max_size = (0, 0)
+        self.style_reqs = 0
+        self.content_src = False
         self.dialog = None
         self.modal = False
         self.alive = True
@@ -44,6 +48,9 @@ acked = set()     # xdg_surface ids with an acked configure
 surf_buf = {}     # wl_surface id -> pending attach: True buffer, False nil, None nothing
 surf_has = {}     # wl_surface id -> a buffer is committed
 dialogs = {}      # xdg_dialog_v1 id -> Top
+decos = {}        # zxdg_toplevel_decoration_v1 id -> Top
+sub_parent = {}   # wl_surface id (subsurface) -> parent wl_surface id
+vp_surf = {}      # wp_viewport id -> wl_surface id
 dialog_mgr = False
 
 
@@ -108,6 +115,14 @@ def check(line):
             got = t.app
         elif k == 'fixed':
             got = '1' if t.min_size == t.max_size != (0, 0) else '0'
+        elif k == 'style_mark':
+            t.style_reqs = 0
+            continue
+        elif k == 'style_delta':
+            got = str(t.style_reqs)
+            t.style_reqs = 0
+        elif k == 'content_src':
+            got = '1' if t.content_src else '0'
         elif k in ('dialog', 'modal'):
             if not dialog_mgr:
                 continue
@@ -162,6 +177,27 @@ for raw in sys.stdin:
                 unmap(t)
             elif t.xdg in acked:
                 t.mapped = True
+    elif iface == 'wl_subcompositor' and req == 'get_subsurface':
+        sub_parent[a[1][1]] = a[2][1]
+    elif iface == 'wp_viewporter' and req == 'get_viewport':
+        vp_surf[a[0][1]] = a[1][1]
+    elif iface == 'wp_viewport' and req == 'set_source':
+        sid = vp_surf.get(oid)
+        psid = sub_parent.get(sid) if sid is not None else None
+        vals = [float(x) for x in re.findall(r'-?\d+(?:\.\d+)?', rest)[:4]]
+        if psid is not None and vals != [-1.0, -1.0, -1.0, -1.0]:
+            t = top_of_surface(psid)
+            if t:
+                t.content_src = True
+    elif iface == 'zxdg_decoration_manager_v1' and req == 'get_toplevel_decoration':
+        t = tops.get(a[1][1])
+        if t:
+            decos[a[0][1]] = t
+    elif iface == 'zxdg_toplevel_decoration_v1' and oid in decos:
+        if req == 'set_mode':
+            decos[oid].style_reqs += 1
+        elif req == 'destroy':
+            decos.pop(oid, None)
     elif iface == 'xdg_toplevel' and oid in tops:
         t = tops[oid]
         if req == 'set_title':
@@ -170,18 +206,23 @@ for raw in sys.stdin:
             t.app = rest.strip().strip('"')
         elif req == 'set_maximized':
             t.max = True
+            t.style_reqs += 1
         elif req == 'unset_maximized':
             t.max = False
+            t.style_reqs += 1
         elif req == 'set_fullscreen':
             t.fs = True
+            t.style_reqs += 1
         elif req == 'unset_fullscreen':
             t.fs = False
+            t.style_reqs += 1
         elif req in ('set_min_size', 'set_max_size'):
             v = tuple(int(x) for x in re.findall(r'-?\d+', rest)[:2])
             if req == 'set_min_size':
                 t.min_size = v
             else:
                 t.max_size = v
+            t.style_reqs += 1
         elif req == 'set_parent':
             p = tops.get(a[0][1]) if a and a[0] else None
             if p is not None and t in ancestors(p):

@@ -266,6 +266,7 @@ bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, voi
         if (f && f->shown && wl.presentation)
             wp_presentation_feedback_add_listener(wp_presentation_feedback(wl.presentation, ww->vk_surface), &remote_shown_listener, new remote_shown{ f->shown, f->shown_data });
         wl_surface_commit(ww->vk_surface);
+        if (!ww->remote_content) { ww->remote_content = true; update_constraint(); }
     }
     bool told = on && f && f->shown && wl.presentation;
     tt_wl_unlock();
@@ -358,8 +359,14 @@ static bool embed_view(struct tt_wl_embed *e)
         double x0 = e->vis.left * fx, y0 = e->vis.top * fy, x1 = e->vis.right * fx, y1 = e->vis.bottom * fy;
         x0 = std::max(0.0, std::min(x0, (double)e->bw)); x1 = std::max(x0, std::min(x1, (double)e->bw));
         y0 = std::max(0.0, std::min(y0, (double)e->bh)); y1 = std::max(y0, std::min(y1, (double)e->bh));
-        if (x1 - x0 < 1.0 / 256 || y1 - y0 < 1.0 / 256) return false;
-        wp_viewport_set_source(e->vp, wl_fixed_from_double(x0), wl_fixed_from_double(y0), wl_fixed_from_double(x1 - x0), wl_fixed_from_double(y1 - y0));
+        /* convert endpoints to wl_fixed_t before differencing so rounding can never push x0 + w past bw/bh */
+        wl_fixed_t max_w = wl_fixed_from_int(e->bw), max_h = wl_fixed_from_int(e->bh);
+        wl_fixed_t fx0 = std::clamp(wl_fixed_from_double(x0), (wl_fixed_t)0, max_w);
+        wl_fixed_t fx1 = std::clamp(wl_fixed_from_double(x1), fx0, max_w);
+        wl_fixed_t fy0 = std::clamp(wl_fixed_from_double(y0), (wl_fixed_t)0, max_h);
+        wl_fixed_t fy1 = std::clamp(wl_fixed_from_double(y1), fy0, max_h);
+        if (fx1 <= fx0 || fy1 <= fy0) return false;
+        wp_viewport_set_source(e->vp, fx0, fy0, fx1 - fx0, fy1 - fy0);
         wp_viewport_set_destination(e->vp, dw, dh);
     } else if (vw != pw || vh != ph || e->bw != pw || e->bh != ph) return false;   /* no clipping without wp_viewport: only whole frames */
     return true;

@@ -12,7 +12,8 @@ void tt_user32::update_pointer_mode(void)
 {
     /* mouse-look heuristic: hidden cursor + (clip or warp) => lock the pointer, run a virtual cursor; so is a clip to one
      * pixel (SDL's relative mouse mode), the cursor cannot move */
-    LONG clip_w = clip_rect.right - clip_rect.left, clip_h = clip_rect.bottom - clip_rect.top;
+    int64_t clip_w = (int64_t)clip_rect.right - (int64_t)clip_rect.left;
+    int64_t clip_h = (int64_t)clip_rect.bottom - (int64_t)clip_rect.top;
     bool pinned = clip_active && clip_w >= 0 && clip_w <= 1 && clip_h >= 0 && clip_h <= 1;
     bool lock = ((cursor_hidden() && (clip_active || pointer_locked)) || pinned) && active_hwnd;
     lock = lock || (dinput_exclusive_mouse && active_hwnd);              /* DISCL_EXCLUSIVE | DISCL_FOREGROUND mouse */
@@ -24,7 +25,10 @@ void tt_user32::update_pointer_mode(void)
     tt_window *cw = clip_active ? tt_window_get(active_hwnd) : NULL;
     if (cw && cw->wl) {
         LONG ox, oy; surface_origin(cw, &ox, &oy);
-        RECT r = { clip_rect.left - ox, clip_rect.top - oy, clip_rect.right - ox, clip_rect.bottom - oy };
+        auto sat_sub = [](LONG a, LONG b) -> LONG {
+            return (LONG)std::clamp((int64_t)a - (int64_t)b, (int64_t)INT32_MIN, (int64_t)INT32_MAX);
+        };
+        RECT r = { sat_sub(clip_rect.left, ox), sat_sub(clip_rect.top, oy), sat_sub(clip_rect.right, ox), sat_sub(clip_rect.bottom, oy) };
         tt_wl_pointer_confine(cw, &r);
     } else tt_wl_pointer_confine(NULL, NULL);
     if (lock == pointer_locked) return;
@@ -33,7 +37,7 @@ void tt_user32::update_pointer_mode(void)
          * the cursor is now (the lock hint, warped there on unlock), not where it was locked or last
          * set. Unlocks the compositor makes (focus loss) never come here and warp nothing. */
         tt_window *t = cursor_root();
-        if (t && t->wl) { LONG ox, oy; surface_origin(t, &ox, &oy); tt_wl_warp_pointer(t->wl, cursor_pos.x - ox, cursor_pos.y - oy); }
+        if (t && t->wl) { LONG ox, oy; surface_origin(t, &ox, &oy); tt_wl_warp_pointer(t->wl, (double)cursor_pos.x - ox, (double)cursor_pos.y - oy); }
     }
     pointer_locked = lock; tt_wl_pointer_lock(lock);
 }
@@ -240,7 +244,7 @@ static void cursor_moved(POINT old)
     track_motion();
     if (old.x == cursor_pos.x && old.y == cursor_pos.y) return;
     tt_window *t = cursor_root();
-    if (t && t->wl) { LONG ox, oy; surface_origin(t, &ox, &oy); tt_wl_warp_pointer(t->wl, cursor_pos.x - ox, cursor_pos.y - oy); }
+    if (t && t->wl) { LONG ox, oy; surface_origin(t, &ox, &oy); tt_wl_warp_pointer(t->wl, (double)cursor_pos.x - ox, (double)cursor_pos.y - oy); }
     post_mouse(t, WM_MOUSEMOVE, 0);
 }
 WINAPI BOOL tt_user32::tt_SetCursorPos(int x, int y)
