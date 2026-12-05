@@ -383,7 +383,7 @@ static uint8_t *ntdll_stubs, *win32u_stubs;
 static bool is_stub_base(const uint8_t *at) { return at == __atomic_load_n(&ntdll_stubs, __ATOMIC_ACQUIRE) || at == __atomic_load_n(&win32u_stubs, __ATOMIC_ACQUIRE); }
 /* instrcb.cpp: ntdll's system call stubs (NULL: none, the Nt exports are the builtins) */
 uint8_t *tt_ntdll_stubs(void) { return __atomic_load_n(&ntdll_stubs, __ATOMIC_ACQUIRE); }
-extern "C" { uintptr_t tt_raise_return_pc; uintptr_t tt_ntdll_fault_pc; }   /* src/seh.cpp */
+extern "C" { uintptr_t tt_raise_return_pc; uintptr_t tt_ntdll_fault_pc; uintptr_t tt_ntdll_userbp_pc; uintptr_t tt_ntdll_dbgbp_pc; }   /* src/seh.cpp, src/debugapi.cpp */
 extern "C" void *tt_instr_continue;   /* src/instrcb.cpp */
 extern "C" void *tt_instr_kued;       /* src/seh.cpp */
 extern "C" void *tt_instr_kuad;       /* src/instrcb.cpp */
@@ -1147,6 +1147,8 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
             mprotect(ptrs, 0x1000, PROT_READ);
             __atomic_store_n(&tt_ntdll_fault_pc, (uintptr_t)(at + NT_BODY_RET_OFF), __ATOMIC_RELEASE);
+            __atomic_store_n(&tt_ntdll_userbp_pc, (uintptr_t)(at + NT_BODY_USERBP_OFF), __ATOMIC_RELEASE);
+            __atomic_store_n(&tt_ntdll_dbgbp_pc, (uintptr_t)(at + NT_BODY_DBGBP_OFF), __ATOMIC_RELEASE);
             __atomic_store_n(&tt_instr_kued, (void *)(at + NT_BODY_KUED_OFF), __ATOMIC_RELEASE);
             __atomic_store_n(&tt_instr_kuad, (void *)(at + NT_BODY_KUAD_OFF), __ATOMIC_RELEASE);
             __atomic_store_n(&tt_instr_ldr, (void *)(at + NT_BODY_LDR_OFF), __ATOMIC_RELEASE);

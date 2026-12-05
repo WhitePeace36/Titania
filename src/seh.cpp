@@ -1314,7 +1314,7 @@ static size_t crash_append_hex2(char *buf, size_t cap, size_t pos, uint8_t v)
     if (pos + 2 < cap) { buf[pos++] = hx[v >> 4]; buf[pos++] = hx[v & 15]; }
     return pos;
 }
-static void crash_write_line(int fd, const char *text, size_t n)
+static void crash_write_line(int fd, const char *text, size_t n, bool dup_stderr = false)
 {
     char out[640];
     size_t p = 0;
@@ -1325,33 +1325,43 @@ static void crash_write_line(int fd, const char *text, size_t n)
     if (n > room) n = room;
     if (n) { memcpy(out + p, text, n); p += n; }
     out[p++] = '\n';
-    if (write(fd, out, p) < 0) {}
+    if (write(fd >= 0 ? fd : 2, out, p) < 0) {}
+    if (dup_stderr && fd >= 0 && fd != 2 && write(2, out, p) < 0) {}
 }
 
-static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc, bool pe_thread);
-static void reraise_sigabrt(void)
+static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc, bool pe_thread, bool phase2);
+static void reraise_sigabrt(bool force_dfl)
 {
-    struct sigaction dfl = {};
-    dfl.sa_handler = SIG_DFL;
-    sigemptyset(&dfl.sa_mask);
-    sigaction(SIGABRT, &dfl, NULL);
+    const struct sigaction &prev = prev_actions[SIGABRT];
+    bool has_prev = !force_dfl && ((prev.sa_flags & SA_SIGINFO)
+        ? (prev.sa_sigaction != NULL)
+        : (prev.sa_handler != SIG_DFL && prev.sa_handler != SIG_IGN));
+    if (has_prev) {
+        sigaction(SIGABRT, &prev, NULL);
+    } else {
+        struct sigaction dfl = {};
+        dfl.sa_handler = SIG_DFL;
+        sigemptyset(&dfl.sa_mask);
+        sigaction(SIGABRT, &dfl, NULL);
+    }
     sigset_t set;
     sigemptyset(&set);
     sigaddset(&set, SIGABRT);
     sigprocmask(SIG_UNBLOCK, &set, NULL);
     syscall(SYS_tgkill, getpid(), (pid_t)syscall(SYS_gettid), SIGABRT);
-    _exit(128 + SIGABRT);
+    if (!has_prev) _exit(128 + SIGABRT);
 }
 static void fault_handler(int sig, siginfo_t *si, void *ucv)
 {
     ucontext_t *uc = ((ucontext_t*)ucv);
     DWORD64 pc = uc->uc_mcontext.gregs[REG_RIP];
-    /* the stop handler's walk of libc's frames met a wrong unwind table (process.cpp) */
-    { extern __thread sigjmp_buf *tt_unwind_guard; if (tt_unwind_guard) tt_real_siglongjmp(*tt_unwind_guard, 1); }
+    /* the stop handler's walk of libc's frames met a wrong unwind table (process.cpp);
+     * memory faults only so SIGABRT is never swallowed by siglongjmp */
+    { extern __thread sigjmp_buf *tt_unwind_guard; if (tt_unwind_guard && (sig == SIGSEGV || sig == SIGBUS)) tt_real_siglongjmp(*tt_unwind_guard, 1); }
     /* Re-entrancy guard (SA_NODEFER is set): checked before tt_vm_fault/lookup_entry/host chain so a
      * secondary fault during fatal crash logging never takes locks or enters Windows SEH dispatch. */
     if (in_fatal_crash) {
-        if (sig == SIGABRT) reraise_sigabrt();
+        if (sig == SIGABRT) reraise_sigabrt(true);
         if (sig == SIGSEGV || sig == SIGBUS) {
             if (pc == (DWORD64)(uintptr_t)tt_peek_fault) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
             if (uintptr_t r = tt_peek_resume((uintptr_t)pc)) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)r; return; }
@@ -1373,8 +1383,12 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);    /* async-signal-safe: is this a Titania thread? */
     bool pe_thread = gs != 0;
     if (sig == SIGABRT) {
-        log_host_crash(sig, si, uc, pe_thread);
-        reraise_sigabrt();
+        /* Strictly async-signal-safe Phase 1 only: SIGABRT frequently originates inside glibc
+         * malloc/loader locks where dladdr/_Unwind_Backtrace would deadlock. */
+        log_host_crash(sig, si, uc, pe_thread, /*phase2=*/false);
+        reraise_sigabrt(false);
+        in_fatal_crash = 0;
+        return;
     }
     void *fault_addr = si->si_addr;
     /* a guard page (PAGE_GUARD) or the end of the thread's stack: kernel32.cpp lifts the protection. That comes
@@ -1455,7 +1469,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         extern bool tt_signal_host_chain(int sig, siginfo_t *si, void *ucv);
         if (tt_signal_host_chain(sig, si, ucv)) return;
         /* fault in host code: log even on !pe_thread host threads, then fall back to previous/default action */
-        if (tt_debug) log_host_crash(sig, si, uc, pe_thread);
+        if (tt_debug) log_host_crash(sig, si, uc, pe_thread, /*phase2=*/true);
         sigaction(sig, &prev_actions[sig], NULL);
         return;
     }
@@ -1694,20 +1708,30 @@ static void stackdump_handler(int sig, siginfo_t *si, void *ucv)
     tt_log("%s\n", line);
 }
 static volatile sig_atomic_t fatal_crash_sig;
+static int crash_phase2_busy;
 static void crash_timeout_handler(int)
 {
     static const char msg[] = "titania: host crash backtrace timed out, aborting\n";
     int fd = tt_process::tt_log_fd_cached();
     if (fd >= 0 && fd != 2 && write(fd, msg, sizeof msg - 1) < 0) {}
     if (write(2, msg, sizeof msg - 1) < 0) {}
-    _exit(128 + (int)fatal_crash_sig);
+    int s = (int)fatal_crash_sig;
+    if (s <= 0) s = SIGABRT;
+    struct sigaction dfl = {};
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(s, &dfl, NULL);
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, s);
+    sigprocmask(SIG_UNBLOCK, &set, NULL);
+    syscall(SYS_tgkill, getpid(), (pid_t)syscall(SYS_gettid), s);
+    _exit(128 + s);
 }
-static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc, bool pe_thread)
+static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc, bool pe_thread, bool phase2)
 {
     in_fatal_crash = 1;
-    fatal_crash_sig = sig;
     int fd = tt_process::tt_log_fd_cached();
-    if (fd < 0) fd = 2;
     const greg_t *g = uc->uc_mcontext.gregs;
     DWORD64 pc = (DWORD64)g[REG_RIP];
     DWORD64 rsp = (DWORD64)g[REG_RSP];
@@ -1727,7 +1751,7 @@ static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc, bool pe_threa
         p = crash_append_hex(buf, sizeof buf, p, (uint64_t)g[REG_ERR]);
         p = crash_append_str(buf, sizeof buf, p, " rsp=0x");
         p = crash_append_hex(buf, sizeof buf, p, rsp);
-        crash_write_line(fd, buf, p);
+        crash_write_line(fd, buf, p, /*dup_stderr=*/true);
     }
     size_t w0 = 0, w1 = 0;
     if (pc >= 0x10000 && tt_seh_safe_read((uintptr_t)pc, &w0, sizeof w0)) {
@@ -1755,7 +1779,9 @@ static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc, bool pe_threa
         crash_write_line(fd, buf, p);
     }
     if (pe_thread) { extern void tt_relay_dump(int n); tt_relay_dump(120); }   /* no-op unless relay ring is active */
-    /* Phase 2 (best-effort symbol/backtrace): guard against _dl_load_lock deadlock with a 2s SIGALRM failsafe. */
+    if (!phase2 || __atomic_exchange_n(&crash_phase2_busy, 1, __ATOMIC_ACQ_REL)) return;
+    fatal_crash_sig = sig;
+    /* Phase 2 (best-effort symbol/backtrace): serialized process-wide and guarded with a 2s SIGALRM failsafe. */
     struct sigaction alrm_sa = {}, prev_alrm = {};
     alrm_sa.sa_handler = crash_timeout_handler;
     alrm_sa.sa_flags = SA_ONSTACK;
@@ -1794,6 +1820,7 @@ static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc, bool pe_threa
     tt_log("%s\n", line);
     alarm(0);
     sigaction(SIGALRM, &prev_alrm, NULL);
+    __atomic_store_n(&crash_phase2_busy, 0, __ATOMIC_RELEASE);
 }
 void tt_dump_thread_stacks(void)
 {

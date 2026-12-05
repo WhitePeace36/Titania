@@ -416,13 +416,20 @@ void capture(CONTEXT *c)
     static void *slot; cap_t cap = (cap_t)tt_cached_builtin(&slot, "kernel32", "RtlCaptureContext");
     if (cap) cap(c);
 }
+static void *ntdll_export(const char *name)
+{
+    if (tt_module *nt = tt_find_module_by_name("ntdll")) {
+        if (void *p = tt_get_proc_address(nt, name, 0)) return p;
+    }
+    return tt_builtin_lookup("ntdll", name);
+}
 /* the initial breakpoint and a break-in's: an int3 in DbgBreakPoint as the debugger sees it; nothing happens either
  * way (LdrpDoDebuggerBreak and DbgUiRemoteBreakin catch it) */
 void report_breakpoint(void)
 {
     alignas(16) CONTEXT c;
     capture(&c);
-    uintptr_t bp = (uintptr_t)tt_builtin_lookup("ntdll", "DbgBreakPoint");
+    uintptr_t bp = (uintptr_t)ntdll_export("DbgBreakPoint");
     EXCEPTION_RECORD rec = {};
     rec.ExceptionCode = 0x80000003; rec.ExceptionAddress = (void *)bp; rec.NumberParameters = 1;
     set_pc(&c, bp + 1);
@@ -434,7 +441,7 @@ void report_breakpoint(void)
 DWORD breakin(void)
 {
     if (!tt_dbg_on) return 0;
-    void *start = tt_builtin_lookup("ntdll", "DbgUiRemoteBreakin");   /* (a program that patched it gets its patch) */
+    void *start = ntdll_export("DbgUiRemoteBreakin");   /* (a program that patched it gets its patch) */
     DWORD err = ERROR_PROC_NOT_FOUND;
     HANDLE h = start ? tt_thread_create_native(start, NULL, &err) : NULL;
     if (!h) return err;
@@ -1576,9 +1583,18 @@ asm(".text\n.p2align 4\n"
 extern "C" void WINAPI tt_DbgUserBreakPoint(void);
 extern "C" void WINAPI tt_DbgBreakPoint(void);
 
+#ifdef __x86_64__
+extern "C" uintptr_t tt_ntdll_userbp_pc, tt_ntdll_dbgbp_pc;
+#endif
 bool tt_is_dbg_bp_addr(uintptr_t pc)
 {
-    return pc == (uintptr_t)tt_DbgUserBreakPoint || pc == (uintptr_t)tt_DbgBreakPoint;
+    if (pc == (uintptr_t)tt_DbgUserBreakPoint || pc == (uintptr_t)tt_DbgBreakPoint) return true;
+#ifdef __x86_64__
+    uintptr_t u = __atomic_load_n(&tt_ntdll_userbp_pc, __ATOMIC_ACQUIRE);
+    uintptr_t d = __atomic_load_n(&tt_ntdll_dbgbp_pc, __ATOMIC_ACQUIRE);
+    if ((u && pc == u) || (d && pc == d)) return true;
+#endif
+    return false;
 }
 
 /* Close TEB::DbgSsReserved[1] on thread exit so debug objects never leak and DebugSetProcessKillOnExit fires */

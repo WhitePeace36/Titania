@@ -471,6 +471,22 @@ static WINAPI NTSTATUS tt_RtlFindMessage(HMODULE hmod, ULONG type, ULONG lang, U
             bool sys = !strcmp(m->name, "kernel32.dll") || !strcmp(m->name, "kernelbase.dll");
             if (!nt && !sys) return ST_RES_TYPE;
             if (!english_ok(lang)) return ST_RES_LANG;
+            /* Prefer the real in-image .rsrc RT_MESSAGETABLE so returned pointers lie within [hmod, hmod + SizeOfImage) */
+            auto ldr_find = (NTSTATUS (WINAPI *)(HMODULE, const LDR_RESOURCE_INFO_FM *, ULONG, void **))tt_builtin_lookup("ntdll", "LdrFindResource_U");
+            auto ldr_acc  = (NTSTATUS (WINAPI *)(HMODULE, const void *, void **, ULONG *))tt_builtin_lookup("ntdll", "LdrAccessResource");
+            if (ldr_find && ldr_acc) {
+                LDR_RESOURCE_INFO_FM info = { 11, 1, 0x0409 };
+                void *rsrc = nullptr, *ptr = nullptr;
+                ULONG res_size = 0;
+                if (ldr_find(hmod, &info, 3, &rsrc) == 0 && ldr_acc(hmod, rsrc, &ptr, &res_size) == 0) {
+                    const MESSAGE_RESOURCE_ENTRY_ *ent = find_message_entry((const uint8_t *)ptr, res_size, msg_id);
+                    if (!ent && sys && (msg_id & 0xFFFF0000u) == 0x80070000u)
+                        ent = find_message_entry((const uint8_t *)ptr, res_size, msg_id & 0xFFFFu);
+                    if (!ent) return ST_MSG_NOT_FOUND;
+                    *ret = ent;
+                    return 0;
+                }
+            }
             const char *txt = nt ? table_find(ntdll_messages, sizeof ntdll_messages / sizeof *ntdll_messages, msg_id) : system_message(msg_id);
             if (!txt) return ST_MSG_NOT_FOUND;
             const MESSAGE_RESOURCE_ENTRY_ *ent = builtin_message_entry(txt);

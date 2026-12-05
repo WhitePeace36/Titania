@@ -1554,6 +1554,8 @@ static ULONG handle_granted_access(HANDLE h, const tt_object *o)
 static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret)
 {
     struct SYS_HANDLE_ENTRY_ {
+        /* Intentional Wine/Linux 32-bit PID layout (occupies NT's USHORT UniqueProcessId +
+         * USHORT CreatorBackTraceIndex) so Linux PIDs > 65535 fit; low 16 bits match. */
         ULONG UniqueProcessId;
         BYTE ObjectTypeIndex;
         BYTE HandleAttributes;
@@ -1898,6 +1900,22 @@ static WINAPI NTSTATUS_ tt_NtProtectVirtualMemory(HANDLE p, void **base, SIZE_T 
         if (err == ERROR_INVALID_PARAMETER) return (NTSTATUS_)0xC0000045;   /* SEC_NO_CHANGE */
         if (err) return tt_vm_status(err, TT_VM_PROTECT);
         out_old = (ULONG)o;
+    }
+    if (!pid) {
+        /* If protection just removed write access or installed PAGE_GUARD on pages holding the
+         * output pointers, fail with STATUS_ACCESS_VIOLATION instead of faulting in host code or
+         * consuming the new PAGE_GUARD. */
+        DWORD bp = prot & 0xFF;
+        bool denies_write = (prot & 0x100 /* PAGE_GUARD */) ||
+                            (bp != 0x04 && bp != 0x08 && bp != 0x40 && bp != 0x80);
+        if (denies_write) {
+            auto overlaps = [&](const void *ptr, size_t n) {
+                uintptr_t a = (uintptr_t)ptr, e = a + n;
+                return e > aligned_base && a < aligned_base + aligned_size;
+            };
+            if (overlaps(base, sizeof *base) || overlaps(size, sizeof *size) || overlaps(old, sizeof *old))
+                return ST_ACCESS_VIOLATION;
+        }
     }
     void *wb_base = (void *)aligned_base;
     memcpy(base, &wb_base, sizeof wb_base);

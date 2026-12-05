@@ -199,10 +199,11 @@ char *tt_win_to_unix(const char *win)
     if (!strncmp(s, "//?/", 4) || !strncmp(s, "//./", 4)) s += 4;
     else if (!strncmp(s, "/?\?/", 4)) { s += 4; verbatim = true; }
     /* "\\?\GLOBALROOT\..." / "\??\GLOBALROOT\..." (NT object namespace root): strip GLOBALROOT and
-     * optional "\??\" / "\DosDevices\" prefix so drive letters, Volume{G}, and Device\HarddiskVolumeN resolve */
+     * optional "\??\" / "\GLOBAL??\" / "\DosDevices\" prefix so drive letters, Volume{G}, and Device\HarddiskVolumeN resolve */
     if (s != tmp && !strncasecmp(s, "GLOBALROOT/", 11)) {
         s += 11;
         if (!strncasecmp(s, "?\?/", 3)) s += 3;
+        else if (!strncasecmp(s, "GLOBAL?\?/", 9)) s += 9;
         else if (!strncasecmp(s, "DosDevices/", 11)) s += 11;
     }
     /* "\Device\HarddiskVolumeN\..." (bare or under \\?\GLOBALROOT\): reverse-map via tt_fp::nt_volume() */
