@@ -688,7 +688,10 @@ static WINAPI DWORD tt_MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, DW
             if (r == WAIT_TIMEOUT) r = WAIT_OBJECT_0 + n;
         } else
             r = tt_wait_ex(n, hs, all, wait, alertable, msgwait_ready);
-        if (r == WAIT_OBJECT_0 + n && !msgwait_ready_ex(false)) { drain_internal(q); continue; }   /* only Titania's own */
+        if (r == WAIT_OBJECT_0 + n) {
+            if (queue_wake_bits(q) & QS_INTERNAL_) drain_internal(q);
+            if (!msgwait_ready_ex(false)) continue;   /* only Titania's own */
+        }
         if (r == WAIT_TIMEOUT && timer_cut) continue;
         break;
     }
