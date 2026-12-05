@@ -46,36 +46,51 @@ struct bytes {
 };
 template <class T> bool rd(const bytes &f, size_t off, T *v) { if (off > f.size() || sizeof(T) > f.size() - off) return false; memcpy(v, f.data() + off, sizeof(T)); return true; }
 /* the file offset of an RVA */
-bool rva_to_off(const bytes &f, uint32_t sec_off, int nsec, uint32_t rva, size_t *off)
+bool rva_to_off(const bytes &f, size_t sec_off, int nsec, uint32_t rva, size_t *off)
 {
     for (int i = 0; i < nsec; i++) {
         uint32_t vaddr, vsize, raw, rawsize;
+        if ((size_t)i * 40 > f.size() || sec_off > f.size() - (size_t)i * 40) return false;
         size_t s = sec_off + (size_t)i * 40;
         if (!rd(f, s + 12, &vaddr) || !rd(f, s + 8, &vsize) || !rd(f, s + 20, &raw) || !rd(f, s + 16, &rawsize)) return false;
         uint32_t size = vsize > rawsize ? vsize : rawsize;
-        if (rva >= vaddr && rva < vaddr + size) { *off = raw + (rva - vaddr); return true; }
+        if (rva >= vaddr && rva - vaddr < size) {
+            uint64_t o = (uint64_t)raw + (uint64_t)(rva - vaddr);
+            if (o > f.size()) return false;
+            *off = (size_t)o;
+            return true;
+        }
     }
     return false;
 }
 bool version_resource(const bytes &f, std::vector<uint8_t> &out)
 {
     uint32_t pe; uint16_t nsec, optsize, magic;
-    if (f.size() < 64 || f[0] != 'M' || f[1] != 'Z' || !rd(f, 0x3C, &pe) || !rd(f, pe + 6, &nsec) || !rd(f, pe + 20, &optsize) || !rd(f, pe + 24, &magic)) return false;
-    size_t dd = pe + 24 + (magic == 0x20B ? 112 : 96);   /* the data directories */
+    if (f.size() < 64 || f[0] != 'M' || f[1] != 'Z' || !rd(f, 0x3C, &pe)) return false;
+    size_t pe_s = pe;
+    if (pe_s > f.size() || f.size() - pe_s < 26 || !rd(f, pe_s + 6, &nsec) || !rd(f, pe_s + 20, &optsize) || !rd(f, pe_s + 24, &magic)) return false;
+    size_t dd_off = 24 + (magic == 0x20B ? 112 : 96);
+    if (f.size() - pe_s < dd_off + 24) return false;
+    size_t dd = pe_s + dd_off;   /* the data directories */
     uint32_t res_rva, res_size;
     if (!rd(f, dd + 2 * 8, &res_rva) || !rd(f, dd + 2 * 8 + 4, &res_size) || !res_rva) return false;
-    uint32_t sec_off = pe + 24 + optsize;
+    if (f.size() - pe_s < (size_t)24 + optsize) return false;
+    size_t sec_off = pe_s + 24 + optsize;
     size_t root;
     if (!rva_to_off(f, sec_off, nsec, res_rva, &root)) return false;
     /* type 16 (RT_VERSION) -> first name -> first language */
     auto find = [&](size_t dir, bool by_id, uint32_t id, size_t *child) {
         uint16_t named, ids;
-        if (!rd(f, dir + 12, &named) || !rd(f, dir + 14, &ids)) return false;
-        for (int i = 0; i < named + ids; i++) {
+        if (dir > f.size() || f.size() - dir < 16 || !rd(f, dir + 12, &named) || !rd(f, dir + 14, &ids)) return false;
+        int total = (int)named + (int)ids;
+        for (int i = 0; i < total; i++) {
             uint32_t name, data;
+            if ((size_t)i * 8 > f.size() - dir - 16) return false;
             if (!rd(f, dir + 16 + (size_t)i * 8, &name) || !rd(f, dir + 20 + (size_t)i * 8, &data)) return false;
             if (by_id && ((name & 0x80000000) || name != id)) continue;
-            *child = root + (data & 0x7FFFFFFF);
+            uint32_t rel = data & 0x7FFFFFFFu;
+            if (rel > f.size() - root) return false;
+            *child = root + rel;
             return true;
         }
         return false;
@@ -231,33 +246,51 @@ bool block_of(LPCWSTR file, std::vector<uint8_t> &out)
 }
 
 /* ---- walking the tree */
-struct view { const uint8_t *p; uint16_t len, vlen, type; const char16_t *key; const uint8_t *value; const uint8_t *children; };
+struct view { const uint8_t *p; uint16_t len, vlen, type; const uint8_t *key; size_t key_len; const uint8_t *value; size_t vbytes; const uint8_t *children; };
 bool parse(const uint8_t *p, const uint8_t *end, view *v)
 {
-    if (p + 6 > end) return false;
+    if (p > end || (size_t)(end - p) < 6) return false;
     memcpy(&v->len, p, 2); memcpy(&v->vlen, p + 2, 2); memcpy(&v->type, p + 4, 2);
-    if (v->len < 6 || p + v->len > end) return false;
-    v->p = p; v->key = (const char16_t *)(p + 6);
+    if (v->len < 6 || (size_t)v->len > (size_t)(end - p)) return false;
+    const uint8_t *node_end = p + v->len;
+    v->p = p; v->key = p + 6;
     const uint8_t *q = p + 6;
-    while (q + 1 < p + v->len && (q[0] || q[1])) q += 2;
+    bool nul_found = false;
+    while (q + 2 <= node_end) {
+        if (!q[0] && !q[1]) { nul_found = true; break; }
+        q += 2;
+    }
+    if (!nul_found) return false;
+    v->key_len = (size_t)(q - (p + 6)) / 2;
     q += 2;
-    q = p + ((q - p + 3) & ~3);
-    v->value = q;
-    size_t vbytes = v->type == 1 ? (size_t)v->vlen * 2 : v->vlen;
-    const uint8_t *c = q + vbytes;
-    v->children = p + ((c - p + 3) & ~3);
+    size_t val_off = ((size_t)(q - p) + 3) & ~(size_t)3;
+    size_t vbytes = v->type == 1 ? (size_t)v->vlen * 2 : (size_t)v->vlen;
+    if (val_off > v->len) {
+        if (vbytes) return false;
+        val_off = v->len;
+    }
+    if (vbytes > (size_t)v->len - val_off) return false;
+    v->value = p + val_off;
+    v->vbytes = vbytes;
+    size_t ch_off = (val_off + vbytes + 3) & ~(size_t)3;
+    v->children = ch_off <= v->len ? p + ch_off : node_end;
     return true;
 }
-bool key_eq(const char16_t *k, const std::u16string &want)
+bool key_eq(const view &v, const std::u16string &want)
 {
-    size_t i = 0;
-    for (; k[i] && i < want.size(); i++) if (towlower(k[i]) != towlower(want[i])) return false;
-    return !k[i] && i == want.size();
+    if (v.key_len != want.size()) return false;
+    for (size_t i = 0; i < v.key_len; i++) {
+        char16_t kc;
+        memcpy(&kc, v.key + i * 2, 2);
+        if (towlower(kc) != towlower(want[i])) return false;
+    }
+    return true;
 }
 bool query(const uint8_t *block, const std::u16string &path, const uint8_t **val, UINT *len, bool *text)
 {
     view v;
     uint16_t total; memcpy(&total, block, 2);
+    if (total < 6) return false;
     const uint8_t *end = block + total;
     if (!parse(block, end, &v)) return false;
     size_t pos = 0;
@@ -269,11 +302,13 @@ bool query(const uint8_t *block, const std::u16string &path, const uint8_t **val
         if (part.empty()) continue;
         const uint8_t *c = v.children, *cend = v.p + v.len;
         bool found = false;
-        while (c + 6 <= cend) {
+        while (c <= cend && (size_t)(cend - c) >= 6) {
             view cv;
             if (!parse(c, cend, &cv)) break;
-            if (key_eq(cv.key, part)) { v = cv; found = true; break; }
-            c += (cv.len + 3) & ~3;
+            if (key_eq(cv, part)) { v = cv; found = true; break; }
+            size_t step = ((size_t)cv.len + 3) & ~(size_t)3;
+            if (step > (size_t)(cend - c)) break;
+            c += step;
         }
         if (!found) return false;
     }
@@ -300,25 +335,29 @@ bool tt_pe_version_string(const char *unix_path, const char16_t *key, std::strin
         f.resize((size_t)hn);
         bytes h(f);
         uint32_t pe = 0, res_rva = 0; uint16_t nsec = 0, optsize = 0, magic = 0;
-        if (f[0] == 'M' && f[1] == 'Z' && rd(h, 0x3C, &pe) && rd(h, pe + 6, &nsec) && rd(h, pe + 20, &optsize) && rd(h, pe + 24, &magic)
-            && rd(h, pe + 24 + (magic == 0x20B ? 112 : 96) + 16, &res_rva) && res_rva) {
-            size_t sec_off = pe + 24 + optsize;
-            for (int i = 0; i < nsec; i++) {
-                size_t s = sec_off + (size_t)i * 40;
-                uint32_t vaddr, vsize, raw, rawsize;
-                if (!rd(h, s + 12, &vaddr) || !rd(h, s + 8, &vsize) || !rd(h, s + 20, &raw) || !rd(h, s + 16, &rawsize)) break;
-                if (res_rva < vaddr || res_rva - vaddr >= (vsize > rawsize ? vsize : rawsize)) continue;
-                /* the resource section's bytes appended to the headers; its raw pointer moved there */
-                if (!rawsize || rawsize > (32u << 20)) break;
-                size_t at = f.size();
-                f.resize(at + rawsize);
-                ssize_t r = pread(fd, f.data() + at, rawsize, raw);
-                if (r <= 0) break;
-                f.resize(at + (size_t)r);
-                uint32_t nraw = (uint32_t)at;
-                memcpy(f.data() + s + 20, &nraw, 4);
-                ok = true;
-                break;
+        if (f[0] == 'M' && f[1] == 'Z' && rd(h, 0x3C, &pe) && (size_t)pe <= h.size() && h.size() - pe >= 26 &&
+            rd(h, (size_t)pe + 6, &nsec) && rd(h, (size_t)pe + 20, &optsize) && rd(h, (size_t)pe + 24, &magic)) {
+            size_t dd_off = 24 + (magic == 0x20B ? 112 : 96);
+            if (h.size() - pe >= dd_off + 20 && rd(h, (size_t)pe + dd_off + 16, &res_rva) && res_rva && h.size() - pe >= (size_t)24 + optsize) {
+                size_t sec_off = (size_t)pe + 24 + optsize;
+                for (int i = 0; i < nsec; i++) {
+                    if ((size_t)i * 40 > h.size() || sec_off > h.size() - (size_t)i * 40) break;
+                    size_t s = sec_off + (size_t)i * 40;
+                    uint32_t vaddr, vsize, raw, rawsize;
+                    if (!rd(h, s + 12, &vaddr) || !rd(h, s + 8, &vsize) || !rd(h, s + 20, &raw) || !rd(h, s + 16, &rawsize)) break;
+                    if (res_rva < vaddr || res_rva - vaddr >= (vsize > rawsize ? vsize : rawsize)) continue;
+                    /* the resource section's bytes appended to the headers; its raw pointer moved there */
+                    if (!rawsize || rawsize > (32u << 20)) break;
+                    size_t at = f.size();
+                    f.resize(at + rawsize);
+                    ssize_t r = pread(fd, f.data() + at, rawsize, raw);
+                    if (r <= 0) break;
+                    f.resize(at + (size_t)r);
+                    uint32_t nraw = (uint32_t)at;
+                    memcpy(f.data() + s + 20, &nraw, 4);
+                    ok = true;
+                    break;
+                }
             }
         }
     }
@@ -333,30 +372,46 @@ bool tt_pe_version_string(const char *unix_path, const char16_t *key, std::strin
     if (!parse(block.data(), end, &root)) return false;
     auto child = [](const view &parent, const char16_t *want, view *found) {   /* want NULL: the first child */
         const uint8_t *c = parent.children, *cend = parent.p + parent.len;
-        while (c + 6 <= cend) {
+        while (c <= cend && (size_t)(cend - c) >= 6) {
             view cv;
             if (!parse(c, cend, &cv)) return false;
-            if (!want || key_eq(cv.key, want)) { *found = cv; return true; }
-            c += (cv.len + 3) & ~3;
+            if (!want || key_eq(cv, want)) { *found = cv; return true; }
+            size_t step = ((size_t)cv.len + 3) & ~(size_t)3;
+            if (step > (size_t)(cend - c)) return false;
+            c += step;
         }
         return false;
     };
     if (!child(root, u"StringFileInfo", &sfi) || !child(sfi, nullptr, &table) || !child(table, key, &str) || str.type != 1 || str.value > str.p + str.len) return false;
-    const char16_t *v = (const char16_t *)str.value;
     size_t max = (size_t)(str.p + str.len - str.value) / 2, len = 0;
-    while (len < max && len < str.vlen && v[len]) len++;
-    std::u16string w(v, len);
+    std::u16string w;
+    while (len < max && len < str.vlen) {
+        char16_t ch;
+        memcpy(&ch, str.value + len * 2, 2);
+        if (!ch) break;
+        w.push_back(ch);
+        len++;
+    }
     tt::U8 u((const WCHAR *)w.c_str());
     out = u.c_str();
     return true;
 }
 
+static size_t version_base_len(const std::vector<uint8_t> &b)
+{
+    uint16_t total = 0;
+    if (b.size() >= 6) memcpy(&total, b.data(), 2);
+    size_t raw = (total >= 6 && total <= b.size()) ? (size_t)total : b.size();
+    return (raw + 3u) & ~(size_t)3u;
+}
 static WINAPI DWORD tt_GetFileVersionInfoSizeW(LPCWSTR file, DWORD *handle)
 {
     if (handle) *handle = 0;
     std::vector<uint8_t> b;
     if (!block_of(file, b)) return 0;
-    return (DWORD)(b.size() * 2 + 4);   /* room for ANSI copies of the strings */
+    /* base VS_VERSIONINFO + 8-byte FE2X/capacity header + 2*base scratch tail (up to 4 bytes per UTF-16 unit) */
+    size_t base = version_base_len(b);
+    return (DWORD)(base * 3 + 8);
 }
 static WINAPI DWORD tt_GetFileVersionInfoSizeA(LPCSTR file, DWORD *handle) { tt::A16 w(file); return tt_GetFileVersionInfoSizeW(file ? w.c_str() : nullptr, handle); }
 static WINAPI BOOL tt_GetFileVersionInfoW(LPCWSTR file, DWORD handle, DWORD n, void *data)
@@ -365,9 +420,12 @@ static WINAPI BOOL tt_GetFileVersionInfoW(LPCWSTR file, DWORD handle, DWORD n, v
     std::vector<uint8_t> b;
     if (!data || !block_of(file, b)) return FALSE;
     memset(data, 0, n);
-    memcpy(data, b.data(), std::min<size_t>(n, b.size()));
-    if (n < b.size() + 4) return TRUE;
-    memcpy((uint8_t *)data + b.size(), "FE2X", 4);   /* marks the spare half, like Windows */
+    size_t base = version_base_len(b);
+    memcpy(data, b.data(), std::min<size_t>(n, std::min(b.size(), base)));
+    if (n < base + 8) return TRUE;
+    memcpy((uint8_t *)data + base, "FE2X", 4);   /* marks the scratch tail + records its byte capacity */
+    uint32_t avail = (uint32_t)(n - (base + 8));
+    memcpy((uint8_t *)data + base + 4, &avail, 4);
     return TRUE;
 }
 static WINAPI BOOL tt_GetFileVersionInfoA(LPCSTR file, DWORD handle, DWORD n, void *data) { tt::A16 w(file); return tt_GetFileVersionInfoW(file ? w.c_str() : nullptr, handle, n, data); }
@@ -405,13 +463,58 @@ static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, 
     const uint8_t *v; UINT n; bool text;
     if (!query((const uint8_t *)block, (const char16_t *)w.c_str(), &v, &n, &text)) { *out = nullptr; if (len) *len = 0; return FALSE; }
     if (!text) { *out = (void *)v; if (len) *len = n; return TRUE; }
-    /* the ANSI copy lives at the same offset in the spare half */
-    uint16_t total; memcpy(&total, block, 2);
+    /* the ANSI copy lives in the FE2X-marked scratch tail after the VS_VERSIONINFO block */
+    uint16_t total = 0;
+    memcpy(&total, block, 2);
+    size_t base = ((size_t)total + 3u) & ~(size_t)3u;
+    const uint8_t *hdr = (const uint8_t *)block + base;
+    if (!tt_mem_readable(hdr, 8) || memcmp(hdr, "FE2X", 4) != 0) {
+        *out = nullptr;
+        if (len) *len = 0;
+        return FALSE;
+    }
+    uint32_t scratch_cap = 0;
+    memcpy(&scratch_cap, hdr + 4, 4);
+    if (!scratch_cap) { *out = nullptr; if (len) *len = 0; return FALSE; }
     size_t off = (size_t)(v - (const uint8_t *)block);
-    char *dst = (char *)block + total + off / 2;
-    tt_utf16_to_acp((const WCHAR *)v, -1, dst, (int)n * 2 + 1);
+    size_t vbytes = (size_t)n * 2;
+    size_t scratch_off, slot_cap;
+    if (scratch_cap >= base * 2) { scratch_off = off * 2; slot_cap = vbytes ? vbytes * 2 : 1; }
+    else if (scratch_cap >= base) { scratch_off = off; slot_cap = vbytes ? vbytes : 1; }
+    else { scratch_off = off / 2; slot_cap = n ? (size_t)n : 1; }
+    if (scratch_off >= scratch_cap) { *out = nullptr; if (len) *len = 0; return FALSE; }
+    size_t cap = std::min<size_t>(slot_cap, scratch_cap - scratch_off);
+    char *dst = (char *)block + base + 8 + scratch_off;
+    /* copy UTF-16 value up to NUL or n code units (unaligned-safe) */
+    std::vector<WCHAR> wtmp;
+    wtmp.reserve(n);
+    for (UINT i = 0; i < n; i++) {
+        WCHAR ch;
+        memcpy(&ch, v + (size_t)i * 2, 2);
+        if (!ch) break;
+        wtmp.push_back(ch);
+    }
+    int written = 0;
+    if (!wtmp.empty() && cap > 1) {
+        int r = tt_utf16_to_acp(wtmp.data(), (int)wtmp.size(), dst, (int)(cap - 1));
+        if (r >= 0) {
+            written = r;
+        } else {
+            /* fits partially: convert code units one by one up to cap - 1 without overflowing or leaving unterminated */
+            for (size_t i = 0; i < wtmp.size(); ) {
+                size_t step = (wtmp[i] >= 0xD800 && wtmp[i] <= 0xDBFF && i + 1 < wtmp.size() && wtmp[i + 1] >= 0xDC00 && wtmp[i + 1] <= 0xDFFF) ? 2 : 1;
+                char tmp[8];
+                int k = tt_utf16_to_acp(wtmp.data() + i, (int)step, tmp, (int)sizeof tmp);
+                if (k <= 0 || (size_t)written + (size_t)k >= cap) break;
+                memcpy(dst + written, tmp, (size_t)k);
+                written += k;
+                i += step;
+            }
+        }
+    }
+    dst[written] = '\0';
     *out = dst;
-    if (len) *len = (UINT)strlen(dst) + 1;
+    if (len) *len = (UINT)written + 1;
     return TRUE;
 }
 

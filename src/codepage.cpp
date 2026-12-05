@@ -468,7 +468,8 @@ WCHAR *tt_a2w(const char *s, int len, unsigned cp)
     if (!s) return nullptr;
     int sl = len < 0 ? (int)strlen(s) : len;
     int n = tt_mb_to_utf16(cp, s, sl, nullptr, 0);
-    WCHAR *w = (WCHAR *)malloc((size_t)(n + 1) * 2);
+    if (n < 0 || (size_t)n > (SIZE_MAX / 2) - 1) return nullptr;
+    WCHAR *w = (WCHAR *)malloc(((size_t)n + 1) * 2);
     if (!w) return nullptr;
     if (n) tt_mb_to_utf16(cp, s, sl, w, n);
     w[n] = 0;
@@ -479,6 +480,7 @@ char *tt_w2a(const WCHAR *w, int len, unsigned cp)
     if (!w) return nullptr;
     int wl = len < 0 ? (int)tt_wcslen(w) : len;
     int n = tt_utf16_to_mb(cp, w, wl, nullptr, 0);
+    if (n < 0) return nullptr;
     char *s = (char *)malloc((size_t)n + 1);
     if (!s) return nullptr;
     if (n) tt_utf16_to_mb(cp, w, wl, s, n);

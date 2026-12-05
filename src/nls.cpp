@@ -857,11 +857,12 @@ static const tt_nls_locale *from_crt(const char *s, UINT *cp, bool *ok)
         e = U_ZERO_ERROR; uloc_getCountry(id.c_str(), reg, sizeof reg, &e);
         char script[16]; e = U_ZERO_ERROR; uloc_getScript(id.c_str(), script, sizeof script, &e);
         if (script[0] && strcmp(base_lang, "zh") && strcmp(base_lang, "sr")) continue;
-        char eng[128]; UChar u[128]; e = U_ZERO_ERROR;
+        char eng[256]; UChar u[128]; e = U_ZERO_ERROR;
         int32_t n = uloc_getDisplayLanguage(id.c_str(), "en", u, 128, &e);
         if (U_FAILURE(e) || n <= 0) continue;
-        tt_utf16_to_utf8((const WCHAR *)u, n, eng, sizeof eng);
-        eng[std::min<int32_t>(n, 127)] = 0;
+        int u8n = tt_utf16_to_utf8((const WCHAR *)u, n, eng, (int)sizeof eng - 1);
+        if (u8n < 0) continue;
+        eng[u8n] = 0;
         const char *iso3 = uloc_getISO3Language(id.c_str());
         bool lang_match = !strcasecmp(eng, lang) || (strlen(lang) == 3 && (!strcasecmp(iso3, lang)));
         if (!lang_match && strlen(lang) == 3) {
@@ -884,7 +885,11 @@ static const tt_nls_locale *from_crt(const char *s, UINT *cp, bool *ok)
         if (!rmatch) {
             UChar cu[128]; e = U_ZERO_ERROR;
             int32_t cn = uloc_getDisplayCountry(id.c_str(), "en", cu, 128, &e);
-            char ce[128]; if (!U_FAILURE(e) && cn > 0) { tt_utf16_to_utf8((const WCHAR *)cu, cn, ce, sizeof ce); ce[std::min<int32_t>(cn, 127)] = 0; rmatch = !strcasecmp(ce, ctry); }
+            char ce[256];
+            if (!U_FAILURE(e) && cn > 0) {
+                int cu8 = tt_utf16_to_utf8((const WCHAR *)cu, cn, ce, (int)sizeof ce - 1);
+                if (cu8 >= 0) { ce[cu8] = 0; rmatch = !strcasecmp(ce, ctry); }
+            }
             if (!rmatch && strlen(ctry) == 3) rmatch = !strcasecmp(uloc_getISO3Country(id.c_str()), ctry);
             if (!rmatch && strlen(ctry) == 2) rmatch = !strcasecmp(reg, ctry);
         }
@@ -1671,24 +1676,40 @@ static WINAPI BOOL tt_GetStringTypeW(DWORD type, const WCHAR *s, int n, WORD *ou
 }
 static WINAPI BOOL tt_GetStringTypeExW(DWORD lcid, DWORD type, const WCHAR *s, int n, WORD *out) { (void)lcid; return tt_GetStringTypeW(type, s, n, out); }
 
-/* GetStringTypeA: each byte gets the type of the ANSI code page character it belongs to */
+/* GetStringTypeA / GetStringTypeExA: convert from lcid's ANSI code page to UTF-16 and delegate to GetStringTypeW
+ * (1 WORD per UTF-16 code unit / character, never per input byte) */
+static unsigned lcid_ansi_cp(DWORD lcid, bool *ok)
+{
+    *ok = true;
+    if (lcid == 0x0400 /* LOCALE_USER_DEFAULT */ || lcid == 0x0800 /* LOCALE_SYSTEM_DEFAULT */ ||
+        lcid == 0x0000 /* LOCALE_NEUTRAL */)
+        return tt_acp;
+    const tt_nls_locale *L = lcid_or_fail(lcid);
+    if (!L) { *ok = false; return 0; }
+    if (L->lcid == tt_GetSystemDefaultLCID()) return tt_acp;
+    char n[90];
+    tt_utf16_to_utf8(L->name, -1, n, sizeof n);
+    if (tt_locale_oem_cp(n) == 65001) return tt_acp;
+    unsigned cp = tt_locale_ansi_cp(n);
+    return cp ? cp : tt_acp;
+}
 static WINAPI BOOL tt_GetStringTypeExA(DWORD lcid, DWORD type, const char *s, int n, WORD *out)
 {
-    (void)lcid;
     if (!s || !out || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (type != 1 && type != 2 && type != 4) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    bool ok = false;
+    unsigned cp = lcid_ansi_cp(lcid, &ok);
+    if (!ok) return FALSE;
     if (n < 0) n = (int)strlen(s) + 1;
-    for (int i = 0; i < n;) {
-        unsigned char b = (unsigned char)s[i];
-        int len = !tt_acp_table ? (b < 0x80 ? 1 : b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1) : tt_acp_lead(b) ? 2 : 1;
-        if (i + len > n) len = n - i;
-        WCHAR w[2]; int wn = tt_acp_to_utf16(s + i, len, w, 2);
-        WORD t[2] = { 0, 0 };
-        if (wn > 0) tt_GetStringTypeW(type, w, wn, t);
-        for (int k = 0; k < len; k++) out[i + k] = t[0];
-        i += len;
-    }
-    return TRUE;
+    int wn = tt_mb_to_utf16(cp, s, n, nullptr, 0);
+    if (wn <= 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    WCHAR wstack[256];
+    std::vector<WCHAR> wheap;
+    WCHAR *wbuf = wstack;
+    if (wn > 256) { wheap.resize((size_t)wn); wbuf = wheap.data(); }
+    int got = tt_mb_to_utf16(cp, s, n, wbuf, wn);
+    if (got <= 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return tt_GetStringTypeW(type, wbuf, got, out);
 }
 static WINAPI BOOL tt_GetStringTypeA(DWORD lcid, DWORD type, const char *s, int n, WORD *out) { return tt_GetStringTypeExA(lcid, type, s, n, out); }
 

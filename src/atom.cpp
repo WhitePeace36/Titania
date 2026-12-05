@@ -224,13 +224,14 @@ static NTST local_query(local_table *t, ATOM_ a, ULONG *ref, ULONG *pin, WCHAR *
         wlen = (ULONG)e->name.size() * 2;
         if (ref) *ref = e->refs;
         if (pin) *pin = e->pinned;
-        if (len && *len) {
-            if (wlen > *len - 2) wlen = *len - 2;
+        if (len && *len >= sizeof(WCHAR)) {
+            ULONG max_bytes = (*len / sizeof(WCHAR) - 1) * sizeof(WCHAR);
+            if (wlen > max_bytes) wlen = max_bytes;
             if (name) { memcpy(name, e->name.data(), wlen); name[wlen / 2] = 0; }
         }
     }
     if (len) {
-        NTST s = *len ? ST_SUCCESS : ST_BUFFER_TOO_SMALL;
+        NTST s = *len >= sizeof(WCHAR) ? ST_SUCCESS : ST_BUFFER_TOO_SMALL;
         *len = wlen;
         return s;
     }
