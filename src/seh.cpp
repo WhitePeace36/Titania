@@ -1328,7 +1328,20 @@ static void crash_write_line(int fd, const char *text, size_t n)
     if (write(fd, out, p) < 0) {}
 }
 
-static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc);
+static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc, bool pe_thread);
+static void reraise_sigabrt(void)
+{
+    struct sigaction dfl = {};
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(SIGABRT, &dfl, NULL);
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGABRT);
+    sigprocmask(SIG_UNBLOCK, &set, NULL);
+    syscall(SYS_tgkill, getpid(), (pid_t)syscall(SYS_gettid), SIGABRT);
+    _exit(128 + SIGABRT);
+}
 static void fault_handler(int sig, siginfo_t *si, void *ucv)
 {
     ucontext_t *uc = ((ucontext_t*)ucv);
@@ -1338,6 +1351,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     /* Re-entrancy guard (SA_NODEFER is set): checked before tt_vm_fault/lookup_entry/host chain so a
      * secondary fault during fatal crash logging never takes locks or enters Windows SEH dispatch. */
     if (in_fatal_crash) {
+        if (sig == SIGABRT) reraise_sigabrt();
         if (sig == SIGSEGV || sig == SIGBUS) {
             if (pc == (DWORD64)(uintptr_t)tt_peek_fault) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
             if (uintptr_t r = tt_peek_resume((uintptr_t)pc)) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)r; return; }
@@ -1358,6 +1372,10 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     unsigned long gs = 0;
     syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);    /* async-signal-safe: is this a Titania thread? */
     bool pe_thread = gs != 0;
+    if (sig == SIGABRT) {
+        log_host_crash(sig, si, uc, pe_thread);
+        reraise_sigabrt();
+    }
     void *fault_addr = si->si_addr;
     /* a guard page (PAGE_GUARD) or the end of the thread's stack: kernel32.cpp lifts the protection. That comes
      * first: a fault-safe read below then fails having used the guard up, as a probe of the Windows kernel does. */
@@ -1436,8 +1454,8 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         /* a host library's handler of its own faults (recorded by syscall.cpp's sigaction: Titania's stays first) */
         extern bool tt_signal_host_chain(int sig, siginfo_t *si, void *ucv);
         if (tt_signal_host_chain(sig, si, ucv)) return;
-        /* fault in host code: fall back to the previous/default behaviour (crash with core) */
-        if (pe_thread && tt_debug) log_host_crash(sig, si, uc);
+        /* fault in host code: log even on !pe_thread host threads, then fall back to previous/default action */
+        if (tt_debug) log_host_crash(sig, si, uc, pe_thread);
         sigaction(sig, &prev_actions[sig], NULL);
         return;
     }
@@ -1684,7 +1702,7 @@ static void crash_timeout_handler(int)
     if (write(2, msg, sizeof msg - 1) < 0) {}
     _exit(128 + (int)fatal_crash_sig);
 }
-static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc)
+static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc, bool pe_thread)
 {
     in_fatal_crash = 1;
     fatal_crash_sig = sig;
@@ -1699,7 +1717,7 @@ static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc)
         char buf[512]; size_t p = 0;
         p = crash_append_str(buf, sizeof buf, p, "fatal signal ");
         p = crash_append_dec(buf, sizeof buf, p, sig);
-        p = crash_append_str(buf, sizeof buf, p, " in host code at 0x");
+        p = crash_append_str(buf, sizeof buf, p, pe_thread ? " in host code at 0x" : " in host code [host thread] at 0x");
         p = crash_append_hex(buf, sizeof buf, p, pc);
         p = crash_append_str(buf, sizeof buf, p, " addr=0x");
         p = crash_append_hex(buf, sizeof buf, p, (uint64_t)(uintptr_t)si->si_addr);
@@ -1736,7 +1754,7 @@ static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc)
         }
         crash_write_line(fd, buf, p);
     }
-    { extern void tt_relay_dump(int n); tt_relay_dump(120); }   /* no-op unless relay ring is active */
+    if (pe_thread) { extern void tt_relay_dump(int n); tt_relay_dump(120); }   /* no-op unless relay ring is active */
     /* Phase 2 (best-effort symbol/backtrace): guard against _dl_load_lock deadlock with a 2s SIGALRM failsafe. */
     struct sigaction alrm_sa = {}, prev_alrm = {};
     alrm_sa.sa_handler = crash_timeout_handler;
@@ -1770,7 +1788,7 @@ static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc)
     if (!sigsetjmp(jb, 1)) {
         tt_unwind_guard = &jb;
         _Unwind_Backtrace(host_frame, &w);
-        if (w.found) pe_frames(ctx, line, &len, (int)sizeof line);
+        if (pe_thread && w.found) pe_frames(ctx, line, &len, (int)sizeof line);
     }
     tt_unwind_guard = prev;
     tt_log("%s\n", line);
@@ -1807,7 +1825,7 @@ void tt_seh_init(void)
     sa.sa_sigaction = fault_handler;
     sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;   /* alt stack: the fault frame is built on the thread stack */
     sigemptyset(&sa.sa_mask);
-    int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP };
+    int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT };
     for (unsigned i = 0; i < sizeof sigs / sizeof sigs[0]; i++) sigaction(sigs[i], &sa, &prev_actions[sigs[i]]);
 }
 

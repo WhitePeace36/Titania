@@ -617,6 +617,20 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
     int fd = s->o->u.file.fd;
     switch (op->kind) {
     case OP_RECV: {
+        if (s->type == SOCK_STREAM && op->total == 0) {
+            /* Windows 0-byte overlapped TCP WSARecv (Chromium/Node.js/libuv readiness wait): Linux
+             * recvmsg() with 0 total bytes returns 0 immediately even on an idle connected socket.
+             * Probe readability/EOF/error with MSG_PEEK | MSG_DONTWAIT without consuming data. */
+            char peek;
+            ssize_t r;
+            do r = recv(fd, &peek, 1, (op->flags & MSG_OOB) | MSG_PEEK | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+            if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+            if (r < 0) { *st = errno_status(errno); return 1; }
+            op->done = 0;
+            if (op->msg) op->msg->dwFlags = 0;
+            *st = 0;
+            return 1;
+        }
         msghdr m = {}; sockaddr_storage ss; alignas(16) char cbuf[512];
         m.msg_iov = op->iov.data(); m.msg_iovlen = op->iov.size();
         if (op->from) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }

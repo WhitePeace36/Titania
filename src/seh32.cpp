@@ -663,6 +663,99 @@ static size_t crash32_hex(char *buf, size_t cap, size_t pos, uint32_t v)
 }
 
 static __thread volatile sig_atomic_t in_fatal_crash;
+static volatile sig_atomic_t fatal_crash_sig32;
+static void crash32_timeout_handler(int)
+{
+    static const char msg[] = "titania: timed out during host crash backtrace (loader lock), aborting\n";
+    int fd = tt_process::tt_log_fd_cached();
+    if (fd >= 0 && fd != 2 && write(fd, msg, sizeof msg - 1) < 0) {}
+    if (write(2, msg, sizeof msg - 1) < 0) {}
+    _exit(128 + (int)fatal_crash_sig32);
+}
+struct host_walk32 { char *line; int *len, cap, frames; };
+static _Unwind_Reason_Code host_frame32(struct _Unwind_Context *uc, void *arg)
+{
+    host_walk32 *w = (host_walk32 *)arg;
+    uintptr_t ip = (uintptr_t)_Unwind_GetIP(uc);
+    if (!ip || ++w->frames > 48) return _URC_END_OF_STACK;
+    if (*w->len < w->cap - 80) {
+        Dl_info di;
+        int r;
+        if (dladdr((void *)ip, &di) && di.dli_fname) {
+            const char *fn = strrchr(di.dli_fname, '/');
+            r = snprintf(w->line + *w->len, (size_t)(w->cap - *w->len), " <%s:%#lx %s>",
+                         fn ? fn + 1 : di.dli_fname, (unsigned long)(ip - (uintptr_t)di.dli_fbase),
+                         di.dli_sname ? di.dli_sname : "");
+        } else {
+            r = snprintf(w->line + *w->len, (size_t)(w->cap - *w->len), " <%#lx>", (unsigned long)ip);
+        }
+        if (r > 0) *w->len += r < w->cap - *w->len ? r : w->cap - *w->len - 1;
+    }
+    return _URC_NO_REASON;
+}
+static void reraise_sigabrt32(void)
+{
+    struct sigaction dfl = {};
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(SIGABRT, &dfl, NULL);
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGABRT);
+    sigprocmask(SIG_UNBLOCK, &set, NULL);
+    syscall(SYS_tgkill, getpid(), (pid_t)syscall(SYS_gettid), SIGABRT);
+    _exit(128 + SIGABRT);
+}
+static void log_host_crash32(int sig, siginfo_t *si, ucontext_t *uc, bool pe_thread)
+{
+    in_fatal_crash = 1;
+    fatal_crash_sig32 = sig;
+    const greg_t *g = uc->uc_mcontext.gregs;
+    uintptr_t pc = (uintptr_t)g[REG_EIP];
+    /* Phase 1 (strictly async-signal-safe): primary line + relay ring (only when pe_thread) before dladdr/unwind */
+    {
+        char buf[320]; size_t p = 0;
+        p = crash32_str(buf, sizeof buf, p, "[titania:");
+        p = crash32_dec(buf, sizeof buf, p, (int)syscall(SYS_gettid));
+        p = crash32_str(buf, sizeof buf, p, "] fatal signal ");
+        p = crash32_dec(buf, sizeof buf, p, sig);
+        p = crash32_str(buf, sizeof buf, p, pe_thread ? " in host code at 0x" : " in host code [host thread] at 0x");
+        p = crash32_hex(buf, sizeof buf, p, (uint32_t)pc);
+        p = crash32_str(buf, sizeof buf, p, " (addr 0x");
+        p = crash32_hex(buf, sizeof buf, p, (uint32_t)(uintptr_t)si->si_addr);
+        p = crash32_str(buf, sizeof buf, p, ")\n");
+        int fd = tt_process::tt_log_fd_cached();
+        if (write(fd >= 0 ? fd : 2, buf, p) < 0) {}
+        if (fd >= 0 && fd != 2 && write(2, buf, p) < 0) {}
+    }
+    if (pe_thread) { extern void tt_relay_dump(int n); tt_relay_dump(120); }
+    /* Phase 2 (best-effort symbol & host backtrace under 2s SIGALRM failsafe against _dl_load_lock deadlock) */
+    struct sigaction alrm_sa = {}, prev_alrm = {};
+    alrm_sa.sa_handler = crash32_timeout_handler;
+    alrm_sa.sa_flags = SA_ONSTACK;
+    sigemptyset(&alrm_sa.sa_mask);
+    sigaction(SIGALRM, &alrm_sa, &prev_alrm);
+    sigset_t alrm_set; sigemptyset(&alrm_set); sigaddset(&alrm_set, SIGALRM);
+    sigprocmask(SIG_UNBLOCK, &alrm_set, NULL);
+    alarm(2);
+    Dl_info di = {};
+    if (pc >= 0x10000 && dladdr((void *)pc, &di) && di.dli_fname) {
+        const char *fn = strrchr(di.dli_fname, '/'); fn = fn ? fn + 1 : di.dli_fname;
+        tt_log("  sym: %s+%#lx %s\n", fn, (unsigned long)(pc - (uintptr_t)di.dli_fbase), di.dli_sname ? di.dli_sname : "?");
+    }
+    char line[1024]; int len = snprintf(line, sizeof line, "  trace:");
+    host_walk32 w = { line, &len, (int)sizeof line, 0 };
+    extern __thread sigjmp_buf *tt_unwind_guard;
+    sigjmp_buf jb; sigjmp_buf *prev = tt_unwind_guard;
+    if (!sigsetjmp(jb, 1)) {
+        tt_unwind_guard = &jb;
+        _Unwind_Backtrace(host_frame32, &w);
+    }
+    tt_unwind_guard = prev;
+    tt_log("%s\n", line);
+    alarm(0);
+    sigaction(SIGALRM, &prev_alrm, NULL);
+}
 
 static void fault_handler(int sig, siginfo_t *si, void *ucv)
 {
@@ -674,6 +767,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     /* Re-entrancy guard (SA_NODEFER is set): checked before tt_vm_fault/in_host_code so a secondary
      * fault during fatal crash logging never takes locks or enters Windows SEH dispatch. */
     if (in_fatal_crash) {
+        if (sig == SIGABRT) reraise_sigabrt32();
         if (sig == SIGSEGV || sig == SIGBUS) {
             if (pc == (uintptr_t)tt_peek_fault) { g[REG_EIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
             if (uintptr_t r = tt_peek_resume(pc)) { g[REG_EIP] = (greg_t)r; return; }
@@ -692,6 +786,10 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         abort();
     }
     bool pe_thread = (g[REG_FS] & 0xffff) != 0;   /* Windows threads run with the TEB selector in %fs */
+    if (sig == SIGABRT) {
+        log_host_crash32(sig, si, uc, pe_thread);
+        reraise_sigabrt32();
+    }
     void *fault_addr = si->si_addr;
     /* a guard page (PAGE_GUARD) or the end of the thread's stack: kernel32.cpp lifts the protection (see seh.cpp) */
     int vm = sig == SIGSEGV && si->si_code == SEGV_ACCERR ? tt_vm_fault(si->si_addr, pe_thread ? tt_current() : NULL, (g[REG_ERR] & 2) != 0) : 0;
@@ -737,23 +835,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
             g[REG_EFL] &= ~(greg_t)0x100;
             return;
         }
-        if (pe_thread && tt_debug) {
-            in_fatal_crash = 1;
-            char buf[256]; size_t p = 0;
-            p = crash32_str(buf, sizeof buf, p, "[titania:");
-            p = crash32_dec(buf, sizeof buf, p, (int)syscall(SYS_gettid));
-            p = crash32_str(buf, sizeof buf, p, "] fatal signal ");
-            p = crash32_dec(buf, sizeof buf, p, sig);
-            p = crash32_str(buf, sizeof buf, p, " in host code at 0x");
-            p = crash32_hex(buf, sizeof buf, p, (uint32_t)pc);
-            p = crash32_str(buf, sizeof buf, p, " (addr 0x");
-            p = crash32_hex(buf, sizeof buf, p, (uint32_t)(uintptr_t)si->si_addr);
-            p = crash32_str(buf, sizeof buf, p, ")\n");
-            int fd = tt_process::tt_log_fd_cached();
-            if (write(fd >= 0 ? fd : 2, buf, p) < 0) {}
-            extern void tt_relay_dump(int n);
-            tt_relay_dump(120);
-        }
+        if (tt_debug) log_host_crash32(sig, si, uc, pe_thread);
         sigaction(sig, &prev_actions[sig], NULL);
         return;
     }
@@ -884,7 +966,7 @@ void tt_seh_init(void)
     sa.sa_sigaction = fault_handler;
     sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
-    int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP };
+    int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT };
     for (int s : sigs) sigaction(s, &sa, &prev_actions[s]);
 }
 

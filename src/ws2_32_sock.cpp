@@ -69,7 +69,9 @@ void tt_sock_last_close(tt_object *o) { if (o->u.file.sock) sock_teardown(o); }
  * DuplicateHandle, inheritance), as on Windows (bug: it tore the shared socket down for all) */
 WINAPI int tt_ws2::tt_closesocket(SOCKET h)
 {
-    { sref r; if (!r.get(h)) return SOCKET_ERROR; }
+    int fd = -1;
+    { sref r; if (!r.get(h)) return SOCKET_ERROR; fd = r.fd; }
+    if (tt_debug >= 2) TT_TRACE("closesocket(%p fd %d)\n", (void *)h, fd);
     if (!tt_handle_close((HANDLE)h)) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
     return 0;
 }
@@ -173,6 +175,11 @@ static WINAPI int tt_send(SOCKET h, const char *b, int len, int flags)
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     iovec v = { (void *)b, (size_t)(len > 0 ? len : 0) };
     ssize_t k = do_sendmsg(r, &v, 1, nullptr, 0, flags);
+    if (tt_debug >= 2) {
+        int e = errno;
+        TT_TRACE("send(%p fd %d, %d) -> %zd%s%s\n", (void *)h, r.fd, len, k, k < 0 ? " " : "", k < 0 ? strerror(e) : "");
+        errno = e;
+    }
     trace_data("send", h, b, (long)k);
     return k < 0 ? fail() : (int)k;
 }
