@@ -1,6 +1,6 @@
 ---
 name: titania-worker
-description: Titania implementation worker (typically in a git worktree): analyze, implement, fix review findings, write/run targeted tests, and commit cleanly. Coding/CPU-heavy worker (max 3 concurrent; Gemini 4 Neon High recommended, never Hydrogen/Flash/Flash Lite).
+description: Titania implementation worker (typically in a git worktree): analyze, implement, fix review findings, write/run targeted tests, and commit cleanly. Coding/CPU-heavy worker (max 4 concurrent; Gemini 4 Neon High recommended, never Hydrogen/Flash/Flash Lite).
 tools: Bash, Read, Edit, Write, ToolSearch, SendMessage
 ---
 

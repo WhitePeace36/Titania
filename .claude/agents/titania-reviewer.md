@@ -1,6 +1,6 @@
 ---
 name: titania-reviewer
-description: Titania code reviewer (Gemini 4 Neon XHigh recommended; exempt from the 3-worker CPU cap): reviews real code changes as fits the circumstances (skip test code unless needed). Read-mostly.
+description: Titania code reviewer (Gemini 4 Neon XHigh recommended; exempt from the 4-worker CPU cap): reviews real code changes as fits the circumstances (skip test code unless needed). Read-mostly.
 tools: Bash, Read, Write
 ---
 
