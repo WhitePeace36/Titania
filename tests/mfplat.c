@@ -1986,7 +1986,12 @@ static IUnknownVtbl dummy_vtbl = { dummy_qi, dummy_addref, dummy_release };
 
 static DummyObj local_scheme_obj = { { &dummy_vtbl }, 1, 0x5C4E };
 static DummyObj local_bsh_obj = { { &dummy_vtbl }, 1, 0xB540 };
+static DummyObj local_fb_obj = { { &dummy_vtbl }, 1, 0xFB01 };
 static volatile LONG local_scheme_calls, local_bsh_calls;
+static volatile LONG local_fail_bsh_calls, local_fb_bsh_calls;
+static QWORD local_fb_seen_pos;
+static IMFByteStream *local_chain_bs;
+static volatile LONG local_chain_scheme_calls;
 
 static const GUID IID_TestSchemeHandler = { 0x6d4c7b74, 0x52a0, 0x4bb7, { 0xb0, 0xdb, 0x55, 0xf2, 0x9f, 0x47, 0xa6, 0x68 } };
 static const GUID IID_TestByteStreamHandler = { 0xbb420aa4, 0x765b, 0x4a1f, { 0x91, 0xfe, 0xd6, 0xa8, 0xa1, 0x43, 0x92, 0x4c } };
@@ -2107,6 +2112,87 @@ static IMFActivateVtbl tact_vtbl = {
 static TestActivate scheme_activate = { { &tact_vtbl }, 1, (IUnknown *)&test_scheme_handler.iface };
 static TestActivate bsh_activate = { { &tact_vtbl }, 1, (IUnknown *)&test_bsh_handler.iface };
 
+/* L1: Failing byte-stream handler that reads bytes and clobbers *otype / *out before failing */
+static HRESULT WINAPI fail_bsh_begin(TestBshIface *t, IMFByteStream *bs, LPCWSTR url, DWORD flags, IPropertyStore *props, IUnknown **cancel, IMFAsyncCallback *cb, IUnknown *state)
+{
+    (void)t; (void)url; (void)flags; (void)props;
+    if (cancel) *cancel = NULL;
+    InterlockedIncrement(&local_fail_bsh_calls);
+    BYTE buf[4] = { 0 }; ULONG got = 0;
+    IMFByteStream_Read(bs, buf, 4, &got);   /* advance stream position */
+    IMFAsyncResult *r = NULL;
+    HRESULT hr = MFCreateAsyncResult(NULL, cb, state, &r);
+    if (FAILED(hr)) return hr;
+    IMFAsyncResult_SetStatus(r, MF_E_UNSUPPORTED_BYTESTREAM_TYPE);
+    MFInvokeCallback(r);
+    IMFAsyncResult_Release(r);
+    return S_OK;
+}
+static HRESULT WINAPI fail_bsh_end(TestBshIface *t, IMFAsyncResult *r, MF_OBJECT_TYPE *otype, IUnknown **out)
+{
+    (void)t; (void)r;
+    /* Deliberately write bogus values before returning failure to test L1 isolation */
+    *otype = MF_OBJECT_BYTESTREAM;
+    *out = (IUnknown *)(UINT_PTR)0xDEAD;
+    return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+}
+static const TestBshVtbl fail_bsh_vtbl = { tbsh_qi, tbsh_addref, tbsh_release, fail_bsh_begin, fail_bsh_end, tbsh_cancel, tbsh_maxbytes };
+static TestBshHandler fail_bsh_handler = { { &fail_bsh_vtbl }, 1 };
+static TestActivate fail_bsh_activate = { { &tact_vtbl }, 1, (IUnknown *)&fail_bsh_handler.iface };
+
+/* L1: Fallback byte-stream handler verifying stream position was rewound to 0 */
+static HRESULT WINAPI fb_bsh_begin(TestBshIface *t, IMFByteStream *bs, LPCWSTR url, DWORD flags, IPropertyStore *props, IUnknown **cancel, IMFAsyncCallback *cb, IUnknown *state)
+{
+    (void)t; (void)url; (void)flags; (void)props;
+    if (cancel) *cancel = NULL;
+    InterlockedIncrement(&local_fb_bsh_calls);
+    local_fb_seen_pos = 9999;
+    IMFByteStream_GetCurrentPosition(bs, &local_fb_seen_pos);
+    IMFAsyncResult *r = NULL;
+    HRESULT hr = MFCreateAsyncResult(&local_fb_obj.iface, cb, state, &r);
+    if (FAILED(hr)) return hr;
+    IMFAsyncResult_SetStatus(r, S_OK);
+    MFInvokeCallback(r);
+    IMFAsyncResult_Release(r);
+    return S_OK;
+}
+static const TestBshVtbl fb_bsh_vtbl = { tbsh_qi, tbsh_addref, tbsh_release, fb_bsh_begin, tbsh_end, tbsh_cancel, tbsh_maxbytes };
+static TestBshHandler fb_bsh_handler = { { &fb_bsh_vtbl }, 1 };
+static TestActivate fb_bsh_activate = { { &tact_vtbl }, 1, (IUnknown *)&fb_bsh_handler.iface };
+
+/* Scheme handler returning MF_OBJECT_BYTESTREAM chained into local byte-stream handler */
+static HRESULT WINAPI chain_sh_begin(TestSchemeHandlerIface *t, LPCWSTR url, DWORD flags, IPropertyStore *props, IUnknown **cancel, IMFAsyncCallback *cb, IUnknown *state)
+{
+    (void)t; (void)url; (void)flags; (void)props;
+    if (cancel) *cancel = NULL;
+    InterlockedIncrement(&local_chain_scheme_calls);
+    IMFAsyncResult *r = NULL;
+    HRESULT hr = MFCreateAsyncResult((IUnknown *)local_chain_bs, cb, state, &r);
+    if (FAILED(hr)) return hr;
+    IMFAsyncResult_SetStatus(r, S_OK);
+    MFInvokeCallback(r);
+    IMFAsyncResult_Release(r);
+    return S_OK;
+}
+static HRESULT WINAPI chain_sh_end(TestSchemeHandlerIface *t, IMFAsyncResult *r, MF_OBJECT_TYPE *otype, IUnknown **out)
+{
+    (void)t;
+    *otype = MF_OBJECT_BYTESTREAM;
+    return IMFAsyncResult_GetObject(r, out);
+}
+static const TestSchemeHandlerVtbl chain_sh_vtbl = { tsh_qi, tsh_addref, tsh_release, chain_sh_begin, chain_sh_end, tsh_cancel };
+static TestSchemeHandler chain_sh_handler = { { &chain_sh_vtbl }, 1 };
+static TestActivate chain_sh_activate = { { &tact_vtbl }, 1, (IUnknown *)&chain_sh_handler.iface };
+
+/* H1: CALLBACK (__stdcall) periodic callback passed to MFAddPeriodicCallback */
+static volatile LONG mf_stdcall_periodic_calls;
+static volatile LONG mf_stdcall_periodic_ctx_seen;
+static void CALLBACK mf_stdcall_periodic_fn(IUnknown *ctx)
+{
+    InterlockedIncrement(&mf_stdcall_periodic_calls);
+    if (ctx) InterlockedIncrement(&mf_stdcall_periodic_ctx_seen);
+}
+
 /* MMCSS async callback helper */
 static HANDLE mmcss_ev;
 static IMFAsyncResult *mmcss_res;
@@ -2163,7 +2249,7 @@ static void test_rtwq_mmcss_and_helpers(void)
     DWORD mtid = 0;
     CHECK(MFEndRegisterWorkQueueWithMMCSS(mmcss_res, &mtid) == S_OK && mtid != 0);
     WCHAR cls[32] = { 0 }; DWORD clen = 2;
-    CHECK(MFGetWorkQueueMMCSSClass(jq, cls, &clen) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) && clen == 6);
+    CHECK(MFGetWorkQueueMMCSSClass(jq, cls, &clen) == MF_E_BUFFERTOOSMALL && clen == 6);
     clen = 32;
     CHECK(MFGetWorkQueueMMCSSClass(jq, cls, &clen) == S_OK && clen == 6 && !wcscmp(cls, L"Audio"));
     DWORD qtid = 0; LONG qprio = -1;
@@ -2190,6 +2276,17 @@ static void test_rtwq_mmcss_and_helpers(void)
     if (mmcss_res) { IMFAsyncResult_Release(mmcss_res); mmcss_res = NULL; }
     CloseHandle(mmcss_ev);
     CHECK(MFUnlockWorkQueue(jq) == S_OK);
+
+    /* H1: MFAddPeriodicCallback with CALLBACK (__stdcall on i386) across multiple ticks */
+    DWORD spk = 0;
+    mf_stdcall_periodic_calls = mf_stdcall_periodic_ctx_seen = 0;
+    CHECK(MFAddPeriodicCallback((MFPERIODICCALLBACK)(void *)mf_stdcall_periodic_fn, &local_scheme_obj.iface, &spk) == S_OK && spk != 0);
+    {
+        DWORD t0 = GetTickCount();
+        while (mf_stdcall_periodic_calls < 5 && GetTickCount() - t0 < 3000) Sleep(1);
+    }
+    CHECK(MFRemovePeriodicCallback(spk) == S_OK);
+    CHECK(mf_stdcall_periodic_calls >= 5 && mf_stdcall_periodic_ctx_seen >= 5);
 
     /* 3. Local scheme handler & byte stream handler */
     CHECK(MFRegisterLocalSchemeHandler(NULL, &scheme_activate.iface) == E_INVALIDARG);
@@ -2231,6 +2328,49 @@ static void test_rtwq_mmcss_and_helpers(void)
     CHECK(IMFSourceResolver_CreateObjectFromByteStream(res, bs, NULL, MF_RESOLUTION_MEDIASOURCE, NULL, &otype, &obj) == S_OK);
     CHECK(otype == MF_OBJECT_MEDIASOURCE && obj == &local_bsh_obj.iface && local_bsh_calls == 2);
     IUnknown_Release(obj); obj = NULL;
+
+    /* L1: local byte-stream handler fallback rewinds stream and does not clobber *otype / *out */
+    {
+        static const BYTE sample[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+        ULONG written = 0;
+        CHECK(IStream_Write(mem, sample, sizeof sample, &written) == S_OK && written == sizeof sample);
+        CHECK(IMFByteStream_SetCurrentPosition(bs, 0) == S_OK);
+        /* Register fallback first, failing handler second (resolver tries most-recently registered first) */
+        CHECK(MFRegisterLocalByteStreamHandler(L".ttfb", NULL, &fb_bsh_activate.iface) == S_OK);
+        CHECK(MFRegisterLocalByteStreamHandler(L".ttfb", NULL, &fail_bsh_activate.iface) == S_OK);
+        local_fail_bsh_calls = local_fb_bsh_calls = 0;
+        local_fb_seen_pos = 9999;
+        otype = MF_OBJECT_INVALID; obj = NULL;
+        CHECK(IMFSourceResolver_CreateObjectFromByteStream(res, bs, L"fallback.ttfb", MF_RESOLUTION_MEDIASOURCE, NULL, &otype, &obj) == S_OK);
+        CHECK(local_fail_bsh_calls == 1 && local_fb_bsh_calls == 1 && local_fb_seen_pos == 0);
+        CHECK(otype == MF_OBJECT_MEDIASOURCE && obj == &local_fb_obj.iface);
+        IUnknown_Release(obj); obj = NULL;
+        /* Failing handler alone (fresh stream without video/x-ttbin MIME) must not clobber *otype / *out */
+        IStream *mem2 = NULL;
+        IMFByteStream *bs2 = NULL;
+        CHECK(CreateStreamOnHGlobal(NULL, TRUE, &mem2) == S_OK);
+        CHECK(IStream_Write(mem2, sample, sizeof sample, &written) == S_OK && written == sizeof sample);
+        CHECK(pMFCreateBSOnStream(mem2, &bs2) == S_OK);
+        CHECK(IMFByteStream_SetCurrentPosition(bs2, 0) == S_OK);
+        CHECK(MFRegisterLocalByteStreamHandler(L".ttfailonly", NULL, &fail_bsh_activate.iface) == S_OK);
+        otype = MF_OBJECT_INVALID; obj = NULL;
+        CHECK(FAILED(IMFSourceResolver_CreateObjectFromByteStream(res, bs2, L"bad.ttfailonly", MF_RESOLUTION_MEDIASOURCE, NULL, &otype, &obj)));
+        CHECK(otype == MF_OBJECT_INVALID && obj == NULL);
+        IMFByteStream_Release(bs2);
+        IStream_Release(mem2);
+    }
+
+    /* Chained local scheme handler (returns MF_OBJECT_BYTESTREAM) -> local byte-stream handler */
+    local_chain_bs = bs;
+    local_chain_scheme_calls = 0;
+    CHECK(MFRegisterLocalSchemeHandler(L"ttchain:", &chain_sh_activate.iface) == S_OK);
+    CHECK(IMFByteStream_SetCurrentPosition(bs, 0) == S_OK);
+    otype = MF_OBJECT_INVALID; obj = NULL;
+    CHECK(IMFSourceResolver_CreateObjectFromURL(res, L"ttchain://host/clip.ttbin", MF_RESOLUTION_MEDIASOURCE, NULL, &otype, &obj) == S_OK);
+    CHECK(local_chain_scheme_calls == 1 && otype == MF_OBJECT_MEDIASOURCE && obj == &local_bsh_obj.iface);
+    IUnknown_Release(obj); obj = NULL;
+    local_chain_bs = NULL;
+
     IMFByteStream_Release(bs);
     IStream_Release(mem);
     IMFSourceResolver_Release(res);
@@ -2263,6 +2403,67 @@ static void test_rtwq_mmcss_and_helpers(void)
     CHECK(MFValidateMediaTypeSize(FORMAT_VideoInfo2, am2->pbFormat, am2->cbFormat) == S_OK);
     CoTaskMemFree(am2->pbFormat);
     CoTaskMemFree(am2);
+
+    /* M3: top-down uncompressed RGB (positive MF_MT_DEFAULT_STRIDE -> negative biHeight) */
+    CHECK(IMFMediaType_SetUINT32(vmt, &MF_MT_DEFAULT_STRIDE, (UINT32)(320 * 4)) == S_OK);
+    CHECK(MFInitAMMediaTypeFromMFMediaType(vmt, FORMAT_VideoInfo, &am) == S_OK);
+    CHECK(((VIDEOINFOHEADER *)am.pbFormat)->bmiHeader.biHeight == -240);
+    /* Round-trip top-down VIDEOINFOHEADER -> MFMediaType -> AM_MEDIA_TYPE preserves biHeight == -240 */
+    {
+        IMFMediaType *rt = NULL;
+        AM_MEDIA_TYPE am_rt;
+        CHECK(MFCreateMediaType(&rt) == S_OK);
+        CHECK(MFInitMediaTypeFromVideoInfoHeader(rt, (const VIDEOINFOHEADER *)am.pbFormat, am.cbFormat, &MFVideoFormat_RGB32) == S_OK);
+        CHECK(MFInitAMMediaTypeFromMFMediaType(rt, FORMAT_VideoInfo, &am_rt) == S_OK);
+        CHECK(((VIDEOINFOHEADER *)am_rt.pbFormat)->bmiHeader.biHeight == -240);
+        CoTaskMemFree(am_rt.pbFormat);
+        IMFMediaType_Release(rt);
+    }
+    CoTaskMemFree(am.pbFormat);
+
+    /* Bottom-up uncompressed RGB (negative MF_MT_DEFAULT_STRIDE -> positive biHeight) */
+    CHECK(IMFMediaType_SetUINT32(vmt, &MF_MT_DEFAULT_STRIDE, (UINT32)(-(int)(320 * 4))) == S_OK);
+    CHECK(MFInitAMMediaTypeFromMFMediaType(vmt, FORMAT_VideoInfo, &am) == S_OK);
+    CHECK(((VIDEOINFOHEADER *)am.pbFormat)->bmiHeader.biHeight == 240);
+    CoTaskMemFree(am.pbFormat);
+
+    /* M3: VIDEOINFOHEADER2 picture aspect ratio uses 64-bit GCD reduction without 32-bit overflow */
+    CHECK(IMFMediaType_SetUINT64(vmt, &MF_MT_FRAME_SIZE, ((UINT64)100000 << 32) | 50000) == S_OK);
+    CHECK(IMFMediaType_SetUINT64(vmt, &MF_MT_PIXEL_ASPECT_RATIO, ((UINT64)100000 << 32) | 75000) == S_OK);
+    CHECK(MFInitAMMediaTypeFromMFMediaType(vmt, FORMAT_VideoInfo2, &am) == S_OK);
+    CHECK(((VIDEOINFOHEADER2 *)am.pbFormat)->dwPictAspectRatioX == 8 && ((VIDEOINFOHEADER2 *)am.pbFormat)->dwPictAspectRatioY == 3);
+    CoTaskMemFree(am.pbFormat);
+
+    /* FORMAT_MFVideoFormat conversion + L3 palette bounds validation */
+    CHECK(IMFMediaType_SetUINT64(vmt, &MF_MT_FRAME_SIZE, ((UINT64)320 << 32) | 240) == S_OK);
+    CHECK(IMFMediaType_SetUINT64(vmt, &MF_MT_PIXEL_ASPECT_RATIO, ((UINT64)1 << 32) | 1) == S_OK);
+    CHECK(MFInitAMMediaTypeFromMFMediaType(vmt, FORMAT_MFVideoFormat, &am) == S_OK);
+    CHECK(IsEqualGUID(&am.formattype, &FORMAT_MFVideoFormat) && am.cbFormat >= sizeof(MFVIDEOFORMAT));
+    CHECK(MFValidateMediaTypeSize(FORMAT_MFVideoFormat, am.pbFormat, am.cbFormat) == S_OK);
+    {
+        MFVIDEOFORMAT bad_vf;
+        memcpy(&bad_vf, am.pbFormat, sizeof bad_vf);
+        bad_vf.dwSize = sizeof bad_vf;
+        bad_vf.surfaceInfo.PaletteEntries = 10;   /* overflows dwSize */
+        CHECK(MFValidateMediaTypeSize(FORMAT_MFVideoFormat, (UINT8 *)&bad_vf, sizeof bad_vf) == MF_E_INVALIDMEDIATYPE);
+        bad_vf.surfaceInfo.PaletteEntries = 0xFFFFFFFFu;   /* 32-bit overflow attempt */
+        CHECK(MFValidateMediaTypeSize(FORMAT_MFVideoFormat, (UINT8 *)&bad_vf, sizeof bad_vf) == MF_E_INVALIDMEDIATYPE);
+    }
+    CoTaskMemFree(am.pbFormat);
+
+    /* M3: FORMAT_MPEGVideo & FORMAT_MPEG2Video without MF_MT_MPEG_SEQUENCE_HEADER have full struct size */
+    {
+        static const GUID kFORMAT_MPEG2Video = { 0xe06d80e3, 0xdb46, 0x11cf, { 0xb4, 0xd1, 0x00, 0x80, 0x5f, 0x6c, 0xbb, 0xea } };
+        CHECK(MFInitAMMediaTypeFromMFMediaType(vmt, FORMAT_MPEGVideo, &am) == S_OK);
+        CHECK(am.cbFormat == sizeof(MPEG1VIDEOINFO) && am.cbFormat == 104);
+        CHECK(MFValidateMediaTypeSize(FORMAT_MPEGVideo, am.pbFormat, am.cbFormat) == S_OK);
+        CoTaskMemFree(am.pbFormat);
+
+        CHECK(MFInitAMMediaTypeFromMFMediaType(vmt, kFORMAT_MPEG2Video, &am) == S_OK);
+        CHECK(am.cbFormat == sizeof(MPEG2VIDEOINFO) && am.cbFormat == 136);
+        CHECK(MFValidateMediaTypeSize(kFORMAT_MPEG2Video, am.pbFormat, am.cbFormat) == S_OK);
+        CoTaskMemFree(am.pbFormat);
+    }
     IMFMediaType_Release(vmt);
 
     /* Audio AM_MEDIA_TYPE round-trip */
@@ -2277,9 +2478,11 @@ static void test_rtwq_mmcss_and_helpers(void)
     CoTaskMemFree(am.pbFormat);
     IMFMediaType_Release(amt);
 
-    /* MFValidateMediaTypeSize edge cases */
+    /* MFValidateMediaTypeSize edge cases (incl. L3 FORMAT_None) */
     CHECK(MFValidateMediaTypeSize(null_guid, NULL, 0) == S_OK);
     CHECK(MFValidateMediaTypeSize(null_guid, (UINT8 *)&wfx, 4) == MF_E_INVALIDMEDIATYPE);
+    CHECK(MFValidateMediaTypeSize(FORMAT_None, NULL, 0) == S_OK);
+    CHECK(MFValidateMediaTypeSize(FORMAT_None, (UINT8 *)&wfx, 4) == MF_E_INVALIDMEDIATYPE);
     CHECK(MFValidateMediaTypeSize(FORMAT_VideoInfo, NULL, 88) == E_INVALIDARG);
     CHECK(MFValidateMediaTypeSize(test_key, (UINT8 *)&wfx, 16) == E_INVALIDARG);
     BYTE dv[32] = { 0 };
@@ -2318,6 +2521,29 @@ static void test_rtwq_mmcss_and_helpers(void)
     CHECK(fout[7].u == 0x7F800000u && fout[8].u == 0xFF800000u);
     CHECK((fout[9].u & 0x7F800000u) == 0x7F800000u && (fout[9].u & 0x007FFFFFu) != 0);
 
+    /* FP16 rounding ties-to-even, overflow to Inf, subnormal threshold, max-subnormal carry, unaligned buffers */
+    {
+        union { float f; DWORD u; } edge[6];
+        edge[0].f = 65520.0f;           /* >= 65520 rounds/overflows to +Inf (0x7C00) */
+        edge[1].u = 0x33000000u;        /* exact 2^-25 (halfway between 0 and 2^-24): ties to even -> 0x0000 */
+        edge[2].u = 0x33000001u;        /* just above 2^-25 -> rounds up to 0x0001 */
+        edge[3].u = 0x387FF000u;        /* halfway between max subnormal 0x03FF and min normal 0x0400 -> carries to 0x0400 */
+        edge[4].u = 0x3F801000u;        /* 1.0 + 0.5 ULP (even LSB=0) -> ties to even 0x3C00 */
+        edge[5].u = 0x3F803000u;        /* 1.0 + 1.5 ULP (odd LSB=1) -> ties to even 0x3C02 */
+        BYTE raw_f[6 * sizeof(float) + 3], raw_h[6 * sizeof(WORD) + 3];
+        for (int i = 0; i < 6; i++) memcpy(raw_f + 1 + i * 4, &edge[i].f, 4);   /* deliberately unaligned (+1) */
+        CHECK(MFConvertToFP16Array((WORD *)(raw_h + 1), (const float *)(raw_f + 1), 6) == S_OK);
+        WORD eh[6];
+        memcpy(eh, raw_h + 1, sizeof eh);
+        CHECK(eh[0] == 0x7C00 && eh[1] == 0x0000 && eh[2] == 0x0001);
+        CHECK(eh[3] == 0x0400 && eh[4] == 0x3C00 && eh[5] == 0x3C02);
+        BYTE raw_out[6 * sizeof(float) + 3];
+        CHECK(MFConvertFromFP16Array((float *)(raw_out + 1), (const WORD *)(raw_h + 1), 6) == S_OK);
+        DWORD out0 = 0;
+        memcpy(&out0, raw_out + 1, 4);
+        CHECK(out0 == 0x7F800000u);
+    }
+
     /* Verify evr.dll exports MFConvertToFP16Array / MFConvertFromFP16Array too */
     HMODULE hevr = LoadLibraryW(L"evr.dll");
     CHECK(hevr != NULL);
@@ -2333,13 +2559,28 @@ static void test_rtwq_mmcss_and_helpers(void)
         FreeLibrary(hevr);
     }
 
-    /* 6. MFCreatePathFromURL */
+    /* 6. MFCreatePathFromURL (including >512-char URL exercising L4 reallocation branch) */
     WCHAR *path = (WCHAR *)1;
     CHECK(MFCreatePathFromURL(NULL, &path) == E_POINTER && !path);
     CHECK(MFCreatePathFromURL(L"file:///C:/foo.mp4", NULL) == E_POINTER);
     CHECK(MFCreatePathFromURL(L"file:///C:/foo%20bar/baz.mp4", &path) == S_OK && path);
     CHECK(!wcscmp(path, L"C:\\foo bar\\baz.mp4"));
     CoTaskMemFree(path); path = NULL;
+    {
+        WCHAR long_url[640], expect[640];
+        wcscpy(long_url, L"file:///C:/");
+        wcscpy(expect, L"C:\\");
+        size_t up = wcslen(long_url), ep = wcslen(expect);
+        for (int i = 0; i < 580; i++) {
+            WCHAR c = (WCHAR)(L'a' + (i % 26));
+            long_url[up++] = c;
+            expect[ep++] = c;
+        }
+        wcscpy(long_url + up, L".mp4");
+        wcscpy(expect + ep, L".mp4");
+        CHECK(MFCreatePathFromURL(long_url, &path) == S_OK && path && !wcscmp(path, expect));
+        CoTaskMemFree(path); path = NULL;
+    }
     CHECK(FAILED(MFCreatePathFromURL(L"http://example.com/a.mp4", &path)) && !path);
 }
 

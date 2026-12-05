@@ -12,8 +12,8 @@
 #include <rtworkq.h>
 #include <mfobjects.h>
 
-static int fails;
-#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+static volatile LONG fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); InterlockedIncrement(&fails); } } while (0)
 
 enum {
     WQ_CB_UNDEFINED     = 0,
@@ -134,6 +134,7 @@ static IRtwqPlatformEventsVtbl pev_vtbl = { pev_qi, pev_addref, pev_release, pev
 /* ---- serial queue strict FIFO & re-entrancy test ---- */
 #define NSERIAL 128
 static Token ser_tokens[NSERIAL];
+static Token ser_re_tok = { { &tok_vtbl }, 1, 1001 };
 static volatile LONG ser_inside, ser_overlap, ser_ran, ser_bad_order, ser_next;
 static volatile LONG ser_reentrant_ran, ser_self_unlock_hr;
 static DWORD ser_queue_id;
@@ -154,9 +155,8 @@ static HRESULT WINAPI ser_invoke(IRtwqAsyncCallback *t, IRtwqAsyncResult *r)
     if (idx == 1000) {
         /* Re-entrant submission from inside callback onto the same serial queue */
         IRtwqAsyncResult *r2 = NULL;
-        static Token re_tok = { { &tok_vtbl }, 1, 1001 };
-        re_tok.ref = 1;
-        CHECK(pRtwqCreateAsyncResult(NULL, t, &re_tok.iface, &r2) == S_OK);
+        ser_re_tok.ref = 1;
+        CHECK(pRtwqCreateAsyncResult(NULL, t, &ser_re_tok.iface, &r2) == S_OK);
         CHECK(pRtwqPutWorkItem(ser_queue_id, 0, r2) == S_OK);
         IRtwqAsyncResult_Release(r2);
         Sleep(20);
@@ -184,9 +184,16 @@ static BOOL wait_long(volatile LONG *p, LONG target)
     return *p >= target;
 }
 
+static BOOL wait_eq(volatile LONG *p, LONG target)
+{
+    DWORD t0 = GetTickCount();
+    while (*p != target && GetTickCount() - t0 < 5000) Sleep(1);
+    return *p == target;
+}
+
 static DWORD WINAPI unlock_wq_thread(void *p) { return (DWORD)pRtwqUnlockWorkQueue((DWORD)(UINT_PTR)p); }
 
-/* ---- periodic callback (WINAPI / stdcall on i386!) ---- */
+/* ---- periodic callbacks: BOTH WINAPI (__stdcall) and __cdecl on i386 ---- */
 static volatile LONG rtwq_periodic_calls;
 static volatile LONG rtwq_periodic_ctx_seen;
 static void WINAPI rtwq_periodic_fn(IUnknown *ctx)
@@ -194,9 +201,92 @@ static void WINAPI rtwq_periodic_fn(IUnknown *ctx)
     InterlockedIncrement(&rtwq_periodic_calls);
     if (ctx) InterlockedIncrement(&rtwq_periodic_ctx_seen);
 }
+static volatile LONG rtwq_periodic_cdecl_calls;
+static volatile LONG rtwq_periodic_cdecl_ctx_seen;
+static void __cdecl rtwq_periodic_cdecl_fn(IUnknown *ctx)
+{
+    InterlockedIncrement(&rtwq_periodic_cdecl_calls);
+    if (ctx) InterlockedIncrement(&rtwq_periodic_cdecl_ctx_seen);
+}
+
+/* ---- H2 concurrent Shutdown vs Startup & re-entrancy test helpers ---- */
+typedef struct {
+    IRtwqPlatformEvents iface;
+    volatile LONG ref;
+    volatile LONG seq;
+    volatile LONG sstart_seq, sdone_seq, init_seq;
+    HANDLE ev_in_shutdown, ev_resume;
+    BOOL reenter_startup_on_done;
+    HRESULT reenter_hr;
+} RaceEv;
+
+static HRESULT WINAPI rev_qi(IRtwqPlatformEvents *t, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IRtwqPlatformEvents)) {
+        *out = t; IRtwqPlatformEvents_AddRef(t); return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI rev_addref(IRtwqPlatformEvents *t) { return InterlockedIncrement(&((RaceEv *)t)->ref); }
+static ULONG WINAPI rev_release(IRtwqPlatformEvents *t) { return InterlockedDecrement(&((RaceEv *)t)->ref); }
+static HRESULT WINAPI rev_init(IRtwqPlatformEvents *t)
+{
+    RaceEv *e = (RaceEv *)t;
+    e->init_seq = InterlockedIncrement(&e->seq);
+    return S_OK;
+}
+static HRESULT WINAPI rev_sstart(IRtwqPlatformEvents *t)
+{
+    RaceEv *e = (RaceEv *)t;
+    e->sstart_seq = InterlockedIncrement(&e->seq);
+    if (e->ev_in_shutdown) SetEvent(e->ev_in_shutdown);
+    if (e->ev_resume) WaitForSingleObject(e->ev_resume, 5000);
+    return S_OK;
+}
+static HRESULT WINAPI rev_sdone(IRtwqPlatformEvents *t)
+{
+    RaceEv *e = (RaceEv *)t;
+    e->sdone_seq = InterlockedIncrement(&e->seq);
+    if (e->reenter_startup_on_done) {
+        e->reenter_startup_on_done = FALSE;
+        e->reenter_hr = pRtwqStartup();
+    }
+    return S_OK;
+}
+static IRtwqPlatformEventsVtbl rev_vtbl = { rev_qi, rev_addref, rev_release, rev_init, rev_sstart, rev_sdone };
+
+typedef struct {
+    IRtwqAsyncResult *timer_ar;
+    DWORD mmcss_tid;
+    HRESULT startup_hr, mmcss_hr, sched_hr;
+} RaceStartupCtx;
+
+static DWORD WINAPI race_shutdown_thread(void *p) { (void)p; return (DWORD)pRtwqShutdown(); }
+static DWORD WINAPI race_startup_thread(void *p)
+{
+    RaceStartupCtx *c = (RaceStartupCtx *)p;
+    c->startup_hr = pRtwqStartup();
+    c->mmcss_tid = 0;
+    c->mmcss_hr = pRtwqRegisterPlatformWithMMCSS(L"Audio", &c->mmcss_tid, 1);
+    c->sched_hr = pRtwqScheduleWorkItem(c->timer_ar, -20, NULL);
+    return 0;
+}
+static DWORD WINAPI stress_cycle_thread(void *p)
+{
+    (void)p;
+    for (int i = 0; i < 20; i++) {
+        if (pRtwqStartup() != S_OK) return 1;
+        Sleep(0);
+        if (pRtwqShutdown() != S_OK) return 2;
+    }
+    return 0;
+}
 
 static void load_exports(void)
 {
+    /* Verify stub PE image exists on disk in System32 (M1) */
+    CHECK(GetFileAttributesW(L"C:\\Windows\\System32\\rtworkq.dll") != INVALID_FILE_ATTRIBUTES);
+
     HMODULE m = LoadLibraryW(L"rtworkq.dll");
     CHECK(m != NULL);
     if (!m) return;
@@ -266,6 +356,59 @@ static void test_platform_and_events(void)
 
     CHECK(pRtwqUnregisterPlatformEvents(&pev.iface) == S_OK && pev.ref == 1);
     CHECK(pRtwqUnregisterPlatformEvents(&pev.iface) == RTWQ_E_NOT_FOUND);
+
+    /* H2: concurrent RtwqShutdown() vs RtwqStartup() must serialize cleanup & event order */
+    SimpleCb rcb = { { &scb_vtbl }, 1, CreateEventW(NULL, FALSE, FALSE, NULL), NULL, S_OK, 0 };
+    IRtwqAsyncResult *rar = NULL;
+    CHECK(pRtwqCreateAsyncResult(NULL, &rcb.iface, NULL, &rar) == S_OK);
+    RaceEv rev = { { &rev_vtbl }, 1, 0, 0, 0, 0,
+                   CreateEventW(NULL, TRUE, FALSE, NULL),
+                   CreateEventW(NULL, TRUE, FALSE, NULL),
+                   FALSE, E_FAIL };
+    CHECK(pRtwqRegisterPlatformEvents(&rev.iface) == S_OK);
+    HANDLE tshut = CreateThread(NULL, 0, race_shutdown_thread, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(rev.ev_in_shutdown, 5000) == WAIT_OBJECT_0);
+    RaceStartupCtx rctx = { rar, 0, E_FAIL, E_FAIL, E_FAIL };
+    HANDLE tstart = CreateThread(NULL, 0, race_startup_thread, &rctx, 0, NULL);
+    Sleep(30);   /* let tstart block on the in-flight shutdown */
+    CHECK(rev.init_seq == 0);   /* Startup must NOT fire InitializationComplete before ShutdownComplete */
+    SetEvent(rev.ev_resume);
+    CHECK(WaitForSingleObject(tshut, 5000) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(tstart, 5000) == WAIT_OBJECT_0);
+    CloseHandle(tshut); CloseHandle(tstart);
+    CHECK(rctx.startup_hr == S_OK && rctx.mmcss_hr == S_OK && rctx.mmcss_tid != 0 && rctx.sched_hr == S_OK);
+    CHECK(rev.sstart_seq > 0 && rev.sdone_seq > rev.sstart_seq && rev.init_seq > rev.sdone_seq);
+    /* New session's MMCSS registration and scheduled timer must survive the previous shutdown */
+    WCHAR mcls[32] = { 0 }; DWORD mlen = 32;
+    CHECK(pRtwqGetWorkQueueMMCSSClass(WQ_CB_STANDARD, mcls, &mlen) == S_OK && !wcscmp(mcls, L"Audio"));
+    CHECK(WaitForSingleObject(rcb.ev, 3000) == WAIT_OBJECT_0 && rcb.last_status == S_OK);
+    CHECK(pRtwqUnregisterPlatformFromMMCSS() == S_OK);
+
+    /* Re-entrant RtwqStartup() inside ShutdownComplete() on the same thread must not deadlock */
+    CloseHandle(rev.ev_in_shutdown); CloseHandle(rev.ev_resume);
+    rev.ev_in_shutdown = rev.ev_resume = NULL;
+    rev.reenter_startup_on_done = TRUE;
+    rev.reenter_hr = E_FAIL;
+    CHECK(pRtwqShutdown() == S_OK);
+    CHECK(rev.reenter_hr == S_OK);
+    CHECK(pRtwqAllocateWorkQueue(RTWQ_STANDARD_WORKQUEUE, &q) == S_OK && q);
+    CHECK(pRtwqUnlockWorkQueue(q) == S_OK);
+    CHECK(pRtwqUnregisterPlatformEvents(&rev.iface) == S_OK && rev.ref == 1);
+
+    /* Concurrent startup/shutdown stress across two threads (while main holds 1 startup ref) */
+    HANDLE s1 = CreateThread(NULL, 0, stress_cycle_thread, NULL, 0, NULL);
+    HANDLE s2 = CreateThread(NULL, 0, stress_cycle_thread, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(s1, 5000) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(s2, 5000) == WAIT_OBJECT_0);
+    DWORD ec1 = 1, ec2 = 1;
+    CHECK(GetExitCodeThread(s1, &ec1) && ec1 == 0);
+    CHECK(GetExitCodeThread(s2, &ec2) && ec2 == 0);
+    CloseHandle(s1); CloseHandle(s2);
+
+    if (rcb.last_res) IRtwqAsyncResult_Release(rcb.last_res);
+    IRtwqAsyncResult_Release(rar);
+    CHECK(wait_eq(&rcb.ref, 1));
+    CloseHandle(rcb.ev);
 }
 
 static void test_serial_and_shared_queues(void)
@@ -293,9 +436,8 @@ static void test_serial_and_shared_queues(void)
     }
     CHECK(wait_long(&ser_ran, NSERIAL));
     CHECK(ser_overlap == 0 && ser_bad_order == 0 && ser_next == NSERIAL);
-    Sleep(20);
     int leaked = 0;
-    for (int i = 0; i < NSERIAL; i++) leaked += (ser_tokens[i].ref != 1);
+    for (int i = 0; i < NSERIAL; i++) leaked += !wait_eq(&ser_tokens[i].ref, 1);
     CHECK(leaked == 0);
 
     /* Re-entrant submission from inside callback on serial queue */
@@ -307,6 +449,7 @@ static void test_serial_and_shared_queues(void)
     CHECK(pRtwqPutWorkItem(sq, 0, r) == S_OK);
     IRtwqAsyncResult_Release(r);
     CHECK(wait_long(&ser_ran, 2) && ser_reentrant_ran == 1 && ser_overlap == 0);
+    CHECK(wait_eq(&re_start.ref, 1) && wait_eq(&ser_re_tok.ref, 1));
 
     /* Concurrent UnlockWorkQueue waits for running item and drops pending items */
     ser_ran = ser_overlap = ser_bad_order = ser_next = 0;
@@ -322,14 +465,14 @@ static void test_serial_and_shared_queues(void)
     CHECK(WaitForSingleObject(ser_entered, 5000) == WAIT_OBJECT_0);
     HANDLE th = CreateThread(NULL, 0, unlock_wq_thread, (void *)(UINT_PTR)sq, 0, NULL);
     CHECK(WaitForSingleObject(th, 100) == WAIT_TIMEOUT);
-    CHECK(ser_tokens[1].ref == 1 && ser_tokens[2].ref == 1);
+    CHECK(wait_eq(&ser_tokens[1].ref, 1) && wait_eq(&ser_tokens[2].ref, 1));
     SetEvent(ser_gate);
     DWORD code = 1;
     CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(th, &code) && code == S_OK);
     CloseHandle(th);
     CloseHandle(ser_gate); CloseHandle(ser_entered);
     ser_gate = ser_entered = NULL;
-    CHECK(ser_ran == 1);
+    CHECK(ser_ran == 1 && wait_eq(&ser_tokens[0].ref, 1));
     CHECK(pRtwqUnlockWorkQueue(sq) == RTWQ_E_INVALID_WORKQUEUE);
     /* And now mq's last lock (held by sq) was released too! */
     CHECK(pRtwqUnlockWorkQueue(mq) == RTWQ_E_INVALID_WORKQUEUE);
@@ -345,6 +488,7 @@ static void test_serial_and_shared_queues(void)
     CHECK(pRtwqPutWorkItem(sq2, 0, r) == S_OK);
     IRtwqAsyncResult_Release(r);
     CHECK(wait_long(&ser_ran, 1) && ser_self_unlock_hr == S_OK);
+    CHECK(wait_eq(&su_tok.ref, 1));   /* must wait before leaving stack frame */
     CHECK(pRtwqLockWorkQueue(sq2) == RTWQ_E_INVALID_WORKQUEUE);
 
     /* Shared work queues */
@@ -364,6 +508,17 @@ static void test_serial_and_shared_queues(void)
     CHECK(pRtwqUnlockWorkQueue(sh2) == S_OK);
     CHECK(pRtwqUnlockWorkQueue(sh1) == RTWQ_E_INVALID_WORKQUEUE);
     CHECK(pRtwqUnlockWorkQueue(sh3) == S_OK);
+
+    /* L2: shared queue class names >127 WCHARs must match identically without truncation mismatch */
+    WCHAR long1[145], long2[145];
+    for (int i = 0; i < 139; i++) { long1[i] = L'A'; long2[i] = L'A'; }
+    long1[139] = L'1'; long1[140] = 0;
+    long2[139] = L'2'; long2[140] = 0;
+    DWORD lq1 = 0, lq2 = 0, lq3 = 0, ltid1 = 0, ltid2 = 0, ltid3 = 0;
+    CHECK(pRtwqLockSharedWorkQueue(long1, 0, &ltid1, &lq1) == S_OK && lq1);
+    CHECK(pRtwqLockSharedWorkQueue(long1, 0, &ltid2, &lq2) == S_OK && lq2 == lq1 && ltid2 == ltid1);
+    CHECK(pRtwqLockSharedWorkQueue(long2, 0, &ltid3, &lq3) == S_OK && lq3 != lq1);
+    CHECK(pRtwqUnlockWorkQueue(lq1) == S_OK && pRtwqUnlockWorkQueue(lq2) == S_OK && pRtwqUnlockWorkQueue(lq3) == S_OK);
 }
 
 static void test_waiting_scheduled_periodic(void)
@@ -421,22 +576,29 @@ static void test_waiting_scheduled_periodic(void)
     CloseHandle(tm);
     CHECK(WaitForSingleObject(cb.ev, 3000) == WAIT_OBJECT_0 && cb.last_status == S_OK);
 
-    /* Periodic callback (WINAPI stdcall on i386!) with context refcount */
+    /* Periodic callbacks: BOTH WINAPI (__stdcall) and __cdecl must work across multiple ticks (H1, M4) */
     Token ctx = { { &tok_vtbl }, 1, 77 };
     DWORD pk = 0;
     rtwq_periodic_calls = rtwq_periodic_ctx_seen = 0;
     CHECK(pRtwqAddPeriodicCallback(NULL, NULL, &pk) == E_INVALIDARG);
     CHECK(pRtwqAddPeriodicCallback(rtwq_periodic_fn, &ctx.iface, &pk) == S_OK && pk != 0);
     CHECK(ctx.ref >= 2);
-    Sleep(120);
+    CHECK(wait_long(&rtwq_periodic_calls, 5));
     CHECK(pRtwqRemovePeriodicCallback(pk) == S_OK);
-    CHECK(rtwq_periodic_calls >= 2 && rtwq_periodic_ctx_seen >= 2);
-    Sleep(80);
-    CHECK(ctx.ref == 1);
+    CHECK(rtwq_periodic_calls >= 5 && rtwq_periodic_ctx_seen >= 5);
+    CHECK(wait_eq(&ctx.ref, 1));
     CHECK(pRtwqRemovePeriodicCallback(pk) == RTWQ_E_NOT_FOUND);
+
+    rtwq_periodic_cdecl_calls = rtwq_periodic_cdecl_ctx_seen = 0;
+    CHECK(pRtwqAddPeriodicCallback((RTWQPERIODICCALLBACK)(void *)rtwq_periodic_cdecl_fn, &ctx.iface, &pk) == S_OK && pk != 0);
+    CHECK(wait_long(&rtwq_periodic_cdecl_calls, 5));
+    CHECK(pRtwqRemovePeriodicCallback(pk) == S_OK);
+    CHECK(rtwq_periodic_cdecl_calls >= 5 && rtwq_periodic_cdecl_ctx_seen >= 5);
+    CHECK(wait_eq(&ctx.ref, 1));
 
     if (cb.last_res) IRtwqAsyncResult_Release(cb.last_res);
     IRtwqAsyncResult_Release(ar);
+    CHECK(wait_eq(&cb.ref, 1));
     CloseHandle(cb.ev);
 }
 
@@ -458,6 +620,8 @@ static void test_mmcss_join_deadline(void)
     CHECK(WaitForSingleObject(cb.ev, 3000) == WAIT_OBJECT_0 && cb.last_res != NULL);
     DWORD tid = 0;
     CHECK(pRtwqEndRegisterWorkQueueWithMMCSS(NULL, &tid) == E_INVALIDARG);
+    /* L2: unregister cannot accept a register result */
+    CHECK(pRtwqEndUnregisterWorkQueueWithMMCSS(cb.last_res) == E_INVALIDARG);
     CHECK(pRtwqEndRegisterWorkQueueWithMMCSS(cb.last_res, &tid) == S_OK && tid != 0);
 
     /* Query class (probe, too small, exact), priority, task id */
@@ -467,7 +631,7 @@ static void test_mmcss_join_deadline(void)
     CHECK(pRtwqGetWorkQueueMMCSSClass(q, NULL, &clen) == S_OK && clen == 10);   /* wcslen("Pro Audio") + 1 */
     WCHAR small_buf[4] = { 0 };
     DWORD slen = 4;
-    CHECK(pRtwqGetWorkQueueMMCSSClass(q, small_buf, &slen) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) && slen == 10);
+    CHECK(pRtwqGetWorkQueueMMCSSClass(q, small_buf, &slen) == RTWQ_E_BUFFERTOOSMALL && slen == 10);
     WCHAR full_buf[16] = { 0 };
     DWORD flen = 16;
     CHECK(pRtwqGetWorkQueueMMCSSClass(q, full_buf, &flen) == S_OK && flen == 10 && !wcscmp(full_buf, L"Pro Audio"));
@@ -484,9 +648,19 @@ static void test_mmcss_join_deadline(void)
     CHECK(pRtwqBeginUnregisterWorkQueueWithMMCSS(q, &cb.iface, NULL) == S_OK);
     CHECK(WaitForSingleObject(cb.ev, 3000) == WAIT_OBJECT_0 && cb.last_res != NULL);
     CHECK(pRtwqEndUnregisterWorkQueueWithMMCSS(NULL) == E_INVALIDARG);
+    /* L2: register cannot accept an unregister result */
+    CHECK(pRtwqEndRegisterWorkQueueWithMMCSS(cb.last_res, &tid) == E_INVALIDARG);
     CHECK(pRtwqEndUnregisterWorkQueueWithMMCSS(cb.last_res) == S_OK);
     flen = 16;
     CHECK(pRtwqGetWorkQueueMMCSSClass(q, full_buf, &flen) == S_OK && flen == 1 && full_buf[0] == 0);
+    CHECK(pRtwqGetWorkQueueMMCSSTaskId(q, &qtid) == S_OK && qtid == 0);
+
+    /* L2: empty MMCSS class with non-zero taskid clears task_id to 0 */
+    ResetEvent(cb.ev);
+    CHECK(pRtwqBeginRegisterWorkQueueWithMMCSS(q, L"", 77, 2, &cb.iface, NULL) == S_OK);
+    CHECK(WaitForSingleObject(cb.ev, 3000) == WAIT_OBJECT_0 && cb.last_res != NULL);
+    tid = 99;
+    CHECK(pRtwqEndRegisterWorkQueueWithMMCSS(cb.last_res, &tid) == S_OK && tid == 0);
     CHECK(pRtwqGetWorkQueueMMCSSTaskId(q, &qtid) == S_OK && qtid == 0);
 
     /* Platform MMCSS */
@@ -497,6 +671,10 @@ static void test_mmcss_join_deadline(void)
     flen = 16;
     CHECK(pRtwqGetWorkQueueMMCSSClass(WQ_CB_STANDARD, full_buf, &flen) == S_OK && !wcscmp(full_buf, L"Playback"));
     CHECK(pRtwqGetWorkQueueMMCSSTaskId(WQ_CB_STANDARD, &qtid) == S_OK && qtid == ptid);
+    /* L2: empty platform MMCSS class clears task_id */
+    ptid = 88;
+    CHECK(pRtwqRegisterPlatformWithMMCSS(L"", &ptid, 2) == S_OK && ptid == 0);
+    CHECK(pRtwqGetWorkQueueMMCSSTaskId(WQ_CB_STANDARD, &qtid) == S_OK && qtid == 0);
     CHECK(pRtwqUnregisterPlatformFromMMCSS() == S_OK);
     CHECK(pRtwqGetWorkQueueMMCSSTaskId(WQ_CB_STANDARD, &qtid) == S_OK && qtid == 0);
 
@@ -527,6 +705,7 @@ static void test_mmcss_join_deadline(void)
 
     CHECK(pRtwqUnlockWorkQueue(q) == S_OK);
     if (cb.last_res) IRtwqAsyncResult_Release(cb.last_res);
+    CHECK(wait_eq(&cb.ref, 1));
     CloseHandle(cb.ev);
 }
 
