@@ -508,6 +508,21 @@ int main(void)
                 DWORD bsz[1] = { sizeof bad_shex };
                 size_t bad_len = make_dxbc_raw(sm5_dxbc, 1, stag, bdata, bsz);
                 CHECK(pD3DGetTraceInstructionOffsets(sm5_dxbc, bad_len, 0, 0, 0, NULL, &sm5_exec) == E_INVALIDARG);
+
+                /* H1: CUSTOMDATA is opcode 53 (len field == 0, actual length in dw[1]) and deriv_rtx/dsx is opcode 11 (executable) */
+                DWORD cd_shex[] = {
+                    0x00000050u, 14, /* ps_5_0, 14 dwords */
+                    53u, 6u, 0x3f800000u, 0x40000000u, 0x40400000u, 0x40800000u, /* CUSTOMDATA (6 dwords, non-exec) */
+                    11u | (5u << 24), 0x001000f2u, 0u, 0x00100e46u, 0u,          /* deriv_rtx r0, r0 (5 dwords, exec) */
+                    62u | (1u << 24),                                             /* ret (1 dword, exec) */
+                };
+                const unsigned char *cd_data[1] = { (const unsigned char *)cd_shex };
+                DWORD cd_sz[1] = { sizeof cd_shex };
+                size_t cd_len = make_dxbc_raw(sm5_dxbc, 1, stag, cd_data, cd_sz);
+                SIZE_T cd_offs[4] = { 0 };
+                CHECK(pD3DGetTraceInstructionOffsets(sm5_dxbc, cd_len, 0, 0, 4, cd_offs, &sm5_exec) == S_OK && sm5_exec == 2);
+                CHECK(cd_offs[0] == 24 && cd_offs[1] == 44);
+                CHECK(pD3DGetTraceInstructionOffsets(sm5_dxbc, cd_len, D3D_GET_INST_OFFSETS_INCLUDE_NON_EXECUTABLE, 0, 0, NULL, &sm5_all) == S_OK && sm5_all == 3);
             }
         }
     }
@@ -655,6 +670,27 @@ int main(void)
                 RELEASE(asm_err);
                 static const char bad_def[] = "vs_2_0\ndef c0, 1.0xyz, 0, 0, 0\n";
                 CHECK(FAILED(pD3DAssemble(bad_def, sizeof bad_def - 1, NULL, NULL, NULL, 0, &asm_b, &asm_err)) && !asm_b);
+                RELEASE(asm_err);
+                /* M1: INT64_MIN / -1 and INT64_MIN % -1 in #if must fail cleanly (no SIGFPE) */
+                static const char bad_div[] = "#if (-9223372036854775807 - 1) / -1\nvs_2_0\n#endif\nvs_2_0\nmov r0, v0\n";
+                CHECK(FAILED(pD3DAssemble(bad_div, sizeof bad_div - 1, NULL, NULL, NULL, 0, &asm_b, &asm_err)) && !asm_b);
+                RELEASE(asm_err);
+                static const char bad_mod[] = "#if (-9223372036854775807 - 1) % -1\nvs_2_0\n#endif\nvs_2_0\nmov r0, v0\n";
+                CHECK(FAILED(pD3DAssemble(bad_mod, sizeof bad_mod - 1, NULL, NULL, NULL, 0, &asm_b, &asm_err)) && !asm_b);
+                RELEASE(asm_err);
+                /* L2: empty-body macro DAG bomb stops at step cap without hanging */
+                static const char dag_mac[] =
+                    "#define E0\n#define E1 E0 E0\n#define E2 E1 E1\n#define E3 E2 E2\n#define E4 E3 E3\n"
+                    "#define E5 E4 E4\n#define E6 E5 E5\n#define E7 E6 E6\n#define E8 E7 E7\n#define E9 E8 E8\n"
+                    "#define E10 E9 E9\n#define E11 E10 E10\n#define E12 E11 E11\n#define E13 E12 E12\n"
+                    "#define E14 E13 E13\n#define E15 E14 E14\n#define E16 E15 E15\n#define E17 E16 E16\n"
+                    "#define E18 E17 E17\n#define E19 E18 E18\n#define E20 E19 E19\n#define E21 E20 E20\n"
+                    "vs_2_0\nE21\nmov r0, v0\n";
+                CHECK(FAILED(pD3DAssemble(dag_mac, sizeof dag_mac - 1, NULL, NULL, NULL, 0, &asm_b, &asm_err)) && !asm_b);
+                RELEASE(asm_err);
+                /* L3: extreme constant offset rejected cleanly without signed int overflow */
+                static const char bad_off[] = "vs_2_0\nmov r0, c1[2147483647]\n";
+                CHECK(FAILED(pD3DAssemble(bad_off, sizeof bad_off - 1, NULL, NULL, NULL, 0, &asm_b, &asm_err)) && !asm_b);
                 RELEASE(asm_err);
             }
         }
