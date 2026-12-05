@@ -370,6 +370,7 @@ static __thread int ddepth;
 extern "C" void tt_seh_frames_left(uintptr_t sp);
 extern __thread CONTEXT *tt_ldr_init_host;   /* instrcb.cpp: active LdrInitializeThunk host resume CONTEXT */
 extern WINAPI void tt_instr_ldr_restore_check(const CONTEXT *ctx, uintptr_t sp, uintptr_t cur_sp, uintptr_t lo, uintptr_t hi);
+extern void tt_syscall_pc_set(uintptr_t pc);   /* syscall.cpp: the dispatch selector that goes with the new PC */
 extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *rec)
 {
     tt_seh_frames_left((uintptr_t)ctx->Rsp);   /* before a consolidated unwind's catch block runs */
@@ -400,6 +401,7 @@ extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *c
      * the flags so that the trap comes after the first instruction there (a popf would trap one instruction early) */
     if (ctx->ContextFlags & 0x10) tt_dr_restore(ctx);   /* debug registers the handler (or a debugger) changed in the context */
     if (ctx->EFlags & 0x10100u) tt_restore_context_iret(ctx);
+    tt_syscall_pc_set((uintptr_t)ctx->Rip);
     tt_restore_context_asm(ctx, rec);
 }
 
@@ -1612,7 +1614,6 @@ static WINAPI void __attribute__((noreturn)) tt_RtlExitUserThread(DWORD code)
 /* NtContinue: the thread goes on with ctx (RtlRestoreContext's restore); alert: user APCs first, as NtTestAlert.
  * Programs call it through a direct system call too (syscall.cpp). Bad pointer: STATUS_ACCESS_VIOLATION, as the
  * kernel's probe of the record answers. */
-extern void tt_syscall_pc_set(uintptr_t pc);   /* syscall.cpp: the dispatch selector that goes with the new PC */
 extern WINAPI CONTEXT *tt_instr_ldr_continue(const CONTEXT *ctx, uintptr_t cur_sp, int ddepth);   /* instrcb.cpp */
 extern "C" __attribute__((visibility("hidden"))) WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert);   /* (instrcb.cpp) */
 extern "C" WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert)
@@ -1629,6 +1630,24 @@ extern "C" WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert)
     memcpy(&pc, (const uint8_t *)ctx + offsetof(CONTEXT, Rip), sizeof pc);
     tt_syscall_pc_set((uintptr_t)pc);
     tt_RtlRestoreContext(ctx, NULL);
+}
+static WINAPI NTSTATUS tt_NtRaiseException(EXCEPTION_RECORD *rec, CONTEXT *ctx, BOOLEAN first_chance)
+{
+    if (!rec || !ctx) return (NTSTATUS)0xC0000005;
+    EXCEPTION_RECORD local_rec;
+    alignas(16) CONTEXT local_ctx;
+    if (!tt_seh_safe_read((uintptr_t)rec, &local_rec, sizeof local_rec) ||
+        !tt_seh_safe_read((uintptr_t)ctx, &local_ctx, sizeof local_ctx))
+        return (NTSTATUS)0xC0000005;
+    if (local_rec.NumberParameters > EXCEPTION_MAXIMUM_PARAMETERS) return (NTSTATUS)0xC000000D;
+    if (first_chance) {
+        dispatch_exception(&local_rec, &local_ctx);
+    } else {
+        if (tt_dbg_on && tt_dbg_exception(&local_rec, &local_ctx, false, false))
+            tt_RtlRestoreContext(&local_ctx, NULL);
+        tt_exit_process((int)local_rec.ExceptionCode);
+    }
+    return 0;
 }
 static CDECL void tt___fastfail(unsigned code) { tt_log("__fastfail(%u)\n", code); tt_exit_process((int)0xC0000409); }
 static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DWORD f)
@@ -1700,6 +1719,7 @@ TT_EXPORTS("kernel32", seh,
     TT_X(RtlExitUserThread), TT_X(RaiseFailFastException), TT_X(__C_specific_handler),
     { "__chkstk", (void *)tt___chkstk })
 TT_EXPORTS("ntdll", seh_nt, TT_X(NtContinue), { "ZwContinue", (void *)tt_NtContinue },
+           TT_X(NtRaiseException), { "ZwRaiseException", (void *)tt_NtRaiseException },
            { "KiUserExceptionDispatcher", (void *)tt_KiUserExceptionDispatcher },
            { "__chkstk", (void *)tt___chkstk },
            { "RtlAddVectoredContinueHandler", (void *)tt_AddVectoredContinueHandler },

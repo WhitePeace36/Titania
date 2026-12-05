@@ -810,6 +810,25 @@ static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DW
     tt_exit_process((int)0xC0000409);
 }
 
+static WINAPI NTSTATUS tt_NtRaiseException(EXCEPTION_RECORD *rec, CONTEXT *ctx, BOOLEAN first_chance)
+{
+    if (!rec || !ctx) return (NTSTATUS)0xC0000005;
+    EXCEPTION_RECORD local_rec;
+    alignas(16) CONTEXT local_ctx;
+    if (!tt_seh_safe_read((uintptr_t)rec, &local_rec, sizeof local_rec) ||
+        !tt_seh_safe_read((uintptr_t)ctx, &local_ctx, sizeof local_ctx))
+        return (NTSTATUS)0xC0000005;
+    if (local_rec.NumberParameters > EXCEPTION_MAXIMUM_PARAMETERS) return (NTSTATUS)0xC000000D;
+    if (first_chance) {
+        dispatch_exception(&local_rec, &local_ctx);
+    } else {
+        if (tt_dbg_on && tt_dbg_exception(&local_rec, &local_ctx, false, false))
+            restore_context(&local_ctx);
+        tt_exit_process((int)local_rec.ExceptionCode);
+    }
+    return 0;
+}
+
 /* tests/seh.c, seh32.c: tt_seh_guard around a program callback; only != 0: the one code it catches. 0: it returned.
  * only == 0x7E570001 with TITANIA_TEST_HOOKS=1: any code, the callback runs inside a no-suspend region (a lock the
  * host frames hold); without the hooks 0xFFFFFFFF */
@@ -844,6 +863,7 @@ TT_EXPORTS("kernel32", seh,
     { "RtlRemoveVectoredExceptionHandler", (void *)tt_RemoveVectoredExceptionHandler },
     TT_X(RtlExitUserThread), TT_X(RaiseFailFastException))
 TT_EXPORTS("ntdll", seh_nt32,
+    TT_X(NtRaiseException), { "ZwRaiseException", (void *)tt_NtRaiseException },
     { "_chkstk", (void *)tt__chkstk }, { "_alloca_probe", (void *)tt__alloca_probe },
     { "RtlAddVectoredContinueHandler", (void *)tt_AddVectoredContinueHandler },
     { "RtlRemoveVectoredContinueHandler", (void *)tt_RemoveVectoredContinueHandler })

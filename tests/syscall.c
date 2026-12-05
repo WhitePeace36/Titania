@@ -988,6 +988,16 @@ static void *sys_stub(size_t slot, DWORD n, int args)
 #endif
 }
 
+static volatile int sys_raise_caught;
+static LONG CALLBACK sys_raise_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep && ep->ExceptionRecord && ep->ExceptionRecord->ExceptionCode == 0xE0005678u) {
+        sys_raise_caught = 1;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static void test_p1_6_syscalls(void)
 {
     typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } US_;
@@ -1087,6 +1097,43 @@ static void test_p1_6_syscalls(void)
     IOSB_S iosb = { { 0 }, 0 };
     CHECKX(sCio(NULL, &iosb), ST_INVALID_HANDLE);
     CHECKX(sCioEx(NULL, NULL, &iosb), ST_INVALID_HANDLE);
+
+    /* Direct syscall dispatch: NtRaiseException (0x0168, 3 args), NtCreateDebugObject (0x00a6, 4 args),
+     * NtRemoveProcessDebug (0x0173, 2 args), NtDebugActiveProcess (0x00ce, 2 args), NtDebugContinue (0x00cf, 3 args) */
+    typedef struct { HANDLE UniqueProcess, UniqueThread; } CID_S;
+    typedef NTSTATUS (WINAPI *raise_t)(EXCEPTION_RECORD *, CONTEXT *, BOOLEAN);
+    typedef NTSTATUS (WINAPI *cdbg_t)(HANDLE *, ACCESS_MASK, void *, ULONG);
+    typedef NTSTATUS (WINAPI *rdbg_t)(HANDLE, HANDLE);
+    typedef NTSTATUS (WINAPI *dcont_t)(HANDLE, CID_S *, NTSTATUS);
+    raise_t sRaise = (raise_t)sys_stub(42, 0x0168, 3);
+    cdbg_t sCdbg = (cdbg_t)sys_stub(43, 0x00a6, 4);
+    rdbg_t sRdbg = (rdbg_t)sys_stub(44, 0x0173, 2);
+    rdbg_t sAdbg = (rdbg_t)sys_stub(45, 0x00ce, 2);
+    dcont_t sDcont = (dcont_t)sys_stub(46, 0x00cf, 3);
+
+    CHECKX(sRaise(NULL, NULL, TRUE), (NTSTATUS)0xC0000005);
+    void *veh = AddVectoredExceptionHandler(1, sys_raise_veh);
+    CHECK(veh != NULL);
+    if (veh) {
+        EXCEPTION_RECORD rec; memset(&rec, 0, sizeof rec);
+        rec.ExceptionCode = 0xE0005678u;
+        CONTEXT ctx; memset(&ctx, 0, sizeof ctx);
+        sys_raise_caught = 0;
+        RtlCaptureContext(&ctx);
+        if (!sys_raise_caught) sRaise(&rec, &ctx, TRUE);
+        CHECK(sys_raise_caught == 1);
+        RemoveVectoredExceptionHandler(veh);
+    }
+    HANDLE dbg = NULL;
+    CHECKX(sCdbg(&dbg, 0x1F000F, NULL, 0), ST_SUCCESS);
+    CHECK(dbg != NULL);
+    if (dbg) {
+        CHECKX(sRdbg(GetCurrentProcess(), dbg), (NTSTATUS)0xC0000353);
+        CHECKX(sAdbg(GetCurrentProcess(), dbg), (NTSTATUS)0xC0000022);
+        CID_S cid = { (HANDLE)(ULONG_PTR)GetCurrentProcessId(), (HANDLE)(ULONG_PTR)GetCurrentThreadId() };
+        CHECKX(sDcont(dbg, &cid, 0x00010002), (NTSTATUS)0xC000000D);
+        CloseHandle(dbg);
+    }
 }
 
 int main(void)

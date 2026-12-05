@@ -3455,6 +3455,168 @@ static void test_thread_process_io_syscalls(void)
     if (ev) CloseHandle(ev);
 }
 
+static volatile int g_nt_raise_caught;
+static volatile ULONG_PTR g_nt_raise_p0, g_nt_raise_p1;
+static LONG CALLBACK veh_nt_raise(EXCEPTION_POINTERS *ep)
+{
+    if (ep && ep->ExceptionRecord && ep->ExceptionRecord->ExceptionCode == 0xE0001234u) {
+        if (ep->ExceptionRecord->NumberParameters == 2) {
+            g_nt_raise_p0 = ep->ExceptionRecord->ExceptionInformation[0];
+            g_nt_raise_p1 = ep->ExceptionRecord->ExceptionInformation[1];
+        }
+        g_nt_raise_caught++;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void test_raise_and_debug_syscalls(void)
+{
+    typedef struct { HANDLE UniqueProcess, UniqueThread; } CID_T;
+    NTF(NTSTATUS, NtRaiseException, EXCEPTION_RECORD *, CONTEXT *, BOOLEAN);
+    NTF(NTSTATUS, ZwRaiseException, EXCEPTION_RECORD *, CONTEXT *, BOOLEAN);
+    NTF(NTSTATUS, NtCreateDebugObject, HANDLE *, ACCESS_MASK, OA *, ULONG);
+    NTF(NTSTATUS, ZwCreateDebugObject, HANDLE *, ACCESS_MASK, OA *, ULONG);
+    NTF(NTSTATUS, NtDebugActiveProcess, HANDLE, HANDLE);
+    NTF(NTSTATUS, ZwDebugActiveProcess, HANDLE, HANDLE);
+    NTF(NTSTATUS, NtRemoveProcessDebug, HANDLE, HANDLE);
+    NTF(NTSTATUS, ZwRemoveProcessDebug, HANDLE, HANDLE);
+    NTF(NTSTATUS, NtSetInformationDebugObject, HANDLE, ULONG, void *, ULONG, ULONG *);
+    NTF(NTSTATUS, ZwSetInformationDebugObject, HANDLE, ULONG, void *, ULONG, ULONG *);
+    NTF(NTSTATUS, NtDebugContinue, HANDLE, CID_T *, NTSTATUS);
+    NTF(NTSTATUS, ZwDebugContinue, HANDLE, CID_T *, NTSTATUS);
+    CHECK(pNtRaiseException && pZwRaiseException && pNtCreateDebugObject && pZwCreateDebugObject);
+    CHECK(pNtDebugActiveProcess && pZwDebugActiveProcess && pNtRemoveProcessDebug && pZwRemoveProcessDebug);
+    CHECK(pNtSetInformationDebugObject && pZwSetInformationDebugObject && pNtDebugContinue && pZwDebugContinue);
+    if (!pNtRaiseException || !pNtCreateDebugObject || !pNtRemoveProcessDebug || !pNtSetInformationDebugObject || !pNtDebugContinue) return;
+
+    const NTSTATUS ST_INFO_LEN = (NTSTATUS)0xC0000004;
+    const NTSTATUS ST_ACC_VIOL = (NTSTATUS)0xC0000005;
+    const NTSTATUS ST_BAD_HANDLE = (NTSTATUS)0xC0000008;
+    const NTSTATUS ST_BAD_PARAM = (NTSTATUS)0xC000000D;
+    const NTSTATUS ST_ACC_DENIED = (NTSTATUS)0xC0000022;
+    const NTSTATUS ST_TYPE_MIS = (NTSTATUS)0xC0000024;
+    const NTSTATUS ST_PORT_NOT_SET = (NTSTATUS)0xC0000353;
+
+    /* ---- NtRaiseException ---- */
+    EXCEPTION_RECORD rec;
+    memset(&rec, 0, sizeof rec);
+    CONTEXT ctx;
+    memset(&ctx, 0, sizeof ctx);
+    CHECK(pNtRaiseException(NULL, &ctx, TRUE) == ST_ACC_VIOL);
+    CHECK(pNtRaiseException(&rec, NULL, TRUE) == ST_ACC_VIOL);
+    CHECK(pNtRaiseException((EXCEPTION_RECORD *)(ULONG_PTR)0x100, &ctx, TRUE) == ST_ACC_VIOL);
+    CHECK(pNtRaiseException(&rec, (CONTEXT *)(ULONG_PTR)0x100, TRUE) == ST_ACC_VIOL);
+    rec.NumberParameters = EXCEPTION_MAXIMUM_PARAMETERS + 1;
+    CHECK(pNtRaiseException(&rec, &ctx, TRUE) == ST_BAD_PARAM);
+
+    void *veh = AddVectoredExceptionHandler(1, veh_nt_raise);
+    CHECK(veh != NULL);
+    if (veh) {
+        /* Aligned first-chance raise caught and continued by VEH */
+        g_nt_raise_caught = 0; g_nt_raise_p0 = 0; g_nt_raise_p1 = 0;
+        memset(&rec, 0, sizeof rec);
+        rec.ExceptionCode = 0xE0001234u;
+        rec.NumberParameters = 2;
+        rec.ExceptionInformation[0] = 0x1111;
+        rec.ExceptionInformation[1] = 0x2222;
+        RtlCaptureContext(&ctx);
+        if (g_nt_raise_caught == 0) {
+            pNtRaiseException(&rec, &ctx, TRUE);
+        }
+        CHECK(g_nt_raise_caught == 1 && g_nt_raise_p0 == 0x1111 && g_nt_raise_p1 == 0x2222);
+
+        /* Unaligned EXCEPTION_RECORD and CONTEXT (+1 byte) */
+        static unsigned char unaligned_rec[sizeof(EXCEPTION_RECORD) + 16];
+        static unsigned char unaligned_ctx[sizeof(CONTEXT) + 32];
+        rec.ExceptionInformation[0] = 0x3333;
+        rec.ExceptionInformation[1] = 0x4444;
+        memcpy(unaligned_rec + 1, &rec, sizeof rec);
+        RtlCaptureContext(&ctx);
+        if (g_nt_raise_caught == 1) {
+            memcpy(unaligned_ctx + 1, &ctx, sizeof ctx);
+            pZwRaiseException((EXCEPTION_RECORD *)(unaligned_rec + 1), (CONTEXT *)(unaligned_ctx + 1), TRUE);
+        }
+        CHECK(g_nt_raise_caught == 2 && g_nt_raise_p0 == 0x3333 && g_nt_raise_p1 == 0x4444);
+        RemoveVectoredExceptionHandler(veh);
+    }
+
+    /* ---- NtCreateDebugObject / NtSetInformationDebugObject / NtRemoveProcessDebug / NtDebugActiveProcess / NtDebugContinue ---- */
+    HANDLE self = GetCurrentProcess();
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HANDLE low_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+    CHECK(ev && low_proc);
+
+    SetLastError(0x99887766);
+    HANDLE dbg = NULL, dbg_ro = NULL;
+    CHECK(pNtCreateDebugObject(NULL, 0x1F000F, NULL, 0) == ST_ACC_VIOL);
+    CHECK(pNtCreateDebugObject((HANDLE *)(ULONG_PTR)0x100, 0x1F000F, NULL, 0) == ST_ACC_VIOL);
+    CHECK(pNtCreateDebugObject(&dbg, 0x1F000F, NULL, 2) == ST_BAD_PARAM);
+    CHECK(pNtCreateDebugObject(&dbg, 0x1F000F, (OA *)(ULONG_PTR)0x100, 0) == ST_ACC_VIOL);
+    OA bad_oa = { 4, NULL, NULL, 0 };
+    CHECK(pNtCreateDebugObject(&dbg, 0x1F000F, &bad_oa, 0) == ST_BAD_PARAM);
+
+    OA inh_oa = { sizeof inh_oa, NULL, NULL, 2 /* OBJ_INHERIT */ };
+    unsigned char ubuf[64] = {0};
+    memcpy(ubuf + 1, &inh_oa, sizeof inh_oa);
+    CHECK(pNtCreateDebugObject((HANDLE *)(ubuf + 49), 0x1F000F, (OA *)(ubuf + 1), 1 /* DEBUG_KILL_ON_CLOSE */) == 0);
+    memcpy(&dbg, ubuf + 49, sizeof dbg);
+    CHECK(dbg != NULL);
+    DWORD hflags = 0;
+    CHECK(GetHandleInformation(dbg, &hflags) && (hflags & HANDLE_FLAG_INHERIT));
+
+    CHECK(pZwCreateDebugObject(&dbg_ro, 1 /* DEBUG_READ_EVENT only */, NULL, 0) == 0 && dbg_ro != NULL);
+
+    /* NtSetInformationDebugObject */
+    ULONG flag0 = 0, flag1 = 1, bad_flag = 2, rlen = 99;
+    CHECK(pNtSetInformationDebugObject(dbg, 1, &flag0, sizeof flag0, &rlen) == 0 && rlen == 0);
+    CHECK(pZwSetInformationDebugObject(dbg, 1, &flag1, sizeof flag1, &rlen) == 0 && rlen == 0);
+    CHECK(pNtSetInformationDebugObject(dbg, 2, &flag0, sizeof flag0, &rlen) == ST_BAD_PARAM);
+    CHECK(pNtSetInformationDebugObject(dbg, 1, &flag0, 2, &rlen) == ST_INFO_LEN && rlen == 4);
+    CHECK(pNtSetInformationDebugObject(dbg, 1, &bad_flag, sizeof bad_flag, &rlen) == ST_BAD_PARAM);
+    CHECK(pNtSetInformationDebugObject(dbg, 1, NULL, sizeof flag0, &rlen) == ST_ACC_VIOL);
+    CHECK(pNtSetInformationDebugObject(dbg, 1, &flag0, sizeof flag0, (ULONG *)(ULONG_PTR)0x100) == ST_ACC_VIOL);
+    CHECK(pNtSetInformationDebugObject(NULL, 1, &flag0, sizeof flag0, &rlen) == ST_BAD_HANDLE);
+    CHECK(pNtSetInformationDebugObject(ev, 1, &flag0, sizeof flag0, &rlen) == ST_TYPE_MIS);
+    CHECK(pNtSetInformationDebugObject(dbg_ro, 1, &flag0, sizeof flag0, &rlen) == ST_ACC_DENIED);
+
+    /* NtRemoveProcessDebug */
+    CHECK(pNtRemoveProcessDebug(self, dbg) == ST_PORT_NOT_SET);
+    CHECK(pZwRemoveProcessDebug(self, dbg_ro) == ST_ACC_DENIED);
+    CHECK(pNtRemoveProcessDebug(low_proc, dbg) == ST_ACC_DENIED);
+    CHECK(pNtRemoveProcessDebug(NULL, dbg) == ST_BAD_HANDLE);
+    CHECK(pNtRemoveProcessDebug(ev, dbg) == ST_TYPE_MIS);
+    CHECK(pNtRemoveProcessDebug(self, NULL) == ST_BAD_HANDLE);
+    CHECK(pNtRemoveProcessDebug(self, ev) == ST_TYPE_MIS);
+
+    /* NtDebugActiveProcess */
+    CHECK(pNtDebugActiveProcess(self, dbg) == ST_ACC_DENIED);
+    CHECK(pZwDebugActiveProcess(self, dbg_ro) == ST_ACC_DENIED);
+    CHECK(pNtDebugActiveProcess(NULL, dbg) == ST_BAD_HANDLE);
+    CHECK(pNtDebugActiveProcess(ev, dbg) == ST_TYPE_MIS);
+    CHECK(pNtDebugActiveProcess(self, NULL) == ST_BAD_HANDLE);
+    CHECK(pNtDebugActiveProcess(self, ev) == ST_TYPE_MIS);
+
+    /* NtDebugContinue */
+    CID_T cid = { (HANDLE)(ULONG_PTR)GetCurrentProcessId(), (HANDLE)(ULONG_PTR)GetCurrentThreadId() };
+    CHECK(pNtDebugContinue(dbg, &cid, 0) == ST_BAD_PARAM);
+    CHECK(pNtDebugContinue(dbg, NULL, 0x00010002 /* DBG_CONTINUE */) == ST_ACC_VIOL);
+    CHECK(pNtDebugContinue(NULL, &cid, 0x00010002) == ST_BAD_HANDLE);
+    CHECK(pNtDebugContinue(ev, &cid, 0x00010002) == ST_TYPE_MIS);
+    CHECK(pZwDebugContinue(dbg, &cid, 0x00010002) == ST_BAD_PARAM); /* no pending event */
+    HANDLE dbg_no_read = NULL;
+    CHECK(pNtCreateDebugObject(&dbg_no_read, 2 /* DEBUG_PROCESS_ASSIGN only */, NULL, 0) == 0 && dbg_no_read);
+    CHECK(pNtDebugContinue(dbg_no_read, &cid, 0x00010002) == ST_ACC_DENIED);
+    if (dbg_no_read) CloseHandle(dbg_no_read);
+
+    CHECK(GetLastError() == 0x99887766);
+
+    if (dbg_ro) CloseHandle(dbg_ro);
+    if (dbg) CloseHandle(dbg);
+    if (low_proc) CloseHandle(low_proc);
+    if (ev) CloseHandle(ev);
+}
+
 int main(int argc, char **argv)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -3839,6 +4001,7 @@ int main(int argc, char **argv)
     test_object_namespace();
     test_vm_syscalls();
     test_thread_process_io_syscalls();
+    test_raise_and_debug_syscalls();
     test_named_create_race();
     test_sysinfo();
     test_external_affinity();

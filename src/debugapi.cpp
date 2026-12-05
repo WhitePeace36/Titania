@@ -51,6 +51,9 @@
 #include <linux/hw_breakpoint.h>
 #include <vector>
 
+extern bool tt_mem_readable(const void *p, size_t n);
+extern bool tt_mem_writable(void *p, size_t n);
+
 volatile int tt_dbg_on;
 DWORD tt_main_thread_id(void);   /* process.cpp */
 HANDLE tt_spawn_open(DWORD pid);   /* spawn.cpp */
@@ -625,7 +628,7 @@ struct target {
     DWORD ptid, pcode;
     std::vector<std::pair<DWORD, HANDLE>> threads;   /* the thread handles of its events (ours to close) */
 };
-struct debug_object { std::vector<target *> t; bool kill_on_exit = true; };
+struct debug_object { pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; std::vector<target *> t; bool kill_on_exit = true; };
 __thread debug_object *thread_dbg;   /* (Windows keeps it in the TEB: DbgUiGetThreadDebugObject) */
 
 debug_object *dbg_object(void) { if (!thread_dbg) thread_dbg = new debug_object; return thread_dbg; }
@@ -931,6 +934,223 @@ static WINAPI void tt_DbgUiRemoteBreakin(void *arg)
     et(0);
 }
 
+/* ================================================================== NT debug object syscalls */
+
+namespace {
+constexpr int DBG_OBJ_KIND = 0x4E544442;
+constexpr NTSTATUS DBG_ST_SUCCESS = 0, DBG_ST_INFO_LEN = (NTSTATUS)0xC0000004,
+    DBG_ST_ACC_VIOL = (NTSTATUS)0xC0000005, DBG_ST_BAD_HANDLE = (NTSTATUS)0xC0000008,
+    DBG_ST_BAD_PARAM = (NTSTATUS)0xC000000D, DBG_ST_NO_MEM = (NTSTATUS)0xC0000017,
+    DBG_ST_ACC_DENIED = (NTSTATUS)0xC0000022, DBG_ST_TYPE_MIS = (NTSTATUS)0xC0000024,
+    DBG_ST_NOT_SUPP = (NTSTATUS)0xC00000BB, DBG_ST_PORT_NOT_SET = (NTSTATUS)0xC0000353;
+constexpr DWORD DBG_READ_EVENT = 0x0001, DBG_PROCESS_ASSIGN = 0x0002, DBG_SET_INFO = 0x0004;
+
+struct DBG_OA_ { ULONG Length; HANDLE RootDirectory; UNICODE_STRING *ObjectName; ULONG Attributes; void *SD, *SQOS; };
+struct DBG_CID_ { HANDLE UniqueProcess, UniqueThread; };
+static_assert(sizeof(DBG_CID_) == (TT_64 ? 16 : 8), "CLIENT_ID size");
+
+DWORD map_dbg_access(DWORD a)
+{
+    DWORD g = a & ~0xF2000000u;
+    if (a & 0x80000000u) g |= 0x20001u;   /* GENERIC_READ -> STANDARD_RIGHTS_READ | DEBUG_READ_EVENT */
+    if (a & 0x40000000u) g |= 0x20002u;   /* GENERIC_WRITE -> STANDARD_RIGHTS_WRITE | DEBUG_PROCESS_ASSIGN */
+    if (a & 0x20000000u) g |= 0x120000u;  /* GENERIC_EXECUTE */
+    if (a & 0x10000000u) g |= 0x1F000Fu;  /* GENERIC_ALL */
+    if (a & 0x02000000u) g |= 0x1F000Fu;  /* MAXIMUM_ALLOWED */
+    return g;
+}
+
+void drop_from_obj_locked(debug_object *d, target *t)
+{
+    for (size_t i = 0; i < d->t.size(); i++) if (d->t[i] == t) { d->t.erase(d->t.begin() + (long)i); break; }
+    if (t->fd >= 0) close(t->fd);
+    for (auto &p : t->threads) close_handle(p.second);
+    close_handle(t->hproc);
+    delete t;
+}
+
+void dbg_obj_destroy(void *p)
+{
+    debug_object *d = (debug_object *)p;
+    if (!d) return;
+    pthread_mutex_lock(&d->mu);
+    while (!d->t.empty()) {
+        target *t = d->t.back();
+        if (!d->kill_on_exit && !t->hung) {
+            dbg_msg m = {}; m.op = DBGM_DETACH;
+            send_rec(t->fd, m, -1, true);
+        }
+        drop_from_obj_locked(d, t);
+    }
+    pthread_mutex_unlock(&d->mu);
+    delete d;
+}
+
+NTSTATUS dbg_obj_ref(HANDLE h, DWORD need_right, tt::Ref &r, debug_object **out)
+{
+    r = tt::handle(h, 0);
+    if (!r) return DBG_ST_BAD_HANDLE;
+    if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != DBG_OBJ_KIND) return DBG_ST_TYPE_MIS;
+    if (need_right && !(tt_handle_access(h) & need_right)) return DBG_ST_ACC_DENIED;
+    *out = (debug_object *)r->u.custom.data;
+    return DBG_ST_SUCCESS;
+}
+}   /* namespace */
+
+static WINAPI NTSTATUS tt_NtCreateDebugObject(HANDLE *out, DWORD access, const DBG_OA_ *oa, ULONG flags)
+{
+    if (!out || !tt_mem_writable(out, sizeof(HANDLE))) return DBG_ST_ACC_VIOL;
+    if (flags & ~1u /* DEBUG_KILL_ON_CLOSE */) return DBG_ST_BAD_PARAM;
+    DBG_OA_ oa_copy = {};
+    if (oa) {
+        if (!tt_mem_readable(oa, sizeof oa_copy)) return DBG_ST_ACC_VIOL;
+        memcpy(&oa_copy, oa, sizeof oa_copy);
+        if (oa_copy.Length != sizeof oa_copy) return DBG_ST_BAD_PARAM;
+    }
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) return DBG_ST_NO_MEM;
+    debug_object *d = new debug_object();
+    d->kill_on_exit = (flags & 1u) != 0;
+    o->u.custom.kind = DBG_OBJ_KIND;
+    o->u.custom.data = d;
+    o->u.custom.destroy = dbg_obj_destroy;
+    HANDLE h = tt_handle_alloc_access(o, map_dbg_access(access));
+    if (!h) { tt_object_release(o); return DBG_ST_NO_MEM; }
+    if (oa_copy.Attributes & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
+    memcpy(out, &h, sizeof h);
+    return DBG_ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_NtDebugActiveProcess(HANDLE process, HANDLE dbg_handle)
+{
+    tt::Ref dr;
+    debug_object *d = nullptr;
+    if (NTSTATUS st = dbg_obj_ref(dbg_handle, DBG_PROCESS_ASSIGN, dr, &d)) return st;
+    if (process == (HANDLE)(LONG_PTR)-1) return DBG_ST_ACC_DENIED;
+    tt::Ref pr = tt::handle(process, 0);
+    if (!pr) return DBG_ST_BAD_HANDLE;
+    if (pr->type != TT_OBJ_PROCESS) return DBG_ST_TYPE_MIS;
+    DWORD pa = tt_handle_access(process);
+    if (pa && (pa & 0x0830u) != 0x0830u) return DBG_ST_ACC_DENIED; /* PROCESS_VM_READ|VM_WRITE|SUSPEND_RESUME */
+    DWORD pid = (DWORD)pr->u.process.pid;
+    if (!pid || pid == (DWORD)getpid()) return DBG_ST_ACC_DENIED;
+    if (!TT_64 && tt_process_is_32bit(process) == 0) return DBG_ST_NOT_SUPP;
+
+    DWORD saved_err = tt_get_last_error();
+    HANDLE hp = tt_spawn_open(pid);
+    tt_set_last_error(saved_err);
+    if (!hp) return DBG_ST_ACC_DENIED;
+
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) { tt_handle_close(hp); return DBG_ST_NO_MEM; }
+    uint32_t out = 0;
+    DWORD err = tt_hbroker_debug((pid_t)pid, HD_ATTACH, 0, sv[1], &out);
+    close(sv[1]);
+    if (err) {
+        close(sv[0]); tt_handle_close(hp);
+        return err == ERROR_ACCESS_DENIED ? DBG_ST_ACC_DENIED : DBG_ST_BAD_PARAM;
+    }
+
+    target *t = new target();
+    t->pid = pid; t->fd = sv[0]; t->hproc = hp; t->only_this = false;
+    pthread_mutex_lock(&d->mu);
+    d->t.push_back(t);
+    if (!d->kill_on_exit) { dbg_msg m = {}; m.op = DBGM_KILL_ON_EXIT; m.code = 0; if (!send_rec(t->fd, m, -1, true)) t->hung = true; }
+    pthread_mutex_unlock(&d->mu);
+    return DBG_ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_NtRemoveProcessDebug(HANDLE process, HANDLE dbg_handle)
+{
+    DWORD pid = 0;
+    if (process == (HANDLE)(LONG_PTR)-1) {
+        pid = (DWORD)getpid();
+    } else {
+        tt::Ref pr = tt::handle(process, 0);
+        if (!pr) return DBG_ST_BAD_HANDLE;
+        if (pr->type != TT_OBJ_PROCESS) return DBG_ST_TYPE_MIS;
+        if (!tt_process_access_ok(process, 0x0800 /* PROCESS_SUSPEND_RESUME */)) return DBG_ST_ACC_DENIED;
+        pid = (DWORD)pr->u.process.pid;
+    }
+    tt::Ref dr;
+    debug_object *d = nullptr;
+    if (NTSTATUS st = dbg_obj_ref(dbg_handle, DBG_PROCESS_ASSIGN, dr, &d)) return st;
+
+    pthread_mutex_lock(&d->mu);
+    target *hit = nullptr;
+    for (target *t : d->t) if (t->pid == pid) { hit = t; break; }
+    if (!hit) { pthread_mutex_unlock(&d->mu); return DBG_ST_PORT_NOT_SET; }
+    dbg_msg m = {}; m.op = DBGM_DETACH;
+    if (!hit->hung) send_rec(hit->fd, m, -1, true);
+    drop_from_obj_locked(d, hit);
+    pthread_mutex_unlock(&d->mu);
+    return DBG_ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_NtSetInformationDebugObject(HANDLE dbg_handle, ULONG info_class,
+                                                      void *info, ULONG len, ULONG *ret_len)
+{
+    if (ret_len && !tt_mem_writable(ret_len, sizeof(ULONG))) return DBG_ST_ACC_VIOL;
+    if (info_class != 1 /* DebugObjectFlagsInformation */) return DBG_ST_BAD_PARAM;
+    if (len != sizeof(ULONG)) {
+        if (ret_len) { ULONG need = sizeof(ULONG); memcpy(ret_len, &need, sizeof need); }
+        return DBG_ST_INFO_LEN;
+    }
+    if (!info || !tt_mem_readable(info, sizeof(ULONG))) return DBG_ST_ACC_VIOL;
+    ULONG flags = 0;
+    memcpy(&flags, info, sizeof flags);
+    if (flags & ~1u /* DEBUG_KILL_ON_CLOSE */) return DBG_ST_BAD_PARAM;
+
+    tt::Ref dr;
+    debug_object *d = nullptr;
+    if (NTSTATUS st = dbg_obj_ref(dbg_handle, DBG_SET_INFO, dr, &d)) return st;
+
+    pthread_mutex_lock(&d->mu);
+    d->kill_on_exit = (flags & 1u) != 0;
+    dbg_msg m = {}; m.op = DBGM_KILL_ON_EXIT; m.code = d->kill_on_exit ? 1 : 0;
+    for (target *t : d->t) if (!t->hung && !send_rec(t->fd, m, -1, true)) t->hung = true;
+    pthread_mutex_unlock(&d->mu);
+    if (ret_len) { ULONG z = 0; memcpy(ret_len, &z, sizeof z); }
+    return DBG_ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_NtDebugContinue(HANDLE dbg_handle, const DBG_CID_ *cid, NTSTATUS status)
+{
+    DWORD st = (DWORD)status;
+    if (st != DBG_CONTINUE_ && st != DBG_EXCEPTION_NOT_HANDLED_ && st != DBG_EXCEPTION_HANDLED_ && st != DBG_REPLY_LATER_)
+        return DBG_ST_BAD_PARAM;
+    if (!cid || !tt_mem_readable(cid, sizeof *cid)) return DBG_ST_ACC_VIOL;
+    DBG_CID_ c;
+    memcpy(&c, cid, sizeof c);
+    tt::Ref dr;
+    debug_object *d = nullptr;
+    if (NTSTATUS r = dbg_obj_ref(dbg_handle, DBG_READ_EVENT, dr, &d)) return r;
+
+    DWORD pid = (DWORD)(ULONG_PTR)c.UniqueProcess, tid = (DWORD)(ULONG_PTR)c.UniqueThread;
+    pthread_mutex_lock(&d->mu);
+    target *t = nullptr;
+    for (target *x : d->t) if (x->pid == pid) { t = x; break; }
+    if (!t || !t->pending || t->ptid != tid) { pthread_mutex_unlock(&d->mu); return DBG_ST_BAD_PARAM; }
+    t->pending = false;
+    if (!t->synth) {
+        dbg_msg m = {}; m.op = DBGM_CONTINUE; m.tid = tid; m.code = st;
+        if (!send_rec(t->fd, m, -1, true)) t->hung = true;
+    }
+    if (st != DBG_REPLY_LATER_ || t->synth) {
+        if (t->pcode == 4) {
+            for (size_t i = 0; i < t->threads.size(); i++) if (t->threads[i].first == tid) {
+                close_handle(t->threads[i].second);
+                t->threads.erase(t->threads.begin() + (long)i);
+                break;
+            }
+        } else if (t->pcode == 5) {
+            drop_from_obj_locked(d, t);
+        }
+    }
+    pthread_mutex_unlock(&d->mu);
+    return DBG_ST_SUCCESS;
+}
+
 /* ================================================================== hardware breakpoints (Dr0-3, Dr7) */
 
 namespace {
@@ -1068,4 +1288,12 @@ static WINAPI LONG_PTR tt_TitaniaDebugTest(int op, ULONG_PTR a, const char *s)
 TT_EXPORTS("kernel32", debugapi_k32, TT_X(TitaniaDebugTest),
     TT_X(WaitForDebugEvent), TT_X(WaitForDebugEventEx), TT_X(ContinueDebugEvent), TT_X(DebugActiveProcess),
     TT_X(DebugActiveProcessStop), TT_X(DebugSetProcessKillOnExit), TT_X(DebugBreakProcess))
-TT_EXPORTS("ntdll", debugapi_ntdll, TT_X(DbgUiConnectToDbg), TT_X(DbgUiRemoteBreakin))
+TT_EXPORTS("ntdll", debugapi_ntdll,
+    TT_X(DbgUiConnectToDbg), TT_X(DbgUiRemoteBreakin),
+    TT_X(NtCreateDebugObject), TT_X(NtDebugActiveProcess), TT_X(NtRemoveProcessDebug),
+    TT_X(NtSetInformationDebugObject), TT_X(NtDebugContinue),
+    { "ZwCreateDebugObject", (void *)tt_NtCreateDebugObject },
+    { "ZwDebugActiveProcess", (void *)tt_NtDebugActiveProcess },
+    { "ZwRemoveProcessDebug", (void *)tt_NtRemoveProcessDebug },
+    { "ZwSetInformationDebugObject", (void *)tt_NtSetInformationDebugObject },
+    { "ZwDebugContinue", (void *)tt_NtDebugContinue })
