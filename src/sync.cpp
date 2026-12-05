@@ -1517,8 +1517,41 @@ static void cancel_wait(tt_thread *t)
     __atomic_store_n(&t->wait_q, (void *)NULL, __ATOMIC_RELEASE);
 }
 
+extern "C" void tt_wait_cancel(tt_thread *t) { cancel_wait(t); }
+
+/* SEH / C++ unwind or longjmp to frame sp: unlink any stack-allocated tt_wait_q frames on this stack below sp
+ * (e.g. WndProc inside MsgWaitForMultipleObjects throwing/longjmping out). */
+extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp)
+{
+    uint8_t *teb = (uint8_t *)t->teb;
+    if (!teb) return;
+#ifdef __x86_64__
+    uintptr_t lo = *(uintptr_t *)(teb + TEB_DeallocationStack), hi = *(uintptr_t *)(teb + TEB_StackBase);
+#else
+    uintptr_t lo = *(uintptr_t *)(teb + TEB_StackLimit), hi = *(uintptr_t *)(teb + TEB_StackBase);
+#endif
+    tt_wait_q *q = (tt_wait_q *)__atomic_load_n(&t->wait_q, __ATOMIC_ACQUIRE);
+    while (q) {
+        uintptr_t qa = (uintptr_t)q;
+        if (lo && hi && !(qa >= lo && qa < hi)) break;   /* another fiber's stack */
+        if (qa >= sp) break;
+        tt_wait_q *outer = q->outer;
+        q_claim(q, Q_TIMEOUT);
+        while (__atomic_load_n(&q->signaled, __ATOMIC_ACQUIRE) == Q_CLAIMING) __builtin_ia32_pause();
+        for (DWORD i = 0; i < q->nlinked; i++) {
+            tt_object *o = q->objs[i];
+            olock(o);
+            if (q->ents[i].linked) entry_unlink(o, &q->ents[i]);
+            ounlock(o);
+        }
+        q = outer;
+        __atomic_store_n(&t->wait_q, (void *)q, __ATOMIC_RELEASE);
+    }
+}
+
 void tt_thread_finished(tt_thread *t)
 {
+    cancel_wait(t);
     abandon_mutexes(t);
     extern void tt_token_thread_exit(tt_thread *t);   /* security.cpp: its impersonation token (after finished: no token is set on it later) */
     tt_object *o = t->handle_obj;
@@ -1744,10 +1777,12 @@ static WINAPI HANDLE u8_CreateMutex(void *sa, BOOL owned, LPCSTR name)
     HANDLE h = create_named(o, name, TT_OBJ_MUTEX, sa);
     if (h && owned && tt_get_last_error() != ERROR_ALREADY_EXISTS) {   /* a new mutex we own: on our list */
         tt_object *m = href(h, TT_OBJ_MUTEX);
-        olock(m); plock(m);
-        if (tt_mxs(m)->owner == me->tid) own_link(me, m);
-        punlock(m); ounlock(m);
-        oref_drop(m);
+        if (m) {
+            olock(m); plock(m);
+            if (tt_mxs(m)->owner == me->tid) own_link(me, m);
+            punlock(m); ounlock(m);
+            oref_drop(m);
+        }
     }
     return h;
 }
@@ -2352,7 +2387,13 @@ static WINAPI void tt_DeleteCriticalSection(CRITICAL_SECTION *cs)
 {
     if (!cs) return;
     uint64_t *d = (uint64_t *)cs->DebugInfo;
-    if (d && d != (uint64_t *)(LONG_PTR)-1 && ((void **)d)[1] == cs && d[8] == CS_DEBUG_TAG) { d[8] = 0; free(d); }
+    if (d && d != (uint64_t *)(LONG_PTR)-1 && tt_mem_readable(d, 72)) {
+        void *cs_back = NULL;
+        uint64_t tag = 0;
+        memcpy(&cs_back, (const uint8_t *)d + sizeof(void *), sizeof cs_back);
+        memcpy(&tag, (const uint8_t *)d + 64, sizeof tag);
+        if (cs_back == cs && tag == CS_DEBUG_TAG) { d[8] = 0; free(d); }
+    }
     cs->DebugInfo = NULL; cs->LockCount = -1; cs->RecursionCount = 0; cs->OwningThread = NULL;
 }
 static WINAPI DWORD tt_SetCriticalSectionSpinCount(CRITICAL_SECTION *cs, DWORD s) { DWORD o = (DWORD)cs->SpinCount; cs->SpinCount = s; return o; }
@@ -2606,8 +2647,14 @@ static WINAPI NTSTATUS tt_RtlWaitOnAddress(volatile void *addr, void *cmp, SIZE_
     if (size != 1 && size != 2 && size != 4 && size != 8) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
     struct timespec ts = { 0, 0 };
     if (timeout) {
-        /* 100 ns units; unsigned: INT64_MIN has no positive counterpart */
-        uint64_t rel = *timeout < 0 ? 0 - (uint64_t)*timeout : (uint64_t)*timeout > filetime_now() ? (uint64_t)*timeout - filetime_now() : 0;
+        /* 100 ns units; unsigned: INT64_MIN has no positive counterpart; sample clock once to avoid underflow */
+        LONGLONG v = *timeout;
+        uint64_t rel;
+        if (v < 0) rel = 0 - (uint64_t)v;
+        else {
+            uint64_t now = filetime_now(), abs = (uint64_t)v;
+            rel = abs > now ? abs - now : 0;
+        }
         /* "forever" (programs pass INT64_MIN or a far-future time): beyond what the clock holds there is no
          * timeout. Bug: on i386 the seconds wrapped in the 32-bit time_t, the wait returned at once and the
          * caller's loop spun a core. */

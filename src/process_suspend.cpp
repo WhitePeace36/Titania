@@ -1191,6 +1191,20 @@ extern "C" bool tt_pe_ret_apply(void *uc)
  * region and stops when it leaves it; 3 busy inside libc, signal again; 4 counted as stopped while it waits
  * inside a region holding more than what it waits for (it stops itself when it comes out) */
 extern bool tt_signal_foreign(int sig, siginfo_t *si, void *ucv);   /* syscall.cpp: a host handler took a delivery from outside */
+/* Normal-context teardown trampoline for threads declared terminated while inside a no-suspend region
+ * (tt_thread_terminated_at_exit): never run tt_thread_teardown (locks/free) inside SIG_SUSPEND. */
+static void __attribute__((noreturn)) term_deferred_entry(void)
+{
+    tt_thread *t = tt_current();
+    extern void tt_thread_teardown(tt_thread *t);
+    tt_thread_teardown(t);
+    for (;;) {
+        uint32_t r = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&t->susp_ack, r, __ATOMIC_RELEASE);
+        futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
+        futex_op(&t->susp_req, FUTEX_WAIT_PRIVATE, (int)r, NULL);
+    }
+}
 static void suspend_handler(int sig, siginfo_t *si, void *ucv)
 {
     if (si && tt_signal_foreign(sig, si, ucv)) return;
@@ -1247,10 +1261,27 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     susp_ctx_unlock(t);
     __atomic_store_n(&t->susp_in, 1, __ATOMIC_SEQ_CST);
     /* declared terminated while it was still inside a region (tt_thread_terminated_at_exit): out of it now (this is
-     * its own stop, outside every lock), it leaves its waits and abandons its mutexes itself */
+     * its own stop, outside every lock), bounce out of SIG_SUSPEND to normal context before tearing down */
     if (__atomic_load_n(&t->term_deferred, __ATOMIC_SEQ_CST) && __atomic_exchange_n(&t->term_deferred, 0, __ATOMIC_SEQ_CST)) {
-        extern void tt_thread_teardown(tt_thread *t);
-        tt_thread_teardown(t);
+        uint32_t r = __atomic_load_n(&t->susp_req, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&t->susp_ack, r, __ATOMIC_RELEASE);
+        futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
+        ucontext_t *uc = (ucontext_t *)ucv;
+#ifdef __x86_64__
+        uintptr_t sp = (UC_SP(ucv) - 128) & ~(uintptr_t)15;   /* skip SysV red zone, 16-byte align */
+        sp -= 8;
+        *(uintptr_t *)sp = 0;
+        uc->uc_mcontext.gregs[REG_RSP] = (greg_t)sp;
+        uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)term_deferred_entry;
+#else
+        uintptr_t sp = (UC_SP(ucv) - 16) & ~(uintptr_t)15;
+        sp -= 4;
+        *(uintptr_t *)sp = 0;
+        uc->uc_mcontext.gregs[REG_ESP] = (greg_t)sp;
+        uc->uc_mcontext.gregs[REG_EIP] = (greg_t)(uintptr_t)term_deferred_entry;
+#endif
+        uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x400;   /* clear DF for SysV ABI entry */
+        return;
     }
     /* acknowledge the newest request each time round: a ResumeThread followed at once by another
      * SuspendThread can find this thread still here, and that suspender waits for its own ack */
@@ -1287,6 +1318,12 @@ __thread int tt_nosuspend, tt_suspend_pending, tt_ns_blocked;
 void tt_nosuspend_leave_slow(void)
 {
     tt_suspend_pending = 0;
+    tt_thread *t = tt_thread_has_teb() ? tt_current() : NULL;
+    if (t && __atomic_load_n(&t->term_deferred, __ATOMIC_SEQ_CST) &&
+        __atomic_exchange_n(&t->term_deferred, 0, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&t->susp_in, 1, __ATOMIC_SEQ_CST);
+        term_deferred_entry();
+    }
     stop_signal((pid_t)syscall(SYS_gettid), true);   /* the deferred suspension */
 }
 /* a region lock that is taken: wait for it as a blocked thread (see titania.h). The plain function: the name is
@@ -1775,7 +1812,10 @@ DWORD tt_process::thread_context(tt_thread *t, CONTEXT *c, bool set)
 }
 static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set)
 {
-    bool temp = false;
+    struct TempResume {
+        tt_thread *t; bool active = false;
+        ~TempResume() { if (active) resume_thread(t); }
+    } temp_guard{ t };
     /* stopped at a debug event: the context of the event (the exception's; what a debugger changes there is where the
      * thread goes on), not the registers of the wait it sits in */
     if (__atomic_load_n(&t->dbg_ctx, __ATOMIC_ACQUIRE) && tt_dbg_thread_context(t, c, set)) return 0;
@@ -1812,7 +1852,7 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set)
         if (t->finished) return ERROR_ACCESS_DENIED;
         DWORD err = 0;
         if (suspend_thread(t, false, &err) == (DWORD)-1) return err;
-        temp = true;
+        temp_guard.active = true;
     }
     /* Created suspended and not started yet: it has no registers of its own so far. (Bug: with a SuspendThread
      * on top of CREATE_SUSPENDED the call waited 250 ms and then read a context that was never allocated.) */
@@ -1826,16 +1866,20 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set)
         struct timespec nap = { 0, 50000 };
         nanosleep(&nap, NULL);
     }
-    /* (the program's buffer is copied outside the lock: a fault there must not leave it held. In a region: the handler
-     * of a thread that stops now waits for the copy, and its holder is not stopped meanwhile.) */
+    /* (the program's buffer is copied outside the lock: a fault there must not leave it held. Serialize
+     * susp_ctx/susp_dirty updates with resume_thread under suspend_lock -> susp_ctx_lock.) */
     DWORD f = c->ContextFlags;
     CONTEXT mine;
     if (set) memcpy(&mine, c, sizeof mine);   /* (memcpy: the program's may be less aligned) */
     DWORD err = 0;
-    tt_nosuspend_enter();
+    pthread_mutex_lock(&suspend_lock);
     susp_ctx_lock(t);
-    if (!set) { mine = *t->susp_ctx; if (t->susp_rgn) t->susp_seen = true; }
-    else {
+    if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0 || t->suspended || !t->susp_ctx) {
+        err = ERROR_NOT_SUPPORTED;
+    } else if (!set) {
+        mine = *t->susp_ctx;
+        if (t->susp_rgn) t->susp_seen = true;
+    } else {
         CONTEXT *s = t->susp_ctx;
         extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
         DWORD had = t->susp_dirty ? s->ContextFlags : 0;
@@ -1850,9 +1894,8 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set)
         else t->susp_dirty = true;
     }
     susp_ctx_unlock(t);
-    tt_nosuspend_leave();
-    if (!set) { memcpy(c, &mine, sizeof mine); c->ContextFlags = f; }
-    if (temp) resume_thread(t);
+    pthread_mutex_unlock(&suspend_lock);
+    if (!err && !set) { memcpy(c, &mine, sizeof mine); c->ContextFlags = f; }
     return err;
 }
 BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set)
@@ -1889,6 +1932,7 @@ static void __attribute__((noreturn)) main_thread_exit(tt_thread *t, DWORD code)
     tt_spawn_main_ended(code);   /* the parent's handle of it */
     for (;;) pause();   /* main() joins this pthread: it never returns */
 }
+extern "C" void tt_wait_cancel(tt_thread *t);   /* src/sync.cpp */
 WINAPI void __attribute__((noreturn)) tt_process::tt_ExitThread(DWORD code)
 {
     tt_thread *t = tt_current();
@@ -1896,6 +1940,7 @@ WINAPI void __attribute__((noreturn)) tt_process::tt_ExitThread(DWORD code)
     tt_nosuspend = tt_ns_blocked = 0;   /* called from the program: also from a callback made inside a no-suspend region, which ends here */
     if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* from an APC or hook inside a Winsock call: no destructor runs */
     if (t->sio & 3) tt_sio_drop(t);   /* the same for a synchronous I/O wait's mark (tt::SyncIo) */
+    if (__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED)) tt_wait_cancel(t);   /* from WndProc inside MsgWaitForMultipleObjects: unlink stack wait blocks before siglongjmp */
     if (t->exit_jmp) tt_real_siglongjmp(*(sigjmp_buf *)t->exit_jmp, 1);
     if (t == main_thread) main_thread_exit(t, code);
     tt_exit_process((int)code);   /* a host thread that was given a TEB */

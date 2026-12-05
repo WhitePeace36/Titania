@@ -151,10 +151,13 @@ static bool on_this_stack(uintptr_t a)
     uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_StackLimit), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
     return !lo || !hi || (a >= lo && a < hi);
 }
+extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp);   /* src/sync.cpp */
 extern "C" void tt_seh_frames_left(uintptr_t sp)
 {
     uintptr_t f = top_filter_frame;
     if (f && sp > f && on_this_stack(f)) top_filter_frame = 0;
+    tt_thread *t = tt_current();
+    if (__builtin_expect(__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED) != NULL, 0)) tt_wait_unwound(t, sp);
 }
 static __attribute__((noinline)) LONG call_top_filter(EXCEPTION_POINTERS *ep)
 {

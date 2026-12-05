@@ -574,12 +574,15 @@ struct seh_guard {
     seh_guard *prev;
 };
 static __thread seh_guard *guard_top;
+extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp);   /* src/sync.cpp */
 extern "C" void tt_seh_frames_left(uintptr_t sp)
 {
     uintptr_t f = top_filter_frame;
     if (f && sp > f && on_this_stack(f)) top_filter_frame = 0;
     /* guards whose frames the jump leaves (the program unwound or longjmp'ed out of a guarded call) */
     while (guard_top && guard_top->sp < sp && on_this_stack(guard_top->sp)) guard_top = guard_top->prev;
+    tt_thread *t = tt_current();
+    if (__builtin_expect(__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED) != NULL, 0)) tt_wait_unwound(t, sp);
 }
 static __attribute__((noinline)) LONG call_top_filter(EXCEPTION_POINTERS *ep)
 {
@@ -1009,7 +1012,11 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
         rec = &local_rec;
     }
     rec->ExceptionFlags |= EXCEPTION_UNWINDING | (end_frame ? 0 : EXCEPTION_EXIT_UNWIND);
-    if (end_frame) { tt_thread *t = tt_current(); if (t->sock_pins || (t->sio & 3)) tt_sock_unwound(t, (uintptr_t)end_frame); }   /* Winsock calls below the target end */
+    if (end_frame) {
+        tt_thread *t = tt_current();
+        if (t->sock_pins || (t->sio & 3)) tt_sock_unwound(t, (uintptr_t)end_frame);   /* Winsock calls below the target end */
+        if (__builtin_expect(__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED) != NULL, 0)) tt_wait_unwound(t, (uintptr_t)end_frame);
+    }
     *context = *captured;
     int level = ddepth;
     DISPATCHER_CONTEXT *collided = NULL;   /* the unwind this one collided with: its frame comes next */

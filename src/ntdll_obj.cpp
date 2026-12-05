@@ -224,13 +224,19 @@ NTSTATUS typed(HANDLE h, int type, tt::Ref &r)
 }
 uint64_t realtime_100ns(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (uint64_t)t.tv_sec * 10000000 + (uint64_t)t.tv_nsec / 100 + 116444736000000000ULL; }
 int64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
+/* NT timeout (negative relative 100 ns, non-negative absolute FILETIME) -> relative 100 ns (clock sampled once) */
+static uint64_t nt_timeout_rel_100ns(LONGLONG v)
+{
+    if (v < 0) return 0 - (uint64_t)v;   /* unsigned: INT64_MIN */
+    uint64_t now = realtime_100ns(), abs = (uint64_t)v;
+    return abs > now ? abs - now : 0;
+}
 /* NT timeout (NULL infinite, negative relative 100 ns, positive absolute FILETIME) -> ms for kernel32 */
 DWORD timeout_ms(const LONGLONG *t)
 {
     if (!t) return INFINITE;
-    LONGLONG v = *t;
-    if (v >= 0 && v <= (LONGLONG)realtime_100ns()) return 0;
-    uint64_t d = v < 0 ? 0 - (uint64_t)v : (uint64_t)v - realtime_100ns();   /* unsigned: INT64_MIN */
+    uint64_t d = nt_timeout_rel_100ns(*t);
+    if (!d) return 0;
     uint64_t ms = (d + 9999) / 10000;
     return ms >= INFINITE ? INFINITE : (DWORD)ms;   /* more than 49 days: no timeout */
 }
@@ -238,9 +244,8 @@ DWORD timeout_ms(const LONGLONG *t)
 int64_t deadline_ns(const LONGLONG *t)
 {
     if (!t) return -1;
-    LONGLONG v = *t;
-    if (v >= 0 && v <= (LONGLONG)realtime_100ns()) return mono_ns();
-    uint64_t d = v < 0 ? 0 - (uint64_t)v : (uint64_t)v - realtime_100ns();   /* unsigned: INT64_MIN */
+    uint64_t d = nt_timeout_rel_100ns(*t);
+    if (!d) return mono_ns();
     /* beyond what the clock holds (the deadline's seconds must fit a 32-bit time_t on i386, and d * 100
      * overflowed before that): no deadline */
     if (d / 10000000 >= 0x40000000) return -1;
