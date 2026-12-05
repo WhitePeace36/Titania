@@ -1471,6 +1471,82 @@ static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION 
     if (!r) tt_set_last_error(e);
     return r;
 }
+/* OfferVirtualMemory / ReclaimVirtualMemory / DiscardVirtualMemory: validate the entire page-aligned
+ * committed private range (writable without PAGE_GUARD when need_rw) and optionally madvise(MADV_DONTNEED)
+ * atomically under mem_lock so concurrent VirtualProtect/VirtualFree cannot race with madvise. */
+DWORD tt_vm_reuse(void *addr, SIZE_T size, bool need_rw, bool discard)
+{
+    uintptr_t a = (uintptr_t)addr, end = a + size;
+    if ((a & 4095) || !size || (size & 4095) || end < a || beyond_user_space(addr) || beyond_user_space((const void *)(end - 1)))
+        return ERROR_INVALID_PARAMETER;
+    auto prot_ok = [need_rw](DWORD p) {
+        if (!need_rw) return true;
+        if (p & 0x100 /* PAGE_GUARD */) return false;
+        DWORD b = p & 0xFF;
+        return b == 0x04 /* PAGE_READWRITE */ || b == 0x40 /* PAGE_EXECUTE_READWRITE */;
+    };
+    mem_lock_enter();
+    for (uintptr_t cur = a; cur < end; ) {
+        int i = region_find((const void *)cur);
+        i = rview_sync_at((const void *)cur, i);
+        if (i >= 0) {
+            region *r = &regions[i];
+            if (r->state != MEM_COMMIT || r->type != MEM_PRIVATE || !prot_ok(r->prot)) {
+                mem_lock_leave();
+                return ERROR_INVALID_PARAMETER;
+            }
+            uintptr_t next = (uintptr_t)(r->base + r->size);
+            if (next <= cur) { mem_lock_leave(); return ERROR_INVALID_PARAMETER; }
+            cur = next;
+            continue;
+        }
+        if (vm_npool && vm_pool_of(cur, cur + 1) >= 0) {
+            mem_lock_leave();
+            return ERROR_INVALID_PARAMETER;
+        }
+        MEMORY_BASIC_INFORMATION mbi;
+        memset(&mbi, 0, sizeof mbi);
+        if (!query_maps((const void *)cur, &mbi)) {
+            mem_lock_leave();
+            return ERROR_INVALID_PARAMETER;
+        }
+        if (vm_npool) {
+            uintptr_t b = (uintptr_t)mbi.BaseAddress, e = b + mbi.RegionSize;
+            int lo = 0, hi = vm_npool;
+            while (lo < hi) { int m = (lo + hi) / 2; if (vm_pool[m].hi <= cur) lo = m + 1; else hi = m; }
+            if (lo < vm_npool && vm_pool[lo].lo < e) e = vm_pool[lo].lo;
+            if (lo > 0 && vm_pool[lo - 1].hi > b) b = vm_pool[lo - 1].hi;
+            mbi.BaseAddress = (void *)b; mbi.RegionSize = e - b;
+        }
+        query_from_page((const void *)cur, &mbi);
+        if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE) host_guard_scan(&mbi);
+        if (__atomic_load_n(&vm_guards, __ATOMIC_RELAXED)) {
+            uintptr_t b = (uintptr_t)mbi.BaseAddress, e = b + mbi.RegionSize;
+            if (int k = hguard_find(b); k >= 0) {
+                if (hguard[k].hi < e) e = hguard[k].hi;
+                mbi.State = MEM_COMMIT; mbi.Protect = hguard[k].prot | 0x100; mbi.RegionSize = e - b;
+            } else for (int j = 0; j < nhguard; j++) if (hguard[j].lo > b && hguard[j].lo < e) { e = hguard[j].lo; mbi.RegionSize = e - b; }
+        }
+        if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE || !prot_ok(mbi.Protect) || mbi.RegionSize == 0) {
+            mem_lock_leave();
+            return ERROR_INVALID_PARAMETER;
+        }
+        uintptr_t next = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+        int lo = 0, hi = nregions;
+        while (lo < hi) { int m = (lo + hi) / 2; if ((uintptr_t)regions[m].base <= cur) lo = m + 1; else hi = m; }
+        if (lo < nregions && (uintptr_t)regions[lo].base < next) next = (uintptr_t)regions[lo].base;
+        if (next <= cur) { mem_lock_leave(); return ERROR_INVALID_PARAMETER; }
+        cur = next;
+    }
+    DWORD err = 0;
+    if (discard && madvise(addr, size, MADV_DONTNEED) != 0) {
+        /* Linux returns EINVAL for mlock'd (VirtualLock) pages without discarding — benign for Windows
+         * DiscardVirtualMemory, whereas ENOMEM means part of the range is unmapped. */
+        if (errno != EINVAL) err = ERROR_INVALID_PARAMETER;
+    }
+    mem_lock_leave();
+    return err;
+}
 /* another process's answer as our MEMORY_BASIC_INFORMATION: false when it lies beyond what we can address (a 32-bit
  * caller, a 64-bit target) */
 bool tt_vm_mbi_native(const tt_vm_mbi &v, void *out)

@@ -5345,9 +5345,33 @@ static void test_core_299(void)
     {
         DWORD oldp = 0;
         CHECK(VirtualProtect(p, 4096, PAGE_READONLY, &oldp));
-        CHECK(pDiscard(p, 4096) == ERROR_INVALID_PARAMETER && p[0] == 7);   /* read-only not discarded */
+        CHECK(pOffer(p, 4096, 4) == ERROR_INVALID_PARAMETER);
+        CHECK(pReclaim(p, 4096) == ERROR_INVALID_PARAMETER);
+        CHECK(pDiscard(p, 4096) == ERROR_INVALID_PARAMETER && p[0] == 7);   /* read-only not offered/discarded */
+        CHECK(VirtualProtect(p, 4096, PAGE_NOACCESS, &oldp));
+        CHECK(pOffer(p, 4096, 4) == ERROR_INVALID_PARAMETER);
+        CHECK(pReclaim(p, 4096) == ERROR_INVALID_PARAMETER);
+        CHECK(pDiscard(p, 4096) == ERROR_INVALID_PARAMETER);
+        CHECK(VirtualProtect(p, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
+        CHECK(pOffer(p, 4096, 4) == ERROR_INVALID_PARAMETER);
+        CHECK(pReclaim(p, 4096) == ERROR_INVALID_PARAMETER);
+        CHECK(pDiscard(p, 4096) == ERROR_INVALID_PARAMETER);
         CHECK(VirtualProtect(p, 4096, PAGE_READWRITE, &oldp));
         CHECK(pDiscard(p, 4096) == ERROR_SUCCESS);
+        /* MEM_MAPPED must be rejected by Offer/Reclaim/Discard */
+        HANDLE fm = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, NULL);
+        CHECK(fm != NULL);
+        if (fm) {
+            void *mv = MapViewOfFile(fm, FILE_MAP_ALL_ACCESS, 0, 0, 4096);
+            CHECK(mv != NULL);
+            if (mv) {
+                CHECK(pOffer(mv, 4096, 4) == ERROR_INVALID_PARAMETER);
+                CHECK(pReclaim(mv, 4096) == ERROR_INVALID_PARAMETER);
+                CHECK(pDiscard(mv, 4096) == ERROR_INVALID_PARAMETER);
+                UnmapViewOfFile(mv);
+            }
+            CloseHandle(fm);
+        }
     }
     CHECK(VirtualFree(p + 4096, 4096, MEM_DECOMMIT));
     CHECK(pOffer(p, 3 * 4096, 4) == ERROR_INVALID_PARAMETER && pReclaim(p, 3 * 4096) == ERROR_INVALID_PARAMETER);   /* a hole */
@@ -5378,6 +5402,25 @@ static void test_core_299(void)
     CHECK(pGetRec(NULL, &cb, &prm, &ping, &fl) == E_INVALIDARG);
     CHECK(pGetRec(GetCurrentProcess(), NULL, &prm, &ping, &fl) == E_INVALIDARG);
     CHECK(pGetRec((HANDLE)(ULONG_PTR)0xdead0, &cb, &prm, &ping, &fl) == HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE));
+    {
+        HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+        CHECK(ev && pGetRec(ev, &cb, &prm, &ping, &fl) == HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE));
+        if (ev) CloseHandle(ev);
+        /* sibling GetApplicationRestartSettings: unaligned + bad/RO pointer probes */
+        CHECK(RegisterApplicationRestart(L"--ok", 0) == S_OK);
+        BYTE usz[8], ufl[8]; DWORD init_sz = 32; memcpy(usz + 1, &init_sz, 4);
+        BYTE ucmd[68];
+        CHECK(GetApplicationRestartSettings(GetCurrentProcess(), (PWSTR)(ucmd + 1), (DWORD *)(usz + 1), (DWORD *)(ufl + 1)) == S_OK);
+        void *ro = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
+        CHECK(ro != NULL);
+        if (ro) {
+            DWORD rsz = 32;
+            CHECK(GetApplicationRestartSettings(GetCurrentProcess(), (PWSTR)ro, &rsz, NULL) == HRESULT_FROM_WIN32(ERROR_NOACCESS));
+            CHECK(GetApplicationRestartSettings(GetCurrentProcess(), NULL, (DWORD *)ro, NULL) == HRESULT_FROM_WIN32(ERROR_NOACCESS));
+            VirtualFree(ro, 0, MEM_RELEASE);
+        }
+        CHECK(UnregisterApplicationRestart() == S_OK);
+    }
     CHECK(UnregisterApplicationRecoveryCallback() == S_OK);
     CHECK(pGetRec(GetCurrentProcess(), &cb, &prm, &ping, &fl) == S_FALSE);
 
@@ -5418,6 +5461,99 @@ static void test_core_299(void)
     }
     kd.cbSize = 4;
     SetLastError(0); CHECK(!FindActCtxSectionGuid(0, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, &kd) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* M1: cbSize validated against all 3 RETURN_* flags (0x7), full cbSize probed, and ulFlags/AssemblyMetadata zeroed */
+    {
+        kd.cbSize = FIELD_OFFSET(ACTCTX_SECTION_KEYED_DATA, hActCtx);
+        SetLastError(0); CHECK(!FindActCtxSectionGuid(0, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, &kd) && GetLastError() == ERROR_SXS_KEY_NOT_FOUND);
+        SetLastError(0); CHECK(!FindActCtxSectionGuid(FIND_ACTCTX_SECTION_KEY_RETURN_HACTCTX, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, &kd) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0); CHECK(!FindActCtxSectionGuid(FIND_ACTCTX_SECTION_KEY_RETURN_FLAGS, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, &kd) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0); CHECK(!FindActCtxSectionGuid(FIND_ACTCTX_SECTION_KEY_RETURN_ASSEMBLY_METADATA, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, &kd) && GetLastError() == ERROR_INVALID_PARAMETER);
+        kd.cbSize = FIELD_OFFSET(ACTCTX_SECTION_KEYED_DATA, ulFlags);   /* 68 on x64, 40 on i386 */
+        SetLastError(0); CHECK(!FindActCtxSectionGuid(FIND_ACTCTX_SECTION_KEY_RETURN_HACTCTX, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, &kd) && GetLastError() == ERROR_SXS_KEY_NOT_FOUND);
+        SetLastError(0); CHECK(!FindActCtxSectionGuid(FIND_ACTCTX_SECTION_KEY_RETURN_FLAGS, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, &kd) && GetLastError() == ERROR_INVALID_PARAMETER);
+        kd.cbSize = FIELD_OFFSET(ACTCTX_SECTION_KEYED_DATA, AssemblyMetadata);   /* 72 on x64, 44 on i386 */
+        SetLastError(0); CHECK(!FindActCtxSectionGuid(FIND_ACTCTX_SECTION_KEY_RETURN_FLAGS, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, &kd) && GetLastError() == ERROR_SXS_KEY_NOT_FOUND);
+        SetLastError(0); CHECK(!FindActCtxSectionGuid(FIND_ACTCTX_SECTION_KEY_RETURN_ASSEMBLY_METADATA, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, &kd) && GetLastError() == ERROR_INVALID_PARAMETER);
+        kd.cbSize = sizeof kd;
+        SetLastError(0); CHECK(!FindActCtxSectionGuid(7, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, &kd) && GetLastError() == ERROR_SXS_KEY_NOT_FOUND);
+        /* full cbSize probe + bad/page-straddling str in FindActCtxSectionStringW/A */
+        BYTE *pg = VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(pg != NULL);
+        if (pg) {
+            DWORD oldp = 0;
+            CHECK(VirtualProtect(pg + 4096, 4096, PAGE_NOACCESS, &oldp));
+            PACTCTX_SECTION_KEYED_DATA edge_kd = (PACTCTX_SECTION_KEYED_DATA)(pg + 4096 - 16);
+            edge_kd->cbSize = sizeof(ACTCTX_SECTION_KEYED_DATA);
+            SetLastError(0); CHECK(!FindActCtxSectionGuid(7, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, edge_kd) && GetLastError() == ERROR_NOACCESS);
+            SetLastError(0); CHECK(!FindActCtxSectionStringW(7, NULL, ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION, L"x.dll", edge_kd) && GetLastError() == ERROR_NOACCESS);
+            WCHAR *edge_w = (WCHAR *)(pg + 4096) - 1; *edge_w = L'a';
+            char *edge_a = (char *)(pg + 4096) - 1; *edge_a = 'a';
+            SetLastError(0); CHECK(!FindActCtxSectionStringW(0, NULL, ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION, edge_w, &kd) && GetLastError() == ERROR_NOACCESS);
+            SetLastError(0); CHECK(!FindActCtxSectionStringA(0, NULL, ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION, edge_a, &kd) && GetLastError() == ERROR_NOACCESS);
+            SetLastError(0); CHECK(!FindActCtxSectionStringW(0, NULL, ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION, (LPCWSTR)(ULONG_PTR)0x1000, &kd) && GetLastError() == ERROR_NOACCESS);
+            SetLastError(0); CHECK(!FindActCtxSectionStringA(0, NULL, ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION, (LPCSTR)(ULONG_PTR)0x1000, &kd) && GetLastError() == ERROR_NOACCESS);
+            VirtualFree(pg, 0, MEM_RELEASE);
+        }
+        /* FindActCtxSectionStringW/A success on an unzeroed ACTCTX_SECTION_KEYED_DATA: ulFlags + AssemblyMetadata zeroed,
+         * and cbSize == offsetof(ulFlags) (68 on x64 / 40 on i386) still populates ulAssemblyRosterIndex */
+        char tdir[MAX_PATH], appm[MAX_PATH], asmm[MAX_PATH];
+        DWORD pid = GetCurrentProcessId();
+        snprintf(tdir, sizeof tdir, "C:\\tt_m1_%lu", (unsigned long)pid);
+        snprintf(appm, sizeof appm, "%s\\app.manifest", tdir);
+        snprintf(asmm, sizeof asmm, "%s\\tt_m1_asm.manifest", tdir);
+        if (CreateDirectoryA(tdir, NULL) || GetLastError() == ERROR_ALREADY_EXISTS) {
+            const char *app_xml =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n"
+                "  <dependency><dependentAssembly>\n"
+                "    <assemblyIdentity type=\"win32\" name=\"tt_m1_asm\" version=\"1.0.0.0\" processorArchitecture=\"*\"/>\n"
+                "  </dependentAssembly></dependency>\n"
+                "</assembly>\n";
+            const char *asm_xml =
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+                "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n"
+                "  <assemblyIdentity type=\"win32\" name=\"tt_m1_asm\" version=\"1.0.0.0\" processorArchitecture=\"*\"/>\n"
+                "  <file name=\"tt_m1_dummy.dll\"/>\n"
+                "</assembly>\n";
+            DWORD wn = 0;
+            HANDLE hf1 = CreateFileA(appm, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+            if (hf1 != INVALID_HANDLE_VALUE) { WriteFile(hf1, app_xml, (DWORD)strlen(app_xml), &wn, NULL); CloseHandle(hf1); }
+            HANDLE hf2 = CreateFileA(asmm, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+            if (hf2 != INVALID_HANDLE_VALUE) { WriteFile(hf2, asm_xml, (DWORD)strlen(asm_xml), &wn, NULL); CloseHandle(hf2); }
+            ACTCTXA ac; memset(&ac, 0, sizeof ac); ac.cbSize = sizeof ac; ac.lpSource = appm;
+            HANDLE hact = CreateActCtxA(&ac);
+            CHECK(hact != INVALID_HANDLE_VALUE);
+            if (hact != INVALID_HANDLE_VALUE) {
+                ULONG_PTR cookie = 0;
+                CHECK(ActivateActCtx(hact, &cookie));
+                /* full struct, unzeroed 0xAA fill, all 3 RETURN_* flags (0x7) */
+                ACTCTX_SECTION_KEYED_DATA full_kd;
+                memset(&full_kd, 0xAA, sizeof full_kd);
+                full_kd.cbSize = sizeof full_kd;
+                CHECK(FindActCtxSectionStringW(7, NULL, ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION, L"tt_m1_dummy.dll", &full_kd));
+                CHECK(full_kd.cbSize == sizeof full_kd && full_kd.hActCtx == hact && full_kd.ulAssemblyRosterIndex == 2);
+                CHECK(full_kd.ulFlags == 0);
+                CHECK(full_kd.AssemblyMetadata.lpInformation == NULL && full_kd.AssemblyMetadata.lpSectionBase == NULL &&
+                      full_kd.AssemblyMetadata.ulSectionLength == 0 && full_kd.AssemblyMetadata.lpSectionGlobalDataBase == NULL &&
+                      full_kd.AssemblyMetadata.ulSectionGlobalDataLength == 0);
+                if (full_kd.hActCtx == hact) ReleaseActCtx(full_kd.hActCtx);
+                /* cbSize == offsetof(ulFlags) (68 on x64 / 40 on i386): populates ulAssemblyRosterIndex without touching ulFlags */
+                memset(&full_kd, 0xAA, sizeof full_kd);
+                full_kd.cbSize = FIELD_OFFSET(ACTCTX_SECTION_KEYED_DATA, ulFlags);
+                CHECK(FindActCtxSectionStringW(0, NULL, ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION, L"tt_m1_dummy.dll", &full_kd));
+                CHECK(full_kd.ulAssemblyRosterIndex == 2 && full_kd.ulFlags == 0xAAAAAAAAu);
+                /* ANSI variant */
+                memset(&full_kd, 0xAA, sizeof full_kd);
+                full_kd.cbSize = sizeof full_kd;
+                CHECK(FindActCtxSectionStringA(FIND_ACTCTX_SECTION_KEY_RETURN_FLAGS | FIND_ACTCTX_SECTION_KEY_RETURN_ASSEMBLY_METADATA,
+                                               NULL, ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION, "tt_m1_dummy.dll", &full_kd));
+                CHECK(full_kd.ulFlags == 0 && full_kd.AssemblyMetadata.lpInformation == NULL);
+                DeactivateActCtx(0, cookie);
+                ReleaseActCtx(hact);
+            }
+            DeleteFileA(asmm); DeleteFileA(appm); RemoveDirectoryA(tdir);
+        }
+    }
 }
 
 int main(int argc, char **argv)

@@ -612,9 +612,11 @@ static WINAPI HRESULT tt_GetApplicationRestartSettings(HANDLE process, WCHAR *cm
     if (!tt_mem_writable(size, sizeof *size) || (flags && !tt_mem_writable(flags, sizeof *flags)))
         return (HRESULT)0x800703E6;   /* HRESULT_FROM_WIN32(ERROR_NOACCESS) */
     typedef DWORD (WINAPI *gpi_t)(HANDLE);
-    DWORD pid = ((gpi_t)tt_builtin_lookup("kernel32", "GetProcessId"))(process);
+    typedef DWORD (WINAPI *gcpi_t)(void);
+    static void *gpi_slot, *gcpi_slot;
+    DWORD pid = ((gpi_t)tt_cached_builtin(&gpi_slot, "kernel32", "GetProcessId"))(process);
     if (!pid) return (HRESULT)0x80070006;    /* HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE) */
-    if (pid != ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentProcessId"))())
+    if (pid != ((gcpi_t)tt_cached_builtin(&gcpi_slot, "kernel32", "GetCurrentProcessId"))())
         return (HRESULT)0x80070490;          /* another process's registration: not visible here (ERROR_NOT_FOUND) */
     DWORD avail = 0;
     memcpy(&avail, size, sizeof avail);
@@ -664,9 +666,11 @@ static WINAPI HRESULT tt_GetApplicationRecoveryCallback(HANDLE process, void **c
         (ping && !tt_mem_writable(ping, sizeof *ping)) || (flags && !tt_mem_writable(flags, sizeof *flags)))
         return (HRESULT)0x800703E6;   /* HRESULT_FROM_WIN32(ERROR_NOACCESS) */
     typedef DWORD (WINAPI *gpi_t)(HANDLE);
-    DWORD pid = ((gpi_t)tt_builtin_lookup("kernel32", "GetProcessId"))(process);
+    typedef DWORD (WINAPI *gcpi_t)(void);
+    static void *gpi_slot, *gcpi_slot;
+    DWORD pid = ((gpi_t)tt_cached_builtin(&gpi_slot, "kernel32", "GetProcessId"))(process);
     if (!pid) return (HRESULT)0x80070006;    /* HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE) */
-    if (pid != ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentProcessId"))())
+    if (pid != ((gcpi_t)tt_cached_builtin(&gcpi_slot, "kernel32", "GetCurrentProcessId"))())
         return 1 /* S_FALSE */;              /* another process's registration: not visible here */
     pthread_mutex_lock(&restart_lock);
     auto r = recovery;

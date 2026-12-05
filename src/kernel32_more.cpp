@@ -21,8 +21,12 @@
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
+#include <deque>
 #include <string>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -528,51 +532,142 @@ static WINAPI BOOL tt_SetFileValidData(HANDLE h, LONGLONG len)
 }
 /* ------------------------------------------------------------------ files by id, hard-link names */
 DWORD tt_path_error(const char *unix_path, int e);   /* file_path.cpp */
+HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWORD share, const void *sa, DWORD flags);   /* file.cpp */
+bool tt_safe_strnlen(const void *p, size_t unit, size_t max, size_t *len);   /* msvcrt_printf.cpp */
 namespace {
 constexpr DWORD ERROR_HANDLE_EOF_ = 38;
-/* the host directory of the drive (volume) a host path lies on: the "C:\" of "C:\dir\file"; empty off the drives */
-std::string volume_root(const char *unix_path)
+/* absolute host path (prepending getcwd if relative) */
+std::string abs_unix_path(const char *p)
+{
+    if (!p || !*p) return "";
+    if (p[0] == '/') return p;
+    char cwd[PATH_MAX];
+    if (!getcwd(cwd, sizeof cwd)) return p;
+    std::string r = cwd;
+    if (r.back() != '/') r += '/';
+    r += p;
+    return r;
+}
+/* parent directory of a host path ("/" for "/x" and "/") */
+std::string parent_dir(const std::string &p)
+{
+    size_t sl = p.rfind('/');
+    if (sl == std::string::npos || sl == 0) return "/";
+    return p.substr(0, sl);
+}
+/* real Linux mount point of path's st_dev: walk up parent directories while st_dev == dev.
+ * Fast (one stat per path component) and works identically under bwrap bind mounts and depth >= 2 mounts. */
+std::string mount_root(const std::string &path, dev_t dev)
+{
+    std::string cur = path;
+    while (cur.size() > 1 && cur.back() == '/') cur.pop_back();
+    while (cur.size() > 1) {
+        std::string par = parent_dir(cur);
+        struct stat st;
+        if (stat(par.c_str(), &st) || st.st_dev != dev) return cur;
+        cur = std::move(par);
+    }
+    return cur;
+}
+/* upper search boundary for a host path on dev: its drive root for non-Z: drives when on the same
+ * filesystem, else the real Linux mount point of dev (never blindly "/" on depth >= 2 mounts). */
+std::string volume_root(const char *unix_path, dev_t dev)
 {
     char *w = tt_unix_to_win(unix_path);
     std::string r;
-    if (w && w[0] && w[1] == ':') {
+    if (w && w[0] && w[1] == ':' && (w[0] | 0x20) != 'z') {
         char d[4] = { w[0], ':', '\\', 0 };
-        if (char *u = tt_win_to_unix(d)) { r = u; free(u); }
+        if (char *u = tt_win_to_unix(d)) {
+            struct stat st;
+            if (!stat(u, &st) && st.st_dev == dev) r = u;
+            free(u);
+        }
     }
     free(w);
-    return r;
+    return r.empty() ? mount_root(unix_path, dev) : r;
 }
-/* the paths below root (its file system only, links not followed) of the file (dev, ino), breadth-first, at most max.
- * shortcut: a walk of the volume, as Linux opens by inode only with CAP_DAC_READ_SEARCH (open_by_handle_at) where
- * NTFS looks the id up; a miss reads every directory of the drive. readdir's d_ino spares a stat per file. */
-void find_inode(const std::string &root, dev_t dev, ino_t ino, size_t max, std::vector<std::string> *out)
+/* Search upward parent-by-parent from start_dir to limit_root on filesystem `dev` for entries with
+ * inode `ino` (at most `max`). Each wave does a bounded breadth-first walk skipping directories already
+ * visited (by st_ino, preventing re-walks across upward waves and bind-mount loops). Never descends
+ * into host "/" when ascending from a subdirectory (only checks "/" itself). */
+void find_inode(const std::string &start_dir, const std::string &limit_root, dev_t dev, ino_t ino, size_t max, std::vector<std::string> *out)
 {
-    std::vector<std::string> dirs{ root };
-    for (size_t next = 0; next < dirs.size() && out->size() < max; next++) {
-        std::string d = dirs[next];
-        int fd = open(d.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-        DIR *dir = fd >= 0 ? fdopendir(fd) : nullptr;
-        if (!dir) { if (fd >= 0) close(fd); continue; }
-        if (d.back() != '/') d += '/';
-        while (struct dirent *de = readdir(dir)) {
-            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-            if (de->d_ino != ino && de->d_type != DT_DIR && de->d_type != DT_UNKNOWN) continue;
-            struct stat st;
-            if (fstatat(fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) || st.st_dev != dev) continue;   /* (another mount) */
-            if (st.st_ino == ino) { out->push_back(d + de->d_name); if (out->size() >= max) break; }
-            else if (S_ISDIR(st.st_mode)) dirs.push_back(d + de->d_name);
+    constexpr size_t MAX_DIRS = 4096, MAX_ENTRIES = 65536;
+    constexpr int MAX_DEPTH = 32;
+    struct stat lst;
+    bool have_limit = !limit_root.empty() && !stat(limit_root.c_str(), &lst) && lst.st_dev == dev;
+    ino_t limit_ino = have_limit ? lst.st_ino : 0;
+
+    std::unordered_set<uint64_t> visited;
+    size_t dirs_seen = 0, entries_seen = 0;
+    std::string cur = start_dir;
+    while (cur.size() > 1 && cur.back() == '/') cur.pop_back();
+    bool started_at_root = (cur == "/");
+
+    for (int wave = 0; wave < 64 && out->size() < max && dirs_seen < MAX_DIRS && entries_seen < MAX_ENTRIES; wave++) {
+        if (cur == "/" && !started_at_root) {
+            struct stat rst;
+            if (!stat("/", &rst) && rst.st_dev == dev && rst.st_ino == ino) out->push_back("/");
+            break;
         }
-        closedir(dir);
+        std::deque<std::pair<std::string, int>> q;
+        q.emplace_back(cur, 0);
+        ino_t wave_root_ino = 0;
+        bool wave_root_ok = false;
+
+        while (!q.empty() && out->size() < max && dirs_seen < MAX_DIRS && entries_seen < MAX_ENTRIES) {
+            std::string d = std::move(q.front().first);
+            int depth = q.front().second;
+            q.pop_front();
+
+            /* Allow symlinked roots at depth 0 (e.g. dosdevices/d:); never follow symlinks below. */
+            int fd = open(d.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | (depth ? O_NOFOLLOW : 0));
+            if (fd < 0) continue;
+            struct stat dst;
+            if (fstat(fd, &dst) || dst.st_dev != dev) { close(fd); continue; }
+            if (depth == 0) { wave_root_ino = dst.st_ino; wave_root_ok = true; }
+            if (!visited.insert((uint64_t)dst.st_ino).second) { close(fd); continue; }
+            dirs_seen++;
+            if (dst.st_ino == ino) {
+                out->push_back(d);
+                if (out->size() >= max) { close(fd); break; }
+            }
+            DIR *dir = fdopendir(fd);
+            if (!dir) { close(fd); continue; }
+            std::string prefix = d;
+            if (prefix.back() != '/') prefix += '/';
+            while (struct dirent *de = readdir(dir)) {
+                if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+                if (++entries_seen > MAX_ENTRIES) break;
+                if (de->d_type == DT_FIFO || de->d_type == DT_SOCK || de->d_type == DT_CHR || de->d_type == DT_BLK) continue;
+                struct stat st;
+                if (fstatat(fd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) || st.st_dev != dev) continue;   /* (another mount) */
+                if (st.st_ino == ino) {
+                    out->push_back(prefix + de->d_name);
+                    if (out->size() >= max) break;
+                }
+                if (S_ISDIR(st.st_mode) && depth < MAX_DEPTH && !visited.count((uint64_t)st.st_ino))
+                    q.emplace_back(prefix + de->d_name, depth + 1);
+            }
+            closedir(dir);
+        }
+
+        if (out->size() >= max || cur == "/" || (have_limit && wave_root_ok && wave_root_ino == limit_ino)) break;
+        std::string par = parent_dir(cur);
+        struct stat pst;
+        if (par == cur || stat(par.c_str(), &pst) || pst.st_dev != dev) break;
+        cur = std::move(par);
     }
 }
 }
-/* OpenFileById: the file of a FILE_ID_DESCRIPTOR on the volume of hVolumeHint (any open file or directory there),
- * opened as CreateFile opens it (OPEN_EXISTING; access, share mode, inheritance and flags alike: a directory needs
- * FILE_FLAG_BACKUP_SEMANTICS, else ERROR_ACCESS_DENIED). FileIdType and ExtendedFileIdType take the ids
- * GetFileInformationByHandle(Ex) report (the inode; the upper half of a 128-bit id is 0). An id no file has is
- * ERROR_INVALID_PARAMETER, as NTFS answers for a file record not in use; host files have no object ids
- * (ObjectIdType: ERROR_FILE_NOT_FOUND). A bad descriptor or type is ERROR_INVALID_PARAMETER, a hint that is no
- * file handle ERROR_INVALID_HANDLE. The directory of the hint is searched first, then its drive. */
+/* OpenFileById: the file of a FILE_ID_DESCRIPTOR on the volume of hVolumeHint (any open file, directory, or
+ * volume handle "\\.\C:" there), opened as CreateFile opens it (OPEN_EXISTING; access, share mode, inheritance
+ * and flags alike: a directory needs FILE_FLAG_BACKUP_SEMANTICS, else ERROR_ACCESS_DENIED). FileIdType and
+ * ExtendedFileIdType take the ids GetFileInformationByHandle(Ex) report (the inode; the upper half of a 128-bit
+ * id is 0). An id no file has is ERROR_INVALID_PARAMETER, as NTFS answers for a file record not in use; host
+ * files have no object ids (ObjectIdType: ERROR_FILE_NOT_FOUND). A bad descriptor or type is
+ * ERROR_INVALID_PARAMETER, a hint that is no file/volume handle ERROR_INVALID_HANDLE. Searches upward from the
+ * hint's directory to its drive/mount root, then opens the verified host path directly. */
 static WINAPI HANDLE tt_OpenFileById(HANDLE hint, const void *id, DWORD acc, DWORD share, void *sa, DWORD flags)
 {
     if (!id) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return INVALID_HANDLE_VALUE; }
@@ -583,37 +678,42 @@ static WINAPI HANDLE tt_OpenFileById(HANDLE hint, const void *id, DWORD acc, DWO
     if (!tt_mem_readable(id, 24)) { tt_set_last_error(ERROR_NOACCESS_); return INVALID_HANDLE_VALUE; }
     memcpy(&type, (const BYTE *)id + 4, 4); memcpy(&lo, (const BYTE *)id + 8, 8); memcpy(&hi, (const BYTE *)id + 16, 8);
     if (type > 2 /* ExtendedFileIdType */) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return INVALID_HANDLE_VALUE; }
-    tt::Ref o = data_file(hint);
+    tt::Ref o = tt::handle(hint, TT_OBJ_FILE);
     struct stat hs;
-    if (!o || fstat(o->u.file.fd, &hs)) { tt_set_last_error(ERROR_INVALID_HANDLE_); return INVALID_HANDLE_VALUE; }
+    std::string hp, fixed_root;
+    if (!o || o->u.file.pipe || o->u.file.sock || o->u.file.hid || o->u.file.comm) {
+        tt_set_last_error(ERROR_INVALID_HANDLE_); return INVALID_HANDLE_VALUE;
+    }
+    if (o->u.file.fd < 0) {
+        /* volume handle ("\\.\C:", "\\?\Volume{...}" from diskdev.cpp: disk is 'A'..'Z'; >= 0x100 is a physical disk) */
+        if (o->u.file.disk == 0 || o->u.file.disk >= 0x100) {
+            tt_set_last_error(ERROR_INVALID_HANDLE_); return INVALID_HANDLE_VALUE;
+        }
+        char d[4] = { (char)o->u.file.disk, ':', '\\', 0 };
+        char *ru = tt_win_to_unix(d);
+        if (!ru || stat(ru, &hs) || !S_ISDIR(hs.st_mode)) {
+            free(ru); tt_set_last_error(ERROR_INVALID_HANDLE_); return INVALID_HANDLE_VALUE;
+        }
+        hp = ru;
+        fixed_root = ru;
+        free(ru);
+    } else {
+        if (fstat(o->u.file.fd, &hs) || (!S_ISREG(hs.st_mode) && !S_ISDIR(hs.st_mode) && !S_ISLNK(hs.st_mode))) {
+            tt_set_last_error(ERROR_INVALID_HANDLE_); return INVALID_HANDLE_VALUE;
+        }
+        hp = abs_unix_path(current_unix_path(o.get()).c_str());
+    }
     if (type == 1 /* ObjectIdType */) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return INVALID_HANDLE_VALUE; }
     if ((type == 2 && hi) || !lo || (ino_t)lo != lo) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return INVALID_HANDLE_VALUE; }
-    std::string hp = current_unix_path(o.get());
     std::vector<std::string> found;
     if (hs.st_ino == (ino_t)lo && hs.st_nlink > 0 && !hp.empty()) found.push_back(hp);
     else if (!hp.empty()) {
-        if (S_ISDIR(hs.st_mode)) find_inode(hp, hs.st_dev, (ino_t)lo, 1, &found);
-        else if (size_t sl = hp.rfind('/'); sl && sl != std::string::npos) find_inode(hp.substr(0, sl), hs.st_dev, (ino_t)lo, 1, &found);
-        std::string root = volume_root(hp.c_str());
-        if (found.empty() && !root.empty()) find_inode(root, hs.st_dev, (ino_t)lo, 1, &found);
+        std::string start_dir = S_ISDIR(hs.st_mode) ? hp : parent_dir(hp);
+        std::string limit = fixed_root.empty() ? volume_root(start_dir.c_str(), hs.st_dev) : fixed_root;
+        find_inode(start_dir, limit, hs.st_dev, (ino_t)lo, 1, &found);
     }
-    char *w = found.empty() ? nullptr : tt_unix_to_win(found[0].c_str());
-    if (!w) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return INVALID_HANDLE_VALUE; }
-    WCHAR *ww = tt_u2w(w, -1);
-    free(w);
-    typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
-    HANDLE h = ww ? api<cf_t>("kernel32", "CreateFileW")(ww, acc, share, sa, 3 /* OPEN_EXISTING */, flags, nullptr) : INVALID_HANDLE_VALUE;
-    free(ww);
-    if (h == INVALID_HANDLE_VALUE) return h;
-    /* renamed or replaced since the walk: not the file asked for */
-    tt::Ref n = tt::handle(h, TT_OBJ_FILE);
-    struct stat ns;
-    if (!n || fstat(n->u.file.fd, &ns) || ns.st_dev != hs.st_dev || ns.st_ino != (ino_t)lo) {
-        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
-        tt_set_last_error(ERROR_INVALID_PARAMETER_);
-        return INVALID_HANDLE_VALUE;
-    }
-    return h;
+    if (found.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return INVALID_HANDLE_VALUE; }
+    return tt_file_open_unix_id(found[0].c_str(), hs.st_dev, (ino_t)lo, acc, share, sa, flags);
 }
 /* FindFirstFileNameW / FindNextFileNameW: the names (hard links) of a file on its volume, without the drive
  * ("\dir\file"). A buffer too small (in characters, with the terminator) is ERROR_MORE_DATA with the size needed,
@@ -644,17 +744,29 @@ bool take_link_name(char *list, DWORD *len, WCHAR *name)
 static WINAPI HANDLE tt_FindFirstFileNameW(const WCHAR *f, DWORD flags, DWORD *len, WCHAR *name)
 {
     if (flags || !f || !len) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return INVALID_HANDLE_VALUE; }
-    if (!tt_mem_readable(f, sizeof(WCHAR)) || !tt_mem_writable(len, sizeof *len)) { tt_set_last_error(ERROR_NOACCESS_); return INVALID_HANDLE_VALUE; }
-    WCHAR first_ch = 0;
-    memcpy(&first_ch, f, sizeof first_ch);
-    if (!first_ch) { tt_set_last_error(ERROR_PATH_NOT_FOUND_); return INVALID_HANDLE_VALUE; }
-    char *u = tt_win_to_unix(tt::U8(f));
+    size_t flen = 0;
+    if (!tt_safe_strnlen(f, sizeof(WCHAR), 32768, &flen) || !tt_mem_writable(len, sizeof *len)) {
+        tt_set_last_error(ERROR_NOACCESS_); return INVALID_HANDLE_VALUE;
+    }
+    if (!flen) { tt_set_last_error(ERROR_PATH_NOT_FOUND_); return INVALID_HANDLE_VALUE; }
+    if (flen >= 32768) { tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); return INVALID_HANDLE_VALUE; }
+    std::vector<WCHAR> fbuf(flen + 1);
+    memcpy(fbuf.data(), f, flen * sizeof(WCHAR));
+    fbuf[flen] = 0;
+    char *u = tt_win_to_unix(tt::U8(fbuf.data()));
     struct stat st;
     if (!u || stat(u, &st)) { DWORD e = u ? tt_path_error(u, errno) : ERROR_NOT_ENOUGH_MEMORY_; free(u); tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
     std::vector<std::string> paths;
     if (!S_ISDIR(st.st_mode) && st.st_nlink > 1) {   /* (a directory's link count counts its subdirectories) */
-        std::string root = volume_root(u);
-        if (!root.empty()) find_inode(root, st.st_dev, st.st_ino, st.st_nlink, &paths);
+        std::string search_path = abs_unix_path(u);
+        struct stat lst;
+        if ((!lstat(search_path.c_str(), &lst) && S_ISLNK(lst.st_mode)) || search_path.find("/.") != std::string::npos) {
+            char real[PATH_MAX];
+            if (realpath(search_path.c_str(), real)) search_path = real;
+        }
+        std::string start_dir = parent_dir(search_path);
+        std::string limit = volume_root(start_dir.c_str(), st.st_dev);
+        find_inode(start_dir, limit, st.st_dev, st.st_ino, st.st_nlink, &paths);
     }
     if (paths.empty()) paths.push_back(u);
     free(u);
@@ -681,8 +793,12 @@ static WINAPI BOOL tt_FindNextFileNameW(HANDLE h, DWORD *len, WCHAR *name)
     if (!o || o->u.find.dirpath || !o->u.find.pattern) { tt_set_last_error(ERROR_INVALID_HANDLE_); return FALSE; }
     if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     if (!tt_mem_writable(len, sizeof *len)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    if (!o->u.find.pattern[0]) { tt_set_last_error(ERROR_HANDLE_EOF_); return FALSE; }
-    return take_link_name(o->u.find.pattern, len, name);
+    tt_obj_lock(o.get());
+    BOOL r = FALSE;
+    if (!o->u.find.pattern[0]) tt_set_last_error(ERROR_HANDLE_EOF_);
+    else r = take_link_name(o->u.find.pattern, len, name) ? TRUE : FALSE;
+    tt_obj_unlock(o.get());
+    return r;
 }
 /* WinExec: CreateProcess with the show command; 33 on success, else the error (below 32), as Windows */
 static WINAPI UINT tt_WinExec(const char *cmd, UINT show)

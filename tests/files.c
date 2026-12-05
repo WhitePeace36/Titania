@@ -1002,6 +1002,161 @@ static int test_file_ids(void)
     RCHECK(GetProcAddress(GetModuleHandleA("kernelbase.dll"), "OpenFileById") != NULL);
     CloseHandle(sub); CloseHandle(dir);
     DeleteFileW(L"fid_d\\fid_b.bin"); RemoveDirectoryW(L"fid_d");
+
+    /* H1: secondary/tmpfs mount on Z:\tmp (different st_dev from CWD and "/") */
+    {
+        WCHAR tdir[MAX_PATH], tsub[MAX_PATH], ta[MAX_PATH], tb[MAX_PATH], tlnk[MAX_PATH];
+        DWORD pid = GetCurrentProcessId();
+        swprintf(tdir, MAX_PATH, L"Z:\\tmp\\tt_fid_%lu", (unsigned long)pid);
+        swprintf(tsub, MAX_PATH, L"%ls\\sub", tdir);
+        swprintf(ta, MAX_PATH, L"%ls\\a.bin", tdir);
+        swprintf(tb, MAX_PATH, L"%ls\\b.bin", tsub);
+        swprintf(tlnk, MAX_PATH, L"%ls\\lnk.bin", tsub);
+        if (CreateDirectoryW(tdir, NULL) || GetLastError() == ERROR_ALREADY_EXISTS) {
+            CreateDirectoryW(tsub, NULL);
+            HANDLE ha = CreateFileW(ta, GENERIC_READ | GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+            HANDLE hb = CreateFileW(tb, GENERIC_READ | GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+            RCHECK(ha != INVALID_HANDLE_VALUE && hb != INVALID_HANDLE_VALUE && WriteFile(ha, "tmp", 3, &n, NULL));
+            BY_HANDLE_FILE_INFORMATION bia, bib;
+            RCHECK(GetFileInformationByHandle(ha, &bia) && GetFileInformationByHandle(hb, &bib));
+            LONGLONG ida = (LONGLONG)bia.nFileIndexHigh << 32 | bia.nFileIndexLow;
+            HANDLE hsub = CreateFileW(tsub, GENERIC_READ, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+            RCHECK(hsub != INVALID_HANDLE_VALUE);
+            HANDLE fa = open_by_id(hsub, FileIdType, &ida, 8, GENERIC_READ, 7, 0);
+            char tb2[8] = { 0 };
+            RCHECK(fa != INVALID_HANDLE_VALUE && ReadFile(fa, tb2, 8, &n, NULL) && n == 3 && !memcmp(tb2, "tmp", 3));
+            if (fa != INVALID_HANDLE_VALUE) CloseHandle(fa);
+            RCHECK(CreateHardLinkW(tlnk, ta, NULL));
+            n = MAX_PATH;
+            HANDLE tfn = FindFirstFileNameW(tlnk, 0, &n, name);
+            RCHECK(tfn != INVALID_HANDLE_VALUE);
+            int tseen = 0;
+            if (tfn != INVALID_HANDLE_VALUE) {
+                tseen |= !lstrcmpiW(name, ta + 2) ? 1 : !lstrcmpiW(name, tlnk + 2) ? 2 : 0;
+                n = MAX_PATH;
+                RCHECK(FindNextFileNameW(tfn, &n, name));
+                tseen |= !lstrcmpiW(name, ta + 2) ? 1 : !lstrcmpiW(name, tlnk + 2) ? 2 : 0;
+                RCHECK(tseen == 3);
+                FindClose(tfn);
+            }
+            CloseHandle(hsub); CloseHandle(hb); CloseHandle(ha);
+            DeleteFileW(tlnk); DeleteFileW(tb); DeleteFileW(ta);
+            RemoveDirectoryW(tsub); RemoveDirectoryW(tdir);
+        }
+    }
+
+    /* M3: volume root directory (C:\), volume handle (\\.\C:), \\.\NUL rejection, DELETE_ON_CLOSE */
+    {
+        WCHAR cdir[MAX_PATH], csub[MAX_PATH], cf[MAX_PATH], cdel[MAX_PATH];
+        DWORD pid = GetCurrentProcessId();
+        swprintf(cdir, MAX_PATH, L"C:\\tt_fid_%lu", (unsigned long)pid);
+        swprintf(csub, MAX_PATH, L"%ls\\sub", cdir);
+        swprintf(cf, MAX_PATH, L"%ls\\f.bin", csub);
+        swprintf(cdel, MAX_PATH, L"%ls\\del.bin", cdir);
+        RCHECK(CreateDirectoryW(cdir, NULL) || GetLastError() == ERROR_ALREADY_EXISTS);
+        RCHECK(CreateDirectoryW(csub, NULL) || GetLastError() == ERROR_ALREADY_EXISTS);
+        HANDLE hc = CreateFileW(cf, GENERIC_READ | GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+        RCHECK(hc != INVALID_HANDLE_VALUE && WriteFile(hc, "vol", 3, &n, NULL));
+        BY_HANDLE_FILE_INFORMATION bic, bir;
+        RCHECK(GetFileInformationByHandle(hc, &bic));
+        LONGLONG idc = (LONGLONG)bic.nFileIndexHigh << 32 | bic.nFileIndexLow;
+        HANDLE hroot = CreateFileW(L"C:\\", GENERIC_READ, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        RCHECK(hroot != INVALID_HANDLE_VALUE && GetFileInformationByHandle(hroot, &bir));
+        LONGLONG idroot = (LONGLONG)bir.nFileIndexHigh << 32 | bir.nFileIndexLow;
+        CloseHandle(hroot);
+        /* open volume root C:\ by ID from a nested file hint: ACCESS_DENIED without BACKUP_SEMANTICS, ok with it */
+        SetLastError(0);
+        RCHECK(open_by_id(hc, FileIdType, &idroot, 8, GENERIC_READ, 7, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+        HANDLE ro = open_by_id(hc, FileIdType, &idroot, 8, GENERIC_READ, 7, FILE_FLAG_BACKUP_SEMANTICS);
+        BY_HANDLE_FILE_INFORMATION bir2;
+        RCHECK(ro != INVALID_HANDLE_VALUE && GetFileInformationByHandle(ro, &bir2) && (bir2.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+               bir2.nFileIndexLow == bir.nFileIndexLow && bir2.nFileIndexHigh == bir.nFileIndexHigh);
+        if (ro != INVALID_HANDLE_VALUE) CloseHandle(ro);
+        /* volume handle \\.\C: as hVolumeHint */
+        HANDLE vol = CreateFileW(L"\\\\.\\C:", 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        RCHECK(vol != INVALID_HANDLE_VALUE);
+        if (vol != INVALID_HANDLE_VALUE) {
+            HANDLE vf = open_by_id(vol, FileIdType, &idc, 8, GENERIC_READ, 7, 0);
+            char vb[8] = { 0 };
+            RCHECK(vf != INVALID_HANDLE_VALUE && ReadFile(vf, vb, 8, &n, NULL) && n == 3 && !memcmp(vb, "vol", 3));
+            if (vf != INVALID_HANDLE_VALUE) CloseHandle(vf);
+            HANDLE vr = open_by_id(vol, FileIdType, &idroot, 8, GENERIC_READ, 7, FILE_FLAG_BACKUP_SEMANTICS);
+            RCHECK(vr != INVALID_HANDLE_VALUE);
+            if (vr != INVALID_HANDLE_VALUE) CloseHandle(vr);
+            CloseHandle(vol);
+        }
+        /* \\.\NUL is not a filesystem handle */
+        HANDLE hnul = CreateFileW(L"\\\\.\\NUL", GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+        if (hnul != INVALID_HANDLE_VALUE) {
+            SetLastError(0);
+            RCHECK(open_by_id(hnul, FileIdType, &idc, 8, GENERIC_READ, 7, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_HANDLE);
+            CloseHandle(hnul);
+        }
+        /* FILE_FLAG_DELETE_ON_CLOSE via OpenFileById deletes the verified file on close */
+        HANDLE hd = CreateFileW(cdel, GENERIC_READ | GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+        BY_HANDLE_FILE_INFORMATION bid;
+        RCHECK(hd != INVALID_HANDLE_VALUE && GetFileInformationByHandle(hd, &bid));
+        LONGLONG idd = (LONGLONG)bid.nFileIndexHigh << 32 | bid.nFileIndexLow;
+        CloseHandle(hd);
+        HANDLE hd2 = open_by_id(hc, FileIdType, &idd, 8, GENERIC_READ | DELETE, 7, FILE_FLAG_DELETE_ON_CLOSE);
+        RCHECK(hd2 != INVALID_HANDLE_VALUE && GetFileAttributesW(cdel) != INVALID_FILE_ATTRIBUTES);
+        if (hd2 != INVALID_HANDLE_VALUE) CloseHandle(hd2);
+        RCHECK(GetFileAttributesW(cdel) == INVALID_FILE_ATTRIBUTES);
+        CloseHandle(hc);
+        DeleteFileW(cdel); DeleteFileW(cf); RemoveDirectoryW(csub); RemoveDirectoryW(cdir);
+    }
+
+#ifndef _WIN64
+    /* M3 (i386): OpenFileById on a real C:\windows\system32 file must not be broken by WOW64 redirection */
+    {
+        typedef BOOL (WINAPI *wdis_t)(PVOID *);
+        typedef BOOL (WINAPI *wrev_t)(PVOID);
+        wdis_t pDis = (wdis_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "Wow64DisableWow64FsRedirection");
+        wrev_t pRev = (wrev_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "Wow64RevertWow64FsRedirection");
+        PVOID old_val = NULL;
+        if (pDis && pRev && pDis(&old_val)) {
+            WCHAR s32[MAX_PATH];
+            swprintf(s32, MAX_PATH, L"C:\\windows\\system32\\tt_fid_w64_%lu.tmp", (unsigned long)GetCurrentProcessId());
+            HANDLE hw = CreateFileW(s32, GENERIC_READ | GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+            HANDLE hsys = CreateFileW(L"C:\\windows\\system32", GENERIC_READ, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+            if (hw != INVALID_HANDLE_VALUE && hsys != INVALID_HANDLE_VALUE) {
+                RCHECK(WriteFile(hw, "w64", 3, &n, NULL));
+                BY_HANDLE_FILE_INFORMATION biw;
+                RCHECK(GetFileInformationByHandle(hw, &biw));
+                LONGLONG idw = (LONGLONG)biw.nFileIndexHigh << 32 | biw.nFileIndexLow;
+                CloseHandle(hw);
+                /* re-enable WOW64 redirection before calling OpenFileById */
+                pRev(old_val);
+                HANDLE ow = open_by_id(hsys, FileIdType, &idw, 8, GENERIC_READ, 7, 0);
+                char wb[8] = { 0 };
+                RCHECK(ow != INVALID_HANDLE_VALUE && ReadFile(ow, wb, 8, &n, NULL) && n == 3 && !memcmp(wb, "w64", 3));
+                if (ow != INVALID_HANDLE_VALUE) CloseHandle(ow);
+                CloseHandle(hsys);
+                if (pDis(&old_val)) { DeleteFileW(s32); pRev(old_val); }
+            } else {
+                if (hw != INVALID_HANDLE_VALUE) CloseHandle(hw);
+                if (hsys != INVALID_HANDLE_VALUE) CloseHandle(hsys);
+                pRev(old_val);
+            }
+        }
+    }
+#endif
+
+    /* Low 1: FindFirstFileNameW with a string straddling into an unmapped page -> ERROR_NOACCESS */
+    {
+        BYTE *pg = (BYTE *)VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        RCHECK(pg != NULL);
+        if (pg) {
+            DWORD oldp = 0;
+            RCHECK(VirtualProtect(pg + 4096, 4096, PAGE_NOACCESS, &oldp));
+            WCHAR *edge = (WCHAR *)(pg + 4096) - 1;
+            *edge = L'x';   /* first WCHAR readable, next WCHAR in PAGE_NOACCESS */
+            n = MAX_PATH;
+            SetLastError(0);
+            RCHECK(FindFirstFileNameW(edge, 0, &n, name) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_NOACCESS);
+            VirtualFree(pg, 0, MEM_RELEASE);
+        }
+    }
     return rfails - before;
 }
 /* GetFinalPathNameByHandle (bug: the name at open time, flags ignored), ReOpenFile, SetFileValidData, WinExec
@@ -1050,6 +1205,17 @@ static int test_more_file_calls(void)
     RCHECK(GetFinalPathNameByHandleW(INVALID_HANDLE_VALUE, out, MAX_PATH, 0) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0);
     RCHECK(GetFinalPathNameByHandleA((HANDLE)(ULONG_PTR)0xdead0, aout, MAX_PATH, 0) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
+    {
+        void *ro = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
+        RCHECK(ro != NULL);
+        if (ro) {
+            SetLastError(0);
+            RCHECK(GetFinalPathNameByHandleW(h, (WCHAR *)ro, MAX_PATH, 0) == 0 && GetLastError() == ERROR_NOACCESS);
+            SetLastError(0);
+            RCHECK(GetFinalPathNameByHandleA(h, (char *)ro, MAX_PATH, 0) == 0 && GetLastError() == ERROR_NOACCESS);
+            VirtualFree(ro, 0, MEM_RELEASE);
+        }
+    }
     /* a name that really ends in " (deleted)" keeps it (bug: cut off); an unlinked file keeps its old name */
     {
         HANDLE d = CreateFileW(L"save (deleted)", GENERIC_READ | GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);

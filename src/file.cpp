@@ -260,6 +260,106 @@ static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DW
     tt_set_last_error(e);
     return h;
 }
+/* Open an existing host Unix path directly for OpenFileById after verifying its (dev, ino) on the
+ * opened fd — avoiding tt_unix_to_win/CreateFileW round-trips (which trigger i386 WOW64 redirection
+ * and trailing-backslash root mismatches) and preventing FILE_FLAG_DELETE_ON_CLOSE from unlinking an
+ * unrelated replacement file on TOCTOU. */
+HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWORD share, const void *sa, DWORD flags)
+{
+    if (!up || !*up) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (sa && *(void *const *)((const BYTE *)sa + sizeof(void *))) {
+        if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
+    }
+    DWORD rights = tt_file_access(acc) & ~0x100000u;
+    if (acc & 0x02000000 /* MAXIMUM_ALLOWED */) rights |= 0x1F01FF;
+    if (flags & FILE_FLAG_DELETE_ON_CLOSE) rights |= 0x10000 /* DELETE */;
+    struct stat st;
+    if (lstat(up, &st)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    bool follow_root = false;
+    if (S_ISLNK(st.st_mode) && (st.st_dev != dev || st.st_ino != ino)) {
+        if (stat(up, &st) || st.st_dev != dev || st.st_ino != ino) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE;
+        }
+        follow_root = true;   /* symlinked drive root (e.g. dosdevices/d:) */
+    } else if (st.st_dev != dev || st.st_ino != ino) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE;
+    }
+    if (S_ISLNK(st.st_mode)) {
+        int link = tt_link_kind(up, &st, nullptr);
+        if ((flags & FILE_FLAG_OPEN_REPARSE_POINT) && (link == TT_LINK_DIR || link == TT_LINK_DANGLING)) {
+            if (link == TT_LINK_DIR && !(flags & FILE_FLAG_BACKUP_SEMANTICS)) {
+                tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE;
+            }
+            int fd = open(up, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+            if (fd < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+            struct stat ns;
+            if (fstat(fd, &ns) || ns.st_dev != dev || ns.st_ino != ino || !S_ISLNK(ns.st_mode)) {
+                close(fd); tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE;
+            }
+            tt_object *o = file_obj(fd, up);
+            o->u.file.access = rights;
+            o->u.file.link = TT_FILE_LINK;
+            o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
+            tt_set_last_error(0);
+            HANDLE h = tt_handle_alloc(o);
+            if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+            if (sa && tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
+            return h;
+        }
+    }
+    if (S_ISDIR(st.st_mode)) {
+        if (!(flags & FILE_FLAG_BACKUP_SEMANTICS)) { tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
+        int fd = open(up, O_RDONLY | O_DIRECTORY | O_CLOEXEC | (follow_root ? 0 : O_NOFOLLOW));
+        if (fd < 0) {
+            tt_set_last_error(errno == ENOENT || errno == ELOOP || errno == ENOTDIR ? ERROR_INVALID_PARAMETER : tt_errno_to_win(errno));
+            return INVALID_HANDLE_VALUE;
+        }
+        struct stat ns;
+        if (fstat(fd, &ns) || ns.st_dev != dev || ns.st_ino != ino) {
+            close(fd); tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE;
+        }
+        tt_object *o = file_obj(fd, up);
+        o->u.file.is_dir = true;
+        o->u.file.access = rights;
+        if (DWORD e = tt_share_open(o, rights, share, flags & FILE_FLAG_DELETE_ON_CLOSE)) {
+            tt_object_release(o); tt_set_last_error(e); return INVALID_HANDLE_VALUE;
+        }
+        o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
+        tt_set_last_error(0);
+        HANDLE h = tt_handle_alloc(o);
+        if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+        if (sa && tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
+        return h;
+    }
+    bool rd = acc & (GENERIC_READ | GENERIC_ALL | 1), wr = acc & (GENERIC_WRITE | GENERIC_ALL | 2 | FILE_APPEND_DATA);
+    int of = O_CLOEXEC | (follow_root ? 0 : O_NOFOLLOW) | ((rd && wr) ? O_RDWR : wr ? O_WRONLY : O_RDONLY);
+    if ((flags & FILE_FLAG_DELETE_ON_CLOSE) && !(st.st_mode & S_IWUSR)) { tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_HANDLE_VALUE; }
+    int fd = open(up, of, 0644);
+    if (fd < 0 && errno == EACCES && !rd && !wr) fd = open(up, (of & ~O_ACCMODE) | O_PATH, 0644);
+    if (fd < 0) {
+        tt_set_last_error(errno == ENOENT || errno == ELOOP ? ERROR_INVALID_PARAMETER : tt_errno_to_win(errno));
+        return INVALID_HANDLE_VALUE;
+    }
+    struct stat ns;
+    if (fstat(fd, &ns) || ns.st_dev != dev || ns.st_ino != ino) {
+        close(fd); tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE;
+    }
+    tt_object *o = file_obj(fd, up);
+    o->u.file.access = rights;
+    if (DWORD e = tt_share_open(o, rights, share, flags & FILE_FLAG_DELETE_ON_CLOSE)) {
+        tt_object_release(o); tt_set_last_error(e); return INVALID_HANDLE_VALUE;
+    }
+    if (wr) tt_shortcuts_changed_unix(up);
+    o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
+    o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
+    o->u.file.unbuffered = (flags & 0x20000000 /* FILE_FLAG_NO_BUFFERING */) && S_ISREG(ns.st_mode);
+    o->u.file.append = (acc & FILE_APPEND_DATA) && !(acc & (GENERIC_WRITE | 2));
+    tt_set_last_error(0);
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    if (sa && tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
+    return h;
+}
 static WINAPI HANDLE tt_CreateFileA(LPCSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t) { (void)t; return create_file_sa(tt::AU(n, tt_file_cp()), a, s, sa, d, f); }
 static WINAPI HANDLE tt_CreateFileW(LPCWSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t) { (void)t; char *p = tt_w2u(n, -1); HANDLE h = create_file_sa(p, a, s, sa, d, f); free(p); return h; }
 typedef struct { DWORD dwSize, dwFileAttributes, dwFileFlags, dwSecurityQosFlags; void *lpSecurityAttributes; HANDLE hTemplateFile; } CREATEFILE2_EXTENDED_PARAMETERS;

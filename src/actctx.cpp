@@ -759,12 +759,34 @@ static WINAPI BOOL tt_QueryActCtxSettingsW(DWORD flags, HANDLE h, LPCWSTR ns, LP
     free(w);
     return TRUE;
 }
-/* ACTCTX_SECTION_KEYED_DATA; the first eight members are the Windows XP structure */
-typedef struct { ULONG cbSize, ulDataFormatVersion; void *lpData; ULONG ulLength; void *lpSectionGlobalData; ULONG ulSectionGlobalDataLength; void *lpSectionBase;
-                 ULONG ulSectionTotalLength; HANDLE hActCtx; ULONG ulAssemblyRosterIndex; } KEYED_DATA;
+/* ACTCTX_SECTION_KEYED_DATA (full Vista+ layout: XP 2600 prefix + ulFlags + AssemblyMetadata) */
+typedef struct {
+    void *lpInformation;
+    void *lpSectionBase;
+    ULONG ulSectionLength;
+    void *lpSectionGlobalDataBase;
+    ULONG ulSectionGlobalDataLength;
+} KEYED_DATA_ASM_META;
+typedef struct {
+    ULONG cbSize, ulDataFormatVersion;
+    void *lpData; ULONG ulLength;
+    void *lpSectionGlobalData; ULONG ulSectionGlobalDataLength;
+    void *lpSectionBase; ULONG ulSectionTotalLength;
+    HANDLE hActCtx;
+    ULONG ulAssemblyRosterIndex;
+    ULONG ulFlags;
+    KEYED_DATA_ASM_META AssemblyMetadata;
+} KEYED_DATA;
+static_assert(sizeof(KEYED_DATA_ASM_META) == (TT_64 ? 40 : 20), "ACTCTX_SECTION_KEYED_DATA_ASSEMBLY_METADATA ABI");
+static_assert(sizeof(KEYED_DATA) == (TT_64 ? 112 : 64), "ACTCTX_SECTION_KEYED_DATA ABI");
+static_assert(offsetof(KEYED_DATA, hActCtx) == (TT_64 ? 56 : 32), "ACTCTX_SECTION_KEYED_DATA.hActCtx offset");
+static_assert(offsetof(KEYED_DATA, ulAssemblyRosterIndex) == (TT_64 ? 64 : 36), "ACTCTX_SECTION_KEYED_DATA.ulAssemblyRosterIndex offset");
+static_assert(offsetof(KEYED_DATA, ulFlags) == (TT_64 ? 68 : 40), "ACTCTX_SECTION_KEYED_DATA.ulFlags offset");
+static_assert(offsetof(KEYED_DATA, AssemblyMetadata) == (TT_64 ? 72 : 44), "ACTCTX_SECTION_KEYED_DATA.AssemblyMetadata offset");
 #define FIND_ACTCTX_SECTION_KEY_RETURN_HACTCTX 1
 #define FIND_ACTCTX_SECTION_KEY_RETURN_FLAGS 2
 #define FIND_ACTCTX_SECTION_KEY_RETURN_ASSEMBLY_METADATA 4
+extern bool tt_safe_strnlen(const void *p, size_t unit, size_t max, size_t *len);   /* msvcrt_printf.cpp */
 /* what a DLL redirection entry of a shared assembly looks like (ACTIVATION_CONTEXT_DATA_DLL_REDIRECTION:
  * the path omits the assembly root, no path segments) */
 static const ULONG dll_redirection[5] = { 20, 2, 0, 0, 0 };
@@ -776,8 +798,15 @@ static bool actctx_keyed_data_ok(DWORD flags, const void *ext, void *data, ULONG
     if (!tt_mem_readable(data, sizeof(ULONG)) || (ext && !tt_mem_readable(ext, 16))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return false; }
     ULONG cb = 0;
     memcpy(&cb, data, sizeof cb);
-    if (cb < offsetof(KEYED_DATA, hActCtx)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
-    if (!tt_mem_writable(data, cb < sizeof(KEYED_DATA) ? cb : sizeof(KEYED_DATA))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return false; }
+    ULONG min_cb = (ULONG)offsetof(KEYED_DATA, hActCtx);
+    if (flags & FIND_ACTCTX_SECTION_KEY_RETURN_HACTCTX)
+        min_cb = (ULONG)(offsetof(KEYED_DATA, hActCtx) + sizeof(HANDLE));
+    if (flags & FIND_ACTCTX_SECTION_KEY_RETURN_FLAGS)
+        min_cb = (ULONG)(offsetof(KEYED_DATA, ulFlags) + sizeof(ULONG));
+    if (flags & FIND_ACTCTX_SECTION_KEY_RETURN_ASSEMBLY_METADATA)
+        min_cb = (ULONG)sizeof(KEYED_DATA);
+    if (cb < min_cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    if (!tt_mem_writable(data, cb)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return false; }
     *out_size = cb;
     return true;
 }
@@ -789,9 +818,14 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
 {
     ULONG size = 0;
     if (!str) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    size_t slen = 0;
+    if (!tt_safe_strnlen(str, sizeof(WCHAR), 32768, &slen)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (!actctx_keyed_data_ok(flags, ext, data, &size)) return FALSE;
     if (ext || id != 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */) { tt_set_last_error(id >= 1 && id <= 11 ? ERROR_SXS_KEY_NOT_FOUND : ERROR_SXS_SECTION_NOT_FOUND); return FALSE; }
-    tt::U8 u(str);
+    std::vector<WCHAR> wbuf(slen + 1);
+    if (slen) memcpy(wbuf.data(), str, slen * sizeof(WCHAR));
+    wbuf[slen] = 0;
+    tt::U8 u(wbuf.data());
     std::string lname = lower(u.c_str());
     actctx *c = act_depth ? act_stack[act_depth - 1].ctx : nullptr, *owner = nullptr;
     ULONG roster = 0;
@@ -808,7 +842,8 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
     pthread_mutex_unlock(&sxs_lock);
     if (!found) { tt_set_last_error(ERROR_SXS_KEY_NOT_FOUND); return FALSE; }
     KEYED_DATA out = {};
-    out.cbSize = size;
+    ULONG fill = size < sizeof out ? size : (ULONG)sizeof out;
+    out.cbSize = fill;
     out.ulDataFormatVersion = 1;
     out.lpData = (void *)dll_redirection; out.ulLength = sizeof dll_redirection;
     out.lpSectionBase = (void *)dll_redirection; out.ulSectionTotalLength = sizeof dll_redirection;
@@ -816,14 +851,19 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
         if (owner) __atomic_add_fetch(&owner->refs, 1, __ATOMIC_ACQ_REL);   /* the frame holds one: safe; the caller releases this one */
         out.hActCtx = (HANDLE)owner;
     }
-    if (size >= sizeof out) out.ulAssemblyRosterIndex = roster;
-    memcpy(data, &out, size < sizeof out ? size : sizeof out);
+    if (size >= offsetof(KEYED_DATA, ulAssemblyRosterIndex) + sizeof(ULONG)) out.ulAssemblyRosterIndex = roster;
+    /* ulFlags and AssemblyMetadata are zero-initialized in `out` */
+    memcpy(data, &out, fill);
     return TRUE;
 }
 /* the string in the ANSI code page (bug: read as UTF-8) */
 static WINAPI BOOL tt_FindActCtxSectionStringA(DWORD flags, const void *ext, ULONG id, LPCSTR str, void *data)
 {
-    WCHAR *w = str ? tt_acp2w(str, -1) : nullptr;
+    if (!str) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    size_t slen = 0;
+    if (!tt_safe_strnlen(str, 1, 32768, &slen)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    std::string s(str, slen);
+    WCHAR *w = tt_acp2w(s.c_str(), -1);
     BOOL r = tt_FindActCtxSectionStringW(flags, ext, id, w, data);
     free(w);
     return r;

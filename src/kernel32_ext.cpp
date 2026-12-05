@@ -1495,9 +1495,10 @@ static BOOL numa_map(int cls, void *map, ULONG len, ULONG *ret)
     if (len < sizeof(ULONG)) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
     typedef LONG (WINAPI *qsi_t)(int, void *, ULONG, ULONG *);
     typedef ULONG (WINAPI *conv_t)(LONG);
+    static void *qsi_slot, *conv_slot;
     ULONG n = 0;
-    LONG st = ((qsi_t)tt_builtin_lookup("ntdll", "NtQuerySystemInformation"))(cls, map, len, &n);
-    if (st) return set_error_ret(((conv_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError"))(st), FALSE);
+    LONG st = ((qsi_t)tt_cached_builtin(&qsi_slot, "ntdll", "NtQuerySystemInformation"))(cls, map, len, &n);
+    if (st) return set_error_ret(((conv_t)tt_cached_builtin(&conv_slot, "ntdll", "RtlNtStatusToDosError"))(st), FALSE);
     memcpy(ret, &n, sizeof n);
     return TRUE;
 }
@@ -2247,32 +2248,16 @@ static WINAPI LONG tt_DeriveAppContainerSidFromAppContainerName(const WCHAR *nam
 /* ------------------------------------------------------------------ memory reuse hints, power status */
 
 /* Offer/Reclaim/DiscardVirtualMemory: offered memory may be discarded on Windows; keeping it is always valid, so
- * Reclaim never reports loss (ERROR_BUSY). The range must be page-aligned, not empty and committed private memory
- * (and writable without PAGE_GUARD for Discard, so read-only/guard pages are not zeroed); Offer's priority is
- * VmOfferPriorityVeryLow (1) to Normal (4), else ERROR_INVALID_PARAMETER (bug: anything succeeded). */
-static DWORD offer_range_check(const void *addr, SIZE_T size, bool need_rw = false)
-{
-    uintptr_t a = (uintptr_t)addr, end = a + size;
-    if ((a & 4095) || !size || (size & 4095) || end < a) return ERROR_INVALID_PARAMETER;
-    for (vm_region g; a < end; a = g.end) {
-        if (!query_region(0, a, g) || g.state != 0x1000 /* MEM_COMMIT */ || g.type != 0x20000 /* MEM_PRIVATE */ || g.end <= a)
-            return ERROR_INVALID_PARAMETER;
-        if (need_rw && ((g.protect & 0x100 /* PAGE_GUARD */) || ((g.protect & 0xFF) != 0x04 /* PAGE_READWRITE */ && (g.protect & 0xFF) != 0x40 /* PAGE_EXECUTE_READWRITE */)))
-            return ERROR_INVALID_PARAMETER;
-    }
-    return 0;
-}
-static WINAPI DWORD tt_DiscardVirtualMemory(void *addr, SIZE_T size)
-{
-    if (DWORD e = offer_range_check(addr, size, true)) return e;
-    madvise(addr, size, MADV_DONTNEED);   /* contents become zero, as Windows allows */
-    return 0;
-}
+ * Reclaim never reports loss (ERROR_BUSY). The range must be page-aligned, not empty, committed private memory,
+ * and writable without PAGE_GUARD (validated atomically under mem_lock in tt_vm_reuse, alongside madvise for
+ * Discard); Offer's priority is VmOfferPriorityVeryLow (1) to Normal (4), else ERROR_INVALID_PARAMETER. */
+extern DWORD tt_vm_reuse(void *addr, SIZE_T size, bool need_rw, bool discard);   /* kernel32_vm.cpp */
+static WINAPI DWORD tt_DiscardVirtualMemory(void *addr, SIZE_T size) { return tt_vm_reuse(addr, size, true, true); }
 static WINAPI DWORD tt_OfferVirtualMemory(void *addr, SIZE_T size, int priority)
 {
-    return priority < 1 || priority > 4 ? ERROR_INVALID_PARAMETER : offer_range_check(addr, size);
+    return priority < 1 || priority > 4 ? ERROR_INVALID_PARAMETER : tt_vm_reuse(addr, size, true, false);
 }
-static WINAPI DWORD tt_ReclaimVirtualMemory(const void *addr, SIZE_T size) { return offer_range_check(addr, size); }
+static WINAPI DWORD tt_ReclaimVirtualMemory(const void *addr, SIZE_T size) { return tt_vm_reuse((void *)addr, size, true, false); }
 /* SYSTEM_POWER_STATUS from /sys/class/power_supply: AC line, battery level and charging state */
 static WINAPI BOOL tt_GetSystemPowerStatus(BYTE *st)
 {
