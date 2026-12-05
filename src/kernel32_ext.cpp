@@ -616,7 +616,7 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
     s->proc.BasePriority = 8;
     s->proc.PriorityClass = 0x20; /* NORMAL_PRIORITY_CLASS */
     s->proc.ProcessId = pid;
-    s->proc.ParentProcessId = is_self ? (DWORD)getppid() : 0;
+    s->proc.ParentProcessId = is_self ? (DWORD)tt_parent_pid() : 0;
     if (!is_self) {
         tt::Ref pr = tt::handle(hp, TT_OBJ_PROCESS);
         if (pr) {
@@ -1122,7 +1122,7 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
         std::vector<tt_procinfo> others = tt_proclist();
         s->procs = (PROCESSENTRY32W_ *)calloc(others.size() + 1, sizeof *s->procs);
         PROCESSENTRY32W_ &p = s->procs[s->nprocs++];
-        p.dwSize = sizeof p; p.th32ProcessID = (DWORD)getpid(); p.th32ParentProcessID = (DWORD)getppid(); p.pcPriClassBase = 8;
+        p.dwSize = sizeof p; p.th32ProcessID = (DWORD)getpid(); p.th32ParentProcessID = (DWORD)tt_parent_pid(); p.pcPriClassBase = 8;
         if (tt_main_module && tt_main_module->win_path) copy_wstr(p.szExeFile, base_name(tt_main_module->win_path), 260);
         pthread_mutex_lock(&tt_threads_lock);
         for (tt_thread *t = tt_threads; t; t = t->next) if (!t->finished) p.cntThreads++;

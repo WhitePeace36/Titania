@@ -43,12 +43,20 @@ extern int tt_env_n;
 extern pthread_mutex_t tt_env_lock;
 
 tt_spawn_shared *tt_spawn_info;
+static uint32_t initial_ppid;
+uint32_t tt_parent_pid(void)
+{
+    if (tt_spawn_info && tt_spawn_info->parent_pid) return tt_spawn_info->parent_pid;
+    return initial_ppid ? initial_ppid : (uint32_t)getppid();
+}
 extern "C" void tt_crt_inherit_fds(const BYTE *blob, size_t size);
 int tt_anticheat_launcher(const char *unix_exe);   /* src/anticheat.cpp: 2 = Easy Anti-Cheat's EOS bootstrapper */
-/* the parent of a live process (field 4 of /proc/<pid>/stat, after "(comm)"), taken when the handle is made: once the
- * process is reaped the pid may name another process */
+/* the parent of a live process (immutable proclist parent if known, else field 4 of /proc/<pid>/stat after "(comm)"),
+ * taken when the handle is made: once the process is reaped the pid may name another process */
 static pid_t parent_of(pid_t pid)
 {
+    extern uint32_t tt_proclist_ppid(DWORD pid);
+    if (uint32_t pp = tt_proclist_ppid((DWORD)pid)) return (pid_t)pp;
     char sp[64], st[512]; snprintf(sp, sizeof sp, "/proc/%d/stat", (int)pid);
     int fd = open(sp, O_RDONLY | O_CLOEXEC); ssize_t n = fd >= 0 ? read(fd, st, sizeof st - 1) : -1; if (fd >= 0) close(fd);
     if (n <= 0) return 0;
@@ -252,6 +260,7 @@ bool tt_spawn_thread_caller_ok(pid_t peer)
 }
 void tt_spawn_child_init(void)
 {
+    initial_ppid = (uint32_t)getppid();
     const char *fd_s = getenv("TITANIA_SPAWN_FD");
     if (!fd_s) return;
     int fd = atoi(fd_s);
@@ -1366,7 +1375,7 @@ int tt_spawn_query(HANDLE h, DWORD *pid, DWORD *ppid, DWORD *status)
     tt_object *o = any.get();
     tt_obj_lock(o);
     *pid = (DWORD)o->u.process.pid;
-    *ppid = o->u.process.pid == getpid() ? (DWORD)getppid() : (DWORD)o->u.process.ppid;
+    *ppid = o->u.process.pid == getpid() ? (DWORD)tt_parent_pid() : (DWORD)o->u.process.ppid;
     *status = o->u.process.exited ? o->u.process.status : STILL_ACTIVE_;
     tt_obj_unlock(o);
     return 0;
@@ -1418,7 +1427,7 @@ HANDLE tt_spawn_open_access(DWORD pid, DWORD access)
 {
     if (pid == (DWORD)getpid()) {   /* a real handle to ourselves (never signalled while we run; inheritable) */
         tt_object *o = tt_object_new(TT_OBJ_PROCESS);
-        o->u.process.pid = getpid(); o->u.process.pidfd = pidfd_open(getpid()); o->u.process.status = STILL_ACTIVE_;
+        o->u.process.pid = getpid(); o->u.process.ppid = (pid_t)tt_parent_pid(); o->u.process.pidfd = pidfd_open(getpid()); o->u.process.status = STILL_ACTIVE_;
         HANDLE h = tt_handle_alloc_access(o, access);
         if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
         return h;

@@ -1142,6 +1142,7 @@ void tt_mem_snapshot(struct tt_mem *m);
 unsigned long long tt_phys_total(void);
 void tt_cpu_times(struct tt_cpu_time *out, int n);
 extern struct tt_spawn_shared *tt_spawn_info;   /* non-NULL in a process started by CreateProcess */
+uint32_t tt_parent_pid(void);           /* immutable creator PID (Windows InheritedFromUniqueProcessId) */
 void tt_spawn_child_init(void);         /* main(): pick up the shared page */
 /* the primary thread of a child: started (its id and TEB for the parent), at the start wait (init: its initial context;
  * true with *start set: the parent changed it, the thread goes on there), ended (not by ExitProcess) */

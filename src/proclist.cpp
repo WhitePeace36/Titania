@@ -57,7 +57,7 @@ void tt_proclist_register(void)
     typedef WCHAR *(WINAPI *gcl_t)(void);
     gcl_t gcl = (gcl_t)tt_builtin_lookup("kernel32", "GetCommandLineW");
     char *cmd = gcl ? tt_w2u(gcl(), -1) : nullptr;
-    std::string data = "parent=" + std::to_string(getppid()) + "\nimage=" + (img ? img : "") + "\ncmd=" + (cmd ? cmd : "") +
+    std::string data = "parent=" + std::to_string(tt_parent_pid()) + "\nimage=" + (img ? img : "") + "\ncmd=" + (cmd ? cmd : "") +
                        "\npeb=" + std::to_string((unsigned long long)(uintptr_t)tt_peb) + "\n";
     free(img); free(cmd);
     for (char &c : data) if (c == '\r') c = ' ';
@@ -129,6 +129,12 @@ uint64_t tt_process_peb(DWORD pid)
 {
     entry en;
     return read_live_entry(pid, en) ? en.peb : 0;
+}
+/* the immutable parent PID another Titania process of the prefix recorded; 0 when unknown */
+uint32_t tt_proclist_ppid(DWORD pid)
+{
+    entry en;
+    return read_live_entry(pid, en) ? (uint32_t)en.pi.ppid : 0;
 }
 bool tt_procinfo_of(DWORD pid, tt_procinfo &out)
 {

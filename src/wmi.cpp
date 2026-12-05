@@ -526,7 +526,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
         for (const tt_procinfo &p : ps) if (p.pid == (DWORD)getpid()) self = true;
         if (!self && tt_main_module && tt_main_module->win_path) {
             char *img = tt_w2u(tt_main_module->win_path, -1);
-            ps.push_back({ (DWORD)getpid(), (DWORD)getppid(), img ? img : "", "" });
+            ps.push_back({ (DWORD)getpid(), (DWORD)tt_parent_pid(), img ? img : "", "" });
             free(img);
         }
         for (const tt_procinfo &p : ps) {

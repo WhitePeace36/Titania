@@ -4334,8 +4334,112 @@ static void test_nt_create_user_process(void)
     }
 }
 
+/* Topic 329: InheritedFromUniqueProcessId stays immutable even after the intermediate parent exits
+ * (Linux getppid() changes to subreaper/PID 1; Windows keeps the original creator PID). */
+static int ppid_mid_child(void)
+{
+    WCHAR exe[MAX_PATH], cmd[MAX_PATH + 64];
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    DWORD my_pid = GetCurrentProcessId();
+    char line[64];
+    int n = snprintf(line, sizeof line, "MID %lu\n", (unsigned long)my_pid);
+    DWORD wr = 0;
+    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), line, (DWORD)n, &wr, NULL);
+    swprintf(cmd, MAX_PATH + 64, L"\"%ls\" ppid-gc %lu", exe, (unsigned long)my_pid);
+    STARTUPINFOW si = { sizeof si };
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION pi = { 0 };
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) return 11;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    ExitProcess(0);
+}
+static int ppid_grandchild(DWORD expect_ppid)
+{
+    /* Wait for the intermediate parent to exit so Linux reparents us to subreaper/PID 1 */
+    HANDLE hp = OpenProcess(SYNCHRONIZE, FALSE, expect_ppid);
+    if (hp) { WaitForSingleObject(hp, 10000); CloseHandle(hp); }
+    Sleep(50);
+
+    typedef LONG (WINAPI *nqip_t)(HANDLE, int, void *, ULONG, ULONG *);
+    nqip_t nqip = (nqip_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationProcess");
+    struct { LONG ExitStatus; void *PebBaseAddress; ULONG_PTR AffinityMask; LONG BasePriority; ULONG_PTR UniqueProcessId, InheritedFromUniqueProcessId; } pbi = { 0 }, pbi2 = { 0 };
+    LONG st1 = nqip ? nqip(GetCurrentProcess(), 0, &pbi, sizeof pbi, NULL) : -1;
+
+    HANDLE hself = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+    LONG st2 = (nqip && hself) ? nqip(hself, 0, &pbi2, sizeof pbi2, NULL) : -1;
+    if (hself) CloseHandle(hself);
+
+    DWORD snap_ppid = 0;
+    HANDLE sn = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (sn != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe; pe.dwSize = sizeof pe;
+        if (Process32FirstW(sn, &pe)) {
+            do {
+                if (pe.th32ProcessID == GetCurrentProcessId()) { snap_ppid = pe.th32ParentProcessID; break; }
+            } while (Process32NextW(sn, &pe));
+        }
+        CloseHandle(sn);
+    }
+
+    char line[160];
+    int ok = (st1 == 0 && (DWORD)pbi.InheritedFromUniqueProcessId == expect_ppid &&
+              st2 == 0 && (DWORD)pbi2.InheritedFromUniqueProcessId == expect_ppid &&
+              snap_ppid == expect_ppid);
+    int n = snprintf(line, sizeof line, "GC %s %lu %lu %lu\n", ok ? "OK" : "FAIL",
+                     (unsigned long)pbi.InheritedFromUniqueProcessId,
+                     (unsigned long)pbi2.InheritedFromUniqueProcessId,
+                     (unsigned long)snap_ppid);
+    DWORD wr = 0;
+    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), line, (DWORD)n, &wr, NULL);
+    return ok ? 0 : 12;
+}
+static void test_immutable_parent_pid(void)
+{
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE r_pipe = NULL, w_pipe = NULL;
+    CHECK(CreatePipe(&r_pipe, &w_pipe, &sa, 0));
+    if (!r_pipe || !w_pipe) return;
+    SetHandleInformation(r_pipe, HANDLE_FLAG_INHERIT, 0);
+
+    WCHAR cmd[MAX_PATH + 32];
+    swprintf(cmd, MAX_PATH + 32, L"\"%ls\" ppid-mid", self);
+    STARTUPINFOW si = { sizeof si };
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = w_pipe;
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION pi = { 0 };
+    CHECK(CreateProcessW(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi));
+    CloseHandle(w_pipe);
+    if (pi.hProcess) {
+        CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+
+    char buf[512] = "";
+    DWORD tot = 0, got = 0;
+    while (tot + 1 < sizeof buf && ReadFile(r_pipe, buf + tot, (DWORD)(sizeof buf - 1 - tot), &got, NULL) && got) tot += got;
+    buf[tot] = 0;
+    CloseHandle(r_pipe);
+
+    unsigned long mid_pid = 0, p1 = 0, p2 = 0, p3 = 0;
+    const char *ml = strstr(buf, "MID ");
+    const char *gl = strstr(buf, "GC OK ");
+    CHECK(ml != NULL && sscanf(ml, "MID %lu", &mid_pid) == 1 && mid_pid != 0);
+    CHECK(gl != NULL && sscanf(gl, "GC OK %lu %lu %lu", &p1, &p2, &p3) == 3);
+    CHECK(p1 == mid_pid && p2 == mid_pid && p3 == mid_pid);
+    if (!gl || p1 != mid_pid) printf("ppid output: [%s]\n", buf);
+}
+
 int wmain(int argc, wchar_t **argv)
 {
+    if (argc > 1 && !wcscmp(argv[1], L"ppid-mid")) return ppid_mid_child();
+    if (argc > 2 && !wcscmp(argv[1], L"ppid-gc")) return ppid_grandchild(wcstoul(argv[2], NULL, 10));
     if (argc > 1 && !wcscmp(argv[1], L"noenv")) return no_titania_env(argc > 2);
     if (argc > 2 && !wcscmp(argv[1], L"xarch")) return xarch(argv[2]);
     if (argc > 1 && !wcscmp(argv[1], L"stubpage")) return stub_page();
@@ -4825,6 +4929,7 @@ int wmain(int argc, wchar_t **argv)
     test_robust_shared();
     test_jobs();
     test_nt_create_user_process();
+    test_immutable_parent_pid();
 
     if (!fails) printf("PROCESS OK\n");
     return fails;

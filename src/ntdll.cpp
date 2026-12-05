@@ -870,7 +870,7 @@ static WINAPI NTSTATUS_ tt_NtQuerySystemInformation(int cls, void *buf, ULONG le
         WCHAR *nm = (WCHAR *)(b + pi_size + ti_size * th.size()); memcpy(nm, name.c_str(), (name.size() + 1) * 2);
         *(USHORT *)(b + 0x38) = (USHORT)(name.size() * 2); *(USHORT *)(b + 0x3a) = (USHORT)(name.size() * 2 + 2); *(WCHAR **)(b + 0x40) = nm;   /* ImageName */
         *(LONG *)(b + 0x48) = 8;                                               /* BasePriority */
-        *(ULONG_PTR *)(b + 0x50) = (ULONG_PTR)getpid(); *(ULONG_PTR *)(b + 0x58) = (ULONG_PTR)getppid();
+        *(ULONG_PTR *)(b + 0x50) = (ULONG_PTR)getpid(); *(ULONG_PTR *)(b + 0x58) = (ULONG_PTR)tt_parent_pid();
         *(ULONG *)(b + 0x60) = 64;                                             /* HandleCount */
         *(ULONG *)(b + 0x64) = 1;                                              /* SessionId */
         for (size_t i = 0; i < th.size(); i++) {
@@ -1002,7 +1002,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *bu
         o->PebBaseAddress = tt_peb;
         int n = tt_ncpus(); o->AffinityMask = n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
         o->BasePriority = 8;
-        o->UniqueProcessId = (ULONG_PTR)getpid(); o->InheritedFromUniqueProcessId = (ULONG_PTR)getppid();
+        o->UniqueProcessId = (ULONG_PTR)getpid(); o->InheritedFromUniqueProcessId = (ULONG_PTR)tt_parent_pid();
         if (h != (HANDLE)(LONG_PTR)-1) {   /* the process the handle names (bug: always ours) */
             DWORD pid, ppid, status;
             if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
