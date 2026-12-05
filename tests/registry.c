@@ -1420,6 +1420,27 @@ static int access_child(int argc, char **argv)
     int bad = 0, bit = 0;
 #define T(c) do { if (!(c)) { bad |= 1 << bit; printf("access child %s: check %d failed\n", argv[1], bit); } bit++; } while (0)
     HKEY k = NULL;
+    if (!strcmp(argv[1], "child-xproc-sd")) {
+        /* M1 regression: start while prefix has no custom SD (tt_reg_checks == false), wait for parent to
+         * create Software\TitaniaM1 with a read-only SD, then verify RegCreateKeyExW(..., KEY_WRITE) is denied */
+        HKEY sw = NULL;
+        T(RegOpenKeyExW(HKEY_CURRENT_USER, L"Software", 0, KEY_READ, &sw) == 0);
+        if (sw) RegCloseKey(sw);
+        HANDLE ev_ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, "Local\\TitaniaM1Ready");
+        HANDLE ev_done = OpenEventA(SYNCHRONIZE, FALSE, "Local\\TitaniaM1Done");
+        T(ev_ready != NULL && ev_done != NULL);
+        if (ev_ready) SetEvent(ev_ready);
+        if (ev_done) T(WaitForSingleObject(ev_done, 15000) == WAIT_OBJECT_0);
+        DWORD disp = 0;
+        T(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaM1", 0, NULL, 0, KEY_WRITE, NULL, &k, &disp) == ERROR_ACCESS_DENIED);
+        T(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaM1", 0, NULL, 0, KEY_READ, NULL, &k, &disp) == 0 && disp == REG_OPENED_EXISTING_KEY);
+        DWORD v = 1;
+        T(RegSetValueExW(k, L"Deny", 0, REG_DWORD, (const BYTE *)&v, sizeof v) == ERROR_ACCESS_DENIED);
+        if (k) RegCloseKey(k);
+        if (ev_ready) CloseHandle(ev_ready);
+        if (ev_done) CloseHandle(ev_done);
+        return bad;
+    }
     if (!strcmp(argv[1], "child-acl")) {   /* the descriptor the parent stored is the key's here too */
         T(RegOpenKeyExA(HKEY_CURRENT_USER, ACL_KEY, 0, KEY_SET_VALUE, &k) == ERROR_ACCESS_DENIED);
         T(RegOpenKeyExA(HKEY_CURRENT_USER, ACL_KEY, 0, KEY_QUERY_VALUE, &k) == 0); RegCloseKey(k);
@@ -1802,12 +1823,15 @@ static void test_audit_fixes(void)
         InterlockedExchange(&qctx.stop, 1);
         if (th) { WaitForSingleObject(th, 10000); CloseHandle(th); }
         CHECK(bad == 0, "RegQueryMultipleValues concurrent consistency bad=%d", bad);
-        /* NULL buf sizing + n==0 */
+        /* NULL buf sizing + n==0 + L2 bogus large n fails fast on first missing entry without OOM */
         VALENTW v[2] = { { L"V1", 0, 0, 0 }, { L"V2", 0, 0, 0 } };
         DWORD total = 0;
         CHECK(RegQueryMultipleValuesW(qk, v, 2, NULL, &total) == ERROR_MORE_DATA && total == v[0].ve_valuelen + v[1].ve_valuelen, "qmv null buf");
         total = 0;
         CHECK(RegQueryMultipleValuesW(qk, NULL, 0, NULL, &total) == ERROR_SUCCESS && total == 0, "qmv n=0");
+        VALENTW miss = { L"NoSuchValueForQmv", 0, 0, 0 };
+        total = 0;
+        CHECK(RegQueryMultipleValuesW(qk, &miss, 0x10000000u, NULL, &total) == ERROR_FILE_NOT_FOUND, "qmv huge n fails fast");
         RegCloseKey(qk);
         RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaQmvRace");
     }
@@ -1886,6 +1910,40 @@ int main(int argc, char **argv) {
         CHECK(RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaTest", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND, "deleted tree still present");
         printf("%s\n", ok ? "REGISTRY PERSIST OK" : "REGISTRY PERSIST FAIL");
         return !ok;
+    }
+    /* M1 regression (must run before any custom SD exists in prefix):
+     * (a) creator handle from RegCreateKeyExW(..., KEY_READ, &sa) must be tracked and deny writes;
+     * (b) another already-started process (tt_reg_checks == false) must see the new SD on RegCreateKeyExW */
+    {
+        HANDLE ev_ready = CreateEventA(NULL, TRUE, FALSE, "Local\\TitaniaM1Ready");
+        HANDLE ev_done = CreateEventA(NULL, TRUE, FALSE, "Local\\TitaniaM1Done");
+        CHECK(ev_ready != NULL && ev_done != NULL, "m1 events");
+        char me[MAX_PATH], cmd[MAX_PATH + 32];
+        GetModuleFileNameA(NULL, me, sizeof me);
+        snprintf(cmd, sizeof cmd, "\"%s\" child-xproc-sd x", me);
+        STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi = { 0 };
+        CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "m1 spawn child");
+        CHECK(WaitForSingleObject(ev_ready, 15000) == WAIT_OBJECT_0, "m1 child ready");
+        PSECURITY_DESCRIPTOR sd = NULL;
+        CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorA("D:P(A;;KRSD;;;WD)", SDDL_REVISION_1, &sd, NULL) && sd, "m1 sddl");
+        SECURITY_ATTRIBUTES sa = { sizeof sa, sd, FALSE };
+        HKEY m1k = NULL; DWORD m1d = 0, v = 1;
+        CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaM1", 0, NULL, 0, KEY_READ, &sa, &m1k, &m1d) == 0 &&
+              m1d == REG_CREATED_NEW_KEY, "m1 create with sd");
+        CHECK(RegSetValueExW(m1k, L"DenyCreator", 0, REG_DWORD, (const BYTE *)&v, sizeof v) == ERROR_ACCESS_DENIED,
+              "m1 creator KEY_READ handle must be tracked");
+        if (m1k) RegCloseKey(m1k);
+        LocalFree(sd);
+        SetEvent(ev_done);
+        DWORD ec = 99;
+        if (pi.hProcess) {
+            CHECK(WaitForSingleObject(pi.hProcess, 15000) == WAIT_OBJECT_0, "m1 child wait");
+            GetExitCodeProcess(pi.hProcess, &ec);
+            CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+        }
+        CHECK(ec == 0, "m1 cross-process sd child failed: %lu", ec);
+        CHECK(RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaM1") == 0, "m1 cleanup");
+        CloseHandle(ev_ready); CloseHandle(ev_done);
     }
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaTest");
     /* for verify: one default substitute changed, one deleted */

@@ -1414,6 +1414,32 @@ static void test_uac(void)
     CHECK(run_io(L"schtasks /End /TN Titania\\Sys", NULL, got, sizeof got) == 1 && strstr(got, "Access is denied."));
     /* its own task: it still runs and stops */
     marker(L"uac.txt", m); probe_check(L"\\Titania\\Mine", m, "elevated=0");
+    /* H1 regression: valid >8188-byte SDDL containing "elevated=1" must NOT split in load_state() and elevate the task */
+    {
+        WCHAR *long_sd = (WCHAR *)malloc(9000 * sizeof(WCHAR));
+        CHECK(long_sd != NULL);
+        if (long_sd) {
+            wcscpy(long_sd, L"D:");
+            for (int i = 0; i < 8162; i++) long_sd[2 + i] = L' ';
+            wcscpy(long_sd + 2 + 8162, L"(XA;;FA;;;WD;(@User.a==\"elevated=1\"))");
+            BSTR np = B(L"\\Titania\\LongSdUac"), nx = B(ptask(L"<Principal id=\"Author\"><RunLevel>LeastPrivilege</RunLevel></Principal>", L"", a));
+            VARIANT vsd; vsd.vt = VT_BSTR; vsd.bstrVal = B(long_sd);
+            IRegisteredTask *lt = NULL;
+            HR(ITaskFolder_RegisterTask(root, np, nx, TASK_CREATE, vnull, vnull, TASK_LOGON_INTERACTIVE_TOKEN, vsd, &lt), S_OK);
+            if (lt) {
+                BSTR got_sd = NULL;
+                HR(IRegisteredTask_GetSecurityDescriptor(lt, 4, &got_sd), S_OK);
+                CHECK(got_sd && !wcscmp(got_sd, long_sd));
+                if (got_sd) SysFreeString(got_sd);
+                IRegisteredTask_Release(lt);
+                /* if load_state() split the line onto elevated=1, an unelevated caller would get E_ACCESSDENIED running/deleting it */
+                probe_check(L"\\Titania\\LongSdUac", m, "elevated=0");
+                HR(ITaskFolder_DeleteTask(root, np, 0), S_OK);
+            }
+            SysFreeString(vsd.bstrVal); SysFreeString(np); SysFreeString(nx);
+            free(long_sd);
+        }
+    }
     p = B(L"\\Titania\\Mine"); t = NULL;
     HR(ITaskFolder_GetTask(root, p, &t), S_OK);
     if (t) { HR(IRegisteredTask_Stop(t, 0), S_OK); IRegisteredTask_Release(t); }
@@ -1563,13 +1589,36 @@ static void test_audit_fixes(void)
             HR(IRegisteredTask_SetSecurityDescriptor(t, good, 0), S_OK);
             HR(IRegisteredTask_GetSecurityDescriptor(t, 4, &cur), S_OK);
             CHECK(bstr_eq(cur, L"D:(A;;FA;;;BA)"));
+            /* H1: >8188-byte valid SDDL round-trips intact; >65536-byte SDDL is rejected */
+            WCHAR *long_sd = (WCHAR *)malloc(9000 * sizeof(WCHAR));
+            WCHAR *huge_sd = (WCHAR *)malloc(66000 * sizeof(WCHAR));
+            CHECK(long_sd != NULL && huge_sd != NULL);
+            if (long_sd && huge_sd) {
+                wcscpy(long_sd, L"D:");
+                for (int i = 0; i < 8162; i++) long_sd[2 + i] = L' ';
+                wcscpy(long_sd + 2 + 8162, L"(XA;;FA;;;WD;(@User.a==\"elevated=1\"))");
+                BSTR blong = B(long_sd), got_sd = NULL;
+                HR(IRegisteredTask_SetSecurityDescriptor(t, blong, 0), S_OK);
+                HR(IRegisteredTask_GetSecurityDescriptor(t, 4, &got_sd), S_OK);
+                CHECK(got_sd && !wcscmp(got_sd, long_sd));
+                if (got_sd) SysFreeString(got_sd);
+                SysFreeString(blong);
+
+                wcscpy(huge_sd, L"D:");
+                for (int i = 0; i < 65540; i++) huge_sd[2 + i] = L' ';
+                wcscpy(huge_sd + 2 + 65540, L"(A;;FA;;;BA)");
+                BSTR bhuge = B(huge_sd);
+                HR(IRegisteredTask_SetSecurityDescriptor(t, bhuge, 0), E_INVALIDARG);
+                SysFreeString(bhuge);
+            }
+            free(long_sd); free(huge_sd);
             SysFreeString(bad); SysFreeString(good);
             IRegisteredTask_Release(t);
             del(L"\\Titania\\SdCheck");
         }
     }
 
-    /* 2. substitute() single-pass: Run("$(Arg0)") and Run("$(Arg0)$(Arg0)") must not hang or OOM */
+    /* 2. substitute() single-pass + output cap: Run("$(Arg0)"), Run("$(Arg0)$(Arg0)"), and large amplification must not hang or OOM */
     {
         IRegisteredTask *t = reg(L"\\Titania\\SubDos", xml, TASK_CREATE, S_OK);
         if (t) {
@@ -1587,6 +1636,52 @@ static void test_audit_fixes(void)
             }
             IRegisteredTask_Release(t);
             del(L"\\Titania\\SubDos");
+        }
+        /* H2: 15,000x "$(Arg0)" * 40,000-byte Arg0 (~600 MiB / ~1.2 GiB UTF-16 uncapped) stays bounded and keeps daemon alive */
+        {
+            const size_t reps = 15000, arglen = 40000;
+            WCHAR *big_xml = (WCHAR *)malloc((reps * 7 + 2048) * sizeof(WCHAR));
+            WCHAR *big_arg = (WCHAR *)malloc((arglen + 1) * sizeof(WCHAR));
+            CHECK(big_xml != NULL && big_arg != NULL);
+            if (big_xml && big_arg) {
+                int off = swprintf(big_xml, 2048,
+                    L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
+                    L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
+                    L"  <Settings><ExecutionTimeLimit>PT1H</ExecutionTimeLimit></Settings>\r\n"
+                    L"  <Actions Context=\"Author\"><Exec><Command>%ls</Command><Arguments>child \"%ls\" 7 ",
+                    self, m);
+                WCHAR *p = big_xml + off;
+                for (size_t i = 0; i < reps; i++) { memcpy(p, L"$(Arg0)", 7 * sizeof(WCHAR)); p += 7; }
+                wcscpy(p, L"</Arguments></Exec></Actions>\r\n</Task>\r\n");
+                for (size_t i = 0; i < arglen; i++) big_arg[i] = L'A';
+                big_arg[arglen] = 0;
+                IRegisteredTask *at = reg(L"\\Titania\\SubAmp", big_xml, TASK_CREATE, S_OK);
+                if (at) {
+                    VARIANT arg; arg.vt = VT_BSTR; arg.bstrVal = B(big_arg);
+                    IRunningTask *rt = NULL;
+                    HR(IRegisteredTask_Run(at, arg, &rt), S_OK);
+                    SysFreeString(arg.bstrVal);
+                    if (rt) IRunningTask_Release(rt);
+                    /* wait briefly for action to settle, then verify scheduler is still responsive via a normal task */
+                    wait_result(at, SCHED_S_TASK_RUNNING, 10000);
+                    IRegisteredTask_Release(at);
+                    del(L"\\Titania\\SubAmp");
+                }
+                DeleteFileW(m);
+                IRegisteredTask *ok_t = reg(L"\\Titania\\SubAfter", xml, TASK_CREATE, S_OK);
+                if (ok_t) {
+                    VARIANT arg; arg.vt = VT_BSTR; arg.bstrVal = B(L"alive");
+                    IRunningTask *rt = NULL;
+                    HR(IRegisteredTask_Run(ok_t, arg, &rt), S_OK);
+                    SysFreeString(arg.bstrVal);
+                    CHECK(wait_file(m, 10000, got, sizeof got) && strstr(got, "alive") != NULL);
+                    CHECK(wait_result(ok_t, SCHED_S_TASK_RUNNING, 10000) == 7);
+                    if (rt) IRunningTask_Release(rt);
+                    IRegisteredTask_Release(ok_t);
+                    del(L"\\Titania\\SubAfter");
+                }
+            }
+            free(big_xml); free(big_arg);
         }
         DeleteFileW(m);
     }

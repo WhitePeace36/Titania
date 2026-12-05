@@ -2621,6 +2621,16 @@ static void test_audit_acl_fixes(void)
         SetLastError(0xdeadbeef);
         CHECK(!AccessCheck(&sd, imp, FILE_READ_DATA, &map, &ps, &pslen, &granted, &status) &&
               GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+        /* 2b. N2: GetAce, GetAclInformation, AddAccessAllowedAce reject malformed AceSize==0 / OOB ACL safely */
+        void *acep = NULL;
+        ACL_SIZE_INFORMATION asi;
+        *(WORD *)(bad + 8 + 2) = 0;
+        SetLastError(0xdeadbeef);
+        CHECK(!GetAce(a, 0, &acep) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef);
+        CHECK(!GetAclInformation(a, &asi, sizeof asi, AclSizeInformation) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef);
+        CHECK(!AddAccessAllowedAce(a, ACL_REVISION, FILE_READ_DATA, wd) && GetLastError() == ERROR_INVALID_PARAMETER);
     }
 
     /* 3. Conditional DENY ACE (0xA ACCESS_DENIED_CALLBACK_ACE) and object form (0xC) fail closed */
@@ -2665,6 +2675,46 @@ static void test_audit_acl_fixes(void)
         pslen = sizeof ps; granted = 0; status = FALSE;
         CHECK(AccessCheck(&sd, imp, MAXIMUM_ALLOWED, &map, &ps, &pslen, &granted, &status) &&
               status && (granted & FILE_READ_DATA) && !(granted & (FILE_WRITE_DATA | FILE_APPEND_DATA)));
+    }
+
+    /* 4. L3: Conditional object DENY ACE (0xC) targeting OWNER RIGHTS (S-1-3-4) suppresses implicit owner READ_CONTROL|WRITE_DAC */
+    {
+        PSID ownr = NULL;
+        SID_IDENTIFIER_AUTHORITY creator = SECURITY_CREATOR_SID_AUTHORITY;
+        CHECK(AllocateAndInitializeSid(&creator, 1, 4 /* SECURITY_CREATOR_OWNER_RIGHTS_RID */, 0, 0, 0, 0, 0, 0, 0, &ownr));
+        DWORD olen = GetLengthSid(ownr);
+        BYTE ab[128] = { 0 };
+        PACL a = (PACL)ab;
+        CHECK(InitializeAcl(a, sizeof ab, ACL_REVISION_DS));
+        BYTE *p = ab + sizeof(ACL);
+        WORD sz = (WORD)(12 + olen + 4);
+        p[0] = 0xC; p[1] = 0; memcpy(p + 2, &sz, 2);
+        DWORD m = FILE_WRITE_DATA, fl = 0; memcpy(p + 4, &m, 4); memcpy(p + 8, &fl, 4);
+        memcpy(p + 12, ownr, olen);
+        a->AceCount = 1;
+        CHECK(IsValidAcl(a));
+
+        SECURITY_DESCRIPTOR sd;
+        CHECK(InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION));
+        CHECK(SetSecurityDescriptorOwner(&sd, wd, FALSE) && SetSecurityDescriptorGroup(&sd, wd, FALSE));
+        CHECK(SetSecurityDescriptorDacl(&sd, TRUE, a, FALSE));
+        pslen = sizeof ps; granted = 0; status = TRUE;
+        SetLastError(0);
+        CHECK(AccessCheck(&sd, imp, READ_CONTROL, &map, &ps, &pslen, &granted, &status) &&
+              !status && GetLastError() == ERROR_ACCESS_DENIED);
+        FreeSid(ownr);
+    }
+
+    /* 5. M3: AddAce with oversized list_len fails with ERROR_INSUFFICIENT_BUFFER without OOB scan or i386 pointer wrap */
+    {
+        BYTE ab[64] = { 0 }, ace[32] = { 0 };
+        PACL a = (PACL)ab;
+        CHECK(InitializeAcl(a, sizeof ab, ACL_REVISION));
+        ace[0] = ACCESS_ALLOWED_ACE_TYPE; *(WORD *)(ace + 2) = 20;
+        SetLastError(0xdeadbeef);
+        CHECK(!AddAce(a, ACL_REVISION, 0, ace, 0x10000000u) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && a->AceCount == 0);
+        SetLastError(0xdeadbeef);
+        CHECK(!AddAce(a, ACL_REVISION, 0, ace, 0xFFFF0000u) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && a->AceCount == 0);
     }
     CloseHandle(imp);
 }
@@ -3073,8 +3123,10 @@ int main(int argc, char **argv)
         /* an object ACE (type 5) needs ACL_REVISION_DS */
         BYTE obj[sizeof(ACCESS_ALLOWED_OBJECT_ACE) + 16] = { 0 };
         ((ACE_HEADER *)obj)->AceType = ACCESS_ALLOWED_OBJECT_ACE_TYPE; ((ACE_HEADER *)obj)->AceSize = sizeof obj;
+        BYTE obuf[256]; ACL *oa = (ACL *)obuf;
+        CHECK(InitializeAcl(oa, sizeof obuf, ACL_REVISION));
         SetLastError(0xdeadbeef);
-        CHECK(!AddAce(sm, ACL_REVISION, 0, obj, sizeof obj) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(!AddAce(oa, ACL_REVISION, 0, obj, sizeof obj) && GetLastError() == ERROR_INVALID_PARAMETER);
         /* GetAclInformation (delay-loaded by MicrosoftEdgeUpdate.exe, too) */
         ACL_SIZE_INFORMATION si; ACL_REVISION_INFORMATION ri;
         CHECK(GetAclInformation(s, &si, sizeof si, AclSizeInformation) && si.AceCount == 2 &&
