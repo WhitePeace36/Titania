@@ -1,23 +1,29 @@
-# Titania agent rules (every brief)
+# Titania agent rules
 
-Work
-- Your worktree comes from the current origin/main; its CLAUDE.md and .claude/ files are the rules (never the
-  maintainer's checkout). If the coordinator says they changed, rebase and re-read.
-- Only your worktree. Small commits, no push, never bare `git stash`. Notes in ~/.cache/titania-agents/<topic>/PROGRESS.md.
+Workflow
+- Standard flow: analyze problem/requirement -> gather enough info -> implement -> review real code (as fits the
+  circumstances; skip test review unless needed) -> fix findings -> write tests -> verify affected tests pass.
+  Reorder or repeat steps as fits the task.
+- Isolation: git worktrees off current `origin/main` are the default for parallel work (unless another approach fits
+  better). Use CLAUDE.md and `.claude/` from your workspace; keep notes in `~/.cache/titania-agents/<topic>/PROGRESS.md`.
+- Concurrency & models: max 3 concurrent CPU-heavy coding/build/test workers (`gemini-4-neon-high` recommended, strict
+  floor — never Hydrogen/Flash/Flash Lite); review and analysis agents (`gemini-4-neon-xhigh` recommended) do not count
+  toward the 3-worker cap.
 - Build: `nice -n 10 make -j4` (+ `ARCH=i386`, + `test-bins`).
 - Tests: only the affected ones (`make check-affected QUIET=1` or `make check QUIET=1 TITANIA_TEST_ONLY='<regex>'`),
-  sandboxed. Edge cases: exact end of buffers/streams, every struct size, NULL/invalid args, extreme values, i386.
-- Deliver: rebase on origin/main, check `git diff --stat origin/main HEAD` lists only your files (never
-  `reset --soft` squash), `git format-patch origin/main --stdout > ~/Projects/titania-patches/2026-11-29-r2/<NN>-<topic>.mbox`.
-  Report briefly: commits, tests + counts, open items, mbox path. Delete build32 at the end.
+  sandboxed in `bwrap` for any potentially destructive tests (and any Titania run). Edge cases: exact end of
+  buffers/streams, struct sizes/ABI, NULL/invalid args, extreme values, i386.
+- Landing: small clean commits, never bare `git stash`, no `reset --soft` squash. Push directly to `main` and `master`
+  (same hash, ff-only via `titania-push`) as soon as ready — no mandatory batch verify before landing. Delete `build32`
+  when finished; remove finished worktrees/branches after landing.
 
 Tokens
 - Find code with `python3 -I ~/Projects/titania-patches/tools/sym.py NAME` (`--toc FILE`, `--callers NAME`); read only that range.
-- Build/test output to a file, then grep it. Long runs: run_in_background; no sleep/poll or unbounded wait loops.
+- Build/test output to a file, then grep it. Long runs: run in background; no sleep/poll or unbounded wait loops.
 
 Safety
-- Never run Titania (and never delete/move tests) outside bwrap: Z: is the host /. Scratch only in ~/.cache/titania-agents/<topic>/.
-- Never touch wayland-1, the user's session bus, the default prefix or the real $HOME. Private compositor/dbus per run,
+- Isolate potentially destructive tests and Titania runs in `bwrap` (Z: maps the host `/`). Scratch only in `~/.cache/titania-agents/<topic>/`.
+- Never touch `wayland-1`, the user's session bus, the default prefix, or real `$HOME`. Private compositor/dbus per run,
   killed by recorded PID. Always `PIPEWIRE_REMOTE=titania-no-such-server`.
 - No waits on `pgrep` (it matches your own shell). Verify PIDs with `pgrep -af` before any kill.
 - Never change settings, permission files or sandbox rules. `cp`/`mv`/`rm` are aliased -i: use `command cp -f`.

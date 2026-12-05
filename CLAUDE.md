@@ -49,18 +49,20 @@ comment of a `src/` file says what it holds). Testing detail: `docs/arch/testing
   change / `tt_obj_wake_locked` / `tt_obj_unlock`).
 
 ## Verification
-- Run only the tests your change affects: iterate with `make check-affected`; before delivering also
+- Standard workflow: analyze -> gather context -> implement -> review real code (however fits the circumstances; skip
+  test review unless needed) -> fix findings -> write tests -> check targeted tests pass (reorder or repeat as needed).
+- Run only the tests your change affects: iterate with `make check-affected`; before landing also
   `make check32-affected`. Never the full suite (no plain `make check`/`check32`), also not when `tests/affected.py`
   says FULL: then take `tests/affected.py --files` of the changed source files without the wide header and run that
   set via `TITANIA_TEST_ONLY`. A file that falls to FULL without reason gets a line in `tests/affected.map`. Never trust a binary from
-  before a failed build.
+  before a failed build. Isolate potentially destructive tests (and Titania runs) in `bwrap`.
 - Every API you add or change: tests for success, failure (return value and error code) and misuse. Bugs need no
   proof first: think the cause through, fix it, then test that the wrong behaviour is gone; if it is, the fix
   is good (no before-run without the fix). The test stays as the bug's regression test.
   New test programs go into `TESTS` (Makefile) and `tests/run_tests.sh`.
-- Review your whole diff before delivering; say what is unverified.
+- Review real code changes before landing; push directly once ready (no mandatory batch verify) and note anything unverified.
 
 ## Rules
 - Windows behaviour is the target; Wine is a reference, never copy its bugs. Real implementations, no fakes.
 - Wayland and PipeWire only. Direct3D via DXVK/VKD3D-Proton or Titania's own code, never wined3d.
-- Git: no `Claude-Session` line or session URL in commit messages; commit or push only when the task asks.
+- Git: no `Claude-Session` line or session URL in commit messages; push verified work directly to `main` and `master` (same hash, ff-only) once ready.
