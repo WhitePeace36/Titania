@@ -186,7 +186,9 @@ WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx,
     if (!(flags & SWP_NOMOVE)) __atomic_store_n(&w->inherited_mon1, 0, __ATOMIC_RELEASE);
     RECT old_client = w->client;
     update_client(w, true);
-    bool changed = memcmp(&old, &w->rect, sizeof old) != 0 || (flags & SWP_FRAMECHANGED) || memcmp(&old_client, &w->client, sizeof old_client) != 0;
+    bool frame_changed = (flags & SWP_FRAMECHANGED) != 0 || w->frame_dirty;
+    w->frame_dirty = false;
+    bool changed = memcmp(&old, &w->rect, sizeof old) != 0 || frame_changed || memcmp(&old_client, &w->client, sizeof old_client) != 0;
     bool resized = old.right - old.left != w->rect.right - w->rect.left || old.bottom - old.top != w->rect.bottom - w->rect.top;
     if (flags & SWP_SHOWWINDOW) tt_ShowWindow(h, (flags & SWP_NOACTIVATE) ? 8 /* SW_SHOWNA */ : SW_SHOWNORMAL);
     else if (flags & SWP_HIDEWINDOW) tt_ShowWindow(h, SW_HIDE);
@@ -197,7 +199,7 @@ WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx,
         redraw_parent_area(w, old);                                    /* its old place */
         if (moved || resized) redraw_tree(w);                          /* no bits are copied: it paints at the new place */
     }
-    if (resized || (flags & SWP_FRAMECHANGED) || memcmp(&old_client, &w->client, sizeof old_client)) {   /* the frame is drawn again */
+    if (resized || frame_changed || memcmp(&old_client, &w->client, sizeof old_client)) {   /* the frame is drawn again */
         w->needs_ncpaint = true;
         if (!(flags & SWP_NOREDRAW)) mark_needs_paint(w);
     }
@@ -546,6 +548,7 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode)
         if (!w->parent && !w->message_only) v |= 0x04000000 /* WS_CLIPSIBLINGS */;
         DWORD changed = (DWORD)old ^ (DWORD)v; RECT old_client = w->client;
         w->style = (DWORD)v; w->exstyle = fix_exstyle(w->style, w->exstyle); update_client(w, true);
+        if (memcmp(&old_client, &w->client, sizeof old_client) != 0) w->frame_dirty = true;
         /* the backend follows now, as for SetWindowPos: SDL's borderless fullscreen strips WS_CAPTION from a visible
          * monitor-sized window and moves it to where it already is (bug: no fullscreen, a fixed-size floating toplevel).
          * Only for the bits it uses: other style tweaks (some programs make them every frame) send nothing */
@@ -558,7 +561,14 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode)
         sync_toplevel(w); embed_sync(w);   /* WS_CHILD under another process's window: embedded now (or no more) */
         break;
     }
-    case GWL_EXSTYLE: { DWORD o = w->exstyle; w->exstyle = fix_exstyle(w->style, (DWORD)v); tt_layered_exstyle(w, o); break; }
+    case GWL_EXSTYLE: {
+        DWORD o = w->exstyle;
+        w->exstyle = fix_exstyle(w->style, (DWORD)v);
+        if ((o ^ w->exstyle) & (0x0001u /* WS_EX_DLGMODALFRAME */ | 0x0080u /* WS_EX_TOOLWINDOW */ | 0x0100u /* WS_EX_WINDOWEDGE */ | 0x0200u /* WS_EX_CLIENTEDGE */ | 0x20000u /* WS_EX_STATICEDGE */))
+            w->frame_dirty = true;
+        tt_layered_exstyle(w, o);
+        break;
+    }
     case GWLP_USERDATA: w->userdata = v; break;
     default:
         if (idx >= 0 && idx + 8 <= w->cls->wnd_extra) *(LONG_PTR *)(w->extra + idx) = v;

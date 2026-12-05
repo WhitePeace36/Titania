@@ -613,7 +613,15 @@ void tt_user32::sync_backend(tt_window *w)
 
 void tt_user32::send_size_move(tt_window *w)
 {
+    w->frame_dirty = false;
     LONG cw = w->client.right - w->client.left, ch = w->client.bottom - w->client.top;
+    if (__builtin_expect(tt_debug > 1, 0) && !tt_is_child(w) && !w->message_only) {
+        static unsigned n;
+        if (__atomic_load_n(&n, __ATOMIC_RELAXED) < 128 && __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED) <= 128)
+            tt_log("user32: send_size_move hwnd=%p rect=%ld,%ld-%ld,%ld client=%ldx%ld style=%#x min=%d max=%d\n",
+                   w->hwnd, (long)w->rect.left, (long)w->rect.top, (long)w->rect.right, (long)w->rect.bottom,
+                   (long)cw, (long)ch, (unsigned)w->style, (int)w->minimized, (int)w->maximized);
+    }
     WINDOWPOS wp = { w->hwnd, NULL, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top, 0 };
     call_wndproc(w, WM_WINDOWPOSCHANGED, 0, (LPARAM)&wp);
     /* a minimized window's client area is empty on Windows: SIZE_MINIMIZED carries 0x0 */

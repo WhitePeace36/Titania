@@ -1084,16 +1084,20 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     tt_wl_lock();
     if (!configure_current(ww, x)) { tt_wl_unlock(); return; }
     xdg_surface_ack_configure(x, serial);
-    ww->fullscreen = ww->cfg_fullscreen = ww->pending_fs; ww->maximized = ww->cfg_maximized = ww->pending_max; ww->activated = ww->pending_act;
+    uint32_t settled = fs_settled(ww);
+    ww->cfg_fullscreen = ww->pending_fs;
+    /* Do not clobber requested ww->fullscreen with an earlier pre-request configure while fs_req is unsettled. */
+    if (!ww->fs_req || settled) ww->fullscreen = ww->pending_fs;
+    ww->maximized = ww->cfg_maximized = ww->pending_max; ww->activated = ww->pending_act;
     if (ww->pending_w > 0 && ww->pending_h > 0) { ww->surf_w = ww->pending_w; ww->surf_h = ww->pending_h; }
     else { ww->surf_w = ww->app_w; ww->surf_h = ww->app_h; }
     /* a floating window follows the app's size; tiled/maximized/fullscreen follows the compositor */
-    bool compositor_sized = ww->pending_w > 0 && ww->pending_h > 0 && (ww->fullscreen || ww->maximized);
+    bool compositor_sized = ww->pending_w > 0 && ww->pending_h > 0 && (ww->cfg_fullscreen || ww->maximized);
     int report_w = compositor_sized ? ww->surf_w : ww->app_w, report_h = compositor_sized ? ww->surf_h : ww->app_h;
     /* fullscreen, the app keeps the monitor's size in its own pixels: its display mode (mode emulation), or the
      * native size of a scaled output for a DPI-aware app; the viewport maps that onto the logical surface (bug: a
      * DPI-aware app's native-size swapchain shown unscaled on a logical-size surface) */
-    if (ww->fullscreen && ww->win) {
+    if (ww->cfg_fullscreen && ww->win) {
         /* user32's own request names its monitor; a fullscreen the compositor made (its shortcut, a window rule) is on
          * the output the surface is on (bug: letterboxed to fs_monitor's size, a stale monitor) */
         int mon = ww->win->fullscreen ? ww->win->fs_monitor : tt_wl_window_monitor(ww);
@@ -1104,7 +1108,7 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
         }
     }
     bool sized = compositor_sized;
-    if (!compositor_sized && !ww->fullscreen && ww->pending_w > 0) {
+    if (!compositor_sized && !ww->cfg_fullscreen && ww->pending_w > 0) {
         /* compositor suggested a size for a floating window (e.g. interactive resize) */
         if (ww->resizable) { report_w = ww->pending_w; report_h = ww->pending_h; sized = true; }
         else { ww->surf_w = ww->app_w; ww->surf_h = ww->app_h; }
@@ -1120,8 +1124,14 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     ww->configured = true;
     if (mapped_now) { owner_mapped(ww); activate_mapped(ww); }
     tt_window *w = ww->win;
-    bool fs = ww->fullscreen, mx = ww->maximized, act = ww->activated;
-    uint32_t settled = fs_settled(ww);
+    bool fs = ww->cfg_fullscreen, mx = ww->maximized, act = ww->activated;
+    if (__builtin_expect(tt_debug, 0)) {
+        static unsigned n;
+        if (__atomic_load_n(&n, __ATOMIC_RELAXED) < 32 && __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED) <= 32)
+            tt_log("wl: xdg_configure hwnd=%p pending=%dx%d fs=%d max=%d surf=%dx%d app=%dx%d req_fs=%d settled=%u\n",
+                   w ? w->hwnd : NULL, ww->pending_w, ww->pending_h, (int)ww->pending_fs, (int)ww->pending_max,
+                   ww->surf_w, ww->surf_h, ww->app_w, ww->app_h, (int)ww->fullscreen, settled);
+    }
     update_inhibit(ww);
     tt_wl_unlock();
     if (w) tt_user_on_configure(w, report_w, report_h, fs, mx, act, sized, settled);

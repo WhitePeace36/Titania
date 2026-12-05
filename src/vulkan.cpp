@@ -1084,6 +1084,11 @@ static inline VkResult wsi_result(const char *what, VkResult r)
     if (__builtin_expect((r < 0 || r == VK_SUBOPTIMAL_KHR) && tt_debug, 0)) wsi_result_trace(what, r);
     return r;
 }
+static inline VkResult wsi_wait_result(const char *what, VkResult r)
+{
+    if (__builtin_expect((r < 0 || r == VK_SUBOPTIMAL_KHR || r == VK_TIMEOUT) && tt_debug, 0)) wsi_result_trace(what, r);
+    return r;
+}
 static __attribute__((noinline)) void wsi_present_results_trace(const VkPresentInfoKHR *pi, VkResult r)
 {
     if (r < 0 || r == VK_SUBOPTIMAL_KHR) wsi_result_trace("vkQueuePresentKHR", r);
@@ -1200,11 +1205,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPr
 }
 static VKT_WINAPI VkResult tt_vk_special_vkWaitForPresentKHR(VkDevice dev, VkSwapchainKHR s, uint64_t id, uint64_t timeout)
 {
-    return wsi_result("vkWaitForPresentKHR", tt_real_vkWaitForPresentKHR(dev, s, id, timeout));
+    return wsi_wait_result("vkWaitForPresentKHR", tt_real_vkWaitForPresentKHR(dev, s, id, timeout));
 }
 static VKT_WINAPI VkResult tt_vk_special_vkWaitForPresent2KHR(VkDevice dev, VkSwapchainKHR s, const VkPresentWait2InfoKHR *wi)
 {
-    return wsi_result("vkWaitForPresent2KHR", tt_real_vkWaitForPresent2KHR(dev, s, wi));
+    return wsi_wait_result("vkWaitForPresent2KHR", tt_real_vkWaitForPresent2KHR(dev, s, wi));
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainStatusKHR(VkDevice dev, VkSwapchainKHR s)
 {
@@ -1922,13 +1927,13 @@ static VKT_WINAPI VkResult tt_vk_special_vkReleaseSwapchainImagesEXT(VkDevice de
 static VKT_WINAPI VkResult tt_vk_special_vkWaitForPresentKHR(VkDevice dev, VkSwapchainKHR s, uint64_t id, uint64_t timeout)
 {
     rswap *r = rswap_of(s);
-    if (!r) return wsi_result("vkWaitForPresentKHR", tt_real_vkWaitForPresentKHR(dev, s, id, timeout));
+    if (!r) return wsi_wait_result("vkWaitForPresentKHR", tt_real_vkWaitForPresentKHR(dev, s, id, timeout));
     return r->lost ? VK_ERROR_SURFACE_LOST_KHR : VK_SUCCESS;
 }
 static VKT_WINAPI VkResult tt_vk_special_vkWaitForPresent2KHR(VkDevice dev, VkSwapchainKHR s, const VkPresentWait2InfoKHR *wi)
 {
     rswap *r = rswap_of(s);
-    if (!r) return wsi_result("vkWaitForPresent2KHR", tt_real_vkWaitForPresent2KHR(dev, s, wi));
+    if (!r) return wsi_wait_result("vkWaitForPresent2KHR", tt_real_vkWaitForPresent2KHR(dev, s, wi));
     return r->lost ? VK_ERROR_SURFACE_LOST_KHR : VK_SUCCESS;
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainStatusKHR(VkDevice dev, VkSwapchainKHR s)

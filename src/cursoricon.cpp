@@ -153,26 +153,44 @@ static __attribute__((noinline)) void log_cursor_create(const char *fn, HICON h,
     tt_log("cursoricon: %s(%s) -> %p %dx%d hot=%d,%d%s%s%s\n", fn, is_icon ? "icon" : "cursor", h, w, hh, hx, hy,
            detail && *detail ? " " : "", detail ? detail : "", k == 64 ? " (no more logged)" : "");
 }
-/* an icon image: BITMAPINFOHEADER with the height doubled (XOR then AND), BI_RGB/BI_BITFIELDS/BI_ALPHABITFIELDS, 1/4/8/16/24/32 bpp */
+/* an icon image: BITMAPCOREHEADER (12) or BITMAPINFOHEADER (>=40) with height doubled (XOR then AND;
+ * negative height = top-down), BI_RGB/BI_BITFIELDS/BI_ALPHABITFIELDS, 1/4/8/16/24/32 bpp */
 bool decode_dib(const BYTE *data, size_t size, icon_obj *o)
 {
-    if (size < 40) return false;
+    if (size < 12) return false;
     DWORD hsz = rd32(data);
-    if (hsz < 40 || hsz > size) return false;
-    LONG w = rd32s(data + 4), h2 = rd32s(data + 8);
-    WORD bpp = rd16(data + 14);
-    DWORD comp = rd32(data + 16), used = rd32(data + 32);
-    if (w <= 0 || w > 1024 || h2 <= 0 || h2 > 2048) return false;
+    LONG w = 0, h2 = 0;
+    WORD bpp = 0;
+    DWORD comp = 0, used = 0;
+    bool core = false;
+    if (hsz == 12) {
+        core = true;
+        w = (LONG)rd16(data + 4);
+        h2 = (LONG)rd16(data + 6);
+        bpp = rd16(data + 10);
+    } else if (hsz >= 40 && hsz <= size) {
+        w = rd32s(data + 4);
+        h2 = rd32s(data + 8);
+        bpp = rd16(data + 14);
+        comp = rd32(data + 16);
+        used = rd32(data + 32);
+    } else {
+        return false;
+    }
+    bool top_down = h2 < 0;
+    int64_t ah2 = top_down ? -(int64_t)h2 : (int64_t)h2;
+    if (w <= 0 || w > 1024 || ah2 <= 0 || ah2 > 2048) return false;
     if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return false;
     if (comp != 0 && !((comp == 3 || comp == 6) && (bpp == 16 || bpp == 32))) return false;
-    int h = h2 / 2;
+    int h = (int)(ah2 / 2);
     if (!h) return false;
     /* biClrUsed beyond 256 is 256, as GDI's DIB size (bug: ncol * 4 wrapped in 32 bits for 0x40000001 colours, the
      * pixel bits were taken from inside the palette and the indices read the palette past the end of the data) */
+    size_t pal_entry = core ? 3u : 4u;
     DWORD ncol = bpp <= 8 ? (used ? (used > 256 ? 256 : used) : 1u << bpp) : 0;
-    size_t mask_end = comp == 6 ? 56 : comp == 3 ? 52 : 40;
+    size_t mask_end = core ? 12 : (comp == 6 ? 56 : comp == 3 ? 52 : 40);
     size_t pal_off = std::max<size_t>(hsz, mask_end);
-    if (pal_off + (size_t)ncol * 4 > size) return false;
+    if (pal_off > size || (size_t)ncol * pal_entry > size - pal_off) return false;
     uint32_t rm = 0x00FF0000u, gm = 0x0000FF00u, bm = 0x000000FFu, am = 0xFF000000u;
     bool custom32 = false, custom16 = false, r565 = false;
     if (comp == 3 || comp == 6) {
@@ -184,17 +202,20 @@ bool decode_dib(const BYTE *data, size_t size, icon_obj *o)
         else custom16 = true;
     }
     const BYTE *pal = data + pal_off;
-    const BYTE *xorb = pal + (size_t)ncol * 4;
+    const BYTE *xorb = pal + (size_t)ncol * pal_entry;
     size_t xstride = (((size_t)w * bpp + 31) / 32) * 4, astride = (((size_t)w + 31) / 32) * 4;
+    size_t xoff = (size_t)(xorb - data);
+    if (xoff > size || xstride * (size_t)h > size - xoff) return false;
     const BYTE *andb = xorb + xstride * (size_t)h;
-    bool have_and = (size_t)(andb - data) + astride * (size_t)h <= size;
-    if ((size_t)(xorb - data) + xstride * (size_t)h > size) return false;
+    size_t aoff = xoff + xstride * (size_t)h;
+    bool have_and = astride * (size_t)h <= size - aoff;
     o->w = w; o->h = h;
     o->argb.assign((size_t)w * h, 0);
     o->and_mask.assign((size_t)w * h, 0);
     bool any_alpha = false;
     for (int y = 0; y < h; y++) {
-        const BYTE *row = xorb + xstride * (size_t)(h - 1 - y), *arow = andb + astride * (size_t)(h - 1 - y);
+        size_t sy = top_down ? (size_t)y : (size_t)(h - 1 - y);
+        const BYTE *row = xorb + xstride * sy, *arow = andb + astride * sy;
         for (int x = 0; x < w; x++) {
             uint32_t px = 0;
             if (bpp == 32) {
@@ -213,7 +234,10 @@ bool decode_dib(const BYTE *data, size_t size, icon_obj *o)
             }
             else {
                 unsigned idx = bpp == 8 ? row[x] : bpp == 4 ? (row[x / 2] >> (x % 2 ? 0 : 4)) & 15 : (row[x / 8] >> (7 - x % 8)) & 1;
-                if (idx < ncol) px = rd32(pal + 4 * idx) & 0xFFFFFF;
+                if (idx < ncol) {
+                    if (core) px = (uint32_t)pal[3 * idx] | ((uint32_t)pal[3 * idx + 1] << 8) | ((uint32_t)pal[3 * idx + 2] << 16);
+                    else px = rd32(pal + 4 * idx) & 0xFFFFFF;
+                }
             }
             o->argb[(size_t)y * w + x] = px;
             o->and_mask[(size_t)y * w + x] = have_and ? (arow[x / 8] >> (7 - x % 8)) & 1 : 0;
@@ -287,9 +311,14 @@ static WINAPI int tt_LookupIconIdFromDirectoryEx(const BYTE *dir, BOOL icon, int
 }
 static WINAPI int tt_LookupIconIdFromDirectory(const BYTE *dir, BOOL icon) { return tt_LookupIconIdFromDirectoryEx(dir, icon, 0, 0, 0); }
 
+namespace { HICON from_ani_data(const BYTE *d, size_t n, bool icon, int cx, int cy, UINT flags); }
+
 static HICON from_resource_bits(const BYTE *bits, DWORD size, BOOL icon, int cx, int cy, UINT flags)
 {
-    if (!bits || size < (icon ? 40u : 44u)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
+    if (!bits || size < 12u) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
+    /* RIFF ACON (.ani) resources start directly with "RIFF" with no leading 4-byte cursor hotspot (Wine cursoricon.c). */
+    if (!memcmp(bits, "RIFF", 4)) return from_ani_data(bits, size, icon != 0, cx, cy, flags);
+    if (size < (icon ? 12u : 16u)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
     icon_obj *o = new icon_obj();
     o->is_icon = icon;
     const BYTE *img = bits; size_t isz = size;
@@ -309,7 +338,15 @@ static WINAPI HICON tt_CreateIconFromResourceEx(const BYTE *bits, DWORD size, BO
     HICON h = from_resource_bits(bits, size, icon, cx, cy, flags & ~LR_SHARED);
     if (__builtin_expect(tt_debug, 0)) {
         icon_ref made = get_icon(h);
-        log_cursor_create("CreateIconFromResourceEx", h, icon != 0, made ? made->w : cx, made ? made->h : cy, made ? made->hx : 0, made ? made->hy : 0, h ? "" : "failed");
+        if (h) {
+            log_cursor_create("CreateIconFromResourceEx", h, icon != 0, made ? made->w : cx, made ? made->h : cy, made ? made->hx : 0, made ? made->hy : 0, "");
+        } else {
+            char detail[128];
+            int pos = snprintf(detail, sizeof detail, "failed size=%u flags=%#x hdr=", (unsigned)size, (unsigned)flags);
+            DWORD n = bits ? (size < 16 ? size : 16) : 0;
+            for (DWORD i = 0; i < n && pos + 3 < (int)sizeof detail; i++) pos += snprintf(detail + pos, sizeof detail - (size_t)pos, "%02x", bits[i]);
+            log_cursor_create("CreateIconFromResourceEx", nullptr, icon != 0, cx, cy, 0, 0, detail);
+        }
     }
     return h;
 }
@@ -351,7 +388,7 @@ const BYTE *resource(HMODULE m, LPCWSTR name, LPCWSTR type, DWORD *size)
 }
 /* a whole RIFF ACON: the frames (embedded .ico/.cur), the step sequence and the step times
  * (jiffies of 1/60 s: the "rate" chunk, else the header's display rate) */
-struct ani_info { std::vector<std::pair<const BYTE *, size_t>> frames; std::vector<int> seq, rate; int steps = 0, disp = 10; };
+struct ani_info { std::vector<std::pair<const BYTE *, size_t>> frames; std::vector<int> seq, rate; int steps = 0, disp = 10; DWORD flags = 1; };
 /* Offsets in 64 bits and lengths checked against what is left: a corrupt chunk length near 4 GiB wrapped the
  * 32-bit offsets on i386 (bug: LoadCursorFromFile looped forever or read past the file), and an anih chunk cut by
  * the end of the file was read past it on every architecture. Windows fails to load such cursors. */
@@ -364,6 +401,7 @@ bool ani_parse(const BYTE *d, size_t n, ani_info *a)
         if (!memcmp(d + p, "anih", 4) && len >= 36) {
             if (end - body < 36) return false;   /* cut short */
             a->steps = (int)rd32(d + body + 8); a->disp = (int)rd32(d + body + 28);
+            a->flags = rd32(d + body + 32);
         }
         else if (!memcmp(d + p, "rate", 4)) for (uint64_t q = body; q + 4 <= end; q += 4) a->rate.push_back((int)rd32(d + q));
         else if (!memcmp(d + p, "seq ", 4)) for (uint64_t q = body; q + 4 <= end; q += 4) a->seq.push_back((int)rd32(d + q));
@@ -398,14 +436,26 @@ HICON from_ani(const ani_info &a, bool icon, int cx, int cy, UINT flags)
 {
     icon_obj *o = new icon_obj();
     for (auto &f : a.frames) {
-        HICON h = from_file_data(f.first, f.second, icon, cx, cy, flags);
-        {
-            icon_ref fo = get_icon(h);
-            if (!fo) { delete o; return nullptr; }
-            o->frames.push_back(*fo.get());
-            o->frames.back().refs = 1;
+        if (a.flags & 1 /* AF_ICON */) {
+            HICON h = from_file_data(f.first, f.second, icon, cx, cy, flags);
+            {
+                icon_ref fo = get_icon(h);
+                if (!fo) { delete o; return nullptr; }
+                o->frames.push_back(*fo.get());
+                o->frames.back().refs = 1;
+            }
+            drop_temp(h);
+        } else {
+            /* AF_ICON clear: frames are raw DIB/PNG images without an icondir wrapper */
+            icon_obj fr;
+            fr.is_icon = icon;
+            if (!decode_image(f.first, f.second, &fr)) { delete o; tt_set_last_error(ERROR_INVALID_DATA_); return nullptr; }
+            if (icon) { fr.hx = fr.w / 2; fr.hy = fr.h / 2; }
+            int tx = cx, ty = cy;
+            if (flags & LR_DEFAULTSIZE) { if (!tx) tx = metric(icon ? 11 : 13); if (!ty) ty = metric(icon ? 12 : 14); }
+            scale_icon(&fr, tx ? tx : fr.w, ty ? ty : fr.h);
+            o->frames.push_back(std::move(fr));
         }
-        drop_temp(h);
     }
     int steps = a.steps > 0 ? a.steps : (int)(a.seq.empty() ? a.frames.size() : a.seq.size());
     /* a step count from the header beyond the sequence and the frames shows frame 0 at the header's rate: at most as
@@ -425,6 +475,12 @@ HICON from_ani(const ani_info &a, bool icon, int cx, int cy, UINT flags)
     o->w = first.w; o->h = first.h; o->hx = first.hx; o->hy = first.hy; o->is_icon = first.is_icon;
     o->argb = first.argb; o->and_mask = first.and_mask; o->xor_mono = first.xor_mono; o->alpha = first.alpha;
     return add_icon(o);
+}
+HICON from_ani_data(const BYTE *d, size_t n, bool icon, int cx, int cy, UINT flags)
+{
+    ani_info ani;
+    if (!ani_parse(d, n, &ani)) { tt_set_last_error(ERROR_INVALID_DATA_); return nullptr; }
+    return from_ani(ani, icon, cx, cy, flags);
 }
 /* an .ico/.cur file image: pick an entry, decode it */
 HICON from_file_data(const BYTE *d, size_t n, bool icon, int cx, int cy, UINT flags)

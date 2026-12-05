@@ -388,11 +388,13 @@ void tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable)
     ww->resizable = resizable;
     /* keep the compositor-configured surface size while maximized/fullscreen until xdg_configure confirms exit */
     if (!ww->cfg_fullscreen && !ww->cfg_maximized) { ww->surf_w = w; ww->surf_h = h; }
-    size_limits(ww);
+    bool limits_changed = size_limits(ww);
     if (ww->configured && ww->shown && ww->surface) {
         update_vk_viewport(ww);
         attach_background(ww);
         update_constraint(ww);   /* clip region in surface units follows the new floating size; committed right below */
+        wl_surface_commit(ww->surface);
+    } else if (limits_changed && ww->shown && ww->surface) {
         wl_surface_commit(ww->surface);
     }
     tt_wl_unlock();
@@ -450,8 +452,9 @@ uint32_t tt_wl_set_fullscreen(struct tt_wl_window *ww, bool fs, int monitor)
     tt_wl_lock();
     ww->fullscreen = fs;
     if (ww->top && !fs_refuse_test) {
-        /* min/max size is double-buffered while set_fullscreen is immediate: lift fixed limits before asking */
-        if (fs && size_limits(ww) && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
+        /* min/max size is double-buffered while set_fullscreen is immediate: lift fixed limits before asking.
+         * Commit even while !ww->configured (no buffer is attached yet, so a state-only commit is valid in xdg-shell). */
+        if (fs && size_limits(ww) && ww->shown && ww->surface) wl_surface_commit(ww->surface);
         if (fs) xdg_toplevel_set_fullscreen(ww->top, (struct wl_output *)tt_wl_monitor(monitor)->output);
         else xdg_toplevel_unset_fullscreen(ww->top);   /* xdg_configure restores fixed limits once unfullscreened */
     }
@@ -485,7 +488,7 @@ void tt_wl_set_maximized(struct tt_wl_window *ww, bool m)
     ww->maximized = m;   /* until the compositor's configure says otherwise; a later mapping asks again */
     if (ww->top) {
         /* min/max size is double-buffered while set_maximized is immediate: lift fixed limits before asking */
-        if (m && size_limits(ww) && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
+        if (m && size_limits(ww) && ww->shown && ww->surface) wl_surface_commit(ww->surface);
         if (m) xdg_toplevel_set_maximized(ww->top);
         else xdg_toplevel_unset_maximized(ww->top);   /* xdg_configure restores fixed limits once unmaximized */
     }
@@ -562,7 +565,10 @@ void tt_wl_set_decorated(struct tt_wl_window *ww, bool deco)
     tt_wl_lock();
     ww->decorated = deco;
     bool sent = ww->deco != NULL;
-    if (sent) zxdg_toplevel_decoration_v1_set_mode(ww->deco, deco ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+    if (sent) {
+        zxdg_toplevel_decoration_v1_set_mode(ww->deco, deco ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+        if (ww->shown && ww->surface) wl_surface_commit(ww->surface);
+    }
     tt_wl_unlock();
     if (sent) flush();
 }
