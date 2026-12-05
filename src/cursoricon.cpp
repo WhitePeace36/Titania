@@ -19,9 +19,11 @@
 #include <png.h>
 #include <algorithm>
 #include <atomic>
+#include <limits.h>
 #include <time.h>
 #include <pthread.h>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 typedef HANDLE HBITMAP;
@@ -275,7 +277,8 @@ void scale_icon(icon_obj *o, int w, int h)
             a[d] = o->argb[s]; m[d] = o->and_mask[s];
             if (!x.empty()) x[d] = o->xor_mono[s];
         }
-    o->hx = (int)((int64_t)o->hx * w / o->w); o->hy = (int)((int64_t)o->hy * h / o->h);
+    o->hx = (int)std::clamp<int64_t>((int64_t)o->hx * w / o->w, INT_MIN, INT_MAX);
+    o->hy = (int)std::clamp<int64_t>((int64_t)o->hy * h / o->h, INT_MIN, INT_MAX);
     o->w = w; o->h = h;
     o->argb.swap(a); o->and_mask.swap(m); o->xor_mono.swap(x);
 }
@@ -286,7 +289,7 @@ template <class E> int pick_entry(const E *e, int n, int cx, int cy, bool cursor
     int best = -1; int64_t best_score = 0;
     for (int i = 0; i < n; i++) {
         int w, h, bpp;
-        if constexpr (sizeof(E) == sizeof(grpcursorentry)) { w = e[i].w; h = e[i].h / 2; bpp = e[i].bpp; }
+        if constexpr (std::is_same_v<E, grpcursorentry>) { w = e[i].w; h = e[i].h / 2; bpp = e[i].bpp; }
         else { w = e[i].w ? e[i].w : 256; h = e[i].h ? e[i].h : 256; bpp = e[i].bpp ? e[i].bpp : (e[i].colors == 2 ? 1 : e[i].colors == 16 ? 4 : 8); }
         (void)cursor;
         int64_t dw = (int64_t)w - (int64_t)cx, dh = (int64_t)h - (int64_t)cy;

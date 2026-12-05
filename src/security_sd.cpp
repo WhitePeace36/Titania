@@ -334,15 +334,6 @@ static WINAPI BOOL tt_LookupAccountNameA(const char *sys, const char *acct, void
 WINAPI BOOL tt_sec::tt_InitializeSecurityDescriptor(SD_ *sd, DWORD rev) { if (!sd || rev != 1) return FALSE; memset(sd, 0, sizeof *sd); sd->Revision = 1; return TRUE; }
 static WINAPI BOOL tt_IsValidSecurityDescriptor(const SD_ *sd)
 {
-    if (!sd || sd->Revision != 1) return FALSE;
-    if (sd->Control & 0x8000) {
-        const BYTE *b = (const BYTE *)sd;
-        for (int i = 0; i < 4; i++) {
-            DWORD off = 0;
-            memcpy(&off, b + 4 + 4 * i, 4);
-            if (off && (off < 20 || (off & 3))) return FALSE;
-        }
-    }
     sd_view v;
     return view_sd(sd, (size_t)-1, v);
 }
@@ -460,8 +451,8 @@ static WINAPI BOOL tt_DeleteAce(ACL_ *acl, DWORD i)
     return TRUE;
 }
 /* AddAce (RtlAddAce): copies a list of ready-made ACEs in before index `start` (past the end:
- * appended). Object ACE types (5-8) need ACL_REVISION_DS, compound ACEs (4) revision 3; the ACL's
- * revision is raised to the one given. */
+ * appended). Object ACE types (5-8, 0xB, 0xC, 0xF, 0x10) need ACL_REVISION_DS, compound ACEs (4)
+ * revision 3; the ACL's revision is raised to the one given. */
 static WINAPI BOOL tt_AddAce(ACL_ *acl, DWORD rev, DWORD start, void *list, DWORD list_len)
 {
     if (!acl || acl->AclRevision < 2 || acl->AclRevision > 4 || acl->AclSize < sizeof(ACL_) || rev < 2 || rev > 4 || !list) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -564,8 +555,7 @@ bool tt_sec::acl_ok(const ACL_ *acl)
         WORD l; memcpy(&l, p + 2, 2);
         if (l < 8 || (l & 3) || l > end - p) return false;
         BYTE type = p[0];
-        bool object = (type >= 5 && type <= 8) || type == 0xB || type == 0xC || type == 0xF || type == 0x10;
-        if (object && l < 12) return false;
+        if (is_object_ace_type(type) && l < 12) return false;
         size_t at = ace_sid_at(p);
         if (at && (at + 8 > l || !sid_valid(p + at) || at + sid_len(p + at) > l)) return false;
         p += l;
@@ -584,7 +574,7 @@ bool tt_sec::view_sd(const SD_ *sd, size_t len, sd_view &v, bool *bad_acl)
             DWORD off = 0;
             memcpy(&off, base + 4 + 4 * i, 4);
             if (!off) continue;
-            if (off < 20 || (size_t)off > len || len - (size_t)off < 8) return false;
+            if (off < 20 || (off & 3) || (size_t)off > len || len - (size_t)off < 8) return false;
             const BYTE *q = base + off;
             size_t l = 0;
             if (i < 2) {
@@ -597,8 +587,16 @@ bool tt_sec::view_sd(const SD_ *sd, size_t len, sd_view &v, bool *bad_acl)
             }
             if (l < 8 || l > len - (size_t)off) return false;
         }
-    } else if (sd->Revision != 1) {
-        return false;
+    } else {
+        if (sd->Revision != 1) return false;
+        if (sd->Control & 0x8000) {
+            const BYTE *base = (const BYTE *)sd;
+            for (int i = 0; i < 4; i++) {
+                DWORD off = 0;
+                memcpy(&off, base + 4 + 4 * i, 4);
+                if (off && (off < 20 || (off & 3))) return false;
+            }
+        }
     }
     void *p[4]; sd_parts(sd, &p[0], &p[1], &p[2], &p[3]);
     for (int i = 0; i < 4; i++) v.part[i] = (const BYTE *)p[i];
@@ -718,7 +716,7 @@ static size_t ace_sid_at(const BYTE *ace)
 {
     BYTE t = ace[0];
     if (t <= 3 || t == 9 || t == 0xA || t == 0xD || t == 0xE || (t >= 0x11 && t <= 0x14)) return 8;
-    if ((t >= 5 && t <= 8) || t == 0xB || t == 0xC || t == 0xF || t == 0x10) {   /* object ACEs: flags, then the GUIDs they announce */
+    if (is_object_ace_type(t)) {   /* object ACEs: flags, then the GUIDs they announce */
         DWORD of; memcpy(&of, ace + 8, 4);
         return 12 + ((of & 1) ? 16 : 0) + ((of & 2) ? 16 : 0);
     }

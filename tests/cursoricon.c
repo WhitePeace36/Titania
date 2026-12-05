@@ -1010,6 +1010,20 @@ static void test_fuzz_regressions(void)
         CHECK(LookupIconIdFromDirectoryEx((BYTE *)&d, TRUE, -2147483647 - 1, -2147483647 - 1, 0) == 11);
         CHECK(LookupIconIdFromDirectoryEx((BYTE *)&d, TRUE, 10000000, 10000000, 0) == 22);
 
+        /* M1: RT_GROUP_ICON 256x256 (0x0) and exact non-halved heights (bug: sizeof(grpiconentry) == sizeof(grpcursorentry)) */
+        #pragma pack(push, 1)
+        struct { WORD res, type, count; struct { BYTE w, h, col, r; WORD pl, bpp; DWORD bytes; WORD id; } e[3]; } d256 = {
+            0, 1, 3, {
+                { 48, 48, 0, 0, 1, 32, 4096, 101 },
+                { 0,  0,  0, 0, 1, 32, 8192, 102 },   /* 256x256 PNG icon */
+                { 32, 64, 0, 0, 1, 32, 2048, 103 },   /* non-square 32x64 icon */
+            }
+        };
+        #pragma pack(pop)
+        CHECK(LookupIconIdFromDirectoryEx((BYTE *)&d256, TRUE, 256, 256, 0) == 102);
+        CHECK(LookupIconIdFromDirectoryEx((BYTE *)&d256, TRUE, 48, 48, 0) == 101);
+        CHECK(LookupIconIdFromDirectoryEx((BYTE *)&d256, TRUE, 32, 64, 0) == 103);
+
         BYTE and_b[32] = { 0 }, xor_b[32] = { 0 };
         HCURSOR c = CreateCursor(inst, 0x10000000, 0x10000000, 8, 8, and_b, xor_b);
         CHECK(c != NULL);
@@ -1024,6 +1038,21 @@ static void test_fuzz_regressions(void)
                 DestroyCursor(scaled);
             }
             DestroyCursor(c);
+        }
+        /* L3: extreme INT_MAX hotspot clamps cleanly instead of wrapping modulo 2^32 */
+        HCURSOR cmax = CreateCursor(inst, 0x7FFFFFFF, -0x7FFFFFFF - 1, 8, 8, and_b, xor_b);
+        CHECK(cmax != NULL);
+        if (cmax) {
+            HCURSOR scaled = (HCURSOR)CopyImage(cmax, IMAGE_CURSOR, 16, 16, 0);
+            CHECK(scaled != NULL);
+            if (scaled) {
+                ICONINFO ii = { 0 };
+                CHECK(GetIconInfo(scaled, &ii) && ii.xHotspot == 0x7FFFFFFFu && ii.yHotspot == 0x80000000u);
+                if (ii.hbmMask) DeleteObject(ii.hbmMask);
+                if (ii.hbmColor) DeleteObject(ii.hbmColor);
+                DestroyCursor(scaled);
+            }
+            DestroyCursor(cmax);
         }
     }
 }

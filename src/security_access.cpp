@@ -190,20 +190,8 @@ static void access_check(const SD_ *sd, const token *tk, DWORD desired, const GE
 }
 static bool sd_has_owner_group(const SD_ *sd)
 {
-    if (!sd || sd->Revision != 1) return false;
-    if (sd->Control & 0x8000) {
-        const BYTE *b = (const BYTE *)sd;
-        for (int i = 0; i < 4; i++) {
-            DWORD off = 0;
-            memcpy(&off, b + 4 + 4 * i, 4);
-            if (off && (off < 20 || (off & 3))) return false;
-        }
-    }
-    void *o, *g, *s, *d; sd_parts(sd, &o, &g, &s, &d);
-    if (!sid_valid(o) || !sid_valid(g)) return false;
-    if ((sd->Control & 0x4) && d && !acl_ok((const ACL_ *)d)) return false;
-    if ((sd->Control & 0x10) && s && !acl_ok((const ACL_ *)s)) return false;
-    return true;
+    sd_view v;
+    return view_sd(sd, (size_t)-1, v) && v.part[0] && v.part[1];
 }
 /* the checks before the evaluation; 0 or the NTSTATUS. *tk gets the token (+ a reference). */
 static NTSTATUS_S access_check_args(const SD_ *sd, HANDLE token_h, DWORD desired, const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen, token **tk)
