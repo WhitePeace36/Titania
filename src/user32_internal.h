@@ -278,6 +278,8 @@ bool get_trail_take(MSG *m, HWND h, UINT first, UINT last, bool remove);
 void handle_internal(MSG *m);
 bool hit_test_input(MSG *m, bool remove);
 void hotkeys_window_destroyed(HWND h);
+void pointer_window_destroyed(HWND h);
+void pointer_defwndproc_touch(LPARAM lp);
 bool hwnd_matches(HWND filter, HWND h);
 extern ULONG_PTR injected_extra;
 extern __thread bool in_send_input;

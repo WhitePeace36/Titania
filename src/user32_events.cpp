@@ -222,6 +222,8 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp
         if (w && (tt_is_child(w)) && tt_window_get(w->parent)) { LRESULT r = send_message(w->parent, WM_MOUSEACTIVATE_, wp, lp); if (r) return r; }
         return HIWORD_(lp) == WM_LBUTTONDOWN && LOWORD_(lp) == 2 /* HTCAPTION */ ? 3 /* MA_NOACTIVATE */ : 1 /* MA_ACTIVATE */;
     }
+    case 0x0240 /* WM_TOUCH */: pointer_defwndproc_touch(lp); return 0;
+    case 0x024B /* WM_POINTERACTIVATE */: return 1 /* PA_ACTIVATE */;
     case WM_WINDOWPOSCHANGED: return 0;
     }
     return 0;

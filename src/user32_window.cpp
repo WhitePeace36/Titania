@@ -597,6 +597,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     if (capture_hwnd == h) capture_hwnd = NULL;   /* the capture goes with its window (Wine's server clears it silently too) */
     if (pointer_window == w) pointer_window = NULL;   /* the backend's leave for a dead surface never comes */
     hotkeys_window_destroyed(h);
+    pointer_window_destroyed(h);
     if (w->parent && !tt_window_get(w->parent) && tt_xwin_owner(w->parent, NULL))   /* a child of another process's window: it forgets it */
         xcall(w->parent, XC_CHILD_REMOVE, (uint64_t)(uintptr_t)h, 0, 0, 0, NULL, false);
     if (tt_xembed_host(h)) tt_xembed_update(h, NULL, RECT{}, false);   /* its subsurface there goes */
