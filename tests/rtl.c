@@ -679,6 +679,17 @@ static void test_ldr(void)
     CHECK(pLdrAccessResource(NULL, de, &ptr, &size) == (NTSTATUS)0xC0000089);
     SetLastError(0xdeadbeef);
     CHECK(!FindResourceExW(self, (LPCWSTR)RT_RCDATA, MAKEINTRESOURCEW(100), MAKELANGID(LANG_FRENCH, SUBLANG_FRENCH)) && GetLastError() == ERROR_RESOURCE_LANG_NOT_FOUND);
+    /* FindResourceExA: integer ID + language, string name, and error paths */
+    CHECK((void *)de == (void *)FindResourceExA(self, (LPCSTR)RT_RCDATA, MAKEINTRESOURCEA(100), MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN)));
+    CHECK((void *)en == (void *)FindResourceExA(self, (LPCSTR)RT_RCDATA, MAKEINTRESOURCEA(100), MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US)));
+    HRSRC named_a = FindResourceExA(self, (LPCSTR)RT_RCDATA, "namedres", 0);
+    CHECK(named_a != NULL && SizeofResource(self, named_a) == 6 && !strcmp((char *)LockResource(LoadResource(self, named_a)), "named"));
+    SetLastError(0xdeadbeef);
+    CHECK(!FindResourceExA(self, (LPCSTR)RT_RCDATA, MAKEINTRESOURCEA(100), MAKELANGID(LANG_FRENCH, SUBLANG_FRENCH)) && GetLastError() == ERROR_RESOURCE_LANG_NOT_FOUND);
+    SetLastError(0xdeadbeef);
+    CHECK(!FindResourceExA(self, (LPCSTR)RT_RCDATA, MAKEINTRESOURCEA(101), 0) && GetLastError() == ERROR_RESOURCE_NAME_NOT_FOUND);
+    SetLastError(0xdeadbeef);
+    CHECK(!FindResourceExA(self, (LPCSTR)RT_BITMAP, MAKEINTRESOURCEA(100), 0) && GetLastError() == ERROR_RESOURCE_TYPE_NOT_FOUND);
 
     /* the loader lock: cookie, try-only from another thread while held, misuse */
     ULONG disp = 9; ULONG_PTR cookie = 0;

@@ -812,7 +812,7 @@ static void test_win32u(void)
     bhl_t bhl = (bhl_t)GetProcAddress(w, "NtUserBuildHwndList");
     u0_t zap = (u0_t)GetProcAddress(w, "NtUserZapActiveAndFocus");   /* unimplemented non-NTSTATUS -> 0 */
     u0_t wca = (u0_t)GetProcAddress(w, "NtUserGetWindowCompositionAttribute");   /* NtUser* BOOL, not NTSTATUS -> 0 */
-    s1_t ddddi = (s1_t)GetProcAddress(w, "NtGdiDdDDICloseAdapter");              /* NTSTATUS family -> ST_NOT_IMPLEMENTED */
+    s1_t ddddi = (s1_t)GetProcAddress(w, "NtGdiDdDDICheckOcclusion");            /* unimplemented NTSTATUS family -> ST_NOT_IMPLEMENTED */
     s4_t bnl = (s4_t)GetProcAddress(w, "NtUserBuildNameList");                   /* NtUserBuild*List -> ST_NOT_IMPLEMENTED */
     f0 dcomp = (f0)GetProcAddress(w, "NtDCompositionBeginFrame");                /* NtDComposition* -> ST_NOT_IMPLEMENTED */
     s8_t pil = (s8_t)GetProcAddress(w, "NtUserGetPointerInfoList");              /* NTSTATUS -> ST_NOT_IMPLEMENTED */
