@@ -386,11 +386,6 @@ static WINAPI ULONG tt_DbgPrompt(const char *prompt, char *response, ULONG max)
     if (prompt && tt_debug) tt_log("DbgPrompt: %s\n", prompt);
     return 0;
 }
-static WINAPI void tt_DbgBreakPoint(void)
-{
-    typedef void (WINAPI *re_t)(DWORD, DWORD, DWORD, const ULONG_PTR *);
-    api<re_t>("kernel32", "RaiseException")(0x80000003 /* EXCEPTION_BREAKPOINT */, 0, 0, nullptr);
-}
 
 /* ------------------------------------------------------------------ file handles: final paths, reopening, valid data */
 namespace {
@@ -1079,4 +1074,4 @@ TT_EXPORTS("ntdll", ntdll_more,
     TT_X(RtlGetLastWin32Error), TT_X(RtlGetLastNtStatus), TT_X(RtlUnicodeToMultiByteSize),
     TT_X(LdrDisableThreadCalloutsForDll), TT_X(LdrGetDllFullName), TT_X(DbgPrint), TT_X(DbgPrintEx), TT_X(vDbgPrintEx), TT_X(vDbgPrintExWithPrefix),
     TT_X(NtQueryDebugFilterState), { "ZwQueryDebugFilterState", (void *)tt_NtQueryDebugFilterState },
-    TT_X(NtSetDebugFilterState), { "ZwSetDebugFilterState", (void *)tt_NtSetDebugFilterState }, TT_X(DbgBreakPoint), TT_X(DbgPrompt))
+    TT_X(NtSetDebugFilterState), { "ZwSetDebugFilterState", (void *)tt_NtSetDebugFilterState }, TT_X(DbgPrompt))

@@ -325,7 +325,7 @@ static bool unwind_step(DWORD type, CONTEXT *ctx, CONTEXT *out, DISPATCHER_CONTE
      * a leaf whose return address is not the program's (a host caller, or data: a walk must not scan the stack). */
     size_t ret;
     uint16_t insn;
-    if (!known && tt_vm_program_prot((const void *)pc) < 0 && tt_peek_u16((const void *)pc, &insn)) return false;
+    if (!known && !tt_is_dbg_bp_addr((uintptr_t)pc) && tt_vm_program_prot((const void *)pc) < 0 && tt_peek_u16((const void *)pc, &insn)) return false;
     if (!fe && (!tt_peek_word((const size_t *)ctx->Rsp, &ret) || (!known && !program_return(ret)))) return false;
     *out = *ctx;
     dc->ControlPc = pc; dc->ImageBase = base; dc->FunctionEntry = fe; dc->LanguageHandler = NULL; dc->HandlerData = NULL;
@@ -1243,6 +1243,10 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         known = tt_vm_program_prot((const void *)pc) >= 0;
         if (!known && sig == SIGSEGV && (uc->uc_mcontext.gregs[REG_ERR] & 0x10))   /* PF_INSTR */
             known = tt_peek_word((const size_t *)uc->uc_mcontext.gregs[REG_RSP], &ret) && program_return(ret);
+        /* ntdll!DbgUserBreakPoint / DbgBreakPoint: real int3; ret stubs in the runtime (pc points at ret) */
+        if (!known && sig == SIGTRAP && si->si_code != TRAP_TRACE && si->si_code != TRAP_HWBKPT && si->si_code != 6
+            && tt_is_dbg_bp_addr((uintptr_t)pc - 1))
+            known = true;
     }
     if (!pe_thread || !known) {
         if (vm == 2) {   /* the end of the stack: open what this code needs; the program gets the overflow when it is back there */

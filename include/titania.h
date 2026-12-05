@@ -708,7 +708,7 @@ typedef struct tt_object {
          * the HKCU\Software\Classes half and mnode the HKLM one; cr_user: opened on the user's half (else the HKLM one); the
          * other half may be NULL or deleted, looked for again when cr_gen is stale */
         struct { void *node; int view; void *mnode; uint32_t cr_gen; bool cr, cr_user; char *pend; } key;   /* pend: an inherited/duplicated key's path, found on first use (registry.cpp) */
-        struct { void *data; void (*destroy)(void *); int kind; } custom;
+        struct { void *data; void (*destroy)(void *); void (*last_close)(void *); int kind; } custom;
         struct { void *port; uint32_t queued; } iocp;   /* iocp.cpp; queued: packets waiting (a wait on the port: signaled) */
     } u;
     /* completion port association (CreateIoCompletionPort on a file or socket) */
@@ -1182,6 +1182,8 @@ extern volatile int tt_dbg_on;
 bool tt_dbg_exception(EXCEPTION_RECORD *rec, CONTEXT *ctx, bool first, bool int3);   /* true: DBG_CONTINUE, go on at ctx */
 void tt_dbg_thread_start(tt_thread *t);
 void tt_dbg_thread_exit(tt_thread *t, DWORD code);
+void tt_dbg_thread_teardown(tt_thread *t);
+bool tt_is_dbg_bp_addr(uintptr_t pc);
 void tt_dbg_dll(const struct tt_module *m, bool load);
 void tt_dbg_process_exit(DWORD code);
 bool tt_dbg_thread_context(tt_thread *t, CONTEXT *c, bool set);   /* a thread stopped at an event: its context there */

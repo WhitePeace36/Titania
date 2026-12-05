@@ -114,6 +114,11 @@ static int child_attach(void)
     return seen | (IsDebuggerPresent() ? 0 : 2);
 }
 static int child_sleep(void) { Sleep(1500); return 7; }
+static int child_wideout(void)
+{
+    OutputDebugStringW(L"wide_318_msg");
+    return 5;
+}
 /* a thread holds the loader lock (LdrLockLoaderLock, as a DllMain would) while the debugger attaches */
 static HANDLE hold_ready;
 static DWORD WINAPI hold_lock(void *p)
@@ -1311,13 +1316,63 @@ typedef struct {
 } T_DBGUI_WAIT_STATE_CHANGE;
 
 static volatile LONG user_bp_seen;
+static void *volatile user_bp_addr;
+static volatile DWORD user_bp_nparams;
 static LONG CALLBACK user_bp_veh(EXCEPTION_POINTERS *ep)
 {
     if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT) {
         user_bp_seen++;
+        user_bp_addr = ep->ExceptionRecord->ExceptionAddress;
+        user_bp_nparams = ep->ExceptionRecord->NumberParameters;
+#ifdef _WIN64
+        ep->ContextRecord->Rip += 1;
+#else
+        ep->ContextRecord->Eip += 1;
+#endif
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     return EXCEPTION_CONTINUE_SEARCH;
+}
+
+typedef struct {
+    DWORD pid;
+    BOOL kill_on_exit;
+    HANDLE attached_ev;
+} dbg_exit_thr_ctx;
+
+static DWORD WINAPI dbg_thread_exit_worker(void *p)
+{
+    dbg_exit_thr_ctx *c = (dbg_exit_thr_ctx *)p;
+    if (!DebugActiveProcess(c->pid)) return 1;
+    if (!c->kill_on_exit) DebugSetProcessKillOnExit(FALSE);
+    SetEvent(c->attached_ev);
+    /* Exit WITHOUT DebugActiveProcessStop or closing DbgSsReserved[1]: thread teardown must close it! */
+    return 0;
+}
+
+typedef struct {
+    HANDLE dbg;
+    BOOLEAN alertable;
+    LARGE_INTEGER *timeout;
+    NTSTATUS status;
+    T_DBGUI_WAIT_STATE_CHANGE st;
+    HANDLE started_ev;
+} nt_wait_ctx;
+
+static DWORD WINAPI nt_wait_worker(void *p)
+{
+    nt_wait_ctx *c = (nt_wait_ctx *)p;
+    NTSTATUS (WINAPI *pNtWait)(HANDLE, BOOLEAN, LARGE_INTEGER *, T_DBGUI_WAIT_STATE_CHANGE *) =
+        (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtWaitForDebugEvent");
+    SetEvent(c->started_ev);
+    c->status = pNtWait(c->dbg, c->alertable, c->timeout, &c->st);
+    return 0;
+}
+
+static volatile LONG dbg_apc_ran;
+static void CALLBACK dbg_wait_apc(ULONG_PTR arg)
+{
+    if (arg == 0x318) InterlockedIncrement(&dbg_apc_ran);
 }
 
 static void test_dbgui(void)
@@ -1334,9 +1389,15 @@ static void test_dbgui(void)
     NTSTATUS (WINAPI *pConvEx)(const T_DBGUI_WAIT_STATE_CHANGE *, DEBUG_EVENT *) = (void *)GetProcAddress(nt, "DbgUiConvertStateChangeStructureEx");
     NTSTATUS (WINAPI *pBreak)(HANDLE) = (void *)GetProcAddress(nt, "DbgUiIssueRemoteBreakin");
     void (WINAPI *pUserBp)(void) = (void *)GetProcAddress(nt, "DbgUserBreakPoint");
+    void (WINAPI *pDbgBp)(void) = (void *)GetProcAddress(nt, "DbgBreakPoint");
+    NTSTATUS (WINAPI *pNtCreate)(HANDLE *, DWORD, void *, ULONG) = (void *)GetProcAddress(nt, "NtCreateDebugObject");
+    NTSTATUS (WINAPI *pNtAttach)(HANDLE, HANDLE) = (void *)GetProcAddress(nt, "NtDebugActiveProcess");
+    NTSTATUS (WINAPI *pNtRemove)(HANDLE, HANDLE) = (void *)GetProcAddress(nt, "NtRemoveProcessDebug");
     NTSTATUS (WINAPI *pNtWait)(HANDLE, BOOLEAN, LARGE_INTEGER *, T_DBGUI_WAIT_STATE_CHANGE *) = (void *)GetProcAddress(nt, "NtWaitForDebugEvent");
-    CHECK(pConnect && pGet && pSet && pAttach && pStop && pWait && pCont && pConv && pConvEx && pBreak && pUserBp && pNtWait);
-    if (!pConnect || !pGet || !pSet || !pAttach || !pStop || !pWait || !pCont || !pConv || !pConvEx || !pBreak || !pUserBp || !pNtWait) return;
+    NTSTATUS (WINAPI *pNtCont)(HANDLE, CLIENT_ID *, NTSTATUS) = (void *)GetProcAddress(nt, "NtDebugContinue");
+    NTSTATUS (WINAPI *pNtAlert)(HANDLE, ULONG *) = (void *)GetProcAddress(nt, "NtAlertResumeThread");
+    CHECK(pConnect && pGet && pSet && pAttach && pStop && pWait && pCont && pConv && pConvEx && pBreak && pUserBp && pDbgBp && pNtCreate && pNtAttach && pNtRemove && pNtWait && pNtCont && pNtAlert);
+    if (!pConnect || !pGet || !pSet || !pAttach || !pStop || !pWait || !pCont || !pConv || !pConvEx || !pBreak || !pUserBp || !pDbgBp || !pNtCreate || !pNtAttach || !pNtRemove || !pNtWait || !pNtCont || !pNtAlert) return;
 
     /* Save existing debug object (previous tests already connected this thread), verify swap & connect */
     HANDLE saved = pGet();
@@ -1360,8 +1421,8 @@ static void test_dbgui(void)
     DEBUG_EVENT ev;
     memset(&st, 0, sizeof st);
     st.NewState = 6; /* DbgExceptionStateChange */
-    st.AppClientId.UniqueProcess = (HANDLE)123;
-    st.AppClientId.UniqueThread = (HANDLE)456;
+    st.AppClientId.UniqueProcess = (HANDLE)(ULONG_PTR)123;
+    st.AppClientId.UniqueThread = (HANDLE)(ULONG_PTR)456;
     st.StateInfo.Exception.ExceptionRecord.ExceptionCode = 0x40010006u; /* DBG_PRINTEXCEPTION_C */
     st.StateInfo.Exception.ExceptionRecord.NumberParameters = 2;
     st.StateInfo.Exception.ExceptionRecord.ExceptionInformation[0] = 5;
@@ -1383,12 +1444,175 @@ static void test_dbgui(void)
     CHECK(pBreak(dummy_ev) == (NTSTATUS)0xC0000024);
     CloseHandle(dummy_ev);
 
-    /* DbgUserBreakPoint raises EXCEPTION_BREAKPOINT */
-    user_bp_seen = 0;
+    /* DbgUserBreakPoint & DbgBreakPoint execute real int3; ret with ExceptionAddress == fn and Rip/Eip += 1 resume */
+    user_bp_seen = 0; user_bp_addr = NULL; user_bp_nparams = 0;
     PVOID vh = AddVectoredExceptionHandler(1, user_bp_veh);
     pUserBp();
+    CHECK(user_bp_seen == 1 && user_bp_addr == (void *)pUserBp && user_bp_nparams == 1);
+    user_bp_addr = NULL; user_bp_nparams = 0;
+    pDbgBp();
+    CHECK(user_bp_seen == 2 && user_bp_addr == (void *)pDbgBp && user_bp_nparams == 1);
     RemoveVectoredExceptionHandler(vh);
-    CHECK(user_bp_seen == 1);
+
+    /* H5: NtWaitForDebugEvent access rights, huge timeouts + close wakeup, alertable APC & Alert, dynamic attach */
+    {
+        HANDLE hno_read = NULL;
+        CHECK(pNtCreate(&hno_read, 0x0002 /* DEBUG_PROCESS_ASSIGN only */, NULL, 1) == 0 && hno_read);
+        if (hno_read) {
+            CHECK(pNtWait(hno_read, FALSE, &zero, &st) == (NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */);
+            CloseHandle(hno_read);
+        }
+
+        /* Huge relative timeout (INT64_MIN) must not wrap to immediate timeout or -1; closing wakes STATUS_DEBUGGER_INACTIVE */
+        HANDLE hw = NULL;
+        CHECK(pNtCreate(&hw, 0x001F000Fu, NULL, 1) == 0 && hw);
+        if (hw) {
+            LARGE_INTEGER huge_rel;
+            huge_rel.QuadPart = (LONGLONG)0x8000000000000000ULL; /* INT64_MIN */
+            nt_wait_ctx wc = { hw, FALSE, &huge_rel, -1, { 0 }, CreateEventA(NULL, TRUE, FALSE, NULL) };
+            HANDLE th = CreateThread(NULL, 0, nt_wait_worker, &wc, 0, NULL);
+            CHECK(WaitForSingleObject(wc.started_ev, 5000) == WAIT_OBJECT_0);
+            Sleep(60);
+            CHECK(WaitForSingleObject(th, 0) == WAIT_TIMEOUT); /* did not prematurely time out */
+            CloseHandle(hw);
+            CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
+            CHECK(wc.status == (NTSTATUS)0xC0000354 /* STATUS_DEBUGGER_INACTIVE */);
+            CloseHandle(th); CloseHandle(wc.started_ev);
+        }
+
+        /* Huge positive absolute timeout (INT64_MAX) + alertable QueueUserAPC -> STATUS_USER_APC */
+        hw = NULL;
+        CHECK(pNtCreate(&hw, 0x001F000Fu, NULL, 1) == 0 && hw);
+        if (hw) {
+            LARGE_INTEGER huge_abs;
+            huge_abs.QuadPart = 0x7FFFFFFFFFFFFFFFLL;
+            dbg_apc_ran = 0;
+            nt_wait_ctx wc = { hw, TRUE, &huge_abs, -1, { 0 }, CreateEventA(NULL, TRUE, FALSE, NULL) };
+            HANDLE th = CreateThread(NULL, 0, nt_wait_worker, &wc, 0, NULL);
+            CHECK(WaitForSingleObject(wc.started_ev, 5000) == WAIT_OBJECT_0);
+            Sleep(60);
+            CHECK(WaitForSingleObject(th, 0) == WAIT_TIMEOUT);
+            CHECK(QueueUserAPC(dbg_wait_apc, th, 0x318) != 0);
+            CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
+            CHECK(wc.status == (NTSTATUS)0x000000C0 /* STATUS_USER_APC */ && dbg_apc_ran == 1);
+            CloseHandle(th); CloseHandle(wc.started_ev);
+
+            /* alertable NtAlertResumeThread -> STATUS_ALERTED */
+            nt_wait_ctx wc2 = { hw, TRUE, NULL, -1, { 0 }, CreateEventA(NULL, TRUE, FALSE, NULL) };
+            HANDLE th2 = CreateThread(NULL, 0, nt_wait_worker, &wc2, 0, NULL);
+            CHECK(WaitForSingleObject(wc2.started_ev, 5000) == WAIT_OBJECT_0);
+            Sleep(60);
+            CHECK(pNtAlert(th2, NULL) == 0);
+            CHECK(WaitForSingleObject(th2, 5000) == WAIT_OBJECT_0);
+            CHECK(wc2.status == (NTSTATUS)0x00000101 /* STATUS_ALERTED */);
+            CloseHandle(th2); CloseHandle(wc2.started_ev);
+            CloseHandle(hw);
+        }
+
+        /* Dynamic attach wakeup on initially-empty debug object */
+        hw = NULL;
+        CHECK(pNtCreate(&hw, 0x001F000Fu, NULL, 0) == 0 && hw);
+        PROCESS_INFORMATION dpi = { 0 };
+        CHECK(hw && start_child("child attach", CREATE_SUSPENDED, &dpi) != NULL);
+        if (hw && dpi.hProcess) {
+            char name[64];
+            snprintf(name, sizeof name, "dbgtest_ready_%lu", dpi.dwProcessId);
+            HANDLE ready = CreateEventA(NULL, TRUE, FALSE, name);
+            snprintf(name, sizeof name, "dbgtest_go_%lu", dpi.dwProcessId);
+            HANDLE go = CreateEventA(NULL, TRUE, FALSE, name);
+            ResumeThread(dpi.hThread);
+            CHECK(WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0);
+
+            nt_wait_ctx wc = { hw, FALSE, NULL, -1, { 0 }, CreateEventA(NULL, TRUE, FALSE, NULL) };
+            HANDLE th = CreateThread(NULL, 0, nt_wait_worker, &wc, 0, NULL);
+            CHECK(WaitForSingleObject(wc.started_ev, 5000) == WAIT_OBJECT_0);
+            Sleep(60);
+            CHECK(pNtAttach(dpi.hProcess, hw) == 0);
+            CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
+            CHECK(wc.status == 0 && wc.st.NewState == 3 /* DbgCreateProcessStateChange */);
+            if (wc.status == 0) {
+                if (wc.st.StateInfo.CreateProcessInfo.NewProcess.FileHandle)
+                    CloseHandle(wc.st.StateInfo.CreateProcessInfo.NewProcess.FileHandle);
+                CHECK(pNtCont(hw, &wc.st.AppClientId, DBG_CONTINUE) == 0);
+            }
+            CloseHandle(th); CloseHandle(wc.started_ev);
+            CHECK(pNtRemove(dpi.hProcess, hw) == 0);
+            SetEvent(go);
+            WaitForSingleObject(dpi.hProcess, 10000);
+            CloseHandle(ready); CloseHandle(go); CloseHandle(dpi.hProcess); CloseHandle(dpi.hThread);
+        }
+        if (hw) CloseHandle(hw);
+    }
+
+    /* H1: Debugger thread exit closes TEB::DbgSsReserved[1], honoring DebugSetProcessKillOnExit(TRUE/FALSE) */
+    for (int kill_mode = 1; kill_mode >= 0; kill_mode--) {
+        PROCESS_INFORMATION kpi = { 0 };
+        CHECK(start_child("child attach", CREATE_SUSPENDED, &kpi) != NULL);
+        if (!kpi.hProcess) continue;
+        char name[64];
+        snprintf(name, sizeof name, "dbgtest_ready_%lu", kpi.dwProcessId);
+        HANDLE ready = CreateEventA(NULL, TRUE, FALSE, name);
+        snprintf(name, sizeof name, "dbgtest_go_%lu", kpi.dwProcessId);
+        HANDLE go = CreateEventA(NULL, TRUE, FALSE, name);
+        ResumeThread(kpi.hThread);
+        CHECK(WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0);
+
+        dbg_exit_thr_ctx dc = { kpi.dwProcessId, kill_mode != 0, CreateEventA(NULL, TRUE, FALSE, NULL) };
+        HANDLE dth = CreateThread(NULL, 0, dbg_thread_exit_worker, &dc, 0, NULL);
+        CHECK(WaitForSingleObject(dc.attached_ev, 10000) == WAIT_OBJECT_0);
+        CHECK(WaitForSingleObject(dth, 10000) == WAIT_OBJECT_0);
+        CloseHandle(dth); CloseHandle(dc.attached_ev);
+
+        if (kill_mode) {
+            DWORD ec = 0;
+            CHECK(WaitForSingleObject(kpi.hProcess, 10000) == WAIT_OBJECT_0 && GetExitCodeProcess(kpi.hProcess, &ec) && ec == 0xC0000354u);
+        } else {
+            Sleep(60);
+            SetEvent(go);
+            DWORD ec = 0;
+            CHECK(WaitForSingleObject(kpi.hProcess, 10000) == WAIT_OBJECT_0 && GetExitCodeProcess(kpi.hProcess, &ec) && (ec == 2 || ec == 3));
+        }
+        CloseHandle(ready); CloseHandle(go); CloseHandle(kpi.hProcess); CloseHandle(kpi.hThread);
+    }
+
+    /* M2: Live OutputDebugStringW via DbgUiWaitStateChange -> DBG_PRINTEXCEPTION_WIDE_C (4 params) + Conv vs ConvEx */
+    {
+        PROCESS_INFORMATION wpi = { 0 };
+        CHECK(start_child("child wideout", DEBUG_ONLY_THIS_PROCESS, &wpi) != NULL);
+        if (wpi.hProcess) {
+            BOOL saw_wide = FALSE, saw_exit = FALSE;
+            LARGE_INTEGER rel;
+            rel.QuadPart = -100000000LL;
+            for (int n = 0; n < 400 && !saw_exit; n++) {
+                NTSTATUS wst = pWait(&st, &rel);
+                CHECK(wst == 0);
+                if (wst != 0) break;
+                if (st.NewState == 6 && st.StateInfo.Exception.ExceptionRecord.ExceptionCode == 0x4001000Au) {
+                    saw_wide = TRUE;
+                    CHECK(st.StateInfo.Exception.ExceptionRecord.NumberParameters == 4);
+                    DEBUG_EVENT ev_ansi = { 0 }, ev_wide = { 0 };
+                    CHECK(pConv(&st, &ev_ansi) == 0 && ev_ansi.dwDebugEventCode == OUTPUT_DEBUG_STRING_EVENT && ev_ansi.u.DebugString.fUnicode == 0);
+                    CHECK(pConvEx(&st, &ev_wide) == 0 && ev_wide.dwDebugEventCode == OUTPUT_DEBUG_STRING_EVENT && ev_wide.u.DebugString.fUnicode == 1);
+                    char abuf[64] = { 0 }; WCHAR wbuf[64] = { 0 }; SIZE_T got = 0;
+                    if (ev_ansi.u.DebugString.nDebugStringLength < sizeof abuf)
+                        ReadProcessMemory(wpi.hProcess, ev_ansi.u.DebugString.lpDebugStringData, abuf, ev_ansi.u.DebugString.nDebugStringLength, &got);
+                    if (ev_wide.u.DebugString.nDebugStringLength * 2 < sizeof wbuf)
+                        ReadProcessMemory(wpi.hProcess, ev_wide.u.DebugString.lpDebugStringData, wbuf, ev_wide.u.DebugString.nDebugStringLength * 2, &got);
+                    CHECK(!strcmp(abuf, "wide_318_msg"));
+                    CHECK(!wcscmp(wbuf, L"wide_318_msg"));
+                } else {
+                    CHECK(pConv(&st, &ev) == 0);
+                    if (ev.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT && ev.u.CreateProcessInfo.hFile) CloseHandle(ev.u.CreateProcessInfo.hFile);
+                    if (ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT && ev.u.LoadDll.hFile) CloseHandle(ev.u.LoadDll.hFile);
+                    if (ev.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT) saw_exit = TRUE;
+                }
+                CHECK(pCont(&st.AppClientId, DBG_CONTINUE) == 0);
+            }
+            CHECK(saw_wide && saw_exit);
+            WaitForSingleObject(wpi.hProcess, 10000);
+            CloseHandle(wpi.hProcess); CloseHandle(wpi.hThread);
+        }
+    }
 
     /* Live attach/wait/convert/continue/stop against a spawned child using DbgUi* */
     PROCESS_INFORMATION pi;
@@ -1448,6 +1672,7 @@ int main(int argc, char **argv)
         if (!strcmp(argv[2], "basic")) return child_basic();
         if (!strcmp(argv[2], "attach")) return child_attach();
         if (!strcmp(argv[2], "sleep")) return child_sleep();
+        if (!strcmp(argv[2], "wideout")) return child_wideout();
         if (!strcmp(argv[2], "holdlock")) return child_holdlock();
         if (!strcmp(argv[2], "hostile") && argc >= 5) return child_hostile((DWORD)atoi(argv[3]), argv[4]);
         if (!strcmp(argv[2], "lowattach") && argc >= 4) return child_lowattach((DWORD)atoi(argv[3]));

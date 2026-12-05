@@ -968,6 +968,7 @@ static void *thread_trampoline(void *p)
         /* TerminateThread holds suspend_lock until the exit code is stored: nobody is told that the thread
          * ended (tt_thread_finished signals the handle again) while it still reads STILL_ACTIVE */
         pthread_mutex_lock(&suspend_lock); pthread_mutex_unlock(&suspend_lock);
+        tt_dbg_thread_teardown(t);
         thread_list_remove(t);
         sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
         pthread_sigmask(SIG_BLOCK, &m, NULL);
@@ -981,6 +982,7 @@ static void *thread_trampoline(void *p)
     tt_fls_thread_exit(t);
     tt_thread_attach_all(t, 3 /* DLL_THREAD_DETACH */);
     if (tt_dbg_on) tt_dbg_thread_exit(t, code);   /* EXIT_THREAD_DEBUG_EVENT (the last thread's is EXIT_PROCESS, from drop_live) */
+    tt_dbg_thread_teardown(t);   /* close TEB::DbgSsReserved[1] if this thread was a debugger */
     if (t->dr7) tt_dr_clear(t);   /* its hardware breakpoints */
     if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* its Winsock pin table (and what an unwind left in it) */
     { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }   /* its pending device waits (xusb.cpp) */

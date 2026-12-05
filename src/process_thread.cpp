@@ -651,6 +651,7 @@ static void terminate_thread(tt_thread *t, DWORD code)
         uint32_t st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE);
         while (st != START_RUNNING && !(killed = __atomic_compare_exchange_n(&t->resume_futex, &st, START_KILLED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))) { }
     }
+    bool killed_running = false;
     if (killed) {
         /* it still runs (up to the check before its start routine), so its wait and mutex lists are its own:
          * only the handle is signalled here */
@@ -667,6 +668,7 @@ static void terminate_thread(tt_thread *t, DWORD code)
         DWORD ignored; suspend_thread(t, true, &ignored);   /* (no TEB write: the handle broker gets here) */
         /* it may have ended by itself meanwhile (its exit code stays) */
         if (!__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) {
+            killed_running = true;
             tt_thread_terminated_at_exit(t, code);
             if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* its Winsock calls never return: their fds close with the socket */
             { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }   /* its device waits (xusb.cpp) */
@@ -675,6 +677,7 @@ static void terminate_thread(tt_thread *t, DWORD code)
         }
     }
     pthread_mutex_unlock(&suspend_lock);
+    if (killed_running) tt_dbg_thread_teardown(t);
     if (t == main_thread) tt_spawn_main_ended(t->exit_code);   /* the parent's handle of it (its own code if it ended first) */
 }
 

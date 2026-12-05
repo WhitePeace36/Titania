@@ -1882,6 +1882,7 @@ static void __attribute__((noreturn)) main_thread_exit(tt_thread *t, DWORD code)
     tt_fls_thread_exit(t);
     tt_thread_attach_all(t, 3 /* DLL_THREAD_DETACH */);
     if (tt_dbg_on) tt_dbg_thread_exit(t, code);
+    tt_dbg_thread_teardown(t);
     { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }   /* user32: message queue, raw input scratch */
     thread_list_remove(t);
     tt_thread_finished(t);
