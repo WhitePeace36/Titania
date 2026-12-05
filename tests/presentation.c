@@ -206,7 +206,8 @@ static void leak(void)
         if (l > 3 && (f[1] != ':' || wcschr(f, '/'))) printf("FAIL: module %ls\n", f);
         WCHAR g[MAX_PATH]; CHECK(GetModuleFileNameExW(GetCurrentProcess(), mods[i], g, MAX_PATH) == l && !wcscmp(f, g));
         WCHAR mf[MAX_PATH]; DWORD ml = GetMappedFileNameW(GetCurrentProcess(), mods[i], mf, MAX_PATH);
-        if (ml) { CHECK(!wcsncmp(mf, L"\\Device\\", 8) && !wcschr(mf, '/')); if (wcsncmp(mf, L"\\Device\\", 8)) printf("FAIL: mapped %ls\n", mf); }
+        CHECK(ml > 0 && !wcsncmp(mf, L"\\Device\\", 8) && !wcschr(mf, '/'));
+        if (!ml || wcsncmp(mf, L"\\Device\\", 8)) printf("FAIL: mapped (%lu) %ls\n", ml, ml ? mf : L"<empty>");
     }
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
     WCHAR f[MAX_PATH], want[MAX_PATH];

@@ -263,12 +263,14 @@ typedef struct { ULONG_PTR CompletionKey, CompletionValue; IO_STATUS_BLOCK IoSta
 static DWORD WINAPI post_later(void *p) { Sleep(100); PostQueuedCompletionStatus(p, 0, 77, NULL); return 0; }
 static void test_nt_remove(void)
 {
+    LONG (WINAPI *pNtSetIoCompletion)(HANDLE, ULONG_PTR, void *, LONG, ULONG_PTR) =
+        (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSetIoCompletion");
     LONG (WINAPI *pNtRemoveIoCompletion)(HANDLE, ULONG_PTR *, void **, IO_STATUS_BLOCK *, LARGE_INTEGER *) =
         (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtRemoveIoCompletion");
     LONG (WINAPI *pNtRemoveIoCompletionEx)(HANDLE, FIOCI *, ULONG, ULONG *, LARGE_INTEGER *, BOOLEAN) =
         (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtRemoveIoCompletionEx");
-    CHECK(pNtRemoveIoCompletion && pNtRemoveIoCompletionEx);
-    if (!pNtRemoveIoCompletion || !pNtRemoveIoCompletionEx) return;
+    CHECK(pNtSetIoCompletion && pNtRemoveIoCompletion && pNtRemoveIoCompletionEx);
+    if (!pNtSetIoCompletion || !pNtRemoveIoCompletion || !pNtRemoveIoCompletionEx) return;
     HANDLE p = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
     LARGE_INTEGER zero = { 0 }, short_to; short_to.QuadPart = -200000;   /* 20 ms */
     ULONG_PTR key; void *ctx; IO_STATUS_BLOCK io; FIOCI fi[4]; ULONG n;
@@ -287,6 +289,23 @@ static void test_nt_remove(void)
     CHECK(pNtRemoveIoCompletionEx((HANDLE)0xdeadbee0, fi, 4, &n, &zero, FALSE) == STATUS_INVALID_HANDLE);
     CHECK(pNtRemoveIoCompletionEx(p, fi, 0, &n, &zero, FALSE) == STATUS_INVALID_PARAMETER);
     CHECK(pNtRemoveIoCompletion((HANDLE)0xdeadbee0, &key, &ctx, &io, &zero) == STATUS_INVALID_HANDLE);
+    /* Pseudo-handles (-1, -2, -4, -5, -6) and non-IOCP handles return STATUS_OBJECT_TYPE_MISMATCH (0xC0000024) */
+    {
+        HANDLE phs[] = { (HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-2, (HANDLE)(INT_PTR)-4, (HANDLE)(INT_PTR)-5, (HANDLE)(INT_PTR)-6 };
+        for (int pi = 0; pi < 5; pi++) {
+            CHECK(pNtSetIoCompletion(phs[pi], 1, NULL, 0, 0) == (LONG)0xC0000024);
+            CHECK(pNtRemoveIoCompletion(phs[pi], &key, &ctx, &io, &zero) == (LONG)0xC0000024);
+            CHECK(pNtRemoveIoCompletionEx(phs[pi], fi, 1, &n, &zero, FALSE) == (LONG)0xC0000024);
+        }
+        HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+        CHECK(ev != NULL);
+        if (ev) {
+            CHECK(pNtSetIoCompletion(ev, 1, NULL, 0, 0) == (LONG)0xC0000024);
+            CHECK(pNtRemoveIoCompletion(ev, &key, &ctx, &io, &zero) == (LONG)0xC0000024);
+            CHECK(pNtRemoveIoCompletionEx(ev, fi, 1, &n, &zero, FALSE) == (LONG)0xC0000024);
+            CloseHandle(ev);
+        }
+    }
     /* an absolute timeout waits until then (bug, audit2 9.14: any absolute time timed out at once); a past one and
      * the absolute 0 at once */
     FILETIME ft; GetSystemTimeAsFileTime(&ft);

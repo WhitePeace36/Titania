@@ -5414,6 +5414,183 @@ static void test_topic350_parity(void)
     }
 }
 
+/* Topic 357: Builtin & \KnownDlls\* mapped filenames / NtAreMappedFilesTheSame,
+ * ARC Raiders pseudo-handle STATUS_OBJECT_TYPE_MISMATCH, FragPunk NtSetInformationProcess(40) & NtRaiseHardError */
+static void test_topic357_parity(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    NTF(NTSTATUS, NtOpenSection, HANDLE *, ACCESS_MASK, OA *);
+    NTF(NTSTATUS, NtMapViewOfSection, HANDLE, HANDLE, void **, ULONG_PTR, SIZE_T, const LARGE_INTEGER *, SIZE_T *, int, ULONG, ULONG);
+    NTF(NTSTATUS, NtUnmapViewOfSection, HANDLE, void *);
+    NTF(NTSTATUS, NtQueryVirtualMemory, HANDLE, const void *, int, void *, SIZE_T, SIZE_T *);
+    NTF(NTSTATUS, NtAreMappedFilesTheSame, const void *, const void *);
+    NTF(NTSTATUS, NtWaitForKeyedEvent, HANDLE, void *, BOOLEAN, const LARGE_INTEGER *);
+    NTF(NTSTATUS, NtReleaseKeyedEvent, HANDLE, void *, BOOLEAN, const LARGE_INTEGER *);
+    NTF(NTSTATUS, NtSetEvent, HANDLE, LONG *);
+    NTF(NTSTATUS, NtQueryInformationThread, HANDLE, int, void *, ULONG, ULONG *);
+    NTF(NTSTATUS, NtQueryInformationFile, HANDLE, IOSB *, void *, ULONG, int);
+    NTF(NTSTATUS, NtSetInformationFile, HANDLE, IOSB *, void *, ULONG, int);
+    NTF(NTSTATUS, NtQueryDirectoryFile, HANDLE, HANDLE, void *, void *, IOSB *, void *, ULONG, int, BOOLEAN, USTR *, BOOLEAN);
+    NTF(NTSTATUS, NtSetInformationProcess, HANDLE, int, void *, ULONG);
+    NTF(NTSTATUS, NtRaiseHardError, NTSTATUS, ULONG, ULONG, ULONG_PTR *, ULONG, ULONG *);
+    NTF(NTSTATUS, ZwRaiseHardError, NTSTATUS, ULONG, ULONG, ULONG_PTR *, ULONG, ULONG *);
+    DWORD (WINAPI *pK32GetMappedFileNameW)(HANDLE, void *, WCHAR *, DWORD) =
+        (void *)GetProcAddress(k32, "K32GetMappedFileNameW");
+
+    const NTSTATUS ST_AV = (NTSTATUS)0xC0000005;
+    const NTSTATUS ST_INVAL = (NTSTATUS)0xC000000D;
+    const NTSTATUS ST_LEN = (NTSTATUS)0xC0000004;
+    const NTSTATUS ST_MISMATCH = (NTSTATUS)0xC0000024;
+    const NTSTATUS ST_PRIV = (NTSTATUS)0xC0000061;
+    const NTSTATUS ST_NOT_SUPP = (NTSTATUS)0xC00000BB;
+    const NTSTATUS ST_NOT_SAME = (NTSTATUS)0xC00000D4;
+    const NTSTATUS ST_BAD_P1 = (NTSTATUS)0xC00000EF;
+    const NTSTATUS ST_BAD_ADDR = (NTSTATUS)0xC0000141;
+
+    CHECK(pNtOpenSection && pNtMapViewOfSection && pNtUnmapViewOfSection &&
+          pNtQueryVirtualMemory && pNtAreMappedFilesTheSame &&
+          pNtWaitForKeyedEvent && pNtReleaseKeyedEvent && pNtSetEvent &&
+          pNtQueryInformationThread && pNtQueryInformationFile &&
+          pNtSetInformationFile && pNtQueryDirectoryFile &&
+          pNtSetInformationProcess && pNtRaiseHardError && pZwRaiseHardError &&
+          pK32GetMappedFileNameW);
+    if (!pNtOpenSection || !pNtMapViewOfSection || !pNtUnmapViewOfSection ||
+        !pNtQueryVirtualMemory || !pNtAreMappedFilesTheSame ||
+        !pNtWaitForKeyedEvent || !pNtReleaseKeyedEvent || !pNtSetEvent ||
+        !pNtQueryInformationThread || !pNtQueryInformationFile ||
+        !pNtSetInformationFile || !pNtQueryDirectoryFile ||
+        !pNtSetInformationProcess || !pNtRaiseHardError || !pZwRaiseHardError ||
+        !pK32GetMappedFileNameW) return;
+
+    /* ---- Part 1: \KnownDlls\ntdll.dll mapped view filename & NtAreMappedFilesTheSame ---- */
+    {
+        USTR u;
+        us(&u, sizeof(void *) == 8 ? L"\\KnownDlls\\ntdll.dll" : L"\\KnownDlls32\\ntdll.dll");
+        OA oa = { sizeof oa, NULL, &u, 0x40 /* OBJ_CASE_INSENSITIVE */, NULL, NULL };
+        HANDLE sec = NULL;
+        CHECK(pNtOpenSection(&sec, 0x000D /* SECTION_QUERY|MAP_READ|MAP_EXECUTE */, &oa) == 0 && sec != NULL);
+        if (sec) {
+            void *view = NULL; SIZE_T vsz = 0;
+            NTSTATUS mst = pNtMapViewOfSection(sec, GetCurrentProcess(), &view, 0, 0, NULL, &vsz, 2, 0, PAGE_READONLY);
+            CHECK((mst == 0 || mst == (NTSTATUS)0x40000003 /* STATUS_IMAGE_NOT_AT_BASE */) && view != NULL);
+            if (view) {
+                union { USTR us; BYTE raw[2048]; } qbuf;
+                SIZE_T ret = 0, ret0 = 0;
+                memset(&qbuf, 0xCC, sizeof qbuf);
+                CHECK(pNtQueryVirtualMemory(GetCurrentProcess(), view, 2, &qbuf, sizeof qbuf, &ret) == 0);
+                CHECK(qbuf.us.Buffer == (WCHAR *)(&qbuf.us + 1) && qbuf.us.Length > 16);
+                CHECK(!wcsncmp(qbuf.us.Buffer, L"\\Device\\", 8));
+                {
+                    WCHAR low[512]; size_t n = qbuf.us.Length / 2; if (n >= 512) n = 511;
+                    for (size_t i = 0; i < n; i++) low[i] = (qbuf.us.Buffer[i] >= L'A' && qbuf.us.Buffer[i] <= L'Z') ? (WCHAR)(qbuf.us.Buffer[i] + 32) : qbuf.us.Buffer[i];
+                    low[n] = 0;
+                    CHECK(wcsstr(low, L"ntdll.dll") != NULL);
+                }
+                CHECK(pNtQueryVirtualMemory(GetCurrentProcess(), view, 2, NULL, 0, &ret0) == ST_LEN && ret0 == ret);
+                WCHAR mfn[512]; DWORD mn = pK32GetMappedFileNameW(GetCurrentProcess(), view, mfn, 512);
+                CHECK(mn == qbuf.us.Length / 2u && !memcmp(mfn, qbuf.us.Buffer, mn * 2));
+
+                /* NtAreMappedFilesTheSame: loaded ntdll <-> \KnownDlls\ntdll.dll view */
+                CHECK(pNtAreMappedFilesTheSame(nt, view) == 0);
+                CHECK(pNtAreMappedFilesTheSame(view, nt) == 0);
+                CHECK(pNtAreMappedFilesTheSame(k32, view) == ST_NOT_SAME);
+
+                /* Disk system32/SysWOW64 ntdll.dll data view matches both loaded ntdll and \KnownDlls view */
+                const WCHAR *disk_nt = sizeof(void *) == 8 ? L"C:\\windows\\system32\\ntdll.dll" : L"C:\\windows\\SysWOW64\\ntdll.dll";
+                HANDLE df = CreateFileW(disk_nt, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+                if (df != INVALID_HANDLE_VALUE) {
+                    HANDLE dm = CreateFileMappingW(df, NULL, PAGE_READONLY, 0, 0, NULL);
+                    void *dv = dm ? MapViewOfFile(dm, FILE_MAP_READ, 0, 0, 0) : NULL;
+                    CHECK(dv != NULL);
+                    if (dv) {
+                        CHECK(pNtAreMappedFilesTheSame(nt, dv) == 0);
+                        CHECK(pNtAreMappedFilesTheSame(view, dv) == 0);
+                        CHECK(pNtAreMappedFilesTheSame(dv, nt) == ST_NOT_SAME);   /* data view never matches image */
+                        UnmapViewOfFile(dv);
+                    }
+                    if (dm) CloseHandle(dm);
+                    CloseHandle(df);
+                }
+
+                CHECK(pNtUnmapViewOfSection(GetCurrentProcess(), view) == 0);
+                CHECK(pNtQueryVirtualMemory(GetCurrentProcess(), view, 2, &qbuf, sizeof qbuf, &ret) == ST_BAD_ADDR);
+            }
+            CloseHandle(sec);
+        }
+    }
+
+    /* ---- Part 2: ARC Raiders Run 5 pseudo-handle STATUS_OBJECT_TYPE_MISMATCH ---- */
+    {
+        HANDLE phs_all[] = { (HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-2, (HANDLE)(INT_PTR)-4, (HANDLE)(INT_PTR)-5, (HANDLE)(INT_PTR)-6 };
+        HANDLE phs_not_thr[] = { (HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-4, (HANDLE)(INT_PTR)-5, (HANDLE)(INT_PTR)-6 };
+        LARGE_INTEGER zero; zero.QuadPart = 0;
+        BYTE buf[64]; IOSB io;
+        for (int i = 0; i < 5; i++) {
+            HANDLE ph = phs_all[i];
+            CHECK(pNtWaitForKeyedEvent(ph, (void *)0, FALSE, &zero) == ST_MISMATCH);
+            CHECK(pNtReleaseKeyedEvent(ph, (void *)0, FALSE, &zero) == ST_MISMATCH);
+            CHECK(pNtSetEvent(ph, NULL) == ST_MISMATCH);
+            memset(&io, 0, sizeof io);
+            CHECK(pNtQueryInformationFile(ph, &io, buf, sizeof buf, 5) == ST_MISMATCH);
+            memset(&io, 0, sizeof io);
+            CHECK(pNtSetInformationFile(ph, &io, buf, 4, 43) == ST_MISMATCH);
+            memset(&io, 0, sizeof io);
+            CHECK(pNtQueryDirectoryFile(ph, NULL, NULL, NULL, &io, buf, sizeof buf, 1, TRUE, NULL, TRUE) == ST_MISMATCH);
+        }
+        /* Precedence checks for NtWaitForKeyedEvent */
+        CHECK(pNtWaitForKeyedEvent((HANDLE)(INT_PTR)-1, (void *)1, FALSE, &zero) == ST_BAD_P1);
+        CHECK(pNtWaitForKeyedEvent((HANDLE)(INT_PTR)-1, (void *)0, FALSE, (const LARGE_INTEGER *)(INT_PTR)-10000) == ST_AV);
+
+        /* NtQueryInformationThread: -1/-4/-5/-6 -> OBJECT_TYPE_MISMATCH; -2 -> SUCCESS */
+        for (int i = 0; i < 4; i++)
+            CHECK(pNtQueryInformationThread(phs_not_thr[i], 0, buf, sizeof buf, NULL) == ST_MISMATCH);
+        CHECK(pNtQueryInformationThread((HANDLE)(INT_PTR)-2, 0, buf, sizeof(void *) == 8 ? 48 : 28, NULL) == 0);
+
+        /* Real non-file handle on file NT syscalls -> OBJECT_TYPE_MISMATCH */
+        HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+        CHECK(ev != NULL);
+        if (ev) {
+            CHECK(pNtQueryInformationFile(ev, &io, buf, sizeof buf, 5) == ST_MISMATCH);
+            CHECK(pNtSetInformationFile(ev, &io, buf, 4, 43) == ST_MISMATCH);
+            CHECK(pNtQueryDirectoryFile(ev, NULL, NULL, NULL, &io, buf, sizeof buf, 1, TRUE, NULL, TRUE) == ST_MISMATCH);
+            CloseHandle(ev);
+        }
+    }
+
+    /* ---- Part 3: FragPunk P1 NtSetInformationProcess(cls=40) & NtRaiseHardError ---- */
+    {
+        BYTE cb_buf[32];
+        memset(cb_buf, 0, sizeof cb_buf);
+        if (sizeof(void *) == 8) {
+            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 12) == 0);
+            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 32) == 0);
+            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 4) == ST_LEN);
+            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 0xFFFFFFFF) == ST_AV);
+        } else {
+            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 8) == ST_NOT_SUPP);
+            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 16) == ST_NOT_SUPP);
+            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 2) == ST_LEN);
+        }
+
+        ULONG resp = 0xDEADBEEFu;
+        CHECK(pNtRaiseHardError((NTSTATUS)0xC0000001, 0, 0, NULL, 0, NULL) == ST_AV);
+        CHECK(pNtRaiseHardError((NTSTATUS)0xC0000001, 0, 0, NULL, 0, (ULONG *)(INT_PTR)-10000) == ST_AV);
+        CHECK(pNtRaiseHardError((NTSTATUS)0xC0000001, 5, 0, NULL, 0, &resp) == ST_INVAL);
+        CHECK(pNtRaiseHardError((NTSTATUS)0xC0000001, 0, 0, NULL, 9, &resp) == ST_INVAL);
+        CHECK(pNtRaiseHardError((NTSTATUS)0xC0000001, 1, 0, NULL, 0, &resp) == ST_AV);
+        {
+            ULONG_PTR badp[1] = { (ULONG_PTR)0x100 };
+            CHECK(pNtRaiseHardError((NTSTATUS)0xC0000001, 1, 1, badp, 0, &resp) == ST_AV);
+        }
+        CHECK(pNtRaiseHardError((NTSTATUS)0xC0000001, 0, 0, NULL, 6 /* OptionShutdownSystem */, &resp) == ST_PRIV);
+        resp = 0xDEADBEEFu;
+        CHECK(pNtRaiseHardError((NTSTATUS)0xC0000001, 0, 0, NULL, 0 /* OptionAbortRetryIgnore */, &resp) == 0 && resp == 7 /* ResponseNotHandled */);
+        resp = 0xDEADBEEFu;
+        CHECK(pZwRaiseHardError((NTSTATUS)0xC0000001, 0, 0, NULL, 7 /* OptionOkNoWait */, &resp) == 0 && resp == 6 /* ResponseOk */);
+    }
+}
+
 int main(int argc, char **argv)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -5889,6 +6066,7 @@ int main(int argc, char **argv)
     test_object_types_info();
     test_topic340_parity();
     test_topic350_parity();
+    test_topic357_parity();
 
     if (!fails) printf("NTDLL OK\n");
     return fails;

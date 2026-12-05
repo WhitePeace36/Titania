@@ -718,12 +718,14 @@ static int process_info_tests(void)
 #else
     const LONG icb_set = (LONG)0xC00000BB;
 #endif
+    BYTE icb_big[32] = { 0 };
     PCHECK(sip(self, 40, &icb, sizeof icb) == icb_set);
     PCHECK(sip(self, 40, &icb.cb, sizeof icb.cb) == icb_set);
     PCHECK(sip(full, 40, &icb.cb, sizeof icb.cb) == icb_set);
     PCHECK(sip(self, 40, &icb, 2) == (LONG)0xC0000004);
-    PCHECK(sip(self, 40, &icb, sizeof icb + 1) == (LONG)0xC0000004);
-    PCHECK(sip(self, 40, &icb, sizeof icb - 1) == (LONG)0xC0000004);
+    PCHECK(sip(self, 40, &icb, sizeof(void *) - 1) == (LONG)0xC0000004);
+    PCHECK(sip(self, 40, icb_big, sizeof icb + 1) == icb_set);          /* Windows 10 / Wine accept any len >= sizeof(void *) */
+    PCHECK(sip(self, 40, &icb, sizeof icb - 1) == icb_set);
     PCHECK(sip(self, 40, NULL, sizeof icb) == (LONG)0xC0000004);
     PCHECK(sip(qonly, 40, &icb, sizeof icb) == (LONG)0xC0000022);
     /* another process (this test, started suspended and never run) */

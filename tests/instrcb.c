@@ -128,13 +128,14 @@ static char *stub_ret(void *stub) { return (char *)stub + 0x14; }   /* the stub'
 static void test_args(void)
 {
     ICB i = { 0, 0, NULL };
+    BYTE big[32]; memset(big, 0, sizeof big);
     void *p = NULL;
     CHECK(sip(GetCurrentProcess(), 40, &i, 0) == ST_INFO_LENGTH_MISMATCH);
     CHECK(sip(GetCurrentProcess(), 40, &i, 4) == ST_INFO_LENGTH_MISMATCH);
-    CHECK(sip(GetCurrentProcess(), 40, &i, 12) == ST_INFO_LENGTH_MISMATCH);
-    CHECK(sip(GetCurrentProcess(), 40, &i, sizeof i + 8) == ST_INFO_LENGTH_MISMATCH);
+    CHECK(sip(GetCurrentProcess(), 40, &i, 12) == 0);                 /* Windows 10 x64 / Wine accept any len >= sizeof(void*) */
+    CHECK(sip(GetCurrentProcess(), 40, big, sizeof i + 8) == 0);
     CHECK(sip(GetCurrentProcess(), 40, NULL, sizeof i) == ST_INFO_LENGTH_MISMATCH);
-    CHECK(sip(GetCurrentProcess(), 40, &i, 0xFFFFFFFF) == ST_INFO_LENGTH_MISMATCH);
+    CHECK(sip(GetCurrentProcess(), 40, &i, 0xFFFFFFFF) == (NTSTATUS)0xC0000005);
     CHECK(sip(GetCurrentProcess(), 40, &i, sizeof i) == 0);   /* none set: taking none away succeeds */
     CHECK(sip(GetCurrentProcess(), 40, &p, sizeof p) == 0);
     CHECK(sip((HANDLE)(ULONG_PTR)0x1234, 40, &i, sizeof i) == ST_INVALID_HANDLE);
@@ -1102,10 +1103,12 @@ int main(int argc, char **argv)
     /* WOW64 has no 32-bit instrumentation callback: an honest failure, not a success that never calls it */
     void *cb = (void *)main;
     ICB i = { 0, 0, cb };
+    BYTE big[32]; memset(big, 0, sizeof big);
     CHECK(sip(GetCurrentProcess(), 40, &cb, sizeof cb) == ST_NOT_SUPPORTED);
     CHECK(sip(GetCurrentProcess(), 40, &i, sizeof i) == ST_NOT_SUPPORTED);
-    CHECK(sip(GetCurrentProcess(), 40, &i, 8) == ST_INFO_LENGTH_MISMATCH);
-    CHECK(sip(GetCurrentProcess(), 40, &i, 16) == ST_INFO_LENGTH_MISMATCH);
+    CHECK(sip(GetCurrentProcess(), 40, big, 8) == ST_NOT_SUPPORTED);
+    CHECK(sip(GetCurrentProcess(), 40, big, 16) == ST_NOT_SUPPORTED);
+    CHECK(sip(GetCurrentProcess(), 40, &i, 2) == ST_INFO_LENGTH_MISMATCH);
     CHECK(sip(GetCurrentProcess(), 40, &i, 0) == ST_INFO_LENGTH_MISMATCH);
     CHECK(sip(GetCurrentProcess(), 40, NULL, 4) == ST_INFO_LENGTH_MISMATCH);
     CHECK(sip((HANDLE)(ULONG_PTR)0x1234, 40, &cb, sizeof cb) == ST_INVALID_HANDLE);

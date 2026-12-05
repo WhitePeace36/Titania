@@ -739,7 +739,30 @@ static void test_image(void)
     SIZE_T need = ret; UNICODE_STRING tiny; memset(&tiny, 0xCC, sizeof tiny); ret = 0;
     CHECK_EQ((DWORD)pNtQueryVirtualMemory(GetCurrentProcess(), (void *)test_image, 2, &tiny, sizeof tiny, &ret), 0x80000005);   /* STATUS_BUFFER_OVERFLOW */
     CHECK_EQ(ret, need);
+    ret = 0;
     CHECK_EQ((DWORD)pNtQueryVirtualMemory(GetCurrentProcess(), (void *)test_image, 2, &tiny, sizeof tiny - 1, &ret), 0xC0000004); /* STATUS_INFO_LENGTH_MISMATCH */
+    CHECK_EQ(ret, need);
+    ret = 0;
+    CHECK_EQ((DWORD)pNtQueryVirtualMemory(GetCurrentProcess(), (void *)test_image, 2, NULL, 0, &ret), 0xC0000004);                /* two-call size probe: writes *ret */
+    CHECK_EQ(ret, need);
+    /* Builtin DLLs (ntdll, kernel32, kernelbase, user32) must resolve via MemoryMappedFilenameInformation & GetMappedFileNameW */
+    {
+        const char *builtins[] = { "ntdll.dll", "kernel32.dll", "kernelbase.dll", "user32.dll" };
+        LoadLibraryA("user32.dll");
+        for (int bi = 0; bi < 4; bi++) {
+            HMODULE bm = GetModuleHandleA(builtins[bi]);
+            CHECK(bm != NULL);
+            if (!bm) continue;
+            memset(&name, 0xCC, sizeof name); ret = 0;
+            CHECK_EQ(pNtQueryVirtualMemory(GetCurrentProcess(), (void *)bm, 2, &name, sizeof name, &ret), 0);
+            CHECK(!memcmp(name.us.Buffer, L"\\Device\\", 16) && ends_with(name.us.Buffer, name.us.Length / 2, builtins[bi]));
+            WCHAR gm[1024]; DWORD gn = GetMappedFileNameW(GetCurrentProcess(), (void *)bm, gm, 1024);
+            CHECK(gn == name.us.Length / 2u && !memcmp(gm, name.us.Buffer, gn * 2));
+            SIZE_T bret = 0;
+            CHECK_EQ((DWORD)pNtQueryVirtualMemory(GetCurrentProcess(), (void *)bm, 2, NULL, 0, &bret), 0xC0000004);
+            CHECK_EQ(bret, ret);
+        }
+    }
     void *heap = HeapAlloc(GetProcessHeap(), 0, 64);
     CHECK_EQ((DWORD)pNtQueryVirtualMemory(GetCurrentProcess(), heap, 2, &name, sizeof name, &ret), 0xC0000141);                    /* private memory: STATUS_INVALID_ADDRESS */
     HeapFree(GetProcessHeap(), 0, heap);

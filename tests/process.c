@@ -2896,6 +2896,25 @@ static void test_ntqip_other(void)
     CHECK(buf.u.Buffer && buf.u.Length > 16 && !wcsncmp(buf.u.Buffer, L"\\Device\\", 8) &&
           !wcsncmp(buf.u.Buffer + buf.u.Length / 2 - (wcslen(other) - 2), other + 2, wcslen(other) - 2));
     CHECK(q(cp.hProcess, 43, &buf, sizeof(US_), &ret) == (LONG)0xC0000004 && ret == sizeof(US_) + wcslen(other) * 2 + 2);   /* too small: the size */
+    /* Self and parent ProcessImageFileNameWin32 (43) / ProcessImageFileName (27), including non-Titania Linux parent */
+    {
+        struct { LONG Exit; void *Peb; ULONG_PTR Affinity; LONG Prio; ULONG_PTR Pid, Parent; } spbi;
+        memset(&spbi, 0, sizeof spbi);
+        CHECK(q(GetCurrentProcess(), 0, &spbi, sizeof spbi, NULL) == 0 && spbi.Pid == GetCurrentProcessId());
+        CHECK(q(GetCurrentProcess(), 43, &buf, sizeof buf, &ret) == 0 && buf.u.Buffer && buf.u.Length > 4 && buf.u.Buffer[1] == L':');
+        if (spbi.Parent) {
+            HANDLE ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)spbi.Parent);
+            if (ph) {
+                LONG st43 = q(ph, 43, &buf, sizeof buf, &ret);
+                /* Parent /proc/<pid>/exe is readable whenever same-user; returns Z:\... or C:\... instead of ACCESS_DENIED */
+                if (st43 == 0) {
+                    CHECK(buf.u.Buffer && buf.u.Length > 4 && buf.u.Buffer[1] == L':');
+                    CHECK(q(ph, 27, &buf, sizeof buf, &ret) == 0 && buf.u.Buffer && !wcsncmp(buf.u.Buffer, L"\\Device\\", 8));
+                }
+                CloseHandle(ph);
+            }
+        }
+    }
     struct { LONG Exit; void *Peb; ULONG_PTR Affinity; LONG Prio; ULONG_PTR Pid, Parent; } pbi;
     memset(&pbi, 0xCC, sizeof pbi);
     CHECK(q(cp.hProcess, 0, &pbi, sizeof pbi, NULL) == 0 && pbi.Pid == cp.dwProcessId && pbi.Parent == GetCurrentProcessId());
