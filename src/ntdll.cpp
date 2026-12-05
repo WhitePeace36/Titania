@@ -2575,3 +2575,4 @@ TT_EXPORTS("ntdll", ntdll_nt,
     { "ZwFreeVirtualMemory", (void *)tt_NtFreeVirtualMemory }, { "ZwProtectVirtualMemory", (void *)tt_NtProtectVirtualMemory },
     { "ZwQueryVirtualMemory", (void *)tt_NtQueryVirtualMemory })
 TT_EXPORTS("kernel32", ntdll_k32, TT_X(FlsGetValue2), TT_X(FlsSetValue2))
+TT_EXPORTS("netapi32", netapi32_ntstr, { "NetpInitOemString", (void *)tt_RtlInitAnsiString })

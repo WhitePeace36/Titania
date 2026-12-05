@@ -634,6 +634,7 @@ TT_EXPORTS("advapi32", capi,
     TT_X(CryptGetHashParam), TT_X(CryptDestroyHash), TT_X(CryptDuplicateHash), TT_X(CryptImportKey), TT_X(CryptDestroyKey),
     TT_X(CryptGenKey), TT_X(CryptDeriveKey), TT_X(CryptEncrypt), TT_X(CryptDecrypt), TT_X(CryptExportKey), TT_X(CryptGetKeyParam), TT_X(CryptSetKeyParam), TT_X(CryptGetUserKey),
     TT_X(CryptSignHashW), TT_X(CryptVerifySignatureW), TT_X(CryptSignHashA), TT_X(CryptVerifySignatureA), TT_X(CryptSetProvParam), TT_X(CryptDuplicateKey))
+TT_EXPORTS("crypt32", crypt32_capi, { "CryptAcquireContextU", (void *)tt_CryptAcquireContextW })
 
 /* SHA-256 for other subsystems (AppContainer SIDs) */
 bool tt_sha256(const void *data, size_t n, uint8_t out[32])

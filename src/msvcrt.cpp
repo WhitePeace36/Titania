@@ -728,6 +728,9 @@ static CDECL ULONG tt__byteswap_ulong(ULONG v) { return __builtin_bswap32(v); }
 static CDECL uint64_t tt__byteswap_uint64(uint64_t v) { return __builtin_bswap64(v); }
 static CDECL int tt__getpid(void) { return getpid(); }
 CDECL unsigned tt_crt::tt__getdrive(void) { return 3; }
+static CDECL uintptr_t tt___threadhandle(void) { return (uintptr_t)k32f<HANDLE (WINAPI *)(void)>("GetCurrentThread")(); }
+static CDECL ULONG tt___threadid(void) { return k32f<DWORD (WINAPI *)(void)>("GetCurrentThreadId")(); }
+static CDECL ULONG tt__getdrives(void) { return k32f<DWORD (WINAPI *)(void)>("GetLogicalDrives")(); }
 static CDECL void tt__sleep(ULONG ms) { usleep(ms * 1000); }
 static CDECL WCHAR *tt__wfullpath(WCHAR *buf, const WCHAR *path, size_t n);
 /* bug: a buffer too small for the full path was filled anyway and returned (GetFullPathNameA's
@@ -822,6 +825,7 @@ TT_EXPORTS("msvcrt", crt, TT_X(_set_new_handler), TT_X(_query_new_handler),
     TT_X(__toascii), TT_X(_memicmp_l), TT_X(_wcsicmp_l), TT_X(_wcsnicmp_l), TT_X(_memccpy), TT_X(_strset), TT_X(_strnset), TT_X(_wcsset),
     TT_X(_wcsnset), TT_X(_strnset_s), TT_X(_wcsnset_s), TT_X(_wcsset_s), TT_X(_cabs), TT_X(_j0), TT_X(_j1), TT_X(_jn), TT_X(_y0), TT_X(_y1),
     TT_X(_yn), TT_X(bsearch_s), TT_X(_lfind_s), TT_X(_byteswap_ushort), TT_X(_byteswap_ulong), TT_X(_byteswap_uint64), TT_X(_getpid), TT_X(_getdrive),
+    TT_X(_getdrives), TT_X(__threadhandle), TT_X(__threadid),
     TT_X(_sleep), TT_X(_fullpath), TT_X(_splitpath), TT_X(_splitpath_s), TT_X(_Znwm), TT_X(_ZdlPv), { "__initenv", (void *)&crt_initenv },
     { "__winitenv", (void *)&crt_winitenv }, { "_environ", (void *)&crt_environ }, { "_wenviron", (void *)&crt_wenviron },
     { "__argc", (void *)&crt_argc }, { "__argv", (void *)&crt_argv }, { "__wargv", (void *)&crt_wargv }, { "_acmdln", (void *)&crt_acmdln },

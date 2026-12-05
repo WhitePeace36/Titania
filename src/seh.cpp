@@ -1690,7 +1690,9 @@ TT_EXPORTS("kernel32", seh,
     { "__chkstk", (void *)tt___chkstk })
 TT_EXPORTS("ntdll", seh_nt, TT_X(NtContinue), { "ZwContinue", (void *)tt_NtContinue },
            { "KiUserExceptionDispatcher", (void *)tt_KiUserExceptionDispatcher },
-           { "__chkstk", (void *)tt___chkstk })
+           { "__chkstk", (void *)tt___chkstk },
+           { "RtlAddVectoredContinueHandler", (void *)tt_AddVectoredContinueHandler },
+           { "RtlRemoveVectoredContinueHandler", (void *)tt_RemoveVectoredContinueHandler })
 TT_EXPORTS("kernel32", seh_test, TT_X(TitaniaSehGuardTest))
 
 TT_EXPORTS("msvcrt", seh_crt,

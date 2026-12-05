@@ -1049,3 +1049,8 @@ TT_EXPORTS("kernel32", file_path, TT_X(DeleteFileA), TT_X(DeleteFileW), TT_X(Rem
     TT_X(FindNextStreamW), TT_X(GetDriveTypeW), TT_X(GetDriveTypeA), TT_X(GetLogicalDrives), TT_X(GetDiskFreeSpaceExW), TT_X(GetDiskFreeSpaceExA),
     TT_X(GetVolumeInformationW), TT_X(FindFirstFileA), TT_X(FindFirstFileW), TT_X(FindFirstFileExA), TT_X(FindFirstFileExW), TT_X(FindNextFileA),
     TT_X(FindNextFileW), TT_X(FindClose), TT_X(CreateFileMappingA), TT_X(OpenFileMappingA))
+/* shell32 forwards disk free space queries to kernel32!GetDiskFreeSpaceEx on Windows */
+TT_EXPORTS("shell32", shell32_diskfree,
+    { "SHGetDiskFreeSpaceA", (void *)tt_GetDiskFreeSpaceExA },
+    { "SHGetDiskFreeSpaceExA", (void *)tt_GetDiskFreeSpaceExA },
+    { "SHGetDiskFreeSpaceExW", (void *)tt_GetDiskFreeSpaceExW })

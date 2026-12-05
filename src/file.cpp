@@ -1107,3 +1107,4 @@ TT_EXPORTS("kernel32", file, TT_X(GetCompressedFileSizeW), TT_X(GetCompressedFil
     TT_X(SetFilePointer), TT_X(SetFilePointerEx), TT_X(GetFileSize), TT_X(GetFileSizeEx), TT_X(GetFileType), TT_X(FlushFileBuffers),
     TT_X(SetEndOfFile), TT_X(GetFileInformationByHandle), TT_X(GetFileTime), TT_X(SetFileTime), TT_X(GetFileInformationByHandleEx),
     TT_X(SetFileInformationByHandle), TT_X(CreatePipe), TT_X(ReadConsoleA))
+TT_EXPORTS("crypt32", crypt32_file, { "CreateFileU", (void *)tt_CreateFileW })

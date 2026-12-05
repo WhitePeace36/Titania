@@ -844,7 +844,9 @@ TT_EXPORTS("kernel32", seh,
     { "RtlRemoveVectoredExceptionHandler", (void *)tt_RemoveVectoredExceptionHandler },
     TT_X(RtlExitUserThread), TT_X(RaiseFailFastException))
 TT_EXPORTS("ntdll", seh_nt32,
-    { "_chkstk", (void *)tt__chkstk }, { "_alloca_probe", (void *)tt__alloca_probe })
+    { "_chkstk", (void *)tt__chkstk }, { "_alloca_probe", (void *)tt__alloca_probe },
+    { "RtlAddVectoredContinueHandler", (void *)tt_AddVectoredContinueHandler },
+    { "RtlRemoveVectoredContinueHandler", (void *)tt_RemoveVectoredContinueHandler })
 TT_EXPORTS("kernel32", seh_test, TT_X(TitaniaSehGuardTest))
 
 TT_EXPORTS("msvcrt", seh_crt,

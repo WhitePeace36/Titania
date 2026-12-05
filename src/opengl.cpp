@@ -916,4 +916,5 @@ TT_EXPORTS("opengl32", opengl32, GL11_EXPORTS,
     TT_X(wglSwapLayerBuffers), TT_X(wglSwapMultipleBuffers), TT_X(wglUseFontBitmapsA), TT_X(wglUseFontBitmapsW),
     TT_X(wglUseFontOutlinesA), TT_X(wglUseFontOutlinesW), TT_X(wglDescribeLayerPlane), TT_X(wglGetLayerPaletteEntries),
     TT_X(wglSetLayerPaletteEntries), TT_X(wglRealizeLayerPalette))
-TT_EXPORTS("gdi32", gdi32_gl, TT_X(ChoosePixelFormat), TT_X(DescribePixelFormat), TT_X(GetPixelFormat), TT_X(SetPixelFormat), TT_X(SwapBuffers))
+TT_EXPORTS("gdi32", gdi32_gl, TT_X(ChoosePixelFormat), TT_X(DescribePixelFormat), { "GdiDescribePixelFormat", (void *)tt_DescribePixelFormat },
+    TT_X(GetPixelFormat), TT_X(SetPixelFormat), TT_X(SwapBuffers))

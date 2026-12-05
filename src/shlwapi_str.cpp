@@ -599,5 +599,7 @@ TT_EXPORTS("shlwapi", shlwapi_str,
     TT_X(SHUnicodeToAnsiCP), AW(DoesStringRoundTrip), AW(SHStripMneumonic), AW(GUIDFromString), AW(SHStringFromGUID),
     TT_X(IsCharBlankW), TT_X(IsCharCntrlW), TT_X(IsCharDigitW), TT_X(IsCharPunctW), AW(IsCharSpace), TT_X(IsCharXDigitW),
     AW(SHFormatDateTime))
-/* shell32 also exports a few of them */
-TT_EXPORTS("shell32", shell32_str, TT_X(StrRStrIW), TT_X(StrStrIW), TT_X(StrChrW))
+/* shell32 also exports a few of them (forwarding to shlwapi / kernel32 on Windows) */
+TT_EXPORTS("shell32", shell32_str, TT_X(StrRStrIW), TT_X(StrStrIW), TT_X(StrChrW),
+    { "StrNCpyA", (void *)tt_StrCpyNA }, { "StrNCmpA", (void *)tt_StrCmpNA }, { "StrNCmpW", (void *)tt_StrCmpNW },
+    { "StrNCmpIA", (void *)tt_StrCmpNIA }, { "StrNCmpIW", (void *)tt_StrCmpNIW })

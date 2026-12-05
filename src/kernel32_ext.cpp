@@ -1746,6 +1746,7 @@ static WINAPI LONG tt_InterlockedCompareExchange(volatile LONG *p, LONG xchg, LO
 static WINAPI LONGLONG tt_InterlockedCompareExchange64(volatile LONGLONG *p, LONGLONG xchg, LONGLONG cmp) { __atomic_compare_exchange_n(p, &cmp, xchg, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); return cmp; }
 TT_EXPORTS("kernel32", interlocked32, TT_X(InterlockedIncrement), TT_X(InterlockedDecrement), TT_X(InterlockedExchange),
     TT_X(InterlockedExchangeAdd), TT_X(InterlockedCompareExchange), TT_X(InterlockedCompareExchange64))
+TT_EXPORTS("ntdll", interlocked32_nt, { "RtlInterlockedCompareExchange64", (void *)tt_InterlockedCompareExchange64 })
 #endif
 TT_EXPORTS("kernel32", isbad, TT_X(IsBadReadPtr), TT_X(IsBadWritePtr), TT_X(IsBadCodePtr), TT_X(IsBadStringPtrA), TT_X(IsBadStringPtrW))
 
@@ -2516,4 +2517,5 @@ static WINAPI BOOL tt_Beep(DWORD freq, DWORD duration)
     }
     return TRUE;
 }
+TT_EXPORTS("ntdll", kernel32_ext_nt, { "RtlGetCurrentProcessorNumberEx", (void *)tt_GetCurrentProcessorNumberEx })
 TT_EXPORTS("kernel32", kernel32_beep, TT_X(Beep))

@@ -668,6 +668,7 @@ TT_EXPORTS("ntdll", security_nt, TT_X(NtDuplicateToken), TT_X(NtAdjustPrivileges
     { "ZwSetSecurityObject", (void *)tt_NtSetSecurityObject }, { "ZwQuerySecurityObject", (void *)tt_NtQuerySecurityObject }, { "ZwAccessCheck", (void *)tt_NtAccessCheck },
     { "ZwAccessCheckByType", (void *)tt_NtAccessCheckByType }, { "ZwPrivilegeCheck", (void *)tt_NtPrivilegeCheck },
     { "ZwDuplicateToken", (void *)tt_NtDuplicateToken }, { "ZwAdjustPrivilegesToken", (void *)tt_NtAdjustPrivilegesToken })
+TT_EXPORTS("netapi32", netapi32_sec, { "NetpDeleteSecurityObject", (void *)tt_RtlDeleteSecurityObject })
 
 /* ------------------------------------------------------------------ hardware profile, shutdown */
 

@@ -1111,3 +1111,6 @@ TT_EXPORTS("kernel32", rtl_k32,
     TT_X(GetProcessWorkingSetSize), TT_X(GetProcessWorkingSetSizeEx), TT_X(SetProcessWorkingSetSize), TT_X(SetProcessWorkingSetSizeEx),
     TT_X(GetNumberFormatW), TT_X(GetNumberFormatEx), TT_X(GetCurrencyFormatW), TT_X(GetCurrencyFormatEx), TT_X(GetNumberFormatA),
     TT_X(GetCurrencyFormatA))
+TT_EXPORTS("ole32", ole32_time,
+    { "CoDosDateTimeToFileTime", (void *)tt_DosDateTimeToFileTime },
+    { "CoFileTimeToDosDateTime", (void *)tt_FileTimeToDosDateTime })

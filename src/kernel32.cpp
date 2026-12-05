@@ -963,3 +963,8 @@ __attribute__((weak)) void tt_wl_idle_inhibit(bool on) { (void)on; }
 
 /* user32 exports these on Windows (they live here with the other NLS code) */
 TT_EXPORTS("user32", k32_char_user32, TT_X(CharUpperW), TT_X(CharLowerW), TT_X(CharUpperA), TT_X(CharLowerA))
+/* ntdll exports forwarded by kernel32/kernelbase on Windows */
+TT_EXPORTS("ntdll", k32misc_nt,
+    { "RtlRestoreLastWin32Error", (void *)tt_RestoreLastError },
+    { "RtlEncodeSystemPointer", (void *)tt_EncodeSystemPointer },
+    { "RtlDecodeSystemPointer", (void *)tt_DecodeSystemPointer })

@@ -797,4 +797,5 @@ TT_EXPORTS("msvcrt", cxx_eh64,
     TT_X(__CxxRegisterExceptionObject), TT_X(__CxxUnregisterExceptionObject), TT_X(_set_se_translator), { "?_set_se_translator@@YAP6AXIPEAU_EXCEPTION_POINTERS@@@ZP6AXI0@Z@Z", (void *)tt__set_se_translator }, TT_X(_is_exception_typeof),
     TT_X(__C_specific_handler_noexcept), TT_X(__FrameUnwindFilter), TT_X(__GetPlatformExceptionInfo), TT_X(__NLG_Dispatch2), TT_X(__NLG_Return2), { "_NLG_Dispatch2", (void *)tt___NLG_Dispatch2 },
     { "_NLG_Return2", (void *)tt___NLG_Return2 }, TT_X(_local_unwind))
+TT_EXPORTS("kernel32", cxx_eh64_k32, TT_X(_local_unwind))
 #endif

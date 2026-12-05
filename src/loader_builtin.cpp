@@ -29,9 +29,10 @@ const char *tt_builtin_symbol(const void *addr, const char **dll)
  * psapi!GetModuleBaseNameA finds kernel32's implementation). API sets resolve to their host. */
 static const struct { const char *name; const char *group; } builtins[] = {
     /* core */
-    { "kernel32", "kernel32" }, { "kernelbase", "kernel32" }, { "ntdll", "kernel32" }, { "advapi32", "kernel32" },
+    { "kernel32", "kernel32" }, { "kernelbase", "kernel32" }, { "ntdll", "kernel32" }, { "advapi32", "kernel32" }, { "sechost", "kernel32" },
     { "synchronization", "kernel32" }, { "powrprof", "kernel32" }, { "version", "kernel32" }, { "psapi", "kernel32" },
     { "userenv", "kernel32" }, { "pdh", "kernel32" }, { "cfgmgr32", "kernel32" }, { "netapi32", "kernel32" },
+    { "dsrole", "kernel32" }, { "netutils", "kernel32" }, { "wkscli", "kernel32" },
     { "mpr", "kernel32" }, { "dnsapi", "kernel32" }, { "wldap32", "kernel32" }, { "wtsapi32", "kernel32" },
     /* security and crypto */
     { "bcrypt", "kernel32" }, { "bcryptprimitives", "kernel32" }, { "ncrypt", "kernel32" }, { "crypt32", "kernel32" },
@@ -44,7 +45,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "shcore", "user32" }, { "shell32", "user32" }, { "shfolder", "user32" }, { "combase", "user32" }, { "shlwapi", "user32" }, { "ole32", "user32" }, { "oleaut32", "user32" },
     { "comctl32", "user32" }, { "comdlg32", "user32" }, { "oledlg", "user32" }, { "msimg32", "user32" }, { "usp10", "user32" }, { "propsys", "user32" }, { "mfplat", "user32" }, { "mfreadwrite", "user32" }, { "wmvcore", "user32" }, { "mf", "user32" }, { "evr", "user32" }, { "mfmediaengine", "user32" },
     { "winspool.drv", "user32" }, { "winspool", "user32" }, { "dwrite", "user32" }, { "d2d1", "user32" }, { "dcomp", "user32" }, { "windowscodecs", "user32" },
-    { "uiautomationcore", "user32" }, { "oleacc", "user32" }, { "setupapi", "user32" }, { "advpack", "user32" }, { "sfc", "user32" }, { "newdev", "user32" }, { "dbghelp", "user32" }, { "imagehlp", "user32" }, { "msi", "user32" }, { "cabinet", "kernel32" },
+    { "uiautomationcore", "user32" }, { "oleacc", "user32" }, { "setupapi", "user32" }, { "advpack", "user32" }, { "sfc", "user32" }, { "sfc_os", "user32" }, { "newdev", "user32" }, { "dbghelp", "user32" }, { "imagehlp", "user32" }, { "msi", "user32" }, { "cabinet", "kernel32" },
     /* RichEdit (src/richedit.cpp): loading one registers its window classes */
     { "riched20", "user32" }, { "riched32", "user32" }, { "msftedit", "user32" },
     { "opengl32", "user32" }, { "glu32", "user32" }, { "d3d10", "user32" }, { "d3d10_1", "user32" },

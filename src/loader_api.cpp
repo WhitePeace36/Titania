@@ -1108,3 +1108,4 @@ TT_EXPORTS("kernel32", loader, TT_X(LoadLibraryA), TT_X(LoadLibraryW), TT_X(Load
 TT_EXPORTS("ntdll", loader_ntdll, TT_X(LdrUnloadDll), TT_X(LdrFindResource_U), TT_X(LdrFindResourceDirectory_U), TT_X(LdrAccessResource),
     TT_X(LdrRegisterDllNotification), TT_X(LdrUnregisterDllNotification), { "LdrResolveDelayLoadedAPI", (void *)tt_ResolveDelayLoadedAPI },
     TT_X(RtlGetUnloadEventTrace), TT_X(RtlGetUnloadEventTraceEx))
+TT_EXPORTS("shlwapi", shlwapi_delayload, TT_X(DelayLoadFailureHook))
