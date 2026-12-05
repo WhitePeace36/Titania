@@ -1655,6 +1655,78 @@ static void test_byte_streams(void)
     CloseHandle(created);
 }
 
+/* Rogue IStream returning rd > cb / wr > cb (M2 regression) */
+typedef struct {
+    const IStreamVtbl *lpVtbl;
+    LONG refs;
+    int rogue_read;
+    int rogue_write;
+} RogueStream;
+static HRESULT WINAPI rs_qi(IStream *s, REFIID riid, void **out) { *out = s; s->lpVtbl->AddRef(s); return S_OK; }
+static ULONG WINAPI rs_addref(IStream *s) { return ++((RogueStream *)s)->refs; }
+static ULONG WINAPI rs_release(IStream *s) { return --((RogueStream *)s)->refs; }
+static HRESULT WINAPI rs_read(IStream *s, void *pv, ULONG cb, ULONG *pcbRead)
+{
+    RogueStream *r = (RogueStream *)s;
+    (void)pv;
+    if (pcbRead) *pcbRead = r->rogue_read ? cb + 100 : 0;
+    return S_OK;
+}
+static HRESULT WINAPI rs_write(IStream *s, const void *pv, ULONG cb, ULONG *pcbWritten)
+{
+    RogueStream *r = (RogueStream *)s;
+    (void)pv;
+    if (pcbWritten) *pcbWritten = r->rogue_write ? cb + 100 : 0;
+    return S_OK;
+}
+static HRESULT WINAPI rs_seek(IStream *s, LARGE_INTEGER d, DWORD o, ULARGE_INTEGER *n) { (void)s; (void)d; (void)o; (void)n; return E_NOTIMPL; }
+static HRESULT WINAPI rs_setsize(IStream *s, ULARGE_INTEGER n) { (void)s; (void)n; return E_NOTIMPL; }
+static HRESULT WINAPI rs_copyto(IStream *s, IStream *p, ULARGE_INTEGER cb, ULARGE_INTEGER *r, ULARGE_INTEGER *w) { (void)s; (void)p; (void)cb; (void)r; (void)w; return E_NOTIMPL; }
+static HRESULT WINAPI rs_commit(IStream *s, DWORD f) { (void)s; (void)f; return E_NOTIMPL; }
+static HRESULT WINAPI rs_revert(IStream *s) { (void)s; return E_NOTIMPL; }
+static HRESULT WINAPI rs_lock(IStream *s, ULARGE_INTEGER o, ULARGE_INTEGER cb, DWORD t) { (void)s; (void)o; (void)cb; (void)t; return E_NOTIMPL; }
+static HRESULT WINAPI rs_unlock(IStream *s, ULARGE_INTEGER o, ULARGE_INTEGER cb, DWORD t) { (void)s; (void)o; (void)cb; (void)t; return E_NOTIMPL; }
+static HRESULT WINAPI rs_stat(IStream *s, STATSTG *st, DWORD f) { (void)s; (void)st; (void)f; return E_NOTIMPL; }
+static HRESULT WINAPI rs_clone(IStream *s, IStream **pp) { (void)s; (void)pp; return E_NOTIMPL; }
+static const IStreamVtbl rogue_stm_vtbl = {
+    rs_qi, rs_addref, rs_release, rs_read, rs_write, rs_seek, rs_setsize, rs_copyto, rs_commit, rs_revert, rs_lock, rs_unlock, rs_stat, rs_clone
+};
+
+/* Custom IMFAttributes returning an overflowing blob cbSize >= 0xFFFFFFFC (H2 regression) */
+typedef struct {
+    const IMFAttributesVtbl *lpVtbl;
+    LONG refs;
+    ULONG bad_cb;
+    BYTE *bad_ptr;
+} BadAttr;
+static HRESULT WINAPI ba_qi(IMFAttributes *a, REFIID r, void **o) { (void)r; *o = a; return S_OK; }
+static ULONG WINAPI ba_addref(IMFAttributes *a) { return ++((BadAttr *)a)->refs; }
+static ULONG WINAPI ba_release(IMFAttributes *a) { return --((BadAttr *)a)->refs; }
+static HRESULT WINAPI ba_unimpl(void) { return E_NOTIMPL; }
+static HRESULT WINAPI ba_lock(IMFAttributes *a) { (void)a; return S_OK; }
+static HRESULT WINAPI ba_unlock(IMFAttributes *a) { (void)a; return S_OK; }
+static HRESULT WINAPI ba_count(IMFAttributes *a, UINT32 *c) { (void)a; *c = 1; return S_OK; }
+static HRESULT WINAPI ba_byidx(IMFAttributes *a, UINT32 idx, GUID *key, PROPVARIANT *pv)
+{
+    BadAttr *b = (BadAttr *)a;
+    if (idx != 0) return E_INVALIDARG;
+    memset(key, 0x33, sizeof *key);
+    memset(pv, 0, sizeof *pv);
+    pv->vt = VT_VECTOR | VT_UI1;
+    pv->caub.cElems = b->bad_cb;
+    pv->caub.pElems = b->bad_ptr;
+    return S_OK;
+}
+static const IMFAttributesVtbl bad_attr_vtbl = {
+    ba_qi, ba_addref, ba_release,
+    (void *)ba_unimpl, (void *)ba_unimpl, (void *)ba_unimpl, (void *)ba_unimpl, (void *)ba_unimpl,
+    (void *)ba_unimpl, (void *)ba_unimpl, (void *)ba_unimpl, (void *)ba_unimpl, (void *)ba_unimpl,
+    (void *)ba_unimpl, (void *)ba_unimpl, (void *)ba_unimpl, (void *)ba_unimpl, (void *)ba_unimpl,
+    (void *)ba_unimpl, (void *)ba_unimpl, (void *)ba_unimpl, (void *)ba_unimpl, (void *)ba_unimpl,
+    (void *)ba_unimpl, (void *)ba_unimpl, (void *)ba_unimpl, (void *)ba_unimpl, (void *)ba_unimpl,
+    ba_lock, ba_unlock, ba_count, ba_byidx, (void *)ba_unimpl
+};
+
 static void test_attr_serialize_and_wrapper(void)
 {
     /* MFSerializeAttributesToStream + MFDeserializeAttributesFromStream */
@@ -1706,7 +1778,7 @@ static void test_attr_serialize_and_wrapper(void)
     IUnknown *unk = NULL;
     CHECK(IMFAttributes_GetUnknown(dst, &k7, &IID_IUnknown, (void **)&unk) == MF_E_ATTRIBUTENOTFOUND);
 
-    /* With MF_ATTRIBUTE_SERIALIZE_UNKNOWN_BYREF: round-trips IUnknown */
+    /* With MF_ATTRIBUTE_SERIALIZE_UNKNOWN_BYREF: round-trips IUnknown via COM marshaling */
     CHECK(IStream_Seek(stm, zero, STREAM_SEEK_SET, NULL) == S_OK);
     CHECK(MFSerializeAttributesToStream(src, MF_ATTRIBUTE_SERIALIZE_UNKNOWN_BYREF, stm) == S_OK);
     CHECK(IStream_Seek(stm, zero, STREAM_SEEK_SET, NULL) == S_OK);
@@ -1714,6 +1786,82 @@ static void test_attr_serialize_and_wrapper(void)
     CHECK(IMFAttributes_GetCount(dst, &cnt) == S_OK && cnt == 7);
     CHECK(IMFAttributes_GetUnknown(dst, &k7, &IID_IMFAttributes, (void **)&unk) == S_OK && unk == (IUnknown *)sub);
     if (unk) IUnknown_Release(unk);
+
+    /* H1 regression: double-deserializing a normal-marshaled stream fails cleanly (no UAF/double-release) */
+    CHECK(IStream_Seek(stm, zero, STREAM_SEEK_SET, NULL) == S_OK);
+    CHECK(FAILED(MFDeserializeAttributesFromStream(dst, MF_ATTRIBUTE_SERIALIZE_UNKNOWN_BYREF, stm)));
+    /* dst must still hold the valid attributes from the first deserialize, and sub must still be alive */
+    CHECK(IMFAttributes_GetCount(dst, &cnt) == S_OK && cnt == 7);
+    IMFAttributes_AddRef(sub);
+    CHECK(IMFAttributes_Release(sub) >= 2);   /* local sub + src + dst */
+
+    /* H1 regression: crafted stream with rogue VT_UNKNOWN bytes rejected for options == 0 and UNKNOWN_BYREF */
+    {
+        IStream *rogue = NULL;
+        CHECK(CreateStreamOnHGlobal(NULL, TRUE, &rogue) == S_OK && rogue);
+        DWORD hdr[2] = { 0x41464D54u /* "TMFA" */, 1 };
+        DWORD vt = VT_UNKNOWN;
+        DWORD cb = 8;
+        UINT64 bogus_ptr = 0xDEADBEEF12345678ULL;
+        ULONG wr = 0;
+        CHECK(IStream_Write(rogue, hdr, sizeof hdr, &wr) == S_OK);
+        CHECK(IStream_Write(rogue, &k1, sizeof k1, &wr) == S_OK);
+        CHECK(IStream_Write(rogue, &vt, sizeof vt, &wr) == S_OK);
+        CHECK(IStream_Write(rogue, &cb, sizeof cb, &wr) == S_OK);
+        CHECK(IStream_Write(rogue, &bogus_ptr, sizeof bogus_ptr, &wr) == S_OK);
+        CHECK(IStream_Seek(rogue, zero, STREAM_SEEK_SET, NULL) == S_OK);
+        CHECK(FAILED(MFDeserializeAttributesFromStream(dst, 0, rogue)));
+        CHECK(IStream_Seek(rogue, zero, STREAM_SEEK_SET, NULL) == S_OK);
+        CHECK(FAILED(MFDeserializeAttributesFromStream(dst, MF_ATTRIBUTE_SERIALIZE_UNKNOWN_BYREF, rogue)));
+        /* dst untouched after both rejected streams */
+        CHECK(IMFAttributes_GetCount(dst, &cnt) == S_OK && cnt == 7);
+        IStream_Release(rogue);
+    }
+
+    /* H2 regression: blob cb >= 0xFFFFFFFC or cb > 0 with NULL pointer rejected without overflow */
+    {
+        BadAttr ba = { &bad_attr_vtbl, 1, 0xFFFFFFFDu, (BYTE *)1 };
+        IStream *tmp = NULL;
+        CHECK(CreateStreamOnHGlobal(NULL, TRUE, &tmp) == S_OK && tmp);
+        CHECK(MFSerializeAttributesToStream((IMFAttributes *)&ba, 0, tmp) == E_INVALIDARG);
+        ba.bad_cb = 16; ba.bad_ptr = NULL;
+        CHECK(MFSerializeAttributesToStream((IMFAttributes *)&ba, 0, tmp) == E_INVALIDARG);
+        IStream_Release(tmp);
+    }
+
+    /* M2 regression: rogue IStream returning rd > cb / wr > cb rejected cleanly */
+    {
+        RogueStream rs_r = { &rogue_stm_vtbl, 1, 1, 0 };
+        RogueStream rs_w = { &rogue_stm_vtbl, 1, 0, 1 };
+        CHECK(MFDeserializeAttributesFromStream(dst, 0, (IStream *)&rs_r) == E_FAIL);
+        CHECK(MFSerializeAttributesToStream(src, 0, (IStream *)&rs_w) == E_FAIL);
+    }
+
+    /* M3 regression: truncated stream mid-way preserves existing attributes in dst */
+    {
+        IMFAttributes *keep = NULL;
+        CHECK(MFCreateAttributes(&keep, 1) == S_OK && keep);
+        CHECK(IMFAttributes_SetUINT32(keep, &k1, 0xCAFEBABEu) == S_OK);
+        IStream *trunc = NULL;
+        CHECK(CreateStreamOnHGlobal(NULL, TRUE, &trunc) == S_OK && trunc);
+        DWORD hdr[2] = { 0x41464D54u /* "TMFA" */, 2 };
+        DWORD vt = VT_UI4, v1 = 42;
+        ULONG wr = 0;
+        CHECK(IStream_Write(trunc, hdr, sizeof hdr, &wr) == S_OK);
+        CHECK(IStream_Write(trunc, &k2, sizeof k2, &wr) == S_OK);
+        CHECK(IStream_Write(trunc, &vt, sizeof vt, &wr) == S_OK);
+        CHECK(IStream_Write(trunc, &v1, sizeof v1, &wr) == S_OK);
+        /* item 2 truncated after key */
+        CHECK(IStream_Write(trunc, &k3, sizeof k3, &wr) == S_OK);
+        CHECK(IStream_Seek(trunc, zero, STREAM_SEEK_SET, NULL) == S_OK);
+        CHECK(FAILED(MFDeserializeAttributesFromStream(keep, 0, trunc)));
+        u32 = 0; cnt = 0;
+        CHECK(IMFAttributes_GetCount(keep, &cnt) == S_OK && cnt == 1);
+        CHECK(IMFAttributes_GetUINT32(keep, &k1, &u32) == S_OK && u32 == 0xCAFEBABEu);
+        CHECK(IMFAttributes_GetUINT32(keep, &k2, &u32) == MF_E_ATTRIBUTENOTFOUND);
+        IStream_Release(trunc);
+        IMFAttributes_Release(keep);
+    }
 
     /* Corrupt stream fails */
     IStream *bad = NULL;
@@ -1729,15 +1877,22 @@ static void test_attr_serialize_and_wrapper(void)
     IMFAttributes_Release(dst);
     IMFAttributes_Release(src);
 
-    /* MFCreateMediaBufferWrapper */
+    /* MFCreateMediaBufferWrapper (including M1: checks GetCurrentLength, not GetMaxLength) */
     IMFMediaBuffer *base = NULL, *wrap = NULL;
     CHECK(MFCreateMemoryBuffer(64, &base) == S_OK && base);
+    /* Fresh buffer has cbCurrentLength == 0 < cbMaxLength == 64: nonzero wrapper must fail */
+    CHECK(MFCreateMediaBufferWrapper(base, 0, 10, &wrap) == E_INVALIDARG && !wrap);
     BYTE *p = NULL; DWORD mx = 0, cur = 0;
     CHECK(IMFMediaBuffer_Lock(base, &p, &mx, &cur) == S_OK && mx == 64);
     for (int i = 0; i < 64; i++) p[i] = (BYTE)(i + 1);
     CHECK(IMFMediaBuffer_Unlock(base) == S_OK);
-    CHECK(IMFMediaBuffer_SetCurrentLength(base, 64) == S_OK);
+    CHECK(IMFMediaBuffer_SetCurrentLength(base, 16) == S_OK);
+    CHECK(MFCreateMediaBufferWrapper(base, 0, 20, &wrap) == E_INVALIDARG && !wrap);
+    CHECK(MFCreateMediaBufferWrapper(base, 12, 8, &wrap) == E_INVALIDARG && !wrap);
+    CHECK(MFCreateMediaBufferWrapper(base, 4, 12, &wrap) == S_OK && wrap);
+    IMFMediaBuffer_Release(wrap); wrap = NULL;
 
+    CHECK(IMFMediaBuffer_SetCurrentLength(base, 64) == S_OK);
     CHECK(MFCreateMediaBufferWrapper(NULL, 0, 10, &wrap) == E_POINTER && !wrap);
     CHECK(MFCreateMediaBufferWrapper(base, 0, 10, NULL) == E_POINTER);
     CHECK(MFCreateMediaBufferWrapper(base, 60, 10, &wrap) == E_INVALIDARG && !wrap);
@@ -1757,6 +1912,12 @@ static void test_attr_serialize_and_wrapper(void)
     CHECK(IMFMediaBuffer_Unlock(base) == S_OK);
     IMFMediaBuffer_Release(wrap);
     IMFMediaBuffer_Release(base);
+
+    /* Sibling 32-bit add overflow guard on i386 for MFCreateMemoryBuffer */
+    if (sizeof(void *) == 4) {
+        IMFMediaBuffer *ovf = (IMFMediaBuffer *)1;
+        CHECK(MFCreateMemoryBuffer(0xFFFFFFF8u, &ovf) == E_OUTOFMEMORY && !ovf);
+    }
 }
 
 int main(int argc, char **argv)

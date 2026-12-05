@@ -125,9 +125,9 @@ class MemoryBuffer final : public tt::Com<MemoryBuffer, IMFMediaBuffer_> {
     uint8_t *raw_, *data_;
     DWORD max_, cur_ = 0;
 public:
-    MemoryBuffer(DWORD max, DWORD align)
+    MemoryBuffer(uint8_t *raw, DWORD max, DWORD align)
     {
-        raw_ = (uint8_t *)calloc(1, (size_t)max + align + 1);
+        raw_ = raw;
         data_ = (uint8_t *)(((uintptr_t)raw_ + align) & ~(uintptr_t)align);
         max_ = max;
     }
@@ -196,30 +196,51 @@ public:
     }
     HRESULT WINAPI ConvertToContiguousBuffer(IMFMediaBuffer_ **out) override
     {
-        tt::ScopedLock l(lock_);
-        if (out) *out = nullptr;
-        if (buffers_.empty()) return E_UNEXPECTED_;
-        if (buffers_.size() > 1) {   /* one buffer with everything, replacing the others */
-            DWORD total = 0;
-            GetTotalLength(&total);
-            IMFMediaBuffer_ *b = new MemoryBuffer(total, 15);
-            CopyToBuffer(b);
-            for (auto *x : buffers_) x->Release();
-            buffers_.assign(1, b);
+        std::vector<IMFMediaBuffer_ *> drop;
+        {
+            tt::ScopedLock l(lock_);
+            if (out) *out = nullptr;
+            if (buffers_.empty()) return E_UNEXPECTED_;
+            if (buffers_.size() > 1) {   /* one buffer with everything, replacing the others */
+                DWORD total = 0;
+                GetTotalLength(&total);
+                uint64_t need = (uint64_t)total + 16;
+                if (need > SIZE_MAX) return E_OUTOFMEMORY;
+                uint8_t *raw = (uint8_t *)calloc(1, (size_t)need);
+                if (!raw) return E_OUTOFMEMORY;
+                IMFMediaBuffer_ *b = new MemoryBuffer(raw, total, 15);
+                CopyToBuffer(b);
+                drop.swap(buffers_);
+                buffers_.push_back(b);
+            }
+            if (out) { *out = buffers_[0]; (*out)->AddRef(); }
         }
-        if (out) { *out = buffers_[0]; (*out)->AddRef(); }
+        for (auto *x : drop) x->Release();
         return S_OK;
     }
     HRESULT WINAPI AddBuffer(IMFMediaBuffer_ *b) override { if (!b) return E_INVALIDARG; tt::ScopedLock l(lock_); b->AddRef(); buffers_.push_back(b); return S_OK; }
     HRESULT WINAPI RemoveBufferByIndex(DWORD i) override
     {
-        tt::ScopedLock l(lock_);
-        if (i >= buffers_.size()) return E_INVALIDARG;
-        buffers_[i]->Release();
-        buffers_.erase(buffers_.begin() + i);
+        IMFMediaBuffer_ *drop = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (i >= buffers_.size()) return E_INVALIDARG;
+            drop = buffers_[i];
+            buffers_.erase(buffers_.begin() + i);
+        }
+        drop->Release();
         return S_OK;
     }
-    HRESULT WINAPI RemoveAllBuffers() override { tt::ScopedLock l(lock_); for (auto *b : buffers_) b->Release(); buffers_.clear(); return S_OK; }
+    HRESULT WINAPI RemoveAllBuffers() override
+    {
+        std::vector<IMFMediaBuffer_ *> drop;
+        {
+            tt::ScopedLock l(lock_);
+            drop.swap(buffers_);
+        }
+        for (auto *b : drop) b->Release();
+        return S_OK;
+    }
     HRESULT WINAPI GetTotalLength(DWORD *len) override
     {
         if (!len) return E_INVALIDARG;
@@ -515,9 +536,20 @@ void invoke_async(IMFAsyncResult_ *r)
 }
 }
 
+static HRESULT create_memory_buffer(DWORD max, DWORD align, IMFMediaBuffer_ **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    uint64_t need = (uint64_t)max + (uint64_t)align + 1;
+    if (need > SIZE_MAX) return E_OUTOFMEMORY;
+    uint8_t *raw = (uint8_t *)calloc(1, (size_t)need);
+    if (!raw) return E_OUTOFMEMORY;
+    *out = new MemoryBuffer(raw, max, align);
+    return S_OK;
+}
 HRESULT tt_mf_create_media_type(IMFMediaType_ **out) { if (!out) return E_POINTER; *out = new MediaType; return S_OK; }
 HRESULT tt_mf_create_sample(IMFSample_ **out) { if (!out) return E_POINTER; *out = new Sample; return S_OK; }
-HRESULT tt_mf_create_memory_buffer(DWORD max, IMFMediaBuffer_ **out) { if (!out) return E_POINTER; *out = new MemoryBuffer(max, 15); return S_OK; }
+HRESULT tt_mf_create_memory_buffer(DWORD max, IMFMediaBuffer_ **out) { return create_memory_buffer(max, 15, out); }
 
 static WINAPI HRESULT tt_MFCreateAttributes(IMFAttributes_ **out, UINT size) { (void)size; if (!out) return E_POINTER; *out = new AttributeStore; return S_OK; }
 static WINAPI HRESULT tt_MFCreateMediaType(IMFMediaType_ **out) { return tt_mf_create_media_type(out); }
@@ -536,8 +568,7 @@ static WINAPI HRESULT tt_MFCreateAlignedMemoryBuffer(DWORD max, DWORD align, IMF
 {
     if (!out) return E_POINTER;
     if (align & (align + 1)) return E_INVALIDARG;   /* MF_xBYTE_ALIGNMENT: 2^n - 1 */
-    *out = new MemoryBuffer(max, align < 15 ? 15 : align);
-    return S_OK;
+    return create_memory_buffer(max, align < 15 ? 15 : align, out);
 }
 static WINAPI HRESULT tt_MFCreateAsyncResult(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt::IUnknown *state, IMFAsyncResult_ **out)
 {
@@ -961,15 +992,16 @@ public:
     HRESULT WINAPI Shutdown() override
     {
         AsyncResult *r = nullptr;
+        std::vector<IMFMediaEvent_ *> drop;
         {
             tt::ScopedLock l(m_);
             if (shutdown_) return S_OK;
             shutdown_ = true;
-            for (auto *e : events_) e->Release();
-            events_.clear();
+            drop.swap(events_);
             r = waiting_; waiting_ = nullptr;
             pthread_cond_broadcast(&c_);
         }
+        for (auto *e : drop) e->Release();
         if (r) { r->status = MF_E_SHUTDOWN; invoke_async(r); }
         return S_OK;
     }
@@ -1058,7 +1090,16 @@ public:
         items_.insert(items_.begin() + i, e);
         return S_OK;
     }
-    HRESULT WINAPI RemoveAllElements() override { tt::ScopedLock l(lock_); for (auto *u : items_) if (u) u->Release(); items_.clear(); return S_OK; }
+    HRESULT WINAPI RemoveAllElements() override
+    {
+        std::vector<tt::IUnknown *> drop;
+        {
+            tt::ScopedLock l(lock_);
+            drop.swap(items_);
+        }
+        for (auto *u : drop) if (u) u->Release();
+        return S_OK;
+    }
 };
 }
 HRESULT tt_mf_create_collection(IMFCollection_ **out) { if (!out) return E_POINTER; *out = new Collection; return S_OK; }
@@ -1116,8 +1157,10 @@ static WINAPI HRESULT tt_MFCreateWaveFormatExFromMFMediaType(IMFMediaType_ *type
     if (!memcmp(&sub.d2, &media_subtype_base.d2, sizeof(GUID) - 4) && sub.d1 > 0xFFFF) extensible = true;
     UINT user = 0;
     type->GetBlobSize(MF_MT_USER_DATA, &user);
+    if (!extensible && user > 0xFFFFu) return E_INVALIDARG;
     UINT n = extensible ? sizeof(WAVEFORMATEXTENSIBLE_) : (UINT)sizeof(WAVEFORMATEX_) + user;
     WAVEFORMATEX_ *w = (WAVEFORMATEX_ *)co_alloc(n);
+    if (!w) return E_OUTOFMEMORY;
     memset(w, 0, n);
     w->nChannels = (WORD)ch; w->nSamplesPerSec = rate; w->nAvgBytesPerSec = bytes; w->nBlockAlign = (WORD)align; w->wBitsPerSample = (WORD)bits;
     if (extensible) {
@@ -1217,14 +1260,31 @@ public:
         if (iid == IID_IMFMediaBuffer) return buf_->QueryInterface(iid, out);
         return qi(iid, out, { &IID_IMediaBuffer });
     }
-    HRESULT WINAPI SetLength(DWORD len) override { DWORD max = 0; buf_->GetMaxLength(&max); if (len > max - offset_) return E_INVALIDARG; return buf_->SetCurrentLength(len + offset_); }
-    HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!len) return E_POINTER; DWORD max = 0; buf_->GetMaxLength(&max); *len = max - offset_; return S_OK; }
+    HRESULT WINAPI SetLength(DWORD len) override
+    {
+        DWORD max = 0;
+        HRESULT hr = buf_->GetMaxLength(&max);
+        if (hr < 0) return hr;
+        if (offset_ > max || len > max - offset_) return E_INVALIDARG;
+        return buf_->SetCurrentLength(len + offset_);
+    }
+    HRESULT WINAPI GetMaxLength(DWORD *len) override
+    {
+        if (!len) return E_POINTER;
+        DWORD max = 0;
+        HRESULT hr = buf_->GetMaxLength(&max);
+        if (hr < 0) return hr;
+        *len = max > offset_ ? max - offset_ : 0;
+        return S_OK;
+    }
     HRESULT WINAPI GetBufferAndLength(BYTE **data, DWORD *len) override
     {
         if (!data && !len) return E_POINTER;
-        BYTE *p; DWORD cur = 0;
-        buf_->Lock(&p, nullptr, &cur);
+        BYTE *p = nullptr; DWORD imax = 0, cur = 0;
+        HRESULT hr = buf_->Lock(&p, &imax, &cur);
+        if (hr < 0) return hr;
         buf_->Unlock();
+        if (!p && offset_) return E_INVALIDARG;
         if (data) *data = p + offset_;
         if (len) *len = cur > offset_ ? cur - offset_ : 0;
         return S_OK;
@@ -1258,7 +1318,7 @@ public:
         DWORD imax = 0, icur = 0;
         HRESULT hr = inner_->Lock(&base, &imax, &icur);
         if (hr < 0) return hr;
-        if (offset_ > imax || max_ > imax - offset_) { inner_->Unlock(); return E_INVALIDARG; }
+        if ((!base && (offset_ || max_)) || offset_ > imax || max_ > imax - offset_) { inner_->Unlock(); return E_INVALIDARG; }
         *data = base + offset_;
         if (max) *max = max_;
         if (cur) *cur = cur_;
@@ -1282,7 +1342,7 @@ HRESULT stm_write_all(IStream_ *s, const void *buf, ULONG cb)
         ULONG wr = 0;
         HRESULT hr = s->Write(p, cb, &wr);
         if (hr < 0) return hr;
-        if (!wr) return E_FAIL;
+        if (!wr || wr > cb) return E_FAIL;
         p += wr; cb -= wr;
     }
     return S_OK;
@@ -1294,10 +1354,28 @@ HRESULT stm_read_all(IStream_ *s, void *buf, ULONG cb)
         ULONG rd = 0;
         HRESULT hr = s->Read(p, cb, &rd);
         if (hr < 0) return hr;
-        if (!rd) return E_FAIL;
+        if (!rd || rd > cb) return E_FAIL;
         p += rd; cb -= rd;
     }
     return S_OK;
+}
+
+typedef HRESULT (WINAPI *co_marshal_t)(IStream_ *, const GUID &, tt::IUnknown *, DWORD, void *, DWORD);
+typedef HRESULT (WINAPI *co_unmarshal_t)(IStream_ *, const GUID &, void **);
+typedef HRESULT (WINAPI *co_release_marshal_t)(IStream_ *);
+
+void release_marshaled_unk(const std::vector<BYTE> &data)
+{
+    if (data.size() <= 4) return;
+    static const co_release_marshal_t co_rel = (co_release_marshal_t)tt_builtin_lookup("ole32", "CoReleaseMarshalData");
+    if (!co_rel) return;
+    IStream_ *ms = tt_create_memory_stream();
+    if (!ms) return;
+    if (stm_write_all(ms, data.data() + 4, (ULONG)(data.size() - 4)) >= 0) {
+        ms->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+        co_rel(ms);
+    }
+    ms->Release();
 }
 }   /* namespace */
 
@@ -1306,10 +1384,13 @@ static WINAPI HRESULT tt_MFCreateMediaBufferWrapper(IMFMediaBuffer_ *buf, DWORD 
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!buf) return E_POINTER;
-    DWORD max = 0;
-    HRESULT hr = buf->GetMaxLength(&max);
+    DWORD cur = 0, max = 0;
+    HRESULT hr = buf->GetCurrentLength(&cur);
     if (hr < 0) return hr;
-    if (offset > max || len > max - offset) return E_INVALIDARG;
+    hr = buf->GetMaxLength(&max);
+    if (hr < 0) return hr;
+    DWORD bound = cur < max ? cur : max;
+    if (offset > bound || len > bound - offset) return E_INVALIDARG;
     *out = new BufferWrapper(buf, offset, len);
     return S_OK;
 }
@@ -1326,9 +1407,11 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
     UINT total = 0;
     hr = attr->GetCount(&total);
     if (hr < 0) { attr->UnlockStore(); return hr; }
+    if (total > MF_ATTR_SER_MAX_ITEMS) { attr->UnlockStore(); return E_FAIL; }
 
-    struct SerItem { GUID key; uint32_t vt; std::vector<BYTE> data; };
+    struct SerItem { GUID key; uint32_t vt; std::vector<BYTE> data; tt::ComPtr<tt::IUnknown> unk; };
     std::vector<SerItem> items;
+    std::vector<tt::ComPtr<tt::IUnknown>> deferred_release;
     items.reserve(total);
     for (UINT i = 0; i < total && hr >= 0; i++) {
         GUID key = {};
@@ -1359,25 +1442,34 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
             break;
         case VT_LPWSTR: {
             const WCHAR *ws = pv.pwszVal ? pv.pwszVal : (const WCHAR *)u"";
-            uint32_t cb = (uint32_t)((tt_wcslen(ws) + 1) * sizeof(WCHAR));
-            it.data.resize(4 + cb);
-            memcpy(it.data.data(), &cb, 4);
+            size_t wlen = tt_wcslen(ws);
+            if (wlen >= MF_ATTR_SER_MAX_BYTES / sizeof(WCHAR)) { hr = E_INVALIDARG; keep = false; break; }
+            size_t cb = (wlen + 1) * sizeof(WCHAR);
+            uint32_t cb32 = (uint32_t)cb;
+            it.data.resize(size_t(4) + cb);
+            memcpy(it.data.data(), &cb32, 4);
             memcpy(it.data.data() + 4, ws, cb);
             break;
         }
         case VT_VECTOR | VT_UI1: {
-            uint32_t cb = pv.blob.cbSize;
-            it.data.resize(4 + cb);
-            memcpy(it.data.data(), &cb, 4);
-            if (cb && pv.blob.pBlobData) memcpy(it.data.data() + 4, pv.blob.pBlobData, cb);
+            uint32_t cb32 = pv.blob.cbSize;
+            if (cb32 > MF_ATTR_SER_MAX_BYTES || (cb32 > 0 && !pv.blob.pBlobData)) {
+                hr = E_INVALIDARG; keep = false; break;
+            }
+            size_t cb = cb32;
+            it.data.resize(size_t(4) + cb);
+            memcpy(it.data.data(), &cb32, 4);
+            if (cb) memcpy(it.data.data() + 4, pv.blob.pBlobData, cb);
             break;
         }
         case VT_UNKNOWN:
-            if ((options & MF_ATTR_SER_UNKNOWN_BYREF) && pv.punkVal) {
-                ((tt::IUnknown *)pv.punkVal)->AddRef();
-                uint64_t ptr_val = (uint64_t)(uintptr_t)pv.punkVal;
-                it.data.resize(8);
-                memcpy(it.data.data(), &ptr_val, 8);
+            /* Take ownership of punkVal so Release/CoMarshalInterface never run while holding LockStore. */
+            if (pv.punkVal) {
+                tt::IUnknown *u = (tt::IUnknown *)pv.punkVal;
+                pv.vt = VT_EMPTY;
+                pv.punkVal = nullptr;
+                if (options & MF_ATTR_SER_UNKNOWN_BYREF) it.unk = tt::ComPtr<tt::IUnknown>(u);
+                else { deferred_release.emplace_back(u); keep = false; }
             } else {
                 keep = false;
             }
@@ -1390,27 +1482,51 @@ static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWO
         if (keep) items.push_back(std::move(it));
     }
     attr->UnlockStore();
-    if (hr < 0) {
-        for (const auto &it : items) if (it.vt == VT_UNKNOWN && it.data.size() == 8) {
-            uint64_t ptr_val = 0; memcpy(&ptr_val, it.data.data(), 8);
-            if (ptr_val) ((tt::IUnknown *)(uintptr_t)ptr_val)->Release();
+    deferred_release.clear();
+    if (hr < 0) return hr;
+
+    /* Marshal VT_UNKNOWN via standard COM marshaling (never raw pointer bytes). */
+    for (auto &it : items) {
+        if (it.vt != VT_UNKNOWN) continue;
+        static const co_marshal_t co_marshal = (co_marshal_t)tt_builtin_lookup("ole32", "CoMarshalInterface");
+        if (!co_marshal) { hr = E_FAIL; break; }
+        IStream_ *ms = tt_create_memory_stream();
+        if (!ms) { hr = E_OUTOFMEMORY; break; }
+        hr = co_marshal(ms, IID_IUnknown, it.unk.get(), 3 /* MSHCTX_INPROC */, nullptr, 0 /* MSHLFLAGS_NORMAL */);
+        if (hr >= 0) {
+            uint64_t end = 0;
+            hr = ms->Seek(0, 2 /* STREAM_SEEK_END */, &end);
+            if (hr >= 0 && (end == 0 || end > MF_ATTR_SER_MAX_BYTES)) hr = E_FAIL;
+            if (hr >= 0) {
+                uint32_t cb32 = (uint32_t)end;
+                it.data.resize(size_t(4) + (size_t)cb32);
+                memcpy(it.data.data(), &cb32, 4);
+                hr = ms->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+                if (hr >= 0) hr = stm_read_all(ms, it.data.data() + 4, cb32);
+                if (hr < 0) {
+                    ms->Seek(0, 0, nullptr);
+                    static const co_release_marshal_t co_rel = (co_release_marshal_t)tt_builtin_lookup("ole32", "CoReleaseMarshalData");
+                    if (co_rel) co_rel(ms);
+                    it.data.clear();
+                }
+            }
         }
-        return hr;
+        ms->Release();
+        if (hr < 0) break;
     }
 
-    uint32_t hdr[2] = { MF_ATTR_STREAM_MAGIC, (uint32_t)items.size() };
-    hr = stm_write_all(stm, hdr, sizeof hdr);
-    for (size_t i = 0; i < items.size() && hr >= 0; i++) {
-        const auto &it = items[i];
-        hr = stm_write_all(stm, &it.key, sizeof(GUID));
-        if (hr >= 0) hr = stm_write_all(stm, &it.vt, sizeof(it.vt));
-        if (hr >= 0 && !it.data.empty()) hr = stm_write_all(stm, it.data.data(), (ULONG)it.data.size());
+    if (hr >= 0) {
+        uint32_t hdr[2] = { MF_ATTR_STREAM_MAGIC, (uint32_t)items.size() };
+        hr = stm_write_all(stm, hdr, sizeof hdr);
+        for (size_t i = 0; i < items.size() && hr >= 0; i++) {
+            const auto &it = items[i];
+            hr = stm_write_all(stm, &it.key, sizeof(GUID));
+            if (hr >= 0) hr = stm_write_all(stm, &it.vt, sizeof(it.vt));
+            if (hr >= 0 && !it.data.empty()) hr = stm_write_all(stm, it.data.data(), (ULONG)it.data.size());
+        }
     }
     if (hr < 0) {
-        for (const auto &it : items) if (it.vt == VT_UNKNOWN && it.data.size() == 8) {
-            uint64_t ptr_val = 0; memcpy(&ptr_val, it.data.data(), 8);
-            if (ptr_val) ((tt::IUnknown *)(uintptr_t)ptr_val)->Release();
-        }
+        for (const auto &it : items) if (it.vt == VT_UNKNOWN && !it.data.empty()) release_marshaled_unk(it.data);
     }
     return hr;
 }
@@ -1425,52 +1541,47 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
     if (hr < 0) return hr;
     if (hdr[0] != MF_ATTR_STREAM_MAGIC || hdr[1] > MF_ATTR_SER_MAX_ITEMS) return E_FAIL;
 
-    hr = attr->LockStore();
-    if (hr < 0) return hr;
-    attr->DeleteAllItems();
-    for (uint32_t i = 0; i < hdr[1] && hr >= 0; i++) {
+    /* Read and validate the entire stream before modifying attr, so invalid/truncated input leaves attr intact. */
+    struct DeserItem {
         GUID key = {};
         uint32_t vt = 0;
-        hr = stm_read_all(stm, &key, sizeof key);
+        UINT u32 = 0;
+        ULONGLONG u64 = 0;
+        double dbl = 0;
+        GUID guid = {};
+        std::vector<WCHAR> wstr;
+        std::vector<BYTE> blob;
+        tt::ComPtr<tt::IUnknown> unk;
+    };
+    std::vector<DeserItem> items;
+    items.reserve(hdr[1]);
+    for (uint32_t i = 0; i < hdr[1] && hr >= 0; i++) {
+        DeserItem it;
+        hr = stm_read_all(stm, &it.key, sizeof it.key);
         if (hr < 0) break;
-        hr = stm_read_all(stm, &vt, sizeof vt);
+        hr = stm_read_all(stm, &it.vt, sizeof it.vt);
         if (hr < 0) break;
-        switch (vt) {
-        case VT_UI4: {
-            UINT v = 0;
-            hr = stm_read_all(stm, &v, 4);
-            if (hr >= 0) hr = attr->SetUINT32(key, v);
+        switch (it.vt) {
+        case VT_UI4:
+            hr = stm_read_all(stm, &it.u32, 4);
             break;
-        }
-        case VT_UI8: {
-            ULONGLONG v = 0;
-            hr = stm_read_all(stm, &v, 8);
-            if (hr >= 0) hr = attr->SetUINT64(key, v);
+        case VT_UI8:
+            hr = stm_read_all(stm, &it.u64, 8);
             break;
-        }
-        case VT_R8: {
-            double v = 0;
-            hr = stm_read_all(stm, &v, 8);
-            if (hr >= 0) hr = attr->SetDouble(key, v);
+        case VT_R8:
+            hr = stm_read_all(stm, &it.dbl, 8);
             break;
-        }
-        case VT_CLSID: {
-            GUID g = {};
-            hr = stm_read_all(stm, &g, 16);
-            if (hr >= 0) hr = attr->SetGUID(key, g);
+        case VT_CLSID:
+            hr = stm_read_all(stm, &it.guid, 16);
             break;
-        }
         case VT_LPWSTR: {
             uint32_t cb = 0;
             hr = stm_read_all(stm, &cb, 4);
             if (hr < 0) break;
             if (cb < 2 || (cb & 1) || cb > MF_ATTR_SER_MAX_BYTES) { hr = E_FAIL; break; }
-            std::vector<WCHAR> ws(cb / 2);
-            hr = stm_read_all(stm, ws.data(), cb);
-            if (hr >= 0) {
-                ws.back() = 0;
-                hr = attr->SetString(key, ws.data());
-            }
+            it.wstr.resize(cb / 2);
+            hr = stm_read_all(stm, it.wstr.data(), cb);
+            if (hr >= 0) it.wstr.back() = 0;
             break;
         }
         case VT_VECTOR | VT_UI1: {
@@ -1478,26 +1589,55 @@ static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr,
             hr = stm_read_all(stm, &cb, 4);
             if (hr < 0) break;
             if (cb > MF_ATTR_SER_MAX_BYTES) { hr = E_FAIL; break; }
-            std::vector<BYTE> b(cb);
-            if (cb) hr = stm_read_all(stm, b.data(), cb);
-            if (hr >= 0) hr = attr->SetBlob(key, cb ? b.data() : (const BYTE *)"", cb);
+            it.blob.resize(cb);
+            if (cb) hr = stm_read_all(stm, it.blob.data(), cb);
             break;
         }
         case VT_UNKNOWN: {
-            uint64_t ptr_val = 0;
-            hr = stm_read_all(stm, &ptr_val, 8);
+            if (!(options & MF_ATTR_SER_UNKNOWN_BYREF)) { hr = E_FAIL; break; }
+            uint32_t cb = 0;
+            hr = stm_read_all(stm, &cb, 4);
             if (hr < 0) break;
-            tt::IUnknown *u = (tt::IUnknown *)(uintptr_t)ptr_val;
-            if (u) {
-                if (options & MF_ATTR_SER_UNKNOWN_BYREF) hr = attr->SetUnknown(key, u);
-                u->Release();
+            if (cb == 0 || cb > MF_ATTR_SER_MAX_BYTES) { hr = E_FAIL; break; }
+            std::vector<BYTE> mb(cb);
+            hr = stm_read_all(stm, mb.data(), cb);
+            if (hr < 0) break;
+            static const co_unmarshal_t co_unmarshal = (co_unmarshal_t)tt_builtin_lookup("ole32", "CoUnmarshalInterface");
+            if (!co_unmarshal) { hr = E_FAIL; break; }
+            IStream_ *ms = tt_create_memory_stream();
+            if (!ms) { hr = E_OUTOFMEMORY; break; }
+            hr = stm_write_all(ms, mb.data(), cb);
+            tt::IUnknown *u = nullptr;
+            if (hr >= 0) {
+                ms->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+                hr = co_unmarshal(ms, IID_IUnknown, (void **)&u);
             }
+            ms->Release();
+            if (hr >= 0) it.unk = tt::ComPtr<tt::IUnknown>(u);
             break;
         }
         default:
             hr = E_FAIL;
             break;
         }
+        if (hr >= 0) items.push_back(std::move(it));
+    }
+    if (hr < 0) return hr;
+
+    hr = attr->LockStore();
+    if (hr < 0) return hr;
+    attr->DeleteAllItems();
+    for (const auto &it : items) {
+        switch (it.vt) {
+        case VT_UI4: hr = attr->SetUINT32(it.key, it.u32); break;
+        case VT_UI8: hr = attr->SetUINT64(it.key, it.u64); break;
+        case VT_R8: hr = attr->SetDouble(it.key, it.dbl); break;
+        case VT_CLSID: hr = attr->SetGUID(it.key, it.guid); break;
+        case VT_LPWSTR: hr = attr->SetString(it.key, it.wstr.data()); break;
+        case VT_VECTOR | VT_UI1: hr = attr->SetBlob(it.key, it.blob.empty() ? (const BYTE *)"" : it.blob.data(), (UINT)it.blob.size()); break;
+        case VT_UNKNOWN: hr = attr->SetUnknown(it.key, it.unk.get()); break;
+        }
+        if (hr < 0) break;
     }
     attr->UnlockStore();
     return hr;
