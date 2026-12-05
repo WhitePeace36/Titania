@@ -280,15 +280,34 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
     return TRUE;
 }
 static WINAPI BOOL tt_GetClipCursor(RECT *r) { *r = clip_active ? clip_rect : monitor_rect(0); return TRUE; }
-bool tt_cursoricon_show(HCURSOR c, bool *blank);   /* cursoricon.cpp */
+bool tt_cursoricon_show(HCURSOR c, bool *blank, int *w, int *h, int *hx, int *hy);   /* cursoricon.cpp */
+void tt_cursoricon_stop_anim(void);
+uint64_t tt_cursoricon_epoch(void);
+uint64_t tt_cursoricon_gen(HCURSOR c);
 HCURSOR tt_set_cursor_internal(HCURSOR c);
 static HCURSOR cursor_applied = (HCURSOR)(intptr_t)-1;   /* what tt_set_cursor_internal gave the compositor last */
 static bool cursor_applied_visible;
+static uint64_t cursor_applied_gen;
+static uint64_t cursor_applied_epoch;
+static __attribute__((noinline)) void log_cursor_change(HCURSOR c, int show, bool custom, bool blank, int idc, int w, int h, int hx, int hy)
+{
+    static unsigned n;
+    if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 64) return;
+    unsigned k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
+    if (k > 64) return;
+    if (custom)
+        tt_log("SetCursor(%p) show=%d %s %dx%d %d,%d%s\n", c, show, blank ? "blank" : "custom", w, h, hx, hy,
+               k == 64 ? " (no more logged)" : "");
+    else
+        tt_log("SetCursor(%p) show=%d shape=%d%s\n", c, show, idc, k == 64 ? " (no more logged)" : "");
+}
 /* an embedded child of another process showed its cursor shape while the pointer was over it: ours again
  * (review 104b M2: the cache said ours was still shown, and the child's I-beam stayed on our windows) */
 static void cursor_reapply_run(void *)
 {
     cursor_applied = (HCURSOR)(intptr_t)-1;
+    cursor_applied_gen = 0;
+    cursor_applied_epoch = 0;
     if (!tt_xembed_pointer_inside()) tt_set_cursor_internal(current_cursor);
 }
 void tt_user_cursor_reapply(void)
@@ -303,15 +322,26 @@ HCURSOR tt_set_cursor_internal(HCURSOR c)
     current_cursor = c;
     if (tt_xembed_pointer_inside())   /* the pointer is over our child in another process's window: that process shows it */
         tt_xembed_cursor((show_cursor_count < 0 || !c) ? 0 : ((uintptr_t)c < 0x10000 ? (int)(uintptr_t)c : 32512));
-    /* WM_SETCURSOR sets the same cursor on every mouse move: only changes reach the compositor */
+    /* WM_SETCURSOR sets the same cursor on every mouse move: only changes reach the compositor;
+     * custom handles also check their generation so DestroyCursor slot reuse is never skipped */
     HCURSOR &applied = cursor_applied;
     bool &applied_visible = cursor_applied_visible;
     bool visible = !(show_cursor_count < 0 || !c);
-    if (c == applied && visible == applied_visible) return o;
-    applied = c; applied_visible = visible;
-    int idc = (show_cursor_count < 0 || !c) ? 0 : ((uintptr_t)c < 0x10000 ? (int)(uintptr_t)c : 32512);
+    bool is_custom = visible && (uintptr_t)c >= 0x10000;
+    uint64_t epoch = is_custom ? tt_cursoricon_epoch() : 0;
+    if (c == applied && visible == applied_visible && (!is_custom || epoch == cursor_applied_epoch)) return o;
+    uint64_t gen = is_custom ? tt_cursoricon_gen(c) : 0;
+    if (c == applied && visible == applied_visible && gen == cursor_applied_gen) {
+        cursor_applied_epoch = epoch;
+        return o;
+    }
+    applied = c; applied_visible = visible; cursor_applied_gen = gen; cursor_applied_epoch = epoch;
+    int idc = !visible ? 0 : ((uintptr_t)c < 0x10000 ? (int)(uintptr_t)c : 32512);
     bool blank = false;
-    if (!idc || (uintptr_t)c < 0x10000 || !tt_cursoricon_show(c, &blank)) tt_wl_set_cursor_shape(idc);   /* custom images: cursoricon.cpp */
+    int cw = 0, ch = 0, chx = 0, chy = 0;
+    bool custom = is_custom && tt_cursoricon_show(c, &blank, &cw, &ch, &chx, &chy);
+    if (!custom) { tt_cursoricon_stop_anim(); tt_wl_set_cursor_shape(idc); }   /* custom images: cursoricon.cpp */
+    if (__builtin_expect(tt_debug, 0)) log_cursor_change(c, show_cursor_count, custom, blank, idc, cw, ch, chx, chy);
     cursor_blank = blank;
     update_pointer_mode();
     return o;

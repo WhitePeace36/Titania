@@ -40,6 +40,7 @@ enum : UINT { DI_MASK = 1, DI_IMAGE = 2, DI_NORMAL = 3, DI_COMPAT = 4, DI_DEFAUL
 
 struct icon_obj {
     int w = 0, h = 0, hx = 0, hy = 0;
+    uint64_t gen = 0;
     bool is_icon = true;
     std::vector<uint32_t> argb;               /* 0xAARRGGBB, straight alpha, top-down */
     std::vector<uint8_t> and_mask;            /* 1 = transparent; w x h, one byte per pixel */
@@ -53,14 +54,18 @@ struct icon_obj {
 };
 pthread_mutex_t icons_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<icon_obj *> icons;                /* handle = BASE + 4 * index */
+uint64_t icon_next_gen = 0;                   /* under icons_lock: monotonic generation across slot reuse */
+std::atomic<uint64_t> icon_epoch{ 1 };        /* bumped on add/destroy so SetCursor skips locking when unchanged */
 constexpr uintptr_t ICON_BASE = 0x00E00000;
 
 HICON add_icon(icon_obj *o)
 {
     pthread_mutex_lock(&icons_lock);
+    o->gen = ++icon_next_gen;
     size_t i = 0;
     while (i < icons.size() && icons[i]) i++;
     if (i == icons.size()) icons.push_back(o); else icons[i] = o;
+    icon_epoch.fetch_add(1, std::memory_order_release);
     pthread_mutex_unlock(&icons_lock);
     return (HICON)(ICON_BASE + 4 * i);
 }
@@ -542,12 +547,18 @@ HANDLE tt_cursoricon_copy(HANDLE h, UINT type, int cx, int cy, UINT flags)
     (void)type;
     HICON r = copy_icon((HICON)h, cx, cy, flags);
     if (r && (flags & LR_COPYDELETEORG) && r != h) {
-        icon_obj *o = get_icon((HICON)h);
-        if (o && !o->shared) {
+        uintptr_t v = (uintptr_t)h;
+        if (v >= ICON_BASE && (v - ICON_BASE) % 4 == 0) {
+            size_t idx = (v - ICON_BASE) / 4;
+            icon_obj *del = nullptr;
             pthread_mutex_lock(&icons_lock);
-            icons[((uintptr_t)h - ICON_BASE) / 4] = nullptr;
+            if (idx < icons.size() && icons[idx] && !icons[idx]->shared) {
+                del = icons[idx];
+                icons[idx] = nullptr;
+                icon_epoch.fetch_add(1, std::memory_order_release);
+            }
             pthread_mutex_unlock(&icons_lock);
-            delete o;
+            delete del;
         }
     }
     return r;
@@ -564,10 +575,16 @@ static WINAPI BOOL destroy(HICON h)
     }
     if (api<HCURSOR (WINAPI *)(void)>("user32", "GetCursor")() == (HCURSOR)h) return FALSE;   /* in use */
     if (o->shared) return TRUE;
+    size_t idx = ((uintptr_t)h - ICON_BASE) / 4;
+    icon_obj *del = nullptr;
     pthread_mutex_lock(&icons_lock);
-    icons[((uintptr_t)h - ICON_BASE) / 4] = nullptr;
+    if (idx < icons.size() && icons[idx] == o) {
+        del = o;
+        icons[idx] = nullptr;
+        icon_epoch.fetch_add(1, std::memory_order_release);
+    }
     pthread_mutex_unlock(&icons_lock);
-    delete o;
+    delete del;
     return TRUE;
 }
 static WINAPI BOOL tt_DestroyIcon(HICON h) { return destroy(h); }
@@ -767,23 +784,55 @@ bool tt_cursoricon_pixels(HICON h, std::vector<uint32_t> &premul, int *w, int *h
     pthread_mutex_unlock(&icons_lock);
     return ok;
 }
+uint64_t tt_cursoricon_epoch(void) { return icon_epoch.load(std::memory_order_acquire); }
+uint64_t tt_cursoricon_gen(HCURSOR c)
+{
+    uintptr_t v = (uintptr_t)c;
+    if (v < ICON_BASE || (v - ICON_BASE) % 4) return 0;
+    size_t i = (v - ICON_BASE) / 4;
+    pthread_mutex_lock(&icons_lock);
+    uint64_t g = (i < icons.size() && icons[i]) ? icons[i]->gen : 0;
+    pthread_mutex_unlock(&icons_lock);
+    return g;
+}
+void tt_cursoricon_stop_anim(void) { anim_gen.fetch_add(1, std::memory_order_relaxed); }
+
 /* SetCursor with a custom cursor: hand its image to the compositor (animated ones step on a timer
  * thread); false for system cursors */
 /* blank: the cursor has no visible pixel (a game hiding it with a blank cursor, as Wine's cursor_buffer_is_transparent sees it) */
-bool tt_cursoricon_show(HCURSOR c, bool *blank)
+bool tt_cursoricon_show(HCURSOR c, bool *blank, int *out_w, int *out_h, int *out_hx, int *out_hy)
 {
     unsigned gen = anim_gen.fetch_add(1) + 1;   /* any running animation stops */
-    icon_obj *o = get_icon((HICON)c);
-    if (!o) return false;
-    std::vector<uint32_t> pm = premultiplied(o);
-    *blank = o->seq.size() <= 1 && std::all_of(pm.begin(), pm.end(), [](uint32_t p) { return !(p >> 24); });
-    tt_wl_set_cursor_image(pm.data(), o->w, o->h, o->hx, o->hy);
-    if (o->seq.size() > 1) {
-        anim_job *j = new anim_job{ {}, gen };
-        for (size_t i = 0; i < o->seq.size(); i++) {
-            const icon_obj &f = o->frames[(size_t)o->seq[i]];
-            j->steps.push_back({ premultiplied(&f), f.w, f.h, f.hx, f.hy, o->rate_ms[i] });
+    uintptr_t v = (uintptr_t)c;
+    if (v < ICON_BASE || (v - ICON_BASE) % 4) return false;
+    size_t idx = (v - ICON_BASE) / 4;
+    std::vector<uint32_t> pm;
+    int w = 0, h = 0, hx = 0, hy = 0;
+    bool is_blank = false;
+    anim_job *j = nullptr;
+    pthread_mutex_lock(&icons_lock);
+    icon_obj *o = idx < icons.size() ? icons[idx] : nullptr;
+    if (o && o->w > 0 && o->h > 0 && o->argb.size() == (size_t)o->w * o->h && o->and_mask.size() >= o->argb.size()) {
+        pm = premultiplied(o);
+        w = o->w; h = o->h; hx = o->hx; hy = o->hy;
+        is_blank = o->seq.size() <= 1 && std::all_of(pm.begin(), pm.end(), [](uint32_t p) { return !(p >> 24); });
+        if (o->seq.size() > 1) {
+            j = new anim_job{ {}, gen };
+            for (size_t i = 0; i < o->seq.size(); i++) {
+                const icon_obj &f = o->frames[(size_t)o->seq[i]];
+                j->steps.push_back({ premultiplied(&f), f.w, f.h, f.hx, f.hy, o->rate_ms[i] });
+            }
         }
+    } else o = nullptr;
+    pthread_mutex_unlock(&icons_lock);
+    if (!o) return false;
+    if (blank) *blank = is_blank;
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+    if (out_hx) *out_hx = hx;
+    if (out_hy) *out_hy = hy;
+    tt_wl_set_cursor_image(pm.data(), w, h, hx, hy);
+    if (j) {
         anim_steps.store(0);
         pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
         if (pthread_create(&t, &a, animate, j)) delete j;
