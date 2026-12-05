@@ -65,6 +65,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "wininet", "user32" }, { "urlmon", "user32" }, { "rpcrt4", "user32" },
     { "wlanapi", "wlanapi" }, { "windows.networking", "windows.networking" },
     { "windows.networking.connectivity", "windows.networking.connectivity" }, { "windows.networking.hostname", "windows.networking.hostname" },
+    { "hnetcfg", "hnetcfg" },
     /* XML & WMI */
     { "xmllite", "user32" }, { "msxml3", "user32" }, { "msxml6", "user32" }, { "taskschd", "user32" },
     { "wbemprox", "user32" }, { "wmiutils", "user32" }, { "wbemdisp", "user32" },
