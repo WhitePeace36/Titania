@@ -2341,7 +2341,7 @@ bool inf_has_section(const Inf *head, const ustr &name)
     return false;
 }
 /* Windows INF platform decoration precedence: .NT<arch>.<maj>.<min> -> .NT<arch> -> .NT.<maj>.<min> -> .NT -> undecorated */
-bool resolve_actual_section(void *h, const ustr &base, const void *alt, ustr &actual, size_t &ext_pos)
+bool resolve_actual_section(void *h, const ustr &base, const void *alt, ustr &actual, size_t &ext_pos, bool &has_ext)
 {
     Inf *f = inf_of(h);
     if (!f) { set_error(ERR_INVALID_HANDLE); return false; }
@@ -2354,6 +2354,10 @@ bool resolve_actual_section(void *h, const ustr &base, const void *alt, ustr &ac
             return false;
         }
         SP_ALTPLATFORM_INFO_V1_ v1; memcpy(&v1, alt, sizeof v1);
+        if (v1.Platform != 1 /* VER_PLATFORM_WIN32_WINDOWS */ && v1.Platform != 2 /* VER_PLATFORM_WIN32_NT */) {
+            set_error(ERR_INVALID_PARAMETER);
+            return false;
+        }
         plat = v1.Platform; maj = v1.MajorVersion; min = v1.MinorVersion; arch = v1.ProcessorArchitecture;
     }
     std::vector<ustr> suffixes;
@@ -2363,7 +2367,7 @@ bool resolve_actual_section(void *h, const ustr &base, const void *alt, ustr &ac
         else if (arch == 0) asuf = u".NTx86";
         else if (arch == 6) asuf = u".NTia64";
         else if (arch == 12) asuf = u".NTarm64";
-        ustr ver = u"." + msi::itos((int)maj) + u"." + msi::itos((int)min);
+        ustr ver = u"." + msi::itos((long long)maj) + u"." + msi::itos((long long)min);
         if (!asuf.empty()) { suffixes.push_back(asuf + ver); suffixes.push_back(asuf); }
         suffixes.push_back(u".NT" + ver);
         suffixes.push_back(u".NT");
@@ -2372,10 +2376,11 @@ bool resolve_actual_section(void *h, const ustr &base, const void *alt, ustr &ac
     }
     for (const ustr &suf : suffixes) {
         ustr cand = base + suf;
-        if (inf_has_section(f, cand)) { actual = cand; ext_pos = base.size(); return true; }
+        if (inf_has_section(f, cand)) { actual = cand; ext_pos = base.size(); has_ext = true; return true; }
     }
     actual = base;
     ext_pos = 0;
+    has_ext = false;
     return true;
 }
 WINAPI BOOL tt_SetupDiGetActualSectionToInstallExW(void *h, const WCHAR *section, void *alt, WCHAR *out, DWORD size, DWORD *req, WCHAR **ext, void *reserved)
@@ -2383,10 +2388,10 @@ WINAPI BOOL tt_SetupDiGetActualSectionToInstallExW(void *h, const WCHAR *section
     (void)reserved;
     if (!section) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     if (!out && size) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
-    ustr actual; size_t ext_pos = 0;
-    if (!resolve_actual_section(h, wz(section), alt, actual, ext_pos)) return FALSE;
+    ustr actual; size_t ext_pos = 0; bool has_ext = false;
+    if (!resolve_actual_section(h, wz(section), alt, actual, ext_pos, has_ext)) return FALSE;
     if (!out_w(actual, out, size, req)) return FALSE;
-    if (ext) *ext = (out && ext_pos) ? out + ext_pos : nullptr;
+    if (ext) *ext = (out && has_ext) ? out + ext_pos : nullptr;
     set_error(0);
     return TRUE;
 }
@@ -2395,11 +2400,11 @@ WINAPI BOOL tt_SetupDiGetActualSectionToInstallExA(void *h, const char *section,
     (void)reserved;
     if (!section) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     if (!out && size) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
-    ustr actual; size_t ext_pos = 0;
-    if (!resolve_actual_section(h, from_a(section), alt, actual, ext_pos)) return FALSE;
+    ustr actual; size_t ext_pos = 0; bool has_ext = false;
+    if (!resolve_actual_section(h, from_a(section), alt, actual, ext_pos, has_ext)) return FALSE;
     if (!out_a(actual, out, size, req)) return FALSE;
     if (ext) {
-        if (out && ext_pos) {
+        if (out && has_ext) {
             std::string prefix = u16_to_ansi(actual.substr(0, ext_pos));
             *ext = out + prefix.size();
         } else *ext = nullptr;
