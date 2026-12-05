@@ -103,10 +103,10 @@ WINAPI CONTEXT *tt_instr_ldr_continue(const CONTEXT *ctx, uintptr_t cur_sp, int 
     ULONG_PTR rip, rsp;
     memcpy(&rip, (const uint8_t *)ctx + offsetof(CONTEXT, Rip), sizeof rip);
     memcpy(&rsp, (const uint8_t *)ctx + offsetof(CONTEXT, Rsp), sizeof rsp);
-    /* nested APC/exception/local NtContinue inside a hook resumes a frame strictly between cur_sp and frame_sp */
+    /* nested APC/exception/local NtContinue inside a hook resumes a frame in (cur_sp, frame_sp] */
     bool nested = ddepth > 0
         || rip == (ULONG_PTR)tt_instr_kiuser_resume
-        || (rsp > cur_sp && rsp < ldr_init.frame_sp);
+        || (rsp > cur_sp && rsp <= ldr_init.frame_sp);
     if (ctx != ldr_init.guest_ctx && nested) return nullptr;
     ULONG_PTR *regs = ldr_init.regs;
     memcpy(&regs[0], (const uint8_t *)ctx + offsetof(CONTEXT, Rcx), sizeof regs[0]);
@@ -120,7 +120,7 @@ WINAPI void tt_instr_ldr_restore_check(const CONTEXT *ctx, uintptr_t sp, uintptr
 {
     if (!tt_ldr_init_host) return;
     /* clear active state if RtlRestoreContext bypasses NtContinue or unwinds out of tt_instr_kiuser_call's frame */
-    if (ctx == ldr_init.guest_ctx || !lo || !hi || sp < lo || sp > hi || sp <= cur_sp || sp >= ldr_init.frame_sp)
+    if (ctx == ldr_init.guest_ctx || !lo || !hi || sp < lo || sp > hi || sp <= cur_sp || sp > ldr_init.frame_sp)
         tt_instr_ldr_clear();
 }
 /* tt_instr_nt_entry: the table page's entry for every system call stub while a callback is set. Entered by the stub's

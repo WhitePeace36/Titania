@@ -53,8 +53,10 @@ static void resolve(void)
 volatile LONG cb_count, cb_skipped;
 volatile ULONG_PTR cb_r10[256], cb_rax[256], cb_rcx[256], cb_rsp[256], cb_tid[256];
 volatile LONG cb_raise_count, cb_raise_arm;
+volatile ULONG_PTR ldr_raise_target;
 void instr_cb(void);
 void instr_cb_raise(void);
+void instr_cb_ldr_raise(void);
 void instr_cb_pass(void);
 __asm__(".text\n.globl instr_cb\ninstr_cb:\n"
         "    cmpb $0, %gs:0x2ec\n"
@@ -101,9 +103,22 @@ __asm__(".text\n.globl instr_cb\ninstr_cb:\n"
         "    int3\n"
         "1:  movb $0, %gs:0x2ec\n"
         "9:  jmp *%r10\n"
+        ".globl instr_cb_ldr_raise\ninstr_cb_ldr_raise:\n"
+        "    cmpb $0, %gs:0x2ec\n"
+        "    jne 9f\n"
+        "    cmpq ldr_raise_target(%rip), %r10\n"
+        "    jne 9f\n"
+        "    movb $1, %gs:0x2ec\n"
+        "    cmpl $0, cb_raise_arm(%rip)\n"
+        "    je 1f\n"
+        "    movl $0, cb_raise_arm(%rip)\n"
+        ".globl instr_cb_ldr_int3\ninstr_cb_ldr_int3:\n"
+        "    int3\n"
+        "1:  movb $0, %gs:0x2ec\n"
+        "9:  jmp *%r10\n"
         ".globl instr_cb_pass\ninstr_cb_pass:\n"
         "    jmp *%r10\n");
-extern char instr_cb_int3[];
+extern char instr_cb_int3[], instr_cb_ldr_int3[];
 
 static NTSTATUS set_cb(void *cb) { ICB i = { 0, 0, cb }; return sip(GetCurrentProcess(), 40, &i, sizeof i); }
 static void reset(void) { cb_count = 0; cb_skipped = 0; memset((void *)cb_r10, 0xCC, sizeof cb_r10); }
@@ -686,6 +701,19 @@ static LONG CALLBACK m1_ss_veh(EXCEPTION_POINTERS *ep)
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
+static volatile LONG ldr_raise_hits, ldr_raise_sp_ok;
+static int ldr_raise_use_ntcont;
+static LONG CALLBACK ldr_frame_sp_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_BREAKPOINT || ep->ExceptionRecord->ExceptionAddress != instr_cb_ldr_int3)
+        return EXCEPTION_CONTINUE_SEARCH;
+    InterlockedIncrement(&ldr_raise_hits);
+    if (ep->ContextRecord->Rsp == ep->ContextRecord->Rcx) InterlockedIncrement(&ldr_raise_sp_ok);
+    ep->ContextRecord->Rip++;
+    if (ldr_raise_use_ntcont) ncontinue(ep->ContextRecord, FALSE);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
 static void test_hooks_robustness(void)
 {
     CHECK(set_cb(NULL) == 0);
@@ -795,6 +823,26 @@ static void test_hooks_robustness(void)
     CHECK(nested_apc_hits == 1);
     CHECK(tls_attach_count == attach_before + 1);
     CHECK(tls_magic_ok == 1);
+
+    /* Breakpoint at %rsp == ldr_init.frame_sp (zero-push callback at LdrInitializeThunk entry),
+     * resumed both via EXCEPTION_CONTINUE_EXECUTION and via VEH NtContinue(ep->ContextRecord, FALSE) */
+    ldr_raise_target = (ULONG_PTR)GetProcAddress(nt, "LdrInitializeThunk");
+    CHECK(ldr_raise_target != 0);
+    vh = AddVectoredExceptionHandler(1, ldr_frame_sp_veh);
+    CHECK(set_cb((void *)instr_cb_ldr_raise) == 0);
+    for (int mode = 0; mode <= 1; mode++) {
+        attach_before = tls_attach_count;
+        tls_magic_ok = 0; ldr_raise_hits = 0; ldr_raise_sp_ok = 0;
+        ldr_raise_use_ntcont = mode;
+        cb_raise_arm = 1;
+        CHECKX(hook_run(start_tls, (ULONG_PTR)(50 + mode)), 350 + mode);
+        CHECK(ldr_raise_hits == 1);
+        CHECK(ldr_raise_sp_ok == 1);
+        CHECK(tls_attach_count == attach_before + 1);
+        CHECK(tls_magic_ok == 1);
+    }
+    CHECK(set_cb(NULL) == 0);
+    RemoveVectoredExceptionHandler(vh);
 }
 
 /* a callback that raises an exception inside itself (Disabled set: the exception's transition passes through) */
