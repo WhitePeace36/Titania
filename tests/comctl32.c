@@ -2095,6 +2095,10 @@ static void test_dpa_dsa(void)
     CHECK(DPA_Search(d, (void *)25, 0, dpa_cmp, 0, DPAS_SORTED) == -1);
     CHECK(DPA_Search(d, (void *)25, 0, dpa_cmp, 0, DPAS_SORTED | DPAS_INSERTAFTER) == 2);   /* where it would go */
     CHECK(DPA_Search(d, (void *)30, 1, dpa_cmp, 0, 0) == 2);
+    /* regression (#24): start == -1 starts at 0; start < -1 must not read OOB */
+    CHECK(DPA_Search(d, (void *)10, -1, dpa_cmp, 0, 0) == 0);
+    CHECK(DPA_Search(d, (void *)10, -2, dpa_cmp, 0, 0) == -1);
+    CHECK(DPA_Search(d, (void *)10, -100, dpa_cmp, 0, 0) == -1);
     CHECK(DPA_SetPtr(d, 5, (void *)50) && DPA_GetPtrCount(d) == 6 && DPA_GetPtr(d, 4) == NULL);   /* past the end: grows */
     CHECK(!DPA_SetPtr(d, -1, NULL));
     CHECK(DPA_DeletePtr(d, 5) == (void *)50 && DPA_DeletePtr(d, 9) == NULL);
@@ -2110,6 +2114,10 @@ static void test_dpa_dsa(void)
     CHECK(DPA_Merge(c, m, DPAM_SORTED | DPAM_UNION, dpa_cmp, dpa_merge_cb, 0));
     CHECK(DPA_GetPtrCount(c) == 5 && DPA_GetPtr(c, 1) == (void *)15 && DPA_GetPtr(c, 4) == (void *)40);
     CHECK(DPA_DeleteAllPtrs(c) && DPA_GetPtrCount(c) == 0);
+    /* regression (#24): cloning an empty DPA succeeds cleanly */
+    HDPA ec = DPA_Clone(c, NULL);
+    CHECK(ec && DPA_GetPtrCount(ec) == 0);
+    CHECK(DPA_Destroy(ec));
     CHECK(DPA_Destroy(c) && DPA_Destroy(m) && DPA_Destroy(d));
     /* DSA: fixed-size items */
     HDSA s = DSA_Create(sizeof(int) * 2, 2);
@@ -2126,6 +2134,12 @@ static void test_dpa_dsa(void)
     DSA_EnumCallback(s, dsa_enum, NULL);
     CHECK(dpa_enum_sum == 1 + 9);
     CHECK(DSA_DeleteAllItems(s) && DSA_GetItemCount(s) == 0);
+    /* regression (#24): DSA_SetItem past count after deletions must zero intermediate gap slots */
+    int fresh[2] = { 77, 88 };
+    CHECK(DSA_SetItem(s, 2, fresh) && DSA_GetItemCount(s) == 3);
+    CHECK(DSA_GetItem(s, 0, out) && out[0] == 0 && out[1] == 0);
+    CHECK(DSA_GetItem(s, 1, out) && out[0] == 0 && out[1] == 0);
+    CHECK(DSA_GetItem(s, 2, out) && out[0] == 77 && out[1] == 88);
     CHECK(DSA_Destroy(s));
     CHECK(DSA_Create(0, 1) == NULL);   /* failure: no item size */
     /* Str_SetPtrW / Str_GetPtrW (ordinals 236 / 235) */

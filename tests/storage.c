@@ -2504,6 +2504,102 @@ static void test_com_review_regressions(void)
     }
 }
 
+static void test_audit_m5_regressions(void)
+{
+    /* regression (#23): PropVariantCopy and PropVariantClear must handle VT_ARRAY (SAFEARRAY) */
+    {
+        SAFEARRAY *sa = SafeArrayCreateVector(VT_I4, 0, 3);
+        CHECK(sa != NULL);
+        if (sa) {
+            for (LONG i = 0; i < 3; i++) { LONG v = (i + 1) * 10; CHECK_HR(SafeArrayPutElement(sa, &i, &v), S_OK); }
+            PROPVARIANT src, dst;
+            PropVariantInit(&src); PropVariantInit(&dst);
+            src.vt = VT_ARRAY | VT_I4;
+            src.parray = sa;
+            CHECK_HR(PropVariantCopy(&dst, &src), S_OK);
+            CHECK(dst.vt == (VT_ARRAY | VT_I4) && dst.parray != NULL && dst.parray != src.parray);
+            if (dst.parray) {
+                for (LONG i = 0; i < 3; i++) {
+                    LONG v = 0;
+                    CHECK_HR(SafeArrayGetElement(dst.parray, &i, &v), S_OK);
+                    CHECK(v == (i + 1) * 10);
+                }
+                CHECK_HR(SafeArrayLock(dst.parray), S_OK);
+                CHECK_HR(PropVariantClear(&dst), DISP_E_ARRAYISLOCKED);
+                CHECK(dst.parray != NULL);
+                CHECK_HR(SafeArrayUnlock(dst.parray), S_OK);
+            }
+            CHECK_HR(PropVariantClear(&dst), S_OK);
+            CHECK(dst.vt == VT_EMPTY && dst.parray == NULL);
+            CHECK_HR(PropVariantClear(&src), S_OK);
+            CHECK(src.vt == VT_EMPTY && src.parray == NULL);
+
+            /* NULL parray copy/clear */
+            PropVariantInit(&src); PropVariantInit(&dst);
+            src.vt = VT_ARRAY | VT_I4; src.parray = NULL;
+            CHECK_HR(PropVariantCopy(&dst, &src), S_OK);
+            CHECK(dst.vt == (VT_ARRAY | VT_I4) && dst.parray == NULL);
+            CHECK_HR(PropVariantClear(&dst), S_OK);
+            CHECK(dst.vt == VT_EMPTY);
+
+            /* invalid VT_ARRAY | VT_VECTOR rejected */
+            src.vt = VT_ARRAY | VT_VECTOR | VT_I4;
+            CHECK_HR(PropVariantCopy(&dst, &src), DISP_E_BADVARTYPE);
+            CHECK_HR(PropVariantClear(&src), DISP_E_BADVARTYPE);
+        }
+    }
+
+    /* regression (#23): CompositeMoniker with <2 parts (CoCreateInstance or failed Load) must not crash */
+    {
+        static const GUID CLSID_CompositeMoniker_ = { 0x00000309, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+        IMoniker *cm = NULL;
+        IBindCtx *bc = NULL;
+        CHECK_HR(CoCreateInstance(&CLSID_CompositeMoniker_, NULL, CLSCTX_INPROC_SERVER, &IID_IMoniker, (void **)&cm), S_OK);
+        CHECK_HR(CreateBindCtx(0, &bc), S_OK);
+        if (cm && bc) {
+            void *obj = (void *)1;
+            CHECK_HR(IMoniker_BindToObject(cm, bc, NULL, &IID_IUnknown, &obj), E_UNEXPECTED);
+            CHECK(obj == NULL);
+            obj = (void *)1;
+            CHECK_HR(IMoniker_BindToStorage(cm, bc, NULL, &IID_IStorage, &obj), E_UNEXPECTED);
+            CHECK(obj == NULL);
+            CHECK_HR(IMoniker_IsRunning(cm, bc, NULL, NULL), E_UNEXPECTED);
+            IMoniker *inv = (IMoniker *)1;
+            CHECK_HR(IMoniker_Inverse(cm, &inv), E_UNEXPECTED);
+            CHECK(inv == NULL);
+            ULONG eaten = 99;
+            IMoniker *pm = (IMoniker *)1;
+            CHECK_HR(IMoniker_ParseDisplayName(cm, bc, NULL, L"item", &eaten, &pm), E_UNEXPECTED);
+            CHECK(eaten == 0 && pm == NULL);
+
+            /* partial Load failure: stream says 2 parts, only 1 valid item moniker present */
+            IStream *stm = NULL;
+            IMoniker *item = NULL;
+            IPersistStream *ps = NULL;
+            CHECK_HR(CreateStreamOnHGlobal(NULL, TRUE, &stm), S_OK);
+            CHECK_HR(CreateItemMoniker(L"!", L"one", &item), S_OK);
+            CHECK_HR(IMoniker_QueryInterface(cm, &IID_IPersistStream, (void **)&ps), S_OK);
+            if (stm && item && ps) {
+                DWORD two = 2; ULONG wr = 0;
+                CHECK_HR(IStream_Write(stm, &two, sizeof two, &wr), S_OK);
+                CHECK_HR(OleSaveToStream((IPersistStream *)item, stm), S_OK);
+                LARGE_INTEGER zero = { 0 };
+                CHECK_HR(IStream_Seek(stm, zero, STREAM_SEEK_SET, NULL), S_OK);
+                CHECK(FAILED(IPersistStream_Load(ps, stm)));
+                obj = (void *)1;
+                CHECK_HR(IMoniker_BindToObject(cm, bc, NULL, &IID_IUnknown, &obj), E_UNEXPECTED);
+                CHECK(obj == NULL);
+                CHECK_HR(IMoniker_IsRunning(cm, bc, NULL, NULL), E_UNEXPECTED);
+            }
+            if (ps) IPersistStream_Release(ps);
+            if (item) IMoniker_Release(item);
+            if (stm) IStream_Release(stm);
+        }
+        if (bc) IBindCtx_Release(bc);
+        if (cm) IMoniker_Release(cm);
+    }
+}
+
 int main(int argc, char **argv)
 {
     GetTempPathW(MAX_PATH, tmpdir);
@@ -2548,6 +2644,7 @@ int main(int argc, char **argv)
     test_lazy_rb_tree();
     test_rot_reentrant_isequal();
     test_com_review_regressions();
+    test_audit_m5_regressions();
     CoUninitialize();
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("STORAGE OK\n");

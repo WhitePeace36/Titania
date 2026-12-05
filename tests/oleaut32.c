@@ -397,6 +397,56 @@ int main(void)
     fails += apartment_tests();
     test_numeric_text();
     test_stdole2();
+
+    /* regression (#23): VariantCopyInd NULL byref and cyclic VT_VARIANT|VT_BYREF must fail cleanly */
+    {
+        VARIANT dst, vn, cyc1, cyc2;
+        VariantInit(&dst);
+        VariantInit(&vn); vn.vt = VT_I4 | VT_BYREF; vn.byref = NULL;
+        CHECK(VariantCopyInd(&dst, &vn) == E_INVALIDARG);
+        vn.vt = VT_VARIANT | VT_BYREF; vn.pvarVal = NULL;
+        CHECK(VariantCopyInd(&dst, &vn) == E_INVALIDARG);
+        vn.vt = VT_BSTR | VT_BYREF; vn.pbstrVal = NULL;
+        CHECK(VariantCopyInd(&dst, &vn) == E_INVALIDARG);
+        vn.vt = VT_ARRAY | VT_I4 | VT_BYREF; vn.pparray = NULL;
+        CHECK(VariantCopyInd(&dst, &vn) == E_INVALIDARG);
+        VariantInit(&cyc1); cyc1.vt = VT_VARIANT | VT_BYREF; cyc1.pvarVal = &cyc1;
+        CHECK(VariantCopyInd(&dst, &cyc1) == E_INVALIDARG);
+        CHECK(VariantCopyInd(NULL, &cyc1) == E_INVALIDARG);
+        VariantInit(&cyc2);
+        cyc1.vt = VT_VARIANT | VT_BYREF; cyc1.pvarVal = &cyc2;
+        cyc2.vt = VT_VARIANT | VT_BYREF; cyc2.pvarVal = &cyc1;
+        CHECK(VariantCopyInd(&dst, &cyc1) == E_INVALIDARG);
+    }
+    /* regression (#23): SafeArrayUnlock atomic CAS must not underflow cLocks under concurrent unlocks */
+    {
+        SAFEARRAY *csa = SafeArrayCreateVector(VT_I4, 0, 4);
+        CHECK(csa != NULL);
+        if (csa) {
+            HANDLE th[4] = { 0 };
+            /* drive concurrent lock + double-unlock storms from 4 threads */
+            CHECK(SafeArrayUnlock(csa) == E_UNEXPECTED && csa->cLocks == 0);
+            extern DWORD WINAPI sa_unlock_race_worker(void *arg);
+            for (int i = 0; i < 4; i++) th[i] = CreateThread(NULL, 0, sa_unlock_race_worker, csa, 0, NULL);
+            WaitForMultipleObjects(4, th, TRUE, 10000);
+            for (int i = 0; i < 4; i++) if (th[i]) CloseHandle(th[i]);
+            CHECK(csa->cLocks == 0);
+            CHECK(SafeArrayUnlock(csa) == E_UNEXPECTED && csa->cLocks == 0);
+            CHECK(SafeArrayDestroy(csa) == S_OK);
+        }
+    }
+
     if (!fails) printf("OLEAUT32 OK\n");
     return fails;
+}
+
+DWORD WINAPI sa_unlock_race_worker(void *arg)
+{
+    SAFEARRAY *sa = (SAFEARRAY *)arg;
+    for (int i = 0; i < 2000; i++) {
+        SafeArrayLock(sa);
+        SafeArrayUnlock(sa);
+        SafeArrayUnlock(sa);   /* deliberate extra unlock racing against 0/1 */
+    }
+    return 0;
 }

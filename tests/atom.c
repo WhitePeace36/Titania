@@ -109,6 +109,11 @@ static void test_global(void)
     CHECK(GlobalGetAtomNameW(123, wbuf, 1) == 1 && wbuf[0] == '#' && wbuf[1] == '.');
     SetLastError(0xdeadbeef);
     CHECK(GlobalGetAtomNameW(0, wbuf, 10) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* regression (#24): NULL buffer with positive count must fail with ERROR_INVALID_PARAMETER, not crash */
+    SetLastError(0xdeadbeef);
+    CHECK(GlobalGetAtomNameW(123, NULL, 16) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(GlobalGetAtomNameA(123, NULL, 16) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     /* 255 characters at most */
     fill(buf, 255);
     a = GlobalAddAtomA(buf);
@@ -154,6 +159,10 @@ static void test_local(void)
     SetLastError(0xdeadbeef);
     CHECK(GetAtomNameW(123, wbuf, 1) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
     CHECK(GetAtomNameA(123, buf, 10) == 4 && !strcmp(buf, "#123"));
+    SetLastError(0xdeadbeef);
+    CHECK(GetAtomNameW(123, NULL, 16) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(GetAtomNameA(123, NULL, 16) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(AddAtomA("#123") == 123 && AddAtomA(MAKEINTATOM(77)) == 77 && DeleteAtom(77) == 0);
     SetLastError(0xdeadbeef);
     CHECK(AddAtomA(MAKEINTATOM(0xC001)) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);

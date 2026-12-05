@@ -119,6 +119,25 @@ int main(void)
     CHECK(PathAllocCanonicalize(L"C:\\a\\.\\c", 0, &p) == S_OK && p && EQ(p, L"C:\\a\\c"));
     LocalFree(p);
 
+    /* regression (#21): PathCchFindExtension & PathCchStripToRoot must not read past cch on unterminated buffers */
+    {
+        BYTE *pages = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(pages != NULL);
+        if (pages) {
+            DWORD oldp = 0;
+            CHECK(VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &oldp));
+            WCHAR *edge = (WCHAR *)(pages + 4096 - 8 * sizeof(WCHAR));
+            memcpy(edge, L"C:\\a.txt", 8 * sizeof(WCHAR));   /* no NUL within cch=8; next WCHAR is unmapped */
+            ext = (const WCHAR *)1;
+            CHECK(PathCchFindExtension(edge, 8, &ext) == E_INVALIDARG && ext == NULL);
+            CHECK(PathCchStripToRoot(edge, 8) == E_INVALIDARG);
+            CHECK(PathCchStripToRoot(edge, 0) == E_INVALIDARG);
+            memcpy(edge, L"\\\\srv\\sh", 8 * sizeof(WCHAR));
+            CHECK(PathCchStripToRoot(edge, 8) == E_INVALIDARG);
+            VirtualFree(pages, 0, MEM_RELEASE);
+        }
+    }
+
     if (!fails) printf("PATHCCH OK\n");
     return fails;
 }

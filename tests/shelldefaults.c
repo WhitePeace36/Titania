@@ -770,6 +770,83 @@ static void test_wow64_folders(const char *exe)
     CHECK(code == 0);
 }
 
+static void test_audit_m5_shell_misc(void)
+{
+    /* regression (#24): SHGetKnownFolderPath NULL checks & full 16-byte GUID comparison */
+    LPWSTR p = (LPWSTR)1;
+    CHECK(SHGetKnownFolderPath(&FOLDERID_Desktop, 0, NULL, NULL) == E_INVALIDARG);
+    CHECK(SHGetKnownFolderPath(NULL, 0, NULL, &p) == E_INVALIDARG && p == NULL);
+    GUID fake = FOLDERID_RoamingAppData;
+    fake.Data4[7] ^= 0xFF;   /* same Data1..Data3, different Data4 */
+    p = (LPWSTR)1;
+    CHECK(SHGetKnownFolderPath(&fake, 0, NULL, &p) == E_FAIL && p == NULL);
+    fake = FOLDERID_Desktop;
+    fake.Data2 ^= 0x0001;    /* same Data1, different Data2 */
+    p = (LPWSTR)1;
+    CHECK(SHGetKnownFolderPath(&fake, 0, NULL, &p) == E_FAIL && p == NULL);
+
+    /* regression (#24): SHCreateDirectoryExW/A NULL and empty paths */
+    CHECK(SHCreateDirectoryExW(NULL, NULL, NULL) == ERROR_BAD_PATHNAME);
+    CHECK(SHCreateDirectoryExW(NULL, L"", NULL) == ERROR_BAD_PATHNAME);
+    CHECK(SHCreateDirectoryExA(NULL, NULL, NULL) == ERROR_BAD_PATHNAME);
+    CHECK(SHCreateDirectoryExA(NULL, "", NULL) == ERROR_BAD_PATHNAME);
+
+    /* regression (#24): CLSIDFromString, CoCreateGuid, StringFromGUID2 NULL safety & no garbage d4 */
+    CHECK(CoCreateGuid(NULL) == E_INVALIDARG);
+    WCHAR gbuf[40];
+    CHECK(StringFromGUID2(NULL, gbuf, 40) == 0);
+    CHECK(StringFromGUID2(&FOLDERID_Desktop, NULL, 40) == 0);
+    CHECK(CLSIDFromString(L"{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}", NULL) == E_INVALIDARG);
+    GUID g, zero = { 0 };
+    memset(&g, 0xCC, sizeof g);
+    CHECK(CLSIDFromString(NULL, &g) == S_OK && memcmp(&g, &zero, sizeof g) == 0);
+    memset(&g, 0xCC, sizeof g);
+    CHECK(CLSIDFromString(L"not-a-guid", &g) == CO_E_CLASSSTRING && memcmp(&g, &zero, sizeof g) == 0);
+    memset(&g, 0xCC, sizeof g);
+    CHECK(CLSIDFromString(L"{12345678-1234-1234", &g) == CO_E_CLASSSTRING && memcmp(&g, &zero, sizeof g) == 0);
+    CHECK(StringFromGUID2(&FOLDERID_Desktop, gbuf, 40) == 39);
+    CHECK(CLSIDFromString(gbuf, &g) == S_OK && memcmp(&g, &FOLDERID_Desktop, sizeof g) == 0);
+
+    /* regression (#24): truncated HDROP (<20 bytes or pFiles < 20) must not OOB read */
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 8);
+    CHECK(hg != NULL);
+    if (hg) {
+        char abuf[32] = "x";
+        POINT pt = { 99, 99 };
+        CHECK(DragQueryFileW((HDROP)hg, 0xFFFFFFFF, NULL, 0) == 0);
+        CHECK(DragQueryFileA((HDROP)hg, 0, abuf, sizeof abuf) == 0);
+        CHECK(!DragQueryPoint((HDROP)hg, &pt) && pt.x == 0 && pt.y == 0);
+        GlobalFree(hg);
+    }
+    hg = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 24);
+    CHECK(hg != NULL);
+    if (hg) {
+        DWORD *d = (DWORD *)GlobalLock(hg);
+        if (d) { d[0] = 4; d[4] = 1; GlobalUnlock(hg); }   /* pFiles=4 < sizeof(DROPFILES) */
+        CHECK(DragQueryFileW((HDROP)hg, 0xFFFFFFFF, NULL, 0) == 0);
+        GlobalFree(hg);
+    }
+
+    /* regression (#24): Dwm* and ProcessIdToSessionId/AllocateLocallyUniqueId NULL checks */
+    HMODULE dwm = LoadLibraryA("dwmapi.dll");
+    if (dwm) {
+        typedef HRESULT (WINAPI *ice_t)(BOOL *);
+        typedef HRESULT (WINAPI *gwa_t)(HWND, DWORD, void *, DWORD);
+        typedef HRESULT (WINAPI *gcc_t)(DWORD *, BOOL *);
+        ice_t ice = (ice_t)GetProcAddress(dwm, "DwmIsCompositionEnabled");
+        gwa_t gwa = (gwa_t)GetProcAddress(dwm, "DwmGetWindowAttribute");
+        gcc_t gcc = (gcc_t)GetProcAddress(dwm, "DwmGetColorizationColor");
+        DWORD col = 0; BOOL opq = FALSE;
+        if (ice) CHECK(ice(NULL) == E_INVALIDARG);
+        if (gwa) CHECK(gwa(NULL, 9, NULL, 16) == E_INVALIDARG);
+        if (gcc) { CHECK(gcc(NULL, &opq) == E_INVALIDARG); CHECK(gcc(&col, NULL) == E_INVALIDARG); }
+        FreeLibrary(dwm);
+    }
+    SetLastError(0);
+    CHECK(!ProcessIdToSessionId(GetCurrentProcessId(), NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!AllocateLocallyUniqueId(NULL));
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "verify-cache")) return verify_cache();
@@ -786,6 +863,7 @@ int main(int argc, char **argv)
     test_handlers_once(exe);
     test_shellexecute_verbs();
     test_hostopen();
+    test_audit_m5_shell_misc();
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("SHELLDEFAULTS OK\n");
     return 0;
