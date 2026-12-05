@@ -559,7 +559,7 @@ static pid_t thread_owner(pid_t tid)
     return t ? (pid_t)atoi(t + 6) : 0;
 }
 /* a thread handle's granted rights (tt_handle_access; 0: all) with the generic ones mapped as Windows' thread type */
-static DWORD thread_rights(DWORD a)
+DWORD tt_thread_rights(DWORD a)
 {
     if (a & (0x10000000 /* GENERIC_ALL */ | 0x02000000 /* MAXIMUM_ALLOWED */) || (a & 0x1FFFFF) == 0x1FFFFF) return 0;
     DWORD r = a & 0x001FFFFF;
@@ -583,7 +583,7 @@ static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
         HANDLE h = owner > 0 && owner != getpid() ? tt_rthread_open((DWORD)owner, tid) : NULL;
         if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
         if (inherit) tt_handle_set_flags(h, 1, 1);
-        tt_handle_set_access(h, thread_rights(access));
+        tt_handle_set_access(h, tt_thread_rights(access));
         return h;
     }
     HANDLE h = tt_handle_alloc(obj);

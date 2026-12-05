@@ -137,6 +137,7 @@ static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep)
 
 /* ------------------------------------------------------------------ contexts */
 
+static DWORD host_mxcsr_mask = 0xFFBFu;   /* CPU's MXCSR_MASK from fxsave in tt_seh_init */
 extern "C" void tt_seh_frames_left(uintptr_t sp);
 static void __attribute__((noreturn)) restore_context(CONTEXT *c)
 {
@@ -144,6 +145,9 @@ static void __attribute__((noreturn)) restore_context(CONTEXT *c)
     if ((c->ContextFlags & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS) {
         alignas(16) uint8_t fx[512];
         memcpy(fx, c->ExtendedRegisters, 512);
+        uint32_t mxcsr = 0; memcpy(&mxcsr, fx + 24, 4);
+        mxcsr &= host_mxcsr_mask;
+        memcpy(fx + 24, &mxcsr, 4);
         __asm__ volatile("fxrstor %0" : : "m"(*fx));
     }
     if (c->ContextFlags & 0x10) tt_dr_restore(c);   /* (inline: every restore passes here) */
@@ -447,7 +451,12 @@ void tt_context_to_ucontext(const CONTEXT *c, void *ucv)
     if (uc->uc_mcontext.fpregs) {
         uint8_t *fp = (uint8_t *)uc->uc_mcontext.fpregs;
         if ((f & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) memcpy(fp, &c->FloatSave, 108);
-        if ((f & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS && *(uint16_t *)(fp + 110) != 0xffff) memcpy(fp + 112, c->ExtendedRegisters, 512);
+        if ((f & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS && *(uint16_t *)(fp + 110) != 0xffff) {
+            memcpy(fp + 112, c->ExtendedRegisters, 512);
+            uint32_t mxcsr = 0; memcpy(&mxcsr, fp + 112 + 24, 4);
+            mxcsr &= host_mxcsr_mask;
+            memcpy(fp + 112 + 24, &mxcsr, 4);
+        }
     }
 }
 
@@ -777,6 +786,12 @@ void tt_seh_init(void)
     static bool done;
     if (done) return;
     done = true;
+    {
+        alignas(16) uint8_t fx[512] = {};
+        __asm__ volatile("fxsave %0" : "=m"(fx));
+        uint32_t m = 0; memcpy(&m, fx + 28, 4);
+        if (m) host_mxcsr_mask = m;
+    }
     (void)tt_process::tt_log_fd();
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -824,6 +839,7 @@ static WINAPI NTSTATUS tt_NtRaiseException(EXCEPTION_RECORD *rec, CONTEXT *ctx, 
     } else {
         if (tt_dbg_on && tt_dbg_exception(&local_rec, &local_ctx, false, false))
             restore_context(&local_ctx);
+        tt_log("unhandled NtRaiseException %#x at %p\n", (unsigned)local_rec.ExceptionCode, local_rec.ExceptionAddress);
         tt_exit_process((int)local_rec.ExceptionCode);
     }
     return 0;

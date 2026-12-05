@@ -24,12 +24,13 @@
 #include <time.h>
 #include <unistd.h>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 extern bool tt_mem_readable(const void *p, size_t n);
 extern bool tt_mem_writable(void *p, size_t n);
-extern void tt_named_enumerate(std::vector<std::pair<std::string, int>> &out);
+extern void tt_named_enumerate(std::vector<std::tuple<std::string, int, int>> &out);
 
 typedef DWORD ACCESS_MASK;
 
@@ -259,24 +260,26 @@ static void symlink_destroy(void *p) { delete (symlink_obj *)p; }
 
 static ACCESS_MASK map_dir_access(ACCESS_MASK a)
 {
-    ACCESS_MASK g = a & ~0xF2000000u;
+    ACCESS_MASK g = a & 0x001F000Fu;
     if (a & 0x80000000u) g |= 0x20003u;   /* GENERIC_READ -> STANDARD_RIGHTS_READ | QUERY | TRAVERSE */
     if (a & 0x40000000u) g |= 0x2000Cu;   /* GENERIC_WRITE -> STANDARD_RIGHTS_WRITE | CREATE_* */
     if (a & 0x20000000u) g |= 0x20003u;   /* GENERIC_EXECUTE */
     if (a & 0x10000000u) g |= 0xF000Fu;   /* GENERIC_ALL */
     if (a & 0x02000000u) g |= 0xF000Fu;   /* MAXIMUM_ALLOWED */
-    return g;
+    return g ? g : 0x00800000u /* TT_ACCESS_NONE */;
 }
 static ACCESS_MASK map_symlink_access(ACCESS_MASK a)
 {
-    ACCESS_MASK g = a & ~0xF2000000u;
+    ACCESS_MASK g = a & 0x001F0003u;
     if (a & 0x80000000u) g |= 0x20001u;   /* GENERIC_READ -> STANDARD_RIGHTS_READ | SYMBOLIC_LINK_QUERY */
     if (a & 0x40000000u) g |= 0x20000u;   /* GENERIC_WRITE */
     if (a & 0x20000000u) g |= 0x20001u;   /* GENERIC_EXECUTE */
     if (a & 0x10000000u) g |= 0xF0001u;   /* GENERIC_ALL */
     if (a & 0x02000000u) g |= 0xF0001u;   /* MAXIMUM_ALLOWED */
-    return g;
+    return g ? g : 0x00800000u /* TT_ACCESS_NONE */;
 }
+DWORD tt_dir_rights(DWORD access) { return map_dir_access(access); }         /* DuplicateHandle (sync.cpp) */
+DWORD tt_symlink_rights(DWORD access) { return map_symlink_access(access); } /* DuplicateHandle (sync.cpp) */
 
 static std::u16string u16_ascii(const std::string &s)
 {
@@ -328,7 +331,7 @@ static std::string logical_drives()
     return r;
 }
 
-static const char16_t *obj_type_u16(int type)
+static const char16_t *obj_type_u16(int type, int custom_kind)
 {
     switch (type) {
     case TT_OBJ_EVENT: return u"Event";
@@ -337,7 +340,13 @@ static const char16_t *obj_type_u16(int type)
     case TT_OBJ_TIMER: return u"Timer";
     case TT_OBJ_MAPPING: return u"Section";
     case TT_OBJ_IOCP: return u"IoCompletion";
-    case TT_OBJ_CUSTOM: return u"KeyedEvent";
+    case TT_OBJ_CUSTOM:
+        if (custom_kind == 'J') return u"Job";
+        if (custom_kind == KEYED_KIND) return u"KeyedEvent";
+        if (custom_kind == DIR_KIND) return u"Directory";
+        if (custom_kind == SYMLINK_KIND) return u"SymbolicLink";
+        if (custom_kind == 0x4E544442) return u"DebugObject";
+        return u"Object";
     default: return u"Object";
     }
 }
@@ -408,15 +417,16 @@ static std::vector<ns_entry> dir_entries(int dir)
     case DIR_BNO_SESS1: {
         add_link(u"Global", u"\\BaseNamedObjects");
         add_link(u"Local", dir == DIR_BNO_SESS1 ? u"\\Sessions\\1\\BaseNamedObjects" : u"\\BaseNamedObjects");
-        std::vector<std::pair<std::string, int>> live;
+        std::vector<std::tuple<std::string, int, int>> live;
         tt_named_enumerate(live);
         bool want_global = (dir == DIR_BNO_GLOBAL || dir == DIR_BNO_SESS0);
-        for (const auto &kv : live) {
-            if (kv.first.empty() || kv.first[0] == 1) continue;   /* private namespace */
-            bool is_global = kv.first.size() > 7 && !kv.first.compare(0, 7, "Global\\");
+        for (const auto &ent : live) {
+            const std::string &name = std::get<0>(ent);
+            if (name.empty() || name[0] == 1) continue;   /* private namespace */
+            bool is_global = name.size() > 7 && !name.compare(0, 7, "Global\\");
             if (is_global != want_global) continue;
-            std::u16string nm = u16_utf8_unescape(kv.first, is_global ? 7 : 0);
-            if (!nm.empty()) out.push_back({ std::move(nm), obj_type_u16(kv.second), {}, -99 });
+            std::u16string nm = u16_utf8_unescape(name, is_global ? 7 : 0);
+            if (!nm.empty()) out.push_back({ std::move(nm), obj_type_u16(std::get<1>(ent), std::get<2>(ent)), {}, -99 });
         }
         break;
     }
@@ -437,7 +447,7 @@ static NTSTATUS probe_oa_open(const OA *oa, OA &oa_copy, std::u16string &name_ou
         if (!tt_mem_readable(oa_copy.ObjectName, sizeof(UNICODE_STRING))) return ST_ACCESS_VIOLATION;
         UNICODE_STRING us;
         memcpy(&us, oa_copy.ObjectName, sizeof us);
-        if (us.Length & 1) return ST_OBJECT_NAME_INVALID;
+        if ((us.Length & 1) || us.Length > us.MaximumLength) return ST_OBJECT_NAME_INVALID;
         has_name = true;
         if (us.Length > 0) {
             if (!us.Buffer || !tt_mem_readable(us.Buffer, us.Length)) return ST_ACCESS_VIOLATION;
@@ -620,6 +630,13 @@ static WINAPI NTSTATUS tt_NtQueryDirectoryObject(HANDLE dir_handle, void *buffer
         if (used_size + entry_sz > length) { more = true; break; }
         used_size += entry_sz;
         used_count++;
+    }
+    if (used_count == 0 && more) {
+        const ns_entry &e = ents[index];
+        ULONG needed = 2 * hdr_sz + (ULONG)(e.name.size() * 2) + 2 + (ULONG)(e.type.size() * 2) + 2;
+        if (length >= hdr_sz) memcpy(buffer, &empty, hdr_sz);
+        if (ret_length) memcpy(ret_length, &needed, sizeof needed);
+        return ST_BUFFER_TOO_SMALL;
     }
     char *dst = (char *)buffer;
     ULONG str_off = hdr_sz * (used_count + 1);

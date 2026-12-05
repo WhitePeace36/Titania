@@ -757,22 +757,32 @@ static WINAPI NTSTATUS tt_NtSetInformationVirtualMemory(HANDLE process, ULONG in
         ULONG flags = 0;
         memcpy(&flags, info, sizeof flags);
         if (flags) return ST_INVALID_PARAMETER_5;
+        VM_RANGE_ENTRY_ stack_ranges[16];
+        VM_RANGE_ENTRY_ *ranges = stack_ranges;
+        VM_RANGE_ENTRY_ *heap_ranges = NULL;
+        if (self && count > 16) {
+            heap_ranges = (VM_RANGE_ENTRY_ *)malloc((size_t)count * sizeof *heap_ranges);
+            if (!heap_ranges) return ST_NO_MEMORY;
+            ranges = heap_ranges;
+        }
         for (ULONG_PTR i = 0; i < count; i++) {
             VM_RANGE_ENTRY_ e;
             memcpy(&e, (const char *)addresses + i * sizeof e, sizeof e);
-            if (!e.NumberOfBytes || e.NumberOfBytes > ~(uintptr_t)0 - (uintptr_t)e.VirtualAddress)
+            if (!e.NumberOfBytes || e.NumberOfBytes > ~(uintptr_t)0 - (uintptr_t)e.VirtualAddress) {
+                free(heap_ranges);
                 return ST_INVALID_PARAMETER_4;
+            }
+            if (self) ranges[i] = e;
         }
         if (self) {
             for (ULONG_PTR i = 0; i < count; i++) {
-                VM_RANGE_ENTRY_ e;
-                memcpy(&e, (const char *)addresses + i * sizeof e, sizeof e);
-                uintptr_t lo = (uintptr_t)e.VirtualAddress & ~(uintptr_t)0xFFF;
-                uintptr_t raw_end = (uintptr_t)e.VirtualAddress + e.NumberOfBytes;
+                uintptr_t lo = (uintptr_t)ranges[i].VirtualAddress & ~(uintptr_t)0xFFF;
+                uintptr_t raw_end = (uintptr_t)ranges[i].VirtualAddress + ranges[i].NumberOfBytes;
                 uintptr_t hi = raw_end > ~(uintptr_t)0 - 0xFFF ? (~(uintptr_t)0 & ~(uintptr_t)0xFFF) : ((raw_end + 0xFFF) & ~(uintptr_t)0xFFF);
                 if (hi > lo) madvise((void *)lo, hi - lo, MADV_WILLNEED);
             }
         }
+        free(heap_ranges);
         return ST_SUCCESS;
     }
     case 1: { /* VmPagePriorityInformation */

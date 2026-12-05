@@ -11,6 +11,7 @@
 #include "titania.h"
 #include <stddef.h>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 #include <linux/futex.h>
@@ -282,27 +283,45 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
         *want = tt_file_access(access);
         return true;
     }
-    if (o->type == TT_OBJ_CUSTOM && granted && o->u.custom.kind == 'K') {   /* tokens: the rights asked for, by the token mapping */
-        extern DWORD tt_token_rights(DWORD access);   /* security.cpp */
-        /* bug: a token duplicated with an explicit mask (Chromium's AccessToken::FromToken asks TOKEN_QUERY |
-         * TOKEN_ALL_ACCESS) went through the keyed-event mapping, lost TOKEN_QUERY and every query failed */
+    if (o->type == TT_OBJ_CUSTOM && granted) {
+        if (o->u.custom.kind == 'K') {   /* tokens: the rights asked for, by the token mapping */
+            extern DWORD tt_token_rights(DWORD access);   /* security.cpp */
+            /* bug: a token duplicated with an explicit mask (Chromium's AccessToken::FromToken asks TOKEN_QUERY |
+             * TOKEN_ALL_ACCESS) went through the keyed-event mapping, lost TOKEN_QUERY and every query failed */
+            if (opts & 2) *want = granted;
+            else { DWORD r = tt_token_rights(access); *want = r ? r : 0x80000000u; }
+            return true;
+        }
+        if (o->u.custom.kind == 0x4E544B45 /* KEYED_KIND */) {
+            extern DWORD tt_keyed_rights(DWORD access);   /* ntdll_obj.cpp */
+            *want = (opts & 2) ? granted : tt_keyed_rights(access);
+            return true;
+        }
+        if (o->u.custom.kind == 0x4E544449 /* DIR_KIND */) {
+            extern DWORD tt_dir_rights(DWORD access);     /* ntdll_obj.cpp */
+            *want = (opts & 2) ? granted : tt_dir_rights(access);
+            return true;
+        }
+        if (o->u.custom.kind == 0x4E54534C /* SYMLINK_KIND */) {
+            extern DWORD tt_symlink_rights(DWORD access); /* ntdll_obj.cpp */
+            *want = (opts & 2) ? granted : tt_symlink_rights(access);
+            return true;
+        }
+        if (o->u.custom.kind == 0x4E544442 /* DBG_OBJ_KIND */) {
+            extern DWORD tt_dbg_rights(DWORD access);     /* debugapi.cpp */
+            *want = (opts & 2) ? granted : tt_dbg_rights(access);
+            return true;
+        }
+        /* other custom kinds (jobs, SCM, etc.): do not apply keyed-event mapping */
         if (opts & 2) *want = granted;
-        else { DWORD r = tt_token_rights(access); *want = r ? r : 0x80000000u; }
-        return true;
-    }
-    if (o->type == TT_OBJ_CUSTOM && granted) {   /* keyed events (the custom objects with tracked rights) */
-        extern DWORD tt_keyed_rights(DWORD access);   /* ntdll_obj.cpp */
-        /* the same rights, or the requested mask by the type's mapping. Bug: a duplicate with an explicit mask
-         * was unrestricted, so it could be waited on without SYNCHRONIZE */
-        *want = (opts & 2) ? granted : tt_keyed_rights(access);
         return true;
     }
     if (o->type == TT_OBJ_PROCESS) {   /* the rights asked for (the object's security allows a same-user process all of them) */
         *want = (opts & 2 /* DUPLICATE_SAME_ACCESS */) ? granted : tt_process_rights(access);
         return true;
     }
-    if (o->type == TT_OBJ_THREAD && granted) {
-        if (opts & 2 /* DUPLICATE_SAME_ACCESS */) *want = granted;
+    if (o->type == TT_OBJ_THREAD) {
+        *want = (opts & 2 /* DUPLICATE_SAME_ACCESS */) ? granted : tt_thread_rights(access);
         return true;
     }
     if (o->type != TT_OBJ_MAPPING) return true;
@@ -381,14 +400,12 @@ static WINAPI BOOL tt_DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *
 
     if ((!dst && tpid == me) || !tpid) tt_object_release(o);
     else if (tpid == me) {
-        *dst = tt_handle_alloc(o);
+        *dst = tt_handle_alloc_access(o, want);
         if (!*dst) { tt_object_release(o); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         if (inherit) tt_handle_set_flags(*dst, 1, 1);
-        if (want) tt_handle_set_access(*dst, want);
     } else {   /* into another process: through a temporary handle of ours */
-        HANDLE tmp = tt_handle_alloc(o);
+        HANDLE tmp = tt_handle_alloc_access(o, want);
         if (!tmp) { tt_object_release(o); return fail(ERROR_NOT_ENOUGH_MEMORY); }
-        if (want) tt_handle_set_access(tmp, want);
         uint32_t v = tt_hbroker_put(tpid, tmp, want, inherit, &err);
         tt_handle_close(tmp);
         if (!v) return fail(err);
@@ -486,14 +503,14 @@ static tt_object *named_find(const char *name, int type)
     return r;
 }
 tt_object *tt_named_lookup(const char *name) { return named_find(name, 0); }
-void tt_named_enumerate(std::vector<std::pair<std::string, int>> &out)
+void tt_named_enumerate(std::vector<std::tuple<std::string, int, int>> &out)
 {
     pthread_mutex_lock(&named_lock);
     out.reserve(named_index.size());
     for (const auto &kv : named_index) {
         tt_object *o = kv.second;
         if (__atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) > 0)
-            out.emplace_back(kv.first, o->type);
+            out.emplace_back(kv.first, o->type, o->type == TT_OBJ_CUSTOM ? o->u.custom.kind : 0);
     }
     pthread_mutex_unlock(&named_lock);
 }
@@ -648,7 +665,7 @@ struct tt_wait_q {
 /* A signaller claims a wait block with Q_CLAIMING, consumes the object(s), unlinks the entries
  * whose objects it holds locked and only then publishes the result (release): the waiter needs
  * no lock round trip for those entries, and sees everything done for it. */
-enum { Q_PENDING = -1, Q_ABANDONED = 0x80, Q_TIMEOUT = 0x100, Q_ALERTED, Q_EXTRA, Q_CLAIMING = 0x200 };
+enum { Q_PENDING = -1, Q_ABANDONED = 0x80, Q_TIMEOUT = 0x100, Q_ALERTED, Q_USER_ALERTED, Q_EXTRA, Q_CLAIMING = 0x200 };
 
 static TT_AI void entry_link(tt_object *o, tt_wait_entry *e)
 {
@@ -950,6 +967,8 @@ static WINAPI __attribute__((noinline)) void run_apcs(tt_thread *t)
     }
 }
 static TT_AI bool apc_pending(tt_thread *t) { return __atomic_load_n(&t->apcs, __ATOMIC_ACQUIRE) != NULL; }
+static TT_AI bool alert_pending(tt_thread *t) { return __atomic_load_n(&t->user_alerted, __ATOMIC_ACQUIRE) != 0; }
+static TT_AI bool alert_take(tt_thread *t) { return __atomic_exchange_n(&t->user_alerted, 0, __ATOMIC_ACQ_REL) != 0; }
 
 void tt_sock_apc_kick(tt_thread *t);   /* ws2_32.cpp */
 /* also from native threads (socket completion routines, timers): touches no TEB */
@@ -964,6 +983,13 @@ void tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
     /* (The kick may land after the waiter cleared sock_wait: SIG_SOCKWAKE stays blocked outside the
        Winsock ppolls, so it costs one spurious EINTR in the thread's next Winsock wait, which retries.
        Nothing may unblock that signal elsewhere.) */
+    if (__atomic_load_n(&t->sock_wait, __ATOMIC_RELAXED)) tt_sock_apc_kick(t);
+    tt_thread_wake(t);
+}
+void tt_alert_thread(tt_thread *t)
+{
+    __atomic_store_n(&t->user_alerted, 1, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (__atomic_load_n(&t->sock_wait, __ATOMIC_RELAXED)) tt_sock_apc_kick(t);
     tt_thread_wake(t);
 }
@@ -1089,7 +1115,10 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
         if (all) { if (count) { all_lock(&al); all_try_locked(&q); all_unlock(&al); } }
         else for (DWORD i = 0; i < count && q.signaled == Q_PENDING; i++) if (obj_maybe_signaled(objs[i], q.tid)) any_try(&q, i);
         if (q.signaled != Q_PENDING) goto done;
-        if (alertable && apc_pending(me)) { q.signaled = Q_ALERTED; goto done; }
+        if (alertable) {
+            if (alert_take(me)) { q.signaled = Q_USER_ALERTED; goto done; }
+            if (apc_pending(me)) { q.signaled = Q_ALERTED; goto done; }
+        }
         if (extra && ms_call_extra(extra)) { q.signaled = Q_EXTRA; goto done; }
         if (timeout == 0) { q.signaled = Q_TIMEOUT; goto done; }
     }
@@ -1164,7 +1193,10 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                 all_lock(&al); all_try_locked(&q); all_unlock(&al);
                 if (q.signaled != Q_PENDING) break;
             }
-            if (alertable && apc_pending(me)) { q_claim(&q, Q_ALERTED); continue; }
+            if (alertable) {
+                if (alert_pending(me) && q_claim(&q, Q_USER_ALERTED)) { alert_take(me); continue; }
+                if (apc_pending(me)) { q_claim(&q, Q_ALERTED); continue; }
+            }
             if (extra && ms_call_extra(extra)) { q_claim(&q, Q_EXTRA); continue; }
             struct timespec rel, *prel = NULL;
             bool slice = false;
@@ -1212,6 +1244,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
 done:
     int s = q.signaled;
     if (s == Q_TIMEOUT) return WAIT_TIMEOUT;
+    if (s == Q_USER_ALERTED) return 0x101 /* STATUS_ALERTED */;
     if (s == Q_ALERTED) { run_apcs(me); return WAIT_IO_COMPLETION; }
     if (s == Q_EXTRA) return WAIT_OBJECT_0 + count;
     return ((s & Q_ABANDONED) ? WAIT_ABANDONED_0 : WAIT_OBJECT_0) + (DWORD)(s & 0x7F);
@@ -1295,7 +1328,7 @@ static TT_AI DWORD wait_single(HANDLE h, DWORD timeout, bool alertable, bool ker
             }
             ounlock(o);
         }
-        if (timeout == 0 && !(alertable && apc_pending(me))) { oref_drop(o); return WAIT_TIMEOUT; }
+        if (timeout == 0 && !(alertable && (apc_pending(me) || alert_pending(me)))) { oref_drop(o); return WAIT_TIMEOUT; }
         tried = timeout != 0;   /* wait_core queues and checks under one lock */
     }
     DWORD err = 0;
@@ -1372,7 +1405,7 @@ static WINAPI DWORD tt_SleepEx(DWORD ms, BOOL alertable)
     tt_thread *me = tt_current();
     if (alertable) {
         DWORD err;
-        if (ms == 0 && !apc_pending(me)) { sched_yield(); return 0; }
+        if (ms == 0 && !apc_pending(me) && !alert_pending(me)) { sched_yield(); return 0; }
         DWORD r = wait_core(NULL, 0, false, ms, true, NULL, NULL, &err);
         return r == WAIT_IO_COMPLETION ? r : 0;
     }
@@ -1400,7 +1433,8 @@ static __attribute__((noinline)) NTSTATUS delay_alertable(const LONGLONG *interv
         ms = r >= INFINITE ? INFINITE : (DWORD)r;          /* more than 49 days: no timeout */
     }
     DWORD err;
-    return wait_core(NULL, 0, false, ms, true, NULL, NULL, &err) == WAIT_IO_COMPLETION ? 0xC0 /* STATUS_USER_APC */ : 0;
+    DWORD r = wait_core(NULL, 0, false, ms, true, NULL, NULL, &err);
+    return r == WAIT_IO_COMPLETION ? 0xC0 /* STATUS_USER_APC */ : r == 0x101 ? 0x101 /* STATUS_ALERTED */ : 0;
 }
 static WINAPI NTSTATUS tt_NtDelayExecution(BOOLEAN alertable, const LONGLONG *interval)
 {

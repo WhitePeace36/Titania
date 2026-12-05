@@ -429,6 +429,7 @@ typedef struct tt_thread {
     void *stack_base, *stack_limit;
     struct tt_msgq *msgq;           /* user32 message queue (lazily created) */
     uint32_t alert_word;            /* NtAlertThreadByThreadId (futex; ntdll_obj.cpp) */
+    uint32_t user_alerted;          /* KTHREAD.Alerted[UserMode]: NtAlertResumeThread / NtTestAlert / alertable waits */
     void *imp_token;                /* impersonation token (security.cpp: a token object with a reference), NULL: none */
     void *wait_q;                   /* the wait block of the kernel-object wait it is in (sync.cpp): TerminateThread cancels it */
     struct tt_thread *reap_next;    /* ended CreateThread threads whose TEB block is still to be freed (process.cpp) */
@@ -797,6 +798,7 @@ void tt_event_reset(tt_object *o);            /* ResetEvent: any thread */
 bool tt_event_op_prev(tt_object *o, int op);  /* NtSet/Reset/PulseEvent (op 0/1/2): the state before */
 extern uint32_t tt_steam_overlay_gen;         /* odd while __wine_steamclient_GameOverlayActivated is signaled, +1 per open/close (sync.cpp) */
 void tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg);   /* native threads too */
+void tt_alert_thread(tt_thread *t);                                             /* NtAlertResumeThread: user-mode alert */
 /* No-suspend regions. SuspendThread (and TerminateThread, which stops its target first) does not stop a
  * thread while it holds one of Titania's own locks: a thread parked for good, or killed, inside the handle
  * table's, the thread list's, the memory table's or the loader's lock took the next thread that needed it
@@ -916,6 +918,7 @@ int tt_path_device(const char *win_path, char dev[8]);
 /* process handles: the granted rights with TT_PROCESS_ACCESS_TRACKED (0: unrestricted, e.g. CreateProcess's handle) */
 #define TT_PROCESS_ACCESS_TRACKED 0x08000000u
 DWORD tt_process_rights(DWORD access);       /* a requested mask with the generic rights mapped (spawn.cpp) */
+DWORD tt_thread_rights(DWORD access);        /* thread equivalent (kernel32_ext.cpp) */
 /* the process type's generic mapping (Windows' PsProcessType; Wine server/process.c): TERMINATE is GenericExecute only */
 #define TT_PROCESS_GENERIC_READ 0x00020410u      /* READ_CONTROL, VM_READ, QUERY_INFORMATION */
 #define TT_PROCESS_GENERIC_WRITE 0x00020BEAu     /* READ_CONTROL, CREATE_THREAD, VM_OPERATION, VM_WRITE, DUP_HANDLE,

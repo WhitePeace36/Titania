@@ -2903,21 +2903,55 @@ static void test_object_namespace(void)
     CHECK(pNtOpenDirectoryObject(&h, 1, &rel) == ST_NAME_INV);
     rel.ObjectName = &name;
 
-    /* Access check: open directory with 0 access -> NtQueryDirectoryObject returns STATUS_ACCESS_DENIED */
+    /* Access check: open directory with 0 access -> NtQueryDirectoryObject returns STATUS_ACCESS_DENIED,
+     * GrantedAccess == 0 (TT_ACCESS_NONE), and WaitForSingleObject is denied (no SYNCHRONIZE) */
     us(&name, L"\\");
     HANDLE no_acc = NULL;
     CHECK(pNtOpenDirectoryObject(&no_acc, 0, &oa) == 0 && no_acc);
     unsigned char rawbuf[2048];
     ULONG ctx = 0, retlen = 0;
     CHECK(pNtQueryDirectoryObject(no_acc, rawbuf, sizeof rawbuf, TRUE, TRUE, &ctx, &retlen) == ST_ACC_DENIED);
+    {
+        ULONG ob[14] = { 0 }; ULONG ol = 0;
+        CHECK(NtQueryObject(no_acc, 0, ob, sizeof ob, &ol) == 0 && ob[1] == 0);
+        CHECK(WaitForSingleObject(no_acc, 0) == WAIT_FAILED && GetLastError() == ERROR_ACCESS_DENIED);
+    }
     if (no_acc) CloseHandle(no_acc);
+
+    /* Explicit-mask DuplicateHandle on directory preserves directory rights (not keyed-event mapping) */
+    {
+        HANDLE d_create_only = NULL, d_query = NULL;
+        CHECK(DuplicateHandle(GetCurrentProcess(), root, GetCurrentProcess(), &d_create_only, 0x4 /* DIRECTORY_CREATE_OBJECT */, FALSE, 0));
+        ULONG ob[14] = { 0 }; ULONG ol = 0;
+        CHECK(NtQueryObject(d_create_only, 0, ob, sizeof ob, &ol) == 0 && ob[1] == 0x4);
+        CHECK(pNtQueryDirectoryObject(d_create_only, rawbuf, sizeof rawbuf, TRUE, TRUE, &ctx, &retlen) == ST_ACC_DENIED);
+        CloseHandle(d_create_only);
+        CHECK(DuplicateHandle(GetCurrentProcess(), root, GetCurrentProcess(), &d_query, 1 /* DIRECTORY_QUERY */, FALSE, 0));
+        CHECK(pNtQueryDirectoryObject(d_query, rawbuf, sizeof rawbuf, TRUE, TRUE, &ctx, &retlen) == 0);
+        CloseHandle(d_query);
+    }
+
+    /* Length > MaximumLength -> STATUS_OBJECT_NAME_INVALID (L4) */
+    {
+        USTR bad_len = { 4, 2, L"\\" };
+        OA bad_us_oa = { sizeof bad_us_oa, NULL, &bad_len, 0 };
+        CHECK(pNtOpenDirectoryObject(&h, 1, &bad_us_oa) == ST_NAME_INV);
+        CHECK(pNtOpenSymbolicLinkObject(&h, 1, &bad_us_oa) == ST_NAME_INV);
+    }
 
     /* NtQueryDirectoryObject error cases & probing */
     ctx = 0xdeadbeef; retlen = 0xdeadbeef;
     CHECK(pNtQueryDirectoryObject(NULL, rawbuf, sizeof rawbuf, TRUE, TRUE, &ctx, &retlen) == ST_BAD_HANDLE);
     CHECK(ctx == 0xdeadbeef && retlen == 0xdeadbeef);
-    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, L"Global\\tt_dir_enum_ev");
-    CHECK(ev != NULL);
+    WCHAR ev_global[64], ev_leaf[48], job_global[64], job_leaf[48];
+    DWORD my_pid = GetCurrentProcessId();
+    swprintf(ev_leaf, 48, L"tt_dir_enum_ev_%lu", (unsigned long)my_pid);
+    swprintf(ev_global, 64, L"Global\\%ls", ev_leaf);
+    swprintf(job_leaf, 48, L"tt_dir_enum_job_%lu", (unsigned long)my_pid);
+    swprintf(job_global, 64, L"Global\\%ls", job_leaf);
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, ev_global);
+    HANDLE job = CreateJobObjectW(NULL, job_global);
+    CHECK(ev != NULL && job != NULL);
     CHECK(pNtQueryDirectoryObject(ev, rawbuf, sizeof rawbuf, TRUE, TRUE, &ctx, &retlen) == ST_TYPE_MIS);
     CHECK(pNtQueryDirectoryObject(root, rawbuf, sizeof rawbuf, TRUE, TRUE, NULL, &retlen) == ST_ACC_VIOL);
     CHECK(pNtQueryDirectoryObject(root, rawbuf, sizeof rawbuf, TRUE, TRUE, &ctx, (ULONG *)(ULONG_PTR)0x100) == ST_ACC_VIOL);
@@ -2951,10 +2985,13 @@ static void test_object_namespace(void)
     }
     CHECK(found_dev && found_bno && root_cnt >= 5);
 
-    /* Bulk scan (ReturnSingleEntry = FALSE): tiny buffer -> STATUS_MORE_ENTRIES, full buffer -> STATUS_SUCCESS */
+    /* Bulk scan (ReturnSingleEntry = FALSE): 0 entries fit -> STATUS_BUFFER_TOO_SMALL with required size (M3) */
     ctx = 0xdeadbeef; retlen = 0;
-    CHECK(pNtQueryDirectoryObject(root, rawbuf, sizeof(OBJ_DIR_INFO), FALSE, TRUE, &ctx, &retlen) == ST_MORE_ENT);
-    CHECK(ctx == 0 && retlen == sizeof(OBJ_DIR_INFO));
+    CHECK(pNtQueryDirectoryObject(root, rawbuf, 0, FALSE, TRUE, &ctx, &retlen) == ST_BUF_SMALL);
+    CHECK(ctx == 0xdeadbeef && retlen == need1);
+    ctx = 0xdeadbeef; retlen = 0;
+    CHECK(pNtQueryDirectoryObject(root, rawbuf, sizeof(OBJ_DIR_INFO), FALSE, TRUE, &ctx, &retlen) == ST_BUF_SMALL);
+    CHECK(ctx == 0xdeadbeef && retlen == need1);
     ctx = 0; retlen = 0;
     CHECK(pNtQueryDirectoryObject(root, rawbuf, need1, FALSE, TRUE, &ctx, &retlen) == ST_MORE_ENT);
     CHECK(ctx == 1 && retlen == need1);
@@ -2962,25 +2999,31 @@ static void test_object_namespace(void)
     CHECK(ctx == (ULONG)root_cnt);
     CHECK(pNtQueryDirectoryObject(root, rawbuf, sizeof rawbuf, FALSE, FALSE, &ctx, &retlen) == ST_NO_MORE);
 
-    /* Live named object appears in \BaseNamedObjects enumeration */
+    /* Live named Event and named Job appear in \BaseNamedObjects with accurate types (L1, N4) */
     us(&name, L"\\BaseNamedObjects");
     HANDLE bno = NULL;
     CHECK(pNtOpenDirectoryObject(&bno, 1, &oa) == 0 && bno);
-    int found_ev = 0;
+    int found_ev = 0, found_job = 0;
     ctx = 0;
     for (int step = 0; step < 256; step++) {
         NTSTATUS st = pNtQueryDirectoryObject(bno, rawbuf, sizeof rawbuf, TRUE, step == 0, &ctx, &retlen);
         if (st == ST_NO_MORE) break;
         CHECK(st == 0);
         OBJ_DIR_INFO *e = (OBJ_DIR_INFO *)rawbuf;
-        if (e->ObjectName.Length == wcslen(L"tt_dir_enum_ev") * 2 &&
-            !memcmp(e->ObjectName.Buffer, L"tt_dir_enum_ev", e->ObjectName.Length) &&
+        if (e->ObjectName.Length == wcslen(ev_leaf) * 2 &&
+            !memcmp(e->ObjectName.Buffer, ev_leaf, e->ObjectName.Length) &&
             e->ObjectTypeName.Length == wcslen(L"Event") * 2 &&
             !memcmp(e->ObjectTypeName.Buffer, L"Event", e->ObjectTypeName.Length))
             found_ev = 1;
+        if (e->ObjectName.Length == wcslen(job_leaf) * 2 &&
+            !memcmp(e->ObjectName.Buffer, job_leaf, e->ObjectName.Length) &&
+            e->ObjectTypeName.Length == wcslen(L"Job") * 2 &&
+            !memcmp(e->ObjectTypeName.Buffer, L"Job", e->ObjectTypeName.Length))
+            found_job = 1;
     }
-    CHECK(found_ev);
+    CHECK(found_ev && found_job);
     if (bno) CloseHandle(bno);
+    if (job) CloseHandle(job);
     if (ev) CloseHandle(ev);
 
     /* \?? contains C: symlink */
@@ -3051,6 +3094,18 @@ static void test_object_namespace(void)
     us(&name, L"\\??\\C:");
     CHECK(pNtOpenSymbolicLinkObject(&link_noacc, 0, &oa) == 0 && link_noacc);
     CHECK(pNtQuerySymbolicLinkObject(link_noacc, &target, &slen) == ST_ACC_DENIED);
+    {
+        ULONG ob[14] = { 0 }; ULONG ol = 0;
+        CHECK(NtQueryObject(link_noacc, 0, ob, sizeof ob, &ol) == 0 && ob[1] == 0);
+        HANDLE ldup = NULL;
+        CHECK(DuplicateHandle(GetCurrentProcess(), link, GetCurrentProcess(), &ldup, 0, FALSE, 0));
+        CHECK(NtQueryObject(ldup, 0, ob, sizeof ob, &ol) == 0 && ob[1] == 0);
+        CHECK(pNtQuerySymbolicLinkObject(ldup, &target, &slen) == ST_ACC_DENIED);
+        CloseHandle(ldup);
+        CHECK(DuplicateHandle(GetCurrentProcess(), link, GetCurrentProcess(), &ldup, 1 /* SYMBOLIC_LINK_QUERY */, FALSE, 0));
+        CHECK(pNtQuerySymbolicLinkObject(ldup, &target, &slen) == 0);
+        CloseHandle(ldup);
+    }
     if (link_noacc) CloseHandle(link_noacc);
 
     /* Symlink open via \DosDevices\C:, \GLOBAL??\C:, relative to \??, and error paths */
@@ -3257,14 +3312,35 @@ static void test_vm_syscalls(void)
     if (ev) CloseHandle(ev);
 }
 
+struct alert_resume_ctx {
+    HANDLE ready_ev;
+    HANDLE never_ev;
+    HANDLE alerted_ev;
+    NTSTATUS st_test1;
+    NTSTATUS st_test2;
+    NTSTATUS st_wait;
+    NTSTATUS st_bytid;
+    NTSTATUS st_test3;
+};
+
 static DWORD WINAPI alert_resume_worker(void *arg)
 {
-    HANDLE ev = (HANDLE)arg;
+    struct alert_resume_ctx *ac = (struct alert_resume_ctx *)arg;
+    NTF(NTSTATUS, NtTestAlert, void);
     NTF(NTSTATUS, NtWaitForAlertByThreadId, void *, LARGE_INTEGER *);
-    LARGE_INTEGER to; to.QuadPart = -50000000LL; /* 5s */
-    NTSTATUS st = pNtWaitForAlertByThreadId ? pNtWaitForAlertByThreadId(NULL, &to) : -1;
-    if (ev) WaitForSingleObject(ev, 5000);
-    return (DWORD)st;
+    /* 1. Initial NtAlertResumeThread woke us from CREATE_SUSPENDED and set user-mode alert state */
+    ac->st_test1 = pNtTestAlert ? pNtTestAlert() : -1;
+    ac->st_test2 = pNtTestAlert ? pNtTestAlert() : -1;
+    /* 2. Block in alertable wait; parent calls NtAlertResumeThread to wake us with STATUS_ALERTED */
+    SetEvent(ac->ready_ev);
+    LARGE_INTEGER to5; to5.QuadPart = -50000000LL; /* 5s */
+    ac->st_wait = NtWaitForSingleObject(ac->never_ev, TRUE, &to5);
+    /* 3. Parent alerts us again; NtWaitForAlertByThreadId must NOT spuriously wake on NtAlertResumeThread */
+    WaitForSingleObject(ac->alerted_ev, 5000);
+    LARGE_INTEGER to50; to50.QuadPart = -500000LL; /* 50ms */
+    ac->st_bytid = pNtWaitForAlertByThreadId ? pNtWaitForAlertByThreadId(NULL, &to50) : -1;
+    ac->st_test3 = pNtTestAlert ? pNtTestAlert() : -1;
+    return 0;
 }
 
 static void test_thread_process_io_syscalls(void)
@@ -3304,8 +3380,13 @@ static void test_thread_process_io_syscalls(void)
     CHECK(ev && low_proc);
 
     /* ---- NtAlertResumeThread + NtGetNextThread ---- */
+    struct alert_resume_ctx ac = { 0 };
+    ac.ready_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ac.never_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ac.alerted_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(ac.ready_ev && ac.never_ev && ac.alerted_ev);
     DWORD wtid = 0;
-    HANDLE wt = CreateThread(NULL, 0, alert_resume_worker, ev, CREATE_SUSPENDED, &wtid);
+    HANDLE wt = CreateThread(NULL, 0, alert_resume_worker, &ac, CREATE_SUSPENDED, &wtid);
     CHECK(wt != NULL && wtid != 0);
 
     SetLastError(0xABCDEF01);
@@ -3345,7 +3426,28 @@ static void test_thread_process_io_syscalls(void)
     if (cur) CloseHandle(cur);
     CHECK(saw_main == 1 && saw_worker == 1 && tcnt >= 2);
 
-    /* NtAlertResumeThread access check on read-only thread handle + error paths + real alert+resume */
+    /* Explicit-mask DuplicateHandle on TT_OBJ_THREAD must restrict access (never escalate to 0/all) (M1) */
+    {
+        HANDLE wt_ro = NULL;
+        CHECK(DuplicateHandle(self, wt, self, &wt_ro, THREAD_QUERY_INFORMATION, FALSE, 0));
+        ULONG ob[14] = { 0 }; ULONG ol = 0;
+        CHECK(NtQueryObject(wt_ro, 0, ob, sizeof ob, &ol) == 0 && ob[1] == (THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION));
+        ULONG p = 0;
+        CHECK(pNtAlertResumeThread(wt_ro, &p) == ST_ACC_DENIED);
+        CloseHandle(wt_ro);
+    }
+    /* GENERIC_EXECUTE on NtGetNextThread maps to 0x121800 (no THREAD_SUSPEND_RESUME 0x2) (L2) */
+    {
+        HANDLE th_exec = NULL;
+        CHECK(pNtGetNextThread(self, NULL, GENERIC_EXECUTE | 0x01000000u /* stray bit */, 0, 0, &th_exec) == 0 && th_exec);
+        ULONG ob[14] = { 0 }; ULONG ol = 0;
+        CHECK(NtQueryObject(th_exec, 0, ob, sizeof ob, &ol) == 0 && ob[1] == 0x121800u);
+        ULONG p = 0;
+        CHECK(pNtAlertResumeThread(th_exec, &p) == ST_ACC_DENIED);
+        CloseHandle(th_exec);
+    }
+
+    /* NtAlertResumeThread access check on read-only thread handle + error paths + real alert+resume (H3) */
     ULONG prev = 0xdeadbeef;
     if (worker_ro) {
         CHECK(pNtAlertResumeThread(worker_ro, &prev) == ST_ACC_DENIED);
@@ -3358,11 +3460,25 @@ static void test_thread_process_io_syscalls(void)
     CHECK(pZwAlertResumeThread(wt, (ULONG *)(uprev + 1)) == 0);
     memcpy(&prev, uprev + 1, sizeof prev);
     CHECK(prev == 1);
-    SetEvent(ev);
+    /* Wait until worker is about to enter alertable wait, then alert-resume it */
+    CHECK(WaitForSingleObject(ac.ready_ev, 5000) == WAIT_OBJECT_0);
+    Sleep(20);
+    ULONG prev2 = 99;
+    CHECK(pNtAlertResumeThread(wt, &prev2) == 0 && prev2 == 0);
+    /* Alert again and let worker test NtWaitForAlertByThreadId (must NOT wake) + NtTestAlert (must be STATUS_ALERTED) */
+    Sleep(20);
+    CHECK(pNtAlertResumeThread(wt, &prev2) == 0 && prev2 == 0);
+    SetEvent(ac.alerted_ev);
     CHECK(WaitForSingleObject(wt, 5000) == WAIT_OBJECT_0);
-    DWORD wexit = 0;
-    CHECK(GetExitCodeThread(wt, &wexit) && wexit == 0x101 /* STATUS_ALERTED */);
+    CHECK(ac.st_test1 == 0x101 /* STATUS_ALERTED */);
+    CHECK(ac.st_test2 == 0 /* STATUS_SUCCESS */);
+    CHECK(ac.st_wait == 0x101 /* STATUS_ALERTED */);
+    CHECK(ac.st_bytid == 0x102 /* STATUS_TIMEOUT: not woken by NtAlertResumeThread */);
+    CHECK(ac.st_test3 == 0x101 /* STATUS_ALERTED */);
     CloseHandle(wt);
+    CloseHandle(ac.ready_ev);
+    CloseHandle(ac.never_ev);
+    CloseHandle(ac.alerted_ev);
     CHECK(GetLastError() == 0xABCDEF01);
 
     /* ---- NtGetNextProcess ---- */
@@ -3455,6 +3571,8 @@ static void test_thread_process_io_syscalls(void)
     if (ev) CloseHandle(ev);
 }
 
+static unsigned read_mxcsr(void) { unsigned v = 0; __asm__ __volatile__("stmxcsr %0" : "=m"(v)); return v; }
+
 static volatile int g_nt_raise_caught;
 static volatile ULONG_PTR g_nt_raise_p0, g_nt_raise_p1;
 static LONG CALLBACK veh_nt_raise(EXCEPTION_POINTERS *ep)
@@ -3538,8 +3656,86 @@ static void test_raise_and_debug_syscalls(void)
             pZwRaiseException((EXCEPTION_RECORD *)(unaligned_rec + 1), (CONTEXT *)(unaligned_ctx + 1), TRUE);
         }
         CHECK(g_nt_raise_caught == 2 && g_nt_raise_p0 == 0x3333 && g_nt_raise_p1 == 0x4444);
+
+        /* H2: Partial CONTEXT (without FP flag) with zeroed and garbage MxCsr/FltSave must NOT #GP or zero MXCSR */
+        {
+            unsigned orig_mxcsr = read_mxcsr();
+            RtlCaptureContext(&ctx);
+            if (g_nt_raise_caught == 2) {
+                ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+#ifdef _WIN64
+                ctx.MxCsr = 0;
+                memset(&ctx.FltSave, 0, sizeof ctx.FltSave);
+#else
+                memset(ctx.ExtendedRegisters, 0, sizeof ctx.ExtendedRegisters);
+#endif
+                pNtRaiseException(&rec, &ctx, TRUE);
+            }
+            CHECK(g_nt_raise_caught == 3 && (read_mxcsr() & 0x1F80u) == (orig_mxcsr & 0x1F80u));
+
+            RtlCaptureContext(&ctx);
+            if (g_nt_raise_caught == 3) {
+                ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+#ifdef _WIN64
+                ctx.MxCsr = 0xDEADBEEFu;
+                memset(&ctx.FltSave, 0xFF, sizeof ctx.FltSave);
+#else
+                memset(ctx.ExtendedRegisters, 0xFF, sizeof ctx.ExtendedRegisters);
+#endif
+                pNtRaiseException(&rec, &ctx, TRUE);
+            }
+            CHECK(g_nt_raise_caught == 4 && (read_mxcsr() & 0x1F80u) == (orig_mxcsr & 0x1F80u));
+
+            /* H2: Full CONTEXT with bogus reserved bits in MxCsr/FltSave.MxCsr must be masked, not #GP-crash */
+            RtlCaptureContext(&ctx);
+            if (g_nt_raise_caught == 4) {
+#ifdef _WIN64
+                ctx.ContextFlags = CONTEXT_FULL;
+                ctx.MxCsr = 0xFFFF1F80u;
+                ((DWORD *)&ctx.FltSave)[6] = 0xDEAD1F80u;
+#else
+                ctx.ContextFlags = CONTEXT_FULL | CONTEXT_EXTENDED_REGISTERS;
+                {
+                    DWORD badm = 0xDEAD1F80u;
+                    memcpy(ctx.ExtendedRegisters + 24, &badm, 4);
+                }
+#endif
+                pNtRaiseException(&rec, &ctx, TRUE);
+            }
+            CHECK(g_nt_raise_caught == 5 && (read_mxcsr() & 0x1F80u) == 0x1F80u);
+        }
         RemoveVectoredExceptionHandler(veh);
     }
+#ifdef _WIN64
+    /* H2 sibling: NtContinue with partial CONTEXT / bogus MxCsr */
+    {
+        NTF(NTSTATUS, NtContinue, CONTEXT *, BOOLEAN);
+        CHECK(pNtContinue != NULL);
+        if (pNtContinue) {
+            volatile int cont_stage = 0;
+            unsigned orig_mxcsr = read_mxcsr();
+            RtlCaptureContext(&ctx);
+            if (cont_stage == 0) {
+                cont_stage = 1;
+                ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+                ctx.MxCsr = 0xBAD00000u;
+                memset(&ctx.FltSave, 0xFF, sizeof ctx.FltSave);
+                pNtContinue(&ctx, FALSE);
+            }
+            CHECK(cont_stage == 1 && (read_mxcsr() & 0x1F80u) == (orig_mxcsr & 0x1F80u));
+
+            RtlCaptureContext(&ctx);
+            if (cont_stage == 1) {
+                cont_stage = 2;
+                ctx.ContextFlags = CONTEXT_FULL;
+                ctx.MxCsr = 0xFFFF1F80u;
+                ((DWORD *)&ctx.FltSave)[6] = 0xBEEF1F80u;
+                pNtContinue(&ctx, FALSE);
+            }
+            CHECK(cont_stage == 2 && (read_mxcsr() & 0x1F80u) == 0x1F80u);
+        }
+    }
+#endif
 
     /* ---- NtCreateDebugObject / NtSetInformationDebugObject / NtRemoveProcessDebug / NtDebugActiveProcess / NtDebugContinue ---- */
     HANDLE self = GetCurrentProcess();
@@ -3567,6 +3763,27 @@ static void test_raise_and_debug_syscalls(void)
 
     CHECK(pZwCreateDebugObject(&dbg_ro, 1 /* DEBUG_READ_EVENT only */, NULL, 0) == 0 && dbg_ro != NULL);
 
+    /* M1: Explicit-mask DuplicateHandle on DBG_OBJ_KIND preserves DEBUG_SET_INFORMATION (0x4) & 0-access reports 0 */
+    {
+        HANDLE dbg_set = NULL, dbg_all = NULL, dbg_zero = NULL;
+        ULONG ob[14] = { 0 }; ULONG ol = 0; ULONG f0 = 0, rl = 99;
+        CHECK(DuplicateHandle(self, dbg, self, &dbg_set, 0x4 /* DEBUG_SET_INFORMATION */, FALSE, 0));
+        CHECK(NtQueryObject(dbg_set, 0, ob, sizeof ob, &ol) == 0 && ob[1] == 0x4);
+        CHECK(pNtSetInformationDebugObject(dbg_set, 1, &f0, sizeof f0, &rl) == 0);
+        CHECK(pNtRemoveProcessDebug(self, dbg_set) == ST_ACC_DENIED);
+        CloseHandle(dbg_set);
+
+        CHECK(DuplicateHandle(self, dbg, self, &dbg_all, 0x1F000F /* DEBUG_ALL_ACCESS */, FALSE, 0));
+        CHECK(NtQueryObject(dbg_all, 0, ob, sizeof ob, &ol) == 0 && ob[1] == 0x1F000F);
+        CHECK(pNtSetInformationDebugObject(dbg_all, 1, &f0, sizeof f0, &rl) == 0);
+        CloseHandle(dbg_all);
+
+        CHECK(pNtCreateDebugObject(&dbg_zero, 0, NULL, 0) == 0 && dbg_zero != NULL);
+        CHECK(NtQueryObject(dbg_zero, 0, ob, sizeof ob, &ol) == 0 && ob[1] == 0);
+        CHECK(pNtSetInformationDebugObject(dbg_zero, 1, &f0, sizeof f0, &rl) == ST_ACC_DENIED);
+        CloseHandle(dbg_zero);
+    }
+
     /* NtSetInformationDebugObject */
     ULONG flag0 = 0, flag1 = 1, bad_flag = 2, rlen = 99;
     CHECK(pNtSetInformationDebugObject(dbg, 1, &flag0, sizeof flag0, &rlen) == 0 && rlen == 0);
@@ -3589,13 +3806,51 @@ static void test_raise_and_debug_syscalls(void)
     CHECK(pNtRemoveProcessDebug(self, NULL) == ST_BAD_HANDLE);
     CHECK(pNtRemoveProcessDebug(self, ev) == ST_TYPE_MIS);
 
-    /* NtDebugActiveProcess */
+    /* NtDebugActiveProcess (validation order: process first, then dbg_handle) */
     CHECK(pNtDebugActiveProcess(self, dbg) == ST_ACC_DENIED);
     CHECK(pZwDebugActiveProcess(self, dbg_ro) == ST_ACC_DENIED);
     CHECK(pNtDebugActiveProcess(NULL, dbg) == ST_BAD_HANDLE);
+    CHECK(pNtDebugActiveProcess(NULL, NULL) == ST_BAD_HANDLE);
     CHECK(pNtDebugActiveProcess(ev, dbg) == ST_TYPE_MIS);
+    CHECK(pNtDebugActiveProcess(ev, NULL) == ST_TYPE_MIS);
+    CHECK(pNtDebugActiveProcess(low_proc, dbg) == ST_ACC_DENIED);
     CHECK(pNtDebugActiveProcess(self, NULL) == ST_BAD_HANDLE);
     CHECK(pNtDebugActiveProcess(self, ev) == ST_TYPE_MIS);
+
+    /* M2 + L3: Live NtDebugActiveProcess with PROCESS_SUSPEND_RESUME (0x0800) only + double attach -> STATUS_PORT_ALREADY_SET */
+    {
+        WCHAR exe[MAX_PATH] = { 0 }, cmd[MAX_PATH + 32];
+        if (GetModuleFileNameW(NULL, exe, MAX_PATH)) {
+            swprintf(cmd, MAX_PATH + 32, L"\"%ls\" dbgwait", exe);
+            STARTUPINFOW si = { sizeof si };
+            PROCESS_INFORMATION pi = { 0 };
+            CHECK(CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+            if (pi.hProcess) {
+                HANDLE h_sr = OpenProcess(0x0800 /* PROCESS_SUSPEND_RESUME only */, FALSE, pi.dwProcessId);
+                HANDLE dbg2 = NULL;
+                CHECK(h_sr != NULL && pNtCreateDebugObject(&dbg2, 0x1F000F, NULL, 0) == 0 && dbg2 != NULL);
+                if (h_sr && dbg2) {
+                    /* Give child's handle broker a moment to initialize if needed */
+                    NTSTATUS ast = 0;
+                    for (int tries = 0; tries < 50; tries++) {
+                        ast = pNtDebugActiveProcess(h_sr, dbg);
+                        if (ast != ST_ACC_DENIED) break;
+                        Sleep(20);
+                    }
+                    CHECK(ast == 0);
+                    CHECK(pNtDebugActiveProcess(h_sr, dbg2) == (NTSTATUS)0xC0000048 /* STATUS_PORT_ALREADY_SET */);
+                    CHECK(pNtRemoveProcessDebug(h_sr, dbg) == 0);
+                }
+                if (dbg2) CloseHandle(dbg2);
+                if (h_sr) CloseHandle(h_sr);
+                TerminateProcess(pi.hProcess, 0);
+                WaitForSingleObject(pi.hProcess, 5000);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                SetLastError(0x99887766);
+            }
+        }
+    }
 
     /* NtDebugContinue */
     CID_T cid = { (HANDLE)(ULONG_PTR)GetCurrentProcessId(), (HANDLE)(ULONG_PTR)GetCurrentThreadId() };
@@ -3642,6 +3897,10 @@ int main(int argc, char **argv)
         test_chkstk();
         printf(fails ? "NTDLL CHKSTK FAIL\n" : "NTDLL CHKSTK OK\n");
         return fails;
+    }
+    if (argc > 1 && !strcmp(argv[1], "dbgwait")) {
+        Sleep(10000);
+        return 0;
     }
     if (argc > 1 && !strcmp(argv[1], "fastfail")) {
         /* M1 verification: populate relay ring then trigger int 0x29 (__fastfail(7)). */

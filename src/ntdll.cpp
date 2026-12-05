@@ -1327,13 +1327,22 @@ static WINAPI NTSTATUS_ tt_NtYieldExecution(void) { extern bool tt_yield(void); 
 
 /* ================================================================== objects, waits, sync */
 
-static const char *object_type_name(int t)
+static const char *object_type_name(const tt_object *o)
 {
-    switch (t) {
+    switch (o->type) {
     case TT_OBJ_FILE: return "File"; case TT_OBJ_EVENT: return "Event"; case TT_OBJ_MUTEX: return "Mutant";
     case TT_OBJ_SEMAPHORE: return "Semaphore"; case TT_OBJ_THREAD: return "Thread"; case TT_OBJ_MAPPING: return "Section";
     case TT_OBJ_PROCESS: return "Process"; case TT_OBJ_TIMER: return "Timer"; case TT_OBJ_IOCP: return "IoCompletion";
-    case TT_OBJ_KEY: return "Key"; case TT_OBJ_SOCKET: return "File"; default: return "Unknown";
+    case TT_OBJ_KEY: return "Key"; case TT_OBJ_SOCKET: return "File";
+    case TT_OBJ_CUSTOM:
+        if (o->u.custom.kind == 'J') return "Job";
+        if (o->u.custom.kind == 'K') return "Token";
+        if (o->u.custom.kind == 0x4E544B45) return "KeyedEvent";
+        if (o->u.custom.kind == 0x4E544449) return "Directory";
+        if (o->u.custom.kind == 0x4E54534C) return "SymbolicLink";
+        if (o->u.custom.kind == 0x4E544442) return "DebugObject";
+        return "Unknown";
+    default: return "Unknown";
     }
 }
 static WINAPI NTSTATUS_ tt_NtQueryObject(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
@@ -1349,24 +1358,25 @@ static WINAPI NTSTATUS_ tt_NtQueryObject(HANDLE h, int cls, void *buf, ULONG len
          * checks that a "read-only" file handle cannot write) */
         ULONG raw = tt_handle_access(h);
         ULONG granted = raw & ~0x00800000u;   /* TT_ACCESS_NONE (ntdll_obj.cpp keyed_rights) */
-        if (o->type == TT_OBJ_PROCESS) {   /* the rights it was opened with, without the internal mark; 0: all (review 106 R5) */
+        if (o->type == TT_OBJ_PROCESS || o->type == TT_OBJ_THREAD) {   /* the rights it was opened with, without the internal mark; 0: all (review 106 R5) */
             memset(b, 0, 56); ((ULONG *)b)[1] = (raw & TT_PROCESS_ACCESS_TRACKED) ? raw & ~TT_PROCESS_ACCESS_TRACKED : 0x1FFFFF;
             ((ULONG *)b)[2] = 1; ((ULONG *)b)[3] = (ULONG)o->refs;
             return ST_SUCCESS;
         }
-        if (!granted && o->type == TT_OBJ_FILE && o->u.file.fd >= 0) {
+        if (!raw && o->type == TT_OBJ_FILE && o->u.file.fd >= 0) {
             int fl = fcntl(o->u.file.fd, F_GETFL);
             int acc = fl < 0 ? O_RDWR : fl & O_ACCMODE;
             granted = acc == O_RDONLY ? 0x120089 /* FILE_GENERIC_READ */ : acc == O_WRONLY ? 0x120116 /* FILE_GENERIC_WRITE */ : 0x12019F;
             if (o->u.file.is_dir) granted = 0x120089;
+        } else if (!raw) {
+            granted = o->type == TT_OBJ_MAPPING ? 0xF001F : 0x1F0003;
         }
-        if (!granted) granted = o->type == TT_OBJ_MAPPING ? 0xF001F : 0x1F0003;
         memset(b, 0, 56); ((ULONG *)b)[1] = granted; ((ULONG *)b)[2] = 1; ((ULONG *)b)[3] = (ULONG)o->refs;
         return ST_SUCCESS;
     }
     case 1: case 2: {   /* ObjectNameInformation / ObjectTypeInformation: UNICODE_STRING + text */
         std::u16string s;
-        if (cls == 2) s = wide(object_type_name(o->type));
+        if (cls == 2) s = wide(object_type_name(o.get()));
         else if (o->type == TT_OBJ_FILE && o->u.file.path) { std::u16string w = win_name(o->u.file.path); s = w.size() > 2 ? tt_fp::nt_path(w) : w; }
         else if (o->name) {   /* U+FFFF U+0001 is a NUL in the name, U+FFFF U+FFFF a U+FFFF (ntdll_obj.cpp object_name) */
             /* the canonical name (shobj.cpp tt_pns_translate): "Global\x" in \BaseNamedObjects, "x" in the session's

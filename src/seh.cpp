@@ -367,20 +367,40 @@ static __thread int ddepth;
  * dispatcher stack, so an exception from the catch block (a rethrow) unwinds into the target
  * frame as on Windows, where a machine frame links the callback to it. */
 #define STATUS_UNWIND_CONSOLIDATE_ 0x80000029u
+static DWORD host_mxcsr_mask = 0xFFBFu;   /* CPU's MXCSR_MASK from fxsave in tt_seh_init (default SSE2 safe mask) */
+static void sanitize_fp_state(CONTEXT *c)
+{
+    if ((c->ContextFlags & CONTEXT_FLOATING_POINT) != CONTEXT_FLOATING_POINT) {
+        alignas(16) uint8_t fx[512];
+        __asm__ volatile("fxsave %0" : "=m"(fx));
+        memcpy(&c->FltSave, fx, sizeof fx);
+        uint32_t m = 0; memcpy(&m, fx + 24, 4);
+        c->MxCsr = m & host_mxcsr_mask;
+    } else {
+        uint32_t fm = 0;
+        memcpy(&fm, (const uint8_t *)&c->FltSave + 24, 4);
+        fm &= host_mxcsr_mask;
+        memcpy((uint8_t *)&c->FltSave + 24, &fm, 4);
+        c->MxCsr &= host_mxcsr_mask;
+    }
+}
+
 extern "C" void tt_seh_frames_left(uintptr_t sp);
 extern __thread CONTEXT *tt_ldr_init_host;   /* instrcb.cpp: active LdrInitializeThunk host resume CONTEXT */
 extern WINAPI void tt_instr_ldr_restore_check(const CONTEXT *ctx, uintptr_t sp, uintptr_t cur_sp, uintptr_t lo, uintptr_t hi);
 extern void tt_syscall_pc_set(uintptr_t pc);   /* syscall.cpp: the dispatch selector that goes with the new PC */
 extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *rec)
 {
-    tt_seh_frames_left((uintptr_t)ctx->Rsp);   /* before a consolidated unwind's catch block runs */
+    alignas(16) CONTEXT safe_ctx;
+    memcpy(&safe_ctx, ctx, sizeof safe_ctx);
+    tt_seh_frames_left((uintptr_t)safe_ctx.Rsp);   /* before a consolidated unwind's catch block runs */
     {
         /* The dispatcher contexts of the frames this leaves are gone. A handler may resume from inside an unwind
          * (the .NET Framework's personality routine runs the catch and restores the context itself, RtlUnwindEx
          * never returns): bug, their entries stayed, the stack filled up after 64 managed exceptions and later
          * walks went on into dead contexts ("target frame not found"). */
         uint8_t *teb = tt_teb();
-        uintptr_t lo = *(uintptr_t *)(teb + TEB_DeallocationStack), hi = *(uintptr_t *)(teb + TEB_StackBase), sp = (uintptr_t)ctx->Rsp;
+        uintptr_t lo = *(uintptr_t *)(teb + TEB_DeallocationStack), hi = *(uintptr_t *)(teb + TEB_StackBase), sp = (uintptr_t)safe_ctx.Rsp;
         if (lo && hi && sp > lo && sp <= hi)
             while (ddepth > 0 && (uintptr_t)dstack_ctx(ddepth - 1) >= lo && (uintptr_t)dstack_ctx(ddepth - 1) < sp) ddepth--;
         if (__builtin_expect(tt_ldr_init_host != nullptr, 0))
@@ -389,20 +409,21 @@ extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *c
     if (rec && rec->ExceptionCode == STATUS_UNWIND_CONSOLIDATE_ && rec->NumberParameters >= 1) {
         typedef void *(WINAPI *consolidate_t)(EXCEPTION_RECORD *);
         consolidate_t cb = (consolidate_t)rec->ExceptionInformation[0];
-        CONTEXT target = *ctx;
+        CONTEXT target = safe_ctx;
         int level = ddepth;
         if (ddepth < MAX_NEST) dstack[ddepth++] = &target;
         void *resume = cb(rec);
         ddepth = level;
-        ctx->Rip = (DWORD64)resume;
+        safe_ctx.Rip = (DWORD64)resume;
         TT_TRACE("consolidated unwind: callback %p resumes at %p\n", (void *)cb, resume);
     }
+    sanitize_fp_state(&safe_ctx);
     /* the trap or resume flag (a debugger's single step, a hardware breakpoint's way on): iretq, which loads them with
      * the flags so that the trap comes after the first instruction there (a popf would trap one instruction early) */
-    if (ctx->ContextFlags & 0x10) tt_dr_restore(ctx);   /* debug registers the handler (or a debugger) changed in the context */
-    if (ctx->EFlags & 0x10100u) tt_restore_context_iret(ctx);
-    tt_syscall_pc_set((uintptr_t)ctx->Rip);
-    tt_restore_context_asm(ctx, rec);
+    if (safe_ctx.ContextFlags & 0x10) tt_dr_restore(&safe_ctx);   /* debug registers the handler (or a debugger) changed in the context */
+    tt_syscall_pc_set((uintptr_t)safe_ctx.Rip);
+    if (safe_ctx.EFlags & 0x10100u) tt_restore_context_iret(&safe_ctx);
+    tt_restore_context_asm(&safe_ctx, rec);
 }
 
 static bool stack_ok(DWORD64 frame)
@@ -989,7 +1010,7 @@ void tt_context_to_ucontext(const CONTEXT *c, void *ucv)
         memcpy(uc->uc_mcontext.fpregs, &c->FltSave, 512);
         /* CONTEXT::MxCsr is the one Windows loads (bug: a handler that changed it to mask the SSE exception
          * it was handling resumed with the old MXCSR and trapped forever) */
-        uc->uc_mcontext.fpregs->mxcsr = c->MxCsr;
+        uc->uc_mcontext.fpregs->mxcsr = c->MxCsr & host_mxcsr_mask;
     }
 }
 static void ucontext_to_context(const ucontext_t *uc, CONTEXT *c)
@@ -1590,6 +1611,12 @@ void tt_seh_init(void)
     static bool done;
     if (done) return;
     done = true;
+    {
+        alignas(16) uint8_t fx[512] = {};
+        __asm__ volatile("fxsave %0" : "=m"(fx));
+        uint32_t m = 0; memcpy(&m, fx + 28, 4);
+        if (m) host_mxcsr_mask = m;
+    }
     (void)tt_process::tt_log_fd();
     {
         struct sigaction sd; memset(&sd, 0, sizeof sd);
@@ -1618,18 +1645,16 @@ extern WINAPI CONTEXT *tt_instr_ldr_continue(const CONTEXT *ctx, uintptr_t cur_s
 extern "C" __attribute__((visibility("hidden"))) WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert);   /* (instrcb.cpp) */
 extern "C" WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert)
 {
-    size_t w;
-    if (!ctx || !tt_peek_word((const size_t *)ctx, &w) || !tt_peek_word((const size_t *)((const uint8_t *)ctx + sizeof *ctx - 8), &w))
+    if (!ctx) return (NTSTATUS)0xC0000005;
+    alignas(16) CONTEXT local_ctx;
+    if (!tt_seh_safe_read((uintptr_t)ctx, &local_ctx, sizeof local_ctx))
         return (NTSTATUS)0xC0000005;
     if (__builtin_expect(tt_ldr_init_host != nullptr, 0)) {
         if (CONTEXT *resume = tt_instr_ldr_continue(ctx, (uintptr_t)__builtin_frame_address(0), ddepth))
-            ctx = resume;
+            memcpy(&local_ctx, resume, sizeof local_ctx);
     }
     if (alert) { typedef NTSTATUS (WINAPI *test_t)(void); if (test_t t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert")) t(); }
-    ULONG_PTR pc;
-    memcpy(&pc, (const uint8_t *)ctx + offsetof(CONTEXT, Rip), sizeof pc);
-    tt_syscall_pc_set((uintptr_t)pc);
-    tt_RtlRestoreContext(ctx, NULL);
+    tt_RtlRestoreContext(&local_ctx, NULL);
 }
 static WINAPI NTSTATUS tt_NtRaiseException(EXCEPTION_RECORD *rec, CONTEXT *ctx, BOOLEAN first_chance)
 {
@@ -1645,6 +1670,7 @@ static WINAPI NTSTATUS tt_NtRaiseException(EXCEPTION_RECORD *rec, CONTEXT *ctx, 
     } else {
         if (tt_dbg_on && tt_dbg_exception(&local_rec, &local_ctx, false, false))
             tt_RtlRestoreContext(&local_ctx, NULL);
+        tt_log("unhandled NtRaiseException %#x at %p\n", (unsigned)local_rec.ExceptionCode, local_rec.ExceptionAddress);
         tt_exit_process((int)local_rec.ExceptionCode);
     }
     return 0;

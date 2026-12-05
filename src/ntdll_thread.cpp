@@ -14,15 +14,16 @@
  */
 #include "titania.h"
 #include <algorithm>
-#include <linux/futex.h>
 #include <string>
-#include <sys/syscall.h>
 #include <unistd.h>
 #include <vector>
 
 struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
 extern std::vector<tt_procinfo> tt_proclist(void);
-extern HANDLE tt_spawn_open(DWORD pid);
+extern HANDLE tt_spawn_open_access(DWORD pid, DWORD access);
+extern HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access);
+extern tt_object *tt_thread_object_by_id(DWORD tid);
+extern bool tt_open_process_mic(pid_t pid, DWORD *rights, bool max);
 extern bool tt_mem_writable(void *p, size_t n);
 
 namespace {
@@ -176,29 +177,14 @@ static WINAPI NTSTATUS tt_NtAlertResumeThread(HANDLE h, ULONG *prev)
     tt::Ref r;
     if (NTSTATUS st = thread_ref(h, r)) return st;
     if (!tt_process_access_ok(h, 0x2 /* THREAD_SUSPEND_RESUME */)) return ST_ACCESS_DENIED;
-    if (r->u.thread.t && !r->u.thread.t->finished) {
-        __atomic_store_n(&r->u.thread.t->alert_word, 1, __ATOMIC_RELEASE);
-        syscall(SYS_futex, &r->u.thread.t->alert_word, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0);
-    }
+    if (r->u.thread.t && !r->u.thread.t->finished)
+        tt_alert_thread(r->u.thread.t);
     API(rt, "kernel32", ResumeThread, DWORD (WINAPI *ResumeThread_t)(HANDLE));
     KeepLastError keep;
     DWORD n = rt(h);
     if (n == 0xFFFFFFFF) return last_status();
     if (prev) memcpy(prev, &n, sizeof n);
     return ST_SUCCESS;
-}
-
-static DWORD map_thread_access(DWORD access)
-{
-    DWORD r = access & ~0xF2000000u;
-    if (access & 0x80000000u) r |= 0x20048u;   /* GENERIC_READ */
-    if (access & 0x40000000u) r |= 0x20037u;   /* GENERIC_WRITE */
-    if (access & 0x20000000u) r |= 0x120002u;  /* GENERIC_EXECUTE */
-    if (access & 0x10000000u) r |= 0x1FFFFFu;  /* GENERIC_ALL */
-    if (access & 0x02000000u) r |= 0x1FFFFFu;  /* MAXIMUM_ALLOWED */
-    if (r & 0x40u) r |= 0x800u;                /* THREAD_QUERY_INFORMATION implies LIMITED */
-    if (r & 0x20u) r |= 0x400u;                /* THREAD_SET_INFORMATION implies LIMITED */
-    return r | TT_PROCESS_ACCESS_TRACKED;
 }
 
 static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD access, ULONG attrs, ULONG flags, HANDLE *out)
@@ -251,15 +237,25 @@ static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD a
     std::sort(tids.begin(), tids.end());
     tids.erase(std::unique(tids.begin(), tids.end()), tids.end());
 
-    API(ot, "kernel32", OpenThread, HANDLE (WINAPI *OpenThread_t)(DWORD, BOOL, DWORD));
-    KeepLastError keep;
-    DWORD granted = map_thread_access(access);
+    DWORD granted = tt_thread_rights(access);
     for (DWORD tid : tids) {
         if (have_prev && tid <= prev_tid) continue;
-        HANDLE h = (pid == getpid()) ? ot(access ? access : 0x40, (attrs & 2) != 0, tid) : tt_rthread_open((DWORD)pid, tid);
-        if (!h) continue;   /* exited concurrently */
+        HANDLE h = NULL;
+        if (pid == getpid()) {
+            tt_object *obj = tt_thread_object_by_id(tid);
+            if (!obj) continue;   /* exited concurrently (avoid OpenThread cross-process TID reuse) */
+            h = tt_handle_alloc_access(obj, granted);
+            if (!h) { tt_object_release(obj); return ST_NO_MEMORY; }
+        } else {
+            KeepLastError keep;
+            tt_set_last_error(0);
+            h = tt_rthread_open_access((DWORD)pid, tid, granted);
+            if (!h) {
+                if (tt_get_last_error() == ERROR_NOT_ENOUGH_MEMORY) return ST_NO_MEMORY;
+                continue;   /* exited concurrently */
+            }
+        }
         if (attrs & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
-        tt_handle_set_access(h, granted);
         memcpy(out, &h, sizeof h);
         return ST_SUCCESS;
     }
@@ -290,21 +286,19 @@ static WINAPI NTSTATUS tt_NtGetNextProcess(HANDLE process, DWORD access, ULONG a
     std::sort(pids.begin(), pids.end());
     pids.erase(std::unique(pids.begin(), pids.end()), pids.end());
 
-    API(op, "kernel32", OpenProcess, HANDLE (WINAPI *OpenProcess_t)(DWORD, BOOL, DWORD));
     KeepLastError keep;
     for (DWORD pid : pids) {
         if (have_prev && pid <= prev_pid) continue;
-        HANDLE h = NULL;
-        if (!access) {
-            h = tt_spawn_open(pid);
-            if (h) {
-                if (attrs & 2) tt_handle_set_flags(h, 1, 1);
-                tt_handle_set_access(h, TT_PROCESS_ACCESS_TRACKED);
-            }
-        } else {
-            h = op(access, (attrs & 2) != 0, pid);
+        DWORD rights = tt_process_rights(access);
+        if (access && !tt_open_process_mic((pid_t)pid, &rights, (access & 0x02000000 /* MAXIMUM_ALLOWED */) != 0))
+            continue;   /* access denied by MIC */
+        tt_set_last_error(0);
+        HANDLE h = tt_spawn_open_access(pid, rights);
+        if (!h) {
+            if (tt_get_last_error() == ERROR_NOT_ENOUGH_MEMORY) return ST_NO_MEMORY;
+            continue;   /* exited concurrently */
         }
-        if (!h) continue;   /* exited or access denied by MIC */
+        if (attrs & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
         memcpy(out, &h, sizeof h);
         return ST_SUCCESS;
     }
@@ -361,13 +355,15 @@ static WINAPI NTSTATUS tt_NtQueueApcThreadEx2(HANDLE h, HANDLE reserve, ULONG fl
     if (reserve) return ST_INVALID_HANDLE;
     return tt_NtQueueApcThread(h, fn, a1, a2, a3);
 }
-/* delivers the calling thread's queued APCs */
+/* delivers the calling thread's queued APCs and consumes its user-mode alert flag */
 static WINAPI NTSTATUS tt_NtTestAlert(void)
 {
+    tt_thread *me = tt_current();
+    bool alerted = __atomic_exchange_n(&me->user_alerted, 0, __ATOMIC_ACQ_REL) != 0;
     API(se, "kernel32", SleepEx, DWORD (WINAPI *SleepEx_t)(DWORD, BOOL));
     KeepLastError keep;
     se(0, TRUE);
-    return ST_SUCCESS;
+    return alerted ? 0x00000101 /* STATUS_ALERTED */ : ST_SUCCESS;
 }
 static WINAPI BOOL tt_QueueUserAPC2(void *fn, HANDLE thread, ULONG_PTR data, int flags)
 {

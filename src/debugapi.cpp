@@ -942,6 +942,7 @@ constexpr NTSTATUS DBG_ST_SUCCESS = 0, DBG_ST_INFO_LEN = (NTSTATUS)0xC0000004,
     DBG_ST_ACC_VIOL = (NTSTATUS)0xC0000005, DBG_ST_BAD_HANDLE = (NTSTATUS)0xC0000008,
     DBG_ST_BAD_PARAM = (NTSTATUS)0xC000000D, DBG_ST_NO_MEM = (NTSTATUS)0xC0000017,
     DBG_ST_ACC_DENIED = (NTSTATUS)0xC0000022, DBG_ST_TYPE_MIS = (NTSTATUS)0xC0000024,
+    DBG_ST_PORT_ALREADY_SET = (NTSTATUS)0xC0000048,
     DBG_ST_NOT_SUPP = (NTSTATUS)0xC00000BB, DBG_ST_PORT_NOT_SET = (NTSTATUS)0xC0000353;
 constexpr DWORD DBG_READ_EVENT = 0x0001, DBG_PROCESS_ASSIGN = 0x0002, DBG_SET_INFO = 0x0004;
 
@@ -951,13 +952,13 @@ static_assert(sizeof(DBG_CID_) == (TT_64 ? 16 : 8), "CLIENT_ID size");
 
 DWORD map_dbg_access(DWORD a)
 {
-    DWORD g = a & ~0xF2000000u;
+    DWORD g = a & 0x001F000Fu;
     if (a & 0x80000000u) g |= 0x20001u;   /* GENERIC_READ -> STANDARD_RIGHTS_READ | DEBUG_READ_EVENT */
     if (a & 0x40000000u) g |= 0x20002u;   /* GENERIC_WRITE -> STANDARD_RIGHTS_WRITE | DEBUG_PROCESS_ASSIGN */
     if (a & 0x20000000u) g |= 0x120000u;  /* GENERIC_EXECUTE */
     if (a & 0x10000000u) g |= 0x1F000Fu;  /* GENERIC_ALL */
     if (a & 0x02000000u) g |= 0x1F000Fu;  /* MAXIMUM_ALLOWED */
-    return g;
+    return g ? g : 0x00800000u /* TT_ACCESS_NONE */;
 }
 
 void drop_from_obj_locked(debug_object *d, target *t)
@@ -983,6 +984,7 @@ void dbg_obj_destroy(void *p)
         drop_from_obj_locked(d, t);
     }
     pthread_mutex_unlock(&d->mu);
+    pthread_mutex_destroy(&d->mu);
     delete d;
 }
 
@@ -996,6 +998,8 @@ NTSTATUS dbg_obj_ref(HANDLE h, DWORD need_right, tt::Ref &r, debug_object **out)
     return DBG_ST_SUCCESS;
 }
 }   /* namespace */
+
+DWORD tt_dbg_rights(DWORD access) { return map_dbg_access(access); }   /* DuplicateHandle (sync.cpp) */
 
 static WINAPI NTSTATUS tt_NtCreateDebugObject(HANDLE *out, DWORD access, const DBG_OA_ *oa, ULONG flags)
 {
@@ -1023,16 +1027,19 @@ static WINAPI NTSTATUS tt_NtCreateDebugObject(HANDLE *out, DWORD access, const D
 
 static WINAPI NTSTATUS tt_NtDebugActiveProcess(HANDLE process, HANDLE dbg_handle)
 {
+    DWORD pid = 0;
+    if (process == (HANDLE)(LONG_PTR)-1) {
+        pid = (DWORD)getpid();
+    } else {
+        tt::Ref pr = tt::handle(process, 0);
+        if (!pr) return DBG_ST_BAD_HANDLE;
+        if (pr->type != TT_OBJ_PROCESS) return DBG_ST_TYPE_MIS;
+        if (!tt_process_access_ok(process, 0x0800 /* PROCESS_SUSPEND_RESUME */)) return DBG_ST_ACC_DENIED;
+        pid = (DWORD)pr->u.process.pid;
+    }
     tt::Ref dr;
     debug_object *d = nullptr;
     if (NTSTATUS st = dbg_obj_ref(dbg_handle, DBG_PROCESS_ASSIGN, dr, &d)) return st;
-    if (process == (HANDLE)(LONG_PTR)-1) return DBG_ST_ACC_DENIED;
-    tt::Ref pr = tt::handle(process, 0);
-    if (!pr) return DBG_ST_BAD_HANDLE;
-    if (pr->type != TT_OBJ_PROCESS) return DBG_ST_TYPE_MIS;
-    DWORD pa = tt_handle_access(process);
-    if (pa && (pa & 0x0830u) != 0x0830u) return DBG_ST_ACC_DENIED; /* PROCESS_VM_READ|VM_WRITE|SUSPEND_RESUME */
-    DWORD pid = (DWORD)pr->u.process.pid;
     if (!pid || pid == (DWORD)getpid()) return DBG_ST_ACC_DENIED;
     if (!TT_64 && tt_process_is_32bit(process) == 0) return DBG_ST_NOT_SUPP;
 
@@ -1048,7 +1055,10 @@ static WINAPI NTSTATUS tt_NtDebugActiveProcess(HANDLE process, HANDLE dbg_handle
     close(sv[1]);
     if (err) {
         close(sv[0]); tt_handle_close(hp);
-        return err == ERROR_ACCESS_DENIED ? DBG_ST_ACC_DENIED : DBG_ST_BAD_PARAM;
+        if (err == ERROR_INVALID_PARAMETER) return DBG_ST_PORT_ALREADY_SET;
+        if (err == ERROR_ACCESS_DENIED) return DBG_ST_ACC_DENIED;
+        if (err == ERROR_NOT_ENOUGH_MEMORY) return DBG_ST_NO_MEM;
+        return DBG_ST_BAD_PARAM;
     }
 
     target *t = new target();

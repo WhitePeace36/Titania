@@ -1079,14 +1079,20 @@ static DWORD byid_call(tt_object *t, int op, DWORD arg, void *ctx, uint32_t size
     return err && rthread_gone(t) ? ERROR_ACCESS_DENIED : err;
 }
 HANDLE tt_spawn_open(DWORD pid);
-HANDLE tt_rthread_open(DWORD pid, DWORD tid)
+HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access)
 {
     tt_rthread_info info = {}; DWORD out;
     DWORD err = tt_hbroker_tthread((pid_t)pid, tid, TT_MT_INFO, 0, NULL, 0, 0, &out, &info, NULL, NULL);
     if (err || info.ended) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* not a (live) thread of a Titania process */
+    tt_set_last_error(0);
     HANDLE ph = tt_spawn_open(pid);
     tt::Ref po = ph ? tt::handle(ph, TT_OBJ_PROCESS) : tt::Ref();
-    if (!po) { if (ph) tt_handle_close(ph); tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (!po) {
+        DWORD se = tt_get_last_error();
+        if (ph) tt_handle_close(ph);
+        tt_set_last_error(se == ERROR_NOT_ENOUGH_MEMORY ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
     extern int tt_process_is_32bit(HANDLE h);
     int is32 = tt_process_is_32bit(ph);
     tt_object *t = tt_object_new(TT_OBJ_THREAD);
@@ -1100,10 +1106,11 @@ HANDLE tt_rthread_open(DWORD pid, DWORD tid)
         monitor_start();
         monitor_add_thread(t);
     }
-    HANDLE h = tt_handle_alloc(t);
+    HANDLE h = tt_handle_alloc_access(t, access);
     if (!h) { tt_object_release(t); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
     return h;
 }
+HANDLE tt_rthread_open(DWORD pid, DWORD tid) { return tt_rthread_open_access(pid, tid, 0); }
 void tt_rthread_set_ended(tt_object *t, DWORD code) { if (t->type == TT_OBJ_THREAD && !t->u.thread.t) rthread_signal(t, code); }
 BOOL tt_rthread_context_machine(tt_object *t, void *c, uint32_t size, uint32_t machine, bool set)
 {
@@ -1313,24 +1320,37 @@ uint64_t tt_spawn_peb(HANDLE h, DWORD pid)
     }
 }
 /* our own children share their exit page; any other live process gets a pidfd-backed handle */
-HANDLE tt_spawn_open(DWORD pid)
+HANDLE tt_spawn_open_access(DWORD pid, DWORD access)
 {
     if (pid == (DWORD)getpid()) {   /* a real handle to ourselves (never signalled while we run; inheritable) */
         tt_object *o = tt_object_new(TT_OBJ_PROCESS);
         o->u.process.pid = getpid(); o->u.process.pidfd = pidfd_open(getpid()); o->u.process.status = STILL_ACTIVE_;
-        return tt_handle_alloc(o);
+        HANDLE h = tt_handle_alloc_access(o, access);
+        if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
+        return h;
     }
     {
         tt::ScopedLock l(children_lock);
-        for (tt_object *c : children) if ((DWORD)c->u.process.pid == pid && !c->u.process.exited) { __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL); return tt_handle_alloc(c); }
+        for (tt_object *c : children) if ((DWORD)c->u.process.pid == pid && !c->u.process.exited) {
+            __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
+            HANDLE h = tt_handle_alloc_access(c, access);
+            if (!h) { tt_object_release(c); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
+            return h;
+        }
     }
     int fd = pidfd_open((pid_t)pid);
-    if (fd < 0) return NULL;
+    if (fd < 0) {
+        tt_set_last_error(errno == ENOMEM || errno == EMFILE || errno == ENFILE ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
     tt_object *o = tt_object_new(TT_OBJ_PROCESS);
     o->u.process.pid = (pid_t)pid; o->u.process.pidfd = fd; o->u.process.status = STILL_ACTIVE_; o->u.process.ppid = parent_of((pid_t)pid);
     monitor_add(o);
-    return tt_handle_alloc(o);
+    HANDLE h = tt_handle_alloc_access(o, access);
+    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
+    return h;
 }
+HANDLE tt_spawn_open(DWORD pid) { return tt_spawn_open_access(pid, 0); }
 
 /* ================================================================== job objects */
 

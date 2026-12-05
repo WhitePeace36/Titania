@@ -988,11 +988,18 @@ static void *sys_stub(size_t slot, DWORD n, int args)
 #endif
 }
 
-static volatile int sys_raise_caught;
+static volatile int sys_raise_caught, sys_raise_want_tf, sys_raise_steps;
 static LONG CALLBACK sys_raise_veh(EXCEPTION_POINTERS *ep)
 {
     if (ep && ep->ExceptionRecord && ep->ExceptionRecord->ExceptionCode == 0xE0005678u) {
-        sys_raise_caught = 1;
+        sys_raise_caught++;
+        if (sys_raise_want_tf && ep->ContextRecord)
+            ep->ContextRecord->EFlags |= 0x100u;   /* TF: exercises tt_restore_context_iret + SUD selector update (H1) */
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (sys_raise_want_tf && ep && ep->ExceptionRecord && ep->ExceptionRecord->ExceptionCode == 0x80000004u /* STATUS_SINGLE_STEP */) {
+        sys_raise_steps++;
+        if (ep->ContextRecord) ep->ContextRecord->EFlags &= ~0x100u;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     return EXCEPTION_CONTINUE_SEARCH;
@@ -1099,17 +1106,20 @@ static void test_p1_6_syscalls(void)
     CHECKX(sCioEx(NULL, NULL, &iosb), ST_INVALID_HANDLE);
 
     /* Direct syscall dispatch: NtRaiseException (0x0168, 3 args), NtCreateDebugObject (0x00a6, 4 args),
-     * NtRemoveProcessDebug (0x0173, 2 args), NtDebugActiveProcess (0x00ce, 2 args), NtDebugContinue (0x00cf, 3 args) */
+     * NtRemoveProcessDebug (0x0173, 2 args), NtDebugActiveProcess (0x00ce, 2 args),
+     * NtDebugContinue (0x00cf, 3 args), NtSetInformationDebugObject (0x0197, 5 args) */
     typedef struct { HANDLE UniqueProcess, UniqueThread; } CID_S;
     typedef NTSTATUS (WINAPI *raise_t)(EXCEPTION_RECORD *, CONTEXT *, BOOLEAN);
     typedef NTSTATUS (WINAPI *cdbg_t)(HANDLE *, ACCESS_MASK, void *, ULONG);
     typedef NTSTATUS (WINAPI *rdbg_t)(HANDLE, HANDLE);
     typedef NTSTATUS (WINAPI *dcont_t)(HANDLE, CID_S *, NTSTATUS);
+    typedef NTSTATUS (WINAPI *sdbg_t)(HANDLE, ULONG, void *, ULONG, ULONG *);
     raise_t sRaise = (raise_t)sys_stub(42, 0x0168, 3);
     cdbg_t sCdbg = (cdbg_t)sys_stub(43, 0x00a6, 4);
     rdbg_t sRdbg = (rdbg_t)sys_stub(44, 0x0173, 2);
     rdbg_t sAdbg = (rdbg_t)sys_stub(45, 0x00ce, 2);
     dcont_t sDcont = (dcont_t)sys_stub(46, 0x00cf, 3);
+    sdbg_t sSdbg = (sdbg_t)sys_stub(47, 0x0197, 5);
 
     CHECKX(sRaise(NULL, NULL, TRUE), (NTSTATUS)0xC0000005);
     void *veh = AddVectoredExceptionHandler(1, sys_raise_veh);
@@ -1118,16 +1128,27 @@ static void test_p1_6_syscalls(void)
         EXCEPTION_RECORD rec; memset(&rec, 0, sizeof rec);
         rec.ExceptionCode = 0xE0005678u;
         CONTEXT ctx; memset(&ctx, 0, sizeof ctx);
-        sys_raise_caught = 0;
+        sys_raise_caught = 0; sys_raise_want_tf = 0; sys_raise_steps = 0;
         RtlCaptureContext(&ctx);
         if (!sys_raise_caught) sRaise(&rec, &ctx, TRUE);
         CHECK(sys_raise_caught == 1);
+
+        /* H1 + L6: Direct syscall NtRaiseException -> VEH sets TF -> tt_restore_context_iret ->
+         * single-step fires AND SUD selector is restored so the next direct syscall succeeds */
+        sys_raise_caught = 0; sys_raise_want_tf = 1; sys_raise_steps = 0;
+        RtlCaptureContext(&ctx);
+        if (!sys_raise_caught) sRaise(&rec, &ctx, TRUE);
+        sys_raise_want_tf = 0;
+        CHECK(sys_raise_caught == 1 && sys_raise_steps == 1);
         RemoveVectoredExceptionHandler(veh);
     }
     HANDLE dbg = NULL;
     CHECKX(sCdbg(&dbg, 0x1F000F, NULL, 0), ST_SUCCESS);
     CHECK(dbg != NULL);
     if (dbg) {
+        ULONG dflag = 0, drlen = 99;
+        CHECKX(sSdbg(dbg, 1 /* DebugObjectFlagsInformation */, &dflag, sizeof dflag, &drlen), ST_SUCCESS);
+        CHECK(drlen == 0);
         CHECKX(sRdbg(GetCurrentProcess(), dbg), (NTSTATUS)0xC0000353);
         CHECKX(sAdbg(GetCurrentProcess(), dbg), (NTSTATUS)0xC0000022);
         CID_S cid = { (HANDLE)(ULONG_PTR)GetCurrentProcessId(), (HANDLE)(ULONG_PTR)GetCurrentThreadId() };
