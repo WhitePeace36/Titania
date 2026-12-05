@@ -48,12 +48,27 @@ typedef struct _SIP_CAP_SET_V3_T {
     DWORD dwFlags;
 } SIP_CAP_SET_V3_T;
 
+typedef struct _SIP_ADD_NEWPROVIDER_V2_T {
+    DWORD cbStruct;
+    GUID *pgSubject;
+    WCHAR *pwszDLLFileName;
+    WCHAR *pwszMagicNumber;
+    WCHAR *pwszIsFunctionName;
+    WCHAR *pwszGetFuncName;
+    WCHAR *pwszPutFuncName;
+    WCHAR *pwszCreateFuncName;
+    WCHAR *pwszVerifyFuncName;
+    WCHAR *pwszRemoveFuncName;
+    WCHAR *pwszIsFunctionNameFmt2;
+    WCHAR *pwszGetCapFuncName;
+} SIP_ADD_NEWPROVIDER_V2_T;
+
 typedef struct _CERT_VIEWPROPERTIES_STRUCT_A_T {
     DWORD dwSize; HWND hwndParent; HINSTANCE hInstance; DWORD dwFlags;
     LPCSTR szTitle; PCCERT_CONTEXT pCertContext; LPSTR *arrayPurposes; DWORD cArrayPurposes;
     DWORD cRootStores; HCERTSTORE *rghstoreRoots; DWORD cStores; HCERTSTORE *rghstoreCAs;
     DWORD cTrustStores; HCERTSTORE *rghstoreTrust; HCRYPTPROV hprov;
-    DWORD lCustData; DWORD dwPad; LPCSTR szHelpFileName; DWORD dwHelpId;
+    LPARAM lCustData; DWORD dwPad; LPCSTR szHelpFileName; DWORD dwHelpId;
     DWORD nStartPage; DWORD cArrayPropSheetPages; void *arrayPropSheetPages;
 } CERT_VIEWPROPERTIES_STRUCT_A_T;
 
@@ -62,7 +77,7 @@ typedef struct _CERT_VIEWPROPERTIES_STRUCT_W_T {
     LPCWSTR szTitle; PCCERT_CONTEXT pCertContext; LPSTR *arrayPurposes; DWORD cArrayPurposes;
     DWORD cRootStores; HCERTSTORE *rghstoreRoots; DWORD cStores; HCERTSTORE *rghstoreCAs;
     DWORD cTrustStores; HCERTSTORE *rghstoreTrust; HCRYPTPROV hprov;
-    DWORD lCustData; DWORD dwPad; LPCWSTR szHelpFileName; DWORD dwHelpId;
+    LPARAM lCustData; DWORD dwPad; LPCWSTR szHelpFileName; DWORD dwHelpId;
     DWORD nStartPage; DWORD cArrayPropSheetPages; void *arrayPropSheetPages;
 } CERT_VIEWPROPERTIES_STRUCT_W_T;
 
@@ -165,10 +180,85 @@ static BOOL start_http_server(LoopbackHttp *s, HANDLE *th)
 
 static void stop_http_server(LoopbackHttp *s, HANDLE th)
 {
-    s->stop = 1;
-    closesocket(s->listen_sock);
+    InterlockedExchange(&s->stop, 1);
     WaitForSingleObject(th, 3000);
     CloseHandle(th);
+    closesocket(s->listen_sock);
+}
+
+/* Sign an encoded CTL (PKCS_CTL DER) into a real signed PKCS#7 catalog using fx_leaf_pfx */
+static BOOL sign_ctl_der_with_pfx(const BYTE *ctl_der, DWORD ctl_len, BYTE **out_p7, DWORD *out_len)
+{
+    CRYPT_DATA_BLOB pfx = { sizeof fx_leaf_pfx, (BYTE *)fx_leaf_pfx };
+    HCERTSTORE st = PFXImportCertStore(&pfx, L"titania", PKCS12_NO_PERSIST_KEY);
+    if (!st) return FALSE;
+    PCCERT_CONTEXT signer = NULL;
+    HCRYPTPROV_OR_NCRYPT_KEY_HANDLE hkey = 0;
+    DWORD keyspec = 0;
+    BOOL must_free = FALSE;
+    while ((signer = CertEnumCertificatesInStore(st, signer)) != NULL) {
+        if (CryptAcquireCertificatePrivateKey(signer, CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG | CRYPT_ACQUIRE_SILENT_FLAG, NULL, &hkey, &keyspec, &must_free))
+            break;
+    }
+    if (!signer) { CertCloseStore(st, 0); return FALSE; }
+
+    /* Include signingTime auth attr so CryptMsgOpenToEncode emits Authenticode authenticatedAttributes
+     * (contentType + messageDigest + signingTime), matching signtool / Windows catalogs. */
+    FILETIME ft_now; GetSystemTimeAsFileTime(&ft_now);
+    BYTE st_der[64]; DWORD st_len = sizeof st_der;
+    CRYPT_ATTR_BLOB st_blob = { 0, st_der };
+    CRYPT_ATTRIBUTE auth_attr;
+    memset(&auth_attr, 0, sizeof auth_attr);
+    if (CryptEncodeObjectEx(X509_ASN_ENCODING, szOID_RSA_signingTime, &ft_now, 0, NULL, st_der, &st_len)) {
+        st_blob.cbData = st_len;
+        auth_attr.pszObjId = (LPSTR)szOID_RSA_signingTime;
+        auth_attr.cValue = 1;
+        auth_attr.rgValue = &st_blob;
+    }
+
+    CMSG_SIGNER_ENCODE_INFO sei;
+    memset(&sei, 0, sizeof sei);
+    sei.cbSize = sizeof sei;
+    sei.pCertInfo = signer->pCertInfo;
+    sei.hCryptProv = hkey;
+    sei.dwKeySpec = keyspec;
+    sei.HashAlgorithm.pszObjId = (LPSTR)szOID_NIST_sha256;
+    if (auth_attr.cValue) {
+        sei.cAuthAttr = 1;
+        sei.rgAuthAttr = &auth_attr;
+    }
+
+    CERT_BLOB certs[1] = { { signer->cbCertEncoded, signer->pbCertEncoded } };
+    CMSG_SIGNED_ENCODE_INFO smi;
+    memset(&smi, 0, sizeof smi);
+    smi.cbSize = sizeof smi;
+    smi.cSigners = 1;
+    smi.rgSigners = &sei;
+    smi.cCertEncoded = 1;
+    smi.rgCertEncoded = certs;
+
+    HCRYPTMSG msg = CryptMsgOpenToEncode(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, CMSG_SIGNED, &smi, (LPSTR)szOID_CTL, NULL);
+    BOOL ok = FALSE;
+    if (msg && CryptMsgUpdate(msg, ctl_der, ctl_len, TRUE)) {
+        DWORD need = 0;
+        if (CryptMsgGetParam(msg, CMSG_CONTENT_PARAM, 0, NULL, &need) && need) {
+            BYTE *buf = (BYTE *)malloc(need);
+            if (buf && CryptMsgGetParam(msg, CMSG_CONTENT_PARAM, 0, buf, &need)) {
+                *out_p7 = buf;
+                *out_len = need;
+                ok = TRUE;
+            } else {
+                free(buf);
+            }
+        }
+    }
+    if (msg) CryptMsgClose(msg);
+    if (must_free && hkey) {
+        if (keyspec != CERT_NCRYPT_KEY_SPEC) CryptReleaseContext(hkey, 0);
+    }
+    CertFreeCertificateContext(signer);
+    CertCloseStore(st, 0);
+    return ok;
 }
 
 /* ---- Test 1 & 2: Catalog parsing, creation, persistence & CryptCATAdmin* ---- */
@@ -279,8 +369,13 @@ static void test_catalogs(const WCHAR *tmp_dir, const WCHAR *self_exe)
     CHECK(CryptCATEnumerateCatAttr(hre, eca) == NULL, "EnumerateCatAttr end");
     CHECK(CryptCATClose(hre), "close reopened cat1");
 
-    /* Path traversal rejection in Add/Remove/Resolve */
-    static const WCHAR *bad_names[] = { L"../evil.cat", L"..\\evil.cat", L"sub\\a.cat", L"sub/a.cat", L"C:evil.cat", L"..", L"." };
+    /* L2: CryptCATOpen(CRYPTCAT_OPEN_EXISTING) on a non-catalog file must fail */
+    SetLastError(0);
+    HANDLE bad_plain_cat = CryptCATOpen(plain, CRYPTCAT_OPEN_EXISTING, 0, 0, 0);
+    CHECK(bad_plain_cat == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_DATA, "open non-catalog plain.txt fails");
+
+    /* Path traversal & dotfile rejection in Add/Remove/Resolve (N4) */
+    static const WCHAR *bad_names[] = { L"../evil.cat", L"..\\evil.cat", L"sub\\a.cat", L"sub/a.cat", L"C:evil.cat", L"..", L".", L".hidden.cat" };
     CATALOG_INFO ci;
     for (unsigned i = 0; i < sizeof bad_names / sizeof bad_names[0]; i++) {
         SetLastError(0);
@@ -303,15 +398,32 @@ static void test_catalogs(const WCHAR *tmp_dir, const WCHAR *self_exe)
     memset(&ci, 0, sizeof ci); ci.cbStruct = sizeof ci;
     CHECK(CryptCATCatalogInfoFromContext(hci1, &ci, 0) && wcsstr(ci.wszCatalogFile, L"tt316_a.cat") != NULL &&
           wcsstr(ci.wszCatalogFile, L"{F750E6C3-38EE-11D1-85E5-00C04FC295EE}") != NULL, "CatalogInfoFromContext '%ls'", ci.wszCatalogFile);
+    /* H1: The Win32 CatRoot path returned by CatalogInfoFromContext must open directly via CreateFileW and CryptCATOpen */
+    HANDLE hcat_direct = CreateFileW(ci.wszCatalogFile, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(hcat_direct != INVALID_HANDLE_VALUE, "H1: CreateFileW opens CatRoot path '%ls'", ci.wszCatalogFile);
+    if (hcat_direct != INVALID_HANDLE_VALUE) CloseHandle(hcat_direct);
+    HANDLE hcat_open_cr = CryptCATOpen(ci.wszCatalogFile, CRYPTCAT_OPEN_EXISTING, 0, 0, 0);
+    CHECK(hcat_open_cr != INVALID_HANDLE_VALUE && CryptCATEnumerateMember(hcat_open_cr, NULL) != NULL,
+          "H1: CryptCATOpen opens CatRoot path '%ls'", ci.wszCatalogFile);
+    if (hcat_open_cr != INVALID_HANDLE_VALUE) CryptCATClose(hcat_open_cr);
+
     /* Bad cbStruct must fail */
     ci.cbStruct = 4;
     CHECK(!CryptCATCatalogInfoFromContext(hci1, &ci, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "CatalogInfo bad cbStruct");
 
-    /* ResolveCatalogPath */
+    /* ResolveCatalogPath + H1: must open directly via CreateFileW */
     memset(&ci, 0, sizeof ci); ci.cbStruct = sizeof ci;
     CHECK(CryptCATAdminResolveCatalogPath(admin1, (WCHAR *)L"tt316_a.cat", &ci, 0) &&
           wcsstr(ci.wszCatalogFile, L"CatRoot\\{F750E6C3-38EE-11D1-85E5-00C04FC295EE}\\tt316_a.cat") != NULL,
           "ResolveCatalogPath '%ls'", ci.wszCatalogFile);
+    hcat_direct = CreateFileW(ci.wszCatalogFile, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(hcat_direct != INVALID_HANDLE_VALUE, "H1: CreateFileW opens ResolveCatalogPath '%ls'", ci.wszCatalogFile);
+    if (hcat_direct != INVALID_HANDLE_VALUE) CloseHandle(hcat_direct);
+
+    /* H1: Case-insensitive overwrite on ext4 (TT316_A.CAT replaces tt316_a.cat without creating duplicate) */
+    HCATINFO hci_ci = CryptCATAdminAddCatalog(admin1, cat1, (WCHAR *)L"TT316_A.CAT", 0);
+    CHECK(hci_ci != NULL, "H1: case-insensitive AddCatalog overwrite");
+    if (hci_ci) CHECK(CryptCATAdminReleaseCatalogContext(admin1, hci_ci, 0), "release ci overwrite ctx");
 
     CHECK(CryptCATAdminReleaseCatalogContext(admin1, hci1, 0), "ReleaseCatalogContext 1");
     CHECK(CryptCATAdminReleaseCatalogContext(admin1, hci2, 0), "ReleaseCatalogContext 2");
@@ -354,11 +466,148 @@ static void test_catalogs(const WCHAR *tmp_dir, const WCHAR *self_exe)
         CHECK(CryptCATAdminReleaseCatalogContext(admin1, hci_auto, 0), "release auto catalog");
     }
 
-    /* Remove installed catalogs & verify gone */
-    CHECK(CryptCATAdminRemoveCatalog(admin1, L"tt316_a.cat", 0), "RemoveCatalog a");
+    /* Remove installed catalogs (including case-insensitive removal on ext4) & verify gone */
+    CHECK(CryptCATAdminRemoveCatalog(admin1, L"TT316_A.CAT", 0), "H1: case-insensitive RemoveCatalog a");
     CHECK(CryptCATAdminRemoveCatalog(admin1, L"tt316_b.cat", 0), "RemoveCatalog b");
     CHECK(!CryptCATAdminRemoveCatalog(admin1, L"tt316_a.cat", 0) && GetLastError() == ERROR_FILE_NOT_FOUND, "RemoveCatalog already gone");
     CHECK(CryptCATAdminEnumCatalogFromHash(admin2, sha256, 32, 0, NULL) == NULL && GetLastError() == ERROR_NOT_FOUND, "hash gone after remove");
+
+    /* H2 & H6: WinVerifyTrust(WTD_CHOICE_CATALOG) with real signed SHA-256 v2 catalog + hWVTStateData + wt_add_* */
+    WCHAR signed_cat[MAX_PATH];
+    swprintf(signed_cat, MAX_PATH, L"%ls\\signed_v2.cat", tmp_dir);
+    /* Extract inner CTL from cat2 (SHA-256 v2 catalog with member "member2") and sign it */
+    HANDLE hcat2_f = CreateFileW(cat2, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    BYTE cat2_raw[8192]; DWORD cat2_sz = 0;
+    BOOL read_ok = hcat2_f != INVALID_HANDLE_VALUE && ReadFile(hcat2_f, cat2_raw, sizeof cat2_raw, &cat2_sz, NULL);
+    if (hcat2_f != INVALID_HANDLE_VALUE) CloseHandle(hcat2_f);
+    CHECK(read_ok && cat2_sz > 16, "read cat2 bytes");
+    PCCTL_CONTEXT cat2_ctl = read_ok ? CertCreateCTLContext(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, cat2_raw, cat2_sz) : NULL;
+    CHECK(cat2_ctl != NULL && cat2_ctl->pbCtlContent && cat2_ctl->cbCtlContent > 0, "decode cat2 CTL");
+    BYTE *signed_p7 = NULL; DWORD signed_p7_len = 0;
+    CHECK(cat2_ctl && sign_ctl_der_with_pfx(cat2_ctl->pbCtlContent, cat2_ctl->cbCtlContent, &signed_p7, &signed_p7_len),
+          "sign v2 catalog with PFX");
+    if (cat2_ctl) CertFreeCTLContext(cat2_ctl);
+    if (signed_p7) {
+        CHECK(write_all(signed_cat, signed_p7, signed_p7_len), "write signed_v2.cat");
+        GUID act = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        WINTRUST_CATALOG_INFO wci;
+        WINTRUST_DATA wtd;
+
+        /* H2.1: Invalid cbStruct must fail */
+        memset(&wci, 0, sizeof wci); memset(&wtd, 0, sizeof wtd);
+        wci.cbStruct = 4;
+        wci.pcwszCatalogFilePath = signed_cat;
+        wtd.cbStruct = sizeof wtd; wtd.dwUIChoice = WTD_UI_NONE; wtd.dwUnionChoice = WTD_CHOICE_CATALOG;
+        wtd.pCatalog = &wci; wtd.dwStateAction = WTD_STATEACTION_IGNORE;
+        CHECK(WinVerifyTrust(NULL, &act, &wtd) == E_INVALIDARG, "H2: WinVerifyTrust catalog bad cbStruct");
+
+        /* H2.2: Missing/unreadable member file & no hash MUST NOT return ERROR_SUCCESS */
+        memset(&wci, 0, sizeof wci); memset(&wtd, 0, sizeof wtd);
+        wci.cbStruct = sizeof wci;
+        wci.pcwszCatalogFilePath = signed_cat;
+        wci.pcwszMemberFilePath = L"C:\\no_such_member_file_316.exe";
+        wtd.cbStruct = sizeof wtd; wtd.dwUIChoice = WTD_UI_NONE; wtd.dwUnionChoice = WTD_CHOICE_CATALOG;
+        wtd.pCatalog = &wci; wtd.dwStateAction = WTD_STATEACTION_IGNORE;
+        LONG r_missing = WinVerifyTrust(NULL, &act, &wtd);
+        CHECK(r_missing == (LONG)TRUST_E_SUBJECT_FORM_UNKNOWN, "H2: missing member file rejected (%#lx)", r_missing);
+
+        /* H2.3: Empty member spec (no file, no handle, no hash) MUST fail */
+        wci.pcwszMemberFilePath = NULL;
+        LONG r_none = WinVerifyTrust(NULL, &act, &wtd);
+        CHECK(r_none == (LONG)TRUST_E_SUBJECT_FORM_UNKNOWN, "H2: unspecified member rejected (%#lx)", r_none);
+
+        /* H2.4: Wrong member file (plain.txt) -> TRUST_E_BAD_DIGEST */
+        wci.pcwszMemberFilePath = plain;
+        LONG r_wrong = WinVerifyTrust(NULL, &act, &wtd);
+        CHECK(r_wrong == (LONG)TRUST_E_BAD_DIGEST, "H2: wrong member file rejected (%#lx)", r_wrong);
+
+        /* H2.5: Wrong pcwszMemberTag -> TRUST_E_BAD_DIGEST even with matching file */
+        wci.pcwszMemberFilePath = self_exe;
+        wci.pcwszMemberTag = L"WRONG_TAG";
+        LONG r_badtag = WinVerifyTrust(NULL, &act, &wtd);
+        CHECK(r_badtag == (LONG)TRUST_E_BAD_DIGEST, "H2: wrong member tag rejected (%#lx)", r_badtag);
+
+        /* H2.6: Matching SHA-256 v2 catalog + matching pcwszMemberTag + WTD_STATEACTION_VERIFY */
+        wci.pcwszMemberTag = L"member2";
+        wtd.dwStateAction = WTD_STATEACTION_VERIFY;
+        wtd.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+        LONG r_ok = WinVerifyTrust(NULL, &act, &wtd);
+        /* Digest + signature verify cleanly; test PFX cert is untrusted root / leaf usage -> NOT BAD_DIGEST and NOT NOSIGNATURE */
+        CHECK(r_ok != (LONG)TRUST_E_BAD_DIGEST && r_ok != (LONG)TRUST_E_NOSIGNATURE && r_ok != (LONG)TRUST_E_SUBJECT_FORM_UNKNOWN,
+              "H2: SHA-256 v2 catalog member+sig verified (chain verdict=%#lx)", r_ok);
+        CHECK(wtd.hWVTStateData != NULL, "H2: WTD_STATEACTION_VERIFY populated hWVTStateData");
+
+        /* H6: Call WintrustLoadFunctionPointers chain callbacks on REAL wvt_state PROV_DATA (no realloc crash!) */
+        CRYPT_PROVIDER_DATA *pd = WTHelperProvDataFromStateData(wtd.hWVTStateData);
+        CHECK(pd != NULL && pd->dwSubjectChoice == 2 && pd->csSigners == 1 && pd->chStores >= 1,
+              "H2/H6: WTHelperProvDataFromStateData populated for catalog");
+        if (pd) {
+            CRYPT_PROVIDER_FUNCTIONS pf;
+            memset(&pf, 0, sizeof pf); pf.cbStruct = sizeof pf;
+            CHECK(WintrustLoadFunctionPointers(&act, &pf) && pf.pfnAddStore2Chain && pf.pfnAddSgnr2Chain &&
+                  pf.pfnAddCert2Chain && pf.pfnAddPrivData2Chain, "H6: load chain callbacks");
+            /* mingw-w64's wintrust.h omits WINAPI on PFN_CPD_* / PFN_PROVIDER_* typedefs, whereas
+             * Windows SDK (and Titania) use WINAPI (__stdcall on i386). Cast explicitly to Windows ABI. */
+            typedef BOOL (WINAPI *pfn_add_store_t)(CRYPT_PROVIDER_DATA *, HCERTSTORE);
+            typedef BOOL (WINAPI *pfn_add_sgnr_t)(CRYPT_PROVIDER_DATA *, BOOL, DWORD, CRYPT_PROVIDER_SGNR *);
+            typedef BOOL (WINAPI *pfn_add_cert_t)(CRYPT_PROVIDER_DATA *, DWORD, BOOL, DWORD, PCCERT_CONTEXT);
+            typedef BOOL (WINAPI *pfn_add_priv_t)(CRYPT_PROVIDER_DATA *, CRYPT_PROVIDER_PRIVDATA *);
+            typedef BOOL (WINAPI *pfn_cert_chk_t)(CRYPT_PROVIDER_DATA *, DWORD, BOOL, DWORD);
+            pfn_add_store_t fnAddStore = (pfn_add_store_t)(void *)pf.pfnAddStore2Chain;
+            pfn_add_sgnr_t  fnAddSgnr  = (pfn_add_sgnr_t)(void *)pf.pfnAddSgnr2Chain;
+            pfn_add_cert_t  fnAddCert  = (pfn_add_cert_t)(void *)pf.pfnAddCert2Chain;
+            pfn_add_priv_t  fnAddPriv  = (pfn_add_priv_t)(void *)pf.pfnAddPrivData2Chain;
+            pfn_cert_chk_t  fnCertChk  = (pfn_cert_chk_t)(void *)pf.pfnCertCheckPolicy;
+
+            HCERTSTORE extra_st = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+            PCCERT_CONTEXT extra_c = CertCreateCertificateContext(X509_ASN_ENCODING, fx_root_der, sizeof fx_root_der);
+            /* Invalid store handle rejected */
+            CHECK(!fnAddStore(pd, (HCERTSTORE)(ULONG_PTR)0x1234) && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "H6: AddStore2Chain rejects bogus store");
+            DWORD old_stores = pd->chStores;
+            CHECK(fnAddStore(pd, extra_st) && pd->chStores == old_stores + 1, "H6: AddStore2Chain on wvt_state");
+            CRYPT_PROVIDER_SGNR new_sg;
+            memset(&new_sg, 0, sizeof new_sg); new_sg.cbStruct = sizeof new_sg;
+            CHECK(fnAddSgnr(pd, FALSE, 0, &new_sg) && pd->csSigners == 2, "H6: AddSgnr2Chain on wvt_state");
+            CHECK(fnAddSgnr(pd, TRUE, 0, &new_sg) && pd->pasSigners[0].csCounterSigners == 1, "H6: AddSgnr2Chain countersigner");
+            DWORD old_certs = pd->pasSigners[0].csCertChain;
+            CHECK(fnAddCert(pd, 0, FALSE, 0, extra_c) && pd->pasSigners[0].csCertChain == old_certs + 1,
+                  "H6: AddCert2Chain on wvt_state");
+            CHECK(fnAddCert(pd, 0, TRUE, 0, extra_c) && pd->pasSigners[0].pasCounterSigners[0].csCertChain == 1,
+                  "H6: AddCert2Chain on countersigner");
+            CRYPT_PROVIDER_PRIVDATA priv;
+            memset(&priv, 0, sizeof priv); priv.cbStruct = sizeof priv; priv.gProviderID = act;
+            CHECK(fnAddPriv(pd, &priv) && pd->csProvPrivData == 1, "H6: AddPrivData2Chain on wvt_state");
+            /* L4: SoftpubCheckCert honors fCounterSignerChain */
+            pd->pasSigners[0].pasCounterSigners[0].dwError = TRUST_E_BAD_DIGEST;
+            CHECK(!fnCertChk(pd, 0, TRUE, 0), "L4: SoftpubCheckCert checks countersigner dwError");
+            pd->pasSigners[0].pasCounterSigners[0].dwError = 0;
+            CHECK(fnCertChk(pd, 0, TRUE, 0), "L4: SoftpubCheckCert countersigner OK");
+            CertFreeCertificateContext(extra_c);
+            CertCloseStore(extra_st, 0);
+        }
+        wtd.dwStateAction = WTD_STATEACTION_CLOSE;
+        CHECK(WinVerifyTrust(NULL, &act, &wtd) == 0 && wtd.hWVTStateData == NULL, "H6: WTD_STATEACTION_CLOSE frees grown wvt_state");
+
+        /* H2.7: pcCatalogContext (without pcwszCatalogFilePath) */
+        PCCTL_CONTEXT signed_ctl = CertCreateCTLContext(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, signed_p7, signed_p7_len);
+        CHECK(signed_ctl != NULL, "CertCreateCTLContext for signed_v2.cat");
+        if (signed_ctl) {
+            memset(&wci, 0, sizeof wci); memset(&wtd, 0, sizeof wtd);
+            wci.cbStruct = sizeof wci;
+            wci.pcCatalogContext = signed_ctl;
+            wci.pcwszMemberFilePath = self_exe;
+            wci.pcwszMemberTag = L"member2";
+            wtd.cbStruct = sizeof wtd; wtd.dwUIChoice = WTD_UI_NONE; wtd.dwUnionChoice = WTD_CHOICE_CATALOG;
+            wtd.pCatalog = &wci; wtd.dwStateAction = WTD_STATEACTION_IGNORE; wtd.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+            LONG r_ctx = WinVerifyTrust(NULL, &act, &wtd);
+            CHECK(r_ctx != (LONG)TRUST_E_BAD_DIGEST && r_ctx != (LONG)TRUST_E_NOSIGNATURE && r_ctx != (LONG)TRUST_E_SUBJECT_FORM_UNKNOWN,
+                  "H2: WinVerifyTrust via pcCatalogContext (%#lx)", r_ctx);
+            CertFreeCTLContext(signed_ctl);
+        }
+        free(signed_p7);
+        DeleteFileW(signed_cat);
+    }
 
     CHECK(CryptCATAdminReleaseContext(admin1, 0), "ReleaseContext 1");
     CHECK(CryptCATAdminReleaseContext(admin2, 0), "ReleaseContext 2");
@@ -445,11 +694,56 @@ static void test_sip(const WCHAR *tmp_dir, const WCHAR *self_exe)
     caps.cbSize = 4;
     CHECK(pGetCapsWt && !pGetCapsWt(&si, &caps) && GetLastError() == ERROR_INVALID_PARAMETER, "CryptSIPGetCaps bad cbSize");
 
-    /* CryptSIPAddProvider / CryptSIPRemoveProvider */
+    /* L6: Unsigned PE with size % 8 != 0 exercises 8-byte zero-padding in pe_image_hash_any */
+    HANDLE h_unalign = CreateFileW(pe_copy, FILE_APPEND_DATA, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(h_unalign != INVALID_HANDLE_VALUE, "open pe_copy for unaligned append");
+    if (h_unalign != INVALID_HANDLE_VALUE) {
+        BYTE tail3[3] = { 0x11, 0x22, 0x33 }; DWORD w3 = 0;
+        CHECK(WriteFile(h_unalign, tail3, 3, &w3, NULL) && w3 == 3, "append 3 bytes for size%8!=0");
+        CloseHandle(h_unalign);
+    }
+    DWORD cb_uind = 0;
+    CHECK(CryptSIPCreateIndirectData(&si, &cb_uind, NULL) && cb_uind > sizeof(SIP_INDIRECT_DATA), "unaligned PE create indirect size");
+    SIP_INDIRECT_DATA *uind = (SIP_INDIRECT_DATA *)calloc(1, cb_uind);
+    CHECK(CryptSIPCreateIndirectData(&si, &cb_uind, uind), "unaligned PE create indirect");
+    CHECK(CryptSIPPutSignedDataMsg(&si, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, &idx, sizeof fake_sig, fake_sig), "unaligned PE PutSignedDataMsg");
+    CHECK(CryptSIPVerifyIndirectData(&si, uind), "L6: unaligned PE VerifyIndirectData matches after PutSignedDataMsg");
+    free(uind);
+
+    /* M2: Overflowing e_lfanew (0xFFFFFFA0) & NumberOfRvaAndSizes < 5 must fail cleanly without crash/OOB */
+    WCHAR bad_pe[MAX_PATH], small_rva_pe[MAX_PATH];
+    swprintf(bad_pe, MAX_PATH, L"%ls\\bad_lfanew.exe", tmp_dir);
+    swprintf(small_rva_pe, MAX_PATH, L"%ls\\small_rva.exe", tmp_dir);
+    BYTE bad_buf[256];
+    memset(bad_buf, 0, sizeof bad_buf);
+    bad_buf[0] = 'M'; bad_buf[1] = 'Z';
+    *(DWORD *)(bad_buf + 0x3C) = 0xFFFFFFA0u;
+    CHECK(write_all(bad_pe, bad_buf, sizeof bad_buf), "write bad_lfanew.exe");
+    CHECK(!CryptSIPRetrieveSubjectGuid(bad_pe, NULL, &g), "M2: overflowing e_lfanew rejected cleanly");
+
+    /* Minimal PE32 with NumberOfRvaAndSizes = 4 (no security directory!) */
+    BYTE rva_buf[512];
+    memset(rva_buf, 0, sizeof rva_buf);
+    rva_buf[0] = 'M'; rva_buf[1] = 'Z';
+    *(DWORD *)(rva_buf + 0x3C) = 0x40;
+    memcpy(rva_buf + 0x40, "PE\0\0", 4);
+    *(WORD *)(rva_buf + 0x40 + 24) = 0x10B; /* PE32 */
+    *(DWORD *)(rva_buf + 0x40 + 24 + 92) = 4; /* NumberOfRvaAndSizes = 4 < 5 */
+    CHECK(write_all(small_rva_pe, rva_buf, sizeof rva_buf), "write small_rva.exe");
+    SIP_SUBJECTINFO si_rva;
+    memset(&si_rva, 0, sizeof si_rva);
+    si_rva.cbSize = sizeof si_rva;
+    si_rva.pgSubjectType = (GUID *)&GUID_SIP_PE;
+    si_rva.pwsFileName = small_rva_pe;
+    CHECK(!CryptSIPPutSignedDataMsg(&si_rva, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, &idx, sizeof fake_sig, fake_sig) &&
+          GetLastError() == ERROR_INVALID_DATA, "M2: NumberOfRvaAndSizes < 5 rejected in PutSignedDataMsg");
+    DeleteFileW(bad_pe); DeleteFileW(small_rva_pe);
+
+    /* CryptSIPAddProvider (V1 size L3 + M4 recursion guard in CryptSIPGetCaps) / CryptSIPRemoveProvider */
     GUID custom_sip = { 0x99887766, 0x5544, 0x3322, { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 } };
-    SIP_ADD_NEWPROVIDER prov;
+    SIP_ADD_NEWPROVIDER_V2_T prov;
     memset(&prov, 0, sizeof prov);
-    prov.cbStruct = sizeof prov;
+    prov.cbStruct = offsetof(SIP_ADD_NEWPROVIDER_V2_T, pwszIsFunctionNameFmt2); /* L3: exact V1 struct size */
     prov.pgSubject = &custom_sip;
     prov.pwszDLLFileName = (WCHAR *)L"wintrust.dll";
     prov.pwszGetFuncName = (WCHAR *)L"CryptSIPGetSignedDataMsg";
@@ -457,7 +751,15 @@ static void test_sip(const WCHAR *tmp_dir, const WCHAR *self_exe)
     prov.pwszCreateFuncName = (WCHAR *)L"CryptSIPCreateIndirectData";
     prov.pwszVerifyFuncName = (WCHAR *)L"CryptSIPVerifyIndirectData";
     prov.pwszRemoveFuncName = (WCHAR *)L"CryptSIPRemoveSignedDataMsg";
-    CHECK(CryptSIPAddProvider(&prov), "CryptSIPAddProvider");
+    CHECK(CryptSIPAddProvider((SIP_ADD_NEWPROVIDER *)&prov), "L3: CryptSIPAddProvider V1 struct size");
+    /* Full struct with self-referential GetCaps -> M4 uncached lookup + recursion guard must not stack-overflow */
+    prov.cbStruct = sizeof prov;
+    prov.pwszGetCapFuncName = (WCHAR *)L"CryptSIPGetCaps";
+    CHECK(CryptSIPAddProvider((SIP_ADD_NEWPROVIDER *)&prov), "M4: CryptSIPAddProvider with GetCaps");
+    SIP_SUBJECTINFO si_cap;
+    memset(&si_cap, 0, sizeof si_cap); si_cap.cbSize = sizeof si_cap; si_cap.pgSubjectType = &custom_sip;
+    memset(&caps, 0, sizeof caps); caps.cbSize = sizeof caps;
+    CHECK(pGetCapsWt && pGetCapsWt(&si_cap, &caps) && caps.dwVersion == 2, "M4: CryptSIPGetCaps uncached + recursion guard");
     memset(&disp, 0, sizeof disp); disp.cbSize = sizeof disp;
     CHECK(CryptSIPLoad(&custom_sip, 0, &disp) && disp.pfGet && disp.pfCreate, "CryptSIPLoad custom provider");
     CHECK(CryptSIPRemoveProvider(&custom_sip), "CryptSIPRemoveProvider");
@@ -687,6 +989,78 @@ static void test_cryptnet(const WCHAR *tmp_dir)
         free(arr);
     }
 
+    /* 1b. H3: CryptGetObjectUrl(URL_OID_CTL_ISSUER) on a real CTL with AIA extension + crafted FILETIME AIA */
+    {
+        WCHAR ctl_aia_url[128];
+        swprintf(ctl_aia_url, 128, L"http://127.0.0.1:%u/ctl_issuer.cer", (unsigned)srv.port);
+        CERT_ACCESS_DESCRIPTION cad;
+        memset(&cad, 0, sizeof cad);
+        cad.pszAccessMethod = (LPSTR)"1.3.6.1.5.5.7.48.2"; /* szOID_PKIX_CA_ISSUERS */
+        cad.AccessLocation.dwAltNameChoice = CERT_ALT_NAME_URL;
+        cad.AccessLocation.pwszURL = ctl_aia_url;
+        CERT_AUTHORITY_INFO_ACCESS aia_s = { 1, &cad };
+        BYTE aia_der[256]; DWORD aia_len = sizeof aia_der;
+        CHECK(CryptEncodeObjectEx(X509_ASN_ENCODING, X509_AUTHORITY_INFO_ACCESS, &aia_s, 0, NULL, aia_der, &aia_len),
+              "H3: encode CTL AIA");
+
+        char *usage_oid = (char *)"1.3.6.1.4.1.311.12.1.1";
+        CERT_EXTENSION ext;
+        memset(&ext, 0, sizeof ext);
+        ext.pszObjId = (LPSTR)"1.3.6.1.5.5.7.1.1"; /* szOID_AUTHORITY_INFO_ACCESS */
+        ext.Value.cbData = aia_len;
+        ext.Value.pbData = aia_der;
+        CTL_INFO ci_ctl;
+        memset(&ci_ctl, 0, sizeof ci_ctl);
+        ci_ctl.dwVersion = CTL_V1;
+        ci_ctl.SubjectUsage.cUsageIdentifier = 1;
+        ci_ctl.SubjectUsage.rgpszUsageIdentifier = &usage_oid;
+        ci_ctl.SubjectAlgorithm.pszObjId = (LPSTR)"1.3.6.1.4.1.311.12.1.2";
+        GetSystemTimeAsFileTime(&ci_ctl.ThisUpdate);
+        ci_ctl.cExtension = 1;
+        ci_ctl.rgExtension = &ext;
+        BYTE ctl_der[1024]; DWORD ctl_len = sizeof ctl_der;
+        CHECK(CryptEncodeObjectEx(X509_ASN_ENCODING, PKCS_CTL, &ci_ctl, 0, NULL, ctl_der, &ctl_len), "H3: encode CTL_INFO");
+        BYTE *p7_ctl = NULL; DWORD p7_ctl_len = 0;
+        CHECK(sign_ctl_der_with_pfx(ctl_der, ctl_len, &p7_ctl, &p7_ctl_len), "H3: sign CTL");
+        if (p7_ctl) {
+            PCCTL_CONTEXT ctl_ctx = CertCreateCTLContext(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, p7_ctl, p7_ctl_len);
+            CHECK(ctl_ctx != NULL, "H3: CertCreateCTLContext");
+            if (ctl_ctx) {
+                DWORD cb_u = 0;
+                CHECK(pGetObjectUrl(URL_OID_CTL_ISSUER, (void *)ctl_ctx, CRYPT_GET_URL_FROM_EXTENSION,
+                                    NULL, &cb_u, NULL, NULL, NULL) && cb_u > sizeof(CRYPT_URL_ARRAY),
+                      "H3: URL_OID_CTL_ISSUER size");
+                CRYPT_URL_ARRAY *uarr = (CRYPT_URL_ARRAY *)calloc(1, cb_u);
+                CHECK(pGetObjectUrl(URL_OID_CTL_ISSUER, (void *)ctl_ctx, CRYPT_GET_URL_FROM_EXTENSION,
+                                    uarr, &cb_u, NULL, NULL, NULL) && uarr->cUrl == 1 &&
+                      !wcscmp(uarr->rgwszUrl[0], ctl_aia_url), "H3: URL_OID_CTL_ISSUER URL match");
+                free(uarr);
+                CertFreeCTLContext(ctl_ctx);
+            }
+            free(p7_ctl);
+        }
+
+        /* H3 negative: crafted CTL placing UTCTime inside AIA extension must NOT crash/OOB */
+        FILETIME ft_craft; GetSystemTimeAsFileTime(&ft_craft);
+        BYTE time_der[64]; DWORD time_len = sizeof time_der;
+        if (CryptEncodeObjectEx(X509_ASN_ENCODING, X509_CHOICE_OF_TIME, &ft_craft, 0, NULL, time_der, &time_len)) {
+            ext.Value.cbData = time_len; ext.Value.pbData = time_der;
+            ctl_len = sizeof ctl_der;
+            if (CryptEncodeObjectEx(X509_ASN_ENCODING, PKCS_CTL, &ci_ctl, 0, NULL, ctl_der, &ctl_len) &&
+                sign_ctl_der_with_pfx(ctl_der, ctl_len, &p7_ctl, &p7_ctl_len)) {
+                PCCTL_CONTEXT bad_ctl = CertCreateCTLContext(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, p7_ctl, p7_ctl_len);
+                if (bad_ctl) {
+                    DWORD cb_u = 0;
+                    CHECK(!pGetObjectUrl(URL_OID_CTL_ISSUER, (void *)bad_ctl, CRYPT_GET_URL_FROM_EXTENSION,
+                                         NULL, &cb_u, NULL, NULL, NULL) && GetLastError() == (DWORD)CRYPT_E_NOT_FOUND,
+                          "H3: crafted UTCTime in AIA rejected cleanly");
+                    CertFreeCTLContext(bad_ctl);
+                }
+                free(p7_ctl);
+            }
+        }
+    }
+
     /* Cert without CDP -> CRYPT_E_NOT_FOUND */
     PCCERT_CONTEXT plain_cert = CertCreateCertificateContext(X509_ASN_ENCODING, fx_root_der, sizeof fx_root_der);
     DWORD cb0 = 0;
@@ -726,27 +1100,51 @@ static void test_cryptnet(const WCHAR *tmp_dir)
           fetched_crl->cbCrlEncoded == sizeof fx_inter_crl, "file:// CRL retrieval (A)");
     if (fetched_crl) CertFreeCRLContext(fetched_crl);
 
+    /* H4: file:// security rejections (bare Unix paths, %00 NUL byte, N3 NULL zeroing) */
+    {
+        void *out_bad = (void *)(ULONG_PTR)0xDEADBEEF;
+        CHECK(!pRetrW(L"file:///etc/passwd", NULL, 0, 5000, &out_bad, NULL, NULL, NULL, NULL) && out_bad == NULL,
+              "H4: reject bare Unix file:///etc/passwd");
+        out_bad = (void *)(ULONG_PTR)0xDEADBEEF;
+        CHECK(!pRetrW(L"file://localhost/etc/passwd", NULL, 0, 5000, &out_bad, NULL, NULL, NULL, NULL) && out_bad == NULL,
+              "H4: reject file://localhost/etc/passwd");
+        out_bad = (void *)(ULONG_PTR)0xDEADBEEF;
+        CHECK(!pRetrW(L"file:///C:/foo%00bar", NULL, 0, 5000, &out_bad, NULL, NULL, NULL, NULL) &&
+              GetLastError() == ERROR_INVALID_PARAMETER && out_bad == NULL, "H4: reject %00 in file:// URL");
+        out_bad = (void *)(ULONG_PTR)0xDEADBEEF;
+        CHECK(!pRetrA(NULL, NULL, 0, 5000, &out_bad, NULL, NULL, NULL, NULL) && out_bad == NULL,
+              "N3: CryptRetrieveObjectByUrlA(NULL) zeroes *ppvObject");
+    }
+
     /* 3. Loopback HTTP retrieval + caching + CRYPT_DONT_CACHE_RESULT + CRYPT_CACHE_ONLY_RETRIEVAL */
-    WCHAR http_cert[128], http_nocache[128], http_raw[128];
+    WCHAR http_cert[128], http_nocache[128], http_raw[128], http_404[128];
     char http_crl_a[128];
     swprintf(http_cert, 128, L"http://127.0.0.1:%u/cert.cer", (unsigned)srv.port);
     swprintf(http_nocache, 128, L"http://127.0.0.1:%u/nocache.cer", (unsigned)srv.port);
     swprintf(http_raw, 128, L"http://127.0.0.1:%u/raw.bin", (unsigned)srv.port);
+    swprintf(http_404, 128, L"http://127.0.0.1:%u/no_such_404", (unsigned)srv.port);
     snprintf(http_crl_a, sizeof http_crl_a, "http://127.0.0.1:%u/test.crl", (unsigned)srv.port);
 
-    /* First fetch from wire (populates cache) */
+    /* Fetch cert without polluting persistent cache (L6), and test caching on /test.crl which step 4 flushes cleanly */
     CRYPT_RETRIEVE_AUX_INFO aux;
     memset(&aux, 0, sizeof aux); aux.cbSize = sizeof aux;
     fetched_cert = NULL;
-    CHECK(pRetrW(http_cert, CONTEXT_OID_CERTIFICATE, CRYPT_WIRE_ONLY_RETRIEVAL, 5000, (void **)&fetched_cert, NULL, NULL, NULL, &aux) &&
+    CHECK(pRetrW(http_cert, CONTEXT_OID_CERTIFICATE, CRYPT_WIRE_ONLY_RETRIEVAL | CRYPT_DONT_CACHE_RESULT, 5000,
+                 (void **)&fetched_cert, NULL, NULL, NULL, &aux) &&
           fetched_cert != NULL && aux.dwHttpStatusCode == 200 && srv.hits_cert == 1, "HTTP cert wire fetch");
     if (fetched_cert) CertFreeCertificateContext(fetched_cert);
 
-    /* Second fetch with CRYPT_CACHE_ONLY_RETRIEVAL must hit cache without hitting HTTP server */
+    /* L6: HTTP 404 reports dwHttpStatusCode == 404 */
+    memset(&aux, 0, sizeof aux); aux.cbSize = sizeof aux;
     fetched_cert = NULL;
-    CHECK(pRetrW(http_cert, CONTEXT_OID_CERTIFICATE, CRYPT_CACHE_ONLY_RETRIEVAL, 5000, (void **)&fetched_cert, NULL, NULL, NULL, NULL) &&
-          fetched_cert != NULL && srv.hits_cert == 1, "HTTP cert cache-only hit (hits=%ld)", srv.hits_cert);
-    if (fetched_cert) CertFreeCertificateContext(fetched_cert);
+    CHECK(!pRetrW(http_404, CONTEXT_OID_CERTIFICATE, CRYPT_WIRE_ONLY_RETRIEVAL | CRYPT_DONT_CACHE_RESULT, 5000,
+                  (void **)&fetched_cert, NULL, NULL, NULL, &aux) && aux.dwHttpStatusCode == 404, "L6: HTTP 404 status code");
+
+    /* M3: dwMaxUrlRetrievalByteCount smaller than payload fails */
+    memset(&aux, 0, sizeof aux); aux.cbSize = sizeof aux; aux.dwMaxUrlRetrievalByteCount = 4;
+    ba = NULL;
+    CHECK(!pRetrW(http_raw, NULL, CRYPT_DONT_CACHE_RESULT, 5000, (void **)&ba, NULL, NULL, NULL, &aux) && ba == NULL,
+          "M3: dwMaxUrlRetrievalByteCount enforced");
 
     /* Fetch with CRYPT_DONT_CACHE_RESULT, then CRYPT_CACHE_ONLY_RETRIEVAL must fail */
     fetched_cert = NULL;
@@ -764,23 +1162,29 @@ static void test_cryptnet(const WCHAR *tmp_dir)
           !memcmp(ba->rgBlob[0].pbData, g_raw_payload, sizeof g_raw_payload - 1), "HTTP raw blob");
     if (ba) CryptMemFree(ba);
 
-    /* CRL over HTTP (A) */
+    /* CRL over HTTP (A): wire fetch populates cache, then CRYPT_CACHE_ONLY_RETRIEVAL hits without server hit */
     fetched_crl = NULL;
-    CHECK(pRetrA(http_crl_a, CONTEXT_OID_CRL, 0, 5000, (void **)&fetched_crl, NULL, NULL, NULL, NULL) && fetched_crl != NULL, "HTTP CRL (A)");
+    CHECK(pRetrA(http_crl_a, CONTEXT_OID_CRL, CRYPT_WIRE_ONLY_RETRIEVAL, 5000, (void **)&fetched_crl, NULL, NULL, NULL, NULL) &&
+          fetched_crl != NULL && srv.hits_crl == 1, "HTTP CRL wire fetch (A)");
+    if (fetched_crl) CertFreeCRLContext(fetched_crl);
+    fetched_crl = NULL;
+    CHECK(pRetrA(http_crl_a, CONTEXT_OID_CRL, CRYPT_CACHE_ONLY_RETRIEVAL, 5000, (void **)&fetched_crl, NULL, NULL, NULL, NULL) &&
+          fetched_crl != NULL && srv.hits_crl == 1, "HTTP CRL cache-only hit (hits=%ld)", srv.hits_crl);
     if (fetched_crl) CertFreeCRLContext(fetched_crl);
 
-    /* 4. CryptGetTimeValidObject & CryptFlushTimeValidObject */
+    /* 4. CryptGetTimeValidObject (including M3 CRYPT_RETRIEVE_MULTIPLE_OBJECTS safety) & CryptFlushTimeValidObject */
     if (url_cert) {
         PCCRL_CONTEXT tv_crl = NULL;
-        CHECK(pGetTimeValid(TIME_VALID_OID_GET_CRL_FROM_CERT, (void *)url_cert, NULL, NULL, CRYPT_DONT_CHECK_TIME_VALIDITY, 5000,
-                            (void **)&tv_crl, NULL, NULL) && tv_crl != NULL, "CryptGetTimeValidObject CRL from cert");
+        CHECK(pGetTimeValid(TIME_VALID_OID_GET_CRL_FROM_CERT, (void *)url_cert, NULL, NULL,
+                            CRYPT_DONT_CHECK_TIME_VALIDITY | CRYPT_RETRIEVE_MULTIPLE_OBJECTS, 5000,
+                            (void **)&tv_crl, NULL, NULL) && tv_crl != NULL &&
+              tv_crl->cbCrlEncoded == sizeof fx_inter_crl, "M3: CryptGetTimeValidObject CRL (strips multi-obj flag)");
         if (tv_crl) CertFreeCRLContext(tv_crl);
         CHECK(pFlushTimeValid(TIME_VALID_OID_FLUSH_CRL_FROM_CERT, (void *)url_cert, NULL, 0, NULL), "CryptFlushTimeValidObject");
         /* After flush, cache-only retrieval of /test.crl must miss */
         fetched_crl = NULL;
         CHECK(!pRetrA(http_crl_a, CONTEXT_OID_CRL, CRYPT_CACHE_ONLY_RETRIEVAL, 5000, (void **)&fetched_crl, NULL, NULL, NULL, NULL),
               "after flush cache-only misses");
-        CertFreeCertificateContext(url_cert);
     }
 
     /* 5. Cancel retrieval APIs */
@@ -794,7 +1198,7 @@ static void test_cryptnet(const WCHAR *tmp_dir)
     CHECK(pCancelAsync((HCRYPTASYNC)(ULONG_PTR)1), "CryptCancelAsyncRetrieval");
     CHECK(!pCancelAsync(NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "CryptCancelAsyncRetrieval NULL");
 
-    /* 6. CertDllVerifyRevocation */
+    /* 6. CertDllVerifyRevocation (M1 cache-only 0x2, L1 chain flag, rgCertStore, unverified CRL rejection) */
     HCERTSTORE crl_st = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
     CHECK(crl_st && CertAddEncodedCRLToStore(crl_st, X509_ASN_ENCODING, fx_inter_crl, sizeof fx_inter_crl, CERT_STORE_ADD_REPLACE_EXISTING, NULL), "add CRL to store");
     PCCERT_CONTEXT good_c = CertCreateCertificateContext(X509_ASN_ENCODING, fx_leaf_der, sizeof fx_leaf_der);
@@ -818,6 +1222,51 @@ static void test_cryptnet(const WCHAR *tmp_dir)
     void *ctx2[1] = { (void *)rev_c };
     CHECK(!pVerifyRev(X509_ASN_ENCODING, CERT_CONTEXT_REVOCATION_TYPE, 1, ctx2, 0, &rp, &rs) && rs.dwError == (DWORD)CRYPT_E_REVOKED,
           "CertDllVerifyRevocation revoked cert (err=%#lx)", rs.dwError);
+
+    /* L1: pIssuerCert=NULL with no issuer anywhere must NOT accept unverified CRL */
+    rp.pIssuerCert = NULL;
+    memset(&rs, 0, sizeof rs); rs.cbSize = sizeof rs;
+    CHECK(!pVerifyRev(X509_ASN_ENCODING, CERT_CONTEXT_REVOCATION_TYPE, 1, ctx1, 0, &rp, &rs) &&
+          rs.dwError == (DWORD)CRYPT_E_REVOCATION_OFFLINE, "L1: unverified CRL without issuer -> offline");
+
+    /* L1: CERT_VERIFY_REV_CHAIN_FLAG (0x1) resolves issuer from rgpvContext[i + 1] */
+    memset(&rs, 0, sizeof rs); rs.cbSize = sizeof rs;
+    void *chain_rev[2] = { (void *)rev_c, (void *)iss_c };
+    CHECK(!pVerifyRev(X509_ASN_ENCODING, CERT_CONTEXT_REVOCATION_TYPE, 2, chain_rev, CERT_VERIFY_REV_CHAIN_FLAG, &rp, &rs) &&
+          rs.dwIndex == 0 && rs.dwError == (DWORD)CRYPT_E_REVOKED, "L1: CERT_VERIFY_REV_CHAIN_FLAG detects revoked leaf");
+
+    /* L1: rgCertStore supplies both issuer cert and CRL */
+    HCERTSTORE combo_st = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
+    CHECK(combo_st && CertAddCertificateContextToStore(combo_st, iss_c, CERT_STORE_ADD_REPLACE_EXISTING, NULL) &&
+          CertAddEncodedCRLToStore(combo_st, X509_ASN_ENCODING, fx_inter_crl, sizeof fx_inter_crl, CERT_STORE_ADD_REPLACE_EXISTING, NULL),
+          "L1: populate rgCertStore");
+    CERT_REVOCATION_PARA rp_rg;
+    memset(&rp_rg, 0, sizeof rp_rg);
+    rp_rg.cbSize = sizeof rp_rg;
+    rp_rg.cCertStore = 1;
+    rp_rg.rgCertStore = &combo_st;
+    rp_rg.pftTimeToUse = &ft_use;
+    memset(&rs, 0, sizeof rs); rs.cbSize = sizeof rs;
+    CHECK(pVerifyRev(X509_ASN_ENCODING, CERT_CONTEXT_REVOCATION_TYPE, 1, ctx1, 0, &rp_rg, &rs) && rs.dwError == 0,
+          "L1: rgCertStore issuer+CRL check succeeds");
+    CertCloseStore(combo_st, 0);
+
+    /* M1: CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION (0x2) must NOT hit HTTP server after cache flush */
+    if (url_cert) {
+        LONG hits_before = srv.hits_crl;
+        CERT_REVOCATION_PARA rp_co;
+        memset(&rp_co, 0, sizeof rp_co);
+        rp_co.cbSize = sizeof rp_co;
+        rp_co.pIssuerCert = iss_c;
+        rp_co.pftTimeToUse = &ft_use;
+        memset(&rs, 0, sizeof rs); rs.cbSize = sizeof rs;
+        void *ctx_u[1] = { (void *)url_cert };
+        CHECK(!pVerifyRev(X509_ASN_ENCODING, CERT_CONTEXT_REVOCATION_TYPE, 1, ctx_u, CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION, &rp_co, &rs) &&
+              rs.dwError == (DWORD)CRYPT_E_REVOCATION_OFFLINE && srv.hits_crl == hits_before,
+              "M1: CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION (0x2) makes no wire request (hits %ld -> %ld)", hits_before, srv.hits_crl);
+        CertFreeCertificateContext(url_cert);
+    }
+
     if (crl_ctx) CertFreeCRLContext(crl_ctx);
     CertFreeCertificateContext(good_c);
     CertFreeCertificateContext(rev_c);
@@ -870,11 +1319,17 @@ static void test_cryptdlg_and_stubs(void)
         CHECK(pFriendlyW(NULL, wbuf, 256) == 1 && wbuf[0] == 0, "GetFriendlyNameOfCertW NULL");
         CHECK(pFriendlyA(NULL, abuf, 256) == 1 && abuf[0] == 0, "GetFriendlyNameOfCertA NULL");
 
-        /* CertViewPropertiesW / A */
+        /* H5: CertViewPropertiesW / A exact Windows SDK ABI size (x64: 160, i386: 88) */
+        CHECK(sizeof(CERT_VIEWPROPERTIES_STRUCT_W_T) == (sizeof(void *) == 8 ? 160 : 88),
+              "H5: CERT_VIEWPROPERTIES_STRUCT_W ABI size=%zu", sizeof(CERT_VIEWPROPERTIES_STRUCT_W_T));
         CERT_VIEWPROPERTIES_STRUCT_W_T vw;
         memset(&vw, 0, sizeof vw);
         CHECK(!pViewW(NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "CertViewPropertiesW NULL");
         CHECK(!pViewW(&vw) && GetLastError() == ERROR_INVALID_PARAMETER, "CertViewPropertiesW dwSize=0");
+        if (sizeof(void *) == 8) {
+            vw.dwSize = 152; vw.pCertContext = c;
+            CHECK(!pViewW(&vw) && GetLastError() == ERROR_INVALID_PARAMETER, "H5: old Wine 152-byte size rejected on x64");
+        }
         vw.dwSize = sizeof vw; vw.pCertContext = c;
         CHECK(!pViewW(&vw) && GetLastError() == ERROR_CANCELLED, "CertViewPropertiesW valid non-interactive");
 
@@ -884,14 +1339,25 @@ static void test_cryptdlg_and_stubs(void)
         CertFreeCertificateContext(c);
     }
 
-    /* CertTrust* */
+    /* CertTrust* (including N2 step 30 and L4 countersigner) */
     CRYPT_PROVIDER_DATA pd;
-    CRYPT_PROVIDER_SGNR sg;
-    memset(&pd, 0, sizeof pd); memset(&sg, 0, sizeof sg);
-    pd.cbStruct = sizeof pd; sg.cbStruct = sizeof sg;
+    CRYPT_PROVIDER_SGNR sg, csg;
+    DWORD steps[38];
+    memset(&pd, 0, sizeof pd); memset(&sg, 0, sizeof sg); memset(&csg, 0, sizeof csg); memset(steps, 0, sizeof steps);
+    pd.cbStruct = sizeof pd; sg.cbStruct = sizeof sg; csg.cbStruct = sizeof csg;
+    sg.csCounterSigners = 1; sg.pasCounterSigners = &csg;
     pd.csSigners = 1; pd.pasSigners = &sg;
-    CHECK(pTrustInit(&pd) == S_OK && pTrustInit(NULL) == E_INVALIDARG, "CertTrustInit");
+    pd.cdwTrustStepErrors = 38; pd.padwTrustStepErrors = steps;
+    steps[0] = 1;
+    CHECK(pTrustInit(&pd) == S_OK && pTrustInit(NULL) == E_INVALIDARG, "N2: CertTrustInit ignores step 0");
+    steps[30] = 1;
+    CHECK(pTrustInit(&pd) == S_FALSE, "N2: CertTrustInit checks step 30 (FINAL_WVTINIT)");
+    steps[30] = 0;
     CHECK(pTrustPolicy(&pd, 0, FALSE, 0) && !pTrustPolicy(&pd, 5, FALSE, 0), "CertTrustCertPolicy");
+    csg.dwError = TRUST_E_BAD_DIGEST;
+    CHECK(!pTrustPolicy(&pd, 0, TRUE, 0), "L4: CertTrustCertPolicy checks countersigner");
+    csg.dwError = 0;
+    CHECK(pTrustPolicy(&pd, 0, TRUE, 0), "L4: CertTrustCertPolicy countersigner OK");
     CHECK(pTrustFinal(&pd) == S_OK && pTrustClean(&pd) == S_OK, "CertTrustFinalPolicy/Cleanup");
 
     /* FormatVerisignExtension */
