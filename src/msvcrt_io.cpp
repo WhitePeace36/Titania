@@ -557,13 +557,34 @@ static CDECL int tt__dup2(int od, int nd)
 }
 static CDECL int tt__dup(int od)
 {
+    HANDLE h = nullptr;
+    int wx = 0, em = 0;
+    {
+        /* Lock only od to duplicate and snapshot flags, then unlock before allocating the target slot:
+         * never hold two descriptor locks out of ascending order (avoids AB-BA deadlock with _dup2). */
+        IoLock l(od);
+        if (l.i == &badioinfo || !(l.i->wxflag & WX_OPEN)) return fail(EBADF_);
+        KeepErrno k;
+        if (!DuplicateHandle_p()(cur_process(), l.i->handle, cur_process(), &h, 0, TRUE, 2 /* DUPLICATE_SAME_ACCESS */)) {
+            DWORD e = GetLastError_p()();
+            *tt_crt_doserrno() = e;
+            k.e = dos_to_errno(e);
+            return -1;
+        }
+        wx = l.i->wxflag & ~WX_DONTINHERIT;
+        em = l.i->exflag & (EF_UTF8 | EF_UTF16 | EF_UNK_UNICODE);
+    }
     int fd;
-    ioinfo *i = get_ioinfo_alloc(&fd);
-    if (i == &badioinfo) return -1;
-    /* keep the slot reserved while _dup2 fills it (the critical section is recursive) */
-    int r = tt__dup2(od, fd) == 0 ? fd : -1;
-    release_ioinfo(i);
-    return r;
+    ioinfo *in = get_ioinfo_alloc(&fd);
+    if (in == &badioinfo) {
+        KeepErrno k;
+        CloseHandle_p()(h);
+        return -1;
+    }
+    set_fd(in, h, wx);
+    in->exflag = (in->exflag & EF_CRIT_INIT) | em;
+    release_ioinfo(in);
+    return fd;
 }
 
 namespace {
@@ -1360,8 +1381,12 @@ static CDECL size_t tt__fwrite_nolock(const void *p, size_t size, size_t n, void
             size_t k = left / (size_t)bufsize * (size_t)bufsize;
             if (k > 0x7FFFFFFF / (size_t)bufsize * (size_t)bufsize) k = 0x7FFFFFFF / (size_t)bufsize * (size_t)bufsize;
             if (flush_buffer(f) == EOF_) break;
-            if (tt__write(f->_file, s, (unsigned)k) <= 0) { f->_flag |= IOERR; break; }
-            done += k; left -= k; s += k;
+            size_t want = k;
+            while (want) {
+                int w = tt__write(f->_file, s, (unsigned)want);
+                if (w <= 0) { f->_flag |= IOERR; return done / size; }
+                done += (size_t)w; left -= (size_t)w; s += w; want -= (size_t)w;
+            }
         } else {
             if (tt__flsbuf((unsigned char)*s, f) == EOF_) break;
             done++; left--; s++;

@@ -88,15 +88,18 @@ static int crt_argc; static char **crt_argv; static WCHAR **crt_wargv;
 static char *crt_acmdln; static WCHAR *crt_wcmdln;
 static unsigned crt_app_type;
 
-static void build_env(void)
+static pthread_once_t env_once = PTHREAD_ONCE_INIT;
+static void build_env_once(void)
 {
-    if (crt_environ) return;
     extern char **tt_env; extern int tt_env_n;
-    crt_environ = ((char**)calloc(tt_env_n + 1, sizeof(char *)));
-    crt_wenviron = ((WCHAR**)calloc(tt_env_n + 1, sizeof(WCHAR *)));
-    for (int i = 0; i < tt_env_n; i++) { crt_environ[i] = tt_u2a(tt_env[i], -1, tt_acp); crt_wenviron[i] = tt_u2w(tt_env[i], -1); }   /* _environ: ANSI */
-    crt_initenv = crt_environ; crt_winitenv = crt_wenviron;
+    char **env = ((char**)calloc((size_t)tt_env_n + 1, sizeof(char *)));
+    WCHAR **wenv = ((WCHAR**)calloc((size_t)tt_env_n + 1, sizeof(WCHAR *)));
+    if (!env || !wenv) { free(env); free(wenv); return; }
+    for (int i = 0; i < tt_env_n; i++) { env[i] = tt_u2a(tt_env[i], -1, tt_acp); wenv[i] = tt_u2w(tt_env[i], -1); }   /* _environ: ANSI */
+    crt_environ = crt_initenv = env;
+    crt_wenviron = crt_winitenv = wenv;
 }
+static void build_env(void) { pthread_once(&env_once, build_env_once); }
 extern "C" void tt_crt_io_init(void);   /* msvcrt_io.cpp: the standard descriptors and streams before main */
 static void build_pgmptr(void);
 extern "C" WCHAR **tt_cmdline_to_argv(const WCHAR *cl, bool ucrt, int *argc, void *(*alloc)(size_t), bool *quoted);
@@ -256,9 +259,24 @@ static CDECL int tt__isnan(double x) { return isnan(x); }
 static CDECL int tt__finite(double x) { return isfinite(x); }
 
 /* exit handling */
-static vfn exit_fns[256]; static int n_exit_fns;
+static vfn *exit_fns; static int n_exit_fns, cap_exit_fns;
 static pthread_mutex_t exit_lock = PTHREAD_MUTEX_INITIALIZER;
-static CDECL vfn tt__onexit(vfn f) { pthread_mutex_lock(&exit_lock); if (n_exit_fns < 256) exit_fns[n_exit_fns++] = f; pthread_mutex_unlock(&exit_lock); return f; }
+static CDECL vfn tt__onexit(vfn f)
+{
+    if (!f) return NULL;
+    pthread_mutex_lock(&exit_lock);
+    if (n_exit_fns == cap_exit_fns) {
+        if (cap_exit_fns > INT_MAX / 2) { pthread_mutex_unlock(&exit_lock); return NULL; }
+        int ncap = cap_exit_fns ? cap_exit_fns * 2 : 64;
+        vfn *p = (vfn *)realloc(exit_fns, (size_t)ncap * sizeof *p);
+        if (!p) { pthread_mutex_unlock(&exit_lock); return NULL; }
+        exit_fns = p;
+        cap_exit_fns = ncap;
+    }
+    exit_fns[n_exit_fns++] = f;
+    pthread_mutex_unlock(&exit_lock);
+    return f;
+}
 static CDECL int tt_atexit(vfn f) { return tt__onexit(f) ? 0 : -1; }
 static CDECL int tt__crt_atexit(vfn f) { return tt_atexit(f); }
 /* at_quick_exit (the header's inline calls _crt_at_quick_exit): quick_exit runs these, newest first, and nothing else */
@@ -319,19 +337,43 @@ static CDECL void __attribute__((noreturn)) tt_terminate(void)
     tt_exit_process(3);
 }
 typedef struct { vfn *first, *last, *end; } onexit_table;
+static pthread_mutex_t onexit_table_lock = PTHREAD_MUTEX_INITIALIZER;
 static CDECL int tt__initialize_onexit_table(onexit_table *t) { if (!t) return -1; t->first = t->last = t->end = NULL; return 0; }
 static CDECL int tt__register_onexit_function(onexit_table *t, vfn f)
 {
     if (!t) return -1;
+    if (!f) return 0;
+    pthread_mutex_lock(&onexit_table_lock);
     if (t->last == t->end) {
-        size_t n = t->first ? (size_t)(t->end - t->first) : 0, nn = n ? n * 2 : 32;
-        vfn *b = ((void (CDECL **)())realloc(t->first, nn * sizeof(vfn)));
-        t->last = b + (t->first ? t->last - t->first : 0); t->first = b; t->end = b + nn;
+        size_t used = t->first ? (size_t)(t->last - t->first) : 0;
+        size_t cap = t->first ? (size_t)(t->end - t->first) : 0;
+        if (cap > SIZE_MAX / (2 * sizeof(vfn))) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
+        size_t ncap = cap ? cap * 2 : 32;
+        vfn *b = (vfn *)realloc(t->first, ncap * sizeof(vfn));
+        if (!b) { pthread_mutex_unlock(&onexit_table_lock); return -1; }
+        t->first = b; t->last = b + used; t->end = b + ncap;
     }
     *t->last++ = f;
+    pthread_mutex_unlock(&onexit_table_lock);
     return 0;
 }
-static CDECL int tt__execute_onexit_table(onexit_table *t) { if (!t || !t->first) return 0; for (vfn *p = t->last; p-- > t->first; ) if (*p) (*p)(); free(t->first); t->first = t->last = t->end = NULL; return 0; }
+static CDECL int tt__execute_onexit_table(onexit_table *t)
+{
+    if (!t) return -1;
+    for (;;) {
+        pthread_mutex_lock(&onexit_table_lock);
+        if (!t->first || t->last <= t->first) {
+            vfn *buf = t->first;
+            t->first = t->last = t->end = NULL;
+            pthread_mutex_unlock(&onexit_table_lock);
+            free(buf);
+            return 0;
+        }
+        vfn f = *--t->last;
+        pthread_mutex_unlock(&onexit_table_lock);
+        if (f) f();
+    }
+}
 static CDECL void tt__register_thread_local_exe_atexit_callback(void *cb) { (void)cb; }
 static CDECL int tt__seh_filter_exe(unsigned code, void *ep) { (void)code; (void)ep; return 0; }
 static CDECL int tt__seh_filter_dll(unsigned code, void *ep) { (void)code; (void)ep; return 0; }

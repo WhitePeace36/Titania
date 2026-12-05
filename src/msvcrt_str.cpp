@@ -1,5 +1,6 @@
 /* msvcrt_str.cpp: narrow and wide (UTF-16) strings (split from msvcrt.cpp) */
 #include "msvcrt_internal.h"
+#include <sys/syscall.h>
 
 /* ------------------------------------------------------------------ narrow strings */
 
@@ -121,7 +122,17 @@ static CDECL uint64_t tt_ldiv(LONG a, LONG b) { return tt_div(a, b); }
 static uint32_t rand_state = 1;
 static CDECL void tt_srand(unsigned s) { rand_state = s; }
 static CDECL int tt_rand(void) { rand_state = rand_state * 214013 + 2531011; return (rand_state >> 16) & 0x7FFF; }
-static CDECL int tt_rand_s(unsigned *v) { return syscall(318 /* getrandom */, v, 4, 0) == 4 ? 0 : 22; }
+static CDECL int tt_rand_s(unsigned *v)
+{
+    if (!v) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    unsigned r = 0;
+    long got;
+    do got = syscall(SYS_getrandom, &r, sizeof r, 0);
+    while (got < 0 && errno == EINTR);
+    if (got != (long)sizeof r) { unsigned z = 0; memcpy(v, &z, sizeof z); errno = EINVAL; return EINVAL; }
+    memcpy(v, &r, sizeof r);
+    return 0;
+}
 
 void tt_trace_env(const char *api, const char *name, const void *caller, bool found);   /* process_env.cpp (TITANIA_DEBUG=1) */
 /* names and values in the ANSI code page */
