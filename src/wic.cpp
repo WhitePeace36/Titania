@@ -14,6 +14,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <math.h>
+#include <limits.h>
 #include <pthread.h>
 #include <algorithm>
 
@@ -108,6 +109,7 @@ public:
         case REGION: {
             uint64_t k = rpos < max ? std::min<uint64_t>(n, max - rpos) : 0;
             if (!k) { if (got) *got = 0; return S_OK; }   /* at the region's end: the inner stream is not read there */
+            if (off > (uint64_t)INT64_MAX || rpos > (uint64_t)INT64_MAX - off) return WIC_E_OVERFLOW;
             uint64_t np; HRESULT hr = inner->Seek((int64_t)(off + rpos), 0, &np);
             if (FAILED(hr)) return hr;
             ULONG g = 0; hr = inner->Read(buf, (ULONG)k, &g);
@@ -124,13 +126,14 @@ public:
         case FILEMAP: return E_ACCESSDENIED_;   /* STG_E_ACCESSDENIED for a read-only file */
         case MEM:
             if (!buf) return E_INVALIDARG;
-            if (pos + n > size) return STG_E_MEDIUMFULL_;
+            if (pos > size || n > size - pos) return STG_E_MEDIUMFULL_;
             memcpy(mem + pos, buf, n); pos += n;
             if (done) *done = n;
             return S_OK;
         case INNER: return inner->Write(buf, n, done);
         case REGION: {
-            if (rpos + n > max) return STG_E_MEDIUMFULL_;
+            if (rpos > max || n > max - rpos) return STG_E_MEDIUMFULL_;
+            if (off > (uint64_t)INT64_MAX || rpos > (uint64_t)INT64_MAX - off) return WIC_E_OVERFLOW;
             uint64_t np; HRESULT hr = inner->Seek((int64_t)(off + rpos), 0, &np);
             if (FAILED(hr)) return hr;
             ULONG w = 0; hr = inner->Write(buf, n, &w);
@@ -145,12 +148,24 @@ public:
         if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
         if (kind == INNER) return inner->Seek(move, origin, newpos);
         uint64_t cur = kind == REGION ? rpos : pos, end = kind == REGION ? max : size;
-        int64_t base = origin == 0 ? 0 : origin == 1 ? (int64_t)cur : origin == 2 ? (int64_t)end : -1;
-        if (base < 0 && origin > 2) return E_INVALIDARG;   /* STG_E_INVALIDFUNCTION */
-        int64_t np = base + move;
-        if (np < 0 || (uint64_t)np > end) return WIC_E_OVERFLOW;
-        if (kind == REGION) rpos = (uint64_t)np; else pos = (size_t)np;
-        if (newpos) *newpos = (uint64_t)np;
+        uint64_t base;
+        if (origin == 0) base = 0;
+        else if (origin == 1) base = cur;
+        else if (origin == 2) base = end;
+        else return E_INVALIDARG;   /* STG_E_INVALIDFUNCTION */
+        uint64_t np;
+        if (move >= 0) {
+            uint64_t u = (uint64_t)move;
+            if (u > end || base > end - u) return WIC_E_OVERFLOW;
+            np = base + u;
+        } else {
+            uint64_t mag = -(uint64_t)move;   /* unsigned negation: safe for INT64_MIN */
+            if (mag > base) return WIC_E_OVERFLOW;
+            np = base - mag;
+            if (np > end) return WIC_E_OVERFLOW;
+        }
+        if (kind == REGION) rpos = np; else pos = (size_t)np;
+        if (newpos) *newpos = np;
         return S_OK;
     }
     HRESULT WINAPI SetSize(uint64_t n) override
@@ -679,9 +694,10 @@ HRESULT new_bitmap(UINT w, UINT h, const GUID &fmt, Bitmap **out)
     const wic_pf *pf = wic_pf_find(fmt);
     if (!pf || !pf->bpp) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
     if (!w || !h) return E_INVALIDARG;
-    uint64_t stride = wic_default_stride(pf->bpp, w), size = stride * h;
-    if (stride > 0xffffffffull || size / h != stride || size > 0x7fffffffull) return WIC_E_OVERFLOW;
-    BYTE *d = (BYTE *)calloc(1, (size_t)size);
+    uint64_t stride = (((uint64_t)pf->bpp * w + 31) / 32) * 4;
+    size_t size = 0;
+    if (stride > 0xffffffffull || !wic_alloc_size(stride, h, 1, &size) || size > 0x7fffffff) return WIC_E_OVERFLOW;
+    BYTE *d = (BYTE *)calloc(1, size);
     if (!d) return E_OUTOFMEMORY;
     Bitmap *b = new Bitmap();
     b->w = w; b->h = h; b->stride = (UINT)stride; b->pf = pf; b->fmt = fmt; b->data = d;
@@ -882,7 +898,7 @@ public:
     UINT w = 0, h = 0; DWORD mode = 0;
     const wic_pf *pf = nullptr;
     SourceCache cache;
-    std::vector<BYTE> out; bool scaled = false; UINT ostride = 0;
+    wic_buf out; bool scaled = false; UINT ostride = 0;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     ~Scaler() { if (src) src->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICBitmapScaler, &IID_IWICBitmapSource }); }
@@ -920,29 +936,42 @@ public:
         if (scaled) return S_OK;
         HRESULT hr = cache.get(src, pf);
         if (FAILED(hr)) return hr;
-        ostride = wic_default_stride(pf->bpp, w);
-        out.assign((size_t)ostride * h, 0);
+        uint64_t ostride64 = (((uint64_t)pf->bpp * w + 31) / 32) * 4;
+        size_t obytes = 0;
+        if (ostride64 > 0xffffffffull || !wic_alloc_size(ostride64, h, 1, &obytes) || obytes > 0x7fffffff || !out.alloc(obytes))
+            return E_OUTOFMEMORY;
+        ostride = (UINT)ostride64;
         int elem, ch, alpha;
         if (mode == WICBitmapInterpolationModeNearestNeighbor || !layout(pf->id, elem, ch, alpha)) {
-            std::vector<UINT> xs(w);
+            size_t xs_bytes = 0;
+            wic_buf xs_buf;
+            if (!wic_alloc_size(w, sizeof(UINT), 1, &xs_bytes) || !xs_buf.alloc(xs_bytes)) return E_OUTOFMEMORY;
+            UINT *xs = (UINT *)(void *)xs_buf.p;
             for (UINT x = 0; x < w; x++) xs[x] = std::min<UINT>(cache.w - 1, (UINT)(((uint64_t)x * 2 + 1) * cache.w / (2ull * w)));
             for (UINT y = 0; y < h; y++) {
                 UINT sy = std::min<UINT>(cache.h - 1, (UINT)(((uint64_t)y * 2 + 1) * cache.h / (2ull * h)));
-                const BYTE *s = cache.px.p + (size_t)sy * cache.stride; BYTE *d = out.data() + (size_t)y * ostride;
+                const BYTE *s = cache.px.p + (size_t)sy * cache.stride; BYTE *d = out.p + (size_t)y * ostride;
                 if (pf->bpp == 32) for (UINT x = 0; x < w; x++) memcpy(d + 4 * x, s + 4 * xs[x], 4);
                 else for (UINT x = 0; x < w; x++) copy_bits(s, xs[x], d, x, pf->bpp);
             }
             scaled = true;
             return S_OK;
         }
+        size_t hrow_bytes = 0, srow_bytes = 0, acc_bytes = 0;
+        if (!wic_alloc_size(cache.h, w, (uint64_t)ch * sizeof(float), &hrow_bytes) ||
+            !wic_alloc_size(cache.w, (uint64_t)ch, sizeof(float), &srow_bytes) ||
+            !wic_alloc_size(w, (uint64_t)ch, sizeof(float), &acc_bytes))
+            return E_OUTOFMEMORY;
+        wic_buf hrow_buf, srow_buf, acc_buf;
+        if (!hrow_buf.alloc(hrow_bytes) || !srow_buf.alloc(srow_bytes) || !acc_buf.alloc(acc_bytes)) return E_OUTOFMEMORY;
+        float *hrow = (float *)(void *)hrow_buf.p, *srow = (float *)(void *)srow_buf.p, *acc = (float *)(void *)acc_buf.p;
+        size_t acc_len = (size_t)w * ch;
         Taps tx = make_taps(cache.w, w, mode), ty = make_taps(cache.h, h, mode);
         std::vector<int> xoff(w); { int o = 0; for (UINT x = 0; x < w; x++) { xoff[x] = o; o += tx.count[x]; } }
         auto rd = [&](const BYTE *p, int i) -> float {
             return elem == 1 ? p[i] : elem == 2 ? (float)((const uint16_t *)(const void *)p)[i] : ((const float *)(const void *)p)[i];
         };
         /* horizontal pass for every source row into floats (alpha-weighted for straight alpha) */
-        std::vector<float> hrow((size_t)cache.h * w * ch);
-        std::vector<float> srow((size_t)cache.w * ch);
         for (UINT y = 0; y < cache.h; y++) {
             const BYTE *s = cache.px.p + (size_t)y * cache.stride;
             for (UINT x = 0; x < cache.w; x++) {
@@ -952,17 +981,16 @@ public:
             float *o = &hrow[(size_t)y * w * ch];
             for (UINT x = 0; x < w; x++) {
                 const float *wt = &tx.w[xoff[x]]; int s0 = tx.start[x], n = tx.count[x];
-                for (int c = 0; c < ch; c++) { float acc = 0; for (int k = 0; k < n; k++) acc += wt[k] * srow[(s0 + k) * ch + c]; o[x * ch + c] = acc; }
+                for (int c = 0; c < ch; c++) { float a0 = 0; for (int k = 0; k < n; k++) a0 += wt[k] * srow[(s0 + k) * ch + c]; o[x * ch + c] = a0; }
             }
         }
         float mx = elem == 1 ? 255.0f : elem == 2 ? 65535.0f : 0;
-        std::vector<float> acc((size_t)w * ch);
         int yo = 0;
         for (UINT y = 0; y < h; y++) {
             int s0 = ty.start[y], n = ty.count[y]; const float *wt = &ty.w[yo]; yo += n;
-            std::fill(acc.begin(), acc.end(), 0.0f);
-            for (int k = 0; k < n; k++) { const float *r = &hrow[(size_t)(s0 + k) * w * ch]; for (size_t i = 0; i < acc.size(); i++) acc[i] += wt[k] * r[i]; }
-            BYTE *d = out.data() + (size_t)y * ostride;
+            std::fill(acc, acc + acc_len, 0.0f);
+            for (int k = 0; k < n; k++) { const float *r = &hrow[(size_t)(s0 + k) * w * ch]; for (size_t i = 0; i < acc_len; i++) acc[i] += wt[k] * r[i]; }
+            BYTE *d = out.p + (size_t)y * ostride;
             for (UINT x = 0; x < w; x++) {
                 float a = alpha >= 0 ? acc[x * ch + alpha] : 1;
                 for (int c = 0; c < ch; c++) {
@@ -987,7 +1015,7 @@ public:
         if (hr != S_OK || !r.Width || !r.Height) return hr;
         tt::ScopedLock l(lock);
         if (FAILED(hr = scale())) return hr;
-        return wic_copy_rect(out.data(), ostride, w, h, pf->bpp, &r, stride, size, buf);
+        return wic_copy_rect(out.p, ostride, w, h, pf->bpp, &r, stride, size, buf);
     }
     HRESULT WINAPI Initialize(IWICBitmapSource_ *s, UINT nw, UINT nh, DWORD m) override
     {
@@ -1225,26 +1253,30 @@ typedef BOOL (WINAPI *delobj_fn)(HANDLE);
 template <class F> F gdi(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 
 /* the pixels of an HBITMAP top-down at `bpp` (with its colour table for <= 8 bpp) */
-bool hbitmap_bits(HANDLE hbm, int bpp, std::vector<BYTE> &px, UINT &w, UINT &h, std::vector<WICColor> *pal)
+HRESULT hbitmap_bits(HANDLE hbm, int bpp, wic_buf &px, UINT &w, UINT &h, UINT &stride_out, std::vector<WICColor> *pal)
 {
     BITMAP_ bm;
-    if (!gdi<getobject_fn>("gdi32", "GetObjectW")(hbm, sizeof bm, &bm)) return false;
-    w = (UINT)bm.bmWidth; h = (UINT)std::abs(bm.bmHeight);
-    if (!w || !h) return false;
+    if (!gdi<getobject_fn>("gdi32", "GetObjectW")(hbm, sizeof bm, &bm)) return E_INVALIDARG;
+    if (bm.bmWidth <= 0 || bm.bmHeight == 0 || bm.bmHeight == INT_MIN) return E_INVALIDARG;
+    w = (UINT)bm.bmWidth;
+    h = (UINT)(bm.bmHeight < 0 ? -bm.bmHeight : bm.bmHeight);
+    uint64_t stride64 = (((uint64_t)bpp * w + 31) / 32) * 4;
+    size_t bytes = 0;
+    if (stride64 > 0xffffffffull || !wic_alloc_size(stride64, h, 1, &bytes) || bytes > 0x7fffffff) return E_OUTOFMEMORY;
+    if (!px.alloc(bytes)) return E_OUTOFMEMORY;
+    stride_out = (UINT)stride64;
     BMI_ bi; memset(&bi, 0, sizeof bi);
     bi.h.biSize = sizeof(BMIH_); bi.h.biWidth = (LONG)w; bi.h.biHeight = -(LONG)h; bi.h.biPlanes = 1; bi.h.biBitCount = (WORD)bpp;
-    UINT stride = wic_default_stride(bpp, w);
-    px.assign((size_t)stride * h, 0);
     HDC dc = gdi<ccdc_fn>("gdi32", "CreateCompatibleDC")(nullptr);
-    int lines = gdi<getdibits_fn>("gdi32", "GetDIBits")(dc, hbm, 0, h, px.data(), &bi, 0 /* DIB_RGB_COLORS */);
+    int lines = gdi<getdibits_fn>("gdi32", "GetDIBits")(dc, hbm, 0, h, px.p, &bi, 0 /* DIB_RGB_COLORS */);
     gdi<deldc_fn>("gdi32", "DeleteDC")(dc);
-    if (lines <= 0) return false;
+    if (lines <= 0) return E_INVALIDARG;
     if (pal && bpp <= 8) {
         pal->clear();
         UINT n = bi.h.biClrUsed ? bi.h.biClrUsed : 1u << bpp;
         for (UINT i = 0; i < n && i < 256; i++) pal->push_back(bi.colors[i] | 0xff000000u);
     }
-    return true;
+    return S_OK;
 }
 }
 
@@ -1385,8 +1417,9 @@ public:
         const wic_pf *pf = wic_pf_find(fmt);
         if (!pf || !pf->bpp) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
         if (!w || !h) return E_INVALIDARG;
-        if (stride < wic_row_bytes(pf->bpp, w)) return E_INVALIDARG;
-        if ((uint64_t)stride * (h - 1) + wic_row_bytes(pf->bpp, w) > size) return WINCODEC_ERR_INSUFFICIENTBUFFER;
+        uint64_t rb = ((uint64_t)pf->bpp * w + 7) / 8;
+        if (stride < rb) return E_INVALIDARG;
+        if (size < rb || (h > 1 && (uint64_t)stride > (size - rb) / (h - 1))) return WINCODEC_ERR_INSUFFICIENTBUFFER;
         return wic_create_bitmap_mem(w, h, fmt, stride, buf, size, b);
     }
     HRESULT WINAPI CreateBitmapFromHBITMAP(HANDLE hbm, HANDLE hpal, DWORD opt, IWICBitmap_ **b) override
@@ -1406,10 +1439,11 @@ public:
         else if (bpp == 4) fmt = &GUID_WICPixelFormat4bppIndexed;
         else if (bpp == 1) fmt = &GUID_WICPixelFormat1bppIndexed;
         else { bpp = 32; fmt = &GUID_WICPixelFormat32bppBGR; }
-        std::vector<BYTE> px; UINT w, h;
-        if (!hbitmap_bits(hbm, bpp, px, w, h, &pal)) return E_INVALIDARG;
+        wic_buf px; UINT w = 0, h = 0, stride = 0;
+        HRESULT hr = hbitmap_bits(hbm, bpp, px, w, h, stride, &pal);
+        if (FAILED(hr)) return hr;
         IWICBitmap_ *out;
-        HRESULT hr = wic_create_bitmap_mem(w, h, *fmt, wic_default_stride(bpp, w), px.data(), px.size(), &out);
+        hr = wic_create_bitmap_mem(w, h, *fmt, stride, px.p, px.n, &out);
         if (FAILED(hr)) return hr;
         if (!pal.empty()) { IWICPalette_ *p; wic_create_palette(&p); p->InitializeCustom(pal.data(), (UINT)pal.size()); out->SetPalette(p); p->Release(); }
         *b = out;
@@ -1421,36 +1455,39 @@ public:
         *b = nullptr;
         ICONINFO_ ii;
         if (!gdi<geticoninfo_fn>("user32", "GetIconInfo")(icon, &ii)) return WIC_HR_WIN32(tt_get_last_error() ? tt_get_last_error() : 1402);
-        std::vector<BYTE> color, mask; UINT w = 0, h = 0, mw = 0, mh = 0;
-        bool ok = true;
-        if (ii.hbmColor) ok = hbitmap_bits(ii.hbmColor, 32, color, w, h, nullptr);
-        if (ok && ii.hbmMask) ok = hbitmap_bits(ii.hbmMask, 32, mask, mw, mh, nullptr);
+        wic_buf color, mask; UINT w = 0, h = 0, mw = 0, mh = 0, cs = 0, ms = 0;
+        HRESULT hr = S_OK;
+        if (ii.hbmColor) hr = hbitmap_bits(ii.hbmColor, 32, color, w, h, cs, nullptr);
+        if (SUCCEEDED(hr) && ii.hbmMask) hr = hbitmap_bits(ii.hbmMask, 32, mask, mw, mh, ms, nullptr);
         delobj_fn del = gdi<delobj_fn>("gdi32", "DeleteObject");
         if (ii.hbmColor) del(ii.hbmColor);
         if (ii.hbmMask) del(ii.hbmMask);
-        if (!ok) return E_FAIL;
-        std::vector<BYTE> out;
+        if (FAILED(hr)) return hr == E_OUTOFMEMORY ? E_OUTOFMEMORY : E_FAIL;
+        wic_buf out;
         if (ii.hbmColor) {
-            out = color;
+            if (!out.alloc(color.n)) return E_OUTOFMEMORY;
+            memcpy(out.p, color.p, color.n);
             bool has_alpha = false;
-            for (size_t i = 3; i < out.size(); i += 4) if (out[i]) { has_alpha = true; break; }
+            for (size_t i = 3; i < out.n; i += 4) if (out.p[i]) { has_alpha = true; break; }
             if (!has_alpha)
                 for (UINT y = 0; y < h; y++)
                     for (UINT x = 0; x < w; x++)
-                        out[(size_t)(y * w + x) * 4 + 3] = (y < mh && x < mw && mask[(size_t)(y * mw + x) * 4]) ? 0 : 255;
+                        out.p[((size_t)y * w + x) * 4 + 3] = (mask.p && y < mh && x < mw && mask.p[((size_t)y * mw + x) * 4]) ? 0 : 255;
         } else {
             /* monochrome icon: the mask bitmap holds the AND mask above the XOR mask */
             w = mw; h = mh / 2;
-            out.assign((size_t)w * h * 4, 0);
+            size_t obytes = 0;
+            if (!mask.p || !w || !h || !wic_alloc_size(w, h, 4, &obytes) || obytes > 0x7fffffff || !out.alloc(obytes))
+                return !w || !h ? E_FAIL : E_OUTOFMEMORY;
             for (UINT y = 0; y < h; y++)
                 for (UINT x = 0; x < w; x++) {
-                    bool andb = mask[(size_t)(y * w + x) * 4] != 0, xorb = mask[(size_t)((y + h) * w + x) * 4] != 0;
-                    BYTE *p = &out[(size_t)(y * w + x) * 4];
+                    bool andb = mask.p[((size_t)y * w + x) * 4] != 0, xorb = mask.p[((size_t)(y + h) * w + x) * 4] != 0;
+                    BYTE *p = &out.p[((size_t)y * w + x) * 4];
                     if (!andb) { p[0] = p[1] = p[2] = xorb ? 255 : 0; p[3] = 255; }
                     else if (xorb) p[3] = 255;   /* inverted pixels show as black */
                 }
         }
-        return wic_create_bitmap_mem(w, h, GUID_WICPixelFormat32bppBGRA, w * 4, out.data(), out.size(), b);
+        return wic_create_bitmap_mem(w, h, GUID_WICPixelFormat32bppBGRA, w * 4, out.p, out.n, b);
     }
     HRESULT WINAPI CreateComponentEnumerator(DWORD types, DWORD opt, IEnumUnknown_ **e) override
     {
@@ -1579,11 +1616,17 @@ static WINAPI HRESULT tt_WICCreateBitmapFromSectionEx(UINT w, UINT h, const GUID
     *out = nullptr;
     const wic_pf *pf = wic_pf_find(fmt);
     if (!pf || !pf->bpp) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
-    if (!w || !h || stride < wic_row_bytes(pf->bpp, w)) return E_INVALIDARG;
+    uint64_t rb = ((uint64_t)pf->bpp * w + 7) / 8;
+    if (!w || !h || stride < rb) return E_INVALIDARG;
     static void *mv_slot_; mapview_fn const mv = (mapview_fn)tt_cached_builtin(&mv_slot_, "kernel32", "MapViewOfFile");
     /* map from the allocation-granularity boundary below offset */
     UINT base = offset & ~0xffffu, delta = offset - base;
-    size_t len = (size_t)stride * (h - 1) + wic_row_bytes(pf->bpp, w) + delta;
+    uint64_t len64 = 0;
+    if (__builtin_mul_overflow((uint64_t)stride, (uint64_t)(h - 1), &len64) ||
+        __builtin_add_overflow(len64, rb, &len64) ||
+        __builtin_add_overflow(len64, (uint64_t)delta, &len64) || len64 > SIZE_MAX)
+        return WIC_E_OVERFLOW;
+    size_t len = (size_t)len64;
     DWORD acc = access == 1 /* WICSectionAccessLevelRead */ ? 4 /* FILE_MAP_READ */ : 6 /* FILE_MAP_READ|WRITE */;
     BYTE *view = (BYTE *)mv(section, acc, 0, base, len);
     if (!view) return WIC_HR_WIN32(tt_get_last_error());

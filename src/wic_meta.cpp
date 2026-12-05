@@ -52,16 +52,22 @@ HRESULT wic_pv_copy(PROPVARIANT *d, const PROPVARIANT *s)
     case VT_LPSTR: d->pwszVal = (WCHAR *)dup_str((const char *)s->pwszVal); break;
     case VT_LPWSTR: d->pwszVal = dup_wstr(s->pwszVal); break;
     case VT_CLSID: d->puuid = (GUID *)co_alloc(16); memcpy(d->puuid, s->puuid, 16); break;
-    case VT_BLOB: d->blob.pBlobData = (BYTE *)co_alloc(s->blob.cbSize); memcpy(d->blob.pBlobData, s->blob.pBlobData, s->blob.cbSize); break;
+    case VT_BLOB:
+        d->blob.pBlobData = (BYTE *)co_alloc(s->blob.cbSize);
+        if (!d->blob.pBlobData) { d->vt = VT_EMPTY; return E_OUTOFMEMORY; }
+        if (s->blob.cbSize) memcpy(d->blob.pBlobData, s->blob.pBlobData, s->blob.cbSize);
+        break;
     case VT_UNKNOWN: if (s->punkVal) ((tt::IUnknown *)s->punkVal)->AddRef(); break;
     default:
         if (s->vt & VT_VECTOR) {
             USHORT t = s->vt & VT_TYPEMASK;
             size_t es = vec_elem(t), n = s->blob.cbSize;
+            if (es && n > SIZE_MAX / es) { d->vt = VT_EMPTY; return E_OUTOFMEMORY; }
             d->blob.pBlobData = (BYTE *)co_alloc(es * n);
+            if (!d->blob.pBlobData) { d->vt = VT_EMPTY; return E_OUTOFMEMORY; }
             if (t == VT_LPSTR) for (size_t i = 0; i < n; i++) ((char **)(void *)d->blob.pBlobData)[i] = dup_str(((char **)(void *)s->blob.pBlobData)[i]);
             else if (t == VT_LPWSTR) for (size_t i = 0; i < n; i++) ((WCHAR **)(void *)d->blob.pBlobData)[i] = dup_wstr(((WCHAR **)(void *)s->blob.pBlobData)[i]);
-            else memcpy(d->blob.pBlobData, s->blob.pBlobData, es * n);
+            else if (es && n) memcpy(d->blob.pBlobData, s->blob.pBlobData, es * n);
         }
     }
     return S_OK;
@@ -72,7 +78,11 @@ PROPVARIANT wic_pv_str(const char *s, size_t n)
 {
     PROPVARIANT p; memset(&p, 0, sizeof p);
     if (n == (size_t)-1) n = strlen(s);
-    char *r = (char *)co_alloc(n + 1); memcpy(r, s, n); r[n] = 0;
+    if (n == SIZE_MAX) return p;
+    char *r = (char *)co_alloc(n + 1);
+    if (!r) return p;
+    if (n) memcpy(r, s, n);
+    r[n] = 0;
     p.vt = VT_LPSTR; p.pwszVal = (WCHAR *)r;
     return p;
 }
@@ -80,8 +90,10 @@ PROPVARIANT wic_pv_wstr(const WCHAR *s) { PROPVARIANT p; memset(&p, 0, sizeof p)
 PROPVARIANT wic_pv_blob(USHORT vt, const void *data, size_t n)
 {
     PROPVARIANT p; memset(&p, 0, sizeof p);
-    p.vt = vt; p.blob.cbSize = (ULONG)n; p.blob.pBlobData = (BYTE *)co_alloc(n);
-    if (n) memcpy(p.blob.pBlobData, data, n);
+    BYTE *b = (BYTE *)co_alloc(n);
+    if (!b) return p;
+    p.vt = vt; p.blob.cbSize = (ULONG)n; p.blob.pBlobData = b;
+    if (n) memcpy(b, data, n);
     return p;
 }
 PROPVARIANT wic_pv_unknown(tt::IUnknown *u) { PROPVARIANT p; memset(&p, 0, sizeof p); p.vt = VT_UNKNOWN; p.punkVal = u; return p; }
@@ -564,12 +576,18 @@ bool wic_query_writer_items(IWICMetadataQueryWriter_ *w, std::vector<std::pair<s
 static uint16_t g16(const BYTE *p, bool le) { return le ? (uint16_t)(p[0] | p[1] << 8) : (uint16_t)(p[0] << 8 | p[1]); }
 static uint32_t g32(const BYTE *p, bool le) { return le ? (uint32_t)(p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24) : ((uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]); }
 
-static IWICMetadataReader_ *parse_ifd(const BYTE *t, size_t n, size_t off, bool le, const GUID &fmt, int depth)
+struct ifd_budget {
+    size_t bytes_left;
+    size_t items_left;
+};
+
+static IWICMetadataReader_ *parse_ifd(const BYTE *t, size_t n, size_t off, bool le, const GUID &fmt, int depth, ifd_budget &budget)
 {
     std::vector<wic_item> items;
-    if (depth < 4 && off + 2 <= n) {
+    if (depth < 4 && off <= n && n - off >= 2) {
         unsigned count = g16(t + off, le);
-        for (unsigned i = 0; i < count && off + 2 + 12 * (i + 1) <= n; i++) {
+        size_t max_cnt = std::min<size_t>(count, (n - off - 2) / 12);
+        for (size_t i = 0; i < max_cnt && budget.items_left > 0; i++) {
             const BYTE *e = t + off + 2 + 12 * i;
             uint16_t tag = g16(e, le), type = g16(e + 2, le);
             uint32_t cnt = g32(e + 4, le);
@@ -577,30 +595,51 @@ static IWICMetadataReader_ *parse_ifd(const BYTE *t, size_t n, size_t off, bool 
             if (type == 0 || type > 13 || !cnt) continue;
             uint64_t bytes = (uint64_t)sizes[type] * cnt;
             const BYTE *d = bytes <= 4 ? e + 8 : nullptr;
-            if (!d) { uint32_t o = g32(e + 8, le); if (o + bytes > n) continue; d = t + o; }
+            if (!d) { uint32_t o = g32(e + 8, le); if (o > n || bytes > n - o) continue; d = t + o; }
             wic_item it; memset(&it, 0, sizeof it);
             it.id = wic_pv_ui(VT_UI2, tag);
             if ((tag == 34665 || tag == 34853 || tag == 40965) && (type == 4 || type == 13)) {
                 const GUID &sub = tag == 34665 ? GUID_MetadataFormatExif : tag == 34853 ? GUID_MetadataFormatGps : GUID_MetadataFormatInterop;
-                it.value = wic_pv_unknown(parse_ifd(t, n, g32(d, le), le, sub, depth + 1));
+                budget.items_left--;
+                it.value = wic_pv_unknown(parse_ifd(t, n, g32(d, le), le, sub, depth + 1, budget));
                 items.push_back(it);
                 continue;
             }
             USHORT vt;
             switch (type) {
             case 1: vt = VT_UI1; break;
-            case 2: { size_t l = cnt; while (l && !d[l - 1]) l--; it.value = wic_pv_str((const char *)d, l); items.push_back(it); continue; }
+            case 2: {
+                size_t l = cnt;
+                while (l && !d[l - 1]) l--;
+                size_t cost = l + 1;
+                if (cost > budget.bytes_left) continue;
+                it.value = wic_pv_str((const char *)d, l);
+                if (it.value.vt == VT_EMPTY) break;
+                budget.bytes_left -= cost;
+                budget.items_left--;
+                items.push_back(it);
+                continue;
+            }
             case 3: vt = VT_UI2; break;
             case 4: case 13: vt = VT_UI4; break;
             case 5: vt = VT_UI8; break;
             case 6: vt = VT_I1; break;
-            case 7: it.value = wic_pv_blob(VT_BLOB, d, cnt); items.push_back(it); continue;
+            case 7: {
+                if (cnt > budget.bytes_left) continue;
+                it.value = wic_pv_blob(VT_BLOB, d, cnt);
+                if (it.value.vt == VT_EMPTY) break;
+                budget.bytes_left -= cnt;
+                budget.items_left--;
+                items.push_back(it);
+                continue;
+            }
             case 8: vt = VT_I2; break;
             case 9: vt = VT_I4; break;
             case 10: vt = VT_I8; break;
             case 11: vt = VT_R4; break;
             default: vt = VT_R8; break;
             }
+            if (type == 2 || type == 7) break;   /* co_alloc OOM */
             auto elem = [&](uint32_t k) -> uint64_t {
                 const BYTE *p = d + (size_t)k * sizes[type];
                 switch (sizes[type]) {
@@ -612,14 +651,20 @@ static IWICMetadataReader_ *parse_ifd(const BYTE *t, size_t n, size_t off, bool 
                     return (uint64_t)g32(p + 4, le) << 32 | g32(p, le);   /* rational: numerator low, denominator high */
                 }
             };
-            if (cnt == 1) it.value = wic_pv_ui(vt, elem(0));
-            else {
-                size_t es = sizes[type] == 8 ? 8 : sizes[type];
-                std::vector<BYTE> buf(es * cnt);
-                for (uint32_t k = 0; k < cnt; k++) { uint64_t v = elem(k); memcpy(&buf[k * es], &v, es); }
-                it.value = wic_pv_blob(VT_VECTOR | vt, buf.data(), buf.size());
+            if (cnt == 1) {
+                it.value = wic_pv_ui(vt, elem(0));
+            } else {
+                size_t es = sizes[type];
+                if (bytes > budget.bytes_left) continue;
+                BYTE *raw = (BYTE *)co_alloc((size_t)bytes);
+                if (!raw) break;
+                for (uint32_t k = 0; k < cnt; k++) { uint64_t v = elem(k); memcpy(raw + (size_t)k * es, &v, es); }
+                it.value.vt = (USHORT)(VT_VECTOR | vt);
                 it.value.blob.cbSize = cnt;
+                it.value.blob.pBlobData = raw;
+                budget.bytes_left -= (size_t)bytes;
             }
+            budget.items_left--;
             items.push_back(it);
         }
     }
@@ -628,5 +673,8 @@ static IWICMetadataReader_ *parse_ifd(const BYTE *t, size_t n, size_t off, bool 
 
 IWICMetadataReader_ *wic_parse_ifd(const BYTE *tiff, size_t n, size_t off, bool le, const GUID &fmt)
 {
-    return parse_ifd(tiff, n, off, le, fmt, 0);
+    constexpr size_t MAX_META_BYTES = 32u << 20;
+    size_t byte_cap = n < (MAX_META_BYTES - 65536) / 4 ? n * 4 + 65536 : MAX_META_BYTES;
+    ifd_budget budget{ byte_cap, 8192 };
+    return parse_ifd(tiff, n, off, le, fmt, 0, budget);
 }
