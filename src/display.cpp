@@ -5,6 +5,7 @@
  */
 #include "display.h"
 #include "user.h"
+#include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -32,6 +33,61 @@ static long read_hex(const std::string &path, long def)
     char b[32] = { 0 };
     if (!read_file(path, b, sizeof b - 1)) return def;
     return strtol(b, NULL, 16);
+}
+static uint64_t read_u64(const std::string &path, uint64_t def)
+{
+    char b[64] = { 0 };
+    if (!read_file(path, b, sizeof b - 1)) return def;
+    char *end = NULL;
+    unsigned long long v = strtoull(b, &end, 0);
+    return end && end != b ? (uint64_t)v : def;
+}
+static bool parse_pci_bdf(const std::string &dev_dir, const char *real_path,
+                          uint32_t &dom, uint32_t &bus, uint32_t &slot, uint32_t &func)
+{
+    char buf[1024] = { 0 };
+    if (read_file(dev_dir + "/uevent", buf, sizeof buf - 1)) {
+        for (char *p = buf; p && *p; ) {
+            char *nl = strchr(p, '\n');
+            if (nl) *nl = 0;
+            if (!strncmp(p, "PCI_SLOT_NAME=", 14)) {
+                unsigned d = 0, b = 0, s = 0, f = 0;
+                if (sscanf(p + 14, "%x:%x:%x.%x", &d, &b, &s, &f) == 4) {
+                    dom = d; bus = b; slot = s; func = f;
+                    return true;
+                }
+            }
+            p = nl ? nl + 1 : NULL;
+        }
+    }
+    if (real_path && *real_path) {
+        const char *base = strrchr(real_path, '/');
+        base = base ? base + 1 : real_path;
+        unsigned d = 0, b = 0, s = 0, f = 0;
+        if (sscanf(base, "%x:%x:%x.%x", &d, &b, &s, &f) == 4) {
+            dom = d; bus = b; slot = s; func = f;
+            return true;
+        }
+    }
+    return false;
+}
+static uint64_t parse_pci_resource_vram(const std::string &dev_dir)
+{
+    char buf[4096] = { 0 };
+    if (!read_file(dev_dir + "/resource", buf, sizeof buf - 1)) return 0;
+    uint64_t best = 0;
+    for (char *p = buf; p && *p; ) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = 0;
+        unsigned long long s = 0, e = 0, fl = 0;
+        if (sscanf(p, "%llx %llx %llx", &s, &e, &fl) == 3 &&
+            (fl & 0x2200ULL) == 0x2200ULL /* IORESOURCE_MEM | IORESOURCE_PREFETCH */ && e > s) {
+            uint64_t sz = (uint64_t)(e - s) + 1;
+            if (sz > best) best = sz;
+        }
+        p = nl ? nl + 1 : NULL;
+    }
+    return best >= (256ULL << 20) ? best : 0;
 }
 static uint32_t fnv(const std::string &s) { uint32_t h = 2166136261u; for (unsigned char c : s) h = (h ^ c) * 16777619u; return h; }
 
@@ -121,79 +177,149 @@ void tt_display_monitor(int i, tt_display_mon *m)
     m->hash = fnv(conn.empty() ? std::string("output:") + (wm ? wm->name : "") : conn);
 }
 
-/* ---- the adapter ---- */
+/* ---- the adapters ---- */
 
+struct pci_name_cache_entry { uint32_t key; char dev[128], ven[128]; };
 static pthread_mutex_t names_lock = PTHREAD_MUTEX_INITIALIZER;
-static uint32_t names_key = 0xffffffff;
-static char names_dev[128], names_ven[128];
-/* vendor and device names from pci.ids */
+static pci_name_cache_entry names_cache[8];
+static int names_count;
+/* vendor and device names from pci.ids (cached up to 8 PCI devices for multi-GPU) */
 static void pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *dname, size_t dn)
 {
     tt::ScopedLock l(names_lock);
     uint32_t key = (uint32_t)ven << 16 | dev;
-    if (key != names_key) {
-        names_key = key; names_dev[0] = names_ven[0] = 0;
-        static const char *const files[] = { "/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids", "/usr/share/pci.ids" };
-        for (const char *f : files) {
-            FILE *fp = fopen(f, "re");
-            if (!fp) continue;
-            char line[512];
-            bool in_vendor = false;
-            while (fgets(line, sizeof line, fp)) {
-                if (line[0] == '#' || line[0] == '\n') continue;
-                if (line[0] == 'C' && line[1] == ' ') break;   /* the class list follows the vendors */
-                if (line[0] != '\t') {
-                    if (in_vendor) break;
-                    if (strtoul(line, NULL, 16) == ven && line[4] == ' ') { in_vendor = true; snprintf(names_ven, sizeof names_ven, "%s", line + 6); }
-                } else if (in_vendor && line[1] != '\t' && strtoul(line + 1, NULL, 16) == dev && line[5] == ' ') {
-                    snprintf(names_dev, sizeof names_dev, "%s", line + 7);
-                    break;
-                }
-            }
-            fclose(fp);
-            for (char *s : { names_ven, names_dev }) { size_t n = strlen(s); while (n && (s[n - 1] == '\n' || s[n - 1] == ' ')) s[--n] = 0; }
-            break;
+    for (int i = 0; i < names_count; i++) {
+        if (names_cache[i].key == key) {
+            snprintf(vname, vn, "%s", names_cache[i].ven);
+            snprintf(dname, dn, "%s", names_cache[i].dev);
+            return;
         }
     }
-    snprintf(vname, vn, "%s", names_ven);
-    snprintf(dname, dn, "%s", names_dev);
+    pci_name_cache_entry entry = {};
+    entry.key = key;
+    static const char *const files[] = { "/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids", "/usr/share/pci.ids" };
+    for (const char *f : files) {
+        FILE *fp = fopen(f, "re");
+        if (!fp) continue;
+        char line[512];
+        bool in_vendor = false;
+        while (fgets(line, sizeof line, fp)) {
+            if (line[0] == '#' || line[0] == '\n') continue;
+            if (line[0] == 'C' && line[1] == ' ') break;   /* the class list follows the vendors */
+            if (line[0] != '\t') {
+                if (in_vendor) break;
+                if (strtoul(line, NULL, 16) == ven && line[4] == ' ') { in_vendor = true; snprintf(entry.ven, sizeof entry.ven, "%s", line + 6); }
+            } else if (in_vendor && line[1] != '\t' && strtoul(line + 1, NULL, 16) == dev && line[5] == ' ') {
+                snprintf(entry.dev, sizeof entry.dev, "%s", line + 7);
+                break;
+            }
+        }
+        fclose(fp);
+        for (char *s : { entry.ven, entry.dev }) { size_t n = strlen(s); while (n && (s[n - 1] == '\n' || s[n - 1] == ' ')) s[--n] = 0; }
+        break;
+    }
+    int slot = names_count < 8 ? names_count++ : 7;
+    names_cache[slot] = entry;
+    snprintf(vname, vn, "%s", entry.ven);
+    snprintf(dname, dn, "%s", entry.dev);
+}
+
+void tt_display_adapters(std::vector<tt_display_adapter> &out)
+{
+    out.clear();
+    uint64_t phys = tt_phys_total();
+    uint64_t shared = phys ? phys / 2 : (2ULL << 30);
+    int mons = tt_wl_monitor_count();
+    if (mons < 1) mons = 1;
+
+    /* the card driving the first monitor first, then every remaining PCI display card in numeric order */
+    tt_display_mon m0;
+    tt_display_monitor(0, &m0);
+    std::vector<std::string> cards;
+    if (*m0.connector) {
+        const char *dash = strchr(m0.connector, '-');
+        if (dash) cards.push_back(std::string(m0.connector, (size_t)(dash - m0.connector)));
+    }
+    if (DIR *d = opendir(drm_root())) {
+        struct dirent *e;
+        std::vector<std::string> all;
+        while ((e = readdir(d)))
+            if (!strncmp(e->d_name, "card", 4) && isdigit((unsigned char)e->d_name[4]) && !strchr(e->d_name, '-'))
+                all.push_back(e->d_name);
+        closedir(d);
+        std::sort(all.begin(), all.end(), [](const std::string &x, const std::string &y) { return atoi(x.c_str() + 4) < atoi(y.c_str() + 4); });
+        for (const auto &c : all)
+            if (std::find(cards.begin(), cards.end(), c) == cards.end()) cards.push_back(c);
+    }
+    std::vector<std::string> seen_real;
+    for (const auto &c : cards) {
+        std::string dev = std::string(drm_root()) + "/" + c + "/device";
+        long ven = read_hex(dev + "/vendor", -1);
+        if (ven < 0) continue;
+        long cls = read_hex(dev + "/class", 0x030000);
+        if (((uint32_t)cls >> 16) != 0x03) continue;
+        char real[PATH_MAX] = { 0 };
+        const char *rp = realpath(dev.c_str(), real);
+        std::string key = rp ? rp : dev;
+        if (std::find(seen_real.begin(), seen_real.end(), key) != seen_real.end()) continue;
+        seen_real.push_back(key);
+
+        tt_display_adapter a;
+        memset(&a, 0, sizeof a);
+        a.pci = true;
+        a.ven = (uint16_t)ven;
+        a.dev = (uint16_t)read_hex(dev + "/device", 0);
+        a.sven = (uint16_t)read_hex(dev + "/subsystem_vendor", 0);
+        a.sdev = (uint16_t)read_hex(dev + "/subsystem_device", 0);
+        a.rev = (uint8_t)read_hex(dev + "/revision", 0);
+        a.cls = (uint32_t)cls;
+        a.hash = fnv(key);
+        parse_pci_bdf(dev, rp, a.pci_domain, a.pci_bus, a.pci_dev, a.pci_func);
+
+        uint64_t vram_sysfs = read_u64(dev + "/mem_info_vram_total", 0);
+        if (a.ven == 0x8086 && a.pci_bus == 0 && a.pci_dev == 2) a.integrated = true;
+        else if (a.ven == 0x1002 && vram_sysfs > 0 && vram_sysfs <= (512ULL << 20)) a.integrated = true;
+
+        if (vram_sysfs > 0) a.vram_total = vram_sysfs;
+        else if (!a.integrated) {
+            uint64_t bar = parse_pci_resource_vram(dev);
+            a.vram_total = bar ? bar : (2ULL << 30);
+        } else {
+            a.vram_total = 128ULL << 20;
+        }
+        uint64_t used = read_u64(dev + "/mem_info_vram_used", 0);
+        a.vram_used = used <= a.vram_total ? used : a.vram_total;
+        a.shared_mem = shared;
+
+        pci_names(a.ven, a.dev, a.vendor, sizeof a.vendor, a.name, sizeof a.name);
+        if (!a.name[0]) snprintf(a.name, sizeof a.name, "Microsoft Basic Display Adapter");
+        if (!a.vendor[0]) snprintf(a.vendor, sizeof a.vendor, "(Standard display types)");
+        a.luid_low = 0x54540001u + (DWORD)out.size();
+        a.luid_high = 0;
+        a.num_sources = out.empty() ? (UINT)mons : 0;
+        out.push_back(a);
+    }
+    if (out.empty()) {
+        tt_display_adapter a;
+        memset(&a, 0, sizeof a);
+        a.cls = 0x030000;
+        a.hash = 0x54540001;
+        a.vram_total = 2ULL << 30;
+        a.shared_mem = shared;
+        snprintf(a.name, sizeof a.name, "Microsoft Basic Display Adapter");
+        snprintf(a.vendor, sizeof a.vendor, "(Standard display types)");
+        a.luid_low = 0x54540001u;
+        a.luid_high = 0;
+        a.num_sources = (UINT)mons;
+        out.push_back(a);
+    }
 }
 
 void tt_display_adapter_info(tt_display_adapter *a)
 {
-    memset(a, 0, sizeof *a);
-    /* the card driving the first monitor, else the first card with a PCI device */
-    tt_display_mon m0;
-    tt_display_monitor(0, &m0);
-    std::vector<std::string> cards;
-    if (*m0.connector) cards.push_back(std::string(m0.connector, strchr(m0.connector, '-')));
-    if (DIR *d = opendir(drm_root())) {
-        struct dirent *e;
-        std::vector<std::string> all;
-        while ((e = readdir(d))) if (!strncmp(e->d_name, "card", 4) && !strchr(e->d_name, '-')) all.push_back(e->d_name);
-        closedir(d);
-        std::sort(all.begin(), all.end(), [](const std::string &x, const std::string &y) { return atoi(x.c_str() + 4) < atoi(y.c_str() + 4); });
-        cards.insert(cards.end(), all.begin(), all.end());
-    }
-    for (auto &c : cards) {
-        std::string dev = std::string(drm_root()) + "/" + c + "/device";
-        long ven = read_hex(dev + "/vendor", -1);
-        if (ven < 0) continue;
-        a->pci = true;
-        a->ven = (uint16_t)ven;
-        a->dev = (uint16_t)read_hex(dev + "/device", 0);
-        a->sven = (uint16_t)read_hex(dev + "/subsystem_vendor", 0);
-        a->sdev = (uint16_t)read_hex(dev + "/subsystem_device", 0);
-        a->rev = (uint8_t)read_hex(dev + "/revision", 0);
-        a->cls = (uint32_t)read_hex(dev + "/class", 0x030000);
-        char real[PATH_MAX];
-        a->hash = fnv(realpath(dev.c_str(), real) ? real : dev.c_str());
-        break;
-    }
-    if (a->pci) pci_names(a->ven, a->dev, a->vendor, sizeof a->vendor, a->name, sizeof a->name);
-    if (!a->name[0]) snprintf(a->name, sizeof a->name, "Microsoft Basic Display Adapter");   /* a GPU without a name: as Windows without its driver */
-    if (!a->vendor[0]) snprintf(a->vendor, sizeof a->vendor, "(Standard display types)");
-    if (!a->pci) { a->cls = 0x030000; a->hash = 0x54540001; }
+    std::vector<tt_display_adapter> list;
+    tt_display_adapters(list);
+    *a = list[0];
 }
 
 std::string tt_display_monitor_id(const tt_display_mon &m)

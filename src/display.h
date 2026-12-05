@@ -9,6 +9,10 @@
 #pragma once
 #include "titania.h"
 #include <string>
+#include <vector>
+
+/* WDDM 3.1 driver version packed as major.minor.build.rev (shared by D3DKMT and dxcore) */
+inline constexpr uint64_t TT_DISPLAY_DRIVER_VERSION = (31ULL << 48) | (0ULL << 32) | (100ULL << 16) | 0ULL;
 
 struct tt_display_mon {
     bool edid_ok;                /* a valid EDID; otherwise a "Default_Monitor" (Windows' name for a monitor without one) */
@@ -29,15 +33,24 @@ struct tt_display_mon {
 
 struct tt_display_adapter {
     bool pci;                    /* found in sysfs */
+    bool integrated;             /* integrated GPU vs discrete */
     uint16_t ven, dev, sven, sdev;
     uint8_t rev;
     uint32_t cls;                /* PCI class code (0x030000) */
+    uint32_t pci_domain, pci_bus, pci_dev, pci_func;
+    uint64_t vram_total;         /* dedicated adapter video memory (bytes) */
+    uint64_t vram_used;          /* current VRAM usage (bytes, <= vram_total) */
+    uint64_t shared_mem;         /* shared system memory (bytes, half of host RAM) */
     char name[128], vendor[128]; /* from pci.ids when available */
     uint32_t hash;
+    DWORD luid_low;              /* 0x54540001 for adapter 0, 0x54540002 for adapter 1, ... */
+    LONG luid_high;
+    UINT num_sources;            /* VidPn sources (monitor count on adapter 0, 0 on secondary) */
 };
 
 void tt_display_monitor(int i, tt_display_mon *out);   /* i: Wayland monitor index */
 void tt_display_adapter_info(tt_display_adapter *out);
+void tt_display_adapters(std::vector<tt_display_adapter> &out);
 /* device instance IDs: "DISPLAY\DEL40A3\5&...&0&UID..." and "PCI\VEN_....&DEV_....&SUBSYS_........&REV_..\3&..." */
 std::string tt_display_monitor_id(const tt_display_mon &m);
 std::string tt_display_adapter_id(const tt_display_adapter &a);
