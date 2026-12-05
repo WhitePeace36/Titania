@@ -363,6 +363,8 @@ const ViewIids vv_haptics = { &IID_VV_Haptics, &IID_IT_Haptics, &IID_IR_Haptics,
 
 /* ------------------------------------------------------------------ devices */
 
+/* Windows.Gaming.Input.Headset: evdev exposes no controller headset audio endpoint, so Dev::headset
+ * remains null until a controller headset producer is wired up */
 class HeadsetObj final : public tt::Com<HeadsetObj, IHeadset> {
 public:
     std::u16string capture_id, render_id;
@@ -494,6 +496,7 @@ template <class O> struct ControllerPart final : Part<IGameController, O> {
     HRESULT WINAPI get_Headset(IHeadset **v) override
     {
         if (!v) return E_POINTER;
+        if (!__atomic_load_n(&this->o_->dev->headset, __ATOMIC_ACQUIRE)) { *v = nullptr; return S_OK; }
         tt::ScopedLock l(this->o_->dev->lock);
         *v = this->o_->dev->headset;
         if (*v) (*v)->AddRef();
@@ -976,8 +979,13 @@ public:
     }
 };
 
-/* outer IGameController wrapper when a custom factory returns an inner IInspectable without IGameController */
-class CustomControllerWrap final : public tt::Com<CustomControllerWrap, IInspectable> {
+constexpr HRESULT E_UNEXPECTED_ = (HRESULT)0x8000FFFF;
+
+/* outer IGameController wrapper when a custom factory returns an inner IInspectable without IGameController;
+ * note: inner is a standalone guest object (not COM-aggregated with pUnkOuter), so interfaces delegated
+ * directly to inner retain inner's own IUnknown identity */
+class CustomControllerWrap final : public IInspectable {
+    LONG refs_ = 1;
 public:
     Dev *dev;
     IInspectable *inner;
@@ -986,9 +994,22 @@ public:
     CustomControllerWrap(Dev *d, IInspectable *in) : dev(d), inner(in) { d->addref(); in->AddRef(); }
     ~CustomControllerWrap()
     {
-        AddRef();   /* guard against inner releasing an outer interface during teardown */
-        if (inner) inner->Release();
+        /* detach inner before releasing so re-entrant calls during inner's teardown see inner == nullptr;
+         * refs_ was raised to a high sentinel in Release() so nested Release() calls cannot re-delete this */
+        IInspectable *in = inner;
+        inner = nullptr;
+        if (in) in->Release();
         dev->release();
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) {
+            __atomic_store_n(&refs_, 0x40000000, __ATOMIC_RELEASE);
+            delete this;
+        }
+        return (ULONG)r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -997,11 +1018,42 @@ public:
         if (iid == IID_IGameController) { AddRef(); *out = static_cast<IGameController *>(&ctl); return S_OK; }
         if (iid == IID_IGameControllerBatteryInfo) { AddRef(); *out = static_cast<IGameControllerBatteryInfo *>(&battery); return S_OK; }
         *out = nullptr;
-        return inner->QueryInterface(iid, out);
+        return inner ? inner->QueryInterface(iid, out) : E_NOINTERFACE;
     }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IGameController, &IID_IGameControllerBatteryInfo }); }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { if (!n) return E_POINTER; return inner->GetRuntimeClassName(n); }
-    HRESULT WINAPI GetTrustLevel(int *t) override { if (!t) return E_POINTER; return inner->GetTrustLevel(t); }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override
+    {
+        if (!c || !g) return E_POINTER;
+        *c = 0; *g = nullptr;
+        std::vector<GUID> list = { IID_IGameController, IID_IGameControllerBatteryInfo };
+        ULONG nc = 0;
+        GUID *ng = nullptr;
+        if (inner && inner->GetIids(&nc, &ng) == S_OK && ng) {
+            ULONG lim = nc > 4096 ? 4096 : nc;
+            for (ULONG i = 0; i < lim; i++) {
+                bool dup = false;
+                for (const GUID &e : list) if (e == ng[i]) { dup = true; break; }
+                if (!dup) list.push_back(ng[i]);
+            }
+            api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(ng);
+        }
+        GUID *out = (GUID *)tt_heap_alloc(sizeof(GUID) * list.size(), false);
+        if (!out) return E_OUTOFMEMORY;
+        memcpy(out, list.data(), sizeof(GUID) * list.size());
+        *c = (ULONG)list.size();
+        *g = out;
+        return S_OK;
+    }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
+    {
+        if (!n) return E_POINTER;
+        *n = nullptr;
+        return inner ? inner->GetRuntimeClassName(n) : E_UNEXPECTED_;
+    }
+    HRESULT WINAPI GetTrustLevel(int *t) override
+    {
+        if (!t) return E_POINTER;
+        return inner ? inner->GetTrustLevel(t) : E_UNEXPECTED_;
+    }
 };
 
 /* ------------------------------------------------------------------ the controller list */
@@ -1035,6 +1087,7 @@ struct FactoryReg {
     XusbDeviceSubtype xusb_subtype;
 };
 struct CustomCtl {
+    LONG refs = 1;
     Dev *dev;
     ICustomGameControllerFactory *factory;
     void *factory_id;
@@ -1044,6 +1097,16 @@ struct CustomCtl {
     IGameControllerInputSink *sink;
     bool added_sent;
     bool pending_remove;
+    ~CustomCtl()
+    {
+        if (sink) sink->Release();
+        gc->Release();
+        provider->Release();
+        factory->Release();
+        dev->release();
+    }
+    void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    void release() { if (!__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) delete this; }
 };
 std::vector<Ctl> ctls;
 std::vector<FactoryReg> custom_regs;
@@ -1099,12 +1162,7 @@ void finish_remove_custom(CustomCtl *cc)
 {
     if (cc->sink) cc->sink->OnInputSuspended(now_us());
     cc->factory->OnGameControllerRemoved(cc->gc);
-    if (cc->sink) cc->sink->Release();
-    cc->gc->Release();
-    cc->provider->Release();
-    cc->factory->Release();
-    cc->dev->release();
-    delete cc;
+    cc->release();
 }
 
 /* instantiate a custom controller for (factory, dev) with no lock held across guest COM calls */
@@ -1145,7 +1203,7 @@ void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, 
         tt::ScopedLock l(g_lock);
         erase_creating_locked(fid, dev);
         if (dev_in_ctls_locked(dev)) {
-            cc = new CustomCtl{ dev, factory, fid, prov, gc, gc_id, sink, false, false };
+            cc = new CustomCtl{ 1, dev, factory, fid, prov, gc, gc_id, sink, false, false };
             custom_ctls.push_back(cc);
         }
     }
@@ -1232,14 +1290,16 @@ void fire(Handlers &h, IInspectable *obj)
     for (auto *f : fns) { static_cast<IEventHandler *>(f)->Invoke(nullptr, obj); f->Release(); }
 }
 
-/* brings the list in line with the input layer and raises Added/Removed */
+/* brings the list in line with the input layer and raises Added/Removed (single-threaded:
+ * called once synchronously from init() before the dispatcher starts, then only on the dispatcher) */
 void reconcile()
 {
     struct PendingAttach { ICustomGameControllerFactory *factory; void *fid; Dev *dev; bool as_xusb; };
     std::vector<tt_joy_info> now(64);
     int n = tt_joy_list(now.data(), (int)now.size());
     now.resize((size_t)(n < 64 ? n : 64));
-    std::vector<Ctl> gone, fresh;
+    std::vector<Ctl> gone;
+    std::vector<std::pair<int, IInspectable *>> fresh_events;
     std::vector<CustomCtl *> gone_custom;
     std::vector<PendingAttach> to_attach;
     {
@@ -1268,7 +1328,8 @@ void reconcile()
             if (!known) {
                 Ctl c = make_ctl(j);
                 ctls.push_back(c);
-                fresh.push_back(c);
+                for (int k = 0; k < K_COUNT; k++)
+                    if (IInspectable *o = c.item(k)) { o->AddRef(); fresh_events.push_back({ k, o }); }
                 for (auto &r : custom_regs)
                     if (matches_reg(r, c.dev)) { c.dev->addref(); to_attach.push_back({ r.factory, r.factory_id, c.dev, r.kind == REG_XUSB }); }
             }
@@ -1276,7 +1337,6 @@ void reconcile()
     }
     for (CustomCtl *cc : gone_custom) finish_remove_custom(cc);
     for (Ctl &c : gone) {
-        c.dev->disconnect();
         for (int k = 0; k < K_COUNT; k++) if (IInspectable *o = c.item(k)) fire(removed[k], o);
         free_ctl(c);
     }
@@ -1284,7 +1344,10 @@ void reconcile()
         attach_custom_controller(a.factory, a.fid, a.dev, a.as_xusb);
         a.dev->release();
     }
-    for (Ctl &c : fresh) for (int k = 0; k < K_COUNT; k++) if (IInspectable *o = c.item(k)) fire(added[k], o);
+    for (auto &fe : fresh_events) {
+        fire(added[fe.first], fe.second);
+        fe.second->Release();
+    }
 }
 
 /* the input thread's listener (native thread): only wakes the dispatcher */
@@ -1292,23 +1355,24 @@ void on_joy(void *, uint32_t, int type, int, int) { if ((type == TT_JOY_ADDED ||
 
 void init()
 {
-    std::vector<tt_joy_info> now(64);
-    int n = tt_joy_list(now.data(), (int)now.size());
-    {
-        tt::ScopedLock l(g_lock);
-        for (int i = 0; i < n && i < 64; i++) ctls.push_back(make_ctl(now[(size_t)i]));
-    }
     HANDLE ev = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
-    wake_obj = tt_handle_get(ev, TT_OBJ_EVENT);
-    tt_joy_listen(on_joy, nullptr);
+    if (ev) {
+        wake_obj = tt_handle_get(ev, TT_OBJ_EVENT);
+        tt_joy_listen(on_joy, nullptr);
+    }
+    /* populate the initial list before spawning the dispatcher so reconcile() never runs concurrently */
+    reconcile();
+    if (!ev) return;
     HANDLE t = api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(
         nullptr, 0, [](void *p) WINAPI -> DWORD {
             auto wait = api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
-            for (;;) { wait((HANDLE)p, INFINITE); reconcile(); }
+            for (;;) {
+                if (wait((HANDLE)p, INFINITE) != 0) break;
+                reconcile();
+            }
             return 0;
         }, ev, 0, nullptr);
     if (t) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(t);
-    reconcile();   /* devices that came between the list and the listener */
 }
 
 View *list_view(int k)
@@ -1362,15 +1426,21 @@ HRESULT try_get_factory_controller(ICustomGameControllerFactory *factory, IGameC
     Dev *d = dev_from_controller(gc);
     if (!d) return S_OK;
     void *fid = com_identity(factory);
+    CustomCtl *hit = nullptr;
     {
         tt::ScopedLock l(g_lock);
         for (CustomCtl *cc : custom_ctls) {
             if (!cc->pending_remove && cc->dev == d && cc->factory_id == fid) {
-                cc->gc->AddRef();
-                *out = cc->gc;
+                cc->addref();   /* native atomic: never call guest AddRef() under g_lock */
+                hit = cc;
                 break;
             }
         }
+    }
+    if (hit) {
+        hit->gc->AddRef();
+        *out = hit->gc;
+        hit->release();
     }
     d->release();
     return S_OK;

@@ -106,6 +106,9 @@ typedef struct {
     volatile LONG refs;
     volatile LONG resumed_calls, suspended_calls;
     UINT64 resumed_ts, suspended_ts;
+    int reentrant_addref;
+    int addref_reentered_ok;
+    ICustomGameControllerFactory *reentrant_factory;
 } CustomCtrl;
 
 static CustomCtrl *ctrl_from_sink(IGameControllerInputSink *s)
@@ -129,7 +132,21 @@ static HRESULT WINAPI cc_qi(IGameController *This, REFIID iid, void **out)
     *out = NULL;
     return E_NOINTERFACE;
 }
-static ULONG WINAPI cc_addref(IGameController *This) { return InterlockedIncrement(&((CustomCtrl *)This)->refs); }
+static ULONG WINAPI cc_addref(IGameController *This)
+{
+    CustomCtrl *c = (CustomCtrl *)This;
+    ULONG r = InterlockedIncrement(&c->refs);
+    if (c->reentrant_addref && fm_statics2 && c->reentrant_factory) {
+        c->reentrant_addref = 0;
+        IGameController *nested = NULL;
+        if (IGameControllerFactoryManagerStatics2_TryGetFactoryControllerFromGameController(
+                fm_statics2, c->reentrant_factory, &c->gc, &nested) == S_OK && nested == &c->gc) {
+            IGameController_Release(nested);
+            c->addref_reentered_ok = 1;
+        }
+    }
+    return r;
+}
 static ULONG WINAPI cc_release(IGameController *This) { return InterlockedDecrement(&((CustomCtrl *)This)->refs); }
 static HRESULT WINAPI cc_get_iids(IGameController *This, ULONG *c, IID **g) { (void)This; *c = 0; *g = NULL; return S_OK; }
 static HRESULT WINAPI cc_class_name(IGameController *This, HSTRING *n) { (void)This; return WindowsCreateString(L"Test.CustomCtrl", 15, n); }
@@ -175,6 +192,8 @@ typedef struct {
     volatile LONG refs;
     volatile LONG resumed_calls, suspended_calls;
     UINT64 resumed_ts, suspended_ts;
+    IGameController *outer_for_teardown;
+    int teardown_reentry_ok;
 } InnerSinkCtrl;
 
 static HRESULT WINAPI is_qi(IGameControllerInputSink *This, REFIID iid, void **out)
@@ -190,8 +209,38 @@ static HRESULT WINAPI is_qi(IGameControllerInputSink *This, REFIID iid, void **o
     return E_NOINTERFACE;
 }
 static ULONG WINAPI is_addref(IGameControllerInputSink *This) { return InterlockedIncrement(&((InnerSinkCtrl *)This)->refs); }
-static ULONG WINAPI is_release(IGameControllerInputSink *This) { return InterlockedDecrement(&((InnerSinkCtrl *)This)->refs); }
-static HRESULT WINAPI is_get_iids(IGameControllerInputSink *This, ULONG *c, IID **g) { (void)This; *c = 0; *g = NULL; return S_OK; }
+static ULONG WINAPI is_release(IGameControllerInputSink *This)
+{
+    InnerSinkCtrl *c = (InnerSinkCtrl *)This;
+    ULONG r = InterlockedDecrement(&c->refs);
+    if (r == 0 && c->outer_for_teardown) {
+        IGameController *outer = c->outer_for_teardown;
+        c->outer_for_teardown = NULL;
+        void *p = (void *)1;
+        HSTRING hs = (HSTRING)1;
+        TrustLevel tl = 7;
+        /* releasing an outer ref inside inner teardown must not recursively delete outer,
+         * and outer must see inner detached rather than dispatching into dying inner */
+        IGameController_Release(outer);
+        HRESULT hr_qi = IGameController_QueryInterface(outer, &IID_IGameControllerInputSink, &p);
+        HRESULT hr_cn = IGameController_GetRuntimeClassName(outer, &hs);
+        HRESULT hr_tl = IGameController_GetTrustLevel(outer, &tl);
+        if (hr_qi == E_NOINTERFACE && p == NULL && hr_cn == E_UNEXPECTED && hs == NULL && hr_tl == E_UNEXPECTED)
+            c->teardown_reentry_ok = 1;
+    }
+    return r;
+}
+static HRESULT WINAPI is_get_iids(IGameControllerInputSink *This, ULONG *c, IID **g)
+{
+    (void)This;
+    IID *arr = (IID *)CoTaskMemAlloc(2 * sizeof(IID));
+    if (!arr) return E_OUTOFMEMORY;
+    arr[0] = IID_IGameControllerInputSink;
+    arr[1] = IID_IGameControllerBatteryInfo;   /* duplicate of outer IID to verify dedup */
+    *c = 2;
+    *g = arr;
+    return S_OK;
+}
 static HRESULT WINAPI is_class_name(IGameControllerInputSink *This, HSTRING *n) { (void)This; return WindowsCreateString(L"Test.InnerSink", 14, n); }
 static HRESULT WINAPI is_trust(IGameControllerInputSink *This, TrustLevel *t) { (void)This; *t = BaseTrust; return S_OK; }
 static HRESULT WINAPI is_resumed(IGameControllerInputSink *This, UINT64 ts)
@@ -607,8 +656,11 @@ static void test_gamepad(void)
                 CHECK_HR(IGameControllerProvider_get_HardwareVersionInfo(xusb_factory.provider, NULL), E_POINTER);
             }
             IGameController *fgc = NULL;
+            /* guest AddRef() called by TryGetFactoryControllerFromGameController re-enters WGI without deadlocking */
+            xusb_ctrl.reentrant_factory = &xusb_factory.iface;
+            xusb_ctrl.reentrant_addref = 1;
             CHECK_HR(IGameControllerFactoryManagerStatics2_TryGetFactoryControllerFromGameController(fm_statics2, &xusb_factory.iface, gc, &fgc), S_OK);
-            CHECK(fgc == &xusb_ctrl.gc);
+            CHECK(fgc == &xusb_ctrl.gc && xusb_ctrl.addref_reentered_ok == 1);
             if (fgc) IGameController_Release(fgc);
             /* passing IRawGameController / IGamepad directly without QI to IGameController */
             fgc = NULL;
@@ -657,8 +709,16 @@ static void test_gamepad(void)
             }
             if (hwid_pad_factory.last_added) {
                 boolean ww = 1; IHeadset *whs = (IHeadset *)1;
+                ULONG wni = 0; IID *wiids = NULL;
                 CHECK(class_is((IInspectable *)hwid_pad_factory.last_added, L"Test.InnerSink"));
                 CHECK(has_iface(hwid_pad_factory.last_added, &IID_IGameControllerBatteryInfo) && has_iface(hwid_pad_factory.last_added, &IID_IGameControllerInputSink));
+                CHECK_HR(IGameController_GetIids(hwid_pad_factory.last_added, &wni, &wiids), S_OK);
+                CHECK(wni == 3 && wiids && IsEqualGUID(&wiids[0], &IID_IGameController)
+                      && IsEqualGUID(&wiids[1], &IID_IGameControllerBatteryInfo)
+                      && IsEqualGUID(&wiids[2], &IID_IGameControllerInputSink));
+                CoTaskMemFree(wiids);
+                CHECK_HR(IGameController_GetIids(hwid_pad_factory.last_added, NULL, &wiids), E_POINTER);
+                hwid_pad_inner.outer_for_teardown = hwid_pad_factory.last_added;
                 CHECK_HR(IGameController_get_IsWireless(hwid_pad_factory.last_added, &ww), S_OK);
                 CHECK(!ww);
                 CHECK_HR(IGameController_get_Headset(hwid_pad_factory.last_added, &whs), S_OK);
@@ -1288,7 +1348,7 @@ static void test_unplug(void)
         if (xusb_factory.last_removed) { IGameController_Release(xusb_factory.last_removed); xusb_factory.last_removed = NULL; }
         if (hwid_pad_factory.last_added) { IGameController_Release(hwid_pad_factory.last_added); hwid_pad_factory.last_added = NULL; }
         if (hwid_pad_factory.last_removed) { IGameController_Release(hwid_pad_factory.last_removed); hwid_pad_factory.last_removed = NULL; }
-        CHECK(xusb_ctrl.refs == 0 && hwid_pad_inner.refs == 0);
+        CHECK(xusb_ctrl.refs == 0 && hwid_pad_inner.refs == 0 && hwid_pad_inner.teardown_reentry_ok == 1);
     }
     JOYINFOEX ji = { sizeof ji, JOY_RETURNALL };
     CHECK(joyGetPosEx(0, &ji) == JOYERR_UNPLUGGED);
