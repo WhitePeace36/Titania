@@ -2248,7 +2248,9 @@ static GpStatus generic_family(const char *a, const char *b, GpFontFamily **out)
     if (!out) return InvalidParameter;
     WCHAR n[32] = {};
     for (const char *pick : { a, b }) {
-        for (size_t i = 0; i < 31; i++) n[i] = (WCHAR)(unsigned char)pick[i];
+        size_t i = 0;
+        for (; i < 31 && pick[i]; i++) n[i] = (WCHAR)(unsigned char)pick[i];
+        n[i] = 0;
         if (family_exists(n)) break;
     }
     *out = new_family(n);

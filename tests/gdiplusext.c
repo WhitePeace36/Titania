@@ -634,6 +634,18 @@ static void test_fonts_text(void)
     CHECK(priv == NULL);
 
     GdipGetGenericFontFamilySansSerif(&ff);
+    GpFontFamily *ff_serif = NULL, *ff_mono = NULL;
+    EXPECT(GdipGetGenericFontFamilySerif(&ff_serif), Ok);
+    EXPECT(GdipGetGenericFontFamilyMonospace(&ff_mono), Ok);
+    WCHAR gname[32] = { 0 };
+    EXPECT(GdipGetFamilyName(ff, gname, 0), Ok);
+    CHECK(gname[0] != 0);
+    EXPECT(GdipGetFamilyName(ff_serif, gname, 0), Ok);
+    CHECK(gname[0] != 0);
+    EXPECT(GdipGetFamilyName(ff_mono, gname, 0), Ok);
+    CHECK(gname[0] != 0);
+    GdipDeleteFontFamily(ff_serif);
+    GdipDeleteFontFamily(ff_mono);
     UINT16 em = 0, asc = 0, desc = 0, ls = 0;
     EXPECT(GdipGetEmHeight(ff, FontStyleRegular, &em), Ok);
     EXPECT(GdipGetCellAscent(ff, FontStyleRegular, &asc), Ok);
