@@ -64,7 +64,7 @@ WLSCAN  := $(shell pkg-config --variable=wayland_scanner wayland-scanner 2>/dev/
 CFLAGS  ?= -O2 -g
 CXXFLAGS ?= $(CFLAGS)
 COMMON  := -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-misleading-indentation -Wno-missing-braces -Wno-format-truncation -fno-strict-aliasing \
-           -Iinclude -Ithird_party/vulkan -I$(BUILD) -I$(BUILD)/proto -D_GNU_SOURCE -U_FORTIFY_SOURCE $(ARCHFLAGS) -fasynchronous-unwind-tables \
+           -Iinclude -Ithird_party/vulkan -I$(BUILD) -I$(BUILD)/proto -D_GNU_SOURCE -U_FORTIFY_SOURCE -D_GLIBCXX_ASSERTIONS $(ARCHFLAGS) -fasynchronous-unwind-tables \
            $(shell $(PKGLIBS) --cflags wayland-client xkbcommon libcrypto libssl libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1 libpng zlib)
 # C++20 subset: no exceptions/RTTI across the Windows ABI (see docs/LANGUAGE.md)
 CXXFLAGS += -std=gnu++20 -fno-exceptions -fno-rtti $(COMMON) $(SANFLAGS)
