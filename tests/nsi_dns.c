@@ -1,0 +1,718 @@
+/*
+ * Tests for nsi.dll builtin, iphlpapi NetIO/*2 APIs, and dnsapi config/DNS-SD/record-set APIs.
+ * Runs locally without external network calls (loopback + host config + rtnetlink only).
+ */
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <ws2ipdef.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
+#include <windns.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+static int fails;
+#define CHECK(cond) do { if (!(cond)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); fails++; } } while (0)
+
+/* ---- NSI definitions (matching Windows / Wine wine/nsi.h) ---- */
+
+typedef struct {
+    USHORT Length;
+    ULONG Type;
+    union {
+        GUID Guid;
+        LUID IfLuid;
+    };
+} MY_NPI_MODULEID;
+
+static const MY_NPI_MODULEID MOD_IPV4 = { sizeof(MY_NPI_MODULEID), 1, { { 0xeb004a00, 0x9b1a, 0x11d4, { 0x91, 0x23, 0x00, 0x50, 0x04, 0x77, 0x59, 0xbc } } } };
+static const MY_NPI_MODULEID MOD_IPV6 = { sizeof(MY_NPI_MODULEID), 1, { { 0xeb004a01, 0x9b1a, 0x11d4, { 0x91, 0x23, 0x00, 0x50, 0x04, 0x77, 0x59, 0xbc } } } };
+static const MY_NPI_MODULEID MOD_UDP  = { sizeof(MY_NPI_MODULEID), 1, { { 0xeb004a02, 0x9b1a, 0x11d4, { 0x91, 0x23, 0x00, 0x50, 0x04, 0x77, 0x59, 0xbc } } } };
+static const MY_NPI_MODULEID MOD_TCP  = { sizeof(MY_NPI_MODULEID), 1, { { 0xeb004a03, 0x9b1a, 0x11d4, { 0x91, 0x23, 0x00, 0x50, 0x04, 0x77, 0x59, 0xbc } } } };
+static const MY_NPI_MODULEID MOD_NDIS = { sizeof(MY_NPI_MODULEID), 1, { { 0xeb004a11, 0x9b1a, 0x11d4, { 0x91, 0x23, 0x00, 0x50, 0x04, 0x77, 0x59, 0xbc } } } };
+static const MY_NPI_MODULEID MOD_BAD  = { sizeof(MY_NPI_MODULEID), 1, { { 0x11223344, 0x5566, 0x7788, { 1, 2, 3, 4, 5, 6, 7, 8 } } } };
+
+struct my_nsi_enum_ex {
+    void *unknown[2];
+    const MY_NPI_MODULEID *module;
+    UINT_PTR table;
+    UINT first_arg, second_arg;
+    void *key_data; UINT key_size;
+    void *rw_data; UINT rw_size;
+    void *dynamic_data; UINT dynamic_size;
+    void *static_data; UINT static_size;
+    UINT_PTR count;
+};
+struct my_nsi_get_all_ex {
+    void *unknown[2];
+    const MY_NPI_MODULEID *module;
+    UINT_PTR table;
+    UINT first_arg, unknown2;
+    const void *key; UINT key_size;
+    void *rw_data; UINT rw_size;
+    void *dynamic_data; UINT dynamic_size;
+    void *static_data; UINT static_size;
+};
+struct my_nsi_get_param_ex {
+    void *unknown[2];
+    const MY_NPI_MODULEID *module;
+    UINT_PTR table;
+    UINT first_arg, unknown2;
+    const void *key; UINT key_size;
+    UINT_PTR param_type;
+    void *data; UINT data_size, data_offset;
+};
+struct my_nsi_req_notif_ex {
+    DWORD unk;
+    const MY_NPI_MODULEID *module;
+    UINT_PTR table;
+    OVERLAPPED *ovr;
+    HANDLE *handle;
+};
+
+struct my_ndis_rw {
+    GUID network_guid;
+    UINT admin_status;
+    IF_COUNTED_STRING alias;
+    IF_PHYSICAL_ADDRESS phys_addr;
+    USHORT pad;
+    IF_COUNTED_STRING name2;
+    UINT unk;
+};
+struct my_ndis_dyn {
+    UINT oper_status, flags, media_conn_state, unk, mtu;
+    ULONG64 xmit_speed, rcv_speed, unk2[3];
+    ULONG64 in_discards, in_errors, in_octets, in_ucast_pkts, in_mcast_pkts, in_bcast_pkts;
+    ULONG64 out_octets, out_ucast_pkts, out_mcast_pkts, out_bcast_pkts, out_errors, out_discards;
+    ULONG64 in_ucast_octs, in_mcast_octs, in_bcast_octs, out_ucast_octs, out_mcast_octs, out_bcast_octs, unk4;
+};
+struct my_ndis_stat {
+    UINT if_index;
+    IF_COUNTED_STRING descr;
+    UINT type, access_type, unk, conn_type;
+    GUID if_guid;
+    USHORT conn_present;
+    IF_PHYSICAL_ADDRESS perm_phys_addr;
+    UINT flags, media_type, phys_medium_type;
+};
+struct my_ipv4_uni_key { NET_LUID luid; IN_ADDR addr; UINT pad; };
+struct my_ip_uni_rw { UINT pref_lt, valid_lt, prefix_origin, suffix_origin, on_link_prefix, unk[2]; };
+struct my_ip_uni_dyn { UINT scope_id, dad_state; };
+struct my_ip_uni_stat { ULONG64 creation_time; };
+struct my_ipv4_fwd_key { UINT unk; IN_ADDR prefix; BYTE prefix_len, unk2[3]; UINT unk3[3]; NET_LUID luid, luid2; IN_ADDR next_hop; UINT pad; };
+struct my_ip_fwd_rw { UINT site_plen, valid_lt, pref_lt, metric, proto; BYTE lo, autoconf, publish, immortal, unk[4]; UINT unk2; };
+struct my_ipv4_fwd_dyn { UINT age, unk[3]; IN_ADDR addr2; };
+struct my_ip_fwd_stat { UINT origin, if_index; };
+struct my_ip_cmpt_rw { UINT not_forwarding, unk, default_ttl, unk2; };
+struct my_ip_cmpt_dyn { UINT num_ifs, num_routes, unk, num_addrs; };
+struct my_tcp_conn_key { SOCKADDR_INET local, remote; };
+struct my_tcp_conn_dyn { UINT state, unk[5]; };
+struct my_tcp_conn_stat { UINT unk[3], pid; ULONGLONG create_time, mod_info; };
+struct my_tcp_stats_dyn { UINT active_opens, passive_opens, attempt_fails, est_rsts, cur_est, pad; ULONGLONG in_segs, out_segs; UINT retrans_segs, out_rsts, in_errs, num_conns, unk[12]; };
+struct my_tcp_stats_stat { UINT rto_algo, rto_min, rto_max, max_conns, unk; };
+struct my_udp_ep_key { SOCKADDR_INET local; };
+struct my_udp_ep_stat { UINT pid, unk; ULONGLONG create_time; UINT flags, unk2; ULONGLONG mod_info; };
+struct my_udp_stats_dyn { ULONGLONG in_dgrams; UINT no_ports, in_errs; ULONGLONG out_dgrams; UINT num_addrs, unk[5]; };
+
+typedef DWORD (WINAPI *pNsiAllocateAndGetTable_t)(DWORD, const MY_NPI_MODULEID *, DWORD, void **, DWORD, void **, DWORD, void **, DWORD, void **, DWORD, DWORD *, DWORD);
+typedef void  (WINAPI *pNsiFreeTable_t)(void *, void *, void *, void *);
+typedef DWORD (WINAPI *pNsiEnum_t)(DWORD, DWORD, const MY_NPI_MODULEID *, DWORD, void *, DWORD, void *, DWORD, void *, DWORD, void *, DWORD, DWORD *);
+typedef DWORD (WINAPI *pNsiEnumEx_t)(struct my_nsi_enum_ex *);
+typedef DWORD (WINAPI *pNsiGetAll_t)(DWORD, const MY_NPI_MODULEID *, DWORD, const void *, DWORD, void *, DWORD, void *, DWORD, void *, DWORD);
+typedef DWORD (WINAPI *pNsiGetAllEx_t)(struct my_nsi_get_all_ex *);
+typedef DWORD (WINAPI *pNsiGetParam_t)(DWORD, const MY_NPI_MODULEID *, DWORD, const void *, DWORD, DWORD, void *, DWORD, DWORD);
+typedef DWORD (WINAPI *pNsiGetParamEx_t)(struct my_nsi_get_param_ex *);
+typedef DWORD (WINAPI *pNsiReqNotif_t)(DWORD, const MY_NPI_MODULEID *, DWORD, OVERLAPPED *, HANDLE *);
+typedef DWORD (WINAPI *pNsiReqNotifEx_t)(struct my_nsi_req_notif_ex *);
+typedef DWORD (WINAPI *pNsiCancelNotif_t)(OVERLAPPED *);
+
+static void test_nsi(NET_LUID *lo_luid_out, DWORD *lo_idx_out)
+{
+    CHECK(GetFileAttributesW(L"C:\\Windows\\System32\\nsi.dll") != INVALID_FILE_ATTRIBUTES);
+    HMODULE hnsi = LoadLibraryA("nsi.dll");
+    CHECK(hnsi != NULL);
+    if (!hnsi) return;
+
+    pNsiAllocateAndGetTable_t fnAlloc = (pNsiAllocateAndGetTable_t)GetProcAddress(hnsi, "NsiAllocateAndGetTable");
+    pNsiFreeTable_t fnFree            = (pNsiFreeTable_t)GetProcAddress(hnsi, "NsiFreeTable");
+    pNsiEnum_t fnEnum                 = (pNsiEnum_t)GetProcAddress(hnsi, "NsiEnumerateObjectsAllParameters");
+    pNsiEnumEx_t fnEnumEx             = (pNsiEnumEx_t)GetProcAddress(hnsi, "NsiEnumerateObjectsAllParametersEx");
+    pNsiGetAll_t fnGetAll             = (pNsiGetAll_t)GetProcAddress(hnsi, "NsiGetAllParameters");
+    pNsiGetAllEx_t fnGetAllEx         = (pNsiGetAllEx_t)GetProcAddress(hnsi, "NsiGetAllParametersEx");
+    pNsiGetParam_t fnGetParam         = (pNsiGetParam_t)GetProcAddress(hnsi, "NsiGetParameter");
+    pNsiGetParamEx_t fnGetParamEx     = (pNsiGetParamEx_t)GetProcAddress(hnsi, "NsiGetParameterEx");
+    pNsiReqNotif_t fnReqNotif         = (pNsiReqNotif_t)GetProcAddress(hnsi, "NsiRequestChangeNotification");
+    pNsiReqNotifEx_t fnReqNotifEx     = (pNsiReqNotifEx_t)GetProcAddress(hnsi, "NsiRequestChangeNotificationEx");
+    pNsiCancelNotif_t fnCancelNotif   = (pNsiCancelNotif_t)GetProcAddress(hnsi, "NsiCancelChangeNotification");
+    CHECK(fnAlloc && fnFree && fnEnum && fnEnumEx && fnGetAll && fnGetAllEx && fnGetParam && fnGetParamEx && fnReqNotif && fnReqNotifEx && fnCancelNotif);
+    if (!fnAlloc || !fnFree || !fnEnum || !fnEnumEx || !fnGetAll || !fnGetAllEx || !fnGetParam || !fnGetParamEx || !fnReqNotif || !fnReqNotifEx || !fnCancelNotif) return;
+
+    /* 1. NDIS interface info table vs GetIfTable2 */
+    NET_LUID *luids = NULL;
+    struct my_ndis_rw *rws = NULL;
+    struct my_ndis_dyn *dyns = NULL;
+    struct my_ndis_stat *stats = NULL;
+    DWORD count = 0;
+    DWORD err = fnAlloc(1, &MOD_NDIS, 0, (void **)&luids, sizeof(*luids),
+                        (void **)&rws, sizeof(*rws), (void **)&dyns, sizeof(*dyns),
+                        (void **)&stats, sizeof(*stats), &count, 0);
+    CHECK(err == NO_ERROR && count >= 1 && luids && rws && dyns && stats);
+
+    MIB_IF_TABLE2 *ift = NULL;
+    CHECK(GetIfTable2(&ift) == NO_ERROR && ift != NULL);
+    CHECK(ift->NumEntries == count);
+
+    NET_LUID lo_luid = { 0 };
+    DWORD lo_idx = 0;
+    for (DWORD i = 0; i < count && i < ift->NumEntries; i++) {
+        CHECK(luids[i].Value == ift->Table[i].InterfaceLuid.Value);
+        CHECK(stats[i].if_index == ift->Table[i].InterfaceIndex);
+        CHECK(memcmp(&stats[i].if_guid, &ift->Table[i].InterfaceGuid, sizeof(GUID)) == 0);
+        CHECK(dyns[i].mtu == ift->Table[i].Mtu);
+        CHECK(dyns[i].oper_status == (UINT)ift->Table[i].OperStatus);
+        CHECK(rws[i].alias.Length == wcslen(ift->Table[i].Alias) * 2);
+        CHECK(memcmp(rws[i].alias.String, ift->Table[i].Alias, rws[i].alias.Length) == 0);
+        if (stats[i].type == IF_TYPE_SOFTWARE_LOOPBACK) {
+            lo_luid = luids[i];
+            lo_idx = stats[i].if_index;
+        }
+    }
+    CHECK(lo_luid.Value != 0 && lo_idx != 0);
+    *lo_luid_out = lo_luid;
+    *lo_idx_out = lo_idx;
+
+    /* Win7-sized NDIS rw compatibility (offsetof(name2) == 572) */
+    {
+        NET_LUID *k2 = NULL; void *rw2 = NULL; DWORD c2 = 0;
+        CHECK(fnAlloc(1, &MOD_NDIS, 0, (void **)&k2, sizeof(*k2), &rw2, offsetof(struct my_ndis_rw, name2),
+                      NULL, 0, NULL, 0, &c2, 0) == NO_ERROR && c2 == count);
+        fnFree(k2, rw2, NULL, NULL);
+    }
+
+    /* 2. NsiGetAllParameters & NsiGetAllParametersEx */
+    struct my_ndis_rw grw; struct my_ndis_dyn gdyn; struct my_ndis_stat gstat;
+    memset(&grw, 0xCC, sizeof grw); memset(&gdyn, 0xCC, sizeof gdyn); memset(&gstat, 0xCC, sizeof gstat);
+    CHECK(fnGetAll(1, &MOD_NDIS, 0, &lo_luid, sizeof lo_luid, &grw, sizeof grw, &gdyn, sizeof gdyn, &gstat, sizeof gstat) == NO_ERROR);
+    CHECK(gstat.if_index == lo_idx && gstat.type == IF_TYPE_SOFTWARE_LOOPBACK);
+
+    struct my_nsi_get_all_ex gex = { 0 };
+    gex.module = &MOD_NDIS; gex.table = 0; gex.first_arg = 1;
+    gex.key = &lo_luid; gex.key_size = sizeof lo_luid;
+    gex.static_data = &gstat; gex.static_size = sizeof gstat;
+    memset(&gstat, 0, sizeof gstat);
+    CHECK(fnGetAllEx(&gex) == NO_ERROR && gstat.if_index == lo_idx);
+
+    NET_LUID bad_luid = { 0xdeadbeefULL };
+    CHECK(fnGetAll(1, &MOD_NDIS, 0, &bad_luid, sizeof bad_luid, NULL, 0, NULL, 0, &gstat, sizeof gstat) == ERROR_NOT_FOUND);
+
+    /* 3. NsiGetParameter & NsiGetParameterEx (alias, if_index, if_guid, index->LUID) */
+    IF_COUNTED_STRING alias = { 0 };
+    CHECK(fnGetParam(1, &MOD_NDIS, 0, &lo_luid, sizeof lo_luid, 0, &alias, sizeof alias, offsetof(struct my_ndis_rw, alias)) == NO_ERROR);
+    CHECK(alias.Length > 0);
+
+    UINT got_idx = 0;
+    CHECK(fnGetParam(1, &MOD_NDIS, 0, &lo_luid, sizeof lo_luid, 2, &got_idx, sizeof got_idx, offsetof(struct my_ndis_stat, if_index)) == NO_ERROR);
+    CHECK(got_idx == lo_idx);
+
+    NET_LUID conv_luid = { 0 };
+    struct my_nsi_get_param_ex pex = { 0 };
+    pex.module = &MOD_NDIS; pex.table = 2 /* INDEX_LUID */; pex.first_arg = 1;
+    pex.key = &lo_idx; pex.key_size = sizeof lo_idx;
+    pex.param_type = 2; pex.data = &conv_luid; pex.data_size = sizeof conv_luid; pex.data_offset = 0;
+    CHECK(fnGetParamEx(&pex) == NO_ERROR && conv_luid.Value == lo_luid.Value);
+
+    NET_LUID iphlp_luid = { 0 };
+    CHECK(ConvertInterfaceIndexToLuid(lo_idx, &iphlp_luid) == NO_ERROR && iphlp_luid.Value == lo_luid.Value);
+
+    /* Bounds & overflow validation on NsiGetParameter */
+    CHECK(fnGetParam(1, &MOD_NDIS, 0, &lo_luid, sizeof lo_luid, 2, &got_idx, 4, 0xFFFFFFFCu) == ERROR_INVALID_PARAMETER);
+    CHECK(fnGetParam(1, &MOD_NDIS, 0, &lo_luid, sizeof lo_luid, 9, &got_idx, 4, 0) == ERROR_INVALID_PARAMETER);
+    CHECK(fnGetParam(1, &MOD_BAD, 0, &lo_luid, sizeof lo_luid, 2, &got_idx, 4, 0) == ERROR_INVALID_PARAMETER);
+
+    /* 4. NsiEnumerateObjectsAllParameters & Ex (count-only, ERROR_MORE_DATA, full) */
+    DWORD ecnt = 0;
+    CHECK(fnEnum(1, 1, &MOD_NDIS, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, &ecnt) == NO_ERROR && ecnt == count);
+    if (count > 1) {
+        DWORD small = count - 1;
+        NET_LUID *ek = (NET_LUID *)calloc(count, sizeof(*ek));
+        CHECK(fnEnum(1, 1, &MOD_NDIS, 0, ek, sizeof(*ek), NULL, 0, NULL, 0, NULL, 0, &small) == ERROR_MORE_DATA);
+        CHECK(small == count - 1 && ek[0].Value == luids[0].Value);
+        struct my_nsi_enum_ex eex = { 0 };
+        eex.module = &MOD_NDIS; eex.table = 0; eex.first_arg = 1; eex.second_arg = 1;
+        eex.key_data = ek; eex.key_size = sizeof(*ek); eex.count = count;
+        CHECK(fnEnumEx(&eex) == NO_ERROR && eex.count == count && ek[count - 1].Value == luids[count - 1].Value);
+        free(ek);
+    }
+    CHECK(fnEnum(1, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, &ecnt) == ERROR_INVALID_PARAMETER);
+    CHECK(fnEnum(1, 0, &MOD_NDIS, 0, NULL, sizeof(NET_LUID), NULL, 0, NULL, 0, NULL, 0, &ecnt) == ERROR_INVALID_PARAMETER);
+
+    fnFree(luids, rws, dyns, stats);
+    fnFree(NULL, NULL, NULL, NULL);
+    FreeMibTable(ift);
+
+    /* 5. IPv4 unicast, forward, interface, compartment, stats */
+    {
+        struct my_ipv4_uni_key *uk = NULL; struct my_ip_uni_rw *urw = NULL;
+        struct my_ip_uni_dyn *udyn = NULL; struct my_ip_uni_stat *ustat = NULL;
+        DWORD ucnt = 0;
+        CHECK(fnAlloc(1, &MOD_IPV4, 10, (void **)&uk, sizeof(*uk), (void **)&urw, sizeof(*urw),
+                      (void **)&udyn, sizeof(*udyn), (void **)&ustat, sizeof(*ustat), &ucnt, 0) == NO_ERROR && ucnt >= 1);
+        int found_lo = 0;
+        for (DWORD i = 0; i < ucnt; i++) {
+            if (uk[i].luid.Value == lo_luid.Value && uk[i].addr.s_addr == htonl(INADDR_LOOPBACK)) {
+                found_lo = 1;
+                CHECK(urw[i].on_link_prefix == 8 && udyn[i].dad_state == 4);
+            }
+        }
+        CHECK(found_lo == 1);
+        struct my_ipv4_uni_key qk = { 0 };
+        qk.luid = lo_luid; qk.addr.s_addr = htonl(INADDR_LOOPBACK);
+        struct my_ip_uni_rw qrw = { 0 };
+        CHECK(fnGetAll(1, &MOD_IPV4, 10, &qk, sizeof qk, &qrw, sizeof qrw, NULL, 0, NULL, 0) == NO_ERROR && qrw.on_link_prefix == 8);
+        fnFree(uk, urw, udyn, ustat);
+
+        struct my_ipv4_fwd_key *fk = NULL; struct my_ip_fwd_rw *frw = NULL;
+        struct my_ipv4_fwd_dyn *fdyn = NULL; struct my_ip_fwd_stat *fstat = NULL;
+        DWORD fcnt = 0;
+        CHECK(fnAlloc(1, &MOD_IPV4, 16, (void **)&fk, sizeof(*fk), (void **)&frw, sizeof(*frw),
+                      (void **)&fdyn, sizeof(*fdyn), (void **)&fstat, sizeof(*fstat), &fcnt, 0) == NO_ERROR && fcnt >= 1);
+        fnFree(fk, frw, fdyn, fstat);
+
+        UINT cmpt = 1;
+        struct my_ip_cmpt_rw crw = { 0 }; struct my_ip_cmpt_dyn cdyn = { 0 };
+        CHECK(fnGetAll(1, &MOD_IPV4, 2, &cmpt, sizeof cmpt, &crw, sizeof crw, &cdyn, sizeof cdyn, NULL, 0) == NO_ERROR);
+        CHECK(cdyn.num_ifs >= 1 && cdyn.num_addrs >= 1 && crw.default_ttl > 0);
+    }
+
+    /* 6. TCP listener & UDP endpoint tables + stats */
+    {
+        SOCKET ts = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        struct sockaddr_in ta = { 0 }; int tal = sizeof ta;
+        ta.sin_family = AF_INET; ta.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(ts != INVALID_SOCKET && !bind(ts, (struct sockaddr *)&ta, sizeof ta) && !listen(ts, 1) && !getsockname(ts, (struct sockaddr *)&ta, &tal));
+
+        SOCKET us = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        struct sockaddr_in ua = { 0 }; int ual = sizeof ua;
+        ua.sin_family = AF_INET; ua.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(us != INVALID_SOCKET && !bind(us, (struct sockaddr *)&ua, sizeof ua) && !getsockname(us, (struct sockaddr *)&ua, &ual));
+
+        DWORD pid = GetCurrentProcessId();
+        struct my_tcp_conn_key *tk = NULL; struct my_tcp_conn_dyn *td = NULL; struct my_tcp_conn_stat *tst = NULL;
+        DWORD tcnt = 0;
+        CHECK(fnAlloc(1, &MOD_TCP, 5 /* LISTEN */, (void **)&tk, sizeof(*tk), NULL, 0,
+                      (void **)&td, sizeof(*td), (void **)&tst, sizeof(*tst), &tcnt, 0) == NO_ERROR);
+        int found_t = 0;
+        for (DWORD i = 0; i < tcnt; i++) {
+            if (tk[i].local.si_family == AF_INET && tk[i].local.Ipv4.sin_port == ta.sin_port &&
+                tk[i].local.Ipv4.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && tst[i].pid == pid && td[i].state == MIB_TCP_STATE_LISTEN)
+                found_t++;
+        }
+        CHECK(found_t == 1);
+        fnFree(tk, NULL, td, tst);
+
+        struct my_udp_ep_key *uk = NULL; struct my_udp_ep_stat *ust = NULL; DWORD ucnt = 0;
+        CHECK(fnAlloc(1, &MOD_UDP, 1 /* ENDPOINT */, (void **)&uk, sizeof(*uk), NULL, 0, NULL, 0,
+                      (void **)&ust, sizeof(*ust), &ucnt, 0) == NO_ERROR);
+        int found_u = 0;
+        for (DWORD i = 0; i < ucnt; i++) {
+            if (uk[i].local.si_family == AF_INET && uk[i].local.Ipv4.sin_port == ua.sin_port &&
+                uk[i].local.Ipv4.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && ust[i].pid == pid)
+                found_u++;
+        }
+        CHECK(found_u == 1);
+        fnFree(uk, NULL, NULL, ust);
+
+        USHORT af4 = AF_INET;
+        struct my_tcp_stats_dyn tsd = { 0 }; struct my_tcp_stats_stat tss = { 0 };
+        CHECK(fnGetAll(1, &MOD_TCP, 0, &af4, sizeof af4, NULL, 0, &tsd, sizeof tsd, &tss, sizeof tss) == NO_ERROR && tsd.num_conns >= 1);
+        struct my_udp_stats_dyn usd = { 0 };
+        CHECK(fnGetAll(1, &MOD_UDP, 0, &af4, sizeof af4, NULL, 0, &usd, sizeof usd, NULL, 0) == NO_ERROR && usd.num_addrs >= 1);
+
+        closesocket(ts); closesocket(us);
+    }
+
+    /* 7. NsiRequestChangeNotification(Ex) + NsiCancelChangeNotification */
+    {
+        OVERLAPPED ov = { 0 };
+        ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        HANDLE nh = NULL;
+        CHECK(fnReqNotif(0, &MOD_IPV4, 10, &ov, &nh) == ERROR_IO_PENDING);
+        CHECK(nh != NULL && ov.Internal == 0x103);
+        CHECK(fnCancelNotif(&ov) == NO_ERROR);
+        CHECK(WaitForSingleObject(ov.hEvent, 1000) == WAIT_OBJECT_0);
+        CHECK(ov.Internal == (ULONG_PTR)0xC0000120u);
+        CHECK(fnCancelNotif(&ov) == ERROR_NOT_FOUND);
+        CHECK(fnCancelNotif(NULL) == ERROR_NOT_FOUND);
+
+        ResetEvent(ov.hEvent);
+        struct my_nsi_req_notif_ex nex = { 0, &MOD_IPV6, 10, &ov, &nh };
+        CHECK(fnReqNotifEx(&nex) == ERROR_IO_PENDING);
+        CHECK(fnCancelNotif(&ov) == NO_ERROR);
+        CHECK(fnReqNotifEx(NULL) == ERROR_INVALID_PARAMETER);
+        CloseHandle(ov.hEvent);
+    }
+
+    FreeLibrary(hnsi);
+}
+
+static void test_iphlpapi_netio(NET_LUID lo_luid, DWORD lo_idx)
+{
+    /* 1. ConvertIpv4MaskToLength */
+    for (ULONG len = 0; len <= 32; len++) {
+        ULONG mask = 0; UINT8 out = 99;
+        CHECK(ConvertLengthToIpv4Mask(len, &mask) == NO_ERROR);
+        CHECK(ConvertIpv4MaskToLength(mask, &out) == NO_ERROR && out == len);
+    }
+    UINT8 bad_len = 0;
+    CHECK(ConvertIpv4MaskToLength(htonl(0xFF00FF00u), &bad_len) == ERROR_INVALID_PARAMETER);
+    CHECK(ConvertIpv4MaskToLength(htonl(0x00000001u), &bad_len) == ERROR_INVALID_PARAMETER);
+    CHECK(ConvertIpv4MaskToLength(htonl(0x7FFFFFFFu), &bad_len) == ERROR_INVALID_PARAMETER);
+    CHECK(ConvertIpv4MaskToLength(htonl(0x80000001u), &bad_len) == ERROR_INVALID_PARAMETER);
+    CHECK(ConvertIpv4MaskToLength(0xFFFFFFFFu, NULL) == ERROR_INVALID_PARAMETER);
+
+    /* 2. InitializeIpForwardEntry / InitializeIpInterfaceEntry / InitializeUnicastIpAddressEntry */
+    {
+        MIB_IPFORWARD_ROW2 fwd; memset(&fwd, 0xAA, sizeof fwd);
+        InitializeIpForwardEntry(&fwd);
+        CHECK(fwd.InterfaceLuid.Value == 0 && fwd.InterfaceIndex == 0);
+        CHECK(fwd.ValidLifetime == 0xFFFFFFFFu && fwd.PreferredLifetime == 0xFFFFFFFFu);
+        CHECK(fwd.Metric == 0 && fwd.Protocol == MIB_IPPROTO_NETMGMT);
+        CHECK(fwd.Loopback == FALSE && fwd.AutoconfigureAddress == TRUE && fwd.Publish == FALSE && fwd.Immortal == FALSE);
+        CHECK(fwd.Age == 0 && fwd.Origin == NlroManual);
+        InitializeIpForwardEntry(NULL);
+
+        MIB_IPINTERFACE_ROW ipif; memset(&ipif, 0xAA, sizeof ipif);
+        InitializeIpInterfaceEntry(&ipif);
+        CHECK(ipif.Family == AF_UNSPEC && ipif.InterfaceLuid.Value == 0 && ipif.InterfaceIndex == 0);
+        CHECK(ipif.MaxReassemblySize == 0xFFFFFFFFu && ipif.InterfaceIdentifier == ~0ULL);
+        CHECK(ipif.RouterDiscoveryBehavior == RouterDiscoveryUnchanged);
+        CHECK(ipif.LinkLocalAddressBehavior == LinkLocalUnchanged);
+        CHECK(ipif.Metric == 0xFFFFFFFFu && ipif.NlMtu == 0xFFFFFFFFu && ipif.ZoneIndices[0] == 0xFFFFFFFFu);
+        CHECK(ipif.Connected == FALSE);
+        InitializeIpInterfaceEntry(NULL);
+
+        MIB_UNICASTIPADDRESS_ROW uni; memset(&uni, 0xAA, sizeof uni);
+        InitializeUnicastIpAddressEntry(&uni);
+        CHECK(uni.PrefixOrigin == IpPrefixOriginUnchanged && uni.SuffixOrigin == IpSuffixOriginUnchanged);
+        CHECK(uni.ValidLifetime == 0xFFFFFFFFu && uni.PreferredLifetime == 0xFFFFFFFFu);
+        CHECK(uni.OnLinkPrefixLength == 0xFF && uni.SkipAsSource == FALSE && uni.DadState == IpDadStatePreferred);
+        InitializeUnicastIpAddressEntry(NULL);
+    }
+
+    /* 3. GetAdaptersInfo exact size regression check (x64 = 704, i386 = 640) */
+    {
+        ULONG sz = 0;
+        DWORD r = GetAdaptersInfo(NULL, &sz);
+        if (r == ERROR_BUFFER_OVERFLOW) {
+            CHECK(sz >= sizeof(IP_ADAPTER_INFO));
+            IP_ADAPTER_INFO *ai = (IP_ADAPTER_INFO *)malloc(sz);
+            CHECK(GetAdaptersInfo(ai, &sz) == NO_ERROR);
+            free(ai);
+        } else {
+            CHECK(r == ERROR_NO_DATA);
+        }
+    }
+
+    /* 4. GetIpForwardEntry2 */
+    {
+        MIB_IPFORWARD_TABLE2 *ft = NULL;
+        CHECK(GetIpForwardTable2(AF_INET, &ft) == NO_ERROR && ft && ft->NumEntries >= 1);
+        MIB_IPFORWARD_ROW2 q = { 0 };
+        q.InterfaceLuid = ft->Table[0].InterfaceLuid;
+        q.DestinationPrefix = ft->Table[0].DestinationPrefix;
+        q.NextHop = ft->Table[0].NextHop;
+        CHECK(GetIpForwardEntry2(&q) == NO_ERROR);
+        CHECK(q.InterfaceIndex == ft->Table[0].InterfaceIndex && q.Protocol == ft->Table[0].Protocol);
+        FreeMibTable(ft);
+
+        MIB_IPFORWARD_ROW2 bad = { 0 };
+        bad.InterfaceLuid = lo_luid;
+        bad.DestinationPrefix.Prefix.si_family = AF_INET;
+        bad.DestinationPrefix.Prefix.Ipv4.sin_addr.s_addr = htonl(0xC6336401u); /* 198.51.100.1 */
+        bad.DestinationPrefix.PrefixLength = 32;
+        CHECK(GetIpForwardEntry2(&bad) == ERROR_NOT_FOUND);
+        CHECK(GetIpForwardEntry2(NULL) == ERROR_INVALID_PARAMETER);
+    }
+
+    /* 5. GetIpNetEntry2 & GetAnycastIpAddressEntry */
+    {
+        MIB_IPNET_TABLE2 *nt = NULL;
+        CHECK(GetIpNetTable2(AF_UNSPEC, &nt) == NO_ERROR && nt != NULL);
+        if (nt->NumEntries > 0) {
+            MIB_IPNET_ROW2 q = { 0 };
+            q.InterfaceLuid = nt->Table[0].InterfaceLuid;
+            q.Address = nt->Table[0].Address;
+            CHECK(GetIpNetEntry2(&q) == NO_ERROR && q.InterfaceIndex == nt->Table[0].InterfaceIndex);
+        }
+        FreeMibTable(nt);
+        MIB_IPNET_ROW2 badn = { 0 };
+        badn.InterfaceLuid = lo_luid; badn.Address.si_family = AF_INET;
+        badn.Address.Ipv4.sin_addr.s_addr = htonl(0xC00002FEu);
+        CHECK(GetIpNetEntry2(&badn) == ERROR_NOT_FOUND);
+        CHECK(GetIpNetEntry2(NULL) == ERROR_INVALID_PARAMETER);
+
+        MIB_ANYCASTIPADDRESS_ROW any = { 0 };
+        any.InterfaceLuid = lo_luid; any.Address.si_family = AF_INET;
+        any.Address.Ipv4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(GetAnycastIpAddressEntry(&any) == ERROR_NOT_FOUND);
+        CHECK(GetAnycastIpAddressEntry(NULL) == ERROR_INVALID_PARAMETER);
+    }
+
+    /* 6. GetIpPathTable & GetIpPathEntry */
+    {
+        MIB_IPPATH_TABLE *pt = NULL;
+        CHECK(GetIpPathTable(AF_INET, &pt) == NO_ERROR && pt && pt->NumEntries >= 1);
+        FreeMibTable(pt);
+        CHECK(GetIpPathTable(AF_INET, NULL) == ERROR_INVALID_PARAMETER);
+
+        MIB_IPPATH_ROW pr = { 0 };
+        pr.Destination.si_family = AF_INET;
+        pr.Destination.Ipv4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(GetIpPathEntry(&pr) == NO_ERROR);
+        CHECK(pr.InterfaceIndex == lo_idx && pr.InterfaceLuid.Value == lo_luid.Value);
+        CHECK(pr.PathMtu > 0 && pr.IsReachable == TRUE && pr.Source.Ipv4.sin_addr.s_addr == htonl(INADDR_LOOPBACK));
+        CHECK(GetIpPathEntry(NULL) == ERROR_INVALID_PARAMETER);
+    }
+
+    /* 7. GetIfStackTable & GetInvertedIfStackTable */
+    {
+        MIB_IFSTACK_TABLE *st = NULL; MIB_INVERTEDIFSTACK_TABLE *ist = NULL;
+        CHECK(GetIfStackTable(&st) == NO_ERROR && st && st->NumEntries >= 2);
+        CHECK(GetInvertedIfStackTable(&ist) == NO_ERROR && ist && ist->NumEntries == st->NumEntries);
+        int saw_s = 0, saw_i = 0;
+        for (ULONG i = 0; i < st->NumEntries; i++)
+            if (st->Table[i].HigherLayerInterfaceIndex == lo_idx || st->Table[i].LowerLayerInterfaceIndex == lo_idx) saw_s = 1;
+        for (ULONG i = 0; i < ist->NumEntries; i++)
+            if (ist->Table[i].HigherLayerInterfaceIndex == lo_idx || ist->Table[i].LowerLayerInterfaceIndex == lo_idx) saw_i = 1;
+        CHECK(saw_s && saw_i);
+        FreeMibTable(st); FreeMibTable(ist);
+        CHECK(GetIfStackTable(NULL) == ERROR_INVALID_PARAMETER);
+        CHECK(GetInvertedIfStackTable(NULL) == ERROR_INVALID_PARAMETER);
+    }
+
+    /* 8. GetMulticastIpAddressTable & GetMulticastIpAddressEntry */
+    {
+        MIB_MULTICASTIPADDRESS_TABLE *mt = NULL;
+        CHECK(GetMulticastIpAddressTable(AF_UNSPEC, &mt) == NO_ERROR && mt != NULL);
+        if (mt->NumEntries > 0) {
+            MIB_MULTICASTIPADDRESS_ROW q = { 0 };
+            q.InterfaceLuid = mt->Table[0].InterfaceLuid;
+            q.Address = mt->Table[0].Address;
+            CHECK(GetMulticastIpAddressEntry(&q) == NO_ERROR && q.InterfaceIndex == mt->Table[0].InterfaceIndex);
+        }
+        FreeMibTable(mt);
+        MIB_MULTICASTIPADDRESS_ROW badm = { 0 };
+        badm.InterfaceLuid = lo_luid; badm.Address.si_family = AF_INET;
+        badm.Address.Ipv4.sin_addr.s_addr = htonl(0xEF010203u); /* 239.1.2.3 */
+        CHECK(GetMulticastIpAddressEntry(&badm) == ERROR_NOT_FOUND);
+        CHECK(GetMulticastIpAddressTable(99, &mt) == ERROR_INVALID_PARAMETER);
+    }
+
+    /* 9. GetAdapterOrderMap */
+    {
+        PIP_ADAPTER_ORDER_MAP map = GetAdapterOrderMap();
+        CHECK(map != NULL);
+        if (map) LocalFree(map);
+    }
+
+    /* 10. GetIpErrorString */
+    {
+        DWORD sz = 0;
+        CHECK(GetIpErrorString(11010 /* IP_REQ_TIMED_OUT */, NULL, &sz) == ERROR_INSUFFICIENT_BUFFER && sz > 5);
+        WCHAR small[3] = { 0 }; DWORD ssz = 3;
+        CHECK(GetIpErrorString(11010, small, &ssz) == ERROR_INSUFFICIENT_BUFFER && ssz == sz);
+        WCHAR buf[256] = { 0 }; DWORD bsz = 256;
+        CHECK(GetIpErrorString(11010, buf, &bsz) == NO_ERROR && bsz == wcslen(buf) && bsz > 5);
+        bsz = 256; CHECK(GetIpErrorString(11001, buf, &bsz) == NO_ERROR && bsz > 5);
+        bsz = 256; CHECK(GetIpErrorString(11050, buf, &bsz) == NO_ERROR && bsz > 3);
+        bsz = 256; CHECK(GetIpErrorString(99999, buf, &bsz) == ERROR_NOT_FOUND);
+        CHECK(GetIpErrorString(11010, buf, NULL) == ERROR_INVALID_PARAMETER);
+    }
+
+    /* 11. NotifyStableUnicastIpAddressTable, GetSessionCompartmentId, GetTeredoPort, GetNetworkInformation */
+    {
+        MIB_UNICASTIPADDRESS_TABLE *ut = NULL;
+        HANDLE nh = (HANDLE)(ULONG_PTR)0x1234;
+        CHECK(NotifyStableUnicastIpAddressTable(AF_INET, &ut, NULL, NULL, &nh) == NO_ERROR && ut && ut->NumEntries >= 1 && nh == NULL);
+        FreeMibTable(ut);
+        CHECK(NotifyStableUnicastIpAddressTable(AF_INET, NULL, NULL, NULL, NULL) == ERROR_INVALID_PARAMETER);
+        CHECK(NotifyStableUnicastIpAddressTable(99, &ut, NULL, NULL, NULL) == ERROR_INVALID_PARAMETER);
+        CHECK(NotifyStableUnicastIpAddressTable(AF_INET, &ut, (PSTABLE_UNICAST_IPADDRESS_TABLE_CALLBACK)(void *)1, NULL, NULL) == ERROR_INVALID_PARAMETER);
+
+        CHECK(GetSessionCompartmentId(1) == 1 /* NET_IF_COMPARTMENT_ID_PRIMARY */);
+
+        USHORT tport = 12345;
+        CHECK(GetTeredoPort(&tport) == ERROR_NOT_READY && tport == 0);
+        CHECK(GetTeredoPort(NULL) == ERROR_INVALID_PARAMETER);
+
+        MIB_IF_ROW2 lo_row = { 0 };
+        lo_row.InterfaceLuid = lo_luid;
+        CHECK(GetIfEntry2(&lo_row) == NO_ERROR);
+        NET_IF_COMPARTMENT_ID cid = 0; ULONG site = 99; WCHAR nname[64] = { 0 };
+        CHECK(GetNetworkInformation(&lo_row.NetworkGuid, &cid, &site, nname, 64) == NO_ERROR && cid == 1 && nname[0] != 0);
+        CHECK(GetNetworkInformation(&lo_row.NetworkGuid, &cid, &site, nname, 1) == ERROR_INSUFFICIENT_BUFFER);
+        GUID zero_g = { 0 };
+        CHECK(GetNetworkInformation(&zero_g, &cid, &site, nname, 64) == ERROR_NOT_FOUND);
+        CHECK(GetNetworkInformation(NULL, &cid, &site, nname, 64) == ERROR_INVALID_PARAMETER);
+    }
+}
+
+static void test_dnsapi(void)
+{
+    HMODULE hdns = LoadLibraryA("dnsapi.dll");
+    CHECK(hdns != NULL);
+    if (!hdns) return;
+
+    typedef DNS_STATUS (WINAPI *pDnsQueryConfig_t)(DNS_CONFIG_TYPE, DWORD, PCWSTR, PVOID, PVOID, PDWORD);
+    typedef DNS_STATUS (WINAPI *pDnsAcqCtx_t)(DWORD, PVOID, PHANDLE);
+    typedef void       (WINAPI *pDnsRelCtx_t)(HANDLE);
+    typedef PDNS_SERVICE_INSTANCE (WINAPI *pDnsSvcCtor_t)(PCWSTR, PCWSTR, PIP4_ADDRESS, PIP6_ADDRESS, WORD, WORD, WORD, DWORD, PCWSTR *, PCWSTR *);
+    typedef void       (WINAPI *pDnsSvcFree_t)(PDNS_SERVICE_INSTANCE);
+    typedef DNS_STATUS (WINAPI *pDnsMod_t)(void *, void *, DWORD, HANDLE, void *, void *);
+    typedef DNS_STATUS (WINAPI *pDnsRep_t)(void *, DWORD, HANDLE, void *, void *);
+
+    pDnsQueryConfig_t fnQCfg   = (pDnsQueryConfig_t)GetProcAddress(hdns, "DnsQueryConfig");
+    pDnsAcqCtx_t fnAcqUtf8     = (pDnsAcqCtx_t)GetProcAddress(hdns, "DnsAcquireContextHandle_UTF8");
+    pDnsRelCtx_t fnRelCtx      = (pDnsRelCtx_t)GetProcAddress(hdns, "DnsReleaseContextHandle");
+    pDnsSvcCtor_t fnSvcCtor    = (pDnsSvcCtor_t)GetProcAddress(hdns, "DnsServiceConstructInstance");
+    pDnsSvcFree_t fnSvcFree    = (pDnsSvcFree_t)GetProcAddress(hdns, "DnsServiceFreeInstance");
+    pDnsMod_t fnModA           = (pDnsMod_t)GetProcAddress(hdns, "DnsModifyRecordsInSet_A");
+    pDnsMod_t fnModW           = (pDnsMod_t)GetProcAddress(hdns, "DnsModifyRecordsInSet_W");
+    pDnsMod_t fnModU           = (pDnsMod_t)GetProcAddress(hdns, "DnsModifyRecordsInSet_UTF8");
+    pDnsRep_t fnRepA           = (pDnsRep_t)GetProcAddress(hdns, "DnsReplaceRecordSetA");
+    pDnsRep_t fnRepW           = (pDnsRep_t)GetProcAddress(hdns, "DnsReplaceRecordSetW");
+    pDnsRep_t fnRepU           = (pDnsRep_t)GetProcAddress(hdns, "DnsReplaceRecordSetUTF8");
+    CHECK(fnQCfg && fnAcqUtf8 && fnRelCtx && fnSvcCtor && fnSvcFree && fnModA && fnModW && fnModU && fnRepA && fnRepW && fnRepU);
+    if (!fnQCfg || !fnAcqUtf8 || !fnRelCtx || !fnSvcCtor || !fnSvcFree || !fnModA || !fnModW || !fnModU || !fnRepA || !fnRepW || !fnRepU) return;
+
+    /* 1. DnsQueryConfig: hostname, full hostname, primary domain, DNS server list, search list, adapter info, ALLOC flag */
+    {
+        DWORD sz = 0;
+        CHECK(fnQCfg(DnsConfigHostName_W, 0, NULL, NULL, NULL, &sz) == NO_ERROR && sz >= 4);
+        WCHAR tiny[1] = { 0 }; DWORD tsz = 2;
+        CHECK(fnQCfg(DnsConfigHostName_W, 0, NULL, NULL, tiny, &tsz) == ERROR_MORE_DATA && tsz == sz);
+        WCHAR hostw[256] = { 0 }; DWORD hsz = sizeof hostw;
+        CHECK(fnQCfg(DnsConfigHostName_W, 0, NULL, NULL, hostw, &hsz) == NO_ERROR && hsz == sz && hostw[0] != 0);
+        CHECK(sz == (DWORD)((wcslen(hostw) + 1) * sizeof(WCHAR)));
+
+        WCHAR expected[256] = { 0 }; DWORD exlen = 256;
+        if (GetComputerNameExW(ComputerNameDnsHostname, expected, &exlen))
+            CHECK(wcscmp(hostw, expected) == 0);
+
+        WCHAR *alloc_host = NULL; DWORD asz = 0;
+        CHECK(fnQCfg(DnsConfigHostName_W, DNS_CONFIG_FLAG_ALLOC, NULL, NULL, &alloc_host, &asz) == NO_ERROR && alloc_host != NULL);
+        CHECK(wcscmp(alloc_host, hostw) == 0 && asz == sz);
+        LocalFree(alloc_host);
+
+        char hosta[256] = { 0 }, hostu[256] = { 0 }, fulla[256] = { 0 }, doma[256] = { 0 };
+        DWORD l1 = sizeof hosta, l2 = sizeof hostu, l3 = sizeof fulla, l4 = sizeof doma;
+        CHECK(fnQCfg(DnsConfigHostName_A, 0, NULL, NULL, hosta, &l1) == NO_ERROR && hosta[0] != 0);
+        CHECK(fnQCfg(DnsConfigHostName_UTF8, 0, NULL, NULL, hostu, &l2) == NO_ERROR && strcmp(hosta, hostu) == 0);
+        CHECK(fnQCfg(DnsConfigFullHostName_A, 0, NULL, NULL, fulla, &l3) == NO_ERROR && strncmp(fulla, hosta, strlen(hosta)) == 0);
+        CHECK(fnQCfg(DnsConfigPrimaryDomainName_A, 0, NULL, NULL, doma, &l4) == NO_ERROR);
+
+        DWORD dsz = 0;
+        CHECK(fnQCfg(DnsConfigDnsServerList, 0, NULL, NULL, NULL, &dsz) == NO_ERROR && dsz >= sizeof(DWORD));
+        BYTE sm = 0; DWORD smsz = 1;
+        CHECK(fnQCfg(DnsConfigDnsServerList, 0, NULL, NULL, &sm, &smsz) == ERROR_MORE_DATA && smsz == dsz);
+        IP4_ARRAY *ips = NULL; DWORD ipsz = 0;
+        CHECK(fnQCfg(DnsConfigDnsServerList, DNS_CONFIG_FLAG_ALLOC, NULL, NULL, &ips, &ipsz) == NO_ERROR && ips != NULL);
+        CHECK(ipsz == sizeof(DWORD) + ips->AddrCount * sizeof(DWORD));
+        LocalFree(ips);
+
+        DWORD slsz = 0;
+        CHECK(fnQCfg(DnsConfigSearchList, 0, NULL, NULL, NULL, &slsz) == NO_ERROR && slsz >= sizeof(WCHAR));
+        WCHAR *slist = NULL; DWORD slasz = 0;
+        CHECK(fnQCfg(DnsConfigSearchList, DNS_CONFIG_FLAG_ALLOC, NULL, NULL, &slist, &slasz) == NO_ERROR && slist != NULL);
+        LocalFree(slist);
+
+        void *adinfo = NULL; DWORD adsz = 0;
+        CHECK(fnQCfg(DnsConfigAdapterInfo, DNS_CONFIG_FLAG_ALLOC, NULL, NULL, &adinfo, &adsz) == NO_ERROR && adinfo != NULL && adsz > 0);
+        LocalFree(adinfo);
+
+        CHECK(fnQCfg(DnsConfigHostName_W, 0, NULL, NULL, NULL, NULL) == ERROR_INVALID_PARAMETER);
+        CHECK(fnQCfg(DnsConfigHostName_W, DNS_CONFIG_FLAG_ALLOC, NULL, NULL, NULL, &sz) == ERROR_INVALID_PARAMETER);
+        CHECK(fnQCfg((DNS_CONFIG_TYPE)9999, 0, NULL, NULL, NULL, &sz) == ERROR_INVALID_PARAMETER);
+    }
+
+    /* 2. DnsAcquireContextHandle_UTF8 / DnsReleaseContextHandle */
+    {
+        HANDLE ctx = NULL;
+        CHECK(fnAcqUtf8(0, NULL, &ctx) == NO_ERROR && ctx != NULL);
+        fnRelCtx(ctx);
+        CHECK(fnAcqUtf8(0, NULL, NULL) == ERROR_INVALID_PARAMETER);
+    }
+
+    /* 3. DnsServiceConstructInstance / DnsServiceFreeInstance */
+    {
+        static const WCHAR sname[] = L"MyService._http._tcp.local";
+        static const WCHAR shost[] = L"myhost.local";
+        static const WCHAR *keys[] = { L"txtvers", L"path" };
+        static const WCHAR *vals[] = { L"1", L"/status" };
+        IP4_ADDRESS ip4 = htonl(INADDR_LOOPBACK);
+        IP6_ADDRESS ip6; memset(&ip6, 0, sizeof ip6); ip6.IP6Dword[3] = htonl(1);
+
+        PDNS_SERVICE_INSTANCE inst = fnSvcCtor(sname, shost, &ip4, &ip6, 8080, 10, 20, 2, keys, vals);
+        CHECK(inst != NULL);
+        if (inst) {
+            CHECK(inst->pszInstanceName && inst->pszInstanceName != sname && wcscmp(inst->pszInstanceName, sname) == 0);
+            CHECK(inst->pszHostName && inst->pszHostName != shost && wcscmp(inst->pszHostName, shost) == 0);
+            CHECK(inst->ip4Address && inst->ip4Address != &ip4 && *inst->ip4Address == ip4);
+            CHECK(inst->ip6Address && inst->ip6Address != &ip6 && memcmp(inst->ip6Address, &ip6, sizeof ip6) == 0);
+            CHECK(inst->wPort == 8080 && inst->wPriority == 10 && inst->wWeight == 20 && inst->dwPropertyCount == 2);
+            CHECK(inst->keys && inst->keys[0] != keys[0] && wcscmp(inst->keys[0], L"txtvers") == 0 && wcscmp(inst->keys[1], L"path") == 0);
+            CHECK(inst->values && inst->values[1] != vals[1] && wcscmp(inst->values[0], L"1") == 0 && wcscmp(inst->values[1], L"/status") == 0);
+            fnSvcFree(inst);
+        }
+
+        /* Optional NULL fields */
+        PDNS_SERVICE_INSTANCE minimal = fnSvcCtor(NULL, NULL, NULL, NULL, 0, 0, 0, 0, NULL, NULL);
+        CHECK(minimal != NULL && minimal->pszInstanceName == NULL && minimal->pszHostName == NULL &&
+              minimal->ip4Address == NULL && minimal->ip6Address == NULL && minimal->dwPropertyCount == 0);
+        fnSvcFree(minimal);
+        fnSvcFree(NULL);
+
+        /* Bad property arrays */
+        CHECK(fnSvcCtor(sname, shost, NULL, NULL, 80, 0, 0, 2, NULL, NULL) == NULL);
+    }
+
+    /* 4. DnsModifyRecordsInSet_* & DnsReplaceRecordSet* */
+    {
+        DNS_RECORDW rec = { 0 };
+        rec.pName = (PWSTR)L"test.local";
+        rec.wType = DNS_TYPE_A;
+        rec.wDataLength = 4;
+        rec.Data.A.IpAddress = htonl(INADDR_LOOPBACK);
+
+        CHECK(fnModA(NULL, NULL, 0, NULL, NULL, NULL) == ERROR_INVALID_PARAMETER);
+        CHECK(fnModW(&rec, NULL, 0, NULL, NULL, (void *)1) == ERROR_INVALID_PARAMETER);
+        CHECK(fnModA(&rec, NULL, 0, NULL, NULL, NULL) == DNS_ERROR_RCODE_NOT_IMPLEMENTED);
+        CHECK(fnModW(&rec, NULL, 0, NULL, NULL, NULL) == DNS_ERROR_RCODE_NOT_IMPLEMENTED);
+        CHECK(fnModU(&rec, NULL, 0, NULL, NULL, NULL) == DNS_ERROR_RCODE_NOT_IMPLEMENTED);
+
+        CHECK(fnRepA(NULL, 0, NULL, NULL, NULL) == ERROR_INVALID_PARAMETER);
+        CHECK(fnRepW(&rec, 0, NULL, NULL, (void *)1) == ERROR_INVALID_PARAMETER);
+        CHECK(fnRepA(&rec, 0, NULL, NULL, NULL) == DNS_ERROR_RCODE_NOT_IMPLEMENTED);
+        CHECK(fnRepW(&rec, 0, NULL, NULL, NULL) == DNS_ERROR_RCODE_NOT_IMPLEMENTED);
+        CHECK(fnRepU(&rec, 0, NULL, NULL, NULL) == DNS_ERROR_RCODE_NOT_IMPLEMENTED);
+    }
+
+    FreeLibrary(hdns);
+}
+
+int main(void)
+{
+    WSADATA wsa;
+    CHECK(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    NET_LUID lo_luid = { 0 };
+    DWORD lo_idx = 0;
+    test_nsi(&lo_luid, &lo_idx);
+    test_iphlpapi_netio(lo_luid, lo_idx);
+    test_dnsapi();
+    WSACleanup();
+    if (!fails) printf("NSI_DNS OK\n");
+    return fails ? 1 : 0;
+}

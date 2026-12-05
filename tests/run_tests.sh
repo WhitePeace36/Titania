@@ -771,6 +771,7 @@ run "Winsock robustness (bad pointers fail with WSAEFAULT, closesocket ends bloc
 run "Directory change notifications (ReadDirectoryChangesW, FindFirstChangeNotification)" "DIRWATCH OK" ../titania dirwatch.exe
 # a host (non-Titania) process with a TCP listener: no owner PID of a connection table may be one (audit2 3.6)
 run "IP helper (adapters, interface tables, LUIDs, notifications; DnsQuery against a loopback responder; owners only Titania processes)" "IPHLPAPI OK" sh -c "rm -f iphl-host.ready; python3 -I -c 'import socket,time,sys; s=socket.socket(); s.bind((\"127.0.0.1\",0)); s.listen(1); open(sys.argv[1],\"w\").close(); time.sleep(120)' iphl-host.ready & P=\$!; i=0; until [ -e iphl-host.ready ] || [ \$i -ge 100 ]; do sleep 0.05; i=\$((i+1)); done; env TITANIA_TEST_HOOKS=1 ../titania iphlpapi.exe; R=\$?; kill \$P; rm -f iphl-host.ready; exit \$R"
+run "nsi_dns (nsi.dll builtin, iphlpapi NetIO/*2 APIs, dnsapi config/DNS-SD/record-set)" "NSI_DNS OK" env TITANIA_STRICT=1 ../titania nsi_dns.exe
 run "netprofm (Network List Manager: networks, connections, connectivity as iphlpapi reports it, connection points, cost)" "NETPROFM OK" ../titania netprofm.exe
 run "network carrier (in a network namespace: an adapter without a carrier is down in iphlpapi, absent from SIO_ADDRESS_LIST_QUERY, NLA and NLM; carrier changes fire NotifyAddrChange, SIO_ADDRESS_LIST_CHANGE, NotifyIpInterfaceChange, NLM events)" "NETCARRIER OK" sh ../../tests/netcarrier.sh "$PWD/$B"
 # HTTP(S) through libcurl: a local server on a free port (tests/http_server.py)
