@@ -2804,6 +2804,8 @@ static void test_tp_stack_information(void)
  * NTSTATUS where Windows' are not forwarded from kernel32, the last error never touched */
 #define TPS_INVALID_HANDLE ((LONG)0xC0000008)
 #define TPS_INVALID_PARAMETER ((LONG)0xC000000D)
+#define TPS_END_OF_FILE ((LONG)0xC0000011)
+#define TPS_NO_MEMORY ((LONG)0xC0000017)
 #define TPS_TOO_MANY_THREADS ((LONG)0xC0000129)
 static const char *const tp_names[] = {
     "TpAllocPool", "TpReleasePool", "TpSetPoolMaxThreads", "TpSetPoolMinThreads", "TpSetPoolStackInformation",
@@ -2828,7 +2830,7 @@ static BOOL tp_in_export_dir(const BYTE *base, const char *name)
 }
 typedef LONG (WINAPI *TpAllocPool_t)(PTP_POOL *, void *);
 typedef void (WINAPI *TpPoolMax_t)(PTP_POOL, DWORD);
-typedef BOOL (WINAPI *TpPoolMin_t)(PTP_POOL, DWORD);
+typedef LONG (WINAPI *TpPoolMin_t)(PTP_POOL, DWORD);
 typedef void (WINAPI *TpRelease_t)(void *);
 typedef LONG (WINAPI *TpStack_t)(PTP_POOL, TP_POOL_STACK_INFORMATION *);
 typedef LONG (WINAPI *TpAllocWork_t)(PTP_WORK *, PTP_WORK_CALLBACK, void *, PTP_CALLBACK_ENVIRON);
@@ -2853,10 +2855,18 @@ typedef LONG (WINAPI *TpMayRunLong_t)(PTP_CALLBACK_INSTANCE);
 typedef void (WINAPI *TpSetEventOn_t)(PTP_CALLBACK_INSTANCE, HANDLE);
 static HMODULE tp_nt;
 #define TPF(t, n) ((t)GetProcAddress(tp_nt, n))
+static volatile unsigned char tpn_stack_sink;
+static __attribute__((noinline)) void tpn_dirty_stack(void)
+{
+    volatile unsigned char buf[256];
+    for (int i = 0; i < 256; i++) buf[i] = 0xCC;
+    tpn_stack_sink = buf[0];
+}
 static volatile LONG tpn_runs, tpn_mayrun, tpn_mayrun2;
 static void CALLBACK tpn_work_cb(PTP_CALLBACK_INSTANCE in, void *ctx, PTP_WORK w)
 {
     (void)w;
+    tpn_dirty_stack();
     tpn_mayrun = TPF(TpMayRunLong_t, "TpCallbackMayRunLong")(in);   /* the pool's only worker: none to spare */
     tpn_mayrun2 = TPF(TpMayRunLong_t, "TpCallbackMayRunLong")(in);  /* asked already: succeeds */
     InterlockedIncrement(&tpn_runs);
@@ -2867,11 +2877,12 @@ static volatile DWORD tpn_wait_result;
 static void CALLBACK tpn_wait_cb(PTP_CALLBACK_INSTANCE in, void *ctx, PTP_WAIT w, TP_WAIT_RESULT r) { (void)in; (void)w; tpn_wait_result = r; SetEvent((HANDLE)ctx); }
 static void CALLBACK tpn_simple_cb(PTP_CALLBACK_INSTANCE in, void *ctx) { (void)in; SetEvent((HANDLE)ctx); }
 static volatile ULONG_PTR tpn_io_bytes; static volatile LONG tpn_io_status = 1;
-static void *volatile tpn_io_apc, *volatile tpn_io_ctx; static PTP_IO volatile tpn_io_io;
+static void *volatile tpn_io_apc, *volatile tpn_io_ctx, *volatile tpn_io_ptr; static PTP_IO volatile tpn_io_io;
 static void WINAPI tpn_io_cb(PTP_CALLBACK_INSTANCE in, void *ctx, void *apc, tpn_iosb *iosb, PTP_IO io)
 {
     (void)in; tpn_io_ctx = ctx; tpn_io_apc = apc; tpn_io_io = io;
-    tpn_io_status = iosb->Status; tpn_io_bytes = iosb->Information;
+    tpn_io_status = iosb->Status; tpn_io_ptr = iosb->Pointer; tpn_io_bytes = iosb->Information;
+    tpn_dirty_stack();
 }
 static void test_tp_ntdll(void)
 {
@@ -2885,7 +2896,7 @@ static void test_tp_ntdll(void)
     /* the forwarders are kernel32's own functions, not generated stubs; the NTSTATUS ones are checked by behaviour below */
     static const char *const tp_fwd[][2] = {
         { "TpReleasePool", "CloseThreadpool" }, { "TpSetPoolMaxThreads", "SetThreadpoolThreadMaximum" },
-        { "TpSetPoolMinThreads", "SetThreadpoolThreadMinimum" }, { "TpPostWork", "SubmitThreadpoolWork" },
+        { "TpPostWork", "SubmitThreadpoolWork" },
         { "TpWaitForWork", "WaitForThreadpoolWorkCallbacks" }, { "TpReleaseWork", "CloseThreadpoolWork" },
         { "TpSetTimer", "SetThreadpoolTimer" }, { "TpSetTimerEx", "SetThreadpoolTimerEx" },
         { "TpIsTimerSet", "IsThreadpoolTimerSet" }, { "TpWaitForTimer", "WaitForThreadpoolTimerCallbacks" },
@@ -2908,12 +2919,28 @@ static void test_tp_ntdll(void)
         if (!a || a != b) printf("ntdll!%s is not kernel32!%s\n", tp_fwd[i][0], tp_fwd[i][1]);
         CHECK(a && a == b);
     }
+    /* TpSetPoolMinThreads returns NTSTATUS (0 = success), while kernel32!SetThreadpoolThreadMinimum returns BOOL */
+    CHECK(GetProcAddress(tp_nt, "TpSetPoolMinThreads") != GetProcAddress(k32, "SetThreadpoolThreadMinimum"));
 
     /* AION 2: kernel32's pool, ntdll's setters; one worker, so MayRunLong has none to spare */
     PTP_POOL p = CreateThreadpool(NULL);
     CHECK(p != NULL);
+    TpPoolMin_t pmin = TPF(TpPoolMin_t, "TpSetPoolMinThreads");
+    SetLastError(0xdeadbeef);
     TPF(TpPoolMax_t, "TpSetPoolMaxThreads")(p, 1);
-    CHECK(TPF(TpPoolMin_t, "TpSetPoolMinThreads")(p, 1) == TRUE);
+    CHECK(pmin(p, 1) == 0 /* STATUS_SUCCESS */);
+    CHECK(pmin(p, 0) == 0);
+    CHECK(pmin(p, 1) == 0);
+    CHECK(pmin(NULL, 1) == TPS_INVALID_PARAMETER);
+    CHECK(pmin(p, 0xFFFFFFFFu) == TPS_NO_MEMORY);
+    CHECK(GetLastError() == 0xdeadbeef);
+    CHECK(SetThreadpoolThreadMinimum(p, 1) == TRUE);
+    CHECK(SetThreadpoolThreadMinimum(p, 0) == TRUE);
+    CHECK(SetThreadpoolThreadMinimum(p, 1) == TRUE);
+    SetLastError(0xdeadbeef);
+    CHECK(SetThreadpoolThreadMinimum(NULL, 1) == FALSE && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(SetThreadpoolThreadMinimum(p, 0xFFFFFFFFu) == FALSE && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
     TP_POOL_STACK_INFORMATION si = { 0, 0 };
     TpStack_t qsi = TPF(TpStack_t, "TpQueryPoolStackInformation"), ssi = TPF(TpStack_t, "TpSetPoolStackInformation");
     SetLastError(0xdeadbeef);
@@ -2922,7 +2949,9 @@ static void test_tp_ntdll(void)
     CHECK(ssi(p, &si) == 0);
     TP_POOL_STACK_INFORMATION back = { 0, 0 };
     CHECK(qsi(p, &back) == 0 && back.StackReserve == 2u << 20);
-    CHECK(ssi(p, NULL) == TPS_INVALID_PARAMETER && qsi(p, NULL) == TPS_INVALID_PARAMETER && qsi(NULL, &si) == TPS_INVALID_PARAMETER);
+    CHECK(ssi(p, NULL) == TPS_INVALID_PARAMETER && ssi(NULL, &si) == TPS_INVALID_PARAMETER
+          && qsi(p, NULL) == TPS_INVALID_PARAMETER && qsi(NULL, &si) == TPS_INVALID_PARAMETER);
+    CHECK(TPF(TpMayRunLong_t, "TpCallbackMayRunLong")(NULL) == TPS_INVALID_PARAMETER);
     TpAllocWork_t aw = TPF(TpAllocWork_t, "TpAllocWork");
     PTP_WORK w = NULL;
     CHECK(aw(NULL, tpn_work_cb, NULL, NULL) == TPS_INVALID_PARAMETER && aw(&w, NULL, NULL, NULL) == TPS_INVALID_PARAMETER && !w);
@@ -2930,8 +2959,10 @@ static void test_tp_ntdll(void)
     TP_CALLBACK_ENVIRON e; InitializeThreadpoolEnvironment(&e); SetThreadpoolCallbackPool(&e, p);
     HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
     CHECK(aw(&w, tpn_work_cb, ev, &e) == 0 && w);
-    tpn_runs = 0; tpn_mayrun = -1;
+    tpn_runs = 0; tpn_mayrun = -1; tpn_mayrun2 = -1;
+    SetLastError(0xdeadbeef);
     TPF(TpObj_t, "TpPostWork")(w);
+    CHECK(GetLastError() == 0xdeadbeef);
     CHECK(WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0);   /* TpCallbackSetEventOnCompletion */
     TPF(TpWaitFor_t, "TpWaitForWork")(w, FALSE);
     CHECK(tpn_runs == 1 && tpn_mayrun == TPS_TOO_MANY_THREADS && tpn_mayrun2 == 0);
@@ -2970,15 +3001,32 @@ static void test_tp_ntdll(void)
     CHECK(awt(&wt, tpn_wait_cb, ev, &e) == 0 && wt);
     HANDLE sig = CreateEventW(NULL, TRUE, TRUE, NULL);
     tpn_wait_result = 0xdead;
+    SetLastError(0xdeadbeef);
     TPF(TpSetWait_t, "TpSetWait")(wt, sig, NULL);
+    CHECK(GetLastError() == 0xdeadbeef);
     CHECK(WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0 && tpn_wait_result == WAIT_OBJECT_0);
     TPF(TpWaitFor_t, "TpWaitForWait")(wt, FALSE);
     ResetEvent(sig);
     TpSetWaitEx_t swx = TPF(TpSetWaitEx_t, "TpSetWaitEx");
     due.QuadPart = -100000000LL;
-    CHECK(swx(wt, sig, &due, NULL) == FALSE);   /* fired before: not armed */
+    /* 64 simultaneous waits force wait_set to open a new waiter bucket (CreateEventW + CreateThread); an invalid
+     * handle hits DuplicateHandle failure in wait_arm. Neither may touch LastError. */
+    PTP_WAIT wts[64];
+    for (int i = 0; i < 64; i++) { wts[i] = NULL; CHECK(awt(&wts[i], tpn_wait_cb, ev, &e) == 0 && wts[i]); }
+    SetLastError(0xdeadbeef);
+    for (int i = 0; i < 64; i++) TPF(TpSetWait_t, "TpSetWait")(wts[i], sig, NULL);
+    CHECK(GetLastError() == 0xdeadbeef);
+    CHECK(swx(wts[0], INVALID_HANDLE_VALUE, &due, NULL) == TRUE && GetLastError() == 0xdeadbeef);
+    for (int i = 0; i < 64; i++) {
+        TPF(TpSetWait_t, "TpSetWait")(wts[i], NULL, NULL);
+        TPF(TpWaitFor_t, "TpWaitForWait")(wts[i], TRUE);
+        TPF(TpObj_t, "TpReleaseWait")(wts[i]);
+    }
+    CHECK(GetLastError() == 0xdeadbeef);
+    tpn_wait_result = 0xdead;
+    CHECK(swx(wt, sig, &due, NULL) == FALSE && GetLastError() == 0xdeadbeef);   /* fired before: not armed */
     due.QuadPart = -10000;
-    CHECK(swx(wt, sig, &due, NULL) == TRUE);
+    CHECK(swx(wt, sig, &due, NULL) == TRUE && GetLastError() == 0xdeadbeef);
     CHECK(WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0 && tpn_wait_result == WAIT_TIMEOUT);
     TPF(TpWaitFor_t, "TpWaitForWait")(wt, TRUE);
     TPF(TpObj_t, "TpReleaseWait")(wt);
@@ -2999,27 +3047,43 @@ static void test_tp_ntdll(void)
     TPF(TpObj_t, "TpReleaseCleanupGroup")(g);
     SetThreadpoolCallbackCleanupGroup(&e, NULL, NULL);
 
-    /* TpSimpleTryPost: NTSTATUS */
+    /* TpSimpleTryPost: NTSTATUS, LastError untouched */
     TpSimpleTryPost_t stp = TPF(TpSimpleTryPost_t, "TpSimpleTryPost");
-    CHECK(stp(NULL, ev, NULL) == TPS_INVALID_PARAMETER);
-    CHECK(stp(tpn_simple_cb, ev, &e) == 0 && WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0);
+    SetLastError(0xdeadbeef);
+    CHECK(stp(NULL, ev, NULL) == TPS_INVALID_PARAMETER && GetLastError() == 0xdeadbeef);
+    CHECK(stp(tpn_simple_cb, ev, &e) == 0 && GetLastError() == 0xdeadbeef && WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0);
 
-    /* I/O: the handle comes second; an invalid one is STATUS_INVALID_HANDLE */
+    /* I/O: the handle comes second; an invalid one is STATUS_INVALID_HANDLE; double-bind is STATUS_INVALID_PARAMETER */
     TpAllocIo_t aio = TPF(TpAllocIo_t, "TpAllocIoCompletion");
     PTP_IO io = NULL;
-    CHECK(aio(&io, INVALID_HANDLE_VALUE, tpn_io_cb, NULL, NULL) == TPS_INVALID_HANDLE && !io);
+    SetLastError(0xdeadbeef);
+    CHECK(aio(&io, INVALID_HANDLE_VALUE, tpn_io_cb, NULL, NULL) == TPS_INVALID_HANDLE && !io && GetLastError() == 0xdeadbeef);
     HANDLE f = CreateFileA("ke_tpio.tmp", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE, NULL);
     CHECK(f != INVALID_HANDLE_VALUE);
     SetLastError(0xdeadbeef);
     CHECK(aio(NULL, f, tpn_io_cb, NULL, NULL) == TPS_INVALID_PARAMETER && aio(&io, f, NULL, NULL, NULL) == TPS_INVALID_PARAMETER);
     CHECK(GetLastError() == 0xdeadbeef);
-    CHECK(aio(&io, f, tpn_io_cb, (void *)f, &e) == 0 && io);
+    CHECK(aio(&io, f, tpn_io_cb, (void *)f, &e) == 0 && io && GetLastError() == 0xdeadbeef);
+    PTP_IO io2 = NULL;
+    CHECK(aio(&io2, f, tpn_io_cb, NULL, NULL) == TPS_INVALID_PARAMETER && !io2 && GetLastError() == 0xdeadbeef);
+    tpn_io_status = 1; tpn_io_ptr = (void *)(ULONG_PTR)0xdead; tpn_io_bytes = 0; tpn_io_apc = NULL; tpn_io_io = NULL; tpn_io_ctx = NULL;
     TPF(TpObj_t, "TpStartAsyncIoOperation")(io);
     OVERLAPPED ov; memset(&ov, 0, sizeof ov);
     BOOL wr = WriteFile(f, "titania", 7, NULL, &ov);
     CHECK(wr || GetLastError() == ERROR_IO_PENDING);
     TPF(TpWaitFor_t, "TpWaitForIoCompletion")(io, FALSE);
-    CHECK(tpn_io_status == 0 /* STATUS_SUCCESS */ && tpn_io_bytes == 7 && tpn_io_apc == &ov && tpn_io_io == io && tpn_io_ctx == (void *)f);
+    CHECK(tpn_io_status == 0 /* STATUS_SUCCESS */ && (ULONG_PTR)tpn_io_ptr == 0 && tpn_io_bytes == 7
+          && tpn_io_apc == &ov && tpn_io_io == io && tpn_io_ctx == (void *)f);
+    /* non-zero NTSTATUS: read past EOF delivers STATUS_END_OF_FILE (not Win32 ERROR_HANDLE_EOF = 38) with high Pointer bits 0 */
+    char rbuf[16];
+    OVERLAPPED ov2; memset(&ov2, 0, sizeof ov2); ov2.Offset = 7;
+    tpn_io_status = 1; tpn_io_ptr = (void *)(ULONG_PTR)0xdead; tpn_io_bytes = 99; tpn_io_apc = NULL; tpn_io_io = NULL; tpn_io_ctx = NULL;
+    TPF(TpObj_t, "TpStartAsyncIoOperation")(io);
+    BOOL rr = ReadFile(f, rbuf, sizeof rbuf, NULL, &ov2);
+    CHECK(!rr && GetLastError() == ERROR_IO_PENDING);
+    TPF(TpWaitFor_t, "TpWaitForIoCompletion")(io, FALSE);
+    CHECK(tpn_io_status == TPS_END_OF_FILE && (ULONG_PTR)tpn_io_ptr == (ULONG_PTR)(DWORD)TPS_END_OF_FILE
+          && tpn_io_bytes == 0 && tpn_io_apc == &ov2 && tpn_io_io == io && tpn_io_ctx == (void *)f);
     TPF(TpObj_t, "TpStartAsyncIoOperation")(io);
     TPF(TpObj_t, "TpCancelAsyncIoOperation")(io);   /* never issued: nothing outstanding */
     TPF(TpWaitFor_t, "TpWaitForIoCompletion")(io, FALSE);

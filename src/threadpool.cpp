@@ -32,6 +32,14 @@ typedef void (WINAPI *CS_fn)(void *);
 typedef BOOL (WINAPI *FreeLibrary_fn)(HMODULE);
 typedef DWORD (WINAPI *WaitMulti_fn)(DWORD, const HANDLE *, BOOL, DWORD);
 
+/* ntdll!Tp* never touch LastError; internal k32 calls (CreateThread, CreateEventW, DuplicateHandle, CloseHandle, SetEvent) can */
+struct keep_last_error {
+    bool has_teb;
+    DWORD err;
+    keep_last_error() : has_teb(tt_thread_has_teb()), err(has_teb ? tt_get_last_error() : 0) {}
+    ~keep_last_error() { if (has_teb) tt_set_last_error(err); }
+};
+
 /* ---- callback instances: actions run after the callback returns ---- */
 struct instance {
     HANDLE set_event = nullptr, release_mutex = nullptr, release_sem = nullptr; LONG sem_count = 0;
@@ -185,8 +193,8 @@ DWORD WINAPI worker_main(void *arg)
              * second submit before this wake-up saw the same worker idle, started nobody and its job waited for the
              * first callback: a deadlock when that callback waited for it) */
             if (p->claimed) p->claimed--; else p->idle--;
-            int keep = p->is_default ? 1 : (int)p->min;
-            if (r == ETIMEDOUT && p->jobs.empty() && p->workers > keep) leave = true;
+            DWORD keep = p->is_default ? 1 : p->min;
+            if (r == ETIMEDOUT && p->jobs.empty() && (DWORD)p->workers > keep) leave = true;
         }
         if (leave) { p->workers--; pool_unref_locked(p); pthread_mutex_unlock(&q_lock); return 0; }
         job j = p->jobs.front(); p->jobs.pop_front();
@@ -206,6 +214,7 @@ DWORD WINAPI worker_main(void *arg)
 /* starts n workers of p (q_lock not held; their count and references are taken already) */
 void start_workers(tp_pool *p, int n)
 {
+    keep_last_error kle;
     static CreateThread_fn ct = k32<CreateThread_fn>("CreateThread");
     static Handle_fn ch = k32<Handle_fn>("CloseHandle");
     pthread_mutex_lock(&q_lock);
@@ -213,7 +222,15 @@ void start_workers(tp_pool *p, int n)
     pthread_mutex_unlock(&q_lock);
     for (int i = 0; i < n; i++) {
         HANDLE h = ct(nullptr, stack, worker_main, p, stack ? 0x10000 /* STACK_SIZE_PARAM_IS_A_RESERVATION */ : 0, nullptr);
-        if (h) ch(h); else { pthread_mutex_lock(&q_lock); p->workers--; pool_unref_locked(p); pthread_mutex_unlock(&q_lock); }
+        if (h) ch(h);
+        else {
+            int left = n - i;
+            pthread_mutex_lock(&q_lock);
+            p->workers -= left;
+            if (!p->is_default) { p->refs -= left - 1; pool_unref_locked(p); }
+            pthread_mutex_unlock(&q_lock);
+            break;
+        }
     }
 }
 /* q_lock held: how many workers to start (counted and referenced now) */
@@ -600,6 +617,7 @@ DWORD WINAPI waiter_main(void *arg)
  * disarms it. Returns whether it was armed. */
 bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = INT64_MAX, uint8_t kind = GB_NONE)
 {
+    keep_last_error kle;
     static CreateEventW_fn ce = k32<CreateEventW_fn>("CreateEventW");
     static CreateThread_fn ct = k32<CreateThread_fn>("CreateThread");
     static Handle_fn ch = k32<Handle_fn>("CloseHandle"), se = k32<Handle_fn>("SetEvent");
@@ -635,6 +653,7 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
 /* Close*, UnregisterWait*: disarm for good */
 void wait_shutdown(wait_state *w)
 {
+    keep_last_error kle;
     pthread_mutex_lock(&wq_lock);
     w->dead = true;
     waiter_remove_locked(w);
@@ -809,6 +828,7 @@ static WINAPI wait_state *tt_CreateThreadpoolWait(TP_WAIT_CALLBACK cb, void *ctx
 /* h null: disarm. A handle that cannot be duplicated (invalid, closed) never signals: only the timeout fires. */
 static bool wait_arm(wait_state *w, HANDLE h, const int64_t *timeout)
 {
+    keep_last_error kle;
     if (!h) return wait_set(w, false);
     int64_t deadline = timeout ? due_from_filetime(timeout) : INT64_MAX;
     static DupHandle_fn dh = k32<DupHandle_fn>("DuplicateHandle");
@@ -871,7 +891,7 @@ static std::unordered_map<uint64_t, io_binding> *io_bindings;   /* io_lock */
 static uint64_t io_next_id = 1;
 static tt_object *io_port;
 
-static DWORD io_error(DWORD status)   /* the Win32 error of a completion's NTSTATUS (0: success) */
+static DWORD io_error(DWORD status)   /* the Win32 error of an NTSTATUS (0 / STATUS_PENDING: 0) */
 {
     if (!status || status == 0x103 /* STATUS_PENDING */) return 0;
     typedef DWORD (WINAPI *conv_t)(LONG);
@@ -884,7 +904,10 @@ static void run_io(item_owner *o, instance *in, void *arg)
     io_packet pk = *(io_packet *)arg; delete (io_packet *)arg;
     tp_io *io = (tp_io *)o;
     if (io->native) {
-        tp_iosb iosb; iosb.Status = (NTSTATUS)pk.status; iosb.Information = pk.bytes;   /* pk.status: the NTSTATUS */
+        tp_iosb iosb = {};
+        iosb.Pointer = nullptr;   /* zero all bytes of the Status/Pointer union on x64 before writing 32-bit Status */
+        iosb.Status = (NTSTATUS)pk.status;
+        iosb.Information = pk.bytes;   /* pk.status: the NTSTATUS */
         ((TP_NATIVE_IO_CALLBACK)o->cb)(in, o->ctx, pk.ov, &iosb, io);
     } else ((TP_IO_CALLBACK)o->cb)(in, o->ctx, pk.ov, io_error(pk.status), pk.bytes, io);
 }
@@ -1064,21 +1087,43 @@ static WINAPI void tt_SetThreadpoolThreadMaximum(tp_pool *p, DWORD n)
     pthread_mutex_unlock(&q_lock);
     if (spawn) start_workers(p, spawn);
 }
-/* starts the minimum at once (a higher minimum raises the maximum); FALSE when a worker cannot start */
-static WINAPI BOOL tt_SetThreadpoolThreadMinimum(tp_pool *p, DWORD n)
+#ifndef STATUS_INVALID_HANDLE   /* (titania.h has only the SEH ones) */
+#define STATUS_INVALID_HANDLE ((NTSTATUS)0xC0000008)
+#endif
+#ifndef STATUS_INVALID_PARAMETER
+#define STATUS_INVALID_PARAMETER ((NTSTATUS)0xC000000D)
+#endif
+#ifndef STATUS_NO_MEMORY
+#define STATUS_NO_MEMORY ((NTSTATUS)0xC0000017)
+#endif
+#ifndef STATUS_TOO_MANY_THREADS
+#define STATUS_TOO_MANY_THREADS ((NTSTATUS)0xC0000129)
+#endif
+
+/* starts the minimum at once (a higher minimum raises the maximum); NTSTATUS without touching LastError
+ * (Windows' ntdll!TpSetPoolMinThreads returns NTSTATUS; kernelbase!SetThreadpoolThreadMinimum wraps it) */
+static NTSTATUS pool_set_min(tp_pool *p, DWORD n)
 {
-    TT_TRACE("SetThreadpoolThreadMinimum(%p, %lu)\n", (void *)p, (unsigned long)n);
-    if (!p || p->is_default) return TRUE;
+    if (!p) return STATUS_INVALID_PARAMETER;
+    if (p->is_default) return STATUS_SUCCESS;
+    if (n > (DWORD)INT32_MAX) return STATUS_NO_MEMORY;
     pthread_mutex_lock(&q_lock);
     p->min = n;
     if (p->max < n) p->max = n;
-    int spawn = p->workers < (int)n ? reserve_workers_locked(p, (int)n - p->workers) : 0;
+    int spawn = (DWORD)p->workers < n ? reserve_workers_locked(p, (int)(n - (DWORD)p->workers)) : 0;
     pthread_mutex_unlock(&q_lock);
-    start_workers(p, spawn);
+    if (spawn) start_workers(p, spawn);
     pthread_mutex_lock(&q_lock);
-    bool ok = p->workers >= (int)n;
+    bool ok = (DWORD)p->workers >= n;
     pthread_mutex_unlock(&q_lock);
-    return ok;
+    return ok ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+}
+static WINAPI BOOL tt_SetThreadpoolThreadMinimum(tp_pool *p, DWORD n)
+{
+    TT_TRACE("SetThreadpoolThreadMinimum(%p, %lu)\n", (void *)p, (unsigned long)n);
+    NTSTATUS st = pool_set_min(p, n);
+    if (st < 0) { tt_set_last_error(io_error((DWORD)st)); return FALSE; }
+    return TRUE;
 }
 /* TP_POOL_STACK_INFORMATION { StackReserve, StackCommit }: the stacks of the workers started from now on */
 static WINAPI BOOL tt_SetThreadpoolStackInformation(tp_pool *p, const SIZE_T *info)
@@ -1126,15 +1171,6 @@ static WINAPI void tt_CloseThreadpoolCleanupGroup(cleanup_group *g) { delete g; 
  * The same objects as kernel32's (a TP_POOL from CreateThreadpool goes to TpSetPoolMaxThreads: AION 2's NCGuard finds
  * them in ntdll's export directory). Where kernel32's function is a forwarder to ntdll on Windows the export is the same
  * function (table below); the others return an NTSTATUS and never touch the last error. */
-#ifndef STATUS_INVALID_HANDLE   /* (titania.h has only the SEH ones) */
-#define STATUS_INVALID_HANDLE ((NTSTATUS)0xC0000008)
-#endif
-#ifndef STATUS_INVALID_PARAMETER
-#define STATUS_INVALID_PARAMETER ((NTSTATUS)0xC000000D)
-#endif
-#ifndef STATUS_TOO_MANY_THREADS
-#define STATUS_TOO_MANY_THREADS ((NTSTATUS)0xC0000129)
-#endif
 
 static WINAPI NTSTATUS tt_TpAllocPool(tp_pool **out, void *reserved)
 {
@@ -1182,7 +1218,16 @@ static WINAPI NTSTATUS tt_TpSimpleTryPost(TP_SIMPLE_CALLBACK cb, void *ctx, cons
     tt_TrySubmitThreadpoolCallback(cb, ctx, env);
     return 0;
 }
-static WINAPI NTSTATUS tt_TpCallbackMayRunLong(instance *in) { return tt_CallbackMayRunLong(in) ? STATUS_SUCCESS : STATUS_TOO_MANY_THREADS; }
+static WINAPI NTSTATUS tt_TpCallbackMayRunLong(instance *in)
+{
+    if (!in) return STATUS_INVALID_PARAMETER;
+    return tt_CallbackMayRunLong(in) ? STATUS_SUCCESS : STATUS_TOO_MANY_THREADS;
+}
+static WINAPI NTSTATUS tt_TpSetPoolMinThreads(tp_pool *p, DWORD n)
+{
+    TT_TRACE("TpSetPoolMinThreads(%p, %lu)\n", (void *)p, (unsigned long)n);
+    return pool_set_min(p, n);
+}
 static WINAPI NTSTATUS tt_TpSetPoolStackInformation(tp_pool *p, const SIZE_T *info)
 {
     if (!p || !info) return STATUS_INVALID_PARAMETER;
@@ -1199,10 +1244,9 @@ static WINAPI NTSTATUS tt_TpQueryPoolStackInformation(tp_pool *p, SIZE_T *info)
 #define TP_ALIAS(tp, k32) { #tp, (void *)tt_##k32 }
 TT_EXPORTS("ntdll", threadpool_ntdll,
     TT_X(TpAllocPool), TT_X(TpAllocWork), TT_X(TpAllocTimer), TT_X(TpAllocWait), TT_X(TpAllocCleanupGroup),
-    TT_X(TpAllocIoCompletion), TT_X(TpSimpleTryPost), TT_X(TpCallbackMayRunLong), TT_X(TpSetPoolStackInformation),
-    TT_X(TpQueryPoolStackInformation),
+    TT_X(TpAllocIoCompletion), TT_X(TpSimpleTryPost), TT_X(TpCallbackMayRunLong), TT_X(TpSetPoolMinThreads),
+    TT_X(TpSetPoolStackInformation), TT_X(TpQueryPoolStackInformation),
     TP_ALIAS(TpReleasePool, CloseThreadpool), TP_ALIAS(TpSetPoolMaxThreads, SetThreadpoolThreadMaximum),
-    TP_ALIAS(TpSetPoolMinThreads, SetThreadpoolThreadMinimum),
     TP_ALIAS(TpPostWork, SubmitThreadpoolWork), TP_ALIAS(TpWaitForWork, WaitForThreadpoolWorkCallbacks),
     TP_ALIAS(TpReleaseWork, CloseThreadpoolWork),
     TP_ALIAS(TpSetTimer, SetThreadpoolTimer), TP_ALIAS(TpSetTimerEx, SetThreadpoolTimerEx), TP_ALIAS(TpIsTimerSet, IsThreadpoolTimerSet),
