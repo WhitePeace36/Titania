@@ -54,17 +54,58 @@ static CDECL void __attribute__((noreturn)) tt_longjmp(void *buf, int v)
 
 /* ------------------------------------------------------------------ function tables */
 
+typedef struct dyn_retire { struct dyn_retire *retire_next; } dyn_retire;
 typedef struct dyn_table {
+    dyn_retire retire;   /* first field: retired nodes are freed directly */
     RUNTIME_FUNCTION *table; DWORD count; DWORD64 base, start, end;
     RUNTIME_FUNCTION *(WINAPI *callback)(DWORD64 pc, void *ctx); void *ctx;
     struct dyn_table *next;
 } dyn_table;
+struct dyn_snap {
+    dyn_retire retire;   /* first field */
+    size_t count;
+    dyn_table *items[];
+};
 static dyn_table *dyn_tables;
-/* recursive, as Wine's and Windows' lock: it is held while a table callback runs, and JIT callbacks
- * add tables or look up other entries */
-static pthread_mutex_t dyn_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
-/* a no-suspend region: a suspender that walks its target's stack takes it too */
-__attribute__((constructor)) static void dyn_lock_region(void) { tt_mutex_region(&dyn_lock); }
+static dyn_snap *dyn_cur;         /* atomic RCU snapshot: read lock-free in lookup_entry / signal handlers */
+static dyn_retire *dyn_retired;   /* deferred frees (dyn_lock) while dyn_readers > 0 */
+static unsigned dyn_readers;      /* atomic active readers of dyn_cur */
+static pthread_mutex_t dyn_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void dyn_reclaim_locked(void)
+{
+    if (!dyn_retired || __atomic_load_n(&dyn_readers, __ATOMIC_SEQ_CST) != 0) return;
+    dyn_retire *r = dyn_retired;
+    dyn_retired = NULL;
+    while (r) { dyn_retire *next = r->retire_next; free(r); r = next; }
+}
+static bool dyn_publish_locked(dyn_table *added, dyn_table *removed)
+{
+    size_t n = 0;
+    for (dyn_table *d = dyn_tables; d; d = d->next) if (d != removed) n++;
+    if (added) n++;
+    dyn_snap *ns = NULL;
+    if (n) {
+        ns = (dyn_snap *)malloc(sizeof(dyn_snap) + n * sizeof(dyn_table *));
+        if (!ns) return false;
+        ns->retire.retire_next = NULL;
+        ns->count = n;
+    }
+    if (added) { added->next = dyn_tables; dyn_tables = added; }
+    if (removed) {
+        for (dyn_table **pp = &dyn_tables; *pp; pp = &(*pp)->next)
+            if (*pp == removed) { *pp = removed->next; break; }
+    }
+    if (ns) {
+        size_t i = 0;
+        for (dyn_table *d = dyn_tables; d; d = d->next) ns->items[i++] = d;
+    }
+    dyn_snap *old = __atomic_exchange_n(&dyn_cur, ns, __ATOMIC_SEQ_CST);
+    if (old) { old->retire.retire_next = dyn_retired; dyn_retired = &old->retire; }
+    if (removed) { removed->retire.retire_next = dyn_retired; dyn_retired = &removed->retire; }
+    dyn_reclaim_locked();
+    return true;
+}
 
 static RUNTIME_FUNCTION *search_table(RUNTIME_FUNCTION *t, DWORD n, DWORD rva)
 {
@@ -80,7 +121,7 @@ static RUNTIME_FUNCTION *search_table(RUNTIME_FUNCTION *t, DWORD n, DWORD rva)
 
 static __thread volatile sig_atomic_t in_fatal_crash;
 
-static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_code)
+static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_code, bool allow_cb = true)
 {
     *known_code = false;
     tt_module *m = tt_find_module_by_addr((void *)pc);
@@ -89,17 +130,22 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
         *known_code = true;
         *base = (DWORD64)m->base;
         if (m->pdata) fe = search_table(m->pdata, m->npdata, (DWORD)(pc - *base));
-    } else if (!in_fatal_crash && __atomic_load_n(&dyn_tables, __ATOMIC_ACQUIRE)) {   /* no JIT tables / fatal crash: no lock or JIT callback */
-        pthread_mutex_lock(&dyn_lock);
-        for (dyn_table *d = dyn_tables; d; d = d->next) {
+    } else if (!in_fatal_crash && __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE)) {   /* lock-free RCU snapshot: safe inside signal handlers */
+        __atomic_fetch_add(&dyn_readers, 1, __ATOMIC_SEQ_CST);
+        dyn_snap *s = __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE);
+        RUNTIME_FUNCTION *(WINAPI *cb)(DWORD64, void *) = NULL;
+        void *cb_ctx = NULL;
+        for (size_t i = 0; s && i < s->count; i++) {
+            dyn_table *d = s->items[i];
             if (pc < d->start || pc >= d->end) continue;
             *known_code = true;
             *base = d->base;
-            if (d->callback) { tt::AppCall app; fe = d->callback(pc, d->ctx); }   /* the JIT's code */
-            else fe = search_table(d->table, d->count, (DWORD)(pc - d->base));
+            if (d->callback) { cb = d->callback; cb_ctx = d->ctx; }
+            else fe = search_table(d->table, __atomic_load_n(&d->count, __ATOMIC_ACQUIRE), (DWORD)(pc - d->base));
             break;
         }
-        pthread_mutex_unlock(&dyn_lock);
+        __atomic_fetch_sub(&dyn_readers, 1, __ATOMIC_RELEASE);
+        if (cb && allow_cb) { tt::AppCall app; fe = cb(pc, cb_ctx); }   /* guest JIT callback: never in signal context or under dyn_lock */
     }
     while (fe && (fe->UnwindData & 1)) fe = (RUNTIME_FUNCTION *)(*base + (fe->UnwindData & ~1u));
     return fe;
@@ -115,9 +161,13 @@ static WINAPI RUNTIME_FUNCTION *tt_RtlLookupFunctionEntry(DWORD64 pc, DWORD64 *b
 static WINAPI BOOLEAN tt_RtlAddFunctionTable(RUNTIME_FUNCTION *t, DWORD n, DWORD64 base)
 {
     dyn_table *d = ((dyn_table*)calloc(1, sizeof *d));
+    if (!d) return FALSE;
     d->table = t; d->count = n; d->base = base;
     d->start = base + (n ? t[0].BeginAddress : 0); d->end = base + (n ? t[n - 1].EndAddress : 0);
-    pthread_mutex_lock(&dyn_lock); d->next = dyn_tables; dyn_tables = d; pthread_mutex_unlock(&dyn_lock);
+    pthread_mutex_lock(&dyn_lock);
+    bool ok = dyn_publish_locked(d, NULL);
+    pthread_mutex_unlock(&dyn_lock);
+    if (!ok) { free(d); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOLEAN tt_RtlInstallFunctionTableCallback(DWORD64 id, DWORD64 base, DWORD len, void *cb, void *ctx, LPCWSTR dll)
@@ -125,34 +175,50 @@ static WINAPI BOOLEAN tt_RtlInstallFunctionTableCallback(DWORD64 id, DWORD64 bas
     (void)dll;
     if ((id & 3) != 3) return FALSE;   /* both low bits must be set (they tell callback ids from tables) */
     dyn_table *d = ((dyn_table*)calloc(1, sizeof *d));
+    if (!d) return FALSE;
     d->table = (RUNTIME_FUNCTION *)id; d->base = base; d->start = base; d->end = base + len; d->callback = ((RUNTIME_FUNCTION* (WINAPI *)(DWORD64, void*))cb); d->ctx = ctx;
-    pthread_mutex_lock(&dyn_lock); d->next = dyn_tables; dyn_tables = d; pthread_mutex_unlock(&dyn_lock);
+    pthread_mutex_lock(&dyn_lock);
+    bool ok = dyn_publish_locked(d, NULL);
+    pthread_mutex_unlock(&dyn_lock);
+    if (!ok) { free(d); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOLEAN tt_RtlDeleteFunctionTable(RUNTIME_FUNCTION *t)
 {
     pthread_mutex_lock(&dyn_lock);
-    for (dyn_table **pp = &dyn_tables; *pp; pp = &(*pp)->next)
-        if ((*pp)->table == t) { dyn_table *d = *pp; *pp = d->next; free(d); pthread_mutex_unlock(&dyn_lock); return TRUE; }
+    dyn_table *found = NULL;
+    for (dyn_table *d = dyn_tables; d; d = d->next) if (d->table == t) { found = d; break; }
+    bool ok = found && dyn_publish_locked(NULL, found);
     pthread_mutex_unlock(&dyn_lock);
-    return FALSE;
+    return ok ? TRUE : FALSE;
 }
 static WINAPI DWORD tt_RtlAddGrowableFunctionTable(void **h, RUNTIME_FUNCTION *t, DWORD n, DWORD max, ULONG_PTR start, ULONG_PTR end)
 {
     (void)max;
+    if (!h) return 0xC000000Du;   /* STATUS_INVALID_PARAMETER */
     dyn_table *d = ((dyn_table*)calloc(1, sizeof *d));
+    if (!d) return 0xC0000017u;   /* STATUS_NO_MEMORY */
     d->table = t; d->count = n; d->base = start; d->start = start; d->end = end;
-    pthread_mutex_lock(&dyn_lock); d->next = dyn_tables; dyn_tables = d; pthread_mutex_unlock(&dyn_lock);
+    pthread_mutex_lock(&dyn_lock);
+    bool ok = dyn_publish_locked(d, NULL);
+    pthread_mutex_unlock(&dyn_lock);
+    if (!ok) { free(d); return 0xC0000017u; }
     *h = d;
     return 0;
 }
-static WINAPI void tt_RtlGrowFunctionTable(void *h, DWORD n) { ((dyn_table *)h)->count = n; }
+static WINAPI void tt_RtlGrowFunctionTable(void *h, DWORD n)
+{
+    if (!h) return;
+    __atomic_store_n(&((dyn_table *)h)->count, n, __ATOMIC_RELEASE);
+}
 static WINAPI void tt_RtlDeleteGrowableFunctionTable(void *h)
 {
+    if (!h) return;
     pthread_mutex_lock(&dyn_lock);
-    for (dyn_table **pp = &dyn_tables; *pp; pp = &(*pp)->next) if (*pp == h) { *pp = ((dyn_table *)h)->next; break; }
+    dyn_table *found = NULL;
+    for (dyn_table *d = dyn_tables; d; d = d->next) if (d == h) { found = d; break; }
+    if (found) dyn_publish_locked(NULL, found);
     pthread_mutex_unlock(&dyn_lock);
-    free(h);
 }
 
 /* ------------------------------------------------------------------ virtual unwind */
@@ -246,7 +312,9 @@ static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, R
     *frame_ret = ctx->Rsp;
     for (;;) {
         info = (UNWIND_INFO *)(base + fe->UnwindData);
-        /* in chained entries the pc is past their prolog: every code has been executed */
+        /* in chained entries the pc is past their prolog: every code has been executed;
+         * frame tracks the current RSP when no FrameRegister is established */
+        frame = ctx->Rsp;
         DWORD64 off = chained ? ~(DWORD64)0 : pc - base - fe->BeginAddress;
         if (info->Version != 1 && info->Version != 2) { tt_log("unwind: bad UNWIND_INFO version %d at pc %#llx\n", info->Version, (unsigned long long)pc); return NULL; }
         if (info->FrameRegister) {
@@ -291,8 +359,10 @@ static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, R
         ctx->Rsp += 8;
     }
     if (!(info->Flags & type)) return NULL;
-    DWORD64 off = pc - base - fe->BeginAddress;
-    if (off < info->SizeOfProlog) return NULL;
+    if (!chained) {
+        DWORD64 off = pc - base - fe->BeginAddress;
+        if (off < info->SizeOfProlog) return NULL;
+    }
     DWORD *h = (DWORD *)&info->codes[(info->CountOfCodes + 1) & ~1];
     *data = h + 1;
     return (PEXCEPTION_ROUTINE)(base + *h);
@@ -309,17 +379,17 @@ static bool program_return(DWORD64 ip)
 {
     if (ip < 0x10000) return false;
     DWORD64 b; bool known;
-    lookup_entry(ip, &b, &known);
+    lookup_entry(ip, &b, &known, false);
     if (known) return true;
     int prot = tt_vm_program_prot((const void *)ip);
     return prot > 0 && (prot & 0xF0);   /* PAGE_EXECUTE* */
 }
 /* one step up the stack; returns false at the end of PE code */
-static bool unwind_step(DWORD type, CONTEXT *ctx, CONTEXT *out, DISPATCHER_CONTEXT *dc)
+static bool unwind_step(DWORD type, CONTEXT *ctx, CONTEXT *out, DISPATCHER_CONTEXT *dc, bool allow_cb = true)
 {
     DWORD64 pc = ctx->Rip, base = 0;
     bool known;
-    RUNTIME_FUNCTION *fe = lookup_entry(pc, &base, &known);
+    RUNTIME_FUNCTION *fe = lookup_entry(pc, &base, &known, allow_cb);
     /* Code without a table is a leaf, as on Windows: the program's memory (a JIT without tables) or the target of a
      * call into memory that cannot run (not readable). Anything else is a host frame, which ends the walk; so does
      * a leaf whose return address is not the program's (a host caller, or data: a walk must not scan the stack). */
@@ -437,24 +507,36 @@ static bool stack_ok(DWORD64 frame)
 /* ------------------------------------------------------------------ vectored handlers */
 
 typedef LONG (WINAPI *veh_fn)(EXCEPTION_POINTERS *);
-typedef struct veh { veh_fn fn; int refs; struct veh *next; } veh;
+typedef struct veh { veh_fn fn; uint64_t id; struct veh *next; } veh;
 static veh *veh_list, *vch_list;
+static uint64_t veh_next_id;
 static pthread_mutex_t veh_lock = PTHREAD_MUTEX_INITIALIZER;
 static veh_fn top_filter;
 
 static void *add_veh(veh **list, ULONG first, veh_fn fn)
 {
-    veh *v = ((veh*)calloc(1, sizeof *v)); v->fn = fn;
+    veh *v = ((veh*)calloc(1, sizeof *v));
+    if (!v) return NULL;
+    v->fn = fn;
     pthread_mutex_lock(&veh_lock);
-    if (first || !*list) { v->next = *list; *list = v; }
+    v->id = ++veh_next_id;
+    if (first || !*list) { v->next = *list; __atomic_store_n(list, v, __ATOMIC_RELEASE); }
     else { veh *p = *list; while (p->next) p = p->next; p->next = v; }
     pthread_mutex_unlock(&veh_lock);
     return v;
 }
 static ULONG remove_veh(veh **list, void *h)
 {
+    if (!h) return 0;
     pthread_mutex_lock(&veh_lock);
-    for (veh **pp = list; *pp; pp = &(*pp)->next) if (*pp == h) { *pp = (*pp)->next; pthread_mutex_unlock(&veh_lock); return 1; }
+    for (veh **pp = list; *pp; pp = &(*pp)->next) if (*pp == h) {
+        veh *next = (*pp)->next;
+        if (pp == list) __atomic_store_n(list, next, __ATOMIC_RELEASE);
+        else *pp = next;
+        pthread_mutex_unlock(&veh_lock);
+        free(h);
+        return 1;
+    }
     pthread_mutex_unlock(&veh_lock);
     return 0;
 }
@@ -522,10 +604,39 @@ static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep)
     return r != 0 /* EXCEPTION_CONTINUE_SEARCH */ ? r : 1 /* EXCEPTION_EXECUTE_HANDLER */;
 }
 
-static LONG call_veh(veh *list, EXCEPTION_RECORD *rec, CONTEXT *ctx)
+static LONG call_veh(veh **list, EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
+    if (!__atomic_load_n(list, __ATOMIC_ACQUIRE)) return 0;
+    uint64_t stack_ids[64];
+    uint64_t *ids = stack_ids;
+    size_t n = 0;
+    veh_fn first_fn = NULL;
+    pthread_mutex_lock(&veh_lock);
+    for (veh *v = *list; v; v = v->next) n++;
+    if (!n) { pthread_mutex_unlock(&veh_lock); return 0; }
+    if (n > 64) {
+        ids = (uint64_t *)malloc(n * sizeof(uint64_t));
+        if (!ids) { ids = stack_ids; n = 64; }
+    }
+    size_t k = 0;
+    for (veh *v = *list; v && k < n; v = v->next, k++) {
+        ids[k] = v->id;
+        if (k == 0) first_fn = v->fn;
+    }
+    pthread_mutex_unlock(&veh_lock);
     EXCEPTION_POINTERS ep = { rec, ctx };
-    for (veh *v = list; v; v = v->next) if (v->fn(&ep) == -1) return -1;
+    for (size_t i = 0; i < k; i++) {
+        veh_fn fn = first_fn;
+        if (i > 0) {
+            fn = NULL;
+            pthread_mutex_lock(&veh_lock);
+            for (veh *v = *list; v; v = v->next) if (v->id == ids[i]) { fn = v->fn; break; }
+            pthread_mutex_unlock(&veh_lock);
+            if (!fn) continue;
+        }
+        if (fn(&ep) == -1) { if (ids != stack_ids) free(ids); return -1; }
+    }
+    if (ids != stack_ids) free(ids);
     return 0;
 }
 
@@ -788,8 +899,8 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
         if (retriable_continue(orig, retriable, orig_rip, orig_rsp)) return;
         tt_RtlRestoreContext(orig, NULL);
     }
-    if (call_veh(veh_list, rec, orig) == -1) {
-        call_veh(vch_list, rec, orig); tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
+    if (call_veh(&veh_list, rec, orig) == -1) {
+        call_veh(&vch_list, rec, orig); tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
         if (retriable_continue(orig, retriable, orig_rip, orig_rsp)) return;
         tt_RtlRestoreContext(orig, rec);
     }
@@ -822,7 +933,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
                     tt_RtlRaiseException(&nr);
                 }
                 ddepth = level;
-                call_veh(vch_list, rec, orig);
+                call_veh(&vch_list, rec, orig);
                 if (retriable_continue(orig, retriable, orig_rip, orig_rsp)) return;
                 tt_RtlRestoreContext(orig, rec);
             }
@@ -1083,7 +1194,7 @@ extern "C" void *tt_stack_zone_return(tt_thread *t, void **addr);
 static bool program_code_addr(DWORD64 ip)
 {
     DWORD64 base; bool known = false;
-    lookup_entry(ip, &base, &known);
+    lookup_entry(ip, &base, &known, false);
     return known || tt_vm_program_prot((const void *)ip) >= 0;
 }
 struct ret_walk { void **slot; int frames; };
@@ -1278,7 +1389,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         }
     }
     DWORD64 b; bool known = chkstk_fault;
-    if (pe_thread && !known) lookup_entry(pc, &b, &known);
+    if (pe_thread && !known) lookup_entry(pc, &b, &known, false);
     /* No module or function table: the program's when it runs in memory the program allocated (a JIT without
      * tables), or when its own jmp/call landed in its memory that cannot run (NX, decommitted, PAGE_GUARD: the
      * program gets the access violation or the guard page violation, as on Windows). An instruction fetch fault
@@ -1450,7 +1561,7 @@ void tt_fault_gp(void *ucv, uint16_t err)
     if (!gs) return;
     DWORD64 pc = uc->uc_mcontext.gregs[REG_RIP], b;
     bool known = false;
-    lookup_entry(pc, &b, &known);
+    lookup_entry(pc, &b, &known, false);
     if (!known && tt_vm_program_prot((const void *)pc) < 0) return;
     siginfo_t si;
     memset(&si, 0, sizeof si);
@@ -1490,7 +1601,7 @@ static _Unwind_Reason_Code host_frame(struct _Unwind_Context *uc, void *arg)
     DWORD64 ip = (DWORD64)_Unwind_GetIP(uc);
     if (!ip || ++w->frames > 64) return _URC_END_OF_STACK;
     DWORD64 base; bool known = false;
-    lookup_entry(ip, &base, &known);
+    lookup_entry(ip, &base, &known, false);
     if (known) {
         CONTEXT *c = w->ctx;
         c->Rip = ip; c->Rsp = w->prev_cfa;
@@ -1522,10 +1633,10 @@ static void pe_frames(CONTEXT ctx, char *line, int *len, int cap)
         else r = snprintf(line + *len, (size_t)(cap - *len), " %#llx", (unsigned long long)ctx.Rip);
         if (r > 0) *len += r < cap - *len ? r : cap - *len - 1;
         DWORD64 base; bool known;
-        lookup_entry(ctx.Rip, &base, &known);
+        lookup_entry(ctx.Rip, &base, &known, false);
         if (!known) break;
         CONTEXT next; DISPATCHER_CONTEXT dc = {};
-        if (!unwind_step(UNW_FLAG_NHANDLER, &ctx, &next, &dc) || !next.Rip) break;
+        if (!unwind_step(UNW_FLAG_NHANDLER, &ctx, &next, &dc, false) || !next.Rip) break;
         ctx = next;
     }
 }
@@ -1539,7 +1650,7 @@ static void stackdump_handler(int sig, siginfo_t *si, void *ucv)
     CONTEXT ctx; ucontext_to_context((ucontext_t *)ucv, &ctx);
     char line[1024]; int len = snprintf(line, sizeof line, "thread %d:", (int)syscall(SYS_gettid));
     DWORD64 base0; bool known0;
-    lookup_entry(ctx.Rip, &base0, &known0);
+    lookup_entry(ctx.Rip, &base0, &known0, false);
     if (!known0) {
         len += snprintf(line + len, sizeof line - len, " (in titania %#llx)", (unsigned long long)ctx.Rip);
         host_walk w = { &ctx, line, &len, (int)sizeof line, 0, false, 0 };

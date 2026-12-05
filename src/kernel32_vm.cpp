@@ -4,7 +4,7 @@
 /* ------------------------------------------------------------------ virtual memory */
 
 typedef struct { uint8_t *base, *alloc_base; size_t size; DWORD prot, type, alloc_prot, state; uint8_t flags; } region;
-static region *regions; static int nregions, capregions;
+static region *regions; static int nregions, capregions; static size_t regions_bytes;
 static pthread_mutex_t mem_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t mem_owner;   /* atomic: who holds mem_lock (the fault handlers must not wait for their own thread) */
 static inline void mem_lock_enter(void) { tt_nosuspend_enter(); pthread_mutex_lock(&mem_lock); __atomic_store_n(&mem_owner, pthread_self(), __ATOMIC_RELAXED); }
@@ -36,7 +36,26 @@ int tt_vm_gen_fd(void)
     return r;
 }
 
-static bool region_in_fault;   /* (mem_lock) a pick-up in the fault handler (rview_fault): no realloc in region_insert */
+static bool region_in_fault;   /* (mem_lock) fault handler (tt_vm_fault / rview_fault): pre-reserved slack, never realloc */
+static constexpr int REGION_FAULT_SLACK = 64;
+static bool region_grow_locked(int min_cap)
+{
+    size_t want = (size_t)min_cap * sizeof(region);
+    size_t nb = regions_bytes ? regions_bytes * 2 : 16384;
+    while (nb < want) nb *= 2;
+    void *p = regions ? mremap(regions, regions_bytes, nb, MREMAP_MAYMOVE)
+                      : mmap(NULL, nb, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return false;
+    regions = (region *)p;
+    regions_bytes = nb;
+    capregions = (int)(nb / sizeof(region));
+    return true;
+}
+static inline void region_ensure_slack_locked(void)
+{
+    if (!region_in_fault && capregions - nregions < REGION_FAULT_SLACK)
+        region_grow_locked(nregions + REGION_FAULT_SLACK);
+}
 static int win_to_prot(DWORD p)
 {
     /* PAGE_GUARD: no access until the first touch has been reported (tt_vm_fault lifts it) */
@@ -54,9 +73,10 @@ static int win_to_prot(DWORD p)
 
 static void region_insert(region r)
 {
-    /* grown with 3 slots to spare (a reserve view's pick-up in the fault handler splits one region in three and
-     * must not reallocate there, rview_fault) */
-    if (nregions == capregions || (!region_in_fault && nregions + 3 >= capregions)) { capregions = capregions ? capregions * 2 : 256; regions = ((region*)realloc(regions, sizeof(region) * capregions)); }
+    /* Pre-reserve slack on normal paths so fault handlers never grow; even if consecutive faults
+     * exhaust slack, region_grow_locked uses async-signal-safe mmap/mremap and never realloc(). */
+    region_ensure_slack_locked();
+    if (nregions == capregions && !region_grow_locked(nregions + REGION_FAULT_SLACK)) return;
     int lo = 0, hi = nregions;   /* after the last region that starts at or below r */
     while (lo < hi) { int m = (lo + hi) / 2; if (regions[m].base <= r.base) lo = m + 1; else hi = m; }
     memmove(&regions[lo + 1], &regions[lo], sizeof(region) * (nregions - lo));
@@ -172,6 +192,7 @@ bool tt_vm_guard_consume(const void *addr)
 {
     if (!__atomic_load_n(&vm_guards, __ATOMIC_RELAXED)) return false;
     mem_lock_enter();
+    region_ensure_slack_locked();
     bool r = guard_consume_locked((uintptr_t)addr);
     mem_lock_leave();
     return r;
@@ -301,7 +322,9 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write)
 {
     if (__atomic_load_n(&vm_guards, __ATOMIC_RELAXED) && __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) != pthread_self()) {
         mem_lock_enter();
+        region_in_fault = true;
         bool g = guard_consume_locked((uintptr_t)addr), now_ok = false;
+        region_in_fault = false;
         if (!g) {   /* another thread took the guard off (its fault, VirtualProtect) between this fault and now */
             int i = region_find(addr);
             DWORD acc = i >= 0 && regions[i].state == MEM_COMMIT && !(regions[i].prot & 0x100) ? regions[i].prot & 0xFF : 0x01;
@@ -970,9 +993,15 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type)
             if (a != ab) { mem_lock_leave(); return (NTSTATUS)0xC000009F; }   /* STATUS_FREE_VM_NOT_AT_BASE */
             for (int k = i; k < nregions && regions[k].alloc_base == ab; k++) e = regions[k].base + regions[k].size;
             size = (size_t)(e - a);
-        } else size = (((uintptr_t)addr + size + 0xFFF) & ~0xFFFul) - (uintptr_t)a;
+        } else {
+            if ((uintptr_t)addr + size < (uintptr_t)addr || (uintptr_t)addr + size > ~(uintptr_t)0 - 0xFFFul) { mem_lock_leave(); return (NTSTATUS)0xC000001A; }
+            size = (((uintptr_t)addr + size + 0xFFF) & ~0xFFFul) - (uintptr_t)a;
+        }
         if (!range_in_allocation(i, a, size, false)) { mem_lock_leave(); return (NTSTATUS)0xC000001A; }   /* STATUS_UNABLE_TO_FREE_VM */
-        mmap(a, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+        if (mmap(a, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
+            mem_lock_leave();
+            return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
+        }
         extern void tt_write_watch_rearm(void *addr, size_t size);
         tt_write_watch_rearm(a, size);   /* a watched range keeps its watch on the new pages */
         region_set(a, size, 0, MEM_RESERVE);   /* reserved pages have no protection */
@@ -984,7 +1013,8 @@ WINAPI BOOL tt_k32::tt_VirtualFree(void *addr, SIZE_T size, DWORD type)
 {
     NTSTATUS st = tt_virtual_free(addr, size, type);
     if (!st) return TRUE;
-    tt_set_last_error(st == (NTSTATUS)0xC000000D ? ERROR_INVALID_PARAMETER : 487 /* ERROR_INVALID_ADDRESS */);
+    tt_set_last_error(st == (NTSTATUS)0xC000000D ? ERROR_INVALID_PARAMETER :
+                      st == (NTSTATUS)0xC0000017 ? ERROR_NOT_ENOUGH_MEMORY : 487 /* ERROR_INVALID_ADDRESS */);
     return FALSE;
 }
 static WINAPI BOOL tt_VirtualFreeEx(HANDLE p, void *a, SIZE_T s, DWORD t)
@@ -1142,7 +1172,9 @@ DWORD tt_virtual_protect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
     /* exactly one access value and allowed modifiers, before the address is looked at (bug: 0x12345678 was taken, on
      * host memory and on the program's own; Windows: ERROR_INVALID_PARAMETER, STATUS_INVALID_PAGE_PROTECTION) */
     if (!tt_valid_protect_prot(prot)) return ERROR_INVALID_PARAMETER;
-    tt_lazy_export_dir(addr, size ? size : 1);   /* a builtin's export directory not built yet: its real contents first */
+    if (!size || (uintptr_t)addr + size < (uintptr_t)addr || (uintptr_t)addr + size > ~(uintptr_t)0 - 0xFFFul)
+        return ERROR_INVALID_PARAMETER;
+    tt_lazy_export_dir(addr, size);   /* a builtin's export directory not built yet: its real contents first */
     uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
     size_t len = (((uintptr_t)addr + size + 0xFFF) & ~0xFFFul) - (uintptr_t)a;
     mem_lock_enter();
@@ -1195,6 +1227,7 @@ DWORD tt_virtual_protect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
     /* under the lock: the table and the pages change together (a guard fault on another thread reads both) */
     if (mprotect(a, len, win_to_prot(prot)) != 0) { int e = errno; mem_lock_leave(); return tt_errno_to_win(e); }
     region_set(a, len, prot, 0);
+    region_ensure_slack_locked();
     mem_lock_leave();
     return 0;
 }

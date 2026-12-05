@@ -27,6 +27,8 @@
 #include <ucontext.h>
 #include <sys/mman.h>
 #include <dlfcn.h>
+#include <link.h>
+#include <sys/auxv.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <unwind.h>
@@ -58,33 +60,73 @@ namespace tt_process { int tt_log_fd(void); int tt_log_fd_cached(void); }
 /* ------------------------------------------------------------------ vectored handlers */
 
 typedef LONG (WINAPI *veh_fn)(EXCEPTION_POINTERS *);
-struct veh { veh_fn fn; veh *next; };
+struct veh { veh_fn fn; uint64_t id; veh *next; };
 static veh *veh_list, *vch_list;
+static uint64_t veh_next_id;
 static pthread_mutex_t veh_lock = PTHREAD_MUTEX_INITIALIZER;
 static veh_fn top_filter;
 
 static void *add_veh(veh **list, ULONG first, veh_fn fn)
 {
     veh *v = (veh *)calloc(1, sizeof *v);
+    if (!v) return NULL;
     v->fn = fn;
     pthread_mutex_lock(&veh_lock);
-    if (first || !*list) { v->next = *list; *list = v; }
+    v->id = ++veh_next_id;
+    if (first || !*list) { v->next = *list; __atomic_store_n(list, v, __ATOMIC_RELEASE); }
     else { veh *t = *list; while (t->next) t = t->next; t->next = v; }
     pthread_mutex_unlock(&veh_lock);
     return v;
 }
 static ULONG remove_veh(veh **list, void *h)
 {
+    if (!h) return 0;
     pthread_mutex_lock(&veh_lock);
     for (veh **p = list; *p; p = &(*p)->next)
-        if (*p == h) { *p = ((veh *)h)->next; pthread_mutex_unlock(&veh_lock); free(h); return 1; }
+        if (*p == h) {
+            veh *next = (*p)->next;
+            if (p == list) __atomic_store_n(list, next, __ATOMIC_RELEASE);
+            else *p = next;
+            pthread_mutex_unlock(&veh_lock);
+            free(h);
+            return 1;
+        }
     pthread_mutex_unlock(&veh_lock);
     return 0;
 }
-static LONG call_veh(veh *list, EXCEPTION_RECORD *rec, CONTEXT *ctx)
+static LONG call_veh(veh **list, EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
+    if (!__atomic_load_n(list, __ATOMIC_ACQUIRE)) return 0;
+    uint64_t stack_ids[64];
+    uint64_t *ids = stack_ids;
+    size_t n = 0;
+    veh_fn first_fn = NULL;
+    pthread_mutex_lock(&veh_lock);
+    for (veh *v = *list; v; v = v->next) n++;
+    if (!n) { pthread_mutex_unlock(&veh_lock); return 0; }
+    if (n > 64) {
+        ids = (uint64_t *)malloc(n * sizeof(uint64_t));
+        if (!ids) { ids = stack_ids; n = 64; }
+    }
+    size_t k = 0;
+    for (veh *v = *list; v && k < n; v = v->next, k++) {
+        ids[k] = v->id;
+        if (k == 0) first_fn = v->fn;
+    }
+    pthread_mutex_unlock(&veh_lock);
     EXCEPTION_POINTERS ep = { rec, ctx };
-    for (veh *v = list; v; v = v->next) if (v->fn(&ep) == -1) return -1;
+    for (size_t i = 0; i < k; i++) {
+        veh_fn fn = first_fn;
+        if (i > 0) {
+            fn = NULL;
+            pthread_mutex_lock(&veh_lock);
+            for (veh *v = *list; v; v = v->next) if (v->id == ids[i]) { fn = v->fn; break; }
+            pthread_mutex_unlock(&veh_lock);
+            if (!fn) continue;
+        }
+        if (fn(&ep) == -1) { if (ids != stack_ids) free(ids); return -1; }
+    }
+    if (ids != stack_ids) free(ids);
     return 0;
 }
 static WINAPI void *tt_AddVectoredExceptionHandler(ULONG first, veh_fn fn) { return add_veh(&veh_list, first, fn); }
@@ -299,7 +341,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
     }
     /* the debugger's first chance, before the vectored handlers (seh.cpp) */
     if (tt_dbg_on && tt_dbg_exception(rec, ctx, true, int3)) { tt_nosuspend = region.count; tt_ns_blocked = region.blocked; restore_context(ctx); }
-    if (call_veh(veh_list, rec, ctx) == -1) { call_veh(vch_list, rec, ctx); tt_nosuspend = region.count; tt_ns_blocked = region.blocked; restore_context(ctx); }
+    if (call_veh(&veh_list, rec, ctx) == -1) { call_veh(&vch_list, rec, ctx); tt_nosuspend = region.count; tt_ns_blocked = region.blocked; restore_context(ctx); }
     EXCEPTION_REGISTRATION_RECORD *nested = nullptr;   /* frame of the handler a nested exception came from */
     for (EXCEPTION_REGISTRATION_RECORD *f = chain_head(); f && f != REG_END; f = f->Next) {
         if (!frame_ok(f)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
@@ -317,7 +359,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
                 EXCEPTION_RECORD nr = { STATUS_NONCONTINUABLE_EXCEPTION_, EXCEPTION_NONCONTINUABLE, rec, rec->ExceptionAddress, 0, { 0 } };
                 tt_RtlRaiseException(&nr);
             }
-            call_veh(vch_list, rec, ctx);
+            call_veh(&vch_list, rec, ctx);
             restore_context(ctx);
         }
         if (r != ExceptionContinueSearch && r != ExceptionNestedException)
@@ -473,6 +515,28 @@ extern "C" uintptr_t tt_peek_resume(uintptr_t pc);   /* kernel32.cpp: the inline
 extern __thread uintptr_t tt_peek_fault_addr;
 extern __thread int tt_peek_fault_vm;
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp: a base DLL's export directory, built on first read */
+static uintptr_t titania_lo, titania_len, vdso_lo, vdso_len;
+static void host_ranges_init(void)
+{
+    struct dl_find_object o;
+    if (_dl_find_object((void *)&host_ranges_init, &o) == 0 && o.dlfo_map_end > o.dlfo_map_start) {
+        titania_lo = (uintptr_t)o.dlfo_map_start;
+        titania_len = (uintptr_t)o.dlfo_map_end - titania_lo;
+    }
+    const uint8_t *b = (const uint8_t *)getauxval(AT_SYSINFO_EHDR);
+    if (!b) return;
+    const ElfW(Ehdr) *eh = (const ElfW(Ehdr) *)b;
+    const ElfW(Phdr) *ph = (const ElfW(Phdr) *)(b + eh->e_phoff);
+    uintptr_t load = 0, lo = 0, hi = 0;
+    for (int i = 0; i < eh->e_phnum; i++) if (ph[i].p_type == PT_LOAD) { load = (uintptr_t)b - ph[i].p_vaddr + ph[i].p_offset; break; }
+    for (int i = 0; i < eh->e_phnum; i++) {
+        if (ph[i].p_type != PT_LOAD || !(ph[i].p_flags & PF_X)) continue;
+        uintptr_t l = load + ph[i].p_vaddr, h = l + ph[i].p_memsz;
+        if (!lo || l < lo) lo = l;
+        if (h > hi) hi = h;
+    }
+    vdso_lo = lo; vdso_len = hi - lo;
+}
 static bool in_host_code(uintptr_t pc)
 {
     if (pc >= (uintptr_t)tt_int64_begin && pc < (uintptr_t)tt_int64_end) return false;
@@ -481,8 +545,10 @@ static bool in_host_code(uintptr_t pc)
     if (pc >= (uintptr_t)tt_fpconv_begin && pc < (uintptr_t)tt_fpconv_end) return false;
     tt_module *m = tt_find_module_by_addr((void *)pc);
     if (m) return m->builtin;
-    Dl_info di;
-    return dladdr((void *)pc, &di) && di.dli_fname;   /* titania itself or a host library */
+    if (titania_len && pc - titania_lo < titania_len) return true;
+    if (vdso_len && pc - vdso_lo < vdso_len) return true;
+    struct dl_find_object o;
+    return _dl_find_object((void *)pc, &o) == 0;   /* lock-free & async-signal-safe (never dladdr in SIGSEGV) */
 }
 extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write);   /* kernel32.cpp: guard pages, the end of the stack */
 extern "C" uintptr_t tt_stack_overflow_magic(void);
@@ -795,6 +861,7 @@ void tt_seh_init(void)
     static bool done;
     if (done) return;
     done = true;
+    host_ranges_init();
     {
         alignas(16) uint8_t fx[512] = {};
         __asm__ volatile("fxsave %0" : "=m"(fx));
