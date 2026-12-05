@@ -820,6 +820,19 @@ struct Expr {
     int param = 0;
     std::unique_ptr<Expr> l, r;
     int maxt = -1;      /* the last FROM table this expression refers to */
+    ~Expr()
+    {
+        if (!l && !r) return;
+        std::vector<std::unique_ptr<Expr>> st;
+        if (l) st.push_back(std::move(l));
+        if (r) st.push_back(std::move(r));
+        while (!st.empty()) {
+            auto cur = std::move(st.back());
+            st.pop_back();
+            if (cur->l) st.push_back(std::move(cur->l));
+            if (cur->r) st.push_back(std::move(cur->r));
+        }
+    }
 };
 } // namespace
 
@@ -839,8 +852,10 @@ struct Query {
 
 namespace {
 struct Parser {
+    static constexpr int MAX_EXPR_DEPTH = 64;
     std::vector<Token> t;
     size_t p = 0;
+    int depth = 0;
     Query *q;
     const Token &peek() { return t[p]; }
     bool kw(const char *k)
@@ -889,10 +904,22 @@ struct Parser {
     }
     std::unique_ptr<Expr> primary()
     {
-        if (sym("(")) { auto e = expr(); if (!e || !sym(")")) return nullptr; return e; }
+        if (sym("(")) {
+            if (depth >= MAX_EXPR_DEPTH) return nullptr;
+            depth++;
+            auto e = expr();
+            depth--;
+            if (!e || !sym(")")) return nullptr;
+            return e;
+        }
         if (kw("NOT")) {
-            auto e = std::make_unique<Expr>(); e->op = X_NOT; e->l = primary();
-            return e->l ? std::move(e) : nullptr;
+            if (depth >= MAX_EXPR_DEPTH) return nullptr;
+            depth++;
+            auto sub = primary();
+            depth--;
+            if (!sub) return nullptr;
+            auto e = std::make_unique<Expr>(); e->op = X_NOT; e->l = std::move(sub);
+            return e;
         }
         auto l = value();
         if (!l) return nullptr;
@@ -1051,12 +1078,25 @@ bool resolve_col(Database *db, Query &q, ColRef &c)
     }
     return false;
 }
-bool resolve_expr(Database *db, Query &q, Expr *e)
+bool resolve_expr(Database *db, Query &q, Expr *root)
 {
-    if (!e) return true;
-    if (e->op == X_COL) { if (!resolve_col(db, q, e->col)) return false; e->maxt = e->col.ti; return true; }
-    if (!resolve_expr(db, q, e->l.get()) || !resolve_expr(db, q, e->r.get())) return false;
-    e->maxt = std::max(e->l ? e->l->maxt : -1, e->r ? e->r->maxt : -1);
+    if (!root) return true;
+    std::vector<std::pair<Expr *, bool>> st;
+    st.push_back({ root, false });
+    while (!st.empty()) {
+        auto [e, done] = st.back();
+        st.pop_back();
+        if (e->op == X_COL) {
+            if (!resolve_col(db, q, e->col)) return false;
+            e->maxt = e->col.ti;
+        } else if (!done) {
+            st.push_back({ e, true });
+            if (e->r) st.push_back({ e->r.get(), false });
+            if (e->l) st.push_back({ e->l.get(), false });
+        } else {
+            e->maxt = std::max(e->l ? e->l->maxt : -1, e->r ? e->r->maxt : -1);
+        }
+    }
     return true;
 }
 
@@ -1090,12 +1130,9 @@ struct Exec {
         default: return Field();
         }
     }
-    bool eval(const Expr *e)
+    bool eval_leaf(const Expr *e)
     {
         switch (e->op) {
-        case X_AND: return eval(e->l.get()) && eval(e->r.get());
-        case X_OR: return eval(e->l.get()) || eval(e->r.get());
-        case X_NOT: return !eval(e->l.get());
         case X_ISNULL: return val(e->l.get()).null();
         case X_NOTNULL: return !val(e->l.get()).null();
         case X_CMP: {
@@ -1118,13 +1155,48 @@ struct Exec {
         default: return !val(e).null();
         }
     }
+    bool eval(const Expr *root)
+    {
+        struct Frame { const Expr *e; bool left_done; };
+        std::vector<Frame> st;
+        st.push_back({ root, false });
+        bool res = false;
+        while (!st.empty()) {
+            Frame &f = st.back();
+            const Expr *e = f.e;
+            if (!f.left_done) {
+                if (e->op == X_AND || e->op == X_OR || e->op == X_NOT) {
+                    f.left_done = true;
+                    st.push_back({ e->l.get(), false });
+                    continue;
+                }
+                st.pop_back();
+                res = eval_leaf(e);
+            } else {
+                st.pop_back();
+                if (e->op == X_NOT) res = !res;
+                else if (e->op == X_AND) { if (res) st.push_back({ e->r.get(), false }); }
+                else /* X_OR */ { if (!res) st.push_back({ e->r.get(), false }); }
+            }
+        }
+        return res;
+    }
 };
 
 void split_and(Expr *e, std::vector<Expr *> &out)
 {
     if (!e) return;
-    if (e->op == X_AND) { split_and(e->l.get(), out); split_and(e->r.get(), out); }
-    else out.push_back(e);
+    std::vector<Expr *> st{ e };
+    while (!st.empty()) {
+        Expr *cur = st.back();
+        st.pop_back();
+        if (cur->op == X_AND) {
+            if (cur->r) st.push_back(cur->r.get());
+            if (cur->l) st.push_back(cur->l.get());
+        } else {
+            out.push_back(cur);
+        }
+    }
 }
 
 std::string fkey(const Field &f) { return f.null() ? std::string("\x01") : f.k == Field::INT ? "i" + std::to_string(f.i) : "s" + u8(f.s); }

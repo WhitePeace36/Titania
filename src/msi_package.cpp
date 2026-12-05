@@ -1003,25 +1003,93 @@ static UINT install_medium(Package *p, const InstallJob &job)
         by_key.erase(it);
     }
     if (!by_key.empty()) return fail(p, u"The file " + orig_key[by_key.begin()->first] + u" is missing from cabinet " + job.cabinet);
-    /* one buffer per member: members may share their data (the .NET Framework's cabinet has three entries at
-     * one folder offset for one file installed in three places), and then their parts arrive interleaved.
-     * Bug: one buffer, reset whenever the member changed: each such file got only its last block. */
-    std::map<size_t, std::vector<uint8_t>> bufs;
+    /* stream each member directly to a staging file instead of buffering in RAM (a crafted CAB claiming a 4 GiB
+     * CFFILE.cbFile would otherwise OOM-abort on buf.reserve under -fno-exceptions, and legitimate multi-hundred-MB
+     * members stay O(1) memory). Interleaved shared-offset members each keep their own open file. */
+    struct ActiveOut {
+        int fd = -1;
+        std::string tmp, dst;
+        uint64_t written = 0;
+        void abort_close() { if (fd >= 0) { close(fd); fd = -1; } if (!tmp.empty()) { unlink(tmp.c_str()); tmp.clear(); } }
+        ~ActiveOut() { abort_close(); }
+    };
+    auto copy_file_atomic = [&](const std::string &src, const std::string &dst) -> bool {
+        int rfd = open(src.c_str(), O_RDONLY | O_CLOEXEC);
+        if (rfd < 0) return false;
+        std::string tmp = dst + ".tt-msi";
+        int wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (wfd < 0) { close(rfd); return false; }
+        uint8_t chunk[65536];
+        bool ok_cp = true;
+        for (;;) {
+            ssize_t r = read(rfd, chunk, sizeof chunk);
+            if (r == 0) break;
+            if (r < 0) { if (errno == EINTR) continue; ok_cp = false; break; }
+            size_t done = 0;
+            while (done < (size_t)r) {
+                ssize_t w = write(wfd, chunk + done, (size_t)r - done);
+                if (w < 0) { if (errno == EINTR) continue; ok_cp = false; break; }
+                if (w == 0) { ok_cp = false; break; }
+                done += (size_t)w;
+            }
+            if (!ok_cp) break;
+        }
+        close(rfd);
+        if (close(wfd) != 0) ok_cp = false;
+        if (!ok_cp || rename(tmp.c_str(), dst.c_str())) { unlink(tmp.c_str()); return false; }
+        return true;
+    };
+    std::map<size_t, ActiveOut> active;
     bool ok = cab.extract([&](size_t idx, const uint8_t *d, size_t n, bool last) {
-        std::vector<uint8_t> &buf = bufs[idx];
-        if (buf.empty() && n) buf.reserve(cab.files[idx].size);
-        if (n) buf.insert(buf.end(), d, d + n);
+        if (targets[idx].empty()) return true;
+        auto it = active.find(idx);
+        if (it == active.end()) {
+            for (size_t fi : targets[idx]) {
+                const File &f = p->files[fi];
+                if (!safe_component(f.name) || f.target.empty() || !under_drive_c(f.target)) {
+                    p->log("invalid target path for %s", u8(f.key).c_str());
+                    return false;
+                }
+            }
+            const File &f0 = p->files[targets[idx][0]];
+            make_dirs(f0.target.substr(0, f0.target.find_last_of(u'\\')));
+            std::string u = unix_path(f0.target);
+            if (u.empty()) { p->log("cannot write %s: invalid path", u8(f0.target).c_str()); return false; }
+            std::string tmp = u + ".tt-msi." + std::to_string(idx);
+            int wfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            if (wfd < 0) { p->log("cannot write %s: %s", u.c_str(), strerror(errno)); return false; }
+            auto ins = active.emplace(idx, ActiveOut{});
+            ins.first->second.fd = wfd;
+            ins.first->second.tmp = std::move(tmp);
+            ins.first->second.dst = std::move(u);
+            it = ins.first;
+        }
+        ActiveOut &ao = it->second;
+        size_t done = 0;
+        while (done < n) {
+            ssize_t w = write(ao.fd, d + done, n - done);
+            if (w < 0) { if (errno == EINTR) continue; p->log("cannot write %s: %s", ao.dst.c_str(), strerror(errno)); return false; }
+            if (w == 0) { p->log("cannot write %s: short write", ao.dst.c_str()); return false; }
+            done += (size_t)w;
+        }
+        ao.written += n;
         if (!last) return true;
-        for (size_t fi : targets[idx]) {
-            const File &f = p->files[fi];
-            if (!safe_component(f.name) || f.target.empty() || !under_drive_c(f.target)) { p->log("invalid target path for %s", u8(f.key).c_str()); return false; }
+        int cfd = ao.fd; ao.fd = -1;
+        if (close(cfd) != 0) { p->log("cannot write %s: %s", ao.dst.c_str(), strerror(errno)); return false; }
+        const File &f0 = p->files[targets[idx][0]];
+        rb_file(f0.target);
+        if (rename(ao.tmp.c_str(), ao.dst.c_str())) { p->log("cannot write %s: %s", ao.dst.c_str(), strerror(errno)); return false; }
+        ao.tmp.clear();
+        p->log("File: %s installed (%llu bytes)", u8(f0.target).c_str(), (unsigned long long)ao.written);
+        for (size_t ti = 1; ti < targets[idx].size(); ti++) {
+            const File &f = p->files[targets[idx][ti]];
             make_dirs(f.target.substr(0, f.target.find_last_of(u'\\')));
             std::string u = unix_path(f.target);
             rb_file(f.target);
-            if (u.empty() || !write_whole(u, buf.data(), buf.size())) { p->log("cannot write %s: %s", u.c_str(), strerror(errno)); return false; }
-            p->log("File: %s installed (%zu bytes)", u8(f.target).c_str(), buf.size());
+            if (u.empty() || !copy_file_atomic(ao.dst, u)) { p->log("cannot write %s: %s", u.c_str(), strerror(errno)); return false; }
+            p->log("File: %s installed (%llu bytes)", u8(f.target).c_str(), (unsigned long long)ao.written);
         }
-        bufs.erase(idx);
+        active.erase(it);
         return true;
     }, want);
     if (!ok) return fail(p, u"Extracting files from cabinet " + job.cabinet + u" failed: " + u16(cab.error.c_str()));

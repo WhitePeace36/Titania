@@ -35,11 +35,13 @@ BOOL update_pieces(void *h, DWORD count, const BYTE **items, const DWORD *sizes)
 }
 }
 
-struct VERIFY_MESSAGE_PARA_ { DWORD cbSize, dwMsgAndCertEncodingType; ULONG_PTR hCryptProv; get_signer_t pfnGetSignerCertificate; void *pvGetArg; };
+struct VERIFY_MESSAGE_PARA_ { DWORD cbSize, dwMsgAndCertEncodingType; ULONG_PTR hCryptProv; get_signer_t pfnGetSignerCertificate; void *pvGetArg; const void *pStrongSignPara; };
 namespace {
 bool verify_para_ok(const VERIFY_MESSAGE_PARA_ *p)
 {
-    return p && p->cbSize == sizeof *p && (p->dwMsgAndCertEncodingType & 0xFFFF0000) == 0x10000;
+    /* Windows accepts V1 (up to pvGetArg) and V2 (Win8+ CRYPT_VERIFY_MESSAGE_PARA_HAS_EXTRA_FIELDS with pStrongSignPara) */
+    return p && (p->cbSize == offsetof(VERIFY_MESSAGE_PARA_, pStrongSignPara) || p->cbSize == sizeof *p) &&
+           (p->dwMsgAndCertEncodingType & 0xFFFF0000) == 0x10000;
 }
 /* the signer at index of a decoded message: its certificate (pfnGetSignerCertificate, or from the
  * message's certificates) and the signature */
