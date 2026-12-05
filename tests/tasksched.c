@@ -1524,6 +1524,105 @@ static int windows_threads(void)
     return n;
 }
 
+/* audit H6: SDDL newline injection rejected, Run("$(Arg0)") / "$(Arg0)$(Arg0)" single-pass,
+ * and long task path (> NAME_MAX encoded) state persistence */
+static void test_audit_fixes(void)
+{
+    WCHAR m[MAX_PATH]; char got[512];
+    marker(L"audit_sub.txt", m);
+    DeleteFileW(m);
+    const WCHAR *xml = task_xml(L"", L"", m, 7, L"$(Arg0)");
+
+    /* 1. SDDL newline injection & invalid SDDL rejected in RegisterTask, CreateFolder, SetSecurityDescriptor */
+    {
+        static const WCHAR *const bad_sddls[] = {
+            L"D:\nelevated=1\nhashprev=0000000000000000-0",
+            L"D:(A;;FA;;;BA)\r\nelevated=1",
+            L"not-a-valid-sddl",
+            L"   ",
+        };
+        for (size_t i = 0; i < sizeof bad_sddls / sizeof bad_sddls[0]; i++) {
+            BSTR nm = B(L"\\Titania\\BadSd"), bx = B(xml);
+            VARIANT sd; sd.vt = VT_BSTR; sd.bstrVal = B(bad_sddls[i]);
+            IRegisteredTask *out = NULL;
+            HR(ITaskFolder_RegisterTask(root, nm, bx, TASK_CREATE, vnull, vnull, TASK_LOGON_INTERACTIVE_TOKEN, sd, &out), E_INVALIDARG);
+            CHECK(out == NULL && !task_exists(L"\\Titania\\BadSd"));
+            SysFreeString(sd.bstrVal); SysFreeString(nm); SysFreeString(bx);
+        }
+        BSTR fnm = B(L"\\Titania\\BadSdDir");
+        VARIANT sd; sd.vt = VT_BSTR; sd.bstrVal = B(L"D:\nelevated=1");
+        ITaskFolder *f = NULL;
+        HR(ITaskFolder_CreateFolder(root, fnm, sd, &f), E_INVALIDARG);
+        CHECK(f == NULL);
+        SysFreeString(sd.bstrVal); SysFreeString(fnm);
+
+        IRegisteredTask *t = reg(L"\\Titania\\SdCheck", xml, TASK_CREATE, S_OK);
+        if (t) {
+            BSTR bad = B(L"D:\nelevated=1"), good = B(L"D:(A;;FA;;;BA)"), cur = NULL;
+            HR(IRegisteredTask_SetSecurityDescriptor(t, bad, 0), E_INVALIDARG);
+            HR(IRegisteredTask_SetSecurityDescriptor(t, good, 0), S_OK);
+            HR(IRegisteredTask_GetSecurityDescriptor(t, 4, &cur), S_OK);
+            CHECK(bstr_eq(cur, L"D:(A;;FA;;;BA)"));
+            SysFreeString(bad); SysFreeString(good);
+            IRegisteredTask_Release(t);
+            del(L"\\Titania\\SdCheck");
+        }
+    }
+
+    /* 2. substitute() single-pass: Run("$(Arg0)") and Run("$(Arg0)$(Arg0)") must not hang or OOM */
+    {
+        IRegisteredTask *t = reg(L"\\Titania\\SubDos", xml, TASK_CREATE, S_OK);
+        if (t) {
+            static const WCHAR *const payloads[] = { L"$(Arg0)", L"$(Arg0)$(Arg0)" };
+            static const char *const wants[] = { "$(Arg0)", "$(Arg0)$(Arg0)" };
+            for (int i = 0; i < 2; i++) {
+                DeleteFileW(m);
+                VARIANT arg; arg.vt = VT_BSTR; arg.bstrVal = B(payloads[i]);
+                IRunningTask *rt = NULL;
+                HR(IRegisteredTask_Run(t, arg, &rt), S_OK);
+                SysFreeString(arg.bstrVal);
+                CHECK(wait_file(m, 10000, got, sizeof got) && strstr(got, wants[i]) != NULL);
+                CHECK(wait_result(t, SCHED_S_TASK_RUNNING, 10000) == 7);
+                if (rt) IRunningTask_Release(rt);
+            }
+            IRegisteredTask_Release(t);
+            del(L"\\Titania\\SubDos");
+        }
+        DeleteFileW(m);
+    }
+
+    /* 3. Long task path (> NAME_MAX when percent-encoded) persists task state and custom SDDL cleanly */
+    {
+        const WCHAR *f1 = L"\\Titania\\LongFolderA_0123456789012345678901234567890123456789";
+        const WCHAR *f2 = L"\\Titania\\LongFolderA_0123456789012345678901234567890123456789\\LongFolderB_0123456789012345678901234567890123456789";
+        const WCHAR *f3 = L"\\Titania\\LongFolderA_0123456789012345678901234567890123456789\\LongFolderB_0123456789012345678901234567890123456789\\LongFolderC_0123456789012345678901234567890123456789";
+        const WCHAR *tp = L"\\Titania\\LongFolderA_0123456789012345678901234567890123456789\\LongFolderB_0123456789012345678901234567890123456789\\LongFolderC_0123456789012345678901234567890123456789\\LongTask_0123456789012345678901234567890123456789";
+        BSTR nm = B(tp), bx = B(xml);
+        VARIANT sd; sd.vt = VT_BSTR; sd.bstrVal = B(L"D:(A;;FA;;;BA)(A;;FR;;;WD)");
+        IRegisteredTask *t = NULL;
+        HR(ITaskFolder_RegisterTask(root, nm, bx, TASK_CREATE_OR_UPDATE, vnull, vnull, TASK_LOGON_INTERACTIVE_TOKEN, sd, &t), S_OK);
+        SysFreeString(sd.bstrVal); SysFreeString(nm); SysFreeString(bx);
+        if (t) {
+            BSTR got_sd = NULL;
+            HR(IRegisteredTask_GetSecurityDescriptor(t, 4, &got_sd), S_OK);
+            CHECK(bstr_eq(got_sd, L"D:(A;;FA;;;BA)(A;;FR;;;WD)"));
+            IRegisteredTask_Release(t);
+            /* reload from disk via GetTask: hash verification must pass (state persisted) */
+            BSTR gp = B(tp);
+            IRegisteredTask *t2 = NULL;
+            HR(ITaskFolder_GetTask(root, gp, &t2), S_OK);
+            SysFreeString(gp);
+            if (t2) IRegisteredTask_Release(t2);
+            del(tp);
+        }
+        BSTR b3 = B(f3), b2 = B(f2), b1 = B(f1);
+        ITaskFolder_DeleteFolder(root, b3, 0);
+        ITaskFolder_DeleteFolder(root, b2, 0);
+        ITaskFolder_DeleteFolder(root, b1, 0);
+        SysFreeString(b3); SysFreeString(b2); SysFreeString(b1);
+    }
+}
+
 int main(void)
 {
     int argc;
@@ -1676,6 +1775,7 @@ int main(void)
     test_triggers();
     test_schtasks();
     test_schtasks2();
+    test_audit_fixes();
     test_delete();
     ITaskFolder_Release(root);
     ITaskService_Release(s);

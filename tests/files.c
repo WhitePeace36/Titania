@@ -1571,6 +1571,30 @@ static int share_child(int argc, char **argv)
         Sleep(60000);
         return 0;
     }
+    if (!strcmp(argv[1], "share-evict-cycle") && argc >= 4) {   /* open+close prefix_00..prefix_N-1 to evict 00's lock file */
+        int n = atoi(argv[3]);
+        char p[MAX_PATH];
+        for (int i = 0; i < n; i++) {
+            snprintf(p, sizeof p, "%s_%02d.bin", argv[2], i);
+            HANDLE h = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        }
+        return 0;
+    }
+    if (!strcmp(argv[1], "share-evict-churn") && argc >= 5) {   /* rapid open+close past IDLE_MAX in forward or reverse */
+        int n = atoi(argv[3]), rev = atoi(argv[4]);
+        char p[MAX_PATH];
+        for (int round = 0; round < 5; round++) {
+            for (int k = 0; k < n; k++) {
+                int i = rev ? (n - 1 - k) : k;
+                snprintf(p, sizeof p, "%s_%02d.bin", argv[2], i);
+                HANDLE h = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+                if (h == INVALID_HANDLE_VALUE) return 1;
+                CloseHandle(h);
+            }
+        }
+        return 0;
+    }
     return 99;
 }
 static DWORD run_child(const char *args)
@@ -1635,6 +1659,69 @@ static void test_share_cross_process(void)
     WaitForSingleObject(pi.hProcess, 20000);
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     SCHECK(DeleteFileA("xshare.bin"));
+}
+
+/* rapid eviction past IDLE_MAX (32) across processes: neither ABBA deadlock nor unlinking another
+ * process's newly created active lock file (audit H5) */
+static void test_share_eviction(void)
+{
+    const int N = 44;
+    char dir[MAX_PATH], base[MAX_PATH], p[MAX_PATH], p0[MAX_PATH], self[MAX_PATH], args[MAX_PATH + 64], cmd[2 * MAX_PATH + 64];
+    GetCurrentDirectoryA(MAX_PATH, dir);
+    snprintf(base, sizeof base, "%s\\evict", dir);
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    for (int i = 0; i < N; i++) { snprintf(p, sizeof p, "%s_%02d.bin", base, i); make_file(p); }
+    snprintf(p0, sizeof p0, "%s_00.bin", base);
+    /* 1. Active lock-file unlink race: parent caches evict_00 idle, child1 evicts & unlinks old lock file,
+     * child2 opens evict_00 exclusively (fresh lock inode), parent evicts stale idle entry -> must NOT unlink child2's lock */
+    HANDLE h = CreateFileA(p0, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    SCHECK(h != INVALID_HANDLE_VALUE);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    snprintf(args, sizeof args, "share-evict-cycle \"%s\" %d", base, N);
+    SCHECK(run_child(args) == 0);
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, "titania_evict_hold");
+    snprintf(cmd, sizeof cmd, "\"%s\" share-hold \"%s\" titania_evict_hold", self, p0);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+    SCHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    SCHECK(WaitForSingleObject(ev, 20000) == WAIT_OBJECT_0);
+    /* evict p0's stale idle entry from parent's idle list */
+    for (int i = 1; i < N; i++) {
+        snprintf(p, sizeof p, "%s_%02d.bin", base, i);
+        HANDLE hi = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+        SCHECK(hi != INVALID_HANDLE_VALUE);
+        if (hi != INVALID_HANDLE_VALUE) CloseHandle(hi);
+    }
+    /* child2's exclusive hold must still be enforced for both parent and a third process */
+    SetLastError(0);
+    SCHECK(CreateFileA(p0, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION);
+    snprintf(args, sizeof args, "share-open \"%s\" 0x%lx 1", p0, (unsigned long)GENERIC_READ);
+    SCHECK(run_child(args) == ERROR_SHARING_VIOLATION);
+    TerminateProcess(pi.hProcess, 1);
+    WaitForSingleObject(pi.hProcess, 20000);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(ev);
+    /* 2. Cross-process opposite-order eviction past IDLE_MAX: must finish quickly with no ABBA deadlock */
+    PROCESS_INFORMATION cp[2];
+    for (int c = 0; c < 2; c++) {
+        snprintf(cmd, sizeof cmd, "\"%s\" share-evict-churn \"%s\" %d %d", self, base, N, c);
+        SCHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &cp[c]));
+    }
+    for (int round = 0; round < 5; round++) {
+        for (int i = 0; i < N; i++) {
+            snprintf(p, sizeof p, "%s_%02d.bin", base, i);
+            HANDLE hi = CreateFileA(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+            SCHECK(hi != INVALID_HANDLE_VALUE);
+            if (hi != INVALID_HANDLE_VALUE) CloseHandle(hi);
+        }
+    }
+    for (int c = 0; c < 2; c++) {
+        DWORD w = WaitForSingleObject(cp[c].hProcess, 20000);
+        DWORD ec = 99;
+        if (w == WAIT_OBJECT_0) GetExitCodeProcess(cp[c].hProcess, &ec);
+        else TerminateProcess(cp[c].hProcess, 1);
+        SCHECK(w == WAIT_OBJECT_0 && ec == 0);
+        CloseHandle(cp[c].hThread); CloseHandle(cp[c].hProcess);
+    }
+    for (int i = 0; i < N; i++) { snprintf(p, sizeof p, "%s_%02d.bin", base, i); DeleteFileA(p); }
 }
 
 /* DeleteFile/RemoveDirectory: an open without FILE_SHARE_DELETE blocks them; with it the name goes at
@@ -2965,6 +3052,7 @@ int main(int argc, char **argv) {
     rf |= test_set_file_pointer_errors();
     test_share_matrix();
     test_share_cross_process();
+    test_share_eviction();
     test_delete_open_file();
     test_delete_on_close();
     test_disposition();

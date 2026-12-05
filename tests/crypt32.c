@@ -4186,6 +4186,64 @@ static void test_oid_functions(void)
     CHECKERR(CryptGetOIDFunctionAddress(NULL, X509_ASN_ENCODING, "1.2", 0, &fn, &hf), E_INVALIDARG);
 }
 
+struct resync_ctx { HCERTSTORE st; volatile LONG stop; };
+static DWORD WINAPI resync_worker(void *arg)
+{
+    struct resync_ctx *ctx = (struct resync_ctx *)arg;
+    while (!InterlockedCompareExchange(&ctx->stop, 0, 0)) {
+        CertControlStore(ctx->st, 0, CERT_STORE_CTRL_RESYNC, NULL);
+    }
+    return 0;
+}
+/* audit M18: concurrent CertControlStore(RESYNC) must not race unlocked s->loading against readonly/add,
+ * and file store commit saves cleanly through atomic unique temp file */
+static void test_resync_and_file_save(void)
+{
+    HKEY rk = NULL;
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaCertResync");
+    CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaCertResync", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &rk, NULL) == 0);
+    if (rk) {
+        HCERTSTORE ro = CertOpenStore(CERT_STORE_PROV_REG, 0, 0, CERT_STORE_READONLY_FLAG, rk);
+        CHECK(ro != NULL);
+        if (ro) {
+            struct resync_ctx ctx = { ro, 0 };
+            HANDLE th = CreateThread(NULL, 0, resync_worker, &ctx, 0, NULL);
+            int bad = 0;
+            for (int i = 0; i < 60; i++) {
+                /* a read-only registry store must NEVER accept an add even while RESYNC runs concurrently */
+                if (CertAddEncodedCertificateToStore(ro, X509_ASN_ENCODING, fx_root_der, sizeof fx_root_der, CERT_STORE_ADD_ALWAYS, NULL)) bad++;
+            }
+            InterlockedExchange(&ctx.stop, 1);
+            if (th) { WaitForSingleObject(th, 10000); CloseHandle(th); }
+            CHECK(bad == 0);
+            CertCloseStore(ro, 0);
+        }
+        RegCloseKey(rk);
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaCertResync");
+    }
+    /* atomic file store commit roundtrip */
+    WCHAR fp[MAX_PATH];
+    GetTempPathW(MAX_PATH, fp);
+    wcscat(fp, L"titania_atomic_store.sst");
+    DeleteFileW(fp);
+    HCERTSTORE fs = CertOpenStore(CERT_STORE_PROV_FILENAME_W, 0, 0, CERT_FILE_STORE_COMMIT_ENABLE_FLAG, fp);
+    CHECK(fs != NULL);
+    if (fs) {
+        CHECK(CertAddEncodedCertificateToStore(fs, X509_ASN_ENCODING, fx_root_der, sizeof fx_root_der, CERT_STORE_ADD_ALWAYS, NULL));
+        CHECK(CertControlStore(fs, CERT_STORE_CTRL_COMMIT_FORCE_FLAG, CERT_STORE_CTRL_COMMIT, NULL));
+        CertCloseStore(fs, 0);
+        HCERTSTORE fs2 = CertOpenStore(CERT_STORE_PROV_FILENAME_W, 0, 0, CERT_STORE_OPEN_EXISTING_FLAG | CERT_STORE_READONLY_FLAG, fp);
+        CHECK(fs2 != NULL);
+        if (fs2) {
+            PCCERT_CONTEXT c = CertEnumCertificatesInStore(fs2, NULL);
+            CHECK(c != NULL && c->cbCertEncoded == sizeof fx_root_der && !memcmp(c->pbCertEncoded, fx_root_der, sizeof fx_root_der));
+            if (c) CertFreeCertificateContext(c);
+            CertCloseStore(fs2, 0);
+        }
+    }
+    DeleteFileW(fp);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "policy_debug")) {
@@ -4222,6 +4280,7 @@ int main(int argc, char **argv)
     test_protect_memory();
     test_messages();
     test_oid_functions();
+    test_resync_and_file_save();
     printf("%d checks, %d failures\n", checks, fails);
     if (!fails) printf("CRYPT32 OK\n");
     return fails != 0;

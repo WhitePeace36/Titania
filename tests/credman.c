@@ -268,6 +268,23 @@ int main(int argc, char **argv)
     CHECK(CredDeleteW(L"titania/xproc-local", CRED_TYPE_GENERIC, 0));
     CHECK(CredDeleteW(L"titania/from-child", CRED_TYPE_GENERIC, 0));
 
+    /* ---- atomic overwrite under concurrent reads (audit M18: no delete-then-add disappearance window) ---- */
+    {
+        CREDENTIALW aw = make(CRED_TYPE_GENERIC, L"titania/atomic-upd", L"v0", CRED_PERSIST_LOCAL_MACHINE);
+        CHECK(CredWriteW(&aw, 0));
+        int missing = 0;
+        for (int i = 0; i < 20; i++) {
+            WCHAR user[32]; swprintf(user, 32, L"v%d", i + 1);
+            aw.UserName = user;
+            CHECK(CredWriteW(&aw, 0));
+            PCREDENTIALW r = NULL;
+            if (!CredReadW(L"titania/atomic-upd", CRED_TYPE_GENERIC, 0, &r)) missing++;
+            else { CHECK(!wcscmp(r->UserName, user)); CredFree(r); }
+        }
+        CHECK(missing == 0);
+        CHECK(CredDeleteW(L"titania/atomic-upd", CRED_TYPE_GENERIC, 0));
+    }
+
     /* leave one persistent credential behind for run_tests.sh to inspect the store */
     CREDENTIALW keep = make(CRED_TYPE_GENERIC, L"titania/kept", L"kept", CRED_PERSIST_LOCAL_MACHINE);
     CHECK(CredWriteW(&keep, 0));

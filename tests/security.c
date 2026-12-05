@@ -2570,6 +2570,105 @@ static void test_sandbox_tokens(void)
     }
     CloseHandle(nt); CloseHandle(imp); CloseHandle(rt); CloseHandle(dup); CloseHandle(proc);
 }
+/* audit M17: AceSize==0 / OOB DACL rejected by IsValidAcl & AccessCheck, conditional DENY ACEs (0xA/0xC)
+ * fail closed, and InitializeAcl > 0xFFFF rejected */
+static void test_audit_acl_fixes(void)
+{
+    HANDLE tok = NULL, imp = NULL;
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &tok));
+    CHECK(DuplicateToken(tok, SecurityImpersonation, &imp));
+    CloseHandle(tok);
+
+    BYTE wd[SECURITY_MAX_SID_SIZE]; DWORD sl = sizeof wd;
+    CHECK(CreateWellKnownSid(WinWorldSid, NULL, wd, &sl));
+    DWORD wlen = GetLengthSid(wd);
+    GENERIC_MAPPING map = { FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS };
+    PRIVILEGE_SET ps = { 0 }; DWORD pslen = sizeof ps, granted = 0; BOOL status = FALSE;
+
+    /* 1. InitializeAcl > 0xFFFF must be rejected (no WORD truncation) */
+    {
+        BYTE *big = (BYTE *)malloc(0x10010);
+        CHECK(big != NULL);
+        if (big) {
+            SetLastError(0xdeadbeef);
+            CHECK(!InitializeAcl((PACL)big, 0x10000, ACL_REVISION) && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0xdeadbeef);
+            CHECK(!InitializeAcl((PACL)big, 0x10004, ACL_REVISION) && GetLastError() == ERROR_INVALID_PARAMETER);
+            CHECK(InitializeAcl((PACL)big, 0xFFFF, ACL_REVISION) && ((PACL)big)->AclSize == 0xFFFC);
+            free(big);
+        }
+    }
+
+    /* 2. Malformed DACL (AceSize == 0 and AceSize past AclSize) rejected by IsValidAcl & AccessCheck */
+    {
+        BYTE bad[64] = { 0 };
+        PACL a = (PACL)bad;
+        a->AclRevision = ACL_REVISION; a->AclSize = sizeof bad; a->AceCount = 1;
+        /* ACE header at bad+8 has AceSize == 0 -> would infinite loop without acl_ok() */
+        CHECK(!IsValidAcl(a));
+        SECURITY_DESCRIPTOR sd;
+        CHECK(InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION));
+        CHECK(SetSecurityDescriptorOwner(&sd, wd, FALSE) && SetSecurityDescriptorGroup(&sd, wd, FALSE));
+        CHECK(SetSecurityDescriptorDacl(&sd, TRUE, a, FALSE));
+        pslen = sizeof ps; granted = 0xdead; status = TRUE;
+        SetLastError(0xdeadbeef);
+        CHECK(!AccessCheck(&sd, imp, FILE_READ_DATA, &map, &ps, &pslen, &granted, &status) &&
+              GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+        /* OOB AceSize */
+        *(WORD *)(bad + 8 + 2) = 128;
+        CHECK(!IsValidAcl(a));
+        pslen = sizeof ps;
+        SetLastError(0xdeadbeef);
+        CHECK(!AccessCheck(&sd, imp, FILE_READ_DATA, &map, &ps, &pslen, &granted, &status) &&
+              GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+    }
+
+    /* 3. Conditional DENY ACE (0xA ACCESS_DENIED_CALLBACK_ACE) and object form (0xC) fail closed */
+    {
+        BYTE ab[256] = { 0 };
+        PACL a = (PACL)ab;
+        CHECK(InitializeAcl(a, sizeof ab, ACL_REVISION_DS));
+        BYTE *p = ab + sizeof(ACL);
+        /* ACE 0: type 0xA (ACCESS_DENIED_CALLBACK_ACE) denying FILE_WRITE_DATA to Everyone, with 4-byte dummy condition */
+        WORD sz0 = (WORD)(8 + wlen + 4);
+        p[0] = 0xA; p[1] = 0; memcpy(p + 2, &sz0, 2);
+        DWORD m0 = FILE_WRITE_DATA; memcpy(p + 4, &m0, 4);
+        memcpy(p + 8, wd, wlen);
+        p += sz0;
+        /* ACE 1: type 0xC (ACCESS_DENIED_CALLBACK_OBJECT_ACE, Flags=0) denying FILE_APPEND_DATA to Everyone */
+        WORD sz1 = (WORD)(12 + wlen + 4);
+        p[0] = 0xC; p[1] = 0; memcpy(p + 2, &sz1, 2);
+        DWORD m1 = FILE_APPEND_DATA, f1 = 0; memcpy(p + 4, &m1, 4); memcpy(p + 8, &f1, 4);
+        memcpy(p + 12, wd, wlen);
+        p += sz1;
+        a->AceCount = 2;
+        /* ACE 2: ACCESS_ALLOWED_ACE granting FILE_ALL_ACCESS to Everyone */
+        CHECK(AddAccessAllowedAce(a, ACL_REVISION_DS, FILE_ALL_ACCESS, wd));
+        CHECK(IsValidAcl(a));
+
+        SECURITY_DESCRIPTOR sd;
+        CHECK(InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION));
+        CHECK(SetSecurityDescriptorOwner(&sd, wd, FALSE) && SetSecurityDescriptorGroup(&sd, wd, FALSE));
+        CHECK(SetSecurityDescriptorDacl(&sd, TRUE, a, FALSE));
+
+        pslen = sizeof ps; granted = 0; status = TRUE;
+        SetLastError(0);
+        CHECK(AccessCheck(&sd, imp, FILE_WRITE_DATA, &map, &ps, &pslen, &granted, &status) &&
+              !status && GetLastError() == ERROR_ACCESS_DENIED);
+        pslen = sizeof ps; granted = 0; status = TRUE;
+        SetLastError(0);
+        CHECK(AccessCheck(&sd, imp, FILE_APPEND_DATA, &map, &ps, &pslen, &granted, &status) &&
+              !status && GetLastError() == ERROR_ACCESS_DENIED);
+        pslen = sizeof ps; granted = 0; status = FALSE;
+        CHECK(AccessCheck(&sd, imp, FILE_READ_DATA, &map, &ps, &pslen, &granted, &status) &&
+              status && granted == FILE_READ_DATA);
+        pslen = sizeof ps; granted = 0; status = FALSE;
+        CHECK(AccessCheck(&sd, imp, MAXIMUM_ALLOWED, &map, &ps, &pslen, &granted, &status) &&
+              status && (granted & FILE_READ_DATA) && !(granted & (FILE_WRITE_DATA | FILE_APPEND_DATA)));
+    }
+    CloseHandle(imp);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--sandboxchild")) return sandbox_child();
@@ -3031,6 +3130,7 @@ int main(int argc, char **argv)
     test_explicit_entries();
     test_sandbox_tokens();
     test_token_elevation_spawn();
+    test_audit_acl_fixes();
     if (!fails) printf("SECURITY OK\n");
     return fails;
 }

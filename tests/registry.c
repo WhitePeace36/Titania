@@ -1664,6 +1664,201 @@ static int uac_tests(void)
     printf("%s\n", ok ? "REGISTRY UAC OK" : "REGISTRY UAC FAIL");
     return !ok;
 }
+struct restore_race_ctx {
+    WCHAR file[MAX_PATH];
+    volatile LONG stop;
+};
+static DWORD WINAPI restore_race_worker(void *arg)
+{
+    struct restore_race_ctx *ctx = (struct restore_race_ctx *)arg;
+    HKEY dst = NULL;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaRestoreDst", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &dst, NULL)) return 1;
+    while (!InterlockedCompareExchange(&ctx->stop, 0, 0)) {
+        RegRestoreKeyW(dst, ctx->file, 0);
+    }
+    RegCloseKey(dst);
+    return 0;
+}
+struct qmv_race_ctx {
+    HKEY key;
+    volatile LONG stop;
+};
+static DWORD WINAPI qmv_writer(void *arg)
+{
+    struct qmv_race_ctx *ctx = (struct qmv_race_ctx *)arg;
+    const WCHAR *a1 = L"short", *a2 = L"much_longer_value_0123456789";
+    int flip = 0;
+    while (!InterlockedCompareExchange(&ctx->stop, 0, 0)) {
+        const WCHAR *s = (flip++ & 1) ? a1 : a2;
+        DWORD nb = (DWORD)((wcslen(s) + 1) * sizeof(WCHAR));
+        RegSetValueExW(ctx->key, L"V1", 0, REG_SZ, (const BYTE *)s, nb);
+        RegSetValueExW(ctx->key, L"V2", 0, REG_SZ, (const BYTE *)s, nb);
+    }
+    return 0;
+}
+static void test_audit_fixes(void)
+{
+    /* 1. Control-char key reload roundtrip (load_text unescape of [...]) */
+    {
+        HKEY src = NULL, sub = NULL, dst = NULL;
+        WCHAR hive[MAX_PATH];
+        GetTempPathW(MAX_PATH, hive);
+        wcscat(hive, L"titania_ctrl_key.hiv");
+        DeleteFileW(hive);
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaCtrlSrc");
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaCtrlDst");
+        const WCHAR *ctrl_name = L"Ctrl\x01\r\n\t\"Key";
+        CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaCtrlSrc", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &src, NULL) == 0, "ctrl src");
+        CHECK(RegCreateKeyExW(src, ctrl_name, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &sub, NULL) == 0, "ctrl sub");
+        DWORD val = 0xCAFEBABE, got = 0, len = sizeof got, type = 0;
+        CHECK(RegSetValueExW(sub, L"Tag", 0, REG_DWORD, (const BYTE *)&val, sizeof val) == 0, "ctrl set");
+        RegCloseKey(sub);
+        CHECK(RegSaveKeyW(src, hive, NULL) == 0, "ctrl save");
+        CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaCtrlDst", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &dst, NULL) == 0, "ctrl dst");
+        CHECK(RegRestoreKeyW(dst, hive, 0) == 0, "ctrl restore");
+        WCHAR ename[64]; DWORD enl = 64;
+        CHECK(RegEnumKeyExW(dst, 0, ename, &enl, NULL, NULL, NULL, NULL) == 0 && !wcscmp(ename, ctrl_name), "ctrl enum mismatch");
+        sub = NULL;
+        CHECK(RegOpenKeyExW(dst, ctrl_name, 0, KEY_READ, &sub) == 0, "ctrl reopen");
+        CHECK(sub && RegQueryValueExW(sub, L"Tag", NULL, &type, (BYTE *)&got, &len) == 0 && type == REG_DWORD && got == 0xCAFEBABE, "ctrl value");
+        if (sub) RegCloseKey(sub);
+        RegCloseKey(dst); RegCloseKey(src);
+        DeleteFileW(hive);
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaCtrlSrc");
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaCtrlDst");
+    }
+    /* 2. Concurrent RegRestoreKey + writes + RegNotifyChangeKeyValue (no WAL loss from reg.loading race) */
+    {
+        HKEY src = NULL, wk = NULL;
+        WCHAR hive[MAX_PATH];
+        GetTempPathW(MAX_PATH, hive);
+        wcscat(hive, L"titania_race_restore.hiv");
+        DeleteFileW(hive);
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, SHARED); RegDeleteKeyW(HKEY_LOCAL_MACHINE, SHARED);
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaRestoreSrc");
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaRestoreDst");
+        CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaRestoreSrc", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &src, NULL) == 0, "rr src");
+        for (int i = 0; i < 16; i++) {
+            WCHAR sn[32]; swprintf(sn, 32, L"Sub%d", i);
+            HKEY sk = NULL;
+            if (RegCreateKeyExW(src, sn, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &sk, NULL) == 0) {
+                DWORD v = (DWORD)i; RegSetValueExW(sk, L"V", 0, REG_DWORD, (const BYTE *)&v, sizeof v);
+                RegCloseKey(sk);
+            }
+        }
+        CHECK(RegSaveKeyW(src, hive, NULL) == 0, "rr save");
+        RegCloseKey(src);
+        CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaRestoreWatch", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &wk, NULL) == 0, "rr watch key");
+        HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        CHECK(RegNotifyChangeKeyValue(wk, TRUE, REG_NOTIFY_CHANGE_NAME, ev, TRUE) == 0, "rr notify");
+        struct restore_race_ctx rctx;
+        wcscpy(rctx.file, hive);
+        rctx.stop = 0;
+        HANDLE th = CreateThread(NULL, 0, restore_race_worker, &rctx, 0, NULL);
+        CHECK(th != NULL, "rr thread");
+        char check[2048] = "child-check";
+        for (int i = 0; i < 40; i++) {
+            WCHAR wn[32]; swprintf(wn, 32, L"rr_%d", i);
+            set_shared(wn, (DWORD)i);
+            size_t n = strlen(check);
+            snprintf(check + n, sizeof check - n, " rr_%d", i);
+        }
+        InterlockedExchange(&rctx.stop, 1);
+        if (th) { WaitForSingleObject(th, 10000); CloseHandle(th); }
+        CloseHandle(ev);
+        RegCloseKey(wk);
+        CHECK(run_self(check) == 0, "concurrent RegRestoreKey lost WAL writes");
+        DeleteFileW(hive);
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, SHARED); RegDeleteKeyW(HKEY_LOCAL_MACHINE, SHARED);
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaRestoreSrc");
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaRestoreDst");
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaRestoreWatch");
+    }
+    /* 3. RegQueryMultipleValues consistency under concurrent writes */
+    {
+        HKEY qk = NULL;
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaQmvRace");
+        CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaQmvRace", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &qk, NULL) == 0, "qmv key");
+        const WCHAR *init = L"short";
+        DWORD ib = (DWORD)((wcslen(init) + 1) * sizeof(WCHAR));
+        CHECK(RegSetValueExW(qk, L"V1", 0, REG_SZ, (const BYTE *)init, ib) == 0, "qmv v1");
+        CHECK(RegSetValueExW(qk, L"V2", 0, REG_SZ, (const BYTE *)init, ib) == 0, "qmv v2");
+        struct qmv_race_ctx qctx = { qk, 0 };
+        HANDLE th = CreateThread(NULL, 0, qmv_writer, &qctx, 0, NULL);
+        CHECK(th != NULL, "qmv writer thread");
+        int bad = 0;
+        for (int i = 0; i < 200; i++) {
+            VALENTW v[2] = { { L"V1", 0, 0, 0 }, { L"V2", 0, 0, 0 } };
+            BYTE buf[256];
+            DWORD total = sizeof buf;
+            LONG r = RegQueryMultipleValuesW(qk, v, 2, (LPWSTR)buf, &total);
+            if (r != ERROR_SUCCESS || total != v[0].ve_valuelen + v[1].ve_valuelen ||
+                v[0].ve_valueptr != (DWORD_PTR)buf || v[1].ve_valueptr != (DWORD_PTR)(buf + v[0].ve_valuelen) ||
+                total > sizeof buf) { bad++; break; }
+            const WCHAR *s0 = (const WCHAR *)v[0].ve_valueptr, *s1 = (const WCHAR *)v[1].ve_valueptr;
+            if ((wcscmp(s0, L"short") && wcscmp(s0, L"much_longer_value_0123456789")) ||
+                (wcscmp(s1, L"short") && wcscmp(s1, L"much_longer_value_0123456789"))) { bad++; break; }
+        }
+        InterlockedExchange(&qctx.stop, 1);
+        if (th) { WaitForSingleObject(th, 10000); CloseHandle(th); }
+        CHECK(bad == 0, "RegQueryMultipleValues concurrent consistency bad=%d", bad);
+        /* NULL buf sizing + n==0 */
+        VALENTW v[2] = { { L"V1", 0, 0, 0 }, { L"V2", 0, 0, 0 } };
+        DWORD total = 0;
+        CHECK(RegQueryMultipleValuesW(qk, v, 2, NULL, &total) == ERROR_MORE_DATA && total == v[0].ve_valuelen + v[1].ve_valuelen, "qmv null buf");
+        total = 0;
+        CHECK(RegQueryMultipleValuesW(qk, NULL, 0, NULL, &total) == ERROR_SUCCESS && total == 0, "qmv n=0");
+        RegCloseKey(qk);
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaQmvRace");
+    }
+    /* 4. Fast large-key RegEnumKeyExW / RegEnumValueW + cache invalidation on mutation */
+    {
+        HKEY big = NULL;
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaBigEnum");
+        CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaBigEnum", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &big, NULL) == 0, "big enum key");
+        const DWORD N = 1200;
+        for (DWORD i = 0; i < N; i++) {
+            WCHAR kn[32]; swprintf(kn, 32, L"K%04lu", (unsigned long)i);
+            HKEY sub = NULL;
+            RegCreateKeyExW(big, kn, 0, NULL, 0, KEY_WRITE, NULL, &sub, NULL);
+            if (sub) RegCloseKey(sub);
+            WCHAR vn[32]; swprintf(vn, 32, L"V%04lu", (unsigned long)i);
+            RegSetValueExW(big, vn, 0, REG_DWORD, (const BYTE *)&i, sizeof i);
+        }
+        DWORD t0 = GetTickCount();
+        DWORD seen_k = 0, seen_v = 0, order_bad = 0;
+        for (DWORD i = 0; ; i++) {
+            WCHAR n[32], exp[32]; DWORD nl = 32;
+            LONG r = RegEnumKeyExW(big, i, n, &nl, NULL, NULL, NULL, NULL);
+            if (r == ERROR_NO_MORE_ITEMS) break;
+            if (r != 0) { order_bad++; break; }
+            swprintf(exp, 32, L"K%04lu", (unsigned long)i);
+            if (wcscmp(n, exp)) order_bad++;
+            seen_k++;
+        }
+        for (DWORD i = 0; ; i++) {
+            WCHAR n[32], exp[32]; DWORD nl = 32, d = 0, dl = sizeof d, ty = 0;
+            LONG r = RegEnumValueW(big, i, n, &nl, NULL, &ty, (BYTE *)&d, &dl);
+            if (r == ERROR_NO_MORE_ITEMS) break;
+            if (r != 0 || ty != REG_DWORD || d != i) { order_bad++; break; }
+            swprintf(exp, 32, L"V%04lu", (unsigned long)i);
+            if (wcscmp(n, exp)) order_bad++;
+            seen_v++;
+        }
+        DWORD elapsed = GetTickCount() - t0;
+        CHECK(seen_k == N && seen_v == N && order_bad == 0, "big enum k=%lu v=%lu bad=%lu", seen_k, seen_v, order_bad);
+        CHECK(elapsed < 5000, "big enum too slow: %lu ms", elapsed);
+        /* mutate after caching: enum must reflect deletion immediately */
+        CHECK(RegDeleteKeyW(big, L"K0000") == 0 && RegDeleteValueW(big, L"V0000") == 0, "big enum delete");
+        WCHAR n[32]; DWORD nl = 32;
+        CHECK(RegEnumKeyExW(big, 0, n, &nl, NULL, NULL, NULL, NULL) == 0 && !wcscmp(n, L"K0001"), "big enum cache invalidated key");
+        nl = 32;
+        CHECK(RegEnumValueW(big, 0, n, &nl, NULL, NULL, NULL, NULL) == 0 && !wcscmp(n, L"V0001"), "big enum cache invalidated val");
+        RegCloseKey(big);
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaBigEnum");
+    }
+}
+
 int main(int argc, char **argv) {
     HKEY k; DWORD disp, type, len; LONG r;
     if (argc > 1 && !strncmp(argv[1], "share", 5)) return share_tests(argc, argv);
@@ -1794,6 +1989,7 @@ int main(int argc, char **argv) {
     test_hkcr();
     test_hkcr_halves();
     test_lookup_race();
+    test_audit_fixes();
     test_access();
     printf("%s\n", ok ? "REGISTRY OK" : "REGISTRY FAIL");
     return !ok;
