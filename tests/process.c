@@ -209,13 +209,19 @@ static DWORD WINAPI ct_late_exit(void *p) { (void)p; Sleep(400); ExitProcess(21)
 static int WINAPI ct_alt_entry(void *peb) { (void)peb; ExitProcess(61); }
 static void ct_alt_rip(void) { ExitProcess(62); }
 #define VM_CHILD_ADDR 0x5a000000
+static void *parse_vm_addr(int argc, wchar_t **argv, int idx, ULONG_PTR fallback)
+{
+    if (argc > idx && argv[idx] && argv[idx][0] == L'0' && (argv[idx][1] == L'x' || argv[idx][1] == L'X'))
+        return (void *)(ULONG_PTR)wcstoul(argv[idx], NULL, 16);
+    return (void *)fallback;
+}
 static int child(int argc, wchar_t **argv)
 {
     const wchar_t *mode = argv[2];
     if (!wcscmp(mode, L"vmparent") && argc > 3) {   /* test_remote_vm: a process that did not create the target (our parent) */
         DWORD ppid = (DWORD)_wtoi(argv[3]);
         BOOL low = argc > 4 && !wcscmp(argv[4], L"low");
-        void *want = (void *)0x5c000000;
+        void *want = parse_vm_addr(argc, argv, 4, 0x5c000000);
         SetLastError(0xdead);
         HANDLE h = OpenProcess(PROCESS_VM_OPERATION | PROCESS_QUERY_INFORMATION, FALSE, ppid);
         /* a lower integrity level than the target's: mandatory integrity refuses the handle already (Windows); the
@@ -248,13 +254,13 @@ static int child(int argc, wchar_t **argv)
         return 78;
     }
     if (!wcscmp(mode, L"vmcross")) {   /* test_remote_vm_cross: a process of the other architecture wrote here */
-        volatile DWORD *a = (volatile DWORD *)VM_CHILD_ADDR;
+        volatile DWORD *a = (volatile DWORD *)parse_vm_addr(argc, argv, 3, VM_CHILD_ADDR);
         MEMORY_BASIC_INFORMATION m;
         if (VirtualQuery((void *)a, &m, sizeof m) != sizeof m || m.State != MEM_COMMIT || m.Protect != PAGE_READONLY) return 1;
         return a[0] == 0x5a5a4321 ? 80 : 2;
     }
     if (!wcscmp(mode, L"vmread")) {   /* test_remote_vm: what the parent wrote into our memory before we ran */
-        volatile DWORD *a = (volatile DWORD *)VM_CHILD_ADDR;
+        volatile DWORD *a = (volatile DWORD *)parse_vm_addr(argc, argv, 3, VM_CHILD_ADDR);
         MEMORY_BASIC_INFORMATION m;
         if (VirtualQuery((void *)a, &m, sizeof m) != sizeof m || m.State != MEM_COMMIT || m.Protect != PAGE_READONLY) return 1;
         BYTE *nc = (BYTE *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtClose");
@@ -2536,6 +2542,45 @@ static int proclist_entry(DWORD pid, WCHAR *out)
 /* the Nt memory calls on another process (review 145 F4: NtFree/Protect/QueryVirtualMemory acted on the caller,
  * NtAllocateVirtualMemory was STATUS_NOT_SUPPORTED); WriteProcessMemory and the PAGE_NOACCESS pages of a child; the
  * handle count of a child */
+/* Pick a 64 KiB-aligned address < 2 GiB that is MEM_FREE in this process (and in child_proc, if non-NULL) so
+ * i386 ASLR mappings never collide with hardcoded addresses. */
+static void *pick_free_vm_addr(HANDLE child_proc, ULONG_PTR start, SIZE_T span)
+{
+    MEMORY_BASIC_INFORMATION m;
+    for (ULONG_PTR a = start; a < 0x70000000u; a += 0x00100000u) {
+        if (VirtualQuery((void *)a, &m, sizeof m) != sizeof m || m.State != MEM_FREE || m.RegionSize < span) continue;
+        if (child_proc && (VirtualQueryEx(child_proc, (void *)a, &m, sizeof m) != sizeof m || m.State != MEM_FREE || m.RegionSize < span)) continue;
+        return (void *)a;
+    }
+    return NULL;
+}
+static BOOL spawn_with_free_addr(const WCHAR *exe, const WCHAR *mode, PROCESS_INFORMATION *pi, void **out_addr)
+{
+    MEMORY_BASIC_INFORMATION m;
+    ULONG_PTR start = 0x30000000u;
+    for (int tries = 0; tries < 16; tries++) {
+        void *want = pick_free_vm_addr(NULL, start, 0x10000);
+        if (!want) return FALSE;
+        WCHAR cmd[MAX_PATH + 64];
+        if (exe) {
+            swprintf(cmd, MAX_PATH + 64, L"\"%ls\" child %ls 0x%lx", exe, mode, (unsigned long)(ULONG_PTR)want);
+            STARTUPINFOW si = { sizeof si };
+            if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, pi)) return FALSE;
+        } else {
+            swprintf(cmd, MAX_PATH + 64, L"%ls 0x%lx", mode, (unsigned long)(ULONG_PTR)want);
+            if (!spawn(cmd, CREATE_SUSPENDED, NULL, NULL, NULL, pi)) return FALSE;
+        }
+        if (VirtualQueryEx(pi->hProcess, want, &m, sizeof m) == sizeof m && m.State == MEM_FREE && m.RegionSize >= 0x10000) {
+            *out_addr = want;
+            return TRUE;
+        }
+        TerminateProcess(pi->hProcess, 0);
+        WaitForSingleObject(pi->hProcess, 5000);
+        CloseHandle(pi->hThread); CloseHandle(pi->hProcess);
+        start = (ULONG_PTR)want + 0x01000000u;
+    }
+    return FALSE;
+}
 static void test_remote_nt(void)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -2545,9 +2590,11 @@ static void test_remote_nt(void)
     LONG (WINAPI *nquery)(HANDLE, const void *, int, void *, SIZE_T, SIZE_T *) = (void *)GetProcAddress(nt, "NtQueryVirtualMemory");
     PROCESS_INFORMATION pi; MEMORY_BASIC_INFORMATION m; SIZE_T rl = 0, n;
     CHECK(spawn(L"vmread", CREATE_SUSPENDED, NULL, NULL, NULL, &pi));
-    void *base = (void *)0x5d000100; SIZE_T size = 0x1800;   /* rounded: 0x5d000000, 0x2000 */
+    void *want = pick_free_vm_addr(pi.hProcess, 0x30000000u, 0x10000);
+    CHECK(want != NULL);
+    void *base = (BYTE *)want + 0x100; SIZE_T size = 0x1800;   /* rounded: want, 0x2000 */
     CHECK(nalloc(pi.hProcess, &base, 0, &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == 0);
-    CHECK(base == (void *)0x5d000000 && size == 0x2000);
+    CHECK(base == want && size == 0x2000);
     CHECK(VirtualQuery(base, &m, sizeof m) == sizeof m && m.State == MEM_FREE);   /* not ours */
     CHECK(nquery(pi.hProcess, base, 0, &m, sizeof m, &rl) == 0 && rl == sizeof m && m.BaseAddress == base && m.RegionSize == 0x2000 &&
           m.State == MEM_COMMIT && m.Protect == PAGE_READWRITE);
@@ -2623,10 +2670,9 @@ static void test_remote_nt(void)
  * the other architecture */
 static void test_remote_vm_cross(const WCHAR *other)
 {
-    WCHAR cmd[MAX_PATH + 32]; swprintf(cmd, MAX_PATH + 32, L"\"%ls\" child vmcross", other);
-    STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi; MEMORY_BASIC_INFORMATION m; SIZE_T n; DWORD old = 0, code = 0;
-    CHECK(CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi));
-    void *want = (void *)VM_CHILD_ADDR;
+    PROCESS_INFORMATION pi; MEMORY_BASIC_INFORMATION m; SIZE_T n; DWORD old = 0, code = 0;
+    void *want = NULL;
+    CHECK(spawn_with_free_addr(other, L"vmcross", &pi, &want));
     CHECK(VirtualAllocEx(pi.hProcess, want, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == want);
     CHECK(VirtualQueryEx(pi.hProcess, want, &m, sizeof m) == sizeof m && m.BaseAddress == want && m.RegionSize == 0x1000 &&
           m.State == MEM_COMMIT && m.Protect == PAGE_READWRITE && m.Type == MEM_PRIVATE);
@@ -2647,8 +2693,8 @@ static void test_remote_vm(void)
 {
     PROCESS_INFORMATION pi; SIZE_T n = 0; DWORD old = 0;
     MEMORY_BASIC_INFORMATION m;
-    CHECK(spawn(L"vmread", CREATE_SUSPENDED, NULL, NULL, NULL, &pi));
-    void *want = (void *)VM_CHILD_ADDR;
+    void *want = NULL;
+    CHECK(spawn_with_free_addr(NULL, L"vmread", &pi, &want));
     /* bug: VirtualAllocEx/ProtectEx/QueryEx/FreeEx ignored the process handle and acted on the caller */
     void *a = VirtualAllocEx(pi.hProcess, want, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     CHECK(a == want);
@@ -2738,8 +2784,10 @@ static void test_remote_vm(void)
     CHECK(VirtualQueryEx(q, want, &m, sizeof m) == 0 && GetLastError() == ERROR_ACCESS_DENIED);
     CloseHandle(q);
     /* an address the child does not have: free fails as on Windows */
+    void *unalloc = pick_free_vm_addr(pi.hProcess, (ULONG_PTR)want + 0x00100000u, 0x10000);
+    CHECK(unalloc != NULL);
     SetLastError(0xdead);
-    CHECK(!VirtualFreeEx(pi.hProcess, (void *)0x5b000000, 0, MEM_RELEASE) && GetLastError() == ERROR_INVALID_ADDRESS);
+    CHECK(!VirtualFreeEx(pi.hProcess, unalloc, 0, MEM_RELEASE) && GetLastError() == ERROR_INVALID_ADDRESS);
     /* the child sees the read-only page with our value and the patched stub */
     CHECK(ResumeThread(pi.hThread) == 1);
     DWORD code = 0;
@@ -2748,13 +2796,15 @@ static void test_remote_vm(void)
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     /* a process that did not create us, with PROCESS_VM_OPERATION (overlays and injectors open processes they did not
      * start; review 145 F3: only the creator was served); without the right, or at a lower integrity level: denied */
-    WCHAR args[64]; swprintf(args, 64, L"vmparent %lu", GetCurrentProcessId());
+    void *pwant = pick_free_vm_addr(NULL, 0x30000000u, 0x10000);
+    CHECK(pwant != NULL);
+    WCHAR args[64]; swprintf(args, 64, L"vmparent %lu 0x%lx", GetCurrentProcessId(), (unsigned long)(ULONG_PTR)pwant);
     CHECK(spawn(args, 0, NULL, NULL, NULL, &pi));
     CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 78);
     if (code != 78) printf("  vmparent: %lu\n", code);
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
-    CHECK(VirtualQuery((void *)0x5c000000, &m, sizeof m) == sizeof m && m.State == MEM_COMMIT && m.Protect == PAGE_READWRITE);
-    CHECK(VirtualFree((void *)0x5c000000, 0, MEM_RELEASE));
+    CHECK(VirtualQuery(pwant, &m, sizeof m) == sizeof m && m.State == MEM_COMMIT && m.Protect == PAGE_READWRITE);
+    CHECK(VirtualFree(pwant, 0, MEM_RELEASE));
     {
         HANDLE pt, rt, lt; TOKEN_MANDATORY_LABEL l = { { NULL, SE_GROUP_INTEGRITY } };
         BYTE low[SECURITY_MAX_SID_SIZE]; DWORD ll = sizeof low;
@@ -2768,7 +2818,7 @@ static void test_remote_vm(void)
         STARTUPINFOW si = { sizeof si };
         CHECK(CreateProcessAsUserW(lt, NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
         CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 79);
-        CHECK(VirtualQuery((void *)0x5c000000, &m, sizeof m) == sizeof m && m.State == MEM_FREE);
+        CHECK(VirtualQuery(pwant, &m, sizeof m) == sizeof m && m.State == MEM_FREE);
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(lt); CloseHandle(rt); CloseHandle(pt);
     }
     test_remote_nt();
