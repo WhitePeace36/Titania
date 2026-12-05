@@ -255,6 +255,7 @@ HRESULT File::open(Backing *b, bool wr)
     fat_dirty.assign(fat_secs.size(), false);
     minifat_dirty.assign(minifat_secs.size(), false);
     dir_dirty.assign(dir_secs.size(), false);
+    tree_dirty.clear();
     hdr_dirty = modified = shadow = false;
     disk_used.clear();
     free_hint = mini_free_hint = 0;
@@ -367,6 +368,7 @@ HRESULT File::create(Backing *b, int version)
     egen.assign(dir.size(), 0);
     for (auto &g : egen) g = gen_next++;
     fat_dirty = { true }; minifat_dirty.clear(); dir_dirty = { true };
+    tree_dirty.clear();
     hdr_dirty = true;
     chains.clear();
     return flush();
@@ -596,12 +598,26 @@ HRESULT File::alloc_entry(uint32_t *out)
     return S_OK;
 }
 
-/* the children of a storage as a red-black tree again: balanced, the incomplete last level red */
-void File::rebuild(uint32_t st)
+/* collect children of storage n (unsorted) via left/right links */
+void File::collect_kids(uint32_t n, std::vector<uint32_t> &out)
 {
-    std::vector<uint32_t> k;
-    kids(st, k);
-    struct B { File *f; std::vector<uint32_t> &k; int full;
+    out.clear();
+    if (n >= dir.size() || (dir[n].type != T_STORAGE && dir[n].type != T_ROOT)) return;
+    std::vector<uint32_t> stack;
+    if (dir[n].child != NOSTREAM) stack.push_back(dir[n].child);
+    while (!stack.empty() && out.size() < dir.size()) {   /* open() made it a tree; the bound is for safety */
+        uint32_t i = stack.back(); stack.pop_back();
+        if (i >= dir.size() || dir[i].type == T_EMPTY) continue;
+        out.push_back(i);
+        if (dir[i].left != NOSTREAM) stack.push_back(dir[i].left);
+        if (dir[i].right != NOSTREAM) stack.push_back(dir[i].right);
+    }
+}
+
+/* build a balanced red-black tree from already-sorted children `k` of storage `st` */
+void File::rebuild_from(uint32_t st, const std::vector<uint32_t> &k)
+{
+    struct B { File *f; const std::vector<uint32_t> &k; int full;
         uint32_t go(int lo, int hi, int depth) {
             if (lo > hi) return NOSTREAM;
             int mid = lo + (hi - lo + 1) / 2;
@@ -617,6 +633,26 @@ void File::rebuild(uint32_t st)
     B b = { this, k, full };
     dir[st].child = b.go(0, n - 1, 0);
     mark_dir(st);
+    tree_dirty.erase(st);
+}
+
+/* the children of a storage as a red-black tree again: balanced, the incomplete last level red */
+void File::rebuild(uint32_t st)
+{
+    std::vector<uint32_t> k;
+    collect_kids(st, k);
+    std::sort(k.begin(), k.end(), [&](uint32_t a, uint32_t b) { return name_cmp(dir[a].name, dir[b].name) < 0; });
+    rebuild_from(st, k);
+}
+
+void File::flush_trees()
+{
+    if (tree_dirty.empty()) return;
+    std::vector<uint32_t> dirty(tree_dirty.begin(), tree_dirty.end());
+    tree_dirty.clear();
+    for (uint32_t st : dirty)
+        if (st < dir.size() && (dir[st].type == T_STORAGE || dir[st].type == T_ROOT))
+            rebuild(st);
 }
 
 HRESULT File::info(uint32_t n, Info &out)
@@ -632,16 +668,9 @@ HRESULT File::kids(uint32_t n, std::vector<uint32_t> &out)
 {
     out.clear();
     if (n >= dir.size() || (dir[n].type != T_STORAGE && dir[n].type != T_ROOT)) return STG_E_FILENOTFOUND;
-    std::vector<uint32_t> stack;
-    if (dir[n].child != NOSTREAM) stack.push_back(dir[n].child);
-    while (!stack.empty() && out.size() < dir.size()) {   /* open() made it a tree; the bound is for safety */
-        uint32_t i = stack.back(); stack.pop_back();
-        if (i >= dir.size() || dir[i].type == T_EMPTY) continue;
-        out.push_back(i);
-        if (dir[i].left != NOSTREAM) stack.push_back(dir[i].left);
-        if (dir[i].right != NOSTREAM) stack.push_back(dir[i].right);
-    }
+    collect_kids(n, out);
     std::sort(out.begin(), out.end(), [&](uint32_t a, uint32_t b) { return name_cmp(dir[a].name, dir[b].name) < 0; });
+    if (tree_dirty.count(n)) rebuild_from(n, out);
     return S_OK;
 }
 
@@ -677,11 +706,13 @@ HRESULT File::create(uint32_t p, const ustr &name, uint8_t type, uint32_t *out)
     if (type == T_STORAGE) e.ctime = e.mtime = filetime_now();
     parent[i] = p;
     chains.erase(i);
-    /* hang it in, then balance */
-    e.left = e.right = NOSTREAM;
-    e.right = dir[p].child;   /* any shape: rebuild() collects through left/right */
+    /* hang onto p's child chain; rebuild the red-black tree lazily on flush() or kids() */
+    e.left = NOSTREAM;
+    e.right = dir[p].child;
     dir[p].child = i;
-    rebuild(p);
+    mark_dir(i);
+    mark_dir(p);
+    tree_dirty.insert(p);
     *out = i;
     return S_OK;
 }
@@ -690,6 +721,7 @@ void File::free_entry(uint32_t i)
 {
     if (dir[i].type == T_STREAM && dir[i].size) resize(i, 0, 0, 0);
     chains.erase(i);
+    tree_dirty.erase(i);
     dir[i] = Entry();
     parent[i] = NOSTREAM;
     egen[i] = gen_next++;
@@ -706,19 +738,20 @@ HRESULT File::destroy(uint32_t n)
     while (!todo.empty()) {
         uint32_t i = todo.back(); todo.pop_back();
         all.push_back(i);
-        if (dir[i].type == T_STORAGE) { std::vector<uint32_t> k; kids(i, k); todo.insert(todo.end(), k.begin(), k.end()); }
+        if (dir[i].type == T_STORAGE) { std::vector<uint32_t> k; collect_kids(i, k); todo.insert(todo.end(), k.begin(), k.end()); }
     }
-    /* unlink from the parent's tree first: rebuild() collects the remaining siblings */
+    /* unlink from the parent's tree; rebuild lazily on flush() or kids() */
     std::vector<uint32_t> sib;
-    kids(p, sib);
+    collect_kids(p, sib);
     for (uint32_t i : all) free_entry(i);
     sib.erase(std::remove(sib.begin(), sib.end(), n), sib.end());
     for (uint32_t i : sib) { dir[i].left = dir[i].right = NOSTREAM; }
-    /* chain the survivors to let rebuild() find them */
     dir[p].child = NOSTREAM;
     for (uint32_t i : sib) { dir[i].right = dir[p].child; dir[p].child = i; }
-    rebuild(p);
-    if (dir[p].type == T_STORAGE) { dir[p].mtime = filetime_now(); mark_dir(p); }
+    if (dir[p].type == T_STORAGE) dir[p].mtime = filetime_now();
+    mark_dir(p);
+    if (sib.empty()) tree_dirty.erase(p);
+    else tree_dirty.insert(p);
     return S_OK;
 }
 
@@ -731,7 +764,7 @@ HRESULT File::rename(uint32_t n, const ustr &name)
     if (find(parent[n], name, &x) >= 0 && x != n) return STG_E_FILEALREADYEXISTS;
     dir[n].name = name;
     mark_dir(n);
-    rebuild(parent[n]);
+    tree_dirty.insert(parent[n]);
     return S_OK;
 }
 
@@ -783,6 +816,7 @@ HRESULT File::set_size(uint32_t n, uint64_t size)
 HRESULT File::flush()
 {
     if (!writable) return S_OK;
+    flush_trees();
     if (!modified && !hdr_dirty) { shadow = false; disk_used.clear(); return S_OK; }   /* nothing changed: the file stays as it is */
     HRESULT hr;
     if (shadow) {

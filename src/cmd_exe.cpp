@@ -1862,10 +1862,14 @@ int exec(Node *n, const ws &src, IO io)
     case Node::OR: { int rc = exec(n->l.get(), src, io); if (!rc || ctrl != NONE) return rc; return exec(n->r.get(), src, io); }
     case Node::PIPE: {
         HANDLE rd, wr;
-        SecAttr sa = { sizeof sa, nullptr, TRUE };
+        SecAttr sa = { sizeof sa, nullptr, FALSE };
         if (!CreatePipe_()(&rd, &wr, &sa, 0)) return 1;
         IO lio = { io.in, wr, io.err }, rio = { rd, io.out, io.err };
+        /* Keep rd non-inheritable while spawning the left child and wr non-inheritable/closed
+         * before spawning the right child so early right-side exit delivers ERROR_BROKEN_PIPE. */
+        SetHandleInformation_()(rd, 1, 0);
         HANDLE a = spawn_cmd(src_of(n->l.get(), src), lio);
+        SetHandleInformation_()(wr, 1, 0);
         CloseHandle_()(wr);
         HANDLE b = spawn_cmd(src_of(n->r.get(), src), rio);
         CloseHandle_()(rd);

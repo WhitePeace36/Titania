@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <memory>
 
 typedef LONG HRESULT;
@@ -152,7 +153,7 @@ public:
     /* a new, empty compound file of version 3 or 4 (the backing is truncated) */
     HRESULT create(Backing *b, int version);
     HRESULT flush();                     /* the metadata to the backing (nothing when nothing changed) */
-    bool dirty() const { return modified || hdr_dirty; }
+    bool dirty() const { return modified || hdr_dirty || !tree_dirty.empty(); }
     /* shadow mode for an atomic commit: begin, change, flush() (ends it); on any error reload() */
     void begin_shadow();
     /* drop everything in memory and read the file again; entries keep generations `gens` (by index) */
@@ -194,6 +195,7 @@ private:
     std::vector<uint8_t> disk_used;       /* shadow mode: the sectors the file on disk uses */
     uint32_t free_hint = 0, mini_free_hint = 0, gen_next = 1;
     std::unordered_map<uint32_t, std::vector<uint32_t>> chains;   /* entry -> its sectors (cache) */
+    std::unordered_set<uint32_t> tree_dirty;                       /* storages needing lazy RB-tree rebuild */
     uint8_t hdr_clsid[16] = {};
     uint32_t txsig = 0;
 
@@ -208,7 +210,10 @@ private:
     HRESULT resize(uint32_t idx, uint64_t n, uint64_t zero_from, uint64_t zero_to);
     HRESULT io(uint32_t idx, uint64_t off, void *buf, size_t len, bool wr);
     HRESULT alloc_entry(uint32_t *out);
+    void collect_kids(uint32_t storage, std::vector<uint32_t> &out);
+    void rebuild_from(uint32_t storage, const std::vector<uint32_t> &sorted_kids);
     void rebuild(uint32_t storage);
+    void flush_trees();
     void free_entry(uint32_t idx);
     void mark_dir(uint32_t idx) { if (idx / (ss / 128) < dir_dirty.size()) dir_dirty[idx / (ss / 128)] = true; modified = true; }
     HRESULT write_sector_data(uint32_t s, const void *p, size_t n);

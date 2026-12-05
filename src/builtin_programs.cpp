@@ -361,8 +361,9 @@ bool write_image(const char *path, const std::vector<uint8_t> &want)
         size_t n = std::min<size_t>(0x1000, want.size() - at);
         if (memcmp(want.data() + at, zero, n)) ok = pwrite(fd, want.data() + at, n, (off_t)at) == (ssize_t)n;
     }
-    ok = ok && !fsync(fd);
-    close(fd);
+    /* Avoid sequential per-file fsync() across ~125 generated prefix stubs: atomic temp+rename
+     * keeps readers consistent, and any power-loss empty/partial file is regenerated above. */
+    if (close(fd)) ok = false;
     if (!ok) { unlink(tmp); return false; }
     if (!ours) return place_new(tmp, path);
     if (rename(tmp, path)) { unlink(tmp); return false; }
