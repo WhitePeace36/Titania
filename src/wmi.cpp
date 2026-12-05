@@ -13,9 +13,10 @@
  * root\SecurityCenter2, which are empty here) give WBEM_E_INVALID_NAMESPACE.
  * Value types follow WMI: strings and uint64 as VT_BSTR, (u)int16/32 as VT_I4, booleans VT_BOOL.
  */
-#include "com.h"
+#include "wmi_internal.h"
 #include "user.h"
 #include "fingerprint.h"
+#include <pthread.h>
 #include <unistd.h>
 #include <algorithm>
 #include <cpuid.h>
@@ -28,66 +29,87 @@
 #include <string>
 #include <vector>
 
-typedef WCHAR *BSTR_;
-struct VARIANT_ { USHORT vt, r1, r2, r3; union { LONG lVal; SHORT boolVal; BSTR_ bstrVal; LONGLONG llVal; void *byref; struct { void *rv, *ri; } brecord; }; };
-static_assert(sizeof(VARIANT_) == (TT_64 ? 24 : 16));
-
-#define WBEM_S_FALSE 1
-#define WBEM_E_FAILED ((HRESULT)0x80041001)
-#define WBEM_E_NOT_FOUND ((HRESULT)0x80041002)
-#define WBEM_E_INVALID_PARAMETER ((HRESULT)0x80041008)
-#define WBEM_E_INVALID_NAMESPACE ((HRESULT)0x8004100E)
-#define WBEM_E_INVALID_CLASS ((HRESULT)0x80041010)
-#define WBEM_E_INVALID_QUERY ((HRESULT)0x80041017)
-#define WBEM_E_INVALID_QUERY_TYPE ((HRESULT)0x80041018)
-#define CIM_SINT32 3
-#define CIM_STRING 8
-#define CIM_BOOLEAN 11
-#define CIM_UINT16 18
-#define CIM_UINT32 19
-#define CIM_UINT64 21
-
-TT_GUID(CLSID_WbemLocator_, 0x4590f811, 0x1d3a, 0x11d0, 0x89, 0x1f, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24);
-TT_GUID(CLSID_WbemAdministrativeLocator_, 0xcb8555cc, 0x9128, 0x11d1, 0xad, 0x9b, 0x00, 0xc0, 0x4f, 0xd8, 0xfd, 0xff);
-TT_GUID(IID_IWbemLocator_, 0xdc12a687, 0x737f, 0x11cf, 0x88, 0x4d, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24);
-TT_GUID(IID_IWbemServices_, 0x9556dc99, 0x828c, 0x11cf, 0xa3, 0x7e, 0x00, 0xaa, 0x00, 0x32, 0x40, 0xc7);
-TT_GUID(IID_IEnumWbemClassObject_, 0x027947e1, 0xd731, 0x11ce, 0xa3, 0x57, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01);
-TT_GUID(IID_IWbemClassObject_, 0xdc12a681, 0x737f, 0x11cf, 0x88, 0x4d, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24);
-TT_GUID(IID_IClientSecurity_, 0x0000013d, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
-
-/* ------------------------------------------------------------------ oleaut32 helpers */
-
-template <class F> static F oa(const char *n) { return (F)tt_builtin_lookup("oleaut32", n); }
-static BSTR_ bstr(const std::u16string &s)
-{
-    typedef BSTR_ (WINAPI *alloc_t)(const WCHAR *, UINT);
-    static alloc_t f; if (!f) f = oa<alloc_t>("SysAllocStringLen");
-    return f((const WCHAR *)s.data(), (UINT)s.size());
-}
-static std::u16string u16(const std::string &s) { tt::U16 w(s.c_str()); return std::u16string((const char16_t *)w.c_str()); }
-static std::string u8(const WCHAR *s) { if (!s) return ""; tt::U8 u(s); return std::string(u.c_str()); }
-static bool ieq(const std::string &a, const std::string &b)
-{
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); i++) if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return false;
-    return true;
-}
+using namespace ttwmi;
 
 /* ------------------------------------------------------------------ data model */
 
 namespace {
-struct prop { std::string name; int cim; std::string s; long long n = 0; bool null = false; };
-struct object { std::string cls; std::vector<prop> props; };
+struct qual_item {
+    std::string name;
+    VARIANT val;
+    LONG flavor = WBEM_FLAVOR_ORIGIN_PROPAGATED;
+    qual_item() { tt_VariantInit(&val); }
+    qual_item(std::string n, const VARIANT &v, LONG fl) : name(std::move(n)), flavor(fl) { tt_VariantInit(&val); tt_VariantCopy(&val, &v); }
+    qual_item(const qual_item &o) : name(o.name), flavor(o.flavor) { tt_VariantInit(&val); tt_VariantCopy(&val, &o.val); }
+    qual_item &operator=(const qual_item &o) { if (this != &o) { name = o.name; flavor = o.flavor; tt_VariantCopy(&val, &o.val); } return *this; }
+    qual_item(qual_item &&o) noexcept : name(std::move(o.name)), val(o.val), flavor(o.flavor) { tt_VariantInit(&o.val); }
+    qual_item &operator=(qual_item &&o) noexcept { if (this != &o) { tt_VariantClear(&val); name = std::move(o.name); val = o.val; flavor = o.flavor; tt_VariantInit(&o.val); } return *this; }
+    ~qual_item() { tt_VariantClear(&val); }
+};
+struct prop {
+    std::string name;
+    int cim;
+    std::string s;
+    long long n = 0;
+    bool null = false;
+    double d = 0.0;
+    std::vector<qual_item> quals;
+};
+struct object {
+    std::string cls;
+    std::string superclass;
+    std::string ns = "ROOT\\CIMV2";
+    LONG genus = WBEM_GENUS_INSTANCE;
+    std::vector<prop> props;
+    std::vector<qual_item> quals;
+};
 }
 struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
-namespace {
-}
-static void add_s(object &o, const char *n, const std::string &v) { o.props.push_back({ n, CIM_STRING, v, 0, false }); }
-static void add_u64(object &o, const char *n, unsigned long long v) { o.props.push_back({ n, CIM_UINT64, std::to_string(v), 0, false }); }
-static void add_i(object &o, const char *n, long long v, int cim = CIM_UINT32) { o.props.push_back({ n, cim, "", v, false }); }
-static void add_b(object &o, const char *n, bool v) { o.props.push_back({ n, CIM_BOOLEAN, "", v ? 1 : 0, false }); }
-static void add_null(object &o, const char *n, int cim = CIM_STRING) { o.props.push_back({ n, cim, "", 0, true }); }
+static void add_s(object &o, const char *n, const std::string &v) { o.props.push_back({ n, CIM_STRING, v, 0, false, 0.0, {} }); }
+static void add_u64(object &o, const char *n, unsigned long long v) { o.props.push_back({ n, CIM_UINT64, std::to_string(v), (long long)v, false, 0.0, {} }); }
+static void add_i(object &o, const char *n, long long v, int cim = CIM_UINT32) { o.props.push_back({ n, cim, "", v, false, 0.0, {} }); }
+static void add_b(object &o, const char *n, bool v) { o.props.push_back({ n, CIM_BOOLEAN, "", v ? 1 : 0, false, 0.0, {} }); }
+static void add_null(object &o, const char *n, int cim = CIM_STRING) { o.props.push_back({ n, cim, "", 0, true, 0.0, {} }); }
 static const prop *find_prop(const object &o, const std::string &n) { for (auto &p : o.props) if (ieq(p.name, n)) return &p; return nullptr; }
+static prop *find_prop_mut(object &o, const std::string &n) { for (auto &p : o.props) if (ieq(p.name, n)) return &p; return nullptr; }
+
+static bool is_key_prop(const std::string &cls, const std::string &name)
+{
+    if (ieq(cls, "Win32_Processor") || ieq(cls, "Win32_DiskDrive") || ieq(cls, "Win32_LogicalDisk") ||
+        ieq(cls, "Win32_NetworkAdapter") || ieq(cls, "Win32_VideoController") || ieq(cls, "Win32_SoundDevice"))
+        return ieq(name, "DeviceID");
+    if (ieq(cls, "Win32_BaseBoard") || ieq(cls, "Win32_PhysicalMedia")) return ieq(name, "Tag");
+    if (ieq(cls, "Win32_PhysicalMemory")) return ieq(name, "Tag") || ieq(name, "DeviceLocator");
+    if (ieq(cls, "Win32_BIOS") || ieq(cls, "Win32_ComputerSystem") || ieq(cls, "Win32_OperatingSystem"))
+        return ieq(name, "Name");
+    if (ieq(cls, "Win32_ComputerSystemProduct"))
+        return ieq(name, "IdentifyingNumber") || ieq(name, "Name") || ieq(name, "Version");
+    if (ieq(cls, "Win32_NetworkAdapterConfiguration")) return ieq(name, "Index");
+    if (ieq(cls, "Win32_Process")) return ieq(name, "Handle");
+    return false;
+}
+static std::string escape_wmi_str(const std::string &s)
+{
+    std::string out; out.reserve(s.size() + 4);
+    for (char c : s) { if (c == '\\' || c == '"') out += '\\'; out += c; }
+    return out;
+}
+static std::string make_relpath(const object &o)
+{
+    if (o.cls.empty()) return "";
+    if (o.genus == WBEM_GENUS_CLASS) return o.cls;
+    std::string keys;
+    for (const prop &p : o.props) {
+        if (!is_key_prop(o.cls, p.name) || p.null) continue;
+        if (!keys.empty()) keys += ",";
+        keys += p.name + "=";
+        if (p.cim == CIM_STRING || p.cim == CIM_DATETIME || p.cim == CIM_REFERENCE)
+            keys += "\"" + escape_wmi_str(p.s) + "\"";
+        else if (p.cim == CIM_UINT64) keys += p.s;
+        else keys += std::to_string(p.n);
+    }
+    return keys.empty() ? o.cls + "=@" : o.cls + "." + keys;
+}
 
 static std::string read_line(const char *path)
 {
@@ -502,7 +524,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
                ieq(cls, "AntiVirusProduct") || ieq(cls, "FirewallProduct") || ieq(cls, "AntiSpywareProduct") || ieq(cls, "Win32_QuickFixEngineering") ||
                ieq(cls, "Win32_Battery") || ieq(cls, "MSAcpi_ThermalZoneTemperature") || ieq(cls, "Win32_PnPSignedDriver")) {
         /* known classes without instances here */
-    } else out.push_back({ "", {} });   /* marker: unknown class */
+    } else { object unk; out.push_back(std::move(unk)); }   /* marker: unknown class */
 }
 
 /* ------------------------------------------------------------------ WQL */
@@ -581,171 +603,940 @@ static bool matches(const object &o, const std::vector<cond> &where)
 /* ------------------------------------------------------------------ COM objects */
 
 namespace {
-struct IWbemClassObject_ : tt::IUnknown {
-    virtual HRESULT WINAPI GetQualifierSet(void **q) = 0;
-    virtual HRESULT WINAPI Get(LPCWSTR name, LONG flags, VARIANT_ *val, LONG *type, LONG *flavor) = 0;
-    virtual HRESULT WINAPI Put(LPCWSTR name, LONG flags, VARIANT_ *val, LONG type) = 0;
-    virtual HRESULT WINAPI Delete(LPCWSTR name) = 0;
-    virtual HRESULT WINAPI GetNames(LPCWSTR qual, LONG flags, VARIANT_ *qv, void **names) = 0;
-    virtual HRESULT WINAPI BeginEnumeration(LONG flags) = 0;
-    virtual HRESULT WINAPI Next(LONG flags, BSTR_ *name, VARIANT_ *val, LONG *type, LONG *flavor) = 0;
-    virtual HRESULT WINAPI EndEnumeration() = 0;
-    virtual HRESULT WINAPI GetPropertyQualifierSet(LPCWSTR p, void **q) = 0;
-    virtual HRESULT WINAPI Clone(IWbemClassObject_ **copy) = 0;
-    virtual HRESULT WINAPI GetObjectText(LONG flags, BSTR_ *text) = 0;
-    virtual HRESULT WINAPI SpawnDerivedClass(LONG flags, IWbemClassObject_ **o) = 0;
-    virtual HRESULT WINAPI SpawnInstance(LONG flags, IWbemClassObject_ **o) = 0;
-    virtual HRESULT WINAPI CompareTo(LONG flags, IWbemClassObject_ *o) = 0;
-    virtual HRESULT WINAPI GetPropertyOrigin(LPCWSTR name, BSTR_ *cls) = 0;
-    virtual HRESULT WINAPI InheritsFrom(LPCWSTR ancestor) = 0;
-    virtual HRESULT WINAPI GetMethod(LPCWSTR n, LONG f, IWbemClassObject_ **in, IWbemClassObject_ **out) = 0;
-    virtual HRESULT WINAPI PutMethod(LPCWSTR n, LONG f, IWbemClassObject_ *in, IWbemClassObject_ *out) = 0;
-    virtual HRESULT WINAPI DeleteMethod(LPCWSTR n) = 0;
-    virtual HRESULT WINAPI BeginMethodEnumeration(LONG f) = 0;
-    virtual HRESULT WINAPI NextMethod(LONG f, BSTR_ *n, IWbemClassObject_ **in, IWbemClassObject_ **out) = 0;
-    virtual HRESULT WINAPI EndMethodEnumeration() = 0;
-    virtual HRESULT WINAPI GetMethodQualifierSet(LPCWSTR m, void **q) = 0;
-    virtual HRESULT WINAPI GetMethodOrigin(LPCWSTR m, BSTR_ *cls) = 0;
-};
-struct IEnumWbemClassObject_ : tt::IUnknown {
-    virtual HRESULT WINAPI Reset() = 0;
-    virtual HRESULT WINAPI Next(LONG timeout, ULONG count, IWbemClassObject_ **objs, ULONG *returned) = 0;
-    virtual HRESULT WINAPI NextAsync(ULONG count, void *sink) = 0;
-    virtual HRESULT WINAPI Clone(IEnumWbemClassObject_ **e) = 0;
-    virtual HRESULT WINAPI Skip(LONG timeout, ULONG count) = 0;
-};
-struct IWbemServices_ : tt::IUnknown {
-    virtual HRESULT WINAPI OpenNamespace(BSTR_ ns, LONG f, void *ctx, IWbemServices_ **out, void **res) = 0;
-    virtual HRESULT WINAPI CancelAsyncCall(void *sink) = 0;
-    virtual HRESULT WINAPI QueryObjectSink(LONG f, void **sink) = 0;
-    virtual HRESULT WINAPI GetObject(BSTR_ path, LONG f, void *ctx, IWbemClassObject_ **obj, void **res) = 0;
-    virtual HRESULT WINAPI GetObjectAsync(BSTR_ path, LONG f, void *ctx, void *sink) = 0;
-    virtual HRESULT WINAPI PutClass(IWbemClassObject_ *o, LONG f, void *ctx, void **res) = 0;
-    virtual HRESULT WINAPI PutClassAsync(IWbemClassObject_ *o, LONG f, void *ctx, void *sink) = 0;
-    virtual HRESULT WINAPI DeleteClass(BSTR_ c, LONG f, void *ctx, void **res) = 0;
-    virtual HRESULT WINAPI DeleteClassAsync(BSTR_ c, LONG f, void *ctx, void *sink) = 0;
-    virtual HRESULT WINAPI CreateClassEnum(BSTR_ s, LONG f, void *ctx, IEnumWbemClassObject_ **e) = 0;
-    virtual HRESULT WINAPI CreateClassEnumAsync(BSTR_ s, LONG f, void *ctx, void *sink) = 0;
-    virtual HRESULT WINAPI PutInstance(IWbemClassObject_ *o, LONG f, void *ctx, void **res) = 0;
-    virtual HRESULT WINAPI PutInstanceAsync(IWbemClassObject_ *o, LONG f, void *ctx, void *sink) = 0;
-    virtual HRESULT WINAPI DeleteInstance(BSTR_ p, LONG f, void *ctx, void **res) = 0;
-    virtual HRESULT WINAPI DeleteInstanceAsync(BSTR_ p, LONG f, void *ctx, void *sink) = 0;
-    virtual HRESULT WINAPI CreateInstanceEnum(BSTR_ c, LONG f, void *ctx, IEnumWbemClassObject_ **e) = 0;
-    virtual HRESULT WINAPI CreateInstanceEnumAsync(BSTR_ c, LONG f, void *ctx, void *sink) = 0;
-    virtual HRESULT WINAPI ExecQuery(BSTR_ lang, BSTR_ q, LONG f, void *ctx, IEnumWbemClassObject_ **e) = 0;
-    virtual HRESULT WINAPI ExecQueryAsync(BSTR_ lang, BSTR_ q, LONG f, void *ctx, void *sink) = 0;
-    virtual HRESULT WINAPI ExecNotificationQuery(BSTR_ lang, BSTR_ q, LONG f, void *ctx, IEnumWbemClassObject_ **e) = 0;
-    virtual HRESULT WINAPI ExecNotificationQueryAsync(BSTR_ lang, BSTR_ q, LONG f, void *ctx, void *sink) = 0;
-    virtual HRESULT WINAPI ExecMethod(BSTR_ p, BSTR_ m, LONG f, void *ctx, IWbemClassObject_ *in, IWbemClassObject_ **out, void **res) = 0;
-    virtual HRESULT WINAPI ExecMethodAsync(BSTR_ p, BSTR_ m, LONG f, void *ctx, IWbemClassObject_ *in, void *sink) = 0;
-};
-struct IWbemLocator_ : tt::IUnknown {
-    virtual HRESULT WINAPI ConnectServer(BSTR_ res, BSTR_ user, BSTR_ pw, BSTR_ locale, LONG flags, BSTR_ auth, void *ctx, IWbemServices_ **out) = 0;
-};
 
-static void fill_variant(const prop &p, VARIANT_ *v)
+static void fill_variant(const prop &p, VARIANT *v)
 {
-    memset(v, 0, sizeof *v);
+    tt_VariantInit(v);
     if (p.null) { v->vt = VT_NULL; return; }
     switch (p.cim) {
-    case CIM_STRING: case CIM_UINT64: v->vt = VT_BSTR; v->bstrVal = bstr(u16(p.s)); break;
-    case CIM_BOOLEAN: v->vt = VT_BOOL; v->boolVal = p.n ? -1 : 0; break;
-    default: v->vt = VT_I4; v->lVal = (LONG)p.n; break;
+    case CIM_STRING: case CIM_DATETIME: case CIM_REFERENCE: case CIM_UINT64: case CIM_SINT64:
+        v->vt = VT_BSTR; v->bstrVal = bstr_u8(p.s); break;
+    case CIM_BOOLEAN:
+        v->vt = VT_BOOL; v->boolVal = p.n ? VARIANT_TRUE : VARIANT_FALSE; break;
+    case CIM_REAL32:
+        v->vt = VT_R4; v->fltVal = (float)p.d; break;
+    case CIM_REAL64:
+        v->vt = VT_R8; v->dblVal = p.d; break;
+    case CIM_UINT8:
+        v->vt = VT_UI1; v->bVal = (BYTE)p.n; break;
+    default:
+        v->vt = VT_I4; v->lVal = (LONG)p.n; break;
     }
 }
 
-class ClassObject final : public tt::Com<ClassObject, IWbemClassObject_> {
+static bool prop_from_variant(prop &p, const VARIANT *v, LONG requested_cim)
+{
+    if (!v || v->vt == VT_NULL || v->vt == VT_EMPTY) {
+        p.null = true;
+        p.s.clear(); p.n = 0; p.d = 0.0;
+        if (requested_cim) p.cim = (int)requested_cim;
+        return true;
+    }
+    p.null = false;
+    switch (v->vt) {
+    case VT_BSTR:
+        p.cim = requested_cim ? (int)requested_cim : CIM_STRING;
+        p.s = u8(v->bstrVal);
+        if (p.cim == CIM_UINT64) p.n = (long long)strtoull(p.s.c_str(), nullptr, 10);
+        else if (p.cim == CIM_SINT64) p.n = strtoll(p.s.c_str(), nullptr, 10);
+        return true;
+    case VT_BOOL:
+        p.cim = requested_cim ? (int)requested_cim : CIM_BOOLEAN;
+        p.n = v->boolVal ? 1 : 0;
+        return true;
+    case VT_I1: case VT_UI1:
+        p.cim = requested_cim ? (int)requested_cim : (v->vt == VT_I1 ? CIM_SINT8 : CIM_UINT8);
+        p.n = (v->vt == VT_I1) ? (long long)(signed char)v->cVal : (long long)v->bVal;
+        return true;
+    case VT_I2: case VT_UI2:
+        p.cim = requested_cim ? (int)requested_cim : (v->vt == VT_I2 ? CIM_SINT16 : CIM_UINT16);
+        p.n = (v->vt == VT_I2) ? (long long)v->iVal : (long long)v->uiVal;
+        return true;
+    case VT_I4: case VT_UI4: case VT_INT: case VT_UINT:
+        p.cim = requested_cim ? (int)requested_cim : (v->vt == VT_UI4 || v->vt == VT_UINT ? CIM_UINT32 : CIM_SINT32);
+        p.n = (v->vt == VT_UI4 || v->vt == VT_UINT) ? (long long)(unsigned long)v->ulVal : (long long)v->lVal;
+        if (p.cim == CIM_UINT64 || p.cim == CIM_SINT64) p.s = std::to_string(p.n);
+        return true;
+    case VT_I8: case VT_UI8:
+        p.cim = requested_cim ? (int)requested_cim : (v->vt == VT_UI8 ? CIM_UINT64 : CIM_SINT64);
+        p.n = (long long)v->llVal;
+        p.s = (p.cim == CIM_UINT64) ? std::to_string((unsigned long long)v->ullVal) : std::to_string(v->llVal);
+        return true;
+    case VT_R4:
+        p.cim = requested_cim ? (int)requested_cim : CIM_REAL32;
+        p.d = (double)v->fltVal;
+        return true;
+    case VT_R8:
+        p.cim = requested_cim ? (int)requested_cim : CIM_REAL64;
+        p.d = v->dblVal;
+        return true;
+    default:
+        return false;
+    }
+}
+
+static unsigned long long prop_u64(const prop &p)
+{
+    if (p.cim == CIM_UINT64 && !p.s.empty()) return strtoull(p.s.c_str(), nullptr, 10);
+    if (p.cim == CIM_SINT64 && !p.s.empty()) return (unsigned long long)strtoll(p.s.c_str(), nullptr, 10);
+    return (unsigned long long)p.n;
+}
+
+static void init_recursive_mutex(pthread_mutex_t *m)
+{
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(m, &attr);
+    pthread_mutexattr_destroy(&attr);
+}
+
+/* ------------------------------------------------------------------ IWbemQualifierSet */
+
+class QualifierSet final : public tt::Com<QualifierSet, IWbemQualifierSet> {
+    pthread_mutex_t lock_;
+    std::vector<qual_item> items_;
+    size_t iter_ = 0;
+    LONG iter_flags_ = 0;
+    bool enumerating_ = false;
+    bool matches_flags(const qual_item &q, LONG flags) const
+    {
+        LONG origin = flags & WBEM_FLAVOR_MASK_ORIGIN;
+        if (origin == WBEM_FLAG_LOCAL_ONLY) return (q.flavor & WBEM_FLAVOR_MASK_ORIGIN) == WBEM_FLAVOR_ORIGIN_LOCAL;
+        if (origin == WBEM_FLAG_PROPAGATED_ONLY) return (q.flavor & WBEM_FLAVOR_MASK_ORIGIN) == WBEM_FLAVOR_ORIGIN_PROPAGATED;
+        return true;
+    }
+public:
+    explicit QualifierSet(std::vector<qual_item> items) : items_(std::move(items)) { init_recursive_mutex(&lock_); }
+    ~QualifierSet() { pthread_mutex_destroy(&lock_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemQualifierSet }); }
+    HRESULT WINAPI Get(LPCWSTR name, LONG flags, VARIANT *val, LONG *flavor) override
+    {
+        if (!name || !*name || flags != 0) return WBEM_E_INVALID_PARAMETER;
+        std::string n = u8(name);
+        pthread_mutex_lock(&lock_);
+        for (const qual_item &q : items_) {
+            if (ieq(q.name, n)) {
+                HRESULT hr = S_OK;
+                if (val) { tt_VariantInit(val); hr = tt_VariantCopy(val, &q.val); }
+                if (SUCCEEDED(hr) && flavor) *flavor = q.flavor;
+                pthread_mutex_unlock(&lock_);
+                return hr;
+            }
+        }
+        pthread_mutex_unlock(&lock_);
+        return WBEM_E_NOT_FOUND;
+    }
+    HRESULT WINAPI Put(LPCWSTR name, VARIANT *val, LONG flavor) override
+    {
+        if (!name || !*name || !val) return WBEM_E_INVALID_PARAMETER;
+        std::string n = u8(name);
+        pthread_mutex_lock(&lock_);
+        for (qual_item &q : items_) {
+            if (ieq(q.name, n)) {
+                HRESULT hr = tt_VariantCopy(&q.val, val);
+                if (SUCCEEDED(hr)) q.flavor = flavor;
+                pthread_mutex_unlock(&lock_);
+                return hr;
+            }
+        }
+        items_.emplace_back(n, *val, flavor);
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI Delete(LPCWSTR name) override
+    {
+        if (!name || !*name) return WBEM_E_INVALID_PARAMETER;
+        std::string n = u8(name);
+        pthread_mutex_lock(&lock_);
+        for (auto it = items_.begin(); it != items_.end(); ++it) {
+            if (ieq(it->name, n)) { items_.erase(it); pthread_mutex_unlock(&lock_); return S_OK; }
+        }
+        pthread_mutex_unlock(&lock_);
+        return WBEM_E_NOT_FOUND;
+    }
+    HRESULT WINAPI GetNames(LONG flags, SAFEARRAY **names) override
+    {
+        if (!names) return WBEM_E_INVALID_PARAMETER;
+        if (flags != 0 && flags != WBEM_FLAG_LOCAL_ONLY && flags != WBEM_FLAG_PROPAGATED_ONLY) return WBEM_E_INVALID_PARAMETER;
+        std::vector<std::u16string> out;
+        pthread_mutex_lock(&lock_);
+        for (const qual_item &q : items_) if (matches_flags(q, flags)) out.push_back(u16(q.name));
+        pthread_mutex_unlock(&lock_);
+        return make_bstr_safearray(out, names);
+    }
+    HRESULT WINAPI BeginEnumeration(LONG flags) override
+    {
+        if (flags != 0 && flags != WBEM_FLAG_LOCAL_ONLY && flags != WBEM_FLAG_PROPAGATED_ONLY) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        iter_ = 0; iter_flags_ = flags; enumerating_ = true;
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI Next(LONG flags, BSTR *name, VARIANT *val, LONG *flavor) override
+    {
+        if (flags != 0) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        if (!enumerating_) { pthread_mutex_unlock(&lock_); return WBEM_E_UNEXPECTED; }
+        while (iter_ < items_.size() && !matches_flags(items_[iter_], iter_flags_)) iter_++;
+        if (iter_ >= items_.size()) { pthread_mutex_unlock(&lock_); return WBEM_S_NO_MORE_DATA; }
+        const qual_item &q = items_[iter_++];
+        HRESULT hr = S_OK;
+        if (val) { tt_VariantInit(val); hr = tt_VariantCopy(val, &q.val); }
+        if (SUCCEEDED(hr) && name) *name = bstr_u8(q.name);
+        if (SUCCEEDED(hr) && flavor) *flavor = q.flavor;
+        pthread_mutex_unlock(&lock_);
+        return hr;
+    }
+    HRESULT WINAPI EndEnumeration() override
+    {
+        pthread_mutex_lock(&lock_);
+        iter_ = 0; enumerating_ = false;
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+};
+
+/* ------------------------------------------------------------------ IWbemContext */
+
+class Context final : public tt::Com<Context, IWbemContext> {
+    struct entry {
+        std::u16string name;
+        VARIANT val;
+        entry() { tt_VariantInit(&val); }
+        entry(std::u16string n, const VARIANT &v) : name(std::move(n)) { tt_VariantInit(&val); tt_VariantCopy(&val, &v); }
+        entry(const entry &o) : name(o.name) { tt_VariantInit(&val); tt_VariantCopy(&val, &o.val); }
+        entry &operator=(const entry &o) { if (this != &o) { name = o.name; tt_VariantCopy(&val, &o.val); } return *this; }
+        entry(entry &&o) noexcept : name(std::move(o.name)), val(o.val) { tt_VariantInit(&o.val); }
+        entry &operator=(entry &&o) noexcept { if (this != &o) { tt_VariantClear(&val); name = std::move(o.name); val = o.val; tt_VariantInit(&o.val); } return *this; }
+        ~entry() { tt_VariantClear(&val); }
+    };
+    pthread_mutex_t lock_;
+    std::vector<entry> entries_;
+    size_t iter_ = 0;
+    bool enumerating_ = false;
+public:
+    Context() { init_recursive_mutex(&lock_); }
+    explicit Context(const std::vector<entry> &e) : entries_(e) { init_recursive_mutex(&lock_); }
+    ~Context() { pthread_mutex_destroy(&lock_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemContext }); }
+    HRESULT WINAPI Clone(IWbemContext **copy) override
+    {
+        if (!copy) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        Context *c = new Context(entries_);
+        pthread_mutex_unlock(&lock_);
+        *copy = c;
+        return S_OK;
+    }
+    HRESULT WINAPI GetNames(LONG flags, SAFEARRAY **names) override
+    {
+        if (flags != 0 || !names) return WBEM_E_INVALID_PARAMETER;
+        std::vector<std::u16string> out;
+        pthread_mutex_lock(&lock_);
+        out.reserve(entries_.size());
+        for (const entry &e : entries_) out.push_back(e.name);
+        pthread_mutex_unlock(&lock_);
+        return make_bstr_safearray(out, names);
+    }
+    HRESULT WINAPI BeginEnumeration(LONG flags) override
+    {
+        if (flags != 0) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        iter_ = 0; enumerating_ = true;
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI Next(LONG flags, BSTR *name, VARIANT *val) override
+    {
+        if (flags != 0) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        if (!enumerating_) { pthread_mutex_unlock(&lock_); return WBEM_E_UNEXPECTED; }
+        if (iter_ >= entries_.size()) { pthread_mutex_unlock(&lock_); return WBEM_S_NO_MORE_DATA; }
+        const entry &e = entries_[iter_++];
+        HRESULT hr = S_OK;
+        if (val) { tt_VariantInit(val); hr = tt_VariantCopy(val, &e.val); }
+        if (SUCCEEDED(hr) && name) *name = bstr(e.name);
+        pthread_mutex_unlock(&lock_);
+        return hr;
+    }
+    HRESULT WINAPI EndEnumeration() override
+    {
+        pthread_mutex_lock(&lock_);
+        iter_ = 0; enumerating_ = false;
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI SetValue(LPCWSTR name, LONG flags, VARIANT *val) override
+    {
+        if (!name || !*name || flags != 0 || !val) return WBEM_E_INVALID_PARAMETER;
+        std::u16string key((const char16_t *)name);
+        pthread_mutex_lock(&lock_);
+        for (entry &e : entries_) {
+            if (ieq_u16(e.name, key)) {
+                HRESULT hr = tt_VariantCopy(&e.val, val);
+                pthread_mutex_unlock(&lock_);
+                return hr;
+            }
+        }
+        entries_.emplace_back(std::move(key), *val);
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetValue(LPCWSTR name, LONG flags, VARIANT *val) override
+    {
+        if (!name || !*name || flags != 0 || !val) return WBEM_E_INVALID_PARAMETER;
+        std::u16string key((const char16_t *)name);
+        pthread_mutex_lock(&lock_);
+        for (const entry &e : entries_) {
+            if (ieq_u16(e.name, key)) {
+                tt_VariantInit(val);
+                HRESULT hr = tt_VariantCopy(val, &e.val);
+                pthread_mutex_unlock(&lock_);
+                return hr;
+            }
+        }
+        pthread_mutex_unlock(&lock_);
+        return WBEM_E_NOT_FOUND;
+    }
+    HRESULT WINAPI DeleteValue(LPCWSTR name, LONG flags) override
+    {
+        if (!name || !*name || flags != 0) return WBEM_E_INVALID_PARAMETER;
+        std::u16string key((const char16_t *)name);
+        pthread_mutex_lock(&lock_);
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            if (ieq_u16(it->name, key)) { entries_.erase(it); pthread_mutex_unlock(&lock_); return S_OK; }
+        }
+        pthread_mutex_unlock(&lock_);
+        return WBEM_S_FALSE;
+    }
+    HRESULT WINAPI DeleteAll() override
+    {
+        pthread_mutex_lock(&lock_);
+        entries_.clear(); iter_ = 0;
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+};
+
+/* ------------------------------------------------------------------ IWbemClassObject + IWbemObjectAccess */
+
+class ClassObject final : public tt::Com<ClassObject, IWbemObjectAccess> {
+    pthread_mutex_t lock_;
+    int user_locks_ = 0;
     object o_;
     size_t iter_ = 0;
-public:
-    explicit ClassObject(object o) : o_(std::move(o)) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemClassObject_ }); }
-    HRESULT WINAPI GetQualifierSet(void **q) override { if (q) *q = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI Get(LPCWSTR name, LONG flags, VARIANT_ *val, LONG *type, LONG *flavor) override
+    LONG iter_flags_ = 0;
+
+    static bool is_system_prop(const std::string &n) { return n.size() >= 2 && n[0] == '_' && n[1] == '_'; }
+
+    bool get_system_prop(const std::string &n, prop &tmp, bool &is_derivation) const
     {
-        (void)flags;
-        if (!name) return WBEM_E_INVALID_PARAMETER;
+        is_derivation = false;
+        if (ieq(n, "__CLASS"))          { tmp = { "__CLASS", CIM_STRING, o_.cls, 0, o_.cls.empty(), 0.0, {} }; return true; }
+        if (ieq(n, "__NAMESPACE"))      { tmp = { "__NAMESPACE", CIM_STRING, o_.ns, 0, false, 0.0, {} }; return true; }
+        if (ieq(n, "__SERVER"))         { tmp = { "__SERVER", CIM_STRING, hostname_upper(), 0, false, 0.0, {} }; return true; }
+        if (ieq(n, "__GENUS"))          { tmp = { "__GENUS", CIM_SINT32, "", o_.genus, false, 0.0, {} }; return true; }
+        if (ieq(n, "__PROPERTY_COUNT")) { tmp = { "__PROPERTY_COUNT", CIM_SINT32, "", (long long)o_.props.size(), false, 0.0, {} }; return true; }
+        if (ieq(n, "__SUPERCLASS"))     { tmp = { "__SUPERCLASS", CIM_STRING, o_.superclass, 0, o_.superclass.empty(), 0.0, {} }; return true; }
+        if (ieq(n, "__DYNASTY"))        { tmp = { "__DYNASTY", CIM_STRING, o_.superclass.empty() ? o_.cls : o_.superclass, 0, o_.cls.empty(), 0.0, {} }; return true; }
+        if (ieq(n, "__RELPATH"))        { std::string rp = make_relpath(o_); tmp = { "__RELPATH", CIM_STRING, rp, 0, rp.empty(), 0.0, {} }; return true; }
+        if (ieq(n, "__PATH"))           { std::string rp = make_relpath(o_); std::string full = rp.empty() ? "" : "\\\\" + hostname_upper() + "\\" + o_.ns + ":" + rp; tmp = { "__PATH", CIM_STRING, full, 0, full.empty(), 0.0, {} }; return true; }
+        if (ieq(n, "__DERIVATION"))     { is_derivation = true; return true; }
+        return false;
+    }
+
+    static bool is_dword_cim(int cim)
+    {
+        return cim == CIM_UINT32 || cim == CIM_SINT32 || cim == CIM_UINT16 || cim == CIM_SINT16 ||
+               cim == CIM_UINT8 || cim == CIM_SINT8 || cim == CIM_BOOLEAN || cim == CIM_REAL32;
+    }
+    static bool is_qword_cim(int cim)
+    {
+        return cim == CIM_UINT64 || cim == CIM_SINT64 || cim == CIM_REAL64;
+    }
+    static LONG fixed_cim_size(int cim)
+    {
+        switch (cim) {
+        case CIM_UINT8: case CIM_SINT8: return 1;
+        case CIM_UINT16: case CIM_SINT16: case CIM_CHAR16: case CIM_BOOLEAN: return 2;
+        case CIM_UINT32: case CIM_SINT32: case CIM_REAL32: return 4;
+        case CIM_UINT64: case CIM_SINT64: case CIM_REAL64: return 8;
+        default: return -1;
+        }
+    }
+
+public:
+    explicit ClassObject(object o) : o_(std::move(o)) { init_recursive_mutex(&lock_); }
+    ~ClassObject() { pthread_mutex_destroy(&lock_); }
+
+    /* In-place refresh for IWbemRefresher: preserves existing property handles (indices) */
+    void replace_from(const object &fresh)
+    {
+        pthread_mutex_lock(&lock_);
+        o_.cls = fresh.cls;
+        o_.ns = fresh.ns;
+        o_.genus = fresh.genus;
+        for (const prop &fp : fresh.props) {
+            if (prop *ep = find_prop_mut(o_, fp.name)) {
+                ep->cim = fp.cim; ep->s = fp.s; ep->n = fp.n; ep->null = fp.null; ep->d = fp.d;
+            } else {
+                o_.props.push_back(fp);
+            }
+        }
+        pthread_mutex_unlock(&lock_);
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IWbemClassObject, &IID_IWbemObjectAccess });
+    }
+    HRESULT WINAPI GetQualifierSet(IWbemQualifierSet **q) override
+    {
+        if (!q) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        std::vector<qual_item> items = o_.quals;
+        auto has = [&](const char *n) { for (const auto &i : items) if (ieq(i.name, n)) return true; return false; };
+        if (!has("dynamic")) {
+            VARIANT v; tt_VariantInit(&v); v.vt = VT_BOOL; v.boolVal = VARIANT_TRUE;
+            items.emplace_back("dynamic", v, WBEM_FLAVOR_ORIGIN_PROPAGATED);
+        }
+        if (!has("provider")) {
+            VARIANT v; tt_VariantInit(&v); v.vt = VT_BSTR; v.bstrVal = bstr_u8("CIMWin32");
+            items.emplace_back("provider", v, WBEM_FLAVOR_ORIGIN_PROPAGATED);
+            tt_VariantClear(&v);
+        }
+        pthread_mutex_unlock(&lock_);
+        *q = new QualifierSet(std::move(items));
+        return S_OK;
+    }
+    HRESULT WINAPI Get(LPCWSTR name, LONG flags, VARIANT *val, LONG *type, LONG *flavor) override
+    {
+        if (!name || flags != 0) return WBEM_E_INVALID_PARAMETER;
         std::string n = u8(name);
+        pthread_mutex_lock(&lock_);
         prop tmp;
+        bool is_deriv = false;
         const prop *p = find_prop(o_, n);
+        LONG fl = WBEM_FLAVOR_ORIGIN_PROPAGATED;
         if (!p) {
-            /* system properties */
-            if (ieq(n, "__CLASS")) { tmp = { "__CLASS", CIM_STRING, o_.cls, 0, false }; p = &tmp; }
-            else if (ieq(n, "__NAMESPACE")) { tmp = { "__NAMESPACE", CIM_STRING, "ROOT\\CIMV2", 0, false }; p = &tmp; }
-            else if (ieq(n, "__SERVER")) { tmp = { "__SERVER", CIM_STRING, hostname_upper(), 0, false }; p = &tmp; }
-            else if (ieq(n, "__GENUS")) { tmp = { "__GENUS", CIM_SINT32, "", 2, false }; p = &tmp; }
-            else { TT_TRACE("wmi: %s.%s not available\n", o_.cls.c_str(), n.c_str()); return WBEM_E_NOT_FOUND; }
+            if (get_system_prop(n, tmp, is_deriv)) {
+                fl = WBEM_FLAVOR_ORIGIN_SYSTEM;
+                if (is_deriv) {
+                    if (val) {
+                        std::vector<std::u16string> d;
+                        if (!o_.superclass.empty()) d.push_back(u16(o_.superclass));
+                        SAFEARRAY *sa = nullptr;
+                        HRESULT hr = make_bstr_safearray(d, &sa);
+                        if (hr < 0) { pthread_mutex_unlock(&lock_); return hr; }
+                        tt_VariantInit(val);
+                        val->vt = VT_ARRAY | VT_BSTR;
+                        val->parray = sa;
+                    }
+                    if (type) *type = CIM_STRING | CIM_FLAG_ARRAY;
+                    if (flavor) *flavor = fl;
+                    pthread_mutex_unlock(&lock_);
+                    return S_OK;
+                }
+                p = &tmp;
+            } else {
+                TT_TRACE("wmi: %s.%s not available\n", o_.cls.c_str(), n.c_str());
+                pthread_mutex_unlock(&lock_);
+                return WBEM_E_NOT_FOUND;
+            }
         }
         if (val) fill_variant(*p, val);
         if (type) *type = p->cim;
-        if (flavor) *flavor = 0x20;   /* WBEM_FLAVOR_ORIGIN_PROPAGATED-ish: from the class */
+        if (flavor) *flavor = fl;
+        pthread_mutex_unlock(&lock_);
         return S_OK;
     }
-    HRESULT WINAPI Put(LPCWSTR, LONG, VARIANT_ *, LONG) override { return E_NOTIMPL; }
-    HRESULT WINAPI Delete(LPCWSTR) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetNames(LPCWSTR qual, LONG flags, VARIANT_ *qv, void **names) override
+    HRESULT WINAPI Put(LPCWSTR name, LONG flags, VARIANT *val, LONG type) override
     {
-        (void)qual; (void)flags; (void)qv;
-        if (!names) return WBEM_E_INVALID_PARAMETER;
-        typedef void *(WINAPI *sacv_t)(USHORT, LONG, ULONG);
-        typedef HRESULT (WINAPI *sape_t)(void *, LONG *, void *);
-        typedef void (WINAPI *sf_t)(BSTR_);
-        sacv_t create = oa<sacv_t>("SafeArrayCreateVector");
-        sape_t put = oa<sape_t>("SafeArrayPutElement");
-        sf_t sfree = oa<sf_t>("SysFreeString");
-        void *sa = create(VT_BSTR, 0, (ULONG)o_.props.size());
-        if (!sa) return E_OUTOFMEMORY;
-        for (LONG i = 0; i < (LONG)o_.props.size(); i++) { BSTR_ b = bstr(u16(o_.props[i].name)); put(sa, &i, b); sfree(b); }
-        *names = sa;
+        if (!name || !*name || flags != 0) return WBEM_E_INVALID_PARAMETER;
+        std::string n = u8(name);
+        pthread_mutex_lock(&lock_);
+        if (is_system_prop(n)) {
+            if (ieq(n, "__CLASS") && val && val->vt == VT_BSTR) {
+                o_.cls = u8(val->bstrVal);
+                pthread_mutex_unlock(&lock_);
+                return S_OK;
+            }
+            pthread_mutex_unlock(&lock_);
+            return WBEM_E_SYSTEM_PROPERTY;
+        }
+        prop *existing = find_prop_mut(o_, n);
+        if (existing) {
+            prop copy = *existing;
+            if (!prop_from_variant(copy, val, type ? type : existing->cim)) {
+                pthread_mutex_unlock(&lock_);
+                return WBEM_E_TYPE_MISMATCH;
+            }
+            *existing = std::move(copy);
+        } else {
+            prop np; np.name = n; np.cim = type ? (int)type : CIM_STRING;
+            if (!prop_from_variant(np, val, type)) {
+                pthread_mutex_unlock(&lock_);
+                return WBEM_E_TYPE_MISMATCH;
+            }
+            o_.props.push_back(std::move(np));
+        }
+        pthread_mutex_unlock(&lock_);
         return S_OK;
     }
-    HRESULT WINAPI BeginEnumeration(LONG) override { iter_ = 0; return S_OK; }
-    HRESULT WINAPI Next(LONG flags, BSTR_ *name, VARIANT_ *val, LONG *type, LONG *flavor) override
+    HRESULT WINAPI Delete(LPCWSTR name) override
+    {
+        if (!name || !*name) return WBEM_E_INVALID_PARAMETER;
+        std::string n = u8(name);
+        if (is_system_prop(n)) return WBEM_E_SYSTEM_PROPERTY;
+        pthread_mutex_lock(&lock_);
+        for (auto it = o_.props.begin(); it != o_.props.end(); ++it) {
+            if (ieq(it->name, n)) { o_.props.erase(it); pthread_mutex_unlock(&lock_); return S_OK; }
+        }
+        pthread_mutex_unlock(&lock_);
+        return WBEM_E_NOT_FOUND;
+    }
+    HRESULT WINAPI GetNames(LPCWSTR qual, LONG flags, VARIANT *qv, SAFEARRAY **names) override
+    {
+        (void)qv;
+        if (!names) return WBEM_E_INVALID_PARAMETER;
+        std::string qname = u8(qual);
+        bool keys_only = (flags & WBEM_FLAG_KEYS_ONLY) != 0;
+        LONG origin = flags & WBEM_MASK_CONDITION_ORIGIN;
+        std::vector<std::u16string> out;
+        pthread_mutex_lock(&lock_);
+        if (origin != WBEM_FLAG_SYSTEM_ONLY) {
+            for (const prop &p : o_.props) {
+                bool is_k = is_key_prop(o_.cls, p.name);
+                if (keys_only && !is_k) continue;
+                if (!qname.empty()) {
+                    bool match = ieq(qname, "CIMTYPE") || (ieq(qname, "key") && is_k);
+                    for (const auto &qi : p.quals) if (ieq(qi.name, qname)) match = true;
+                    if (!match) continue;
+                }
+                out.push_back(u16(p.name));
+            }
+        }
+        if (origin == WBEM_FLAG_SYSTEM_ONLY && qname.empty() && !keys_only) {
+            static const char *const sys[] = { "__GENUS", "__CLASS", "__SUPERCLASS", "__DYNASTY", "__RELPATH", "__PROPERTY_COUNT", "__DERIVATION", "__SERVER", "__NAMESPACE", "__PATH" };
+            for (const char *s : sys) out.push_back(u16(s));
+        }
+        pthread_mutex_unlock(&lock_);
+        return make_bstr_safearray(out, names);
+    }
+    HRESULT WINAPI BeginEnumeration(LONG flags) override
+    {
+        pthread_mutex_lock(&lock_);
+        iter_ = 0; iter_flags_ = flags;
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI Next(LONG flags, BSTR *name, VARIANT *val, LONG *type, LONG *flavor) override
+    {
+        if (flags != 0) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        while (iter_ < o_.props.size()) {
+            const prop &p = o_.props[iter_++];
+            if ((iter_flags_ & WBEM_FLAG_KEYS_ONLY) && !is_key_prop(o_.cls, p.name)) continue;
+            if (name) *name = bstr_u8(p.name);
+            if (val) fill_variant(p, val);
+            if (type) *type = p.cim;
+            if (flavor) *flavor = WBEM_FLAVOR_ORIGIN_PROPAGATED;
+            pthread_mutex_unlock(&lock_);
+            return S_OK;
+        }
+        pthread_mutex_unlock(&lock_);
+        return WBEM_S_NO_MORE_DATA;
+    }
+    HRESULT WINAPI EndEnumeration() override
+    {
+        pthread_mutex_lock(&lock_);
+        iter_ = 0; iter_flags_ = 0;
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetPropertyQualifierSet(LPCWSTR prop_name, IWbemQualifierSet **q) override
+    {
+        if (!prop_name || !*prop_name || !q) return WBEM_E_INVALID_PARAMETER;
+        *q = nullptr;
+        std::string n = u8(prop_name);
+        if (is_system_prop(n)) return WBEM_E_SYSTEM_PROPERTY;
+        pthread_mutex_lock(&lock_);
+        const prop *p = find_prop(o_, n);
+        if (!p) { pthread_mutex_unlock(&lock_); return WBEM_E_NOT_FOUND; }
+        std::vector<qual_item> items = p->quals;
+        auto has = [&](const char *qn) { for (const auto &i : items) if (ieq(i.name, qn)) return true; return false; };
+        if (!has("CIMTYPE")) {
+            VARIANT v; tt_VariantInit(&v); v.vt = VT_BSTR; v.bstrVal = bstr_u8(cim_type_name(p->cim));
+            items.emplace_back("CIMTYPE", v, WBEM_FLAVOR_ORIGIN_PROPAGATED);
+            tt_VariantClear(&v);
+        }
+        if (is_key_prop(o_.cls, p->name) && !has("key")) {
+            VARIANT v; tt_VariantInit(&v); v.vt = VT_BOOL; v.boolVal = VARIANT_TRUE;
+            items.emplace_back("key", v, WBEM_FLAVOR_ORIGIN_PROPAGATED);
+        }
+        pthread_mutex_unlock(&lock_);
+        *q = new QualifierSet(std::move(items));
+        return S_OK;
+    }
+    HRESULT WINAPI Clone(IWbemClassObject **copy) override
+    {
+        if (!copy) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        object c = o_;
+        pthread_mutex_unlock(&lock_);
+        *copy = new ClassObject(std::move(c));
+        return S_OK;
+    }
+    HRESULT WINAPI GetObjectText(LONG flags, BSTR *text) override
     {
         (void)flags;
-        if (iter_ >= o_.props.size()) return WBEM_S_FALSE;
-        const prop &p = o_.props[iter_++];
-        if (name) *name = bstr(u16(p.name));
-        if (val) fill_variant(p, val);
-        if (type) *type = p.cim;
-        if (flavor) *flavor = 0x20;
-        return S_OK;
-    }
-    HRESULT WINAPI EndEnumeration() override { iter_ = 0; return S_OK; }
-    HRESULT WINAPI GetPropertyQualifierSet(LPCWSTR, void **q) override { if (q) *q = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI Clone(IWbemClassObject_ **copy) override { if (!copy) return WBEM_E_INVALID_PARAMETER; *copy = new ClassObject(o_); return S_OK; }
-    HRESULT WINAPI GetObjectText(LONG, BSTR_ *text) override
-    {
         if (!text) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
         std::string s = "\ninstance of " + o_.cls + "\n{\n";
-        for (auto &p : o_.props) s += "\t" + p.name + " = " + (p.cim == CIM_STRING || p.cim == CIM_UINT64 ? "\"" + p.s + "\"" : std::to_string(p.n)) + ";\n";
+        for (const auto &p : o_.props) {
+            if (p.null) continue;
+            s += "\t" + p.name + " = ";
+            if (p.cim == CIM_STRING || p.cim == CIM_DATETIME || p.cim == CIM_REFERENCE || p.cim == CIM_UINT64 || p.cim == CIM_SINT64)
+                s += "\"" + escape_wmi_str(p.s) + "\"";
+            else if (p.cim == CIM_BOOLEAN) s += p.n ? "TRUE" : "FALSE";
+            else s += std::to_string(p.n);
+            s += ";\n";
+        }
         s += "};\n";
-        *text = bstr(u16(s));
+        pthread_mutex_unlock(&lock_);
+        *text = bstr_u8(s);
         return S_OK;
     }
-    HRESULT WINAPI SpawnDerivedClass(LONG, IWbemClassObject_ **o) override { if (o) *o = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI SpawnInstance(LONG, IWbemClassObject_ **o) override { if (o) *o = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CompareTo(LONG, IWbemClassObject_ *) override { return WBEM_S_FALSE; }
-    HRESULT WINAPI GetPropertyOrigin(LPCWSTR, BSTR_ *cls) override { if (cls) *cls = bstr(u16(o_.cls)); return S_OK; }
-    HRESULT WINAPI InheritsFrom(LPCWSTR) override { return WBEM_S_FALSE; }
-    HRESULT WINAPI GetMethod(LPCWSTR, LONG, IWbemClassObject_ **in, IWbemClassObject_ **out) override { if (in) *in = nullptr; if (out) *out = nullptr; return WBEM_E_NOT_FOUND; }
-    HRESULT WINAPI PutMethod(LPCWSTR, LONG, IWbemClassObject_ *, IWbemClassObject_ *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SpawnDerivedClass(LONG flags, IWbemClassObject **o) override
+    {
+        if (!o || flags != 0) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        object d = o_;
+        d.superclass = o_.cls;
+        d.genus = WBEM_GENUS_CLASS;
+        pthread_mutex_unlock(&lock_);
+        *o = new ClassObject(std::move(d));
+        return S_OK;
+    }
+    HRESULT WINAPI SpawnInstance(LONG flags, IWbemClassObject **o) override
+    {
+        if (!o || flags != 0) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        object inst = o_;
+        inst.genus = WBEM_GENUS_INSTANCE;
+        pthread_mutex_unlock(&lock_);
+        *o = new ClassObject(std::move(inst));
+        return S_OK;
+    }
+    HRESULT WINAPI CompareTo(LONG flags, IWbemClassObject *other) override
+    {
+        (void)flags;
+        if (!other) return WBEM_E_INVALID_PARAMETER;
+        if (other == static_cast<IWbemClassObject *>(this)) return WBEM_S_SAME;
+        VARIANT vc; tt_VariantInit(&vc);
+        if (FAILED(other->Get((LPCWSTR)u"__CLASS", 0, &vc, nullptr, nullptr))) return WBEM_S_DIFFERENT;
+        std::string ocls = vc.vt == VT_BSTR ? u8(vc.bstrVal) : "";
+        tt_VariantClear(&vc);
+        pthread_mutex_lock(&lock_);
+        bool same = ieq(o_.cls, ocls);
+        if (same) {
+            for (const prop &p : o_.props) {
+                VARIANT ov; tt_VariantInit(&ov);
+                std::u16string pn = u16(p.name);
+                if (FAILED(other->Get((LPCWSTR)pn.c_str(), 0, &ov, nullptr, nullptr))) { same = false; break; }
+                VARIANT mv; fill_variant(p, &mv);
+                if (mv.vt != ov.vt) same = false;
+                else if (mv.vt == VT_BSTR) same = u8(mv.bstrVal) == u8(ov.bstrVal);
+                else if (mv.vt == VT_I4) same = mv.lVal == ov.lVal;
+                else if (mv.vt == VT_BOOL) same = mv.boolVal == ov.boolVal;
+                tt_VariantClear(&mv); tt_VariantClear(&ov);
+                if (!same) break;
+            }
+        }
+        pthread_mutex_unlock(&lock_);
+        return same ? WBEM_S_SAME : WBEM_S_DIFFERENT;
+    }
+    HRESULT WINAPI GetPropertyOrigin(LPCWSTR name, BSTR *cls) override
+    {
+        if (!name || !cls) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        bool found = find_prop(o_, u8(name)) != nullptr;
+        std::string c = o_.cls;
+        pthread_mutex_unlock(&lock_);
+        if (!found) { *cls = nullptr; return WBEM_E_NOT_FOUND; }
+        *cls = bstr_u8(c);
+        return S_OK;
+    }
+    HRESULT WINAPI InheritsFrom(LPCWSTR ancestor) override
+    {
+        if (!ancestor) return WBEM_E_INVALID_PARAMETER;
+        std::string a = u8(ancestor);
+        pthread_mutex_lock(&lock_);
+        bool match = ieq(o_.cls, a) || (!o_.superclass.empty() && ieq(o_.superclass, a));
+        pthread_mutex_unlock(&lock_);
+        return match ? S_OK : WBEM_S_FALSE;
+    }
+    HRESULT WINAPI GetMethod(LPCWSTR, LONG, IWbemClassObject **in, IWbemClassObject **out) override { if (in) *in = nullptr; if (out) *out = nullptr; return WBEM_E_NOT_FOUND; }
+    HRESULT WINAPI PutMethod(LPCWSTR, LONG, IWbemClassObject *, IWbemClassObject *) override { return E_NOTIMPL; }
     HRESULT WINAPI DeleteMethod(LPCWSTR) override { return E_NOTIMPL; }
     HRESULT WINAPI BeginMethodEnumeration(LONG) override { return S_OK; }
-    HRESULT WINAPI NextMethod(LONG, BSTR_ *n, IWbemClassObject_ **in, IWbemClassObject_ **out) override { if (n) *n = nullptr; if (in) *in = nullptr; if (out) *out = nullptr; return WBEM_S_FALSE; }
+    HRESULT WINAPI NextMethod(LONG, BSTR *n, IWbemClassObject **in, IWbemClassObject **out) override { if (n) *n = nullptr; if (in) *in = nullptr; if (out) *out = nullptr; return WBEM_S_NO_MORE_DATA; }
     HRESULT WINAPI EndMethodEnumeration() override { return S_OK; }
-    HRESULT WINAPI GetMethodQualifierSet(LPCWSTR, void **q) override { if (q) *q = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetMethodOrigin(LPCWSTR, BSTR_ *c) override { if (c) *c = nullptr; return WBEM_E_NOT_FOUND; }
+    HRESULT WINAPI GetMethodQualifierSet(LPCWSTR m, IWbemQualifierSet **q) override
+    {
+        if (!m || !*m || !q) return WBEM_E_INVALID_PARAMETER;
+        *q = nullptr;
+        return WBEM_E_NOT_FOUND;
+    }
+    HRESULT WINAPI GetMethodOrigin(LPCWSTR, BSTR *c) override { if (c) *c = nullptr; return WBEM_E_NOT_FOUND; }
+
+    /* ---- IWbemObjectAccess ---- */
+    HRESULT WINAPI GetPropertyHandle(LPCWSTR name, LONG *type, LONG *handle) override
+    {
+        if (!name || !*name || !handle) return WBEM_E_INVALID_PARAMETER;
+        std::string n = u8(name);
+        if (is_system_prop(n)) return WBEM_E_NOT_FOUND;
+        pthread_mutex_lock(&lock_);
+        for (size_t i = 0; i < o_.props.size(); i++) {
+            if (ieq(o_.props[i].name, n)) {
+                *handle = (LONG)(i + 1);
+                if (type) *type = o_.props[i].cim;
+                pthread_mutex_unlock(&lock_);
+                return S_OK;
+            }
+        }
+        pthread_mutex_unlock(&lock_);
+        return WBEM_E_NOT_FOUND;
+    }
+    HRESULT WINAPI WritePropertyValue(LONG handle, LONG num_bytes, const BYTE *data) override
+    {
+        if (num_bytes < 0 || (num_bytes > 0 && !data)) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        if (handle < 1 || (size_t)(handle - 1) >= o_.props.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_HANDLE_REQUEST; }
+        prop &p = o_.props[(size_t)(handle - 1)];
+        if (num_bytes == 0) { p.null = true; p.s.clear(); p.n = 0; p.d = 0.0; pthread_mutex_unlock(&lock_); return S_OK; }
+        if (p.cim == CIM_STRING || p.cim == CIM_DATETIME || p.cim == CIM_REFERENCE) {
+            if (num_bytes < 2 || (num_bytes & 1)) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
+            size_t chars = (size_t)num_bytes / 2;
+            std::vector<WCHAR> tmp(chars + 1, 0);
+            memcpy(tmp.data(), data, (size_t)num_bytes);
+            p.s = u8(tmp.data());
+            p.null = false;
+            pthread_mutex_unlock(&lock_);
+            return S_OK;
+        }
+        LONG need = fixed_cim_size(p.cim);
+        if (need < 0 || num_bytes != need) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
+        if (need == 1) {
+            BYTE v = data[0];
+            p.n = (p.cim == CIM_SINT8) ? (long long)(signed char)v : (long long)v;
+        } else if (need == 2) {
+            USHORT v; memcpy(&v, data, 2);
+            if (p.cim == CIM_BOOLEAN) p.n = v ? 1 : 0;
+            else p.n = (p.cim == CIM_SINT16) ? (long long)(SHORT)v : (long long)v;
+        } else if (need == 4) {
+            if (p.cim == CIM_REAL32) { float f; memcpy(&f, data, 4); p.d = (double)f; }
+            else { DWORD v; memcpy(&v, data, 4); p.n = (p.cim == CIM_SINT32) ? (long long)(LONG)v : (long long)v; }
+        } else if (need == 8) {
+            if (p.cim == CIM_REAL64) { double d; memcpy(&d, data, 8); p.d = d; }
+            else {
+                ULONGLONG v; memcpy(&v, data, 8);
+                p.n = (long long)v;
+                p.s = (p.cim == CIM_SINT64) ? std::to_string((long long)v) : std::to_string(v);
+            }
+        }
+        p.null = false;
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI ReadPropertyValue(LONG handle, LONG buf_size, LONG *num_bytes, BYTE *data) override
+    {
+        if (!num_bytes || buf_size < 0 || (buf_size > 0 && !data)) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        if (handle < 1 || (size_t)(handle - 1) >= o_.props.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_HANDLE_REQUEST; }
+        const prop &p = o_.props[(size_t)(handle - 1)];
+        if (p.null) { *num_bytes = 0; pthread_mutex_unlock(&lock_); return WBEM_S_FALSE; }
+        if (p.cim == CIM_STRING || p.cim == CIM_DATETIME || p.cim == CIM_REFERENCE) {
+            std::u16string w = u16(p.s);
+            LONG need = (LONG)((w.size() + 1) * sizeof(WCHAR));
+            *num_bytes = need;
+            if (buf_size < need || !data) { pthread_mutex_unlock(&lock_); return WBEM_E_BUFFER_TOO_SMALL; }
+            memcpy(data, w.c_str(), (size_t)need);
+            pthread_mutex_unlock(&lock_);
+            return S_OK;
+        }
+        LONG need = fixed_cim_size(p.cim);
+        if (need < 0) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_OPERATION; }
+        *num_bytes = need;
+        if (buf_size < need || !data) { pthread_mutex_unlock(&lock_); return WBEM_E_BUFFER_TOO_SMALL; }
+        if (need == 1) {
+            BYTE v = (BYTE)p.n; memcpy(data, &v, 1);
+        } else if (need == 2) {
+            USHORT v = (p.cim == CIM_BOOLEAN) ? (USHORT)(p.n ? 0xFFFF : 0) : (USHORT)p.n;
+            memcpy(data, &v, 2);
+        } else if (need == 4) {
+            if (p.cim == CIM_REAL32) { float f = (float)p.d; memcpy(data, &f, 4); }
+            else { DWORD v = (DWORD)p.n; memcpy(data, &v, 4); }
+        } else if (need == 8) {
+            if (p.cim == CIM_REAL64) { double d = p.d; memcpy(data, &d, 8); }
+            else { ULONGLONG v = prop_u64(p); memcpy(data, &v, 8); }
+        }
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI ReadDWORD(LONG handle, DWORD *pdw) override
+    {
+        if (!pdw) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        if (handle < 1 || (size_t)(handle - 1) >= o_.props.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_HANDLE_REQUEST; }
+        const prop &p = o_.props[(size_t)(handle - 1)];
+        if (!is_dword_cim(p.cim)) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_OPERATION; }
+        DWORD v = p.null ? 0 : (DWORD)p.n;
+        memcpy(pdw, &v, sizeof v);
+        HRESULT hr = p.null ? WBEM_S_FALSE : S_OK;
+        pthread_mutex_unlock(&lock_);
+        return hr;
+    }
+    HRESULT WINAPI WriteDWORD(LONG handle, DWORD dw) override
+    {
+        pthread_mutex_lock(&lock_);
+        if (handle < 1 || (size_t)(handle - 1) >= o_.props.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_HANDLE_REQUEST; }
+        prop &p = o_.props[(size_t)(handle - 1)];
+        if (!is_dword_cim(p.cim)) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_OPERATION; }
+        p.n = (p.cim == CIM_SINT32) ? (long long)(LONG)dw : (long long)dw;
+        p.null = false;
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI ReadQWORD(LONG handle, ULONGLONG *pqw) override
+    {
+        if (!pqw) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        if (handle < 1 || (size_t)(handle - 1) >= o_.props.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_HANDLE_REQUEST; }
+        const prop &p = o_.props[(size_t)(handle - 1)];
+        if (!is_qword_cim(p.cim)) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_OPERATION; }
+        ULONGLONG v = 0;
+        if (!p.null) {
+            if (p.cim == CIM_REAL64) memcpy(&v, &p.d, 8);
+            else v = prop_u64(p);
+        }
+        memcpy(pqw, &v, sizeof v);
+        HRESULT hr = p.null ? WBEM_S_FALSE : S_OK;
+        pthread_mutex_unlock(&lock_);
+        return hr;
+    }
+    HRESULT WINAPI WriteQWORD(LONG handle, ULONGLONG qw) override
+    {
+        pthread_mutex_lock(&lock_);
+        if (handle < 1 || (size_t)(handle - 1) >= o_.props.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_HANDLE_REQUEST; }
+        prop &p = o_.props[(size_t)(handle - 1)];
+        if (!is_qword_cim(p.cim)) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_OPERATION; }
+        if (p.cim == CIM_REAL64) memcpy(&p.d, &qw, 8);
+        else {
+            p.n = (long long)qw;
+            p.s = (p.cim == CIM_SINT64) ? std::to_string((long long)qw) : std::to_string(qw);
+        }
+        p.null = false;
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetPropertyInfoByHandle(LONG handle, BSTR *name, LONG *type) override
+    {
+        pthread_mutex_lock(&lock_);
+        if (handle < 1 || (size_t)(handle - 1) >= o_.props.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_HANDLE_REQUEST; }
+        const prop &p = o_.props[(size_t)(handle - 1)];
+        if (name) *name = bstr_u8(p.name);
+        if (type) *type = p.cim;
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI Lock(LONG flags) override
+    {
+        if (flags != 0) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        user_locks_++;
+        return S_OK;
+    }
+    HRESULT WINAPI Unlock(LONG flags) override
+    {
+        if (flags != 0) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        if (user_locks_ <= 0) { pthread_mutex_unlock(&lock_); return WBEM_E_FAILED; }
+        user_locks_--;
+        pthread_mutex_unlock(&lock_);
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
 };
 
-class Enumerator final : public tt::Com<Enumerator, IEnumWbemClassObject_> {
+/* ------------------------------------------------------------------ IWbemCallResult */
+
+class CallResult final : public tt::Com<CallResult, IWbemCallResult> {
+    HRESULT status_;
+    IWbemClassObject *obj_ = nullptr;
+    IWbemServices *svc_ = nullptr;
+    std::u16string str_;
+public:
+    CallResult(HRESULT status, IWbemClassObject *obj, IWbemServices *svc, std::u16string s = {})
+        : status_(status), obj_(obj), svc_(svc), str_(std::move(s))
+    {
+        if (obj_) obj_->AddRef();
+        if (svc_) svc_->AddRef();
+    }
+    ~CallResult()
+    {
+        if (obj_) obj_->Release();
+        if (svc_) svc_->Release();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemCallResult }); }
+    HRESULT WINAPI GetResultObject(LONG timeout, IWbemClassObject **obj) override
+    {
+        (void)timeout;
+        if (!obj) return WBEM_E_INVALID_PARAMETER;
+        if (!obj_) { *obj = nullptr; return FAILED(status_) ? status_ : WBEM_E_INVALID_OPERATION; }
+        obj_->AddRef();
+        *obj = obj_;
+        return S_OK;
+    }
+    HRESULT WINAPI GetResultString(LONG timeout, BSTR *str) override
+    {
+        (void)timeout;
+        if (!str) return WBEM_E_INVALID_PARAMETER;
+        if (str_.empty()) { *str = nullptr; return FAILED(status_) ? status_ : WBEM_E_INVALID_OPERATION; }
+        *str = bstr(str_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetResultServices(LONG timeout, IWbemServices **svc) override
+    {
+        (void)timeout;
+        if (!svc) return WBEM_E_INVALID_PARAMETER;
+        if (!svc_) { *svc = nullptr; return FAILED(status_) ? status_ : WBEM_E_INVALID_OPERATION; }
+        svc_->AddRef();
+        *svc = svc_;
+        return S_OK;
+    }
+    HRESULT WINAPI GetCallStatus(LONG timeout, LONG *status) override
+    {
+        (void)timeout;
+        if (!status) return WBEM_E_INVALID_PARAMETER;
+        *status = (LONG)status_;
+        return S_OK;
+    }
+};
+
+/* ------------------------------------------------------------------ IEnumWbemClassObject */
+
+class Enumerator final : public tt::Com<Enumerator, IEnumWbemClassObject> {
     std::vector<object> objs_;
     size_t pos_ = 0;
 public:
     explicit Enumerator(std::vector<object> o) : objs_(std::move(o)) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumWbemClassObject_ }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumWbemClassObject }); }
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
-    HRESULT WINAPI Next(LONG timeout, ULONG count, IWbemClassObject_ **objs, ULONG *returned) override
+    HRESULT WINAPI Next(LONG timeout, ULONG count, IWbemClassObject **objs, ULONG *returned) override
     {
         (void)timeout;
         if (!objs || !returned) return WBEM_E_INVALID_PARAMETER;
@@ -754,8 +1545,29 @@ public:
         *returned = n;
         return n == count ? S_OK : WBEM_S_FALSE;
     }
-    HRESULT WINAPI NextAsync(ULONG, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI Clone(IEnumWbemClassObject_ **e) override
+    HRESULT WINAPI NextAsync(ULONG count, IWbemObjectSink *sink) override
+    {
+        if (!sink) return WBEM_E_INVALID_PARAMETER;
+        sink->AddRef();
+        ULONG n = 0;
+        if (count > 0 && pos_ < objs_.size()) {
+            std::vector<IWbemClassObject *> batch;
+            batch.reserve(count < objs_.size() - pos_ ? count : objs_.size() - pos_);
+            while (n < count && pos_ < objs_.size()) {
+                batch.push_back(new ClassObject(objs_[pos_++]));
+                n++;
+            }
+            if (!batch.empty()) {
+                sink->Indicate((LONG)batch.size(), batch.data());
+                for (IWbemClassObject *o : batch) o->Release();
+            }
+        }
+        HRESULT done_hr = (n == count) ? S_OK : WBEM_S_FALSE;
+        sink->SetStatus(WBEM_STATUS_COMPLETE, done_hr, nullptr, nullptr);
+        sink->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI Clone(IEnumWbemClassObject **e) override
     {
         if (!e) return WBEM_E_INVALID_PARAMETER;
         Enumerator *c = new Enumerator(objs_); c->pos_ = pos_; *e = c;
@@ -769,81 +1581,259 @@ public:
     }
 };
 
-class Services final : public tt::Com<Services, IWbemServices_> {
+/* ------------------------------------------------------------------ IWbemServices */
+
+class Services final : public tt::Com<Services, IWbemServices> {
+    struct async_op { IWbemObjectSink *sink; bool cancelled; };
     bool cimv2_;
-    HRESULT run(const query &q, IEnumWbemClassObject_ **e)
+    std::string ns_;
+    pthread_mutex_t async_lock_;
+    std::vector<async_op *> active_ops_;
+
+    HRESULT run_objects(const query &q, std::vector<object> &out)
     {
-        std::vector<object> all, out;
+        std::vector<object> all;
         if (cimv2_) collect(q.cls, all);
         else if (!ieq(q.cls, "AntiVirusProduct") && !ieq(q.cls, "FirewallProduct") && !ieq(q.cls, "AntiSpywareProduct") &&
                  !ieq(q.cls, "MSAcpi_ThermalZoneTemperature")) return WBEM_E_INVALID_CLASS;
         if (all.size() == 1 && all[0].cls.empty()) { TT_TRACE("wmi: unknown class %s\n", q.cls.c_str()); return WBEM_E_INVALID_CLASS; }
         for (auto &o : all) {
+            o.ns = ns_;
             if (!matches(o, q.where)) continue;
-            if (!q.props.empty()) {   /* only the selected properties (and keys) */
-                object s; s.cls = o.cls;
+            if (!q.props.empty()) {   /* only the selected properties */
+                object s; s.cls = o.cls; s.ns = o.ns; s.genus = o.genus;
                 for (auto &n : q.props) { const prop *p = find_prop(o, n); if (p) s.props.push_back(*p); else add_null(s, n.c_str()); }
-                out.push_back(s);
-            } else out.push_back(o);
+                out.push_back(std::move(s));
+            } else out.push_back(std::move(o));
         }
+        return S_OK;
+    }
+    HRESULT run(const query &q, IEnumWbemClassObject **e)
+    {
+        std::vector<object> out;
+        HRESULT hr = run_objects(q, out);
+        if (hr != S_OK) return hr;
         *e = new Enumerator(std::move(out));
         return S_OK;
     }
-public:
-    explicit Services(bool cimv2) : cimv2_(cimv2) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT resolve_object_path(BSTR path, ClassObject **out_obj)
     {
-        if (iid == IID_IClientSecurity_) { if (out) *out = nullptr; return E_NOINTERFACE; }   /* in-process: CoSetProxyBlanket succeeds anyway */
-        return qi(iid, out, { &IID_IWbemServices_ });
-    }
-    HRESULT WINAPI OpenNamespace(BSTR_ ns, LONG, void *, IWbemServices_ **out, void **res) override
-    {
-        if (res) *res = nullptr;
-        if (!out) return WBEM_E_INVALID_PARAMETER;
-        std::string n = u8(ns);
-        *out = new Services(ieq(n, "cimv2") || ieq(n, "root\\cimv2"));
-        return S_OK;
-    }
-    HRESULT WINAPI CancelAsyncCall(void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI QueryObjectSink(LONG, void **s) override { if (s) *s = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetObject(BSTR_ path, LONG, void *, IWbemClassObject_ **obj, void **res) override
-    {
-        if (res) *res = nullptr;
-        if (!obj) return WBEM_E_INVALID_PARAMETER;
-        *obj = nullptr;
-        std::string p = u8(path);   /* "Win32_X" or "Win32_X.Key='v'" or "Win32_X=@" */
+        *out_obj = nullptr;
+        std::string p = u8(path);
+        /* strip optional \\server\namespace: prefix */
+        size_t colon = p.find(':');
+        if (colon != std::string::npos) {
+            /* make sure ':' isn't inside a quoted key value like DeviceID="C:" */
+            size_t dot = p.find_first_of(".=");
+            if (dot == std::string::npos || colon < dot) p = p.substr(colon + 1);
+        }
+        if (p.empty()) return WBEM_E_INVALID_OBJECT_PATH;
         size_t dot = p.find_first_of(".=");
         query q; q.cls = p.substr(0, dot);
         if (dot != std::string::npos && p[dot] == '.') {
-            std::string kv = p.substr(dot + 1);
-            size_t eq = kv.find('=');
-            if (eq != std::string::npos) {
-                std::string v = kv.substr(eq + 1);
-                if (v.size() >= 2 && (v[0] == '"' || v[0] == '\'')) v = v.substr(1, v.size() - 2);
-                std::string unesc; for (size_t i = 0; i < v.size(); i++) { if (v[i] == '\\' && i + 1 < v.size()) i++; unesc += v[i]; }
-                q.where.push_back({ kv.substr(0, eq), "=", unesc, true });
+            std::string rest = p.substr(dot + 1);
+            size_t pos = 0;
+            while (pos < rest.size()) {
+                size_t eq = rest.find('=', pos);
+                if (eq == std::string::npos) break;
+                std::string k = rest.substr(pos, eq - pos);
+                while (!k.empty() && isspace((unsigned char)k.front())) k.erase(k.begin());
+                while (!k.empty() && isspace((unsigned char)k.back())) k.pop_back();
+                size_t vp = eq + 1;
+                while (vp < rest.size() && isspace((unsigned char)rest[vp])) vp++;
+                std::string unesc;
+                if (vp < rest.size() && (rest[vp] == '"' || rest[vp] == '\'')) {
+                    char qc = rest[vp++];
+                    while (vp < rest.size() && rest[vp] != qc) {
+                        if (rest[vp] == '\\' && vp + 1 < rest.size()) vp++;
+                        unesc += rest[vp++];
+                    }
+                    if (vp < rest.size() && rest[vp] == qc) vp++;
+                    while (vp < rest.size() && (rest[vp] == ',' || isspace((unsigned char)rest[vp]))) vp++;
+                } else {
+                    size_t comma = rest.find(',', vp);
+                    if (comma == std::string::npos) { unesc = rest.substr(vp); vp = rest.size(); }
+                    else { unesc = rest.substr(vp, comma - vp); vp = comma + 1; }
+                    while (!unesc.empty() && isspace((unsigned char)unesc.back())) unesc.pop_back();
+                }
+                q.where.push_back({ k, "=", unesc, true });
+                pos = vp;
             }
         }
-        IEnumWbemClassObject_ *e = nullptr;
-        HRESULT hr = run(q, &e);
+        std::vector<object> objs;
+        HRESULT hr = run_objects(q, objs);
         if (hr != S_OK) return hr;
-        ULONG got = 0;
-        e->Next(0, 1, obj, &got);
-        e->Release();
-        return got ? S_OK : WBEM_E_NOT_FOUND;
+        if (objs.empty()) return WBEM_E_NOT_FOUND;
+        *out_obj = new ClassObject(std::move(objs[0]));
+        return S_OK;
     }
-    HRESULT WINAPI GetObjectAsync(BSTR_, LONG, void *, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI PutClass(IWbemClassObject_ *, LONG, void *, void **) override { return E_NOTIMPL; }
-    HRESULT WINAPI PutClassAsync(IWbemClassObject_ *, LONG, void *, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI DeleteClass(BSTR_, LONG, void *, void **) override { return E_NOTIMPL; }
-    HRESULT WINAPI DeleteClassAsync(BSTR_, LONG, void *, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI CreateClassEnum(BSTR_, LONG, void *, IEnumWbemClassObject_ **e) override { if (e) *e = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateClassEnumAsync(BSTR_, LONG, void *, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI PutInstance(IWbemClassObject_ *, LONG, void *, void **) override { return E_NOTIMPL; }
-    HRESULT WINAPI PutInstanceAsync(IWbemClassObject_ *, LONG, void *, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI DeleteInstance(BSTR_, LONG, void *, void **) override { return E_NOTIMPL; }
-    HRESULT WINAPI DeleteInstanceAsync(BSTR_, LONG, void *, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI CreateInstanceEnum(BSTR_ cls, LONG, void *, IEnumWbemClassObject_ **e) override
+    void deliver_async(IWbemObjectSink *sink, LONG flags, HRESULT query_hr, std::vector<object> &&objs)
+    {
+        sink->AddRef();
+        async_op op{ sink, false };
+        pthread_mutex_lock(&async_lock_);
+        active_ops_.push_back(&op);
+        pthread_mutex_unlock(&async_lock_);
+
+        HRESULT final_hr = query_hr;
+        if (SUCCEEDED(query_hr)) {
+            if (flags & WBEM_FLAG_SEND_STATUS)
+                sink->SetStatus(WBEM_STATUS_PROGRESS, 0, nullptr, nullptr);
+            for (size_t i = 0; i < objs.size(); i++) {
+                pthread_mutex_lock(&async_lock_);
+                bool c = op.cancelled;
+                pthread_mutex_unlock(&async_lock_);
+                if (c) { final_hr = WBEM_E_CALL_CANCELLED; break; }
+                IWbemClassObject *co = new ClassObject(std::move(objs[i]));
+                sink->Indicate(1, &co);
+                co->Release();
+            }
+            pthread_mutex_lock(&async_lock_);
+            if (op.cancelled) final_hr = WBEM_E_CALL_CANCELLED;
+            pthread_mutex_unlock(&async_lock_);
+        }
+        pthread_mutex_lock(&async_lock_);
+        for (auto it = active_ops_.begin(); it != active_ops_.end(); ++it)
+            if (*it == &op) { active_ops_.erase(it); break; }
+        pthread_mutex_unlock(&async_lock_);
+
+        sink->SetStatus(WBEM_STATUS_COMPLETE, final_hr, nullptr, nullptr);
+        sink->Release();
+    }
+public:
+    explicit Services(bool cimv2, std::string ns = "ROOT\\CIMV2") : cimv2_(cimv2), ns_(std::move(ns)) { init_recursive_mutex(&async_lock_); }
+    ~Services() { pthread_mutex_destroy(&async_lock_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (iid == IID_IClientSecurity) { if (out) *out = nullptr; return E_NOINTERFACE; }   /* in-process: CoSetProxyBlanket succeeds anyway */
+        return qi(iid, out, { &IID_IWbemServices });
+    }
+    HRESULT WINAPI OpenNamespace(BSTR ns, LONG flags, IWbemContext *, IWbemServices **out, IWbemCallResult **res) override
+    {
+        if (res) *res = nullptr;
+        if (out) *out = nullptr;
+        bool semisync = (flags & WBEM_FLAG_RETURN_IMMEDIATELY) != 0 && res != nullptr;
+        if (!semisync && !out) return WBEM_E_INVALID_PARAMETER;
+        std::string n = u8(ns);
+        for (char &c : n) if (c == '/') c = '\\';
+        bool c2 = ieq(n, "cimv2") || ieq(n, "root\\cimv2");
+        Services *s = new Services(c2, c2 ? "ROOT\\CIMV2" : n);
+        if (semisync) {
+            *res = new CallResult(S_OK, nullptr, s);
+            s->Release();
+        } else {
+            *out = s;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI CancelAsyncCall(IWbemObjectSink *sink) override
+    {
+        if (!sink) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&async_lock_);
+        for (async_op *op : active_ops_) if (op->sink == sink) op->cancelled = true;
+        pthread_mutex_unlock(&async_lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI QueryObjectSink(LONG, IWbemObjectSink **s) override { if (s) *s = nullptr; return WBEM_E_NOT_SUPPORTED; }
+    HRESULT WINAPI GetObject(BSTR path, LONG flags, IWbemContext *, IWbemClassObject **obj, IWbemCallResult **res) override
+    {
+        if (res) *res = nullptr;
+        if (obj) *obj = nullptr;
+        bool semisync = (flags & WBEM_FLAG_RETURN_IMMEDIATELY) != 0 && res != nullptr;
+        if (!semisync && !obj) return WBEM_E_INVALID_PARAMETER;
+        ClassObject *co = nullptr;
+        HRESULT hr = resolve_object_path(path, &co);
+        if (semisync) {
+            *res = new CallResult(hr, co, nullptr, u16(u8(path)));
+            if (co) co->Release();
+            return S_OK;
+        }
+        if (hr == S_OK && obj) *obj = co;
+        else if (co) co->Release();
+        return hr;
+    }
+    HRESULT WINAPI GetObjectAsync(BSTR path, LONG flags, IWbemContext *, IWbemObjectSink *sink) override
+    {
+        if (!sink) return WBEM_E_INVALID_PARAMETER;
+        ClassObject *co = nullptr;
+        HRESULT hr = resolve_object_path(path, &co);
+        sink->AddRef();
+        async_op op{ sink, false };
+        pthread_mutex_lock(&async_lock_);
+        active_ops_.push_back(&op);
+        pthread_mutex_unlock(&async_lock_);
+        if (flags & WBEM_FLAG_SEND_STATUS)
+            sink->SetStatus(WBEM_STATUS_PROGRESS, 0, nullptr, nullptr);
+        HRESULT final_hr = hr;
+        if (hr == S_OK && co) {
+            IWbemClassObject *o = co;
+            sink->Indicate(1, &o);
+            co->Release();
+            pthread_mutex_lock(&async_lock_);
+            if (op.cancelled) final_hr = WBEM_E_CALL_CANCELLED;
+            pthread_mutex_unlock(&async_lock_);
+        }
+        pthread_mutex_lock(&async_lock_);
+        for (auto it = active_ops_.begin(); it != active_ops_.end(); ++it)
+            if (*it == &op) { active_ops_.erase(it); break; }
+        pthread_mutex_unlock(&async_lock_);
+        sink->SetStatus(WBEM_STATUS_COMPLETE, final_hr, nullptr, nullptr);
+        sink->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI PutClass(IWbemClassObject *, LONG flags, IWbemContext *, IWbemCallResult **res) override
+    {
+        if (res) *res = (flags & WBEM_FLAG_RETURN_IMMEDIATELY) ? new CallResult(WBEM_E_ACCESS_DENIED, nullptr, nullptr) : nullptr;
+        return (res && (flags & WBEM_FLAG_RETURN_IMMEDIATELY)) ? S_OK : WBEM_E_ACCESS_DENIED;
+    }
+    HRESULT WINAPI PutClassAsync(IWbemClassObject *, LONG, IWbemContext *, IWbemObjectSink *sink) override
+    {
+        if (!sink) return WBEM_E_INVALID_PARAMETER;
+        sink->AddRef(); sink->SetStatus(WBEM_STATUS_COMPLETE, WBEM_E_ACCESS_DENIED, nullptr, nullptr); sink->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI DeleteClass(BSTR, LONG flags, IWbemContext *, IWbemCallResult **res) override
+    {
+        if (res) *res = (flags & WBEM_FLAG_RETURN_IMMEDIATELY) ? new CallResult(WBEM_E_ACCESS_DENIED, nullptr, nullptr) : nullptr;
+        return (res && (flags & WBEM_FLAG_RETURN_IMMEDIATELY)) ? S_OK : WBEM_E_ACCESS_DENIED;
+    }
+    HRESULT WINAPI DeleteClassAsync(BSTR, LONG, IWbemContext *, IWbemObjectSink *sink) override
+    {
+        if (!sink) return WBEM_E_INVALID_PARAMETER;
+        sink->AddRef(); sink->SetStatus(WBEM_STATUS_COMPLETE, WBEM_E_ACCESS_DENIED, nullptr, nullptr); sink->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI CreateClassEnum(BSTR, LONG, IWbemContext *, IEnumWbemClassObject **e) override { if (e) *e = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateClassEnumAsync(BSTR, LONG, IWbemContext *, IWbemObjectSink *sink) override
+    {
+        if (!sink) return WBEM_E_INVALID_PARAMETER;
+        sink->AddRef(); sink->SetStatus(WBEM_STATUS_COMPLETE, WBEM_E_NOT_SUPPORTED, nullptr, nullptr); sink->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI PutInstance(IWbemClassObject *, LONG flags, IWbemContext *, IWbemCallResult **res) override
+    {
+        if (res) *res = (flags & WBEM_FLAG_RETURN_IMMEDIATELY) ? new CallResult(WBEM_E_ACCESS_DENIED, nullptr, nullptr) : nullptr;
+        return (res && (flags & WBEM_FLAG_RETURN_IMMEDIATELY)) ? S_OK : WBEM_E_ACCESS_DENIED;
+    }
+    HRESULT WINAPI PutInstanceAsync(IWbemClassObject *, LONG, IWbemContext *, IWbemObjectSink *sink) override
+    {
+        if (!sink) return WBEM_E_INVALID_PARAMETER;
+        sink->AddRef(); sink->SetStatus(WBEM_STATUS_COMPLETE, WBEM_E_ACCESS_DENIED, nullptr, nullptr); sink->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI DeleteInstance(BSTR, LONG flags, IWbemContext *, IWbemCallResult **res) override
+    {
+        if (res) *res = (flags & WBEM_FLAG_RETURN_IMMEDIATELY) ? new CallResult(WBEM_E_ACCESS_DENIED, nullptr, nullptr) : nullptr;
+        return (res && (flags & WBEM_FLAG_RETURN_IMMEDIATELY)) ? S_OK : WBEM_E_ACCESS_DENIED;
+    }
+    HRESULT WINAPI DeleteInstanceAsync(BSTR, LONG, IWbemContext *, IWbemObjectSink *sink) override
+    {
+        if (!sink) return WBEM_E_INVALID_PARAMETER;
+        sink->AddRef(); sink->SetStatus(WBEM_STATUS_COMPLETE, WBEM_E_ACCESS_DENIED, nullptr, nullptr); sink->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI CreateInstanceEnum(BSTR cls, LONG, IWbemContext *, IEnumWbemClassObject **e) override
     {
         if (!e || !cls) return WBEM_E_INVALID_PARAMETER;
         *e = nullptr;
@@ -851,8 +1841,17 @@ public:
         TT_TRACE("wmi: instances of %s\n", q.cls.c_str());
         return run(q, e);
     }
-    HRESULT WINAPI CreateInstanceEnumAsync(BSTR_, LONG, void *, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI ExecQuery(BSTR_ lang, BSTR_ text, LONG, void *, IEnumWbemClassObject_ **e) override
+    HRESULT WINAPI CreateInstanceEnumAsync(BSTR cls, LONG flags, IWbemContext *, IWbemObjectSink *sink) override
+    {
+        if (!sink || !cls) return WBEM_E_INVALID_PARAMETER;
+        query q; q.cls = u8(cls);
+        TT_TRACE("wmi: instances async of %s\n", q.cls.c_str());
+        std::vector<object> objs;
+        HRESULT hr = run_objects(q, objs);
+        deliver_async(sink, flags, hr, std::move(objs));
+        return S_OK;
+    }
+    HRESULT WINAPI ExecQuery(BSTR lang, BSTR text, LONG, IWbemContext *, IEnumWbemClassObject **e) override
     {
         if (!e || !text) return WBEM_E_INVALID_PARAMETER;
         *e = nullptr;
@@ -863,42 +1862,424 @@ public:
         if (!q.ok) { TT_TRACE("wmi: cannot parse query\n"); return WBEM_E_INVALID_QUERY; }
         return run(q, e);
     }
-    HRESULT WINAPI ExecQueryAsync(BSTR_, BSTR_, LONG, void *, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI ExecNotificationQuery(BSTR_, BSTR_, LONG, void *, IEnumWbemClassObject_ **e) override { if (e) *e = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI ExecNotificationQueryAsync(BSTR_, BSTR_, LONG, void *, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI ExecMethod(BSTR_, BSTR_, LONG, void *, IWbemClassObject_ *, IWbemClassObject_ **out, void **res) override { if (out) *out = nullptr; if (res) *res = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI ExecMethodAsync(BSTR_, BSTR_, LONG, void *, IWbemClassObject_ *, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI ExecQueryAsync(BSTR lang, BSTR text, LONG flags, IWbemContext *, IWbemObjectSink *sink) override
+    {
+        if (!sink || !text) return WBEM_E_INVALID_PARAMETER;
+        if (lang && !ieq(u8(lang), "WQL")) return WBEM_E_INVALID_QUERY_TYPE;
+        std::string t = u8(text);
+        TT_TRACE("wmi: async %s\n", t.c_str());
+        query q = parse_wql(t);
+        std::vector<object> objs;
+        HRESULT hr = q.ok ? run_objects(q, objs) : WBEM_E_INVALID_QUERY;
+        deliver_async(sink, flags, hr, std::move(objs));
+        return S_OK;
+    }
+    HRESULT WINAPI ExecNotificationQuery(BSTR, BSTR, LONG, IWbemContext *, IEnumWbemClassObject **e) override { if (e) *e = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI ExecNotificationQueryAsync(BSTR, BSTR, LONG, IWbemContext *, IWbemObjectSink *sink) override
+    {
+        if (!sink) return WBEM_E_INVALID_PARAMETER;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI ExecMethod(BSTR path, BSTR method, LONG flags, IWbemContext *, IWbemClassObject *, IWbemClassObject **out, IWbemCallResult **res) override
+    {
+        if (out) *out = nullptr;
+        if (res) *res = nullptr;
+        if (!path || !method) return WBEM_E_INVALID_PARAMETER;
+        bool semisync = (flags & WBEM_FLAG_RETURN_IMMEDIATELY) != 0 && res != nullptr;
+        if (semisync) { *res = new CallResult(WBEM_E_METHOD_NOT_IMPLEMENTED, nullptr, nullptr); return S_OK; }
+        return WBEM_E_METHOD_NOT_IMPLEMENTED;
+    }
+    HRESULT WINAPI ExecMethodAsync(BSTR path, BSTR method, LONG, IWbemContext *, IWbemClassObject *, IWbemObjectSink *sink) override
+    {
+        if (!sink || !path || !method) return WBEM_E_INVALID_PARAMETER;
+        sink->AddRef();
+        sink->SetStatus(WBEM_STATUS_COMPLETE, WBEM_E_METHOD_NOT_IMPLEMENTED, nullptr, nullptr);
+        sink->Release();
+        return S_OK;
+    }
 };
 
-class Locator final : public tt::Com<Locator, IWbemLocator_> {
+/* ------------------------------------------------------------------ IUnsecuredApartment / IWbemUnsecuredApartment */
+
+class SinkStub final : public tt::Com<SinkStub, IWbemObjectSink> {
+    IWbemObjectSink *inner_;
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemLocator_ }); }
-    HRESULT WINAPI ConnectServer(BSTR_ res, BSTR_ user, BSTR_ pw, BSTR_ locale, LONG flags, BSTR_ auth, void *ctx, IWbemServices_ **out) override
+    explicit SinkStub(IWbemObjectSink *s) : inner_(s) { inner_->AddRef(); }
+    ~SinkStub() { inner_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemObjectSink }); }
+    HRESULT WINAPI Indicate(LONG count, IWbemClassObject **objs) override { return inner_->Indicate(count, objs); }
+    HRESULT WINAPI SetStatus(LONG flags, HRESULT hr, BSTR param, IWbemClassObject *obj) override { return inner_->SetStatus(flags, hr, param, obj); }
+};
+
+class UnsecuredApartment final : public tt::Com<UnsecuredApartment, IWbemUnsecuredApartment> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IUnsecuredApartment, &IID_IWbemUnsecuredApartment });
+    }
+    HRESULT WINAPI CreateObjectStub(tt::IUnknown *object, tt::IUnknown **stub) override
+    {
+        if (!object || !stub) return WBEM_E_INVALID_PARAMETER;
+        *stub = nullptr;
+        IWbemObjectSink *sink = nullptr;
+        if (SUCCEEDED(object->QueryInterface(IID_IWbemObjectSink, (void **)&sink)) && sink) {
+            *stub = new SinkStub(sink);
+            sink->Release();
+            return S_OK;
+        }
+        object->AddRef();
+        *stub = object;
+        return S_OK;
+    }
+    HRESULT WINAPI CreateSinkStub(IWbemObjectSink *sink, DWORD flags, LPCWSTR reserved, IWbemObjectSink **stub) override
+    {
+        (void)flags;
+        if (!sink || !stub || reserved != nullptr) return WBEM_E_INVALID_PARAMETER;
+        *stub = new SinkStub(sink);
+        return S_OK;
+    }
+};
+
+/* ------------------------------------------------------------------ IWbemHiPerfEnum + IWbemRefresher / IWbemConfigureRefresher */
+
+class HiPerfEnum final : public tt::Com<HiPerfEnum, IWbemHiPerfEnum> {
+    struct item { LONG id; IWbemObjectAccess *obj; };
+    pthread_mutex_t lock_;
+    std::vector<item> items_;
+public:
+    HiPerfEnum() { init_recursive_mutex(&lock_); }
+    ~HiPerfEnum()
+    {
+        for (auto &it : items_) it.obj->Release();
+        pthread_mutex_destroy(&lock_);
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemHiPerfEnum }); }
+    HRESULT WINAPI AddObjects(LONG flags, ULONG count, LONG *ids, IWbemObjectAccess **objs) override
+    {
+        if (flags != 0 || (count && (!ids || !objs))) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        for (ULONG i = 0; i < count; i++) {
+            if (!objs[i]) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
+            bool dup = false;
+            for (const auto &it : items_) if (it.id == ids[i]) { dup = true; break; }
+            if (dup) { pthread_mutex_unlock(&lock_); return WBEM_E_FAILED; }
+            objs[i]->AddRef();
+            items_.push_back({ ids[i], objs[i] });
+        }
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI RemoveObjects(LONG flags, ULONG count, LONG *ids) override
+    {
+        if (flags != 0 || (count && !ids)) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        for (ULONG i = 0; i < count; i++) {
+            for (auto it = items_.begin(); it != items_.end(); ++it) {
+                if (it->id == ids[i]) { it->obj->Release(); items_.erase(it); break; }
+            }
+        }
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetObjects(LONG flags, ULONG count, IWbemObjectAccess **objs, ULONG *returned) override
+    {
+        if (flags != 0 || !returned || (count && !objs)) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        ULONG n = (ULONG)items_.size();
+        *returned = n;
+        if (count < n) { pthread_mutex_unlock(&lock_); return WBEM_E_BUFFER_TOO_SMALL; }
+        for (ULONG i = 0; i < n; i++) { items_[i].obj->AddRef(); objs[i] = items_[i].obj; }
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI RemoveAll(LONG flags) override
+    {
+        if (flags != 0) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        for (auto &it : items_) it.obj->Release();
+        items_.clear();
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+};
+
+class Refresher final : public tt::Com<Refresher, IWbemRefresher> {
+    struct obj_entry { LONG id; IWbemServices *ns; std::u16string path; IWbemClassObject *obj; };
+    struct enum_entry { LONG id; IWbemServices *ns; std::u16string cls; HiPerfEnum *en; };
+    struct child_entry { LONG id; IWbemRefresher *child; };
+
+    /* Tear-off member for IWbemConfigureRefresher (no multiple inheritance across the COM ABI) */
+    class ConfigureTearOff final : public IWbemConfigureRefresher {
+        Refresher *o_;
+    public:
+        explicit ConfigureTearOff(Refresher *o) : o_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return o_->AddRef(); }
+        ULONG WINAPI Release() override { return o_->Release(); }
+        HRESULT WINAPI AddObjectByPath(IWbemServices *ns, LPCWSTR path, LONG flags, IWbemContext *ctx, IWbemClassObject **out, LONG *id) override
+        { return o_->add_object_by_path(ns, path, flags, ctx, out, id); }
+        HRESULT WINAPI AddObjectByTemplate(IWbemServices *ns, IWbemClassObject *tmpl, LONG flags, IWbemContext *ctx, IWbemClassObject **out, LONG *id) override
+        { return o_->add_object_by_template(ns, tmpl, flags, ctx, out, id); }
+        HRESULT WINAPI AddRefresher(IWbemRefresher *refresher, LONG flags, LONG *id) override
+        { return o_->add_refresher(refresher, flags, id); }
+        HRESULT WINAPI Remove(LONG id, LONG flags) override
+        { return o_->remove_item(id, flags); }
+        HRESULT WINAPI AddEnum(IWbemServices *ns, LPCWSTR cls, LONG flags, IWbemContext *ctx, IWbemHiPerfEnum **out, LONG *id) override
+        { return o_->add_enum(ns, cls, flags, ctx, out, id); }
+    };
+
+    ConfigureTearOff cfg_{ this };
+    pthread_mutex_t lock_;
+    LONG next_id_ = 1;
+    std::vector<obj_entry> objs_;
+    std::vector<enum_entry> enums_;
+    std::vector<child_entry> children_;
+
+    static HRESULT populate_hiperf(IWbemServices *ns, const std::u16string &cls, HiPerfEnum *he)
+    {
+        IEnumWbemClassObject *e = nullptr;
+        BSTR bcls = bstr(cls);
+        HRESULT hr = ns->CreateInstanceEnum(bcls, 0, nullptr, &e);
+        tt_SysFreeString(bcls);
+        if (FAILED(hr) || !e) return FAILED(hr) ? hr : WBEM_E_FAILED;
+        he->RemoveAll(0);
+        LONG idx = 1;
+        for (;;) {
+            IWbemClassObject *co = nullptr; ULONG got = 0;
+            HRESULT nhr = e->Next(0, 1, &co, &got);
+            if (FAILED(nhr) || got == 0 || !co) break;
+            IWbemObjectAccess *acc = nullptr;
+            if (SUCCEEDED(co->QueryInterface(IID_IWbemObjectAccess, (void **)&acc)) && acc) {
+                LONG id = idx++;
+                he->AddObjects(0, 1, &id, &acc);
+                acc->Release();
+            }
+            co->Release();
+            if (nhr == WBEM_S_FALSE) break;
+        }
+        e->Release();
+        return S_OK;
+    }
+
+public:
+    Refresher() { init_recursive_mutex(&lock_); }
+    ~Refresher()
+    {
+        for (auto &e : objs_) { e.ns->Release(); e.obj->Release(); }
+        for (auto &e : enums_) { e.ns->Release(); e.en->Release(); }
+        for (auto &e : children_) { e.child->Release(); }
+        pthread_mutex_destroy(&lock_);
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IWbemConfigureRefresher) {
+            AddRef();
+            *out = static_cast<IWbemConfigureRefresher *>(&cfg_);
+            return S_OK;
+        }
+        return qi(iid, out, { &IID_IWbemRefresher });
+    }
+
+    HRESULT add_object_by_path(IWbemServices *ns, LPCWSTR path, LONG flags, IWbemContext *ctx, IWbemClassObject **out, LONG *id)
+    {
+        (void)flags;
+        if (!ns || !path || !*path || !out) return WBEM_E_INVALID_PARAMETER;
+        *out = nullptr;
+        BSTR bp = tt_SysAllocString(path);
+        IWbemClassObject *co = nullptr;
+        HRESULT hr = ns->GetObject(bp, 0, ctx, &co, nullptr);
+        tt_SysFreeString(bp);
+        if (FAILED(hr) || !co) return FAILED(hr) ? hr : WBEM_E_NOT_FOUND;
+        pthread_mutex_lock(&lock_);
+        LONG new_id = next_id_++;
+        ns->AddRef();
+        co->AddRef();   /* refresher keeps one ref, caller receives the original ref */
+        objs_.push_back({ new_id, ns, std::u16string((const char16_t *)path), co });
+        pthread_mutex_unlock(&lock_);
+        *out = co;
+        if (id) *id = new_id;
+        return S_OK;
+    }
+
+    HRESULT add_object_by_template(IWbemServices *ns, IWbemClassObject *tmpl, LONG flags, IWbemContext *ctx, IWbemClassObject **out, LONG *id)
+    {
+        if (!ns || !tmpl || !out) return WBEM_E_INVALID_PARAMETER;
+        *out = nullptr;
+        VARIANT rp; tt_VariantInit(&rp);
+        HRESULT hr = tmpl->Get((LPCWSTR)u"__RELPATH", 0, &rp, nullptr, nullptr);
+        if (SUCCEEDED(hr) && rp.vt == VT_BSTR && rp.bstrVal && *rp.bstrVal) {
+            hr = add_object_by_path(ns, rp.bstrVal, flags, ctx, out, id);
+            tt_VariantClear(&rp);
+            return hr;
+        }
+        tt_VariantClear(&rp);
+        /* fallback: clone template directly */
+        IWbemClassObject *clone = nullptr;
+        hr = tmpl->Clone(&clone);
+        if (FAILED(hr) || !clone) return FAILED(hr) ? hr : WBEM_E_FAILED;
+        pthread_mutex_lock(&lock_);
+        LONG new_id = next_id_++;
+        ns->AddRef(); clone->AddRef();
+        objs_.push_back({ new_id, ns, u"", clone });
+        pthread_mutex_unlock(&lock_);
+        *out = clone;
+        if (id) *id = new_id;
+        return S_OK;
+    }
+
+    HRESULT add_refresher(IWbemRefresher *child, LONG flags, LONG *id)
+    {
+        (void)flags;
+        if (!child || child == static_cast<IWbemRefresher *>(this)) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        LONG new_id = next_id_++;
+        child->AddRef();
+        children_.push_back({ new_id, child });
+        pthread_mutex_unlock(&lock_);
+        if (id) *id = new_id;
+        return S_OK;
+    }
+
+    HRESULT add_enum(IWbemServices *ns, LPCWSTR cls, LONG flags, IWbemContext *ctx, IWbemHiPerfEnum **out, LONG *id)
+    {
+        (void)flags; (void)ctx;
+        if (!ns || !cls || !*cls || !out) return WBEM_E_INVALID_PARAMETER;
+        *out = nullptr;
+        HiPerfEnum *he = new HiPerfEnum();
+        std::u16string scls((const char16_t *)cls);
+        HRESULT hr = populate_hiperf(ns, scls, he);
+        if (FAILED(hr)) { he->Release(); return hr; }
+        pthread_mutex_lock(&lock_);
+        LONG new_id = next_id_++;
+        ns->AddRef(); he->AddRef();
+        enums_.push_back({ new_id, ns, std::move(scls), he });
+        pthread_mutex_unlock(&lock_);
+        *out = he;
+        if (id) *id = new_id;
+        return S_OK;
+    }
+
+    HRESULT remove_item(LONG id, LONG flags)
+    {
+        (void)flags;
+        pthread_mutex_lock(&lock_);
+        for (auto it = objs_.begin(); it != objs_.end(); ++it) {
+            if (it->id == id) { it->ns->Release(); it->obj->Release(); objs_.erase(it); pthread_mutex_unlock(&lock_); return S_OK; }
+        }
+        for (auto it = enums_.begin(); it != enums_.end(); ++it) {
+            if (it->id == id) { it->ns->Release(); it->en->Release(); enums_.erase(it); pthread_mutex_unlock(&lock_); return S_OK; }
+        }
+        for (auto it = children_.begin(); it != children_.end(); ++it) {
+            if (it->id == id) { it->child->Release(); children_.erase(it); pthread_mutex_unlock(&lock_); return S_OK; }
+        }
+        pthread_mutex_unlock(&lock_);
+        return WBEM_S_FALSE;
+    }
+
+    HRESULT WINAPI Refresh(LONG flags) override
+    {
+        if (flags != WBEM_FLAG_REFRESH_AUTO_RECONNECT && flags != WBEM_FLAG_REFRESH_NO_AUTO_RECONNECT)
+            return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        for (auto &e : objs_) {
+            if (e.path.empty()) continue;
+            BSTR bp = bstr(e.path);
+            IWbemClassObject *fresh = nullptr;
+            HRESULT hr = e.ns->GetObject(bp, 0, nullptr, &fresh, nullptr);
+            tt_SysFreeString(bp);
+            if (SUCCEEDED(hr) && fresh) {
+                /* update every property on e.obj in-place so caller's existing pointer + handles stay valid */
+                if (SUCCEEDED(fresh->BeginEnumeration(0))) {
+                    BSTR pn = nullptr; VARIANT v; LONG cim = 0;
+                    while (fresh->Next(0, &pn, &v, &cim, nullptr) == S_OK) {
+                        if (pn) { e.obj->Put(pn, 0, &v, cim); tt_SysFreeString(pn); pn = nullptr; }
+                        tt_VariantClear(&v);
+                    }
+                    fresh->EndEnumeration();
+                }
+                fresh->Release();
+            }
+        }
+        for (auto &e : enums_) populate_hiperf(e.ns, e.cls, e.en);
+        for (auto &e : children_) e.child->Refresh(flags);
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+};
+
+/* ------------------------------------------------------------------ IWbemLocator */
+
+class Locator final : public tt::Com<Locator, IWbemLocator> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemLocator }); }
+    HRESULT WINAPI ConnectServer(BSTR res, BSTR user, BSTR pw, BSTR locale, LONG flags, BSTR auth, IWbemContext *ctx, IWbemServices **out) override
     {
         (void)user; (void)pw; (void)locale; (void)flags; (void)auth; (void)ctx;
         if (!out || !res) return WBEM_E_INVALID_PARAMETER;
         *out = nullptr;
         std::string ns = u8(res);
+        for (char &c : ns) if (c == '/') c = '\\';
         /* "ROOT\CIMV2", "\\.\root\cimv2", "\\HOST\root\cimv2" */
         if (!ns.compare(0, 2, "\\\\")) { size_t s = ns.find('\\', 2); ns = s == std::string::npos ? "" : ns.substr(s + 1); }
+        while (!ns.empty() && ns.front() == '\\') ns.erase(ns.begin());
         TT_TRACE("wmi: connect %s\n", ns.c_str());
-        bool cimv2 = ieq(ns, "root\\cimv2") || ieq(ns, "root/cimv2");
-        if (!cimv2 && !ieq(ns, "root\\wmi") && !ieq(ns, "root\\SecurityCenter2") && !ieq(ns, "root\\SecurityCenter") && !ieq(ns, "root")) return WBEM_E_INVALID_NAMESPACE;
-        *out = new Services(cimv2);
+        bool cimv2 = ieq(ns, "root\\cimv2");
+        if (!cimv2 && !ieq(ns, "root\\wmi") && !ieq(ns, "root\\SecurityCenter2") && !ieq(ns, "root\\SecurityCenter") && !ieq(ns, "root"))
+            return WBEM_E_INVALID_NAMESPACE;
+        *out = new Services(cimv2, cimv2 ? "ROOT\\CIMV2" : ns);
         return S_OK;
     }
 };
 
-HRESULT create_locator(const GUID &iid, void **out)
+template <class T>
+HRESULT create_com(const GUID &iid, void **out)
 {
-    Locator *l = new Locator();
-    HRESULT hr = l->QueryInterface(iid, out);
-    l->Release();
+    if (!out) return E_POINTER;
+    T *obj = new T();
+    HRESULT hr = obj->QueryInterface(iid, out);
+    obj->Release();
     return hr;
 }
+HRESULT create_empty_class_object(const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    object o; o.genus = WBEM_GENUS_CLASS;
+    ClassObject *obj = new ClassObject(std::move(o));
+    HRESULT hr = obj->QueryInterface(iid, out);
+    obj->Release();
+    return hr;
 }
-TT_COM_CLASS(WbemLocator, CLSID_WbemLocator_, create_locator)
-TT_COM_CLASS(WbemAdministrativeLocator, CLSID_WbemAdministrativeLocator_, create_locator)
+} // anonymous namespace
+
+TT_COM_CLASS(WbemLocator, CLSID_WbemLocator, create_com<Locator>)
+TT_COM_CLASS(WbemAdministrativeLocator, CLSID_WbemAdministrativeLocator, create_com<Locator>)
+TT_COM_CLASS(WbemContext, CLSID_WbemContext, create_com<Context>)
+TT_COM_CLASS(WbemRefresher, CLSID_WbemRefresher, create_com<Refresher>)
+TT_COM_CLASS(UnsecuredApartment, CLSID_UnsecuredApartment, create_com<UnsecuredApartment>)
+TT_COM_CLASS(WbemClassObject, CLSID_WbemClassObject, create_empty_class_object)
+
+HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+static WINAPI HRESULT tt_wbemprox_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!clsid || !iid) return E_INVALIDARG;
+    if (!(*clsid == CLSID_WbemLocator) && !(*clsid == CLSID_WbemAdministrativeLocator) &&
+        !(*clsid == CLSID_WbemContext) && !(*clsid == CLSID_WbemRefresher) &&
+        !(*clsid == CLSID_UnsecuredApartment) && !(*clsid == CLSID_WbemClassObject))
+        return (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE */
+    return tt_com_builtin_class_object(*clsid, *iid, out);
+}
+static WINAPI HRESULT tt_wbemprox_DllCanUnloadNow(void) { return S_FALSE; }
+static WINAPI HRESULT tt_wbemprox_DllRegisterServer(void) { return S_OK; }
+
+TT_EXPORTS("wbemprox", wbemprox,
+    { "DllGetClassObject", (void *)tt_wbemprox_DllGetClassObject },
+    { "DllCanUnloadNow", (void *)tt_wbemprox_DllCanUnloadNow },
+    { "DllRegisterServer", (void *)tt_wbemprox_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_wbemprox_DllRegisterServer })
 
 /* ------------------------------------------------------------------ SMBIOS (GetSystemFirmwareTable 'RSMB') */
 
