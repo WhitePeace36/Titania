@@ -393,7 +393,9 @@ static void test_cfgmgr32(void)
     HKEY key;
     CHECK(CM_Open_Class_Key_ExW((GUID *)&GUID_DEVCLASS_HIDCLASS, NULL, KEY_READ, RegDisposition_OpenAlways, &key, 0, NULL) == CR_SUCCESS);
     RegCloseKey(key);
-    CHECK(CM_Open_Class_Key_ExW((GUID *)&GUID_DEVCLASS_HIDCLASS, L"NoSuchSubkey", KEY_READ, RegDisposition_OpenExisting, &key, 0, NULL) == CR_NO_SUCH_REGISTRY_KEY);
+    /* pszClassName is not a registry subkey on Windows; test OpenExisting on an absent class GUID */
+    static const GUID no_class = { 0xdeadbeef, 0x1111, 0x2222, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+    CHECK(CM_Open_Class_Key_ExW((GUID *)&no_class, NULL, KEY_READ, RegDisposition_OpenExisting, &key, 0, NULL) == CR_NO_SUCH_REGISTRY_KEY);
 }
 
 /* ------------------------------------------------------------------ hid.dll on devices */

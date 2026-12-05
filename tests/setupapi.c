@@ -4,7 +4,9 @@
  *   file queues and their callbacks, SetupInstallFromInfSection (CopyFiles from files and from the cabinet a tag file
  *   names, DelFiles, RenFiles, AddReg, DelReg, RegisterDlls), SetupIterateCabinet, SetupCopyOEMInf, OS components;
  *   advpack (IsNTAdmin, GetVersionFromFileEx), sfc, regsvr32.exe, WOW64 file-system redirection.
- * It writes only under C:\setupapi_test, %windir%\inf\oem*.inf it made, and HKCU\Software\TitaniaSetupapiTest.
+ * It writes only under C:\setupapi_test, %windir%\inf\oem*.inf it made, HKCU\Software\TitaniaSetupapiTest,
+ * and temporary synthetic HKLM\SYSTEM\CurrentControlSet\{Enum\ROOT\TITANIA_*,Control\DeviceClasses\{11223344-...}}
+ * keys that are cleaned up before exit.
  * Prints SETUPAPI OK. */
 #include <windows.h>
 #include <setupapi.h>
@@ -783,6 +785,14 @@ static void test_set_device_property(void)
     SetupDiDestroyDeviceInfoList(set);
 }
 
+static DWORD WINAPI destroy_race_thread(LPVOID p)
+{
+    HDEVINFO h = (HDEVINFO)p;
+    SP_DEVINSTALL_PARAMS_A ip = { sizeof ip };
+    SetupDiGetDeviceInstallParamsA(h, NULL, &ip);
+    return SetupDiDestroyDeviceInfoList(h) ? 1 : 0;
+}
+
 static void test_devenum_cfgmgr32(void)
 {
     HMODULE cm = LoadLibraryA("cfgmgr32.dll");
@@ -893,6 +903,7 @@ static void test_devenum_cfgmgr32(void)
             CHECK(CM_Connect_MachineA(unc, &mh) == CR_SUCCESS && mh == NULL);
         }
         CHECK(CM_Connect_MachineA("\\\\remote-nope", &mh) == CR_ACCESS_DENIED && mh == NULL);
+        CHECK(CM_Connect_MachineA("\\\\", &mh) == CR_ACCESS_DENIED && mh == NULL);
         CHECK(CM_Connect_MachineA(NULL, NULL) == CR_INVALID_POINTER);
         CHECK(CM_Disconnect_Machine(NULL) == CR_SUCCESS);
         CHECK(CM_Disconnect_Machine(bogus) == CR_ACCESS_DENIED);
@@ -955,6 +966,23 @@ static void test_devenum_cfgmgr32(void)
         CHECK(CM_Get_Class_Key_Name_ExA((GUID *)&g_hid, kn, &l, 0, bogus) == CR_ACCESS_DENIED);
 
         HKEY k = NULL;
+        /* M5: OpenExisting works on fresh prefix for built-in classes and root Class key */
+        CHECK(CM_Open_Class_KeyW(NULL, NULL, KEY_READ, RegDisposition_OpenExisting, &k, CM_OPEN_CLASS_KEY_INSTALLER) == CR_SUCCESS && k);
+        if (k) { RegCloseKey(k); k = NULL; }
+        CHECK(CM_Open_Class_KeyW((GUID *)&g_hid, NULL, KEY_READ, RegDisposition_OpenExisting, &k, CM_OPEN_CLASS_KEY_INSTALLER) == CR_SUCCESS && k);
+        if (k) { RegCloseKey(k); k = NULL; }
+        CHECK(CM_Open_Class_KeyW((GUID *)&g_bad, NULL, KEY_READ, RegDisposition_OpenExisting, &k, CM_OPEN_CLASS_KEY_INSTALLER) == CR_NO_SUCH_REGISTRY_KEY && !k);
+        /* H3: pszClassName never appends subkeys and rejects path injection */
+        CHECK(CM_Open_Class_KeyW((GUID *)&g_hid, L"..\\..\\evil", KEY_READ, RegDisposition_OpenExisting, &k, CM_OPEN_CLASS_KEY_INSTALLER) == CR_INVALID_DATA && !k);
+        CHECK(CM_Open_Class_KeyW((GUID *)&g_hid, L"sub\\key", KEY_READ, RegDisposition_OpenExisting, &k, CM_OPEN_CLASS_KEY_INSTALLER) == CR_INVALID_DATA && !k);
+        CHECK(CM_Open_Class_KeyW(NULL, L"HIDClass", KEY_READ, RegDisposition_OpenExisting, &k, CM_OPEN_CLASS_KEY_INSTALLER) == CR_INVALID_DATA && !k);
+        CHECK(CM_Open_Class_KeyW((GUID *)&g_hid, L"HIDClass", KEY_READ, RegDisposition_OpenExisting, &k, CM_OPEN_CLASS_KEY_INSTALLER) == CR_SUCCESS && k);
+        if (k) { RegCloseKey(k); k = NULL; }
+        {
+            HKEY rootk = SetupDiOpenClassRegKeyExW(NULL, KEY_READ, DIOCR_INSTALLER, NULL, NULL);
+            CHECK(rootk != INVALID_HANDLE_VALUE);
+            if (rootk != INVALID_HANDLE_VALUE) RegCloseKey(rootk);
+        }
         CHECK(CM_Open_Class_KeyA((GUID *)&g_hid, NULL, KEY_READ, RegDisposition_OpenAlways, &k, CM_OPEN_CLASS_KEY_INSTALLER) == CR_SUCCESS && k);
         if (k) RegCloseKey(k);
         CHECK(CM_Open_Class_KeyW((GUID *)&g_hid, NULL, KEY_READ, RegDisposition_OpenAlways, &k, CM_OPEN_CLASS_KEY_INSTALLER) == CR_SUCCESS && k);
@@ -970,6 +998,28 @@ static void test_devenum_cfgmgr32(void)
         CHECK(CM_Get_Class_Registry_PropertyA((GUID *)&g_hid, CM_CRP_EXCLUSIVE, &rtype, &got, &sz, 0, NULL) == CR_SUCCESS && rtype == REG_DWORD && got == 1 && sz == 4);
         sz = sizeof got; got = 0;
         CHECK(CM_Get_Class_Registry_PropertyW((GUID *)&g_hid, CM_CRP_EXCLUSIVE, &rtype, &got, &sz, 0, NULL) == CR_SUCCESS && got == 1);
+        /* L3: Exclusive class property returns DEVPROP_TYPE_BOOLEAN (1 byte: 0xFF) via DEVPKEY */
+        static const DEVPROPKEY k_cls_excl = { { 0x4321918b, 0xf69e, 0x470d, { 0xa5, 0xde, 0x4d, 0x88, 0xc7, 0x5a, 0xd2, 0x4b } }, 28 };
+        CONFIGRET (WINAPI *pClsPropEx0)(const GUID *, const DEVPROPKEY *, DEVPROPTYPE *, BYTE *, ULONG *, ULONG, HMACHINE) = (void *)GetProcAddress(cm, "CM_Get_Class_Property_ExW");
+        if (pClsPropEx0) {
+            DEVPROPTYPE pt = 0; BYTE bv = 0; ULONG bsz = sizeof bv;
+            CHECK(pClsPropEx0(&g_hid, &k_cls_excl, &pt, &bv, &bsz, 0, NULL) == CR_SUCCESS && pt == DEVPROP_TYPE_BOOLEAN && bsz == 1 && bv == 0xFF);
+            /* M3: buf == NULL && size > 0 -> CR_INVALID_POINTER */
+            bsz = 4;
+            CHECK(pClsPropEx0(&g_hid, &k_cls_excl, &pt, NULL, &bsz, 0, NULL) == CR_INVALID_POINTER);
+        }
+        /* M3: buf == NULL && len > 0 -> CR_INVALID_POINTER */
+        sz = 4;
+        CHECK(CM_Get_Class_Registry_PropertyA((GUID *)&g_hid, CM_CRP_EXCLUSIVE, &rtype, NULL, &sz, 0, NULL) == CR_INVALID_POINTER);
+        /* H5: REG_MULTI_SZ class registry property round-trip with embedded NULs */
+        {
+            const char msz[] = "fltA\0fltB\0";
+            char mbuf[64]; ULONG msz_len = sizeof mbuf;
+            CHECK(CM_Set_Class_Registry_PropertyA((GUID *)&g_hid, CM_CRP_UPPERFILTERS, msz, sizeof msz, 0, NULL) == CR_SUCCESS);
+            CHECK(CM_Get_Class_Registry_PropertyA((GUID *)&g_hid, CM_CRP_UPPERFILTERS, &rtype, mbuf, &msz_len, 0, NULL) == CR_SUCCESS &&
+                  rtype == REG_MULTI_SZ && msz_len == sizeof msz && !memcmp(mbuf, msz, sizeof msz));
+            CHECK(CM_Set_Class_Registry_PropertyW((GUID *)&g_hid, CM_CRP_UPPERFILTERS, NULL, 0, 0, NULL) == CR_SUCCESS);
+        }
         CHECK(CM_Set_Class_Registry_PropertyW((GUID *)&g_hid, CM_CRP_EXCLUSIVE, NULL, 0, 0, NULL) == CR_SUCCESS);
         sz = sizeof got;
         CHECK(CM_Get_Class_Registry_PropertyA((GUID *)&g_hid, CM_CRP_EXCLUSIVE, &rtype, &got, &sz, 0, NULL) == CR_NO_SUCH_VALUE);
@@ -1002,8 +1052,40 @@ static void test_devenum_cfgmgr32(void)
         CHECK(CM_Locate_DevNode_ExA(&dn, NULL, 0, bogus) == CR_ACCESS_DENIED);
         CHECK(CM_Create_DevNodeA(&dn, "ROOT\\TITANIA_CM_TEST\\0001", root, 0) == CR_SUCCESS && dn);
         CHECK(CM_Create_DevNodeA(&dn2, "ROOT\\TITANIA_CM_TEST\\0001", root, 0) == CR_ALREADY_SUCH_DEVNODE);
+        /* H3: strict device instance ID validation rejects path injection / extra backslashes / control chars */
+        CHECK(CM_Create_DevNodeA(&dn2, "ROOT\\..\\0001", root, 0) == CR_INVALID_DEVICE_ID);
+        CHECK(CM_Create_DevNodeA(&dn2, "ROOT\\A\\B\\C", root, 0) == CR_INVALID_DEVICE_ID);
+        CHECK(CM_Create_DevNodeA(&dn2, "ROOT\\BAD,ID\\0001", root, 0) == CR_INVALID_DEVICE_ID);
+        CHECK(CM_Create_DevNodeA(&dn2, "ROOT\\BAD\x01\\0001", root, 0) == CR_INVALID_DEVICE_ID);
+        CHECK(CM_Create_DevNodeA(&dn2, "ROOT\\\\0001", root, 0) == CR_INVALID_DEVICE_ID);
+        CHECK(CM_Create_DevNodeA(&dn2, "..\\EVIL", root, CM_CREATE_DEVNODE_GENERATE_ID) == CR_INVALID_DEVICE_ID);
         CHECK(CM_Create_DevNode_ExW(&dn2, L"TITANIA_GEN", root, CM_CREATE_DEVNODE_GENERATE_ID, NULL) == CR_SUCCESS && dn2);
         CHECK(CM_Create_DevNode_ExA(&dn2, "ROOT\\BAD\\1", root, 0, bogus) == CR_ACCESS_DENIED);
+        /* M1: phantom devnode + FILTER_PRESENT + DONOTGENERATE + FILTER_ENUMERATOR NULL/empty/nonexistent */
+        {
+            DEVINST dn_ph = 0;
+            CHECK(CM_Create_DevNodeA(&dn_ph, "ROOT\\TITANIA_PHANTOM\\0001", root, CM_CREATE_DEVNODE_PHANTOM) == CR_SUCCESS && dn_ph);
+            ULONG sz_all = 0, sz_pres = 0, sz_dng = 0, sz_none = 0;
+            CHECK(CM_Get_Device_ID_List_SizeA(&sz_all, "ROOT", CM_GETIDLIST_FILTER_ENUMERATOR) == CR_SUCCESS);
+            CHECK(CM_Get_Device_ID_List_SizeA(&sz_pres, "ROOT", CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT) == CR_SUCCESS);
+            CHECK(sz_all > sz_pres);
+            CHECK(CM_Get_Device_ID_List_SizeA(&sz_dng, "ROOT", CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT | CM_GETIDLIST_DONOTGENERATE) == CR_SUCCESS && sz_dng == sz_pres);
+            CHECK(CM_Get_Device_ID_List_SizeA(&sz_none, NULL, CM_GETIDLIST_FILTER_ENUMERATOR) == CR_INVALID_POINTER);
+            CHECK(CM_Get_Device_ID_List_SizeA(&sz_none, "", CM_GETIDLIST_FILTER_ENUMERATOR) == CR_NO_SUCH_VALUE);
+            CHECK(CM_Get_Device_ID_List_SizeA(&sz_none, "NO_SUCH_ENUM_TITANIA", CM_GETIDLIST_FILTER_ENUMERATOR) == CR_SUCCESS && sz_none == 1);
+            char *la = calloc(sz_all + 2, 1), *lp = calloc(sz_pres + 2, 1);
+            CHECK(CM_Get_Device_ID_ListA("ROOT", la, sz_all, CM_GETIDLIST_FILTER_ENUMERATOR) == CR_SUCCESS);
+            CHECK(CM_Get_Device_ID_ListA("ROOT", lp, sz_pres, CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT | CM_GETIDLIST_DONOTGENERATE) == CR_SUCCESS);
+            int in_all = 0, in_pres = 0;
+            for (const char *p = la; *p; p += strlen(p) + 1) if (!_stricmp(p, "ROOT\\TITANIA_PHANTOM\\0001")) in_all = 1;
+            for (const char *p = lp; *p; p += strlen(p) + 1) if (!_stricmp(p, "ROOT\\TITANIA_PHANTOM\\0001")) in_pres = 1;
+            CHECK(in_all && !in_pres);
+            free(la); free(lp);
+            /* FILTER_CLASS & FILTER_SERVICE */
+            ULONG sz_cls = 0, sz_svc = 0;
+            CHECK(CM_Get_Device_ID_List_SizeA(&sz_cls, "{4d36e97d-e325-11ce-bfc1-08002be10318}", CM_GETIDLIST_FILTER_CLASS) == CR_SUCCESS && sz_cls > 2);
+            CHECK(CM_Get_Device_ID_List_SizeA(&sz_svc, "NO_SUCH_SVC_TITANIA", CM_GETIDLIST_FILTER_SERVICE) == CR_SUCCESS && sz_svc == 1);
+        }
         CHECK(CM_Get_Parent_Ex(&parent, dn, 0, NULL) == CR_SUCCESS && parent == root);
         CHECK(CM_Get_Device_ID_Size_Ex(&idlen, dn, 0, NULL) == CR_SUCCESS && idlen == strlen("ROOT\\TITANIA_CM_TEST\\0001"));
         CHECK(CM_Get_Device_ID_ExA(dn, idbuf, sizeof idbuf, 0, NULL) == CR_SUCCESS && !strcmp(idbuf, "ROOT\\TITANIA_CM_TEST\\0001"));
@@ -1027,6 +1109,17 @@ static void test_devenum_cfgmgr32(void)
             ULONG rt = 0, blen = sizeof idbuf;
             CHECK(CM_Set_DevNode_Registry_Property_ExA(dn, CM_DRP_FRIENDLYNAME, fn, (ULONG)strlen(fn) + 1, 0, NULL) == CR_SUCCESS);
             CHECK(CM_Get_DevNode_Registry_Property_ExA(dn, CM_DRP_FRIENDLYNAME, &rt, idbuf, &blen, 0, NULL) == CR_SUCCESS && rt == REG_SZ && !strcmp(idbuf, fn));
+            /* M3: buf == NULL && len > 0 -> CR_INVALID_POINTER */
+            blen = 16;
+            CHECK(CM_Get_DevNode_Registry_Property_ExA(dn, CM_DRP_FRIENDLYNAME, &rt, NULL, &blen, 0, NULL) == CR_INVALID_POINTER);
+            /* H5: REG_MULTI_SZ round-trip (embedded NULs preserved) & huge size rejection */
+            const char msz[] = "up1\0up2\0";
+            char mbuf[64]; ULONG mlen = sizeof mbuf;
+            CHECK(CM_Set_DevNode_Registry_Property_ExA(dn, CM_DRP_UPPERFILTERS, msz, sizeof msz, 0, NULL) == CR_SUCCESS);
+            CHECK(CM_Get_DevNode_Registry_Property_ExA(dn, CM_DRP_UPPERFILTERS, &rt, mbuf, &mlen, 0, NULL) == CR_SUCCESS &&
+                  rt == REG_MULTI_SZ && mlen == sizeof msz && !memcmp(mbuf, msz, sizeof msz));
+            CHECK(CM_Set_DevNode_Registry_Property_ExA(dn, CM_DRP_FRIENDLYNAME, fn, 0x80000001u, 0, NULL) == CR_NO_SUCH_VALUE);
+            CHECK(CM_Set_DevNode_Registry_Property_ExA(dn, CM_DRP_UPPERFILTERS, NULL, 0, 0, NULL) == CR_SUCCESS);
             CHECK(CM_Set_DevNode_Registry_Property_ExA(dn, CM_DRP_FRIENDLYNAME, NULL, 0, 0, NULL) == CR_SUCCESS);
             blen = sizeof idbuf;
             CHECK(CM_Get_DevNode_Registry_Property_ExA(dn, CM_DRP_FRIENDLYNAME, &rt, idbuf, &blen, 0, NULL) == CR_NO_SUCH_VALUE);
@@ -1059,6 +1152,10 @@ static void test_devenum_cfgmgr32(void)
 
         GUID one[2]; DWORD got = 0;
         CHECK(SetupDiClassGuidsFromNameExA("HIDClass", one, 2, &got, NULL, NULL) && got == 1 && !memcmp(&one[0], &g_hid, sizeof g_hid));
+        /* M3: out == NULL && size > 0 fails instead of returning TRUE; req == NULL -> ERROR_INVALID_PARAMETER */
+        CHECK(!SetupDiClassGuidsFromNameExA("HIDClass", NULL, 10, &got, NULL, NULL) && GetLastError() == ERROR_INVALID_USER_BUFFER);
+        CHECK(!SetupDiClassGuidsFromNameExA("HIDClass", one, 2, NULL, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(!SetupDiClassGuidsFromNameExA("HIDClass", NULL, 0, &got, NULL, NULL) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && got == 1);
         CHECK(!SetupDiClassGuidsFromNameExW(L"HIDClass", one, 2, &got, L"\\\\other", NULL) && GetLastError() == ERROR_INVALID_MACHINENAME);
         char sbuf[128]; WCHAR wbuf[128];
         CHECK(SetupDiClassNameFromGuidExA(&g_hid, sbuf, sizeof sbuf, &got, NULL, NULL) && !strcmp(sbuf, "HIDClass"));
@@ -1074,6 +1171,30 @@ static void test_devenum_cfgmgr32(void)
         HDEVINFO set = SetupDiCreateDeviceInfoListExA(&g_sys, NULL, NULL, NULL);
         CHECK(set != INVALID_HANDLE_VALUE);
         CHECK(SetupDiCreateDeviceInfoListExA(&g_sys, NULL, "\\\\other", NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_MACHINENAME);
+        CHECK(SetupDiCreateDeviceInfoListExA(&g_sys, NULL, "\\\\", NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_MACHINENAME);
+
+        /* M4: unregistered SetupDiCreateDeviceInfo stays private to its HDEVINFO until SetupDiRegisterDeviceInfo */
+        {
+            SP_DEVINFO_DATA di_priv = { sizeof di_priv };
+            DEVINST dn_priv = 0;
+            CHECK(SetupDiCreateDeviceInfoA(set, "ROOT\\TITANIA_PRIV\\0000", &g_sys, "Private Node", NULL, 0, &di_priv));
+            CHECK(CM_Locate_DevNodeA(&dn_priv, "ROOT\\TITANIA_PRIV\\0000", 0) == CR_NO_SUCH_DEVNODE);
+            HDEVINFO other = SetupDiCreateDeviceInfoList(NULL, NULL);
+            SP_DEVINFO_DATA di_o = { sizeof di_o };
+            CHECK(!SetupDiOpenDeviceInfoA(other, "ROOT\\TITANIA_PRIV\\0000", NULL, 0, &di_o) && GetLastError() == ERROR_NO_SUCH_DEVINST);
+            CHECK(SetupDiRegisterDeviceInfo(set, &di_priv, 0, NULL, NULL, NULL));
+            CHECK(CM_Locate_DevNodeA(&dn_priv, "ROOT\\TITANIA_PRIV\\0000", 0) == CR_SUCCESS && dn_priv != 0);
+            CHECK(SetupDiOpenDeviceInfoA(other, "ROOT\\TITANIA_PRIV\\0000", NULL, 0, &di_o));
+            SetupDiDestroyDeviceInfoList(other);
+            CHECK(SetupDiDeleteDeviceInfo(set, &di_priv));
+        }
+        /* H3: reject invalid devinst IDs in SetupDiCreateDeviceInfo */
+        {
+            SP_DEVINFO_DATA di_bad = { sizeof di_bad };
+            CHECK(!SetupDiCreateDeviceInfoA(set, "ROOT\\..\\0000", &g_sys, NULL, NULL, 0, &di_bad) && GetLastError() == ERROR_INVALID_DEVINST_NAME);
+            CHECK(!SetupDiCreateDeviceInfoA(set, "ROOT\\A\\B\\C", &g_sys, NULL, NULL, 0, &di_bad) && GetLastError() == ERROR_INVALID_DEVINST_NAME);
+            CHECK(!SetupDiCreateDeviceInfoA(set, "BAD\\GEN", &g_sys, NULL, NULL, DICD_GENERATE_ID, &di_bad) && GetLastError() == ERROR_INVALID_DEVINST_NAME);
+        }
 
         GUID cls = { 0 };
         CHECK(SetupDiGetDeviceInfoListClass(set, &cls) && !memcmp(&cls, &g_sys, sizeof g_sys));
@@ -1092,6 +1213,51 @@ static void test_devenum_cfgmgr32(void)
         CHECK(SetupDiCreateDeviceInfoA(set, "TITANIA_SA_DEV", &g_sys, "Titania Synthetic Device", NULL, DICD_GENERATE_ID, &di));
         CHECK(SetupDiRegisterDeviceInfo(set, &di, 0, NULL, NULL, NULL));
 
+        /* H1, H5, L3, M3: SPDRP_UI_NUMBER_DESC_FORMAT (0x1D), SPDRP_REMOVAL_POLICY_OVERRIDE (0x21),
+         * read-only DEVICE_POWER_DATA (0x1E) / INSTALL_STATE (0x22), buf!=NULL&&size==0 non-delete, odd wide len,
+         * DEVPROP_TYPE_BOOLEAN for Exclusive & SECURITY_DESCRIPTOR_STRING for SecuritySDS */
+        {
+            DWORD rt = 0, req = 0;
+            char sb[64]; WCHAR wb[64];
+            CHECK(SetupDiSetDeviceRegistryPropertyA(set, &di, SPDRP_UI_NUMBER_DESC_FORMAT, (const BYTE *)"Slot %u", 8));
+            CHECK(SetupDiGetDeviceRegistryPropertyW(set, &di, SPDRP_UI_NUMBER_DESC_FORMAT, &rt, (BYTE *)wb, sizeof wb, &req) && rt == REG_SZ && !lstrcmpW(wb, L"Slot %u"));
+            static const DEVPROPKEY k_uidf = { { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 31 };
+            static const DEVPROPKEY k_excl = { { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 28 };
+            static const DEVPROPKEY k_sds  = { { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 26 };
+            BOOL (WINAPI *pGetDevProp)(HDEVINFO, PSP_DEVINFO_DATA, const DEVPROPKEY *, DEVPROPTYPE *, PBYTE, DWORD, PDWORD, DWORD) =
+                (void *)GetProcAddress(sa, "SetupDiGetDevicePropertyW");
+            if (pGetDevProp) {
+                DEVPROPTYPE pt = 0;
+                CHECK(pGetDevProp(set, &di, &k_uidf, &pt, (BYTE *)wb, sizeof wb, &req, 0) && pt == DEVPROP_TYPE_STRING && !lstrcmpW(wb, L"Slot %u"));
+                DWORD ex = 1;
+                CHECK(SetupDiSetDeviceRegistryPropertyA(set, &di, SPDRP_EXCLUSIVE, (const BYTE *)&ex, 4));
+                BYTE bv = 0;
+                CHECK(pGetDevProp(set, &di, &k_excl, &pt, &bv, 1, &req, 0) && pt == DEVPROP_TYPE_BOOLEAN && req == 1 && bv == 0xFF);
+                CHECK(SetupDiSetDeviceRegistryPropertyA(set, &di, SPDRP_SECURITY_SDS, (const BYTE *)"D:P(A;;GA;;;SY)", 16));
+                CHECK(pGetDevProp(set, &di, &k_sds, &pt, (BYTE *)wb, sizeof wb, &req, 0) && pt == DEVPROP_TYPE_SECURITY_DESCRIPTOR_STRING);
+                CHECK(SetupDiSetDeviceRegistryPropertyA(set, &di, SPDRP_EXCLUSIVE, NULL, 0));
+                CHECK(SetupDiSetDeviceRegistryPropertyA(set, &di, SPDRP_SECURITY_SDS, NULL, 0));
+            }
+            DWORD rpo = 3, rpo_out = 0;
+            CHECK(SetupDiSetDeviceRegistryPropertyA(set, &di, SPDRP_REMOVAL_POLICY_OVERRIDE, (const BYTE *)&rpo, 4));
+            CHECK(SetupDiGetDeviceRegistryPropertyA(set, &di, SPDRP_REMOVAL_POLICY_OVERRIDE, &rt, (BYTE *)&rpo_out, 4, &req) && rt == REG_DWORD && rpo_out == 3);
+            CHECK(SetupDiSetDeviceRegistryPropertyA(set, &di, SPDRP_REMOVAL_POLICY_OVERRIDE, NULL, 0));
+            CHECK(!SetupDiSetDeviceRegistryPropertyA(set, &di, SPDRP_DEVICE_POWER_DATA, (const BYTE *)&rpo, 4) && GetLastError() == ERROR_INVALID_REG_PROPERTY);
+            CHECK(!SetupDiSetDeviceRegistryPropertyA(set, &di, SPDRP_INSTALL_STATE, (const BYTE *)&rpo, 4) && GetLastError() == ERROR_INVALID_REG_PROPERTY);
+            /* H5: buf != NULL && size == 0 does NOT delete the value; odd W length rejected; unterminated string normalized */
+            CHECK(SetupDiSetDeviceRegistryPropertyA(set, &di, SPDRP_FRIENDLYNAME, (const BYTE *)"KeepMe", 6)); /* unterminated */
+            CHECK(SetupDiGetDeviceRegistryPropertyA(set, &di, SPDRP_FRIENDLYNAME, &rt, (BYTE *)sb, sizeof sb, &req) && !strcmp(sb, "KeepMe"));
+            CHECK(SetupDiSetDeviceRegistryPropertyA(set, &di, SPDRP_FRIENDLYNAME, (const BYTE *)"", 0));
+            CHECK(SetupDiGetDeviceRegistryPropertyA(set, &di, SPDRP_FRIENDLYNAME, &rt, (BYTE *)sb, sizeof sb, &req) && sb[0] == 0);
+            CHECK(!SetupDiSetDeviceRegistryPropertyW(set, &di, SPDRP_FRIENDLYNAME, (const BYTE *)L"ab", 3) && GetLastError() == ERROR_INVALID_DATA);
+            CHECK(!SetupDiGetDeviceRegistryPropertyA(set, &di, SPDRP_FRIENDLYNAME, &rt, NULL, 16, &req) && GetLastError() == ERROR_INVALID_USER_BUFFER);
+            CHECK(SetupDiSetDeviceRegistryPropertyA(set, &di, SPDRP_SECURITY, (const BYTE *)"", 0));
+            CHECK(SetupDiGetDeviceRegistryPropertyA(set, &di, SPDRP_SECURITY, &rt, (BYTE *)sb, sizeof sb, &req) && rt == REG_BINARY && req == 0);
+            CHECK(SetupDiSetDeviceRegistryPropertyA(set, &di, SPDRP_SECURITY, NULL, 0));
+            CHECK(SetupDiSetDeviceRegistryPropertyA(set, &di, SPDRP_FRIENDLYNAME, NULL, 0));
+            CHECK(SetupDiSetDeviceRegistryPropertyA(set, &di, SPDRP_UI_NUMBER_DESC_FORMAT, NULL, 0));
+        }
+
         /* Device property keys */
         {
             BOOL (WINAPI *pDevKeys)(HDEVINFO, PSP_DEVINFO_DATA, DEVPROPKEY *, DWORD, DWORD *, DWORD) = (void *)GetProcAddress(sa, "SetupDiGetDevicePropertyKeys");
@@ -1104,15 +1270,40 @@ static void test_devenum_cfgmgr32(void)
         }
 
         /* Create two device interfaces on the same device & test alias + CM_Get_Device_Interface_Alias + RegKey + Keys */
-        SP_DEVICE_INTERFACE_DATA if1 = { sizeof if1 }, if2 = { sizeof if2 }, alias = { sizeof alias };
+        SP_DEVICE_INTERFACE_DATA if1 = { sizeof if1 }, if2 = { sizeof if2 }, alias = { sizeof alias }, ifref = { sizeof ifref };
         CHECK(SetupDiCreateDeviceInterfaceA(set, &di, &g_if1, NULL, 0, &if1));
         CHECK(SetupDiCreateDeviceInterfaceA(set, &di, &g_if2, NULL, 0, &if2));
+        /* H3: invalid ReferenceString rejected; valid non-empty ReferenceString uses #ref subkey */
+        CHECK(!SetupDiCreateDeviceInterfaceA(set, &di, &g_if1, "bad\\ref", 0, &ifref) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(!SetupDiCreateDeviceInterfaceA(set, &di, &g_if1, "..\\evil", 0, &ifref) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(!SetupDiCreateDeviceInterfaceA(set, &di, &g_if1, "bad\x01ref", 0, &ifref) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(SetupDiCreateDeviceInterfaceA(set, &di, &g_if1, "MyRef", 0, &ifref));
+        {
+            HKEY rk = SetupDiCreateDeviceInterfaceRegKeyA(set, &ifref, 0, KEY_ALL_ACCESS, NULL, NULL);
+            CHECK(rk != INVALID_HANDLE_VALUE);
+            if (rk != INVALID_HANDLE_VALUE) RegCloseKey(rk);
+            HKEY chk = NULL;
+            CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE,
+                "SYSTEM\\CurrentControlSet\\Control\\DeviceClasses\\{11223344-5566-7788-99aa-bbccddeeff01}\\##?#ROOT#TITANIA_SA_DEV#0000#{11223344-5566-7788-99aa-bbccddeeff01}\\#MyRef\\Device Parameters",
+                0, KEY_READ, &chk) && chk);
+            if (chk) RegCloseKey(chk);
+            CHECK(SetupDiDeleteDeviceInterfaceRegKey(set, &ifref, 0));
+            BOOL (WINAPI *pIfKeysSa)(HDEVINFO, PSP_DEVICE_INTERFACE_DATA, DEVPROPKEY *, DWORD, PDWORD, DWORD) =
+                (void *)GetProcAddress(sa, "SetupDiGetDeviceInterfacePropertyKeys");
+            if (pIfKeysSa) {
+                DWORD ireq = 0; DEVPROPKEY iks[16];
+                CHECK(!pIfKeysSa(set, &ifref, NULL, 0, &ireq, 0) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && ireq >= 3);
+                CHECK(pIfKeysSa(set, &ifref, iks, 16, &ireq, 0) && ireq >= 3);
+            }
+        }
         CHECK(SetupDiGetDeviceInterfaceAlias(set, &if1, &g_if2, &alias) && !memcmp(&alias.InterfaceClassGuid, &g_if2, sizeof g_if2));
         CHECK(!SetupDiGetDeviceInterfaceAlias(set, &if1, &g_bad, &alias) && GetLastError() == ERROR_NO_SUCH_DEVICE_INTERFACE);
 
         BYTE detbuf[512];
         SP_DEVICE_INTERFACE_DETAIL_DATA_A *det = (SP_DEVICE_INTERFACE_DETAIL_DATA_A *)detbuf;
         det->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_A);
+        /* M2: detail != NULL with size < 4 fails cleanly without reading OOB */
+        CHECK(!SetupDiGetDeviceInterfaceDetailA(set, &if1, det, 2, NULL, NULL) && GetLastError() == ERROR_INVALID_USER_BUFFER);
         CHECK(SetupDiGetDeviceInterfaceDetailA(set, &if1, det, sizeof detbuf, NULL, NULL));
         char aliasPathA[512]; ULONG alen = sizeof aliasPathA;
         CHECK(CM_Get_Device_Interface_AliasA(det->DevicePath, (GUID *)&g_if2, aliasPathA, &alen, 0) == CR_SUCCESS && strstr(aliasPathA, "ff02"));
@@ -1155,6 +1346,14 @@ static void test_devenum_cfgmgr32(void)
             RegCloseKey(hk);
         }
         CHECK(SetupDiDeleteDevRegKey(set, &di, DICS_FLAG_GLOBAL, 0, DIREG_DEV));
+        /* H3/L4: SetupDiOpenDevRegKey on deleted K_CUSTOM key returns ERROR_KEY_DOES_NOT_EXIST, does NOT recreate */
+        CHECK(SetupDiOpenDevRegKey(set, &di, DICS_FLAG_GLOBAL, 0, DIREG_DEV, KEY_READ) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_KEY_DOES_NOT_EXIST);
+        /* M5: DIREG_BOTH deletes DIREG_DRV even when DIREG_DEV does not exist, and allows scope = GLOBAL|CONFIGSPECIFIC */
+        hk = SetupDiCreateDevRegKeyA(set, &di, DICS_FLAG_GLOBAL, 0, DIREG_DRV, NULL, NULL);
+        CHECK(hk != INVALID_HANDLE_VALUE);
+        if (hk != INVALID_HANDLE_VALUE) RegCloseKey(hk);
+        CHECK(SetupDiDeleteDevRegKey(set, &di, DICS_FLAG_GLOBAL | DICS_FLAG_CONFIGSPECIFIC, 0, DIREG_BOTH));
+        CHECK(SetupDiOpenDevRegKey(set, &di, DICS_FLAG_GLOBAL, 0, DIREG_DRV, KEY_READ) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_KEY_DOES_NOT_EXIST);
 
         HKEY ik = SetupDiCreateDeviceInterfaceRegKeyA(set, &if1, 0, KEY_ALL_ACCESS, NULL, NULL);
         CHECK(ik != INVALID_HANDLE_VALUE);
@@ -1164,9 +1363,10 @@ static void test_devenum_cfgmgr32(void)
         if (ik != INVALID_HANDLE_VALUE) RegCloseKey(ik);
         CHECK(SetupDiDeleteDeviceInterfaceRegKey(set, &if1, 0));
 
-        /* SetupDiDeleteDeviceInterfaceData */
+        /* SetupDiDeleteDeviceInterfaceData + L4: deleted alias is not returned */
         CHECK(SetupDiDeleteDeviceInterfaceData(set, &if2));
         CHECK(!SetupDiEnumDeviceInterfaces(set, &di, &g_if2, 0, &alias) && GetLastError() == ERROR_NO_MORE_ITEMS);
+        CHECK(!SetupDiGetDeviceInterfaceAlias(set, &if1, &g_if2, &alias) && GetLastError() == ERROR_NO_SUCH_DEVICE_INTERFACE);
 
         /* SetupDiGet/SetDeviceInstallParamsA/W & ClassInstallParamsA/W */
         SP_DEVINSTALL_PARAMS_A ipa = { sizeof ipa };
@@ -1176,6 +1376,11 @@ static void test_devenum_cfgmgr32(void)
         strcpy(ipa.DriverPath, "C:\\drivers\\test");
         CHECK(SetupDiSetDeviceInstallParamsA(set, &di, &ipa));
         CHECK(SetupDiGetDeviceInstallParamsW(set, &di, &ipw) && ipw.Flags == DI_QUIETINSTALL && !lstrcmpW(ipw.DriverPath, L"C:\\drivers\\test"));
+        /* L1: unterminated 260-char DriverPath truncates to 259 chars instead of clearing to "" */
+        memset(ipa.DriverPath, 'X', sizeof ipa.DriverPath);
+        CHECK(SetupDiSetDeviceInstallParamsA(set, &di, &ipa));
+        memset(&ipa, 0, sizeof ipa); ipa.cbSize = sizeof ipa;
+        CHECK(SetupDiGetDeviceInstallParamsA(set, &di, &ipa) && strlen(ipa.DriverPath) == 259 && ipa.DriverPath[0] == 'X');
         ipa.cbSize = 4;
         CHECK(!SetupDiSetDeviceInstallParamsA(set, &di, &ipa) && GetLastError() == ERROR_INVALID_USER_BUFFER);
 
@@ -1183,11 +1388,26 @@ static void test_devenum_cfgmgr32(void)
         DWORD creq = 0;
         CHECK(!SetupDiGetClassInstallParamsA(set, &di, &ch2, sizeof ch2, &creq) && GetLastError() == ERROR_NO_CLASSINSTALL_PARAMS);
         CHECK(SetupDiSetClassInstallParamsA(set, &di, &ch, sizeof ch));
+        /* Nit: DI_CLASSINSTALLPARAMS set/cleared in InstallParams::Flags */
+        memset(&ipa, 0, sizeof ipa); ipa.cbSize = sizeof ipa;
+        CHECK(SetupDiGetDeviceInstallParamsA(set, &di, &ipa) && (ipa.Flags & DI_CLASSINSTALLPARAMS));
         CHECK(SetupDiGetClassInstallParamsA(set, &di, &ch2, sizeof ch2, &creq) && creq == sizeof ch && ch2.InstallFunction == DIF_REMOVE);
         CHECK(SetupDiSetClassInstallParamsA(set, &di, NULL, 0));
+        memset(&ipa, 0, sizeof ipa); ipa.cbSize = sizeof ipa;
+        CHECK(SetupDiGetDeviceInstallParamsA(set, &di, &ipa) && !(ipa.Flags & DI_CLASSINSTALLPARAMS));
         CHECK(!SetupDiGetClassInstallParamsA(set, &di, &ch2, sizeof ch2, &creq) && GetLastError() == ERROR_NO_CLASSINSTALL_PARAMS);
 
         /* SetupDiBuildDriverInfoList / EnumDriverInfo (V1 & V2) / Get/SetSelectedDriver / CallClassInstaller / DestroyDriverInfoList */
+        /* H4/M2: invalid SP_DEVINFO_DATA (Reserved overflow / bogus) fails cleanly */
+        {
+            SP_DEVINFO_DATA bad_di = { sizeof bad_di };
+            bad_di.Reserved = (ULONG_PTR)0x80000000u;
+            CHECK(!SetupDiBuildDriverInfoList(set, &bad_di, SPDIT_COMPATDRIVER) && GetLastError() == ERROR_INVALID_PARAMETER);
+#ifdef _WIN64
+            bad_di.Reserved = (ULONG_PTR)0x100000001ULL;
+            CHECK(!SetupDiBuildDriverInfoList(set, &bad_di, SPDIT_COMPATDRIVER) && GetLastError() == ERROR_INVALID_PARAMETER);
+#endif
+        }
         CHECK(SetupDiBuildDriverInfoList(set, &di, SPDIT_COMPATDRIVER));
         SP_DRVINFO_DATA_V2_A drv2 = { sizeof drv2 };
         SP_DRVINFO_DATA_V1_W drv1 = { sizeof drv1 };
@@ -1202,13 +1422,33 @@ static void test_devenum_cfgmgr32(void)
         CHECK(!SetupDiGetSelectedDriverA(set, &di, &drv2) && GetLastError() == ERROR_NO_DRIVER_SELECTED);
         CHECK(SetupDiSetSelectedDriverA(set, &di, &drv2));
         CHECK(SetupDiGetSelectedDriverA(set, &di, &drv2) && !strcmp(drv2.Description, "Titania Synthetic Device"));
+        /* H2: DIF_DESTROYPRIVATEDATA (0x0C) & DIF_REGISTER_COINSTALLERS (0x22) succeed; 0x11 & 0x1F return DO_DEFAULT */
+        CHECK(SetupDiCallClassInstaller(DIF_DESTROYPRIVATEDATA, set, &di));
+        CHECK(SetupDiCallClassInstaller(DIF_REGISTER_COINSTALLERS, set, &di));
+        CHECK(SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set, &di));
+        CHECK(!SetupDiCallClassInstaller(DIF_DESTROYWIZARDDATA, set, &di) && GetLastError() == ERROR_DI_DO_DEFAULT);
+        CHECK(!SetupDiCallClassInstaller(DIF_UNUSED1, set, &di) && GetLastError() == ERROR_DI_DO_DEFAULT);
         CHECK(!SetupDiCallClassInstaller(0x9999, set, &di) && GetLastError() == ERROR_DI_DO_DEFAULT);
         CHECK(SetupDiDestroyDriverInfoList(set, &di, SPDIT_COMPATDRIVER));
 
-        /* SetupDiDeleteDeviceInfo */
+        /* SetupDiDeleteDeviceInfo & H4: double-destroy + concurrent destroy race */
         CHECK(SetupDiDeleteDeviceInfo(set, &di));
         CHECK(!SetupDiEnumDeviceInfo(set, 0, &di) && GetLastError() == ERROR_NO_MORE_ITEMS);
-        SetupDiDestroyDeviceInfoList(set);
+        CHECK(SetupDiDestroyDeviceInfoList(set));
+        CHECK(!SetupDiDestroyDeviceInfoList(set) && GetLastError() == ERROR_INVALID_HANDLE);
+        {
+            for (int iter = 0; iter < 8; iter++) {
+                HDEVINFO race = SetupDiCreateDeviceInfoList(&g_sys, NULL);
+                HANDLE th[2];
+                DWORD rc0 = 0, rc1 = 0;
+                th[0] = CreateThread(NULL, 0, destroy_race_thread, race, 0, NULL);
+                th[1] = CreateThread(NULL, 0, destroy_race_thread, race, 0, NULL);
+                WaitForMultipleObjects(2, th, TRUE, 10000);
+                GetExitCodeThread(th[0], &rc0); GetExitCodeThread(th[1], &rc1);
+                CloseHandle(th[0]); CloseHandle(th[1]);
+                CHECK(rc0 + rc1 == 1);
+            }
+        }
     }
 
     /* ---- SetupDiGetClassPropertyW/ExW, SetupDiGetClassPropertyKeys/ExW, SetupDiGet/SetClassRegistryPropertyA/W ---- */
@@ -1263,12 +1503,34 @@ static void test_devenum_cfgmgr32(void)
             alt.ProcessorArchitecture = PROCESSOR_ARCHITECTURE_ARM64;
             CHECK(SetupDiGetActualSectionToInstallExW(h, L"Inst", (PSP_ALTPLATFORM_INFO)&alt, outW, 128, &req, &extW, NULL));
             CHECK(!lstrcmpW(outW, L"Inst.NT") && extW && !lstrcmpW(extW, L".NT"));
+            SP_ALTPLATFORM_INFO_V1 alt1 = { sizeof alt1 };
+            alt1.Platform = VER_PLATFORM_WIN32_NT;
+            alt1.MajorVersion = 10; alt1.MinorVersion = 0;
+            alt1.ProcessorArchitecture = PROCESSOR_ARCHITECTURE_INTEL;
+            CHECK(SetupDiGetActualSectionToInstallExA(h, "Inst", (PSP_ALTPLATFORM_INFO)&alt1, outA, sizeof outA, &req, &extA, NULL));
+            CHECK(!strcmp(outA, "Inst.NTx86") && extA && !strcmp(extA, ".NTx86"));
+            alt1.Platform = 99;
+            CHECK(!SetupDiGetActualSectionToInstallExA(h, "Inst", (PSP_ALTPLATFORM_INFO)&alt1, outA, sizeof outA, &req, &extA, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
             extA = (char *)1;
             CHECK(SetupDiGetActualSectionToInstallA(h, "OnlyBase", outA, sizeof outA, &req, &extA) && !strcmp(outA, "OnlyBase") && extA == NULL);
             CHECK(!SetupDiGetActualSectionToInstallA(h, "Inst", outA, 4, &req, NULL) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && req > 4);
             CHECK(!SetupDiGetActualSectionToInstallA(INVALID_HANDLE_VALUE, "Inst", outA, sizeof outA, NULL, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
             SetupCloseInfFile(h);
         }
+    }
+
+    /* M6: Clean up all synthetic HKLM test keys created during this test */
+    RegDeleteTreeA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Enum\\ROOT\\TITANIA_CM_TEST");
+    RegDeleteTreeA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Enum\\ROOT\\TITANIA_SA_DEV");
+    RegDeleteTreeA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Enum\\ROOT\\TITANIA_PRIV");
+    RegDeleteTreeA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Enum\\ROOT\\TITANIA_PHANTOM");
+    RegDeleteTreeA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\DeviceClasses\\{11223344-5566-7788-99aa-bbccddeeff01}");
+    RegDeleteTreeA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\DeviceClasses\\{11223344-5566-7788-99aa-bbccddeeff02}");
+    {
+        HKEY leftover = NULL;
+        CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Enum\\ROOT\\TITANIA_CM_TEST", 0, KEY_READ, &leftover) != ERROR_SUCCESS);
+        CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Enum\\ROOT\\TITANIA_SA_DEV", 0, KEY_READ, &leftover) != ERROR_SUCCESS);
+        CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\DeviceClasses\\{11223344-5566-7788-99aa-bbccddeeff01}", 0, KEY_READ, &leftover) != ERROR_SUCCESS);
     }
 
     FreeLibrary(cm);
