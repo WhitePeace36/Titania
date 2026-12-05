@@ -6,7 +6,7 @@
  *   - D3DCreateFunctionLinkingGraph (ID3D11FunctionLinkingGraph, ID3D11LinkingNode);
  *   - D3DReflectLibrary (ID3D11LibraryReflection, ID3D11FunctionReflection, ID3D11FunctionParameterReflection).
  */
-#include "titania.h"
+#include "d3dcompiler_int.h"
 #include "com.h"
 #include <algorithm>
 #include <cctype>
@@ -18,31 +18,10 @@
 #include <new>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace tt_d3dc {
-struct SHADER_MACRO { const char *Name, *Definition; };
-struct ID3DInclude_ {
-    virtual HRESULT WINAPI Open(int type, const char *name, const void *parent, const void **data, UINT *bytes) = 0;
-    virtual HRESULT WINAPI Close(const void *data) = 0;
-};
-struct ID3DBlob_ {
-    virtual HRESULT WINAPI QueryInterface(const GUID &, void **) = 0;
-    virtual ULONG WINAPI AddRef() = 0;
-    virtual ULONG WINAPI Release() = 0;
-    virtual void *WINAPI GetBufferPointer() = 0;
-    virtual SIZE_T WINAPI GetBufferSize() = 0;
-};
-struct dxbc_chunk { uint32_t tag; const unsigned char *data; uint32_t size; };
-HRESULT new_blob(const void *src, size_t n, ID3DBlob_ **out);
-bool parse_dxbc(const void *src, SIZE_T n, std::vector<dxbc_chunk> &out);
-HRESULT build_dxbc(const std::vector<dxbc_chunk> &chunks, ID3DBlob_ **out);
-HRESULT compile_hlsl47(const void *data, SIZE_T size, const char *file, const SHADER_MACRO *defs, ID3DInclude_ *inc,
-                       const char *entry, const char *target, UINT flags, ID3DBlob_ **shader, ID3DBlob_ **errors);
-HRESULT preprocess_hlsl47(const void *data, SIZE_T size, const char *file, const SHADER_MACRO *defs, ID3DInclude_ *inc,
-                          ID3DBlob_ **out, ID3DBlob_ **errors);
-HRESULT disassemble_dxbc(const void *data, SIZE_T size, UINT flags, const char *comments, ID3DBlob_ **out);
-
 /* ---- D3D11 Shader Reflection / Linking ABI structs & COM interfaces (outside anonymous namespace) ---- */
 struct D3D11_PARAMETER_DESC_ {
     const char *Name;
@@ -112,6 +91,7 @@ struct D3D11_SHADER_BUFFER_DESC_ {
     UINT Size;
     UINT uFlags;
 };
+static_assert(sizeof(D3D11_SHADER_BUFFER_DESC_) == (TT_64 ? 24 : 20), "D3D11_SHADER_BUFFER_DESC layout");
 struct D3D11_SHADER_VARIABLE_DESC_ {
     const char *Name;
     UINT StartOffset;
@@ -123,6 +103,7 @@ struct D3D11_SHADER_VARIABLE_DESC_ {
     UINT StartSampler;
     UINT SamplerSize;
 };
+static_assert(sizeof(D3D11_SHADER_VARIABLE_DESC_) == (TT_64 ? 48 : 36), "D3D11_SHADER_VARIABLE_DESC layout");
 struct D3D11_SHADER_TYPE_DESC_ {
     UINT Class;
     UINT Type;
@@ -133,6 +114,7 @@ struct D3D11_SHADER_TYPE_DESC_ {
     UINT Offset;
     const char *Name;
 };
+static_assert(sizeof(D3D11_SHADER_TYPE_DESC_) == (TT_64 ? 40 : 32), "D3D11_SHADER_TYPE_DESC layout");
 struct D3D11_SHADER_INPUT_BIND_DESC_ {
     const char *Name;
     UINT Type;
@@ -143,6 +125,7 @@ struct D3D11_SHADER_INPUT_BIND_DESC_ {
     UINT Dimension;
     UINT NumSamples;
 };
+static_assert(sizeof(D3D11_SHADER_INPUT_BIND_DESC_) == (TT_64 ? 40 : 32), "D3D11_SHADER_INPUT_BIND_DESC layout");
 
 struct ID3D11ShaderReflectionType_ {
     virtual HRESULT WINAPI GetDesc(D3D11_SHADER_TYPE_DESC_ *desc) = 0;
@@ -285,16 +268,197 @@ std::string to_lower_ascii(const std::string &s)
     return r;
 }
 
-/* Lightweight preprocessor for SM1-3 assembly (handles line/block/semicolon comments, continuations, #define, #line, #include) */
-bool preprocess_asm(const char *src, size_t len, const char *filename, const SHADER_MACRO *defs, ID3DInclude_ *inc,
-                    std::string &out, std::string &errors, int depth = 0)
+constexpr size_t MAX_PP_OUTPUT = 16u * 1024u * 1024u;
+
+bool expand_macros_rec(const std::string &in, const std::unordered_map<std::string, std::string> &macros,
+                       std::unordered_set<std::string> &active, std::string &dst, size_t max_out, int depth)
+{
+    if (depth > 32) return false;
+    bool in_q = false;
+    for (size_t i = 0; i < in.size(); ) {
+        if (dst.size() > max_out) return false;
+        if (in[i] == '"') {
+            in_q = !in_q;
+            dst += in[i++];
+        } else if (!in_q && (isalpha((unsigned char)in[i]) || in[i] == '_')) {
+            size_t j = i + 1;
+            while (j < in.size() && (isalnum((unsigned char)in[j]) || in[j] == '_')) j++;
+            std::string id = in.substr(i, j - i);
+            auto it = macros.find(id);
+            if (it != macros.end() && !active.count(id)) {
+                active.insert(id);
+                bool ok = expand_macros_rec(it->second, macros, active, dst, max_out, depth + 1);
+                active.erase(id);
+                if (!ok) return false;
+            } else {
+                if (id.size() > max_out - dst.size()) return false;
+                dst += id;
+            }
+            i = j;
+        } else {
+            if (dst.size() >= max_out) return false;
+            dst += in[i++];
+        }
+    }
+    return true;
+}
+
+/* Recursive-descent integer evaluator for #if / #elif expressions */
+struct pp_expr_eval {
+    const char *p;
+    bool ok = true;
+    int depth = 0;
+    void skip() { while (*p == ' ' || *p == '\t') p++; }
+    int64_t parse_or()
+    {
+        int64_t v = parse_and();
+        while (ok) { skip(); if (p[0] == '|' && p[1] == '|') { p += 2; int64_t r = parse_and(); v = (v || r) ? 1 : 0; } else break; }
+        return v;
+    }
+    int64_t parse_and()
+    {
+        int64_t v = parse_eq();
+        while (ok) { skip(); if (p[0] == '&' && p[1] == '&') { p += 2; int64_t r = parse_eq(); v = (v && r) ? 1 : 0; } else break; }
+        return v;
+    }
+    int64_t parse_eq()
+    {
+        int64_t v = parse_rel();
+        while (ok) {
+            skip();
+            if (p[0] == '=' && p[1] == '=') { p += 2; v = (v == parse_rel()) ? 1 : 0; }
+            else if (p[0] == '!' && p[1] == '=') { p += 2; v = (v != parse_rel()) ? 1 : 0; }
+            else break;
+        }
+        return v;
+    }
+    int64_t parse_rel()
+    {
+        int64_t v = parse_add();
+        while (ok) {
+            skip();
+            if (p[0] == '<' && p[1] == '=') { p += 2; v = (v <= parse_add()) ? 1 : 0; }
+            else if (p[0] == '>' && p[1] == '=') { p += 2; v = (v >= parse_add()) ? 1 : 0; }
+            else if (p[0] == '<') { p++; v = (v < parse_add()) ? 1 : 0; }
+            else if (p[0] == '>') { p++; v = (v > parse_add()) ? 1 : 0; }
+            else break;
+        }
+        return v;
+    }
+    int64_t parse_add()
+    {
+        int64_t v = parse_mul();
+        while (ok) {
+            skip();
+            if (*p == '+') { p++; v += parse_mul(); }
+            else if (*p == '-') { p++; v -= parse_mul(); }
+            else break;
+        }
+        return v;
+    }
+    int64_t parse_mul()
+    {
+        int64_t v = parse_unary();
+        while (ok) {
+            skip();
+            if (*p == '*') { p++; v *= parse_unary(); }
+            else if (*p == '/') { p++; int64_t r = parse_unary(); if (!r) { ok = false; return 0; } v /= r; }
+            else if (*p == '%') { p++; int64_t r = parse_unary(); if (!r) { ok = false; return 0; } v %= r; }
+            else break;
+        }
+        return v;
+    }
+    int64_t parse_unary()
+    {
+        if (++depth > 64) { ok = false; return 0; }
+        skip();
+        int64_t r = 0;
+        if (*p == '!') { p++; r = !parse_unary(); }
+        else if (*p == '~') { p++; r = ~parse_unary(); }
+        else if (*p == '+') { p++; r = parse_unary(); }
+        else if (*p == '-') { p++; r = -parse_unary(); }
+        else if (*p == '(') {
+            p++;
+            r = parse_or();
+            skip();
+            if (*p != ')') ok = false;
+            else p++;
+        } else if (isdigit((unsigned char)*p)) {
+            char *ep = nullptr;
+            r = strtoll(p, &ep, 0);
+            if (ep == p) ok = false;
+            else {
+                p = ep;
+                while (*p == 'u' || *p == 'U' || *p == 'l' || *p == 'L') p++;
+            }
+        } else if (isalpha((unsigned char)*p) || *p == '_') {
+            /* Undefined identifiers evaluate to 0 per C/HLSL preprocessor rules */
+            while (isalnum((unsigned char)*p) || *p == '_') p++;
+            r = 0;
+        } else {
+            ok = false;
+        }
+        depth--;
+        return r;
+    }
+};
+
+bool eval_pp_cond(const std::string &raw, const std::unordered_map<std::string, std::string> &macros, bool &result, std::string &errors)
+{
+    /* First resolve defined(X) / defined X before macro expansion */
+    std::string pre;
+    for (size_t i = 0; i < raw.size(); ) {
+        if (isalpha((unsigned char)raw[i]) || raw[i] == '_') {
+            size_t j = i + 1;
+            while (j < raw.size() && (isalnum((unsigned char)raw[j]) || raw[j] == '_')) j++;
+            std::string id = raw.substr(i, j - i);
+            if (id == "defined") {
+                size_t k = j;
+                while (k < raw.size() && (raw[k] == ' ' || raw[k] == '\t')) k++;
+                bool paren = false;
+                if (k < raw.size() && raw[k] == '(') { paren = true; k++; while (k < raw.size() && (raw[k] == ' ' || raw[k] == '\t')) k++; }
+                size_t ne = k;
+                while (ne < raw.size() && (isalnum((unsigned char)raw[ne]) || raw[ne] == '_')) ne++;
+                if (ne == k) { errors += "error: malformed defined() in #if\n"; return false; }
+                std::string sym = raw.substr(k, ne - k);
+                if (paren) {
+                    while (ne < raw.size() && (raw[ne] == ' ' || raw[ne] == '\t')) ne++;
+                    if (ne >= raw.size() || raw[ne] != ')') { errors += "error: missing ')' in defined()\n"; return false; }
+                    ne++;
+                }
+                pre += macros.count(sym) ? " 1 " : " 0 ";
+                i = ne;
+                continue;
+            }
+            pre += id;
+            i = j;
+        } else {
+            pre += raw[i++];
+        }
+    }
+    std::string exp;
+    std::unordered_set<std::string> active;
+    if (!expand_macros_rec(pre, macros, active, exp, 65536u, 0)) {
+        errors += "error: macro expansion limit exceeded in #if\n";
+        return false;
+    }
+    pp_expr_eval ev{ exp.c_str() };
+    int64_t val = ev.parse_or();
+    ev.skip();
+    if (!ev.ok || *ev.p != '\0') {
+        errors += "error: invalid #if expression\n";
+        return false;
+    }
+    result = (val != 0);
+    return true;
+}
+
+/* Lightweight preprocessor for SM1-3 assembly (handles comments, continuations, #define/#undef, #if/#ifdef/#ifndef/#elif/#else/#endif, #line, #include) */
+bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
+                         std::unordered_map<std::string, std::string> &macros, ID3DInclude_ *inc,
+                         std::string &out, std::string &errors, int depth)
 {
     if (depth > 32) { errors += "error: #include nesting too deep\n"; return false; }
-    std::unordered_map<std::string, std::string> macros;
-    if (defs) {
-        for (size_t i = 0; defs[i].Name; i++)
-            macros[defs[i].Name] = defs[i].Definition ? defs[i].Definition : "";
-    }
 
     /* Strip block comments and splice backslash-newline continuations */
     std::string clean;
@@ -302,11 +466,13 @@ bool preprocess_asm(const char *src, size_t len, const char *filename, const SHA
     for (size_t i = 0; i < len; ) {
         if (i + 1 < len && src[i] == '/' && src[i + 1] == '*') {
             i += 2;
-            while (i + 1 < len && !(src[i] == '*' && src[i + 1] == '/')) {
+            bool closed = false;
+            while (i + 1 < len) {
+                if (src[i] == '*' && src[i + 1] == '/') { i += 2; closed = true; break; }
                 if (src[i] == '\n') clean += '\n';
                 i++;
             }
-            if (i + 1 < len) i += 2;
+            if (!closed) { errors += "error: unterminated block comment\n"; return false; }
         } else if (src[i] == '\\' && i + 1 < len && (src[i + 1] == '\n' || (src[i + 1] == '\r' && i + 2 < len && src[i + 2] == '\n'))) {
             i += (src[i + 1] == '\r') ? 3 : 2;
         } else if (src[i] == '\r') {
@@ -316,30 +482,9 @@ bool preprocess_asm(const char *src, size_t len, const char *filename, const SHA
         }
     }
 
-    auto expand_macros = [&](const std::string &line) {
-        if (macros.empty()) return line;
-        std::string cur = line;
-        for (int pass = 0; pass < 8; pass++) {
-            std::string next;
-            bool changed = false;
-            for (size_t i = 0; i < cur.size(); ) {
-                if (isalpha((unsigned char)cur[i]) || cur[i] == '_') {
-                    size_t j = i + 1;
-                    while (j < cur.size() && (isalnum((unsigned char)cur[j]) || cur[j] == '_')) j++;
-                    std::string id = cur.substr(i, j - i);
-                    auto it = macros.find(id);
-                    if (it != macros.end()) { next += it->second; changed = true; }
-                    else next += id;
-                    i = j;
-                } else {
-                    next += cur[i++];
-                }
-            }
-            cur = std::move(next);
-            if (!changed) break;
-        }
-        return cur;
-    };
+    struct CondFrame { bool parent_active, this_active, any_taken, seen_else; };
+    std::vector<CondFrame> conds;
+    auto is_active = [&]() { return conds.empty() || (conds.back().parent_active && conds.back().this_active); };
 
     size_t pos = 0;
     int line_no = 1;
@@ -369,6 +514,63 @@ bool preprocess_asm(const char *src, size_t len, const char *filename, const SHA
             std::string dir = line.substr(s, e - s);
             size_t a = e;
             while (a < line.size() && (line[a] == ' ' || line[a] == '\t')) a++;
+
+            /* Conditional directives are tracked regardless of current active state */
+            if (dir == "ifdef" || dir == "ifndef" || dir == "if") {
+                bool parent = is_active();
+                bool cond = false;
+                if (parent) {
+                    if (dir == "if") {
+                        if (!eval_pp_cond(line.substr(a), macros, cond, errors)) return false;
+                    } else {
+                        size_t ne = a;
+                        while (ne < line.size() && (isalnum((unsigned char)line[ne]) || line[ne] == '_')) ne++;
+                        if (ne == a) { errors += "error: missing identifier in #" + dir + "\n"; return false; }
+                        bool defd = macros.count(line.substr(a, ne - a)) != 0;
+                        cond = (dir == "ifdef") ? defd : !defd;
+                    }
+                }
+                conds.push_back({ parent, cond, cond, false });
+                out += '\n';
+                line_no++;
+                continue;
+            } else if (dir == "elif") {
+                if (conds.empty() || conds.back().seen_else) { errors += "error: unexpected #elif\n"; return false; }
+                auto &cf = conds.back();
+                if (cf.parent_active && !cf.any_taken) {
+                    bool cond = false;
+                    if (!eval_pp_cond(line.substr(a), macros, cond, errors)) return false;
+                    cf.this_active = cond;
+                    if (cond) cf.any_taken = true;
+                } else {
+                    cf.this_active = false;
+                }
+                out += '\n';
+                line_no++;
+                continue;
+            } else if (dir == "else") {
+                if (conds.empty() || conds.back().seen_else) { errors += "error: unexpected #else\n"; return false; }
+                auto &cf = conds.back();
+                cf.seen_else = true;
+                cf.this_active = cf.parent_active && !cf.any_taken;
+                cf.any_taken = true;
+                out += '\n';
+                line_no++;
+                continue;
+            } else if (dir == "endif") {
+                if (conds.empty()) { errors += "error: unexpected #endif\n"; return false; }
+                conds.pop_back();
+                out += '\n';
+                line_no++;
+                continue;
+            }
+
+            if (!is_active()) {
+                out += '\n';
+                line_no++;
+                continue;
+            }
+
             if (dir == "define") {
                 size_t ne = a;
                 while (ne < line.size() && (isalnum((unsigned char)line[ne]) || line[ne] == '_')) ne++;
@@ -401,24 +603,61 @@ bool preprocess_asm(const char *src, size_t len, const char *filename, const SHA
                     errors += "error: failed to open include '" + inc_name + "'\n";
                     return false;
                 }
-                std::string sub;
-                bool ok = preprocess_asm((const char *)idata, ibytes, inc_name.c_str(), defs, inc, sub, errors, depth + 1);
+                bool ok = preprocess_asm_impl((const char *)idata, ibytes, inc_name.c_str(), macros, inc, out, errors, depth + 1);
                 inc->Close(idata);
                 if (!ok) return false;
-                out += sub;
+                out += '\n';
+            } else if (dir == "error") {
+                errors += "error: #error " + line.substr(a) + "\n";
+                return false;
+            } else if (dir == "pragma" || dir.empty()) {
                 out += '\n';
             } else {
-                out += '\n';
+                errors += "error: unsupported preprocessor directive '#" + dir + "'\n";
+                return false;
             }
+        } else if (is_active()) {
+            if (macros.empty()) {
+                if (line.size() + 1 > MAX_PP_OUTPUT - out.size()) {
+                    errors += "error: preprocessor output limit exceeded\n";
+                    return false;
+                }
+                out += line;
+            } else {
+                std::unordered_set<std::string> active;
+                if (!expand_macros_rec(line, macros, active, out, MAX_PP_OUTPUT - 1, 0)) {
+                    errors += "error: macro expansion limit exceeded\n";
+                    return false;
+                }
+            }
+            out += '\n';
         } else {
-            out += expand_macros(line);
             out += '\n';
         }
+        if (out.size() > MAX_PP_OUTPUT) {
+            errors += "error: preprocessor output limit exceeded\n";
+            return false;
+        }
         line_no++;
+    }
+    if (!conds.empty()) {
+        errors += "error: unterminated #if/#ifdef/#ifndef\n";
+        return false;
     }
     (void)filename;
     (void)line_no;
     return true;
+}
+
+bool preprocess_asm(const char *src, size_t len, const char *filename, const SHADER_MACRO *defs, ID3DInclude_ *inc,
+                    std::string &out, std::string &errors)
+{
+    std::unordered_map<std::string, std::string> macros;
+    if (defs) {
+        for (size_t i = 0; defs[i].Name; i++)
+            macros[defs[i].Name] = defs[i].Definition ? defs[i].Definition : "";
+    }
+    return preprocess_asm_impl(src, len, filename, macros, inc, out, errors, 0);
 }
 
 bool parse_int_expr(const char *&p, int &out)
@@ -561,11 +800,17 @@ bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, u
         if (s.size() >= 2 && s[0] == '1' && s[1] == '-') { comp = true; s = s.substr(2); trim(s); }
         else if (s[0] == '-') { neg = true; s = s.substr(1); trim(s); }
         else if (s[0] == '!') { log_not = true; s = s.substr(1); trim(s); }
-        /* Handle |reg| abs syntax */
-        if (s.size() >= 2 && s.front() == '|' && s.back() == '|') {
+        /* Handle |reg| and |reg|.swizzle abs syntax */
+        if (s.size() >= 2 && s.front() == '|') {
+            size_t bar = s.find('|', 1);
+            if (bar == std::string::npos) return false;
+            std::string inner = s.substr(1, bar - 1);
+            std::string after = s.substr(bar + 1);
+            trim(inner);
+            trim(after);
+            if (inner.empty() || (!after.empty() && after[0] != '.')) return false;
             is_abs = true;
-            s = s.substr(1, s.size() - 2);
-            trim(s);
+            s = inner + after;
         }
     }
 
@@ -608,25 +853,44 @@ bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, u
         if (!strip_mod(base_part)) strip_mod(tail_part);
     }
 
+    /* Allow bare register prefixes (c[0], c[a0.x], v[a0.x], etc.) when [...] index is present */
+    if (lb != std::string::npos) {
+        std::string lo = to_lower_ascii(base_part);
+        if (lo == "c" || lo == "v" || lo == "r" || lo == "o" || lo == "i" || lo == "b" ||
+            lo == "t" || lo == "s" || lo == "oc" || lo == "od" || lo == "ot") {
+            base_part += '0';
+        }
+    }
+
     uint32_t reg_type = 0, reg_num = 0;
     if (!parse_reg_base(base_part, is_ps, major, reg_type, reg_num)) return false;
+
+    auto apply_reg_offset = [&](int delta) -> bool {
+        if (reg_type == 2 || reg_type == 11 || reg_type == 12 || reg_type == 13) {
+            int abs_num = (int)reg_num + (reg_type == 11 ? 2048 : reg_type == 12 ? 4096 : reg_type == 13 ? 6144 : 0) + delta;
+            if (abs_num < 0 || abs_num > 8191) return false;
+            if (abs_num < 2048) { reg_type = 2; reg_num = (uint32_t)abs_num; }
+            else if (abs_num < 4096) { reg_type = 11; reg_num = (uint32_t)(abs_num - 2048); }
+            else if (abs_num < 6144) { reg_type = 12; reg_num = (uint32_t)(abs_num - 4096); }
+            else { reg_type = 13; reg_num = (uint32_t)(abs_num - 6144); }
+            return true;
+        }
+        int nn = (int)reg_num + delta;
+        if (nn < 0 || nn > 2047) return false;
+        reg_num = (uint32_t)nn;
+        return true;
+    };
 
     /* Handle [...] relative addressing or constant expression */
     out.has_rel = false;
     out.rel_tok = 0;
-    if (!rel_expr.empty()) {
+    if (lb != std::string::npos) {
         trim(rel_expr);
+        if (rel_expr.empty()) return false;
         const char *rp = rel_expr.c_str();
         int const_off = 0;
         if (parse_int_expr(rp, const_off) && *rp == '\0') {
-            int nn = (int)reg_num + const_off;
-            if (nn < 0 || nn > 8191) return false;
-            reg_num = (uint32_t)nn;
-            if (reg_type == 2 && reg_num >= 2048) {
-                if (reg_num < 4096) { reg_type = 11; reg_num -= 2048; }
-                else if (reg_num < 6144) { reg_type = 12; reg_num -= 4096; }
-                else { reg_type = 13; reg_num -= 6144; }
-            }
+            if (!apply_reg_offset(const_off)) return false;
         } else {
             /* Register-based relative addressing, e.g., a0.x, a0.w+5, aL */
             size_t op_pos = rel_expr.find_first_of("+-");
@@ -636,9 +900,7 @@ bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, u
                 const char *ep = rel_expr.c_str() + op_pos;
                 int add_off = 0;
                 if (!parse_int_expr(ep, add_off) || *ep != '\0') return false;
-                int nn = (int)reg_num + add_off;
-                if (nn < 0 || nn > 8191) return false;
-                reg_num = (uint32_t)nn;
+                if (!apply_reg_offset(add_off)) return false;
             }
             std::string rbase = rreg, rsw;
             size_t rdot = rreg.find('.');
@@ -744,7 +1006,7 @@ const asm_op_info *find_asm_op(const std::string &name)
     return nullptr;
 }
 
-bool assemble_sm13(const std::string &src, const char *filename, ID3DBlob_ **shader, ID3DBlob_ **errors)
+HRESULT assemble_sm13(const std::string &src, const char *filename, ID3DBlob_ **shader, ID3DBlob_ **errors)
 {
     asm_state st;
     st.file = filename ? filename : "";
@@ -869,7 +1131,8 @@ bool assemble_sm13(const std::string &src, const char *filename, ID3DBlob_ **sha
                 for (int k = 1; k <= 4; k++) {
                     char *ep = nullptr;
                     float f = strtof(args[k].c_str(), &ep);
-                    if (ep == args[k].c_str()) { st.err("invalid float constant"); goto fail; }
+                    if (ep != args[k].c_str() && (*ep == 'f' || *ep == 'F')) ep++;
+                    if (ep == args[k].c_str() || *ep != '\0') { st.err("invalid float constant"); goto fail; }
                     uint32_t bits; memcpy(&bits, &f, 4);
                     st.code.push_back(bits);
                 }
@@ -877,7 +1140,7 @@ bool assemble_sm13(const std::string &src, const char *filename, ID3DBlob_ **sha
                 for (int k = 1; k <= 4; k++) {
                     char *ep = nullptr;
                     long iv = strtol(args[k].c_str(), &ep, 0);
-                    if (ep == args[k].c_str()) { st.err("invalid int constant"); goto fail; }
+                    if (ep == args[k].c_str() || *ep != '\0') { st.err("invalid int constant"); goto fail; }
                     st.code.push_back((uint32_t)(int32_t)iv);
                 }
             } else {
@@ -894,12 +1157,16 @@ bool assemble_sm13(const std::string &src, const char *filename, ID3DBlob_ **sha
             if (args.size() != 1) { st.err("dcl requires 1 register argument"); goto fail; }
             std::string sfx = head.size() > 4 ? head.substr(4) : "";
             uint32_t dst_mods = 0;
-            /* strip trailing _pp / _centroid from dcl_* */
+            /* strip trailing _pp / _centroid from dcl_* (requiring '_' delimiter or full suffix match) */
             auto strip_dcl_mod = [&](const char *m, uint32_t bit) {
                 size_t ml = strlen(m);
-                if (sfx.size() >= ml && sfx.compare(sfx.size() - ml, ml, m) == 0) {
-                    sfx.resize(sfx.size() - ml);
-                    if (!sfx.empty() && sfx.back() == '_') sfx.pop_back();
+                if (sfx == m) {
+                    sfx.clear();
+                    dst_mods |= bit;
+                    return true;
+                }
+                if (sfx.size() > ml && sfx[sfx.size() - ml - 1] == '_' && sfx.compare(sfx.size() - ml, ml, m) == 0) {
+                    sfx.resize(sfx.size() - ml - 1);
                     dst_mods |= bit;
                     return true;
                 }
@@ -961,6 +1228,10 @@ bool assemble_sm13(const std::string &src, const char *filename, ID3DBlob_ **sha
         }
 
         std::vector<uint32_t> params;
+        if (predicated && info->dsts == 0) {
+            params.push_back(pred_op.tok);
+            predicated = false;
+        }
         for (size_t a = 0; a < args.size(); a++) {
             bool is_dst = ((int)a < info->dsts);
             asm_operand op{};
@@ -991,13 +1262,13 @@ bool assemble_sm13(const std::string &src, const char *filename, ID3DBlob_ **sha
     st.code.push_back(0x0000FFFFu); /* D3DSIO_END */
     if (shader) {
         HRESULT hr = new_blob(st.code.data(), st.code.size() * 4, shader);
-        if (hr != S_OK) return false;
+        if (hr != S_OK) return hr;
     }
-    return true;
+    return S_OK;
 
 fail:
     if (errors && !st.errors.empty()) new_blob(st.errors.c_str(), st.errors.size() + 1, errors);
-    return false;
+    return D3DXERR_INVALIDDATA_;
 }
 
 /* ============================================================================
@@ -1054,14 +1325,22 @@ struct parsed_func {
 };
 
 std::shared_ptr<parsed_type> parse_rdef_type(const unsigned char *d, size_t n, uint32_t off, uint32_t target_ver,
-                                             std::unordered_map<uint32_t, std::shared_ptr<parsed_type>> &cache, int depth)
+                                             std::unordered_map<uint32_t, std::shared_ptr<parsed_type>> &cache,
+                                             std::unordered_set<uint32_t> &in_progress, int depth)
 {
     if (depth > 32 || off > n || n - off < 16) return nullptr;
+    if (in_progress.count(off)) return nullptr; /* reject cyclic RDEF type graphs */
     auto it = cache.find(off);
     if (it != cache.end()) return it->second;
 
+    in_progress.insert(off);
+    struct prog_guard {
+        std::unordered_set<uint32_t> &s;
+        uint32_t k;
+        ~prog_guard() { s.erase(k); }
+    } pg{ in_progress, off };
+
     auto t = std::make_shared<parsed_type>();
-    cache[off] = t;
     uint32_t w0 = rd32(d + off + 0), w1 = rd32(d + off + 4), w2 = rd32(d + off + 8), mem_off = rd32(d + off + 12);
     t->desc.Class = w0 & 0xffffu;
     t->desc.Type = w0 >> 16;
@@ -1075,18 +1354,25 @@ std::shared_ptr<parsed_type> parse_rdef_type(const unsigned char *d, size_t n, u
         if (name_off && read_cstr(d, n, name_off, t->name)) t->desc.Name = t->name.c_str();
     }
     if (t->desc.Members > 0) {
-        if (t->desc.Members > 4096 || mem_off > n || (size_t)t->desc.Members * 12 > n - mem_off) return nullptr;
+        if (t->desc.Members > 4096 || mem_off > n || (size_t)t->desc.Members * 12 > n - mem_off) {
+            cache[off] = nullptr;
+            return nullptr;
+        }
         t->members.reserve(t->desc.Members);
         for (uint32_t i = 0; i < t->desc.Members; i++) {
             size_t mo = mem_off + (size_t)i * 12;
             parsed_type::member m{};
             read_cstr(d, n, rd32(d + mo), m.name);
-            m.type = parse_rdef_type(d, n, rd32(d + mo + 4), target_ver, cache, depth + 1);
-            if (!m.type) return nullptr;
+            m.type = parse_rdef_type(d, n, rd32(d + mo + 4), target_ver, cache, in_progress, depth + 1);
+            if (!m.type) {
+                cache[off] = nullptr;
+                return nullptr;
+            }
             m.offset = rd32(d + mo + 8);
             t->members.push_back(std::move(m));
         }
     }
+    cache[off] = t;
     return t;
 }
 
@@ -1126,7 +1412,11 @@ bool parse_rdef_chunk(const unsigned char *d, size_t n, parsed_rdef &out)
 
     out.cbs.clear();
     std::unordered_map<uint32_t, std::shared_ptr<parsed_type>> type_cache;
+    std::unordered_set<uint32_t> in_progress;
     uint32_t var_stride = (target_ver >= 0x500) ? 40u : 24u;
+    constexpr size_t MAX_RDEF_VARS = 16384u;
+    const size_t max_def_bytes = std::min<size_t>(n, 64u * 1024u * 1024u);
+    size_t total_vars = 0, total_def_bytes = 0;
     if (cb_count) {
         if (cb_off > n || (size_t)cb_count * 24 > n - cb_off) return false;
         out.cbs.reserve(cb_count);
@@ -1138,7 +1428,8 @@ bool parse_rdef_chunk(const unsigned char *d, size_t n, parsed_rdef &out)
             cb.size = rd32(d + o + 12);
             cb.flags = rd32(d + o + 16);
             cb.type = rd32(d + o + 20);
-            if (vcount > 4096) return false;
+            if (vcount > 4096 || vcount > MAX_RDEF_VARS - total_vars) return false;
+            total_vars += vcount;
             if (vcount) {
                 if (voff > n || (size_t)vcount * var_stride > n - voff) return false;
                 cb.vars.reserve(vcount);
@@ -1149,9 +1440,15 @@ bool parse_rdef_chunk(const unsigned char *d, size_t n, parsed_rdef &out)
                     v.start_offset = rd32(d + vo + 4);
                     v.size = rd32(d + vo + 8);
                     v.flags = rd32(d + vo + 12);
-                    v.type = parse_rdef_type(d, n, rd32(d + vo + 16), target_ver, type_cache, 0);
+                    uint32_t type_off = rd32(d + vo + 16);
+                    if (type_off) {
+                        v.type = parse_rdef_type(d, n, type_off, target_ver, type_cache, in_progress, 0);
+                        if (!v.type) return false;
+                    }
                     uint32_t def_off = rd32(d + vo + 20);
                     if (def_off && v.size && def_off <= n && v.size <= n - def_off) {
+                        if (v.size > max_def_bytes - total_def_bytes) return false;
+                        total_def_bytes += v.size;
                         v.default_val.assign(d + def_off, d + def_off + v.size);
                     }
                     if (target_ver >= 0x500) {
@@ -1228,7 +1525,8 @@ void parse_lfs0_into_func(const unsigned char *d, size_t n, parsed_func &fn)
     }
 }
 
-bool parse_library_dxbc(const void *src, SIZE_T size, std::string &lib_creator, UINT &lib_flags, std::vector<parsed_func> &funcs)
+bool parse_library_dxbc(const void *src, SIZE_T size, std::string &lib_creator, UINT &lib_flags,
+                        std::vector<parsed_func> &funcs, bool keep_dxbc)
 {
     std::vector<dxbc_chunk> cs;
     if (!parse_dxbc(src, size, cs)) return false;
@@ -1244,17 +1542,19 @@ bool parse_library_dxbc(const void *src, SIZE_T size, std::string &lib_creator, 
             has_lib = true;
             parsed_func fn{};
             if (c.size >= 32 && rd32(c.data) == TAG_DXBC_) {
-                fn.dxbc_bytes.assign(c.data, c.data + c.size);
+                if (keep_dxbc) fn.dxbc_bytes.assign(c.data, c.data + c.size);
                 std::vector<dxbc_chunk> sub;
-                if (parse_dxbc(c.data, c.size, sub)) {
-                    for (auto &sc : sub) {
-                        if (sc.tag == TAG_RDEF_) parse_rdef_chunk(sc.data, sc.size, fn.rdef);
-                        else if (sc.tag == TAG_STAT_) parse_stat_into_func(sc.data, sc.size, fn.desc);
-                        else if (sc.tag == TAG_LFS0_) parse_lfs0_into_func(sc.data, sc.size, fn);
-                        else if (sc.tag == TAG_SFI0_ && sc.size >= 8) {
-                            uint64_t req = 0; memcpy(&req, sc.data, 8);
-                            fn.desc.RequiredFeatureFlags = req;
-                        }
+                if (!parse_dxbc(c.data, c.size, sub)) return false;
+                for (auto &sc : sub) {
+                    if (sc.tag == TAG_RDEF_) {
+                        if (!parse_rdef_chunk(sc.data, sc.size, fn.rdef)) return false;
+                    } else if (sc.tag == TAG_STAT_) {
+                        parse_stat_into_func(sc.data, sc.size, fn.desc);
+                    } else if (sc.tag == TAG_LFS0_) {
+                        parse_lfs0_into_func(sc.data, sc.size, fn);
+                    } else if (sc.tag == TAG_SFI0_ && sc.size >= 8) {
+                        uint64_t req = 0; memcpy(&req, sc.data, 8);
+                        fn.desc.RequiredFeatureFlags = req;
                     }
                 }
             }
@@ -1326,18 +1626,24 @@ InvalidFuncRefl g_invalid_func;
 struct LibReflType final : ID3D11ShaderReflectionType_ {
     std::shared_ptr<parsed_type> data;
     std::vector<std::unique_ptr<LibReflType>> member_objs;
-    explicit LibReflType(std::shared_ptr<parsed_type> d) : data(std::move(d))
+    UINT offset_override = 0;
+
+    bool init(std::shared_ptr<parsed_type> d, UINT offset, int depth, size_t &budget)
     {
+        if (depth > 32 || budget == 0) return false;
+        budget--;
+        data = std::move(d);
+        offset_override = offset;
         if (data) {
             member_objs.reserve(data->members.size());
-            for (auto &m : data->members) {
-                auto obj = std::make_unique<LibReflType>(m.type);
-                obj->offset_override = m.offset;
+            for (const auto &m : data->members) {
+                auto obj = std::make_unique<LibReflType>();
+                if (!obj->init(m.type, m.offset, depth + 1, budget)) return false;
                 member_objs.push_back(std::move(obj));
             }
         }
+        return true;
     }
-    UINT offset_override = 0;
     HRESULT WINAPI GetDesc(D3D11_SHADER_TYPE_DESC_ *desc) override
     {
         if (!desc || !data) return E_INVALIDARG;
@@ -1393,7 +1699,7 @@ struct LibReflVar final : ID3D11ShaderReflectionVariable_ {
 struct LibReflCB final : ID3D11ShaderReflectionConstantBuffer_ {
     const parsed_cb *cb = nullptr;
     std::vector<std::unique_ptr<LibReflVar>> vars;
-    void init(const parsed_cb *c)
+    bool init(const parsed_cb *c, size_t &type_budget)
     {
         cb = c;
         vars.reserve(c->vars.size());
@@ -1401,9 +1707,13 @@ struct LibReflCB final : ID3D11ShaderReflectionConstantBuffer_ {
             auto vo = std::make_unique<LibReflVar>();
             vo->v = &pv;
             vo->cb = this;
-            if (pv.type) vo->type_obj = std::make_unique<LibReflType>(pv.type);
+            if (pv.type) {
+                vo->type_obj = std::make_unique<LibReflType>();
+                if (!vo->type_obj->init(pv.type, 0, 0, type_budget)) return false;
+            }
             vars.push_back(std::move(vo));
         }
+        return true;
     }
     HRESULT WINAPI GetDesc(D3D11_SHADER_BUFFER_DESC_ *desc) override
     {
@@ -1443,7 +1753,7 @@ struct LibFuncRefl final : ID3D11FunctionReflection_ {
     std::vector<std::unique_ptr<LibParamRefl>> params;
     std::unique_ptr<LibParamRefl> ret_param;
 
-    void init(parsed_func &&f)
+    bool init(parsed_func &&f, size_t &type_budget)
     {
         fn = std::move(f);
         fn.desc.Creator = fn.rdef.creator.empty() ? nullptr : fn.rdef.creator.c_str();
@@ -1451,7 +1761,7 @@ struct LibFuncRefl final : ID3D11FunctionReflection_ {
         cbs.reserve(fn.rdef.cbs.size());
         for (const auto &c : fn.rdef.cbs) {
             auto obj = std::make_unique<LibReflCB>();
-            obj->init(&c);
+            if (!obj->init(&c, type_budget)) return false;
             cbs.push_back(std::move(obj));
         }
         params.reserve(fn.params.size());
@@ -1464,6 +1774,7 @@ struct LibFuncRefl final : ID3D11FunctionReflection_ {
             ret_param = std::make_unique<LibParamRefl>();
             ret_param->p = &fn.ret_param;
         }
+        return true;
     }
     HRESULT WINAPI GetDesc(D3D11_FUNCTION_DESC_ *desc) override
     {
@@ -1554,7 +1865,10 @@ struct ModuleInstance final : tt::Com<ModuleInstance, ID3D11ModuleInstance_> {
     std::string ns;
     /* FLG-originated module instance */
     bool is_flg = false;
-    std::string flg_hlsl_body;       /* HLSL code with "%ENTRY%" placeholder for entry point name */
+    bool flg_has_calls = false;
+    bool flg_has_out = false;
+    std::string flg_pos_field;
+    std::string flg_hlsl_body;       /* HLSL code with %ENTRY% and %CLIP_*% placeholders */
     /* Slot rebindings */
     std::unordered_map<UINT, cb_rebind> cb_map;
     std::unordered_map<UINT, slot_rebind> srv_map;
@@ -1606,7 +1920,8 @@ struct ModuleInstance final : tt::Com<ModuleInstance, ID3D11ModuleInstance_> {
         if (!mod) return false;
         auto scan = [&](const parsed_rdef &r) {
             for (const auto &b : r.bindings) {
-                if (binding_matches_kind(b.type, kind) && src_slot >= b.bind_point && src_slot < b.bind_point + std::max(1u, b.bind_count))
+                UINT span = std::max(1u, b.bind_count);
+                if (binding_matches_kind(b.type, kind) && src_slot >= b.bind_point && src_slot - b.bind_point < span)
                     return true;
             }
             return false;
@@ -1618,22 +1933,24 @@ struct ModuleInstance final : tt::Com<ModuleInstance, ID3D11ModuleInstance_> {
 
     HRESULT WINAPI BindConstantBuffer(UINT src_slot, UINT dst_slot, UINT dst_offset) override
     {
-        if (dst_slot >= 14 || (dst_offset & 15u) != 0) return E_FAIL;
+        if (src_slot >= 14 || dst_slot >= 14 || dst_offset >= 65536u || (dst_offset & 15u) != 0) return E_FAIL;
         cb_map[src_slot] = { dst_slot, dst_offset };
         return has_slot(src_slot, 0) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI BindConstantBufferByName(const char *name, UINT dst_slot, UINT dst_offset) override
     {
         if (!name) return E_INVALIDARG;
-        if (dst_slot >= 14 || (dst_offset & 15u) != 0) return E_FAIL;
+        if (dst_slot >= 14 || dst_offset >= 65536u || (dst_offset & 15u) != 0) return E_FAIL;
         UINT src = 0;
         if (!find_slot_by_name(name, 0, src)) return S_FALSE;
         cb_map[src] = { dst_slot, dst_offset };
         return S_OK;
     }
-    HRESULT bind_range(std::unordered_map<UINT, slot_rebind> &map, int kind, UINT max_slots, UINT src_slot, UINT dst_slot, UINT count)
+    HRESULT bind_range(std::unordered_map<UINT, slot_rebind> &map, int kind, UINT max_src_slots, UINT max_dst_slots,
+                       UINT src_slot, UINT dst_slot, UINT count)
     {
-        if (count == 0 || dst_slot >= max_slots || count > max_slots - dst_slot || src_slot >= max_slots || count > max_slots - src_slot)
+        if (count == 0 || src_slot >= max_src_slots || count > max_src_slots - src_slot ||
+            dst_slot >= max_dst_slots || count > max_dst_slots - dst_slot)
             return E_FAIL;
         bool any = false;
         for (UINT i = 0; i < count; i++) {
@@ -1642,31 +1959,33 @@ struct ModuleInstance final : tt::Com<ModuleInstance, ID3D11ModuleInstance_> {
         }
         return any ? S_OK : S_FALSE;
     }
-    HRESULT bind_range_by_name(std::unordered_map<UINT, slot_rebind> &map, int kind, UINT max_slots, const char *name, UINT dst_slot, UINT count)
+    HRESULT bind_range_by_name(std::unordered_map<UINT, slot_rebind> &map, int kind, UINT max_src_slots, UINT max_dst_slots,
+                               const char *name, UINT dst_slot, UINT count)
     {
         if (!name) return E_INVALIDARG;
-        if (count == 0 || dst_slot >= max_slots || count > max_slots - dst_slot) return E_FAIL;
+        if (count == 0 || dst_slot >= max_dst_slots || count > max_dst_slots - dst_slot) return E_FAIL;
         UINT src = 0;
         if (!find_slot_by_name(name, kind, src)) return S_FALSE;
+        if (src >= max_src_slots || count > max_src_slots - src) return E_FAIL;
         for (UINT i = 0; i < count; i++) map[src + i] = { dst_slot + i };
         return S_OK;
     }
     HRESULT WINAPI BindResource(UINT src_slot, UINT dst_slot, UINT count) override
-    { return bind_range(srv_map, 1, 128, src_slot, dst_slot, count); }
+    { return bind_range(srv_map, 1, 128, 128, src_slot, dst_slot, count); }
     HRESULT WINAPI BindResourceByName(const char *name, UINT dst_slot, UINT count) override
-    { return bind_range_by_name(srv_map, 1, 128, name, dst_slot, count); }
+    { return bind_range_by_name(srv_map, 1, 128, 128, name, dst_slot, count); }
     HRESULT WINAPI BindSampler(UINT src_slot, UINT dst_slot, UINT count) override
-    { return bind_range(samp_map, 2, 16, src_slot, dst_slot, count); }
+    { return bind_range(samp_map, 2, 16, 16, src_slot, dst_slot, count); }
     HRESULT WINAPI BindSamplerByName(const char *name, UINT dst_slot, UINT count) override
-    { return bind_range_by_name(samp_map, 2, 16, name, dst_slot, count); }
+    { return bind_range_by_name(samp_map, 2, 16, 16, name, dst_slot, count); }
     HRESULT WINAPI BindUnorderedAccessView(UINT src_slot, UINT dst_slot, UINT count) override
-    { return bind_range(uav_map, 3, 64, src_slot, dst_slot, count); }
+    { return bind_range(uav_map, 3, 64, 64, src_slot, dst_slot, count); }
     HRESULT WINAPI BindUnorderedAccessViewByName(const char *name, UINT dst_slot, UINT count) override
-    { return bind_range_by_name(uav_map, 3, 64, name, dst_slot, count); }
+    { return bind_range_by_name(uav_map, 3, 64, 64, name, dst_slot, count); }
     HRESULT WINAPI BindResourceAsUnorderedAccessView(UINT src_slot, UINT dst_slot, UINT count) override
-    { return bind_range(srv_as_uav_map, 1, 64, src_slot, dst_slot, count); }
+    { return bind_range(srv_as_uav_map, 1, 128, 64, src_slot, dst_slot, count); }
     HRESULT WINAPI BindResourceAsUnorderedAccessViewByName(const char *name, UINT dst_slot, UINT count) override
-    { return bind_range_by_name(srv_as_uav_map, 1, 64, name, dst_slot, count); }
+    { return bind_range_by_name(srv_as_uav_map, 1, 128, 64, name, dst_slot, count); }
 };
 
 struct Module final : tt::Com<Module, ID3D11Module_> {
@@ -1695,79 +2014,117 @@ struct Module final : tt::Com<Module, ID3D11Module_> {
 };
 
 /* ---- Patch SHDR/SHEX resource operands and RDEF BindPoints according to ModuleInstance bindings ---- */
-bool patch_sm4_operand(uint32_t *dw, uint32_t &p, uint32_t end, const ModuleInstance &inst, int depth)
+bool patch_sm4_operand(uint32_t *dw, uint32_t &p, uint32_t end, uint32_t &inst_tok, bool has_ext_inst_tok,
+                       const ModuleInstance &inst, int depth, std::string &err)
 {
-    if (depth > 4 || p >= end) return false;
+    if (depth > 4 || p >= end) { err = "error: malformed shader operand\n"; return false; }
+    uint32_t op_pos = p;
     uint32_t op = dw[p++];
     uint32_t num_comps = op & 3u;
     uint32_t op_type = (op >> 12) & 0xFFu;
     uint32_t index_dim = (op >> 20) & 3u;
     bool ext = (op & 0x80000000u) != 0;
     while (ext) {
-        if (p >= end) return false;
+        if (p >= end) { err = "error: truncated extended shader operand\n"; return false; }
         ext = (dw[p++] & 0x80000000u) != 0;
     }
     if (index_dim == 0) {
         if (op_type == 4 /* IMM32 */) {
             uint32_t skip = (num_comps == 1) ? 1u : (num_comps == 2) ? 4u : 0u;
-            if (skip > end - p) return false;
+            if (skip > end - p) { err = "error: truncated IMM32 operand\n"; return false; }
             p += skip;
         } else if (op_type == 5 /* IMM64 */) {
             uint32_t skip = (num_comps == 1) ? 2u : (num_comps == 2) ? 4u : 0u;
-            if (skip > end - p) return false;
+            if (skip > end - p) { err = "error: truncated IMM64 operand\n"; return false; }
             p += skip;
         }
         return true;
     }
     UINT cb_off_vec4 = 0;
+    auto remap_dim0 = [&](uint32_t &slot) -> bool {
+        if (op_type == 8 /* CB */) {
+            auto it = inst.cb_map.find(slot);
+            if (it != inst.cb_map.end()) { slot = it->second.dst_slot; cb_off_vec4 = it->second.dst_offset / 16u; }
+        } else if (op_type == 7 /* SRV */) {
+            auto uit = inst.srv_as_uav_map.find(slot);
+            if (uit != inst.srv_as_uav_map.end()) {
+                uint32_t cur_op = inst_tok & 0x7FFu;
+                if (cur_op == 46 /* ld */) {
+                    if (has_ext_inst_tok) {
+                        err = "error: cannot rebind SRV as UAV on ld instruction with extended modifier\n";
+                        return false;
+                    }
+                    inst_tok = (inst_tok & ~0x00FFFFFFu) | 163u /* ld_uav_typed */;
+                } else if (cur_op != 61 /* resinfo */ && cur_op != 165 /* ld_raw */ && cur_op != 167 /* ld_structured */) {
+                    err = "error: SRV bound as UAV is used by an instruction incompatible with UAVs\n";
+                    return false;
+                }
+                dw[op_pos] = (dw[op_pos] & ~(0xFFu << 12)) | (30u << 12);
+                slot = uit->second.dst_slot;
+            } else {
+                auto it = inst.srv_map.find(slot);
+                if (it != inst.srv_map.end()) slot = it->second.dst_slot;
+            }
+        } else if (op_type == 6 /* SAMPLER */) {
+            auto it = inst.samp_map.find(slot);
+            if (it != inst.samp_map.end()) slot = it->second.dst_slot;
+        } else if (op_type == 30 /* UAV */) {
+            auto it = inst.uav_map.find(slot);
+            if (it != inst.uav_map.end()) slot = it->second.dst_slot;
+        }
+        return true;
+    };
     for (uint32_t d = 0; d < index_dim; d++) {
         uint32_t rep = (op >> (22 + d * 3)) & 7u;
         if (rep == 0 /* IMM32 */) {
-            if (p >= end) return false;
+            if (p >= end) { err = "error: truncated IMM32 index\n"; return false; }
             if (d == 0) {
-                if (op_type == 8 /* CB */) {
-                    auto it = inst.cb_map.find(dw[p]);
-                    if (it != inst.cb_map.end()) { dw[p] = it->second.dst_slot; cb_off_vec4 = it->second.dst_offset / 16u; }
-                } else if (op_type == 7 /* SRV */) {
-                    auto it = inst.srv_map.find(dw[p]);
-                    if (it != inst.srv_map.end()) dw[p] = it->second.dst_slot;
-                } else if (op_type == 6 /* SAMPLER */) {
-                    auto it = inst.samp_map.find(dw[p]);
-                    if (it != inst.samp_map.end()) dw[p] = it->second.dst_slot;
-                } else if (op_type == 30 /* UAV */) {
-                    auto it = inst.uav_map.find(dw[p]);
-                    if (it != inst.uav_map.end()) dw[p] = it->second.dst_slot;
-                }
+                if (!remap_dim0(dw[p])) return false;
             } else if (d == 1 && op_type == 8 && cb_off_vec4) {
+                if (cb_off_vec4 > 0xffffffffu - dw[p]) { err = "error: constant buffer offset overflow\n"; return false; }
                 dw[p] += cb_off_vec4;
             }
             p++;
         } else if (rep == 1 /* IMM64 */) {
-            if (end - p < 2) return false;
+            if (end - p < 2) { err = "error: truncated IMM64 index\n"; return false; }
             p += 2;
         } else if (rep == 2 /* REL */) {
-            if (!patch_sm4_operand(dw, p, end, inst, depth + 1)) return false;
+            if (d == 1 && op_type == 8 && cb_off_vec4) {
+                err = "error: cannot apply non-zero constant buffer offset to dynamically indexed cbuffer operand\n";
+                return false;
+            }
+            if (!patch_sm4_operand(dw, p, end, inst_tok, has_ext_inst_tok, inst, depth + 1, err)) return false;
         } else if (rep == 3 /* IMM32+REL */) {
-            if (p >= end) return false;
-            if (d == 1 && op_type == 8 && cb_off_vec4) dw[p] += cb_off_vec4;
+            if (p >= end) { err = "error: truncated IMM32+REL index\n"; return false; }
+            if (d == 0) {
+                if (!remap_dim0(dw[p])) return false;
+            } else if (d == 1 && op_type == 8 && cb_off_vec4) {
+                if (cb_off_vec4 > 0xffffffffu - dw[p]) { err = "error: constant buffer offset overflow\n"; return false; }
+                dw[p] += cb_off_vec4;
+            }
             p++;
-            if (!patch_sm4_operand(dw, p, end, inst, depth + 1)) return false;
+            if (!patch_sm4_operand(dw, p, end, inst_tok, has_ext_inst_tok, inst, depth + 1, err)) return false;
         } else if (rep == 4 /* IMM64+REL */) {
-            if (end - p < 2) return false;
+            if (end - p < 2) { err = "error: truncated IMM64+REL index\n"; return false; }
+            if (d == 1 && op_type == 8 && cb_off_vec4) {
+                err = "error: cannot apply non-zero constant buffer offset to IMM64+REL cbuffer operand\n";
+                return false;
+            }
             p += 2;
-            if (!patch_sm4_operand(dw, p, end, inst, depth + 1)) return false;
+            if (!patch_sm4_operand(dw, p, end, inst_tok, has_ext_inst_tok, inst, depth + 1, err)) return false;
         } else {
+            err = "error: unsupported operand index representation\n";
             return false;
         }
     }
     return true;
 }
 
-void patch_shdr_bindings(std::vector<unsigned char> &shdr_buf, const ModuleInstance &inst)
+bool patch_shdr_bindings(std::vector<unsigned char> &shdr_buf, const ModuleInstance &inst, std::string &err)
 {
-    if (shdr_buf.size() < 8) return;
+    if (shdr_buf.size() < 8) { err = "error: truncated SHDR/SHEX chunk\n"; return false; }
     uint32_t total_dw = rd32(shdr_buf.data() + 4);
-    if (total_dw < 2 || total_dw > shdr_buf.size() / 4) return;
+    if (total_dw < 2 || total_dw > shdr_buf.size() / 4) { err = "error: invalid SHDR/SHEX length\n"; return false; }
     std::vector<uint32_t> dw(total_dw);
     memcpy(dw.data(), shdr_buf.data(), (size_t)total_dw * 4);
 
@@ -1776,55 +2133,90 @@ void patch_shdr_bindings(std::vector<unsigned char> &shdr_buf, const ModuleInsta
         uint32_t tok = dw[pos];
         uint32_t opcode = tok & 0x7FFu;
         uint32_t len = (tok >> 24) & 0x7Fu;
-        if (opcode == 11 /* CUSTOMDATA */ || len == 0) {
-            if (pos + 2 > total_dw) break;
+        if (opcode == 11 /* CUSTOMDATA */) {
+            if (pos + 2 > total_dw) { err = "error: truncated CUSTOMDATA instruction\n"; return false; }
             len = dw[pos + 1];
-            if (len < 2 || len > total_dw - pos) break;
+            if (len < 2 || len > total_dw - pos) { err = "error: invalid CUSTOMDATA length\n"; return false; }
             pos += len;
             continue;
         }
-        if (len > total_dw - pos) break;
+        if (len == 0 || len > total_dw - pos) { err = "error: malformed shader instruction length\n"; return false; }
         uint32_t p = pos + 1;
+        bool has_ext_inst_tok = (tok & 0x80000000u) != 0;
         uint32_t prev = tok;
         while ((prev & 0x80000000u) && p < pos + len) prev = dw[p++];
 
-        if (opcode == 89 /* DCL_CB */ || opcode == 88 /* DCL_RESOURCE */ || opcode == 90 /* DCL_SAMPLER */ ||
-            opcode == 165 /* DCL_RESOURCE_RAW */ || opcode == 166 /* DCL_RESOURCE_STRUCTURED */ ||
-            (opcode >= 160 && opcode <= 162 /* DCL_UAV_* */)) {
+        if (opcode == 88 /* DCL_RESOURCE */ || opcode == 89 /* DCL_CB */ || opcode == 90 /* DCL_SAMPLER */ ||
+            opcode == 156 /* DCL_UAV_TYPED */ || opcode == 157 /* DCL_UAV_RAW */ || opcode == 158 /* DCL_UAV_STRUCTURED */ ||
+            opcode == 161 /* DCL_RESOURCE_RAW */ || opcode == 162 /* DCL_RESOURCE_STRUCTURED */) {
             if (p < pos + len) {
+                uint32_t op_pos = p;
                 uint32_t op = dw[p++];
                 uint32_t op_type = (op >> 12) & 0xFFu;
+                uint32_t index_dim = (op >> 20) & 3u;
+                uint32_t rep0 = (op >> 22) & 7u;
+                uint32_t rep1 = (op >> 25) & 7u;
                 bool ext = (op & 0x80000000u) != 0;
                 while (ext && p < pos + len) ext = (dw[p++] & 0x80000000u) != 0;
-                if (p < pos + len) {
-                    if (op_type == 8) {
-                        auto it = inst.cb_map.find(dw[p]);
-                        if (it != inst.cb_map.end()) {
-                            dw[p] = it->second.dst_slot;
-                            if (it->second.dst_offset && p + 1 < pos + len) dw[p + 1] += it->second.dst_offset / 16u;
+                if (p < pos + len && index_dim >= 1 && rep0 == 0 /* IMM32 */) {
+                    if (op_type == 8 /* CB */ && opcode == 89) {
+                        if (index_dim == 2 && rep1 == 0 /* IMM32 */ && p + 1 < pos + len) {
+                            auto it = inst.cb_map.find(dw[p]);
+                            if (it != inst.cb_map.end()) {
+                                dw[p] = it->second.dst_slot;
+                                uint32_t add = it->second.dst_offset / 16u;
+                                if (add) {
+                                    if (add > 0xffffffffu - dw[p + 1]) {
+                                        err = "error: constant buffer declaration size overflow\n";
+                                        return false;
+                                    }
+                                    dw[p + 1] += add;
+                                }
+                            }
                         }
-                    } else if (op_type == 7) {
-                        auto it = inst.srv_map.find(dw[p]);
-                        if (it != inst.srv_map.end()) dw[p] = it->second.dst_slot;
-                    } else if (op_type == 6) {
+                    } else if (op_type == 7 /* SRV */) {
+                        auto uit = inst.srv_as_uav_map.find(dw[p]);
+                        if (uit != inst.srv_as_uav_map.end()) {
+                            if (opcode == 88 /* DCL_RESOURCE */) {
+                                uint32_t dim = (dw[pos] >> 11) & 0x1Fu;
+                                if (dim != 1 && dim != 2 && dim != 3 && dim != 5 && dim != 7 && dim != 9) {
+                                    err = "error: resource dimension cannot be bound as UAV\n";
+                                    return false;
+                                }
+                                dw[pos] = (dw[pos] & ~0x00FF07FFu) | 156u /* DCL_UAV_TYPED */;
+                            } else if (opcode == 161 /* DCL_RESOURCE_RAW */) {
+                                dw[pos] = (dw[pos] & ~0x7FFu) | 157u /* DCL_UAV_RAW */;
+                            } else if (opcode == 162 /* DCL_RESOURCE_STRUCTURED */) {
+                                dw[pos] = (dw[pos] & ~0x7FFu) | 158u /* DCL_UAV_STRUCTURED */;
+                            } else {
+                                err = "error: unsupported resource declaration for UAV rebinding\n";
+                                return false;
+                            }
+                            dw[op_pos] = (dw[op_pos] & ~(0xFFu << 12)) | (30u << 12);
+                            dw[p] = uit->second.dst_slot;
+                        } else {
+                            auto it = inst.srv_map.find(dw[p]);
+                            if (it != inst.srv_map.end()) dw[p] = it->second.dst_slot;
+                        }
+                    } else if (op_type == 6 /* SAMPLER */) {
                         auto it = inst.samp_map.find(dw[p]);
                         if (it != inst.samp_map.end()) dw[p] = it->second.dst_slot;
-                    } else if (op_type == 30) {
+                    } else if (op_type == 30 /* UAV */) {
                         auto it = inst.uav_map.find(dw[p]);
                         if (it != inst.uav_map.end()) dw[p] = it->second.dst_slot;
                     }
                 }
             }
-        } else if (!(opcode >= 88 && opcode <= 107) && !(opcode >= 113 && opcode <= 116) &&
-                   !(opcode >= 147 && opcode <= 167) && opcode != 173) {
+        } else if (!is_sm4_non_exec_opcode(opcode)) {
             uint32_t end = pos + len;
             while (p < end) {
-                if (!patch_sm4_operand(dw.data(), p, end, inst, 0)) break;
+                if (!patch_sm4_operand(dw.data(), p, end, dw[pos], has_ext_inst_tok, inst, 0, err)) return false;
             }
         }
         pos += len;
     }
     memcpy(shdr_buf.data(), dw.data(), (size_t)total_dw * 4);
+    return true;
 }
 
 void patch_rdef_bindings(std::vector<unsigned char> &rdef_buf, const ModuleInstance &inst)
@@ -1837,8 +2229,19 @@ void patch_rdef_bindings(std::vector<unsigned char> &rdef_buf, const ModuleInsta
             auto it = inst.cb_map.find(b.bind_point);
             if (it != inst.cb_map.end()) wr32(rdef_buf.data() + b.rdef_bindpoint_off, it->second.dst_slot);
         } else if (ModuleInstance::binding_matches_kind(b.type, 1)) {
-            auto it = inst.srv_map.find(b.bind_point);
-            if (it != inst.srv_map.end()) wr32(rdef_buf.data() + b.rdef_bindpoint_off, it->second.dst_slot);
+            auto uit = inst.srv_as_uav_map.find(b.bind_point);
+            if (uit != inst.srv_as_uav_map.end()) {
+                wr32(rdef_buf.data() + b.rdef_bindpoint_off, uit->second.dst_slot);
+                if (b.rdef_bindpoint_off >= 16) {
+                    uint32_t uav_type = (b.type == 5 /* STRUCTURED */) ? 6u /* UAV_RWSTRUCTURED */
+                                      : (b.type == 7 /* BYTEADDRESS */) ? 8u /* UAV_RWBYTEADDRESS */
+                                      : 4u /* UAV_RWTYPED */;
+                    wr32(rdef_buf.data() + (b.rdef_bindpoint_off - 16), uav_type);
+                }
+            } else {
+                auto it = inst.srv_map.find(b.bind_point);
+                if (it != inst.srv_map.end()) wr32(rdef_buf.data() + b.rdef_bindpoint_off, it->second.dst_slot);
+            }
         } else if (ModuleInstance::binding_matches_kind(b.type, 2)) {
             auto it = inst.samp_map.find(b.bind_point);
             if (it != inst.samp_map.end()) wr32(rdef_buf.data() + b.rdef_bindpoint_off, it->second.dst_slot);
@@ -1847,6 +2250,37 @@ void patch_rdef_bindings(std::vector<unsigned char> &rdef_buf, const ModuleInsta
             if (it != inst.uav_map.end()) wr32(rdef_buf.data() + b.rdef_bindpoint_off, it->second.dst_slot);
         }
     }
+}
+
+HRESULT patch_dxbc_bindings(const void *src_bytes, size_t src_len, const ModuleInstance &mi, ID3DBlob_ **shader, ID3DBlob_ **messages)
+{
+    std::vector<dxbc_chunk> cs;
+    if (!parse_dxbc(src_bytes, src_len, cs)) {
+        if (messages) { const char *e = "error: invalid DXBC container\n"; new_blob(e, strlen(e) + 1, messages); }
+        return E_FAIL;
+    }
+    std::vector<std::vector<unsigned char>> owned;
+    std::vector<dxbc_chunk> patched;
+    owned.reserve(cs.size());
+    patched.reserve(cs.size());
+    for (const auto &c : cs) {
+        if (c.tag == TAG_SHDR_ || c.tag == TAG_SHEX_) {
+            owned.emplace_back(c.data, c.data + c.size);
+            std::string perr;
+            if (!patch_shdr_bindings(owned.back(), mi, perr)) {
+                if (messages && !perr.empty()) new_blob(perr.c_str(), perr.size() + 1, messages);
+                return E_FAIL;
+            }
+            patched.push_back({ c.tag, owned.back().data(), (uint32_t)owned.back().size() });
+        } else if (c.tag == TAG_RDEF_) {
+            owned.emplace_back(c.data, c.data + c.size);
+            patch_rdef_bindings(owned.back(), mi);
+            patched.push_back({ c.tag, owned.back().data(), (uint32_t)owned.back().size() });
+        } else {
+            patched.push_back(c);
+        }
+    }
+    return build_dxbc(patched, shader);
 }
 
 /* ============================================================================
@@ -1888,7 +2322,7 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
     }
     HRESULT WINAPI AddClipPlaneFromCBuffer(UINT slot, UINT entry) override
     {
-        if (slot >= 14 || clip_planes.size() >= 6) return E_INVALIDARG;
+        if (slot >= 14 || entry >= 4096 || clip_planes.size() >= 6) return E_INVALIDARG;
         clip_planes.push_back({ slot, entry });
         return S_OK;
     }
@@ -1914,21 +2348,94 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
         }
         struct release_guard { ModuleInstance *p; ~release_guard() { if (p) p->Release(); } } guard{ mi };
 
+        bool has_rebinds = !mi->cb_map.empty() || !mi->srv_map.empty() || !mi->samp_map.empty() ||
+                           !mi->uav_map.empty() || !mi->srv_as_uav_map.empty();
+
         if (mi->is_flg) {
-            /* Substitute %ENTRY% with the requested entry point name and compile via vkd3d HLSL compiler */
-            std::string hlsl = mi->flg_hlsl_body;
-            const std::string ph = "%ENTRY%";
-            size_t pos = hlsl.find(ph);
-            while (pos != std::string::npos) {
-                hlsl.replace(pos, ph.size(), entry_name);
-                pos = hlsl.find(ph, pos + strlen(entry_name));
+            if (mi->flg_has_calls) {
+                if (messages) {
+                    const char *e = "error: linking external library CallFunction nodes is not implemented\n";
+                    new_blob(e, strlen(e) + 1, messages);
+                }
+                return E_NOTIMPL;
             }
-            HRESULT hr = compile_hlsl47(hlsl.data(), hlsl.size(), "flg.hlsl", nullptr, nullptr, entry_name, target_name, flags, shader, messages);
+            std::string clip_cbs, clip_fields, clip_stmts;
+            if (!clip_planes.empty()) {
+                if (want_stage != 1 /* VS */ || !mi->flg_has_out || mi->flg_pos_field.empty()) {
+                    if (messages) {
+                        const char *e = "error: AddClipPlaneFromCBuffer requires a vertex shader with an SV_Position output\n";
+                        new_blob(e, strlen(e) + 1, messages);
+                    }
+                    return E_FAIL;
+                }
+                std::unordered_map<UINT, UINT> slot_max_entry;
+                for (const auto &cp : clip_planes) {
+                    auto it = slot_max_entry.find(cp.slot);
+                    if (it == slot_max_entry.end() || cp.entry > it->second) slot_max_entry[cp.slot] = cp.entry;
+                }
+                for (const auto &kv : slot_max_entry) {
+                    char cb_line[160];
+                    snprintf(cb_line, sizeof cb_line,
+                             "cbuffer _tt_clip_cb%u : register(b%u) { float4 _tt_clip_v%u[%u]; };\n",
+                             kv.first, kv.first, kv.first, kv.second + 1u);
+                    clip_cbs += cb_line;
+                }
+                size_t nc = clip_planes.size();
+                if (nc == 1) {
+                    clip_fields += "    float _tt_clip0 : SV_ClipDistance0;\n";
+                } else if (nc <= 4) {
+                    char fl[64];
+                    snprintf(fl, sizeof fl, "    float%zu _tt_clip0 : SV_ClipDistance0;\n", nc);
+                    clip_fields += fl;
+                } else {
+                    clip_fields += "    float4 _tt_clip0 : SV_ClipDistance0;\n";
+                    if (nc == 5) clip_fields += "    float _tt_clip1 : SV_ClipDistance1;\n";
+                    else clip_fields += "    float2 _tt_clip1 : SV_ClipDistance1;\n";
+                }
+                static const char comps[4] = { 'x', 'y', 'z', 'w' };
+                for (size_t k = 0; k < nc; k++) {
+                    std::string lhs;
+                    if (k < 4) lhs = (nc == 1) ? "_out._tt_clip0" : (std::string("_out._tt_clip0.") + comps[k]);
+                    else lhs = (nc == 5) ? "_out._tt_clip1" : (std::string("_out._tt_clip1.") + comps[k - 4]);
+                    char rhs[128];
+                    snprintf(rhs, sizeof rhs, "_tt_clip_v%u[%u]", clip_planes[k].slot, clip_planes[k].entry);
+                    clip_stmts += "    " + lhs + " = dot(_out." + mi->flg_pos_field + ", " + rhs + ");\n";
+                }
+            }
+
+            /* Substitute placeholders and compile via vkd3d HLSL compiler */
+            std::string hlsl = mi->flg_hlsl_body;
+            auto replace_all = [&](const std::string &ph, const std::string &val) {
+                size_t p = hlsl.find(ph);
+                while (p != std::string::npos) {
+                    hlsl.replace(p, ph.size(), val);
+                    p = hlsl.find(ph, p + val.size());
+                }
+            };
+            replace_all("%ENTRY%", entry_name);
+            replace_all("/*%CLIP_CBUFFERS%*/\n", clip_cbs);
+            replace_all("/*%CLIP_OUT_FIELDS%*/\n", clip_fields);
+            replace_all("/*%CLIP_STMTS%*/\n", clip_stmts);
+
+            ID3DBlob_ *compiled = nullptr;
+            HRESULT hr = compile_hlsl47(hlsl.data(), hlsl.size(), "flg.hlsl", nullptr, nullptr, entry_name, target_name,
+                                        flags, has_rebinds ? &compiled : shader, messages);
             if (hr == (HRESULT)0x8007007E && messages && !*messages) {
                 const char *e = "error: vkd3d shader compiler unavailable for linking FLG module\n";
                 new_blob(e, strlen(e) + 1, messages);
             }
+            if (hr != S_OK || !has_rebinds) return hr;
+            hr = patch_dxbc_bindings(compiled->GetBufferPointer(), compiled->GetBufferSize(), *mi, shader, messages);
+            compiled->Release();
             return hr;
+        }
+
+        if (!clip_planes.empty()) {
+            if (messages) {
+                const char *e = "error: AddClipPlaneFromCBuffer is not implemented for precompiled DXBC modules\n";
+                new_blob(e, strlen(e) + 1, messages);
+            }
+            return E_NOTIMPL;
         }
 
         if (!mi->mod || mi->mod->dxbc.empty()) {
@@ -1971,28 +2478,10 @@ struct Linker final : tt::Com<Linker, ID3D11Linker_> {
             }
         }
 
-        bool has_rebinds = !mi->cb_map.empty() || !mi->srv_map.empty() || !mi->samp_map.empty() || !mi->uav_map.empty();
         if (!has_rebinds) return new_blob(src_bytes, src_len, shader);
 
         /* Rebuild DXBC with patched RDEF and SHDR/SHEX chunks and freshly computed MD5 checksum */
-        std::vector<std::vector<unsigned char>> owned;
-        std::vector<dxbc_chunk> patched;
-        owned.reserve(cs.size());
-        patched.reserve(cs.size());
-        for (const auto &c : cs) {
-            if (c.tag == TAG_SHDR_ || c.tag == TAG_SHEX_) {
-                owned.emplace_back(c.data, c.data + c.size);
-                patch_shdr_bindings(owned.back(), *mi);
-                patched.push_back({ c.tag, owned.back().data(), (uint32_t)owned.back().size() });
-            } else if (c.tag == TAG_RDEF_) {
-                owned.emplace_back(c.data, c.data + c.size);
-                patch_rdef_bindings(owned.back(), *mi);
-                patched.push_back({ c.tag, owned.back().data(), (uint32_t)owned.back().size() });
-            } else {
-                patched.push_back(c);
-            }
-        }
-        return build_dxbc(patched, shader);
+        return patch_dxbc_bindings(src_bytes, src_len, *mi, shader, messages);
     }
 };
 
@@ -2010,6 +2499,9 @@ struct FlgNodeData {
     UINT node_id = 0;
     FlgNodeKind kind = FlgNodeKind::Input;
     std::vector<FlgParam> params; /* Input/Output parameters or Call prototype parameters */
+    bool has_sig = false;         /* true if Call signature came from a library module */
+    bool has_return = true;
+    FlgParam ret_param{};
     std::string ns, func_name;
     ID3D11Module_ *module = nullptr;
     ~FlgNodeData() { if (module) module->Release(); }
@@ -2067,9 +2559,12 @@ std::string hlsl_type_name(const FlgParam &p)
     case 3: base = "float"; break;
     case 19: base = "uint"; break;
     case 39: base = "double"; break;
-    case 41: base = "min16float"; break;
-    case 44: base = "min16int"; break;
-    case 45: base = "min16uint"; break;
+    case 52: base = "min8float"; break;
+    case 53: base = "min10float"; break;
+    case 54: base = "min16float"; break;
+    case 55: base = "min12int"; break;
+    case 56: base = "min16int"; break;
+    case 57: base = "min16uint"; break;
     default: base = "float"; break;
     }
     UINT r = p.rows ? p.rows : 1, c = p.cols ? p.cols : 1;
@@ -2179,9 +2674,24 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         /* If the module is one of ours with library reflection data, inspect the function signature */
         Module *m = nullptr;
         if (mod->QueryInterface(IID_TT_ModuleImpl_, (void **)&m) == S_OK && m) {
-            if (m->data && m->data->is_library) {
+            bool is_lib = (m->data && m->data->is_library);
+            bool found_fn = false;
+            if (is_lib) {
                 for (const auto &f : m->data->lib_funcs) {
                     if (f.name == fn_name) {
+                        found_fn = true;
+                        nd->has_sig = true;
+                        nd->has_return = f.has_return;
+                        if (f.has_return) {
+                            nd->ret_param.name = f.ret_param.name;
+                            nd->ret_param.semantic = f.ret_param.semantic;
+                            nd->ret_param.type = f.ret_param.desc.Type;
+                            nd->ret_param.var_class = f.ret_param.desc.Class;
+                            nd->ret_param.rows = f.ret_param.desc.Rows;
+                            nd->ret_param.cols = f.ret_param.desc.Columns;
+                            nd->ret_param.interp = f.ret_param.desc.InterpolationMode;
+                            nd->ret_param.flags = f.ret_param.desc.Flags;
+                        }
                         for (const auto &p : f.params) {
                             FlgParam fp{};
                             fp.name = p.name; fp.semantic = p.semantic;
@@ -2195,6 +2705,8 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
                 }
             }
             m->Release();
+            if (is_lib && !found_fn)
+                return fail(E_FAIL, "error: function not found in library module\n");
         }
 
         auto *node = new (std::nothrow) LinkingNode();
@@ -2226,16 +2738,28 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
 
         if (!sdata || !ddata || sdata->graph_id != id || ddata->graph_id != id)
             return fail(E_INVALIDARG, "error: linking node does not belong to this graph\n");
+        if (sdata == ddata) return fail(E_FAIL, "error: cannot pass value from a node to itself\n");
         if (sdata->kind == FlgNodeKind::Output) return fail(E_FAIL, "error: cannot pass value from output node\n");
         if (ddata->kind == FlgNodeKind::Input) return fail(E_FAIL, "error: cannot pass value to input node\n");
+        if (sdata->kind == FlgNodeKind::Call && ddata->kind == FlgNodeKind::Call && sdata->node_id >= ddata->node_id)
+            return fail(E_FAIL, "error: backward or cyclic call node edge\n");
         if (sdata->kind == FlgNodeKind::Input && (src_idx < 0 || (size_t)src_idx >= sdata->params.size()))
             return fail(E_INVALIDARG, "error: input parameter index out of range\n");
         if (ddata->kind == FlgNodeKind::Output && (dst_idx < 0 || (size_t)dst_idx >= ddata->params.size()))
             return fail(E_INVALIDARG, "error: output parameter index out of range\n");
-        if (sdata->kind == FlgNodeKind::Call && src_idx < -1)
-            return fail(E_INVALIDARG, "error: invalid source call parameter index\n");
-        if (ddata->kind == FlgNodeKind::Call && dst_idx < 0)
-            return fail(E_INVALIDARG, "error: invalid destination call parameter index\n");
+        if (sdata->kind == FlgNodeKind::Call) {
+            if (src_idx == -1) {
+                if (!sdata->has_return) return fail(E_INVALIDARG, "error: called function has no return value\n");
+            } else if (src_idx < -1) {
+                return fail(E_INVALIDARG, "error: invalid source call parameter index\n");
+            } else if (sdata->has_sig ? ((size_t)src_idx >= sdata->params.size()) : (src_idx >= 128)) {
+                return fail(E_INVALIDARG, "error: source call parameter index out of range\n");
+            }
+        }
+        if (ddata->kind == FlgNodeKind::Call) {
+            if (dst_idx < 0 || (ddata->has_sig ? ((size_t)dst_idx >= ddata->params.size()) : (dst_idx >= 128)))
+                return fail(E_INVALIDARG, "error: destination call parameter index out of range\n");
+        }
         if (!valid_swizzle(src_sw, false) || !valid_swizzle(dst_sw, true))
             return fail(E_INVALIDARG, "error: invalid swizzle specification\n");
 
@@ -2252,7 +2776,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         return new_blob(last_error.c_str(), last_error.size() + 1, error);
     }
 
-    bool build_hlsl(const char *entry_placeholder, std::string &hlsl)
+    bool build_hlsl(const char *entry_placeholder, bool for_linker, std::string &hlsl)
     {
         if (!input_node || !output_node) {
             last_error = "error: both input and output signatures must be set before generating HLSL\n";
@@ -2261,16 +2785,23 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         hlsl.clear();
         hlsl += "// Generated by ID3D11FunctionLinkingGraph\n";
 
+        auto call_ret_type = [](const FlgNodeData &cn) -> std::string {
+            if (!cn.has_return) return "void";
+            if (cn.has_sig) return hlsl_type_name(cn.ret_param);
+            return "float4";
+        };
+
         /* External function prototypes for any CallFunction nodes */
         for (const auto &cn : call_nodes) {
-            hlsl += "float4 ";
+            hlsl += call_ret_type(*cn);
+            hlsl += ' ';
             if (!cn->ns.empty()) { hlsl += cn->ns; hlsl += '_'; }
             hlsl += cn->func_name;
             hlsl += '(';
             size_t nparams = cn->params.size();
-            if (nparams == 0) {
+            if (!cn->has_sig) {
                 for (const auto &e : edges)
-                    if (e.dst == cn && e.dst_idx >= 0 && (size_t)(e.dst_idx + 1) > nparams) nparams = (size_t)(e.dst_idx + 1);
+                    if (e.dst == cn && e.dst_idx >= 0 && (size_t)e.dst_idx + 1u > nparams) nparams = (size_t)e.dst_idx + 1u;
             }
             for (size_t i = 0; i < nparams; i++) {
                 if (i) hlsl += ", ";
@@ -2285,34 +2816,44 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
             hlsl += ");\n";
         }
 
-        hlsl += "struct FLG_Input {\n";
-        for (const auto &p : input_node->params) {
-            hlsl += "    ";
-            hlsl += hlsl_interp_prefix(p.interp);
-            hlsl += hlsl_type_name(p);
-            hlsl += ' ';
-            hlsl += p.name;
-            if (!p.semantic.empty()) { hlsl += " : "; hlsl += p.semantic; }
-            hlsl += ";\n";
-        }
-        hlsl += "};\n";
+        if (for_linker) hlsl += "/*%CLIP_CBUFFERS%*/\n";
 
-        hlsl += "struct FLG_Output {\n";
-        for (const auto &p : output_node->params) {
-            hlsl += "    ";
-            hlsl += hlsl_interp_prefix(p.interp);
-            hlsl += hlsl_type_name(p);
-            hlsl += ' ';
-            hlsl += p.name;
-            if (!p.semantic.empty()) { hlsl += " : "; hlsl += p.semantic; }
-            hlsl += ";\n";
-        }
-        hlsl += "};\n\n";
+        bool has_in = !input_node->params.empty();
+        bool has_out = !output_node->params.empty();
 
-        hlsl += "FLG_Output ";
+        if (has_in) {
+            hlsl += "struct FLG_Input {\n";
+            for (const auto &p : input_node->params) {
+                hlsl += "    ";
+                hlsl += hlsl_interp_prefix(p.interp);
+                hlsl += hlsl_type_name(p);
+                hlsl += ' ';
+                hlsl += p.name;
+                if (!p.semantic.empty()) { hlsl += " : "; hlsl += p.semantic; }
+                hlsl += ";\n";
+            }
+            hlsl += "};\n";
+        }
+
+        if (has_out) {
+            hlsl += "struct FLG_Output {\n";
+            for (const auto &p : output_node->params) {
+                hlsl += "    ";
+                hlsl += hlsl_interp_prefix(p.interp);
+                hlsl += hlsl_type_name(p);
+                hlsl += ' ';
+                hlsl += p.name;
+                if (!p.semantic.empty()) { hlsl += " : "; hlsl += p.semantic; }
+                hlsl += ";\n";
+            }
+            if (for_linker) hlsl += "/*%CLIP_OUT_FIELDS%*/\n";
+            hlsl += "};\n\n";
+        }
+
+        hlsl += has_out ? "FLG_Output " : "void ";
         hlsl += entry_placeholder;
-        hlsl += "(FLG_Input _in)\n{\n";
-        hlsl += "    FLG_Output _out = (FLG_Output)0;\n";
+        hlsl += has_in ? "(FLG_Input _in)\n{\n" : "()\n{\n";
+        if (has_out) hlsl += "    FLG_Output _out = (FLG_Output)0;\n";
 
         auto src_expr = [&](const FlgEdge &e) {
             std::string s;
@@ -2329,8 +2870,10 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         /* Emit call nodes in declaration order, wiring inputs from earlier nodes */
         for (const auto &cn : call_nodes) {
             size_t nparams = cn->params.size();
-            for (const auto &e : edges)
-                if (e.dst == cn && e.dst_idx >= 0 && (size_t)(e.dst_idx + 1) > nparams) nparams = (size_t)(e.dst_idx + 1);
+            if (!cn->has_sig) {
+                for (const auto &e : edges)
+                    if (e.dst == cn && e.dst_idx >= 0 && (size_t)e.dst_idx + 1u > nparams) nparams = (size_t)e.dst_idx + 1u;
+            }
             for (size_t i = 0; i < nparams; i++) {
                 std::string tname = (i < cn->params.size()) ? hlsl_type_name(cn->params[i]) : "float4";
                 std::string vname = "_call" + std::to_string(cn->node_id) + "_p" + std::to_string(i);
@@ -2343,8 +2886,12 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
                     }
                 }
             }
-            std::string ret_var = "_call" + std::to_string(cn->node_id) + "_ret";
-            hlsl += "    float4 " + ret_var + " = ";
+            if (cn->has_return) {
+                std::string ret_var = "_call" + std::to_string(cn->node_id) + "_ret";
+                hlsl += "    " + call_ret_type(*cn) + " " + ret_var + " = ";
+            } else {
+                hlsl += "    ";
+            }
             if (!cn->ns.empty()) { hlsl += cn->ns; hlsl += '_'; }
             hlsl += cn->func_name + "(";
             for (size_t i = 0; i < nparams; i++) {
@@ -2355,14 +2902,18 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         }
 
         /* Wire output assignments */
-        for (const auto &e : edges) {
-            if (e.dst == output_node) {
-                hlsl += "    _out." + output_node->params[(size_t)e.dst_idx].name;
-                if (!e.dst_swizzle.empty()) { hlsl += '.'; hlsl += e.dst_swizzle; }
-                hlsl += " = " + src_expr(e) + ";\n";
+        if (has_out) {
+            for (const auto &e : edges) {
+                if (e.dst == output_node) {
+                    hlsl += "    _out." + output_node->params[(size_t)e.dst_idx].name;
+                    if (!e.dst_swizzle.empty()) { hlsl += '.'; hlsl += e.dst_swizzle; }
+                    hlsl += " = " + src_expr(e) + ";\n";
+                }
             }
+            if (for_linker) hlsl += "/*%CLIP_STMTS%*/\n";
+            hlsl += "    return _out;\n";
         }
-        hlsl += "    return _out;\n}\n";
+        hlsl += "}\n";
         return true;
     }
 
@@ -2372,7 +2923,7 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         *buffer = nullptr;
         if (flags != 0) return fail(E_INVALIDARG, "error: unsupported GenerateHlsl flags\n");
         std::string hlsl;
-        if (!build_hlsl("main", hlsl)) return E_FAIL;
+        if (!build_hlsl("main", false, hlsl)) return E_FAIL;
         last_error.clear();
         return new_blob(hlsl.c_str(), hlsl.size() + 1, buffer);
     }
@@ -2383,13 +2934,18 @@ struct FunctionLinkingGraph final : tt::Com<FunctionLinkingGraph, ID3D11Function
         if (!instance) return fail(E_INVALIDARG, "error: output module instance pointer is NULL\n");
         *instance = nullptr;
         std::string hlsl;
-        if (!build_hlsl("%ENTRY%", hlsl)) {
+        if (!build_hlsl("%ENTRY%", true, hlsl)) {
             if (messages && !last_error.empty()) new_blob(last_error.c_str(), last_error.size() + 1, messages);
             return E_FAIL;
         }
         auto *mi = new (std::nothrow) ModuleInstance();
         if (!mi) return fail(E_OUTOFMEMORY, "error: out of memory\n");
         mi->is_flg = true;
+        mi->flg_has_calls = !call_nodes.empty();
+        mi->flg_has_out = !output_node->params.empty();
+        for (const auto &p : output_node->params) {
+            if (to_lower_ascii(p.semantic) == "sv_position") { mi->flg_pos_field = p.name; break; }
+        }
         mi->flg_hlsl_body = std::move(hlsl);
         *instance = static_cast<ID3D11ModuleInstance_ *>(mi);
         last_error.clear();
@@ -2411,13 +2967,15 @@ static WINAPI HRESULT tt_D3DAssemble(const void *data, SIZE_T data_size, const c
     if (error_messages) *error_messages = nullptr;
     if (!data || !data_size) return D3DXERR_INVALIDDATA_;
 
+    StdIncludeHolder std_inc;
+    include = std_inc.resolve(include, filename);
+
     std::string pp, pp_err;
     if (!preprocess_asm((const char *)data, data_size, filename, defines, include, pp, pp_err)) {
         if (error_messages && !pp_err.empty()) new_blob(pp_err.c_str(), pp_err.size() + 1, error_messages);
         return D3DXERR_INVALIDDATA_;
     }
-    if (!assemble_sm13(pp, filename, shader, error_messages)) return D3DXERR_INVALIDDATA_;
-    return S_OK;
+    return assemble_sm13(pp, filename, shader, error_messages);
 }
 
 static WINAPI HRESULT tt_D3DLoadModule(const void *data, SIZE_T size, ID3D11Module_ **module)
@@ -2429,21 +2987,25 @@ static WINAPI HRESULT tt_D3DLoadModule(const void *data, SIZE_T size, ID3D11Modu
     std::vector<dxbc_chunk> cs;
     if (!parse_dxbc(data, size, cs)) return E_FAIL;
 
+    uint32_t dxbc_total = rd32((const unsigned char *)data + 24);
     auto md = std::make_shared<ModuleData>();
-    md->dxbc.assign((const unsigned char *)data, (const unsigned char *)data + size);
+    md->dxbc.assign((const unsigned char *)data, (const unsigned char *)data + dxbc_total);
 
     bool has_code = false;
     for (const auto &c : cs) {
         if (c.tag == TAG_SHDR_ || c.tag == TAG_SHEX_) has_code = true;
         else if (c.tag == TAG_LIBH_ || c.tag == TAG_LIBF_) { has_code = true; md->is_library = true; }
-        else if (c.tag == TAG_RDEF_) md->has_rdef = parse_rdef_chunk(c.data, c.size, md->rdef);
+        else if (c.tag == TAG_RDEF_) {
+            if (!parse_rdef_chunk(c.data, c.size, md->rdef)) return E_FAIL;
+            md->has_rdef = true;
+        }
     }
     if (!has_code) return E_FAIL;
 
     if (md->is_library) {
         std::string creator;
         UINT flags = 0;
-        parse_library_dxbc(data, size, creator, flags, md->lib_funcs);
+        if (!parse_library_dxbc(data, dxbc_total, creator, flags, md->lib_funcs, true)) return E_FAIL;
     }
 
     auto *m = new (std::nothrow) Module();
@@ -2484,16 +3046,20 @@ static WINAPI HRESULT tt_D3DReflectLibrary(const void *data, SIZE_T size, const 
     std::string creator;
     UINT flags = 0;
     std::vector<parsed_func> funcs;
-    if (!parse_library_dxbc(data, size, creator, flags, funcs)) return E_FAIL;
+    if (!parse_library_dxbc(data, size, creator, flags, funcs, false)) return E_FAIL;
 
     auto *lr = new (std::nothrow) LibraryReflection();
     if (!lr) return E_OUTOFMEMORY;
     lr->creator = std::move(creator);
     lr->flags = flags;
     lr->funcs.reserve(funcs.size());
+    size_t type_budget = 65536u;
     for (auto &f : funcs) {
         auto fo = std::make_unique<LibFuncRefl>();
-        fo->init(std::move(f));
+        if (!fo->init(std::move(f), type_budget)) {
+            lr->Release();
+            return E_FAIL;
+        }
         lr->funcs.push_back(std::move(fo));
     }
     *out = static_cast<ID3D11LibraryReflection_ *>(lr);

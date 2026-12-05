@@ -18,55 +18,38 @@
  * lib32-vkd3d) the functions that compile, preprocess, reflect or disassemble fail with
  * HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND) and the runtime logs why once.
  */
-#include "titania.h"
+#include "d3dcompiler_int.h"
 #include "com.h"
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <dlfcn.h>
 #include <new>
 #include <string>
+#include <utility>
 #include <vector>
 #include <zlib.h>
 
 namespace tt_d3dc {
-struct SHADER_MACRO { const char *Name, *Definition; };
-/* ID3DInclude: no IUnknown, two methods (d3dcommon.h); vkd3d calls ours, we call the application's */
-struct ID3DInclude_ {
-    virtual HRESULT WINAPI Open(int type, const char *name, const void *parent, const void **data, UINT *bytes) = 0;
-    virtual HRESULT WINAPI Close(const void *data) = 0;
-};
-struct ID3DBlob_ {
-    virtual HRESULT WINAPI QueryInterface(const GUID &, void **) = 0;
-    virtual ULONG WINAPI AddRef() = 0;
-    virtual ULONG WINAPI Release() = 0;
-    virtual void *WINAPI GetBufferPointer() = 0;
-    virtual SIZE_T WINAPI GetBufferSize() = 0;
-};
-struct dxbc_chunk { uint32_t tag; const unsigned char *data; uint32_t size; };
-HRESULT new_blob(const void *src, size_t n, ID3DBlob_ **out);
-bool parse_dxbc(const void *src, SIZE_T n, std::vector<dxbc_chunk> &out);
-HRESULT build_dxbc(const std::vector<dxbc_chunk> &chunks, ID3DBlob_ **out);
-HRESULT compile_hlsl47(const void *data, SIZE_T size, const char *file, const SHADER_MACRO *defs, ID3DInclude_ *inc,
-                       const char *entry, const char *target, UINT flags, ID3DBlob_ **shader, ID3DBlob_ **errors);
-HRESULT preprocess_hlsl47(const void *data, SIZE_T size, const char *file, const SHADER_MACRO *defs, ID3DInclude_ *inc,
-                          ID3DBlob_ **out, ID3DBlob_ **errors);
-HRESULT disassemble_dxbc(const void *data, SIZE_T size, UINT flags, const char *comments, ID3DBlob_ **out);
-
 /* D3D10 Effect COM interfaces (d3d10effect.h): outside anonymous namespace so GCC never devirtualises
  * calls on caller-supplied ID3D10Effect implementations */
 struct D3D10_EFFECT_TYPE_DESC_ {
     const char *TypeName;
     UINT Class, Type, Elements, Members, Rows, Columns, PackedSize, UnpackedSize, Stride;
 };
+static_assert(sizeof(D3D10_EFFECT_TYPE_DESC_) == (TT_64 ? 48 : 40), "D3D10_EFFECT_TYPE_DESC layout");
 struct D3D10_EFFECT_VARIABLE_DESC_ {
     const char *Name, *Semantic;
     UINT Flags, Annotations, BufferOffset, ExplicitBindPoint;
 };
+static_assert(sizeof(D3D10_EFFECT_VARIABLE_DESC_) == (TT_64 ? 32 : 24), "D3D10_EFFECT_VARIABLE_DESC layout");
 struct D3D10_TECHNIQUE_DESC_ { const char *Name; UINT Passes, Annotations; };
+static_assert(sizeof(D3D10_TECHNIQUE_DESC_) == (TT_64 ? 16 : 12), "D3D10_TECHNIQUE_DESC layout");
 struct D3D10_EFFECT_DESC_ {
     BOOL IsChildEffect;
     UINT ConstantBuffers, SharedConstantBuffers, GlobalVariables, SharedGlobalVariables, Techniques;
 };
+static_assert(sizeof(D3D10_EFFECT_DESC_) == 24, "D3D10_EFFECT_DESC layout");
 struct D3D10_EFFECT_SHADER_DESC_ {
     const BYTE *pInputSignature;
     BOOL IsInline;
@@ -75,6 +58,7 @@ struct D3D10_EFFECT_SHADER_DESC_ {
     const char *SODecl;
     UINT NumInputSignatureEntries, NumOutputSignatureEntries;
 };
+static_assert(sizeof(D3D10_EFFECT_SHADER_DESC_) == (TT_64 ? 48 : 28), "D3D10_EFFECT_SHADER_DESC layout");
 struct D3D10_PASS_DESC_ {
     const char *Name;
     UINT Annotations;
@@ -83,11 +67,13 @@ struct D3D10_PASS_DESC_ {
     UINT StencilRef, SampleMask;
     float BlendFactor[4];
 };
+static_assert(sizeof(D3D10_PASS_DESC_) == (TT_64 ? 56 : 40), "D3D10_PASS_DESC layout");
 struct ID3D10EffectShaderVariable_;
 struct D3D10_PASS_SHADER_DESC_ {
     ID3D10EffectShaderVariable_ *pShaderVariable;
     UINT ShaderIndex;
 };
+static_assert(sizeof(D3D10_PASS_SHADER_DESC_) == (TT_64 ? 16 : 8), "D3D10_PASS_SHADER_DESC layout");
 struct ID3D10EffectType_ {
     virtual BOOL WINAPI IsValid() = 0;
     virtual HRESULT WINAPI GetDesc(D3D10_EFFECT_TYPE_DESC_ *desc) = 0;
@@ -339,7 +325,7 @@ bool absolute(const std::u16string &p) { return (p.size() > 1 && p[1] == u':') |
 
 /* D3D_COMPILE_STANDARD_FILE_INCLUDE: "file" and <file> are looked up next to the including file
  * (the main file's directory for the first level), then in the current directory */
-struct std_include : ID3DInclude_ {
+struct std_include final : ID3DInclude_ {
     std::u16string base;
     struct opened { std::vector<char> data; std::u16string dir; };
     std::vector<opened *> files;
@@ -474,31 +460,69 @@ template <unsigned V> HRESULT preprocess_impl(const void *d, SIZE_T n, const cha
     /* vkd3d before 2.1 preprocesses like 47 only; the preprocessor is the same for 46 */
     return vk.preprocess ? vk.preprocess(d, n, file, defs, inc, out, err, V) : vk.preprocess47(d, n, file, defs, inc, out, err);
 }
+HRESULT disassemble_dxbc_impl(const void *data, SIZE_T size, UINT flags, const char *comments, ID3DBlob_ **out)
+{
+    if (!out) return E_INVALIDARG_;
+    *out = nullptr;
+    if (!data || !size) return E_INVALIDARG_;
+    if (!load() || !vk.disassemble) return MOD_NOT_FOUND;
+    return vk.disassemble(data, size, flags, comments, out);
+}
 } // namespace
 
 namespace tt_d3dc {
+ID3DInclude_ *StdIncludeHolder::resolve(ID3DInclude_ *inc, const char *base_file)
+{
+    if (inc != STANDARD_INCLUDE) return inc;
+    auto *si = new (std::nothrow) std_include();
+    if (!si) return nullptr;
+    si->base = dir_of(widen(base_file));
+    impl = si;
+    return si;
+}
+StdIncludeHolder::~StdIncludeHolder()
+{
+    delete static_cast<std_include *>(impl);
+}
 HRESULT new_blob(const void *src, size_t n, ID3DBlob_ **out) { return new_blob_impl(src, n, out); }
 bool parse_dxbc(const void *src, SIZE_T n, std::vector<dxbc_chunk> &out)
 {
+    out.clear();
     const unsigned char *d = (const unsigned char *)src;
     if (!d || n < 32 || rd32(d) != TAG_DXBC) return false;
     uint32_t total = rd32(d + 24), count = rd32(d + 28);
     if (total < 32 || total > n || count > (total - 32) / 12) return false;
+    uint32_t hdr_end = 32u + 4u * count;
+    std::vector<std::pair<uint32_t, uint32_t>> spans;
+    spans.reserve(count);
+    out.reserve(count);
     for (uint32_t i = 0; i < count; i++) {
         uint32_t off = rd32(d + 32 + 4 * i);
-        if (off < 32 + 4 * count || off > total - 8 || rd32(d + off + 4) > total - 8 - off) return false;
-        out.push_back({ rd32(d + off), d + off + 8, rd32(d + off + 4) });
+        if (off < hdr_end || off > total - 8) return false;
+        uint32_t sz = rd32(d + off + 4);
+        if (sz > total - 8 - off) return false;
+        spans.push_back({ off, off + 8u + sz });
+        out.push_back({ rd32(d + off), d + off + 8, sz });
+    }
+    if (spans.size() > 1) {
+        std::sort(spans.begin(), spans.end());
+        for (size_t i = 1; i < spans.size(); i++) {
+            if (spans[i].first < spans[i - 1].second) { out.clear(); return false; }
+        }
     }
     return true;
 }
 /* a new container with the chunks (each starting on a 4-byte boundary) and a fresh checksum */
 HRESULT build_dxbc(const std::vector<dxbc_chunk> &chunks, ID3DBlob_ **out)
 {
-    size_t total = 32 + 4 * chunks.size();
-    for (auto &c : chunks) total = ((total + 3) & ~(size_t)3) + 8 + c.size;
-    if (total > 0xffffffffu) return E_INVALIDARG_;
+    if (chunks.size() > 0x10000000u) return E_INVALIDARG_;
+    uint64_t total = 32u + 4u * (uint64_t)chunks.size();
+    for (auto &c : chunks) {
+        total = ((total + 3u) & ~(uint64_t)3u) + 8u + (uint64_t)c.size;
+        if (total > 0x7fffffffu) return E_INVALIDARG_;
+    }
     ID3DBlob_ *b = nullptr;
-    HRESULT hr = new_blob(nullptr, total, &b);
+    HRESULT hr = new_blob(nullptr, (size_t)total, &b);
     if (hr != S_OK) return hr;
     unsigned char *d = (unsigned char *)b->GetBufferPointer();
     wr32(d, TAG_DXBC); wr32(d + 20, 1); wr32(d + 24, (uint32_t)total); wr32(d + 28, (uint32_t)chunks.size());
@@ -510,7 +534,7 @@ HRESULT build_dxbc(const std::vector<dxbc_chunk> &chunks, ID3DBlob_ **out)
         if (chunks[i].size) memcpy(d + off + 8, chunks[i].data, chunks[i].size);
         off += 8 + chunks[i].size;
     }
-    dxbc_checksum(d, total);
+    dxbc_checksum(d, (size_t)total);
     *out = b;
     return S_OK;
 }
@@ -519,18 +543,14 @@ HRESULT compile_hlsl47(const void *data, SIZE_T size, const char *file, const SH
 {
     return compile2<47>(data, size, file, defs, inc, entry, target, flags, 0, 0, nullptr, 0, shader, errors);
 }
-HRESULT preprocess_hlsl47(const void *data, SIZE_T size, const char *file, const SHADER_MACRO *defs, ID3DInclude_ *inc,
-                          ID3DBlob_ **out, ID3DBlob_ **errors)
+bool is_sm4_non_exec_opcode(uint32_t op)
 {
-    return preprocess_impl<47>(data, size, file, defs, inc, out, errors);
-}
-HRESULT disassemble_dxbc(const void *data, SIZE_T size, UINT flags, const char *comments, ID3DBlob_ **out)
-{
-    if (!out) return E_INVALIDARG_;
-    *out = nullptr;
-    if (!data || !size) return E_INVALIDARG_;
-    if (!load() || !vk.disassemble) return MOD_NOT_FOUND;
-    return vk.disassemble(data, size, flags, comments, out);
+    if (op == 11 /* CUSTOMDATA */) return true;
+    if (op >= 88 && op <= 106) return true;        /* DCL_RESOURCE .. DCL_GLOBAL_FLAGS */
+    if (op >= 113 && op <= 116) return true;       /* HS_DECLS .. HS_JOIN_PHASE */
+    if (op >= 143 && op <= 162) return true;       /* DCL_STREAM .. DCL_RESOURCE_STRUCTURED */
+    if (op == 206) return true;                    /* DCL_GS_INSTANCE_COUNT */
+    return false;
 }
 } // namespace tt_d3dc
 
@@ -806,50 +826,60 @@ static WINAPI HRESULT tt_D3DWriteBlobToFile(ID3DBlob_ *blob, const WCHAR *file, 
 namespace {
 constexpr uint32_t TAG_D3DC = 0x43443344u;   /* "D3DC" */
 constexpr UINT D3D_COMPRESS_KEEP_ALL = 1;
+constexpr UINT MAX_COMPRESS_SHADERS = 65536u;
 constexpr size_t MAX_COMPRESS_PAYLOAD = 512u * 1024u * 1024u;
 struct D3D_SHADER_DATA_ { const void *pBytecode; SIZE_T BytecodeLength; };
 static_assert(sizeof(D3D_SHADER_DATA_) == 2 * sizeof(void *), "D3D_SHADER_DATA layout");
+struct malloc_buf {
+    unsigned char *p = nullptr;
+    ~malloc_buf() { free(p); }
+    void reset() { free(p); p = nullptr; }
+};
 } // namespace
 
 static WINAPI HRESULT tt_D3DCompressShaders(UINT num_shaders, const D3D_SHADER_DATA_ *shader_data, UINT flags, ID3DBlob_ **compressed_data)
 {
     if (!compressed_data) return E_INVALIDARG_;
     *compressed_data = nullptr;
-    if (!num_shaders || !shader_data || (flags & ~D3D_COMPRESS_KEEP_ALL)) return E_INVALIDARG_;
-    if (num_shaders > MAX_COMPRESS_PAYLOAD / 4) return E_INVALIDARG_;
+    if (!num_shaders || num_shaders > MAX_COMPRESS_SHADERS || !shader_data || (flags & ~D3D_COMPRESS_KEEP_ALL))
+        return E_INVALIDARG_;
 
-    std::vector<D3D_SHADER_DATA_> items(num_shaders);
     size_t payload_size = (size_t)num_shaders * 4;
     for (UINT i = 0; i < num_shaders; i++) {
-        memcpy(&items[i], (const unsigned char *)shader_data + (size_t)i * sizeof(D3D_SHADER_DATA_), sizeof(D3D_SHADER_DATA_));
-        if (!items[i].pBytecode || !items[i].BytecodeLength || items[i].BytecodeLength > MAX_COMPRESS_PAYLOAD)
+        D3D_SHADER_DATA_ item{};
+        memcpy(&item, (const unsigned char *)shader_data + (size_t)i * sizeof(D3D_SHADER_DATA_), sizeof(D3D_SHADER_DATA_));
+        if (!item.pBytecode || !item.BytecodeLength || item.BytecodeLength > MAX_COMPRESS_PAYLOAD)
             return E_INVALIDARG_;
-        if (items[i].BytecodeLength > MAX_COMPRESS_PAYLOAD - payload_size) return E_OUTOFMEMORY_;
-        payload_size += items[i].BytecodeLength;
+        if (item.BytecodeLength > MAX_COMPRESS_PAYLOAD - payload_size) return E_OUTOFMEMORY_;
+        payload_size += item.BytecodeLength;
     }
 
-    std::vector<unsigned char> payload(payload_size);
+    malloc_buf payload{ (unsigned char *)malloc(payload_size) };
+    if (!payload.p) return E_OUTOFMEMORY_;
     size_t pos = (size_t)num_shaders * 4;
     for (UINT i = 0; i < num_shaders; i++) {
-        wr32(payload.data() + (size_t)i * 4, (uint32_t)items[i].BytecodeLength);
-        memcpy(payload.data() + pos, items[i].pBytecode, items[i].BytecodeLength);
-        pos += items[i].BytecodeLength;
+        D3D_SHADER_DATA_ item{};
+        memcpy(&item, (const unsigned char *)shader_data + (size_t)i * sizeof(D3D_SHADER_DATA_), sizeof(D3D_SHADER_DATA_));
+        wr32(payload.p + (size_t)i * 4, (uint32_t)item.BytecodeLength);
+        memcpy(payload.p + pos, item.pBytecode, item.BytecodeLength);
+        pos += item.BytecodeLength;
     }
 
     uLong crc = crc32(0L, Z_NULL, 0);
-    crc = crc32(crc, payload.data(), (uInt)payload.size());
-    uLongf comp_len = compressBound((uLong)payload.size());
-    std::vector<unsigned char> out(24 + comp_len);
-    if (compress2(out.data() + 24, &comp_len, payload.data(), (uLong)payload.size(), Z_BEST_COMPRESSION) != Z_OK)
+    crc = crc32(crc, payload.p, (uInt)payload_size);
+    uLongf comp_len = compressBound((uLong)payload_size);
+    malloc_buf out{ (unsigned char *)malloc(24u + (size_t)comp_len) };
+    if (!out.p) return E_OUTOFMEMORY_;
+    if (compress2(out.p + 24, &comp_len, payload.p, (uLong)payload_size, Z_BEST_COMPRESSION) != Z_OK)
         return E_FAIL_;
-    out.resize(24 + comp_len);
-    wr32(out.data() + 0, TAG_D3DC);
-    wr32(out.data() + 4, 1);
-    wr32(out.data() + 8, num_shaders);
-    wr32(out.data() + 12, (uint32_t)payload.size());
-    wr32(out.data() + 16, (uint32_t)crc);
-    wr32(out.data() + 20, flags);
-    return new_blob(out.data(), out.size(), compressed_data);
+    payload.reset();
+    wr32(out.p + 0, TAG_D3DC);
+    wr32(out.p + 4, 1);
+    wr32(out.p + 8, num_shaders);
+    wr32(out.p + 12, (uint32_t)payload_size);
+    wr32(out.p + 16, (uint32_t)crc);
+    wr32(out.p + 20, flags);
+    return new_blob(out.p, 24u + (size_t)comp_len, compressed_data);
 }
 
 static WINAPI HRESULT tt_D3DDecompressShaders(const void *src_data, SIZE_T src_data_size, UINT num_shaders, UINT start_index,
@@ -862,33 +892,76 @@ static WINAPI HRESULT tt_D3DDecompressShaders(const void *src_data, SIZE_T src_d
     const unsigned char *hdr = (const unsigned char *)src_data;
     if (rd32(hdr + 0) != TAG_D3DC || rd32(hdr + 4) != 1) return E_FAIL_;
     uint32_t count = rd32(hdr + 8), uncomp_size = rd32(hdr + 12), expected_crc = rd32(hdr + 16);
-    if (!count || uncomp_size > MAX_COMPRESS_PAYLOAD || (size_t)count > uncomp_size / 4) return E_FAIL_;
-
-    std::vector<unsigned char> payload(uncomp_size);
-    uLongf dest_len = uncomp_size;
-    if (uncompress(payload.data(), &dest_len, hdr + 24, (uLong)(src_data_size - 24)) != Z_OK || dest_len != uncomp_size)
+    if (!count || count > MAX_COMPRESS_SHADERS || uncomp_size > MAX_COMPRESS_PAYLOAD || (size_t)count > uncomp_size / 4)
         return E_FAIL_;
+
+    size_t comp_size = src_data_size - 24;
+    if (comp_size == 0) return E_FAIL_;
+    /* Reject pathological zip-bomb expansion ratios above 16 MiB before allocating */
+    if (uncomp_size > 16u * 1024u * 1024u && (uint64_t)uncomp_size > (uint64_t)comp_size * 128u)
+        return E_FAIL_;
+
+    size_t cap = std::min<size_t>(uncomp_size, std::max<size_t>(4096u, comp_size > SIZE_MAX / 4 ? uncomp_size : comp_size * 4));
+    malloc_buf payload{ (unsigned char *)malloc(cap) };
+    if (!payload.p) return E_OUTOFMEMORY_;
+
+    z_stream zs{};
+    zs.next_in = (Bytef *)(hdr + 24);
+    zs.avail_in = (uInt)comp_size;
+    if (inflateInit(&zs) != Z_OK) return E_FAIL_;
+    struct inflate_guard { z_stream *z; ~inflate_guard() { inflateEnd(z); } } ig{ &zs };
+
+    size_t out_len = 0;
+    int zret = Z_OK;
+    while (true) {
+        if (out_len == cap) {
+            if (cap >= uncomp_size) {
+                unsigned char extra = 0;
+                zs.next_out = &extra;
+                zs.avail_out = 1;
+                zret = inflate(&zs, Z_NO_FLUSH);
+                if (zret != Z_STREAM_END || zs.avail_out != 1) return E_FAIL_;
+                break;
+            }
+            size_t new_cap = (cap > uncomp_size / 2) ? uncomp_size : cap * 2;
+            unsigned char *np = (unsigned char *)realloc(payload.p, new_cap);
+            if (!np) return E_OUTOFMEMORY_;
+            payload.p = np;
+            cap = new_cap;
+        }
+        zs.next_out = payload.p + out_len;
+        zs.avail_out = (uInt)(cap - out_len);
+        zret = inflate(&zs, Z_NO_FLUSH);
+        out_len = cap - zs.avail_out;
+        if (zret == Z_STREAM_END) break;
+        if (zret != Z_OK) return E_FAIL_;
+        if (zs.avail_in == 0 && zs.avail_out > 0) return E_FAIL_;
+    }
+    if (zret != Z_STREAM_END || out_len != uncomp_size || zs.avail_in != 0) return E_FAIL_;
+
     uLong got_crc = crc32(0L, Z_NULL, 0);
-    got_crc = crc32(got_crc, payload.data(), (uInt)payload.size());
+    got_crc = crc32(got_crc, payload.p, (uInt)uncomp_size);
     if ((uint32_t)got_crc != expected_crc) return E_FAIL_;
 
-    std::vector<size_t> offs(count), lens(count);
-    size_t pos = (size_t)count * 4;
+    std::vector<uint32_t> offs(count), lens(count);
+    uint32_t pos = count * 4u;
     for (uint32_t i = 0; i < count; i++) {
-        uint32_t l = rd32(payload.data() + (size_t)i * 4);
-        if (l > payload.size() - pos) return E_FAIL_;
+        uint32_t l = rd32(payload.p + (size_t)i * 4);
+        if (l > uncomp_size - pos) return E_FAIL_;
         offs[i] = pos;
         lens[i] = l;
         pos += l;
     }
-    if (pos != payload.size()) return E_FAIL_;
+    if (pos != uncomp_size) return E_FAIL_;
 
-    if (total_shaders) *total_shaders = count;
-    if (num_shaders == 0) return S_OK;
+    if (num_shaders == 0) {
+        if (total_shaders) *total_shaders = count;
+        return S_OK;
+    }
 
     std::vector<uint32_t> want;
     if (indices) {
-        if (num_shaders > 1024u * 1024u) return E_INVALIDARG_;
+        if (num_shaders > MAX_COMPRESS_SHADERS) return E_INVALIDARG_;
         want.resize(num_shaders);
         for (UINT i = 0; i < num_shaders; i++) {
             uint32_t idx;
@@ -903,10 +976,11 @@ static WINAPI HRESULT tt_D3DDecompressShaders(const void *src_data, SIZE_T src_d
         for (UINT i = 0; i < n; i++) want[i] = start_index + i;
     }
 
-    for (UINT i = 0; i < num_shaders; i++) shaders[i] = nullptr;
+    if (total_shaders) *total_shaders = count;
+    for (size_t i = 0; i < want.size(); i++) shaders[i] = nullptr;
     for (size_t i = 0; i < want.size(); i++) {
         uint32_t idx = want[i];
-        HRESULT hr = new_blob(payload.data() + offs[idx], lens[idx], &shaders[i]);
+        HRESULT hr = new_blob(payload.p + offs[idx], lens[idx], &shaders[i]);
         if (hr != S_OK) {
             for (size_t j = 0; j < i; j++) { if (shaders[j]) shaders[j]->Release(); shaders[j] = nullptr; }
             return hr;
@@ -918,6 +992,7 @@ static WINAPI HRESULT tt_D3DDecompressShaders(const void *src_data, SIZE_T src_d
 /* ---- SM4/SM5 SHDR/SHEX instruction parser, D3DGetTraceInstructionOffsets, D3DDisassembleRegion ---- */
 namespace {
 constexpr UINT GET_INST_INCLUDE_NON_EXEC = 1;
+constexpr UINT DISASM_ENABLE_COLOR_CODE = 0x01;
 constexpr UINT DISASM_ENABLE_INST_NUM = 0x04;
 constexpr UINT DISASM_ENABLE_INST_CYCLE = 0x08;
 constexpr UINT DISASM_ENABLE_INST_OFFSET = 0x20;
@@ -930,16 +1005,6 @@ struct sm4_inst {
     uint32_t opcode;
     bool exec;
 };
-
-bool is_sm4_non_exec_opcode(uint32_t op)
-{
-    if (op == 11 /* CUSTOMDATA */) return true;
-    if (op >= 88 && op <= 107) return true;        /* DCL_RESOURCE .. DCL_GLOBAL_FLAGS */
-    if (op >= 113 && op <= 116) return true;       /* HS_DECLS .. HS_JOIN_PHASE */
-    if (op >= 147 && op <= 167) return true;       /* DCL_STREAM .. DCL_RESOURCE_STRUCTURED */
-    if (op == 173) return true;                    /* DCL_GS_INSTANCE_COUNT */
-    return false;
-}
 
 const char *sm4_opcode_name(uint32_t op)
 {
@@ -972,7 +1037,20 @@ const char *sm4_opcode_name(uint32_t op)
     case 97: return "dcl_input_siv"; case 98: return "dcl_input_ps"; case 99: return "dcl_input_ps_sgv";
     case 100: return "dcl_input_ps_siv"; case 101: return "dcl_output"; case 102: return "dcl_output_sgv";
     case 103: return "dcl_output_siv"; case 104: return "dcl_temps"; case 105: return "dcl_indexableTemp";
-    case 106: return "dcl_globalFlags"; case 159: return "dcl_thread_group";
+    case 106: return "dcl_globalFlags";
+    case 143: return "dcl_stream"; case 144: return "dcl_function_body"; case 145: return "dcl_function_table";
+    case 146: return "dcl_interface"; case 147: return "dcl_input_control_point_count";
+    case 148: return "dcl_output_control_point_count"; case 149: return "dcl_tessellator_domain";
+    case 150: return "dcl_tessellator_partitioning"; case 151: return "dcl_tessellator_output_primitive";
+    case 152: return "dcl_hs_max_tessfactor"; case 153: return "dcl_hs_fork_phase_instance_count";
+    case 154: return "dcl_hs_join_phase_instance_count"; case 155: return "dcl_thread_group";
+    case 156: return "dcl_uav_typed"; case 157: return "dcl_uav_raw"; case 158: return "dcl_uav_structured";
+    case 159: return "dcl_tgsm_raw"; case 160: return "dcl_tgsm_structured";
+    case 161: return "dcl_resource_raw"; case 162: return "dcl_resource_structured";
+    case 163: return "ld_uav_typed"; case 164: return "store_uav_typed";
+    case 165: return "ld_raw"; case 166: return "store_raw";
+    case 167: return "ld_structured"; case 168: return "store_structured";
+    case 173: return "atomic_iadd"; case 206: return "dcl_gs_instance_count";
     default: return "op";
     }
 }
@@ -995,11 +1073,11 @@ bool parse_shdr_insts(const void *src, SIZE_T size, std::vector<sm4_inst> &insts
         uint32_t tok = rd32(sh->data + (size_t)pos * 4);
         uint32_t op = tok & 0x7FFu;
         uint32_t len = (tok >> 24) & 0x7Fu;
-        if (op == 11 /* CUSTOMDATA */ || len == 0) {
+        if (op == 11 /* CUSTOMDATA */) {
             if (pos + 2 > total_dwords) return false;
             len = rd32(sh->data + (size_t)(pos + 1) * 4);
             if (len < 2 || len > total_dwords - pos) return false;
-        } else if (len > total_dwords - pos) {
+        } else if (len == 0 || len > total_dwords - pos) {
             return false;
         }
         insts.push_back({ (SIZE_T)(pos - 2) * 4, (SIZE_T)len * 4, pos, len, op, !is_sm4_non_exec_opcode(op) });
@@ -1128,7 +1206,8 @@ static WINAPI HRESULT tt_D3DDisassembleRegion(const void *src, SIZE_T src_size, 
 
     std::vector<std::string> disasm_lines;
     ID3DBlob_ *full = nullptr;
-    if (load() && vk.disassemble && vk.disassemble(src, src_size, flags & ~(DISASM_ENABLE_INST_NUM | DISASM_ENABLE_INST_OFFSET), nullptr, &full) == S_OK && full) {
+    UINT vk_flags = flags & ~(DISASM_ENABLE_COLOR_CODE | DISASM_ENABLE_INST_NUM | DISASM_ENABLE_INST_OFFSET);
+    if (load() && vk.disassemble && vk.disassemble(src, src_size, vk_flags, nullptr, &full) == S_OK && full) {
         split_disasm_inst_lines((const char *)full->GetBufferPointer(), full->GetBufferSize(), disasm_lines);
         full->Release();
     }
@@ -1178,7 +1257,7 @@ void emit_pass_shader(std::string &out, const char *setter, const D3D10_PASS_SHA
     snprintf(hdr, sizeof hdr, "        %s( asm {\n", setter);
     out += hdr;
     ID3DBlob_ *dis = nullptr;
-    if (disassemble_dxbc(sd.pBytecode, sd.BytecodeLength, flags, nullptr, &dis) == S_OK && dis) {
+    if (disassemble_dxbc_impl(sd.pBytecode, sd.BytecodeLength, flags, nullptr, &dis) == S_OK && dis) {
         append_indented(out, (const char *)dis->GetBufferPointer(), dis->GetBufferSize(), "            ");
         dis->Release();
     } else {
@@ -1219,8 +1298,9 @@ static WINAPI HRESULT tt_D3DDisassemble10Effect(ID3D10Effect_ *effect, UINT flag
         if (!cb || !cb->IsValid()) continue;
         D3D10_EFFECT_VARIABLE_DESC_ vd{};
         if (cb->GetDesc(&vd) < 0) continue;
-        snprintf(buf, sizeof buf, "cbuffer %s\n{\n", vd.Name ? vd.Name : "<unnamed>");
-        text += buf;
+        text += "cbuffer ";
+        text += vd.Name ? vd.Name : "<unnamed>";
+        text += "\n{\n";
         ID3D10EffectType_ *ty = cb->GetType();
         D3D10_EFFECT_TYPE_DESC_ td{};
         if (ty && ty->IsValid() && ty->GetDesc(&td) >= 0) {
@@ -1233,8 +1313,11 @@ static WINAPI HRESULT tt_D3DDisassemble10Effect(ID3D10Effect_ *effect, UINT flag
                 ID3D10EffectType_ *mty = mv->GetType();
                 D3D10_EFFECT_TYPE_DESC_ mtd{};
                 const char *tname = (mty && mty->IsValid() && mty->GetDesc(&mtd) >= 0 && mtd.TypeName) ? mtd.TypeName : "var";
-                snprintf(buf, sizeof buf, "    %s %s; // Offset: %u, size: %u\n",
-                         tname, mvd.Name ? mvd.Name : "<unnamed>", mvd.BufferOffset, mtd.UnpackedSize);
+                text += "    ";
+                text += tname;
+                text += ' ';
+                text += mvd.Name ? mvd.Name : "<unnamed>";
+                snprintf(buf, sizeof buf, "; // Offset: %u, size: %u\n", mvd.BufferOffset, mtd.UnpackedSize);
                 text += buf;
             }
         }
@@ -1266,16 +1349,18 @@ static WINAPI HRESULT tt_D3DDisassemble10Effect(ID3D10Effect_ *effect, UINT flag
         if (!tech || !tech->IsValid()) continue;
         D3D10_TECHNIQUE_DESC_ tdesc{};
         if (tech->GetDesc(&tdesc) < 0) continue;
-        snprintf(buf, sizeof buf, "technique10 %s\n{\n", tdesc.Name ? tdesc.Name : "<unnamed>");
-        text += buf;
+        text += "technique10 ";
+        text += tdesc.Name ? tdesc.Name : "<unnamed>";
+        text += "\n{\n";
         UINT n_passes = std::min(tdesc.Passes, 65536u);
         for (UINT p = 0; p < n_passes; p++) {
             ID3D10EffectPass_ *pass = tech->GetPassByIndex(p);
             if (!pass || !pass->IsValid()) continue;
             D3D10_PASS_DESC_ pdesc{};
             if (pass->GetDesc(&pdesc) < 0) continue;
-            snprintf(buf, sizeof buf, "    pass %s\n    {\n", pdesc.Name ? pdesc.Name : "<unnamed>");
-            text += buf;
+            text += "    pass ";
+            text += pdesc.Name ? pdesc.Name : "<unnamed>";
+            text += "\n    {\n";
             D3D10_PASS_SHADER_DESC_ psd{};
             if (pass->GetVertexShaderDesc(&psd) >= 0) emit_pass_shader(text, "SetVertexShader", psd, flags);
             psd = {};
@@ -1292,12 +1377,46 @@ static WINAPI HRESULT tt_D3DDisassemble10Effect(ID3D10Effect_ *effect, UINT flag
 
 /* ---- D3DDisassemble11Trace ---- */
 namespace {
+/* D3D11_TRACE_REGISTER_TYPE (d3d11shadertracing.h) */
 const char *trace_reg_prefix(UINT reg_type)
 {
     switch (reg_type) {
-    case 0: return "oNull"; case 1: return "v"; case 2: return "o"; case 3: return "r";
-    case 4: return "x"; case 5: return "oDepth"; case 6: return "cb"; case 7: return "icb";
-    case 8: return "t"; case 9: return "s"; case 10: return "u"; case 11: return "g";
+    case 0:  return "oNull";
+    case 1:  return "v";
+    case 2:  return "vPrim";
+    case 3:  return "icb";
+    case 4:  return "r";
+    case 5:  return "x";
+    case 6:  return "o";
+    case 7:  return "oDepth";
+    case 8:  return "cb";
+    case 9:  return "l";
+    case 10: return "s";
+    case 11: return "t";
+    case 12: return "rasterizer";
+    case 13: return "oMask";
+    case 14: return "m";
+    case 15: return "this";
+    case 16: return "vOutputControlPointID";
+    case 17: return "vForkInstanceID";
+    case 18: return "vJoinInstanceID";
+    case 19: return "vicp";
+    case 20: return "vocp";
+    case 21: return "vpc";
+    case 22: return "vDomain";
+    case 23: return "u";
+    case 24: return "g";
+    case 25: return "vThreadID";
+    case 26: return "vThreadGroupID";
+    case 27: return "vThreadIDInGroup";
+    case 28: return "vCoverage";
+    case 29: return "vThreadIDInGroupFlattened";
+    case 30: return "vGSInstanceID";
+    case 31: return "oDepthGE";
+    case 32: return "oDepthLE";
+    case 33: return "d";
+    case 34: return "vCycleCounter";
+    case 35: return "fp";
     default: return "reg";
     }
 }
@@ -1305,7 +1424,8 @@ const char *trace_reg_prefix(UINT reg_type)
 void format_trace_reg(std::string &out, const char *tag, const D3D11_TRACE_REGISTER_ &reg, const D3D11_TRACE_VALUE_ &val)
 {
     char buf[192];
-    bool is_2d = (reg.RegType == 4 || reg.RegType == 6 || reg.RegType == 7);
+    bool is_2d = (reg.RegType == 5 /* x */ || reg.RegType == 8 /* cb */ ||
+                  reg.RegType == 19 /* vicp */ || reg.RegType == 20 /* vocp */);
     if (is_2d) {
         snprintf(buf, sizeof buf, "    // %s %s[%u][%u] = (0x%08x, 0x%08x, 0x%08x, 0x%08x) mask=0x%x\n",
                  tag, trace_reg_prefix(reg.RegType), (unsigned)reg.Index2D[0], (unsigned)reg.Index2D[1],
@@ -1329,6 +1449,13 @@ static WINAPI HRESULT tt_D3DDisassemble11Trace(const void *src, SIZE_T src_size,
     std::vector<sm4_inst> insts;
     SIZE_T end_b = 0;
     if (!parse_shdr_insts(src, src_size, insts, &end_b)) return E_INVALIDARG_;
+
+    /* D3D11_TRACE_STEP::ID is a 0-based index into executable instructions (matching D3DGetTraceInstructionOffsets) */
+    std::vector<size_t> exec_to_all;
+    exec_to_all.reserve(insts.size());
+    for (size_t i = 0; i < insts.size(); i++) {
+        if (insts[i].exec) exec_to_all.push_back(i);
+    }
 
     uint64_t test_count = 0;
     HRESULT hr = trace->TraceReady(&test_count);
@@ -1362,8 +1489,9 @@ static WINAPI HRESULT tt_D3DDisassemble11Trace(const void *src, SIZE_T src_size,
             snprintf(buf, sizeof buf, "// step %u (inst %u, %s)\n",
                      step_idx, step.ID, step.InstructionActive ? "active" : "inactive");
         text += buf;
-        if (step.ID < insts.size()) {
-            text += use_vk ? disasm_lines[step.ID] : format_sm4_inst_fallback(insts[step.ID]);
+        if (step.ID < exec_to_all.size()) {
+            size_t idx = exec_to_all[step.ID];
+            text += use_vk ? disasm_lines[idx] : format_sm4_inst_fallback(insts[idx]);
             text += '\n';
         }
         for (UINT r = 0; r < step.NumRegistersRead; r++) {
