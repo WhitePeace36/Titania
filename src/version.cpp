@@ -141,6 +141,7 @@ std::string description(const std::string &lfile)
         { "dbghelp.dll", "Windows Image Helper" }, { "psapi.dll", "Process Status Helper" },
         { "iphlpapi.dll", "IP Helper API" }, { "uxtheme.dll", "Microsoft UxTheme Library" },
         { "dwmapi.dll", "Microsoft Desktop Window Manager API" }, { "mmdevapi.dll", "MMDevice API" },
+        { "audioses.dll", "Audio Session" },
         { "xaudio2_9.dll", "XAudio2 Game Audio API" }, { "opengl32.dll", "OpenGL Client DLL" },
         { "wintrust.dll", "Microsoft Trust Verification APIs" }, { "rpcrt4.dll", "Remote Procedure Call Runtime" },
         { "userenv.dll", "Userenv" }, { "powrprof.dll", "Power Profile Helper DLL" }, { "hid.dll", "Hid User Library" },

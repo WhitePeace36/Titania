@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <audiopolicy.h>
 #include <roapi.h>
 #include <winstring.h>
 #include <windows.media.devices.h>
@@ -554,6 +555,88 @@ static void test_ksuser(void)
     CloseHandle(file); CloseHandle(ev);
 }
 
+static void test_audioses(void)
+{
+    HMODULE m = LoadLibraryW(L"audioses.dll");
+    CHECK(m != NULL, "audioses.dll loads");
+    if (!m) return;
+    WCHAR sys[MAX_PATH], path[MAX_PATH + 32];
+    if (GetSystemDirectoryW(sys, MAX_PATH)) {
+        swprintf(path, MAX_PATH + 32, L"%ls\\audioses.dll", sys);
+        HMODULE m2 = LoadLibraryW(path);
+        CHECK(m2 == m, "system32\\audioses.dll loads as same module (%p vs %p)", m2, m);
+        if (m2) FreeLibrary(m2);
+    }
+    HRESULT (WINAPI *gco)(REFCLSID, REFIID, void **) = (void *)GetProcAddress(m, "DllGetClassObject");
+    HRESULT (WINAPI *cun)(void) = (void *)GetProcAddress(m, "DllCanUnloadNow");
+    HRESULT (WINAPI *reg)(void) = (void *)GetProcAddress(m, "DllRegisterServer");
+    HRESULT (WINAPI *unreg)(void) = (void *)GetProcAddress(m, "DllUnregisterServer");
+    CHECK(gco && cun && reg && unreg, "audioses exports");
+    if (cun) CHECK(cun() == S_FALSE, "audioses DllCanUnloadNow -> S_FALSE");
+    if (reg) CHECK(reg() == S_OK, "audioses DllRegisterServer -> S_OK");
+    if (unreg) CHECK(unreg() == S_OK, "audioses DllUnregisterServer -> S_OK");
+    if (!gco) { FreeLibrary(m); return; }
+
+    /* misuse / error paths */
+    IClassFactory *cf = (void *)0x1;
+    CHECK(gco(&CLSID_ShellLink_, &IID_IClassFactory, (void **)&cf) == CLASS_E_CLASSNOTAVAILABLE && !cf,
+          "audioses unknown CLSID -> CLASS_E_CLASSNOTAVAILABLE");
+    CHECK(gco(&IID_IAudioClient, &IID_IClassFactory, NULL) == E_POINTER, "audioses NULL out -> E_POINTER");
+    cf = (void *)0x1;
+    CHECK(gco(NULL, &IID_IClassFactory, (void **)&cf) == E_POINTER && !cf, "audioses NULL clsid -> E_POINTER");
+    cf = (void *)0x1;
+    CHECK(gco(&IID_IAudioClient, NULL, (void **)&cf) == E_POINTER && !cf, "audioses NULL iid -> E_POINTER");
+    cf = (void *)0x1;
+    CHECK(gco(&IID_IAudioClient, &IID_IAudioClient, (void **)&cf) == E_NOINTERFACE && !cf, "audioses bad iid -> E_NOINTERFACE");
+
+    /* real WASAPI activation via audioses IMMDeviceActivator for IAudioClient and IAudioSessionManager */
+    IMMDeviceEnumerator *en = NULL; IMMDevice *d = NULL;
+    CHECK(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en) == S_OK && en, "audioses enumerator");
+    if (en) {
+        CHECK(IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &d) == S_OK && d, "audioses default render endpoint");
+        IMMDeviceEnumerator_Release(en);
+    }
+    const GUID *clsids[2] = { &IID_IAudioClient, &IID_IAudioSessionManager };
+    for (int i = 0; i < 2; i++) {
+        cf = NULL;
+        HRESULT hr = gco(clsids[i], &IID_IClassFactory, (void **)&cf);
+        CHECK(hr == S_OK && cf, "audioses DllGetClassObject[%d] -> %08lx", i, hr);
+        if (hr != S_OK || !cf) continue;
+        IMMDeviceActivator *act = NULL;
+        CHECK(IClassFactory_CreateInstance(cf, (IUnknown *)cf, &IID_IMMDeviceActivator, (void **)&act) == CLASS_E_NOAGGREGATION && !act,
+              "audioses factory rejects aggregation");
+        CHECK(IClassFactory_CreateInstance(cf, NULL, &IID_IAudioClient, (void **)&act) == E_NOINTERFACE && !act,
+              "audioses factory bad interface -> E_NOINTERFACE");
+        hr = IClassFactory_CreateInstance(cf, NULL, &IID_IMMDeviceActivator, (void **)&act);
+        CHECK(hr == S_OK && act, "audioses factory creates IMMDeviceActivator -> %08lx", hr);
+        if (hr == S_OK && act) {
+            void *bad = (void *)1;
+            CHECK(IMMDeviceActivator_Activate(act, clsids[i], NULL, NULL, &bad) == E_POINTER && !bad, "audioses activator NULL dev");
+            CHECK(IMMDeviceActivator_Activate(act, clsids[i], d, NULL, NULL) == E_POINTER, "audioses activator NULL out");
+            if (d) {
+                if (i == 0) {
+                    IAudioClient *ac = NULL;
+                    CHECK(IMMDeviceActivator_Activate(act, &IID_IAudioClient, d, NULL, (void **)&ac) == S_OK && ac, "audioses activate IAudioClient");
+                    if (ac) {
+                        WAVEFORMATEX *mix = NULL;
+                        CHECK(IAudioClient_GetMixFormat(ac, &mix) == S_OK && mix, "audioses IAudioClient::GetMixFormat");
+                        CoTaskMemFree(mix);
+                        IAudioClient_Release(ac);
+                    }
+                } else {
+                    IAudioSessionManager *sm = NULL;
+                    CHECK(IMMDeviceActivator_Activate(act, &IID_IAudioSessionManager, d, NULL, (void **)&sm) == S_OK && sm, "audioses activate IAudioSessionManager");
+                    if (sm) IAudioSessionManager_Release(sm);
+                }
+            }
+            IMMDeviceActivator_Release(act);
+        }
+        IClassFactory_Release(cf);
+    }
+    if (d) IMMDevice_Release(d);
+    FreeLibrary(m);
+}
+
 int main(int argc, char **argv)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -565,6 +648,7 @@ int main(int argc, char **argv)
         return !ok;
     }
     test_dll();
+    test_audioses();
     test_activate(st);
     test_media_device(st);
     test_device_activator();

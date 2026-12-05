@@ -50,6 +50,13 @@ struct IMediaDeviceStatics : tt::IInspectable {
     virtual HRESULT WINAPI add_DefaultAudioRenderDeviceChanged(ITypedEventHandler *h, EventRegistrationToken *t) = 0;
     virtual HRESULT WINAPI remove_DefaultAudioRenderDeviceChanged(EventRegistrationToken t) = 0;
 };
+struct IClassFactory_ : tt::IUnknown {
+    virtual HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI LockServer(BOOL lock) = 0;
+};
+struct IMMDeviceActivator_ : tt::IUnknown {
+    virtual HRESULT WINAPI Activate(const GUID &iid, tt_wmm::IMMDevice_ *dev, void *params, void **out) = 0;
+};
 } // namespace tt_mmdev
 
 namespace {
@@ -243,6 +250,67 @@ static WINAPI HRESULT tt_mmdevapi_DllGetClassObject(const GUID *clsid, const GUI
 static WINAPI HRESULT tt_mmdevapi_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_mmdevapi_DllRegisterServer(void) { return S_OK; }
 
+/* audioses.dll: the WASAPI audio session / client activation COM server (Chromium's CoreAudioUtil::IsSupported
+ * preloads %WINDIR%\system32\audioses.dll to verify WASAPI availability). Serves IMMDeviceActivator class
+ * factories for the WASAPI endpoint interfaces implemented in src/audio.cpp. */
+namespace {
+TT_GUID(IID_IMMDeviceActivator_, 0x3B0D0EA4, 0xD0A9, 0x4B0E, 0x93, 0x5B, 0x09, 0x51, 0x67, 0x46, 0xFA, 0xC0);
+TT_GUID(IID_IAudioClient_, 0x1CB9AD4C, 0xDBFA, 0x4C32, 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2);
+TT_GUID(IID_IAudioClient2_, 0x726778CD, 0xF60A, 0x4EDA, 0x82, 0xDE, 0xE4, 0x76, 0x10, 0xCD, 0x78, 0xAA);
+TT_GUID(IID_IAudioClient3_, 0x7ED4EE07, 0x8E67, 0x4CD4, 0x8C, 0x1A, 0x2B, 0x7A, 0x59, 0x87, 0xAD, 0x42);
+TT_GUID(IID_IAudioSessionManager_, 0xBFA971F1, 0x4D5E, 0x40BB, 0x93, 0x5E, 0x96, 0x70, 0x39, 0xBF, 0xBE, 0xE4);
+TT_GUID(IID_IAudioSessionManager2_, 0x77AA99A0, 0x1BD6, 0x484F, 0x8B, 0xC7, 0x2C, 0x65, 0x4C, 0x9A, 0x9B, 0x6F);
+TT_GUID(IID_IAudioEndpointVolume_, 0x5CDF2C82, 0x841E, 0x4546, 0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A);
+TT_GUID(IID_IAudioEndpointVolumeEx_, 0x66E11784, 0xF695, 0x4F28, 0xA5, 0x05, 0xA7, 0x08, 0x00, 0x81, 0xA7, 0x8F);
+TT_GUID(IID_IAudioMeterInformation_, 0xC02216F6, 0x8C67, 0x4B5B, 0x9D, 0x00, 0xD0, 0x08, 0xE7, 0x3E, 0x00, 0x64);
+
+class AudioSesActivator final : public tt::Com<AudioSesActivator, IMMDeviceActivator_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMMDeviceActivator_ }); }
+    HRESULT WINAPI Activate(const GUID &iid, IMMDevice_ *dev, void *params, void **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!dev) return E_POINTER;
+        return dev->Activate(iid, 0x17 /* CLSCTX_ALL */, params, out);
+    }
+};
+class AudioSesFactory final : public tt::Com<AudioSesFactory, IClassFactory_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IClassFactory }); }
+    HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (outer) return CLASS_E_NOAGGREGATION;
+        auto *a = new AudioSesActivator();
+        HRESULT hr = a->QueryInterface(iid, out);
+        a->Release();
+        return hr;
+    }
+    HRESULT WINAPI LockServer(BOOL) override { return S_OK; }
+};
+bool audioses_clsid_ok(const GUID &g)
+{
+    return g == IID_IAudioClient_ || g == IID_IAudioClient2_ || g == IID_IAudioClient3_ ||
+           g == IID_IAudioSessionManager_ || g == IID_IAudioSessionManager2_ ||
+           g == IID_IAudioEndpointVolume_ || g == IID_IAudioEndpointVolumeEx_ || g == IID_IAudioMeterInformation_;
+}
+} // namespace
+static WINAPI HRESULT tt_audioses_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!clsid || !iid) return E_POINTER;
+    if (!audioses_clsid_ok(*clsid)) return CLASS_E_CLASSNOTAVAILABLE;
+    auto *f = new AudioSesFactory();
+    HRESULT hr = f->QueryInterface(*iid, out);
+    f->Release();
+    return hr;
+}
+static WINAPI HRESULT tt_audioses_DllCanUnloadNow(void) { return S_FALSE; }
+static WINAPI HRESULT tt_audioses_DllRegisterServer(void) { return S_OK; }
+
 /* ------------------------------------------------------------------ winmm driver entry points
  *
  * mmdevapi.dll is also the winmm audio driver: DriverProc answers the installable-driver messages,
@@ -373,6 +441,9 @@ WINAPI int64_t tt_TitaniaAudioTest(int what);   /* audio.cpp: test hook */
 TT_EXPORTS("mmdevapi", mmdevapi, TT_X(ActivateAudioInterfaceAsync), TT_X(DriverProc), TT_X(auxMessage), TT_X(midMessage), TT_X(modMessage), TT_X(TitaniaAudioTest),
     { "DllGetClassObject", (void *)tt_mmdevapi_DllGetClassObject }, { "DllCanUnloadNow", (void *)tt_mmdevapi_DllCanUnloadNow },
     { "DllRegisterServer", (void *)tt_mmdevapi_DllRegisterServer }, { "DllUnregisterServer", (void *)tt_mmdevapi_DllRegisterServer })
+TT_EXPORTS("audioses", audioses,
+    { "DllGetClassObject", (void *)tt_audioses_DllGetClassObject }, { "DllCanUnloadNow", (void *)tt_audioses_DllCanUnloadNow },
+    { "DllRegisterServer", (void *)tt_audioses_DllRegisterServer }, { "DllUnregisterServer", (void *)tt_audioses_DllRegisterServer })
 
 /* ------------------------------------------------------------------ Windows.Media.Devices.MediaDevice */
 
