@@ -384,7 +384,7 @@ void hook_c(int which, CONTEXT *c)
     hook_hits[which]++;
     hook_ctx[which] = *c;
     hook_rsp[which] = (ULONG_PTR)c;
-    if (!which) {
+    if (which == 0 || which == 2) {
         if (hook_edit[0]) c->Rcx = hook_edit[0];
         if (hook_edit[1]) c->Rdx = hook_edit[1];
         if (hook_edit[2]) c->Rip = hook_edit[2];
@@ -486,6 +486,36 @@ static void test_hooks(void)
     CHECK(hook_hits[0] == 1);
     memset(hook_edit, 0, sizeof hook_edit);
     CHECKX(hook_run(start_a, 5), 5);   /* (no hook left) */
+    /* 256b L2: an NtContinue hook on thread start sees Rip == RtlUserThreadStart and the thread's real initial
+     * Rsp (not an internal runtime resume address or the CONTEXT pointer), and its CONTEXT edits redirect start */
+    CHECK(hook_set(2, "NtContinue", hook_cont));
+    CHECKX(hook_run(start_a, 11), 11);
+    CHECK(hook_hits[2] == 1);
+    CHECKX(hook_ctx[2].Rcx, start_a);
+    CHECKX(hook_ctx[2].Rdx, 11);
+    if (uts) CHECKX(hook_ctx[2].Rip, uts);
+    CHECK(hook_ctx[2].Rsp != hook_rsp[2]);
+    /* suspended thread: NtContinue hook sees the exact GetThreadContext Rip and Rsp */
+    CHECK(hook_set(2, "NtContinue", hook_cont));
+    t = CreateThread(NULL, 0, start_a, (void *)14, CREATE_SUSPENDED, NULL);
+    memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL;
+    CHECK(t && GetThreadContext(t, &c));
+    CHECK(ResumeThread(t) == 1);
+    code = 0;
+    CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 14);
+    CloseHandle(t);
+    CHECK(hook_hits[2] == 1);
+    CHECKX(hook_ctx[2].Rip, c.Rip);
+    CHECKX(hook_ctx[2].Rsp, c.Rsp);
+    CHECK(hook_set(2, "NtContinue", hook_cont));
+    hook_edit[0] = (ULONG_PTR)start_b; hook_edit[1] = 12;
+    CHECKX(hook_run(start_a, 5), 112);
+    CHECK(hook_hits[2] == 1);
+    CHECK(hook_set(2, "NtContinue", hook_cont));
+    hook_edit[0] = 13; hook_edit[1] = 0; hook_edit[2] = (ULONG_PTR)start_c;
+    CHECKX(hook_run(start_a, 5), 213);
+    CHECK(hook_hits[2] == 1);
+    memset(hook_edit, 0, sizeof hook_edit);
     /* a user APC: P1Home the argument, P4Home the routine */
     CHECK(hook_set(1, "KiUserApcDispatcher", hook_apc));
     CHECK(hook_set(2, "NtContinue", hook_cont));
