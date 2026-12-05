@@ -435,7 +435,10 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
     case 88: return process_id_info(buf, len, ret);
     case 90: return boot_environment(buf, len, ret);
     case 145: return secure_boot(buf, len, ret);
-    default: if (ret) *ret = 0; return ST_INVALID_INFO_CLASS;
+    default:
+        if (tt_debug) TT_TRACE("NtQuerySystemInformation: unsupported class %d (len %u)\n", cls, (unsigned)len);
+        if (ret) *ret = 0;
+        return ST_INVALID_INFO_CLASS;
     }
 }
 
@@ -459,6 +462,7 @@ static WINAPI NTSTATUS tt_NtQuerySystemInformationEx(int cls, void *query, ULONG
         if (!query || qlen != sizeof(HANDLE)) return ST_INVALID_PARAMETER;
         return supported_architectures(*(HANDLE *)query, buf, len, ret);
     default:
+        if (tt_debug) TT_TRACE("NtQuerySystemInformationEx: unsupported class %d (qlen %u len %u)\n", cls, (unsigned)qlen, (unsigned)len);
         if (ret) *ret = 0;
         return ST_INVALID_INFO_CLASS;
     }

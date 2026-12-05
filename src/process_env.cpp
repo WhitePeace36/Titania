@@ -197,6 +197,36 @@ char *tt_win_to_unix(const char *win)
     char *s = tmp;
     bool verbatim = !strncmp(s, "//?/", 4);
     if (!strncmp(s, "//?/", 4) || !strncmp(s, "//./", 4)) s += 4;
+    else if (!strncmp(s, "/?\?/", 4)) { s += 4; verbatim = true; }
+    /* "\\?\GLOBALROOT\..." / "\??\GLOBALROOT\..." (NT object namespace root): strip GLOBALROOT and
+     * optional "\??\" / "\DosDevices\" prefix so drive letters, Volume{G}, and Device\HarddiskVolumeN resolve */
+    if (s != tmp && !strncasecmp(s, "GLOBALROOT/", 11)) {
+        s += 11;
+        if (!strncasecmp(s, "?\?/", 3)) s += 3;
+        else if (!strncasecmp(s, "DosDevices/", 11)) s += 11;
+    }
+    /* "\Device\HarddiskVolumeN\..." (bare or under \\?\GLOBALROOT\): reverse-map via tt_fp::nt_volume() */
+    {
+        const char *dev = nullptr;
+        if (s != tmp && !strncasecmp(s, "Device/HarddiskVolume", 21)) dev = s + 21;
+        else if (!strncasecmp(s, "/Device/HarddiskVolume", 22)) dev = s + 22;
+        if (dev && dev[0] >= '1' && dev[0] <= '9') {
+            char *end = nullptr;
+            unsigned long vol = strtoul(dev, &end, 10);
+            if (end && (*end == '/' || *end == '\0')) {
+                std::string want = "\\Device\\HarddiskVolume" + std::to_string(vol);
+                char letter = 0;
+                for (char l = 'A'; l <= 'Z'; l++) {
+                    if (tt_fp::nt_volume(l) == want) { letter = l; break; }
+                }
+                if (letter) {
+                    std::string d = std::string(verbatim ? "\\\\?\\" : "") + letter + ":" + (*end ? end : "/");
+                    free(tmp);
+                    return tt_win_to_unix(d.c_str());
+                }
+            }
+        }
+    }
     /* "\\?\Volume{G}\path" (GetVolumeNameForVolumeMountPoint's names): the drive with that GUID (src/fingerprint.cpp) */
     if (s != tmp && !strncasecmp(s, "Volume{", 7) && strlen(s) >= 45 && s[43] == '}' && s[44] == '/') {
         if (char l = tt_fp::volume_letter(std::string(s + 6, 38))) {

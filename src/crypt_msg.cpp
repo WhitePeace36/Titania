@@ -1115,9 +1115,23 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
     if (m) *m = NULL;
     if (c) *c = NULL;
     std::vector<unsigned char> data;
-    if (t == 1 /* CERT_QUERY_OBJECT_FILE */) { if (!read_file_w((const WCHAR *)o, data)) { tt_set_last_error(2); return FALSE; } }
+    if (t == 1 /* CERT_QUERY_OBJECT_FILE */) {
+        if (!read_file_w((const WCHAR *)o, data)) {
+            if (tt_debug) {
+                char *u = o ? tt_w2u((const WCHAR *)o, -1) : nullptr;
+                TT_TRACE("CryptQueryObject(FILE, '%s') failed: cannot read file\n", u ? u : "(null)");
+                free(u);
+            }
+            tt_set_last_error(2);
+            return FALSE;
+        }
+    }
     else if (t == 2 /* CERT_QUERY_OBJECT_BLOB */ && o) { const BLOB_ *b = (const BLOB_ *)o; data.assign(b->pbData, b->pbData + b->cbData); }
-    else { tt_set_last_error(E_INVALIDARG_); return FALSE; }
+    else {
+        if (tt_debug) TT_TRACE("CryptQueryObject: invalid args type=%u obj=%p\n", (unsigned)t, o);
+        tt_set_last_error(E_INVALIDARG_);
+        return FALSE;
+    }
     auto out_msg = [&](void *msg, DWORD type) {
         if (et) *et = 0x10001;   /* X509_ASN_ENCODING | PKCS_7_ASN_ENCODING */
         if (ct) *ct = type;
@@ -1155,6 +1169,7 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
             return TRUE;
         }
     }
+    if (tt_debug) TT_TRACE("CryptQueryObject(type=%u, ect=%#x, size=%zu): no matching content\n", (unsigned)t, (unsigned)ect, data.size());
     tt_set_last_error(E_NO_MATCH);
     return FALSE;
 }
