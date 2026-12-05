@@ -47,6 +47,11 @@ extern "C" WINAPI void tt_RtlRaiseException(EXCEPTION_RECORD *);
 extern "C" WINAPI void tt_RtlUnwind(void *, void *, EXCEPTION_RECORD *, void *);
 extern "C" void __attribute__((noreturn)) tt_restore_context32(CONTEXT *);
 extern "C" void __attribute__((noreturn)) tt_restore_context32_iret(CONTEXT *);
+extern "C" {
+void tt_KiUserExceptionDispatcher(void);
+void *tt_instr_kued = (void *)tt_KiUserExceptionDispatcher;   /* loader.cpp: ntdll's in-image KiUserExceptionDispatcher thunk */
+uintptr_t tt_ntdll_userbp_pc32, tt_ntdll_dbgbp_pc32;          /* loader.cpp: ntdll's in-image int3; ret stubs */
+}
 extern "C" CDECL int tt__setjmp(void *);
 extern "C" CDECL int tt__setjmp3(void *, int, ...);
 extern "C" CDECL void tt_longjmp(void *, int);
@@ -184,12 +189,93 @@ static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep)
 
 static DWORD host_mxcsr_mask = 0xFFBFu;   /* CPU's MXCSR_MASK from fxsave in tt_seh_init */
 extern "C" void tt_seh_frames_left(uintptr_t sp);
-static void __attribute__((noreturn)) restore_context(CONTEXT *c)
+/* Convert legacy 32-bit FSAVE (FLOATING_SAVE_AREA) into the x87 portion of a 512-byte FXSAVE image,
+ * preserving XMM0-7 and MXCSR in fx. FSAVE's 2-bit per-physical-register TagWord (11 = empty) maps to
+ * FXSAVE's 1-bit abridged FTW (0 = empty, 1 = non-empty); ErrorSelector's high 11 bits hold ErrorOpcode. */
+static void fpu_to_fpux(uint8_t fx[512], const FLOATING_SAVE_AREA *fpu)
+{
+    uint16_t fcw = (uint16_t)fpu->ControlWord;
+    uint16_t fsw = (uint16_t)fpu->StatusWord;
+    uint8_t ftw = 0;
+    for (unsigned i = 0; i < 8; i++)
+        if (((fpu->TagWord >> (i * 2)) & 3u) != 3u) ftw |= (uint8_t)(1u << i);
+    uint16_t fop = (uint16_t)((fpu->ErrorSelector >> 16) & 0x7FFu);
+    uint16_t fcs = (uint16_t)fpu->ErrorSelector;
+    uint16_t fds = (uint16_t)fpu->DataSelector;
+    uint16_t z16 = 0;
+    memcpy(fx + 0, &fcw, 2);
+    memcpy(fx + 2, &fsw, 2);
+    fx[4] = ftw; fx[5] = 0;
+    memcpy(fx + 6, &fop, 2);
+    memcpy(fx + 8, &fpu->ErrorOffset, 4);
+    memcpy(fx + 12, &fcs, 2);
+    memcpy(fx + 14, &z16, 2);
+    memcpy(fx + 16, &fpu->DataOffset, 4);
+    memcpy(fx + 20, &fds, 2);
+    memcpy(fx + 22, &z16, 2);
+    for (unsigned i = 0; i < 8; i++) {
+        memcpy(fx + 32 + 16 * i, fpu->RegisterArea + 10 * i, 10);
+        memset(fx + 32 + 16 * i + 10, 0, 6);
+    }
+}
+static void fpux_to_fpu(FLOATING_SAVE_AREA *fpu, const uint8_t fx[512])
+{
+    uint16_t fcw, fsw, fop, fcs, fds;
+    uint32_t fip, fdp;
+    memcpy(&fcw, fx + 0, 2);
+    memcpy(&fsw, fx + 2, 2);
+    uint8_t ftw = fx[4];
+    memcpy(&fop, fx + 6, 2);
+    memcpy(&fip, fx + 8, 4);
+    memcpy(&fcs, fx + 12, 2);
+    memcpy(&fdp, fx + 16, 4);
+    memcpy(&fds, fx + 20, 2);
+    fpu->ControlWord   = 0xFFFF0000u | fcw;
+    fpu->StatusWord    = 0xFFFF0000u | fsw;
+    fpu->ErrorOffset   = fip;
+    fpu->ErrorSelector = ((uint32_t)(fop & 0x7FFu) << 16) | fcs;
+    fpu->DataOffset    = fdp;
+    fpu->DataSelector  = 0xFFFF0000u | fds;
+    fpu->Cr0NpxState   = 0xFFFF0000u | fsw;
+    unsigned top = (fsw >> 11) & 7u;
+    uint32_t tag_word = 0xFFFF0000u;
+    for (unsigned i = 0; i < 8; i++) {
+        memcpy(fpu->RegisterArea + 10 * i, fx + 32 + 16 * i, 10);
+        unsigned tag;
+        if (!(ftw & (1u << i))) {
+            tag = 3;
+        } else {
+            const uint8_t *reg = fx + 32 + 16 * ((i - top) & 7u);
+            uint64_t mant; uint16_t exp;
+            memcpy(&mant, reg, 8);
+            memcpy(&exp, reg + 8, 2);
+            exp &= 0x7FFFu;
+            if (exp == 0x7FFFu) tag = 2;
+            else if (!exp) tag = mant ? 2u : 1u;
+            else tag = (mant >> 63) ? 0u : 2u;
+        }
+        tag_word |= tag << (2 * i);
+    }
+    fpu->TagWord = tag_word;
+}
+static bool float_save_nonempty(const FLOATING_SAVE_AREA *fpu)
+{
+    return (fpu->ControlWord | fpu->StatusWord | fpu->TagWord) != 0;
+}
+static void __attribute__((noreturn)) restore_context(CONTEXT *c, const FLOATING_SAVE_AREA *orig_fp = nullptr)
 {
     tt_seh_frames_left(c->Esp);
-    if ((c->ContextFlags & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS) {
-        alignas(16) uint8_t fx[512];
-        memcpy(fx, c->ExtendedRegisters, 512);
+    const bool has_ext = (c->ContextFlags & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS;
+    const bool has_fp  = (c->ContextFlags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT;
+    if (has_ext || has_fp) {
+        alignas(16) uint8_t fx[512] = {};
+        if (has_ext) memcpy(fx, c->ExtendedRegisters, 512);
+        else __asm__ volatile("fxsave %0" : "=m"(fx));
+        if (has_fp) {
+            bool use_fpu = !has_ext
+                || (orig_fp ? memcmp(&c->FloatSave, orig_fp, sizeof *orig_fp) != 0 : float_save_nonempty(&c->FloatSave));
+            if (use_fpu) fpu_to_fpux(fx, &c->FloatSave);
+        }
         uint32_t mxcsr = 0; memcpy(&mxcsr, fx + 24, 4);
         mxcsr &= host_mxcsr_mask;
         memcpy(fx + 24, &mxcsr, 4);
@@ -230,11 +316,11 @@ static void raise_caller(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, char *
     if (m) snprintf(out, n, ", raised by %s+%#lx", m->name, (unsigned long)(ret - (uintptr_t)m->base));
     else snprintf(out, n, ", raised by %#lx", (unsigned long)ret);
 }
-static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked)
+static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked, const FLOATING_SAVE_AREA *orig_fp)
 {
     EXCEPTION_POINTERS ep = { rec, ctx };
-    if (tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx); } }   /* the debugger's second chance (seh.cpp) */
-    else if (call_top_filter(&ep) == -1) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx); }   /* EXCEPTION_CONTINUE_EXECUTION */
+    if (tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); } }   /* the debugger's second chance (seh.cpp) */
+    else if (call_top_filter(&ep) == -1) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); }   /* EXCEPTION_CONTINUE_EXECUTION */
     tt_module *m = tt_find_module_by_addr(rec->ExceptionAddress);
     char by[128]; raise_caller(rec, ctx, by, sizeof by);
     const char *cname = tt_seh_code_name(rec->ExceptionCode);
@@ -324,6 +410,7 @@ static EXCEPTION_DISPOSITION call_handler(EXCEPTION_REGISTRATION_RECORD *f, EXCE
 
 static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *ctx, bool int3 = false)
 {
+    const FLOATING_SAVE_AREA orig_fp = ctx->FloatSave;
     /* The program's handlers run from here. A fault inside one of Titania's no-suspend regions (a bad pointer
      * handed to an API) must not leave the counter raised while they run, or for the life of the thread when
      * one of them unwinds: SuspendThread then never really stopped this thread again. It goes back up only
@@ -347,8 +434,8 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
         if (getenv("TITANIA_RELAY") && dumps++ < 2) { extern void tt_relay_dump(int n); tt_relay_dump(80); }
     }
     /* the debugger's first chance, before the vectored handlers (seh.cpp) */
-    if (tt_dbg_on && tt_dbg_exception(rec, ctx, true, int3)) { tt_nosuspend = region.count; tt_ns_blocked = region.blocked; restore_context(ctx); }
-    if (call_veh(&veh_list, rec, ctx) == -1) { call_veh(&vch_list, rec, ctx); tt_nosuspend = region.count; tt_ns_blocked = region.blocked; restore_context(ctx); }
+    if (tt_dbg_on && tt_dbg_exception(rec, ctx, true, int3)) { tt_nosuspend = region.count; tt_ns_blocked = region.blocked; restore_context(ctx, &orig_fp); }
+    if (call_veh(&veh_list, rec, ctx) == -1) { call_veh(&vch_list, rec, ctx); tt_nosuspend = region.count; tt_ns_blocked = region.blocked; restore_context(ctx, &orig_fp); }
     EXCEPTION_REGISTRATION_RECORD *nested = nullptr;   /* frame of the handler a nested exception came from */
     for (EXCEPTION_REGISTRATION_RECORD *f = chain_head(); f && f != REG_END; f = f->Next) {
         if (!frame_ok(f)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
@@ -367,16 +454,27 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
                 tt_RtlRaiseException(&nr);
             }
             call_veh(&vch_list, rec, ctx);
-            restore_context(ctx);
+            restore_context(ctx, &orig_fp);
         }
         if (r != ExceptionContinueSearch && r != ExceptionNestedException)
             tt_log("exception handler %p returned invalid disposition %d\n", (void *)f->Handler, r);
     }
-    unhandled(rec, ctx, region.count, region.blocked);
+    unhandled(rec, ctx, region.count, region.blocked, &orig_fp);
 }
 
+static void capture_extra_context32(CONTEXT *ctx)
+{
+    if (tt_thread_has_teb()) tt_dr_get(tt_current(), ctx);
+    else { ctx->Dr0 = ctx->Dr1 = ctx->Dr2 = ctx->Dr3 = ctx->Dr6 = ctx->Dr7 = 0; }
+    alignas(16) uint8_t fx[512] = {};
+    __asm__ volatile("fxsave %0" : "=m"(fx));
+    memcpy(ctx->ExtendedRegisters, fx, 512);
+    fpux_to_fpu(&ctx->FloatSave, fx);
+    ctx->ContextFlags |= 0x10u /* CONTEXT_DEBUG_REGISTERS */ | CONTEXT_FLOATING_POINT | CONTEXT_EXTENDED_REGISTERS;
+}
 extern "C" void __attribute__((noreturn)) tt_raise_exception_impl32(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
 {
+    capture_extra_context32(ctx);
     /* raised from inside RaiseException, as on Windows, not from the caller: the context is at kernelbase's
      * "leave; ret 16" in an ebp frame below the return address (bug: ExceptionAddress was the caller's; the .NET Framework's
      * clr.dll takes a managed fault it re-raises for a fault of its own and fails fast, as on x64, topic 186) */
@@ -401,6 +499,7 @@ extern "C" void __attribute__((noreturn)) tt_raise_exception_impl32(DWORD code, 
 }
 extern "C" void __attribute__((noreturn)) tt_rtl_raise_impl32(EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
+    capture_extra_context32(ctx);
     if (!rec->ExceptionAddress) rec->ExceptionAddress = (void *)(uintptr_t)ctx->Eip;
     dispatch_exception(rec, ctx);
 }
@@ -475,7 +574,8 @@ void tt_ucontext_to_context(const void *ucv, CONTEXT *c)
     const ucontext_t *uc = (const ucontext_t *)ucv;
     const greg_t *g = uc->uc_mcontext.gregs;
     memset(c, 0, sizeof *c);
-    c->ContextFlags = CONTEXT_FULL | CONTEXT_FLOATING_POINT;
+    c->ContextFlags = CONTEXT_FULL | 0x10u /* CONTEXT_DEBUG_REGISTERS */ | CONTEXT_FLOATING_POINT;
+    if (tt_thread_has_teb()) tt_dr_get(tt_current(), c);
     c->Eax = g[REG_EAX]; c->Ecx = g[REG_ECX]; c->Edx = g[REG_EDX]; c->Ebx = g[REG_EBX];
     c->Esp = g[REG_ESP]; c->Ebp = g[REG_EBP]; c->Esi = g[REG_ESI]; c->Edi = g[REG_EDI];
     c->Eip = g[REG_EIP]; c->EFlags = g[REG_EFL];
@@ -502,9 +602,14 @@ void tt_context_to_ucontext(const CONTEXT *c, void *ucv)
     }
     if (uc->uc_mcontext.fpregs) {
         uint8_t *fp = (uint8_t *)uc->uc_mcontext.fpregs;
-        if ((f & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) memcpy(fp, &c->FloatSave, 108);
-        if ((f & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS && *(uint16_t *)(fp + 110) != 0xffff) {
-            memcpy(fp + 112, c->ExtendedRegisters, 512);
+        const bool has_fp = (f & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT;
+        const bool has_ext = (f & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS;
+        const bool have_fx = *(uint16_t *)(fp + 110) != 0xffff;
+        if (has_fp) memcpy(fp, &c->FloatSave, 108);
+        if (has_ext && have_fx) memcpy(fp + 112, c->ExtendedRegisters, 512);
+        if (has_fp && have_fx && (!has_ext || float_save_nonempty(&c->FloatSave)))
+            fpu_to_fpux(fp + 112, &c->FloatSave);
+        if ((has_ext || has_fp) && have_fx) {
             uint32_t mxcsr = 0; memcpy(&mxcsr, fp + 112 + 24, 4);
             mxcsr &= host_mxcsr_mask;
             memcpy(fp + 112 + 24, &mxcsr, 4);
@@ -512,7 +617,10 @@ void tt_context_to_ucontext(const CONTEXT *c, void *ucv)
     }
 }
 
-struct fault_frame { void *ret; EXCEPTION_RECORD *rec_arg; CONTEXT *ctx_arg; EXCEPTION_RECORD rec; CONTEXT ctx; };
+struct fault_frame { EXCEPTION_RECORD *rec_arg; CONTEXT *ctx_arg; EXCEPTION_RECORD rec; CONTEXT ctx; };
+static_assert(offsetof(fault_frame, rec_arg) == 0x00 && offsetof(fault_frame, ctx_arg) == 0x04 &&
+              offsetof(fault_frame, rec) == 0x08 && offsetof(fault_frame, ctx) == 0x58,
+              "KiUserExceptionDispatcher's i386 stack");
 static struct sigaction prev_actions[32];
 
 /* entered with a fake return address on the faulting thread's stack (cdecl) */
@@ -849,9 +957,11 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         if (pc == (uintptr_t)tt_peek_fault) { g[REG_EIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
         if (uintptr_t r = tt_peek_resume(pc)) { tt_peek_fault_addr = (uintptr_t)si->si_addr; tt_peek_fault_vm = vm; g[REG_EIP] = (greg_t)r; return; }
     }
-    /* ntdll!DbgUserBreakPoint / DbgBreakPoint: real int3; ret stubs in the runtime (pc points at ret) */
+    /* ntdll!DbgUserBreakPoint / DbgBreakPoint: real int3; ret stubs in the runtime or ntdll's image (pc points at ret) */
+    uintptr_t ubp = __atomic_load_n(&tt_ntdll_userbp_pc32, __ATOMIC_ACQUIRE);
+    uintptr_t dbp = __atomic_load_n(&tt_ntdll_dbgbp_pc32, __ATOMIC_ACQUIRE);
     bool dbg_bp_trap = sig == SIGTRAP && pe_thread && si->si_code != TRAP_TRACE && si->si_code != TRAP_HWBKPT
-                       && si->si_code != 6 && tt_is_dbg_bp_addr(pc - 1);
+                       && si->si_code != 6 && (tt_is_dbg_bp_addr(pc - 1) || (ubp && pc - 1 == ubp) || (dbp && pc - 1 == dbp));
     if (!pe_thread || (!chkstk_fault && !dbg_bp_trap && in_host_code(pc))) {
         if (vm == 2) {   /* the end of the stack: open what this code needs; the program gets the overflow when it is back there */
             tt_thread *t = tt_current();
@@ -968,9 +1078,10 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
                (unsigned)w[0], (unsigned)w[1], (unsigned)w[2], (unsigned)w[3], (unsigned)w[4], (unsigned)w[5], (unsigned)w[6], (unsigned)w[7],
                (unsigned)w[8], (unsigned)w[9], (unsigned)w[10], (unsigned)w[11], (unsigned)w[12], (unsigned)w[13], (unsigned)w[14], (unsigned)w[15]);
     }
-    ff->ret = nullptr; ff->rec_arg = &ff->rec; ff->ctx_arg = &ff->ctx;
+    ff->rec_arg = &ff->rec; ff->ctx_arg = &ff->ctx;
+    g[REG_EFL] &= ~(greg_t)0x100;
     g[REG_ESP] = (greg_t)(uintptr_t)ff;
-    g[REG_EIP] = (greg_t)(uintptr_t)tt_dispatch_signal;
+    g[REG_EIP] = (greg_t)(uintptr_t)__atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
 }
 
 void tt_dump_thread_stacks(void) { }
@@ -1018,6 +1129,23 @@ static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DW
            have_r && rc.NumberParameters > 2 ? (unsigned long)rc.ExceptionInformation[2] : 0ul);
     if (have_r) tt_seh_log_details(&rc);
     tt_exit_process((int)0xC0000409);
+}
+
+/* NtContinue: the thread resumes with ctx; alert: deliver queued user APCs first, as NtTestAlert.
+ * Programs call it directly via ntdll!NtContinue/ZwContinue or through WOW64 syscall 0x43 (syscall.cpp). */
+extern "C" WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert)
+{
+    if (!ctx) return (NTSTATUS)0xC0000005;
+    alignas(16) CONTEXT local_ctx;
+    if (!tt_seh_safe_read((uintptr_t)ctx, &local_ctx, sizeof local_ctx))
+        return (NTSTATUS)0xC0000005;
+    if (alert) { typedef NTSTATUS (WINAPI *test_t)(void); if (test_t t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert")) t(); }
+    restore_context(&local_ctx);
+}
+extern "C" CDECL void tt_RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *rec)
+{
+    (void)rec;
+    (void)tt_NtContinue(ctx, FALSE);
 }
 
 static WINAPI NTSTATUS tt_NtRaiseException(EXCEPTION_RECORD *rec, CONTEXT *ctx, BOOLEAN first_chance)
@@ -1074,7 +1202,10 @@ TT_EXPORTS("kernel32", seh,
     { "RtlRemoveVectoredExceptionHandler", (void *)tt_RemoveVectoredExceptionHandler },
     TT_X(RtlExitUserThread), TT_X(RaiseFailFastException))
 TT_EXPORTS("ntdll", seh_nt32,
+    TT_X(NtContinue), { "ZwContinue", (void *)tt_NtContinue },
     TT_X(NtRaiseException), { "ZwRaiseException", (void *)tt_NtRaiseException },
+    { "KiUserExceptionDispatcher", (void *)tt_KiUserExceptionDispatcher },
+    { "RtlRestoreContext", (void *)tt_RtlRestoreContext },
     { "_chkstk", (void *)tt__chkstk }, { "_alloca_probe", (void *)tt__alloca_probe },
     { "RtlAddVectoredContinueHandler", (void *)tt_AddVectoredContinueHandler },
     { "RtlRemoveVectoredContinueHandler", (void *)tt_RemoveVectoredContinueHandler })

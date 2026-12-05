@@ -674,6 +674,10 @@ tt_restore_context32_iret:
     movl 4(%esp), %eax
     movl 0xc4(%eax), %edx
     subl $24, %edx                     /* [eax][ecx][edx][eip][cs][eflags] below the target esp */
+    movl 0x9c(%eax), %edi
+    movl 0xa0(%eax), %esi
+    movl 0xa4(%eax), %ebx
+    movl 0xb4(%eax), %ebp
     movl 0xb0(%eax), %ecx; movl %ecx, 0(%edx)
     movl 0xac(%eax), %ecx; movl %ecx, 4(%edx)
     movl 0xa8(%eax), %ecx; movl %ecx, 8(%edx)
@@ -685,10 +689,6 @@ tt_restore_context32_iret:
     andl $0x250fd5, %ecx
     orl $0x202, %ecx
     movl %ecx, 20(%edx)
-    movl 0x9c(%eax), %edi
-    movl 0xa0(%eax), %esi
-    movl 0xa4(%eax), %ebx
-    movl 0xb4(%eax), %ebp
     movl %edx, %esp
     popl %eax
     popl %ecx
@@ -703,15 +703,18 @@ tt_restore_context32:
     movl 4(%esp), %eax
     movl 0xc4(%eax), %edx
     subl $20, %edx                     /* [eax][ecx][edx][eflags][eip] below the target esp */
-    movl 0xb0(%eax), %ecx; movl %ecx, 0(%edx)
-    movl 0xac(%eax), %ecx; movl %ecx, 4(%edx)
-    movl 0xa8(%eax), %ecx; movl %ecx, 8(%edx)
-    movl 0xc0(%eax), %ecx; movl %ecx, 12(%edx)
-    movl 0xb8(%eax), %ecx; movl %ecx, 16(%edx)
     movl 0x9c(%eax), %edi
     movl 0xa0(%eax), %esi
     movl 0xa4(%eax), %ebx
     movl 0xb4(%eax), %ebp
+    movl 0xb0(%eax), %ecx; movl %ecx, 0(%edx)
+    movl 0xac(%eax), %ecx; movl %ecx, 4(%edx)
+    movl 0xa8(%eax), %ecx; movl %ecx, 8(%edx)
+    movl 0xc0(%eax), %ecx
+    andl $0x250fd5, %ecx
+    orl $0x202, %ecx
+    movl %ecx, 12(%edx)
+    movl 0xb8(%eax), %ecx; movl %ecx, 16(%edx)
     movl %edx, %esp
     popl %eax
     popl %ecx
@@ -786,6 +789,32 @@ tt_RtlUnwind:
     pushl CTX+4(%edx)
     call tt_rtl_unwind_impl32
     ud2
+
+/* ntdll!KiUserExceptionDispatcher (i386): entered from the fault handler (by rewriting the signal frame; seh32.cpp)
+ * with Windows' i386 layout: [esp+0] = EXCEPTION_RECORD *, [esp+4] = CONTEXT * (no return address). Aligns %esp
+ * to 16 bytes for the SysV C call into tt_dispatch_signal; DWARF CFI leads through CONTEXT into the faulting frame. */
+    .globl tt_KiUserExceptionDispatcher
+    .type tt_KiUserExceptionDispatcher, @function
+tt_KiUserExceptionDispatcher:
+    .cfi_startproc
+    .cfi_signal_frame
+    cld
+    movl %esp, %ebp
+    .cfi_escape 0x0f,0x07,0x75,0x04,0x06,0x23,0xc4,0x01,0x06   /* DW_CFA_def_cfa_expression: [ctx + 0xc4] (Esp) */
+    .cfi_escape 0x10,0x08,0x06,0x75,0x04,0x06,0x23,0xb8,0x01   /* DW_CFA_expression eip: ctx + 0xb8 */
+    .cfi_escape 0x10,0x03,0x06,0x75,0x04,0x06,0x23,0xa4,0x01   /* ebx: ctx + 0xa4 */
+    .cfi_escape 0x10,0x05,0x06,0x75,0x04,0x06,0x23,0xb4,0x01   /* ebp: ctx + 0xb4 */
+    .cfi_escape 0x10,0x06,0x06,0x75,0x04,0x06,0x23,0xa0,0x01   /* esi: ctx + 0xa0 */
+    .cfi_escape 0x10,0x07,0x06,0x75,0x04,0x06,0x23,0x9c,0x01   /* edi: ctx + 0x9c */
+    movl 0(%ebp), %eax                                         /* EXCEPTION_RECORD * */
+    movl 4(%ebp), %ecx                                         /* CONTEXT * */
+    andl $-16, %esp
+    subl $8, %esp
+    pushl %ecx
+    pushl %eax
+    call tt_dispatch_signal
+    ud2
+    .cfi_endproc
 
 /* MSVC x86 jmp_buf: Ebp, Ebx, Edi, Esi, Esp, Eip, Registration, TryLevel, Cookie, UnwindFunc, ... */
     .globl tt__setjmp
