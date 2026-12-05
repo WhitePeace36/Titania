@@ -209,6 +209,183 @@ static void test_module_table(void)
     CHECK(FindResourceW(self, MAKEINTRESOURCEW(1), (LPCWSTR)RT_MESSAGETABLE) != NULL);
 }
 
+typedef struct {
+    WORD Length;
+    WORD Flags;
+    BYTE Text[1];
+} TEST_MRE;
+
+static int mre_contains(const TEST_MRE *e, const char *needle)
+{
+    if (!e || e->Length < 4) return 0;
+    size_t n = e->Length - 4;
+    if (e->Flags & 1) {
+        WCHAR wneedle[128];
+        size_t i = 0;
+        for (; needle[i] && i < 127; i++) wneedle[i] = (unsigned char)needle[i];
+        wneedle[i] = 0;
+        WCHAR wbuf[256];
+        size_t wn = n / 2 < 255 ? n / 2 : 255;
+        memcpy(wbuf, e->Text, wn * 2);
+        wbuf[wn] = 0;
+        return wcsstr(wbuf, wneedle) != NULL;
+    }
+    char abuf[256];
+    size_t an = n < 255 ? n : 255;
+    memcpy(abuf, e->Text, an);
+    abuf[an] = 0;
+    return strstr(abuf, needle) != NULL;
+}
+
+/* Build a minimal 4096-byte PE datafile containing 4 corrupt/truncated RT_MESSAGETABLE
+ * languages so RtlFindMessage's bounds/overflow/zero-length checks are exercised end-to-end. */
+static HMODULE load_corrupt_msg_datafile(WCHAR *path_out)
+{
+    BYTE img[4096];
+    memset(img, 0, sizeof img);
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)img;
+    dos->e_magic = IMAGE_DOS_SIGNATURE;
+    dos->e_lfanew = 0x80;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(img + 0x80);
+    nt->Signature = IMAGE_NT_SIGNATURE;
+#ifdef _WIN64
+    nt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+    nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+#else
+    nt->FileHeader.Machine = IMAGE_FILE_MACHINE_I386;
+    nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR32_MAGIC;
+#endif
+    nt->FileHeader.NumberOfSections = 1;
+    nt->FileHeader.SizeOfOptionalHeader = sizeof(nt->OptionalHeader);
+    nt->FileHeader.Characteristics = IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_DLL;
+    nt->OptionalHeader.SectionAlignment = 0x1000;
+    nt->OptionalHeader.FileAlignment = 0x200;
+    nt->OptionalHeader.SizeOfImage = 0x1000;
+    nt->OptionalHeader.SizeOfHeaders = 0x200;
+    nt->OptionalHeader.NumberOfRvaAndSizes = IMAGE_NUMBEROF_DIRECTORY_ENTRIES;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress = 0x400;
+    nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].Size = 0x400;
+    IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+    memcpy(sec->Name, ".rsrc", 5);
+    sec->Misc.VirtualSize = 0x400;
+    sec->VirtualAddress = 0x400;
+    sec->SizeOfRawData = 0x400;
+    sec->PointerToRawData = 0x400;
+
+    /* Resource tree at RVA 0x400: root -> type 11 (RT_MESSAGETABLE) -> name 1 -> 5 lang entries */
+    BYTE *r = img + 0x400;
+    IMAGE_RESOURCE_DIRECTORY *d0 = (IMAGE_RESOURCE_DIRECTORY *)(r + 0x00);
+    IMAGE_RESOURCE_DIRECTORY_ENTRY *e0 = (IMAGE_RESOURCE_DIRECTORY_ENTRY *)(d0 + 1);
+    d0->NumberOfIdEntries = 1;
+    e0[0].Id = 11; e0[0].OffsetToData = 0x80000000u | 0x20u;
+
+    IMAGE_RESOURCE_DIRECTORY *d1 = (IMAGE_RESOURCE_DIRECTORY *)(r + 0x20);
+    IMAGE_RESOURCE_DIRECTORY_ENTRY *e1 = (IMAGE_RESOURCE_DIRECTORY_ENTRY *)(d1 + 1);
+    d1->NumberOfIdEntries = 1;
+    e1[0].Id = 1; e1[0].OffsetToData = 0x80000000u | 0x40u;
+
+    IMAGE_RESOURCE_DIRECTORY *d2 = (IMAGE_RESOURCE_DIRECTORY *)(r + 0x40);
+    IMAGE_RESOURCE_DIRECTORY_ENTRY *e2 = (IMAGE_RESOURCE_DIRECTORY_ENTRY *)(d2 + 1);
+    d2->NumberOfIdEntries = 5;
+    for (int i = 0; i < 5; i++) {
+        e2[i].Id = (WORD)(0x0401 + i);
+        e2[i].OffsetToData = (DWORD)(0x80 + i * 0x10);
+    }
+
+    /* Lang 0x0401: nblocks = 0x7FFFFFFF (integer-overflow attempt) */
+    IMAGE_RESOURCE_DATA_ENTRY *de = (IMAGE_RESOURCE_DATA_ENTRY *)(r + 0x80);
+    de[0].OffsetToData = 0x500; de[0].Size = 16;
+    *(DWORD *)(img + 0x500) = 0x7FFFFFFFu;
+
+    /* Lang 0x0402: valid block [1..2], entry 1 has Length = 0 (infinite-loop attempt) */
+    de[1].OffsetToData = 0x520; de[1].Size = 24;
+    *(DWORD *)(img + 0x520) = 1;  /* nblocks */
+    *(DWORD *)(img + 0x524) = 1;  /* LowId */
+    *(DWORD *)(img + 0x528) = 2;  /* HighId */
+    *(DWORD *)(img + 0x52C) = 16; /* OffsetToEntries */
+    *(WORD  *)(img + 0x530) = 0;  /* Length == 0! */
+
+    /* Lang 0x0403: OffsetToEntries past end of resource */
+    de[2].OffsetToData = 0x540; de[2].Size = 16;
+    *(DWORD *)(img + 0x540) = 1;
+    *(DWORD *)(img + 0x544) = 1;
+    *(DWORD *)(img + 0x548) = 1;
+    *(DWORD *)(img + 0x54C) = 0x1000;
+
+    /* Lang 0x0404: truncated < 4 bytes */
+    de[3].OffsetToData = 0x560; de[3].Size = 2;
+
+    /* Lang 0x0405: valid entry (proves the synthetic datafile tree resolves properly) */
+    de[4].OffsetToData = 0x580; de[4].Size = 28;
+    *(DWORD *)(img + 0x580) = 1;  /* nblocks */
+    *(DWORD *)(img + 0x584) = 7;  /* LowId */
+    *(DWORD *)(img + 0x588) = 7;  /* HighId */
+    *(DWORD *)(img + 0x58C) = 16; /* OffsetToEntries */
+    *(WORD  *)(img + 0x590) = 12; /* Length */
+    *(WORD  *)(img + 0x592) = 0;  /* Flags: ANSI */
+    memcpy(img + 0x594, "DATAOK\0", 7);
+
+    GetTempPathW(MAX_PATH, path_out);
+    wcscat(path_out, L"tt_corrupt_msg.dll");
+    HANDLE f = CreateFileW(path_out, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return NULL;
+    DWORD wr = 0;
+    WriteFile(f, img, sizeof img, &wr, NULL);
+    CloseHandle(f);
+    return LoadLibraryExW(path_out, NULL, LOAD_LIBRARY_AS_DATAFILE);
+}
+
+static void test_rtl_find_message(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    HMODULE self = GetModuleHandleA(NULL);
+    typedef LONG (WINAPI *find_msg_t)(HMODULE, ULONG, ULONG, ULONG, const TEST_MRE **);
+    find_msg_t pFind = (find_msg_t)GetProcAddress(nt, "RtlFindMessage");
+    CHECK(pFind != NULL);
+    if (!pFind) return;
+
+    const TEST_MRE *ent = NULL;
+    /* PE module message table (multi-block, multi-language) */
+    CHECK(pFind(self, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0, 1, &ent) == 0 && mre_contains(ent, "Hello %1"));
+    CHECK(pFind(self, (ULONG)(uintptr_t)RT_MESSAGETABLE, MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN), 1, &ent) == 0 && mre_contains(ent, "Hallo %1"));
+    CHECK(pFind(self, (ULONG)(uintptr_t)RT_MESSAGETABLE, MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN_SWISS), 2, &ent) == 0 && mre_contains(ent, "Nur Text."));
+    CHECK(pFind(self, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0, 0x100, &ent) == 0 && mre_contains(ent, "second block"));
+
+    /* Not found / wrong lang / wrong type; out pointer untouched on failure */
+    const TEST_MRE *sentinel = (const TEST_MRE *)(uintptr_t)0x5a5a;
+    ent = sentinel;
+    CHECK(pFind(self, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0, 3, &ent) == (LONG)0xC0000109 && ent == sentinel);
+    CHECK(pFind(self, (ULONG)(uintptr_t)RT_MESSAGETABLE, MAKELANGID(LANG_FRENCH, SUBLANG_FRENCH), 1, &ent) == (LONG)0xC0000204 && ent == sentinel);
+    CHECK(pFind(self, (ULONG)(uintptr_t)RT_DIALOG, 0, 1, &ent) == (LONG)0xC000008A && ent == sentinel);
+
+    /* Builtin ntdll / kernel32 / user32 */
+    CHECK(pFind(nt, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0, 0xC0000008u, &ent) == 0 && mre_contains(ent, "invalid HANDLE"));
+    CHECK(pFind(nt, (ULONG)(uintptr_t)RT_MESSAGETABLE, MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN), 0xC0000008u, &ent) == (LONG)0xC0000204);
+    CHECK(pFind(nt, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0, 0xC0FFEE00u, &ent) == (LONG)0xC0000109);
+    CHECK(pFind(nt, (ULONG)(uintptr_t)RT_DIALOG, 0, 0xC0000008u, &ent) == (LONG)0xC000008A);
+    CHECK(pFind(k32, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0, ERROR_FILE_NOT_FOUND, &ent) == 0 && mre_contains(ent, "cannot find the file"));
+    CHECK(pFind(LoadLibraryA("user32.dll"), (ULONG)(uintptr_t)RT_MESSAGETABLE, 0, 1, &ent) == (LONG)0xC000008A);
+
+    /* NULL / invalid args */
+    CHECK(pFind(self, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0, 1, NULL) == (LONG)0xC000000D);
+    CHECK(pFind(NULL, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0, 1, &ent) == (LONG)0xC0000089);
+
+    /* Corrupt / truncated RT_MESSAGETABLE in LOAD_LIBRARY_AS_DATAFILE: never crashes or hangs */
+    WCHAR tmp[MAX_PATH + 32];
+    HMODULE bad = load_corrupt_msg_datafile(tmp);
+    CHECK(bad != NULL);
+    if (bad) {
+        CHECK(pFind(bad, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0x0405, 7, &ent) == 0 && mre_contains(ent, "DATAOK"));
+        CHECK(pFind(bad, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0x0401, 1, &ent) == (LONG)0xC0000109);
+        CHECK(pFind(bad, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0x0402, 2, &ent) == (LONG)0xC0000109);
+        CHECK(pFind(bad, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0x0403, 1, &ent) == (LONG)0xC0000109);
+        CHECK(pFind(bad, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0x0404, 1, &ent) == (LONG)0xC0000109);
+        FreeLibrary(bad);
+        DeleteFileW(tmp);
+    }
+}
+
 int main(void)
 {
     test_strings();
@@ -216,6 +393,7 @@ int main(void)
     test_wide_and_allocate();
     test_system();
     test_module_table();
+    test_rtl_find_message();
     printf("%s\n", fails ? "FORMATMSG FAIL" : "FORMATMSG OK");
     return fails != 0;
 }

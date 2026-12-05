@@ -2221,6 +2221,292 @@ static WINAPI void tt_MD5Final(void *ctx_raw)
 TT_EXPORTS("ntdll", ntdll_md5, TT_X(MD5Init), TT_X(MD5Update), TT_X(MD5Final))
 TT_EXPORTS("advapi32", advapi32_md5, TT_X(MD5Init), TT_X(MD5Update), TT_X(MD5Final))
 
+/* ---- RtlCreateProcessParameters / Ex / RtlDestroyProcessParameters / Normalize / DeNormalize ---- */
+struct TT_CURDIR {
+    UNICODE_STRING DosPath;
+    HANDLE Handle;
+};
+struct TT_RTL_DRIVE_LETTER_CURDIR {
+    USHORT Flags;
+    USHORT Length;
+    ULONG TimeStamp;
+    UNICODE_STRING DosPath;
+};
+struct TT_RTL_USER_PROCESS_PARAMETERS {
+    ULONG MaximumLength;
+    ULONG Length;
+    ULONG Flags;
+    ULONG DebugFlags;
+    HANDLE ConsoleHandle;
+    ULONG ConsoleFlags;
+    TT_PAD64(pad0)
+    HANDLE StandardInput;
+    HANDLE StandardOutput;
+    HANDLE StandardError;
+    TT_CURDIR CurrentDirectory;
+    UNICODE_STRING DllPath;
+    UNICODE_STRING ImagePathName;
+    UNICODE_STRING CommandLine;
+    PVOID Environment;
+    ULONG StartingX;
+    ULONG StartingY;
+    ULONG CountX;
+    ULONG CountY;
+    ULONG CountCharsX;
+    ULONG CountCharsY;
+    ULONG FillAttribute;
+    ULONG WindowFlags;
+    ULONG ShowWindowFlags;
+    TT_PAD64(pad1)
+    UNICODE_STRING WindowTitle;
+    UNICODE_STRING DesktopInfo;
+    UNICODE_STRING ShellInfo;
+    UNICODE_STRING RuntimeData;
+    TT_RTL_DRIVE_LETTER_CURDIR CurrentDirectores[32];
+    ULONG_PTR EnvironmentSize;
+    ULONG_PTR EnvironmentVersion;
+    PVOID PackageDependencyData;
+    ULONG ProcessGroupId;
+    ULONG LoaderThreads;
+};
+static_assert(offsetof(TT_RTL_USER_PROCESS_PARAMETERS, CurrentDirectory) == (TT_64 ? 0x38 : 0x24), "RUPP.CurrentDirectory");
+static_assert(offsetof(TT_RTL_USER_PROCESS_PARAMETERS, DllPath) == (TT_64 ? 0x50 : 0x30), "RUPP.DllPath");
+static_assert(offsetof(TT_RTL_USER_PROCESS_PARAMETERS, ImagePathName) == (TT_64 ? 0x60 : 0x38), "RUPP.ImagePathName");
+static_assert(offsetof(TT_RTL_USER_PROCESS_PARAMETERS, CommandLine) == (TT_64 ? 0x70 : 0x40), "RUPP.CommandLine");
+static_assert(offsetof(TT_RTL_USER_PROCESS_PARAMETERS, Environment) == (TT_64 ? 0x80 : 0x48), "RUPP.Environment");
+static_assert(offsetof(TT_RTL_USER_PROCESS_PARAMETERS, WindowTitle) == (TT_64 ? 0xB0 : 0x70), "RUPP.WindowTitle");
+static_assert(offsetof(TT_RTL_USER_PROCESS_PARAMETERS, DesktopInfo) == (TT_64 ? 0xC0 : 0x78), "RUPP.DesktopInfo");
+static_assert(offsetof(TT_RTL_USER_PROCESS_PARAMETERS, ShellInfo) == (TT_64 ? 0xD0 : 0x80), "RUPP.ShellInfo");
+static_assert(offsetof(TT_RTL_USER_PROCESS_PARAMETERS, RuntimeData) == (TT_64 ? 0xE0 : 0x88), "RUPP.RuntimeData");
+static_assert(offsetof(TT_RTL_USER_PROCESS_PARAMETERS, EnvironmentSize) == (TT_64 ? 0x3F0 : 0x290), "RUPP.EnvironmentSize");
+static_assert(sizeof(TT_RTL_USER_PROCESS_PARAMETERS) == (TT_64 ? 0x410 : 0x2A4), "RUPP.size");
+
+static constexpr ULONG PP_FLAG_NORMALIZED = 0x00000001u;
+
+static void pp_norm_ptr(const void *base, WCHAR **p)
+{
+    if (*p) *p = (WCHAR *)((const uint8_t *)base + (uintptr_t)*p);
+}
+static void pp_denorm_ptr(const void *base, WCHAR **p)
+{
+    if (*p) *p = (WCHAR *)(uintptr_t)((const uint8_t *)*p - (const uint8_t *)base);
+}
+
+static WINAPI TT_RTL_USER_PROCESS_PARAMETERS *tt_RtlNormalizeProcessParams(TT_RTL_USER_PROCESS_PARAMETERS *params)
+{
+    if (params && !(params->Flags & PP_FLAG_NORMALIZED)) {
+        pp_norm_ptr(params, &params->CurrentDirectory.DosPath.Buffer);
+        pp_norm_ptr(params, &params->DllPath.Buffer);
+        pp_norm_ptr(params, &params->ImagePathName.Buffer);
+        pp_norm_ptr(params, &params->CommandLine.Buffer);
+        pp_norm_ptr(params, &params->WindowTitle.Buffer);
+        pp_norm_ptr(params, &params->DesktopInfo.Buffer);
+        pp_norm_ptr(params, &params->ShellInfo.Buffer);
+        pp_norm_ptr(params, &params->RuntimeData.Buffer);
+        params->Flags |= PP_FLAG_NORMALIZED;
+    }
+    return params;
+}
+
+static WINAPI TT_RTL_USER_PROCESS_PARAMETERS *tt_RtlDeNormalizeProcessParams(TT_RTL_USER_PROCESS_PARAMETERS *params)
+{
+    if (params && (params->Flags & PP_FLAG_NORMALIZED)) {
+        pp_denorm_ptr(params, &params->CurrentDirectory.DosPath.Buffer);
+        pp_denorm_ptr(params, &params->DllPath.Buffer);
+        pp_denorm_ptr(params, &params->ImagePathName.Buffer);
+        pp_denorm_ptr(params, &params->CommandLine.Buffer);
+        pp_denorm_ptr(params, &params->WindowTitle.Buffer);
+        pp_denorm_ptr(params, &params->DesktopInfo.Buffer);
+        pp_denorm_ptr(params, &params->ShellInfo.Buffer);
+        pp_denorm_ptr(params, &params->RuntimeData.Buffer);
+        params->Flags &= ~PP_FLAG_NORMALIZED;
+    }
+    return params;
+}
+
+static size_t pp_round(size_t n) { constexpr size_t a = sizeof(void *); return (n + a - 1) & ~(a - 1); }
+
+static bool pp_valid_ustr(const UNICODE_STRING *u)
+{
+    return !u || u->Length == 0 || u->Buffer != nullptr;
+}
+
+static UNICODE_STRING pp_norm_ustr(const UNICODE_STRING *u, USHORT min_max)
+{
+    UNICODE_STRING r = *u;
+    if (r.MaximumLength < r.Length)
+        r.MaximumLength = r.Length <= 0xFFFDu ? (USHORT)(r.Length + 2u) : r.Length;
+    if (r.MaximumLength < min_max) r.MaximumLength = min_max;
+    return r;
+}
+
+static void pp_append_ustr(uint8_t **cursor, const UNICODE_STRING &src, UNICODE_STRING *dst)
+{
+    dst->Length = src.Length;
+    dst->MaximumLength = src.MaximumLength;
+    if (dst->MaximumLength) {
+        dst->Buffer = (WCHAR *)*cursor;
+        if (src.Length && src.Buffer) memcpy(dst->Buffer, src.Buffer, src.Length);
+        *cursor += pp_round(dst->MaximumLength);
+    } else {
+        dst->Buffer = nullptr;
+    }
+}
+
+static size_t pp_env_bytes(const WCHAR *env)
+{
+    const WCHAR *p = env;
+    while (*p) p += tt_wcslen(p) + 1;
+    return (size_t)(p + 1 - env) * sizeof(WCHAR);
+}
+
+static WINAPI NTSTATUS_ tt_RtlCreateProcessParametersEx(
+    TT_RTL_USER_PROCESS_PARAMETERS **result,
+    const UNICODE_STRING *ImagePathName,
+    const UNICODE_STRING *DllPath,
+    const UNICODE_STRING *CurrentDirectoryName,
+    const UNICODE_STRING *CommandLine,
+    void *Environment,
+    const UNICODE_STRING *WindowTitle,
+    const UNICODE_STRING *Desktop,
+    const UNICODE_STRING *ShellInfo,
+    const UNICODE_STRING *RuntimeInfo,
+    ULONG flags)
+{
+    if (!result) return ST_INVALID_PARAMETER;
+    *result = nullptr;
+    if (!ImagePathName || !pp_valid_ustr(ImagePathName) || !pp_valid_ustr(DllPath) ||
+        !pp_valid_ustr(CurrentDirectoryName) || !pp_valid_ustr(CommandLine) ||
+        !pp_valid_ustr(WindowTitle) || !pp_valid_ustr(Desktop) ||
+        !pp_valid_ustr(ShellInfo) || !pp_valid_ustr(RuntimeInfo))
+        return ST_INVALID_PARAMETER;
+
+    static WCHAR empty_w[1] = { 0 };
+    UNICODE_STRING empty_str = {}; empty_str.MaximumLength = sizeof(WCHAR); empty_str.Buffer = empty_w;
+    UNICODE_STRING null_str = {};
+    const RTL_USER_PROCESS_PARAMETERS *cur_params = tt_peb ? *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters) : nullptr;
+
+    WCHAR curdir_buf[MAX_PATH + 2];
+    UNICODE_STRING curdir_src = null_str;
+    if (CurrentDirectoryName) {
+        curdir_src = *CurrentDirectoryName;
+    } else if (cur_params && cur_params->CurrentDirectoryPath.Length && cur_params->CurrentDirectoryPath.Buffer) {
+        curdir_src = cur_params->CurrentDirectoryPath;
+    } else {
+        auto get_cwd = (DWORD (WINAPI *)(DWORD, WCHAR *))tt_builtin_lookup("kernel32", "GetCurrentDirectoryW");
+        DWORD n = get_cwd ? get_cwd(MAX_PATH, curdir_buf) : 0;
+        if (n > 0 && n < MAX_PATH) {
+            if (curdir_buf[n - 1] != (WCHAR)'\\') curdir_buf[n++] = (WCHAR)'\\';
+            curdir_buf[n] = 0;
+            curdir_src.Length = (USHORT)(n * sizeof(WCHAR));
+            curdir_src.MaximumLength = (USHORT)(MAX_PATH * sizeof(WCHAR));
+            curdir_src.Buffer = curdir_buf;
+        }
+    }
+
+    UNICODE_STRING u_curdir  = pp_norm_ustr(&curdir_src, (USHORT)(MAX_PATH * sizeof(WCHAR)));
+    UNICODE_STRING u_dll     = pp_norm_ustr(DllPath ? DllPath : &null_str, 0);
+    UNICODE_STRING u_image   = pp_norm_ustr(ImagePathName, 0);
+    UNICODE_STRING u_cmdline = pp_norm_ustr(CommandLine ? CommandLine : ImagePathName, 0);
+    UNICODE_STRING u_title   = pp_norm_ustr(WindowTitle ? WindowTitle : &empty_str, 0);
+    UNICODE_STRING u_desktop = pp_norm_ustr(Desktop ? Desktop : &empty_str, 0);
+    UNICODE_STRING u_shell   = pp_norm_ustr(ShellInfo ? ShellInfo : &empty_str, 0);
+    UNICODE_STRING u_runtime = pp_norm_ustr(RuntimeInfo ? RuntimeInfo : &null_str, 0);
+
+    const WCHAR *env_src = (const WCHAR *)Environment;
+    WCHAR *env_owned = nullptr;
+    if (!env_src) {
+        if (cur_params && cur_params->Environment) {
+            env_src = (const WCHAR *)cur_params->Environment;
+        } else {
+            auto get_env = (WCHAR *(WINAPI *)(void))tt_builtin_lookup("kernel32", "GetEnvironmentStringsW");
+            if (get_env) env_src = env_owned = get_env();
+        }
+    }
+    size_t env_bytes = env_src ? pp_env_bytes(env_src) : 0;
+    size_t env_alloc = pp_round(env_bytes);
+
+    size_t size = sizeof(TT_RTL_USER_PROCESS_PARAMETERS)
+        + pp_round(u_curdir.MaximumLength)
+        + pp_round(u_dll.MaximumLength)
+        + pp_round(u_image.MaximumLength)
+        + pp_round(u_cmdline.MaximumLength)
+        + pp_round(u_title.MaximumLength)
+        + pp_round(u_desktop.MaximumLength)
+        + pp_round(u_shell.MaximumLength)
+        + pp_round(u_runtime.MaximumLength);
+
+    auto get_heap = (HANDLE (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetProcessHeap");
+    auto alloc_heap = (void *(WINAPI *)(HANDLE, ULONG, SIZE_T))tt_builtin_lookup("kernel32", "RtlAllocateHeap");
+    void *mem = (get_heap && alloc_heap) ? alloc_heap(get_heap(), 0x00000008u /* HEAP_ZERO_MEMORY */, size + env_alloc) : nullptr;
+    if (!mem) {
+        if (env_owned) {
+            auto free_env = (BOOL (WINAPI *)(WCHAR *))tt_builtin_lookup("kernel32", "FreeEnvironmentStringsW");
+            if (free_env) free_env(env_owned);
+        }
+        return (NTSTATUS_)0xC0000017u; /* STATUS_NO_MEMORY */
+    }
+
+    auto *params = (TT_RTL_USER_PROCESS_PARAMETERS *)mem;
+    params->MaximumLength = (ULONG)size;
+    params->Length = (ULONG)size;
+    params->Flags = PP_FLAG_NORMALIZED;
+    params->EnvironmentSize = env_alloc;
+    if (cur_params) params->ConsoleFlags = cur_params->ConsoleFlags;
+
+    uint8_t *cursor = (uint8_t *)(params + 1);
+    pp_append_ustr(&cursor, u_curdir,  &params->CurrentDirectory.DosPath);
+    pp_append_ustr(&cursor, u_dll,     &params->DllPath);
+    pp_append_ustr(&cursor, u_image,   &params->ImagePathName);
+    pp_append_ustr(&cursor, u_cmdline, &params->CommandLine);
+    pp_append_ustr(&cursor, u_title,   &params->WindowTitle);
+    pp_append_ustr(&cursor, u_desktop, &params->DesktopInfo);
+    pp_append_ustr(&cursor, u_shell,   &params->ShellInfo);
+    pp_append_ustr(&cursor, u_runtime, &params->RuntimeData);
+    if (env_src) {
+        params->Environment = cursor;
+        memcpy(cursor, env_src, env_bytes);
+    }
+    if (env_owned) {
+        auto free_env = (BOOL (WINAPI *)(WCHAR *))tt_builtin_lookup("kernel32", "FreeEnvironmentStringsW");
+        if (free_env) free_env(env_owned);
+    }
+    if (!(flags & PP_FLAG_NORMALIZED)) tt_RtlDeNormalizeProcessParams(params);
+    *result = params;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS_ tt_RtlCreateProcessParameters(
+    TT_RTL_USER_PROCESS_PARAMETERS **result,
+    const UNICODE_STRING *ImagePathName,
+    const UNICODE_STRING *DllPath,
+    const UNICODE_STRING *CurrentDirectoryName,
+    const UNICODE_STRING *CommandLine,
+    void *Environment,
+    const UNICODE_STRING *WindowTitle,
+    const UNICODE_STRING *Desktop,
+    const UNICODE_STRING *ShellInfo,
+    const UNICODE_STRING *RuntimeInfo)
+{
+    return tt_RtlCreateProcessParametersEx(result, ImagePathName, DllPath, CurrentDirectoryName,
+        CommandLine, Environment, WindowTitle, Desktop, ShellInfo, RuntimeInfo, 0);
+}
+
+static WINAPI NTSTATUS_ tt_RtlDestroyProcessParameters(TT_RTL_USER_PROCESS_PARAMETERS *params)
+{
+    if (params) {
+        auto get_heap = (HANDLE (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetProcessHeap");
+        auto free_heap = (BOOLEAN (WINAPI *)(HANDLE, ULONG, void *))tt_builtin_lookup("kernel32", "RtlFreeHeap");
+        if (get_heap && free_heap) free_heap(get_heap(), 0, params);
+    }
+    return ST_SUCCESS;
+}
+
+TT_EXPORTS("ntdll", ntdll_procparams,
+    TT_X(RtlCreateProcessParameters), TT_X(RtlCreateProcessParametersEx),
+    TT_X(RtlDestroyProcessParameters), TT_X(RtlNormalizeProcessParams),
+    TT_X(RtlDeNormalizeProcessParams))
+
 /* Group Policy change notifications: no policy engine, so nothing is ever signalled */
 static WINAPI BOOL tt_RegisterGPNotification(HANDLE ev, BOOL machine) { (void)ev; (void)machine; return TRUE; }
 static WINAPI BOOL tt_UnregisterGPNotification(HANDLE ev) { (void)ev; return TRUE; }

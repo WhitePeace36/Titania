@@ -2145,6 +2145,152 @@ static void test_md5(void)
     }
 }
 
+/* ---- RtlCreateProcessParameters / Ex / Destroy / Normalize / DeNormalize ---- */
+typedef struct { USTR DosPath; HANDLE Handle; } TEST_CURDIR;
+typedef struct { USHORT Flags, Length; ULONG TimeStamp; USTR DosPath; } TEST_DL_CURDIR;
+typedef struct {
+    ULONG MaximumLength, Length, Flags, DebugFlags;
+    HANDLE ConsoleHandle;
+    ULONG ConsoleFlags;
+#ifdef _WIN64
+    ULONG pad0;
+#endif
+    HANDLE StandardInput, StandardOutput, StandardError;
+    TEST_CURDIR CurrentDirectory;
+    USTR DllPath, ImagePathName, CommandLine;
+    void *Environment;
+    ULONG StartingX, StartingY, CountX, CountY, CountCharsX, CountCharsY;
+    ULONG FillAttribute, WindowFlags, ShowWindowFlags;
+#ifdef _WIN64
+    ULONG pad1;
+#endif
+    USTR WindowTitle, DesktopInfo, ShellInfo, RuntimeData;
+    TEST_DL_CURDIR CurrentDirectores[32];
+    ULONG_PTR EnvironmentSize, EnvironmentVersion;
+    void *PackageDependencyData;
+    ULONG ProcessGroupId, LoaderThreads;
+} TEST_RUPP;
+
+static void test_process_params(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    typedef NTSTATUS (WINAPI *create_t)(TEST_RUPP **, const USTR *, const USTR *, const USTR *, const USTR *,
+        void *, const USTR *, const USTR *, const USTR *, const USTR *);
+    typedef NTSTATUS (WINAPI *create_ex_t)(TEST_RUPP **, const USTR *, const USTR *, const USTR *, const USTR *,
+        void *, const USTR *, const USTR *, const USTR *, const USTR *, ULONG);
+    typedef NTSTATUS (WINAPI *destroy_t)(TEST_RUPP *);
+    typedef TEST_RUPP *(WINAPI *norm_t)(TEST_RUPP *);
+    create_t pCreate = (create_t)GetProcAddress(nt, "RtlCreateProcessParameters");
+    create_ex_t pCreateEx = (create_ex_t)GetProcAddress(nt, "RtlCreateProcessParametersEx");
+    destroy_t pDestroy = (destroy_t)GetProcAddress(nt, "RtlDestroyProcessParameters");
+    norm_t pNorm = (norm_t)GetProcAddress(nt, "RtlNormalizeProcessParams");
+    norm_t pDeNorm = (norm_t)GetProcAddress(nt, "RtlDeNormalizeProcessParams");
+    CHECK(pCreate && pCreateEx && pDestroy && pNorm && pDeNorm);
+    if (!pCreate || !pCreateEx || !pDestroy || !pNorm || !pDeNorm) return;
+
+#ifdef _WIN64
+    CHECK(offsetof(TEST_RUPP, ImagePathName) == 0x60 && offsetof(TEST_RUPP, CommandLine) == 0x70 &&
+          offsetof(TEST_RUPP, Environment) == 0x80 && offsetof(TEST_RUPP, WindowTitle) == 0xB0 &&
+          offsetof(TEST_RUPP, EnvironmentSize) == 0x3F0 && sizeof(TEST_RUPP) == 0x410);
+#else
+    CHECK(offsetof(TEST_RUPP, ImagePathName) == 0x38 && offsetof(TEST_RUPP, CommandLine) == 0x40 &&
+          offsetof(TEST_RUPP, Environment) == 0x48 && offsetof(TEST_RUPP, WindowTitle) == 0x70 &&
+          offsetof(TEST_RUPP, EnvironmentSize) == 0x290 && sizeof(TEST_RUPP) == 0x2A4);
+#endif
+
+    WCHAR img_w[] = L"C:\\Program Files\\App\\test.exe";
+    WCHAR dll_w[] = L"C:\\Windows\\System32";
+    WCHAR dir_w[] = L"C:\\Work\\";
+    WCHAR cmd_w[] = L"\"test.exe\" --flag";
+    WCHAR tit_w[] = L"My Window";
+    WCHAR dsk_w[] = L"WinSta0\\Default";
+    WCHAR shl_w[] = L"shell";
+    WCHAR run_w[] = L"rt";
+    WCHAR env_w[] = L"TT_PP_A=one\0TT_PP_B=two\0";
+    USTR u_img, u_dll, u_dir, u_cmd, u_tit, u_dsk, u_shl, u_run;
+    us(&u_img, img_w); us(&u_dll, dll_w); us(&u_dir, dir_w); us(&u_cmd, cmd_w);
+    us(&u_tit, tit_w); us(&u_dsk, dsk_w); us(&u_shl, shl_w); us(&u_run, run_w);
+
+    /* 1. RtlCreateProcessParameters: defaults + denormalized (Flags == 0) */
+    TEST_RUPP *p = NULL;
+    CHECK(pCreate(&p, &u_img, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == 0 && p != NULL);
+    if (p) {
+        SIZE_T hsz = HeapSize(GetProcessHeap(), 0, p);
+        CHECK(hsz != (SIZE_T)-1 && p->MaximumLength == p->Length && p->Length >= sizeof(TEST_RUPP) && p->Length < hsz);
+        CHECK(p->Flags == 0);
+        CHECK(p->CurrentDirectory.DosPath.MaximumLength == MAX_PATH * sizeof(WCHAR));
+        CHECK(p->CurrentDirectory.DosPath.Length > 0);
+        CHECK(p->DllPath.Buffer == NULL && p->RuntimeData.Buffer == NULL);
+        /* While denormalized, non-NULL string buffers are relative offsets < Length */
+        ULONG_PTR img_off = (ULONG_PTR)p->ImagePathName.Buffer;
+        ULONG_PTR cmd_off = (ULONG_PTR)p->CommandLine.Buffer;
+        CHECK(img_off >= sizeof(TEST_RUPP) && img_off < p->Length);
+        CHECK(cmd_off >= sizeof(TEST_RUPP) && cmd_off < p->Length);
+        /* Environment remains an absolute pointer right after params->Length */
+        CHECK(p->Environment != NULL && (BYTE *)p->Environment - (BYTE *)p == (ptrdiff_t)p->Length);
+        CHECK(p->EnvironmentSize == hsz - p->Length);
+
+        /* Normalize (and idempotent second call) */
+        CHECK(pNorm(p) == p && p->Flags == 1);
+        CHECK(pNorm(p) == p && p->Flags == 1);
+        CHECK(p->ImagePathName.Length == u_img.Length && !wcscmp(p->ImagePathName.Buffer, img_w));
+        CHECK(p->CommandLine.Length == u_img.Length && !wcscmp(p->CommandLine.Buffer, img_w));
+        CHECK(p->WindowTitle.Length == 0 && p->WindowTitle.Buffer != NULL && p->WindowTitle.Buffer[0] == 0);
+        CHECK(p->DesktopInfo.Length == 0 && p->DesktopInfo.Buffer != NULL && p->DesktopInfo.Buffer[0] == 0);
+        CHECK(p->ShellInfo.Length == 0 && p->ShellInfo.Buffer != NULL && p->ShellInfo.Buffer[0] == 0);
+
+        /* DeNormalize round-trip (and idempotent second call) */
+        CHECK(pDeNorm(p) == p && p->Flags == 0);
+        CHECK(pDeNorm(p) == p && p->Flags == 0);
+        CHECK((ULONG_PTR)p->ImagePathName.Buffer == img_off && (ULONG_PTR)p->CommandLine.Buffer == cmd_off);
+        CHECK(pDestroy(p) == 0);
+    }
+
+    /* 2. RtlCreateProcessParametersEx with RTL_USER_PROC_PARAMS_NORMALIZED (1) and all fields */
+    p = NULL;
+    CHECK(pCreateEx(&p, &u_img, &u_dll, &u_dir, &u_cmd, env_w, &u_tit, &u_dsk, &u_shl, &u_run, 1) == 0 && p != NULL);
+    if (p) {
+        CHECK(p->Flags == 1);
+        CHECK(p->ImagePathName.Length == u_img.Length && !wcscmp(p->ImagePathName.Buffer, img_w));
+        CHECK(p->DllPath.Length == u_dll.Length && !wcscmp(p->DllPath.Buffer, dll_w));
+        CHECK(p->CurrentDirectory.DosPath.Length == u_dir.Length && !wcscmp(p->CurrentDirectory.DosPath.Buffer, dir_w));
+        CHECK(p->CommandLine.Length == u_cmd.Length && !wcscmp(p->CommandLine.Buffer, cmd_w));
+        CHECK(p->WindowTitle.Length == u_tit.Length && !wcscmp(p->WindowTitle.Buffer, tit_w));
+        CHECK(p->DesktopInfo.Length == u_dsk.Length && !wcscmp(p->DesktopInfo.Buffer, dsk_w));
+        CHECK(p->ShellInfo.Length == u_shl.Length && !wcscmp(p->ShellInfo.Buffer, shl_w));
+        CHECK(p->RuntimeData.Length == u_run.Length && !wcscmp(p->RuntimeData.Buffer, run_w));
+        CHECK(p->Environment != NULL && !memcmp(p->Environment, env_w, sizeof env_w));
+        CHECK(p->EnvironmentSize >= sizeof env_w);
+        /* DeNormalize -> Normalize preserves all pointers */
+        WCHAR *orig_cmd = p->CommandLine.Buffer;
+        CHECK(pDeNorm(p) == p && p->Flags == 0 && (ULONG_PTR)p->CommandLine.Buffer < p->Length);
+        CHECK(pNorm(p) == p && p->Flags == 1 && p->CommandLine.Buffer == orig_cmd);
+        CHECK(pDestroy(p) == 0);
+    }
+
+    /* 3. MaximumLength < Length clamped safely */
+    USTR tight = { u_img.Length, 0, img_w };
+    p = NULL;
+    CHECK(pCreateEx(&p, &tight, NULL, NULL, NULL, env_w, NULL, NULL, NULL, NULL, 1) == 0 && p != NULL);
+    if (p) {
+        CHECK(p->ImagePathName.Length == u_img.Length && p->ImagePathName.MaximumLength >= u_img.Length);
+        CHECK(!memcmp(p->ImagePathName.Buffer, img_w, u_img.Length));
+        CHECK(pDestroy(p) == 0);
+    }
+
+    /* 4. Failure / misuse: NULL out, NULL ImagePathName, bad UNICODE_STRING, NULL destroy/norm */
+    TEST_RUPP *sentinel = (TEST_RUPP *)(uintptr_t)0x1234;
+    CHECK(pCreateEx(NULL, &u_img, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 1) == (NTSTATUS)0xC000000D);
+    CHECK(pCreateEx(&sentinel, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 1) == (NTSTATUS)0xC000000D && sentinel == NULL);
+    USTR bad = { 8, 10, NULL };
+    sentinel = (TEST_RUPP *)(uintptr_t)0x1234;
+    CHECK(pCreateEx(&sentinel, &bad, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 1) == (NTSTATUS)0xC000000D && sentinel == NULL);
+    sentinel = (TEST_RUPP *)(uintptr_t)0x1234;
+    CHECK(pCreateEx(&sentinel, &u_img, NULL, NULL, &bad, NULL, NULL, NULL, NULL, NULL, 1) == (NTSTATUS)0xC000000D && sentinel == NULL);
+    CHECK(pDestroy(NULL) == 0);
+    CHECK(pNorm(NULL) == NULL && pDeNorm(NULL) == NULL);
+}
+
 int main(int argc, char **argv)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -2173,6 +2319,7 @@ int main(int argc, char **argv)
     }
     test_chkstk();
     test_md5();
+    test_process_params();
     test_rtl_path();
     test_query_attributes();
 
