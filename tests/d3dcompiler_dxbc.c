@@ -146,9 +146,9 @@ static HRESULT WINAPI mt_step(MockTrace *t, UINT step, TEST_D3D11_TRACE_STEP *ou
     (void)t;
     if (step >= 2) return E_INVALIDARG;
     memset(out, 0, sizeof *out);
-    out->ID = step == 0 ? 2 : 3;
+    out->ID = step; /* 0-based executable instruction index: 0 = mul, 1 = ret */
     out->InstructionActive = TRUE;
-    out->NumRegistersRead = step == 0 ? 1 : 0;
+    out->NumRegistersRead = step == 0 ? 1 : 2;
     out->NumRegistersWritten = step == 0 ? 1 : 0;
     out->CurrentGlobalCycle = 100 + step;
     return S_OK;
@@ -157,15 +157,21 @@ static HRESULT WINAPI mt_written(MockTrace *t, UINT step, UINT idx, TEST_D3D11_T
 {
     (void)t; (void)step; (void)idx;
     memset(r, 0, sizeof *r); memset(v, 0, sizeof *v);
-    r->RegType = 2; r->Index1D = 0; /* o0 */
+    r->RegType = 6; r->Index1D = 0; /* D3D11_TRACE_OUTPUT_REGISTER -> o0 */
     v->Bits[0] = 0x40000000u; v->ValidMask = 0xf;
     return S_OK;
 }
 static HRESULT WINAPI mt_read(MockTrace *t, UINT step, UINT idx, TEST_D3D11_TRACE_REGISTER *r, TEST_D3D11_TRACE_VALUE *v)
 {
-    (void)t; (void)step; (void)idx;
+    (void)t;
     memset(r, 0, sizeof *r); memset(v, 0, sizeof *v);
-    r->RegType = 1; r->Index1D = 0; /* v0 */
+    if (step == 0) {
+        r->RegType = 1; r->Index1D = 0; /* D3D11_TRACE_INPUT_REGISTER -> v0 */
+    } else if (idx == 0) {
+        r->RegType = 4; r->Index1D = 2; /* D3D11_TRACE_TEMP_REGISTER -> r2 (1D) */
+    } else {
+        r->RegType = 8; r->Index2D[0] = 1; r->Index2D[1] = 3; /* D3D11_TRACE_CONSTANT_BUFFER -> cb[1][3] (2D) */
+    }
     v->Bits[0] = 0x3f800000u; v->ValidMask = 0xf;
     return S_OK;
 }
@@ -373,12 +379,19 @@ int main(void)
                 CHECK(out3[1] && SIZE(out3[1]) == sizeof s1 && !memcmp(PTR(out3[1]), s1, sizeof s1));
                 CHECK(out3[2] && SIZE(out3[2]) == sizeof s2 && !memcmp(PTR(out3[2]), s2, sizeof s2));
                 for (int i = 0; i < 3; i++) RELEASE(out3[i]);
-                /* start index subset */
+                /* start index subset & bounded zeroing when num_shaders exceeds remaining */
                 ID3DBlob *sub1 = NULL;
                 CHECK(pD3DDecompressShaders(PTR(comp), SIZE(comp), 1, 2, NULL, 0, &sub1, NULL) == S_OK && sub1);
                 CHECK(sub1 && SIZE(sub1) == sizeof s2 && !memcmp(PTR(sub1), s2, sizeof s2));
                 RELEASE(sub1);
-                CHECK(pD3DDecompressShaders(PTR(comp), SIZE(comp), 1, 3, NULL, 0, &sub1, NULL) == E_INVALIDARG);
+                {
+                    ID3DBlob *canary_arr[2] = { NULL, (ID3DBlob *)(UINT_PTR)0xdeadbeef };
+                    CHECK(pD3DDecompressShaders(PTR(comp), SIZE(comp), 100, 2, NULL, 0, canary_arr, NULL) == S_OK && canary_arr[0]);
+                    CHECK(canary_arr[1] == (ID3DBlob *)(UINT_PTR)0xdeadbeef);
+                    RELEASE(canary_arr[0]);
+                }
+                total = 77;
+                CHECK(pD3DDecompressShaders(PTR(comp), SIZE(comp), 1, 3, NULL, 0, &sub1, &total) == E_INVALIDARG && total == 0);
                 /* explicit index array (out-of-order subset + invalid index check) */
                 UINT idxs[2] = { 2, 0 };
                 ID3DBlob *out2[2] = { NULL, NULL };
@@ -393,6 +406,22 @@ int main(void)
                 ((unsigned char *)comp->lpVtbl->GetBufferPointer(comp))[SIZE(comp) - 1] ^= 0xff;
                 CHECK(FAILED(pD3DDecompressShaders(PTR(comp), SIZE(comp), 1, 0, NULL, 0, &sub1, NULL)));
                 RELEASE(comp);
+            }
+            /* Zip-bomb / absurd header size & shader-count caps rejected without OOM */
+            CHECK(pD3DCompressShaders(100000u, items, 0, &comp) == E_INVALIDARG && !comp);
+            {
+                unsigned char bomb[32];
+                memset(bomb, 0, sizeof bomb);
+                wr32_le(bomb + 0, 0x43443344u); /* D3DC */
+                wr32_le(bomb + 4, 1);
+                wr32_le(bomb + 8, 1);
+                wr32_le(bomb + 12, 512u * 1024u * 1024u); /* claims 512 MiB from 8 bytes */
+                ID3DBlob *out_b = NULL;
+                CHECK(pD3DDecompressShaders(bomb, sizeof bomb, 1, 0, NULL, 0, &out_b, NULL) == E_FAIL && !out_b);
+                /* Excessive shader count in header */
+                wr32_le(bomb + 8, 100000u);
+                wr32_le(bomb + 12, 400000u);
+                CHECK(pD3DDecompressShaders(bomb, sizeof bomb, 1, 0, NULL, 0, &out_b, NULL) == E_FAIL && !out_b);
             }
         }
     }
@@ -429,6 +458,57 @@ int main(void)
             CHECK(pD3DDisassembleRegion(ps, sizeof ps, 0, NULL, fin, 2, &fin2, &r2) == S_OK && r2);
             CHECK(fin2 == 68 && strstr((const char *)PTR(r2), "mul") && strstr((const char *)PTR(r2), "ret"));
             RELEASE(r1); RELEASE(r2);
+
+            /* Overlapping DXBC chunk table rejected cleanly */
+            {
+                unsigned char ov[128];
+                memset(ov, 0, sizeof ov);
+                memcpy(ov, "DXBC", 4);
+                wr32_le(ov + 20, 1);
+                wr32_le(ov + 24, 60);
+                wr32_le(ov + 28, 2);
+                wr32_le(ov + 32, 40);
+                wr32_le(ov + 36, 40); /* duplicate/overlapping chunk offset */
+                memcpy(ov + 40, "SHDR", 4);
+                wr32_le(ov + 44, 12);
+                wr32_le(ov + 48, 0x00000040u);
+                wr32_le(ov + 52, 3);
+                wr32_le(ov + 56, 62u | (1u << 24)); /* ret */
+                ID3DBlob *ov_b = NULL;
+                CHECK(pD3DSetBlobPart(ov, 60, D3D_BLOB_PRIVATE_DATA, 0, "x", 1, &ov_b) == E_INVALIDARG && !ov_b);
+                CHECK(pD3DGetTraceInstructionOffsets(ov, 60, 0, 0, 0, NULL, &total) == E_INVALIDARG);
+            }
+
+            /* SM5 opcodes: DCL_THREAD_GROUP(155), DCL_UAV_TYPED(156), DCL_RESOURCE_RAW(161), DCL_GS_INSTANCE_COUNT(206)
+             * are non-executable; LD_UAV_TYPED(163), STORE_UAV_TYPED(164), LD_RAW(165), ATOMIC_IADD(173), RET(62) are executable */
+            {
+                DWORD shex_dw[] = {
+                    0x00050050u, 11, /* cs_5_0, 11 dwords */
+                    155u | (1u << 24), /* dcl_thread_group */
+                    156u | (1u << 24), /* dcl_uav_typed */
+                    161u | (1u << 24), /* dcl_resource_raw */
+                    206u | (1u << 24), /* dcl_gs_instance_count */
+                    163u | (1u << 24), /* ld_uav_typed */
+                    164u | (1u << 24), /* store_uav_typed */
+                    165u | (1u << 24), /* ld_raw */
+                    173u | (1u << 24), /* atomic_iadd */
+                    62u  | (1u << 24), /* ret */
+                };
+                unsigned char sm5_dxbc[256];
+                DWORD stag[1] = { 0x58454853u /* SHEX */ };
+                const unsigned char *sdata[1] = { (const unsigned char *)shex_dw };
+                DWORD ssz[1] = { sizeof shex_dw };
+                size_t sm5_len = make_dxbc_raw(sm5_dxbc, 1, stag, sdata, ssz);
+                SIZE_T sm5_exec = 0, sm5_all = 0;
+                CHECK(pD3DGetTraceInstructionOffsets(sm5_dxbc, sm5_len, 0, 0, 0, NULL, &sm5_exec) == S_OK && sm5_exec == 5);
+                CHECK(pD3DGetTraceInstructionOffsets(sm5_dxbc, sm5_len, D3D_GET_INST_OFFSETS_INCLUDE_NON_EXECUTABLE, 0, 0, NULL, &sm5_all) == S_OK && sm5_all == 9);
+                /* Non-CUSTOMDATA instruction with len == 0 must be rejected */
+                DWORD bad_shex[] = { 0x00050050u, 4, 58u /* nop with len=0 */, 2u };
+                const unsigned char *bdata[1] = { (const unsigned char *)bad_shex };
+                DWORD bsz[1] = { sizeof bad_shex };
+                size_t bad_len = make_dxbc_raw(sm5_dxbc, 1, stag, bdata, bsz);
+                CHECK(pD3DGetTraceInstructionOffsets(sm5_dxbc, bad_len, 0, 0, 0, NULL, &sm5_exec) == E_INVALIDARG);
+            }
         }
     }
 
@@ -448,7 +528,7 @@ int main(void)
             if (tb) {
                 const char *s = (const char *)PTR(tb);
                 CHECK(strstr(s, "step 0") && strstr(s, "step 1") && strstr(s, "cycle 100") && strstr(s, "mul") && strstr(s, "ret"));
-                CHECK(strstr(s, "read v0") && strstr(s, "write o0"));
+                CHECK(strstr(s, "read v0") && strstr(s, "write o0") && strstr(s, "read r2") && strstr(s, "read cb[1][3]"));
                 RELEASE(tb);
             }
         }
@@ -511,6 +591,72 @@ int main(void)
             }
             CHECK(FAILED(pD3DAssemble(NULL, 0, NULL, NULL, NULL, 0, &asm_b, &asm_err)) && !asm_b);
             RELEASE(asm_err);
+
+            /* D3DAssemble: D3D_COMPILE_STANDARD_FILE_INCLUDE, #define propagation across #include, #if 0,
+             * self-recursive macro safety, c[0]/c[a0.x]/|r0|.xyz/c0[a0.x+2048]/(p0) call l0, lexer edge cases */
+            {
+                HANDLE hf = CreateFileA("d3dc_asm_inc.psh", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (hf != INVALID_HANDLE_VALUE) {
+                    static const char inc_body[] = "#define INC_CONST 3.5f\n";
+                    DWORD wr = 0;
+                    WriteFile(hf, inc_body, sizeof inc_body - 1, &wr, NULL);
+                    CloseHandle(hf);
+                    static const char src_inc[] =
+                        "#include \"d3dc_asm_inc.psh\"\n"
+                        "#if 0\n"
+                        "this_must_be_skipped_completely\n"
+                        "#else\n"
+                        "ps_3_0\n"
+                        "def c0, INC_CONST, 0.0, 0.0, 1.0\n"
+                        "mov oC0, c0\n"
+                        "#endif\n";
+                    CHECK(pD3DAssemble(src_inc, sizeof src_inc - 1, "main_inc.psh", NULL, D3D_COMPILE_STANDARD_FILE_INCLUDE, 0, &asm_b, &asm_err) == S_OK && asm_b && !asm_err);
+                    RELEASE(asm_b); RELEASE(asm_err);
+                    DeleteFileA("d3dc_asm_inc.psh");
+                }
+                /* Self-recursive macro does not explode/abort */
+                static const char rec_mac[] = "#define BOOM BOOM BOOM BOOM BOOM BOOM BOOM BOOM\nvs_2_0\nmov r0, v0\n";
+                CHECK(pD3DAssemble(rec_mac, sizeof rec_mac - 1, NULL, NULL, NULL, 0, &asm_b, &asm_err) == S_OK && asm_b);
+                RELEASE(asm_b); RELEASE(asm_err);
+                /* c[0], c[a0.x], |r0|.xyz, c0[a0.x+2048] (CONST2=11), (p0) call l0 (predicate before l0) */
+                static const char vs30_ext[] =
+                    "vs_3_0\n"
+                    "mov r0, c[0]\n"
+                    "mov r1, c[a0.x]\n"
+                    "mov r2, |r0|.xyz\n"
+                    "mov r3, c0[a0.x + 2048]\n"
+                    "(p0) call l0\n";
+                CHECK(pD3DAssemble(vs30_ext, sizeof vs30_ext - 1, NULL, NULL, NULL, 0, &asm_b, &asm_err) == S_OK && asm_b && !asm_err);
+                if (asm_b) {
+                    const DWORD *w = (const DWORD *)PTR(asm_b);
+                    size_t nw = SIZE(asm_b) / 4;
+                    /* Locate c0[a0.x + 2048] token (4th mov): verify reg_type == 11 (CONST2: low3=3 in bits 28..30, hi2=1 in bits 11..12) */
+                    BOOL found_const2 = FALSE, found_pred_call = FALSE;
+                    for (size_t i = 1; i + 2 < nw; i++) {
+                        DWORD rt = ((w[i] >> 28) & 7u) | (((w[i] >> 11) & 3u) << 3);
+                        if ((w[i] & 0x80002000u) == 0x80002000u && rt == 11u && (w[i] & 0x7ffu) == 0u)
+                            found_const2 = TRUE;
+                        /* call opcode == 25 with predicate flag (bit 28): next token must be p0 (reg_type 19), then l0 (reg_type 18) */
+                        if ((w[i] & 0x1000ffffu) == (0x10000000u | 25u)) {
+                            DWORD t1 = ((w[i + 1] >> 28) & 7u) | (((w[i + 1] >> 11) & 3u) << 3);
+                            DWORD t2 = ((w[i + 2] >> 28) & 7u) | (((w[i + 2] >> 11) & 3u) << 3);
+                            if (t1 == 19u && t2 == 18u) found_pred_call = TRUE;
+                        }
+                    }
+                    CHECK(found_const2 && found_pred_call);
+                    RELEASE(asm_b);
+                }
+                /* Unterminated block comment, bogus dcl suffix, trailing garbage in def/defi */
+                static const char bad_cmt[] = "vs_2_0\n/* unterminated";
+                CHECK(FAILED(pD3DAssemble(bad_cmt, sizeof bad_cmt - 1, NULL, NULL, NULL, 0, &asm_b, &asm_err)) && !asm_b);
+                RELEASE(asm_err);
+                static const char bad_dcl[] = "vs_3_0\ndcl_foopp v0\n";
+                CHECK(FAILED(pD3DAssemble(bad_dcl, sizeof bad_dcl - 1, NULL, NULL, NULL, 0, &asm_b, &asm_err)) && !asm_b);
+                RELEASE(asm_err);
+                static const char bad_def[] = "vs_2_0\ndef c0, 1.0xyz, 0, 0, 0\n";
+                CHECK(FAILED(pD3DAssemble(bad_def, sizeof bad_def - 1, NULL, NULL, NULL, 0, &asm_b, &asm_err)) && !asm_b);
+                RELEASE(asm_err);
+            }
         }
     }
 
@@ -540,15 +686,21 @@ int main(void)
                 if (qi) inst->lpVtbl->Release(inst);
                 /* ps[] has no RDEF so unused slot returns S_FALSE; out-of-bounds returns E_FAIL */
                 CHECK(inst->lpVtbl->BindConstantBuffer(inst, 0, 1, 0) == S_FALSE);
+                CHECK(inst->lpVtbl->BindConstantBuffer(inst, 14, 0, 0) == E_FAIL);
                 CHECK(inst->lpVtbl->BindConstantBuffer(inst, 0, 14, 0) == E_FAIL);
                 CHECK(inst->lpVtbl->BindConstantBuffer(inst, 0, 0, 4) == E_FAIL); /* unaligned offset */
+                CHECK(inst->lpVtbl->BindConstantBuffer(inst, 0, 0, 65536) == E_FAIL); /* offset >= 65536 */
                 CHECK(inst->lpVtbl->BindConstantBufferByName(inst, NULL, 0, 0) == E_INVALIDARG);
                 CHECK(inst->lpVtbl->BindResource(inst, 0, 1, 1) == S_FALSE);
                 CHECK(inst->lpVtbl->BindResource(inst, 0, 128, 1) == E_FAIL);
                 CHECK(inst->lpVtbl->BindSampler(inst, 0, 1, 1) == S_FALSE);
                 CHECK(inst->lpVtbl->BindSampler(inst, 0, 16, 1) == E_FAIL);
                 CHECK(inst->lpVtbl->BindUnorderedAccessView(inst, 0, 1, 1) == S_FALSE);
+                /* BindResourceAsUnorderedAccessView: SRV src 0..127 -> UAV dst 0..63 */
                 CHECK(inst->lpVtbl->BindResourceAsUnorderedAccessView(inst, 0, 1, 1) == S_FALSE);
+                CHECK(inst->lpVtbl->BindResourceAsUnorderedAccessView(inst, 100, 3, 1) == S_FALSE);
+                CHECK(inst->lpVtbl->BindResourceAsUnorderedAccessView(inst, 128, 0, 1) == E_FAIL);
+                CHECK(inst->lpVtbl->BindResourceAsUnorderedAccessView(inst, 0, 64, 1) == E_FAIL);
 
                 ID3D11Linker *lnk = NULL;
                 CHECK(pD3DCreateLinker(NULL) == E_INVALIDARG);
@@ -559,8 +711,8 @@ int main(void)
                     if (lqi) lnk->lpVtbl->Release(lnk);
                     CHECK(lnk->lpVtbl->UseLibrary(lnk, NULL) == E_INVALIDARG);
                     CHECK(lnk->lpVtbl->UseLibrary(lnk, inst) == S_OK);
-                    CHECK(lnk->lpVtbl->AddClipPlaneFromCBuffer(lnk, 0, 0) == S_OK);
                     CHECK(lnk->lpVtbl->AddClipPlaneFromCBuffer(lnk, 14, 0) == E_INVALIDARG);
+                    CHECK(lnk->lpVtbl->AddClipPlaneFromCBuffer(lnk, 0, 4096) == E_INVALIDARG);
 
                     ID3DBlob *linked = NULL, *lerr = NULL;
                     CHECK(lnk->lpVtbl->Link(lnk, inst, "main", "ps_4_0", 0, &linked, &lerr) == S_OK && linked && !memcmp(PTR(linked), "DXBC", 4));
@@ -571,9 +723,31 @@ int main(void)
                     /* invalid target fails */
                     CHECK(FAILED(lnk->lpVtbl->Link(lnk, inst, "main", "xx_9_9", 0, &linked, &lerr)) && !linked && lerr);
                     RELEASE(lerr);
+                    /* clip plane on precompiled DXBC returns honest E_NOTIMPL with error message */
+                    CHECK(lnk->lpVtbl->AddClipPlaneFromCBuffer(lnk, 0, 0) == S_OK);
+                    CHECK(lnk->lpVtbl->Link(lnk, inst, "main", "ps_4_0", 0, &linked, &lerr) == E_NOTIMPL && !linked && lerr);
+                    RELEASE(lerr);
                     lnk->lpVtbl->Release(lnk);
                 }
                 inst->lpVtbl->Release(inst);
+            }
+            /* D3DLoadModule trims trailing bytes beyond DXBC total size */
+            {
+                unsigned char padded[sizeof ps + 64];
+                memcpy(padded, ps, sizeof ps);
+                memset(padded + sizeof ps, 0xaa, 64);
+                ID3D11Module *pmod = NULL;
+                ID3D11ModuleInstance *pinst = NULL;
+                ID3D11Linker *plnk = NULL;
+                ID3DBlob *plinked = NULL;
+                CHECK(pD3DLoadModule(padded, sizeof padded, &pmod) == S_OK && pmod);
+                if (pmod && pmod->lpVtbl->CreateInstance(pmod, "", &pinst) == S_OK && pD3DCreateLinker(&plnk) == S_OK) {
+                    CHECK(plnk->lpVtbl->Link(plnk, pinst, "main", "ps_4_0", 0, &plinked, NULL) == S_OK && plinked && SIZE(plinked) == sizeof ps);
+                    RELEASE(plinked);
+                }
+                if (plnk) plnk->lpVtbl->Release(plnk);
+                if (pinst) pinst->lpVtbl->Release(pinst);
+                if (pmod) pmod->lpVtbl->Release(pmod);
             }
 
             /* FunctionLinkingGraph */
@@ -624,13 +798,21 @@ int main(void)
                     if (fmi) fmi->lpVtbl->Release(fmi);
                     RELEASE(gerr);
 
-                    /* CallFunction + PassValue from D3D_RETURN_PARAMETER_INDEX */
+                    /* CallFunction + PassValue from D3D_RETURN_PARAMETER_INDEX + bounded indices / cycle rejection */
                     if (mod) {
-                        ID3D11LinkingNode *call_n = NULL;
+                        ID3D11LinkingNode *call_n = NULL, *call_n2 = NULL;
                         CHECK(flg->lpVtbl->CallFunction(flg, "libns", mod, "TintFunc", &call_n) == S_OK && call_n);
                         if (call_n) {
                             CHECK(flg->lpVtbl->PassValue(flg, in_node, 1, call_n, 0) == S_OK);
                             CHECK(flg->lpVtbl->PassValue(flg, call_n, D3D_RETURN_PARAMETER_INDEX, out_node, 1) == S_OK);
+                            /* Out-of-bounds / INT_MAX / self-edge rejected */
+                            CHECK(flg->lpVtbl->PassValue(flg, in_node, 1, call_n, 0x7fffffff) == E_INVALIDARG);
+                            CHECK(flg->lpVtbl->PassValue(flg, in_node, 1, call_n, 128) == E_INVALIDARG);
+                            CHECK(flg->lpVtbl->PassValue(flg, call_n, 0, call_n, 0) == E_FAIL);
+                            if (flg->lpVtbl->CallFunction(flg, "libns", mod, "TintFunc2", &call_n2) == S_OK && call_n2) {
+                                CHECK(flg->lpVtbl->PassValue(flg, call_n2, -1, call_n, 0) == E_FAIL); /* backward edge */
+                                call_n2->lpVtbl->Release(call_n2);
+                            }
                             ID3DBlob *hlsl2 = NULL;
                             CHECK(flg->lpVtbl->GenerateHlsl(flg, 0, &hlsl2) == S_OK && hlsl2);
                             if (hlsl2) {
@@ -644,6 +826,31 @@ int main(void)
                     out_node->lpVtbl->Release(out_node);
                 }
                 flg->lpVtbl->Release(flg);
+            }
+            /* FLG empty input signature & D3D_SVT_MIN16* types */
+            {
+                ID3D11FunctionLinkingGraph *flg2 = NULL;
+                if (pD3DCreateFunctionLinkingGraph(0, &flg2) == S_OK && flg2) {
+                    D3D11_PARAMETER_DESC out_m[3] = {
+                        { "mf", "SV_Target0", 54 /* D3D_SVT_MIN16FLOAT */, D3D_SVC_VECTOR, 1, 4, 0, D3D_PF_OUT, 0, 0, 0, 0 },
+                        { "mi", "COLOR0", 56 /* D3D_SVT_MIN16INT */, D3D_SVC_SCALAR, 1, 1, 0, D3D_PF_OUT, 0, 0, 0, 0 },
+                        { "mu", "COLOR1", 57 /* D3D_SVT_MIN16UINT */, D3D_SVC_SCALAR, 1, 1, 0, D3D_PF_OUT, 0, 0, 0, 0 },
+                    };
+                    ID3D11LinkingNode *in0 = NULL, *out0 = NULL;
+                    ID3DBlob *hl = NULL;
+                    CHECK(flg2->lpVtbl->SetInputSignature(flg2, NULL, 0, &in0) == S_OK && in0);
+                    CHECK(flg2->lpVtbl->SetOutputSignature(flg2, out_m, 3, &out0) == S_OK && out0);
+                    CHECK(flg2->lpVtbl->GenerateHlsl(flg2, 0, &hl) == S_OK && hl);
+                    if (hl) {
+                        const char *hs = (const char *)PTR(hl);
+                        CHECK(!strstr(hs, "struct FLG_Input") && strstr(hs, "FLG_Output main()"));
+                        CHECK(strstr(hs, "min16float4 mf") && strstr(hs, "min16int mi") && strstr(hs, "min16uint mu"));
+                        RELEASE(hl);
+                    }
+                    if (in0) in0->lpVtbl->Release(in0);
+                    if (out0) out0->lpVtbl->Release(out0);
+                    flg2->lpVtbl->Release(flg2);
+                }
             }
             if (mod) mod->lpVtbl->Release(mod);
 
@@ -725,6 +932,97 @@ int main(void)
                     TestFuncRefl *badf = lr->lpVtbl->GetFunctionByIndex(lr, 9);
                     CHECK(badf && FAILED(badf->lpVtbl->GetDesc(badf, &fd.d)));
                     lr->lpVtbl->Release(lr);
+                }
+
+                /* Library module in FLG::CallFunction rejects unknown function name and enforces param count */
+                {
+                    ID3D11Module *lmod = NULL;
+                    ID3D11FunctionLinkingGraph *lflg = NULL;
+                    if (pD3DLoadModule(lib_dxbc, lib_len, &lmod) == S_OK && lmod &&
+                        pD3DCreateFunctionLinkingGraph(0, &lflg) == S_OK && lflg) {
+                        ID3D11LinkingNode *cn = NULL, *in_n = NULL;
+                        D3D11_PARAMETER_DESC ip = { "c", "COLOR", D3D_SVT_FLOAT, D3D_SVC_VECTOR, 1, 4, 0, D3D_PF_IN, 0, 0, 0, 0 };
+                        CHECK(lflg->lpVtbl->SetInputSignature(lflg, &ip, 1, &in_n) == S_OK && in_n);
+                        CHECK(lflg->lpVtbl->CallFunction(lflg, "", lmod, "DoesNotExist", &cn) == E_FAIL && !cn);
+                        CHECK(lflg->lpVtbl->CallFunction(lflg, "", lmod, "ScaleColor", &cn) == S_OK && cn);
+                        if (cn && in_n) {
+                            CHECK(lflg->lpVtbl->PassValue(lflg, in_n, 0, cn, 0) == S_OK);
+                            CHECK(lflg->lpVtbl->PassValue(lflg, in_n, 0, cn, 1) == E_INVALIDARG); /* ScaleColor has 1 param */
+                        }
+                        if (cn) cn->lpVtbl->Release(cn);
+                        if (in_n) in_n->lpVtbl->Release(in_n);
+                    }
+                    if (lflg) lflg->lpVtbl->Release(lflg);
+                    if (lmod) lmod->lpVtbl->Release(lmod);
+                }
+
+                /* Cyclic RDEF type graph rejected cleanly (no stack overflow / leak) */
+                {
+                    unsigned char cyc_rdef[128];
+                    memset(cyc_rdef, 0, sizeof cyc_rdef);
+                    /* header: 1 CB at off 28, 0 res, target=0x00000400 */
+                    wr32_le(cyc_rdef + 0, 1); wr32_le(cyc_rdef + 4, 28);
+                    wr32_le(cyc_rdef + 16, 0x0400); wr32_le(cyc_rdef + 24, 120);
+                    /* CB at 28 (24 bytes): 1 var at off 52 */
+                    wr32_le(cyc_rdef + 28 + 0, 120); wr32_le(cyc_rdef + 28 + 4, 1); wr32_le(cyc_rdef + 28 + 8, 52);
+                    /* Var at 52 (24 bytes): type_off = 76 */
+                    wr32_le(cyc_rdef + 52 + 0, 120); wr32_le(cyc_rdef + 52 + 8, 16); wr32_le(cyc_rdef + 52 + 16, 76);
+                    /* Type at 76 (16 bytes): Members = 1, mem_off = 92 */
+                    wr32_le(cyc_rdef + 76 + 8, (1u << 16)); wr32_le(cyc_rdef + 76 + 12, 92);
+                    /* Member at 92 (12 bytes): self-referential type_off = 76 */
+                    wr32_le(cyc_rdef + 92 + 0, 120); wr32_le(cyc_rdef + 92 + 4, 76);
+                    strcpy((char *)cyc_rdef + 120, "A");
+
+                    unsigned char cyc_in[256], cyc_lib[512];
+                    DWORD ctag[1] = { 0x46454452u /* RDEF */ };
+                    const unsigned char *cdata[1] = { cyc_rdef };
+                    DWORD csz[1] = { sizeof cyc_rdef };
+                    size_t cin_len = make_dxbc_raw(cyc_in, 1, ctag, cdata, csz);
+                    DWORD ltag[1] = { 0x4642494Cu /* LIBF */ };
+                    const unsigned char *ldata[1] = { cyc_in };
+                    DWORD lsz[1] = { (DWORD)cin_len };
+                    size_t clib_len = make_dxbc_raw(cyc_lib, 1, ltag, ldata, lsz);
+                    TestLibRefl *clr = NULL;
+                    ID3D11Module *cmod = NULL;
+                    CHECK(pD3DReflectLibrary(cyc_lib, clib_len, &IID_LibRefl, (void **)&clr) == E_FAIL && !clr);
+                    CHECK(pD3DLoadModule(cyc_lib, clib_len, &cmod) == E_FAIL && !cmod);
+                }
+
+                /* Exponential 20-level diamond DAG in RDEF hits LibReflType node budget cleanly (no OOM) */
+                {
+                    unsigned char dag_rdef[2048];
+                    memset(dag_rdef, 0, sizeof dag_rdef);
+                    /* header: 1 CB at 28, var at 52, types start at 80: 20 levels * (16-byte type + 2*12-byte members = 40 bytes) */
+                    wr32_le(dag_rdef + 0, 1); wr32_le(dag_rdef + 4, 28);
+                    wr32_le(dag_rdef + 16, 0x0400); wr32_le(dag_rdef + 24, 1900);
+                    wr32_le(dag_rdef + 28 + 0, 1900); wr32_le(dag_rdef + 28 + 4, 1); wr32_le(dag_rdef + 28 + 8, 52);
+                    wr32_le(dag_rdef + 52 + 0, 1900); wr32_le(dag_rdef + 52 + 8, 16); wr32_le(dag_rdef + 52 + 16, 80);
+                    strcpy((char *)dag_rdef + 1900, "D");
+                    for (int lv = 0; lv < 20; lv++) {
+                        DWORD toff = 80u + (DWORD)lv * 40u;
+                        DWORD moff = toff + 16u;
+                        if (lv < 19) {
+                            DWORD next_t = 80u + (DWORD)(lv + 1) * 40u;
+                            wr32_le(dag_rdef + toff + 8, (2u << 16)); /* 2 members */
+                            wr32_le(dag_rdef + toff + 12, moff);
+                            wr32_le(dag_rdef + moff + 0, 1900); wr32_le(dag_rdef + moff + 4, next_t);
+                            wr32_le(dag_rdef + moff + 12, 1900); wr32_le(dag_rdef + moff + 16, next_t);
+                        } else {
+                            wr32_le(dag_rdef + toff + 0, (3u << 16)); /* leaf scalar float */
+                            wr32_le(dag_rdef + toff + 4, 1u | (1u << 16));
+                        }
+                    }
+                    unsigned char dag_in[2560], dag_lib[3072];
+                    DWORD dtag[1] = { 0x46454452u };
+                    const unsigned char *ddata[1] = { dag_rdef };
+                    DWORD dsz[1] = { sizeof dag_rdef };
+                    size_t din_len = make_dxbc_raw(dag_in, 1, dtag, ddata, dsz);
+                    DWORD ltag[1] = { 0x4642494Cu };
+                    const unsigned char *ldata[1] = { dag_in };
+                    DWORD lsz[1] = { (DWORD)din_len };
+                    size_t dlib_len = make_dxbc_raw(dag_lib, 1, ltag, ldata, lsz);
+                    TestLibRefl *dlr = NULL;
+                    CHECK(pD3DReflectLibrary(dag_lib, dlib_len, &IID_LibRefl, (void **)&dlr) == E_FAIL && !dlr);
                 }
             }
         }

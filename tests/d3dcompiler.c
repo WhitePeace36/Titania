@@ -466,6 +466,14 @@ int main(int argc, char **argv)
                 if (total_exec >= 2) CHECK(finish == offs[1]);
                 reg->lpVtbl->Release(reg);
             }
+            /* D3D_DISASM_ENABLE_COLOR_CODE (0x1) must not degrade output to operand-less fallback */
+            reg = NULL;
+            CHECK(pD3DDisassembleRegion(dx, dn, 0x1, NULL, offs[0], 1, &finish, &reg) == S_OK && reg);
+            if (reg) {
+                const char *rs = (const char *)reg->lpVtbl->GetBufferPointer(reg);
+                CHECK(strchr(rs, ',') != NULL);
+                reg->lpVtbl->Release(reg);
+            }
         }
     }
 
@@ -541,7 +549,55 @@ int main(int argc, char **argv)
                     mod->lpVtbl->Release(mod);
                 }
             }
-            /* FunctionLinkingGraph -> CreateModuleInstance -> Link("main", "vs_5_0") -> D3DReflect */
+            /* SM5 compute shader UAV rebinding + BindResourceAsUnorderedAccessViewByName end-to-end */
+            if (lnk) {
+                static const char cs_src[] =
+                    "ByteAddressBuffer b0 : register(t0);\n"
+                    "RWByteAddressBuffer u0 : register(u0);\n"
+                    "[numthreads(1, 1, 1)]\n"
+                    "void main(uint3 id : SV_DispatchThreadID) {\n"
+                    "    uint v = b0.Load(0);\n"
+                    "    u0.Store(0, v);\n"
+                    "}\n";
+                ID3DBlob *csb = NULL;
+                CHECK(pD3DCompile(cs_src, sizeof cs_src - 1, NULL, NULL, NULL, "main", "cs_5_0", 0, 0, &csb, NULL) == S_OK && csb);
+                if (csb) {
+                    ID3D11Module *cmod = NULL;
+                    ID3D11ModuleInstance *cinst = NULL;
+                    CHECK(pD3DLoadModule(csb->lpVtbl->GetBufferPointer(csb), csb->lpVtbl->GetBufferSize(csb), &cmod) == S_OK && cmod);
+                    if (cmod && cmod->lpVtbl->CreateInstance(cmod, "", &cinst) == S_OK && cinst) {
+                        CHECK(cinst->lpVtbl->BindUnorderedAccessViewByName(cinst, "u0", 3, 1) == S_OK);
+                        CHECK(cinst->lpVtbl->BindResourceAsUnorderedAccessViewByName(cinst, "b0", 2, 1) == S_OK);
+                        ID3DBlob *linked = NULL, *lerr = NULL;
+                        CHECK(lnk->lpVtbl->Link(lnk, cinst, "main", "cs_5_0", 0, &linked, &lerr) == S_OK && linked && !lerr);
+                        if (linked) {
+                            ID3D11ShaderReflection *rr = NULL;
+                            CHECK(reflect11(pD3DReflect, linked->lpVtbl->GetBufferPointer(linked), linked->lpVtbl->GetBufferSize(linked), &rr) == S_OK && rr);
+                            if (rr) {
+                                D3D11_SHADER_INPUT_BIND_DESC bd;
+                                CHECK(rr->lpVtbl->GetResourceBindingDescByName(rr, "u0", &bd) == S_OK && bd.BindPoint == 3);
+                                CHECK(rr->lpVtbl->GetResourceBindingDescByName(rr, "b0", &bd) == S_OK && bd.BindPoint == 2 &&
+                                      (bd.Type == D3D_SIT_UAV_RWBYTEADDRESS || bd.Type == D3D_SIT_UAV_RWTYPED));
+                                rr->lpVtbl->Release(rr);
+                            }
+                            ID3DBlob *dis = NULL;
+                            CHECK(pD3DDisassemble(linked->lpVtbl->GetBufferPointer(linked), linked->lpVtbl->GetBufferSize(linked), 0, NULL, &dis) == S_OK && dis);
+                            if (dis) {
+                                const char *ds = (const char *)dis->lpVtbl->GetBufferPointer(dis);
+                                CHECK(strstr(ds, "dcl_uav_raw u2") != NULL && strstr(ds, "dcl_uav_raw u3") != NULL &&
+                                      strstr(ds, "ld_raw") != NULL && strstr(ds, "store_raw") != NULL);
+                                dis->lpVtbl->Release(dis);
+                            }
+                            linked->lpVtbl->Release(linked);
+                        }
+                        if (lerr) lerr->lpVtbl->Release(lerr);
+                        cinst->lpVtbl->Release(cinst);
+                    }
+                    if (cmod) cmod->lpVtbl->Release(cmod);
+                    csb->lpVtbl->Release(csb);
+                }
+            }
+            /* FunctionLinkingGraph -> CreateModuleInstance -> Link("main", "vs_5_0") -> D3DReflect (+ clip plane + CB rebind + empty input) */
             if (lnk) {
                 ID3D11FunctionLinkingGraph *flg = NULL;
                 CHECK(pD3DCreateFunctionLinkingGraph(0, &flg) == S_OK && flg);
@@ -575,11 +631,54 @@ int main(int argc, char **argv)
                             linked->lpVtbl->Release(linked);
                         }
                         if (lerr) lerr->lpVtbl->Release(lerr);
+
+                        /* FLG VS with AddClipPlaneFromCBuffer + BindConstantBuffer rebind */
+                        ID3D11Linker *clnk = NULL;
+                        if (pD3DCreateLinker(&clnk) == S_OK && clnk) {
+                            CHECK(clnk->lpVtbl->AddClipPlaneFromCBuffer(clnk, 0, 1) == S_OK);
+                            fmi->lpVtbl->BindConstantBuffer(fmi, 0, 4, 0);
+                            linked = NULL; lerr = NULL;
+                            CHECK(clnk->lpVtbl->Link(clnk, fmi, "main", "vs_5_0", 0, &linked, &lerr) == S_OK && linked);
+                            if (linked) {
+                                ID3D11ShaderReflection *rr = NULL;
+                                CHECK(reflect11(pD3DReflect, linked->lpVtbl->GetBufferPointer(linked), linked->lpVtbl->GetBufferSize(linked), &rr) == S_OK && rr);
+                                if (rr) {
+                                    D3D11_SHADER_DESC sd;
+                                    D3D11_SHADER_INPUT_BIND_DESC bd;
+                                    CHECK(rr->lpVtbl->GetDesc(rr, &sd) == S_OK && sd.OutputParameters == 3 && sd.ConstantBuffers == 1);
+                                    CHECK(rr->lpVtbl->GetResourceBindingDesc(rr, 0, &bd) == S_OK && bd.BindPoint == 4);
+                                    rr->lpVtbl->Release(rr);
+                                }
+                                linked->lpVtbl->Release(linked);
+                            }
+                            if (lerr) lerr->lpVtbl->Release(lerr);
+                            clnk->lpVtbl->Release(clnk);
+                        }
                         fmi->lpVtbl->Release(fmi);
                     }
                     if (in_n) in_n->lpVtbl->Release(in_n);
                     if (out_n) out_n->lpVtbl->Release(out_n);
                     flg->lpVtbl->Release(flg);
+                }
+                /* Empty input signature FLG compiles cleanly via vkd3d */
+                ID3D11FunctionLinkingGraph *flg0 = NULL;
+                if (pD3DCreateFunctionLinkingGraph(0, &flg0) == S_OK && flg0) {
+                    D3D11_PARAMETER_DESC out0 = { "col", "SV_Target", D3D_SVT_FLOAT, D3D_SVC_VECTOR, 1, 4, 0, D3D_PF_OUT, 0, 0, 0, 0 };
+                    ID3D11LinkingNode *in_n = NULL, *out_n = NULL;
+                    ID3D11ModuleInstance *fmi = NULL;
+                    ID3DBlob *linked = NULL, *lerr = NULL;
+                    CHECK(flg0->lpVtbl->SetInputSignature(flg0, NULL, 0, &in_n) == S_OK && in_n);
+                    CHECK(flg0->lpVtbl->SetOutputSignature(flg0, &out0, 1, &out_n) == S_OK && out_n);
+                    CHECK(flg0->lpVtbl->CreateModuleInstance(flg0, &fmi, &lerr) == S_OK && fmi);
+                    if (fmi) {
+                        CHECK(lnk->lpVtbl->Link(lnk, fmi, "main", "ps_5_0", 0, &linked, &lerr) == S_OK && linked);
+                        if (linked) linked->lpVtbl->Release(linked);
+                        if (lerr) lerr->lpVtbl->Release(lerr);
+                        fmi->lpVtbl->Release(fmi);
+                    }
+                    if (in_n) in_n->lpVtbl->Release(in_n);
+                    if (out_n) out_n->lpVtbl->Release(out_n);
+                    flg0->lpVtbl->Release(flg0);
                 }
                 lnk->lpVtbl->Release(lnk);
             }

@@ -444,6 +444,20 @@ static void test_disassemble_effect(const char *dll)
     if (d47) {
         CHECK(d47(&eff.iface, 0, &b) == S_OK && b && strstr(BUF(b), "technique10 RenderTech"));
         RELEASE(b);
+        /* Long (>260 char) identifiers must not be truncated by a fixed snprintf buffer */
+        char long_name[301];
+        memset(long_name, 'A', 296);
+        memcpy(long_name + 296, "_END", 5);
+        cb0.name = long_name;
+        member0.name = long_name;
+        tech0.name = long_name;
+        pass0.name = long_name;
+        CHECK(d47(&eff.iface, 0, &b) == S_OK && b);
+        if (b) {
+            const char *s = BUF(b);
+            CHECK(strstr(s, "_END\n{\n") != NULL && strstr(s, "_END; // Offset: 0, size: 16\n") != NULL);
+            RELEASE(b);
+        }
     }
 }
 
