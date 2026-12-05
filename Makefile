@@ -65,7 +65,7 @@ CFLAGS  ?= -O2 -g
 CXXFLAGS ?= $(CFLAGS)
 COMMON  := -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-misleading-indentation -Wno-missing-braces -Wno-format-truncation -fno-strict-aliasing \
            -Iinclude -Ithird_party/vulkan -I$(BUILD) -I$(BUILD)/proto -D_GNU_SOURCE -U_FORTIFY_SOURCE $(ARCHFLAGS) -fasynchronous-unwind-tables \
-           $(shell pkg-config --cflags wayland-client xkbcommon libcrypto libssl libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1 libpng zlib)
+           $(shell $(PKGLIBS) --cflags wayland-client xkbcommon libcrypto libssl libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1 libpng zlib)
 # C++20 subset: no exceptions/RTTI across the Windows ABI (see docs/LANGUAGE.md)
 CXXFLAGS += -std=gnu++20 -fno-exceptions -fno-rtti $(COMMON) $(SANFLAGS)
 # libstdc++ is linked statically, and ICU and libxml2 (which need libstdc++.so) load with dlopen(RTLD_LOCAL) through
@@ -255,10 +255,11 @@ $(BUILD)/cab.o $(BUILD)/cabinet.o: src/cab.h
 $(BUILD)/crypto.o: src/crypto_capi_rsa.inc src/crypto_ncrypt.inc src/crypto_cng.inc src/crypto_cng_sym.inc src/crypto_cng_asym.inc src/crypto_cng_props.inc
 $(BUILD)/crypto.o $(BUILD)/crypt32.o $(BUILD)/crypt_asn1.o $(BUILD)/crypt_cert.o $(BUILD)/crypt_chain.o $(BUILD)/crypt_keys.o $(BUILD)/crypt_msg.o $(BUILD)/crypt_cmsg.o $(BUILD)/crypt_message.o $(BUILD)/wintrust_cat.o $(BUILD)/crypt_sip.o $(BUILD)/cryptnet.o $(BUILD)/cryptdlg.o: src/crypt_int.h
 $(BUILD)/wic.o $(BUILD)/wic_codecs.o $(BUILD)/wic_convert.o $(BUILD)/wic_formats.o $(BUILD)/wic_meta.o: src/wic.h src/wic_guids.h
-# -MMD -MP: the compiler lists every header an object includes (src/*.h, src/*.inc, generated
-# thunks) in $(BUILD)/<obj>.d; a missing .d rebuilds the object once, so objects built before
-# dependency tracking (or after a crash mid-build) cannot stay stale
-$(BUILD)/%.o: src/%.cpp $(BUILD)/%.d $(wildcard include/*.h) $(PROTO_H) | $(BUILD)
+# -MMD -MP: the compiler lists every header an object includes (include/*.h, src/*.h, src/*.inc,
+# generated protocol/thunk headers) in $(BUILD)/<obj>.d; $(PROTO_H) is order-only so clean builds
+# generate protocol headers first without forcing unrelated objects to rebuild. A missing .d
+# rebuilds the object once, so objects built before dependency tracking cannot stay stale.
+$(BUILD)/%.o: src/%.cpp $(BUILD)/%.d | $(BUILD) $(PROTO_H)
 	$(CXX) $(CXXFLAGS) -MMD -MP -MF $(BUILD)/$*.d -c -o $@ $<
 $(BUILD)/%.d: ;
 .PRECIOUS: $(BUILD)/%.d
