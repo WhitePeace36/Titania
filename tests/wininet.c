@@ -247,6 +247,30 @@ static void misc_tests(HINTERNET s)
     DWORD flags = 0;
     BOOL on = InternetGetConnectedState(&flags, 0);
     CHECK(InternetAttemptConnect(0) == (on ? ERROR_SUCCESS : ERROR_INTERNET_CANNOT_CONNECT), "attempt connect (online %d)", on);
+    /* URL cache info: invalid params vs missing entry */
+    DWORD cb = 0; WCHAR redir[4]; DWORD rcb = 4;
+    SetLastError(0xdead);
+    CHECK(!GetUrlCacheEntryInfoExW(NULL, NULL, &cb, NULL, NULL, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "cache ex W null url");
+    SetLastError(0xdead);
+    CHECK(!GetUrlCacheEntryInfoExW(L"https://example.com/", NULL, &cb, redir, NULL, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "cache ex W redir");
+    SetLastError(0xdead);
+    CHECK(!GetUrlCacheEntryInfoExW(L"https://example.com/", NULL, &cb, NULL, &rcb, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "cache ex W cb_redir");
+    SetLastError(0xdead);
+    CHECK(!GetUrlCacheEntryInfoExW(L"https://example.com/", NULL, &cb, NULL, NULL, (void *)1, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "cache ex W reserved");
+    SetLastError(0xdead);
+    CHECK(!GetUrlCacheEntryInfoExW(L"https://example.com/", NULL, &cb, NULL, NULL, NULL, 0) && GetLastError() == ERROR_FILE_NOT_FOUND, "cache ex W not found");
+    SetLastError(0xdead);
+    CHECK(!GetUrlCacheEntryInfoExA("https://example.com/", NULL, &cb, NULL, NULL, NULL, 0) && GetLastError() == ERROR_FILE_NOT_FOUND, "cache ex A not found");
+    SetLastError(0xdead);
+    CHECK(!GetUrlCacheEntryInfoW(L"https://example.com/", NULL, &cb) && GetLastError() == ERROR_FILE_NOT_FOUND, "cache W not found");
+    SetLastError(0xdead);
+    CHECK(!GetUrlCacheEntryInfoA("https://example.com/", NULL, &cb) && GetLastError() == ERROR_FILE_NOT_FOUND, "cache A not found");
+    SetLastError(0xdead);
+    CHECK(!DeleteUrlCacheEntryW(NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "delete cache null");
+    SetLastError(0xdead);
+    CHECK(!DeleteUrlCacheEntryW(L"https://example.com/") && GetLastError() == ERROR_FILE_NOT_FOUND, "delete cache W not found");
+    SetLastError(0xdead);
+    CHECK(!DeleteUrlCacheEntryA("https://example.com/") && GetLastError() == ERROR_FILE_NOT_FOUND, "delete cache A not found");
 }
 
 int main(int argc, char **argv)

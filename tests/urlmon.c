@@ -1,6 +1,8 @@
 /* urlmon (src/urlmon.cpp): FindMimeFromData, the MIME sniffer (topic 231: it was missing). Every known
  * signature, proposals (unknown, known, ambiguous), URL extensions from the registry, the 256-byte scan
  * limit, data that ends exactly at a page that cannot be read, and the argument failures. */
+#define COBJMACROS
+#include <initguid.h>
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
@@ -218,6 +220,90 @@ static void test_urls(void)
     CHECK(!wcscmp(mime(L"x.ttmimetest", NULL, 0, NULL, 0, &hr), L"") && hr == E_FAIL);
 }
 
+static void test_security_manager(void)
+{
+    IInternetSecurityManager *sm = (IInternetSecurityManager *)1;
+    CHECK(CoInternetCreateSecurityManager(NULL, NULL, 0) == E_INVALIDARG);
+    CHECK(CoInternetCreateSecurityManager(NULL, &sm, 1) == E_INVALIDARG && sm == NULL);
+    CHECK(CoInternetCreateSecurityManager(NULL, &sm, 0) == S_OK && sm != NULL);
+
+    /* Security site get/set */
+    IInternetSecurityMgrSite *site = (IInternetSecurityMgrSite *)1;
+    CHECK(IInternetSecurityManager_GetSecuritySite(sm, NULL) == E_POINTER);
+    CHECK(IInternetSecurityManager_GetSecuritySite(sm, &site) == S_OK && site == NULL);
+    CHECK(IInternetSecurityManager_SetSecuritySite(sm, NULL) == S_OK);
+
+    /* MapUrlToZone */
+    DWORD zone = 99;
+    CHECK(IInternetSecurityManager_MapUrlToZone(sm, L"https://example.com/", NULL, 0) == E_POINTER);
+    CHECK(IInternetSecurityManager_MapUrlToZone(sm, NULL, &zone, 0) == E_INVALIDARG && zone == URLZONE_INVALID);
+    CHECK(IInternetSecurityManager_MapUrlToZone(sm, L"not-a-url", &zone, 0) == E_INVALIDARG && zone == URLZONE_INVALID);
+    CHECK(IInternetSecurityManager_MapUrlToZone(sm, L"C:\\Windows\\notepad.exe", &zone, 0) == S_OK && zone == URLZONE_LOCAL_MACHINE);
+    CHECK(IInternetSecurityManager_MapUrlToZone(sm, L"file:///C:/test.html", &zone, 0) == S_OK && zone == URLZONE_LOCAL_MACHINE);
+    CHECK(IInternetSecurityManager_MapUrlToZone(sm, L"http://localhost:8080/a", &zone, 0) == S_OK && zone == URLZONE_INTRANET);
+    CHECK(IInternetSecurityManager_MapUrlToZone(sm, L"http://intranet/page", &zone, 0) == S_OK && zone == URLZONE_INTRANET);
+    CHECK(IInternetSecurityManager_MapUrlToZone(sm, L"https://example.com/path", &zone, 0) == S_OK && zone == URLZONE_INTERNET);
+
+    /* GetSecurityId */
+    BYTE sid[64] = { 0 }; DWORD cb = 4;
+    CHECK(IInternetSecurityManager_GetSecurityId(sm, NULL, sid, &cb, 0) == E_INVALIDARG);
+    CHECK(IInternetSecurityManager_GetSecurityId(sm, L"https://Example.COM/foo", sid, &cb, 0) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) && cb == 21);
+    cb = sizeof sid;
+    CHECK(IInternetSecurityManager_GetSecurityId(sm, L"https://Example.COM/foo", sid, &cb, 0) == S_OK && cb == 21);
+    CHECK(!memcmp(sid, "https:example.com", 17));
+    DWORD sid_zone = 0; memcpy(&sid_zone, sid + 17, 4);
+    CHECK(sid_zone == URLZONE_INTERNET);
+
+    /* SetZoneMapping + GetZoneMappings + ProcessUrlAction */
+    CHECK(IInternetSecurityManager_SetZoneMapping(sm, URLZONE_UNTRUSTED, L"*.bad.test", SZM_CREATE) == S_OK);
+    CHECK(IInternetSecurityManager_MapUrlToZone(sm, L"https://sub.bad.test/x", &zone, 0) == S_OK && zone == URLZONE_UNTRUSTED);
+
+    DWORD pol = 99;
+    CHECK(IInternetSecurityManager_ProcessUrlAction(sm, L"https://example.com/", URLACTION_SCRIPT_RUN, (BYTE *)&pol, sizeof pol, NULL, 0, 0, 0) == S_OK && pol == URLPOLICY_ALLOW);
+    CHECK(IInternetSecurityManager_ProcessUrlAction(sm, L"https://sub.bad.test/x", URLACTION_SCRIPT_RUN, (BYTE *)&pol, sizeof pol, NULL, 0, 0, 0) == S_FALSE && pol == URLPOLICY_DISALLOW);
+    CHECK(IInternetSecurityManager_ProcessUrlAction(sm, L"https://example.com/", URLACTION_DOWNLOAD_UNSIGNED_ACTIVEX, (BYTE *)&pol, sizeof pol, NULL, 0, 0, 0) == S_FALSE && pol == URLPOLICY_DISALLOW);
+    CHECK(IInternetSecurityManager_ProcessUrlAction(sm, L"https://example.com/", URLACTION_SCRIPT_RUN, (BYTE *)&pol, 2, NULL, 0, 0, 0) == E_INVALIDARG);
+
+    IEnumString *en = NULL;
+    CHECK(IInternetSecurityManager_GetZoneMappings(sm, URLZONE_UNTRUSTED, &en, 0) == S_OK && en != NULL);
+    LPOLESTR pat = NULL; ULONG got = 0;
+    CHECK(IEnumString_Next(en, 1, &pat, &got) == S_OK && got == 1 && pat && !wcscmp(pat, L"*.bad.test"));
+    CoTaskMemFree(pat);
+    CHECK(IEnumString_Next(en, 1, &pat, &got) == S_FALSE && got == 0);
+    IEnumString_Release(en);
+    CHECK(IInternetSecurityManager_SetZoneMapping(sm, URLZONE_UNTRUSTED, L"*.bad.test", SZM_DELETE) == S_OK);
+
+    /* QueryCustomPolicy + QI for IInternetSecurityManagerEx */
+    BYTE *cp = (BYTE *)1; DWORD cpcb = 99;
+    CHECK(IInternetSecurityManager_QueryCustomPolicy(sm, L"https://example.com/", &IID_IUnknown, &cp, &cpcb, NULL, 0, 0) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) && !cp && !cpcb);
+    IInternetSecurityManagerEx *smx = NULL;
+    CHECK(IInternetSecurityManager_QueryInterface(sm, &IID_IInternetSecurityManagerEx, (void **)&smx) == S_OK && smx != NULL);
+    DWORD outf = 0xdead;
+    CHECK(IInternetSecurityManagerEx_ProcessUrlActionEx(smx, L"https://example.com/", URLACTION_SCRIPT_RUN, (BYTE *)&pol, sizeof pol, NULL, 0, 0, 0, &outf) == S_OK && outf == 0);
+    IInternetSecurityManagerEx_Release(smx);
+    IInternetSecurityManager_Release(sm);
+}
+
+static void test_internet_session(void)
+{
+    IInternetSession *sess = (IInternetSession *)1;
+    CHECK(CoInternetGetSession(0, NULL, 0) == E_INVALIDARG);
+    CHECK(CoInternetGetSession(1, &sess, 0) == E_INVALIDARG && sess == NULL);
+    CHECK(CoInternetGetSession(0, &sess, 1) == E_INVALIDARG && sess == NULL);
+    CHECK(CoInternetGetSession(0, &sess, 0) == S_OK && sess != NULL);
+
+    /* Register/Unregister namespace & mime filter using a valid COM pointer (the session itself) */
+    CHECK(IInternetSession_RegisterNameSpace(sess, NULL, &IID_IUnknown, L"custom", 0, NULL, 0) == E_INVALIDARG);
+    CHECK(IInternetSession_RegisterNameSpace(sess, (IClassFactory *)sess, &IID_IUnknown, L"custom", 0, NULL, 0) == S_OK);
+    CHECK(IInternetSession_UnregisterNameSpace(sess, (IClassFactory *)sess, L"CUSTOM") == S_OK);
+    CHECK(IInternetSession_RegisterMimeFilter(sess, (IClassFactory *)sess, &IID_IUnknown, L"text/x-test") == S_OK);
+    CHECK(IInternetSession_UnregisterMimeFilter(sess, (IClassFactory *)sess, L"TEXT/X-TEST") == S_OK);
+
+    IInternetProtocol *prot = (IInternetProtocol *)1;
+    CHECK(IInternetSession_CreateBinding(sess, NULL, L"unknown://x", NULL, NULL, &prot, 0) == INET_E_UNKNOWN_PROTOCOL && prot == NULL);
+    IInternetSession_Release(sess);
+}
+
 int main(void)
 {
     test_args();
@@ -226,6 +312,8 @@ int main(void)
     test_end_of_buffer();
     test_proposals();
     test_urls();
+    test_security_manager();
+    test_internet_session();
     if (!fails) printf("URLMON OK\n");
     return fails;
 }

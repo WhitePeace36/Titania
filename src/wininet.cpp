@@ -762,6 +762,43 @@ static WINAPI BOOL tt_InternetCanonicalizeUrlW(const WCHAR *in, WCHAR *out, DWOR
     *len = (DWORD)s.size();
     return TRUE;
 }
+/* URL cache: Titania does not keep an IE disk cache (matching InternetSetFilePointer's no-cache semantics);
+ * validate parameters as Windows does and report ERROR_FILE_NOT_FOUND for valid URLs. */
+static WINAPI BOOL tt_GetUrlCacheEntryInfoExW(const WCHAR *url, void *info, DWORD *cb, WCHAR *redir, DWORD *cb_redir, void *reserved, DWORD flags)
+{
+    (void)info; (void)cb; (void)flags;
+    if (!url || !*url || redir || cb_redir || reserved) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    return FALSE;
+}
+static WINAPI BOOL tt_GetUrlCacheEntryInfoExA(const char *url, void *info, DWORD *cb, char *redir, DWORD *cb_redir, void *reserved, DWORD flags)
+{
+    (void)info; (void)cb; (void)flags;
+    if (!url || !*url || redir || cb_redir || reserved) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    return FALSE;
+}
+static WINAPI BOOL tt_GetUrlCacheEntryInfoW(const WCHAR *url, void *info, DWORD *cb)
+{
+    return tt_GetUrlCacheEntryInfoExW(url, info, cb, nullptr, nullptr, nullptr, 0);
+}
+static WINAPI BOOL tt_GetUrlCacheEntryInfoA(const char *url, void *info, DWORD *cb)
+{
+    return tt_GetUrlCacheEntryInfoExA(url, info, cb, nullptr, nullptr, nullptr, 0);
+}
+static WINAPI BOOL tt_DeleteUrlCacheEntryW(const WCHAR *url)
+{
+    if (!url || !*url) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    return FALSE;
+}
+static WINAPI BOOL tt_DeleteUrlCacheEntryA(const char *url)
+{
+    if (!url || !*url) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    return FALSE;
+}
+static WINAPI BOOL tt_DeleteUrlCacheEntry(const char *url) { return tt_DeleteUrlCacheEntryA(url); }
 
 TT_EXPORTS("wininet", wininet,
     TT_X(InternetGetConnectedState), TT_X(InternetGetConnectedStateExW), TT_X(InternetGetConnectedStateExA), TT_X(InternetAttemptConnect),
@@ -778,4 +815,6 @@ TT_EXPORTS("wininet", wininet,
     TT_X(InternetGetCookieW), TT_X(InternetGetCookieA), TT_X(InternetGetCookieExW), TT_X(InternetGetCookieExA),
     TT_X(InternetGetLastResponseInfoW), TT_X(InternetGetLastResponseInfoA), TT_X(InternetErrorDlg),
     TT_X(InternetTimeFromSystemTimeA), TT_X(InternetTimeFromSystemTimeW), TT_X(InternetTimeToSystemTimeA), TT_X(InternetTimeToSystemTimeW),
-    TT_X(InternetCanonicalizeUrlA), TT_X(InternetCanonicalizeUrlW))
+    TT_X(InternetCanonicalizeUrlA), TT_X(InternetCanonicalizeUrlW),
+    TT_X(GetUrlCacheEntryInfoExW), TT_X(GetUrlCacheEntryInfoExA), TT_X(GetUrlCacheEntryInfoW), TT_X(GetUrlCacheEntryInfoA),
+    TT_X(DeleteUrlCacheEntryW), TT_X(DeleteUrlCacheEntryA), TT_X(DeleteUrlCacheEntry))
