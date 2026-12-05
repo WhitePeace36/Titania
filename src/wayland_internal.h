@@ -92,10 +92,11 @@ struct tt_wl_window {
     int64_t fs_req_ns = 0;    /* when it was sent (CLOCK_MONOTONIC) */
     struct gdi_buf { struct wl_buffer *b; uint32_t *px; int w, h; size_t size; bool busy, alpha, writing, retired; struct tt_wl_window *owner; } gdi[3];   /* GDI content (tt_wl_present_surface) */
     int gdi_last;           /* the buffer holding the latest frame, -1 none */
-    uint64_t present_seq, gdi_committed_seq;   /* serialize concurrent presents on the same window */
+    uint64_t gdi_committed_seq, gdi_min_seq;   /* serialize concurrent presents and drop pre-resize snapshots */
     uint32_t *pend;         /* a frame that came while the compositor held all three buffers: committed on the next release */
     int pend_w, pend_h;
     bool pend_alpha, pend_composed;
+    uint64_t pend_seq;
     RECT pend_damage;       /* what changed since the frame committed last (pend_full: all of it) */
     bool pend_full;
     bool alpha;             /* per-pixel alpha (layered windows): ARGB8888 buffers, premultiplied like GDI's */
@@ -149,7 +150,8 @@ struct tt_wl_window {
      * outputs the toplevel surface is on (wl_surface.enter/leave) */
     struct pres_req *fb_main, *fb_content;
     struct wl_output *out_last;    /* the output entered last and not left since */
-    uint32_t out_mask;             /* bit i: on wl.monitors[i] */
+    struct wl_output *outs[16];    /* entered wl_outputs (stable pointers across monitor hotplug/primary swaps) */
+    int nouts;
     /* commit pacing of the GDI frames on the toplevel surface (pace.cpp); the objects exist only
      * where the compositor has the protocols (and wp_presentation, which the bookkeeping needs) */
     struct wp_fifo_v1 *fifo;

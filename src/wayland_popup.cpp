@@ -19,6 +19,8 @@ static void grab_remove(struct tt_wl_window *ww)
 static void popup_configure(void *d, struct xdg_popup *p, int32_t x, int32_t y, int32_t w, int32_t h)
 {
     struct tt_wl_window *ww = (tt_wl_window *)d;
+    tt_window *win = NULL;
+    int px = 0, py = 0;
     tt_wl_lock();
     /* a configure for an older placement than the last one asked for is stale; tooltips (no input)
      * keep the place the application gave them: a quickly moved tooltip (tracking) could otherwise
@@ -26,16 +28,18 @@ static void popup_configure(void *d, struct xdg_popup *p, int32_t x, int32_t y, 
     if (ww->popup == p && ww->win && ww->parent && ww->parent->win && ww->repositioned_token == ww->reposition_token && ww->grab) {
         if (w > 0 && h > 0) { ww->surf_w = w; ww->surf_h = h; }
         RECT pr; tt_window_surface_rect(ww->parent->win, &pr);
-        tt_user_on_popup_configure(ww->win, pr.left + x, pr.top + y, w, h);
+        win = ww->win; px = pr.left + x; py = pr.top + y;
     }
     tt_wl_unlock();
+    if (win) tt_user_on_popup_configure(win, px, py, w, h);
 }
 static void popup_done(void *d, struct xdg_popup *p)
 {
     struct tt_wl_window *ww = (tt_wl_window *)d;
     tt_wl_lock();
-    if (ww->popup == p && ww->win) tt_user_on_popup_done(ww->win);
+    tt_window *win = (ww->popup == p) ? ww->win : NULL;
     tt_wl_unlock();
+    if (win) tt_user_on_popup_done(win);
 }
 static void popup_repositioned(void *d, struct xdg_popup *p, uint32_t token) { struct tt_wl_window *ww = (tt_wl_window *)d; tt_wl_lock(); if (ww->popup == p) ww->repositioned_token = token; tt_wl_unlock(); }
 static const struct xdg_popup_listener popup_listener = { popup_configure, popup_done, popup_repositioned };
@@ -199,7 +203,7 @@ static int replace_surface(struct tt_wl_window *ww)
     wl_surface_set_user_data(old, NULL);
     old_surface *o = new old_surface{ old, ww->fifo, ww->timer, ww->viewport, ww->fscale };
     ww->surface = NULL; ww->fifo = NULL; ww->timer = NULL; ww->viewport = NULL; ww->fscale = NULL;
-    ww->out_mask = 0; ww->out_last = NULL;     /* the new surface reports its own outputs */
+    ww->nouts = 0; ww->out_last = NULL;     /* the new surface reports its own outputs */
     ww->fb_main = NULL;                        /* that request ends with the old surface (fb_finish lets it go) */
     ww->opaque_state = -1; ww->opaque_decls = 0;   /* the new surface has no opaque region yet */
     /* the alpha multiplier belongs to the old surface: a request on it once that is destroyed is the
@@ -775,13 +779,47 @@ void *tt_wl_test_top_content(struct tt_wl_window *ww)
     return s;
 }
 
-bool tt_wl_is_shown(struct tt_wl_window *ww)
+int tt_wl_shown_state(struct tt_wl_window *ww)
 {
-    if (!ww || !wl.ok) return false;
+    if (!ww || !wl.ok) return 0;
     tt_wl_lock();
-    bool on = ww->shown && ww->configured && ww->surface != NULL;
+    int st = 0;
+    if (ww->shown && ww->surface) st = ww->configured ? 2 : 1;
     tt_wl_unlock();
-    return on;
+    return st;
+}
+bool tt_wl_is_shown(struct tt_wl_window *ww) { return tt_wl_shown_state(ww) == 2; }
+
+/* Detach ww->vk_surface ownership before tt_wl_destroy when an OpenGL surface still has in-flight
+ * references (e.g. concurrent SwapBuffers or another thread's current context). The subsurface role
+ * and auxiliary objects are torn down immediately so it unmaps, while the underlying wl_surface
+ * stays alive until opengl.cpp finishes eglDestroySurface + wl_egl_window_destroy. */
+void *tt_wl_detach_content_surface(struct tt_wl_window *ww)
+{
+    if (!ww || !wl.ok) return NULL;
+    tt_wl_lock();
+    struct wl_surface *s = ww->vk_surface;
+    if (s) {
+        if (ww->tearing) { wp_tearing_control_v1_destroy(ww->tearing); ww->tearing = NULL; }
+        if (ww->syncobj) { wp_linux_drm_syncobj_surface_v1_destroy(ww->syncobj); ww->syncobj = NULL; }
+        if (ww->vk_viewport) { wp_viewport_destroy(ww->vk_viewport); ww->vk_viewport = NULL; }
+        if (ww->vk_sub) { wl_subsurface_destroy(ww->vk_sub); ww->vk_sub = NULL; }
+        if (wl.confined && wl.confined_surface == s) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; wl.confined_surface = NULL; }
+        if (wl.idle_inhibitor && wl.inhibit_surface == s) { zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor); wl.idle_inhibitor = NULL; wl.inhibit_surface = NULL; }
+        if (wl.locked && wl.locked_surface == s) { drop_lock(false); wl.locked_surface = NULL; }
+        ww->vk_surface = NULL;
+    }
+    tt_wl_unlock();
+    if (s) flush();
+    return s;
+}
+void tt_wl_destroy_detached_surface(void *wls)
+{
+    if (!wls || !wl.ok) return;
+    tt_wl_lock();
+    wl_surface_destroy((struct wl_surface *)wls);
+    tt_wl_unlock();
+    flush();
 }
 
 /* OpenGL frame pacing: a frame callback on the content subsurface (or toplevel surface for

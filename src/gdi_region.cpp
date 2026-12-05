@@ -423,6 +423,7 @@ struct surface_entry {
     RECT pending;
     bool has_pending;
     uint64_t since;
+    uint64_t seq;                       /* monotonic snapshot/resize sequence for cross-thread present ordering */
 };   /* damage not presented yet, since when */
 std::vector<surface_entry> surfaces;
 std::vector<std::pair<HWND, HDC>> own_dcs;   /* CS_OWNDC / CS_CLASSDC windows keep their DC */
@@ -460,6 +461,8 @@ gdi_bitmap *gdi_window_surface(tt_window *top, bool create)
             for (int y = 0; y < std::min(ch, b->h); y++) memcpy(m + (long)y * stride, b->top + (long)y * b->pitch, (size_t)std::min(cw, b->w) * 4);
             e.backing.reset(m, free);
             b->mem = b->top = m; b->w = cw; b->h = ch; b->stride = b->pitch = stride;
+            e.seq = tt_wl_next_present_seq();
+            if (top->wl) tt_wl_set_gdi_min_seq(top->wl, e.seq);
         }
         return b;
     }
@@ -546,6 +549,7 @@ struct pending_present {
     long pitch;
     RECT damage;
     bool has_damage;
+    uint64_t seq;
 };
 static void collect_surface_locked(surface_entry &e, std::vector<pending_present> &out)
 {
@@ -554,7 +558,8 @@ static void collect_surface_locked(surface_entry &e, std::vector<pending_present
     tt_window *top = tt_window_get(e.top);
     if (!top) return;
     gdi_bitmap *b = e.bmp;
-    out.push_back({ top->hwnd, top->wl, e.backing, (const uint32_t *)b->top, b->w, b->h, b->pitch / 4, e.pending, true });
+    e.seq = tt_wl_next_present_seq();
+    out.push_back({ top->hwnd, top->wl, e.backing, (const uint32_t *)b->top, b->w, b->h, b->pitch / 4, e.pending, true, e.seq });
 }
 static void dispatch_presents(const std::vector<pending_present> &jobs)
 {
@@ -565,7 +570,7 @@ static void dispatch_presents(const std::vector<pending_present> &jobs)
             continue;
         }
         if (tt_debug > 1 && dmg) TT_TRACE("present %p %dx%d dirty %ld,%ld-%ld,%ld\n", j.hwnd, j.w, j.h, (long)dmg->left, (long)dmg->top, (long)dmg->right, (long)dmg->bottom);
-        tt_wl_present_surface(j.wl, j.px, j.w, j.h, j.pitch, dmg);
+        tt_wl_present_surface(j.wl, j.px, j.w, j.h, j.pitch, dmg, j.seq);
     }
 }
 static void collect_present_locked(gdi_dc *dc, std::vector<pending_present> &out)

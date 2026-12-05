@@ -204,7 +204,9 @@ bool gdi_region_rows_ok(const double *y, size_t n);
 /* ---- window surfaces (gdi.cpp) and their presentation (wayland.cpp) */
 gdi_bitmap *gdi_window_surface(tt_window *top, bool create);
 void gdi_window_destroyed(tt_window *w);
-void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, int h, long pitch, const RECT *damage);
+uint64_t tt_wl_next_present_seq(void);
+void tt_wl_set_gdi_min_seq(struct tt_wl_window *ww, uint64_t seq);
+void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, int h, long pitch, const RECT *damage, uint64_t seq = 0);
 
 /* ---- text (gdi_text.cpp) */
 void gdi_text_init(void);

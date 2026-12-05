@@ -228,6 +228,9 @@ void  tt_wl_get_client_size(struct tt_wl_window *ww, int *w, int *h);
 void  tt_wl_set_content_offset(struct tt_wl_window *ww, int x, int y);   /* the client area's place in the surface */
 bool  tt_wl_has_tearing_control(void);
 bool  tt_wl_is_shown(struct tt_wl_window *ww);                        /* true while toplevel is mapped & configured */
+int   tt_wl_shown_state(struct tt_wl_window *ww);                     /* 0 hidden/unmapped, 1 shown but !configured, 2 shown & configured */
+void *tt_wl_detach_content_surface(struct tt_wl_window *ww);          /* detach vk_surface ownership before tt_wl_destroy (for deferred GL teardown) */
+void  tt_wl_destroy_detached_surface(void *wls);                      /* destroy a wl_surface previously detached by tt_wl_detach_content_surface */
 bool  tt_wl_content_frame(struct tt_wl_window *ww, uint32_t *seq);    /* frame callback on the content surface (OpenGL pacing) */
 bool  tt_wl_toplevel_frame(struct tt_wl_window *ww, uint32_t *seq);   /* frame callback + empty commit on toplevel surface (interval >= 2 pacing) */
 void *tt_wl_display(void);

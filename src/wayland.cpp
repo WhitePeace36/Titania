@@ -72,7 +72,7 @@ static void out_scale(void *d, struct wl_output *o, int32_t s)
     if (i >= 0 && wl.monitors[i]->scale < 1.01) wl.monitors[i]->scale = s;
     tt_wl_unlock();
 }
-static void apply_primary(void);
+static bool apply_primary(void);
 static void out_name(void *d, struct wl_output *o, const char *n)
 {
     tt_wl_lock();
@@ -112,7 +112,18 @@ static void add_output(struct wl_output *o, uint32_t name)
     tt_monitor *m = new tt_monitor{};
     m->output = o; m->scale = 1.0;
     m->primary = wl.nmonitors == 0;   /* Wayland has no primary output: first one wins (KDE: see docs) */
-    char dev[32]; snprintf(dev, sizeof dev, "\\\\.\\DISPLAY%d", wl.nmonitors + 1);
+    int num = 1;
+    for (; num <= 16; num++) {
+        char cand[32]; snprintf(cand, sizeof cand, "\\\\.\\DISPLAY%d", num);
+        bool used = false;
+        for (int k = 0; k < wl.nmonitors && !used; k++) {
+            bool eq = true;
+            for (int c = 0; c < 32; c++) { if (wl.monitors[k]->device[c] != (WCHAR)cand[c]) { eq = false; break; } if (!cand[c]) break; }
+            if (eq) used = true;
+        }
+        if (!used) break;
+    }
+    char dev[32]; snprintf(dev, sizeof dev, "\\\\.\\DISPLAY%d", num);
     for (int i = 0; i < 32; i++) m->device[i] = (WCHAR)dev[i];
     wl.monitors[wl.nmonitors] = m;
     wl.output_names[wl.nmonitors] = name;
@@ -180,8 +191,8 @@ static int64_t fb_report(struct tt_wl_window *ww, struct wl_output *out, uint32_
     }
     tt_wl_lock();
     /* the output the frame was shown on, when it is one of ours (not one beyond the 16 monitors
-     * kept, nor another library's wl_output binding): else the output the window is on */
-    struct wl_output *o = out && output_index(out) >= 0 ? out : ww->out_last;
+     * kept, nor another library's wl_output binding, nor a hot-unplugged output): else the window's output */
+    struct wl_output *o = out && output_index(out) >= 0 ? out : (ww->out_last && output_index(ww->out_last) >= 0 ? ww->out_last : NULL);
     if (!o && wl.nmonitors) o = (struct wl_output *)wl.monitors[0]->output;
     tt_wl_unlock();
     if (o) tt_vblank_feedback(o, ns, refresh, ((uint64_t)seq_hi << 32) | seq_lo, flags & WP_PRESENTATION_FEEDBACK_KIND_VSYNC);
@@ -352,8 +363,12 @@ static void surf_enter(void *d, struct wl_surface *s, struct wl_output *o)
 {
     struct tt_wl_window *ww = (tt_wl_window *)d;
     tt_wl_lock();
-    int i = ww && s == ww->surface ? output_index(o) : -1;   /* not a surface given up on hide (replace_surface: no window) */
-    if (i >= 0) { ww->out_mask |= 1u << i; ww->out_last = o; }
+    if (ww && s == ww->surface && output_index(o) >= 0) {
+        bool seen = false;
+        for (int k = 0; k < ww->nouts; k++) if (ww->outs[k] == o) { seen = true; break; }
+        if (!seen && ww->nouts < 16) ww->outs[ww->nouts++] = o;
+        ww->out_last = o;
+    }
     tt_wl_unlock();
 }
 static void surf_leave(void *d, struct wl_surface *s, struct wl_output *o)
@@ -361,12 +376,12 @@ static void surf_leave(void *d, struct wl_surface *s, struct wl_output *o)
     struct tt_wl_window *ww = (tt_wl_window *)d;
     tt_wl_lock();
     if (!ww || s != ww->surface) { tt_wl_unlock(); return; }
-    int i = output_index(o);
-    if (i >= 0) ww->out_mask &= ~(1u << i);
-    if (ww->out_last == o) {
-        ww->out_last = NULL;
-        for (int k = 0; k < wl.nmonitors; k++) if (ww->out_mask & (1u << k)) { ww->out_last = (struct wl_output *)wl.monitors[k]->output; break; }
-    }
+    int w = 0;
+    for (int k = 0; k < ww->nouts; k++)
+        if (ww->outs[k] != o && output_index(ww->outs[k]) >= 0) ww->outs[w++] = ww->outs[k];
+    ww->nouts = w;
+    if (ww->out_last == o || (ww->out_last && output_index(ww->out_last) < 0))
+        ww->out_last = ww->nouts > 0 ? ww->outs[0] : NULL;
     tt_wl_unlock();
 }
 static void surf_scale(void *d, struct wl_surface *s, int32_t f) {}
@@ -426,19 +441,37 @@ static const struct wl_seat_listener seat_listener = { seat_caps, seat_name };
  * placement, SM_CXSCREEN, monitor (0,0)). KWin publishes the user's output order with the
  * primary first. This is the only compositor-specific protocol Titania uses, and it is
  * optional: elsewhere the first advertised output is primary. */
-static void apply_primary(void)
+static bool apply_primary(void)
 {
-    if (!wl.order_first[0]) return;
-    for (int i = 0; i < wl.nmonitors; i++) wl.monitors[i]->primary = !strcmp(wl.monitors[i]->name, wl.order_first);
+    if (!wl.order_first[0]) return false;
+    int pi = -1;
+    for (int i = 0; i < wl.nmonitors; i++)
+        if (!strcmp(wl.monitors[i]->name, wl.order_first)) { pi = i; break; }
+    if (pi < 0) return false;   /* preserve current primary if order_first is not present */
+    bool changed = !wl.monitors[pi]->primary || pi != 0;
+    if (pi > 0) {
+        std::swap(wl.monitors[0], wl.monitors[pi]);
+        std::swap(wl.xdg_outputs[0], wl.xdg_outputs[pi]);
+        std::swap(wl.output_names[0], wl.output_names[pi]);
+    }
+    for (int i = 0; i < wl.nmonitors; i++) wl.monitors[i]->primary = (i == 0);
+    return changed;
 }
-static void order_output(void *d, struct kde_output_order_v1 *o, const char *name) { if (!wl.order_pending[0]) snprintf(wl.order_pending, sizeof wl.order_pending, "%s", name); }
+static void order_output(void *d, struct kde_output_order_v1 *o, const char *name)
+{
+    tt_wl_lock();
+    if (!wl.order_pending[0]) snprintf(wl.order_pending, sizeof wl.order_pending, "%s", name);
+    tt_wl_unlock();
+}
 static void order_done(void *d, struct kde_output_order_v1 *o)
 {
     tt_wl_lock();
     snprintf(wl.order_first, sizeof wl.order_first, "%s", wl.order_pending);
     wl.order_pending[0] = 0;
-    apply_primary();
+    bool changed = apply_primary();
+    bool notify = changed && wl.ok;
     tt_wl_unlock();
+    if (notify) tt_user_on_monitors_changed();
 }
 static const struct kde_output_order_v1_listener order_listener = { order_output, order_done };
 
@@ -537,6 +570,7 @@ static void reg_remove(void *d, struct wl_registry *r, uint32_t name)
             m->output = NULL;
         }
         bool was_primary = m && m->primary;
+        if (m && m->name[0] && !strcmp(m->name, wl.order_first)) wl.order_first[0] = 0;
         for (int k = i; k + 1 < wl.nmonitors; k++) {
             wl.monitors[k] = wl.monitors[k + 1];
             wl.xdg_outputs[k] = wl.xdg_outputs[k + 1];
