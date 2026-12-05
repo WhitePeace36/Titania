@@ -101,10 +101,10 @@ static bool xmit_connected(sref &r)
     return false;
 }
 /* a file handle's own fd for the operation, from offset `off` (-1: the file pointer); len 0: to the end */
-static bool xmit_file_seg(HANDLE file, int64_t off, uint64_t len, xmit_seg *x)
+static bool xmit_file_seg(HANDLE file, int64_t off, uint64_t len, xmit_seg *x, tt::Ref *keep = nullptr)
 {
     tt::Ref f = tt::handle(file, TT_OBJ_FILE);
-    if (!f || f->u.file.fd < 0) { set_wsa(WSAEINVAL); return false; }
+    if (!f || f->u.file.fd < 0 || f->u.file.sock || f->u.file.pipe || f->u.file.is_dir) { set_wsa(WSAEINVAL); return false; }
     int fd = f->u.file.fd;
     if (off < 0) off = lseek(fd, 0, SEEK_CUR);
     struct stat st;
@@ -113,6 +113,7 @@ static bool xmit_file_seg(HANDLE file, int64_t off, uint64_t len, xmit_seg *x)
     x->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
     if (x->fd < 0) { set_wsa(WSAENOBUFS); return false; }
     x->off = (off_t)off; x->len = len && len < avail ? len : avail;
+    if (keep) *keep = std::move(f);
     return true;
 }
 typedef struct { void *Head; DWORD HeadLength; void *Tail; DWORD TailLength; } WS_TRANSMIT_FILE_BUFFERS;
@@ -127,15 +128,15 @@ static WINAPI BOOL tt_TransmitFile(SOCKET h, HANDLE file, DWORD n, DWORD per_sen
     if (!xmit_connected(r)) return FALSE;
     if (ov && !user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
     const WS_TRANSMIT_FILE_BUFFERS *b = (const WS_TRANSMIT_FILE_BUFFERS *)buffers;
+    if (b && !user_readable(b, sizeof *b)) { set_wsa(WSAEFAULT); return FALSE; }
     sock_op *op = ov ? new_op(r.o.get(), ov, nullptr) : new sock_op();
     op->kind = OP_XMIT; op->xflags = flags;
     if (b && b->Head && b->HeadLength) { xmit_seg x; x.buf = (const char *)b->Head; x.len = b->HeadLength; op->segs.push_back(x); }
-    bool move_ptr = false; int file_fd = -1;
+    tt::Ref file_ref;
     if (file) {
         xmit_seg x;
         int64_t off = ov ? (int64_t)(((uint64_t)ov->OffsetHigh << 32) | ov->Offset) : -1;
-        if (!xmit_file_seg(file, off, n, &x)) { if (ov) discard(op); else delete op; return FALSE; }
-        if (!ov) { move_ptr = true; tt::Ref f = tt::handle(file, TT_OBJ_FILE); file_fd = f ? f->u.file.fd : -1; }
+        if (!xmit_file_seg(file, off, n, &x, ov ? nullptr : &file_ref)) { if (ov) discard(op); else delete op; return FALSE; }
         op->segs.push_back(x);
     }
     if (b && b->Tail && b->TailLength) { xmit_seg x; x.buf = (const char *)b->Tail; x.len = b->TailLength; op->segs.push_back(x); }
@@ -143,7 +144,7 @@ static WINAPI BOOL tt_TransmitFile(SOCKET h, HANDLE file, DWORD n, DWORD per_sen
     off_t start = 0; uint64_t flen = 0;
     for (xmit_seg &x : op->segs) if (x.fd >= 0) { start = x.off; flen = x.len; }
     BOOL ok = xmit_sync(r, op);
-    if (ok && move_ptr && file_fd >= 0) lseek(file_fd, start + (off_t)flen, SEEK_SET);
+    if (ok && file_ref && file_ref->u.file.fd >= 0) lseek(file_ref->u.file.fd, start + (off_t)flen, SEEK_SET);
     return ok;
 }
 /* TransmitPackets: memory and file elements in order (a datagram socket sends each as one datagram) */
@@ -233,7 +234,11 @@ static void addr_changed(void *p)
     std::vector<sock_op *> c;
     if (tt_sock *s = o->u.file.sock) {
         pthread_mutex_lock(&s->m);
-        c.assign(s->notes.begin(), s->notes.end()); s->notes.clear(); s->note_armed = false;
+        for (auto it = s->notes.begin(); it != s->notes.end(); ) {
+            if ((*it)->xflags == 0x2000747A /* SIO_IDEAL_SEND_BACKLOG_CHANGE */) { ++it; continue; }
+            c.push_back(*it); it = s->notes.erase(it);
+        }
+        s->note_armed = false;
         pthread_mutex_unlock(&s->m);
     }
     for (sock_op *op : c) finish(op, 0, false);
@@ -450,8 +455,19 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         if (setsockopt(r.fd, v6 ? IPPROTO_IPV6 : IPPROTO_IP, opt, &v, sizeof v)) return fail();
         return done(0);
     }
-    case 0x2000747A:   /* SIO_IDEAL_SEND_BACKLOG_CHANGE: the backlog value never changes here */
-        if (ov) { if (!cb) tt_overlapped_start(ov); ov->InternalHigh = 0; __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE); set_wsa(WSA_IO_PENDING); return SOCKET_ERROR; }
+    case 0x2000747A:   /* SIO_IDEAL_SEND_BACKLOG_CHANGE: stays pending until cancelled or closed (bug: un-queued, un-cancellable) */
+        if (ov) {
+            sock_op *op = new_op(r.o.get(), ov, cb);
+            op->xflags = 0x2000747A;
+            pthread_mutex_lock(&r.s->m);
+            if (r.s->closed) { pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
+            if (!cb) tt_overlapped_start(ov);
+            ov->InternalHigh = 0;
+            __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
+            r.s->notes.push_back(op);
+            pthread_mutex_unlock(&r.s->m);
+            set_wsa(WSA_IO_PENDING); return SOCKET_ERROR;
+        }
         set_wsa(WSAEWOULDBLOCK); return SOCKET_ERROR;
     case 0x4004747B:   /* SIO_IDEAL_SEND_BACKLOG_QUERY: connected stream sockets only (bug: any socket had one) */
         if (r.s->type != SOCK_STREAM) { set_wsa(WSAEOPNOTSUPP); return SOCKET_ERROR; }

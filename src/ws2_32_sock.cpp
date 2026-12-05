@@ -666,7 +666,7 @@ WINAPI int tt_ws2::tt_ioctlsocket(SOCKET h, LONG cmd, ULONG *arg)
 
 /* ------------------------------------------------------------------ select / poll */
 
-typedef struct { UINT fd_count; SOCKET fd_array[64]; } WS_FD_SET;
+typedef struct { UINT fd_count; SOCKET fd_array[1]; } WS_FD_SET;
 
 /* a small array of srefs: on the stack up to 8 */
 struct sref_array {
@@ -747,38 +747,71 @@ static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *e
 {
     if (not_started()) return SOCKET_ERROR;
     (void)nfds;
-    for (WS_FD_SET *set : { rs, ws, es })   /* bug: bad set pointers crashed instead of WSAEFAULT */
-        if (set && (!user_writable(set, sizeof set->fd_count) || !user_writable(set, sizeof set->fd_count + std::min<UINT>(set->fd_count, 64) * sizeof(SOCKET)))) return fault();
-    if (tv && !user_readable(tv, sizeof *tv)) return fault();
-    /* poll() avoids FD_SETSIZE limits; rebuild Windows' arrays afterwards */
+    WS_FD_SET *sets[3] = { rs, ws, es };
+    UINT counts[3] = { 0, 0, 0 };
     size_t cap = 0;
-    for (WS_FD_SET *set : { rs, ws, es }) if (set) cap += std::min<UINT>(set->fd_count, 64);
+    for (int i = 0; i < 3; i++) {   /* bug: bad set pointers crashed instead of WSAEFAULT; >64 sockets were silently dropped */
+        WS_FD_SET *set = sets[i];
+        if (!set) continue;
+        if (!user_writable(set, sizeof set->fd_count)) return fault();
+        UINT n = set->fd_count;
+        if (n > (SIZE_MAX - offsetof(WS_FD_SET, fd_array)) / sizeof(SOCKET)) return fault();
+        if (n && !user_writable(set, offsetof(WS_FD_SET, fd_array) + (size_t)n * sizeof(SOCKET), SIZE_MAX)) return fault();
+        if (n > SIZE_MAX - cap) return fault();
+        counts[i] = n;
+        cap += n;
+    }
+    int ms = -1;
+    if (tv) {
+        if (!user_readable(tv, sizeof *tv)) return fault();
+        if (tv->tv_sec < 0 || tv->tv_usec < 0) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        int64_t total_ms = (int64_t)tv->tv_sec * 1000 + ((int64_t)tv->tv_usec + 999) / 1000;
+        ms = total_ms > INT_MAX ? INT_MAX : (int)total_ms;
+    }
+    /* poll() avoids FD_SETSIZE limits; rebuild Windows' arrays afterwards */
     pollfd psmall[8]; std::vector<pollfd> pbig;
     SOCKET ssmall[8]; std::vector<SOCKET> sbig;
     int osmall[8]; std::vector<int> obig;
     bool gsmall[8] = {}; std::vector<char> gbig;
     pollfd *pfd = psmall; SOCKET *sock = ssmall; int *owner = osmall; bool *gone = gsmall;   /* owner: bitmask of which sets the socket came from */
     if (cap > 8) { pbig.resize(cap); sbig.resize(cap); obig.resize(cap); gbig.assign(cap, 0); pfd = pbig.data(); sock = sbig.data(); owner = obig.data(); gone = (bool *)gbig.data(); }
+    std::vector<size_t> htab;
+    size_t hmask = 0;
+    if (cap > 64) {
+        size_t sz = 128;
+        while (sz / 2 < cap && sz <= (SIZE_MAX >> 1)) sz <<= 1;
+        if (sz > cap) { htab.assign(sz, SIZE_MAX); hmask = sz - 1; }
+    }
     sref_array refs(cap);
     size_t cnt = 0;
     bool bad = false;
-    auto add = [&](WS_FD_SET *set, int bit, short ev) {
-        if (!set) return;
-        for (UINT i = 0; i < set->fd_count && i < 64; i++) {
-            SOCKET s = set->fd_array[i];
-            size_t k = 0;
-            for (; k < cnt; k++) if (sock[k] == s) break;
+    auto add = [&](WS_FD_SET *set, UINT n, int bit, short ev) {
+        if (!set || !n) return;
+        const SOCKET *arr = (const SOCKET *)((const char *)set + offsetof(WS_FD_SET, fd_array));
+        for (UINT i = 0; i < n; i++) {
+            SOCKET s = arr[i];
+            size_t k = cnt, b = 0;
+            if (!hmask) {
+                for (size_t j = 0; j < cnt; j++) if (sock[j] == s) { k = j; break; }
+            } else {
+                b = (size_t)((uint64_t)s * 11400714819323198485ull) & hmask;
+                while (htab[b] != SIZE_MAX) {
+                    if (sock[htab[b]] == s) { k = htab[b]; break; }
+                    b = (b + 1) & hmask;
+                }
+            }
             if (k == cnt) {
                 if (!refs.p[k].get(s)) { bad = true; return; }
-                pfd[k] = { refs.p[k].fd, 0, 0 }; sock[k] = s; owner[k] = 0; cnt++;
+                pfd[k] = { refs.p[k].fd, 0, 0 }; sock[k] = s; owner[k] = 0;
+                if (hmask) htab[b] = k;
+                cnt++;
             }
             pfd[k].events |= ev; owner[k] |= bit;
         }
     };
-    add(rs, 1, POLLIN); add(ws, 2, POLLOUT); add(es, 4, POLLPRI);
+    add(rs, counts[0], 1, POLLIN); add(ws, counts[1], 2, POLLOUT); add(es, counts[2], 4, POLLPRI);
     if (bad) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
     if (!cnt) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* no sockets at all, also with a timeout (bug: it slept) */
-    int ms = tv ? (int)(tv->tv_sec * 1000 + (tv->tv_usec + 999) / 1000) : -1;
     if (poll_sockets(pfd, refs.p, cnt, ms, gone) < 0) return fail();
     /* a socket closed during the select: readable when it is in the read set, else the select fails
        with WSAENOTSOCK (Windows, Wine sock.c test_select "close the socket currently being selected") */
@@ -787,9 +820,10 @@ static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *e
     int total = 0;
     auto rebuild = [&](WS_FD_SET *set, int bit, short mask) {
         if (!set) return;
+        SOCKET *arr = (SOCKET *)((char *)set + offsetof(WS_FD_SET, fd_array));
         UINT k = 0;
         for (size_t i = 0; i < cnt; i++)
-            if ((owner[i] & bit) && (pfd[i].revents & mask)) { set->fd_array[k++] = sock[i]; total++; }
+            if ((owner[i] & bit) && (pfd[i].revents & mask)) { arr[k++] = sock[i]; total++; }
         set->fd_count = k;
     };
     /* errors/hangups make a socket readable (recv returns 0/error), as in Winsock;
@@ -801,7 +835,9 @@ static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *e
 }
 static WINAPI int tt___WSAFDIsSet(SOCKET s, WS_FD_SET *set)
 {
-    for (UINT i = 0; i < set->fd_count && i < 64; i++) if (set->fd_array[i] == s) return 1;
+    if (!set) return 0;
+    const SOCKET *arr = (const SOCKET *)((const char *)set + offsetof(WS_FD_SET, fd_array));
+    for (UINT i = 0; i < set->fd_count; i++) if (arr[i] == s) return 1;
     return 0;
 }
 

@@ -279,22 +279,27 @@ typedef struct { char *s_name; char **s_aliases; char *s_proto; short s_port; } 
 #else
 typedef struct { char *s_name; char **s_aliases; short s_port; char *s_proto; } ws_servent;
 #endif
-static __thread ws_servent serv_buf;
+static __thread struct { ws_servent ws; struct servent se; char buf[4096]; } serv_tls;
+static ws_servent *serv_fill(const struct servent *s)
+{
+    if (!s) { set_wsa(WSANO_DATA); return nullptr; }
+    serv_tls.ws.s_name = s->s_name; serv_tls.ws.s_aliases = s->s_aliases; serv_tls.ws.s_proto = s->s_proto; serv_tls.ws.s_port = (short)s->s_port;
+    return &serv_tls.ws;
+}
 static WINAPI ws_servent *tt_getservbyname(const char *name, const char *proto)
 {
     if (not_started()) return nullptr;
-    struct servent *s = getservbyname(name, proto);
-    if (!s) { set_wsa(WSANO_DATA); return nullptr; }
-    serv_buf.s_name = s->s_name; serv_buf.s_aliases = s->s_aliases; serv_buf.s_proto = s->s_proto; serv_buf.s_port = (short)s->s_port;
-    return &serv_buf;
+    if (!name) { set_wsa(WSANO_DATA); return nullptr; }
+    struct servent *s = nullptr;
+    if (getservbyname_r(name, proto, &serv_tls.se, serv_tls.buf, sizeof serv_tls.buf, &s)) s = nullptr;
+    return serv_fill(s);
 }
 static WINAPI ws_servent *tt_getservbyport(int port, const char *proto)
 {
     if (not_started()) return nullptr;
-    struct servent *s = getservbyport(port, proto);   /* port in network byte order on both sides */
-    if (!s) { set_wsa(WSANO_DATA); return nullptr; }
-    serv_buf.s_name = s->s_name; serv_buf.s_aliases = s->s_aliases; serv_buf.s_proto = s->s_proto; serv_buf.s_port = (short)s->s_port;
-    return &serv_buf;
+    struct servent *s = nullptr;
+    if (getservbyport_r(port, proto, &serv_tls.se, serv_tls.buf, sizeof serv_tls.buf, &s)) s = nullptr;   /* port in network byte order on both sides */
+    return serv_fill(s);
 }
 
 /* RtlIpv4StringToAddressA (not strict) up to a NUL or white space: "1.2.3 .4" is 1.2.0.3, " 1.2.3.4" and
