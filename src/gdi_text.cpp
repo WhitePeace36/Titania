@@ -740,8 +740,14 @@ static LOGFONTW_ lf_from_a(const LOGFONTA_ *a)
     if (tt_acp_to_utf16(a->face, -1, w.lfFaceName, 32) < 0) w.lfFaceName[31] = 0;   /* the ANSI code page */
     return w;
 }
-static WINAPI HGDIOBJ tt_CreateFontIndirectA(const LOGFONTA_ *lf) { if (!lf) return nullptr; LOGFONTW_ w = lf_from_a(lf); return tt_CreateFontIndirectW(&w); }
+static WINAPI HGDIOBJ tt_CreateFontIndirectA(const LOGFONTA_ *lf)
+{
+    if (!lf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    LOGFONTW_ w = lf_from_a(lf);
+    return tt_CreateFontIndirectW(&w);
+}
 static WINAPI HGDIOBJ tt_CreateFontIndirectExW(const void *elf) { return tt_CreateFontIndirectW((const LOGFONTW_ *)elf); }   /* ENUMLOGFONTEXDVW starts with a LOGFONTW */
+static WINAPI HGDIOBJ tt_CreateFontIndirectExA(const void *elf) { return tt_CreateFontIndirectA((const LOGFONTA_ *)elf); }   /* ENUMLOGFONTEXDVA starts with a LOGFONTA */
 static WINAPI HGDIOBJ tt_CreateFontW(int h, int w, int esc, int orient, int weight, DWORD italic, DWORD underline, DWORD strike, DWORD charset,
                                     DWORD outprec, DWORD clipprec, DWORD quality, DWORD pitch, LPCWSTR face)
 {
@@ -2084,7 +2090,7 @@ static WINAPI DWORD tt_GetTabbedTextExtentW(HDC h, LPCWSTR s, int n, int ntabs, 
 }
 
 TT_EXPORTS("gdi32", gdi_text,
-    TT_X(CreateFontIndirectW), TT_X(CreateFontIndirectA), TT_X(CreateFontIndirectExW), TT_X(CreateFontW), TT_X(CreateFontA),
+    TT_X(CreateFontIndirectW), TT_X(CreateFontIndirectA), TT_X(CreateFontIndirectExA), TT_X(CreateFontIndirectExW), TT_X(CreateFontW), TT_X(CreateFontA),
     TT_X(GetTextMetricsW), TT_X(GetTextMetricsA), TT_X(GetTextFaceW), TT_X(GetTextFaceA), TT_X(GetTextExtentPoint32W),
     TT_X(GetTextExtentPoint32A), { "GetTextExtentPointW", (void *)tt_GetTextExtentPoint32W }, { "GetTextExtentPointA", (void *)tt_GetTextExtentPoint32A },
     TT_X(GetTextExtentExPointW), TT_X(GetTextExtentExPointA), TT_X(GetTextExtentPointI), TT_X(GetTextExtentExPointI),

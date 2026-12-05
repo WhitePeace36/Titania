@@ -351,6 +351,13 @@ static WINAPI BOOL tt_LogonUserW(const WCHAR *user, const WCHAR *dom, const WCHA
     tt_set_last_error(1326 /* ERROR_LOGON_FAILURE */);
     return FALSE;
 }
+static WINAPI BOOL tt_LogonUserA(const char *user, const char *dom, const char *pw, DWORD type, DWORD prov, HANDLE *tok)
+{
+    (void)user; (void)dom; (void)pw; (void)type; (void)prov;
+    if (tok) *tok = NULL;
+    tt_set_last_error(1326 /* ERROR_LOGON_FAILURE */);
+    return FALSE;
+}
 /* ------------------------------------------------------------------ tokens across CreateProcess */
 
 /* A token travels to a child as a blob in its spawn page (spawn.cpp): the primary token of CreateProcessAsUser
@@ -869,7 +876,7 @@ TT_EXPORTS("advapi32", etw_control, TT_X(StartTraceW), TT_X(StartTraceA), TT_X(C
     TT_X(QueryAllTracesW), TT_X(QueryAllTracesA), TT_X(EnableTrace), TT_X(EnableTraceEx), TT_X(EnableTraceEx2), TT_X(OpenTraceW), TT_X(OpenTraceA),
     TT_X(ProcessTrace), TT_X(CloseTrace), TT_X(TraceSetInformation), TT_X(TraceQueryInformation))
 TT_EXPORTS("advapi32", security, TT_X(MapGenericMask), TT_X(AccessCheck), TT_X(AccessCheckByType), TT_X(AccessCheckByTypeResultList),
-    TT_X(AddConditionalAce), TT_X(CreateRestrictedToken), TT_X(LogonUserW), TT_X(CreateProcessAsUserW), TT_X(CreateProcessAsUserA), TT_X(CreateProcessWithTokenW),
+    TT_X(AddConditionalAce), TT_X(CreateRestrictedToken), TT_X(LogonUserA), TT_X(LogonUserW), TT_X(CreateProcessAsUserW), TT_X(CreateProcessAsUserA), TT_X(CreateProcessWithTokenW),
     TT_X(LsaOpenPolicy), TT_X(LsaClose), TT_X(LsaFreeMemory), TT_X(LsaAddAccountRights), TT_X(LsaRemoveAccountRights),
     TT_X(LsaEnumerateAccountRights), TT_X(LsaNtStatusToWinError))
 /* the pseudo-handle versions in kernelbase */

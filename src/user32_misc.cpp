@@ -86,8 +86,32 @@ static WINAPI BOOL tt_SetProcessWindowStation(HANDLE h) { if (!user_obj(h) || us
 static WINAPI HANDLE tt_GetThreadDesktop(DWORD t) { (void)t; return thread_desktop ? thread_desktop : (HANDLE)(uintptr_t)0x4E01; }
 static WINAPI BOOL tt_SetThreadDesktop(HANDLE h) { if (!user_obj(h) || !user_obj(h)->desktop) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } thread_desktop = h; return TRUE; }
 static WINAPI HANDLE tt_CreateWindowStationW(const WCHAR *name, DWORD flags, DWORD access, void *sa) { (void)flags; (void)access; (void)sa; return user_obj_open(name, false, true); }
+static WINAPI HANDLE tt_CreateWindowStationA(const char *name, DWORD flags, DWORD access, void *sa)
+{
+    WCHAR *w = name ? tt_acp2w(name, -1) : NULL;
+    if (name && !w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = tt_CreateWindowStationW(w, flags, access, sa);
+    free(w);
+    return h;
+}
 static WINAPI HANDLE tt_OpenWindowStationW(const WCHAR *name, BOOL inherit, DWORD access) { (void)inherit; (void)access; return user_obj_open(name, false, false); }
+static WINAPI HANDLE tt_OpenWindowStationA(const char *name, BOOL inherit, DWORD access)
+{
+    WCHAR *w = name ? tt_acp2w(name, -1) : NULL;
+    if (name && !w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = tt_OpenWindowStationW(w, inherit, access);
+    free(w);
+    return h;
+}
 static WINAPI HANDLE tt_CreateDesktopW(const WCHAR *name, const WCHAR *dev, void *mode, DWORD flags, DWORD access, void *sa) { (void)dev; (void)mode; (void)flags; (void)access; (void)sa; return user_obj_open(name, true, true); }
+static WINAPI HANDLE tt_CreateDesktopA(const char *name, const char *dev, void *mode, DWORD flags, DWORD access, void *sa)
+{
+    WCHAR *wn = name ? tt_acp2w(name, -1) : NULL, *wd = dev ? tt_acp2w(dev, -1) : NULL;
+    if ((name && !wn) || (dev && !wd)) { free(wn); free(wd); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    HANDLE h = tt_CreateDesktopW(wn, wd, mode, flags, access, sa);
+    free(wn); free(wd);
+    return h;
+}
 static WINAPI HANDLE tt_OpenDesktopW(const WCHAR *name, DWORD flags, BOOL inherit, DWORD access) { (void)flags; (void)inherit; (void)access; return user_obj_open(name, true, false); }
 static WINAPI HANDLE tt_OpenInputDesktop(DWORD flags, BOOL inherit, DWORD access) { (void)flags; (void)inherit; (void)access; return (HANDLE)(uintptr_t)0x4E01; }
 static WINAPI BOOL tt_SwitchDesktop(HANDLE h) { return user_obj(h) != NULL; }
@@ -108,6 +132,34 @@ static BOOL enum_user_objects(bool desktop, name_enum_w cb, LPARAM lp)
 }
 static WINAPI BOOL tt_EnumWindowStationsW(name_enum_w cb, LPARAM lp) { return cb ? enum_user_objects(false, cb, lp) : FALSE; }
 static WINAPI BOOL tt_EnumDesktopsW(HANDLE ws, name_enum_w cb, LPARAM lp) { (void)ws; return cb ? enum_user_objects(true, cb, lp) : FALSE; }
+typedef BOOL (WINAPI *name_enum_a)(char *, LPARAM);
+static BOOL enum_user_objects_a(bool desktop, name_enum_a cb, LPARAM lp)
+{
+    for (int i = 0; i < 64; i++) {
+        user_object o;
+        { tt::ScopedLock l(user_objects_lock); o = user_objects[i]; }
+        if (!o.used || o.desktop != desktop) continue;
+        WCHAR *w = tt_u2w(o.name, -1);
+        char *a = w ? tt_w2acp(w, -1) : NULL;
+        free(w);
+        if (!a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        BOOL go = cb(a, lp);
+        free(a);
+        if (!go) return FALSE;
+    }
+    return TRUE;
+}
+static WINAPI BOOL tt_EnumWindowStationsA(name_enum_a cb, LPARAM lp)
+{
+    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return enum_user_objects_a(false, cb, lp);
+}
+static WINAPI BOOL tt_EnumDesktopsA(HANDLE ws, name_enum_a cb, LPARAM lp)
+{
+    (void)ws;
+    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return enum_user_objects_a(true, cb, lp);
+}
 /* UOI_FLAGS 1, UOI_NAME 2, UOI_TYPE 3, UOI_USER_SID 4, UOI_HEAPSIZE 5, UOI_IO 6 */
 static WINAPI BOOL tt_GetUserObjectInformationW(HANDLE h, int index, void *buf, DWORD len, DWORD *needed)
 {
@@ -143,7 +195,13 @@ static WINAPI BOOL tt_GetUserObjectInformationA(HANDLE h, int index, void *buf, 
     free(a);
     return ok;
 }
-static WINAPI BOOL tt_SetUserObjectInformationW(HANDLE h, int index, void *buf, DWORD len) { (void)index; (void)buf; (void)len; return user_obj(h) != NULL; }
+static WINAPI BOOL tt_SetUserObjectInformationW(HANDLE h, int index, void *buf, DWORD len)
+{
+    (void)index; (void)buf; (void)len;
+    if (!user_obj(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    return TRUE;
+}
+static WINAPI BOOL tt_SetUserObjectInformationA(HANDLE h, int index, void *buf, DWORD len) { return tt_SetUserObjectInformationW(h, index, buf, len); }
 static WINAPI BOOL tt_GetUserObjectSecurity(HANDLE h, DWORD *what, void *sd, DWORD len, DWORD *needed)
 {
     (void)what;
@@ -157,9 +215,11 @@ static WINAPI BOOL tt_GetUserObjectSecurity(HANDLE h, DWORD *what, void *sd, DWO
 }
 static WINAPI BOOL tt_SetUserObjectSecurity(HANDLE h, DWORD *what, void *sd) { (void)what; (void)sd; return user_obj(h) != NULL; }
 TT_EXPORTS("user32", user32_winsta,
-    TT_X(SetProcessWindowStation), TT_X(SetThreadDesktop), TT_X(CreateWindowStationW), TT_X(OpenWindowStationW), TT_X(CreateDesktopW),
+    TT_X(SetProcessWindowStation), TT_X(SetThreadDesktop), TT_X(CreateWindowStationW), TT_X(CreateWindowStationA),
+    TT_X(OpenWindowStationW), TT_X(OpenWindowStationA), TT_X(CreateDesktopW), TT_X(CreateDesktopA),
     TT_X(OpenDesktopW), TT_X(OpenInputDesktop), TT_X(SwitchDesktop), TT_X(CloseWindowStation), TT_X(CloseDesktop),
-    TT_X(EnumWindowStationsW), TT_X(EnumDesktopsW), TT_X(GetUserObjectInformationA), TT_X(SetUserObjectInformationW),
+    TT_X(EnumWindowStationsW), TT_X(EnumWindowStationsA), TT_X(EnumDesktopsW), TT_X(EnumDesktopsA),
+    TT_X(GetUserObjectInformationA), TT_X(SetUserObjectInformationW), TT_X(SetUserObjectInformationA),
     TT_X(GetUserObjectSecurity), TT_X(SetUserObjectSecurity))
 static WINAPI BOOL tt_IsHungAppWindow(HWND h) { (void)h; return FALSE; }
 static bool process_handle_ok(HANDLE p) { return p == (HANDLE)(LONG_PTR)-1 || tt::handle(p, TT_OBJ_PROCESS); }

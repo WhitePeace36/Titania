@@ -430,7 +430,8 @@ static WINAPI UINT tt_GetWindowsDirectoryA(LPSTR b, UINT n) { return copy_out_a(
 static WINAPI UINT tt_GetWindowsDirectoryW(LPWSTR b, UINT n) { return copy_out_w("C:\\windows", b, n); }
 static WINAPI UINT tt_GetSystemDirectoryA(LPSTR b, UINT n) { return copy_out_a("C:\\windows\\system32", b, n); }
 static WINAPI UINT tt_GetSystemDirectoryW(LPWSTR b, UINT n) { return copy_out_w("C:\\windows\\system32", b, n); }
-static WINAPI UINT tt_GetSystemWindowsDirectoryW(LPWSTR b, UINT n) { return copy_out_w("C:\\windows", b, n); }
+static WINAPI UINT tt_GetSystemWindowsDirectoryA(LPSTR b, UINT n) { return copy_out_a("C:\\windows", b, b ? n : 0); }
+static WINAPI UINT tt_GetSystemWindowsDirectoryW(LPWSTR b, UINT n) { return copy_out_w("C:\\windows", b, b ? n : 0); }
 /* 64-bit Windows has a SysWOW64 directory for 32-bit system files (both kinds of process see it). */
 static WINAPI UINT tt_GetSystemWow64DirectoryW(LPWSTR b, UINT n)
 {
@@ -981,6 +982,12 @@ static WINAPI BOOL tt_FindNextStreamW(HANDLE h, void *data)
 static WINAPI BOOL tt_DeleteFileA(LPCSTR p) { return u8_DeleteFile(tt::AU(p, FCP)); }
 static WINAPI BOOL tt_RemoveDirectoryA(LPCSTR p) { return u8_RemoveDirectory(tt::AU(p, FCP)); }
 static WINAPI BOOL tt_CreateDirectoryA(LPCSTR p, void *sa) { return u8_CreateDirectory(tt::AU(p, FCP), sa); }
+static WINAPI BOOL tt_CreateDirectoryExA(LPCSTR t, LPCSTR p, void *sa)
+{
+    (void)t;
+    if (!p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    return u8_CreateDirectory(tt::AU(p, FCP), sa);
+}
 static WINAPI DWORD tt_GetFileAttributesA(LPCSTR p) { return u8_GetFileAttributes(tt::AU(p, FCP)); }
 static WINAPI BOOL tt_SetFileAttributesA(LPCSTR p, DWORD a) { return u8_SetFileAttributes(tt::AU(p, FCP), a); }
 static WINAPI BOOL tt_GetFileAttributesExA(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA *d) { return u8_GetFileAttributesEx(tt::AU(p, FCP), lvl, d); }
@@ -1038,12 +1045,12 @@ static TT_TRACE_NI WINAPI HANDLE tt_OpenFileMappingA(DWORD access, BOOL inherit,
 #undef FCP
 
 TT_EXPORTS("kernel32", file_path, TT_X(DeleteFileA), TT_X(DeleteFileW), TT_X(RemoveDirectoryA), TT_X(RemoveDirectoryW), TT_X(CreateDirectoryA),
-    TT_X(CreateDirectoryW), TT_X(CreateDirectoryExW), TT_X(GetFileAttributesA), TT_X(GetFileAttributesW), TT_X(SetFileAttributesA),
+    TT_X(CreateDirectoryW), TT_X(CreateDirectoryExA), TT_X(CreateDirectoryExW), TT_X(GetFileAttributesA), TT_X(GetFileAttributesW), TT_X(SetFileAttributesA),
     TT_X(SetFileAttributesW), TT_X(GetFileAttributesExA), TT_X(GetFileAttributesExW), TT_X(MoveFileExA), TT_X(MoveFileExW), TT_X(MoveFileA),
     TT_X(MoveFileW), TT_X(ReplaceFileA), TT_X(ReplaceFileW), TT_X(CopyFileA), TT_X(CopyFileW), TT_X(CopyFileExW), TT_X(CopyFileExA), TT_X(CopyFile2),
     TT_X(GetCurrentDirectoryA), TT_X(GetCurrentDirectoryW), TT_X(SetCurrentDirectoryA), TT_X(SetCurrentDirectoryW), TT_X(GetTempPathA),
     TT_X(GetTempPathW), TT_X(GetTempPath2W), TT_X(GetDiskSpaceInformationW), TT_X(GetDiskSpaceInformationA), TT_X(GetTempPath2A), TT_X(GetTempFileNameA), TT_X(GetTempFileNameW), TT_X(GetWindowsDirectoryA), TT_X(GetWindowsDirectoryW),
-    TT_X(GetSystemDirectoryA), TT_X(GetSystemDirectoryW), TT_X(GetSystemWindowsDirectoryW), TT_X(GetSystemWow64DirectoryW),
+    TT_X(GetSystemDirectoryA), TT_X(GetSystemDirectoryW), TT_X(GetSystemWindowsDirectoryA), TT_X(GetSystemWindowsDirectoryW), TT_X(GetSystemWow64DirectoryW),
     TT_X(GetSystemWow64DirectoryA), TT_X(Wow64DisableWow64FsRedirection), TT_X(Wow64RevertWow64FsRedirection), TT_X(Wow64EnableWow64FsRedirection),
     TT_X(GetFullPathNameA), TT_X(GetFullPathNameW), TT_X(GetLongPathNameW), TT_X(GetShortPathNameW), TT_X(GetLongPathNameA), TT_X(FindFirstStreamW),
     TT_X(FindNextStreamW), TT_X(GetDriveTypeW), TT_X(GetDriveTypeA), TT_X(GetLogicalDrives), TT_X(GetDiskFreeSpaceExW), TT_X(GetDiskFreeSpaceExA),

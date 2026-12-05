@@ -951,19 +951,27 @@ static WINAPI NTSTATUS tt_LdrAccessResource(HMODULE h, const RES_DATA *entry, vo
     if (size) *size = entry->Size;
     return 0;
 }
-static WINAPI HANDLE tt_FindResourceW(HMODULE h, LPCWSTR name, LPCWSTR type) { return tt_FindResourceExW(h, type, name, 0); }
-static WINAPI HANDLE tt_FindResourceA(HMODULE h, LPCSTR name, LPCSTR type)
+static WINAPI HANDLE tt_FindResourceExA(HMODULE h, LPCSTR type, LPCSTR name, WORD lang)
 {
     if (((uintptr_t)name >> 16 && !res_astr_readable(name)) || ((uintptr_t)type >> 16 && !res_astr_readable(type))) {
         tt_set_last_error(998 /* ERROR_NOACCESS */);
         return NULL;
     }
-    WCHAR *wn = ((uintptr_t)name >> 16) ? tt_acp2w(name, -1) : (WCHAR *)name, *wt = ((uintptr_t)type >> 16) ? tt_acp2w(type, -1) : (WCHAR *)type;
-    HANDLE r = tt_FindResourceExW(h, wt, wn, 0);
-    if ((uintptr_t)name >> 16) free(wn);
+    WCHAR *wt = ((uintptr_t)type >> 16) ? tt_acp2w(type, -1) : (WCHAR *)type;
+    WCHAR *wn = ((uintptr_t)name >> 16) ? tt_acp2w(name, -1) : (WCHAR *)name;
+    if ((((uintptr_t)type >> 16) && !wt) || (((uintptr_t)name >> 16) && !wn)) {
+        if ((uintptr_t)type >> 16) free(wt);
+        if ((uintptr_t)name >> 16) free(wn);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return NULL;
+    }
+    HANDLE r = tt_FindResourceExW(h, wt, wn, lang);
     if ((uintptr_t)type >> 16) free(wt);
+    if ((uintptr_t)name >> 16) free(wn);
     return r;
 }
+static WINAPI HANDLE tt_FindResourceW(HMODULE h, LPCWSTR name, LPCWSTR type) { return tt_FindResourceExW(h, type, name, 0); }
+static WINAPI HANDLE tt_FindResourceA(HMODULE h, LPCSTR name, LPCSTR type) { return tt_FindResourceExA(h, type, name, 0); }
 static WINAPI HANDLE tt_LoadResource(HMODULE h, HANDLE res)
 {
     size_t size = 0;
@@ -1102,7 +1110,7 @@ TT_EXPORTS("kernel32", loader, TT_X(LoadLibraryA), TT_X(LoadLibraryW), TT_X(Load
     TT_X(ResolveDelayLoadedAPI), TT_X(DelayLoadFailureHook), TT_X(GetModuleHandleA), TT_X(GetModuleHandleW), TT_X(GetModuleHandleExA),
     TT_X(GetModuleHandleExW), GPA_EXPORT, TT_X(GetModuleFileNameA), TT_X(GetModuleFileNameW), TT_X(QueryFullProcessImageNameA),
     TT_X(QueryFullProcessImageNameW), TT_X(DisableThreadLibraryCalls), TT_X(RtlPcToFileHeader), TT_X(RtlImageNtHeader), TT_X(FindResourceA),
-    TT_X(FindResourceW), TT_X(FindResourceExW), TT_X(LoadResource), TT_X(LockResource), TT_X(EnumResourceTypesW), TT_X(EnumResourceTypesA),
+    TT_X(FindResourceW), TT_X(FindResourceExA), TT_X(FindResourceExW), TT_X(LoadResource), TT_X(LockResource), TT_X(EnumResourceTypesW), TT_X(EnumResourceTypesA),
     TT_X(EnumResourceNamesW), TT_X(EnumResourceNamesA), TT_X(EnumResourceLanguagesW), TT_X(EnumResourceLanguagesA), TT_X(EnumResourceLanguagesExW),
     TT_X(EnumResourceLanguagesExA), TT_X(SizeofResource), TT_X(FreeResource))
 TT_EXPORTS("ntdll", loader_ntdll, TT_X(LdrUnloadDll), TT_X(LdrFindResource_U), TT_X(LdrFindResourceDirectory_U), TT_X(LdrAccessResource),

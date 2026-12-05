@@ -1216,6 +1216,20 @@ static WINAPI BOOL tt_SetEnvironmentStringsW(LPWSTR env)
     free(old);
     return TRUE;
 }
+static WINAPI BOOL tt_SetEnvironmentStringsA(LPSTR env)
+{
+    if (!env) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::vector<WCHAR> wblock;
+    for (const char *p = env; *p; p += strlen(p) + 1) {
+        WCHAR *w = tt_acp2w(p, -1);
+        if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        size_t n = tt_wcslen(w);
+        wblock.insert(wblock.end(), w, w + n + 1);
+        free(w);
+    }
+    wblock.push_back(0);
+    return tt_SetEnvironmentStringsW(wblock.data());
+}
 static WINAPI BOOL tt_FreeEnvironmentStringsA(LPSTR p) { free(p); return TRUE; }
 static WINAPI BOOL tt_FreeEnvironmentStringsW(LPWSTR p) { free(p); return TRUE; }
 /* RtlExpandEnvironmentStrings: the size needed (with the NUL). What fits of the result is copied: text
@@ -1305,6 +1319,7 @@ static WINAPI void tt_GetStartupInfoW(STARTUPINFOA *si) { tt_GetStartupInfoA(si)
 
 TT_EXPORTS("kernel32", process_env, TT_X(GetEnvironmentVariableA), TT_X(GetEnvironmentVariableW), TT_X(SetEnvironmentVariableA),
     TT_X(SetEnvironmentVariableW), TT_X(GetEnvironmentStringsA), TT_X(GetEnvironmentStringsW),
-    { "GetEnvironmentStrings", (void *)tt_GetEnvironmentStringsA }, TT_X(FreeEnvironmentStringsA), TT_X(FreeEnvironmentStringsW), TT_X(SetEnvironmentStringsW),
+    { "GetEnvironmentStrings", (void *)tt_GetEnvironmentStringsA }, TT_X(FreeEnvironmentStringsA), TT_X(FreeEnvironmentStringsW),
+    TT_X(SetEnvironmentStringsA), TT_X(SetEnvironmentStringsW),
     TT_X(ExpandEnvironmentStringsA), TT_X(ExpandEnvironmentStringsW), TT_X(GetCommandLineA), TT_X(GetCommandLineW), TT_X(GetStartupInfoA),
     TT_X(GetStartupInfoW))

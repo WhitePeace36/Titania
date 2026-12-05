@@ -620,6 +620,30 @@ static WINAPI DWORD tt_BuildSecurityDescriptorW(TRUSTEE_W_ *owner, TRUSTEE_W_ *g
     *out = b; *size = n;
     return 0;
 }
+static WINAPI DWORD tt_BuildSecurityDescriptorA(TRUSTEE_W_ *owner, TRUSTEE_W_ *group, ULONG nacc, EXPLICIT_ACCESS_W_ *acc,
+                                                 ULONG naud, EXPLICIT_ACCESS_W_ *aud, SD_ *old, ULONG *size, void **out)
+{
+    if (!size || !out || (nacc && !acc) || (naud && !aud)) return ERROR_INVALID_PARAMETER;
+    std::vector<WCHAR *> names;
+    auto conv = [&](TRUSTEE_W_ &t) -> bool {
+        if (t.TrusteeForm != TRUSTEE_IS_NAME || !t.ptstrName) return true;
+        WCHAR *w = tt_acp2w((const char *)t.ptstrName, -1);
+        if (!w) return false;
+        t.ptstrName = w;
+        names.push_back(w);
+        return true;
+    };
+    TRUSTEE_W_ ow = {}, gr = {};
+    if (owner) { ow = *owner; if (!conv(ow)) { for (WCHAR *x : names) free(x); return ERROR_NOT_ENOUGH_MEMORY; } }
+    if (group) { gr = *group; if (!conv(gr)) { for (WCHAR *x : names) free(x); return ERROR_NOT_ENOUGH_MEMORY; } }
+    std::vector<EXPLICIT_ACCESS_W_> wacc(acc, acc + nacc), waud(aud, aud + naud);
+    for (EXPLICIT_ACCESS_W_ &e : wacc) if (!conv(e.Trustee)) { for (WCHAR *x : names) free(x); return ERROR_NOT_ENOUGH_MEMORY; }
+    for (EXPLICIT_ACCESS_W_ &e : waud) if (!conv(e.Trustee)) { for (WCHAR *x : names) free(x); return ERROR_NOT_ENOUGH_MEMORY; }
+    DWORD r = tt_BuildSecurityDescriptorW(owner ? &ow : NULL, group ? &gr : NULL,
+                                          nacc, nacc ? wacc.data() : NULL, naud, naud ? waud.data() : NULL, old, size, out);
+    for (WCHAR *x : names) free(x);
+    return r;
+}
 
 /* the A forms: names converted, SIDs passed through (TRUSTEE_A has the same layout) */
 static WINAPI DWORD tt_SetEntriesInAclA(ULONG n, EXPLICIT_ACCESS_W_ *entries, ACL_ *old, ACL_ **out)
@@ -701,7 +725,7 @@ TT_EXPORTS("advapi32", security_aclapi, TT_X(GetSecurityDescriptorSacl), TT_X(Ge
     TT_X(GetSecurityDescriptorControl), TT_X(SetSecurityDescriptorControl), TT_X(MakeSelfRelativeSD), TT_X(BuildTrusteeWithSidW),
     TT_X(BuildTrusteeWithNameW), TT_X(BuildExplicitAccessWithNameW), TT_X(GetTrusteeFormW), TT_X(GetTrusteeNameW), TT_X(BuildTrusteeWithSidA),
     TT_X(BuildTrusteeWithNameA), TT_X(BuildExplicitAccessWithNameA), TT_X(GetTrusteeFormA), TT_X(GetTrusteeNameA), TT_X(GetTrusteeTypeW),
-    TT_X(GetTrusteeTypeA), TT_X(BuildSecurityDescriptorW), TT_X(GetSecurityDescriptorDacl), TT_X(GetAclInformation), TT_X(MakeAbsoluteSD),
+    TT_X(GetTrusteeTypeA), TT_X(BuildSecurityDescriptorA), TT_X(BuildSecurityDescriptorW), TT_X(GetSecurityDescriptorDacl), TT_X(GetAclInformation), TT_X(MakeAbsoluteSD),
     TT_X(GetExplicitEntriesFromAclW), { "GetExplicitEntriesFromAclA", (void *)tt_GetExplicitEntriesFromAclW },   /* SID trustees only: the same layout */
     TT_X(ConvertSecurityDescriptorToStringSecurityDescriptorW), TT_X(ConvertSecurityDescriptorToStringSecurityDescriptorA), TT_X(SetEntriesInAclW),
     TT_X(SetEntriesInAclA), TT_X(GetEffectiveRightsFromAclW), TT_X(GetEffectiveRightsFromAclA), TT_X(GetWindowsAccountDomainSid))

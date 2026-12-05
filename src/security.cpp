@@ -846,6 +846,16 @@ static WINAPI BOOL tt_LookupPrivilegeNameW(const WCHAR *sys, const DWORD *luid, 
     *len = l;
     return TRUE;
 }
+static WINAPI BOOL tt_LookupPrivilegeNameA(const char *sys, const DWORD *luid, char *name, DWORD *len)
+{
+    (void)sys;
+    if (!luid || !len || luid[1] || luid[0] < 2 || luid[0] >= sizeof priv_names / sizeof priv_names[0]) { tt_set_last_error(1313); return FALSE; }
+    const char *n = priv_names[luid[0]]; DWORD l = (DWORD)strlen(n);
+    if (*len < l + 1 || !name) { *len = l + 1; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    memcpy(name, n, l + 1);
+    *len = l;
+    return TRUE;
+}
 /* is a privilege (by LUID) held and enabled in the effective token (the thread's, else the process's) */
 bool tt_privilege_enabled(DWORD luid)
 {
@@ -1035,7 +1045,7 @@ static WINAPI BOOL tt_ConvertSidToStringSidA(const void *s, char **out)
 TT_EXPORTS("advapi32", security_security, TT_X(ImpersonateAnonymousToken), TT_X(ImpersonateNamedPipeClient), TT_X(OpenProcessToken),
     TT_X(OpenThreadToken), TT_X(DuplicateTokenEx), TT_X(DuplicateToken), TT_X(ImpersonateSelf), TT_X(RevertToSelf), TT_X(SetThreadToken),
     TT_X(ImpersonateLoggedOnUser), TT_X(GetTokenInformation), TT_X(SetTokenInformation), TT_X(CheckTokenMembership),
-    TT_X(LookupPrivilegeValueW), TT_X(LookupPrivilegeValueA), TT_X(LookupPrivilegeNameW), TT_X(AdjustTokenPrivileges), TT_X(PrivilegeCheck),
+    TT_X(LookupPrivilegeValueW), TT_X(LookupPrivilegeValueA), TT_X(LookupPrivilegeNameA), TT_X(LookupPrivilegeNameW), TT_X(AdjustTokenPrivileges), TT_X(PrivilegeCheck),
     TT_X(AllocateAndInitializeSid), TT_X(FreeSid), TT_X(InitializeSid), TT_X(GetSidLengthRequired), TT_X(GetLengthSid), TT_X(IsValidSid),
     TT_X(EqualSid), TT_X(EqualPrefixSid), TT_X(CopySid), TT_X(GetSidSubAuthority), TT_X(GetSidSubAuthorityCount), TT_X(GetSidIdentifierAuthority),
     TT_X(IsWellKnownSid), TT_X(CreateWellKnownSid), TT_X(ConvertSidToStringSidW), TT_X(ConvertSidToStringSidA))

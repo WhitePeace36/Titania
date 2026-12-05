@@ -484,11 +484,21 @@ static WINAPI BOOL tt_IsWindowArranged(HWND h) { (void)h; return FALSE; }
 /* OEM code page conversions: ASCII passes through, the rest becomes '?' (CP437 tables are not built in) */
 /* DDE: no other DDE applications exist */
 static WINAPI UINT tt_DdeInitializeW(DWORD *inst, void *cb, DWORD cmd, DWORD res) { (void)cb; (void)cmd; (void)res; if (!inst) return 0x4006; /* DMLERR_INVALIDPARAMETER */ *inst = 1; return 0; }
+static WINAPI UINT tt_DdeInitializeA(DWORD *inst, void *cb, DWORD cmd, DWORD res) { return tt_DdeInitializeW(inst, cb, cmd, res); }
 static WINAPI BOOL tt_DdeUninitialize(DWORD inst) { (void)inst; return TRUE; }
 static WINAPI HANDLE tt_DdeConnect(DWORD inst, HANDLE svc, HANDLE topic, void *cc) { (void)inst; (void)svc; (void)topic; (void)cc; return nullptr; }
 static WINAPI BOOL tt_DdeDisconnect(HANDLE c) { (void)c; return FALSE; }
 static WINAPI UINT tt_DdeGetLastError(DWORD inst) { (void)inst; return 0x400A; /* DMLERR_NO_CONV_ESTABLISHED */ }
 static WINAPI HANDLE tt_DdeCreateStringHandleW(DWORD inst, LPCWSTR s, int cp) { (void)inst; (void)cp; return s ? (HANDLE)(uintptr_t)0xDDE1 : nullptr; }
+static WINAPI HANDLE tt_DdeCreateStringHandleA(DWORD inst, LPCSTR s, int cp)
+{
+    if (!s || (cp && cp != 1004 /* CP_WINANSI */)) return nullptr;
+    WCHAR *w = tt_acp2w(s, -1);
+    if (!w) return nullptr;
+    HANDLE h = tt_DdeCreateStringHandleW(inst, w, 1200 /* CP_WINUNICODE */);
+    free(w);
+    return h;
+}
 static WINAPI BOOL tt_DdeFreeStringHandle(DWORD inst, HANDLE h) { (void)inst; (void)h; return TRUE; }
 static WINAPI HANDLE tt_DdeClientTransaction(void *data, DWORD n, HANDLE conv, HANDLE item, UINT fmt, UINT type, DWORD timeout, DWORD *result)
 { (void)data; (void)n; (void)conv; (void)item; (void)fmt; (void)type; (void)timeout; if (result) *result = 0; return nullptr; }
@@ -534,5 +544,6 @@ TT_EXPORTS("user32", user32_ext,
     TT_X(GetPointerFrameTouchInfoHistory), TT_X(GetPointerFramePenInfoHistory), TT_X(GetTouchInputInfo), TT_X(GetGestureInfo),
     TT_X(GetGestureExtraArgs), TT_X(CloseGestureInfoHandle), TT_X(SetGestureConfig), TT_X(GetGestureConfig), TT_X(RegisterTouchWindow), TT_X(UnregisterTouchWindow), TT_X(IsTouchWindow), TT_X(GetWindowDisplayAffinity), TT_X(SetWindowDisplayAffinity),
     TT_X(GetWindowRgn), TT_X(GetWindowRgnBox), TT_X(IsWindowArranged),
-    TT_X(DdeInitializeW), TT_X(DdeUninitialize), TT_X(DdeConnect), TT_X(DdeDisconnect), TT_X(DdeGetLastError), TT_X(DdeCreateStringHandleW),
+    TT_X(DdeInitializeW), TT_X(DdeInitializeA), TT_X(DdeUninitialize), TT_X(DdeConnect), TT_X(DdeDisconnect), TT_X(DdeGetLastError),
+    TT_X(DdeCreateStringHandleW), TT_X(DdeCreateStringHandleA),
     TT_X(DdeFreeStringHandle), TT_X(DdeClientTransaction), TT_X(PrintWindow))
