@@ -8,6 +8,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -74,12 +75,11 @@ struct neigh_row {
 };
 
 struct snmp_vals {
-    std::vector<std::pair<std::string, uint64_t>> v;
+    std::unordered_map<std::string, uint64_t> m;
     uint64_t operator[](const char *k) const
     {
-        for (const auto &p : v)
-            if (p.first == k) return p.second;
-        return 0;
+        auto it = m.find(k);
+        return it != m.end() ? it->second : 0;
     }
 };
 

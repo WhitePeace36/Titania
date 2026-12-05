@@ -73,6 +73,8 @@ struct {
     int (*get_error)(void *); void (*set_error)(void *, int);   /* X509_STORE_CTX_get_error/set_error */
     void *(*get_cert_store)(void *); void *(*d2i_x509)(void *, const unsigned char **, long);   /* SSL_CTX_get_cert_store, d2i_X509 */
     int (*store_add_cert)(void *, void *); void (*x509_free)(void *);                          /* X509_STORE_add_cert, X509_free */
+    void *roots[8];
+    int nroots;
     bool ok;
     /* the peer of a connection (tt_http_tls): SSL_get1_peer_certificate, SSL_get_peer_cert_chain, OPENSSL_sk_num/_value,
      * i2d_X509, SSL_version, SSL_get_current_cipher, SSL_CIPHER_get_bits; the suite id and name need 1.1.1 */
@@ -98,6 +100,15 @@ void ossl_load(void)
     *(void **)&ossl.store_add_cert = dlsym(cu.lib, "X509_STORE_add_cert");
     *(void **)&ossl.x509_free = dlsym(cu.lib, "X509_free");
     ossl.ok = ossl.ctx_set_verify && ossl.get_error && ossl.set_error && ossl.get_cert_store && ossl.d2i_x509 && ossl.store_add_cert && ossl.x509_free;
+    if (ossl.ok) {
+        /* Parse Microsoft's roots once at init so ossl_ctx_fn avoids per-handshake DER decoding. */
+        const unsigned char *ders[8]; size_t lens[8];
+        int n = tt_windows_root_ders(ders, lens, 8);
+        for (int i = 0; i < n; i++) {
+            const unsigned char *p = ders[i];
+            if (void *x = ossl.d2i_x509(nullptr, &p, (long)lens[i])) ossl.roots[ossl.nroots++] = x;
+        }
+    }
     *(void **)&ossl.peer_cert = dlsym(cu.lib, "SSL_get1_peer_certificate");   /* 3.0; before: the same under the old name */
     if (!ossl.peer_cert) *(void **)&ossl.peer_cert = dlsym(cu.lib, "SSL_get_peer_certificate");
     *(void **)&ossl.peer_chain = dlsym(cu.lib, "SSL_get_peer_cert_chain");
@@ -136,15 +147,10 @@ CURLcode ossl_ctx_fn(CURL *, void *ctx, void *parm)
 {
     static int (*const cbs[8])(int, void *) = { ossl_verify<0>, ossl_verify<1>, ossl_verify<2>, ossl_verify<3>,
                                                 ossl_verify<4>, ossl_verify<5>, ossl_verify<6>, ossl_verify<7> };
-    /* Microsoft's roots, as in Windows' Root store (src/crypt32.cpp): Microsoft's update servers chain to them
-     * (EdgeUpdate's msedge.api.cdp.microsoft.com under Microsoft Root Certificate Authority 2011) */
-    const unsigned char *ders[8]; size_t lens[8];
-    int n = tt_windows_root_ders(ders, lens, 8);
+    /* Microsoft's roots, as in Windows' Root store (src/crypt32.cpp): parsed once in ossl_load() */
     if (void *st = ossl.get_cert_store(ctx))
-        for (int i = 0; i < n; i++) {
-            const unsigned char *p = ders[i];
-            if (void *x = ossl.d2i_x509(nullptr, &p, (long)lens[i])) { ossl.store_add_cert(st, x); ossl.x509_free(x); }
-        }
+        for (int i = 0; i < ossl.nroots; i++)
+            ossl.store_add_cert(st, ossl.roots[i]);
     if ((uintptr_t)parm & 7) ossl.ctx_set_verify(ctx, 1 /* SSL_VERIFY_PEER */, cbs[(uintptr_t)parm & 7]);
     return CURLE_OK;
 }

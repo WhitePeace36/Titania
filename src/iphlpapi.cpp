@@ -99,9 +99,23 @@ void gateways(std::vector<ifc> &list)
         fclose(f);
     }
 }
+uint64_t ifc_now_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
+pthread_mutex_t ifc_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<ifc> ifc_cache_list;
+uint64_t ifc_cache_ms = 0;
+uint32_t ifc_dirty_gen = 1, ifc_clean_gen = 0;
+void ifc_cache_invalidate() { __atomic_add_fetch(&ifc_dirty_gen, 1, __ATOMIC_RELEASE); }
 }
 std::vector<ifc> tt_net::interfaces()
 {
+    constexpr uint64_t IFC_TTL_MS = 250;
+    {
+        tt::ScopedLock l(ifc_cache_lock);
+        uint32_t dg = __atomic_load_n(&ifc_dirty_gen, __ATOMIC_ACQUIRE);
+        if (ifc_cache_ms && ifc_clean_gen == dg && ifc_now_ms() - ifc_cache_ms < IFC_TTL_MS)
+            return ifc_cache_list;
+    }
+    uint32_t target = __atomic_load_n(&ifc_dirty_gen, __ATOMIC_ACQUIRE);
     std::vector<ifc> list;
     struct if_nameindex *ni = if_nameindex();
     for (struct if_nameindex *p = ni; p && p->if_index; p++) {
@@ -134,6 +148,13 @@ std::vector<ifc> tt_net::interfaces()
         freeifaddrs(ifs);
     }
     gateways(list);
+    {
+        tt::ScopedLock l(ifc_cache_lock);
+        ifc_cache_list = list;
+        uint64_t now = ifc_now_ms();
+        ifc_cache_ms = now ? now : 1;
+        ifc_clean_gen = target;
+    }
     return list;
 }
 std::vector<sockaddr_storage> tt_net::dns_servers()
@@ -939,6 +960,7 @@ WINAPI DWORD monitor(void *)
         std::vector<link_change> links; std::vector<addr_change> addrs, refreshed;
         for (nlmsghdr *h = (nlmsghdr *)buf; NLMSG_OK(h, (unsigned)n); h = NLMSG_NEXT(h, n)) {
             if ((h->nlmsg_type == RTM_NEWLINK || h->nlmsg_type == RTM_DELLINK) && h->nlmsg_len >= NLMSG_LENGTH(sizeof(ifinfomsg))) {
+                ifc_cache_invalidate();
                 const ifinfomsg *ifi = (const ifinfomsg *)NLMSG_DATA(h);
                 unsigned idx = (unsigned)ifi->ifi_index, f = ifi->ifi_flags & mask;
                 auto it = state.find(idx);
@@ -954,6 +976,7 @@ WINAPI DWORD monitor(void *)
                 else if (it->second != f) { it->second = f; links.push_back({ idx, 0 /* MibParameterNotification */ }); }
             }
             if ((h->nlmsg_type == RTM_NEWADDR || h->nlmsg_type == RTM_DELADDR) && h->nlmsg_len >= NLMSG_LENGTH(sizeof(ifaddrmsg))) {
+                ifc_cache_invalidate();
                 const ifaddrmsg *ia = (const ifaddrmsg *)NLMSG_DATA(h);
                 addr_change c = { ia->ifa_index, h->nlmsg_type == RTM_NEWADDR ? 1 : 2, {} };
                 int len = (int)IFA_PAYLOAD(h);
@@ -1827,6 +1850,7 @@ static WINAPI DWORD tt_GetIpInterfaceEntry(IPIFROW *row)
 snmp_vals tt_net::read_snmp()
 {
     snmp_vals out;
+    out.m.reserve(256);
     FILE *f = fopen("/proc/net/snmp", "r");
     if (f) {
         char names[4096], vals[4096];
@@ -1834,14 +1858,18 @@ snmp_vals tt_net::read_snmp()
             char *sn, *sv;
             char *n = strtok_r(names, " \n", &sn), *v = strtok_r(vals, " \n", &sv);   /* "Ip:" on both lines */
             if (!n || !v) continue;
-            std::string prefix(n, strlen(n) - 1);
-            while ((n = strtok_r(nullptr, " \n", &sn)) && (v = strtok_r(nullptr, " \n", &sv))) out.v.push_back({ prefix + "." + n, (uint64_t)strtoll(v, nullptr, 10) });
+            size_t plen = strlen(n);
+            if (!plen) continue;
+            std::string prefix(n, plen - 1);
+            prefix.push_back('.');
+            while ((n = strtok_r(nullptr, " \n", &sn)) && (v = strtok_r(nullptr, " \n", &sv)))
+                out.m.emplace(prefix + n, (uint64_t)strtoll(v, nullptr, 10));
         }
         fclose(f);
     }
     if ((f = fopen("/proc/net/snmp6", "r"))) {
         char k[128]; unsigned long long v;
-        while (fscanf(f, "%127s %llu", k, &v) == 2) out.v.push_back({ k, v });
+        while (fscanf(f, "%127s %llu", k, &v) == 2) out.m.emplace(k, (uint64_t)v);
         fclose(f);
     }
     return out;
@@ -2300,13 +2328,14 @@ echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage
         close(s); return r;
     }
     r.status = IP_REQ_TIMED_OUT_;
+    std::vector<uint8_t> buf(70000);   /* heap-allocated: avoid 70 KiB on guest thread stack */
     for (;;) {
         uint64_t el = now_ms() - t0;
         if (el >= timeout) break;
         pollfd p = { s, POLLIN | POLLERR, 0 };
         if (poll(&p, 1, (int)(timeout - el)) <= 0) continue;
-        uint8_t buf[70000]; alignas(16) char ctl[512]; sockaddr_storage from;
-        iovec v = { buf, sizeof buf };
+        alignas(16) char ctl[512]; sockaddr_storage from;
+        iovec v = { buf.data(), buf.size() };
         msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1; m.msg_name = &from; m.msg_namelen = sizeof from; m.msg_control = ctl; m.msg_controllen = sizeof ctl;
         if (p.revents & POLLERR) {   /* an ICMP error for our request (unreachable, TTL exceeded) */
             if (recvmsg(s, &m, MSG_ERRQUEUE | MSG_DONTWAIT) >= 0)
@@ -2324,8 +2353,8 @@ echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage
         }
         ssize_t n = recvmsg(s, &m, MSG_DONTWAIT);
         if (n < 0) continue;
-        uint8_t *icmp = buf; ssize_t ilen = n;
-        if (raw && fam == AF_INET) { int hl = (buf[0] & 15) * 4; icmp = buf + hl; ilen = n - hl; if (n >= 9) r.ttl = buf[8]; }
+        uint8_t *icmp = buf.data(); ssize_t ilen = n;
+        if (raw && fam == AF_INET) { int hl = (buf[0] & 15) * 4; icmp = buf.data() + hl; ilen = n - hl; if (n >= 9) r.ttl = buf[8]; }
         if (ilen < 8 || icmp[0] != (fam == AF_INET ? 0 : 129)) continue;   /* echo reply */
         uint16_t rseq; memcpy(&rseq, icmp + 6, 2);
         uint16_t rid; memcpy(&rid, icmp + 4, 2);

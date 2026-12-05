@@ -165,6 +165,23 @@ struct LogFile {
         log = name;
         std::string path = path_of(log);
         for (int tries = 0; tries < 8; tries++) {
+            if (!exclusive && !writer) {
+                /* Read-only fast path: O_RDONLY + LOCK_SH allows concurrent readers without serializing on LOCK_EX. */
+                fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+                if (fd >= 0) {
+                    while (flock(fd, LOCK_SH) < 0 && errno == EINTR) {}
+                    struct stat st, ps;
+                    if (fstat(fd, &st) || stat(path.c_str(), &ps) || st.st_ino != ps.st_ino) { close(); continue; }
+                    if (st.st_size > 0) {
+                        if (!pread_all(fd, &h, sizeof h, 0) || !header_ok(h, (uint64_t)st.st_size)) { close(); err = ERROR_EVENTLOG_FILE_CORRUPT_; return false; }
+                        return true;
+                    }
+                    close();   /* empty file: fall through to initialize header once under LOCK_EX */
+                } else if (errno != ENOENT) {
+                    err = ERROR_ACCESS_DENIED;
+                    return false;
+                }
+            }
             fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
             if (fd < 0) { err = ERROR_ACCESS_DENIED; return false; }
             while (flock(fd, LOCK_EX) < 0 && errno == EINTR) {}
@@ -256,13 +273,15 @@ struct LogFile {
             if (retention == 0xFFFFFFFF || (retention && now - r.TimeWritten < retention)) return ERROR_LOG_FILE_FULL_;
             n.StartOffset += (DWORD)old.size(); n.OldestRecordNumber++;
         }
-        if (n.StartOffset - 48 > max / 4 || n.StartOffset == n.EndOffset) {   /* reclaim the front */
+        if (n.StartOffset > 48 && (n.StartOffset - 48 > max / 4 || n.StartOffset == n.EndOffset)) {   /* reclaim the front */
             DWORD live = n.EndOffset - n.StartOffset;
-            std::vector<uint8_t> buf(1 << 20);
-            for (DWORD d = 0; d < live;) {
-                DWORD k = live - d < buf.size() ? live - d : (DWORD)buf.size();
-                if (!pread_all(fd, buf.data(), k, n.StartOffset + d) || !pwrite_all(fd, buf.data(), k, 48 + d)) return ERROR_LOG_FILE_FULL_;
-                d += k;
+            if (live) {
+                std::vector<uint8_t> buf(live < (1u << 20) ? live : (1u << 20));
+                for (DWORD d = 0; d < live;) {
+                    DWORD k = live - d < buf.size() ? live - d : (DWORD)buf.size();
+                    if (!pread_all(fd, buf.data(), k, n.StartOffset + d) || !pwrite_all(fd, buf.data(), k, 48 + d)) return ERROR_LOG_FILE_FULL_;
+                    d += k;
+                }
             }
             n.StartOffset = 48; n.EndOffset = 48 + live;
         }

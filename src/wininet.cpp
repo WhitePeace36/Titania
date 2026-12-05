@@ -762,7 +762,7 @@ template <class C> static BOOL create_url(url_components<C> *uc, DWORD flags, C 
     std::vector<C> w;
     if (sizeof(C) == 1) { std::string a = ua8(u); w.assign(a.begin(), a.end()); }
     else { tt::U16 x(u.c_str()); for (const WCHAR *q = x.c_str(); q && *q; q++) w.push_back((C)*q); }
-    if (!out || *len < w.size() + 1) { *len = (DWORD)((w.size() + 1) * (sizeof(C) == 1 ? 1 : 2)); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!out || *len < w.size() + 1) { *len = (DWORD)(w.size() + 1); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     for (size_t i = 0; i < w.size(); i++) out[i] = w[i];
     out[w.size()] = 0; *len = (DWORD)w.size();
     return TRUE;
@@ -792,7 +792,7 @@ template <class C> static BOOL get_cookie(const std::string &url, const std::str
     if (v.empty()) { tt_set_last_error(ERROR_NO_MORE_ITEMS); return FALSE; }
     std::vector<C> w;
     if (sizeof(C) == 1) { std::string a = ua8(v); w.assign(a.begin(), a.end()); } else { tt::U16 x(v.c_str()); for (const WCHAR *q = x.c_str(); q && *q; q++) w.push_back((C)*q); }
-    if (!out) { *len = (DWORD)((w.size() + 1) * sizeof(C)); return TRUE; }
+    if (!out) { *len = (DWORD)(w.size() + 1); return TRUE; }
     if (*len < w.size() + 1) { *len = (DWORD)(w.size() + 1); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     for (size_t i = 0; i < w.size(); i++) out[i] = w[i];
     out[w.size()] = 0; *len = (DWORD)w.size();
