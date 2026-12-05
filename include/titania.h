@@ -502,6 +502,10 @@ fault:
 }
 bool tt_mem_readable(const void *p, size_t n);   /* probes without faulting (process_vm_readv) */
 bool tt_mem_writable(void *p, size_t n);         /* the same for writing (a byte per page read and written back) */
+/* page-wise guest string probing (1 tt_mem_readable call per 4 KiB page; safe_util.cpp):
+ * unit is 1 (char) or 2 (WCHAR); writes the length in units (at most max) to *len if non-NULL */
+bool tt_safe_strnlen(const void *p, size_t unit, size_t max, size_t *len);
+static inline bool tt_safe_wcsnlen(const WCHAR *p, size_t max, size_t *len) { return tt_safe_strnlen(p, sizeof(WCHAR), max, len); }
 #define TT_X(n) { #n, (void *)tt_##n }
 #define TT_EXPORTS(dllname, tag, ...)                                                     \
     static const tt_export tt_exp_##tag[] = { __VA_ARGS__ };                                 \
@@ -1330,6 +1334,10 @@ void   tt_env_set(const char *name, const char *value);
 extern int tt_argc;
 extern char **tt_argv;
 DWORD tt_errno_to_win(int e);
+/* Atomically write n bytes to path via a random O_EXCL|O_NOFOLLOW temp file in the same directory,
+ * EINTR-safe write loop, optional fsync, close, and rename (unlinks temp and preserves errno on error;
+ * refuses non-regular existing destinations; safe_util.cpp). */
+bool tt_write_file_atomic(const char *path, const void *data, size_t n, unsigned mode = 0644, bool do_fsync = true);
 
 /* ---- misc ---- */
 void tt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -1350,6 +1358,11 @@ void tt_milestone(int kind, const char *what);
 /* CLOCK_MONOTONIC in 100 ns: stops while the host is suspended. The clock of relative waits and of the unbiased
  * interrupt time; also what the compositor (wp_presentation), the Vulkan drivers and the vblank grid count in. */
 uint64_t tt_monotonic_100ns(void);
+/* NT timeout (NULL: infinite, 0: immediate, negative: relative 100 ns, positive: absolute UTC FILETIME) ->
+ * relative nanoseconds (-1: infinite, saturated to INT64_MAX) or milliseconds (INFINITE: infinite/overflow).
+ * Samples CLOCK_REALTIME once and clamps past absolute deadlines to 0 (safe_util.cpp). */
+int64_t tt_nt_timeout_to_rel_ns(const int64_t *timeout);
+DWORD   tt_nt_timeout_to_ms(const int64_t *timeout);
 /* CLOCK_BOOTTIME in 100 ns: CLOCK_MONOTONIC plus the time the host spent suspended, plus
  * tt_suspend_test_ms (TITANIA_TEST_SUSPEND_OFFSET_MS, tests only: a simulated suspend of that many ms and
  * 51 ns, kuser.cpp). */
@@ -1624,4 +1637,142 @@ namespace tt {
 /* zeroed allocation without casts */
 template <typename T> inline T *zalloc(size_t n = 1) { return static_cast<T *>(calloc(n, sizeof(T))); }
 
+/* Checked-overflow integer arithmetic.
+ * *_overflow return true on overflow (matching __builtin_*_overflow).
+ * checked_* return true on success (no overflow) and only update *out on success. */
+template <typename A, typename B, typename R>
+constexpr bool add_overflow(A a, B b, R *out) noexcept { return __builtin_add_overflow(a, b, out); }
+template <typename A, typename B, typename R>
+constexpr bool sub_overflow(A a, B b, R *out) noexcept { return __builtin_sub_overflow(a, b, out); }
+template <typename A, typename B, typename R>
+constexpr bool mul_overflow(A a, B b, R *out) noexcept { return __builtin_mul_overflow(a, b, out); }
+
+template <typename A, typename B, typename R>
+constexpr bool checked_add(A a, B b, R *out) noexcept
+{
+    R tmp{};
+    if (__builtin_add_overflow(a, b, &tmp)) return false;
+    *out = tmp;
+    return true;
+}
+template <typename A, typename B, typename R>
+constexpr bool checked_sub(A a, B b, R *out) noexcept
+{
+    R tmp{};
+    if (__builtin_sub_overflow(a, b, &tmp)) return false;
+    *out = tmp;
+    return true;
+}
+template <typename A, typename B, typename R>
+constexpr bool checked_mul(A a, B b, R *out) noexcept
+{
+    R tmp{};
+    if (__builtin_mul_overflow(a, b, &tmp)) return false;
+    *out = tmp;
+    return true;
+}
+
+/* Bounds-checked, unaligned-safe little-endian binary reader cursor.
+ * All bounds checks use subtraction form (n <= len_ - pos_) so 32-bit size_t/pointer addition
+ * never wraps on i386. */
+class ByteReader {
+    const uint8_t *base_ = nullptr;
+    size_t len_ = 0;
+    size_t pos_ = 0;
+public:
+    ByteReader() noexcept = default;
+    ByteReader(const void *base, size_t len) noexcept
+        : base_(static_cast<const uint8_t *>(base)), len_(base ? len : 0), pos_(0) {}
+
+    const uint8_t *data() const noexcept { return base_; }
+    const uint8_t *cur() const noexcept { return base_ ? base_ + pos_ : nullptr; }
+    size_t size() const noexcept { return len_; }
+    size_t pos() const noexcept { return pos_; }
+    size_t remaining() const noexcept { return len_ - pos_; }
+    bool eof() const noexcept { return pos_ == len_; }
+    bool has(size_t n) const noexcept { return n <= len_ - pos_; }
+
+    bool skip(size_t n) noexcept
+    {
+        if (n > len_ - pos_) return false;
+        pos_ += n;
+        return true;
+    }
+    bool seek(size_t off) noexcept
+    {
+        if (off > len_) return false;
+        pos_ = off;
+        return true;
+    }
+    bool align(size_t a) noexcept
+    {
+        if (a <= 1) return true;
+        size_t rem = pos_ % a;
+        return !rem || skip(a - rem);
+    }
+    const uint8_t *peek_slice(size_t n) const noexcept
+    {
+        if (n > len_ - pos_) return nullptr;
+        return base_ ? base_ + pos_ : nullptr;
+    }
+    const uint8_t *read_slice(size_t n) noexcept
+    {
+        if (n > len_ - pos_) return nullptr;
+        const uint8_t *p = base_ ? base_ + pos_ : nullptr;
+        pos_ += n;
+        return p;
+    }
+    bool read_bytes(void *dst, size_t n) noexcept
+    {
+        if (n > len_ - pos_) return false;
+        if (n) {
+            if (!dst) return false;
+            memcpy(dst, base_ + pos_, n);
+        }
+        pos_ += n;
+        return true;
+    }
+    bool read_u8(uint8_t *out) noexcept { return out && read_bytes(out, 1); }
+    bool read_u16(uint16_t *out) noexcept { return out && read_bytes(out, 2); }
+    bool read_u32(uint32_t *out) noexcept { return out && read_bytes(out, 4); }
+    bool read_u64(uint64_t *out) noexcept { return out && read_bytes(out, 8); }
+    bool read_i32(int32_t *out) noexcept { return out && read_bytes(out, 4); }
+
+    bool sub(size_t n, ByteReader *out) noexcept
+    {
+        if (!out || n > len_ - pos_) return false;
+        *out = ByteReader(base_ ? base_ + pos_ : nullptr, n);
+        pos_ += n;
+        return true;
+    }
+    ByteReader sub(size_t n) noexcept
+    {
+        ByteReader r;
+        sub(n, &r);
+        return r;
+    }
+};
+
+/* Atomic lazy builtin function lookup (acquire/release). The slow path is noinline ms_abi/stdcall
+ * so hot WINAPI callers do not spill xmm6-15 on the fast path. */
+inline __attribute__((noinline)) WINAPI void *builtin_lookup_slow_(void **slot, const char *dll, const char *sym) noexcept
+{
+    void *f = tt_builtin_lookup(dll, sym);
+    __atomic_store_n(slot, f, __ATOMIC_RELEASE);
+    return f;
+}
+template <class FnPtr>
+inline FnPtr builtin_fn(void *&cache, const char *dll, const char *sym) noexcept
+{
+    void *f = __atomic_load_n(&cache, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!f, 0)) f = builtin_lookup_slow_(&cache, dll, sym);
+    return reinterpret_cast<FnPtr>(f);
+}
+
 } /* namespace tt */
+
+#define TT_BUILTIN_FN(dll, sym, ret, ...)                                                         \
+    ([]() noexcept -> ret (WINAPI *)(__VA_ARGS__) {                                               \
+        static void *slot_ = nullptr;                                                             \
+        return ::tt::builtin_fn<ret (WINAPI *)(__VA_ARGS__)>(slot_, (dll), #sym);                 \
+    }())
