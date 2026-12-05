@@ -8,6 +8,7 @@
 #define WIDL_using_Windows_Foundation_Collections
 #define WIDL_using_Windows_Foundation_Numerics
 #define WIDL_using_Windows_Gaming_Input
+#define WIDL_using_Windows_Gaming_Input_Custom
 #define WIDL_using_Windows_Gaming_Input_ForceFeedback
 #define WIDL_using_Windows_Gaming_UI
 #include <windows.h>
@@ -19,9 +20,11 @@
 #include <roapi.h>
 #include <winstring.h>
 #include <windows.gaming.input.h>
+#include <windows.gaming.input.custom.h>
 #include <windows.gaming.input.forcefeedback.h>
 #include <windows.gaming.ui.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -90,7 +93,230 @@ static IRacingWheelStatics *wheels;
 static IRacingWheelStatics2 *wheels2;
 static IFlightStickStatics *sticks;
 static IArcadeStickStatics *arcades;
+static IGameControllerFactoryManagerStatics *fm_statics;
+static IGameControllerFactoryManagerStatics2 *fm_statics2;
 static EventRegistrationToken t_pad_added, t_pad_removed, t_raw_added, t_raw_removed;
+
+/* ------------------------------------------------------------------ custom controller factory mocks */
+
+/* direct custom controller: implements IGameController + IGameControllerInputSink */
+typedef struct {
+    IGameController gc;
+    IGameControllerInputSink sink;
+    volatile LONG refs;
+    volatile LONG resumed_calls, suspended_calls;
+    UINT64 resumed_ts, suspended_ts;
+} CustomCtrl;
+
+static CustomCtrl *ctrl_from_sink(IGameControllerInputSink *s)
+{
+    return (CustomCtrl *)((char *)s - offsetof(CustomCtrl, sink));
+}
+static HRESULT WINAPI cc_qi(IGameController *This, REFIID iid, void **out)
+{
+    CustomCtrl *c = (CustomCtrl *)This;
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IInspectable) || IsEqualGUID(iid, &IID_IGameController)) {
+        InterlockedIncrement(&c->refs);
+        *out = &c->gc;
+        return S_OK;
+    }
+    if (IsEqualGUID(iid, &IID_IGameControllerInputSink)) {
+        InterlockedIncrement(&c->refs);
+        *out = &c->sink;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI cc_addref(IGameController *This) { return InterlockedIncrement(&((CustomCtrl *)This)->refs); }
+static ULONG WINAPI cc_release(IGameController *This) { return InterlockedDecrement(&((CustomCtrl *)This)->refs); }
+static HRESULT WINAPI cc_get_iids(IGameController *This, ULONG *c, IID **g) { (void)This; *c = 0; *g = NULL; return S_OK; }
+static HRESULT WINAPI cc_class_name(IGameController *This, HSTRING *n) { (void)This; return WindowsCreateString(L"Test.CustomCtrl", 15, n); }
+static HRESULT WINAPI cc_trust(IGameController *This, TrustLevel *t) { (void)This; *t = BaseTrust; return S_OK; }
+static HRESULT WINAPI cc_add_ev(IGameController *This, void *h, EventRegistrationToken *t) { (void)This; (void)h; if (t) t->value = 1; return S_OK; }
+static HRESULT WINAPI cc_rem_ev(IGameController *This, EventRegistrationToken t) { (void)This; (void)t; return S_OK; }
+static HRESULT WINAPI cc_get_headset(IGameController *This, IHeadset **v) { (void)This; if (!v) return E_POINTER; *v = NULL; return S_OK; }
+static HRESULT WINAPI cc_get_wireless(IGameController *This, boolean *v) { (void)This; if (!v) return E_POINTER; *v = 0; return S_OK; }
+static HRESULT WINAPI cc_get_user(IGameController *This, __x_ABI_CWindows_CSystem_CIUser **v) { (void)This; if (!v) return E_POINTER; *v = NULL; return S_OK; }
+static IGameControllerVtbl cc_gc_vtbl = {
+    cc_qi, cc_addref, cc_release, cc_get_iids, cc_class_name, cc_trust,
+    (void *)cc_add_ev, cc_rem_ev, (void *)cc_add_ev, cc_rem_ev, (void *)cc_add_ev, cc_rem_ev,
+    cc_get_headset, cc_get_wireless, cc_get_user,
+};
+static HRESULT WINAPI ccs_qi(IGameControllerInputSink *This, REFIID iid, void **out) { return cc_qi(&ctrl_from_sink(This)->gc, iid, out); }
+static ULONG WINAPI ccs_addref(IGameControllerInputSink *This) { return cc_addref(&ctrl_from_sink(This)->gc); }
+static ULONG WINAPI ccs_release(IGameControllerInputSink *This) { return cc_release(&ctrl_from_sink(This)->gc); }
+static HRESULT WINAPI ccs_get_iids(IGameControllerInputSink *This, ULONG *c, IID **g) { return cc_get_iids(&ctrl_from_sink(This)->gc, c, g); }
+static HRESULT WINAPI ccs_class_name(IGameControllerInputSink *This, HSTRING *n) { return cc_class_name(&ctrl_from_sink(This)->gc, n); }
+static HRESULT WINAPI ccs_trust(IGameControllerInputSink *This, TrustLevel *t) { return cc_trust(&ctrl_from_sink(This)->gc, t); }
+static HRESULT WINAPI ccs_resumed(IGameControllerInputSink *This, UINT64 ts)
+{
+    CustomCtrl *c = ctrl_from_sink(This);
+    c->resumed_ts = ts;
+    InterlockedIncrement(&c->resumed_calls);
+    return S_OK;
+}
+static HRESULT WINAPI ccs_suspended(IGameControllerInputSink *This, UINT64 ts)
+{
+    CustomCtrl *c = ctrl_from_sink(This);
+    c->suspended_ts = ts;
+    InterlockedIncrement(&c->suspended_calls);
+    return S_OK;
+}
+static IGameControllerInputSinkVtbl cc_sink_vtbl = {
+    ccs_qi, ccs_addref, ccs_release, ccs_get_iids, ccs_class_name, ccs_trust,
+    ccs_resumed, ccs_suspended,
+};
+
+/* inner-only custom controller: implements IInspectable + IGameControllerInputSink (NO IGameController) */
+typedef struct {
+    IGameControllerInputSink sink;
+    volatile LONG refs;
+    volatile LONG resumed_calls, suspended_calls;
+    UINT64 resumed_ts, suspended_ts;
+} InnerSinkCtrl;
+
+static HRESULT WINAPI is_qi(IGameControllerInputSink *This, REFIID iid, void **out)
+{
+    InnerSinkCtrl *c = (InnerSinkCtrl *)This;
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IInspectable) || IsEqualGUID(iid, &IID_IGameControllerInputSink)) {
+        InterlockedIncrement(&c->refs);
+        *out = &c->sink;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI is_addref(IGameControllerInputSink *This) { return InterlockedIncrement(&((InnerSinkCtrl *)This)->refs); }
+static ULONG WINAPI is_release(IGameControllerInputSink *This) { return InterlockedDecrement(&((InnerSinkCtrl *)This)->refs); }
+static HRESULT WINAPI is_get_iids(IGameControllerInputSink *This, ULONG *c, IID **g) { (void)This; *c = 0; *g = NULL; return S_OK; }
+static HRESULT WINAPI is_class_name(IGameControllerInputSink *This, HSTRING *n) { (void)This; return WindowsCreateString(L"Test.InnerSink", 14, n); }
+static HRESULT WINAPI is_trust(IGameControllerInputSink *This, TrustLevel *t) { (void)This; *t = BaseTrust; return S_OK; }
+static HRESULT WINAPI is_resumed(IGameControllerInputSink *This, UINT64 ts)
+{
+    InnerSinkCtrl *c = (InnerSinkCtrl *)This;
+    c->resumed_ts = ts;
+    InterlockedIncrement(&c->resumed_calls);
+    return S_OK;
+}
+static HRESULT WINAPI is_suspended(IGameControllerInputSink *This, UINT64 ts)
+{
+    InnerSinkCtrl *c = (InnerSinkCtrl *)This;
+    c->suspended_ts = ts;
+    InterlockedIncrement(&c->suspended_calls);
+    return S_OK;
+}
+static IGameControllerInputSinkVtbl inner_sink_vtbl = {
+    is_qi, is_addref, is_release, is_get_iids, is_class_name, is_trust,
+    is_resumed, is_suspended,
+};
+
+typedef struct {
+    ICustomGameControllerFactory iface;
+    volatile LONG refs;
+    volatile LONG create_calls, added_calls, removed_calls;
+    IGameControllerProvider *provider;
+    IGameController *last_added, *last_removed;
+    IInspectable *obj_to_return;   /* NULL when fail_create != 0 */
+    int fail_create;
+    int test_reentrant;
+    int reentrant_ok;
+    int removed_after_suspend;
+    CustomCtrl *direct_ctrl;
+    InnerSinkCtrl *inner_ctrl;
+} CustomFactory;
+
+static HRESULT WINAPI cf_qi(ICustomGameControllerFactory *This, REFIID iid, void **out)
+{
+    CustomFactory *f = (CustomFactory *)This;
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IInspectable) || IsEqualGUID(iid, &IID_ICustomGameControllerFactory)) {
+        InterlockedIncrement(&f->refs);
+        *out = &f->iface;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI cf_addref(ICustomGameControllerFactory *This) { return InterlockedIncrement(&((CustomFactory *)This)->refs); }
+static ULONG WINAPI cf_release(ICustomGameControllerFactory *This) { return InterlockedDecrement(&((CustomFactory *)This)->refs); }
+static HRESULT WINAPI cf_get_iids(ICustomGameControllerFactory *This, ULONG *c, IID **g) { (void)This; *c = 0; *g = NULL; return S_OK; }
+static HRESULT WINAPI cf_class_name(ICustomGameControllerFactory *This, HSTRING *n) { (void)This; return WindowsCreateString(L"Test.CustomFactory", 18, n); }
+static HRESULT WINAPI cf_trust(ICustomGameControllerFactory *This, TrustLevel *t) { (void)This; *t = BaseTrust; return S_OK; }
+static HRESULT WINAPI cf_create(ICustomGameControllerFactory *This, IGameControllerProvider *prov, IInspectable **out)
+{
+    CustomFactory *f = (CustomFactory *)This;
+    InterlockedIncrement(&f->create_calls);
+    if (f->provider) IGameControllerProvider_Release(f->provider);
+    if (prov) IGameControllerProvider_AddRef(prov);
+    f->provider = prov;
+    if (f->test_reentrant && pads) {
+        /* re-entrant call back into WGI while inside CreateGameController must not deadlock */
+        IVectorView_Gamepad *v = NULL;
+        if (IGamepadStatics_get_Gamepads(pads, &v) == S_OK && v) {
+            IVectorView_Gamepad_Release(v);
+            f->reentrant_ok = 1;
+        }
+    }
+    if (f->fail_create) { *out = NULL; return E_FAIL; }
+    IInspectable_AddRef(f->obj_to_return);
+    *out = f->obj_to_return;
+    return S_OK;
+}
+static HRESULT WINAPI cf_added(ICustomGameControllerFactory *This, IGameController *gc)
+{
+    CustomFactory *f = (CustomFactory *)This;
+    if (f->last_added) IGameController_Release(f->last_added);
+    if (gc) IGameController_AddRef(gc);
+    f->last_added = gc;
+    if (f->test_reentrant && fm_statics2 && gc) {
+        /* TryGetFactoryControllerFromGameController must work re-entrantly inside OnGameControllerAdded */
+        IGameController *got = NULL;
+        if (IGameControllerFactoryManagerStatics2_TryGetFactoryControllerFromGameController(fm_statics2, This, gc, &got) == S_OK && got == gc) {
+            IGameController_Release(got);
+            f->reentrant_ok |= 2;
+        }
+    }
+    InterlockedIncrement(&f->added_calls);
+    return S_OK;
+}
+static HRESULT WINAPI cf_removed(ICustomGameControllerFactory *This, IGameController *gc)
+{
+    CustomFactory *f = (CustomFactory *)This;
+    if (f->last_removed) IGameController_Release(f->last_removed);
+    if (gc) IGameController_AddRef(gc);
+    f->last_removed = gc;
+    if (f->direct_ctrl && f->direct_ctrl->suspended_calls == 1) f->removed_after_suspend = 1;
+    if (f->inner_ctrl && f->inner_ctrl->suspended_calls == 1) f->removed_after_suspend = 1;
+    InterlockedIncrement(&f->removed_calls);
+    return S_OK;
+}
+static ICustomGameControllerFactoryVtbl cf_vtbl = {
+    cf_qi, cf_addref, cf_release, cf_get_iids, cf_class_name, cf_trust,
+    cf_create, cf_added, cf_removed,
+};
+
+static CustomCtrl xusb_ctrl = { { &cc_gc_vtbl }, { &cc_sink_vtbl }, 0, 0, 0, 0, 0 };
+static InnerSinkCtrl hwid_pad_inner = { { &inner_sink_vtbl }, 0, 0, 0, 0, 0 };
+static CustomCtrl stick_ctrl = { { &cc_gc_vtbl }, { &cc_sink_vtbl }, 0, 0, 0, 0, 0 };
+static CustomCtrl bogus_ctrl = { { &cc_gc_vtbl }, { &cc_sink_vtbl }, 1, 0, 0, 0, 0 };
+/* sloppy QI mock (ignores iid and always returns This): must not crash FromGameController/TryGetFactoryController */
+static HRESULT WINAPI sloppy_qi(IGameController *This, REFIID iid, void **out) { (void)iid; *out = This; return S_OK; }
+static ULONG WINAPI sloppy_ref(IGameController *This) { (void)This; return 1; }
+static IGameControllerVtbl sloppy_vtbl = {
+    sloppy_qi, sloppy_ref, sloppy_ref, cc_get_iids, cc_class_name, cc_trust,
+    (void *)cc_add_ev, cc_rem_ev, (void *)cc_add_ev, cc_rem_ev, (void *)cc_add_ev, cc_rem_ev,
+    cc_get_headset, cc_get_wireless, cc_get_user,
+};
+static IGameController sloppy_ctrl = { &sloppy_vtbl };
+
+static CustomFactory xusb_factory = { { &cf_vtbl }, 0, 0, 0, 0, NULL, NULL, NULL, (IInspectable *)&xusb_ctrl.gc, 0, 1, 0, 0, &xusb_ctrl, NULL };
+static CustomFactory gip_factory = { { &cf_vtbl }, 0, 0, 0, 0, NULL, NULL, NULL, NULL, 1, 0, 0, 0, NULL, NULL };
+static CustomFactory failing_factory = { { &cf_vtbl }, 0, 0, 0, 0, NULL, NULL, NULL, NULL, 1, 0, 0, 0, NULL, NULL };
+static CustomFactory hwid_pad_factory = { { &cf_vtbl }, 0, 0, 0, 0, NULL, NULL, NULL, (IInspectable *)&hwid_pad_inner.sink, 0, 0, 0, 0, NULL, &hwid_pad_inner };
+static CustomFactory stick_factory = { { &cf_vtbl }, 0, 0, 0, 0, NULL, NULL, NULL, (IInspectable *)&stick_ctrl.gc, 0, 0, 0, 0, &stick_ctrl, NULL };
 
 static void test_activation(void)
 {
@@ -113,6 +339,30 @@ static void test_activation(void)
     CHECK_HR(factory(RuntimeClass_Windows_Gaming_Input_RacingWheel, &IID_IRacingWheelStatics2, (void **)&wheels2), S_OK);
     CHECK_HR(factory(RuntimeClass_Windows_Gaming_Input_FlightStick, &IID_IFlightStickStatics, (void **)&sticks), S_OK);
     CHECK_HR(factory(RuntimeClass_Windows_Gaming_Input_ArcadeStick, &IID_IArcadeStickStatics, (void **)&arcades), S_OK);
+    CHECK_HR(factory(RuntimeClass_Windows_Gaming_Input_Custom_GameControllerFactoryManager, &IID_IGameControllerFactoryManagerStatics, (void **)&fm_statics), S_OK);
+    CHECK_HR(factory(RuntimeClass_Windows_Gaming_Input_Custom_GameControllerFactoryManager, &IID_IGameControllerFactoryManagerStatics2, (void **)&fm_statics2), S_OK);
+    CHECK_HR(factory(RuntimeClass_Windows_Gaming_Input_Custom_GameControllerFactoryManager, &IID_IGamepadStatics, &p), E_NOINTERFACE);
+    CHECK_HR(factory(RuntimeClass_Windows_Gaming_Input_Custom_GameControllerFactoryManager, &IID_IActivationFactory, (void **)&af), S_OK);
+    if (af) {
+        CHECK(class_is((IInspectable *)af, L"Windows.Gaming.Input.Custom.GameControllerFactoryManager"));
+        CHECK(has_iface(af, &IID_IAgileObject) && has_iface(af, &IID_IInspectable) && has_iface(af, &IID_IUnknown));
+        CHECK(has_iface(af, &IID_IGameControllerFactoryManagerStatics) && has_iface(af, &IID_IGameControllerFactoryManagerStatics2));
+        CHECK_HR(IActivationFactory_QueryInterface(af, &IID_IActivationFactory, NULL), E_POINTER);
+        ULONG n = 0; IID *iids = NULL; TrustLevel tl = 7;
+        CHECK_HR(IActivationFactory_GetIids(af, &n, &iids), S_OK);
+        CHECK(n == 3 && iids && IsEqualGUID(&iids[1], &IID_IGameControllerFactoryManagerStatics) && IsEqualGUID(&iids[2], &IID_IGameControllerFactoryManagerStatics2));
+        CoTaskMemFree(iids);
+        CHECK_HR(IActivationFactory_GetTrustLevel(af, &tl), S_OK);
+        CHECK(tl == BaseTrust);
+        insp = (IInspectable *)1;
+        CHECK_HR(IActivationFactory_ActivateInstance(af, &insp), E_NOTIMPL);
+        CHECK(insp == NULL);
+        IActivationFactory_Release(af);
+        af = NULL;
+    }
+    WindowsCreateString(RuntimeClass_Windows_Gaming_Input_Custom_GameControllerFactoryManager, (UINT32)wcslen(RuntimeClass_Windows_Gaming_Input_Custom_GameControllerFactoryManager), &s);
+    CHECK_HR(RoActivateInstance(s, &insp), E_NOTIMPL);
+    WindowsDeleteString(s);
     /* the factory: static classes cannot be activated */
     CHECK_HR(factory(RuntimeClass_Windows_Gaming_Input_Gamepad, &IID_IActivationFactory, (void **)&af), S_OK);
     if (af) {
@@ -200,6 +450,40 @@ static void test_empty_and_events(void)
     CHECK(joyGetPosEx(0, &ji) == JOYERR_UNPLUGGED);
     CHECK(joyGetDevCapsW(0, &jc, sizeof jc) == JOYERR_PARMS);
     CHECK(joyGetPosEx(16, &ji) == JOYERR_PARMS);
+    /* GameControllerFactoryManager: NULL validation and pre-plug custom factory registration */
+    if (fm_statics && fm_statics2) {
+        static const GUID gip_iid = { 0x11223344, 0x5566, 0x7788, { 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01 } };
+        IGameController *out_gc = (IGameController *)1;
+        CHECK_HR(IGameControllerFactoryManagerStatics_RegisterCustomFactoryForGipInterface(fm_statics, NULL, gip_iid), E_INVALIDARG);
+        CHECK_HR(IGameControllerFactoryManagerStatics_RegisterCustomFactoryForHardwareId(fm_statics, NULL, 0x045E, 0x028E), E_INVALIDARG);
+        CHECK_HR(IGameControllerFactoryManagerStatics_RegisterCustomFactoryForXusbType(fm_statics, NULL, XusbDeviceType_Gamepad, XusbDeviceSubtype_Gamepad), E_INVALIDARG);
+        CHECK_HR(IGameControllerFactoryManagerStatics2_TryGetFactoryControllerFromGameController(fm_statics2, NULL, NULL, NULL), E_POINTER);
+        CHECK_HR(IGameControllerFactoryManagerStatics2_TryGetFactoryControllerFromGameController(fm_statics2, NULL, &bogus_ctrl.gc, &out_gc), E_INVALIDARG);
+        CHECK(out_gc == NULL);
+        out_gc = (IGameController *)1;
+        CHECK_HR(IGameControllerFactoryManagerStatics2_TryGetFactoryControllerFromGameController(fm_statics2, &xusb_factory.iface, NULL, &out_gc), E_INVALIDARG);
+        CHECK(out_gc == NULL);
+        out_gc = (IGameController *)1;
+        CHECK_HR(IGameControllerFactoryManagerStatics2_TryGetFactoryControllerFromGameController(fm_statics2, &xusb_factory.iface, &bogus_ctrl.gc, &out_gc), S_OK);
+        CHECK(out_gc == NULL);
+        out_gc = (IGameController *)1;
+        CHECK_HR(IGameControllerFactoryManagerStatics2_TryGetFactoryControllerFromGameController(fm_statics2, &xusb_factory.iface, &sloppy_ctrl, &out_gc), S_OK);
+        CHECK(out_gc == NULL);
+        {
+            IGamepad *sg = (IGamepad *)1;
+            CHECK_HR(IGamepadStatics2_FromGameController(pads2, &sloppy_ctrl, &sg), S_OK);
+            CHECK(sg == NULL);
+        }
+        CHECK_HR(IGameControllerFactoryManagerStatics_RegisterCustomFactoryForXusbType(fm_statics, &xusb_factory.iface, XusbDeviceType_Gamepad, XusbDeviceSubtype_Gamepad), S_OK);
+        CHECK(xusb_factory.refs == 1);
+        /* duplicate registration is idempotent */
+        CHECK_HR(IGameControllerFactoryManagerStatics_RegisterCustomFactoryForXusbType(fm_statics, &xusb_factory.iface, XusbDeviceType_Gamepad, XusbDeviceSubtype_Gamepad), S_OK);
+        CHECK(xusb_factory.refs == 1);
+        CHECK_HR(IGameControllerFactoryManagerStatics_RegisterCustomFactoryForGipInterface(fm_statics, &gip_factory.iface, gip_iid), S_OK);
+        CHECK(gip_factory.refs == 1);
+        CHECK_HR(IGameControllerFactoryManagerStatics_RegisterCustomFactoryForHardwareId(fm_statics, &failing_factory.iface, 0x045E, 0x028E), S_OK);
+        CHECK(failing_factory.refs == 1);
+    }
 }
 
 /* ------------------------------------------------------------------ the gamepad */
@@ -264,6 +548,20 @@ static void test_gamepad(void)
         CHECK(!wireless);
         CHECK_HR(IGameController_get_Headset(gc, &hs), S_OK);
         CHECK(hs == NULL);
+        CHECK_HR(IGameController_get_Headset(gc, NULL), E_POINTER);
+        CHECK(!has_iface(gc, &IID_IHeadset));
+        {
+            Handler hh = { { &h_vtbl } };
+            EventRegistrationToken th1 = { 0 }, th2 = { 0 };
+            CHECK_HR(IGameController_add_HeadsetConnected(gc, NULL, &th1), E_INVALIDARG);
+            CHECK_HR(IGameController_add_HeadsetConnected(gc, (void *)&hh.iface, NULL), E_INVALIDARG);
+            CHECK_HR(IGameController_add_HeadsetConnected(gc, (void *)&hh.iface, &th1), S_OK);
+            CHECK_HR(IGameController_add_HeadsetDisconnected(gc, (void *)&hh.iface, &th2), S_OK);
+            CHECK(hh.refs == 2 && th1.value != th2.value);
+            CHECK_HR(IGameController_remove_HeadsetConnected(gc, th1), S_OK);
+            CHECK_HR(IGameController_remove_HeadsetDisconnected(gc, th2), S_OK);
+            CHECK(hh.refs == 0);
+        }
         CHECK_HR(IGameController_get_IsWireless(gc, NULL), E_POINTER);
         CHECK_HR(IGamepadStatics2_FromGameController(pads2, gc, &from), S_OK);
         CHECK(from == gamepad);
@@ -274,6 +572,112 @@ static void test_gamepad(void)
         IRacingWheel *w = (IRacingWheel *)1;
         CHECK_HR(IRacingWheelStatics2_FromGameController(wheels2, gc, &w), S_OK);
         CHECK(w == NULL);   /* a gamepad is no racing wheel */
+        /* custom factory registered pre-plug: XUSB gamepad matched before GamepadAdded fired */
+        if (fm_statics && fm_statics2) {
+            CHECK(xusb_factory.create_calls == 1 && xusb_factory.added_calls == 1 && xusb_factory.removed_calls == 0);
+            CHECK(xusb_factory.last_added == &xusb_ctrl.gc && xusb_factory.reentrant_ok == 3);
+            CHECK(xusb_ctrl.resumed_calls == 1 && xusb_ctrl.resumed_ts > 0 && xusb_ctrl.suspended_calls == 0);
+            CHECK(failing_factory.create_calls == 1 && failing_factory.added_calls == 0);
+            CHECK(gip_factory.create_calls == 0 && gip_factory.added_calls == 0);
+            if (xusb_factory.provider) {
+                UINT16 pvid = 0, ppid = 0;
+                boolean conn = 0;
+                GameControllerVersionInfo fv = { 9, 9, 9, 9 }, hv = { 9, 9, 9, 9 };
+                CHECK(class_is((IInspectable *)xusb_factory.provider, L"Windows.Gaming.Input.Custom.XusbGameControllerProvider"));
+                CHECK(has_iface(xusb_factory.provider, &IID_IGameControllerProvider) && has_iface(xusb_factory.provider, &IID_IXusbGameControllerProvider));
+                CHECK(!has_iface(xusb_factory.provider, &IID_IHidGameControllerProvider));
+                ULONG ni = 0; IID *iids = NULL; TrustLevel tl = 7;
+                CHECK_HR(IGameControllerProvider_GetIids(xusb_factory.provider, &ni, &iids), S_OK);
+                CHECK(ni == 2 && iids && IsEqualGUID(&iids[0], &IID_IXusbGameControllerProvider) && IsEqualGUID(&iids[1], &IID_IGameControllerProvider));
+                CoTaskMemFree(iids);
+                CHECK_HR(IGameControllerProvider_GetTrustLevel(xusb_factory.provider, &tl), S_OK);
+                CHECK(tl == BaseTrust);
+                CHECK_HR(IGameControllerProvider_get_HardwareVendorId(xusb_factory.provider, &pvid), S_OK);
+                CHECK_HR(IGameControllerProvider_get_HardwareProductId(xusb_factory.provider, &ppid), S_OK);
+                CHECK_HR(IGameControllerProvider_get_IsConnected(xusb_factory.provider, &conn), S_OK);
+                CHECK_HR(IGameControllerProvider_get_FirmwareVersionInfo(xusb_factory.provider, &fv), S_OK);
+                CHECK_HR(IGameControllerProvider_get_HardwareVersionInfo(xusb_factory.provider, &hv), S_OK);
+                CHECK(pvid == 0x045E && ppid == 0x028E && conn == 1);
+                CHECK(fv.Major == 0 && fv.Minor == 0 && fv.Build == 0 && fv.Revision == 0);
+                CHECK(hv.Major == 0 && hv.Minor == 0 && hv.Build == 0 && hv.Revision == 0);
+                CHECK_HR(IGameControllerProvider_get_HardwareVendorId(xusb_factory.provider, NULL), E_POINTER);
+                CHECK_HR(IGameControllerProvider_get_HardwareProductId(xusb_factory.provider, NULL), E_POINTER);
+                CHECK_HR(IGameControllerProvider_get_IsConnected(xusb_factory.provider, NULL), E_POINTER);
+                CHECK_HR(IGameControllerProvider_get_FirmwareVersionInfo(xusb_factory.provider, NULL), E_POINTER);
+                CHECK_HR(IGameControllerProvider_get_HardwareVersionInfo(xusb_factory.provider, NULL), E_POINTER);
+            }
+            IGameController *fgc = NULL;
+            CHECK_HR(IGameControllerFactoryManagerStatics2_TryGetFactoryControllerFromGameController(fm_statics2, &xusb_factory.iface, gc, &fgc), S_OK);
+            CHECK(fgc == &xusb_ctrl.gc);
+            if (fgc) IGameController_Release(fgc);
+            /* passing IRawGameController / IGamepad directly without QI to IGameController */
+            fgc = NULL;
+            CHECK_HR(IGameControllerFactoryManagerStatics2_TryGetFactoryControllerFromGameController(fm_statics2, &xusb_factory.iface, (IGameController *)pad_raw, &fgc), S_OK);
+            CHECK(fgc == &xusb_ctrl.gc);
+            if (fgc) IGameController_Release(fgc);
+            /* non-matching and failed factories return S_OK with NULL */
+            fgc = (IGameController *)1;
+            CHECK_HR(IGameControllerFactoryManagerStatics2_TryGetFactoryControllerFromGameController(fm_statics2, &gip_factory.iface, gc, &fgc), S_OK);
+            CHECK(fgc == NULL);
+            fgc = (IGameController *)1;
+            CHECK_HR(IGameControllerFactoryManagerStatics2_TryGetFactoryControllerFromGameController(fm_statics2, &failing_factory.iface, gc, &fgc), S_OK);
+            CHECK(fgc == NULL);
+            /* FromGameController starting from our custom IGameController */
+            from = NULL;
+            CHECK_HR(IGamepadStatics2_FromGameController(pads2, &xusb_ctrl.gc, &from), S_OK);
+            CHECK(from == gamepad);
+            if (from) IGamepad_Release(from);
+            rfrom = NULL;
+            CHECK_HR(IRawGameControllerStatics_FromGameController(raws, &xusb_ctrl.gc, &rfrom), S_OK);
+            CHECK(rfrom == pad_raw);
+            if (rfrom) IRawGameController_Release(rfrom);
+            /* post-plug HardwareId registration with inner-only sink (tests synchronous attach + wrapper) */
+            CHECK_HR(IGameControllerFactoryManagerStatics_RegisterCustomFactoryForHardwareId(fm_statics, &hwid_pad_factory.iface, 0x045E, 0x028E), S_OK);
+            CHECK(hwid_pad_factory.create_calls == 1 && hwid_pad_factory.added_calls == 1 && hwid_pad_factory.last_added != NULL);
+            CHECK(hwid_pad_inner.resumed_calls == 1 && hwid_pad_inner.resumed_ts > 0 && hwid_pad_inner.suspended_calls == 0);
+            if (hwid_pad_factory.provider) {
+                IHidGameControllerProvider *hp = NULL;
+                UINT16 up = 0, uid = 0;
+                BYTE rbuf[4] = { 0 };
+                CHECK(class_is((IInspectable *)hwid_pad_factory.provider, L"Windows.Gaming.Input.Custom.HidGameControllerProvider"));
+                CHECK(!has_iface(hwid_pad_factory.provider, &IID_IXusbGameControllerProvider));
+                CHECK_HR(IGameControllerProvider_QueryInterface(hwid_pad_factory.provider, &IID_IHidGameControllerProvider, (void **)&hp), S_OK);
+                if (hp) {
+                    CHECK_HR(IHidGameControllerProvider_get_UsagePage(hp, &up), S_OK);
+                    CHECK_HR(IHidGameControllerProvider_get_UsageId(hp, &uid), S_OK);
+                    CHECK(up == 0x0001 && uid == 0x0005);
+                    CHECK_HR(IHidGameControllerProvider_get_UsagePage(hp, NULL), E_POINTER);
+                    CHECK_HR(IHidGameControllerProvider_get_UsageId(hp, NULL), E_POINTER);
+                    CHECK_HR(IHidGameControllerProvider_GetFeatureReport(hp, 0, 4, NULL), E_POINTER);
+                    CHECK_HR(IHidGameControllerProvider_SendFeatureReport(hp, 0, 4, NULL), E_POINTER);
+                    CHECK_HR(IHidGameControllerProvider_SendOutputReport(hp, 0, 4, NULL), E_POINTER);
+                    CHECK_HR(IHidGameControllerProvider_GetFeatureReport(hp, 0, 4, rbuf), E_NOTIMPL);
+                    IHidGameControllerProvider_Release(hp);
+                }
+            }
+            if (hwid_pad_factory.last_added) {
+                boolean ww = 1; IHeadset *whs = (IHeadset *)1;
+                CHECK(class_is((IInspectable *)hwid_pad_factory.last_added, L"Test.InnerSink"));
+                CHECK(has_iface(hwid_pad_factory.last_added, &IID_IGameControllerBatteryInfo) && has_iface(hwid_pad_factory.last_added, &IID_IGameControllerInputSink));
+                CHECK_HR(IGameController_get_IsWireless(hwid_pad_factory.last_added, &ww), S_OK);
+                CHECK(!ww);
+                CHECK_HR(IGameController_get_Headset(hwid_pad_factory.last_added, &whs), S_OK);
+                CHECK(whs == NULL);
+                /* cross-factory lookup: wrapped controller <-> xusb custom controller & builtin gamepad */
+                fgc = NULL;
+                CHECK_HR(IGameControllerFactoryManagerStatics2_TryGetFactoryControllerFromGameController(fm_statics2, &hwid_pad_factory.iface, gc, &fgc), S_OK);
+                CHECK(fgc == hwid_pad_factory.last_added);
+                if (fgc) IGameController_Release(fgc);
+                fgc = NULL;
+                CHECK_HR(IGameControllerFactoryManagerStatics2_TryGetFactoryControllerFromGameController(fm_statics2, &xusb_factory.iface, hwid_pad_factory.last_added, &fgc), S_OK);
+                CHECK(fgc == &xusb_ctrl.gc);
+                if (fgc) IGameController_Release(fgc);
+                from = NULL;
+                CHECK_HR(IGamepadStatics2_FromGameController(pads2, hwid_pad_factory.last_added, &from), S_OK);
+                CHECK(from == gamepad);
+                if (from) IGamepad_Release(from);
+            }
+        }
         IGameController_Release(gc);
     }
     CHECK_HR(IGamepadStatics2_FromGameController(pads2, NULL, &from), E_INVALIDARG);
@@ -728,6 +1132,40 @@ static void test_stick_wheel_winmm(void)
         CHECK(r.Roll == 1.0 && fabs(r.Pitch) < 1e-3 && r.Yaw == 1.0 && r.Throttle == 1.0);
         CHECK_HR(IFlightStick_GetCurrentReading(fs, NULL), E_POINTER);
         test_stick_ff(fs);
+        if (fm_statics && fm_statics2) {
+            /* stick and wheel are not XUSB, so xusb_factory stays at 1 */
+            CHECK(xusb_factory.create_calls == 1);
+            CHECK_HR(IGameControllerFactoryManagerStatics_RegisterCustomFactoryForHardwareId(fm_statics, &stick_factory.iface, 0x046D, 0xC215), S_OK);
+            CHECK(stick_factory.create_calls == 1 && stick_factory.added_calls == 1 && stick_factory.last_added == &stick_ctrl.gc);
+            if (stick_factory.provider) {
+                IHidGameControllerProvider *hp = NULL;
+                UINT16 pvid = 0, ppid = 0, uid = 0;
+                CHECK_HR(IGameControllerProvider_get_HardwareVendorId(stick_factory.provider, &pvid), S_OK);
+                CHECK_HR(IGameControllerProvider_get_HardwareProductId(stick_factory.provider, &ppid), S_OK);
+                CHECK(pvid == 0x046D && ppid == 0xC215);
+                if (IGameControllerProvider_QueryInterface(stick_factory.provider, &IID_IHidGameControllerProvider, (void **)&hp) == S_OK && hp) {
+                    CHECK_HR(IHidGameControllerProvider_get_UsageId(hp, &uid), S_OK);
+                    CHECK(uid == 0x0004);   /* Joystick */
+                    IHidGameControllerProvider_Release(hp);
+                }
+            }
+            IGameController *fgc = NULL;
+            CHECK_HR(IGameControllerFactoryManagerStatics2_TryGetFactoryControllerFromGameController(fm_statics2, &stick_factory.iface, (IGameController *)fs, &fgc), S_OK);
+            CHECK(fgc == &stick_ctrl.gc);
+            if (fgc) IGameController_Release(fgc);
+            if (rw) {
+                fgc = (IGameController *)1;
+                CHECK_HR(IGameControllerFactoryManagerStatics2_TryGetFactoryControllerFromGameController(fm_statics2, &stick_factory.iface, (IGameController *)rw, &fgc), S_OK);
+                CHECK(fgc == NULL);
+            }
+            if (xusb_factory.provider) {
+                IXusbGameControllerProvider *xp = NULL;
+                if (IGameControllerProvider_QueryInterface(xusb_factory.provider, &IID_IXusbGameControllerProvider, (void **)&xp) == S_OK && xp) {
+                    CHECK_HR(IXusbGameControllerProvider_SetVibration(xp, 0.2, 0.1), S_OK);
+                    IXusbGameControllerProvider_Release(xp);
+                }
+            }
+        }
         IFlightStick_Release(fs);
     }
     if (rw) {
@@ -815,6 +1253,43 @@ static void test_unplug(void)
         CHECK_HR(IGamepad_GetCurrentReading(gamepad, &r), S_OK);
         CHECK(r.Buttons == 0 && r.LeftThumbstickX == 0);
     }
+    if (fm_statics2) {
+        CHECK(xusb_ctrl.suspended_calls == 1 && xusb_ctrl.suspended_ts >= xusb_ctrl.resumed_ts);
+        CHECK(xusb_factory.removed_calls == 1 && xusb_factory.last_removed == &xusb_ctrl.gc && xusb_factory.removed_after_suspend == 1);
+        CHECK(hwid_pad_inner.suspended_calls == 1 && hwid_pad_inner.suspended_ts >= hwid_pad_inner.resumed_ts);
+        CHECK(hwid_pad_factory.removed_calls == 1 && hwid_pad_factory.last_removed == hwid_pad_factory.last_added && hwid_pad_factory.removed_after_suspend == 1);
+        CHECK(stick_factory.removed_calls == 0);
+        if (xusb_factory.provider) {
+            boolean conn = 1;
+            CHECK_HR(IGameControllerProvider_get_IsConnected(xusb_factory.provider, &conn), S_OK);
+            CHECK(conn == 0);
+        }
+        if (hwid_pad_factory.provider) {
+            boolean conn = 1;
+            IHidGameControllerProvider *hp = NULL;
+            BYTE rbuf[4] = { 0 };
+            CHECK_HR(IGameControllerProvider_get_IsConnected(hwid_pad_factory.provider, &conn), S_OK);
+            CHECK(conn == 0);
+            if (IGameControllerProvider_QueryInterface(hwid_pad_factory.provider, &IID_IHidGameControllerProvider, (void **)&hp) == S_OK && hp) {
+                CHECK_HR(IHidGameControllerProvider_GetFeatureReport(hp, 0, 4, rbuf), HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED));
+                IHidGameControllerProvider_Release(hp);
+            }
+        }
+        if (stick_factory.provider) {
+            boolean conn = 0;
+            CHECK_HR(IGameControllerProvider_get_IsConnected(stick_factory.provider, &conn), S_OK);
+            CHECK(conn == 1);
+        }
+        IGameController *fgc = (IGameController *)1;
+        CHECK_HR(IGameControllerFactoryManagerStatics2_TryGetFactoryControllerFromGameController(fm_statics2, &xusb_factory.iface, (IGameController *)gamepad, &fgc), S_OK);
+        CHECK(fgc == NULL);
+        /* release our test's saved references to disconnected custom controllers and verify refcounts drop to 0 */
+        if (xusb_factory.last_added) { IGameController_Release(xusb_factory.last_added); xusb_factory.last_added = NULL; }
+        if (xusb_factory.last_removed) { IGameController_Release(xusb_factory.last_removed); xusb_factory.last_removed = NULL; }
+        if (hwid_pad_factory.last_added) { IGameController_Release(hwid_pad_factory.last_added); hwid_pad_factory.last_added = NULL; }
+        if (hwid_pad_factory.last_removed) { IGameController_Release(hwid_pad_factory.last_removed); hwid_pad_factory.last_removed = NULL; }
+        CHECK(xusb_ctrl.refs == 0 && hwid_pad_inner.refs == 0);
+    }
     JOYINFOEX ji = { sizeof ji, JOY_RETURNALL };
     CHECK(joyGetPosEx(0, &ji) == JOYERR_UNPLUGGED);
     CHECK(joyGetPosEx(1, &ji) == JOYERR_NOERROR);   /* the others keep their ids */
@@ -840,6 +1315,12 @@ int main(void)
     } else touch("gi-done");
     if (gamepad) IGamepad_Release(gamepad);
     if (pad_raw) IRawGameController_Release(pad_raw);
+    if (xusb_factory.provider) IGameControllerProvider_Release(xusb_factory.provider);
+    if (hwid_pad_factory.provider) IGameControllerProvider_Release(hwid_pad_factory.provider);
+    if (stick_factory.provider) IGameControllerProvider_Release(stick_factory.provider);
+    if (stick_factory.last_added) IGameController_Release(stick_factory.last_added);
+    if (fm_statics) IGameControllerFactoryManagerStatics_Release(fm_statics);
+    if (fm_statics2) IGameControllerFactoryManagerStatics2_Release(fm_statics2);
     if (!fails) printf("GAMEINPUT OK\n");
     return fails;
 }
