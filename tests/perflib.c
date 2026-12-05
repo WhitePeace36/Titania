@@ -7,6 +7,7 @@
 #include <string.h>
 #include <windows.h>
 #include <perflib.h>
+#include "abi32.h"
 #ifndef PERF_COUNTERSET_SINGLE_INSTANCE   /* older mingw perflib.h */
 #define PERF_COUNTERSET_SINGLE_INSTANCE 0
 #define PERF_COUNTERSET_MULTI_INSTANCES 2
@@ -79,10 +80,8 @@ typedef struct {
     ULONG CounterId;
     ULONG Type;
     ULONGLONG Attrib;
-    ULONG Size;
     ULONG DetailLevel;
-    LONG Scale;
-    ULONG Offset;
+    LONG DefaultScale;
     ULONG BaseCounterId;
     ULONG PerfTimeId;
     ULONG PerfFreqId;
@@ -125,7 +124,7 @@ int main(void)
     t.info.CounterSetGuid = set_guid; t.info.ProviderGuid = prov_guid; t.info.NumCounters = 3; t.info.InstanceType = PERF_COUNTERSET_MULTI_INSTANCES;
     t.counters[0].CounterId = 1; t.counters[0].Type = PERF_COUNTER_COUNTER; t.counters[0].Attrib = PERF_ATTRIB_BY_REFERENCE; t.counters[0].Size = sizeof(void *); t.counters[0].Offset = 0;
     t.counters[1].CounterId = 2; t.counters[1].Type = PERF_COUNTER_RAWCOUNT; t.counters[1].Size = 4; t.counters[1].Offset = 8;
-    t.counters[2].CounterId = 3; t.counters[2].Type = PERF_COUNTER_LARGE_RAWCOUNT; t.counters[2].Size = 8; t.counters[2].Offset = 16;
+    t.counters[2].CounterId = 3; t.counters[2].Type = PERF_COUNTER_LARGE_RAWCOUNT; t.counters[2].Size = 8; t.counters[2].DetailLevel = 100; t.counters[2].Scale = -2; t.counters[2].Offset = 16;
     CHECK_ERR(PerfSetCounterSetInfo(prov, NULL, sizeof t), ERROR_INVALID_PARAMETER);
     CHECK_ERR(PerfSetCounterSetInfo(prov, &t.info, sizeof t.info - 1), ERROR_INVALID_PARAMETER);
     CHECK_ERR(PerfSetCounterSetInfo(prov, &t.info, sizeof t - 1), ERROR_INVALID_PARAMETER);   /* the counters do not fit */
@@ -310,10 +309,11 @@ int main(void)
     }
     free(inst_buf);
 
-    /* PerfQueryCounterSetRegistrationInfo */
+    /* PerfQueryCounterSetRegistrationInfo (H1: Windows 48-byte PERF_COUNTER_REG_INFO ABI) */
+    CHECK(sizeof(PERF_COUNTER_REG_INFO_) == 48);
     DWORD reg_sz = 0;
     CHECK_ERR(pQReg(NULL, &set_guid, 1 /* PERF_REG_COUNTERSET_STRUCT */, 0, NULL, 0, &reg_sz), ERROR_NOT_ENOUGH_MEMORY);
-    CHECK(reg_sz == sizeof(PERF_COUNTERSET_REG_INFO_) + 3 * sizeof(PERF_COUNTER_REG_INFO_));
+    CHECK(reg_sz == sizeof(PERF_COUNTERSET_REG_INFO_) + 3 * 48);
     BYTE *reg_buf = (BYTE *)malloc(reg_sz);
     CHECK_ERR(pQReg(NULL, &set_guid, 1, 0, reg_buf, reg_sz, &reg_sz), ERROR_SUCCESS);
     CHECK(((PERF_COUNTERSET_REG_INFO_ *)reg_buf)->NumCounters == 3);
@@ -321,10 +321,27 @@ int main(void)
     PERF_COUNTER_REG_INFO_ cri = { 0 };
     reg_sz = sizeof cri;
     CHECK_ERR(pQReg(NULL, &set_guid, 2 /* PERF_REG_COUNTER_STRUCT */, 3, (BYTE *)&cri, sizeof cri, &reg_sz), ERROR_SUCCESS);
-    CHECK(cri.CounterId == 3 && cri.Size == 8);
+    CHECK(reg_sz == 48 && cri.CounterId == 3 && cri.Type == PERF_COUNTER_LARGE_RAWCOUNT &&
+          cri.DetailLevel == 100 && cri.DefaultScale == -2 && cri.BaseCounterId == 0xFFFFFFFFu);
     GUID pguid_out = { 0 }; reg_sz = sizeof pguid_out;
     CHECK_ERR(pQReg(NULL, &set_guid, 8 /* PERF_REG_PROVIDER_GUID */, 0, (BYTE *)&pguid_out, sizeof pguid_out, &reg_sz), ERROR_SUCCESS);
     CHECK(!memcmp(&pguid_out, &prov_guid, sizeof prov_guid));
+    /* String registration codes (3 = counterset name, 5 = counter names) */
+    WCHAR cs_name_buf[64] = { 0 };
+    reg_sz = sizeof cs_name_buf;
+    CHECK_ERR(pQReg(NULL, &set_guid, 3, 0, (BYTE *)cs_name_buf, sizeof cs_name_buf, &reg_sz), ERROR_SUCCESS);
+    CHECK(cs_name_buf[0] == L'{');
+    DWORD cname_sz = 0;
+    CHECK_ERR(pQReg(NULL, &set_guid, 5, 0, NULL, 0, &cname_sz), ERROR_NOT_ENOUGH_MEMORY);
+    CHECK(cname_sz > 8);
+    BYTE *cname_buf = (BYTE *)malloc(cname_sz);
+    CHECK_ERR(pQReg(NULL, &set_guid, 5, 0, cname_buf, cname_sz, &cname_sz), ERROR_SUCCESS);
+    free(cname_buf);
+    /* N3: NumCounters == 0 rejected */
+    {
+        PERF_COUNTERSET_INFO empty_cs = { unknown_guid, prov_guid, 0, PERF_COUNTERSET_SINGLE_INSTANCE };
+        CHECK_ERR(PerfSetCounterSetInfo(live_p, &empty_cs, sizeof empty_cs), ERROR_INVALID_PARAMETER);
+    }
 
     /* PerfAddCounters: specific, BY_REFERENCE, wildcard counter, wildcard instance, full wildcard + unknown */
     struct { PERF_COUNTER_IDENTIFIER_ id; WCHAR name[8]; } ci_a2, ci_a1, ci_aw, ci_w3, ci_ww, ci_bad;
@@ -445,7 +462,7 @@ int main(void)
     }
     free(dbuf);
 
-    /* PerfDeleteCounters + PerfCloseQueryHandle */
+    /* PerfDeleteCounters + re-indexed PerfQueryCounterInfo (M3) */
     CHECK_ERR(pDelC(qh, &ci_a2.id, sizeof ci_a2), ERROR_SUCCESS);
     CHECK(ci_a2.id.Status == ERROR_SUCCESS);
     CHECK_ERR(pDelC(qh, &ci_a2.id, sizeof ci_a2), ERROR_SUCCESS);
@@ -453,6 +470,140 @@ int main(void)
     DWORD sz_after = 0;
     CHECK_ERR(pQInfo(qh, NULL, 0, &sz_after), ERROR_NOT_ENOUGH_MEMORY);
     CHECK(sz_after < info_sz);
+    {
+        BYTE *ib2 = (BYTE *)malloc(sz_after);
+        CHECK_ERR(pQInfo(qh, (PERF_COUNTER_IDENTIFIER_ *)ib2, sz_after, &sz_after), ERROR_SUCCESS);
+        DWORD off = 0, idx = 0;
+        while (off < sz_after) {
+            PERF_COUNTER_IDENTIFIER_ *pi = (PERF_COUNTER_IDENTIFIER_ *)(ib2 + off);
+            CHECK(pi->Index == idx);
+            off += pi->Size;
+            idx++;
+        }
+        CHECK(idx == 4);
+        free(ib2);
+    }
+
+    /* Duplicate, invalid counter ID, missing instance name on multi-set (L5) */
+    {
+        struct { PERF_COUNTER_IDENTIFIER_ id; WCHAR name[8]; } ci_t;
+        memcpy(&ci_t, &ci_a1, sizeof ci_t);
+        CHECK_ERR(pAddC(qh, &ci_t.id, sizeof ci_t), ERROR_SUCCESS);
+        CHECK(ci_t.id.Status == ERROR_ALREADY_EXISTS);
+        memcpy(&ci_t, &ci_a1, sizeof ci_t); ci_t.id.CounterId = 999;
+        CHECK_ERR(pAddC(qh, &ci_t.id, sizeof ci_t), ERROR_SUCCESS);
+        CHECK(ci_t.id.Status == 4202 /* ERROR_WMI_ITEMID_NOT_FOUND */);
+        PERF_COUNTER_IDENTIFIER_ ci_noname = { set_guid, 0, sizeof ci_noname, 2, 0xFFFFFFFFu, 0, 0 };
+        CHECK_ERR(pAddC(qh, &ci_noname, sizeof ci_noname), ERROR_SUCCESS);
+        CHECK(ci_noname.Status == 4201 /* ERROR_WMI_INSTANCE_NOT_FOUND */);
+    }
+
+    /* Single-instance query on single_guid (isolo = 555) */
+    {
+        HANDLE q_solo = NULL;
+        CHECK_ERR(pOpenQ(NULL, &q_solo), ERROR_SUCCESS);
+        PERF_COUNTER_IDENTIFIER_ ci_s = { single_guid, 0, sizeof ci_s, 2, 0xFFFFFFFFu, 0, 0 };
+        CHECK_ERR(pAddC(q_solo, &ci_s, sizeof ci_s), ERROR_SUCCESS);
+        CHECK(ci_s.Status == ERROR_SUCCESS && ci_s.Index == 0);
+        DWORD ssz = 0;
+        CHECK_ERR(pQData(q_solo, NULL, 0, &ssz), ERROR_NOT_ENOUGH_MEMORY);
+        BYTE *sb = (BYTE *)malloc(ssz);
+        CHECK_ERR(pQData(q_solo, (PERF_DATA_HEADER_ *)sb, ssz, &ssz), ERROR_SUCCESS);
+        PERF_COUNTER_HEADER_ *chs = (PERF_COUNTER_HEADER_ *)(sb + sizeof(PERF_DATA_HEADER_));
+        PERF_COUNTER_DATA_ *cds = (PERF_COUNTER_DATA_ *)(chs + 1);
+        CHECK(chs->dwStatus == ERROR_SUCCESS && chs->dwType == 1 && *(ULONG *)(cds + 1) == 555);
+        free(sb);
+        CHECK_ERR(pCloseQ(q_solo), ERROR_SUCCESS);
+    }
+
+    /* H2: dangling BY_REFERENCE pointer must not fault or deadlock perf_lock */
+    {
+        ULONG *unmapped = (ULONG *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(unmapped != NULL);
+        *unmapped = 0x12345;
+        CHECK_ERR(PerfSetCounterRefValue(live_p, ia, 1, unmapped), ERROR_SUCCESS);
+        CHECK(VirtualFree(unmapped, 0, MEM_RELEASE));
+        DWORD rsz = 0;
+        CHECK_ERR(pQData(qh, NULL, 0, &rsz), ERROR_NOT_ENOUGH_MEMORY);
+        BYTE *rb = (BYTE *)malloc(rsz);
+        CHECK_ERR(pQData(qh, (PERF_DATA_HEADER_ *)rb, rsz, &rsz), ERROR_SUCCESS);
+        PERF_COUNTER_HEADER_ *ch0 = (PERF_COUNTER_HEADER_ *)(rb + sizeof(PERF_DATA_HEADER_));
+        PERF_COUNTER_DATA_ *cd0 = (PERF_COUNTER_DATA_ *)(ch0 + 1);
+        CHECK(ch0->dwStatus == ERROR_SUCCESS && *(ULONG *)(cd0 + 1) == 0);
+        free(rb);
+        CHECK_ERR(PerfSetCounterRefValue(live_p, ia, 1, &ref_a), ERROR_SUCCESS);
+    }
+
+    /* H2: second provider sharing set_guid with different counter offsets + M3: same-name multi-instances */
+    {
+        HANDLE live_p2 = NULL;
+        struct { PERF_COUNTERSET_INFO info; PERF_COUNTER_INFO counters[1]; } alt_t;
+        memset(&alt_t, 0, sizeof alt_t);
+        alt_t.info.CounterSetGuid = set_guid;
+        alt_t.info.ProviderGuid = prov_guid;
+        alt_t.info.NumCounters = 1;
+        alt_t.info.InstanceType = PERF_COUNTERSET_MULTI_INSTANCES;
+        alt_t.counters[0].CounterId = 2;
+        alt_t.counters[0].Type = PERF_COUNTER_RAWCOUNT;
+        alt_t.counters[0].Size = 4;
+        alt_t.counters[0].Offset = 24; /* intentionally different offset from live_p's offset 8 */
+        CHECK_ERR(PerfStartProvider((GUID *)&prov_guid, NULL, &live_p2), ERROR_SUCCESS);
+        CHECK_ERR(PerfSetCounterSetInfo(live_p2, &alt_t.info, sizeof alt_t), ERROR_SUCCESS);
+        PERF_COUNTERSET_INSTANCE *ig1 = PerfCreateInstance(live_p2, &set_guid, L"dupname", 101);
+        PERF_COUNTERSET_INSTANCE *ig2 = PerfCreateInstance(live_p2, &set_guid, L"dupname", 102);
+        CHECK(ig1 && ig2);
+        CHECK_ERR(PerfSetULongCounterValue(live_p2, ig1, 2, 1234), ERROR_SUCCESS);
+        CHECK_ERR(PerfSetULongCounterValue(live_p2, ig2, 2, 5678), ERROR_SUCCESS);
+
+        HANDLE q_dup = NULL;
+        CHECK_ERR(pOpenQ(NULL, &q_dup), ERROR_SUCCESS);
+        struct { PERF_COUNTER_IDENTIFIER_ id; WCHAR name[16]; } ci_d;
+        memset(&ci_d, 0, sizeof ci_d);
+        ci_d.id.CounterSetGuid = set_guid; ci_d.id.Size = sizeof ci_d;
+        ci_d.id.CounterId = 2; ci_d.id.InstanceId = 0xFFFFFFFFu;
+        wcscpy(ci_d.name, L"dupname");
+        CHECK_ERR(pAddC(q_dup, &ci_d.id, sizeof ci_d), ERROR_SUCCESS);
+        DWORD dsz = 0;
+        CHECK_ERR(pQData(q_dup, NULL, 0, &dsz), ERROR_NOT_ENOUGH_MEMORY);
+        BYTE *db = (BYTE *)malloc(dsz);
+        CHECK_ERR(pQData(q_dup, (PERF_DATA_HEADER_ *)db, dsz, &dsz), ERROR_SUCCESS);
+        PERF_COUNTER_HEADER_ *chd = (PERF_COUNTER_HEADER_ *)(db + sizeof(PERF_DATA_HEADER_));
+        CHECK(chd->dwStatus == ERROR_SUCCESS && chd->dwType == 4 /* PERF_TYPE_MULTIPLE_INSTANCES */);
+        PERF_MULTI_INSTANCES_ *mid = (PERF_MULTI_INSTANCES_ *)(chd + 1);
+        CHECK(mid->dwInstances == 2);
+        BYTE *ip = (BYTE *)(mid + 1);
+        int seen_dup = 0;
+        for (ULONG k = 0; k < mid->dwInstances; k++) {
+            PERF_INSTANCE_HEADER_ *ih = (PERF_INSTANCE_HEADER_ *)ip;
+            PERF_COUNTER_DATA_ *cd = (PERF_COUNTER_DATA_ *)(ip + ih->Size);
+            if (ih->InstanceId == 101 && *(ULONG *)(cd + 1) == 1234) seen_dup |= 1;
+            if (ih->InstanceId == 102 && *(ULONG *)(cd + 1) == 5678) seen_dup |= 2;
+            ip += ih->Size + cd->dwSize;
+        }
+        CHECK(seen_dup == 3);
+        free(db);
+        CHECK_ERR(pCloseQ(q_dup), ERROR_SUCCESS);
+        CHECK_ERR(PerfStopProvider(live_p2), ERROR_SUCCESS);
+    }
+
+#ifdef __i386__
+    {
+        unsigned eax = 0;
+        unsigned a_oq[2] = { 0, 0 };
+        CHECK(abi32_esp_drift((const void *)pOpenQ, a_oq, 2, 0, &eax) == 0 && eax == ERROR_INVALID_PARAMETER);
+        unsigned a_cq[1] = { 0 };
+        CHECK(abi32_esp_drift((const void *)pCloseQ, a_cq, 1, 0, &eax) == 0 && eax == ERROR_INVALID_HANDLE);
+        unsigned a_ac[3] = { 0, 0, 0 };
+        CHECK(abi32_esp_drift((const void *)pAddC, a_ac, 3, 0, &eax) == 0 && eax == ERROR_INVALID_PARAMETER);
+        unsigned a_qd[4] = { 0, 0, 0, 0 };
+        CHECK(abi32_esp_drift((const void *)pQData, a_qd, 4, 0, &eax) == 0 && eax == ERROR_INVALID_PARAMETER);
+        unsigned a_ei[5] = { 0, 0, 0, 0, 0 };
+        CHECK(abi32_esp_drift((const void *)pEnumInst, a_ei, 5, 0, &eax) == 0 && eax == ERROR_INVALID_PARAMETER);
+        unsigned a_qr[7] = { 0, 0, 0, 0, 0, 0, 0 };
+        CHECK(abi32_esp_drift((const void *)pQReg, a_qr, 7, 0, &eax) == 0 && eax == ERROR_INVALID_PARAMETER);
+    }
+#endif
+
     CHECK_ERR(pCloseQ(qh), ERROR_SUCCESS);
     CHECK_ERR(PerfStopProvider(live_p), ERROR_SUCCESS);
     FreeLibrary(kb);
