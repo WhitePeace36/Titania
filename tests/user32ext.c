@@ -1,4 +1,6 @@
 /* user32: string/menu/accelerator resources, menus, the clipboard, message time and position. */
+#define _WIN32_WINNT 0x0A00
+#define WINVER 0x0A00
 #include <windows.h>
 #include "abi32.h"
 #include <stdio.h>
@@ -674,6 +676,450 @@ static void test_touch_pointer(void)
     for (int i = 0; i < k; i++) if (rs[i] || es[i] != ERROR_INVALID_PARAMETER) { printf("FAIL: pointer call %d: %d err %lu\n", i, rs[i], es[i]); fails++; }
     CHECK(type == 99);
     CHECK(GetPointerType(1, &type) && type == PT_MOUSE); /* pointer id 1 is always the mouse */
+
+    /* ---- EnableMouseInPointer / IsMouseInPointerEnabled ---- */
+    {
+        HMODULE u32 = GetModuleHandleA("user32.dll");
+        HMODULE w32u = LoadLibraryA("win32u.dll");
+        BOOL (WINAPI *pEnableMIP)(BOOL) = (void *)GetProcAddress(u32, "EnableMouseInPointer");
+        BOOL (WINAPI *pIsMIPEnabled)(void) = (void *)GetProcAddress(u32, "IsMouseInPointerEnabled");
+        CHECK(pEnableMIP && pIsMIPEnabled);
+        if (pEnableMIP && pIsMIPEnabled) {
+            CHECK(!pIsMIPEnabled());
+            CHECK(pEnableMIP(TRUE));
+            CHECK(pIsMIPEnabled());
+            CHECK(pEnableMIP(TRUE)); /* idempotent when unchanged */
+            SetLastError(0xdeadbeef);
+            CHECK(!pEnableMIP(FALSE) && GetLastError() == ERROR_ACCESS_DENIED);
+            CHECK(pIsMIPEnabled());
+        }
+        if (w32u) {
+            BOOL (WINAPI *ntIsMIP)(void) = (void *)GetProcAddress(w32u, "NtUserIsMouseInPointerEnabled");
+            BOOL (WINAPI *ntEnMIP)(BOOL) = (void *)GetProcAddress(w32u, "NtUserEnableMouseInPointer");
+            CHECK(ntIsMIP && ntEnMIP);
+            if (ntIsMIP && ntEnMIP) {
+                CHECK(ntIsMIP());
+                CHECK(ntEnMIP(TRUE));
+                SetLastError(0xdeadbeef);
+                CHECK(!ntEnMIP(FALSE) && GetLastError() == ERROR_ACCESS_DENIED);
+            }
+        }
+    }
+
+    /* ---- Pointer, Touch Injection, Synthetic Pointer Devices, and WindowFromPhysicalPoint ---- */
+    {
+        HMODULE u32 = GetModuleHandleA("user32.dll");
+        BOOL (WINAPI *pInitTouchInj)(UINT32, DWORD) = (void *)GetProcAddress(u32, "InitializeTouchInjection");
+        BOOL (WINAPI *pInjectTouch)(UINT32, const POINTER_TOUCH_INFO *) = (void *)GetProcAddress(u32, "InjectTouchInput");
+        HANDLE (WINAPI *pCreateSynth)(POINTER_INPUT_TYPE, ULONG, POINTER_FEEDBACK_MODE) = (void *)GetProcAddress(u32, "CreateSyntheticPointerDevice");
+        HANDLE (WINAPI *pCreateSynth2)(const void *) = (void *)GetProcAddress(u32, "CreateSyntheticPointerDevice2");
+        BOOL (WINAPI *pInjectSynth)(HANDLE, const POINTER_TYPE_INFO *, UINT32) = (void *)GetProcAddress(u32, "InjectSyntheticPointerInput");
+        void (WINAPI *pDestroySynth)(HANDLE) = (void *)GetProcAddress(u32, "DestroySyntheticPointerDevice");
+        BOOL (WINAPI *pGetCursorId)(UINT32, UINT32 *) = (void *)GetProcAddress(u32, "GetPointerCursorId");
+        BOOL (WINAPI *pGetDevCursors)(HANDLE, UINT32 *, POINTER_DEVICE_CURSOR_INFO *) = (void *)GetProcAddress(u32, "GetPointerDeviceCursors");
+        BOOL (WINAPI *pGetTransform)(UINT32, UINT32, INPUT_TRANSFORM *) = (void *)GetProcAddress(u32, "GetPointerInputTransform");
+        BOOL (WINAPI *pGetRawData)(UINT32, UINT32, UINT32, POINTER_DEVICE_PROPERTY *, LONG *) = (void *)GetProcAddress(u32, "GetRawPointerDeviceData");
+        HWND (WINAPI *pWinFromPhys)(POINT) = (void *)GetProcAddress(u32, "WindowFromPhysicalPoint");
+        CHECK(pInitTouchInj && pInjectTouch && pCreateSynth && pCreateSynth2 && pInjectSynth &&
+              pDestroySynth && pGetCursorId && pGetDevCursors && pGetTransform && pGetRawData && pWinFromPhys);
+        if (!pInitTouchInj || !pInjectTouch || !pCreateSynth || !pCreateSynth2 || !pInjectSynth ||
+            !pDestroySynth || !pGetCursorId || !pGetDevCursors || !pGetTransform || !pGetRawData || !pWinFromPhys)
+            return;
+
+        /* Verify Windows ABI struct sizes on both x64 and i386 */
+        CHECK(sizeof(POINTER_INFO) == (sizeof(void *) == 8 ? 96 : 88));
+        CHECK(sizeof(POINTER_TOUCH_INFO) == (sizeof(void *) == 8 ? 144 : 136));
+        CHECK(sizeof(POINTER_PEN_INFO) == (sizeof(void *) == 8 ? 120 : 112));
+        CHECK(sizeof(POINTER_TYPE_INFO) == (sizeof(void *) == 8 ? 152 : 144));
+        CHECK(sizeof(POINTER_DEVICE_INFO) == (sizeof(void *) == 8 ? 1080 : 1064));
+        CHECK(sizeof(POINTER_DEVICE_PROPERTY) == 28);
+        CHECK(sizeof(POINTER_DEVICE_CURSOR_INFO) == 8);
+        CHECK(sizeof(INPUT_TRANSFORM) == 64);
+        CHECK(sizeof(TOUCHINPUT) == (sizeof(void *) == 8 ? 48 : 40));
+
+        /* InjectTouchInput before InitializeTouchInjection fails */
+        {
+            POINTER_TOUCH_INFO c0;
+            memset(&c0, 0, sizeof c0);
+            c0.pointerInfo.pointerType = PT_TOUCH;
+            c0.pointerInfo.pointerId = 10;
+            c0.pointerInfo.pointerFlags = POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+            SetLastError(0xdeadbeef);
+            CHECK(!pInjectTouch(1, &c0) && GetLastError() == ERROR_NOT_READY);
+        }
+
+        /* InitializeTouchInjection validation */
+        SetLastError(0xdeadbeef);
+        CHECK(!pInitTouchInj(0, TOUCH_FEEDBACK_DEFAULT) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef);
+        CHECK(!pInitTouchInj(257, TOUCH_FEEDBACK_DEFAULT) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef);
+        CHECK(!pInitTouchInj(4, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef);
+        CHECK(!pInitTouchInj(4, 99) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(pInitTouchInj(10, TOUCH_FEEDBACK_DEFAULT));
+
+        /* Create target windows for touch & pointer dispatch */
+        WNDCLASSW pwc = { 0 };
+        pwc.lpfnWndProc = DefWindowProcW;
+        pwc.hInstance = GetModuleHandleW(NULL);
+        pwc.lpszClassName = L"TitaniaPtrTestWnd";
+        RegisterClassW(&pwc);
+        HWND tw = CreateWindowW(L"TitaniaPtrTestWnd", L"ptr", WS_POPUP | WS_VISIBLE, 100, 100, 200, 200, NULL, NULL, pwc.hInstance, NULL);
+        HWND tw_def = CreateWindowW(L"TitaniaPtrTestWnd", L"ptrdef", WS_POPUP | WS_VISIBLE, 350, 100, 100, 100, NULL, NULL, pwc.hInstance, NULL);
+        CHECK(tw != NULL && tw_def != NULL);
+        CHECK(RegisterTouchWindow(tw, TWF_FINETOUCH));
+        CHECK(RegisterTouchWindow(tw_def, 0));
+        CHECK(RegisterPointerDeviceNotifications(tw, TRUE));
+        SetLastError(0xdeadbeef);
+        CHECK(!RegisterPointerDeviceNotifications((HWND)(ULONG_PTR)0xdead0, FALSE) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+
+        /* WindowFromPhysicalPoint + i386 8-byte POINT value-passing ABI check */
+        {
+            POINT p_in = { 150, 150 };
+            CHECK(pWinFromPhys(p_in) == tw);
+            POINT p_def = { 380, 150 };
+            CHECK(pWinFromPhys(p_def) == tw_def);
+#ifdef __i386__
+            unsigned a[2] = { 150, 150 }, eax = 0;
+            CHECK(abi32_esp_drift((const void *)pWinFromPhys, a, 2, 0, &eax) == 0);
+            CHECK((HWND)(uintptr_t)eax == tw);
+#endif
+        }
+
+        /* Drain any initial window creation messages */
+        { MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m); }
+
+        /* Inject 2-contact touch DOWN frame */
+        POINTER_TOUCH_INFO tc[2];
+        memset(tc, 0, sizeof tc);
+        tc[0].pointerInfo.pointerType = PT_TOUCH;
+        tc[0].pointerInfo.pointerId = 10;
+        tc[0].pointerInfo.pointerFlags = POINTER_FLAG_NEW | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_PRIMARY | POINTER_FLAG_DOWN;
+        tc[0].pointerInfo.ptPixelLocation.x = 150;
+        tc[0].pointerInfo.ptPixelLocation.y = 150;
+        tc[0].touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE;
+        tc[0].rcContact.left = 145; tc[0].rcContact.top = 145; tc[0].rcContact.right = 155; tc[0].rcContact.bottom = 155;
+        tc[0].orientation = 90;
+        tc[0].pressure = 512;
+
+        tc[1].pointerInfo.pointerType = PT_TOUCH;
+        tc[1].pointerInfo.pointerId = 11;
+        tc[1].pointerInfo.pointerFlags = POINTER_FLAG_NEW | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN;
+        tc[1].pointerInfo.ptPixelLocation.x = 180;
+        tc[1].pointerInfo.ptPixelLocation.y = 160;
+        tc[1].touchMask = TOUCH_MASK_PRESSURE;
+        tc[1].pressure = 400;
+
+        CHECK(pInjectTouch(2, tc));
+
+        /* Invalid InjectTouchInput cases: wrong type, duplicate pointerId, count > maxCount */
+        {
+            POINTER_TOUCH_INFO bad[2] = { tc[0], tc[0] };
+            SetLastError(0xdeadbeef);
+            CHECK(!pInjectTouch(2, bad) && GetLastError() == ERROR_INVALID_PARAMETER);
+            bad[0].pointerInfo.pointerType = PT_PEN;
+            SetLastError(0xdeadbeef);
+            CHECK(!pInjectTouch(1, bad) && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0xdeadbeef);
+            CHECK(!pInjectTouch(11, tc) && GetLastError() == ERROR_INVALID_PARAMETER);
+        }
+
+        /* Inspect queued WM_POINTERDOWN and WM_TOUCH messages */
+        int ptr_downs = 0, touch_msgs = 0;
+        HTOUCHINPUT got_htouch = NULL;
+        MSG m;
+        while (PeekMessageW(&m, tw, 0, 0, PM_REMOVE)) {
+            if (m.message == WM_POINTERDOWN) {
+                ptr_downs++;
+                UINT32 pid = GET_POINTERID_WPARAM(m.wParam);
+                if (pid == 10) {
+                    CHECK(IS_POINTER_PRIMARY_WPARAM(m.wParam));
+                    CHECK(IS_POINTER_INCONTACT_WPARAM(m.wParam));
+                    CHECK((short)LOWORD(m.lParam) == 150 && (short)HIWORD(m.lParam) == 150);
+                } else {
+                    CHECK(pid == 11 && (short)LOWORD(m.lParam) == 180 && (short)HIWORD(m.lParam) == 160);
+                }
+            } else if (m.message == WM_TOUCH) {
+                touch_msgs++;
+                CHECK(LOWORD(m.wParam) == 2);
+                got_htouch = (HTOUCHINPUT)m.lParam;
+                TOUCHINPUT tis[2];
+                memset(tis, 0, sizeof tis);
+                SetLastError(0xdeadbeef);
+                CHECK(!GetTouchInputInfo(got_htouch, 2, tis, sizeof(TOUCHINPUT) - 1) && GetLastError() == ERROR_INVALID_PARAMETER);
+                CHECK(GetTouchInputInfo(got_htouch, 2, tis, sizeof(TOUCHINPUT)));
+                CHECK(tis[0].dwID == 10 && TOUCH_COORD_TO_PIXEL(tis[0].x) == 150 && TOUCH_COORD_TO_PIXEL(tis[0].y) == 150);
+                CHECK((tis[0].dwFlags & (TOUCHEVENTF_DOWN | TOUCHEVENTF_PRIMARY)) == (TOUCHEVENTF_DOWN | TOUCHEVENTF_PRIMARY));
+                CHECK((tis[0].dwMask & TOUCHINPUTMASKF_CONTACTAREA) && tis[0].cxContact == 1000 && tis[0].cyContact == 1000);
+                CHECK(tis[1].dwID == 11 && TOUCH_COORD_TO_PIXEL(tis[1].x) == 180 && TOUCH_COORD_TO_PIXEL(tis[1].y) == 160);
+                CHECK(CloseTouchInputHandle(got_htouch));
+                SetLastError(0xdeadbeef);
+                CHECK(!CloseTouchInputHandle(got_htouch) && GetLastError() == ERROR_INVALID_HANDLE);
+            }
+        }
+        CHECK(ptr_downs == 2 && touch_msgs == 1 && got_htouch != NULL);
+
+        /* Query GetPointerType / Info / TouchInfo / Frame / CursorId / InputTransform / RawData */
+        type = 0;
+        CHECK(GetPointerType(10, &type) && type == PT_TOUCH);
+        POINTER_INFO pi10;
+        memset(&pi10, 0, sizeof pi10);
+        CHECK(GetPointerInfo(10, &pi10));
+        CHECK(pi10.pointerType == PT_TOUCH && pi10.pointerId == 10 && pi10.hwndTarget == tw);
+        CHECK(pi10.ptPixelLocation.x == 150 && pi10.ptPixelLocation.y == 150 && pi10.historyCount == 1 && pi10.sourceDevice != NULL);
+
+        POINTER_TOUCH_INFO pti10;
+        memset(&pti10, 0, sizeof pti10);
+        CHECK(GetPointerTouchInfo(10, &pti10));
+        CHECK(pti10.pressure == 512 && pti10.orientation == 90 && pti10.rcContact.left == 145 && pti10.rcContact.right == 155);
+        SetLastError(0xdeadbeef);
+        CHECK(!GetPointerPenInfo(10, &pp[0]) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+        UINT32 fc = 0;
+        CHECK(GetPointerFrameTouchInfo(10, &fc, NULL) && fc == 2);
+        fc = 1;
+        SetLastError(0xdeadbeef);
+        CHECK(!GetPointerFrameTouchInfo(10, &fc, pt) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && fc == 2);
+        CHECK(GetPointerFrameTouchInfo(10, &fc, pt) && fc == 2 && pt[0].pointerInfo.pointerId == 10 && pt[1].pointerInfo.pointerId == 11);
+
+        UINT32 cid = 0;
+        CHECK(pGetCursorId(10, &cid) && cid > 0);
+        SetLastError(0xdeadbeef);
+        CHECK(!pGetCursorId(0xdead, &cid) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+        INPUT_TRANSFORM xform;
+        memset(&xform, 0, sizeof xform);
+        CHECK(pGetTransform(10, 1, &xform) && xform._11 == 1.0f && xform._22 == 1.0f && xform._33 == 1.0f && xform._44 == 1.0f && xform._12 == 0.0f);
+        SetLastError(0xdeadbeef);
+        CHECK(!pGetTransform(10, 5, &xform) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+        POINTER_DEVICE_PROPERTY rprops[3];
+        memset(rprops, 0, sizeof rprops);
+        rprops[0].usagePageId = 0x01; rprops[0].usageId = 0x30; /* X */
+        rprops[1].usagePageId = 0x01; rprops[1].usageId = 0x31; /* Y */
+        rprops[2].usagePageId = 0x0D; rprops[2].usageId = 0x30; /* Pressure */
+        LONG rvals[3] = { 0 };
+        CHECK(pGetRawData(10, 1, 3, rprops, rvals) && rvals[0] == 150 && rvals[1] == 150 && rvals[2] == 512);
+        SetLastError(0xdeadbeef);
+        CHECK(!pGetRawData(0xdead, 1, 3, rprops, rvals) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+        /* Inject UPDATE and UP for contact 10, verify history ordering (newest first) */
+        tc[0].pointerInfo.pointerFlags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_PRIMARY | POINTER_FLAG_UPDATE;
+        tc[0].pointerInfo.ptPixelLocation.x = 160; tc[0].pointerInfo.ptPixelLocation.y = 165;
+        tc[0].pressure = 700;
+        CHECK(pInjectTouch(1, &tc[0]));
+
+        tc[0].pointerInfo.pointerFlags = POINTER_FLAG_PRIMARY | POINTER_FLAG_UP;
+        tc[0].pointerInfo.ptPixelLocation.x = 165; tc[0].pointerInfo.ptPixelLocation.y = 170;
+        tc[0].pressure = 0;
+        CHECK(pInjectTouch(1, &tc[0]));
+
+        int ptr_upd = 0, ptr_up = 0;
+        while (PeekMessageW(&m, tw, 0, 0, PM_REMOVE)) {
+            if (m.message == WM_POINTERUPDATE) ptr_upd++;
+            else if (m.message == WM_POINTERUP) ptr_up++;
+            else if (m.message == WM_TOUCH) CloseTouchInputHandle((HTOUCHINPUT)m.lParam);
+        }
+        CHECK(ptr_upd == 1 && ptr_up == 1);
+
+        UINT32 hcnt = 0;
+        CHECK(GetPointerInfoHistory(10, &hcnt, NULL) && hcnt == 3);
+        POINTER_INFO hist3[3];
+        memset(hist3, 0, sizeof hist3);
+        CHECK(GetPointerInfoHistory(10, &hcnt, hist3) && hcnt == 3);
+        CHECK(hist3[0].ptPixelLocation.x == 165 && hist3[1].ptPixelLocation.x == 160 && hist3[2].ptPixelLocation.x == 150);
+
+        POINTER_TOUCH_INFO thist3[3];
+        hcnt = 3;
+        CHECK(GetPointerTouchInfoHistory(10, &hcnt, thist3) && hcnt == 3);
+        CHECK(thist3[0].pressure == 0 && thist3[1].pressure == 700 && thist3[2].pressure == 512);
+
+        /* DefWindowProc frees unclosed WM_TOUCH HTOUCHINPUT handle */
+        {
+            POINTER_TOUCH_INFO td;
+            memset(&td, 0, sizeof td);
+            td.pointerInfo.pointerType = PT_TOUCH;
+            td.pointerInfo.pointerId = 15;
+            td.pointerInfo.pointerFlags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN;
+            td.pointerInfo.ptPixelLocation.x = 380; td.pointerInfo.ptPixelLocation.y = 150;
+            CHECK(pInjectTouch(1, &td));
+            HTOUCHINPUT def_ht = NULL;
+            while (PeekMessageW(&m, tw_def, 0, 0, PM_REMOVE)) {
+                if (m.message == WM_TOUCH) def_ht = (HTOUCHINPUT)m.lParam;
+                DispatchMessageW(&m);
+            }
+            CHECK(def_ht != NULL);
+            SetLastError(0xdeadbeef);
+            CHECK(!CloseTouchInputHandle(def_ht) && GetLastError() == ERROR_INVALID_HANDLE);
+        }
+
+        /* SkipPointerFrameMessages purges remaining contacts of the same frame from queue */
+        {
+            POINTER_TOUCH_INFO sc[2];
+            memset(sc, 0, sizeof sc);
+            sc[0].pointerInfo.pointerType = PT_TOUCH; sc[0].pointerInfo.pointerId = 20;
+            sc[0].pointerInfo.pointerFlags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN;
+            sc[0].pointerInfo.ptPixelLocation.x = 140; sc[0].pointerInfo.ptPixelLocation.y = 140;
+            sc[1].pointerInfo.pointerType = PT_TOUCH; sc[1].pointerInfo.pointerId = 21;
+            sc[1].pointerInfo.pointerFlags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN;
+            sc[1].pointerInfo.ptPixelLocation.x = 170; sc[1].pointerInfo.ptPixelLocation.y = 140;
+            CHECK(pInjectTouch(2, sc));
+            int seen = 0;
+            while (PeekMessageW(&m, tw, 0, 0, PM_REMOVE)) {
+                if (m.message == WM_POINTERDOWN) {
+                    seen++;
+                    CHECK(SkipPointerFrameMessages(GET_POINTERID_WPARAM(m.wParam)));
+                } else if (m.message == WM_TOUCH) CloseTouchInputHandle((HTOUCHINPUT)m.lParam);
+            }
+            CHECK(seen == 1); /* second contact's WM_POINTERDOWN was skipped */
+        }
+
+        /* ---- Synthetic Pointer Device (Pen) + Device Queries + Destruction ---- */
+        SetLastError(0xdeadbeef);
+        CHECK(pCreateSynth(PT_MOUSE, 1, POINTER_FEEDBACK_DEFAULT) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef);
+        CHECK(pCreateSynth(PT_TOUCH, 0, POINTER_FEEDBACK_DEFAULT) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef);
+        CHECK(pCreateSynth(PT_TOUCH, 257, POINTER_FEEDBACK_DEFAULT) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef);
+        CHECK(pCreateSynth(PT_PEN, 1, (POINTER_FEEDBACK_MODE)99) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+
+        HANDLE hpen = pCreateSynth(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT);
+        CHECK(hpen != NULL);
+
+        /* Verify arrival notification WM_POINTERDEVICECHANGE */
+        int saw_arrival = 0;
+        while (PeekMessageW(&m, tw, 0, 0, PM_REMOVE)) {
+            if (m.message == WM_POINTERDEVICECHANGE && m.wParam == PDC_ARRIVAL && (HANDLE)m.lParam == hpen)
+                saw_arrival++;
+        }
+        CHECK(saw_arrival == 1);
+
+        /* Query GetPointerDevices / GetPointerDevice / Rects / Properties / Cursors */
+        UINT32 dcnt = 0;
+        CHECK(GetPointerDevices(&dcnt, NULL) && dcnt == 1);
+        POINTER_DEVICE_INFO dinfo;
+        memset(&dinfo, 0, sizeof dinfo);
+        CHECK(GetPointerDevices(&dcnt, &dinfo) && dcnt == 1 && dinfo.device == hpen &&
+              dinfo.pointerDeviceType == POINTER_DEVICE_TYPE_EXTERNAL_PEN && dinfo.maxActiveContacts == 1);
+        POINTER_DEVICE_INFO dinfo2;
+        memset(&dinfo2, 0, sizeof dinfo2);
+        CHECK(GetPointerDevice(hpen, &dinfo2) && dinfo2.device == hpen && dinfo2.startingCursorId == dinfo.startingCursorId);
+
+        RECT dev_r = { 0 }, disp_r = { 0 };
+        CHECK(GetPointerDeviceRects(hpen, &dev_r, &disp_r) && dev_r.right > 0 && dev_r.bottom > 0 && disp_r.right > disp_r.left);
+
+        UINT32 pcnt = 0;
+        CHECK(GetPointerDeviceProperties(hpen, &pcnt, NULL) && pcnt >= 4);
+        POINTER_DEVICE_PROPERTY dprops[8];
+        CHECK(pcnt <= 8 && GetPointerDeviceProperties(hpen, &pcnt, dprops) && dprops[0].usagePageId == 0x01 && dprops[0].usageId == 0x30);
+
+        UINT32 ccnt = 0;
+        CHECK(pGetDevCursors(hpen, &ccnt, NULL) && ccnt == 2);
+        POINTER_DEVICE_CURSOR_INFO cursors[2];
+        CHECK(pGetDevCursors(hpen, &ccnt, cursors) && ccnt == 2 &&
+              cursors[0].cursor == POINTER_DEVICE_CURSOR_TYPE_TIP &&
+              cursors[1].cursor == POINTER_DEVICE_CURSOR_TYPE_ERASER);
+
+        /* Inject synthetic pen DOWN + UPDATE */
+        POINTER_TYPE_INFO pti_in;
+        memset(&pti_in, 0, sizeof pti_in);
+        pti_in.type = PT_PEN;
+        pti_in.penInfo.pointerInfo.pointerType = PT_PEN;
+        pti_in.penInfo.pointerInfo.pointerId = 30;
+        pti_in.penInfo.pointerInfo.pointerFlags = POINTER_FLAG_NEW | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN;
+        pti_in.penInfo.pointerInfo.ptPixelLocation.x = 155;
+        pti_in.penInfo.pointerInfo.ptPixelLocation.y = 155;
+        pti_in.penInfo.penFlags = PEN_FLAG_ERASER;
+        pti_in.penInfo.penMask = PEN_MASK_PRESSURE | PEN_MASK_ROTATION | PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
+        pti_in.penInfo.pressure = 800;
+        pti_in.penInfo.rotation = 45;
+        pti_in.penInfo.tiltX = 15;
+        pti_in.penInfo.tiltY = -20;
+        CHECK(pInjectSynth(hpen, &pti_in, 1));
+
+        pti_in.penInfo.pointerInfo.pointerFlags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE;
+        pti_in.penInfo.pointerInfo.ptPixelLocation.x = 165;
+        pti_in.penInfo.pressure = 900;
+        CHECK(pInjectSynth(hpen, &pti_in, 1));
+
+        /* Type mismatch rejected */
+        {
+            POINTER_TYPE_INFO bad_type;
+            memset(&bad_type, 0, sizeof bad_type);
+            bad_type.type = PT_TOUCH;
+            bad_type.touchInfo.pointerInfo.pointerId = 31;
+            bad_type.touchInfo.pointerInfo.pointerFlags = POINTER_FLAG_DOWN;
+            SetLastError(0xdeadbeef);
+            CHECK(!pInjectSynth(hpen, &bad_type, 1) && GetLastError() == ERROR_INVALID_PARAMETER);
+        }
+
+        type = 0;
+        CHECK(GetPointerType(30, &type) && type == PT_PEN);
+        POINTER_PEN_INFO pen_out;
+        memset(&pen_out, 0, sizeof pen_out);
+        CHECK(GetPointerPenInfo(30, &pen_out));
+        CHECK(pen_out.pressure == 900 && pen_out.rotation == 45 && pen_out.tiltX == 15 && pen_out.tiltY == -20 &&
+              pen_out.penFlags == PEN_FLAG_ERASER && pen_out.pointerInfo.sourceDevice == hpen);
+        CHECK(pGetCursorId(30, &cid) && cid == cursors[1].cursorId); /* eraser cursor */
+        SetLastError(0xdeadbeef);
+        CHECK(!GetPointerTouchInfo(30, &pti10) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+        UINT32 fpc = 2;
+        CHECK(GetPointerFramePenInfo(30, &fpc, pp) && fpc == 1 && pp[0].pressure == 900);
+        UINT32 phc = 2;
+        CHECK(GetPointerPenInfoHistory(30, &phc, pp) && phc == 2 && pp[0].pressure == 900 && pp[1].pressure == 800);
+        UINT32 fhe = 2, fhp = 2;
+        CHECK(GetPointerFramePenInfoHistory(30, &fhe, &fhp, pp) && fhe == 2 && fhp == 1 && pp[0].pressure == 900 && pp[1].pressure == 800);
+
+        /* CreateSyntheticPointerDevice2 with PT_TOUCHPAD + physical size */
+        {
+            struct {
+                POINTER_INPUT_TYPE pointerType;
+                ULONG maxCount;
+                POINTER_FEEDBACK_MODE feedbackMode;
+                HMONITOR hMonitor;
+                ULONG deviceWidth;
+                ULONG deviceHeight;
+                DWORD options;
+            } tp = { PT_TOUCHPAD, 2, POINTER_FEEDBACK_NONE, NULL, 10000, 6000, 1 /* SDCO_PHYSICAL_SIZE */ };
+            HANDLE htp = pCreateSynth2(&tp);
+            CHECK(htp != NULL);
+            dcnt = 0;
+            CHECK(GetPointerDevices(&dcnt, NULL) && dcnt == 2);
+            RECT tpr = { 0 }, tpdr = { 0 };
+            CHECK(GetPointerDeviceRects(htp, &tpr, &tpdr) && tpr.right == 10000 && tpr.bottom == 6000);
+            pDestroySynth(htp);
+            dcnt = 5;
+            CHECK(GetPointerDevices(&dcnt, NULL) && dcnt == 1);
+            SetLastError(0xdeadbeef);
+            CHECK(pCreateSynth2(NULL) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+        }
+
+        /* DestroySyntheticPointerDevice removes pen device and sends removal notification */
+        { MSG dm; while (PeekMessageW(&dm, tw, 0, 0, PM_REMOVE)) {} }
+        pDestroySynth(hpen);
+        dcnt = 5;
+        CHECK(GetPointerDevices(&dcnt, NULL) && dcnt == 0);
+        SetLastError(0xdeadbeef);
+        CHECK(!GetPointerDevice(hpen, &dinfo) && GetLastError() == ERROR_INVALID_PARAMETER);
+        int saw_removal = 0;
+        while (PeekMessageW(&m, tw, 0, 0, PM_REMOVE)) {
+            if (m.message == WM_POINTERDEVICECHANGE && m.wParam == PDC_REMOVAL && (HANDLE)m.lParam == hpen)
+                saw_removal++;
+        }
+        CHECK(saw_removal == 1);
+        pDestroySynth(hpen); /* idempotent double-destroy */
+        pDestroySynth(NULL);
+
+        /* Destroy windows and verify dead notification entries don't crash on subsequent device creation */
+        DestroyWindow(tw);
+        DestroyWindow(tw_def);
+        HANDLE htmp = pCreateSynth(PT_TOUCH, 2, POINTER_FEEDBACK_NONE);
+        CHECK(htmp != NULL);
+        pDestroySynth(htmp);
+    }
 }
 
 int main(void)
