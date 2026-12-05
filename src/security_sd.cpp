@@ -68,8 +68,8 @@ static WINAPI BOOL tt_ConvertStringSidToSidW(const WCHAR *s, void **out)
     if (!s || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     char *a = tt_w2u(s, -1); BOOL r = tt_ConvertStringSidToSidA(a, out); free(a); return r;
 }
-bool tt_sec::is_object_ace_type(BYTE t) { return (t >= 5 && t <= 8) || t == 0xB; }
-bool tt_sec::is_callback_ace_type(BYTE t) { return t == 9 || t == 0xA || t == 0xB || t == 0xD; }
+bool tt_sec::is_object_ace_type(BYTE t) { return (t >= 5 && t <= 8) || t == 0xB || t == 0xC || t == 0xF || t == 0x10; }
+bool tt_sec::is_callback_ace_type(BYTE t) { return t >= 9 && t <= 0x10; }
 static void skip_sp(const char *&p, const char *e) { while (p < e && *p == ' ') p++; }
 static bool sddl_guid(const char *p, BYTE *g)
 {
@@ -332,7 +332,20 @@ static WINAPI BOOL tt_LookupAccountNameA(const char *sys, const char *acct, void
 /* ------------------------------------------------------------------ security descriptors and ACLs */
 /* absolute SECURITY_DESCRIPTOR (x64): Revision, Sbz1, Control, Owner, Group, Sacl, Dacl */
 WINAPI BOOL tt_sec::tt_InitializeSecurityDescriptor(SD_ *sd, DWORD rev) { if (!sd || rev != 1) return FALSE; memset(sd, 0, sizeof *sd); sd->Revision = 1; return TRUE; }
-static WINAPI BOOL tt_IsValidSecurityDescriptor(const SD_ *sd) { return sd && sd->Revision == 1; }
+static WINAPI BOOL tt_IsValidSecurityDescriptor(const SD_ *sd)
+{
+    if (!sd || sd->Revision != 1) return FALSE;
+    if (sd->Control & 0x8000) {
+        const BYTE *b = (const BYTE *)sd;
+        for (int i = 0; i < 4; i++) {
+            DWORD off = 0;
+            memcpy(&off, b + 4 + 4 * i, 4);
+            if (off && (off < 20 || (off & 3))) return FALSE;
+        }
+    }
+    sd_view v;
+    return view_sd(sd, (size_t)-1, v);
+}
 static WINAPI DWORD tt_GetSecurityDescriptorLength(const SD_ *sd)
 {
     if (!sd) return 0;
@@ -451,16 +464,16 @@ static WINAPI BOOL tt_DeleteAce(ACL_ *acl, DWORD i)
  * revision is raised to the one given. */
 static WINAPI BOOL tt_AddAce(ACL_ *acl, DWORD rev, DWORD start, void *list, DWORD list_len)
 {
-    if (!acl || acl->AclRevision < 2 || acl->AclRevision > 4 || acl->AclSize < sizeof(ACL_) || rev > 4 || !list) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!acl || acl->AclRevision < 2 || acl->AclRevision > 4 || acl->AclSize < sizeof(ACL_) || rev < 2 || rev > 4 || !list) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (list_len > (DWORD)(acl->AclSize - sizeof(ACL_))) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     BYTE *l = (BYTE *)list, *p = l, *lend = l + list_len;
     DWORD add = 0;
     while (p < lend) {
         if ((size_t)(lend - p) < 4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         WORD sz; memcpy(&sz, p + 2, 2);
-        if (sz < 4 || (size_t)sz > (size_t)(lend - p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (sz < 4 || (sz & 3) || (size_t)sz > (size_t)(lend - p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         BYTE type = p[0];
-        if ((type >= 5 && type <= 8 && rev < 4) || (type == 4 && rev < 3)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if ((is_object_ace_type(type) && rev < 4) || (type == 4 && rev < 3)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         p += sz;
         if (++add > 0xFFFFu - acl->AceCount) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     }
@@ -515,7 +528,12 @@ std::vector<BYTE> tt_key_security(DWORD what, bool user)
     auto put = [&](int slot, const BYTE *p, size_t n) { *(DWORD *)&sd[4 + 4 * slot] = (DWORD)sd.size(); sd.insert(sd.end(), p, p + n); };
     if (what & 1) {
         sid_buf o = admins;
-        if (user) { TokRef t((HANDLE)(LONG_PTR)-6); o = t && t->elevated ? admins : me; }
+        if (user) {
+            TokRef t((HANDLE)(LONG_PTR)-6);
+            bool elev = false;
+            if (t) { tt::ScopedLock l(t->lock); elev = t->elevated; }
+            o = elev ? admins : me;
+        }
         put(0, o.b, sid_len(o.b));
     }
     if (what & 2) put(1, system.b, sid_len(system.b));

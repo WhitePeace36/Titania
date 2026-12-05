@@ -191,6 +191,14 @@ static void access_check(const SD_ *sd, const token *tk, DWORD desired, const GE
 static bool sd_has_owner_group(const SD_ *sd)
 {
     if (!sd || sd->Revision != 1) return false;
+    if (sd->Control & 0x8000) {
+        const BYTE *b = (const BYTE *)sd;
+        for (int i = 0; i < 4; i++) {
+            DWORD off = 0;
+            memcpy(&off, b + 4 + 4 * i, 4);
+            if (off && (off < 20 || (off & 3))) return false;
+        }
+    }
     void *o, *g, *s, *d; sd_parts(sd, &o, &g, &s, &d);
     if (!sid_valid(o) || !sid_valid(g)) return false;
     if ((sd->Control & 0x4) && d && !acl_ok((const ACL_ *)d)) return false;
@@ -314,6 +322,7 @@ static WINAPI BOOL tt_AccessCheckByTypeResultList(SD_ *sd, void *self, HANDLE to
     if (!access_check_win(sd, token, desired, map, self, list, nlist, privs, privlen, &g, &s)) return FALSE;
     if (!granted || !status) { tt_set_last_error(998); return FALSE; }
     TokRef tk(token);
+    if (!tk) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     for (DWORD i = 0; i < nlist; i++) {
         const GUID *types[5]; int n = 0;
         for (DWORD j = i + 1, lvl = list[i].Level + 1; j-- > 0 && n < 5; )   /* the element and its ancestors */

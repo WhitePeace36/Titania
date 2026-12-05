@@ -2572,6 +2572,28 @@ static void test_sandbox_tokens(void)
 }
 /* audit M17: AceSize==0 / OOB DACL rejected by IsValidAcl & AccessCheck, conditional DENY ACEs (0xA/0xC)
  * fail closed, and InitializeAcl > 0xFFFF rejected */
+struct m17_race_ctx {
+    HANDLE imp;
+    SECURITY_DESCRIPTOR *sd;
+    GENERIC_MAPPING map;
+    volatile LONG stop;
+    volatile LONG bad;
+};
+
+static DWORD WINAPI m17_priv_mutator(void *arg)
+{
+    struct m17_race_ctx *ctx = (struct m17_race_ctx *)arg;
+    LUID luid = { 23, 0 }; /* SeChangeNotifyPrivilege */
+    TOKEN_PRIVILEGES tp;
+    tp.PrivilegeCount = 1;
+    tp.Privileges[0].Luid = luid;
+    for (int i = 0; !InterlockedCompareExchange(&ctx->stop, 0, 0) && i < 2000; i++) {
+        tp.Privileges[0].Attributes = (i & 1) ? SE_PRIVILEGE_ENABLED : 0;
+        AdjustTokenPrivileges(ctx->imp, FALSE, &tp, 0, NULL, NULL);
+    }
+    return 0;
+}
+
 static void test_audit_acl_fixes(void)
 {
     HANDLE tok = NULL, imp = NULL;
@@ -2759,6 +2781,126 @@ static void test_audit_acl_fixes(void)
             LocalFree(psd);
         }
     }
+
+    /* 7. IsValidSecurityDescriptor validates DACL/SACL and self-relative offsets; AccessCheck rejects offset < 20 */
+    {
+        BYTE bad[64] = { 0 };
+        PACL a = (PACL)bad;
+        a->AclRevision = ACL_REVISION; a->AclSize = sizeof bad; a->AceCount = 1;
+        SECURITY_DESCRIPTOR sd;
+        CHECK(InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION));
+        CHECK(SetSecurityDescriptorOwner(&sd, wd, FALSE) && SetSecurityDescriptorGroup(&sd, wd, FALSE));
+        CHECK(SetSecurityDescriptorDacl(&sd, TRUE, a, FALSE));
+        CHECK(!IsValidSecurityDescriptor(&sd));
+
+        BYTE rel_bad[64] = { 0 };
+        rel_bad[0] = 1;
+        *(WORD *)(rel_bad + 2) = SE_SELF_RELATIVE | SE_DACL_PRESENT;
+        *(DWORD *)(rel_bad + 4) = 8; /* offset < 20 aliases header */
+        CHECK(!IsValidSecurityDescriptor((PSECURITY_DESCRIPTOR)rel_bad));
+        pslen = sizeof ps; granted = 0; status = TRUE;
+        SetLastError(0xdeadbeef);
+        CHECK(!AccessCheck((PSECURITY_DESCRIPTOR)rel_bad, imp, FILE_READ_DATA, &map, &ps, &pslen, &granted, &status) &&
+              GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+
+        *(DWORD *)(rel_bad + 4) = 21; /* unaligned self-relative offset */
+        CHECK(!IsValidSecurityDescriptor((PSECURITY_DESCRIPTOR)rel_bad));
+    }
+
+    /* 8. AddAce rejects rev < 2, unaligned AceSize, and object callback ACE (0xC) with rev < 4; accepts 0xC with ACL_REVISION_DS */
+    {
+        BYTE ab[128] = { 0 };
+        PACL a = (PACL)ab;
+        CHECK(InitializeAcl(a, sizeof ab, ACL_REVISION));
+
+        BYTE unaligned[24] = { 0 };
+        unaligned[0] = ACCESS_ALLOWED_ACE_TYPE;
+        *(WORD *)(unaligned + 2) = 10; /* not a multiple of 4 */
+        SetLastError(0xdeadbeef);
+        CHECK(!AddAce(a, ACL_REVISION, 0, unaligned, 10) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+        BYTE obj_cb[64] = { 0 };
+        WORD obj_sz = (WORD)(12 + wlen + 4);
+        obj_cb[0] = 0xC; /* ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE */
+        memcpy(obj_cb + 2, &obj_sz, 2);
+        DWORD m = FILE_WRITE_DATA; memcpy(obj_cb + 4, &m, 4);
+        memcpy(obj_cb + 12, wd, wlen);
+        SetLastError(0xdeadbeef);
+        CHECK(!AddAce(a, 1, 0, obj_cb, obj_sz) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef);
+        CHECK(!AddAce(a, ACL_REVISION, 0, obj_cb, obj_sz) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(AddAce(a, ACL_REVISION_DS, 0, obj_cb, obj_sz) && a->AceCount == 1 && a->AclRevision == ACL_REVISION_DS);
+        CHECK(IsValidAcl(a));
+    }
+
+    /* 9. Conditional object DENY ACE (0xC) with ACE_OBJECT_TYPE_PRESENT denies matching GUID only */
+    {
+        static GUID g_root = { 0x11111111, 0x2222, 0x3333, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+        static GUID g_deny = { 0xaaaaaaaa, 0xbbbb, 0xcccc, { 9, 8, 7, 6, 5, 4, 3, 2 } };
+        static GUID g_allow = { 0x55555555, 0x6666, 0x7777, { 0, 1, 2, 3, 4, 5, 6, 7 } };
+        BYTE ab[256] = { 0 };
+        PACL a = (PACL)ab;
+        CHECK(InitializeAcl(a, sizeof ab, ACL_REVISION_DS));
+        BYTE *p = ab + sizeof(ACL);
+        WORD sz = (WORD)(12 + 16 + wlen + 4);
+        p[0] = 0xC; p[1] = 0; memcpy(p + 2, &sz, 2);
+        DWORD m = FILE_WRITE_DATA, fl = ACE_OBJECT_TYPE_PRESENT;
+        memcpy(p + 4, &m, 4); memcpy(p + 8, &fl, 4);
+        memcpy(p + 12, &g_deny, 16);
+        memcpy(p + 28, wd, wlen);
+        a->AceCount = 1;
+        CHECK(AddAccessAllowedAce(a, ACL_REVISION_DS, FILE_ALL_ACCESS, wd));
+        CHECK(IsValidAcl(a));
+
+        SECURITY_DESCRIPTOR sd;
+        CHECK(InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION));
+        CHECK(SetSecurityDescriptorOwner(&sd, wd, FALSE) && SetSecurityDescriptorGroup(&sd, wd, FALSE));
+        CHECK(SetSecurityDescriptorDacl(&sd, TRUE, a, FALSE));
+
+        OBJECT_TYPE_LIST otl[3] = {
+            { ACCESS_OBJECT_GUID, 0, &g_root },
+            { ACCESS_PROPERTY_SET_GUID, 0, &g_deny },
+            { ACCESS_PROPERTY_SET_GUID, 0, &g_allow },
+        };
+        DWORD gl[3] = { 0 }, sl2[3] = { 0 };
+        pslen = sizeof ps;
+        CHECK(AccessCheckByTypeResultList(&sd, NULL, imp, FILE_WRITE_DATA, otl, 3, &map, &ps, &pslen, gl, sl2));
+        CHECK(sl2[0] == ERROR_SUCCESS && gl[0] == FILE_WRITE_DATA);
+        CHECK(sl2[1] == ERROR_ACCESS_DENIED && gl[1] == 0);
+        CHECK(sl2[2] == ERROR_SUCCESS && gl[2] == FILE_WRITE_DATA);
+    }
+
+    /* 10. Concurrent AccessCheck + AdjustTokenPrivileges stress test on shared impersonation token */
+    {
+        HANDLE imp_rw = NULL, tok2 = NULL;
+        CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES, &tok2));
+        CHECK(DuplicateTokenEx(tok2, TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES, NULL, SecurityImpersonation, TokenImpersonation, &imp_rw));
+        CloseHandle(tok2);
+
+        BYTE ab[128] = { 0 };
+        PACL a = (PACL)ab;
+        CHECK(InitializeAcl(a, sizeof ab, ACL_REVISION));
+        CHECK(AddAccessAllowedAce(a, ACL_REVISION, FILE_READ_DATA, wd));
+        SECURITY_DESCRIPTOR sd;
+        CHECK(InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION));
+        CHECK(SetSecurityDescriptorOwner(&sd, wd, FALSE) && SetSecurityDescriptorGroup(&sd, wd, FALSE));
+        CHECK(SetSecurityDescriptorDacl(&sd, TRUE, a, FALSE));
+
+        struct m17_race_ctx ctx;
+        ctx.imp = imp_rw; ctx.sd = &sd; ctx.map = map; ctx.stop = 0; ctx.bad = 0;
+        HANDLE th = CreateThread(NULL, 0, m17_priv_mutator, &ctx, 0, NULL);
+        CHECK(th != NULL);
+        for (int i = 0; i < 1000; i++) {
+            DWORD pl = sizeof ps, gr = 0; BOOL st = FALSE;
+            if (!AccessCheck(&sd, imp_rw, FILE_READ_DATA, &map, &ps, &pl, &gr, &st) || !st || gr != FILE_READ_DATA)
+                ctx.bad++;
+        }
+        InterlockedExchange(&ctx.stop, 1);
+        if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
+        CHECK(ctx.bad == 0);
+        CloseHandle(imp_rw);
+    }
+
     CloseHandle(imp);
 }
 
