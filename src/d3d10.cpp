@@ -250,6 +250,11 @@ static WINAPI HRESULT tt_D3D10DisassembleShader(const void *code, SIZE_T n, BOOL
     return d3dc<HRESULT (WINAPI *)(const void *, SIZE_T, UINT, const char *, void **)>("D3DDisassemble")(
         code, n, colour ? 1 /* D3D_DISASM_ENABLE_COLOR_CODE */ : 0, comments, out);
 }
+static WINAPI HRESULT tt_D3D10DisassembleEffect(void *effect, BOOL colour, void **out)
+{
+    return d3dc<HRESULT (WINAPI *)(void *, UINT, void **)>("D3DDisassemble10Effect")(
+        effect, colour ? 1 /* D3D_DISASM_ENABLE_COLOR_CODE */ : 0, out);
+}
 /* ID3D10ShaderReflection over d3dcompiler's ID3D11ShaderReflection. The D3D10 vtables are prefixes of the
  * D3D11 ones; the shader, signature, variable and type descriptions are D3D11's without their last fields,
  * so those go through a full-size buffer and are cut. Constant buffers, variables and types are wrapped once
@@ -355,7 +360,7 @@ TT_EXPORTS("d3d10", d3d10,
     TT_X(D3D10CreateDevice), TT_X(D3D10CreateDeviceAndSwapChain), TT_X(D3D10CreateBlob), TT_X(D3D10GetVertexShaderProfile),
     TT_X(D3D10GetPixelShaderProfile), TT_X(D3D10GetGeometryShaderProfile), TT_X(D3D10CreateEffectFromMemory),
     TT_X(D3D10CreateEffectPoolFromMemory), TT_X(D3D10CompileEffectFromMemory), TT_X(D3D10CompileShader), TT_X(D3D10ReflectShader),
-    TT_X(D3D10DisassembleShader), TT_X(D3D10CreateStateBlock), TT_X(D3D10PreprocessShader), TT_X(D3D10GetInputSignatureBlob),
+    TT_X(D3D10DisassembleShader), TT_X(D3D10DisassembleEffect), TT_X(D3D10CreateStateBlock), TT_X(D3D10PreprocessShader), TT_X(D3D10GetInputSignatureBlob),
     TT_X(D3D10GetOutputSignatureBlob), TT_X(D3D10GetInputAndOutputSignatureBlob), TT_X(D3D10GetShaderDebugInfo),
     TT_X(D3D10StateBlockMaskDifference), TT_X(D3D10StateBlockMaskDisableAll), TT_X(D3D10StateBlockMaskDisableCapture),
     TT_X(D3D10StateBlockMaskEnableAll), TT_X(D3D10StateBlockMaskEnableCapture), TT_X(D3D10StateBlockMaskGetSetting),
@@ -364,7 +369,7 @@ TT_EXPORTS("d3d10_1", d3d10_1,
     TT_X(D3D10CreateDevice1), TT_X(D3D10CreateDeviceAndSwapChain1), TT_X(D3D10CreateBlob), TT_X(D3D10GetVertexShaderProfile),
     TT_X(D3D10GetPixelShaderProfile), TT_X(D3D10GetGeometryShaderProfile), TT_X(D3D10CreateEffectFromMemory),
     TT_X(D3D10CreateEffectPoolFromMemory), TT_X(D3D10CompileEffectFromMemory), TT_X(D3D10CompileShader), TT_X(D3D10ReflectShader),
-    TT_X(D3D10DisassembleShader), TT_X(D3D10CreateStateBlock), TT_X(D3D10StateBlockMaskDifference),
+    TT_X(D3D10DisassembleShader), TT_X(D3D10DisassembleEffect), TT_X(D3D10CreateStateBlock), TT_X(D3D10StateBlockMaskDifference),
     TT_X(D3D10StateBlockMaskDisableAll), TT_X(D3D10StateBlockMaskDisableCapture), TT_X(D3D10StateBlockMaskEnableAll),
     TT_X(D3D10StateBlockMaskEnableCapture), TT_X(D3D10StateBlockMaskGetSetting), TT_X(D3D10StateBlockMaskIntersect),
     TT_X(D3D10StateBlockMaskUnion))
