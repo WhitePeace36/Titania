@@ -2417,6 +2417,116 @@ static void test_msgbox_check(void)
     if (knob[0]) SetEnvironmentVariableA("TITANIA_MSGBOX", knob); else SetEnvironmentVariableA("TITANIA_MSGBOX", NULL);
 }
 
+static DWORD WINAPI memstream_clone_worker(void *arg)
+{
+    IStream *c = (IStream *)arg;
+    BYTE buf[512];
+    memset(buf, 0x5A, sizeof buf);
+    for (int i = 0; i < 64; i++) {
+        LARGE_INTEGER pos; pos.QuadPart = (LONGLONG)i * 256;
+        IStream_Seek(c, pos, STREAM_SEEK_SET, NULL);
+        ULONG put = 0, got = 0;
+        IStream_Write(c, buf, sizeof buf, &put);
+        IStream_Seek(c, pos, STREAM_SEEK_SET, NULL);
+        BYTE r[64];
+        IStream_Read(c, r, sizeof r, &got);
+    }
+    IStream_Release(c);
+    return 0;
+}
+
+static void test_wave_b1_regressions(void)
+{
+    /* 1. SHREGENUM_BOTH large overlapping HKCU+HKLM enumeration, deduplication, and write invalidation */
+    {
+        const WCHAR *path = L"Software\\TitaniaUSLarge";
+        RegDeleteTreeW(HKEY_CURRENT_USER, path); RegDeleteKeyW(HKEY_CURRENT_USER, path);
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, path); RegDeleteKeyW(HKEY_LOCAL_MACHINE, path);
+        HUSKEY h = NULL;
+        CHECK(SHRegCreateUSKeyW(path, KEY_ALL_ACCESS, NULL, &h, SHREGSET_FORCE_HKCU | SHREGSET_FORCE_HKLM) == 0 && h);
+        if (h) {
+            WCHAR vn[64];
+            for (DWORD i = 0; i < 120; i++) {
+                swprintf(vn, 64, L"Val_%03lu", i);
+                DWORD v = i + 1000;
+                CHECK(SHRegWriteUSValueW(h, vn, REG_DWORD, &v, 4, SHREGSET_FORCE_HKCU) == 0);
+            }
+            for (DWORD i = 60; i < 180; i++) {
+                /* mix case on overlapping [60..119] to verify case-insensitive dedup */
+                swprintf(vn, 64, i < 120 ? L"val_%03lu" : L"Val_%03lu", i);
+                DWORD v = i + 2000;
+                CHECK(SHRegWriteUSValueW(h, vn, REG_DWORD, &v, 4, SHREGSET_FORCE_HKLM) == 0);
+            }
+            DWORD t0 = GetTickCount();
+            DWORD subs = 99, vals = 0, maxv = 0;
+            CHECK(SHRegQueryInfoUSKeyW(h, &subs, NULL, &vals, &maxv, SHREGENUM_BOTH) == 0 && subs == 0 && vals == 180 && maxv == 7);
+            DWORD count = 0;
+            for (;;) {
+                DWORD n = 64, t = 0, d = 0, dl = 4;
+                LONG r = SHRegEnumUSValueW(h, count, vn, &n, &t, &d, &dl, SHREGENUM_BOTH);
+                if (r == ERROR_NO_MORE_ITEMS) break;
+                CHECK(r == 0 && t == REG_DWORD);
+                /* HKCU values (0..119) must come first with 1000+i, HKLM unique (120..179) with 2000+i */
+                if (count < 120) CHECK(d >= 1000 && d < 1120);
+                else CHECK(d >= 2120 && d < 2180);
+                count++;
+            }
+            CHECK(count == 180);
+            CHECK(GetTickCount() - t0 < 5000);
+            /* Write invalidation: adding a new value must be visible on next enum from 0 */
+            DWORD extra = 9999;
+            CHECK(SHRegWriteUSValueW(h, L"ZExtra", REG_DWORD, &extra, 4, SHREGSET_FORCE_HKLM) == 0);
+            CHECK(SHRegQueryInfoUSKeyW(h, NULL, NULL, &vals, NULL, SHREGENUM_BOTH) == 0 && vals == 181);
+            SHRegCloseUSKey(h);
+        }
+        RegDeleteTreeW(HKEY_CURRENT_USER, path); RegDeleteKeyW(HKEY_CURRENT_USER, path);
+        RegDeleteTreeW(HKEY_LOCAL_MACHINE, path); RegDeleteKeyW(HKEY_LOCAL_MACHINE, path);
+    }
+
+    /* 2. wvsprintfW/A and wsprintfW/A NULL buffer/format guards */
+    {
+        CHECK(wsprintfW(NULL, L"%d", 1) == 0);
+        CHECK(wsprintfA(NULL, "%d", 1) == 0);
+        WCHAR wb[16] = L"ok";
+        char ab[16] = "ok";
+        CHECK(wsprintfW(wb, NULL) == 0);
+        CHECK(wsprintfA(ab, NULL) == 0);
+    }
+
+    /* 3. Cloned SHCreateMemStream concurrent writes/reads (shared membuf mutex vs realloc UAF) */
+    {
+        IStream *root = SHCreateMemStream((const BYTE *)"init", 4);
+        CHECK(root != NULL);
+        if (root) {
+            HANDLE th[4] = { 0 };
+            for (int i = 0; i < 4; i++) {
+                IStream *cl = NULL;
+                CHECK(IStream_Clone(root, &cl) == S_OK && cl != NULL);
+                if (cl) th[i] = CreateThread(NULL, 0, memstream_clone_worker, cl, 0, NULL);
+            }
+            for (int i = 0; i < 4; i++) if (th[i]) { CHECK(WaitForSingleObject(th[i], 10000) == WAIT_OBJECT_0); CloseHandle(th[i]); }
+            STATSTG st;
+            CHECK(IStream_Stat(root, &st, STATFLAG_NONAME) == S_OK && st.cbSize.QuadPart >= 63 * 256 + 512);
+            IStream_Release(root);
+        }
+    }
+
+    /* 4. Adversarial PathMatchSpec linear-time completion and skip-space semantics */
+    {
+        DWORD t0 = GetTickCount();
+        CHECK(!PathMatchSpecW(L"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", L"*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b"));
+        CHECK(!PathMatchSpecA("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b"));
+        CHECK(GetTickCount() - t0 < 2000);
+        CHECK(PathMatchSpecW(L"x.ext", L"* .ext"));
+        CHECK(PathMatchSpecW(L"x.ext", L"*. ext"));
+        CHECK(!PathMatchSpecW(L"x.ext", L"* . ext"));
+        CHECK(!PathMatchSpecW(L"x.ext", L"*.ext "));
+        CHECK(PathMatchSpecW(L"aa ac", L"*a * c"));
+        CHECK(PathMatchSpecW(L"a", L"a**"));
+        CHECK(!PathMatchSpecW(L"a", L"a *"));
+    }
+}
+
 int main(int argc, char **argv)
 {
     WCHAR buf[MAX_PATH];
@@ -2604,6 +2714,7 @@ int main(int argc, char **argv)
     test_streams_and_com();
     test_misc_helpers();
     test_hglobal_streams();
+    test_wave_b1_regressions();
     if (!fails) printf("SHLWAPI OK\n");
     return fails;
 }

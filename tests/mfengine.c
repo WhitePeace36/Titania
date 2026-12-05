@@ -1037,8 +1037,26 @@ static void test_dxgi_buffer(void)
     CHECKHR(IMFMediaBuffer_Unlock(b), S_OK);
     CHECKHR(IMFMediaBuffer_Unlock(b), WAS_UNLOCKED_);
     CHECK(tex_pixel(t, 5, 2) == (0xff000000u | (2 * 64 + 5)));
-    /* Lock2D maps the texture */
+    /* Lock2D maps the texture; Lock2DSize(Read) rejects nested write upgrades */
     if (b2) {
+        IMF2DBuffer2 *b22 = NULL;
+        CHECKHR(IMFMediaBuffer_QueryInterface(b, &IID_IMF2DBuffer2, (void **)&b22), S_OK);
+        if (b22) {
+            BYTE *s0 = NULL, *bs = NULL; LONG sp = 0; DWORD bl = 0;
+            CHECKHR(IMF2DBuffer2_Lock2DSize(b22, MF2DBuffer_LockFlags_Read, &s0, &sp, &bs, &bl), S_OK);
+            CHECK(s0 && sp >= 64 * 4 && bl >= (DWORD)sp * 48);
+            if (s0) CHECK(*(DWORD *)(s0 + 3 * sp + 4 * 4) == (0xff000000u | (3 * 64 + 4)));
+            /* nested write upgrade on a read-only lock must fail */
+            BYTE *s1 = NULL; LONG sp1 = 0;
+            CHECK(FAILED(IMF2DBuffer2_Lock2DSize(b22, MF2DBuffer_LockFlags_Write, &s1, &sp1, &bs, &bl)));
+            CHECKHR(IMF2DBuffer2_Unlock2D(b22), S_OK);
+            IMF2DBuffer2_Release(b22);
+        }
+        /* read-only Lock/Unlock cycle must preserve texture contents */
+        CHECKHR(IMFMediaBuffer_Lock(b, &p, &max, &cur), S_OK);
+        if (p) CHECK(((DWORD *)p)[2 * 64 + 5] == (0xff000000u | (2 * 64 + 5)));
+        CHECKHR(IMFMediaBuffer_Unlock(b), S_OK);
+        CHECK(tex_pixel(t, 5, 2) == (0xff000000u | (2 * 64 + 5)));
         CHECKHR(IMF2DBuffer_Unlock2D(b2), WAS_UNLOCKED_);
         CHECKHR(IMF2DBuffer_Lock2D(b2, NULL, &pitch), E_POINTER);
         CHECKHR(IMF2DBuffer_Lock2D(b2, &p, &pitch), S_OK);

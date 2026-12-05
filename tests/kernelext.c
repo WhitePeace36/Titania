@@ -5861,6 +5861,116 @@ static void test_core_299(void)
     }
 }
 
+static DWORD WINAPI session_name_worker(void *arg)
+{
+    BOOLEAN (WINAPI *pGetUserNameExW)(int, WCHAR *, ULONG *) = (void *)arg;
+    for (int i = 0; i < 32; i++) {
+        WCHAR buf[256]; ULONG n = 256;
+        if (!pGetUserNameExW(3 /* NameDisplay */, buf, &n) || !n) return 1;
+    }
+    return 0;
+}
+
+static DWORD WINAPI pdh_stress_worker(void *arg)
+{
+    PDH_HCOUNTER c = (PDH_HCOUNTER)arg;
+    for (int i = 0; i < 64; i++) {
+        PDH_FMT_COUNTERVALUE v;
+        PdhGetFormattedCounterValue(c, PDH_FMT_LARGE, NULL, &v);
+    }
+    return 0;
+}
+
+static void test_wave_b1_core(void)
+{
+    /* 1. normaliz: IdnToAscii/IdnToUnicode/IdnToNameprepUnicode NULL-dst, >512 len, hostlibs ICU, FoldStringA embedded NUL */
+    {
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        int (WINAPI *pIdnToAscii)(DWORD, LPCWSTR, int, LPWSTR, int) = (void *)GetProcAddress(k32, "IdnToAscii");
+        int (WINAPI *pIdnToUnicode)(DWORD, LPCWSTR, int, LPWSTR, int) = (void *)GetProcAddress(k32, "IdnToUnicode");
+        int (WINAPI *pIdnToNameprep)(DWORD, LPCWSTR, int, LPWSTR, int) = (void *)GetProcAddress(k32, "IdnToNameprepUnicode");
+        CHECK(pIdnToAscii && pIdnToUnicode && pIdnToNameprep);
+        if (pIdnToAscii && pIdnToUnicode && pIdnToNameprep) {
+            SetLastError(0xdeadbeef);
+            CHECK(pIdnToAscii(0, L"example.com", -1, NULL, 10) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0xdeadbeef);
+            CHECK(pIdnToUnicode(0, L"example.com", -1, NULL, 10) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0xdeadbeef);
+            CHECK(pIdnToNameprep(0, L"example.com", -1, NULL, 10) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+            /* >512-char input (previously rejected by fixed WCHAR buf[512]) */
+            WCHAR big[602], out[620];
+            for (int i = 0; i < 600; i++) big[i] = (i % 50 == 49) ? L'.' : L'a';
+            big[600] = 0;
+            CHECK(pIdnToAscii(0, big, -1, NULL, 0) == 601);
+            CHECK(pIdnToAscii(0, big, -1, out, 620) == 601 && !wcscmp(out, big));
+            CHECK(pIdnToNameprep(0, big, -1, NULL, 0) == 601);
+            CHECK(pIdnToNameprep(0, big, -1, out, 620) == 601 && !wcscmp(out, big));
+            /* non-ASCII IDNA round-trip via hostlibs ICU */
+            WCHAR idn_out[64];
+            int n = pIdnToAscii(0, L"m\x00fcnchen.de", -1, idn_out, 64);
+            CHECK(n > 0 && !wcscmp(idn_out, L"xn--mnchen-3ya.de"));
+            n = pIdnToUnicode(0, L"xn--mnchen-3ya.de", -1, idn_out, 64);
+            CHECK(n > 0 && !wcscmp(idn_out, L"m\x00fcnchen.de"));
+        }
+        /* FoldStringA: 1-byte NUL and embedded NUL must be preserved */
+        char fa[8];
+        memset(fa, 0x55, sizeof fa);
+        CHECK(FoldStringA(MAP_FOLDDIGITS, "\0", 1, fa, sizeof fa) == 1 && fa[0] == '\0');
+        memset(fa, 0x55, sizeof fa);
+        CHECK(FoldStringA(MAP_FOLDDIGITS, "a\0b", 3, fa, sizeof fa) == 3 && fa[0] == 'a' && fa[1] == '\0' && fa[2] == 'b');
+    }
+
+    /* 2. IsProcessorFeaturePresent caching consistency and bounds */
+    {
+        BOOL pf2 = IsProcessorFeaturePresent(2);   /* PF_COMPARE_EXCHANGE_DOUBLE */
+        BOOL pf10 = IsProcessorFeaturePresent(10); /* PF_XMMI64_INSTRUCTIONS_AVAILABLE */
+        CHECK(pf2 == TRUE && pf10 == TRUE);
+        for (int i = 0; i < 64; i++) {
+            CHECK(IsProcessorFeaturePresent(2) == pf2);
+            CHECK(IsProcessorFeaturePresent(10) == pf10);
+        }
+        CHECK(IsProcessorFeaturePresent(63) == FALSE);
+        CHECK(IsProcessorFeaturePresent(1000) == FALSE);
+    }
+
+    /* 3. PDH invalid/bogus handle validation and concurrent access */
+    {
+        PDH_FMT_COUNTERVALUE v;
+        CHECK(PdhCollectQueryData((PDH_HQUERY)(ULONG_PTR)0x1234) == PDH_INVALID_HANDLE);
+        CHECK(PdhCloseQuery((PDH_HQUERY)(ULONG_PTR)0x1234) == PDH_INVALID_HANDLE);
+        CHECK(PdhRemoveCounter((PDH_HCOUNTER)(ULONG_PTR)0x1234) == PDH_INVALID_HANDLE);
+        CHECK(PdhGetFormattedCounterValue((PDH_HCOUNTER)(ULONG_PTR)0x1234, PDH_FMT_LARGE, NULL, &v) == PDH_INVALID_HANDLE);
+        PDH_HQUERY q = NULL; PDH_HCOUNTER c = NULL;
+        CHECK(PdhOpenQueryW(NULL, 0, &q) == ERROR_SUCCESS && q);
+        CHECK(PdhAddEnglishCounterW(q, L"\\Memory\\Available Bytes", 0, &c) == ERROR_SUCCESS && c);
+        CHECK(PdhCollectQueryData(q) == ERROR_SUCCESS);
+        HANDLE th = CreateThread(NULL, 0, pdh_stress_worker, c, 0, NULL);
+        for (int i = 0; i < 64; i++) CHECK(PdhCollectQueryData(q) == ERROR_SUCCESS);
+        if (th) { CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0); CloseHandle(th); }
+        CHECK(PdhCloseQuery(q) == ERROR_SUCCESS);
+        CHECK(PdhCollectQueryData(q) == PDH_INVALID_HANDLE);
+        CHECK(PdhGetFormattedCounterValue(c, PDH_FMT_LARGE, NULL, &v) == PDH_INVALID_HANDLE);
+    }
+
+    /* 4. session: concurrent GetUserNameExW (getpwuid_r) */
+    {
+        HMODULE sec = LoadLibraryA("secur32.dll");
+        void *fn = sec ? (void *)GetProcAddress(sec, "GetUserNameExW") : NULL;
+        if (fn) {
+            HANDLE th[4];
+            for (int i = 0; i < 4; i++) th[i] = CreateThread(NULL, 0, session_name_worker, fn, 0, NULL);
+            for (int i = 0; i < 4; i++) {
+                DWORD rc = 1;
+                CHECK(WaitForSingleObject(th[i], 5000) == WAIT_OBJECT_0);
+                GetExitCodeThread(th[i], &rc);
+                CHECK(rc == 0);
+                CloseHandle(th[i]);
+            }
+            FreeLibrary(sec);
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "gaps")) { test_gap_a_forms(); test_gap_files(); test_gap_cpu(); test_gap_pss(); if (!fails) printf("KERNELEXT GAPS OK\n"); return fails; }
@@ -6651,6 +6761,7 @@ int main(int argc, char **argv)
     test_expand_for_user();
     test_set_env_strings();
     test_toolhelp_heap_and_k32();
+    test_wave_b1_core();
     if (!fails) printf("KERNELEXT OK\n");
     return fails;
 }

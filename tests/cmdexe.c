@@ -64,6 +64,20 @@ int main(void)
     put("pipe.bat", "@set /p z=\r\n@echo [%z%]\r\n");
     CHECK(cmd("\"echo hello | pipe.bat\"") == 0 && !strcmp(out, "[hello ]\r\n"));
     CHECK(cmd("\"echo abc | more2\"") == 9009);
+    /* regression: right side of a pipe exiting early must deliver ERROR_BROKEN_PIPE to the left side
+     * instead of deadlocking once the pipe buffer fills (leaked inheritable read handle) */
+    {
+        char big[131072];
+        memset(big, 'X', sizeof big);
+        for (size_t i = 63; i < sizeof big; i += 64) big[i] = '\n';
+        char bigp[MAX_PATH];
+        snprintf(bigp, sizeof bigp, "%s\\bigpipe.txt", dir);
+        write_file(bigp, big, sizeof big);
+        DWORD t0 = GetTickCount();
+        CHECK(cmd("\"type bigpipe.txt | exit /b 0\"") == 0);
+        CHECK(GetTickCount() - t0 < 5000);
+        DeleteFileA(bigp);
+    }
 
     /* programs through PATH and PATHEXT, their exit codes; CreateProcess of a .bat */
     CHECK(cmd("reg query HKCU\\Software\\NoSuchKeyAtAll") == 1);

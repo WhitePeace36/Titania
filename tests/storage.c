@@ -2280,6 +2280,89 @@ static void test_parse_long(void)
     free(s);
 }
 
+/* regression: CFB lazy red-black tree rebuild on Commit/EnumElements after bulk create/rename/destroy */
+static void test_lazy_rb_tree(void)
+{
+    WCHAR *f = path(L"lazyrb.stg");
+    IStorage *stg = NULL;
+    CHECK_HR(StgCreateDocfile(f, STGM_CREATE | RW_EX, 0, &stg), S_OK);
+    if (!stg) return;
+    WCHAR nm[32], nm2[32];
+    for (int i = 199; i >= 0; i--) {
+        swprintf(nm, 32, L"stm_%03d", i);
+        DWORD v = (DWORD)(0x10000 + i);
+        put_stream(stg, nm, &v, sizeof v);
+    }
+    for (int i = 0; i < 30; i++) {
+        swprintf(nm, 32, L"stm_%03d", i);
+        swprintf(nm2, 32, L"ren_%03d", i);
+        CHECK_HR(IStorage_RenameElement(stg, nm, nm2), S_OK);
+    }
+    for (int i = 150; i < 200; i++) {
+        swprintf(nm, 32, L"stm_%03d", i);
+        CHECK_HR(IStorage_DestroyElement(stg, nm), S_OK);
+    }
+    CHECK_HR(IStorage_Commit(stg, STGC_DEFAULT), S_OK);
+    IStorage_Release(stg);
+    /* reopen and verify all 150 survivors and their data */
+    CHECK_HR(StgOpenStorage(f, NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &stg), S_OK);
+    if (!stg) return;
+    IEnumSTATSTG *en = NULL;
+    CHECK_HR(IStorage_EnumElements(stg, 0, NULL, 0, &en), S_OK);
+    int seen = 0;
+    if (en) {
+        STATSTG st; ULONG got = 0;
+        while (IEnumSTATSTG_Next(en, 1, &st, &got) == S_OK && got == 1) {
+            seen++;
+            CoTaskMemFree(st.pwcsName);
+        }
+        IEnumSTATSTG_Release(en);
+    }
+    CHECK(seen == 150);
+    for (int i = 0; i < 30; i++) {
+        swprintf(nm2, 32, L"ren_%03d", i);
+        DWORD v = (DWORD)(0x10000 + i);
+        CHECK(stream_is(stg, nm2, (const BYTE *)&v, sizeof v));
+    }
+    for (int i = 30; i < 150; i++) {
+        swprintf(nm, 32, L"stm_%03d", i);
+        DWORD v = (DWORD)(0x10000 + i);
+        CHECK(stream_is(stg, nm, (const BYTE *)&v, sizeof v));
+    }
+    IStorage_Release(stg);
+    DeleteFileW(f);
+}
+
+/* regression: ROT must not hold rot_lock across IMoniker::IsEqual (re-entering ROT inside IsEqual must not deadlock) */
+static IRunningObjectTable *reent_rot;
+static int reent_calls;
+static HRESULT WINAPI reent_isequal(IMoniker *p, IMoniker *o)
+{
+    if (reent_rot && reent_calls < 1) {
+        reent_calls++;
+        /* Re-entering ROT from inside IsEqual would self-deadlock if rot_lock were held. */
+        IRunningObjectTable_IsRunning(reent_rot, p);
+    }
+    return p == o ? S_OK : S_FALSE;
+}
+static void test_rot_reentrant_isequal(void)
+{
+    IMonikerVtbl vt = fk_vt;
+    vt.IsEqual = reent_isequal;
+    IMoniker m1 = { &vt }, m2 = { &vt };
+    IRunningObjectTable *rot = NULL;
+    CHECK_HR(GetRunningObjectTable(0, &rot), S_OK);
+    if (!rot) return;
+    reent_rot = rot; reent_calls = 0;
+    DWORD cookie = 0;
+    CHECK_HR(IRunningObjectTable_Register(rot, 0, (IUnknown *)&m1, &m1, &cookie), S_OK);
+    CHECK_HR(IRunningObjectTable_IsRunning(rot, &m2), S_FALSE);
+    CHECK(reent_calls == 1);
+    CHECK_HR(IRunningObjectTable_Revoke(rot, cookie), S_OK);
+    reent_rot = NULL;
+    IRunningObjectTable_Release(rot);
+}
+
 int main(int argc, char **argv)
 {
     GetTempPathW(MAX_PATH, tmpdir);
@@ -2321,6 +2404,8 @@ int main(int argc, char **argv)
     test_propset_hostile();
     test_oleload_context();
     test_parse_long();
+    test_lazy_rb_tree();
+    test_rot_reentrant_isequal();
     CoUninitialize();
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("STORAGE OK\n");
