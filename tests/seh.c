@@ -1201,11 +1201,28 @@ static int md5_seh_tests(void)
     __except (md5_seh_filter(GetExceptionInformation(), &info)) { }
     if (info.code != STATUS_ACCESS_VIOLATION || info.nparams != 2 || info.info0 != 1 || info.info1 != (ULONG_PTR)ro) ok = 0;
 
-    /* MD5Update((void*)0x4, ...) */
+    /* MD5Init(NULL) -> write AV at 0 (H1) */
+    memset(&info, 0, sizeof info);
+    __try { pInit(NULL); ok = 0; }
+    __except (md5_seh_filter(GetExceptionInformation(), &info)) { }
+    if (info.code != STATUS_ACCESS_VIOLATION || info.nparams != 2 || info.info0 != 1 || info.info1 != 0) ok = 0;
+
+    /* MD5Update((void*)0x4, ...), MD5Update(ro, NULL, 0), and MD5Update(&ctx, NULL, 4) */
     memset(&info, 0, sizeof info);
     __try { pUpdate((void *)(ULONG_PTR)0x4, sample, 4); ok = 0; }
     __except (md5_seh_filter(GetExceptionInformation(), &info)) { }
     if (info.code != STATUS_ACCESS_VIOLATION || info.nparams != 2 || info.info0 != 0 || info.info1 != 0x4) ok = 0;
+
+    memset(&info, 0, sizeof info);
+    __try { pUpdate(ro, NULL, 0); ok = 0; }
+    __except (md5_seh_filter(GetExceptionInformation(), &info)) { }
+    if (info.code != STATUS_ACCESS_VIOLATION || info.nparams != 2 || info.info0 != 1 || info.info1 != (ULONG_PTR)ro) ok = 0;
+
+    pInit(ctx);
+    memset(&info, 0, sizeof info);
+    __try { pUpdate(ctx, NULL, 4); ok = 0; }
+    __except (md5_seh_filter(GetExceptionInformation(), &info)) { }
+    if (info.code != STATUS_ACCESS_VIOLATION || info.nparams != 2 || info.info0 != 0 || info.info1 != 0) ok = 0;
 
     /* MD5Update(&ctx, boundary_unmapped, 16) */
     pInit(ctx);
@@ -1214,11 +1231,16 @@ static int md5_seh_tests(void)
     __except (md5_seh_filter(GetExceptionInformation(), &info)) { }
     if (info.code != STATUS_ACCESS_VIOLATION || info.nparams != 2 || info.info0 != 0 || info.info1 != (ULONG_PTR)(two + 4096)) ok = 0;
 
-    /* MD5Final((void*)0x4) & MD5Final(ro) */
+    /* MD5Final((void*)0x4), MD5Final(NULL), & MD5Final(ro) */
     memset(&info, 0, sizeof info);
     __try { pFinal((void *)(ULONG_PTR)0x4); ok = 0; }
     __except (md5_seh_filter(GetExceptionInformation(), &info)) { }
     if (info.code != STATUS_ACCESS_VIOLATION || info.nparams != 2 || info.info0 != 0 || info.info1 != 0x4) ok = 0;
+
+    memset(&info, 0, sizeof info);
+    __try { pFinal(NULL); ok = 0; }
+    __except (md5_seh_filter(GetExceptionInformation(), &info)) { }
+    if (info.code != STATUS_ACCESS_VIOLATION || info.nparams != 2 || info.info0 != 0 || info.info1 != 0) ok = 0;
 
     memset(&info, 0, sizeof info);
     __try { pFinal(ro); ok = 0; }

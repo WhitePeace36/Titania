@@ -470,6 +470,8 @@ extern "C" char tt_fpconv_begin[], tt_fpconv_end[];   /* src/msvcrt_math32.cpp: 
 extern "C" char tt_int64_begin[], tt_int64_end[];   /* src/msvcrt_math32.cpp: ntdll's _alldiv family dividing by zero */
 extern "C" char tt_peek_fault[], tt_peek_fixup[];
 extern "C" uintptr_t tt_peek_resume(uintptr_t pc);   /* kernel32.cpp: the inline reads */
+extern __thread uintptr_t tt_peek_fault_addr;
+extern __thread int tt_peek_fault_vm;
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp: a base DLL's export directory, built on first read */
 static bool in_host_code(uintptr_t pc)
 {
@@ -641,7 +643,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     }
     /* tt_peek_word (kernel32.cpp) read an unmapped address: it returns false */
     if (pc == (uintptr_t)tt_peek_fault) { g[REG_EIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
-    if (uintptr_t r = tt_peek_resume(pc)) { g[REG_EIP] = (greg_t)r; return; }
+    if (uintptr_t r = tt_peek_resume(pc)) { tt_peek_fault_addr = (uintptr_t)si->si_addr; tt_peek_fault_vm = vm; g[REG_EIP] = (greg_t)r; return; }
     /* ntdll!DbgUserBreakPoint / DbgBreakPoint: real int3; ret stubs in the runtime (pc points at ret) */
     bool dbg_bp_trap = sig == SIGTRAP && pe_thread && si->si_code != TRAP_TRACE && si->si_code != TRAP_HWBKPT
                        && si->si_code != 6 && tt_is_dbg_bp_addr(pc - 1);

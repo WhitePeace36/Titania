@@ -229,6 +229,30 @@ tt_RaiseException:
     popq %rbp
     ret
 
+/* Tail-jumped from a builtin wrapper whose (%rbp) is caller's rbp, 8(%rbp) caller's rip, 16(%rbp) caller's rsp,
+ * and all ms_abi callee-saved regs hold caller's values. %rax = state, %r11 = WINAPI handler(state, &caller_ctx). */
+    .globl tt_seh_fault_tramp
+    .type tt_seh_fault_tramp, @function
+tt_seh_fault_tramp:
+    andq $-16, %rsp
+    subq $0x500, %rsp
+    movq %rax, 0x20(%rsp)
+    leaq 0x30(%rsp), %rax
+    SAVE_REGS
+    movq (%rbp), %r10
+    movq %r10, 0xa0(%rax)
+    leaq 16(%rbp), %r10
+    movq %r10, 0x98(%rax)
+    movq 8(%rbp), %r10
+    movq %r10, 0xf8(%rax)
+    movq 0x20(%rsp), %rcx
+    movq %rax, %rdx
+    call *%r11
+    movq %rbp, %rsp
+    popq %rbp
+    ret
+    .size tt_seh_fault_tramp, . - tt_seh_fault_tramp
+
 /* void _CxxThrowException(void *object, const ThrowInfo *type): raised with the caller's context, so the
  * dispatch starts in the throwing PE frame (src/cxx_eh64.cpp) */
     .globl tt__CxxThrowException

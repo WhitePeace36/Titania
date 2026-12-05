@@ -591,6 +591,27 @@ static int diag_debug_tests(void)
     return ok ? 0 : 1;
 }
 
+struct md5_unwind_ctx { struct info *i; void *jb[5]; void *fix_page; };
+static EXCEPTION_DISPOSITION __cdecl md5_seh32_handler(EXCEPTION_RECORD *rec, void *fr, CONTEXT *ctx, void *disp)
+{
+    (void)ctx; (void)disp;
+    if (rec->ExceptionFlags & 6) return ExceptionContinueSearch;   /* EXCEPTION_UNWINDING | EXCEPTION_EXIT_UNWIND */
+    struct md5_unwind_ctx *u = (struct md5_unwind_ctx *)((struct frame *)fr)->info;
+    u->i->count++;
+    u->i->code = rec->ExceptionCode; u->i->nparams = rec->NumberParameters;
+    u->i->p0 = rec->ExceptionInformation[0]; u->i->p1 = rec->ExceptionInformation[1];
+    if (u->fix_page) {
+        if (rec->ExceptionCode == STATUS_ACCESS_VIOLATION) {
+            DWORD oldp = 0;
+            VirtualProtect(u->fix_page, 4096, PAGE_READWRITE, &oldp);
+        }
+        return ExceptionContinueExecution;
+    }
+    RtlUnwind(fr, NULL, rec, NULL);
+    __builtin_longjmp(u->jb, 1);
+    return ExceptionContinueSearch;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "guardreject")) {
@@ -672,43 +693,67 @@ int main(int argc, char **argv)
     guard_tests();
     diag_tests();
 
-    /* fs:[0] SEH frame catching STATUS_ACCESS_VIOLATION from ntdll!MD5Init/Update/Final */
+    /* fs:[0] SEH frame catching STATUS_ACCESS_VIOLATION / STATUS_GUARD_PAGE_VIOLATION from ntdll!MD5* */
     {
         HMODULE nt = GetModuleHandleA("ntdll.dll");
         void (WINAPI *pInit)(void *) = (void *)GetProcAddress(nt, "MD5Init");
         void (WINAPI *pUpdate)(void *, const unsigned char *, unsigned int) = (void *)GetProcAddress(nt, "MD5Update");
         void (WINAPI *pFinal)(void *) = (void *)GetProcAddress(nt, "MD5Final");
         CHECK(pInit && pUpdate && pFinal);
-        unsigned char *ro = (unsigned char *)VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        CHECK(ro != NULL);
-        if (pInit && pUpdate && pFinal && ro) {
-            pInit(ro);
-            DWORD oldp = 0;
-            CHECK(VirtualProtect(ro, 4096, PAGE_READONLY, &oldp));
+        unsigned char *pg = (unsigned char *)VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(pg != NULL);
+        if (pInit && pUpdate && pFinal && pg) {
             struct frame f;
+            struct md5_unwind_ctx u;
             NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
-            f.rec.Handler = (PEXCEPTION_ROUTINE)handler; f.info = &i;
+            u.i = &i; u.fix_page = NULL;
+            f.rec.Handler = (PEXCEPTION_ROUTINE)md5_seh32_handler; f.info = (struct info *)&u;
             f.rec.Next = tib->ExceptionList; tib->ExceptionList = &f.rec;
 
+            /* Unfixable bad/NULL pointers caught via RtlUnwind */
             memset(&i, 0, sizeof i);
-            pInit((void *)(ULONG_PTR)0x4);
+            if (!__builtin_setjmp(u.jb)) { pInit((void *)(ULONG_PTR)0x4); CHECK(0); }
             CHECK(i.count == 1 && i.code == STATUS_ACCESS_VIOLATION && i.nparams == 2 && i.p0 == 1 && i.p1 == 0x4);
 
             memset(&i, 0, sizeof i);
-            pInit(ro);
-            CHECK(i.count == 1 && i.code == STATUS_ACCESS_VIOLATION && i.nparams == 2 && i.p0 == 1 && i.p1 == (ULONG_PTR)ro);
+            if (!__builtin_setjmp(u.jb)) { pInit(NULL); CHECK(0); }
+            CHECK(i.count == 1 && i.code == STATUS_ACCESS_VIOLATION && i.nparams == 2 && i.p0 == 1 && i.p1 == 0);
 
-            unsigned char sample[4] = { 1, 2, 3, 4 };
+            unsigned char sample[4] = { 'a', 'b', 'c', 0 };
             memset(&i, 0, sizeof i);
-            pUpdate((void *)(ULONG_PTR)0x4, sample, 4);
+            if (!__builtin_setjmp(u.jb)) { pUpdate((void *)(ULONG_PTR)0x4, sample, 3); CHECK(0); }
             CHECK(i.count == 1 && i.code == STATUS_ACCESS_VIOLATION && i.nparams == 2 && i.p0 == 0 && i.p1 == 0x4);
 
             memset(&i, 0, sizeof i);
-            pFinal(ro);
-            CHECK(i.count == 1 && i.code == STATUS_ACCESS_VIOLATION && i.nparams == 2 && i.p0 == 1 && i.p1 == (ULONG_PTR)ro);
+            if (!__builtin_setjmp(u.jb)) { pFinal(NULL); CHECK(0); }
+            CHECK(i.count == 1 && i.code == STATUS_ACCESS_VIOLATION && i.nparams == 2 && i.p0 == 0 && i.p1 == 0);
+
+            /* M1: ExceptionContinueExecution on PAGE_GUARD + PAGE_READONLY fixed via VirtualProtect completes exact MD5("abc") */
+            DWORD oldp = 0;
+            u.fix_page = pg;
+            CHECK(VirtualProtect(pg, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
+            memset(&i, 0, sizeof i);
+            pInit(pg);
+            CHECK(i.count == 1 && i.code == STATUS_GUARD_PAGE_VIOLATION && i.nparams == 2 && i.p0 == 1 && i.p1 == (ULONG_PTR)pg);
+
+            CHECK(VirtualProtect(pg, 4096, PAGE_READONLY, &oldp));
+            memset(&i, 0, sizeof i);
+            pUpdate(pg, sample, 3);
+            CHECK(i.count == 1 && i.code == STATUS_ACCESS_VIOLATION && i.nparams == 2 && i.p0 == 1 && i.p1 == (ULONG_PTR)pg);
+
+            CHECK(VirtualProtect(pg, 4096, PAGE_READONLY, &oldp));
+            memset(&i, 0, sizeof i);
+            pFinal(pg);
+            CHECK(i.count == 1 && i.code == STATUS_ACCESS_VIOLATION && i.nparams == 2 && i.p0 == 1 && i.p1 == (ULONG_PTR)pg);
+
+            static const unsigned char exp_abc[16] = {
+                0x90, 0x01, 0x50, 0x98, 0x3c, 0xd2, 0x4f, 0xb0,
+                0xd6, 0x96, 0x3f, 0x7d, 0x28, 0xe1, 0x7f, 0x72
+            };
+            CHECK(!memcmp(pg + 88, exp_abc, 16));
 
             tib->ExceptionList = f.rec.Next;
-            VirtualFree(ro, 0, MEM_RELEASE);
+            VirtualFree(pg, 0, MEM_RELEASE);
         }
     }
 

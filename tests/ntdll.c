@@ -2525,10 +2525,6 @@ static void test_md5(void)
         void (WINAPI *pFinal)(void *) = (void *)GetProcAddress(mods[m], "MD5Final");
         CHECK(pInit && pUpdate && pFinal);
         if (!pInit || !pUpdate || !pFinal) continue;
-        /* NULL / 0-length safety */
-        pInit(NULL);
-        pUpdate(NULL, (const unsigned char *)"abc", 3);
-        pFinal(NULL);
         /* RFC 1321 single-shot & byte-by-byte incremental vectors */
         for (size_t v = 0; v < sizeof vecs / sizeof vecs[0]; v++) {
             test_md5_ctx c1, c2;
@@ -2538,9 +2534,8 @@ static void test_md5(void)
             pInit(&c1);
             CHECK(c1.i[0] == 0 && c1.i[1] == 0 && c1.buf[0] == 0x67452301u && c1.buf[1] == 0xefcdab89u &&
                   c1.buf[2] == 0x98badcfeu && c1.buf[3] == 0x10325476u);
-            pUpdate(&c1, NULL, 0);
+            pUpdate(&c1, NULL, 0); /* len == 0 does not dereference data */
             pUpdate(&c1, (const unsigned char *)vecs[v].msg, (unsigned int)len);
-            pUpdate(&c1, NULL, 10); /* NULL data with nonzero len: ignored safely */
             pFinal(&c1);
             md5_hex(c1.digest, h1);
             CHECK(!strcmp(h1, vecs[v].hex));
@@ -2626,30 +2621,42 @@ static void test_md5(void)
     }
 }
 
-/* ---- RtlPcToFileHeader & GetModuleHandleEx(FROM_ADDRESS) for builtin & relay addresses ---- */
+/* ---- RtlPcToFileHeader, LdrFindEntryForAddress & GetModuleHandleEx(FROM_ADDRESS) for builtin & relay addresses ---- */
+typedef struct {
+    LIST_ENTRY InLoadOrderLinks, InMemoryOrderLinks, InInitializationOrderLinks;
+    void *DllBase;
+} test_ldr_entry;
+
 static void test_builtin_addr_resolution(void)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
     HMODULE u32 = LoadLibraryA("user32.dll");
-    CHECK(nt && k32 && u32);
+    HMODULE xi = LoadLibraryA("xinput1_4.dll");
+    HMODULE d3dc = LoadLibraryA("d3dcompiler_47.dll");
+    HMODULE icuuc = LoadLibraryA("icuuc.dll");
+    CHECK(nt && k32 && u32 && xi && d3dc && icuuc);
     void *(WINAPI *pc2hdr)(void *, void **) = (void *)GetProcAddress(nt, "RtlPcToFileHeader");
-    CHECK(pc2hdr != NULL);
-    if (!pc2hdr || !nt || !k32 || !u32) return;
+    NTSTATUS (WINAPI *ldr_find)(const void *, test_ldr_entry **) = (void *)GetProcAddress(nt, "LdrFindEntryForAddress");
+    CHECK(pc2hdr && ldr_find);
+    if (!pc2hdr || !ldr_find || !nt || !k32 || !u32 || !xi || !d3dc || !icuuc) return;
 
     struct { HMODULE mod; const char *sym; } cases[] = {
-        { nt,  "MD5Init" },
-        { nt,  "MD5Update" },
-        { nt,  "MD5Final" },
+        { nt,    "MD5Init" },
+        { nt,    "MD5Update" },
+        { nt,    "MD5Final" },
 #ifdef _WIN64
-        { nt,  "__chkstk" },          /* -norelay: always in Titania text */
+        { nt,    "__chkstk" },          /* -norelay: always in Titania text */
 #else
-        { nt,  "_chkstk" },           /* -norelay: always in Titania text */
+        { nt,    "_chkstk" },           /* -norelay: always in Titania text */
 #endif
-        { nt,  "NtClose" },
-        { k32, "GetTickCount" },
-        { k32, "RtlCaptureContext" }, /* -norelay: always in Titania text */
-        { u32, "GetSystemMetrics" },
+        { nt,    "NtClose" },
+        { k32,   "GetTickCount" },
+        { k32,   "RtlCaptureContext" }, /* -norelay: always in Titania text */
+        { u32,   "GetSystemMetrics" },
+        { xi,    "XInputGetState" },    /* family table TT_EXPORTS("xinput") -> xinput1_4.dll */
+        { d3dc,  "D3DReflect" },        /* group-name table TT_EXPORTS("d3dcompiler") -> d3dcompiler_47.dll */
+        { icuuc, "u_austrcpy" },        /* shared pri-2 across icuin/icuuc/icu -> loaded icuuc.dll */
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         void *fn = (void *)GetProcAddress(cases[i].mod, cases[i].sym);
@@ -2660,6 +2667,9 @@ static void test_builtin_addr_resolution(void)
         CHECK(ret == (void *)cases[i].mod && base == (void *)cases[i].mod);
         /* NULL out-param safety */
         CHECK(pc2hdr(fn, NULL) == (void *)cases[i].mod);
+        /* LdrFindEntryForAddress resolves builtin/relay addresses too (L3) */
+        test_ldr_entry *le = NULL;
+        CHECK(ldr_find(fn, &le) == 0 && le && le->DllBase == (void *)cases[i].mod);
 
         HMODULE out = NULL;
         CHECK(GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -2702,7 +2712,7 @@ static void test_builtin_addr_resolution(void)
             FreeLibrary(api);
         }
     }
-    /* Invalid addresses must return NULL / ERROR_MOD_NOT_FOUND */
+    /* Invalid addresses must return NULL / ERROR_MOD_NOT_FOUND / STATUS_NO_MORE_ENTRIES */
     {
         int stack_var = 0;
         void *bad_addrs[] = { NULL, (void *)(ULONG_PTR)0x4, (void *)(ULONG_PTR)0x10, &stack_var };
@@ -2710,6 +2720,8 @@ static void test_builtin_addr_resolution(void)
             void *base = (void *)(ULONG_PTR)0xdead;
             void *ret = pc2hdr(bad_addrs[i], &base);
             CHECK(ret == NULL && base == NULL);
+            test_ldr_entry *le = (test_ldr_entry *)(ULONG_PTR)0xdead;
+            CHECK(ldr_find(bad_addrs[i], &le) == (NTSTATUS)0x8000001A);
             HMODULE out = (HMODULE)(ULONG_PTR)0xdead;
             SetLastError(0);
             CHECK(!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -2720,6 +2732,9 @@ static void test_builtin_addr_resolution(void)
                                       (LPCWSTR)bad_addrs[i], &out) && out == NULL && GetLastError() == ERROR_MOD_NOT_FOUND);
         }
     }
+    FreeLibrary(icuuc);
+    FreeLibrary(d3dc);
+    FreeLibrary(xi);
     FreeLibrary(u32);
 }
 
@@ -2727,10 +2742,13 @@ static void test_builtin_addr_resolution(void)
 static void *md5_veh_jb[5];
 static volatile int md5_veh_active;
 static volatile int md5_veh_continue;
+static volatile int md5_veh_count;
+static void *volatile md5_veh_unprotect_page;
 static volatile DWORD md5_veh_code;
 static volatile DWORD md5_veh_nparams;
 static volatile ULONG_PTR md5_veh_info0;
 static volatile ULONG_PTR md5_veh_info1;
+static volatile ULONG_PTR md5_veh_addrs[4];
 static LONG WINAPI md5_av_veh(EXCEPTION_POINTERS *ep)
 {
     if (!md5_veh_active) return EXCEPTION_CONTINUE_SEARCH;
@@ -2740,8 +2758,16 @@ static LONG WINAPI md5_av_veh(EXCEPTION_POINTERS *ep)
     md5_veh_nparams = ep->ExceptionRecord->NumberParameters;
     md5_veh_info0 = ep->ExceptionRecord->NumberParameters >= 1 ? ep->ExceptionRecord->ExceptionInformation[0] : 0;
     md5_veh_info1 = ep->ExceptionRecord->NumberParameters >= 2 ? ep->ExceptionRecord->ExceptionInformation[1] : 0;
+    if (md5_veh_count < 4) md5_veh_addrs[md5_veh_count] = md5_veh_info1;
+    md5_veh_count++;
+    if (md5_veh_continue) {
+        if (code == STATUS_ACCESS_VIOLATION && md5_veh_unprotect_page) {
+            DWORD oldp = 0;
+            VirtualProtect(md5_veh_unprotect_page, 4096, PAGE_READWRITE, &oldp);
+        }
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     md5_veh_active = 0;
-    if (md5_veh_continue) return EXCEPTION_CONTINUE_EXECUTION;
     __builtin_longjmp(md5_veh_jb, 1);
     return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -2749,6 +2775,7 @@ static LONG WINAPI md5_av_veh(EXCEPTION_POINTERS *ep)
 static __attribute__((noinline)) int md5_catch_init(void (WINAPI *fn)(void *), void *ctx)
 {
     md5_veh_code = 0; md5_veh_nparams = 0; md5_veh_info0 = 99; md5_veh_info1 = 0;
+    md5_veh_count = 0; md5_veh_unprotect_page = NULL;
     md5_veh_continue = 0; md5_veh_active = 1;
     if (!__builtin_setjmp(md5_veh_jb)) { fn(ctx); md5_veh_active = 0; return 0; }
     return 1;
@@ -2757,6 +2784,7 @@ static __attribute__((noinline)) int md5_catch_update(void (WINAPI *fn)(void *, 
                                                       void *ctx, const unsigned char *data, unsigned int len)
 {
     md5_veh_code = 0; md5_veh_nparams = 0; md5_veh_info0 = 99; md5_veh_info1 = 0;
+    md5_veh_count = 0; md5_veh_unprotect_page = NULL;
     md5_veh_continue = 0; md5_veh_active = 1;
     if (!__builtin_setjmp(md5_veh_jb)) { fn(ctx, data, len); md5_veh_active = 0; return 0; }
     return 1;
@@ -2764,6 +2792,7 @@ static __attribute__((noinline)) int md5_catch_update(void (WINAPI *fn)(void *, 
 static __attribute__((noinline)) int md5_catch_final(void (WINAPI *fn)(void *), void *ctx)
 {
     md5_veh_code = 0; md5_veh_nparams = 0; md5_veh_info0 = 99; md5_veh_info1 = 0;
+    md5_veh_count = 0; md5_veh_unprotect_page = NULL;
     md5_veh_continue = 0; md5_veh_active = 1;
     if (!__builtin_setjmp(md5_veh_jb)) { fn(ctx); md5_veh_active = 0; return 0; }
     return 1;
@@ -2784,10 +2813,12 @@ static void test_md5_seh(void)
     unsigned char *two = (unsigned char *)VirtualAlloc(NULL, 8192, MEM_RESERVE, PAGE_NOACCESS);
     unsigned char *ro = (unsigned char *)VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     unsigned char *gp = (unsigned char *)VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    CHECK(two && ro && gp);
-    if (!two || !ro || !gp) return;
+    unsigned char *gdata = (unsigned char *)VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(two && ro && gp && gdata);
+    if (!two || !ro || !gp || !gdata) return;
     CHECK(VirtualAlloc(two, 4096, MEM_COMMIT, PAGE_READWRITE) == two);
     memset(two, 0x41, 4096);
+    for (int i = 0; i < 5000; i++) gdata[i] = (unsigned char)((i * 53 + 7) & 0xFF);
     pInit(ro);
     DWORD oldp = 0;
     CHECK(VirtualProtect(ro, 4096, PAGE_READONLY, &oldp));
@@ -2795,9 +2826,11 @@ static void test_md5_seh(void)
     PVOID veh = AddVectoredExceptionHandler(1, md5_av_veh);
     CHECK(veh != NULL);
 
-    /* 1. MD5Init((void*)0x4) -> write AV at 0x4 (ARC Raiders preloader.dll crash) */
+    /* 1. MD5Init((void*)0x4) & MD5Init(NULL) -> write AV at 0x4 / 0x0 (H1) */
     CHECK(md5_catch_init(pInit, (void *)(ULONG_PTR)0x4) == 1);
     CHECK(md5_veh_code == STATUS_ACCESS_VIOLATION && md5_veh_nparams == 2 && md5_veh_info0 == 1 && md5_veh_info1 == 0x4);
+    CHECK(md5_catch_init(pInit, NULL) == 1);
+    CHECK(md5_veh_code == STATUS_ACCESS_VIOLATION && md5_veh_nparams == 2 && md5_veh_info0 == 1 && md5_veh_info1 == 0);
 
     /* 1b. advapi32!MD5Init((void*)0x4) -> write AV at 0x4 */
     CHECK(md5_catch_init(pAdvInit, (void *)(ULONG_PTR)0x4) == 1);
@@ -2807,20 +2840,31 @@ static void test_md5_seh(void)
     CHECK(md5_catch_init(pInit, ro) == 1);
     CHECK(md5_veh_code == STATUS_ACCESS_VIOLATION && md5_veh_nparams == 2 && md5_veh_info0 == 1 && md5_veh_info1 == (ULONG_PTR)ro);
 
-    /* 3. MD5Update((void*)0x4, buf, 4) -> read AV at 0x4 */
+    /* 3. MD5Update bad/NULL ctx (including len == 0, H1) -> read/write AV */
     unsigned char sample[8] = { 't', 'e', 's', 't', 0, 0, 0, 0 };
     CHECK(md5_catch_update(pUpdate, (void *)(ULONG_PTR)0x4, sample, 4) == 1);
     CHECK(md5_veh_code == STATUS_ACCESS_VIOLATION && md5_veh_nparams == 2 && md5_veh_info0 == 0 && md5_veh_info1 == 0x4);
+    CHECK(md5_catch_update(pUpdate, NULL, sample, 4) == 1);
+    CHECK(md5_veh_code == STATUS_ACCESS_VIOLATION && md5_veh_nparams == 2 && md5_veh_info0 == 0 && md5_veh_info1 == 0);
+    CHECK(md5_catch_update(pUpdate, NULL, NULL, 0) == 1);
+    CHECK(md5_veh_code == STATUS_ACCESS_VIOLATION && md5_veh_nparams == 2 && md5_veh_info0 == 0 && md5_veh_info1 == 0);
+    CHECK(md5_catch_update(pUpdate, (void *)(ULONG_PTR)0x4, NULL, 0) == 1);
+    CHECK(md5_veh_code == STATUS_ACCESS_VIOLATION && md5_veh_nparams == 2 && md5_veh_info0 == 0 && md5_veh_info1 == 0x4);
 
-    /* 4. MD5Update(ro_ctx, buf, 4) -> write AV at ro */
+    /* 4. MD5Update(ro_ctx, ...) with len > 0 and len == 0 (H1) -> write AV at ro */
     CHECK(md5_catch_update(pUpdate, ro, sample, 4) == 1);
     CHECK(md5_veh_code == STATUS_ACCESS_VIOLATION && md5_veh_nparams == 2 && md5_veh_info0 == 1 && md5_veh_info1 == (ULONG_PTR)ro);
+    CHECK(md5_catch_update(pUpdate, ro, NULL, 0) == 1);
+    CHECK(md5_veh_code == STATUS_ACCESS_VIOLATION && md5_veh_nparams == 2 && md5_veh_info0 == 1 && md5_veh_info1 == (ULONG_PTR)ro);
 
-    /* 5. MD5Update(&ctx, (void*)0x4, 4) -> read AV at 0x4 */
+    /* 5. MD5Update(&ctx, (void*)0x4 / NULL, 4) -> read AV at 0x4 / 0x0 (H1) */
     test_md5_ctx ctx;
     pInit(&ctx);
     CHECK(md5_catch_update(pUpdate, &ctx, (const unsigned char *)(ULONG_PTR)0x4, 4) == 1);
     CHECK(md5_veh_code == STATUS_ACCESS_VIOLATION && md5_veh_nparams == 2 && md5_veh_info0 == 0 && md5_veh_info1 == 0x4);
+    pInit(&ctx);
+    CHECK(md5_catch_update(pUpdate, &ctx, NULL, 4) == 1);
+    CHECK(md5_veh_code == STATUS_ACCESS_VIOLATION && md5_veh_nparams == 2 && md5_veh_info0 == 0 && md5_veh_info1 == 0);
 
     /* 6. MD5Update(&ctx, boundary_unmapped, 16) -> read AV at two + 4096 */
     pInit(&ctx);
@@ -2832,38 +2876,56 @@ static void test_md5_seh(void)
     CHECK(md5_catch_update(pUpdate, &ctx, two, 5000) == 1);
     CHECK(md5_veh_code == STATUS_ACCESS_VIOLATION && md5_veh_nparams == 2 && md5_veh_info0 == 0 && md5_veh_info1 == (ULONG_PTR)(two + 4096));
 
-    /* 8. MD5Final((void*)0x4) -> read AV at 0x4 */
+    /* 8. MD5Final((void*)0x4) & MD5Final(NULL) (H1) -> read AV at 0x4 / 0x0 */
     CHECK(md5_catch_final(pFinal, (void *)(ULONG_PTR)0x4) == 1);
     CHECK(md5_veh_code == STATUS_ACCESS_VIOLATION && md5_veh_nparams == 2 && md5_veh_info0 == 0 && md5_veh_info1 == 0x4);
+    CHECK(md5_catch_final(pFinal, NULL) == 1);
+    CHECK(md5_veh_code == STATUS_ACCESS_VIOLATION && md5_veh_nparams == 2 && md5_veh_info0 == 0 && md5_veh_info1 == 0);
 
     /* 9. MD5Final(ro_ctx) -> write AV at ro */
     CHECK(md5_catch_final(pFinal, ro) == 1);
     CHECK(md5_veh_code == STATUS_ACCESS_VIOLATION && md5_veh_nparams == 2 && md5_veh_info0 == 1 && md5_veh_info1 == (ULONG_PTR)ro);
 
-    /* 10. PAGE_GUARD on ctx -> STATUS_GUARD_PAGE_VIOLATION once, then succeeds on retry */
+    /* 10. PAGE_GUARD on ctx caught via longjmp -> STATUS_GUARD_PAGE_VIOLATION once, then succeeds on retry */
     CHECK(VirtualProtect(gp, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
     CHECK(md5_catch_init(pInit, gp) == 1);
     CHECK(md5_veh_code == STATUS_GUARD_PAGE_VIOLATION && md5_veh_nparams == 2 && md5_veh_info0 == 1 && md5_veh_info1 == (ULONG_PTR)gp);
     CHECK(md5_catch_init(pInit, gp) == 0);
-    pUpdate(gp, (const unsigned char *)"abc", 3);
-    pFinal(gp);
-    {
-        test_md5_ctx res; char hex[33];
-        memcpy(&res, gp, sizeof res);
-        md5_hex(res.digest, hex);
-        CHECK(!strcmp(hex, "900150983cd24fb0d6963f7d28e17f72"));
-    }
 
-    /* 11. EXCEPTION_CONTINUE_EXECUTION from VEH returns cleanly to caller */
-    md5_veh_code = 0; md5_veh_nparams = 0; md5_veh_info0 = 99; md5_veh_info1 = 0;
-    md5_veh_continue = 1; md5_veh_active = 1;
-    pInit((void *)(ULONG_PTR)0x4);
-    CHECK(md5_veh_active == 0 && md5_veh_code == STATUS_ACCESS_VIOLATION && md5_veh_info0 == 1 && md5_veh_info1 == 0x4);
+    /* 11. M1: EXCEPTION_CONTINUE_EXECUTION on PAGE_GUARD ctx + multi-page PAGE_GUARD data completes exact digest */
+    {
+        test_md5_ctx ref;
+        pInit(&ref); pUpdate(&ref, gdata, 5000); pFinal(&ref);
+
+        CHECK(VirtualProtect(gp, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
+        CHECK(VirtualProtect(gdata, 8192, PAGE_READWRITE | PAGE_GUARD, &oldp));
+        md5_veh_code = 0; md5_veh_count = 0; md5_veh_unprotect_page = NULL;
+        md5_veh_continue = 1; md5_veh_active = 1;
+        pInit(gp);
+        CHECK(md5_veh_count == 1 && md5_veh_code == STATUS_GUARD_PAGE_VIOLATION && md5_veh_info0 == 1 && md5_veh_info1 == (ULONG_PTR)gp);
+
+        md5_veh_count = 0; md5_veh_code = 0;
+        pUpdate(gp, gdata, 5000);
+        CHECK(md5_veh_count == 2 && md5_veh_code == STATUS_GUARD_PAGE_VIOLATION && md5_veh_info0 == 0 &&
+              md5_veh_addrs[0] == (ULONG_PTR)gdata && md5_veh_addrs[1] == (ULONG_PTR)(gdata + 4096));
+
+        /* Also test PAGE_READONLY ctx fixed via VirtualProtect in VEH + EXCEPTION_CONTINUE_EXECUTION during MD5Final */
+        CHECK(VirtualProtect(gp, 4096, PAGE_READONLY, &oldp));
+        md5_veh_count = 0; md5_veh_code = 0; md5_veh_unprotect_page = gp;
+        pFinal(gp);
+        md5_veh_active = 0; md5_veh_continue = 0; md5_veh_unprotect_page = NULL;
+        CHECK(md5_veh_count == 1 && md5_veh_code == STATUS_ACCESS_VIOLATION && md5_veh_info0 == 1 && md5_veh_info1 == (ULONG_PTR)gp);
+
+        test_md5_ctx got;
+        memcpy(&got, gp, sizeof got);
+        CHECK(!memcmp(got.digest, ref.digest, 16));
+    }
 
     RemoveVectoredExceptionHandler(veh);
     VirtualFree(two, 0, MEM_RELEASE);
     VirtualFree(ro, 0, MEM_RELEASE);
     VirtualFree(gp, 0, MEM_RELEASE);
+    VirtualFree(gdata, 0, MEM_RELEASE);
     if (adv) FreeLibrary(adv);
 }
 

@@ -27,7 +27,6 @@
 #include <sys/sysinfo.h>
 #include <sys/times.h>
 #include <sys/random.h>
-#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 #include <wctype.h>
@@ -2177,206 +2176,361 @@ static void md5_transform(uint32_t state[4], const uint8_t block[64])
     state[0] += a; state[1] += b; state[2] += c; state[3] += d;
 }
 
-extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp */
-extern bool tt_vm_guard_consume(const void *addr);                  /* kernel32_vm.cpp */
-#ifndef __x86_64__
+extern __thread uintptr_t tt_peek_fault_addr;   /* kernel32_heap.cpp / seh*.cpp */
+extern __thread int tt_peek_fault_vm;
+#ifdef __x86_64__
+extern "C" WINAPI void tt_raise_exception_retriable(DWORD, DWORD, DWORD, const ULONG_PTR *, CONTEXT *);
+#else
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 #endif
+
+static constexpr uint32_t md5_init_hdr[6] = {
+    0u, 0u, 0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u
+};
 
 struct md5_fault {
     DWORD code;
     ULONG_PTR info[2];
 };
 
-static bool md5_safe_read(void *dst, const void *src, size_t n, md5_fault *flt)
-{
-    pid_t pid = getpid();
-    uintptr_t a = (uintptr_t)src;
-    uint8_t *out = (uint8_t *)dst;
-    bool retried = false;
-    while (n) {
-        size_t max_no_wrap = (~(uintptr_t)0 - a) + 1;
-        size_t chunk = (a && n > max_no_wrap) ? max_no_wrap : n;
-        struct iovec l = { out, chunk }, r = { (void *)a, chunk };
-        ssize_t got = process_vm_readv(pid, &l, 1, &r, 1, 0);
-        if (got == (ssize_t)chunk) {
-            out += chunk;
-            n -= chunk;
-            if (!n) return true;
-            a += chunk;
-            retried = false;
-            continue;
-        }
-        size_t done = got > 0 ? (size_t)got : 0;
-        uintptr_t fail = a + done;
-        if (done) retried = false;
-        if (!retried && tt_lazy_export_dir((const void *)fail, 1)) {
-            out += done;
-            a = fail;
-            n -= done;
-            retried = true;
-            continue;
-        }
-        flt->code = tt_vm_guard_consume((const void *)fail) ? 0x80000001u /* STATUS_GUARD_PAGE_VIOLATION */
-                                                            : 0xC0000005u /* STATUS_ACCESS_VIOLATION */;
-        flt->info[0] = 0;
-        flt->info[1] = (ULONG_PTR)fail;
-        return false;
-    }
-    return true;
-}
+enum md5_phase : uint8_t {
+    MD5_PH_INIT_WR,
+    MD5_PH_UPD_RD_CTX,
+    MD5_PH_UPD_WR_CNT,
+    MD5_PH_UPD_DATA,
+    MD5_PH_UPD_WR_CTX,
+    MD5_PH_FIN_RD_CTX,
+    MD5_PH_FIN_WR_CTX,
+};
 
-static bool md5_safe_write(void *dst, const void *src, size_t n, md5_fault *flt)
-{
-    pid_t pid = getpid();
-    uintptr_t a = (uintptr_t)dst;
-    const uint8_t *in = (const uint8_t *)src;
-    while (n) {
-        size_t max_no_wrap = (~(uintptr_t)0 - a) + 1;
-        size_t chunk = (a && n > max_no_wrap) ? max_no_wrap : n;
-        struct iovec l = { const_cast<uint8_t *>(in), chunk }, r = { (void *)a, chunk };
-        ssize_t got = process_vm_writev(pid, &l, 1, &r, 1, 0);
-        if (got == (ssize_t)chunk) {
-            in += chunk;
-            n -= chunk;
-            if (!n) return true;
-            a += chunk;
-            continue;
-        }
-        size_t done = got > 0 ? (size_t)got : 0;
-        uintptr_t fail = a + done;
-        flt->code = tt_vm_guard_consume((const void *)fail) ? 0x80000001u /* STATUS_GUARD_PAGE_VIOLATION */
-                                                            : 0xC0000005u /* STATUS_ACCESS_VIOLATION */;
-        flt->info[0] = 1;
-        flt->info[1] = (ULONG_PTR)fail;
-        return false;
-    }
-    return true;
-}
-
-static bool md5_init_impl(void *ctx_raw, md5_fault *flt)
-{
-    if (!ctx_raw) return true;
-    uint32_t hdr[6] = { 0, 0, 0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u };
-    return md5_safe_write(ctx_raw, hdr, sizeof hdr, flt);
-}
-
-static bool md5_update_impl(void *ctx_raw, const unsigned char *data, unsigned int len, md5_fault *flt)
-{
-    if (!ctx_raw || !len || !data) return true;
+struct md5_resume_state {
+    md5_fault flt;
+    md5_phase phase;
+    uint8_t off;
+    uint32_t used;
+    uint8_t *ctx_raw;
+    const uint8_t *data;
+    uint32_t len;
     TT_MD5_CTX c;
+};
+
+/* 0-syscall fault-guarded copy via tt_peek_table: rview_fault (vm==3) and tt_lazy_export_dir
+ * retry transparently inside fault_handler; PAGE_GUARD (vm==1) and AV (vm==0) jump to label 2
+ * with exact progress (n - rem) and faulting address intact. */
+static inline bool md5_copy_user(void *dst, const void *src, size_t n, bool write_user, size_t *done_out, md5_fault *flt)
+{
+    if (!n) { if (done_out) *done_out = 0; return true; }
+    const uint8_t *s = (const uint8_t *)src;
+    uint8_t *d = (uint8_t *)dst;
+    size_t rem = n;
+    int ok;
+    __asm__ volatile(
+        "cld\n\t"
+        "1: rep movsb\n\t"
+        "movl $1, %0\n\t"
+        "jmp 3f\n\t"
+        "2: xorl %0, %0\n\t"
+        "3:\n\t"
+        ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long 2b - .\n.popsection\n"
+        : "=&r"(ok), "+S"(s), "+D"(d), "+c"(rem)
+        :
+        : "memory", "cc");
+    if (__builtin_expect(ok, 1)) {
+        if (done_out) *done_out = n;
+        return true;
+    }
+    size_t done = n - rem;
+    if (done_out) *done_out = done;
+    uintptr_t uptr = write_user ? (uintptr_t)d : (uintptr_t)s;
+    /* x64 #GP for non-canonical addresses leaves si_addr == 0; fall back to the faulting pointer. */
+    uintptr_t fail = (tt_peek_fault_addr || !uptr) ? tt_peek_fault_addr : uptr;
+    flt->code = (tt_peek_fault_vm == 1) ? 0x80000001u /* STATUS_GUARD_PAGE_VIOLATION */
+                                        : 0xC0000005u /* STATUS_ACCESS_VIOLATION */;
+    flt->info[0] = write_user ? 1 : 0;
+    flt->info[1] = (ULONG_PTR)fail;
+    return false;
+}
+
+static inline void md5_feed(TT_MD5_CTX *c, uint32_t *used_p, const uint8_t *p, uint32_t rem)
+{
+    uint32_t used = *used_p;
+    if (used) {
+        uint32_t fill = 64u - used;
+        if (rem < fill) {
+            memcpy(c->in + used, p, rem);
+            *used_p = used + rem;
+            return;
+        }
+        memcpy(c->in + used, p, fill);
+        md5_transform(c->buf, c->in);
+        p += fill;
+        rem -= fill;
+        used = 0;
+    }
+    while (rem >= 64u) {
+        md5_transform(c->buf, p);
+        p += 64u;
+        rem -= 64u;
+    }
+    if (rem) {
+        memcpy(c->in, p, rem);
+        used = rem;
+    }
+    *used_p = used;
+}
+
+static inline void md5_pad_and_finish(TT_MD5_CTX *c)
+{
+    uint32_t used = (c->i[0] >> 3) & 63u;
+    c->in[used++] = 0x80u;
+    if (used > 56u) {
+        memset(c->in + used, 0, 64u - used);
+        md5_transform(c->buf, c->in);
+        used = 0;
+    }
+    memset(c->in + used, 0, 56u - used);
+    memcpy(c->in + 56, c->i, 8);
+    md5_transform(c->buf, c->in);
+    memcpy(c->digest, c->buf, 16);
+}
+
+static __thread md5_resume_state md5_pending_state;
+
+static bool md5_resume(md5_resume_state *st)
+{
     constexpr size_t state_sz = offsetof(TT_MD5_CTX, digest);
-    if (!md5_safe_read(&c, ctx_raw, state_sz, flt)) return false;
+    constexpr size_t buf_off = offsetof(TT_MD5_CTX, buf);
+    size_t done = 0;
+    switch (st->phase) {
+    case MD5_PH_INIT_WR:
+        if (!md5_copy_user(st->ctx_raw + st->off, (const uint8_t *)md5_init_hdr + st->off, sizeof md5_init_hdr - st->off, true, &done, &st->flt)) {
+            st->off = (uint8_t)(st->off + done);
+            return false;
+        }
+        return true;
+
+    case MD5_PH_UPD_RD_CTX:
+        if (!md5_copy_user((uint8_t *)&st->c + st->off, st->ctx_raw + st->off, state_sz - st->off, false, &done, &st->flt)) {
+            st->off = (uint8_t)(st->off + done);
+            return false;
+        }
+        {
+            uint32_t prev = st->c.i[0];
+            st->used = (prev >> 3) & 63u;
+            st->c.i[0] = prev + (st->len << 3);
+            if (st->c.i[0] < prev) st->c.i[1]++;
+            st->c.i[1] += (st->len >> 29);
+        }
+        st->phase = MD5_PH_UPD_WR_CNT;
+        st->off = 0;
+        [[fallthrough]];
+
+    case MD5_PH_UPD_WR_CNT:
+        if (!md5_copy_user(st->ctx_raw + st->off, (const uint8_t *)st->c.i + st->off, sizeof st->c.i - st->off, true, &done, &st->flt)) {
+            st->off = (uint8_t)(st->off + done);
+            return false;
+        }
+        if (!st->len) return true;
+        st->phase = MD5_PH_UPD_DATA;
+        [[fallthrough]];
+
+    case MD5_PH_UPD_DATA: {
+        uint8_t chunk[4096];
+        while (st->len) {
+            uint32_t take = st->len < sizeof chunk ? st->len : (uint32_t)sizeof chunk;
+            bool ok = md5_copy_user(chunk, st->data, take, false, &done, &st->flt);
+            if (done) {
+                md5_feed(&st->c, &st->used, chunk, (uint32_t)done);
+                st->data += done;
+                st->len -= (uint32_t)done;
+            }
+            if (!ok) return false;
+        }
+        st->phase = MD5_PH_UPD_WR_CTX;
+        st->off = (uint8_t)buf_off;
+        [[fallthrough]];
+    }
+
+    case MD5_PH_UPD_WR_CTX:
+        if (!md5_copy_user(st->ctx_raw + st->off, (const uint8_t *)&st->c + st->off, state_sz - st->off, true, &done, &st->flt)) {
+            st->off = (uint8_t)(st->off + done);
+            return false;
+        }
+        return true;
+
+    case MD5_PH_FIN_RD_CTX:
+        if (!md5_copy_user((uint8_t *)&st->c + st->off, st->ctx_raw + st->off, state_sz - st->off, false, &done, &st->flt)) {
+            st->off = (uint8_t)(st->off + done);
+            return false;
+        }
+        md5_pad_and_finish(&st->c);
+        st->phase = MD5_PH_FIN_WR_CTX;
+        st->off = 0;
+        [[fallthrough]];
+
+    case MD5_PH_FIN_WR_CTX:
+        if (!md5_copy_user(st->ctx_raw + st->off, (const uint8_t *)&st->c + st->off, sizeof st->c - st->off, true, &done, &st->flt)) {
+            st->off = (uint8_t)(st->off + done);
+            return false;
+        }
+        return true;
+    }
+    return true;
+}
+
+extern "C" __attribute__((used)) WINAPI md5_resume_state *tt_md5_init_inner(void *ctx_raw)
+{
+    md5_fault flt;
+    size_t done = 0;
+    if (__builtin_expect(md5_copy_user(ctx_raw, md5_init_hdr, sizeof md5_init_hdr, true, &done, &flt), 1))
+        return nullptr;
+    md5_pending_state.flt = flt;
+    md5_pending_state.phase = MD5_PH_INIT_WR;
+    md5_pending_state.off = (uint8_t)done;
+    md5_pending_state.ctx_raw = (uint8_t *)ctx_raw;
+    return &md5_pending_state;
+}
+
+extern "C" __attribute__((used)) WINAPI md5_resume_state *tt_md5_update_inner(void *ctx_raw, const unsigned char *data, unsigned int len)
+{
+    constexpr size_t state_sz = offsetof(TT_MD5_CTX, digest);
+    constexpr size_t buf_off = offsetof(TT_MD5_CTX, buf);
+    TT_MD5_CTX c;
+    md5_fault flt;
+    size_t done = 0;
+    if (__builtin_expect(!md5_copy_user(&c, ctx_raw, state_sz, false, &done, &flt), 0)) {
+        md5_pending_state.flt = flt;
+        md5_pending_state.phase = MD5_PH_UPD_RD_CTX;
+        md5_pending_state.off = (uint8_t)done;
+        md5_pending_state.ctx_raw = (uint8_t *)ctx_raw;
+        md5_pending_state.data = data;
+        md5_pending_state.len = len;
+        if (done) memcpy(&md5_pending_state.c, &c, done);
+        return &md5_pending_state;
+    }
     uint32_t prev = c.i[0];
     uint32_t used = (prev >> 3) & 63u;
     c.i[0] = prev + (len << 3);
     if (c.i[0] < prev) c.i[1]++;
     c.i[1] += (len >> 29);
-    /* Write bit count first, matching Windows (read-only ctx faults before reading data). */
-    if (!md5_safe_write(ctx_raw, c.i, sizeof c.i, flt)) return false;
+    /* Write bit count first, matching Windows (read-only ctx faults even when len == 0). */
+    if (__builtin_expect(!md5_copy_user(ctx_raw, c.i, sizeof c.i, true, &done, &flt), 0)) {
+        md5_pending_state.flt = flt;
+        md5_pending_state.phase = MD5_PH_UPD_WR_CNT;
+        md5_pending_state.off = (uint8_t)done;
+        md5_pending_state.used = used;
+        md5_pending_state.ctx_raw = (uint8_t *)ctx_raw;
+        md5_pending_state.data = data;
+        md5_pending_state.len = len;
+        md5_pending_state.c = c;
+        return &md5_pending_state;
+    }
+    if (!len) return nullptr;
     uint8_t chunk[4096];
     while (len) {
         uint32_t take = len < sizeof chunk ? len : (uint32_t)sizeof chunk;
-        if (!md5_safe_read(chunk, data, take, flt)) return false;
-        const uint8_t *p = chunk;
-        uint32_t rem = take;
-        if (used) {
-            uint32_t fill = 64u - used;
-            if (rem < fill) {
-                memcpy(c.in + used, p, rem);
-                used += rem;
-                rem = 0;
-            } else {
-                memcpy(c.in + used, p, fill);
-                md5_transform(c.buf, c.in);
-                p += fill;
-                rem -= fill;
-                used = 0;
-            }
+        bool ok = md5_copy_user(chunk, data, take, false, &done, &flt);
+        if (done) {
+            md5_feed(&c, &used, chunk, (uint32_t)done);
+            data += done;
+            len -= (uint32_t)done;
         }
-        while (rem >= 64u) {
-            md5_transform(c.buf, p);
-            p += 64u;
-            rem -= 64u;
+        if (__builtin_expect(!ok, 0)) {
+            md5_pending_state.flt = flt;
+            md5_pending_state.phase = MD5_PH_UPD_DATA;
+            md5_pending_state.used = used;
+            md5_pending_state.ctx_raw = (uint8_t *)ctx_raw;
+            md5_pending_state.data = data;
+            md5_pending_state.len = len;
+            md5_pending_state.c = c;
+            return &md5_pending_state;
         }
-        if (rem) {
-            memcpy(c.in, p, rem);
-            used = rem;
-        }
-        data += take;
-        len -= take;
     }
-    return md5_safe_write(ctx_raw, &c, state_sz, flt);
+    if (__builtin_expect(!md5_copy_user((uint8_t *)ctx_raw + buf_off, (const uint8_t *)&c + buf_off, state_sz - buf_off, true, &done, &flt), 0)) {
+        md5_pending_state.flt = flt;
+        md5_pending_state.phase = MD5_PH_UPD_WR_CTX;
+        md5_pending_state.off = (uint8_t)(buf_off + done);
+        md5_pending_state.ctx_raw = (uint8_t *)ctx_raw;
+        md5_pending_state.c = c;
+        return &md5_pending_state;
+    }
+    return nullptr;
 }
 
-static bool md5_final_impl(void *ctx_raw, md5_fault *flt)
+extern "C" __attribute__((used)) WINAPI md5_resume_state *tt_md5_final_inner(void *ctx_raw)
 {
-    if (!ctx_raw) return true;
+    constexpr size_t state_sz = offsetof(TT_MD5_CTX, digest);
     TT_MD5_CTX c;
-    if (!md5_safe_read(&c, ctx_raw, offsetof(TT_MD5_CTX, digest), flt)) return false;
-    uint32_t used = (c.i[0] >> 3) & 63u;
-    c.in[used++] = 0x80u;
-    if (used > 56u) {
-        memset(c.in + used, 0, 64u - used);
-        md5_transform(c.buf, c.in);
-        used = 0;
+    md5_fault flt;
+    size_t done = 0;
+    if (__builtin_expect(!md5_copy_user(&c, ctx_raw, state_sz, false, &done, &flt), 0)) {
+        md5_pending_state.flt = flt;
+        md5_pending_state.phase = MD5_PH_FIN_RD_CTX;
+        md5_pending_state.off = (uint8_t)done;
+        md5_pending_state.ctx_raw = (uint8_t *)ctx_raw;
+        if (done) memcpy(&md5_pending_state.c, &c, done);
+        return &md5_pending_state;
     }
-    memset(c.in + used, 0, 56u - used);
-    memcpy(c.in + 56, c.i, 8);
-    md5_transform(c.buf, c.in);
-    memcpy(c.digest, c.buf, 16);
-    return md5_safe_write(ctx_raw, &c, sizeof c, flt);
+    md5_pad_and_finish(&c);
+    if (__builtin_expect(!md5_copy_user(ctx_raw, &c, sizeof c, true, &done, &flt), 0)) {
+        md5_pending_state.flt = flt;
+        md5_pending_state.phase = MD5_PH_FIN_WR_CTX;
+        md5_pending_state.off = (uint8_t)done;
+        md5_pending_state.ctx_raw = (uint8_t *)ctx_raw;
+        md5_pending_state.c = c;
+        return &md5_pending_state;
+    }
+    return nullptr;
 }
 
 #ifdef __x86_64__
-/* Titania frames have no PE unwind info, so on x64 raise via a tail-jump to tt_RaiseException after
- * restoring the caller's frame (like CXX_GUARDED in cxx_throw.h) so both VEH and __try/__except catch it. */
-static __thread md5_fault md5_pending_fault;
-static_assert(offsetof(md5_fault, code) == 0 && offsetof(md5_fault, info) == 8, "md5_fault asm offsets");
-extern "C" __attribute__((used)) WINAPI const md5_fault *tt_md5_init_inner(void *ctx_raw)
+/* Titania frames have no PE unwind info, so on x64 fault paths capture the caller's context via
+ * tt_seh_fault_tramp (seh_asm.S) and raise via tt_raise_exception_retriable so both VEH
+ * (including EXCEPTION_CONTINUE_EXECUTION retries) and frame-based __try/__except work cleanly. */
+extern "C" __attribute__((used)) WINAPI void tt_md5_handle_fault(md5_resume_state *tls, CONTEXT *caller_ctx)
 {
-    return md5_init_impl(ctx_raw, &md5_pending_fault) ? nullptr : &md5_pending_fault;
-}
-extern "C" __attribute__((used)) WINAPI const md5_fault *tt_md5_update_inner(void *ctx_raw, const unsigned char *data, unsigned int len)
-{
-    return md5_update_impl(ctx_raw, data, len, &md5_pending_fault) ? nullptr : &md5_pending_fault;
-}
-extern "C" __attribute__((used)) WINAPI const md5_fault *tt_md5_final_inner(void *ctx_raw)
-{
-    return md5_final_impl(ctx_raw, &md5_pending_fault) ? nullptr : &md5_pending_fault;
+    md5_resume_state st = *tls;   /* local copy: re-entrant if a handler calls MD5* */
+    for (;;) {
+        CONTEXT ctx = *caller_ctx;
+        tt_raise_exception_retriable(st.flt.code, 0, 2, st.flt.info, &ctx);
+        if (md5_resume(&st)) return;
+    }
 }
 #define MD5_SEH_WRAP(sym, inner)                                                                       \
     extern "C" WINAPI void sym(void);                                                                  \
-    __asm__(".text\n\t.globl " #sym "\n\t.type " #sym ",@function\n" #sym ":\n\t"                      \
+    __asm__(".pushsection .text\n\t.globl " #sym "\n\t.type " #sym ",@function\n" #sym ":\n\t"         \
             "pushq %rbp\n\tmovq %rsp, %rbp\n\tandq $-16, %rsp\n\tsubq $0x20, %rsp\n\t"                 \
             "call " #inner "\n\t"                                                                      \
             "testq %rax, %rax\n\tjnz 1f\n\t"                                                           \
             "movq %rbp, %rsp\n\tpopq %rbp\n\tret\n"                                                    \
-            "1:\n\t"                                                                                   \
-            "movl (%rax), %ecx\n\t"                                                                    \
-            "xorl %edx, %edx\n\t"                                                                      \
-            "movl $2, %r8d\n\t"                                                                        \
-            "leaq 8(%rax), %r9\n\t"                                                                    \
-            "movq %rbp, %rsp\n\tpopq %rbp\n\tjmp tt_RaiseException\n");
+            "1:\n\tleaq tt_md5_handle_fault(%rip), %r11\n\tjmp tt_seh_fault_tramp\n"                   \
+            ".size " #sym ", . - " #sym "\n\t.popsection\n");
 MD5_SEH_WRAP(tt_MD5Init, tt_md5_init_inner)
 MD5_SEH_WRAP(tt_MD5Update, tt_md5_update_inner)
 MD5_SEH_WRAP(tt_MD5Final, tt_md5_final_inner)
 #undef MD5_SEH_WRAP
 #else
-static WINAPI void tt_MD5Init(void *ctx_raw)
+/* no_sanitize_address on the thin raise/unwind wrappers avoids leaving poisoned stack shadow under SAN=asan
+ * when an i386 SEH handler unwinds out of tt_RaiseException via restore_context. */
+static __attribute__((noinline, no_sanitize_address)) void md5_handle_fault_32(md5_resume_state *tls)
 {
-    md5_fault f;
-    if (!md5_init_impl(ctx_raw, &f)) tt_RaiseException(f.code, 0, 2, f.info);
+    md5_resume_state st = *tls;
+    for (;;) {
+        tt_RaiseException(st.flt.code, 0, 2, st.flt.info);
+        if (md5_resume(&st)) return;
+    }
 }
-static WINAPI void tt_MD5Update(void *ctx_raw, const unsigned char *data, unsigned int len)
+static __attribute__((no_sanitize_address)) WINAPI void tt_MD5Init(void *ctx_raw)
 {
-    md5_fault f;
-    if (!md5_update_impl(ctx_raw, data, len, &f)) tt_RaiseException(f.code, 0, 2, f.info);
+    if (md5_resume_state *s = tt_md5_init_inner(ctx_raw)) md5_handle_fault_32(s);
 }
-static WINAPI void tt_MD5Final(void *ctx_raw)
+static __attribute__((no_sanitize_address)) WINAPI void tt_MD5Update(void *ctx_raw, const unsigned char *data, unsigned int len)
 {
-    md5_fault f;
-    if (!md5_final_impl(ctx_raw, &f)) tt_RaiseException(f.code, 0, 2, f.info);
+    if (md5_resume_state *s = tt_md5_update_inner(ctx_raw, data, len)) md5_handle_fault_32(s);
+}
+static __attribute__((no_sanitize_address)) WINAPI void tt_MD5Final(void *ctx_raw)
+{
+    if (md5_resume_state *s = tt_md5_final_inner(ctx_raw)) md5_handle_fault_32(s);
 }
 #endif
 

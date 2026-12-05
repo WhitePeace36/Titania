@@ -514,6 +514,9 @@ static xseg *xh_seg_of(xheap *h, const void *a)
     return NULL;
 }
 extern "C" const int32_t __start_tt_peek_table[], __stop_tt_peek_table[];
+/* Fault details recorded by the signal handler whenever tt_peek_resume catches a fault (async-signal-safe). */
+__thread uintptr_t tt_peek_fault_addr;
+__thread int tt_peek_fault_vm;
 /* a fault at one of the inline reads: where to resume, or 0 (async-signal-safe) */
 extern "C" uintptr_t tt_peek_resume(uintptr_t pc)
 {

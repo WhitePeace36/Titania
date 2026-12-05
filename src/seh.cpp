@@ -547,13 +547,22 @@ static void raise_caller(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, char *
     if (m) snprintf(out, n, ", raised by %s+%#llx", m->name, (unsigned long long)(ret - (uintptr_t)m->base));
     else snprintf(out, n, ", raised by %#llx", (unsigned long long)ret);
 }
-static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked)
+static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked, bool retriable = false, DWORD64 orig_rip = 0, DWORD64 orig_rsp = 0)
 {
     EXCEPTION_POINTERS ep = { rec, ctx };
     /* with a debugger: no top-level filter (UnhandledExceptionFilter says EXCEPTION_CONTINUE_SEARCH), the second chance
      * goes to the debugger; DBG_CONTINUE goes on at the context, anything else ends the process */
-    if (tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) { tt_nosuspend = region; tt_ns_blocked = blocked; tt_RtlRestoreContext(ctx, NULL); } }
-    else if (call_top_filter(&ep) == -1) { tt_nosuspend = region; tt_ns_blocked = blocked; tt_RtlRestoreContext(ctx, rec); }   /* EXCEPTION_CONTINUE_EXECUTION */
+    if (tt_dbg_on) {
+        if (tt_dbg_exception(rec, ctx, false, false)) {
+            tt_nosuspend = region; tt_ns_blocked = blocked;
+            if (retriable && ctx->Rip == orig_rip && ctx->Rsp == orig_rsp) return;
+            tt_RtlRestoreContext(ctx, NULL);
+        }
+    } else if (call_top_filter(&ep) == -1) {
+        tt_nosuspend = region; tt_ns_blocked = blocked;
+        if (retriable && ctx->Rip == orig_rip && ctx->Rsp == orig_rsp) return;
+        tt_RtlRestoreContext(ctx, rec);
+    }   /* EXCEPTION_CONTINUE_EXECUTION */
     tt_module *m = tt_find_module_by_addr(rec->ExceptionAddress);
     char by[128]; raise_caller(rec, ctx, by, sizeof by);
     const char *cname = tt_seh_code_name(rec->ExceptionCode);
@@ -722,7 +731,7 @@ bool __attribute__((noinline)) tt_seh_guard(void (*fn)(void *), void *arg, tt_se
 }
 
 static void pe_frames(CONTEXT ctx, char *line, int *len, int cap);
-static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 = false)
+static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 = false, bool retriable = false)
 {
     /* The program's handlers run from here. A fault inside one of Titania's no-suspend regions (a bad pointer
      * handed to an API) must not leave the counter raised while they run, or for the life of the thread when
@@ -766,9 +775,18 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
             if (found) tt_log("  stack:%s\n", line);
         }
     }
+    DWORD64 orig_rip = orig->Rip, orig_rsp = orig->Rsp;
     /* a debugger's first chance, before the vectored handlers (KiDispatchException); DBG_CONTINUE goes on at the context */
-    if (tt_dbg_on && tt_dbg_exception(rec, orig, true, int3)) { tt_nosuspend = region.count; tt_ns_blocked = region.blocked; tt_RtlRestoreContext(orig, NULL); }
-    if (call_veh(veh_list, rec, orig) == -1) { call_veh(vch_list, rec, orig); tt_nosuspend = region.count; tt_ns_blocked = region.blocked; tt_RtlRestoreContext(orig, rec); }
+    if (tt_dbg_on && tt_dbg_exception(rec, orig, true, int3)) {
+        tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
+        if (retriable && orig->Rip == orig_rip && orig->Rsp == orig_rsp) return;
+        tt_RtlRestoreContext(orig, NULL);
+    }
+    if (call_veh(veh_list, rec, orig) == -1) {
+        call_veh(vch_list, rec, orig); tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
+        if (retriable && orig->Rip == orig_rip && orig->Rsp == orig_rsp) return;
+        tt_RtlRestoreContext(orig, rec);
+    }
     int level = ddepth, start = ddepth;
     /* private copy: handlers may hand 'orig' to RtlUnwindEx as its scratch ContextRecord */
     CONTEXT raise_ctx = *orig;
@@ -799,6 +817,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
                 }
                 ddepth = level;
                 call_veh(vch_list, rec, orig);
+                if (retriable && orig->Rip == orig_rip && orig->Rsp == orig_rsp) return;
                 tt_RtlRestoreContext(orig, rec);
             }
             if (r == ExceptionCollidedUnwind) {
@@ -828,7 +847,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
         ctx = next;
     }
     ddepth = level;
-    unhandled(rec, orig, region.count, region.blocked);
+    unhandled(rec, orig, region.count, region.blocked, retriable, orig_rip, orig_rsp);
 }
 
 extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
@@ -841,6 +860,18 @@ extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD na
     if (nargs > EXCEPTION_MAXIMUM_PARAMETERS) nargs = EXCEPTION_MAXIMUM_PARAMETERS;
     if (args) { rec.NumberParameters = nargs; memcpy(rec.ExceptionInformation, args, nargs * sizeof(ULONG_PTR)); }
     dispatch_exception(&rec, ctx);
+}
+
+/* Retriable variant for builtin functions that raise Win32 faults from a PE caller's context:
+ * returns if a handler returns EXCEPTION_CONTINUE_EXECUTION without redirecting Rip/Rsp so the
+ * builtin can retry the faulting memory access (e.g. after PAGE_GUARD or VirtualProtect in VEH). */
+extern "C" WINAPI void tt_raise_exception_retriable(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
+{
+    if (uintptr_t pc = __atomic_load_n(&tt_raise_return_pc, __ATOMIC_ACQUIRE)) { ctx->Rip = pc; ctx->Rsp -= 8; }
+    EXCEPTION_RECORD rec = { code, flags & EXCEPTION_NONCONTINUABLE, NULL, (void *)ctx->Rip, 0, { 0 } };
+    if (nargs > EXCEPTION_MAXIMUM_PARAMETERS) nargs = EXCEPTION_MAXIMUM_PARAMETERS;
+    if (args) { rec.NumberParameters = nargs; memcpy(rec.ExceptionInformation, args, nargs * sizeof(ULONG_PTR)); }
+    dispatch_exception(&rec, ctx, false, true);
 }
 
 extern "C" WINAPI void tt_rtl_raise_impl(EXCEPTION_RECORD *rec, CONTEXT *ctx)
@@ -1030,6 +1061,8 @@ static void ucontext_to_context(const ucontext_t *uc, CONTEXT *c)
 static struct sigaction prev_actions[32];
 extern "C" char tt_peek_fault[], tt_peek_fixup[];
 extern "C" uintptr_t tt_peek_resume(uintptr_t pc);   /* kernel32.cpp: the inline reads */
+extern __thread uintptr_t tt_peek_fault_addr;
+extern __thread int tt_peek_fault_vm;
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp: a base DLL's export directory, built on first access */
 extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write);   /* kernel32.cpp: guard pages, the end of the stack */
 extern "C" uintptr_t tt_stack_overflow_magic(void);
@@ -1227,7 +1260,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     }
     /* tt_peek_word (kernel32.cpp) read an unmapped address: it returns false */
     if (pc == (DWORD64)(uintptr_t)tt_peek_fault) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
-    if (uintptr_t r = tt_peek_resume((uintptr_t)pc)) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)r; return; }
+    if (uintptr_t r = tt_peek_resume((uintptr_t)pc)) { tt_peek_fault_addr = (uintptr_t)si->si_addr; tt_peek_fault_vm = vm; uc->uc_mcontext.gregs[REG_RIP] = (greg_t)r; return; }
     DWORD64 b; bool known = chkstk_fault;
     if (pe_thread && !known) lookup_entry(pc, &b, &known);
     /* No module or function table: the program's when it runs in memory the program allocated (a JIT without
