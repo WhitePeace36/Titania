@@ -304,10 +304,11 @@ def main():
                 call.append(an)
         if not pre and name not in SPECIAL:
             rv = "" if ret == "void" else "return "
+            hook = " vk32_gpl_forget(pipeline);" if name == "vkDestroyPipeline" else ""
             if is_dev:
-                o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl}) {{ PFN_{name} _fn = {target}; if (__builtin_expect(!_fn, 0)) _fn = (PFN_{name})tt_vk_dev_dispatch((void *){args[0][1]}, {idx}); {rv}_fn({', '.join(call)}); }}")
+                o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl}) {{{hook} PFN_{name} _fn = {target}; if (__builtin_expect(!_fn, 0)) _fn = (PFN_{name})tt_vk_dev_dispatch((void *){args[0][1]}, {idx}); {rv}_fn({', '.join(call)}); }}")
             else:
-                o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl}) {{ {rv}{target}({', '.join(call)}); }}")
+                o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl}) {{{hook} {rv}{target}({', '.join(call)}); }}")
             continue
         nconv += 1
         o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl})")
@@ -322,6 +323,8 @@ def main():
             call_target = target
         if ret == "void": o.append(f"    {call_target}({', '.join(call)});")
         else: o.append(f"    {ret} r = {call_target}({', '.join(call)});")
+        if name == "vkCreateGraphicsPipelines":
+            o.append("    if ((r == VK_SUCCESS || r == VK_PIPELINE_COMPILE_REQUIRED) && pPipelines) vk32_gpl_record((const char *)pCreateInfos, createInfoCount, pPipelines);")
         if post:
             if ret == "VkResult":
                 o.append("    if (r == VK_SUCCESS || r == VK_INCOMPLETE) {")
@@ -333,10 +336,12 @@ def main():
         if ret != "void": o.append("    return r;")
         o.append("}")
     o.append("")
-    o.append("typedef struct { const char *name; void *thunk; void **real; int level; } tt_vk_func;")
+    o.append("typedef struct { const char *name; void *thunk; void **real; int level; uint8_t has_dev_dispatch; } tt_vk_func;")
     o.append("static const tt_vk_func tt_vk_funcs[] = {")
     for ret, name, args, level in cmds:
-        o.append(f'    {{ "{name}", (void *)tt_vk_{name}, (void **)&tt_real_{name}, {level} }},')
+        first_type = args[0][0].split()[0] if args else ""
+        has_dd = 1 if (level == 2 and name not in SPECIAL and first_type in DEV_HANDLES) else 0
+        o.append(f'    {{ "{name}", (void *)tt_vk_{name}, (void **)&tt_real_{name}, {level}, {has_dd} }},')
     o.append("};")
     o.append(f"#define TT_VK_NFUNCS {len(cmds)}")
     open(sys.argv[2], "w").write("\n".join(o) + "\n")

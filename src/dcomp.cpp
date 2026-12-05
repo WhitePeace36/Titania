@@ -605,20 +605,23 @@ void d12_free(D12 *d)
 HRESULT d12_resize(SwapChain *sc, UINT count, UINT w, UINT h, UINT fmt, UINT flags)
 {
     D12 *d = sc->d12;
-    uint64_t fv;
-    { Lock l; fv = d->fv; }
-    d12_wait(d, fv);   /* (up to 5 s: not under the lock) */
-    Lock l;
-    for (UINT i = 0; i < sc->desc.buffers; i++) if (d->bufs[i]) { ref(d->bufs[i]); if (rel(d->bufs[i]) > 1) return DXGI_ERROR_INVALID_CALL_; }   /* the program must have let go of them */
-    for (void *&b : d->bufs) { rel(b); b = NULL; }
-    if (count) sc->desc.buffers = count;
-    if (w) sc->desc.w = w;
-    if (h) sc->desc.h = h;
-    if (fmt) sc->desc.format = fmt;
-    sc->desc.flags = (sc->desc.flags & 0x40) | (flags & ~0x40u);
-    sc->src_w = sc->desc.w; sc->src_h = sc->desc.h;
-    d->index = 0;
-    return d12_buffers(sc) ? S_OK : E_OUTOFMEMORY;
+    for (;;) {
+        uint64_t fv;
+        { Lock l; fv = d->fv; }
+        d12_wait(d, fv);   /* (up to 5 s: not under the lock) */
+        Lock l;
+        if (d->fv != fv) continue;
+        for (UINT i = 0; i < sc->desc.buffers; i++) if (d->bufs[i]) { ref(d->bufs[i]); if (rel(d->bufs[i]) > 1) return DXGI_ERROR_INVALID_CALL_; }   /* the program must have let go of them */
+        for (void *&b : d->bufs) { rel(b); b = NULL; }
+        if (count) sc->desc.buffers = count;
+        if (w) sc->desc.w = w;
+        if (h) sc->desc.h = h;
+        if (fmt) sc->desc.format = fmt;
+        sc->desc.flags = (sc->desc.flags & 0x40) | (flags & ~0x40u);
+        sc->src_w = sc->desc.w; sc->src_h = sc->desc.h;
+        d->index = 0;
+        return d12_buffers(sc) ? S_OK : E_OUTOFMEMORY;
+    }
 }
 typedef HRESULT (WINAPI *create_for_composition_t)(void *, tt::IUnknown *, const SwapDesc1 *, void *, void **);
 create_for_composition_t dxvk_create_for_composition;   /* DXVK's own entry (for devices that are not D3D11) */

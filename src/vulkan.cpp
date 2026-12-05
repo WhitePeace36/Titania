@@ -16,6 +16,7 @@
 #include <deque>
 #include <string>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 #define VK_NO_PROTOTYPES
 #define VK_USE_PLATFORM_WAYLAND_KHR
@@ -691,6 +692,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
     VkInstanceCreateInfo c = *ci;
     c.enabledLayerCount = 0; c.ppEnabledLayerNames = NULL;
     const char **exts = ((const char**)calloc(ci->enabledExtensionCount + 2, sizeof(char *)));
+    if (!exts) return VK_ERROR_OUT_OF_HOST_MEMORY;
     uint32_t n = 0;
     bool need_surface = false;
     for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
@@ -738,7 +740,12 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
                 d.pNext = NULL;
                 if (d.pfnUserCallback) {
                     cb_wrap *w = (cb_wrap *)malloc(sizeof *w);
-                    if (w) { w->cb = (void *)d.pfnUserCallback; w->user = d.pUserData; ci_wraps.push_back(w); d.pfnUserCallback = utils_tramp; d.pUserData = w; }
+                    if (!w) {
+                        for (cb_wrap *pw : ci_wraps) free(pw);
+                        free(exts);
+                        return VK_ERROR_OUT_OF_HOST_MEMORY;
+                    }
+                    w->cb = (void *)d.pfnUserCallback; w->user = d.pUserData; ci_wraps.push_back(w); d.pfnUserCallback = utils_tramp; d.pUserData = w;
                 }
                 *tail = &d; tail = &d.pNext;
             } else if (s->sType == VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT) {
@@ -747,7 +754,12 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
                 d.pNext = NULL;
                 if (d.pfnCallback) {
                     cb_wrap *w = (cb_wrap *)malloc(sizeof *w);
-                    if (w) { w->cb = (void *)d.pfnCallback; w->user = d.pUserData; ci_wraps.push_back(w); d.pfnCallback = report_tramp; d.pUserData = w; }
+                    if (!w) {
+                        for (cb_wrap *pw : ci_wraps) free(pw);
+                        free(exts);
+                        return VK_ERROR_OUT_OF_HOST_MEMORY;
+                    }
+                    w->cb = (void *)d.pfnCallback; w->user = d.pUserData; ci_wraps.push_back(w); d.pfnCallback = report_tramp; d.pUserData = w;
                 }
                 *tail = &d; tail = &d.pNext;
             } else if (s->sType == VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT) {
@@ -2221,8 +2233,9 @@ static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetInstanceProcAddr(VkInsta
     {
         tt::ScopedLock l(vk_lock);
         auto *v = live_instances();
+        int idx = (int)(f - tt_vk_funcs);
         host = (void *)host_gipa(inst, name);
-        if (host && std::find(v->begin(), v->end(), inst) != v->end())
+        if (host && !dev_multi[idx] && std::find(v->begin(), v->end(), inst) != v->end())
             __atomic_store_n(f->real, host, __ATOMIC_RELEASE);
     }
     if (!host) return NULL;
@@ -2251,9 +2264,7 @@ static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetDeviceProcAddr(VkDevice 
         auto *v = live_instances();
         for (auto it = v->rbegin(); it != v->rend() && !tramp; ++it)
             tramp = (void *)host_gipa(*it, name);
-        if (tramp && !dev_multi[idx]) {
-            __atomic_store_n(f->real, tramp, __ATOMIC_RELEASE);
-        } else {
+        if (f->has_dev_dispatch) {
             void *key = *(void **)dev;
             auto *df = dev_fns();
             bool updated = false;
@@ -2261,13 +2272,20 @@ static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetDeviceProcAddr(VkDevice 
                 if (e.key == key && e.idx == idx) { e.fn = host; updated = true; break; }
             }
             if (!updated) df->push_back({ key, idx, host });
-            void *cur = __atomic_load_n(f->real, __ATOMIC_RELAXED);
-            if (dev_multi[idx] || (cur && cur != host)) {
-                dev_multi[idx] = true;
-                __atomic_store_n(f->real, (void *)NULL, __ATOMIC_RELEASE);
+            if (tramp && !dev_multi[idx]) {
+                __atomic_store_n(f->real, tramp, __ATOMIC_RELEASE);
             } else {
-                __atomic_store_n(f->real, host, __ATOMIC_RELEASE);
+                void *cur = __atomic_load_n(f->real, __ATOMIC_RELAXED);
+                if (dev_multi[idx] || (cur && cur != host)) {
+                    dev_multi[idx] = true;
+                    __atomic_store_n(f->real, (void *)NULL, __ATOMIC_RELEASE);
+                } else {
+                    __atomic_store_n(f->real, host, __ATOMIC_RELEASE);
+                }
             }
+        } else {
+            /* SPECIAL commands call tt_real_* directly without tt_vk_dev_dispatch; never NULL *f->real */
+            __atomic_store_n(f->real, tramp ? tramp : host, __ATOMIC_RELEASE);
         }
     }
     return (PFN_vkVoidFunction)f->thunk;

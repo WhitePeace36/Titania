@@ -22,6 +22,8 @@ static void vk32_arena_free(vk32_arena *a);
 static void *vk32_in(vk32_arena *a, int s, const void *win, uint32_t count);
 static void vk32_out(int s, void *win, const void *host, uint32_t count);
 static void *vk32_to_win(vk32_arena *a, int s, const void *host, uint32_t count);
+static void vk32_gpl_record(const char *w_infos, uint32_t count, const VkPipeline *pipes);
+static void vk32_gpl_forget(VkPipeline p);
 #endif
 
 #if defined(VK32_IMPLEMENTATION) && !defined(__x86_64__)
@@ -123,6 +125,105 @@ static bool vk32_write_desc_ptr_active(const char *w, int woff)
     return true;
 }
 
+static pthread_mutex_t vk32_gpl_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t vk32_gpl_count;
+static std::unordered_map<uint64_t, VkGraphicsPipelineLibraryFlagsEXT> *vk32_gpl_map(void)
+{
+    static auto *m = new std::unordered_map<uint64_t, VkGraphicsPipelineLibraryFlagsEXT>();
+    return m;
+}
+static VkGraphicsPipelineLibraryFlagsEXT vk32_gpl_linked_flags(const VkPipeline *libs, uint32_t n)
+{
+    if (!libs || !n || !__atomic_load_n(&vk32_gpl_count, __ATOMIC_ACQUIRE)) return 0;
+    VkGraphicsPipelineLibraryFlagsEXT out = 0;
+    pthread_mutex_lock(&vk32_gpl_lock);
+    auto *m = vk32_gpl_map();
+    for (uint32_t i = 0; i < n; i++) {
+        auto it = m->find((uint64_t)libs[i]);
+        if (it != m->end()) out |= it->second;
+    }
+    pthread_mutex_unlock(&vk32_gpl_lock);
+    return out;
+}
+static void vk32_gpl_parse_info(const char *w, bool *is_lib_out, VkGraphicsPipelineLibraryFlagsEXT *direct_out, VkGraphicsPipelineLibraryFlagsEXT *total_out, bool *dyn_rend_found_out, bool *dyn_rend_has_ds_out, bool *dyn_rend_has_color_out)
+{
+    static_assert(offsetof(VkPipelineCreateFlags2CreateInfo, flags) == 8, "VkPipelineCreateFlags2CreateInfo.flags");
+    static_assert(offsetof(VkGraphicsPipelineLibraryCreateInfoEXT, flags) == 8, "VkGraphicsPipelineLibraryCreateInfoEXT.flags");
+    static_assert(offsetof(VkPipelineLibraryCreateInfoKHR, libraryCount) == 8, "VkPipelineLibraryCreateInfoKHR.libraryCount");
+    static_assert(offsetof(VkPipelineLibraryCreateInfoKHR, pLibraries) == 12, "VkPipelineLibraryCreateInfoKHR.pLibraries");
+    constexpr VkGraphicsPipelineLibraryFlagsEXT ALL_SUBSETS =
+        VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT |
+        VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT |
+        VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT |
+        VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT;
+
+    const vk32_base *pnext = NULL;
+    VkPipelineCreateFlags flags = 0;
+    memcpy(&pnext, w + 4, sizeof pnext);
+    memcpy(&flags, w + 8, sizeof flags);
+
+    VkPipelineCreateFlags2 flags64 = (VkPipelineCreateFlags2)flags;
+    bool has_gpl = false;
+    VkGraphicsPipelineLibraryFlagsEXT gpl_flags = 0, linked_flags = 0;
+    bool dyn_rend_found = false, dyn_rend_has_ds = true, dyn_rend_has_color = true;
+    int lim = 0;
+    for (const vk32_base *p = pnext; p && lim < 256; p = (const vk32_base *)p->pNext, lim++) {
+        if (p->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO) {
+            memcpy(&flags64, (const char *)p + 8, sizeof flags64);
+        } else if (p->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT) {
+            const VkGraphicsPipelineLibraryCreateInfoEXT *lib = (const VkGraphicsPipelineLibraryCreateInfoEXT *)p;
+            has_gpl = true;
+            gpl_flags = lib->flags;
+        } else if (p->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) {
+            const VkPipelineLibraryCreateInfoKHR *pl = (const VkPipelineLibraryCreateInfoKHR *)p;
+            if (pl->libraryCount && pl->pLibraries)
+                linked_flags |= vk32_gpl_linked_flags(pl->pLibraries, pl->libraryCount);
+        } else if (p->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
+            const VkPipelineRenderingCreateInfo *rc = (const VkPipelineRenderingCreateInfo *)p;
+            dyn_rend_found = true;
+            dyn_rend_has_ds = rc->depthAttachmentFormat != VK_FORMAT_UNDEFINED || rc->stencilAttachmentFormat != VK_FORMAT_UNDEFINED;
+            dyn_rend_has_color = rc->colorAttachmentCount > 0;
+        }
+    }
+    bool is_lib = (flags64 & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) != 0;
+    VkGraphicsPipelineLibraryFlagsEXT direct;
+    if (is_lib && has_gpl) direct = gpl_flags & ~linked_flags;
+    else if (is_lib && linked_flags) direct = 0;
+    else direct = ALL_SUBSETS & ~linked_flags;
+    if (is_lib_out) *is_lib_out = is_lib;
+    if (direct_out) *direct_out = direct;
+    if (total_out) *total_out = direct | linked_flags;
+    if (dyn_rend_found_out) *dyn_rend_found_out = dyn_rend_found;
+    if (dyn_rend_has_ds_out) *dyn_rend_has_ds_out = dyn_rend_has_ds;
+    if (dyn_rend_has_color_out) *dyn_rend_has_color_out = dyn_rend_has_color;
+}
+static void vk32_gpl_record(const char *w_infos, uint32_t count, const VkPipeline *pipes)
+{
+    if (!w_infos || !pipes || !count) return;
+    unsigned stride = vk32_structs[VK32_S_VkGraphicsPipelineCreateInfo].wsize;
+    for (uint32_t i = 0; i < count; i++) {
+        if (pipes[i] == VK_NULL_HANDLE) continue;
+        bool is_lib = false;
+        VkGraphicsPipelineLibraryFlagsEXT total = 0;
+        vk32_gpl_parse_info(w_infos + (size_t)i * stride, &is_lib, NULL, &total, NULL, NULL, NULL);
+        if (!is_lib || !total) continue;
+        pthread_mutex_lock(&vk32_gpl_lock);
+        auto *m = vk32_gpl_map();
+        (*m)[(uint64_t)pipes[i]] = total;
+        __atomic_store_n(&vk32_gpl_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&vk32_gpl_lock);
+    }
+}
+static void vk32_gpl_forget(VkPipeline p)
+{
+    if (p == VK_NULL_HANDLE || !__atomic_load_n(&vk32_gpl_count, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&vk32_gpl_lock);
+    auto *m = vk32_gpl_map();
+    if (m->erase((uint64_t)p))
+        __atomic_store_n(&vk32_gpl_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&vk32_gpl_lock);
+}
+
 static uint32_t vk32_gfx_pipe_active_mask(const char *w)
 {
     static_assert(offsetof(VkGraphicsPipelineCreateInfo, flags) == 8, "VkGraphicsPipelineCreateInfo.flags");
@@ -140,42 +241,27 @@ static uint32_t vk32_gfx_pipe_active_mask(const char *w)
     static_assert(offsetof(VkGraphicsPipelineCreateInfo, renderPass) == 64, "VkGraphicsPipelineCreateInfo.renderPass");
     static_assert(offsetof(VkPipelineShaderStageCreateInfo, stage) == 12, "VkPipelineShaderStageCreateInfo.stage");
 
-    VkPipelineCreateFlags flags = 0;
     uint32_t stage_count = 0;
     const char *stages_ptr = NULL;
     const VkPipelineRasterizationStateCreateInfo *rast = NULL;
     const VkPipelineDynamicStateCreateInfo *dyn = NULL;
     VkRenderPass render_pass = VK_NULL_HANDLE;
-    const vk32_base *pnext = NULL;
-    memcpy(&pnext, w + 4, sizeof pnext);
-    memcpy(&flags, w + 8, sizeof flags);
     memcpy(&stage_count, w + 12, sizeof stage_count);
     memcpy(&stages_ptr, w + 16, sizeof stages_ptr);
     memcpy(&rast, w + 36, sizeof rast);
     memcpy(&dyn, w + 52, sizeof dyn);
     memcpy(&render_pass, w + 64, sizeof render_pass);
 
-    bool has_vi = true, has_prerast = true, has_frag = true, has_fo = true;
+    VkGraphicsPipelineLibraryFlagsEXT direct = 0;
     bool dyn_rend_found = false, dyn_rend_has_ds = true, dyn_rend_has_color = true;
-    int lim = 0;
-    for (const vk32_base *p = pnext; p && lim < 256; p = (const vk32_base *)p->pNext, lim++) {
-        if (p->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT &&
-            (flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR)) {
-            const VkGraphicsPipelineLibraryCreateInfoEXT *lib = (const VkGraphicsPipelineLibraryCreateInfoEXT *)p;
-            has_vi = (lib->flags & VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT) != 0;
-            has_prerast = (lib->flags & VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT) != 0;
-            has_frag = (lib->flags & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) != 0;
-            has_fo = (lib->flags & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT) != 0;
-        } else if (p->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
-            const VkPipelineRenderingCreateInfo *rc = (const VkPipelineRenderingCreateInfo *)p;
-            dyn_rend_found = true;
-            dyn_rend_has_ds = rc->depthAttachmentFormat != VK_FORMAT_UNDEFINED || rc->stencilAttachmentFormat != VK_FORMAT_UNDEFINED;
-            dyn_rend_has_color = rc->colorAttachmentCount > 0;
-        }
-    }
+    vk32_gpl_parse_info(w, NULL, &direct, NULL, &dyn_rend_found, &dyn_rend_has_ds, &dyn_rend_has_color);
+    bool has_vi = (direct & VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT) != 0;
+    bool has_prerast = (direct & VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT) != 0;
+    bool has_frag = (direct & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) != 0;
+    bool has_fo = (direct & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT) != 0;
 
     VkShaderStageFlags stage_bits = 0;
-    if (stages_ptr && stage_count) {
+    if ((has_prerast || has_frag) && stages_ptr && stage_count) {
         unsigned stride = vk32_structs[VK32_S_VkPipelineShaderStageCreateInfo].wsize;
         for (uint32_t k = 0; k < stage_count; k++) {
             VkShaderStageFlagBits st_bit = (VkShaderStageFlagBits)0;
@@ -205,7 +291,8 @@ static uint32_t vk32_gfx_pipe_active_mask(const char *w)
         mask |= 1u << 6;                                            /* pDepthStencilState (44) */
     if (has_fo && !rast_discard_static && (render_pass != VK_NULL_HANDLE || !dyn_rend_found || dyn_rend_has_color))
         mask |= 1u << 7;                                            /* pColorBlendState (48) */
-    mask |= 1u << 8;                                                /* pDynamicState (52) */
+    mask |= 1u << 8;                                                /* pDynamicState (52): always NULL or valid per spec */
+    if (has_prerast || has_frag) mask |= 1u << 9;                   /* stageCount (12) & pStages (16) */
     return mask;
 }
 
@@ -219,6 +306,7 @@ static void vk32_conv_in(vk32_arena *a, int s, const char *w, char *h)
         switch (m->kind) {
         case VK32_COPY:
             if (s == VK32_S_VkWriteDescriptorSet && !vk32_write_desc_ptr_active(w, m->woff)) break;
+            if (s == VK32_S_VkGraphicsPipelineCreateInfo && m->woff == 12 && !(gfx_mask & (1u << 9))) break;
             memcpy(h + m->hoff, w + m->woff, (size_t)m->n);
             break;
         case VK32_INLINE: {
@@ -229,9 +317,12 @@ static void vk32_conv_in(vk32_arena *a, int s, const char *w, char *h)
         case VK32_PTR:
         case VK32_OUTPTR: {
             if (s == VK32_S_VkWriteDescriptorSet && !vk32_write_desc_ptr_active(w, m->woff)) break;
-            if (s == VK32_S_VkGraphicsPipelineCreateInfo && m->woff >= 20 && m->woff <= 52) {
-                unsigned bit = (unsigned)((m->woff - 20) / 4);
-                if (!(gfx_mask & (1u << bit))) break;
+            if (s == VK32_S_VkGraphicsPipelineCreateInfo) {
+                if (m->woff == 16 && !(gfx_mask & (1u << 9))) break;
+                if (m->woff >= 20 && m->woff <= 52) {
+                    unsigned bit = (unsigned)((m->woff - 20) / 4);
+                    if (!(gfx_mask & (1u << bit))) break;
+                }
             }
             uint32_t cnt = m->count_woff >= 0 ? *(const uint32_t *)(w + m->count_woff) : 1;
             *(void **)(h + m->hoff) = vk32_in(a, m->aux, *(void *const *)(w + m->woff), cnt);

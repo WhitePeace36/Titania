@@ -316,8 +316,8 @@ namespace { HICON from_ani_data(const BYTE *d, size_t n, bool icon, int cx, int 
 static HICON from_resource_bits(const BYTE *bits, DWORD size, BOOL icon, int cx, int cy, UINT flags)
 {
     if (!bits || size < 12u) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
-    /* RIFF ACON (.ani) resources start directly with "RIFF" with no leading 4-byte cursor hotspot (Wine cursoricon.c). */
-    if (!memcmp(bits, "RIFF", 4)) return from_ani_data(bits, size, icon != 0, cx, cy, flags);
+    /* RIFF ACON (.ani) resources start directly with "RIFF....ACON" with no leading 4-byte cursor hotspot (Wine cursoricon.c). */
+    if (!memcmp(bits, "RIFF", 4) && !memcmp(bits + 8, "ACON", 4)) return from_ani_data(bits, size, icon != 0, cx, cy, flags);
     if (size < (icon ? 12u : 16u)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
     icon_obj *o = new icon_obj();
     o->is_icon = icon;

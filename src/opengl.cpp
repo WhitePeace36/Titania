@@ -84,6 +84,7 @@ struct pixfmt { int alpha, depth, stencil, samples; bool dbl; EGLConfig cfg; };
 
 static pthread_once_t gl_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t gl_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t gl_cond;
 static bool gl_ok, gl_wayland, has_no_config, has_colorspace, has_no_error;
 static EGLDisplay dpy = EGL_NO_DISPLAY;
 static std::vector<pixfmt> fmts;   /* index + 1 = pixel format number */
@@ -174,6 +175,10 @@ static void gl_init()
     }
     TT_TRACE("OpenGL: EGL %d.%d on %s, %zu pixel formats, vendor %s\n", maj, min, gl_wayland ? "Wayland" : "surfaceless",
              fmts.size(), h_eglQueryString(dpy, EGL_VENDOR));
+    pthread_condattr_t ca; pthread_condattr_init(&ca);
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    pthread_cond_init(&gl_cond, &ca);
+    pthread_condattr_destroy(&ca);
     gl_ok = true;
 }
 static bool gl_ready() { pthread_once(&gl_once, gl_init); return gl_ok; }
@@ -200,13 +205,16 @@ struct glsurf {   /* never freed: a pending frame callback may still increment f
     EGLSurface surf = EGL_NO_SURFACE;
     struct wl_egl_window *ew = nullptr;
     struct tt_wl_window *ww = nullptr;
+    void *detached_wls = nullptr;
     bool wayland = false;
     bool dead = false;
     uint32_t refs = 1;
+    uint32_t in_swap = 0;
     int w = 0, h = 0;
     uint32_t frame_seq = 0;
     uint32_t frame_wait_seq = 0;
     bool frame_pending = false;
+    bool preconfig_swapped = false;
     int interval = 1;
     bool interval_applied = false;
 };
@@ -231,6 +239,11 @@ static void glsurf_unref_locked(glsurf *s)
     if (!s || --s->refs > 0) return;
     if (s->surf != EGL_NO_SURFACE) { h_eglDestroySurface(dpy, s->surf); s->surf = EGL_NO_SURFACE; }
     if (s->ew) { h_wl_egl_window_destroy(s->ew); s->ew = nullptr; }
+    if (s->detached_wls) {
+        void *wls = s->detached_wls;
+        s->detached_wls = nullptr;
+        tt_wl_destroy_detached_surface(wls);
+    }
     /* keep s itself allocated so any late Wayland frame callback can safely increment frame_seq */
 }
 
@@ -239,14 +252,6 @@ static __thread HDC cur_dc, cur_rdc;
 static __thread glsurf *cur_draw, *cur_read;
 
 static std::unordered_map<void *, glctx *> contexts;   /* live HGLRCs (a stale handle never touches freed memory) */
-static glctx *as_ctx(void *h)
-{
-    pthread_mutex_lock(&gl_lock);
-    auto it = contexts.find(h);
-    glctx *c = it != contexts.end() ? it->second : nullptr;
-    pthread_mutex_unlock(&gl_lock);
-    return c;
-}
 
 static tt_window *top_level(tt_window *w)
 {
@@ -329,9 +334,9 @@ static bool bind_current(glctx *c, glsurf *draw, glsurf *read)
     return true;
 }
 
-static bool make_current(HDC draw_dc, HDC read_dc, glctx *c)
+static bool make_current(HDC draw_dc, HDC read_dc, void *h)
 {
-    if (!c) {   /* release */
+    if (!h) {   /* release */
         pthread_mutex_lock(&gl_lock);
         if (cur_ctx) {
             h_eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -344,8 +349,12 @@ static bool make_current(HDC draw_dc, HDC read_dc, glctx *c)
         pthread_mutex_unlock(&gl_lock);
         return true;
     }
+    if (!gl_ready()) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
     pid_t me = (pid_t)syscall(SYS_gettid);
     pthread_mutex_lock(&gl_lock);
+    auto cit = contexts.find(h);
+    if (cit == contexts.end()) { pthread_mutex_unlock(&gl_lock); tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
+    glctx *c = cit->second;
     if (c->owner && c->owner != me) { pthread_mutex_unlock(&gl_lock); tt_set_last_error(ERROR_BUSY_); return false; }
     DWORD err = ERROR_INVALID_HANDLE;
     HWND dw = tt_gdi_dc_window(draw_dc), rw = tt_gdi_dc_window(read_dc);
@@ -367,7 +376,7 @@ static bool make_current(HDC draw_dc, HDC read_dc, glctx *c)
     pthread_mutex_unlock(&gl_lock);
     if (!ok) {
         static unsigned nlog;
-        if (__builtin_expect(tt_debug, 0)) gl_log_capped(&nlog, "eglMakeCurrent(ctx=%p, draw=%p, read=%p) failed: %#x", c, dw, rw, h_eglGetError());
+        if (__builtin_expect(tt_debug, 0)) gl_log_capped(&nlog, "eglMakeCurrent(ctx=%p, draw=%p, read=%p) failed: %#x", h, dw, rw, h_eglGetError());
         tt_set_last_error(ERROR_INVALID_OPERATION_);
     }
     return ok;
@@ -420,21 +429,61 @@ static BOOL swap_buffers(HDC dc)
     }
     /* Hidden / unmapped window: skip frame waits and avoid committing to an unmapped wl_subsurface
      * (which burns 100 ms per swap and risks blocking in Mesa get_back_bo() if the compositor
-     * withholds wl_buffer.release on unmapped subsurfaces, e.g. BDO hidden CEF window). */
-    if (!tt_wl_is_shown(ww)) {
+     * withholds wl_buffer.release on unmapped subsurfaces, e.g. BDO hidden CEF window).
+     * When shown but not yet configured (state == 1), allow at most one unpaced initial swap so
+     * single-frame apps don't lose their first frame while continuous loops still never stall. */
+    int shown_st = tt_wl_shown_state(ww);
+    if (shown_st == 0) {
         if (p_glFlush && cur_ctx) p_glFlush();
-        s->frame_pending = false;
         static unsigned nskip;
-        if (__builtin_expect(tt_debug, 0)) gl_log_capped(&nskip, "SwapBuffers(%p): skipping unmapped/hidden window", hw);
+        if (__builtin_expect(tt_debug, 0)) gl_log_capped(&nskip, "SwapBuffers(%p): skipping hidden window", hw);
         pthread_mutex_lock(&gl_lock);
+        s->frame_pending = false;
+        s->preconfig_swapped = false;
         track_size(s);
         glsurf_unref_locked(s);
         pthread_mutex_unlock(&gl_lock);
         return TRUE;
     }
-    if (s->frame_pending) {
-        bool fired = wait_frame_seq(s, s->frame_wait_seq);
+    if (shown_st == 1) {
+        pthread_mutex_lock(&gl_lock);
         s->frame_pending = false;
+        if (s->dead) {
+            glsurf_unref_locked(s);
+            pthread_mutex_unlock(&gl_lock);
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return FALSE;
+        }
+        bool allow_once = !s->preconfig_swapped;
+        if (allow_once) {
+            s->preconfig_swapped = true;
+            s->in_swap++;
+        } else {
+            track_size(s);
+            glsurf_unref_locked(s);
+            pthread_mutex_unlock(&gl_lock);
+            if (p_glFlush && cur_ctx) p_glFlush();
+            return TRUE;
+        }
+        pthread_mutex_unlock(&gl_lock);
+        BOOL ok = h_eglSwapBuffers(dpy, surf);
+        if (ok) tt_milestone(TT_MS_FRAME_GL, "frame (OpenGL)");
+        pthread_mutex_lock(&gl_lock);
+        if (--s->in_swap == 0) pthread_cond_broadcast(&gl_cond);
+        track_size(s);
+        glsurf_unref_locked(s);
+        pthread_mutex_unlock(&gl_lock);
+        if (!ok) tt_set_last_error(ERROR_INVALID_HANDLE);
+        return ok;
+    }
+    pthread_mutex_lock(&gl_lock);
+    s->preconfig_swapped = false;
+    bool do_wait = s->frame_pending;
+    uint32_t wait_seq = s->frame_wait_seq;
+    s->frame_pending = false;
+    pthread_mutex_unlock(&gl_lock);
+    if (do_wait) {
+        bool fired = wait_frame_seq(s, wait_seq);
         /* For wglSwapIntervalEXT(n >= 2), wait the remaining (interval - 1) vblanks on the toplevel surface */
         if (fired && interval >= 2) {
             int extra = interval > 60 ? 59 : interval - 1;
@@ -445,10 +494,30 @@ static BOOL swap_buffers(HDC dc)
             }
         }
     }
-    if (interval > 0 && !__atomic_load_n(&s->dead, __ATOMIC_ACQUIRE) && tt_wl_is_shown(ww)) {
-        s->frame_wait_seq = __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE);
-        s->frame_pending = tt_wl_content_frame(ww, &s->frame_seq);
+    if (__atomic_load_n(&s->dead, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&gl_lock);
+        glsurf_unref_locked(s);
+        pthread_mutex_unlock(&gl_lock);
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
     }
+    if (interval > 0 && tt_wl_is_shown(ww)) {
+        uint32_t fseq = __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE);
+        bool armed = tt_wl_content_frame(ww, &s->frame_seq);
+        pthread_mutex_lock(&gl_lock);
+        s->frame_wait_seq = fseq;
+        s->frame_pending = armed;
+        pthread_mutex_unlock(&gl_lock);
+    }
+    pthread_mutex_lock(&gl_lock);
+    if (s->dead) {
+        glsurf_unref_locked(s);
+        pthread_mutex_unlock(&gl_lock);
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    s->in_swap++;
+    pthread_mutex_unlock(&gl_lock);
     BOOL ok = h_eglSwapBuffers(dpy, surf);
     if (ok) tt_milestone(TT_MS_FRAME_GL, "frame (OpenGL)");
     else if (__builtin_expect(tt_debug, 0)) {
@@ -456,6 +525,7 @@ static BOOL swap_buffers(HDC dc)
         gl_log_capped(&nerr, "eglSwapBuffers(%p) failed: %#x", hw, h_eglGetError());
     }
     pthread_mutex_lock(&gl_lock);
+    if (--s->in_swap == 0) pthread_cond_broadcast(&gl_cond);
     track_size(s);   /* the next frame gets the new size */
     glsurf_unref_locked(s);
     pthread_mutex_unlock(&gl_lock);
@@ -479,6 +549,15 @@ void tt_gl_window_destroyed(HWND hwnd, bool keep_format)
         /* wake any thread waiting in wait_frame_seq */
         __atomic_add_fetch(&s->frame_seq, 1, __ATOMIC_RELEASE);
         syscall(SYS_futex, &s->frame_seq, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+        /* Wait briefly for any actively running h_eglSwapBuffers() to return before tearing down
+         * wl_subsurface / wl_surface, so a concurrent subsurface commit never races compositor destroy. */
+        if (s->in_swap > 0) {
+            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+            ts.tv_nsec += 200000000L;
+            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+            while (s->in_swap > 0)
+                if (pthread_cond_timedwait(&gl_cond, &gl_lock, &ts) == ETIMEDOUT) break;
+        }
         if (cur_draw == s || cur_read == s) {
             h_eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, cur_ctx ? cur_ctx->ctx : EGL_NO_CONTEXT);
             glsurf *od = cur_draw, *or_ = cur_read;
@@ -486,7 +565,12 @@ void tt_gl_window_destroyed(HWND hwnd, bool keep_format)
             glsurf_unref_locked(od);
             glsurf_unref_locked(or_);
         }
-        glsurf_unref_locked(s);   /* drop surfaces-map ref; EGLSurface/wl_egl_window go once refs hit 0 */
+        /* If another thread still holds a reference (in-flight SwapBuffers or cur_draw/cur_read),
+         * detach vk_surface from ww before tt_wl_destroy() runs so Mesa's EGLSurface/wl_egl_window
+         * never dereferences a freed wl_surface. */
+        if (s->refs > 1 && s->wayland && s->ww && !s->detached_wls)
+            s->detached_wls = tt_wl_detach_content_surface(s->ww);
+        glsurf_unref_locked(s);   /* drop surfaces-map ref; EGLSurface/wl_egl_window/wl_surface go once refs hit 0 */
     }
     pthread_mutex_unlock(&gl_lock);
 }
@@ -687,8 +771,19 @@ enum : int {
     WGL_LOSE_CONTEXT_ON_RESET_ARB = 0x8252,
 };
 
-static glctx *create_ctx(glctx *share, std::vector<EGLint> attrs, EGLenum api)
+static glctx *create_ctx(void *share_h, std::vector<EGLint> attrs, EGLenum api, DWORD *err_out)
 {
+    pthread_mutex_lock(&gl_lock);
+    glctx *share = nullptr;
+    if (share_h) {
+        auto it = contexts.find(share_h);
+        if (it == contexts.end()) {
+            pthread_mutex_unlock(&gl_lock);
+            if (err_out) *err_out = ERROR_INVALID_OPERATION_;
+            return nullptr;
+        }
+        share = it->second;
+    }
     EGLenum prev_api = h_eglQueryAPI ? h_eglQueryAPI() : (cur_ctx ? cur_ctx->api : EGL_OPENGL_API);
     if (prev_api != api) h_eglBindAPI(api);
     EGLConfig cfg = has_no_config ? EGL_NO_CONFIG_KHR : fmts[0].cfg;
@@ -696,21 +791,21 @@ static glctx *create_ctx(glctx *share, std::vector<EGLint> attrs, EGLenum api)
     EGLint err = e == EGL_NO_CONTEXT ? h_eglGetError() : EGL_SUCCESS;
     if (prev_api != api && prev_api != EGL_NONE) h_eglBindAPI(prev_api);
     if (e == EGL_NO_CONTEXT) {
+        pthread_mutex_unlock(&gl_lock);
         static unsigned nlog;
-        if (__builtin_expect(tt_debug, 0)) gl_log_capped(&nlog, "eglCreateContext(api=%#x, share=%p) failed: %#x", (unsigned)api, share, err);
+        if (__builtin_expect(tt_debug, 0)) gl_log_capped(&nlog, "eglCreateContext(api=%#x, share=%p) failed: %#x", (unsigned)api, share_h, err);
         return nullptr;
     }
     glctx *c = new glctx();
     c->magic = CTX_MAGIC; c->ctx = e; c->attrs = std::move(attrs); c->api = api; c->share = share;
-    pthread_mutex_lock(&gl_lock); contexts[c] = c; pthread_mutex_unlock(&gl_lock);
+    contexts[c] = c;
+    pthread_mutex_unlock(&gl_lock);
     return c;
 }
 static WINAPI void *tt_wglCreateContextAttribsARB(HDC dc, void *share_h, const int *a)
 {
     (void)dc;
     if (!gl_ready()) { tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT); return nullptr; }
-    glctx *share = share_h ? as_ctx(share_h) : nullptr;
-    if (share_h && !share) { tt_set_last_error(ERROR_INVALID_OPERATION_); return nullptr; }
     int major = 1, minor = 0, flags = 0, profile = WGL_CONTEXT_CORE_PROFILE_BIT_ARB, reset = 0, no_error = 0;
     for (const int *p = a; p && p[0]; p += 2) {
         switch (p[0]) {
@@ -736,8 +831,9 @@ static WINAPI void *tt_wglCreateContextAttribsARB(HDC dc, void *share_h, const i
     if (reset == WGL_LOSE_CONTEXT_ON_RESET_ARB) attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY, EGL_LOSE_CONTEXT_ON_RESET });
     if (no_error && has_no_error) attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_NO_ERROR_KHR, EGL_TRUE });
     attrs.push_back(EGL_NONE);
-    glctx *c = create_ctx(share, attrs, api);
-    if (!c) { tt_set_last_error(ERROR_INVALID_VERSION_ARB); return nullptr; }
+    DWORD err = ERROR_INVALID_VERSION_ARB;
+    glctx *c = create_ctx(share_h, attrs, api, &err);
+    if (!c) { tt_set_last_error(err); return nullptr; }
     return c;
 }
 static WINAPI void *tt_wglCreateContext(HDC dc)
@@ -745,7 +841,7 @@ static WINAPI void *tt_wglCreateContext(HDC dc)
     (void)dc;
     if (!gl_ready()) { tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT); return nullptr; }
     /* the newest compatibility-profile version, like a Windows ICD */
-    glctx *c = create_ctx(nullptr, { EGL_NONE }, EGL_OPENGL_API);
+    glctx *c = create_ctx(nullptr, { EGL_NONE }, EGL_OPENGL_API, nullptr);
     if (!c) tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT);
     return c;
 }
@@ -781,16 +877,12 @@ static WINAPI BOOL tt_wglDeleteContext(void *h)
 static WINAPI BOOL tt_wglMakeCurrent(HDC dc, void *h)
 {
     if (!h) { if (gl_ok) make_current(nullptr, nullptr, nullptr); return TRUE; }
-    glctx *c = as_ctx(h);
-    if (!c || !gl_ready()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    return make_current(dc, dc, c);
+    return make_current(dc, dc, h);
 }
 static WINAPI BOOL tt_wglMakeContextCurrentARB(HDC draw, HDC read, void *h)
 {
     if (!h) { if (gl_ok) make_current(nullptr, nullptr, nullptr); return TRUE; }
-    glctx *c = as_ctx(h);
-    if (!c || !gl_ready()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    return make_current(draw, read, c);
+    return make_current(draw, read, h);
 }
 static WINAPI void *tt_wglGetCurrentContext(void) { return cur_ctx; }
 /* glu32's mipmap code (third_party/glu/wine/mipmap.c): fails without a current context, as Windows' does */

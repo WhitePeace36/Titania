@@ -71,11 +71,13 @@ def main():
         else:
             o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl}) {{ {rv}__atomic_load_n(&tt_real_{name}, __ATOMIC_ACQUIRE)({call}); }}")
     o.append("")
-    o.append("typedef struct { const char *name; void *thunk; void **real; int level; } tt_vk_func;")
+    o.append("typedef struct { const char *name; void *thunk; void **real; int level; uint8_t has_dev_dispatch; } tt_vk_func;")
     o.append("static const tt_vk_func tt_vk_funcs[] = {")
     for ret, name, args, level in cmds:
         thunk = ("tt_vk_special_" if name in SPECIAL else "tt_vk_") + name
-        o.append(f'    {{ "{name}", (void *){thunk}, (void **)&tt_real_{name}, {level} }},')
+        first_type = args[0][0].split()[0] if args else ""
+        has_dd = 1 if (level == 2 and name not in SPECIAL and first_type in DEV_HANDLES) else 0
+        o.append(f'    {{ "{name}", (void *){thunk}, (void **)&tt_real_{name}, {level}, {has_dd} }},')
     o.append("};")
     o.append(f"#define TT_VK_NFUNCS {len(cmds)}")
     open(sys.argv[2], "w").write("\n".join(o) + "\n")
