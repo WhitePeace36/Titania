@@ -142,11 +142,19 @@ static bool dxcore_supports_attribute(const GUID &attr)
            attr == DXCORE_ADAPTER_ATTRIBUTE_D3D12_GENERIC_ML;
 }
 
+class DXCoreAdapterImpl;
+class DXCoreAdapterListImpl;
+class DXCoreAdapterFactoryImpl;
+
 static HRESULT dxcore_factory_qi(const GUID &iid, void **out);
+static ULONG dxcore_release_adapter(DXCoreAdapterImpl *a);
+static ULONG dxcore_release_list(DXCoreAdapterListImpl *l);
 
 /* ---- IDXCoreAdapter ---- */
 
-class DXCoreAdapterImpl final : public tt::Com<DXCoreAdapterImpl, dxcore_ifaces::IDXCoreAdapter> {
+class DXCoreAdapterImpl final : public dxcore_ifaces::IDXCoreAdapter {
+    friend class DXCoreAdapterFactoryImpl;
+    LONG refs_ = 1;
     tt_display_adapter ad_;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     ULONGLONG reservation_[2] = { 0, 0 };
@@ -180,12 +188,30 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return qi(iid, out, { &IID_IDXCoreAdapter });
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_IDXCoreAdapter) {
+            AddRef();
+            *out = static_cast<dxcore_ifaces::IDXCoreAdapter *>(this);
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        /* Fast path while refcount > 1; slow path serializes 1 -> 0 with factory cache. */
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 1) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return (ULONG)(cur - 1);
+        }
+        return dxcore_release_adapter(this);
     }
     BOOL WINAPI IsValid() override { return TRUE; }
     BOOL WINAPI IsAttributeSupported(const GUID *attribute) override
     {
-        if (!attribute) return FALSE;
+        if (!attribute || !tt_mem_readable(attribute, sizeof(GUID))) return FALSE;
         GUID g;
         memcpy(&g, attribute, sizeof g);
         return dxcore_supports_attribute(g) ? TRUE : FALSE;
@@ -196,7 +222,7 @@ public:
     }
     HRESULT WINAPI GetPropertySize(uint32_t property, size_t *bufferSize) override
     {
-        if (!bufferSize) return E_POINTER;
+        if (!bufferSize || !tt_mem_writable(bufferSize, sizeof(size_t))) return E_POINTER;
         size_t sz = 0;
         HRESULT hr = prop_size(property, &sz);
         if (hr == S_OK) memcpy(bufferSize, &sz, sizeof sz);
@@ -209,9 +235,12 @@ public:
         HRESULT hr = prop_size(property, &sz);
         if (hr != S_OK) return hr;
         /* Windows clears byte 0 of DriverDescription when a non-empty buffer is too small */
-        if (property == DXCoreProp_DriverDescription && bufferSize > 0 && bufferSize < sz)
+        if (property == DXCoreProp_DriverDescription && bufferSize > 0 && bufferSize < sz) {
+            if (!tt_mem_writable(propertyData, 1)) return E_POINTER;
             *(char *)propertyData = 0;
+        }
         if (bufferSize < sz) return E_INVALIDARG;
+        if (!tt_mem_writable(propertyData, sz)) return E_POINTER;
 
         switch (property) {
         case DXCoreProp_InstanceLuid: {
@@ -295,6 +324,7 @@ public:
         if (state == DXCoreState_IsDriverUpdateInProgress) {
             if (inputStateDetailsSize != 0 || inputStateDetails != nullptr) return E_INVALIDARG;
             if (outputBufferSize < sizeof(uint8_t)) return E_INVALIDARG;
+            if (!tt_mem_writable(outputBuffer, sizeof(uint8_t))) return E_POINTER;
             uint8_t v = 0;
             memcpy(outputBuffer, &v, 1);
             return S_OK;
@@ -303,6 +333,9 @@ public:
             if (!inputStateDetails) return E_POINTER;
             if (inputStateDetailsSize < sizeof(DXCoreAdapterMemoryBudgetNodeSegmentGroup)) return E_INVALIDARG;
             if (outputBufferSize < sizeof(DXCoreAdapterMemoryBudget)) return E_INVALIDARG;
+            if (!tt_mem_readable(inputStateDetails, sizeof(DXCoreAdapterMemoryBudgetNodeSegmentGroup)) ||
+                !tt_mem_writable(outputBuffer, sizeof(DXCoreAdapterMemoryBudget)))
+                return E_POINTER;
             DXCoreAdapterMemoryBudgetNodeSegmentGroup req;
             memcpy(&req, inputStateDetails, sizeof req);
             if (req.nodeIndex != 0 || req.segmentGroup > 1) return E_INVALIDARG;
@@ -310,7 +343,7 @@ public:
             DXCoreAdapterMemoryBudget out = {};
             if (req.segmentGroup == 0) {
                 out.budget = ad_.vram_total;
-                out.currentUsage = std::min<uint64_t>(ad_.vram_used, out.budget);
+                out.currentUsage = std::min<uint64_t>(tt_display_adapter_vram_used(ad_), out.budget);
             } else {
                 out.budget = ad_.shared_mem;
                 out.currentUsage = 0;
@@ -337,6 +370,9 @@ public:
             if (inputStateDetailsSize < sizeof(DXCoreAdapterMemoryBudgetNodeSegmentGroup) ||
                 inputDataSize < sizeof(ULONGLONG))
                 return E_INVALIDARG;
+            if (!tt_mem_readable(inputStateDetails, sizeof(DXCoreAdapterMemoryBudgetNodeSegmentGroup)) ||
+                !tt_mem_readable(inputData, sizeof(ULONGLONG)))
+                return E_POINTER;
             DXCoreAdapterMemoryBudgetNodeSegmentGroup req;
             ULONGLONG val = 0;
             memcpy(&req, inputStateDetails, sizeof req);
@@ -353,9 +389,9 @@ public:
     }
     HRESULT WINAPI GetFactory(const GUID *riid, void **ppvFactory) override
     {
-        if (!ppvFactory) return E_POINTER;
+        if (!ppvFactory || !tt_mem_writable(ppvFactory, sizeof(void *))) return E_POINTER;
         *ppvFactory = nullptr;
-        if (!riid) return E_POINTER;
+        if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_POINTER;
         GUID g;
         memcpy(&g, riid, sizeof g);
         return dxcore_factory_qi(g, ppvFactory);
@@ -364,7 +400,9 @@ public:
 
 /* ---- IDXCoreAdapterList ---- */
 
-class DXCoreAdapterListImpl final : public tt::Com<DXCoreAdapterListImpl, dxcore_ifaces::IDXCoreAdapterList> {
+class DXCoreAdapterListImpl final : public dxcore_ifaces::IDXCoreAdapterList {
+    friend class DXCoreAdapterFactoryImpl;
+    LONG refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<DXCoreAdapterImpl *> adapters_;
 
@@ -379,13 +417,30 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return qi(iid, out, { &IID_IDXCoreAdapterList });
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_IDXCoreAdapterList) {
+            AddRef();
+            *out = static_cast<dxcore_ifaces::IDXCoreAdapterList *>(this);
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 1) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return (ULONG)(cur - 1);
+        }
+        return dxcore_release_list(this);
     }
     HRESULT WINAPI GetAdapter(uint32_t index, const GUID *riid, void **ppvAdapter) override
     {
-        if (!ppvAdapter) return E_POINTER;
+        if (!ppvAdapter || !tt_mem_writable(ppvAdapter, sizeof(void *))) return E_POINTER;
         *ppvAdapter = nullptr;
-        if (!riid) return E_POINTER;
+        if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_POINTER;
         GUID g;
         memcpy(&g, riid, sizeof g);
         DXCoreAdapterImpl *ad = nullptr;
@@ -407,9 +462,9 @@ public:
     BOOL WINAPI IsStale() override { return FALSE; }
     HRESULT WINAPI GetFactory(const GUID *riid, void **ppvFactory) override
     {
-        if (!ppvFactory) return E_POINTER;
+        if (!ppvFactory || !tt_mem_writable(ppvFactory, sizeof(void *))) return E_POINTER;
         *ppvFactory = nullptr;
-        if (!riid) return E_POINTER;
+        if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_POINTER;
         GUID g;
         memcpy(&g, riid, sizeof g);
         return dxcore_factory_qi(g, ppvFactory);
@@ -417,6 +472,9 @@ public:
     HRESULT WINAPI Sort(uint32_t numPreferences, const uint32_t *preferences) override
     {
         if (!numPreferences || !preferences) return E_INVALIDARG;
+        if ((size_t)numPreferences > SIZE_MAX / sizeof(uint32_t) ||
+            !tt_mem_readable(preferences, (size_t)numPreferences * sizeof(uint32_t)))
+            return E_INVALIDARG;
         /* Only 3 preference values exist; validate every entry and deduplicate onto the stack
          * (repeats cannot break a tie after the first occurrence) so bad counts never OOM. */
         uint32_t unique[3];
@@ -458,7 +516,7 @@ public:
     }
 };
 
-/* ---- IDXCoreAdapterFactory (process singleton, matching Windows refcount behaviour) ---- */
+/* ---- IDXCoreAdapterFactory (immortal process singleton, matching Windows refcount & COM identity) ---- */
 
 class DXCoreAdapterFactoryImpl final : public dxcore_ifaces::IDXCoreAdapterFactory {
     struct NotifEntry {
@@ -469,14 +527,91 @@ class DXCoreAdapterFactoryImpl final : public dxcore_ifaces::IDXCoreAdapterFacto
         void *context;
     };
     LONG refs_ = 0;
+    /* Lock order: cache_lock_ -> notif_lock_. Never reverse; never delete objects while holding locks. */
+    pthread_mutex_t cache_lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_t notif_lock_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<DXCoreAdapterImpl *> live_adapters_;
+    std::vector<DXCoreAdapterListImpl *> live_lists_;
     uint32_t next_cookie_ = 1;
     std::vector<NotifEntry> notifs_;
 
+    void detach_notifs_locked(tt::IUnknown *obj)
+    {
+        tt::ScopedLock nl(notif_lock_);
+        notifs_.erase(std::remove_if(notifs_.begin(), notifs_.end(),
+                                     [obj](const NotifEntry &e) { return e.object == obj; }),
+                      notifs_.end());
+    }
+
+    DXCoreAdapterImpl *get_or_create_adapter_locked(const tt_display_adapter &ad)
+    {
+        for (DXCoreAdapterImpl *a : live_adapters_) {
+            const tt_display_adapter &info = a->info();
+            if (info.luid_low == ad.luid_low && info.luid_high == ad.luid_high) {
+                a->AddRef();
+                return a;
+            }
+        }
+        DXCoreAdapterImpl *obj = new (std::nothrow) DXCoreAdapterImpl(ad);
+        if (!obj) return nullptr;
+        live_adapters_.push_back(obj);
+        return obj;
+    }
+
 public:
+    ULONG release_adapter(DXCoreAdapterImpl *a)
+    {
+        bool destroy = false;
+        ULONG rem = 0;
+        {
+            tt::ScopedLock cl(cache_lock_);
+            LONG cur = __atomic_load_n(&a->refs_, __ATOMIC_ACQUIRE);
+            while (cur > 0) {
+                if (__atomic_compare_exchange_n(&a->refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    if (cur == 1) {
+                        auto it = std::find(live_adapters_.begin(), live_adapters_.end(), a);
+                        if (it != live_adapters_.end()) live_adapters_.erase(it);
+                        detach_notifs_locked(static_cast<tt::IUnknown *>(a));
+                        destroy = true;
+                    } else {
+                        rem = (ULONG)(cur - 1);
+                    }
+                    break;
+                }
+            }
+        }
+        if (destroy) delete a;
+        return rem;
+    }
+
+    ULONG release_list(DXCoreAdapterListImpl *list)
+    {
+        bool destroy = false;
+        ULONG rem = 0;
+        {
+            tt::ScopedLock cl(cache_lock_);
+            LONG cur = __atomic_load_n(&list->refs_, __ATOMIC_ACQUIRE);
+            while (cur > 0) {
+                if (__atomic_compare_exchange_n(&list->refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    if (cur == 1) {
+                        auto it = std::find(live_lists_.begin(), live_lists_.end(), list);
+                        if (it != live_lists_.end()) live_lists_.erase(it);
+                        detach_notifs_locked(static_cast<tt::IUnknown *>(list));
+                        destroy = true;
+                    } else {
+                        rem = (ULONG)(cur - 1);
+                    }
+                    break;
+                }
+            }
+        }
+        if (destroy) delete list;
+        return rem;
+    }
+
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         if (iid == IID_IUnknown || iid == IID_IDXCoreAdapterFactory) {
             AddRef();
             *out = static_cast<dxcore_ifaces::IDXCoreAdapterFactory *>(this);
@@ -498,10 +633,13 @@ public:
     HRESULT WINAPI CreateAdapterList(uint32_t numAttributes, const GUID *filterAttributes,
                                      const GUID *riid, void **ppvAdapterList) override
     {
-        if (!ppvAdapterList) return E_POINTER;
+        if (!ppvAdapterList || !tt_mem_writable(ppvAdapterList, sizeof(void *))) return E_POINTER;
         *ppvAdapterList = nullptr;
-        if (!riid) return E_POINTER;
+        if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_POINTER;
         if (!numAttributes || !filterAttributes) return E_INVALIDARG;
+        if ((size_t)numAttributes > SIZE_MAX / sizeof(GUID) ||
+            !tt_mem_readable(filterAttributes, (size_t)numAttributes * sizeof(GUID)))
+            return E_INVALIDARG;
         GUID g;
         memcpy(&g, riid, sizeof g);
         if (!(g == IID_IUnknown) && !(g == IID_IDXCoreAdapterList)) return E_NOINTERFACE;
@@ -518,13 +656,18 @@ public:
             std::vector<tt_display_adapter> sys_adapters;
             tt_display_adapters(sys_adapters);
             list_adapters.reserve(sys_adapters.size());
-            for (const auto &ad : sys_adapters) {
-                DXCoreAdapterImpl *obj = new (std::nothrow) DXCoreAdapterImpl(ad);
-                if (!obj) {
-                    for (DXCoreAdapterImpl *a : list_adapters) a->Release();
-                    return E_OUTOFMEMORY;
+            bool oom = false;
+            {
+                tt::ScopedLock cl(cache_lock_);
+                for (const auto &ad : sys_adapters) {
+                    DXCoreAdapterImpl *obj = get_or_create_adapter_locked(ad);
+                    if (!obj) { oom = true; break; }
+                    list_adapters.push_back(obj);
                 }
-                list_adapters.push_back(obj);
+            }
+            if (oom) {
+                for (DXCoreAdapterImpl *a : list_adapters) a->Release();
+                return E_OUTOFMEMORY;
             }
         }
         DXCoreAdapterListImpl *list = new (std::nothrow) DXCoreAdapterListImpl(std::move(list_adapters));
@@ -532,31 +675,49 @@ public:
             for (DXCoreAdapterImpl *a : list_adapters) a->Release();
             return E_OUTOFMEMORY;
         }
-        HRESULT hr = list->QueryInterface(g, ppvAdapterList);
-        list->Release();
-        return hr;
+        {
+            tt::ScopedLock cl(cache_lock_);
+            live_lists_.push_back(list);
+        }
+        *ppvAdapterList = static_cast<dxcore_ifaces::IDXCoreAdapterList *>(list);
+        return S_OK;
     }
     HRESULT WINAPI GetAdapterByLuid(const DXCoreLuid *adapterLUID, const GUID *riid, void **ppvAdapter) override
     {
-        if (!ppvAdapter) return E_POINTER;
+        if (!ppvAdapter || !tt_mem_writable(ppvAdapter, sizeof(void *))) return E_POINTER;
         *ppvAdapter = nullptr;
-        if (!riid) return E_POINTER;
-        if (!adapterLUID) return E_INVALIDARG;
+        if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_POINTER;
+        if (!adapterLUID || !tt_mem_readable(adapterLUID, sizeof(DXCoreLuid))) return E_INVALIDARG;
         DXCoreLuid luid;
         GUID g;
         memcpy(&luid, adapterLUID, sizeof luid);
         memcpy(&g, riid, sizeof g);
+        bool iid_ok = (g == IID_IUnknown) || (g == IID_IDXCoreAdapter);
+
+        /* Fast path: preserve COM identity if an instance for this LUID is already live */
+        {
+            tt::ScopedLock cl(cache_lock_);
+            for (DXCoreAdapterImpl *a : live_adapters_) {
+                const tt_display_adapter &info = a->info();
+                if (info.luid_low == luid.LowPart && info.luid_high == luid.HighPart) {
+                    if (!iid_ok) return E_NOINTERFACE;
+                    a->AddRef();
+                    *ppvAdapter = static_cast<dxcore_ifaces::IDXCoreAdapter *>(a);
+                    return S_OK;
+                }
+            }
+        }
 
         std::vector<tt_display_adapter> sys_adapters;
         tt_display_adapters(sys_adapters);
         for (const auto &ad : sys_adapters) {
             if (ad.luid_low == luid.LowPart && ad.luid_high == luid.HighPart) {
-                if (!(g == IID_IUnknown) && !(g == IID_IDXCoreAdapter)) return E_NOINTERFACE;
-                DXCoreAdapterImpl *obj = new (std::nothrow) DXCoreAdapterImpl(ad);
+                if (!iid_ok) return E_NOINTERFACE;
+                tt::ScopedLock cl(cache_lock_);
+                DXCoreAdapterImpl *obj = get_or_create_adapter_locked(ad);
                 if (!obj) return E_OUTOFMEMORY;
-                HRESULT hr = obj->QueryInterface(g, ppvAdapter);
-                obj->Release();
-                return hr;
+                *ppvAdapter = static_cast<dxcore_ifaces::IDXCoreAdapter *>(obj);
+                return S_OK;
             }
         }
         return E_INVALIDARG;
@@ -569,22 +730,31 @@ public:
                                              void *callbackFunction, void *callbackContext,
                                              uint32_t *eventCookie) override
     {
-        if (!eventCookie) return E_POINTER;
+        if (!eventCookie || !tt_mem_writable(eventCookie, sizeof(uint32_t))) return E_POINTER;
         uint32_t zero = 0;
         memcpy(eventCookie, &zero, sizeof zero);
-        if (!dxCoreObject || !callbackFunction) return E_INVALIDARG;
+        if (!callbackFunction) return E_POINTER;
+        if (!dxCoreObject) return E_INVALIDARG;
         if (notificationType > DXCoreNotif_AdapterHardwareContentProtectionTeardown)
-            return DXGI_ERROR_UNSUPPORTED;
-
-        /* AdapterListStale applies to IDXCoreAdapterList; all other notifications apply to IDXCoreAdapter. */
-        const GUID &need = (notificationType == DXCoreNotif_AdapterListStale) ? IID_IDXCoreAdapterList : IID_IDXCoreAdapter;
-        void *tmp = nullptr;
-        if (dxCoreObject->QueryInterface(need, &tmp) != S_OK || !tmp) return E_INVALIDARG;
-        static_cast<tt::IUnknown *>(tmp)->Release();
+            return DXGI_ERROR_INVALID_CALL;
 
         uint32_t cookie = 0;
         {
-            tt::ScopedLock l(notif_lock_);
+            tt::ScopedLock cl(cache_lock_);
+            /* AdapterListStale applies to IDXCoreAdapterList; other notifications apply to IDXCoreAdapter. */
+            bool owned = false;
+            if (notificationType == DXCoreNotif_AdapterListStale) {
+                for (DXCoreAdapterListImpl *l : live_lists_) {
+                    if (static_cast<tt::IUnknown *>(l) == dxCoreObject) { owned = true; break; }
+                }
+            } else {
+                for (DXCoreAdapterImpl *a : live_adapters_) {
+                    if (static_cast<tt::IUnknown *>(a) == dxCoreObject) { owned = true; break; }
+                }
+            }
+            if (!owned) return E_INVALIDARG;
+
+            tt::ScopedLock nl(notif_lock_);
             for (size_t tries = 0; tries <= notifs_.size() + 1; tries++) {
                 uint32_t c = next_cookie_++;
                 if (!c) c = next_cookie_++;
@@ -610,21 +780,38 @@ public:
     }
 };
 
-static DXCoreAdapterFactoryImpl g_dxcore_factory;
+static pthread_once_t g_dxcore_once = PTHREAD_ONCE_INIT;
+static DXCoreAdapterFactoryImpl *g_dxcore_factory = nullptr;
+static void dxcore_init_factory() { g_dxcore_factory = new DXCoreAdapterFactoryImpl(); }
+static DXCoreAdapterFactoryImpl *dxcore_factory()
+{
+    pthread_once(&g_dxcore_once, dxcore_init_factory);
+    return g_dxcore_factory;
+}
 
 static HRESULT dxcore_factory_qi(const GUID &iid, void **out)
 {
-    return g_dxcore_factory.QueryInterface(iid, out);
+    return dxcore_factory()->QueryInterface(iid, out);
+}
+
+static ULONG dxcore_release_adapter(DXCoreAdapterImpl *a)
+{
+    return dxcore_factory()->release_adapter(a);
+}
+
+static ULONG dxcore_release_list(DXCoreAdapterListImpl *l)
+{
+    return dxcore_factory()->release_list(l);
 }
 
 static WINAPI HRESULT tt_DXCoreCreateAdapterFactory(const GUID *riid, void **ppvFactory)
 {
-    if (!ppvFactory) return E_POINTER;
+    if (!ppvFactory || !tt_mem_writable(ppvFactory, sizeof(void *))) return E_POINTER;
     *ppvFactory = nullptr;
-    if (!riid) return E_POINTER;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_POINTER;
     GUID g;
     memcpy(&g, riid, sizeof g);
-    return g_dxcore_factory.QueryInterface(g, ppvFactory);
+    return dxcore_factory()->QueryInterface(g, ppvFactory);
 }
 
 TT_EXPORTS("dxcore", dxcore, TT_X(DXCoreCreateAdapterFactory))

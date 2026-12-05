@@ -9,7 +9,10 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
+#include <drm/drm.h>
+#include <drm/amdgpu_drm.h>
 #include <vector>
 #include <algorithm>
 
@@ -38,9 +41,54 @@ static uint64_t read_u64(const std::string &path, uint64_t def)
 {
     char b[64] = { 0 };
     if (!read_file(path, b, sizeof b - 1)) return def;
+    const char *p = b;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (!*p || *p == '-') return def;
+    errno = 0;
     char *end = NULL;
-    unsigned long long v = strtoull(b, &end, 0);
-    return end && end != b ? (uint64_t)v : def;
+    unsigned long long v = strtoull(p, &end, 0);
+    return errno == 0 && end && end != p ? (uint64_t)v : def;
+}
+static bool is_drm_card_name(const char *s)
+{
+    if (strncmp(s, "card", 4) || !s[4]) return false;
+    for (const char *p = s + 4; *p; p++)
+        if (!isdigit((unsigned char)*p)) return false;
+    return true;
+}
+/* Ask the amdgpu kernel driver whether a real AMD card is an integrated APU (AMDGPU_IDS_FLAGS_FUSION).
+ * Returns 1 (APU), 0 (dGPU), or -1 (unavailable / synthetic TITANIA_DRM_ROOT). */
+static int amdgpu_is_fusion(const std::string &dev_dir)
+{
+    const char *override_root = getenv("TITANIA_DRM_ROOT");
+    if (override_root && *override_root) return -1;
+    std::string drm_dir = dev_dir + "/drm";
+    DIR *d = opendir(drm_dir.c_str());
+    if (!d) return -1;
+    char node[300] = "";
+    while (struct dirent *e = readdir(d)) {
+        if (!strncmp(e->d_name, "renderD", 7)) { snprintf(node, sizeof node, "/dev/dri/%s", e->d_name); break; }
+    }
+    closedir(d);
+    if (!*node) return -1;
+    int fd = open(node, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    char drv[32] = "";
+    drm_version v;
+    memset(&v, 0, sizeof v);
+    v.name = drv; v.name_len = sizeof drv - 1;
+    if (ioctl(fd, DRM_IOCTL_VERSION, &v) || strcmp(drv, "amdgpu")) { close(fd); return -1; }
+    drm_amdgpu_info_device info;
+    memset(&info, 0, sizeof info);
+    drm_amdgpu_info q;
+    memset(&q, 0, sizeof q);
+    q.return_pointer = (uint64_t)(uintptr_t)&info;
+    q.return_size = sizeof info;
+    q.query = AMDGPU_INFO_DEV_INFO;
+    int r = ioctl(fd, DRM_IOCTL_AMDGPU_INFO, &q);
+    close(fd);
+    if (r) return -1;
+    return (info.ids_flags & AMDGPU_IDS_FLAGS_FUSION) ? 1 : 0;
 }
 static bool parse_pci_bdf(const std::string &dev_dir, const char *real_path,
                           uint32_t &dom, uint32_t &bus, uint32_t &slot, uint32_t &func)
@@ -87,7 +135,9 @@ static uint64_t parse_pci_resource_vram(const std::string &dev_dir)
         }
         p = nl ? nl + 1 : NULL;
     }
-    return best >= (256ULL << 20) ? best : 0;
+    /* Require > 256 MiB (i.e. >= 512 MiB) so standard 256 MiB non-ReBAR PCIe BAR1 apertures
+     * (e.g. nvidia-drm without ReBAR) do not masquerade as full GPU VRAM. */
+    return best > (256ULL << 20) ? best : 0;
 }
 static uint32_t fnv(const std::string &s) { uint32_t h = 2166136261u; for (unsigned char c : s) h = (h ^ c) * 16777619u; return h; }
 
@@ -186,6 +236,11 @@ static int names_count;
 /* vendor and device names from pci.ids (cached up to 8 PCI devices for multi-GPU) */
 static void pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *dname, size_t dn)
 {
+    if (!ven) {
+        if (vn) vname[0] = 0;
+        if (dn) dname[0] = 0;
+        return;
+    }
     tt::ScopedLock l(names_lock);
     uint32_t key = (uint32_t)ven << 16 | dev;
     for (int i = 0; i < names_count; i++) {
@@ -208,10 +263,19 @@ static void pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *
             if (line[0] == 'C' && line[1] == ' ') break;   /* the class list follows the vendors */
             if (line[0] != '\t') {
                 if (in_vendor) break;
-                if (strtoul(line, NULL, 16) == ven && line[4] == ' ') { in_vendor = true; snprintf(entry.ven, sizeof entry.ven, "%s", line + 6); }
-            } else if (in_vendor && line[1] != '\t' && strtoul(line + 1, NULL, 16) == dev && line[5] == ' ') {
-                snprintf(entry.dev, sizeof entry.dev, "%s", line + 7);
-                break;
+                char *end = NULL;
+                unsigned long v = strtoul(line, &end, 16);
+                if (end == line + 4 && line[4] == ' ' && line[5] == ' ' && v == ven) {
+                    in_vendor = true;
+                    snprintf(entry.ven, sizeof entry.ven, "%s", line + 6);
+                }
+            } else if (in_vendor && line[1] != '\t') {
+                char *end = NULL;
+                unsigned long dv = strtoul(line + 1, &end, 16);
+                if (end == line + 5 && line[5] == ' ' && line[6] == ' ' && dv == dev) {
+                    snprintf(entry.dev, sizeof entry.dev, "%s", line + 7);
+                    break;
+                }
             }
         }
         fclose(fp);
@@ -222,6 +286,13 @@ static void pci_names(uint16_t ven, uint16_t dev, char *vname, size_t vn, char *
     names_cache[slot] = entry;
     snprintf(vname, vn, "%s", entry.ven);
     snprintf(dname, dn, "%s", entry.dev);
+}
+
+uint64_t tt_display_adapter_vram_used(const tt_display_adapter &a)
+{
+    if (!a.pci || !a.sysfs_dev[0]) return 0;
+    uint64_t used = read_u64(std::string(a.sysfs_dev) + "/mem_info_vram_used", 0);
+    return used <= a.vram_total ? used : a.vram_total;
 }
 
 void tt_display_adapters(std::vector<tt_display_adapter> &out)
@@ -238,14 +309,16 @@ void tt_display_adapters(std::vector<tt_display_adapter> &out)
     std::vector<std::string> cards;
     if (*m0.connector) {
         const char *dash = strchr(m0.connector, '-');
-        if (dash) cards.push_back(std::string(m0.connector, (size_t)(dash - m0.connector)));
+        if (dash) {
+            std::string card(m0.connector, (size_t)(dash - m0.connector));
+            if (is_drm_card_name(card.c_str())) cards.push_back(std::move(card));
+        }
     }
     if (DIR *d = opendir(drm_root())) {
         struct dirent *e;
         std::vector<std::string> all;
         while ((e = readdir(d)))
-            if (!strncmp(e->d_name, "card", 4) && isdigit((unsigned char)e->d_name[4]) && !strchr(e->d_name, '-'))
-                all.push_back(e->d_name);
+            if (is_drm_card_name(e->d_name)) all.push_back(e->d_name);
         closedir(d);
         std::sort(all.begin(), all.end(), [](const std::string &x, const std::string &y) { return atoi(x.c_str() + 4) < atoi(y.c_str() + 4); });
         for (const auto &c : all)
@@ -274,11 +347,18 @@ void tt_display_adapters(std::vector<tt_display_adapter> &out)
         a.rev = (uint8_t)read_hex(dev + "/revision", 0);
         a.cls = (uint32_t)cls;
         a.hash = fnv(key);
+        snprintf(a.sysfs_dev, sizeof a.sysfs_dev, "%s", dev.c_str());
         parse_pci_bdf(dev, rp, a.pci_domain, a.pci_bus, a.pci_dev, a.pci_func);
 
         uint64_t vram_sysfs = read_u64(dev + "/mem_info_vram_total", 0);
-        if (a.ven == 0x8086 && a.pci_bus == 0 && a.pci_dev == 2) a.integrated = true;
-        else if (a.ven == 0x1002 && vram_sysfs > 0 && vram_sysfs <= (512ULL << 20)) a.integrated = true;
+        if (a.ven == 0x8086 && a.pci_bus == 0 && a.pci_dev == 2) {
+            a.integrated = true;
+        } else if (a.ven == 0x1002) {
+            int fusion = amdgpu_is_fusion(dev);
+            if (fusion >= 0) a.integrated = (fusion != 0);
+            /* Sysfs fallback (fake DRM or no render node): <= 1 GiB carveout covers standard APU defaults */
+            else if (vram_sysfs > 0 && vram_sysfs <= (1ULL << 30)) a.integrated = true;
+        }
 
         if (vram_sysfs > 0) a.vram_total = vram_sysfs;
         else if (!a.integrated) {

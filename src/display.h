@@ -42,6 +42,7 @@ struct tt_display_adapter {
     uint64_t vram_used;          /* current VRAM usage (bytes, <= vram_total) */
     uint64_t shared_mem;         /* shared system memory (bytes, half of host RAM) */
     char name[128], vendor[128]; /* from pci.ids when available */
+    char sysfs_dev[256];         /* <drm_root>/<card>/device when pci == true (live vram_used refresh) */
     uint32_t hash;
     DWORD luid_low;              /* 0x54540001 for adapter 0, 0x54540002 for adapter 1, ... */
     LONG luid_high;
@@ -51,6 +52,7 @@ struct tt_display_adapter {
 void tt_display_monitor(int i, tt_display_mon *out);   /* i: Wayland monitor index */
 void tt_display_adapter_info(tt_display_adapter *out);
 void tt_display_adapters(std::vector<tt_display_adapter> &out);
+uint64_t tt_display_adapter_vram_used(const tt_display_adapter &a);
 /* device instance IDs: "DISPLAY\DEL40A3\5&...&0&UID..." and "PCI\VEN_....&DEV_....&SUBSYS_........&REV_..\3&..." */
 std::string tt_display_monitor_id(const tt_display_mon &m);
 std::string tt_display_adapter_id(const tt_display_adapter &a);
