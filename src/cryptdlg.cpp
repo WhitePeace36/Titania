@@ -31,7 +31,7 @@ struct CERT_VIEWPROPERTIES_STRUCT_A_ {
     DWORD cTrustStores;
     void **rghstoreTrust;
     ULONG_PTR hprov;
-    DWORD lCustData;
+    LONG_PTR lCustData;
     DWORD dwPad;
     const char *szHelpFileName;
     DWORD dwHelpId;
@@ -56,7 +56,7 @@ struct CERT_VIEWPROPERTIES_STRUCT_W_ {
     DWORD cTrustStores;
     void **rghstoreTrust;
     ULONG_PTR hprov;
-    DWORD lCustData;
+    LONG_PTR lCustData;
     DWORD dwPad;
     const WCHAR *szHelpFileName;
     DWORD dwHelpId;
@@ -66,6 +66,9 @@ struct CERT_VIEWPROPERTIES_STRUCT_W_ {
 };
 
 static_assert(sizeof(CERT_VIEWPROPERTIES_STRUCT_A_) == sizeof(CERT_VIEWPROPERTIES_STRUCT_W_), "CERT_VIEWPROPERTIES_STRUCT A/W parity");
+static_assert(sizeof(CERT_VIEWPROPERTIES_STRUCT_W_) == (TT_64 ? 160 : 88), "CERT_VIEWPROPERTIES_STRUCT_W Windows SDK ABI size");
+static_assert(offsetof(CERT_VIEWPROPERTIES_STRUCT_W_, lCustData) == (TT_64 ? 112 : 60), "CERT_VIEWPROPERTIES_STRUCT_W lCustData offset");
+static_assert(offsetof(CERT_VIEWPROPERTIES_STRUCT_W_, szHelpFileName) == (TT_64 ? 128 : 68), "CERT_VIEWPROPERTIES_STRUCT_W szHelpFileName offset");
 
 } // namespace
 
@@ -112,17 +115,23 @@ static WINAPI BOOL tt_CertViewPropertiesA(CERT_VIEWPROPERTIES_STRUCT_A_ *pCertVi
 static WINAPI LONG tt_CertTrustInit(PROV_DATA *pProvData)
 {
     if (!pProvData || !tt_mem_readable(pProvData, sizeof *pProvData)) return (LONG)E_INVALIDARG_;
-    if (pProvData->padwTrustStepErrors && pProvData->cdwTrustStepErrors > 0 && pProvData->padwTrustStepErrors[0] != 0)
+    constexpr DWORD TRUSTERROR_STEP_FINAL_WVTINIT = 30;
+    if (pProvData->padwTrustStepErrors && pProvData->cdwTrustStepErrors > TRUSTERROR_STEP_FINAL_WVTINIT &&
+        pProvData->padwTrustStepErrors[TRUSTERROR_STEP_FINAL_WVTINIT] != 0)
         return 1; /* S_FALSE */
     return 0; /* S_OK */
 }
 
 static WINAPI BOOL tt_CertTrustCertPolicy(PROV_DATA *pProvData, DWORD idxSigner, BOOL fCounterSignerChain, DWORD idxCounterSigner)
 {
-    (void)fCounterSignerChain; (void)idxCounterSigner;
     if (!pProvData || !tt_mem_readable(pProvData, sizeof *pProvData) ||
         idxSigner >= pProvData->csSigners || !pProvData->pasSigners)
         return fail(ERROR_INVALID_PARAMETER);
+    if (fCounterSignerChain) {
+        const PROV_SGNR &s = pProvData->pasSigners[idxSigner];
+        if (idxCounterSigner >= s.csCounterSigners || !s.pasCounterSigners) return fail(ERROR_INVALID_PARAMETER);
+        return s.pasCounterSigners[idxCounterSigner].dwError == 0;
+    }
     return pProvData->pasSigners[idxSigner].dwError == 0;
 }
 
@@ -150,7 +159,7 @@ static WINAPI BOOL tt_FormatVerisignExtension(DWORD dwCertEncodingType, DWORD dw
         return fail(E_INVALIDARG_);
 
     DWORD err = 0;
-    POLICIES *policies = (POLICIES *)decode_alloc(x509_type(16 /* X509_CERT_POLICIES */), pbEncoded, cbEncoded, &err);
+    POLICIES *policies = (POLICIES *)decode_alloc(x509_type(X509_CERT_POLICIES_ID), pbEncoded, cbEncoded, &err);
     if (!policies) return fail(err ? err : E_ASN1_BADTAG);
 
     bool multiline = (dwFormatStrType & 0x1 /* CRYPT_FORMAT_STR_MULTI_LINE */) != 0;

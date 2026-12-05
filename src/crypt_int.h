@@ -205,6 +205,7 @@ bool root_in_user_store(const CERT_CONTEXT *c);                 /* in a registry
 void trust_changed();                                           /* a persisted store or the installed roots changed */
 unsigned trust_generation();                                    /* bumped by trust_changed (verdict caches) */
 bool store_is(void *h);
+inline bool safe_store_is(void *h) { return h && tt_mem_readable(h, sizeof(DWORD)) && store_is(h); }
 void *store_dup(void *h);
 void *store_collection();
 void store_coll_add(void *coll, void *s);
@@ -276,12 +277,42 @@ struct PROV_DATA {
     char *pszUsageOID; BOOL fRecallWithState; FT sftSystemTime; char *pszCTLSignerUsageOID;
     DWORD dwProvFlags, dwFinalError; void *pRequestUsage; DWORD dwTrustPubSettings, dwUIStateFlags;
 };
+struct WINTRUST_FILE_INFO_ {
+    DWORD cbStruct; const WCHAR *pcwszFilePath; HANDLE hFile; const GUID_ *pgKnownSubject;
+};
+struct WINTRUST_CATALOG_INFO_ {
+    DWORD cbStruct; DWORD dwCatalogVersion; const WCHAR *pcwszCatalogFilePath; const WCHAR *pcwszMemberTag;
+    const WCHAR *pcwszMemberFilePath; HANDLE hMemberFile; BYTE *pbCalculatedFileHash; DWORD cbCalculatedFileHash;
+    const CTL_CONTEXT *pcCatalogContext; HANDLE hCatAdmin;
+};
+struct WINTRUST_DATA_ {
+    DWORD cbStruct; void *pPolicyCallbackData, *pSIPClientData; DWORD dwUIChoice, fdwRevocationChecks, dwUnionChoice; void *pChoice;
+    DWORD dwStateAction; HANDLE hWVTStateData; WCHAR *pwszURLReference; DWORD dwProvFlags, dwUIContext; void *pSignatureSettings;
+};
 #pragma pack(pop)
+
+/* Named x509_type() structure IDs (matching wincrypt.h & crypt_asn1.cpp) */
+constexpr int X509_AUTHORITY_KEY_ID_ID      = 9;
+constexpr int X509_ALTERNATE_NAME_ID        = 12;
+constexpr int X509_CERT_POLICIES_ID         = 16;
+constexpr int X509_OCTET_STRING_ID          = 25;
+constexpr int X509_AUTHORITY_KEY_ID2_ID     = 31;
+constexpr int X509_AUTHORITY_INFO_ACCESS_ID = 32;
+constexpr int PKCS_CTL_ID                   = 37;
+
+/* Shared safe POSIX I/O, registry, and integer comparison helpers (crypt_msg.cpp) */
+bool read_all_fd(int fd, std::vector<unsigned char> &out, size_t max_bytes);
+bool write_all_fd(int fd, const void *buf, size_t n);
+bool write_file_atomic(const std::string &dst, const void *buf, size_t n, unsigned default_mode = 0644);
+bool ensure_dir_unix_nofollow(const std::string &path, unsigned mode = 0755);
+bool int_eq_blob(const BLOB &a, const BLOB &b);
+bool read_reg_wstr(HANDLE key, const WCHAR *val_name, WCHAR *buf, size_t cap_chars);
 
 /* crypt_msg.cpp helpers shared with wintrust_cat.cpp and crypt_sip.cpp */
 bool read_file_w(const WCHAR *path, std::vector<unsigned char> &out);
 bool read_handle_all(HANDLE h, std::vector<unsigned char> &out);
 bool is_pe_file(const std::vector<unsigned char> &f);
+bool pe_sec_dir_offset(const std::vector<unsigned char> &f, size_t *pe_out, size_t *cks_out, size_t *dir_out);
 bool is_cfb_file(const std::vector<unsigned char> &f);
 bool is_cab_file(const std::vector<unsigned char> &f);
 bool pe_signature(const std::vector<unsigned char> &f, size_t *dir, uint32_t *off, uint32_t *len, std::vector<unsigned char> *sig);
@@ -296,5 +327,8 @@ std::vector<unsigned char> file_hash_auth(const std::vector<unsigned char> &f, c
 bool indirect_digest_der(const std::vector<unsigned char> &der, const EVP_MD **md, std::vector<unsigned char> &dig);
 bool is_catalog_bytes(const std::vector<unsigned char> &f);
 bool catalog_has_hash(const std::vector<unsigned char> &cat_bytes, const BYTE *hash, DWORD hash_len);
+bool catalog_match_member(const std::vector<unsigned char> &cat_bytes, const WCHAR *member_tag,
+                          const BYTE *calc_hash, DWORD calc_hash_len,
+                          const std::vector<unsigned char> *member_file);
 
 } // namespace cr

@@ -28,6 +28,7 @@ constexpr DWORD ERROR_INTERNET_TIMEOUT_ = 12002;
 constexpr DWORD ERROR_INTERNET_CANNOT_CONNECT_ = 12029;
 constexpr DWORD DEFAULT_TIMEOUT_MS = 15000;
 constexpr size_t DEFAULT_MAX_BYTES = 16 * 1024 * 1024;
+constexpr size_t MAX_RETRIEVAL_BYTES = 64 * 1024 * 1024;
 
 /* CryptGetObjectUrl flags */
 constexpr DWORD CRYPT_GET_URL_FROM_PROPERTY_        = 0x1;
@@ -39,6 +40,11 @@ constexpr DWORD CRYPT_CACHE_ONLY_RETRIEVAL_         = 0x00000002;
 constexpr DWORD CRYPT_WIRE_ONLY_RETRIEVAL_          = 0x00000004;
 constexpr DWORD CRYPT_DONT_CACHE_RESULT_            = 0x00000008;
 constexpr DWORD CRYPT_DONT_CHECK_TIME_VALIDITY_     = 0x00000200;
+
+/* CertVerifyRevocation flags (wincrypt.h) */
+constexpr DWORD CERT_VERIFY_REV_CHAIN_FLAG_                 = 0x00000001;
+constexpr DWORD CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION_    = 0x00000002;
+constexpr DWORD CERT_VERIFY_REV_ACCUMULATIVE_TIMEOUT_FLAG_  = 0x00000004;
 
 struct CRYPT_URL_ARRAY_ {
     DWORD cUrl;
@@ -206,7 +212,7 @@ void collect_ctl_urls(const CTL_CONTEXT *ctl, bool next_update, UrlCollection &o
         if (!ex.pszObjId || strcmp(ex.pszObjId, want_oid) != 0) continue;
         DWORD err = 0;
         if (next_update) {
-            ALT_INFO *ai = (ALT_INFO *)decode_alloc(x509_type(12 /* X509_ALTERNATE_NAME */), ex.Value.pbData, ex.Value.cbData, &err);
+            ALT_INFO *ai = (ALT_INFO *)decode_alloc(x509_type(X509_ALTERNATE_NAME_ID), ex.Value.pbData, ex.Value.cbData, &err);
             if (ai) {
                 DWORD added = 0;
                 for (DWORD j = 0; j < ai->cAltEntry; j++) {
@@ -220,7 +226,7 @@ void collect_ctl_urls(const CTL_CONTEXT *ctl, bool next_update, UrlCollection &o
                 tt_heap_free(ai);
             }
         } else {
-            AIA *aia = (AIA *)decode_alloc(x509_type(30 /* X509_AUTHORITY_INFO_ACCESS */), ex.Value.pbData, ex.Value.cbData, &err);
+            AIA *aia = (AIA *)decode_alloc(x509_type(X509_AUTHORITY_INFO_ACCESS_ID), ex.Value.pbData, ex.Value.cbData, &err);
             if (aia) {
                 DWORD added = 0;
                 for (DWORD j = 0; j < aia->cAccDescr; j++) {
@@ -242,15 +248,6 @@ void collect_ctl_urls(const CTL_CONTEXT *ctl, bool next_update, UrlCollection &o
 }
 
 /* ---- URL cache under $PREFIX/crypto/CryptnetUrlCache ---- */
-bool ensure_dir_unix(const std::string &path)
-{
-    struct stat st;
-    if (stat(path.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
-    size_t slash = path.find_last_of('/');
-    if (slash != std::string::npos && slash > 0 && !ensure_dir_unix(path.substr(0, slash))) return false;
-    return (mkdir(path.c_str(), 0700) == 0 || errno == EEXIST) && stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
-}
-
 std::string cache_path_for_url(const std::string &url)
 {
     unsigned char h[32] = {}; unsigned hl = 0;
@@ -263,26 +260,28 @@ std::string cache_path_for_url(const std::string &url)
     return dir + "/" + hex;
 }
 
-bool cache_read(const std::string &url, const FT *resync, std::vector<BYTE> &out)
+bool cache_read(const std::string &url, const FT *resync, size_t max_bytes, std::vector<BYTE> &out)
 {
     std::string p = cache_path_for_url(url);
     if (p.empty()) return false;
-    struct stat st;
-    if (lstat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (size_t)st.st_size > DEFAULT_MAX_BYTES)
-        return false;
-    if (resync && (resync->lo || resync->hi)) {
-        /* Windows FILETIME of mtime: (unix_sec + 11644473600) * 10000000 */
-        uint64_t mft = ((uint64_t)st.st_mtime + 11644473600ull) * 10000000ull;
-        if (mft < ft64(*resync)) return false;
-    }
-    int fd = open(p.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open(p.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return false;
-    out.resize((size_t)st.st_size);
-    size_t got = 0;
-    while (got < out.size()) { ssize_t r = read(fd, out.data() + got, out.size() - got); if (r <= 0) break; got += (size_t)r; }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > max_bytes) {
+        close(fd);
+        return false;
+    }
+    if (resync && (resync->lo || resync->hi)) {
+        /* Windows FILETIME of mtime with 100ns precision */
+        uint64_t mft = ((uint64_t)st.st_mtim.tv_sec + 11644473600ull) * 10000000ull + (uint64_t)(st.st_mtim.tv_nsec / 100);
+        if (mft < ft64(*resync)) {
+            close(fd);
+            return false;
+        }
+    }
+    bool ok = read_all_fd(fd, out, max_bytes);
     close(fd);
-    out.resize(got);
-    return got == (size_t)st.st_size;
+    return ok;
 }
 
 void cache_write(const std::string &url, const std::vector<BYTE> &data)
@@ -290,17 +289,8 @@ void cache_write(const std::string &url, const std::vector<BYTE> &data)
     std::string p = cache_path_for_url(url);
     if (p.empty()) return;
     size_t slash = p.find_last_of('/');
-    if (slash == std::string::npos || !ensure_dir_unix(p.substr(0, slash))) return;
-    BYTE rnd[4] = {}; RAND_bytes(rnd, sizeof rnd);
-    char sfx[24];
-    snprintf(sfx, sizeof sfx, ".tmp.%02x%02x%02x%02x", rnd[0], rnd[1], rnd[2], rnd[3]);
-    std::string tmp = p + sfx;
-    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return;
-    size_t pos = 0;
-    while (pos < data.size()) { ssize_t r = write(fd, data.data() + pos, data.size() - pos); if (r <= 0) break; pos += (size_t)r; }
-    close(fd);
-    if (pos != data.size() || rename(tmp.c_str(), p.c_str()) != 0) unlink(tmp.c_str());
+    if (slash == std::string::npos || !ensure_dir_unix_nofollow(p.substr(0, slash), 0700)) return;
+    write_file_atomic(p, data.data(), data.size(), 0600);
 }
 
 void cache_delete(const std::string &url)
@@ -309,7 +299,7 @@ void cache_delete(const std::string &url)
     if (!p.empty()) unlink(p.c_str());
 }
 
-std::string percent_decode(const std::string &s)
+bool percent_decode_safe(const std::string &s, std::string &o)
 {
     auto hv = [](char c) -> int {
         if (c >= '0' && c <= '9') return c - '0';
@@ -317,44 +307,63 @@ std::string percent_decode(const std::string &s)
         if (c >= 'A' && c <= 'F') return c - 'A' + 10;
         return -1;
     };
-    std::string o; o.reserve(s.size());
+    o.clear();
+    o.reserve(s.size());
     for (size_t i = 0; i < s.size(); i++) {
-        if (s[i] == '%' && i + 2 < s.size()) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch == '%' && i + 2 < s.size()) {
             int hi = hv(s[i + 1]), lo = hv(s[i + 2]);
-            if (hi >= 0 && lo >= 0) { o += (char)((hi << 4) | lo); i += 2; continue; }
+            if (hi >= 0 && lo >= 0) {
+                unsigned char v = (unsigned char)((hi << 4) | lo);
+                if (v < 0x20) return false; /* reject %00 (NUL) and control chars */
+                o += (char)v;
+                i += 2;
+                continue;
+            }
         }
-        o += s[i];
+        if (ch < 0x20) return false;
+        o += (char)ch;
     }
-    return o;
+    return true;
 }
 
 bool fetch_file_url(const std::string &url, size_t max_bytes, std::vector<BYTE> &out, DWORD &err_out)
 {
-    std::string p = url;
-    if (!strncasecmp(p.c_str(), "file://", 7)) {
-        p = p.substr(7);
-        if (!strncasecmp(p.c_str(), "localhost/", 10)) p = p.substr(9);
-        /* Strip leading slash before Windows drive letter: /C:/... -> C:/... */
-        if (p.size() >= 3 && p[0] == '/' && isalpha((unsigned char)p[1]) && p[2] == ':') p = p.substr(1);
-    }
-    p = percent_decode(p);
-    for (char &c : p) if (c == '/') c = '\\';
-    char *u = tt_win_to_unix(p.c_str());
-    if (!u) { err_out = ERROR_FILE_NOT_FOUND_; return false; }
-    int fd = open(u, O_RDONLY | O_CLOEXEC);
-    free(u);
-    if (fd < 0) { err_out = ERROR_FILE_NOT_FOUND_; return false; }
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (size_t)st.st_size > max_bytes) {
-        close(fd);
-        err_out = ERROR_INVALID_DATA;
+    if (strncasecmp(url.c_str(), "file://", 7) != 0) { err_out = ERROR_FILE_NOT_FOUND_; return false; }
+    std::string p = url.substr(7);
+    /* Only allow local empty authority (file:///...), localhost (file://localhost/...), or direct drive (file://C:/...) */
+    if (!strncasecmp(p.c_str(), "localhost/", 10)) {
+        p = p.substr(9);
+    } else if (p.empty() || (p[0] != '/' && !(p.size() >= 2 && isalpha((unsigned char)p[0]) && p[1] == ':'))) {
+        err_out = ERROR_FILE_NOT_FOUND_;
         return false;
     }
-    out.resize((size_t)st.st_size);
-    size_t got = 0;
-    while (got < out.size()) { ssize_t r = read(fd, out.data() + got, out.size() - got); if (r <= 0) break; got += (size_t)r; }
+    /* Strip ?query and #fragment before decoding */
+    size_t qf = p.find_first_of("?#");
+    if (qf != std::string::npos) p.resize(qf);
+
+    std::string dec;
+    if (!percent_decode_safe(p, dec)) {
+        err_out = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    /* Strip leading slash before Windows drive letter: /C:/... -> C:/... */
+    if (dec.size() >= 3 && dec[0] == '/' && isalpha((unsigned char)dec[1]) && dec[2] == ':')
+        dec = dec.substr(1);
+    /* Strictly require a Windows drive path ([A-Za-z]:/...) — never pass bare Unix paths (/etc/passwd) to host */
+    if (dec.size() < 3 || !isalpha((unsigned char)dec[0]) || dec[1] != ':' || (dec[2] != '/' && dec[2] != '\\')) {
+        err_out = ERROR_FILE_NOT_FOUND_;
+        return false;
+    }
+    for (char &c : dec) if (c == '/') c = '\\';
+    char *u = tt_win_to_unix(dec.c_str());
+    if (!u) { err_out = ERROR_FILE_NOT_FOUND_; return false; }
+    int fd = open(u, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    free(u);
+    if (fd < 0) { err_out = ERROR_FILE_NOT_FOUND_; return false; }
+    bool ok = read_all_fd(fd, out, max_bytes);
     close(fd);
-    out.resize(got);
+    if (!ok) { err_out = ERROR_INVALID_DATA; return false; }
     return true;
 }
 
@@ -589,28 +598,138 @@ bool crl_valid_at(const CRL_CONTEXT *crl, uint64_t when)
     return true;
 }
 
-/* Check if cert is revoked by crl: 0 = not revoked (valid CRL matches issuer), 1 = revoked, -1 = CRL not applicable */
+/* Check if cert is revoked by crl: 0 = not revoked (valid signed CRL matches issuer), 1 = revoked, -1 = CRL not applicable */
 int check_cert_against_crl(const CERT_CONTEXT *cert, const CRL_CONTEXT *crl, const CERT_CONTEXT *issuer, uint64_t when, DWORD *reason_out)
 {
-    if (!cert || !cert->pCertInfo || !crl || !crl->pCrlInfo) return -1;
+    if (!cert || !cert->pCertInfo || !crl || !crl->pCrlInfo || !issuer || !issuer->pCertInfo) return -1;
     typedef BOOL (WINAPI *cmp_t)(DWORD, const BLOB *, const BLOB *);
     auto pcmp = (cmp_t)tt_builtin_lookup("crypt32", "CertCompareCertificateName");
     if (!pcmp || !pcmp(1, &cert->pCertInfo->Issuer, &crl->pCrlInfo->Issuer)) return -1;
-    if (issuer && issuer->pCertInfo) {
-        DWORD verr = 0;
-        if (!verify_signed_blob(crl->pbCrlEncoded, crl->cbCrlEncoded, &issuer->pCertInfo->SubjectPublicKeyInfo, &verr))
-            return -1;
-    }
+    DWORD verr = 0;
+    if (!verify_signed_blob(crl->pbCrlEncoded, crl->cbCrlEncoded, &issuer->pCertInfo->SubjectPublicKeyInfo, &verr))
+        return -1;
     if (!crl_valid_at(crl, when)) return -1;
     for (DWORD i = 0; i < crl->pCrlInfo->cCRLEntry; i++) {
         const CRL_ENTRY &e = crl->pCrlInfo->rgCRLEntry[i];
-        if (e.SerialNumber.cbData == cert->pCertInfo->SerialNumber.cbData &&
-            memcmp(e.SerialNumber.pbData, cert->pCertInfo->SerialNumber.pbData, e.SerialNumber.cbData) == 0) {
+        if (int_eq_blob(e.SerialNumber, cert->pCertInfo->SerialNumber)) {
             if (reason_out) *reason_out = 0;
             return 1;
         }
     }
     return 0;
+}
+
+bool cert_is_self_signed_verified(const CERT_CONTEXT *cert)
+{
+    if (!cert || !cert->pCertInfo || !cert->pbCertEncoded || !cert->cbCertEncoded) return false;
+    typedef BOOL (WINAPI *cmp_t)(DWORD, const BLOB *, const BLOB *);
+    auto pcmp = (cmp_t)tt_builtin_lookup("crypt32", "CertCompareCertificateName");
+    if (!pcmp || !pcmp(1, &cert->pCertInfo->Issuer, &cert->pCertInfo->Subject)) return false;
+    DWORD verr = 0;
+    return verify_signed_blob(cert->pbCertEncoded, cert->cbCertEncoded, &cert->pCertInfo->SubjectPublicKeyInfo, &verr);
+}
+
+const CERT_CONTEXT *find_issuer_in_store(const CERT_CONTEXT *cert, void *store)
+{
+    if (!cert || !cert->pCertInfo || !safe_store_is(store)) return nullptr;
+    typedef BOOL (WINAPI *cmp_t)(DWORD, const BLOB *, const BLOB *);
+    auto pcmp = (cmp_t)tt_builtin_lookup("crypt32", "CertCompareCertificateName");
+    if (!pcmp) return nullptr;
+    const CERT_CONTEXT *found = nullptr;
+    for (const CERT_CONTEXT *cand : store_certs(store)) {
+        if (!found && cand && cand->pCertInfo && pcmp(1, &cert->pCertInfo->Issuer, &cand->pCertInfo->Subject)) {
+            DWORD verr = 0;
+            if (verify_signed_blob(cert->pbCertEncoded, cert->cbCertEncoded, &cand->pCertInfo->SubjectPublicKeyInfo, &verr))
+                found = cand;
+        }
+        if (cand != found) cert_free(cand);
+    }
+    return found;
+}
+
+const CERT_CONTEXT *resolve_issuer_cert(const CERT_CONTEXT *cert, DWORD idx, DWORD cContext, void **rgpvContext,
+                                        DWORD dwFlags, const CERT_CONTEXT *explicit_issuer,
+                                        DWORD cCertStore, void **rgCertStore, void *crl_store)
+{
+    typedef const CERT_CONTEXT *(WINAPI *dup_t)(const CERT_CONTEXT *);
+    auto pdup = (dup_t)tt_builtin_lookup("crypt32", "CertDuplicateCertificateContext");
+    if (explicit_issuer && tt_mem_readable(explicit_issuer, sizeof *explicit_issuer) && explicit_issuer->pCertInfo)
+        return pdup(explicit_issuer);
+    if ((dwFlags & CERT_VERIFY_REV_CHAIN_FLAG_) && idx + 1 < cContext) {
+        const CERT_CONTEXT *next = (const CERT_CONTEXT *)rgpvContext[idx + 1];
+        if (next && tt_mem_readable(next, sizeof *next) && next->pCertInfo) return pdup(next);
+    }
+    for (DWORD s = 0; s < cCertStore; s++) {
+        if (const CERT_CONTEXT *iss = find_issuer_in_store(cert, rgCertStore[s])) return iss;
+    }
+    if (crl_store) {
+        if (const CERT_CONTEXT *iss = find_issuer_in_store(cert, crl_store)) return iss;
+    }
+    static const char *const sys_stores[] = { "CA", "ROOT" };
+    for (const char *sn : sys_stores) {
+        if (void *st = system_store_open(sn)) {
+            const CERT_CONTEXT *iss = find_issuer_in_store(cert, st);
+            store_close(st);
+            if (iss) return iss;
+        }
+    }
+    if (cert_is_self_signed_verified(cert)) return pdup(cert);
+    return nullptr;
+}
+
+BOOL retrieve_object_by_url_impl(const WCHAR *pszUrl, const char *pszObjectOid, DWORD dwRetrievalFlags,
+                                 DWORD dwTimeout, void **ppvObject, CRYPT_RETRIEVE_AUX_INFO_ *pAuxInfo,
+                                 bool allow_file_scheme)
+{
+    if (ppvObject && tt_mem_readable(ppvObject, sizeof *ppvObject)) *ppvObject = nullptr;
+    if (!pszUrl || !*pszUrl || !ppvObject || !tt_mem_readable(ppvObject, sizeof *ppvObject))
+        return fail(ERROR_INVALID_PARAMETER);
+
+    if (is_cancelled()) return fail(ERROR_CANCELLED_);
+
+    std::string url = w2u(pszUrl);
+    size_t max_bytes = DEFAULT_MAX_BYTES;
+    const FT *resync = nullptr;
+    DWORD *http_status_ptr = nullptr;
+    if (pAuxInfo && tt_mem_readable(pAuxInfo, sizeof(DWORD))) {
+        if (pAuxInfo->cbSize >= offsetof(CRYPT_RETRIEVE_AUX_INFO_, dwMaxUrlRetrievalByteCount) + sizeof(DWORD) &&
+            tt_mem_readable(pAuxInfo, offsetof(CRYPT_RETRIEVE_AUX_INFO_, dwMaxUrlRetrievalByteCount) + sizeof(DWORD)) &&
+            pAuxInfo->dwMaxUrlRetrievalByteCount)
+            max_bytes = std::min<size_t>(pAuxInfo->dwMaxUrlRetrievalByteCount, MAX_RETRIEVAL_BYTES);
+        if (pAuxInfo->cbSize >= offsetof(CRYPT_RETRIEVE_AUX_INFO_, pftCacheResync) + sizeof(FT *) &&
+            tt_mem_readable(pAuxInfo, offsetof(CRYPT_RETRIEVE_AUX_INFO_, pftCacheResync) + sizeof(FT *)) &&
+            pAuxInfo->pftCacheResync && tt_mem_readable(pAuxInfo->pftCacheResync, sizeof(FT)))
+            resync = pAuxInfo->pftCacheResync;
+        if (pAuxInfo->cbSize >= offsetof(CRYPT_RETRIEVE_AUX_INFO_, dwHttpStatusCode) + sizeof(DWORD) &&
+            tt_mem_readable(pAuxInfo, offsetof(CRYPT_RETRIEVE_AUX_INFO_, dwHttpStatusCode) + sizeof(DWORD)))
+            http_status_ptr = &pAuxInfo->dwHttpStatusCode;
+    }
+
+    std::vector<BYTE> raw;
+    DWORD err = 0;
+
+    if (!strncasecmp(url.c_str(), "file://", 7)) {
+        if (!allow_file_scheme) return fail(ERROR_FILE_NOT_FOUND_);
+        if (!fetch_file_url(url, max_bytes, raw, err)) return fail(err);
+    } else if (!strncasecmp(url.c_str(), "http://", 7) || !strncasecmp(url.c_str(), "https://", 8)) {
+        bool from_cache = false;
+        if (!(dwRetrievalFlags & CRYPT_WIRE_ONLY_RETRIEVAL_)) {
+            from_cache = cache_read(url, resync, max_bytes, raw);
+        }
+        if (!from_cache) {
+            if (dwRetrievalFlags & CRYPT_CACHE_ONLY_RETRIEVAL_) return fail(ERROR_FILE_NOT_FOUND_);
+            if (!fetch_http_url(url, dwTimeout, max_bytes, raw, http_status_ptr, err)) return fail(err);
+            if (!(dwRetrievalFlags & CRYPT_DONT_CACHE_RESULT_)) cache_write(url, raw);
+        }
+    } else {
+        return fail(ERROR_FILE_NOT_FOUND_);
+    }
+
+    if (!decode_retrieved_object(pszObjectOid, dwRetrievalFlags, raw, ppvObject, err))
+        return fail(err);
+
+    TT_TRACE("CryptRetrieveObjectByUrlW(%s, oid=%p, flags=%#x) -> OK (%zu bytes)\n", url.c_str(), pszObjectOid, dwRetrievalFlags, raw.size());
+    return TRUE;
 }
 
 } // namespace
@@ -620,7 +739,8 @@ static WINAPI BOOL tt_CryptGetObjectUrl(const char *pszUrlOid, void *pvPara, DWO
                                         CRYPT_URL_INFO_ *pUrlInfo, DWORD *pcbUrlInfo, void *pvReserved)
 {
     (void)pvReserved;
-    if (!pvPara || !pcbUrlArray || !tt_mem_readable(pcbUrlArray, sizeof *pcbUrlArray))
+    if (!pvPara || !pcbUrlArray || !tt_mem_readable(pcbUrlArray, sizeof *pcbUrlArray) ||
+        (pcbUrlInfo && !tt_mem_readable(pcbUrlInfo, sizeof *pcbUrlInfo)))
         return fail(ERROR_INVALID_PARAMETER);
     if (dwFlags && !(dwFlags & CRYPT_GET_URL_FROM_EXTENSION_)) {
         if (!(dwFlags & CRYPT_GET_URL_FROM_PROPERTY_)) return fail(E_NOT_FOUND);
@@ -729,60 +849,14 @@ static WINAPI BOOL tt_CryptRetrieveObjectByUrlW(const WCHAR *pszUrl, const char 
                                                 void *pCredentials, void *pvVerify, CRYPT_RETRIEVE_AUX_INFO_ *pAuxInfo)
 {
     (void)hAsyncRetrieve; (void)pCredentials; (void)pvVerify;
-    if (ppvObject && tt_mem_readable(ppvObject, sizeof *ppvObject)) *ppvObject = nullptr;
-    if (!pszUrl || !*pszUrl || !ppvObject || !tt_mem_readable(ppvObject, sizeof *ppvObject))
-        return fail(ERROR_INVALID_PARAMETER);
-
-    if (is_cancelled()) return fail(ERROR_CANCELLED_);
-
-    std::string url = w2u(pszUrl);
-    size_t max_bytes = DEFAULT_MAX_BYTES;
-    const FT *resync = nullptr;
-    DWORD *http_status_ptr = nullptr;
-    if (pAuxInfo && tt_mem_readable(pAuxInfo, sizeof(DWORD))) {
-        if (pAuxInfo->cbSize >= offsetof(CRYPT_RETRIEVE_AUX_INFO_, dwMaxUrlRetrievalByteCount) + sizeof(DWORD) &&
-            tt_mem_readable(pAuxInfo, offsetof(CRYPT_RETRIEVE_AUX_INFO_, dwMaxUrlRetrievalByteCount) + sizeof(DWORD)) &&
-            pAuxInfo->dwMaxUrlRetrievalByteCount)
-            max_bytes = pAuxInfo->dwMaxUrlRetrievalByteCount;
-        if (pAuxInfo->cbSize >= offsetof(CRYPT_RETRIEVE_AUX_INFO_, pftCacheResync) + sizeof(FT *) &&
-            tt_mem_readable(pAuxInfo, offsetof(CRYPT_RETRIEVE_AUX_INFO_, pftCacheResync) + sizeof(FT *)) &&
-            pAuxInfo->pftCacheResync && tt_mem_readable(pAuxInfo->pftCacheResync, sizeof(FT)))
-            resync = pAuxInfo->pftCacheResync;
-        if (pAuxInfo->cbSize >= offsetof(CRYPT_RETRIEVE_AUX_INFO_, dwHttpStatusCode) + sizeof(DWORD) &&
-            tt_mem_readable(pAuxInfo, offsetof(CRYPT_RETRIEVE_AUX_INFO_, dwHttpStatusCode) + sizeof(DWORD)))
-            http_status_ptr = &pAuxInfo->dwHttpStatusCode;
-    }
-
-    std::vector<BYTE> raw;
-    DWORD err = 0;
-
-    if (!strncasecmp(url.c_str(), "file://", 7)) {
-        if (!fetch_file_url(url, max_bytes, raw, err)) return fail(err);
-    } else if (!strncasecmp(url.c_str(), "http://", 7) || !strncasecmp(url.c_str(), "https://", 8)) {
-        bool from_cache = false;
-        if (!(dwRetrievalFlags & CRYPT_WIRE_ONLY_RETRIEVAL_)) {
-            from_cache = cache_read(url, resync, raw);
-        }
-        if (!from_cache) {
-            if (dwRetrievalFlags & CRYPT_CACHE_ONLY_RETRIEVAL_) return fail(ERROR_FILE_NOT_FOUND_);
-            if (!fetch_http_url(url, dwTimeout, max_bytes, raw, http_status_ptr, err)) return fail(err);
-            if (!(dwRetrievalFlags & CRYPT_DONT_CACHE_RESULT_)) cache_write(url, raw);
-        }
-    } else {
-        return fail(ERROR_FILE_NOT_FOUND_);
-    }
-
-    if (!decode_retrieved_object(pszObjectOid, dwRetrievalFlags, raw, ppvObject, err))
-        return fail(err);
-
-    TT_TRACE("CryptRetrieveObjectByUrlW(%s, oid=%p, flags=%#x) -> OK (%zu bytes)\n", url.c_str(), pszObjectOid, dwRetrievalFlags, raw.size());
-    return TRUE;
+    return retrieve_object_by_url_impl(pszUrl, pszObjectOid, dwRetrievalFlags, dwTimeout, ppvObject, pAuxInfo, true);
 }
 
 static WINAPI BOOL tt_CryptRetrieveObjectByUrlA(const char *pszUrl, const char *pszObjectOid, DWORD dwRetrievalFlags,
                                                 DWORD dwTimeout, void **ppvObject, HANDLE hAsyncRetrieve,
                                                 void *pCredentials, void *pvVerify, CRYPT_RETRIEVE_AUX_INFO_ *pAuxInfo)
 {
+    if (ppvObject && tt_mem_readable(ppvObject, sizeof *ppvObject)) *ppvObject = nullptr;
     if (!pszUrl || !*pszUrl) return fail(ERROR_INVALID_PARAMETER);
     WCHAR *w = tt_acp2w(pszUrl, -1);
     if (!w) return fail(ERROR_NOT_ENOUGH_MEMORY);
@@ -869,9 +943,11 @@ static WINAPI BOOL tt_CryptGetTimeValidObject(const char *pszTimeValidOid, void 
     if (!tt_CryptGetObjectUrl(url_oid, pvPara, CRYPT_GET_URL_FROM_EXTENSION_, arr, &cb, nullptr, nullptr, nullptr))
         return FALSE;
 
+    DWORD rflags = dwFlags & ~CRYPT_RETRIEVE_MULTIPLE_OBJECTS_;
     for (DWORD i = 0; i < arr->cUrl; i++) {
         void *obj = nullptr;
-        if (tt_CryptRetrieveObjectByUrlW(arr->rgwszUrl[i], ctx_oid, dwFlags, dwTimeout, &obj, nullptr, pCredentials, nullptr, nullptr) && obj) {
+        /* Never follow file:// URLs extracted from untrusted cert/CRL/CTL extensions */
+        if (retrieve_object_by_url_impl(arr->rgwszUrl[i], ctx_oid, rflags, dwTimeout, &obj, nullptr, false) && obj) {
             if (ctx_oid == (const char *)2 && !(dwFlags & CRYPT_DONT_CHECK_TIME_VALIDITY_)) {
                 if (!crl_valid_at((const CRL_CONTEXT *)obj, when)) {
                     crl_free((const CRL_CONTEXT *)obj);
@@ -929,33 +1005,71 @@ static WINAPI BOOL tt_CertDllVerifyRevocation(DWORD dwEncodingType, DWORD dwRevT
     if (!rgpvContext || !tt_mem_readable(rgpvContext, cContext * sizeof(void *)))
         return fail(ERROR_INVALID_PARAMETER);
 
-    const CERT_CONTEXT *issuer = (pRevPara && pRevPara->cbSize >= offsetof(CERT_REVOCATION_PARA_, cCertStore)) ? pRevPara->pIssuerCert : nullptr;
-    void *crl_store = (pRevPara && pRevPara->cbSize >= offsetof(CERT_REVOCATION_PARA_, pftTimeToUse)) ? pRevPara->hCrlStore : nullptr;
-    uint64_t when = (pRevPara && pRevPara->cbSize >= offsetof(CERT_REVOCATION_PARA_, dwUrlRetrievalTimeout) && pRevPara->pftTimeToUse)
-                        ? ft64(*pRevPara->pftTimeToUse) : now_ft();
-    DWORD timeout = (pRevPara && pRevPara->cbSize >= offsetof(CERT_REVOCATION_PARA_, fCheckFreshnessTime) && pRevPara->dwUrlRetrievalTimeout)
-                        ? pRevPara->dwUrlRetrievalTimeout : DEFAULT_TIMEOUT_MS;
+    const CERT_CONTEXT *explicit_issuer = nullptr;
+    DWORD cCertStore = 0;
+    void **rgCertStore = nullptr;
+    void *crl_store = nullptr;
+    uint64_t when = now_ft();
+    DWORD timeout = DEFAULT_TIMEOUT_MS;
+    if (pRevPara) {
+        if (!tt_mem_readable(pRevPara, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
+        DWORD ps = pRevPara->cbSize;
+        if (ps >= offsetof(CERT_REVOCATION_PARA_, cCertStore) &&
+            tt_mem_readable(pRevPara, offsetof(CERT_REVOCATION_PARA_, cCertStore)))
+            explicit_issuer = pRevPara->pIssuerCert;
+        if (ps >= offsetof(CERT_REVOCATION_PARA_, hCrlStore) &&
+            tt_mem_readable(pRevPara, offsetof(CERT_REVOCATION_PARA_, hCrlStore)) &&
+            pRevPara->cCertStore && pRevPara->rgCertStore &&
+            tt_mem_readable(pRevPara->rgCertStore, pRevPara->cCertStore * sizeof(void *))) {
+            cCertStore = pRevPara->cCertStore;
+            rgCertStore = pRevPara->rgCertStore;
+        }
+        if (ps >= offsetof(CERT_REVOCATION_PARA_, pftTimeToUse) &&
+            tt_mem_readable(pRevPara, offsetof(CERT_REVOCATION_PARA_, pftTimeToUse)))
+            crl_store = pRevPara->hCrlStore;
+        if (ps >= offsetof(CERT_REVOCATION_PARA_, dwUrlRetrievalTimeout) &&
+            tt_mem_readable(pRevPara, offsetof(CERT_REVOCATION_PARA_, dwUrlRetrievalTimeout)) &&
+            pRevPara->pftTimeToUse && tt_mem_readable(pRevPara->pftTimeToUse, sizeof(FT)))
+            when = ft64(*pRevPara->pftTimeToUse);
+        if (ps >= offsetof(CERT_REVOCATION_PARA_, fCheckFreshnessTime) &&
+            tt_mem_readable(pRevPara, offsetof(CERT_REVOCATION_PARA_, fCheckFreshnessTime)) &&
+            pRevPara->dwUrlRetrievalTimeout)
+            timeout = pRevPara->dwUrlRetrievalTimeout;
+    }
 
     for (DWORD i = 0; i < cContext; i++) {
         const CERT_CONTEXT *cert = (const CERT_CONTEXT *)rgpvContext[i];
-        if (!cert) {
+        if (!cert || !tt_mem_readable(cert, sizeof *cert) || !cert->pCertInfo ||
+            !tt_mem_readable(cert->pCertInfo, sizeof *cert->pCertInfo)) {
             pRevStatus->dwIndex = i;
             pRevStatus->dwError = E_INVALIDARG_;
             return fail(E_INVALIDARG_);
         }
+        /* In chain mode, a self-signed root cert has no parent CA issuing CRLs for it */
+        if ((dwFlags & CERT_VERIFY_REV_CHAIN_FLAG_) && i > 0 && cert_is_self_signed_verified(cert))
+            continue;
+
+        const CERT_CONTEXT *issuer = resolve_issuer_cert(cert, i, cContext, rgpvContext, dwFlags,
+                                                         explicit_issuer, cCertStore, rgCertStore, crl_store);
         int verdict = -1;
         DWORD reason = 0;
 
-        /* 1. Check supplied CRL store if any */
-        if (crl_store) {
-            for (const CRL_CONTEXT *crl : store_crls(crl_store)) {
+        auto check_store = [&](void *st) {
+            if (!safe_store_is(st)) return;
+            for (const CRL_CONTEXT *crl : store_crls(st)) {
                 if (verdict < 0) verdict = check_cert_against_crl(cert, crl, issuer, when, &reason);
                 crl_free(crl);
             }
+        };
+
+        /* 1. Check supplied CRL store and rgCertStore[] */
+        if (issuer) {
+            check_store(crl_store);
+            for (DWORD s = 0; s < cCertStore && verdict < 0; s++) check_store(rgCertStore[s]);
         }
         /* 2. Check CRLs via CDP URLs if not yet determined */
-        if (verdict < 0) {
-            DWORD rflags = (dwFlags & 0x4 /* CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION */) ? CRYPT_CACHE_ONLY_RETRIEVAL_ : 0;
+        if (verdict < 0 && issuer) {
+            DWORD rflags = (dwFlags & CERT_VERIFY_CACHE_ONLY_BASED_REVOCATION_) ? CRYPT_CACHE_ONLY_RETRIEVAL_ : 0;
             FT ft_when = ft_of(when);
             void *fetched = nullptr;
             if (tt_CryptGetTimeValidObject((const char *)3 /* TIME_VALID_OID_GET_CRL_FROM_CERT */, (void *)cert, issuer,
@@ -964,6 +1078,7 @@ static WINAPI BOOL tt_CertDllVerifyRevocation(DWORD dwEncodingType, DWORD dwRevT
                 crl_free((const CRL_CONTEXT *)fetched);
             }
         }
+        if (issuer) cert_free(issuer);
 
         if (verdict == 1) {
             pRevStatus->dwIndex = i;

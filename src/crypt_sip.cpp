@@ -125,6 +125,15 @@ struct SipCacheEntry {
 pthread_mutex_t sip_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<SipCacheEntry> *g_sip_cache;
 
+/* Thread-local re-entrancy guard for custom SIP delegation (catches relay-trampoline self-recursion too) */
+__thread int tls_sip_depth = 0;
+constexpr int MAX_SIP_DEPTH = 4;
+struct SipDepthGuard {
+    bool ok;
+    SipDepthGuard() : ok(tls_sip_depth < MAX_SIP_DEPTH) { if (ok) tls_sip_depth++; }
+    ~SipDepthGuard() { if (ok) tls_sip_depth--; }
+};
+
 void sip_cache_invalidate(const GUID_ &g)
 {
     tt::ScopedLock l(sip_lock);
@@ -134,27 +143,41 @@ void sip_cache_invalidate(const GUID_ &g)
     }
 }
 
-void *load_sip_reg_func(const GUID_ &g, const char *func_subkey, HANDLE *out_mod = nullptr)
+void *load_sip_reg_func(const GUID_ &g, const char *func_subkey,
+                        std::vector<std::pair<std::string, HANDLE>> &loaded_mods, HANDLE *out_mod = nullptr)
 {
     std::vector<WCHAR> path = u2w(std::string(SIP_REG_PREFIX) + func_subkey + "\\" + guid_to_braced_upper(g));
     auto ropen = (reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
-    auto rquery = (reg_query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
     auto rclose = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
     HANDLE k = nullptr;
     if (ropen((HANDLE)(ULONG_PTR)0x80000002 /* HKLM */, path.data(), 0, 0x20019 /* KEY_READ */, &k) != 0) return nullptr;
     WCHAR dll[MAX_PATH_] = {}, fn[MAX_PATH_] = {};
-    DWORD dsz = sizeof dll, fsz = sizeof fn;
-    LONG r1 = rquery(k, (const WCHAR *)u"Dll", nullptr, nullptr, (BYTE *)dll, &dsz);
-    LONG r2 = rquery(k, (const WCHAR *)u"FuncName", nullptr, nullptr, (BYTE *)fn, &fsz);
+    bool ok1 = read_reg_wstr(k, (const WCHAR *)u"Dll", dll, MAX_PATH_);
+    bool ok2 = read_reg_wstr(k, (const WCHAR *)u"FuncName", fn, MAX_PATH_);
     rclose(k);
-    if (r1 != 0 || r2 != 0 || !dll[0] || !fn[0]) return nullptr;
-    typedef HANDLE (WINAPI *loadlib_t)(const WCHAR *);
+    if (!ok1 || !ok2) return nullptr;
+
+    std::string dll8 = w2u(dll);
+    HANDLE mod = nullptr;
+    bool fresh = false;
+    for (const auto &entry : loaded_mods) {
+        if (!strcasecmp(entry.first.c_str(), dll8.c_str())) { mod = entry.second; break; }
+    }
+    if (!mod) {
+        typedef HANDLE (WINAPI *loadlib_t)(const WCHAR *);
+        mod = ((loadlib_t)tt_builtin_lookup("kernel32", "LoadLibraryW"))(dll);
+        if (!mod) return nullptr;
+        fresh = true;
+    }
     typedef void *(WINAPI *getproc_t)(HANDLE, const char *);
-    HANDLE mod = ((loadlib_t)tt_builtin_lookup("kernel32", "LoadLibraryW"))(dll);
-    if (!mod) return nullptr;
     std::string fn8 = w2u(fn);
     void *p = ((getproc_t)tt_builtin_lookup("kernel32", "GetProcAddress"))(mod, fn8.c_str());
-    if (p && out_mod) *out_mod = mod;
+    if (!p) {
+        if (fresh) ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "FreeLibrary"))(mod);
+        return nullptr;
+    }
+    if (fresh) loaded_mods.emplace_back(std::move(dll8), mod);
+    if (out_mod) *out_mod = mod;
     return p;
 }
 
@@ -201,17 +224,9 @@ bool write_subject_bytes(const SIP_SUBJECTINFO_ *si, const std::vector<unsigned 
         std::string w8 = w2u(si->pwsFileName);
         char *u = tt_win_to_unix(w8.c_str());
         if (!u) return false;
-        int fd = open(u, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        std::string upath = u;
         free(u);
-        if (fd < 0) return false;
-        size_t pos = 0;
-        while (pos < data.size()) {
-            ssize_t r = write(fd, data.data() + pos, data.size() - pos);
-            if (r <= 0) break;
-            pos += (size_t)r;
-        }
-        close(fd);
-        return pos == data.size();
+        return write_file_atomic(upath, data.data(), data.size(), 0644);
     }
     return false;
 }
@@ -230,10 +245,6 @@ void wr16(std::vector<unsigned char> &f, size_t o, uint16_t v)
 uint32_t rd32_s(const std::vector<unsigned char> &f, size_t o)
 {
     return o + 4 <= f.size() ? (uint32_t)f[o] | (uint32_t)f[o + 1] << 8 | (uint32_t)f[o + 2] << 16 | (uint32_t)f[o + 3] << 24 : 0;
-}
-uint16_t rd16_s(const std::vector<unsigned char> &f, size_t o)
-{
-    return o + 2 <= f.size() ? (uint16_t)(f[o] | (f[o + 1] << 8)) : 0;
 }
 
 bool compute_subject_digest(const SIP_SUBJECTINFO_ *si, const std::vector<unsigned char> &f, const EVP_MD *md,
@@ -302,8 +313,13 @@ bool try_custom_is_my_file_type(const char *subkey, bool by_name, HANDLE hFile, 
     std::vector<WCHAR> path = u2w(std::string(SIP_REG_PREFIX) + subkey);
     auto ropen = (reg_open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
     auto renum = (reg_enum_t)tt_builtin_lookup("advapi32", "RegEnumKeyExW");
-    auto rquery = (reg_query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
     auto rclose = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    typedef HANDLE (WINAPI *loadlib_t)(const WCHAR *);
+    typedef void *(WINAPI *getproc_t)(HANDLE, const char *);
+    typedef BOOL (WINAPI *freelib_t)(HANDLE);
+    auto pload = (loadlib_t)tt_builtin_lookup("kernel32", "LoadLibraryW");
+    auto pget = (getproc_t)tt_builtin_lookup("kernel32", "GetProcAddress");
+    auto pfree = (freelib_t)tt_builtin_lookup("kernel32", "FreeLibrary");
     HANDLE k = nullptr;
     if (ropen((HANDLE)(ULONG_PTR)0x80000002, path.data(), 0, 0x20019, &k) != 0) return false;
     bool found = false;
@@ -313,25 +329,24 @@ bool try_custom_is_my_file_type(const char *subkey, bool by_name, HANDLE hFile, 
         HANDLE sk = nullptr;
         if (ropen(k, sub, 0, 0x20019, &sk) != 0) continue;
         WCHAR dll[MAX_PATH_] = {}, fn[MAX_PATH_] = {};
-        DWORD dsz = sizeof dll, fsz = sizeof fn;
-        LONG r1 = rquery(sk, (const WCHAR *)u"Dll", nullptr, nullptr, (BYTE *)dll, &dsz);
-        LONG r2 = rquery(sk, (const WCHAR *)u"FuncName", nullptr, nullptr, (BYTE *)fn, &fsz);
+        bool ok1 = read_reg_wstr(sk, (const WCHAR *)u"Dll", dll, MAX_PATH_);
+        bool ok2 = read_reg_wstr(sk, (const WCHAR *)u"FuncName", fn, MAX_PATH_);
         rclose(sk);
-        if (r1 != 0 || r2 != 0 || !dll[0] || !fn[0]) continue;
-        typedef HANDLE (WINAPI *loadlib_t)(const WCHAR *);
-        typedef void *(WINAPI *getproc_t)(HANDLE, const char *);
-        HANDLE mod = ((loadlib_t)tt_builtin_lookup("kernel32", "LoadLibraryW"))(dll);
+        if (!ok1 || !ok2) continue;
+        HANDLE mod = pload(dll);
         if (!mod) continue;
         std::string fn8 = w2u(fn);
-        void *p = ((getproc_t)tt_builtin_lookup("kernel32", "GetProcAddress"))(mod, fn8.c_str());
-        if (!p) continue;
-        if (by_name) {
-            typedef BOOL (WINAPI *fn2_t)(WCHAR *, GUID_ *);
-            if (fileName && ((fn2_t)p)((WCHAR *)fileName, pgSubject)) found = true;
-        } else {
-            typedef BOOL (WINAPI *fn1_t)(HANDLE, GUID_ *);
-            if (hFile && hFile != (HANDLE)(intptr_t)-1 && ((fn1_t)p)(hFile, pgSubject)) found = true;
+        void *p = pget(mod, fn8.c_str());
+        if (p) {
+            if (by_name) {
+                typedef BOOL (WINAPI *fn2_t)(WCHAR *, GUID_ *);
+                if (fileName && ((fn2_t)p)((WCHAR *)fileName, pgSubject)) found = true;
+            } else {
+                typedef BOOL (WINAPI *fn1_t)(HANDLE, GUID_ *);
+                if (hFile && hFile != (HANDLE)(intptr_t)-1 && ((fn1_t)p)(hFile, pgSubject)) found = true;
+            }
         }
+        pfree(mod);
     }
     rclose(k);
     return found;
@@ -349,8 +364,9 @@ static WINAPI BOOL tt_CryptSIPGetCaps(SIP_SUBJECTINFO_ *pSubjInfo, SIP_CAP_SET_V
 
 static WINAPI BOOL tt_CryptSIPAddProvider(SIP_ADD_NEWPROVIDER_ *psNewProv)
 {
-    if (!psNewProv || !tt_mem_readable(psNewProv, offsetof(SIP_ADD_NEWPROVIDER_, pwszGetCapFuncName)) ||
-        psNewProv->cbStruct < offsetof(SIP_ADD_NEWPROVIDER_, pwszIsFunctionNameFmt2) ||
+    constexpr size_t MIN_PROV_SZ = offsetof(SIP_ADD_NEWPROVIDER_, pwszIsFunctionNameFmt2);
+    if (!psNewProv || !tt_mem_readable(psNewProv, MIN_PROV_SZ) ||
+        psNewProv->cbStruct < MIN_PROV_SZ ||
         !psNewProv->pgSubject || !tt_mem_readable(psNewProv->pgSubject, sizeof *psNewProv->pgSubject) ||
         !psNewProv->pwszDLLFileName || !*psNewProv->pwszDLLFileName ||
         !psNewProv->pwszGetFuncName || !psNewProv->pwszPutFuncName ||
@@ -366,7 +382,8 @@ static WINAPI BOOL tt_CryptSIPAddProvider(SIP_ADD_NEWPROVIDER_ *psNewProv)
     ok = ok && write_sip_reg_entry(g, "VerifyIndirectData", psNewProv->pwszDLLFileName, psNewProv->pwszVerifyFuncName);
     if (psNewProv->pwszIsFunctionName)
         ok = ok && write_sip_reg_entry(g, "IsMyFileType", psNewProv->pwszDLLFileName, psNewProv->pwszIsFunctionName);
-    if (psNewProv->cbStruct >= offsetof(SIP_ADD_NEWPROVIDER_, pwszGetCapFuncName) && psNewProv->pwszIsFunctionNameFmt2)
+    constexpr size_t FMT2_END = offsetof(SIP_ADD_NEWPROVIDER_, pwszGetCapFuncName);
+    if (psNewProv->cbStruct >= FMT2_END && tt_mem_readable(psNewProv, FMT2_END) && psNewProv->pwszIsFunctionNameFmt2)
         ok = ok && write_sip_reg_entry(g, "IsMyFileType2", psNewProv->pwszDLLFileName, psNewProv->pwszIsFunctionNameFmt2);
     if (psNewProv->cbStruct >= sizeof(SIP_ADD_NEWPROVIDER_) && tt_mem_readable(psNewProv, sizeof *psNewProv) && psNewProv->pwszGetCapFuncName)
         ok = ok && write_sip_reg_entry(g, "GetCaps", psNewProv->pwszDLLFileName, psNewProv->pwszGetCapFuncName);
@@ -470,12 +487,13 @@ static WINAPI BOOL tt_CryptSIPLoad(const GUID_ *pgSubject, DWORD dwFlags, SIP_DI
     SIP_DISPATCH_INFO_ d{};
     d.cbSize = sizeof d;
     HANDLE mod = nullptr;
-    d.pfGet    = (BOOL (WINAPI *)(SIP_SUBJECTINFO_ *, DWORD *, DWORD, DWORD *, BYTE *))load_sip_reg_func(*pgSubject, "GetSignedDataMsg", &mod);
-    d.pfPut    = (BOOL (WINAPI *)(SIP_SUBJECTINFO_ *, DWORD, DWORD *, DWORD, BYTE *))load_sip_reg_func(*pgSubject, "PutSignedDataMsg", &mod);
-    d.pfCreate = (BOOL (WINAPI *)(SIP_SUBJECTINFO_ *, DWORD *, SIP_INDIRECT_DATA_ *))load_sip_reg_func(*pgSubject, "CreateIndirectData", &mod);
-    d.pfVerify = (BOOL (WINAPI *)(SIP_SUBJECTINFO_ *, SIP_INDIRECT_DATA_ *))load_sip_reg_func(*pgSubject, "VerifyIndirectData", &mod);
-    d.pfRemove = (BOOL (WINAPI *)(SIP_SUBJECTINFO_ *, DWORD))load_sip_reg_func(*pgSubject, "RemoveSignedDataMsg", &mod);
-    auto pfCaps = (BOOL (WINAPI *)(SIP_SUBJECTINFO_ *, SIP_CAP_SET_V3_ *))load_sip_reg_func(*pgSubject, "GetCaps", &mod);
+    std::vector<std::pair<std::string, HANDLE>> loaded_mods;
+    d.pfGet    = (BOOL (WINAPI *)(SIP_SUBJECTINFO_ *, DWORD *, DWORD, DWORD *, BYTE *))load_sip_reg_func(*pgSubject, "GetSignedDataMsg", loaded_mods, &mod);
+    d.pfPut    = (BOOL (WINAPI *)(SIP_SUBJECTINFO_ *, DWORD, DWORD *, DWORD, BYTE *))load_sip_reg_func(*pgSubject, "PutSignedDataMsg", loaded_mods, &mod);
+    d.pfCreate = (BOOL (WINAPI *)(SIP_SUBJECTINFO_ *, DWORD *, SIP_INDIRECT_DATA_ *))load_sip_reg_func(*pgSubject, "CreateIndirectData", loaded_mods, &mod);
+    d.pfVerify = (BOOL (WINAPI *)(SIP_SUBJECTINFO_ *, SIP_INDIRECT_DATA_ *))load_sip_reg_func(*pgSubject, "VerifyIndirectData", loaded_mods, &mod);
+    d.pfRemove = (BOOL (WINAPI *)(SIP_SUBJECTINFO_ *, DWORD))load_sip_reg_func(*pgSubject, "RemoveSignedDataMsg", loaded_mods, &mod);
+    auto pfCaps = (BOOL (WINAPI *)(SIP_SUBJECTINFO_ *, SIP_CAP_SET_V3_ *))load_sip_reg_func(*pgSubject, "GetCaps", loaded_mods, &mod);
 
     bool custom = d.pfGet || d.pfPut || d.pfCreate || d.pfVerify || d.pfRemove;
     if (custom) {
@@ -515,6 +533,8 @@ static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
     /* Custom SIP provider delegation (avoid recursing into our own builtin) */
     if (pSubjectInfo->pgSubjectType && tt_mem_readable(pSubjectInfo->pgSubjectType, sizeof *pSubjectInfo->pgSubjectType) &&
         !is_builtin_sip(*pSubjectInfo->pgSubjectType)) {
+        SipDepthGuard guard;
+        if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
         SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
         if (tt_CryptSIPLoad(pSubjectInfo->pgSubjectType, 0, &d) && d.pfGet && d.pfGet != tt_CryptSIPGetSignedDataMsg)
             return d.pfGet(pSubjectInfo, pdwEncodingType, dwIndex, pcbSignedDataMsg, pbSignedDataMsg);
@@ -558,28 +578,35 @@ static WINAPI BOOL tt_CryptSIPPutSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
 
     if (pSubjectInfo->pgSubjectType && tt_mem_readable(pSubjectInfo->pgSubjectType, sizeof *pSubjectInfo->pgSubjectType) &&
         !is_builtin_sip(*pSubjectInfo->pgSubjectType)) {
+        SipDepthGuard guard;
+        if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
         SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
         if (tt_CryptSIPLoad(pSubjectInfo->pgSubjectType, 0, &d) && d.pfPut && d.pfPut != tt_CryptSIPPutSignedDataMsg)
             return d.pfPut(pSubjectInfo, dwEncodingType, pdwIndex, cbSignedDataMsg, pbSignedDataMsg);
         return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }
 
+    constexpr DWORD MAX_SIG_BYTES = 256u * 1024u * 1024u;
+    if (cbSignedDataMsg > MAX_SIG_BYTES) return fail(ERROR_INVALID_PARAMETER);
+
     std::vector<unsigned char> f;
     if (!read_subject_bytes(pSubjectInfo, f)) return fail(ERROR_FILE_NOT_FOUND_);
 
     if (is_pe_file(f)) {
-        uint32_t pe = rd32_s(f, 0x3c);
-        uint16_t magic = rd16_s(f, pe + 24);
-        size_t dir = (size_t)pe + 24 + (magic == 0x20b ? 112 : 96) + 4 * 8;
-        if (dir + 8 > f.size()) return fail(ERROR_INVALID_DATA);
+        size_t dir = 0;
+        if (!pe_sec_dir_offset(f, nullptr, nullptr, &dir)) return fail(ERROR_INVALID_DATA);
         /* Remove trailing old certificate table if it sits at EOF */
         uint32_t old_off = rd32_s(f, dir), old_len = rd32_s(f, dir + 4);
-        if (old_off && old_len && (size_t)old_off + old_len == f.size() && old_off >= dir + 8) f.resize(old_off);
+        if (old_off && old_len && old_len <= f.size() && (size_t)old_off == f.size() - old_len && old_off >= dir + 8)
+            f.resize(old_off);
         /* Pad file to 8-byte boundary */
         while (f.size() & 7) f.push_back(0);
+        uint64_t entry_len64 = ((uint64_t)8 + cbSignedDataMsg + 7) & ~7ull;
+        if (entry_len64 > UINT32_MAX || (uint64_t)f.size() > (uint64_t)UINT32_MAX - entry_len64)
+            return fail(ERROR_INVALID_DATA);
         uint32_t cert_off = (uint32_t)f.size();
-        uint32_t entry_len = (8 + cbSignedDataMsg + 7) & ~7u;
-        f.resize(cert_off + entry_len, 0);
+        uint32_t entry_len = (uint32_t)entry_len64;
+        f.resize((size_t)cert_off + entry_len, 0);
         wr32(f, cert_off, 8 + cbSignedDataMsg);       /* WIN_CERTIFICATE.dwLength */
         wr16(f, cert_off + 4, 0x0200);                 /* WIN_CERT_REVISION_2_0 */
         wr16(f, cert_off + 6, 2);                      /* WIN_CERT_TYPE_PKCS_SIGNED_DATA */
@@ -591,7 +618,8 @@ static WINAPI BOOL tt_CryptSIPPutSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
         return TRUE;
     }
 
-    if ((pSubjectInfo->pgSubjectType && guid_eq(*pSubjectInfo->pgSubjectType, GUID_SIP_CAT)) || is_catalog_bytes(f)) {
+    if ((pSubjectInfo->pgSubjectType && tt_mem_readable(pSubjectInfo->pgSubjectType, sizeof *pSubjectInfo->pgSubjectType) &&
+         guid_eq(*pSubjectInfo->pgSubjectType, GUID_SIP_CAT)) || is_catalog_bytes(f)) {
         std::vector<unsigned char> out(pbSignedDataMsg, pbSignedDataMsg + cbSignedDataMsg);
         if (!write_subject_bytes(pSubjectInfo, out)) return fail(ERROR_ACCESS_DENIED);
         *pdwIndex = 0;
@@ -608,6 +636,8 @@ static WINAPI BOOL tt_CryptSIPRemoveSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo
 
     if (pSubjectInfo->pgSubjectType && tt_mem_readable(pSubjectInfo->pgSubjectType, sizeof *pSubjectInfo->pgSubjectType) &&
         !is_builtin_sip(*pSubjectInfo->pgSubjectType)) {
+        SipDepthGuard guard;
+        if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
         SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
         if (tt_CryptSIPLoad(pSubjectInfo->pgSubjectType, 0, &d) && d.pfRemove && d.pfRemove != tt_CryptSIPRemoveSignedDataMsg)
             return d.pfRemove(pSubjectInfo, dwIndex);
@@ -622,7 +652,7 @@ static WINAPI BOOL tt_CryptSIPRemoveSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo
     if (!pe_signature(f, &dir, &off, &len, nullptr)) return fail(TRUST_E_NOSIGNATURE_);
     wr32(f, dir, 0);
     wr32(f, dir + 4, 0);
-    if ((size_t)off + len == f.size()) f.resize(off);
+    if (len <= f.size() && (size_t)off == f.size() - len) f.resize(off);
     return write_subject_bytes(pSubjectInfo, f) ? TRUE : fail(ERROR_ACCESS_DENIED);
 }
 
@@ -633,6 +663,8 @@ static WINAPI BOOL tt_CryptSIPCreateIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
 
     if (pSubjectInfo->pgSubjectType && tt_mem_readable(pSubjectInfo->pgSubjectType, sizeof *pSubjectInfo->pgSubjectType) &&
         !is_builtin_sip(*pSubjectInfo->pgSubjectType)) {
+        SipDepthGuard guard;
+        if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
         SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
         if (tt_CryptSIPLoad(pSubjectInfo->pgSubjectType, 0, &d) && d.pfCreate && d.pfCreate != tt_CryptSIPCreateIndirectData)
             return d.pfCreate(pSubjectInfo, pcbIndirectData, pIndirectData);
@@ -698,6 +730,8 @@ static WINAPI BOOL tt_CryptSIPVerifyIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
 
     if (pSubjectInfo->pgSubjectType && tt_mem_readable(pSubjectInfo->pgSubjectType, sizeof *pSubjectInfo->pgSubjectType) &&
         !is_builtin_sip(*pSubjectInfo->pgSubjectType)) {
+        SipDepthGuard guard;
+        if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
         SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
         if (tt_CryptSIPLoad(pSubjectInfo->pgSubjectType, 0, &d) && d.pfVerify && d.pfVerify != tt_CryptSIPVerifyIndirectData)
             return d.pfVerify(pSubjectInfo, pIndirectData);
@@ -726,16 +760,36 @@ static WINAPI BOOL tt_CryptSIPGetCaps(SIP_SUBJECTINFO_ *pSubjInfo, SIP_CAP_SET_V
         return fail(ERROR_INVALID_PARAMETER);
 
     if (pSubjInfo->pgSubjectType && tt_mem_readable(pSubjInfo->pgSubjectType, sizeof *pSubjInfo->pgSubjectType)) {
-        BOOL (WINAPI *custom_caps)(SIP_SUBJECTINFO_ *, SIP_CAP_SET_V3_ *) = nullptr;
+        typedef BOOL (WINAPI *caps_t)(SIP_SUBJECTINFO_ *, SIP_CAP_SET_V3_ *);
+        caps_t custom_caps = nullptr;
+        bool in_cache = false;
         {
             tt::ScopedLock l(sip_lock);
             if (g_sip_cache) {
                 for (const auto &e : *g_sip_cache) {
-                    if (guid_eq(e.guid, *pSubjInfo->pgSubjectType)) { custom_caps = e.pfGetCaps; break; }
+                    if (guid_eq(e.guid, *pSubjInfo->pgSubjectType)) { custom_caps = e.pfGetCaps; in_cache = true; break; }
                 }
             }
         }
-        if (custom_caps) return custom_caps(pSubjInfo, pCaps);
+        if (!in_cache) {
+            SIP_DISPATCH_INFO_ d{}; d.cbSize = sizeof d;
+            if (tt_CryptSIPLoad(pSubjInfo->pgSubjectType, 0, &d)) {
+                tt::ScopedLock l(sip_lock);
+                if (g_sip_cache) {
+                    for (const auto &e : *g_sip_cache) {
+                        if (guid_eq(e.guid, *pSubjInfo->pgSubjectType)) { custom_caps = e.pfGetCaps; break; }
+                    }
+                }
+            } else {
+                std::vector<std::pair<std::string, HANDLE>> mods;
+                custom_caps = (caps_t)load_sip_reg_func(*pSubjInfo->pgSubjectType, "GetCaps", mods);
+            }
+        }
+        if (custom_caps && custom_caps != tt_CryptSIPGetCaps) {
+            SipDepthGuard guard;
+            if (!guard.ok) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
+            return custom_caps(pSubjInfo, pCaps);
+        }
     }
 
     pCaps->dwVersion = 2;
