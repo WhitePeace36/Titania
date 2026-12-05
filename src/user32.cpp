@@ -253,40 +253,77 @@ ATOM tt_user32::register_class(const WNDCLASSEXW *wc, bool unicode, bool dual, i
     pthread_mutex_unlock(&win_lock);
     return c->atom;
 }
-static WINAPI ATOM tt_RegisterClassExW(const WNDCLASSEXW *wc) { return register_class(wc, true); }
-static WINAPI ATOM tt_RegisterClassExA(const WNDCLASSEXW *wc) { return register_class(wc, false); }
-static WINAPI ATOM tt_RegisterClassW(const WNDCLASSW *w) { WNDCLASSEXW e = { sizeof e, w->style, w->lpfnWndProc, w->cbClsExtra, w->cbWndExtra, w->hInstance, w->hIcon, w->hCursor, w->hbrBackground, w->lpszMenuName, w->lpszClassName, NULL }; return register_class(&e, true); }
-static WINAPI ATOM tt_RegisterClassA(const WNDCLASSW *w) { WNDCLASSEXW e = { sizeof e, w->style, w->lpfnWndProc, w->cbClsExtra, w->cbWndExtra, w->hInstance, w->hIcon, w->hCursor, w->hbrBackground, w->lpszMenuName, w->lpszClassName, NULL }; return register_class(&e, false); }
+static WINAPI ATOM tt_RegisterClassExW(const WNDCLASSEXW *wc)
+{
+    if (!wc || !tt_mem_readable(wc, sizeof *wc)) { tt_set_last_error(wc ? 998 : ERROR_INVALID_PARAMETER); return 0; }
+    WNDCLASSEXW local; memcpy(&local, wc, sizeof local);
+    return register_class(&local, true);
+}
+static WINAPI ATOM tt_RegisterClassExA(const WNDCLASSEXW *wc)
+{
+    if (!wc || !tt_mem_readable(wc, sizeof *wc)) { tt_set_last_error(wc ? 998 : ERROR_INVALID_PARAMETER); return 0; }
+    WNDCLASSEXW local; memcpy(&local, wc, sizeof local);
+    return register_class(&local, false);
+}
+static WINAPI ATOM tt_RegisterClassW(const WNDCLASSW *w)
+{
+    if (!w || !tt_mem_readable(w, sizeof *w)) { tt_set_last_error(w ? 998 : ERROR_INVALID_PARAMETER); return 0; }
+    WNDCLASSW lw; memcpy(&lw, w, sizeof lw);
+    WNDCLASSEXW e = { sizeof e, lw.style, lw.lpfnWndProc, lw.cbClsExtra, lw.cbWndExtra, lw.hInstance, lw.hIcon, lw.hCursor, lw.hbrBackground, lw.lpszMenuName, lw.lpszClassName, NULL };
+    return register_class(&e, true);
+}
+static WINAPI ATOM tt_RegisterClassA(const WNDCLASSW *w)
+{
+    if (!w || !tt_mem_readable(w, sizeof *w)) { tt_set_last_error(w ? 998 : ERROR_INVALID_PARAMETER); return 0; }
+    WNDCLASSW lw; memcpy(&lw, w, sizeof lw);
+    WNDCLASSEXW e = { sizeof e, lw.style, lw.lpfnWndProc, lw.cbClsExtra, lw.cbWndExtra, lw.hInstance, lw.hIcon, lw.hCursor, lw.hbrBackground, lw.lpszMenuName, lw.lpszClassName, NULL };
+    return register_class(&e, false);
+}
 static WINAPI BOOL tt_UnregisterClassW(const void *n, HINSTANCE i) { (void)i; pthread_mutex_lock(&win_lock); for (tt_class **pp = &classes; *pp; pp = &(*pp)->next) if (*pp == find_class(n, true)) { *pp = (*pp)->next; break; } pthread_mutex_unlock(&win_lock); return TRUE; }
 static WINAPI BOOL tt_UnregisterClassA(const void *n, HINSTANCE i) { (void)i; pthread_mutex_lock(&win_lock); tt_class *c = find_class(n, false); for (tt_class **pp = &classes; *pp; pp = &(*pp)->next) if (*pp == c) { *pp = c->next; break; } pthread_mutex_unlock(&win_lock); return TRUE; }
 static WINAPI BOOL tt_GetClassInfoExW(HINSTANCE i, const void *n, WNDCLASSEXW *wc)
 {
-    (void)i; tt_class *c = find_or_system_class(n, true);
+    (void)i;
+    if (!wc || !tt_mem_writable(wc, sizeof *wc)) { tt_set_last_error(wc ? 998 : ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_class *c = find_or_system_class(n, true);
     if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; }
-    wc->style = c->style; wc->lpfnWndProc = class_proc_for(c, true); wc->cbClsExtra = c->cls_extra; wc->cbWndExtra = c->wnd_extra; wc->hInstance = c->inst;
-    wc->hIcon = c->icon; wc->hCursor = c->cursor; wc->hbrBackground = c->background; wc->lpszMenuName = NULL; wc->lpszClassName = n; wc->hIconSm = c->icon_sm;
+    WNDCLASSEXW out; memcpy(&out, wc, sizeof out);
+    out.style = c->style; out.lpfnWndProc = class_proc_for(c, true); out.cbClsExtra = c->cls_extra; out.cbWndExtra = c->wnd_extra; out.hInstance = c->inst;
+    out.hIcon = c->icon; out.hCursor = c->cursor; out.hbrBackground = c->background; out.lpszMenuName = NULL; out.lpszClassName = n; out.hIconSm = c->icon_sm;
+    memcpy(wc, &out, sizeof out);
     return TRUE;
 }
 static WINAPI BOOL tt_GetClassInfoW(HINSTANCE i, const void *n, void *wcp)
 {
-    WNDCLASSEXW ex;
+    struct wcw { UINT style; WNDPROC proc; int cls_extra, wnd_extra; HINSTANCE inst; HICON icon; HCURSOR cursor; HBRUSH bg; LPCWSTR menu, name; };
+    if (!wcp || !tt_mem_writable(wcp, sizeof(wcw))) { tt_set_last_error(wcp ? 998 : ERROR_INVALID_PARAMETER); return FALSE; }
+    WNDCLASSEXW ex = {};
     if (!tt_GetClassInfoExW(i, n, &ex)) return FALSE;
     /* WNDCLASSW: WNDCLASSEXW without cbSize and hIconSm (the padding differs: copy by field) */
-    struct wcw { UINT style; WNDPROC proc; int cls_extra, wnd_extra; HINSTANCE inst; HICON icon; HCURSOR cursor; HBRUSH bg; LPCWSTR menu, name; } *w = (wcw *)wcp;
-    w->style = ex.style; w->proc = ex.lpfnWndProc; w->cls_extra = ex.cbClsExtra; w->wnd_extra = ex.cbWndExtra; w->inst = ex.hInstance;
-    w->icon = ex.hIcon; w->cursor = ex.hCursor; w->bg = ex.hbrBackground; w->menu = (LPCWSTR)ex.lpszMenuName; w->name = (LPCWSTR)ex.lpszClassName;
+    wcw w = { ex.style, ex.lpfnWndProc, ex.cbClsExtra, ex.cbWndExtra, ex.hInstance, ex.hIcon, ex.hCursor, ex.hbrBackground, (LPCWSTR)ex.lpszMenuName, (LPCWSTR)ex.lpszClassName };
+    memcpy(wcp, &w, sizeof w);
     return TRUE;
 }
 static WINAPI BOOL tt_GetClassInfoExA(HINSTANCE i, const void *n, WNDCLASSEXW *wc)
-{ tt_class *c = find_or_system_class(n, false); if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; } (void)i; wc->lpfnWndProc = class_proc_for(c, false); wc->style = c->style; wc->hInstance = c->inst; wc->cbWndExtra = c->wnd_extra; wc->hCursor = c->cursor; return TRUE; }
+{
+    (void)i;
+    if (!wc || !tt_mem_writable(wc, sizeof *wc)) { tt_set_last_error(wc ? 998 : ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_class *c = find_or_system_class(n, false);
+    if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; }
+    WNDCLASSEXW out; memcpy(&out, wc, sizeof out);
+    out.lpfnWndProc = class_proc_for(c, false); out.style = c->style; out.hInstance = c->inst; out.cbWndExtra = c->wnd_extra; out.hCursor = c->cursor;
+    memcpy(wc, &out, sizeof out);
+    return TRUE;
+}
 static WINAPI BOOL tt_GetClassInfoA(HINSTANCE i, const void *n, void *wcp)
 {
+    struct wca { UINT style; WNDPROC proc; int cls_extra, wnd_extra; HINSTANCE inst; HICON icon; HCURSOR cursor; HBRUSH bg; LPCSTR menu, name; };
+    if (!wcp || !tt_mem_writable(wcp, sizeof(wca))) { tt_set_last_error(wcp ? 998 : ERROR_INVALID_PARAMETER); return FALSE; }
     tt_class *c = find_or_system_class(n, false);
     if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; }
     (void)i;
-    struct wca { UINT style; WNDPROC proc; int cls_extra, wnd_extra; HINSTANCE inst; HICON icon; HCURSOR cursor; HBRUSH bg; LPCSTR menu, name; } *w = (wca *)wcp;
-    w->style = c->style; w->proc = class_proc_for(c, false); w->cls_extra = c->cls_extra; w->wnd_extra = c->wnd_extra; w->inst = c->inst;
-    w->icon = c->icon; w->cursor = c->cursor; w->bg = c->background; w->menu = NULL; w->name = (LPCSTR)n;
+    wca w = { c->style, class_proc_for(c, false), c->cls_extra, c->wnd_extra, c->inst, c->icon, c->cursor, c->background, NULL, (LPCSTR)n };
+    memcpy(wcp, &w, sizeof w);
     return TRUE;
 }
 /* another process's window: its owner says (bug: 0 without an error for any window not of this process) */
@@ -298,9 +335,28 @@ static int foreign_class_name(HWND h, void *buf, int n, bool ansi)
     return text_back(c.data(), (int)c.size() - 1, buf, n, ansi, true);
 }
 WINAPI int tt_user32::tt_GetClassNameW(HWND h, LPWSTR buf, int n)
-{ tt_window *w = tt_window_get(h); if (!w) return foreign_class_name(h, buf, n, false); if (n <= 0) return 0; int l = (int)tt_wcslen(w->cls->name); if (l >= n) l = n - 1; memcpy(buf, w->cls->name, l * 2); buf[l] = 0; return l; }
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) return foreign_class_name(h, buf, n, false);
+    if (n <= 0) return 0;
+    int l = (int)tt_wcslen(w->cls->name); if (l >= n) l = n - 1;
+    if (!buf || !tt_mem_writable(buf, (size_t)(l + 1) * 2)) { tt_set_last_error(buf ? 998 : ERROR_INVALID_PARAMETER); return 0; }
+    WCHAR z = 0;
+    memcpy(buf, w->cls->name, (size_t)l * 2);
+    memcpy((char *)buf + (size_t)l * 2, &z, 2);
+    return l;
+}
 WINAPI int tt_user32::tt_GetClassNameA(HWND h, LPSTR buf, int n)
-{ tt_window *w = tt_window_get(h); if (!w) return foreign_class_name(h, buf, n, true); if (n <= 0) return 0; int l = tt_utf16_to_acp(w->cls->name, -1, NULL, 0) - 1; char *s = tt_w2acp(w->cls->name, -1); if (l >= n) l = n - 1; memcpy(buf, s, l); buf[l] = 0; free(s); return l; }
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) return foreign_class_name(h, buf, n, true);
+    if (n <= 0) return 0;
+    int l = tt_utf16_to_acp(w->cls->name, -1, NULL, 0) - 1; if (l < 0) l = 0; if (l >= n) l = n - 1;
+    if (!buf || !tt_mem_writable(buf, (size_t)(l + 1))) { tt_set_last_error(buf ? 998 : ERROR_INVALID_PARAMETER); return 0; }
+    char *s = tt_w2acp(w->cls->name, -1);
+    memcpy(buf, s, (size_t)l); buf[l] = 0; free(s);
+    return l;
+}
 /* Get/SetClassLong(Ptr): the GCL_/GCLP_ fields and the class extra bytes (bug: the extra bytes and
  * several fields read 0 and writes were dropped; bad handles did not set an error). `size` is
  * 4 for the Long forms, pointer-sized for the Ptr forms. */
@@ -576,7 +632,9 @@ static tt_hook *hook_next(tt_hook *from, int id, DWORD tid)
 }
 LRESULT tt_user32::call_hooks(int id, int code, WPARAM wp, LPARAM lp)
 {
-    if (!__atomic_load_n(&hook_list, __ATOMIC_ACQUIRE) || id < -1 || id > 14 || hook_depth[id + 1]) return 0;
+    /* Allow nested hook calls up to Windows' recursion cap (~25) so modal loops opened from a hook still filter. */
+    constexpr int HOOK_MAX_DEPTH = 25;
+    if (!__atomic_load_n(&hook_list, __ATOMIC_ACQUIRE) || id < -1 || id > 14 || hook_depth[id + 1] >= HOOK_MAX_DEPTH) return 0;
     DWORD tid = (DWORD)tt_ensure_thread()->tid;
     pthread_mutex_lock(&hook_lock);
     tt_hook *h = hook_next(hook_list, id, tid);
@@ -620,26 +678,35 @@ static WINAPI LRESULT tt_CallNextHookEx(HANDLE hh, int c, WPARAM w, LPARAM l)
     return n ? n->fn(c, w, l) : 0;
 }
 
-/* CallMsgFilter: the WH_SYSMSGFILTER hooks, then (if they return 0) the WH_MSGFILTER ones; TRUE when a hook returned
- * non-zero. As in Windows' user32: with no such hook FALSE without reading the message, a message number above
- * WM_MAXIMUM (0xFFFF) is ERROR_INVALID_PARAMETER, and the hooks get a copy. Titania's hooks have no A/W form: the
- * three exports (and win32u's NtUserCallMsgFilter) are one function. A NULL message fails instead of faulting. */
-static WINAPI BOOL tt_CallMsgFilterW(MSG *msg, int code)
+/* CallMsgFilter / NtUserCallMsgFilter: WH_SYSMSGFILTER hooks, then (if they return 0) WH_MSGFILTER ones; TRUE when a
+ * hook returned non-zero. With no such hook returns FALSE without reading `msg`. A message number above WM_MAXIMUM
+ * (0x1FFFF) is ERROR_INVALID_PARAMETER, and hooks get a copy; user32!CallMsgFilter(A/W) leaves caller's `*msg`
+ * untouched, while win32u!NtUserCallMsgFilter writes hook modifications back to `*msg`. */
+static BOOL call_msg_filter(MSG *msg, int code, bool write_back)
 {
-    tt_hook *h = __atomic_load_n(&hook_list, __ATOMIC_ACQUIRE);
-    if (!h) return FALSE;
+    if (!__atomic_load_n(&hook_list, __ATOMIC_ACQUIRE)) return FALSE;
     DWORD tid = (DWORD)tt_ensure_thread()->tid;
     pthread_mutex_lock(&hook_lock);
-    bool hooked = hook_next(h, 6 /* WH_SYSMSGFILTER */, tid) || hook_next(h, -1 /* WH_MSGFILTER */, tid);
+    bool hooked = hook_next(hook_list, 6 /* WH_SYSMSGFILTER */, tid) || hook_next(hook_list, -1 /* WH_MSGFILTER */, tid);
     pthread_mutex_unlock(&hook_lock);
     if (!hooked) return FALSE;
-    if (!msg || (msg->message & ~0xFFFFu)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    MSG copy = *msg;
-    if (tt_user32::call_hooks(6, code, 0, (LPARAM)&copy)) return TRUE;
-    return tt_user32::call_hooks(-1, code, 0, (LPARAM)&copy) != 0;
+    if (!msg) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_readable(msg, sizeof *msg) || (write_back && !tt_mem_writable(msg, sizeof *msg))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
+    MSG copy;
+    memcpy(&copy, msg, sizeof copy);
+    if (copy.message & ~0x1FFFFu /* WM_MAXIMUM */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    BOOL r = tt_user32::call_hooks(6, code, 0, (LPARAM)&copy) != 0 ||
+             tt_user32::call_hooks(-1, code, 0, (LPARAM)&copy) != 0;
+    if (write_back) memcpy(msg, &copy, sizeof copy);
+    return r;
 }
-static WINAPI BOOL tt_CallMsgFilterA(MSG *msg, int code) { return tt_CallMsgFilterW(msg, code); }
-static WINAPI BOOL tt_CallMsgFilter(MSG *msg, int code) { return tt_CallMsgFilterW(msg, code); }
+extern "C" WINAPI BOOL tt_NtUserCallMsgFilter(void *msg, int code) { return call_msg_filter((MSG *)msg, code, true); }
+static WINAPI BOOL tt_CallMsgFilterW(MSG *msg, int code) { return call_msg_filter(msg, code, false); }
+static WINAPI BOOL tt_CallMsgFilterA(MSG *msg, int code) { return call_msg_filter(msg, code, false); }
+static WINAPI BOOL tt_CallMsgFilter(MSG *msg, int code) { return call_msg_filter(msg, code, false); }
 
 TT_EXPORTS("user32", user32, TT_X(RegisterClassExW), TT_X(RegisterClassExA), TT_X(RegisterClassW), TT_X(RegisterClassA), TT_X(UnregisterClassW),
     TT_X(UnregisterClassA), TT_X(GetClassInfoExW), TT_X(GetClassInfoW), TT_X(GetClassInfoExA), TT_X(GetClassNameW), TT_X(GetClassNameA),

@@ -175,7 +175,7 @@ extern "C" __attribute__((visibility("hidden"))) WINAPI ULONG_PTR tt_syscall_uni
  * (Windows 10's NtUserGetThreadDesktop takes 1 arg, matching GetThreadDesktop; NtGdiCreateSolidBrush takes 2 args and
  * goes through an adapter below). Other unimplemented calls answer 0 (or STATUS_NOT_IMPLEMENTED for NTSTATUS families). */
 static const struct { const char *nt, *dll, *fn; } w32_forward[] = {
-    { "NtUserCallMsgFilter", "user32", "CallMsgFilterW" }, { "NtUserCloseClipboard", "user32", "CloseClipboard" }, { "NtUserCountClipboardFormats", "user32", "CountClipboardFormats" },
+    { "NtUserCloseClipboard", "user32", "CloseClipboard" }, { "NtUserCountClipboardFormats", "user32", "CountClipboardFormats" },
     { "NtUserDestroyWindow", "user32", "DestroyWindow" }, { "NtUserEmptyClipboard", "user32", "EmptyClipboard" },
     { "NtUserGetAncestor", "user32", "GetAncestor" }, { "NtUserGetAsyncKeyState", "user32", "GetAsyncKeyState" },
     { "NtUserGetCaretBlinkTime", "user32", "GetCaretBlinkTime" }, { "NtUserGetClipboardOwner", "user32", "GetClipboardOwner" },
@@ -334,8 +334,10 @@ static WINAPI NTSTATUS tt_NtUserBuildHwndList(HANDLE desktop, HWND parent, BOOLE
     if (b.data != b.stack) free(b.data);
     return st;
 }
+extern "C" WINAPI BOOL tt_NtUserCallMsgFilter(void *, int);
 static const struct { const char *nt; void *fn; } w32_adapters[] = {
     { "NtGdiCreateSolidBrush", (void *)tt_NtGdiCreateSolidBrush },
+    { "NtUserCallMsgFilter", (void *)tt_NtUserCallMsgFilter },
     { "NtUserFindWindowEx", (void *)tt_NtUserFindWindowEx },
     { "NtUserQueryWindow", (void *)tt_NtUserQueryWindow },
     { "NtUserBuildHwndList", (void *)tt_NtUserBuildHwndList },

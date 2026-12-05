@@ -484,24 +484,32 @@ static void test_gui_resources(void)
  * fails as Windows does for an unknown one; the touch window registration is kept */
 /* ---- CallMsgFilter(A/W) and win32u's NtUserCallMsgFilter: WH_SYSMSGFILTER first, then WH_MSGFILTER; TRUE when a
  * hook returned non-zero (bug: missing, CEF's delay-load import of CallMsgFilterW raised 0xC06D007F) ---- */
-static int mf_order[8], mf_n; static LRESULT mf_sys_ret, mf_ret; static HHOOK mf_hook_sys, mf_hook, mf_hook2;
+static int mf_order[16], mf_n; static LRESULT mf_sys_ret, mf_ret, mf_ret2; static HHOOK mf_hook_sys, mf_hook, mf_hook2;
 static UINT mf_seen_msg; static int mf_seen_code; static LPARAM mf_lp;
 typedef BOOL (WINAPI *msgfilter_fn)(MSG *, int);
-static msgfilter_fn mf_reenter;
+static msgfilter_fn mf_reenter; static int mf_reenter_left;
 static LRESULT CALLBACK mf_sys_proc(int c, WPARAM w, LPARAM l)
 {
-    if (mf_n < 8) mf_order[mf_n++] = 1;
+    if (mf_n < 16) mf_order[mf_n++] = 1;
     mf_seen_code = c; mf_seen_msg = ((MSG *)l)->message; mf_lp = l;
-    ((MSG *)l)->message = 0x1234;   /* the hooks get a copy */
+    ((MSG *)l)->message = 0x1234;   /* CallMsgFilter keeps caller's MSG untouched; NtUserCallMsgFilter writes back */
     return mf_sys_ret ? mf_sys_ret : CallNextHookEx(mf_hook_sys, c, w, l);
 }
 static LRESULT CALLBACK mf_proc(int c, WPARAM w, LPARAM l)
 {
-    if (mf_n < 8) mf_order[mf_n++] = 2;
-    if (mf_reenter) { msgfilter_fn f = mf_reenter; mf_reenter = NULL; if (mf_n < 8) mf_order[mf_n++] = f((MSG *)l, c) ? 8 : 9; }
+    if (mf_n < 16) mf_order[mf_n++] = 2;
+    if (mf_reenter && mf_reenter_left > 0) {
+        mf_reenter_left--;
+        BOOL r = mf_reenter((MSG *)l, c);
+        if (mf_n < 16) mf_order[mf_n++] = r ? 8 : 9;
+    }
     return mf_ret ? mf_ret : CallNextHookEx(mf_hook, c, w, l);
 }
-static LRESULT CALLBACK mf_proc2(int c, WPARAM w, LPARAM l) { if (mf_n < 8) mf_order[mf_n++] = 3; (void)w; (void)l; (void)c; return 7; }
+static LRESULT CALLBACK mf_proc2(int c, WPARAM w, LPARAM l)
+{
+    if (mf_n < 16) mf_order[mf_n++] = 3;
+    return mf_ret2 ? mf_ret2 : CallNextHookEx(mf_hook2, c, w, l);
+}
 static void test_msg_filter(void)
 {
     HMODULE u = GetModuleHandleA("user32.dll"), w32u = LoadLibraryA("win32u.dll");
@@ -510,15 +518,19 @@ static void test_msg_filter(void)
     CHECK(fw && fa && f0 && fnt);
     if (!fw || !fa || !f0 || !fnt) return;
     MSG m = { NULL, WM_KEYDOWN, 'A', 0, 0, { 0, 0 } };
-    /* no hooks: FALSE, the message is not read (NULL too) */
-    CHECK(!fw(&m, MSGF_DIALOGBOX) && !fw(NULL, 0));
+    /* no hooks: FALSE, the message is not read (NULL and bad pointers too) */
+    CHECK(!fw(&m, MSGF_DIALOGBOX) && !fw(NULL, 0) && !fw((MSG *)(ULONG_PTR)0x1234, 0));
     mf_hook = SetWindowsHookExW(WH_MSGFILTER, mf_proc, NULL, GetCurrentThreadId());
     mf_hook2 = SetWindowsHookExW(WH_MSGFILTER, mf_proc2, NULL, GetCurrentThreadId());   /* newest first: runs first */
-    CHECK(mf_hook && mf_hook2);
-    CHECK(UnhookWindowsHookEx(mf_hook2));
     mf_hook_sys = SetWindowsHookExW(WH_SYSMSGFILTER, mf_sys_proc, NULL, 0);
-    CHECK(mf_hook_sys != NULL);
-    /* both return 0: SYSMSGFILTER, then MSGFILTER, FALSE; the caller's message is unchanged */
+    CHECK(mf_hook && mf_hook2 && mf_hook_sys);
+    /* multi-hook WH_MSGFILTER chaining via CallNextHookEx: mf_proc2 short-circuits when non-zero, chains when 0 */
+    mf_n = 0; mf_sys_ret = 0; mf_ret = 0; mf_ret2 = 7;
+    CHECK(fw(&m, MSGF_MENU) == TRUE && mf_n == 2 && mf_order[0] == 1 && mf_order[1] == 3);
+    mf_n = 0; mf_ret2 = 0;
+    CHECK(!fw(&m, MSGF_MENU) && mf_n == 3 && mf_order[0] == 1 && mf_order[1] == 3 && mf_order[2] == 2);
+    CHECK(UnhookWindowsHookEx(mf_hook2));
+    /* both return 0: SYSMSGFILTER, then MSGFILTER, FALSE; user32 leaves caller's MSG unchanged */
     mf_n = 0; mf_sys_ret = 0; mf_ret = 0;
     CHECK(!fw(&m, MSGF_MENU) && mf_n == 2 && mf_order[0] == 1 && mf_order[1] == 2);
     CHECK(mf_seen_code == MSGF_MENU && mf_seen_msg == WM_KEYDOWN && m.message == WM_KEYDOWN && mf_lp != (LPARAM)&m);
@@ -528,17 +540,46 @@ static void test_msg_filter(void)
     /* the WH_SYSMSGFILTER hook answering: TRUE, WH_MSGFILTER is not called */
     mf_n = 0; mf_sys_ret = 5; mf_ret = 0;
     CHECK(f0(&m, MSGF_DIALOGBOX) == TRUE && mf_n == 1 && mf_order[0] == 1);
-    mf_n = 0; mf_sys_ret = 0;
-    CHECK(fnt(&m, MSGF_SCROLLBAR) == FALSE && mf_n == 2 && mf_seen_code == MSGF_SCROLLBAR);
-    /* a message number above WM_MAXIMUM and a NULL message with hooks: ERROR_INVALID_PARAMETER, no hook */
-    MSG bad = m; bad.message = 0x10000;
+    /* L2: win32u!NtUserCallMsgFilter writes hook modifications back to *msg (hooks still get a copy) */
+    MSG m2 = m;
+    mf_n = 0; mf_sys_ret = 0; mf_ret = 0;
+    CHECK(fnt(&m2, MSGF_SCROLLBAR) == FALSE && mf_n == 2 && mf_seen_code == MSGF_SCROLLBAR && mf_lp != (LPARAM)&m2 && m2.message == 0x1234);
+    /* L3: WM_MAXIMUM is 0x1FFFF (accepted); 0x20000 is rejected with ERROR_INVALID_PARAMETER */
+    MSG edge = m; edge.message = 0x1FFFF;
+    mf_n = 0; CHECK(!fw(&edge, 0) && mf_n == 2 && mf_seen_msg == 0x1FFFF);
+    MSG bad = m; bad.message = 0x20000;
     mf_n = 0; SetLastError(0);
     CHECK(!fw(&bad, 0) && GetLastError() == ERROR_INVALID_PARAMETER && mf_n == 0);
     SetLastError(0);
     CHECK(!fw(NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER && mf_n == 0);
-    /* reentrancy: a WH_MSGFILTER hook calling CallMsgFilter does not run itself again (the SYSMSGFILTER hook does) */
-    mf_n = 0; mf_reenter = fw;
-    CHECK(!fw(&m, 0) && mf_n == 4 && mf_order[1] == 2 && mf_order[2] == 1 && mf_order[3] == 9);
+    /* M3: non-NULL bad/unmapped/noaccess/readonly/unaligned msg pointers fail cleanly without faulting */
+    mf_n = 0; SetLastError(0);
+    CHECK(!fw((MSG *)(ULONG_PTR)0x1234, 0) && GetLastError() == ERROR_NOACCESS && mf_n == 0);
+    SetLastError(0);
+    CHECK(!fnt((MSG *)(ULONG_PTR)0x1234, 0) && GetLastError() == ERROR_NOACCESS && mf_n == 0);
+    MSG *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(ro != NULL);
+    if (ro) {
+        *ro = m;
+        DWORD oldp;
+        CHECK(VirtualProtect(ro, 4096, PAGE_READONLY, &oldp));
+        mf_n = 0; CHECK(!fw(ro, 0) && mf_n == 2);          /* CallMsgFilter only reads *msg */
+        mf_n = 0; SetLastError(0);
+        CHECK(!fnt(ro, 0) && GetLastError() == ERROR_NOACCESS && mf_n == 0);   /* NtUserCallMsgFilter writes back */
+        CHECK(VirtualProtect(ro, 4096, PAGE_NOACCESS, &oldp));
+        mf_n = 0; SetLastError(0);
+        CHECK(!fw(ro, 0) && GetLastError() == ERROR_NOACCESS && mf_n == 0);
+        VirtualFree(ro, 0, MEM_RELEASE);
+    }
+    char unaligned[sizeof(MSG) + 4];
+    memcpy(unaligned + 1, &m, sizeof m);
+    mf_n = 0; CHECK(!fw((MSG *)(unaligned + 1), MSGF_MENU) && mf_n == 2 && mf_seen_msg == WM_KEYDOWN);
+    /* L4: nested reentrancy works up to depth cap (~25) instead of blocking depth 1 */
+    mf_n = 0; mf_reenter = fw; mf_reenter_left = 1;
+    CHECK(!fw(&m, 0) && mf_n == 5 && mf_order[0] == 1 && mf_order[1] == 2 && mf_order[2] == 1 && mf_order[3] == 2 && mf_order[4] == 9);
+    mf_n = 0; mf_reenter = fw; mf_reenter_left = 40;   /* exceeds depth cap: terminates cleanly without stack overflow */
+    CHECK(!fw(&m, 0) && mf_reenter_left > 0);
+    mf_reenter = NULL; mf_reenter_left = 0;
     /* unhooked: FALSE again without a hook */
     CHECK(UnhookWindowsHookEx(mf_hook_sys) && UnhookWindowsHookEx(mf_hook));
     mf_n = 0;
