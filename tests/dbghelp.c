@@ -462,11 +462,23 @@ static void test_dbghelp_318(void)
 
         memset(sib, 0, sizeof sib); si->SizeOfStruct = sizeof *si; si->MaxNameLen = 128; disp = 99;
         CHECK(pFromInl(proc, (DWORD64)(ULONG_PTR)dbg_exported_one + 1, 0, &disp, si) && !strcmp(si->Name, "dbg_exported_one") && disp == 1);
+        /* INLINE_FRAME_CONTEXT_IGNORE (0xFFFFFFFF) must be accepted */
+        memset(sib, 0, sizeof sib); si->SizeOfStruct = sizeof *si; si->MaxNameLen = 128; disp = 99;
+        CHECK(pFromInl(proc, (DWORD64)(ULONG_PTR)dbg_exported_one + 1, 0xFFFFFFFFu, &disp, si) && !strcmp(si->Name, "dbg_exported_one") && disp == 1);
         SetLastError(0xdead);
         CHECK(!pFromInl(proc, (DWORD64)(ULONG_PTR)dbg_exported_one, 0xC0000000u, &disp, si) && GetLastError() == ERROR_INVALID_PARAMETER);
 
         memset(sibw, 0, sizeof sibw); siw->SizeOfStruct = sizeof *siw; siw->MaxNameLen = 128; disp = 99;
         CHECK(pFromInlW(proc, (DWORD64)(ULONG_PTR)dbg_exported_one + 1, 0, &disp, siw) && !wcscmp(siw->Name, L"dbg_exported_one") && disp == 1);
+        memset(sibw, 0, sizeof sibw); siw->SizeOfStruct = sizeof *siw; siw->MaxNameLen = 128; disp = 99;
+        CHECK(pFromInlW(proc, (DWORD64)(ULONG_PTR)dbg_exported_one + 1, 0xFFFFFFFFu, &disp, siw) && !wcscmp(siw->Name, L"dbg_exported_one") && disp == 1);
+
+        /* Unsuffixed 32-bit SymGetSymFromName export via GetProcAddress on both x64 and i386 */
+        struct { DWORD SizeOfStruct, Address, Size, Flags, MaxNameLength; char Name[64]; } raw_sym32;
+        memset(&raw_sym32, 0, sizeof raw_sym32);
+        raw_sym32.SizeOfStruct = 24; raw_sym32.MaxNameLength = 64;
+        BOOL (WINAPI *pSymName32)(HANDLE, const char *, void *) = (void *)GetProcAddress(dh, "SymGetSymFromName");
+        CHECK(pSymName32 && pSymName32(proc, "dbghelp!dbg_exported_one", &raw_sym32) && !strcmp(raw_sym32.Name, "dbg_exported_one"));
     }
 
     /* SymGetExtendedOption / SymSetExtendedOption */
@@ -511,29 +523,42 @@ static void test_dbghelp_318(void)
         SetLastError(0xdead);
         CHECK(!pLineInl(proc, (DWORD64)(ULONG_PTR)dbg_exported_one, 0, 0, &ddisp, &l64) && GetLastError() == ERROR_INVALID_ADDRESS);
         SetLastError(0xdead);
+        CHECK(!pLineInl(proc, (DWORD64)(ULONG_PTR)dbg_exported_one, 0xFFFFFFFFu, 0, &ddisp, &l64) && GetLastError() == ERROR_INVALID_ADDRESS);
+        SetLastError(0xdead);
         CHECK(!pLineInlW(proc, (DWORD64)(ULONG_PTR)dbg_exported_one, 0, 0, &ddisp, &lw64) && GetLastError() == ERROR_INVALID_ADDRESS);
+        SetLastError(0xdead);
+        CHECK(!pLineInlW(proc, (DWORD64)(ULONG_PTR)dbg_exported_one, 0xFFFFFFFFu, 0, &ddisp, &lw64) && GetLastError() == ERROR_INVALID_ADDRESS);
         SetLastError(0xdead);
         CHECK(!pLineInl(proc, (DWORD64)(ULONG_PTR)dbg_exported_one, 0xC0000000u, 0, &ddisp, &l64) && GetLastError() == ERROR_INVALID_PARAMETER);
     }
 
     /* FindDebugInfoFile / FindDebugInfoFileEx */
-    char tmp[MAX_PATH], fpath[MAX_PATH], outp[MAX_PATH];
+    char tmp[MAX_PATH], fname[64], fpath[MAX_PATH], outp[MAX_PATH];
     GetTempPathA(sizeof tmp, tmp);
-    snprintf(fpath, sizeof fpath, "%stt_318_test.dbg", tmp);
+    snprintf(fname, sizeof fname, "tt_318_test_%lu.dbg", GetCurrentProcessId());
+    snprintf(fpath, sizeof fpath, "%s%s", tmp, fname);
     HANDLE cf = CreateFileA(fpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     CHECK(cf != INVALID_HANDLE_VALUE);
     if (cf != INVALID_HANDLE_VALUE) { CloseHandle(cf); }
     outp[0] = 0;
-    HANDLE hf = FindDebugInfoFile("tt_318_test.dbg", tmp, outp);
-    CHECK(hf != NULL && strstr(outp, "tt_318_test.dbg") != NULL);
+    HANDLE hf = FindDebugInfoFile(fname, tmp, outp);
+    CHECK(hf != NULL && strstr(outp, fname) != NULL);
     if (hf) CloseHandle(hf);
     int cb_hits = 0;
-    hf = FindDebugInfoFileEx("tt_318_test.dbg", tmp, outp, dbg_file_accept, &cb_hits);
+    hf = FindDebugInfoFileEx(fname, tmp, outp, dbg_file_accept, &cb_hits);
     CHECK(hf != NULL && cb_hits == 1);
     if (hf) CloseHandle(hf);
     cb_hits = 0;
-    hf = FindDebugInfoFileEx("tt_318_test.dbg", tmp, outp, dbg_file_reject, &cb_hits);
-    CHECK(hf == NULL && cb_hits >= 1);
+    strcpy(outp, "UNTOUCHED");
+    hf = FindDebugInfoFileEx(fname, tmp, outp, dbg_file_reject, &cb_hits);
+    CHECK(hf == NULL && cb_hits == 1 && !strcmp(outp, "UNTOUCHED"));
+    /* Over-MAX_PATH path must fail cleanly without leaving outp uninitialized */
+    char longname[300];
+    memset(longname, 'a', sizeof longname - 5);
+    strcpy(longname + sizeof longname - 5, ".dbg");
+    strcpy(outp, "STILL_SAFE");
+    hf = FindDebugInfoFileEx(longname, tmp, outp, dbg_file_accept, &cb_hits);
+    CHECK(hf == NULL && !strcmp(outp, "STILL_SAFE"));
     DeleteFileA(fpath);
     SetLastError(0xdead);
     CHECK(FindDebugInfoFile("no_such_318.dbg", tmp, outp) == NULL && GetLastError() == ERROR_FILE_NOT_FOUND);

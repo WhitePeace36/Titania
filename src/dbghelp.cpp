@@ -358,14 +358,12 @@ template <class C> struct IMAGEHLP_MODULE64_T {
 };
 static_assert(sizeof(IMAGEHLP_MODULE64_T<char>) == 1680, "IMAGEHLP_MODULE64");
 static_assert(sizeof(IMAGEHLP_MODULE64_T<WCHAR>) == 3264, "IMAGEHLP_MODULEW64");
-#ifndef __x86_64__
 template <class C> struct IMAGEHLP_MODULE_T {
     DWORD SizeOfStruct, BaseOfImage, ImageSize, TimeDateStamp, CheckSum, NumSyms, SymType;
     C ModuleName[32], ImageName[256], LoadedImageName[256];
 };
 static_assert(sizeof(IMAGEHLP_MODULE_T<char>) == 572, "IMAGEHLP_MODULE");
 static_assert(sizeof(IMAGEHLP_MODULE_T<WCHAR>) == 1116, "IMAGEHLP_MODULEW");
-#endif
 void put(char *d, const std::string &s, size_t n) { snprintf(d, n, "%s", s.c_str()); }
 void put(WCHAR *d, const std::string &s, size_t n) { tt_utf8_to_utf16(s.c_str(), -1, d, (int)n); }
 template <class C> BOOL module_info_t(HANDLE process, DWORD64 addr, IMAGEHLP_MODULE64_T<C> *mi)
@@ -398,7 +396,6 @@ template <class C> BOOL module_info_t(HANDLE process, DWORD64 addr, IMAGEHLP_MOD
 }
 static WINAPI BOOL tt_SymGetModuleInfo64(HANDLE process, DWORD64 addr, IMAGEHLP_MODULE64_T<char> *mi) { return module_info_t(process, addr, mi); }
 static WINAPI BOOL tt_SymGetModuleInfoW64(HANDLE process, DWORD64 addr, IMAGEHLP_MODULE64_T<WCHAR> *mi) { return module_info_t(process, addr, mi); }
-#ifndef __x86_64__
 template <class C> static BOOL module_info32_t(HANDLE process, DWORD addr, IMAGEHLP_MODULE_T<C> *mi)
 {
     if (!mi || mi->SizeOfStruct != sizeof *mi) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
@@ -419,7 +416,6 @@ template <class C> static BOOL module_info32_t(HANDLE process, DWORD addr, IMAGE
 }
 static WINAPI BOOL tt_SymGetModuleInfo(HANDLE process, DWORD addr, IMAGEHLP_MODULE_T<char> *mi) { return module_info32_t(process, addr, mi); }
 static WINAPI BOOL tt_SymGetModuleInfoW(HANDLE process, DWORD addr, IMAGEHLP_MODULE_T<WCHAR> *mi) { return module_info32_t(process, addr, mi); }
-#endif
 
 static WINAPI void *tt_SymFunctionTableAccess64(HANDLE process, DWORD64 addr)
 {
@@ -482,8 +478,7 @@ static WINAPI BOOL tt_SymFromIndex(HANDLE process, ULONG64 base, DWORD index, SY
 static WINAPI BOOL tt_SymFromIndexW(HANDLE process, ULONG64 base, DWORD index, SYMBOL_INFO_T<WCHAR> *si) { return sym_from_index(process, base, index, si); }
 template <class C> static BOOL sym_from_inline(HANDLE process, DWORD64 addr, ULONG inline_ctx, DWORD64 *disp, SYMBOL_INFO_T<C> *si)
 {
-    ULONG mode = (inline_ctx >> 30) & 3u;
-    if (mode == 3u) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (inline_ctx != 0xFFFFFFFFu && ((inline_ctx >> 30) & 3u) == 3u) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     return sym_from_addr(process, addr, disp, si);
 }
 static WINAPI BOOL tt_SymFromInlineContext(HANDLE process, DWORD64 addr, ULONG inline_ctx, DWORD64 *disp, SYMBOL_INFO_T<char> *si) { return sym_from_inline(process, addr, inline_ctx, disp, si); }
@@ -611,7 +606,6 @@ static WINAPI BOOL tt_SymGetSymPrev64(HANDLE process, IMAGEHLP_SYMBOL64_ *s)
     std::string n; DWORD64 a = 0;
     return sym_step(process, s->Address, false, &n, &a) && fill_sym64(s, n, a);
 }
-#ifndef __x86_64__
 static WINAPI BOOL tt_SymGetSymFromName(HANDLE process, const char *spec, IMAGEHLP_SYMBOL_ *s)
 {
     if (!s || !spec) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
@@ -630,7 +624,6 @@ static WINAPI BOOL tt_SymGetSymPrev(HANDLE process, IMAGEHLP_SYMBOL_ *s)
     std::string n; DWORD64 a = 0;
     return sym_step(process, (DWORD64)s->Address, false, &n, &a) && fill_sym32(s, n, a);
 }
-#endif
 template <class C> using enum_sym_cb = BOOL (WINAPI *)(SYMBOL_INFO_T<C> *, ULONG, void *);
 template <class C> static BOOL enum_symbols(HANDLE process, DWORD64 base, const char *mask, enum_sym_cb<C> cb, void *ctx)
 {
@@ -671,10 +664,8 @@ struct IMAGEHLP_LINE64_ { DWORD SizeOfStruct; void *Key; DWORD LineNumber; char 
 struct IMAGEHLP_LINEW64_ { DWORD SizeOfStruct; void *Key; DWORD LineNumber; WCHAR *FileName; DWORD64 Address; };
 static_assert(sizeof(IMAGEHLP_LINE64_) == (TT_64 ? 40 : 24), "IMAGEHLP_LINE64");
 static_assert(sizeof(IMAGEHLP_LINEW64_) == (TT_64 ? 40 : 24), "IMAGEHLP_LINEW64");
-#ifndef __x86_64__
 struct IMAGEHLP_LINE_ { DWORD SizeOfStruct; void *Key; DWORD LineNumber; char *FileName; DWORD Address; };
-static_assert(sizeof(IMAGEHLP_LINE_) == 20, "IMAGEHLP_LINE");
-#endif
+static_assert(sizeof(IMAGEHLP_LINE_) == (TT_64 ? 40 : 20), "IMAGEHLP_LINE");
 }
 static WINAPI BOOL tt_SymGetLineFromAddr64(HANDLE process, DWORD64 addr, DWORD *disp, void *line)
 {
@@ -732,7 +723,9 @@ static WINAPI BOOL tt_SymGetLineFromInlineContext(HANDLE process, DWORD64 addr, 
     (void)addr; (void)base; (void)disp;
     tt::ScopedLock l(sym_lock);
     if (!find_proc(process)) return FALSE;
-    if (((inline_ctx >> 30) & 3u) == 3u || !line || line->SizeOfStruct != sizeof *line) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if ((inline_ctx != 0xFFFFFFFFu && ((inline_ctx >> 30) & 3u) == 3u) || !line) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    DWORD sz = 0; memcpy(&sz, line, sizeof sz);
+    if (sz != sizeof *line) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     tt_set_last_error(ERROR_INVALID_ADDRESS_);
     return FALSE;
 }
@@ -741,16 +734,16 @@ static WINAPI BOOL tt_SymGetLineFromInlineContextW(HANDLE process, DWORD64 addr,
     (void)addr; (void)base; (void)disp;
     tt::ScopedLock l(sym_lock);
     if (!find_proc(process)) return FALSE;
-    if (((inline_ctx >> 30) & 3u) == 3u || !line || line->SizeOfStruct != sizeof *line) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if ((inline_ctx != 0xFFFFFFFFu && ((inline_ctx >> 30) & 3u) == 3u) || !line) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    DWORD sz = 0; memcpy(&sz, line, sizeof sz);
+    if (sz != sizeof *line) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     tt_set_last_error(ERROR_INVALID_ADDRESS_);
     return FALSE;
 }
-#ifndef __x86_64__
 static WINAPI BOOL tt_SymGetLineFromName(HANDLE process, const char *mod, const char *file, DWORD ln, LONG *disp, IMAGEHLP_LINE_ *line)
 { return line_from_name_common(process, mod, file, ln, disp, line, sizeof *line); }
 static WINAPI BOOL tt_SymGetLineNext(HANDLE process, IMAGEHLP_LINE_ *line) { return line_step_common(process, line, sizeof *line); }
 static WINAPI BOOL tt_SymGetLinePrev(HANDLE process, IMAGEHLP_LINE_ *line) { return line_step_common(process, line, sizeof *line); }
-#endif
 
 static WINAPI HANDLE tt_FindDebugInfoFileEx(const char *file_name, const char *sym_path, char *debug_file_path,
                                             BOOL (WINAPI *cb)(HANDLE, const char *, void *), void *caller_data)
@@ -766,17 +759,32 @@ static WINAPI HANDLE tt_FindDebugInfoFileEx(const char *file_name, const char *s
     ch_t ch = api<ch_t>("kernel32", "CloseHandle");
     if (!cf || !ch) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return NULL; }
 
+    std::vector<std::string> tried;
     auto try_open = [&](const char *cand) -> HANDLE {
+        if (!cand || !*cand) return NULL;
+        char tmp_path[260] = {};
+        DWORD r = gfpn ? gfpn(cand, sizeof tmp_path, tmp_path, nullptr) : 0;
+        if (r >= sizeof tmp_path) return NULL;
+        if (!r) {
+            if (strlen(cand) >= sizeof tmp_path) return NULL;
+            snprintf(tmp_path, sizeof tmp_path, "%s", cand);
+        }
+        for (const std::string &prev : tried)
+            if (!strcasecmp(prev.c_str(), tmp_path)) return NULL;
         HANDLE h = cf(cand, 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, NULL);
         if (h == (HANDLE)(LONG_PTR)-1) return NULL;
-        if (!gfpn || !gfpn(cand, 260, debug_file_path, nullptr)) snprintf(debug_file_path, 260, "%s", cand);
-        if (cb && !cb(h, debug_file_path, caller_data)) { ch(h); return NULL; }
+        tried.emplace_back(tmp_path);
+        if (cb && !cb(h, tmp_path, caller_data)) { ch(h); return NULL; }
+        memcpy(debug_file_path, tmp_path, strlen(tmp_path) + 1);
         return h;
     };
 
-    if (HANDLE h = try_open(file_name)) return h;
     const char *base = file_name;
-    for (const char *p = file_name; *p; p++) if (*p == '\\' || *p == '/') base = p + 1;
+    bool has_dir = file_name[0] && file_name[1] == ':';
+    for (const char *p = file_name; *p; p++) if (*p == '\\' || *p == '/') { base = p + 1; has_dir = true; }
+    if (has_dir) {
+        if (HANDLE h = try_open(file_name)) return h;
+    }
     if (sym_path && *sym_path) {
         const char *p = sym_path;
         while (*p) {
@@ -791,8 +799,11 @@ static WINAPI HANDLE tt_FindDebugInfoFileEx(const char *file_name, const char *s
             p = semi + 1;
         }
     }
+    if (!has_dir) {
+        if (HANDLE h = try_open(file_name)) return h;
+    }
     char found[260] = {};
-    if (sp && sp(sym_path && *sym_path ? sym_path : nullptr, base, nullptr, sizeof found, found, nullptr)) {
+    if (sp && sp(nullptr, base, nullptr, sizeof found, found, nullptr)) {
         if (HANDLE h = try_open(found)) return h;
     }
     tt_set_last_error(ERROR_FILE_NOT_FOUND_);
@@ -1528,14 +1539,11 @@ TT_EXPORTS("dbghelp", dbghelp,
     TT_X(FindDebugInfoFile), TT_X(FindDebugInfoFileEx),
     TT_X(SymRegisterCallback64), TT_X(SymRegisterCallbackW64), TT_X(UnDecorateSymbolName), TT_X(UnDecorateSymbolNameW),
     TT_X(StackWalk64), TT_X(StackWalkEx),
-#ifndef __x86_64__
     TT_X(SymGetModuleInfo), TT_X(SymGetModuleInfoW), TT_X(SymGetSymFromName), TT_X(SymGetSymNext), TT_X(SymGetSymPrev),
     TT_X(SymGetLineFromName), TT_X(SymGetLineNext), TT_X(SymGetLinePrev),
+#ifndef __x86_64__
     TT_X(StackWalk),
 #else
-    { "SymGetModuleInfo", (void *)tt_SymGetModuleInfo64 }, { "SymGetModuleInfoW", (void *)tt_SymGetModuleInfoW64 },
-    { "SymGetSymFromName", (void *)tt_SymGetSymFromName64 }, { "SymGetSymNext", (void *)tt_SymGetSymNext64 }, { "SymGetSymPrev", (void *)tt_SymGetSymPrev64 },
-    { "SymGetLineFromName", (void *)tt_SymGetLineFromName64 }, { "SymGetLineNext", (void *)tt_SymGetLineNext64 }, { "SymGetLinePrev", (void *)tt_SymGetLinePrev64 },
     { "StackWalk", (void *)tt_StackWalk64 },
 #endif
     TT_X(EnumerateLoadedModules64), TT_X(EnumerateLoadedModulesW64), TT_X(EnumerateLoadedModules), TT_X(ImageNtHeader),
