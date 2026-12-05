@@ -136,6 +136,51 @@ int main(int argc, char **argv) {
         CHECK(poweroff(4) == ERROR_BAD_ARGUMENTS && poweroff(0xFFFFFFFF) == ERROR_BAD_ARGUMENTS, "power off: index 4, -1");
         CHECK(poweroff(0) == ERROR_DEVICE_NOT_CONNECTED && poweroff(3) == ERROR_DEVICE_NOT_CONNECTED, "power off: no pad");
     }
+    /* ordinals as Windows numbers them: xinput1_3 #2-#8 (programs import XINPUT1_3.dll by ordinal),
+     * xinput1_4 the same without #6 (no XInputGetDSoundAudioDeviceGuids) and with #10 */
+    {
+        static const char *const names[] = { NULL, NULL, "XInputGetState", "XInputSetState", "XInputGetCapabilities", "XInputEnable",
+                                             "XInputGetDSoundAudioDeviceGuids", "XInputGetBatteryInformation", "XInputGetKeystroke" };
+        HMODULE x13 = LoadLibraryA("xinput1_3.dll");
+        CHECK(x13 != NULL, "LoadLibrary xinput1_3");
+        for (int o = 2; x13 && o <= 8; o++) {
+            FARPROC byord = GetProcAddress(x13, MAKEINTRESOURCEA(o)), byname = GetProcAddress(x13, names[o]);
+            CHECK(byord && byord == byname, "xinput1_3 #%d is %s (%p, %p)", o, names[o], (void *)byord, (void *)byname);
+        }
+        if (x13) {
+            typedef DWORD (WINAPI *st_fn)(DWORD, void *);
+            typedef DWORD (WINAPI *caps_fn)(DWORD, DWORD, void *);
+            typedef DWORD (WINAPI *guids_fn)(DWORD, GUID *, GUID *);
+            typedef DWORD (WINAPI *ks_fn)(DWORD, DWORD, void *);
+            XINPUT_STATE os; XINPUT_VIBRATION ov = { 0, 0 }; XINPUT_CAPABILITIES oc; GUID g1, g2; XINPUT_BATTERY_INFORMATION ob; XINPUT_KEYSTROKE ok_;
+            /* index 4: ERROR_BAD_ARGUMENTS (pad 0 may hotplug any moment now) */
+            st_fn s2 = (st_fn)GetProcAddress(x13, MAKEINTRESOURCEA(2)), s3 = (st_fn)GetProcAddress(x13, MAKEINTRESOURCEA(3));
+            caps_fn c4 = (caps_fn)GetProcAddress(x13, MAKEINTRESOURCEA(4)), b7 = (caps_fn)GetProcAddress(x13, MAKEINTRESOURCEA(7));
+            guids_fn g6 = (guids_fn)GetProcAddress(x13, MAKEINTRESOURCEA(6));
+            ks_fn k8 = (ks_fn)GetProcAddress(x13, MAKEINTRESOURCEA(8));
+            CHECK(s2 && s2(4, &os) == ERROR_BAD_ARGUMENTS, "xinput1_3 #2 XInputGetState");
+            CHECK(s3 && s3(4, &ov) == ERROR_BAD_ARGUMENTS, "xinput1_3 #3 XInputSetState");
+            CHECK(c4 && c4(4, 0, &oc) == ERROR_BAD_ARGUMENTS, "xinput1_3 #4 XInputGetCapabilities");
+            CHECK(g6 && g6(4, &g1, &g2) == ERROR_BAD_ARGUMENTS, "xinput1_3 #6 XInputGetDSoundAudioDeviceGuids");
+            CHECK(b7 && b7(4, BATTERY_DEVTYPE_GAMEPAD, &ob) == ERROR_BAD_ARGUMENTS,
+                  "xinput1_3 #7 XInputGetBatteryInformation");
+            CHECK(k8 && k8(4, 0, &ok_) == ERROR_BAD_ARGUMENTS, "xinput1_3 #8 XInputGetKeystroke");
+            CHECK(GetProcAddress(x13, MAKEINTRESOURCEA(100)) == (FARPROC)get_state_ex, "xinput1_3 #100 XInputGetStateEx");
+            SetLastError(0xdeadbeef);
+            CHECK(!GetProcAddress(x13, MAKEINTRESOURCEA(9)) && GetLastError() == ERROR_PROC_NOT_FOUND, "xinput1_3 has no #9 (%lu)", GetLastError());
+            CHECK(!GetProcAddress(x13, MAKEINTRESOURCEA(10)), "xinput1_3 has no #10");
+        }
+        static const int ords14[] = { 2, 3, 4, 5, 7, 8 };
+        for (int k = 0; k < 6; k++) {
+            FARPROC byord = GetProcAddress(xi, MAKEINTRESOURCEA(ords14[k])), byname = GetProcAddress(xi, names[ords14[k]]);
+            CHECK(byord && byord == byname, "xinput1_4 #%d is %s", ords14[k], names[ords14[k]]);
+        }
+        SetLastError(0xdeadbeef);
+        CHECK(!GetProcAddress(xi, MAKEINTRESOURCEA(6)) && GetLastError() == ERROR_PROC_NOT_FOUND, "xinput1_4 has no #6 (%lu)", GetLastError());
+        CHECK(GetProcAddress(xi, MAKEINTRESOURCEA(10)) == GetProcAddress(xi, "XInputGetAudioDeviceIds") && GetProcAddress(xi, MAKEINTRESOURCEA(10)),
+              "xinput1_4 #10 XInputGetAudioDeviceIds");
+        printf("ok: xinput1_3 / xinput1_4 ordinals\n");
+    }
     WNDCLASSW wc = { 0, devproc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"xidev" };
     RegisterClassW(&wc);
     HWND devwin = CreateWindowExW(0, L"xidev", L"dev", 0, 0, 0, 1, 1, HWND_MESSAGE, NULL, NULL, NULL);
