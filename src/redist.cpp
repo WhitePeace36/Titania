@@ -1034,11 +1034,22 @@ bool trigger_match(const char *triggers, const char *lname)
 /* pat[0..n) against s, case-insensitively; * matches any run of characters */
 bool glob_match(const char *pat, size_t n, const char *s)
 {
-    if (!n) return !*s;
-    if (*pat == '*') {
-        for (;; s++) { if (glob_match(pat + 1, n - 1, s)) return true; if (!*s) return false; }
+    const char *pend = pat + n, *star = nullptr, *back = nullptr;
+    while (*s) {
+        if (pat < pend && *pat == '*') {
+            star = ++pat;
+            back = s;
+        } else if (pat < pend && tolower((unsigned char)*pat) == tolower((unsigned char)*s)) {
+            pat++; s++;
+        } else if (star) {
+            pat = star;
+            s = ++back;
+        } else {
+            return false;
+        }
     }
-    return *s && tolower((unsigned char)*pat) == tolower((unsigned char)*s) && glob_match(pat + 1, n - 1, s + 1);
+    while (pat < pend && *pat == '*') pat++;
+    return pat == pend;
 }
 std::string upper(std::string s) { for (char &c : s) c = (char)toupper((unsigned char)c); return s; }
 

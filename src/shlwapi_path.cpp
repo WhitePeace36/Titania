@@ -390,21 +390,40 @@ template <class C> static BOOL relative_path_to(C *out, const C *from, DWORD fat
  * as written with PMSF_DONT_STRIP_SPACES. */
 template <class C> static bool match_one(const C *name, const C *mask, const C *mend, bool skip_space = true)
 {
-    while (*name && mask < mend) {
-        if (*mask == '*') {
-            for (const C *n = name;; n++) { if (match_one(n, mask + 1, mend, skip_space)) return true; if (!*n) return false; }
+    const C *star1 = nullptr, *back1 = nullptr;   /* last '*' reached with skip_space == true */
+    const C *star0 = nullptr, *back0 = nullptr;   /* last '*' reached with skip_space == false */
+    for (;;) {
+        if (*name) {
+            if (mask < mend && *mask == '*') {
+                mask++;
+                if (skip_space) { star1 = mask; back1 = name; star0 = nullptr; }
+                else { star0 = mask; back0 = name; }
+                continue;
+            }
+            if (mask < mend && (*mask == '?' || upc(*mask) == upc(*name))) {
+                name++; mask++;
+                continue;
+            }
+            if (mask < mend && *mask == ' ' && skip_space) {
+                skip_space = false;
+                mask++;
+                continue;
+            }
+        } else {
+            const C *m = mask;
+            while (m < mend && *m == '*') m++;
+            if (m == mend) return true;
         }
-        if (*mask != '?' && upc(*mask) != upc(*name)) {
-            if (*mask != ' ' || !skip_space) return false;
-            skip_space = false;
-            mask++;
-            continue;
+        if (star0) {
+            if (*back0) { mask = star0; name = ++back0; skip_space = false; continue; }
+            star0 = nullptr;
         }
-        name++; mask++;
+        if (star1) {
+            if (*back1) { mask = star1; name = ++back1; skip_space = true; continue; }
+            star1 = nullptr;
+        }
+        return false;
     }
-    if (*name) return false;
-    while (mask < mend && *mask == '*') mask++;
-    return mask == mend;
 }
 template <class C> static bool match_mask(const C *name, const C *mask, const C *mend, bool spaces)
 {

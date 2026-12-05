@@ -6,6 +6,7 @@
 #include "titania.h"
 #include "com.h"
 #include <string>
+#include <unordered_set>
 #include <vector>
 #include <wctype.h>
 
@@ -44,11 +45,23 @@ RegCloseKey_t reg_close() { static RegCloseKey_t f = api<RegCloseKey_t>("advapi3
 RegQueryValueExW_t reg_query() { static RegQueryValueExW_t f = api<RegQueryValueExW_t>("advapi32", "RegQueryValueExW"); return f; }
 
 const uint32_t USKEY_MAGIC = 0x59454b55;   /* 'UKEY' */
+struct BothEntry { HANDLE key; std::u16string name; };
 struct USKey {
     uint32_t magic;
     HANDLE cu_start, cu, lm_start, lm;   /* the start keys and the opened keys below them (NULL: not there) */
     std::u16string path;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<BothEntry> both_keys, both_vals;
+    bool both_keys_valid = false, both_vals_valid = false;
 };
+void invalidate_both(USKey *k)
+{
+    tt::ScopedLock l(k->lock);
+    k->both_keys_valid = false;
+    k->both_vals_valid = false;
+    k->both_keys.clear();
+    k->both_vals.clear();
+}
 bool is_predef(HANDLE h) { ULONG_PTR v = (ULONG_PTR)h & 0xFFFFFFFFu; return v >= 0x80000000u && v <= 0x80000006u; }
 USKey *us(void *h) { USKey *k = (USKey *)h; return h && !is_predef(h) && k->magic == USKEY_MAGIC ? k : nullptr; }
 /* the HKCU or HKLM key of a USKey (a predefined key stands for itself) */
@@ -235,11 +248,12 @@ static WINAPI LONG tt_SHRegWriteUSValueW(void *h, const WCHAR *value, DWORD type
         if (!(flags & (want | force))) continue;
         HANDLE &key = cu ? k->cu : k->lm;
         HANDLE start = cu ? k->cu_start : k->lm_start;
-        if (!key && (r = reg_create()(start, (const WCHAR *)k->path.c_str(), 0, nullptr, 0, 0x02000000, nullptr, &key, nullptr))) { key = nullptr; if (flags & force) return r; continue; }
+        if (!key && (r = reg_create()(start, (const WCHAR *)k->path.c_str(), 0, nullptr, 0, 0x02000000, nullptr, &key, nullptr))) { key = nullptr; if (flags & force) { invalidate_both(k); return r; } continue; }
         DWORD n = 0;
         if ((flags & force) || reg_query()(key, value, nullptr, nullptr, nullptr, &n)) r = set(key, value, 0, type, (const BYTE *)data, len);
-        if (r) return r;
+        if (r) { invalidate_both(k); return r; }
     }
+    invalidate_both(k);
     return r;
 }
 static WINAPI LONG tt_SHRegWriteUSValueA(void *h, const char *value, DWORD type, const void *data, DWORD len, DWORD flags)
@@ -285,6 +299,7 @@ static WINAPI LONG tt_SHRegDeleteUSValueW(void *h, const WCHAR *value, int flags
     LONG r = 2, r2;
     if (cu && k->cu) r = del(k->cu, value);
     if (lm && k->lm && (r2 = del(k->lm, value)) != 2) r = r == 0 ? r : r2;
+    invalidate_both(k);
     return r;
 }
 static WINAPI LONG tt_SHRegDeleteUSValueA(void *h, const char *value, int flags) { std::u16string v = w(value); return tt_SHRegDeleteUSValueW(h, wp(value, v), flags); }
@@ -312,6 +327,7 @@ static WINAPI LONG tt_SHRegDeleteEmptyUSKeyW(void *h, const WCHAR *sub, int flag
     LONG r = 2, r2;
     if (cu && k->cu) r = delete_empty(k->cu, sub);
     if (lm && k->lm && (r2 = delete_empty(k->lm, sub)) != 2) r = r == 0 ? r : r2;
+    invalidate_both(k);
     return r;
 }
 static WINAPI LONG tt_SHRegDeleteEmptyUSKeyA(void *h, const char *sub, int flags) { std::u16string s = w(sub); return tt_SHRegDeleteEmptyUSKeyW(h, wp(sub, s), flags); }
@@ -319,42 +335,63 @@ static WINAPI LONG tt_SHRegDeleteEmptyUSKeyA(void *h, const char *sub, int flags
 /* ------------------------------------------------------------------ enumeration */
 
 namespace {
-/* the names below one side; keys or values */
+/* the names below one side; keys or values (heap buffer to avoid 32 KiB stack frames) */
 std::vector<std::u16string> names(HANDLE k, bool keys)
 {
     std::vector<std::u16string> out;
     if (!k) return out;
     static RegEnumKeyExW_t ek = api<RegEnumKeyExW_t>("advapi32", "RegEnumKeyExW");
     static RegEnumValueW_t ev = api<RegEnumValueW_t>("advapi32", "RegEnumValueW");
-    WCHAR b[16384];
+    std::vector<WCHAR> b(keys ? 260 : 16384);
     for (DWORD i = 0;; i++) {
-        DWORD n = 16384;
-        LONG r = keys ? ek(k, i, b, &n, nullptr, nullptr, nullptr, nullptr) : ev(k, i, b, &n, nullptr, nullptr, nullptr, nullptr);
+        DWORD n = (DWORD)b.size();
+        LONG r = keys ? ek(k, i, b.data(), &n, nullptr, nullptr, nullptr, nullptr) : ev(k, i, b.data(), &n, nullptr, nullptr, nullptr, nullptr);
+        if (r == ERROR_MORE_DATA && b.size() < 65536) {
+            b.resize(b.size() * 2);
+            n = (DWORD)b.size();
+            r = keys ? ek(k, i, b.data(), &n, nullptr, nullptr, nullptr, nullptr) : ev(k, i, b.data(), &n, nullptr, nullptr, nullptr, nullptr);
+        }
         if (r) break;
-        out.emplace_back((const char16_t *)b, n);
+        out.emplace_back((const char16_t *)b.data(), n);
     }
     return out;
 }
-bool same_ci(const std::u16string &a, const std::u16string &b)
+std::u16string lower_u16(const std::u16string &s)
 {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); i++) if (towlower(a[i]) != towlower(b[i])) return false;
-    return true;
+    std::u16string r = s;
+    for (auto &c : r) c = (char16_t)towlower(c);
+    return r;
 }
-/* SHREGENUM_BOTH: the user's names, then the machine's that the user does not have; the side and
- * the index there of entry i */
+/* SHREGENUM_BOTH: O(N) merged, deduplicated list (HKCU first, then HKLM entries not in HKCU) */
+void rebuild_both_locked(USKey *k, bool keys)
+{
+    auto &cache = keys ? k->both_keys : k->both_vals;
+    cache.clear();
+    std::unordered_set<std::u16string> seen;
+    std::vector<std::u16string> cu = names(k->cu, keys);
+    cache.reserve(cu.size());
+    seen.reserve(cu.size());
+    for (auto &n : cu) {
+        seen.insert(lower_u16(n));
+        cache.push_back({ k->cu, std::move(n) });
+    }
+    std::vector<std::u16string> lm = names(k->lm, keys);
+    for (auto &n : lm) {
+        if (seen.find(lower_u16(n)) == seen.end())
+            cache.push_back({ k->lm, std::move(n) });
+    }
+    (keys ? k->both_keys_valid : k->both_vals_valid) = true;
+}
 bool both_entry(USKey *k, DWORD i, bool keys, HANDLE *key, std::u16string *name)
 {
-    std::vector<std::u16string> cu = names(k->cu, keys), lm = names(k->lm, keys);
-    if (i < cu.size()) { *key = k->cu; *name = cu[i]; return true; }
-    i -= (DWORD)cu.size();
-    for (auto &n : lm) {
-        bool dup_ = false;
-        for (auto &c : cu) if (same_ci(c, n)) { dup_ = true; break; }
-        if (dup_) continue;
-        if (!i--) { *key = k->lm; *name = n; return true; }
-    }
-    return false;
+    tt::ScopedLock l(k->lock);
+    bool &valid = keys ? k->both_keys_valid : k->both_vals_valid;
+    if (i == 0 || !valid) rebuild_both_locked(k, keys);
+    const auto &cache = keys ? k->both_keys : k->both_vals;
+    if (i >= cache.size()) return false;
+    *key = cache[i].key;
+    *name = cache[i].name;
+    return true;
 }
 HANDLE enum_side(void *h, int flags)
 {
@@ -373,7 +410,8 @@ static WINAPI LONG tt_SHRegEnumUSKeyW(void *h, DWORD i, WCHAR *name, DWORD *len,
         HANDLE k; std::u16string n;
         if (!both_entry(us(h), i, true, &k, &n)) return ERROR_NO_MORE_ITEMS_;
         if (*len <= n.size()) return ERROR_MORE_DATA;
-        memcpy(name, n.c_str(), (n.size() + 1) * 2); *len = (DWORD)n.size();
+        if (name) memcpy(name, n.c_str(), (n.size() + 1) * 2);
+        *len = (DWORD)n.size();
         return ERROR_SUCCESS;
     }
     if (flags != ENUM_DEFAULT && flags != ENUM_HKCU && flags != ENUM_HKLM && flags != ENUM_BOTH) return ERROR_INVALID_FUNCTION_;
@@ -383,12 +421,13 @@ static WINAPI LONG tt_SHRegEnumUSKeyW(void *h, DWORD i, WCHAR *name, DWORD *len,
 static WINAPI LONG tt_SHRegEnumUSKeyA(void *h, DWORD i, char *name, DWORD *len, int flags)
 {
     if (!len) return ERROR_INVALID_PARAMETER;
-    WCHAR b[16384]; DWORD n = 16384;
-    LONG r = tt_SHRegEnumUSKeyW(h, i, b, &n, flags);
+    std::vector<WCHAR> b(16384); DWORD n = (DWORD)b.size();
+    LONG r = tt_SHRegEnumUSKeyW(h, i, b.data(), &n, flags);
     if (r) return r;
-    char *u = tt_w2acp(b, (int)n); DWORD l = (DWORD)strlen(u);
+    char *u = tt_w2acp(b.data(), (int)n); DWORD l = (DWORD)strlen(u);
     if (*len <= l) { free(u); return ERROR_MORE_DATA; }
-    memcpy(name, u, l + 1); *len = l; free(u);
+    if (name) memcpy(name, u, l + 1);
+    *len = l; free(u);
     return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_SHRegEnumUSValueW(void *h, DWORD i, WCHAR *name, DWORD *nlen, DWORD *type, void *data, DWORD *dlen, int flags)
@@ -401,7 +440,8 @@ static WINAPI LONG tt_SHRegEnumUSValueW(void *h, DWORD i, WCHAR *name, DWORD *nl
         if (*nlen <= n.size()) return ERROR_MORE_DATA;
         LONG r = reg_query()(k, (const WCHAR *)n.c_str(), nullptr, type, (BYTE *)data, dlen);
         if (r) return r;
-        memcpy(name, n.c_str(), (n.size() + 1) * 2); *nlen = (DWORD)n.size();
+        if (name) memcpy(name, n.c_str(), (n.size() + 1) * 2);
+        *nlen = (DWORD)n.size();
         return ERROR_SUCCESS;
     }
     if (flags != ENUM_DEFAULT && flags != ENUM_HKCU && flags != ENUM_HKLM) return ERROR_INVALID_FUNCTION_;
@@ -411,17 +451,18 @@ static WINAPI LONG tt_SHRegEnumUSValueW(void *h, DWORD i, WCHAR *name, DWORD *nl
 static WINAPI LONG tt_SHRegEnumUSValueA(void *h, DWORD i, char *name, DWORD *nlen, DWORD *type, void *data, DWORD *dlen, int flags)
 {
     if (!nlen) return ERROR_INVALID_PARAMETER;
-    WCHAR b[16384]; DWORD n = 16384, t = 0, dn = 0;
-    LONG r = tt_SHRegEnumUSValueW(h, i, b, &n, &t, nullptr, &dn, flags);
+    std::vector<WCHAR> b(16384); DWORD n = (DWORD)b.size(), t = 0, dn = 0;
+    LONG r = tt_SHRegEnumUSValueW(h, i, b.data(), &n, &t, nullptr, &dn, flags);
     if (r) return r;
     std::vector<BYTE> d(dn);
-    n = 16384;
-    if ((r = tt_SHRegEnumUSValueW(h, i, b, &n, &t, d.data(), &dn, flags))) return r;
+    n = (DWORD)b.size();
+    if ((r = tt_SHRegEnumUSValueW(h, i, b.data(), &n, &t, d.data(), &dn, flags))) return r;
     d.resize(dn);
     narrow_strings(t, d);
-    char *u = tt_w2acp(b, (int)n); DWORD l = (DWORD)strlen(u);
+    char *u = tt_w2acp(b.data(), (int)n); DWORD l = (DWORD)strlen(u);
     if (*nlen <= l) { free(u); return ERROR_MORE_DATA; }
-    memcpy(name, u, l + 1); *nlen = l; free(u);
+    if (name) memcpy(name, u, l + 1);
+    *nlen = l; free(u);
     if (type) *type = t;
     return copy_out(d, data, dlen);
 }
@@ -431,9 +472,20 @@ static WINAPI LONG tt_SHRegQueryInfoUSKeyW(void *h, DWORD *subs, DWORD *maxsub, 
     static RegQueryInfoKeyW_t info = api<RegQueryInfoKeyW_t>("advapi32", "RegQueryInfoKeyW");
     if (flags == ENUM_BOTH && us(h)) {
         USKey *k = us(h);
-        DWORD ns = 0, nv = 0, ms = 0, mv = 0; HANDLE x; std::u16string n;
-        while (both_entry(k, ns, true, &x, &n)) { if (n.size() > ms) ms = (DWORD)n.size(); ns++; }
-        while (both_entry(k, nv, false, &x, &n)) { if (n.size() > mv) mv = (DWORD)n.size(); nv++; }
+        DWORD ns = 0, nv = 0, ms = 0, mv = 0;
+        {
+            tt::ScopedLock l(k->lock);
+            if (subs || maxsub) {
+                rebuild_both_locked(k, true);
+                ns = (DWORD)k->both_keys.size();
+                for (const auto &e : k->both_keys) if (e.name.size() > ms) ms = (DWORD)e.name.size();
+            }
+            if (vals || maxval) {
+                rebuild_both_locked(k, false);
+                nv = (DWORD)k->both_vals.size();
+                for (const auto &e : k->both_vals) if (e.name.size() > mv) mv = (DWORD)e.name.size();
+            }
+        }
         if (subs) *subs = ns;
         if (maxsub) *maxsub = ms;
         if (vals) *vals = nv;
