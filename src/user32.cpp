@@ -86,7 +86,7 @@ bool tt_user32::key_class(uint16_t qs, UINT msg)
     if (qs & QS_POSTED_) return msg >= 0x0100 && msg <= 0x0109;   /* WM_KEYFIRST..WM_KEYLAST */
     return (qs & QS_KEY_) != 0;
 }
-bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw, uint16_t qs, uint64_t xc)
+bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw, uint16_t qs, uint64_t xc, uint32_t pointer_frame_id)
 {
     queue_ref ref(t);
     struct tt_msgq *q = ref.q;
@@ -119,6 +119,7 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
     q->hw[q->tail] = hw;
     q->qs[q->tail] = qs;
     q->xc[q->tail] = xc;
+    q->pointer_frame_id[q->tail] = pointer_frame_id;
     __atomic_store_n(&q->tail, next, __ATOMIC_RELEASE);
     __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&q->lock);

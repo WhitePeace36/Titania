@@ -237,7 +237,7 @@ static bool range_matches(UINT fmin, UINT fmax, UINT m) { return (!fmin && !fmax
 static void remove_entry(struct tt_msgq *q, int i)
 {
     /* remove entry i, keeping order */
-    for (int j = i; j != q->head; ) { int p = (j + QMAX - 1) % QMAX; q->ring[j] = q->ring[p]; q->hw[j] = q->hw[p]; q->qs[j] = q->qs[p]; q->xc[j] = q->xc[p]; j = p; }
+    for (int j = i; j != q->head; ) { int p = (j + QMAX - 1) % QMAX; q->ring[j] = q->ring[p]; q->hw[j] = q->hw[p]; q->qs[j] = q->qs[p]; q->xc[j] = q->xc[p]; q->pointer_frame_id[j] = q->pointer_frame_id[p]; j = p; }
     q->head = (q->head + 1) % QMAX;
 }
 /* an internal entry left the queue (under q->lock): the class it was reported as is no longer "new"
@@ -301,7 +301,12 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
             *out = *m;
             if (hw) *hw = q->hw[i];
             if (q->xc[i]) key_chars_stash(out, q->xc[i]);   /* for TranslateMessage */
-            if (remove) { remove_entry(q, i); if (c & QS_INTERNAL_) internal_left_locked(q, c); }
+            if (remove) {
+                if ((c & QS_POINTER_) && q->pointer_frame_id[i])
+                    pointer_note_retrieved(q->pointer_frame_id[i], (uint16_t)(out->wParam & 0xFFFFu));
+                remove_entry(q, i);
+                if (c & QS_INTERNAL_) internal_left_locked(q, c);
+            }
             pthread_mutex_unlock(&q->lock);
             return true;
         }

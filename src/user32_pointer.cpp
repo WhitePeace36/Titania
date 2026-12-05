@@ -240,7 +240,6 @@ struct FrameContact {
     POINTER_TYPE_INFO_ data;
     UINT32 cursorId;
     INPUT_TRANSFORM_ transform;
-    LPARAM msgLParam;
 };
 
 struct PointerFrame {
@@ -284,8 +283,25 @@ uint32_t next_cursor_id = 1;
 uint32_t next_frame_id = 1;
 uint32_t next_touch_seq = 1;
 
+__thread uint32_t tls_ptr_frame_id = 0;
+__thread uint16_t tls_ptr_id = 0;
+
 static BOOL no_pointer() { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
 static BOOL no_touch_handle() { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+
+static LONG clamp_i32(int64_t v)
+{
+    if (v > INT32_MAX) return INT32_MAX;
+    if (v < INT32_MIN) return INT32_MIN;
+    return (LONG)v;
+}
+
+static DWORD clamp_u32_pos(int64_t v)
+{
+    if (v <= 0) return 0;
+    if (v > UINT32_MAX) return UINT32_MAX;
+    return (DWORD)v;
+}
 
 static INPUT_TRANSFORM_ identity_transform()
 {
@@ -304,7 +320,8 @@ static void copy_wstr(WCHAR *dst, size_t cap, const char *src)
 static RECT device_display_rect(const PointerDevice &d)
 {
     int mi = d.monitor ? monitor_index(d.monitor) : 0;
-    if (mi < 0) mi = 0;
+    int mc = tt_wl_monitor_count();
+    if (mi < 0 || mi >= mc) mi = 0;
     return monitor_rect(mi);
 }
 
@@ -313,12 +330,13 @@ static void compute_device_rects(const PointerDevice &d, RECT *dev_r, RECT *disp
     RECT dr = device_display_rect(d);
     if (disp_r) *disp_r = dr;
     if (dev_r) {
-        LONG dw = (LONG)d.deviceWidth, dh = (LONG)d.deviceHeight;
+        LONG dw = (d.deviceWidth > 0 && d.deviceWidth <= (ULONG)INT32_MAX) ? (LONG)d.deviceWidth : 0;
+        LONG dh = (d.deviceHeight > 0 && d.deviceHeight <= (ULONG)INT32_MAX) ? (LONG)d.deviceHeight : 0;
         if (dw <= 0 || dh <= 0) {
-            LONG w = dr.right - dr.left; if (w <= 0) w = 1920;
-            LONG h = dr.bottom - dr.top; if (h <= 0) h = 1080;
-            dw = (LONG)(((int64_t)w * HIMETRIC_PER_INCH) / 96);
-            dh = (LONG)(((int64_t)h * HIMETRIC_PER_INCH) / 96);
+            int64_t w = (int64_t)dr.right - (int64_t)dr.left; if (w <= 0) w = 1920;
+            int64_t h = (int64_t)dr.bottom - (int64_t)dr.top; if (h <= 0) h = 1080;
+            dw = clamp_i32((w * HIMETRIC_PER_INCH) / 96);
+            dh = clamp_i32((h * HIMETRIC_PER_INCH) / 96);
         }
         *dev_r = { 0, 0, dw, dh };
     }
@@ -381,13 +399,21 @@ static int find_latest_frame_locked(UINT32 pointerId, DWORD query_type, size_t *
 static void collect_pointer_history_locked(UINT32 pointerId, DWORD query_type, std::vector<const FrameContact *> &out)
 {
     out.clear();
+    DWORD matched_type = 0;
+    HANDLE matched_dev = nullptr;
     for (int fi = (int)frame_ring.size() - 1; fi >= 0 && out.size() < MAX_HISTORY_PER_POINTER; fi--) {
         const auto &f = frame_ring[(size_t)fi];
         for (const auto &c : f.contacts) {
             const POINTER_INFO_ &pi = contact_pinfo(c);
             if (pi.pointerId == pointerId) {
-                if (out.empty() && !type_matches(query_type, pi.pointerType)) return;
-                if (type_matches(query_type, pi.pointerType)) out.push_back(&c);
+                if (out.empty()) {
+                    if (!type_matches(query_type, pi.pointerType)) return;
+                    matched_type = pi.pointerType;
+                    matched_dev = f.sourceDevice;
+                    out.push_back(&c);
+                } else if (pi.pointerType == matched_type && f.sourceDevice == matched_dev) {
+                    out.push_back(&c);
+                }
                 break;
             }
         }
@@ -432,11 +458,33 @@ static void notify_device_change(HANDLE dev, DWORD flag)
     }
 }
 
+static HANDLE alloc_device_handle_locked()
+{
+    for (;;) {
+        uint32_t seq = next_dev_seq++ & 0xFFFFFu;
+        if (!seq) continue;
+        HANDLE h = (HANDLE)(uintptr_t)(0x50440000u | seq);
+        if (!find_device_locked(h)) return h;
+    }
+}
+
+static bool touch_handle_live_locked(HANDLE h)
+{
+    for (const auto &e : touch_handles) if (e.handle == h) return true;
+    return false;
+}
+
 static HANDLE alloc_touch_handle_locked(std::vector<TOUCHINPUT_> &&inputs)
 {
     if (touch_handles.size() >= MAX_TOUCH_HANDLES)
         touch_handles.erase(touch_handles.begin());
-    HANDLE h = (HANDLE)(uintptr_t)(0x54490000u + (next_touch_seq++ & 0xFFFFFu));
+    HANDLE h = nullptr;
+    for (;;) {
+        uint32_t seq = next_touch_seq++ & 0xFFFFFu;
+        if (!seq) continue;
+        h = (HANDLE)(uintptr_t)(0x54490000u | seq);
+        if (!touch_handle_live_locked(h)) break;
+    }
     touch_handles.push_back({ h, std::move(inputs) });
     return h;
 }
@@ -444,9 +492,7 @@ static HANDLE alloc_touch_handle_locked(std::vector<TOUCHINPUT_> &&inputs)
 static bool valid_pointer_flags(UINT32 flags)
 {
     UINT32 action = flags & (POINTER_FLAG_DOWN_ | POINTER_FLAG_UPDATE_ | POINTER_FLAG_UP_);
-    if (!action) return false;
-    if ((flags & POINTER_FLAG_DOWN_) && (flags & POINTER_FLAG_UP_)) return false;
-    return true;
+    return action != 0 && (action & (action - 1)) == 0;
 }
 
 static UINT msg_for_pointer_flags(UINT32 flags)
@@ -471,11 +517,9 @@ static DWORD touch_flags_from_pointer(UINT32 pf)
 static BOOL inject_frame(const PointerDevice &dev_snap, std::vector<POINTER_TYPE_INFO_> &items)
 {
     const UINT32 count = (UINT32)items.size();
-    /* Normalize pointerId == 0 (allowed by MSDN InjectTouchInput examples) to a stable non-zero ID,
-     * validate contacts, and reject duplicate pointerIds within one frame. */
+    /* Validate flags and reject duplicate caller pointerIds within one frame before remapping. */
     for (UINT32 i = 0; i < count; i++) {
-        POINTER_INFO_ &pi = items[i].type == PT_PEN_ ? items[i].penInfo.pointerInfo : items[i].touchInfo.pointerInfo;
-        if (!pi.pointerId) pi.pointerId = 0x8000u;
+        const POINTER_INFO_ &pi = items[i].type == PT_PEN_ ? items[i].penInfo.pointerInfo : items[i].touchInfo.pointerInfo;
         if (!valid_pointer_flags(pi.pointerFlags)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
@@ -488,14 +532,33 @@ static BOOL inject_frame(const PointerDevice &dev_snap, std::vector<POINTER_TYPE
             }
         }
     }
+    /* Pointer ID 0 is invalid on query APIs and pointer ID 1 is reserved for PT_MOUSE on Windows;
+     * remap 0 and 1 deterministically to free synthetic IDs (0x8000..0xFFFF) not used in this frame. */
+    for (UINT32 i = 0; i < count; i++) {
+        POINTER_INFO_ &pi = items[i].type == PT_PEN_ ? items[i].penInfo.pointerInfo : items[i].touchInfo.pointerInfo;
+        if (pi.pointerId <= 1u) {
+            UINT32 cand = 0x8000u + pi.pointerId;
+            for (;;) {
+                bool used = false;
+                for (UINT32 k = 0; k < count; k++) {
+                    if (k == i) continue;
+                    const POINTER_INFO_ &pk = items[k].type == PT_PEN_ ? items[k].penInfo.pointerInfo : items[k].touchInfo.pointerInfo;
+                    if (pk.pointerId == cand) { used = true; break; }
+                }
+                if (!used) break;
+                cand = (cand == 0xFFFFu) ? 0x8000u : (cand + 1u);
+            }
+            pi.pointerId = cand;
+        }
+    }
 
     note_input();
     DWORD now_ms = msg_time();
     uint64_t now_qpc = tt_monotonic_100ns();
     RECT dev_r = {}, disp_r = {};
     compute_device_rects(dev_snap, &dev_r, &disp_r);
-    LONG disp_w = disp_r.right - disp_r.left; if (disp_w <= 0) disp_w = 1920;
-    LONG disp_h = disp_r.bottom - disp_r.top; if (disp_h <= 0) disp_h = 1080;
+    int64_t disp_w = (int64_t)disp_r.right - (int64_t)disp_r.left; if (disp_w <= 0) disp_w = 1920;
+    int64_t disp_h = (int64_t)disp_r.bottom - (int64_t)disp_r.top; if (disp_h <= 0) disp_h = 1080;
 
     /* Hit-test target windows BEFORE acquiring pointer_lock (never call window_from_point under pointer_lock). */
     std::vector<HWND> targets(count, nullptr);
@@ -539,8 +602,10 @@ static BOOL inject_frame(const PointerDevice &dev_snap, std::vector<POINTER_TYPE
             (pi.ptPixelLocation.x != 0 || pi.ptPixelLocation.y != 0))
             pi.ptPixelLocationRaw = pi.ptPixelLocation;
         if (pi.ptHimetricLocation.x == 0 && pi.ptHimetricLocation.y == 0) {
-            pi.ptHimetricLocation.x = (LONG)(((int64_t)(pi.ptPixelLocation.x - disp_r.left) * dev_r.right) / disp_w);
-            pi.ptHimetricLocation.y = (LONG)(((int64_t)(pi.ptPixelLocation.y - disp_r.top) * dev_r.bottom) / disp_h);
+            int64_t dx = (int64_t)pi.ptPixelLocation.x - (int64_t)disp_r.left;
+            int64_t dy = (int64_t)pi.ptPixelLocation.y - (int64_t)disp_r.top;
+            pi.ptHimetricLocation.x = clamp_i32((dx * (int64_t)dev_r.right) / disp_w);
+            pi.ptHimetricLocation.y = clamp_i32((dy * (int64_t)dev_r.bottom) / disp_h);
         }
         if (pi.ptHimetricLocationRaw.x == 0 && pi.ptHimetricLocationRaw.y == 0)
             pi.ptHimetricLocationRaw = pi.ptHimetricLocation;
@@ -551,10 +616,12 @@ static BOOL inject_frame(const PointerDevice &dev_snap, std::vector<POINTER_TYPE
             if (rcr.left == 0 && rcr.top == 0 && rcr.right == 0 && rcr.bottom == 0) rcr = rc;
         }
 
-        /* Count existing history entries for this pointerId so historyCount is accurate. */
+        /* Count existing history entries for this pointerId on the same device/type so historyCount is accurate. */
         UINT32 hist = 1;
         for (int fi = (int)frame_ring.size() - 1; fi >= 0 && hist < MAX_HISTORY_PER_POINTER; fi--) {
-            for (const auto &oldc : frame_ring[(size_t)fi].contacts) {
+            const auto &oldf = frame_ring[(size_t)fi];
+            if (oldf.sourceDevice != dev_snap.handle) continue;
+            for (const auto &oldc : oldf.contacts) {
                 const POINTER_INFO_ &opi = contact_pinfo(oldc);
                 if (opi.pointerId == pi.pointerId && opi.pointerType == pi.pointerType) { hist++; break; }
             }
@@ -565,12 +632,12 @@ static BOOL inject_frame(const PointerDevice &dev_snap, std::vector<POINTER_TYPE
         if (fc.data.type == PT_PEN_ && (fc.data.penInfo.penFlags & PEN_FLAG_ERASER_) && dev_snap.cursorCount > 1)
             fc.cursorId = dev_snap.startingCursorId + 1;
         fc.transform = identity_transform();
-        fc.msgLParam = (LPARAM)(((uint32_t)(uint16_t)(int16_t)pi.ptPixelLocation.y << 16) |
-                                (uint32_t)(uint16_t)(int16_t)pi.ptPixelLocation.x);
 
         if (pi.hwndTarget) {
             WPARAM wp = (WPARAM)(((uint32_t)(pi.pointerFlags & 0xFFFFu) << 16) | (uint32_t)(pi.pointerId & 0xFFFFu));
-            ptr_msgs.push_back({ pi.hwndTarget, msg_for_pointer_flags(pi.pointerFlags), wp, fc.msgLParam });
+            LPARAM lp = (LPARAM)(((uint32_t)(uint16_t)pi.ptPixelLocation.y << 16) |
+                                 (uint32_t)(uint16_t)pi.ptPixelLocation.x);
+            ptr_msgs.push_back({ pi.hwndTarget, msg_for_pointer_flags(pi.pointerFlags), wp, lp });
         }
         frame.contacts.push_back(fc);
     }
@@ -591,14 +658,14 @@ static BOOL inject_frame(const PointerDevice &dev_snap, std::vector<POINTER_TYPE
             if (already) continue;
             seen_hw.push_back(h);
             tt_window *w = tt_window_get(h);
-            if (!w || !(w->touch & TOUCH_REGISTERED)) continue;
+            if (!w || !(__atomic_load_n(&w->touch, __ATOMIC_ACQUIRE) & TOUCH_REGISTERED)) continue;
             std::vector<TOUCHINPUT_> tis;
             for (const auto &c : stored) {
                 const POINTER_TOUCH_INFO_ &pti = c.data.touchInfo;
                 if (pti.pointerInfo.hwndTarget != h) continue;
                 TOUCHINPUT_ ti = {};
-                ti.x = pti.pointerInfo.ptPixelLocation.x * 100;
-                ti.y = pti.pointerInfo.ptPixelLocation.y * 100;
+                ti.x = clamp_i32((int64_t)pti.pointerInfo.ptPixelLocation.x * 100);
+                ti.y = clamp_i32((int64_t)pti.pointerInfo.ptPixelLocation.y * 100);
                 ti.hSource = pti.pointerInfo.sourceDevice;
                 ti.dwID = pti.pointerInfo.pointerId;
                 ti.dwFlags = touch_flags_from_pointer(pti.pointerInfo.pointerFlags);
@@ -606,10 +673,10 @@ static BOOL inject_frame(const PointerDevice &dev_snap, std::vector<POINTER_TYPE
                 ti.dwTime = pti.pointerInfo.dwTime;
                 if (pti.touchMask & TOUCH_MASK_CONTACTAREA_) {
                     ti.dwMask |= TOUCHINPUTMASKF_CONTACTAREA_;
-                    LONG cw = pti.rcContact.right - pti.rcContact.left;
-                    LONG ch = pti.rcContact.bottom - pti.rcContact.top;
-                    ti.cxContact = (DWORD)(cw > 0 ? cw * 100 : 0);
-                    ti.cyContact = (DWORD)(ch > 0 ? ch * 100 : 0);
+                    int64_t cw = (int64_t)pti.rcContact.right - (int64_t)pti.rcContact.left;
+                    int64_t ch = (int64_t)pti.rcContact.bottom - (int64_t)pti.rcContact.top;
+                    ti.cxContact = clamp_u32_pos(cw > 0 ? cw * 100 : 0);
+                    ti.cyContact = clamp_u32_pos(ch > 0 ? ch * 100 : 0);
                 }
                 tis.push_back(ti);
             }
@@ -625,11 +692,12 @@ static BOOL inject_frame(const PointerDevice &dev_snap, std::vector<POINTER_TYPE
     /* Post messages outside pointer_lock so we never hold pointer_lock across queue locks. */
     for (const auto &pm : ptr_msgs) {
         if (tt_window *w = tt_window_get(pm.hwnd))
-            queue_post(w->thread, pm.hwnd, pm.msg, pm.wp, pm.lp, false, QS_POINTER_);
+            queue_post(w->thread, pm.hwnd, pm.msg, pm.wp, pm.lp, false, QS_POINTER_, 0, fid);
     }
     for (const auto &tm : touch_msgs) {
-        if (tt_window *w = tt_window_get(tm.hwnd))
-            queue_post(w->thread, tm.hwnd, WM_TOUCH_, (WPARAM)(tm.count & 0xFFFFu), (LPARAM)tm.hTouch, false, QS_TOUCH_);
+        tt_window *w = tt_window_get(tm.hwnd);
+        if (!w || !queue_post(w->thread, tm.hwnd, WM_TOUCH_, (WPARAM)(tm.count & 0xFFFFu), (LPARAM)tm.hTouch, false, QS_TOUCH_))
+            pointer_defwndproc_touch((LPARAM)tm.hTouch);
     }
     return TRUE;
 }
@@ -713,29 +781,61 @@ static BOOL query_pointer_frame_history(UINT32 id, DWORD query_type, UINT32 *ent
     UINT32 ecap = 0, pcap = 0;
     memcpy(&ecap, entriesCount, sizeof ecap);
     memcpy(&pcap, pointerCount, sizeof pcap);
-    if ((ecap && pcap) && !out) return no_pointer();
+    if ((ecap || pcap) && !out) return no_pointer();
 
     pthread_mutex_lock(&pointer_lock);
     size_t ci = 0;
     int latest_fi = find_latest_frame_locked(id, query_type, &ci);
     if (latest_fi < 0) { pthread_mutex_unlock(&pointer_lock); return no_pointer(); }
-    HANDLE src_dev = frame_ring[(size_t)latest_fi].sourceDevice;
+    const PointerFrame &latest = frame_ring[(size_t)latest_fi];
+    HANDLE src_dev = latest.sourceDevice;
+    DWORD target_type = (query_type == PT_POINTER_) ? contact_pinfo(latest.contacts[ci]).pointerType : query_type;
 
-    /* Collect matching frames from newest to oldest for this device/type, bounded by MAX_HISTORY_PER_POINTER. */
-    std::vector<const PointerFrame *> frames;
-    UINT32 max_ptrs = 0;
-    for (int fi = latest_fi; fi >= 0 && frames.size() < MAX_HISTORY_PER_POINTER; fi--) {
+    /* Capture frames[0]'s ordered pointer-ID set so every history row matches the exact same
+     * set of pointers (including `id`) and columns stay aligned across rows. */
+    std::vector<UINT32> ref_ids;
+    std::vector<const FrameContact *> row0;
+    ref_ids.reserve(latest.contacts.size());
+    row0.reserve(latest.contacts.size());
+    for (const auto &c : latest.contacts) {
+        const POINTER_INFO_ &pi = contact_pinfo(c);
+        if (type_matches(query_type, pi.pointerType) && pi.pointerType == target_type) {
+            ref_ids.push_back(pi.pointerId);
+            row0.push_back(&c);
+        }
+    }
+    UINT32 max_ptrs = (UINT32)ref_ids.size();
+
+    std::vector<std::vector<const FrameContact *>> rows;
+    rows.push_back(std::move(row0));
+    for (int fi = latest_fi - 1; fi >= 0 && rows.size() < MAX_HISTORY_PER_POINTER; fi--) {
         const auto &f = frame_ring[(size_t)fi];
         if (f.sourceDevice != src_dev) continue;
         UINT32 cnt = 0;
-        for (const auto &c : f.contacts)
-            if (type_matches(query_type, contact_pinfo(c).pointerType)) cnt++;
-        if (!cnt) continue;
-        if (frames.empty()) max_ptrs = cnt;
-        else if (cnt != max_ptrs) break;   /* Windows frame history stops when pointer set cardinality changes */
-        frames.push_back(&f);
+        for (const auto &c : f.contacts) {
+            const POINTER_INFO_ &pi = contact_pinfo(c);
+            if (type_matches(query_type, pi.pointerType) && pi.pointerType == target_type) cnt++;
+        }
+        if (cnt != max_ptrs) break;
+        std::vector<const FrameContact *> row;
+        row.reserve(max_ptrs);
+        bool all_found = true;
+        for (UINT32 want_id : ref_ids) {
+            const FrameContact *found = nullptr;
+            for (const auto &c : f.contacts) {
+                const POINTER_INFO_ &pi = contact_pinfo(c);
+                if (pi.pointerId == want_id && type_matches(query_type, pi.pointerType) && pi.pointerType == target_type) {
+                    found = &c;
+                    break;
+                }
+            }
+            if (!found) { all_found = false; break; }
+            row.push_back(found);
+        }
+        if (!all_found) break;
+        rows.push_back(std::move(row));
     }
-    UINT32 avail_entries = (UINT32)frames.size();
+    UINT32 avail_entries = (UINT32)rows.size();
     if (!out) {
         pthread_mutex_unlock(&pointer_lock);
         memcpy(entriesCount, &avail_entries, sizeof avail_entries);
@@ -752,12 +852,8 @@ static BOOL query_pointer_frame_history(UINT32 id, DWORD query_type, UINT32 *ent
     UINT32 nentries = ecap < avail_entries ? ecap : avail_entries;
     size_t esz = elem_size_for(query_type);
     for (UINT32 e = 0; e < nentries; e++) {
-        UINT32 col = 0;
-        for (const auto &c : frames[e]->contacts) {
-            if (!type_matches(query_type, contact_pinfo(c).pointerType)) continue;
-            copy_contact_to_buf(c, query_type, (uint8_t *)out + ((size_t)e * max_ptrs + col) * esz);
-            col++;
-        }
+        for (UINT32 col = 0; col < max_ptrs; col++)
+            copy_contact_to_buf(*rows[e][col], query_type, (uint8_t *)out + ((size_t)e * max_ptrs + col) * esz);
     }
     pthread_mutex_unlock(&pointer_lock);
     memcpy(entriesCount, &avail_entries, sizeof avail_entries);
@@ -770,19 +866,22 @@ static void build_device_properties(const PointerDevice &d, std::vector<POINTER_
     props.clear();
     RECT dev_r = {}, disp_r = {};
     compute_device_rects(d, &dev_r, &disp_r);
-    LONG dw = disp_r.right - disp_r.left; if (dw <= 0) dw = 1920;
-    LONG dh = disp_r.bottom - disp_r.top; if (dh <= 0) dh = 1080;
-    /* X, Y (Generic Desktop 0x01: 0x30, 0x31), Contact ID (Digitizer 0x0D: 0x51), Tip Pressure (0x0D: 0x30) */
-    props.push_back({ 0, dw, 0, dev_r.right, 0x11u, 0x0Eu, 0x01, 0x30 });
-    props.push_back({ 0, dh, 0, dev_r.bottom, 0x11u, 0x0Eu, 0x01, 0x31 });
+    int64_t dw64 = (int64_t)disp_r.right - (int64_t)disp_r.left;
+    int64_t dh64 = (int64_t)disp_r.bottom - (int64_t)disp_r.top;
+    LONG dw = dw64 > 0 ? clamp_i32(dw64) : 1920;
+    LONG dh = dh64 > 0 ? clamp_i32(dh64) : 1080;
+    /* X, Y (Generic Desktop 0x01: 0x30, 0x31), Contact ID (Digitizer 0x0D: 0x51), Tip Pressure (0x0D: 0x30).
+     * HID unit 0x11 (cm) with exponent 0x0D (-3) encodes 10^-3 cm = 0.01 mm (HIMETRIC). */
+    props.push_back({ 0, dw, 0, dev_r.right, 0x11u, 0x0Du, 0x01, 0x30 });
+    props.push_back({ 0, dh, 0, dev_r.bottom, 0x11u, 0x0Du, 0x01, 0x31 });
     props.push_back({ 0, (int32_t)d.maxContacts, 0, (int32_t)d.maxContacts, 0, 0, 0x0D, 0x51 });
     props.push_back({ 0, 1024, 0, 1024, 0, 0, 0x0D, 0x30 });
     if (d.pointerType == PT_PEN_) {
         props.push_back({ -90, 90, -90, 90, 0x14u, 0, 0x0D, 0x3D });   /* X Tilt */
         props.push_back({ -90, 90, -90, 90, 0x14u, 0, 0x0D, 0x3E });   /* Y Tilt */
     } else {
-        props.push_back({ 0, dw, 0, dev_r.right, 0x11u, 0x0Eu, 0x0D, 0x48 });   /* Width */
-        props.push_back({ 0, dh, 0, dev_r.bottom, 0x11u, 0x0Eu, 0x0D, 0x49 });  /* Height */
+        props.push_back({ 0, dw, 0, dev_r.right, 0x11u, 0x0Du, 0x0D, 0x48 });   /* Width */
+        props.push_back({ 0, dh, 0, dev_r.bottom, 0x11u, 0x0Du, 0x0D, 0x49 });  /* Height */
     }
 }
 
@@ -818,6 +917,12 @@ void tt_user32::pointer_defwndproc_touch(LPARAM lp)
         }
     }
     pthread_mutex_unlock(&pointer_lock);
+}
+
+void tt_user32::pointer_note_retrieved(uint32_t frame_id, uint16_t pointer_id)
+{
+    tls_ptr_frame_id = frame_id;
+    tls_ptr_id = pointer_id;
 }
 
 /* ---- Mouse-in-Pointer ---- */
@@ -979,6 +1084,11 @@ static WINAPI BOOL tt_RegisterPointerDeviceNotifications(HWND h, BOOL notifyRang
 static WINAPI BOOL tt_GetPointerType(UINT32 id, DWORD *type)
 {
     if (!id || !type) return no_pointer();
+    if (id == 1) {
+        DWORD m = PT_MOUSE_;
+        memcpy(type, &m, sizeof m);
+        return TRUE;
+    }
     pthread_mutex_lock(&pointer_lock);
     size_t ci = 0;
     int fi = find_latest_frame_locked(id, PT_POINTER_, &ci);
@@ -989,11 +1099,6 @@ static WINAPI BOOL tt_GetPointerType(UINT32 id, DWORD *type)
         return TRUE;
     }
     pthread_mutex_unlock(&pointer_lock);
-    if (id == 1) {
-        DWORD m = PT_MOUSE_;
-        memcpy(type, &m, sizeof m);
-        return TRUE;
-    }
     return no_pointer();
 }
 
@@ -1048,17 +1153,22 @@ static WINAPI BOOL tt_GetRawPointerDeviceData(UINT32 pointerId, UINT32 historyCo
     if (!pointerId || !historyCount || !propertiesCount || !pProperties || !pValues) return no_pointer();
     if ((uint64_t)historyCount * propertiesCount > 65536u) return no_pointer();
 
-    std::vector<POINTER_DEVICE_PROPERTY_> props(propertiesCount);
-    memcpy(props.data(), pProperties, propertiesCount * sizeof(POINTER_DEVICE_PROPERTY_));
-
+    /* Validate pointerId and historyCount BEFORE allocating/copying caller property descriptors. */
+    std::vector<FrameContact> snap;
     pthread_mutex_lock(&pointer_lock);
     std::vector<const FrameContact *> hist;
     collect_pointer_history_locked(pointerId, PT_POINTER_, hist);
     if (hist.empty() || historyCount > hist.size()) { pthread_mutex_unlock(&pointer_lock); return no_pointer(); }
+    snap.reserve(historyCount);
+    for (UINT32 h = 0; h < historyCount; h++) snap.push_back(*hist[h]);
+    pthread_mutex_unlock(&pointer_lock);
+
+    std::vector<POINTER_DEVICE_PROPERTY_> props(propertiesCount);
+    memcpy(props.data(), pProperties, propertiesCount * sizeof(POINTER_DEVICE_PROPERTY_));
 
     std::vector<LONG> vals((size_t)historyCount * propertiesCount, 0);
     for (UINT32 h = 0; h < historyCount; h++) {
-        const FrameContact &c = *hist[h];
+        const FrameContact &c = snap[h];
         const POINTER_INFO_ &pi = contact_pinfo(c);
         for (UINT32 p = 0; p < propertiesCount; p++) {
             LONG v = 0;
@@ -1071,13 +1181,12 @@ static WINAPI BOOL tt_GetRawPointerDeviceData(UINT32 pointerId, UINT32 historyCo
             else if (page == 0x0D && usage == 0x3D && c.data.type == PT_PEN_) v = c.data.penInfo.tiltX;
             else if (page == 0x0D && usage == 0x3E && c.data.type == PT_PEN_) v = c.data.penInfo.tiltY;
             else if (page == 0x0D && usage == 0x48 && c.data.type == PT_TOUCH_)
-                v = c.data.touchInfo.rcContactRaw.right - c.data.touchInfo.rcContactRaw.left;
+                v = clamp_i32((int64_t)c.data.touchInfo.rcContactRaw.right - (int64_t)c.data.touchInfo.rcContactRaw.left);
             else if (page == 0x0D && usage == 0x49 && c.data.type == PT_TOUCH_)
-                v = c.data.touchInfo.rcContactRaw.bottom - c.data.touchInfo.rcContactRaw.top;
+                v = clamp_i32((int64_t)c.data.touchInfo.rcContactRaw.bottom - (int64_t)c.data.touchInfo.rcContactRaw.top);
             vals[(size_t)h * propertiesCount + p] = v;
         }
     }
-    pthread_mutex_unlock(&pointer_lock);
     memcpy(pValues, vals.data(), vals.size() * sizeof(LONG));
     return TRUE;
 }
@@ -1085,39 +1194,35 @@ static WINAPI BOOL tt_GetRawPointerDeviceData(UINT32 pointerId, UINT32 historyCo
 static WINAPI BOOL tt_SkipPointerFrameMessages(UINT32 pointerId)
 {
     if (!pointerId) return no_pointer();
-    struct SkipTarget { uint16_t id; LPARAM lp; bool skipped; };
-    std::vector<SkipTarget> targets;
+    uint32_t target_fid = 0;
+    if (tls_ptr_frame_id && pointerId == (UINT32)tls_ptr_id) {
+        target_fid = tls_ptr_frame_id;
+    } else {
+        pthread_mutex_lock(&pointer_lock);
+        size_t ci = 0;
+        int fi = find_latest_frame_locked(pointerId, PT_POINTER_, &ci);
+        if (fi >= 0) target_fid = frame_ring[(size_t)fi].frameId;
+        pthread_mutex_unlock(&pointer_lock);
+        if (!target_fid) return no_pointer();
+    }
 
-    pthread_mutex_lock(&pointer_lock);
-    size_t ci = 0;
-    int fi = find_latest_frame_locked(pointerId, PT_POINTER_, &ci);
-    if (fi < 0) { pthread_mutex_unlock(&pointer_lock); return no_pointer(); }
-    const auto &f = frame_ring[(size_t)fi];
-    targets.reserve(f.contacts.size());
-    for (const auto &c : f.contacts)
-        targets.push_back({ (uint16_t)(contact_pinfo(c).pointerId & 0xFFFFu), c.msgLParam, false });
-    pthread_mutex_unlock(&pointer_lock);
-
-    /* Remove unretrieved WM_POINTER* messages belonging to this frame from the calling thread's queue. */
+    /* Remove only unretrieved WM_POINTER* messages tagged with this exact frameId from the calling thread's queue. */
     struct tt_msgq *q = queue_of(tt_ensure_thread());
     pthread_mutex_lock(&q->lock);
     int w = q->head;
     bool any_ptr = false;
     for (int r = q->head; r != q->tail; r = (r + 1) % QMAX) {
         bool keep = true;
-        if (q->qs[r] == QS_POINTER_ && q->ring[r].message >= WM_NCPOINTERUPDATE_ && q->ring[r].message <= WM_POINTERHWHEEL_) {
-            uint16_t mid = (uint16_t)LOWORD_(q->ring[r].wParam);
-            for (auto &t : targets) {
-                if (!t.skipped && t.id == mid && t.lp == q->ring[r].lParam) {
-                    t.skipped = true;
-                    keep = false;
-                    break;
-                }
-            }
+        if ((q->qs[r] & QS_POINTER_) && q->pointer_frame_id[r] == target_fid &&
+            q->ring[r].message >= WM_NCPOINTERUPDATE_ && q->ring[r].message <= WM_POINTERHWHEEL_) {
+            keep = false;
         }
         if (keep) {
-            if (q->qs[r] == QS_POINTER_) any_ptr = true;
-            if (w != r) { q->ring[w] = q->ring[r]; q->hw[w] = q->hw[r]; q->qs[w] = q->qs[r]; q->xc[w] = q->xc[r]; }
+            if (q->qs[r] & QS_POINTER_) any_ptr = true;
+            if (w != r) {
+                q->ring[w] = q->ring[r]; q->hw[w] = q->hw[r]; q->qs[w] = q->qs[r];
+                q->xc[w] = q->xc[r]; q->pointer_frame_id[w] = q->pointer_frame_id[r];
+            }
             w = (w + 1) % QMAX;
         }
     }
@@ -1136,7 +1241,7 @@ static WINAPI BOOL tt_InitializeTouchInjection(UINT32 maxCount, DWORD dwMode)
 
     pthread_mutex_lock(&pointer_lock);
     if (!touch_inj_ready) {
-        touch_inj_dev.handle = (HANDLE)(uintptr_t)(0x50440000u + (next_dev_seq++ & 0xFFFFFu));
+        touch_inj_dev.handle = alloc_device_handle_locked();
         touch_inj_dev.startingCursorId = next_cursor_id++;
     }
     touch_inj_dev.pointerType = PT_TOUCH_;
@@ -1188,10 +1293,11 @@ static HANDLE create_synthetic_device_common(DWORD pointerType, ULONG maxCount, 
     if (pointerType == PT_TOUCH_) {
         if (!maxCount || maxCount > MAX_TOUCH_COUNT_) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     } else if (pointerType == PT_PEN_) {
-        if (!maxCount || maxCount > MAX_TOUCH_COUNT_) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+        if (maxCount != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     } else if (v2 && pointerType == PT_TOUCHPAD_) {
         if (!maxCount || maxCount > MAX_TOUCHPAD_COUNT_) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-        if (feedbackMode != POINTER_FEEDBACK_NONE_ || hMonitor != nullptr || !devW || !devH) {
+        if (feedbackMode != POINTER_FEEDBACK_NONE_ || hMonitor != nullptr ||
+            !(options & SDCO_PHYSICAL_SIZE_) || !devW || !devH) {
             tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
         }
     } else {
@@ -1204,11 +1310,20 @@ static HANDLE create_synthetic_device_common(DWORD pointerType, ULONG maxCount, 
     if (options & ~(SDCO_PHYSICAL_SIZE_ | SDCO_TOUCHPAD_GESTURE_ONLY_)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
+    if ((options & SDCO_TOUCHPAD_GESTURE_ONLY_) && pointerType != PT_TOUCHPAD_) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+    }
     if ((options & SDCO_PHYSICAL_SIZE_) && (!devW || !devH)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
     }
-    if (hMonitor && monitor_index(hMonitor) < 0) {
+    if (devW > (ULONG)INT32_MAX || devH > (ULONG)INT32_MAX) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+    }
+    if (hMonitor) {
+        int mi = monitor_index(hMonitor);
+        if (mi < 0 || mi >= tt_wl_monitor_count()) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr;
+        }
     }
 
     pthread_mutex_lock(&pointer_lock);
@@ -1218,7 +1333,7 @@ static HANDLE create_synthetic_device_common(DWORD pointerType, ULONG maxCount, 
         return nullptr;
     }
     PointerDevice d = {};
-    d.handle = (HANDLE)(uintptr_t)(0x50440000u + (next_dev_seq++ & 0xFFFFFu));
+    d.handle = alloc_device_handle_locked();
     d.pointerType = pointerType;
     d.deviceType = pointerType == PT_PEN_ ? POINTER_DEVICE_TYPE_EXTERNAL_PEN_ :
                    pointerType == PT_TOUCHPAD_ ? POINTER_DEVICE_TYPE_TOUCH_PAD_ : POINTER_DEVICE_TYPE_TOUCH_;
@@ -1299,7 +1414,7 @@ static WINAPI BOOL tt_RegisterTouchWindow(HWND h, ULONG flags)
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (flags & ~3u /* TWF_FINETOUCH | TWF_WANTPALM */) return no_pointer();
-    w->touch = (uint8_t)(TOUCH_REGISTERED | flags);
+    __atomic_store_n(&w->touch, (uint8_t)(TOUCH_REGISTERED | flags), __ATOMIC_RELEASE);
     return TRUE;
 }
 
@@ -1307,14 +1422,14 @@ static WINAPI BOOL tt_UnregisterTouchWindow(HWND h)
 {
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    w->touch = 0;
+    __atomic_store_n(&w->touch, (uint8_t)0, __ATOMIC_RELEASE);
     return TRUE;
 }
 
 static WINAPI BOOL tt_IsTouchWindow(HWND h, ULONG *flags)
 {
     tt_window *w = tt_window_get(h);
-    uint8_t t = w ? w->touch : 0;
+    uint8_t t = w ? __atomic_load_n(&w->touch, __ATOMIC_ACQUIRE) : 0;
     if (flags) { ULONG f = t & ~TOUCH_REGISTERED; memcpy(flags, &f, sizeof f); }
     return t != 0;
 }
@@ -1426,7 +1541,7 @@ static WINAPI HWND tt_WindowFromPhysicalPoint(POINT pt)
         if (p0) {
             for (int i = 0; i < n; i++) {
                 tt_monitor *m = tt_wl_monitor(i);
-                if (!m || m->scale == 1.0) continue;
+                if (!m || m->scale <= 0.0 || m->scale == 1.0) continue;
                 long lx = m->x - p0->x, ly = m->y - p0->y;
                 long px = lround(lx * m->scale), py = lround(ly * m->scale);
                 long pw = lround((double)monitor_w(m) * m->scale), ph = lround((double)monitor_h(m) * m->scale);

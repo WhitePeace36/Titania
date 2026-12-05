@@ -161,6 +161,7 @@ struct tt_msgq {
     uint8_t hw[QMAX];          /* 1: mouse input still to be hit-tested (WM_NCHITTEST) when retrieved */
     uint16_t qs[QMAX];         /* the entry's QS_* class: posted (QS_POSTMESSAGE | QS_ALLPOSTMESSAGE) or input */
     uint64_t xc[QMAX];         /* a key-down's characters for TranslateMessage (key_chars_pack), 0: none */
+    uint32_t pointer_frame_id[QMAX]; /* pointer frameId for QS_POINTER_ entries (0 for non-pointer messages) */
     int head, tail;
     uint32_t changed;          /* QS_* bits that arrived since GetQueueStatus / PeekMessage last looked (GetQueueStatus' high word) */
     uint64_t timers_seen;      /* timers due before this time (ms) were reported in `changed` already */
@@ -280,6 +281,7 @@ bool hit_test_input(MSG *m, bool remove);
 void hotkeys_window_destroyed(HWND h);
 void pointer_window_destroyed(HWND h);
 void pointer_defwndproc_touch(LPARAM lp);
+void pointer_note_retrieved(uint32_t frame_id, uint16_t pointer_id);
 bool hwnd_matches(HWND filter, HWND h);
 extern ULONG_PTR injected_extra;
 extern __thread bool in_send_input;
@@ -325,7 +327,7 @@ void put(std::vector<uint8_t> &v, const void *p, size_t n);
 uint32_t qs_report(uint16_t qs);
 bool queue_input(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw = false, uint64_t xc = 0);
 struct tt_msgq *queue_of(tt_thread *t);
-bool queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw = false, uint16_t qs = 0, uint64_t xc = 0);
+bool queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw = false, uint16_t qs = 0, uint64_t xc = 0, uint32_t pointer_frame_id = 0);
 bool queue_sent(tt_thread *t, tt_sent *s);
 extern int queues_live;
 bool raw_get(HANDLE h, RAWINPUT *out);
