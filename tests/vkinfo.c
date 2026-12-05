@@ -482,6 +482,60 @@ static void test_pnext_and_discriminants(VkInstance inst, VkPhysicalDevice pd, i
     }
 }
 
+/* Exercise both single-ICD multi-device direct dispatch (two devices on the same GPU) and
+ * multi-ICD downgrade (when multiple physical devices/ICDs are present) across hot commands
+ * such as vkAllocateDescriptorSets, plus surviving vkDestroyDevice of the first device. */
+static void test_multi_device_dispatch_pair(VkInstance inst, VkPhysicalDevice pd0, VkPhysicalDevice pd1)
+{
+    LOAD(inst, vkCreateDevice); LOAD(inst, vkGetDeviceProcAddr);
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, 0, 1, &prio };
+    VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, 1, &qci, 0, NULL, 0, NULL, NULL };
+    VkDevice d0 = VK_NULL_HANDLE, d1 = VK_NULL_HANDLE;
+    if (vkCreateDevice(pd0, &dci, NULL, &d0) != VK_SUCCESS) return;
+    if (vkCreateDevice(pd1, &dci, NULL, &d1) != VK_SUCCESS) {
+        PFN_vkDestroyDevice dd0 = (PFN_vkDestroyDevice)vkGetDeviceProcAddr(d0, "vkDestroyDevice");
+        if (dd0) dd0(d0, NULL);
+        return;
+    }
+    PFN_vkCreateDescriptorPool cdp0 = (PFN_vkCreateDescriptorPool)vkGetDeviceProcAddr(d0, "vkCreateDescriptorPool");
+    PFN_vkCreateDescriptorPool cdp1 = (PFN_vkCreateDescriptorPool)vkGetDeviceProcAddr(d1, "vkCreateDescriptorPool");
+    PFN_vkCreateDescriptorSetLayout cdsl0 = (PFN_vkCreateDescriptorSetLayout)vkGetDeviceProcAddr(d0, "vkCreateDescriptorSetLayout");
+    PFN_vkCreateDescriptorSetLayout cdsl1 = (PFN_vkCreateDescriptorSetLayout)vkGetDeviceProcAddr(d1, "vkCreateDescriptorSetLayout");
+    PFN_vkAllocateDescriptorSets ads0 = (PFN_vkAllocateDescriptorSets)vkGetDeviceProcAddr(d0, "vkAllocateDescriptorSets");
+    PFN_vkAllocateDescriptorSets ads1 = (PFN_vkAllocateDescriptorSets)vkGetDeviceProcAddr(d1, "vkAllocateDescriptorSets");
+    PFN_vkDestroyDescriptorPool ddp0 = (PFN_vkDestroyDescriptorPool)vkGetDeviceProcAddr(d0, "vkDestroyDescriptorPool");
+    PFN_vkDestroyDescriptorPool ddp1 = (PFN_vkDestroyDescriptorPool)vkGetDeviceProcAddr(d1, "vkDestroyDescriptorPool");
+    PFN_vkDestroyDescriptorSetLayout ddsl0 = (PFN_vkDestroyDescriptorSetLayout)vkGetDeviceProcAddr(d0, "vkDestroyDescriptorSetLayout");
+    PFN_vkDestroyDescriptorSetLayout ddsl1 = (PFN_vkDestroyDescriptorSetLayout)vkGetDeviceProcAddr(d1, "vkDestroyDescriptorSetLayout");
+    PFN_vkDestroyDevice dd0 = (PFN_vkDestroyDevice)vkGetDeviceProcAddr(d0, "vkDestroyDevice");
+    PFN_vkDestroyDevice dd1 = (PFN_vkDestroyDevice)vkGetDeviceProcAddr(d1, "vkDestroyDevice");
+    CHECKT(cdp0 && cdp1 && cdsl0 && cdsl1 && ads0 && ads1 && ddp0 && ddp1 && ddsl0 && ddsl1 && dd0 && dd1);
+    if (cdp0 && cdp1 && cdsl0 && cdsl1 && ads0 && ads1 && ddp0 && ddp1 && ddsl0 && ddsl1 && dd0 && dd1) {
+        VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4 };
+        VkDescriptorPoolCreateInfo dpci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 4, 1, &ps };
+        VkDescriptorSetLayoutBinding lb = { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL };
+        VkDescriptorSetLayoutCreateInfo dlci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 1, &lb };
+        VkDescriptorPool p0 = VK_NULL_HANDLE, p1 = VK_NULL_HANDLE;
+        VkDescriptorSetLayout l0 = VK_NULL_HANDLE, l1 = VK_NULL_HANDLE;
+        CHECKT(cdp0(d0, &dpci, NULL, &p0) == VK_SUCCESS);
+        CHECKT(cdp1(d1, &dpci, NULL, &p1) == VK_SUCCESS);
+        CHECKT(cdsl0(d0, &dlci, NULL, &l0) == VK_SUCCESS);
+        CHECKT(cdsl1(d1, &dlci, NULL, &l1) == VK_SUCCESS);
+        VkDescriptorSet s0 = VK_NULL_HANDLE, s1 = VK_NULL_HANDLE, s1b = VK_NULL_HANDLE;
+        VkDescriptorSetAllocateInfo ai0 = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, p0, 1, &l0 };
+        VkDescriptorSetAllocateInfo ai1 = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, p1, 1, &l1 };
+        CHECKT(ads0(d0, &ai0, &s0) == VK_SUCCESS && s0 != VK_NULL_HANDLE);
+        CHECKT(ads1(d1, &ai1, &s1) == VK_SUCCESS && s1 != VK_NULL_HANDLE);
+        /* Destroy device 0 and verify device 1 keeps dispatching cleanly */
+        ddsl0(d0, l0, NULL); ddp0(d0, p0, NULL); dd0(d0, NULL); d0 = VK_NULL_HANDLE;
+        CHECKT(ads1(d1, &ai1, &s1b) == VK_SUCCESS && s1b != VK_NULL_HANDLE);
+        ddsl1(d1, l1, NULL); ddp1(d1, p1, NULL); dd1(d1, NULL); d1 = VK_NULL_HANDLE;
+    }
+    if (d0 && dd0) dd0(d0, NULL);
+    if (d1 && dd1) dd1(d1, NULL);
+}
+
 int main(int argc, char **argv) {
     resume_mode = argc > 1 && !strcmp(argv[1], "resume");
     if (!vk_init()) return 1;
@@ -537,7 +591,11 @@ int main(int argc, char **argv) {
         test_luid_and_layers(inst, pds[i], &props[i], have_hw_gpu);
         test_calibration(inst, pds[i], props[i].deviceName);
     }
-    if (nd > 0 && !resume_mode) test_pnext_and_discriminants(inst, pds[0], dbg_utils);
+    if (nd > 0 && !resume_mode) {
+        test_pnext_and_discriminants(inst, pds[0], dbg_utils);
+        test_multi_device_dispatch_pair(inst, pds[0], pds[0]);
+        if (nd > 1) test_multi_device_dispatch_pair(inst, pds[0], pds[1]);
+    }
     printf("vkGetInstanceProcAddr(vkCreateXlibSurfaceKHR) = %p (hidden)\n", (void *)gipa(inst, "vkCreateXlibSurfaceKHR"));
     vkDestroyInstance(inst, NULL);
     if (resume_mode) {

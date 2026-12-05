@@ -1179,8 +1179,10 @@ static void test_condvars(void)
         CHECK(ok && cv_flag);
         join(t);
     }
-    /* WaitOnAddress: bad size, a value that already differs, timeout, a wake */
+    /* WaitOnAddress: NULL pointers, bad size, a value that already differs, timeout, a wake */
     LONG cmp = 0; addr_word = 0;
+    SetLastError(0xdeadbeef); CHECK(!WaitOnAddress(NULL, &cmp, 4, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!WaitOnAddress(&addr_word, NULL, 4, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef); CHECK(!WaitOnAddress(&addr_word, &cmp, 3, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef); CHECK(!WaitOnAddress(&addr_word, &cmp, 16, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
     LONG other = 5;
@@ -1205,6 +1207,8 @@ static void test_condvars(void)
         LARGE_INTEGER tmo; LONG64 word64 = 0, cmp64 = 0;
         addr_word = 0; cmp = 0;
         SetLastError(0xdeadbeef);
+        CHECK(pRtlWaitOnAddress(NULL, &cmp, 4, NULL) == (NTSTATUS)0xC000000D);
+        CHECK(pRtlWaitOnAddress(&addr_word, NULL, 4, NULL) == (NTSTATUS)0xC000000D);
         CHECK(pRtlWaitOnAddress(&addr_word, &cmp, 5, NULL) == (NTSTATUS)0xC000000D);   /* STATUS_INVALID_PARAMETER, also without a timeout */
         CHECK(pRtlWaitOnAddress(&addr_word, &cmp, 0, NULL) == (NTSTATUS)0xC000000D);
         tmo.QuadPart = 0;
@@ -2171,6 +2175,188 @@ static void test_srw_fairness(void)
     CHECK(srw_violations == 0);
 }
 
+/* ------------------------------------------------------------------ WaitOnAddress per-address FIFO, collision isolation, stress, lazy clock */
+struct woa_single_ctx {
+    volatile LONG *word;
+    volatile LONG *ready;
+    volatile LONG *woken;
+};
+static DWORD WINAPI woa_single_waiter(void *p)
+{
+    struct woa_single_ctx *c = (struct woa_single_ctx *)p;
+    LONG zero = 0;
+    InterlockedIncrement(c->ready);
+    BOOL ok = WaitOnAddress(c->word, &zero, sizeof zero, 5000);
+    if (ok) InterlockedIncrement(c->woken);
+    return ok ? 0 : 1;
+}
+struct woa_stress_ctx {
+    volatile LONG jobs;
+    volatile LONG consumed;
+    volatile LONG done;
+    volatile LONG timeouts;
+};
+static DWORD WINAPI woa_stress_worker(void *p)
+{
+    struct woa_stress_ctx *c = (struct woa_stress_ctx *)p;
+    for (;;) {
+        LONG cur = InterlockedCompareExchange(&c->jobs, 0, 0);
+        if (cur > 0) {
+            if (InterlockedCompareExchange(&c->jobs, cur - 1, cur) == cur) {
+                InterlockedIncrement(&c->consumed);
+                continue;
+            }
+            continue;
+        }
+        if (InterlockedCompareExchange(&c->done, 0, 0)) break;
+        LONG zero = 0;
+        if (!WaitOnAddress(&c->jobs, &zero, sizeof zero, 5)) {
+            if (GetLastError() == ERROR_TIMEOUT) InterlockedIncrement(&c->timeouts);
+        }
+    }
+    return 0;
+}
+static DWORD WINAPI woa_term_waiter(void *p)
+{
+    volatile LONG *w = (volatile LONG *)p;
+    LONG zero = 0;
+    return WaitOnAddress(w, &zero, sizeof zero, INFINITE) ? 0 : 1;
+}
+static unsigned woa_bucket_idx(const void *a)
+{
+#ifdef _WIN64
+    unsigned long long x = (unsigned long long)(ULONG_PTR)a;
+    x ^= x >> 17; x *= 0x9E3779B97F4A7C15ULL;
+    return (unsigned)(x >> 54);
+#else
+    unsigned int x = (unsigned int)(ULONG_PTR)a;
+    x ^= x >> 17; x *= 0x9E3779B1U;
+    return (unsigned)(x >> 22);
+#endif
+}
+static void test_wait_on_address_fifo_and_stress(void)
+{
+    /* 1. WakeByAddressSingle must wake strictly 1 of 8 waiting threads (no thundering herd) */
+    volatile LONG single_word = 0, ready = 0, woken = 0;
+    struct woa_single_ctx ctx = { &single_word, &ready, &woken };
+    HANDLE th[8];
+    for (int i = 0; i < 8; i++) th[i] = thread(woa_single_waiter, &ctx);
+    for (int i = 0; i < 500 && InterlockedCompareExchange(&ready, 0, 0) < 8; i++) Sleep(1);
+    Sleep(40);   /* let all 8 enter the bucket queue */
+    CHECK(InterlockedCompareExchange(&woken, 0, 0) == 0);
+    for (int k = 1; k <= 3; k++) {
+        WakeByAddressSingle((void *)&single_word);
+        for (int i = 0; i < 200 && InterlockedCompareExchange(&woken, 0, 0) < k; i++) Sleep(1);
+        Sleep(25);
+        CHECK(InterlockedCompareExchange(&woken, 0, 0) == k);
+    }
+    InterlockedExchange(&single_word, 1);
+    WakeByAddressAll((void *)&single_word);
+    for (int i = 0; i < 8; i++) join(th[i]);
+    CHECK(InterlockedCompareExchange(&woken, 0, 0) == 8);
+
+    /* 2. Hash-colliding addresses in the same bucket must NOT spuriously wake each other */
+    static volatile LONG pool[4096];
+    volatile LONG *addr_a = NULL, *addr_b = NULL;
+    unsigned b0 = woa_bucket_idx((const void *)&pool[0]);
+    for (int i = 1; i < 4096; i++) {
+        if (woa_bucket_idx((const void *)&pool[i]) == b0) { addr_a = &pool[0]; addr_b = &pool[i]; break; }
+    }
+    CHECK(addr_a != NULL && addr_b != NULL && addr_a != addr_b);
+    if (addr_a && addr_b) {
+        *addr_a = 0; *addr_b = 0;
+        volatile LONG ra = 0, wa = 0, rb = 0, wb = 0;
+        struct woa_single_ctx ca = { addr_a, &ra, &wa }, cb = { addr_b, &rb, &wb };
+        HANDLE ta[2], tb[2];
+        for (int i = 0; i < 2; i++) { ta[i] = thread(woa_single_waiter, &ca); tb[i] = thread(woa_single_waiter, &cb); }
+        for (int i = 0; i < 500 && (InterlockedCompareExchange(&ra, 0, 0) < 2 || InterlockedCompareExchange(&rb, 0, 0) < 2); i++) Sleep(1);
+        Sleep(40);
+        WakeByAddressSingle((void *)addr_a);
+        for (int i = 0; i < 200 && InterlockedCompareExchange(&wa, 0, 0) < 1; i++) Sleep(1);
+        Sleep(25);
+        CHECK(InterlockedCompareExchange(&wa, 0, 0) == 1);
+        CHECK(InterlockedCompareExchange(&wb, 0, 0) == 0);
+        WakeByAddressAll((void *)addr_a);
+        for (int i = 0; i < 200 && InterlockedCompareExchange(&wa, 0, 0) < 2; i++) Sleep(1);
+        Sleep(25);
+        CHECK(InterlockedCompareExchange(&wa, 0, 0) == 2);
+        CHECK(InterlockedCompareExchange(&wb, 0, 0) == 0);
+        WakeByAddressAll((void *)addr_b);
+        for (int i = 0; i < 2; i++) { join(ta[i]); join(tb[i]); }
+        CHECK(InterlockedCompareExchange(&wb, 0, 0) == 2);
+    }
+
+    /* 3. TerminateThread on a thread blocked in WaitOnAddress unlinks its stack waiter cleanly */
+    {
+        volatile LONG tw = 0;
+        HANDLE dead = thread(woa_term_waiter, (void *)&tw);
+        Sleep(30);
+        CHECK(TerminateThread(dead, 42));
+        CHECK(WaitForSingleObject(dead, 5000) == WAIT_OBJECT_0);
+        CloseHandle(dead);
+        volatile LONG lr = 0, lw = 0;
+        struct woa_single_ctx lc = { &tw, &lr, &lw };
+        HANDLE live = thread(woa_single_waiter, &lc);
+        for (int i = 0; i < 500 && InterlockedCompareExchange(&lr, 0, 0) < 1; i++) Sleep(1);
+        Sleep(25);
+        InterlockedExchange(&tw, 1);
+        WakeByAddressSingle((void *)&tw);
+        join(live);
+        CHECK(InterlockedCompareExchange(&lw, 0, 0) == 1);
+    }
+
+    /* 4. High-contention 8-thread WaitOnAddress + WakeByAddressSingle/All + timeout stress */
+    {
+        struct woa_stress_ctx sc = { 0, 0, 0, 0 };
+        HANDLE wth[8];
+        for (int i = 0; i < 8; i++) wth[i] = thread(woa_stress_worker, &sc);
+        LONG produced = 0;
+        for (int r = 0; r < 1500; r++) {
+            if ((r & 7) == 0) {
+                InterlockedExchangeAdd(&sc.jobs, 4);
+                produced += 4;
+                WakeByAddressAll((void *)&sc.jobs);
+            } else {
+                InterlockedIncrement(&sc.jobs);
+                produced++;
+                WakeByAddressSingle((void *)&sc.jobs);
+            }
+            if ((r & 63) == 63) Sleep(1);
+        }
+        for (int i = 0; i < 5000 && InterlockedCompareExchange(&sc.consumed, 0, 0) < produced; i++) {
+            WakeByAddressAll((void *)&sc.jobs);
+            Sleep(1);
+        }
+        InterlockedExchange(&sc.done, 1);
+        WakeByAddressAll((void *)&sc.jobs);
+        for (int i = 0; i < 8; i++) join(wth[i]);
+        CHECK(InterlockedCompareExchange(&sc.consumed, 0, 0) == produced);
+    }
+
+    /* 5. Timed WaitForSingleObject / WaitForMultipleObjects accuracy after lazy ms_now() */
+    {
+        HANDLE e1 = CreateEventA(NULL, TRUE, FALSE, NULL);
+        HANDLE e2 = CreateEventA(NULL, TRUE, FALSE, NULL);
+        HANDLE hs[2] = { e1, e2 };
+        DWORD t0 = GetTickCount();
+        CHECK(WaitForSingleObject(e1, 30) == WAIT_TIMEOUT);
+        DWORD dt = GetTickCount() - t0;
+        CHECK(dt >= 20 && dt < 2000);
+        t0 = GetTickCount();
+        CHECK(WaitForMultipleObjects(2, hs, FALSE, 30) == WAIT_TIMEOUT);
+        dt = GetTickCount() - t0;
+        CHECK(dt >= 20 && dt < 2000);
+        SetEvent(e1);
+        t0 = GetTickCount();
+        CHECK(WaitForMultipleObjects(2, hs, TRUE, 30) == WAIT_TIMEOUT);
+        dt = GetTickCount() - t0;
+        CHECK(dt >= 20 && dt < 2000);
+        SetEvent(e2);
+        CHECK(WaitForMultipleObjects(2, hs, TRUE, 5000) == WAIT_OBJECT_0);
+        CloseHandle(e1); CloseHandle(e2);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "objtrace")) return objtrace();
@@ -2194,6 +2380,7 @@ int main(int argc, char **argv)
     test_timer_far_due();
     test_timer_clock_set();
     test_condvars();
+    test_wait_on_address_fifo_and_stress();
     test_srw_fairness();
     test_init_once();
     test_rtl_sync();
