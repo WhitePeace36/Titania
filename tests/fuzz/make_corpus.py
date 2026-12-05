@@ -429,6 +429,97 @@ try:
     m_two = struct.pack("<HBBHHHH", 2, 0x81, 0x80, 0, 1, 0, 0) + dns_rr(dns_labels("A.EXAMPLE."), 1, 1, 90, b"\x01\x02\x03\x05")
     put("dnsapi", "set_compare", b"\x08\x01" + m_one + m_two)
 
+    # ---- cursoricon seeds (byte 0 = mode 0..6, byte 1 = sub/flags)
+    def ci_dib(w, h, bpp, comp=0, pal=b"", xor_rows=b"", and_rows=b"", top_down=False, extra_hdr=b"", clr_used=0):
+        bh = -2 * h if top_down else 2 * h
+        hdr = struct.pack("<IiiHHIIiiII", 40 + len(extra_hdr), w, bh, 1, bpp, comp, 0, 0, 0, clr_used, 0) + extra_hdr
+        return hdr + pal + xor_rows + and_rows
+
+    def ci_ico(typ, entries):
+        hdr = struct.pack("<HHH", 0, typ, len(entries))
+        off = 6 + 16 * len(entries)
+        body = b""
+        for w, h, colors, planes, bpp, payload in entries:
+            hdr += struct.pack("<BBBBHHII", w & 0xFF, h & 0xFF, colors, 0, planes, bpp, len(payload), off + len(body))
+            body += payload
+        return hdr + body
+
+    def ci_riff_chunk(tag, payload):
+        pad = b"\x00" if (len(payload) & 1) else b""
+        return tag + struct.pack("<I", len(payload)) + payload + pad
+
+    dib_32 = ci_dib(4, 4, 32, xor_rows=b"\x10\x20\x30\x80" * 16, and_rows=b"\x00\x00\x00\x00" * 4)
+    dib_24 = ci_dib(3, 2, 24, xor_rows=(b"\xaa\xbb\xcc" * 3 + b"\x00\x00\x00") * 2, and_rows=b"\x00\x00\x00\x00" * 2)
+    dib_8 = ci_dib(4, 2, 8, pal=b"\x00\x00\xff\x00\x00\xff\x00\x00", xor_rows=b"\x00\x01\x01\x00" * 2, and_rows=b"\x80\x00\x00\x00" * 2, clr_used=2)
+    dib_4 = ci_dib(4, 2, 4, pal=b"\x00\x00\x00\x00\xff\xff\xff\x00" * 2, xor_rows=b"\x01\x23\x00\x00" * 2, and_rows=b"\x00\x00\x00\x00" * 2, clr_used=4)
+    dib_1 = ci_dib(4, 2, 1, pal=b"\x00\x00\x00\x00\xff\xff\xff\x00", xor_rows=b"\xf0\x00\x00\x00" * 2, and_rows=b"\x50\x00\x00\x00" * 2, clr_used=2)
+    dib_16_565 = ci_dib(2, 2, 16, comp=3, pal=struct.pack("<III", 0xF800, 0x07E0, 0x001F), xor_rows=struct.pack("<HHHH", 0xF800, 0x07E0, 0x001F, 0xFFFF), and_rows=b"\x00\x00\x00\x00" * 2)
+    dib_32_abf = ci_dib(2, 2, 32, comp=6, extra_hdr=struct.pack("<IIII", 0x000000FF, 0x0000FF00, 0x00FF0000, 0xFF000000), xor_rows=b"\xff\x80\x40\xc0" * 4, and_rows=b"\x00\x00\x00\x00" * 2)
+    dib_topdown = ci_dib(4, 4, 32, xor_rows=b"\x11\x22\x33\xff" * 16, and_rows=b"\x00\x00\x00\x00" * 4, top_down=True)
+    dib_core = struct.pack("<IHHHH", 12, 4, 4, 1, 24) + (b"\x10\x20\x30" * 4) * 2 + b"\x00\x00\x00\x00" * 2
+    dib_core_1 = struct.pack("<IHHHH", 12, 4, 4, 1, 1) + b"\x00\x00\x00\xff\xff\xff" + b"\xa0\x00\x00\x00" * 2 + b"\x50\x00\x00\x00" * 2
+    dib_rle8 = ci_dib(4, 2, 8, comp=1, pal=b"\x00\x00\xff\x00\xff\x00\x00\x00", xor_rows=b"\x04\x01\x00\x00\x04\x00\x00\x01", clr_used=2)
+
+    # Mode 0: .ico / .cur / .ani via from_file_data
+    ico_multi = ci_ico(1, [(4, 4, 0, 1, 32, dib_32), (4, 3, 0, 1, 32, rgba), (4, 2, 2, 1, 1, dib_1)])
+    cur_file = ci_ico(2, [(4, 4, 0, 1, 2, dib_32), (3, 2, 0, 0, 1, dib_24)])
+    anih_af1 = struct.pack("<IIIIIIIII", 36, 2, 3, 0, 0, 0, 1, 10, 3)  # AF_ICON | AF_SEQUENCE
+    anih_af0 = struct.pack("<IIIIIIIII", 36, 2, 2, 0, 0, 0, 1, 6, 0)   # raw DIB frames
+    ani_info_list = ci_riff_chunk(b"LIST", b"INFO" + ci_riff_chunk(b"INAM", b"FuzzAni"))  # odd-length chunk
+    ani_fram_af1 = ci_riff_chunk(b"LIST", b"fram" + ci_riff_chunk(b"icon", cur_file) + ci_riff_chunk(b"icon", ico_multi))
+    ani_body_af1 = b"ACON" + ani_info_list + ci_riff_chunk(b"anih", anih_af1) + ci_riff_chunk(b"rate", struct.pack("<III", 5, 10, 15)) + ci_riff_chunk(b"seq ", struct.pack("<III", 0, 1, 0)) + ani_fram_af1
+    ani_af1 = b"RIFF" + struct.pack("<I", len(ani_body_af1)) + ani_body_af1
+    ani_fram_af0 = ci_riff_chunk(b"LIST", b"fram" + ci_riff_chunk(b"icon", dib_32) + ci_riff_chunk(b"icon", dib_topdown))
+    ani_body_af0 = b"ACON" + ci_riff_chunk(b"anih", anih_af0) + ani_fram_af0
+    ani_af0 = b"RIFF" + struct.pack("<I", len(ani_body_af0)) + ani_body_af0
+
+    put("cursoricon", "ico_multi", b"\x00\x01" + ico_multi)
+    put("cursoricon", "ico_png", b"\x00\x09" + ci_ico(1, [(4, 3, 0, 1, 32, rgba)]))
+    put("cursoricon", "cur_multi", b"\x00\x00" + cur_file)
+    put("cursoricon", "ani_af_icon", b"\x00\x00" + ani_af1)
+    put("cursoricon", "ani_raw_dib", b"\x00\x08" + ani_af0)
+
+    # Mode 1: CreateIconFromResourceEx (DIB, PNG, cursor hotspot, RIFF ACON)
+    put("cursoricon", "res_icon_dib32", b"\x01\x01" + dib_32)
+    put("cursoricon", "res_icon_png", b"\x01\x01" + rgba)
+    put("cursoricon", "res_cur_dib1", b"\x01\x00" + struct.pack("<HH", 1, 1) + dib_1)
+    put("cursoricon", "res_cur_ani", b"\x01\x00" + ani_af1)
+
+    # Mode 2: Direct decode_image / decode_dib (1/4/8/16/24/32 bpp, CORE, top-down, BITFIELDS, RLE8, PNG)
+    put("cursoricon", "dib_1bpp", b"\x02\x22" + dib_1)
+    put("cursoricon", "dib_4bpp", b"\x02\x44" + dib_4)
+    put("cursoricon", "dib_8bpp", b"\x02\x33" + dib_8)
+    put("cursoricon", "dib_16_565", b"\x02\x44" + dib_16_565)
+    put("cursoricon", "dib_24bpp", b"\x02\x22" + dib_24)
+    put("cursoricon", "dib_32_abf", b"\x02\x44" + dib_32_abf)
+    put("cursoricon", "dib_topdown", b"\x02\x44" + dib_topdown)
+    put("cursoricon", "dib_core_24", b"\x02\x22" + dib_core)
+    put("cursoricon", "dib_core_1", b"\x02\x22" + dib_core_1)
+    put("cursoricon", "dib_rle8", b"\x02\x00" + dib_rle8)
+    put("cursoricon", "png_direct", b"\x02\x44" + rgba)
+
+    # Mode 3: Direct ani_parse / from_ani_data
+    put("cursoricon", "ani_direct_af1", b"\x03\x00" + ani_af1)
+    put("cursoricon", "ani_direct_af0", b"\x03\x01" + ani_af0)
+    ani_nested_fram = ci_riff_chunk(b"LIST", b"fram" + ci_riff_chunk(b"icon", ani_af1))
+    ani_nested_body = b"ACON" + ci_riff_chunk(b"anih", anih_af1) + ani_nested_fram
+    ani_nested = b"RIFF" + struct.pack("<I", len(ani_nested_body)) + ani_nested_body
+    put("cursoricon", "ani_nested", b"\x00\x00" + ani_nested)
+
+    # Mode 4: LookupIconIdFromDirectoryEx (RT_GROUP_ICON & RT_GROUP_CURSOR)
+    grp_ico = struct.pack("<HHH", 0, 1, 2) + struct.pack("<BBBBHHIH", 16, 16, 0, 0, 1, 32, 100, 1) + struct.pack("<BBBBHHIH", 32, 32, 0, 0, 1, 32, 200, 2)
+    grp_cur = struct.pack("<HHH", 0, 2, 2) + struct.pack("<HHHHIH", 16, 32, 1, 1, 100, 10) + struct.pack("<HHHHIH", 32, 64, 1, 32, 200, 20)
+    put("cursoricon", "dir_icon", b"\x04\x01" + grp_ico)
+    put("cursoricon", "dir_cursor", b"\x04\x00" + grp_cur)
+
+    # Mode 5: CreateIconIndirect (color+alpha & monochrome)
+    put("cursoricon", "indirect_color", b"\x05\x07" + bytes([4, 4, 4, 4]) + struct.pack("<II", 2, 2) + b"\x00" * 16 + b"\x10\x20\x30\xff" * 16)
+    put("cursoricon", "indirect_mono", b"\x05\x00" + bytes([4, 8, 0, 0]) + struct.pack("<II", 1, 1) + b"\x01\x00" * 16)
+
+    # Mode 6: CreateIcon / CreateCursor
+    put("cursoricon", "create_cursor", b"\x06\x00" + bytes([8, 8, 2, 3]) + b"\xff\x00" * 8 + b"\xaa\x00" * 8)
+    put("cursoricon", "create_icon32", b"\x06\x06" + bytes([4, 4, 2, 2]) + b"\x00\x00" * 4 + b"\x10\x20\x30\xff" * 16)
+
     # ---- PE: a small DLL with exports (one forwarded), imports, relocations and resources
     try:
         src, rc = os.path.join(tmp, "d.c"), os.path.join(tmp, "d.rc")

@@ -903,6 +903,130 @@ static void test_cursor_cache_swaps(void)
     SetCursor(orig ? orig : arrow);
     for (int i = 0; i < 40; i++) CHECK(DestroyCursor(list[i]));
 }
+
+/* Fuzz regressions (Topic 354): DrawIconEx negative/oversized dims, nested RIFF ACON rejection,
+ * huge .ani rate jiffies without int overflow, extreme LookupIconIdFromDirectoryEx / hotspot scaling */
+static void test_fuzz_regressions(void)
+{
+    /* 1. DrawIconEx rejects negative and >1024 dimensions cleanly (bug: negative-size memcpy in make_dib) */
+    {
+        BYTE and_b[32] = { 0 }, xor_b[32] = { 0 };
+        HICON ic = CreateIcon(inst, 4, 4, 1, 1, and_b, xor_b);
+        CHECK(ic != NULL);
+        if (ic) {
+            HDC dc = CreateCompatibleDC(NULL);
+            HBITMAP bm = CreateCompatibleBitmap(dc, 16, 16);
+            HGDIOBJ old = SelectObject(dc, bm);
+            SetLastError(0);
+            CHECK(!DrawIconEx(dc, 0, 0, ic, -4, 16, 0, NULL, DI_NORMAL) && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0);
+            CHECK(!DrawIconEx(dc, 0, 0, ic, 16, -4, 0, NULL, DI_NORMAL) && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0);
+            CHECK(!DrawIconEx(dc, 0, 0, ic, 2048, 16, 0, NULL, DI_NORMAL) && GetLastError() == ERROR_INVALID_PARAMETER);
+            CHECK(DrawIconEx(dc, 0, 0, ic, 8, 8, 0, NULL, DI_NORMAL));
+            SelectObject(dc, old);
+            DeleteObject(bm);
+            DeleteDC(dc);
+            DestroyIcon(ic);
+        }
+    }
+
+    /* 2. .ani with huge rate jiffies (0x7FFFFFFF) loads without signed int overflow in jiffies*1000/60 */
+    {
+        /* Minimal 2x2 32bpp DIB frame (AF_ICON=0) with rate = 0x7FFFFFFF */
+        BYTE dib[40 + 16 + 8];
+        memset(dib, 0, sizeof dib);
+        *(DWORD *)(dib + 0) = 40;
+        *(LONG *)(dib + 4) = 2;
+        *(LONG *)(dib + 8) = 4;
+        *(WORD *)(dib + 12) = 1;
+        *(WORD *)(dib + 14) = 32;
+        memset(dib + 40, 0xFF, 16);
+
+        BYTE ani[256];
+        DWORD p = 0;
+        memcpy(ani + p, "RIFF\0\0\0\0ACON", 12); p += 12;
+        /* anih: cbSize=36, frames=1, steps=1, ..., dispRate=0x7FFFFFFF, flags=0 */
+        memcpy(ani + p, "anih", 4); *(DWORD *)(ani + p + 4) = 36; p += 8;
+        memset(ani + p, 0, 36);
+        *(DWORD *)(ani + p + 0) = 36;
+        *(DWORD *)(ani + p + 4) = 1;
+        *(DWORD *)(ani + p + 8) = 1;
+        *(DWORD *)(ani + p + 28) = 0x7FFFFFFFu;
+        *(DWORD *)(ani + p + 32) = 0;
+        p += 36;
+        /* rate chunk with huge jiffies */
+        memcpy(ani + p, "rate", 4); *(DWORD *)(ani + p + 4) = 4; p += 8;
+        *(DWORD *)(ani + p) = 0x7FFFFFFFu; p += 4;
+        /* LIST fram -> icon */
+        DWORD flen = 4 + 8 + sizeof dib;
+        memcpy(ani + p, "LIST", 4); *(DWORD *)(ani + p + 4) = flen; p += 8;
+        memcpy(ani + p, "fram", 4); p += 4;
+        memcpy(ani + p, "icon", 4); *(DWORD *)(ani + p + 4) = sizeof dib; p += 8;
+        memcpy(ani + p, dib, sizeof dib); p += sizeof dib;
+        *(DWORD *)(ani + 4) = p - 8;
+
+        HCURSOR cur = CreateIconFromResourceEx(ani, p, FALSE, 0x30000, 0, 0, 0);
+        CHECK(cur != NULL);
+        if (cur) {
+            typedef HCURSOR (WINAPI *gcfi_t)(HCURSOR, DWORD, DWORD, DWORD *, DWORD *);
+            gcfi_t gcfi = (gcfi_t)GetProcAddress(GetModuleHandleA("user32"), "GetCursorFrameInfo");
+            if (gcfi) {
+                DWORD rate = 0, steps = 0;
+                CHECK(gcfi(cur, 0, 0, &rate, &steps) == cur && rate == 0x7FFFFFFFu && steps == 1);
+            }
+            DestroyCursor(cur);
+        }
+
+        /* 3. Nested RIFF ACON inside AF_ICON LIST fram must be rejected cleanly (no recursion) */
+        BYTE outer[512];
+        DWORD op = 0;
+        memcpy(outer + op, "RIFF\0\0\0\0ACON", 12); op += 12;
+        memcpy(outer + op, "anih", 4); *(DWORD *)(outer + op + 4) = 36; op += 8;
+        memset(outer + op, 0, 36);
+        *(DWORD *)(outer + op + 0) = 36;
+        *(DWORD *)(outer + op + 4) = 1;
+        *(DWORD *)(outer + op + 8) = 1;
+        *(DWORD *)(outer + op + 28) = 10;
+        *(DWORD *)(outer + op + 32) = 1; /* AF_ICON */
+        op += 36;
+        DWORD oflen = 4 + 8 + p + (p & 1);
+        memcpy(outer + op, "LIST", 4); *(DWORD *)(outer + op + 4) = oflen; op += 8;
+        memcpy(outer + op, "fram", 4); op += 4;
+        memcpy(outer + op, "icon", 4); *(DWORD *)(outer + op + 4) = p; op += 8;
+        memcpy(outer + op, ani, p); op += p;
+        if (p & 1) outer[op++] = 0;
+        *(DWORD *)(outer + 4) = op - 8;
+        CHECK(CreateIconFromResourceEx(outer, op, FALSE, 0x30000, 0, 0, 0) == NULL);
+    }
+
+    /* 4. LookupIconIdFromDirectoryEx with extreme INT_MIN/large dimensions & CopyImage extreme hotspot scaling */
+    {
+        #pragma pack(push, 1)
+        struct { WORD res, type, count; struct { BYTE w, h, col, r; WORD pl, bpp; DWORD bytes; WORD id; } e[2]; } d = {
+            0, 1, 2, { { 16, 16, 0, 0, 1, 32, 100, 11 }, { 32, 32, 0, 0, 1, 32, 200, 22 } }
+        };
+        #pragma pack(pop)
+        CHECK(LookupIconIdFromDirectoryEx((BYTE *)&d, TRUE, -2147483647 - 1, -2147483647 - 1, 0) == 11);
+        CHECK(LookupIconIdFromDirectoryEx((BYTE *)&d, TRUE, 10000000, 10000000, 0) == 22);
+
+        BYTE and_b[32] = { 0 }, xor_b[32] = { 0 };
+        HCURSOR c = CreateCursor(inst, 0x10000000, 0x10000000, 8, 8, and_b, xor_b);
+        CHECK(c != NULL);
+        if (c) {
+            HCURSOR scaled = (HCURSOR)CopyImage(c, IMAGE_CURSOR, 16, 16, 0);
+            CHECK(scaled != NULL);
+            if (scaled) {
+                ICONINFO ii = { 0 };
+                CHECK(GetIconInfo(scaled, &ii) && ii.xHotspot == 0x20000000u && ii.yHotspot == 0x20000000u);
+                if (ii.hbmMask) DeleteObject(ii.hbmMask);
+                if (ii.hbmColor) DeleteObject(ii.hbmColor);
+                DestroyCursor(scaled);
+            }
+            DestroyCursor(c);
+        }
+    }
+}
 int main(void)
 {
     inst = GetModuleHandleA(NULL);
@@ -919,6 +1043,7 @@ int main(void)
     test_alphabitfields();
     test_ani_and_dib_variants();
     test_cursor_cache_swaps();
+    test_fuzz_regressions();
     if (!fails) printf("CURSORICON OK\n");
     return fails;
 }
