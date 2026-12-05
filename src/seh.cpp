@@ -38,6 +38,7 @@ extern WINAPI void tt_RtlRaiseException(EXCEPTION_RECORD *);
 extern WINAPI void tt_RtlUnwindEx(PVOID, PVOID, EXCEPTION_RECORD *, PVOID, CONTEXT *, void *);
 extern WINAPI void tt_RtlUnwind(PVOID, PVOID, EXCEPTION_RECORD *, PVOID);
 extern void tt_KiUserExceptionDispatcher(void);
+void *tt_instr_kued = (void *)tt_KiUserExceptionDispatcher;   /* loader.cpp: ntdll's in-image KiUserExceptionDispatcher thunk */
 extern CDECL int tt__setjmp(void *, void *);
 extern CDECL void __attribute__((noreturn)) tt_longjmp_raw(void *, int);
 extern void tt___chkstk(void);
@@ -1548,10 +1549,11 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
      * the stack was gone). r11 = the flags, as on the system call paths. */
     uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x100;
     uc->uc_mcontext.gregs[REG_R11] = uc->uc_mcontext.gregs[REG_EFL];
+    void *kued = __atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
     uc->uc_mcontext.gregs[REG_RSP] = (greg_t)&ff->ctx;
-    uc->uc_mcontext.gregs[REG_RIP] = (greg_t)tt_KiUserExceptionDispatcher;
+    uc->uc_mcontext.gregs[REG_RIP] = (greg_t)kued;
     if (void *cb = __atomic_load_n(&tt_instr_callback, __ATOMIC_ACQUIRE); cb && rec->ExceptionAddress != cb) {
-        uc->uc_mcontext.gregs[REG_R10] = (greg_t)tt_KiUserExceptionDispatcher;
+        uc->uc_mcontext.gregs[REG_R10] = (greg_t)kued;
         uc->uc_mcontext.gregs[REG_RCX] = (greg_t)cb;
         uc->uc_mcontext.gregs[REG_RIP] = (greg_t)cb;
     }

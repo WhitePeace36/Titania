@@ -499,3 +499,50 @@ static WINAPI NTSTATUS tt_RtlFindMessage(HMODULE hmod, ULONG type, ULONG lang, U
 
 TT_EXPORTS("kernel32", formatmsg, TT_X(FormatMessageA), TT_X(FormatMessageW))
 TT_EXPORTS("ntdll", formatmsg_nt, TT_X(RtlFindMessage))
+
+/* Build a real Windows RT_MESSAGETABLE (MESSAGE_RESOURCE_DATA, MESSAGE_RESOURCE_UNICODE) blob
+ * for base builtin PE .rsrc sections (ntdll -> NTSTATUS table; kernelbase/kernel32 -> system table). */
+std::vector<uint8_t> tt_builtin_messagetable(const char *lname)
+{
+    const tt_message *tab = nullptr;
+    size_t count = 0;
+    if (!strcmp(lname, "ntdll")) { tab = ntdll_messages; count = sizeof ntdll_messages / sizeof *ntdll_messages; }
+    else if (!strcmp(lname, "kernelbase") || !strcmp(lname, "kernel32")) { tab = system_messages; count = sizeof system_messages / sizeof *system_messages; }
+    if (!tab || !count) return {};
+
+    struct run { size_t start, end; uint32_t off; };
+    std::vector<run> runs;
+    for (size_t i = 0; i < count; ) {
+        size_t j = i + 1;
+        while (j < count && tab[j].id == tab[j - 1].id + 1) j++;
+        runs.push_back({ i, j, 0 });
+        i = j;
+    }
+    uint32_t hdr_size = 4u + 12u * (uint32_t)runs.size();
+    std::vector<uint8_t> out(hdr_size, 0);
+    uint32_t nblocks = (uint32_t)runs.size();
+    memcpy(out.data(), &nblocks, 4);
+    for (size_t r = 0; r < runs.size(); r++) {
+        runs[r].off = (uint32_t)out.size();
+        for (size_t i = runs[r].start; i < runs[r].end; i++) {
+            const char *s = tab[i].text ? tab[i].text : "";
+            size_t slen = strlen(s);
+            if (slen > 0x7FF0) slen = 0x7FF0;
+            uint16_t elen = (uint16_t)((4 + (slen + 1) * 2 + 3) & ~(size_t)3);
+            uint16_t eflags = 1; /* MESSAGE_RESOURCE_UNICODE */
+            size_t base = out.size();
+            out.resize(base + elen, 0);
+            memcpy(out.data() + base, &elen, 2);
+            memcpy(out.data() + base + 2, &eflags, 2);
+            for (size_t k = 0; k < slen; k++) {
+                uint16_t ch = (uint8_t)s[k];
+                memcpy(out.data() + base + 4 + k * 2, &ch, 2);
+            }
+        }
+        uint32_t lo = tab[runs[r].start].id, hi = tab[runs[r].end - 1].id;
+        memcpy(out.data() + 4 + r * 12, &lo, 4);
+        memcpy(out.data() + 4 + r * 12 + 4, &hi, 4);
+        memcpy(out.data() + 4 + r * 12 + 8, &runs[r].off, 4);
+    }
+    return out;
+}

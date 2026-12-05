@@ -155,7 +155,7 @@ void load_symbols(module_info &mi)
     mi.loaded_syms = true;
     DWORD size = 0;
     const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)dir_data((void *)mi.base, 0, &size);
-    if (ed && !mi.builtin) {
+    if (ed && (!mi.builtin || TT_64)) {
         const uint8_t *b = (const uint8_t *)mi.base;
         const DWORD *funcs = (const DWORD *)(b + ed->AddressOfFunctions), *names = (const DWORD *)(b + ed->AddressOfNames);
         const WORD *ords = (const WORD *)(b + ed->AddressOfNameOrdinals);
@@ -163,7 +163,7 @@ void load_symbols(module_info &mi)
         for (DWORD i = 0; i < ed->NumberOfNames; i++) {
             if (ords[i] >= ed->NumberOfFunctions) continue;
             DWORD rva = funcs[ords[i]];
-            if (!rva || (rva >= lo && rva < hi)) continue;             /* forwarders have no code here */
+            if (!rva || rva >= mi.size || (rva >= lo && rva < hi)) continue;   /* forwarders or out-of-image */
             mi.syms.push_back({ mi.base + rva, (const char *)(b + names[i]) });
         }
     }

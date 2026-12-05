@@ -62,6 +62,7 @@ typedef struct { PE_ULONG_PTR StartAddressOfRawData, EndAddressOfRawData, Addres
 
 #define DIR_EXPORT 0
 #define DIR_IMPORT 1
+#define DIR_RESOURCE 2
 #define DIR_EXCEPTION 3
 #define DIR_BASERELOC 5
 #define DIR_TLS 9
@@ -77,6 +78,8 @@ typedef BOOL (WINAPI *dllmain_t)(HINSTANCE, DWORD, LPVOID);
 typedef void (WINAPI *tls_cb_t)(PVOID, DWORD, PVOID);
 
 extern bool tt_builtin_stub_file(const char *unix_path);   /* src/builtin_programs.cpp */
+extern std::vector<uint8_t> tt_version_synth(const char *file);   /* src/version.cpp */
+extern std::vector<uint8_t> tt_builtin_messagetable(const char *lname);   /* src/formatmsg.cpp */
 static inline IMAGE_NT_HEADERS_N *nt_headers(uint8_t *base) { return ((IMAGE_NT_HEADERS_N*)(void *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew)); }
 static inline void *rva(tt_module *m, DWORD r) { return m->base + r; }
 /* data directory i of a mapped image, or an empty one: Windows (RtlImageDirectoryEntryToData) treats a VirtualAddress
@@ -116,6 +119,7 @@ const char *import_dll_name(tt_module *m, const char *dll);
 bool in_system_dir(const char *unix_path);
 bool is_builtin_only(const char *lname);
 bool ntdll_has_zw_alias(const char *nt_name);
+const char *ordinal_name(const char *lname, const char *func);
 extern __thread const char *load_dir;
 void loader_mirror_enter(void);
 void loader_mirror_leave(void);

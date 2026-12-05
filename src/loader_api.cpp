@@ -853,7 +853,7 @@ static uint8_t *res_image(HMODULE h, size_t *size = nullptr)
         return b;
     }
     tt_module *m = h ? tt_find_module_by_addr(h) : tt_main_module;
-    if (!m || m->builtin) return NULL;
+    if (!m) return NULL;
     if (size) *size = m->size;
     return m->base;
 }
@@ -966,7 +966,19 @@ static NTSTATUS ldr_find(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level,
     return res_locate(res_root(h, &c) ? &c : NULL, level ? (LPCWSTR)info->Type : NULL, level > 1 ? (LPCWSTR)info->Name : NULL,
                       level > 2 ? (WORD)info->Language : 0, level, dir, out);
 }
-static WINAPI NTSTATUS tt_LdrFindResource_U(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level, void **entry) { return ldr_find(h, info, level, false, entry); }
+static WINAPI NTSTATUS tt_LdrFindResource_U(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level, void **entry)
+{
+    NTSTATUS st = ldr_find(h, info, level, false, entry);
+    if (st && tt_debug) {
+        tt_module *m = h && !((uintptr_t)h & 3) ? tt_find_module_by_addr(h) : nullptr;
+        ULONG_PTR t = (level >= 1 && info && tt_mem_readable(info, sizeof(ULONG_PTR))) ? info->Type : 0;
+        ULONG_PTR nm = (level >= 2 && info && tt_mem_readable(info, 2 * sizeof(ULONG_PTR))) ? info->Name : 0;
+        ULONG lg = (level >= 3 && info && tt_mem_readable(info, sizeof(LDR_RESOURCE_INFO_))) ? info->Language : 0;
+        TT_TRACE("LdrFindResource_U(%p [%s], type=%#lx name=%#lx lang=%#x level=%u) -> %#x\n",
+                 h, m ? m->name : "?", (unsigned long)t, (unsigned long)nm, (unsigned)lg, (unsigned)level, (unsigned)st);
+    }
+    return st;
+}
 static WINAPI NTSTATUS tt_LdrFindResourceDirectory_U(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level, void **dir) { return ldr_find(h, info, level, true, dir); }
 static WINAPI NTSTATUS tt_LdrAccessResource(HMODULE h, const RES_DATA *entry, void **ptr, ULONG *size)
 {

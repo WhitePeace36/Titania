@@ -187,7 +187,7 @@ void tt_loader::base_name_lower(const char *in, char *out, size_t outsz, bool st
 static const struct { const char *dll; WORD ordinal; const char *name; } ordinal_names[] = {
 #include "ordinals.inc"
 };
-static const char *ordinal_name(const char *lname, const char *func)
+const char *tt_loader::ordinal_name(const char *lname, const char *func)
 {
     if (func[0] != '#') return NULL;
     WORD ord = (WORD)atoi(func + 1);

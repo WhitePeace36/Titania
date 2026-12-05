@@ -509,7 +509,8 @@ static NTSTATUS open_known_dll_section(HANDLE *out, DWORD access, bool inherit, 
      * synthesize via tt_builtin_image_file() so \KnownDlls\ntdll.dll matches in-memory .text byte-for-byte
      * even in Wine/Proton prefixes or stale system32 directories. */
     bool is_builtin = !strcasecmp(lname.c_str(), "ntdll") || !strcasecmp(lname.c_str(), "kernel32") ||
-                      !strcasecmp(lname.c_str(), "kernelbase") || !strcasecmp(lname.c_str(), "win32u");
+                      !strcasecmp(lname.c_str(), "kernelbase") || !strcasecmp(lname.c_str(), "win32u") ||
+                      !strcasecmp(lname.c_str(), "user32");
     if (!is_builtin) {
         tt::ModListRead rd;
         tt_module *m = tt_find_module_by_name(lname.c_str());

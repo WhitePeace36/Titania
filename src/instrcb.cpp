@@ -42,7 +42,12 @@ __attribute__((visibility("hidden"))) uint8_t *tt_instr_w32_stub_base;
 extern "C" WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert);   /* seh.cpp */
 /* what the dispatchers below call for NtContinue: ntdll's NtContinue stub once it exists (loader.cpp; an inline hook on
  * the NtContinue/ZwContinue export sees the call, as Windows' dispatchers call ZwContinue), before that the builtin */
-extern "C" { __attribute__((visibility("hidden"))) void *tt_instr_continue = (void *)tt_NtContinue; }
+extern "C" {
+extern char tt_KiUserApcDispatcher[], tt_LdrInitializeThunk[];
+__attribute__((visibility("hidden"))) void *tt_instr_continue = (void *)tt_NtContinue;
+__attribute__((visibility("hidden"))) void *tt_instr_kuad = (void *)tt_KiUserApcDispatcher;
+__attribute__((visibility("hidden"))) void *tt_instr_ldr = (void *)tt_LdrInitializeThunk;
+}
 #endif
 
 #ifdef __x86_64__
@@ -333,13 +338,13 @@ LONG tt_instr_set(void *cb)
 /* sync.cpp run_apcs: a user APC through KiUserApcDispatcher */
 void tt_instr_apc(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
 {
-    tt_instr_kiuser_call((void *)tt_KiUserApcDispatcher, (void *)fn, arg, 0, 0, NULL);
+    tt_instr_kiuser_call(__atomic_load_n(&tt_instr_kuad, __ATOMIC_ACQUIRE), (void *)fn, arg, 0, 0, NULL);
 }
 /* process.cpp: a new thread's first way into user mode, before its DLL_THREAD_ATTACH calls; regs: its initial Rcx, Rdx,
  * Rip and Rsp in, the ones LdrInitializeThunk continued with out */
 void tt_instr_thread_start(ULONG_PTR regs[4])
 {
-    tt_instr_kiuser_call((void *)tt_LdrInitializeThunk, NULL, regs[0], regs[1], 0, regs);
+    tt_instr_kiuser_call(__atomic_load_n(&tt_instr_ldr, __ATOMIC_ACQUIRE), NULL, regs[0], regs[1], 0, regs);
     tt_instr_ldr_clear();
 }
 TT_EXPORTS("ntdll", instrcb, { "KiUserApcDispatcher", (void *)tt_KiUserApcDispatcher },
