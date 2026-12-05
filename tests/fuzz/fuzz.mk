@@ -4,7 +4,7 @@
 #   tests/fuzz/run_fuzz.sh [SECONDS] [NAME...]   fuzzes (nice, CPUs 0-3) with the committed seeds
 FUZZ_BUILD := build-fuzz
 FUZZ_CXX   ?= clang++
-FUZZERS    := cab lzx msi_db msi_sql inf rtf lnk asn1 cmsg authenticode wic metafile registry pe zip dotnet usrmarshal security_sd
+FUZZERS    := cab lzx msi_db msi_sql inf rtf lnk asn1 cmsg authenticode wic metafile registry pe zip dotnet usrmarshal security_sd dnsapi
 FUZZ_PKGS  := libcrypto libpng zlib freetype2 fontconfig pixman-1 icu-uc libxml-2.0 wayland-client xkbcommon
 # -fno-sanitize=alignment: x86 loads need no alignment and the parsers read packed structures in place;
 # nonnull-attribute: memcpy(dst, NULL, 0) and the like (an empty vector's data()) are harmless (defined in C2y)
@@ -30,6 +30,7 @@ FUZZ_OBJS_registry     :=
 FUZZ_OBJS_pe           := ntdll_ldr
 FUZZ_OBJS_usrmarshal   := usrmarshal oleaut32 ndr
 FUZZ_OBJS_security_sd  := security security_sd security_aclapi security_access
+FUZZ_OBJS_dnsapi       :=
 # the loader references most of the runtime from code the harness never reaches (process start, Proton,
 # anti-cheat, redistributables): left unresolved, a call there would jump to 0 and show as a crash
 FUZZ_LDFLAGS_pe          := -Wl,--unresolved-symbols=ignore-all
@@ -37,6 +38,7 @@ FUZZ_LDFLAGS_zip         := -Wl,--unresolved-symbols=ignore-all
 FUZZ_LDFLAGS_registry    := -Wl,--unresolved-symbols=ignore-all
 FUZZ_LDFLAGS_usrmarshal  := -Wl,--unresolved-symbols=ignore-all
 FUZZ_LDFLAGS_security_sd := -Wl,--unresolved-symbols=ignore-all
+FUZZ_LDFLAGS_dnsapi      :=
 fuzz_objs = $(patsubst %,$(FUZZ_BUILD)/obj/%.o,$(FUZZ_OBJS_$(1)))
 
 fuzz: $(FUZZERS:%=$(FUZZ_BUILD)/%_fuzz) $(FUZZ_BUILD)/safe_util_test

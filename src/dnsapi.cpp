@@ -152,7 +152,7 @@ int get_name(const wire &w, size_t off, std::string &out)
             if (out.empty()) out = ".";
             return used;
         }
-        if (p + 1 + c > w.len || out.size() + c + 1 > 255) return -1;
+        if (c > w.len - p - 1 || out.size() + c + 1 > 255) return -1;
         if (!out.empty()) out += '.';
         out.append((const char *)w.base + p + 1, c);
         p += 1 + c;
@@ -183,21 +183,26 @@ DNS_RECORD_ *wire_record(int cs, const wire &w, const std::string &name, WORD ty
         return r;
     }
     case T_PTR_: case T_CNAME_: case T_NS_: case 3 /* MD */: case 4 /* MF */: case 7 /* MB */: case 8 /* MG */: case 9 /* MR */: case 39 /* DNAME */: {
-        if (!len || get_name(rdw, rdoff, dn) < 0) return nullptr;
+        int used = get_name(rdw, rdoff, dn);
+        if (used < 0 || (unsigned)used > len) return nullptr;
         std::vector<std::string> s{ dn };
         DNS_RECORD_ *r = new_record(cs, name, type, ttl, sizeof r->Data.PTR, s);
         if (r) fill(r, cs, s, { &r->Data.PTR.pNameHost });
         return r;
     }
     case T_MX_: case 18 /* AFSDB */: case 21 /* RT */: {
-        if (len < 3 || get_name(rdw, rdoff + 2, dn) < 0) return nullptr;
+        if (len < 3) return nullptr;
+        int used = get_name(rdw, rdoff + 2, dn);
+        if (used < 0 || (unsigned)used > len - 2) return nullptr;
         std::vector<std::string> s{ dn };
         DNS_RECORD_ *r = new_record(cs, name, type, ttl, sizeof r->Data.MX, s);
         if (r) { r->Data.MX.wPreference = get16(rd); fill(r, cs, s, { &r->Data.MX.pNameExchange }); }
         return r;
     }
     case T_SRV_: {
-        if (len < 7 || get_name(rdw, rdoff + 6, dn) < 0) return nullptr;
+        if (len < 7) return nullptr;
+        int used = get_name(rdw, rdoff + 6, dn);
+        if (used < 0 || (unsigned)used > len - 6) return nullptr;
         std::vector<std::string> s{ dn };
         DNS_RECORD_ *r = new_record(cs, name, type, ttl, sizeof r->Data.SRV, s);
         if (r) { r->Data.SRV.wPriority = get16(rd); r->Data.SRV.wWeight = get16(rd + 2); r->Data.SRV.wPort = get16(rd + 4); fill(r, cs, s, { &r->Data.SRV.pNameTarget }); }
@@ -205,9 +210,9 @@ DNS_RECORD_ *wire_record(int cs, const wire &w, const std::string &name, WORD ty
     }
     case T_SOA_: {
         int n1 = get_name(rdw, rdoff, dn);
-        if (n1 < 0) return nullptr;
+        if (n1 < 0 || (unsigned)n1 >= len) return nullptr;
         int n2 = get_name(rdw, rdoff + (size_t)n1, dn2);
-        if (n2 < 0 || (size_t)n1 + (size_t)n2 + 20 > len) return nullptr;
+        if (n2 < 0 || (unsigned)n2 > len - (unsigned)n1 || len - (unsigned)n1 - (unsigned)n2 < 20) return nullptr;
         std::vector<std::string> s{ dn, dn2 };
         DNS_RECORD_ *r = new_record(cs, name, type, ttl, sizeof r->Data.SOA, s);
         if (!r) return nullptr;
@@ -221,7 +226,7 @@ DNS_RECORD_ *wire_record(int cs, const wire &w, const std::string &name, WORD ty
         int n1 = get_name(rdw, rdoff, dn);
         if (n1 < 0 || (unsigned)n1 >= len) return nullptr;
         int n2 = get_name(rdw, rdoff + (size_t)n1, dn2);
-        if (n2 < 0 || (size_t)n1 + (size_t)n2 > len) return nullptr;
+        if (n2 < 0 || (unsigned)n2 > len - (unsigned)n1) return nullptr;
         std::vector<std::string> s{ dn, dn2 };
         DNS_RECORD_ *r = new_record(cs, name, type, ttl, sizeof r->Data.MINFO, s);
         if (r) fill(r, cs, s, { &r->Data.MINFO.pNameMailbox, &r->Data.MINFO.pNameErrorsMailbox });
@@ -229,7 +234,7 @@ DNS_RECORD_ *wire_record(int cs, const wire &w, const std::string &name, WORD ty
     }
     case T_TXT_: case 13 /* HINFO */: case 19 /* X25 */: case 20 /* ISDN */: {
         std::vector<std::string> s;
-        for (unsigned i = 0; i < len; ) { unsigned n = rd[i]; if (i + 1 + n > len) return nullptr; s.emplace_back((const char *)rd + i + 1, n); i += 1 + n; }
+        for (unsigned i = 0; i < len; ) { unsigned n = rd[i]; if (n > len - i - 1) return nullptr; s.emplace_back((const char *)rd + i + 1, n); i += 1 + n; }
         size_t dl = offsetof(decltype(DNS_RECORD_::Data.TXT), pStringArray) + sizeof(void *) * (s.empty() ? 1 : s.size());
         if (dl > 0xFFFF) return nullptr;   /* wDataLength is a WORD */
         DNS_RECORD_ *r = new_record(cs, name, type, ttl, dl, s);
@@ -347,19 +352,19 @@ DWORD parse_answer(const BYTE *msg, size_t len, int cs, DNS_RECORD_ **out)
     std::string name;
     for (unsigned i = 0; i < qd; i++) {
         int n = get_name(w, p, name);
-        if (n < 0 || p + (size_t)n + 4 > len) return DNS_ERROR_RCODE_FORMAT_ERROR_;
+        if (n < 0 || (size_t)n > len - p || len - p - (size_t)n < 4) return DNS_ERROR_RCODE_FORMAT_ERROR_;
         p += (size_t)n + 4;
     }
     DNS_RECORD_ *head = nullptr, **tail = &head;
     for (unsigned i = 0; i < an; i++) {
         int n = get_name(w, p, name);
-        if (n < 0 || p + (size_t)n + 10 > len) break;
+        if (n < 0 || (size_t)n > len - p || len - p - (size_t)n < 10) break;
         p += (size_t)n;
         WORD type = get16(msg + p), cls = get16(msg + p + 2);
         DWORD ttl = get32(msg + p + 4);
         unsigned rdlen = get16(msg + p + 8);
         p += 10;
-        if (p + rdlen > len) break;
+        if (rdlen > len - p) break;
         DNS_RECORD_ *r = cls == 1 ? wire_record(cs, w, name, type, ttl, p, rdlen) : nullptr;
         p += rdlen;
         if (!r) continue;
@@ -517,8 +522,10 @@ DNS_RECORD_ *copy_record(const DNS_RECORD_ *src, int in, int out)
         return r;
     }
     case T_TXT_: case 13 /* HINFO */: case 19 /* X25 */: case 20 /* ISDN */: {
+        constexpr size_t max_txt = (0xFFFFu - offsetof(decltype(DNS_RECORD_::Data.TXT), pStringArray)) / sizeof(void *);
+        if (src->Data.TXT.dwStringCount > max_txt) return nullptr;
         std::vector<std::string> s;
-        for (DWORD i = 0; i < src->Data.TXT.dwStringCount && i < 65536; i++) s.push_back(to8(src->Data.TXT.pStringArray[i], in));
+        for (DWORD i = 0; i < src->Data.TXT.dwStringCount; i++) s.push_back(to8(src->Data.TXT.pStringArray[i], in));
         size_t dl = offsetof(decltype(DNS_RECORD_::Data.TXT), pStringArray) + sizeof(void *) * (s.empty() ? 1 : s.size());
         DNS_RECORD_ *r = mk(dl, s);
         if (!r) return nullptr;
@@ -776,7 +783,7 @@ DWORD extract(const BYTE *msg, size_t len, int cs, DNS_RECORD_ **out)
     std::string name;
     for (unsigned i = 0; i < h.QuestionCount; i++) {
         int n = get_name(w, p, name);
-        if (n < 0 || p + (size_t)n + 4 > len) return DNS_ERROR_BAD_PACKET_;
+        if (n < 0 || (size_t)n > len - p || len - p - (size_t)n < 4) return DNS_ERROR_BAD_PACKET_;
         p += (size_t)n + 4;
     }
     DNS_RECORD_ *head = nullptr, **tail = &head;
@@ -784,13 +791,13 @@ DWORD extract(const BYTE *msg, size_t len, int cs, DNS_RECORD_ **out)
     for (DWORD section = 1; section <= 3; section++)
         for (unsigned i = 0; i < counts[section - 1]; i++) {
             int n = get_name(w, p, name);
-            if (n < 0 || p + (size_t)n + 10 > len) { free_list(head); return DNS_ERROR_BAD_PACKET_; }
+            if (n < 0 || (size_t)n > len - p || len - p - (size_t)n < 10) { free_list(head); return DNS_ERROR_BAD_PACKET_; }
             p += (size_t)n;
             WORD type = get16(msg + p), cls = get16(msg + p + 2);
             DWORD ttl = get32(msg + p + 4);
             unsigned rdlen = get16(msg + p + 8);
             p += 10;
-            if (p + rdlen > len) { free_list(head); return DNS_ERROR_BAD_PACKET_; }
+            if (rdlen > len - p) { free_list(head); return DNS_ERROR_BAD_PACKET_; }
             DNS_RECORD_ *r = cls == 1 ? wire_record(cs, w, name, type, ttl, p, rdlen) : nullptr;
             p += rdlen;
             if (!r) continue;   /* a type without a DNS_RECORD shape here, or another class */

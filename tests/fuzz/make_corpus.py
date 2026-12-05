@@ -355,6 +355,80 @@ try:
     put("security_sd", "sid_str", b"\x04\x00" + b"S-1-5-21-3623811015-3361044348-30300820-1013")
     put("security_sd", "sd_abs", b"\x06\x0f" + dacl_wd + dacl_wd)
 
+    # ---- dnsapi seeds (byte 0 = mode 0..8, byte 1 = sub/flags)
+    def dns_labels(name):
+        if name in ("", "."):
+            return b"\x00"
+        out_b = bytearray()
+        for lbl in name.rstrip(".").split("."):
+            lb = lbl.encode()
+            out_b.append(len(lb))
+            out_b.extend(lb)
+        out_b.append(0)
+        return bytes(out_b)
+
+    def dns_rr(owner_b, rtype, rclass, ttl, rdata):
+        return owner_b + struct.pack(">HHIH", rtype, rclass, ttl, len(rdata)) + rdata
+
+    q_ex = dns_labels("www.example.com") + struct.pack(">HH", 1, 1)
+    # Answer RRs using compression pointers back to offset 12 (www.example.com) and offset 16 (example.com)
+    ptr_www = b"\xc0\x0c"
+    ptr_ex = b"\xc0\x10"
+    rrs_rich = (
+        dns_rr(ptr_www, 5, 1, 60, dns_labels("cdn") + ptr_ex) +                                   # CNAME (compressed)
+        dns_rr(ptr_www, 1, 1, 300, bytes([93, 184, 216, 34])) +                                   # A
+        dns_rr(ptr_www, 28, 1, 300, bytes(range(16))) +                                           # AAAA
+        dns_rr(ptr_ex, 15, 1, 600, struct.pack(">H", 10) + dns_labels("mail") + ptr_ex) +         # MX
+        dns_rr(ptr_ex, 33, 1, 120, struct.pack(">HHH", 10, 20, 443) + dns_labels("srv") + ptr_ex) +  # SRV
+        dns_rr(ptr_ex, 16, 1, 60, b"\x05v=spf\x00\x03all") +                                      # TXT (multi + empty)
+        dns_rr(ptr_ex, 6, 1, 3600, dns_labels("ns1") + ptr_ex + dns_labels("admin") + ptr_ex + struct.pack(">IIIII", 1, 7200, 900, 1209600, 86400)) +  # SOA
+        dns_rr(ptr_ex, 14, 1, 60, dns_labels("mbox") + ptr_ex + dns_labels("err") + ptr_ex) +     # MINFO
+        dns_rr(ptr_ex, 2, 1, 3600, dns_labels("ns1") + ptr_ex) +                                  # NS
+        dns_rr(ptr_ex, 12, 1, 60, ptr_www) +                                                      # PTR
+        dns_rr(ptr_ex, 10, 1, 60, b"\xde\xad\xbe\xef") +                                          # NULL
+        dns_rr(ptr_ex, 46, 1, 60, b"\x00\x01\x02\x03")                                            # RRSIG (skipped)
+    )
+    # Mode 0 & 1: DnsExtractRecordsFromMessage_{UTF8,W} (host-order counts in DNS_HEADER_)
+    hdr_host = struct.pack("<HBBHHHH", 0x1234, 0x81, 0x80, 1, 10, 1, 1)
+    put("dnsapi", "extract_utf8_rich", b"\x00\x00" + hdr_host + q_ex + rrs_rich)
+    put("dnsapi", "extract_w_rich", b"\x01\x01" + hdr_host + q_ex + rrs_rich)
+    # Pointer cycle & truncated RDATA seeds
+    hdr_loop = struct.pack("<HBBHHHH", 0x1111, 0x81, 0x80, 0, 1, 0, 0)
+    put("dnsapi", "extract_ptr_loop", b"\x00\x00" + hdr_loop + b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + b"\x01\x02\x03\x04")
+    put("dnsapi", "extract_trunc_soa", b"\x00\x02" + hdr_loop + dns_rr(dns_labels("a.b"), 6, 1, 60, b"\x01a\x00\x01b\x00\x01\x02"))
+    # Mode 2: parse_answer (network-order counts)
+    hdr_net = struct.pack(">HHHHHH", 0x1234, 0x8180, 1, 12, 0, 0)
+    put("dnsapi", "answer_net_rich", b"\x02\x00" + hdr_net + q_ex + rrs_rich)
+    put("dnsapi", "answer_net_ansi", b"\x02\x02" + hdr_net + q_ex + rrs_rich)
+    # Mode 3: RFC 6762 mDNS response (QR=1, AA=1, cache-flush 0x8001, PTR+SRV+TXT+A+AAAA)
+    mdns_svc = dns_labels("_http._tcp.local")
+    mdns_inst = dns_labels("MyWeb._http._tcp.local")
+    mdns_host = dns_labels("myhost.local")
+    mdns_body = (
+        mdns_svc + struct.pack(">HH", 12, 0x8001) +
+        dns_rr(mdns_svc, 12, 0x0001, 120, mdns_inst) +
+        dns_rr(mdns_inst, 33, 0x8001, 120, struct.pack(">HHH", 0, 0, 8080) + mdns_host) +
+        dns_rr(mdns_inst, 16, 0x8001, 120, b"\x06path=/\x04v=12") +
+        dns_rr(mdns_host, 1, 0x8001, 120, bytes([192, 168, 1, 10])) +
+        dns_rr(mdns_host, 28, 0x8001, 120, b"\xfe\x80" + b"\x00" * 13 + b"\x01")
+    )
+    put("dnsapi", "mdns_resp", b"\x03\x00" + struct.pack(">HHHHHH", 0, 0x8400, 1, 3, 0, 2) + mdns_body)
+    # Mode 4: DnsValidateName + DnsNameCompare
+    put("dnsapi", "validate_host", b"\x04\x02" + b"host-1.example.com.\x00HOST-1.EXAMPLE.COM")
+    put("dnsapi", "validate_srv", b"\x04\x05" + b"_http._tcp.example.com\x00*.example.com")
+    # Mode 5: DnsWriteQuestionToBuffer round-trip
+    put("dnsapi", "write_q", b"\x05\x01" + struct.pack("<HH", 33, 0xBEEF) + b"_sip._tcp.example.com")
+    # Mode 6: Direct wire_record (SRV/SOA/TXT/PTR/MX/NULL)
+    put("dnsapi", "wr_srv", b"\x06\x80\x19\x00\x00" + struct.pack(">HHH", 1, 2, 80) + dns_labels("t.local"))
+    put("dnsapi", "wr_txt", b"\x06\x81\x0f\x00\x00" + b"\x03foo\x00\x03bar")
+    put("dnsapi", "wr_soa", b"\x06\x82\x05\x00\x00" + dns_labels("ns.x") + dns_labels("adm.x") + struct.pack(">IIIII", 1, 2, 3, 4, 5))
+    # Mode 7: DNS-SD normalizers
+    put("dnsapi", "sd_norm", b"\x07\x01" + b"My Printer._ipp._tcp.local.")
+    # Mode 8: Two-message DnsRecordSetCompare
+    m_one = struct.pack("<HBBHHHH", 1, 0x81, 0x80, 0, 1, 0, 0) + dns_rr(dns_labels("a.example"), 1, 1, 60, b"\x01\x02\x03\x04")
+    m_two = struct.pack("<HBBHHHH", 2, 0x81, 0x80, 0, 1, 0, 0) + dns_rr(dns_labels("A.EXAMPLE."), 1, 1, 90, b"\x01\x02\x03\x05")
+    put("dnsapi", "set_compare", b"\x08\x01" + m_one + m_two)
+
     # ---- PE: a small DLL with exports (one forwarded), imports, relocations and resources
     try:
         src, rc = os.path.join(tmp, "d.c"), os.path.join(tmp, "d.rc")

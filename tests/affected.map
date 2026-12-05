@@ -56,6 +56,7 @@ src/usrmarshal.cpp      ^fuzz-regress
 src/oleaut32.cpp        ^fuzz-regress
 src/ndr.cpp             ^fuzz-regress
 src/security*.cpp       ^fuzz-regress
+src/dnsapi.cpp          ^fuzz-regress
 
 # no test sees these
 *.md                    NONE
