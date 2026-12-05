@@ -167,12 +167,26 @@ const GUID *iface_class(Kind k)
 /* XInput pads are listed (K_XUSB) once a program asked for the XUSB interface class: listing them starts
  * XInput's input thread, which programs that only want HID devices or monitors do not need */
 bool xusb_on;
+uint32_t sync_dirty_gen = 1, sync_clean_gen = 0;   /* atomic: bumped on inotify / kick / xusb_on */
+uint64_t sync_last_ms = 0;                         /* atomic: monotonic ms of last completed sync */
+int watcher_active = 0;                            /* atomic: 1 once inotify watch on dev dir is armed */
+pthread_mutex_t sync_lock = PTHREAD_MUTEX_INITIALIZER;
+uint64_t sync_now_ms()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)(ts.tv_nsec / 1000000);
+}
 void xusb_listener(void *, uint32_t, int type, int, int) { if (type == TT_JOY_ADDED || type == -1) tt_devenum_kick(); }
 void want_xusb(const GUID *g)
 {
     if (!g || memcmp(g, &GUID_DEVINTERFACE_XUSB, sizeof *g) || __atomic_load_n(&xusb_on, __ATOMIC_ACQUIRE)) return;
     static pthread_once_t once = PTHREAD_ONCE_INIT;
-    pthread_once(&once, [] { tt_joy_listen(xusb_listener, nullptr); __atomic_store_n(&xusb_on, true, __ATOMIC_RELEASE); });
+    pthread_once(&once, [] {
+        tt_joy_listen(xusb_listener, nullptr);
+        __atomic_store_n(&xusb_on, true, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&sync_dirty_gen, 1, __ATOMIC_RELEASE);
+    });
 }
 
 pthread_mutex_t nodes_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -253,9 +267,25 @@ std::string pad_position(const tt_joy_info &j)
     return pos.empty() ? std::string(j.path) : pos;
 }
 
-/* rescan and bring the tree up to date */
-void sync_nodes()
+/* rescan and bring the tree up to date (cached via watcher inotify dirty gen, or 50 ms TTL when watcher isn't running) */
+void sync_nodes(bool force = false)
 {
+    constexpr uint64_t SYNC_TTL_MS = 50;
+    if (!force) {
+        uint32_t d = __atomic_load_n(&sync_dirty_gen, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&sync_clean_gen, __ATOMIC_ACQUIRE) == d) {
+            if (__atomic_load_n(&watcher_active, __ATOMIC_ACQUIRE)) return;
+            uint64_t last = __atomic_load_n(&sync_last_ms, __ATOMIC_ACQUIRE);
+            if (last && sync_now_ms() - last < SYNC_TTL_MS) return;
+        }
+    }
+    tt::ScopedLock sl(sync_lock);
+    uint32_t target = __atomic_load_n(&sync_dirty_gen, __ATOMIC_ACQUIRE);
+    if (!force && __atomic_load_n(&sync_clean_gen, __ATOMIC_RELAXED) == target) {
+        if (__atomic_load_n(&watcher_active, __ATOMIC_ACQUIRE)) return;
+        uint64_t last = __atomic_load_n(&sync_last_ms, __ATOMIC_RELAXED);
+        if (last && sync_now_ms() - last < SYNC_TTL_MS) return;
+    }
     int n = tt_hid_refresh();
     /* the pads: for XUSB nodes, and to name the game collection of an XInput pad's HID device */
     bool want_pads = __atomic_load_n(&xusb_on, __ATOMIC_ACQUIRE);
@@ -324,6 +354,9 @@ void sync_nodes()
         int mn = add_node_locked(tt_display_monitor_id(m), an, K_MONITOR, i, -1);
         nodes[mn].mon = std::make_shared<const tt_display_mon>(m);
     }
+    uint64_t now = sync_now_ms();
+    __atomic_store_n(&sync_last_ms, now ? now : 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&sync_clean_gen, target, __ATOMIC_RELEASE);
 }
 /* the node of a DEVINST, or -1 */
 int node_of(DWORD devinst)
@@ -3206,7 +3239,7 @@ static WINAPI CONFIGRET tt_CM_Reenumerate_DevNode_Ex(DWORD dn, ULONG flags, HAND
     CM_LOCAL_ONLY(m);
     if (flags & ~7u /* CM_REENUMERATE_BITS */) return CR_INVALID_FLAG;
     if (node_of(dn) < 0) return CR_INVALID_DEVNODE;
-    sync_nodes();
+    sync_nodes(true);
     return CR_SUCCESS;
 }
 static WINAPI CONFIGRET tt_CM_Reenumerate_DevNode(DWORD dn, ULONG flags) { return tt_CM_Reenumerate_DevNode_Ex(dn, flags, NULL); }
@@ -3363,7 +3396,7 @@ void deliver(const Node &n, bool arrival)
  * comparison is against what was reported, not against the tree before this scan) */
 void rescan_and_notify()
 {
-    sync_nodes();
+    sync_nodes(true);
     std::vector<Node> changed;
     {
         tt::ScopedLock l(nodes_lock);
@@ -3374,7 +3407,7 @@ void rescan_and_notify()
 /* the state registrations start from */
 void baseline()
 {
-    sync_nodes();
+    sync_nodes(true);
     tt::ScopedLock l(nodes_lock);
     for (auto &n : nodes) n.notified = n.present;
 }
@@ -3384,7 +3417,8 @@ WINAPI DWORD watcher(void *)
     __atomic_store_n(&watcher_tid, (DWORD)syscall(SYS_gettid), __ATOMIC_RELEASE);
     int in = inotify_init1(IN_CLOEXEC);
     if (in < 0) return 0;
-    inotify_add_watch(in, tt_hid_dev_dir(), IN_CREATE | IN_DELETE | IN_ATTRIB | IN_MOVED_TO | IN_MOVED_FROM);
+    if (inotify_add_watch(in, tt_hid_dev_dir(), IN_CREATE | IN_DELETE | IN_ATTRIB | IN_MOVED_TO | IN_MOVED_FROM) >= 0)
+        __atomic_store_n(&watcher_active, 1, __ATOMIC_RELEASE);
     rescan_and_notify();   /* anything that changed between the registration and the watch */
     char buf[4096] __attribute__((aligned(8)));
     int kfd = __atomic_load_n(&kick_fd, __ATOMIC_ACQUIRE);
@@ -3405,6 +3439,7 @@ WINAPI DWORD watcher(void *)
             p += sizeof *e + e->len;
         }
         if (!hid) continue;
+        __atomic_add_fetch(&sync_dirty_gen, 1, __ATOMIC_RELEASE);
         /* udev sets permissions right after the node appears: let it, then gather the burst */
         struct pollfd pf = { in, POLLIN, 0 };
         for (int i = 0; i < 4 && poll(&pf, 1, 50) > 0; i++) { r = read(in, buf, sizeof buf); (void)r; }
@@ -3598,6 +3633,7 @@ TT_EXPORTS("user32", devnotify,
 /* monitors changed: let the watcher rescan and notify (callable from native threads) */
 void tt_devenum_kick(void)
 {
+    __atomic_add_fetch(&sync_dirty_gen, 1, __ATOMIC_RELEASE);
     int fd = __atomic_load_n(&kick_fd, __ATOMIC_ACQUIRE);
     uint64_t one = 1;
     if (fd >= 0 && write(fd, &one, 8) != 8) {}

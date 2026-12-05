@@ -116,11 +116,14 @@ struct Pad {
     UINT64 bat_resolve_at = 0;
     bool bat_req = false;
     BYTE bat_type = 1, bat_level = 3; /* BATTERY_TYPE_WIRED, BATTERY_LEVEL_FULL until a reading says otherwise */
+    bool bat_has_info = false;
+    tt_joy_battery_info bat_info = {};
     UINT64 bat_ms = 0;               /* when it was read */
 };
 
 struct {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t bat_cond = PTHREAD_COND_INITIALIZER;
     pthread_once_t once = PTHREAD_ONCE_INIT;
     std::string dir;
     int ino = -1;
@@ -504,6 +507,7 @@ void close_device(Pad *p)   /* xi.lock held */
     if (p->slot >= 0) { xi.slot[p->slot] = nullptr; xi.keyq[p->slot].clear(); publish(p->slot); }
     for (size_t i = 0; i < xi.pads.size(); i++) if (xi.pads[i] == p) { xi.pads.erase(xi.pads.begin() + (long)i); break; }
     p->closed = true;
+    pthread_cond_broadcast(&xi.bat_cond);
     if (!p->ff_pins) free_pad(p);   /* else the last force feedback call in flight frees it */
 }
 
@@ -535,6 +539,7 @@ void resolve_batteries(const std::vector<std::pair<uint32_t, std::string>> &todo
         if (found[k]) { p->bat_dir = dirs[k]; p->bat_resolve_at = 0; p->bat_req = kick = true; }
         else p->bat_resolve_at = ++p->bat_tries < 2 ? now + 3000 : 0;   /* wired: one more look, then never again */
     }
+    pthread_cond_broadcast(&xi.bat_cond);
     pthread_mutex_unlock(&xi.lock);
     if (kick) bat_kick();
 }
@@ -882,6 +887,8 @@ void *battery_thread(void *)
             pthread_mutex_lock(&xi.lock);
             Pad *p = by_id_locked(t.first);
             if (p) {
+                if (ok) { p->bat_info = bi; p->bat_has_info = true; }
+                else p->bat_has_info = false;
                 /* a pad charging (or full) on a USB cable is a wired one to XInput, as on Windows */
                 bool cabled = p->bus == BUS_USB && (st == "Charging" || st == "Full");
                 if (pct < 0 || cabled) { p->bat_type = 1; p->bat_level = 3; }   /* BATTERY_TYPE_WIRED, BATTERY_LEVEL_FULL */
@@ -892,6 +899,7 @@ void *battery_thread(void *)
                 UINT64 now = now_ms();
                 p->bat_ms = now ? now : 1;
                 p->bat_req = false;
+                pthread_cond_broadcast(&xi.bat_cond);
             }
             pthread_mutex_unlock(&xi.lock);
         }
@@ -944,6 +952,34 @@ bool tt_joy_xinput_battery(uint32_t id, uint8_t *type, uint8_t *level)
     pthread_mutex_unlock(&xi.lock);
     if (kick) bat_kick();
     return p != nullptr;
+}
+/* Cached battery snapshot for WGI TryGetBatteryReport: never performs synchronous sysfs or
+ * HID GET_REPORT on the game thread; triggers an async refresh on battery_thread when stale. */
+bool tt_joy_battery_cached(uint32_t id, tt_joy_battery_info *out)
+{
+    pthread_mutex_lock(&xi.lock);
+    Pad *p = by_id_locked(id);
+    if (!p) { pthread_mutex_unlock(&xi.lock); return false; }
+    if (p->bat_ms == 0 && (p->bat_resolve_at == 1 || !p->bat_dir.empty())) {
+        /* Initial async resolve/read just after hotplug: wake input_thread and wait briefly (<= 100 ms). */
+        if (xi.wake >= 0) { uint64_t one = 1; if (write(xi.wake, &one, 8) != 8) {} }
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 100000000L;
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        while (p && p->bat_ms == 0 && (p->bat_resolve_at == 1 || !p->bat_dir.empty())) {
+            if (pthread_cond_timedwait(&xi.bat_cond, &xi.lock, &ts) == ETIMEDOUT) break;
+            p = by_id_locked(id);
+        }
+    }
+    bool ok = false, kick = false;
+    if (p) {
+        if (p->bat_ms != 0 && p->bat_has_info) { *out = p->bat_info; ok = true; }
+        if (!p->bat_dir.empty() && !p->bat_req && now_ms() - p->bat_ms >= 1000) { p->bat_req = true; kick = true; }
+    }
+    pthread_mutex_unlock(&xi.lock);
+    if (kick) bat_kick();
+    return ok;
 }
 
 static WINAPI DWORD tt_XInputGetKeystroke(DWORD i, DWORD reserved, XINPUT_KEYSTROKE *k)

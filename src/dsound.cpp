@@ -228,14 +228,60 @@ HRESULT get_format(const std::vector<BYTE> &f, WAVEFORMATEX *out, DWORD size, DW
     return DS_OK_;
 }
 
-inline float fetch(const BYTE *p, SampleKind k)
+template <SampleKind K>
+inline float fetch_k(const BYTE *p)
 {
-    switch (k) {
-    case K_U8: return ((int)p[0] - 128) * (1.0f / 128);
-    case K_S16: { int16_t s; memcpy(&s, p, 2); return s * (1.0f / 32768); }
-    case K_S24: return (float)(int32_t)((uint32_t)p[0] << 8 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 24) * (1.0f / 2147483648.0f);
-    case K_S32: { int32_t s; memcpy(&s, p, 4); return (float)s * (1.0f / 2147483648.0f); }
-    default: { float f; memcpy(&f, p, 4); return f; }
+    if constexpr (K == K_U8) return ((int)p[0] - 128) * (1.0f / 128.0f);
+    else if constexpr (K == K_S16) { int16_t s; memcpy(&s, p, 2); return s * (1.0f / 32768.0f); }
+    else if constexpr (K == K_S24) return (float)(int32_t)((uint32_t)p[0] << 8 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 24) * (1.0f / 2147483648.0f);
+    else if constexpr (K == K_S32) { int32_t s; memcpy(&s, p, 4); return (float)s * (1.0f / 2147483648.0f); }
+    else { float f; memcpy(&f, p, 4); return f; }
+}
+
+template <SampleKind K>
+static void convert_unity(float *o, const BYTE *s, size_t nsamp)
+{
+    if constexpr (K == K_F32) {
+        memcpy(o, s, nsamp * sizeof(float));
+    } else if constexpr (K == K_S16) {
+        for (size_t k = 0; k < nsamp; k++) { int16_t v; memcpy(&v, s + k * 2, 2); o[k] = v * (1.0f / 32768.0f); }
+    } else if constexpr (K == K_U8) {
+        for (size_t k = 0; k < nsamp; k++) o[k] = ((int)s[k] - 128) * (1.0f / 128.0f);
+    } else if constexpr (K == K_S24) {
+        for (size_t k = 0; k < nsamp; k++) {
+            const BYTE *b = s + k * 3;
+            o[k] = (float)(int32_t)((uint32_t)b[0] << 8 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 24) * (1.0f / 2147483648.0f);
+        }
+    } else {
+        for (size_t k = 0; k < nsamp; k++) { int32_t v; memcpy(&v, s + k * 4, 4); o[k] = (float)v * (1.0f / 2147483648.0f); }
+    }
+}
+
+template <SampleKind K, class FramePtr>
+static void resample_catmull(float *t, const BYTE *mem, uint64_t n, unsigned ch, unsigned block, unsigned bytes,
+                             bool looping, uint64_t step, uint64_t endfp, UINT32 frames,
+                             uint64_t &p, uint64_t &unwrapped, UINT32 &produced, bool &ended, FramePtr &&frame_ptr)
+{
+    for (; produced < frames; produced++) {
+        if (p >= endfp) {
+            if (!looping) { ended = true; break; }
+            p %= endfp;
+        }
+        uint64_t idx = p >> 32;
+        float *o = t + (size_t)produced * ch;
+        float fr = (float)(uint32_t)p * (1.0f / 4294967296.0f);
+        const BYTE *s0, *s1 = mem + (size_t)idx * block, *s2, *s3;
+        if (idx >= 1 && idx + 2 < n) { s0 = s1 - block; s2 = s1 + block; s3 = s2 + block; }
+        else { s0 = frame_ptr((int64_t)idx - 1); s2 = frame_ptr((int64_t)idx + 1); s3 = frame_ptr((int64_t)idx + 2); }
+        float c0 = ((-0.5f * fr + 1.0f) * fr - 0.5f) * fr, c1 = (1.5f * fr - 2.5f) * fr * fr + 1.0f;
+        float c2 = ((-1.5f * fr + 2.0f) * fr + 0.5f) * fr, c3 = (0.5f * fr - 0.5f) * fr * fr;
+        for (unsigned c = 0; c < ch; c++) {
+            float y0 = s0 ? fetch_k<K>(s0 + c * bytes) : 0.0f, y1 = fetch_k<K>(s1 + c * bytes);
+            float y2 = s2 ? fetch_k<K>(s2 + c * bytes) : 0.0f, y3 = s3 ? fetch_k<K>(s3 + c * bytes) : 0.0f;
+            o[c] = c0 * y0 + c1 * y1 + c2 * y2 + c3 * y3;
+        }
+        p += step;
+        unwrapped += step;
     }
 }
 
@@ -531,31 +577,38 @@ void Buffer::mix(float *acc, UINT32 frames)
         if (j < 0) j += (int64_t)n;
         return mem + (size_t)j * block;
     };
-    for (; produced < frames; produced++) {
-        if (p >= endfp) {
-            if (!looping) { ended = true; break; }
-            p %= endfp;
-        }
-        uint64_t idx = p >> 32;
-        float *o = t + (size_t)produced * ch;
-        if (step == ONE) {
-            const BYTE *s = mem + (size_t)idx * block;
-            for (unsigned c = 0; c < ch; c++) o[c] = fetch(s + c * bytes, kind);
-        } else {
-            float fr = (float)(uint32_t)p * (1.0f / 4294967296.0f);
-            const BYTE *s0, *s1 = mem + (size_t)idx * block, *s2, *s3;
-            if (idx >= 1 && idx + 2 < n) { s0 = s1 - block; s2 = s1 + block; s3 = s2 + block; }
-            else { s0 = frame_ptr((int64_t)idx - 1); s2 = frame_ptr((int64_t)idx + 1); s3 = frame_ptr((int64_t)idx + 2); }
-            float c0 = ((-0.5f * fr + 1.0f) * fr - 0.5f) * fr, c1 = (1.5f * fr - 2.5f) * fr * fr + 1.0f;
-            float c2 = ((-1.5f * fr + 2.0f) * fr + 0.5f) * fr, c3 = (0.5f * fr - 0.5f) * fr * fr;
-            for (unsigned c = 0; c < ch; c++) {
-                float y0 = s0 ? fetch(s0 + c * bytes, kind) : 0.0f, y1 = fetch(s1 + c * bytes, kind);
-                float y2 = s2 ? fetch(s2 + c * bytes, kind) : 0.0f, y3 = s3 ? fetch(s3 + c * bytes, kind) : 0.0f;
-                o[c] = c0 * y0 + c1 * y1 + c2 * y2 + c3 * y3;
+    if (step == ONE) {
+        while (produced < frames) {
+            if (p >= endfp) {
+                if (!looping) { ended = true; break; }
+                p %= endfp;
             }
+            uint64_t idx = p >> 32;
+            uint64_t avail = n - idx;
+            UINT32 chunk = avail < (uint64_t)(frames - produced) ? (UINT32)avail : (frames - produced);
+            const BYTE *s = mem + (size_t)idx * block;
+            float *o = t + (size_t)produced * ch;
+            size_t nsamp = (size_t)chunk * ch;
+            switch (kind) {
+            case K_U8:  convert_unity<K_U8>(o, s, nsamp); break;
+            case K_S16: convert_unity<K_S16>(o, s, nsamp); break;
+            case K_S24: convert_unity<K_S24>(o, s, nsamp); break;
+            case K_S32: convert_unity<K_S32>(o, s, nsamp); break;
+            default:    convert_unity<K_F32>(o, s, nsamp); break;
+            }
+            uint64_t adv = (uint64_t)chunk << 32;
+            p += adv;
+            unwrapped += adv;
+            produced += chunk;
         }
-        p += step;
-        unwrapped += step;
+    } else {
+        switch (kind) {
+        case K_U8:  resample_catmull<K_U8>(t, mem, n, ch, block, bytes, looping, step, endfp, frames, p, unwrapped, produced, ended, frame_ptr); break;
+        case K_S16: resample_catmull<K_S16>(t, mem, n, ch, block, bytes, looping, step, endfp, frames, p, unwrapped, produced, ended, frame_ptr); break;
+        case K_S24: resample_catmull<K_S24>(t, mem, n, ch, block, bytes, looping, step, endfp, frames, p, unwrapped, produced, ended, frame_ptr); break;
+        case K_S32: resample_catmull<K_S32>(t, mem, n, ch, block, bytes, looping, step, endfp, frames, p, unwrapped, produced, ended, frame_ptr); break;
+        default:    resample_catmull<K_F32>(t, mem, n, ch, block, bytes, looping, step, endfp, frames, p, unwrapped, produced, ended, frame_ptr); break;
+        }
     }
     if (produced < frames) memset(t + (size_t)produced * ch, 0, (size_t)(frames - produced) * ch * sizeof(float));
     for (FxSlot &s : fx) s.core->process(t, frames);

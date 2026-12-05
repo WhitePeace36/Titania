@@ -262,17 +262,45 @@ struct Resampler {
             made = n < avail ? n : avail;
             memcpy(out, &fifo[(size_t)i * ch], (size_t)made * ch * sizeof(float));
             p += made;
+        } else if (ch == 1) {
+            for (; made < n; made++) {
+                UINT32 i = (UINT32)p;
+                if (i + 2 >= frames) break;
+                float t = (float)(p - i), t2 = t * t, t3 = t2 * t;
+                float c0 = -0.5f * t3 + t2 - 0.5f * t;
+                float c1 = 1.5f * t3 - 2.5f * t2 + 1.0f;
+                float c2 = -1.5f * t3 + 2.0f * t2 + 0.5f * t;
+                float c3 = 0.5f * t3 - 0.5f * t2;
+                const float *s = &fifo[(size_t)(i - 1)];
+                out[made] = c0 * s[0] + c1 * s[1] + c2 * s[2] + c3 * s[3];
+                p += step;
+            }
+        } else if (ch == 2) {
+            for (; made < n; made++) {
+                UINT32 i = (UINT32)p;
+                if (i + 2 >= frames) break;
+                float t = (float)(p - i), t2 = t * t, t3 = t2 * t;
+                float c0 = -0.5f * t3 + t2 - 0.5f * t;
+                float c1 = 1.5f * t3 - 2.5f * t2 + 1.0f;
+                float c2 = -1.5f * t3 + 2.0f * t2 + 0.5f * t;
+                float c3 = 0.5f * t3 - 0.5f * t2;
+                const float *s0 = &fifo[(size_t)(i - 1) * 2];
+                out[(size_t)made * 2] = c0 * s0[0] + c1 * s0[2] + c2 * s0[4] + c3 * s0[6];
+                out[(size_t)made * 2 + 1] = c0 * s0[1] + c1 * s0[3] + c2 * s0[5] + c3 * s0[7];
+                p += step;
+            }
         } else {
             for (; made < n; made++) {
                 UINT32 i = (UINT32)p;
                 if (i + 2 >= frames) break;
-                float t = (float)(p - i);
+                float t = (float)(p - i), t2 = t * t, t3 = t2 * t;
+                float c0 = -0.5f * t3 + t2 - 0.5f * t;
+                float c1 = 1.5f * t3 - 2.5f * t2 + 1.0f;
+                float c2 = -1.5f * t3 + 2.0f * t2 + 0.5f * t;
+                float c3 = 0.5f * t3 - 0.5f * t2;
                 const float *s0 = &fifo[(size_t)(i - 1) * ch], *s1 = s0 + ch, *s2 = s1 + ch, *s3 = s2 + ch;
-                for (UINT32 c = 0; c < ch; c++) {
-                    float a = s0[c], b = s1[c], cc = s2[c], d = s3[c];
-                    out[(size_t)made * ch + c] = (((-0.5f * a + 1.5f * b - 1.5f * cc + 0.5f * d) * t + (a - 2.5f * b + 2.0f * cc - 0.5f * d)) * t +
-                                                  (-0.5f * a + 0.5f * cc)) * t + b;
-                }
+                float *dst = out + (size_t)made * ch;
+                for (UINT32 c = 0; c < ch; c++) dst[c] = c0 * s0[c] + c1 * s1[c] + c2 * s2[c] + c3 * s3[c];
                 p += step;
             }
         }
@@ -334,7 +362,7 @@ struct Voice {
     std::vector<Svf> fstate;
     std::vector<Send> sends;
     std::vector<Fx> fx;
-    std::vector<float> in, a, b, tmp;   /* input mix (submix/master), work buffers */
+    std::vector<float> in, a, b, tmp, mix_buf;   /* input mix (submix/master), work buffers */
     /* source voices */
     SrcFormat fmt;
     IXAudio2VoiceCallback *cb = nullptr;

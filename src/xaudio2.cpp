@@ -330,10 +330,19 @@ void Engine::mix_to_sends(Voice *v, float *buf, UINT32 frames, UINT32 ch)
             bool any = false;
             for (UINT32 sc = 0; sc < ch; sc++) any = any || row[sc] != 0.0f;
             if (!any) continue;
-            for (UINT32 i = 0; i < n; i++) {
-                float acc = 0;
-                for (UINT32 sc = 0; sc < ch; sc++) acc += src[(size_t)i * ch + sc] * row[sc];
-                d->in[(size_t)i * dch + dc] += acc;
+            float *dst = d->in.data() + dc;
+            if (ch == 1) {
+                float g = row[0];
+                for (UINT32 i = 0; i < n; i++) dst[(size_t)i * dch] += src[i] * g;
+            } else if (ch == 2) {
+                float g0 = row[0], g1 = row[1];
+                for (UINT32 i = 0; i < n; i++) dst[(size_t)i * dch] += src[(size_t)i * 2] * g0 + src[(size_t)i * 2 + 1] * g1;
+            } else {
+                for (UINT32 i = 0; i < n; i++) {
+                    float acc = 0;
+                    for (UINT32 sc = 0; sc < ch; sc++) acc += src[(size_t)i * ch + sc] * row[sc];
+                    dst[(size_t)i * dch] += acc;
+                }
             }
         }
     }
@@ -525,7 +534,17 @@ void Engine::process_source(Voice *v)
     if (v->flags & XAUDIO2_VOICE_USEFILTER) run_filter(v->filt, v->fstate, buf->data(), n, c);
     apply_fx(v, buf, n, &c);
     if (v->dead || quit) return;   /* destroyed by another thread while its effects ran */
-    for (UINT32 i = 0; i < n; i++) for (UINT32 k = 0; k < c; k++) (*buf)[(size_t)i * c + k] *= v->vol * v->chvol[k];
+    {
+        float g[XAUDIO2_MAX_AUDIO_CHANNELS];
+        bool unity = true;
+        for (UINT32 k = 0; k < c; k++) { g[k] = v->vol * v->chvol[k]; if (g[k] != 1.0f) unity = false; }
+        if (!unity) {
+            float *p = buf->data();
+            if (c == 1) { float g0 = g[0]; for (UINT32 i = 0; i < n; i++) p[i] *= g0; }
+            else if (c == 2) { float g0 = g[0], g1 = g[1]; for (UINT32 i = 0; i < n; i++) { p[(size_t)i * 2] *= g0; p[(size_t)i * 2 + 1] *= g1; } }
+            else for (UINT32 i = 0; i < n; i++, p += c) for (UINT32 k = 0; k < c; k++) p[k] *= g[k];
+        }
+    }
     mix_to_sends(v, buf->data(), n, c);
     voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnVoiceProcessingPassEnd(); });
 }
@@ -538,17 +557,26 @@ std::vector<float> *Engine::process_mix(Voice *v)
     if (v->kind == SUBMIX && (v->flags & XAUDIO2_VOICE_USEFILTER)) run_filter(v->filt, v->fstate, buf->data(), n, c);
     apply_fx(v, buf, n, &c);
     if (v->dead || quit) return nullptr;   /* destroyed by another thread while its effects ran */
-    for (UINT32 i = 0; i < n; i++) for (UINT32 k = 0; k < c; k++) (*buf)[(size_t)i * c + k] *= v->vol * v->chvol[k];
+    {
+        float g[XAUDIO2_MAX_AUDIO_CHANNELS];
+        bool unity = true;
+        for (UINT32 k = 0; k < c; k++) { g[k] = v->vol * v->chvol[k]; if (g[k] != 1.0f) unity = false; }
+        if (!unity) {
+            float *p = buf->data();
+            if (c == 1) { float g0 = g[0]; for (UINT32 i = 0; i < n; i++) p[i] *= g0; }
+            else if (c == 2) { float g0 = g[0], g1 = g[1]; for (UINT32 i = 0; i < n; i++) { p[(size_t)i * 2] *= g0; p[(size_t)i * 2 + 1] *= g1; } }
+            else for (UINT32 i = 0; i < n; i++, p += c) for (UINT32 k = 0; k < c; k++) p[k] *= g[k];
+        }
+    }
     if (v->kind == MASTER) return buf;
     UINT32 orate = out_rate(v);
     if (orate == v->in_rate) { mix_to_sends(v, buf->data(), n, c); return buf; }
     if (v->rs.ch != c) v->rs.reset(c);
     v->rs.push(buf->data(), n);
     UINT32 on = pass_frames(orate, pass);
-    v->tmp.assign((size_t)on * c, 0.0f);
-    std::vector<float> res((size_t)on * c, 0.0f);
-    v->rs.run(res.data(), on, (double)v->in_rate / orate, nullptr);
-    mix_to_sends(v, res.data(), on, c);
+    v->mix_buf.assign((size_t)on * c, 0.0f);
+    v->rs.run(v->mix_buf.data(), on, (double)v->in_rate / orate, nullptr);
+    mix_to_sends(v, v->mix_buf.data(), on, c);
     return buf;
 }
 

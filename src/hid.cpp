@@ -1211,9 +1211,11 @@ static bool same_dev(const tt_hid_dev *a, const tt_hid_dev *b)
 }
 static void free_dev(tt_hid_dev *d) { for (int i = 0; i < d->ncoll; i++) free(d->coll[i].pp); free(d->coll); free(d); }
 
+static pthread_mutex_t refresh_lock = PTHREAD_MUTEX_INITIALIZER;
 int tt_hid_refresh(void)
 {
     pthread_once(&root_once, root_init);
+    tt::ScopedLock rl(refresh_lock);
     std::vector<std::string> names;
     if (DIR *dir = opendir(root_sys)) {
         struct dirent *e;
@@ -1221,10 +1223,37 @@ int tt_hid_refresh(void)
         closedir(dir);
     }
     std::sort(names.begin(), names.end(), [](const std::string &a, const std::string &b) { return atoi(a.c_str() + 6) < atoi(b.c_str() + 6); });
+    /* Cache parsed report_descriptor + sysfs metadata for already-present (sysname, syspath) bindings
+     * so repeated rescans only invoke scan_one() for newly plugged or reconnected devices. */
+    struct Probe { std::string name, syspath; };
+    std::vector<Probe> probes;
+    probes.reserve(names.size());
+    for (auto &n : names) {
+        char real[PATH_MAX];
+        if (realpath((std::string(root_sys) + "/" + n + "/device").c_str(), real))
+            probes.push_back({ n, real });
+    }
+    std::vector<bool> seen;
+    std::vector<std::string> to_scan;
+    {
+        tt::ScopedLock l(devs_lock);
+        seen.assign(devs.size(), false);
+        for (auto &pr : probes) {
+            bool hit = false;
+            for (size_t i = 0; i < devs.size(); i++) {
+                if (!seen[i] && __atomic_load_n(&devs[i]->present, __ATOMIC_RELAXED) &&
+                    !strcmp(devs[i]->sysname, pr.name.c_str()) && !strcmp(devs[i]->syspath, pr.syspath.c_str())) {
+                    seen[i] = true;
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit) to_scan.push_back(pr.name);
+        }
+    }
     std::vector<tt_hid_dev *> found;
-    for (auto &n : names) if (tt_hid_dev *d = scan_one(n.c_str())) found.push_back(d);
+    for (auto &n : to_scan) if (tt_hid_dev *d = scan_one(n.c_str())) found.push_back(d);
     tt::ScopedLock l(devs_lock);
-    std::vector<bool> seen(devs.size(), false);
     for (tt_hid_dev *f : found) {
         size_t match = devs.size();
         for (size_t i = 0; i < devs.size(); i++) if (!seen[i] && same_dev(devs[i], f)) { match = i; break; }

@@ -1261,12 +1261,25 @@ private:
         switch (fmt_.fmt) {
         case tt_audio_be::FMT_F32: {
             float *dst = (float *)p;
-            for (UINT32 f = 0; f < frames; f++, dst += ch) for (unsigned c = 0; c < ch; c++) dst[c] *= g[c];
+            if (ch == 2) {
+                float g0 = g[0], g1 = g[1];
+                for (UINT32 f = 0; f < frames; f++) { dst[2 * f] *= g0; dst[2 * f + 1] *= g1; }
+            } else {
+                for (UINT32 f = 0; f < frames; f++, dst += ch) for (unsigned c = 0; c < ch; c++) dst[c] *= g[c];
+            }
             break;
         }
         case tt_audio_be::FMT_S16: {
             int16_t *dst = (int16_t *)p;
-            for (UINT32 f = 0; f < frames; f++, dst += ch) for (unsigned c = 0; c < ch; c++) dst[c] = (int16_t)(dst[c] * g[c]);
+            if (ch == 2) {
+                float g0 = g[0], g1 = g[1];
+                for (UINT32 f = 0; f < frames; f++) {
+                    dst[2 * f] = (int16_t)(dst[2 * f] * g0);
+                    dst[2 * f + 1] = (int16_t)(dst[2 * f + 1] * g1);
+                }
+            } else {
+                for (UINT32 f = 0; f < frames; f++, dst += ch) for (unsigned c = 0; c < ch; c++) dst[c] = (int16_t)(dst[c] * g[c]);
+            }
             break;
         }
         case tt_audio_be::FMT_S32: case tt_audio_be::FMT_S24_32: {
@@ -1328,6 +1341,7 @@ private:
     /* one engine period */
     void tick()
     {
+        const bool meter = meter_active();
         if (capture_) {
             if (stream_) {
                 /* what the server recorded, up to the free space: a server delivering in quanta larger
@@ -1343,12 +1357,12 @@ private:
                 while (budget) {
                     UINT32 want = budget < period_frames_ ? budget : period_frames_;
                     UINT32 got = stream_->read(staging2_.data(), want);
-                    if (got) { put_frames(staging2_.data(), got); measure_peaks(staging2_.data(), got, pk); any = true; }
+                    if (got) { put_frames(staging2_.data(), got); if (meter) { measure_peaks(staging2_.data(), got, pk); any = true; } }
                     budget -= got;
                     if (got < want) break;
                 }
                 if (any) store_peaks(pk);   /* servers deliver in quanta larger than the period: keep the last ones until they expire */
-            } else { put_frames(nullptr, period_frames_); float pk[32] = {}; store_peaks(pk); }   /* the null endpoint records silence in real time */
+            } else { put_frames(nullptr, period_frames_); if (meter) { float pk[32] = {}; store_peaks(pk); } }   /* the null endpoint records silence in real time */
             if (event_mode_ && event_ && held_ >= period_frames_) signal_event();
             return;
         }
@@ -1368,23 +1382,25 @@ private:
                 out_write(dst, n);
                 written_ += n;
             }
-            if (n) { float pk[32] = {}; measure_peaks(staging2_.data(), n, pk); store_peaks(pk); }   /* the server takes quanta, not every period */
+            if (n && meter) { float pk[32] = {}; measure_peaks(staging2_.data(), n, pk); store_peaks(pk); }   /* the server takes quanta, not every period */
             if (tt_debug > 2) tt_log("audio tick n=%u held=%u written=%llu played=%llu latency=%llu\n", n, held_, (unsigned long long)written_,
                                      (unsigned long long)played_frames(), (unsigned long long)device_latency_frames());
         } else {
             if (n > held_) n = held_;
             if (null_stalled()) n = 0;   /* test knob: a server that takes nothing for a while */
             /* the null endpoint: what would have gone out, for the meters */
-            float pk[32] = {};
-            if (n) {
-                staging2_.resize((size_t)n * fmt_.block);
-                UINT32 rpos = (wpos_ + bufsize_ - held_) % bufsize_, first = bufsize_ - rpos < n ? bufsize_ - rpos : n;
-                memcpy(staging2_.data(), ring_.data() + (size_t)rpos * fmt_.block, (size_t)first * fmt_.block);
-                memcpy(staging2_.data() + (size_t)first * fmt_.block, ring_.data(), (size_t)(n - first) * fmt_.block);
-                apply_volume(staging2_.data(), n);
-                measure_peaks(staging2_.data(), n, pk);
+            if (meter) {
+                float pk[32] = {};
+                if (n) {
+                    staging2_.resize((size_t)n * fmt_.block);
+                    UINT32 rpos = (wpos_ + bufsize_ - held_) % bufsize_, first = bufsize_ - rpos < n ? bufsize_ - rpos : n;
+                    memcpy(staging2_.data(), ring_.data() + (size_t)rpos * fmt_.block, (size_t)first * fmt_.block);
+                    memcpy(staging2_.data() + (size_t)first * fmt_.block, ring_.data(), (size_t)(n - first) * fmt_.block);
+                    apply_volume(staging2_.data(), n);
+                    measure_peaks(staging2_.data(), n, pk);
+                }
+                store_peaks(pk);
             }
-            store_peaks(pk);
         }
         held_ -= n;
         consumed_ += n;
@@ -1427,6 +1443,7 @@ private:
             UINT32 most = fit < 0 ? 0 : (UINT32)fit + 1;
             n = want < most ? want : most;
         }
+        const bool meter = meter_active();
         float pk[32] = {};
         if (n) {
             staging2_.resize((size_t)n * fmt_.block);
@@ -1441,7 +1458,7 @@ private:
                 for (unsigned c = 0; c < fmt_.channels; c++) { float va = sample_get(a, c); sample_put(o, c, va + (sample_get(b, c) - va) * fr); }
             }
             apply_volume(staging2_.data(), n);
-            measure_peaks(staging2_.data(), n, pk);
+            if (meter) measure_peaks(staging2_.data(), n, pk);
             if (stream_) { out_write(staging2_.data(), n); written_ += n; }
             double end = phase_ + n * ratio_;
             UINT32 adv = (UINT32)end;
@@ -1449,7 +1466,7 @@ private:
             held_ -= adv;
             consumed_ += adv;
         }
-        if (n || !stream_) store_peaks(pk);
+        if ((n || !stream_) && meter) store_peaks(pk);
         if (event_mode_ && event_) signal_event();
     }
 public:
@@ -1471,23 +1488,72 @@ public:
     tt::IUnknown *session_ctl_ = nullptr;   /* GetService(IAudioSessionControl): one object per client (lock_) */
 private:
     /* per-channel peaks of frames that went to (or came from) the device: IAudioMeterInformation */
+    static int meter_refs_;
+    static inline bool meter_active() { return __atomic_load_n(&meter_refs_, __ATOMIC_RELAXED) > 0; }
+public:
+    static void meter_add() { __atomic_add_fetch(&meter_refs_, 1, __ATOMIC_RELAXED); }
+    static void meter_sub() { __atomic_sub_fetch(&meter_refs_, 1, __ATOMIC_RELAXED); }
+private:
     void measure_peaks(const BYTE *p, UINT32 frames, float *pk)
     {
-        unsigned ch = fmt_.channels < 32 ? fmt_.channels : 32;
-        size_t n = (size_t)frames * fmt_.channels;
-        for (size_t i = 0; i < n; i++) {
-            unsigned c = (unsigned)(i % fmt_.channels);
-            if (c >= ch) continue;
-            float v;
-            switch (fmt_.fmt) {
-            case tt_audio_be::FMT_F32: v = ((const float *)p)[i]; break;
-            case tt_audio_be::FMT_S16: v = ((const int16_t *)p)[i] / 32768.0f; break;
-            case tt_audio_be::FMT_S32: case tt_audio_be::FMT_S24_32: v = (float)((const int32_t *)p)[i] / 2147483648.0f; break;
-            case tt_audio_be::FMT_U8: v = (p[i] - 128) / 128.0f; break;
-            default: { const BYTE *b = p + i * 3; v = (float)(int32_t)((uint32_t)b[0] << 8 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 24) / 2147483648.0f; break; }
+        unsigned nch = fmt_.channels, ch = nch < 32 ? nch : 32;
+        if (!frames || !ch) return;
+        switch (fmt_.fmt) {
+        case tt_audio_be::FMT_F32: {
+            const float *s = (const float *)p;
+            if (nch == 2) {
+                float p0 = pk[0], p1 = pk[1];
+                for (UINT32 f = 0; f < frames; f++) {
+                    float a = fabsf(s[2 * f]), b = fabsf(s[2 * f + 1]);
+                    if (a > p0) p0 = a;
+                    if (b > p1) p1 = b;
+                }
+                pk[0] = p0; pk[1] = p1;
+            } else {
+                for (UINT32 f = 0; f < frames; f++, s += nch)
+                    for (unsigned c = 0; c < ch; c++) { float v = fabsf(s[c]); if (v > pk[c]) pk[c] = v; }
             }
-            v = fabsf(v);
-            if (v > pk[c]) pk[c] = v;
+            break;
+        }
+        case tt_audio_be::FMT_S16: {
+            const int16_t *s = (const int16_t *)p;
+            if (nch == 2) {
+                float p0 = pk[0], p1 = pk[1];
+                for (UINT32 f = 0; f < frames; f++) {
+                    float a = fabsf(s[2 * f] * (1.0f / 32768.0f)), b = fabsf(s[2 * f + 1] * (1.0f / 32768.0f));
+                    if (a > p0) p0 = a;
+                    if (b > p1) p1 = b;
+                }
+                pk[0] = p0; pk[1] = p1;
+            } else {
+                for (UINT32 f = 0; f < frames; f++, s += nch)
+                    for (unsigned c = 0; c < ch; c++) { float v = fabsf(s[c] * (1.0f / 32768.0f)); if (v > pk[c]) pk[c] = v; }
+            }
+            break;
+        }
+        case tt_audio_be::FMT_S32: case tt_audio_be::FMT_S24_32: {
+            const int32_t *s = (const int32_t *)p;
+            for (UINT32 f = 0; f < frames; f++, s += nch)
+                for (unsigned c = 0; c < ch; c++) { float v = fabsf((float)s[c] * (1.0f / 2147483648.0f)); if (v > pk[c]) pk[c] = v; }
+            break;
+        }
+        case tt_audio_be::FMT_U8: {
+            const uint8_t *s = p;
+            for (UINT32 f = 0; f < frames; f++, s += nch)
+                for (unsigned c = 0; c < ch; c++) { float v = fabsf((s[c] - 128) * (1.0f / 128.0f)); if (v > pk[c]) pk[c] = v; }
+            break;
+        }
+        default: {
+            for (UINT32 f = 0; f < frames; f++) {
+                const BYTE *fp = p + (size_t)f * fmt_.block;
+                for (unsigned c = 0; c < ch; c++) {
+                    const BYTE *b = fp + c * 3;
+                    float v = fabsf((float)(int32_t)((uint32_t)b[0] << 8 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 24) * (1.0f / 2147483648.0f));
+                    if (v > pk[c]) pk[c] = v;
+                }
+            }
+            break;
+        }
         }
     }
     void store_peaks(const float *pk)
@@ -1798,11 +1864,14 @@ WCHAR *co_u16dup(const std::u16string &s) { return tt_co_wcsdup(s.empty() ? empt
  * the endpoint (render: after session and stream volume, as they go out; capture: as recorded), for
  * the whole endpoint or one session. Like on Windows a meter reads 0 while no stream runs; other
  * processes' streams are not seen (the server mixes them). */
+int AudioClient::meter_refs_ = 0;
+
 class Meter final : public tt::Com<Meter, IAudioMeterInformation> {
     Device *d_;
     Session *s_;   /* nullptr: every session on the endpoint */
 public:
-    Meter(Device *d, Session *s) : d_(d), s_(s) {}
+    Meter(Device *d, Session *s) : d_(d), s_(s) { AudioClient::meter_add(); }
+    ~Meter() { AudioClient::meter_sub(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IAudioMeterInformation }); }
     unsigned channels() const { return __atomic_load_n(&d_->channels, __ATOMIC_ACQUIRE); }
     HRESULT collect(float *pk, unsigned n)

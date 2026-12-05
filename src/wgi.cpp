@@ -25,6 +25,7 @@
  */
 #include "winrt.h"
 #include "joystick.h"
+bool tt_joy_battery_cached(uint32_t id, tt_joy_battery_info *out);   /* src/xinput.cpp */
 #include <dirent.h>
 #include <limits.h>
 #include <string>
@@ -543,11 +544,11 @@ public:
     HRESULT WINAPI get_Status(INT32 *v) override { if (!v) return E_POINTER; *v = status; return S_OK; }
 };
 
-/* the controller's battery (src/xinput.cpp reads its power supply) */
-BatteryReport *controller_battery(const char *dev_path)
+/* the controller's battery (cached async snapshot from src/xinput.cpp's battery_thread) */
+BatteryReport *controller_battery(uint32_t id)
 {
     tt_joy_battery_info b;
-    if (!tt_joy_battery(dev_path, &b)) return nullptr;
+    if (!::tt_joy_battery_cached(id, &b)) return nullptr;
     BatteryReport *r = new BatteryReport;
     r->status = b.status; r->remaining = b.remaining; r->full = b.full; r->design = b.design;
     if (b.has_rate) r->rate = b.rate;
@@ -560,7 +561,7 @@ template <class O> struct BatteryPart final : Part<IGameControllerBatteryInfo, O
     HRESULT WINAPI TryGetBatteryReport(IInspectable **v) override
     {
         if (!v) return E_POINTER;
-        *v = controller_battery(this->o_->dev->info.path);
+        *v = controller_battery(this->o_->dev->info.id);
         return S_OK;
     }
 };
