@@ -3586,7 +3586,7 @@ static __attribute__((noinline)) int exit_trace(int damage)
     char v[16];
     gev("TT_EXITTRACE_PROBE", v, sizeof v);
     MEMORY_BASIC_INFORMATION mbi;
-    VirtualQuery((void *)GetProcAddress(GetModuleHandleA("user32.dll") ? GetModuleHandleA("user32.dll") : LoadLibraryA("user32.dll"), "GetSystemMetrics"), &mbi, sizeof mbi);
+    VirtualQuery((void *)GetProcAddress(GetModuleHandleA("gdi32.dll") ? GetModuleHandleA("gdi32.dll") : LoadLibraryA("gdi32.dll"), "GetStockObject"), &mbi, sizeof mbi);
     if (damage) {
         BYTE *hdr = (BYTE *)GetModuleHandleA(NULL);
         DWORD old;
@@ -4436,6 +4436,54 @@ static void test_immutable_parent_pid(void)
     if (!gl || p1 != mid_pid) printf("ppid output: [%s]\n", buf);
 }
 
+/* Topic 340: \\?\GLOBALROOT\Device\HarddiskVolumeN\... NT volume paths resolve cleanly via CreateFileW */
+static void test_globalroot_paths(void)
+{
+    WCHAR tmpdir[MAX_PATH], path[MAX_PATH];
+    CHECK(GetTempPathW(MAX_PATH, tmpdir) > 0);
+    if (!tmpdir[0] || tmpdir[1] != L':') return;
+    DWORD pid = GetCurrentProcessId();
+    swprintf(path, MAX_PATH, L"%stt_globalroot_%lu.txt", tmpdir, (unsigned long)pid);
+    HANDLE wf = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(wf != INVALID_HANDLE_VALUE);
+    if (wf == INVALID_HANDLE_VALUE) return;
+    static const char msg[] = "globalroot-ok";
+    DWORD wr = 0;
+    CHECK(WriteFile(wf, msg, sizeof msg - 1, &wr, NULL) && wr == sizeof msg - 1);
+    CloseHandle(wf);
+
+    /* QueryDosDeviceW gives the canonical \Device\HarddiskVolumeN for tmpdir's drive */
+    WCHAR drv[3] = { tmpdir[0], L':', 0 }, dev[128] = { 0 };
+    CHECK(QueryDosDeviceW(drv, dev, 128) > 0 && !_wcsnicmp(dev, L"\\Device\\HarddiskVolume", 22));
+    WCHAR full[512];
+    const WCHAR *rest = path + 2;   /* starts with '\' */
+    const WCHAR *prefixes[] = {
+        L"\\\\?\\GLOBALROOT",
+        L"\\?\?\\GLOBALROOT",
+        L"",
+    };
+    for (unsigned i = 0; i < sizeof prefixes / sizeof prefixes[0]; i++) {
+        swprintf(full, 512, L"%s%s%s", prefixes[i], dev, rest);
+        HANDLE rf = CreateFileW(full, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(rf != INVALID_HANDLE_VALUE);
+        if (rf != INVALID_HANDLE_VALUE) {
+            char buf[32] = { 0 }; DWORD rd = 0;
+            CHECK(ReadFile(rf, buf, sizeof buf - 1, &rd, NULL) && rd == sizeof msg - 1 && !strcmp(buf, msg));
+            CloseHandle(rf);
+        }
+    }
+    /* \\?\GLOBALROOT\??\C:\... form */
+    swprintf(full, 512, L"\\\\?\\GLOBALROOT\\?\?\\%s", path);
+    HANDLE rf2 = CreateFileW(full, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(rf2 != INVALID_HANDLE_VALUE);
+    if (rf2 != INVALID_HANDLE_VALUE) CloseHandle(rf2);
+    /* Non-existent HarddiskVolume99 fails cleanly */
+    HANDLE bad = CreateFileW(L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolume99\\no_such_file.txt",
+                             GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(bad == INVALID_HANDLE_VALUE);
+    DeleteFileW(path);
+}
+
 int wmain(int argc, wchar_t **argv)
 {
     if (argc > 1 && !wcscmp(argv[1], L"ppid-mid")) return ppid_mid_child();
@@ -4930,6 +4978,7 @@ int wmain(int argc, wchar_t **argv)
     test_jobs();
     test_nt_create_user_process();
     test_immutable_parent_pid();
+    test_globalroot_paths();
 
     if (!fails) printf("PROCESS OK\n");
     return fails;

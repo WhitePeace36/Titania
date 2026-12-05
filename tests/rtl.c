@@ -672,7 +672,76 @@ static void test_ldr(void)
     CHECK(pLdrFindResourceDirectory_U(self, &ri, 3, &p) == ST_INVALID);                       /* a data entry is no directory */
     CHECK(pLdrFindResource_U(self, &ri, 4, &p) == ST_INVALID);
     CHECK(pLdrFindResource_U(NULL, &ri, 3, &p) == (NTSTATUS)0xC0000089);                    /* STATUS_RESOURCE_DATA_NOT_FOUND */
-    CHECK(pLdrFindResource_U(GetModuleHandleA("kernel32.dll"), &ri, 3, &p) == (NTSTATUS)0xC0000089);   /* builtins carry none */
+    CHECK(pLdrFindResource_U(GetModuleHandleA("kernel32.dll"), &ri, 3, &p) == (NTSTATUS)0xC000008A);   /* kernel32 has .rsrc (RT_VERSION/RT_MESSAGETABLE), not RT_RCDATA */
+    {
+        HMODULE ver_mod = LoadLibraryA("version.dll");
+        CHECK(ver_mod != NULL && pLdrFindResource_U(ver_mod, &ri, 3, &p) == (NTSTATUS)0xC0000089);   /* header-only builtin: no .rsrc */
+        if (ver_mod) FreeLibrary(ver_mod);
+    }
+    /* Topic 340: base builtins (ntdll, kernelbase, kernel32, win32u, user32) carry real PE .rsrc sections */
+    {
+        static const char *const base_dlls[] = { "ntdll.dll", "kernelbase.dll", "kernel32.dll", "user32.dll", "win32u.dll" };
+        for (unsigned i = 0; i < sizeof base_dlls / sizeof base_dlls[0]; i++) {
+            HMODULE bm = GetModuleHandleA(base_dlls[i]);
+            if (!bm) bm = LoadLibraryA(base_dlls[i]);
+            CHECK(bm != NULL);
+            if (!bm) continue;
+            LDR_RES_INFO vri = { (ULONG_PTR)RT_VERSION, 1, MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US) };
+            void *vent = NULL, *vptr = NULL; ULONG vsz = 0;
+            CHECK(pLdrFindResource_U(bm, &vri, 3, &vent) == 0 && vent != NULL);
+            CHECK(pLdrAccessResource(bm, (const RES_DATA_ *)vent, &vptr, &vsz) == 0 && vptr && vsz >= 64);
+            /* VS_FIXEDFILEINFO signature 0xFEEF04BD present inside version block */
+            int saw_ffi = 0;
+            for (ULONG off = 0; vptr && off + 4 <= vsz; off += 4) {
+                DWORD sig = 0; memcpy(&sig, (const BYTE *)vptr + off, 4);
+                if (sig == 0xFEEF04BDu) { saw_ffi = 1; break; }
+            }
+            CHECK(saw_ffi);
+            HRSRC vr = FindResourceW(bm, MAKEINTRESOURCEW(1), (LPCWSTR)RT_VERSION);
+            CHECK(vr != NULL && SizeofResource(bm, vr) == vsz && LockResource(LoadResource(bm, vr)) == vptr);
+            /* ntdll, kernelbase, kernel32 also carry RT_MESSAGETABLE */
+            if (i < 3) {
+                LDR_RES_INFO mri = { (ULONG_PTR)RT_MESSAGETABLE, 1, MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US) };
+                void *ment = NULL, *mptr = NULL; ULONG msz = 0;
+                CHECK(pLdrFindResource_U(bm, &mri, 3, &ment) == 0 && ment != NULL);
+                CHECK(pLdrAccessResource(bm, (const RES_DATA_ *)ment, &mptr, &msz) == 0 && mptr && msz >= 16);
+                DWORD nblk = 0; if (mptr) memcpy(&nblk, mptr, 4);
+                CHECK(nblk > 0);
+                HRSRC mr = FindResourceW(bm, MAKEINTRESOURCEW(1), (LPCWSTR)RT_MESSAGETABLE);
+                CHECK(mr != NULL && SizeofResource(bm, mr) == msz && LockResource(LoadResource(bm, mr)) == mptr);
+            }
+        }
+        /* STATUS_RESOURCE_* messages via RtlFindMessage on ntdll */
+        typedef struct { WORD Length, Flags; WCHAR Text[1]; } MRE_;
+        NTFN(NTSTATUS, RtlFindMessage, HMODULE, ULONG, ULONG, ULONG, const MRE_ **);
+        CHECK(pRtlFindMessage != NULL);
+        if (pRtlFindMessage) {
+            static const DWORD res_codes[] = { 0xC0000089u, 0xC000008Au, 0xC000008Bu, 0xC000008Cu, 0xC0000109u, 0xC0000204u };
+            HMODULE nt = GetModuleHandleA("ntdll.dll");
+            for (unsigned i = 0; i < sizeof res_codes / sizeof res_codes[0]; i++) {
+                const MRE_ *mre = NULL;
+                CHECK(pRtlFindMessage(nt, 11, 0x0409, res_codes[i], &mre) == 0 && mre && mre->Length > 4 && (mre->Flags & 1) && mre->Text[0] != 0);
+            }
+        }
+        /* ntdll!RtlWow64GetProcessMachines parity (x64 & i386) */
+        NTFN(NTSTATUS, RtlWow64GetProcessMachines, HANDLE, USHORT *, USHORT *);
+        CHECK(pRtlWow64GetProcessMachines != NULL);
+        if (pRtlWow64GetProcessMachines) {
+            USHORT cur = 0xDEAD, nat = 0xBEEF;
+            USHORT exp_cur = sizeof(void *) == 8 ? 0 : 0x014C;
+            CHECK(pRtlWow64GetProcessMachines(GetCurrentProcess(), &cur, &nat) == 0 && cur == exp_cur && nat == 0x8664);
+            cur = 0xDEAD; nat = 0xBEEF;
+            CHECK(pRtlWow64GetProcessMachines(NULL, &cur, &nat) == 0 && cur == exp_cur && nat == 0x8664);
+            nat = 0xBEEF;
+            CHECK(pRtlWow64GetProcessMachines(GetCurrentProcess(), NULL, &nat) == 0 && nat == 0x8664);
+            cur = 0xDEAD;
+            CHECK(pRtlWow64GetProcessMachines(GetCurrentProcess(), &cur, NULL) == 0 && cur == exp_cur);
+            CHECK(pRtlWow64GetProcessMachines(GetCurrentProcess(), NULL, NULL) == 0);
+            CHECK(pRtlWow64GetProcessMachines((HANDLE)(ULONG_PTR)0x1234, &cur, &nat) == (NTSTATUS)0xC0000008);
+            CHECK(pRtlWow64GetProcessMachines(GetCurrentProcess(), (USHORT *)(ULONG_PTR)0x100, &nat) == (NTSTATUS)0xC0000005);
+            CHECK(pRtlWow64GetProcessMachines(GetCurrentProcess(), &cur, (USHORT *)(ULONG_PTR)0x100) == (NTSTATUS)0xC0000005);
+        }
+    }
     CHECK(pLdrFindResource_U(self, NULL, 3, &p) == (NTSTATUS)0xC0000005);
     CHECK(pLdrFindResource_U(self, &ri, 3, NULL) == (NTSTATUS)0xC0000005);
     CHECK(pLdrAccessResource(self, NULL, &ptr, &size) == (NTSTATUS)0xC0000005);
@@ -1260,17 +1329,16 @@ static void test_env(void)
 static void *export_target(void *p)
 {
 #ifdef _WIN64
-    /* jmp [rip + disp] and 10 x int3 (16 bytes: room for a 14-byte hook): the address is in a table of the image (the
-     * code is the same in the system32 file) */
-    /* ntdll's Nt/Zw exports are Windows' system call stubs (src/syscall.cpp), not thunks: the export is the code */
+    /* On x86-64 every base-DLL export resolves to in-image code (syscall stub, k32/nt body,
+     * 14-byte hook-safe prologue + FF 25 disp32 thunk, or CC C3 Dbg*BreakPoint): GetProcAddress
+     * and the PE EAT return the exact same in-image address. */
     static const BYTE stub[4] = { 0x4C, 0x8B, 0xD1, 0xB8 };   /* mov r10, rcx; mov eax, n */
-    if (p && (!memcmp(p, stub, 4) || ((BYTE *)p)[0] == 0xB8)) return p;   /* (0xB8: NtQuerySystemTime's "mov eax, n; jmp [table]") */
-    if (p && !memcmp(p, "\x4C\x8B\x04\x24", 4)) return p;   /* kernel32's GetProcAddress: code of the image (test_gpa_in_image) */
-    if (p && !memcmp(p, "\x48\x8B\xC9\x48\x8B\xD2", 6)) return p;   /* ntdll's RtlUserThreadStart: in-image entry thunk */
-    if (!p || ((BYTE *)p)[0] != 0xFF || ((BYTE *)p)[1] != 0x25 || memcmp((BYTE *)p + 6, "\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", 10)) return NULL;
-    INT32 disp;
-    memcpy(&disp, (BYTE *)p + 2, 4);
-    return *(void **)((BYTE *)p + 6 + disp);
+    if (!p) return NULL;
+    if (!memcmp(p, stub, 4) || ((BYTE *)p)[0] == 0xB8) return p;   /* syscall stub */
+    if (!memcmp(p, "\x4C\x8B\x04\x24", 4)) return p;               /* kernel32!GetProcAddress body */
+    if (!memcmp(p, "\xCC\xC3", 2)) return p;                       /* ntdll!DbgBreakPoint / DbgUserBreakPoint */
+    if (!memcmp(p, "\x48\x8B\xC9\x48\x8B\xD2", 6) && ((BYTE *)p)[14] == 0xFF && ((BYTE *)p)[15] == 0x25) return p;
+    return NULL;
 #else
     return p;
 #endif
@@ -1314,7 +1382,23 @@ static void export_dir_matches_getprocaddress(HMODULE m)
     const char *first = NULL;
     for (DWORD i = 0; i < ed->NumberOfNames; i++) {
         const char *n = (const char *)b + names[i];
-        if ((void *)GetProcAddress(m, n) != export_target(b + funcs[ords[i]])) { bad++; if (!first) first = n; }
+        DWORD rva = funcs[ords[i]];
+        void *want = NULL;
+        if (rva >= dd->VirtualAddress && rva < dd->VirtualAddress + dd->Size) {
+            /* PE forwarder string (e.g. kernel32 -> NTDLL.Tp*) */
+            const char *fwd = (const char *)(b + rva);
+            const char *dot = strchr(fwd, '.');
+            if (dot && dot - fwd < 32) {
+                char dll[40];
+                snprintf(dll, sizeof dll, "%.*s.dll", (int)(dot - fwd), fwd);
+                HMODULE tm = GetModuleHandleA(dll);
+                if (tm) want = (void *)GetProcAddress(tm, dot + 1);
+            }
+        } else {
+            want = export_target(b + rva);
+        }
+        void *got = (void *)GetProcAddress(m, n);
+        if (!got || got != want) { bad++; if (!first) first = n; }
     }
     CHECK(ed->NumberOfNames > 500 && !bad);
     if (bad) printf("  %lu names of the directory differ from GetProcAddress, first %s\n", bad, first);
@@ -1702,8 +1786,41 @@ static void test_builtin_export_dir(void)
 #ifdef _WIN64
     test_gpa_in_image();
 #endif
-    CHECK(GetModuleHandleA("user32.dll") || LoadLibraryA("user32.dll"));   /* other builtins: headers only, and that must not crash a walker */
-    CHECK(!export_by_walk(GetModuleHandleA("user32.dll"), "MessageBoxW", &in_dir));
+    /* Topic 340: user32.dll now carries a full PE export directory (with in-image MEM_IMAGE PAGE_EXECUTE_READ
+     * thunks on x64); non-base builtins (e.g. advapi32.dll) remain header-only and must not crash a walker. */
+    HMODULE u32 = GetModuleHandleA("user32.dll");
+    if (!u32) u32 = LoadLibraryA("user32.dll");
+    CHECK(u32 != NULL);
+    if (u32) {
+        export_dir_matches_getprocaddress(u32);
+        void *mbw = export_by_walk(u32, "MessageBoxW", &in_dir);
+        CHECK(mbw != NULL && !in_dir && export_target(mbw) == (void *)GetProcAddress(u32, "MessageBoxW"));
+#ifdef _WIN64
+        /* Verify all 5 base DLLs return MEM_IMAGE PAGE_EXECUTE_READ in-image addresses from GetProcAddress */
+        static const struct { const char *dll, *sym; } base_syms[] = {
+            { "ntdll.dll", "RtlNtStatusToDosError" },
+            { "kernel32.dll", "GetTickCount" },
+            { "kernelbase.dll", "PathFileExistsW" },
+            { "user32.dll", "GetSystemMetrics" },
+            { "win32u.dll", "NtUserGetKeyState" },
+        };
+        for (unsigned i = 0; i < sizeof base_syms / sizeof base_syms[0]; i++) {
+            HMODULE bm = GetModuleHandleA(base_syms[i].dll);
+            if (!bm) bm = LoadLibraryA(base_syms[i].dll);
+            void *fn = bm ? (void *)GetProcAddress(bm, base_syms[i].sym) : NULL;
+            MEMORY_BASIC_INFORMATION mbi;
+            CHECK(bm && fn && VirtualQuery(fn, &mbi, sizeof mbi) == sizeof mbi);
+            if (bm && fn) {
+                IMAGE_NT_HEADERS *bh = (IMAGE_NT_HEADERS *)((BYTE *)bm + ((IMAGE_DOS_HEADER *)bm)->e_lfanew);
+                CHECK((BYTE *)fn >= (BYTE *)bm && (BYTE *)fn < (BYTE *)bm + bh->OptionalHeader.SizeOfImage);
+                CHECK(mbi.Type == MEM_IMAGE && mbi.AllocationBase == bm && mbi.Protect == PAGE_EXECUTE_READ);
+            }
+        }
+#endif
+    }
+    HMODULE adv = GetModuleHandleA("advapi32.dll");
+    if (!adv) adv = LoadLibraryA("advapi32.dll");
+    CHECK(adv != NULL && !export_by_walk(adv, "RegCloseKey", &in_dir));
 }
 
 /* ---- RtlIpv6AddressToString(Ex)A/W (src/rtl.cpp): Windows' forms, from Wine's ntdll tests ---- */

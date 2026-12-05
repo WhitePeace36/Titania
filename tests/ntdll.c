@@ -2748,6 +2748,7 @@ static volatile DWORD md5_veh_code;
 static volatile DWORD md5_veh_nparams;
 static volatile ULONG_PTR md5_veh_info0;
 static volatile ULONG_PTR md5_veh_info1;
+static void *volatile md5_veh_exc_addr;
 static volatile ULONG_PTR md5_veh_addrs[4];
 static LONG WINAPI md5_av_veh(EXCEPTION_POINTERS *ep)
 {
@@ -2755,6 +2756,7 @@ static LONG WINAPI md5_av_veh(EXCEPTION_POINTERS *ep)
     DWORD code = ep->ExceptionRecord->ExceptionCode;
     if (code != STATUS_ACCESS_VIOLATION && code != STATUS_GUARD_PAGE_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
     md5_veh_code = code;
+    md5_veh_exc_addr = ep->ExceptionRecord->ExceptionAddress;
     md5_veh_nparams = ep->ExceptionRecord->NumberParameters;
     md5_veh_info0 = ep->ExceptionRecord->NumberParameters >= 1 ? ep->ExceptionRecord->ExceptionInformation[0] : 0;
     md5_veh_info1 = ep->ExceptionRecord->NumberParameters >= 2 ? ep->ExceptionRecord->ExceptionInformation[1] : 0;
@@ -2826,11 +2828,19 @@ static void test_md5_seh(void)
     PVOID veh = AddVectoredExceptionHandler(1, md5_av_veh);
     CHECK(veh != NULL);
 
-    /* 1. MD5Init((void*)0x4) & MD5Init(NULL) -> write AV at 0x4 / 0x0 (H1) */
+    /* 1. MD5Init((void*)0x4) & MD5Init(NULL) -> write AV at 0x4 / 0x0 (H1), ExceptionAddress inside ntdll.dll */
+    void *(WINAPI *pPc2Hdr)(void *, void **) = (void *)GetProcAddress(nt, "RtlPcToFileHeader");
+    CHECK(pPc2Hdr != NULL);
+    md5_veh_exc_addr = NULL;
     CHECK(md5_catch_init(pInit, (void *)(ULONG_PTR)0x4) == 1);
     CHECK(md5_veh_code == STATUS_ACCESS_VIOLATION && md5_veh_nparams == 2 && md5_veh_info0 == 1 && md5_veh_info1 == 0x4);
+    if (pPc2Hdr) {
+        void *fbase = NULL;
+        CHECK(md5_veh_exc_addr != NULL && pPc2Hdr(md5_veh_exc_addr, &fbase) == (void *)nt && fbase == (void *)nt);
+    }
     CHECK(md5_catch_init(pInit, NULL) == 1);
     CHECK(md5_veh_code == STATUS_ACCESS_VIOLATION && md5_veh_nparams == 2 && md5_veh_info0 == 1 && md5_veh_info1 == 0);
+    if (pPc2Hdr) CHECK(pPc2Hdr(md5_veh_exc_addr, NULL) == (void *)nt);
 #ifdef _WIN64
     /* Non-canonical x64 address (#GP): Windows reports { 0, ~(ULONG_PTR)0 } */
     CHECK(md5_catch_init(pInit, (void *)(ULONG_PTR)0x0000800000000000ULL) == 1);
@@ -4353,6 +4363,34 @@ static void test_known_dlls(void)
         struct { void *Base; ULONG Attrs; LARGE_INTEGER Size; } sbi = { 0 };
         SIZE_T sret = 0;
         CHECK(pNtQuerySection(sec, 0, &sbi, sizeof sbi, &sret) == 0 && sbi.Attrs == 0x1000000 /* SEC_IMAGE */ && sbi.Size.QuadPart >= 0x1000);
+        if (i == 4) {
+            /* Topic 340: \KnownDlls\user32.dll must carry full PE sections matching in-memory user32.dll */
+            HMODULE u32 = GetModuleHandleA("user32.dll");
+            if (!u32) u32 = LoadLibraryA("user32.dll");
+            void *uview = NULL; SIZE_T uvsz = 0;
+            CHECK(u32 != NULL && pNtMapViewOfSection(sec, GetCurrentProcess(), &uview, 0, 0, NULL, &uvsz, 2, 0, PAGE_READONLY) == 0 && uview != NULL);
+            if (u32 && uview) {
+                const BYTE *vb = (const BYTE *)uview, *mb = (const BYTE *)u32;
+                const IMAGE_NT_HEADERS *vnt = (const IMAGE_NT_HEADERS *)(vb + ((const IMAGE_DOS_HEADER *)vb)->e_lfanew);
+                const IMAGE_NT_HEADERS *mnt = (const IMAGE_NT_HEADERS *)(mb + ((const IMAGE_DOS_HEADER *)mb)->e_lfanew);
+                CHECK(vnt->FileHeader.NumberOfSections >= 2 && vnt->FileHeader.NumberOfSections == mnt->FileHeader.NumberOfSections);
+                CHECK(vnt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress != 0);
+                CHECK(vnt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress != 0);
+#ifdef _WIN64
+                /* Byte-for-byte .text parity between \KnownDlls\user32.dll and live user32.dll */
+                const IMAGE_SECTION_HEADER *vs = IMAGE_FIRST_SECTION(vnt);
+                int checked_text = 0;
+                for (WORD si = 0; si < vnt->FileHeader.NumberOfSections; si++) {
+                    if (!memcmp(vs[si].Name, ".text", 5)) {
+                        CHECK(vs[si].SizeOfRawData >= 0x1000 && !memcmp(vb + vs[si].VirtualAddress, mb + vs[si].VirtualAddress, vs[si].SizeOfRawData));
+                        checked_text = 1;
+                    }
+                }
+                CHECK(checked_text == 1);
+#endif
+                pNtUnmapViewOfSection(GetCurrentProcess(), uview);
+            }
+        }
         if (i == 0) {
             /* L3: SectionImageInformation (1) on SEC_IMAGE section */
             typedef struct {
@@ -4613,15 +4651,20 @@ static void test_object_types_info(void)
             CHECK(t->TypeName.Buffer == (WCHAR *)(p + sizeof(OTI_)));
             CHECK(t->TypeName.Buffer[t->TypeName.Length / 2] == 0);
             CHECK(t->TypeIndex >= 2 && t->ValidAccessMask != 0);
+            if (!wcscmp(t->TypeName.Buffer, L"Type")) {
+                CHECK(t->TotalNumberOfObjects >= ntypes && t->HighWaterNumberOfObjects >= ntypes);
+            }
             if (!wcscmp(t->TypeName.Buffer, L"Event")) { saw_event = 1; CHECK(t->TotalNumberOfHandles >= t->TotalNumberOfObjects + 1 && t->TotalNumberOfObjects >= 1); }
             if (!wcscmp(t->TypeName.Buffer, L"File")) saw_file = 1;
             if (!wcscmp(t->TypeName.Buffer, L"Section")) saw_section = 1;
             if (!wcscmp(t->TypeName.Buffer, L"Process")) {
                 saw_proc = 1;
+                CHECK(t->TotalNumberOfObjects >= 1 && t->HighWaterNumberOfObjects >= 1);
                 CHECK(t->GenericMapping.GenericWrite == 0x00020BEA && t->GenericMapping.GenericExecute == 0x00121001);
             }
             if (!wcscmp(t->TypeName.Buffer, L"Thread")) {
                 saw_thr = 1;
+                CHECK(t->TotalNumberOfObjects >= 1 && t->HighWaterNumberOfObjects >= 1);
                 CHECK(t->GenericMapping.GenericWrite == 0x00020437 && t->GenericMapping.GenericExecute == 0x00121800);
             }
             if (!wcscmp(t->TypeName.Buffer, L"Directory")) saw_dir = 1;
@@ -4638,6 +4681,167 @@ static void test_object_types_info(void)
     }
     if (ev2) CloseHandle(ev2);
     if (ev) CloseHandle(ev);
+}
+
+/* Topic 340: NtProtectVirtualMemory alignment/write-back/LastError + NtQuerySystemInformation classes 5, 16, 64 */
+static void test_topic340_parity(void)
+{
+    NTF(NTSTATUS, NtProtectVirtualMemory, HANDLE, void **, SIZE_T *, ULONG, ULONG *);
+    NTF(NTSTATUS, NtQuerySystemInformation, int, void *, ULONG, ULONG *);
+    CHECK(pNtProtectVirtualMemory && pNtQuerySystemInformation);
+    if (!pNtProtectVirtualMemory || !pNtQuerySystemInformation) return;
+
+    /* 1. NtProtectVirtualMemory: pointer validation, page-align write-back, LastError preservation */
+    BYTE *mem = (BYTE *)VirtualAlloc(NULL, 0x3000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(mem != NULL);
+    if (mem) {
+        void *pb = mem + 0x123;
+        SIZE_T ps = 0x1000;   /* 0x0123..0x1123 spans pages 0 and 1 (0x0000..0x2000) */
+        ULONG oldp = 0;
+        SetLastError(0x13572468u);
+        CHECK(pNtProtectVirtualMemory(GetCurrentProcess(), &pb, &ps, PAGE_READONLY, &oldp) == 0);
+        CHECK(pb == (void *)mem && ps == 0x2000 && oldp == PAGE_READWRITE);
+        CHECK(GetLastError() == 0x13572468u);
+        /* 0x0123..0x2023 spans pages 0, 1, and 2 (0x0000..0x3000) */
+        pb = mem + 0x123; ps = 0x1F00; oldp = 0;
+        CHECK(pNtProtectVirtualMemory(GetCurrentProcess(), &pb, &ps, PAGE_READWRITE, &oldp) == 0);
+        CHECK(pb == (void *)mem && ps == 0x3000 && oldp == PAGE_READONLY);
+        CHECK(GetLastError() == 0x13572468u);
+
+        /* Bad pointers -> STATUS_ACCESS_VIOLATION, preserving LastError */
+        CHECK(pNtProtectVirtualMemory(GetCurrentProcess(), NULL, &ps, PAGE_READWRITE, &oldp) == (NTSTATUS)0xC0000005);
+        CHECK(pNtProtectVirtualMemory(GetCurrentProcess(), &pb, NULL, PAGE_READWRITE, &oldp) == (NTSTATUS)0xC0000005);
+        CHECK(pNtProtectVirtualMemory(GetCurrentProcess(), &pb, &ps, PAGE_READWRITE, NULL) == (NTSTATUS)0xC0000005);
+        CHECK(pNtProtectVirtualMemory(GetCurrentProcess(), (void **)(ULONG_PTR)0x100, &ps, PAGE_READWRITE, &oldp) == (NTSTATUS)0xC0000005);
+        /* Zero size -> STATUS_INVALID_PARAMETER; bad prot -> STATUS_INVALID_PAGE_PROTECTION */
+        SIZE_T z = 0;
+        CHECK(pNtProtectVirtualMemory(GetCurrentProcess(), &pb, &z, PAGE_READWRITE, &oldp) == (NTSTATUS)0xC000000D);
+        CHECK(pNtProtectVirtualMemory(GetCurrentProcess(), &pb, &ps, 0x12345678u, &oldp) == (NTSTATUS)0xC0000045);
+        CHECK(GetLastError() == 0x13572468u);
+        VirtualFree(mem, 0, MEM_RELEASE);
+    }
+
+    /* 2. SystemProcessInformation (5): ABI layout, HandleCount, non-zero StartAddress, ClientId */
+    {
+        typedef struct {
+            LONGLONG KernelTime, UserTime, CreateTime;
+            ULONG WaitTime;
+            void *StartAddress;
+            HANDLE UniqueProcess, UniqueThread;
+            LONG Priority, BasePriority;
+            ULONG ContextSwitches, ThreadState, WaitReason, Reserved;
+        } STI_;
+        typedef struct {
+            ULONG NextEntryOffset, NumberOfThreads;
+            LONGLONG WorkingSetPrivateSize;
+            ULONG HardFaultCount, NumberOfThreadsHighWatermark;
+            ULONGLONG CycleTime;
+            LONGLONG CreateTime, UserTime, KernelTime;
+            USTR ImageName;
+            LONG BasePriority;
+            HANDLE UniqueProcessId, InheritedFromUniqueProcessId;
+            ULONG HandleCount, SessionId;
+            ULONG_PTR UniqueProcessKey;
+            SIZE_T VmCounters[12];
+            ULONGLONG IoCounters[6];
+        } SPI_;
+        _Static_assert(sizeof(STI_) == (sizeof(void *) == 8 ? 0x50 : 0x40), "STI_ size");
+        _Static_assert(sizeof(SPI_) == (sizeof(void *) == 8 ? 0x100 : 0xB8), "SPI_ size");
+        ULONG need = 0;
+        CHECK(pNtQuerySystemInformation(5, NULL, 0, &need) == ST_INFO_LENGTH_MISMATCH && need >= sizeof(SPI_) + sizeof(STI_));
+        BYTE *buf = (BYTE *)calloc(1, need + 4096);
+        CHECK(buf != NULL);
+        if (buf) {
+            ULONG got = 0;
+            CHECK(pNtQuerySystemInformation(5, buf, need + 4096, &got) == 0 && got > 0);
+            DWORD mypid = GetCurrentProcessId(), mytid = GetCurrentThreadId();
+            int saw_self = 0, saw_tid = 0;
+            for (const BYTE *p = buf; ; ) {
+                const SPI_ *sp = (const SPI_ *)p;
+                CHECK(sp->NumberOfThreads >= 1 && sp->ImageName.Length > 0 && sp->ImageName.Buffer != NULL);
+                if ((DWORD)(ULONG_PTR)sp->UniqueProcessId == mypid) {
+                    saw_self = 1;
+                    CHECK(sp->HandleCount > 0);
+                    const STI_ *ts = (const STI_ *)(p + sizeof(SPI_));
+                    for (ULONG i = 0; i < sp->NumberOfThreads; i++) {
+                        CHECK(ts[i].StartAddress != NULL);
+                        CHECK((DWORD)(ULONG_PTR)ts[i].UniqueProcess == mypid);
+                        if ((DWORD)(ULONG_PTR)ts[i].UniqueThread == mytid) saw_tid = 1;
+                    }
+                }
+                if (!sp->NextEntryOffset) break;
+                p += sp->NextEntryOffset;
+            }
+            CHECK(saw_self && saw_tid);
+            free(buf);
+        }
+    }
+
+    /* 3. SystemHandleInformation (16) and SystemExtendedHandleInformation (64) */
+    {
+        typedef struct {
+            ULONG UniqueProcessId;
+            BYTE ObjectTypeIndex, HandleAttributes;
+            USHORT HandleValue;
+            void *Object;
+            ULONG GrantedAccess;
+        } SHE_;
+        typedef struct { ULONG NumberOfHandles; SHE_ Handles[1]; } SHI_;
+        typedef struct {
+            void *Object;
+            ULONG_PTR UniqueProcessId, HandleValue;
+            ULONG GrantedAccess;
+            USHORT CreatorBackTraceIndex, ObjectTypeIndex;
+            ULONG HandleAttributes, Reserved;
+        } SHEX_;
+        typedef struct { ULONG_PTR NumberOfHandles, Reserved; SHEX_ Handles[1]; } SHIX_;
+        _Static_assert(sizeof(SHE_) == (sizeof(void *) == 8 ? 24 : 16), "SHE_ size");
+        _Static_assert(sizeof(SHEX_) == (sizeof(void *) == 8 ? 40 : 28), "SHEX_ size");
+
+        SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+        HANDLE ev = CreateEventW(&sa, TRUE, FALSE, NULL);
+        CHECK(ev != NULL);
+        if (ev) {
+            DWORD mypid = GetCurrentProcessId();
+            /* Class 16 */
+            ULONG need = 0;
+            CHECK(pNtQuerySystemInformation(16, NULL, 0, &need) == ST_INFO_LENGTH_MISMATCH && need >= sizeof(SHI_));
+            BYTE *b16 = (BYTE *)calloc(1, need + 1024);
+            ULONG got = 0;
+            CHECK(b16 && pNtQuerySystemInformation(16, b16, need + 1024, &got) == 0);
+            if (b16) {
+                const SHI_ *hi = (const SHI_ *)b16;
+                int found = 0;
+                for (ULONG i = 0; i < hi->NumberOfHandles; i++) {
+                    if (hi->Handles[i].UniqueProcessId == mypid && hi->Handles[i].HandleValue == (USHORT)(ULONG_PTR)ev) {
+                        CHECK(hi->Handles[i].Object != NULL && hi->Handles[i].ObjectTypeIndex >= 2 && (hi->Handles[i].HandleAttributes & 1));
+                        found = 1;
+                    }
+                }
+                CHECK(found);
+                free(b16);
+            }
+            /* Class 64 */
+            need = 0;
+            CHECK(pNtQuerySystemInformation(64, NULL, 0, &need) == ST_INFO_LENGTH_MISMATCH && need >= sizeof(SHIX_));
+            BYTE *b64 = (BYTE *)calloc(1, need + 2048);
+            got = 0;
+            CHECK(b64 && pNtQuerySystemInformation(64, b64, need + 2048, &got) == 0);
+            if (b64) {
+                const SHIX_ *hx = (const SHIX_ *)b64;
+                int found = 0;
+                for (ULONG_PTR i = 0; i < hx->NumberOfHandles; i++) {
+                    if (hx->Handles[i].UniqueProcessId == (ULONG_PTR)mypid && hx->Handles[i].HandleValue == (ULONG_PTR)ev) {
+                        CHECK(hx->Handles[i].Object != NULL && hx->Handles[i].ObjectTypeIndex >= 2 && (hx->Handles[i].HandleAttributes & 1));
+                        found = 1;
+                    }
+                }
+                CHECK(found);
+                free(b64);
+            }
+            CloseHandle(ev);
+        }
+    }
 }
 
 int main(int argc, char **argv)
@@ -5113,6 +5317,7 @@ int main(int argc, char **argv)
     test_sections();
     test_known_dlls();
     test_object_types_info();
+    test_topic340_parity();
 
     if (!fails) printf("NTDLL OK\n");
     return fails;

@@ -508,6 +508,49 @@ static void overlapped_event_reset(void)
     }
 }
 
+/* Topic 340: 0-byte overlapped TCP WSARecv (Chromium/Node.js/libuv readiness wait) must pend
+ * with WSA_IO_PENDING on an idle connected socket and complete without consuming data on arrival or EOF. */
+static void zero_byte_overlapped_tcp_recv(void)
+{
+    SOCKET c, s;
+    pair(&c, &s);
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    CHECK(ev != NULL);
+    if (ev) {
+        /* 1. Idle socket: 0-byte WSARecv with {0, NULL} returns WSA_IO_PENDING and stays unsignaled */
+        WSAOVERLAPPED ov; memset(&ov, 0, sizeof ov); ov.hEvent = ev;
+        WSABUF wb = { 0, NULL };
+        DWORD n = 99, flags = 0;
+        CHECK(WSARecv(s, &wb, 1, &n, &flags, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+        CHECK(WaitForSingleObject(ev, 50) == WAIT_TIMEOUT);
+
+        /* 2. Peer writes data: pending 0-byte WSARecv completes with 0 bytes, data stays unread */
+        CHECK(send(c, "hello", 5, 0) == 5);
+        CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0);
+        CHECK(WSAGetOverlappedResult(s, &ov, &n, FALSE, &flags) && n == 0);
+
+        /* 3. Data already buffered: 0-byte WSARecv completes immediately with 0 bytes, still unread */
+        ResetEvent(ev);
+        memset(&ov, 0, sizeof ov); ov.hEvent = ev;
+        n = 99; flags = 0;
+        CHECK(WSARecv(s, &wb, 1, &n, &flags, &ov, NULL) == 0 && n == 0);
+        char buf[16] = { 0 };
+        CHECK(recv(s, buf, sizeof buf, 0) == 5 && !memcmp(buf, "hello", 5));
+
+        /* 4. Idle socket + peer EOF: pending 0-byte WSARecv completes cleanly when peer closes */
+        ResetEvent(ev);
+        memset(&ov, 0, sizeof ov); ov.hEvent = ev;
+        n = 99; flags = 0;
+        CHECK(WSARecv(s, &wb, 1, &n, &flags, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+        CHECK(WaitForSingleObject(ev, 50) == WAIT_TIMEOUT);
+        CHECK(shutdown(c, SD_SEND) == 0);
+        CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0);
+        CHECK(WSAGetOverlappedResult(s, &ov, &n, FALSE, &flags) && n == 0);
+        CloseHandle(ev);
+    }
+    closesocket(s); closesocket(c);
+}
+
 int main(void)
 {
     WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
@@ -520,6 +563,7 @@ int main(void)
     close_handle_cancels();
     cancelio_thread();
     overlapped_event_reset();
+    zero_byte_overlapped_tcp_recv();
     WSACleanup();
     if (!fails) printf("SOCKASYNC OK\n");
     return fails;
