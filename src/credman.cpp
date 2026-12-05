@@ -544,6 +544,7 @@ template <> char *out_str<char>::put(char *&p, const wstr &s)
     char *d = p; d[n] = 0; p += n + 1; return d;
 }
 size_t align8(size_t n) { return (n + 7) & ~(size_t)7; }
+template <class C> size_t align_c(size_t n) { return (n + alignof(C) - 1) & ~(alignof(C) - 1); }
 template <class C> size_t out_size(const cred_rec &r)
 {
     size_t n = align8(sizeof(CREDENTIAL_<C>)) + align8(r.attrs.size() * sizeof(CRED_ATTRIBUTE_<C>));
@@ -552,7 +553,7 @@ template <class C> size_t out_size(const cred_rec &r)
     if (r.alias.set) n += out_str<C>::size(r.alias.s);
     if (r.user.set) n += out_str<C>::size(r.user.s);
     if (!hidden_blob(r.type)) n += r.blob.size();
-    for (const cred_attr &a : r.attrs) n += out_str<C>::size(a.keyword) + a.value.size();
+    for (const cred_attr &a : r.attrs) { n = align_c<C>(n); n += out_str<C>::size(a.keyword) + a.value.size(); }
     return align8(n);
 }
 template <class C> CREDENTIAL_<C> *out_fill(const cred_rec &r, char *base)
@@ -570,6 +571,9 @@ template <class C> CREDENTIAL_<C> *out_fill(const cred_rec &r, char *base)
     if (r.user.set) c->UserName = out_str<C>::put(p, r.user.s);
     if (!hidden_blob(r.type) && !r.blob.empty()) { c->CredentialBlob = (BYTE *)p; c->CredentialBlobSize = (DWORD)r.blob.size(); memcpy(p, r.blob.data(), r.blob.size()); p += r.blob.size(); }
     for (size_t i = 0; i < r.attrs.size(); i++) {
+        /* keep WCHAR keywords 2-byte aligned after odd-sized CredentialBlob or Value payloads */
+        size_t off = align_c<C>((size_t)(p - base));
+        if (base + off > p) { memset(p, 0, (size_t)(base + off - p)); p = base + off; }
         CRED_ATTRIBUTE_<C> &a = c->Attributes[i];
         a.Keyword = out_str<C>::put(p, r.attrs[i].keyword); a.Flags = r.attrs[i].flags;
         a.ValueSize = (DWORD)r.attrs[i].value.size(); a.Value = a.ValueSize ? (BYTE *)p : NULL;

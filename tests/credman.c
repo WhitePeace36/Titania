@@ -151,7 +151,8 @@ int main(int argc, char **argv)
         CHECK(!wcscmp(c->UserName, L"user name") && !wcscmp(c->Comment, L"a comment") && !wcscmp(c->TargetAlias, L"alias"));
         CHECK(c->CredentialBlobSize == sizeof PW && !memcmp(c->CredentialBlob, PW, sizeof PW));
         CHECK(c->AttributeCount == 2 && !wcscmp(c->Attributes[0].Keyword, L"first") && c->Attributes[0].ValueSize == 3 &&
-              !memcmp(c->Attributes[0].Value, "\x01\x00\x02", 3) && !wcscmp(c->Attributes[1].Keyword, L"second") && c->Attributes[1].ValueSize == 0);
+              !memcmp(c->Attributes[0].Value, "\x01\x00\x02", 3) && ((uintptr_t)c->Attributes[1].Keyword & 1) == 0 &&
+              !wcscmp(c->Attributes[1].Keyword, L"second") && c->Attributes[1].ValueSize == 0);
         ULARGE_INTEGER b, t; b.LowPart = before.dwLowDateTime; b.HighPart = before.dwHighDateTime;
         t.LowPart = c->LastWritten.dwLowDateTime; t.HighPart = c->LastWritten.dwHighDateTime;
         CHECK(t.QuadPart >= b.QuadPart && t.QuadPart - b.QuadPart < 600000000ull);

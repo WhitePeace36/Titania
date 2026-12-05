@@ -276,18 +276,30 @@ static void test_c99(void)
         CHECK(ts64_(&a[0], 2) == 0 && ts64_(NULL, TIME_UTC) == 0);
     }
 
-    /* aligned offsets: (p + offset) is aligned; _aligned_free releases it */
+    /* aligned offsets: (p + offset) is aligned; _aligned_free releases it (odd offset leaves p unaligned) */
     void *(__cdecl *aom)(size_t, size_t, size_t) = (void *(__cdecl *)(size_t, size_t, size_t))ucrt("_aligned_offset_malloc");
     void *(__cdecl *aor)(void *, size_t, size_t, size_t) = (void *(__cdecl *)(void *, size_t, size_t, size_t))ucrt("_aligned_offset_realloc");
+    size_t (__cdecl *ams)(void *, size_t, size_t) = (size_t (__cdecl *)(void *, size_t, size_t))ucrt("_aligned_msize");
     if (aom && aor) {
         char *p = aom(100, 64, 8);
         CHECK(p && ((uintptr_t)(p + 8) & 63) == 0);
         if (p) { memset(p, 0x5A, 100); p = aor(p, 300, 64, 8); CHECK(p && ((uintptr_t)(p + 8) & 63) == 0 && p[99] == 0x5A); _aligned_free(p); }
+        p = aom(100, 64, 3);
+        CHECK(p && ((uintptr_t)(p + 3) & 63) == 0 && (!ams || ams(p, 64, 3) == 100));
+        if (p) { memset(p, 0x3C, 100); p = aor(p, 200, 64, 3); CHECK(p && ((uintptr_t)(p + 3) & 63) == 0 && p[99] == 0x3C); _aligned_free(p); }
         *err() = 0;
         CHECK(aom(100, 48, 0) == NULL && *err() == EINVAL);                /* not a power of two */
         CHECK(aom(16, 64, 16) == NULL);                                    /* offset beyond the block */
         *err() = 0;
         CHECK(aom((size_t)-1 - 8, 16, 0) == NULL && *err() == ENOMEM);      /* the size math would wrap */
+    }
+    /* unaligned wide strings (packed structs / PIDLs) */
+    {
+        unsigned char raw[32];
+        static const WCHAR sample[] = L"Hello";
+        memcpy(raw + 1, sample, sizeof sample);
+        CHECK(wcscmp((const WCHAR *)(raw + 1), L"Hello") == 0);
+        CHECK(_wcsicmp((const WCHAR *)(raw + 1), L"hello") == 0);
     }
     int (__cdecl *heapmin_)(void) = (int (__cdecl *)(void))ucrt("_heapmin");
     if (heapmin_) CHECK(heapmin_() == 0);

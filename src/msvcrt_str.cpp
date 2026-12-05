@@ -285,31 +285,48 @@ static CDECL int tt_strncmp(const char *a, const char *b, size_t n)
     if (!TT_64) return (unsigned char)*a - (unsigned char)*b;
     return (unsigned char)*a > (unsigned char)*b ? 1 : (unsigned char)*a < (unsigned char)*b ? -1 : 0;
 }
-static CDECL int tt_wcscmp(const WCHAR *a, const WCHAR *b) { while (*a && *a == *b) { a++; b++; } return (*a > *b) - (*a < *b); }
-static CDECL int tt_wcsncmp(const WCHAR *a, const WCHAR *b, size_t n) { for (size_t i = 0; i < n; i++) { if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1; if (!a[i]) return 0; } return 0; }
-CDECL int tt_crt::tt__wcsicmp(const WCHAR *a, const WCHAR *b) { for (;; a++, b++) { WCHAR x = (WCHAR)towlower(*a), y = (WCHAR)towlower(*b); if (x != y) return x < y ? -1 : 1; if (!x) return 0; } }
-CDECL int tt_crt::tt__wcsnicmp(const WCHAR *a, const WCHAR *b, size_t n) { for (size_t i = 0; i < n; i++) { WCHAR x = (WCHAR)towlower(a[i]), y = (WCHAR)towlower(b[i]); if (x != y) return x < y ? -1 : 1; if (!x) return 0; } return 0; }
-static CDECL WCHAR *tt_wcscpy(WCHAR *d, const WCHAR *s) { WCHAR *r = d; while ((*d++ = *s++)) {} return r; }
-static CDECL WCHAR *tt_wcsncpy(WCHAR *d, const WCHAR *s, size_t n) { size_t i = 0; for (; i < n && s[i]; i++) d[i] = s[i]; for (; i < n; i++) d[i] = 0; return d; }
+/* callers pass WCHAR strings from packed structs (PIDLs, dialog templates) at odd addresses */
+static inline WCHAR rd16(const WCHAR *p) { WCHAR v; memcpy(&v, p, 2); return v; }
+static inline void wr16(WCHAR *p, WCHAR v) { memcpy(p, &v, 2); }
+static CDECL int tt_wcscmp(const WCHAR *a, const WCHAR *b)
+{
+    for (;; a++, b++) { WCHAR x = rd16(a), y = rd16(b); if (x != y || !x) return (x > y) - (x < y); }
+}
+static CDECL int tt_wcsncmp(const WCHAR *a, const WCHAR *b, size_t n)
+{
+    for (size_t i = 0; i < n; i++) { WCHAR x = rd16(a + i), y = rd16(b + i); if (x != y) return x < y ? -1 : 1; if (!x) return 0; }
+    return 0;
+}
+CDECL int tt_crt::tt__wcsicmp(const WCHAR *a, const WCHAR *b)
+{
+    for (;; a++, b++) { WCHAR x = (WCHAR)towlower(rd16(a)), y = (WCHAR)towlower(rd16(b)); if (x != y) return x < y ? -1 : 1; if (!x) return 0; }
+}
+CDECL int tt_crt::tt__wcsnicmp(const WCHAR *a, const WCHAR *b, size_t n)
+{
+    for (size_t i = 0; i < n; i++) { WCHAR x = (WCHAR)towlower(rd16(a + i)), y = (WCHAR)towlower(rd16(b + i)); if (x != y) return x < y ? -1 : 1; if (!x) return 0; }
+    return 0;
+}
+static CDECL WCHAR *tt_wcscpy(WCHAR *d, const WCHAR *s) { WCHAR *r = d; for (;; d++, s++) { WCHAR c = rd16(s); wr16(d, c); if (!c) break; } return r; }
+static CDECL WCHAR *tt_wcsncpy(WCHAR *d, const WCHAR *s, size_t n) { size_t i = 0; for (; i < n; i++) { WCHAR c = rd16(s + i); if (!c) break; wr16(d + i, c); } for (; i < n; i++) wr16(d + i, 0); return d; }
 static CDECL WCHAR *tt_wcscat(WCHAR *d, const WCHAR *s) { tt_wcscpy(d + tt_wcslen_impl(d), s); return d; }
-static CDECL WCHAR *tt_wcsncat(WCHAR *d, const WCHAR *s, size_t n) { WCHAR *e = d + tt_wcslen_impl(d); size_t i = 0; for (; i < n && s[i]; i++) e[i] = s[i]; e[i] = 0; return d; }
-static CDECL WCHAR *tt_wcschr(const WCHAR *s, WCHAR c) { for (;; s++) { if (*s == c) return (WCHAR *)s; if (!*s) return NULL; } }
-static CDECL WCHAR *tt_wcsrchr(const WCHAR *s, WCHAR c) { const WCHAR *r = NULL; for (;; s++) { if (*s == c) r = s; if (!*s) return (WCHAR *)r; } }
+static CDECL WCHAR *tt_wcsncat(WCHAR *d, const WCHAR *s, size_t n) { WCHAR *e = d + tt_wcslen_impl(d); size_t i = 0; for (; i < n; i++) { WCHAR c = rd16(s + i); if (!c) break; wr16(e + i, c); } wr16(e + i, 0); return d; }
+static CDECL WCHAR *tt_wcschr(const WCHAR *s, WCHAR c) { for (;; s++) { WCHAR x = rd16(s); if (x == c) return (WCHAR *)s; if (!x) return NULL; } }
+static CDECL WCHAR *tt_wcsrchr(const WCHAR *s, WCHAR c) { const WCHAR *r = NULL; for (;; s++) { WCHAR x = rd16(s); if (x == c) r = s; if (!x) return (WCHAR *)r; } }
 /* compares character by character: memcmp of the needle's length read past the end of a shorter rest of s
  * (bug: a heap read past a BSTR, make asan) */
 static CDECL WCHAR *tt_wcsstr(const WCHAR *s, const WCHAR *n)
 {
-    if (!*n) return (WCHAR *)s;
-    for (; *s; s++) {
+    if (!rd16(n)) return (WCHAR *)s;
+    for (; rd16(s); s++) {
         size_t i = 0;
-        while (n[i] && s[i] == n[i]) i++;   /* stops at the end of s: n[i] != 0 there */
-        if (!n[i]) return (WCHAR *)s;
+        while (rd16(n + i) && rd16(s + i) == rd16(n + i)) i++;   /* stops at the end of s: n[i] != 0 there */
+        if (!rd16(n + i)) return (WCHAR *)s;
     }
     return NULL;
 }
-static CDECL WCHAR *tt_wcspbrk(const WCHAR *s, const WCHAR *a) { for (; *s; s++) for (const WCHAR *p = a; *p; p++) if (*s == *p) return (WCHAR *)s; return NULL; }
-static CDECL size_t tt_wcsspn(const WCHAR *s, const WCHAR *a) { size_t n = 0; for (; s[n]; n++) { const WCHAR *p = a; while (*p && *p != s[n]) p++; if (!*p) break; } return n; }
-static CDECL size_t tt_wcscspn(const WCHAR *s, const WCHAR *a) { size_t n = 0; for (; s[n]; n++) for (const WCHAR *p = a; *p; p++) if (*p == s[n]) return n; return n; }
+static CDECL WCHAR *tt_wcspbrk(const WCHAR *s, const WCHAR *a) { for (; rd16(s); s++) for (const WCHAR *p = a; rd16(p); p++) if (rd16(s) == rd16(p)) return (WCHAR *)s; return NULL; }
+static CDECL size_t tt_wcsspn(const WCHAR *s, const WCHAR *a) { size_t n = 0; for (; rd16(s + n); n++) { const WCHAR *p = a; while (rd16(p) && rd16(p) != rd16(s + n)) p++; if (!rd16(p)) break; } return n; }
+static CDECL size_t tt_wcscspn(const WCHAR *s, const WCHAR *a) { size_t n = 0; for (; rd16(s + n); n++) for (const WCHAR *p = a; rd16(p); p++) if (rd16(p) == rd16(s + n)) return n; return n; }
 /* _wcsdup(NULL) is NULL, errno untouched (bug: it read through the null pointer) */
 static CDECL WCHAR *tt__wcsdup(const WCHAR *s) { if (!s) return NULL; size_t l = (tt_wcslen_impl(s) + 1) * 2; WCHAR *d = ((WCHAR*)malloc(l)); if (d) memcpy(d, s, l); return d; }
 static __thread WCHAR *wcstok_tls;

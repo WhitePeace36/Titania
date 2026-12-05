@@ -171,6 +171,14 @@ static CDECL int tt__timespec32_get(ms_timespec32 *ts, int base)
  * padding would wrap is ENOMEM. _aligned_malloc/_realloc/_recalloc are the offset-0 forms (bug, audit 9.1: their own
  * copy checked neither, so _aligned_malloc((size_t)-8, 16) returned a 24-byte block and alignment 24 a misaligned one). */
 static bool bad_align(size_t al) { return (al & (al - 1)) != 0; }
+/* an odd _aligned_offset_malloc offset leaves r misaligned: read/write the header with memcpy */
+static inline void aligned_meta_put(uint8_t *r, void *base, size_t n)
+{
+    memcpy(r - sizeof(void *), &base, sizeof base);
+    memcpy(r - 2 * sizeof(void *), &n, sizeof n);
+}
+static inline void *aligned_meta_base(const void *p) { void *b; memcpy(&b, (const uint8_t *)p - sizeof(void *), sizeof b); return b; }
+static inline size_t aligned_meta_size(const void *p) { size_t n; memcpy(&n, (const uint8_t *)p - 2 * sizeof(void *), sizeof n); return n; }
 static CDECL void *tt__aligned_offset_malloc(size_t n, size_t al, size_t off)
 {
     if (bad_align(al) || (off && off >= n)) { fail(EINVAL_); return nullptr; }
@@ -182,11 +190,10 @@ static CDECL void *tt__aligned_offset_malloc(size_t n, size_t al, size_t off)
     uintptr_t p = (uintptr_t)base + hdr + off;
     p = (p + al - 1) & ~(uintptr_t)(al - 1);
     uint8_t *r = (uint8_t *)(p - off);
-    ((void **)r)[-1] = base;
-    ((size_t *)r)[-2] = n;
+    aligned_meta_put(r, base, n);
     return r;
 }
-static CDECL void tt__aligned_free(void *p) { if (p) free(((void **)p)[-1]); }
+static CDECL void tt__aligned_free(void *p) { if (p) free(aligned_meta_base(p)); }
 /* a failed realloc (EINVAL, ENOMEM) leaves the old block as it was; size 0 frees it */
 static CDECL void *tt__aligned_offset_realloc(void *p, size_t n, size_t al, size_t off)
 {
@@ -194,7 +201,7 @@ static CDECL void *tt__aligned_offset_realloc(void *p, size_t n, size_t al, size
     if (!n) { tt__aligned_free(p); return nullptr; }
     void *q = tt__aligned_offset_malloc(n, al, off);
     if (!q) return nullptr;
-    size_t old = ((size_t *)p)[-2];
+    size_t old = aligned_meta_size(p);
     memcpy(q, p, old < n ? old : n);
     tt__aligned_free(p);
     return q;
@@ -202,7 +209,7 @@ static CDECL void *tt__aligned_offset_realloc(void *p, size_t n, size_t al, size
 static CDECL void *tt__aligned_offset_recalloc(void *p, size_t cnt, size_t sz, size_t al, size_t off)
 {
     if (sz && cnt > (size_t)-1 / sz) { fail(12); return nullptr; }
-    size_t n = cnt * sz, old = p ? ((size_t *)p)[-2] : 0;
+    size_t n = cnt * sz, old = p ? aligned_meta_size(p) : 0;
     void *q = tt__aligned_offset_realloc(p, n, al, off);
     if (q && n > old) memset((uint8_t *)q + old, 0, n - old);
     return q;
@@ -215,7 +222,7 @@ static CDECL size_t tt__aligned_msize(void *p, size_t al, size_t off)
 {
     (void)off;
     if (!p || bad_align(al)) { fail(EINVAL_); return (size_t)-1; }
-    return ((size_t *)p)[-2];
+    return aligned_meta_size(p);
 }
 /* _heapmin: give free memory back to the system */
 extern "C" int malloc_trim(size_t);
