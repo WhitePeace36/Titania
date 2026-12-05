@@ -165,3 +165,4 @@ src/fingerprint.*       ^(fingerprint|compat|ntdll|registry|security|files|rtl|i
 src/diskdev.cpp         ^(fingerprint|files|ntdll)
 src/propsys.cpp         ^(propsys|mfplat)
 src/licensing.cpp       ^licensing
+src/fusion.cpp          ^fusion
