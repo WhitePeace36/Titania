@@ -1812,6 +1812,38 @@ static void test_builtin_export_dir(void)
         for (unsigned i = 0; i < sizeof base_syms / sizeof base_syms[0]; i++) {
             HMODULE bm = GetModuleHandleA(base_syms[i].dll);
             if (!bm) bm = LoadLibraryA(base_syms[i].dll);
+#ifndef _WIN64
+            /* Topic 345 M1: even BEFORE any GetProcAddress/EAT fault on bm, DataDirectory[BASERELOC].Size
+             * and .reloc VirtualSize must hold exact reloc_bytes (never 128 KiB LAZY_RELOC) with zero
+             * SizeOfBlock == 0 blocks inside [0, DataDirectory[BASERELOC].Size). */
+            if (bm) {
+                BYTE *mb = (BYTE *)bm;
+                IMAGE_NT_HEADERS *bh = (IMAGE_NT_HEADERS *)(mb + ((IMAGE_DOS_HEADER *)mb)->e_lfanew);
+                IMAGE_DATA_DIRECTORY *rd = &bh->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+                IMAGE_SECTION_HEADER *esec = IMAGE_FIRST_SECTION(bh);
+                DWORD rsec_vsz = 0, rsec_raw = 0;
+                for (WORD si = 0; si < bh->FileHeader.NumberOfSections; si++)
+                    if (!memcmp(esec[si].Name, ".reloc", 7)) { rsec_vsz = esec[si].Misc.VirtualSize; rsec_raw = esec[si].SizeOfRawData; }
+                CHECK(rd->VirtualAddress != 0 && rd->Size >= 8 && rd->Size < 0x20000);
+                CHECK(rsec_vsz == rd->Size && rsec_vsz <= rsec_raw);
+                DWORD at = 0, blks = 0, bad_rel = 0;
+                while (at < rd->Size) {
+                    if (rd->Size - at < 8) { bad_rel++; break; }
+                    DWORD pg = 0, bsz = 0;
+                    memcpy(&pg, mb + rd->VirtualAddress + at, 4);
+                    memcpy(&bsz, mb + rd->VirtualAddress + at + 4, 4);
+                    if (!pg || bsz < 8 || (bsz & 3) || bsz > rd->Size - at) { bad_rel++; break; }
+                    for (DWORD k = 8; k + 2 <= bsz; k += 2) {
+                        WORD e = 0; memcpy(&e, mb + rd->VirtualAddress + at + k, 2);
+                        WORD ty = (WORD)(e >> 12);
+                        if (ty != 0 && ty != 3) bad_rel++;
+                    }
+                    blks++;
+                    at += bsz;
+                }
+                CHECK(!bad_rel && blks > 0 && at == rd->Size);
+            }
+#endif
             void *fn = bm ? (void *)GetProcAddress(bm, base_syms[i].sym) : NULL;
             MEMORY_BASIC_INFORMATION mbi;
             CHECK(bm && fn && VirtualQuery(fn, &mbi, sizeof mbi) == sizeof mbi);
@@ -1843,6 +1875,26 @@ static void test_builtin_export_dir(void)
                 }
                 CHECK(bad_rva == 0);
             }
+        }
+        /* API-set forwarding must resolve to the host base DLL's in-image .text thunk on both x64 and i386 */
+        static const struct { const char *apiset, *host, *sym; } apiset_cases[] = {
+            { "api-ms-win-security-base-l1-2-0.dll", "kernelbase.dll", "CheckTokenMembershipEx" },
+            { "api-ms-win-core-synch-l1-2-0.dll",    "kernelbase.dll", "WaitOnAddress" },
+            { "api-ms-win-core-synch-l1-2-0.dll",    "kernelbase.dll", "InitializeCriticalSection" },
+            { "ext-ms-win-ntuser-window-l1-1-0.dll", "user32.dll",     "GetWindowLongPtrW" },
+            { "ext-ms-win-ntuser-window-l1-1-0.dll", "ntdll.dll",      "DefWindowProcW" },
+        };
+        for (unsigned i = 0; i < sizeof apiset_cases / sizeof apiset_cases[0]; i++) {
+            HMODULE am = LoadLibraryA(apiset_cases[i].apiset);
+            HMODULE hm = GetModuleHandleA(apiset_cases[i].host);
+            const char *hsym = !strcmp(apiset_cases[i].sym, "DefWindowProcW") ? "NtdllDefWindowProc_W" : apiset_cases[i].sym;
+            void *afn = am ? (void *)GetProcAddress(am, apiset_cases[i].sym) : NULL;
+            void *hfn = hm ? (void *)GetProcAddress(hm, hsym) : NULL;
+            MEMORY_BASIC_INFORMATION mbi;
+            CHECK(am && hm && afn && afn == hfn);
+            CHECK(afn && VirtualQuery(afn, &mbi, sizeof mbi) == sizeof mbi &&
+                  mbi.Type == MEM_IMAGE && mbi.AllocationBase == hm && mbi.Protect == PAGE_EXECUTE_READ);
+            if (am) FreeLibrary(am);
         }
     }
     HMODULE adv = GetModuleHandleA("advapi32.dll");

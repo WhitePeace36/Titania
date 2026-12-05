@@ -865,18 +865,21 @@ static void topic345_tests(void)
         CHECK(nt_syms[k] && (BYTE *)nt_syms[k] >= (BYTE *)nt && (BYTE *)nt_syms[k] < (BYTE *)nt + nth->OptionalHeader.SizeOfImage);
         CHECK(VirtualQuery(nt_syms[k], &mbi, sizeof mbi) == sizeof mbi && mbi.Type == MEM_IMAGE && mbi.AllocationBase == nt && mbi.Protect == PAGE_EXECUTE_READ);
     }
-    /* DbgBreakPoint / DbgUserBreakPoint are real in-image int3; ret stubs */
+    /* DbgBreakPoint / DbgUserBreakPoint are real in-image int3; ret stubs (L3: both recognized by tt_is_dbg_bp_addr) */
     CHECK(pDbgBp[0] == 0xCC && pDbgBp[1] == 0xC3);
     CHECK(pDbgUserBp[0] == 0xCC && pDbgUserBp[1] == 0xC3);
     {
         struct frame f;
         NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
-        t345_bp_code = 0; t345_bp_addr = NULL;
         f.rec.Handler = (PEXCEPTION_ROUTINE)t345_bp_handler; f.info = NULL;
         f.rec.Next = tib->ExceptionList; tib->ExceptionList = &f.rec;
+        t345_bp_code = 0; t345_bp_addr = NULL;
         ((void (WINAPI *)(void))pDbgBp)();
-        tib->ExceptionList = f.rec.Next;
         CHECK(t345_bp_code == STATUS_BREAKPOINT && t345_bp_addr == (void *)pDbgBp);
+        t345_bp_code = 0; t345_bp_addr = NULL;
+        ((void (WINAPI *)(void))pDbgUserBp)();
+        CHECK(t345_bp_code == STATUS_BREAKPOINT && t345_bp_addr == (void *)pDbgUserBp);
+        tib->ExceptionList = f.rec.Next;
     }
 
     /* NtContinue / ZwContinue invalid pointers -> STATUS_ACCESS_VIOLATION (API + direct WOW64 syscall 0x43) */
@@ -920,6 +923,60 @@ static void topic345_tests(void)
             CHECK(t345_got_regs[7] == target_esp);
             if (mode == 1) CHECK(t345_apc_ran == 1 && t345_apc_arg == 0xCAFE345u);
         }
+
+        /* L1: NtContinue with target Esp sweeping downward across tt_NtContinue's own local_ctx /
+         * restore_context / tt_restore_context32* stack frames (both normal and iretl via RF=0x10000) */
+        static CONTEXT ov_ctx;
+        DWORD cur_sp = 0;
+        __asm__ volatile("movl %%esp, %0" : "=r"(cur_sp));
+        int ov_bad = 0;
+        for (int use_iret = 0; use_iret < 2; use_iret++) {
+            for (DWORD off = 0x80u; off <= 0x440u; off += 8u) {
+                DWORD tsp = (cur_sp - off) & ~3u;
+                memset(&ov_ctx, 0, sizeof ov_ctx);
+                memset((void *)t345_got_regs, 0, sizeof t345_got_regs);
+                ov_ctx.ContextFlags = CONTEXT_FULL;
+                RtlCaptureContext(&ov_ctx);
+                ov_ctx.Eip = (DWORD)(ULONG_PTR)t345_cont_land;
+                ov_ctx.Esp = tsp;
+                ov_ctx.Eax = 0xA1000000u | off;
+                ov_ctx.Ebx = 0xB2000000u | off;
+                ov_ctx.Ecx = 0xC3000000u | off;
+                ov_ctx.Edx = 0xD4000000u | off;
+                ov_ctx.Esi = 0xE5000000u | off;
+                ov_ctx.Edi = 0xF6000000u | off;
+                ov_ctx.EFlags = (ov_ctx.EFlags & ~0x00014CD5u) | 0x00000041u | (use_iret ? 0x00010000u : 0u);
+                t345_invoke_continue((void *)pZwContinue, &ov_ctx, 0);
+                if (t345_got_regs[0] != (0xA1000000u | off) || t345_got_regs[1] != (0xB2000000u | off) ||
+                    t345_got_regs[2] != (0xC3000000u | off) || t345_got_regs[3] != (0xD4000000u | off) ||
+                    t345_got_regs[4] != (0xE5000000u | off) || t345_got_regs[5] != (0xF6000000u | off) ||
+                    (t345_got_regs[6] & 0x0441u) != 0x0041u || t345_got_regs[7] != tsp)
+                    ov_bad++;
+            }
+        }
+        CHECK(ov_bad == 0);
+
+        /* L2: NtContinue with bare 0x10 bit in ContextFlags (WITHOUT CONTEXT_i386) must NOT touch Dr0/Dr7 */
+        CONTEXT dr_set, dr_chk;
+        memset(&dr_set, 0, sizeof dr_set);
+        dr_set.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        dr_set.Dr0 = (DWORD)(ULONG_PTR)&t345_dr_watch;
+        dr_set.Dr7 = 0x000D0001u;
+        CHECK(SetThreadContext(GetCurrentThread(), &dr_set));
+        memset(&ov_ctx, 0, sizeof ov_ctx);
+        ov_ctx.ContextFlags = CONTEXT_FULL;
+        RtlCaptureContext(&ov_ctx);
+        ov_ctx.ContextFlags = 0x10u;   /* missing CONTEXT_i386 (0x10000) */
+        ov_ctx.Dr0 = 0; ov_ctx.Dr7 = 0;
+        ov_ctx.Eip = (DWORD)(ULONG_PTR)t345_cont_land;
+        ov_ctx.Esp = target_esp;
+        t345_invoke_continue((void *)pZwContinue, &ov_ctx, 0);
+        memset(&dr_chk, 0, sizeof dr_chk);
+        dr_chk.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        CHECK(GetThreadContext(GetCurrentThread(), &dr_chk));
+        CHECK(dr_chk.Dr0 == (DWORD)(ULONG_PTR)&t345_dr_watch && (dr_chk.Dr7 & 0x000F0003u) == 0x000D0001u);
+        dr_set.Dr0 = 0; dr_set.Dr7 = 0;
+        CHECK(SetThreadContext(GetCurrentThread(), &dr_set));
     }
 
     /* Inline-hook KiUserExceptionDispatcher (5-byte jmp rel32 over 14-byte hook-safe prologue) */

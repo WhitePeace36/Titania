@@ -4391,13 +4391,16 @@ static void test_known_dlls(void)
                         if (copy) {
                             memcpy(copy, vb + va, sz);
                             const IMAGE_DATA_DIRECTORY *rd = &vnt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
-                            CHECK(rd->VirtualAddress && rd->Size >= 8);
+                            const IMAGE_DATA_DIRECTORY *mrd = &mnt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+                            CHECK(rd->VirtualAddress && rd->Size >= 8 && rd->Size < 0x20000 && rd->Size == mrd->Size);
                             DWORD delta = (DWORD)((ULONG_PTR)mb - (ULONG_PTR)vb);
-                            for (DWORD at = 0; at + 8 <= rd->Size; ) {
+                            DWORD at = 0, blks = 0, bad_rel = 0;
+                            while (at < rd->Size) {
+                                if (rd->Size - at < 8) { bad_rel++; break; }
                                 DWORD pg = 0, bsz = 0;
                                 memcpy(&pg, vb + rd->VirtualAddress + at, 4);
                                 memcpy(&bsz, vb + rd->VirtualAddress + at + 4, 4);
-                                if (bsz < 8 || bsz > rd->Size - at) break;
+                                if (!pg || bsz < 8 || (bsz & 3) || bsz > rd->Size - at) { bad_rel++; break; }
                                 for (DWORD k = 8; k + 2 <= bsz; k += 2) {
                                     WORD e = 0; memcpy(&e, vb + rd->VirtualAddress + at + k, 2);
                                     if ((e >> 12) == 3) {
@@ -4407,8 +4410,10 @@ static void test_known_dlls(void)
                                         }
                                     }
                                 }
+                                blks++;
                                 at += bsz;
                             }
+                            CHECK(!bad_rel && blks > 0 && at == rd->Size);
                             CHECK(!memcmp(copy, mb + va, sz));
                             free(copy);
                         }
@@ -4491,13 +4496,16 @@ static void test_known_dlls(void)
                         if (copy) {
                             memcpy(copy, b + va, sz);
                             const IMAGE_DATA_DIRECTORY *rd = &mnth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
-                            CHECK(rd->VirtualAddress && rd->Size >= 8);
+                            const IMAGE_DATA_DIRECTORY *lrd = &lnth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+                            CHECK(rd->VirtualAddress && rd->Size >= 8 && rd->Size < 0x20000 && rd->Size == lrd->Size);
                             DWORD delta = (DWORD)((ULONG_PTR)loaded - (ULONG_PTR)b);
-                            for (DWORD at = 0; at + 8 <= rd->Size; ) {
+                            DWORD at = 0, blks = 0, bad_rel = 0;
+                            while (at < rd->Size) {
+                                if (rd->Size - at < 8) { bad_rel++; break; }
                                 DWORD pg = 0, bsz = 0;
                                 memcpy(&pg, b + rd->VirtualAddress + at, 4);
                                 memcpy(&bsz, b + rd->VirtualAddress + at + 4, 4);
-                                if (bsz < 8 || bsz > rd->Size - at) break;
+                                if (!pg || bsz < 8 || (bsz & 3) || bsz > rd->Size - at) { bad_rel++; break; }
                                 for (DWORD k = 8; k + 2 <= bsz; k += 2) {
                                     WORD e = 0; memcpy(&e, b + rd->VirtualAddress + at + k, 2);
                                     if ((e >> 12) == 3) {
@@ -4507,8 +4515,10 @@ static void test_known_dlls(void)
                                         }
                                     }
                                 }
+                                blks++;
                                 at += bsz;
                             }
+                            CHECK(!bad_rel && blks > 0 && at == rd->Size);
                             CHECK(!memcmp(copy, (const unsigned char *)loaded + va, sz));
                             free(copy);
                         }
@@ -4523,6 +4533,55 @@ static void test_known_dlls(void)
         }
         CloseHandle(sec);
     }
+
+#ifndef _WIN64
+    /* Topic 345 H1: crafted i386 ntdll.dll copy with wrapping (0xFFFFFFFC) or out-of-range (0x1000)
+     * Wow64Transition export RVA must be rejected cleanly with ERROR_BAD_EXE_FORMAT (no OOB write or silent skip). */
+    {
+        char sys_nt[MAX_PATH] = { 0 }, tmp_dir[MAX_PATH] = { 0 }, tmp_dll[MAX_PATH] = { 0 };
+        GetSystemWow64DirectoryA(sys_nt, sizeof sys_nt);
+        if (sys_nt[0]) strcat(sys_nt, "\\ntdll.dll");
+        HANDLE hf = sys_nt[0] ? CreateFileA(sys_nt, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL) : INVALID_HANDLE_VALUE;
+        CHECK(hf != INVALID_HANDLE_VALUE);
+        if (hf != INVALID_HANDLE_VALUE) {
+            DWORD fsz = GetFileSize(hf, NULL), got = 0;
+            BYTE *img = (fsz >= 0x2000 && fsz < 16u * 1024u * 1024u) ? (BYTE *)malloc(fsz) : NULL;
+            CHECK(img && ReadFile(hf, img, fsz, &got, NULL) && got == fsz);
+            CloseHandle(hf);
+            if (img && got == fsz) {
+                IMAGE_NT_HEADERS *nth = (IMAGE_NT_HEADERS *)(img + ((IMAGE_DOS_HEADER *)img)->e_lfanew);
+                IMAGE_DATA_DIRECTORY *edd = &nth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+                IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)(img + edd->VirtualAddress);
+                DWORD *funcs = (DWORD *)(img + ed->AddressOfFunctions);
+                DWORD *names = (DWORD *)(img + ed->AddressOfNames);
+                WORD *ords = (WORD *)(img + ed->AddressOfNameOrdinals);
+                DWORD wt_slot = (DWORD)-1;
+                for (DWORD k = 0; k < ed->NumberOfNames; k++) {
+                    if (!strcmp((const char *)(img + names[k]), "Wow64Transition")) { wt_slot = ords[k]; break; }
+                }
+                CHECK(wt_slot != (DWORD)-1);
+                if (wt_slot != (DWORD)-1 && GetTempPathA(sizeof tmp_dir, tmp_dir)) {
+                    static const DWORD bad_rvas[2] = { 0xFFFFFFFCu, 0x1000u };
+                    for (int ci = 0; ci < 2; ci++) {
+                        funcs[wt_slot] = bad_rvas[ci];
+                        snprintf(tmp_dll, sizeof tmp_dll, "%s\\t345_bad_wt_%lu_%d.dll", tmp_dir, (unsigned long)GetCurrentProcessId(), ci);
+                        HANDLE wf = CreateFileA(tmp_dll, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                        DWORD wr = 0;
+                        CHECK(wf != INVALID_HANDLE_VALUE && WriteFile(wf, img, fsz, &wr, NULL) && wr == fsz);
+                        if (wf != INVALID_HANDLE_VALUE) CloseHandle(wf);
+                        SetLastError(0);
+                        HMODULE hbad = LoadLibraryA(tmp_dll);
+                        DWORD err = GetLastError();
+                        CHECK(hbad == NULL && err == ERROR_BAD_EXE_FORMAT);
+                        if (hbad) FreeLibrary(hbad);
+                        DeleteFileA(tmp_dll);
+                    }
+                }
+            }
+            free(img);
+        }
+    }
+#endif
 
     /* 5. Relative open via RootDirectory = \KnownDlls handle + MAXIMUM_ALLOWED */
     if (dir) {
