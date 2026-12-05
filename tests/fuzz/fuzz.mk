@@ -39,7 +39,7 @@ FUZZ_LDFLAGS_usrmarshal  := -Wl,--unresolved-symbols=ignore-all
 FUZZ_LDFLAGS_security_sd := -Wl,--unresolved-symbols=ignore-all
 fuzz_objs = $(patsubst %,$(FUZZ_BUILD)/obj/%.o,$(FUZZ_OBJS_$(1)))
 
-fuzz: $(FUZZERS:%=$(FUZZ_BUILD)/%_fuzz)
+fuzz: $(FUZZERS:%=$(FUZZ_BUILD)/%_fuzz) $(FUZZ_BUILD)/safe_util_test
 $(FUZZ_BUILD)/obj:
 	mkdir -p $@
 $(FUZZ_BUILD)/obj/%.o: src/%.cpp $(wildcard include/*.h src/*.h) | $(FUZZ_BUILD)/obj
@@ -50,9 +50,17 @@ $(FUZZ_BUILD)/obj/fuzz_stubs.o: tests/fuzz/fuzz_stubs.cpp tests/fuzz/fuzz_common
 $(FUZZ_BUILD)/%_fuzz: tests/fuzz/%_fuzz.cpp tests/fuzz/fuzz_common.h $(FUZZ_BUILD)/obj/fuzz_stubs.o $$(call fuzz_objs,$$*) $(wildcard include/*.h src/*.h)
 	$(FUZZ_CXX) $(FUZZ_FLAGS) -fsanitize=fuzzer -MMD -MP -MF $@.d -o $@ $< $(call fuzz_objs,$*) $(FUZZ_BUILD)/obj/fuzz_stubs.o $(FUZZ_LDFLAGS_$*) $(FUZZ_LIBS)
 -include $(wildcard $(FUZZ_BUILD)/*.d $(FUZZ_BUILD)/obj/*.d)
+SAFE_UTIL_FLAGS := -std=gnu++20 -fno-exceptions -fno-rtti -g -O1 -Iinclude -Isrc -D_GNU_SOURCE -D_GLIBCXX_ASSERTIONS -Wall -Wextra
+$(FUZZ_BUILD)/safe_util_test: tests/fuzz/safe_util_test.cpp src/safe_util.cpp include/titania.h | $(FUZZ_BUILD)/obj
+	$(FUZZ_CXX) $(SAFE_UTIL_FLAGS) -fsanitize=address,undefined -fno-sanitize-recover=undefined -o $@ tests/fuzz/safe_util_test.cpp src/safe_util.cpp -lpthread
+safe-util-test: $(FUZZ_BUILD)/safe_util_test
+	@ASAN_OPTIONS=detect_leaks=1 $(FUZZ_BUILD)/safe_util_test
+	@if $(CXX) -m32 $(SAFE_UTIL_FLAGS) -o $(FUZZ_BUILD)/safe_util_test32 tests/fuzz/safe_util_test.cpp src/safe_util.cpp -lpthread 2>/dev/null; then \
+		$(FUZZ_BUILD)/safe_util_test32; \
+	fi
 # every committed input once (the regression inputs of fixed crashes and the seeds), with the harnesses rebuilt first
-fuzz-regress: fuzz
+fuzz-regress: fuzz safe-util-test
 	@sh tests/fuzz/run_fuzz.sh regress $(FUZZERS)
 fuzz-clean:
 	rm -rf $(FUZZ_BUILD)
-.PHONY: fuzz fuzz-regress fuzz-clean
+.PHONY: fuzz fuzz-regress fuzz-clean safe-util-test

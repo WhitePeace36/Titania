@@ -975,7 +975,7 @@ void compact(int hive)
     std::string path = hive_path(hive), tmp;
     int sfd = open_unique_tmp(path, tmp, 0644);
     FILE *f = sfd >= 0 ? fdopen(sfd, "w") : nullptr;
-    if (sfd >= 0 && !f) { close(sfd); unlink(tmp.c_str()); }
+    if (sfd >= 0 && !f) { close(sfd); unlink(tmp.c_str()); tmp.clear(); }
     bool ok = f != nullptr;
     if (f) {
         /* "#arch=": Wine's line, which Lutris reads (cabinstall: where a cab's DLLs go) and keeps when it rewrites
@@ -3040,6 +3040,7 @@ std::string host_path(const char16_t *win)
 int open_unique_tmp(const std::string &path, std::string &tmp_out, mode_t mode)
 {
     static uint32_t seq;
+    tmp_out.clear();
     size_t sl = path.rfind('/');
     std::string dir = sl == std::string::npos ? std::string() : path.substr(0, sl + 1);
     size_t base_len = sl == std::string::npos ? path.size() : path.size() - sl - 1;
@@ -3052,9 +3053,9 @@ int open_unique_tmp(const std::string &path, std::string &tmp_out, mode_t mode)
         r ^= (uint64_t)__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED);
         char sfx[32];
         snprintf(sfx, sizeof sfx, ".tt-%016llx", (unsigned long long)r);
-        tmp_out = base_len > 220 ? dir + sfx : path + sfx;
-        int fd = open(tmp_out.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
-        if (fd >= 0) return fd;
+        std::string cand = base_len > 220 ? dir + sfx : path + sfx;
+        int fd = open(cand.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+        if (fd >= 0) { tmp_out = std::move(cand); return fd; }
         if (errno != EEXIST) return -1;
     }
     errno = EEXIST;

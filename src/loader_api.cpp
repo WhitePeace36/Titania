@@ -318,7 +318,6 @@ static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name)
 }
 static WINAPI HMODULE tt_GetModuleHandleW(LPCWSTR name) { if (!name) return tt_main_module->base; char *s = tt_w2u(name, -1); HMODULE h = u8_GetModuleHandle(s); free(s); return h; }
 void tt_trace_builtin_probe(const char *api, const void *addr, const void *caller);   /* loader.cpp (TITANIA_DEBUG=1) */
-extern bool tt_safe_strnlen(const void *p, size_t unit, size_t max, size_t *len);   /* msvcrt_printf.cpp */
 /* GetModuleHandleEx takes a reference (released with FreeLibrary) unless UNCHANGED_REFCOUNT; PIN keeps
  * the module for good */
 static BOOL module_handle_ex(DWORD flags, const void *name, bool wide, HMODULE *out, const void *caller)

@@ -786,7 +786,6 @@ static_assert(offsetof(KEYED_DATA, AssemblyMetadata) == (TT_64 ? 72 : 44), "ACTC
 #define FIND_ACTCTX_SECTION_KEY_RETURN_HACTCTX 1
 #define FIND_ACTCTX_SECTION_KEY_RETURN_FLAGS 2
 #define FIND_ACTCTX_SECTION_KEY_RETURN_ASSEMBLY_METADATA 4
-extern bool tt_safe_strnlen(const void *p, size_t unit, size_t max, size_t *len);   /* msvcrt_printf.cpp */
 /* what a DLL redirection entry of a shared assembly looks like (ACTIVATION_CONTEXT_DATA_DLL_REDIRECTION:
  * the path omits the assembly root, no path segments) */
 static const ULONG dll_redirection[5] = { 20, 2, 0, 0, 0 };

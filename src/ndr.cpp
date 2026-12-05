@@ -75,7 +75,7 @@ void Eng::put(const void *p, uint64_t n)
         if (n) memcpy(m->Buffer, p, (size_t)n);
         m->Buffer += (size_t)n;
     } else {
-        if ((uint64_t)(uintptr_t)m->Buffer + n > 0x7FFFFFFFu) { fail(RPC_S_OUT_OF_MEMORY); return; }
+        if (n > 0x7FFFFFFFu || (uint64_t)(uintptr_t)m->Buffer > 0x7FFFFFFFu - n) { fail(RPC_S_OUT_OF_MEMORY); return; }
         m->Buffer = (uint8_t *)((uintptr_t)m->Buffer + (size_t)n);
     }
 }

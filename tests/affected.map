@@ -28,6 +28,7 @@ src/msvcrt_file.cpp     FULL
 src/msvcrt_str.cpp      FULL
 src/msvcrt_time.cpp     FULL
 src/msvcrt_internal.h   FULL
+src/safe_util.cpp       FULL
 src/unixlib*            FULL
 third_party/vulkan/*    FULL
 third_party/protocols/* FULL
@@ -51,6 +52,10 @@ src/registry.cpp        ^fuzz-regress
 src/redist.cpp          ^fuzz-regress
 src/redist_dotnet.cpp   ^fuzz-regress
 src/loader*.cpp         ^fuzz-regress
+src/usrmarshal.cpp      ^fuzz-regress
+src/oleaut32.cpp        ^fuzz-regress
+src/ndr.cpp             ^fuzz-regress
+src/security*.cpp       ^fuzz-regress
 
 # no test sees these
 *.md                    NONE

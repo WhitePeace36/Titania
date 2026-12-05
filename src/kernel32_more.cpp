@@ -304,7 +304,6 @@ static WINAPI LONG tt_LdrGetDllFullName(HMODULE m, USTRING_ *out)
  * (bug: va_start in this CDECL function was the SysV one: x64 arguments came from an unset register save area,
  * empty strings and a crash for %s; glibc's conversions; and every message was formatted) */
 int tt_dbg_vsnprintf(char *buf, size_t size, const char *fmt, const void *args);   /* msvcrt_printf.cpp */
-bool tt_safe_strnlen(const void *p, size_t unit, size_t max, size_t *len);
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 constexpr ULONG DPFLTR_COMPONENTS = 160;   /* DPFLTR_ENDOFTABLE_ID of Windows 10 19041 is below this */
 constexpr ULONG DPFLTR_DEFAULT_ID_ = 101;
@@ -528,7 +527,6 @@ static WINAPI BOOL tt_SetFileValidData(HANDLE h, LONGLONG len)
 /* ------------------------------------------------------------------ files by id, hard-link names */
 DWORD tt_path_error(const char *unix_path, int e);   /* file_path.cpp */
 HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWORD share, const void *sa, DWORD flags);   /* file.cpp */
-bool tt_safe_strnlen(const void *p, size_t unit, size_t max, size_t *len);   /* msvcrt_printf.cpp */
 namespace {
 constexpr DWORD ERROR_HANDLE_EOF_ = 38;
 /* absolute host path (prepending getcwd if relative) */
