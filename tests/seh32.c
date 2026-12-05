@@ -671,6 +671,47 @@ int main(int argc, char **argv)
 
     guard_tests();
     diag_tests();
+
+    /* fs:[0] SEH frame catching STATUS_ACCESS_VIOLATION from ntdll!MD5Init/Update/Final */
+    {
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        void (WINAPI *pInit)(void *) = (void *)GetProcAddress(nt, "MD5Init");
+        void (WINAPI *pUpdate)(void *, const unsigned char *, unsigned int) = (void *)GetProcAddress(nt, "MD5Update");
+        void (WINAPI *pFinal)(void *) = (void *)GetProcAddress(nt, "MD5Final");
+        CHECK(pInit && pUpdate && pFinal);
+        unsigned char *ro = (unsigned char *)VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(ro != NULL);
+        if (pInit && pUpdate && pFinal && ro) {
+            pInit(ro);
+            DWORD oldp = 0;
+            CHECK(VirtualProtect(ro, 4096, PAGE_READONLY, &oldp));
+            struct frame f;
+            NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+            f.rec.Handler = (PEXCEPTION_ROUTINE)handler; f.info = &i;
+            f.rec.Next = tib->ExceptionList; tib->ExceptionList = &f.rec;
+
+            memset(&i, 0, sizeof i);
+            pInit((void *)(ULONG_PTR)0x4);
+            CHECK(i.count == 1 && i.code == STATUS_ACCESS_VIOLATION && i.nparams == 2 && i.p0 == 1 && i.p1 == 0x4);
+
+            memset(&i, 0, sizeof i);
+            pInit(ro);
+            CHECK(i.count == 1 && i.code == STATUS_ACCESS_VIOLATION && i.nparams == 2 && i.p0 == 1 && i.p1 == (ULONG_PTR)ro);
+
+            unsigned char sample[4] = { 1, 2, 3, 4 };
+            memset(&i, 0, sizeof i);
+            pUpdate((void *)(ULONG_PTR)0x4, sample, 4);
+            CHECK(i.count == 1 && i.code == STATUS_ACCESS_VIOLATION && i.nparams == 2 && i.p0 == 0 && i.p1 == 0x4);
+
+            memset(&i, 0, sizeof i);
+            pFinal(ro);
+            CHECK(i.count == 1 && i.code == STATUS_ACCESS_VIOLATION && i.nparams == 2 && i.p0 == 1 && i.p1 == (ULONG_PTR)ro);
+
+            tib->ExceptionList = f.rec.Next;
+            VirtualFree(ro, 0, MEM_RELEASE);
+        }
+    }
+
     VirtualFree(code_mem, 0, MEM_RELEASE);
     if (!fails) printf("SEH32 OK\n");
     return fails;

@@ -1152,6 +1152,84 @@ static int misaligned_context_calls(void)
     printf("misaligned_context_calls: %s\n", ok ? "ok" : "FAIL");
     return ok;
 }
+
+typedef struct { DWORD code, nparams; ULONG_PTR info0, info1; } md5_seh_info;
+static LONG md5_seh_filter(EXCEPTION_POINTERS *ep, md5_seh_info *out)
+{
+    out->code = ep->ExceptionRecord->ExceptionCode;
+    out->nparams = ep->ExceptionRecord->NumberParameters;
+    out->info0 = out->nparams >= 1 ? ep->ExceptionRecord->ExceptionInformation[0] : 99;
+    out->info1 = out->nparams >= 2 ? ep->ExceptionRecord->ExceptionInformation[1] : 0;
+    return out->code == STATUS_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH;
+}
+static volatile int md5_fin_ran;
+static __attribute__((noinline)) void md5_inner_finally(void (WINAPI *pInit)(void *), void *p)
+{
+    __try { pInit(p); }
+    __finally { md5_fin_ran++; }
+}
+static int md5_seh_tests(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    void (WINAPI *pInit)(void *) = (void *)GetProcAddress(nt, "MD5Init");
+    void (WINAPI *pUpdate)(void *, const unsigned char *, unsigned int) = (void *)GetProcAddress(nt, "MD5Update");
+    void (WINAPI *pFinal)(void *) = (void *)GetProcAddress(nt, "MD5Final");
+    if (!pInit || !pUpdate || !pFinal) { printf("md5_seh_tests: missing exports\n"); return 0; }
+    unsigned char *two = (unsigned char *)VirtualAlloc(NULL, 8192, MEM_RESERVE, PAGE_NOACCESS);
+    unsigned char *ro = (unsigned char *)VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!two || !ro || VirtualAlloc(two, 4096, MEM_COMMIT, PAGE_READWRITE) != two) return 0;
+    memset(two, 0x55, 4096);
+    pInit(ro);
+    DWORD oldp = 0;
+    if (!VirtualProtect(ro, 4096, PAGE_READONLY, &oldp)) return 0;
+
+    int ok = 1;
+    md5_seh_info info;
+    unsigned char sample[4] = { 1, 2, 3, 4 };
+    unsigned char ctx[104];
+
+    /* MD5Init((void*)0x4) through an inner __finally frame -> real x64 .pdata unwind */
+    md5_fin_ran = 0;
+    memset(&info, 0, sizeof info);
+    __try { md5_inner_finally(pInit, (void *)(ULONG_PTR)0x4); ok = 0; }
+    __except (md5_seh_filter(GetExceptionInformation(), &info)) { }
+    if (info.code != STATUS_ACCESS_VIOLATION || info.nparams != 2 || info.info0 != 1 || info.info1 != 0x4 || md5_fin_ran != 1) ok = 0;
+
+    /* MD5Init on PAGE_READONLY */
+    memset(&info, 0, sizeof info);
+    __try { pInit(ro); ok = 0; }
+    __except (md5_seh_filter(GetExceptionInformation(), &info)) { }
+    if (info.code != STATUS_ACCESS_VIOLATION || info.nparams != 2 || info.info0 != 1 || info.info1 != (ULONG_PTR)ro) ok = 0;
+
+    /* MD5Update((void*)0x4, ...) */
+    memset(&info, 0, sizeof info);
+    __try { pUpdate((void *)(ULONG_PTR)0x4, sample, 4); ok = 0; }
+    __except (md5_seh_filter(GetExceptionInformation(), &info)) { }
+    if (info.code != STATUS_ACCESS_VIOLATION || info.nparams != 2 || info.info0 != 0 || info.info1 != 0x4) ok = 0;
+
+    /* MD5Update(&ctx, boundary_unmapped, 16) */
+    pInit(ctx);
+    memset(&info, 0, sizeof info);
+    __try { pUpdate(ctx, two + 4090, 16); ok = 0; }
+    __except (md5_seh_filter(GetExceptionInformation(), &info)) { }
+    if (info.code != STATUS_ACCESS_VIOLATION || info.nparams != 2 || info.info0 != 0 || info.info1 != (ULONG_PTR)(two + 4096)) ok = 0;
+
+    /* MD5Final((void*)0x4) & MD5Final(ro) */
+    memset(&info, 0, sizeof info);
+    __try { pFinal((void *)(ULONG_PTR)0x4); ok = 0; }
+    __except (md5_seh_filter(GetExceptionInformation(), &info)) { }
+    if (info.code != STATUS_ACCESS_VIOLATION || info.nparams != 2 || info.info0 != 0 || info.info1 != 0x4) ok = 0;
+
+    memset(&info, 0, sizeof info);
+    __try { pFinal(ro); ok = 0; }
+    __except (md5_seh_filter(GetExceptionInformation(), &info)) { }
+    if (info.code != STATUS_ACCESS_VIOLATION || info.nparams != 2 || info.info0 != 1 || info.info1 != (ULONG_PTR)ro) ok = 0;
+
+    VirtualFree(two, 0, MEM_RELEASE);
+    VirtualFree(ro, 0, MEM_RELEASE);
+    printf("md5_seh_tests: %s\n", ok ? "ok" : "FAIL");
+    return ok;
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -1200,6 +1278,7 @@ int main(int argc, char **argv) {
     if (!diag_tests()) ok = 0;
     if (!resume_in_unwind()) ok = 0;
     if (!misaligned_context_calls()) ok = 0;
+    if (!md5_seh_tests()) ok = 0;
 #endif
     printf("%s\n", ok ? "SEH OK" : "SEH FAIL");
     return !ok;
