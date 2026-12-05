@@ -24,6 +24,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#define TT_AI inline __attribute__((always_inline))
+#define TT_NOSP __attribute__((no_stack_protector))
+
 namespace {
 
 constexpr NTSTATUS ST_SUCCESS = 0, ST_TIMEOUT = 0x102, ST_PENDING = 0x103, ST_UNSUCCESSFUL = (NTSTATUS)0xC0000001,
@@ -34,9 +37,6 @@ template <class F> F api(const char *name) { return (F)tt_builtin_lookup("kernel
 struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~KeepLastError() { tt_set_last_error(e); } };
 
 uint64_t realtime_100ns(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return (uint64_t)t.tv_sec * 10000000 + (uint64_t)t.tv_nsec / 100 + 116444736000000000ULL; }
-DWORD nt_timeout_ms(const LONGLONG *t) { return tt_nt_timeout_ms(t); }
-void futex_wait(uint32_t *w, uint32_t v) { syscall(SYS_futex, w, FUTEX_WAIT_PRIVATE, v, NULL, NULL, 0); }
-void futex_wake(uint32_t *w) { syscall(SYS_futex, w, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0); }
 inline DWORD my_tid(void) { return (DWORD)*(ULONG_PTR *)(tt_teb() + TEB_ClientId + sizeof(ULONG_PTR)); }
 
 } // namespace
@@ -67,20 +67,8 @@ static WINAPI NTSTATUS tt_RtlRunOnceExecuteOnce(void *once, void *fn, void *para
     return exec(once, fn, param, ctx) ? ST_SUCCESS : ST_UNSUCCESSFUL;
 }
 
-/* ================================================================== condition variables, critical sections */
+/* ================================================================== critical sections */
 
-static WINAPI NTSTATUS tt_RtlSleepConditionVariableSRW(void *cv, void *lock, const LONGLONG *timeout, ULONG flags)
-{
-    K32(scv, SleepConditionVariableSRW, BOOL (WINAPI *SleepConditionVariableSRW_t)(void *, void *, DWORD, ULONG));
-    KeepLastError keep;
-    return scv(cv, lock, nt_timeout_ms(timeout), flags) ? ST_SUCCESS : ST_TIMEOUT;
-}
-static WINAPI NTSTATUS tt_RtlSleepConditionVariableCS(void *cv, void *cs, const LONGLONG *timeout)
-{
-    K32(scv, SleepConditionVariableCS, BOOL (WINAPI *SleepConditionVariableCS_t)(void *, void *, DWORD));
-    KeepLastError keep;
-    return scv(cv, cs, nt_timeout_ms(timeout)) ? ST_SUCCESS : ST_TIMEOUT;
-}
 static WINAPI NTSTATUS tt_RtlInitializeCriticalSectionEx(void *cs, ULONG spin, ULONG flags)
 {
     K32(icsx, InitializeCriticalSectionEx, BOOL (WINAPI *InitializeCriticalSectionEx_t)(void *, DWORD, DWORD));
@@ -254,25 +242,52 @@ namespace {
  * ULONG_PTR Reserved3[2] (phase futex, threads inside); DWORD Reserved4 (spin count), Reserved5 } */
 struct BARRIER { DWORD left, total; ULONG_PTR phase, inside; DWORD spin, deleted; };
 constexpr DWORD SPIN_ONLY = 1, BLOCK_ONLY = 2, NO_DELETE = 4;
-BOOL barrier_enter(BARRIER *b, DWORD flags)
+constexpr uint32_t PHASE_SLEEPER = 1u, PHASE_STEP = 2u;
+constexpr uint32_t INSIDE_DELETE_WAIT = 0x80000000u;
+static WINAPI __attribute__((noinline, cold)) void ms_futex_wait(uint32_t *w, uint32_t v)
+{
+    syscall(SYS_futex, w, FUTEX_WAIT_PRIVATE, v, NULL, NULL, 0);
+}
+static WINAPI __attribute__((noinline, cold)) void ms_futex_wake_all(uint32_t *w)
+{
+    syscall(SYS_futex, w, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0);
+}
+static WINAPI TT_AI BOOL barrier_enter(BARRIER *b, DWORD flags)
 {
     uint32_t *phase = (uint32_t *)&b->phase, *inside = (uint32_t *)&b->inside;
     bool counted = !(flags & NO_DELETE);   /* DeleteSynchronizationBarrier waits for these to leave */
     if (counted) __atomic_add_fetch(inside, 1, __ATOMIC_ACQ_REL);
-    uint32_t mine = __atomic_load_n(phase, __ATOMIC_ACQUIRE);
+    uint32_t mine = __atomic_load_n(phase, __ATOMIC_ACQUIRE) & ~PHASE_SLEEPER;
     BOOL last = FALSE;
     if (__atomic_sub_fetch(&b->left, 1, __ATOMIC_ACQ_REL) == 0) {   /* the last one: the next phase starts */
         __atomic_store_n(&b->left, b->total, __ATOMIC_RELAXED);
-        __atomic_add_fetch(phase, 1, __ATOMIC_RELEASE);
-        futex_wake(phase);
+        uint32_t prev = __atomic_exchange_n(phase, mine + PHASE_STEP, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(prev & PHASE_SLEEPER, 0)) ms_futex_wake_all(phase);
         last = TRUE;
+    } else if ((flags & SPIN_ONLY) && !(flags & BLOCK_ONLY)) {
+        while ((__atomic_load_n(phase, __ATOMIC_ACQUIRE) & ~PHASE_SLEEPER) == mine) __builtin_ia32_pause();
     } else {
-        DWORD spin = (flags & BLOCK_ONLY) ? 0 : (flags & SPIN_ONLY) ? ~0u : b->spin;
-        DWORD i = 0;
-        for (; i < spin && __atomic_load_n(phase, __ATOMIC_ACQUIRE) == mine; i++) __builtin_ia32_pause();
-        while (__atomic_load_n(phase, __ATOMIC_ACQUIRE) == mine) futex_wait(phase, mine);
+        DWORD spin = (flags & BLOCK_ONLY) ? 0 : b->spin;
+        for (DWORD i = 0; i < spin; i++) {
+            if ((__atomic_load_n(phase, __ATOMIC_ACQUIRE) & ~PHASE_SLEEPER) != mine) goto done;
+            __builtin_ia32_pause();
+        }
+        for (;;) {
+            uint32_t cur = __atomic_load_n(phase, __ATOMIC_ACQUIRE);
+            if ((cur & ~PHASE_SLEEPER) != mine) break;
+            if (!(cur & PHASE_SLEEPER)) {
+                uint32_t exp = mine;
+                if (!__atomic_compare_exchange_n(phase, &exp, mine | PHASE_SLEEPER, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                    continue;
+            }
+            ms_futex_wait(phase, mine | PHASE_SLEEPER);
+        }
     }
-    if (counted && __atomic_sub_fetch(inside, 1, __ATOMIC_ACQ_REL) == 0) futex_wake(inside);
+done:
+    if (counted) {
+        uint32_t rem = __atomic_sub_fetch(inside, 1, __ATOMIC_ACQ_REL);
+        if (__builtin_expect(rem == INSIDE_DELETE_WAIT, 0)) ms_futex_wake_all(inside);
+    }
     return last;
 }
 }
@@ -286,13 +301,17 @@ static WINAPI NTSTATUS tt_RtlInitBarrier(BARRIER *b, LONG count, LONG spin)
     b->deleted = 0;
     return ST_SUCCESS;
 }
-static WINAPI BOOLEAN tt_RtlBarrier(BARRIER *b, ULONG flags) { return (BOOLEAN)barrier_enter(b, flags); }
+static WINAPI TT_NOSP BOOLEAN tt_RtlBarrier(BARRIER *b, ULONG flags) { return (BOOLEAN)barrier_enter(b, flags); }
 /* returns once no thread is inside any more (threads that entered with NO_DELETE are not waited for) */
-static WINAPI void tt_RtlDeleteBarrier(BARRIER *b)
+static WINAPI TT_NOSP void tt_RtlDeleteBarrier(BARRIER *b)
 {
     if (!b) return;
-    uint32_t *inside = (uint32_t *)&b->inside, n;
-    while ((n = __atomic_load_n(inside, __ATOMIC_ACQUIRE))) futex_wait(inside, n);
+    uint32_t *inside = (uint32_t *)&b->inside;
+    uint32_t n = __atomic_or_fetch(inside, INSIDE_DELETE_WAIT, __ATOMIC_ACQ_REL);
+    while ((n & ~INSIDE_DELETE_WAIT) != 0) {
+        ms_futex_wait(inside, n);
+        n = __atomic_load_n(inside, __ATOMIC_ACQUIRE);
+    }
     b->deleted = 1;
 }
 static WINAPI BOOL tt_InitializeSynchronizationBarrier(BARRIER *b, LONG count, LONG spin)
@@ -300,8 +319,8 @@ static WINAPI BOOL tt_InitializeSynchronizationBarrier(BARRIER *b, LONG count, L
     if (tt_RtlInitBarrier(b, count, spin)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL tt_EnterSynchronizationBarrier(BARRIER *b, DWORD flags) { return barrier_enter(b, flags); }
-static WINAPI BOOL tt_DeleteSynchronizationBarrier(BARRIER *b) { tt_RtlDeleteBarrier(b); return TRUE; }
+static WINAPI TT_NOSP BOOL tt_EnterSynchronizationBarrier(BARRIER *b, DWORD flags) { return barrier_enter(b, flags); }
+static WINAPI TT_NOSP BOOL tt_DeleteSynchronizationBarrier(BARRIER *b) { tt_RtlDeleteBarrier(b); return TRUE; }
 
 /* ================================================================== clocks */
 
@@ -317,7 +336,7 @@ static WINAPI BOOLEAN tt_RtlQueryUnbiasedInterruptTime(ULONGLONG *t)
 
 TT_EXPORTS("ntdll", rtl_sync,
     TT_X(RtlRunOnceBeginInitialize), TT_X(RtlRunOnceComplete), TT_X(RtlRunOnceExecuteOnce),
-    TT_X(RtlSleepConditionVariableSRW), TT_X(RtlSleepConditionVariableCS), TT_X(RtlInitializeCriticalSectionEx),
+    TT_X(RtlInitializeCriticalSectionEx),
     TT_X(RtlInitializeCriticalSectionAndSpinCount), TT_X(RtlFlsAlloc), TT_X(RtlFlsFree), TT_X(RtlFlsGetValue), TT_X(RtlFlsSetValue),
     TT_X(RtlInitializeResource), TT_X(RtlDeleteResource), TT_X(RtlAcquireResourceExclusive), TT_X(RtlAcquireResourceShared),
     TT_X(RtlReleaseResource), TT_X(RtlConvertSharedToExclusive), TT_X(RtlConvertExclusiveToShared), TT_X(RtlDumpResource),

@@ -707,6 +707,10 @@ static WINAPI __attribute__((noinline)) void ms_check_owner(tt_mutex_state *m)
 {
     if (owner_gone(m->owner)) { m->owner = 0; m->recursion = 0; m->abandoned = true; }
 }
+static WINAPI __attribute__((noinline, cold)) bool ms_rthread_ended(tt_object *o)
+{
+    return tt_rthread_ended(o, NULL);
+}
 
 /* object (and page) locked */
 static TT_AI bool obj_signaled(tt_object *o, pid_t tid)
@@ -720,7 +724,7 @@ static TT_AI bool obj_signaled(tt_object *o, pid_t tid)
         return m->owner == 0 || m->owner == tid;
     }
     case TT_OBJ_SEMAPHORE: return tt_sms(o)->count > 0;
-    case TT_OBJ_THREAD: return o->u.thread.t ? o->u.thread.t->finished : tt_rthread_ended(o, NULL);   /* (a child's primary thread: no tt_thread) */
+    case TT_OBJ_THREAD: return o->u.thread.t ? o->u.thread.t->finished : ms_rthread_ended(o);   /* (a child's primary thread: no tt_thread) */
     case TT_OBJ_PROCESS: return o->u.process.exited;
     case TT_OBJ_IOCP: return __atomic_load_n(&o->u.iocp.queued, __ATOMIC_ACQUIRE) != 0;   /* a wait does not take the packet */
     default: return true;
@@ -747,7 +751,7 @@ static TT_AI bool obj_maybe_signaled(tt_object *o, pid_t tid)
     case TT_OBJ_TIMER: return __atomic_load_n(&tt_tms(o)->signaled, __ATOMIC_RELAXED);
     case TT_OBJ_MUTEX: { pid_t ow = __atomic_load_n(&tt_mxs(o)->owner, __ATOMIC_RELAXED); return ow == 0 || ow == tid || o->sh; }
     case TT_OBJ_SEMAPHORE: return __atomic_load_n(&tt_sms(o)->count, __ATOMIC_RELAXED) > 0;
-    case TT_OBJ_THREAD: return o->u.thread.t ? __atomic_load_n(&o->u.thread.t->finished, __ATOMIC_RELAXED) : tt_rthread_ended(o, NULL);
+    case TT_OBJ_THREAD: return o->u.thread.t ? __atomic_load_n(&o->u.thread.t->finished, __ATOMIC_RELAXED) : ms_rthread_ended(o);
     case TT_OBJ_PROCESS: return __atomic_load_n(&o->u.process.exited, __ATOMIC_RELAXED);
     case TT_OBJ_IOCP: return __atomic_load_n(&o->u.iocp.queued, __ATOMIC_RELAXED) != 0;
     default: return true;
@@ -1012,7 +1016,8 @@ static __attribute__((noinline, cold)) void thread_wake_fd(tt_thread *t)
 void tt_thread_wake(tt_thread *t)
 {
     __atomic_add_fetch(&t->wake_seq, 1, __ATOMIC_SEQ_CST);
-    tt_futex_wake(&t->wake_seq, 1);
+    if (__atomic_load_n(&t->wake_sleeping, __ATOMIC_SEQ_CST))
+        tt_futex_wake(&t->wake_seq, 1);
     if (__builtin_expect(__atomic_load_n(&t->msg_wake_fd1, __ATOMIC_RELAXED) != 0, 0)) thread_wake_fd(t);   /* orpc.cpp's STA wait */
 }
 
@@ -1240,7 +1245,8 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
             }
             __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
             int r = 0;
-            if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_PENDING) r = ms_futex_wait(&me->wake_seq, seq, prel);
+            if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_PENDING && __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) == seq)
+                r = ms_futex_wait(&me->wake_seq, seq, prel);
             __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
             if (timeout != INFINITE && !slice && r != 0 && ms_errno() == ETIMEDOUT) timed_out = true;
             if (slice && !all) for (DWORD i = 0; i < count && q.signaled == Q_PENDING; i++) any_try(&q, i);
@@ -2603,12 +2609,15 @@ static WINAPI BOOLEAN tt_TryAcquireSRWLockShared(SRWLOCK *l)
            __atomic_compare_exchange_n(s, &v, v + SRW_SHARED_ONE, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
 }
 
-/* ------------------------------------------------------------------ CONDITION_VARIABLE */
+/* the calling thread owns the section */
+static WINAPI BOOL tt_RtlIsCriticalSectionLockedByThread(CRITICAL_SECTION *cs)
+{ return cs && cs->RecursionCount > 0 && (DWORD)(uintptr_t)cs->OwningThread == cur_tid(); }
+static WINAPI BOOL tt_RtlIsCriticalSectionLocked(CRITICAL_SECTION *cs) { return cs && cs->RecursionCount > 0; }
 
-typedef struct { void *Ptr; } CONDITION_VARIABLE;
+/* ------------------------------------------------------------------ Shared per-key FIFO waiter queues (CONDITION_VARIABLE & WaitOnAddress) */
 
-/* Spin before sleeping (the adaptive budget of the kernel-object waits): watch the futex word for
- * a change; true if it changed. */
+/* Spin before sleeping (the adaptive budget of the kernel-object waits): watch a private per-waiter
+ * word for a change; true if it changed. */
 static TT_AI bool spin_for_change(const uint32_t *word, uint32_t v)
 {
     int n = __atomic_load_n(&wait_spin, __ATOMIC_RELAXED);
@@ -2622,80 +2631,35 @@ static TT_AI bool spin_for_change(const uint32_t *word, uint32_t v)
     if (spin_misses < 8) spin_misses++;
     return false;
 }
-/* Sleepers are counted so a wake with nobody asleep (the partner is still spinning) skips the
- * futex syscall: a condition variable keeps the count in the upper half of its pointer-sized
- * word (64-bit; 32-bit always wakes), WaitOnAddress per bucket. A sleeper counts itself before
- * futex_wait compares the word, a waker bumps the word before reading the count, so a waker
- * that sees no sleeper made any later futex_wait return at once. */
-#ifdef __x86_64__
-static TT_AI uint32_t *cv_sleepers(CONDITION_VARIABLE *cv) { return (uint32_t *)cv + 1; }
-#endif
-static bool cv_sleep(CONDITION_VARIABLE *cv, DWORD ms, void (*unlock)(void *), void (*lock)(void *), void *arg)
+static WINAPI __attribute__((noinline, cold)) uint64_t ms_filetime_now(void) { return filetime_now(); }
+
+/* Convert an NT timeout pointer (NULL: infinite, negative: relative 100 ns, positive: absolute FILETIME)
+ * into a relative timespec (or NULL for infinite / far-future on 32-bit time_t). */
+static TT_AI const struct timespec *nt_timeout_to_rel(const LONGLONG *timeout, struct timespec *ts)
 {
-    uint32_t *seq = (uint32_t *)cv;
-    uint32_t v = __atomic_load_n(seq, __ATOMIC_ACQUIRE);
-    unlock(arg);
-    bool timed_out = false;
-    if (ms == 0 || !spin_for_change(seq, v)) {
-#ifdef __x86_64__
-        __atomic_add_fetch(cv_sleepers(cv), 1, __ATOMIC_SEQ_CST);
-#endif
-        int r;
-        if (ms == INFINITE) r = ms_futex_wait(seq, v, NULL);
-        else { struct timespec ts = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000L }; r = ms_futex_wait(seq, v, &ts); }
-        timed_out = r != 0 && ms_errno() == ETIMEDOUT;
-#ifdef __x86_64__
-        __atomic_sub_fetch(cv_sleepers(cv), 1, __ATOMIC_RELAXED);
-#endif
+    if (!timeout) return NULL;
+    /* 100 ns units; unsigned: INT64_MIN has no positive counterpart; sample clock once to avoid underflow */
+    LONGLONG v = *timeout;
+    uint64_t rel;
+    if (v < 0) rel = 0 - (uint64_t)v;
+    else {
+        uint64_t now = ms_filetime_now(), abs = (uint64_t)v;
+        rel = abs > now ? abs - now : 0;
     }
-    lock(arg);
-    return !timed_out;
+    /* "forever" (programs pass INT64_MIN or a far-future time): beyond what the clock holds there is no
+     * timeout. Bug: on i386 the seconds wrapped in the 32-bit time_t, the wait returned at once and the
+     * caller's loop spun a core. */
+    if (sizeof(time_t) == 4 && rel / 10000000 >= 0x3FFFFFFF) return NULL;
+    ts->tv_sec = (time_t)(rel / 10000000);
+    ts->tv_nsec = (long)(rel % 10000000) * 100;
+    return ts;
 }
-static void srw_unlock_x(void *l) { tt_ReleaseSRWLockExclusive(((SRWLOCK*)l)); }
-static void srw_lock_x(void *l) { tt_AcquireSRWLockExclusive(((SRWLOCK*)l)); }
-static void srw_unlock_s(void *l) { tt_ReleaseSRWLockShared(((SRWLOCK*)l)); }
-static void srw_lock_s(void *l) { tt_AcquireSRWLockShared(((SRWLOCK*)l)); }
-static void cs_unlock(void *c) { tt_LeaveCriticalSection(((CRITICAL_SECTION*)c)); }
-/* the calling thread owns the section */
-static WINAPI BOOL tt_RtlIsCriticalSectionLockedByThread(CRITICAL_SECTION *cs)
-{ return cs && cs->RecursionCount > 0 && (DWORD)(uintptr_t)cs->OwningThread == cur_tid(); }
-static WINAPI BOOL tt_RtlIsCriticalSectionLocked(CRITICAL_SECTION *cs) { return cs && cs->RecursionCount > 0; }
-static void cs_lock(void *c) { tt_EnterCriticalSection(((CRITICAL_SECTION*)c)); }
 
-static WINAPI void tt_InitializeConditionVariable(CONDITION_VARIABLE *cv) { cv->Ptr = NULL; }
-static WINAPI BOOL tt_SleepConditionVariableSRW(CONDITION_VARIABLE *cv, SRWLOCK *l, DWORD ms, ULONG flags)
-{
-    bool ok = (flags & 1 /* SHARED */) ? cv_sleep(cv, ms, srw_unlock_s, srw_lock_s, l) : cv_sleep(cv, ms, srw_unlock_x, srw_lock_x, l);
-    if (!ok) tt_set_last_error(ERROR_TIMEOUT);
-    return ok;
-}
-static WINAPI BOOL tt_SleepConditionVariableCS(CONDITION_VARIABLE *cv, CRITICAL_SECTION *cs, DWORD ms)
-{
-    /* preserve recursion count across the wait */
-    LONG rec = cs->RecursionCount; cs->RecursionCount = 1;
-    bool ok = cv_sleep(cv, ms, cs_unlock, cs_lock, cs);
-    cs->RecursionCount = rec;
-    if (!ok) tt_set_last_error(ERROR_TIMEOUT);
-    return ok;
-}
-static TT_AI void cv_wake(CONDITION_VARIABLE *cv, int n)
-{
-    __atomic_add_fetch((uint32_t *)cv, 1, __ATOMIC_SEQ_CST);
-#ifdef __x86_64__
-    if (!__atomic_load_n(cv_sleepers(cv), __ATOMIC_SEQ_CST)) return;
-#endif
-    ms_futex_wake((uint32_t *)cv, n);
-}
-static WINAPI void tt_WakeConditionVariable(CONDITION_VARIABLE *cv) { cv_wake(cv, 1); }
-static WINAPI void tt_WakeAllConditionVariable(CONDITION_VARIABLE *cv) { cv_wake(cv, INT32_MAX); }
-
-/* ------------------------------------------------------------------ WaitOnAddress */
-
-/* 1024 cache-line-aligned buckets, each holding a FIFO doubly-linked list of per-address waiters
- * guarded by a 3-state futex mutex. Wakers have a read-only lockless fast path (b->count == 0
- * after a seq_cst fence) that never dirties the bucket cache line; WakeByAddressSingle wakes
- * strictly 1 waiter matching exact addr (FIFO), and WakeByAddressAll wakes all waiters matching
- * exact addr without disturbing colliding addresses in the same bucket. */
+/* 1024 cache-line-aligned buckets per table (separate tables for WaitOnAddress and CONDITION_VARIABLE so
+ * they never collide), each holding a FIFO doubly-linked list of per-key waiters guarded by a 3-state
+ * futex mutex. Wakers have a read-only lockless fast path (b->count == 0 after a seq_cst fence) that
+ * never dirties the bucket cache line; single-wake wakes strictly 1 waiter matching exact addr (FIFO),
+ * and wake-all wakes all matching waiters in bounded batches without disturbing colliding keys. */
 struct addr_bucket;
 struct addr_waiter {
     const volatile void *addr;
@@ -2713,6 +2677,7 @@ struct alignas(64) addr_bucket {
     addr_waiter *head, *tail;   /* FIFO queue */
 };
 static addr_bucket addr_buckets[1024];
+static addr_bucket cv_buckets[1024];
 
 static TT_AI void ab_nosuspend_leave(void)
 {
@@ -2751,15 +2716,17 @@ static bool addr_waiter_linked(void *vp)
     addr_waiter *w = (addr_waiter *)vp;
     return __atomic_load_n(&w->linked, __ATOMIC_ACQUIRE);
 }
-/* a hash in the pointer's width: a 64-bit multiply on i386 would cost WakeByAddress* their leaf frame */
-static TT_AI addr_bucket *bucket(const volatile void *a)
+/* a hash in the pointer's width: a 64-bit multiply on i386 would cost Wake* their leaf frame */
+static TT_AI uint32_t ptr_bucket_idx(const volatile void *a)
 {
 #ifdef __x86_64__
-    uint64_t x = (uintptr_t)a; x ^= x >> 17; x *= 0x9E3779B97F4A7C15ull; return &addr_buckets[x >> 54];
+    uint64_t x = (uintptr_t)a; x ^= x >> 17; x *= 0x9E3779B97F4A7C15ull; return (uint32_t)(x >> 54);
 #else
-    uint32_t x = (uintptr_t)a; x ^= x >> 17; x *= 0x9E3779B1u; return &addr_buckets[x >> 22];
+    uint32_t x = (uintptr_t)a; x ^= x >> 17; x *= 0x9E3779B1u; return x >> 22;
 #endif
 }
+static TT_AI addr_bucket *bucket(const volatile void *a) { return &addr_buckets[ptr_bucket_idx(a)]; }
+static TT_AI addr_bucket *cv_bucket(const volatile void *a) { return &cv_buckets[ptr_bucket_idx(a)]; }
 static TT_AI bool addr_differs(const volatile void *addr, const void *cmp, SIZE_T size)
 {
     switch (size) {   /* the sizes Windows accepts: one load instead of a memcmp call */
@@ -2852,6 +2819,181 @@ TT_COLD_FN static uintptr_t cold_wake_address_all(uintptr_t bp, uintptr_t ap)
     return 0;
 }
 
+/* ------------------------------------------------------------------ CONDITION_VARIABLE */
+
+typedef struct { void *Ptr; } CONDITION_VARIABLE;
+enum { CV_CS = 0, CV_SRW_EXCL = 1, CV_SRW_SHARED = 2 };
+
+static TT_AI void cv_unlock(void *lock, int kind)
+{
+    if (kind == CV_CS) tt_LeaveCriticalSection((CRITICAL_SECTION *)lock);
+    else if (kind == CV_SRW_SHARED) tt_ReleaseSRWLockShared((SRWLOCK *)lock);
+    else tt_ReleaseSRWLockExclusive((SRWLOCK *)lock);
+}
+static TT_AI void cv_lock(void *lock, int kind)
+{
+    if (kind == CV_CS) tt_EnterCriticalSection((CRITICAL_SECTION *)lock);
+    else if (kind == CV_SRW_SHARED) tt_AcquireSRWLockShared((SRWLOCK *)lock);
+    else tt_AcquireSRWLockExclusive((SRWLOCK *)lock);
+}
+
+/* Outlined CV sleep path: enqueues waiter on cv_bucket(cv) BEFORE unlocking the caller's lock
+ * (lock order: CS/SRW -> b->lock; wakers never take CS/SRW under b->lock), spins on private
+ * w.woken with adaptive spin_misses, sleeps on ref-pinned tt_thread::wake_seq/wake_sleeping,
+ * anchors finite deadline lazily once before the first futex wait, and re-acquires the lock. */
+static WINAPI __attribute__((noinline)) TT_NOSP bool cv_sleep_slow(CONDITION_VARIABLE *cv, void *lock, int kind, const struct timespec *rel)
+{
+    LONG rec = 0;
+    if (kind == CV_CS) { rec = ((CRITICAL_SECTION *)lock)->RecursionCount; ((CRITICAL_SECTION *)lock)->RecursionCount = 1; }
+    if (rel && !rel->tv_sec && !rel->tv_nsec) {
+        cv_unlock(lock, kind);
+        cv_lock(lock, kind);
+        if (kind == CV_CS) ((CRITICAL_SECTION *)lock)->RecursionCount = rec;
+        return false;
+    }
+    if (rel && rel->tv_sec >= (time_t)(sizeof(time_t) == 4 ? 0x3FFFFFFF : 0x3FFFFFFFFFFFFFFFLL)) rel = NULL;
+    addr_bucket *b = cv_bucket(cv);
+    tt_thread *me = tt_current();
+    addr_waiter w;
+    w.addr = cv;
+    w.bucket = b;
+    w.thread = me;
+    w.prev = NULL;
+    w.next = NULL;
+    w.outer = me ? me->wait_q : NULL;
+    w.woken = 0;
+    w.linked = false;
+
+    ablock(b);
+    __atomic_add_fetch(&b->count, 1, __ATOMIC_SEQ_CST);
+    addr_link(b, &w);
+    if (me) __atomic_store_n(&me->wait_q, (void *)((uintptr_t)&w | 1), __ATOMIC_RELEASE);
+    abunlock(b);
+
+    cv_unlock(lock, kind);
+
+    bool spun = false, have_deadline = false, woke = false;
+    struct timespec deadline;
+    for (;;) {
+        uint32_t seq = me ? __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) : 0;
+        if (__atomic_load_n(&w.woken, __ATOMIC_ACQUIRE)) {
+            if (me) __atomic_store_n(&me->wait_q, w.outer, __ATOMIC_RELEASE);
+            else while (__atomic_load_n(&w.woken, __ATOMIC_ACQUIRE) == 1) __builtin_ia32_pause();
+            woke = true;
+            goto relock;
+        }
+        if (!spun) {
+            spun = true;
+            if (spin_for_change(&w.woken, 0)) {
+                if (me) __atomic_store_n(&me->wait_q, w.outer, __ATOMIC_RELEASE);
+                else while (__atomic_load_n(&w.woken, __ATOMIC_ACQUIRE) == 1) __builtin_ia32_pause();
+                woke = true;
+                goto relock;
+            }
+        }
+        struct timespec rem, *prel = NULL;
+        if (rel) {
+            if (!have_deadline) {
+                rem = *rel;
+                ms_now(&deadline);
+                deadline.tv_sec += rem.tv_sec; deadline.tv_nsec += rem.tv_nsec;
+                if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
+                have_deadline = true;
+            } else {
+                struct timespec now; ms_now(&now);
+                rem.tv_sec = deadline.tv_sec - now.tv_sec; rem.tv_nsec = deadline.tv_nsec - now.tv_nsec;
+                if (rem.tv_nsec < 0) { rem.tv_sec--; rem.tv_nsec += 1000000000L; }
+                if (rem.tv_sec < 0) break;
+            }
+            prel = &rem;
+        }
+        int r = 0;
+        if (me) {
+            __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
+            if (!__atomic_load_n(&w.woken, __ATOMIC_ACQUIRE) && __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) == seq)
+                r = ms_futex_wait(&me->wake_seq, seq, prel);
+            __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
+        } else {
+            if (!__atomic_load_n(&w.woken, __ATOMIC_ACQUIRE)) r = ms_futex_wait(&w.woken, 0, prel);
+        }
+        if (__atomic_load_n(&w.woken, __ATOMIC_ACQUIRE)) {
+            if (me) __atomic_store_n(&me->wait_q, w.outer, __ATOMIC_RELEASE);
+            else while (__atomic_load_n(&w.woken, __ATOMIC_ACQUIRE) == 1) __builtin_ia32_pause();
+            woke = true;
+            goto relock;
+        }
+        if (rel && r != 0 && ms_errno() == ETIMEDOUT) break;
+    }
+    ablock(b);
+    woke = !w.linked;
+    if (w.linked) {
+        addr_unlink(b, &w);
+        __atomic_sub_fetch(&b->count, 1, __ATOMIC_RELAXED);
+    }
+    if (me) __atomic_store_n(&me->wait_q, w.outer, __ATOMIC_RELEASE);
+    abunlock(b);
+relock:
+    cv_lock(lock, kind);
+    if (kind == CV_CS) ((CRITICAL_SECTION *)lock)->RecursionCount = rec;
+    return woke;
+}
+
+static WINAPI TT_NOSP void tt_InitializeConditionVariable(CONDITION_VARIABLE *cv) { cv->Ptr = NULL; }
+static WINAPI TT_NOSP BOOL tt_SleepConditionVariableSRW(CONDITION_VARIABLE *cv, SRWLOCK *l, DWORD ms, ULONG flags)
+{
+    int kind = (flags & 1 /* CONDITION_VARIABLE_LOCKMODE_SHARED */) ? CV_SRW_SHARED : CV_SRW_EXCL;
+    struct timespec ts;
+    const struct timespec *prel = NULL;
+    if (ms != INFINITE) {
+        ts.tv_sec = (time_t)(ms / 1000);
+        ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+        prel = &ts;
+    }
+    if (cv_sleep_slow(cv, l, kind, prel)) return TRUE;
+    tt_set_last_error(ERROR_TIMEOUT);
+    return FALSE;
+}
+static WINAPI TT_NOSP BOOL tt_SleepConditionVariableCS(CONDITION_VARIABLE *cv, CRITICAL_SECTION *cs, DWORD ms)
+{
+    struct timespec ts;
+    const struct timespec *prel = NULL;
+    if (ms != INFINITE) {
+        ts.tv_sec = (time_t)(ms / 1000);
+        ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+        prel = &ts;
+    }
+    if (cv_sleep_slow(cv, cs, CV_CS, prel)) return TRUE;
+    tt_set_last_error(ERROR_TIMEOUT);
+    return FALSE;
+}
+static WINAPI TT_NOSP NTSTATUS tt_RtlSleepConditionVariableSRW(CONDITION_VARIABLE *cv, SRWLOCK *l, const LONGLONG *timeout, ULONG flags)
+{
+    int kind = (flags & 1 /* CONDITION_VARIABLE_LOCKMODE_SHARED */) ? CV_SRW_SHARED : CV_SRW_EXCL;
+    struct timespec ts;
+    return cv_sleep_slow(cv, l, kind, nt_timeout_to_rel(timeout, &ts)) ? 0 : 0x102 /* STATUS_TIMEOUT */;
+}
+static WINAPI TT_NOSP NTSTATUS tt_RtlSleepConditionVariableCS(CONDITION_VARIABLE *cv, CRITICAL_SECTION *cs, const LONGLONG *timeout)
+{
+    struct timespec ts;
+    return cv_sleep_slow(cv, cs, CV_CS, nt_timeout_to_rel(timeout, &ts)) ? 0 : 0x102 /* STATUS_TIMEOUT */;
+}
+static WINAPI TT_NOSP void tt_WakeConditionVariable(CONDITION_VARIABLE *cv)
+{
+    addr_bucket *b = cv_bucket(cv);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&b->count, __ATOMIC_ACQUIRE)) return;
+    TT_COLD_CALL(cold_wake_address_single, b, cv);
+}
+static WINAPI TT_NOSP void tt_WakeAllConditionVariable(CONDITION_VARIABLE *cv)
+{
+    addr_bucket *b = cv_bucket(cv);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&b->count, __ATOMIC_ACQUIRE)) return;
+    TT_COLD_CALL(cold_wake_address_all, b, cv);
+}
+
+/* ------------------------------------------------------------------ WaitOnAddress */
+
 /* Outlined slow path: called only when *addr == *cmp. Returns true if woken or value changed;
  * false on timeout. rel == NULL means infinite; zero rel returns false immediately. */
 static WINAPI __attribute__((noinline)) TT_NOSP bool wait_on_address_slow(volatile void *addr, const void *cmp, SIZE_T size, const struct timespec *rel)
@@ -2926,7 +3068,8 @@ static WINAPI __attribute__((noinline)) TT_NOSP bool wait_on_address_slow(volati
         int r = 0;
         if (me) {
             __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
-            if (!__atomic_load_n(&w.woken, __ATOMIC_ACQUIRE)) r = ms_futex_wait(&me->wake_seq, seq, prel);
+            if (!__atomic_load_n(&w.woken, __ATOMIC_ACQUIRE) && __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) == seq)
+                r = ms_futex_wait(&me->wake_seq, seq, prel);
             __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
         } else {
             if (!__atomic_load_n(&w.woken, __ATOMIC_ACQUIRE)) r = ms_futex_wait(&w.woken, 0, prel);
@@ -2968,24 +3111,8 @@ static WINAPI TT_NOSP BOOL tt_WaitOnAddress(volatile void *addr, void *cmp, SIZE
 }
 static WINAPI __attribute__((noinline)) TT_NOSP NTSTATUS wait_on_address_nt_slow(volatile void *addr, const void *cmp, SIZE_T size, const LONGLONG *timeout)
 {
-    struct timespec ts = { 0, 0 };
-    const struct timespec *prel = NULL;
-    if (timeout) {
-        /* 100 ns units; unsigned: INT64_MIN has no positive counterpart; sample clock once to avoid underflow */
-        LONGLONG v = *timeout;
-        uint64_t rel;
-        if (v < 0) rel = 0 - (uint64_t)v;
-        else {
-            uint64_t now = filetime_now(), abs = (uint64_t)v;
-            rel = abs > now ? abs - now : 0;
-        }
-        /* "forever" (programs pass INT64_MIN or a far-future time): beyond what the clock holds there is no
-         * timeout. Bug: on i386 the seconds wrapped in the 32-bit time_t, the wait returned at once and the
-         * caller's loop spun a core. */
-        if (sizeof(time_t) == 4 && rel / 10000000 >= 0x3FFFFFFF) prel = NULL;
-        else { ts.tv_sec = (time_t)(rel / 10000000); ts.tv_nsec = (long)(rel % 10000000) * 100; prel = &ts; }
-    }
-    return wait_on_address_slow(addr, cmp, size, prel) ? 0 : 0x102 /* STATUS_TIMEOUT */;
+    struct timespec ts;
+    return wait_on_address_slow(addr, cmp, size, nt_timeout_to_rel(timeout, &ts)) ? 0 : 0x102 /* STATUS_TIMEOUT */;
 }
 /* ntdll's form: an NT timeout (NULL: none, negative: relative 100 ns units, positive: absolute system time)
  * and an NTSTATUS. Bug: the export was an alias of kernel32's WaitOnAddress, so the timeout pointer was
@@ -3359,6 +3486,7 @@ TT_EXPORTS("ntdll", sync_nt,
     { "RtlInitializeSRWLock", (void *)tt_InitializeSRWLock },
     { "RtlWakeAllConditionVariable", (void *)tt_WakeAllConditionVariable },
     { "RtlWakeConditionVariable", (void *)tt_WakeConditionVariable },
+    TT_X(RtlSleepConditionVariableSRW), TT_X(RtlSleepConditionVariableCS),
     TT_X(RtlWaitOnAddress),
     { "RtlWakeAddressAll", (void *)tt_WakeByAddressAll },
     { "RtlWakeAddressSingle", (void *)tt_WakeByAddressSingle },
