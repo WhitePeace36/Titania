@@ -13,6 +13,7 @@
 #include <vector>
 
 bool tt_global_is_handle_table(const void *p);                  /* kernel32_heap.cpp */
+bool tt_global_owned_size(const void *p, size_t *n);            /* kernel32_heap.cpp */
 bool tt_dialog_template_valid(const void *tpl, size_t limit);   /* dialog.cpp */
 
 namespace {
@@ -67,6 +68,7 @@ void w2a(const WCHAR *w, char *out, size_t cap)
     if (n >= 0) { out[n] = 0; return; }
     /* truncated: convert in full and keep the prefix that fits */
     tt::A8 a(w);
+    if (!a.c_str()) { out[0] = 0; return; }
     size_t len = strlen(a.c_str());
     if (len >= cap) len = cap - 1;
     memcpy(out, a.c_str(), len);
@@ -239,7 +241,8 @@ INT_PTR WINAPI choose_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
         /* remove in WM_NCDESTROY (not WM_DESTROY) so hooks still receive WM_DESTROY, child teardown and WM_NCDESTROY */
         UI("user32", RemovePropW, HANDLE (WINAPI *)(HWND, const WCHAR *));
         RemovePropW_(d, (const WCHAR *)u"tt_acmchoose");
-        return (s->c->fdwStyle & S_HOOK) ? (INT_PTR)s->c->pfnHook(d, msg, wp, lp) : FALSE;
+        if (s->c->fdwStyle & S_HOOK) s->c->pfnHook(d, msg, wp, lp);
+        return FALSE;
     }
     if (s->c->fdwStyle & S_HOOK) {
         if (UINT r = s->c->pfnHook(d, msg, wp, lp)) return (INT_PTR)r;
@@ -341,13 +344,14 @@ MMRESULT format_choose(CHOOSE<WCHAR> *c, bool ansi, const char *ansi_tpl = nullp
             t = GlobalLock_((HANDLE)c->hInstance);
             if (!t) return INVALHANDLE;
             locked = true;
-            if (!tt_global_size((HANDLE)c->hInstance, &limit) || limit == (size_t)-1) {
+            limit = tt_heap_size(t);
+            if (limit == (size_t)-1) {
                 GlobalUnlock_((HANDLE)c->hInstance);
                 return INVALHANDLE;
             }
         } else {
             size_t gsz = 0;
-            if (tt_global_size((HANDLE)c->hInstance, &gsz) && gsz != (size_t)-1) limit = gsz;
+            if (tt_global_owned_size(c->hInstance, &gsz)) limit = gsz;
             t = c->hInstance;
         }
         if (!tt_dialog_template_valid(t, limit)) {

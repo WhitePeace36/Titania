@@ -833,8 +833,10 @@ static UINT WINAPI choose_early_end_hook(HWND d, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == WM_INITDIALOG) { EndDialog(d, MMSYSERR_NOERROR); return TRUE; }
     return FALSE;
 }
-/* M3 / M5 / L3: probe ANSI vs Unicode dialog, WM_SETTEXT translation, WM_DESTROY + WM_NCDESTROY, direct return value */
-static int probe_expect_ansi, probe_is_unicode, probe_settext_ok, probe_destroy_mask;
+/* M3 / M5 / L3 / recheck M2: probe ANSI vs Unicode dialog, WM_SETTEXT translation, WM_DESTROY + WM_NCDESTROY, direct return value, font cleanup */
+static int probe_expect_ansi, probe_is_unicode, probe_settext_ok, probe_destroy_mask, probe_font_valid;
+static UINT probe_ncdestroy_ret;
+static HFONT probe_font;
 static LRESULT probe_vkey_ret;
 static UINT WINAPI choose_probe_hook(HWND d, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -844,6 +846,8 @@ static UINT WINAPI choose_probe_hook(HWND d, UINT msg, WPARAM wp, LPARAM lp)
         else { if (!wcscmp((const WCHAR *)lp, L"tt wide probe")) probe_settext_ok = 1; }
     } else if (msg == WM_INITDIALOG) {
         probe_is_unicode = IsWindowUnicode(d) ? 1 : 0;
+        probe_font = (HFONT)SendMessageW(d, WM_GETFONT, 0, 0);
+        probe_font_valid = (probe_font && GetObjectType(probe_font) == OBJ_FONT) ? 1 : 0;
         probe_vkey_ret = SendMessageW(d, WM_VKEYTOITEM, 0, 0);
         PostMessageW(d, WM_COMMAND, IDOK, 0);
     } else if (msg == WM_VKEYTOITEM) {
@@ -852,6 +856,7 @@ static UINT WINAPI choose_probe_hook(HWND d, UINT msg, WPARAM wp, LPARAM lp)
         probe_destroy_mask |= 1;
     } else if (msg == WM_NCDESTROY) {
         probe_destroy_mask |= 2;
+        return probe_ncdestroy_ret;
     }
     return FALSE;
 }
@@ -902,10 +907,19 @@ static const WORD choose_tpl_nofmt[27] __attribute__((aligned(4))) = {
     0x0003, 0x5020, 0, 0, 5, 5, 90, 60, IDD_ACMFORMATCHOOSE_CMB_FORMATTAG, 0xFFFF, 0x0085, 0, 0
 };
 /* H1: valid DLGTEMPLATEEX (dlgVer=1, signature=0xFFFF) with tag + format combo boxes */
-static const WORD choose_tpl_ex[50] __attribute__((aligned(4))) = {
-    1, 0xFFFF, 0, 0, 0, 0, 0x0000, 0x80C0, 2, 0, 0, 100, 50, 0, 0, 'E', 0, 0,
-    0, 0, 0, 0, 0x0003, 0x5020, 5, 5, 90, 60, IDD_ACMFORMATCHOOSE_CMB_FORMATTAG, 0, 0xFFFF, 0x0085, 0, 0,
+#define CHOOSE_TPL_EX \
+    1, 0xFFFF, 0, 0, 0, 0, 0x0000, 0x80C0, 2, 0, 0, 100, 50, 0, 0, 'E', 0, 0, \
+    0, 0, 0, 0, 0x0003, 0x5020, 5, 5, 90, 60, IDD_ACMFORMATCHOOSE_CMB_FORMATTAG, 0, 0xFFFF, 0x0085, 0, 0, \
     0, 0, 0, 0, 0x0003, 0x5020, 5, 20, 90, 60, IDD_ACMFORMATCHOOSE_CMB_FORMAT, 0, 0xFFFF, 0x0085, 0, 0
+static const WORD choose_tpl_ex[50] __attribute__((aligned(4))) = { CHOOSE_TPL_EX };
+/* recheck M1: 16-byte-aligned raw template immediately preceded by a glibc-like chunk header (0x41 / 0x61) */
+struct choose_tpl_glibc_hdr {
+    BYTE pre[16 - sizeof(ULONG_PTR)];
+    ULONG_PTR fake_chunk;
+    WORD t[50];
+};
+static const struct choose_tpl_glibc_hdr __attribute__((aligned(16))) choose_tpl_ex_glibc = {
+    { 0 }, 0x41, { CHOOSE_TPL_EX }
 };
 static void test_choose(void)
 {
@@ -1021,8 +1035,17 @@ static void test_choose(void)
     RESET(); c.fdwStyle = ACMFORMATCHOOSE_STYLEF_ENABLEHOOK; c.pfnHook = choose_probe_hook; c.pszTitle = L"tt wide probe";
     c.fdwEnum = ACM_FORMATENUMF_WFORMATTAG; c.pwfxEnum = &ref;
     probe_expect_ansi = 0; probe_is_unicode = -1; probe_settext_ok = 0; probe_destroy_mask = 0; probe_vkey_ret = 0;
+    probe_font = NULL; probe_font_valid = 0; probe_ncdestroy_ret = FALSE;
     CHECK(acmFormatChooseW(&c) == MMSYSERR_NOERROR);
-    CHECK(probe_is_unicode == 1 && probe_settext_ok == 1 && probe_destroy_mask == 3 && probe_vkey_ret == 0x1234);
+    CHECK(probe_is_unicode == 1 && probe_settext_ok == 1 && probe_destroy_mask == 3 && probe_vkey_ret == 0x1234 && probe_font_valid == 1 && GetObjectType(probe_font) == 0);
+    /* recheck M2: hook returning TRUE on WM_NCDESTROY must still let DefDlgProc free dialog state/font */
+    RESET(); c.fdwStyle = ACMFORMATCHOOSE_STYLEF_ENABLEHOOK; c.pfnHook = choose_probe_hook; c.pszTitle = L"tt wide probe";
+    c.fdwEnum = ACM_FORMATENUMF_WFORMATTAG; c.pwfxEnum = &ref;
+    probe_expect_ansi = 0; probe_is_unicode = -1; probe_settext_ok = 0; probe_destroy_mask = 0; probe_vkey_ret = 0;
+    probe_font = NULL; probe_font_valid = 0; probe_ncdestroy_ret = TRUE;
+    CHECK(acmFormatChooseW(&c) == MMSYSERR_NOERROR);
+    CHECK(probe_destroy_mask == 3 && probe_font_valid == 1 && GetObjectType(probe_font) == 0);
+    probe_ncdestroy_ret = FALSE;
     /* M1: CBS_SORT on custom template still selects PCM by default and exact format under INITTOWFXSTRUCT */
     RESET(); c.fdwStyle = ACMFORMATCHOOSE_STYLEF_ENABLEHOOK | ACMFORMATCHOOSE_STYLEF_ENABLETEMPLATEHANDLE;
     c.pfnHook = choose_hook; c.lCustData = 0x1234; c.hInstance = (HINSTANCE)choose_tpl_sort;
@@ -1085,6 +1108,20 @@ static void test_choose(void)
     CHECK(acmFormatChooseW(&c) == MMSYSERR_NOERROR && ((WAVEFORMATEX *)buf)->wFormatTag == WAVE_FORMAT_PCM);
     memset(buf, 0xcc, sizeof buf); c.hInstance = (HINSTANCE)choose_tpl_ex;
     CHECK(acmFormatChooseW(&c) == MMSYSERR_NOERROR && ((WAVEFORMATEX *)buf)->wFormatTag == WAVE_FORMAT_PCM);
+    /* recheck M1: 16-byte-aligned static & stack templates preceded by misleading glibc-like chunk headers (x64 + i386) */
+    CHECK(((ULONG_PTR)choose_tpl_ex_glibc.t & 15) == 0);
+    memset(buf, 0xcc, sizeof buf); c.hInstance = (HINSTANCE)choose_tpl_ex_glibc.t;
+    CHECK(acmFormatChooseW(&c) == MMSYSERR_NOERROR && ((WAVEFORMATEX *)buf)->wFormatTag == WAVE_FORMAT_PCM);
+    {
+        struct choose_tpl_glibc_hdr __attribute__((aligned(16))) stk = choose_tpl_ex_glibc;
+        CHECK(((ULONG_PTR)stk.t & 15) == 0);
+        stk.fake_chunk = 0x61;   /* i386 glibc_chunk false match via 0x0085FFFF at offset 92 */
+        memset(buf, 0xcc, sizeof buf); c.hInstance = (HINSTANCE)stk.t;
+        CHECK(acmFormatChooseW(&c) == MMSYSERR_NOERROR && ((WAVEFORMATEX *)buf)->wFormatTag == WAVE_FORMAT_PCM);
+        stk.fake_chunk = 0x41;   /* x64 (offset 56) and i386 (offset 60) glibc_chunk false match */
+        memset(buf, 0xcc, sizeof buf); c.hInstance = (HINSTANCE)stk.t;
+        CHECK(acmFormatChooseW(&c) == MMSYSERR_NOERROR && ((WAVEFORMATEX *)buf)->wFormatTag == WAVE_FORMAT_PCM);
+    }
     /* H1: bogus DLGTEMPLATEEX version, unmapped pointer, and PE MZ header rejected cleanly */
     WORD bad_ex[20] = { 2, 0xFFFF };
     memset(buf, 0xcc, sizeof buf); c.hInstance = (HINSTANCE)bad_ex;

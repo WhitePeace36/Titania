@@ -1245,6 +1245,17 @@ bool tt_global_is_handle_table(const void *p)
     const mem_entry *base = __atomic_load_n(&mem_entries, __ATOMIC_ACQUIRE);
     return base && (uintptr_t)p >= (uintptr_t)base && (uintptr_t)p < (uintptr_t)(base + MEM_HANDLES);
 }
+/* size of a magic-verified HEAP_OURS / HEAP_PRIVATE block without glibc_chunk's heuristic
+ * (for callers that also accept arbitrary raw pointers like static/stack/LockResource buffers) */
+bool tt_global_owned_size(const void *p, size_t *n)
+{
+    *n = 0;
+    if (!p || !mem_ptr_shaped(p) || (uintptr_t)p < 0x10000) return false;
+    size_t w;
+    if (!tt_peek_word((const size_t *)p - 1, &w)) return false;
+    if (w != heap_magic(p) && w != xheap_magic(p)) return false;
+    return tt_peek_word((const size_t *)p - 2, n);
+}
 
 typedef struct { DWORD dwLength, dwMemoryLoad; ULONGLONG ullTotalPhys, ullAvailPhys, ullTotalPageFile, ullAvailPageFile, ullTotalVirtual, ullAvailVirtual, ullAvailExtendedVirtual; } MEMORYSTATUSEX;
 static WINAPI BOOL tt_GlobalMemoryStatusEx(MEMORYSTATUSEX *m);
