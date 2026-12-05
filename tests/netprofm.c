@@ -409,10 +409,30 @@ static void api(void)
 
 /* ------------------------------------------------------------------ wlanapi.dll & WinRT networking tests */
 
+#ifndef E_ILLEGAL_METHOD_CALL
+#define E_ILLEGAL_METHOD_CALL ((HRESULT)0x8000000EL)
+#endif
+
 static void WINAPI dummy_wlan_cb(PWLAN_NOTIFICATION_DATA data, PVOID ctx)
 {
     (void)data;
     if (ctx) InterlockedIncrement((volatile LONG *)ctx);
+}
+
+struct scan_cb_ctx {
+    HANDLE ev;
+    volatile DWORD tid;
+    volatile DWORD code;
+};
+static void WINAPI scan_wlan_cb(PWLAN_NOTIFICATION_DATA data, PVOID ctx)
+{
+    struct scan_cb_ctx *sc = (struct scan_cb_ctx *)ctx;
+    if (sc && data && data->NotificationSource == WLAN_NOTIFICATION_SOURCE_ACM &&
+        data->NotificationCode == wlan_notification_acm_scan_complete) {
+        sc->tid = GetCurrentThreadId();
+        sc->code = data->NotificationCode;
+        SetEvent(sc->ev);
+    }
 }
 
 static void test_wlanapi(IP_ADAPTER_ADDRESSES *aa)
@@ -441,6 +461,8 @@ static void test_wlanapi(IP_ADAPTER_ADDRESSES *aa)
         (void *)GetProcAddress(h, "WlanSetFilterList");
     DWORD (WINAPI *pGetSec)(HANDLE, WLAN_SECURABLE_OBJECT, PWLAN_OPCODE_VALUE_TYPE, LPWSTR *, PDWORD) =
         (void *)GetProcAddress(h, "WlanGetSecuritySettings");
+    DWORD (WINAPI *pSetSec)(HANDLE, WLAN_SECURABLE_OBJECT, LPCWSTR) =
+        (void *)GetProcAddress(h, "WlanSetSecuritySettings");
     DWORD (WINAPI *pHostedStat)(HANDLE, void **, PVOID) = (void *)GetProcAddress(h, "WlanHostedNetworkQueryStatus");
     DWORD (WINAPI *pHostedProp)(HANDLE, DWORD, PDWORD, PVOID *, PWLAN_OPCODE_VALUE_TYPE, PVOID) =
         (void *)GetProcAddress(h, "WlanHostedNetworkQueryProperty");
@@ -450,10 +472,22 @@ static void test_wlanapi(IP_ADAPTER_ADDRESSES *aa)
         (void *)GetProcAddress(h, "WlanGetAvailableNetworkList");
     DWORD (WINAPI *pProfList)(HANDLE, const GUID *, PVOID, PWLAN_PROFILE_INFO_LIST *) =
         (void *)GetProcAddress(h, "WlanGetProfileList");
+    DWORD (WINAPI *pSetProf)(HANDLE, const GUID *, DWORD, LPCWSTR, LPCWSTR, BOOL, PVOID, DWORD *) =
+        (void *)GetProcAddress(h, "WlanSetProfile");
+    DWORD (WINAPI *pDelProf)(HANDLE, const GUID *, LPCWSTR, PVOID) =
+        (void *)GetProcAddress(h, "WlanDeleteProfile");
+    DWORD (WINAPI *pRenProf)(HANDLE, const GUID *, LPCWSTR, LPCWSTR, PVOID) =
+        (void *)GetProcAddress(h, "WlanRenameProfile");
+    DWORD (WINAPI *pSetProfList)(HANDLE, const GUID *, DWORD, LPCWSTR *, PVOID) =
+        (void *)GetProcAddress(h, "WlanSetProfileList");
+    DWORD (WINAPI *pSetCust)(HANDLE, const GUID *, LPCWSTR, DWORD, const PBYTE, PVOID) =
+        (void *)GetProcAddress(h, "WlanSetProfileCustomUserData");
+    DWORD (WINAPI *pSetEap)(HANDLE, const GUID *, LPCWSTR, EAP_METHOD_TYPE, DWORD, DWORD, const LPBYTE, PVOID) =
+        (void *)GetProcAddress(h, "WlanSetProfileEapUserData");
 
     CHECK(pOpen && pClose && pAlloc && pFree && pEnum && pRegNotif && pReason && pQueryIf &&
-          pQueryAC && pSetAC && pGetFilter && pSetFilter && pGetSec && pHostedStat && pHostedProp &&
-          pCap && pAvail && pProfList);
+          pQueryAC && pSetAC && pGetFilter && pSetFilter && pGetSec && pSetSec && pHostedStat && pHostedProp &&
+          pCap && pAvail && pProfList && pSetProf && pDelProf && pRenProf && pSetProfList && pSetCust && pSetEap);
     if (!pOpen || !pClose || !pAlloc || !pFree || !pEnum || !pRegNotif || !pReason || !pQueryIf) {
         FreeLibrary(h);
         return;
@@ -535,15 +569,15 @@ static void test_wlanapi(IP_ADAPTER_ADDRESSES *aa)
     CHECK(pQueryIf(cli2, &bogus, wlan_intf_opcode_interface_state, NULL, &qsz, &qdata, NULL) == ERROR_NOT_FOUND);
     CHECK(qsz == 0xdeadbeef && qdata == (void *)(uintptr_t)0xdeadcafe);
 
-    /* WlanRegisterNotification register + update + unregister */
-    volatile LONG cb_hits = 0;
+    /* WlanRegisterNotification register + callback/context replacement + unregister */
+    volatile LONG cb_hits = 0, cb_hits2 = 0;
     DWORD prev = 0xdeadbeef;
     CHECK(pRegNotif(NULL, WLAN_NOTIFICATION_SOURCE_ALL, FALSE, dummy_wlan_cb, (void *)&cb_hits, NULL, &prev) == ERROR_INVALID_PARAMETER);
     CHECK(pRegNotif(cli2, WLAN_NOTIFICATION_SOURCE_ACM, FALSE, NULL, NULL, NULL, &prev) == ERROR_INVALID_PARAMETER);
     CHECK(pRegNotif(cli2, WLAN_NOTIFICATION_SOURCE_ACM, FALSE, dummy_wlan_cb, NULL, &resv, &prev) == ERROR_INVALID_PARAMETER);
     CHECK(pRegNotif(bad_h, WLAN_NOTIFICATION_SOURCE_ACM, FALSE, dummy_wlan_cb, NULL, NULL, &prev) == ERROR_INVALID_HANDLE);
     CHECK(pRegNotif(cli2, WLAN_NOTIFICATION_SOURCE_ALL, TRUE, dummy_wlan_cb, (void *)&cb_hits, NULL, &prev) == ERROR_SUCCESS && prev == 0);
-    CHECK(pRegNotif(cli2, WLAN_NOTIFICATION_SOURCE_ACM, FALSE, dummy_wlan_cb, (void *)&cb_hits, NULL, &prev) == ERROR_SUCCESS && prev == WLAN_NOTIFICATION_SOURCE_ALL);
+    CHECK(pRegNotif(cli2, WLAN_NOTIFICATION_SOURCE_ACM, FALSE, dummy_wlan_cb, (void *)&cb_hits2, NULL, &prev) == ERROR_SUCCESS && prev == WLAN_NOTIFICATION_SOURCE_ALL);
     CHECK(pRegNotif(cli2, WLAN_NOTIFICATION_SOURCE_NONE, FALSE, NULL, NULL, NULL, &prev) == ERROR_SUCCESS && prev == WLAN_NOTIFICATION_SOURCE_ACM);
 
     /* WlanReasonCodeToString */
@@ -592,11 +626,20 @@ static void test_wlanapi(IP_ADAPTER_ADDRESSES *aa)
         CHECK(pGetFilter(cli2, wlan_filter_list_type_user_deny, NULL, &fl) == ERROR_SUCCESS && fl == NULL);
     }
 
-    /* WlanGetSecuritySettings & WlanHostedNetwork* */
+    /* WlanGetSecuritySettings / WlanSetSecuritySettings & WlanHostedNetwork* */
     if (pGetSec) {
         LPWSTR sddl = NULL; DWORD access = 0; WLAN_OPCODE_VALUE_TYPE vt = wlan_opcode_value_type_invalid;
-        CHECK(pGetSec(cli2, wlan_secure_ac_enabled, &vt, &sddl, &access) == ERROR_SUCCESS && sddl && sddl[0] && access != 0);
+        CHECK(pGetSec(cli2, wlan_secure_ac_enabled, &vt, &sddl, &access) == ERROR_SUCCESS &&
+              vt == wlan_opcode_value_type_query_only && sddl && sddl[0] && access != 0);
         if (sddl) pFree(sddl);
+        if (pSetSec) {
+            static const WCHAR custom_sddl[] = L"D:(A;;GA;;;SY)(A;;GRGX;;;BA)";
+            CHECK(pSetSec(cli2, wlan_secure_ac_enabled, custom_sddl) == ERROR_SUCCESS);
+            sddl = NULL; vt = wlan_opcode_value_type_invalid; access = 0;
+            CHECK(pGetSec(cli2, wlan_secure_ac_enabled, &vt, &sddl, &access) == ERROR_SUCCESS &&
+                  vt == wlan_opcode_value_type_set_by_user && sddl && !wcscmp(sddl, custom_sddl));
+            if (sddl) pFree(sddl);
+        }
     }
     if (pHostedStat && pHostedProp) {
         DWORD *hst = NULL;
@@ -630,11 +673,18 @@ static void test_wlanapi(IP_ADAPTER_ADDRESSES *aa)
         (void *)GetProcAddress(h, "WlanIhvControl");
     CHECK(pExtractPsd && pSetPsd && pHostedSecKey && pScan && pBss && pAvail2 && pSetIf && pConn && pDisc && pIhv);
     if (pExtractPsd && pSetPsd) {
-        BYTE ie_psd[] = { 0xDD, 0x07, 0x00, 0x50, 0xF2, 0x06, 'A', 'B', 'C' };
+        /* Two PSD IEs: verify dwDataOffset is relative to &DataList[i] (not start of WLAN_RAW_DATA_LIST) */
+        BYTE ie_psd[] = {
+            0xDD, 0x07, 0x00, 0x50, 0xF2, 0x06, 'A', 'B', 'C',
+            0xDD, 0x08, 0x00, 0x50, 0xF2, 0x06, 'D', 'E', 'F', 'G'
+        };
         PWLAN_RAW_DATA_LIST psd = NULL;
         CHECK(pExtractPsd(cli2, sizeof ie_psd, ie_psd, L"fmt", NULL, &psd) == ERROR_SUCCESS && psd != NULL &&
-              psd->dwNumberOfItems == 1 && psd->DataList[0].dwDataSize == 3 &&
-              !memcmp((BYTE *)psd + psd->DataList[0].dwDataOffset, "ABC", 3));
+              psd->dwNumberOfItems == 2 &&
+              psd->DataList[0].dwDataSize == 3 &&
+              psd->DataList[1].dwDataSize == 4 &&
+              !memcmp((BYTE *)&psd->DataList[0] + psd->DataList[0].dwDataOffset, "ABC", 3) &&
+              !memcmp((BYTE *)&psd->DataList[1] + psd->DataList[1].dwDataOffset, "DEFG", 4));
         if (psd) pFree(psd);
         BYTE ie_none[] = { 0x00, 0x03, 'f', 'o', 'o' };
         CHECK(pExtractPsd(cli2, sizeof ie_none, ie_none, L"fmt", NULL, &psd) == ERROR_NOT_FOUND);
@@ -647,8 +697,29 @@ static void test_wlanapi(IP_ADAPTER_ADDRESSES *aa)
               klen == 0 && kdata == NULL && freason == 12 /* interface_unavailable */);
     }
     if (pScan && pBss && pAvail2 && pSetIf && pConn && pDisc && pIhv) {
-        CHECK(pScan(cli2, &bogus, NULL, NULL, NULL) == ERROR_NOT_FOUND);
+        /* Invalid SSID length (> 32) and invalid BSS type rejected before interface lookup */
+        DOT11_SSID bad_ssid; memset(&bad_ssid, 0, sizeof bad_ssid);
+        bad_ssid.uSSIDLength = 33;
+        CHECK(pScan(cli2, &bogus, &bad_ssid, NULL, NULL) == ERROR_INVALID_PARAMETER);
         PWLAN_BSS_LIST bl = NULL;
+        CHECK(pBss(cli2, &bogus, &bad_ssid, dot11_BSS_type_infrastructure, FALSE, NULL, &bl) == ERROR_INVALID_PARAMETER);
+        DOT11_SSID ok_ssid; memset(&ok_ssid, 0, sizeof ok_ssid);
+        ok_ssid.uSSIDLength = 4; memcpy(ok_ssid.ucSSID, "Test", 4);
+        CHECK(pBss(cli2, &bogus, &ok_ssid, (DOT11_BSS_TYPE)99, FALSE, NULL, &bl) == ERROR_INVALID_PARAMETER);
+
+        /* Oversized user/EAP blobs rejected cleanly without bad_alloc abort */
+        BYTE dummy_b = 1;
+        if (pSetCust) CHECK(pSetCust(cli2, &bogus, L"prof", 0x10000000u, &dummy_b, NULL) == ERROR_INVALID_PARAMETER);
+        if (pSetEap) {
+            EAP_METHOD_TYPE em; memset(&em, 0, sizeof em);
+            CHECK(pSetEap(cli2, &bogus, L"prof", em, 0, 0x10000000u, &dummy_b, NULL) == ERROR_INVALID_PARAMETER);
+        }
+
+        /* Multi-byte opcode (WLAN_PHY_RADIO_STATE, 12 bytes) must not fail early with ERROR_INVALID_PARAMETER */
+        BYTE rs_buf[12] = {0};
+        CHECK(pSetIf(cli2, &bogus, wlan_intf_opcode_radio_state, sizeof rs_buf, rs_buf, NULL) == ERROR_NOT_FOUND);
+
+        CHECK(pScan(cli2, &bogus, NULL, NULL, NULL) == ERROR_NOT_FOUND);
         CHECK(pBss(cli2, &bogus, NULL, dot11_BSS_type_any, FALSE, NULL, &bl) == ERROR_NOT_FOUND);
         PWLAN_AVAILABLE_NETWORK_LIST_V2 al2 = NULL;
         CHECK(pAvail2(cli2, &bogus, 0, NULL, &al2) == ERROR_NOT_FOUND);
@@ -659,6 +730,50 @@ static void test_wlanapi(IP_ADAPTER_ADDRESSES *aa)
         CHECK(pDisc(cli2, &bogus, NULL) == ERROR_NOT_FOUND);
         DWORD br = 99;
         CHECK(pIhv(cli2, &bogus, wlan_ihv_control_type_service, 0, NULL, 0, NULL, &br) == ERROR_NOT_FOUND && br == 0);
+    }
+
+    /* If a live wireless interface exists, verify profile dedup, rename order, and async WlanScan notification */
+    list = NULL;
+    if (pEnum(cli2, NULL, &list) == ERROR_SUCCESS && list) {
+        if (list->dwNumberOfItems > 0 && pSetProf && pDelProf && pRenProf && pSetProfList && pScan) {
+            const GUID *g = &list->InterfaceInfo[0].InterfaceGuid;
+            BYTE rs_buf2[12] = {0};
+            CHECK(pSetIf(cli2, g, wlan_intf_opcode_radio_state, sizeof rs_buf2, rs_buf2, NULL) == ERROR_NOT_SUPPORTED);
+            DWORD rcode = 0;
+            static const WCHAR xml_a[] = L"<WLANProfile><name>TtTestA</name></WLANProfile>";
+            static const WCHAR xml_b[] = L"<WLANProfile><name>TtTestB</name></WLANProfile>";
+            CHECK(pSetProf(cli2, g, 0, xml_a, NULL, TRUE, NULL, &rcode) == ERROR_SUCCESS);
+            CHECK(pSetProf(cli2, g, 0, xml_b, NULL, TRUE, NULL, &rcode) == ERROR_SUCCESS);
+            /* Duplicate names in WlanSetProfileList must not duplicate stored profiles */
+            LPCWSTR dup_order[3] = { L"TtTestB", L"TtTestB", L"TtTestA" };
+            CHECK(pSetProfList(cli2, g, 3, dup_order, NULL) == ERROR_SUCCESS);
+            PWLAN_PROFILE_INFO_LIST pl = NULL;
+            if (pProfList(cli2, g, NULL, &pl) == ERROR_SUCCESS && pl) {
+                int cnt_b = 0;
+                for (DWORD k = 0; k < pl->dwNumberOfItems; k++)
+                    if (!wcscmp(pl->ProfileInfo[k].strProfileName, L"TtTestB")) cnt_b++;
+                CHECK(cnt_b == 1);
+                pFree(pl);
+            }
+            /* WlanRenameProfile: missing source -> ERROR_NOT_FOUND; self-rename -> ERROR_SUCCESS; collision -> ERROR_ALREADY_EXISTS */
+            CHECK(pRenProf(cli2, g, L"TtNoSuchProf", L"TtTestB", NULL) == ERROR_NOT_FOUND);
+            CHECK(pRenProf(cli2, g, L"TtTestA", L"TtTestA", NULL) == ERROR_SUCCESS);
+            CHECK(pRenProf(cli2, g, L"TtTestA", L"TtTestB", NULL) == ERROR_ALREADY_EXISTS);
+            CHECK(pDelProf(cli2, g, L"TtTestA", NULL) == ERROR_SUCCESS);
+            CHECK(pDelProf(cli2, g, L"TtTestB", NULL) == ERROR_SUCCESS);
+
+            /* WlanScan must fire WLAN_NOTIF_ACM_SCAN_COMPLETE asynchronously on a worker thread */
+            struct scan_cb_ctx sc = { CreateEventA(NULL, TRUE, FALSE, NULL), 0, 0 };
+            if (sc.ev) {
+                CHECK(pRegNotif(cli2, WLAN_NOTIFICATION_SOURCE_ACM, FALSE, scan_wlan_cb, &sc, NULL, NULL) == ERROR_SUCCESS);
+                CHECK(pScan(cli2, g, NULL, NULL, NULL) == ERROR_SUCCESS);
+                CHECK(WaitForSingleObject(sc.ev, 5000) == WAIT_OBJECT_0);
+                CHECK(sc.tid != 0 && sc.tid != GetCurrentThreadId());
+                CHECK(pRegNotif(cli2, WLAN_NOTIFICATION_SOURCE_NONE, FALSE, NULL, NULL, NULL, NULL) == ERROR_SUCCESS);
+                CloseHandle(sc.ev);
+            }
+        }
+        pFree(list);
     }
 
     CHECK(pClose(cli2, NULL) == ERROR_SUCCESS);
@@ -683,6 +798,102 @@ static HRESULT WINAPI netstat_invoke(INetworkStatusChangedEventHandler *This, II
 static INetworkStatusChangedEventHandlerVtbl netstat_vtbl = { netstat_qi, netstat_addref, netstat_release, netstat_invoke };
 static INetworkStatusChangedEventHandler netstat_sink = { &netstat_vtbl };
 
+/* Self-releasing ProxyConfiguration completed handler to test CompletedAsyncObj::put_Completed lifetime (H5) */
+typedef struct {
+    __FIAsyncOperationCompletedHandler_1_Windows__CNetworking__CConnectivity__CProxyConfiguration iface;
+    __FIAsyncOperation_1_Windows__CNetworking__CConnectivity__CProxyConfiguration *op_to_release;
+    IProxyConfiguration *cfg;
+    AsyncStatus got_status;
+    LONG invokes;
+} ProxyDoneHandler;
+static HRESULT WINAPI pdh_qi(__FIAsyncOperationCompletedHandler_1_Windows__CNetworking__CConnectivity__CProxyConfiguration *This, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID___FIAsyncOperationCompletedHandler_1_Windows__CNetworking__CConnectivity__CProxyConfiguration)) {
+        *out = This; return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI pdh_addref(__FIAsyncOperationCompletedHandler_1_Windows__CNetworking__CConnectivity__CProxyConfiguration *This) { (void)This; return 2; }
+static ULONG WINAPI pdh_release(__FIAsyncOperationCompletedHandler_1_Windows__CNetworking__CConnectivity__CProxyConfiguration *This) { (void)This; return 1; }
+static HRESULT WINAPI pdh_invoke(__FIAsyncOperationCompletedHandler_1_Windows__CNetworking__CConnectivity__CProxyConfiguration *This,
+                                 __FIAsyncOperation_1_Windows__CNetworking__CConnectivity__CProxyConfiguration *op, AsyncStatus status)
+{
+    ProxyDoneHandler *self = (ProxyDoneHandler *)This;
+    self->invokes++;
+    self->got_status = status;
+    __FIAsyncOperation_1_Windows__CNetworking__CConnectivity__CProxyConfiguration_GetResults(op, &self->cfg);
+    /* Drop caller's last external reference to op inside Invoke; put_Completed must stay safe */
+    if (self->op_to_release) {
+        __FIAsyncOperation_1_Windows__CNetworking__CConnectivity__CProxyConfiguration_Release(self->op_to_release);
+        self->op_to_release = NULL;
+    }
+    return S_OK;
+}
+static __FIAsyncOperationCompletedHandler_1_Windows__CNetworking__CConnectivity__CProxyConfigurationVtbl pdh_vtbl = {
+    pdh_qi, pdh_addref, pdh_release, pdh_invoke
+};
+
+/* Failing IIterable<EndpointPair*> / IIterator<EndpointPair*> mock to test GetSortedEndpointPairs error propagation (M10) */
+static HRESULT WINAPI bad_ep_it_qi(__FIIterator_1_Windows__CNetworking__CEndpointPair *This, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID___FIIterator_1_Windows__CNetworking__CEndpointPair)) { *out = This; return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI bad_ep_it_addref(__FIIterator_1_Windows__CNetworking__CEndpointPair *This) { (void)This; return 2; }
+static ULONG WINAPI bad_ep_it_release(__FIIterator_1_Windows__CNetworking__CEndpointPair *This) { (void)This; return 1; }
+static HRESULT WINAPI bad_ep_it_iids(__FIIterator_1_Windows__CNetworking__CEndpointPair *This, ULONG *c, IID **i) { (void)This; *c = 0; *i = NULL; return S_OK; }
+static HRESULT WINAPI bad_ep_it_rcn(__FIIterator_1_Windows__CNetworking__CEndpointPair *This, HSTRING *n) { (void)This; *n = NULL; return S_OK; }
+static HRESULT WINAPI bad_ep_it_tl(__FIIterator_1_Windows__CNetworking__CEndpointPair *This, TrustLevel *t) { (void)This; *t = BaseTrust; return S_OK; }
+static HRESULT WINAPI bad_ep_it_cur(__FIIterator_1_Windows__CNetworking__CEndpointPair *This, IEndpointPair **v) { (void)This; *v = NULL; return E_FAIL; }
+static HRESULT WINAPI bad_ep_it_has(__FIIterator_1_Windows__CNetworking__CEndpointPair *This, boolean *v) { (void)This; *v = 0; return E_FAIL; }
+static HRESULT WINAPI bad_ep_it_next(__FIIterator_1_Windows__CNetworking__CEndpointPair *This, boolean *v) { (void)This; *v = 0; return E_FAIL; }
+static HRESULT WINAPI bad_ep_it_many(__FIIterator_1_Windows__CNetworking__CEndpointPair *This, UINT32 cap, IEndpointPair **it, UINT32 *n) { (void)This; (void)cap; (void)it; *n = 0; return E_FAIL; }
+static __FIIterator_1_Windows__CNetworking__CEndpointPairVtbl bad_ep_it_vtbl = {
+    bad_ep_it_qi, bad_ep_it_addref, bad_ep_it_release, bad_ep_it_iids, bad_ep_it_rcn, bad_ep_it_tl,
+    bad_ep_it_cur, bad_ep_it_has, bad_ep_it_next, bad_ep_it_many
+};
+static __FIIterator_1_Windows__CNetworking__CEndpointPair bad_ep_it = { &bad_ep_it_vtbl };
+
+static HRESULT WINAPI bad_ep_ib_qi(__FIIterable_1_Windows__CNetworking__CEndpointPair *This, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID___FIIterable_1_Windows__CNetworking__CEndpointPair)) { *out = This; return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI bad_ep_ib_addref(__FIIterable_1_Windows__CNetworking__CEndpointPair *This) { (void)This; return 2; }
+static ULONG WINAPI bad_ep_ib_release(__FIIterable_1_Windows__CNetworking__CEndpointPair *This) { (void)This; return 1; }
+static HRESULT WINAPI bad_ep_ib_iids(__FIIterable_1_Windows__CNetworking__CEndpointPair *This, ULONG *c, IID **i) { (void)This; *c = 0; *i = NULL; return S_OK; }
+static HRESULT WINAPI bad_ep_ib_rcn(__FIIterable_1_Windows__CNetworking__CEndpointPair *This, HSTRING *n) { (void)This; *n = NULL; return S_OK; }
+static HRESULT WINAPI bad_ep_ib_tl(__FIIterable_1_Windows__CNetworking__CEndpointPair *This, TrustLevel *t) { (void)This; *t = BaseTrust; return S_OK; }
+static HRESULT WINAPI bad_ep_ib_first(__FIIterable_1_Windows__CNetworking__CEndpointPair *This, __FIIterator_1_Windows__CNetworking__CEndpointPair **v)
+{
+    (void)This; *v = &bad_ep_it; return S_OK;
+}
+static __FIIterable_1_Windows__CNetworking__CEndpointPairVtbl bad_ep_ib_vtbl = {
+    bad_ep_ib_qi, bad_ep_ib_addref, bad_ep_ib_release, bad_ep_ib_iids, bad_ep_ib_rcn, bad_ep_ib_tl, bad_ep_ib_first
+};
+static __FIIterable_1_Windows__CNetworking__CEndpointPair bad_ep_ib = { &bad_ep_ib_vtbl };
+
+/* Failing IHostName mock whose get_Type returns E_FAIL to test HostName::IsEqual error propagation (N3) */
+static HRESULT WINAPI bad_hn_qi(IHostName *This, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IHostName)) { *out = This; return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI bad_hn_addref(IHostName *This) { (void)This; return 2; }
+static ULONG WINAPI bad_hn_release(IHostName *This) { (void)This; return 1; }
+static HRESULT WINAPI bad_hn_iids(IHostName *This, ULONG *c, IID **i) { (void)This; *c = 0; *i = NULL; return S_OK; }
+static HRESULT WINAPI bad_hn_rcn(IHostName *This, HSTRING *n) { (void)This; *n = NULL; return S_OK; }
+static HRESULT WINAPI bad_hn_tl(IHostName *This, TrustLevel *t) { (void)This; *t = BaseTrust; return S_OK; }
+static HRESULT WINAPI bad_hn_ipinfo(IHostName *This, IIPInformation **v) { (void)This; *v = NULL; return E_FAIL; }
+static HRESULT WINAPI bad_hn_str(IHostName *This, HSTRING *v) { (void)This; *v = NULL; return E_FAIL; }
+static HRESULT WINAPI bad_hn_type(IHostName *This, HostNameType *v) { (void)This; *v = HostNameType_DomainName; return E_FAIL; }
+static HRESULT WINAPI bad_hn_eq(IHostName *This, IHostName *o, boolean *v) { (void)This; (void)o; *v = 0; return E_FAIL; }
+static IHostNameVtbl bad_hn_vtbl = {
+    bad_hn_qi, bad_hn_addref, bad_hn_release, bad_hn_iids, bad_hn_rcn, bad_hn_tl,
+    bad_hn_ipinfo, bad_hn_str, bad_hn_str, bad_hn_str, bad_hn_type, bad_hn_eq
+};
+static IHostName bad_hn = { &bad_hn_vtbl };
+
 static void test_winrt_networking(int up, int gw, IP_ADAPTER_ADDRESSES *aa)
 {
     /* 1. windows.networking.dll: SetSocketMediaStreamingMode */
@@ -692,12 +903,22 @@ static void test_winrt_networking(int up, int gw, IP_ADAPTER_ADDRESSES *aa)
         HRESULT (WINAPI *pSetStream)(BOOL) = (void *)GetProcAddress(hwn, "SetSocketMediaStreamingMode");
         HRESULT (WINAPI *pCanUnload)(void) = (void *)GetProcAddress(hwn, "DllCanUnloadNow");
         HRESULT (WINAPI *pGetAct)(HSTRING, IActivationFactory **) = (void *)GetProcAddress(hwn, "DllGetActivationFactory");
-        CHECK(pSetStream && pCanUnload && pGetAct);
+        HRESULT (WINAPI *pGetCO)(REFCLSID, REFIID, void **) = (void *)GetProcAddress(hwn, "DllGetClassObject");
+        CHECK(pSetStream && pCanUnload && pGetAct && pGetCO);
         if (pSetStream) {
             CHECK(pSetStream(TRUE) == S_OK);
             CHECK(pSetStream(FALSE) == S_OK);
         }
         if (pCanUnload) CHECK(pCanUnload() == S_FALSE);
+        if (pGetAct) {
+            IActivationFactory *af = (IActivationFactory *)(uintptr_t)1;
+            CHECK(pGetAct(NULL, &af) == E_INVALIDARG && af == NULL);
+            CHECK(pGetAct(NULL, NULL) == E_POINTER);
+        }
+        if (pGetCO) {
+            void *co = (void *)(uintptr_t)1;
+            CHECK(pGetCO(&IID_IUnknown, &IID_IUnknown, &co) == CLASS_E_CLASSNOTAVAILABLE && co == NULL);
+        }
         FreeLibrary(hwn);
     }
 
@@ -818,6 +1039,7 @@ static void test_winrt_networking(int up, int gw, IP_ADAPTER_ADDRESSES *aa)
             CHECK(IHostName_IsEqual(h_v6b, h_v6c, &eq) == S_OK && eq == 1);
             CHECK(IHostName_IsEqual(h_v6a, h_v6b, &eq) == S_OK && eq == 0);
             CHECK(IHostName_IsEqual(h_v6a, NULL, &eq) == S_OK && eq == 0);
+            CHECK(IHostName_IsEqual(h_v6a, &bad_hn, &eq) == E_FAIL);
             pWinDeleteStr(raw); pWinDeleteStr(disp); pWinDeleteStr(canon);
         }
 
@@ -1011,6 +1233,48 @@ static void test_winrt_networking(int up, int gw, IP_ADAPTER_ADDRESSES *aa)
                     HSTRING first = NULL;
                     CHECK(__FIVectorView_1_HSTRING_GetAt(nnames, 0, &first) == S_OK && first && pWinGetBuf(first, NULL)[0]);
                     pWinDeleteStr(first);
+                    /* StrView::GetMany & StrIterator::GetMany error zeroing (M8) */
+                    UINT32 mgot = 0xdeadbeef;
+                    CHECK(__FIVectorView_1_HSTRING_GetMany(nnames, 0, 1, NULL, &mgot) == E_POINTER && mgot == 0);
+                    static const GUID IID_IT_HSTR_ = { 0xe2fcc7c1, 0x3bfc, 0x5a0b, { 0xb2, 0xb0, 0x72, 0xe7, 0x69, 0xd1, 0xcb, 0x7e } };
+                    typedef struct StrItObj StrItObj;
+                    typedef struct {
+                        HRESULT (WINAPI *QI)(void *, REFIID, void **);
+                        ULONG (WINAPI *AddRef)(void *);
+                        ULONG (WINAPI *Release)(void *);
+                        HRESULT (WINAPI *GetIids)(void *, ULONG *, IID **);
+                        HRESULT (WINAPI *GetRCN)(void *, HSTRING *);
+                        HRESULT (WINAPI *GetTL)(void *, TrustLevel *);
+                        HRESULT (WINAPI *get_Current)(void *, HSTRING *);
+                        HRESULT (WINAPI *get_HasCurrent)(void *, boolean *);
+                        HRESULT (WINAPI *MoveNext)(void *, boolean *);
+                        HRESULT (WINAPI *GetMany)(void *, UINT32, HSTRING *, UINT32 *);
+                    } StrItVtbl;
+                    struct StrItObj { StrItVtbl *v; };
+                    typedef struct {
+                        HRESULT (WINAPI *QI)(void *, REFIID, void **);
+                        ULONG (WINAPI *AddRef)(void *);
+                        ULONG (WINAPI *Release)(void *);
+                        HRESULT (WINAPI *GetIids)(void *, ULONG *, IID **);
+                        HRESULT (WINAPI *GetRCN)(void *, HSTRING *);
+                        HRESULT (WINAPI *GetTL)(void *, TrustLevel *);
+                        HRESULT (WINAPI *First)(void *, StrItObj **);
+                    } StrIbVtbl;
+                    struct { StrIbVtbl *v; } *sib = NULL;
+                    CHECK(IUnknown_QueryInterface((IUnknown *)nnames, &IID_IT_HSTR_, (void **)&sib) == S_OK && sib != NULL);
+                    if (sib) {
+                        StrItObj *sit = NULL;
+                        CHECK(sib->v->First(sib, &sit) == S_OK && sit != NULL);
+                        if (sit) {
+                            mgot = 0xdeadbeef;
+                            CHECK(sit->v->GetMany(sit, 1, NULL, &mgot) == E_POINTER && mgot == 0);
+                            HSTRING hs[4] = {0};
+                            CHECK(sit->v->GetMany(sit, 4, hs, &mgot) == S_OK && mgot >= 1 && hs[0] != NULL);
+                            for (UINT32 j = 0; j < mgot; j++) pWinDeleteStr(hs[j]);
+                            sit->v->Release(sit);
+                        }
+                        sib->v->Release(sib);
+                    }
                     __FIVectorView_1_HSTRING_Release(nnames);
                 }
 
@@ -1162,6 +1426,16 @@ static void test_winrt_networking(int up, int gw, IP_ADAPTER_ADDRESSES *aa)
                     __FIIterator_1_Windows__CNetworking__CHostName_Release(hit);
                 }
                 CHECK(iter_n == hsz);
+                /* ObjIterator::GetMany error zeroing + normal batch fetch (M8) */
+                hit = NULL;
+                if (__FIIterable_1_Windows__CNetworking__CHostName_First(hitbl, &hit) == S_OK && hit) {
+                    UINT32 ogot = 0xdeadbeef;
+                    CHECK(__FIIterator_1_Windows__CNetworking__CHostName_GetMany(hit, 1, NULL, &ogot) == E_POINTER && ogot == 0);
+                    IHostName *harr[4] = {0};
+                    CHECK(__FIIterator_1_Windows__CNetworking__CHostName_GetMany(hit, 4, harr, &ogot) == S_OK && ogot >= 1 && harr[0] != NULL);
+                    for (UINT32 j = 0; j < ogot; j++) IHostName_Release(harr[j]);
+                    __FIIterator_1_Windows__CNetworking__CHostName_Release(hit);
+                }
                 __FIIterable_1_Windows__CNetworking__CHostName_Release(hitbl);
             }
             CHECK(got_domain >= 1);
@@ -1179,6 +1453,42 @@ static void test_winrt_networking(int up, int gw, IP_ADAPTER_ADDRESSES *aa)
         }
         __FIAsyncOperation_1_Windows__CNetworking__CConnectivity__CProxyConfiguration *pop = NULL;
         CHECK(INetworkInformationStatics_GetProxyConfigurationAsync(ni, NULL, &pop) == E_INVALIDARG && pop == NULL);
+
+        /* CompletedAsyncObj::put_Completed releasing last ref inside Invoke (H5) + Close/E_POINTER checks (M8) */
+        CHECK(INetworkInformationStatics_GetProxyConfigurationAsync(ni, (IUriRuntimeClass *)ni, &pop) == S_OK && pop != NULL);
+        if (pop) {
+            ProxyDoneHandler pdh = { { &pdh_vtbl }, pop, NULL, Started, 0 };
+            CHECK(__FIAsyncOperation_1_Windows__CNetworking__CConnectivity__CProxyConfiguration_put_Completed(pop, &pdh.iface) == S_OK);
+            CHECK(pdh.invokes == 1 && pdh.got_status == Completed && pdh.op_to_release == NULL && pdh.cfg != NULL);
+            if (pdh.cfg) {
+                boolean direct = 0;
+                __FIVectorView_1_Windows__CFoundation__CUri *uris = NULL;
+                CHECK(IProxyConfiguration_get_CanConnectDirectly(pdh.cfg, &direct) == S_OK && direct == 1);
+                CHECK(IProxyConfiguration_get_ProxyUris(pdh.cfg, &uris) == S_OK && uris != NULL);
+                if (uris) __FIVectorView_1_Windows__CFoundation__CUri_Release(uris);
+                IProxyConfiguration_Release(pdh.cfg);
+            }
+        }
+        pop = NULL;
+        CHECK(INetworkInformationStatics_GetProxyConfigurationAsync(ni, (IUriRuntimeClass *)ni, &pop) == S_OK && pop != NULL);
+        if (pop) {
+            CHECK(__FIAsyncOperation_1_Windows__CNetworking__CConnectivity__CProxyConfiguration_GetResults(pop, NULL) == E_POINTER);
+            IAsyncInfo *ai = NULL;
+            CHECK(IUnknown_QueryInterface((IUnknown *)pop, &IID_IAsyncInfo, (void **)&ai) == S_OK && ai != NULL);
+            if (ai) {
+                CHECK(IAsyncInfo_Close(ai) == S_OK);
+                IAsyncInfo_Release(ai);
+            }
+            IProxyConfiguration *cfg = (IProxyConfiguration *)(uintptr_t)1;
+            __FIAsyncOperationCompletedHandler_1_Windows__CNetworking__CConnectivity__CProxyConfiguration *ch = (void *)(uintptr_t)1;
+            CHECK(__FIAsyncOperation_1_Windows__CNetworking__CConnectivity__CProxyConfiguration_GetResults(pop, &cfg) == E_ILLEGAL_METHOD_CALL && cfg == NULL);
+            CHECK(__FIAsyncOperation_1_Windows__CNetworking__CConnectivity__CProxyConfiguration_get_Completed(pop, &ch) == E_ILLEGAL_METHOD_CALL && ch == NULL);
+            __FIAsyncOperation_1_Windows__CNetworking__CConnectivity__CProxyConfiguration_Release(pop);
+        }
+
+        /* GetSortedEndpointPairs propagates iterator failure (M10) */
+        __FIVectorView_1_Windows__CNetworking__CEndpointPair *sorted = (void *)(uintptr_t)1;
+        CHECK(INetworkInformationStatics_GetSortedEndpointPairs(ni, &bad_ep_ib, HostNameSortOptions_None, &sorted) == E_FAIL && sorted == NULL);
 
         /* add_NetworkStatusChanged / remove_NetworkStatusChanged */
         EventRegistrationToken tok = { 0 };
