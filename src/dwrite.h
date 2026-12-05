@@ -199,6 +199,7 @@ struct IDWriteFactory_ : tt::IUnknown {
 
 /* an opened face: a file (mapped) or memory, with its own lock (FT_Face is not thread-safe) */
 struct FaceData {
+    FT_Library lib = NULL;
     FT_Face face = NULL;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::vector<uint8_t> memory;   /* custom-loaded files */
