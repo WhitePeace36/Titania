@@ -45,7 +45,8 @@ constexpr HRESULT MK_E_CONNECTMANUALLY = (HRESULT)0x800401E0, MK_E_EXCEEDEDDEADL
     MK_E_NOOBJECT = (HRESULT)0x800401E5, MK_E_INVALIDEXTENSION = (HRESULT)0x800401E6, MK_E_NOTBINDABLE = (HRESULT)0x800401E8,
     MK_E_CANTOPENFILE = (HRESULT)0x800401EA, MK_E_NOINVERSE = (HRESULT)0x800401EC, MK_E_NOSTORAGE = (HRESULT)0x800401ED,
     MK_E_NOPREFIX = (HRESULT)0x800401EE, MK_E_NEEDGENERIC = (HRESULT)0x800401E2, MK_S_HIM = (HRESULT)0x000401E5,
-    MK_S_US = (HRESULT)0x000401E6, MK_S_ME = (HRESULT)0x000401E4, STG_E_READFAULT_ = (HRESULT)0x8003001E;
+    MK_S_US = (HRESULT)0x000401E6, MK_S_ME = (HRESULT)0x000401E4, STG_E_READFAULT_ = (HRESULT)0x8003001E,
+    E_UNEXPECTED_ = (HRESULT)0x8000FFFF;
 enum { MKSYS_NONE = 0, MKSYS_GENERICCOMPOSITE = 1, MKSYS_FILEMONIKER = 2, MKSYS_ANTIMONIKER = 3, MKSYS_ITEMMONIKER = 4, MKSYS_POINTERMONIKER = 5 };
 
 /* interfaces of program objects this file calls */
@@ -621,7 +622,8 @@ public:
             if ((hr = lfs(s, &IID_IMoniker, (void **)&m)) >= 0) parts.push_back(m);
         }
         depth--;
-        return hr < 0 ? hr : S_OK;
+        if (hr < 0) { for (IMoniker *m : parts) m->Release(); parts.clear(); return hr; }
+        return S_OK;
     }
     HRESULT WINAPI Save(void *stm, BOOL clear) override
     {
@@ -656,6 +658,7 @@ public:
                 if (hr >= 0 && o) { hr = o->QueryInterface(iid, out); o->Release(); return hr; }
             }
         }
+        if (parts.size() < 2) return E_UNEXPECTED_;
         IMoniker *l = rest();
         IMoniker *full = l;
         if (left) {
@@ -671,6 +674,7 @@ public:
         if (!out) return E_INVALIDARG;
         *out = nullptr;
         if (!bc) return E_INVALIDARG;
+        if (parts.size() < 2) return E_UNEXPECTED_;
         IMoniker *l = rest(), *full = l;
         if (left) { if (left->ComposeWith(l, FALSE, &full) < 0) { l->Release(); return E_FAIL; } l->Release(); }
         HRESULT hr = parts.back()->BindToStorage(bc, full, iid, out);
@@ -713,6 +717,7 @@ public:
         }
         IRunningObjectTable *r = rot();
         if (r && r->IsRunning(this) == S_OK) return S_OK;
+        if (parts.size() < 2) return E_UNEXPECTED_;
         IMoniker *l = rest();
         HRESULT hr = parts.back()->IsRunning(bc, l, newly);
         l->Release();
@@ -722,6 +727,7 @@ public:
     {
         if (!out) return E_INVALIDARG;
         *out = nullptr;
+        if (parts.size() < 2) return E_UNEXPECTED_;
         IMoniker *acc = nullptr;
         for (IMoniker *m : parts) {
             IMoniker *inv = nullptr;
@@ -752,6 +758,9 @@ public:
     HRESULT WINAPI ParseDisplayName(IBindCtx *bc, IMoniker *left, WCHAR *name, ULONG *eaten, IMoniker **out) override
     {
         if (!out || !eaten) return E_INVALIDARG;
+        *out = nullptr; *eaten = 0;
+        if (!bc) return E_INVALIDARG;
+        if (parts.size() < 2) return E_UNEXPECTED_;
         IMoniker *l = rest(), *full = l;
         if (left) { if (left->ComposeWith(l, FALSE, &full) < 0) { l->Release(); return E_FAIL; } l->Release(); }
         HRESULT hr = parts.back()->ParseDisplayName(bc, full, name, eaten, out);

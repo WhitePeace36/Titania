@@ -298,6 +298,7 @@ static void get_variant(Rd &r, VAR *v, const Ctx &c)
         size_t n = vval_size(vt & ~VT_BYREF);
         if (!n) { r.err = BAD_STUB_DATA; return; }
         void *p = zalloc(n);
+        if (!p) { r.err = E_OUTOFMEMORY; return; }
         get_vval(r, vt & ~VT_BYREF, p, c);
         v->vt = vt; v->p = p;
         return;
@@ -392,6 +393,7 @@ void orpc::get(Rd &r, const Type *t, void *mem, const Ctx &c)
         if (n == ~0u || r.err) { *(void **)mem = nullptr; break; }
         if (!n || n > (size_t)(r.e - r.p) / unit) { r.err = BAD_STUB_DATA; *(void **)mem = nullptr; break; }
         uint8_t *s = (uint8_t *)A().alloc(n * unit);
+        if (!s) { r.err = E_OUTOFMEMORY; *(void **)mem = nullptr; break; }
         r.get(s, n * unit);
         memset(s + (n - 1) * unit, 0, unit);   /* terminated whatever the sender wrote */
         *(void **)mem = s;
@@ -401,7 +403,11 @@ void orpc::get(Rd &r, const Type *t, void *mem, const Ctx &c)
     case K_IFACE: *(tt::IUnknown **)mem = get_iface(r, iid_of(t, c)); break;
     case K_PTR: {
         void *p = nullptr;
-        if (r.v<uint8_t>() && !r.err) { p = zalloc(t->sub->mem); get(r, t->sub, p, c); }
+        if (r.v<uint8_t>() && !r.err) {
+            p = zalloc(t->sub->mem);
+            if (!p) r.err = E_OUTOFMEMORY;
+            else get(r, t->sub, p, c);
+        }
         *(void **)mem = p;
         break;
     }
@@ -425,6 +431,7 @@ void orpc::get(Rd &r, const Type *t, void *mem, const Ctx &c)
         const Type *e = t->sub;
         if (r.err || (uint64_t)n * e->mem > (256u << 20) || (e->kind != K_SKIP && n > (size_t)(r.e - r.p))) { r.err = BAD_STUB_DATA; break; }
         uint8_t *p = (uint8_t *)zalloc((size_t)n * e->mem);
+        if (!p) { r.err = E_OUTOFMEMORY; break; }
         if (e->kind == K_FLAT || (e->kind >= K_I1 && e->kind <= K_R8)) r.get(p, (size_t)n * e->mem);
         else for (uint32_t i = 0; i < n && !r.err; i++) get(r, e, p + (size_t)i * e->mem, c);
         *(void **)mem = p;
@@ -438,10 +445,22 @@ void orpc::get(Rd &r, const Type *t, void *mem, const Ctx &c)
         uint32_t na = r.v<uint32_t>(), nn = r.v<uint32_t>();
         if (r.err || na > 65536 || nn > na) { r.err = BAD_STUB_DATA; break; }
         DISPPARAMS_ *d = (DISPPARAMS_ *)zalloc(sizeof *d);
+        if (!d) { r.err = E_OUTOFMEMORY; break; }
         d->cArgs = na; d->cNamedArgs = nn;
-        d->rgvarg = na ? (VAR *)zalloc(na * sizeof(VAR)) : nullptr;
+        if (na) {
+            d->rgvarg = (VAR *)zalloc(na * sizeof(VAR));
+            if (!d->rgvarg) { A().free(d); r.err = E_OUTOFMEMORY; break; }
+        }
         for (uint32_t i = 0; i < na && !r.err; i++) get_variant(r, &d->rgvarg[i], c);
-        if (nn) { d->rgdispidNamedArgs = (LONG *)zalloc(nn * 4); r.get(d->rgdispidNamedArgs, nn * 4); }
+        if (nn && !r.err) {
+            d->rgdispidNamedArgs = (LONG *)zalloc(nn * 4);
+            if (!d->rgdispidNamedArgs) {
+                for (uint32_t i = 0; i < na; i++) release(&T_VARIANT, &d->rgvarg[i]);
+                A().free(d->rgvarg); A().free(d);
+                r.err = E_OUTOFMEMORY; break;
+            }
+            r.get(d->rgdispidNamedArgs, nn * 4);
+        }
         *(void **)mem = d;
         break;
     }

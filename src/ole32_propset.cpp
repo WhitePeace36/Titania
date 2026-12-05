@@ -42,7 +42,7 @@ struct PV {
     USHORT vt, r1, r2, r3;
     union {
         char cVal; BYTE bVal; short iVal; USHORT uiVal; LONG lVal; ULONG ulVal; int64_t hVal; uint64_t uhVal;
-        float fltVal; double dblVal; char *pszVal; WCHAR *pwszVal; GUID *puuid; CLIPDATA_ *pclipdata; void *punk;
+        float fltVal; double dblVal; char *pszVal; WCHAR *pwszVal; GUID *puuid; CLIPDATA_ *pclipdata; void *punk; void *parray;
         struct { ULONG n; void *p; } ca;
         struct { ULONG cb; BYTE *p; } blob;
     };
@@ -59,6 +59,8 @@ typedef void (WINAPI *sfs_t)(WCHAR *);
 WCHAR *bstr_alloc(const WCHAR *s, UINT n) { static const sas_t f = api<sas_t>("oleaut32", "SysAllocStringLen"); return f(s, n); }
 void bstr_free(WCHAR *s) { static const sfs_t f = api<sfs_t>("oleaut32", "SysFreeString"); if (s) f(s); }
 UINT bstr_len(const WCHAR *s) { return s ? ((const UINT *)s)[-1] / 2 : 0; }
+HRESULT sa_destroy(void *p) { auto f = TT_BUILTIN_FN("oleaut32", SafeArrayDestroy, HRESULT, void *); return (p && f) ? f(p) : S_OK; }
+HRESULT sa_copy(void *p, void **out) { auto f = TT_BUILTIN_FN("oleaut32", SafeArrayCopy, HRESULT, void *, void **); return f ? f(p, out) : E_FAIL; }
 
 /* the in-memory size of one vector element */
 /* the fewest bytes an element of a vector takes in the stream */
@@ -121,11 +123,14 @@ HRESULT pv_clear(PV *p)
 {
     if (!p) return S_OK;
     USHORT vt = p->vt;
+    if ((vt & VT_ARRAY) && (vt & VT_VECTOR)) return (HRESULT)0x80020008;
     if (vt & VT_VECTOR) {
         USHORT b = vt & ~VT_VECTOR;
         size_t es = elem_size(b);
         if (!es && b != VT_UI1) return (HRESULT)0x80020008;   /* DISP_E_BADVARTYPE */
         if (p->ca.p) { for (ULONG i = 0; i < p->ca.n; i++) elem_clear(b, (uint8_t *)p->ca.p + i * es); co_free(p->ca.p); }
+    } else if ((vt & VT_ARRAY) && !(vt & VT_BYREF)) {
+        if (p->parray) { HRESULT hr = sa_destroy(p->parray); if (hr < 0) return hr; }
     } else switch (vt) {
     case VT_LPSTR: case VT_LPWSTR: co_free(p->pszVal); break;
     case VT_BSTR: bstr_free(p->pwszVal); break;
@@ -140,7 +145,7 @@ HRESULT pv_clear(PV *p)
     case VT_FILETIME_: case VT_DECIMAL: case VT_HRESULT:
         break;
     default:
-        if (vt & (VT_ARRAY | VT_BYREF)) break;   /* SAFEARRAYs and references: not ours to free here */
+        if (vt & VT_BYREF) break;   /* references: not ours to free here */
         return (HRESULT)0x80020008;
     }
     memset(p, 0, sizeof *p);
@@ -190,6 +195,7 @@ HRESULT pv_copy(PV *d, const PV *s)
     PV t = *s;
     USHORT vt = s->vt;
     HRESULT hr = S_OK;
+    if ((vt & VT_ARRAY) && (vt & VT_VECTOR)) return (HRESULT)0x80020008;
     if (vt & VT_VECTOR) {
         USHORT b = vt & ~VT_VECTOR;
         size_t es = elem_size(b);
@@ -201,6 +207,12 @@ HRESULT pv_copy(PV *d, const PV *s)
             for (ULONG i = 0; i < s->ca.n && hr >= 0; i++) hr = elem_copy(b, (uint8_t *)t.ca.p + i * es, (const uint8_t *)s->ca.p + i * es);
             if (hr < 0) { t.ca.n = s->ca.n; pv_clear(&t); return hr; }
         }
+        *d = t;
+        return S_OK;
+    }
+    if ((vt & VT_ARRAY) && !(vt & VT_BYREF)) {
+        t.parray = nullptr;
+        if (s->parray && (hr = sa_copy(s->parray, &t.parray)) < 0) return hr;
         *d = t;
         return S_OK;
     }

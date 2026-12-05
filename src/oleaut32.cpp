@@ -216,13 +216,16 @@ extern "C" WINAPI HRESULT tt_VariantCopy(VARIANT *dst, const VARIANT *src)
     return S_OK;
 }
 /* VariantCopyInd: like VariantCopy, but a VT_BYREF source is dereferenced */
-static WINAPI HRESULT tt_VariantCopyInd(VARIANT *dst, const VARIANT *src)
+static HRESULT variant_copy_ind(VARIANT *dst, const VARIANT *src, int depth)
 {
-    if (!src) return E_INVALIDARG;
+    if (!dst || !src) return E_INVALIDARG;
     if (!(src->vt & VT_BYREF)) return tt_VariantCopy(dst, src);
+    if (depth >= 32) return E_INVALIDARG;
     VARIANT v; tt_VariantInit(&v);
     VARTYPE vt = src->vt & ~VT_BYREF;
-    if (vt == VT_VARIANT) return tt_VariantCopyInd(dst, src->pvarVal);
+    if (vt == VT_RECORD) { v.vt = VT_RECORD; v.rec = src->rec; return tt_VariantCopy(dst, &v); }
+    if (!src->byref) return E_INVALIDARG;
+    if (vt == VT_VARIANT) return variant_copy_ind(dst, src->pvarVal, depth + 1);
     v.vt = vt;
     if (vt & VT_ARRAY) v.parray = *(SAFEARRAY **)src->byref;
     else switch (vt) {
@@ -232,11 +235,11 @@ static WINAPI HRESULT tt_VariantCopyInd(VARIANT *dst, const VARIANT *src)
     case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE: v.llVal = *(LONGLONG *)src->byref; break;
     case VT_BSTR: case VT_UNKNOWN: case VT_DISPATCH: v.byref = *(void **)src->byref; break;
     case VT_DECIMAL: v.decVal = *(DECIMAL_ *)src->byref; v.vt = VT_DECIMAL; break;
-    case VT_RECORD: v.rec = src->rec; break;   /* (a by-reference record: the record in place) */
     default: return DISP_E_BADVARTYPE;
     }
     return tt_VariantCopy(dst, &v);   /* deep copy of the referenced value */
 }
+static WINAPI HRESULT tt_VariantCopyInd(VARIANT *dst, const VARIANT *src) { return variant_copy_ind(dst, src, 0); }
 
 /* numeric view of a variant: integers stay exact in i64, everything else goes through double */
 struct num { bool is_int; int64_t i; double d; };
@@ -609,16 +612,20 @@ static WINAPI HRESULT tt_SafeArraySetIID(SAFEARRAY *psa, const GUID *iid)
 static WINAPI HRESULT tt_SafeArrayLock(SAFEARRAY *psa)
 {
     if (!psa) return E_INVALIDARG;
-    if (__atomic_add_fetch(&psa->cLocks, 1, __ATOMIC_ACQ_REL) > 0xffff) { __atomic_sub_fetch(&psa->cLocks, 1, __ATOMIC_ACQ_REL); return E_UNEXPECTED_; }
-    return S_OK;
+    ULONG cur = __atomic_load_n(&psa->cLocks, __ATOMIC_RELAXED);
+    for (;;) {
+        if (cur >= 0xffff) return E_UNEXPECTED_;
+        if (__atomic_compare_exchange_n(&psa->cLocks, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return S_OK;
+    }
 }
 static WINAPI HRESULT tt_SafeArrayUnlock(SAFEARRAY *psa)
 {
     if (!psa) return E_INVALIDARG;
-    ULONG cur = __atomic_load_n(&psa->cLocks, __ATOMIC_ACQUIRE);
-    if (!cur) return E_UNEXPECTED_;
-    __atomic_sub_fetch(&psa->cLocks, 1, __ATOMIC_ACQ_REL);
-    return S_OK;
+    ULONG cur = __atomic_load_n(&psa->cLocks, __ATOMIC_RELAXED);
+    for (;;) {
+        if (!cur) return E_UNEXPECTED_;
+        if (__atomic_compare_exchange_n(&psa->cLocks, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return S_OK;
+    }
 }
 static WINAPI HRESULT tt_SafeArrayAccessData(SAFEARRAY *psa, void **data)
 {
