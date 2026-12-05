@@ -356,6 +356,22 @@ static int recv_all(SOCKET s, char *buf, int want)
     return got;
 }
 
+typedef struct { SOCKET s; char *buf; int want, got; } xmit_drain_ctx;
+static DWORD WINAPI xmit_drain_thread(void *arg)
+{
+    xmit_drain_ctx *x = (xmit_drain_ctx *)arg;
+    Sleep(30);
+    x->got = recv_all(x->s, x->buf, x->want);
+    return 0;
+}
+typedef struct { HANDLE f; } xmit_close_ctx;
+static DWORD WINAPI xmit_close_thread(void *arg)
+{
+    xmit_close_ctx *x = (xmit_close_ctx *)arg;
+    Sleep(10);
+    CloseHandle(x->f);
+    return 0;
+}
 /* TransmitFile was "not implemented" (WSAEOPNOTSUPP) */
 static void transmit_file(void)
 {
@@ -398,6 +414,23 @@ static void transmit_file(void)
         CHECK(WaitForSingleObject(ov2.hEvent, 3000) == WAIT_OBJECT_0);
         CHECK(WSAGetOverlappedResult(c2, &ov2, &bytes, FALSE, &fl) && bytes == sizeof data);
         CloseHandle(ov2.hEvent); closesocket(c2); closesocket(s2);
+    }
+    /* concurrent CloseHandle(file) while synchronous TransmitFile is in flight must keep fd pinned */
+    {
+        SOCKET c3, s3; tcp_pair(&c3, &s3);
+        int sb = 4096;
+        setsockopt(c3, SOL_SOCKET, SO_SNDBUF, (char *)&sb, sizeof sb);
+        setsockopt(s3, SOL_SOCKET, SO_RCVBUF, (char *)&sb, sizeof sb);
+        HANDLE f2 = temp_file(data, sizeof data);
+        xmit_drain_ctx dc = { s3, got, (int)sizeof data, 0 };
+        xmit_close_ctx cc = { f2 };
+        HANDLE td = CreateThread(NULL, 0, xmit_drain_thread, &dc, 0, NULL);
+        HANDLE tc = CreateThread(NULL, 0, xmit_close_thread, &cc, 0, NULL);
+        CHECK(pTransmitFile(c3, f2, 0, 0, NULL, NULL, 0));
+        if (tc) { WaitForSingleObject(tc, 5000); CloseHandle(tc); }
+        if (td) { WaitForSingleObject(td, 5000); CloseHandle(td); }
+        CHECK(dc.got == (int)sizeof data && !memcmp(got, data, sizeof data));
+        closesocket(c3); closesocket(s3);
     }
     /* bad / read-only OVERLAPPED fails with WSAEFAULT without crashing or disturbing socket */
     {
@@ -1006,6 +1039,13 @@ static void ioctl_sizes(SOCKET u, SOCKET c)
     CloseHandle(port);
 }
 
+static volatile LONG isb_apc_calls, isb_apc_err;
+static void CALLBACK isb_apc(DWORD err, DWORD bytes, LPWSAOVERLAPPED ov, DWORD flags)
+{
+    (void)bytes; (void)ov; (void)flags;
+    isb_apc_err = (LONG)err;
+    InterlockedIncrement(&isb_apc_calls);
+}
 static void ioctl_codes(void)
 {
     SOCKET u = socket(AF_INET, SOCK_DGRAM, 0);
@@ -1110,18 +1150,29 @@ static void ioctl_codes(void)
     CHECK(WSAIoctl(c, SIO_TCP_INFO, &ver, sizeof ver, &ti, sizeof ti, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);
     ver = 0;
     CHECK(WSAIoctl(u, SIO_TCP_INFO, &ver, sizeof ver, &ti, sizeof ti, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEOPNOTSUPP);
-    /* SIO_IDEAL_SEND_BACKLOG_CHANGE stays pending and resets a pre-signaled event */
+    /* SIO_IDEAL_SEND_BACKLOG_CHANGE stays pending, resets a pre-signaled event, and is cancellable via
+     * CancelIoEx, CancelIo (with completion routine), and closesocket (bug: un-queued, hung forever) */
     WSAOVERLAPPED ov = { 0 }; ov.hEvent = CreateEventW(NULL, TRUE, TRUE, NULL);
     CHECK(WSAIoctl(c, SIO_IDEAL_SEND_BACKLOG_CHANGE, NULL, 0, NULL, 0, &n, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
     CHECK(WaitForSingleObject(ov.hEvent, 0) == WAIT_TIMEOUT);
-    CloseHandle(ov.hEvent);
+    CHECK(CancelIoEx((HANDLE)c, (OVERLAPPED *)&ov));
+    DWORD fl = 0;
+    CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0 && !WSAGetOverlappedResult(c, &ov, &n, FALSE, &fl) && WSAGetLastError() == WSA_OPERATION_ABORTED);
+    /* completion routine receives WSA_OPERATION_ABORTED on CancelIo */
+    WSAOVERLAPPED aov = { 0 };
+    isb_apc_calls = 0; isb_apc_err = 0;
+    CHECK(WSAIoctl(c, SIO_IDEAL_SEND_BACKLOG_CHANGE, NULL, 0, NULL, 0, &n, &aov, isb_apc) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+    CHECK(CancelIo((HANDLE)c));
+    CHECK(SleepEx(2000, TRUE) == WAIT_IO_COMPLETION && isb_apc_calls == 1 && isb_apc_err == WSA_OPERATION_ABORTED);
+    /* re-arm and cancel on closesocket(c) below */
+    ResetEvent(ov.hEvent);
+    CHECK(WSAIoctl(c, SIO_IDEAL_SEND_BACKLOG_CHANGE, NULL, 0, NULL, 0, &n, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
     /* SIO_ADDRESS_LIST_CHANGE: pending until an address changes (none does here); pre-signaled event is reset;
      * CancelIoEx and the last handle end it (bug: it stayed pending forever, even after closesocket) */
     WSAOVERLAPPED lov = { 0 }; lov.hEvent = CreateEventW(NULL, TRUE, TRUE, NULL);
     CHECK(WSAIoctl(u, SIO_ADDRESS_LIST_CHANGE, NULL, 0, NULL, 0, &n, &lov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
     CHECK(WaitForSingleObject(lov.hEvent, 100) == WAIT_TIMEOUT);
     CHECK(CancelIoEx((HANDLE)u, (OVERLAPPED *)&lov));
-    DWORD fl;
     CHECK(WaitForSingleObject(lov.hEvent, 2000) == WAIT_OBJECT_0 && !WSAGetOverlappedResult(u, &lov, &n, FALSE, &fl) && WSAGetLastError() == WSA_OPERATION_ABORTED);
     WSAResetEvent(lov.hEvent);
     CHECK(WSAIoctl(u, SIO_ADDRESS_LIST_CHANGE, NULL, 0, NULL, 0, &n, &lov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
@@ -1129,7 +1180,9 @@ static void ioctl_codes(void)
     CHECK(WSAIoctl(c, SIO_ADDRESS_LIST_CHANGE, NULL, 0, NULL, 0, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK);
     ioctl_sizes(u, c);
     closesocket(c); closesocket(s); closesocket(u);
+    CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0 && ov.Internal == (ULONG_PTR)0xC0000120 /* STATUS_CANCELLED */);
     CHECK(WaitForSingleObject(lov.hEvent, 2000) == WAIT_OBJECT_0 && lov.Internal == (ULONG_PTR)0xC0000120 /* STATUS_CANCELLED */);
+    CloseHandle(ov.hEvent);
     WSACloseEvent(lov.hEvent);
 }
 

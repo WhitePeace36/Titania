@@ -532,7 +532,33 @@ static void test_memory_store(void)
     CHECK(CertAddEncodedCertificateToStore(s, X509_ASN_ENCODING, fx_root_der, sizeof fx_root_der, CERT_STORE_ADD_NEW, NULL));
     CHECKERR(CertAddEncodedCertificateToStore(s, 0, fx_root_der, sizeof fx_root_der, CERT_STORE_ADD_NEW, NULL), E_INVALIDARG);
     CHECKERR(CertAddEncodedCertificateToStore(s, X509_ASN_ENCODING, fx_root_der, 10, CERT_STORE_ADD_NEW, NULL), CRYPT_E_ASN1_EOD);
-    CHECKERR(CertAddEncodedCertificateToStore(NULL, X509_ASN_ENCODING, fx_root_der, sizeof fx_root_der, CERT_STORE_ADD_NEW, NULL), E_INVALIDARG);
+    /* NULL store: Windows allows creating a detached context (used by CEF/Chromium X509Certificate) */
+    CHECK(CertAddEncodedCertificateToStore(NULL, X509_ASN_ENCODING, fx_root_der, sizeof fx_root_der, CERT_STORE_ADD_NEW, NULL));
+    PCCERT_CONTEXT detached = NULL;
+    CHECK(CertAddEncodedCertificateToStore(NULL, X509_ASN_ENCODING, fx_root_der, sizeof fx_root_der, CERT_STORE_ADD_USE_EXISTING, &detached) &&
+          detached && detached->cbCertEncoded == sizeof fx_root_der && detached->hCertStore != NULL);
+    if (detached) CertFreeCertificateContext(detached);
+    detached = (PCCERT_CONTEXT)(ULONG_PTR)0xdead;
+    CHECKERR(CertAddEncodedCertificateToStore(NULL, X509_ASN_ENCODING, fx_root_der, sizeof fx_root_der, 0, &detached), E_INVALIDARG);
+    CHECK(detached == NULL);
+    detached = (PCCERT_CONTEXT)(ULONG_PTR)0xdead;
+    CHECKERR(CertAddEncodedCertificateToStore(NULL, X509_ASN_ENCODING, fx_root_der, 10, CERT_STORE_ADD_USE_EXISTING, &detached), CRYPT_E_ASN1_EOD);
+    CHECK(detached == NULL);
+    /* invalid non-NULL store handle (wrong magic) still fails with E_INVALIDARG */
+    CHECKERR(CertAddEncodedCertificateToStore((HCERTSTORE)c, X509_ASN_ENCODING, fx_root_der, sizeof fx_root_der, CERT_STORE_ADD_NEW, &detached), E_INVALIDARG);
+    CHECK(detached == NULL);
+    /* NULL store for CertAddEncodedCRLToStore / CertAddCRLContextToStore */
+    PCCRL_CONTEXT dcrl = NULL, dcrl2 = NULL;
+    CHECK(CertAddEncodedCRLToStore(NULL, X509_ASN_ENCODING, fx_inter_crl, sizeof fx_inter_crl, CERT_STORE_ADD_USE_EXISTING, &dcrl) &&
+          dcrl && dcrl->cbCrlEncoded == sizeof fx_inter_crl && dcrl->hCertStore != NULL);
+    CHECK(dcrl && CertAddCRLContextToStore(NULL, dcrl, CERT_STORE_ADD_USE_EXISTING, &dcrl2) &&
+          dcrl2 && dcrl2 != dcrl && dcrl2->cbCrlEncoded == sizeof fx_inter_crl && dcrl2->hCertStore != NULL);
+    if (dcrl2) CertFreeCRLContext(dcrl2);
+    CHECKERR(CertAddCRLContextToStore(NULL, dcrl, 0, &dcrl2), E_INVALIDARG);
+    CHECK(dcrl2 == NULL);
+    CHECKERR(CertAddCertificateContextToStore(NULL, (PCCERT_CONTEXT)dcrl, CERT_STORE_ADD_USE_EXISTING, &detached), E_INVALIDARG);
+    CHECK(detached == NULL);
+    if (dcrl) CertFreeCRLContext(dcrl);
     CHECK(count_certs(s) == 4);
     /* enumeration survives deleting the previous context (CertEnum + delete loops) */
     PCCERT_CONTEXT it = NULL; int seen = 0;
@@ -1024,6 +1050,16 @@ static void test_ctl_find(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
     n = der_tlv(b, 0x30, a, sizeof sd_oid + n);             /* ContentInfo */
     HCERTSTORE s = CertOpenStore(CERT_STORE_PROV_MEMORY, 0, 0, 0, NULL);
     CHECK(CertAddEncodedCTLToStore(s, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, b, n, CERT_STORE_ADD_ALWAYS, NULL));
+    /* NULL store for CertAddEncodedCTLToStore / CertAddCTLContextToStore */
+    PCCTL_CONTEXT dctl = NULL, dctl2 = NULL;
+    CHECK(CertAddEncodedCTLToStore(NULL, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, b, n, CERT_STORE_ADD_USE_EXISTING, &dctl) &&
+          dctl && dctl->pCtlInfo && dctl->pCtlInfo->cCTLEntry == 1 && dctl->hCertStore != NULL);
+    CHECK(dctl && CertAddCTLContextToStore(NULL, dctl, CERT_STORE_ADD_USE_EXISTING, &dctl2) &&
+          dctl2 && dctl2 != dctl && dctl2->pCtlInfo && dctl2->pCtlInfo->cCTLEntry == 1 && dctl2->hCertStore != NULL);
+    if (dctl2) CertFreeCTLContext(dctl2);
+    CHECKERR(CertAddCTLContextToStore(NULL, dctl, 0, &dctl2), E_INVALIDARG);
+    CHECK(dctl2 == NULL);
+    if (dctl) CertFreeCTLContext(dctl);
     CTL_FIND_SUBJECT_PARA fp = { sizeof fp, NULL, CTL_CERT_SUBJECT_TYPE, (void *)leaf };
     /* bug: the subject type was compared with CTL_ANY_SUBJECT_TYPE, so certificates never matched */
     PCCTL_CONTEXT f = CertFindCTLInStore(s, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, CTL_FIND_SUBJECT, &fp, NULL);
@@ -4244,8 +4280,84 @@ static void test_resync_and_file_save(void)
     DeleteFileW(fp);
 }
 
+/* Audit Part 4 #18: concurrent multi-process dpapi.key initialization must never fail on EEXIST
+ * and all racing processes must converge on the exact same key */
+static int run_dpapi_race_child(const char *out_path)
+{
+    BYTE buf[16] = "0123456789ABCDEF";
+    if (!CryptProtectMemory(buf, sizeof buf, CRYPTPROTECTMEMORY_CROSS_PROCESS)) return 2;
+    if (!memcmp(buf, "0123456789ABCDEF", sizeof buf)) return 3;
+    DATA_BLOB in = { 16, (BYTE *)"dpapi-race-check" }, enc = { 0 }, dec = { 0 };
+    if (!CryptProtectData(&in, L"race", NULL, NULL, NULL, 0, &enc)) return 4;
+    BOOL uok = CryptUnprotectData(&enc, NULL, NULL, NULL, NULL, 0, &dec);
+    BOOL match = uok && dec.cbData == in.cbData && !memcmp(dec.pbData, in.pbData, in.cbData);
+    LocalFree(enc.pbData);
+    if (dec.pbData) LocalFree(dec.pbData);
+    if (!match) return 5;
+    HANDLE f = CreateFileA(out_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 6;
+    DWORD wn = 0;
+    BOOL wok = WriteFile(f, buf, sizeof buf, &wn, NULL) && wn == sizeof buf;
+    CloseHandle(f);
+    return wok ? 0 : 7;
+}
+static void test_dpapi_key_race(void)
+{
+    char base[MAX_PATH];
+    if (!GetEnvironmentVariableA("TITANIA_PREFIX", base, sizeof base) || !base[0]) return;
+    char self[MAX_PATH], tmp[MAX_PATH];
+    if (!GetModuleFileNameA(NULL, self, sizeof self) || !GetTempPathA(sizeof tmp, tmp)) return;
+    char key_win[MAX_PATH + 32];
+    snprintf(key_win, sizeof key_win, "Z:%s/dpapi.key", base);
+    enum { NPROCS = 6 };
+    for (int round = 0; round < 3; round++) {
+        DeleteFileA(key_win);
+        HANDLE procs[NPROCS] = { 0 };
+        char outs[NPROCS][MAX_PATH + 64];
+        for (int i = 0; i < NPROCS; i++) {
+            snprintf(outs[i], sizeof outs[i], "%sdpapi_race_%lu_%d_%d.bin", tmp, (unsigned long)GetCurrentProcessId(), round, i);
+            DeleteFileA(outs[i]);
+            char cmd[MAX_PATH * 2 + 96];
+            snprintf(cmd, sizeof cmd, "\"%s\" dpapi_race \"%s\"", self, outs[i]);
+            STARTUPINFOA si = { sizeof si };
+            PROCESS_INFORMATION pi = { 0 };
+            if (CreateProcessA(self, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+                CloseHandle(pi.hThread);
+                procs[i] = pi.hProcess;
+            }
+        }
+        BYTE ref[16] = { 0 };
+        int ok_count = 0;
+        for (int i = 0; i < NPROCS; i++) {
+            CHECK(procs[i] != NULL);
+            if (!procs[i]) continue;
+            CHECK(WaitForSingleObject(procs[i], 15000) == WAIT_OBJECT_0);
+            DWORD code = 99;
+            GetExitCodeProcess(procs[i], &code);
+            CHECK(code == 0);
+            CloseHandle(procs[i]);
+            HANDLE f = CreateFileA(outs[i], GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            BYTE got[16] = { 0 }; DWORD rn = 0;
+            BOOL rok = f != INVALID_HANDLE_VALUE && ReadFile(f, got, sizeof got, &rn, NULL) && rn == sizeof got;
+            if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+            CHECK(rok);
+            if (rok) {
+                if (ok_count == 0) memcpy(ref, got, sizeof ref);
+                else CHECK(!memcmp(ref, got, sizeof ref));
+                ok_count++;
+            }
+            DeleteFileA(outs[i]);
+        }
+        CHECK(ok_count == NPROCS);
+        HANDLE kf = CreateFileA(key_win, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(kf != INVALID_HANDLE_VALUE && GetFileSize(kf, NULL) == 32);
+        if (kf != INVALID_HANDLE_VALUE) CloseHandle(kf);
+    }
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 2 && !strcmp(argv[1], "dpapi_race")) return run_dpapi_race_child(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "policy_debug")) {
         test_policy_debug_and_align();
         printf("%d checks, %d failures\n", checks, fails);
@@ -4281,6 +4393,7 @@ int main(int argc, char **argv)
     test_messages();
     test_oid_functions();
     test_resync_and_file_save();
+    test_dpapi_key_race();
     printf("%d checks, %d failures\n", checks, fails);
     if (!fails) printf("CRYPT32 OK\n");
     return fails != 0;

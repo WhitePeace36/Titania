@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <setjmp.h>
 
 #ifndef SIO_UDP_CONNRESET
@@ -1412,6 +1413,116 @@ static void ioctl_completion(void)
     closesocket(s);
 }
 
+/* Audit Part 4 #16: select/__WSAFDIsSet >64 sockets, negative/overflow timeval, concurrent getservbyname/byport */
+typedef struct { u_int fd_count; SOCKET fd_array[128]; } big_fd_set;
+static DWORD WINAPI close_delayed(void *arg)
+{
+    SOCKET s = (SOCKET)(ULONG_PTR)arg;
+    Sleep(40);
+    closesocket(s);
+    return 0;
+}
+static void select_large_and_timeval(void)
+{
+    enum { N = 80 };
+    SOCKET socks[N];
+    for (int i = 0; i < N; i++) {
+        socks[i] = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        CHECK(socks[i] != INVALID_SOCKET);
+    }
+    struct sockaddr_in a = loopback(0);
+    CHECK(!bind(socks[75], (struct sockaddr *)&a, sizeof a));
+    int al = sizeof a;
+    CHECK(!getsockname(socks[75], (struct sockaddr *)&a, &al));
+    big_fd_set rs, ws;
+    rs.fd_count = N;
+    ws.fd_count = N;
+    for (int i = 0; i < N; i++) { rs.fd_array[i] = socks[i]; ws.fd_array[i] = socks[i]; }
+    /* __WSAFDIsSet must see entries beyond index 63 */
+    CHECK(__WSAFDIsSet(socks[75], (fd_set *)&rs) != 0);
+    CHECK(__WSAFDIsSet(socks[79], (fd_set *)&rs) != 0);
+    CHECK(__WSAFDIsSet(INVALID_SOCKET, (fd_set *)&rs) == 0);
+    CHECK(__WSAFDIsSet(socks[0], NULL) == 0);
+    /* send to socket #75 (>64) and verify select() reports it */
+    CHECK(sendto(socks[0], "z", 1, 0, (struct sockaddr *)&a, sizeof a) == 1);
+    struct timeval tv = { 1, 0 };
+    int r = select(0, (fd_set *)&rs, NULL, NULL, &tv);
+    CHECK(r == 1 && rs.fd_count == 1 && __WSAFDIsSet(socks[75], (fd_set *)&rs) != 0 && __WSAFDIsSet(socks[0], (fd_set *)&rs) == 0);
+    /* all 80 UDP sockets writable in one select() */
+    tv.tv_sec = 0; tv.tv_usec = 100000;
+    r = select(0, NULL, (fd_set *)&ws, NULL, &tv);
+    CHECK(r == N && ws.fd_count == N && __WSAFDIsSet(socks[79], (fd_set *)&ws) != 0);
+    /* negative timeval must fail immediately with WSAEINVAL instead of infinite wait */
+    static const struct timeval bad_tvs[] = {
+        { -1, 0 }, { 0, -1 }, { -1, -1 }, { INT_MIN, 0 }, { 0, INT_MIN }, { -5, 500000 }
+    };
+    for (unsigned i = 0; i < sizeof bad_tvs / sizeof *bad_tvs; i++) {
+        fd_set r1; FD_ZERO(&r1); FD_SET(socks[1], &r1);
+        struct timeval btv = bad_tvs[i];
+        EXPECT_ERR(select(0, &r1, NULL, NULL, &btv), WSAEINVAL);
+    }
+    /* huge positive timeval must not overflow 32-bit ms into negative/infinite or WSAEINVAL */
+    static const struct timeval big_tvs[] = {
+        { 3000000, 0 }, { INT_MAX, 0 }, { 0, INT_MAX }, { INT_MAX, INT_MAX }
+    };
+    for (unsigned i = 0; i < sizeof big_tvs / sizeof *big_tvs; i++) {
+        fd_set w1; FD_ZERO(&w1); FD_SET(socks[1], &w1);
+        struct timeval btv = big_tvs[i];
+        CHECK(select(0, NULL, &w1, NULL, &btv) == 1 && FD_ISSET(socks[1], &w1));
+    }
+    /* huge positive timeval on an unready socket wakes cleanly on closesocket */
+    SOCKET w = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    CHECK(!bind(w, (struct sockaddr *)&a, 0) || 1);
+    fd_set r2; FD_ZERO(&r2); FD_SET(w, &r2);
+    HANDLE ct = CreateThread(NULL, 0, close_delayed, (void *)(ULONG_PTR)w, 0, NULL);
+    struct timeval huge = { INT_MAX, INT_MAX };
+    CHECK(select(0, &r2, NULL, NULL, &huge) == 1 && FD_ISSET(w, &r2));
+    if (ct) { WaitForSingleObject(ct, 5000); CloseHandle(ct); }
+    for (int i = 0; i < N; i++) closesocket(socks[i]);
+}
+typedef struct { const char *name; const char *proto; short nport; volatile LONG bad; } serv_worker_ctx;
+static DWORD WINAPI serv_worker(void *arg)
+{
+    serv_worker_ctx *c = (serv_worker_ctx *)arg;
+    for (int i = 0; i < 300; i++) {
+        struct servent *s = getservbyname(c->name, c->proto);
+        if (!s || !s->s_name || !s->s_proto || strcmp(s->s_name, c->name) || strcmp(s->s_proto, c->proto) || s->s_port != c->nport) {
+            InterlockedIncrement(&c->bad);
+            break;
+        }
+        struct servent *p = getservbyport(c->nport, c->proto);
+        if (!p || !p->s_name || !p->s_proto || strcmp(p->s_name, c->name) || strcmp(p->s_proto, c->proto) || p->s_port != c->nport) {
+            InterlockedIncrement(&c->bad);
+            break;
+        }
+    }
+    return 0;
+}
+static void getserv_concurrent(void)
+{
+    CHECK(getservbyname(NULL, "tcp") == NULL && WSAGetLastError() == WSANO_DATA);
+    static const struct { const char *name; const char *proto; } cand[] = {
+        { "http", "tcp" }, { "ssh", "tcp" }, { "domain", "udp" }, { "smtp", "tcp" }, { "ftp", "tcp" }
+    };
+    serv_worker_ctx ctx[4];
+    int n = 0;
+    for (unsigned i = 0; i < sizeof cand / sizeof *cand && n < 4; i++) {
+        struct servent *s = getservbyname(cand[i].name, cand[i].proto);
+        if (s && s->s_name && s->s_proto && !strcmp(s->s_name, cand[i].name) && !strcmp(s->s_proto, cand[i].proto)) {
+            struct servent *p = getservbyport(s->s_port, cand[i].proto);
+            if (p && p->s_name && !strcmp(p->s_name, cand[i].name)) {
+                ctx[n].name = cand[i].name; ctx[n].proto = cand[i].proto; ctx[n].nport = s->s_port; ctx[n].bad = 0;
+                n++;
+            }
+        }
+    }
+    CHECK(n >= 2);
+    HANDLE th[4] = { 0 };
+    for (int i = 0; i < n; i++) th[i] = CreateThread(NULL, 0, serv_worker, &ctx[i], 0, NULL);
+    for (int i = 0; i < n; i++) if (th[i]) { WaitForSingleObject(th[i], 10000); CloseHandle(th[i]); }
+    for (int i = 0; i < n; i++) CHECK(ctx[i].bad == 0);
+}
+
 /* SOCKROBUST_ONLY=name runs that test alone (after the setup) */
 #define RUN(f) do { if (!only || !strcmp(only, #f)) f(); } while (0)
 int main(void)
@@ -1447,6 +1558,8 @@ int main(void)
     RUN(connect_checks);
     RUN(ioctl_completion);
     RUN(hook_thread_exit);
+    RUN(select_large_and_timeval);
+    RUN(getserv_concurrent);
     WSACleanup();
     if (!fails) printf("SOCKROBUST OK\n");
     return fails;
