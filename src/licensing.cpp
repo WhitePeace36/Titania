@@ -1,6 +1,7 @@
 /*
  * Licensing & System Integrity builtins:
  *   - slc.dll, sppc.dll (Software Licensing Client / Software Protection Platform Client)
+ *   - amsi.dll (Antimalware Scan Interface)
  *
  * Every export validates untrusted caller pointers (tt_mem_readable / tt_mem_writable),
  * reads/writes caller buffers alignment-safely via memcpy, tracks handles under mutexes,
@@ -10,6 +11,7 @@
 #include "com.h"
 #include <pthread.h>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -511,3 +513,179 @@ TT_EXPORTS("sppc", licensing_sppc,
     TT_X(SLGetProductSkuInformation),
     TT_X(SLGetSLIDList),
     TT_X(SLPersistApplicationPolicies))
+
+/* ==================================================================
+ *  amsi.dll (Antimalware Scan Interface)
+ * ================================================================== */
+
+namespace {
+
+typedef void *HAMSICONTEXT;
+typedef void *HAMSISESSION;
+
+enum AMSI_RESULT : DWORD {
+    AMSI_RESULT_CLEAN                  = 0x0000,
+    AMSI_RESULT_NOT_DETECTED           = 0x0001,
+    AMSI_RESULT_BLOCKED_BY_ADMIN_START = 0x4000,
+    AMSI_RESULT_BLOCKED_BY_ADMIN_END   = 0x4fff,
+    AMSI_RESULT_DETECTED               = 0x8000,
+};
+static_assert(sizeof(AMSI_RESULT) == 4);
+
+struct AmsiContext {
+    std::u16string app_name;
+    std::unordered_set<uintptr_t> sessions;
+};
+
+pthread_mutex_t amsi_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<uintptr_t, AmsiContext> amsi_contexts;
+uint32_t amsi_next_ctx = 1;
+uint32_t amsi_next_sess = 1;
+
+bool amsi_validate(HAMSICONTEXT ctx, HAMSISESSION sess)
+{
+    if (!ctx) return false;
+    pthread_mutex_lock(&amsi_lock);
+    auto it = amsi_contexts.find((uintptr_t)ctx);
+    bool ok = it != amsi_contexts.end() &&
+              (!sess || it->second.sessions.find((uintptr_t)sess) != it->second.sessions.end());
+    pthread_mutex_unlock(&amsi_lock);
+    return ok;
+}
+
+} /* anonymous namespace */
+
+static WINAPI HRESULT tt_AmsiInitialize(LPCWSTR appName, HAMSICONTEXT *amsiContext)
+{
+    if (!appName || !amsiContext) return E_INVALIDARG;
+    if (!tt_mem_writable(amsiContext, sizeof(HAMSICONTEXT))) return E_POINTER;
+    std::u16string name;
+    if (!read_wstr(appName, name)) return E_POINTER;
+    if (name.empty()) return E_INVALIDARG;
+
+    pthread_mutex_lock(&amsi_lock);
+    uintptr_t token = 0;
+    for (uint32_t tries = 0; tries < 0x10000u; tries++) {
+        uint32_t id = amsi_next_ctx++;
+        if (id == 0) id = amsi_next_ctx++;
+        uintptr_t cand = (uintptr_t)(0x414D0000u ^ (id & 0xFFFFu));
+        if (id > 0xFFFFu) cand = (uintptr_t)(0x41000000u | (id & 0x00FFFFFFu));
+        if (cand && amsi_contexts.find(cand) == amsi_contexts.end()) {
+            amsi_contexts.emplace(cand, AmsiContext{ std::move(name), {} });
+            token = cand;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&amsi_lock);
+    if (!token) return E_OUTOFMEMORY;
+    write_ptr(amsiContext, (HAMSICONTEXT)token);
+    TT_TRACE("amsi: AmsiInitialize -> %p\n", (void *)token);
+    return S_OK;
+}
+
+static WINAPI void tt_AmsiUninitialize(HAMSICONTEXT amsiContext)
+{
+    if (!amsiContext) return;
+    pthread_mutex_lock(&amsi_lock);
+    amsi_contexts.erase((uintptr_t)amsiContext);
+    pthread_mutex_unlock(&amsi_lock);
+    TT_TRACE("amsi: AmsiUninitialize(%p)\n", amsiContext);
+}
+
+static WINAPI HRESULT tt_AmsiOpenSession(HAMSICONTEXT amsiContext, HAMSISESSION *amsiSession)
+{
+    if (!amsiContext || !amsiSession) return E_INVALIDARG;
+    if (!tt_mem_writable(amsiSession, sizeof(HAMSISESSION))) return E_POINTER;
+
+    pthread_mutex_lock(&amsi_lock);
+    auto it = amsi_contexts.find((uintptr_t)amsiContext);
+    if (it == amsi_contexts.end()) {
+        pthread_mutex_unlock(&amsi_lock);
+        return E_INVALIDARG;
+    }
+    uintptr_t token = 0;
+    for (uint32_t tries = 0; tries < 0x10000u; tries++) {
+        uint32_t id = amsi_next_sess++;
+        if (id == 0) id = amsi_next_sess++;
+        uintptr_t cand = (uintptr_t)(0x41530000u ^ (id & 0xFFFFu));
+        if (id > 0xFFFFu) cand = (uintptr_t)(0x42000000u | (id & 0x00FFFFFFu));
+        if (cand && it->second.sessions.find(cand) == it->second.sessions.end()) {
+            it->second.sessions.insert(cand);
+            token = cand;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&amsi_lock);
+    if (!token) return E_OUTOFMEMORY;
+    write_ptr(amsiSession, (HAMSISESSION)token);
+    TT_TRACE("amsi: AmsiOpenSession(%p) -> %p\n", amsiContext, (void *)token);
+    return S_OK;
+}
+
+static WINAPI void tt_AmsiCloseSession(HAMSICONTEXT amsiContext, HAMSISESSION amsiSession)
+{
+    if (!amsiContext || !amsiSession) return;
+    pthread_mutex_lock(&amsi_lock);
+    auto it = amsi_contexts.find((uintptr_t)amsiContext);
+    if (it != amsi_contexts.end()) it->second.sessions.erase((uintptr_t)amsiSession);
+    pthread_mutex_unlock(&amsi_lock);
+    TT_TRACE("amsi: AmsiCloseSession(%p, %p)\n", amsiContext, amsiSession);
+}
+
+static WINAPI HRESULT tt_AmsiScanBuffer(HAMSICONTEXT amsiContext, void *buffer, ULONG length,
+                                        LPCWSTR contentName, HAMSISESSION amsiSession, AMSI_RESULT *result)
+{
+    if (!amsiContext || !buffer || !length || !result) return E_INVALIDARG;
+    if (!tt_mem_writable(result, sizeof(AMSI_RESULT))) return E_POINTER;
+    if (!tt_mem_readable(buffer, length)) return E_POINTER;
+    if (contentName) {
+        std::u16string cname;
+        if (!read_wstr(contentName, cname)) return E_POINTER;
+    }
+    if (!amsi_validate(amsiContext, amsiSession)) return E_INVALIDARG;
+
+    write_u32(result, AMSI_RESULT_NOT_DETECTED);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_AmsiScanString(HAMSICONTEXT amsiContext, LPCWSTR string, LPCWSTR contentName,
+                                        HAMSISESSION amsiSession, AMSI_RESULT *result)
+{
+    if (!amsiContext || !string || !result) return E_INVALIDARG;
+    if (!tt_mem_writable(result, sizeof(AMSI_RESULT))) return E_POINTER;
+    std::u16string text;
+    if (!read_wstr(string, text)) return E_POINTER;
+    if (contentName) {
+        std::u16string cname;
+        if (!read_wstr(contentName, cname)) return E_POINTER;
+    }
+    if (!amsi_validate(amsiContext, amsiSession)) return E_INVALIDARG;
+
+    write_u32(result, AMSI_RESULT_NOT_DETECTED);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_AmsiNotifyOperation(HAMSICONTEXT amsiContext, void *buffer, ULONG length,
+                                             LPCWSTR contentName, AMSI_RESULT *result)
+{
+    if (!amsiContext || !buffer || !length || !result) return E_INVALIDARG;
+    if (!tt_mem_writable(result, sizeof(AMSI_RESULT))) return E_POINTER;
+    if (!tt_mem_readable(buffer, length)) return E_POINTER;
+    if (contentName) {
+        std::u16string cname;
+        if (!read_wstr(contentName, cname)) return E_POINTER;
+    }
+    if (!amsi_validate(amsiContext, nullptr)) return E_INVALIDARG;
+
+    write_u32(result, AMSI_RESULT_NOT_DETECTED);
+    return S_OK;
+}
+
+TT_EXPORTS("amsi", licensing_amsi,
+    TT_X(AmsiInitialize),
+    TT_X(AmsiUninitialize),
+    TT_X(AmsiOpenSession),
+    TT_X(AmsiCloseSession),
+    TT_X(AmsiScanBuffer),
+    TT_X(AmsiScanString),
+    TT_X(AmsiNotifyOperation))
