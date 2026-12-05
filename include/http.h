@@ -130,6 +130,6 @@ struct tt_http_worker {
     std::function<void()> on_exit;   /* runs on the worker after the last job (frees the owner) */
     tt_http_worker();
     ~tt_http_worker();
-    void post(std::function<void()> f);   /* starts the thread on first use */
+    bool post(std::function<void()> f);   /* starts the thread on first use; false if thread creation failed */
     void finish(std::function<void()> last);   /* run `last` after the queued jobs, then exit; runs inline when idle */
 };

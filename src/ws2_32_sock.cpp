@@ -926,24 +926,26 @@ WINAPI int tt_ws2::tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, 
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (m->name && (m->namelen < 0 || !from_ok(r.s, m->name, &m->namelen))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (m->Control.len && (!m->Control.buf || !user_writable(m->Control.buf, m->Control.len))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    void *name = r.s->type == SOCK_STREAM ? nullptr : m->name;   /* stream sockets ignore name, like WSARecvFrom */
+    int *namelen = name ? &m->namelen : nullptr;
     int hf = host_rflags((int)m->dwFlags) & ~MSG_WAITALL;
     if (ov) {
         if (!bufs_ok(m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;   /* bug: unchecked, unlike WSARecvFrom */
         sock_op *op = new_op(r.o.get(), ov, cb);
         op->kind = OP_RECV; op->flags = hf;
         set_bufs(op, m->lpBuffers, m->dwBufferCount);
-        op->from = m->name; op->fromlen = m->name ? &m->namelen : nullptr;
+        op->from = name; op->fromlen = namelen;
         op->msg = m;
         return submit(r.s, op, true, recvd);
     }
     iov_list v; if (!v.set(m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;
     sockaddr_storage ss; alignas(16) char cbuf[512];
     msghdr hm = {}; hm.msg_iov = v.p; hm.msg_iovlen = m->dwBufferCount;
-    if (m->name) { hm.msg_name = &ss; hm.msg_namelen = sizeof ss; }
+    if (name) { hm.msg_name = &ss; hm.msg_namelen = sizeof ss; }
     hm.msg_control = cbuf; hm.msg_controllen = sizeof cbuf;
     ssize_t k = do_recvmsg(r, &hm, hf);
     if (k < 0) return fail();
-    if (m->name && hm.msg_namelen) addr_out(&ss, hm.msg_namelen, m->name, &m->namelen);
+    if (name && hm.msg_namelen) addr_out(&ss, hm.msg_namelen, name, namelen);
     bool trunc = (hm.msg_flags & MSG_TRUNC) && r.s->type != SOCK_STREAM;
     m->dwFlags = ctl_to_win(r.s, &hm, m) | (trunc ? WMSG_TRUNC : 0);
     if (recvd) *recvd = (DWORD)k;

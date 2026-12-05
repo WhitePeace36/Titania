@@ -151,6 +151,7 @@ int tt_ws2::host_getaddrinfo(const char *node, const char *service, const addrin
 /* TEB-free core: safe on gai_lookup's native pthread (never calls set_wsa / tt_teb). */
 static int getaddrinfo_core(const char *node, const char *service, const ws_addrinfo *hints, ws_addrinfo **out)
 {
+    if (!out) return WSAEFAULT;
     *out = nullptr;
     if (!__atomic_load_n(&wsa_started, __ATOMIC_RELAXED)) return WSANOTINITIALISED;
     addrinfo h = {}, *res = nullptr;
@@ -172,6 +173,7 @@ static WINAPI void tt_freeaddrinfo(ws_addrinfo *a) { while (a) { ws_addrinfo *n 
 
 static int getaddrinfow_core(LPCWSTR node, LPCWSTR service, const ws_addrinfow *hints, ws_addrinfow **out)
 {
+    if (!out) return WSAEFAULT;
     *out = nullptr;
     if (!__atomic_load_n(&wsa_started, __ATOMIC_RELAXED)) return WSANOTINITIALISED;
     tt::U8 n(node), s(service);
@@ -540,6 +542,8 @@ static void *async_worker(void *p)
 }
 static HANDLE async_start(async_req *q)
 {
+    /* Prime cached host/computer names on the Windows thread before spawning a TEB-free native pthread. */
+    if (q->kind == DB_HOST) { (void)tt_fp::dns_host_name(); (void)tt_fp::computer_name(); }
     pthread_mutex_lock(&async_lock);
     do q->handle = ++async_next & 0xFFFFFFFF; while (!q->handle);
     async_pending.push_back(q);
@@ -747,6 +751,9 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
     __atomic_store_n(&ov->Internal, (ULONG_PTR)WSAEINPROGRESS, __ATOMIC_RELEASE);
     { tt::ScopedLock l(gai_lock); q->id = gai_next++; gai_pending.push_back(q); }
     if (cancel) *cancel = (HANDLE)q->id;
+    /* Prime cached host/computer names on this Windows thread so gai_lookup (native pthread, no TEB)
+     * never triggers first-time registry access / token_of(-6) -> tt_teb(). */
+    (void)tt_fp::dns_host_name(); (void)tt_fp::computer_name();
     pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     int pr = pthread_create(&t, &a, gai_lookup, q);
     pthread_attr_destroy(&a);

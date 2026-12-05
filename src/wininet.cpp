@@ -204,6 +204,7 @@ inet *create_internal(int kind, inet *parent, DWORD_PTR ctx)
 {
     inet *h = new inet;   /* refs = 1 */
     h->kind = kind; h->parent = ref(parent); h->ctx = ctx;
+    if (kind == K_REQUEST) h->req = new tt_http_req;
     if (parent) {
         h->async = parent->async; h->cb = parent->cb; h->connect_ms = parent->connect_ms; h->recv_ms = parent->recv_ms;
         h->sec_flags = parent->sec_flags; h->decoding = parent->decoding;
@@ -235,8 +236,8 @@ inet *session_of(inet *h) { while (h && h->kind != K_SESSION) h = h->parent; ret
 /* the request's transfer from its settings; false with the error set */
 bool start(inet *h, const std::string &extra_headers, const void *body, DWORD body_len, DWORD total)
 {
+    if (__atomic_load_n(&h->closed, __ATOMIC_SEQ_CST)) { tt_set_last_error(ERR(17) /* OPERATION_CANCELLED */); return false; }
     if (!extra_headers.empty()) tt_http_add_headers(h->headers, extra_headers, 0xA0000000u /* ADD | REPLACE */);
-    if (!h->req) h->req = new tt_http_req;
     tt_http_req *r = h->req;
     tt_http_stop(r);
     inet *s = session_of(h);
@@ -255,6 +256,7 @@ bool start(inet *h, const std::string &extra_headers, const void *body, DWORD bo
     r->up.assign(body ? (const char *)body : "", body ? body_len : 0);
     r->up_pos = 0;
     if (!tt_http_start(r)) { tt_log("WinINet: %s %s: %s\n", h->verb.c_str(), h->url.c_str(), r->errtext.c_str()); tt_set_last_error(ERROR_INTERNET_INTERNAL_ERROR); return false; }
+    if (__atomic_load_n(&h->closed, __ATOMIC_SEQ_CST)) { tt_http_cancel(r); tt_set_last_error(ERR(17) /* OPERATION_CANCELLED */); return false; }
     return true;
 }
 /* sending: progress callbacks, then the response headers; returns the error (0: ok) */
@@ -274,9 +276,10 @@ bool post_job(inet *h, std::function<void()> f)
     if (h->closing_worker) { pthread_mutex_unlock(&h->mu); return false; }
     if (!h->worker) h->worker = new tt_http_worker;
     ref(h);
-    h->worker->post([h, fn = std::move(f)]() mutable { fn(); unref(h); });
+    bool ok = h->worker->post([h, fn = std::move(f)]() mutable { fn(); unref(h); });
     pthread_mutex_unlock(&h->mu);
-    return true;
+    if (!ok) unref(h);
+    return ok;
 }
 /* run `op` (returns the Windows error, 0 = ok) now, or on the worker with REQUEST_COMPLETE */
 BOOL run(inet *h, std::function<DWORD()> op, std::function<DWORD_PTR()> result = nullptr)
@@ -652,6 +655,7 @@ static void *open_url(void *s, const std::string &url, const std::string &hdrs, 
     href h = open_request_from(c, "GET", obj, "", "", flags | (scheme == "https" ? 0x00800000 : 0), ctx);
     unref(c);   /* h owns the only ref to internal K_CONNECT now (freed on h's close or failure) */
     if (!h) return nullptr;
+    if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERR(17) /* OPERATION_CANCELLED */); return nullptr; }
     if (!start(h.get(), hdrs, nullptr, 0, 0)) {
         DWORD err = tt_get_last_error();
         tt_InternetCloseHandle(h->self);

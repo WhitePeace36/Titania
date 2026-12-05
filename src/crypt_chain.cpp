@@ -1110,8 +1110,8 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
         if (!st->dwError) { st->dwError = CERT_E_UNTRUSTEDCA_; st->lChainIndex = 0; st->lElementIndex = c->cChain ? (LONG)c->rgpChain[0]->cElement - 1 : -1; }
         break;
     }
-    case 7: {   /* MICROSOFT_ROOT */
-        base_policy(c, flags, st);
+    case 7: {   /* MICROSOFT_ROOT: base checks without honoring MICROSOFT_ROOT_* bits as BASE ignore flags */
+        base_policy(c, 0, st);
         if (!st->dwError && (!c->cChain || !c->rgpChain[0]->cElement ||
             !is_ms_root(c->rgpChain[0]->rgpElement[c->rgpChain[0]->cElement - 1]->pCertContext))) {
             st->dwError = CERT_E_UNTRUSTEDROOT_; st->lChainIndex = 0; st->lElementIndex = c->cChain ? (LONG)c->rgpChain[0]->cElement - 1 : -1;

@@ -268,7 +268,10 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
         if (req & ISC_REQ_ALLOCATE_MEMORY) {
             if (pending) {
                 tout->pvBuffer = out_alloc(pending);
-                if (!tout->pvBuffer) return SEC_E_INSUFFICIENT_MEMORY;
+                if (!tout->pvBuffer) {
+                    c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
+                    return SEC_E_INSUFFICIENT_MEMORY;
+                }
                 int n = BIO_read(c->wb, tout->pvBuffer, (int)pending);
                 tout->cbBuffer = n > 0 ? (ULONG)n : 0;
             } else {
@@ -284,7 +287,11 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
             return SEC_E_INVALID_TOKEN;
         } else { int n = pending ? BIO_read(c->wb, tout->pvBuffer, (int)pending) : 0; tout->cbBuffer = n > 0 ? (ULONG)n : 0; }
     }
-    c->pending_out = false; c->pending_st = SEC_E_OK; c->pending_extra = 0;
+    if (BIO_ctrl_pending(c->wb) == 0) {
+        c->pending_out = false; c->pending_st = SEC_E_OK; c->pending_extra = 0;
+    } else {
+        c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
+    }
     if (extra && in && in->pBuffers && in->cBuffers > 1) {   /* bytes past the handshake: the program passes them to DecryptMessage */
         in->pBuffers[1].BufferType = SECBUFFER_EXTRA;
         in->pBuffers[1].cbBuffer = (ULONG)extra;

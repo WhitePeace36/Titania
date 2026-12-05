@@ -141,6 +141,7 @@ href create(int kind, whandle *parent)
 {
     whandle *h = new whandle;   /* refs = 1 (table ownership) */
     h->kind = kind; h->parent = ref(parent);
+    if (kind == K_REQUEST) h->req = new tt_http_req;
     if (parent) {
         h->async = parent->async; h->cb = parent->cb; h->mask = parent->mask; h->ctx = parent->ctx;
         h->connect_ms = parent->connect_ms; h->recv_ms = parent->recv_ms; h->sec_flags = parent->sec_flags;
@@ -178,14 +179,16 @@ DWORD map_err(tt_http_err e)
     default: return ERROR_WINHTTP(4);
     }
 }
-void post_job(whandle *h, std::function<void()> f)
+bool post_job(whandle *h, std::function<void()> f)
 {
     pthread_mutex_lock(&h->mu);
-    if (h->closing_worker) { pthread_mutex_unlock(&h->mu); return; }
+    if (h->closing_worker) { pthread_mutex_unlock(&h->mu); return false; }
     if (!h->worker) h->worker = new tt_http_worker;
     ref(h);
-    h->worker->post([h, fn = std::move(f)]() mutable { fn(); unref(h); });
+    bool ok = h->worker->post([h, fn = std::move(f)]() mutable { fn(); unref(h); });
     pthread_mutex_unlock(&h->mu);
+    if (!ok) unref(h);
+    return ok;
 }
 void fail_async(whandle *h, DWORD api, DWORD err)
 {
@@ -449,7 +452,7 @@ static WINAPI BOOL tt_WinHttpAddRequestHeaders(void *r, const WCHAR *hd, DWORD n
 
 static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
 {
-    if (!h->req) h->req = new tt_http_req;
+    if (__atomic_load_n(&h->closed, __ATOMIC_SEQ_CST)) { tt_set_last_error(ERROR_WINHTTP(17) /* OPERATION_CANCELLED */); return false; }
     tt_http_req *r = h->req;
     tt_http_stop(r);
     whandle *s = session_of(h);
@@ -472,6 +475,7 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
     r->up.assign(opt ? (const char *)opt : "", opt ? optlen : 0);
     r->up_pos = 0;
     if (!tt_http_start(r)) { tt_log("WinHTTP: %s %s: %s\n", h->verb.c_str(), h->url.c_str(), r->errtext.c_str()); tt_set_last_error(ERROR_WINHTTP(4)); return false; }
+    if (__atomic_load_n(&h->closed, __ATOMIC_SEQ_CST)) { tt_http_cancel(r); tt_set_last_error(ERROR_WINHTTP(17) /* OPERATION_CANCELLED */); return false; }
     return true;
 }
 static WINAPI BOOL tt_WinHttpSendRequest(void *r, const WCHAR *hd, DWORD hlen, void *opt, DWORD optlen, DWORD total, DWORD_PTR ctx)
@@ -494,7 +498,7 @@ static WINAPI BOOL tt_WinHttpSendRequest(void *r, const WCHAR *hd, DWORD hlen, v
         return TRUE;
     }
     whandle *hp = h.get();
-    post_job(hp, [hp, first] {
+    if (!post_job(hp, [hp, first] {
         /* as on Windows, SENDING_REQUEST comes once connected and the TLS handshake is done, before anything is
          * sent (hold_send): the callback may check the server certificate (SERVER_CERT_CONTEXT, pinning) and close
          * the handle, whose cancel then aborts the transfer */
@@ -506,7 +510,11 @@ static WINAPI BOOL tt_WinHttpSendRequest(void *r, const WCHAR *hd, DWORD hlen, v
         DWORD n = (DWORD)tt_http_up_sent(hp->req);
         notify(hp, 0x20 /* REQUEST_SENT */, &n, sizeof n);
         if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) notify(hp, 0x400000 /* SENDREQUEST_COMPLETE */, nullptr, 0);
-    });
+    })) {
+        tt_http_cancel(hp->req);
+        tt_set_last_error(__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) ? ERROR_WINHTTP(17) : ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_WinHttpWriteData(void *r, const void *buf, DWORD n, DWORD *written)
@@ -517,7 +525,10 @@ static WINAPI BOOL tt_WinHttpWriteData(void *r, const void *buf, DWORD n, DWORD 
     tt_http_write(h->req, buf, n);
     if (!h->async) { if (written) *written = n; return TRUE; }
     whandle *hp = h.get();
-    post_job(hp, [hp, n] { DWORD w = n; if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) notify(hp, 0x100000 /* WRITE_COMPLETE */, &w, sizeof w); });
+    if (!post_job(hp, [hp, n] { DWORD w = n; if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) notify(hp, 0x100000 /* WRITE_COMPLETE */, &w, sizeof w); })) {
+        tt_set_last_error(__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) ? 6 /* ERROR_INVALID_HANDLE */ : ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_WinHttpReceiveResponse(void *r, void *reserved)
@@ -531,13 +542,16 @@ static WINAPI BOOL tt_WinHttpReceiveResponse(void *r, void *reserved)
         return TRUE;
     }
     whandle *hp = h.get();
-    post_job(hp, [hp] {
+    if (!post_job(hp, [hp] {
         notify(hp, 0x40 /* RECEIVING_RESPONSE */, nullptr, 0);
         if (!tt_http_wait_headers(hp->req)) { fail_async(hp, 1 /* API_RECEIVE_RESPONSE */, map_err(tt_http_get_err(hp->req))); return; }
         DWORD n = (DWORD)tt_http_raw_size(hp->req);
         notify(hp, 0x80 /* RESPONSE_RECEIVED */, &n, sizeof n);
         if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) notify(hp, 0x20000 /* HEADERS_AVAILABLE */, nullptr, 0);
-    });
+    })) {
+        tt_set_last_error(__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) ? 6 /* ERROR_INVALID_HANDLE */ : ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     return TRUE;
 }
 static bool have_response(whandle *h)
@@ -557,14 +571,17 @@ static WINAPI BOOL tt_WinHttpQueryDataAvailable(void *r, DWORD *avail)
         return TRUE;
     }
     whandle *hp = h.get();
-    post_job(hp, [hp, avail] {
+    if (!post_job(hp, [hp, avail] {
         size_t k = tt_http_avail(hp->req, true);
         tt_http_err e = !k ? tt_http_get_err(hp->req) : TT_HTTP_OK;
         if (!k && e != TT_HTTP_OK) { fail_async(hp, 2 /* API_QUERY_DATA_AVAILABLE */, map_err(e)); return; }
         DWORD n = (DWORD)k;
         if (avail) *avail = n;
         if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) notify(hp, 0x40000 /* DATA_AVAILABLE */, &n, sizeof n);
-    });
+    })) {
+        tt_set_last_error(__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) ? 6 /* ERROR_INVALID_HANDLE */ : ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_WinHttpReadData(void *r, void *buf, DWORD n, DWORD *got)
@@ -579,11 +596,14 @@ static WINAPI BOOL tt_WinHttpReadData(void *r, void *buf, DWORD n, DWORD *got)
     }
     if (got) *got = 0;
     whandle *hp = h.get();
-    post_job(hp, [hp, buf, n] {
+    if (!post_job(hp, [hp, buf, n] {
         long k = tt_http_read(hp->req, buf, n, false);
         if (k < 0) { fail_async(hp, 3 /* API_READ_DATA */, map_err(tt_http_get_err(hp->req))); return; }
         if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) notify(hp, 0x80000 /* READ_COMPLETE */, buf, (DWORD)k);
-    });
+    })) {
+        tt_set_last_error(__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) ? 6 /* ERROR_INVALID_HANDLE */ : ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1075,10 +1095,11 @@ static WINAPI DWORD tt_WinHttpWebSocketSend(void *s, DWORD type, void *buf, DWOR
     int op = w->send_frag ? WS_OP_CONT : text ? WS_OP_TEXT : WS_OP_BINARY;
     size_t flen; char *f = ws_build_frame(op, fin, buf, len, &flen);   /* the one copy: the caller may reuse its buffer at once */
     if (!f) { w->send_pending = false; return ERROR_NOT_ENOUGH_MEMORY; }
+    int prev_frag = w->send_frag;
     w->send_frag = fin ? 0 : (text ? WS_OP_TEXT : WS_OP_BINARY);
     if (!h->async) return ws_send_built(w, f, flen);
     whandle *hp = ref(h.get());
-    ws_sworker(w)->post([hp, w, f, flen, len, type] {
+    if (!ws_sworker(w)->post([hp, w, f, flen, len, type] {
         DWORD e = ws_send_built(w, f, flen);
         w->send_pending = false;
         if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) {
@@ -1086,7 +1107,10 @@ static WINAPI DWORD tt_WinHttpWebSocketSend(void *s, DWORD type, void *buf, DWOR
             else { ws_status st{ len, type }; notify(hp, 0x100000 /* WRITE_COMPLETE */, &st, sizeof st); }
         }
         unref(hp);
-    });
+    })) {
+        w->send_frag = prev_frag; free(f); w->send_pending = false; unref(hp);
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
     return 0;
 }
 static WINAPI DWORD tt_WinHttpWebSocketReceive(void *s, void *buf, DWORD len, DWORD *got, DWORD *type)
@@ -1109,7 +1133,7 @@ static WINAPI DWORD tt_WinHttpWebSocketReceive(void *s, void *buf, DWORD len, DW
     }
     if (w->recv_pending.exchange(true)) return ERROR_INVALID_OPERATION;   /* one receive at a time */
     whandle *hp = ref(h.get());
-    ws_rworker(w)->post([hp, w, buf, len] {
+    if (!ws_rworker(w)->post([hp, w, buf, len] {
         DWORD g = 0, t = 0, e = ws_receive(w, buf, len, &g, &t);
         w->recv_pending = false;
         if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) {
@@ -1117,7 +1141,10 @@ static WINAPI DWORD tt_WinHttpWebSocketReceive(void *s, void *buf, DWORD len, DW
             else { ws_status st{ g, t }; notify(hp, 0x80000 /* READ_COMPLETE */, &st, sizeof st); }
         }
         unref(hp);
-    });
+    })) {
+        w->recv_pending = false; unref(hp);
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
     return 0;
 }
 static WINAPI DWORD tt_WinHttpWebSocketShutdown(void *s, USHORT status, void *reason, DWORD len)
@@ -1133,14 +1160,17 @@ static WINAPI DWORD tt_WinHttpWebSocketShutdown(void *s, USHORT status, void *re
     if (!h->async) return ws_send_close(w, status, reason, len);
     std::string r = (reason && len) ? std::string((const char *)reason, len) : std::string();
     whandle *hp = ref(h.get());
-    ws_sworker(w)->post([hp, w, status, r] {
+    if (!ws_sworker(w)->post([hp, w, status, r] {
         DWORD e = ws_send_close(w, status, r.data(), (DWORD)r.size());
         if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) {
             if (e) ws_error(hp, 3 /* SHUTDOWN */, e);
             else notify(hp, 0x04000000 /* SHUTDOWN_COMPLETE */, nullptr, 0);
         }
         unref(hp);
-    });
+    })) {
+        w->state = WS_OPEN; unref(hp);
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
     return 0;
 }
 static WINAPI DWORD tt_WinHttpWebSocketClose(void *s, USHORT status, void *reason, DWORD len)
@@ -1167,14 +1197,17 @@ static WINAPI DWORD tt_WinHttpWebSocketClose(void *s, USHORT status, void *reaso
        ends that receive); the wait for the peer's close queues behind the receive */
     DWORD sent = prev == WS_OPEN ? ws_send_close(w, status, reason, len) : 0;
     whandle *hp = ref(h.get());
-    ws_rworker(w)->post([hp, w, sent] {
+    if (!ws_rworker(w)->post([hp, w, sent] {
         DWORD e = sent ? sent : ws_close_wait(w);
         if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) {
             if (e) ws_error(hp, 2 /* CLOSE */, e);
             else notify(hp, 0x02000000 /* CLOSE_COMPLETE */, nullptr, 0);
         }
         unref(hp);
-    });
+    })) {
+        unref(hp);
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
     return 0;
 }
 static WINAPI DWORD tt_WinHttpWebSocketQueryCloseStatus(void *s, USHORT *status, void *reason, DWORD len, DWORD *got)

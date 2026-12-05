@@ -832,14 +832,16 @@ long chain_verdict(X509 *signer, STACK_OF(X509) *certs, STACK_OF(X509_CRL) *crls
         if (dl > 0 && add_cert) add_cert(store, 1 /* X509_ASN_ENCODING */, der, (DWORD)dl, 4 /* CERT_STORE_ADD_ALWAYS */, nullptr);
         OPENSSL_free(der);
     }
+    bool has_crl = false;
     for (int i = 0; crls && i < sk_X509_CRL_num(crls); i++) {
         X509_CRL *crl = sk_X509_CRL_value(crls, i);
         if (!crl) continue;
         unsigned char *der = nullptr;
         int dl = i2d_X509_CRL(crl, &der);
-        if (dl > 0 && add_crl) add_crl(store, 1 /* X509_ASN_ENCODING */, der, (DWORD)dl, 4 /* CERT_STORE_ADD_ALWAYS */, nullptr);
+        if (dl > 0 && add_crl && add_crl(store, 1 /* X509_ASN_ENCODING */, der, (DWORD)dl, 4 /* CERT_STORE_ADD_ALWAYS */, nullptr)) has_crl = true;
         OPENSSL_free(der);
     }
+    if (has_crl) flags |= 0x40000000u;   /* CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT */
     long bad = chain_check(store, cc, usage, ts, flags);
     store_close(store);
     cert_free(cc);
@@ -1407,7 +1409,8 @@ static LONG win_verify_trust(const GUID *action, void *data)
                 if (!signed_content(m->p7, content, &whole)) r = 0x80096010;
                 else r = verify_signer(m->p7, content, whole, &signer);
                 if (!r) {
-                    DWORD cf = (d->dwProvFlags & 0x1000) ? 0x4 : 0;
+                    DWORD cf = ((d->dwProvFlags & 0x1000) ? 0x4u : 0u) |
+                               (d->fdwRevocationChecks == 1 /* WTD_REVOKE_WHOLECHAIN */ ? 0x40000000u : 0u);
                     r = chain_verdict(signer, m->p7->d.sign->cert, m->p7->d.sign->crl, "1.3.6.1.5.5.7.3.3",
                                       timestamp_ft(m->p7, cf), cf);
                 }
@@ -1427,8 +1430,10 @@ static LONG win_verify_trust(const GUID *action, void *data)
     std::vector<unsigned char> f;
     bool ok = fi->hFile && fi->hFile != (HANDLE)(intptr_t)-1 ? read_handle_all(fi->hFile, f) : fi->pcwszFilePath && read_file_w(fi->pcwszFilePath, f);
     if (!ok) return (LONG)0x800B0003;   /* TRUST_E_SUBJECT_FORM_UNKNOWN */
-    /* WTD_CACHE_ONLY_URL_RETRIEVAL: the chain's CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL (no root fetched) */
-    long r = verify_pe(f, fi->pcwszFilePath ? wstr8(fi->pcwszFilePath) : std::string("(handle)"), true, (d->dwProvFlags & 0x1000) ? 0x4 : 0);
+    /* WTD_CACHE_ONLY_URL_RETRIEVAL -> CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL; WTD_REVOKE_WHOLECHAIN -> revocation check */
+    DWORD cf = ((d->dwProvFlags & 0x1000) ? 0x4u : 0u) |
+               (d->fdwRevocationChecks == 1 /* WTD_REVOKE_WHOLECHAIN */ ? 0x40000000u : 0u);
+    long r = verify_pe(f, fi->pcwszFilePath ? wstr8(fi->pcwszFilePath) : std::string("(handle)"), true, cf);
     if (d->dwStateAction == 1 /* WTD_STATEACTION_VERIFY */) {
         wvt_state *s = wvt_make(f, d, action);
         s->pd.dwFinalError = (DWORD)r;

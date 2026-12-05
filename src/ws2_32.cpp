@@ -699,17 +699,14 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         retire_fd_locked(as, old);
         as->state = ST_CONNECTED; as->connected_at = time(nullptr);
         as->family = s->family; as->type = s->type; as->proto = s->proto;
-        pthread_mutex_unlock(&as->m);
         put_addr_block(op->abuf + op->rlen, op->llen, &local, ll);
         put_addr_block(op->abuf + op->rlen + op->llen, op->rmlen, &peer, pl);
         op->accepted = true;
-        if (!op->rlen) { *st = 0; return 1; }
+        if (!op->rlen) { pthread_mutex_unlock(&as->m); *st = 0; return 1; }
         ssize_t r;
         do r = recv(nfd, op->abuf, op->rlen, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
-        if (r >= 0) { op->done = (size_t)r; *st = 0; return 1; }
-        if (errno != EAGAIN) { *st = errno_status(errno); return 1; }
-        pthread_mutex_lock(&as->m);
-        if (as->closed) { pthread_mutex_unlock(&as->m); *st = S_CANCELLED; return 1; }
+        if (r >= 0) { pthread_mutex_unlock(&as->m); op->done = (size_t)r; *st = 0; return 1; }
+        if (errno != EAGAIN) { int e = errno; pthread_mutex_unlock(&as->m); *st = errno_status(e); return 1; }
         op->tracked = true;
         s->accepted_ops.push_back(op);
         as->rq.push_back(op);
@@ -917,7 +914,7 @@ void tt_ws2::cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std:
             pthread_mutex_unlock(&as->m);
         }
         it = ls->accepted_ops.erase(it);
-        if (found) out.push_back(op);
+        if (found) { op->tracked = false; out.push_back(op); }
     }
 }
 bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only)

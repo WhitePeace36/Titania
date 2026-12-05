@@ -21,7 +21,9 @@ static WINAPI BOOL tt_AcceptEx(SOCKET ls, SOCKET as, void *buf, DWORD rlen, DWOR
     if (l.s->state != ST_LISTENING || a.s->state != ST_FRESH || llen < 16 + 4 || rmlen < 16 + 4) { set_wsa(WSAEINVAL); return FALSE; }
     uint64_t total = (uint64_t)rlen + (uint64_t)llen + (uint64_t)rmlen;
     if (total > UINT32_MAX || total > (uint64_t)SIZE_MAX || (uintptr_t)buf + (size_t)total < (uintptr_t)buf ||
-        (rlen && !user_writable(buf, rlen)) || !user_writable((char *)buf + rlen, (size_t)llen + (size_t)rmlen)) {
+        (rlen && !user_writable(buf, rlen)) ||
+        !user_writable((char *)buf + rlen, llen) ||
+        !user_writable((char *)buf + rlen + llen, rmlen)) {
         set_wsa(WSAEFAULT); return FALSE;
     }
     sock_op *op = new_op(l.o.get(), ov, nullptr);
@@ -349,7 +351,7 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
             set_wsa(WSAEFAULT); return SOCKET_ERROR;
         }
         size_t need = sizeof(void *) + (size_t)n * sizeof(WS_SOCKET_ADDRESS);
-        if (!user_readable(in, need) || !user_writable(out, need)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        if (!user_readable(in, need, need) || !user_writable(out, need, need)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         const WS_SOCKET_ADDRESS *src = (const WS_SOCKET_ADDRESS *)((const char *)in + sizeof(void *));
         std::vector<std::pair<int, WS_SOCKET_ADDRESS>> v;
         for (INT i = 0; i < n; i++) {
