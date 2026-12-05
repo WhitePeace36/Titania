@@ -188,7 +188,7 @@ constexpr HRESULT MF_E_NOT_INITIALIZED = (HRESULT)0xC00D36B6, MF_E_INVALIDINDEX 
     MF_E_TOPO_SINK_ACTIVATES_UNSUPPORTED = (HRESULT)0xC00D521B,
     MF_E_TRANSFORM_TYPE_NOT_SET = (HRESULT)0xC00D6D60, MF_E_TRANSFORM_STREAM_CHANGE = (HRESULT)0xC00D6D61,
     MF_E_TRANSFORM_NEED_MORE_INPUT = (HRESULT)0xC00D6D72, MF_E_CLOCK_NO_TIME_SOURCE = (HRESULT)0xC00D9C41,
-    MF_E_CLOCK_STATE_ALREADY_SET = (HRESULT)0xC00D9C42;
+    MF_E_CLOCK_STATE_ALREADY_SET = (HRESULT)0xC00D9C42, MF_E_TRANSCODE_NO_MATCHING_ENCODER = (HRESULT)0xC00DA412;
 
 enum : DWORD { MESessionTopologySet = 101, MESessionTopologiesCleared, MESessionStarted, MESessionPaused, MESessionStopped,
                MESessionClosed, MESessionEnded, MESessionRateChanged, MESessionScrubSampleComplete, MESessionCapabilitiesChanged,
@@ -457,9 +457,32 @@ TT_GUID(IID_IMFTrackedSample, 0x245bf8e9, 0x0755, 0x40f7, 0x88, 0xa5, 0xae, 0x0f
 struct IMFTrackedSample_ : tt::IUnknown {
     virtual HRESULT WINAPI SetAllocator(IMFAsyncCallback_ *cb, tt::IUnknown *state) = 0;
 };
+struct IMFPluginControl_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetPreferredClsid(DWORD plugin_type, const WCHAR *selector, GUID *clsid) = 0;
+    virtual HRESULT WINAPI GetPreferredClsidByIndex(DWORD plugin_type, DWORD index, WCHAR **selector, GUID *clsid) = 0;
+    virtual HRESULT WINAPI SetPreferredClsid(DWORD plugin_type, const WCHAR *selector, const GUID *clsid) = 0;
+    virtual HRESULT WINAPI IsDisabled(DWORD plugin_type, const GUID *clsid) = 0;
+    virtual HRESULT WINAPI GetDisabledByIndex(DWORD plugin_type, DWORD index, GUID *clsid) = 0;
+    virtual HRESULT WINAPI SetDisabled(DWORD plugin_type, const GUID *clsid, BOOL disabled) = 0;
+};
+struct IMFQualityManager_ : tt::IUnknown {
+    virtual HRESULT WINAPI NotifyTopology(IMFTopology_ *topology) = 0;
+    virtual HRESULT WINAPI NotifyPresentationClock(IMFPresentationClock_ *clock) = 0;
+    virtual HRESULT WINAPI NotifyProcessInput(IMFTopologyNode_ *node, LONG input_index, IMFSample_ *sample) = 0;
+    virtual HRESULT WINAPI NotifyProcessOutput(IMFTopologyNode_ *node, LONG output_index, IMFSample_ *sample) = 0;
+    virtual HRESULT WINAPI NotifyQualityEvent(tt::IUnknown *object, IMFMediaEvent_ *event) = 0;
+    virtual HRESULT WINAPI Shutdown() = 0;
+};
+struct IMFShutdown_ : tt::IUnknown {
+    virtual HRESULT WINAPI Shutdown() = 0;
+    virtual HRESULT WINAPI GetShutdownStatus(DWORD *status) = 0;
+};
 
 /* mfplat.cpp */
 HRESULT tt_mf_create_attributes(IMFAttributes_ **out);
+bool tt_mf_plugin_is_disabled(DWORD plugin_type, const GUID &clsid);
+/* mfsource.cpp */
+void tt_mf_copy_local_handlers(bool schemes, void (*cb)(const WCHAR *, void *), void *ctx);
 /* MFCreateTrackedSample, as its IMFSample */
 HRESULT tt_mf_create_tracked_sample(IMFSample_ **out);
 /* mfformat.cpp: bytes of the first plane's row of an uncompressed fourcc/D3DFORMAT video format (0: not

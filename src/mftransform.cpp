@@ -607,6 +607,12 @@ MFT_CLASS(CResamplerMediaObject, 14)
 
 /* ================================================================== enumeration */
 
+/* outside anonymous namespace: Titania calls CreateInstance on application factories (MFTRegisterLocal) */
+struct IClassFactory_mft : tt::IUnknown {
+    virtual HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI LockServer(BOOL lock) = 0;
+};
+
 namespace {
 struct Candidate {
     GUID clsid, category;
@@ -620,17 +626,12 @@ struct Candidate {
 pthread_mutex_t local_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<Candidate> local_mfts;
 
-struct IClassFactory_ : tt::IUnknown {
-    virtual HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) = 0;
-    virtual HRESULT WINAPI LockServer(BOOL lock) = 0;
-};
-
 class MftActivate final : public Attributes<MftActivate, IMFActivate_> {
-    GUID clsid_;
-    tt::IUnknown *factory_;
+    tt::IUnknown *factory_ = nullptr;
     IMFTransform_ *object_ = nullptr;
 public:
-    MftActivate(const Candidate &c) : clsid_(c.clsid), factory_(c.factory)
+    MftActivate() = default;
+    explicit MftActivate(const Candidate &c) : factory_(c.factory)
     {
         if (factory_) factory_->AddRef();
         WCHAR *w = tt_u2w(c.name.c_str(), -1);
@@ -652,23 +653,42 @@ public:
         if (!object_) {
             HRESULT hr;
             if (factory_) {
-                IClassFactory_ *cf = nullptr;
+                IClassFactory_mft *cf = nullptr;
                 hr = factory_->QueryInterface(IID_IClassFactory, (void **)&cf);
                 if (hr >= 0) { hr = cf->CreateInstance(nullptr, IID_IMFTransform, (void **)&object_); cf->Release(); }
             } else {
-                hr = tt_com_create(clsid_, IID_IMFTransform, (void **)&object_);
+                GUID clsid = {};
+                hr = GetGUID(MFT_TRANSFORM_CLSID_Attribute, &clsid);
+                if (hr < 0) return hr;
+                hr = tt_com_create(clsid, IID_IMFTransform, (void **)&object_);
                 if (hr < 0) {   /* an application's MFT registered in the registry */
                     typedef HRESULT (WINAPI *cci_t)(const GUID &, tt::IUnknown *, DWORD, const GUID &, void **);
                     cci_t cci = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
-                    hr = cci ? cci(clsid_, nullptr, 1 /* CLSCTX_INPROC_SERVER */, IID_IMFTransform, (void **)&object_) : hr;
+                    hr = cci ? cci(clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, IID_IMFTransform, (void **)&object_) : hr;
                 }
             }
             if (hr < 0) { object_ = nullptr; return hr; }
         }
         return object_->QueryInterface(iid, out);
     }
-    HRESULT WINAPI ShutdownObject() override { tt::ScopedLock l(lock_); if (object_) { object_->Release(); object_ = nullptr; } return S_OK; }
-    HRESULT WINAPI DetachObject() override { tt::ScopedLock l(lock_); if (object_) { object_->Release(); object_ = nullptr; } return S_OK; }
+    HRESULT WINAPI ShutdownObject() override
+    {
+        IMFTransform_ *obj = nullptr;
+        { tt::ScopedLock l(lock_); obj = object_; object_ = nullptr; }
+        if (obj) {
+            IMFShutdown_ *sd = nullptr;
+            if (obj->QueryInterface(IID_IMFShutdown, (void **)&sd) >= 0 && sd) { sd->Shutdown(); sd->Release(); }
+            obj->Release();
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI DetachObject() override
+    {
+        IMFTransform_ *obj = nullptr;
+        { tt::ScopedLock l(lock_); obj = object_; object_ = nullptr; }
+        if (obj) obj->Release();
+        return S_OK;
+    }
 };
 
 std::vector<MFT_REGISTER_TYPE_INFO_> types_of(const MftInfo &m, bool in)
@@ -774,7 +794,8 @@ std::vector<Candidate> enumerate(const GUID &category, UINT32 flags, const MFT_R
     }
     for (auto &c : all) {
         bool kind = c.factory ? (flags & 0x10) != 0 : ((c.flags & 0x7) ? (c.flags & 0x7 & flags) != 0 : (flags & 1) != 0);
-        if (kind && type_match(c.in, in) && type_match(c.out, out)) res.push_back(c);
+        bool blocked = (flags & 0x40) && !guid_eq(c.clsid, null) && tt_mf_plugin_is_disabled(0 /* MF_Plugin_Type_MFT */, c.clsid);
+        if (kind && !blocked && type_match(c.in, in) && type_match(c.out, out)) res.push_back(c);
         else if (c.factory) c.factory->Release();
     }
     return res;
@@ -891,6 +912,13 @@ static WINAPI HRESULT tt_MFTUnregisterLocalByCLSID(GUID clsid)
     return unregister_local([&clsid](const Candidate &c) { return !c.factory && guid_eq(c.clsid, clsid); });
 }
 
+static WINAPI HRESULT tt_MFCreateTransformActivate(IMFActivate_ **out)
+{
+    if (!out) return E_POINTER;
+    *out = new MftActivate;
+    return S_OK;
+}
+
 TT_EXPORTS("mfplat", mfplat_mft,
     TT_X(MFTEnumEx), TT_X(MFTEnum2), TT_X(MFTEnum), TT_X(MFTGetInfo), TT_X(MFTRegisterLocal), TT_X(MFTUnregisterLocal),
-    TT_X(MFTRegisterLocalByCLSID), TT_X(MFTUnregisterLocalByCLSID))
+    TT_X(MFTRegisterLocalByCLSID), TT_X(MFTUnregisterLocalByCLSID), TT_X(MFCreateTransformActivate))

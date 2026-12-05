@@ -1271,6 +1271,157 @@ static WINAPI HRESULT tt_PropVariantToBoolean(const PROPVARIANT *p, BOOL *out)
     return S_OK;
 }
 
+static WINAPI HRESULT tt_CreatePropertyStore(void **store)
+{
+    if (!store) return E_INVALIDARG;
+    *store = nullptr;
+    typedef HRESULT (WINAPI *ps_t)(const GUID *, void **);
+    static const ps_t create_ps = (ps_t)tt_builtin_lookup("propsys", "PSCreateMemoryPropertyStore");
+    if (!create_ps) return E_FAIL;
+    return create_ps(&IID_IPropertyStore_mf, store);
+}
+
+/* ================================================================== plugin control (IMFPluginControl) */
+
+namespace {
+struct PreferredPlugin {
+    DWORD type;
+    std::vector<WCHAR> selector;   /* NUL-terminated */
+    GUID clsid;
+};
+struct DisabledPlugin {
+    DWORD type;
+    GUID clsid;
+};
+pthread_mutex_t plugin_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<PreferredPlugin> preferred_plugins;
+std::vector<DisabledPlugin> disabled_plugins;
+
+bool valid_plugin_type(DWORD type) { return type <= 2 || type == (DWORD)-1; }
+WCHAR pc_lower(WCHAR c) { return (c >= 'A' && c <= 'Z') ? (WCHAR)(c + 32) : c; }
+bool pc_selector_eq(const WCHAR *a, const WCHAR *b)
+{
+    while (*a && *b) {
+        if (pc_lower(*a) != pc_lower(*b)) return false;
+        a++; b++;
+    }
+    return *a == 0 && *b == 0;
+}
+
+class PluginControl final : public tt::Com<PluginControl, IMFPluginControl_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFPluginControl }); }
+    HRESULT WINAPI GetPreferredClsid(DWORD type, const WCHAR *selector, GUID *clsid) override
+    {
+        if (!clsid) return E_POINTER;
+        if (!valid_plugin_type(type) || !selector || !*selector) return E_INVALIDARG;
+        tt::ScopedLock l(plugin_lock);
+        for (const auto &e : preferred_plugins)
+            if (e.type == type && pc_selector_eq(e.selector.data(), selector)) {
+                memcpy(clsid, &e.clsid, sizeof(GUID));
+                return S_OK;
+            }
+        return MF_E_NOT_FOUND;
+    }
+    HRESULT WINAPI GetPreferredClsidByIndex(DWORD type, DWORD index, WCHAR **selector, GUID *clsid) override
+    {
+        if (!selector || !clsid) return E_POINTER;
+        *selector = nullptr;
+        if (!valid_plugin_type(type)) return E_INVALIDARG;
+        tt::ScopedLock l(plugin_lock);
+        DWORD cur = 0;
+        for (const auto &e : preferred_plugins) {
+            if (e.type != type) continue;
+            if (cur++ == index) {
+                WCHAR *dup = tt_co_wcsdup(e.selector.data());
+                if (!dup) return E_OUTOFMEMORY;
+                *selector = dup;
+                memcpy(clsid, &e.clsid, sizeof(GUID));
+                return S_OK;
+            }
+        }
+        return (HRESULT)0x80070103;   /* HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS) */
+    }
+    HRESULT WINAPI SetPreferredClsid(DWORD type, const WCHAR *selector, const GUID *clsid) override
+    {
+        if (!valid_plugin_type(type) || !selector || !*selector) return E_INVALIDARG;
+        tt::ScopedLock l(plugin_lock);
+        for (size_t i = 0; i < preferred_plugins.size(); i++) {
+            if (preferred_plugins[i].type == type && pc_selector_eq(preferred_plugins[i].selector.data(), selector)) {
+                if (!clsid) preferred_plugins.erase(preferred_plugins.begin() + (ptrdiff_t)i);
+                else memcpy(&preferred_plugins[i].clsid, clsid, sizeof(GUID));
+                return S_OK;
+            }
+        }
+        if (!clsid) return S_OK;
+        size_t len = tt_wcslen(selector);
+        PreferredPlugin p;
+        p.type = type;
+        p.selector.assign(selector, selector + len + 1);
+        memcpy(&p.clsid, clsid, sizeof(GUID));
+        preferred_plugins.push_back(std::move(p));
+        return S_OK;
+    }
+    HRESULT WINAPI IsDisabled(DWORD type, const GUID *clsid) override
+    {
+        if (!clsid) return E_POINTER;
+        if (!valid_plugin_type(type)) return E_INVALIDARG;
+        GUID g;
+        memcpy(&g, clsid, sizeof g);
+        tt::ScopedLock l(plugin_lock);
+        for (const auto &e : disabled_plugins)
+            if (e.type == type && guid_eq(e.clsid, g)) return S_OK;
+        return MF_E_NOT_FOUND;
+    }
+    HRESULT WINAPI GetDisabledByIndex(DWORD type, DWORD index, GUID *clsid) override
+    {
+        if (!clsid) return E_POINTER;
+        if (!valid_plugin_type(type)) return E_INVALIDARG;
+        tt::ScopedLock l(plugin_lock);
+        DWORD cur = 0;
+        for (const auto &e : disabled_plugins) {
+            if (e.type != type) continue;
+            if (cur++ == index) {
+                memcpy(clsid, &e.clsid, sizeof(GUID));
+                return S_OK;
+            }
+        }
+        return (HRESULT)0x80070103;   /* HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS) */
+    }
+    HRESULT WINAPI SetDisabled(DWORD type, const GUID *clsid, BOOL disable) override
+    {
+        if (!clsid) return E_POINTER;
+        if (!valid_plugin_type(type)) return E_INVALIDARG;
+        GUID g;
+        memcpy(&g, clsid, sizeof g);
+        tt::ScopedLock l(plugin_lock);
+        for (size_t i = 0; i < disabled_plugins.size(); i++) {
+            if (disabled_plugins[i].type == type && guid_eq(disabled_plugins[i].clsid, g)) {
+                if (!disable) disabled_plugins.erase(disabled_plugins.begin() + (ptrdiff_t)i);
+                return S_OK;
+            }
+        }
+        if (disable) disabled_plugins.push_back({ type, g });
+        return S_OK;
+    }
+};
+}   /* namespace */
+
+bool tt_mf_plugin_is_disabled(DWORD plugin_type, const GUID &clsid)
+{
+    tt::ScopedLock l(plugin_lock);
+    for (const auto &e : disabled_plugins)
+        if (e.type == plugin_type && guid_eq(e.clsid, clsid)) return true;
+    return false;
+}
+
+static WINAPI HRESULT tt_MFGetPluginControl(IMFPluginControl_ **out)
+{
+    if (!out) return E_POINTER;
+    *out = new PluginControl;
+    return S_OK;
+}
+
 TT_EXPORTS("mfplat", mfplat,
     TT_X(MFStartup), TT_X(MFShutdown), TT_X(MFLockPlatform), TT_X(MFUnlockPlatform), TT_X(MFCreateAttributes), TT_X(MFCreateMediaType),
     TT_X(MFCreateSample), TT_X(MFCreateTrackedSample), TT_X(MFCreateMemoryBuffer), TT_X(MFCreateAlignedMemoryBuffer), TT_X(MFCreateAsyncResult), TT_X(MFInvokeCallback),
@@ -1285,7 +1436,8 @@ TT_EXPORTS("mfplat", mfplat,
     TT_X(MFCreatePathFromURL), TT_X(MFCreateMediaEvent), TT_X(MFCreateEventQueue),
     TT_X(MFInitMediaTypeFromWaveFormatEx), TT_X(MFCreateWaveFormatExFromMFMediaType), TT_X(MFTRegister), TT_X(MFTUnregister),
     TT_X(MFCreateLegacyMediaBufferOnMFMediaBuffer), TT_X(MFCreateMediaBufferWrapper),
-    TT_X(MFSerializeAttributesToStream), TT_X(MFDeserializeAttributesFromStream), TT_X(MFCreateCollection))
+    TT_X(MFSerializeAttributesToStream), TT_X(MFDeserializeAttributesFromStream), TT_X(MFCreateCollection),
+    TT_X(CreatePropertyStore), TT_X(MFGetPluginControl))
 TT_EXPORTS("propsys", propsys_convert,
     TT_X(PropVariantToInt64), TT_X(PropVariantToUInt64), TT_X(PropVariantToInt32), TT_X(PropVariantToUInt32), TT_X(PropVariantToDouble),
     TT_X(PropVariantToBoolean))

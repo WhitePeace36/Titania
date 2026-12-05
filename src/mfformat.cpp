@@ -1381,6 +1381,64 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromAMMediaType(IMFMediaType_ *t, const 
     return s.hr;
 }
 
+static WINAPI HRESULT tt_MFCreateMediaTypeFromRepresentation(GUID repr, void *data, IMFMediaType_ **out)
+{
+    bool is_am = repr == AM_MEDIA_TYPE_REPRESENTATION;
+    bool is_vih = repr == FORMAT_VideoInfo_;
+    bool is_vih2 = repr == FORMAT_VideoInfo2_;
+    bool is_wfx = repr == FORMAT_WaveFormatEx;
+    bool is_mfvf = repr == FORMAT_MFVideoFormat_;
+    if (!is_am && !is_vih && !is_vih2 && !is_wfx && !is_mfvf) {
+        if (out) *out = nullptr;
+        return MF_E_UNSUPPORTED_REPRESENTATION;
+    }
+    if (!data || !out) {
+        if (out) *out = nullptr;
+        return E_INVALIDARG;
+    }
+    *out = nullptr;
+    IMFMediaType_ *t = nullptr;
+    HRESULT hr = tt_mf_create_media_type(&t);
+    if (hr < 0) return hr;
+    if (is_am) {
+        AM_MEDIA_TYPE_ am;
+        memcpy(&am, data, sizeof am);
+        hr = tt_MFInitMediaTypeFromAMMediaType(t, &am);
+    } else if (is_vih) {
+        VIDEOINFOHEADER_ vih;
+        memcpy(&vih, data, sizeof vih);
+        GUID sub = {};
+        const GUID *psub = nullptr;
+        if (vih.bmi.biCompression && vih.bmi.biCompression != 3 /* BI_BITFIELDS */) { sub = mf_subtype(vih.bmi.biCompression); psub = &sub; }
+        hr = tt_MFInitMediaTypeFromVideoInfoHeader(t, &vih, (UINT)sizeof vih, psub);
+    } else if (is_vih2) {
+        VIDEOINFOHEADER2_ vih2;
+        memcpy(&vih2, data, sizeof vih2);
+        GUID sub = {};
+        const GUID *psub = nullptr;
+        if (vih2.bmi.biCompression && vih2.bmi.biCompression != 3 /* BI_BITFIELDS */) { sub = mf_subtype(vih2.bmi.biCompression); psub = &sub; }
+        hr = tt_MFInitMediaTypeFromVideoInfoHeader2(t, &vih2, (UINT)sizeof vih2, psub);
+    } else if (is_wfx) {
+        WORD tag = 0, extra = 0;
+        memcpy(&tag, data, sizeof tag);
+        UINT sz = 16;   /* PCMWAVEFORMAT */
+        if (tag != 1 /* WAVE_FORMAT_PCM */) {
+            memcpy(&extra, (const BYTE *)data + 16, sizeof extra);
+            sz = (UINT)(18u + extra);
+        }
+        typedef HRESULT (WINAPI *init_t)(IMFMediaType_ *, const void *, UINT);
+        static const init_t init = (init_t)tt_builtin_lookup("mfplat", "MFInitMediaTypeFromWaveFormatEx");
+        hr = init ? init(t, data, sz) : E_FAIL;
+    } else {   /* FORMAT_MFVideoFormat */
+        DWORD sz = 0;
+        memcpy(&sz, data, sizeof sz);
+        hr = tt_MFInitMediaTypeFromMFVideoFormat(t, (const MFVIDEOFORMAT_ *)data, sz);
+    }
+    if (hr < 0) { t->Release(); return hr; }
+    *out = t;
+    return S_OK;
+}
+
 /* ================================================================== the platform heap */
 
 static WINAPI void *tt_MFHeapAlloc(size_t size, ULONG flags, char *file, int line, int type)
@@ -1403,7 +1461,7 @@ TT_EXPORTS("mfplat", mfplat_format,
     TT_X(MFCreateVideoMediaTypeFromBitMapInfoHeaderEx), TT_X(MFCalculateBitmapImageSize), TT_X(MFGetUncompressedVideoFormat),
     TT_X(MFInitMediaTypeFromMPEG1VideoInfo), TT_X(MFInitMediaTypeFromMPEG2VideoInfo), TT_X(MFInitMediaTypeFromAMMediaType),
     TT_X(MFInitAMMediaTypeFromMFMediaType), TT_X(MFCreateAMMediaTypeFromMFMediaType), TT_X(MFValidateMediaTypeSize),
-    TT_X(MFConvertFromFP16Array), TT_X(MFConvertToFP16Array))
+    TT_X(MFCreateMediaTypeFromRepresentation), TT_X(MFConvertFromFP16Array), TT_X(MFConvertToFP16Array))
 /* evr.dll exports the same helpers (Windows forwards most of them to mfplat) */
 TT_EXPORTS("evr", evr_format,
     TT_X(MFConvertColorInfoToDXVA), TT_X(MFCopyImage), TT_X(MFCreateVideoMediaType), TT_X(MFCreateVideoMediaTypeFromSubtype),

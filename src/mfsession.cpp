@@ -1717,10 +1717,6 @@ static WINAPI HRESULT tt_MFGetService(tt::IUnknown *obj, const GUID &service, co
     gs->Release();
     return hr;
 }
-struct IMFShutdown_ : tt::IUnknown {
-    virtual HRESULT WINAPI Shutdown() = 0;
-    virtual HRESULT WINAPI GetShutdownStatus(DWORD *status) = 0;
-};
 static WINAPI HRESULT tt_MFShutdownObject(tt::IUnknown *obj)
 {
     if (!obj) return S_OK;

@@ -36,6 +36,34 @@ struct IMFVideoSampleAllocatorCallback_ : tt::IUnknown {
     virtual HRESULT WINAPI SetCallback(IMFVideoSampleAllocatorNotify_ *notify) = 0;
     virtual HRESULT WINAPI GetFreeSampleCount(LONG *n) = 0;
 };
+/* D3D9 surface interface & structs for MFCreateDXSurfaceBuffer (outside anonymous namespace:
+ * Titania calls methods on application/DXVK IDirect3DSurface9 objects, d3d9.h vtable order) */
+struct D3DSURFACE_DESC_ {
+    DWORD Format, Type, Usage, Pool, MultiSampleType, MultiSampleQuality;
+    UINT Width, Height;
+};
+static_assert(sizeof(D3DSURFACE_DESC_) == 32);
+struct D3DLOCKED_RECT_ {
+    INT Pitch;
+    void *pBits;
+};
+static_assert(sizeof(D3DLOCKED_RECT_) == (TT_64 ? 16 : 8));
+struct IDirect3DSurface9_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetDevice(void **dev) = 0;
+    virtual HRESULT WINAPI SetPrivateData(const GUID &guid, const void *data, DWORD size, DWORD flags) = 0;
+    virtual HRESULT WINAPI GetPrivateData(const GUID &guid, void *data, DWORD *size) = 0;
+    virtual HRESULT WINAPI FreePrivateData(const GUID &guid) = 0;
+    virtual DWORD WINAPI SetPriority(DWORD prio) = 0;
+    virtual DWORD WINAPI GetPriority() = 0;
+    virtual void WINAPI PreLoad() = 0;
+    virtual DWORD WINAPI GetType() = 0;
+    virtual HRESULT WINAPI GetContainer(const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI GetDesc(D3DSURFACE_DESC_ *desc) = 0;
+    virtual HRESULT WINAPI LockRect(D3DLOCKED_RECT_ *rect, const RECT *r, DWORD flags) = 0;
+    virtual HRESULT WINAPI UnlockRect() = 0;
+    virtual HRESULT WINAPI GetDC(HDC *hdc) = 0;
+    virtual HRESULT WINAPI ReleaseDC(HDC hdc) = 0;
+};
 
 namespace {
 constexpr DWORD fcc(char a, char b, char c, char d) { return (DWORD)(BYTE)a | (DWORD)(BYTE)b << 8 | (DWORD)(BYTE)c << 16 | (DWORD)(BYTE)d << 24; }
@@ -598,7 +626,311 @@ HRESULT WINAPI Tracking::Invoke(IMFAsyncResult_ *r)
     if (notify) { notify->NotifyRelease(); notify->Release(); }   /* not for orphans of an old initialization */
     return S_OK;
 }
+
+/* ================================================================== D3D9 surface buffer (MFCreateDXSurfaceBuffer) */
+
+class D3D9SurfaceBuffer;
+class D3D9TwoD final : public IMF2DBuffer2_ {
+public:
+    D3D9SurfaceBuffer *b;
+    explicit D3D9TwoD(D3D9SurfaceBuffer *o) : b(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI Lock2D(BYTE **scanline0, LONG *pitch) override;
+    HRESULT WINAPI Unlock2D() override;
+    HRESULT WINAPI GetScanline0AndPitch(BYTE **scanline0, LONG *pitch) override;
+    HRESULT WINAPI IsContiguousFormat(BOOL *contiguous) override { if (!contiguous) return E_POINTER; *contiguous = FALSE; return S_OK; }
+    HRESULT WINAPI GetContiguousLength(DWORD *len) override;
+    HRESULT WINAPI ContiguousCopyTo(BYTE *dst, DWORD len) override;
+    HRESULT WINAPI ContiguousCopyFrom(const BYTE *src, DWORD len) override;
+    HRESULT WINAPI Lock2DSize(DWORD flags, BYTE **scanline0, LONG *pitch, BYTE **start, DWORD *len) override;
+    HRESULT WINAPI Copy2DTo(IMF2DBuffer2_ *dst) override;
+};
+class D3D9Service final : public IMFGetService_ {
+public:
+    D3D9SurfaceBuffer *b;
+    explicit D3D9Service(D3D9SurfaceBuffer *o) : b(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetService(const GUID &service, const GUID &iid, void **out) override;
+};
+
+class D3D9SurfaceBuffer final : public tt::Com<D3D9SurfaceBuffer, IMFMediaBuffer_> {
+public:
+    pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+    D3D9TwoD twod_{ this };
+    D3D9Service svc_{ this };
+    IDirect3DSurface9_ *surface_;
+    DWORD fourcc_ = 0;
+    UINT width_ = 0, height_ = 0;
+    DWORD plane_size_ = 0, cur_ = 0;
+    bool bottom_up_ = false, planar420_ = false;
+    D3DLOCKED_RECT_ rect_ = {};
+    BYTE *linear_ = nullptr;
+    unsigned locks_ = 0;
+    DWORD lock_flags_ = 0;
+
+    explicit D3D9SurfaceBuffer(IDirect3DSurface9_ *s) : surface_(s) {}
+    ~D3D9SurfaceBuffer()
+    {
+        if (locks_ && !linear_) surface_->UnlockRect();
+        free(linear_);
+        surface_->Release();
+    }
+    DWORD buffer_bytes(INT pitch) const
+    {
+        if (pitch <= 0) return 0;
+        uint64_t p = (uint64_t)(UINT)pitch;
+        uint64_t total;
+        switch (fourcc_) {
+        case fcc('I','M','C','1'): case fcc('I','M','C','3'):
+            total = p * height_ * 2; break;
+        case fcc('N','V','1','2'): case fcc('Y','V','1','2'): case fcc('I','4','2','0'): case fcc('I','Y','U','V'):
+        case fcc('I','M','C','2'): case fcc('I','M','C','4'): case fcc('N','V','1','1'): case fcc('P','0','1','0'):
+            total = p * height_ * 3 / 2; break;
+        default:
+            total = p * height_; break;
+        }
+        return total > 0xFFFFFFFFu ? 0xFFFFFFFFu : (DWORD)total;
+    }
+    void copy_planes(BYTE *dst, UINT dpitch, const BYTE *src, UINT spitch) const
+    {
+        UINT rows = planar420_ ? height_ : (width_ ? plane_size_ / width_ : 0);
+        for (UINT i = 0; i < rows; i++) memcpy(dst + (size_t)i * dpitch, src + (size_t)i * spitch, width_);
+        if (!planar420_) return;
+        dst += (size_t)dpitch * height_; src += (size_t)spitch * height_;
+        for (UINT i = 0; i < height_; i++) memcpy(dst + (size_t)i * (dpitch / 2), src + (size_t)i * (spitch / 2), width_ / 2);
+    }
+    void copy_to_linear(BYTE *dst, const BYTE *src, UINT spitch) const
+    {
+        if (bottom_up_) {
+            for (UINT i = 0; i < height_; i++)
+                memcpy(dst + (size_t)i * width_, src + (size_t)(height_ - 1 - i) * spitch, width_);
+        } else {
+            copy_planes(dst, width_, src, spitch);
+        }
+    }
+    void copy_from_linear(BYTE *dst, UINT dpitch, const BYTE *src) const
+    {
+        if (bottom_up_) {
+            for (UINT i = 0; i < height_; i++)
+                memcpy(dst + (size_t)(height_ - 1 - i) * dpitch, src + (size_t)i * width_, width_);
+        } else {
+            copy_planes(dst, dpitch, src, width_);
+        }
+    }
+    HRESULT lock2d(DWORD flags, BYTE **scan0, LONG *pitch, BYTE **start, DWORD *len)
+    {
+        tt::ScopedLock l(lock_);
+        if (linear_) return MF_E_UNEXPECTED;
+        if (!locks_) {
+            D3DLOCKED_RECT_ r = {};
+            HRESULT hr = surface_->LockRect(&r, nullptr, 0);
+            if (hr < 0) return hr;
+            rect_ = r;
+            lock_flags_ = flags;
+        } else if (lock_flags_ == LOCK_WRITE && flags != LOCK_WRITE) {
+            return HRESULT_ERROR_WAS_LOCKED;
+        } else {
+            lock_flags_ |= flags;
+        }
+        locks_++;
+        *scan0 = (BYTE *)rect_.pBits;
+        *pitch = (LONG)rect_.Pitch;
+        if (start) *start = (BYTE *)rect_.pBits;
+        if (len) *len = buffer_bytes(rect_.Pitch);
+        return S_OK;
+    }
+    HRESULT unlock2d()
+    {
+        tt::ScopedLock l(lock_);
+        if (!locks_ || linear_) return HRESULT_ERROR_WAS_UNLOCKED;
+        if (!--locks_) {
+            surface_->UnlockRect();
+            memset(&rect_, 0, sizeof rect_);
+            lock_flags_ = 0;
+        }
+        return S_OK;
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (out && (guid_eq(iid, IID_IMF2DBuffer) || guid_eq(iid, IID_IMF2DBuffer2))) { *out = &twod_; AddRef(); return S_OK; }
+        if (out && guid_eq(iid, IID_IMFGetService)) { *out = &svc_; AddRef(); return S_OK; }
+        return qi(iid, out, { &IID_IMFMediaBuffer });
+    }
+    HRESULT WINAPI Lock(BYTE **data, DWORD *max, DWORD *cur) override
+    {
+        if (!data) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (!linear_) {
+            if (locks_) return MF_E_INVALIDREQUEST;   /* currently locked via Lock2D */
+            BYTE *buf = (BYTE *)malloc(plane_size_ ? plane_size_ : 1);
+            if (!buf) return E_OUTOFMEMORY;
+            D3DLOCKED_RECT_ r = {};
+            HRESULT hr = surface_->LockRect(&r, nullptr, 0);
+            if (hr < 0) { free(buf); return hr; }
+            if (!r.pBits || r.Pitch < (INT)width_) { surface_->UnlockRect(); free(buf); return E_FAIL; }
+            copy_to_linear(buf, (const BYTE *)r.pBits, (UINT)r.Pitch);
+            surface_->UnlockRect();
+            linear_ = buf;
+        }
+        locks_++;
+        *data = linear_;
+        if (max) *max = plane_size_;
+        if (cur) *cur = plane_size_;
+        return S_OK;
+    }
+    HRESULT WINAPI Unlock() override
+    {
+        tt::ScopedLock l(lock_);
+        if (!linear_) return HRESULT_ERROR_WAS_UNLOCKED;
+        if (!--locks_) {
+            D3DLOCKED_RECT_ r = {};
+            HRESULT hr = surface_->LockRect(&r, nullptr, 0);
+            if (hr >= 0) {
+                if (r.pBits && r.Pitch >= (INT)width_) copy_from_linear((BYTE *)r.pBits, (UINT)r.Pitch, linear_);
+                else hr = E_FAIL;
+                surface_->UnlockRect();
+            }
+            free(linear_);
+            linear_ = nullptr;
+            return hr;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI GetCurrentLength(DWORD *len) override { if (!len) return E_INVALIDARG; *len = cur_; return S_OK; }
+    HRESULT WINAPI SetCurrentLength(DWORD len) override { cur_ = len; return S_OK; }   /* Windows does not clamp to max */
+    HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!len) return E_INVALIDARG; *len = plane_size_; return S_OK; }
+};
+
+HRESULT WINAPI D3D9TwoD::QueryInterface(const GUID &iid, void **out) { return b->QueryInterface(iid, out); }
+ULONG WINAPI D3D9TwoD::AddRef() { return b->AddRef(); }
+ULONG WINAPI D3D9TwoD::Release() { return b->Release(); }
+HRESULT WINAPI D3D9TwoD::Lock2D(BYTE **scan0, LONG *pitch)
+{
+    if (!scan0 || !pitch) return E_POINTER;
+    return b->lock2d(LOCK_READWRITE, scan0, pitch, nullptr, nullptr);
+}
+HRESULT WINAPI D3D9TwoD::Unlock2D() { return b->unlock2d(); }
+HRESULT WINAPI D3D9TwoD::GetScanline0AndPitch(BYTE **scan0, LONG *pitch)
+{
+    if (!scan0 || !pitch) return E_POINTER;
+    tt::ScopedLock l(b->lock_);
+    if (!b->locks_ || b->linear_) { *scan0 = nullptr; *pitch = 0; return HRESULT_ERROR_WAS_UNLOCKED; }
+    *scan0 = (BYTE *)b->rect_.pBits;
+    *pitch = (LONG)b->rect_.Pitch;
+    return S_OK;
+}
+HRESULT WINAPI D3D9TwoD::GetContiguousLength(DWORD *len) { if (!len) return E_POINTER; *len = b->plane_size_; return S_OK; }
+HRESULT WINAPI D3D9TwoD::ContiguousCopyTo(BYTE *dst, DWORD len)
+{
+    if (!dst) return E_POINTER;
+    if (len < b->plane_size_) return E_INVALIDARG;
+    BYTE *p = nullptr, *start = nullptr; LONG pitch = 0;
+    HRESULT hr = b->lock2d(LOCK_READ, &p, &pitch, &start, nullptr);
+    if (hr < 0) return hr;
+    if (start && pitch >= (LONG)b->width_) b->copy_planes(dst, b->width_, start, (UINT)pitch);
+    else hr = E_FAIL;
+    b->unlock2d();
+    return hr;
+}
+HRESULT WINAPI D3D9TwoD::ContiguousCopyFrom(const BYTE *src, DWORD len)
+{
+    if (!src) return E_POINTER;
+    if (len < b->plane_size_) return E_INVALIDARG;
+    BYTE *p = nullptr, *start = nullptr; LONG pitch = 0;
+    HRESULT hr = b->lock2d(LOCK_WRITE, &p, &pitch, &start, nullptr);
+    if (hr < 0) return hr;
+    if (start && pitch >= (LONG)b->width_) b->copy_planes(start, (UINT)pitch, src, b->width_);
+    else hr = E_FAIL;
+    b->unlock2d();
+    return hr;
+}
+HRESULT WINAPI D3D9TwoD::Lock2DSize(DWORD flags, BYTE **scan0, LONG *pitch, BYTE **start, DWORD *len)
+{
+    if (!scan0 || !pitch || !start || !len) return E_POINTER;
+    if (flags < LOCK_READ || flags > LOCK_READWRITE) return E_INVALIDARG;
+    return b->lock2d(flags, scan0, pitch, start, len);
+}
+HRESULT WINAPI D3D9TwoD::Copy2DTo(IMF2DBuffer2_ *dst)
+{
+    if (!dst) return E_POINTER;
+    if (dst == this) return S_OK;
+    DWORD dlen = 0;
+    if (dst->GetContiguousLength(&dlen) < 0 || dlen < b->plane_size_) return E_INVALIDARG;
+    BYTE *s = nullptr, *sstart = nullptr, *d = nullptr, *dstart = nullptr; LONG sp = 0, dp = 0; DWORD n = 0;
+    HRESULT hr = b->lock2d(LOCK_READ, &s, &sp, &sstart, nullptr);
+    if (hr < 0) return hr;
+    if ((hr = dst->Lock2DSize(LOCK_WRITE, &d, &dp, &dstart, &n)) >= 0) {
+        if (sstart && sp >= (LONG)b->width_ && dstart) {
+            if (dp >= (LONG)b->width_) b->copy_planes(dstart, (UINT)dp, sstart, (UINT)sp);
+            else if (dp <= -(LONG)b->width_) for (UINT i = 0; i < b->height_; i++) memcpy(d + (LONGLONG)dp * i, s + (LONGLONG)sp * i, b->width_);
+            else hr = E_FAIL;
+        } else hr = E_FAIL;
+        if (hr >= 0) {
+            IMFMediaBuffer_ *mb = nullptr;
+            if (dst->QueryInterface(IID_IMFMediaBuffer, (void **)&mb) >= 0 && mb) { mb->SetCurrentLength(b->plane_size_); mb->Release(); }
+        }
+        dst->Unlock2D();
+    }
+    b->unlock2d();
+    return hr;
+}
+
+HRESULT WINAPI D3D9Service::QueryInterface(const GUID &iid, void **out) { return b->QueryInterface(iid, out); }
+ULONG WINAPI D3D9Service::AddRef() { return b->AddRef(); }
+ULONG WINAPI D3D9Service::Release() { return b->Release(); }
+HRESULT WINAPI D3D9Service::GetService(const GUID &service, const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (guid_eq(service, MR_BUFFER_SERVICE)) return b->surface_->QueryInterface(iid, out);
+    return MF_E_UNSUPPORTED_SERVICE;
+}
 }   /* namespace */
+
+static WINAPI HRESULT tt_MFCreateDXSurfaceBuffer(const GUID *riid, tt::IUnknown *surface, BOOL bottom_up, IMFMediaBuffer_ **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!riid || !surface) return E_INVALIDARG;
+    GUID iid;
+    memcpy(&iid, riid, sizeof iid);
+    if (!guid_eq(iid, IID_IDirect3DSurface9)) return E_INVALIDARG;
+    IDirect3DSurface9_ *surf = nullptr;
+    HRESULT hr = surface->QueryInterface(IID_IDirect3DSurface9, (void **)&surf);
+    if (hr < 0 || !surf) return hr < 0 ? hr : E_NOINTERFACE;
+    D3DSURFACE_DESC_ desc = {};
+    hr = surf->GetDesc(&desc);
+    if (hr < 0) { surf->Release(); return hr; }
+    if (!desc.Width || !desc.Height) { surf->Release(); return MF_E_INVALIDMEDIATYPE; }
+    bool yuv = false;
+    UINT stride = tt_mf_video_stride(desc.Format, desc.Width, &yuv);
+    if (!stride) { surf->Release(); return MF_E_INVALIDMEDIATYPE; }
+    uint64_t plane;
+    switch (desc.Format) {
+    case fcc('I','M','C','1'): case fcc('I','M','C','3'):
+        plane = (uint64_t)stride * desc.Height * 2; break;
+    case fcc('N','V','1','2'): case fcc('Y','V','1','2'): case fcc('I','4','2','0'): case fcc('I','Y','U','V'):
+    case fcc('I','M','C','2'): case fcc('I','M','C','4'): case fcc('N','V','1','1'): case fcc('P','0','1','0'):
+        plane = (uint64_t)stride * desc.Height * 3 / 2; break;
+    default:
+        plane = (uint64_t)stride * desc.Height; break;
+    }
+    if (plane > 0xFFFFFFF0u) { surf->Release(); return E_INVALIDARG; }
+    D3D9SurfaceBuffer *b = new D3D9SurfaceBuffer(surf);   /* takes ownership of surf ref */
+    b->fourcc_ = desc.Format;
+    b->width_ = stride;
+    b->height_ = desc.Height;
+    b->plane_size_ = (DWORD)plane;
+    b->bottom_up_ = bottom_up && !yuv;
+    b->planar420_ = desc.Format == fcc('Y','V','1','2') || desc.Format == fcc('I','4','2','0') || desc.Format == fcc('I','Y','U','V');
+    *out = b;
+    return S_OK;
+}
 
 static HRESULT create_allocator(bool ex, const GUID &iid, void **out)
 {
@@ -612,5 +944,5 @@ static HRESULT create_allocator(bool ex, const GUID &iid, void **out)
 static WINAPI HRESULT tt_MFCreateVideoSampleAllocatorEx(const GUID &iid, void **out) { return create_allocator(true, iid, out); }
 static WINAPI HRESULT tt_MFCreateVideoSampleAllocator(const GUID &iid, void **out) { return create_allocator(false, iid, out); }
 
-TT_EXPORTS("mfplat", mfplat_buffer, TT_X(MFCreate2DMediaBuffer), TT_X(MFCreateMediaBufferFromMediaType), TT_X(MFCreateVideoSampleAllocatorEx))
-TT_EXPORTS("evr", evr_buffer, TT_X(MFCreateVideoSampleAllocator))
+TT_EXPORTS("mfplat", mfplat_buffer, TT_X(MFCreate2DMediaBuffer), TT_X(MFCreateMediaBufferFromMediaType), TT_X(MFCreateVideoSampleAllocatorEx), TT_X(MFCreateDXSurfaceBuffer))
+TT_EXPORTS("evr", evr_buffer, TT_X(MFCreateVideoSampleAllocator), TT_X(MFCreateDXSurfaceBuffer))

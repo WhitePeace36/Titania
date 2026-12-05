@@ -476,6 +476,212 @@ static WINAPI HRESULT tt_MFCreateMFByteStreamOnStream(IStream_ *stream, IMFByteS
     return S_OK;
 }
 
+static WINAPI HRESULT tt_MFCreateMFByteStreamOnStreamEx(tt::IUnknown *punk, IMFByteStream_ **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!punk) return E_INVALIDARG;
+    IStream_ *stream = nullptr;
+    HRESULT hr = punk->QueryInterface(IID_IStream_, (void **)&stream);
+    if (hr < 0 || !stream) return hr < 0 ? hr : E_NOINTERFACE;
+    hr = tt_MFCreateMFByteStreamOnStream(stream, out);
+    stream->Release();
+    return hr;
+}
+
+/* outside anonymous namespace: Titania calls methods on underlying application-supplied property stores */
+struct IPropertyStore_bs : tt::IUnknown {
+    virtual HRESULT WINAPI GetCount(DWORD *n) = 0;
+    virtual HRESULT WINAPI GetAt(DWORD i, PROPERTYKEY *key) = 0;
+    virtual HRESULT WINAPI GetValue(const PROPERTYKEY *key, PROPVARIANT *v) = 0;
+    virtual HRESULT WINAPI SetValue(const PROPERTYKEY *key, const PROPVARIANT *v) = 0;
+    virtual HRESULT WINAPI Commit() = 0;
+};
+
+namespace {
+class ByteStreamWrapper;
+
+class WrapAttrs final : public IMFAttributes_ {
+    ByteStreamWrapper *w_;
+public:
+    explicit WrapAttrs(ByteStreamWrapper *w) : w_(w) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetItem(const GUID &k, PROPVARIANT *v) override;
+    HRESULT WINAPI GetItemType(const GUID &k, DWORD *t) override;
+    HRESULT WINAPI CompareItem(const GUID &k, const PROPVARIANT &v, BOOL *r) override;
+    HRESULT WINAPI Compare(IMFAttributes_ *o, int m, BOOL *r) override;
+    HRESULT WINAPI GetUINT32(const GUID &k, UINT *v) override;
+    HRESULT WINAPI GetUINT64(const GUID &k, ULONGLONG *v) override;
+    HRESULT WINAPI GetDouble(const GUID &k, double *v) override;
+    HRESULT WINAPI GetGUID(const GUID &k, GUID *v) override;
+    HRESULT WINAPI GetStringLength(const GUID &k, UINT *n) override;
+    HRESULT WINAPI GetString(const GUID &k, WCHAR *s, UINT c, UINT *n) override;
+    HRESULT WINAPI GetAllocatedString(const GUID &k, WCHAR **s, UINT *n) override;
+    HRESULT WINAPI GetBlobSize(const GUID &k, UINT *n) override;
+    HRESULT WINAPI GetBlob(const GUID &k, BYTE *b, UINT c, UINT *n) override;
+    HRESULT WINAPI GetAllocatedBlob(const GUID &k, BYTE **b, UINT *n) override;
+    HRESULT WINAPI GetUnknown(const GUID &k, const GUID &iid, void **out) override;
+    HRESULT WINAPI SetItem(const GUID &k, const PROPVARIANT &v) override;
+    HRESULT WINAPI DeleteItem(const GUID &k) override;
+    HRESULT WINAPI DeleteAllItems() override;
+    HRESULT WINAPI SetUINT32(const GUID &k, UINT v) override;
+    HRESULT WINAPI SetUINT64(const GUID &k, ULONGLONG v) override;
+    HRESULT WINAPI SetDouble(const GUID &k, double v) override;
+    HRESULT WINAPI SetGUID(const GUID &k, const GUID &v) override;
+    HRESULT WINAPI SetString(const GUID &k, const WCHAR *v) override;
+    HRESULT WINAPI SetBlob(const GUID &k, const BYTE *b, UINT n) override;
+    HRESULT WINAPI SetUnknown(const GUID &k, tt::IUnknown *u) override;
+    HRESULT WINAPI LockStore() override;
+    HRESULT WINAPI UnlockStore() override;
+    HRESULT WINAPI GetCount(UINT *n) override;
+    HRESULT WINAPI GetItemByIndex(UINT i, GUID *k, PROPVARIANT *v) override;
+    HRESULT WINAPI CopyAllItems(IMFAttributes_ *d) override;
+};
+
+class WrapEvents final : public IMFMediaEventGenerator_ {
+    ByteStreamWrapper *w_;
+public:
+    explicit WrapEvents(ByteStreamWrapper *w) : w_(w) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetEvent(DWORD flags, IMFMediaEvent_ **ev) override;
+    HRESULT WINAPI BeginGetEvent(IMFAsyncCallback_ *cb, tt::IUnknown *state) override;
+    HRESULT WINAPI EndGetEvent(IMFAsyncResult_ *result, IMFMediaEvent_ **ev) override;
+    HRESULT WINAPI QueueEvent(MediaEventType type, const GUID &ext, HRESULT status, const PROPVARIANT *value) override;
+};
+
+class WrapPropStore final : public IPropertyStore_bs {
+    ByteStreamWrapper *w_;
+public:
+    explicit WrapPropStore(ByteStreamWrapper *w) : w_(w) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetCount(DWORD *n) override;
+    HRESULT WINAPI GetAt(DWORD i, PROPERTYKEY *key) override;
+    HRESULT WINAPI GetValue(const PROPERTYKEY *key, PROPVARIANT *v) override;
+    HRESULT WINAPI SetValue(const PROPERTYKEY *key, const PROPVARIANT *v) override;
+    HRESULT WINAPI Commit() override;
+};
+
+/* MFCreateMFByteStreamWrapper: delegates IMFByteStream (and optional IMFAttributes /
+ * IMFMediaEventGenerator / IPropertyStore) to the underlying stream; Close() closes only the wrapper
+ * and leaves the underlying stream open (Windows behavior). */
+class ByteStreamWrapper final : public tt::Com<ByteStreamWrapper, IMFByteStream_> {
+public:
+    IMFByteStream_ *stream_;
+    IMFAttributes_ *attrs_ = nullptr;
+    IMFMediaEventGenerator_ *events_ = nullptr;
+    IPropertyStore_bs *propstore_ = nullptr;
+    WrapAttrs wrap_attrs_{ this };
+    WrapEvents wrap_events_{ this };
+    WrapPropStore wrap_propstore_{ this };
+    bool closed_ = false;
+
+    explicit ByteStreamWrapper(IMFByteStream_ *s) : stream_(s)
+    {
+        stream_->AddRef();
+        if (stream_->QueryInterface(IID_IMFAttributes, (void **)&attrs_) < 0) attrs_ = nullptr;
+        if (stream_->QueryInterface(IID_IMFMediaEventGenerator, (void **)&events_) < 0) events_ = nullptr;
+        if (stream_->QueryInterface(IID_IPropertyStore_mf, (void **)&propstore_) < 0) propstore_ = nullptr;
+    }
+    ~ByteStreamWrapper()
+    {
+        if (attrs_) attrs_->Release();
+        if (events_) events_->Release();
+        if (propstore_) propstore_->Release();
+        stream_->Release();
+    }
+    bool is_closed() const { return __atomic_load_n(&closed_, __ATOMIC_ACQUIRE); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (attrs_ && guid_eq(iid, IID_IMFAttributes)) { *out = static_cast<IMFAttributes_ *>(&wrap_attrs_); AddRef(); return S_OK; }
+        if (events_ && guid_eq(iid, IID_IMFMediaEventGenerator)) { *out = static_cast<IMFMediaEventGenerator_ *>(&wrap_events_); AddRef(); return S_OK; }
+        if (propstore_ && guid_eq(iid, IID_IPropertyStore_mf)) { *out = static_cast<IPropertyStore_bs *>(&wrap_propstore_); AddRef(); return S_OK; }
+        return qi(iid, out, { &IID_IMFByteStream });
+    }
+    HRESULT WINAPI GetCapabilities(DWORD *caps) override { return is_closed() ? MF_E_INVALIDREQUEST : stream_->GetCapabilities(caps); }
+    HRESULT WINAPI GetLength(QWORD *len) override { return is_closed() ? MF_E_INVALIDREQUEST : stream_->GetLength(len); }
+    HRESULT WINAPI SetLength(QWORD len) override { return is_closed() ? MF_E_INVALIDREQUEST : stream_->SetLength(len); }
+    HRESULT WINAPI GetCurrentPosition(QWORD *pos) override { return is_closed() ? MF_E_INVALIDREQUEST : stream_->GetCurrentPosition(pos); }
+    HRESULT WINAPI SetCurrentPosition(QWORD pos) override { return is_closed() ? MF_E_INVALIDREQUEST : stream_->SetCurrentPosition(pos); }
+    HRESULT WINAPI IsEndOfStream(BOOL *eos) override { return is_closed() ? MF_E_INVALIDREQUEST : stream_->IsEndOfStream(eos); }
+    HRESULT WINAPI Read(BYTE *buf, ULONG n, ULONG *got) override { return is_closed() ? MF_E_INVALIDREQUEST : stream_->Read(buf, n, got); }
+    HRESULT WINAPI BeginRead(BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override { return is_closed() ? MF_E_INVALIDREQUEST : stream_->BeginRead(buf, n, cb, state); }
+    HRESULT WINAPI EndRead(IMFAsyncResult_ *r, ULONG *got) override { return is_closed() ? MF_E_INVALIDREQUEST : stream_->EndRead(r, got); }
+    HRESULT WINAPI Write(const BYTE *buf, ULONG n, ULONG *written) override { return is_closed() ? MF_E_INVALIDREQUEST : stream_->Write(buf, n, written); }
+    HRESULT WINAPI BeginWrite(const BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override { return is_closed() ? MF_E_INVALIDREQUEST : stream_->BeginWrite(buf, n, cb, state); }
+    HRESULT WINAPI EndWrite(IMFAsyncResult_ *r, ULONG *written) override { return is_closed() ? MF_E_INVALIDREQUEST : stream_->EndWrite(r, written); }
+    HRESULT WINAPI Seek(int origin, LONGLONG off, DWORD flags, QWORD *pos) override { return is_closed() ? MF_E_INVALIDREQUEST : stream_->Seek(origin, off, flags, pos); }
+    HRESULT WINAPI Flush() override { return is_closed() ? MF_E_INVALIDREQUEST : stream_->Flush(); }
+    HRESULT WINAPI Close() override { __atomic_store_n(&closed_, true, __ATOMIC_RELEASE); return S_OK; }
+};
+
+HRESULT WINAPI WrapAttrs::QueryInterface(const GUID &iid, void **out) { return w_->QueryInterface(iid, out); }
+ULONG WINAPI WrapAttrs::AddRef() { return w_->AddRef(); }
+ULONG WINAPI WrapAttrs::Release() { return w_->Release(); }
+HRESULT WINAPI WrapAttrs::GetItem(const GUID &k, PROPVARIANT *v) { return w_->attrs_->GetItem(k, v); }
+HRESULT WINAPI WrapAttrs::GetItemType(const GUID &k, DWORD *t) { return w_->attrs_->GetItemType(k, t); }
+HRESULT WINAPI WrapAttrs::CompareItem(const GUID &k, const PROPVARIANT &v, BOOL *r) { return w_->attrs_->CompareItem(k, v, r); }
+HRESULT WINAPI WrapAttrs::Compare(IMFAttributes_ *o, int m, BOOL *r) { return w_->attrs_->Compare(o, m, r); }
+HRESULT WINAPI WrapAttrs::GetUINT32(const GUID &k, UINT *v) { return w_->attrs_->GetUINT32(k, v); }
+HRESULT WINAPI WrapAttrs::GetUINT64(const GUID &k, ULONGLONG *v) { return w_->attrs_->GetUINT64(k, v); }
+HRESULT WINAPI WrapAttrs::GetDouble(const GUID &k, double *v) { return w_->attrs_->GetDouble(k, v); }
+HRESULT WINAPI WrapAttrs::GetGUID(const GUID &k, GUID *v) { return w_->attrs_->GetGUID(k, v); }
+HRESULT WINAPI WrapAttrs::GetStringLength(const GUID &k, UINT *n) { return w_->attrs_->GetStringLength(k, n); }
+HRESULT WINAPI WrapAttrs::GetString(const GUID &k, WCHAR *s, UINT c, UINT *n) { return w_->attrs_->GetString(k, s, c, n); }
+HRESULT WINAPI WrapAttrs::GetAllocatedString(const GUID &k, WCHAR **s, UINT *n) { return w_->attrs_->GetAllocatedString(k, s, n); }
+HRESULT WINAPI WrapAttrs::GetBlobSize(const GUID &k, UINT *n) { return w_->attrs_->GetBlobSize(k, n); }
+HRESULT WINAPI WrapAttrs::GetBlob(const GUID &k, BYTE *b, UINT c, UINT *n) { return w_->attrs_->GetBlob(k, b, c, n); }
+HRESULT WINAPI WrapAttrs::GetAllocatedBlob(const GUID &k, BYTE **b, UINT *n) { return w_->attrs_->GetAllocatedBlob(k, b, n); }
+HRESULT WINAPI WrapAttrs::GetUnknown(const GUID &k, const GUID &iid, void **out) { return w_->attrs_->GetUnknown(k, iid, out); }
+HRESULT WINAPI WrapAttrs::SetItem(const GUID &k, const PROPVARIANT &v) { return w_->attrs_->SetItem(k, v); }
+HRESULT WINAPI WrapAttrs::DeleteItem(const GUID &k) { return w_->attrs_->DeleteItem(k); }
+HRESULT WINAPI WrapAttrs::DeleteAllItems() { return w_->attrs_->DeleteAllItems(); }
+HRESULT WINAPI WrapAttrs::SetUINT32(const GUID &k, UINT v) { return w_->attrs_->SetUINT32(k, v); }
+HRESULT WINAPI WrapAttrs::SetUINT64(const GUID &k, ULONGLONG v) { return w_->attrs_->SetUINT64(k, v); }
+HRESULT WINAPI WrapAttrs::SetDouble(const GUID &k, double v) { return w_->attrs_->SetDouble(k, v); }
+HRESULT WINAPI WrapAttrs::SetGUID(const GUID &k, const GUID &v) { return w_->attrs_->SetGUID(k, v); }
+HRESULT WINAPI WrapAttrs::SetString(const GUID &k, const WCHAR *v) { return w_->attrs_->SetString(k, v); }
+HRESULT WINAPI WrapAttrs::SetBlob(const GUID &k, const BYTE *b, UINT n) { return w_->attrs_->SetBlob(k, b, n); }
+HRESULT WINAPI WrapAttrs::SetUnknown(const GUID &k, tt::IUnknown *u) { return w_->attrs_->SetUnknown(k, u); }
+HRESULT WINAPI WrapAttrs::LockStore() { return w_->attrs_->LockStore(); }
+HRESULT WINAPI WrapAttrs::UnlockStore() { return w_->attrs_->UnlockStore(); }
+HRESULT WINAPI WrapAttrs::GetCount(UINT *n) { return w_->attrs_->GetCount(n); }
+HRESULT WINAPI WrapAttrs::GetItemByIndex(UINT i, GUID *k, PROPVARIANT *v) { return w_->attrs_->GetItemByIndex(i, k, v); }
+HRESULT WINAPI WrapAttrs::CopyAllItems(IMFAttributes_ *d) { return w_->attrs_->CopyAllItems(d); }
+
+HRESULT WINAPI WrapEvents::QueryInterface(const GUID &iid, void **out) { return w_->QueryInterface(iid, out); }
+ULONG WINAPI WrapEvents::AddRef() { return w_->AddRef(); }
+ULONG WINAPI WrapEvents::Release() { return w_->Release(); }
+HRESULT WINAPI WrapEvents::GetEvent(DWORD flags, IMFMediaEvent_ **ev) { return w_->events_->GetEvent(flags, ev); }
+HRESULT WINAPI WrapEvents::BeginGetEvent(IMFAsyncCallback_ *cb, tt::IUnknown *state) { return w_->events_->BeginGetEvent(cb, state); }
+HRESULT WINAPI WrapEvents::EndGetEvent(IMFAsyncResult_ *result, IMFMediaEvent_ **ev) { return w_->events_->EndGetEvent(result, ev); }
+HRESULT WINAPI WrapEvents::QueueEvent(MediaEventType type, const GUID &ext, HRESULT status, const PROPVARIANT *value) { return w_->events_->QueueEvent(type, ext, status, value); }
+
+HRESULT WINAPI WrapPropStore::QueryInterface(const GUID &iid, void **out) { return w_->QueryInterface(iid, out); }
+ULONG WINAPI WrapPropStore::AddRef() { return w_->AddRef(); }
+ULONG WINAPI WrapPropStore::Release() { return w_->Release(); }
+HRESULT WINAPI WrapPropStore::GetCount(DWORD *n) { return w_->propstore_->GetCount(n); }
+HRESULT WINAPI WrapPropStore::GetAt(DWORD i, PROPERTYKEY *key) { return w_->propstore_->GetAt(i, key); }
+HRESULT WINAPI WrapPropStore::GetValue(const PROPERTYKEY *key, PROPVARIANT *v) { return w_->propstore_->GetValue(key, v); }
+HRESULT WINAPI WrapPropStore::SetValue(const PROPERTYKEY *key, const PROPVARIANT *v) { return w_->propstore_->SetValue(key, v); }
+HRESULT WINAPI WrapPropStore::Commit() { return w_->propstore_->Commit(); }
+}   /* namespace */
+
+static WINAPI HRESULT tt_MFCreateMFByteStreamWrapper(IMFByteStream_ *stream, IMFByteStream_ **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!stream) return E_INVALIDARG;
+    *out = new ByteStreamWrapper(stream);
+    return S_OK;
+}
+
 /* a file in the temporary directory that goes away when the byte stream is released */
 static WINAPI HRESULT tt_MFCreateTempFile(DWORD access, DWORD mode, DWORD flags, IMFByteStream_ **out)
 {
@@ -1350,6 +1556,34 @@ static WINAPI HRESULT tt_MFRegisterLocalByteStreamHandler(const WCHAR *extension
     return S_OK;
 }
 
+void tt_mf_copy_local_handlers(bool schemes, void (*cb)(const WCHAR *, void *), void *ctx)
+{
+    std::vector<std::vector<WCHAR>> items;
+    {
+        tt::ScopedLock l(local_handlers_lock);
+        if (schemes) {
+            for (const auto &h : local_scheme_handlers) {
+                if (h.scheme.empty()) continue;
+                std::vector<WCHAR> s = h.scheme;
+                s.push_back(':');
+                s.push_back(0);
+                items.push_back(std::move(s));
+            }
+        } else {
+            for (const auto &h : local_bytestream_handlers) {
+                if (h.mime.empty()) continue;
+                bool has_slash = false;
+                for (WCHAR c : h.mime) if (c == '/') { has_slash = true; break; }
+                if (!has_slash) continue;
+                std::vector<WCHAR> m = h.mime;
+                m.push_back(0);
+                items.push_back(std::move(m));
+            }
+        }
+    }
+    for (const auto &s : items) cb(s.data(), ctx);
+}
+
 static WINAPI HRESULT tt_MFCreateSourceResolver(IMFSourceResolver_ **out)
 {
     if (!out) return E_POINTER;
@@ -1367,5 +1601,6 @@ TT_COM_CLASS(MFSourceResolver, CLSID_MFSourceResolver, create_resolver)
 
 TT_EXPORTS("mfplat", mfplat_source,
     TT_X(MFCreateSourceResolver), TT_X(MFCreateFile), TT_X(MFCreatePresentationDescriptor), TT_X(MFCreateStreamDescriptor),
-    TT_X(MFCreateMFByteStreamOnStream), TT_X(MFCreateTempFile), TT_X(MFBeginCreateFile), TT_X(MFEndCreateFile), TT_X(MFCancelCreateFile),
+    TT_X(MFCreateMFByteStreamOnStream), TT_X(MFCreateMFByteStreamOnStreamEx), TT_X(MFCreateMFByteStreamWrapper),
+    TT_X(MFCreateTempFile), TT_X(MFBeginCreateFile), TT_X(MFEndCreateFile), TT_X(MFCancelCreateFile),
     TT_X(MFRegisterLocalSchemeHandler), TT_X(MFRegisterLocalByteStreamHandler))
