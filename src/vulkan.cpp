@@ -9,6 +9,7 @@
  * - Linux-only extensions are hidden, VK_KHR_win32_surface is advertised instead, and
  *   currentExtent is reported as the client size like Windows drivers do.
  */
+#include "display.h"
 #include "user.h"
 #include "xwindow.h"
 #include <algorithm>
@@ -308,30 +309,38 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceFormats2KHR(V
     if ((r == VK_SUCCESS || r == VK_INCOMPLETE) && fmts && n) sort_surface_formats2(fmts, *n);
     return r;
 }
-/* Windows drivers always report a valid adapter LUID matching DXGI/D3DKMT (0x54540001, 0 in misc.cpp /
- * user32_display.cpp / devenum.cpp); Linux ICDs leave deviceLUIDValid == VK_FALSE. */
+/* Windows drivers always report a valid adapter LUID matching DXGI/D3DKMT/DXCore (display.cpp:
+ * 0x54540001 for adapter 0, 0x54540002 for adapter 1, ...); Linux ICDs leave deviceLUIDValid == VK_FALSE. */
 static void fix_device_luid(VkPhysicalDeviceProperties2 *p)
 {
     if (!p) return;
-    static const struct { DWORD lo; LONG hi; } luid = { 0x54540001u, 0 };
-    static_assert(sizeof luid == VK_LUID_SIZE, "LUID size mismatch");
+    VkPhysicalDeviceIDProperties *id = NULL;
+    VkPhysicalDeviceVulkan11Properties *v11 = NULL;
     int cnt = 0;
     for (VkBaseOutStructure *x = (VkBaseOutStructure *)p->pNext; x && cnt < 64; x = x->pNext, cnt++) {
-        if (x->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES) {
-            VkPhysicalDeviceIDProperties *id = (VkPhysicalDeviceIDProperties *)x;
-            if (!id->deviceLUIDValid) {
-                memcpy(id->deviceLUID, &luid, sizeof id->deviceLUID);
-                id->deviceNodeMask = 1;
-                id->deviceLUIDValid = VK_TRUE;
-            }
-        } else if (x->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES) {
-            VkPhysicalDeviceVulkan11Properties *v11 = (VkPhysicalDeviceVulkan11Properties *)x;
-            if (!v11->deviceLUIDValid) {
-                memcpy(v11->deviceLUID, &luid, sizeof v11->deviceLUID);
-                v11->deviceNodeMask = 1;
-                v11->deviceLUIDValid = VK_TRUE;
-            }
+        if (x->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES) id = (VkPhysicalDeviceIDProperties *)x;
+        else if (x->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES) v11 = (VkPhysicalDeviceVulkan11Properties *)x;
+    }
+    if ((!id || id->deviceLUIDValid) && (!v11 || v11->deviceLUIDValid)) return;
+    struct { DWORD lo; LONG hi; } luid = { 0x54540001u, 0 };
+    static_assert(sizeof luid == VK_LUID_SIZE, "LUID size mismatch");
+    std::vector<tt_display_adapter> adapters;
+    tt_display_adapters(adapters);
+    for (const auto &a : adapters) {
+        if (a.pci && a.ven == p->properties.vendorID && a.dev == p->properties.deviceID) {
+            luid = { a.luid_low, a.luid_high };
+            break;
         }
+    }
+    if (id && !id->deviceLUIDValid) {
+        memcpy(id->deviceLUID, &luid, sizeof id->deviceLUID);
+        id->deviceNodeMask = 1;
+        id->deviceLUIDValid = VK_TRUE;
+    }
+    if (v11 && !v11->deviceLUIDValid) {
+        memcpy(v11->deviceLUID, &luid, sizeof v11->deviceLUID);
+        v11->deviceNodeMask = 1;
+        v11->deviceLUIDValid = VK_TRUE;
     }
 }
 static VKT_WINAPI void tt_vk_special_vkGetPhysicalDeviceProperties2(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *p)
