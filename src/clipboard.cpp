@@ -54,10 +54,15 @@ tt_thread *clip_owner_thread;             /* renders delayed formats */
 DWORD clip_open_tid;
 DWORD clip_seq = 1;
 bool clip_changed;
-int clip_rendering;
+std::vector<DWORD> clip_render_tids;   /* owner threads currently inside WM_RENDERFORMAT */
 thread_local bool in_render_format;
 DWORD clip_render_all_tid;   /* the owner's thread in its WM_RENDERALLFORMATS: data it sets again is not a change */
 DWORD cur_tid() { return k32<DWORD (WINAPI *)(void)>("GetCurrentThreadId")(); }
+bool tid_is_rendering(DWORD tid)
+{
+    for (DWORD t : clip_render_tids) if (t == tid) return true;
+    return false;
+}
 bool foreign_pending; std::vector<std::string> foreign_mimes;   /* from the event thread, applied by the next call */
 
 /* ---- memory ---- */
@@ -487,16 +492,16 @@ HANDLE render_foreign(UINT fmt, const std::string &mime)
     pthread_mutex_lock(&clip_lock);
     if (!ok || !h) return nullptr;
     if (clip_seq != seq || foreign_pending) {
-        if (fmt == CF_BITMAP) g32<BOOL (WINAPI *)(HANDLE)>("DeleteObject")(h); else global_free(h);
+        global_free(h);
         return nullptr;
     }
     clip_entry *e = find(fmt);
     if (!e) {
-        if (fmt == CF_BITMAP) g32<BOOL (WINAPI *)(HANDLE)>("DeleteObject")(h); else global_free(h);
+        global_free(h);
         return nullptr;
     }
     if (e->data) {
-        if (fmt == CF_BITMAP) g32<BOOL (WINAPI *)(HANDLE)>("DeleteObject")(h); else global_free(h);
+        global_free(h);
         return e->data;
     }
     e->data = h;
@@ -515,13 +520,16 @@ HANDLE get(UINT fmt)
         }
         if (!e->data && clip_owner && !in_render_format) {   /* delayed rendering: drop clip_lock to prevent cross-thread ABBA deadlock */
             HWND owner = clip_owner;
-            clip_rendering++;
+            tt_window *ow = tt_window_get(owner);
+            DWORD owner_tid = (ow && ow->thread) ? (DWORD)ow->thread->tid : (clip_owner_thread ? (DWORD)clip_owner_thread->tid : cur_tid());
+            clip_render_tids.push_back(owner_tid);
             in_render_format = true;
             pthread_mutex_unlock(&clip_lock);
             u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW")(owner, 0x0305 /* WM_RENDERFORMAT */, fmt, 0);
             pthread_mutex_lock(&clip_lock);
             in_render_format = false;
-            clip_rendering--;
+            for (size_t i = clip_render_tids.size(); i-- > 0;)
+                if (clip_render_tids[i] == owner_tid) { clip_render_tids.erase(clip_render_tids.begin() + (long)i); break; }
             if (foreign_pending) return nullptr;
             e = find(fmt);
         }
@@ -842,7 +850,9 @@ static WINAPI BOOL tt_EmptyClipboard(void)
 static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
 {
     tt::ScopedLock l(clip_lock);
-    if (!clip_open_tid && !clip_rendering) { tt_set_last_error(1418); return nullptr; }
+    DWORD tid = cur_tid();
+    bool rendering = tid_is_rendering(tid);
+    if (!clip_open_tid && !rendering) { tt_set_last_error(1418); return nullptr; }
     if (!fmt) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return nullptr; }
     apply_foreign();
     /* a format set again replaces the old data; synthesized copies of others go */
@@ -855,7 +865,7 @@ static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
     }
     clip.push_back({ fmt, h, false, std::string() });
     clip_seq++;
-    if (!clip_rendering && (!clip_render_all_tid || clip_render_all_tid != cur_tid())) clip_changed = true;
+    if (!rendering && (!clip_render_all_tid || clip_render_all_tid != tid)) clip_changed = true;
     return h;
 }
 static WINAPI HANDLE tt_GetClipboardData(UINT fmt)

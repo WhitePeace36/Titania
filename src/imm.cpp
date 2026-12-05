@@ -358,6 +358,9 @@ static WINAPI BOOL tt_ImmSetOpenStatus(void *himc, BOOL open)
             { tt::ScopedLock l(imm_lock); cur_open = c->open; }
             tt_wl_text_input_enable(top->wl, cur_open);
         }
+    } else if (was_composing) {
+        tt::ScopedLock l(imm_lock);
+        if (c->comp.empty()) c->composing = false;
     }
     return TRUE;
 }

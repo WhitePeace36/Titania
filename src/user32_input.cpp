@@ -431,7 +431,10 @@ static void cursor_reapply_run(void *)
 void tt_user_cursor_reapply(void)
 {
     /* on a window thread of ours, not racing its SetCursor (review 104b R4) */
-    tt_window *w = pointer_window ? pointer_window : tt_window_get(active_hwnd);
+    pthread_mutex_lock(&input_state_lock);
+    tt_window *w = pointer_window;
+    pthread_mutex_unlock(&input_state_lock);
+    if (!w) w = tt_window_get(__atomic_load_n(&active_hwnd, __ATOMIC_RELAXED));
     if (!w || !tt_post_thread_call(w->thread, cursor_reapply_run, NULL)) cursor_reapply_run(NULL);
 }
 HCURSOR tt_set_cursor_internal(HCURSOR c)
@@ -478,7 +481,7 @@ static WINAPI BOOL tt_GetCursorInfo(CURSORINFO *ci)
 {
     if (!ci) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     if (ci->cbSize != sizeof *ci) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    ci->flags = show_cursor_count >= 0 ? 1 : 0; ci->hCursor = current_cursor; ci->ptScreenPos = cursor_pos; return TRUE;
+    ci->flags = show_cursor_count >= 0 ? 1 : 0; ci->hCursor = current_cursor; ci->ptScreenPos = cursor_pos_get(); return TRUE;
 }
 /* bitmaps from RT_BITMAP resources or .bmp files are real DDBs (CreateDIBitmap); icons and cursors are
  * stock handles for now */

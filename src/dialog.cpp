@@ -502,7 +502,7 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
         /* FALSE: the procedure set the focus itself; it is the control activation restores (bug: the
          * first tab stop got it back when the dialog was shown: MessageBox's MB_DEFBUTTON2 lost) */
         HWND f = get_focus();
-        if (f && is_child(h, f)) d->focus = f;
+        if (f && is_child(h, f) && (d = info(h))) d->focus = f;
     }
     if (!is_window(h) || !(d = info(h))) return nullptr;
     if (show && !d->ended) show_window(h, 5 /* SW_SHOW */);
@@ -542,12 +542,14 @@ INT_PTR modal_loop(HWND h, HWND owner)
         if (!IsDialogMessageW_(h, &m)) { TranslateMessage_(&m); DispatchMessageW_(&m); }
     }
     INT_PTR r = -1;
+    HWND reenable = nullptr;
     if ((d = info(h))) {
         r = d->ended ? d->result : -1;
-        if (d->owner_disabled) { enable_window(d->owner, true); d->owner_disabled = false; disabled_owner = nullptr; }
+        if (d->owner_disabled) { reenable = d->owner; d->owner_disabled = false; disabled_owner = nullptr; }
     } else if (disabled_owner && is_window(disabled_owner)) {
-        enable_window(disabled_owner, true);
+        reenable = disabled_owner;
     }
+    if (reenable) enable_window(reenable, true);
     if (is_window(h)) destroy_window(h);
     return r;
 }
@@ -643,10 +645,14 @@ static WINAPI BOOL tt_EndDialog(HWND h, INT_PTR result)
     if (!d) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }      /* not a dialog */
     d->result = result;
     d->ended = true;
-    if (d->owner_disabled) { enable_window(d->owner, true); d->owner_disabled = false; }   /* before hiding: focus returns to the owner */
-    show_window(h, 0 /* SW_HIDE */);
-    FN("user32", BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM), PostMessageW);
-    PostMessageW_(h, 0 /* WM_NULL: wake the modal loop */, 0, 0);
+    HWND reenable = nullptr;
+    if (d->owner_disabled) { reenable = d->owner; d->owner_disabled = false; }   /* before hiding: focus returns to the owner */
+    if (reenable) enable_window(reenable, true);
+    if (is_window(h)) {
+        show_window(h, 0 /* SW_HIDE */);
+        FN("user32", BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM), PostMessageW);
+        PostMessageW_(h, 0 /* WM_NULL: wake the modal loop */, 0, 0);
+    }
     return TRUE;
 }
 

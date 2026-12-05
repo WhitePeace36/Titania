@@ -98,7 +98,7 @@ bool tt_user32::drag_by_setwindowpos(tt_window *w)
 {
     if (!w->wl || (tt_is_child(w))) return false;
     if (drag_capture) return tt_wl_grab_active(w->wl);   /* moves queued before the compositor took over */
-    if (!(key_state[1] & 0x80)) return false;
+    if (!(__atomic_load_n(&key_state[1], __ATOMIC_RELAXED) & 0x80)) return false;
     tt_window *c = tt_window_get(capture_hwnd);
     if (!c || top_window(c) != w || tt_wl_grab_active(w->wl)) return false;
     if (!tt_wl_begin_grab(w->wl, 0)) return false;
@@ -184,7 +184,7 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp
         tt_nc_key(h, m, wp, lp);
         return 0;
     case WM_SYSKEYUP: case WM_SYSCHAR:
-        if (m == WM_SYSKEYUP && wp == 0x79 /* VK_F10 */ && (key_state[0x10] & 0x80)) { send_message(h, 0x007B /* WM_CONTEXTMENU */, (WPARAM)h, (LPARAM)-1); return 0; }   /* Shift+F10 */
+        if (m == WM_SYSKEYUP && wp == 0x79 /* VK_F10 */ && (__atomic_load_n(&key_state[0x10], __ATOMIC_RELAXED) & 0x80)) { send_message(h, 0x007B /* WM_CONTEXTMENU */, (WPARAM)h, (LPARAM)-1); return 0; }   /* Shift+F10 */
         tt_nc_key(h, m, wp, lp);   /* Alt, F10 and Alt+letter open the menu bar */
         return 0;
     case WM_KEYUP:   /* the context menu key */
@@ -679,7 +679,7 @@ void tt_user32::set_key_state(uint8_t vk, bool down)
 static bool key_is_sys(uint8_t vk, bool down)
 {
     uint8_t g = generic_vk(vk);
-    bool alt = key_state[0x12] & 0x80, ctrl = key_state[0x11] & 0x80, sys;
+    bool alt = (__atomic_load_n(&key_state[0x12], __ATOMIC_RELAXED) & 0x80) != 0, ctrl = (__atomic_load_n(&key_state[0x11], __ATOMIC_RELAXED) & 0x80) != 0, sys;
     if (g == 0x12) {
         if (down) { sys = !ctrl; if (sys) alt_alone = true; }
         else { sys = alt_alone; alt_alone = false; }
@@ -695,7 +695,7 @@ static bool key_is_sys(uint8_t vk, bool down)
 static void post_key_msg(tt_window *w, uint8_t vk, uint8_t scan, bool ext, bool down, bool was, bool sys, uint64_t xc)
 {
     if (!w || raw_nolegacy(raw_kbd_rt)) return;
-    bool alt = key_state[0x12] & 0x80;
+    bool alt = (__atomic_load_n(&key_state[0x12], __ATOMIC_RELAXED) & 0x80) != 0;
     LPARAM lp = 1 | ((LPARAM)scan << 16) | ((LPARAM)ext << 24) | ((LPARAM)(alt ? 1 : 0) << 29) | ((LPARAM)(was ? 1 : 0) << 30) | ((LPARAM)(down ? 0 : 1) << 31);
     UINT km = down ? (sys ? WM_SYSKEYDOWN : WM_KEYDOWN) : (sys ? WM_SYSKEYUP : WM_KEYUP);
     if (tt_xembed_route_key(focus_hwnd, km, generic_vk(vk), lp, xc)) return;   /* the focus is in a child of another process */
@@ -718,10 +718,12 @@ void tt_user32::post_raw_key(uint8_t scan, bool ext, uint8_t vk, bool down)
 static uint64_t key_chars(uint32_t evdev, uint8_t vk, uint32_t utf32, bool sys)
 {
     WCHAR c[2]; bool dead = false;
-    int n = tt_kbd_key_chars(NULL, evdev, vk, key_state, c, &dead);
+    uint8_t ksnap[256];
+    for (int i = 0; i < 256; i++) ksnap[i] = __atomic_load_n(&key_state[i], __ATOMIC_RELAXED);
+    int n = tt_kbd_key_chars(NULL, evdev, vk, ksnap, c, &dead);
     if (n < 0) {   /* no keymap at all: the compositor's character */
         n = 0;
-        if (utf32 && utf32 != 0x7F && !((key_state[0x11] & 0x80) && utf32 >= 0x20)) {
+        if (utf32 && utf32 != 0x7F && !((ksnap[0x11] & 0x80) && utf32 >= 0x20)) {
             if (utf32 >= 0x10000) { c[0] = (WCHAR)(0xD800 + ((utf32 - 0x10000) >> 10)); c[1] = (WCHAR)(0xDC00 + ((utf32 - 0x10000) & 0x3FF)); n = 2; }
             else { c[0] = (WCHAR)utf32; n = 1; }
         }
@@ -769,10 +771,10 @@ static int hotkey_count;   /* read without the lock: no registrations, no lookup
 static UINT current_mods(void)
 {
     UINT m = 0;
-    if (key_state[0x12] & 0x80) m |= MOD_ALT_;
-    if (key_state[0x11] & 0x80) m |= MOD_CONTROL_;
-    if (key_state[0x10] & 0x80) m |= MOD_SHIFT_;
-    if ((key_state[0x5B] | key_state[0x5C]) & 0x80) m |= MOD_WIN_;
+    if (__atomic_load_n(&key_state[0x12], __ATOMIC_RELAXED) & 0x80) m |= MOD_ALT_;
+    if (__atomic_load_n(&key_state[0x11], __ATOMIC_RELAXED) & 0x80) m |= MOD_CONTROL_;
+    if (__atomic_load_n(&key_state[0x10], __ATOMIC_RELAXED) & 0x80) m |= MOD_SHIFT_;
+    if ((__atomic_load_n(&key_state[0x5B], __ATOMIC_RELAXED) | __atomic_load_n(&key_state[0x5C], __ATOMIC_RELAXED)) & 0x80) m |= MOD_WIN_;
     return m;
 }
 /* Hot keys of threads that have ended go with them, as on Windows (review F3: a thread's hot keys stayed
@@ -865,7 +867,7 @@ void tt_user32::key_input(tt_window *w, uint32_t evdev, bool down, uint32_t utf3
     uint8_t scan; bool ext;
     if (!tt_kbd_scan(evdev, &scan, &ext)) return;
     uint8_t vk = force_vk ? force_vk : tt_kbd_vk(NULL, evdev);
-    if (uint8_t nav = tt_kbd_numpad_nav(evdev)) if (!force_vk && !(key_state[0x90] & 1)) vk = nav;   /* the keypad without Num Lock */
+    if (uint8_t nav = tt_kbd_numpad_nav(evdev)) if (!force_vk && !(__atomic_load_n(&key_state[0x90], __ATOMIC_RELAXED) & 1)) vk = nav;   /* the keypad without Num Lock */
     /* keyboard messages go to the focus window (a dialog's control, a combo box's field), the
      * active window when nothing has the focus */
     if (tt_window *f = tt_window_get(focus_hwnd)) w = f;
@@ -874,7 +876,7 @@ void tt_user32::key_input(tt_window *w, uint32_t evdev, bool down, uint32_t utf3
      * is held. That Ctrl is a key event of its own: DirectInput reports DIK_LCONTROL and raw input
      * a WM_INPUT for it, before the right Alt (bug: only the window messages had it) */
     if (vk == 0xA5 && (down ? tt_kbd_altgr(NULL) : altgr_ctrl)) {
-        bool cwas = key_state[0xA2] & 0x80;
+        bool cwas = (__atomic_load_n(&key_state[0xA2], __ATOMIC_RELAXED) & 0x80) != 0;
         if (!repeat) tt_dinput_keyboard(0x1D, down);
         set_key_state(0xA2, down);
         altgr_ctrl = down;
@@ -883,7 +885,7 @@ void tt_user32::key_input(tt_window *w, uint32_t evdev, bool down, uint32_t utf3
     }
     if (!repeat) tt_dinput_keyboard(scan | (ext ? 0x80u : 0u), down);   /* DIK codes are scan codes, 0x80 = extended */
     if (!vk) return;
-    bool was = key_state[vk] & 0x80;
+    bool was = (__atomic_load_n(&key_state[vk], __ATOMIC_RELAXED) & 0x80) != 0;
     set_key_state(vk, down);
     if (raw_on(raw_kbd_rt)) post_raw_key(scan, ext, generic_vk(vk), down);
     bool sys = key_is_sys(vk, down);   /* also for an eaten hot key: Alt was not pressed alone */

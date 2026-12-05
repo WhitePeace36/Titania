@@ -396,8 +396,8 @@ struct FontFile final : tt::Com<FontFile, IDWriteFontFile> {
         if (!loader || loader->CreateStreamFromKey(key.data(), (UINT32)key.size(), &s) || !s) return nullptr;
         UINT64 size = 0; const void *p = NULL; void *ctx = NULL;
         std::vector<uint8_t> bytes;
-        if (!s->GetFileSize(&size) && size && !s->ReadFileFragment(&p, 0, size, &ctx) && p) {
-            bytes.assign((const uint8_t *)p, (const uint8_t *)p + size);
+        if (!s->GetFileSize(&size) && size && size <= (UINT64)INT32_MAX && !s->ReadFileFragment(&p, 0, size, &ctx) && p) {
+            bytes.assign((const uint8_t *)p, (const uint8_t *)p + (size_t)size);
             s->ReleaseFileFragment(ctx);
         }
         s->Release();
@@ -441,8 +441,8 @@ std::shared_ptr<FaceData> open_font_file_face(IDWriteFontFile *file, int index)
     if (hr || !s) return nullptr;
     UINT64 size = 0; const void *p = NULL; void *ctx = NULL;
     std::vector<uint8_t> bytes;
-    if (!s->GetFileSize(&size) && size && !s->ReadFileFragment(&p, 0, size, &ctx) && p) {
-        bytes.assign((const uint8_t *)p, (const uint8_t *)p + size);
+    if (!s->GetFileSize(&size) && size && size <= (UINT64)INT32_MAX && !s->ReadFileFragment(&p, 0, size, &ctx) && p) {
+        bytes.assign((const uint8_t *)p, (const uint8_t *)p + (size_t)size);
         s->ReleaseFileFragment(ctx);
     }
     s->Release();
@@ -1036,7 +1036,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory_> {
             if (en->GetCurrentFontFile(&file) || !file) continue;
             auto ff = as_font_file(file);
             BOOL ok = FALSE; int ft = 0, fct = 0; UINT32 faces = 0;
-            file->Analyze(&ok, &ft, &fct, &faces);
+            if (file->Analyze(&ok, &ft, &fct, &faces) < 0) ok = FALSE;
             for (UINT32 i = 0; ok && i < faces; i++) {
                 auto d = open_font_file_face(file, (int)i);
                 if (!d) continue;

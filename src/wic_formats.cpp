@@ -279,9 +279,12 @@ public:
         }
         if (!has_alpha)   /* the AND mask: set bits are transparent */
             for (UINT y = 0; y < h; y++) {
-                if (astride && (uint64_t)(h - 1 - y) > (UINT64_MAX - ao) / astride) break;
-                uint64_t ro = ao + (uint64_t)(h - 1 - y) * astride;
                 BYTE *o = dst + (size_t)y * stride;
+                if (astride && (uint64_t)(h - 1 - y) > (UINT64_MAX - ao) / astride) {
+                    for (UINT x = 0; x < w; x++) o[4 * x + 3] = 255;
+                    continue;
+                }
+                uint64_t ro = ao + (uint64_t)(h - 1 - y) * astride;
                 for (UINT x = 0; x < w; x++) {
                     bool t = ro < n && (uint64_t)(x / 8) < n - ro && ((d[ro + x / 8] >> (7 - (x & 7))) & 1);
                     if (t) { o[4 * x] = o[4 * x + 1] = o[4 * x + 2] = 0; o[4 * x + 3] = 0; }

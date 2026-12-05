@@ -453,6 +453,8 @@ int list_col_width(listview *v)
                 if (tw > w) w = tw;
             }
             g.select(of);
+        } else {
+            can_cache = false;
         }
     }
     int res = w + small_w(v) + state_w(v) + 12;
@@ -737,7 +739,7 @@ int insert_item(listview *v, const LVITEMW_ *li, bool ansi)
     }
     v->items.insert(v->items.begin() + at, it);
     if (v->cached_list_cx >= 0) {
-        if (it.cb || (at < 2000 && v->items.size() > 2000)) v->cached_list_cx = -1;
+        if (!v->redraw || it.cb || (at < 2000 && v->items.size() > 2000)) v->cached_list_cx = -1;
         else if (at < 2000) {
             int cw = string_width(v->hwnd, v->font, it.text) + small_w(v) + state_w(v) + 12;
             if (cw > v->cached_list_cx) v->cached_list_cx = cw;
@@ -1229,6 +1231,7 @@ bool sort_items(listview *v, compare_t cmp, LPARAM data, bool by_index)
     std::vector<lv_item> sorted; sorted.reserve(idx.size());
     for (int k : idx) sorted.push_back(std::move(v->items[(size_t)k]));
     v->items.swap(sorted);
+    if (v->items.size() > 2000) v->cached_list_cx = -1;
     v->focus = -1;
     for (size_t k = 0; k < v->items.size(); k++) if (v->items[k].state & LVIS_FOCUSED) v->focus = (int)k;
     v->mark = v->focus;

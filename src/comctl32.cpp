@@ -66,13 +66,15 @@ static WINAPI void tt_InitMUILanguage(WORD lang) { (void)lang; }
 /* ================================================================== subclassing */
 
 namespace {
+enum ChainState : uint8_t { CHAIN_INSTALLING, CHAIN_INSTALLED, CHAIN_UNINSTALLING };
 struct subclass { SUBCLASSPROC_ proc; UINT_PTR id; DWORD_PTR ref; bool removed; };
 struct subclass_chain {
     WNDPROC_ original = NULL;
     std::vector<subclass> procs;   /* procs.back() runs first */
     bool ansi = false;             /* the window's kind before subclassing */
-    bool installed = false;        /* true once SetWindowLongPtr has installed subclass_wndproc */
+    ChainState state = CHAIN_INSTALLING;
     bool pending_uninstall = false;
+    bool destroyed = false;        /* WM_NCDESTROY observed: never cancel pending uninstall */
     uint32_t active_calls = 0;     /* in-flight subclass_wndproc invocations holding procs indices */
 };
 pthread_mutex_t sub_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -113,25 +115,33 @@ LRESULT call_chain(const std::shared_ptr<subclass_chain> &c, HWND h, int level, 
 static WINAPI LRESULT subclass_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
 {
     std::shared_ptr<subclass_chain> c;
+    WNDPROC_ passthrough = NULL;
     int top = -1;
     {
         tt::ScopedLock lk(sub_lock);
         while (chains) {
             auto it = chains->find(h);
             if (it == chains->end()) break;
-            if (!it->second->installed) { pthread_cond_wait(&sub_cond, &sub_lock); continue; }
+            if (it->second->state == CHAIN_INSTALLING) { pthread_cond_wait(&sub_cond, &sub_lock); continue; }
+            if (it->second->state == CHAIN_UNINSTALLING) { passthrough = it->second->original; break; }
             c = it->second;
             c->active_calls++;
             top = (int)c->procs.size() - 1;
             break;
         }
     }
-    if (!c) return 0;
+    if (!c) {
+        if (!passthrough) return 0;
+        typedef LRESULT (WINAPI *cwp_t)(WNDPROC_, HWND, UINT, WPARAM, LPARAM);
+        static void *cwp_slot_; cwp_t const cwp = (cwp_t)tt_cached_builtin(&cwp_slot_, "user32", "CallWindowProcW");
+        return cwp(passthrough, h, msg, w, l);
+    }
     LRESULT r = call_chain(c, h, top, msg, w, l);
     WNDPROC_ orig = NULL; bool ansi = false, do_restore = false;
     {
         tt::ScopedLock lk(sub_lock);
         if (msg == 0x0082 /* WM_NCDESTROY */) {
+            c->destroyed = true;
             c->pending_uninstall = true;
             for (subclass &s : c->procs) s.removed = true;
         }
@@ -141,15 +151,23 @@ static WINAPI LRESULT subclass_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
             if (c->pending_uninstall || v.empty()) {
                 if (chains) {
                     auto it = chains->find(h);
-                    if (it != chains->end() && it->second == c) {
-                        chains->erase(it);
+                    if (it != chains->end() && it->second == c && c->state == CHAIN_INSTALLED) {
+                        c->state = CHAIN_UNINSTALLING;
                         orig = c->original; ansi = c->ansi; do_restore = true;
                     }
                 }
             }
         }
     }
-    if (do_restore) restore_wndproc(h, orig, ansi);
+    if (do_restore) {
+        restore_wndproc(h, orig, ansi);
+        tt::ScopedLock lk(sub_lock);
+        if (chains) {
+            auto it = chains->find(h);
+            if (it != chains->end() && it->second == c) chains->erase(it);
+        }
+        pthread_cond_broadcast(&sub_cond);
+    }
     return r;
 }
 static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id, DWORD_PTR ref)
@@ -167,9 +185,9 @@ static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
                 (*chains)[h] = fresh;
                 break;
             }
-            if (!it->second->installed) { pthread_cond_wait(&sub_cond, &sub_lock); continue; }
+            if (it->second->state != CHAIN_INSTALLED) { pthread_cond_wait(&sub_cond, &sub_lock); continue; }
             auto &c = it->second;
-            c->pending_uninstall = false;
+            if (!c->destroyed) c->pending_uninstall = false;
             for (subclass &s : c->procs) if (!s.removed && s.proc == proc && s.id == id) { s.ref = ref; return TRUE; }   /* update the data */
             c->procs.push_back({ proc, id, ref, false });
             return TRUE;
@@ -184,7 +202,7 @@ static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
     WNDPROC_ orig = (WNDPROC_)(ansi ? swla : swl)(h, -4 /* GWLP_WNDPROC */, (LONG_PTR)subclass_wndproc);
     {
         tt::ScopedLock lk(sub_lock);
-        if (!orig) {
+        if (!orig || orig == subclass_wndproc) {
             auto it = chains->find(h);
             if (it != chains->end() && it->second == fresh) chains->erase(it);
             pthread_cond_broadcast(&sub_cond);
@@ -192,7 +210,7 @@ static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
         }
         fresh->ansi = ansi;
         fresh->original = orig;
-        fresh->installed = true;
+        fresh->state = CHAIN_INSTALLED;
         pthread_cond_broadcast(&sub_cond);
     }
     return TRUE;
@@ -201,26 +219,29 @@ static WINAPI BOOL tt_GetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
 {
     tt::ScopedLock lk(sub_lock);
     if (!chains) return FALSE;
-    auto it = chains->find(h);
-    if (it == chains->end()) return FALSE;
-    for (subclass &s : it->second->procs) if (!s.removed && s.proc == proc && s.id == id) { if (ref) *ref = s.ref; return TRUE; }
-    return FALSE;
+    for (;;) {
+        auto it = chains->find(h);
+        if (it == chains->end()) return FALSE;
+        if (it->second->state != CHAIN_INSTALLED) { pthread_cond_wait(&sub_cond, &sub_lock); continue; }
+        for (subclass &s : it->second->procs) if (!s.removed && s.proc == proc && s.id == id) { if (ref) *ref = s.ref; return TRUE; }
+        return FALSE;
+    }
 }
 static WINAPI BOOL tt_RemoveWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id)
 {
     bool found = false, do_restore = false;
     WNDPROC_ orig = NULL; bool ansi = false;
+    std::shared_ptr<subclass_chain> c;
     {
         tt::ScopedLock lk(sub_lock);
         if (!chains) return FALSE;
         auto it = chains->find(h);
-        if (it == chains->end()) return FALSE;
-        while (!it->second->installed) {
+        while (it != chains->end() && it->second->state != CHAIN_INSTALLED) {
             pthread_cond_wait(&sub_cond, &sub_lock);
             it = chains->find(h);
-            if (it == chains->end()) return FALSE;
         }
-        auto &c = it->second;
+        if (it == chains->end()) return FALSE;
+        c = it->second;
         auto &v = c->procs;
         for (size_t i = 0; i < v.size(); i++) {
             if (!v[i].removed && v[i].proc == proc && v[i].id == id) {
@@ -241,23 +262,36 @@ static WINAPI BOOL tt_RemoveWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR 
                 if (c->active_calls > 0) {
                     c->pending_uninstall = true;
                 } else {
+                    c->state = CHAIN_UNINSTALLING;
                     orig = c->original; ansi = c->ansi; do_restore = true;
-                    chains->erase(it);
                 }
             }
         }
     }
-    if (do_restore) restore_wndproc(h, orig, ansi);
+    if (do_restore) {
+        restore_wndproc(h, orig, ansi);
+        tt::ScopedLock lk(sub_lock);
+        if (chains) {
+            auto it = chains->find(h);
+            if (it != chains->end() && it->second == c) chains->erase(it);
+        }
+        pthread_cond_broadcast(&sub_cond);
+    }
     return found;
 }
 static WINAPI LRESULT tt_DefSubclassProc(HWND h, UINT msg, WPARAM w, LPARAM l)
 {
-    for (auto it = running.rbegin(); it != running.rend(); ++it)
-        if (it->hwnd == h) return call_chain(it->chain, h, it->level - 1, msg, w, l);
+    for (auto it = running.rbegin(); it != running.rend(); ++it) {
+        if (it->hwnd == h) {
+            std::shared_ptr<subclass_chain> c = it->chain;
+            int next_level = it->level - 1;
+            return call_chain(c, h, next_level, msg, w, l);
+        }
+    }
     std::shared_ptr<subclass_chain> c;
     {
         tt::ScopedLock lk(sub_lock);
-        if (chains) { auto it = chains->find(h); if (it != chains->end() && it->second->installed) c = it->second; }
+        if (chains) { auto it = chains->find(h); if (it != chains->end() && it->second->state != CHAIN_INSTALLING) c = it->second; }
     }
     return c ? call_chain(c, h, -1, msg, w, l) : 0;
 }

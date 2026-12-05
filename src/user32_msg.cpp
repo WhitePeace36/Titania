@@ -736,7 +736,8 @@ WINAPI BOOL tt_user32::tt_TranslateMessage(const MSG *m)
     } else if ((m->wParam & 0xFFFF) == 0xE7 /* VK_PACKET */) {
         if ((m->wParam >> 16) & 0xFFFF) { c[0] = (WCHAR)(m->wParam >> 16); n = 1; }   /* a program's VK_PACKET: the character in the high word */
     } else {
-        BYTE st[256]; memcpy(st, key_state, sizeof st);
+        BYTE st[256];
+        for (int i = 0; i < 256; i++) st[i] = __atomic_load_n(&key_state[i], __ATOMIC_RELAXED);
         WCHAR b[4];
         int r = tt_ToUnicodeEx((UINT)(m->wParam & 0xFF), (UINT)((m->lParam >> 16) & 0xFF), st, b, 4, 0, NULL);
         if (r < 0) { c[0] = b[0]; n = 1; dead = true; }

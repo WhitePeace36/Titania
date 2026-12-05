@@ -246,11 +246,6 @@ static void delete_notify_item(HWND hw, HWND par, UINT id, bool od, int i, ULONG
     DELETEITEMSTRUCT_ di = { ODT_LISTBOX, id, (UINT)i, hw, data };
     send(par, 0x002D /* WM_DELETEITEM */, id, (LPARAM)&di);
 }
-static void delete_notify(listbox *b, int i)
-{
-    if (!b->parent || i < 0 || i >= (int)b->items.size()) return;
-    delete_notify_item(b->hwnd, b->parent, b->id, owner_draw(b), i, b->items[i].data);
-}
 static int insert(listbox *b, int at, LPARAM lp, bool sorted)
 {
     lb_item it;
@@ -387,13 +382,14 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
     case 0x0182: {                                                                 /* LB_DELETESTRING */
         int idx = (int)wp;
         if (!valid || idx >= (int)b->items.size()) return LB_ERR;
-        delete_notify(b, idx);
-        if (!lb_alive(b->hwnd, b)) return LB_ERR;
-        if (idx >= (int)b->items.size()) return (LRESULT)b->items.size();
+        HWND hw = b->hwnd, par = b->parent; UINT id = b->id; bool od = owner_draw(b);
+        ULONG_PTR data = b->items[(size_t)idx].data;
         b->items.erase(b->items.begin() + idx);
         if (b->cur == idx) b->cur = -1; else if (b->cur > idx) b->cur--;
         if (b->caret >= idx && b->caret > 0) b->caret--;
         if (b->anchor >= (int)b->items.size()) b->anchor = (int)b->items.size() - 1;
+        delete_notify_item(hw, par, id, od, idx, data);
+        if (!lb_alive(hw, b)) return LB_ERR;
         set_top(b, b->top);
         redraw(b);
         return (LRESULT)b->items.size();

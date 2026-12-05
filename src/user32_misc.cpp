@@ -557,7 +557,9 @@ void tt_user32::sync_toplevel(tt_window *w)
         w->wl = NULL;
         w->wl_parked = false;   /* (a surface made later is shown and hidden again: review 107 R2-L3) */
         if (wl_focus_hwnd == w->hwnd) __atomic_store_n(&wl_focus_hwnd, (HWND)NULL, __ATOMIC_RELAXED);
+        pthread_mutex_lock(&input_state_lock);
         if (pointer_window == w) pointer_window = NULL;   /* no leave event comes for the surface that went */
+        pthread_mutex_unlock(&input_state_lock);
     } else if (!embedded && w->wl && w->wl_parked && (!w->parent || foreign)) {   /* a top-level window again: its kept surface maps again
                                                                                   * (not under a window of its own process: stays parked, R2-L4) */
         w->wl_parked = false;
@@ -622,12 +624,17 @@ void tt_user_xembed_input(HWND eh, const tt_xp_msg *m)
     if (msg < WM_MOUSEMOVE || msg > 0x020E) return;
     WPARAM wp = (WPARAM)m->flags;
     static const struct { WPARAM mk; uint8_t vk; } bt[] = { { 1, 1 }, { 2, 2 }, { 0x10, 4 }, { 0x20, 5 }, { 0x40, 6 } };
-    for (auto &b : bt) { if (wp & b.mk) key_state[b.vk] |= 0x80; else key_state[b.vk] &= ~0x80; }
+    for (auto &b : bt) {
+        if (wp & b.mk) __atomic_or_fetch(&key_state[b.vk], 0x80, __ATOMIC_RELAXED);
+        else __atomic_and_fetch(&key_state[b.vk], (uint8_t)~0x80, __ATOMIC_RELAXED);
+    }
     bool wheel = msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL;
     LONG ox, oy; client_origin(e, &ox, &oy);
     ox -= e->client.left; oy -= e->client.top;   /* E's window origin on the screen */
     POINT pt = wheel ? POINT{ (int32_t)m->offset, (int32_t)m->stride } : POINT{ ox + (int32_t)m->offset, oy + (int32_t)m->stride };
+    pthread_mutex_lock(&input_state_lock);
     cursor_pos = pt; vcur_x = pt.x; vcur_y = pt.y;
+    pthread_mutex_unlock(&input_state_lock);
     if (wheel) {   /* to the focus under E, else the window under the pointer */
         tt_window *t = tt_window_get(focus_hwnd);
         if (!t || embed_root(t) != eh) t = deepest_child(e, pt);
