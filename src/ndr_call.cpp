@@ -690,17 +690,21 @@ DWORD server_call(MIDL_STUB_DESC_ const *desc, const uint8_t *types, const uint8
         Eng e(&m, M_FREE);
         c.full = FullPtr();
         if (pr.oi_flags & OI_FULL_PTR) e.full = &c.full;
+        /* walk all parameters before releasing any top-level buffer: a later parameter's
+         * size_is/length_is/switch_is expression may read an earlier [out] parameter (e.g. *count) */
         for (unsigned i = 0; i < pr.nparams && !unmarshal_failed; i++) {
             Param &p = pr.p[i];
-            if (p.attr & P_RETURN) continue;
-            if (p.attr & P_BASE) { if (c.allocated[i]) e.release(*(void **)(c.frame + p.off)); continue; }
+            if (p.attr & (P_RETURN | P_BASE)) continue;
             e.err = 0;
             do_param(e, c, p);
-            if (!c.allocated[i]) continue;
+        }
+        for (unsigned i = 0; i < pr.nparams && !unmarshal_failed; i++) {
+            Param &p = pr.p[i];
+            if ((p.attr & P_RETURN) || !c.allocated[i]) continue;
             /* bug (found by the test): [ptr] parameters with one referent were freed once per parameter */
             void *top = *(void **)(c.frame + p.off);
             bool again = false;
-            for (unsigned k = 0; k < i; k++) if (c.allocated[k] && !(pr.p[k].attr & (P_RETURN | P_BASE)) && *(void **)(c.frame + pr.p[k].off) == top) again = true;
+            for (unsigned k = 0; k < i; k++) if (c.allocated[k] && !(pr.p[k].attr & P_RETURN) && *(void **)(c.frame + pr.p[k].off) == top) again = true;
             if (!again) e.release(top);
         }
         /* context handles the call opened but never marshalled (a failed call): no association keeps them */
@@ -900,9 +904,17 @@ void *ndr::through_thunk(void *fn)
     const uint8_t *b = (const uint8_t *)fn;
     if (!b || b[0] != 0xFF || b[1] != 0x25) return fn;
 #if TT_64
-    return *(void **)(b + 6 + *(const int32_t *)(b + 2));
+    int32_t disp;
+    memcpy(&disp, b + 2, sizeof disp);
+    void *target;
+    memcpy(&target, b + 6 + disp, sizeof target);
+    return target;
 #else
-    return **(void ***)(b + 2);
+    void **slot;
+    memcpy(&slot, b + 2, sizeof slot);
+    void *target;
+    memcpy(&target, slot, sizeof target);
+    return target;
 #endif
 }
 
