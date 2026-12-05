@@ -2716,6 +2716,49 @@ static void test_audit_acl_fixes(void)
         SetLastError(0xdeadbeef);
         CHECK(!AddAce(a, ACL_REVISION, 0, ace, 0xFFFF0000u) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && a->AceCount == 0);
     }
+
+    /* 6. Fuzz regressions: DeleteAce rejects AclSize < sizeof(ACL), INT64_MIN conditional ACE round-trips,
+     * and non-callback ACE inheritance succeeds under _GLIBCXX_ASSERTIONS */
+    {
+        BYTE bad[16] = { 0 };
+        PACL a = (PACL)bad;
+        a->AclRevision = ACL_REVISION; a->AclSize = 4; a->AceCount = 1;
+        SetLastError(0xdeadbeef);
+        CHECK(!DeleteAce(a, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+        /* Conditional ACE with INT64_MIN literal */
+        PSECURITY_DESCRIPTOR csd = NULL;
+        ULONG csd_len = 0;
+        CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:(XA;;GR;;;WD;(@User.Val == -9223372036854775808))", SDDL_REVISION_1, &csd, &csd_len) && csd);
+        if (csd) {
+            LPWSTR back = NULL;
+            ULONG back_len = 0;
+            CHECK(ConvertSecurityDescriptorToStringSecurityDescriptorW(csd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &back, &back_len) && back);
+            if (back) {
+                CHECK(wcsstr(back, L"-9223372036854775808") != NULL);
+                LocalFree(back);
+            }
+            LocalFree(csd);
+        }
+
+        /* Inheritable non-callback ACE (tail == 0 in ace_put) applied to a new child key */
+        PSECURITY_DESCRIPTOR psd = NULL;
+        CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:(A;CI;GA;;;CO)(A;CI;KR;;;WD)", SDDL_REVISION_1, &psd, NULL) && psd);
+        if (psd) {
+            SECURITY_ATTRIBUTES sa = { sizeof sa, psd, FALSE };
+            HKEY parent = NULL, child = NULL;
+            RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaInheritTest");
+            if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaInheritTest", 0, NULL, 0, KEY_ALL_ACCESS, &sa, &parent, NULL) == 0) {
+                CHECK(RegCreateKeyExW(parent, L"Child", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &child, NULL) == 0 && child);
+                if (child) RegCloseKey(child);
+                RegCloseKey(parent);
+            }
+            RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaInheritTest");
+            LocalFree(psd);
+        }
+    }
     CloseHandle(imp);
 }
 

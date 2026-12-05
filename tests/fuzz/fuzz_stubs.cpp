@@ -9,6 +9,7 @@
 #include "fuzz_common.h"
 #include <errno.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -262,3 +263,4 @@ WEAK WINAPI void *tt_builtin_lookup_slot(void **slot, const char *dll, const cha
 }
 struct tt_com_class;
 WEAK void tt_com_register(tt_com_class *) {}
+WEAK extern "C" void __attribute__((noreturn)) tt_real_siglongjmp(struct __jmp_buf_tag *env, int val) { siglongjmp(env, val); }

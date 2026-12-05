@@ -8,6 +8,8 @@
 #define FUZZ_NO_EXPORTS
 #include "fuzz_common.h"
 #include "../../src/loader.cpp"
+#include "../../src/loader_image.cpp"
+#include "../../src/loader_api.cpp"
 #include <sys/mman.h>
 
 extern "C" int LLVMFuzzerInitialize(int *, char ***) { fuzz_init(); return 0; }

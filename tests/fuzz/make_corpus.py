@@ -299,6 +299,62 @@ try:
     put("dotnet", "apphost_bundle", b"\x01" + bytes(img) + hdr + rc)
     put("dotnet", "apphost_plain", b"\x01" + bytes(img[:0x1010]) + bytes(8) + sig + bytes(img[0x1038:]))
 
+    # ---- usrmarshal & NDR wire seeds (byte 0 = selector 0..15, byte 1 = mshctx | align<<2)
+    # 0: BSTR ("Hi")
+    bstr_hi = struct.pack("<III", 2, 4, 2) + "Hi".encode("utf-16-le")
+    put("usrmarshal", "bstr_hi", b"\x00\x00" + bstr_hi)
+    put("usrmarshal", "bstr_null", b"\x00\x00" + struct.pack("<III", 0, 0xFFFFFFFF, 0))
+    # 1: VARIANT (VT_I4, VT_BSTR, VT_DECIMAL, VT_I4|VT_BYREF)
+    put("usrmarshal", "var_i4", b"\x01\x00" + struct.pack("<IIHHHHIi", 3, 0, 3, 0, 0, 0, 3, 12345))
+    put("usrmarshal", "var_bstr", b"\x01\x00" + struct.pack("<IIHHHHII", 5, 0, 8, 0, 0, 0, 8, 1) + bstr_hi)
+    put("usrmarshal", "var_dec", b"\x01\x00" + struct.pack("<IIHHHHIIBBHIQ", 5, 0, 14, 0, 0, 0, 14, 0, 2, 0x80, 0, 0, 12345))
+    put("usrmarshal", "var_byref_i4", b"\x01\x00" + struct.pack("<IIHHHHIIi", 4, 0, 0x4003, 0, 0, 0, 0x4003, 4, -99))
+    # 2: LPSAFEARRAY (1D array of 3 VT_I4, and 1D array of 2 BSTRs)
+    sa_i4 = struct.pack("<IIHHIIIIIIiI", 1, 1, 1, 0x0080, 4, (3 << 16), 3, 3, 2, 3, 0, 3) + struct.pack("<iii", 10, 20, 30)
+    put("usrmarshal", "sa_i4", b"\x02\x00" + sa_i4)
+    sa_bstr = struct.pack("<IIHHIIIIIIiI", 1, 1, 1, 0x0180, 4, (8 << 16), 8, 2, 2, 2, 0, 2) + bstr_hi + bstr_hi
+    put("usrmarshal", "sa_bstr", b"\x02\x00" + sa_bstr)
+    # 3: HGLOBAL (remote 8 bytes)
+    put("usrmarshal", "hglobal_rem", b"\x03\x02" + struct.pack("<IIIII", 0x52746457, 1, 8, 1, 8) + b"ABCDEFGH")
+    # 4: HBITMAP (remote 2x2 32bpp = 16 bytes)
+    put("usrmarshal", "hbitmap_rem", b"\x04\x02" + struct.pack("<IIIiiiiHH", 0x52746457, 1, 16, 0, 2, 2, 8, 1, 32) + b"\x55" * 16)
+    # 5: HPALETTE (remote 2 entries)
+    put("usrmarshal", "hpalette_rem", b"\x05\x02" + struct.pack("<IIIHH", 0x52746457, 1, 2, 0x300, 2) + b"\xff\x00\x00\x00\x00\xff\x00\x00")
+    # 6: CLIPFORMAT (remote registered format "CF_FUZZ")
+    cf_name = "CF_FUZZ\0".encode("utf-16-le")
+    put("usrmarshal", "clipfmt_rem", b"\x06\x02" + struct.pack("<IIIII", 0x52746457, 0xC001, 8, 0, 8) + cf_name)
+    # 7: HWND (inproc)
+    put("usrmarshal", "hwnd_inproc", b"\x07\x03" + struct.pack("<Ii", 0x48746457, 0x1234))
+    # 8: WdtpInterfacePointer (MEOW dummy OBJREF)
+    put("usrmarshal", "iface_meow", b"\x08\x00" + struct.pack("<II", 8, 8) + b"MEOWtest")
+    # 9..15: NDR engine wire payloads
+    put("usrmarshal", "ndr_bogus_struct", b"\x09\x00" + struct.pack("<IIII", 42, 1, 2, 0) + bstr_hi + struct.pack("<III", 3, 0, 3) + "ab\0".encode("utf-16-le"))
+    put("usrmarshal", "ndr_cstruct", b"\x0a\x00" + struct.pack("<IIIIII", 1, 3, 3, 100, 200, 300))
+    put("usrmarshal", "ndr_cvarray", b"\x0b\x00" + struct.pack("<IIIIhhh", 1, 4, 0, 3, 1, 2, 3))
+    put("usrmarshal", "ndr_union_str", b"\x0d\x00" + struct.pack("<IIIII", 2, 1, 4, 0, 4) + b"xyz\0")
+    put("usrmarshal", "ndr_fp_list", b"\x0e\x00" + struct.pack("<IiIIiI", 1, 10, 2, 20, 1, 0))
+    put("usrmarshal", "ndr_range_sa", b"\x0f\x00" + struct.pack("<I", 500) + sa_i4 + struct.pack("<II", 0, 4) + b"abc\0")
+
+    # ---- security_sd seeds (byte 0 = mode 0..7, byte 1 = flags)
+    for i, sddl in enumerate([
+        "O:BAG:SYD:(A;;GA;;;SY)(A;;GA;;;BA)(D;;GW;;;WD)(A;OICI;FRFX;;;AU)",
+        "O:S-1-5-21-1-2-3-500G:BUD:P(A;;FA;;;CO)(A;;KR;;;OW)(XA;;GR;;;WD;(WIN://SYSAPPID Contains \"app\"))",
+        "D:AI(OA;CI;RPWP;11223344-5566-7788-0102-030405060708;;BA)S:(ML;;NW;;;LW)(AU;SAFA;FA;;;WD)",
+        "D:NO_ACCESS_CONTROL",
+    ]):
+        put("security_sd", "sddl_%d" % i, bytes([0, 0x1F]) + sddl.encode())
+    # Self-relative binary SD: header(20) + owner(S-1-1-0, 12B) + group(S-1-5-18, 12B) + DACL(28B: 1 allow ACE for WD)
+    sid_wd = struct.pack("<BBBBBBBBI", 1, 1, 0, 0, 0, 0, 0, 1, 0)
+    sid_sy = struct.pack("<BBBBBBBBI", 1, 1, 0, 0, 0, 0, 0, 5, 18)
+    ace_wd = struct.pack("<BBHI", 0, 0, 8 + len(sid_wd), 0x1F01FF) + sid_wd
+    dacl_wd = struct.pack("<BBHHH", 2, 0, 8 + len(ace_wd), 1, 0) + ace_wd
+    sd_bin = struct.pack("<BBHIIII", 1, 0, 0x8004, 20, 20 + len(sid_wd), 0, 20 + len(sid_wd) + len(sid_sy)) + sid_wd + sid_sy + dacl_wd
+    put("security_sd", "sd_bin", b"\x01\x1f" + sd_bin)
+    put("security_sd", "acl_bin", b"\x02\x00" + dacl_wd)
+    put("security_sd", "cond_expr", b"\x03\x00" + b"(@User.Dept == \"Eng\" && !(Member_of {SID(BA), SID(WD)}))")
+    put("security_sd", "sid_str", b"\x04\x00" + b"S-1-5-21-3623811015-3361044348-30300820-1013")
+    put("security_sd", "sd_abs", b"\x06\x0f" + dacl_wd + dacl_wd)
+
     # ---- PE: a small DLL with exports (one forwarded), imports, relocations and resources
     try:
         src, rc = os.path.join(tmp, "d.c"), os.path.join(tmp, "d.rc")

@@ -870,6 +870,52 @@ static void test_usrmarshal_audit(void)
         SafeArrayDestroy(sa);
         CHECK(obj.refs == 1);
     }
+
+    /* Fuzz regressions: NULL wire buffer raises RPC_X_BAD_STUB_DATA (no NULL deref) */
+    {
+        BSTR b = NULL;
+        VARIANT v; VariantInit(&v);
+        SAFEARRAY *sa = NULL;
+        HGLOBAL hg = NULL;
+        HBITMAP hb = NULL;
+        HPALETTE hp = NULL;
+        sm.BufferStart = NULL; sm.BufferEnd = NULL;
+        EXPECT_RAISE(RPC_X_BAD_STUB_DATA, BSTR_UserUnmarshal(&cb.Flags, NULL, &b));
+        EXPECT_RAISE(RPC_X_BAD_STUB_DATA, VARIANT_UserUnmarshal(&cb.Flags, NULL, &v));
+        EXPECT_RAISE(RPC_X_BAD_STUB_DATA, LPSAFEARRAY_UserUnmarshal(&cb.Flags, NULL, &sa));
+        EXPECT_RAISE(RPC_X_BAD_STUB_DATA, HGLOBAL_UserUnmarshal(&cb.Flags, NULL, &hg));
+        EXPECT_RAISE(RPC_X_BAD_STUB_DATA, HBITMAP_UserUnmarshal(&cb.Flags, NULL, &hb));
+        EXPECT_RAISE(RPC_X_BAD_STUB_DATA, HPALETTE_UserUnmarshal(&cb.Flags, NULL, &hp));
+    }
+
+    /* Fuzz regressions: HGLOBAL/HBITMAP/HPALETTE context tag must match MSHCTX (no remote handle forge or inproc leak) */
+    {
+        HGLOBAL hg = NULL;
+        HBITMAP hb = NULL;
+        HPALETTE hp = NULL;
+        /* WDT_REMOTE_CALL under MSHCTX_INPROC must raise RPC_S_INVALID_TAG */
+        w[0] = WDT_REMOTE_CALL; w[1] = 1; w[2] = 0; w[3] = 1; w[4] = 0;
+        cb.Flags = flags_inproc;
+        sm.BufferStart = wire; sm.BufferEnd = wire + 64;
+        EXPECT_RAISE(RPC_S_INVALID_TAG, HGLOBAL_UserUnmarshal(&cb.Flags, wire, &hg));
+        CHECK(hg == NULL);
+        EXPECT_RAISE(RPC_S_INVALID_TAG, HBITMAP_UserUnmarshal(&cb.Flags, wire, &hb));
+        CHECK(hb == NULL);
+        EXPECT_RAISE(RPC_S_INVALID_TAG, HPALETTE_UserUnmarshal(&cb.Flags, wire, &hp));
+        CHECK(hp == NULL);
+
+        /* WDT_INPROC(_64)_CALL under MSHCTX_LOCAL must raise RPC_S_INVALID_TAG */
+        cb.Flags = flags_local;
+        w[0] = sizeof(void *) == 8 ? WDT_INPROC64_CALL : WDT_INPROC_CALL;
+        w[1] = 0x12345678; w[2] = 0;
+        EXPECT_RAISE(RPC_S_INVALID_TAG, HGLOBAL_UserUnmarshal(&cb.Flags, wire, &hg));
+        CHECK(hg == NULL);
+        w[0] = WDT_INPROC_CALL;
+        EXPECT_RAISE(RPC_S_INVALID_TAG, HBITMAP_UserUnmarshal(&cb.Flags, wire, &hb));
+        CHECK(hb == NULL);
+        EXPECT_RAISE(RPC_S_INVALID_TAG, HPALETTE_UserUnmarshal(&cb.Flags, wire, &hp));
+        CHECK(hp == NULL);
+    }
 }
 
 int main(void)
