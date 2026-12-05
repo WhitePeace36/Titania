@@ -173,7 +173,10 @@ submit_res submit_locked(uint8_t opcode, int fd, uint64_t addr, unsigned len, ui
         unsigned tail = *R.sq_tail;
         if (tail - __atomic_load_n(R.sq_head, __ATOMIC_ACQUIRE) >= R.sq_entries) {
             pthread_mutex_unlock(&lock);
-            if (reaper_cqes) drain_cqes(*reaper_cqes);
+            if (reaper_cqes) {
+                (void)syscall(SYS_io_uring_enter, R.fd, 0, 0, IORING_ENTER_GETEVENTS, NULL, 0);
+                drain_cqes(*reaper_cqes);
+            }
             usleep(50);
             pthread_mutex_lock(&lock);
             continue;
@@ -186,9 +189,9 @@ submit_res submit_locked(uint8_t opcode, int fd, uint64_t addr, unsigned len, ui
         R.sq_array[idx] = idx;
         __atomic_store_n(R.sq_tail, tail + 1, __ATOMIC_RELEASE);
         int r = (int)syscall(SYS_io_uring_enter, R.fd, 1, 0, 0, NULL, 0);
-        if (r >= 0) return SUBMIT_OK;
-        int err = errno;
-        if (__atomic_load_n(R.sq_head, __ATOMIC_ACQUIRE) != tail) return SUBMIT_OK;   /* kernel already consumed it */
+        if (r > 0) return SUBMIT_OK;
+        int err = r < 0 ? errno : EAGAIN;
+        if (__atomic_load_n(R.sq_head, __ATOMIC_ACQUIRE) == tail + 1) return SUBMIT_OK;   /* kernel already consumed it */
         memset(s, 0, sizeof *s);
         s->opcode = IORING_OP_NOP;
         s->user_data = 0;
@@ -196,7 +199,10 @@ submit_res submit_locked(uint8_t opcode, int fd, uint64_t addr, unsigned len, ui
         if (err == EINTR) continue;
         if (err == EAGAIN || err == EBUSY) {   /* out of kernel resources: drop lock so completions can drain */
             pthread_mutex_unlock(&lock);
-            if (reaper_cqes) drain_cqes(*reaper_cqes);
+            if (reaper_cqes) {
+                (void)syscall(SYS_io_uring_enter, R.fd, 0, 0, IORING_ENTER_GETEVENTS, NULL, 0);
+                drain_cqes(*reaper_cqes);
+            }
             usleep(50);
             pthread_mutex_lock(&lock);
             continue;
