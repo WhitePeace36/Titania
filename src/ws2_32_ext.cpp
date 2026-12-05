@@ -39,6 +39,7 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
     if (r.s->state == ST_LISTENING) { set_wsa(WSAEINVAL); return FALSE; }
     if (unbound(r.fd)) { set_wsa(WSAEINVAL); return FALSE; }   /* ConnectEx needs a bound socket */
     if (!ov) { set_wsa(ERROR_INVALID_PARAMETER); return FALSE; }   /* bug: WSAEFAULT */
+    if (!user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
     if (r.s->state == ST_CONNECTED) { set_wsa(WSAEISCONN); return FALSE; }
     sockaddr_storage ss; socklen_t n = addr_in(name, namelen, &ss);
     int rc;
@@ -55,10 +56,12 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
 static int submit_pending(tt_sock *s, sock_op *op)
 {
     WSAOV *ov = op->ov;
-    ov->InternalHigh = 0;
-    __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
+    if (!user_writable(ov, sizeof *ov)) { discard(op); set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     pthread_mutex_lock(&s->m);
     if (s->closed) { pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
+    if (!op->cb) tt_overlapped_start(ov);
+    ov->InternalHigh = 0;
+    __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
     s->wq.push_back(op);
     update_interest(s);
     pthread_mutex_unlock(&s->m);
@@ -114,6 +117,7 @@ static WINAPI BOOL tt_TransmitFile(SOCKET h, HANDLE file, DWORD n, DWORD per_sen
     sref r; if (!r.get(h)) return FALSE;
     if ((flags & TF_REUSE_SOCKET) && !(flags & TF_DISCONNECT)) { set_wsa(WSAEINVAL); return FALSE; }
     if (!xmit_connected(r)) return FALSE;
+    if (ov && !user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
     const WS_TRANSMIT_FILE_BUFFERS *b = (const WS_TRANSMIT_FILE_BUFFERS *)buffers;
     sock_op *op = ov ? new_op(r.o.get(), ov, nullptr) : new sock_op();
     op->kind = OP_XMIT; op->xflags = flags;
@@ -147,6 +151,7 @@ static WINAPI BOOL tt_TransmitPackets(SOCKET h, WS_TP_ELEMENT *els, DWORD count,
     if ((flags & TF_REUSE_SOCKET) && !(flags & TF_DISCONNECT)) { set_wsa(WSAEINVAL); return FALSE; }
     if (count && !els) { set_wsa(WSAEFAULT); return FALSE; }
     if (!xmit_connected(r)) return FALSE;
+    if (ov && !user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
     sock_op *op = ov ? new_op(r.o.get(), ov, nullptr) : new sock_op();
     op->kind = OP_XMIT; op->xflags = flags;
     for (DWORD i = 0; i < count; i++) {
@@ -168,6 +173,7 @@ static WINAPI BOOL tt_DisconnectEx(SOCKET h, WSAOV *ov, DWORD flags, DWORD reser
 {
     sref r; if (!r.get(h)) return FALSE;
     if (reserved || (flags & ~(DWORD)TF_REUSE_SOCKET)) { set_wsa(WSAEINVAL); return FALSE; }
+    if (ov && !user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
     sockaddr_storage ss; socklen_t l = sizeof ss;
     if (r.s->state != ST_CONNECTED && getpeername(r.fd, (sockaddr *)&ss, &l)) { set_wsa(WSAENOTCONN); return FALSE; }   /* bug: succeeded */
     if (shutdown(r.fd, SHUT_WR) && errno != ENOTCONN) { fail(); return FALSE; }
@@ -428,7 +434,7 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         return done(0);
     }
     case 0x2000747A:   /* SIO_IDEAL_SEND_BACKLOG_CHANGE: the backlog value never changes here */
-        if (ov) { ov->InternalHigh = 0; __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE); set_wsa(WSA_IO_PENDING); return SOCKET_ERROR; }
+        if (ov) { if (!cb) tt_overlapped_start(ov); ov->InternalHigh = 0; __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE); set_wsa(WSA_IO_PENDING); return SOCKET_ERROR; }
         set_wsa(WSAEWOULDBLOCK); return SOCKET_ERROR;
     case 0x4004747B:   /* SIO_IDEAL_SEND_BACKLOG_QUERY: connected stream sockets only (bug: any socket had one) */
         if (r.s->type != SOCK_STREAM) { set_wsa(WSAEOPNOTSUPP); return SOCKET_ERROR; }
@@ -438,10 +444,11 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
     case 0x28000017: {   /* SIO_ADDRESS_LIST_CHANGE: completes at the next address change (bug: never) */
         if (ov) {
             sock_op *op = new_op(r.o.get(), ov, cb);
-            ov->InternalHigh = 0;
-            __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
             pthread_mutex_lock(&r.s->m);
             if (r.s->closed) { pthread_mutex_unlock(&r.s->m); discard(op); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
+            if (!cb) tt_overlapped_start(ov);
+            ov->InternalHigh = 0;
+            __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
             r.s->notes.push_back(op);
             bool arm = !r.s->note_armed; r.s->note_armed = true;
             pthread_mutex_unlock(&r.s->m);

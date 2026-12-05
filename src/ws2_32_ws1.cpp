@@ -858,10 +858,14 @@ static WINAPI int tt_WSAGetServiceClassInfoA(WS_GUID *prov, WS_GUID *id, DWORD *
  * later ones wait (overlapped: stay pending) for a change that does not come */
 static WINAPI int tt_WSAProviderConfigChange(HANDLE *h, WSAOV *ov, void *cb)
 {
-    (void)cb;
     if (!h) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (!*h) { *h = tt_WSACreateEvent(); return *h ? 0 : (set_wsa(WSAENOBUFS), SOCKET_ERROR); }
-    if (ov) { ov->InternalHigh = 0; __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE); set_wsa(WSA_IO_PENDING); return SOCKET_ERROR; }
+    if (ov) {
+        if (!user_writable(ov, sizeof *ov)) return fault();
+        if (!cb) tt_overlapped_start(ov);
+        ov->InternalHigh = 0; __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
+        set_wsa(WSA_IO_PENDING); return SOCKET_ERROR;
+    }
     k32<DWORD (WINAPI *)(HANDLE, DWORD, BOOL)>("WaitForSingleObjectEx")(*h, 0xFFFFFFFF, TRUE);   /* alertable: an APC ends it */
     set_wsa(WSAEINTR);
     return SOCKET_ERROR;

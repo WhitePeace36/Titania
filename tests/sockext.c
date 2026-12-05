@@ -385,6 +385,29 @@ static void transmit_file(void)
     DWORD bytes = 0, fl = 0;
     CHECK(WaitForSingleObject(ov.hEvent, 3000) == WAIT_OBJECT_0);
     CHECK(WSAGetOverlappedResult(c, &ov, &bytes, FALSE, &fl) && bytes == sizeof data - 1000);
+    /* pre-signaled manual-reset event is reset when TransmitFile pends (small buffers guarantee pending) */
+    {
+        SOCKET c2, s2; tcp_pair(&c2, &s2);
+        int sb = 4096;
+        setsockopt(c2, SOL_SOCKET, SO_SNDBUF, (char *)&sb, sizeof sb);
+        setsockopt(s2, SOL_SOCKET, SO_RCVBUF, (char *)&sb, sizeof sb);
+        OVERLAPPED ov2 = { 0 }; ov2.hEvent = CreateEventW(NULL, TRUE, TRUE, NULL);
+        CHECK(!pTransmitFile(c2, f, 0, 0, &ov2, NULL, 0) && WSAGetLastError() == ERROR_IO_PENDING);
+        CHECK(WaitForSingleObject(ov2.hEvent, 0) == WAIT_TIMEOUT);
+        CHECK(recv_all(s2, got, sizeof data) == (int)sizeof data && !memcmp(got, data, sizeof data));
+        CHECK(WaitForSingleObject(ov2.hEvent, 3000) == WAIT_OBJECT_0);
+        CHECK(WSAGetOverlappedResult(c2, &ov2, &bytes, FALSE, &fl) && bytes == sizeof data);
+        CloseHandle(ov2.hEvent); closesocket(c2); closesocket(s2);
+    }
+    /* bad / read-only OVERLAPPED fails with WSAEFAULT without crashing or disturbing socket */
+    {
+        void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+        CHECK(!pTransmitFile(c, f, 0, 0, (OVERLAPPED *)(ULONG_PTR)1, NULL, 0) && WSAGetLastError() == WSAEFAULT);
+        if (ro) {
+            CHECK(!pTransmitFile(c, f, 0, 0, (OVERLAPPED *)ro, NULL, 0) && WSAGetLastError() == WSAEFAULT);
+            VirtualFree(ro, 0, MEM_RELEASE);
+        }
+    }
     /* buffers only; TF_DISCONNECT ends the sending side */
     CHECK(pTransmitFile(c, NULL, 0, 0, NULL, &tb, TF_DISCONNECT));
     CHECK(recv_all(s, got, 10) == 10 && !memcmp(got, "head::tail", 10));
@@ -426,6 +449,7 @@ static void transmit_packets(void)
     CHECK(!pTP(c, el, 1, 0, NULL, 0) && WSAGetLastError() == WSAEINVAL);
     el[0].dwElFlags = TP_ELEMENT_MEMORY;
     CHECK(!pTP(c, el, 1, 0, NULL, TF_REUSE_SOCKET) && WSAGetLastError() == WSAEINVAL);
+    CHECK(!pTP(c, el, 1, 0, (WSAOVERLAPPED *)(ULONG_PTR)1, 0) && WSAGetLastError() == WSAEFAULT);
     CloseHandle(ov.hEvent); CloseHandle(f);
     closesocket(c); closesocket(s);
 }
@@ -444,6 +468,7 @@ static void disconnect_ex(void)
     CHECK(!pDisconnectEx(u, &ov, 0, 0) && WSAGetLastError() == WSAENOTCONN);
     CHECK(!pDisconnectEx(INVALID_SOCKET, &ov, 0, 0) && WSAGetLastError() == WSAENOTSOCK);
     CHECK(!pDisconnectEx(c, &ov, 0, 1) && WSAGetLastError() == WSAEINVAL);
+    CHECK(!pDisconnectEx(c, (OVERLAPPED *)(ULONG_PTR)1, 0, 0) && WSAGetLastError() == WSAEFAULT);   /* bad ov before shutdown */
     closesocket(u);
     CHECK(!pDisconnectEx(c, &ov, 0, 0) && WSAGetLastError() == ERROR_IO_PENDING);
     DWORD n = 99;
@@ -1085,12 +1110,14 @@ static void ioctl_codes(void)
     CHECK(WSAIoctl(c, SIO_TCP_INFO, &ver, sizeof ver, &ti, sizeof ti, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);
     ver = 0;
     CHECK(WSAIoctl(u, SIO_TCP_INFO, &ver, sizeof ver, &ti, sizeof ti, &n, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEOPNOTSUPP);
-    /* SIO_IDEAL_SEND_BACKLOG_CHANGE stays pending */
-    WSAOVERLAPPED ov = { 0 };
+    /* SIO_IDEAL_SEND_BACKLOG_CHANGE stays pending and resets a pre-signaled event */
+    WSAOVERLAPPED ov = { 0 }; ov.hEvent = CreateEventW(NULL, TRUE, TRUE, NULL);
     CHECK(WSAIoctl(c, SIO_IDEAL_SEND_BACKLOG_CHANGE, NULL, 0, NULL, 0, &n, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
-    /* SIO_ADDRESS_LIST_CHANGE: pending until an address changes (none does here); CancelIoEx and
-     * the last handle end it (bug: it stayed pending forever, even after closesocket) */
-    WSAOVERLAPPED lov = { 0 }; lov.hEvent = WSACreateEvent();
+    CHECK(WaitForSingleObject(ov.hEvent, 0) == WAIT_TIMEOUT);
+    CloseHandle(ov.hEvent);
+    /* SIO_ADDRESS_LIST_CHANGE: pending until an address changes (none does here); pre-signaled event is reset;
+     * CancelIoEx and the last handle end it (bug: it stayed pending forever, even after closesocket) */
+    WSAOVERLAPPED lov = { 0 }; lov.hEvent = CreateEventW(NULL, TRUE, TRUE, NULL);
     CHECK(WSAIoctl(u, SIO_ADDRESS_LIST_CHANGE, NULL, 0, NULL, 0, &n, &lov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
     CHECK(WaitForSingleObject(lov.hEvent, 100) == WAIT_TIMEOUT);
     CHECK(CancelIoEx((HANDLE)u, (OVERLAPPED *)&lov));
@@ -1108,6 +1135,14 @@ static void ioctl_codes(void)
 
 INT WSAAPI GetAddrInfoExOverlappedResult(LPOVERLAPPED);
 INT WSAAPI GetAddrInfoExCancel(LPHANDLE);
+static HANDLE gai_cb_done; static DWORD gai_cb_err; static LPWSAOVERLAPPED gai_cb_ov;
+static void CALLBACK on_gai_done(DWORD err, DWORD bytes, LPWSAOVERLAPPED ov)
+{
+    (void)bytes;
+    gai_cb_err = err;
+    gai_cb_ov = ov;
+    SetEvent(gai_cb_done);
+}
 static void addrinfo_ex(void)
 {
     /* GetAddrInfoExA was missing */
@@ -1170,6 +1205,42 @@ static void addrinfo_ex(void)
     int rr = GetAddrInfoExOverlappedResult(&wov);
     CHECK((cr == 0 && rr == WSA_E_CANCELLED && !wr) || (rr == 0 && wr));
     if (wr) FreeAddrInfoExW(wr);
+    /* GetAddrInfoExW with a completion routine MUST NOT touch ov->hEvent (neither reset nor signal it) */
+    gai_cb_done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE ctx_ev = CreateEventW(NULL, TRUE, FALSE, NULL);   /* unsignaled: must stay unsignaled */
+    OVERLAPPED cbov = { 0 }; cbov.hEvent = ctx_ev;
+    wr = NULL; gai_cb_err = 999; gai_cb_ov = NULL;
+    CHECK(GetAddrInfoExW(L"127.0.0.1", NULL, NS_ALL, NULL, &wh, &wr, &to, &cbov, on_gai_done, NULL) == WSA_IO_PENDING);
+    CHECK(WaitForSingleObject(gai_cb_done, 5000) == WAIT_OBJECT_0 && gai_cb_err == 0 && gai_cb_ov == &cbov && wr);
+    CHECK(WaitForSingleObject(ctx_ev, 50) == WAIT_TIMEOUT);   /* completion routine did NOT signal hEvent */
+    if (wr) FreeAddrInfoExW(wr);
+    /* Also with signaled ctx_ev: completion routine MUST NOT reset it */
+    SetEvent(ctx_ev); ResetEvent(gai_cb_done);
+    memset(&cbov, 0, sizeof cbov); cbov.hEvent = ctx_ev; wr = NULL;
+    CHECK(GetAddrInfoExW(L"127.0.0.1", NULL, NS_ALL, NULL, &wh, &wr, &to, &cbov, on_gai_done, NULL) == WSA_IO_PENDING);
+    CHECK(WaitForSingleObject(ctx_ev, 0) == WAIT_OBJECT_0);   /* not reset when completion routine given */
+    CHECK(WaitForSingleObject(gai_cb_done, 5000) == WAIT_OBJECT_0 && gai_cb_err == 0 && wr);
+    if (wr) FreeAddrInfoExW(wr);
+    CloseHandle(ctx_ev); CloseHandle(gai_cb_done);
+    /* GetAddrInfoExW with bad/read-only OVERLAPPED fails with WSAEFAULT without crashing */
+    void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+    CHECK(GetAddrInfoExW(L"127.0.0.1", NULL, NS_ALL, NULL, &wh, &wr, NULL, (OVERLAPPED *)(ULONG_PTR)1, NULL, NULL) == WSAEFAULT);
+    if (ro) {
+        CHECK(GetAddrInfoExW(L"127.0.0.1", NULL, NS_ALL, NULL, &wh, &wr, NULL, (OVERLAPPED *)ro, NULL, NULL) == WSAEFAULT);
+        VirtualFree(ro, 0, MEM_RELEASE);
+    }
+    /* WSAProviderConfigChange with bad OVERLAPPED fails with WSAEFAULT without crashing */
+    {
+        HANDLE pcc = NULL;
+        CHECK(WSAProviderConfigChange(&pcc, NULL, NULL) == 0 && pcc != NULL);
+        CHECK(WSAProviderConfigChange(&pcc, (WSAOVERLAPPED *)(ULONG_PTR)1, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+        /* Pre-signaled manual-reset event is reset when WSAProviderConfigChange pends */
+        WSAOVERLAPPED pov = { 0 }; pov.hEvent = CreateEventW(NULL, TRUE, TRUE, NULL);
+        CHECK(WSAProviderConfigChange(&pcc, &pov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+        CHECK(WaitForSingleObject(pov.hEvent, 0) == WAIT_TIMEOUT);
+        CloseHandle(pov.hEvent);
+        WSACloseEvent(pcc);
+    }
     CloseHandle(wov.hEvent);
 }
 

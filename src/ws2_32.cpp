@@ -840,10 +840,14 @@ void tt_ws2::set_bufs(sock_op *op, const WSABUF *b, DWORD n)
 int tt_ws2::submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes)
 {
     WSAOV *ov = op->ov;
-    ov->InternalHigh = 0;
-    __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
+    if (!user_writable(ov, sizeof *ov)) { discard(op); set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     pthread_mutex_lock(&s->m);
     if (s->closed) { pthread_mutex_unlock(&s->m); discard(op); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
+    /* Windows resets ov->hEvent before starting an overlapped operation (with a completion routine,
+     * hEvent is caller context and left untouched). */
+    if (!op->cb) tt_overlapped_start(ov);
+    ov->InternalHigh = 0;
+    __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
     std::deque<sock_op *> &q = read_side ? s->rq : s->wq;
     if (q.empty()) {
         DWORD st = 0;

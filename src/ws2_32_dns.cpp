@@ -694,8 +694,15 @@ static WINAPI DWORD gai_thread(void *p)
     pthread_mutex_unlock(&q->m);
     { tt::ScopedLock l(gai_lock); for (size_t i = 0; i < gai_pending.size(); i++) if (gai_pending[i] == q) { gai_pending.erase(gai_pending.begin() + (long)i); break; } }
     *q->result = res;
+    /* Snapshot hEvent before publishing Internal (the caller may free or reuse ov once
+     * Internal leaves WSAEINPROGRESS); ignore hEvent when a completion routine is set. */
+    tt::Ref ev;
+    if (!q->cb) {
+        HANDLE h = (HANDLE)((uintptr_t)q->ov->hEvent & ~(uintptr_t)1);
+        if (h) ev = tt::handle(h, TT_OBJ_EVENT);
+    }
     __atomic_store_n(&q->ov->Internal, (ULONG_PTR)r, __ATOMIC_RELEASE);
-    if (q->ov->hEvent) tt_WSASetEvent(q->ov->hEvent);
+    if (ev) tt_event_set(ev.get());
     if (q->cb) q->cb((DWORD)r, 0, q->ov);
     gai_unref(q);
     return 0;
@@ -712,6 +719,7 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
         if (r) set_wsa(r);
         return r;
     }
+    if (!user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
     gai_req *q = new gai_req();
     q->has_name = name; q->has_service = service; q->has_hints = hints;
     if (name) q->name = (const char16_t *)name;
@@ -720,6 +728,7 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
     q->result = result; q->ov = ov; q->cb = cb;
     q->timeout_ms = timeout ? (int64_t)timeout->tv_sec * 1000 + timeout->tv_usec / 1000 : -1;
     *result = nullptr;
+    if (!cb) tt_overlapped_start(ov);
     __atomic_store_n(&ov->Internal, (ULONG_PTR)WSAEINPROGRESS, __ATOMIC_RELEASE);
     { tt::ScopedLock l(gai_lock); q->id = gai_next++; gai_pending.push_back(q); }
     if (cancel) *cancel = (HANDLE)q->id;
@@ -729,6 +738,7 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
     HANDLE th = pr ? nullptr : k32<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("CreateThread")(nullptr, 0, gai_thread, q, 0, nullptr);
     if (!th) {
         { tt::ScopedLock l(gai_lock); for (size_t i = 0; i < gai_pending.size(); i++) if (gai_pending[i] == q) { gai_pending.erase(gai_pending.begin() + (long)i); break; } }
+        __atomic_store_n(&ov->Internal, (ULONG_PTR)WSAENOBUFS, __ATOMIC_RELEASE);
         if (pr) delete q;
         else { pthread_mutex_lock(&q->m); q->abandoned = true; pthread_mutex_unlock(&q->m); gai_unref(q); }
         set_wsa(WSAENOBUFS);

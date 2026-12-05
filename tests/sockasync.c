@@ -326,6 +326,137 @@ static void cancelio_thread(void)
     WSACloseEvent(ci_ov.hEvent); closesocket(c); closesocket(ci_s); CloseHandle(ci_ready); CloseHandle(ci_go);
 }
 
+/* Starting any overlapped socket operation resets ov->hEvent first (bug: a reused signaled manual-reset
+ * event stayed signaled across pending WSARecv/WSASend/AcceptEx/ConnectEx, making ObjectWatcher fire
+ * immediately and WSAGetOverlappedResult fail with WSA_IO_INCOMPLETE). */
+static void overlapped_event_reset(void)
+{
+    SOCKET c, s; pair(&c, &s);
+    HANDLE ev = CreateEventW(NULL, TRUE, TRUE, NULL);   /* manual-reset, ALREADY signaled */
+    CHECK(ev != NULL && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0);
+
+    char buf[32]; WSABUF wb = { sizeof buf, buf }; DWORD n = 0, flags = 0;
+    WSAOVERLAPPED ov = { 0 }; ov.hEvent = ev;
+    CHECK(WSARecv(s, &wb, 1, &n, &flags, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+    CHECK(WaitForSingleObject(ev, 0) == WAIT_TIMEOUT);   /* reset on pending submit */
+    CHECK(!WSAGetOverlappedResult(s, &ov, &n, FALSE, &flags) && WSAGetLastError() == WSA_IO_INCOMPLETE);
+    CHECK(send(c, "hello", 5, 0) == 5);
+    CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0);
+    CHECK(WSAGetOverlappedResult(s, &ov, &n, FALSE, &flags) && n == 5 && !memcmp(buf, "hello", 5));
+
+    /* Reuse the same OVERLAPPED with ev STILL signaled (Chromium TCPSocketWin pattern) */
+    CHECK(WaitForSingleObject(ev, 0) == WAIT_OBJECT_0);
+    flags = 0;
+    CHECK(WSARecv(s, &wb, 1, &n, &flags, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+    CHECK(WaitForSingleObject(ev, 0) == WAIT_TIMEOUT);
+    CHECK(send(c, "world", 5, 0) == 5);
+    CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0);
+    CHECK(WSAGetOverlappedResult(s, &ov, &n, FALSE, &flags) && n == 5 && !memcmp(buf, "world", 5));
+
+    /* Synchronous WSASend with pre-signaled event completes and leaves event signaled */
+    WSABUF sb = { 4, "sync" };
+    CHECK(SetEvent(ev));
+    CHECK(WSASend(c, &sb, 1, &n, 0, &ov, NULL) == 0 && n == 4);
+    CHECK(WaitForSingleObject(ev, 0) == WAIT_OBJECT_0);
+    /* Synchronous WSARecv with unsignaled event completes and signals event */
+    Sleep(30);
+    CHECK(ResetEvent(ev));
+    flags = 0;
+    CHECK(WSARecv(s, &wb, 1, &n, &flags, &ov, NULL) == 0 && n == 4 && !memcmp(buf, "sync", 4));
+    CHECK(WaitForSingleObject(ev, 0) == WAIT_OBJECT_0);
+
+    /* Completion routine: ov->hEvent is caller context and MUST NOT be reset */
+    routine_calls = 0;
+    CHECK(SetEvent(ev));
+    memset(&ov, 0, sizeof ov); ov.hEvent = ev; flags = 0;
+    CHECK(WSARecv(s, &wb, 1, &n, &flags, &ov, on_recv) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+    CHECK(WaitForSingleObject(ev, 0) == WAIT_OBJECT_0);   /* untouched when completion routine is given */
+    CHECK(send(c, "apc", 3, 0) == 3);
+    DWORD t0 = GetTickCount();
+    while (!routine_calls && GetTickCount() - t0 < 2000) SleepEx(100, TRUE);
+    CHECK(routine_calls == 1 && routine_bytes == 3 && routine_err == 0);
+
+    /* Low-bit (hEvent | 1): still resets/sets event without posting to an associated IOCP */
+    HANDLE port = CreateIoCompletionPort((HANDLE)s, NULL, 77, 0);
+    CHECK(port != NULL);
+    CHECK(SetEvent(ev));
+    memset(&ov, 0, sizeof ov); ov.hEvent = (HANDLE)((ULONG_PTR)ev | 1); flags = 0;
+    CHECK(WSARecv(s, &wb, 1, &n, &flags, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+    CHECK(WaitForSingleObject(ev, 0) == WAIT_TIMEOUT);
+    CHECK(send(c, "low1", 4, 0) == 4);
+    CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0);
+    CHECK(WSAGetOverlappedResult(s, &ov, &n, FALSE, &flags) && n == 4 && !memcmp(buf, "low1", 4));
+    DWORD bytes = 0; ULONG_PTR key = 0; LPOVERLAPPED got = NULL;
+    CHECK(!GetQueuedCompletionStatus(port, &bytes, &key, &got, 50) && GetLastError() == WAIT_TIMEOUT);
+
+    CloseHandle(port); CloseHandle(ev); closesocket(c); closesocket(s);
+
+    /* AcceptEx and ConnectEx with pre-signaled manual-reset events */
+    struct sockaddr_in a; SOCKET l = listener(&a);
+    GUID ga = WSAID_ACCEPTEX, gc = WSAID_CONNECTEX;
+    LPFN_ACCEPTEX pAcceptEx = NULL; LPFN_CONNECTEX pConnectEx = NULL;
+    CHECK(WSAIoctl(l, SIO_GET_EXTENSION_FUNCTION_POINTER, &ga, sizeof ga, &pAcceptEx, sizeof pAcceptEx, &n, NULL, NULL) == 0 && pAcceptEx);
+    CHECK(WSAIoctl(l, SIO_GET_EXTENSION_FUNCTION_POINTER, &gc, sizeof gc, &pConnectEx, sizeof pConnectEx, &n, NULL, NULL) == 0 && pConnectEx);
+    if (pAcceptEx && pConnectEx) {
+        HANDLE aev = CreateEventW(NULL, TRUE, TRUE, NULL), cev = CreateEventW(NULL, TRUE, TRUE, NULL);
+        SOCKET as = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        char abuf[2 * (sizeof(struct sockaddr_in) + 16) + 16];
+        WSAOVERLAPPED aov = { 0 }; aov.hEvent = aev;
+        CHECK(!pAcceptEx(l, as, abuf, 0, sizeof(struct sockaddr_in) + 16, sizeof(struct sockaddr_in) + 16, &n, &aov) && WSAGetLastError() == WSA_IO_PENDING);
+        CHECK(WaitForSingleObject(aev, 0) == WAIT_TIMEOUT);   /* pre-signaled AcceptEx event was reset */
+        SOCKET cl = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        struct sockaddr_in any = { 0 }; any.sin_family = AF_INET; any.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(bind(cl, (struct sockaddr *)&any, sizeof any) == 0);
+        WSAOVERLAPPED cov = { 0 }; cov.hEvent = cev;
+        BOOL ok = pConnectEx(cl, (struct sockaddr *)&a, sizeof a, "ok", 2, &n, &cov);
+        CHECK(ok || WSAGetLastError() == WSA_IO_PENDING);
+        CHECK(WaitForSingleObject(aev, 2000) == WAIT_OBJECT_0);
+        CHECK(WaitForSingleObject(cev, 2000) == WAIT_OBJECT_0);
+        DWORD cn = 0; flags = 0;
+        CHECK(WSAGetOverlappedResult(cl, &cov, &cn, FALSE, &flags) && cn == 2);
+        CHECK(WSAGetOverlappedResult(l, &aov, &cn, FALSE, &flags));
+        CloseHandle(aev); CloseHandle(cev); closesocket(as); closesocket(cl);
+    }
+    closesocket(l);
+
+    /* Bad / read-only OVERLAPPED pointers fail with WSAEFAULT without crashing or mutating socket state */
+    {
+        SOCKET c2, s2; pair(&c2, &s2);
+        void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+        CHECK(ro != NULL);
+        WSAOVERLAPPED *bads[2] = { (WSAOVERLAPPED *)(ULONG_PTR)1, (WSAOVERLAPPED *)ro };
+        for (int i = 0; i < 2; i++) {
+            WSAOVERLAPPED *bov = bads[i];
+            if (!bov) continue;
+            flags = 0;
+            CHECK(WSARecv(s2, &wb, 1, &n, &flags, bov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+            WSABUF sb2 = { 1, "x" };
+            CHECK(WSASend(c2, &sb2, 1, &n, 0, bov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+        }
+        /* ConnectEx / AcceptEx with invalid OVERLAPPED: WSAEFAULT and socket stays usable */
+        struct sockaddr_in a2; SOCKET l2 = listener(&a2);
+        if (pAcceptEx && pConnectEx) {
+            SOCKET as2 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            char abuf2[2 * (sizeof(struct sockaddr_in) + 16) + 16];
+            CHECK(!pAcceptEx(l2, as2, abuf2, 0, sizeof(struct sockaddr_in) + 16, sizeof(struct sockaddr_in) + 16, &n, (WSAOVERLAPPED *)(ULONG_PTR)1)
+                  && WSAGetLastError() == WSAEFAULT);
+            SOCKET cl2 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            struct sockaddr_in any2 = { 0 }; any2.sin_family = AF_INET; any2.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            CHECK(bind(cl2, (struct sockaddr *)&any2, sizeof any2) == 0);
+            CHECK(!pConnectEx(cl2, (struct sockaddr *)&a2, sizeof a2, NULL, 0, &n, (WSAOVERLAPPED *)ro) && WSAGetLastError() == WSAEFAULT);
+            /* Socket was NOT transitioned to ST_CONNECTING on WSAEFAULT: a valid ConnectEx still works */
+            HANDLE cev2 = CreateEventW(NULL, TRUE, FALSE, NULL);
+            WSAOVERLAPPED cov2 = { 0 }; cov2.hEvent = cev2;
+            BOOL ok2 = pConnectEx(cl2, (struct sockaddr *)&a2, sizeof a2, NULL, 0, &n, &cov2);
+            CHECK(ok2 || WSAGetLastError() == WSA_IO_PENDING);
+            CHECK(WaitForSingleObject(cev2, 2000) == WAIT_OBJECT_0);
+            CloseHandle(cev2); closesocket(cl2); closesocket(as2);
+        }
+        if (ro) VirtualFree(ro, 0, MEM_RELEASE);
+        closesocket(l2); closesocket(c2); closesocket(s2);
+    }
+}
+
 int main(void)
 {
     WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
@@ -337,6 +468,7 @@ int main(void)
     misc();
     close_handle_cancels();
     cancelio_thread();
+    overlapped_event_reset();
     WSACleanup();
     if (!fails) printf("SOCKASYNC OK\n");
     return fails;
