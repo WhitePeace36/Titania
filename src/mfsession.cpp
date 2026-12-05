@@ -1669,6 +1669,8 @@ HRESULT WINAPI EventListener::Invoke(IMFAsyncResult_ *r)
         if (s) {
             s->on_event(this, e);
             s->Release();
+        } else {
+            stop();
         }
         e->Release();
         if (!is_stopped()) {

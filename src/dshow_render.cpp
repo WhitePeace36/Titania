@@ -1502,7 +1502,8 @@ public:
             typedef HWND (WINAPI *desk_t)(void);
             desk_t desk = (desk_t)tt_builtin_lookup("user32", "GetDesktopWindow");
             ds_->SetCooperativeLevel(desk ? desk() : nullptr, 1 /* DSSCL_NORMAL */);
-            size_ = (DWORD)bps;   /* one second; exact multiple of nBlockAlign */
+            uint64_t min_buf = (uint64_t)wf_.nBlockAlign * 16;
+            size_ = (DWORD)(bps < min_buf ? min_buf : bps);   /* >= 16 frames and exact multiple of nBlockAlign */
             DSBUFFERDESC_ d = {};
             d.dwSize = sizeof d;
             d.dwFlags = 0x10000 /* GETCURRENTPOSITION2 */ | 0x80 /* CTRLVOLUME */ | 0x40 /* CTRLPAN */ | 0x8000 /* GLOBALFOCUS */;
@@ -1547,6 +1548,7 @@ public:
     {
         if (!size_ || !wf_.nBlockAlign) return;
         DWORD silence = size_ / 4;
+        DWORD min_space = size_ < (DWORD)wf_.nBlockAlign * 16 ? (DWORD)wf_.nBlockAlign : (DWORD)wf_.nBlockAlign * 16;
         while (n) {
             DWORD play = 0, wr = 0;
             buf_->GetCurrentPosition(&play, &wr);
@@ -1555,7 +1557,7 @@ public:
             if (played_ > written_) { written_ = played_; write_ = play; }   /* ran dry: continue at the play cursor */
             DWORD space = (DWORD)(size_ - (written_ - played_));
             space -= space % wf_.nBlockAlign;
-            if (space < wf_.nBlockAlign * 16) {
+            if (space < min_space) {
                 pthread_mutex_unlock(&dev_lock_);
                 pthread_mutex_lock(&lock_);
                 bool stop = gen_ != sample_gen_;

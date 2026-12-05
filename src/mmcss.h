@@ -5,8 +5,10 @@
  * The token goes back to tt_mmcss_end on the same thread before it exits (nullptr is accepted).
  */
 #pragma once
+#include <stdint.h>
 
 void *tt_mmcss_begin(const char *task);
+void *tt_mmcss_begin_w(const uint16_t *task, int avprio);
 void tt_mmcss_end(void *token);
 
 /* for the length of a thread function */

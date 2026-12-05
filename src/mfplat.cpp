@@ -258,7 +258,7 @@ public:
             hr = b->Lock(&p, nullptr, &n);
             if (hr < 0) { dst->Unlock(); return hr; }
             if (n > max - off) { b->Unlock(); dst->Unlock(); return MF_E_BUFFERTOOSMALL; }
-            if (n && !p) { b->Unlock(); dst->Unlock(); return E_UNEXPECTED_; }
+            if (n && (!p || !out)) { b->Unlock(); dst->Unlock(); return E_UNEXPECTED_; }
             if (n) memcpy(out + off, p, n);
             b->Unlock();
             off += n;

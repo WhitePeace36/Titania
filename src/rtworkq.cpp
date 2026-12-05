@@ -20,9 +20,6 @@
 #include <deque>
 #include <vector>
 
-/* Defined in src/avrt.cpp: applies MMCSS scheduling for a wide task name + AVRT_PRIORITY (-2..2). */
-void *tt_mmcss_begin_w(const WCHAR *task, LONG avprio);
-
 namespace {
 
 /* ================================================================== async results */
@@ -680,8 +677,10 @@ WINAPI void timer_cb(void *, void *ctx, void *) { fire_item((TimedItem *)ctx, fa
 WINAPI void wait_cb(void *, void *ctx, void *, DWORD) { fire_item((TimedItem *)ctx, true); }
 
 /* On i386, periodic callbacks may be __stdcall (CALLBACK, matching MSDN/Windows/Wine) or __cdecl
- * (MinGW/Windows SDK mfapi.h under /Gd). Save and restore %esp across the call so both work cleanly. */
-[[gnu::noinline]] void invoke_periodic_callback(void *cb, tt::IUnknown *ctx)
+ * (MinGW/Windows SDK mfapi.h under /Gd). Save and restore %esp across the call so both work cleanly.
+ * noipa is required so GCC's IPA-modref does not conclude the inline asm cannot re-enter rtworkq.cpp
+ * and dead-store-eliminate periodic_frames updates around the call! */
+[[gnu::noinline, gnu::noipa]] void invoke_periodic_callback(void *cb, tt::IUnknown *ctx)
 {
 #if defined(__i386__)
     struct { void *fn; tt::IUnknown *ctx; } a = { cb, ctx };
@@ -713,7 +712,8 @@ WINAPI void periodic_cb(void *, void *ctx, void *)
     bool free_now = false;
     {
         tt::ScopedLock l(timed_lock);
-        if (--active_periodic == 0) pthread_cond_broadcast(&periodic_idle);
+        --active_periodic;
+        pthread_cond_broadcast(&periodic_idle);
         free_now = (--it->refs == 0);
     }
     if (free_now) free_item(it);
