@@ -581,7 +581,6 @@ tt_object *tt_named_insert(tt_object *o)
 static WINAPI __attribute__((noinline, cold)) int ms_futex_wait(uint32_t *a, uint32_t v, const struct timespec *t) { return tt_futex_wait(a, v, t); }
 static WINAPI __attribute__((noinline, cold)) int ms_futex_wake(uint32_t *a, int n) { return tt_futex_wake(a, n); }
 /* the same for the lock exports' fast paths, which stay leaf functions on i386 (TT_COLD_CALL) */
-TT_COLD_FN static uintptr_t cold_futex_wait(uintptr_t a, uintptr_t v) { return (uintptr_t)tt_futex_wait((uint32_t *)a, (uint32_t)v, NULL); }
 TT_COLD_FN static uintptr_t cold_futex_wake_all(uintptr_t a, uintptr_t) { return (uintptr_t)tt_futex_wake((uint32_t *)a, INT32_MAX); }
 static WINAPI __attribute__((noinline, cold)) int ms_errno(void) { return errno; }
 static WINAPI __attribute__((noinline, cold)) void ms_nosuspend_slow(void) { tt_nosuspend_leave_slow(); }
@@ -2447,27 +2446,79 @@ static WINAPI void tt_LeaveCriticalSection(CRITICAL_SECTION *cs)
 }
 
 /* ------------------------------------------------------------------ SRWLOCK */
-/* 32-bit state in the first half of the pointer-sized lock:
- *  bit0 = exclusive owner, bit1 = waiters present, bits 2.. = shared count */
-#define SRW_EXCL 1u
-#define SRW_WAIT 2u
-#define SRW_SHARED 4u
+/* 32-bit state in the first half of the pointer-sized lock (fits 32-bit i386 SRWLOCK too):
+ *  bit  0      = SRW_EXCL: exclusive owner active
+ *  bit  1      = SRW_SWAIT: shared reader(s) sleeping on SRW_BIT_SHARED
+ *  bits 2..15  = SRW_WWAIT count (14 bits): queued exclusive writers sleeping on SRW_BIT_EXCL
+ *  bits 16..31 = SRW_SHARED count (16 bits): active shared readers
+ *
+ * Writer fairness & selective wake:
+ *  - Shared acquirers (including TryAcquireSRWLockShared) yield whenever SRW_WWAIT != 0,
+ *    preventing continuous readers from starving a queued writer.
+ *  - Exclusive waiters sleep on futex bitset SRW_BIT_EXCL; shared waiters sleep on SRW_BIT_SHARED.
+ *    Releasing to a waiting writer wakes exactly 1 writer (no thundering herd); releasing with no
+ *    waiting writers clears SRW_SWAIT and wakes all shared readers.
+ *  - Global invariant: SRW_SWAIT != 0 ==> (SRW_EXCL != 0 || SRW_WWAIT != 0), so the last shared
+ *    reader only ever needs to wake an exclusive writer (never shared readers). */
+#define SRW_EXCL        1u
+#define SRW_SWAIT       2u
+#define SRW_WWAIT_ONE   (1u << 2)
+#define SRW_WWAIT_MASK  (0x3FFFu << 2)
+#define SRW_SHARED_ONE  (1u << 16)
+#define SRW_SHARED_MASK (0xFFFFu << 16)
+#define SRW_BIT_EXCL    1u
+#define SRW_BIT_SHARED  2u
 typedef struct { void *Ptr; } SRWLOCK;
+
+TT_COLD_FN static uintptr_t cold_srw_wait_excl(uintptr_t a, uintptr_t v)
+{
+    syscall(SYS_futex, (uint32_t *)a, FUTEX_WAIT_BITSET_PRIVATE, (uint32_t)v, NULL, NULL, SRW_BIT_EXCL);
+    return 0;
+}
+TT_COLD_FN static uintptr_t cold_srw_wait_shared(uintptr_t a, uintptr_t v)
+{
+    syscall(SYS_futex, (uint32_t *)a, FUTEX_WAIT_BITSET_PRIVATE, (uint32_t)v, NULL, NULL, SRW_BIT_SHARED);
+    return 0;
+}
+TT_COLD_FN static uintptr_t cold_srw_wake_excl(uintptr_t a, uintptr_t)
+{
+    syscall(SYS_futex, (uint32_t *)a, FUTEX_WAKE_BITSET_PRIVATE, 1, NULL, NULL, SRW_BIT_EXCL);
+    return 0;
+}
+TT_COLD_FN static uintptr_t cold_srw_wake_shared(uintptr_t a, uintptr_t)
+{
+    syscall(SYS_futex, (uint32_t *)a, FUTEX_WAKE_BITSET_PRIVATE, INT32_MAX, NULL, NULL, SRW_BIT_SHARED);
+    return 0;
+}
 
 static WINAPI void tt_InitializeSRWLock(SRWLOCK *l) { l->Ptr = NULL; }
 
 static WINAPI void tt_AcquireSRWLockExclusive(SRWLOCK *l)
 {
     uint32_t *s = (uint32_t *)l;
-    for (int spin = 0;; spin++) {
+    for (int spin = 0; spin < 100; spin++) {
         uint32_t v = __atomic_load_n(s, __ATOMIC_RELAXED);
-        if ((v & ~SRW_WAIT) == 0) {
+        if ((v & (SRW_EXCL | SRW_SHARED_MASK)) == 0) {
             if (__atomic_compare_exchange_n(s, &v, v | SRW_EXCL, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
             continue;
         }
-        if (spin < 100) { __builtin_ia32_pause(); continue; }
-        if (!(v & SRW_WAIT) && !__atomic_compare_exchange_n(s, &v, v | SRW_WAIT, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
-        TT_COLD_CALL(cold_futex_wait, s, v | SRW_WAIT);
+        __builtin_ia32_pause();
+    }
+    bool registered = false;
+    for (;;) {
+        uint32_t v = __atomic_load_n(s, __ATOMIC_RELAXED);
+        if ((v & (SRW_EXCL | SRW_SHARED_MASK)) == 0) {
+            uint32_t nv = (registered ? v - SRW_WWAIT_ONE : v) | SRW_EXCL;
+            if (__atomic_compare_exchange_n(s, &v, nv, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+            continue;
+        }
+        if (!registered) {
+            if ((v & SRW_WWAIT_MASK) == SRW_WWAIT_MASK) { __builtin_ia32_pause(); continue; }
+            if (!__atomic_compare_exchange_n(s, &v, v + SRW_WWAIT_ONE, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
+            registered = true;
+            v += SRW_WWAIT_ONE;
+        }
+        TT_COLD_CALL(cold_srw_wait_excl, s, v);
     }
 }
 static WINAPI void tt_AcquireSRWLockShared(SRWLOCK *l)
@@ -2475,37 +2526,56 @@ static WINAPI void tt_AcquireSRWLockShared(SRWLOCK *l)
     uint32_t *s = (uint32_t *)l;
     for (int spin = 0;; spin++) {
         uint32_t v = __atomic_load_n(s, __ATOMIC_RELAXED);
-        if (!(v & SRW_EXCL)) {
-            if (__atomic_compare_exchange_n(s, &v, v + SRW_SHARED, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        if (!(v & (SRW_EXCL | SRW_WWAIT_MASK))) {
+            if ((v & SRW_SHARED_MASK) == SRW_SHARED_MASK) { __builtin_ia32_pause(); continue; }
+            if (__atomic_compare_exchange_n(s, &v, v + SRW_SHARED_ONE, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
             continue;
         }
         if (spin < 100) { __builtin_ia32_pause(); continue; }
-        if (!(v & SRW_WAIT) && !__atomic_compare_exchange_n(s, &v, v | SRW_WAIT, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
-        TT_COLD_CALL(cold_futex_wait, s, v | SRW_WAIT);
+        if (!(v & SRW_SWAIT)) {
+            if (!__atomic_compare_exchange_n(s, &v, v | SRW_SWAIT, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) continue;
+            v |= SRW_SWAIT;
+        }
+        TT_COLD_CALL(cold_srw_wait_shared, s, v);
     }
 }
 static WINAPI void tt_ReleaseSRWLockExclusive(SRWLOCK *l)
 {
     uint32_t *s = (uint32_t *)l;
-    uint32_t old = __atomic_fetch_and(s, ~(SRW_EXCL | SRW_WAIT), __ATOMIC_RELEASE);
-    if (old & SRW_WAIT) TT_COLD_CALL(cold_futex_wake_all, s, 0);
+    uint32_t v = SRW_EXCL;
+    if (__atomic_compare_exchange_n(s, &v, 0, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return;
+    for (;;) {
+        if (v & SRW_WWAIT_MASK) {
+            if (__atomic_compare_exchange_n(s, &v, v & ~SRW_EXCL, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+                TT_COLD_CALL(cold_srw_wake_excl, s, 0);
+                return;
+            }
+        } else {
+            if (__atomic_compare_exchange_n(s, &v, v & ~(SRW_EXCL | SRW_SWAIT), true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+                if (v & SRW_SWAIT) TT_COLD_CALL(cold_srw_wake_shared, s, 0);
+                return;
+            }
+        }
+    }
 }
 static WINAPI void tt_ReleaseSRWLockShared(SRWLOCK *l)
 {
     uint32_t *s = (uint32_t *)l;
-    uint32_t v = __atomic_sub_fetch(s, SRW_SHARED, __ATOMIC_RELEASE);
-    if (v == SRW_WAIT && __atomic_compare_exchange_n(s, &v, 0, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-        TT_COLD_CALL(cold_futex_wake_all, s, 0);
+    uint32_t v = __atomic_sub_fetch(s, SRW_SHARED_ONE, __ATOMIC_RELEASE);
+    if ((v & SRW_SHARED_MASK) == 0 && (v & SRW_WWAIT_MASK))
+        TT_COLD_CALL(cold_srw_wake_excl, s, 0);
 }
 static WINAPI BOOLEAN tt_TryAcquireSRWLockExclusive(SRWLOCK *l)
 {
     uint32_t *s = (uint32_t *)l, v = __atomic_load_n(s, __ATOMIC_RELAXED);
-    return (v & ~SRW_WAIT) == 0 && __atomic_compare_exchange_n(s, &v, v | SRW_EXCL, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+    return (v & (SRW_EXCL | SRW_SHARED_MASK)) == 0 &&
+           __atomic_compare_exchange_n(s, &v, v | SRW_EXCL, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
 }
 static WINAPI BOOLEAN tt_TryAcquireSRWLockShared(SRWLOCK *l)
 {
     uint32_t *s = (uint32_t *)l, v = __atomic_load_n(s, __ATOMIC_RELAXED);
-    return !(v & SRW_EXCL) && __atomic_compare_exchange_n(s, &v, v + SRW_SHARED, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+    return !(v & (SRW_EXCL | SRW_WWAIT_MASK)) && (v & SRW_SHARED_MASK) != SRW_SHARED_MASK &&
+           __atomic_compare_exchange_n(s, &v, v + SRW_SHARED_ONE, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
 }
 
 /* ------------------------------------------------------------------ CONDITION_VARIABLE */

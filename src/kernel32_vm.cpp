@@ -4,7 +4,17 @@
 /* ------------------------------------------------------------------ virtual memory */
 
 typedef struct { uint8_t *base, *alloc_base; size_t size; DWORD prot, type, alloc_prot, state; uint8_t flags; } region;
-static region *regions; static int nregions, capregions; static size_t regions_bytes;
+/* O(log N) AVL tree of non-overlapping VM regions backed by async-signal-safe mmap slabs.
+ * Nodes live at stable addresses until freed onto region_free_head, so erasing a node never
+ * invalidates pointers to other live nodes (including its in-order successor during iteration). */
+struct region_node {
+    region r;
+    region_node *left, *right, *parent;
+    int height;
+};
+static region_node *region_root;
+static region_node *region_free_head;
+static int region_free_count;
 static pthread_mutex_t mem_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t mem_owner;   /* atomic: who holds mem_lock (the fault handlers must not wait for their own thread) */
 static inline void mem_lock_enter(void) { tt_nosuspend_enter(); pthread_mutex_lock(&mem_lock); __atomic_store_n(&mem_owner, pthread_self(), __ATOMIC_RELAXED); }
@@ -38,23 +48,100 @@ int tt_vm_gen_fd(void)
 
 static bool region_in_fault;   /* (mem_lock) fault handler (tt_vm_fault / rview_fault): pre-reserved slack, never realloc */
 static constexpr int REGION_FAULT_SLACK = 64;
-static bool region_grow_locked(int min_cap)
+static bool region_pool_grow_locked(void)
 {
-    size_t want = (size_t)min_cap * sizeof(region);
-    size_t nb = regions_bytes ? regions_bytes * 2 : 16384;
-    while (nb < want) nb *= 2;
-    void *p = regions ? mremap(regions, regions_bytes, nb, MREMAP_MAYMOVE)
-                      : mmap(NULL, nb, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    constexpr size_t slab_bytes = 65536;
+    void *p = mmap(NULL, slab_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return false;
-    regions = (region *)p;
-    regions_bytes = nb;
-    capregions = (int)(nb / sizeof(region));
+    region_node *arr = (region_node *)p;
+    int count = (int)(slab_bytes / sizeof(region_node));
+    for (int i = 0; i < count - 1; i++) arr[i].left = &arr[i + 1];
+    arr[count - 1].left = region_free_head;
+    region_free_head = &arr[0];
+    region_free_count += count;
     return true;
 }
 static inline void region_ensure_slack_locked(void)
 {
-    if (!region_in_fault && capregions - nregions < REGION_FAULT_SLACK)
-        region_grow_locked(nregions + REGION_FAULT_SLACK);
+    if (!region_in_fault && region_free_count < REGION_FAULT_SLACK)
+        region_pool_grow_locked();
+}
+static region_node *region_node_alloc(void)
+{
+    /* Pre-reserve slack on normal paths so fault handlers never allocate; even if consecutive faults
+     * exhaust slack, region_pool_grow_locked uses async-signal-safe mmap and never malloc/realloc. */
+    region_ensure_slack_locked();
+    if (!region_free_head && !region_pool_grow_locked()) return NULL;
+    region_node *n = region_free_head;
+    region_free_head = n->left;
+    region_free_count--;
+    return n;
+}
+static inline void region_node_free(region_node *n)
+{
+    n->left = region_free_head;
+    region_free_head = n;
+    region_free_count++;
+}
+static inline int avl_h(const region_node *n) { return n ? n->height : 0; }
+static inline void avl_update(region_node *n)
+{
+    int lh = avl_h(n->left), rh = avl_h(n->right);
+    n->height = (lh > rh ? lh : rh) + 1;
+}
+static inline int avl_bf(const region_node *n) { return avl_h(n->left) - avl_h(n->right); }
+static region_node *avl_rot_left(region_node *x)
+{
+    region_node *y = x->right, *p = x->parent;
+    x->right = y->left;
+    if (y->left) y->left->parent = x;
+    y->left = x; x->parent = y; y->parent = p;
+    if (!p) region_root = y;
+    else if (p->left == x) p->left = y;
+    else p->right = y;
+    avl_update(x); avl_update(y);
+    return y;
+}
+static region_node *avl_rot_right(region_node *y)
+{
+    region_node *x = y->left, *p = y->parent;
+    y->left = x->right;
+    if (x->right) x->right->parent = y;
+    x->right = y; y->parent = x; x->parent = p;
+    if (!p) region_root = x;
+    else if (p->left == y) p->left = x;
+    else p->right = x;
+    avl_update(y); avl_update(x);
+    return x;
+}
+static void avl_rebalance(region_node *n)
+{
+    while (n) {
+        avl_update(n);
+        int bf = avl_bf(n);
+        if (bf > 1) {
+            if (avl_bf(n->left) < 0) avl_rot_left(n->left);
+            n = avl_rot_right(n);
+        } else if (bf < -1) {
+            if (avl_bf(n->right) > 0) avl_rot_right(n->right);
+            n = avl_rot_left(n);
+        }
+        n = n->parent;
+    }
+}
+static region_node *region_next(region_node *n)
+{
+    if (!n) return NULL;
+    if (n->right) { n = n->right; while (n->left) n = n->left; return n; }
+    while (n->parent && n == n->parent->right) n = n->parent;
+    return n->parent;
+}
+static region_node *region_prev(region_node *n)
+{
+    if (!n) return NULL;
+    if (n->left) { n = n->left; while (n->right) n = n->right; return n; }
+    while (n->parent && n == n->parent->left) n = n->parent;
+    return n->parent;
 }
 static int win_to_prot(DWORD p)
 {
@@ -71,71 +158,179 @@ static int win_to_prot(DWORD p)
     }
 }
 
-static void region_insert(region r)
+static region_node *region_insert(region r)
 {
-    /* Pre-reserve slack on normal paths so fault handlers never grow; even if consecutive faults
-     * exhaust slack, region_grow_locked uses async-signal-safe mmap/mremap and never realloc(). */
-    region_ensure_slack_locked();
-    if (nregions == capregions && !region_grow_locked(nregions + REGION_FAULT_SLACK)) return;
-    int lo = 0, hi = nregions;   /* after the last region that starts at or below r */
-    while (lo < hi) { int m = (lo + hi) / 2; if (regions[m].base <= r.base) lo = m + 1; else hi = m; }
-    memmove(&regions[lo + 1], &regions[lo], sizeof(region) * (nregions - lo));
-    regions[lo] = r; nregions++;
-}
-static int region_find(const void *a)
-{
-    int lo = 0, hi = nregions - 1;
-    while (lo <= hi) {
-        int mid = (lo + hi) / 2;
-        if ((const uint8_t *)a < regions[mid].base) hi = mid - 1;
-        else if ((const uint8_t *)a >= regions[mid].base + regions[mid].size) lo = mid + 1;
-        else return mid;
+    region_node *n = region_node_alloc();
+    if (!n) return NULL;
+    n->r = r; n->left = n->right = NULL; n->height = 1;
+    region_node *p = NULL, *cur = region_root;
+    while (cur) {
+        p = cur;
+        cur = r.base < cur->r.base ? cur->left : cur->right;
     }
-    return -1;
+    n->parent = p;
+    if (!p) region_root = n;
+    else if (r.base < p->r.base) p->left = n;
+    else p->right = n;
+    avl_rebalance(p);
+    return n;
+}
+static void region_erase(region_node *z)
+{
+    region_node *rebal = NULL;
+    if (!z->left || !z->right) {
+        region_node *ch = z->left ? z->left : z->right, *p = z->parent;
+        if (ch) ch->parent = p;
+        if (!p) region_root = ch;
+        else if (p->left == z) p->left = ch;
+        else p->right = ch;
+        rebal = p;
+    } else {
+        /* Relink in-order successor s into z's slot so s keeps its pointer identity. */
+        region_node *s = z->right;
+        while (s->left) s = s->left;
+        if (s->parent == z) {
+            s->left = z->left; s->left->parent = s;
+            s->parent = z->parent;
+            rebal = s;
+        } else {
+            region_node *sp = s->parent, *sr = s->right;
+            sp->left = sr;
+            if (sr) sr->parent = sp;
+            s->left = z->left; s->left->parent = s;
+            s->right = z->right; s->right->parent = s;
+            s->parent = z->parent;
+            rebal = sp;
+        }
+        if (!z->parent) region_root = s;
+        else if (z->parent->left == z) z->parent->left = s;
+        else z->parent->right = s;
+    }
+    region_node_free(z);
+    avl_rebalance(rebal);
+}
+static region_node *region_find(const void *a)
+{
+    const uint8_t *p = (const uint8_t *)a;
+    region_node *n = region_root;
+    while (n) {
+        if (p < n->r.base) n = n->left;
+        else if (p >= n->r.base + n->r.size) n = n->right;
+        else return n;
+    }
+    return NULL;
+}
+static region_node *region_lower_bound(const uint8_t *a)
+{
+    region_node *n = region_root, *res = NULL;
+    while (n) {
+        if (n->r.base >= a) { res = n; n = n->left; }
+        else n = n->right;
+    }
+    return res;
+}
+static region_node *region_upper_bound(uintptr_t a)
+{
+    region_node *n = region_root, *res = NULL;
+    while (n) {
+        if ((uintptr_t)n->r.base > a) { res = n; n = n->left; }
+        else n = n->right;
+    }
+    return res;
+}
+static region_node *region_first_ending_above(const uint8_t *a)
+{
+    region_node *n = region_root, *res = NULL;
+    while (n) {
+        if (n->r.base + n->r.size > a) { res = n; n = n->left; }
+        else n = n->right;
+    }
+    return res;
+}
+static inline bool region_can_merge(const region &a, const region &b)
+{
+    return a.base + a.size == b.base && a.alloc_base == b.alloc_base &&
+           a.prot == b.prot && a.type == b.type && a.alloc_prot == b.alloc_prot &&
+           a.state == b.state && a.flags == b.flags;
+}
+static region_node *region_merge_prev(region_node *n)
+{
+    if (!n) return NULL;
+    region_node *p = region_prev(n);
+    if (p && region_can_merge(p->r, n->r)) {
+        p->r.size += n->r.size;
+        region_erase(n);
+        return p;
+    }
+    return n;
+}
+static void region_merge_next(region_node *n)
+{
+    if (!n) return;
+    region_node *nxt = region_next(n);
+    if (nxt && region_can_merge(n->r, nxt->r)) {
+        n->r.size += nxt->r.size;
+        region_erase(nxt);
+    }
 }
 
 /* set the protection (and the state, unless 0) of [a, a+len) across however many regions it
- * covers: overlapping regions are split at the edges, each piece keeps its allocation */
+ * covers: overlapping regions are split at the edges, each piece keeps its allocation, and
+ * identical adjacent pieces are coalesced back together */
 static void region_set(uint8_t *a, size_t len, DWORD prot, DWORD state)
 {
+    if (!len) return;
     uint8_t *end = a + len;
-    /* in batches (bug: a range over more than 21 regions, as guard pages and protection changes leave them, kept
-     * the old attributes in the table from the 22nd on) */
-    for (bool more = true; more && a < end; ) {
-        region add[64]; int nadd = 0;
-        more = false;
-        /* from the first region that ends above a, up to end (regions are sorted and do not overlap). Bug: every
-         * commit, decommit and protection change went through the whole table */
-        int lo = 0, hi = nregions;
-        while (lo < hi) { int m = (lo + hi) / 2; if (regions[m].base + regions[m].size <= a) lo = m + 1; else hi = m; }
-        for (int i = lo; i < nregions; ) {
-            region r = regions[i];
-            uint8_t *rb = r.base, *re = r.base + r.size;
-            if (rb >= end) break;
-            if (re <= a) { i++; continue; }
-            if (nadd + 3 > 64) { more = true; a = rb; break; }   /* regions are sorted: the rest starts here */
-            memmove(&regions[i], &regions[i + 1], sizeof(region) * (nregions - i - 1)); nregions--;
-            if (rb < a) add[nadd++] = (region){ rb, r.alloc_base, (size_t)(a - rb), r.prot, r.type, r.alloc_prot, r.state, r.flags };
-            uint8_t *ob = rb > a ? rb : a, *oe = re < end ? re : end;
-            add[nadd++] = (region){ ob, r.alloc_base, (size_t)(oe - ob), prot, r.type, r.alloc_prot, state ? state : r.state, r.flags };
-            if (re > end) add[nadd++] = (region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags };
+    if (end < a) return;
+    region_node *n = region_first_ending_above(a);
+    region_node *last_mod = NULL;
+    while (n && n->r.base < end) {
+        region_node *nxt = region_next(n);
+        region r = n->r;
+        uint8_t *rb = r.base, *re = r.base + r.size;
+        DWORD ns = state ? state : r.state;
+        if (r.prot == prot && r.state == ns) {
+            last_mod = region_merge_prev(n);
+            n = nxt;
+            continue;
         }
-        for (int k = 0; k < nadd; k++) region_insert(add[k]);
+        if (rb < a && re > end) {
+            n->r.size = (size_t)(a - rb);
+            region_insert((region){ a, r.alloc_base, (size_t)(end - a), prot, r.type, r.alloc_prot, ns, r.flags });
+            region_insert((region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags });
+            return;
+        } else if (rb < a) {
+            n->r.size = (size_t)(a - rb);
+            last_mod = region_merge_prev(region_insert((region){ a, r.alloc_base, (size_t)(re - a), prot, r.type, r.alloc_prot, ns, r.flags }));
+        } else if (re > end) {
+            n->r.size = (size_t)(end - rb);
+            n->r.prot = prot;
+            n->r.state = ns;
+            region_insert((region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags });
+            region_merge_prev(n);
+            return;
+        } else {
+            n->r.prot = prot;
+            n->r.state = ns;
+            last_mod = region_merge_prev(n);
+        }
+        n = nxt;
     }
+    region_merge_next(last_mod);
 }
 
-/* [a, a+len) lies inside the allocation of region i (which holds a), all of it committed if asked. The ranges
+/* [a, a+len) lies inside the allocation of region n (which holds a), all of it committed if asked. The ranges
  * VirtualAlloc(MEM_COMMIT), VirtualFree(MEM_DECOMMIT) and VirtualProtect work on may not leave their allocation.
  * Bug: they were applied to whatever followed: a decommit that ran past its allocation replaced the neighbours'
  * pages (other allocations, host memory), a commit or VirtualProtect made the address space behind it accessible. */
-static bool range_in_allocation(int i, uint8_t *a, size_t len, bool committed)
+static bool range_in_allocation(region_node *n, uint8_t *a, size_t len, bool committed)
 {
-    uint8_t *end = a + len, *ab = regions[i].alloc_base, *cur = a;
+    uint8_t *end = a + len, *ab = n->r.alloc_base, *cur = a;
     if (end < a) return false;
-    for (int k = i; k < nregions && cur < end; k++) {
-        if (regions[k].alloc_base != ab || regions[k].base > cur) return false;
-        if (committed && regions[k].state != MEM_COMMIT) return false;
-        cur = regions[k].base + regions[k].size;
+    for (region_node *k = n; k && cur < end; k = region_next(k)) {
+        if (k->r.alloc_base != ab || k->r.base > cur) return false;
+        if (committed && k->r.state != MEM_COMMIT) return false;
+        cur = k->r.base + k->r.size;
     }
     return cur >= end;
 }
@@ -169,8 +364,8 @@ static void hguard_remove_locked(uintptr_t a, uintptr_t e)
 /* PAGE_GUARD (mem_lock held): the page at a is a guard page: the guard is lifted (one page, as on Windows) */
 static bool guard_consume_locked(uintptr_t a)
 {
-    int i = region_find((void *)a);
-    if (i < 0) {
+    region_node *n = region_find((void *)a);
+    if (!n) {
         int k = hguard_find(a);
         if (k < 0) return false;
         uintptr_t page = a & ~(uintptr_t)0xFFF;
@@ -179,9 +374,9 @@ static bool guard_consume_locked(uintptr_t a)
         hguard_lifted[hguard_nlifted++ % 4] = page;
         return true;
     }
-    if (regions[i].state != MEM_COMMIT || !(regions[i].prot & 0x100)) return false;
+    if (n->r.state != MEM_COMMIT || !(n->r.prot & 0x100)) return false;
     uint8_t *page = (uint8_t *)(a & ~(uintptr_t)0xFFF);
-    DWORD np = regions[i].prot & ~0x100u;
+    DWORD np = n->r.prot & ~0x100u;
     mprotect(page, 4096, win_to_prot(np));
     region_set(page, 4096, np, 0);
     return true;
@@ -326,10 +521,10 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write)
         bool g = guard_consume_locked((uintptr_t)addr), now_ok = false;
         region_in_fault = false;
         if (!g) {   /* another thread took the guard off (its fault, VirtualProtect) between this fault and now */
-            int i = region_find(addr);
-            DWORD acc = i >= 0 && regions[i].state == MEM_COMMIT && !(regions[i].prot & 0x100) ? regions[i].prot & 0xFF : 0x01;
+            region_node *n = region_find(addr);
+            DWORD acc = n && n->r.state == MEM_COMMIT && !(n->r.prot & 0x100) ? n->r.prot & 0xFF : 0x01;
             now_ok = acc != 0x01 && (!write || acc == 0x04 || acc == 0x08 || acc == 0x40 || acc == 0x80);
-            if (i < 0) for (uintptr_t p : hguard_lifted) if (p && p == ((uintptr_t)addr & ~(uintptr_t)0xFFF)) now_ok = true;
+            if (!n) for (uintptr_t p : hguard_lifted) if (p && p == ((uintptr_t)addr & ~(uintptr_t)0xFFF)) now_ok = true;
         }
         mem_lock_leave();
         if (g) return 1;
@@ -356,8 +551,8 @@ extern "C" int tt_vm_program_prot(const void *addr)
 {
     if (__atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self()) return -1;
     mem_lock_enter();
-    int i = region_find(addr);
-    int prot = i >= 0 && regions[i].state == MEM_COMMIT ? (int)regions[i].prot : i >= 0 ? 0x01 : -1;
+    region_node *n = region_find(addr);
+    int prot = n && n->r.state == MEM_COMMIT ? (int)n->r.prot : n ? 0x01 : -1;
     mem_lock_leave();
     return prot;
 }
@@ -368,10 +563,10 @@ bool tt_memory_view_size(const void *p, size_t *size)
 {
     mem_lock_enter();
     size_t total = 0; bool found = false;
-    for (int k = 0; k < nregions; k++)
-        if (regions[k].alloc_base == (const uint8_t *)p && regions[k].type == 0x40000 /* MEM_MAPPED */) {
+    for (region_node *n = region_lower_bound((const uint8_t *)p); n && n->r.alloc_base == (const uint8_t *)p; n = region_next(n))
+        if (n->r.type == 0x40000 /* MEM_MAPPED */) {
             found = true;
-            size_t e = (size_t)(regions[k].base + regions[k].size - (const uint8_t *)p);
+            size_t e = (size_t)(n->r.base + n->r.size - (const uint8_t *)p);
             if (e > total) total = e;
         }
     mem_lock_leave();
@@ -382,18 +577,29 @@ bool tt_memory_view_size(const void *p, size_t *size)
 /* cut [a, a+len) out of the table: overlapping regions keep only what lies outside */
 static void region_carve(uint8_t *a, size_t len)
 {
+    if (!len) return;
     uint8_t *end = a + len;
-    region add[16]; int nadd = 0;
-    for (int i = 0; i < nregions; ) {
-        region r = regions[i];
+    if (end < a) return;
+    for (region_node *n = region_first_ending_above(a); n && n->r.base < end; ) {
+        region_node *nxt = region_next(n);
+        region r = n->r;
         uint8_t *rb = r.base, *re = r.base + r.size;
-        if (re <= a || rb >= end) { i++; continue; }
-        if (nadd + 2 > 16) break;
-        memmove(&regions[i], &regions[i + 1], sizeof(region) * (nregions - i - 1)); nregions--;
-        if (rb < a) { add[nadd] = r; add[nadd].size = (size_t)(a - rb); nadd++; }
-        if (re > end) { add[nadd] = r; add[nadd].base = end; add[nadd].size = (size_t)(re - end); nadd++; }
+        if (rb < a && re > end) {
+            n->r.size = (size_t)(a - rb);
+            region_insert((region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags });
+            break;
+        } else if (rb < a) {
+            n->r.size = (size_t)(a - rb);
+        } else if (re > end) {
+            /* Safe in-place key update: intervals are disjoint so no node lies in (rb, end]. */
+            n->r.base = end;
+            n->r.size = (size_t)(re - end);
+            break;
+        } else {
+            region_erase(n);
+        }
+        n = nxt;
     }
-    for (int k = 0; k < nadd; k++) region_insert(add[k]);
 }
 void tt_memory_register(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base)
 {
@@ -408,8 +614,8 @@ void tt_memory_register(void *base, size_t size, DWORD prot, DWORD type, void *a
 void tt_memory_mark_no_change(void *alloc_base)
 {
     mem_lock_enter();
-    for (int k = 0; k < nregions; k++)
-        if (regions[k].alloc_base == (uint8_t *)alloc_base) regions[k].flags |= 1;
+    for (region_node *n = region_lower_bound((const uint8_t *)alloc_base); n && n->r.alloc_base == (uint8_t *)alloc_base; n = region_next(n))
+        n->r.flags |= 1;
     mem_lock_leave();
 }
 /* views of a SEC_RESERVE section (pagefile-backed, not named): their pages start reserved, VirtualAlloc(MEM_COMMIT)
@@ -492,20 +698,20 @@ static void rview_sync(int k)
     if (v.seen_gen == v.sec->gen) return;
     v.seen_gen = v.sec->gen;
     for (uint8_t *cur = v.base, *end = v.base + v.size; cur < end; ) {
-        int i = region_find(cur);
-        if (i < 0) break;
-        uint8_t *re = regions[i].base + regions[i].size;
+        region_node *n = region_find(cur);
+        if (!n) break;
+        uint8_t *re = n->r.base + n->r.size;
         if (re > end) re = end;
-        if (regions[i].state == MEM_RESERVE) rview_pick_up(k, cur, (size_t)(re - cur));
+        if (n->r.state == MEM_RESERVE) rview_pick_up(k, cur, (size_t)(re - cur));
         cur = re;
     }
 }
-/* region i (holding a) after the reserve view it may lie in caught up (rview_sync): its index now */
-static int rview_sync_at(const void *a, int i)
+/* region n (holding a) after the reserve view it may lie in caught up (rview_sync): its node now */
+static region_node *rview_sync_at(const void *a, region_node *n)
 {
-    if (i < 0 || regions[i].type != 0x40000 /* MEM_MAPPED */ || !nrviews) return i;
+    if (!n || n->r.type != 0x40000 /* MEM_MAPPED */ || !nrviews) return n;
     int k = rview_find(a);
-    if (k < 0 || rviews[k].seen_gen == rviews[k].sec->gen) return i;
+    if (k < 0 || rviews[k].seen_gen == rviews[k].sec->gen) return n;
     rview_sync(k);
     return region_find(a);
 }
@@ -563,13 +769,14 @@ static bool rview_fault(void *addr, int write)
     if (!__atomic_load_n(&nrviews, __ATOMIC_ACQUIRE) || __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self()) return false;
     mem_lock_enter();
     uint8_t *pg = (uint8_t *)((uintptr_t)addr & ~(uintptr_t)0xFFF);
-    int k = rview_find(pg), i = k >= 0 ? region_find(pg) : -1;
-    if (i >= 0 && regions[i].state == MEM_RESERVE) {
+    int k = rview_find(pg);
+    region_node *n = k >= 0 ? region_find(pg) : NULL;
+    if (n && n->r.state == MEM_RESERVE) {
         region_in_fault = true;
-        if (rview_pick_up(k, pg, 0x1000)) i = region_find(pg);
+        if (rview_pick_up(k, pg, 0x1000)) n = region_find(pg);
         region_in_fault = false;
     }
-    DWORD acc = i >= 0 && regions[i].state == MEM_COMMIT && !(regions[i].prot & 0x100) ? regions[i].prot & 0xFF : 0x01;
+    DWORD acc = n && n->r.state == MEM_COMMIT && !(n->r.prot & 0x100) ? n->r.prot & 0xFF : 0x01;
     bool ok = acc != 0x01 && (!write || acc == 0x04 || acc == 0x08 || acc == 0x40 || acc == 0x80);
     mem_lock_leave();
     return ok;
@@ -582,7 +789,11 @@ void tt_memory_unregister(void *base)
     for (int k = 0; k < nrviews; )
         if (rviews[k].base == ab) { rsec_put_locked(rviews[k].sec); rviews[k] = rviews[nrviews - 1]; __atomic_store_n(&nrviews, nrviews - 1, __ATOMIC_RELEASE); }
         else k++;
-    for (int i = 0; i < nregions; ) if (regions[i].alloc_base == ab) { memmove(&regions[i], &regions[i + 1], sizeof(region) * (nregions - i - 1)); nregions--; } else i++;
+    for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; ) {
+        region_node *nxt = region_next(n);
+        region_erase(n);
+        n = nxt;
+    }
     mem_lock_leave();
 }
 
@@ -889,16 +1100,16 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
     if (addr && !(type & MEM_RESERVE)) {
         /* commit (part of) an existing reservation */
         uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
-        int i = region_find(a);
+        region_node *n = region_find(a);
         size = (((uintptr_t)addr + bytes + 0xFFF) & ~0xFFFul) - (uintptr_t)a;   /* the pages the range touches (bug: an address inside a page lost the last one) */
-        if (i < 0 || !range_in_allocation(i, a, size, false)) { mem_lock_leave(); *err = (487 /* ERROR_INVALID_ADDRESS */); return NULL; }
+        if (!n || !range_in_allocation(n, a, size, false)) { mem_lock_leave(); *err = (487 /* ERROR_INVALID_ADDRESS */); return NULL; }
         /* a view's pages: at most the view's access (FILE_MAP_READ: no write, no FILE_MAP_EXECUTE: no execute).
          * Windows: STATUS_INVALID_PAGE_PROTECTION, ERROR_INVALID_PARAMETER. Bug: PAGE_READWRITE made a shared
          * read-only view writable. */
-        if (regions[i].type == 0x40000 /* MEM_MAPPED */ && !(type & MEM_RESET) && (win_to_prot(prot & 0xFF) & ~win_to_prot(regions[i].alloc_prot & 0xFF))) {
+        if (n->r.type == 0x40000 /* MEM_MAPPED */ && !(type & MEM_RESET) && (win_to_prot(prot & 0xFF) & ~win_to_prot(n->r.alloc_prot & 0xFF))) {
             mem_lock_leave(); *err = ERROR_INVALID_PARAMETER; return NULL;
         }
-        int k = regions[i].type == 0x40000 /* MEM_MAPPED */ && !(type & MEM_RESET) ? rview_find(a) : -1;
+        int k = n->r.type == 0x40000 /* MEM_MAPPED */ && !(type & MEM_RESET) ? rview_find(a) : -1;
         if (type & MEM_RESET) { madvise(a, size, MADV_DONTNEED); res = a; }
         else if (mprotect(a, size, win_to_prot(prot)) == 0) {
             res = a;
@@ -972,32 +1183,32 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type)
     vm_change changed_;   /* (when it returns) */
     if (!addr || (type != MEM_RELEASE && type != MEM_DECOMMIT)) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
     mem_lock_enter();
-    int i = region_find(addr);
-    if (i < 0) { mem_lock_leave(); return (NTSTATUS)0xC00000A0; }                               /* STATUS_MEMORY_NOT_ALLOCATED */
-    if (regions[i].type == 0x1000000 /* MEM_IMAGE */ || regions[i].type == 0x40000 /* MEM_MAPPED */) { mem_lock_leave(); return (NTSTATUS)0xC000000D; }
+    region_node *n = region_find(addr);
+    if (!n) { mem_lock_leave(); return (NTSTATUS)0xC00000A0; }                               /* STATUS_MEMORY_NOT_ALLOCATED */
+    if (n->r.type == 0x1000000 /* MEM_IMAGE */ || n->r.type == 0x40000 /* MEM_MAPPED */) { mem_lock_leave(); return (NTSTATUS)0xC000000D; }
     if (type & MEM_RELEASE) {
-        uint8_t *ab = regions[i].alloc_base;
+        uint8_t *ab = n->r.alloc_base;
         if (size) { mem_lock_leave(); return (NTSTATUS)0xC000000D; }
         if ((uint8_t *)addr != ab) { mem_lock_leave(); return (NTSTATUS)0xC000009F; }             /* STATUS_FREE_VM_NOT_AT_BASE */
         size_t total = 0;
-        for (int k = 0; k < nregions; k++) if (regions[k].alloc_base == ab) { uint8_t *e = regions[k].base + regions[k].size; if ((size_t)(e - ab) > total) total = e - ab; }
-        if (tt_debug > 1) TT_TRACE("VirtualFree(%p): release %p+%#zx (region %p+%#zx type %#x)\n", addr, ab, total, regions[i].base, regions[i].size, regions[i].type);
+        for (region_node *k = n; k && k->r.alloc_base == ab; k = region_next(k)) { uint8_t *e = k->r.base + k->r.size; if ((size_t)(e - ab) > total) total = e - ab; }
+        if (tt_debug > 1) TT_TRACE("VirtualFree(%p): release %p+%#zx (region %p+%#zx type %#x)\n", addr, ab, total, n->r.base, n->r.size, n->r.type);
         vm_unmap_locked(ab, total, true);
         extern void tt_write_watch_remove(void *base);
         tt_write_watch_remove(ab);
-        for (int k = 0; k < nregions; ) if (regions[k].alloc_base == ab) { memmove(&regions[k], &regions[k + 1], sizeof(region) * (nregions - k - 1)); nregions--; } else k++;
+        for (region_node *k = n; k && k->r.alloc_base == ab; ) { region_node *nxt = region_next(k); region_erase(k); k = nxt; }
     } else {
         uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
         if (!size) {   /* size 0: the whole allocation, and only from its base (Windows; bug: to the end of one region) */
-            uint8_t *ab = regions[i].alloc_base, *e = a;
+            uint8_t *ab = n->r.alloc_base, *e = a;
             if (a != ab) { mem_lock_leave(); return (NTSTATUS)0xC000009F; }   /* STATUS_FREE_VM_NOT_AT_BASE */
-            for (int k = i; k < nregions && regions[k].alloc_base == ab; k++) e = regions[k].base + regions[k].size;
+            for (region_node *k = n; k && k->r.alloc_base == ab; k = region_next(k)) e = k->r.base + k->r.size;
             size = (size_t)(e - a);
         } else {
             if ((uintptr_t)addr + size < (uintptr_t)addr || (uintptr_t)addr + size > ~(uintptr_t)0 - 0xFFFul) { mem_lock_leave(); return (NTSTATUS)0xC000001A; }
             size = (((uintptr_t)addr + size + 0xFFF) & ~0xFFFul) - (uintptr_t)a;
         }
-        if (!range_in_allocation(i, a, size, false)) { mem_lock_leave(); return (NTSTATUS)0xC000001A; }   /* STATUS_UNABLE_TO_FREE_VM */
+        if (!range_in_allocation(n, a, size, false)) { mem_lock_leave(); return (NTSTATUS)0xC000001A; }   /* STATUS_UNABLE_TO_FREE_VM */
         if (mmap(a, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
             mem_lock_leave();
             return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
@@ -1178,8 +1389,8 @@ DWORD tt_virtual_protect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
     uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
     size_t len = (((uintptr_t)addr + size + 0xFFF) & ~0xFFFul) - (uintptr_t)a;
     mem_lock_enter();
-    int i = region_find(a);
-    if (i < 0) {
+    region_node *n = region_find(a);
+    if (!n) {
         /* host code: programs patch exported functions in place (crash reporters hook
          * SetUnhandledExceptionFilter, overlays hook Present) and may ask for PAGE_READWRITE. The
          * rest of the page is still Titania's code, so it stays executable. */
@@ -1214,16 +1425,16 @@ DWORD tt_virtual_protect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
         TT_TRACE("VirtualProtect(%p, %#zx) on host memory: %#x -> %#x%s\n", addr, size, cur, np, guard ? " guard" : "");
         return 0;
     }
-    i = rview_sync_at(a, i);   /* pages another view of a SEC_RESERVE section committed are committed here (bug: ERROR_INVALID_ADDRESS) */
+    n = rview_sync_at(a, n);   /* pages another view of a SEC_RESERVE section committed are committed here (bug: ERROR_INVALID_ADDRESS) */
     /* Windows: the range lies in one allocation and is committed (ERROR_INVALID_ADDRESS), PAGE_GUARD does not go
      * with PAGE_NOACCESS, and the old protection must have somewhere to go (ERROR_NOACCESS) */
     DWORD bad = !old ? 998 /* ERROR_NOACCESS */ : (prot & 0x100) && (prot & 0xFF) == 0x01 ? ERROR_INVALID_PARAMETER :
-                !range_in_allocation(i, a, len, true) ? 487 /* ERROR_INVALID_ADDRESS */ :
-                (regions[i].flags & 1) ? ERROR_INVALID_PARAMETER : 0;   /* SEC_NO_CHANGE: STATUS_INVALID_PAGE_PROTECTION */
+                !n || !range_in_allocation(n, a, len, true) ? 487 /* ERROR_INVALID_ADDRESS */ :
+                (n->r.flags & 1) ? ERROR_INVALID_PARAMETER : 0;   /* SEC_NO_CHANGE: STATUS_INVALID_PAGE_PROTECTION */
     if (bad) { mem_lock_leave(); return bad; }
-    if (old) *old = regions[i].prot;
-    if (i >= 0 && tt_debug && regions[i].prot != 0x04 && regions[i].prot != 0x08)
-        TT_TRACE("VirtualProtect(%p, %#zx, %#x): old %#x from region %p+%#zx state %#x type %#x\n", addr, size, prot, regions[i].prot, regions[i].base, regions[i].size, regions[i].state, regions[i].type);
+    if (old) *old = n->r.prot;
+    if (tt_debug && n->r.prot != 0x04 && n->r.prot != 0x08)
+        TT_TRACE("VirtualProtect(%p, %#zx, %#x): old %#x from region %p+%#zx state %#x type %#x\n", addr, size, prot, n->r.prot, n->r.base, n->r.size, n->r.state, n->r.type);
     /* under the lock: the table and the pages change together (a guard fault on another thread reads both) */
     if (mprotect(a, len, win_to_prot(prot)) != 0) { int e = errno; mem_lock_leave(); return tt_errno_to_win(e); }
     region_set(a, len, prot, 0);
@@ -1434,16 +1645,16 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
     memset(mbi, 0, sizeof *mbi);
     tt_lazy_export_dir(addr, 1);   /* not "no access" for a builtin's export directory that was never read */
     mem_lock_enter();
-    int i = region_find(addr);
-    i = rview_sync_at(addr, i);   /* pages of a SEC_RESERVE view that another view committed since: committed here too */
-    if (i >= 0) {
+    region_node *n = region_find(addr);
+    n = rview_sync_at(addr, n);   /* pages of a SEC_RESERVE view that another view committed since: committed here too */
+    if (n) {
         /* Windows: from the page asked about to the end of the run of pages with the same attributes in this
          * allocation. Bug: the table's entry was reported: its start as BaseAddress, and one piece of a run
          * that VirtualProtect or a guard fault had split. */
-        region *r = &regions[i];
+        region *r = &n->r;
         uint8_t *page = (uint8_t *)((uintptr_t)addr & ~(uintptr_t)0xFFF), *end = r->base + r->size;
-        for (int k = i + 1; k < nregions && regions[k].base == end && regions[k].alloc_base == r->alloc_base && regions[k].state == r->state &&
-                            regions[k].type == r->type && (r->state != MEM_COMMIT || regions[k].prot == r->prot); k++) end = regions[k].base + regions[k].size;
+        for (region_node *k = region_next(n); k && k->r.base == end && k->r.alloc_base == r->alloc_base && k->r.state == r->state &&
+                            k->r.type == r->type && (r->state != MEM_COMMIT || k->r.prot == r->prot); k = region_next(k)) end = k->r.base + k->r.size;
         mbi->BaseAddress = page; mbi->AllocationBase = r->alloc_base; mbi->AllocationProtect = r->alloc_prot;
         mbi->RegionSize = (SIZE_T)(end - page); mbi->State = r->state; mbi->Protect = r->state == MEM_COMMIT ? r->prot : 0; mbi->Type = r->type;
         mem_lock_leave();
@@ -1454,9 +1665,7 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
      * the reservation showed as committed PAGE_NOACCESS memory, 6 TB of it, from /proc/self/maps.) */
     if (int pi = vm_npool ? vm_pool_of((uintptr_t)addr, (uintptr_t)addr + 1) : -1; pi >= 0) {
         uintptr_t a = (uintptr_t)addr & ~(uintptr_t)0xFFF, e = vm_pool[pi].hi;
-        int lo = 0, hi = nregions;
-        while (lo < hi) { int m = (lo + hi) / 2; if ((uintptr_t)regions[m].base <= a) lo = m + 1; else hi = m; }
-        if (lo < nregions && (uintptr_t)regions[lo].base < e) e = (uintptr_t)regions[lo].base;
+        if (region_node *ub = region_upper_bound(a); ub && (uintptr_t)ub->r.base < e) e = (uintptr_t)ub->r.base;
         mem_lock_leave();
         mbi->BaseAddress = (void *)a; mbi->RegionSize = e - a; mbi->State = MEM_FREE; mbi->Protect = 0x01;
         return sizeof *mbi;
@@ -1525,10 +1734,10 @@ DWORD tt_vm_reuse(void *addr, SIZE_T size, bool need_rw, bool discard)
     bool used_host = false;
     uintptr_t first_host = end;
     for (uintptr_t cur = a; cur < end; ) {
-        int i = region_find((const void *)cur);
-        i = rview_sync_at((const void *)cur, i);
-        if (i >= 0) {
-            region *r = &regions[i];
+        region_node *n = region_find((const void *)cur);
+        n = rview_sync_at((const void *)cur, n);
+        if (n) {
+            region *r = &n->r;
             if (r->state != MEM_COMMIT || r->type != MEM_PRIVATE || !prot_ok(r->prot)) {
                 mem_lock_leave();
                 return ERROR_INVALID_PARAMETER;
@@ -1566,9 +1775,7 @@ DWORD tt_vm_reuse(void *addr, SIZE_T size, bool need_rw, bool discard)
         uintptr_t next = (b >= end || mbi.RegionSize >= end - b) ? end : b + mbi.RegionSize;
         if (next <= cur) return ERROR_INVALID_PARAMETER;
         mem_lock_enter();
-        int lo = 0, hi = nregions;
-        while (lo < hi) { int m = (lo + hi) / 2; if ((uintptr_t)regions[m].base <= cur) lo = m + 1; else hi = m; }
-        if (lo < nregions && (uintptr_t)regions[lo].base < next) next = (uintptr_t)regions[lo].base;
+        if (region_node *ub = region_upper_bound(cur); ub && (uintptr_t)ub->r.base < next) next = (uintptr_t)ub->r.base;
         if (next <= cur) { mem_lock_leave(); return ERROR_INVALID_PARAMETER; }
         cur = next;
     }
@@ -1584,10 +1791,10 @@ DWORD tt_vm_reuse(void *addr, SIZE_T size, bool need_rw, bool discard)
             }
         }
         for (uintptr_t c = a; c < end; ) {
-            int i = region_find((const void *)c);
-            i = rview_sync_at((const void *)c, i);
-            if (i >= 0) {
-                region *r = &regions[i];
+            region_node *n = region_find((const void *)c);
+            n = rview_sync_at((const void *)c, n);
+            if (n) {
+                region *r = &n->r;
                 if (r->state != MEM_COMMIT || r->type != MEM_PRIVATE || !prot_ok(r->prot)) {
                     mem_lock_leave();
                     return ERROR_INVALID_PARAMETER;
@@ -1599,9 +1806,7 @@ DWORD tt_vm_reuse(void *addr, SIZE_T size, bool need_rw, bool discard)
             }
             if (c < first_host) { mem_lock_leave(); return ERROR_INVALID_PARAMETER; }
             uintptr_t next = end;
-            int lo = 0, hi = nregions;
-            while (lo < hi) { int m = (lo + hi) / 2; if ((uintptr_t)regions[m].base <= c) lo = m + 1; else hi = m; }
-            if (lo < nregions && (uintptr_t)regions[lo].base < next) next = (uintptr_t)regions[lo].base;
+            if (region_node *ub = region_upper_bound(c); ub && (uintptr_t)ub->r.base < next) next = (uintptr_t)ub->r.base;
             if (vm_touches_pool(c, next) || next <= c) { mem_lock_leave(); return ERROR_INVALID_PARAMETER; }
             c = next;
         }
