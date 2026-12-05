@@ -72,6 +72,7 @@ struct node {
     LPARAM lparam = 0;
     UINT state = 0;
     int integral = 1;
+    int cached_w = -1;
 };
 struct treeview {
     HWND hwnd;
@@ -83,7 +84,7 @@ struct treeview {
     HANDLE il[3] = {}, font = nullptr;
     COLORREF bk = CLR_DEFAULT_, fg = CLR_DEFAULT_, line = CLR_DEFAULT_;
     DWORD ex = 0;
-    bool unicode_notify = true, focused = false, redraw = true, in_scroll = false, dragging = false, deleting = false;
+    bool unicode_notify = true, focused = false, redraw = true, in_scroll = false, dragging = false, deleting = false, scroll_dirty = false;
     POINT down = {}; node *down_item = nullptr;
     std::u16string search; uint64_t search_time = 0;
     HWND edit = nullptr; node *edit_item = nullptr, *click_item = nullptr;   /* label editing */
@@ -159,23 +160,30 @@ int state_w(treeview *t) { return (tv_style(t) & TVS_CHECKBOXES) || t->il[2] ? 1
 int image_w(treeview *t) { SIZE s = il_size(t->il[0]); return s.cx ? s.cx + 3 : 0; }
 /* where an item's parts start (client coordinates) */
 int item_x(treeview *t, node *n) { return -t->xoff + (level_of(n) + (root_lines(t) ? 1 : 0)) * t->indent; }
+HANDLE make_bold_font(HANDLE base)
+{
+    struct LOGFONTW_ { LONG h, w, esc, ori, weight; BYTE it, ul, so, cs, op, cp, q, pf; WCHAR face[32]; } lf;
+    UI("gdi32", GetObjectW, int (WINAPI *)(HANDLE, int, void *)); UI("gdi32", CreateFontIndirectW, HANDLE (WINAPI *)(const void *));
+    if (GetObjectW_(base, sizeof lf, &lf)) { lf.weight = 700; return CreateFontIndirectW_(&lf); }
+    return nullptr;
+}
 RECT text_rect(treeview *t, node *n, int row)
 {
     int h = item_height(t), x = item_x(t, n) + state_w(t) + image_w(t), y = (row - t->top) * h;
-    window_dc d(t->hwnd, false);
-    int w = 0;
-    if (d.dc) {
-        gdi g(d.dc);
-        HANDLE bold = nullptr;
-        if (n->state & TVIS_BOLD) {
-            struct LOGFONTW_ { LONG h, w, esc, ori, weight; BYTE it, ul, so, cs, op, cp, q, pf; WCHAR face[32]; } lf;
-            UI("gdi32", GetObjectW, int (WINAPI *)(HANDLE, int, void *)); UI("gdi32", CreateFontIndirectW, HANDLE (WINAPI *)(const void *));
-            if (GetObjectW_(t->font ? t->font : default_font(), sizeof lf, &lf)) { lf.weight = 700; bold = CreateFontIndirectW_(&lf); }
+    int w = (!n->cb && n->cached_w >= 0) ? n->cached_w : -1;
+    if (w < 0) {
+        w = 0;
+        window_dc d(t->hwnd, false);
+        if (d.dc) {
+            gdi g(d.dc);
+            HANDLE base = t->font ? t->font : default_font();
+            HANDLE bold = (n->state & TVIS_BOLD) ? make_bold_font(base) : nullptr;
+            HANDLE o = g.select(bold ? bold : base);
+            w = g.width(text_of(t, n)) + 4;
+            g.select(o);
+            if (bold) { UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE)); DeleteObject_(bold); }
+            if (!n->cb) n->cached_w = w;
         }
-        HANDLE o = g.select(bold ? bold : (t->font ? t->font : default_font()));
-        w = g.width(text_of(t, n)) + 4;
-        g.select(o);
-        if (bold) { UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE)); DeleteObject_(bold); }
     }
     return { x, y, x + w, y + h };
 }
@@ -185,6 +193,8 @@ RECT text_rect(treeview *t, node *n, int row)
 void update_scroll(treeview *t)
 {
     if (t->in_scroll || (tv_style(t) & TVS_NOSCROLL)) return;
+    if (!t->redraw) { t->scroll_dirty = true; return; }
+    t->scroll_dirty = false;
     t->in_scroll = true;
     std::vector<node *> v; visible(t, v);
     int n = (int)v.size(), pp = rows_visible(t);
@@ -193,8 +203,42 @@ void update_scroll(treeview *t)
     UI("user32", SetScrollInfo, int (WINAPI *)(HWND, int, const SCROLLINFO_ *, BOOL));
     SCROLLINFO_ vs = { sizeof vs, 0x7, 0, n ? n - 1 : 0, (UINT)(pp > 0 ? pp : 1), t->top, 0 };
     SetScrollInfo_(t->hwnd, 1 /* SB_VERT */, &vs, TRUE);
-    int maxw = 0;
-    for (int r = 0; r < n && r < 4096; r++) { RECT x = text_rect(t, v[(size_t)r], r); if (x.right + t->xoff > maxw) maxw = x.right + t->xoff; }
+    int maxw = 0, lim = n < 4096 ? n : 4096;
+    bool rl = root_lines(t);
+    int extra_x = state_w(t) + image_w(t);
+    bool need_dc = false;
+    for (int r = 0; r < lim; r++) if (v[(size_t)r]->cb || v[(size_t)r]->cached_w < 0) { need_dc = true; break; }
+    if (!need_dc) {
+        for (int r = 0; r < lim; r++) {
+            node *nd = v[(size_t)r];
+            int right = (level_of(nd) + (rl ? 1 : 0)) * t->indent + extra_x + nd->cached_w;
+            if (right > maxw) maxw = right;
+        }
+    } else {
+        window_dc d(t->hwnd, false);
+        HANDLE base = t->font ? t->font : default_font();
+        HANDLE bold = nullptr, orig = nullptr;
+        bool cur_bold = false;
+        if (d.dc) {
+            gdi g(d.dc);
+            orig = g.select(base);
+            for (int r = 0; r < lim; r++) {
+                node *nd = v[(size_t)r];
+                int w = (!nd->cb && nd->cached_w >= 0) ? nd->cached_w : -1;
+                if (w < 0) {
+                    bool is_bold = (nd->state & TVIS_BOLD) != 0;
+                    if (is_bold && !bold) bold = make_bold_font(base);
+                    if (is_bold != cur_bold) { g.select(is_bold && bold ? bold : base); cur_bold = is_bold; }
+                    w = g.width(text_of(t, nd)) + 4;
+                    if (!nd->cb) nd->cached_w = w;
+                }
+                int right = (level_of(nd) + (rl ? 1 : 0)) * t->indent + extra_x + w;
+                if (right > maxw) maxw = right;
+            }
+            g.select(orig);
+            if (bold) { UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE)); DeleteObject_(bold); }
+        }
+    }
     RECT c; client_rect(t->hwnd, &c);
     if (t->xoff > maxw - c.right) t->xoff = maxw - c.right > 0 ? maxw - c.right : 0;
     SCROLLINFO_ hs = { sizeof hs, 0x7, 0, maxw ? maxw - 1 : 0, (UINT)(c.right > 0 ? c.right : 1), t->xoff, 0 };
@@ -311,7 +355,7 @@ void delete_node(treeview *t, node *n)
 }
 void apply(treeview *t, node *n, const TVITEMW_ *it, bool ansi)
 {
-    if (it->mask & TVIF_TEXT) { n->cb = it->pszText == LPSTR_TEXTCALLBACK_; n->text = text_in(it->pszText, ansi); }
+    if (it->mask & TVIF_TEXT) { n->cb = it->pszText == LPSTR_TEXTCALLBACK_; n->text = text_in(it->pszText, ansi); n->cached_w = -1; }
     if (it->mask & TVIF_IMAGE) n->image = it->iImage;
     if (it->mask & TVIF_SELECTEDIMAGE) n->selimage = it->iSelectedImage;
     if (it->mask & TVIF_CHILDREN) n->children = it->cChildren == -1 /* I_CHILDRENCALLBACK */ ? -1 : it->cChildren ? 1 : 0;
@@ -319,6 +363,7 @@ void apply(treeview *t, node *n, const TVITEMW_ *it, bool ansi)
     if (it->mask & TVIF_INTEGRAL) n->integral = it->iIntegral > 0 ? it->iIntegral : 1;
     if (it->mask & TVIF_STATE) {
         UINT m = it->stateMask & ~(UINT)TVIS_SELECTED;   /* the selection goes through TVM_SELECTITEM */
+        if (m & TVIS_BOLD) n->cached_w = -1;
         n->state = (n->state & ~m) | (it->state & m);
     }
     (void)t;
@@ -541,7 +586,7 @@ void end_edit(treeview *t, bool cancel)
         else { text_out(s, abuf.data(), (int)abuf.size(), true); di.item.pszText = abuf.data(); di.item.cchTextMax = (int)abuf.size(); }
     }
     LRESULT r = tv_notify(t, &di.hdr, (int)code(t, TVN_ENDLABELEDIT));
-    if (!cancel && r && item_of(t, n) && !n->cb) { n->text = s; changed(t); }
+    if (!cancel && r && item_of(t, n) && !n->cb) { n->text = s; n->cached_w = -1; changed(t); }
 }
 HWND edit_label(treeview *t, node *n)
 {
@@ -657,9 +702,9 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x000F: { if (wp) { paint(t, (HDC)wp); return 0; } painter p(h); if (p.dc) paint(t, p.dc); return 0; }
     case 0x0014: return 1;
     case 0x0005: changed(t); return 0;
-    case 0x0030: t->font = (HANDLE)wp; changed(t); return 0;
+    case 0x0030: t->font = (HANDLE)wp; for (node *n : t->live) n->cached_w = -1; changed(t); return 0;
     case 0x0031: return (LRESULT)t->font;
-    case 0x000B: t->redraw = wp != 0; if (wp) invalidate(h); return 0;
+    case 0x000B: t->redraw = wp != 0; if (wp) { if (t->scroll_dirty) { t->scroll_dirty = false; update_scroll(t); } invalidate(h); } return 0;
     case 0x0087: return 0x1 | 0x80;   /* DLGC_WANTARROWS | DLGC_WANTCHARS */
     case 0x0007: { t->focused = true; redraw(t); NMHDR_ nm = {}; tv_notify(t, &nm, NM_SETFOCUS); return 0; }
     case 0x0008: { t->focused = false; redraw(t); NMHDR_ nm = {}; tv_notify(t, &nm, NM_KILLFOCUS); return 0; }

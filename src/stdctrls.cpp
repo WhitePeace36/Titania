@@ -55,9 +55,30 @@ std::u16string title(HWND h) { tt_window *w = tt_window_get(h); return w && w->t
 void client(HWND h, RECT *r) { FN("user32", BOOL (WINAPI *)(HWND, RECT *), GetClientRect); *r = {}; GetClientRect_(h, r); }
 bool key_down(int vk) { FN("user32", SHORT (WINAPI *)(int), GetKeyState); return GetKeyState_(vk) < 0; }
 void beep() { FN("user32", BOOL (WINAPI *)(UINT), MessageBeep); MessageBeep_(0); }
+struct ctl_base { uint32_t refs = 1; };
+template <class T> struct ctl_ref {
+    T *p = nullptr;
+    ctl_ref() = default;
+    explicit ctl_ref(T *x) : p(x) { if (p) p->refs++; }
+    ctl_ref(const ctl_ref &) = delete;
+    ctl_ref &operator=(const ctl_ref &) = delete;
+    ctl_ref(ctl_ref &&o) noexcept : p(o.p) { o.p = nullptr; }
+    ~ctl_ref() { if (p && --p->refs == 0) delete p; }
+    explicit operator bool() const { return p != nullptr; }
+    T *operator->() const { return p; }
+    T *get() const { return p; }
+};
 template <class T> T *state(HWND h) { tt_window *w = tt_window_get(h); return w && w->extra ? *(T **)w->extra : nullptr; }
 template <class T> T *attach(HWND h) { tt_window *w = tt_window_get(h); if (!w || !w->extra) return nullptr; T *s = new T(); *(T **)w->extra = s; return s; }
-template <class T> void detach(HWND h) { tt_window *w = tt_window_get(h); if (w && w->extra) { delete *(T **)w->extra; *(T **)w->extra = nullptr; } }
+template <class T> void detach(HWND h)
+{
+    tt_window *w = tt_window_get(h);
+    if (w && w->extra) {
+        T *s = *(T **)w->extra;
+        *(T **)w->extra = nullptr;
+        if (s && --s->refs == 0) delete s;
+    }
+}
 
 /* GDI wrappers */
 struct gdi {
@@ -120,7 +141,7 @@ constexpr DWORD BS_LEFTTEXT = 0x20, BS_LEFT = 0x100, BS_RIGHT = 0x200, BS_CENTER
     BS_MULTILINE = 0x2000, BS_NOTIFY = 0x4000, BS_FLAT = 0x8000, WS_TABSTOP_ = 0x10000, WS_GROUP_ = 0x20000;
 constexpr UINT BST_CHECKED = 1, BST_INDETERMINATE = 2, BST_PUSHED = 4, BST_FOCUS = 8;
 
-struct button { UINT state = 0; HANDLE font = nullptr, image = nullptr; int image_type = 0; bool mouse = false, key = false, hot = false; };   /* hot: the pointer is over it (themed glyphs) */
+struct button : ctl_base { UINT state = 0; HANDLE font = nullptr, image = nullptr; int image_type = 0; bool mouse = false, key = false, hot = false; };   /* hot: the pointer is over it (themed glyphs) */
 
 int btype(HWND h) { return (int)(style_of(h) & BS_TYPEMASK); }
 bool is_check(int t) { return t == BS_CHECKBOX || t == BS_AUTOCHECKBOX || t == BS_3STATE || t == BS_AUTO3STATE; }
@@ -219,7 +240,8 @@ void button_paint(HWND h, button *b)
 }
 LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
-    button *b = state<button>(h);
+    ctl_ref<button> br(state<button>(h));
+    button *b = br.get();
     if (!b && m != WM_NCCREATE_) return def(h, m, wp, lp);
     int t = btype(h);
     switch (m) {
@@ -250,7 +272,10 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         [[fallthrough]];
     case WM_LBUTTONDOWN_:
         if (t == BS_GROUPBOX) return 0;
-        set_focus(h); set_capture(h);
+        set_focus(h);
+        if (!state<button>(h)) return 0;
+        set_capture(h);
+        if (!state<button>(h)) return 0;
         b->mouse = true; b->state |= BST_PUSHED; invalidate(h);
         return 0;
     case WM_MOUSEMOVE_:
@@ -265,6 +290,7 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!b->mouse) return 0;
         b->mouse = false;
         release_capture();
+        if (!state<button>(h)) return 0;
         if (b->state & BST_PUSHED) { b->state &= ~BST_PUSHED; invalidate(h); if (inside(h, lp)) button_click(h); }
         return 0;
     case 0x02A3:   /* WM_MOUSELEAVE */
@@ -314,7 +340,7 @@ enum { SS_LEFT, SS_CENTER, SS_RIGHT, SS_ICON, SS_BLACKRECT, SS_GRAYRECT, SS_WHIT
        SS_TYPEMASK = 0x1F };
 constexpr DWORD SS_NOPREFIX = 0x80, SS_NOTIFY = 0x100, SS_CENTERIMAGE = 0x200, SS_SUNKEN = 0x1000, SS_ELLIPSISMASK = 0xC000;
 
-struct stat_ { HANDLE font = nullptr, icon = nullptr, bitmap = nullptr; };
+struct stat_ : ctl_base { HANDLE font = nullptr, icon = nullptr, bitmap = nullptr; };
 
 void static_load_image(HWND h, stat_ *s, HINSTANCE inst, const WCHAR *name)
 {
@@ -403,7 +429,8 @@ void static_paint(HWND h, stat_ *s)
 }
 LRESULT WINAPI static_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
-    stat_ *s = state<stat_>(h);
+    ctl_ref<stat_> sr(state<stat_>(h));
+    stat_ *s = sr.get();
     if (!s && m != WM_NCCREATE_) return def(h, m, wp, lp);
     int t = (int)(style_of(h) & SS_TYPEMASK);
     switch (m) {
@@ -458,7 +485,7 @@ constexpr DWORD ES_CENTER = 1, ES_RIGHT = 2, ES_MULTILINE = 4, ES_UPPERCASE = 8,
     ES_NOHIDESEL = 0x100, ES_READONLY = 0x800, ES_WANTRETURN = 0x1000, ES_NUMBER = 0x2000;
 enum { EN_SETFOCUS = 0x100, EN_KILLFOCUS = 0x200, EN_CHANGE = 0x300, EN_UPDATE = 0x400, EN_MAXTEXT = 0x501 };
 
-struct edit {
+struct edit : ctl_base {
     std::u16string text, undo_text;
     int anchor = 0, caret = 0, undo_anchor = 0, undo_caret = 0;
     UINT limit = 30000;                 /* Windows' initial limit */
@@ -783,7 +810,8 @@ void edit_char(HWND h, edit *e, WPARAM ch)
 }
 LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
-    edit *e = state<edit>(h);
+    ctl_ref<edit> er(state<edit>(h));
+    edit *e = er.get();
     if (!e && m != WM_NCCREATE_) return def(h, m, wp, lp);
     switch (m) {
     case WM_NCCREATE_: {
@@ -848,7 +876,13 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_CHAR_: edit_char(h, e, wp); return 0;
     case WM_LBUTTONDOWN_: case WM_LBUTTONDBLCLK_: case WM_MOUSEMOVE_: {
         if (m == WM_MOUSEMOVE_ && !e->mouse) return def(h, m, wp, lp);
-        if (m != WM_MOUSEMOVE_) { set_focus(h); set_capture(h); e->mouse = true; }
+        if (m != WM_MOUSEMOVE_) {
+            set_focus(h);
+            if (!state<edit>(h)) return 0;
+            set_capture(h);
+            if (!state<edit>(h)) return 0;
+            e->mouse = true;
+        }
         measure mm(h, e);
         int x = (short)LOWORD_(lp), y = (short)HIWORD_(lp), pos;
         if (multiline(h)) {

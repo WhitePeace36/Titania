@@ -73,6 +73,7 @@ typedef struct { LONG tmHeight, tmAscent, tmDescent, tmInternalLeading, tmExtern
 namespace {
 struct lb_item { std::u16string text; ULONG_PTR data = 0; int height = 0; bool sel = false; };
 struct listbox {
+    uint32_t refs = 1;             /* under lb_lock (lb_map holds 1 until WM_NCDESTROY) */
     HWND hwnd, parent;
     DWORD style;
     UINT id;
@@ -88,7 +89,41 @@ struct listbox {
 }
 static std::mutex lb_lock;
 static std::unordered_map<HWND, listbox *> lb_map;
-static listbox *lb_get(HWND h) { std::lock_guard<std::mutex> l(lb_lock); auto it = lb_map.find(h); return it == lb_map.end() ? nullptr : it->second; }
+struct lb_ref {
+    listbox *b = nullptr;
+    lb_ref() = default;
+    explicit lb_ref(listbox *p) : b(p) {}
+    lb_ref(const lb_ref &) = delete;
+    lb_ref &operator=(const lb_ref &) = delete;
+    lb_ref(lb_ref &&o) noexcept : b(o.b) { o.b = nullptr; }
+    lb_ref &operator=(lb_ref &&o) noexcept { if (this != &o) { reset(); b = o.b; o.b = nullptr; } return *this; }
+    ~lb_ref() { reset(); }
+    void reset()
+    {
+        if (!b) return;
+        listbox *del = nullptr;
+        { std::lock_guard<std::mutex> l(lb_lock); if (--b->refs == 0) del = b; }
+        b = nullptr;
+        delete del;
+    }
+    explicit operator bool() const { return b != nullptr; }
+    listbox *operator->() const { return b; }
+    listbox *get() const { return b; }
+};
+static lb_ref lb_get(HWND h)
+{
+    std::lock_guard<std::mutex> l(lb_lock);
+    auto it = lb_map.find(h);
+    if (it == lb_map.end()) return {};
+    it->second->refs++;
+    return lb_ref(it->second);
+}
+static bool lb_alive(HWND h, const listbox *b)
+{
+    std::lock_guard<std::mutex> l(lb_lock);
+    auto it = lb_map.find(h);
+    return it != lb_map.end() && it->second == b;
+}
 
 static bool owner_draw(const listbox *b) { return b->style & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE); }
 static bool has_strings(const listbox *b) { return !owner_draw(b) || (b->style & LBS_HASSTRINGS); }
@@ -205,12 +240,16 @@ static void measure(listbox *b, int i)
     if (i < 0) { if (mi.itemHeight) b->item_height = (int)mi.itemHeight; }
     else if (i < (int)b->items.size()) b->items[i].height = (int)(mi.itemHeight ? mi.itemHeight : (UINT)b->item_height);
 }
+static void delete_notify_item(HWND hw, HWND par, UINT id, bool od, int i, ULONG_PTR data)
+{
+    if (!par || (!od && !data)) return;
+    DELETEITEMSTRUCT_ di = { ODT_LISTBOX, id, (UINT)i, hw, data };
+    send(par, 0x002D /* WM_DELETEITEM */, id, (LPARAM)&di);
+}
 static void delete_notify(listbox *b, int i)
 {
     if (!b->parent || i < 0 || i >= (int)b->items.size()) return;
-    if (!owner_draw(b) && !b->items[i].data) return;
-    DELETEITEMSTRUCT_ di = { ODT_LISTBOX, b->id, (UINT)i, b->hwnd, b->items[i].data };
-    send(b->parent, 0x002D /* WM_DELETEITEM */, b->id, (LPARAM)&di);
+    delete_notify_item(b->hwnd, b->parent, b->id, owner_draw(b), i, b->items[i].data);
 }
 static int insert(listbox *b, int at, LPARAM lp, bool sorted)
 {
@@ -345,21 +384,32 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
     switch (m) {
     case 0x0180: return insert(b, -1, lp, true);                                   /* LB_ADDSTRING */
     case 0x0181: return insert(b, (int)wp, lp, false);                             /* LB_INSERTSTRING */
-    case 0x0182:                                                                   /* LB_DELETESTRING */
-        if (!valid || (int)wp >= (int)b->items.size()) return LB_ERR;
-        delete_notify(b, (int)wp);
-        b->items.erase(b->items.begin() + (int)wp);
-        if (b->cur == (int)wp) b->cur = -1; else if (b->cur > (int)wp) b->cur--;
-        if (b->caret >= (int)wp && b->caret > 0) b->caret--;
+    case 0x0182: {                                                                 /* LB_DELETESTRING */
+        int idx = (int)wp;
+        if (!valid || idx >= (int)b->items.size()) return LB_ERR;
+        delete_notify(b, idx);
+        if (!lb_alive(b->hwnd, b)) return LB_ERR;
+        if (idx >= (int)b->items.size()) return (LRESULT)b->items.size();
+        b->items.erase(b->items.begin() + idx);
+        if (b->cur == idx) b->cur = -1; else if (b->cur > idx) b->cur--;
+        if (b->caret >= idx && b->caret > 0) b->caret--;
         if (b->anchor >= (int)b->items.size()) b->anchor = (int)b->items.size() - 1;
         set_top(b, b->top);
         redraw(b);
         return (LRESULT)b->items.size();
-    case 0x0184:                                                                   /* LB_RESETCONTENT */
-        for (int i = 0; i < (int)b->items.size(); i++) delete_notify(b, i);
-        b->items.clear(); b->nodata_count = 0; b->cur = b->caret = b->anchor = -1; b->top = 0;
+    }
+    case 0x0184: {                                                                 /* LB_RESETCONTENT */
+        std::vector<lb_item> old;
+        old.swap(b->items);
+        b->nodata_count = 0; b->cur = b->caret = b->anchor = -1; b->top = 0;
+        HWND hw = b->hwnd, par = b->parent; UINT id = b->id; bool od = owner_draw(b);
+        for (int i = 0; i < (int)old.size(); i++) {
+            delete_notify_item(hw, par, id, od, i, old[i].data);
+            if (!lb_alive(hw, b)) return 0;
+        }
         update_scroll(b); redraw(b);
         return 0;
+    }
     case 0x0185:                                                                   /* LB_SETSEL (wp: on, lp: index or -1) */
         if (!multi(b)) return LB_ERR;
         if ((int)lp == -1) { for (auto &it : b->items) it.sel = wp != 0; }
@@ -468,7 +518,8 @@ typedef LRESULT (WINAPI *defproc_t)(HWND, UINT, WPARAM, LPARAM);
 static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     U32(defproc_t, DefWindowProcW);
-    listbox *b = lb_get(h);
+    lb_ref br = lb_get(h);
+    listbox *b = br.get();
     if (!b) {
         if (m != 0x0081 /* WM_NCCREATE */ && m != 0x0001 /* WM_CREATE */) return DefWindowProcW_ ? DefWindowProcW_(h, m, wp, lp) : 0;
         tt_window *w = tt_window_get(h);
@@ -480,7 +531,9 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         b->ansi = w && !w->unicode;
         if ((b->style & LBS_OWNERDRAWVARIABLE) && (b->style & LBS_OWNERDRAWFIXED)) b->style &= ~LBS_OWNERDRAWFIXED;
         if (b->style & LBS_EXTENDEDSEL) b->style &= ~LBS_MULTIPLESEL;
+        b->refs = 2;   /* 1 for lb_map, 1 for local br */
         { std::lock_guard<std::mutex> l(lb_lock); lb_map[h] = b; }
+        br = lb_ref(b);
         font_height(b);
         if (b->style & LBS_OWNERDRAWFIXED) measure(b, -1);
     }
@@ -505,6 +558,7 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0201: {                                                                 /* WM_LBUTTONDOWN */
         U32(HWND (WINAPI *)(HWND), SetFocus);
         if (SetFocus_) SetFocus_(h);
+        if (!lb_alive(h, b)) return 0;
         click(b, item_at(b, (short)HIWORD(lp)), wp);
         return 0;
     }
@@ -546,10 +600,21 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     case 0x0082: {                                                                 /* WM_NCDESTROY */
-        for (int i = 0; i < (int)b->items.size(); i++) delete_notify(b, i);
-        { std::lock_guard<std::mutex> l(lb_lock); lb_map.erase(h); }
+        std::vector<lb_item> old;
+        old.swap(b->items);
+        HWND hw = b->hwnd, par = b->parent; UINT id = b->id; bool od = owner_draw(b);
+        for (int i = 0; i < (int)old.size(); i++) delete_notify_item(hw, par, id, od, i, old[i].data);
+        listbox *del = nullptr;
+        {
+            std::lock_guard<std::mutex> l(lb_lock);
+            auto it = lb_map.find(h);
+            if (it != lb_map.end() && it->second == b) {
+                lb_map.erase(it);
+                if (--b->refs == 0) del = b;
+            }
+        }
         tt_scroll_forget(h);
-        delete b;
+        delete del;
         return 0;
     }
     }

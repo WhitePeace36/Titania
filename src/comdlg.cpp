@@ -513,17 +513,17 @@ BOOL file_dialog(OFN *o, bool save, bool wide)
         for (auto &f : files) { out += name_part(f); out.push_back(0); }
     } else out = files[0];
     size_t need = wide ? out.size() + 1 : 0;
-    if (!wide) { for (size_t s = 0; s < out.size(); ) { wstr part = out.c_str() + s; need += to_a(part.c_str()).size() + 1; s += part.size() + 1; } need += files.size() > 1 ? 0 : 0; }
+    if (!wide) { for (size_t s = 0; s < out.size(); ) { wstr part = out.c_str() + s; need += to_a(part.c_str()).size() + 1; s += part.size() + 1; } if (files.size() > 1) need += 1; }
     if (need > o->nMaxFile) {
         dlg_error = FNERR_BUFFERTOOSMALL;
         if (o->nMaxFile >= 2 / (wide ? 2 : 1)) *(WORD *)o->lpstrFile = (WORD)need;   /* the size needed, in the first two bytes */
         return FALSE;
     }
-    if (wide) { memcpy(o->lpstrFile, out.c_str(), out.size() * 2); ((WCHAR *)o->lpstrFile)[out.size()] = 0; if (files.size() > 1) ((WCHAR *)o->lpstrFile)[out.size() - 0] = 0; }
+    if (wide) { memcpy(o->lpstrFile, out.c_str(), out.size() * 2); ((WCHAR *)o->lpstrFile)[out.size()] = 0; }
     else {
         char *dst = (char *)o->lpstrFile;
         for (size_t s = 0; s < out.size(); ) { wstr part = out.c_str() + s; std::string a = to_a(part.c_str()); memcpy(dst, a.c_str(), a.size() + 1); dst += a.size() + 1; s += part.size() + 1; }
-        *dst = 0;
+        if (files.size() > 1) *dst = 0;
     }
     wstr first_name = name_part(files[0]);
     if (files.size() > 1) { o->nFileOffset = (WORD)(wide ? d0.size() + 1 : to_a(d0.c_str()).size() + 1); o->nFileExtension = 0; }

@@ -504,7 +504,7 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
         HWND f = get_focus();
         if (f && is_child(h, f)) d->focus = f;
     }
-    if (!is_window(h)) return nullptr;
+    if (!is_window(h) || !(d = info(h))) return nullptr;
     if (show && !d->ended) show_window(h, 5 /* SW_SHOW */);
     return h;
 }
@@ -513,9 +513,14 @@ INT_PTR modal_loop(HWND h, HWND owner)
 {
     dialog *d = info(h);
     if (!d) return -1;
-    HWND top = nullptr;
+    HWND top = nullptr, disabled_owner = nullptr;
     if (owner) { FN("user32", HWND (WINAPI *)(HWND, UINT), GetAncestor); top = GetAncestor_(owner, 2 /* GA_ROOT */); }
-    if (top && enabled(top) && top != h) { enable_window(top, false); d->owner_disabled = true; d->owner = top; }
+    if (top && enabled(top) && top != h) {
+        enable_window(top, false);
+        disabled_owner = top;
+        if (!(d = info(h))) { if (is_window(disabled_owner)) enable_window(disabled_owner, true); return -1; }
+        d->owner_disabled = true; d->owner = top;
+    }
     if (!d->ended) show_window(h, 5);
     FN("user32", BOOL (WINAPI *)(MSG *, HWND, UINT, UINT, UINT), PeekMessageW);
     FN("user32", BOOL (WINAPI *)(void), WaitMessage);
@@ -524,11 +529,12 @@ INT_PTR modal_loop(HWND h, HWND owner)
     FN("user32", BOOL (WINAPI *)(HWND, MSG *), IsDialogMessageW);
     FN("user32", void (WINAPI *)(int), PostQuitMessage);
     bool idle_sent = false;
-    while (is_window(h) && !d->ended) {
+    while (is_window(h) && (d = info(h)) && !d->ended) {
         MSG m;
         if (!PeekMessageW_(&m, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
             if (!idle_sent && owner && !(style_of(h) & DS_NOIDLEMSG)) { idle_sent = true; send(owner, WM_ENTERIDLE_, 0 /* MSGF_DIALOGBOX */, (LPARAM)h); }
-            if (!d->ended) WaitMessage_();
+            if (!is_window(h) || !(d = info(h)) || d->ended) break;
+            WaitMessage_();
             continue;
         }
         idle_sent = false;
@@ -538,7 +544,9 @@ INT_PTR modal_loop(HWND h, HWND owner)
     INT_PTR r = -1;
     if ((d = info(h))) {
         r = d->ended ? d->result : -1;
-        if (d->owner_disabled) { enable_window(d->owner, true); d->owner_disabled = false; }
+        if (d->owner_disabled) { enable_window(d->owner, true); d->owner_disabled = false; disabled_owner = nullptr; }
+    } else if (disabled_owner && is_window(disabled_owner)) {
+        enable_window(disabled_owner, true);
     }
     if (is_window(h)) destroy_window(h);
     return r;

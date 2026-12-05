@@ -66,113 +66,200 @@ static WINAPI void tt_InitMUILanguage(WORD lang) { (void)lang; }
 /* ================================================================== subclassing */
 
 namespace {
-struct subclass { SUBCLASSPROC_ proc; UINT_PTR id; DWORD_PTR ref; };
-struct subclass_chain { WNDPROC_ original; std::vector<subclass> procs; bool ansi; };   /* procs.back() runs first; ansi: the window's kind before */
+struct subclass { SUBCLASSPROC_ proc; UINT_PTR id; DWORD_PTR ref; bool removed; };
+struct subclass_chain {
+    WNDPROC_ original = NULL;
+    std::vector<subclass> procs;   /* procs.back() runs first */
+    bool ansi = false;             /* the window's kind before subclassing */
+    bool installed = false;        /* true once SetWindowLongPtr has installed subclass_wndproc */
+    bool pending_uninstall = false;
+    uint32_t active_calls = 0;     /* in-flight subclass_wndproc invocations holding procs indices */
+};
 pthread_mutex_t sub_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<HWND, subclass_chain> *chains;
+pthread_cond_t sub_cond = PTHREAD_COND_INITIALIZER;
+std::unordered_map<HWND, std::shared_ptr<subclass_chain>> *chains;
 /* DefSubclassProc continues from the subclass currently running on this thread */
-struct active { HWND hwnd; int level; };
+struct active { HWND hwnd; std::shared_ptr<subclass_chain> chain; int level; };
 thread_local std::vector<active> running;
 
-LRESULT call_level(HWND h, int level, UINT msg, WPARAM w, LPARAM l)
+void restore_wndproc(HWND h, WNDPROC_ orig, bool ansi)
+{
+    typedef LONG_PTR (WINAPI *swl_t)(HWND, int, LONG_PTR);
+    static void *swl_slot_, *swla_slot_;
+    swl_t const swl = (swl_t)tt_cached_builtin(&swl_slot_, "user32", "SetWindowLongPtrW"), swla = (swl_t)tt_cached_builtin(&swla_slot_, "user32", "SetWindowLongPtrA");
+    if (orig) (ansi ? swla : swl)(h, -4 /* GWLP_WNDPROC */, (LONG_PTR)orig);
+}
+
+LRESULT call_chain(const std::shared_ptr<subclass_chain> &c, HWND h, int level, UINT msg, WPARAM w, LPARAM l)
 {
     typedef LRESULT (WINAPI *cwp_t)(WNDPROC_, HWND, UINT, WPARAM, LPARAM);
     static void *cwp_slot_; cwp_t const cwp = (cwp_t)tt_cached_builtin(&cwp_slot_, "user32", "CallWindowProcW");
-    subclass s; WNDPROC_ original;
+    subclass s = {}; WNDPROC_ original = NULL;
     {
         /* the lock only covers the lookup: the procedures may send this window more messages */
         tt::ScopedLock lk(sub_lock);
-        if (!chains) return 0;
-        auto it = chains->find(h);
-        if (it == chains->end()) return 0;
-        original = it->second.original;
-        if (level >= (int)it->second.procs.size()) level = (int)it->second.procs.size() - 1;
-        if (level >= 0) s = it->second.procs[(size_t)level];
+        original = c->original;
+        if (level >= (int)c->procs.size()) level = (int)c->procs.size() - 1;
+        while (level >= 0 && c->procs[(size_t)level].removed) level--;
+        if (level >= 0) s = c->procs[(size_t)level];
     }
-    if (level < 0) return cwp(original, h, msg, w, l);
-    running.push_back({ h, level });
+    if (level < 0) return original ? cwp(original, h, msg, w, l) : 0;
+    running.push_back({ h, c, level });
     LRESULT r = s.proc(h, msg, w, l, s.id, s.ref);
     running.pop_back();
     return r;
 }
 }
-static void remove_all(HWND h);
 static WINAPI LRESULT subclass_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
 {
-    int top;
-    { tt::ScopedLock lk(sub_lock); auto it = chains->find(h); top = it == chains->end() ? -1 : (int)it->second.procs.size() - 1; }
-    LRESULT r = call_level(h, top, msg, w, l);
-    if (msg == 0x0082 /* WM_NCDESTROY */) remove_all(h);
+    std::shared_ptr<subclass_chain> c;
+    int top = -1;
+    {
+        tt::ScopedLock lk(sub_lock);
+        while (chains) {
+            auto it = chains->find(h);
+            if (it == chains->end()) break;
+            if (!it->second->installed) { pthread_cond_wait(&sub_cond, &sub_lock); continue; }
+            c = it->second;
+            c->active_calls++;
+            top = (int)c->procs.size() - 1;
+            break;
+        }
+    }
+    if (!c) return 0;
+    LRESULT r = call_chain(c, h, top, msg, w, l);
+    WNDPROC_ orig = NULL; bool ansi = false, do_restore = false;
+    {
+        tt::ScopedLock lk(sub_lock);
+        if (msg == 0x0082 /* WM_NCDESTROY */) {
+            c->pending_uninstall = true;
+            for (subclass &s : c->procs) s.removed = true;
+        }
+        if (--c->active_calls == 0) {
+            auto &v = c->procs;
+            v.erase(std::remove_if(v.begin(), v.end(), [](const subclass &s) { return s.removed; }), v.end());
+            if (c->pending_uninstall || v.empty()) {
+                if (chains) {
+                    auto it = chains->find(h);
+                    if (it != chains->end() && it->second == c) {
+                        chains->erase(it);
+                        orig = c->original; ansi = c->ansi; do_restore = true;
+                    }
+                }
+            }
+        }
+    }
+    if (do_restore) restore_wndproc(h, orig, ansi);
     return r;
-}
-static void install(HWND h)
-{
-    typedef LONG_PTR (WINAPI *swl_t)(HWND, int, LONG_PTR);
-    static void *swl_slot_, *swla_slot_;
-    swl_t const swl = (swl_t)tt_cached_builtin(&swl_slot_, "user32", "SetWindowLongPtrW"), swla = (swl_t)tt_cached_builtin(&swla_slot_, "user32", "SetWindowLongPtrA");
-    static BOOL (WINAPI *is_unicode)(HWND) = u32<BOOL (WINAPI *)(HWND)>("IsWindowUnicode");
-    /* installed with the window's own kind, so the window stays ANSI or Unicode (as Windows' comctl32) */
-    subclass_chain &c = (*chains)[h];
-    c.ansi = !is_unicode(h);
-    c.original = (WNDPROC_)(c.ansi ? swla : swl)(h, -4 /* GWLP_WNDPROC */, (LONG_PTR)subclass_wndproc);
-}
-static void remove_all(HWND h)
-{
-    typedef LONG_PTR (WINAPI *swl_t)(HWND, int, LONG_PTR);
-    static void *swl_slot_, *swla_slot_;
-    swl_t const swl = (swl_t)tt_cached_builtin(&swl_slot_, "user32", "SetWindowLongPtrW"), swla = (swl_t)tt_cached_builtin(&swla_slot_, "user32", "SetWindowLongPtrA");
-    WNDPROC_ orig = NULL; bool ansi = false;
-    { tt::ScopedLock lk(sub_lock); auto it = chains->find(h); if (it == chains->end()) return; orig = it->second.original; ansi = it->second.ansi; chains->erase(it); }
-    (ansi ? swla : swl)(h, -4, (LONG_PTR)orig);
 }
 static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id, DWORD_PTR ref)
 {
     if (!h || !proc) return FALSE;
-    bool fresh;
+    std::shared_ptr<subclass_chain> fresh;
     {
         tt::ScopedLock lk(sub_lock);
-        if (!chains) chains = new std::unordered_map<HWND, subclass_chain>();
-        auto it = chains->find(h);
-        fresh = it == chains->end();
-        if (!fresh) {
-            for (subclass &s : it->second.procs) if (s.proc == proc && s.id == id) { s.ref = ref; return TRUE; }   /* update the data */
-            it->second.procs.push_back({ proc, id, ref });
+        if (!chains) chains = new std::unordered_map<HWND, std::shared_ptr<subclass_chain>>();
+        for (;;) {
+            auto it = chains->find(h);
+            if (it == chains->end()) {
+                fresh = std::make_shared<subclass_chain>();
+                fresh->procs.push_back({ proc, id, ref, false });
+                (*chains)[h] = fresh;
+                break;
+            }
+            if (!it->second->installed) { pthread_cond_wait(&sub_cond, &sub_lock); continue; }
+            auto &c = it->second;
+            c->pending_uninstall = false;
+            for (subclass &s : c->procs) if (!s.removed && s.proc == proc && s.id == id) { s.ref = ref; return TRUE; }   /* update the data */
+            c->procs.push_back({ proc, id, ref, false });
             return TRUE;
         }
     }
-    install(h);
-    tt::ScopedLock lk(sub_lock);
-    (*chains)[h].procs.push_back({ proc, id, ref });
+    /* First install for this window: swap GWLP_WNDPROC outside sub_lock while other callers wait on sub_cond. */
+    typedef LONG_PTR (WINAPI *swl_t)(HWND, int, LONG_PTR);
+    static void *swl_slot_, *swla_slot_;
+    swl_t const swl = (swl_t)tt_cached_builtin(&swl_slot_, "user32", "SetWindowLongPtrW"), swla = (swl_t)tt_cached_builtin(&swla_slot_, "user32", "SetWindowLongPtrA");
+    static BOOL (WINAPI *is_unicode)(HWND) = u32<BOOL (WINAPI *)(HWND)>("IsWindowUnicode");
+    bool ansi = !is_unicode(h);
+    WNDPROC_ orig = (WNDPROC_)(ansi ? swla : swl)(h, -4 /* GWLP_WNDPROC */, (LONG_PTR)subclass_wndproc);
+    {
+        tt::ScopedLock lk(sub_lock);
+        if (!orig) {
+            auto it = chains->find(h);
+            if (it != chains->end() && it->second == fresh) chains->erase(it);
+            pthread_cond_broadcast(&sub_cond);
+            return FALSE;
+        }
+        fresh->ansi = ansi;
+        fresh->original = orig;
+        fresh->installed = true;
+        pthread_cond_broadcast(&sub_cond);
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_GetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id, DWORD_PTR *ref)
 {
     tt::ScopedLock lk(sub_lock);
-    auto it = chains ? chains->find(h) : decltype(chains->end())();
-    if (!chains || it == chains->end()) return FALSE;
-    for (subclass &s : it->second.procs) if (s.proc == proc && s.id == id) { if (ref) *ref = s.ref; return TRUE; }
+    if (!chains) return FALSE;
+    auto it = chains->find(h);
+    if (it == chains->end()) return FALSE;
+    for (subclass &s : it->second->procs) if (!s.removed && s.proc == proc && s.id == id) { if (ref) *ref = s.ref; return TRUE; }
     return FALSE;
 }
 static WINAPI BOOL tt_RemoveWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id)
 {
-    bool empty = false, found = false;
+    bool found = false, do_restore = false;
+    WNDPROC_ orig = NULL; bool ansi = false;
     {
         tt::ScopedLock lk(sub_lock);
         if (!chains) return FALSE;
         auto it = chains->find(h);
         if (it == chains->end()) return FALSE;
-        auto &v = it->second.procs;
-        for (size_t i = 0; i < v.size(); i++) if (v[i].proc == proc && v[i].id == id) { v.erase(v.begin() + (long)i); found = true; break; }
-        empty = v.empty();
+        while (!it->second->installed) {
+            pthread_cond_wait(&sub_cond, &sub_lock);
+            it = chains->find(h);
+            if (it == chains->end()) return FALSE;
+        }
+        auto &c = it->second;
+        auto &v = c->procs;
+        for (size_t i = 0; i < v.size(); i++) {
+            if (!v[i].removed && v[i].proc == proc && v[i].id == id) {
+                found = true;
+                if (c->active_calls > 0) {
+                    /* Mark as tombstone so active call_chain levels remain valid; compacted when active_calls == 0. */
+                    v[i].removed = true;
+                } else {
+                    v.erase(v.begin() + (long)i);
+                }
+                break;
+            }
+        }
+        if (found) {
+            bool any_live = false;
+            for (const subclass &s : v) if (!s.removed) { any_live = true; break; }
+            if (!any_live) {
+                if (c->active_calls > 0) {
+                    c->pending_uninstall = true;
+                } else {
+                    orig = c->original; ansi = c->ansi; do_restore = true;
+                    chains->erase(it);
+                }
+            }
+        }
     }
-    if (empty) remove_all(h);
+    if (do_restore) restore_wndproc(h, orig, ansi);
     return found;
 }
 static WINAPI LRESULT tt_DefSubclassProc(HWND h, UINT msg, WPARAM w, LPARAM l)
 {
-    int level = -1;
-    for (auto it = running.rbegin(); it != running.rend(); ++it) if (it->hwnd == h) { level = it->level - 1; break; }
-    return call_level(h, level, msg, w, l);
+    for (auto it = running.rbegin(); it != running.rend(); ++it)
+        if (it->hwnd == h) return call_chain(it->chain, h, it->level - 1, msg, w, l);
+    std::shared_ptr<subclass_chain> c;
+    {
+        tt::ScopedLock lk(sub_lock);
+        if (chains) { auto it = chains->find(h); if (it != chains->end() && it->second->installed) c = it->second; }
+    }
+    return c ? call_chain(c, h, -1, msg, w, l) : 0;
 }
 
 /* ================================================================== image lists */
@@ -248,18 +335,30 @@ static WINAPI void *tt_ImageList_Create(int cx, int cy, UINT flags, int initial,
     p->images.reserve((size_t)(initial > 0 ? initial : 4));
     return p;
 }
+static void destroy_icon(HANDLE icon)
+{
+    if (!icon) return;
+    typedef BOOL (WINAPI *di_t)(HANDLE);
+    static void *di_slot_; di_t const di = (di_t)tt_cached_builtin(&di_slot_, "user32", "DestroyIcon");
+    if (di) di(icon);
+}
 static WINAPI BOOL tt_ImageList_Destroy(void *h)
 {
     imagelist *p = il(h);
     if (!p) return FALSE;
-    typedef BOOL (WINAPI *di_t)(HANDLE);
-    static void *di_slot_; di_t const di = (di_t)tt_cached_builtin(&di_slot_, "user32", "DestroyIcon");
-    for (image &i : p->images) if (i.icon) di(i.icon);
+    for (image &i : p->images) destroy_icon(i.icon);
     tt::kill_magic(p->magic); delete p;
     return TRUE;
 }
 static WINAPI int tt_ImageList_GetImageCount(void *h) { imagelist *p = il(h); return p ? (int)p->images.size() : 0; }
-static WINAPI BOOL tt_ImageList_SetImageCount(void *h, UINT n) { imagelist *p = il(h); if (!p) return FALSE; p->images.resize(n); return TRUE; }
+static WINAPI BOOL tt_ImageList_SetImageCount(void *h, UINT n)
+{
+    imagelist *p = il(h);
+    if (!p) return FALSE;
+    for (size_t k = n; k < p->images.size(); k++) destroy_icon(p->images[k].icon);
+    p->images.resize(n);
+    return TRUE;
+}
 /* a bitmap strip adds width / cx images; the mask is a 1-bpp bitmap or a key colour */
 static int add_bitmap(imagelist *p, HANDLE bmp, HANDLE mask, COLORREF key)
 {
@@ -281,13 +380,13 @@ static WINAPI int tt_ImageList_ReplaceIcon(void *h, int i, HANDLE icon)
 {
     imagelist *p = il(h);
     if (!p || !icon) return -1;
+    if (i >= 0 && (size_t)i >= p->images.size()) return -1;
     typedef HANDLE (WINAPI *ci_t)(HANDLE);
     static void *ci_slot_; ci_t const ci = (ci_t)tt_cached_builtin(&ci_slot_, "user32", "CopyIcon");
     HANDLE copy = ci ? ci(icon) : icon;   /* the list owns a copy; the caller may destroy its icon */
     image im; im.icon = copy;
     if (i < 0) { p->images.push_back(im); return (int)p->images.size() - 1; }
-    if ((size_t)i >= p->images.size()) return -1;
-    if (p->images[(size_t)i].icon) { typedef BOOL (WINAPI *di_t)(HANDLE); u32<di_t>("DestroyIcon")(p->images[(size_t)i].icon); }
+    destroy_icon(p->images[(size_t)i].icon);
     p->images[(size_t)i] = im;
     return i;
 }
@@ -301,6 +400,7 @@ static WINAPI BOOL tt_ImageList_Replace(void *h, int i, HANDLE bmp, HANDLE mask)
     if (!st->bmp) return FALSE;
     if ((p->flags & ILC_MASK) && mask) st->mask = copy_bitmap(mask);
     image im; im.s = st;
+    destroy_icon(p->images[(size_t)i].icon);
     p->images[(size_t)i] = im;
     return TRUE;
 }
@@ -308,8 +408,9 @@ static WINAPI BOOL tt_ImageList_Remove(void *h, int i)
 {
     imagelist *p = il(h);
     if (!p) return FALSE;
-    if (i < 0) { p->images.clear(); return TRUE; }
+    if (i < 0) { for (image &im : p->images) destroy_icon(im.icon); p->images.clear(); return TRUE; }
     if ((size_t)i >= p->images.size()) return FALSE;
+    destroy_icon(p->images[(size_t)i].icon);
     p->images.erase(p->images.begin() + i);
     return TRUE;
 }
@@ -323,7 +424,14 @@ static WINAPI HANDLE tt_ImageList_GetIcon(void *h, int i, UINT flags)
     return ci ? ci(p->images[(size_t)i].icon) : NULL;   /* the caller destroys what it gets */
 }
 static WINAPI BOOL tt_ImageList_GetIconSize(void *h, int *cx, int *cy) { imagelist *p = il(h); if (!p || !cx || !cy) return FALSE; *cx = p->cx; *cy = p->cy; return TRUE; }
-static WINAPI BOOL tt_ImageList_SetIconSize(void *h, int cx, int cy) { imagelist *p = il(h); if (!p || cx <= 0 || cy <= 0) return FALSE; p->cx = cx; p->cy = cy; p->images.clear(); return TRUE; }
+static WINAPI BOOL tt_ImageList_SetIconSize(void *h, int cx, int cy)
+{
+    imagelist *p = il(h);
+    if (!p || cx <= 0 || cy <= 0) return FALSE;
+    for (image &im : p->images) destroy_icon(im.icon);
+    p->cx = cx; p->cy = cy; p->images.clear();
+    return TRUE;
+}
 struct IMAGEINFO_ { HANDLE hbmImage, hbmMask; int Unused1, Unused2; LONG left, top, right, bottom; };
 static WINAPI BOOL tt_ImageList_GetImageInfo(void *h, int i, IMAGEINFO_ *info)
 {
@@ -410,6 +518,7 @@ static WINAPI BOOL tt_ImageList_Copy(void *dst, int id, void *src, int is, UINT 
     if (flags & 1) { std::swap(d->images[(size_t)id], s->images[(size_t)is]); return TRUE; }
     image im = s->images[(size_t)is];
     if (im.icon) im.icon = ci(im.icon);
+    destroy_icon(d->images[(size_t)id].icon);
     d->images[(size_t)id] = im;
     return TRUE;
 }
