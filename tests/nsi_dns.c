@@ -954,16 +954,17 @@ static void inspect_browse_records(browse_cb_state *st, DWORD status, PDNS_RECOR
         LeaveCriticalSection(&st->cs);
         return;
     }
+    int sig_hit = 0, sig_bye = 0;
     if (status == ERROR_SUCCESS) {
         for (PDNS_RECORDW r = (PDNS_RECORDW)recs; r; r = r->pNext) {
             if (r->wType == DNS_TYPE_PTR && r->Data.PTR.pNameHost) {
                 if (st->want_ptr && _wcsicmp(r->Data.PTR.pNameHost, st->want_ptr) == 0) {
-                    if (r->dwTtl == 0) { st->saw_bye++; SetEvent(st->ev_bye); }
-                    else { st->saw_ptr++; SetEvent(st->ev_hit); }
+                    if (r->dwTtl == 0) { st->saw_bye++; sig_bye = 1; }
+                    else { st->saw_ptr++; sig_hit = 1; }
                 }
                 if (st->want_ptr2 && _wcsicmp(r->Data.PTR.pNameHost, st->want_ptr2) == 0 && r->dwTtl > 0) {
                     st->saw_ptr2++;
-                    SetEvent(st->ev_hit);
+                    sig_hit = 1;
                 }
             } else if (r->wType == DNS_TYPE_SRV) st->saw_srv++;
             else if (r->wType == DNS_TYPE_TEXT) st->saw_txt++;
@@ -976,6 +977,8 @@ static void inspect_browse_records(browse_cb_state *st, DWORD status, PDNS_RECOR
     if (do_self) st->cancel_inside = 0;
     LeaveCriticalSection(&st->cs);
 
+    if (sig_hit) SetEvent(st->ev_hit);
+    if (sig_bye) SetEvent(st->ev_bye);
     if (recs && g_fnRecFree) g_fnRecFree(recs, DnsFreeRecordList);
     if (do_self && g_fnBrowseCancel) st->self_cancel_rc = g_fnBrowseCancel(sc);
 }
@@ -1011,6 +1014,12 @@ typedef struct {
     int txt_cnt;
     int a_cnt;
     int aaaa_cnt;
+    int cname_cnt;
+    int bye_ptr_cnt;
+    int bye_srv_cnt;
+    int bye_a_cnt;
+    WCHAR cname_target[128];
+    HANDLE ev_bye;
     WORD srv_port;
     WORD srv_prio;
     WORD srv_weight;
@@ -1031,14 +1040,26 @@ static VOID WINAPI test_mdns_cb(PVOID ctx, PMDNS_QUERY_HANDLE h, PDNS_QUERY_RESU
     if (h == st->expected_handle) st->handle_ok = 1;
     if (qr && qr->Version == DNS_QUERY_RESULTS_VERSION1) st->ver_ok = 1;
     if (qr && qr->QueryOptions == st->expected_opts) st->opts_ok = 1;
+    int sig_bye = 0;
     if (qr && qr->QueryStatus == ERROR_SUCCESS) {
         for (PDNS_RECORDW r = (PDNS_RECORDW)qr->pQueryRecords; r; r = r->pNext) {
-            if (r->wType == DNS_TYPE_PTR) st->ptr_cnt++;
-            else if (r->wType == DNS_TYPE_SRV) {
-                st->srv_cnt++;
-                st->srv_port = r->Data.SRV.wPort;
-                st->srv_prio = r->Data.SRV.wPriority;
-                st->srv_weight = r->Data.SRV.wWeight;
+            if (r->wType == DNS_TYPE_PTR) {
+                if (r->dwTtl == 0) { st->bye_ptr_cnt++; sig_bye = 1; }
+                else st->ptr_cnt++;
+            } else if (r->wType == DNS_TYPE_CNAME) {
+                st->cname_cnt++;
+                if (r->Data.CNAME.pNameHost) {
+                    wcsncpy(st->cname_target, r->Data.CNAME.pNameHost, 127);
+                    st->cname_target[127] = 0;
+                }
+            } else if (r->wType == DNS_TYPE_SRV) {
+                if (r->dwTtl == 0) { st->bye_srv_cnt++; sig_bye = 1; }
+                else {
+                    st->srv_cnt++;
+                    st->srv_port = r->Data.SRV.wPort;
+                    st->srv_prio = r->Data.SRV.wPriority;
+                    st->srv_weight = r->Data.SRV.wWeight;
+                }
             } else if (r->wType == DNS_TYPE_TEXT) {
                 st->txt_cnt++;
                 for (DWORD i = 0; i < r->Data.TXT.dwStringCount; i++) {
@@ -1048,8 +1069,8 @@ static VOID WINAPI test_mdns_cb(PVOID ctx, PMDNS_QUERY_HANDLE h, PDNS_QUERY_RESU
                     if (s && wcscmp(s, L"flag") == 0) st->saw_txt_flag = 1;
                 }
             } else if (r->wType == DNS_TYPE_A) {
-                st->a_cnt++;
-                st->a_ip = r->Data.A.IpAddress;
+                if (r->dwTtl == 0) { st->bye_a_cnt++; sig_bye = 1; }
+                else { st->a_cnt++; st->a_ip = r->Data.A.IpAddress; }
             } else if (r->wType == DNS_TYPE_AAAA) {
                 st->aaaa_cnt++;
                 memcpy(st->aaaa_ip, &r->Data.AAAA.Ip6Address, 16);
@@ -1062,6 +1083,7 @@ static VOID WINAPI test_mdns_cb(PVOID ctx, PMDNS_QUERY_HANDLE h, PDNS_QUERY_RESU
 
     if (qr && qr->pQueryRecords && g_fnRecFree) g_fnRecFree(qr->pQueryRecords, DnsFreeRecordList);
     if (do_stop && g_fnStopMdns) st->self_stop_rc = g_fnStopMdns(h);
+    if (sig_bye && st->ev_bye) SetEvent(st->ev_bye);
     SetEvent(st->ev);
 }
 
@@ -1518,8 +1540,45 @@ static void test_dnsapi_mdns(void)
         DeleteCriticalSection(&mst.cs);
     }
 
-    /* 5h. DnsServiceDeRegister (triggers goodbye PTR on active V2 browse, removes service, double-deregister -> ERROR_NOT_FOUND) */
+    /* 5h. DnsServiceDeRegister (triggers goodbye PTR on active V2 browse + active multicast queries,
+     * preserves _services meta-entry while Beta remains, avoids shared host A goodbye, double-deregister -> ERROR_NOT_FOUND) */
     {
+        /* Keep a meta-browser + active PTR/SRV/A multicast queries open across Alpha & Beta deregistrations (M3 + N3) */
+        browse_cb_state meta_m3;
+        init_browse_state(&meta_m3, svc_type, NULL);
+        DNS_SERVICE_BROWSE_REQUEST meta_req = { 0 };
+        meta_req.Version = DNS_QUERY_REQUEST_VERSION1;
+        meta_req.QueryName = L"_services._dns-sd._udp.local";
+        meta_req.pBrowseCallback = test_browse_cb_v1;
+        meta_req.pQueryContext = &meta_m3;
+        DNS_SERVICE_CANCEL meta_can = { NULL };
+        CHECK(fnBrowse(&meta_req, &meta_can) == DNS_REQUEST_PENDING);
+        CHECK(WaitForSingleObject(meta_m3.ev_hit, 5000) == WAIT_OBJECT_0);
+        CHECK(meta_m3.saw_ptr == 1 && meta_m3.saw_bye == 0);
+
+        mdns_cb_state mq_ptr, mq_srv, mq_a;
+        MDNS_QUERY_HANDLE mh_ptr, mh_srv, mh_a;
+        memset(&mq_ptr, 0, sizeof mq_ptr); InitializeCriticalSection(&mq_ptr.cs);
+        mq_ptr.ev = CreateEventW(NULL, TRUE, FALSE, NULL); mq_ptr.ev_bye = CreateEventW(NULL, TRUE, FALSE, NULL);
+        mq_ptr.expected_handle = &mh_ptr;
+        memset(&mq_srv, 0, sizeof mq_srv); InitializeCriticalSection(&mq_srv.cs);
+        mq_srv.ev = CreateEventW(NULL, TRUE, FALSE, NULL); mq_srv.ev_bye = CreateEventW(NULL, TRUE, FALSE, NULL);
+        mq_srv.expected_handle = &mh_srv;
+        memset(&mq_a, 0, sizeof mq_a); InitializeCriticalSection(&mq_a.cs);
+        mq_a.ev = CreateEventW(NULL, TRUE, FALSE, NULL); mq_a.ev_bye = CreateEventW(NULL, TRUE, FALSE, NULL);
+        mq_a.expected_handle = &mh_a;
+
+        MDNS_QUERY_REQUEST q_ptr = { 0 }, q_srv = { 0 }, q_a = { 0 };
+        q_ptr.Version = DNS_QUERY_REQUEST_VERSION1; q_ptr.Query = svc_type;   q_ptr.QueryType = DNS_TYPE_PTR; q_ptr.pQueryCallback = test_mdns_cb; q_ptr.pQueryContext = &mq_ptr;
+        q_srv.Version = DNS_QUERY_REQUEST_VERSION1; q_srv.Query = inst_alpha; q_srv.QueryType = DNS_TYPE_SRV; q_srv.pQueryCallback = test_mdns_cb; q_srv.pQueryContext = &mq_srv;
+        q_a.Version   = DNS_QUERY_REQUEST_VERSION1; q_a.Query   = host_alpha; q_a.QueryType   = DNS_TYPE_A;   q_a.pQueryCallback   = test_mdns_cb; q_a.pQueryContext   = &mq_a;
+        CHECK(fnStartMdns(&q_ptr, &mh_ptr) == ERROR_SUCCESS);
+        CHECK(fnStartMdns(&q_srv, &mh_srv) == ERROR_SUCCESS);
+        CHECK(fnStartMdns(&q_a,   &mh_a)   == ERROR_SUCCESS);
+        CHECK(WaitForSingleObject(mq_ptr.ev, 5000) == WAIT_OBJECT_0);
+        CHECK(WaitForSingleObject(mq_srv.ev, 5000) == WAIT_OBJECT_0);
+        CHECK(WaitForSingleObject(mq_a.ev,   5000) == WAIT_OBJECT_0);
+
         ResetEvent(reg_alpha_st.ev);
         reg_alpha_st.inst = NULL;
         CHECK(fnDeReg(&reg_alpha_req, NULL) == DNS_REQUEST_PENDING);
@@ -1528,6 +1587,12 @@ static void test_dnsapi_mdns(void)
         if (reg_alpha_st.inst) { g_fnSvcFree(reg_alpha_st.inst); reg_alpha_st.inst = NULL; }
         CHECK(WaitForSingleObject(bst_v2.ev_bye, 5000) == WAIT_OBJECT_0);
         CHECK(bst_v2.saw_bye >= 1);
+        /* M3: active multicast queries receive TTL=0 PTR and SRV goodbyes, never shared host A goodbye */
+        CHECK(WaitForSingleObject(mq_ptr.ev_bye, 5000) == WAIT_OBJECT_0 && mq_ptr.bye_ptr_cnt >= 1);
+        CHECK(WaitForSingleObject(mq_srv.ev_bye, 5000) == WAIT_OBJECT_0 && mq_srv.bye_srv_cnt >= 1);
+        CHECK(mq_a.bye_a_cnt == 0);
+        /* M3: Beta still shares svc_type, so _services meta-browser MUST NOT have received a goodbye yet */
+        CHECK(WaitForSingleObject(meta_m3.ev_bye, 50) == WAIT_TIMEOUT && meta_m3.saw_bye == 0);
         CHECK(fnDeReg(&reg_alpha_req, NULL) == ERROR_NOT_FOUND);
 
         /* Deregistered Alpha is no longer locally resolvable */
@@ -1545,17 +1610,305 @@ static void test_dnsapi_mdns(void)
         CHECK(rst_gone.status == ERROR_CANCELLED && rst_gone.inst == NULL);
         CloseHandle(rst_gone.ev);
 
-        /* Clean up Beta and V2 browse */
+        /* Clean up Beta -> NOW last service of svc_type is gone, so meta-browser DOES receive TTL=0 goodbye */
         ResetEvent(reg_beta_st.ev);
         reg_beta_st.inst = NULL;
         CHECK(fnDeReg(&reg_beta_req, NULL) == DNS_REQUEST_PENDING);
         CHECK(WaitForSingleObject(reg_beta_st.ev, 5000) == WAIT_OBJECT_0);
         if (reg_beta_st.inst) g_fnSvcFree(reg_beta_st.inst);
+        CHECK(WaitForSingleObject(meta_m3.ev_bye, 5000) == WAIT_OBJECT_0 && meta_m3.saw_bye >= 1);
+
+        CHECK(fnStopMdns(&mh_ptr) == ERROR_SUCCESS);
+        CHECK(fnStopMdns(&mh_srv) == ERROR_SUCCESS);
+        CHECK(fnStopMdns(&mh_a)   == ERROR_SUCCESS);
+        CloseHandle(mq_ptr.ev); CloseHandle(mq_ptr.ev_bye); DeleteCriticalSection(&mq_ptr.cs);
+        CloseHandle(mq_srv.ev); CloseHandle(mq_srv.ev_bye); DeleteCriticalSection(&mq_srv.cs);
+        CloseHandle(mq_a.ev);   CloseHandle(mq_a.ev_bye);   DeleteCriticalSection(&mq_a.cs);
+
+        CHECK(fnBrCan(&meta_can) == ERROR_SUCCESS);
+        CHECK(WaitForSingleObject(meta_m3.ev_cancel, 5000) == WAIT_OBJECT_0);
+        free_browse_state(&meta_m3);
 
         CHECK(fnBrCan(&bcan_v2) == ERROR_SUCCESS);
         CHECK(WaitForSingleObject(bst_v2.ev_cancel, 5000) == WAIT_OBJECT_0);
         CHECK(bst_v2.saw_cancel == 1 && bst_v2.bad_ver == 0);
         free_browse_state(&bst_v2);
+    }
+
+    /* 5i. Review regression tests: H1 (bad/RO guest pointers & guard-page strings), M4 (oversized property count),
+     * L3 (multiple trailing dots / bare "."), M7 (NULL-IP browse additional A + multicast A), M5/L1 (CNAME + malformed wire packets) */
+    {
+        /* H1: unmapped, PAGE_READONLY, and PAGE_NOACCESS guard-page probes across all 9 exports */
+        BYTE *ro_page = (BYTE *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+        BYTE *guard_pair = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(ro_page != NULL && guard_pair != NULL);
+        if (ro_page && guard_pair) {
+            DWORD oldp = 0;
+            /* Unterminated UTF-16 string right at the end of a RW page followed by PAGE_NOACCESS */
+            WCHAR *unterm = (WCHAR *)(guard_pair + 4096 - 8);
+            unterm[0] = L'a'; unterm[1] = L'b'; unterm[2] = L'c'; unterm[3] = L'd';
+            CHECK(VirtualProtect(guard_pair + 4096, 4096, PAGE_NOACCESS, &oldp));
+
+            void *bad_ptr = (void *)(ULONG_PTR)0x12340;
+            DNS_SERVICE_CANCEL valid_can = { NULL };
+            MDNS_QUERY_HANDLE valid_mh;
+            memset(&valid_mh, 0, sizeof valid_mh);
+
+            /* Browse & BrowseCancel */
+            CHECK(fnBrowse((PDNS_SERVICE_BROWSE_REQUEST)bad_ptr, &valid_can) == ERROR_INVALID_PARAMETER);
+            DNS_SERVICE_BROWSE_REQUEST breq = { 0 };
+            breq.Version = DNS_QUERY_REQUEST_VERSION1; breq.QueryName = svc_type; breq.pBrowseCallback = test_browse_cb_v1;
+            CHECK(fnBrowse(&breq, (PDNS_SERVICE_CANCEL)ro_page) == ERROR_INVALID_PARAMETER);
+            CHECK(fnBrowse(&breq, (PDNS_SERVICE_CANCEL)bad_ptr) == ERROR_INVALID_PARAMETER);
+            breq.QueryName = (PCWSTR)bad_ptr;
+            CHECK(fnBrowse(&breq, &valid_can) == ERROR_INVALID_PARAMETER);
+            breq.QueryName = unterm;
+            CHECK(fnBrowse(&breq, &valid_can) == ERROR_INVALID_PARAMETER);
+            CHECK(fnBrCan((PDNS_SERVICE_CANCEL)bad_ptr) == ERROR_INVALID_PARAMETER);
+
+            /* Register, RegisterCancel, DeRegister */
+            CHECK(fnReg((PDNS_SERVICE_REGISTER_REQUEST)bad_ptr, NULL) == ERROR_INVALID_PARAMETER);
+            DNS_SERVICE_REGISTER_REQUEST rreq = { 0 };
+            rreq.Version = DNS_QUERY_REQUEST_VERSION1;
+            rreq.pServiceInstance = alpha_inst;
+            rreq.pRegisterCompletionCallback = test_reg_cb;
+            CHECK(fnReg(&rreq, (PDNS_SERVICE_CANCEL)ro_page) == ERROR_INVALID_PARAMETER);
+            rreq.pServiceInstance = (PDNS_SERVICE_INSTANCE)bad_ptr;
+            CHECK(fnReg(&rreq, NULL) == ERROR_INVALID_PARAMETER);
+            CHECK(fnDeReg((PDNS_SERVICE_REGISTER_REQUEST)bad_ptr, NULL) == ERROR_INVALID_PARAMETER);
+            CHECK(fnDeReg(&rreq, NULL) == ERROR_INVALID_PARAMETER);
+
+            DNS_SERVICE_INSTANCE bad_inst = { 0 };
+            rreq.pServiceInstance = &bad_inst;
+            bad_inst.pszInstanceName = (PWSTR)bad_ptr;
+            CHECK(fnReg(&rreq, NULL) == ERROR_INVALID_PARAMETER);
+            CHECK(fnDeReg(&rreq, NULL) == ERROR_INVALID_PARAMETER);
+            bad_inst.pszInstanceName = unterm;
+            CHECK(fnReg(&rreq, NULL) == ERROR_INVALID_PARAMETER);
+            bad_inst.pszInstanceName = inst_alpha;
+            bad_inst.pszHostName = (PWSTR)bad_ptr;
+            CHECK(fnReg(&rreq, NULL) == ERROR_INVALID_PARAMETER);
+            bad_inst.pszHostName = NULL;
+            bad_inst.ip4Address = (PIP4_ADDRESS)bad_ptr;
+            CHECK(fnReg(&rreq, NULL) == ERROR_INVALID_PARAMETER);
+            bad_inst.ip4Address = NULL;
+            bad_inst.ip6Address = (PIP6_ADDRESS)bad_ptr;
+            CHECK(fnReg(&rreq, NULL) == ERROR_INVALID_PARAMETER);
+            bad_inst.ip6Address = NULL;
+            bad_inst.dwPropertyCount = 1;
+            bad_inst.keys = (PWSTR *)bad_ptr; bad_inst.values = (PWSTR *)bad_ptr;
+            CHECK(fnReg(&rreq, NULL) == ERROR_INVALID_PARAMETER);
+            PWSTR bad_k[1] = { (PWSTR)bad_ptr }, good_k[1] = { (PWSTR)L"k" }, bad_v[1] = { (PWSTR)bad_ptr };
+            bad_inst.keys = bad_k; bad_inst.values = bad_v;
+            CHECK(fnReg(&rreq, NULL) == ERROR_INVALID_PARAMETER);
+            bad_inst.keys = good_k; bad_inst.values = bad_v;
+            CHECK(fnReg(&rreq, NULL) == ERROR_INVALID_PARAMETER);
+            CHECK(fnRegCan((PDNS_SERVICE_CANCEL)bad_ptr) == ERROR_INVALID_PARAMETER);
+
+            /* Resolve & ResolveCancel */
+            CHECK(fnRes((PDNS_SERVICE_RESOLVE_REQUEST)bad_ptr, &valid_can) == ERROR_INVALID_PARAMETER);
+            DNS_SERVICE_RESOLVE_REQUEST resreq = { 0 };
+            resreq.Version = DNS_QUERY_REQUEST_VERSION1; resreq.QueryName = inst_alpha; resreq.pResolveCompletionCallback = test_resolve_cb;
+            CHECK(fnRes(&resreq, (PDNS_SERVICE_CANCEL)ro_page) == ERROR_INVALID_PARAMETER);
+            resreq.QueryName = (PWSTR)bad_ptr;
+            CHECK(fnRes(&resreq, &valid_can) == ERROR_INVALID_PARAMETER);
+            resreq.QueryName = unterm;
+            CHECK(fnRes(&resreq, &valid_can) == ERROR_INVALID_PARAMETER);
+            CHECK(fnResCan((PDNS_SERVICE_CANCEL)bad_ptr) == ERROR_INVALID_PARAMETER);
+
+            /* MulticastQuery Start & Stop */
+            CHECK(fnStartMdns((PMDNS_QUERY_REQUEST)bad_ptr, &valid_mh) == ERROR_INVALID_PARAMETER);
+            MDNS_QUERY_REQUEST mreq = { 0 };
+            mreq.Version = DNS_QUERY_REQUEST_VERSION1; mreq.Query = svc_type; mreq.QueryType = DNS_TYPE_PTR; mreq.pQueryCallback = test_mdns_cb;
+            CHECK(fnStartMdns(&mreq, (PMDNS_QUERY_HANDLE)ro_page) == ERROR_INVALID_PARAMETER);
+            CHECK(fnStartMdns(&mreq, (PMDNS_QUERY_HANDLE)bad_ptr) == ERROR_INVALID_PARAMETER);
+            mreq.Query = (PCWSTR)bad_ptr;
+            CHECK(fnStartMdns(&mreq, &valid_mh) == ERROR_INVALID_PARAMETER);
+            mreq.Query = unterm;
+            CHECK(fnStartMdns(&mreq, &valid_mh) == ERROR_INVALID_PARAMETER);
+            CHECK(fnStopMdns((PMDNS_QUERY_HANDLE)bad_ptr) == ERROR_INVALID_PARAMETER);
+            CHECK(fnStopMdns((PMDNS_QUERY_HANDLE)ro_page) == ERROR_INVALID_PARAMETER);
+
+            VirtualFree(ro_page, 0, MEM_RELEASE);
+            VirtualFree(guard_pair, 0, MEM_RELEASE);
+        }
+
+        /* M4: oversized dwPropertyCount (> 4096) rejected to prevent 16-bit wDataLength overflow */
+        {
+            enum { BIG_CNT = 5000 };
+            PWSTR *bkeys = (PWSTR *)calloc(BIG_CNT, sizeof(PWSTR));
+            PWSTR *bvals = (PWSTR *)calloc(BIG_CNT, sizeof(PWSTR));
+            CHECK(bkeys && bvals);
+            if (bkeys && bvals) {
+                for (int i = 0; i < BIG_CNT; i++) { bkeys[i] = (PWSTR)L"k"; bvals[i] = (PWSTR)L"v"; }
+                DNS_SERVICE_INSTANCE big_inst = { 0 };
+                big_inst.pszInstanceName = inst_alpha;
+                big_inst.dwPropertyCount = BIG_CNT;
+                big_inst.keys = bkeys;
+                big_inst.values = bvals;
+                DNS_SERVICE_REGISTER_REQUEST rreq = { 0 };
+                rreq.Version = DNS_QUERY_REQUEST_VERSION1;
+                rreq.pServiceInstance = &big_inst;
+                rreq.pRegisterCompletionCallback = test_reg_cb;
+                CHECK(fnReg(&rreq, NULL) == ERROR_INVALID_PARAMETER);
+            }
+            free(bkeys);
+            free(bvals);
+        }
+
+        /* L3: bare "." and multiple trailing dots rejected across DNS-SD & mDNS APIs */
+        {
+            static const WCHAR *bad_names[] = { L".", L"..", L"...", L"bad..local", L"_tt._tcp.local.." };
+            DNS_SERVICE_CANCEL c = { NULL };
+            MDNS_QUERY_HANDLE mh;
+            memset(&mh, 0, sizeof mh);
+            for (int i = 0; i < 5; i++) {
+                DNS_SERVICE_BROWSE_REQUEST br = { 0 };
+                br.Version = DNS_QUERY_REQUEST_VERSION1; br.QueryName = bad_names[i]; br.pBrowseCallback = test_browse_cb_v1;
+                CHECK(fnBrowse(&br, &c) == ERROR_INVALID_PARAMETER);
+
+                DNS_SERVICE_RESOLVE_REQUEST rs = { 0 };
+                rs.Version = DNS_QUERY_REQUEST_VERSION1; rs.QueryName = (PWSTR)bad_names[i]; rs.pResolveCompletionCallback = test_resolve_cb;
+                CHECK(fnRes(&rs, &c) == ERROR_INVALID_PARAMETER);
+
+                DNS_SERVICE_INSTANCE bi = { 0 }; bi.pszInstanceName = (PWSTR)bad_names[i];
+                DNS_SERVICE_REGISTER_REQUEST rg = { 0 };
+                rg.Version = DNS_QUERY_REQUEST_VERSION1; rg.pServiceInstance = &bi; rg.pRegisterCompletionCallback = test_reg_cb;
+                CHECK(fnReg(&rg, NULL) == ERROR_INVALID_PARAMETER);
+
+                MDNS_QUERY_REQUEST mq = { 0 };
+                mq.Version = DNS_QUERY_REQUEST_VERSION1; mq.Query = bad_names[i]; mq.QueryType = DNS_TYPE_A; mq.pQueryCallback = test_mdns_cb;
+                CHECK(fnStartMdns(&mq, &mh) == ERROR_INVALID_PARAMETER);
+            }
+        }
+
+        /* M7: NULL-IP registered service advertises effective A record in browse Additional section & A query */
+        {
+            WCHAR ntype[80], ninst[128], nhost[80];
+            swprintf(ntype, 80, L"_tt332n-%lu._tcp.local", (unsigned long)pid);
+            swprintf(ninst, 128, L"NullSvc._tt332n-%lu._tcp.local", (unsigned long)pid);
+            swprintf(nhost, 80, L"tt332nhost-%lu.local", (unsigned long)pid);
+            PDNS_SERVICE_INSTANCE nsvc = fnSvcCtor(ninst, nhost, NULL, NULL, 41299, 0, 0, 0, NULL, NULL);
+            CHECK(nsvc != NULL);
+            if (nsvc) {
+                reg_cb_state nrst = { 0 };
+                nrst.ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+                DNS_SERVICE_REGISTER_REQUEST nreq = { 0 };
+                nreq.Version = DNS_QUERY_REQUEST_VERSION1;
+                nreq.pServiceInstance = nsvc;
+                nreq.pRegisterCompletionCallback = test_reg_cb;
+                nreq.pQueryContext = &nrst;
+                CHECK(fnReg(&nreq, NULL) == DNS_REQUEST_PENDING);
+                CHECK(WaitForSingleObject(nrst.ev, 5000) == WAIT_OBJECT_0 && nrst.status == ERROR_SUCCESS);
+                if (nrst.inst) {
+                    /* Register callback preserves caller's explicit NULL ip4/ip6 */
+                    CHECK(nrst.inst->ip4Address == NULL && nrst.inst->ip6Address == NULL);
+                    g_fnSvcFree(nrst.inst); nrst.inst = NULL;
+                }
+
+                /* Browse Additional section MUST include effective A record */
+                browse_cb_state nbst;
+                init_browse_state(&nbst, ninst, NULL);
+                DNS_SERVICE_BROWSE_REQUEST nbr = { 0 };
+                nbr.Version = DNS_QUERY_REQUEST_VERSION1; nbr.QueryName = ntype; nbr.pBrowseCallback = test_browse_cb_v1; nbr.pQueryContext = &nbst;
+                DNS_SERVICE_CANCEL nbcan = { NULL };
+                CHECK(fnBrowse(&nbr, &nbcan) == DNS_REQUEST_PENDING);
+                CHECK(WaitForSingleObject(nbst.ev_hit, 5000) == WAIT_OBJECT_0);
+                CHECK(nbst.saw_ptr >= 1 && nbst.saw_a >= 1);
+                CHECK(fnBrCan(&nbcan) == ERROR_SUCCESS);
+                CHECK(WaitForSingleObject(nbst.ev_cancel, 5000) == WAIT_OBJECT_0);
+                free_browse_state(&nbst);
+
+                /* Multicast A query for nhost MUST return effective A record */
+                mdns_cb_state nmst;
+                memset(&nmst, 0, sizeof nmst); InitializeCriticalSection(&nmst.cs);
+                nmst.ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+                MDNS_QUERY_HANDLE nmh; memset(&nmh, 0, sizeof nmh);
+                nmst.expected_handle = &nmh;
+                MDNS_QUERY_REQUEST nmq = { 0 };
+                nmq.Version = DNS_QUERY_REQUEST_VERSION1; nmq.Query = nhost; nmq.QueryType = DNS_TYPE_A;
+                nmq.pQueryCallback = test_mdns_cb; nmq.pQueryContext = &nmst;
+                CHECK(fnStartMdns(&nmq, &nmh) == ERROR_SUCCESS);
+                CHECK(WaitForSingleObject(nmst.ev, 5000) == WAIT_OBJECT_0);
+                CHECK(nmst.a_cnt == 1 && nmst.a_ip != 0);
+                CHECK(fnStopMdns(&nmh) == ERROR_SUCCESS);
+                CloseHandle(nmst.ev); DeleteCriticalSection(&nmst.cs);
+
+                ResetEvent(nrst.ev); nrst.inst = NULL;
+                CHECK(fnDeReg(&nreq, NULL) == DNS_REQUEST_PENDING);
+                CHECK(WaitForSingleObject(nrst.ev, 5000) == WAIT_OBJECT_0);
+                if (nrst.inst) g_fnSvcFree(nrst.inst);
+                CloseHandle(nrst.ev);
+                g_fnSvcFree(nsvc);
+            }
+        }
+
+        /* M5 + L1: wire mDNS CNAME delivery + malformed packet rejection (when host multicast loopback is available) */
+        {
+            char cname_owner_a[64], cname_tgt_a[64];
+            WCHAR cname_owner_w[64], cname_tgt_w[64];
+            snprintf(cname_owner_a, sizeof cname_owner_a, "tt332cn-%lu", (unsigned long)pid);
+            snprintf(cname_tgt_a, sizeof cname_tgt_a, "tt332tg-%lu", (unsigned long)pid);
+            swprintf(cname_owner_w, 64, L"tt332cn-%lu.local", (unsigned long)pid);
+            swprintf(cname_tgt_w, 64, L"tt332tg-%lu.local", (unsigned long)pid);
+
+            mdns_cb_state cmst;
+            memset(&cmst, 0, sizeof cmst); InitializeCriticalSection(&cmst.cs);
+            cmst.ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+            MDNS_QUERY_HANDLE cmh; memset(&cmh, 0, sizeof cmh);
+            cmst.expected_handle = &cmh;
+            MDNS_QUERY_REQUEST cmq = { 0 };
+            cmq.Version = DNS_QUERY_REQUEST_VERSION1; cmq.Query = cname_owner_w; cmq.QueryType = DNS_TYPE_CNAME;
+            cmq.pQueryCallback = test_mdns_cb; cmq.pQueryContext = &cmst;
+            CHECK(fnStartMdns(&cmq, &cmh) == ERROR_SUCCESS);
+
+            SOCKET us = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            if (us != INVALID_SOCKET) {
+                struct sockaddr_in dst;
+                memset(&dst, 0, sizeof dst);
+                dst.sin_family = AF_INET;
+                dst.sin_port = htons(5353);
+                dst.sin_addr.s_addr = inet_addr("224.0.0.251");
+                DWORD loop = 1;
+                setsockopt(us, IPPROTO_IP, IP_MULTICAST_LOOP, (const char *)&loop, sizeof loop);
+
+                /* Send malformed packets (non-zero OPCODE, non-zero RCODE, compression loop, truncated RR) */
+                BYTE bad1[12] = { 0,0, 0x88,0x00, 0,0, 0,1, 0,0, 0,0 }; /* OPCODE=1 */
+                BYTE bad2[12] = { 0,0, 0x84,0x03, 0,0, 0,1, 0,0, 0,0 }; /* RCODE=3 */
+                BYTE bad3[16] = { 0,0, 0x84,0x00, 0,0, 0,1, 0,0, 0,0, 0xC0,0x0C, 0,1 }; /* self-loop ptr */
+                sendto(us, (const char *)bad1, sizeof bad1, 0, (const struct sockaddr *)&dst, sizeof dst);
+                sendto(us, (const char *)bad2, sizeof bad2, 0, (const struct sockaddr *)&dst, sizeof dst);
+                sendto(us, (const char *)bad3, sizeof bad3, 0, (const struct sockaddr *)&dst, sizeof dst);
+
+                /* Build a valid RFC 6762 mDNS CNAME response packet */
+                BYTE pkt[256];
+                size_t pos = 0;
+                memset(pkt, 0, 12);
+                pkt[2] = 0x84; pkt[7] = 1; /* QR=1, AA=1, ANCOUNT=1 */
+                pos = 12;
+                size_t ol = strlen(cname_owner_a), tl = strlen(cname_tgt_a);
+                pkt[pos++] = (BYTE)ol; memcpy(pkt + pos, cname_owner_a, ol); pos += ol;
+                pkt[pos++] = 5; memcpy(pkt + pos, "local", 5); pos += 5;
+                pkt[pos++] = 0;
+                pkt[pos++] = 0; pkt[pos++] = DNS_TYPE_CNAME;
+                pkt[pos++] = 0x80; pkt[pos++] = 1; /* IN + cache-flush */
+                pkt[pos++] = 0; pkt[pos++] = 0; pkt[pos++] = 0; pkt[pos++] = 60; /* TTL=60 */
+                WORD rdlen = (WORD)(1 + tl + 1 + 5 + 1);
+                pkt[pos++] = (BYTE)(rdlen >> 8); pkt[pos++] = (BYTE)(rdlen & 0xFF);
+                pkt[pos++] = (BYTE)tl; memcpy(pkt + pos, cname_tgt_a, tl); pos += tl;
+                pkt[pos++] = 5; memcpy(pkt + pos, "local", 5); pos += 5;
+                pkt[pos++] = 0;
+
+                if (sendto(us, (const char *)pkt, (int)pos, 0, (const struct sockaddr *)&dst, sizeof dst) == (int)pos) {
+                    if (WaitForSingleObject(cmst.ev, 800) == WAIT_OBJECT_0) {
+                        CHECK(cmst.cname_cnt >= 1 && _wcsicmp(cmst.cname_target, cname_tgt_w) == 0);
+                    }
+                }
+                closesocket(us);
+            }
+            CHECK(fnStopMdns(&cmh) == ERROR_SUCCESS);
+            CloseHandle(cmst.ev); DeleteCriticalSection(&cmst.cs);
+        }
     }
 
     CloseHandle(reg_alpha_st.ev);
