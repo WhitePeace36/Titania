@@ -528,6 +528,7 @@ static_assert(sizeof(PSS_HANDLE_INFORMATION_) == 4, "PSS_HANDLE_INFORMATION");
 static_assert(sizeof(PSS_THREAD_INFORMATION_) == 8, "PSS_THREAD_INFORMATION");
 static_assert(sizeof(PSS_HANDLE_TRACE_INFORMATION_) == (TT_64 ? 16 : 8), "PSS_HANDLE_TRACE_INFORMATION");
 static_assert(sizeof(PSS_PERFORMANCE_COUNTERS_) == 96, "PSS_PERFORMANCE_COUNTERS");
+static_assert(sizeof(PSS_AUXILIARY_PAGE_ENTRY_) == (TT_64 ? 80 : 48), "PSS_AUXILIARY_PAGE_ENTRY");
 static_assert(sizeof(PSS_VA_SPACE_ENTRY_) == (TT_64 ? 80 : 52), "PSS_VA_SPACE_ENTRY");
 static_assert(offsetof(PSS_VA_SPACE_ENTRY_, MappedFileName) == (TT_64 ? 72 : 48), "PSS_VA_SPACE_ENTRY.MappedFileName");
 static_assert(sizeof(PSS_HANDLE_ENTRY_) == (TT_64 ? 136 : 104), "PSS_HANDLE_ENTRY");
@@ -540,6 +541,7 @@ struct pss_snapshot {
     DWORD flags = 0;
     DWORD pid = 0;
     HANDLE va_clone = NULL;
+    bool has_thread_ctx = false;
     PSS_PROCESS_INFORMATION_ proc = {};
     PSS_PERFORMANCE_COUNTERS_ perf = {};
     std::vector<PSS_THREAD_ENTRY_> threads;
@@ -664,9 +666,22 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
     /* VA clone handle */
     if (flags & PSS_CAPTURE_VA_CLONE_) {
         uint64_t vt0 = tt_monotonic_100ns(), vc0 = pss_tsc();
+        if (hp != (HANDLE)(LONG_PTR)-1 &&
+            (!tt_process_access_ok(hp, 0x0010 /* PROCESS_VM_READ */) ||
+             !tt_process_access_ok(hp, 0x0040 /* PROCESS_DUP_HANDLE */))) {
+            pss_snapshot_destroy(s);
+            return ERROR_ACCESS_DENIED;
+        }
+        DWORD req_access = hp == (HANDLE)(LONG_PTR)-1 ? 0x1F0FFFu /* PROCESS_ALL_ACCESS */ : (tt_handle_access(hp) & 0x1F0FFFu);
+        if (!req_access) req_access = 0x0410u; /* PROCESS_QUERY_INFORMATION | PROCESS_VM_READ */
         typedef HANDLE (WINAPI *op_t)(DWORD, BOOL, DWORD);
         K32(op, op_t, "OpenProcess");
-        s->va_clone = op ? op(0x1F0FFFu /* PROCESS_ALL_ACCESS */, FALSE, pid) : NULL;
+        s->va_clone = op ? op(req_access, FALSE, pid) : NULL;
+        if (!s->va_clone) {
+            DWORD err = tt_get_last_error();
+            pss_snapshot_destroy(s);
+            return err ? err : ERROR_ACCESS_DENIED;
+        }
         s->perf.VaCloneCycleCount = pss_tsc() - vc0;
         s->perf.VaCloneWallClockPeriod = (tt_monotonic_100ns() - vt0) / 10;
     }
@@ -679,8 +694,10 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
             std::vector<th_snap> list;
             pthread_mutex_lock(&tt_threads_lock);
             for (tt_thread *t = tt_threads; t; t = t->next) {
-                if (t->finished) continue;
-                list.push_back({ tt_thread_id(t), t->teb, (void *)t->start, t->affinity ? t->affinity : s->proc.AffinityMask, t->priority, (WORD)(t->suspended ? 1 : 0) });
+                if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) continue;
+                int sc = __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE);
+                WORD total_susp = (WORD)((t->suspended ? 1 : 0) + (sc > 0 ? sc : 0));
+                list.push_back({ tt_thread_id(t), t->teb, (void *)t->start, t->affinity ? t->affinity : s->proc.AffinityMask, t->priority, total_susp });
             }
             pthread_mutex_unlock(&tt_threads_lock);
 
@@ -704,18 +721,26 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                 e.CaptureTime = now;
                 e.SuspendCount = ti.susp;
                 if (flags & PSS_CAPTURE_THREAD_CTX_) {
-                    s->contexts.emplace_back();
-                    CONTEXT &c = s->contexts.back();
+                    alignas(16) CONTEXT c;
                     memset(&c, 0, sizeof c);
                     c.ContextFlags = ctx_flags ? ctx_flags : (TT_64 ? 0x0010001Fu : 0x0001001Fu);
+                    bool ctx_ok = false;
                     if (ti.tid == my_tid && rcap) {
                         rcap(&c);
+                        ctx_ok = true;
                     } else if (ot && gtc) {
                         HANDLE ht = ot(0x0008 /* THREAD_GET_CONTEXT */, FALSE, ti.tid);
-                        if (ht) { gtc(ht, &c); tt_handle_close(ht); }
+                        if (ht) {
+                            ctx_ok = gtc(ht, &c) != 0;
+                            tt_handle_close(ht);
+                        }
                     }
-                    e.SizeOfContextRecord = (WORD)sizeof(CONTEXT);
-                    e.ContextRecord = &c;
+                    if (ctx_ok) {
+                        s->contexts.push_back(c);
+                        e.SizeOfContextRecord = (WORD)sizeof(CONTEXT);
+                        e.ContextRecord = &s->contexts.back();
+                        s->has_thread_ctx = true;
+                    }
                 }
                 s->threads.push_back(e);
             }
@@ -746,8 +771,17 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
         uint64_t ht0 = tt_monotonic_100ns(), hc0 = pss_tsc();
         if (is_self) {
             extern int tt_handle_enum(HANDLE *out, int max, bool inheritable_only);
-            std::vector<HANDLE> raw(4096);
+            int est = tt_handle_enum(NULL, 0, false);
+            size_t cap = (size_t)(est > 0 ? est : 0) + 64;
+            if (cap > 65536) cap = 65536;
+            std::vector<HANDLE> raw(cap);
             int n = tt_handle_enum(raw.data(), (int)raw.size(), false);
+            for (int tries = 0; tries < 4 && n >= (int)raw.size() && raw.size() < 65536; tries++) {
+                size_t next_cap = raw.size() * 2;
+                if (next_cap > 65536) next_cap = 65536;
+                raw.resize(next_cap);
+                n = tt_handle_enum(raw.data(), (int)raw.size(), false);
+            }
             for (int i = 0; i < n; i++) {
                 HANDLE h = raw[i];
                 tt::Ref o = tt::handle(h, 0);
@@ -791,34 +825,54 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                 if (flags & PSS_CAPTURE_HANDLE_TYPE_) {
                     switch (o->type) {
                     case TT_OBJ_PROCESS:
+                        tt_obj_lock(o.get());
                         e.Flags |= 0x08;
                         e.TypeSpecificInformation.Process.ExitStatus = o->u.process.exited ? o->u.process.status : 259;
                         e.TypeSpecificInformation.Process.ProcessId = (DWORD)o->u.process.pid;
                         e.TypeSpecificInformation.Process.ParentProcessId = (DWORD)o->u.process.ppid;
                         e.TypeSpecificInformation.Process.BasePriority = 8;
+                        tt_obj_unlock(o.get());
                         break;
                     case TT_OBJ_THREAD:
                         e.Flags |= 0x08;
-                        e.TypeSpecificInformation.Thread.ExitStatus = o->u.thread.ended ? o->u.thread.exit_code : 259;
-                        e.TypeSpecificInformation.Thread.TebBaseAddress = o->u.thread.t ? o->u.thread.t->teb : nullptr;
-                        e.TypeSpecificInformation.Thread.ProcessId = pid;
-                        e.TypeSpecificInformation.Thread.ThreadId = o->u.thread.t ? tt_thread_id(o->u.thread.t) : o->u.thread.tid;
-                        e.TypeSpecificInformation.Thread.BasePriority = 8;
+                        if (tt_thread *lt = o->u.thread.t) {
+                            bool fin = __atomic_load_n(&lt->finished, __ATOMIC_ACQUIRE) != 0;
+                            e.TypeSpecificInformation.Thread.ExitStatus = fin ? lt->exit_code : 259;
+                            e.TypeSpecificInformation.Thread.TebBaseAddress = fin ? nullptr : lt->teb;
+                            e.TypeSpecificInformation.Thread.ProcessId = pid;
+                            e.TypeSpecificInformation.Thread.ThreadId = tt_thread_id(lt);
+                            e.TypeSpecificInformation.Thread.AffinityMask = lt->affinity ? lt->affinity : s->proc.AffinityMask;
+                            e.TypeSpecificInformation.Thread.Priority = lt->priority;
+                            e.TypeSpecificInformation.Thread.BasePriority = 8;
+                            e.TypeSpecificInformation.Thread.Win32StartAddress = (void *)lt->start;
+                        } else {
+                            DWORD ec = 259;
+                            bool ended = tt_rthread_ended(o.get(), &ec);
+                            e.TypeSpecificInformation.Thread.ExitStatus = ended ? ec : 259;
+                            e.TypeSpecificInformation.Thread.TebBaseAddress = ended ? nullptr : tt_rthread_teb(o.get());
+                            e.TypeSpecificInformation.Thread.ProcessId = o->u.thread.proc ? (DWORD)o->u.thread.proc->u.process.pid : 0;
+                            e.TypeSpecificInformation.Thread.ThreadId = tt_rthread_tid(o.get());
+                            e.TypeSpecificInformation.Thread.BasePriority = 8;
+                        }
                         break;
                     case TT_OBJ_MUTEX: {
-                        const tt_mutex_state *ms = tt_mxs(o);
+                        tt_obj_lock(o.get()); tt_shobj_lock(o.get());
+                        const tt_mutex_state *ms = tt_mxs(o.get());
                         e.Flags |= 0x08;
-                        e.TypeSpecificInformation.Mutant.CurrentCount = ms->owner ? -(LONG)ms->recursion : 1;
+                        e.TypeSpecificInformation.Mutant.CurrentCount = ms->owner ? 1 - (LONG)ms->recursion : 1;
                         e.TypeSpecificInformation.Mutant.Abandoned = ms->abandoned ? TRUE : FALSE;
                         e.TypeSpecificInformation.Mutant.OwnerProcessId = ms->owner ? pid : 0;
                         e.TypeSpecificInformation.Mutant.OwnerThreadId = (DWORD)ms->owner;
+                        tt_shobj_unlock(o.get()); tt_obj_unlock(o.get());
                         break;
                     }
                     case TT_OBJ_EVENT: {
-                        const tt_event_state *es = tt_evs(o);
+                        tt_obj_lock(o.get()); tt_shobj_lock(o.get());
+                        const tt_event_state *es = tt_evs(o.get());
                         e.Flags |= 0x08;
                         e.TypeSpecificInformation.Event.ManualReset = es->manual ? TRUE : FALSE;
                         e.TypeSpecificInformation.Event.Signaled = es->signaled ? TRUE : FALSE;
+                        tt_shobj_unlock(o.get()); tt_obj_unlock(o.get());
                         break;
                     }
                     case TT_OBJ_MAPPING:
@@ -827,10 +881,12 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                         e.TypeSpecificInformation.Section.MaximumSize = (int64_t)o->u.mapping.size;
                         break;
                     case TT_OBJ_SEMAPHORE: {
-                        const tt_sem_state *ss = tt_sms(o);
+                        tt_obj_lock(o.get()); tt_shobj_lock(o.get());
+                        const tt_sem_state *ss = tt_sms(o.get());
                         e.Flags |= 0x08;
                         e.TypeSpecificInformation.Semaphore.CurrentCount = ss->count;
                         e.TypeSpecificInformation.Semaphore.MaximumCount = ss->max;
+                        tt_shobj_unlock(o.get()); tt_obj_unlock(o.get());
                         break;
                     }
                     }
@@ -928,7 +984,7 @@ static WINAPI DWORD tt_PssQuerySnapshot(HANDLE hsnap, DWORD info_class, void *bu
         { PSS_HANDLE_INFORMATION_ v = { (DWORD)s->handles.size() }; return copy_out(&v, sizeof v); }
     case 5: /* PSS_QUERY_THREAD_INFORMATION */
         if (!(s->flags & PSS_CAPTURE_THREADS_)) return ERROR_NOT_FOUND_;
-        { PSS_THREAD_INFORMATION_ v = { (DWORD)s->threads.size(), (s->flags & PSS_CAPTURE_THREAD_CTX_) ? (DWORD)sizeof(CONTEXT) : 0u }; return copy_out(&v, sizeof v); }
+        { PSS_THREAD_INFORMATION_ v = { (DWORD)s->threads.size(), s->has_thread_ctx ? (DWORD)sizeof(CONTEXT) : 0u }; return copy_out(&v, sizeof v); }
     case 6: /* PSS_QUERY_HANDLE_TRACE_INFORMATION */
         if (!(s->flags & PSS_CAPTURE_HANDLE_TRACE_)) return ERROR_NOT_FOUND_;
         { PSS_HANDLE_TRACE_INFORMATION_ v = { NULL, 0 }; return copy_out(&v, sizeof v); }
@@ -991,7 +1047,7 @@ static WINAPI DWORD tt_PssDuplicateSnapshot(HANDLE src_proc, HANDLE hsnap, HANDL
     HANDLE dup = tt_handle_alloc(r.get());
     if (!dup) { tt_object_release(r.get()); return ERROR_NOT_ENOUGH_MEMORY; }
     *dst_snap = dup;
-    if (flags & 1u) tt_handle_close(hsnap);
+    if (flags & 1u) tt_handle_close_if(hsnap, r.get());
     return ERROR_SUCCESS;
 }
 
@@ -999,11 +1055,10 @@ static WINAPI DWORD tt_PssFreeSnapshot(HANDLE hp, HANDLE hsnap)
 {
     DWORD pid = 0; bool is_self = false;
     if (DWORD err = pss_validate_proc(hp, &pid, &is_self)) return err;
-    {
-        tt::Ref r;
-        if (!pss_snap(hsnap, r)) return ERROR_INVALID_HANDLE;
-    }
-    return tt_handle_close(hsnap) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
+    if (!is_self) return ERROR_NOT_SUPPORTED;
+    tt::Ref r;
+    if (!pss_snap(hsnap, r)) return ERROR_INVALID_HANDLE;
+    return tt_handle_close_if(hsnap, r.get()) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
 }
 
 /* ------------------------------------------------------------------ toolhelp32 */
@@ -1041,17 +1096,23 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
         K32(gph, gph_t, "GetProcessHeaps");
         DWORD n = gph ? gph(0, NULL) : 0;
         if (n) {
-            std::vector<HANDLE> hs(n + 16);
+            std::vector<HANDLE> hs((size_t)n + 16);
             DWORD got = gph((DWORD)hs.size(), hs.data());
-            if (got > hs.size()) { hs.resize(got); got = gph(got, hs.data()); }
+            for (int tries = 0; tries < 8 && got > hs.size(); tries++) {
+                hs.resize((size_t)got + 16);
+                got = gph((DWORD)hs.size(), hs.data());
+            }
+            if (got > hs.size()) got = 0;
             if (got) {
                 s->heaps = (HEAPLIST32_ *)calloc(got, sizeof *s->heaps);
-                for (DWORD i = 0; i < got; i++) {
-                    HEAPLIST32_ &e = s->heaps[s->nheaps++];
-                    e.dwSize = sizeof e;
-                    e.th32ProcessID = (DWORD)getpid();
-                    e.th32HeapID = (ULONG_PTR)hs[i];
-                    e.dwFlags = i == 0 ? 1u /* HF32_DEFAULT */ : 0u;
+                if (s->heaps) {
+                    for (DWORD i = 0; i < got; i++) {
+                        HEAPLIST32_ &e = s->heaps[s->nheaps++];
+                        e.dwSize = sizeof e;
+                        e.th32ProcessID = (DWORD)getpid();
+                        e.th32HeapID = (ULONG_PTR)hs[i];
+                        e.dwFlags = i == 0 ? 1u /* HF32_DEFAULT */ : 0u;
+                    }
                 }
             }
         }
@@ -1185,6 +1246,7 @@ static BOOL heap32_step(HEAPENTRY32_ *he, DWORD pid, ULONG_PTR heap_id, bool fir
     if (!hw) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
     TH32_PHE_ pe = {};
     if (!first) {
+        if (!he->dwAddress) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
         pe.lpData = (void *)he->dwAddress;
         pe.wFlags = he->dwFlags == 1 /* LF32_FIXED */ ? 4 /* PROCESS_HEAP_ENTRY_BUSY */ : 0;
     }
@@ -1517,7 +1579,8 @@ static WINAPI BOOL tt_K32EnumPageFilesW(BOOL (WINAPI *cb)(void *, ENUM_PAGE_FILE
     if (!sysinfo(&si) && si.totalswap > 0) {
         uint64_t unit = si.mem_unit ? si.mem_unit : 1;
         uint64_t total_pg = (uint64_t)si.totalswap * unit / 4096;
-        uint64_t used_pg = (uint64_t)(si.totalswap - si.freeswap) * unit / 4096;
+        uint64_t used_swap = si.totalswap > si.freeswap ? (uint64_t)(si.totalswap - si.freeswap) : 0;
+        uint64_t used_pg = used_swap * unit / 4096;
         ENUM_PAGE_FILE_INFORMATION_ info = { sizeof info, 0, (SIZE_T)total_pg, (SIZE_T)used_pg, (SIZE_T)used_pg };
         static const WCHAR pf[] = { 'C', ':', '\\', 'p', 'a', 'g', 'e', 'f', 'i', 'l', 'e', '.', 's', 'y', 's', 0 };
         cb(ctx, &info, pf);
@@ -1531,7 +1594,8 @@ static WINAPI BOOL tt_K32EnumPageFilesA(BOOL (WINAPI *cb)(void *, ENUM_PAGE_FILE
     if (!sysinfo(&si) && si.totalswap > 0) {
         uint64_t unit = si.mem_unit ? si.mem_unit : 1;
         uint64_t total_pg = (uint64_t)si.totalswap * unit / 4096;
-        uint64_t used_pg = (uint64_t)(si.totalswap - si.freeswap) * unit / 4096;
+        uint64_t used_swap = si.totalswap > si.freeswap ? (uint64_t)(si.totalswap - si.freeswap) : 0;
+        uint64_t used_pg = used_swap * unit / 4096;
         ENUM_PAGE_FILE_INFORMATION_ info = { sizeof info, 0, (SIZE_T)total_pg, (SIZE_T)used_pg, (SIZE_T)used_pg };
         cb(ctx, &info, "C:\\pagefile.sys");
     }

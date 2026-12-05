@@ -4339,10 +4339,50 @@ int main(int argc, char **argv)
             }
             dp = NULL;
             CHECK(getdllpath(L"C:\\custom\\mod.dll", 0x00000100 /* LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR */, &dp, NULL) == 0 && dp && !_wcsicmp(dp, L"C:\\custom"));
-            if (dp) relpath(dp);
+            if (dp) {
+                SetLastError(0x13572468);
+                relpath(dp);
+                CHECK(GetLastError() == 0x13572468); /* RtlReleasePath preserves LastError */
+            }
             CHECK(getdllpath(L"relative.dll", 0x00000100, &dp, NULL) == (LONG)0xC000000D);
+            CHECK(getdllpath(L"sub\\mod.dll", 0x00000100, &dp, NULL) == (LONG)0xC000000D);
+            CHECK(getdllpath(L"C:sub\\mod.dll", 0x00000100, &dp, NULL) == (LONG)0xC000000D);
             CHECK(getdllpath(NULL, 0x00000008 | 0x00000800, &dp, NULL) == (LONG)0xC000000D);
             CHECK(getdllpath(NULL, 0, NULL, NULL) == (LONG)0xC0000005);
+
+            /* SetDllDirectoryW must not be duplicated in LOAD_LIBRARY_SEARCH_USER_DIRS */
+            CHECK(SetDllDirectoryW(L"C:\\tt_318_userdir"));
+            dp = NULL;
+            CHECK(getdllpath(NULL, 0x00000400 /* LOAD_LIBRARY_SEARCH_USER_DIRS */, &dp, NULL) == 0 && dp);
+            if (dp) {
+                WCHAR low2[1024];
+                size_t k = 0;
+                for (; dp[k] && k + 1 < 1024; k++) low2[k] = (dp[k] >= L'A' && dp[k] <= L'Z') ? (WCHAR)(dp[k] + 32) : dp[k];
+                low2[k] = 0;
+                WCHAR *first = wcsstr(low2, L"tt_318_userdir");
+                CHECK(first != NULL && wcsstr(first + 14, L"tt_318_userdir") == NULL);
+                relpath(dp);
+            }
+            CHECK(SetDllDirectoryW(NULL));
+
+            /* LOAD_WITH_ALTERED_SEARCH_PATH with relative/NULL name after SetDefaultDllDirectories */
+            BOOL (WINAPI *setdef)(DWORD) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetDefaultDllDirectories");
+            if (setdef) {
+                CHECK(setdef(0x00001000 /* LOAD_LIBRARY_SEARCH_DEFAULT_DIRS */));
+                dp = NULL;
+                CHECK(getdllpath(L"relative.dll", 0x00000008 /* LOAD_WITH_ALTERED_SEARCH_PATH */, &dp, NULL) == 0 && dp && dp[0]);
+                if (dp) relpath(dp);
+                dp = NULL;
+                CHECK(getdllpath(L"C:\\custom\\mod.dll", 0x00000008, &dp, NULL) == 0 && dp);
+                if (dp) {
+                    WCHAR low3[1024];
+                    size_t k = 0;
+                    for (; dp[k] && k + 1 < 1024; k++) low3[k] = (dp[k] >= L'A' && dp[k] <= L'Z') ? (WCHAR)(dp[k] + 32) : dp[k];
+                    low3[k] = 0;
+                    CHECK(wcsstr(low3, L"c:\\custom") != NULL);
+                    relpath(dp);
+                }
+            }
         }
     }
 

@@ -5041,6 +5041,7 @@ static void test_gap_cpu(void)
     CloseHandle(f); CloseHandle(ev);
 }
 
+static DWORD WINAPI pss_exit42_thread(void *p) { (void)p; return 42; }
 static volatile LONG pss_allocs, pss_frees; static void *pss_ctx_seen;
 static void *WINAPI pss_alloc(void *ctx, DWORD size) { pss_ctx_seen = ctx; InterlockedIncrement(&pss_allocs); return HeapAlloc(GetProcessHeap(), 0, size); }
 static void WINAPI pss_free(void *ctx, void *p) { pss_ctx_seen = ctx; InterlockedIncrement(&pss_frees); HeapFree(GetProcessHeap(), 0, p); }
@@ -5088,9 +5089,26 @@ static void test_gap_pss(void)
     CHECK(pCap((HANDLE)0x12340, PSS_CAPTURE_NONE, 0, &snap) == ERROR_INVALID_HANDLE);
     CHECK(pFreeSnap(GetCurrentProcess(), NULL) == ERROR_INVALID_HANDLE);
 
-    HANDLE ev = CreateEventW(NULL, TRUE, TRUE, L"tt_pss_test_ev_318");
+    WCHAR ev_name[64];
+    swprintf(ev_name, 64, L"tt_pss_test_ev_318_%lu", GetCurrentProcessId());
+    HANDLE ev = CreateEventW(NULL, TRUE, TRUE, ev_name);
+    HANDLE mx_free = CreateMutexW(NULL, FALSE, NULL);
+    HANDLE mx_one = CreateMutexW(NULL, TRUE, NULL);
+    HANDLE mx_two = CreateMutexW(NULL, TRUE, NULL);
+    CHECK(mx_two && WaitForSingleObject(mx_two, 1000) == WAIT_OBJECT_0);
+    HANDLE th_done = CreateThread(NULL, 0, pss_exit42_thread, NULL, 0, NULL);
+    CHECK(th_done && WaitForSingleObject(th_done, 5000) == WAIT_OBJECT_0);
     void *va_blk = VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    CHECK(ev != NULL && va_blk != NULL);
+    CHECK(ev != NULL && mx_free != NULL && mx_one != NULL && mx_two != NULL && va_blk != NULL);
+
+    /* VA_CLONE must not escalate a PROCESS_QUERY_LIMITED_INFORMATION-only handle */
+    HANDLE hlim = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+    CHECK(hlim != NULL);
+    if (hlim) {
+        HPSS bad_snap = NULL;
+        CHECK(pCap(hlim, PSS_CAPTURE_VA_CLONE, 0, &bad_snap) == ERROR_ACCESS_DENIED && bad_snap == NULL);
+        CloseHandle(hlim);
+    }
 
     PSS_CAPTURE_FLAGS flags = PSS_CAPTURE_VA_CLONE | PSS_CAPTURE_HANDLES | PSS_CAPTURE_HANDLE_NAME_INFORMATION |
                               PSS_CAPTURE_HANDLE_BASIC_INFORMATION | PSS_CAPTURE_HANDLE_TYPE_SPECIFIC_INFORMATION |
@@ -5139,16 +5157,33 @@ static void test_gap_pss(void)
         /* Walk handles */
         CHECK(pSeek(wm) == ERROR_SUCCESS);
         PSS_HANDLE_ENTRY he = { 0 };
-        DWORD hseen = 0; BOOL saw_ev = FALSE;
+        DWORD hseen = 0; BOOL saw_ev = FALSE, saw_mx_free = FALSE, saw_mx_one = FALSE, saw_mx_two = FALSE, saw_th_done = FALSE;
         while (pWalk(snap, PSS_WALK_HANDLES, (HPSSWALK)wm, &he, sizeof he) == ERROR_SUCCESS) {
             hseen++;
             if (he.Handle == ev) {
                 saw_ev = TRUE;
                 CHECK(he.ObjectType == PSS_OBJECT_TYPE_EVENT && he.TypeSpecificInformation.Event.ManualReset && he.TypeSpecificInformation.Event.Signaled);
-                CHECK(he.TypeName && !wcscmp(he.TypeName, L"Event") && he.ObjectName && wcsstr(he.ObjectName, L"tt_pss_test_ev_318") != NULL);
+                CHECK(he.TypeName && !wcscmp(he.TypeName, L"Event") && he.ObjectName && wcsstr(he.ObjectName, ev_name) != NULL);
+            } else if (he.Handle == mx_free) {
+                saw_mx_free = TRUE;
+                CHECK(he.ObjectType == PSS_OBJECT_TYPE_MUTANT && he.TypeSpecificInformation.Mutant.CurrentCount == 1 &&
+                      he.TypeSpecificInformation.Mutant.OwnerThreadId == 0);
+            } else if (he.Handle == mx_one) {
+                saw_mx_one = TRUE;
+                CHECK(he.ObjectType == PSS_OBJECT_TYPE_MUTANT && he.TypeSpecificInformation.Mutant.CurrentCount == 0 &&
+                      he.TypeSpecificInformation.Mutant.OwnerThreadId == GetCurrentThreadId());
+            } else if (he.Handle == mx_two) {
+                saw_mx_two = TRUE;
+                CHECK(he.ObjectType == PSS_OBJECT_TYPE_MUTANT && he.TypeSpecificInformation.Mutant.CurrentCount == -1 &&
+                      he.TypeSpecificInformation.Mutant.OwnerThreadId == GetCurrentThreadId());
+            } else if (he.Handle == th_done) {
+                saw_th_done = TRUE;
+                CHECK(he.ObjectType == PSS_OBJECT_TYPE_THREAD && he.TypeSpecificInformation.Thread.ExitStatus == 42 &&
+                      he.TypeSpecificInformation.Thread.TebBaseAddress == NULL &&
+                      he.TypeSpecificInformation.Thread.ProcessId == GetCurrentProcessId());
             }
         }
-        CHECK(hseen == hi.HandlesCaptured && saw_ev);
+        CHECK(hseen == hi.HandlesCaptured && saw_ev && saw_mx_free && saw_mx_one && saw_mx_two && saw_th_done);
 
         /* Walk VA space */
         CHECK(pSeek(wm) == ERROR_SUCCESS);
@@ -5174,6 +5209,10 @@ static void test_gap_pss(void)
         CHECK(pFreeSnap(GetCurrentProcess(), dup2) == ERROR_SUCCESS);
     }
     if (va_blk) VirtualFree(va_blk, 0, MEM_RELEASE);
+    if (th_done) CloseHandle(th_done);
+    if (mx_two) { ReleaseMutex(mx_two); ReleaseMutex(mx_two); CloseHandle(mx_two); }
+    if (mx_one) { ReleaseMutex(mx_one); CloseHandle(mx_one); }
+    if (mx_free) CloseHandle(mx_free);
     if (ev) CloseHandle(ev);
 }
 
@@ -5228,6 +5267,13 @@ static void test_toolhelp_heap_and_k32(void)
         }
         CHECK(GetLastError() == ERROR_NO_MORE_FILES);
         CHECK(saw_blk);
+        /* Heap32Next with dwAddress == 0 must not restart walk */
+        memset(&he, 0, sizeof he);
+        he.dwSize = sizeof he;
+        he.th32ProcessID = GetCurrentProcessId();
+        he.th32HeapID = (ULONG_PTR)hpriv;
+        SetLastError(0xdead);
+        CHECK(!Heap32Next(&he) && GetLastError() == ERROR_NO_MORE_FILES);
         HeapFree(hpriv, 0, blk);
         HeapDestroy(hpriv);
     }

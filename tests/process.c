@@ -2673,6 +2673,7 @@ static void test_remote_vm_cross(const WCHAR *other)
     PROCESS_INFORMATION pi; MEMORY_BASIC_INFORMATION m; SIZE_T n; DWORD old = 0, code = 0;
     void *want = NULL;
     CHECK(spawn_with_free_addr(other, L"vmcross", &pi, &want));
+    if (!want) return;
     CHECK(VirtualAllocEx(pi.hProcess, want, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == want);
     CHECK(VirtualQueryEx(pi.hProcess, want, &m, sizeof m) == sizeof m && m.BaseAddress == want && m.RegionSize == 0x1000 &&
           m.State == MEM_COMMIT && m.Protect == PAGE_READWRITE && m.Type == MEM_PRIVATE);
@@ -2695,6 +2696,7 @@ static void test_remote_vm(void)
     MEMORY_BASIC_INFORMATION m;
     void *want = NULL;
     CHECK(spawn_with_free_addr(NULL, L"vmread", &pi, &want));
+    if (!want) return;
     /* bug: VirtualAllocEx/ProtectEx/QueryEx/FreeEx ignored the process handle and acted on the caller */
     void *a = VirtualAllocEx(pi.hProcess, want, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     CHECK(a == want);
@@ -2784,7 +2786,7 @@ static void test_remote_vm(void)
     CHECK(VirtualQueryEx(q, want, &m, sizeof m) == 0 && GetLastError() == ERROR_ACCESS_DENIED);
     CloseHandle(q);
     /* an address the child does not have: free fails as on Windows */
-    void *unalloc = pick_free_vm_addr(pi.hProcess, (ULONG_PTR)want + 0x00100000u, 0x10000);
+    void *unalloc = pick_free_vm_addr(pi.hProcess, 0x30000000u, 0x10000);
     CHECK(unalloc != NULL);
     SetLastError(0xdead);
     CHECK(!VirtualFreeEx(pi.hProcess, unalloc, 0, MEM_RELEASE) && GetLastError() == ERROR_INVALID_ADDRESS);
