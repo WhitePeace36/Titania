@@ -1397,8 +1397,35 @@ static ULONG WINAPI spy_addref(IUnknown *u) { return InterlockedIncrement(&((tes
 static ULONG WINAPI spy_release(IUnknown *u) { return InterlockedDecrement(&((test_spy *)u)->refs); }
 static const IUnknownVtbl spy_vt = { spy_qi, spy_addref, spy_release };
 
+typedef struct { IUnknown *ctx1, *ctx2; ULONG_PTR tok1, tok2; } sta_ctx_out;
+static DWORD WINAPI sta_ctx_worker(void *arg)
+{
+    sta_ctx_out *o = (sta_ctx_out *)arg;
+    CHECK_HR(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED), S_OK);
+    CHECK_HR(CoGetContextToken(&o->tok1), S_OK);
+    CHECK_HR(CoGetObjectContext(&IID_IComThreadingInfo, (void **)&o->ctx1), S_OK);
+    CoUninitialize();
+    /* re-initializing STA must mint a fresh context token while ctx1 is still held */
+    CHECK_HR(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED), S_OK);
+    CHECK_HR(CoGetContextToken(&o->tok2), S_OK);
+    CHECK_HR(CoGetObjectContext(&IID_IComThreadingInfo, (void **)&o->ctx2), S_OK);
+    /* intentionally exit WITHOUT CoUninitialize to exercise thread-exit RAII cleanup */
+    return 0;
+}
+
 static void test_malloc_and_spy(void)
 {
+    /* High #4: STA IComThreadingInfo released on another thread after STA thread exit must not UAF */
+    {
+        sta_ctx_out o = { NULL, NULL, 0, 0 };
+        HANDLE th = CreateThread(NULL, 0, sta_ctx_worker, &o, 0, NULL);
+        CHECK(th != NULL);
+        if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
+        CHECK(o.ctx1 != NULL && o.ctx2 != NULL && o.tok1 != 0 && o.tok2 != 0 && o.tok1 != o.tok2);
+        if (o.ctx1) IUnknown_Release(o.ctx1);
+        if (o.ctx2) IUnknown_Release(o.ctx2);
+    }
+
     /* IMalloc from CoGetMalloc and SHGetMalloc must actually allocate memory (bug: looked up CoTaskMemAlloc in kernel32) */
     IMalloc *cm = NULL, *sm = NULL;
     CHECK_HR(CoGetMalloc(1, &cm), S_OK);

@@ -1256,47 +1256,92 @@ static void test_detached_and_adopt(void)
         CHECK(load_str(d2, L"<root/>") == S_OK);
         IXMLDOMElement *root2 = NULL, *p = NULL, *c = NULL;
         IXMLDOMNode *out = NULL;
+        IXMLDOMNamedNodeMap *attrs = NULL;
+        IXMLDOMNodeList *kids = NULL;
+        IXMLDOMSelection *kids_sel = NULL, *kids_clone = NULL;
         BSTR np = SysAllocString(L"adopted"), nc = SysAllocString(L"sub"), txt = SysAllocString(L"ok");
+        BSTR ak = SysAllocString(L"k");
+        VARIANT av; VariantInit(&av); av.vt = VT_BSTR; av.bstrVal = SysAllocString(L"v");
         CHECK(IXMLDOMDocument2_get_documentElement(d2, &root2) == S_OK && root2);
         CHECK(IXMLDOMDocument2_createElement(d1, np, &p) == S_OK && p);
+        CHECK(IXMLDOMElement_setAttribute(p, ak, av) == S_OK);
         CHECK(IXMLDOMDocument2_createElement(d1, nc, &c) == S_OK && c);
         CHECK(IXMLDOMElement_put_text(c, txt) == S_OK);
         CHECK(IXMLDOMElement_appendChild(p, (IXMLDOMNode *)c, &out) == S_OK);
         if (out) { IXMLDOMNode_Release(out); out = NULL; }
+        /* High #3: obtain AttrMap and live NodeList (plus clone) BEFORE cross-document adoption */
+        CHECK(IXMLDOMElement_get_attributes(p, &attrs) == S_OK && attrs);
+        CHECK(IXMLDOMElement_get_childNodes(p, &kids) == S_OK && kids);
+        if (kids && IXMLDOMNodeList_QueryInterface(kids, &IID_IXMLDOMSelection, (void **)&kids_sel) == S_OK) {
+            CHECK(IXMLDOMSelection_clone(kids_sel, &kids_clone) == S_OK && kids_clone);
+            IXMLDOMSelection_Release(kids_sel);
+        }
         /* adopt detached p->c from d1 into d2's root */
         CHECK(IXMLDOMElement_appendChild(root2, (IXMLDOMNode *)p, &out) == S_OK);
         if (out) { IXMLDOMNode_Release(out); out = NULL; }
-        /* destroy d1 completely while p and c live in d2 */
+        /* destroy d1 completely while p, c, attrs, kids live in d2 */
         IXMLDOMDocument2_Release(d1);
         d1 = NULL;
-        IXMLDOMDocument *op = NULL, *oc = NULL;
+        IXMLDOMDocument *op = NULL, *oc = NULL, *oa = NULL, *ok1 = NULL;
         CHECK(IXMLDOMElement_get_ownerDocument(p, &op) == S_OK && op != NULL);
         CHECK(IXMLDOMElement_get_ownerDocument(c, &oc) == S_OK && oc != NULL);
-        IUnknown *u2 = NULL, *up = NULL, *uc = NULL;
+        IUnknown *u2 = NULL, *up = NULL, *uc = NULL, *ua = NULL, *uk1 = NULL;
         IXMLDOMDocument2_QueryInterface(d2, &IID_IUnknown, (void **)&u2);
         if (op) IXMLDOMDocument_QueryInterface(op, &IID_IUnknown, (void **)&up);
         if (oc) IXMLDOMDocument_QueryInterface(oc, &IID_IUnknown, (void **)&uc);
         CHECK(u2 && up == u2 && uc == u2);
+        /* AttrMap and live NodeList must dynamically see doc2 (never UAF dead doc1) */
+        if (attrs) {
+            IXMLDOMNode *an = NULL, *rem = NULL;
+            CHECK(IXMLDOMNamedNodeMap_getNamedItem(attrs, ak, &an) == S_OK && an);
+            if (an) {
+                CHECK(IXMLDOMNode_get_ownerDocument(an, &oa) == S_OK && oa);
+                if (oa) IXMLDOMDocument_QueryInterface(oa, &IID_IUnknown, (void **)&ua);
+                CHECK(ua == u2);
+                IXMLDOMNode_Release(an);
+            }
+            CHECK(IXMLDOMNamedNodeMap_removeNamedItem(attrs, ak, &rem) == S_OK && rem);
+            if (rem) IXMLDOMNode_Release(rem);
+        }
+        if (kids) {
+            IXMLDOMNode *kn = NULL;
+            CHECK(IXMLDOMNodeList_get_item(kids, 0, &kn) == S_OK && kn);
+            if (kn) {
+                CHECK(IXMLDOMNode_get_ownerDocument(kn, &ok1) == S_OK && ok1);
+                if (ok1) IXMLDOMDocument_QueryInterface(ok1, &IID_IUnknown, (void **)&uk1);
+                CHECK(uk1 == u2);
+                IXMLDOMNode_Release(kn);
+            }
+        }
         if (u2) IUnknown_Release(u2);
         if (up) IUnknown_Release(up);
         if (uc) IUnknown_Release(uc);
+        if (ua) IUnknown_Release(ua);
+        if (uk1) IUnknown_Release(uk1);
         if (op) IXMLDOMDocument_Release(op);
         if (oc) IXMLDOMDocument_Release(oc);
+        if (oa) IXMLDOMDocument_Release(oa);
+        if (ok1) IXMLDOMDocument_Release(ok1);
         BSTR got = NULL;
         CHECK(IXMLDOMElement_get_text(c, &got) == S_OK && beq(got, L"ok"));
         SysFreeString(got);
-        /* release d2 before p, c, root2 to confirm wrapper refs keep doc2 alive */
+        /* release d2, root2, p, c before attrs/kids/kids_clone to verify view objects keep subtree + doc2 alive */
         IXMLDOMDocument2_Release(d2);
         got = NULL;
         CHECK(IXMLDOMElement_get_text(p, &got) == S_OK && beq(got, L"ok"));
         SysFreeString(got);
-        SysFreeString(np); SysFreeString(nc); SysFreeString(txt);
+        VariantClear(&av);
+        SysFreeString(ak); SysFreeString(np); SysFreeString(nc); SysFreeString(txt);
         IXMLDOMElement_Release(c);
         IXMLDOMElement_Release(p);
         IXMLDOMElement_Release(root2);
+        LONG len_a = -1, len_k = -1, len_kc = -1;
+        if (attrs) { CHECK(IXMLDOMNamedNodeMap_get_length(attrs, &len_a) == S_OK && len_a == 0); IXMLDOMNamedNodeMap_Release(attrs); }
+        if (kids) { CHECK(IXMLDOMNodeList_get_length(kids, &len_k) == S_OK && len_k == 1); IXMLDOMNodeList_Release(kids); }
+        if (kids_clone) { CHECK(IXMLDOMSelection_get_length(kids_clone, &len_kc) == S_OK && len_kc == 1); IXMLDOMSelection_Release(kids_clone); }
     }
 
-    /* 3. invalid SAFEARRAY (cDims == 0 or non-empty with pvData == NULL) rejected safely */
+    /* 3. invalid SAFEARRAY (cDims == 0, cDims == 2, cbElements != 1, or non-empty with pvData == NULL) rejected safely */
     {
         IXMLDOMDocument2 *d = new_doc(&CLSID_DOMDocument60);
         SAFEARRAY bad0;
@@ -1307,10 +1352,23 @@ static void test_detached_and_adopt(void)
         bad_null.cbElements = 1;
         bad_null.rgsabound[0].cElements = 4;
         bad_null.pvData = NULL;
+        BYTE dummy[4] = { '<', 'a', '/', '>' };
+        SAFEARRAY bad_cb;
+        memset(&bad_cb, 0, sizeof bad_cb);
+        bad_cb.cDims = 1;
+        bad_cb.cbElements = 0;
+        bad_cb.rgsabound[0].cElements = 4;
+        bad_cb.pvData = dummy;
+        SAFEARRAYBOUND b2d[2] = { { 2, 0 }, { 2, 0 } };
+        SAFEARRAY *sa2d = SafeArrayCreate(VT_UI1, 2, b2d);
         VARIANT v; VARIANT_BOOL ok = VARIANT_TRUE;
         VariantInit(&v); v.vt = VT_ARRAY | VT_UI1; v.parray = &bad0;
         CHECK(IXMLDOMDocument2_load(d, v, &ok) != S_OK && ok == VARIANT_FALSE);
         v.parray = &bad_null; ok = VARIANT_TRUE;
+        CHECK(IXMLDOMDocument2_load(d, v, &ok) != S_OK && ok == VARIANT_FALSE);
+        v.parray = &bad_cb; ok = VARIANT_TRUE;
+        CHECK(IXMLDOMDocument2_load(d, v, &ok) != S_OK && ok == VARIANT_FALSE);
+        v.parray = sa2d; ok = VARIANT_TRUE;
         CHECK(IXMLDOMDocument2_load(d, v, &ok) != S_OK && ok == VARIANT_FALSE);
         CHECK(load_str(d, L"<r xmlns:dt='urn:schemas-microsoft-com:datatypes' dt:dt='bin.base64'/>") == S_OK);
         IXMLDOMElement *root = NULL;
@@ -1320,8 +1378,13 @@ static void test_detached_and_adopt(void)
             CHECK(IXMLDOMElement_put_nodeTypedValue(root, v) == E_INVALIDARG);
             v.parray = &bad_null;
             CHECK(IXMLDOMElement_put_nodeTypedValue(root, v) == E_INVALIDARG);
+            v.parray = &bad_cb;
+            CHECK(IXMLDOMElement_put_nodeTypedValue(root, v) == E_INVALIDARG);
+            v.parray = sa2d;
+            CHECK(IXMLDOMElement_put_nodeTypedValue(root, v) == E_INVALIDARG);
             IXMLDOMElement_Release(root);
         }
+        SafeArrayDestroy(sa2d);
         IXMLDOMDocument2_Release(d);
     }
 }

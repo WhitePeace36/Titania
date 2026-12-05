@@ -3023,6 +3023,7 @@ static void test_env_and_traversal(void)
         RegSetValueExA(envk, "TT_MSI_PATH2", 0, REG_SZ, (const BYTE *)base, (DWORD)strlen(base) + 1);
         RegSetValueExA(envk, "TT_MSI_DEL", 0, REG_SZ, (const BYTE *)"pre", 4);
         RegSetValueExA(envk, "TT_MSI_KEEP", 0, REG_SZ, (const BYTE *)"pre", 4);
+        RegSetValueExA(envk, "TT_MSI_MULTI", 0, REG_SZ, (const BYTE *)"C:\\Existing;C:\\A", 17);
 
         char msi[MAX_PATH]; path(msi, "env_audit.msi"); DeleteFileA(msi);
         MSIHANDLE db = 0;
@@ -3043,6 +3044,7 @@ static void test_env_and_traversal(void)
         sql(db, "INSERT INTO `Environment` (`Environment`, `Name`, `Value`, `Component_`) VALUES ('E2', '=-TT_MSI_PATH2', '[~];C:\\AppWithMinus', 'CEnv')");
         sql(db, "INSERT INTO `Environment` (`Environment`, `Name`, `Value`, `Component_`) VALUES ('E3', '=-TT_MSI_DEL', 'newdel', 'CEnv')");
         sql(db, "INSERT INTO `Environment` (`Environment`, `Name`, `Value`, `Component_`) VALUES ('E4', '=TT_MSI_KEEP', 'newkeep', 'CEnv')");
+        sql(db, "INSERT INTO `Environment` (`Environment`, `Name`, `Value`, `Component_`) VALUES ('E5', '=-TT_MSI_MULTI', '[~];C:\\A;C:\\B', 'CEnv')");
         static const char *const seq[][2] = {
             { "CostInitialize", "800" }, { "FileCost", "900" }, { "CostFinalize", "1000" },
             { "InstallValidate", "1400" }, { "InstallInitialize", "1500" }, { "ProcessComponents", "1600" },
@@ -3064,6 +3066,9 @@ static void test_env_and_traversal(void)
         CHECK(!strcmp(val, "newdel"));
         sz = sizeof val; CHECKR(RegQueryValueExA(envk, "TT_MSI_KEEP", NULL, &ty, (BYTE *)val, &sz), 0);
         CHECK(!strcmp(val, "newkeep"));
+        /* Low #11: multi-entry [~];C:\A;C:\B must skip already-present C:\A and append only C:\B */
+        sz = sizeof val; CHECKR(RegQueryValueExA(envk, "TT_MSI_MULTI", NULL, &ty, (BYTE *)val, &sz), 0);
+        CHECK(!strcmp(val, "C:\\Existing;C:\\A;C:\\B"));
 
         CHECKR(MsiConfigureProductA(code, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
         /* TT_MSI_PATH (no '-'): must NOT be deleted on uninstall */
@@ -3077,15 +3082,18 @@ static void test_env_and_traversal(void)
         /* TT_MSI_KEEP (no '-', no [~]): preserved */
         sz = sizeof val; CHECKR(RegQueryValueExA(envk, "TT_MSI_KEEP", NULL, &ty, (BYTE *)val, &sz), 0);
         CHECK(!strcmp(val, "newkeep"));
+        sz = sizeof val; CHECKR(RegQueryValueExA(envk, "TT_MSI_MULTI", NULL, &ty, (BYTE *)val, &sz), 0);
+        CHECK(!strcmp(val, "C:\\Existing"));
 
         RegDeleteValueA(envk, "TT_MSI_PATH");
         RegDeleteValueA(envk, "TT_MSI_PATH2");
         RegDeleteValueA(envk, "TT_MSI_DEL");
         RegDeleteValueA(envk, "TT_MSI_KEEP");
+        RegDeleteValueA(envk, "TT_MSI_MULTI");
         RegCloseKey(envk);
     }
 
-    /* 3. Path traversal in File.FileName must be rejected during install */
+    /* 3. Path traversal in File.FileName and dangling symlink under drive_c must be rejected during install */
     {
         char msi[MAX_PATH]; path(msi, "trav_audit.msi"); DeleteFileA(msi);
         DeleteFileA("C:\\tt_msi_escape.txt");
@@ -3118,6 +3126,40 @@ static void test_env_and_traversal(void)
 
         CHECK(MsiInstallProductA(msi, "") != 0);
         CHECK(!exists("C:\\tt_msi_escape.txt") && !exists("C:\\Program Files\\tt_msi_escape.txt"));
+
+        /* Medium #5: dangling symlink inside drive_c pointing outside drive_c must be rejected */
+        DeleteFileA("C:\\TTDLINK");
+        RemoveDirectoryA("C:\\TTDLINK");
+        DeleteFileA("Z:\\tmp\\tt_msi_dangling_out");
+        RemoveDirectoryA("Z:\\tmp\\tt_msi_dangling_out");
+        CHECK(CreateSymbolicLinkA("C:\\TTDLINK", "Z:\\tmp\\tt_msi_dangling_out", SYMBOLIC_LINK_FLAG_DIRECTORY));
+        {
+            char dmsi[MAX_PATH]; path(dmsi, "dlink_audit.msi"); DeleteFileA(dmsi);
+            CHECKR(MsiOpenDatabaseA(dmsi, MSIDBOPEN_CREATE, &db), 0);
+            create_schema(db);
+            sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductCode', '{9A000000-0000-0000-0000-0000000000EB}')");
+            sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductName', 'Titania DLink Audit')");
+            sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductVersion', '1.0.0')");
+            sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('Manufacturer', 'Titania')");
+            sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductLanguage', '1033')");
+            sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ARPSYSTEMCOMPONENT', '1')");
+            sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('TARGETDIR', '', 'SourceDir')");
+            sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('DLDIR', 'TARGETDIR', 'TTDLINK')");
+            sql(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`, `KeyPath`) VALUES ('CDLink', '{9A000000-0000-0000-0000-0000000000EC}', 'DLDIR', 0, 'f_small')");
+            sql(db, "INSERT INTO `Feature` (`Feature`, `Title`, `Level`, `Attributes`) VALUES ('Main', 'Main', 1, 0)");
+            sql(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('Main', 'CDLink')");
+            sql(db, "INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Attributes`, `Sequence`) VALUES ('f_small', 'CDLink', 'escaped.txt', 33, 0, 1)");
+            sql(db, "INSERT INTO `Media` (`DiskId`, `LastSequence`, `Cabinet`) VALUES (1, 10, 'msi_store.cab')");
+            for (unsigned i = 0; i < sizeof seq / sizeof seq[0]; i++)
+                sqlf(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('%s', %s)", seq[i][0], seq[i][1]);
+            CHECKR(MsiDatabaseCommit(db), 0);
+            MsiCloseHandle(db);
+
+            CHECK(MsiInstallProductA(dmsi, "") != 0);
+            CHECK(!exists("Z:\\tmp\\tt_msi_dangling_out\\escaped.txt"));
+            DeleteFileA("C:\\TTDLINK");
+            RemoveDirectoryA("C:\\TTDLINK");
+        }
     }
 }
 

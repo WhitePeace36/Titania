@@ -698,7 +698,69 @@ static void test_usrmarshal_audit(void)
         SafeArrayDestroy(sa2);
         SafeArrayDestroy(sa);
     }
-    /* HBITMAP (remote): n < bmHeight * bmWidthBytes must raise RPC_X_BAD_STUB_DATA */
+    /* High #1: wire vt (locks >> 16) disagreeing with wire SfType must raise RPC_S_INVALID_TAG */
+    {
+        SAFEARRAY *sa = SafeArrayCreateVector(VT_VARIANT, 0, 1), *back = NULL;
+        BYTE *end = LPSAFEARRAY_UserMarshal(&flags_inproc, wire, &sa);
+        /* forged locks = (VT_I1 << 16) with SfType = SF_VARIANT (would heap-overflow pvData) */
+        w[4] = (DWORD)VT_I1 << 16;
+        sm.BufferStart = wire; sm.BufferEnd = end;
+        EXPECT_RAISE(RPC_S_INVALID_TAG, LPSAFEARRAY_UserUnmarshal(&cb.Flags, wire, &back));
+        CHECK(back == NULL);
+        SafeArrayDestroy(sa);
+
+        /* forged locks = (VT_BSTR << 16) with SfType = SF_I4 (i386 BSTR type confusion) */
+        sa = SafeArrayCreateVector(VT_I4, 0, 2);
+        ((LONG *)sa->pvData)[0] = 0x11223344;
+        ((LONG *)sa->pvData)[1] = 0x55667788;
+        end = LPSAFEARRAY_UserMarshal(&flags_inproc, wire, &sa);
+        w[4] = (DWORD)VT_BSTR << 16;
+        sm.BufferStart = wire; sm.BufferEnd = end;
+        EXPECT_RAISE(RPC_S_INVALID_TAG, LPSAFEARRAY_UserUnmarshal(&cb.Flags, wire, &back));
+        CHECK(back == NULL);
+
+        /* forged features = FADF_BSTR on a VT_I4 wire SAFEARRAY must not flip type flags */
+        end = LPSAFEARRAY_UserMarshal(&flags_inproc, wire, &sa);
+        *(USHORT *)(wire + 10) |= FADF_BSTR;
+        sm.BufferStart = wire; sm.BufferEnd = end;
+        CHECK(LPSAFEARRAY_UserUnmarshal(&cb.Flags, wire, &back) == end && back != NULL);
+        if (back) {
+            CHECK(!(back->fFeatures & FADF_BSTR));
+            SafeArrayDestroy(back);
+            back = NULL;
+        }
+        SafeArrayDestroy(sa);
+
+        /* forged locks = (VT_I4 << 16) with SfType = SF_HAVEIID */
+        sa = SafeArrayCreateVectorEx(VT_UNKNOWN, 0, 1, (void *)&IID_ITest);
+        end = LPSAFEARRAY_UserMarshal(&flags_inproc, wire, &sa);
+        w[4] = (DWORD)VT_I4 << 16;
+        sm.BufferStart = wire; sm.BufferEnd = end;
+        EXPECT_RAISE(RPC_S_INVALID_TAG, LPSAFEARRAY_UserUnmarshal(&cb.Flags, wire, &back));
+        CHECK(back == NULL);
+        SafeArrayDestroy(sa);
+    }
+    /* Nit #14: VARIANT_UserUnmarshal with NULL VARIANT* must raise RPC_X_NULL_REF_POINTER */
+    {
+        VARIANT v;
+        VariantInit(&v); V_VT(&v) = VT_I4; V_I4(&v) = 7;
+        BYTE *end = VARIANT_UserMarshal(&flags_inproc, wire, &v);
+        sm.BufferStart = wire; sm.BufferEnd = end;
+        EXPECT_RAISE(RPC_X_NULL_REF_POINTER, VARIANT_UserUnmarshal(&cb.Flags, wire, NULL));
+    }
+    /* Low #10: SafeArrayCopyData must reject 3D descriptor whose cell product wraps mod 2^64 to 0 */
+    {
+        struct { SAFEARRAY sa; SAFEARRAYBOUND extra[2]; } bad_src, bad_dst;
+        memset(&bad_src, 0, sizeof bad_src);
+        bad_src.sa.cDims = 3;
+        bad_src.sa.cbElements = 1;
+        bad_src.sa.rgsabound[0].cElements = 0x10000000u;
+        bad_src.sa.rgsabound[1].cElements = 0x10000000u;
+        bad_src.sa.rgsabound[2].cElements = 0x10000000u;
+        bad_dst = bad_src;
+        CHECK(SafeArrayCopyData(&bad_src.sa, &bad_dst.sa) == E_INVALIDARG);
+    }
+    /* HBITMAP (remote): n < bmHeight * bmWidthBytes AND bmWidthBytes == 0 with non-zero bmWidth must raise RPC_X_BAD_STUB_DATA */
     {
         HBITMAP hb = NULL;
         memset(wire, 0, 64);
@@ -713,6 +775,14 @@ static void test_usrmarshal_audit(void)
         *(WORD *)(wire + 30) = 32; /* bmBitsPixel */
         cb.Flags = flags_remote;
         sm.BufferStart = wire; sm.BufferEnd = wire + 48;
+        EXPECT_RAISE(RPC_X_BAD_STUB_DATA, HBITMAP_UserUnmarshal(&cb.Flags, wire, &hb));
+        CHECK(hb == NULL);
+        /* High #2: bmWidthBytes = 0, n = 0 with bmWidth = 10000, bmHeight = 1000, 32 bpp */
+        w[2] = 0;     /* cbSize = 0 */
+        w[4] = 10000; /* bmWidth */
+        w[5] = 1000;  /* bmHeight */
+        w[6] = 0;     /* forged bmWidthBytes = 0 */
+        sm.BufferStart = wire; sm.BufferEnd = wire + 32;
         EXPECT_RAISE(RPC_X_BAD_STUB_DATA, HBITMAP_UserUnmarshal(&cb.Flags, wire, &hb));
         CHECK(hb == NULL);
     }
