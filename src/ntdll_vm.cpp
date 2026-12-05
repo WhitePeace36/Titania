@@ -29,7 +29,7 @@ extern bool tt_mem_readable(const void *p, size_t n);
 extern bool tt_mem_writable(void *p, size_t n);
 
 NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need_name);
-bool tt_nt_known_dll_resolve(const void *oa_p, std::string &dll_out, bool &wow64_out, NTSTATUS *status_out);
+bool tt_nt_known_dll_resolve(const void *oa_p, std::string &dll_out, bool &wow64_out, bool &inherit_out, NTSTATUS *status_out);
 HANDLE tt_section_from_pe_fd(int fd, DWORD access, bool inherit);   /* file_map.cpp */
 bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out);   /* loader.cpp */
 uintptr_t tt_max_app_address(void);   /* kernel32.cpp */
@@ -314,8 +314,7 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
      * image sections with PAGE_READWRITE views): no check of the view's protection against the section's */
     if (!(o->u.mapping.prot & SEC_IMAGE)) {
         if (NTSTATUS st = view_access(prot, o->u.mapping.prot & 0xFF, &access)) return st;
-    } else if ((prot == 0x10 || prot == 0x20 || prot == 0x40 || prot == 0x80) &&
-               (tt_handle_access(sec) & 0x8) && !(tt_handle_access(sec) & 0x4)) {
+    } else if (prot == 0x10 || prot == 0x20 || prot == 0x40 || prot == 0x80) {
         access = 0x20 /* FILE_MAP_EXECUTE */;
     }
     SIZE_T n = *size ? *size : (SIZE_T)(total - offset);
@@ -495,15 +494,27 @@ static void minimal_pe32_image(std::vector<uint8_t> &out)
 }
 static NTSTATUS open_known_dll_section(HANDLE *out, DWORD access, bool inherit, const std::string &dll, bool wow64)
 {
-    /* KnownDlls sections are read/execute only on Windows (SECTION_MAP_WRITE/EXTEND -> ACCESS_DENIED) */
+    /* KnownDlls sections are read/execute only on Windows; reject any explicit disallowed rights even with MAXIMUM_ALLOWED */
     const DWORD allowed = 0x2000Du;   /* READ_CONTROL | SECTION_QUERY | SECTION_MAP_READ | SECTION_MAP_EXECUTE */
-    DWORD req = (access & 0x02000000u /* MAXIMUM_ALLOWED */) ? allowed : tt_section_access(access);
-    if (!(access & 0x02000000u) && (req & (0x0002u /* SECTION_MAP_WRITE */ | 0x0010u /* SECTION_EXTEND_SIZE */)))
-        return ST_ACCESS_DENIED;
-    DWORD granted = req ? req : 0x00800000u /* TT_ACCESS_NONE */;
+    DWORD explicit_req = tt_section_access(access & ~0x02000000u);
+    if (explicit_req & ~allowed) return ST_ACCESS_DENIED;
+    DWORD granted = (access & 0x02000000u) ? allowed : (explicit_req ? explicit_req : 0x00800000u /* TT_ACCESS_NONE */);
+
+    std::string lname = dll;
+    if (lname.size() > 4 && !strcasecmp(lname.c_str() + lname.size() - 4, ".dll")) lname.resize(lname.size() - 4);
+    /* For base builtins (and any currently loaded builtin module) matching the process architecture, always
+     * synthesize via tt_builtin_image_file() so \KnownDlls\ntdll.dll matches in-memory .text byte-for-byte
+     * even in Wine/Proton prefixes or stale system32 directories. */
+    bool is_builtin = !strcasecmp(lname.c_str(), "ntdll") || !strcasecmp(lname.c_str(), "kernel32") ||
+                      !strcasecmp(lname.c_str(), "kernelbase") || !strcasecmp(lname.c_str(), "win32u");
+    if (!is_builtin) {
+        tt_module *m = tt_find_module_by_name(lname.c_str());
+        if (m && m->builtin) is_builtin = true;
+    }
+    bool synth_builtin = (!wow64 || !TT_64) && is_builtin;
 
     HANDLE h = NULL;
-    if (tt_prefix && *tt_prefix) {
+    if (!synth_builtin && tt_prefix && *tt_prefix) {
         char sys[4096];
         const char *rel = (TT_64 && !wow64) ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64";
         if (*tt_prefix_path(sys, sizeof sys, tt_prefix, rel)) {
@@ -512,32 +523,31 @@ static NTSTATUS open_known_dll_section(HANDLE *out, DWORD access, bool inherit, 
         }
     }
     if (!h) {
-        std::string lname = dll;
-        if (lname.size() > 4 && !strcasecmp(lname.c_str() + lname.size() - 4, ".dll")) lname.resize(lname.size() - 4);
         std::vector<uint8_t> img;
         if (!wow64 || !TT_64) tt_builtin_image_file(lname.c_str(), img);
         else minimal_pe32_image(img);
-        int fd = memfd_create("titania-knowndll", MFD_CLOEXEC);
+        int fd = memfd_create("knowndll", MFD_CLOEXEC);
         if (fd < 0) return ST_NO_MEMORY;
         size_t off = 0;
         while (off < img.size()) {
             ssize_t w = write(fd, img.data() + off, img.size() - off);
-            if (w < 0) { if (errno == EINTR) continue; close(fd); return ST_NO_MEMORY; }
+            if (w <= 0) { if (w < 0 && errno == EINTR) continue; close(fd); return ST_NO_MEMORY; }
             off += (size_t)w;
         }
         h = tt_section_from_pe_fd(fd, granted, inherit);
         if (!h) return ST_NO_MEMORY;
     }
-    *out = h;
+    memcpy(out, &h, sizeof h);
     return ST_SUCCESS;
 }
 static NTSTATUS open_section(HANDLE *out, DWORD access, const OA *oa)
 {
-    if (!out) return ST_ACCESS_VIOLATION;
-    std::string kdll; bool kwow64 = false; NTSTATUS kst = ST_SUCCESS;
-    if (tt_nt_known_dll_resolve(oa, kdll, kwow64, &kst)) {
+    if (!out || !tt_mem_writable(out, sizeof(HANDLE))) return ST_ACCESS_VIOLATION;
+    if (oa && !tt_mem_readable(oa, sizeof(OA))) return ST_ACCESS_VIOLATION;
+    std::string kdll; bool kwow64 = false, kinherit = false; NTSTATUS kst = ST_SUCCESS;
+    if (tt_nt_known_dll_resolve(oa, kdll, kwow64, kinherit, &kst)) {
         if (kst) return kst;
-        return open_known_dll_section(out, access, oa && (oa->Attributes & OBJ_INHERIT), kdll, kwow64);
+        return open_known_dll_section(out, access, kinherit, kdll, kwow64);
     }
     std::u16string n;
     if (NTSTATUS st = tt_nt_object_name(oa, n, true)) return st;
@@ -546,7 +556,7 @@ static NTSTATUS open_section(HANDLE *out, DWORD access, const OA *oa)
     HANDLE h = ofm(access, (oa->Attributes & OBJ_INHERIT) != 0, (const WCHAR *)n.c_str());
     if (!h && tt_get_last_error() == ERROR_INVALID_HANDLE) return ST_OBJECT_TYPE_MISMATCH;   /* another type's name (review 244 L3) */
     if (!h) return from_error(tt_get_last_error());
-    *out = h;
+    memcpy(out, &h, sizeof h);
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_NtOpenSection(HANDLE *out, DWORD access, const OA *oa)

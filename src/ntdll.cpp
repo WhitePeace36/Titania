@@ -33,8 +33,10 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <algorithm>
 
+extern bool tt_mem_writable(void *p, size_t n);
 int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, struct timespec *birth);   /* file.cpp */
 int64_t tt_unix_ft64(const struct timespec *ts);   /* file.cpp */
 namespace {
@@ -42,7 +44,7 @@ namespace {
 typedef LONG NTSTATUS_;
 constexpr NTSTATUS_ ST_SUCCESS = 0, ST_BUFFER_OVERFLOW = (NTSTATUS_)0x80000005, ST_NO_MORE_FILES = (NTSTATUS_)0x80000006,
     ST_NO_MORE_ENTRIES = (NTSTATUS_)0x8000001A, ST_UNSUCCESSFUL = (NTSTATUS_)0xC0000001, ST_NOT_IMPLEMENTED = (NTSTATUS_)0xC0000002,
-    ST_INVALID_INFO_CLASS = (NTSTATUS_)0xC0000003, ST_INFO_LENGTH_MISMATCH = (NTSTATUS_)0xC0000004, ST_INVALID_HANDLE = (NTSTATUS_)0xC0000008,
+    ST_INVALID_INFO_CLASS = (NTSTATUS_)0xC0000003, ST_INFO_LENGTH_MISMATCH = (NTSTATUS_)0xC0000004, ST_ACCESS_VIOLATION = (NTSTATUS_)0xC0000005, ST_INVALID_HANDLE = (NTSTATUS_)0xC0000008,
     ST_OBJECT_TYPE_MISMATCH = (NTSTATUS_)0xC0000024,
     ST_INVALID_PARAMETER = (NTSTATUS_)0xC000000D, ST_NO_SUCH_FILE = (NTSTATUS_)0xC000000F, ST_INVALID_DEVICE_REQUEST = (NTSTATUS_)0xC0000010,
     ST_NO_MEMORY = (NTSTATUS_)0xC0000017, ST_ACCESS_DENIED = (NTSTATUS_)0xC0000022, ST_BUFFER_TOO_SMALL = (NTSTATUS_)0xC0000023,
@@ -1386,8 +1388,8 @@ static const nt_obj_type_desc nt_object_types[] = {
     { "SymbolicLink",  0x00020001, 0x00020000, 0x00020001, 0x000F0001, 0x000F0001 },
     { "Token",         0x00020008, 0x000200E0, 0x00020000, 0x000F01FF, 0x001F01FF },
     { "Job",           0x00020004, 0x0002000B, 0x00020010, 0x001F001F, 0x001F001F },
-    { "Process",       0x00020410, 0x000200EE, 0x00120000, 0x001FFFFF, 0x001FFFFF },
-    { "Thread",        0x00020048, 0x00020037, 0x00120000, 0x001FFFFF, 0x001FFFFF },
+    { "Process",       TT_PROCESS_GENERIC_READ, TT_PROCESS_GENERIC_WRITE, TT_PROCESS_GENERIC_EXECUTE, 0x001FFFFF, 0x001FFFFF },
+    { "Thread",        0x00020048, 0x00020437, 0x00121800, 0x001FFFFF, 0x001FFFFF },
     { "DebugObject",   0x00020001, 0x00020002, 0x00120000, 0x001F000F, 0x001F000F },
     { "Event",         0x00020001, 0x00020002, 0x00120000, 0x001F0003, 0x001F0003 },
     { "Mutant",        0x00020001, 0x00020000, 0x00120000, 0x001F0001, 0x001F0001 },
@@ -1402,28 +1404,56 @@ static const nt_obj_type_desc nt_object_types[] = {
     { "WindowStation", 0x0002037F, 0x0002001C, 0x00020000, 0x000F037F, 0x000F037F },
     { "Desktop",       0x00020041, 0x000200BE, 0x00020100, 0x000F01FF, 0x000F01FF },
 };
+static constexpr size_t NT_OBJECT_TYPE_COUNT = sizeof nt_object_types / sizeof nt_object_types[0];
 static int find_obj_type_index(const char *name)
 {
-    for (size_t i = 0; i < sizeof nt_object_types / sizeof nt_object_types[0]; i++)
+    for (size_t i = 0; i < NT_OBJECT_TYPE_COUNT; i++)
         if (!strcmp(nt_object_types[i].name, name)) return (int)i;
     return -1;
+}
+/* Count live open handles and deduplicated kernel objects per NT object type (or one type when only_idx >= 0).
+ * Keeps tt::Ref alive for every seen object until scan end to prevent pointer-reuse ABA on concurrent close. */
+static void count_obj_types(ULONG hnd_cnt[NT_OBJECT_TYPE_COUNT], ULONG obj_cnt[NT_OBJECT_TYPE_COUNT], int only_idx = -1)
+{
+    int nh = tt_handle_enum(NULL, 0, false);
+    if (nh <= 0) return;
+    std::vector<HANDLE> hs((size_t)nh + 16);
+    int got = tt_handle_enum(hs.data(), (int)hs.size(), false);
+    std::vector<tt::Ref> refs;
+    refs.reserve((size_t)got);
+    std::unordered_set<const tt_object *> seen;
+    seen.reserve((size_t)got);
+    for (int i = 0; i < got; i++) {
+        tt::Ref r = tt::handle(hs[i], 0);
+        if (!r) continue;
+        int idx = find_obj_type_index(object_type_name(r.get()));
+        if (idx < 0 || (only_idx >= 0 && idx != only_idx)) continue;
+        hnd_cnt[idx]++;
+        if (seen.insert(r.get()).second) {
+            obj_cnt[idx]++;
+            refs.push_back(std::move(r));
+        }
+    }
 }
 static WINAPI NTSTATUS_ tt_NtQueryObject(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
 {
     uint8_t *b = (uint8_t *)buf;
     tt::Ref o = tt::handle(h, 0);
     if (!o && cls != 3) return ST_INVALID_HANDLE;
+    if (ret && !tt_mem_writable(ret, sizeof *ret)) return ST_ACCESS_VIOLATION;
+    if (len && (!b || !tt_mem_writable(b, len))) return ST_ACCESS_VIOLATION;
     switch (cls) {
     case 0: {   /* ObjectBasicInformation */
-        if (ret) *ret = 56;
+        ULONG sz = 56;
+        if (ret) memcpy(ret, &sz, sizeof sz);
         if (len < 56 || !b) return ST_INFO_LENGTH_MISMATCH;
         /* GrantedAccess: a section's tracked rights, a file's from how its fd was opened (Chromium
          * checks that a "read-only" file handle cannot write) */
         ULONG raw = tt_handle_access(h);
         ULONG granted = raw & ~0x00800000u;   /* TT_ACCESS_NONE (ntdll_obj.cpp keyed_rights) */
         if (o->type == TT_OBJ_PROCESS || o->type == TT_OBJ_THREAD) {   /* the rights it was opened with, without the internal mark; 0: all (review 106 R5) */
-            memset(b, 0, 56); ((ULONG *)b)[1] = (raw & TT_PROCESS_ACCESS_TRACKED) ? raw & ~TT_PROCESS_ACCESS_TRACKED : 0x1FFFFF;
-            ((ULONG *)b)[2] = 1; ((ULONG *)b)[3] = (ULONG)o->refs;
+            ULONG hdr[4] = { 0, (raw & TT_PROCESS_ACCESS_TRACKED) ? raw & ~TT_PROCESS_ACCESS_TRACKED : 0x1FFFFFu, 1, (ULONG)o->refs };
+            memset(b, 0, 56); memcpy(b, hdr, sizeof hdr);
             return ST_SUCCESS;
         }
         if (!raw && o->type == TT_OBJ_FILE && o->u.file.fd >= 0) {
@@ -1434,7 +1464,8 @@ static WINAPI NTSTATUS_ tt_NtQueryObject(HANDLE h, int cls, void *buf, ULONG len
         } else if (!raw) {
             granted = o->type == TT_OBJ_MAPPING ? 0xF001F : 0x1F0003;
         }
-        memset(b, 0, 56); ((ULONG *)b)[1] = granted; ((ULONG *)b)[2] = 1; ((ULONG *)b)[3] = (ULONG)o->refs;
+        ULONG hdr[4] = { 0, granted, 1, (ULONG)o->refs };
+        memset(b, 0, 56); memcpy(b, hdr, sizeof hdr);
         return ST_SUCCESS;
     }
     case 1: case 2: {   /* ObjectNameInformation / ObjectTypeInformation: UNICODE_STRING + text */
@@ -1467,7 +1498,13 @@ static WINAPI NTSTATUS_ tt_NtQueryObject(HANDLE h, int cls, void *buf, ULONG len
             oti.TypeName.Buffer = p;
             int idx = find_obj_type_index(tname);
             if (idx >= 0) {
+                ULONG hnd_cnt[NT_OBJECT_TYPE_COUNT] = {}, obj_cnt[NT_OBJECT_TYPE_COUNT] = {};
+                count_obj_types(hnd_cnt, obj_cnt, idx);
+                ULONG objs = obj_cnt[idx] ? obj_cnt[idx] : 1;
+                ULONG hnds = hnd_cnt[idx] ? hnd_cnt[idx] : 1;
                 const nt_obj_type_desc &d = nt_object_types[idx];
+                oti.TotalNumberOfObjects = objs; oti.TotalNumberOfHandles = hnds;
+                oti.HighWaterNumberOfObjects = objs; oti.HighWaterNumberOfHandles = hnds;
                 oti.GenericRead = d.gr; oti.GenericWrite = d.gw; oti.GenericExecute = d.gx; oti.GenericAll = d.ga;
                 oti.ValidAccessMask = d.valid; oti.TypeIndex = (BYTE)(idx + 2);
             }
@@ -1482,44 +1519,27 @@ static WINAPI NTSTATUS_ tt_NtQueryObject(HANDLE h, int cls, void *buf, ULONG len
         return ST_SUCCESS;
     }
     case 3: {   /* ObjectTypesInformation: ULONG NumberOfTypes + aligned array of OBJECT_TYPE_INFORMATION + TypeNames */
-        constexpr size_t NTYPES = sizeof nt_object_types / sizeof nt_object_types[0];
         const ULONG align = (ULONG)(sizeof(ULONG_PTR) - 1);
         ULONG pos = (ULONG)((sizeof(ULONG) + align) & ~align);
         ULONG total = pos;
-        for (size_t i = 0; i < NTYPES; i++) {
+        for (size_t i = 0; i < NT_OBJECT_TYPE_COUNT; i++) {
             ULONG nb = (ULONG)((strlen(nt_object_types[i].name) + 1) * 2);
             total += (ULONG)sizeof(OBJECT_TYPE_INFO_) + ((nb + align) & ~align);
         }
         if (ret) memcpy(ret, &total, sizeof total);
         if (!b || len < total) {
             if (b && len >= sizeof(ULONG)) {
-                ULONG cnt = (ULONG)NTYPES;
+                ULONG cnt = (ULONG)NT_OBJECT_TYPE_COUNT;
                 memcpy(b, &cnt, sizeof cnt);
             }
             return ST_INFO_LENGTH_MISMATCH;
         }
-        ULONG hnd_cnt[NTYPES] = {}, obj_cnt[NTYPES] = {};
-        int nh = tt_handle_enum(NULL, 0, false);
-        if (nh > 0) {
-            std::vector<HANDLE> hs((size_t)nh + 16);
-            int got = tt_handle_enum(hs.data(), (int)hs.size(), false);
-            std::vector<const tt_object *> seen;
-            seen.reserve((size_t)got);
-            for (int i = 0; i < got; i++) {
-                tt::Ref r = tt::handle(hs[i], 0);
-                if (!r) continue;
-                int idx = find_obj_type_index(object_type_name(r.get()));
-                if (idx < 0) continue;
-                hnd_cnt[idx]++;
-                bool dup = false;
-                for (const tt_object *p : seen) if (p == r.get()) { dup = true; break; }
-                if (!dup) { seen.push_back(r.get()); obj_cnt[idx]++; }
-            }
-        }
+        ULONG hnd_cnt[NT_OBJECT_TYPE_COUNT] = {}, obj_cnt[NT_OBJECT_TYPE_COUNT] = {};
+        count_obj_types(hnd_cnt, obj_cnt);
         memset(b, 0, total);
-        ULONG cnt = (ULONG)NTYPES;
+        ULONG cnt = (ULONG)NT_OBJECT_TYPE_COUNT;
         memcpy(b, &cnt, sizeof cnt);
-        for (size_t i = 0; i < NTYPES; i++) {
+        for (size_t i = 0; i < NT_OBJECT_TYPE_COUNT; i++) {
             const nt_obj_type_desc &d = nt_object_types[i];
             std::u16string w = wide(d.name);
             ULONG nbytes = (ULONG)(w.size() * 2), maxbytes = nbytes + 2;
@@ -2203,21 +2223,95 @@ typedef BOOL (WINAPI *fls_set_t)(DWORD, void *);
 static WINAPI void *tt_FlsGetValue2(DWORD i) { static void *slot; return ((fls_get_t)tt_cached_builtin(&slot, "kernel32", "FlsGetValue"))(i); }
 static WINAPI BOOL tt_FlsSetValue2(DWORD i, void *v) { static void *slot; return ((fls_set_t)tt_cached_builtin(&slot, "kernel32", "FlsSetValue"))(i, v); }
 
-/* SectionBasicInformation (0): { BaseAddress, Attributes, MaximumSize }; image sections are not
- * file mappings here (the loader maps PE images itself) */
+/* SectionBasicInformation (0) and SectionImageInformation (1, for SEC_IMAGE sections) */
 static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T len, SIZE_T *ret)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_MAPPING);
     if (!o) return ST_INVALID_HANDLE;
-    if (cls == 1) return (NTSTATUS_)0xC0000049;   /* SectionImageInformation: STATUS_SECTION_NOT_IMAGE */
+    if (ret && !tt_mem_writable(ret, sizeof *ret)) return ST_ACCESS_VIOLATION;
+    if (len && (!buf || !tt_mem_writable(buf, len))) return ST_ACCESS_VIOLATION;
+    if (cls == 1) {
+        if (!(o->u.mapping.prot & 0x1000000) || o->u.mapping.fd < 0)
+            return (NTSTATUS_)0xC0000049;   /* STATUS_SECTION_NOT_IMAGE */
+        struct SII {
+            void *TransferAddress;
+            ULONG ZeroBits;
+            SIZE_T MaximumStackSize, CommittedStackSize;
+            ULONG SubSystemType;
+            USHORT MinorSubsystemVersion, MajorSubsystemVersion;
+            USHORT MajorOperatingSystemVersion, MinorOperatingSystemVersion;
+            USHORT ImageCharacteristics, DllCharacteristics, Machine;
+            BYTE ImageContainsCode, ImageFlags;
+            ULONG LoaderFlags, ImageFileSize, CheckSum;
+        };
+        static_assert(sizeof(SII) == (TT_64 ? 64 : 48), "SECTION_IMAGE_INFORMATION size");
+        static_assert(offsetof(SII, MaximumStackSize) == (TT_64 ? 0x10 : 0x08), "SII.MaximumStackSize");
+        static_assert(offsetof(SII, SubSystemType) == (TT_64 ? 0x20 : 0x10), "SII.SubSystemType");
+        static_assert(offsetof(SII, Machine) == (TT_64 ? 0x30 : 0x20), "SII.Machine");
+        static_assert(offsetof(SII, LoaderFlags) == (TT_64 ? 0x34 : 0x24), "SII.LoaderFlags");
+        SIZE_T need = sizeof(SII);
+        if (ret) memcpy(ret, &need, sizeof need);
+        if (!buf || len < sizeof(SII)) return ST_INFO_LENGTH_MISMATCH;
+        uint8_t hdr[4096] = {};
+        ssize_t got = pread(o->u.mapping.fd, hdr, sizeof hdr, 0);
+        if (got < 0x78 || hdr[0] != 'M' || hdr[1] != 'Z') return (NTSTATUS_)0xC000007B;
+        uint32_t pe = 0; memcpy(&pe, hdr + 0x3C, 4);
+        if (pe > (size_t)got - 0x78 || memcmp(hdr + pe, "PE\0\0", 4)) return (NTSTATUS_)0xC000007B;
+        uint16_t machine = 0, ohsz = 0, chars = 0, magic = 0;
+        memcpy(&machine, hdr + pe + 4, 2);
+        memcpy(&ohsz, hdr + pe + 20, 2);
+        memcpy(&chars, hdr + pe + 22, 2);
+        const uint8_t *opt = hdr + pe + 24;
+        if ((size_t)pe + 24 + ohsz > (size_t)got) return (NTSTATUS_)0xC000007B;
+        memcpy(&magic, opt, 2);
+        if ((magic != 0x10Bu && magic != 0x20Bu) || ohsz < (magic == 0x20Bu ? 112 : 96)) return (NTSTATUS_)0xC000007B;
+        uint32_t size_of_code = 0, entry_rva = 0, checksum = 0, loader_flags = 0;
+        uint16_t os_maj = 0, os_min = 0, sub_maj = 0, sub_min = 0, subsys = 0, dll_chars = 0;
+        uint64_t image_base = 0, stk_res = 0, stk_com = 0;
+        memcpy(&size_of_code, opt + 4, 4);
+        memcpy(&entry_rva, opt + 16, 4);
+        memcpy(&os_maj, opt + 40, 2); memcpy(&os_min, opt + 42, 2);
+        memcpy(&sub_maj, opt + 48, 2); memcpy(&sub_min, opt + 50, 2);
+        memcpy(&checksum, opt + 64, 4);
+        memcpy(&subsys, opt + 68, 2); memcpy(&dll_chars, opt + 70, 2);
+        if (magic == 0x10Bu) {
+            uint32_t b32 = 0, r32 = 0, c32 = 0;
+            memcpy(&b32, opt + 28, 4); memcpy(&r32, opt + 72, 4); memcpy(&c32, opt + 76, 4);
+            memcpy(&loader_flags, opt + 88, 4);
+            image_base = b32; stk_res = r32; stk_com = c32;
+        } else {
+            memcpy(&image_base, opt + 24, 8); memcpy(&stk_res, opt + 72, 8); memcpy(&stk_com, opt + 80, 8);
+            memcpy(&loader_flags, opt + 104, 4);
+        }
+        SII sii = {};
+        sii.TransferAddress = (void *)(uintptr_t)(entry_rva ? image_base + entry_rva : 0);
+        sii.MaximumStackSize = (SIZE_T)stk_res;
+        sii.CommittedStackSize = (SIZE_T)stk_com;
+        sii.SubSystemType = subsys;
+        sii.MinorSubsystemVersion = sub_min; sii.MajorSubsystemVersion = sub_maj;
+        sii.MajorOperatingSystemVersion = os_maj; sii.MinorOperatingSystemVersion = os_min;
+        sii.ImageCharacteristics = chars; sii.DllCharacteristics = dll_chars; sii.Machine = machine;
+        sii.ImageContainsCode = (size_of_code || entry_rva) ? 1 : 0;
+        sii.ImageFlags = image_base < 0x100000000ull ? 0x10u : 0;
+        sii.LoaderFlags = loader_flags;
+        struct stat st;
+        if (!fstat(o->u.mapping.fd, &st))
+            sii.ImageFileSize = st.st_size > 0xFFFFFFFFll ? 0xFFFFFFFFu : (ULONG)st.st_size;
+        sii.CheckSum = checksum;
+        memcpy(buf, &sii, sizeof sii);
+        return ST_SUCCESS;
+    }
     if (cls != 0) return ST_INVALID_INFO_CLASS;
-    struct SBI { void *BaseAddress; ULONG AllocationAttributes; LONGLONG MaximumSize; };   /* 24 / 16 bytes */
-    if (ret) *ret = sizeof(SBI);
+    struct SBI { void *BaseAddress; ULONG AllocationAttributes; alignas(8) LONGLONG MaximumSize; };
+    static_assert(sizeof(SBI) == (TT_64 ? 24 : 16), "SECTION_BASIC_INFORMATION size");
+    SIZE_T need = sizeof(SBI);
+    if (ret) memcpy(ret, &need, sizeof need);
     if (!buf || len < sizeof(SBI)) return ST_INFO_LENGTH_MISMATCH;
-    SBI *o2 = (SBI *)buf;
-    o2->BaseAddress = NULL;
-    o2->AllocationAttributes = (o->u.mapping.prot & 0x1000000) ? 0x1000000 /* SEC_IMAGE */ : 0x8000000 /* SEC_COMMIT */;
-    o2->MaximumSize = (LONGLONG)o->u.mapping.size;
+    SBI sbi = {};
+    sbi.BaseAddress = NULL;
+    sbi.AllocationAttributes = (o->u.mapping.prot & 0x1000000) ? 0x1000000 /* SEC_IMAGE */ : 0x8000000 /* SEC_COMMIT */;
+    sbi.MaximumSize = (LONGLONG)o->u.mapping.size;
+    memcpy(buf, &sbi, sizeof sbi);
     return ST_SUCCESS;
 }
 

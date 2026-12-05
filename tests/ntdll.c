@@ -4301,7 +4301,7 @@ static void test_known_dlls(void)
         CHECK(saw_path && saw_ntdll && saw_k32 && saw_kb && saw_u32);
     }
 
-    /* 2. \KnownDlls\KnownDllPath symlink */
+    /* 2. \KnownDlls\KnownDllPath & \KnownDlls32\KnownDllPath symlinks (M5) */
     us(&u, L"\\KnownDlls\\KnownDllPath");
     oa = (OA){ sizeof oa, NULL, &u, 0x40, NULL, NULL };
     HANDLE lnk = NULL;
@@ -4311,6 +4311,19 @@ static void test_known_dlls(void)
         USTR target = { 0, sizeof tbuf, tbuf };
         ULONG rl = 0;
         CHECK(pNtQuerySymbolicLinkObject(lnk, &target, &rl) == 0 && target.Length > 0);
+        CHECK(!_wcsicmp(tbuf, L"C:\\Windows\\System32"));
+        CloseHandle(lnk);
+    }
+    us(&u, L"\\KnownDlls32\\KnownDllPath");
+    oa = (OA){ sizeof oa, NULL, &u, 0x40, NULL, NULL };
+    lnk = NULL;
+    CHECK(pNtOpenSymbolicLinkObject(&lnk, 1, &oa) == 0 && lnk != NULL);
+    if (lnk) {
+        WCHAR tbuf[260] = { 0 };
+        USTR target = { 0, sizeof tbuf, tbuf };
+        ULONG rl = 0;
+        CHECK(pNtQuerySymbolicLinkObject(lnk, &target, &rl) == 0 && target.Length > 0);
+        CHECK(!_wcsicmp(tbuf, L"C:\\Windows\\SysWOW64"));
         CloseHandle(lnk);
     }
 
@@ -4340,6 +4353,18 @@ static void test_known_dlls(void)
         struct { void *Base; ULONG Attrs; LARGE_INTEGER Size; } sbi = { 0 };
         SIZE_T sret = 0;
         CHECK(pNtQuerySection(sec, 0, &sbi, sizeof sbi, &sret) == 0 && sbi.Attrs == 0x1000000 /* SEC_IMAGE */ && sbi.Size.QuadPart >= 0x1000);
+        if (i == 0) {
+            /* L3: SectionImageInformation (1) on SEC_IMAGE section */
+            typedef struct {
+                void *TransferAddress; ULONG ZeroBits; SIZE_T MaximumStackSize, CommittedStackSize;
+                ULONG SubSystemType; USHORT MinorSub, MajorSub, MajorOs, MinorOs, Chars, DllChars, Machine;
+                BOOLEAN ContainsCode; UCHAR Flags; ULONG LoaderFlags, FileSize, CheckSum;
+            } SII_;
+            _Static_assert(sizeof(SII_) == (sizeof(void *) == 8 ? 64 : 48), "SII_ size");
+            SII_ sii = { 0 }; SIZE_T sii_ret = 0;
+            CHECK(pNtQuerySection(sec, 1, &sii, sizeof sii, &sii_ret) == 0 && sii_ret == sizeof sii);
+            CHECK(sii.Machine == (sizeof(void *) == 8 ? 0x8664 : 0x014C));
+        }
         void *base = NULL;
         SIZE_T vsz = 0;
         st = pNtMapViewOfSection(sec, GetCurrentProcess(), &base, 0, 0, NULL, &vsz, 2 /* ViewUnmap */, 0, PAGE_READONLY);
@@ -4370,6 +4395,19 @@ static void test_known_dlls(void)
                         if (!strcmp((const char *)(b + mnames[k]), "NtClose")) { found_ntclose = 1; break; }
                     CHECK(found_ntclose);
                 }
+                /* H2: verify mapped \KnownDlls\ntdll.dll .text matches loaded in-memory ntdll.dll byte-for-byte */
+                const IMAGE_SECTION_HEADER *sec_hdr = IMAGE_FIRST_SECTION(mnth);
+                int checked_text = 0;
+                for (WORD si = 0; si < mnth->FileHeader.NumberOfSections; si++) {
+                    if (!memcmp(sec_hdr[si].Name, ".text", 6)) {
+                        DWORD va = sec_hdr[si].VirtualAddress, sz = sec_hdr[si].Misc.VirtualSize;
+                        CHECK(va && sz >= 0x1000 && va + sz <= vsz);
+                        CHECK(!memcmp((const unsigned char *)loaded + va, b + va, sz));
+                        checked_text = 1;
+                        break;
+                    }
+                }
+                CHECK(checked_text);
             }
 #endif
             CHECK(pNtUnmapViewOfSection(GetCurrentProcess(), base) == 0);
@@ -4396,7 +4434,7 @@ static void test_known_dlls(void)
         CHECK(pNtOpenSection(&bad, SECTION_MAP_READ, &oa) == (NTSTATUS)0xC0000034 && bad == (HANDLE)(ULONG_PTR)0xdead);
     }
 
-    /* 6. Failure & access-denied cases */
+    /* 6. Failure, case-sensitivity (M1), bad-pointer (H3), and access-denied (M2) cases */
     HANDLE bad = (HANDLE)(ULONG_PTR)0xdead;
     us(&u, L"\\KnownDlls\\nope.dll");
     oa = (OA){ sizeof oa, NULL, &u, 0x40, NULL, NULL };
@@ -4411,11 +4449,60 @@ static void test_known_dlls(void)
     us(&u, L"\\KnownDlls\\");
     CHECK(pNtOpenSection(&bad, SECTION_MAP_READ, &oa) == (NTSTATUS)0xC0000033 /* STATUS_OBJECT_NAME_INVALID */);
 
+    us(&u, L"\\KnownDlls\\\\ntdll.dll");   /* N1: double backslash */
+    CHECK(pNtOpenSection(&bad, SECTION_MAP_READ, &oa) == (NTSTATUS)0xC0000033);
+
     us(&u, L"\\KnownDlls\\sub\\ntdll.dll");
     CHECK(pNtOpenSection(&bad, SECTION_MAP_READ, &oa) == (NTSTATUS)0xC000003A /* STATUS_OBJECT_PATH_NOT_FOUND */);
 
+    /* M1: case-sensitivity without OBJ_CASE_INSENSITIVE, oa.Length validation, RootDirectory + NULL ObjectName */
     us(&u, L"\\KnownDlls\\ntdll.dll");
+    oa = (OA){ sizeof oa, NULL, &u, 0, NULL, NULL };
+    HANDLE cs_sec = NULL;
+    CHECK(pNtOpenSection(&cs_sec, SECTION_MAP_READ, &oa) == 0 && cs_sec != NULL);
+    if (cs_sec) CloseHandle(cs_sec);
+    us(&u, L"\\KnownDlls\\NTDLL.DLL");
+    CHECK(pNtOpenSection(&bad, SECTION_MAP_READ, &oa) == (NTSTATUS)0xC0000034);
+    us(&u, L"\\KnownDlls\\knowndllpath");
+    CHECK(pNtOpenSection(&bad, SECTION_MAP_READ, &oa) == (NTSTATUS)0xC0000034);
+    us(&u, L"\\KnownDlls\\KnownDllPath");
+    CHECK(pNtOpenSection(&bad, SECTION_MAP_READ, &oa) == ST_TYPE_MISMATCH);
+    if (dir) {
+        OA null_oa = { sizeof null_oa, dir, NULL, 0x40, NULL, NULL };
+        CHECK(pNtOpenSection(&bad, SECTION_MAP_READ, &null_oa) == (NTSTATUS)0xC0000033 /* STATUS_OBJECT_NAME_INVALID */);
+        USTR empty_u = { 0, 0, L"" };
+        OA empty_oa = { sizeof empty_oa, dir, &empty_u, 0x40, NULL, NULL };
+        CHECK(pNtOpenSection(&bad, SECTION_MAP_READ, &empty_oa) == ST_TYPE_MISMATCH);
+    }
+    us(&u, L"\\KnownDlls\\ntdll.dll");
+    OA bad_len_oa = { 0, NULL, &u, 0x40, NULL, NULL };
+    CHECK(pNtOpenSection(&bad, SECTION_MAP_READ, &bad_len_oa) == ST_INVALID_PARAMETER);
+
+    /* H3: bad SectionHandle / ObjectAttributes / ObjectName pointers -> STATUS_ACCESS_VIOLATION */
+    oa = (OA){ sizeof oa, NULL, &u, 0x40, NULL, NULL };
+    CHECK(pNtOpenSection(NULL, SECTION_MAP_READ, &oa) == (NTSTATUS)0xC0000005);
+    CHECK(pNtOpenSection((HANDLE *)(ULONG_PTR)0x100, SECTION_MAP_READ, &oa) == (NTSTATUS)0xC0000005);
+    CHECK(pNtOpenSection(&bad, SECTION_MAP_READ, (OA *)(ULONG_PTR)0x100) == (NTSTATUS)0xC0000005);
+    OA bad_on_oa = { sizeof bad_on_oa, NULL, (USTR *)(ULONG_PTR)0x100, 0x40, NULL, NULL };
+    CHECK(pNtOpenSection(&bad, SECTION_MAP_READ, &bad_on_oa) == (NTSTATUS)0xC0000005);
+
+    /* M2: disallowed access masks (including combined with MAXIMUM_ALLOWED) and execute view right check */
     CHECK(pNtOpenSection(&bad, SECTION_MAP_WRITE, &oa) == ST_ACCESS_DENIED);
+    CHECK(pNtOpenSection(&bad, MAXIMUM_ALLOWED | SECTION_MAP_WRITE, &oa) == ST_ACCESS_DENIED);
+    CHECK(pNtOpenSection(&bad, DELETE, &oa) == ST_ACCESS_DENIED);
+    CHECK(pNtOpenSection(&bad, WRITE_DAC, &oa) == ST_ACCESS_DENIED);
+    CHECK(pNtOpenSection(&bad, WRITE_OWNER, &oa) == ST_ACCESS_DENIED);
+    HANDLE sec_ro = NULL;
+    CHECK(pNtOpenSection(&sec_ro, SECTION_MAP_READ, &oa) == 0 && sec_ro != NULL);
+    if (sec_ro) {
+        void *base = NULL; SIZE_T vsz = 0;
+        CHECK(pNtMapViewOfSection(sec_ro, GetCurrentProcess(), &base, 0, 0, NULL, &vsz, 2, 0, PAGE_EXECUTE_READ) == ST_ACCESS_DENIED);
+        base = NULL; vsz = 0;
+        NTSTATUS st = pNtMapViewOfSection(sec_ro, GetCurrentProcess(), &base, 0, 0, NULL, &vsz, 2, 0, PAGE_READONLY);
+        CHECK((st == 0 || st == 0x40000003) && base != NULL);
+        if (base) pNtUnmapViewOfSection(GetCurrentProcess(), base);
+        CloseHandle(sec_ro);
+    }
 
     if (dir32) CloseHandle(dir32);
     if (dir) CloseHandle(dir);
@@ -4450,10 +4537,13 @@ static void test_object_types_info(void)
     } OTI_;
     _Static_assert(sizeof(OTI_) == (sizeof(void *) == 8 ? 104 : 96), "OBJECT_TYPE_INFORMATION size");
 
-    /* 1. Too-small / NULL buffer -> STATUS_INFO_LENGTH_MISMATCH + required length */
+    /* 1. Too-small / NULL buffer -> STATUS_INFO_LENGTH_MISMATCH + required length; bad pointers -> STATUS_ACCESS_VIOLATION (H1) */
     ULONG need = 0;
     CHECK(NtQueryObject(NULL, 3 /* ObjectTypesInformation */, NULL, 0, &need) == ST_INFO_LENGTH_MISMATCH);
     CHECK(need > sizeof(ULONG) + sizeof(OTI_));
+    CHECK(NtQueryObject(NULL, 3, NULL, 64, &need) == (NTSTATUS)0xC0000005);
+    CHECK(NtQueryObject(NULL, 3, (void *)(ULONG_PTR)0x100, 64, &need) == (NTSTATUS)0xC0000005);
+    CHECK(NtQueryObject(NULL, 3, NULL, 0, (ULONG *)(ULONG_PTR)0x100) == (NTSTATUS)0xC0000005);
 
     unsigned char tiny[64];
     memset(tiny, 0xCC, sizeof tiny);
@@ -4464,9 +4554,21 @@ static void test_object_types_info(void)
     memcpy(&tiny_cnt, tiny, sizeof tiny_cnt);
     CHECK(tiny_cnt > 0 && tiny_cnt < 100);
 
-    /* 2. Valid buffer: create a live Event handle first so Event count >= 1 */
-    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    /* 2. Valid buffer: create a live Event handle (+ dup to test handle vs object dedup) and check class 2 (M3) & class 3 */
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL), ev2 = NULL;
     CHECK(ev != NULL);
+    CHECK(DuplicateHandle(GetCurrentProcess(), ev, GetCurrentProcess(), &ev2, 0, FALSE, DUPLICATE_SAME_ACCESS) && ev2 != NULL);
+
+    /* H1 + M3: ObjectTypeInformation (2) bad pointers + live object/handle counts */
+    CHECK(NtQueryObject(ev, 2, (void *)(ULONG_PTR)0x100, 256, NULL) == (NTSTATUS)0xC0000005);
+    CHECK(NtQueryObject(ev, 2, NULL, 0, (ULONG *)(ULONG_PTR)0x100) == (NTSTATUS)0xC0000005);
+    unsigned char oti_buf[256] = { 0 };
+    ULONG oti_ret = 0;
+    CHECK(NtQueryObject(ev, 2, oti_buf, sizeof oti_buf, &oti_ret) == 0 && oti_ret >= sizeof(OTI_) + 12);
+    OTI_ *ev_oti = (OTI_ *)oti_buf;
+    CHECK(!wcscmp(ev_oti->TypeName.Buffer, L"Event"));
+    CHECK(ev_oti->TotalNumberOfObjects >= 1 && ev_oti->TotalNumberOfHandles >= ev_oti->TotalNumberOfObjects + 1);
+    CHECK(ev_oti->HighWaterNumberOfObjects >= ev_oti->TotalNumberOfObjects && ev_oti->HighWaterNumberOfHandles >= ev_oti->TotalNumberOfHandles);
 
     unsigned char *buf = (unsigned char *)calloc(1, need + 64);
     CHECK(buf != NULL);
@@ -4490,11 +4592,17 @@ static void test_object_types_info(void)
             CHECK(t->TypeName.Buffer == (WCHAR *)(p + sizeof(OTI_)));
             CHECK(t->TypeName.Buffer[t->TypeName.Length / 2] == 0);
             CHECK(t->TypeIndex >= 2 && t->ValidAccessMask != 0);
-            if (!wcscmp(t->TypeName.Buffer, L"Event")) { saw_event = 1; CHECK(t->TotalNumberOfHandles >= 1 && t->TotalNumberOfObjects >= 1); }
+            if (!wcscmp(t->TypeName.Buffer, L"Event")) { saw_event = 1; CHECK(t->TotalNumberOfHandles >= t->TotalNumberOfObjects + 1 && t->TotalNumberOfObjects >= 1); }
             if (!wcscmp(t->TypeName.Buffer, L"File")) saw_file = 1;
             if (!wcscmp(t->TypeName.Buffer, L"Section")) saw_section = 1;
-            if (!wcscmp(t->TypeName.Buffer, L"Process")) saw_proc = 1;
-            if (!wcscmp(t->TypeName.Buffer, L"Thread")) saw_thr = 1;
+            if (!wcscmp(t->TypeName.Buffer, L"Process")) {
+                saw_proc = 1;
+                CHECK(t->GenericMapping.GenericWrite == 0x00020BEA && t->GenericMapping.GenericExecute == 0x00121001);
+            }
+            if (!wcscmp(t->TypeName.Buffer, L"Thread")) {
+                saw_thr = 1;
+                CHECK(t->GenericMapping.GenericWrite == 0x00020437 && t->GenericMapping.GenericExecute == 0x00121800);
+            }
             if (!wcscmp(t->TypeName.Buffer, L"Directory")) saw_dir = 1;
             if (!wcscmp(t->TypeName.Buffer, L"DebugObject")) saw_dbg = 1;
             p = (unsigned char *)(((ULONG_PTR)((unsigned char *)t->TypeName.Buffer + t->TypeName.MaximumLength) + align) & ~align);
@@ -4507,6 +4615,7 @@ static void test_object_types_info(void)
         CHECK(NtQueryObject(ev, 3, buf, need, &retlen2) == 0 && retlen2 == need);
         free(buf);
     }
+    if (ev2) CloseHandle(ev2);
     if (ev) CloseHandle(ev);
 }
 

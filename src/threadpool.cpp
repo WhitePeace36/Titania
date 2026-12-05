@@ -21,6 +21,7 @@
 
 void tt_mutex_give_back(tt_object *o, bool abandoned);   /* sync.cpp: the owner releases it once; abandoned: WAIT_ABANDONED for the next */
 void *tt_ntdll_tpp_worker_thread(void);   /* loader.cpp: ntdll!TppWorkerThread in-image thunk */
+void *tt_ntdll_tpp_waiter_thread(void);   /* loader.cpp: ntdll!TppWaiterpThread in-image thunk */
 
 namespace {
 
@@ -637,7 +638,9 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
     if (!t) {
         t = new waiter();
         t->wake = ce(nullptr, FALSE, FALSE, nullptr);
-        HANDLE th = t->wake ? ct(nullptr, 0, waiter_main, t, 0, nullptr) : nullptr;
+        typedef DWORD (WINAPI *start_fn)(void *);
+        start_fn entry = (start_fn)tt_ntdll_tpp_waiter_thread();
+        HANDLE th = t->wake ? ct(nullptr, 0, entry ? entry : waiter_main, t, 0, nullptr) : nullptr;
         if (!th) {   /* out of resources: the wait never fires */
             pthread_mutex_unlock(&wq_lock);
             if (t->wake) ch(t->wake);
@@ -666,6 +669,7 @@ void wait_shutdown(wait_state *w)
 } // namespace
 
 WINAPI DWORD tt_tp_worker_main(void *arg) { return worker_main(arg); }
+WINAPI DWORD tt_tp_waiter_main(void *arg) { return waiter_main(arg); }
 
 /* the blocking close: CloseThreadpoolCleanupGroupMembers, DeleteTimerQueueTimer/UnregisterWaitEx with
  * INVALID_HANDLE_VALUE (from the object's own callback it cannot wait for itself: freed afterwards) */

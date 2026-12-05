@@ -404,12 +404,14 @@ static bool lazy_place(uint8_t *at, uint8_t *p, size_t span, int prot)
 static uint32_t k32_body_rva(void);   /* kernel32's GetProcAddress body (layout_of) */
 static uint32_t nt_uts_rva(void);     /* ntdll's RtlUserThreadStart in-image thunk (layout_of) */
 #endif
-enum : uint32_t { NT_BODY_UTS_OFF = 0x00, NT_BODY_TPW_OFF = 0x20 };
+enum : uint32_t { NT_BODY_UTS_OFF = 0x00, NT_BODY_TPW_OFF = 0x20, NT_BODY_TPWAIT_OFF = 0x40 };
 extern "C" void tt_RtlUserThreadStart(void);
 extern WINAPI DWORD tt_tp_worker_main(void *arg);
-static uint8_t *nt_body, *nt_body_base;   /* ntdll's in-image entry thunks (RtlUserThreadStart, TppWorkerThread) */
+extern WINAPI DWORD tt_tp_waiter_main(void *arg);
+static uint8_t *nt_body, *nt_body_base;   /* ntdll's in-image entry thunks (RtlUserThreadStart, TppWorkerThread, TppWaiterpThread) */
 void *tt_ntdll_rtl_user_thread_start(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_UTS_OFF : nullptr; }
 void *tt_ntdll_tpp_worker_thread(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_TPW_OFF : nullptr; }
+void *tt_ntdll_tpp_waiter_thread(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_TPWAIT_OFF : nullptr; }
 static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, uint8_t *dir, size_t span, uint8_t *thunks,
                           uint8_t *table, uint32_t table_rva, bool relay = false)
 {
@@ -660,6 +662,7 @@ static void nt_body_code(uint8_t *at)
     };
     emit(NT_BODY_UTS_OFF, 0x1000);
     emit(NT_BODY_TPW_OFF, 0x1008);
+    emit(NT_BODY_TPWAIT_OFF, 0x1010);
 }
 static uint32_t nt_uts_rva(void) { return layout_of("ntdll", true).nt_body_rva + NT_BODY_UTS_OFF; }
 #endif
@@ -948,14 +951,15 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             __atomic_store_n(&tt_raise_return_pc32, (uintptr_t)at + 3, __ATOMIC_RELEASE);
 #endif
         }
-        if (L.nt_body) {   /* ntdll's RtlUserThreadStart and TppWorkerThread in-image thunks */
+        if (L.nt_body) {   /* ntdll's RtlUserThreadStart, TppWorkerThread, and TppWaiterpThread in-image thunks */
             uint8_t *at = m->base + L.nt_body_rva;
 #ifdef __x86_64__
-            void *fn_uts = (void *)tt_RtlUserThreadStart, *fn_tpw = (void *)tt_tp_worker_main;
+            void *fn_uts = (void *)tt_RtlUserThreadStart, *fn_tpw = (void *)tt_tp_worker_main, *fn_tpwait = (void *)tt_tp_waiter_main;
             mprotect(at, 0x2000, PROT_READ | PROT_WRITE);
             nt_body_code(at);
             memcpy(at + 0x1000, &fn_uts, sizeof fn_uts);
             memcpy(at + 0x1008, &fn_tpw, sizeof fn_tpw);
+            memcpy(at + 0x1010, &fn_tpwait, sizeof fn_tpwait);
             mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
             mprotect(at + 0x1000, 0x1000, PROT_READ);
 #else
@@ -968,6 +972,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             };
             emit_jmp(at + NT_BODY_UTS_OFF, (void *)tt_RtlUserThreadStart);
             emit_jmp(at + NT_BODY_TPW_OFF, (void *)tt_tp_worker_main);
+            emit_jmp(at + NT_BODY_TPWAIT_OFF, (void *)tt_tp_waiter_main);
             mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
 #endif
             tt_memory_register(at, 0x1000, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base);

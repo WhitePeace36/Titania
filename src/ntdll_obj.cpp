@@ -265,17 +265,21 @@ struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~Kee
 NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need_name) { return object_name((const OA *)oa, out, need_name); }
 
 /* Resolve an OBJECT_ATTRIBUTES targeting \KnownDlls or \KnownDlls32 (directly or via RootDirectory).
- * Returns true if the path belongs to \KnownDlls / \KnownDlls32 (with *status_out set; on ST_SUCCESS,
- * dll_out holds the canonical lowercase DLL filename and wow64_out is true for \KnownDlls32).
+ * Returns true if handled (with *status_out set; on ST_SUCCESS, dll_out holds the canonical lowercase DLL
+ * filename, wow64_out is true for \KnownDlls32, and inherit_out reflects OBJ_INHERIT).
  * Returns false for any other namespace path so callers fall through to normal object_name() handling. */
-bool tt_nt_known_dll_resolve(const void *oa_p, std::string &dll_out, bool &wow64_out, NTSTATUS *status_out)
+bool tt_nt_known_dll_resolve(const void *oa_p, std::string &dll_out, bool &wow64_out, bool &inherit_out, NTSTATUS *status_out)
 {
     dll_out.clear();
     wow64_out = false;
-    if (!oa_p || !tt_mem_readable(oa_p, sizeof(OA))) return false;
+    inherit_out = false;
+    if (!oa_p) return false;
+    if (!tt_mem_readable(oa_p, sizeof(OA))) { *status_out = ST_ACCESS_VIOLATION; return true; }
     OA oa;
     memcpy(&oa, oa_p, sizeof oa);
+    if (oa.Length != sizeof(OA)) { *status_out = ST_INVALID_PARAMETER; return true; }
     bool ci = (oa.Attributes & OBJ_CASE_INSENSITIVE) != 0;
+    inherit_out = (oa.Attributes & OBJ_INHERIT) != 0;
 
     auto read_name = [&](std::u16string &raw, bool &has_name) -> NTSTATUS {
         has_name = false;
@@ -295,13 +299,13 @@ bool tt_nt_known_dll_resolve(const void *oa_p, std::string &dll_out, bool &wow64
     };
 
     auto match_leaf = [&](const std::u16string &leaf, bool is32) -> NTSTATUS {
-        if (leaf.empty()) return ST_OBJECT_NAME_INVALID;
+        if (leaf.empty() || leaf[0] == u'\\') return ST_OBJECT_NAME_INVALID;
         if (leaf.find(u'\\') != std::u16string::npos) return ST_OBJECT_PATH_NOT_FOUND;
         size_t u = 0;
-        if (ieq_prefix((const WCHAR *)leaf.data(), leaf.size(), "KnownDllPath", &u) && u == leaf.size())
+        if (eq_prefix((const WCHAR *)leaf.data(), leaf.size(), "KnownDllPath", &u, ci) && u == leaf.size())
             return ST_OBJECT_TYPE_MISMATCH;
         for (const char *d : known_dlls) {
-            if (ieq_prefix((const WCHAR *)leaf.data(), leaf.size(), d, &u) && u == leaf.size()) {
+            if (eq_prefix((const WCHAR *)leaf.data(), leaf.size(), d, &u, ci) && u == leaf.size()) {
                 dll_out = d;
                 wow64_out = is32;
                 return ST_SUCCESS;
@@ -317,14 +321,16 @@ bool tt_nt_known_dll_resolve(const void *oa_p, std::string &dll_out, bool &wow64
         if (d == DIR_KNOWNDLLS || d == DIR_KNOWNDLLS32) {
             std::u16string raw; bool has = false;
             if (NTSTATUS st = read_name(raw, has)) { *status_out = st; return true; }
-            if (!has || raw.empty()) { *status_out = ST_OBJECT_TYPE_MISMATCH; return true; }
+            if (!has) { *status_out = ST_OBJECT_NAME_INVALID; return true; }
+            if (raw.empty()) { *status_out = ST_OBJECT_TYPE_MISMATCH; return true; }
             if (raw[0] == u'\\') { *status_out = ST_OBJECT_PATH_SYNTAX_BAD; return true; }
             *status_out = match_leaf(raw, d == DIR_KNOWNDLLS32);
             return true;
         }
         if (d == DIR_ROOT) {
             std::u16string raw; bool has = false;
-            if (read_name(raw, has) || !has || raw.empty()) return false;
+            if (NTSTATUS st = read_name(raw, has)) { if (st == ST_ACCESS_VIOLATION) { *status_out = st; return true; } return false; }
+            if (!has || raw.empty()) return false;
             size_t u = 0;
             bool is32 = false;
             if (eq_prefix((const WCHAR *)raw.data(), raw.size(), "KnownDlls32", &u, ci) && (u == raw.size() || raw[u] == u'\\'))
@@ -339,7 +345,8 @@ bool tt_nt_known_dll_resolve(const void *oa_p, std::string &dll_out, bool &wow64
     }
 
     std::u16string raw; bool has = false;
-    if (read_name(raw, has) || !has || raw.empty() || raw[0] != u'\\') return false;
+    if (NTSTATUS st = read_name(raw, has)) { if (st == ST_ACCESS_VIOLATION) { *status_out = st; return true; } return false; }
+    if (!has || raw.empty() || raw[0] != u'\\') return false;
     size_t u = 0;
     bool is32 = false;
     if (eq_prefix((const WCHAR *)raw.data(), raw.size(), "\\KnownDlls32", &u, ci) && (u == raw.size() || raw[u] == u'\\'))
@@ -469,7 +476,7 @@ static std::vector<ns_entry> dir_entries(int dir)
         break;
     case DIR_KNOWNDLLS:
     case DIR_KNOWNDLLS32:
-        add_link(u"KnownDllPath", (TT_64 && dir == DIR_KNOWNDLLS) ? u"C:\\Windows\\System32" : u"C:\\Windows\\SysWOW64");
+        add_link(u"KnownDllPath", dir == DIR_KNOWNDLLS ? u"C:\\Windows\\System32" : u"C:\\Windows\\SysWOW64");
         for (const char *d : known_dlls) out.push_back({ u16_ascii(d), u"Section", {}, -99 });
         break;
     case DIR_SESSIONS:

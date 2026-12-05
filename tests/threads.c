@@ -5,6 +5,7 @@
 #include <wchar.h>
 #include <windows.h>
 #include <psapi.h>
+#include <tlhelp32.h>
 #ifdef _WIN64
 #define PC Rip
 #define SP Rsp
@@ -1188,6 +1189,26 @@ static void CALLBACK tp_start_cb(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WORK
         if (pc2fh) pr->pc_ret = pc2fh(pr->start_addr, &pr->pc_hdr);
     }
 }
+static void CALLBACK tp_wait_cb(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WAIT wait, TP_WAIT_RESULT res)
+{
+    (void)inst; (void)wait; (void)res;
+    SetEvent((HANDLE)ctx);
+}
+static int snapshot_proc_tids(DWORD *out, int cap)
+{
+    int n = 0;
+    DWORD pid = GetCurrentProcessId();
+    HANDLE sn = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (sn == INVALID_HANDLE_VALUE) return 0;
+    THREADENTRY32 te; te.dwSize = sizeof te;
+    if (Thread32First(sn, &te)) {
+        do {
+            if (te.th32OwnerProcessID == pid && n < cap) out[n++] = te.th32ThreadID;
+        } while (Thread32Next(sn, &te));
+    }
+    CloseHandle(sn);
+    return n;
+}
 static int ntdll_thread_start_tests(void)
 {
     int tfails = 0;
@@ -1226,6 +1247,52 @@ static int ntdll_thread_start_tests(void)
     NCHECK((ULONG_PTR)pr.start_addr >= (ULONG_PTR)nt && (ULONG_PTR)pr.start_addr < (ULONG_PTR)nt + nt_sz);
     NCHECK(pr.vq_ret == sizeof pr.mbi && pr.mbi.AllocationBase == nt && pr.mbi.Type == MEM_IMAGE && pr.mbi.Protect == PAGE_EXECUTE_READ);
     if (pc2fh) NCHECK(pr.pc_ret == nt && pr.pc_hdr == nt);
+
+    /* M4: Threadpool waiter thread (CreateThreadpoolWait) start address must also lie inside ntdll.dll */
+    LONG (WINAPI *qit)(HANDLE, int, void *, ULONG, ULONG *) = (void *)GetProcAddress(nt, "NtQueryInformationThread");
+    DWORD before[128], after[128];
+    int nbefore = snapshot_proc_tids(before, 128);
+    HANDLE wev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE done_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    PTP_WAIT pw = CreateThreadpoolWait(tp_wait_cb, done_ev, NULL);
+    NCHECK(wev && done_ev && pw && qit);
+    if (wev && done_ev && pw && qit) {
+        SetThreadpoolWait(pw, wev, NULL);
+        DWORD waiter_tid = 0;
+        for (int tries = 0; tries < 50 && !waiter_tid; tries++) {
+            int nafter = snapshot_proc_tids(after, 128);
+            for (int i = 0; i < nafter; i++) {
+                int seen = 0;
+                for (int j = 0; j < nbefore; j++) if (before[j] == after[i]) { seen = 1; break; }
+                if (!seen) { waiter_tid = after[i]; break; }
+            }
+            if (!waiter_tid) Sleep(5);
+        }
+        NCHECK(waiter_tid != 0);
+        if (waiter_tid) {
+            HANDLE ht = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, waiter_tid);
+            NCHECK(ht != NULL);
+            if (ht) {
+                void *wstart = NULL;
+                NCHECK(qit(ht, 9 /* ThreadQuerySetWin32StartAddress */, &wstart, sizeof wstart, NULL) == 0 && wstart != NULL);
+                NCHECK((ULONG_PTR)wstart >= (ULONG_PTR)nt && (ULONG_PTR)wstart < (ULONG_PTR)nt + nt_sz);
+                MEMORY_BASIC_INFORMATION wmbi = { 0 };
+                NCHECK(VirtualQuery(wstart, &wmbi, sizeof wmbi) == sizeof wmbi);
+                NCHECK(wmbi.AllocationBase == nt && wmbi.Type == MEM_IMAGE && wmbi.Protect == PAGE_EXECUTE_READ);
+                if (pc2fh) {
+                    void *whdr = NULL;
+                    NCHECK(pc2fh(wstart, &whdr) == nt && whdr == nt);
+                }
+                CloseHandle(ht);
+            }
+        }
+        SetEvent(wev);
+        NCHECK(WaitForSingleObject(done_ev, 5000) == WAIT_OBJECT_0);
+        WaitForThreadpoolWaitCallbacks(pw, FALSE);
+        CloseThreadpoolWait(pw);
+    }
+    if (wev) CloseHandle(wev);
+    if (done_ev) CloseHandle(done_ev);
 #undef NCHECK
     return tfails;
 }
