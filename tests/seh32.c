@@ -612,6 +612,41 @@ static EXCEPTION_DISPOSITION __cdecl md5_seh32_handler(EXCEPTION_RECORD *rec, vo
     return ExceptionContinueSearch;
 }
 
+/* VEH self-removal & peer-removal + concurrent mutation regression test on i386 (audit Critical #5) */
+static PVOID veh32_hA, veh32_hB, veh32_hC;
+static volatile LONG veh32_hitsA, veh32_hitsB, veh32_hitsC, veh32_churn_stop;
+static LONG WINAPI veh32_cb_A(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != 0xE000BEEF) return EXCEPTION_CONTINUE_SEARCH;
+    InterlockedIncrement(&veh32_hitsA);
+    RemoveVectoredExceptionHandler(veh32_hA); veh32_hA = NULL;
+    RemoveVectoredExceptionHandler(veh32_hB); veh32_hB = NULL;
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static LONG WINAPI veh32_cb_B(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != 0xE000BEEF) return EXCEPTION_CONTINUE_SEARCH;
+    InterlockedIncrement(&veh32_hitsB);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static LONG WINAPI veh32_cb_C(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != 0xE000BEEF) return EXCEPTION_CONTINUE_SEARCH;
+    InterlockedIncrement(&veh32_hitsC);
+    RemoveVectoredExceptionHandler(veh32_hC); veh32_hC = NULL;
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static LONG WINAPI veh32_cb_dummy(EXCEPTION_POINTERS *ep) { (void)ep; return EXCEPTION_CONTINUE_SEARCH; }
+static DWORD WINAPI veh32_churn_thread(void *arg)
+{
+    (void)arg;
+    while (!InterlockedCompareExchange(&veh32_churn_stop, 0, 0)) {
+        PVOID h = AddVectoredExceptionHandler(0, veh32_cb_dummy);
+        if (h) RemoveVectoredExceptionHandler(h);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "guardreject")) {
@@ -755,6 +790,33 @@ int main(int argc, char **argv)
             tib->ExceptionList = f.rec.Next;
             VirtualFree(pg, 0, MEM_RELEASE);
         }
+    }
+
+    /* VEH self-removal & peer-removal + concurrent add/remove stress (audit Critical #5) */
+    {
+        veh32_churn_stop = 0;
+        HANDLE th = CreateThread(NULL, 0, veh32_churn_thread, NULL, 0, NULL);
+        for (int iter = 0; iter < 100; iter++) {
+            veh32_hitsA = veh32_hitsB = veh32_hitsC = 0;
+            veh32_hA = AddVectoredExceptionHandler(1, veh32_cb_A);
+            veh32_hB = AddVectoredExceptionHandler(0, veh32_cb_B);
+            veh32_hC = AddVectoredExceptionHandler(0, veh32_cb_C);
+            CHECK(veh32_hA && veh32_hB && veh32_hC);
+            struct info vi = { 0 };
+            struct frame vf;
+            NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+            vf.rec.Next = tib->ExceptionList;
+            vf.rec.Handler = (PEXCEPTION_ROUTINE)handler;
+            vf.info = &vi;
+            tib->ExceptionList = &vf.rec;
+            RaiseException(0xE000BEEF, 0, 0, NULL);
+            tib->ExceptionList = vf.rec.Next;
+            CHECK(vi.count == 1 && vi.code == 0xE000BEEF);
+            CHECK(veh32_hitsA == 1 && veh32_hitsB == 0 && veh32_hitsC == 1);
+            if (veh32_hitsA != 1 || veh32_hitsB != 0 || veh32_hitsC != 1) break;
+        }
+        InterlockedExchange(&veh32_churn_stop, 1);
+        if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
     }
 
     VirtualFree(code_mem, 0, MEM_RELEASE);

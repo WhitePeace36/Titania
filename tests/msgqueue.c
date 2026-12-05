@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <setjmp.h>
 #include <windows.h>
 
 static int fails;
@@ -869,6 +870,86 @@ static void test_winevents(void)
     flush();
 }
 
+/* MsgWaitForMultipleObjects + ExitThread / longjmp unwind from WndProc (audit Critical #4) */
+static jmp_buf mw_jb;
+static __attribute__((noinline)) void mw_clobber_stack(void)
+{
+    volatile unsigned char buf[4096];
+    for (int i = 0; i < (int)sizeof buf; i++) buf[i] = 0xCC;
+    (void)buf[0];
+}
+static LRESULT CALLBACK mw_unwind_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_USER + 77) ExitThread(42);
+    if (m == WM_USER + 78) longjmp(mw_jb, 1);
+    return DefWindowProcW(h, m, w, l);
+}
+struct mw_worker_arg { HANDLE ready_ev, wait_ev; HWND hwnd; int mode; int ok; };
+static DWORD WINAPI mw_worker(void *param)
+{
+    struct mw_worker_arg *a = (struct mw_worker_arg *)param;
+    a->hwnd = CreateWindowW(L"QUnwind", L"u", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    SetEvent(a->ready_ev);
+    if (a->mode == 0) {
+        /* WndProc calls ExitThread(42) when dispatched from the MsgWaitForMultipleObjects loop */
+        for (;;) {
+            DWORD r = MsgWaitForMultipleObjects(1, &a->wait_ev, FALSE, 5000, QS_ALLINPUT);
+            if (r == WAIT_OBJECT_0 || r == WAIT_TIMEOUT || r == WAIT_FAILED) break;
+            MSG msg;
+            while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+        }
+        return 1;
+    }
+    if (setjmp(mw_jb) == 0) {
+        /* WndProc calls longjmp(mw_jb, 1) when dispatched from the MsgWaitForMultipleObjects loop */
+        for (;;) {
+            DWORD r = MsgWaitForMultipleObjects(1, &a->wait_ev, FALSE, 5000, QS_ALLINPUT);
+            if (r == WAIT_OBJECT_0 || r == WAIT_TIMEOUT || r == WAIT_FAILED) break;
+            MSG msg;
+            while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+        }
+        a->ok = 0;
+    } else {
+        /* Stack frame of wait_core is now dead; overwrite it before signaling wait_ev */
+        mw_clobber_stack();
+        SetEvent(a->wait_ev);
+        a->ok = (WaitForSingleObject(a->wait_ev, 0) == WAIT_OBJECT_0);
+    }
+    if (a->hwnd) DestroyWindow(a->hwnd);
+    return 0;
+}
+static void test_msgwait_exit_and_unwind(void)
+{
+    WNDCLASSW wc = { 0, mw_unwind_proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"QUnwind" };
+    RegisterClassW(&wc);
+    /* Case 1: ExitThread from WndProc inside MsgWaitForMultipleObjects */
+    {
+        struct mw_worker_arg a = { CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL), NULL, 0, 0 };
+        HANDLE th = CreateThread(NULL, 0, mw_worker, &a, 0, NULL);
+        CHECK(th != NULL && WaitForSingleObject(a.ready_ev, 5000) == WAIT_OBJECT_0 && a.hwnd != NULL);
+        Sleep(20);
+        SendNotifyMessageW(a.hwnd, WM_USER + 77, 0, 0);
+        CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
+        DWORD ec = 0; GetExitCodeThread(th, &ec);
+        CHECK(ec == 42);
+        /* wait_ev's wait list must be clean (no dangling stack entries from the exited thread) */
+        for (int i = 0; i < 4; i++) { SetEvent(a.wait_ev); ResetEvent(a.wait_ev); }
+        SetEvent(a.wait_ev);
+        CHECK(WaitForSingleObject(a.wait_ev, 0) == WAIT_OBJECT_0);
+        CloseHandle(th); CloseHandle(a.ready_ev); CloseHandle(a.wait_ev);
+    }
+    /* Case 2: longjmp from WndProc inside MsgWaitForMultipleObjects */
+    {
+        struct mw_worker_arg a = { CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL), NULL, 1, 0 };
+        HANDLE th = CreateThread(NULL, 0, mw_worker, &a, 0, NULL);
+        CHECK(th != NULL && WaitForSingleObject(a.ready_ev, 5000) == WAIT_OBJECT_0 && a.hwnd != NULL);
+        Sleep(20);
+        SendNotifyMessageW(a.hwnd, WM_USER + 78, 0, 0);
+        CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0 && a.ok == 1);
+        CloseHandle(th); CloseHandle(a.ready_ev); CloseHandle(a.wait_ev);
+    }
+}
+
 int main(int argc, char **argv)
 {
     int stress = argc > 1 && !strcmp(argv[1], "sendstress");
@@ -897,6 +978,7 @@ int main(int argc, char **argv)
         test_queue_freed();
         test_winevents();
         test_winevent_flood();
+        test_msgwait_exit_and_unwind();
     }
     SetEvent(ev_stop); WaitForSingleObject(th, 5000);
     printf(fails ? "MSGQUEUE FAILED (%d)\n" : "MSGQUEUE OK\n", fails);

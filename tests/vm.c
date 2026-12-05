@@ -1241,6 +1241,14 @@ static void test_protect_values(void)
     p[0x1000] = 2;   /* read-write again */
     /* MEM_RESET ignores the protection */
     CHECK(VirtualAlloc(p, 0x1000, MEM_RESET, PAGE_NOACCESS) == p);
+    /* size == 0 and address wraparound must be rejected with ERROR_INVALID_PARAMETER (audit High #15) */
+    {
+        DWORD old = 0xdeadbeef;
+        SetLastError(0xdeadbeef);
+        CHECK(!VirtualProtect(p, 0, PAGE_READONLY, &old) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef);
+        CHECK(!VirtualProtect(p, (SIZE_T)-0x1000, PAGE_READONLY, &old) && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
     CHECK(VirtualFree(p, 0, MEM_RELEASE));
 }
 

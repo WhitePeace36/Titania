@@ -85,6 +85,31 @@ static void test_async_files(void)
     CHECK(got == 16 && data_ok);
     DWORD b; ULONG_PTR k; OVERLAPPED *o;
     CHECK(!GetQueuedCompletionStatus(p, &b, &k, &o, 0) && GetLastError() == WAIT_TIMEOUT);   /* exactly one packet each */
+    /* io_uring burst I/O exceeding SQ (256) and CQ (512) ring capacity: must never deadlock (audit Critical #3) */
+    {
+        enum { NBURST = 600 };
+        OVERLAPPED *bovs = (OVERLAPPED *)calloc(NBURST, sizeof *bovs);
+        unsigned char *bbufs = (unsigned char *)malloc(NBURST * 512);
+        CHECK(bovs && bbufs);
+        if (bovs && bbufs) {
+            int bstart = 1;
+            for (int i = 0; i < NBURST; i++) {
+                bovs[i].Offset = (DWORD)((i * 1024) % (sizeof wbuf - 512));
+                if (!ReadFile(f, bbufs + i * 512, 512, NULL, &bovs[i]) && GetLastError() != ERROR_IO_PENDING) bstart = 0;
+            }
+            CHECK(bstart);
+            int bgot = 0, bdata = 1;
+            for (int i = 0; i < NBURST; i++) {
+                DWORD nb; ULONG_PTR bk; OVERLAPPED *bo;
+                if (!GetQueuedCompletionStatus(p, &nb, &bk, &bo, 15000) || bk != 0xA5 || nb != 512) break;
+                int idx = (int)(bo - bovs);
+                if (idx < 0 || idx >= NBURST || memcmp(bbufs + idx * 512, wbuf + bovs[idx].Offset, 512)) bdata = 0;
+                bgot++;
+            }
+            CHECK(bgot == NBURST && bdata);
+        }
+        free(bbufs); free(bovs);
+    }
     /* the end of file arrives as a failed packet */
     OVERLAPPED eo = { 0 }; eo.Offset = sizeof wbuf * 2;
     BOOL r = ReadFile(f, rbuf, 100, NULL, &eo);

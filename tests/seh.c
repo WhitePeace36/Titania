@@ -1254,6 +1254,141 @@ static int md5_seh_tests(void)
 }
 #endif
 
+/* VEH self-removal & peer-removal + concurrent mutation regression test (audit Critical #5) */
+static PVOID veh_hA, veh_hB, veh_hC;
+static volatile LONG veh_hitsA, veh_hitsB, veh_hitsC, veh_churn_stop;
+static LONG WINAPI veh_cb_A(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != 0xE000BEEF) return EXCEPTION_CONTINUE_SEARCH;
+    InterlockedIncrement(&veh_hitsA);
+    RemoveVectoredExceptionHandler(veh_hA); veh_hA = NULL;
+    RemoveVectoredExceptionHandler(veh_hB); veh_hB = NULL;
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static LONG WINAPI veh_cb_B(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != 0xE000BEEF) return EXCEPTION_CONTINUE_SEARCH;
+    InterlockedIncrement(&veh_hitsB);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static LONG WINAPI veh_cb_C(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != 0xE000BEEF) return EXCEPTION_CONTINUE_SEARCH;
+    InterlockedIncrement(&veh_hitsC);
+    RemoveVectoredExceptionHandler(veh_hC); veh_hC = NULL;
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static LONG WINAPI veh_cb_dummy(EXCEPTION_POINTERS *ep) { (void)ep; return EXCEPTION_CONTINUE_SEARCH; }
+static DWORD WINAPI veh_churn_thread(void *arg)
+{
+    (void)arg;
+    while (!InterlockedCompareExchange(&veh_churn_stop, 0, 0)) {
+        PVOID h = AddVectoredExceptionHandler(0, veh_cb_dummy);
+        if (h) RemoveVectoredExceptionHandler(h);
+    }
+    return 0;
+}
+static int veh_self_remove_tests(void)
+{
+    int ok = 1;
+    veh_churn_stop = 0;
+    HANDLE th = CreateThread(NULL, 0, veh_churn_thread, NULL, 0, NULL);
+    for (int i = 0; i < 100; i++) {
+        veh_hitsA = veh_hitsB = veh_hitsC = 0;
+        veh_hA = AddVectoredExceptionHandler(1, veh_cb_A);
+        veh_hB = AddVectoredExceptionHandler(0, veh_cb_B);
+        veh_hC = AddVectoredExceptionHandler(0, veh_cb_C);
+        if (!veh_hA || !veh_hB || !veh_hC) { ok = 0; break; }
+        __try { RaiseException(0xE000BEEF, 0, 0, NULL); ok = 0; }
+        __except (GetExceptionCode() == 0xE000BEEF ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {}
+        if (veh_hitsA != 1 || veh_hitsB != 0 || veh_hitsC != 1) {
+            printf("veh_self_remove iter %d: A=%ld B=%ld C=%ld\n", i, (long)veh_hitsA, (long)veh_hitsB, (long)veh_hitsC);
+            ok = 0; break;
+        }
+    }
+    InterlockedExchange(&veh_churn_stop, 1);
+    if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
+    return ok;
+}
+
+#ifdef _WIN64
+/* RtlGrowFunctionTable + RtlDeleteGrowableFunctionTable + RtlVirtualUnwind UNW_FLAG_CHAININFO (audit High #20) */
+static int growable_and_chain_unwind_tests(void)
+{
+    int ok = 1;
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    DWORD (WINAPI *pAddGrow)(void **, RUNTIME_FUNCTION *, DWORD, DWORD, ULONG_PTR, ULONG_PTR) =
+        (void *)GetProcAddress(nt, "RtlAddGrowableFunctionTable");
+    void (WINAPI *pGrow)(void *, DWORD) = (void *)GetProcAddress(nt, "RtlGrowFunctionTable");
+    void (WINAPI *pDelGrow)(void *) = (void *)GetProcAddress(nt, "RtlDeleteGrowableFunctionTable");
+    if (!pAddGrow || !pGrow || !pDelGrow) return 0;
+
+    RUNTIME_FUNCTION grow_tab[2] = { { 0x100, 0x200, 0x300 }, { 0x200, 0x300, 0x320 } };
+    ULONG_PTR gbase = 0x0000012340000000ULL;
+    void *gh = NULL;
+    if (pAddGrow(&gh, grow_tab, 0, 2, gbase, gbase + 0x1000) != 0 || !gh) return 0;
+    DWORD64 found_base = 0;
+    if (RtlLookupFunctionEntry(gbase + 0x150, &found_base, NULL) != NULL) ok = 0;
+    pGrow(gh, 1);
+    if (RtlLookupFunctionEntry(gbase + 0x150, &found_base, NULL) != &grow_tab[0] || found_base != gbase) ok = 0;
+    pDelGrow(gh);
+    /* Deleting an unknown/already-deleted handle must NOT crash or double-free */
+    pDelGrow(gh);
+    pDelGrow((void *)(ULONG_PTR)0x12345678);
+    if (RtlLookupFunctionEntry(gbase + 0x150, &found_base, NULL) != NULL) ok = 0;
+
+    /* UNW_FLAG_CHAININFO: child allocates 0x20, chains to parent with FrameRegister == 0,
+     * UWOP_SAVE_NONVOL(Rbx, 0x10), SizeOfProlog = 0x20, UNW_FLAG_EHANDLER, and BeginAddress > child PC */
+    BYTE *img = (BYTE *)VirtualAlloc(NULL, 0x8000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!img) return 0;
+    DWORD parent_off = 0x3000, child_off = 0x3100, handler_off = 0x5500;
+    BYTE *pu = img + parent_off;
+    pu[0] = (BYTE)(1 | (1 << 3));   /* Version 1 | UNW_FLAG_EHANDLER */
+    pu[1] = 0x20;                   /* SizeOfProlog = 0x20 */
+    pu[2] = 2;                      /* CountOfCodes = 2 (UWOP_SAVE_NONVOL) */
+    pu[3] = 0;                      /* FrameRegister = 0 */
+    pu[4] = 0x08; pu[5] = (BYTE)(4 | (3 << 4));   /* UWOP_SAVE_NONVOL, Rbx (3) */
+    *(USHORT *)(pu + 6) = 2;        /* offset = 2 * 8 = 0x10 */
+    *(DWORD *)(pu + 8) = handler_off;
+
+    BYTE *cu = img + child_off;
+    cu[0] = (BYTE)(1 | (4 << 3));   /* Version 1 | UNW_FLAG_CHAININFO */
+    cu[1] = 0x04;                   /* SizeOfProlog = 0x04 */
+    cu[2] = 1;                      /* CountOfCodes = 1 (UWOP_ALLOC_SMALL) */
+    cu[3] = 0;                      /* FrameRegister = 0 */
+    cu[4] = 0x04; cu[5] = (BYTE)(2 | (3 << 4));   /* UWOP_ALLOC_SMALL, (3+1)*8 = 0x20 */
+    cu[6] = 0; cu[7] = 0;           /* align to 4 bytes */
+    RUNTIME_FUNCTION *chained = (RUNTIME_FUNCTION *)(cu + 8);
+    chained->BeginAddress = 0x2000; /* intentionally > child PC offset 0x1010 */
+    chained->EndAddress = 0x2100;
+    chained->UnwindData = parent_off;
+
+    RUNTIME_FUNCTION child_fe = { 0x1000, 0x1100, child_off };
+    DWORD64 stk[16];
+    memset(stk, 0, sizeof stk);
+    stk[2] = 0xBADBADBADBADBADBULL; /* old buggy offset: initial Rsp + 0x10 */
+    stk[4] = 0x7777777700001234ULL; /* return address at Rsp + 0x20 */
+    stk[6] = 0xCAFEBABE12345678ULL; /* saved Rbx at updated Rsp (stk+4) + 0x10 */
+    CONTEXT ctx;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.Rip = (DWORD64)(ULONG_PTR)(img + 0x1010);
+    ctx.Rsp = (DWORD64)(ULONG_PTR)&stk[0];
+    ctx.Rbx = 0x1111111111111111ULL;
+    void *hdata = NULL;
+    DWORD64 eframe = 0;
+    PEXCEPTION_ROUTINE h = RtlVirtualUnwind(1 /* UNW_FLAG_EHANDLER */, (DWORD64)(ULONG_PTR)img,
+                                            ctx.Rip, &child_fe, &ctx, &hdata, &eframe, NULL);
+    if (ctx.Rbx != 0xCAFEBABE12345678ULL || ctx.Rip != 0x7777777700001234ULL ||
+        ctx.Rsp != (DWORD64)(ULONG_PTR)&stk[5] || h != (PEXCEPTION_ROUTINE)(ULONG_PTR)(img + handler_off)) {
+        printf("chain_unwind fail: rbx=%#llx rip=%#llx h=%p want=%p\n",
+               (unsigned long long)ctx.Rbx, (unsigned long long)ctx.Rip, (void *)h, (void *)(img + handler_off));
+        ok = 0;
+    }
+    VirtualFree(img, 0, MEM_RELEASE);
+    return ok;
+}
+#endif
+
 int main(int argc, char **argv) {
 #ifdef _WIN64
     if (argc > 1 && !strcmp(argv[1], "colbad")) return child_colbad();
@@ -1290,7 +1425,9 @@ int main(int argc, char **argv) {
     if (!exec_faults()) ok = 0;
     if (!guard_tests()) ok = 0;
     if (!collided_unwinds()) ok = 0;
+    if (!veh_self_remove_tests()) ok = 0;
 #ifdef _WIN64
+    if (!growable_and_chain_unwind_tests()) ok = 0;
     if (!jmp_faults()) ok = 0;
     if (!raise_address()) ok = 0;
     if (!collided_unwind()) ok = 0;

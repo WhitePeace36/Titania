@@ -1603,6 +1603,17 @@ static DWORD WINAPI barrier_thread(void *p)
     }
     return 0;
 }
+/* DeleteTimerQueueTimer async delete race helper (audit Critical #8) */
+struct dtimer_st { volatile LONG fired, freed, uaf; HANDLE done_ev; };
+static void CALLBACK dtimer_cb(void *param, BOOLEAN fired)
+{
+    (void)fired;
+    struct dtimer_st *st = (struct dtimer_st *)param;
+    if (InterlockedCompareExchange(&st->freed, 0, 0)) InterlockedIncrement(&st->uaf);
+    InterlockedIncrement(&st->fired);
+    if (st->done_ev) SetEvent(st->done_ev);
+}
+
 static BOOL WINAPI once_fn(INIT_ONCE *o, void *param, void **ctx) { (void)o; *ctx = param; return param != NULL; }
 static void test_rtl_sync(void)
 {
@@ -1731,6 +1742,69 @@ static void test_rtl_sync(void)
     InterlockedFlushSList(h);
     CHECK(pFirst(h) == NULL && pDepth(h) == 0);
     _aligned_free(e); _aligned_free(h);
+
+    /* Expired / boundary absolute FILETIME timeouts must return STATUS_TIMEOUT promptly (audit High #13) */
+    {
+        NTSTATUS_ (WINAPI *pWaitAddr)(volatile void *, void *, SIZE_T, const LARGE_INTEGER *) = nt("RtlWaitOnAddress");
+        NTSTATUS_ (WINAPI *pNtWait)(HANDLE, BOOLEAN, const LARGE_INTEGER *) = nt("NtWaitForSingleObject");
+        CHECK(pWaitAddr && pNtWait);
+        if (pWaitAddr && pNtWait) {
+            volatile DWORD val = 7; DWORD cmp = 7;
+            HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+            CHECK(ev != NULL);
+            DWORD t0 = GetTickCount();
+            for (int i = -10; i <= 50; i++) {
+                FILETIME ft; GetSystemTimeAsFileTime(&ft);
+                LARGE_INTEGER abs;
+                abs.LowPart = ft.dwLowDateTime; abs.HighPart = (LONG)ft.dwHighDateTime;
+                abs.QuadPart += (LONGLONG)i * 20;   /* sweeps right across current clock boundary */
+                CHECK(pWaitAddr(&val, &cmp, sizeof val, &abs) == 0x102);
+                if (ev) CHECK(pNtWait(ev, FALSE, &abs) == 0x102);
+            }
+            CHECK(GetTickCount() - t0 < 2000);
+            if (ev) CloseHandle(ev);
+        }
+    }
+
+    /* DeleteCriticalSection with unreadable non-NULL DebugInfo must not SIGSEGV (audit High #22) */
+    {
+        CRITICAL_SECTION bogus;
+        memset(&bogus, 0, sizeof bogus);
+        bogus.DebugInfo = (PRTL_CRITICAL_SECTION_DEBUG)(ULONG_PTR)0x12340;
+        DeleteCriticalSection(&bogus);
+        CHECK(bogus.DebugInfo == NULL);
+    }
+
+    /* DeleteTimerQueueTimer async delete race: returning TRUE guarantees no callback runs later (audit Critical #8) */
+    {
+        HANDLE q = CreateTimerQueue();
+        CHECK(q != NULL);
+        if (q) {
+            LONG any_uaf = 0;
+            for (int i = 0; i < 150; i++) {
+                struct dtimer_st *st = (struct dtimer_st *)calloc(1, sizeof *st);
+                st->done_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+                HANDLE tm = NULL;
+                CHECK(CreateTimerQueueTimer(&tm, q, dtimer_cb, st, (DWORD)(i % 3), 0, 0));
+                if (i & 1) SwitchToThread();
+                if (DeleteTimerQueueTimer(q, tm, NULL)) {
+                    /* TRUE promises no callback is queued or running */
+                    InterlockedExchange(&st->freed, 1);
+                    if (i < 20) Sleep(5);
+                    if (st->uaf) any_uaf++;
+                    CloseHandle(st->done_ev);
+                    free(st);
+                } else {
+                    CHECK(GetLastError() == ERROR_IO_PENDING);
+                    WaitForSingleObject(st->done_ev, 5000);
+                    CloseHandle(st->done_ev);
+                    free(st);
+                }
+            }
+            CHECK(any_uaf == 0);
+            CHECK(DeleteTimerQueueEx(q, INVALID_HANDLE_VALUE));
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ the named namespace (session 1) */

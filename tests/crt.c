@@ -126,11 +126,59 @@ static void math_helper_alignment_tests(void)
     }
 }
 #endif
+/* _dup vs _dup2 concurrency helpers (audit Critical #9) */
+typedef int (__cdecl *dup_fn)(int);
+typedef int (__cdecl *dup2_fn)(int, int);
+typedef int (__cdecl *close_fn)(int);
+struct dup_ctx { dup_fn pdup; dup2_fn pdup2; close_fn pclose; int fd0, fd1; volatile LONG stop; };
+static DWORD WINAPI dup_worker(void *arg)
+{
+    struct dup_ctx *c = (struct dup_ctx *)arg;
+    for (int i = 0; i < 400; i++) {
+        int d = c->pdup(c->fd0);
+        if (d >= 0) c->pclose(d);
+    }
+    return 0;
+}
+static DWORD WINAPI dup2_worker(void *arg)
+{
+    struct dup_ctx *c = (struct dup_ctx *)arg;
+    for (int i = 0; i < 400; i++) c->pdup2(c->fd0, c->fd1);
+    return 0;
+}
+
+/* UCRT onexit table & >256 _onexit helpers (audit High #16) */
+typedef int (__cdecl *onexit_cb_t)(void);
+typedef struct { onexit_cb_t *first, *last, *end; } ucrt_onexit_table_t;
+static int (__cdecl *p_reg_onexit)(ucrt_onexit_table_t *, onexit_cb_t);
+static ucrt_onexit_table_t *g_rereg_tbl;
+static int g_tbl_calls, g_tbl_rereg_calls;
+static int __cdecl tbl_leaf_cb(void) { g_tbl_calls++; return 0; }
+static int __cdecl tbl_extra_cb(void) { g_tbl_rereg_calls++; return 0; }
+static int __cdecl tbl_rereg_cb(void)
+{
+    g_tbl_calls++;
+    /* Register 64 new functions during execution to force realloc(t->first) mid-execute */
+    for (int i = 0; i < 64; i++) p_reg_onexit(g_rereg_tbl, tbl_extra_cb);
+    return 0;
+}
+static int g_exit_count;
+static void __cdecl exit_counter_fn(void) { g_exit_count++; }
+static void __cdecl exit_report_fn(void) { printf("ONEXIT=%d\n", g_exit_count); fflush(stdout); }
+
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "fastfail")) {           /* __fastfail(FAST_FAIL_FATAL_APP_EXIT) */
         __asm__ volatile("int $0x29" :: "c"(7));
         printf("FASTFAIL RETURNED\n");
         return 1;
+    }
+    if (argc > 1 && !strcmp(argv[1], "onexit_child")) {
+        /* Registered first -> runs last (LIFO), printing the count of the 300 handlers registered after it */
+        atexit(exit_report_fn);
+        for (int i = 0; i < 300; i++) {
+            if (atexit(exit_counter_fn) != 0) return 2;
+        }
+        return 0;
     }
     /* setjmp returns 0, longjmp(…, 0) makes it return 1, locals declared volatile survive */
     volatile int counter = 0;
@@ -342,6 +390,123 @@ int main(int argc, char **argv) {
         *uerr() = 0;
         CHECK(urem("crt_rmdir.tmp") == -1 && *uerr() == 13 && GetFileAttributesA("crt_rmdir.tmp") != INVALID_FILE_ATTRIBUTES);
         RemoveDirectoryA("crt_rmdir.tmp");
+    }
+    /* Audit regressions: rand_s (x64 & i386 SYS_getrandom + NULL->EINVAL), _dup vs _dup2 concurrency,
+     * fwrite large + broken pipe, UCRT onexit table re-registration, and >256 atexit/_onexit handlers */
+    {
+        HMODULE u = LoadLibraryA("ucrtbase.dll");
+        int (__cdecl *prand_s)(unsigned *) = (void *)GetProcAddress(u, "rand_s");
+        int *(__cdecl *uerr)(void) = (void *)GetProcAddress(u, "_errno");
+        CHECK(prand_s != NULL && uerr != NULL);
+        if (prand_s && uerr) {
+            unsigned vals[8] = { 0 };
+            int any_diff = 0;
+            for (int i = 0; i < 8; i++) {
+                CHECK(prand_s(&vals[i]) == 0);
+                if (i > 0 && vals[i] != vals[0]) any_diff = 1;
+            }
+            CHECK(any_diff);
+            *uerr() = 0;
+            CHECK(prand_s(NULL) == 22 && *uerr() == 22);
+        }
+        /* _dup vs _dup2 concurrency (must never AB-BA deadlock) */
+        int (__cdecl *popen_crt)(const char *, int, int) = (void *)GetProcAddress(u, "_open");
+        dup_fn pdup = (void *)GetProcAddress(u, "_dup");
+        dup2_fn pdup2 = (void *)GetProcAddress(u, "_dup2");
+        close_fn pclose = (void *)GetProcAddress(u, "_close");
+        CHECK(popen_crt && pdup && pdup2 && pclose);
+        if (popen_crt && pdup && pdup2 && pclose) {
+            int fd0 = popen_crt("crt_dup.tmp", 0x0100 | 0x0200 | 0x0002 | 0x8000 /* O_CREAT|O_TRUNC|O_RDWR|O_BINARY */, 0600);
+            int fd1 = fd0 >= 0 ? pdup(fd0) : -1;
+            CHECK(fd0 >= 0 && fd1 >= 0);
+            if (fd0 >= 0 && fd1 >= 0) {
+                struct dup_ctx dc = { pdup, pdup2, pclose, fd0, fd1, 0 };
+                HANDLE t1 = CreateThread(NULL, 0, dup_worker, &dc, 0, NULL);
+                HANDLE t2 = CreateThread(NULL, 0, dup2_worker, &dc, 0, NULL);
+                CHECK(t1 && t2);
+                if (t1) { CHECK(WaitForSingleObject(t1, 10000) == WAIT_OBJECT_0); CloseHandle(t1); }
+                if (t2) { CHECK(WaitForSingleObject(t2, 10000) == WAIT_OBJECT_0); CloseHandle(t2); }
+                pclose(fd1);
+                pclose(fd0);
+            }
+            DeleteFileA("crt_dup.tmp");
+        }
+        /* fwrite large write readback + broken-pipe error */
+        {
+            static unsigned char bigw[20000], bigr[20000];
+            for (size_t i = 0; i < sizeof bigw; i++) bigw[i] = (unsigned char)(i * 31 + 7);
+            FILE *fw = fopen("crt_fw.tmp", "wb");
+            CHECK(fw != NULL);
+            if (fw) {
+                CHECK(fwrite(bigw, 1, sizeof bigw, fw) == sizeof bigw && !ferror(fw));
+                fclose(fw);
+                FILE *fr = fopen("crt_fw.tmp", "rb");
+                CHECK(fr && fread(bigr, 1, sizeof bigr, fr) == sizeof bigr && !memcmp(bigw, bigr, sizeof bigw));
+                if (fr) fclose(fr);
+            }
+            DeleteFileA("crt_fw.tmp");
+            /* broken pipe: fwrite must set ferror and return < n */
+            HANDLE rp = NULL, wp = NULL;
+            CHECK(CreatePipe(&rp, &wp, NULL, 4096));
+            if (rp && wp) {
+                CloseHandle(rp);
+                int (__cdecl *p_osf)(intptr_t, int) = (void *)GetProcAddress(u, "_open_osfhandle");
+                void *(__cdecl *p_fdopen)(int, const char *) = (void *)GetProcAddress(u, "_fdopen");
+                size_t (__cdecl *p_fwrite)(const void *, size_t, size_t, void *) = (void *)GetProcAddress(u, "fwrite");
+                int (__cdecl *p_ferror)(void *) = (void *)GetProcAddress(u, "ferror");
+                int (__cdecl *p_fclose)(void *) = (void *)GetProcAddress(u, "fclose");
+                int pfd = p_osf ? p_osf((intptr_t)wp, 0x8000 /* _O_BINARY */) : -1;
+                void *pf = pfd >= 0 && p_fdopen ? p_fdopen(pfd, "wb") : NULL;
+                CHECK(pf != NULL);
+                if (pf) {
+                    size_t nw = p_fwrite(bigw, 1, 8192, pf);
+                    CHECK(nw < 8192 && p_ferror(pf) != 0);
+                    p_fclose(pf);
+                } else {
+                    if (pfd >= 0 && pclose) pclose(pfd); else CloseHandle(wp);
+                }
+            }
+        }
+        /* UCRT onexit table: >32 entries + re-registration forcing realloc mid-execute + NULL checks */
+        int (__cdecl *p_init_tbl)(ucrt_onexit_table_t *) = (void *)GetProcAddress(u, "_initialize_onexit_table");
+        p_reg_onexit = (void *)GetProcAddress(u, "_register_onexit_function");
+        int (__cdecl *p_exec_tbl)(ucrt_onexit_table_t *) = (void *)GetProcAddress(u, "_execute_onexit_table");
+        CHECK(p_init_tbl && p_reg_onexit && p_exec_tbl);
+        if (p_init_tbl && p_reg_onexit && p_exec_tbl) {
+            CHECK(p_init_tbl(NULL) == -1 && p_reg_onexit(NULL, tbl_leaf_cb) == -1 && p_exec_tbl(NULL) == -1);
+            ucrt_onexit_table_t tbl;
+            CHECK(p_init_tbl(&tbl) == 0);
+            g_rereg_tbl = &tbl; g_tbl_calls = 0; g_tbl_rereg_calls = 0;
+            for (int i = 0; i < 40; i++) CHECK(p_reg_onexit(&tbl, tbl_leaf_cb) == 0);
+            CHECK(p_reg_onexit(&tbl, tbl_rereg_cb) == 0);
+            for (int i = 0; i < 20; i++) CHECK(p_reg_onexit(&tbl, tbl_leaf_cb) == 0);
+            CHECK(p_exec_tbl(&tbl) == 0);
+            CHECK(g_tbl_calls == 61 && g_tbl_rereg_calls == 64);
+            CHECK(tbl.first == NULL && tbl.last == NULL && tbl.end == NULL);
+        }
+        /* >256 atexit/_onexit handlers in a child process (must NOT silently drop past 256) */
+        {
+            char self[MAX_PATH], cmd[MAX_PATH + 32];
+            GetModuleFileNameA(NULL, self, MAX_PATH);
+            snprintf(cmd, sizeof cmd, "\"%s\" onexit_child", self);
+            SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+            HANDLE rp = NULL, wp = NULL;
+            CHECK(CreatePipe(&rp, &wp, &sa, 0));
+            SetHandleInformation(rp, HANDLE_FLAG_INHERIT, 0);
+            STARTUPINFOA si = { sizeof si };
+            si.dwFlags = STARTF_USESTDHANDLES;
+            si.hStdOutput = wp; si.hStdError = wp;
+            PROCESS_INFORMATION pi = { 0 };
+            CHECK(CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi));
+            CloseHandle(wp);
+            char out[128] = { 0 }; DWORD nr = 0;
+            ReadFile(rp, out, sizeof out - 1, &nr, NULL);
+            CloseHandle(rp);
+            CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0);
+            DWORD ec = 99; GetExitCodeProcess(pi.hProcess, &ec);
+            CHECK(ec == 0 && strstr(out, "ONEXIT=300") != NULL);
+            CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        }
     }
     if (!fails) printf("CRT OK\n");
     return fails;
