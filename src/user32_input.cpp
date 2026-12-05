@@ -52,8 +52,9 @@ void tt_user32::update_pointer_mode(void)
     /* the clip confines the pointer to the active window's surface; while locked the Wayland side keeps only the lock.
      * Always told (bug: a ClipCursor(NULL) with the cursor hidden left the confinement in place) */
     tt_window *cw = clip_active ? tt_window_get(act) : NULL;
-    bool confine = cw && cw->wl && !lock;
-    if (cw && cw->wl) {
+    bool confine = false;
+    if (cw && cw->wl && __atomic_load_n(&active_hwnd, __ATOMIC_RELAXED) == act) {
+        confine = !lock;
         LONG ox, oy; surface_origin(cw, &ox, &oy);
         auto sat_sub = [](LONG a, LONG b) -> LONG {
             return (LONG)std::clamp((int64_t)a - (int64_t)b, (int64_t)INT32_MIN, (int64_t)INT32_MAX);
@@ -67,23 +68,20 @@ void tt_user32::update_pointer_mode(void)
         if (lock != prev_lock || confine_changed)
             log_pointer_mode("update_pointer_mode", prev_lock, lock, confine, hidden, clip_active, pinned, warp_lock, dinput_exclusive_mouse, act);
     }
-    if (lock == __atomic_load_n(&pointer_locked, __ATOMIC_RELAXED)) return;
-    if (!lock) {
-        __atomic_store_n(&pointer_locked, false, __ATOMIC_RELAXED);
-        if (act) {
+    if (!lock && __atomic_load_n(&pointer_locked, __ATOMIC_RELAXED)) {
+        if (act && __atomic_load_n(&active_hwnd, __ATOMIC_RELAXED) == act) {
             /* the virtual cursor moved with the user's motion while locked: the pointer comes back where
              * the cursor is now (the lock hint, warped there on unlock), not where it was locked or last
              * set. Unlocks the compositor makes (focus loss) never come here and warp nothing. */
             tt_window *t = cursor_root();
             if (t && t->wl) { LONG ox, oy; surface_origin(t, &ox, &oy); tt_wl_warp_pointer(t->wl, (double)cursor_pos.x - ox, (double)cursor_pos.y - oy); }
+            __atomic_store_n(&pointer_locked, false, __ATOMIC_RELEASE);
             tt_wl_pointer_lock(false);
         } else {
+            __atomic_store_n(&pointer_locked, false, __ATOMIC_RELEASE);
             tt_wl_pointer_unlock_nowarp();
         }
-        return;
     }
-    __atomic_store_n(&pointer_locked, true, __ATOMIC_RELAXED);
-    tt_wl_pointer_lock(true);
 }
 
 /* for DirectInput: the active top-level window (read from the input thread too) and exclusive mouse mode */
