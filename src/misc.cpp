@@ -8,6 +8,7 @@
 #include <linux/fs.h>
 #include "hid.h"
 #include "com.h"
+#include "com_moniker.h"
 #include "istream.h"
 #include "gdi.h"
 #include "display.h"
@@ -1090,29 +1091,26 @@ static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID
         static cci_t cci = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
         return cci(clsid, NULL, 0x17 /* CLSCTX_ALL */, iid, out);
     }
-    typedef HRESULT (WINAPI *cbc_t)(DWORD, void **);
-    typedef HRESULT (WINAPI *mpdn_t)(void *, const WCHAR *, ULONG *, void **);
-    typedef HRESULT (WINAPI *bm_t)(void *, DWORD, const GUID *, void **);
+    typedef HRESULT (WINAPI *cbc_t)(DWORD, ttcom::IBindCtx **);
+    typedef HRESULT (WINAPI *mpdn_t)(ttcom::IBindCtx *, const WCHAR *, ULONG *, ttcom::IMoniker **);
     auto cbc = (cbc_t)tt_builtin_lookup("ole32", "CreateBindCtx");
     auto mpdn = (mpdn_t)tt_builtin_lookup("ole32", "MkParseDisplayName");
-    auto bm = (bm_t)tt_builtin_lookup("ole32", "BindMoniker");
-    if (!cbc || !mpdn || !bm) return (LONG)0x800401E4;
-    void *bc = nullptr, *mk = nullptr;
+    if (!cbc || !mpdn) return (LONG)0x800401E4;
+    ttcom::IBindCtx *bc = nullptr;
+    ttcom::IMoniker *mk = nullptr;
     HRESULT hr = cbc(0, &bc);
     if (hr < 0) return hr;
     if (bind_opts) {
-        /* IBindCtx::SetBindOptions is slot 6 (after IUnknown 0-2, RegisterObjectBound 3, RevokeObjectBound 4, ReleaseBoundObjects 5) */
-        struct bc_v { void *m[13]; };
-        typedef HRESULT (WINAPI *sbo_t)(void *, void *);
-        ((sbo_t)(*(bc_v **)bc)->m[6])(bc, bind_opts);
+        hr = bc->SetBindOptions((ttcom::BIND_OPTS3 *)bind_opts);
+        if (hr < 0) { bc->Release(); return hr; }
     }
     ULONG eaten = 0;
-    hr = mpdn(bc, name, &eaten, &mk);
+    hr = mpdn(bc, (const WCHAR *)n.c_str(), &eaten, &mk);
     if (hr >= 0 && mk) {
-        hr = bm(mk, 0, &iid, out);
-        ((tt::IUnknown *)mk)->Release();
+        hr = mk->BindToObject(bc, nullptr, iid, out);
+        mk->Release();
     }
-    ((tt::IUnknown *)bc)->Release();
+    bc->Release();
     return hr;
 }
 

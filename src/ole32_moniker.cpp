@@ -859,7 +859,7 @@ static WINAPI HRESULT tt_CreateAntiMoniker(IMoniker **out)
 class PointerMoniker final : public tt::Com<PointerMoniker, IMoniker> {
     tt::IUnknown *obj_ = nullptr;
 public:
-    explicit PointerMoniker(tt::IUnknown *o) : obj_(o) { if (obj_) obj_->AddRef(); }
+    explicit PointerMoniker(tt::IUnknown *o = nullptr) : obj_(o) { if (obj_) obj_->AddRef(); }
     ~PointerMoniker() { if (obj_) obj_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMoniker, &IID_IPersistStream, &IID_IPersist }); }
     HRESULT WINAPI GetClassID(GUID *id) override { if (!id) return E_POINTER; *id = CLSID_PointerMoniker; return S_OK; }
@@ -885,6 +885,11 @@ public:
         if (!out) return E_POINTER;
         *out = nullptr;
         if (!right) return E_INVALIDARG;
+        if (sys_of(right) == MKSYS_ANTIMONIKER) {
+            DWORD n = anti_count(right);
+            if (n <= 1) return S_OK;
+            return anti_create(n - 1, out);
+        }
         if (only_if_not_generic) return MK_E_NEEDGENERIC;
         return make_composite(this, right, out);
     }
@@ -893,9 +898,8 @@ public:
     {
         if (!other) return E_INVALIDARG;
         if (other == this) return S_OK;
-        DWORD sys = 0;
-        if (other->IsSystemMoniker(&sys) != S_OK || sys != MKSYS_POINTERMONIKER) return S_FALSE;
-        return static_cast<PointerMoniker *>(other)->obj_ == obj_ ? S_OK : S_FALSE;
+        PointerMoniker *p = ours<PointerMoniker>(other);
+        return p && p->obj_ == obj_ ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Hash(DWORD *out) override { if (!out) return E_POINTER; *out = (DWORD)(uintptr_t)obj_; return S_OK; }
     HRESULT WINAPI IsRunning(IBindCtx *, IMoniker *, IMoniker *) override { return obj_ ? S_OK : S_FALSE; }

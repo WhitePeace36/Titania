@@ -49,6 +49,7 @@ typedef struct {
     int completed;
     HRESULT final_hr;
     IWbemServices *cancel_svc;   /* if non-NULL, CancelAsyncCall on first Indicate */
+    IWbemServices *release_svc;  /* if non-NULL, Release on first Indicate (tests H4 self-hold) */
 } TestSink;
 
 static HRESULT WINAPI sink_qi(IWbemObjectSink *iface, REFIID iid, void **out)
@@ -89,6 +90,11 @@ static HRESULT WINAPI sink_indicate(IWbemObjectSink *iface, LONG count, IWbemCla
         IWbemServices *svc = s->cancel_svc;
         s->cancel_svc = NULL;
         CHECK(IWbemServices_CancelAsyncCall(svc, iface) == S_OK);
+    }
+    if (s->release_svc) {
+        IWbemServices *svc = s->release_svc;
+        s->release_svc = NULL;
+        IWbemServices_Release(svc);
     }
     return S_OK;
 }
@@ -191,6 +197,18 @@ static void test_context(void)
         IWbemContext_Release(copy);
     }
 
+    /* M5: VT_BYREF stored via Context::SetValue must be deep-copied (not dangling) */
+    {
+        BSTR local_bstr = SysAllocString(L"byref-ctx-val");
+        VARIANT vbref; VariantInit(&vbref);
+        V_VT(&vbref) = VT_BSTR | VT_BYREF; V_BSTRREF(&vbref) = &local_bstr;
+        CHECK(IWbemContext_SetValue(ctx, L"ByRefKey", 0, &vbref) == S_OK);
+        SysFreeString(local_bstr); local_bstr = NULL;
+        CHECK(IWbemContext_GetValue(ctx, L"ByRefKey", 0, &got) == S_OK && V_VT(&got) == VT_BSTR && !wcscmp(V_BSTR(&got), L"byref-ctx-val"));
+        VariantClear(&got);
+        CHECK(IWbemContext_DeleteValue(ctx, L"ByRefKey", 0) == S_OK);
+    }
+
     IWbemContext_Release(ctx);
 }
 
@@ -210,18 +228,68 @@ static void test_qualifiers_and_object_access(IWbemServices *svc)
     VariantClear(&v);
     CHECK(IWbemClassObject_Get(disk, L"__PROPERTY_COUNT", 0, &v, NULL, NULL) == S_OK && V_VT(&v) == VT_I4 && V_I4(&v) >= 5);
 
-    /* GetQualifierSet */
+    /* H2: full WMI paths with '.' in server name, implied single key, and malformed key rejection */
+    {
+        BSTR fp1 = SysAllocString(L"\\\\.\\root\\cimv2:Win32_LogicalDisk.DeviceID=\"C:\"");
+        BSTR fp2 = SysAllocString(L"\\\\host.domain\\root\\cimv2:Win32_LogicalDisk.DeviceID=\"C:\"");
+        BSTR imp_ok = SysAllocString(L"Win32_LogicalDisk=\"C:\"");
+        BSTR imp_miss = SysAllocString(L"Win32_LogicalDisk=\"Z:\"");
+        BSTR bad_key = SysAllocString(L"Win32_LogicalDisk.NoEqualsHere");
+        IWbemClassObject *o = NULL;
+        CHECK(IWbemServices_GetObject(svc, fp1, 0, NULL, &o, NULL) == S_OK && o);
+        if (o) IWbemClassObject_Release(o);
+        o = NULL;
+        CHECK(IWbemServices_GetObject(svc, fp2, 0, NULL, &o, NULL) == S_OK && o);
+        if (o) IWbemClassObject_Release(o);
+        o = NULL;
+        CHECK(IWbemServices_GetObject(svc, imp_ok, 0, NULL, &o, NULL) == S_OK && o);
+        if (o) IWbemClassObject_Release(o);
+        o = NULL;
+        CHECK(IWbemServices_GetObject(svc, imp_miss, 0, NULL, &o, NULL) == WBEM_E_NOT_FOUND && !o);
+        CHECK(IWbemServices_GetObject(svc, bad_key, 0, NULL, &o, NULL) == WBEM_E_INVALID_OBJECT_PATH && !o);
+        SysFreeString(fp1); SysFreeString(fp2); SysFreeString(imp_ok); SysFreeString(imp_miss); SysFreeString(bad_key);
+    }
+
+    /* GetQualifierSet + M1 (WBEM_FLAG_LOCAL_ONLY) + L4 (persistence) + M5 (VT_BYREF) */
     IWbemQualifierSet *qs = NULL;
     CHECK(IWbemClassObject_GetQualifierSet(disk, &qs) == S_OK && qs);
     if (qs) {
         CHECK(IWbemQualifierSet_Get(qs, L"dynamic", 0, &v, NULL) == S_OK && V_VT(&v) == VT_BOOL && V_BOOL(&v) == VARIANT_TRUE);
         V_VT(&v) = VT_I4; V_I4(&v) = 7;
-        CHECK(IWbemQualifierSet_Put(qs, L"CustomQual", &v, 0) == S_OK);
-        VariantInit(&v);
-        CHECK(IWbemQualifierSet_Get(qs, L"customqual", 0, &v, NULL) == S_OK && V_I4(&v) == 7);
-        CHECK(IWbemQualifierSet_Delete(qs, L"CustomQual") == S_OK);
-        CHECK(IWbemQualifierSet_Get(qs, L"CustomQual", 0, &v, NULL) == WBEM_E_NOT_FOUND);
+        CHECK(IWbemQualifierSet_Put(qs, L"CustomQual", &v, WBEM_FLAVOR_ORIGIN_LOCAL) == S_OK);
+        BSTR q_local = SysAllocString(L"byref-qual");
+        VARIANT qref; VariantInit(&qref);
+        V_VT(&qref) = VT_BSTR | VT_BYREF; V_BSTRREF(&qref) = &q_local;
+        CHECK(IWbemQualifierSet_Put(qs, L"ByRefQual", &qref, WBEM_FLAVOR_ORIGIN_LOCAL) == S_OK);
+        SysFreeString(q_local); q_local = NULL;
         IWbemQualifierSet_Release(qs);
+
+        /* Re-fetch QualifierSet: mutations must persist (L4) and WBEM_FLAG_LOCAL_ONLY must filter (M1) */
+        qs = NULL;
+        CHECK(IWbemClassObject_GetQualifierSet(disk, &qs) == S_OK && qs);
+        if (qs) {
+            VariantInit(&v);
+            CHECK(IWbemQualifierSet_Get(qs, L"customqual", 0, &v, NULL) == S_OK && V_I4(&v) == 7);
+            CHECK(IWbemQualifierSet_Get(qs, L"ByRefQual", 0, &v, NULL) == S_OK && V_VT(&v) == VT_BSTR && !wcscmp(V_BSTR(&v), L"byref-qual"));
+            VariantClear(&v);
+            SAFEARRAY *lnames = NULL;
+            CHECK(IWbemQualifierSet_GetNames(qs, WBEM_FLAG_LOCAL_ONLY, &lnames) == S_OK && lnames);
+            if (lnames) {
+                LONG lb = 0, ub = -1;
+                SafeArrayGetLBound(lnames, 1, &lb); SafeArrayGetUBound(lnames, 1, &ub);
+                CHECK(ub - lb + 1 == 2); /* only CustomQual + ByRefQual, NOT propagated dynamic/provider */
+                SafeArrayDestroy(lnames);
+            }
+            CHECK(IWbemQualifierSet_BeginEnumeration(qs, WBEM_FLAG_LOCAL_ONLY) == S_OK);
+            BSTR qn = NULL; int lcnt = 0;
+            while (IWbemQualifierSet_Next(qs, 0, &qn, &v, NULL) == S_OK) { SysFreeString(qn); VariantClear(&v); lcnt++; }
+            CHECK(lcnt == 2);
+            CHECK(IWbemQualifierSet_EndEnumeration(qs) == S_OK);
+            CHECK(IWbemQualifierSet_Delete(qs, L"CustomQual") == S_OK);
+            CHECK(IWbemQualifierSet_Delete(qs, L"ByRefQual") == S_OK);
+            CHECK(IWbemQualifierSet_Get(qs, L"CustomQual", 0, &v, NULL) == WBEM_E_NOT_FOUND);
+            IWbemQualifierSet_Release(qs);
+        }
     }
 
     /* GetPropertyQualifierSet: CIMTYPE + key */
@@ -252,7 +320,8 @@ static void test_qualifiers_and_object_access(IWbemServices *svc)
         CHECK(IWbemObjectAccess_GetPropertyHandle(acc, L"DeviceID", &ct, &h_dev) == S_OK && ct == CIM_STRING && h_dev > 0);
         CHECK(IWbemObjectAccess_GetPropertyHandle(acc, L"DriveType", &ct, &h_dt) == S_OK && ct == CIM_UINT32 && h_dt > 0);
         CHECK(IWbemObjectAccess_GetPropertyHandle(acc, L"Size", &ct, &h_sz) == S_OK && ct == CIM_UINT64 && h_sz > 0);
-        CHECK(IWbemObjectAccess_GetPropertyHandle(acc, L"NoSuch", &ct, &h_dev) == WBEM_E_NOT_FOUND);
+        LONG h_bad = 0;
+        CHECK(IWbemObjectAccess_GetPropertyHandle(acc, L"NoSuch", &ct, &h_bad) == WBEM_E_NOT_FOUND);
 
         BSTR info_name = NULL; CIMTYPE info_ct = 0;
         CHECK(IWbemObjectAccess_GetPropertyInfoByHandle(acc, h_dt, &info_name, &info_ct) == S_OK && info_ct == CIM_UINT32 && !wcscmp(info_name, L"DriveType"));
@@ -297,21 +366,82 @@ static void test_qualifiers_and_object_access(IWbemServices *svc)
     CHECK(IWbemClassObject_SpawnInstance(disk, 0, &inst) == S_OK && inst);
     if (inst) {
         CHECK(IWbemClassObject_CompareTo(disk, 0, inst) == WBEM_S_SAME);
+        /* M3: CIM_REAL32 ReadDWORD/WriteDWORD, type-mismatch rejection, Delete handle stability */
+        V_VT(&v) = VT_BSTR; V_BSTR(&v) = SysAllocString(L"not-a-uint32");
+        CHECK(IWbemClassObject_Put(inst, L"DriveType", 0, &v, 0) == WBEM_E_TYPE_MISMATCH);
+        VariantClear(&v);
+        CHECK(IWbemClassObject_Get(inst, L"DriveType", 0, &v, NULL, NULL) == S_OK && V_VT(&v) == VT_I4 && V_I4(&v) == 5);
+
+        V_VT(&v) = VT_R4; V_R4(&v) = 3.5f;
+        CHECK(IWbemClassObject_Put(inst, L"TempF", 0, &v, CIM_REAL32) == S_OK);
+        V_VT(&v) = VT_I4; V_I4(&v) = 111;
+        CHECK(IWbemClassObject_Put(inst, L"PropA", 0, &v, CIM_UINT32) == S_OK);
+        V_VT(&v) = VT_I4; V_I4(&v) = 777;
+        CHECK(IWbemClassObject_Put(inst, L"PropB", 0, &v, CIM_UINT32) == S_OK);
+
+        IWbemObjectAccess *iacc = NULL;
+        CHECK(IWbemClassObject_QueryInterface(inst, &IID_IWbemObjectAccess, (void **)&iacc) == S_OK && iacc);
+        if (iacc) {
+            LONG h_f = 0, h_a = 0, h_b = 0; CIMTYPE f_ct = 0;
+            CHECK(IWbemObjectAccess_GetPropertyHandle(iacc, L"TempF", &f_ct, &h_f) == S_OK && f_ct == CIM_REAL32);
+            CHECK(IWbemObjectAccess_GetPropertyHandle(iacc, L"PropA", NULL, &h_a) == S_OK);
+            CHECK(IWbemObjectAccess_GetPropertyHandle(iacc, L"PropB", NULL, &h_b) == S_OK);
+
+            DWORD fbits = 0, expect_bits = 0;
+            float f_in = 3.5f, f_new = 7.25f;
+            memcpy(&expect_bits, &f_in, 4);
+            CHECK(IWbemObjectAccess_ReadDWORD(iacc, h_f, &fbits) == S_OK && fbits == expect_bits);
+            memcpy(&fbits, &f_new, 4);
+            CHECK(IWbemObjectAccess_WriteDWORD(iacc, h_f, fbits) == S_OK);
+            CHECK(IWbemClassObject_Get(inst, L"TempF", 0, &v, NULL, NULL) == S_OK && V_VT(&v) == VT_R4 && V_R4(&v) == 7.25f);
+
+            /* L4: GetObjectText prints float properly */
+            BSTR otxt = NULL;
+            CHECK(IWbemClassObject_GetObjectText(inst, 0, &otxt) == S_OK && otxt && wcsstr(otxt, L"TempF = 7.25;") != NULL);
+            if (otxt) SysFreeString(otxt);
+
+            /* M3: Delete(PropA) must NOT shift h_b and must invalidate h_a */
+            CHECK(IWbemClassObject_Delete(inst, L"PropA") == S_OK);
+            DWORD vb = 0;
+            CHECK(IWbemObjectAccess_ReadDWORD(iacc, h_a, &vb) == WBEM_E_INVALID_HANDLE_REQUEST);
+            CHECK(IWbemObjectAccess_ReadDWORD(iacc, h_b, &vb) == S_OK && vb == 777);
+            CHECK(IWbemClassObject_Delete(inst, L"PropB") == S_OK);
+            CHECK(IWbemClassObject_Delete(inst, L"TempF") == S_OK);
+            IWbemObjectAccess_Release(iacc);
+        }
+
+        /* L3: CompareTo checks extra properties on other and float/byte differences */
         V_VT(&v) = VT_BSTR; V_BSTR(&v) = SysAllocString(L"CustomVal");
         CHECK(IWbemClassObject_Put(inst, L"ExtraProp", 0, &v, CIM_STRING) == S_OK);
         VariantClear(&v);
+        CHECK(IWbemClassObject_CompareTo(disk, 0, inst) == WBEM_S_DIFFERENT);
         CHECK(IWbemClassObject_Get(inst, L"ExtraProp", 0, &v, NULL, NULL) == S_OK && !wcscmp(V_BSTR(&v), L"CustomVal"));
         VariantClear(&v);
         CHECK(IWbemClassObject_Get(disk, L"ExtraProp", 0, &v, NULL, NULL) == WBEM_E_NOT_FOUND); /* parent unchanged */
         CHECK(IWbemClassObject_Delete(inst, L"ExtraProp") == S_OK);
         CHECK(IWbemClassObject_Delete(inst, L"ExtraProp") == WBEM_E_NOT_FOUND);
         CHECK(IWbemClassObject_Delete(inst, L"__CLASS") == WBEM_E_SYSTEM_PROPERTY);
+
+        /* L4: BeginEnumeration(WBEM_FLAG_SYSTEM_ONLY) enumerates system properties */
+        CHECK(IWbemClassObject_BeginEnumeration(inst, WBEM_FLAG_SYSTEM_ONLY) == S_OK);
+        BSTR sname = NULL; int scnt = 0;
+        while (IWbemClassObject_Next(inst, 0, &sname, &v, NULL, NULL) == S_OK) {
+            CHECK(sname && sname[0] == L'_' && sname[1] == L'_');
+            SysFreeString(sname); sname = NULL;
+            VariantClear(&v);
+            scnt++;
+        }
+        CHECK(scnt == 10);
+        CHECK(IWbemClassObject_EndEnumeration(inst) == S_OK);
         IWbemClassObject_Release(inst);
     }
     CHECK(IWbemClassObject_SpawnDerivedClass(disk, 0, &derived) == S_OK && derived);
     if (derived) {
         CHECK(IWbemClassObject_Get(derived, L"__GENUS", 0, &v, NULL, NULL) == S_OK && V_I4(&v) == WBEM_GENUS_CLASS);
         CHECK(IWbemClassObject_InheritsFrom(derived, L"Win32_LogicalDisk") == S_OK);
+        BSTR dtxt = NULL;
+        CHECK(IWbemClassObject_GetObjectText(derived, 0, &dtxt) == S_OK && dtxt && wcsstr(dtxt, L"class Win32_LogicalDisk") != NULL);
+        if (dtxt) SysFreeString(dtxt);
         IWbemClassObject_Release(derived);
     }
 
@@ -365,10 +495,47 @@ static void test_async_and_call_result(IWbemServices *svc)
 
     BSTR badpath = SysAllocString(L"Win32_LogicalDisk.DeviceID=\"Z:\"");
     TestSink *s4 = sink_new();
-    CHECK(IWbemServices_GetObjectAsync(svc, badpath, 0, NULL, &s4->iface) == S_OK);
-    CHECK(s4->indicated == 0 && s4->completed == 1 && s4->final_hr == WBEM_E_NOT_FOUND);
+    CHECK(IWbemServices_GetObjectAsync(svc, badpath, WBEM_FLAG_SEND_STATUS, NULL, &s4->iface) == S_OK);
+    CHECK(s4->indicated == 0 && s4->progress_count == 0 && s4->completed == 1 && s4->final_hr == WBEM_E_NOT_FOUND);
     IWbemObjectSink_Release(&s4->iface);
+
+    /* L4: failed semisync GetObject -> GetResultString returns failure, not S_OK */
+    {
+        IWbemCallResult *cr_fail = NULL;
+        CHECK(IWbemServices_GetObject(svc, badpath, WBEM_FLAG_RETURN_IMMEDIATELY, NULL, NULL, &cr_fail) == S_OK && cr_fail);
+        if (cr_fail) {
+            BSTR rs = (BSTR)1;
+            CHECK(IWbemCallResult_GetResultString(cr_fail, WBEM_INFINITE, &rs) == WBEM_E_NOT_FOUND && rs == NULL);
+            IWbemCallResult_Release(cr_fail);
+        }
+    }
     SysFreeString(badpath);
+
+    /* H4: sink releasing caller's last ref to IWbemServices inside Indicate must not UAF */
+    {
+        IWbemServices *ephemeral = NULL;
+        BSTR c2ns = SysAllocString(L"root\\cimv2");
+        CHECK(IWbemServices_OpenNamespace(svc, c2ns, 0, NULL, &ephemeral, NULL) == S_OK && ephemeral);
+        SysFreeString(c2ns);
+        if (ephemeral) {
+            TestSink *srel = sink_new();
+            srel->release_svc = ephemeral;
+            CHECK(IWbemServices_ExecQueryAsync(ephemeral, wql, q, 0, NULL, &srel->iface) == S_OK);
+            CHECK(srel->indicated >= 1 && srel->completed == 1 && srel->final_hr == S_OK);
+            IWbemObjectSink_Release(&srel->iface);
+        }
+    }
+
+    /* L4: OpenNamespace validation */
+    {
+        IWbemServices *bad_ns_svc = NULL;
+        BSTR empty_ns = SysAllocString(L"");
+        BSTR nope_ns = SysAllocString(L"root\\NoSuchNamespace");
+        CHECK(IWbemServices_OpenNamespace(svc, NULL, 0, NULL, &bad_ns_svc, NULL) == WBEM_E_INVALID_PARAMETER);
+        CHECK(IWbemServices_OpenNamespace(svc, empty_ns, 0, NULL, &bad_ns_svc, NULL) == WBEM_E_INVALID_PARAMETER);
+        CHECK(IWbemServices_OpenNamespace(svc, nope_ns, 0, NULL, &bad_ns_svc, NULL) == WBEM_E_INVALID_NAMESPACE && !bad_ns_svc);
+        SysFreeString(empty_ns); SysFreeString(nope_ns);
+    }
 
     /* CancelAsyncCall from inside Indicate */
     TestSink *s5 = sink_new();
@@ -403,7 +570,7 @@ static void test_async_and_call_result(IWbemServices *svc)
         SysFreeString(rs);
         IWbemCallResult_Release(cr);
     }
-    BSTR ns = SysAllocString(L"cimv2");
+    BSTR ns = SysAllocString(L"root\\cimv2");
     cr = NULL;
     CHECK(IWbemServices_OpenNamespace(svc, ns, WBEM_FLAG_RETURN_IMMEDIATELY, NULL, NULL, &cr) == S_OK && cr);
     if (cr) {
@@ -464,16 +631,24 @@ static void test_refresher(IWbemServices *svc)
             CHECK(IWbemConfigureRefresher_AddObjectByTemplate(cfg, svc, disk, 0, NULL, &tmpl_out, &id_tmpl) == S_OK && tmpl_out && id_tmpl > 0);
         }
 
-        IWbemHiPerfEnum *he = NULL; LONG id_enum = 0;
+        IWbemHiPerfEnum *he = NULL, *bad_he = NULL; LONG id_enum = 0, bad_id = 0;
         CHECK(IWbemConfigureRefresher_AddEnum(cfg, svc, L"Win32_Processor", 0, NULL, &he, &id_enum) == S_OK && he && id_enum > 0);
-        CHECK(IWbemConfigureRefresher_AddEnum(cfg, svc, L"Win32_NoSuchClass", 0, NULL, &he, &id_enum) == WBEM_E_INVALID_CLASS);
+        CHECK(IWbemConfigureRefresher_AddEnum(cfg, svc, L"Win32_NoSuchClass", 0, NULL, &bad_he, &bad_id) == WBEM_E_INVALID_CLASS && !bad_he);
 
-        /* Nested refresher + self-cycle rejection */
-        CHECK(IWbemConfigureRefresher_AddRefresher(cfg, ref, 0, &id_enum) == WBEM_E_INVALID_PARAMETER);
+        /* Nested refresher + direct & indirect cycle safety (H4) */
+        CHECK(IWbemConfigureRefresher_AddRefresher(cfg, ref, 0, &bad_id) == WBEM_E_INVALID_PARAMETER);
         IWbemRefresher *child = NULL; LONG id_child = 0;
         CHECK(CoCreateInstance(&CLSID_WbemRefresher_t, NULL, CLSCTX_INPROC_SERVER, &IID_IWbemRefresher, (void **)&child) == S_OK && child);
         if (child) {
             CHECK(IWbemConfigureRefresher_AddRefresher(cfg, child, 0, &id_child) == S_OK && id_child > 0);
+            IWbemConfigureRefresher *child_cfg = NULL; LONG id_back = 0;
+            CHECK(IWbemRefresher_QueryInterface(child, &IID_IWbemConfigureRefresher, (void **)&child_cfg) == S_OK && child_cfg);
+            if (child_cfg) {
+                CHECK(IWbemConfigureRefresher_AddRefresher(child_cfg, ref, 0, &id_back) == S_OK && id_back > 0);
+                CHECK(IWbemRefresher_Refresh(ref, WBEM_FLAG_REFRESH_AUTO_RECONNECT) == S_OK); /* must not recurse infinitely */
+                CHECK(IWbemConfigureRefresher_Remove(child_cfg, id_back, 0) == S_OK);
+                IWbemConfigureRefresher_Release(child_cfg);
+            }
         }
 
         CHECK(IWbemRefresher_Refresh(ref, 99) == WBEM_E_INVALID_PARAMETER);
@@ -587,6 +762,48 @@ static void test_wmiutils(void)
         len = 256; CHECK(IWbemPath_GetText(path, WBEMPATH_GET_SERVER_TOO, &len, buf) == S_OK && !wcscmp(buf, L"\\\\.\\root\\wmi:Win32_BIOS"));
         CHECK(IWbemPath_DeleteClassPart(path, 0) == S_OK);
         len = 256; CHECK(IWbemPath_GetText(path, WBEMPATH_GET_SERVER_TOO, &len, buf) == S_OK && !wcscmp(buf, L"\\\\.\\root\\wmi"));
+        /* H3: relative instance paths with backslashes inside quoted key values */
+        CHECK(IWbemPath_SetText(path, WBEMPATH_CREATE_ACCEPT_ALL, L"Win32_DiskDrive.DeviceID=\"\\\\\\\\.\\\\PHYSICALDRIVE0\"") == S_OK);
+        nsc = 99; CHECK(IWbemPath_GetNamespaceCount(path, &nsc) == S_OK && nsc == 0);
+        len = 256; CHECK(IWbemPath_GetClassName(path, &len, buf) == S_OK && !wcscmp(buf, L"Win32_DiskDrive"));
+        {
+            IWbemPathKeyList *dkl = NULL;
+            CHECK(IWbemPath_GetKeyList(path, &dkl) == S_OK && dkl);
+            if (dkl) {
+                WCHAR kn[64], kv[64]; ULONG knl = 64, kvl = sizeof kv, cim = 0;
+                CHECK(IWbemPathKeyList_GetKey(dkl, 0, 0, &knl, kn, &kvl, kv, &cim) == S_OK && !wcscmp(kn, L"DeviceID") && !wcscmp(kv, L"\\\\.\\PHYSICALDRIVE0"));
+                IWbemPathKeyList_Release(dkl);
+            }
+        }
+        CHECK(IWbemPath_SetText(path, WBEMPATH_CREATE_ACCEPT_ALL, L"\\\\server:Win32_Foo") == WBEM_E_INVALID_PARAMETER);
+
+        /* M6 + N4 + N5: invalid numeric keys, 64-bit & signed keys, 1B/2B GetKey, empty GetClassName */
+        CHECK(IWbemPath_SetText(path, WBEMPATH_CREATE_ACCEPT_ALL, L"Win32_Disk.Id=abc") == WBEM_E_INVALID_PARAMETER);
+        CHECK(IWbemPath_SetText(path, WBEMPATH_CREATE_ACCEPT_ALL, L"Win32_Disk.DeviceID=C:") == WBEM_E_INVALID_PARAMETER);
+        CHECK(IWbemPath_SetScopeFromText(path, 0, L".k=1") == WBEM_E_INVALID_PARAMETER);
+        CHECK(IWbemPath_SetText(path, WBEMPATH_CREATE_ACCEPT_ALL, L"Win32_Test.Big=5000000000,Neg=-42") == S_OK);
+        len = 256; CHECK(IWbemPath_GetText(path, WBEMPATH_GET_RELATIVE_ONLY, &len, buf) == S_OK && !wcscmp(buf, L"Win32_Test.Big=5000000000,Neg=-42"));
+        {
+            IWbemPathKeyList *nkl = NULL;
+            CHECK(IWbemPath_GetKeyList(path, &nkl) == S_OK && nkl);
+            if (nkl) {
+                ULONGLONG big = 0; LONG neg = 0; ULONG vlen = 8, cim = 0;
+                CHECK(IWbemPathKeyList_GetKey(nkl, 0, 0, NULL, NULL, &vlen, &big, &cim) == S_OK && vlen == 8 && cim == CIM_UINT64 && big == 5000000000ULL);
+                vlen = 4;
+                CHECK(IWbemPathKeyList_GetKey(nkl, 1, 0, NULL, NULL, &vlen, &neg, &cim) == S_OK && vlen == 4 && cim == CIM_SINT32 && neg == -42);
+                signed char s8 = -5, s8_out = 0; SHORT s16 = -300, s16_out = 0;
+                CHECK(IWbemPathKeyList_SetKey(nkl, L"B8", 0, CIM_SINT8, &s8) == S_OK);
+                CHECK(IWbemPathKeyList_SetKey(nkl, L"S16", 0, CIM_SINT16, &s16) == S_OK);
+                vlen = 1; CHECK(IWbemPathKeyList_GetKey(nkl, 2, 0, NULL, NULL, &vlen, &s8_out, &cim) == S_OK && vlen == 1 && s8_out == -5);
+                vlen = 2; CHECK(IWbemPathKeyList_GetKey(nkl, 3, 0, NULL, NULL, &vlen, &s16_out, &cim) == S_OK && vlen == 2 && s16_out == -300);
+                IWbemPathKeyList_Release(nkl);
+            }
+        }
+        CHECK(IWbemPath_DeleteClassPart(path, 0) == S_OK);
+        len = 256; CHECK(IWbemPath_GetClassName(path, &len, buf) == WBEM_E_INVALID_OBJECT_PATH);
+        CHECK(IWbemPath_SetServer(path, NULL) == S_OK);
+        len = 16; CHECK(IWbemPath_GetServer(path, &len, NULL) == WBEM_E_INVALID_PARAMETER);
+
         IWbemPath_Release(path);
     }
 
@@ -604,6 +821,21 @@ static void test_wmiutils(void)
 }
 
 /* ------------------------------------------------------------------ 6. wbemdisp (SWbemLocator, IDispatch, WinMGMTS) */
+
+typedef struct { ISWbemObject iface; LONG refs; } ForeignSWbemObj;
+static HRESULT WINAPI fso_qi(ISWbemObject *iface, REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IDispatch) || IsEqualIID(iid, &IID_ISWbemObject)) {
+        *out = iface;
+        ISWbemObject_AddRef(iface);
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI fso_addref(ISWbemObject *iface) { return (ULONG)InterlockedIncrement(&((ForeignSWbemObj *)iface)->refs); }
+static ULONG WINAPI fso_release(ISWbemObject *iface) { return (ULONG)InterlockedDecrement(&((ForeignSWbemObj *)iface)->refs); }
 
 static void test_wbemdisp(void)
 {
@@ -732,7 +964,7 @@ static void test_wbemdisp(void)
             ISWbemServices_Release(svc);
         }
 
-        /* Late-bound IDispatch::Invoke on SWbemLocator::ConnectServer */
+        /* Late-bound IDispatch::Invoke on SWbemLocator::ConnectServer (multi-arg reversed rgvarg, L6) */
         LPOLESTR cs_name = L"ConnectServer";
         DISPID cs_id = -1;
         CHECK(ISWbemLocator_GetIDsOfNames(loc, &IID_NULL_t, &cs_name, 1, 0, &cs_id) == S_OK && cs_id == 1);
@@ -742,10 +974,56 @@ static void test_wbemdisp(void)
         CHECK(V_VT(&svcv) == VT_DISPATCH && V_DISPATCH(&svcv) != NULL);
         VariantClear(&svcv);
 
+        /* Multi-arg ConnectServer(".", "root\\cimv2") in reverse rgvarg order */
+        VARIANT cs_args[2];
+        VariantInit(&cs_args[0]); VariantInit(&cs_args[1]);
+        V_VT(&cs_args[0]) = VT_BSTR; V_BSTR(&cs_args[0]) = SysAllocString(L"root\\cimv2");
+        V_VT(&cs_args[1]) = VT_BSTR; V_BSTR(&cs_args[1]) = SysAllocString(L".");
+        DISPPARAMS cs_dp = { cs_args, NULL, 2, 0 };
+        CHECK(ISWbemLocator_Invoke(loc, cs_id, &IID_NULL_t, 0, DISPATCH_METHOD, &cs_dp, &svcv, NULL, NULL) == S_OK);
+        CHECK(V_VT(&svcv) == VT_DISPATCH && V_DISPATCH(&svcv) != NULL);
+        VariantClear(&cs_args[0]); VariantClear(&cs_args[1]);
+        VariantClear(&svcv);
+
+        /* L2: SWbemNamedValueSet COM identity (must NOT hand out inner IWbemContext directly) + M5 PROPERTYPUT VT_BYREF & NULL rgvarg */
+        {
+            ISWbemNamedValueSet *nvs2 = NULL;
+            CHECK(CoCreateInstance(&CLSID_SWbemNamedValueSet_t, NULL, CLSCTX_INPROC_SERVER, &IID_ISWbemNamedValueSet, (void **)&nvs2) == S_OK && nvs2);
+            if (nvs2) {
+                IWbemContext *inner_ctx = NULL;
+                CHECK(ISWbemNamedValueSet_QueryInterface(nvs2, &IID_IWbemContext, (void **)&inner_ctx) == E_NOINTERFACE && !inner_ctx);
+                BSTR kn = SysAllocString(L"TestNV");
+                VARIANT initv; VariantInit(&initv); V_VT(&initv) = VT_I4; V_I4(&initv) = 1;
+                ISWbemNamedValue *nv = NULL;
+                CHECK(ISWbemNamedValueSet_Add(nvs2, kn, &initv, 0, &nv) == S_OK && nv);
+                if (nv) {
+                    DISPPARAMS bad_put = { NULL, NULL, 1, 0 };
+                    CHECK(ISWbemNamedValue_Invoke(nv, DISPID_VALUE, &IID_NULL_t, 0, DISPATCH_PROPERTYPUT, &bad_put, NULL, NULL, NULL) == E_INVALIDARG);
+                    BSTR local_s = SysAllocString(L"nv-byref");
+                    VARIANT bref; VariantInit(&bref); V_VT(&bref) = VT_BSTR | VT_BYREF; V_BSTRREF(&bref) = &local_s;
+                    DISPPARAMS put_dp = { &bref, NULL, 1, 0 };
+                    CHECK(ISWbemNamedValue_Invoke(nv, DISPID_VALUE, &IID_NULL_t, 0, DISPATCH_PROPERTYPUT, &put_dp, NULL, NULL, NULL) == S_OK);
+                    SysFreeString(local_s); local_s = NULL;
+                    VARIANT got; VariantInit(&got);
+                    CHECK(ISWbemNamedValue_get_Value(nv, &got) == S_OK && V_VT(&got) == VT_BSTR && !wcscmp(V_BSTR(&got), L"nv-byref"));
+                    VariantClear(&got);
+                    ISWbemNamedValue_Release(nv);
+                }
+                /* Passing SWbemNamedValueSet as IDispatch context to ConnectServer still unwraps safely */
+                ISWbemServices *svc_ctx = NULL;
+                BSTR bns = SysAllocString(L"root\\cimv2");
+                CHECK(ISWbemLocator_ConnectServer(loc, NULL, bns, NULL, NULL, NULL, NULL, 0, (IDispatch *)nvs2, &svc_ctx) == S_OK && svc_ctx);
+                if (svc_ctx) ISWbemServices_Release(svc_ctx);
+                SysFreeString(bns);
+                SysFreeString(kn);
+                ISWbemNamedValueSet_Release(nvs2);
+            }
+        }
+
         ISWbemLocator_Release(loc);
     }
 
-    /* WinMGMTS moniker via CoGetObject */
+    /* WinMGMTS moniker via CoGetObject (+ L5 [locale=...] and leading '!' + H3 backslash in quoted key) */
     ISWbemServices *msvc = NULL;
     CHECK(CoGetObject(L"winmgmts:\\\\.\\root\\cimv2", NULL, &IID_ISWbemServices, (void **)&msvc) == S_OK && msvc);
     if (msvc) {
@@ -760,6 +1038,12 @@ static void test_wbemdisp(void)
         SysFreeString(cls);
         ISWbemServices_Release(msvc);
     }
+    msvc = NULL;
+    CHECK(CoGetObject(L"winmgmts:[locale=ms_409]!\\\\.\\root\\cimv2", NULL, &IID_ISWbemServices, (void **)&msvc) == S_OK && msvc);
+    if (msvc) ISWbemServices_Release(msvc);
+    msvc = NULL;
+    CHECK(CoGetObject(L"winmgmts:!\\\\.\\root\\cimv2", NULL, &IID_ISWbemServices, (void **)&msvc) == S_OK && msvc);
+    if (msvc) ISWbemServices_Release(msvc);
 
     IDispatch *mdisk = NULL;
     CHECK(CoGetObject(L"winmgmts:{impersonationLevel=impersonate}!\\\\.\\root\\cimv2:Win32_LogicalDisk.DeviceID=\"C:\"", NULL, &IID_IDispatch, (void **)&mdisk) == S_OK && mdisk);
@@ -770,6 +1054,79 @@ static void test_wbemdisp(void)
         CHECK(IDispatch_Invoke(mdisk, did, &IID_NULL_t, 0, DISPATCH_PROPERTYGET, &dp, &res, NULL, NULL) == S_OK);
         CHECK(V_VT(&res) == VT_BSTR && !wcscmp(V_BSTR(&res), L"C:"));
         VariantClear(&res);
+
+        /* M5: dynamic property PROPERTYPUT with NULL rgvarg + VT_BYREF */
+        DISPPARAMS bad_put = { NULL, NULL, 1, 0 };
+        CHECK(IDispatch_Invoke(mdisk, did, &IID_NULL_t, 0, DISPATCH_PROPERTYPUT, &bad_put, NULL, NULL, NULL) == E_INVALIDARG);
+        BSTR new_dev = SysAllocString(L"D:");
+        VARIANT dev_ref; VariantInit(&dev_ref); V_VT(&dev_ref) = VT_BSTR | VT_BYREF; V_BSTRREF(&dev_ref) = &new_dev;
+        DISPPARAMS put_dp = { &dev_ref, NULL, 1, 0 };
+        CHECK(IDispatch_Invoke(mdisk, did, &IID_NULL_t, 0, DISPATCH_PROPERTYPUT, &put_dp, NULL, NULL, NULL) == S_OK);
+        SysFreeString(new_dev); new_dev = NULL;
+        CHECK(IDispatch_Invoke(mdisk, did, &IID_NULL_t, 0, DISPATCH_PROPERTYGET, &dp, &res, NULL, NULL) == S_OK);
+        CHECK(V_VT(&res) == VT_BSTR && !wcscmp(V_BSTR(&res), L"D:"));
+        VariantClear(&res);
+
+        /* H5: foreign COM object answering QI(IID_ISWbemObject) passed to SWbemObject::CompareTo_ must fail cleanly */
+        ISWbemObject *so = NULL;
+        CHECK(IDispatch_QueryInterface(mdisk, &IID_ISWbemObject, (void **)&so) == S_OK && so);
+        if (so) {
+            ISWbemObjectVtbl fvt;
+            memset(&fvt, 0, sizeof fvt);
+            fvt.QueryInterface = fso_qi;
+            fvt.AddRef = fso_addref;
+            fvt.Release = fso_release;
+            ForeignSWbemObj foreign_so = { { &fvt }, 1 };
+            VARIANT_BOOL same = VARIANT_TRUE;
+            CHECK(ISWbemObject_CompareTo_(so, (IDispatch *)&foreign_so.iface, 0, &same) == E_INVALIDARG);
+            CHECK(foreign_so.refs == 1);
+
+            /* L6: SWbemObject::CompareTo_ via Invoke */
+            LPOLESTR cmp_name = L"CompareTo_"; DISPID cmp_id = -1;
+            CHECK(ISWbemObject_GetIDsOfNames(so, &IID_NULL_t, &cmp_name, 1, 0, &cmp_id) == S_OK && cmp_id == 19);
+            VARIANT cmp_arg; VariantInit(&cmp_arg); V_VT(&cmp_arg) = VT_DISPATCH; V_DISPATCH(&cmp_arg) = mdisk;
+            DISPPARAMS cmp_dp = { &cmp_arg, NULL, 1, 0 };
+            CHECK(ISWbemObject_Invoke(so, cmp_id, &IID_NULL_t, 0, DISPATCH_METHOD, &cmp_dp, &res, NULL, NULL) == S_OK);
+            CHECK(V_VT(&res) == VT_BOOL && V_BOOL(&res) == VARIANT_TRUE);
+            VariantClear(&res);
+
+            /* L6: SWbemQualifierSet Add + Remove via Invoke */
+            ISWbemQualifierSet *sqs = NULL;
+            CHECK(ISWbemObject_get_Qualifiers_(so, &sqs) == S_OK && sqs);
+            if (sqs) {
+                LPOLESTR add_n = L"Add", rem_n = L"Remove"; DISPID add_id = -1, rem_id = -1;
+                CHECK(ISWbemQualifierSet_GetIDsOfNames(sqs, &IID_NULL_t, &add_n, 1, 0, &add_id) == S_OK && add_id == 2);
+                CHECK(ISWbemQualifierSet_GetIDsOfNames(sqs, &IID_NULL_t, &rem_n, 1, 0, &rem_id) == S_OK && rem_id == 3);
+                VARIANT qargs[2]; VariantInit(&qargs[0]); VariantInit(&qargs[1]);
+                V_VT(&qargs[0]) = VT_I4; V_I4(&qargs[0]) = 55;
+                V_VT(&qargs[1]) = VT_BSTR; V_BSTR(&qargs[1]) = SysAllocString(L"DispQual");
+                DISPPARAMS add_dp = { qargs, NULL, 2, 0 };
+                CHECK(ISWbemQualifierSet_Invoke(sqs, add_id, &IID_NULL_t, 0, DISPATCH_METHOD, &add_dp, &res, NULL, NULL) == S_OK);
+                CHECK(V_VT(&res) == VT_DISPATCH && V_DISPATCH(&res) != NULL);
+                VariantClear(&res);
+                DISPPARAMS rem_dp = { &qargs[1], NULL, 1, 0 };
+                CHECK(ISWbemQualifierSet_Invoke(sqs, rem_id, &IID_NULL_t, 0, DISPATCH_METHOD, &rem_dp, NULL, NULL, NULL) == S_OK);
+                VariantClear(&qargs[1]);
+                ISWbemQualifierSet_Release(sqs);
+            }
+
+            /* L6: SWbemObjectPath Invoke Locale/Authority PROPERTYPUT + PROPERTYGET */
+            ISWbemObjectPath *op = NULL;
+            CHECK(ISWbemObject_get_Path_(so, &op) == S_OK && op);
+            if (op) {
+                LPOLESTR loc_n = L"Locale"; DISPID loc_id = -1;
+                CHECK(ISWbemObjectPath_GetIDsOfNames(op, &IID_NULL_t, &loc_n, 1, 0, &loc_id) == S_OK && loc_id == 13);
+                VARIANT lv; VariantInit(&lv); V_VT(&lv) = VT_BSTR; V_BSTR(&lv) = SysAllocString(L"MS_409");
+                DISPPARAMS lput = { &lv, NULL, 1, 0 };
+                CHECK(ISWbemObjectPath_Invoke(op, loc_id, &IID_NULL_t, 0, DISPATCH_PROPERTYPUT, &lput, NULL, NULL, NULL) == S_OK);
+                VariantClear(&lv);
+                CHECK(ISWbemObjectPath_Invoke(op, loc_id, &IID_NULL_t, 0, DISPATCH_PROPERTYGET, &dp, &res, NULL, NULL) == S_OK);
+                CHECK(V_VT(&res) == VT_BSTR && !wcscmp(V_BSTR(&res), L"MS_409"));
+                VariantClear(&res);
+                ISWbemObjectPath_Release(op);
+            }
+            ISWbemObject_Release(so);
+        }
         IDispatch_Release(mdisk);
     }
 }
@@ -849,6 +1206,7 @@ static void test_wmi_dll(void)
     typedef ULONG (WINAPI *qgi_t)(HANDLE, void *);
     typedef ULONG (WINAPI *mof_t)(HANDLE, ULONG *, void **);
     typedef ULONG (WINAPI *enumg_t)(GUID *, ULONG *);
+    typedef ULONG (WINAPI *dev_a_t)(char *, ULONG, char *, ULONG);
     typedef ULONG (WINAPI *dev_t)(WCHAR *, ULONG, WCHAR *, ULONG);
     typedef void (WINAPI *freeb_t)(void *);
 
@@ -858,25 +1216,63 @@ static void test_wmi_dll(void)
     qgi_t pQueryGuidInfo = (qgi_t)(void *)GetProcAddress(wmi, "WmiQueryGuidInformation");
     mof_t pMofEnum = (mof_t)(void *)GetProcAddress(wmi, "WmiMofEnumerateResourcesW");
     enumg_t pEnumGuids = (enumg_t)(void *)GetProcAddress(wmi, "WmiEnumerateGuids");
+    dev_a_t pDevInstA = (dev_a_t)(void *)GetProcAddress(wmi, "WmiDevInstToInstanceNameA");
     dev_t pDevInstW = (dev_t)(void *)GetProcAddress(wmi, "WmiDevInstToInstanceNameW");
     freeb_t pFreeBuf = (freeb_t)(void *)GetProcAddress(wmi, "WmiFreeBuffer");
 
+    /* H1: consecutive WmiOpenBlock handles (both odd & even tags), validation, close, reopen */
     HANDLE bh = NULL;
     CHECK(pOpenBlock(NULL, 0, &bh) == ERROR_INVALID_PARAMETER);
-    CHECK(pOpenBlock(&g, 0, &bh) == ERROR_SUCCESS && bh != NULL);
+    HANDLE bhs[6] = { 0 };
     struct { ULONG size; BOOLEAN exp; BOOLEAN evonly; } gi = { 0 };
-    CHECK(pQueryGuidInfo(bh, &gi) == ERROR_SUCCESS && gi.size == sizeof gi);
+    for (int i = 0; i < 6; i++) {
+        CHECK(pOpenBlock(&g, 0, &bhs[i]) == ERROR_SUCCESS && bhs[i] != NULL);
+        memset(&gi, 0, sizeof gi);
+        CHECK(pQueryGuidInfo(bhs[i], &gi) == ERROR_SUCCESS && gi.size == sizeof gi);
+    }
+    bh = bhs[0];
     ULONG sz = 0;
-    CHECK(pQueryAll(bh, &sz, NULL) == ERROR_WMI_INSTANCE_NOT_FOUND);
+    CHECK(pQueryAll(bhs[1], &sz, NULL) == ERROR_WMI_INSTANCE_NOT_FOUND);
+#ifdef _WIN64
+    /* High-bit fabricated handle must be rejected on x64 */
+    CHECK(pQueryGuidInfo((HANDLE)((uintptr_t)bhs[0] | (1ULL << 40)), &gi) == ERROR_INVALID_HANDLE);
+    CHECK(pCloseBlock((HANDLE)((uintptr_t)bhs[0] | (1ULL << 40))) == ERROR_INVALID_HANDLE);
+#endif
+    for (int i = 0; i < 6; i++) {
+        CHECK(pCloseBlock(bhs[i]) == ERROR_SUCCESS);
+        CHECK(pCloseBlock(bhs[i]) == ERROR_INVALID_HANDLE);
+    }
+    /* Reopen after closing to confirm slots were freed cleanly */
+    for (int i = 0; i < 4; i++) {
+        CHECK(pOpenBlock(&g, 0, &bhs[i]) == ERROR_SUCCESS && bhs[i] != NULL);
+        CHECK(pQueryGuidInfo(bhs[i], &gi) == ERROR_SUCCESS);
+        CHECK(pCloseBlock(bhs[i]) == ERROR_SUCCESS);
+    }
+
     ULONG mcnt = 99; void *mres = (void *)(uintptr_t)1;
     CHECK(pMofEnum(NULL, &mcnt, &mres) == ERROR_SUCCESS && mcnt == 0 && mres == NULL);
     ULONG gcnt = 99;
     CHECK(pEnumGuids(NULL, &gcnt) == ERROR_SUCCESS && gcnt == 0);
-    WCHAR inst_out[64] = { 0 };
+
+    /* M7: WmiDevInstToInstanceNameA/W sizing query + insufficient buffer + NULL devinst */
+    SetLastError(0);
+    CHECK(pDevInstW(NULL, 0, L"PCI\\VEN_8086", 0) == 15 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    WCHAR inst_out[64] = L"UNTOUCHED";
+    SetLastError(0);
+    CHECK(pDevInstW(inst_out, 5, L"PCI\\VEN_8086", 0) == 15 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && !wcscmp(inst_out, L"UNTOUCHED"));
+    SetLastError(0);
+    CHECK(pDevInstW(inst_out, 64, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(pDevInstW(inst_out, 64, L"PCI\\VEN_8086", 0) == 15 && !wcscmp(inst_out, L"PCI\\VEN_8086_0"));
+
+    char inst_a[64] = "UNTOUCHED";
+    SetLastError(0);
+    CHECK(pDevInstA(NULL, 0, "PCI\\VEN_8086", 2) == 15 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    SetLastError(0);
+    CHECK(pDevInstA(inst_a, 4, "PCI\\VEN_8086", 2) == 15 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && !strcmp(inst_a, "UNTOUCHED"));
+    SetLastError(0);
+    CHECK(pDevInstA(inst_a, 64, NULL, 2) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(pDevInstA(inst_a, 64, "PCI\\VEN_8086", 2) == 15 && !strcmp(inst_a, "PCI\\VEN_8086_2"));
     pFreeBuf(NULL);
-    CHECK(pCloseBlock(bh) == ERROR_SUCCESS);
-    CHECK(pCloseBlock(bh) == ERROR_INVALID_HANDLE);
 
 #ifdef __i386__
     /* Verify exact stdcall stack cleanup on i386 for 64-bit TRACEHANDLE functions in wmi.dll! */

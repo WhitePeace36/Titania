@@ -482,4 +482,22 @@ inline HRESULT make_bstr_safearray(const std::vector<std::u16string> &items, SAF
     return S_OK;
 }
 
+/* Deep copy a VARIANT, dereferencing any VT_BYREF indirection safely. */
+inline HRESULT variant_copy_ind(VARIANT *dst, const VARIANT *src)
+{
+    if (!dst || !src) return E_INVALIDARG;
+    const VARIANT *cur = src;
+    for (int depth = 0; depth < 8 && cur->vt == (VT_VARIANT | VT_BYREF); depth++) {
+        if (!cur->pvarVal) return E_INVALIDARG;
+        cur = cur->pvarVal;
+    }
+    if (cur->vt == (VT_VARIANT | VT_BYREF)) return E_INVALIDARG;
+    if ((cur->vt & VT_BYREF) && !cur->byref) return E_INVALIDARG;
+    if (!(cur->vt & VT_BYREF)) return tt_VariantCopy(dst, cur);
+    typedef HRESULT (WINAPI *vci_t)(VARIANT *, const VARIANT *);
+    static void *vci_slot;
+    auto vci = (vci_t)tt_cached_builtin(&vci_slot, "oleaut32", "VariantCopyInd");
+    return vci ? vci(dst, cur) : E_FAIL;
+}
+
 } // namespace ttwmi

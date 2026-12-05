@@ -213,8 +213,8 @@ static uint32_t wmi_block_seq;
 static bool wmi_block_valid(HANDLE h)
 {
     uintptr_t v = (uintptr_t)h;
-    if (!v || v < 0x10000) return false;
-    uint32_t idx = (uint32_t)((v - 0x10000) & 0xFFFF);
+    if (!v || ((uint64_t)v >> 31) != 0) return false;
+    uint32_t idx = (uint32_t)(v & 0xFFFFu);
     uint32_t tag = (uint32_t)(v >> 16);
     return idx < MAX_WMI_BLOCKS && tag && __atomic_load_n(&wmi_block_tags[idx], __ATOMIC_ACQUIRE) == tag;
 }
@@ -227,7 +227,7 @@ static WINAPI ULONG tt_WmiOpenBlock(GUID *guid, ULONG access, HANDLE *handle)
     for (uint32_t i = 0; i < MAX_WMI_BLOCKS; i++) {
         uint32_t zero = 0;
         if (__atomic_compare_exchange_n(&wmi_block_tags[i], &zero, tag, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-            *handle = (HANDLE)(uintptr_t)(((uintptr_t)tag << 16) | (0x10000u + i));
+            *handle = (HANDLE)(uintptr_t)(((uintptr_t)tag << 16) | i);
             return ERROR_SUCCESS;
         }
     }
@@ -237,8 +237,8 @@ static WINAPI ULONG tt_WmiOpenBlock(GUID *guid, ULONG access, HANDLE *handle)
 static WINAPI ULONG tt_WmiCloseBlock(HANDLE h)
 {
     uintptr_t v = (uintptr_t)h;
-    if (!v || v < 0x10000) return ERROR_INVALID_HANDLE;
-    uint32_t idx = (uint32_t)((v - 0x10000) & 0xFFFF);
+    if (!v || ((uint64_t)v >> 31) != 0) return ERROR_INVALID_HANDLE;
+    uint32_t idx = (uint32_t)(v & 0xFFFFu);
     uint32_t tag = (uint32_t)(v >> 16);
     if (idx >= MAX_WMI_BLOCKS || !tag) return ERROR_INVALID_HANDLE;
     return __atomic_compare_exchange_n(&wmi_block_tags[idx], &tag, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)
@@ -339,19 +339,19 @@ static WINAPI ULONG tt_WmiSetSingleItemW(HANDLE h, const WCHAR *name, ULONG id, 
 }
 static WINAPI ULONG tt_WmiDevInstToInstanceNameA(char *out, ULONG out_len, char *devinst, ULONG idx)
 {
-    if (!devinst) return ERROR_INVALID_PARAMETER;
+    if (!devinst) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     char tmp[32]; int n = snprintf(tmp, sizeof tmp, "_%lu", (unsigned long)idx);
     size_t dl = strlen(devinst), need = dl + (size_t)n + 1;
-    if (!out || out_len < need) return ERROR_INSUFFICIENT_BUFFER;
+    if (!out || out_len < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (ULONG)need; }
     memcpy(out, devinst, dl); memcpy(out + dl, tmp, (size_t)n + 1);
     return (ULONG)need;
 }
 static WINAPI ULONG tt_WmiDevInstToInstanceNameW(WCHAR *out, ULONG out_len, WCHAR *devinst, ULONG idx)
 {
-    if (!devinst) return ERROR_INVALID_PARAMETER;
+    if (!devinst) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     char tmp[32]; int n = snprintf(tmp, sizeof tmp, "_%lu", (unsigned long)idx);
     size_t dl = tt_wcslen(devinst), need = dl + (size_t)n + 1;
-    if (!out || out_len < need) return ERROR_INSUFFICIENT_BUFFER;
+    if (!out || out_len < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (ULONG)need; }
     memcpy(out, devinst, dl * sizeof(WCHAR));
     for (int i = 0; i <= n; i++) out[dl + (size_t)i] = (WCHAR)tmp[i];
     return (ULONG)need;

@@ -120,6 +120,8 @@ static HRESULT WINAPI nm_isequal(IMoniker *m, IMoniker *o)
     return o && o->lpVtbl == m->lpVtbl && !lstrcmpW(((name_moniker *)m)->name, ((name_moniker *)o)->name) ? S_OK : S_FALSE;
 }
 static HRESULT WINAPI nm_fail() { return E_NOTIMPL; }
+static HRESULT WINAPI nm_issys_ptr(IMoniker *m, DWORD *out)
+{ (void)m; if (!out) return E_POINTER; *out = MKSYS_POINTERMONIKER; return S_OK; }
 static IMonikerVtbl nm_vt;
 static void nm_init(name_moniker *m, const WCHAR *name)
 {
@@ -466,6 +468,42 @@ static void test_server_helpers(void)
     CHECK_HR(CoGetObject(L"winmgmts:\\\\.\\root\\nothing", NULL, &IID_IUnknown, (void **)&made), (HRESULT)0x8004100E);
     CHECK_HR(CoGetObject(L"nosuchmoniker:foo", NULL, &IID_IUnknown, (void **)&made), MK_E_SYNTAX);
     CHECK_HR(CoGetObject(L"new:{6D1F4A66-3C2B-4E59-9A1E-2B7C5D9E0F11}", NULL, &IID_IUnknown, NULL), E_POINTER);
+
+    /* CoGetObject M2 regressions: Elevation: stripped for non-new: monikers + BIND_OPTS validated */
+    made = NULL;
+    CHECK_HR(CoGetObject(L"Elevation:Administrator!winmgmts:\\\\.\\root\\cimv2", NULL, &IID_IUnknown, (void **)&made), S_OK);
+    CHECK(made != NULL);
+    if (made) IUnknown_Release(made);
+    BIND_OPTS bad_bo = { 9999, 0, 0, 0 };
+    made = NULL;
+    CHECK_HR(CoGetObject(L"winmgmts:\\\\.\\root\\cimv2", &bad_bo, &IID_IUnknown, (void **)&made), E_INVALIDARG);
+    BIND_OPTS ok_bo = { sizeof(BIND_OPTS), 0, STGM_READ, 0 };
+    made = NULL;
+    CHECK_HR(CoGetObject(L"winmgmts:\\\\.\\root\\cimv2", &ok_bo, &IID_IUnknown, (void **)&made), S_OK);
+    CHECK(made != NULL);
+    if (made) IUnknown_Release(made);
+
+    /* PointerMoniker H5 + L5 regressions: foreign IMoniker claiming MKSYS_POINTERMONIKER & anti-moniker cancellation */
+    {
+        IMoniker *pm1 = NULL, *pm2 = NULL, *anti = NULL, *comp = (IMoniker *)1;
+        CHECK_HR(CreatePointerMoniker(&outer_obj, &pm1), S_OK);
+        CHECK_HR(CreatePointerMoniker(&outer_obj, &pm2), S_OK);
+        CHECK_HR(IMoniker_IsEqual(pm1, pm2), S_OK);
+
+        name_moniker fake_pm;
+        nm_init(&fake_pm, L"fake");
+        IMonikerVtbl fake_vt = nm_vt;
+        fake_vt.IsSystemMoniker = nm_issys_ptr;
+        fake_pm.iface.lpVtbl = &fake_vt;
+        CHECK_HR(IMoniker_IsEqual(pm1, &fake_pm.iface), S_FALSE);
+
+        CHECK_HR(CreateAntiMoniker(&anti), S_OK);
+        CHECK_HR(IMoniker_ComposeWith(pm1, anti, FALSE, &comp), S_OK);
+        CHECK(comp == NULL);
+        IMoniker_Release(anti);
+        IMoniker_Release(pm2);
+        IMoniker_Release(pm1);
+    }
 }
 
 
