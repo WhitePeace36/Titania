@@ -741,6 +741,22 @@ static WINAPI BOOL tt_Shell_NotifyIconA(DWORD msg, const NIDA *d)
     if (q.level >= 4) q.balloon_icon = d->hBalloonIcon;
     return notify(msg, q);
 }
+namespace {
+struct NotifyIconId_ { DWORD cbSize; HWND hWnd; UINT uID; GUID guidItem; };
+static_assert(sizeof(NotifyIconId_) == (TT_64 ? 40 : 28) && offsetof(NotifyIconId_, guidItem) == (TT_64 ? 20 : 12), "NOTIFYICONIDENTIFIER ABI");
+}
+static WINAPI HRESULT tt_Shell_NotifyIconGetRect(const void *id_in, RECT *rect)
+{
+    if (!id_in || !rect) return E_INVALIDARG;
+    NotifyIconId_ id = {};
+    memcpy(&id, id_in, sizeof id);
+    if (id.cbSize != sizeof(NotifyIconId_)) return E_INVALIDARG;
+    RECT zero = {};
+    memcpy(rect, &zero, sizeof zero);
+    /* StatusNotifierItem does not expose screen geometry; report E_FAIL honestly (same as Windows when hidden). */
+    return E_FAIL;
+}
 
 TT_EXPORTS("shell32", trayicon,
-    TT_X(Shell_NotifyIconW), TT_X(Shell_NotifyIconA), { "Shell_NotifyIcon", (void *)tt_Shell_NotifyIconA });
+    TT_X(Shell_NotifyIconW), TT_X(Shell_NotifyIconA), { "Shell_NotifyIcon", (void *)tt_Shell_NotifyIconA },
+    TT_X(Shell_NotifyIconGetRect));

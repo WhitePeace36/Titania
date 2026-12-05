@@ -381,6 +381,73 @@ static WINAPI BOOL tt_CloseTouchInputHandle(HANDLE) { return no_touch_handle(); 
 static WINAPI BOOL tt_GetGestureInfo(HANDLE, void *) { return no_touch_handle(); }
 static WINAPI BOOL tt_GetGestureExtraArgs(HANDLE, UINT, BYTE *) { return no_touch_handle(); }
 static WINAPI BOOL tt_CloseGestureInfoHandle(HANDLE) { return no_touch_handle(); }
+namespace {
+struct GestureConfig_ { DWORD dwID, dwWant, dwBlock; };
+static_assert(sizeof(GestureConfig_) == 12, "GESTURECONFIG size");
+struct WndGesture { HWND hwnd; std::vector<GestureConfig_> items; };
+pthread_mutex_t gesture_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<WndGesture> gesture_cfgs;
+}   /* namespace */
+static WINAPI BOOL tt_SetGestureConfig(HWND h, DWORD reserved, UINT count, const void *cfg, UINT cb)
+{
+    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (reserved || cb != sizeof(GestureConfig_) || count > 256 || (count && !cfg)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    std::vector<GestureConfig_> incoming(count);
+    for (UINT i = 0; i < count; i++) {
+        memcpy(&incoming[i], (const uint8_t *)cfg + i * sizeof(GestureConfig_), sizeof(GestureConfig_));
+        if (incoming[i].dwWant & incoming[i].dwBlock) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    }
+    pthread_mutex_lock(&gesture_lock);
+    /* prune destroyed windows opportunistically */
+    for (size_t i = 0; i < gesture_cfgs.size(); ) {
+        if (!tt_window_get(gesture_cfgs[i].hwnd)) gesture_cfgs.erase(gesture_cfgs.begin() + (ptrdiff_t)i);
+        else i++;
+    }
+    WndGesture *wg = nullptr;
+    for (auto &e : gesture_cfgs) if (e.hwnd == h) { wg = &e; break; }
+    if (!wg && count) { gesture_cfgs.push_back({ h, {} }); wg = &gesture_cfgs.back(); }
+    if (wg) {
+        for (const auto &c : incoming) {
+            bool updated = false;
+            for (auto &dst : wg->items) if (dst.dwID == c.dwID) { dst = c; updated = true; break; }
+            if (!updated) wg->items.push_back(c);
+        }
+    }
+    pthread_mutex_unlock(&gesture_lock);
+    return TRUE;
+}
+static WINAPI BOOL tt_GetGestureConfig(HWND h, DWORD reserved, DWORD flags, UINT *pcount, void *cfg, UINT cb)
+{
+    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (reserved || (flags & ~1u /* GCF_INCLUDE_ANCESTORS */) || cb != sizeof(GestureConfig_) || !pcount) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    UINT count = 0;
+    memcpy(&count, pcount, sizeof count);
+    if (count > 256 || (count && !cfg)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&gesture_lock);
+    for (UINT i = 0; i < count; i++) {
+        GestureConfig_ g = {};
+        memcpy(&g, (const uint8_t *)cfg + i * sizeof(GestureConfig_), sizeof(GestureConfig_));
+        g.dwWant = 0; g.dwBlock = 0;
+        for (HWND cur = h; cur; cur = (flags & 1u) ? (tt_window_get(cur) ? tt_window_get(cur)->parent : nullptr) : nullptr) {
+            bool found = false;
+            for (const auto &e : gesture_cfgs) {
+                if (e.hwnd == cur) {
+                    for (const auto &it : e.items)
+                        if (it.dwID == g.dwID) { g.dwWant = it.dwWant; g.dwBlock = it.dwBlock; found = true; break; }
+                    break;
+                }
+            }
+            if (found) break;
+        }
+        memcpy((uint8_t *)cfg + i * sizeof(GestureConfig_), &g, sizeof(GestureConfig_));
+    }
+    pthread_mutex_unlock(&gesture_lock);
+    return TRUE;
+}
 static constexpr uint8_t TOUCH_REGISTERED = 0x80;   /* tt_window.touch: registered, plus the TWF_* flags */
 static WINAPI BOOL tt_RegisterTouchWindow(HWND h, ULONG flags)
 {
@@ -459,7 +526,7 @@ TT_EXPORTS("user32", user32_ext,
     TT_X(GetPointerInfo), TT_X(GetPointerTouchInfo), TT_X(GetPointerInfoHistory), TT_X(GetPointerTouchInfoHistory), TT_X(GetPointerPenInfoHistory),
     TT_X(GetPointerFrameInfo), TT_X(GetPointerFrameTouchInfo), TT_X(GetPointerFramePenInfo), TT_X(GetPointerFrameInfoHistory),
     TT_X(GetPointerFrameTouchInfoHistory), TT_X(GetPointerFramePenInfoHistory), TT_X(GetTouchInputInfo), TT_X(GetGestureInfo),
-    TT_X(GetGestureExtraArgs), TT_X(CloseGestureInfoHandle), TT_X(RegisterTouchWindow), TT_X(UnregisterTouchWindow), TT_X(IsTouchWindow), TT_X(GetWindowDisplayAffinity), TT_X(SetWindowDisplayAffinity),
+    TT_X(GetGestureExtraArgs), TT_X(CloseGestureInfoHandle), TT_X(SetGestureConfig), TT_X(GetGestureConfig), TT_X(RegisterTouchWindow), TT_X(UnregisterTouchWindow), TT_X(IsTouchWindow), TT_X(GetWindowDisplayAffinity), TT_X(SetWindowDisplayAffinity),
     TT_X(GetWindowRgn), TT_X(GetWindowRgnBox), TT_X(IsWindowArranged),
     TT_X(DdeInitializeW), TT_X(DdeUninitialize), TT_X(DdeConnect), TT_X(DdeDisconnect), TT_X(DdeGetLastError), TT_X(DdeCreateStringHandleW),
     TT_X(DdeFreeStringHandle), TT_X(DdeClientTransaction), TT_X(PrintWindow))

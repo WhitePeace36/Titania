@@ -1038,6 +1038,30 @@ int main(void)
     }
     test_async_send();
     test_more_user32();
+    /* SetGestureConfig / GetGestureConfig */
+    {
+        HWND gw = CreateWindowExW(0, L"STATIC", L"g", 0, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+        CHECK(gw != NULL);
+        GESTURECONFIG gc[2] = { { GID_PAN, GC_PAN_WITH_GUTTER, GC_PAN_WITH_INERTIA }, { GID_ZOOM, GC_ZOOM, 0 } };
+        SetLastError(0xdead);
+        CHECK(!SetGestureConfig(NULL, 0, 1, gc, sizeof(GESTURECONFIG)) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+        SetLastError(0xdead);
+        CHECK(!SetGestureConfig(gw, 1, 1, gc, sizeof(GESTURECONFIG)) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdead);
+        CHECK(!SetGestureConfig(gw, 0, 1, gc, sizeof(GESTURECONFIG) - 1) && GetLastError() == ERROR_INVALID_PARAMETER);
+        GESTURECONFIG bad = { GID_PAN, GC_PAN, GC_PAN };
+        SetLastError(0xdead);
+        CHECK(!SetGestureConfig(gw, 0, 1, &bad, sizeof(GESTURECONFIG)) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(SetGestureConfig(gw, 0, 2, gc, sizeof(GESTURECONFIG)));
+        GESTURECONFIG out[2] = { { GID_PAN, 0, 0 }, { GID_ZOOM, 0, 0 } };
+        UINT n = 2;
+        CHECK(GetGestureConfig(gw, 0, 0, &n, out, sizeof(GESTURECONFIG)) && n == 2);
+        CHECK(out[0].dwWant == GC_PAN_WITH_GUTTER && out[0].dwBlock == GC_PAN_WITH_INERTIA);
+        CHECK(out[1].dwWant == GC_ZOOM && out[1].dwBlock == 0);
+        SetLastError(0xdead);
+        CHECK(!GetGestureConfig(gw, 0, 0, NULL, out, sizeof(GESTURECONFIG)) && GetLastError() == ERROR_INVALID_PARAMETER);
+        DestroyWindow(gw);
+    }
     if (!fails) printf("USER32EXT OK\n");
     return fails;
 }

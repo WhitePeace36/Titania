@@ -175,6 +175,16 @@ static void test_nobus(void)
     CHECK(!Shell_NotifyIconW(NIM_MODIFY, &d));
     NOTIFYICONDATAA a; memset(&a, 0, sizeof a); a.cbSize = sizeof a; a.hWnd = h; a.uID = 2;
     CHECK(!Shell_NotifyIconA(NIM_ADD, &a));
+    /* Shell_NotifyIconGetRect: ABI size, NULL/bad cbSize -> E_INVALIDARG, valid id -> E_FAIL with zeroed rect */
+    _Static_assert(sizeof(NOTIFYICONIDENTIFIER) == (sizeof(void *) == 8 ? 40 : 28), "NOTIFYICONIDENTIFIER size");
+    NOTIFYICONIDENTIFIER id; memset(&id, 0, sizeof id); id.cbSize = sizeof id; id.hWnd = h; id.uID = 1;
+    RECT rc = { 1, 2, 3, 4 };
+    CHECK(Shell_NotifyIconGetRect(NULL, &rc) == E_INVALIDARG);
+    CHECK(Shell_NotifyIconGetRect(&id, NULL) == E_INVALIDARG);
+    id.cbSize = 4;
+    CHECK(Shell_NotifyIconGetRect(&id, &rc) == E_INVALIDARG);
+    id.cbSize = sizeof id;
+    CHECK(Shell_NotifyIconGetRect(&id, &rc) == E_FAIL && rc.left == 0 && rc.right == 0 && rc.top == 0 && rc.bottom == 0);
     DestroyWindow(h);
 }
 
