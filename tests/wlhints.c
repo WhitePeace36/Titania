@@ -32,8 +32,10 @@ static POINT last_move;
 static HWND last_move_hwnd;
 static LONG raw_dx, raw_dy;
 static HWND child_activated; static int child_activates;
+static BOOL keep_cursor;
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
+    if (m == WM_SETCURSOR && keep_cursor) return TRUE;
     if (m == WM_CHILDACTIVATE) { child_activated = h; child_activates++; }
     if (m == WM_MOUSEMOVE) { moves++; last_move.x = (short)LOWORD(lp); last_move.y = (short)HIWORD(lp); last_move_hwnd = h; }
     if (m == WM_INPUT) {
@@ -1043,6 +1045,125 @@ static void test_proto_owned(void)
     pump_for(100);
 }
 
+/* SDL3-style 32-bpp BITMAPV5HEADER BI_BITFIELDS custom cursor helper for proto checks */
+static HCURSOR make_proto_cursor(DWORD fill, DWORD hx, DWORD hy)
+{
+    BITMAPV5HEADER v5;
+    memset(&v5, 0, sizeof v5);
+    v5.bV5Size = sizeof v5; v5.bV5Width = 32; v5.bV5Height = -32; v5.bV5Planes = 1; v5.bV5BitCount = 32;
+    v5.bV5Compression = BI_BITFIELDS;
+    v5.bV5RedMask = 0x00FF0000; v5.bV5GreenMask = 0x0000FF00; v5.bV5BlueMask = 0x000000FF; v5.bV5AlphaMask = 0xFF000000;
+    DWORD *bits = NULL;
+    HBITMAP color = CreateDIBSection(NULL, (const BITMAPINFO *)&v5, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    if (!color || !bits) { if (color) DeleteObject(color); return NULL; }
+    memset(bits, 0, 32 * 32 * 4);
+    for (int y = 2; y < 14; y++) for (int x = 2; x < 14; x++) bits[y * 32 + x] = fill;
+    HBITMAP mask = CreateBitmap(32, 32, 1, 1, NULL);
+    ICONINFO ii = { FALSE, hx, hy, mask, color };
+    HCURSOR cur = mask ? CreateIconIndirect(&ii) : NULL;
+    DeleteObject(color);
+    if (mask) DeleteObject(mask);
+    return cur;
+}
+
+/* Wayland custom cursor protocol checks (KWin with fake pointer):
+ *  - role assigned via wl_pointer.set_cursor before wl_surface.commit, and committed after
+ *  - wp_cursor_shape_device_v1 cleared on custom/hidden and recreated on system shape
+ *  - transitions: shape -> hide -> custom -> hide -> shape -> custom
+ *  - out-of-bounds / negative hotspots clamped/fallen back to (w/2, h/2)
+ *  - wl_buffer never destroyed before wl_buffer.release (even across rapid updates)
+ *  - DestroyCursor / LR_COPYDELETEORG handle reuse updates the compositor with the new cursor
+ *  - custom cursor set while pointer-locked (ClipCursor 1x1) is re-applied after ClipCursor(NULL) unlock */
+static void test_proto_cursor(void)
+{
+    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    HCURSOR c1 = make_proto_cursor(0xFFFF0000, 5, 7);
+    HCURSOR c2 = make_proto_cursor(0xFF00FF00, 999, 999);
+    HCURSOR c3 = make_proto_cursor(0xFF0000FF, (DWORD)-3, 4);
+    CHECK(c1 && c2 && c3);
+    HWND cw = CreateWindowExW(0, L"WlHints", L"curwin", WS_POPUP | WS_VISIBLE, 0, 0, sw, sh, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    pump_for(300);
+    SetForegroundWindow(cw);
+    pump_for(100);
+    if (!fake || !fake(0, 100, 100)) {
+        /* headless or compositor without fake pointer (Weston): still verify API transitions do not fail */
+        HCURSOR prev = SetCursor(c1);
+        SetCursor(c2); SetCursor(NULL); SetCursor(prev);
+        DestroyCursor(c1); DestroyCursor(c2); DestroyCursor(c3);
+        DestroyWindow(cw);
+        pump_for(50);
+        return;
+    }
+    pump_for(150);
+    keep_cursor = TRUE;
+    HCURSOR arrow = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    HCURSOR hand = LoadCursorW(NULL, (LPCWSTR)IDC_HAND);
+    /* initial pointer enter shows system shape */
+    expect("@cursor mode=shape shape_dev=1 surf=0 bad_order=0 premature_destroy=0");
+    /* shape -> hide */
+    SetCursor(NULL);
+    pump_for(100);
+    expect("@cursor mode=hidden shape_dev=0 surf=0 bad_order=0 premature_destroy=0");
+    /* hide -> custom (valid hotspot 5,7) */
+    SetCursor(c1);
+    pump_for(100);
+    expect("@cursor mode=custom shape_dev=0 surf=1 committed_after_role=1 bad_order=0 hx=5 hy=7 premature_destroy=0");
+    /* custom -> custom with out-of-bounds hotspot (999,999 -> w/2, h/2 = 16,16) */
+    SetCursor(c2);
+    pump_for(100);
+    expect("@cursor mode=custom shape_dev=0 surf=1 committed_after_role=1 bad_order=0 hx=16 hy=16 premature_destroy=0");
+    /* custom -> custom with negative hotspot (-3,4 -> 16,16) */
+    SetCursor(c3);
+    pump_for(100);
+    expect("@cursor mode=custom shape_dev=0 surf=1 committed_after_role=1 bad_order=0 hx=16 hy=16 premature_destroy=0");
+    /* custom -> hide (destroys cursor surface) */
+    SetCursor(NULL);
+    pump_for(100);
+    expect("@cursor mode=hidden shape_dev=0 surf=0 bad_order=0 premature_destroy=0");
+    /* hide -> shape (recreates cursor_shape_device) */
+    SetCursor(hand);
+    pump_for(100);
+    expect("@cursor mode=shape shape_dev=1 surf=0 bad_order=0 premature_destroy=0");
+    /* shape -> custom directly (clears cursor_shape_device, creates cursor surface) */
+    SetCursor(c1);
+    pump_for(100);
+    expect("@cursor mode=custom shape_dev=0 surf=1 committed_after_role=1 bad_order=0 hx=5 hy=7 premature_destroy=0");
+    /* handle reuse staleness: LR_COPYDELETEORG frees c1's slot while cursor_applied still holds c1;
+     * creating c4 reuses that exact handle with hotspot (2,3) and must still update the compositor */
+    expect("@cursor commits_mark=1");
+    HCURSOR moved = CopyImage(c1, IMAGE_CURSOR, 0, 0, LR_COPYDELETEORG);
+    CHECK(moved != NULL && moved != c1);
+    HCURSOR c4 = make_proto_cursor(0xFFFFFF00, 2, 3);
+    CHECK(c4 != NULL);
+    SetCursor(c4);
+    pump_for(100);
+    expect("@cursor mode=custom committed_after_role=1 commits_gt0=1 hx=2 hy=3 bad_order=0 premature_destroy=0");
+    /* relative mouse mode exit (SDL3 pattern): locked via 1x1 ClipCursor + SetCursor(NULL), then
+     * SetCursor(c4) while still locked, then ClipCursor(NULL) unlocks -> cursor re-applied after unlock */
+    SetCursor(NULL);
+    RECT one = { 100, 100, 101, 101 };
+    CHECK(ClipCursor(&one));
+    CHECK((constraints_until(cw, 5, 4, 3000) & 5) == 4);
+    SetCursor(c4);
+    pump_for(100);
+    CHECK(ClipCursor(NULL));
+    CHECK((constraints_until(cw, 5, 0, 3000) & 5) == 0);
+    pump_for(100);
+    expect("@cursor mode=custom after_unlock=1 committed_after_role=1 hx=2 hy=3 bad_order=0 premature_destroy=0");
+    /* rapid cursor updates: deferred wl_buffer release never destroys a busy buffer */
+    for (int i = 0; i < 20; i++) SetCursor((i & 1) ? c2 : c4);
+    pump_for(200);
+    expect("@cursor mode=custom bad_order=0 premature_destroy=0");
+    /* cleanup */
+    keep_cursor = FALSE;
+    SetCursor(arrow);
+    pump_for(100);
+    expect("@cursor mode=shape shape_dev=1 surf=0 bad_order=0 premature_destroy=0");
+    CHECK(DestroyCursor(c2) && DestroyCursor(c3) && DestroyCursor(c4) && DestroyCursor(moved));
+    DestroyWindow(cw);
+    pump_for(100);
+}
+
 /* no compositor (or no hooks): nothing is sent */
 static void test_no_backend(void)
 {
@@ -1486,6 +1607,7 @@ int main(int argc, char **argv)
         pump_for(300);
         test_proto_reshow();
         test_proto_owned();
+        test_proto_cursor();
     } else if (wayland) {
         if (!fake || !warps || warps(NULL, NULL) < 0) { printf("FAIL: TITANIA_TEST_HOOKS=1 is needed\n"); return 1; }
         win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), NULL, NULL, wc.hInstance, NULL);

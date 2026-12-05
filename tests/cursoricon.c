@@ -444,6 +444,88 @@ static void test_bits_at_page_end(void)
         free(b); free(c);
     }
 }
+/* SDL3 WIN_CreateColorCursor pattern (BITMAPV5HEADER + BI_BITFIELDS 32bpp top-down + 1bpp NULL-bits
+ * CreateBitmap mask -> CreateIconIndirect -> SetCursor) and DestroyCursor/LR_COPYDELETEORG handle reuse */
+static HCURSOR make_sdl3_cursor(DWORD fill_argb, DWORD hx, DWORD hy)
+{
+    BITMAPV5HEADER v5;
+    memset(&v5, 0, sizeof v5);
+    v5.bV5Size = sizeof v5;
+    v5.bV5Width = 32;
+    v5.bV5Height = -32;
+    v5.bV5Planes = 1;
+    v5.bV5BitCount = 32;
+    v5.bV5Compression = BI_BITFIELDS;
+    v5.bV5RedMask = 0x00FF0000;
+    v5.bV5GreenMask = 0x0000FF00;
+    v5.bV5BlueMask = 0x000000FF;
+    v5.bV5AlphaMask = 0xFF000000;
+    HDC scrdc = GetDC(NULL);
+    DWORD *bits = NULL;
+    HBITMAP color = CreateDIBSection(scrdc, (const BITMAPINFO *)&v5, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    ReleaseDC(NULL, scrdc);
+    if (!color || !bits) { if (color) DeleteObject(color); return NULL; }
+    memset(bits, 0, 32 * 32 * 4);
+    for (int y = 2; y < 12; y++) for (int x = 2; x < 12; x++) bits[y * 32 + x] = fill_argb;
+    for (int y = 14; y < 22; y++) for (int x = 14; x < 22; x++) bits[y * 32 + x] = 0x800000FF;   /* 50% translucent blue */
+    HBITMAP mask = CreateBitmap(32, 32, 1, 1, NULL);
+    ICONINFO ii = { FALSE, hx, hy, mask, color };
+    HCURSOR cur = mask ? CreateIconIndirect(&ii) : NULL;
+    DeleteObject(color);
+    if (mask) DeleteObject(mask);
+    return cur;
+}
+static void test_sdl3_and_reuse(void)
+{
+    HCURSOR c1 = make_sdl3_cursor(0xFFFF0000, 4, 6);
+    CHECK(c1 != NULL);
+    ICONINFO ii;
+    CHECK(c1 && GetIconInfo(c1, &ii) && !ii.fIcon && ii.xHotspot == 4 && ii.yHotspot == 6 && ii.hbmColor && ii.hbmMask);
+    if (c1) {
+        CHECK(bmp_pixel(ii.hbmColor, 0, 0, 32) == 0x00000000);
+        CHECK(bmp_pixel(ii.hbmColor, 5, 5, 32) == 0xFFFF0000);
+        CHECK(bmp_pixel(ii.hbmColor, 16, 16, 32) == 0x800000FF);
+        DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask);
+    }
+    /* verify DrawIconEx renders non-blank opaque + translucent pixels from the BITMAPV5HEADER cursor */
+    BITMAPINFO bi = { { sizeof bi.bmiHeader, 32, -32, 1, 32 } };
+    DWORD *px = NULL;
+    HBITMAP target = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)&px, NULL, 0);
+    HDC dc = CreateCompatibleDC(NULL);
+    HGDIOBJ old = SelectObject(dc, target);
+    for (int i = 0; i < 32 * 32; i++) px[i] = 0x00FFFFFF;
+    CHECK(DrawIconEx(dc, 0, 0, c1, 32, 32, 0, NULL, DI_NORMAL));
+    GdiFlush();
+    CHECK((px[0] & 0xFFFFFF) == 0xFFFFFF);          /* transparent corner stays white */
+    CHECK((px[5 * 32 + 5] & 0xFFFFFF) == 0xFF0000); /* opaque red block */
+    DWORD bpx = px[16 * 32 + 16];
+    CHECK((bpx & 0xFF) > 0xE0 && ((bpx >> 16) & 0xFF) < 0xA0 && ((bpx >> 16) & 0xFF) > 0x50);   /* blended blue */
+    SelectObject(dc, old); DeleteDC(dc); DeleteObject(target);
+
+    /* handle reuse across DestroyCursor and LR_COPYDELETEORG */
+    HCURSOR saved = SetCursor(c1);
+    CHECK(GetCursor() == c1);
+    HCURSOR arrow = LoadCursorA(NULL, (LPCSTR)IDC_ARROW);
+    SetCursor(arrow);
+    CHECK(DestroyCursor(c1));
+    HCURSOR c2 = make_sdl3_cursor(0xFF00FF00, 11, 13);
+    CHECK(c2 != NULL);
+    CHECK(c2 && GetIconInfo(c2, &ii) && ii.xHotspot == 11 && ii.yHotspot == 13 && bmp_pixel(ii.hbmColor, 5, 5, 32) == 0xFF00FF00);
+    if (c2) { DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask); }
+    SetCursor(c2);
+    CHECK(GetCursor() == c2);
+    /* LR_COPYDELETEORG deletes the slot while SetCursor still holds the old handle */
+    HCURSOR moved = CopyImage(c2, IMAGE_CURSOR, 0, 0, LR_COPYDELETEORG);
+    CHECK(moved != NULL && moved != c2);
+    HCURSOR c3 = make_sdl3_cursor(0xFF0000FF, 1, 2);
+    CHECK(c3 != NULL);
+    CHECK(c3 && GetIconInfo(c3, &ii) && ii.xHotspot == 1 && ii.yHotspot == 2 && bmp_pixel(ii.hbmColor, 5, 5, 32) == 0xFF0000FF);
+    if (c3) { DeleteObject(ii.hbmColor); DeleteObject(ii.hbmMask); }
+    SetCursor(c3);
+    CHECK(GetCursor() == c3);
+    SetCursor(saved);
+    CHECK(DestroyCursor(c3) && DestroyCursor(moved));
+}
 int main(void)
 {
     inst = GetModuleHandleA(NULL);
@@ -456,6 +538,7 @@ int main(void)
     test_load();
     test_corrupt_files();
     test_bits_at_page_end();
+    test_sdl3_and_reuse();
     if (!fails) printf("CURSORICON OK\n");
     return fails;
 }

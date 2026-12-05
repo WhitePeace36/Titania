@@ -21,6 +21,7 @@ import re
 import sys
 
 REQ = re.compile(r'->\s+(\w+)#(\d+)\.(\w+)\((.*)\)\s*$')
+EVT = re.compile(r'\]\s+(?:\{[^}]*\}\s+)?(\w+)#(\d+)\.(\w+)\((.*)\)\s*$')
 OBJ = re.compile(r'(?:new id )?(\w+)#(\d+)|\bnil\b')
 failures = []
 checks = 0
@@ -52,6 +53,26 @@ decos = {}        # zxdg_toplevel_decoration_v1 id -> Top
 sub_parent = {}   # wl_surface id (subsurface) -> parent wl_surface id
 vp_surf = {}      # wp_viewport id -> wl_surface id
 dialog_mgr = False
+
+# cursor / pointer protocol state
+cur_mode = 'none'              # 'none', 'shape', 'hidden', 'custom'
+cur_surf = None                # active cursor wl_surface id (or None)
+cur_hx = cur_hy = 0
+cur_shape_dev = None           # live wp_cursor_shape_device_v1 id (or None)
+cur_role_surfaces = set()      # wl_surfaces that currently hold the cursor role
+ever_cur_surfaces = set()      # wl_surfaces ever used as cursor surfaces
+surf_pending_bid = {}          # wl_surface id -> pending wl_buffer id (or None)
+surf_last_bid = {}             # wl_surface id -> last committed wl_buffer id
+surf_had_pre_role_commit = set()  # wl_surfaces that committed a buffer before wl_pointer.set_cursor
+buf_busy = {}                  # wl_buffer id -> True while compositor has not sent release
+buf_is_cur = set()             # wl_buffer ids committed to a cursor surface
+cur_bad_order = 0              # cursor surface received buffer commit before wl_pointer.set_cursor
+cur_premature_destroy = 0      # cursor wl_buffer destroyed before wl_buffer.release
+cur_committed_after_role = False
+cur_buf_commits = 0
+cur_set_after_unlock = False
+cur_after_unlock = False
+locked_ptrs = set()            # live zwp_locked_pointer_v1 ids
 
 
 def args_of(s):
@@ -92,10 +113,48 @@ def newest(title):
     return None
 
 
+def check_cursor(kv):
+    global checks, cur_buf_commits
+    checks += 1
+    for item in kv:
+        k, v = item.split('=', 1)
+        if k == 'mode':
+            got = cur_mode
+        elif k == 'shape_dev':
+            got = '1' if cur_shape_dev is not None else '0'
+        elif k == 'surf':
+            got = '1' if cur_surf is not None else '0'
+        elif k == 'committed_after_role':
+            got = '1' if cur_committed_after_role else '0'
+        elif k == 'bad_order':
+            got = str(cur_bad_order)
+        elif k == 'premature_destroy':
+            got = str(cur_premature_destroy)
+        elif k == 'hx':
+            got = str(cur_hx)
+        elif k == 'hy':
+            got = str(cur_hy)
+        elif k == 'after_unlock':
+            got = '1' if cur_after_unlock else '0'
+        elif k == 'commits_mark':
+            cur_buf_commits = 0
+            continue
+        elif k == 'commits_gt0':
+            got = '1' if cur_buf_commits > 0 else '0'
+        else:
+            failures.append(f'@cursor: unknown key {k}')
+            continue
+        if got != v:
+            failures.append(f'@cursor: {k}={got}, want {v}')
+
+
 def check(line):
     global checks
     parts = line.split()
     title, kv = parts[0], parts[1:]
+    if title == '@cursor':
+        check_cursor(kv)
+        return
     t = newest(title)
     checks += 1
     if not t:
@@ -148,11 +207,64 @@ for raw in sys.stdin:
         continue
     m = REQ.search(line)
     if not m:
+        em = EVT.search(line)
+        if em:
+            eiface, eoid, eevt = em.group(1), int(em.group(2)), em.group(3)
+            if eiface == 'wl_buffer' and eevt == 'release':
+                buf_busy[eoid] = False
         continue
     iface, oid, req, rest = m.group(1), int(m.group(2)), m.group(3), m.group(4)
     a = args_of(rest)
     if iface == 'wl_registry' and req == 'bind' and '"xdg_wm_dialog_v1"' in rest:
         dialog_mgr = True
+    elif iface == 'wl_pointer' and req == 'set_cursor':
+        # set_cursor(serial, surface|nil, hotspot_x, hotspot_y)
+        nums = [int(x) for x in re.findall(r'(?<![#\w])-?\d+', rest)]
+        if a and a[0] is not None:
+            sid = a[0][1]
+            cur_mode = 'custom'
+            cur_surf = sid
+            cur_role_surfaces.add(sid)
+            ever_cur_surfaces.add(sid)
+            if sid in surf_last_bid:
+                buf_is_cur.add(surf_last_bid[sid])
+            if sid in surf_had_pre_role_commit:
+                cur_bad_order += 1
+            cur_committed_after_role = False
+            cur_set_after_unlock = True
+            if len(nums) >= 3:
+                cur_hx, cur_hy = nums[-2], nums[-1]
+        else:
+            cur_mode = 'hidden'
+            cur_role_surfaces.clear()
+            cur_committed_after_role = False
+            cur_set_after_unlock = True
+            cur_after_unlock = True
+            cur_hx = cur_hy = 0
+    elif iface == 'wp_cursor_shape_manager_v1' and req == 'get_pointer':
+        if a and a[0] is not None:
+            cur_shape_dev = a[0][1]
+    elif iface == 'wp_cursor_shape_device_v1' and req == 'set_shape':
+        cur_mode = 'shape'
+        cur_role_surfaces.clear()
+        cur_committed_after_role = False
+        cur_set_after_unlock = True
+        cur_after_unlock = True
+    elif iface == 'wp_cursor_shape_device_v1' and req == 'destroy':
+        if cur_shape_dev == oid:
+            cur_shape_dev = None
+    elif iface == 'zwp_pointer_constraints_v1' and req == 'lock_pointer':
+        if a and a[0] is not None:
+            locked_ptrs.add(a[0][1])
+    elif iface == 'zwp_locked_pointer_v1' and req == 'destroy':
+        locked_ptrs.discard(oid)
+        cur_set_after_unlock = False
+        cur_after_unlock = False
+    elif iface == 'wl_buffer' and req == 'destroy':
+        if buf_busy.get(oid) and oid in buf_is_cur:
+            cur_premature_destroy += 1
+        buf_busy.pop(oid, None)
+        buf_is_cur.discard(oid)
     elif iface == 'xdg_wm_base' and req == 'get_xdg_surface':
         xdg_surf[a[0][1]] = a[1][1]
         acked.discard(a[0][1])
@@ -167,16 +279,37 @@ for raw in sys.stdin:
         acked.discard(oid)
     elif iface == 'wl_surface' and req == 'attach':
         surf_buf[oid] = a[0] is not None if a else False
+        surf_pending_bid[oid] = a[0][1] if (a and a[0] is not None) else None
     elif iface == 'wl_surface' and req == 'commit':
         b = surf_buf.pop(oid, None)
+        bid = surf_pending_bid.pop(oid, None)
         if b is not None:
             surf_has[oid] = b
+        if bid is not None:
+            buf_busy[bid] = True
+            surf_last_bid[oid] = bid
+            if oid in cur_role_surfaces:
+                buf_is_cur.add(bid)
+            elif oid not in xdg_surf.values() and oid not in sub_parent:
+                surf_had_pre_role_commit.add(oid)
+        if oid == cur_surf and oid in cur_role_surfaces:
+            cur_committed_after_role = True
+            if cur_set_after_unlock:
+                cur_after_unlock = True
+            if bid is not None:
+                cur_buf_commits += 1
         t = top_of_surface(oid)
         if t:
             if not surf_has.get(oid):
                 unmap(t)
             elif t.xdg in acked:
                 t.mapped = True
+    elif iface == 'wl_surface' and req == 'destroy':
+        if cur_surf == oid:
+            cur_surf = None
+        cur_role_surfaces.discard(oid)
+        surf_had_pre_role_commit.discard(oid)
+        surf_last_bid.pop(oid, None)
     elif iface == 'wl_subcompositor' and req == 'get_subsurface':
         sub_parent[a[1][1]] = a[2][1]
     elif iface == 'wp_viewporter' and req == 'get_viewport':

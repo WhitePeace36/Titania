@@ -23,9 +23,12 @@ static const float *solid;   /* present() clears to this colour (NULL: a gradien
 struct dv {
     VkInstance inst; VkPhysicalDevice pd; VkDevice dev; VkQueue q; uint32_t qi; VkCommandPool pool; VkCommandBuffer cb; VkFence fence;
     PFN_vkCreateWin32SurfaceKHR CreateWin32SurfaceKHR; PFN_vkDestroySurfaceKHR DestroySurfaceKHR;
-    PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR Caps; PFN_vkGetPhysicalDeviceSurfaceFormatsKHR Formats; PFN_vkGetPhysicalDeviceSurfacePresentModesKHR Modes;
+    PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR Caps; PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR Caps2;
+    int has_surf_maint;
+    PFN_vkGetPhysicalDeviceSurfaceFormatsKHR Formats; PFN_vkGetPhysicalDeviceSurfacePresentModesKHR Modes;
     PFN_vkGetPhysicalDeviceSurfaceSupportKHR Support;
     PFN_vkCreateSwapchainKHR CreateSwapchainKHR; PFN_vkDestroySwapchainKHR DestroySwapchainKHR; PFN_vkGetSwapchainImagesKHR GetSwapchainImagesKHR;
+    PFN_vkGetSwapchainStatusKHR GetSwapchainStatusKHR;
     PFN_vkAcquireNextImageKHR AcquireNextImageKHR; PFN_vkQueuePresentKHR QueuePresentKHR; PFN_vkBeginCommandBuffer BeginCommandBuffer;
     PFN_vkEndCommandBuffer EndCommandBuffer; PFN_vkCmdPipelineBarrier CmdPipelineBarrier; PFN_vkCmdClearColorImage CmdClearColorImage;
     PFN_vkQueueSubmit QueueSubmit; PFN_vkWaitForFences WaitForFences; PFN_vkResetFences ResetFences; PFN_vkDeviceWaitIdle DeviceWaitIdle;
@@ -46,9 +49,30 @@ static int dv_init(struct dv *d, HWND h, VkSurfaceKHR *first)
 {
     memset(d, 0, sizeof *d);
     LOAD(NULL, vkCreateInstance);
-    const char *iexts[] = { "VK_KHR_surface", "VK_KHR_win32_surface", "VK_EXT_swapchain_colorspace" };
+    LOAD(NULL, vkEnumerateInstanceExtensionProperties);
+    const char *iexts[6] = { "VK_KHR_surface", "VK_KHR_win32_surface" };
+    uint32_t ni = 2;
+    if (hdr) iexts[ni++] = "VK_EXT_swapchain_colorspace";
+    uint32_t nep = 0;
+    if (vkEnumerateInstanceExtensionProperties && vkEnumerateInstanceExtensionProperties(NULL, &nep, NULL) == VK_SUCCESS && nep) {
+        VkExtensionProperties *eps = calloc(nep, sizeof *eps);
+        if (eps && vkEnumerateInstanceExtensionProperties(NULL, &nep, eps) == VK_SUCCESS) {
+            int has_caps2 = 0, has_khr_maint = 0, has_ext_maint = 0;
+            for (uint32_t i = 0; i < nep; i++) {
+                if (!strcmp(eps[i].extensionName, "VK_KHR_get_surface_capabilities2")) has_caps2 = 1;
+                if (!strcmp(eps[i].extensionName, "VK_KHR_surface_maintenance1")) has_khr_maint = 1;
+                if (!strcmp(eps[i].extensionName, "VK_EXT_surface_maintenance1")) has_ext_maint = 1;
+            }
+            if (has_caps2) {
+                iexts[ni++] = "VK_KHR_get_surface_capabilities2";
+                if (has_khr_maint) { iexts[ni++] = "VK_KHR_surface_maintenance1"; d->has_surf_maint = 1; }
+                else if (has_ext_maint) { iexts[ni++] = "VK_EXT_surface_maintenance1"; d->has_surf_maint = 1; }
+            }
+        }
+        free(eps);
+    }
     VkApplicationInfo ai = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "vkwsi", 1, "titania-test", 1, VK_API_VERSION_1_1 };
-    VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &ai, 0, NULL, hdr ? 3u : 2u, iexts };
+    VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &ai, 0, NULL, ni, iexts };
     if (vkCreateInstance(&ici, NULL, &d->inst) != VK_SUCCESS) { printf("vkCreateInstance failed\n"); return 0; }
     VkInstance inst = d->inst;
     LOAD(inst, vkEnumeratePhysicalDevices); LOAD(inst, vkGetPhysicalDeviceQueueFamilyProperties); LOAD(inst, vkCreateDevice);
@@ -56,6 +80,7 @@ static int dv_init(struct dv *d, HWND h, VkSurfaceKHR *first)
     d->CreateWin32SurfaceKHR = (PFN_vkCreateWin32SurfaceKHR)gipa(inst, "vkCreateWin32SurfaceKHR");
     d->DestroySurfaceKHR = (PFN_vkDestroySurfaceKHR)gipa(inst, "vkDestroySurfaceKHR");
     d->Caps = (PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR)gipa(inst, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+    d->Caps2 = (PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR)gipa(inst, "vkGetPhysicalDeviceSurfaceCapabilities2KHR");
     d->Formats = (PFN_vkGetPhysicalDeviceSurfaceFormatsKHR)gipa(inst, "vkGetPhysicalDeviceSurfaceFormatsKHR");
     d->Modes = (PFN_vkGetPhysicalDeviceSurfacePresentModesKHR)gipa(inst, "vkGetPhysicalDeviceSurfacePresentModesKHR");
     d->Support = (PFN_vkGetPhysicalDeviceSurfaceSupportKHR)gipa(inst, "vkGetPhysicalDeviceSurfaceSupportKHR");
@@ -80,6 +105,7 @@ static int dv_init(struct dv *d, HWND h, VkSurfaceKHR *first)
     VkDevice dev = d->dev;
 #define DL(f) d->f = (PFN_vk##f)vkGetDeviceProcAddr(dev, "vk" #f)
     DL(CreateSwapchainKHR); DL(DestroySwapchainKHR); DL(GetSwapchainImagesKHR); DL(AcquireNextImageKHR); DL(QueuePresentKHR);
+    DL(GetSwapchainStatusKHR);
     DL(BeginCommandBuffer); DL(EndCommandBuffer); DL(CmdPipelineBarrier); DL(CmdClearColorImage); DL(QueueSubmit); DL(WaitForFences);
     DL(ResetFences); DL(DeviceWaitIdle); DL(DestroyDevice); DL(DestroyFence); DL(DestroyCommandPool);
     PFN_vkGetDeviceQueue GetDeviceQueue = (PFN_vkGetDeviceQueue)vkGetDeviceProcAddr(dev, "vkGetDeviceQueue");
@@ -108,6 +134,9 @@ static void dv_done(struct dv *d)
 static VkResult make_chain(struct dv *d, VkSurfaceKHR s, VkSwapchainKHR old, VkPresentModeKHR mode, VkSwapchainKHR *out)
 {
     VkSurfaceCapabilitiesKHR caps; d->Caps(d->pd, s, &caps);
+    /* Windows ICDs never return maxImageCount == 0 (Mesa Wayland WSI's unlimited sentinel) */
+    EXPECT(caps.maxImageCount > 0 && caps.maxImageCount >= caps.minImageCount,
+           "surface maxImageCount=%u (min=%u), must be > 0 and >= minImageCount", caps.maxImageCount, caps.minImageCount);
     uint32_t nf = 64; VkSurfaceFormatKHR fmts[64]; d->Formats(d->pd, s, &nf, fmts);
     uint32_t nm = 8; VkPresentModeKHR modes[8]; d->Modes(d->pd, s, &nm, modes);
     VkPresentModeKHR pm = VK_PRESENT_MODE_FIFO_KHR;
@@ -200,6 +229,29 @@ int main(int argc, char **argv)
     VkResult r = make_chain(&a, s1, VK_NULL_HANDLE, VK_PRESENT_MODE_FIFO_KHR, &c1);
     EXPECT(r == VK_SUCCESS, "first swapchain: %d", r);
     if (r) return 1;
+    if (a.Caps2) {
+        VkPhysicalDeviceSurfaceInfo2KHR si2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR, NULL, s1 };
+        VkSurfacePresentModeKHR spm = { VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_KHR, NULL, VK_PRESENT_MODE_FIFO_KHR };
+        VkSurfacePresentScalingCapabilitiesKHR scale_caps; memset(&scale_caps, 0, sizeof scale_caps);
+        scale_caps.sType = VK_STRUCTURE_TYPE_SURFACE_PRESENT_SCALING_CAPABILITIES_KHR;
+        VkSurfaceCapabilities2KHR sc2; memset(&sc2, 0, sizeof sc2);
+        sc2.sType = VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR;
+        if (a.has_surf_maint) { si2.pNext = &spm; sc2.pNext = &scale_caps; }
+        VkResult cr = a.Caps2(a.pd, &si2, &sc2);
+        EXPECT(cr == VK_SUCCESS && sc2.surfaceCapabilities.maxImageCount > 0 &&
+               sc2.surfaceCapabilities.maxImageCount >= sc2.surfaceCapabilities.minImageCount,
+               "Caps2: r=%d min=%u max=%u", cr, sc2.surfaceCapabilities.minImageCount, sc2.surfaceCapabilities.maxImageCount);
+        if (a.has_surf_maint && cr == VK_SUCCESS)
+            EXPECT(scale_caps.minScaledImageExtent.width != 0xFFFFFFFFu && scale_caps.maxScaledImageExtent.width != 0xFFFFFFFFu &&
+                   scale_caps.minScaledImageExtent.height != 0xFFFFFFFFu && scale_caps.maxScaledImageExtent.height != 0xFFFFFFFFu,
+                   "Caps2 scaling extents left at 0xFFFFFFFF: min=%ux%u max=%ux%u",
+                   scale_caps.minScaledImageExtent.width, scale_caps.minScaledImageExtent.height,
+                   scale_caps.maxScaledImageExtent.width, scale_caps.maxScaledImageExtent.height);
+    }
+    if (a.GetSwapchainStatusKHR) {
+        VkResult sr = a.GetSwapchainStatusKHR(a.dev, c1);
+        EXPECT(sr == VK_SUCCESS || sr == VK_SUBOPTIMAL_KHR, "vkGetSwapchainStatusKHR: %d", sr);
+    }
     EXPECT(present(&a, c1, 5, 0.1f), "frames on the first swapchain");
 
     if (shot) {
