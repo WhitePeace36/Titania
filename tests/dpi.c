@@ -34,6 +34,11 @@ static DPI_AWARENESS_CONTEXT (WINAPI *pGetDpiAwarenessContextForProcess)(HANDLE)
 static UINT (WINAPI *pGetSystemDpiForProcess)(HANDLE);
 static BOOL (WINAPI *pLogicalToPhysicalPointForPerMonitorDPI)(HWND, POINT *);
 static BOOL (WINAPI *pPhysicalToLogicalPointForPerMonitorDPI)(HWND, POINT *);
+static BOOL (WINAPI *pSetDialogDpiChangeBehavior)(HWND, UINT, UINT);
+static UINT (WINAPI *pGetDialogDpiChangeBehavior)(HWND);
+static BOOL (WINAPI *pSetDialogControlDpiChangeBehavior)(HWND, UINT, UINT);
+static UINT (WINAPI *pGetDialogControlDpiChangeBehavior)(HWND);
+static BOOL (WINAPI *pInheritWindowMonitor)(HWND, HWND);
 
 static UINT real_dpi;   /* the system DPI the process sees (96 until it is aware by API) */
 
@@ -44,6 +49,9 @@ static void load(void)
     L(u, GetDpiForMonitorInternal); L(u, SetProcessDpiAwarenessInternal); L(u, GetProcessDpiAwarenessInternal);
     L(u, GetDpiAwarenessContextForProcess); L(u, GetSystemDpiForProcess);
     L(u, LogicalToPhysicalPointForPerMonitorDPI); L(u, PhysicalToLogicalPointForPerMonitorDPI);
+    L(u, SetDialogDpiChangeBehavior); L(u, GetDialogDpiChangeBehavior);
+    L(u, SetDialogControlDpiChangeBehavior); L(u, GetDialogControlDpiChangeBehavior);
+    L(u, InheritWindowMonitor);
     L(s, GetDpiForMonitor); L(s, SetProcessDpiAwareness); L(s, GetProcessDpiAwareness);
 #undef L
     real_dpi = GetDpiFromDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
@@ -286,6 +294,82 @@ static void test_dpi_window(void)
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
     CHECK(GetDpiForWindow(GetDesktopWindow()) == real_dpi);                    /* whatever the caller's context */
     SetThreadDpiAwarenessContext(orig);
+}
+
+static void test_dialog_dpi_and_inherit(void)
+{
+    HWND hwnd = CreateWindowW(L"DpiTest", L"dlg", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, 0, 0, GetModuleHandleW(NULL), NULL);
+    HWND owned = CreateWindowW(L"DpiTest", L"own", WS_POPUP, 0, 0, 50, 50, hwnd, 0, GetModuleHandleW(NULL), NULL);
+    HWND child = CreateWindowW(L"DpiTest", L"ctl", WS_CHILD, 0, 0, 40, 20, hwnd, 0, GetModuleHandleW(NULL), NULL);
+    CHECK(hwnd && owned && child);
+
+    /* Dialog DPI change behavior */
+    SetLastError(0xdeadbeef);
+    CHECK(!pSetDialogDpiChangeBehavior((HWND)(ULONG_PTR)0xdeadbeef, 1, 1) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!pSetDialogDpiChangeBehavior(NULL, 1, 1) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(pGetDialogDpiChangeBehavior((HWND)(ULONG_PTR)0xdeadbeef) == 0 && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(pGetDialogDpiChangeBehavior(hwnd) == 0 && GetLastError() == 0xdeadbeef);   /* DDC_DEFAULT without touching LastError */
+    CHECK(pSetDialogDpiChangeBehavior(hwnd, DDC_DISABLE_RESIZE, DDC_DISABLE_RESIZE));
+    CHECK(pGetDialogDpiChangeBehavior(hwnd) == DDC_DISABLE_RESIZE);
+    CHECK(pSetDialogDpiChangeBehavior(hwnd, DDC_DISABLE_CONTROL_RELAYOUT, DDC_DISABLE_CONTROL_RELAYOUT));
+    CHECK(pGetDialogDpiChangeBehavior(hwnd) == (DDC_DISABLE_RESIZE | DDC_DISABLE_CONTROL_RELAYOUT));
+    /* clearing a subset leaves other bits intact */
+    CHECK(pSetDialogDpiChangeBehavior(hwnd, DDC_DISABLE_RESIZE, DDC_DEFAULT));
+    CHECK(pGetDialogDpiChangeBehavior(hwnd) == DDC_DISABLE_CONTROL_RELAYOUT);
+    /* invalid mask / values bits fail with ERROR_INVALID_PARAMETER and leave state unchanged */
+    SetLastError(0xdeadbeef);
+    CHECK(!pSetDialogDpiChangeBehavior(hwnd, 0x8, 0x8) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!pSetDialogDpiChangeBehavior(hwnd, DDC_DISABLE_ALL, 0x10) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(pGetDialogDpiChangeBehavior(hwnd) == DDC_DISABLE_CONTROL_RELAYOUT);
+    CHECK(pSetDialogDpiChangeBehavior(hwnd, DDC_DISABLE_ALL | DDC_DISABLE_RESIZE | DDC_DISABLE_CONTROL_RELAYOUT, DDC_DISABLE_ALL));
+    CHECK(pGetDialogDpiChangeBehavior(hwnd) == DDC_DISABLE_ALL);
+
+    /* Dialog control DPI change behavior (independent per-window state) */
+    SetLastError(0xdeadbeef);
+    CHECK(!pSetDialogControlDpiChangeBehavior((HWND)(ULONG_PTR)0xdeadbeef, 1, 1) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(pGetDialogControlDpiChangeBehavior(NULL) == 0 && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    CHECK(pGetDialogControlDpiChangeBehavior(child) == DCDC_DEFAULT);
+    CHECK(pGetDialogControlDpiChangeBehavior(hwnd) == DCDC_DEFAULT);   /* separate from dialog behavior */
+    CHECK(pSetDialogControlDpiChangeBehavior(child, DCDC_DISABLE_FONT_UPDATE, DCDC_DISABLE_FONT_UPDATE));
+    CHECK(pGetDialogControlDpiChangeBehavior(child) == DCDC_DISABLE_FONT_UPDATE);
+    CHECK(pSetDialogControlDpiChangeBehavior(child, DCDC_DISABLE_RELAYOUT, DCDC_DISABLE_RELAYOUT));
+    CHECK(pGetDialogControlDpiChangeBehavior(child) == (DCDC_DISABLE_FONT_UPDATE | DCDC_DISABLE_RELAYOUT));
+    CHECK(pSetDialogControlDpiChangeBehavior(child, DCDC_DISABLE_FONT_UPDATE, DCDC_DEFAULT));
+    CHECK(pGetDialogControlDpiChangeBehavior(child) == DCDC_DISABLE_RELAYOUT);
+    SetLastError(0xdeadbeef);
+    CHECK(!pSetDialogControlDpiChangeBehavior(child, 0x4, 0x4) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!pSetDialogControlDpiChangeBehavior(child, DCDC_DISABLE_FONT_UPDATE, 0x8) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(pGetDialogControlDpiChangeBehavior(child) == DCDC_DISABLE_RELAYOUT);
+
+    /* InheritWindowMonitor */
+    SetLastError(0xdeadbeef);
+    CHECK(!pInheritWindowMonitor((HWND)(ULONG_PTR)0xdeadbeef, hwnd) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!pInheritWindowMonitor(NULL, hwnd) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!pInheritWindowMonitor(owned, (HWND)(ULONG_PTR)0xdeadbeef) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    CHECK(pInheritWindowMonitor(owned, hwnd));
+    CHECK(MonitorFromWindow(owned, MONITOR_DEFAULTTOPRIMARY) == MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY));
+    CHECK(pInheritWindowMonitor(owned, NULL));   /* inherits from owner */
+    CHECK(MonitorFromWindow(owned, MONITOR_DEFAULTTOPRIMARY) == MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY));
+    CHECK(pInheritWindowMonitor(child, NULL));   /* inherits from parent */
+    CHECK(pInheritWindowMonitor(hwnd, NULL));    /* unowned top-level: succeeds */
+    CHECK(pInheritWindowMonitor(hwnd, GetDesktopWindow()));
+    CHECK(pInheritWindowMonitor(hwnd, hwnd));
+
+    DestroyWindow(child);
+    DestroyWindow(owned);
+    DestroyWindow(hwnd);
+    SetLastError(0xdeadbeef);
+    CHECK(!pSetDialogDpiChangeBehavior(hwnd, DDC_DISABLE_ALL, DDC_DISABLE_ALL) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    SetLastError(0xdeadbeef);
+    CHECK(!pInheritWindowMonitor(hwnd, NULL) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
 }
 
 static void test_monitor_dpi(void)
@@ -545,6 +629,7 @@ int main(int argc, char **argv)
     test_thread_isolation(CTX(0x6010));
     test_hosting_behavior();
     test_dpi_window();
+    test_dialog_dpi_and_inherit();
     test_monitor_dpi();
     test_metrics_for_dpi();
     test_points();

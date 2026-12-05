@@ -240,6 +240,176 @@ static void test_display_config(void)
     struct { WCHAR DeviceName[32]; UINT hAdapter; LUID AdapterLuid; UINT VidPnSourceId; } kmt = { L"\\\\.\\DISPLAY1" };
     LONG (WINAPI *open_gdi)(void *) = (LONG (WINAPI *)(void *))GetProcAddress(LoadLibraryA("gdi32.dll"), "D3DKMTOpenAdapterFromGdiDisplayName");
     CHECK(open_gdi && open_gdi(&kmt) == 0 && kmt.AdapterLuid.LowPart == tt_luid.LowPart && kmt.VidPnSourceId == pi[0].sourceInfo.id);
+
+    /* DisplayConfigSetDeviceInfo */
+    {
+        CHECK(DisplayConfigSetDeviceInfo(NULL) == ERROR_INVALID_PARAMETER);
+        DISPLAYCONFIG_SET_TARGET_PERSISTENCE tp = { { DISPLAYCONFIG_DEVICE_INFO_SET_TARGET_PERSISTENCE, sizeof tp, tt_luid, 0 } };
+        tp.bootPersistenceOn = 1;
+        CHECK(DisplayConfigSetDeviceInfo(&tp.header) == ERROR_SUCCESS);
+        tp.bootPersistenceOn = 0;
+        CHECK(DisplayConfigSetDeviceInfo(&tp.header) == ERROR_SUCCESS);
+        /* reserved bit rejected */
+        tp.value = 2;
+        CHECK(DisplayConfigSetDeviceInfo(&tp.header) == ERROR_INVALID_PARAMETER);
+        /* size / adapter / id / unknown-type checks */
+        tp.value = 0; tp.header.size = sizeof tp.header - 1;
+        CHECK(DisplayConfigSetDeviceInfo(&tp.header) == ERROR_INVALID_PARAMETER);
+        tp.header.size = sizeof tp.header;
+        CHECK(DisplayConfigSetDeviceInfo(&tp.header) == ERROR_INVALID_PARAMETER);
+        tp.header.size = sizeof tp; tp.header.adapterId.LowPart = 0xffff;
+        CHECK(DisplayConfigSetDeviceInfo(&tp.header) == ERROR_GEN_FAILURE);
+        tp.header.adapterId = tt_luid; tp.header.id = 9;
+        CHECK(DisplayConfigSetDeviceInfo(&tp.header) == ERROR_INVALID_PARAMETER);
+        tp.header.id = 0; tp.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        CHECK(DisplayConfigSetDeviceInfo(&tp.header) == ERROR_INVALID_PARAMETER);
+
+        /* SET_SUPPORT_VIRTUAL_RESOLUTION round-trips through GET_SUPPORT_VIRTUAL_RESOLUTION */
+        DISPLAYCONFIG_SUPPORT_VIRTUAL_RESOLUTION vr_set = { { DISPLAYCONFIG_DEVICE_INFO_SET_SUPPORT_VIRTUAL_RESOLUTION, sizeof vr_set, tt_luid, 0 } };
+        DISPLAYCONFIG_SUPPORT_VIRTUAL_RESOLUTION vr_get = { { DISPLAYCONFIG_DEVICE_INFO_GET_SUPPORT_VIRTUAL_RESOLUTION, sizeof vr_get, tt_luid, 0 } };
+        vr_set.disableMonitorVirtualResolution = 1;
+        CHECK(DisplayConfigSetDeviceInfo(&vr_set.header) == ERROR_SUCCESS);
+        CHECK(DisplayConfigGetDeviceInfo(&vr_get.header) == ERROR_SUCCESS && vr_get.disableMonitorVirtualResolution == 1);
+        vr_set.disableMonitorVirtualResolution = 0;
+        CHECK(DisplayConfigSetDeviceInfo(&vr_set.header) == ERROR_SUCCESS);
+        CHECK(DisplayConfigGetDeviceInfo(&vr_get.header) == ERROR_SUCCESS && vr_get.disableMonitorVirtualResolution == 0);
+
+        /* SET_ADVANCED_COLOR_STATE: SDR-only target refuses enabling HDR, accepts disabling */
+        DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE acs = { { DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE, sizeof acs, tt_luid, 0 } };
+        acs.enableAdvancedColor = 1;
+        CHECK(DisplayConfigSetDeviceInfo(&acs.header) == ERROR_NOT_SUPPORTED);
+        acs.enableAdvancedColor = 0;
+        CHECK(DisplayConfigSetDeviceInfo(&acs.header) == ERROR_SUCCESS);
+        acs.value = 4;
+        CHECK(DisplayConfigSetDeviceInfo(&acs.header) == ERROR_INVALID_PARAMETER);
+
+        /* SET_MONITOR_SPECIALIZATION */
+        struct { DISPLAYCONFIG_DEVICE_INFO_HEADER h; UINT32 val; GUID a, b; WCHAR app[128]; } spec = {
+            { (DISPLAYCONFIG_DEVICE_INFO_TYPE)13, sizeof spec, tt_luid, 0 }, 0
+        };
+        CHECK(DisplayConfigSetDeviceInfo(&spec.h) == ERROR_NOT_SUPPORTED);
+        spec.h.size = sizeof spec - 4;
+        CHECK(DisplayConfigSetDeviceInfo(&spec.h) == ERROR_INVALID_PARAMETER);
+    }
+
+    /* SetDisplayConfig */
+    {
+        HMODULE g = GetModuleHandleA("gdi32.dll");
+        ULONG (WINAPI *uniq)(void) = (ULONG (WINAPI *)(void))GetProcAddress(g, "GdiEntry13");
+        /* flag & parameter validation */
+        CHECK(SetDisplayConfig(0, NULL, 0, NULL, 0) == ERROR_INVALID_PARAMETER);
+        CHECK(SetDisplayConfig(0, NULL, 0, NULL, SDC_VALIDATE | SDC_APPLY | SDC_USE_DATABASE_CURRENT) == ERROR_INVALID_PARAMETER);
+        CHECK(SetDisplayConfig(0, NULL, 0, NULL, SDC_USE_DATABASE_CURRENT) == ERROR_INVALID_PARAMETER);
+        CHECK(SetDisplayConfig(0, NULL, 0, NULL, SDC_VALIDATE) == ERROR_INVALID_PARAMETER);
+        CHECK(SetDisplayConfig(0, NULL, 0, NULL, SDC_VALIDATE | SDC_USE_DATABASE_CURRENT | 0x40000u) == ERROR_INVALID_PARAMETER);
+        CHECK(SetDisplayConfig(1, NULL, 0, NULL, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG) == ERROR_INVALID_PARAMETER);
+        CHECK(SetDisplayConfig(0, pi, 0, NULL, SDC_VALIDATE | SDC_USE_DATABASE_CURRENT) == ERROR_INVALID_PARAMETER);
+        CHECK(SetDisplayConfig(1, pi, 1, NULL, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG) == ERROR_INVALID_PARAMETER);
+        CHECK(SetDisplayConfig(1, pi, 0, mi, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG) == ERROR_INVALID_PARAMETER);
+        CHECK(SetDisplayConfig(1, pi, 2, mi, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_TOPOLOGY_EXTERNAL) == ERROR_INVALID_PARAMETER);
+        CHECK(SetDisplayConfig(1, pi, 2, mi, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE) == ERROR_INVALID_PARAMETER);
+        CHECK(SetDisplayConfig(1, pi, 2, mi, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_FORCE_MODE_ENUMERATION) == ERROR_INVALID_PARAMETER);
+        CHECK(SetDisplayConfig(1, pi, 2, mi, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_PATH_ORDER_CHANGES) == ERROR_INVALID_PARAMETER);
+        CHECK(SetDisplayConfig(0, NULL, 0, NULL, SDC_VALIDATE | SDC_TOPOLOGY_CLONE) == ERROR_NOT_SUPPORTED);
+        CHECK(SetDisplayConfig(0, NULL, 0, NULL, SDC_VALIDATE | SDC_TOPOLOGY_INTERNAL) == ERROR_NOT_SUPPORTED);
+        CHECK(SetDisplayConfig(0, NULL, 0, NULL, SDC_VALIDATE | SDC_TOPOLOGY_EXTERNAL) == ERROR_SUCCESS);
+        CHECK(SetDisplayConfig(0, NULL, 0, NULL, SDC_VALIDATE | SDC_USE_DATABASE_CURRENT) == ERROR_SUCCESS);
+
+        /* round-trip QueryDisplayConfig -> SetDisplayConfig (standard & virtual-mode-aware) */
+        np = 4; nm = 8;
+        CHECK(QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, pi, &nm, mi, NULL) == ERROR_SUCCESS);
+        CHECK(SetDisplayConfig(np, pi, nm, mi, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG) == ERROR_SUCCESS);
+        CHECK(SetDisplayConfig(np, pi, 0, NULL, SDC_VALIDATE | SDC_TOPOLOGY_SUPPLIED) == ERROR_SUCCESS);
+        CHECK(SetDisplayConfig(np, pi, nm, mi, SDC_VALIDATE | SDC_TOPOLOGY_SUPPLIED) == ERROR_INVALID_PARAMETER);
+
+        /* virtual-mode-aware round-trip & mismatch rejection */
+        DISPLAYCONFIG_PATH_INFO vpi[4]; DISPLAYCONFIG_MODE_INFO vmi[8];
+        UINT32 vnp = 4, vnm = 8;
+        CHECK(QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE, &vnp, vpi, &vnm, vmi, NULL) == ERROR_SUCCESS);
+        CHECK(SetDisplayConfig(vnp, vpi, vnm, vmi, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_AWARE) == ERROR_SUCCESS);
+        CHECK(SetDisplayConfig(vnp, vpi, vnm, vmi, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG) == ERROR_INVALID_PARAMETER);
+
+        /* paths-only with SDC_ALLOW_CHANGES vs without */
+        DISPLAYCONFIG_PATH_INFO p_nomode = pi[0];
+        p_nomode.sourceInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        p_nomode.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        CHECK(SetDisplayConfig(1, &p_nomode, 0, NULL, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES) == ERROR_SUCCESS);
+        CHECK(SetDisplayConfig(1, &p_nomode, 0, NULL, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG) == ERROR_INVALID_PARAMETER);
+
+        /* invalid path/mode contents */
+        DISPLAYCONFIG_PATH_INFO bad_p = pi[0];
+        bad_p.sourceInfo.adapterId.LowPart = 0xdead;
+        CHECK(SetDisplayConfig(1, &bad_p, nm, mi, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG) == ERROR_GEN_FAILURE);
+        bad_p = pi[0]; bad_p.targetInfo.id = 9;
+        CHECK(SetDisplayConfig(1, &bad_p, nm, mi, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG) == ERROR_INVALID_PARAMETER);
+        bad_p = pi[0]; bad_p.sourceInfo.modeInfoIdx = 99;
+        CHECK(SetDisplayConfig(1, &bad_p, nm, mi, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG) == ERROR_INVALID_PARAMETER);
+        bad_p = pi[0]; bad_p.sourceInfo.modeInfoIdx = 1;   /* points to TARGET mode */
+        CHECK(SetDisplayConfig(1, &bad_p, nm, mi, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG) == ERROR_INVALID_PARAMETER);
+        bad_p = pi[0]; bad_p.flags = 0;                    /* no active paths */
+        CHECK(SetDisplayConfig(1, &bad_p, nm, mi, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG) == ERROR_INVALID_PARAMETER);
+        DISPLAYCONFIG_PATH_INFO dup_p[2] = { pi[0], pi[0] };
+        CHECK(SetDisplayConfig(2, dup_p, nm, mi, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG) == ERROR_INVALID_PARAMETER);
+        DISPLAYCONFIG_MODE_INFO bad_m[2] = { mi[0], mi[1] };
+        bad_m[0].sourceMode.width = 0;
+        CHECK(SetDisplayConfig(1, pi, 2, bad_m, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG) == ERROR_INVALID_PARAMETER);
+        bad_m[0] = mi[0]; bad_m[0].sourceMode.pixelFormat = (DISPLAYCONFIG_PIXELFORMAT)99;
+        CHECK(SetDisplayConfig(1, pi, 2, bad_m, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG) == ERROR_INVALID_PARAMETER);
+
+        /* SDC_VALIDATE does not mutate mode; SDC_APPLY updates emulated mode consistently across all APIs */
+        ULONG u0 = uniq ? uniq() : 0;
+        mi[0].sourceMode.width = 1280; mi[0].sourceMode.height = 720;
+        mi[0].sourceMode.pixelFormat = DISPLAYCONFIG_PIXELFORMAT_16BPP;
+        CHECK(SetDisplayConfig(np, pi, nm, mi, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG) == ERROR_SUCCESS);
+        DEVMODEW dm = { 0 }; dm.dmSize = sizeof dm;
+        CHECK(EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm) && dm.dmPelsWidth == 1920 && dm.dmPelsHeight == 1080);
+        if (uniq) CHECK(uniq() == u0);
+
+        CHECK(SetDisplayConfig(np, pi, nm, mi, SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE) == ERROR_SUCCESS);
+        if (uniq) CHECK(uniq() != u0);
+        CHECK(EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm) && dm.dmPelsWidth == 1280 && dm.dmPelsHeight == 720 && dm.dmBitsPerPel == 16);
+        np = 4; nm = 8;
+        CHECK(QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, pi, &nm, mi, NULL) == ERROR_SUCCESS);
+        CHECK(mi[0].sourceMode.width == 1280 && mi[0].sourceMode.height == 720 && mi[0].sourceMode.pixelFormat == DISPLAYCONFIG_PIXELFORMAT_16BPP);
+
+        /* restore via SDC_APPLY | SDC_USE_DATABASE_CURRENT */
+        CHECK(SetDisplayConfig(0, NULL, 0, NULL, SDC_APPLY | SDC_USE_DATABASE_CURRENT) == ERROR_SUCCESS);
+        CHECK(EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm) && dm.dmPelsWidth == 1920 && dm.dmPelsHeight == 1080 && dm.dmBitsPerPel == 32);
+    }
+
+    /* Auto-rotation state and process preferences */
+    {
+        HMODULE u = GetModuleHandleA("user32.dll");
+        BOOL (WINAPI *pGetAR)(AR_STATE *) = (BOOL (WINAPI *)(AR_STATE *))GetProcAddress(u, "GetAutoRotationState");
+        BOOL (WINAPI *pGetPref)(ORIENTATION_PREFERENCE *) = (BOOL (WINAPI *)(ORIENTATION_PREFERENCE *))GetProcAddress(u, "GetDisplayAutoRotationPreferences");
+        BOOL (WINAPI *pSetPref)(ORIENTATION_PREFERENCE) = (BOOL (WINAPI *)(ORIENTATION_PREFERENCE))GetProcAddress(u, "SetDisplayAutoRotationPreferences");
+        CHECK(pGetAR && pGetPref && pSetPref);
+        if (pGetAR && pGetPref && pSetPref) {
+            SetLastError(0xdeadbeef);
+            CHECK(!pGetAR(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+            AR_STATE st = 0;
+            CHECK(pGetAR(&st) && (st & AR_NOSENSOR) && (st & AR_NOT_SUPPORTED));
+
+            SetLastError(0xdeadbeef);
+            CHECK(!pGetPref(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+            ORIENTATION_PREFERENCE pref = (ORIENTATION_PREFERENCE)0x99;
+            CHECK(pGetPref(&pref) && pref == ORIENTATION_PREFERENCE_NONE);
+
+            CHECK(pSetPref(ORIENTATION_PREFERENCE_LANDSCAPE | ORIENTATION_PREFERENCE_LANDSCAPE_FLIPPED));
+            CHECK(pGetPref(&pref) && pref == (ORIENTATION_PREFERENCE_LANDSCAPE | ORIENTATION_PREFERENCE_LANDSCAPE_FLIPPED));
+
+            SetLastError(0xdeadbeef);
+            CHECK(!pSetPref((ORIENTATION_PREFERENCE)0x10) && GetLastError() == ERROR_INVALID_PARAMETER);
+            CHECK(!pSetPref((ORIENTATION_PREFERENCE)0xFFFFFFFFu) && GetLastError() == ERROR_INVALID_PARAMETER);
+            /* failed set leaves stored preference unchanged */
+            CHECK(pGetPref(&pref) && pref == (ORIENTATION_PREFERENCE_LANDSCAPE | ORIENTATION_PREFERENCE_LANDSCAPE_FLIPPED));
+
+            CHECK(pSetPref((ORIENTATION_PREFERENCE)0xF));
+            CHECK(pGetPref(&pref) && pref == (ORIENTATION_PREFERENCE)0xF);
+            CHECK(pSetPref(ORIENTATION_PREFERENCE_NONE));
+            CHECK(pGetPref(&pref) && pref == ORIENTATION_PREFERENCE_NONE);
+        }
+    }
 }
 
 /* Every API reports the same refresh rate for a display: the compositor's output mode (wl_output

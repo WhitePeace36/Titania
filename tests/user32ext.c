@@ -1383,6 +1383,260 @@ static void test_touch_pointer(void)
     }
 }
 
+static volatile LONG coal_cb_hits;
+static UINT_PTR coal_cb_id;
+static void CALLBACK coal_timer_proc(HWND h, UINT m, UINT_PTR id, DWORD t)
+{
+    (void)h; (void)t;
+    if (m == WM_TIMER) { coal_cb_id = id; InterlockedIncrement(&coal_cb_hits); }
+}
+
+struct gui_thr_res {
+    BOOL before;
+    DWORD err_after_false;
+    BOOL convert_ret;
+    BOOL after;
+    LPARAM extra_initial;
+    LPARAM extra_prev;
+    LPARAM extra_cur;
+};
+static DWORD WINAPI gui_check_thread(void *p)
+{
+    struct gui_thr_res *r = (struct gui_thr_res *)p;
+    SetLastError(0x13572468);
+    r->before = IsGUIThread(FALSE);
+    r->err_after_false = GetLastError();
+    r->extra_initial = GetMessageExtraInfo();
+    r->extra_prev = SetMessageExtraInfo((LPARAM)0x2468ACE0);
+    r->extra_cur = GetMessageExtraInfo();
+    r->convert_ret = IsGUIThread(TRUE);
+    r->after = IsGUIThread(FALSE);
+    return 0;
+}
+static DWORD WINAPI gui_win_thread(void *p)
+{
+    BOOL *res = (BOOL *)p;
+    HWND w = CreateWindowExW(0, L"STATIC", L"g", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    *res = w && IsGUIThread(FALSE);
+    if (w) DestroyWindow(w);
+    return 0;
+}
+
+static void test_game_core_user32(HINSTANCE inst)
+{
+    HMODULE u32 = GetModuleHandleA("user32.dll");
+    HMODULE w32u = LoadLibraryA("win32u.dll");
+
+    /* 1. GetWindowModuleFileNameA / W / un-suffixed alias */
+    {
+        typedef UINT (WINAPI *gwmfn_a_t)(HWND, LPSTR, UINT);
+        gwmfn_a_t pAlias = (gwmfn_a_t)GetProcAddress(u32, "GetWindowModuleFileName");
+        CHECK(pAlias != NULL);
+
+        char exe_a[MAX_PATH] = ""; WCHAR exe_w[MAX_PATH] = L"";
+        DWORD len_a = GetModuleFileNameA(NULL, exe_a, MAX_PATH);
+        DWORD len_w = GetModuleFileNameW(NULL, exe_w, MAX_PATH);
+        CHECK(len_a > 0 && len_w > 0);
+
+        HWND w = CreateWindowExW(0, L"STATIC", L"mod", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+        CHECK(w != NULL);
+        char ba[MAX_PATH] = ""; WCHAR bw[MAX_PATH] = L"";
+        CHECK(GetWindowModuleFileNameA(w, ba, MAX_PATH) == len_a && !strcmp(ba, exe_a));
+        CHECK(GetWindowModuleFileNameW(w, bw, MAX_PATH) == len_w && !wcscmp(bw, exe_w));
+        if (pAlias) {
+            ba[0] = 0;
+            CHECK(pAlias(w, ba, MAX_PATH) == len_a && !strcmp(ba, exe_a));
+        }
+
+        /* Truncation semantics: returns cap, NUL-terminates at cap-1, sets ERROR_INSUFFICIENT_BUFFER */
+        if (len_a > 4 && len_w > 4) {
+            UINT cut_a = len_a - 2, cut_w = len_w - 2;
+            memset(ba, 0x55, sizeof ba);
+            SetLastError(0xdeadbeef);
+            CHECK(GetWindowModuleFileNameA(w, ba, cut_a) == cut_a && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+            CHECK(ba[cut_a - 1] == '\0' && !strncmp(ba, exe_a, cut_a - 1));
+            memset(bw, 0x55, sizeof bw);
+            SetLastError(0xdeadbeef);
+            CHECK(GetWindowModuleFileNameW(w, bw, cut_w) == cut_w && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+            CHECK(bw[cut_w - 1] == 0 && !wcsncmp(bw, exe_w, cut_w - 1));
+        }
+        /* cchFileNameMax == 1, 0, and NULL buffer */
+        SetLastError(0xdeadbeef);
+        CHECK(GetWindowModuleFileNameA(w, ba, 1) == 1 && ba[0] == '\0' && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+        SetLastError(0xdeadbeef);
+        CHECK(GetWindowModuleFileNameW(w, bw, 1) == 1 && bw[0] == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+        SetLastError(0xdeadbeef);
+        CHECK(GetWindowModuleFileNameA(w, ba, 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+        SetLastError(0xdeadbeef);
+        CHECK(GetWindowModuleFileNameW(w, NULL, 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+        SetLastError(0xdeadbeef);
+        CHECK(GetWindowModuleFileNameA(w, NULL, 16) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef);
+        CHECK(GetWindowModuleFileNameW(w, NULL, 16) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+
+        /* Unmapped GWLP_HINSTANCE falls back to main module; valid DLL module returns that DLL */
+        SetWindowLongPtrW(w, GWLP_HINSTANCE, (LONG_PTR)0x12345);
+        ba[0] = 0; bw[0] = 0;
+        CHECK(GetWindowModuleFileNameA(w, ba, MAX_PATH) == len_a && !strcmp(ba, exe_a));
+        CHECK(GetWindowModuleFileNameW(w, bw, MAX_PATH) == len_w && !wcscmp(bw, exe_w));
+
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        WCHAR k32_path[MAX_PATH] = L"";
+        DWORD k32_len = k32 ? GetModuleFileNameW(k32, k32_path, MAX_PATH) : 0;
+        if (k32_len > 0) {
+            SetWindowLongPtrW(w, GWLP_HINSTANCE, (LONG_PTR)k32);
+            bw[0] = 0;
+            CHECK(GetWindowModuleFileNameW(w, bw, MAX_PATH) == k32_len && !wcscmp(bw, k32_path));
+        }
+
+        DestroyWindow(w);
+        /* Invalid / destroyed / desktop handles fail with ERROR_INVALID_WINDOW_HANDLE */
+        SetLastError(0xdeadbeef);
+        CHECK(GetWindowModuleFileNameA(w, ba, MAX_PATH) == 0 && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+        SetLastError(0xdeadbeef);
+        CHECK(GetWindowModuleFileNameW((HWND)(ULONG_PTR)0xdeadbeef, bw, MAX_PATH) == 0 && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+        SetLastError(0xdeadbeef);
+        CHECK(GetWindowModuleFileNameA(NULL, ba, MAX_PATH) == 0 && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+        SetLastError(0xdeadbeef);
+        CHECK(GetWindowModuleFileNameW(GetDesktopWindow(), bw, MAX_PATH) == 0 && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    }
+
+    /* 2. IsGUIThread & SetMessageExtraInfo (per-thread + win32u forwarder) */
+    {
+        CHECK(IsGUIThread(FALSE) == TRUE);   /* main thread already created windows / pumped messages */
+        CHECK(IsGUIThread(TRUE) == TRUE);
+
+        LPARAM big = (LPARAM)(LONG_PTR)-0x1234567;
+        LPARAM prev0 = SetMessageExtraInfo(big);
+        (void)prev0;
+        CHECK(GetMessageExtraInfo() == big);
+        LPARAM prev1 = SetMessageExtraInfo((LPARAM)0x55AA);
+        CHECK(prev1 == big && GetMessageExtraInfo() == (LPARAM)0x55AA);
+
+        struct gui_thr_res r = { 0 };
+        HANDLE th = CreateThread(NULL, 0, gui_check_thread, &r, 0, NULL);
+        CHECK(th && WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
+        if (th) CloseHandle(th);
+        CHECK(r.before == FALSE && r.err_after_false == 0x13572468);
+        CHECK(r.convert_ret == TRUE && r.after == TRUE);
+        CHECK(r.extra_initial == 0 && r.extra_prev == 0 && r.extra_cur == (LPARAM)0x2468ACE0);
+        /* main thread's extra info was untouched by worker thread */
+        CHECK(GetMessageExtraInfo() == (LPARAM)0x55AA);
+
+        BOOL win_gui = FALSE;
+        th = CreateThread(NULL, 0, gui_win_thread, &win_gui, 0, NULL);
+        CHECK(th && WaitForSingleObject(th, 5000) == WAIT_OBJECT_0 && win_gui == TRUE);
+        if (th) CloseHandle(th);
+
+        /* Retrieving a posted message resets GetMessageExtraInfo to 0 */
+        PostThreadMessageW(GetCurrentThreadId(), WM_USER + 41, 0, 0);
+        MSG m;
+        CHECK(PeekMessageW(&m, NULL, WM_USER + 41, WM_USER + 41, PM_REMOVE));
+        CHECK(GetMessageExtraInfo() == 0);
+
+        /* win32u!NtUserSetMessageExtraInfo forwards cleanly */
+        if (w32u) {
+            LPARAM (WINAPI *pNtSetExtra)(LPARAM) = (LPARAM (WINAPI *)(LPARAM))GetProcAddress(w32u, "NtUserSetMessageExtraInfo");
+            CHECK(pNtSetExtra != NULL);
+            if (pNtSetExtra) {
+                CHECK(pNtSetExtra((LPARAM)0x7788) == 0 && GetMessageExtraInfo() == (LPARAM)0x7788);
+                CHECK(SetMessageExtraInfo(0) == (LPARAM)0x7788 && GetMessageExtraInfo() == 0);
+            }
+        }
+    }
+
+    /* 3. SetCoalescableTimer (+ win32u!NtUserSetTimer) */
+    {
+        typedef UINT_PTR (WINAPI *sct_t)(HWND, UINT_PTR, UINT, TIMERPROC, ULONG);
+        sct_t pSCT = (sct_t)GetProcAddress(u32, "SetCoalescableTimer");
+        CHECK(pSCT != NULL);
+        if (pSCT) {
+            HWND tw = CreateWindowExW(0, L"STATIC", L"tmr", WS_POPUP, 0, 0, 10, 10, NULL, NULL, inst, NULL);
+            CHECK(tw != NULL);
+            /* Invalid tolerance delays */
+            SetLastError(0xdeadbeef);
+            CHECK(pSCT(tw, 1, 20, NULL, 0x7FFFFFF6u) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0xdeadbeef);
+            CHECK(pSCT(tw, 1, 20, NULL, 0x80000000u) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0xdeadbeef);
+            CHECK(pSCT(tw, 1, 20, NULL, 0xFFFFFFFEu) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+            /* Invalid HWND */
+            SetLastError(0xdeadbeef);
+            CHECK(pSCT((HWND)(ULONG_PTR)0xdeadbeef, 1, 20, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+
+            /* Valid tolerance bounds: MAX and NO_COALESCING */
+            UINT_PTR id_max = pSCT(tw, 77, 10000, NULL, 0x7FFFFFF5u);
+            CHECK(id_max == 77);
+            KillTimer(tw, 77);
+
+            /* Window timer fires with TIMERV_NO_COALESCING */
+            UINT_PTR wid = pSCT(tw, 42, 15, NULL, 0xFFFFFFFFu);
+            CHECK(wid == 42);
+            MSG m; BOOL got_wm_timer = FALSE;
+            DWORD t0 = GetTickCount();
+            while (!got_wm_timer && GetTickCount() - t0 < 2000) {
+                if (PeekMessageW(&m, tw, WM_TIMER, WM_TIMER, PM_REMOVE)) {
+                    if (m.wParam == 42) got_wm_timer = TRUE;
+                } else Sleep(5);
+            }
+            CHECK(got_wm_timer);
+            KillTimer(tw, 42);
+
+            /* NULL-hwnd callback timer fires with explicit tolerance delay */
+            coal_cb_hits = 0; coal_cb_id = 0;
+            UINT_PTR cid = pSCT(NULL, 0, 15, coal_timer_proc, 10);
+            CHECK(cid != 0);
+            t0 = GetTickCount();
+            while (!coal_cb_hits && GetTickCount() - t0 < 2000) {
+                if (PeekMessageW(&m, NULL, WM_TIMER, WM_TIMER, PM_REMOVE)) DispatchMessageW(&m);
+                else Sleep(5);
+            }
+            CHECK(coal_cb_hits > 0 && coal_cb_id == cid);
+            KillTimer(NULL, cid);
+
+            /* win32u!NtUserSetTimer forwards cleanly */
+            if (w32u) {
+                sct_t pNtSetTimer = (sct_t)GetProcAddress(w32u, "NtUserSetTimer");
+                CHECK(pNtSetTimer != NULL);
+                if (pNtSetTimer) {
+                    SetLastError(0xdeadbeef);
+                    CHECK(pNtSetTimer(tw, 9, 20, NULL, 0x7FFFFFF6u) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+                    CHECK(pNtSetTimer(tw, 9, 5000, NULL, 0) == 9);
+                    KillTimer(tw, 9);
+                }
+            }
+            DestroyWindow(tw);
+        }
+    }
+
+    /* 4. SwitchToThisWindow */
+    {
+        /* Invalid / NULL handles must not crash */
+        SwitchToThisWindow(NULL, FALSE);
+        SwitchToThisWindow((HWND)(ULONG_PTR)0xdeadbeef, TRUE);
+
+        HWND w1 = CreateWindowExW(0, L"STATIC", L"sw1", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 10, 10, 120, 80, NULL, NULL, inst, NULL);
+        HWND w2 = CreateWindowExW(0, L"STATIC", L"sw2", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 30, 30, 120, 80, NULL, NULL, inst, NULL);
+        CHECK(w1 && w2);
+        pump();
+        SwitchToThisWindow(w1, FALSE);
+        CHECK(GetForegroundWindow() == w1);
+        SwitchToThisWindow(w2, TRUE);
+        CHECK(GetForegroundWindow() == w2);
+
+        /* Minimized window: fUnknown=FALSE keeps iconic; fUnknown=TRUE restores & activates */
+        ShowWindow(w1, SW_MINIMIZE);
+        CHECK(IsIconic(w1));
+        SwitchToThisWindow(w1, FALSE);
+        CHECK(IsIconic(w1));
+        SwitchToThisWindow(w1, TRUE);
+        CHECK(!IsIconic(w1) && GetForegroundWindow() == w1);
+
+        DestroyWindow(w2);
+        DestroyWindow(w1);
+    }
+}
+
 int main(void)
 {
     if (strstr(GetCommandLineA(), " lastinput-child")) {   /* how long since the last input, at the first call */
@@ -1399,6 +1653,7 @@ int main(void)
     test_touch_pointer();
     test_msg_filter();
     test_cef_probes();
+    test_game_core_user32(inst);
     /* strings */
     WCHAR buf[64];
     CHECK(LoadStringW(inst, 1, buf, 64) == 5 && !wcscmp(buf, L"Hello"));
