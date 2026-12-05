@@ -8,6 +8,7 @@
  */
 #include "titania.h"
 #include <algorithm>
+#include <limits.h>
 #include <string.h>
 
 namespace {
@@ -47,9 +48,12 @@ typedef void *(WINAPI *merge_t)(UINT, void *, void *, LPARAM);
 
 bool dpa_reserve(DPA *d, int n)
 {
+    if (n < 0) return false;
     if (n <= d->max) return true;
     int grow = d->grow > 0 ? d->grow : 8;
+    if (n > INT_MAX - (grow - 1)) return false;
     int nmax = ((n + grow - 1) / grow) * grow;
+    if (nmax < n || (size_t)nmax > SIZE_MAX / sizeof(void *)) return false;
     void **p = (void **)mem_realloc(d->ptrs, (size_t)nmax * sizeof(void *));
     if (!p) return false;
     d->ptrs = p; d->max = nmax;
@@ -83,7 +87,7 @@ static WINAPI int tt_DPA_GetPtrIndex(DPA *d, const void *p)
 }
 static WINAPI BOOL tt_DPA_SetPtr(DPA *d, int i, void *p)
 {
-    if (!d || i < 0) return FALSE;
+    if (!d || i < 0 || i == INT_MAX) return FALSE;
     if (i >= d->count) {   /* grows the array, the gap is zeroed */
         if (!dpa_reserve(d, i + 1)) return FALSE;
         for (int k = d->count; k < i; k++) d->ptrs[k] = nullptr;
@@ -94,7 +98,7 @@ static WINAPI BOOL tt_DPA_SetPtr(DPA *d, int i, void *p)
 }
 static WINAPI int tt_DPA_InsertPtr(DPA *d, int i, void *p)
 {
-    if (!d || i < 0) return -1;
+    if (!d || i < 0 || d->count == INT_MAX) return -1;
     if (i > d->count) i = d->count;
     if (!dpa_reserve(d, d->count + 1)) return -1;
     memmove(d->ptrs + i + 1, d->ptrs + i, (size_t)(d->count - i) * sizeof(void *));
@@ -195,23 +199,27 @@ static WINAPI BOOL tt_DSA_GetItem(DSA *d, int i, void *dst)
 }
 static bool dsa_reserve(DSA *d, int n)
 {
+    if (n < 0 || d->item_size <= 0) return false;
     if (n <= d->max) return true;
-    int nmax = ((n + d->grow - 1) / d->grow) * d->grow;
-    void *p = mem_realloc(d->data, (size_t)nmax * d->item_size);
+    int grow = d->grow > 0 ? d->grow : 1;
+    if (n > INT_MAX - (grow - 1)) return false;
+    int nmax = ((n + grow - 1) / grow) * grow;
+    if (nmax < n || (size_t)nmax > SIZE_MAX / (size_t)d->item_size) return false;
+    void *p = mem_realloc(d->data, (size_t)nmax * (size_t)d->item_size);
     if (!p) return false;
     d->data = p; d->max = nmax;
     return true;
 }
 static WINAPI BOOL tt_DSA_SetItem(DSA *d, int i, void *src)
 {
-    if (!d || i < 0 || !src) return FALSE;
+    if (!d || i < 0 || i == INT_MAX || !src) return FALSE;
     if (i >= d->count) { if (!dsa_reserve(d, i + 1)) return FALSE; d->count = i + 1; }
     memmove((BYTE *)d->data + (size_t)i * d->item_size, src, (size_t)d->item_size);
     return TRUE;
 }
 static WINAPI int tt_DSA_InsertItem(DSA *d, int i, void *src)
 {
-    if (!d || i < 0) return -1;
+    if (!d || i < 0 || d->count == INT_MAX) return -1;
     if (i > d->count) i = d->count;
     if (!dsa_reserve(d, d->count + 1)) return -1;
     BYTE *at = (BYTE *)d->data + (size_t)i * d->item_size;

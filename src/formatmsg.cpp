@@ -16,6 +16,7 @@
  * ALLOCATE_BUFFER allocates with LocalAlloc (tt_local_alloc): the caller frees with LocalFree.
  */
 #include "titania.h"
+#include <limits.h>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -182,7 +183,8 @@ struct args_t {
 void put_num(std::u16string *o, const char *fmt_flags, int width, int prec, bool have_w, bool have_p, const char *len, char conv, unsigned long long v)
 {
     char f[32], buf[128];
-    snprintf(f, sizeof f, "%%%s%s%s%s%c", fmt_flags, have_w ? "*" : "", have_p ? ".*" : "", len, conv);
+    int fn = snprintf(f, sizeof f, "%%%s%s%s%s%c", fmt_flags, have_w ? "*" : "", have_p ? ".*" : "", len, conv);
+    if (fn < 0 || fn >= (int)sizeof f) return;
     int n;
     if (!strcmp(len, "ll")) {
         if (have_w && have_p) n = snprintf(buf, sizeof buf, f, width, prec, (unsigned long long)v);
@@ -222,9 +224,25 @@ bool format_insert(const char16_t *&p, unsigned n, const args_t &a, unsigned *la
     char conv = 's';
     if (*p == u'!') {
         const char16_t *q = p + 1;
-        while (*q == u'-' || *q == u'+' || *q == u' ' || *q == u'#' || *q == u'0') fl += (char)*q++;
-        if (*q == u'*') { star_w = have_w = true; q++; } else while (*q >= u'0' && *q <= u'9') { width = width * 10 + (*q++ - u'0'); have_w = true; }
-        if (*q == u'.') { q++; have_p = true; prec = 0; if (*q == u'*') { star_p = true; q++; } else while (*q >= u'0' && *q <= u'9') prec = prec * 10 + (*q++ - u'0'); }
+        unsigned nflags = 0;
+        while (*q == u'-' || *q == u'+' || *q == u' ' || *q == u'#' || *q == u'0') {
+            if (++nflags > 16) return false;
+            char ch = (char)*q++;
+            if (fl.find(ch) == std::string::npos) fl += ch;
+        }
+        if (*q == u'*') { star_w = have_w = true; q++; }
+        else while (*q >= u'0' && *q <= u'9') {
+            if (width > 1000000) return false;
+            width = width * 10 + (*q++ - u'0'); have_w = true;
+        }
+        if (*q == u'.') {
+            q++; have_p = true; prec = 0;
+            if (*q == u'*') { star_p = true; q++; }
+            else while (*q >= u'0' && *q <= u'9') {
+                if (prec > 1000000) return false;
+                prec = prec * 10 + (*q++ - u'0');
+            }
+        }
         /* size prefixes */
         if (q[0] == u'I' && q[1] == u'6' && q[2] == u'4') { len = "ll"; q += 3; }
         else if (q[0] == u'I' && q[1] == u'3' && q[2] == u'2') { len = ""; q += 3; }
@@ -237,16 +255,18 @@ bool format_insert(const char16_t *&p, unsigned n, const args_t &a, unsigned *la
         if (*q != u'!') return false;
         p = q + 1;
     }
+    if (!a.slots) return false;
     /* arguments: the first at n, '*' extras and the value after the furthest one used so far */
     unsigned idx = n;
     auto next = [&](bool first) -> ULONG_PTR { if (!first) { idx = (idx > *last ? idx : *last) + 1; } *last = idx > *last ? idx : *last; return a.slots[idx - 1]; };
     bool first = true;
-    if (star_w) { width = (int)next(first); first = false; if (width < 0) { fl += '-'; width = -width; } }
+    if (star_w) { width = (int)next(first); first = false; if (width < 0) { if (fl.find('-') == std::string::npos) fl += '-'; width = width == INT_MIN ? 0 : -width; } }
     if (star_p) { prec = (int)next(first); first = false; }
     ULONG_PTR v = next(first);
     unsigned long long v64 = v;
-    if (len == "ll" && sizeof(ULONG_PTR) == 4) {
-        /* x86: a 64-bit insert takes two DWORD_PTR slots (low, then high) from the va_list or the array */
+    bool is_float = conv == 'e' || conv == 'E' || conv == 'f' || conv == 'g' || conv == 'G';
+    if ((len == "ll" || is_float) && sizeof(ULONG_PTR) == 4) {
+        /* x86: a 64-bit integer or double takes two DWORD_PTR slots (low, then high) from the va_list or the array */
         ULONG_PTR hi = a.slots[idx];
         if (idx + 1 > *last) *last = idx + 1;
         v64 = (unsigned long long)hi << 32 | v;
@@ -285,9 +305,10 @@ bool format_insert(const char16_t *&p, unsigned n, const args_t &a, unsigned *la
         break;
     }
     case 'e': case 'E': case 'f': case 'g': case 'G': {
-        double dv; memcpy(&dv, &v, sizeof dv < sizeof v ? sizeof dv : sizeof v);
+        double dv; memcpy(&dv, &v64, sizeof dv);
         char f[32], buf[256];
-        snprintf(f, sizeof f, "%%%s%s%s%c", fl.c_str(), have_w ? "*" : "", have_p ? ".*" : "", conv);
+        int fn = snprintf(f, sizeof f, "%%%s%s%s%c", fl.c_str(), have_w ? "*" : "", have_p ? ".*" : "", conv);
+        if (fn < 0 || fn >= (int)sizeof f) return false;
         int k = have_w && have_p ? snprintf(buf, sizeof buf, f, width, prec, dv) : have_w ? snprintf(buf, sizeof buf, f, width, dv) : have_p ? snprintf(buf, sizeof buf, f, prec, dv) : snprintf(buf, sizeof buf, f, dv);
         for (int i = 0; i < k && i < (int)sizeof buf - 1; i++) o->push_back((unsigned char)buf[i]);
         break;
@@ -398,7 +419,7 @@ DWORD format_message(DWORD flags, const void *src, DWORD id, DWORD lang, void *b
     const args_t *ap = nullptr;
     if (va) {
         a.slots = (flags & F_ARRAY) ? (const ULONG_PTR *)va : *(const ULONG_PTR *const *)va;   /* a va_list is a pointer to the slots */
-        ap = &a;
+        if (a.slots) ap = &a;
     }
     std::u16string res; DWORD err;
     if (!format(msg, flags, ap, narrow, &res, &err)) { tt_set_last_error(err); return 0; }
@@ -416,6 +437,7 @@ DWORD format_message(DWORD flags, const void *src, DWORD id, DWORD lang, void *b
         return (DWORD)len;
     }
     if (len + 1 > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     memcpy(buf, narrow ? (const void *)nres.c_str() : (const void *)res.c_str(), (len + 1) * unit);
     return (DWORD)len;
 }

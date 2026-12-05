@@ -337,13 +337,16 @@ std::string icon_png(const Blob &img, int *px)
     int bpp = rd16(h + 14);
     uint32_t hsz = rd32(h), ncol = rd32(h + 32);
     if (w <= 0 || hh <= 0 || w > 1024 || hh > 1024 || rd32(h + 16) != 0 /* BI_RGB only */) return "";
+    if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 24 && bpp != 32) return "";
     if (bpp <= 8 && !ncol) ncol = 1u << bpp;
     if (bpp > 8) ncol = 0;
+    if (hsz > img.n || ncol > (img.n - hsz) / 4) return "";
     size_t pal = hsz, bits = pal + (size_t)ncol * 4;
     size_t xstride = (((size_t)w * bpp + 31) / 32) * 4, astride = (((size_t)w + 31) / 32) * 4;
-    if (bits + xstride * hh > img.n) return "";
-    const uint8_t *x = h + bits, *a = h + bits + xstride * hh;
-    bool have_mask = bits + xstride * hh + astride * hh <= img.n;
+    size_t xbytes = xstride * (size_t)hh, abytes = astride * (size_t)hh;
+    if (xbytes > img.n - bits) return "";
+    const uint8_t *x = h + bits, *a = h + bits + xbytes;
+    bool have_mask = abytes <= img.n - bits - xbytes;
     std::vector<uint8_t> rgba((size_t)w * hh * 4);
     bool any_alpha = false;
     for (int y = 0; y < hh; y++) {

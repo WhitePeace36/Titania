@@ -122,7 +122,10 @@ HANDLE load_icon(const ustr &file, int index, int size)
     FN("kernel32", LoadLibraryExW, HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD));
     FN("kernel32", FreeLibrary, BOOL (WINAPI *)(HMODULE));
     const WCHAR *name = nullptr; ustr n;
-    if (index < 0) name = (const WCHAR *)(uintptr_t)(-index);
+    if (index < 0) {
+        if (index < -65535) return nullptr;   /* rejects INT_MIN UB and non-IS_INTRESOURCE ordinals > 0xFFFF */
+        name = (const WCHAR *)(uintptr_t)(-index);
+    }
     else {
         std::vector<ustr> names = icon_group_names(file);
         if ((size_t)index >= names.size()) return nullptr;
@@ -192,7 +195,7 @@ DWORD_PTR exe_type(const ustr &path)
     size_t n = fread(h, 1, sizeof h, f); fclose(f);
     if (n < 64 || h[0] != 'M' || h[1] != 'Z') return 0;
     uint32_t pe = h[60] | h[61] << 8 | h[62] << 16 | (uint32_t)h[63] << 24;
-    if (pe + 0x5C + 2 > n || memcmp(h + pe, "PE\0\0", 4)) return 0x5A4D;          /* 'MZ': DOS */
+    if (pe > n || n - pe < 0x5E || memcmp(h + pe, "PE\0\0", 4)) return 0x5A4D;          /* 'MZ': DOS */
     const unsigned char *opt = h + pe + 24;
     WORD subsys = opt[68] | opt[69] << 8, maj = opt[48] | opt[49] << 8, min = opt[50] | opt[51] << 8;
     if (subsys == 3 /* CUI */) return 0x4550;
@@ -276,11 +279,16 @@ static WINAPI UINT tt_ExtractIconExW(const WCHAR *file, int index, HANDLE *large
     if (index == -1 && !large && !small) return total;
     FN("user32", GetSystemMetrics, int (WINAPI *)(int));
     int cl = GetSystemMetrics_(11), cs = GetSystemMetrics_(49 /* SM_CXSMICON */);
+    FN("user32", DestroyIcon, BOOL (WINAPI *)(HANDLE));
     UINT got = 0;
     for (UINT i = 0; i < n; i++) {
         int k = index < 0 ? index : index + (int)i;
         HANDLE l = large ? load_icon((const char16_t *)file, k, cl) : nullptr, s = small ? load_icon((const char16_t *)file, k, cs) : nullptr;
-        if ((large && !l) || (small && !s)) break;
+        if ((large && !l) || (small && !s)) {
+            if (l) DestroyIcon_(l);
+            if (s) DestroyIcon_(s);
+            break;
+        }
         if (large) large[i] = l;
         if (small) small[i] = s;
         got++;

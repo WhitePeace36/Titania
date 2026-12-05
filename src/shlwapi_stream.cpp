@@ -256,7 +256,7 @@ static WINAPI BOOL tt_SHAddDataBlock(DBH **list, const DBH *item)
     if (item->size > 0x7fffff00) return FALSE;   /* size math must not wrap */
     DWORD size = item->size & 3 ? ((item->size + 3) & ~3u) + (DWORD)sizeof(DBH) : item->size;
     size_t used = *list ? db_used(*list) : 0;
-    if (used + size + 4 > 0xffffffffu) return FALSE;
+    if (used > 0xffffffffu - 4 || size > 0xffffffffu - 4 - used) return FALSE;
     DBH *l = *list
         ? (DBH *)K32(LocalReAlloc, void *, void *, size_t, UINT)(*list, used + size + 4, 0x42 /* LMEM_MOVEABLE | LMEM_ZEROINIT */)
         : (DBH *)K32(LocalAlloc, void *, UINT, size_t)(0x40 /* LMEM_ZEROINIT */, size + 4);
@@ -333,13 +333,14 @@ static WINAPI HRESULT tt_SHReadDataBlockList(IStream_ *s, DBH **list)
         if (FAILED(hr) || got != size - 4) break;
         if (((DBH *)buf.data())->sig == DB_CONTAINER) continue;   /* SHAddDataBlock refuses these */
         DWORD slot = size & 3 ? ((size + 3) & ~3u) + (DWORD)sizeof(DBH) : size;
+        if (out.size() > 0xffffffffu - 4 || slot > 0xffffffffu - 4 - out.size()) { hr = E_OUTOFMEMORY; break; }
         size_t at = out.size();
         out.resize(at + slot, 0);
         BYTE *dst = out.data() + at;
         if (slot != size) { DBH c = { slot, DB_CONTAINER }; memcpy(dst, &c, sizeof c); dst += sizeof c; }
         memcpy(dst, buf.data(), size);
     }
-    if (!out.empty() && out.size() + 4 <= 0xffffffffu) {
+    if (!out.empty() && out.size() <= 0xffffffffu - 4) {
         if (DBH *l = (DBH *)K32(LocalAlloc, void *, UINT, size_t)(0x40 /* LMEM_ZEROINIT */, out.size() + 4)) {
             memcpy(l, out.data(), out.size());
             *list = l;

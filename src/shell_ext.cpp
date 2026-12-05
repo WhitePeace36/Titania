@@ -606,9 +606,9 @@ struct TaskMalloc final : IMalloc_ {
     { if (iid == IID_IUnknown_s || iid == IID_IMalloc_) { *out = this; return 0; } *out = nullptr; return (HRESULT)0x80004002; }
     ULONG WINAPI AddRef() override { return 2; }   /* a static object */
     ULONG WINAPI Release() override { return 1; }
-    void *WINAPI Alloc(SIZE_T n) override { return k32<void *(WINAPI *)(SIZE_T)>("CoTaskMemAlloc") ? ((void *(WINAPI *)(SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemAlloc"))(n) : nullptr; }
-    void *WINAPI Realloc(void *p, SIZE_T n) override { return ((void *(WINAPI *)(void *, SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemRealloc"))(p, n); }
-    void WINAPI Free(void *p) override { ((void (WINAPI *)(void *))tt_builtin_lookup("ole32", "CoTaskMemFree"))(p); }
+    void *WINAPI Alloc(SIZE_T n) override { auto fn = (void *(WINAPI *)(SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemAlloc"); return fn ? fn(n) : nullptr; }
+    void *WINAPI Realloc(void *p, SIZE_T n) override { auto fn = (void *(WINAPI *)(void *, SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemRealloc"); return fn ? fn(p, n) : nullptr; }
+    void WINAPI Free(void *p) override { if (auto fn = (void (WINAPI *)(void *))tt_builtin_lookup("ole32", "CoTaskMemFree")) fn(p); }
     SIZE_T WINAPI GetSize(void *p) override { return p ? tt_heap_size(p) : (SIZE_T)-1; }
     int WINAPI DidAlloc(void *p) override { return p ? -1 : 0; }
     void WINAPI HeapMinimize() override {}
@@ -697,18 +697,36 @@ static WINAPI HRESULT tt_StringFromCLSID(const GUID *g, WCHAR **out)
     *out = s;
     return 0;
 }
-/* IInitializeSpy: registered and released; Titania does not call spies */
+/* IInitializeSpy: registered and released via a mutex-protected table (never pointer-mangled cookies) */
+static pthread_mutex_t spy_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<std::pair<uint64_t, tt::IUnknown *>> init_spies;
+static uint64_t init_spy_next = 1;
 static WINAPI HRESULT tt_CoRegisterInitializeSpy(tt::IUnknown *spy, uint64_t *cookie)
 {
     if (!spy || !cookie) return E_INVALIDARG_;
-    static uint64_t next = 1;
     spy->AddRef();
-    *cookie = __atomic_fetch_add(&next, 1, __ATOMIC_RELAXED) | ((uint64_t)(uintptr_t)spy << 16);
+    uint64_t c;
+    {
+        tt::ScopedLock l(spy_lock);
+        c = init_spy_next++;
+        init_spies.push_back({ c, spy });
+    }
+    *cookie = c;
     return 0;
 }
 static WINAPI HRESULT tt_CoRevokeInitializeSpy(uint64_t cookie)
 {
-    tt::IUnknown *spy = (tt::IUnknown *)(uintptr_t)(cookie >> 16);
+    tt::IUnknown *spy = nullptr;
+    {
+        tt::ScopedLock l(spy_lock);
+        for (size_t i = 0; i < init_spies.size(); i++) {
+            if (init_spies[i].first == cookie) {
+                spy = init_spies[i].second;
+                init_spies.erase(init_spies.begin() + (long)i);
+                break;
+            }
+        }
+    }
     if (!spy) return E_INVALIDARG_;
     spy->Release();
     return 0;

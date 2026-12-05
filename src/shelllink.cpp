@@ -528,7 +528,8 @@ struct LinkReader {
     bool take(size_t n)
     {
         if (!n) return true;
-        if (buf.size() + n > (64u << 20)) { hr = E_FAIL; return false; }
+        constexpr size_t LIMIT = 64u << 20;
+        if (buf.size() > LIMIT || n > LIMIT - buf.size()) { hr = E_FAIL; return false; }
         if (n > left) left = ~0ull;   /* the structure goes on past the claimed size: Stat is wrong, Windows ignores it */
         size_t at = buf.size();
         buf.resize(at + n);
