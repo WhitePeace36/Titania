@@ -69,7 +69,7 @@ HANDLE side(void *h, bool cu)
 {
     if (is_predef(h)) return (HANDLE)h;
     USKey *k = us(h);
-    return k ? (cu ? k->cu : k->lm) : nullptr;
+    return k ? (cu ? __atomic_load_n(&k->cu, __ATOMIC_ACQUIRE) : __atomic_load_n(&k->lm, __ATOMIC_ACQUIRE)) : nullptr;
 }
 HANDLE dup(HANDLE h)
 {
@@ -143,6 +143,7 @@ static WINAPI LONG tt_SHRegCreateUSKeyW(const WCHAR *path, DWORD sam, void *rela
     LONG r = ERROR_SUCCESS;
     if (flags & (SET_HKCU | SET_FORCE_HKCU)) r = reg_create()(k->cu_start, path, 0, nullptr, 0, sam, nullptr, &k->cu, nullptr);
     if (!r && (flags & (SET_HKLM | SET_FORCE_HKLM))) r = reg_create()(k->lm_start, path, 0, nullptr, 0, sam, nullptr, &k->lm, nullptr);
+    if (USKey *rel = us(relative)) invalidate_both(rel);
     if (r) { close_us(k); return r; }
     *out = k;
     return ERROR_SUCCESS;
@@ -246,9 +247,23 @@ static WINAPI LONG tt_SHRegWriteUSValueW(void *h, const WCHAR *value, DWORD type
     for (int cu = 1; cu >= 0; cu--) {
         DWORD want = cu ? SET_HKCU : SET_HKLM, force = cu ? SET_FORCE_HKCU : SET_FORCE_HKLM;
         if (!(flags & (want | force))) continue;
-        HANDLE &key = cu ? k->cu : k->lm;
+        HANDLE key = side(h, cu != 0);
         HANDLE start = cu ? k->cu_start : k->lm_start;
-        if (!key && (r = reg_create()(start, (const WCHAR *)k->path.c_str(), 0, nullptr, 0, 0x02000000, nullptr, &key, nullptr))) { key = nullptr; if (flags & force) { invalidate_both(k); return r; } continue; }
+        if (!key) {
+            HANDLE created = nullptr;
+            if ((r = reg_create()(start, (const WCHAR *)k->path.c_str(), 0, nullptr, 0, 0x02000000, nullptr, &created, nullptr))) {
+                if (flags & force) { invalidate_both(k); return r; }
+                continue;
+            }
+            HANDLE extra = nullptr;
+            {
+                tt::ScopedLock l(k->lock);
+                HANDLE *slot = cu ? &k->cu : &k->lm;
+                if (!*slot) { __atomic_store_n(slot, created, __ATOMIC_RELEASE); key = created; }
+                else { key = *slot; extra = created; }
+            }
+            if (extra) close_key(extra);
+        }
         DWORD n = 0;
         if ((flags & force) || reg_query()(key, value, nullptr, nullptr, nullptr, &n)) r = set(key, value, 0, type, (const BYTE *)data, len);
         if (r) { invalidate_both(k); return r; }
@@ -294,11 +309,12 @@ static WINAPI LONG tt_SHRegDeleteUSValueW(void *h, const WCHAR *value, int flags
     USKey *k = us(h);
     if (!k) return ERROR_INVALID_PARAMETER;
     REG(del, RegDeleteValueW, LONG (WINAPI *RegDeleteValueW_t)(HANDLE, const WCHAR *));
-    bool cu = flags == ENUM_HKCU || flags == ENUM_BOTH || (flags == ENUM_DEFAULT && k->cu);
-    bool lm = flags == ENUM_HKLM || flags == ENUM_BOTH || (flags == ENUM_DEFAULT && !k->cu);
+    HANDLE hcu = side(h, true), hlm = side(h, false);
+    bool cu = flags == ENUM_HKCU || flags == ENUM_BOTH || (flags == ENUM_DEFAULT && hcu);
+    bool lm = flags == ENUM_HKLM || flags == ENUM_BOTH || (flags == ENUM_DEFAULT && !hcu);
     LONG r = 2, r2;
-    if (cu && k->cu) r = del(k->cu, value);
-    if (lm && k->lm && (r2 = del(k->lm, value)) != 2) r = r == 0 ? r : r2;
+    if (cu && hcu) r = del(hcu, value);
+    if (lm && hlm && (r2 = del(hlm, value)) != 2) r = r == 0 ? r : r2;
     invalidate_both(k);
     return r;
 }
@@ -322,11 +338,12 @@ static WINAPI LONG tt_SHRegDeleteEmptyUSKeyW(void *h, const WCHAR *sub, int flag
 {
     USKey *k = us(h);
     if (!k) return ERROR_INVALID_PARAMETER;
-    bool cu = flags == ENUM_HKCU || flags == ENUM_BOTH || (flags == ENUM_DEFAULT && k->cu);
-    bool lm = flags == ENUM_HKLM || flags == ENUM_BOTH || (flags == ENUM_DEFAULT && !k->cu);
+    HANDLE hcu = side(h, true), hlm = side(h, false);
+    bool cu = flags == ENUM_HKCU || flags == ENUM_BOTH || (flags == ENUM_DEFAULT && hcu);
+    bool lm = flags == ENUM_HKLM || flags == ENUM_BOTH || (flags == ENUM_DEFAULT && !hcu);
     LONG r = 2, r2;
-    if (cu && k->cu) r = delete_empty(k->cu, sub);
-    if (lm && k->lm && (r2 = delete_empty(k->lm, sub)) != 2) r = r == 0 ? r : r2;
+    if (cu && hcu) r = delete_empty(hcu, sub);
+    if (lm && hlm && (r2 = delete_empty(hlm, sub)) != 2) r = r == 0 ? r : r2;
     invalidate_both(k);
     return r;
 }

@@ -574,6 +574,7 @@ public:
             HRESULT thr = r->SetCurrentMediaType(0xFFFFFFFC, nullptr, t);
             if (thr < 0 && got_nv12) {
                 got_nv12 = false;
+                { tt::ScopedLock l(lock_); prefer_nv12_ = false; }
                 t->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
                 thr = r->SetCurrentMediaType(0xFFFFFFFC, nullptr, t);
             }

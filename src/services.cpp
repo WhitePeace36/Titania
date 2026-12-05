@@ -1323,7 +1323,8 @@ static WINAPI BOOL tt_SetServiceBits(void *h, DWORD bits, BOOL set, BOOL immedia
 {
     (void)immediate;
     running *r = (running *)h;
-    if (!r || r != current) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!r || r != __atomic_load_n(&current, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt::ScopedLock l(r->lock);
     r->bits = set ? r->bits | bits : r->bits & ~bits;
     return TRUE;
 }

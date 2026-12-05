@@ -206,7 +206,7 @@ static void hint_sweep(void)
         return;
     }
     __atomic_store_n(&hint_cleaned_ms, now, __ATOMIC_RELAXED);
-    bool idle = true, woke = false;
+    bool idle = true;
     for (uint32_t b = 1; b < 1024; b++) {
         uint32_t v = __atomic_load_n(&page[b], __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&hint_local[b], __ATOMIC_RELAXED)) { idle = false; continue; }
@@ -215,9 +215,8 @@ static void hint_sweep(void)
         v = __atomic_exchange_n(&page[b], 0, __ATOMIC_SEQ_CST);
         __atomic_sub_fetch(&page[0], v, __ATOMIC_SEQ_CST);
         hint_byte(hint_sweep_fd, F_UNLCK, b);
-        woke = true;
+        hint_sweep_wake();
     }
-    if (woke) hint_sweep_wake();
     uint32_t t = __atomic_load_n(&page[0], __ATOMIC_SEQ_CST);
     if (idle && t) {
         bool any = false;

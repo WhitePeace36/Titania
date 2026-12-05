@@ -74,32 +74,65 @@ static pthread_once_t once = PTHREAD_ONCE_INIT;
 
 static DWORD rec_size(const std::u16string &n) { return (DWORD)((12 + n.size() * 2 + 3) & ~(size_t)3); }
 
-static void add_watches_into(int ino, const std::string &root, bool subtree, DWORD filter,
-                             std::unordered_map<int, std::string> &wds, size_t base_count,
-                             const std::string &rel, int depth)
+static void add_watches(tt_dirwatch *w, const std::string &rel, int depth)
 {
-    std::string path = rel.empty() ? root : root + "/" + rel;
+    std::string path = rel.empty() ? w->root : w->root + "/" + rel;
     uint32_t mask = IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_MODIFY | IN_ATTRIB |
                     IN_DELETE_SELF | IN_ONLYDIR | IN_EXCL_UNLINK | IN_DONT_FOLLOW;
-    if (filter & NF_LAST_ACCESS) mask |= IN_ACCESS;
-    int wd = inotify_add_watch(ino, path.c_str(), mask);
+    if (w->filter & NF_LAST_ACCESS) mask |= IN_ACCESS;
+    int wd = inotify_add_watch(w->ino, path.c_str(), mask);
     if (wd < 0) return;
-    wds[wd] = rel;
-    if (!subtree || depth > 64 || base_count + wds.size() >= MAX_SUBDIRS) return;
+    w->wds[wd] = rel;
+    if (!w->subtree || depth > 64 || w->wds.size() >= MAX_SUBDIRS) return;
     DIR *d = opendir(path.c_str());
     if (!d) return;
     while (dirent *e = readdir(d)) {
         if (e->d_name[0] == '.' && (!e->d_name[1] || (e->d_name[1] == '.' && !e->d_name[2]))) continue;
         bool dir = e->d_type == DT_DIR;
         if (e->d_type == DT_UNKNOWN) { struct stat st; dir = !fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) && S_ISDIR(st.st_mode); }
-        if (dir) add_watches_into(ino, root, subtree, filter, wds, base_count,
-                                  rel.empty() ? std::string(e->d_name) : rel + "/" + e->d_name, depth + 1);
+        if (dir) add_watches(w, rel.empty() ? std::string(e->d_name) : rel + "/" + e->d_name, depth + 1);
     }
     closedir(d);
 }
-static void add_watches(tt_dirwatch *w, const std::string &rel, int depth)
+/* upgrade an already-live watch from subtree=false to subtree=true:
+ * scan subdirectories outside dw_lock; pair each inotify_add_watch + w->wds.emplace briefly under dw_lock
+ * so watcher never sees an unregistered wd or gets a renamed path overwritten by a stale snapshot. */
+static void upgrade_subtree_unlocked(tt_dirwatch *w, const std::string &root, DWORD filter)
 {
-    add_watches_into(w->ino, w->root, w->subtree, w->filter, w->wds, 0, rel, depth);
+    uint32_t mask = IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_MODIFY | IN_ATTRIB |
+                    IN_DELETE_SELF | IN_ONLYDIR | IN_EXCL_UNLINK | IN_DONT_FOLLOW;
+    if (filter & NF_LAST_ACCESS) mask |= IN_ACCESS;
+    std::vector<std::pair<std::string, int>> stack;
+    stack.emplace_back("", 0);
+    while (!stack.empty()) {
+        auto [rel, depth] = std::move(stack.back());
+        stack.pop_back();
+        if (depth > 64) continue;
+        std::string path = rel.empty() ? root : root + "/" + rel;
+        std::vector<std::string> subdirs;
+        if (DIR *d = opendir(path.c_str())) {
+            while (dirent *e = readdir(d)) {
+                if (e->d_name[0] == '.' && (!e->d_name[1] || (e->d_name[1] == '.' && !e->d_name[2]))) continue;
+                bool dir = e->d_type == DT_DIR;
+                if (e->d_type == DT_UNKNOWN) {
+                    struct stat st;
+                    dir = !fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW) && S_ISDIR(st.st_mode);
+                }
+                if (dir) subdirs.push_back(rel.empty() ? std::string(e->d_name) : rel + "/" + e->d_name);
+            }
+            closedir(d);
+        }
+        for (const std::string &crel : subdirs) {
+            std::string cpath = root + "/" + crel;
+            pthread_mutex_lock(&dw_lock);
+            bool cap = w->wds.size() >= MAX_SUBDIRS;
+            int wd = cap ? -1 : inotify_add_watch(w->ino, cpath.c_str(), mask);
+            bool inserted = wd >= 0 && w->wds.emplace(wd, crel).second;
+            pthread_mutex_unlock(&dw_lock);
+            if (cap) return;
+            if (inserted && depth + 1 <= 64) stack.emplace_back(crel, depth + 1);
+        }
+    }
 }
 
 struct dw_completion {
@@ -167,7 +200,7 @@ static WINAPI void apc_tramp(ULONG_PTR p) { apc_args *a = (apc_args *)p; a->cb(a
 static void finish_locked(tt_dirwatch *w, NTSTATUS status, DWORD bytes, dw_completion *comp, bool owner_pinned)
 {
     if (!w->req) {
-        if (owner_pinned && w->owner) tt_object_release(w->owner);
+        if (owner_pinned && w->owner) { comp->has = true; comp->owner = w->owner; comp->owner_ref = true; }
         return;
     }
     w->req = false;
@@ -399,17 +432,19 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
         }
     }
     if (w->filter != filter || w->subtree != !!subtree) {   /* Windows keeps the first call's settings; follow the newest */
+        DWORD old_filter = w->filter;
         w->filter = filter;
         if (!w->subtree && subtree) {
             w->subtree = true;
-            int ino = w->ino;
+            if ((filter & NF_LAST_ACCESS) && !(old_filter & NF_LAST_ACCESS)) {
+                uint32_t mask = IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_MODIFY | IN_ATTRIB |
+                                IN_DELETE_SELF | IN_ONLYDIR | IN_EXCL_UNLINK | IN_DONT_FOLLOW | IN_ACCESS;
+                inotify_add_watch(w->ino, w->root.c_str(), mask);
+            }
             std::string root = w->root;
-            size_t cur = w->wds.size();
             pthread_mutex_unlock(&dw_lock);
-            std::unordered_map<int, std::string> extra;
-            add_watches_into(ino, root, true, filter, extra, cur, "", 0);
+            upgrade_subtree_unlocked(w, root, filter);
             pthread_mutex_lock(&dw_lock);
-            for (auto &kv : extra) w->wds[kv.first] = std::move(kv.second);
         }
     }
     if (w->req) {

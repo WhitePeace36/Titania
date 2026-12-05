@@ -1865,11 +1865,10 @@ int exec(Node *n, const ws &src, IO io)
         SecAttr sa = { sizeof sa, nullptr, FALSE };
         if (!CreatePipe_()(&rd, &wr, &sa, 0)) return 1;
         IO lio = { io.in, wr, io.err }, rio = { rd, io.out, io.err };
-        /* Keep rd non-inheritable while spawning the left child and wr non-inheritable/closed
-         * before spawning the right child so early right-side exit delivers ERROR_BROKEN_PIPE. */
-        SetHandleInformation_()(rd, 1, 0);
+        /* Both ends start non-inheritable; spawn_cmd() enables inheritance only on the passed end
+         * (wr for the left child, rd for the right child after closing wr), so early right-side
+         * exit delivers ERROR_BROKEN_PIPE instead of deadlocking. */
         HANDLE a = spawn_cmd(src_of(n->l.get(), src), lio);
-        SetHandleInformation_()(wr, 1, 0);
         CloseHandle_()(wr);
         HANDLE b = spawn_cmd(src_of(n->r.get(), src), rio);
         CloseHandle_()(rd);

@@ -59,30 +59,55 @@ using namespace ttcom;
 /* ------------------------------------------------------------------ registered class objects */
 
 namespace {
-struct reg_class { GUID clsid; tt::IUnknown *obj; DWORD ctx, flags, cookie; long apt; bool used; };
+struct reg_class { GUID clsid; tt::IUnknown *obj; DWORD ctx, flags, cookie; long apt; bool used; int in_use = 0; bool revoked = false; };
 pthread_mutex_t classes_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<reg_class> classes;
 DWORD next_cookie;
 bool local_suspended;                                       /* CoSuspendClassObjects */
 
-/* a registered class object visible to apartment `apt` for `ctx`, referenced; classes_lock held */
-tt::IUnknown *find_registered_locked(const GUID &clsid, DWORD ctx, long apt)
+/* unpin a reg_class by cookie after unlocked AddRef(); classes_lock must NOT be held */
+void unpin_class(DWORD cookie)
 {
+    tt::IUnknown *drop = nullptr;
+    pthread_mutex_lock(&classes_lock);
+    for (size_t i = 0; i < classes.size(); i++) {
+        if (classes[i].cookie != cookie) continue;
+        if (--classes[i].in_use == 0 && classes[i].revoked) {
+            drop = classes[i].obj;
+            classes.erase(classes.begin() + (long)i);
+        }
+        break;
+    }
+    pthread_mutex_unlock(&classes_lock);
+    if (drop) drop->Release();
+}
+/* a registered class object visible to apartment `apt` for `ctx`, referenced outside classes_lock */
+tt::IUnknown *find_registered(const GUID &clsid, DWORD ctx, long apt)
+{
+    tt::IUnknown *obj = nullptr;
+    DWORD cookie = 0;
+    pthread_mutex_lock(&classes_lock);
     for (reg_class &c : classes) {
-        if (!(c.clsid == clsid) || !(c.ctx & ctx) || (c.flags & REGCLS_SUSPENDED) || c.used) continue;
+        if (c.revoked || !(c.clsid == clsid) || !(c.ctx & ctx) || (c.flags & REGCLS_SUSPENDED) || c.used) continue;
         bool local = (c.ctx & ctx & CLSCTX_LOCAL_SERVER) && !local_suspended;
         if (c.apt != apt && !local) continue;               /* in-process activation stays in the apartment */
         if (local && c.flags == REGCLS_SINGLEUSE && !(c.ctx & ctx & CLSCTX_INPROC_SERVER)) c.used = true;
-        c.obj->AddRef();
-        return c.obj;
+        c.in_use++;
+        obj = c.obj;
+        cookie = c.cookie;
+        break;
     }
-    return nullptr;
+    pthread_mutex_unlock(&classes_lock);
+    if (!obj) return nullptr;
+    obj->AddRef();
+    unpin_class(cookie);
+    return obj;
 }
 /* whether another live local-server registration of clsid remains; classes_lock held */
 bool local_registered_locked(const GUID &clsid)
 {
     for (reg_class &c : classes)
-        if (c.clsid == clsid && (c.ctx & CLSCTX_LOCAL_SERVER) && !(c.flags & REGCLS_SUSPENDED) && !c.used) return true;
+        if (!c.revoked && c.clsid == clsid && (c.ctx & CLSCTX_LOCAL_SERVER) && !(c.flags & REGCLS_SUSPENDED) && !c.used) return true;
     return false;
 }
 }
@@ -94,16 +119,22 @@ tt::IUnknown *tt_com_remote_class(const GUID &clsid, const GUID &iid, long *apt,
     (void)iid;
     pthread_mutex_lock(&classes_lock);
     tt::IUnknown *obj = nullptr;
+    DWORD cookie = 0;
     bool unpublish = false;
     if (!local_suspended)
         for (reg_class &c : classes) {
-            if (!(c.clsid == clsid) || !(c.ctx & CLSCTX_LOCAL_SERVER) || (c.flags & REGCLS_SUSPENDED) || c.used) continue;
+            if (c.revoked || !(c.clsid == clsid) || !(c.ctx & CLSCTX_LOCAL_SERVER) || (c.flags & REGCLS_SUSPENDED) || c.used) continue;
             if (c.flags == REGCLS_SINGLEUSE) c.used = true;
-            obj = c.obj; obj->AddRef(); *apt = c.apt;
+            c.in_use++;
+            obj = c.obj; cookie = c.cookie; *apt = c.apt;
             unpublish = !local_registered_locked(clsid);
             break;
         }
     pthread_mutex_unlock(&classes_lock);
+    if (obj) {
+        obj->AddRef();
+        unpin_class(cookie);
+    }
     if (unpublish) orpc::publish_class(clsid, false);
     if (!obj) *hr = REGDB_E_CLASSNOTREG;
     return obj;
@@ -117,11 +148,14 @@ void tt_com_revoke_apartment(long apt)
     std::vector<GUID> unpublish;
     pthread_mutex_lock(&classes_lock);
     for (size_t i = 0; i < classes.size();)
-        if (classes[i].apt == apt) {
-            drop.push_back(classes[i].obj);
+        if (!classes[i].revoked && classes[i].apt == apt) {
+            classes[i].revoked = true;
             GUID g = classes[i].clsid;
             bool local = classes[i].ctx & CLSCTX_LOCAL_SERVER;
-            classes.erase(classes.begin() + (long)i);
+            if (classes[i].in_use == 0) {
+                drop.push_back(classes[i].obj);
+                classes.erase(classes.begin() + (long)i);
+            } else i++;
             if (local && !local_registered_locked(g)) unpublish.push_back(g);
         } else i++;
     pthread_mutex_unlock(&classes_lock);
@@ -140,10 +174,10 @@ static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *
     obj->AddRef();
     pthread_mutex_lock(&classes_lock);
     for (reg_class &c : classes)
-        if (c.clsid == *clsid && c.apt == apt && (c.ctx & ctx)) { pthread_mutex_unlock(&classes_lock); obj->Release(); return CO_E_OBJISREG; }
+        if (!c.revoked && c.clsid == *clsid && c.apt == apt && (c.ctx & ctx)) { pthread_mutex_unlock(&classes_lock); obj->Release(); return CO_E_OBJISREG; }
     DWORD k = ++next_cookie;
     if (!k) k = ++next_cookie;
-    classes.push_back({ *clsid, obj, ctx, flags, k, apt, false });
+    classes.push_back({ *clsid, obj, ctx, flags, k, apt, false, 0, false });
     bool publish = (ctx & CLSCTX_LOCAL_SERVER) && !(flags & REGCLS_SUSPENDED) && !local_suspended;
     pthread_mutex_unlock(&classes_lock);
     if (ctx & CLSCTX_LOCAL_SERVER) orpc::prepare_apartment();   /* activations from other processes run in this apartment */
@@ -157,16 +191,20 @@ static WINAPI HRESULT tt_CoRevokeClassObject(DWORD cookie)
     if (apt < 0) return CO_E_NOTINITIALIZED;
     pthread_mutex_lock(&classes_lock);
     for (size_t i = 0; i < classes.size(); i++) {
-        if (classes[i].cookie != cookie) continue;
+        if (classes[i].cookie != cookie || classes[i].revoked) continue;
         if (classes[i].apt != apt) { pthread_mutex_unlock(&classes_lock); return RPC_E_WRONG_THREAD; }
-        tt::IUnknown *o = classes[i].obj;
+        classes[i].revoked = true;
+        tt::IUnknown *o = nullptr;
         GUID g = classes[i].clsid;
         bool local = classes[i].ctx & CLSCTX_LOCAL_SERVER;
-        classes.erase(classes.begin() + (long)i);
+        if (classes[i].in_use == 0) {
+            o = classes[i].obj;
+            classes.erase(classes.begin() + (long)i);
+        }
         bool unpublish = local && !local_registered_locked(g);
         pthread_mutex_unlock(&classes_lock);
         if (unpublish) orpc::publish_class(g, false);
-        o->Release();
+        if (o) o->Release();
         return S_OK;
     }
     pthread_mutex_unlock(&classes_lock);
@@ -177,6 +215,7 @@ static WINAPI HRESULT tt_CoResumeClassObjects(void)
     std::vector<GUID> pub;
     pthread_mutex_lock(&classes_lock);
     for (reg_class &c : classes) {
+        if (c.revoked) continue;
         c.flags &= ~REGCLS_SUSPENDED;
         if ((c.ctx & CLSCTX_LOCAL_SERVER) && !c.used) pub.push_back(c.clsid);
     }
@@ -191,7 +230,7 @@ static WINAPI HRESULT tt_CoSuspendClassObjects(void)
     std::vector<GUID> pub;
     pthread_mutex_lock(&classes_lock);
     local_suspended = true;
-    for (reg_class &c : classes) if (c.ctx & CLSCTX_LOCAL_SERVER) pub.push_back(c.clsid);
+    for (reg_class &c : classes) if (!c.revoked && (c.ctx & CLSCTX_LOCAL_SERVER)) pub.push_back(c.clsid);
     pthread_mutex_unlock(&classes_lock);
     for (const GUID &g : pub) orpc::publish_class(g, false);
     return S_OK;
@@ -299,12 +338,14 @@ HRESULT server_class_object(WCHAR *path, const GUID &clsid, const GUID &iid, voi
     typedef HRESULT (WINAPI *dgco_t)(const GUID &, const GUID &, void **);
     dgco_t dgco = (dgco_t)api<getproc_t>("kernel32", "GetProcAddress")(m, "DllGetClassObject");
     if (!dgco) { api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary")(m); return CO_E_ERRORINDLL; }
+    /* Hold our LoadLibraryExW ref across dgco() so a concurrent CoFreeUnusedLibrariesEx cannot
+     * unload the DLL mid-call; register/deduplicate in servers only after dgco() returns. */
+    HRESULT hr = dgco(clsid, iid, out);
     bool dup = false;
     pthread_mutex_lock(&servers_lock);
     for (server_dll &s : servers) if (s.mod == m) { s.used = true; dup = true; break; }
     if (!dup) servers.push_back({ m, false, true });
     pthread_mutex_unlock(&servers_lock);
-    HRESULT hr = dgco(clsid, iid, out);
     if (dup) api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary")(m);   /* one reference per server is enough */
     return hr;
 }
@@ -314,9 +355,7 @@ HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid,
 {
     *out = nullptr;
     long apt = tt_com_apartment();
-    pthread_mutex_lock(&classes_lock);
-    tt::IUnknown *reg = classes.empty() ? nullptr : find_registered_locked(clsid_in, ctx, apt);
-    pthread_mutex_unlock(&classes_lock);
+    tt::IUnknown *reg = find_registered(clsid_in, ctx, apt);
     if (reg) { HRESULT hr = reg->QueryInterface(iid, out); reg->Release(); return hr; }
     if (ctx & (CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER)) {
         /* a class of a Microsoft redistributable (src/redist.cpp: XAudio2 2.0-2.7, MSXML 4.0; Titania has no builtin of
@@ -843,10 +882,11 @@ public:
 class BindCtx final : public tt::Com<BindCtx, IBindCtx> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<tt::IUnknown *> bound_;
-    struct param { WCHAR *key; tt::IUnknown *obj; };
+    struct param { WCHAR *key; tt::IUnknown *obj; uint64_t id; int in_use = 0; bool revoked = false; };
     std::vector<param> params_;
+    uint64_t next_param_id_ = 1;
     BIND_OPTS3 opts_ = {};
-    long find_param(const WCHAR *k) { for (size_t i = 0; i < params_.size(); i++) if (!wcs_cmp(params_[i].key, k)) return (long)i; return -1; }
+    long find_param(const WCHAR *k) { for (size_t i = 0; i < params_.size(); i++) if (!params_[i].revoked && !wcs_cmp(params_[i].key, k)) return (long)i; return -1; }
 public:
     BindCtx()
     {
@@ -910,8 +950,17 @@ public:
         pthread_mutex_lock(&lock_);
         long i = find_param(key);
         tt::IUnknown *old = nullptr;
-        if (i >= 0) { old = params_[(size_t)i].obj; params_[(size_t)i].obj = obj; }
-        else params_.push_back({ tt_co_wcsdup(key), obj });
+        if (i >= 0) {
+            if (params_[(size_t)i].in_use == 0) {
+                old = params_[(size_t)i].obj;
+                params_[(size_t)i].obj = obj;
+            } else {
+                params_[(size_t)i].revoked = true;
+                params_.push_back({ tt_co_wcsdup(key), obj, next_param_id_++, 0, false });
+            }
+        } else {
+            params_.push_back({ tt_co_wcsdup(key), obj, next_param_id_++, 0, false });
+        }
         pthread_mutex_unlock(&lock_);
         if (old) old->Release();
         return S_OK;
@@ -923,16 +972,36 @@ public:
         if (!key) return E_INVALIDARG;
         pthread_mutex_lock(&lock_);
         long i = find_param(key);
-        if (i >= 0) { *out = params_[(size_t)i].obj; (*out)->AddRef(); }
+        if (i < 0) { pthread_mutex_unlock(&lock_); return E_FAIL; }
+        tt::IUnknown *obj = params_[(size_t)i].obj;
+        uint64_t id = params_[(size_t)i].id;
+        params_[(size_t)i].in_use++;
         pthread_mutex_unlock(&lock_);
-        return i >= 0 ? S_OK : E_FAIL;
+        obj->AddRef();
+        WCHAR *drop_key = nullptr;
+        tt::IUnknown *drop_obj = nullptr;
+        pthread_mutex_lock(&lock_);
+        for (size_t j = 0; j < params_.size(); j++) {
+            if (params_[j].id != id) continue;
+            if (--params_[j].in_use == 0 && params_[j].revoked) {
+                drop_key = params_[j].key;
+                drop_obj = params_[j].obj;
+                params_.erase(params_.begin() + (long)j);
+            }
+            break;
+        }
+        pthread_mutex_unlock(&lock_);
+        if (drop_key) tt_heap_free(drop_key);
+        if (drop_obj) drop_obj->Release();
+        *out = obj;
+        return S_OK;
     }
     HRESULT WINAPI EnumObjectParam(IEnumString **out) override
     {
         if (!out) return E_POINTER;
         std::vector<WCHAR *> keys;
         pthread_mutex_lock(&lock_);
-        for (param &p : params_) keys.push_back(p.key);
+        for (param &p : params_) if (!p.revoked) keys.push_back(p.key);
         *out = new StringEnum(keys, 0);
         pthread_mutex_unlock(&lock_);
         return S_OK;
@@ -943,10 +1012,17 @@ public:
         pthread_mutex_lock(&lock_);
         long i = find_param(key);
         if (i < 0) { pthread_mutex_unlock(&lock_); return E_FAIL; }
-        param p = params_[(size_t)i];
-        params_.erase(params_.begin() + i);
+        WCHAR *drop_key = nullptr;
+        tt::IUnknown *drop_obj = nullptr;
+        params_[(size_t)i].revoked = true;
+        if (params_[(size_t)i].in_use == 0) {
+            drop_key = params_[(size_t)i].key;
+            drop_obj = params_[(size_t)i].obj;
+            params_.erase(params_.begin() + i);
+        }
         pthread_mutex_unlock(&lock_);
-        tt_heap_free(p.key); p.obj->Release();
+        if (drop_key) tt_heap_free(drop_key);
+        if (drop_obj) drop_obj->Release();
         return S_OK;
     }
 private:

@@ -61,8 +61,11 @@ uint64_t tell(IStream_ *st) { uint64_t pos = 0; st->Seek(0, 1 /* STREAM_SEEK_CUR
 
 /* ---- the standard marshaller: interfaces in a process table ---- */
 struct Entry { uint64_t cookie; tt::IUnknown *itf; tt::IUnknown *identity; DWORD flags; int in_use = 0; bool removed = false; };
+struct Pinner { uint64_t cookie; pthread_t tid; };
 pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t table_cv = PTHREAD_COND_INITIALIZER;
 std::vector<Entry> table;
+std::vector<Pinner> active_pinners;
 uint64_t next_cookie = 1;
 struct StdData { DWORD magic, pid; uint64_t cookie; };
 constexpr DWORD STD_MAGIC = 0x4d535454 /* 'TTSM' */, REMOTE_MAGIC = 0x52535454 /* 'TTSR' */;
@@ -160,6 +163,7 @@ public:
         if (d.magic != STD_MAGIC || d.pid != (DWORD)getpid()) return CO_E_OBJNOTCONNECTED;
         tt::IUnknown *itf = nullptr;
         bool pinned = false;
+        pthread_t self = pthread_self();
         {
             tt::ScopedLock l(table_lock);
             for (size_t i = 0; i < table.size(); i++) {
@@ -170,6 +174,7 @@ public:
                     table.erase(table.begin() + (long)i);
                 } else {
                     table[i].in_use++;
+                    active_pinners.push_back({ d.cookie, self });
                     pinned = true;
                 }
                 break;
@@ -177,16 +182,24 @@ public:
         }
         if (!itf) return CO_E_OBJNOTCONNECTED;
         if (pinned) {
-            itf->AddRef();                                  /* outside table_lock while entry is pinned against Release */
+            itf->AddRef();                                  /* outside table_lock while entry is pinned against Release/disconnect */
             tt::IUnknown *drop = nullptr;
             {
                 tt::ScopedLock l(table_lock);
+                for (size_t i = 0; i < active_pinners.size(); i++) {
+                    if (active_pinners[i].cookie == d.cookie && pthread_equal(active_pinners[i].tid, self)) {
+                        active_pinners.erase(active_pinners.begin() + (long)i);
+                        break;
+                    }
+                }
                 for (size_t i = 0; i < table.size(); i++) {
                     if (table[i].cookie != d.cookie) continue;
+                    bool wake = table[i].removed;
                     if (--table[i].in_use == 0 && table[i].removed) {
                         if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) drop = table[i].itf;
                         table.erase(table.begin() + (long)i);
                     }
+                    if (wake) pthread_cond_broadcast(&table_cv);
                     break;
                 }
             }
@@ -238,16 +251,34 @@ public:
 void disconnect(tt::IUnknown *identity)
 {
     std::vector<tt::IUnknown *> drop;
+    pthread_t self = pthread_self();
     {
         tt::ScopedLock l(table_lock);
-        for (size_t i = 0; i < table.size();) {
-            if (table[i].identity == identity && !table[i].removed) {
-                table[i].removed = true;
-                if (table[i].in_use == 0) {
-                    if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) drop.push_back(table[i].itf);
-                    table.erase(table.begin() + (long)i);
-                } else i++;
-            } else i++;
+        for (;;) {
+            bool wait_weak = false;
+            for (size_t i = 0; i < table.size();) {
+                if (table[i].identity == identity) {
+                    table[i].removed = true;
+                    if (table[i].in_use == 0) {
+                        if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) drop.push_back(table[i].itf);
+                        table.erase(table.begin() + (long)i);
+                        continue;
+                    }
+                    if (table[i].flags & MSHLFLAGS_TABLEWEAK) {
+                        /* Weak entries hold no ref: wait for other threads' unlocked AddRef() to finish
+                         * before CoDisconnectObject returns so the caller's destructor cannot UAF. */
+                        for (const Pinner &p : active_pinners) {
+                            if (p.cookie == table[i].cookie && !pthread_equal(p.tid, self)) {
+                                wait_weak = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                i++;
+            }
+            if (!wait_weak) break;
+            pthread_cond_wait(&table_cv, &table_lock);
         }
     }
     for (auto *u : drop) u->Release();
