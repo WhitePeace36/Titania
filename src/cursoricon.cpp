@@ -113,7 +113,23 @@ bool decode_png(const BYTE *data, size_t size, icon_obj *o)
 inline WORD rd16(const void *p) { WORD v; memcpy(&v, p, sizeof v); return v; }
 inline DWORD rd32(const void *p) { DWORD v; memcpy(&v, p, sizeof v); return v; }
 inline LONG rd32s(const void *p) { LONG v; memcpy(&v, p, sizeof v); return v; }
-/* an icon image: BITMAPINFOHEADER with the height doubled (XOR then AND), BI_RGB, 1/4/8/16/24/32 bpp */
+inline uint32_t mask_extract8(uint32_t px, uint32_t m)
+{
+    if (!m) return 0;
+    int sh = __builtin_ctz(m);
+    uint32_t v = (px & m) >> sh, maxv = m >> sh;
+    return maxv == 255 ? v : maxv ? (uint32_t)(((uint64_t)v * 255 + maxv / 2) / maxv) : 0;
+}
+static __attribute__((noinline)) void log_cursor_create(const char *fn, HICON h, bool is_icon, int w, int hh, int hx, int hy, const char *detail)
+{
+    static unsigned n;
+    if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 64) return;
+    unsigned k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
+    if (k > 64) return;
+    tt_log("cursoricon: %s(%s) -> %p %dx%d hot=%d,%d%s%s%s\n", fn, is_icon ? "icon" : "cursor", h, w, hh, hx, hy,
+           detail && *detail ? " " : "", detail ? detail : "", k == 64 ? " (no more logged)" : "");
+}
+/* an icon image: BITMAPINFOHEADER with the height doubled (XOR then AND), BI_RGB/BI_BITFIELDS/BI_ALPHABITFIELDS, 1/4/8/16/24/32 bpp */
 bool decode_dib(const BYTE *data, size_t size, icon_obj *o)
 {
     if (size < 40) return false;
@@ -122,15 +138,25 @@ bool decode_dib(const BYTE *data, size_t size, icon_obj *o)
     LONG w = rd32s(data + 4), h2 = rd32s(data + 8);
     WORD bpp = rd16(data + 14);
     DWORD comp = rd32(data + 16), used = rd32(data + 32);
-    if (w <= 0 || w > 1024 || h2 <= 0 || h2 > 2048 || (comp != 0 && comp != 3)) return false;
+    if (w <= 0 || w > 1024 || h2 <= 0 || h2 > 2048) return false;
     if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return false;
+    if (comp != 0 && !((comp == 3 || comp == 6) && (bpp == 16 || bpp == 32))) return false;
     int h = h2 / 2;
     if (!h) return false;
     /* biClrUsed beyond 256 is 256, as GDI's DIB size (bug: ncol * 4 wrapped in 32 bits for 0x40000001 colours, the
      * pixel bits were taken from inside the palette and the indices read the palette past the end of the data) */
     DWORD ncol = bpp <= 8 ? (used ? (used > 256 ? 256 : used) : 1u << bpp) : 0;
-    size_t pal_off = (size_t)hsz + (comp == 3 && hsz == 40 ? 12 : 0);
+    size_t mask_end = comp == 6 ? 56 : comp == 3 ? 52 : 40;
+    size_t pal_off = std::max<size_t>(hsz, mask_end);
     if (pal_off + (size_t)ncol * 4 > size) return false;
+    uint32_t rm = 0x00FF0000u, gm = 0x0000FF00u, bm = 0x000000FFu, am = 0xFF000000u;
+    bool custom32 = false, r565 = false;
+    if (comp == 3 || comp == 6) {
+        rm = rd32(data + 40); gm = rd32(data + 44); bm = rd32(data + 48);
+        am = (comp == 6 || hsz >= 56) ? rd32(data + 52) : 0;
+        if (bpp == 32) custom32 = !(rm == 0x00FF0000u && gm == 0x0000FF00u && bm == 0x000000FFu && (!am || am == 0xFF000000u));
+        else r565 = gm == 0x07E0u;
+    }
     const BYTE *pal = data + pal_off;
     const BYTE *xorb = pal + (size_t)ncol * 4;
     size_t xstride = (((size_t)w * bpp + 31) / 32) * 4, astride = (((size_t)w + 31) / 32) * 4;
@@ -145,9 +171,17 @@ bool decode_dib(const BYTE *data, size_t size, icon_obj *o)
         const BYTE *row = xorb + xstride * (size_t)(h - 1 - y), *arow = andb + astride * (size_t)(h - 1 - y);
         for (int x = 0; x < w; x++) {
             uint32_t px = 0;
-            if (bpp == 32) { px = rd32(row + 4 * x); any_alpha |= (px >> 24) != 0; }
+            if (bpp == 32) {
+                px = rd32(row + 4 * x);
+                if (custom32) px = (mask_extract8(px, am) << 24) | (mask_extract8(px, rm) << 16) | (mask_extract8(px, gm) << 8) | mask_extract8(px, bm);
+                any_alpha |= (px >> 24) != 0;
+            }
             else if (bpp == 24) px = (uint32_t)row[3 * x] | ((uint32_t)row[3 * x + 1] << 8) | ((uint32_t)row[3 * x + 2] << 16);
-            else if (bpp == 16) { WORD v = rd16(row + 2 * x); px = ((uint32_t)((v >> 10) & 31) * 255 / 31) << 16 | ((uint32_t)((v >> 5) & 31) * 255 / 31) << 8 | (uint32_t)(v & 31) * 255 / 31; }
+            else if (bpp == 16) {
+                WORD v = rd16(row + 2 * x);
+                if (r565) px = ((uint32_t)((v >> 11) & 31) * 255 / 31) << 16 | ((uint32_t)((v >> 5) & 63) * 255 / 63) << 8 | (uint32_t)(v & 31) * 255 / 31;
+                else px = ((uint32_t)((v >> 10) & 31) * 255 / 31) << 16 | ((uint32_t)((v >> 5) & 31) * 255 / 31) << 8 | (uint32_t)(v & 31) * 255 / 31;
+            }
             else {
                 unsigned idx = bpp == 8 ? row[x] : bpp == 4 ? (row[x / 2] >> (x % 2 ? 0 : 4)) & 15 : (row[x / 8] >> (7 - x % 8)) & 1;
                 if (idx < ncol) px = rd32(pal + 4 * idx) & 0xFFFFFF;
@@ -240,8 +274,15 @@ static HICON from_resource_bits(const BYTE *bits, DWORD size, BOOL icon, int cx,
 }
 static WINAPI HICON tt_CreateIconFromResourceEx(const BYTE *bits, DWORD size, BOOL icon, DWORD ver, int cx, int cy, UINT flags)
 {
-    if (ver != 0x30000 && ver != 0x20000) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
-    return from_resource_bits(bits, size, icon, cx, cy, flags & ~LR_SHARED, nullptr);
+    if (ver != 0x30000 && ver != 0x20000) {
+        if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconFromResourceEx", nullptr, icon != 0, cx, cy, 0, 0, "bad-ver");
+        tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr;
+    }
+    icon_obj *made = nullptr;
+    HICON h = from_resource_bits(bits, size, icon, cx, cy, flags & ~LR_SHARED, &made);
+    if (__builtin_expect(tt_debug, 0))
+        log_cursor_create("CreateIconFromResourceEx", h, icon != 0, made ? made->w : cx, made ? made->h : cy, made ? made->hx : 0, made ? made->hy : 0, h ? "" : "failed");
+    return h;
 }
 static WINAPI HICON tt_CreateIconFromResource(const BYTE *bits, DWORD size, BOOL icon, DWORD ver)
 { return tt_CreateIconFromResourceEx(bits, size, icon, ver, 0, 0, LR_DEFAULTSIZE); }
@@ -300,7 +341,7 @@ bool ani_parse(const BYTE *d, size_t n, ani_info *a)
         else if (!memcmp(d + p, "LIST", 4) && len >= 4 && end - body >= 4 && !memcmp(d + body, "fram", 4)) {
             for (uint64_t q = body + 4; q + 8 <= end;) {
                 DWORD l2 = rd32(d + q + 4);
-                if (!memcmp(d + q, "icon", 4) && q + 8 + l2 <= end) a->frames.push_back({ d + q + 8, (size_t)l2 });
+                if (!memcmp(d + q, "icon", 4) && q + 8 + (uint64_t)l2 <= end) a->frames.push_back({ d + q + 8, (size_t)l2 });
                 q += 8 + (uint64_t)l2 + (l2 & 1);
             }
         }
@@ -379,17 +420,29 @@ HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int c
     bool icon = type == 1;
     if (flags & LR_DEFAULTSIZE) { if (!cx) cx = metric(icon ? 11 : 13); if (!cy) cy = metric(icon ? 12 : 14); }
     if (flags & LR_LOADFROMFILE) {
-        if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
+        if (!name) {
+            if (__builtin_expect(tt_debug, 0)) log_cursor_create("LoadFromFile", nullptr, icon, cx, cy, 0, 0, "null-name");
+            tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr;
+        }
         tt::U8 u(name);
         char *p = tt_win_to_unix(u.c_str());
         FILE *f = p ? fopen(p, "rb") : nullptr;
-        free(p);
-        if (!f) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return nullptr; }
+        if (!f) {
+            if (__builtin_expect(tt_debug, 0)) log_cursor_create("LoadFromFile", nullptr, icon, cx, cy, 0, 0, p ? p : u.c_str());
+            free(p);
+            tt_set_last_error(ERROR_FILE_NOT_FOUND_); return nullptr;
+        }
         std::vector<BYTE> buf;
         BYTE tmp[65536]; size_t got;
         while ((got = fread(tmp, 1, sizeof tmp, f)) > 0 && buf.size() < 16 * 1024 * 1024) buf.insert(buf.end(), tmp, tmp + got);
         fclose(f);
-        return from_file_data(buf.data(), buf.size(), icon, cx, cy, flags);
+        HICON h = from_file_data(buf.data(), buf.size(), icon, cx, cy, flags);
+        if (__builtin_expect(tt_debug, 0)) {
+            icon_obj *o = get_icon(h);
+            log_cursor_create("LoadFromFile", h, icon, o ? o->w : cx, o ? o->h : cy, o ? o->hx : 0, o ? o->hy : 0, p ? p : u.c_str());
+        }
+        free(p);
+        return h;
     }
     HMODULE m = (HMODULE)inst;
     if (!m) {                                                  /* system icons and cursors: IDI_*, IDC_*, OIC_*, OCR_* */
@@ -464,13 +517,23 @@ bool bitmap_size(HBITMAP b, int *w, int *h, int *bpp)
 static WINAPI HICON tt_CreateIconIndirect(ICONINFO_ *ii)
 {
     int mw, mh, mbpp, cw = 0, ch = 0, cbpp = 0;
-    if (!ii || !ii->hbmMask || !bitmap_size(ii->hbmMask, &mw, &mh, &mbpp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
-    if (ii->hbmColor && !bitmap_size(ii->hbmColor, &cw, &ch, &cbpp)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
+    if (!ii || !ii->hbmMask || !bitmap_size(ii->hbmMask, &mw, &mh, &mbpp)) {
+        if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconIndirect", nullptr, ii && ii->fIcon, 0, 0, 0, 0, !ii ? "null" : "bad-mask");
+        tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr;
+    }
+    if (ii->hbmColor && !bitmap_size(ii->hbmColor, &cw, &ch, &cbpp)) {
+        if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconIndirect", nullptr, ii->fIcon != 0, mw, mh, (int)ii->xHotspot, (int)ii->yHotspot, "bad-color");
+        tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr;
+    }
     icon_obj *o = new icon_obj();
     o->is_icon = ii->fIcon;
     int w = mw, h = ii->hbmColor ? mh : mh / 2;
     if (ii->hbmColor) { w = cw; h = ch; }
-    if (w <= 0 || h <= 0) { delete o; tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
+    if (w <= 0 || h <= 0) {
+        delete o;
+        if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconIndirect", nullptr, ii->fIcon != 0, w, h, (int)ii->xHotspot, (int)ii->yHotspot, "bad-dim");
+        tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr;
+    }
     std::vector<uint32_t> mask, color;
     bitmap_pixels(ii->hbmMask, mw, mh, mask);
     o->w = w; o->h = h;
@@ -494,7 +557,11 @@ static WINAPI HICON tt_CreateIconIndirect(ICONINFO_ *ii)
         }
     }
     if (ii->fIcon) { o->hx = w / 2; o->hy = h / 2; } else { o->hx = (int)ii->xHotspot; o->hy = (int)ii->yHotspot; }
-    return add_icon(o);
+    int hx = o->hx, hy = o->hy;
+    bool has_alpha = o->alpha;
+    HICON out = add_icon(o);
+    if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconIndirect", out, ii->fIcon != 0, w, h, hx, hy, ii->hbmColor ? (has_alpha ? "color+alpha" : "color") : "mono");
+    return out;
 }
 /* monochrome cursor/icon from AND and XOR planes (rows padded to 16 bits, as Windows expects) */
 static HICON mono_icon(bool is_icon, int hx, int hy, int w, int h, const BYTE *and_bits, const BYTE *xor_bits, int xor_bpp)
@@ -520,7 +587,12 @@ static HICON mono_icon(bool is_icon, int hx, int hy, int w, int h, const BYTE *a
     return add_icon(o);
 }
 static WINAPI HCURSOR tt_CreateCursor(HINSTANCE inst, int hx, int hy, int w, int h, const BYTE *and_bits, const BYTE *xor_bits)
-{ (void)inst; return (HCURSOR)mono_icon(false, hx, hy, w, h, and_bits, xor_bits, 1); }
+{
+    (void)inst;
+    HCURSOR c = (HCURSOR)mono_icon(false, hx, hy, w, h, and_bits, xor_bits, 1);
+    if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateCursor", (HICON)c, false, w, h, hx, hy, c ? "" : "failed");
+    return c;
+}
 static WINAPI HICON tt_CreateIcon(HINSTANCE inst, int w, int h, BYTE planes, BYTE bpp, const BYTE *and_bits, const BYTE *xor_bits)
 {
     (void)inst;

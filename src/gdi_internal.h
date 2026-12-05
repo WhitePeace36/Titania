@@ -33,7 +33,7 @@ struct dib_info {
     int bpp = 0; DWORD compression = 0, size_image = 0;
     int stride = 0;
     uint32_t pal[256] = {}; int ncolors = 0;
-    uint32_t masks[3] = {}; bool bitfields = false;
+    uint32_t masks[4] = {}; bool bitfields = false;
     size_t info_size = 0;          /* header, masks and colour table: where packed bits start */
     bool core = false;
 };

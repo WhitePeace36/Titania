@@ -6,23 +6,53 @@
 static bool dinput_exclusive_mouse;
 static tt_window *cursor_root(void);
 static bool cursor_blank;   /* the custom cursor shown has no visible pixel */
+bool tt_user32::lock_from_warp;   /* pointer lock started by SetCursorPos while hidden (cleared on ClipCursor(NULL), cursor shown, or focus loss) */
 static bool cursor_hidden(void) { return show_cursor_count < 0 || current_cursor == NULL || cursor_blank; }
+static __attribute__((noinline)) void log_pointer_mode(const char *what, bool prev_lock, bool lock, bool confine, bool hidden, bool clip, bool pinned, bool warp, bool dinput, HWND act)
+{
+    static unsigned n;
+    if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 64) return;
+    unsigned k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
+    if (k > 64) return;
+    tt_log("user32: %s lock=%d->%d confine=%d (hidden=%d clip=%d pinned=%d warp=%d dinput=%d active=%p)%s\n",
+           what, (int)prev_lock, (int)lock, (int)confine, (int)hidden, (int)clip, (int)pinned, (int)warp, (int)dinput, act,
+           k == 64 ? " (no more logged)" : "");
+}
+static __attribute__((noinline)) void log_clip_cursor(const RECT *r, bool ok)
+{
+    static unsigned n;
+    if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 64) return;
+    unsigned k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
+    if (k > 64) return;
+    if (r)
+        tt_log("user32: ClipCursor(%ld,%ld,%ld,%ld) -> %d%s\n", (long)r->left, (long)r->top, (long)r->right, (long)r->bottom, (int)ok,
+               k == 64 ? " (no more logged)" : "");
+    else
+        tt_log("user32: ClipCursor(NULL) -> %d%s\n", (int)ok, k == 64 ? " (no more logged)" : "");
+}
 /* a window thread's: after the cursor, ClipCursor or the active window changed */
 void tt_user32::update_pointer_mode(void)
 {
     /* mouse-look heuristic: hidden cursor + (clip or warp) => lock the pointer, run a virtual cursor; so is a clip to one
-     * pixel (SDL's relative mouse mode), the cursor cannot move */
+     * pixel (SDL's relative mouse mode), the cursor cannot move. Warp-initiated locks stay separate from clip locks so
+     * ClipCursor(NULL) always releases a clip-initiated lock even while the cursor remains hidden (e.g. in-engine cursor). */
+    bool hidden = cursor_hidden();
+    HWND act = active_hwnd;
+    if (!hidden || !act) __atomic_store_n(&lock_from_warp, false, __ATOMIC_RELAXED);
+    bool warp_lock = __atomic_load_n(&lock_from_warp, __ATOMIC_RELAXED);
     int64_t clip_w = (int64_t)clip_rect.right - (int64_t)clip_rect.left;
     int64_t clip_h = (int64_t)clip_rect.bottom - (int64_t)clip_rect.top;
     bool pinned = clip_active && clip_w >= 0 && clip_w <= 1 && clip_h >= 0 && clip_h <= 1;
-    bool lock = ((cursor_hidden() && (clip_active || pointer_locked)) || pinned) && active_hwnd;
-    lock = lock || (dinput_exclusive_mouse && active_hwnd);              /* DISCL_EXCLUSIVE | DISCL_FOREGROUND mouse */
+    bool lock = ((hidden && (clip_active || warp_lock)) || pinned) && act;
+    lock = lock || (dinput_exclusive_mouse && act);              /* DISCL_EXCLUSIVE | DISCL_FOREGROUND mouse */
+    bool prev_lock = pointer_locked;
     /* a new lock first: told the clip before it, the Wayland side made a confinement for one flush, which the
      * compositor may engage (and warp the pointer into) before the lock replaces it */
     if (lock && !pointer_locked) { pointer_locked = true; tt_wl_pointer_lock(true); }
     /* the clip confines the pointer to the active window's surface; while locked the Wayland side keeps only the lock.
      * Always told (bug: a ClipCursor(NULL) with the cursor hidden left the confinement in place) */
-    tt_window *cw = clip_active ? tt_window_get(active_hwnd) : NULL;
+    tt_window *cw = clip_active ? tt_window_get(act) : NULL;
+    bool confine = cw && cw->wl && !lock;
     if (cw && cw->wl) {
         LONG ox, oy; surface_origin(cw, &ox, &oy);
         auto sat_sub = [](LONG a, LONG b) -> LONG {
@@ -31,8 +61,15 @@ void tt_user32::update_pointer_mode(void)
         RECT r = { sat_sub(clip_rect.left, ox), sat_sub(clip_rect.top, oy), sat_sub(clip_rect.right, ox), sat_sub(clip_rect.bottom, oy) };
         tt_wl_pointer_confine(cw, &r);
     } else tt_wl_pointer_confine(NULL, NULL);
+    if (__builtin_expect(tt_debug, 0)) {
+        static bool last_confine;
+        bool confine_changed = confine != last_confine;
+        last_confine = confine;
+        if (lock != prev_lock || confine_changed)
+            log_pointer_mode("update_pointer_mode", prev_lock, lock, confine, hidden, clip_active, pinned, warp_lock, dinput_exclusive_mouse, act);
+    }
     if (lock == pointer_locked) return;
-    if (!lock) {
+    if (!lock && act) {
         /* the virtual cursor moved with the user's motion while locked: the pointer comes back where
          * the cursor is now (the lock hint, warped there on unlock), not where it was locked or last
          * set. Unlocks the compositor makes (focus loss) never come here and warp nothing. */
@@ -259,17 +296,33 @@ WINAPI BOOL tt_user32::tt_SetCursorPos(int x, int y)
     cursor_moved(old);
     /* a hidden cursor moved by the application: mouse-look, the pointer is locked and drives a
      * virtual cursor (a warp each frame would race the user's motion) */
-    if (!pointer_locked && cursor_hidden() && active_hwnd) { pointer_locked = true; tt_wl_pointer_lock(true); }
+    if (!pointer_locked && cursor_hidden() && active_hwnd) {
+        __atomic_store_n(&lock_from_warp, true, __ATOMIC_RELAXED);
+        pointer_locked = true;
+        tt_wl_pointer_lock(true);
+        if (__builtin_expect(tt_debug, 0))
+            log_pointer_mode("SetCursorPos", false, true, false, true, clip_active, false, true, dinput_exclusive_mouse, active_hwnd);
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_ClipCursor(const RECT *r)
 {
     RECT c;
+    bool changed = false;
     if (r) {
         memcpy(&c, r, sizeof c);
-        if (c.left > c.right || c.top > c.bottom) return FALSE;   /* an inverted rectangle fails, as on Windows */
+        if (c.left > c.right || c.top > c.bottom) {
+            if (__builtin_expect(tt_debug, 0)) log_clip_cursor(&c, false);
+            return FALSE;   /* an inverted rectangle fails, as on Windows */
+        }
+        changed = !clip_active || memcmp(&clip_rect, &c, sizeof c) != 0;
         clip_rect = c; clip_active = true;
-    } else clip_active = false;
+    } else {
+        changed = clip_active || __atomic_load_n(&lock_from_warp, __ATOMIC_RELAXED);
+        clip_active = false;
+        __atomic_store_n(&lock_from_warp, false, __ATOMIC_RELAXED);
+    }
+    if (__builtin_expect(tt_debug, 0) && changed) log_clip_cursor(r ? &c : NULL, true);
     update_pointer_mode();
     if (clip_active) {   /* a cursor outside the new rectangle moves into it at once */
         POINT old = cursor_pos;
@@ -380,7 +433,7 @@ static HANDLE dib_to_bitmap(const BYTE *bi, size_t avail)
     memcpy(&comp, bi + 16, 4);
     memcpy(&used, bi + 32, 4);
     DWORD colors = used ? used : (bpp <= 8 ? 1u << bpp : 0);
-    uint64_t off = (uint64_t)hsz + (comp == 3 /* BI_BITFIELDS */ && hsz == 40 ? 12 : 0) + (uint64_t)colors * 4;
+    uint64_t off = (uint64_t)hsz + (hsz == 40 ? (comp == 6 /* BI_ALPHABITFIELDS */ ? 16 : comp == 3 /* BI_BITFIELDS */ ? 12 : 0) : 0) + (uint64_t)colors * 4;
     if (off > avail) return NULL;
     HDC dc = ((getdc_t)tt_builtin_lookup("user32", "GetDC"))(NULL);
     HANDLE b = ((cdib_t)tt_builtin_lookup("gdi32", "CreateDIBitmap"))(dc, bi, 4 /* CBM_INIT */, bi + (size_t)off, bi, 0 /* DIB_RGB_COLORS */);

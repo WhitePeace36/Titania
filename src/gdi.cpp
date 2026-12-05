@@ -396,15 +396,44 @@ static const uint32_t *lut16(bool r565)
     __atomic_store_n(&tables[r565], t, __ATOMIC_RELEASE);
     return t;
 }
+static inline bool std_bgra_masks(const uint32_t m[4])
+{
+    return m[0] == 0x00FF0000u && m[1] == 0x0000FF00u && m[2] == 0x000000FFu && (!m[3] || m[3] == 0xFF000000u);
+}
+static inline uint32_t mask_extract8(uint32_t px, uint32_t m)
+{
+    if (!m) return 0;
+    int sh = __builtin_ctz(m);
+    uint32_t v = (px & m) >> sh, maxv = m >> sh;
+    return maxv == 255 ? v : maxv ? (uint32_t)(((uint64_t)v * 255 + maxv / 2) / maxv) : 0;
+}
+static inline uint32_t mask_pack8(uint32_t c8, uint32_t m)
+{
+    if (!m) return 0;
+    int sh = __builtin_ctz(m);
+    uint32_t maxv = m >> sh;
+    return ((maxv == 255 ? c8 : (uint32_t)(((uint64_t)c8 * maxv + 127) / 255)) << sh) & m;
+}
 void tt_gdi::bitmap_to32(const gdi_bitmap *b, int x, int y, int w, int h, uint32_t *out, long opitch)
 {
     if (w <= 0 || h <= 0) return;
     const uint32_t *lut = b->bpp == 16 ? lut16(b->bitfields && b->masks[1] == 0x07E0) : nullptr;
+    bool custom32 = b->bpp == 32 && b->bitfields && !std_bgra_masks(b->masks);
     for (int r = 0; r < h; r++) {
         const uint8_t *row = b->top + (long)(y + r) * b->pitch;
         uint32_t *o = out + (long)r * opitch;
         switch (b->bpp) {
-        case 32: memcpy(o, row + (long)x * 4, (size_t)w * 4); break;
+        case 32:
+            if (!custom32) memcpy(o, row + (long)x * 4, (size_t)w * 4);
+            else {
+                const uint8_t *s = row + (long)x * 4;
+                for (int c = 0; c < w; c++, s += 4) {
+                    uint32_t px; memcpy(&px, s, 4);
+                    o[c] = (mask_extract8(px, b->masks[3]) << 24) | (mask_extract8(px, b->masks[0]) << 16) |
+                           (mask_extract8(px, b->masks[1]) << 8) | mask_extract8(px, b->masks[2]);
+                }
+            }
+            break;
         case 24: { const uint8_t *s = row + (long)x * 3; for (int c = 0; c < w; c++, s += 3) o[c] = s[0] | s[1] << 8 | (uint32_t)s[2] << 16; break; }
         case 16: { const uint8_t *s = row + (long)x * 2; for (int c = 0; c < w; c++, s += 2) { uint16_t px; memcpy(&px, s, 2); o[c] = lut[px]; } break; }
         case 8: { const uint8_t *s = row + x; for (int c = 0; c < w; c++) o[c] = b->pal[s[c]]; break; }
@@ -417,11 +446,23 @@ void tt_gdi::bitmap_from32(gdi_bitmap *b, int x, int y, int w, int h, const uint
 {
     if (w <= 0 || h <= 0) return;
     bool r565 = b->bitfields && b->masks[1] == 0x07E0;
+    bool custom32 = b->bpp == 32 && b->bitfields && !std_bgra_masks(b->masks);
     for (int r = 0; r < h; r++) {
         uint8_t *row = b->top + (long)(y + r) * b->pitch;
         const uint32_t *s = in + (long)r * ipitch;
         switch (b->bpp) {
-        case 32: memcpy(row + (long)x * 4, s, (size_t)w * 4); continue;
+        case 32:
+            if (!custom32) memcpy(row + (long)x * 4, s, (size_t)w * 4);
+            else {
+                uint8_t *d = row + (long)x * 4;
+                for (int c = 0; c < w; c++, d += 4) {
+                    uint32_t p = s[c];
+                    uint32_t px = mask_pack8((p >> 24) & 0xFF, b->masks[3]) | mask_pack8((p >> 16) & 0xFF, b->masks[0]) |
+                                  mask_pack8((p >> 8) & 0xFF, b->masks[1]) | mask_pack8(p & 0xFF, b->masks[2]);
+                    memcpy(d, &px, 4);
+                }
+            }
+            continue;
         case 24: { uint8_t *d = row + (long)x * 3; for (int c = 0; c < w; c++, d += 3) { uint32_t p = s[c]; d[0] = (uint8_t)p; d[1] = (uint8_t)(p >> 8); d[2] = (uint8_t)(p >> 16); } continue; }
         case 16: {
             uint8_t *d = row + (long)x * 2;
@@ -550,7 +591,7 @@ bool tt_gdi::dib_parse(const BIH *bi, UINT usage, gdi_dc *dc, bool allow_rle, di
     } else {
         if (!planes || !bpp) return false;
         if (bpp == 1 || bpp == 4 || bpp == 8 || bpp == 24) { if (d->compression != 0) return false; }
-        else if (bpp == 16 || bpp == 32) { if (d->compression != 0 && d->compression != 3) return false; }
+        else if (bpp == 16 || bpp == 32) { if (d->compression != 0 && d->compression != 3 && d->compression != 6) return false; }
         else return false;
     }
     unsigned long long stride = ((unsigned long long)w * bpp + 31) / 32 * 4;
@@ -558,11 +599,11 @@ bool tt_gdi::dib_parse(const BIH *bi, UINT usage, gdi_dc *dc, bool allow_rle, di
     if (usage == 2 && (bpp != 1 || d->compression != 0)) return false;
     d->w = (int)w; d->h = (int)h; d->bpp = (int)bpp; d->stride = (int)stride;
     const uint8_t *base = (const uint8_t *)bi;
-    if (d->compression == 3) {   /* the masks follow BITMAPINFOHEADER (inside V4/V5 headers) */
-        memcpy(d->masks, base + 40, 12);
+    if (d->compression == 3 || d->compression == 6) {   /* the masks follow BITMAPINFOHEADER (inside V4/V5 headers) */
+        memcpy(d->masks, base + 40, (d->compression == 6 || bsz >= 56) ? 16 : 12);
         d->bitfields = true;
     }
-    size_t table = d->core ? 12 : std::max<size_t>(bsz, d->compression == 3 ? 52 : 40);
+    size_t table = d->core ? 12 : std::max<size_t>(bsz, d->compression == 6 ? 56 : d->compression == 3 ? 52 : 40);
     int entry = usage == 1 ? 2 : usage == 2 ? 0 : d->core ? 3 : 4;
     int colors = 0;
     if (bpp <= 8) {
@@ -714,7 +755,7 @@ static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bi
     case 1: case 2:   /* BI_RLE8/4: only the size */
         if (bpp != (comp == 1 ? 8u : 4u) || h < 0 || bits) return 0;
         break;
-    case 3: if (bpp != 16 && bpp != 32) return 0; [[fallthrough]];
+    case 3: case 6: if (bpp != 16 && bpp != 32) return 0; [[fallthrough]];
     case 0:
         if (n && !planes) return 0;
         if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return 0;
@@ -740,11 +781,11 @@ static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bi
             else { t[i * 4] = (uint8_t)c; t[i * 4 + 1] = (uint8_t)(c >> 8); t[i * 4 + 2] = (uint8_t)(c >> 16); t[i * 4 + 3] = 0; }
         }
         if (!core) hdr.biClrUsed = 0;
-    } else if (comp == 3) {
-        memcpy(out.masks, (uint8_t *)bi + 40, 12);
+    } else if (comp == 3 || comp == 6) {
+        memcpy(out.masks, (uint8_t *)bi + 40, (comp == 6 || bsz >= 56) ? 16 : 12);
         out.bitfields = true;
     }
-    if (!core) { hdr.biClrImportant = 0; if (comp == 0 || comp == 3) hdr.biSizeImage = (DWORD)(stride64 * H); memcpy(bi, &hdr, sizeof hdr); }
+    if (!core) { hdr.biClrImportant = 0; if (comp == 0 || comp == 3 || comp == 6) hdr.biSizeImage = (DWORD)(stride64 * H); memcpy(bi, &hdr, sizeof hdr); }
     if (!bits) return (int)std::min<UINT>(n, (UINT)b->h);
     /* the rows: buffer row j is DIB scan line start + j (bottom-up) or row j + off (top-down) */
     long long lines = n, off;
@@ -758,7 +799,8 @@ static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bi
         if (src_y < 0 || src_y >= b->h) { memset(dst, 0, (size_t)stride); continue; }
         out.top = dst; out.pitch = stride;
         if (cw < w) memset(dst, 0, (size_t)stride);
-        if (bpp == 32 && b->bpp == 32 && !out.bitfields) memcpy(dst, b->top + src_y * b->pitch, (size_t)cw * 4);   /* keep alpha */
+        if (bpp == 32 && b->bpp == 32 && (!b->bitfields || std_bgra_masks(b->masks)) && (!out.bitfields || std_bgra_masks(out.masks)))
+            memcpy(dst, b->top + src_y * b->pitch, (size_t)cw * 4);   /* keep alpha */
         else { bitmap_to32(b, 0, (int)src_y, cw, 1, row.data(), cw); bitmap_from32(&out, 0, 0, cw, 1, row.data(), cw); }
     }
     out.top = nullptr;

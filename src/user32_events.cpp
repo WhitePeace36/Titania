@@ -480,7 +480,7 @@ void tt_user_on_focus(tt_window *w, bool focused)
         queue_post(w->thread, w->hwnd, WM_KILLFOCUS, 0, 0); queue_post(w->thread, w->hwnd, WM_ACTIVATE, w->minimized ? 0x10000 : 0, 0);   /* HIWORD: fMinimized */
         if (w->minimized) w->restore_on_focus = true;   /* it had the focus minimized: the next focus is the user's */
         queue_post(w->thread, w->hwnd, WM_ACTIVATEAPP, FALSE, 0);
-        if (active_hwnd == w->hwnd) { active_hwnd = NULL; tt_wnf_foreground(false); }
+        if (active_hwnd == w->hwnd) { active_hwnd = NULL; __atomic_store_n(&lock_from_warp, false, __ATOMIC_RELAXED); tt_wnf_foreground(false); }
         if (focus_hwnd == w->hwnd) focus_hwnd = NULL;
         /* an embedded child of another process under it loses the focus and the capture (it is told) */
         if (HWND gone = tt_xembed_activate(w->hwnd, false)) if (focus_hwnd == gone) focus_hwnd = NULL;

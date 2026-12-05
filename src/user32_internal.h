@@ -312,6 +312,7 @@ void OffsetRect_(RECT *r, int dx, int dy);
 void overlay_uncover(tt_window *ov);
 extern __thread uint32_t paint_seq;
 extern bool pointer_locked;
+extern bool lock_from_warp;
 void update_pointer_mode(void);   /* the pointer lock and ClipCursor confinement the cursor, the clip and the active window ask for */
 bool pointer_message(UINT m, WPARAM wp, LPARAM lp);
 extern tt_window *pointer_window;

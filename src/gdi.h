@@ -42,7 +42,7 @@ struct gdi_bitmap : gdi_obj {
     void *map = nullptr; size_t map_len = 0;   /* a DIB section's own anonymous memory */
     void *view = nullptr;   /* a DIB section in a file mapping: GDI's MapViewOfFile view (UnmapViewOfFile on delete) */
     uint32_t pal[256] = {}; int ncolors = 0;   /* 0x00RRGGBB, for bpp <= 8 */
-    uint32_t masks[3] = {}; bool bitfields = false;
+    uint32_t masks[4] = {}; bool bitfields = false;
     SIZE dim = {};             /* SetBitmapDimensionEx */
     struct gdi_dc *in_dc = nullptr;   /* a bitmap is selected into one memory DC at a time */
     bool window_surface = false;
