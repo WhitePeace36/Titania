@@ -183,3 +183,5 @@ src/iphlpapi_shared.h   ^(IP helper|nsi_dns|netprofm|network carrier|export_pari
 src/httpapi.cpp         ^(httpapi|export_parity)\b
 src/wlanapi.cpp         ^(netprofm|export_parity)\b
 src/winrt_net.cpp       ^(netprofm|export_parity|comrt)\b
+src/hnetcfg.cpp         ^(qwave|comrt|export_parity)\b
+src/fwpuclnt.cpp        ^(qwave|export_parity)\b
