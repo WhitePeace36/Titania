@@ -1120,10 +1120,18 @@ static WINAPI BOOL tt_CertGetStoreProperty(void *h, DWORD id, void *out, DWORD *
 /* ================================================================== context creation, add, enum, delete */
 static const void *create_ctx(ctype t, DWORD enc, const BYTE *der, DWORD n)
 {
-    if ((t != CT_CTL && (enc & 0xFFFF) != 1) || (t == CT_CTL && !(enc & 0x10001))) return (void *)(intptr_t)fail(E_INVALIDARG_);
+    if (tt_debug >= 2) TT_TRACE("CertCreateCertificateContext(type=%d enc=%#x n=%u)\n", (int)t, (unsigned)enc, (unsigned)n);
+    if ((t != CT_CTL && (enc & 0xFFFF) != 1) || (t == CT_CTL && !(enc & 0x10001))) {
+        if (tt_debug) TT_TRACE("CertCreateCertificateContext(type=%d enc=%#x n=%u) failed: err=%#x\n", (int)t, (unsigned)enc, (unsigned)n, (unsigned)E_INVALIDARG_);
+        return (void *)(intptr_t)fail(E_INVALIDARG_);
+    }
     DWORD err = 0;
     cdata *d = data_from_der(t, der, n, &err);
-    if (!d) return (void *)(intptr_t)fail(err ? err : E_ASN1_CORRUPT);
+    if (!d) {
+        DWORD e = err ? err : E_ASN1_CORRUPT;
+        if (tt_debug) TT_TRACE("CertCreateCertificateContext(type=%d enc=%#x n=%u) failed: err=%#x\n", (int)t, (unsigned)enc, (unsigned)n, (unsigned)e);
+        return (void *)(intptr_t)fail(e);
+    }
     context *c = ctx_new(d, new cprops(), nullptr);
     return &c->pub;
 }
@@ -1140,15 +1148,29 @@ static BOOL add_encoded(ctype t, void *h, DWORD enc, const BYTE *der, DWORD n, D
 {
     if (out) *out = nullptr;
     store *s = as_store(h);
-    if (!s) return fail(E_INVALIDARG_);
-    if ((t != CT_CTL && (enc & 0xFFFF) != 1) || (t == CT_CTL && !(enc & 0x10001))) return fail(E_INVALIDARG_);
+    if (!s) {
+        if (tt_debug) TT_TRACE("CertAddEncodedToStore(type=%d store=%p enc=%#x n=%u disp=%u) failed: err=%#x\n", (int)t, h, (unsigned)enc, (unsigned)n, (unsigned)disp, (unsigned)E_INVALIDARG_);
+        return fail(E_INVALIDARG_);
+    }
+    if ((t != CT_CTL && (enc & 0xFFFF) != 1) || (t == CT_CTL && !(enc & 0x10001))) {
+        if (tt_debug) TT_TRACE("CertAddEncodedToStore(type=%d store=%p enc=%#x n=%u disp=%u) failed: err=%#x\n", (int)t, h, (unsigned)enc, (unsigned)n, (unsigned)disp, (unsigned)E_INVALIDARG_);
+        return fail(E_INVALIDARG_);
+    }
     DWORD err = 0;
     cdata *d = data_from_der(t, der, n, &err);
-    if (!d) return fail(err ? err : E_ASN1_CORRUPT);
+    if (!d) {
+        DWORD e = err ? err : E_ASN1_CORRUPT;
+        if (tt_debug) TT_TRACE("CertAddEncodedToStore(type=%d store=%p enc=%#x n=%u disp=%u) failed: err=%#x\n", (int)t, h, (unsigned)enc, (unsigned)n, (unsigned)disp, (unsigned)e);
+        return fail(e);
+    }
     context *c = nullptr;
     BOOL r = store_add(s, d, nullptr, nullptr, disp, out ? &c : nullptr);
     data_release(d);
-    if (r && out) *out = &c->pub;
+    if (!r) {
+        if (tt_debug) TT_TRACE("CertAddEncodedToStore(type=%d store=%p enc=%#x n=%u disp=%u) failed: err=%#x\n", (int)t, h, (unsigned)enc, (unsigned)n, (unsigned)disp, (unsigned)tt_get_last_error());
+    } else if (out) {
+        *out = &c->pub;
+    }
     return r;
 }
 static WINAPI BOOL tt_CertAddEncodedCertificateToStore(void *s, DWORD enc, const BYTE *der, DWORD n, DWORD disp, const CERT_CONTEXT **out) { return add_encoded(CT_CERT, s, enc, der, n, disp, (const void **)out); }
@@ -1159,18 +1181,27 @@ static BOOL add_context(ctype t, void *h, const void *pub, DWORD disp, const voi
     if (out) *out = nullptr;
     store *s = as_store(h);
     context *c = as_ctx(pub);
-    if (!s || !c || c->d->type != t) return fail(E_INVALIDARG_);
+    if (!s || !c || c->d->type != t) {
+        if (tt_debug) TT_TRACE("CertAddContextToStore(type=%d store=%p link=%d disp=%u) failed: err=%#x\n", (int)t, h, (int)link, (unsigned)disp, (unsigned)E_INVALIDARG_);
+        return fail(E_INVALIDARG_);
+    }
     context *res = nullptr;
     BOOL r = store_add(s, c->d, link ? nullptr : c->p, link ? ctx_target(c) : nullptr, disp, out ? &res : nullptr);
-    if (r && out) *out = &res->pub;
+    if (!r) {
+        if (tt_debug) TT_TRACE("CertAddContextToStore(type=%d store=%p link=%d disp=%u) failed: err=%#x\n", (int)t, h, (int)link, (unsigned)disp, (unsigned)tt_get_last_error());
+    } else if (out) {
+        *out = &res->pub;
+    }
     return r;
 }
 static WINAPI BOOL tt_CertAddCertificateContextToStore(void *s, const CERT_CONTEXT *c, DWORD disp, const CERT_CONTEXT **out)
 {
     if (!s) {   /* a NULL store: a copy outside any store (Windows allows it) */
         context *x = as_ctx(c);
-        if (!x) return fail(E_INVALIDARG_);
-        if (disp < 1 || disp > 7) return fail(E_INVALIDARG_);
+        if (!x || disp < 1 || disp > 7) {
+            if (tt_debug) TT_TRACE("CertAddCertificateContextToStore(store=NULL disp=%u) failed: err=%#x\n", (unsigned)disp, (unsigned)E_INVALIDARG_);
+            return fail(E_INVALIDARG_);
+        }
         if (out) { cprops *p = new cprops(); copy_missing_props(p, x->p); __atomic_add_fetch(&x->d->refs, 1, __ATOMIC_ACQ_REL); *out = &ctx_new(x->d, p, nullptr)->pub.cert; }
         return TRUE;
     }

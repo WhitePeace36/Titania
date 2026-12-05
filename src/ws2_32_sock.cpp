@@ -136,6 +136,21 @@ static WINAPI SOCKET tt_accept(SOCKET h, void *a, int *len)
     return out;
 }
 static WINAPI SOCKET tt_WSAAccept(SOCKET h, void *a, int *len, void *cond, DWORD_PTR data) { (void)cond; (void)data; return tt_accept(h, a, len); }
+static void fmt_peer(const sockaddr_storage &ss, char *out, size_t cap)
+{
+    char ip[64] = "";
+    if (ss.ss_family == AF_INET) {
+        const auto *in = (const sockaddr_in *)&ss;
+        inet_ntop(AF_INET, &in->sin_addr, ip, sizeof ip);
+        snprintf(out, cap, "%s:%u", ip, (unsigned)ntohs(in->sin_port));
+    } else if (ss.ss_family == AF_INET6) {
+        const auto *in6 = (const sockaddr_in6 *)&ss;
+        inet_ntop(AF_INET6, &in6->sin6_addr, ip, sizeof ip);
+        snprintf(out, cap, "[%s]:%u", ip, (unsigned)ntohs(in6->sin6_port));
+    } else {
+        out[0] = 0;
+    }
+}
 static WINAPI int tt_connect(SOCKET h, const void *a, int len)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
@@ -146,12 +161,12 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     do rc = connect(r.fd, (sockaddr *)&ss, n); while (rc < 0 && errno == EINTR);
     if (!rc) { reenable(r.s, WS_FD_CONNECT | WS_FD_WRITE); set_connected(r.s); return 0; }
     if (errno != EINPROGRESS) {
-        if (tt_debug) { char b[64] = ""; int e = errno; if (ss.ss_family == AF_INET) inet_ntop(AF_INET, &((sockaddr_in *)&ss)->sin_addr, b, sizeof b); else if (ss.ss_family == AF_INET6) inet_ntop(AF_INET6, &((sockaddr_in6 *)&ss)->sin6_addr, b, sizeof b); TT_TRACE("connect(family %d %s len %d) failed: %s\n", ss.ss_family, b, len, strerror(e)); errno = e; }
+        if (tt_debug) { char b[80] = ""; int e = errno; fmt_peer(ss, b, sizeof b); TT_TRACE("connect(family %d %s len %d) failed: %s\n", ss.ss_family, b, len, strerror(e)); errno = e; }
         return fail();
     }
     set_state(r.s, ST_CONNECTING);
     reenable(r.s, WS_FD_CONNECT | WS_FD_WRITE);
-    if (tt_debug) TT_TRACE("connect(%p fd %d family %d): in progress, event select mask %#x armed %#x\n", (void *)h, r.fd, ss.ss_family, (unsigned)r.s->mask, r.s->armed);
+    if (tt_debug) { char b[80] = ""; int e = errno; fmt_peer(ss, b, sizeof b); TT_TRACE("connect(%p fd %d family %d %s): in progress, event select mask %#x armed %#x\n", (void *)h, r.fd, ss.ss_family, b, (unsigned)r.s->mask, r.s->armed); errno = e; }
     if (r.s->nonblock) { set_wsa(WSAEWOULDBLOCK); return SOCKET_ERROR; }
     if (!wait_fd(r.s, r.fd, POLLOUT, 0)) { set_state(r.s, ST_FRESH); return fail(); }   /* WSACancelBlockingCall */
     int err = 0; socklen_t l = sizeof err; getsockopt(r.fd, SOL_SOCKET, SO_ERROR, &err, &l);
@@ -873,23 +888,73 @@ static bool bufs_ok(const WSABUF *b, DWORD n)
     return true;
 }
 
+static void trace_wsa_send(SOCKET h, int fd, DWORD n, size_t total, WSAOV *ov, int rc, DWORD sent_val, int wsa, const uint8_t *head, size_t head_n)
+{
+    int e = errno;
+    char hex[32] = "";
+    if (head_n) {
+        int off = 0;
+        for (size_t i = 0; i < head_n && off < (int)sizeof hex - 1; i++)
+            off += snprintf(hex + off, sizeof hex - (size_t)off, "%s%02x", i ? " " : "", head[i]);
+    }
+    TT_TRACE("WSASend(%p fd %d, %u bufs %zu bytes, ov=%p) -> rc=%d sent=%u wsa=%d%s%s\n",
+             (void *)h, fd, (unsigned)n, total, (void *)ov, rc, (unsigned)sent_val, wsa,
+             head_n ? " hex=" : "", hex);
+    errno = e;
+}
+
 static WINAPI int tt_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, const void *to, int tolen, WSAOV *ov, void *cb)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     sockaddr_storage ss; socklen_t tl = 0;
     if (to && tolen) { tl = addr_in(to, tolen, &ss); if (!tl) return fault(); }
+    /* Snapshot buffer totals and stream prefix before submit/send: overlapped buffers may be freed by another thread once submitted. */
+    size_t dbg_total = 0;
+    uint8_t dbg_head[8] = {};
+    size_t dbg_head_n = 0;
+    if (tt_debug >= 2 && bufs && n && n <= 1024 && user_readable(bufs, (size_t)n * sizeof(WSABUF))) {
+        bool head_ok = (r.s->type == SOCK_STREAM);
+        for (DWORD i = 0; i < n; i++) {
+            dbg_total += bufs[i].len;
+            if (head_ok && dbg_head_n < sizeof dbg_head && bufs[i].len) {
+                size_t take = sizeof dbg_head - dbg_head_n;
+                if (bufs[i].len < take) take = bufs[i].len;
+                if (bufs[i].buf && user_readable(bufs[i].buf, take)) {
+                    memcpy(dbg_head + dbg_head_n, bufs[i].buf, take);
+                    dbg_head_n += take;
+                } else {
+                    head_ok = false;
+                }
+            }
+        }
+    }
     if (ov) {
-        if (!bufs_ok(bufs, n)) return SOCKET_ERROR;
+        if (!bufs_ok(bufs, n)) {
+            if (tt_debug >= 2) trace_wsa_send(h, r.fd, n, dbg_total, ov, SOCKET_ERROR, 0, wsa_error, dbg_head, dbg_head_n);
+            return SOCKET_ERROR;
+        }
         sock_op *op = new_op(r.o.get(), ov, cb);
         op->kind = OP_SEND; op->flags = (int)(flags & 1);
         set_bufs(op, bufs, n);
         if (tl) { op->to = ss; op->tolen = tl; }
-        return submit(r.s, op, false, sent);
+        DWORD local_sent = 0;
+        int rc = submit(r.s, op, false, sent ? sent : &local_sent);
+        if (tt_debug >= 2) trace_wsa_send(h, r.fd, n, dbg_total, ov, rc, rc == 0 ? (sent ? *sent : local_sent) : 0, rc == 0 ? 0 : wsa_error, dbg_head, dbg_head_n);
+        return rc;
     }
-    iov_list v; if (!v.set(bufs, n)) return SOCKET_ERROR;
+    iov_list v;
+    if (!v.set(bufs, n)) {
+        if (tt_debug >= 2) trace_wsa_send(h, r.fd, n, dbg_total, nullptr, SOCKET_ERROR, 0, wsa_error, dbg_head, dbg_head_n);
+        return SOCKET_ERROR;
+    }
     ssize_t k = do_sendmsg(r, v.p, (int)n, tl ? (sockaddr *)&ss : nullptr, tl, (int)flags);
-    if (k < 0) return fail();
+    if (k < 0) {
+        int rc = fail();
+        if (tt_debug >= 2) trace_wsa_send(h, r.fd, n, dbg_total, nullptr, rc, 0, wsa_error, dbg_head, dbg_head_n);
+        return rc;
+    }
     if (sent) *sent = (DWORD)k;
+    if (tt_debug >= 2) trace_wsa_send(h, r.fd, n, dbg_total, nullptr, 0, (DWORD)k, 0, dbg_head, dbg_head_n);
     return 0;
 }
 static WINAPI int tt_WSASend(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, WSAOV *ov, void *cb)

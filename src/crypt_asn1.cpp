@@ -1693,7 +1693,17 @@ static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD enc, const char *type, const BYT
     if (!n) return fail(E_ASN1_EOD);
     if (!d) return fail(E_ACCESS_VIOLATION);
     size_t need = 0; DWORD err = 0;
-    if (!run_decoder(cd, d, n, flags, nullptr, 0, &need, &err)) return fail(err);
+    if (!run_decoder(cd, d, n, flags, nullptr, 0, &need, &err)) {
+        if (tt_debug) {
+            if ((uintptr_t)type >> 16)
+                TT_TRACE("CryptDecodeObjectEx(%s, enc=%#x, n=%u, flags=%#x): decode failed err=%#x\n",
+                         type, (unsigned)enc, (unsigned)n, (unsigned)flags, (unsigned)err);
+            else
+                TT_TRACE("CryptDecodeObjectEx(#%u, enc=%#x, n=%u, flags=%#x): decode failed err=%#x\n",
+                         (unsigned)(uintptr_t)type, (unsigned)enc, (unsigned)n, (unsigned)flags, (unsigned)err);
+        }
+        return fail(err);
+    }
     if (flags & 0x8000 /* CRYPT_DECODE_ALLOC_FLAG */) {
         if (!out) return fail(ERROR_INVALID_PARAMETER);
         BYTE *b = para && para->cbSize >= sizeof(DWORD) + sizeof(void *) && para->pfnAlloc ? (BYTE *)para->pfnAlloc(need) : (BYTE *)tt_local_alloc(need ? need : 1, true);

@@ -859,6 +859,8 @@ static WINAPI BOOL tt_CertCreateCertificateChainEngine(ENGINE_CONFIG *cfg, void 
         return fail(E_INVALIDARG_);
     }
     *out = make_engine(cfg->dwFlags & 8 /* CERT_CHAIN_USE_LOCAL_MACHINE_STORE */, cfg);
+    if (tt_debug >= 2) TT_TRACE("CertCreateCertificateChainEngine: ok eng=%p cbSize=%u flags=%#x\n",
+                                *out, (unsigned)cfg->cbSize, (unsigned)cfg->dwFlags);
     return TRUE;
 }
 static WINAPI void tt_CertFreeCertificateChainEngine(void *h) { if ((uintptr_t)h > 2) engine_release((engine *)h); }
