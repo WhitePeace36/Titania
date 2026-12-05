@@ -57,7 +57,8 @@ $(FUZZ_BUILD)/safe_util_test: tests/fuzz/safe_util_test.cpp src/safe_util.cpp in
 	$(FUZZ_CXX) $(SAFE_UTIL_FLAGS) -fsanitize=address,undefined -fno-sanitize-recover=undefined -o $@ tests/fuzz/safe_util_test.cpp src/safe_util.cpp -lpthread
 safe-util-test: $(FUZZ_BUILD)/safe_util_test
 	@ASAN_OPTIONS=detect_leaks=1 $(FUZZ_BUILD)/safe_util_test
-	@if $(CXX) -m32 $(SAFE_UTIL_FLAGS) -o $(FUZZ_BUILD)/safe_util_test32 tests/fuzz/safe_util_test.cpp src/safe_util.cpp -lpthread 2>/dev/null; then \
+	@if printf 'int main(){return 0;}\n' | $(CXX) -m32 -x c++ - -o /dev/null 2>/dev/null; then \
+		$(CXX) -m32 $(SAFE_UTIL_FLAGS) -o $(FUZZ_BUILD)/safe_util_test32 tests/fuzz/safe_util_test.cpp src/safe_util.cpp -lpthread && \
 		$(FUZZ_BUILD)/safe_util_test32; \
 	fi
 # every committed input once (the regression inputs of fixed crashes and the seeds), with the harnesses rebuilt first
