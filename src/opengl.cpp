@@ -203,6 +203,8 @@ static const uint32_t CTX_MAGIC = 0x4c474c57;
 struct glsurf {   /* never freed: a pending frame callback may still increment frame_seq */
     HWND hwnd = nullptr; int fmt = 0;
     EGLSurface surf = EGL_NO_SURFACE;
+    EGLContext swap_ctx = EGL_NO_CONTEXT;   /* lazily created for unbound / cross-surface SwapBuffers */
+    pthread_mutex_t swap_bind_lock = PTHREAD_MUTEX_INITIALIZER;
     struct wl_egl_window *ew = nullptr;
     struct tt_wl_window *ww = nullptr;
     void *detached_wls = nullptr;
@@ -210,6 +212,7 @@ struct glsurf {   /* never freed: a pending frame callback may still increment f
     bool dead = false;
     uint32_t refs = 1;
     uint32_t in_swap = 0;
+    uint32_t destroy_waiters = 0;
     int w = 0, h = 0;
     uint32_t frame_seq = 0;
     uint32_t frame_wait_seq = 0;
@@ -237,6 +240,7 @@ static void glsurf_ref_locked(glsurf *s) { if (s) s->refs++; }
 static void glsurf_unref_locked(glsurf *s)
 {
     if (!s || --s->refs > 0) return;
+    if (s->swap_ctx != EGL_NO_CONTEXT) { h_eglDestroyContext(dpy, s->swap_ctx); s->swap_ctx = EGL_NO_CONTEXT; }
     if (s->surf != EGL_NO_SURFACE) { h_eglDestroySurface(dpy, s->surf); s->surf = EGL_NO_SURFACE; }
     if (s->ew) { h_wl_egl_window_destroy(s->ew); s->ew = nullptr; }
     if (s->detached_wls) {
@@ -385,17 +389,101 @@ static bool make_current(HDC draw_dc, HDC read_dc, void *h)
 static bool wait_frame_seq(glsurf *s, uint32_t prev_seq)
 {
     /* at most ~100 ms: an invisible or minimised window gets no frame callbacks */
-    struct timespec end; clock_gettime(CLOCK_MONOTONIC, &end);
-    end.tv_nsec += 100000000; if (end.tv_nsec >= 1000000000) { end.tv_sec++; end.tv_nsec -= 1000000000; }
+    bool have_end = false;
+    struct timespec end = {};
     while (__atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE) == prev_seq) {
         if (__atomic_load_n(&s->dead, __ATOMIC_ACQUIRE) || !tt_wl_is_shown(s->ww)) return false;
-        struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
-        long ns = (end.tv_sec - now.tv_sec) * 1000000000L + (end.tv_nsec - now.tv_nsec);
-        if (ns <= 0) return false;
+        long ns;
+        if (!have_end) {
+            clock_gettime(CLOCK_MONOTONIC, &end);
+            end.tv_nsec += 100000000L;
+            if (end.tv_nsec >= 1000000000L) { end.tv_sec++; end.tv_nsec -= 1000000000L; }
+            have_end = true;
+            ns = 100000000L;
+        } else {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            int64_t diff = (int64_t)(end.tv_sec - now.tv_sec) * 1000000000LL + (end.tv_nsec - now.tv_nsec);
+            if (diff <= 0) return false;
+            ns = (long)diff;
+        }
         struct timespec rel = { ns / 1000000000L, ns % 1000000000L };
         syscall(SYS_futex, &s->frame_seq, FUTEX_WAIT_PRIVATE, prev_seq, &rel, NULL, 0);
     }
     return true;
+}
+
+/* Windows SwapBuffers(HDC) does not require a current GL context (e.g. CEF3 ScopedGLContext calling
+ * wglMakeCurrent(NULL, NULL) before SwapBuffers) nor cur_draw == s, whereas Mesa eglSwapBuffers fails
+ * with EGL_BAD_SURFACE (0x300d) unless surf == ctx->DrawSurface on the calling thread.
+ * Fast path: cur_ctx && cur_draw == s calls h_eglSwapBuffers directly (zero overhead).
+ * Slow path: temporarily bind a lazy per-surface helper context, swap, and restore the thread's
+ * previous EGL binding without touching WGL TLS state. Lock order: swap_bind_lock -> gl_lock. */
+static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
+{
+    if (cur_ctx && cur_draw == s) {
+        BOOL ok = h_eglSwapBuffers(dpy, surf);
+        if (!ok && __builtin_expect(tt_debug, 0)) {
+            static unsigned nerr;
+            gl_log_capped(&nerr, "eglSwapBuffers(%p) failed: %#x", hw, h_eglGetError());
+        }
+        return ok;
+    }
+    pthread_mutex_lock(&s->swap_bind_lock);
+    pthread_mutex_lock(&gl_lock);
+    if (s->swap_ctx == EGL_NO_CONTEXT && !s->dead) {
+        EGLenum prev_api = h_eglQueryAPI ? h_eglQueryAPI() : (cur_ctx ? cur_ctx->api : EGL_OPENGL_API);
+        if (prev_api != EGL_OPENGL_API) h_eglBindAPI(EGL_OPENGL_API);
+        EGLConfig cfg = (s->fmt > 0 && (size_t)s->fmt <= fmts.size())
+            ? fmts[s->fmt - 1].cfg
+            : (has_no_config ? EGL_NO_CONFIG_KHR : fmts[0].cfg);
+        EGLint a[] = { EGL_NONE };
+        s->swap_ctx = h_eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, a);
+        if (prev_api != EGL_OPENGL_API && prev_api != EGL_NONE) h_eglBindAPI(prev_api);
+    }
+    EGLContext sctx = s->swap_ctx;
+    bool need_iv = s->wayland && !s->interval_applied;
+    pthread_mutex_unlock(&gl_lock);
+
+    BOOL ok = FALSE;
+    if (sctx != EGL_NO_CONTEXT) {
+        EGLenum prev_api = h_eglQueryAPI ? h_eglQueryAPI() : (cur_ctx ? cur_ctx->api : EGL_OPENGL_API);
+        if (prev_api != EGL_OPENGL_API) h_eglBindAPI(EGL_OPENGL_API);
+        if (h_eglMakeCurrent(dpy, surf, surf, sctx)) {
+            if (need_iv) {
+                h_eglSwapInterval(dpy, 0);
+                pthread_mutex_lock(&gl_lock);
+                s->interval_applied = true;
+                pthread_mutex_unlock(&gl_lock);
+            }
+            ok = h_eglSwapBuffers(dpy, surf);
+            if (!ok && __builtin_expect(tt_debug, 0)) {
+                static unsigned nerr;
+                gl_log_capped(&nerr, "eglSwapBuffers(%p, unbound) failed: %#x", hw, h_eglGetError());
+            }
+            if (cur_ctx && cur_draw && cur_read) {
+                pthread_mutex_lock(&gl_lock);
+                EGLSurface pds = egl_surf(cur_draw), prs = egl_surf(cur_read);
+                EGLContext pctx = cur_ctx->ctx;
+                EGLenum papi = cur_ctx->api;
+                pthread_mutex_unlock(&gl_lock);
+                h_eglBindAPI(papi);
+                h_eglMakeCurrent(dpy, pds, prs, pctx);
+            } else {
+                h_eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+                if (prev_api != EGL_OPENGL_API && prev_api != EGL_NONE) h_eglBindAPI(prev_api);
+            }
+        } else {
+            EGLint err = h_eglGetError();
+            if (prev_api != EGL_OPENGL_API && prev_api != EGL_NONE) h_eglBindAPI(prev_api);
+            if (__builtin_expect(tt_debug, 0)) {
+                static unsigned nerr;
+                gl_log_capped(&nerr, "eglSwapBuffers(%p) temp eglMakeCurrent failed: %#x", hw, err);
+            }
+        }
+    }
+    pthread_mutex_unlock(&s->swap_bind_lock);
+    return ok;
 }
 
 static BOOL swap_buffers(HDC dc)
@@ -405,20 +493,22 @@ static BOOL swap_buffers(HDC dc)
     pthread_mutex_lock(&gl_lock);
     auto it = surfaces.find(hw);
     glsurf *s = (it != surfaces.end() && !it->second->dead && it->second->surf != EGL_NO_SURFACE) ? it->second : nullptr;
-    bool wayland = false;
-    struct tt_wl_window *ww = nullptr;
-    EGLSurface surf = EGL_NO_SURFACE;
-    int interval = 0;
-    if (s) {
-        glsurf_ref_locked(s);
-        wayland = s->wayland;
-        ww = s->ww;
-        surf = s->surf;
-        interval = s->interval;
+    if (!s && hw && it == surfaces.end() && win_format.find(hw) != win_format.end()) {
+        DWORD serr = 0;
+        s = surface_for(hw, &serr);
     }
-    pthread_mutex_unlock(&gl_lock);
-    if (!s) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!s) {
+        pthread_mutex_unlock(&gl_lock);
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    glsurf_ref_locked(s);
+    bool wayland = s->wayland;
+    struct tt_wl_window *ww = s->ww;
+    EGLSurface surf = s->surf;
+    int interval = s->interval;
     if (!wayland) {
+        pthread_mutex_unlock(&gl_lock);
         if (p_glFlush && cur_ctx) p_glFlush();
         pthread_mutex_lock(&gl_lock);
         bool rebind = !s->dead && track_size(s) && cur_draw == s;
@@ -432,57 +522,58 @@ static BOOL swap_buffers(HDC dc)
      * withholds wl_buffer.release on unmapped subsurfaces, e.g. BDO hidden CEF window).
      * When shown but not yet configured (state == 1), allow at most one unpaced initial swap so
      * single-frame apps don't lose their first frame while continuous loops still never stall. */
-    int shown_st = tt_wl_shown_state(ww);
+    int shown_st = tt_wl_shown_state(ww);   /* lock order: gl_lock -> tt_wl_lock */
     if (shown_st == 0) {
-        if (p_glFlush && cur_ctx) p_glFlush();
-        static unsigned nskip;
-        if (__builtin_expect(tt_debug, 0)) gl_log_capped(&nskip, "SwapBuffers(%p): skipping hidden window", hw);
-        pthread_mutex_lock(&gl_lock);
         s->frame_pending = false;
         s->preconfig_swapped = false;
         track_size(s);
         glsurf_unref_locked(s);
         pthread_mutex_unlock(&gl_lock);
+        if (p_glFlush && cur_ctx) p_glFlush();
+        static unsigned nskip;
+        if (__builtin_expect(tt_debug, 0)) gl_log_capped(&nskip, "SwapBuffers(%p): skipping hidden window", hw);
         return TRUE;
     }
     if (shown_st == 1) {
-        pthread_mutex_lock(&gl_lock);
         s->frame_pending = false;
-        if (s->dead) {
-            glsurf_unref_locked(s);
-            pthread_mutex_unlock(&gl_lock);
-            tt_set_last_error(ERROR_INVALID_HANDLE);
-            return FALSE;
-        }
-        bool allow_once = !s->preconfig_swapped;
-        if (allow_once) {
+        if (!s->preconfig_swapped) {
             s->preconfig_swapped = true;
             s->in_swap++;
-        } else {
+            pthread_mutex_unlock(&gl_lock);
+            BOOL ok = egl_swap_surface(s, surf, hw);
+            if (ok) tt_milestone(TT_MS_FRAME_GL, "frame (OpenGL)");
+            pthread_mutex_lock(&gl_lock);
+            if (--s->in_swap == 0 && s->destroy_waiters > 0) pthread_cond_broadcast(&gl_cond);
             track_size(s);
             glsurf_unref_locked(s);
             pthread_mutex_unlock(&gl_lock);
-            if (p_glFlush && cur_ctx) p_glFlush();
-            return TRUE;
+            if (!ok) tt_set_last_error(ERROR_INVALID_HANDLE);
+            return ok;
         }
-        pthread_mutex_unlock(&gl_lock);
-        BOOL ok = h_eglSwapBuffers(dpy, surf);
-        if (ok) tt_milestone(TT_MS_FRAME_GL, "frame (OpenGL)");
-        pthread_mutex_lock(&gl_lock);
-        if (--s->in_swap == 0) pthread_cond_broadcast(&gl_cond);
         track_size(s);
         glsurf_unref_locked(s);
         pthread_mutex_unlock(&gl_lock);
-        if (!ok) tt_set_last_error(ERROR_INVALID_HANDLE);
-        return ok;
+        if (p_glFlush && cur_ctx) p_glFlush();
+        return TRUE;
     }
-    pthread_mutex_lock(&gl_lock);
     s->preconfig_swapped = false;
     bool do_wait = s->frame_pending;
     uint32_t wait_seq = s->frame_wait_seq;
     s->frame_pending = false;
-    pthread_mutex_unlock(&gl_lock);
-    if (do_wait) {
+    bool need_wait = do_wait && (interval >= 2 || __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE) == wait_seq);
+    if (!need_wait) {
+        /* Fast path (interval == 0, first frame, or interval == 1 whose vblank already fired):
+         * arm next frame callback and mark in_swap in this same lock hold -> 2 gl_lock holds total. */
+        if (interval > 0) {
+            uint32_t fseq = __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE);
+            bool armed = tt_wl_content_frame(ww, &s->frame_seq);
+            s->frame_wait_seq = fseq;
+            s->frame_pending = armed;
+        }
+        s->in_swap++;
+        pthread_mutex_unlock(&gl_lock);
+    } else {
+        pthread_mutex_unlock(&gl_lock);
         bool fired = wait_frame_seq(s, wait_seq);
         /* For wglSwapIntervalEXT(n >= 2), wait the remaining (interval - 1) vblanks on the toplevel surface */
         if (fired && interval >= 2) {
@@ -493,39 +584,26 @@ static BOOL swap_buffers(HDC dc)
                 if (!wait_frame_seq(s, prev)) break;
             }
         }
-    }
-    if (__atomic_load_n(&s->dead, __ATOMIC_ACQUIRE)) {
         pthread_mutex_lock(&gl_lock);
-        glsurf_unref_locked(s);
+        if (s->dead) {
+            glsurf_unref_locked(s);
+            pthread_mutex_unlock(&gl_lock);
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return FALSE;
+        }
+        if (interval > 0) {
+            uint32_t fseq = __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE);
+            bool armed = tt_wl_content_frame(ww, &s->frame_seq);
+            s->frame_wait_seq = fseq;
+            s->frame_pending = armed;
+        }
+        s->in_swap++;
         pthread_mutex_unlock(&gl_lock);
-        tt_set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
     }
-    if (interval > 0 && tt_wl_is_shown(ww)) {
-        uint32_t fseq = __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE);
-        bool armed = tt_wl_content_frame(ww, &s->frame_seq);
-        pthread_mutex_lock(&gl_lock);
-        s->frame_wait_seq = fseq;
-        s->frame_pending = armed;
-        pthread_mutex_unlock(&gl_lock);
-    }
-    pthread_mutex_lock(&gl_lock);
-    if (s->dead) {
-        glsurf_unref_locked(s);
-        pthread_mutex_unlock(&gl_lock);
-        tt_set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
-    }
-    s->in_swap++;
-    pthread_mutex_unlock(&gl_lock);
-    BOOL ok = h_eglSwapBuffers(dpy, surf);
+    BOOL ok = egl_swap_surface(s, surf, hw);
     if (ok) tt_milestone(TT_MS_FRAME_GL, "frame (OpenGL)");
-    else if (__builtin_expect(tt_debug, 0)) {
-        static unsigned nerr;
-        gl_log_capped(&nerr, "eglSwapBuffers(%p) failed: %#x", hw, h_eglGetError());
-    }
     pthread_mutex_lock(&gl_lock);
-    if (--s->in_swap == 0) pthread_cond_broadcast(&gl_cond);
+    if (--s->in_swap == 0 && s->destroy_waiters > 0) pthread_cond_broadcast(&gl_cond);
     track_size(s);   /* the next frame gets the new size */
     glsurf_unref_locked(s);
     pthread_mutex_unlock(&gl_lock);
@@ -552,11 +630,13 @@ void tt_gl_window_destroyed(HWND hwnd, bool keep_format)
         /* Wait briefly for any actively running h_eglSwapBuffers() to return before tearing down
          * wl_subsurface / wl_surface, so a concurrent subsurface commit never races compositor destroy. */
         if (s->in_swap > 0) {
+            s->destroy_waiters++;
             struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
             ts.tv_nsec += 200000000L;
             if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
             while (s->in_swap > 0)
-                if (pthread_cond_timedwait(&gl_cond, &gl_lock, &ts) == ETIMEDOUT) break;
+                if (pthread_cond_clockwait(&gl_cond, &gl_lock, CLOCK_MONOTONIC, &ts) == ETIMEDOUT) break;
+            s->destroy_waiters--;
         }
         if (cur_draw == s || cur_read == s) {
             h_eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, cur_ctx ? cur_ctx->ctx : EGL_NO_CONTEXT);
