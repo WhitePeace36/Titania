@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""Measured implementation coverage of Titania against the Windows API surface (static, no runtime needed).
+
+usage: coverage.py TITANIA_TREE WINE_DLLS OUT_TSV
+
+Windows side ("what Windows has"): Wine's .spec files list every export of each Windows DLL, including the
+ones Wine itself only stubs; Wine's register .idl files list the COM classes and WinRT runtime classes each
+DLL registers. Wine-only DLLs and names, kernel drivers, 16-bit and Win9x/ARM/WOW64 internals are left out,
+and so are the API-set forwarders (api-ms-win-*, ext-ms-win-*: they resolve to the DLLs counted here).
+
+Titania side ("really implemented"): an export counts when GetProcAddress would find it (own table, then the
+builtin group, the loader's fallbacks) AND its body is not a stub. Stubs: bodies that ignore every argument
+and return a constant, bodies that only return E_NOTIMPL / STATUS_NOT_IMPLEMENTED / ERROR_CALL_NOT_IMPLEMENTED,
+shared stub helpers, and wrappers around a stub. A COM class or WinRT class counts when its CLSID or class name
+appears in Titania's source. DLLs Microsoft's installers or DXVK/VKD3D-Proton supply are reported apart.
+"""
+import glob, os, re, sys, collections
+
+TREE, WINE, OUT = sys.argv[1], sys.argv[2], sys.argv[3]
+SRC = os.path.join(TREE, 'src')
+
+# ---------------------------------------------------------------- Windows side
+SKIP_DLL = re.compile(r'^(api-ms-|ext-ms-|wine|.*16$|.*\.sys$|.*\.vxd$|hal$|ntoskrnl\.exe$|wow64.*|wow32$|xtajit64$|'
+                      r'w32skrnl$|sane\.ds$|gphoto2\.ds$|apisetschema$|unicows$|ctapi32$|winecrt0$|mscorwks$)')
+EXTERNAL = re.compile(r'^(d3d8|d3d9|d3d10core|d3d11|d3d12|d3d12core|dxgi)$')            # DXVK, VKD3D-Proton
+NATIVE = re.compile(r'^(msvcp\d*.*|vcruntime\d*.*|msvcr(80|90|100|110|120)(_app)?|msvcm\d+|mfc\d+.*|concrt\d+|vcomp\d*|'
+                    r'vccorlib\d+|d3dx\w*|d3dcompiler_(3\d|4[0-3])|xactengine\w*|x3daudio\w*|xapofx\w*|xaudio2_[0-7]|'
+                    r'msxml4|atl(80|90|100|110))$')                                        # Microsoft's installers
+PLUMBING = {'DllGetClassObject', 'DllCanUnloadNow', 'DllRegisterServer', 'DllUnregisterServer', 'DllInstall',
+            'DllGetActivationFactory', 'DllMain', 'DllGetVersion', 'DllRegisterServerEx'}
+spec_re = re.compile(r'^\s*(?:\d+|@)\s+(stdcall|cdecl|varargs|thiscall|extern|stub|fastcall|pascal)\s+((?:-\S+\s+)*)([\w$@?.]+)')
+
+
+def arch_ok(flags):
+    m = re.search(r'-arch=(\S+)', flags)
+    if not m:
+        return True
+    a = m.group(1)
+    if a.startswith('!'):
+        return not re.search(r'x86_64|win64', a)
+    return bool(re.search(r'x86_64|win64', a))
+
+
+def windows_exports(d):
+    spec = os.path.join(WINE, d, d.split('.')[0] + '.spec')
+    if not os.path.exists(spec):
+        c = glob.glob(os.path.join(WINE, d, '*.spec'))
+        if not c:
+            return None
+        spec = c[0]
+    names = set()
+    for line in open(spec, errors='replace'):
+        # Wine lists Windows exports it does not even stub as comments ("# @ stub Name"): they count too
+        line = re.sub(r'^#\s*(?=(?:\d+|@)\s+(?:stdcall|cdecl|varargs|thiscall|extern|stub|fastcall|pascal)\s)', '', line)
+        m = spec_re.match(line)
+        if not m:
+            continue
+        kind, flags, name = m.groups()
+        if '-noname' in flags or not arch_ok(flags) or name in PLUMBING:
+            continue
+        if name == '@' or re.match(r'(__)?wine', name, re.I) or name.startswith('#'):
+            continue
+        names.add(name)
+    return names
+
+
+def windows_classes(d):
+    """(kind, key, label): COM coclasses by uuid, WinRT runtime classes by full name, from register idl files."""
+    out = []
+    INC = os.path.join(os.path.dirname(os.path.normpath(WINE)), 'include')
+    seen = set()
+    texts = []
+    for idl in glob.glob(os.path.join(WINE, d, '*.idl')):
+        t = open(idl, errors='replace').read()
+        if 'makedep register' not in t and 'makedep regtypelib' not in t:
+            continue
+        texts.append(t)
+        if 'makedep regtypelib' in t:
+            for inc in re.findall(r'#include\s+"([\w.]+\.idl)"', t):
+                p = os.path.join(INC, inc)
+                if os.path.exists(p):
+                    texts.append(open(p, errors='replace').read())
+    for t in texts:
+        t = re.sub(r'/\*.*?\*/|//[^\n]*', '', t, flags=re.S)
+        for m in re.finditer(r'\[([^\[\]]*?)\]\s*coclass\s+(\w+)', t, re.S):
+            u = re.search(r'uuid\(\s*([0-9a-fA-F-]{36})\s*\)', m.group(1))
+            if u and not re.search(r'PSFactory|Proxy|Wine', m.group(2), re.I) and u.group(1).lower() not in seen:
+                seen.add(u.group(1).lower())
+                out.append(('com', u.group(1).lower(), m.group(2)))
+        ns = []   # namespace stack via brace depth
+        depth = 0
+        stack = []
+        for tok in re.finditer(r'namespace\s+([\w.]+)\s*\{|runtimeclass\s+(\w+)\s*;|\{|\}', t):
+            if tok.group(1):
+                stack.append((tok.group(1), depth)); depth += 1
+            elif tok.group(2):
+                if stack and 'wine' not in tok.group(2).lower():
+                    out.append(('winrt', '.'.join(s for s, _ in stack) + '.' + tok.group(2), tok.group(2)))
+            elif tok.group(0) == '{':
+                depth += 1
+            else:
+                depth -= 1
+                while stack and stack[-1][1] >= depth:
+                    stack.pop()
+    return out
+
+# ---------------------------------------------------------------- Titania side
+files = sorted(glob.glob(os.path.join(SRC, '*.cpp')) + glob.glob(os.path.join(SRC, '*.inc')) + glob.glob(os.path.join(SRC, '*.h')))
+text = {f: open(f, encoding='utf-8', errors='replace').read() for f in files}
+alltext = '\n'.join(text.values())
+
+# builtin groups (mirror of loader_builtin.cpp (loader.cpp before the 206c split) builtin_group)
+lt = text[os.path.join(SRC, 'loader_builtin.cpp') if os.path.join(SRC, 'loader_builtin.cpp') in text else os.path.join(SRC, 'loader.cpp')]
+a = lt.index('builtins[] = {')
+GROUP = dict(re.findall(r'\{ "([\w.\-]+)", "([\w\-]+)" \}', lt[a:lt.index('};', a)]))
+
+
+def group_of(d):
+    if d.startswith('api-ms-win-crt-') or d == 'ucrtbase' or d.startswith('msvcrt') or d in ('msvcr70', 'msvcr71'):
+        return 'msvcrt'
+    if d.startswith('xinput'):
+        return 'user32'
+    if d in ('d3dcompiler_47', 'd3dcompiler_46'):
+        return 'd3dcompiler'
+    if d in ('dinput8', 'dinput'):
+        return 'dinput8'
+    if d in ('ddraw',):
+        return 'ddraw'
+    if d in ('xaudio2_8', 'xaudio2_9'):
+        return 'user32'
+    if d in ('mscoree', 'gameinput', 'taskschd'):
+        return d
+    return GROUP.get(d)
+
+
+# export tables: dll -> {name: function token}
+tables = collections.defaultdict(dict)
+macros = {}
+for f, s in text.items():
+    for m in re.finditer(r'^#define\s+(\w+)\s+((?:[^\n]*\\\n)*[^\n]*)', s, re.M):
+        macros[m.group(1)] = m.group(2).replace('\\\n', ' ')
+
+
+def expand(body, depth=0):
+    if depth > 4:
+        return body
+    return re.sub(r'\b([A-Z][A-Z0-9_]{3,})\b', lambda m: expand(macros[m.group(1)], depth + 1) if m.group(1) in macros and 'TT_X' in macros[m.group(1)] else m.group(0), body)
+
+
+for f, s in text.items():
+    for m in re.finditer(r'TT_EXPORTS\(\s*"([^"]+)"\s*,\s*\w+\s*,(.*?)\)\s*;?\s*(?:/\*[^\n]*?\*/|//[^\n]*)?\s*$', s, re.S | re.M):
+        for x in re.finditer(r'TT_X\((\w+)\)|\{\s*"([^"]+)"\s*,\s*(?:\([^)]*\)\s*)?&?\s*(\w+)', expand(m.group(2))):
+            if x.group(1):
+                tables[m.group(1)].setdefault(x.group(1), 'tt_' + x.group(1))
+            else:
+                tables[m.group(1)].setdefault(x.group(2), x.group(3))
+
+for n in re.findall(r'^ICU_FN\((\w+)\)', text[os.path.join(SRC, 'icu_exports.inc')], re.M):
+    for d in ('icu', 'icuuc', 'icuin'):
+        tables[d][n] = 'ICU_HOST'   # thunk into the host's ICU: a real implementation
+
+# function bodies by name
+fn_head = re.compile(r'\b(tt_\w+|\w+)\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)\s*(?:const\s*)?(?:noexcept\s*)?\{')
+bodies = {}
+for f, s in text.items():
+    for m in fn_head.finditer(s):
+        name = m.group(1)
+        if name in ('if', 'for', 'while', 'switch', 'return', 'sizeof'):
+            continue
+        i, depth, j = m.end(), 1, m.end()
+        while depth and j < len(s):
+            c = s[j]
+            depth += (c == '{') - (c == '}')
+            j += 1
+        bodies.setdefault(name, (m.group(2), s[i:j - 1], f, s.count('\n', 0, m.start()) + 1))
+
+NOTIMPL = re.compile(r'\b(E_NOTIMPL|STATUS_NOT_IMPLEMENTED|ST_NOT_IMPLEMENTED|ERROR_CALL_NOT_IMPLEMENTED|0xC0000002|0x80004001)_?\b')
+STUBNAME = re.compile(r'stub|unimpl|not_?impl|noop|_nop\b|ret(urn)?_?(0|zero|false|true|null|s_ok|one)\b', re.I)
+LOGGING = re.compile(r'^(TT_FIXME|TT_TRACE|TT_WARN|tt_fixme|tt_log|tt_trace|FIXME|TRACE)\b')
+_memo = {}
+
+
+def is_stub(fn, depth=0):
+    if fn == 'ICU_HOST':
+        return False
+    if fn in _memo:
+        return _memo[fn]
+    if STUBNAME.search(fn):
+        _memo[fn] = True
+        return True
+    b = bodies.get(fn)
+    if not b:
+        _memo[fn] = None   # unknown: counted as implemented, reported
+        return None
+    params, body, _, _ = b
+    params = params.strip()
+    code = re.sub(r'/\*.*?\*/|//[^\n]*', '', body, flags=re.S)
+    code = re.sub(r'"(?:\\.|[^"\\])*"', '""', code).strip()
+    stmts = [x.strip() for x in re.split(r';|\{|\}', code) if x.strip()]
+    res = False
+    if len(stmts) <= 4 and NOTIMPL.search(code) and not re.search(r'\b(if|switch|for|while)\b.*\b(return\s+(S_OK|TRUE|STATUS_SUCCESS))', code):
+        # only a not-implemented answer (maybe after zeroing an out pointer / logging)
+        if all(LOGGING.match(st) or st.startswith('return') or st.startswith('(void)') or re.match(r'(tt_set_last_error|SetLastError)\(', st)
+               or re.fullmatch(r'if \(\w+\) \*\w+ = (NULL|nullptr|0)', st) for st in stmts):
+            res = True
+    if not res and params not in ('', 'void') and len(stmts) <= 8:
+        pnames = set(re.findall(r'(\w+)\s*(?:\[[^\]]*\])?\s*(?:,|$)', params))
+        ok = True
+        for st in stmts:
+            if re.fullmatch(r'\(void\)\s*\w+', st) or re.match(r'(tt_set_last_error|SetLastError)\(', st) or LOGGING.match(st) \
+               or st.startswith('return') or re.fullmatch(r'if \(\w+\) \*\w+ = (NULL|nullptr|0|FALSE)', st):
+                continue
+            ok = False
+            break
+        if ok:
+            uses = set()
+            for st in stmts:
+                if not st.startswith('(void)') and not st.startswith('if (') and not LOGGING.match(st):
+                    uses |= set(re.findall(r'\w+', st)) & pnames
+            if not uses:
+                res = True
+    if not res and depth < 2 and len(stmts) == 1:
+        # a thin wrapper: return tt_Other(...) where tt_Other is a stub
+        m = re.match(r'return\s+(tt_\w+)\s*\(', stmts[0])
+        if m and m.group(1) != fn and is_stub(m.group(1), depth + 1):
+            res = True
+    _memo[fn] = res
+    return res
+
+
+def lookup(d, name):
+    """function token GetProcAddress(d, name) would reach, mirroring builtin_lookup_uncached, else None"""
+    g = group_of(d)
+    own = 'ucrtbase' if d.startswith('api-ms-win-crt-') else d
+    for dll in (own, g):
+        if dll and name in tables.get(dll, {}):
+            return tables[dll][name]
+    if g:
+        for dll, t in tables.items():
+            if (dll == g or group_of(dll) == g) and name in t:
+                return t[name]
+    if d == 'kernelbase':
+        r = lookup('shlwapi', name)
+        if r: return r
+    if d == 'ntdll' and (name[0] == '_' or name[0].islower()):
+        r = lookup('msvcrt', name)
+        if r: return r
+    if d == 'combase':
+        r = lookup('kernel32', name)
+        if r: return r
+    if name.startswith('_o_') and d == 'ucrtbase':
+        return lookup(d, name[3:])
+    return None
+
+
+def guid_present(u):
+    p = u.split('-')
+    d4 = p[3] + p[4]
+    pieces = [p[0], p[1], p[2]] + [d4[i:i + 2] for i in range(0, 16, 2)]
+    num = r'[\s,{}()]*'.join(r'0x0*' + x.lstrip('0') if x.lstrip('0') else r'0x0+' for x in pieces)
+    le = [p[0][6:8], p[0][4:6], p[0][2:4], p[0][0:2], p[1][2:4], p[1][0:2], p[2][2:4], p[2][0:2]] + pieces[3:]
+    raw = r'[\s,{}()]*'.join(r'0x0*' + x.lstrip('0') if x.lstrip('0') else r'0x0+' for x in le)
+    return bool(re.search(num, alltext, re.I) or re.search(raw, alltext, re.I) or re.search(re.escape(u), alltext, re.I))
+
+
+GENERATED = {'opengl32': re.compile(r'^gl[A-Z]'), 'vulkan-1': re.compile(r'^vk[A-Z]')}
+
+rows, unknown_bodies = [], collections.Counter()
+full, full_cls, stub_loc = {}, {}, {}
+for d in sorted(os.listdir(WINE)):
+    if SKIP_DLL.match(d) or not os.path.isdir(os.path.join(WINE, d)):
+        continue
+    ex = windows_exports(d)
+    if ex is None:
+        continue
+    cls = windows_classes(d)
+    dn = d[:-4] if d.endswith('.dll') else d
+    src = 'dxvk' if EXTERNAL.match(dn) else 'native' if NATIVE.match(dn) else 'wine-pe' if dn in ('gdiplus', 'mlang', 'rtworkq') else 'titania'
+    real = stub = missing = 0
+    miss_names, stub_names = [], []
+    for n in sorted(ex):
+        if src != 'titania':
+            continue
+        if dn in GENERATED and GENERATED[dn].match(n):
+            real += 1
+            continue
+        fn = lookup(dn, n)
+        if fn is None:
+            missing += 1; miss_names.append(n)
+        elif is_stub(fn):
+            stub += 1; stub_names.append(n)
+            b = bodies.get(fn)
+            stub_loc[(dn, n)] = (os.path.relpath(b[2], TREE), b[3]) if b else None
+        else:
+            real += 1
+            if is_stub(fn) is None:
+                unknown_bodies[dn] += 1
+    creal = cmiss = 0
+    cmiss_names = []
+    if src == 'titania':
+        for kind, key, label in cls:
+            ok = guid_present(key) if kind == 'com' else (key in alltext)
+            if ok: creal += 1
+            else: cmiss += 1; cmiss_names.append(label); full_cls.setdefault(dn, []).append((kind, key, label))
+    full[dn] = {'source': src, 'missing': miss_names, 'stub': stub_names}
+    rows.append((dn, src, len(ex), real, stub, missing, len(cls), creal, cmiss,
+                 ' '.join(stub_names[:40]), ' '.join(miss_names[:60]), ' '.join(cmiss_names[:30])))
+
+with open(OUT, 'w') as o:
+    o.write('dll\tsource\twin_exports\treal\tstub\tmissing\twin_classes\tclasses_real\tclasses_missing\tstub_names\tmissing_names\tmissing_classes\n')
+    for r in rows:
+        o.write('\t'.join(str(x) for x in r) + '\n')
+
+# COM methods inside Titania's own objects
+meth = re.compile(r'\b(?:HRESULT|ULONG|BOOL|void|UINT32|UINT|float|D2D1_\w+|DWORD)\s+(?:WINAPI|STDMETHODCALLTYPE)\s+(\w+)\s*\(([^()]*)\)\s*(?:const\s*)?override\s*\{')
+mt = mn = 0
+for f, s in text.items():
+    for m in meth.finditer(s):
+        i, depth, j = m.end(), 1, m.end()
+        while depth and j < len(s):
+            depth += (s[j] == '{') - (s[j] == '}'); j += 1
+        body = re.sub(r'"(?:\\.|[^"\\])*"', '""', s[i:j - 1])
+        mt += 1
+        st = [x for x in re.split(r';', body) if x.strip()]
+        if NOTIMPL.search(body) and len(st) <= 3:
+            mn += 1
+print('COM methods (override): %d, only E_NOTIMPL: %d' % (mt, mn), file=sys.stderr)
+print('unknown bodies (counted real):', sum(unknown_bodies.values()), unknown_bodies.most_common(8), file=sys.stderr)
+
+# Windows system calls (x86-64 numbers Titania dispatches)
+sc = re.findall(r'TT_SYSCALL(?:_NOSTUB)?\(0x[0-9A-Fa-f]+,\s*(\w+)', text[os.path.join(SRC, 'syscall_table.inc')])
+sr = ss = sm = 0
+sc_missing = []
+for n in sc:
+    fn = lookup('ntdll', n)
+    if fn is None: sm += 1; sc_missing.append(n)
+    elif is_stub(fn): ss += 1; sc_missing.append(n)
+    else: sr += 1
+with open(OUT + '.syscalls', 'w') as o:
+    o.write('%d\t%d\t%d\t%d\n%s\n' % (len(sc), sr, ss, sm, ' '.join(sc_missing)))
+with open(OUT + '.com', 'w') as o:
+    o.write('%d\t%d\n' % (mt, mn))
+
+import json
+# the export table file of each DLL (where a new function goes)
+table_file = {}
+for f, s_ in text.items():
+    for m in re.finditer(r'TT_EXPORTS\(\s*"([^"]+)"', s_):
+        table_file.setdefault(m.group(1), os.path.relpath(f, TREE))
+json.dump({'dlls': full, 'classes': full_cls, 'stub_loc': {a + '!' + b: v for (a, b), v in stub_loc.items()},
+           'table_file': table_file, 'group': {d: group_of(d) for d in full},
+           'syscalls_missing': sc_missing}, open(OUT + '.json', 'w'))

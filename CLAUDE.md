@@ -20,8 +20,10 @@ comment of a `src/` file says what it holds). Testing detail: `docs/arch/testing
   features at run time and fall back cleanly; keep host interfaces behind one small layer each.
 
 ## Reading (token budget)
-- Never read a whole file in `src/` or `tests/` (or `run_tests.sh`, `Makefile`, `README.md`): `grep -n`, then
-  ~150 lines around the hit. Scope searches to a directory, count first, pipe through `| head -50`.
+- Never read a whole file in `src/`, `tests/`, or `docs/missing/` (or `run_tests.sh`, `Makefile`, `README.md`):
+  `grep -n`, then ~150 lines around the hit (for `docs/missing/`, read `docs/missing/README.md`, then grep a group;
+  refresh `docs/missing/` with `gen/missing/update.sh` periodically when substantial changes accumulate). Scope searches
+  to a directory, count first, pipe through `| head -50`.
 - Generated files (`*.inc`, `src/authroot_*.h`, `third_party/`, `deps/`): grep only, never read.
 
 ## Language: C++20 subset (`docs/LANGUAGE.md`)

@@ -8,7 +8,8 @@ Workflow
   better). Use CLAUDE.md and `.claude/` from your workspace; keep notes in `~/.cache/titania-agents/<topic>/PROGRESS.md`.
 - Concurrency & models: max 4 concurrent CPU-heavy coding/build/test workers (`gemini-4-neon-high` recommended, strict
   floor — never Hydrogen/Flash/Flash Lite); review and analysis agents (`gemini-4-neon-xhigh` recommended) do not count
-  toward the 4-worker cap. Fill free worker slots from the implementation roadmap (`~/titania-missing/docs/missing`, P1 first).
+  toward the 4-worker cap. Fill free worker slots from the in-repo implementation roadmap (`docs/missing/`, P1 first);
+  refresh it with `gen/missing/update.sh` periodically when substantial changes accumulate (not after every single task).
 - Build: `nice -n 10 make -j4` (+ `ARCH=i386`, + `test-bins`).
 - Tests: only the affected ones (`make check-affected QUIET=1` or `make check QUIET=1 TITANIA_TEST_ONLY='<regex>'`),
   sandboxed in `bwrap` for any potentially destructive tests (and any Titania run). Edge cases: exact end of
