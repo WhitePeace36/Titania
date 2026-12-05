@@ -762,7 +762,10 @@ template <class C> static BOOL create_url(url_components<C> *uc, DWORD flags, C 
     std::vector<C> w;
     if (sizeof(C) == 1) { std::string a = ua8(u); w.assign(a.begin(), a.end()); }
     else { tt::U16 x(u.c_str()); for (const WCHAR *q = x.c_str(); q && *q; q++) w.push_back((C)*q); }
-    if (!out || *len < w.size() + 1) { *len = (DWORD)(w.size() + 1); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    /* *len counts characters on input and on success (without the NUL), but the size it asks for is in
+     * bytes, NUL included: InternetCreateUrlW wants twice the characters (MSDN; Windows' own A version
+     * halves it) */
+    if (!out || *len < w.size() + 1) { *len = (DWORD)((w.size() + 1) * sizeof(C)); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     for (size_t i = 0; i < w.size(); i++) out[i] = w[i];
     out[w.size()] = 0; *len = (DWORD)w.size();
     return TRUE;
@@ -792,10 +795,12 @@ template <class C> static BOOL get_cookie(const std::string &url, const std::str
     if (v.empty()) { tt_set_last_error(ERROR_NO_MORE_ITEMS); return FALSE; }
     std::vector<C> w;
     if (sizeof(C) == 1) { std::string a = ua8(v); w.assign(a.begin(), a.end()); } else { tt::U16 x(v.c_str()); for (const WCHAR *q = x.c_str(); q && *q; q++) w.push_back((C)*q); }
-    if (!out) { *len = (DWORD)(w.size() + 1); return TRUE; }
-    if (*len < w.size() + 1) { *len = (DWORD)(w.size() + 1); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    /* like InternetCreateUrl: the size asked for is in bytes (NUL included), the size returned with the
+     * cookie in characters, here NUL included (Windows: "A=B" gives 4, from W 8 for a NULL buffer) */
+    if (!out) { *len = (DWORD)((w.size() + 1) * sizeof(C)); return TRUE; }
+    if (*len < w.size() + 1) { *len = (DWORD)((w.size() + 1) * sizeof(C)); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     for (size_t i = 0; i < w.size(); i++) out[i] = w[i];
-    out[w.size()] = 0; *len = (DWORD)w.size();
+    out[w.size()] = 0; *len = (DWORD)(w.size() + 1);
     return TRUE;
 }
 static WINAPI BOOL tt_InternetGetCookieW(const WCHAR *u, const WCHAR *n, WCHAR *d, DWORD *len) { return get_cookie(u8(u), u8(n), d, len); }
