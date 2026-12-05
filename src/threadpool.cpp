@@ -20,6 +20,7 @@
 #include <vector>
 
 void tt_mutex_give_back(tt_object *o, bool abandoned);   /* sync.cpp: the owner releases it once; abandoned: WAIT_ABANDONED for the next */
+void *tt_ntdll_tpp_worker_thread(void);   /* loader.cpp: ntdll!TppWorkerThread in-image thunk */
 
 namespace {
 
@@ -220,8 +221,10 @@ void start_workers(tp_pool *p, int n)
     pthread_mutex_lock(&q_lock);
     SIZE_T stack = p->stack_reserve > p->stack_commit ? p->stack_reserve : p->stack_commit;
     pthread_mutex_unlock(&q_lock);
+    typedef DWORD (WINAPI *start_fn)(void *);
+    start_fn entry = (start_fn)tt_ntdll_tpp_worker_thread();
     for (int i = 0; i < n; i++) {
-        HANDLE h = ct(nullptr, stack, worker_main, p, stack ? 0x10000 /* STACK_SIZE_PARAM_IS_A_RESERVATION */ : 0, nullptr);
+        HANDLE h = ct(nullptr, stack, entry ? entry : worker_main, p, stack ? 0x10000 /* STACK_SIZE_PARAM_IS_A_RESERVATION */ : 0, nullptr);
         if (h) ch(h);
         else {
             int left = n - i;
@@ -661,6 +664,8 @@ void wait_shutdown(wait_state *w)
 }
 
 } // namespace
+
+WINAPI DWORD tt_tp_worker_main(void *arg) { return worker_main(arg); }
 
 /* the blocking close: CloseThreadpoolCleanupGroupMembers, DeleteTimerQueueTimer/UnregisterWaitEx with
  * INVALID_HANDLE_VALUE (from the object's own callback it cannot wait for itself: freed afterwards) */

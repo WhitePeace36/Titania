@@ -402,7 +402,14 @@ static bool lazy_place(uint8_t *at, uint8_t *p, size_t span, int prot)
  * does not fit */
 #ifdef __x86_64__
 static uint32_t k32_body_rva(void);   /* kernel32's GetProcAddress body (layout_of) */
+static uint32_t nt_uts_rva(void);     /* ntdll's RtlUserThreadStart in-image thunk (layout_of) */
 #endif
+enum : uint32_t { NT_BODY_UTS_OFF = 0x00, NT_BODY_TPW_OFF = 0x20 };
+extern "C" void tt_RtlUserThreadStart(void);
+extern WINAPI DWORD tt_tp_worker_main(void *arg);
+static uint8_t *nt_body, *nt_body_base;   /* ntdll's in-image entry thunks (RtlUserThreadStart, TppWorkerThread) */
+void *tt_ntdll_rtl_user_thread_start(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_UTS_OFF : nullptr; }
+void *tt_ntdll_tpp_worker_thread(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_TPW_OFF : nullptr; }
 static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, uint8_t *dir, size_t span, uint8_t *thunks,
                           uint8_t *table, uint32_t table_rva, bool relay = false)
 {
@@ -460,6 +467,7 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
     const uint32_t at = LAZY_DIR_AT;
 #ifdef __x86_64__
     const uint32_t body_rva = !strcmp(lname, "kernel32") ? k32_body_rva() : 0;
+    const uint32_t uts_rva = is_ntdll ? nt_uts_rva() : 0;
 #endif
     size_t strings = strlen(lname) + 5;
     for (size_t i = 0; i < n; i++) strings += strlen(sc.ex[i]->name) + 1;
@@ -497,9 +505,11 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
             int sn = stubs ? tt_syscall_stub_index(stub_set(lname), sc.ex[i]->name) : -1;
             if (sn >= 0) f = LAZY_END + 32u * (uint32_t)sn;   /* the system call stub, the address GetProcAddress gives */
             if (body_rva && !strcmp(sc.ex[i]->name, "GetProcAddress")) f = body_rva;   /* kernel32's in-image body */
+            if (uts_rva && !strcmp(sc.ex[i]->name, "RtlUserThreadStart")) f = uts_rva;   /* ntdll's in-image thunk */
 #else
             (void)thunks; (void)table; (void)table_rva; (void)stubs;
-            f = (uint32_t)(uintptr_t)fn - (uint32_t)(uintptr_t)base;   /* base + RVA wraps around to the function */
+            if (is_ntdll && !strcmp(sc.ex[i]->name, "RtlUserThreadStart")) f = LAZY_END + NT_BODY_UTS_OFF;
+            else f = (uint32_t)(uintptr_t)fn - (uint32_t)(uintptr_t)base;   /* base + RVA wraps around to the function */
 #endif
             memcpy(dir + (funcs - at) + 4 * i, &f, 4);
             memcpy(dir + (names - at) + 4 * i, &name_rva, 4);
@@ -571,26 +581,30 @@ extern "C" bool tt_lazy_export_dir(const void *addr, size_t len)
  * the base DLLs (ntdll, kernel32, kernelbase): .rdata over the export directory, on x86-64 .text over the thunks, then
  * ntdll's system call stubs or kernelbase's RaiseException page, then .data with the table the thunks jump through;
  * x86: .text with kernelbase's RaiseException page. */
-struct builtin_layout { size_t size; bool dir, stubs, raise, body; uint32_t raise_rva, body_rva, data_rva, table_rva; };
+struct builtin_layout { size_t size; bool dir, stubs, raise, body, nt_body; uint32_t raise_rva, body_rva, nt_body_rva, data_rva, table_rva; };
 static builtin_layout layout_of(const char *lname, bool dir_slot)
 {
     builtin_layout L = {};
     L.dir = has_export_dir(lname) && dir_slot;
     L.size = L.dir ? (size_t)LAZY_END : 0x1000;
     L.raise = L.dir && !strcmp(lname, "kernelbase");
+    L.nt_body = L.dir && !strcmp(lname, "ntdll");
 #ifdef __x86_64__
     extern bool tt_syscall_stubs_active(void);
     L.stubs = L.dir && stub_set(lname) >= 0 && tt_syscall_stubs_active();
     if (L.stubs) L.size += tt_syscall_stub_span(stub_set(lname));
 #endif
     if (L.raise) { L.raise_rva = (uint32_t)L.size; L.size += 0x1000; }
+    /* ntdll's in-image entry thunks (RtlUserThreadStart, TppWorkerThread): x64 uses a code page + pointer page
+     * (identical to kernel32's GetProcAddress body so disk and memory .text match); x86 uses a code page */
+    if (L.nt_body) { L.nt_body_rva = (uint32_t)L.size; L.size += TT_64 ? 0x2000 : 0x1000; }
 #ifdef __x86_64__
     /* kernel32's GetProcAddress body (k32_body_code): its code page, then the page with the pointer it jumps through (the
      * start of .data, zeros on disk) */
     L.body = L.dir && !strcmp(lname, "kernel32");
     if (L.body) { L.body_rva = (uint32_t)L.size; L.size += 0x2000; }
 #endif
-    if (L.dir && TT_64) { L.table_rva = (uint32_t)L.size; L.data_rva = L.body ? L.body_rva + 0x1000 : L.table_rva; L.size += LAZY_TABLE; }
+    if (L.dir && TT_64) { L.table_rva = (uint32_t)L.size; L.data_rva = L.body ? L.body_rva + 0x1000 : L.nt_body ? L.nt_body_rva + 0x1000 : L.table_rva; L.size += LAZY_TABLE; }
     return L;
 }
 #ifdef __x86_64__
@@ -624,6 +638,30 @@ static void k32_body_code(uint8_t *at)
 static WINAPI FARPROC k32_body_missing(HMODULE, LPCSTR) { tt_set_last_error(ERROR_PROC_NOT_FOUND); return nullptr; }
 static uint8_t *k32_body, *k32_body_base;   /* the body, kernel32's module base (find_export) */
 static uint32_t k32_body_rva(void) { return layout_of("kernel32", true).body_rva; }
+/* ntdll's in-image entry thunks on x86-64: 14 bytes of plain, register/flag/memory-preserving instructions
+ * (hookable without relocating a RIP-relative jmp, matching k32_body_code), then jmp [rip + disp] through the
+ * pointer page at +0x1000 (slot 0: RtlUserThreadStart, slot 1: TppWorkerThread). Disk bytes match memory. */
+static const uint8_t nt_body_head[] = {
+    0x48, 0x8B, 0xC9,                               /* mov rcx, rcx */
+    0x48, 0x8B, 0xD2,                               /* mov rdx, rdx */
+    0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00,       /* nop dword ptr [rax+0] */
+    0x90,                                           /* nop (14 bytes through here) */
+};
+enum : uint32_t { NT_BODY_JMP = sizeof nt_body_head };
+static_assert(NT_BODY_JMP + 6 <= NT_BODY_TPW_OFF - NT_BODY_UTS_OFF, "nt_body thunk fits its slot");
+static void nt_body_code(uint8_t *at)
+{
+    memset(at, 0xCC, 0x1000);
+    auto emit = [&](uint32_t off, uint32_t slot) {
+        memcpy(at + off, nt_body_head, NT_BODY_JMP);
+        at[off + NT_BODY_JMP] = 0xFF; at[off + NT_BODY_JMP + 1] = 0x25;
+        int32_t d = (int32_t)(slot - (off + NT_BODY_JMP + 6));
+        memcpy(at + off + NT_BODY_JMP + 2, &d, 4);
+    };
+    emit(NT_BODY_UTS_OFF, 0x1000);
+    emit(NT_BODY_TPW_OFF, 0x1008);
+}
+static uint32_t nt_uts_rva(void) { return layout_of("ntdll", true).nt_body_rva + NT_BODY_UTS_OFF; }
 #endif
 /* the headers of a builtin image into the zeroed page b. Every section's file data lies at its RVA (PointerToRawData ==
  * VirtualAddress), so the system32 file is the image as memory has it; the table is zeros on disk (no raw data). */
@@ -649,8 +687,9 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
      * section" checks on an export resolved by hand) */
     add(".rdata", LAZY_DIR_AT, LAZY_DIR_END - LAZY_DIR_AT, 0x40000040 /* initialized data, read */, true);
     nt->OptionalHeader.SizeOfInitializedData = LAZY_DIR_END - LAZY_DIR_AT;
-    uint32_t code_at = TT_64 ? LAZY_DIR_END : L.raise_rva, code_end = TT_64 ? (L.data_rva ? L.data_rva : (uint32_t)L.size) : L.raise_rva + 0x1000;
-    if (TT_64 || L.raise) {
+    uint32_t code_at = TT_64 ? LAZY_DIR_END : (L.raise ? L.raise_rva : L.nt_body_rva);
+    uint32_t code_end = TT_64 ? (L.data_rva ? L.data_rva : (uint32_t)L.size) : (code_at + 0x1000);
+    if (TT_64 || L.raise || L.nt_body) {
         add(".text", code_at, code_end - code_at, 0x60000020 /* code, execute, read */, true);
         nt->OptionalHeader.BaseOfCode = code_at; nt->OptionalHeader.SizeOfCode = code_end - code_at;
     }
@@ -691,7 +730,10 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
         memset(b + LAZY_DIR_AT, 0, LAZY_END - LAZY_DIR_AT);   /* an empty directory, as memory has then */
     }
     if (L.stubs) tt_syscall_write_stubs(stub_set(lname), b + LAZY_END);
+    if (L.nt_body) nt_body_code(b + L.nt_body_rva);
     if (L.body) k32_body_code(b + L.body_rva);
+#else
+    if (L.nt_body) memset(out.data() + L.nt_body_rva, 0xCC, 0x1000);
 #endif
     if (L.raise) raise_page_code(out.data() + L.raise_rva);
     return true;
@@ -816,6 +858,7 @@ int tt_builtin_image_view_fill(uint8_t *base, size_t size)
          * through the start of .data) needs its entry; ntdll's system call stubs are self-contained */
         uint32_t j = f;
         if (f >= LAZY_END && f <= size - (K32_BODY_JMP + 6) && !memcmp(base + f, k32_body_head, K32_BODY_JMP)) j = f + K32_BODY_JMP;
+        else if (f >= LAZY_END && f <= size - (NT_BODY_JMP + 6) && !memcmp(base + f, nt_body_head, NT_BODY_JMP)) j = f + NT_BODY_JMP;
         else if (f < LAZY_DIR_END || f >= LAZY_END) continue;
         if (j > size - 6 || base[j] != 0xFF || base[j + 1] != 0x25) continue;
         int32_t disp; memcpy(&disp, base + j + 2, 4);
@@ -904,6 +947,32 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             extern uintptr_t tt_raise_return_pc32;   /* src/seh32.cpp */
             __atomic_store_n(&tt_raise_return_pc32, (uintptr_t)at + 3, __ATOMIC_RELEASE);
 #endif
+        }
+        if (L.nt_body) {   /* ntdll's RtlUserThreadStart and TppWorkerThread in-image thunks */
+            uint8_t *at = m->base + L.nt_body_rva;
+#ifdef __x86_64__
+            void *fn_uts = (void *)tt_RtlUserThreadStart, *fn_tpw = (void *)tt_tp_worker_main;
+            mprotect(at, 0x2000, PROT_READ | PROT_WRITE);
+            nt_body_code(at);
+            memcpy(at + 0x1000, &fn_uts, sizeof fn_uts);
+            memcpy(at + 0x1008, &fn_tpw, sizeof fn_tpw);
+            mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
+            mprotect(at + 0x1000, 0x1000, PROT_READ);
+#else
+            mprotect(at, 0x1000, PROT_READ | PROT_WRITE);
+            memset(at, 0xCC, 0x1000);
+            auto emit_jmp = [](uint8_t *p, void *dst) {
+                p[0] = 0xE9;
+                int32_t rel = (int32_t)((uintptr_t)dst - ((uintptr_t)p + 5));
+                memcpy(p + 1, &rel, 4);
+            };
+            emit_jmp(at + NT_BODY_UTS_OFF, (void *)tt_RtlUserThreadStart);
+            emit_jmp(at + NT_BODY_TPW_OFF, (void *)tt_tp_worker_main);
+            mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
+#endif
+            tt_memory_register(at, 0x1000, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base);
+            __atomic_store_n(&nt_body, at, __ATOMIC_RELEASE);
+            __atomic_store_n(&nt_body_base, m->base, __ATOMIC_RELEASE);
         }
 #ifdef __x86_64__
         if (L.body) {   /* kernel32's GetProcAddress (k32_body_code): built now, imports bind to it */
@@ -1783,9 +1852,9 @@ static bool relay_norelay(void *target, const char *name)
     if (name && (!strcmp(name, "__chkstk") || !strcmp(name, "_chkstk") ||
                  !strcmp(name, "_alloca_probe") || !strcmp(name, "_alloca_probe_16") ||
                  !strcmp(name, "_alloca_probe_8") || !strcmp(name, "RtlCaptureContext") ||
-                 !strcmp(name, "KiUserExceptionDispatcher")))
+                 !strcmp(name, "KiUserExceptionDispatcher") || !strcmp(name, "RtlUserThreadStart")))
         return true;
-    if (target == (void *)tt_RtlCaptureContext) return true;
+    if (target == (void *)tt_RtlCaptureContext || target == (void *)tt_RtlUserThreadStart) return true;
 #ifdef __x86_64__
     if (target == (void *)tt___chkstk || target == (void *)tt_KiUserExceptionDispatcher) return true;
 #else
@@ -2140,10 +2209,10 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
             int i = tt_syscall_stub_index(set, name);
             if (i >= 0) return m->base + LAZY_END + 32 * i;
         }
-#endif
-#ifdef __x86_64__
         if (name && m->base == k32_body_base && !strcmp(name, "GetProcAddress")) return __atomic_load_n(&k32_body, __ATOMIC_ACQUIRE);
 #endif
+        if (name && m->base == __atomic_load_n(&nt_body_base, __ATOMIC_ACQUIRE) && !strcmp(name, "RtlUserThreadStart"))
+            return __atomic_load_n(&nt_body, __ATOMIC_RELAXED) + NT_BODY_UTS_OFF;
         if (name) return relay_wrap(tt_builtin_lookup(m->name, name), m->name, name, 0);
         char ord[8], *c = ord + sizeof ord; *--c = 0;   /* "#N" without snprintf */
         unsigned v = ordinal; do { *--c = (char)('0' + v % 10); v /= 10; } while (v);

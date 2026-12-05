@@ -742,19 +742,25 @@ __asm__(".pushsection .text\n.globl tt_thread_start_ret\ntt_thread_start_ret:\n 
 #else
 __asm__(".pushsection .text\n.globl tt_thread_start_ret\ntt_thread_start_ret:\n    andl $-16, %esp\n    subl $12, %esp\n    pushl %eax\n    call tt_thread_exit_thunk\n    ud2\n.popsection\n");
 #endif
+extern void *tt_ntdll_rtl_user_thread_start(void);
+static void *rtl_user_thread_start_addr(void)
+{
+    void *p = tt_ntdll_rtl_user_thread_start();
+    return p ? p : (void *)tt_RtlUserThreadStart;
+}
 static void initial_context_at(CONTEXT *c, uintptr_t sp, const void *start, const void *arg)
 {
     memset(c, 0, sizeof *c);
 #ifdef __x86_64__
     c->ContextFlags = CONTEXT_FULL | CONTEXT_AMD64 | 0x4 | 0x10;   /* with the segments and the debug registers */
-    c->Rip = (DWORD64)(uintptr_t)tt_RtlUserThreadStart; c->Rsp = sp;
+    c->Rip = (DWORD64)(uintptr_t)rtl_user_thread_start_addr(); c->Rsp = sp;
     c->Rcx = (DWORD64)(uintptr_t)start; c->Rdx = (DWORD64)(uintptr_t)arg;
     c->SegCs = 0x33; c->SegDs = c->SegEs = c->SegSs = c->SegGs = 0x2b; c->SegFs = 0x53;
     c->EFlags = 0x200; c->MxCsr = 0x1F80;
     c->FltSave.ControlWord = 0x27F; c->FltSave.MxCsr = 0x1F80;
 #else
     c->ContextFlags = CONTEXT_FULL | CONTEXT_FLOATING_POINT | 0x10 | 0x20;
-    c->Eip = (DWORD)(uintptr_t)tt_RtlUserThreadStart; c->Esp = sp;
+    c->Eip = (DWORD)(uintptr_t)rtl_user_thread_start_addr(); c->Esp = sp;
     c->Eax = (DWORD)(uintptr_t)start; c->Ebx = (DWORD)(uintptr_t)arg;
     c->SegCs = 0x23; c->SegDs = c->SegEs = c->SegSs = c->SegGs = 0x2b; c->SegFs = 0x53;   /* (gs: what a 32-bit thread shows under WoW64) */
     c->EFlags = 0x200;
@@ -808,7 +814,7 @@ static void thread_init_calls(void *p)
     extern void tt_instr_thread_start(ULONG_PTR regs[4]);
     CONTEXT *ic = t->init_ctx;
     const ULONG_PTR in[4] = { ic ? ic->Rcx : (ULONG_PTR)t->start, ic ? ic->Rdx : (ULONG_PTR)t->arg,
-                              ic ? ic->Rip : (ULONG_PTR)tt_RtlUserThreadStart, ic ? ic->Rsp : t->init_sp };
+                              ic ? ic->Rip : (ULONG_PTR)rtl_user_thread_start_addr(), ic ? ic->Rsp : t->init_sp };
     ULONG_PTR r[4] = { in[0], in[1], in[2], in[3] };
     tt_instr_thread_start(r);
     if (memcmp(r, in, sizeof in)) {
@@ -935,10 +941,10 @@ static void *thread_trampoline(void *p)
                 DWORD (WINAPI *start)(void *) = t->start; void *arg = t->arg;
                 if (const CONTEXT *ic = t->init_ctx) {   /* SetThreadContext before it ran */
 #ifdef __x86_64__
-                    bool moved = ic->Rip != (DWORD64)(uintptr_t)tt_RtlUserThreadStart || ic->Rsp != t->init_sp;
+                    bool moved = ic->Rip != (DWORD64)(uintptr_t)rtl_user_thread_start_addr() || ic->Rsp != t->init_sp;
                     start = (DWORD (WINAPI *)(void *))(uintptr_t)ic->Rcx; arg = (void *)(uintptr_t)ic->Rdx;
 #else
-                    bool moved = ic->Eip != (DWORD)(uintptr_t)tt_RtlUserThreadStart || ic->Esp != t->init_sp;
+                    bool moved = ic->Eip != (DWORD)(uintptr_t)rtl_user_thread_start_addr() || ic->Esp != t->init_sp;
                     start = (DWORD (WINAPI *)(void *))(uintptr_t)ic->Eax; arg = (void *)(uintptr_t)ic->Ebx;
 #endif
                     if (moved) {
@@ -1228,10 +1234,10 @@ static void *win_main_thread(void *p)
     if (ctx_set) {   /* the parent changed the initial context */
         const CONTEXT *ic = &start_ctx;
 #ifdef __x86_64__
-        bool moved = ic->Rip != (DWORD64)(uintptr_t)tt_RtlUserThreadStart || ic->Rsp != init_sp;
+        bool moved = ic->Rip != (DWORD64)(uintptr_t)rtl_user_thread_start_addr() || ic->Rsp != init_sp;
         entry = (int (WINAPI *)(void *))(uintptr_t)ic->Rcx; entry_arg = (void *)(uintptr_t)ic->Rdx;
 #else
-        bool moved = ic->Eip != (DWORD)(uintptr_t)tt_RtlUserThreadStart || ic->Esp != init_sp;
+        bool moved = ic->Eip != (DWORD)(uintptr_t)rtl_user_thread_start_addr() || ic->Esp != init_sp;
         entry = (int (WINAPI *)(void *))(uintptr_t)ic->Eax; entry_arg = (void *)(uintptr_t)ic->Ebx;
 #endif
         if (moved) {

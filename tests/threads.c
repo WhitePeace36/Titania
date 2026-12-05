@@ -1165,6 +1165,70 @@ static int beginthread_tests(void)
     if (btx(NULL, 0, NULL, NULL, 0, NULL) != 0 || *crt_errno() != EINVAL) { printf("FAIL: _beginthreadex(NULL)\n"); fails++; }
     return fails;
 }
+/* Topic 329: Threadpool workers' ThreadQuerySetWin32StartAddress (ntdll!TppWorkerThread) and
+ * ntdll!RtlUserThreadStart must reside inside ntdll.dll (MEM_IMAGE, PAGE_EXECUTE_READ, RtlPcToFileHeader == ntdll). */
+struct tp_start_probe {
+    LONG st;
+    void *start_addr;
+    MEMORY_BASIC_INFORMATION mbi;
+    SIZE_T vq_ret;
+    void *pc_hdr;
+    void *pc_ret;
+};
+static void CALLBACK tp_start_cb(PTP_CALLBACK_INSTANCE inst, PVOID ctx, PTP_WORK work)
+{
+    (void)inst; (void)work;
+    struct tp_start_probe *pr = (struct tp_start_probe *)ctx;
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    LONG (WINAPI *qit)(HANDLE, int, void *, ULONG, ULONG *) = (void *)GetProcAddress(nt, "NtQueryInformationThread");
+    PVOID (WINAPI *pc2fh)(PVOID, PVOID *) = (void *)GetProcAddress(nt, "RtlPcToFileHeader");
+    pr->st = qit ? qit(GetCurrentThread(), 9 /* ThreadQuerySetWin32StartAddress */, &pr->start_addr, sizeof pr->start_addr, NULL) : -1;
+    if (pr->start_addr) {
+        pr->vq_ret = VirtualQuery(pr->start_addr, &pr->mbi, sizeof pr->mbi);
+        if (pc2fh) pr->pc_ret = pc2fh(pr->start_addr, &pr->pc_hdr);
+    }
+}
+static int ntdll_thread_start_tests(void)
+{
+    int tfails = 0;
+#define NCHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); tfails++; } } while (0)
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    NCHECK(nt != NULL);
+    if (!nt) return tfails;
+    const IMAGE_NT_HEADERS *nth = (const IMAGE_NT_HEADERS *)((const unsigned char *)nt + ((const IMAGE_DOS_HEADER *)nt)->e_lfanew);
+    SIZE_T nt_sz = nth->OptionalHeader.SizeOfImage;
+    PVOID (WINAPI *pc2fh)(PVOID, PVOID *) = (void *)GetProcAddress(nt, "RtlPcToFileHeader");
+
+    /* RtlUserThreadStart inside ntdll.dll */
+    void *uts = (void *)GetProcAddress(nt, "RtlUserThreadStart");
+    NCHECK(uts != NULL);
+    NCHECK((ULONG_PTR)uts >= (ULONG_PTR)nt && (ULONG_PTR)uts < (ULONG_PTR)nt + nt_sz);
+    MEMORY_BASIC_INFORMATION umbi = { 0 };
+    NCHECK(VirtualQuery(uts, &umbi, sizeof umbi) == sizeof umbi);
+    NCHECK(umbi.AllocationBase == nt && umbi.Type == MEM_IMAGE && umbi.Protect == PAGE_EXECUTE_READ);
+    if (pc2fh) {
+        void *hdr = NULL;
+        NCHECK(pc2fh(uts, &hdr) == nt && hdr == nt);
+    }
+
+    /* Threadpool worker ThreadQuerySetWin32StartAddress inside ntdll.dll */
+    struct tp_start_probe pr;
+    memset(&pr, 0, sizeof pr);
+    pr.st = -1;
+    PTP_WORK w = CreateThreadpoolWork(tp_start_cb, &pr, NULL);
+    NCHECK(w != NULL);
+    if (w) {
+        SubmitThreadpoolWork(w);
+        WaitForThreadpoolWorkCallbacks(w, FALSE);
+        CloseThreadpoolWork(w);
+    }
+    NCHECK(pr.st == 0 && pr.start_addr != NULL);
+    NCHECK((ULONG_PTR)pr.start_addr >= (ULONG_PTR)nt && (ULONG_PTR)pr.start_addr < (ULONG_PTR)nt + nt_sz);
+    NCHECK(pr.vq_ret == sizeof pr.mbi && pr.mbi.AllocationBase == nt && pr.mbi.Type == MEM_IMAGE && pr.mbi.Protect == PAGE_EXECUTE_READ);
+    if (pc2fh) NCHECK(pr.pc_ret == nt && pr.pc_hdr == nt);
+#undef NCHECK
+    return tfails;
+}
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "pinfo-busy")) return pinfo_busy_tests();
     if (argc > 2 && !strcmp(argv[1], "pinfo-il")) return pinfo_il_child((DWORD)strtoul(argv[2], NULL, 10));
@@ -1196,6 +1260,7 @@ int main(int argc, char **argv) {
     if (start_stack_tests()) ok = 0;
     if (process_info_tests()) ok = 0;
     if (beginthread_tests()) ok = 0;
+    if (ntdll_thread_start_tests()) ok = 0;
     printf("%s\n", ok ? "THREADS OK" : "THREADS FAIL");
     return ok ? 0 : 1;
 }

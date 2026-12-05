@@ -1335,7 +1335,7 @@ static void test_stub_in_image(void)
     const IMAGE_NT_HEADERS *nth = (const IMAGE_NT_HEADERS *)((const unsigned char *)nt + ((const IMAGE_DOS_HEADER *)nt)->e_lfanew);
     SIZE_T nt_sz = nth->OptionalHeader.SizeOfImage;
 
-    const char *nt_names[] = { "NtClose", "ZwClose", "NtQuerySystemInformation" };
+    const char *nt_names[] = { "NtClose", "ZwClose", "NtQuerySystemInformation", "RtlUserThreadStart" };
     for (size_t i = 0; i < sizeof nt_names / sizeof nt_names[0]; i++) {
         void *fn = (void *)GetProcAddress(nt, nt_names[i]);
         void *dir_fn = pe_export_by_name(nt, nt_names[i]);

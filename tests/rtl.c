@@ -1266,6 +1266,7 @@ static void *export_target(void *p)
     static const BYTE stub[4] = { 0x4C, 0x8B, 0xD1, 0xB8 };   /* mov r10, rcx; mov eax, n */
     if (p && (!memcmp(p, stub, 4) || ((BYTE *)p)[0] == 0xB8)) return p;   /* (0xB8: NtQuerySystemTime's "mov eax, n; jmp [table]") */
     if (p && !memcmp(p, "\x4C\x8B\x04\x24", 4)) return p;   /* kernel32's GetProcAddress: code of the image (test_gpa_in_image) */
+    if (p && !memcmp(p, "\x48\x8B\xC9\x48\x8B\xD2", 6)) return p;   /* ntdll's RtlUserThreadStart: in-image entry thunk */
     if (!p || ((BYTE *)p)[0] != 0xFF || ((BYTE *)p)[1] != 0x25 || memcmp((BYTE *)p + 6, "\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC\xCC", 10)) return NULL;
     INT32 disp;
     memcpy(&disp, (BYTE *)p + 2, 4);
