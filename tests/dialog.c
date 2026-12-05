@@ -56,6 +56,39 @@ static INT_PTR CALLBACK end_in_init(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     return FALSE;
 }
+/* recheck M2: DLGPROC returning TRUE on WM_NCDESTROY must still let DefDlgProc clean up dialog state & owned HFONT */
+static HFONT ncd_font;
+static int ncd_seen, ncd_font_live, ncd_after_end_ok, ncd_after_font_freed;
+static LRESULT ncd_def_ret;
+static WNDPROC ncd_orig_proc;
+static INT_PTR CALLBACK ncdestroy_true_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    (void)wp;
+    if (m == WM_INITDIALOG) {
+        ncd_font = (HFONT)SendMessageW(h, WM_GETFONT, 0, 0);
+        ncd_font_live = (ncd_font && GetObjectType(ncd_font) == OBJ_FONT) ? 1 : 0;
+        if (lp == 1) EndDialog(h, 77);
+        return TRUE;
+    }
+    if (m == WM_NCDESTROY) {
+        ncd_seen++;
+        SetWindowLongPtrW(h, DWLP_MSGRESULT, 0x321);
+        return TRUE;
+    }
+    return FALSE;
+}
+static LRESULT CALLBACK ncdestroy_sub_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    LRESULT r = CallWindowProcW(ncd_orig_proc, h, m, wp, lp);
+    if (m == WM_NCDESTROY) {
+        ncd_def_ret = r;
+        ncd_after_font_freed = (ncd_font && GetObjectType(ncd_font) == 0) ? 1 : 0;
+        /* IsWindow(h) is still TRUE during WM_NCDESTROY: EndDialog fails with ERROR_INVALID_PARAMETER only if dialogs[h] was erased */
+        SetLastError(0);
+        ncd_after_end_ok = (!EndDialog(h, 1) && GetLastError() == ERROR_INVALID_PARAMETER) ? 1 : 0;
+    }
+    return r;
+}
 static INT_PTR CALLBACK keys_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     (void)lp;
@@ -353,6 +386,18 @@ int main(int argc, char **argv)
     }
     CHECK(DialogBoxIndirectParamW(inst, build_template(0), top, end_in_init, 1234) == 42);
     CHECK(IsWindowEnabled(top));                            /* the owner is enabled again */
+    /* recheck M2: DLGPROC returning TRUE on WM_NCDESTROY still frees dialog state and owned font (modal & modeless) */
+    {
+        ncd_font = NULL; ncd_seen = 0; ncd_font_live = 0;
+        CHECK(DialogBoxIndirectParamW(inst, build_template(0), top, ncdestroy_true_proc, 1) == 77);
+        CHECK(ncd_seen == 1 && ncd_font_live == 1 && GetObjectType(ncd_font) == 0);
+        ncd_font = NULL; ncd_seen = 0; ncd_font_live = 0; ncd_after_end_ok = 0; ncd_after_font_freed = 0; ncd_def_ret = 0;
+        HWND md = CreateDialogIndirectParamW(inst, build_template(0), top, ncdestroy_true_proc, 0);
+        CHECK(md != NULL && ncd_font_live == 1);
+        ncd_orig_proc = (WNDPROC)SetWindowLongPtrW(md, GWLP_WNDPROC, (LONG_PTR)ncdestroy_sub_proc);
+        DestroyWindow(md);
+        CHECK(ncd_seen == 1 && ncd_def_ret == 0x321 && ncd_after_font_freed == 1 && ncd_after_end_ok == 1);
+    }
     CHECK(DialogBoxIndirectParamW(inst, build_template(0), top, keys_proc, 0) == IDCANCEL);
     CHECK(DialogBoxIndirectParamW(inst, build_template(0), top, enter_proc, 0) == 100 + IDOK);
 

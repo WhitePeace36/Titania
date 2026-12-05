@@ -404,17 +404,20 @@ LRESULT dialog_default(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
         else { FN("user32", BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM), PostMessageW); PostMessageW_(h, WM_COMMAND_, MAKELONG_(IDCANCEL, 0), (LPARAM)cancel); }
         return 0;
     }
-    case WM_NCDESTROY_: {
-        if (d) {
-            std::lock_guard<std::mutex> l(dlg_lock);
-            dialogs.erase(h);
-        }
-        if (d && d->own_font) { FN("gdi32", BOOL (WINAPI *)(HANDLE), DeleteObject); DeleteObject_(d->font); }
-        delete d;
-        break;
-    }
     }
     return ansi ? DefWindowProcA_(h, m, wp, lp) : DefWindowProcW_(h, m, wp, lp);
+}
+
+void cleanup_dialog(HWND h)
+{
+    dialog *d = nullptr;
+    {
+        std::lock_guard<std::mutex> l(dlg_lock);
+        auto it = dialogs.find(h);
+        if (it != dialogs.end()) { d = it->second; dialogs.erase(it); }
+    }
+    if (d && d->own_font) { FN("gdi32", BOOL (WINAPI *)(HANDLE), DeleteObject); DeleteObject_(d->font); }
+    delete d;
 }
 
 INT_PTR call_dlgproc(DLGPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp) { return p ? p(h, m, wp, lp) : 0; }
@@ -568,6 +571,8 @@ static LRESULT def_dlg_proc(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
     DLGPROC p = (DLGPROC)get_long(h, DWLP_DLGPROC);
     set_long(h, DWLP_MSGRESULT, 0);
     INT_PTR r = call_dlgproc(p, h, m, wp, lp);
+    /* Windows frees dialog state on WM_NCDESTROY even when DLGPROC returns non-zero */
+    if (m == WM_NCDESTROY_) cleanup_dialog(h);
     if (!is_window(h)) return returns_directly(m) ? r : 0;
     if (!r) return dialog_default(h, m, wp, lp, ansi);
     return returns_directly(m) ? r : get_long(h, DWLP_MSGRESULT);
