@@ -12,7 +12,7 @@
  */
 #if !defined(VK32_DECLARED) && !defined(__x86_64__)
 #define VK32_DECLARED
-enum { VK32_COPY = 1, VK32_INLINE, VK32_PTR, VK32_PPTR, VK32_PNEXT };
+enum { VK32_COPY = 1, VK32_INLINE, VK32_PTR, VK32_OUTPTR, VK32_PPTR, VK32_PNEXT };
 typedef struct { int kind, woff, hoff, n, count_woff, count_hoff, aux; } vk32_member;
 typedef struct { const char *name; unsigned wsize, hsize; VkStructureType stype; int first, nm; } vk32_struct;
 typedef struct vk32_chunk { struct vk32_chunk *next; } vk32_chunk;
@@ -96,7 +96,8 @@ static void vk32_conv_in(vk32_arena *a, int s, const char *w, char *h)
             for (int k = 0; k < m->n; k++) vk32_conv_in(a, m->aux, w + m->woff + k * e->wsize, h + m->hoff + k * e->hsize);
             break;
         }
-        case VK32_PTR: {
+        case VK32_PTR:
+        case VK32_OUTPTR: {
             uint32_t cnt = m->count_woff >= 0 ? *(const uint32_t *)(w + m->count_woff) : 1;
             *(void **)(h + m->hoff) = vk32_in(a, m->aux, *(void *const *)(w + m->woff), cnt);
             break;
@@ -127,6 +128,21 @@ static void *vk32_in(vk32_arena *a, int s, const void *win, uint32_t count)
 static void vk32_conv_out(int s, char *w, const char *h)
 {
     const vk32_struct *st = &vk32_structs[s];
+    /* convert non-const struct array pointers before VK32_COPY overwrites caller capacity counts */
+    for (int i = 0; i < st->nm; i++) {
+        const vk32_member *m = &vk32_members[st->first + i];
+        if (m->kind != VK32_OUTPTR) continue;
+        void *wp = *(void **)(w + m->woff);
+        const void *hp = *(const void *const *)(h + m->hoff);
+        if (!wp || !hp) continue;
+        uint32_t cnt = 1;
+        if (m->count_woff >= 0 && m->count_hoff >= 0) {
+            uint32_t wcap = *(const uint32_t *)(w + m->count_woff);
+            uint32_t hcnt = *(const uint32_t *)(h + m->count_hoff);
+            cnt = hcnt < wcap ? hcnt : wcap;
+        }
+        if (cnt) vk32_out(m->aux, wp, hp, cnt);
+    }
     for (int i = 0; i < st->nm; i++) {
         const vk32_member *m = &vk32_members[st->first + i];
         switch (m->kind) {
@@ -178,7 +194,8 @@ static void vk32_conv_to_win(vk32_arena *a, int s, char *w, const char *h)
             for (int k = 0; k < m->n; k++) vk32_conv_to_win(a, m->aux, w + m->woff + k * e->wsize, h + m->hoff + k * e->hsize);
             break;
         }
-        case VK32_PTR: {
+        case VK32_PTR:
+        case VK32_OUTPTR: {
             uint32_t cnt = m->count_hoff >= 0 ? *(const uint32_t *)(h + m->count_hoff) : 1;
             *(void **)(w + m->woff) = vk32_to_win(a, m->aux, *(void *const *)(h + m->hoff), cnt);
             break;

@@ -27,10 +27,14 @@ SPECIAL = {
     "vkGetInstanceProcAddr", "vkGetDeviceProcAddr", "vkCreateInstance", "vkDestroyInstance",
     "vkEnumerateInstanceExtensionProperties", "vkEnumerateDeviceExtensionProperties",
     "vkGetPhysicalDeviceSurfaceCapabilitiesKHR", "vkGetPhysicalDeviceSurfaceCapabilities2KHR",
+    "vkGetPhysicalDeviceSurfaceFormatsKHR", "vkGetPhysicalDeviceSurfaceFormats2KHR",
+    "vkGetPhysicalDeviceProperties2", "vkGetPhysicalDeviceProperties2KHR",
     "vkDestroySurfaceKHR", "vkGetPhysicalDeviceSurfaceSupportKHR", "vkCreateDebugUtilsMessengerEXT", "vkDestroyDebugUtilsMessengerEXT",
     # swapchains on this process's windows (vulkan.cpp, bugs 266, 282) and WSI diagnostics
-    "vkCreateSwapchainKHR", "vkDestroySwapchainKHR", "vkAcquireNextImageKHR", "vkAcquireNextImage2KHR",
+    "vkCreateSwapchainKHR", "vkDestroySwapchainKHR", "vkGetSwapchainImagesKHR", "vkAcquireNextImageKHR", "vkAcquireNextImage2KHR",
     "vkQueuePresentKHR", "vkWaitForPresentKHR", "vkWaitForPresent2KHR", "vkGetSwapchainStatusKHR",
+    "vkSetSwapchainPresentTimingQueueSizeEXT", "vkGetSwapchainTimingPropertiesEXT",
+    "vkGetSwapchainTimeDomainPropertiesEXT", "vkGetPastPresentationTimingEXT",
     "vkCreateDebugReportCallbackEXT", "vkDestroyDebugReportCallbackEXT", "vkCreateDevice",
     "vkEnumerateInstanceLayerProperties", "vkEnumerateDeviceLayerProperties", "vkEnumerateInstanceVersion", "vkWaitSemaphores",
     # the QPC time domain (vulkan.cpp)
@@ -227,7 +231,8 @@ def main():
             elif ptr == 1 and t in ok and needs[t]:
                 took = count_for(name)
                 cw, ch = (took[1], took[2]) if took else (-1, -1)
-                o.append(f"    {{ VK32_PTR, {wo[0]}, {ho[0]}, 4, {cw}, {ch}, {ok[t].sidx} }},   /* {n}.{name} */"); pos += 1
+                kind = "VK32_PTR" if const else "VK32_OUTPTR"
+                o.append(f"    {{ {kind}, {wo[0]}, {ho[0]}, 4, {cw}, {ch}, {ok[t].sidx} }},   /* {n}.{name} */"); pos += 1
             elif ptr == 2 and t in ok and needs[t]:
                 took = count_for(name)
                 cw, ch = (took[1], took[2]) if took else (-1, -1)

@@ -13,6 +13,7 @@
 #include "xwindow.h"
 #include <algorithm>
 #include <deque>
+#include <string>
 #include <unistd.h>
 #include <vector>
 #define VK_NO_PROTOTYPES
@@ -38,6 +39,8 @@ static void *libvk;
 static PFN_vkGetInstanceProcAddr host_gipa;
 static pthread_mutex_t vk_lock = PTHREAD_MUTEX_INITIALIZER;
 static VkInstance any_instance;
+static VkInstance live_instances[64];
+static int n_live_instances;
 
 static bool vk_load(void)
 {
@@ -83,7 +86,10 @@ static bool hidden_ext(const char *n)
         "VK_EXT_acquire_drm_display", "VK_KHR_external_memory_fd", "VK_KHR_external_semaphore_fd", "VK_KHR_external_fence_fd",
         "VK_EXT_external_memory_dma_buf", "VK_EXT_physical_device_drm", "VK_EXT_queue_family_foreign", "VK_KHR_display",
         "VK_KHR_display_swapchain", "VK_EXT_direct_mode_display", "VK_EXT_display_surface_counter", "VK_EXT_display_control",
-        "VK_KHR_get_display_properties2", "VK_EXT_image_drm_format_modifier", "VK_EXT_external_memory_acquire_unmodified", NULL };
+        "VK_KHR_get_display_properties2", "VK_EXT_image_drm_format_modifier", "VK_EXT_external_memory_acquire_unmodified",
+        /* Wine winevulkan parity: WSI/platform extensions that mismatch Windows or break on Wayland WSI */
+        "VK_GOOGLE_display_timing", "VK_KHR_shared_presentable_image", "VK_KHR_surface_protected_capabilities",
+        "VK_EXT_full_screen_exclusive", "VK_AMD_display_native_hdr", "VK_KHR_maintenance7", NULL };
     for (int i = 0; hide[i]; i++) if (!strcmp(n, hide[i])) return true;
 #ifndef __x86_64__
     /* 32-bit: these extensions pass structures through unions whose active member depends on another
@@ -163,7 +169,11 @@ static WINAPI VkBool32 tt_vkGetPhysicalDeviceWin32PresentationSupportKHR(VkPhysi
     /* the wl_display is only reachable through a window; any queue that can present to a
      * Wayland surface on this display is fine. Mesa reports graphics queues as capable. */
     extern void *tt_wl_display(void);
-    PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR f = (PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR)host_gipa(any_instance, "vkGetPhysicalDeviceWaylandPresentationSupportKHR");
+    PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR f = NULL;
+    {
+        tt::ScopedLock l(vk_lock);
+        if (any_instance) f = (PFN_vkGetPhysicalDeviceWaylandPresentationSupportKHR)host_gipa(any_instance, "vkGetPhysicalDeviceWaylandPresentationSupportKHR");
+    }
     return f ? f(pd, qf, ((wl_display*)tt_wl_display())) : VK_TRUE;
 }
 
@@ -193,12 +203,12 @@ static __attribute__((noinline)) void wsi_log_caps(const char *what, VkSurfaceKH
         if (w <= 0 || (size_t)w >= sizeof pn - pos) break;
         pos += (size_t)w;
     }
-    tt_log("vulkan: %s(surface %#llx): images=%u..%u extent=%ux%u min=%ux%u max=%ux%u alpha=%#x transform=%#x pNext=[%s]%s\n",
+    tt_log("vulkan: %s(surface %#llx): images=%u..%u extent=%ux%u min=%ux%u max=%ux%u usage=%#x alpha=%#x transform=%#x pNext=[%s]%s\n",
            what, (unsigned long long)s, c->minImageCount, c->maxImageCount,
            c->currentExtent.width, c->currentExtent.height,
            c->minImageExtent.width, c->minImageExtent.height,
            c->maxImageExtent.width, c->maxImageExtent.height,
-           (unsigned)c->supportedCompositeAlpha, (unsigned)c->currentTransform, pn,
+           (unsigned)c->supportedUsageFlags, (unsigned)c->supportedCompositeAlpha, (unsigned)c->currentTransform, pn,
            k == 8 ? " (no more logged)" : "");
 }
 static void fix_extent(VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *c)
@@ -253,6 +263,86 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceCapabilities2
         if (__builtin_expect(tt_debug, 0)) wsi_log_caps("vkGetPhysicalDeviceSurfaceCapabilities2KHR", info->surface, &c->surfaceCapabilities, c->pNext);
     }
     return r;
+}
+/* Windows drivers report B8G8R8A8_UNORM + SRGB_NONLINEAR first; Wayland drivers often lead with an
+ * _SRGB format, so move B8G8R8A8_UNORM to index 0 to match Windows (Wine win32u parity). */
+static bool is_win_default_surface_format(const VkSurfaceFormatKHR &f)
+{
+    return f.format == VK_FORMAT_B8G8R8A8_UNORM && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+}
+static void sort_surface_formats(VkSurfaceFormatKHR *fmts, uint32_t count)
+{
+    if (!count || is_win_default_surface_format(fmts[0])) return;
+    for (uint32_t i = 1; i < count; i++) {
+        if (is_win_default_surface_format(fmts[i])) {
+            VkSurfaceFormatKHR f = fmts[i];
+            memmove(fmts + 1, fmts, i * sizeof *fmts);
+            fmts[0] = f;
+            return;
+        }
+    }
+}
+static void sort_surface_formats2(VkSurfaceFormat2KHR *fmts, uint32_t count)
+{
+    if (!count || is_win_default_surface_format(fmts[0].surfaceFormat)) return;
+    /* extension structs are filled per entry: preserve host order if any are chained */
+    for (uint32_t i = 0; i < count; i++) if (fmts[i].pNext) return;
+    for (uint32_t i = 1; i < count; i++) {
+        if (is_win_default_surface_format(fmts[i].surfaceFormat)) {
+            VkSurfaceFormat2KHR f = fmts[i];
+            memmove(fmts + 1, fmts, i * sizeof *fmts);
+            fmts[0] = f;
+            return;
+        }
+    }
+}
+static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice pd, VkSurfaceKHR s, uint32_t *n, VkSurfaceFormatKHR *fmts)
+{
+    VkResult r = tt_real_vkGetPhysicalDeviceSurfaceFormatsKHR(pd, s, n, fmts);
+    if ((r == VK_SUCCESS || r == VK_INCOMPLETE) && fmts && n) sort_surface_formats(fmts, *n);
+    return r;
+}
+static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceFormats2KHR(VkPhysicalDevice pd, const VkPhysicalDeviceSurfaceInfo2KHR *info, uint32_t *n, VkSurfaceFormat2KHR *fmts)
+{
+    VkResult r = tt_real_vkGetPhysicalDeviceSurfaceFormats2KHR(pd, info, n, fmts);
+    if ((r == VK_SUCCESS || r == VK_INCOMPLETE) && fmts && n) sort_surface_formats2(fmts, *n);
+    return r;
+}
+/* Windows drivers always report a valid adapter LUID matching DXGI/D3DKMT (0x54540001, 0 in misc.cpp /
+ * user32_display.cpp / devenum.cpp); Linux ICDs leave deviceLUIDValid == VK_FALSE. */
+static void fix_device_luid(VkPhysicalDeviceProperties2 *p)
+{
+    if (!p) return;
+    static const struct { DWORD lo; LONG hi; } luid = { 0x54540001u, 0 };
+    static_assert(sizeof luid == VK_LUID_SIZE, "LUID size mismatch");
+    int cnt = 0;
+    for (VkBaseOutStructure *x = (VkBaseOutStructure *)p->pNext; x && cnt < 64; x = x->pNext, cnt++) {
+        if (x->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES) {
+            VkPhysicalDeviceIDProperties *id = (VkPhysicalDeviceIDProperties *)x;
+            if (!id->deviceLUIDValid) {
+                memcpy(id->deviceLUID, &luid, sizeof id->deviceLUID);
+                id->deviceNodeMask = 1;
+                id->deviceLUIDValid = VK_TRUE;
+            }
+        } else if (x->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES) {
+            VkPhysicalDeviceVulkan11Properties *v11 = (VkPhysicalDeviceVulkan11Properties *)x;
+            if (!v11->deviceLUIDValid) {
+                memcpy(v11->deviceLUID, &luid, sizeof v11->deviceLUID);
+                v11->deviceNodeMask = 1;
+                v11->deviceLUIDValid = VK_TRUE;
+            }
+        }
+    }
+}
+static VKT_WINAPI void tt_vk_special_vkGetPhysicalDeviceProperties2(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *p)
+{
+    tt_real_vkGetPhysicalDeviceProperties2(pd, p);
+    fix_device_luid(p);
+}
+static VKT_WINAPI void tt_vk_special_vkGetPhysicalDeviceProperties2KHR(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *p)
+{
+    tt_real_vkGetPhysicalDeviceProperties2KHR(pd, p);
+    fix_device_luid(p);
 }
 static VKT_WINAPI void tt_vk_special_vkDestroySurfaceKHR(VkInstance i, VkSurfaceKHR s, const VkAllocationCallbacks *a)
 {
@@ -318,10 +408,18 @@ static VKT_WINAPI VkResult tt_vk_special_vkEnumerateInstanceVersion(uint32_t *v)
 }
 static VKT_WINAPI VkResult tt_vk_special_vkEnumerateInstanceLayerProperties(uint32_t *n, VkLayerProperties *p)
 {
+    (void)p;
     if (!vk_load()) return VK_ERROR_INITIALIZATION_FAILED;
-    return tt_real_vkEnumerateInstanceLayerProperties(n, p);
+    /* Do not leak host Linux layers (VK_LAYER_MESA_*, host Steam overlay, etc.) to Windows programs (Wine parity) */
+    if (n) *n = 0;
+    return VK_SUCCESS;
 }
-static VKT_WINAPI VkResult tt_vk_special_vkEnumerateDeviceLayerProperties(VkPhysicalDevice pd, uint32_t *n, VkLayerProperties *p) { return tt_real_vkEnumerateDeviceLayerProperties(pd, n, p); }
+static VKT_WINAPI VkResult tt_vk_special_vkEnumerateDeviceLayerProperties(VkPhysicalDevice pd, uint32_t *n, VkLayerProperties *p)
+{
+    (void)pd; (void)p;
+    if (n) *n = 0;
+    return VK_SUCCESS;
+}
 
 static VkResult filter_extensions(VkExtensionProperties *all, uint32_t total, uint32_t *n, VkExtensionProperties *out, bool add_win32)
 {
@@ -343,42 +441,60 @@ static VkResult filter_extensions(VkExtensionProperties *all, uint32_t total, ui
 static VKT_WINAPI VkResult tt_vk_special_vkEnumerateInstanceExtensionProperties(const char *layer, uint32_t *n, VkExtensionProperties *p)
 {
     if (!vk_load()) return VK_ERROR_INITIALIZATION_FAILED;
+    if (layer) return VK_ERROR_LAYER_NOT_PRESENT;
     uint32_t total = 0;
-    VkResult r = tt_real_vkEnumerateInstanceExtensionProperties(layer, &total, NULL);
+    VkResult r = tt_real_vkEnumerateInstanceExtensionProperties(NULL, &total, NULL);
     if (r != VK_SUCCESS) return r;
     VkExtensionProperties *all = ((VkExtensionProperties*)calloc(total + 1, sizeof *all));
-    tt_real_vkEnumerateInstanceExtensionProperties(layer, &total, all);
-    r = filter_extensions(all, total, n, p, layer == NULL);
+    tt_real_vkEnumerateInstanceExtensionProperties(NULL, &total, all);
+    r = filter_extensions(all, total, n, p, true);
     free(all);
     return r;
 }
 static VKT_WINAPI VkResult tt_vk_special_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char *layer, uint32_t *n, VkExtensionProperties *p)
 {
+    if (layer) return VK_ERROR_LAYER_NOT_PRESENT;
     uint32_t total = 0;
-    VkResult r = tt_real_vkEnumerateDeviceExtensionProperties(pd, layer, &total, NULL);
+    VkResult r = tt_real_vkEnumerateDeviceExtensionProperties(pd, NULL, &total, NULL);
     if (r != VK_SUCCESS) return r;
     VkExtensionProperties *all = ((VkExtensionProperties*)calloc(total + 1, sizeof *all));
-    tt_real_vkEnumerateDeviceExtensionProperties(pd, layer, &total, all);
+    tt_real_vkEnumerateDeviceExtensionProperties(pd, NULL, &total, all);
     r = filter_extensions(all, total, n, p, false);
     free(all);
     return r;
 }
 
+/* called under vk_lock */
 static void resolve_instance_functions(VkInstance inst)
 {
     for (int i = 0; i < TT_VK_NFUNCS; i++) {
         if (tt_vk_funcs[i].level == 0) continue;
         void *f = (void *)host_gipa(inst, tt_vk_funcs[i].name);
-        if (f) *tt_vk_funcs[i].real = f;   /* loader trampolines: valid for every device */
+        if (f) __atomic_store_n(tt_vk_funcs[i].real, f, __ATOMIC_RELEASE);   /* loader trampolines: valid for every device */
     }
+}
+static __attribute__((noinline)) void vk_log_exts(const char *what, VkResult r, const char *extra, const char *const *exts, uint32_t n)
+{
+    std::string list;
+    for (uint32_t i = 0; i < n; i++) {
+        if (i) list += ',';
+        list += (exts && exts[i]) ? exts[i] : "(null)";
+    }
+    if (extra) tt_log("%s -> %d (surface: %s, %u exts: [%s])\n", what, (int)r, extra, n, list.c_str());
+    else tt_log("%s -> %d (%u exts: [%s])\n", what, (int)r, n, list.c_str());
 }
 
 static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreateInfo *ci, const VkAllocationCallbacks *a, VkInstance *out)
 {
     (void)a;
     if (!vk_load()) return VK_ERROR_INITIALIZATION_FAILED;
+    if (ci->enabledLayerCount) {
+        TT_TRACE("vkCreateInstance: explicit layers not supported (%u requested) -> VK_ERROR_LAYER_NOT_PRESENT\n", ci->enabledLayerCount);
+        return VK_ERROR_LAYER_NOT_PRESENT;
+    }
     bool wayland = tt_wl_available();
     VkInstanceCreateInfo c = *ci;
+    c.enabledLayerCount = 0; c.ppEnabledLayerNames = NULL;
     const char **exts = ((const char**)calloc(ci->enabledExtensionCount + 2, sizeof(char *)));
     uint32_t n = 0;
     bool need_surface = false;
@@ -416,11 +532,33 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
     }
     VkResult r = tt_real_vkCreateInstance(&c, NULL, out);
     free(exts);
-    if (r == VK_SUCCESS) { any_instance = *out; resolve_instance_functions(*out); }
-    TT_TRACE("vkCreateInstance -> %d (surface: %s)\n", r, wayland ? "wayland" : "headless");
+    if (r == VK_SUCCESS) {
+        tt::ScopedLock l(vk_lock);
+        if (n_live_instances < 64) live_instances[n_live_instances++] = *out;
+        any_instance = *out;
+        resolve_instance_functions(*out);
+    }
+    if (__builtin_expect(tt_debug, 0)) vk_log_exts("vkCreateInstance", r, wayland ? "wayland" : "headless", ci->ppEnabledExtensionNames, ci->enabledExtensionCount);
     return r;
 }
-static VKT_WINAPI void tt_vk_special_vkDestroyInstance(VkInstance i, const VkAllocationCallbacks *a) { (void)a; tt_real_vkDestroyInstance(i, NULL); }
+static VKT_WINAPI void tt_vk_special_vkDestroyInstance(VkInstance i, const VkAllocationCallbacks *a)
+{
+    (void)a;
+    if (!i) return;
+    {
+        tt::ScopedLock l(vk_lock);
+        for (int k = 0; k < n_live_instances; k++) {
+            if (live_instances[k] == i) {
+                memmove(&live_instances[k], &live_instances[k + 1], (size_t)(n_live_instances - k - 1) * sizeof live_instances[0]);
+                n_live_instances--;
+                break;
+            }
+        }
+        any_instance = n_live_instances > 0 ? live_instances[n_live_instances - 1] : VK_NULL_HANDLE;
+        if (any_instance) resolve_instance_functions(any_instance);
+    }
+    tt_real_vkDestroyInstance(i, NULL);
+}
 #ifdef __x86_64__
 static void remote_device_extensions(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, std::vector<const char *> *exts);
 static void remote_device_created(VkDevice dev, VkPhysicalDevice pd, const std::vector<const char *> &exts);
@@ -433,14 +571,21 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDevice(VkPhysicalDevice pd, con
     std::vector<const char *> exts;
     remote_device_extensions(pd, ci, &exts);
     VkDeviceCreateInfo c = *ci;
+    c.enabledLayerCount = 0; c.ppEnabledLayerNames = NULL;
     c.enabledExtensionCount = (uint32_t)exts.size(); c.ppEnabledExtensionNames = exts.data();
     VkResult r = tt_real_vkCreateDevice(pd, &c, NULL, out);
-    if (r != VK_SUCCESS && c.enabledExtensionCount != ci->enabledExtensionCount) r = tt_real_vkCreateDevice(pd, ci, NULL, out), exts.assign(ci->ppEnabledExtensionNames, ci->ppEnabledExtensionNames + ci->enabledExtensionCount);
+    if (r != VK_SUCCESS && c.enabledExtensionCount != ci->enabledExtensionCount) {
+        c.enabledExtensionCount = ci->enabledExtensionCount; c.ppEnabledExtensionNames = ci->ppEnabledExtensionNames;
+        r = tt_real_vkCreateDevice(pd, &c, NULL, out);
+        exts.assign(ci->ppEnabledExtensionNames, ci->ppEnabledExtensionNames + ci->enabledExtensionCount);
+    }
     if (r == VK_SUCCESS) remote_device_created(*out, pd, exts);
 #else
-    VkResult r = tt_real_vkCreateDevice(pd, ci, NULL, out);
+    VkDeviceCreateInfo c = *ci;
+    c.enabledLayerCount = 0; c.ppEnabledLayerNames = NULL;
+    VkResult r = tt_real_vkCreateDevice(pd, &c, NULL, out);
 #endif
-    TT_TRACE("vkCreateDevice -> %d (%u extensions)\n", r, ci->enabledExtensionCount);
+    if (__builtin_expect(tt_debug, 0)) vk_log_exts("vkCreateDevice", r, NULL, ci->ppEnabledExtensionNames, ci->enabledExtensionCount);
     return r;
 }
 
@@ -651,10 +796,43 @@ static __attribute__((noinline)) void wsi_timeout_trace(const char *what)
     unsigned k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
     if (k <= 4) tt_log("vulkan: %s -> VK_TIMEOUT%s\n", what, k == 4 ? " (no more of these logged)" : "");
 }
+static __attribute__((noinline)) void wsi_not_ready_trace(const char *what)
+{
+    static unsigned n;
+    if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 4) return;
+    unsigned k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
+    if (k <= 4) tt_log("vulkan: %s -> VK_NOT_READY%s\n", what, k == 4 ? " (no more of these logged)" : "");
+}
+static __attribute__((noinline)) void wsi_log_swapchain_images(VkSwapchainKHR s, VkResult r, bool query_only, uint32_t count)
+{
+    static unsigned n;
+    if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 8) return;
+    unsigned k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
+    if (k <= 8) tt_log("vulkan: vkGetSwapchainImagesKHR(sc %#llx, %s) -> %d, count=%u%s\n",
+                       (unsigned long long)s, query_only ? "count" : "fetch", (int)r, count,
+                       k == 8 ? " (no more logged)" : "");
+}
 static inline VkResult wsi_result(const char *what, VkResult r)
 {
     /* VK_NOT_READY / VK_TIMEOUT (polling acquires) are no recreation and would use up the slots */
     if (__builtin_expect((r < 0 || r == VK_SUBOPTIMAL_KHR) && tt_debug, 0)) wsi_result_trace(what, r);
+    return r;
+}
+static __attribute__((noinline)) void wsi_present_results_trace(const VkPresentInfoKHR *pi, VkResult r)
+{
+    if (r < 0 || r == VK_SUBOPTIMAL_KHR) wsi_result_trace("vkQueuePresentKHR", r);
+    if (pi && pi->pResults) {
+        for (uint32_t i = 0; i < pi->swapchainCount; i++) {
+            VkResult ri = pi->pResults[i];
+            if ((ri < 0 || ri == VK_SUBOPTIMAL_KHR) && ri != r)
+                wsi_result_trace("vkQueuePresentKHR[pResults]", ri);
+        }
+    }
+}
+static inline VkResult wsi_present_result(const VkPresentInfoKHR *pi, VkResult r)
+{
+    if (__builtin_expect(tt_debug, 0) && (r < 0 || r == VK_SUBOPTIMAL_KHR || (pi && pi->pResults)))
+        wsi_present_results_trace(pi, r);
     return r;
 }
 static inline VkResult wsi_acquire_result(const char *what, VkResult r)
@@ -662,8 +840,49 @@ static inline VkResult wsi_acquire_result(const char *what, VkResult r)
     if (__builtin_expect(r != VK_SUCCESS && tt_debug, 0)) {
         if (r < 0 || r == VK_SUBOPTIMAL_KHR) wsi_result_trace(what, r);
         else if (r == VK_TIMEOUT) wsi_timeout_trace(what);
+        else if (r == VK_NOT_READY) wsi_not_ready_trace(what);
     }
     return r;
+}
+/* VK_EXT_present_timing: strip Linux CLOCK_MONOTONIC(_RAW) domains so Windows apps calibrate swapchain/present-stage
+ * domains against QPC instead of seeing Linux clock domains (Wine winevulkan parity) */
+static VkResult wsi_swapchain_time_domains(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimeDomainPropertiesEXT *props, uint64_t *counter)
+{
+    if (!props) return VK_SUCCESS;
+    VkSwapchainTimeDomainPropertiesEXT host = *props;
+    host.timeDomainCount = 0;
+    host.pTimeDomains = NULL;
+    host.pTimeDomainIds = NULL;
+    VkResult r = tt_real_vkGetSwapchainTimeDomainPropertiesEXT(dev, s, &host, counter);
+    if (r < 0) return wsi_result("vkGetSwapchainTimeDomainPropertiesEXT", r);
+    if (!host.timeDomainCount) {
+        props->timeDomainCount = 0;
+        return wsi_result("vkGetSwapchainTimeDomainPropertiesEXT", r);
+    }
+    std::vector<VkTimeDomainKHR> domains(host.timeDomainCount);
+    std::vector<uint64_t> ids(host.timeDomainCount);
+    host.pTimeDomains = domains.data();
+    host.pTimeDomainIds = ids.data();
+    r = tt_real_vkGetSwapchainTimeDomainPropertiesEXT(dev, s, &host, counter);
+    if (r < 0) return wsi_result("vkGetSwapchainTimeDomainPropertiesEXT", r);
+    uint32_t cap = props->timeDomainCount;
+    bool fill = props->pTimeDomains != NULL || props->pTimeDomainIds != NULL;
+    uint32_t count = host.timeDomainCount < (uint32_t)domains.size() ? host.timeDomainCount : (uint32_t)domains.size();
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if (domains[i] == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR || domains[i] == VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR) continue;
+        if (fill && kept < cap) {
+            if (props->pTimeDomains) props->pTimeDomains[kept] = domains[i];
+            if (props->pTimeDomainIds) props->pTimeDomainIds[kept] = ids[i];
+        }
+        kept++;
+    }
+    if (!fill) {
+        props->timeDomainCount = kept;
+        return wsi_result("vkGetSwapchainTimeDomainPropertiesEXT", VK_SUCCESS);
+    }
+    props->timeDomainCount = kept < cap ? kept : cap;
+    return wsi_result("vkGetSwapchainTimeDomainPropertiesEXT", kept > cap ? VK_INCOMPLETE : VK_SUCCESS);
 }
 #ifndef __x86_64__   /* 64-bit: the same through the remote-swapchain wrappers below */
 static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, const VkAllocationCallbacks *a, VkSwapchainKHR *out)
@@ -676,6 +895,12 @@ static VKT_WINAPI void tt_vk_special_vkDestroySwapchainKHR(VkDevice dev, VkSwapc
     (void)a;
     wsi_destroy_swapchain(dev, s);
 }
+static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainImagesKHR(VkDevice dev, VkSwapchainKHR s, uint32_t *n, VkImage *out)
+{
+    VkResult r = tt_real_vkGetSwapchainImagesKHR(dev, s, n, out);
+    if (__builtin_expect(tt_debug, 0)) wsi_log_swapchain_images(s, r, out == NULL, n ? *n : 0);
+    return r;
+}
 static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImageKHR(VkDevice dev, VkSwapchainKHR s, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t *idx)
 {
     return wsi_acquire_result("vkAcquireNextImageKHR", tt_real_vkAcquireNextImageKHR(dev, s, timeout, sem, fence, idx));
@@ -687,7 +912,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImage2KHR(VkDevice dev, co
 static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi)
 {
     wsi_present_check(pi);
-    return wsi_result("vkQueuePresentKHR", tt_real_vkQueuePresentKHR(q, pi));
+    return wsi_present_result(pi, tt_real_vkQueuePresentKHR(q, pi));
 }
 static VKT_WINAPI VkResult tt_vk_special_vkWaitForPresentKHR(VkDevice dev, VkSwapchainKHR s, uint64_t id, uint64_t timeout)
 {
@@ -700,6 +925,22 @@ static VKT_WINAPI VkResult tt_vk_special_vkWaitForPresent2KHR(VkDevice dev, VkSw
 static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainStatusKHR(VkDevice dev, VkSwapchainKHR s)
 {
     return wsi_result("vkGetSwapchainStatusKHR", tt_real_vkGetSwapchainStatusKHR(dev, s));
+}
+static VKT_WINAPI VkResult tt_vk_special_vkSetSwapchainPresentTimingQueueSizeEXT(VkDevice dev, VkSwapchainKHR s, uint32_t size)
+{
+    return wsi_result("vkSetSwapchainPresentTimingQueueSizeEXT", tt_real_vkSetSwapchainPresentTimingQueueSizeEXT(dev, s, size));
+}
+static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainTimingPropertiesEXT(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimingPropertiesEXT *props, uint64_t *counter)
+{
+    return wsi_result("vkGetSwapchainTimingPropertiesEXT", tt_real_vkGetSwapchainTimingPropertiesEXT(dev, s, props, counter));
+}
+static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainTimeDomainPropertiesEXT(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimeDomainPropertiesEXT *props, uint64_t *counter)
+{
+    return wsi_swapchain_time_domains(dev, s, props, counter);
+}
+static VKT_WINAPI VkResult tt_vk_special_vkGetPastPresentationTimingEXT(VkDevice dev, const VkPastPresentationTimingInfoEXT *info, VkPastPresentationTimingPropertiesEXT *props)
+{
+    return wsi_result("vkGetPastPresentationTimingEXT", tt_real_vkGetPastPresentationTimingEXT(dev, info, props));
 }
 #endif
 
@@ -1165,13 +1406,23 @@ static VKT_WINAPI void tt_vk_special_vkDestroySwapchainKHR(VkDevice dev, VkSwapc
 static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainImagesKHR(VkDevice dev, VkSwapchainKHR s, uint32_t *n, VkImage *out)
 {
     rswap *r = rswap_of(s);
-    if (!r) return tt_real_vkGetSwapchainImagesKHR(dev, s, n, out);
+    if (!r) {
+        VkResult res = tt_real_vkGetSwapchainImagesKHR(dev, s, n, out);
+        if (__builtin_expect(tt_debug, 0)) wsi_log_swapchain_images(s, res, out == NULL, n ? *n : 0);
+        return res;
+    }
     uint32_t k = (uint32_t)r->images.size();
-    if (!out) { *n = k; return VK_SUCCESS; }
+    if (!out) {
+        *n = k;
+        if (__builtin_expect(tt_debug, 0)) wsi_log_swapchain_images(s, VK_SUCCESS, true, k);
+        return VK_SUCCESS;
+    }
     uint32_t c = *n < k ? *n : k;
     for (uint32_t i = 0; i < c; i++) out[i] = r->images[i].image;
     *n = c;
-    return c < k ? VK_INCOMPLETE : VK_SUCCESS;
+    VkResult res = c < k ? VK_INCOMPLETE : VK_SUCCESS;
+    if (__builtin_expect(tt_debug, 0)) wsi_log_swapchain_images(s, res, false, c);
+    return res;
 }
 static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t *idx)
 {
@@ -1281,10 +1532,10 @@ const void *slice_present_chain(const void *chain, const std::vector<uint32_t> &
 static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi)
 {
     wsi_present_check(pi);
-    if (!__atomic_load_n(&nremote, __ATOMIC_ACQUIRE)) return wsi_result("vkQueuePresentKHR", tt_real_vkQueuePresentKHR(q, pi));
+    if (!__atomic_load_n(&nremote, __ATOMIC_ACQUIRE)) return wsi_present_result(pi, tt_real_vkQueuePresentKHR(q, pi));
     rswap *first = NULL;
     for (uint32_t i = 0; i < pi->swapchainCount && !first; i++) first = rswap_of(pi->pSwapchains[i]);
-    if (!first) return wsi_result("vkQueuePresentKHR", tt_real_vkQueuePresentKHR(q, pi));
+    if (!first) return wsi_present_result(pi, tt_real_vkQueuePresentKHR(q, pi));
     /* the rendering this present waits for: an empty submission with a fence. Implicit sync (and
      * swapchains of this process's own windows in the same call, presented without semaphores below)
      * waits for it here; with explicit sync on every swapchain the fence leaves as a sync file and
@@ -1360,7 +1611,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPr
         std::vector<VkResult> lr(local_sc.size());
         present_chain chain;   /* their entries of the per-swapchain structures (ids, fences, modes, timings, regions) */
         VkPresentInfoKHR p = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, slice_present_chain(pi->pNext, local_pos, &chain), 0, NULL, (uint32_t)local_sc.size(), local_sc.data(), local_idx.data(), lr.data() };
-        VkResult r2 = wsi_result("vkQueuePresentKHR", tt_real_vkQueuePresentKHR(q, &p));
+        VkResult r2 = tt_real_vkQueuePresentKHR(q, &p);
         for (size_t k = 0; k < lr.size(); k++) if (pi->pResults) pi->pResults[local_pos[k]] = lr[k];
         if (r2 < 0 || (worst == VK_SUCCESS && r2 != VK_SUCCESS)) worst = r2;
     }
@@ -1371,7 +1622,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPr
         if (wall > first->st_wall_max) first->st_wall_max = wall;
         if (cpu > first->st_cpu_max) first->st_cpu_max = cpu;
     }
-    return worst;
+    return wsi_present_result(pi, worst);
 }
 /* VK_KHR_swapchain_maintenance1: acquired images given back unpresented */
 static VkResult remote_release(VkDevice dev, const VkReleaseSwapchainImagesInfoKHR *ri, PFN_vkReleaseSwapchainImagesKHR real)
@@ -1401,6 +1652,38 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainStatusKHR(VkDevice dev, V
     rswap *r = rswap_of(s);
     if (!r) return wsi_result("vkGetSwapchainStatusKHR", tt_real_vkGetSwapchainStatusKHR(dev, s));
     return r->lost ? VK_ERROR_SURFACE_LOST_KHR : r->suboptimal ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
+}
+static VKT_WINAPI VkResult tt_vk_special_vkSetSwapchainPresentTimingQueueSizeEXT(VkDevice dev, VkSwapchainKHR s, uint32_t size)
+{
+    rswap *r = rswap_of(s);
+    if (!r) return wsi_result("vkSetSwapchainPresentTimingQueueSizeEXT", tt_real_vkSetSwapchainPresentTimingQueueSizeEXT(dev, s, size));
+    return r->lost ? VK_ERROR_OUT_OF_DATE_KHR : VK_SUCCESS;
+}
+static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainTimingPropertiesEXT(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimingPropertiesEXT *props, uint64_t *counter)
+{
+    rswap *r = rswap_of(s);
+    if (!r) return wsi_result("vkGetSwapchainTimingPropertiesEXT", tt_real_vkGetSwapchainTimingPropertiesEXT(dev, s, props, counter));
+    if (r->lost) return VK_ERROR_OUT_OF_DATE_KHR;
+    if (props) { props->refreshDuration = 0; props->refreshInterval = 0; }
+    if (counter) *counter = 0;
+    return VK_SUCCESS;
+}
+static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainTimeDomainPropertiesEXT(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimeDomainPropertiesEXT *props, uint64_t *counter)
+{
+    rswap *r = rswap_of(s);
+    if (!r) return wsi_swapchain_time_domains(dev, s, props, counter);
+    if (r->lost) return VK_ERROR_OUT_OF_DATE_KHR;
+    if (props) props->timeDomainCount = 0;
+    if (counter) *counter = 0;
+    return VK_SUCCESS;
+}
+static VKT_WINAPI VkResult tt_vk_special_vkGetPastPresentationTimingEXT(VkDevice dev, const VkPastPresentationTimingInfoEXT *info, VkPastPresentationTimingPropertiesEXT *props)
+{
+    rswap *r = info ? rswap_of(info->swapchain) : NULL;
+    if (!r) return wsi_result("vkGetPastPresentationTimingEXT", tt_real_vkGetPastPresentationTimingEXT(dev, info, props));
+    if (r->lost) return VK_ERROR_OUT_OF_DATE_KHR;
+    if (props) { props->timingPropertiesCounter = 0; props->timeDomainsCounter = 0; props->presentationTimingCount = 0; }
+    return VK_SUCCESS;
 }
 /* a device that may present into another process's window: dmabuf export and sync-fd import */
 static void remote_device_extensions(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, std::vector<const char *> *exts)
@@ -1640,7 +1923,7 @@ static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetInstanceProcAddr(VkInsta
     if (!inst) return f->level == 0 ? (PFN_vkVoidFunction)f->thunk : NULL;
     void *host = (void *)host_gipa(inst, name);
     if (!host) return NULL;
-    if (!*f->real) *f->real = host;
+    __atomic_store_n(f->real, host, __ATOMIC_RELEASE);
     return (PFN_vkVoidFunction)f->thunk;
 }
 
@@ -1653,7 +1936,16 @@ static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetDeviceProcAddr(VkDevice 
     if (!f || f->level != 2) return NULL;
     void *host = (void *)tt_real_vkGetDeviceProcAddr(dev, name);   /* respects enabled extensions */
     if (!host) return NULL;
-    if (!*f->real) *f->real = host;
+    /* Prefer a loader trampoline from a live instance so multiple devices on different ICDs
+     * dispatch through their own device tables; otherwise always refresh *f->real so a second
+     * device (e.g. rendersystemvulkan.dll after d3d11.dll) never inherits a stale dev1 ICD pointer. */
+    void *tramp = NULL;
+    {
+        tt::ScopedLock l(vk_lock);
+        for (int k = n_live_instances - 1; k >= 0 && !tramp; k--)
+            tramp = (void *)host_gipa(live_instances[k], name);
+    }
+    __atomic_store_n(f->real, tramp ? tramp : host, __ATOMIC_RELEASE);
     return (PFN_vkVoidFunction)f->thunk;
 }
 
