@@ -442,6 +442,44 @@ static uint8_t *nt_body, *nt_body_base;   /* ntdll's in-image entry thunks (RtlU
 void *tt_ntdll_rtl_user_thread_start(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_UTS_OFF : nullptr; }
 void *tt_ntdll_tpp_worker_thread(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_TPW_OFF : nullptr; }
 void *tt_ntdll_tpp_waiter_thread(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_TPWAIT_OFF : nullptr; }
+#ifdef __x86_64__
+/* Real Windows kernel32 -> NTDLL threadpool forwarders (src/threadpool.cpp TP_ALIAS): emitted as PE export
+ * forwarder strings inside kernel32's .rdata export directory so GetProcAddress(kernel32, ...) resolves to the
+ * exact same in-image ntdll thunk as GetProcAddress(ntdll, ...), matching Windows (kernelext test_tp_ntdll). */
+static const char *kernel32_ntdll_forwarder(const char *name)
+{
+    static const struct { const char *k32, *fwd; } fwds[] = {
+        { "CloseThreadpool",                       "NTDLL.TpReleasePool" },
+        { "SetThreadpoolThreadMaximum",            "NTDLL.TpSetPoolMaxThreads" },
+        { "SubmitThreadpoolWork",                  "NTDLL.TpPostWork" },
+        { "WaitForThreadpoolWorkCallbacks",        "NTDLL.TpWaitForWork" },
+        { "CloseThreadpoolWork",                   "NTDLL.TpReleaseWork" },
+        { "SetThreadpoolTimer",                    "NTDLL.TpSetTimer" },
+        { "SetThreadpoolTimerEx",                  "NTDLL.TpSetTimerEx" },
+        { "IsThreadpoolTimerSet",                  "NTDLL.TpIsTimerSet" },
+        { "WaitForThreadpoolTimerCallbacks",       "NTDLL.TpWaitForTimer" },
+        { "CloseThreadpoolTimer",                  "NTDLL.TpReleaseTimer" },
+        { "SetThreadpoolWait",                     "NTDLL.TpSetWait" },
+        { "SetThreadpoolWaitEx",                   "NTDLL.TpSetWaitEx" },
+        { "WaitForThreadpoolWaitCallbacks",        "NTDLL.TpWaitForWait" },
+        { "CloseThreadpoolWait",                   "NTDLL.TpReleaseWait" },
+        { "CloseThreadpoolCleanupGroup",           "NTDLL.TpReleaseCleanupGroup" },
+        { "CloseThreadpoolCleanupGroupMembers",    "NTDLL.TpReleaseCleanupGroupMembers" },
+        { "StartThreadpoolIo",                     "NTDLL.TpStartAsyncIoOperation" },
+        { "CancelThreadpoolIo",                    "NTDLL.TpCancelAsyncIoOperation" },
+        { "WaitForThreadpoolIoCallbacks",          "NTDLL.TpWaitForIoCompletion" },
+        { "CloseThreadpoolIo",                     "NTDLL.TpReleaseIoCompletion" },
+        { "SetEventWhenCallbackReturns",           "NTDLL.TpCallbackSetEventOnCompletion" },
+        { "ReleaseSemaphoreWhenCallbackReturns",   "NTDLL.TpCallbackReleaseSemaphoreOnCompletion" },
+        { "ReleaseMutexWhenCallbackReturns",       "NTDLL.TpCallbackReleaseMutexOnCompletion" },
+        { "LeaveCriticalSectionWhenCallbackReturns","NTDLL.TpCallbackLeaveCriticalSectionOnCompletion" },
+        { "FreeLibraryWhenCallbackReturns",        "NTDLL.TpCallbackUnloadDllOnCompletion" },
+        { "DisassociateCurrentThreadFromCallback", "NTDLL.TpDisassociateCallback" },
+    };
+    for (const auto &e : fwds) if (!strcmp(name, e.k32)) return e.fwd;
+    return nullptr;
+}
+#endif
 static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, uint8_t *dir, size_t span, uint8_t *thunks,
                           uint8_t *table, uint32_t table_rva, bool relay = false)
 {
@@ -498,11 +536,17 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
     for (size_t i = 0; i < sc.n; i++) if (!n || strcmp(sc.ex[n - 1]->name, sc.ex[i]->name)) sc.ex[n++] = sc.ex[i];
     const uint32_t at = LAZY_DIR_AT;
 #ifdef __x86_64__
-    const uint32_t body_rva = !strcmp(lname, "kernel32") ? k32_body_rva() : 0;
+    const bool is_k32 = !strcmp(lname, "kernel32");
+    const uint32_t body_rva = is_k32 ? k32_body_rva() : 0;
     const uint32_t ntb_rva = is_ntdll ? nt_body_base_rva() : 0;
 #endif
     size_t strings = strlen(lname) + 5;
-    for (size_t i = 0; i < n; i++) strings += strlen(sc.ex[i]->name) + 1;
+    for (size_t i = 0; i < n; i++) {
+        strings += strlen(sc.ex[i]->name) + 1;
+#ifdef __x86_64__
+        if (is_k32) if (const char *fwd = kernel32_ntdll_forwarder(sc.ex[i]->name)) strings += strlen(fwd) + 1;
+#endif
+    }
     uint32_t funcs = at + sizeof(IMAGE_EXPORT_DIRECTORY), names = funcs + 4 * (uint32_t)n, ords = names + 4 * (uint32_t)n, str = ords + 2 * (uint32_t)n;
     bool ok = n && str - at + strings <= span && (!TT_64 || (n * LAZY_THUNK <= LAZY_END - LAZY_DIR_END && n * 8 <= LAZY_TABLE));
     if (n && !ok) tt_log("%s.dll: export directory of %zu names does not fit its reservation\n", lname, n);
@@ -514,49 +558,58 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
         memcpy(dir + so, lname, l); memcpy(dir + so + l, ".dll", 5); so += l + 5;
         for (size_t i = 0; i < n; i++) {
             uint32_t name_rva = at + (uint32_t)so, f;
+            size_t nl = strlen(sc.ex[i]->name) + 1;
+            memcpy(dir + so, sc.ex[i]->name, nl);
+            so += nl;
             uint16_t ord = (uint16_t)i;
             void *fn = sc.ex[i]->fn;
 #ifdef __x86_64__
-            /* 14-byte plain hook-safe prologue + jmp [rip + disp] and int3 padding (32 bytes per export):
-             * thunk i jumps through table entry i (code bytes do not depend on image base or function addresses,
-             * so memory, \KnownDlls, and system32 disk image match byte-for-byte). */
-            uint8_t jmp[LAZY_THUNK];
-            memset(jmp, 0xCC, sizeof jmp);
-            memcpy(jmp, nt_body_head, NT_BODY_JMP);
-            jmp[NT_BODY_JMP] = 0xFF; jmp[NT_BODY_JMP + 1] = 0x25;
-            int32_t disp = (int32_t)((int64_t)table_rva + 8 * (int64_t)i - (LAZY_DIR_END + (int64_t)i * LAZY_THUNK + NT_BODY_JMP + 6));
-            memcpy(jmp + NT_BODY_JMP + 2, &disp, 4);
-            memcpy(thunks + i * LAZY_THUNK, jmp, LAZY_THUNK);
-            if (table) {
-                /* TITANIA_RELAY=1 (built at load by builtin_module): a program that walks the directory by hand (a
-                 * protector resolving kernel32 and ntdll itself) calls through the relay as GetProcAddress's do */
-                void *to = relay ? relay_wrap(fn, label, sc.ex[i]->name, 0) : fn;
-                memcpy(table + 8 * i, &to, 8);
-            }
-            f = LAZY_DIR_END + (uint32_t)(i * LAZY_THUNK);
-            int sn = stubs ? tt_syscall_stub_index(stub_set(lname), sc.ex[i]->name) : -1;
-            if (sn >= 0) f = LAZY_END + 32u * (uint32_t)sn;   /* the system call stub, the address GetProcAddress gives */
-            if (body_rva && !strcmp(sc.ex[i]->name, "GetProcAddress")) f = body_rva;   /* kernel32's in-image body */
-            if (ntb_rva) {
-                const char *en = sc.ex[i]->name;
-                if (!strcmp(en, "RtlUserThreadStart")) f = ntb_rva + NT_BODY_UTS_OFF;
-                else if (!strcmp(en, "KiUserExceptionDispatcher")) f = ntb_rva + NT_BODY_KUED_OFF;
-                else if (!strcmp(en, "KiUserApcDispatcher")) f = ntb_rva + NT_BODY_KUAD_OFF;
-                else if (!strcmp(en, "LdrInitializeThunk")) f = ntb_rva + NT_BODY_LDR_OFF;
-                else if (!strcmp(en, "DbgUserBreakPoint")) f = ntb_rva + NT_BODY_USERBP_OFF;
-                else if (!strcmp(en, "DbgBreakPoint")) f = ntb_rva + NT_BODY_DBGBP_OFF;
+            const char *fwd = is_k32 ? kernel32_ntdll_forwarder(sc.ex[i]->name) : nullptr;
+            if (fwd) {
+                memset(thunks + i * LAZY_THUNK, 0xCC, LAZY_THUNK);
+                f = at + (uint32_t)so;
+                size_t fl = strlen(fwd) + 1;
+                memcpy(dir + so, fwd, fl);
+                so += fl;
+            } else {
+                /* 14-byte plain hook-safe prologue + jmp [rip + disp] and int3 padding (32 bytes per export):
+                 * thunk i jumps through table entry i (code bytes do not depend on image base or function addresses,
+                 * so memory, \KnownDlls, and system32 disk image match byte-for-byte). */
+                uint8_t jmp[LAZY_THUNK];
+                memset(jmp, 0xCC, sizeof jmp);
+                memcpy(jmp, nt_body_head, NT_BODY_JMP);
+                jmp[NT_BODY_JMP] = 0xFF; jmp[NT_BODY_JMP + 1] = 0x25;
+                int32_t disp = (int32_t)((int64_t)table_rva + 8 * (int64_t)i - (LAZY_DIR_END + (int64_t)i * LAZY_THUNK + NT_BODY_JMP + 6));
+                memcpy(jmp + NT_BODY_JMP + 2, &disp, 4);
+                memcpy(thunks + i * LAZY_THUNK, jmp, LAZY_THUNK);
+                if (table) {
+                    /* TITANIA_RELAY=1 (built at load by builtin_module): a program that walks the directory by hand (a
+                     * protector resolving kernel32 and ntdll itself) calls through the relay as GetProcAddress's do */
+                    void *to = relay ? relay_wrap(fn, label, sc.ex[i]->name, 0) : fn;
+                    memcpy(table + 8 * i, &to, 8);
+                }
+                f = LAZY_DIR_END + (uint32_t)(i * LAZY_THUNK);
+                int sn = stubs ? tt_syscall_stub_index(stub_set(lname), sc.ex[i]->name) : -1;
+                if (sn >= 0) f = LAZY_END + 32u * (uint32_t)sn;   /* the system call stub, the address GetProcAddress gives */
+                if (body_rva && !strcmp(sc.ex[i]->name, "GetProcAddress")) f = body_rva;   /* kernel32's in-image body */
+                if (ntb_rva) {
+                    const char *en = sc.ex[i]->name;
+                    if (!strcmp(en, "RtlUserThreadStart")) f = ntb_rva + NT_BODY_UTS_OFF;
+                    else if (!strcmp(en, "KiUserExceptionDispatcher")) f = ntb_rva + NT_BODY_KUED_OFF;
+                    else if (!strcmp(en, "KiUserApcDispatcher")) f = ntb_rva + NT_BODY_KUAD_OFF;
+                    else if (!strcmp(en, "LdrInitializeThunk")) f = ntb_rva + NT_BODY_LDR_OFF;
+                    else if (!strcmp(en, "DbgUserBreakPoint")) f = ntb_rva + NT_BODY_USERBP_OFF;
+                    else if (!strcmp(en, "DbgBreakPoint")) f = ntb_rva + NT_BODY_DBGBP_OFF;
+                }
             }
 #else
             (void)thunks; (void)table; (void)table_rva; (void)stubs;
-            if (is_ntdll && !strcmp(sc.ex[i]->name, "RtlUserThreadStart")) f = LAZY_END + NT_BODY_UTS_OFF;
+            if (is_ntdll && !strcmp(sc.ex[i]->name, "RtlUserThreadStart")) f = (uint32_t)LAZY_END + (uint32_t)NT_BODY_UTS_OFF;
             else f = (uint32_t)(uintptr_t)fn - (uint32_t)(uintptr_t)base;   /* base + RVA wraps around to the function */
 #endif
             memcpy(dir + (funcs - at) + 4 * i, &f, 4);
             memcpy(dir + (names - at) + 4 * i, &name_rva, 4);
             memcpy(dir + (ords - at) + 2 * i, &ord, 2);
-            size_t nl = strlen(sc.ex[i]->name) + 1;
-            memcpy(dir + so, sc.ex[i]->name, nl);
-            so += nl;
         }
     }
     munmap(mem, scratch);
@@ -2396,7 +2449,12 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
                 while (lo <= hi) {
                     int mid = (lo + hi) / 2;
                     int c = strcmp(lookup, (const char *)(ld->base + names[mid]));
-                    if (!c) return ld->base + funcs[ords[mid]];
+                    if (!c) {
+                        DWORD f = funcs[ords[mid]];
+                        if (f >= LAZY_DIR_AT && f < LAZY_DIR_END)
+                            return resolve_forwarder(m, (const char *)(ld->base + f), depth);
+                        return ld->base + f;
+                    }
                     if (c < 0) hi = mid - 1; else lo = mid + 1;
                 }
             }
