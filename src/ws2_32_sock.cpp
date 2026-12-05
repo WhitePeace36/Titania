@@ -1,5 +1,15 @@
 /* ws2_32_sock.cpp: the BSD-style API, setsockopt/getsockopt, select/poll, WSASend/WSARecv (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
+namespace tt_ws2 {
+bool ctl_from_win_buf(const WSAMSG_ *w, char *stk, size_t stk_cap, std::vector<char> &heap, const char **data_out, size_t *len_out);
+int submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWORD n, int flags,
+                   const sockaddr_storage *to, socklen_t tolen, const char *ctl, size_t ctl_len,
+                   WSAOV *ov, void *cb, DWORD *bytes);
+int submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWORD n, int flags,
+                   void *from, int *fromlen, WSAMSG_ *msg, WSAOV *ov, void *cb, DWORD *bytes);
+const sigset_t *sockwake_open_mask();
+ssize_t do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockaddr *to, socklen_t tl, int flags, const char *ctl, size_t ctl_len, bool alertable = true);
+}
 
 /* ---- the BSD-style API */
 
@@ -668,10 +678,10 @@ WINAPI int tt_ws2::tt_ioctlsocket(SOCKET h, LONG cmd, ULONG *arg)
 
 typedef struct { UINT fd_count; SOCKET fd_array[1]; } WS_FD_SET;
 
-/* a small array of srefs: on the stack up to 8 */
+/* a small array of srefs: on the stack up to 32 */
 struct sref_array {
-    sref small[8]; std::unique_ptr<sref[]> big; sref *p;
-    explicit sref_array(size_t n) : p(small) { if (n > 8) { big.reset(new sref[n]); p = big.get(); for (size_t i = 0; i < n; i++) p[i].mark = (uintptr_t)this; } }
+    sref small[32]; std::unique_ptr<sref[]> big; sref *p;
+    explicit sref_array(size_t n) : p(small) { if (n > 32) { big.reset(new sref[n]); p = big.get(); for (size_t i = 0; i < n; i++) p[i].mark = (uintptr_t)this; } }
 };
 /* poll() for select/WSAPoll. The sockets stay pinned (their fds open, the numbers unused) and, while it
  * sleeps, registered as waiters: a closesocket from another thread or from an APC ends the wait, and
@@ -692,11 +702,11 @@ static int poll_sockets(pollfd *p, sref *refs, size_t n, int ms, bool *gone)
        an APC queued before a select that times out runs, one before a select that is ready at once
        does not) */
     tt_thread *me = ms ? sock_thread() : nullptr;
-    sigset_t open, m;
-    sock_waiter wsmall[8]; std::unique_ptr<sock_waiter[]> wbig; sock_waiter *w = wsmall;
+    const sigset_t *open = nullptr;
+    sock_waiter wsmall[32]; std::unique_ptr<sock_waiter[]> wbig; sock_waiter *w = wsmall;
     if (me) {
-        sockwake_prepare(); sigemptyset(&m); sigaddset(&m, SIG_SOCKWAKE); pthread_sigmask(SIG_BLOCK, &m, &open); sigdelset(&open, SIG_SOCKWAKE);
-        if (n > 8) { wbig.reset(new sock_waiter[n]); w = wbig.get(); }
+        open = sockwake_open_mask();
+        if (n > 32) { wbig.reset(new sock_waiter[n]); w = wbig.get(); }
     }
     auto unregister = [&](size_t k) { for (size_t i = 0; i < k; i++) if (sk(i)) waiter_remove(sk(i), &w[i]); };
     for (;;) {
@@ -709,8 +719,8 @@ static int poll_sockets(pollfd *p, sref *refs, size_t n, int ms, bool *gone)
             timespec ts, *tp = nullptr;
             if (ms >= 0) { ts = { ms / 1000, (long)(ms % 1000) * 1000000 }; tp = &ts; }
             __atomic_store_n(&me->sock_wait, 1, __ATOMIC_SEQ_CST);
-            if (__atomic_load_n(&me->apcs, __ATOMIC_SEQ_CST)) { timespec z = {}; r = ppoll(p, n, &z, &open); if (!r) { r = -1; errno = EINTR; } }   /* ready wins over APCs */
-            else r = ppoll(p, n, tp, &open);
+            if (__atomic_load_n(&me->apcs, __ATOMIC_SEQ_CST)) { timespec z = {}; r = ppoll(p, n, &z, open); if (!r) { r = -1; errno = EINTR; } }   /* ready wins over APCs */
+            else r = ppoll(p, n, tp, open);
             int e = errno;
             __atomic_store_n(&me->sock_wait, 0, __ATOMIC_RELAXED);
             unregister(n);   /* before APCs run: they may close a socket or end the thread */
@@ -777,9 +787,10 @@ static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *e
     if (cap > 8) { pbig.resize(cap); sbig.resize(cap); obig.resize(cap); gbig.assign(cap, 0); pfd = pbig.data(); sock = sbig.data(); owner = obig.data(); gone = (bool *)gbig.data(); }
     std::vector<size_t> htab;
     size_t hmask = 0;
+    unsigned hshift = 64 - 7;
     if (cap > 64) {
         size_t sz = 128;
-        while (sz / 2 < cap && sz <= (SIZE_MAX >> 1)) sz <<= 1;
+        while (sz / 2 < cap && sz <= (SIZE_MAX >> 1)) { sz <<= 1; hshift--; }
         if (sz > cap) { htab.assign(sz, SIZE_MAX); hmask = sz - 1; }
     }
     sref_array refs(cap);
@@ -794,7 +805,7 @@ static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *e
             if (!hmask) {
                 for (size_t j = 0; j < cnt; j++) if (sock[j] == s) { k = j; break; }
             } else {
-                b = (size_t)((uint64_t)s * 11400714819323198485ull) & hmask;
+                b = (size_t)(((uint64_t)s * 11400714819323198485ull) >> hshift);
                 while (htab[b] != SIZE_MAX) {
                     if (sock[htab[b]] == s) { k = htab[b]; break; }
                     b = (b + 1) & hmask;
@@ -854,8 +865,10 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
     if (not_started()) return SOCKET_ERROR;
     if (!n) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* bug: an empty array slept for the timeout and succeeded */
     if ((size_t)n > SIZE_MAX / sizeof *fds || !user_writable(fds, n * sizeof *fds, SIZE_MAX)) return fault();
-    std::vector<pollfd> p(n);
-    std::vector<char> gone(n);
+    pollfd psmall[32]; std::vector<pollfd> pbig;
+    bool gsmall[32] = {}; std::vector<char> gbig;
+    pollfd *p = psmall; bool *gone = gsmall;
+    if (n > 32) { pbig.resize(n); gbig.assign(n, 0); p = pbig.data(); gone = (bool *)gbig.data(); }
     sref_array refs(n);
     for (ULONG i = 0; i < n; i++) {
         sref &r = refs.p[i];
@@ -867,8 +880,9 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
         if (fds[i].events & WP_WRNORM) ev |= POLLOUT;
         if (fds[i].events & WP_WRBAND) ev |= POLLWRBAND;
         p[i].events = ev;
+        p[i].revents = 0;
     }
-    int r = poll_sockets(p.data(), refs.p, n, timeout, (bool *)gone.data());
+    int r = poll_sockets(p, refs.p, n, timeout, gone);
     if (r < 0) return fail();
     r = 0;
     for (ULONG i = 0; i < n; i++) {
@@ -976,12 +990,8 @@ static WINAPI int tt_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWO
             if (tt_debug >= 2) trace_wsa_send(h, r.fd, n, dbg_total, ov, SOCKET_ERROR, true, 0, wsa_error, dbg_head, dbg_head_n);
             return SOCKET_ERROR;
         }
-        sock_op *op = new_op(r.o.get(), ov, cb);
-        op->kind = OP_SEND; op->flags = (int)(flags & 1);
-        set_bufs(op, bufs, n);
-        if (tl) { op->to = ss; op->tolen = tl; }
         DWORD local_sent = 0;
-        int rc = submit(r.s, op, false, sent ? sent : &local_sent);
+        int rc = submit_send_ov(r.o.get(), r.s, bufs, n, (int)(flags & 1), tl ? &ss : nullptr, tl, nullptr, 0, ov, cb, sent ? sent : &local_sent);
         /* Never dereference caller's *sent after submit()/finish(): an IOCP worker may have freed it. */
         if (tt_debug >= 2) trace_wsa_send(h, r.fd, n, dbg_total, ov, rc, !(rc == 0 && sent), (rc == 0 && !sent) ? local_sent : 0, rc == 0 ? 0 : wsa_error, dbg_head, dbg_head_n);
         return rc;
@@ -1011,12 +1021,8 @@ static WINAPI int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, 
     if (r.s->type == SOCK_STREAM) from = nullptr, fromlen = nullptr;   /* ignored, left untouched */
     if (ov) {
         if (!bufs_ok(bufs, n)) return SOCKET_ERROR;
-        sock_op *op = new_op(r.o.get(), ov, cb);
-        op->kind = OP_RECV; op->flags = hf;
-        set_bufs(op, bufs, n);
-        op->from = from; op->fromlen = fromlen;
         if (flags) *flags = 0;
-        return submit(r.s, op, true, recvd);
+        return submit_recv_ov(r.o.get(), r.s, bufs, n, hf, from, fromlen, nullptr, ov, cb, recvd);
     }
     iov_list v; if (!v.set(bufs, n)) return SOCKET_ERROR;
     sockaddr_storage ss;
@@ -1047,12 +1053,7 @@ WINAPI int tt_ws2::tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, 
     int hf = host_rflags((int)m->dwFlags) & ~MSG_WAITALL;
     if (ov) {
         if (!bufs_ok(m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;   /* bug: unchecked, unlike WSARecvFrom */
-        sock_op *op = new_op(r.o.get(), ov, cb);
-        op->kind = OP_RECV; op->flags = hf;
-        set_bufs(op, m->lpBuffers, m->dwBufferCount);
-        op->from = name; op->fromlen = namelen;
-        op->msg = m;
-        return submit(r.s, op, true, recvd);
+        return submit_recv_ov(r.o.get(), r.s, m->lpBuffers, m->dwBufferCount, hf, name, namelen, m, ov, cb, recvd);
     }
     iov_list v; if (!v.set(m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;
     sockaddr_storage ss; alignas(16) char cbuf[512];
@@ -1074,21 +1075,18 @@ WINAPI int tt_ws2::tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent,
 {
     if (!m || !user_readable(m, sizeof *m)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     sref r; if (!r.get(h)) return SOCKET_ERROR;
-    std::vector<char> ctl;
-    if (m->Control.buf && m->Control.len && !ctl_from_win(m, ctl)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    alignas(16) char ctl_stk[256];
+    std::vector<char> ctl_heap;
+    const char *ctl_data = nullptr; size_t ctl_len = 0;
+    if (m->Control.buf && m->Control.len && !ctl_from_win_buf(m, ctl_stk, sizeof ctl_stk, ctl_heap, &ctl_data, &ctl_len)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     sockaddr_storage ss; socklen_t tl = 0;
     if (m->name && m->namelen) { tl = addr_in(m->name, m->namelen, &ss); if (!tl) return fault(); }
     if (ov) {
         if (!bufs_ok(m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;   /* bug: unchecked, unlike WSASendTo */
-        sock_op *op = new_op(r.o.get(), ov, cb);
-        op->kind = OP_SEND; op->flags = (int)(flags & 1);
-        set_bufs(op, m->lpBuffers, m->dwBufferCount);
-        if (tl) { op->to = ss; op->tolen = tl; }
-        op->ctl = std::move(ctl);
-        return submit(r.s, op, false, sent);
+        return submit_send_ov(r.o.get(), r.s, m->lpBuffers, m->dwBufferCount, (int)(flags & 1), tl ? &ss : nullptr, tl, ctl_data, ctl_len, ov, cb, sent);
     }
     iov_list v; if (!v.set(m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;
-    ssize_t k = do_sendmsg(r, v.p, (int)m->dwBufferCount, tl ? (sockaddr *)&ss : nullptr, tl, (int)flags, &ctl);
+    ssize_t k = do_sendmsg_raw(r, v.p, (int)m->dwBufferCount, tl ? (sockaddr *)&ss : nullptr, tl, (int)flags, ctl_data, ctl_len);
     if (k < 0) return fail();
     if (sent) *sent = (DWORD)k;
     return 0;
