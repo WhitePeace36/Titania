@@ -2611,7 +2611,7 @@ typedef struct MockD3DSurf {
     LONG refs;
     D3DSURFACE_DESC desc;
     INT pitch;
-    BYTE pixels[32 * 4];   /* 4x3 ARGB32 at padded pitch=32 */
+    BYTE pixels[256];   /* enough for 4x3 ARGB32 (pitch=32) and 4x4 IMC2/IMC4/NV11 (pitch=16) */
     int locked;
     int lock_calls;
     int unlock_calls;
@@ -2679,6 +2679,48 @@ static const MockD3DSurfVtbl mock_d3dsurf_vtbl = {
     mock_d3dsurf_setprio, mock_d3dsurf_getprio, mock_d3dsurf_preload, mock_d3dsurf_gettype,
     mock_d3dsurf_getcont, mock_d3dsurf_getdesc, mock_d3dsurf_lockrect, mock_d3dsurf_unlockrect,
     mock_d3dsurf_getdc, mock_d3dsurf_reldc
+};
+
+/* Custom IMF2DBuffer2 target for testing Copy2DTo bounds/length/negative-pitch guards */
+typedef struct Mock2DDst {
+    IMF2DBuffer2Vtbl *lpVtbl;
+    LONG refs;
+    DWORD contig_len;
+    BYTE *scan0;
+    LONG pitch;
+    BYTE *start;
+    DWORD lock_len;
+    int unlocked;
+} Mock2DDst;
+
+static HRESULT WINAPI m2d_qi(IMF2DBuffer2 *s, REFIID r, void **o)
+{
+    if (!o) return E_POINTER;
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IMF2DBuffer) || IsEqualIID(r, &IID_IMF2DBuffer2)) {
+        *o = s; InterlockedIncrement(&((Mock2DDst *)s)->refs); return S_OK;
+    }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI m2d_addref(IMF2DBuffer2 *s) { return (ULONG)InterlockedIncrement(&((Mock2DDst *)s)->refs); }
+static ULONG WINAPI m2d_release(IMF2DBuffer2 *s) { return (ULONG)InterlockedDecrement(&((Mock2DDst *)s)->refs); }
+static HRESULT WINAPI m2d_lock2d(IMF2DBuffer2 *s, BYTE **p, LONG *pitch) { (void)s;(void)p;(void)pitch; return E_NOTIMPL; }
+static HRESULT WINAPI m2d_unlock2d(IMF2DBuffer2 *s) { ((Mock2DDst *)s)->unlocked++; return S_OK; }
+static HRESULT WINAPI m2d_getscan(IMF2DBuffer2 *s, BYTE **p, LONG *pitch) { (void)s;(void)p;(void)pitch; return E_NOTIMPL; }
+static HRESULT WINAPI m2d_iscontig(IMF2DBuffer2 *s, BOOL *c) { (void)s; *c = FALSE; return S_OK; }
+static HRESULT WINAPI m2d_getclen(IMF2DBuffer2 *s, DWORD *n) { *n = ((Mock2DDst *)s)->contig_len; return S_OK; }
+static HRESULT WINAPI m2d_copyto(IMF2DBuffer2 *s, BYTE *d, DWORD n) { (void)s;(void)d;(void)n; return E_NOTIMPL; }
+static HRESULT WINAPI m2d_copyfrom(IMF2DBuffer2 *s, const BYTE *d, DWORD n) { (void)s;(void)d;(void)n; return E_NOTIMPL; }
+static HRESULT WINAPI m2d_lock2dsize(IMF2DBuffer2 *s, MF2DBuffer_LockFlags f, BYTE **scan0, LONG *pitch, BYTE **start, DWORD *len)
+{
+    Mock2DDst *m = (Mock2DDst *)s;
+    (void)f;
+    *scan0 = m->scan0; *pitch = m->pitch; *start = m->start; *len = m->lock_len;
+    return S_OK;
+}
+static HRESULT WINAPI m2d_copy2dto(IMF2DBuffer2 *s, IMF2DBuffer2 *d) { (void)s;(void)d; return E_NOTIMPL; }
+static IMF2DBuffer2Vtbl mock_2d_dst_vtbl = {
+    m2d_qi, m2d_addref, m2d_release, m2d_lock2d, m2d_unlock2d, m2d_getscan,
+    m2d_iscontig, m2d_getclen, m2d_copyto, m2d_copyfrom, m2d_lock2dsize, m2d_copy2dto
 };
 
 typedef struct WrapReadCb {
@@ -2999,7 +3041,7 @@ static void test_mfplat_parity(void)
             CHECK(IMFMediaType_GetUINT64(mt, &MF_MT_FRAME_SIZE, &fs) == S_OK && fs == ((UINT64)80 << 32 | 60));
             CHECK(IMFMediaType_Release(mt) == 0);
 
-            /* FORMAT_WaveFormatEx directly (including unaligned buffer) */
+            /* FORMAT_WaveFormatEx directly (including unaligned PCM & IEEE_FLOAT buffers) */
             WAVEFORMATEX wfx = { WAVE_FORMAT_PCM, 2, 44100, 176400, 4, 16, 0 };
             BYTE unaligned_wfx[sizeof(WAVEFORMATEX) + 3];
             memcpy(unaligned_wfx + 1, &wfx, sizeof wfx);
@@ -3009,6 +3051,34 @@ static void test_mfplat_parity(void)
             CHECK(IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate) == S_OK && rate == 44100);
             CHECK(IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_NUM_CHANNELS, &ch) == S_OK && ch == 2);
             CHECK(IMFMediaType_Release(mt) == 0);
+
+            WAVEFORMATEX wfx_flt = { WAVE_FORMAT_IEEE_FLOAT, 2, 48000, 384000, 8, 32, 0 };
+            memcpy(unaligned_wfx + 1, &wfx_flt, sizeof wfx_flt);
+            CHECK(pFromRepr(FORMAT_WaveFormatEx, unaligned_wfx + 1, &mt) == S_OK && mt);
+            CHECK(IMFMediaType_GetGUID(mt, &MF_MT_SUBTYPE, &g) == S_OK && IsEqualGUID(&g, &MFAudioFormat_Float));
+            CHECK(IMFMediaType_Release(mt) == 0);
+
+            /* FORMAT_MFVideoFormat directly at unaligned (+1) offset + invalid size bounds */
+            {
+                static const GUID FORMAT_MFVideoFormat_t = { 0xaed4ab2d, 0x7326, 0x43cb, { 0x94, 0x64, 0xc8, 0x79, 0xca, 0xb9, 0xc4, 0x3d } };
+                MFVIDEOFORMAT vf = { 0 };
+                vf.dwSize = sizeof vf;
+                vf.videoInfo.dwWidth = 40; vf.videoInfo.dwHeight = 20;
+                vf.guidFormat = MFVideoFormat_ARGB32;
+                vf.surfaceInfo.Format = D3DFMT_A8R8G8B8;
+                BYTE unaligned_vf[sizeof(MFVIDEOFORMAT) + 3];
+                memcpy(unaligned_vf + 1, &vf, sizeof vf);
+                CHECK(pFromRepr(FORMAT_MFVideoFormat_t, unaligned_vf + 1, &mt) == S_OK && mt);
+                CHECK(IMFMediaType_GetGUID(mt, &MF_MT_SUBTYPE, &g) == S_OK && IsEqualGUID(&g, &MFVideoFormat_ARGB32));
+                CHECK(IMFMediaType_GetUINT64(mt, &MF_MT_FRAME_SIZE, &fs) == S_OK && fs == ((UINT64)40 << 32 | 20));
+                CHECK(IMFMediaType_Release(mt) == 0);
+                vf.dwSize = 8;
+                mt = (IMFMediaType *)1;
+                CHECK(pFromRepr(FORMAT_MFVideoFormat_t, &vf, &mt) == E_INVALIDARG && !mt);
+                vf.dwSize = 0x10000000u;
+                mt = (IMFMediaType *)1;
+                CHECK(pFromRepr(FORMAT_MFVideoFormat_t, &vf, &mt) == E_INVALIDARG && !mt);
+            }
         }
     }
 
@@ -3220,7 +3290,7 @@ static void test_mfplat_parity(void)
             IMF2DBuffer2_Release(b2d);
             CHECK(IMFMediaBuffer_Release(buf) == 0 && surf.refs == 1);
 
-            /* Bottom-up linear via evr.dll export */
+            /* Bottom-up linear via evr.dll export: Lock/Unlock AND ContiguousCopyTo/From honor fBottomUpWhenLinear */
             memset(surf.pixels + 0 * 32, 0x11, 16);
             memset(surf.pixels + 1 * 32, 0x22, 16);
             memset(surf.pixels + 2 * 32, 0x33, 16);
@@ -3229,7 +3299,113 @@ static void test_mfplat_parity(void)
             CHECK(p[0] == 0x33 && p[16] == 0x22 && p[32] == 0x11);
             p[0] = 0xAA;
             CHECK(IMFMediaBuffer_Unlock(buf) == S_OK && surf.pixels[2 * 32] == 0xAA);
+            /* ContiguousCopyTo / ContiguousCopyFrom must match bottom-up linear order (High #2) */
+            CHECK(IMFMediaBuffer_QueryInterface(buf, &IID_IMF2DBuffer2, (void **)&b2d) == S_OK && b2d);
+            memset(dst48, 0, sizeof dst48);
+            CHECK(IMF2DBuffer2_ContiguousCopyTo(b2d, dst48, 48) == S_OK);
+            CHECK(dst48[0] == 0xAA && dst48[1] == 0x33 && dst48[16] == 0x22 && dst48[32] == 0x11);
+            memset(src48 + 0, 0xA1, 16); memset(src48 + 16, 0xB2, 16); memset(src48 + 32, 0xC3, 16);
+            CHECK(IMF2DBuffer2_ContiguousCopyFrom(b2d, src48, 48) == S_OK);
+            CHECK(surf.pixels[0 * 32] == 0xC3 && surf.pixels[1 * 32] == 0xB2 && surf.pixels[2 * 32] == 0xA1);
+
+            /* Copy2DTo bounds/length/negative-pitch guards (High #3) */
+            {
+                BYTE guard_mem[128];
+                memset(guard_mem, 0x55, sizeof guard_mem);
+                Mock2DDst mdst = { &mock_2d_dst_vtbl, 1, 48, guard_mem, 64, guard_mem, 64, 0 };
+                /* Positive pitch needs 64*3 = 192 > lock_len 64 -> rejected, no write */
+                CHECK(IMF2DBuffer2_Copy2DTo(b2d, (IMF2DBuffer2 *)&mdst) == E_INVALIDARG && mdst.unlocked == 1 && guard_mem[0] == 0x55);
+                /* Negative pitch INT_MIN -> rejected */
+                mdst.pitch = (LONG)0x80000000L; mdst.scan0 = guard_mem + 64; mdst.lock_len = 128;
+                CHECK(IMF2DBuffer2_Copy2DTo(b2d, (IMF2DBuffer2 *)&mdst) == E_INVALIDARG);
+                /* Negative pitch with scan0 too close to start -> rejected */
+                mdst.pitch = -32; mdst.scan0 = guard_mem + 32; mdst.lock_len = 128;
+                CHECK(IMF2DBuffer2_Copy2DTo(b2d, (IMF2DBuffer2 *)&mdst) == E_INVALIDARG);
+                /* Negative pitch with scan0 + width > lock_len -> rejected */
+                mdst.pitch = -32; mdst.scan0 = guard_mem + 64; mdst.lock_len = 70;
+                CHECK(IMF2DBuffer2_Copy2DTo(b2d, (IMF2DBuffer2 *)&mdst) == E_INVALIDARG);
+                /* Valid bottom-up Buffer2D destination -> succeeds and preserves row order */
+                IMFMediaBuffer *bu2 = NULL; IMF2DBuffer2 *bu2d = NULL;
+                CHECK(MFCreate2DMediaBuffer(4, 3, D3DFMT_A8R8G8B8, TRUE, &bu2) == S_OK && bu2);
+                CHECK(IMFMediaBuffer_QueryInterface(bu2, &IID_IMF2DBuffer2, (void **)&bu2d) == S_OK && bu2d);
+                CHECK(IMF2DBuffer2_Copy2DTo(b2d, bu2d) == S_OK);
+                BYTE *bs0 = NULL; LONG bp = 0;
+                CHECK(IMF2DBuffer2_Lock2D(bu2d, &bs0, &bp) == S_OK && bp < 0);
+                CHECK(bs0[0] == 0xC3 && bs0[bp] == 0xB2 && bs0[2 * bp] == 0xA1);
+                IMF2DBuffer2_Unlock2D(bu2d);
+                IMF2DBuffer2_Release(bu2d); IMFMediaBuffer_Release(bu2);
+            }
+            IMF2DBuffer2_Release(b2d);
             CHECK(IMFMediaBuffer_Release(buf) == 0 && surf.refs == 1 && !surf.locked);
+
+            /* High #1: stride 32-bit wrap, uint64_t overflow, >INT_MAX stride, bad pitch */
+            {
+                MockD3DSurf ov = surf;
+                ov.refs = 1; ov.locked = 0;
+                /* 0x40000001 * 4 == 0x100000004 (previously wrapped to 4) */
+                ov.desc.Format = D3DFMT_A8R8G8B8; ov.desc.Width = 0x40000001u; ov.desc.Height = 1;
+                buf = (IMFMediaBuffer *)1;
+                CHECK(pDxBufMf(&IID_IDirect3DSurface9_t, (IUnknown *)&ov, FALSE, &buf) == E_INVALIDARG && !buf && ov.refs == 1);
+                /* NV12 0x80000000 x 0xAAAAAAAB (previously wrapped uint64_t * 3 / 2) */
+                ov.desc.Format = MAKEFOURCC('N','V','1','2'); ov.desc.Width = 0x80000000u; ov.desc.Height = 0xAAAAAAABu;
+                buf = (IMFMediaBuffer *)1;
+                CHECK(pDxBufMf(&IID_IDirect3DSurface9_t, (IUnknown *)&ov, FALSE, &buf) == E_INVALIDARG && !buf && ov.refs == 1);
+                /* Stride > INT_MAX with Height == 1 */
+                ov.desc.Format = MAKEFOURCC('N','V','1','2'); ov.desc.Width = 0x80000000u; ov.desc.Height = 1;
+                buf = (IMFMediaBuffer *)1;
+                CHECK(pDxBufMf(&IID_IDirect3DSurface9_t, (IUnknown *)&ov, FALSE, &buf) == E_INVALIDARG && !buf && ov.refs == 1);
+                /* IMC1 base * 2 overflow */
+                ov.desc.Format = MAKEFOURCC('I','M','C','1'); ov.desc.Width = 0x40000000u; ov.desc.Height = 4;
+                buf = (IMFMediaBuffer *)1;
+                CHECK(pDxBufMf(&IID_IDirect3DSurface9_t, (IUnknown *)&ov, FALSE, &buf) == E_INVALIDARG && !buf && ov.refs == 1);
+                /* Negative/tiny pitch rejected on Lock / ContiguousCopyTo */
+                ov.desc.Format = D3DFMT_A8R8G8B8; ov.desc.Width = 4; ov.desc.Height = 3; ov.pitch = 4;
+                CHECK(pDxBufMf(&IID_IDirect3DSurface9_t, (IUnknown *)&ov, FALSE, &buf) == S_OK && buf);
+                CHECK(IMFMediaBuffer_Lock(buf, &p, NULL, NULL) == E_FAIL && !ov.locked);
+                CHECK(IMFMediaBuffer_Release(buf) == 0 && ov.refs == 1);
+            }
+
+            /* Medium #4: IMC2, IMC4, NV11 chroma layout with padded pitch != width, plus YUV negative-pitch Copy2DTo rejection */
+            {
+                const DWORD fmts[3] = { MAKEFOURCC('I','M','C','2'), MAKEFOURCC('I','M','C','4'), MAKEFOURCC('N','V','1','1') };
+                for (int f = 0; f < 3; f++) {
+                    MockD3DSurf ys;
+                    memset(&ys, 0, sizeof ys);
+                    ys.lpVtbl = &mock_d3dsurf_vtbl;
+                    ys.refs = 1;
+                    ys.desc.Format = fmts[f];
+                    ys.desc.Width = 4;
+                    ys.desc.Height = 4;
+                    ys.pitch = 16;   /* Y: 4 rows of 4 bytes at pitch 16 (64B); chroma: 4 half-rows of 2 bytes at pitch/2=8 */
+                    memset(ys.pixels, 0xEE, sizeof ys.pixels);   /* sentinel padding */
+                    for (int r = 0; r < 4; r++)
+                        for (int c = 0; c < 4; c++) ys.pixels[r * 16 + c] = (BYTE)(0x10 + r * 4 + c);
+                    for (int r = 0; r < 4; r++) {
+                        ys.pixels[64 + r * 8 + 0] = (BYTE)(0x80 + r * 2 + 0);
+                        ys.pixels[64 + r * 8 + 1] = (BYTE)(0x80 + r * 2 + 1);
+                    }
+                    CHECK(pDxBufMf(&IID_IDirect3DSurface9_t, (IUnknown *)&ys, FALSE, &buf) == S_OK && buf);
+                    BYTE lin[24] = { 0 };
+                    CHECK(IMFMediaBuffer_QueryInterface(buf, &IID_IMF2DBuffer2, (void **)&b2d) == S_OK && b2d);
+                    CHECK(IMF2DBuffer2_ContiguousCopyTo(b2d, lin, 24) == S_OK);
+                    for (int i = 0; i < 16; i++) CHECK(lin[i] == (BYTE)(0x10 + i));
+                    for (int i = 0; i < 8; i++) CHECK(lin[16 + i] == (BYTE)(0x80 + i));
+                    /* Write back modified chroma and verify padding untouched */
+                    for (int i = 0; i < 8; i++) lin[16 + i] = (BYTE)(0xC0 + i);
+                    CHECK(IMF2DBuffer2_ContiguousCopyFrom(b2d, lin, 24) == S_OK);
+                    for (int r = 0; r < 4; r++) {
+                        CHECK(ys.pixels[64 + r * 8 + 0] == (BYTE)(0xC0 + r * 2 + 0));
+                        CHECK(ys.pixels[64 + r * 8 + 1] == (BYTE)(0xC0 + r * 2 + 1));
+                        CHECK(ys.pixels[64 + r * 8 + 2] == 0xEE);
+                    }
+                    /* Negative-pitch Copy2DTo rejected for multi-plane YUV */
+                    BYTE tmpbuf[128];
+                    Mock2DDst ydst = { &mock_2d_dst_vtbl, 1, 24, tmpbuf + 64, -16, tmpbuf, 128, 0 };
+                    CHECK(IMF2DBuffer2_Copy2DTo(b2d, (IMF2DBuffer2 *)&ydst) == E_INVALIDARG);
+                    IMF2DBuffer2_Release(b2d);
+                    CHECK(IMFMediaBuffer_Release(buf) == 0 && ys.refs == 1);
+                }
+            }
         }
     }
 

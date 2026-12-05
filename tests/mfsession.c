@@ -1847,6 +1847,64 @@ typedef struct QMTestVtbl {
 } QMTestVtbl;
 typedef struct QMTest { const QMTestVtbl *lpVtbl; } QMTest;
 
+/* Callback that re-enters SampleCopierMFT during tracked-sample release (Medium #5 deadlock test) */
+typedef struct ReenterCopierCb {
+    IMFAsyncCallbackVtbl *lpVtbl;
+    LONG refs;
+    IMFTransform *mft;
+    HANDLE done_evt;
+    int sync_called;
+    HRESULT sync_hr;
+    int async_called;
+    HRESULT async_hr;
+} ReenterCopierCb;
+
+static HRESULT WINAPI rcb_qi(IMFAsyncCallback *s, REFIID r, void **o)
+{
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IMFAsyncCallback)) { *o = s; IMFAsyncCallback_AddRef(s); return S_OK; }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI rcb_addref(IMFAsyncCallback *s) { return (ULONG)InterlockedIncrement(&((ReenterCopierCb *)s)->refs); }
+static ULONG WINAPI rcb_release(IMFAsyncCallback *s)
+{
+    ReenterCopierCb *c = (ReenterCopierCb *)s;
+    ULONG n = (ULONG)InterlockedDecrement(&c->refs);
+    if (!n) {
+        if (c->done_evt) CloseHandle(c->done_evt);
+        free(c);
+    }
+    return n;
+}
+static HRESULT WINAPI rcb_params(IMFAsyncCallback *s, DWORD *f, DWORD *q)
+{
+    ReenterCopierCb *c = (ReenterCopierCb *)s;
+    DWORD fl = 0;
+    /* Invoked synchronously inside IMFSample::Release; deadlocks if SampleCopierMFT holds its mutex. */
+    c->sync_hr = IMFTransform_GetOutputStatus(c->mft, &fl);
+    c->sync_called++;
+    *f = 0; *q = MFASYNC_CALLBACK_QUEUE_STANDARD;
+    return S_OK;
+}
+static HRESULT WINAPI rcb_invoke(IMFAsyncCallback *s, IMFAsyncResult *r)
+{
+    ReenterCopierCb *c = (ReenterCopierCb *)s;
+    (void)r;
+    DWORD fl = 0;
+    c->async_hr = IMFTransform_GetOutputStatus(c->mft, &fl);
+    c->async_called++;
+    if (c->done_evt) SetEvent(c->done_evt);
+    return S_OK;
+}
+static IMFAsyncCallbackVtbl reenter_cb_vtbl = { rcb_qi, rcb_addref, rcb_release, rcb_params, rcb_invoke };
+
+typedef struct TrackedSampleVtbl_t {
+    HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(void *);
+    ULONG   (WINAPI *Release)(void *);
+    HRESULT (WINAPI *SetAllocator)(void *, IMFAsyncCallback *, IUnknown *);
+} TrackedSampleVtbl_t;
+typedef struct TrackedSample_t { const TrackedSampleVtbl_t *lpVtbl; } TrackedSample_t;
+
 static void test_mf_parity(void)
 {
     HMODULE hmf = GetModuleHandleW(L"mf.dll");
@@ -1875,7 +1933,8 @@ static void test_mf_parity(void)
             CHECK(IMFMediaTypeHandler_SetCurrentMediaType(h, mt) == S_OK);
             CHECK(IMFMediaTypeHandler_GetMediaTypeByIndex(h, 0, &mt2) == S_OK && mt2 == mt);
             IMFMediaType_Release(mt2);
-            CHECK(IMFMediaTypeHandler_GetMediaTypeByIndex(h, 1, &mt2) == MF_E_NO_MORE_TYPES);
+            mt2 = (IMFMediaType *)1;
+            CHECK(IMFMediaTypeHandler_GetMediaTypeByIndex(h, 1, &mt2) == MF_E_NO_MORE_TYPES && !mt2);
             CHECK(IMFMediaTypeHandler_GetMajorType(h, &g) == MF_E_ATTRIBUTENOTFOUND);
             CHECK(IMFMediaTypeHandler_IsMediaTypeSupported(h, NULL, NULL) == E_INVALIDARG);
 
@@ -1980,6 +2039,61 @@ static void test_mf_parity(void)
             CHECK(IMFTransform_ProcessMessage(mft, MFT_MESSAGE_COMMAND_FLUSH, 0) == S_OK);
             CHECK(IMFTransform_ProcessOutput(mft, 0, 1, &odb, &status) == MF_E_TRANSFORM_NEED_MORE_INPUT);
 
+            /* Medium #6: ProcessOutput n != 1, dwStreamID != 0, and self-copy (dst == in_s) preserves attributes */
+            CHECK(IMFTransform_ProcessInput(mft, 0, in_s, 0) == S_OK);
+            CHECK(IMFTransform_ProcessOutput(mft, 0, 0, &odb, &status) == E_INVALIDARG);
+            CHECK(IMFTransform_ProcessOutput(mft, 0, 2, &odb, &status) == E_INVALIDARG);
+            MFT_OUTPUT_DATA_BUFFER bad_id = { 1, out_s, 0, NULL };
+            CHECK(IMFTransform_ProcessOutput(mft, 0, 1, &bad_id, &status) == MF_E_INVALIDSTREAMNUMBER);
+            MFT_OUTPUT_DATA_BUFFER self_odb = { 0, in_s, 0, NULL };
+            CHECK(IMFTransform_ProcessOutput(mft, 0, 1, &self_odb, &status) == S_OK);
+            cp = 0;
+            CHECK(IMFSample_GetUINT32(in_s, &MFSampleExtension_CleanPoint_t, &cp) == S_OK && cp == 1);
+
+            /* Medium #5: tracked sample release callback re-entering SampleCopierMFT during Flush and ProcessOutput does not deadlock */
+            {
+                HMODULE hmfp = GetModuleHandleW(L"mfplat.dll");
+                HRESULT (WINAPI *pTracked)(TrackedSample_t **) = hmfp ? (void *)GetProcAddress(hmfp, "MFCreateTrackedSample") : NULL;
+                if (pTracked) {
+                    for (int pass = 0; pass < 2; pass++) {
+                        TrackedSample_t *ts_obj = NULL; IMFSample *ts_smp = NULL;
+                        CHECK(pTracked(&ts_obj) == S_OK && ts_obj);
+                        if (ts_obj) {
+                            CHECK(ts_obj->lpVtbl->QueryInterface(ts_obj, &IID_IMFSample, (void **)&ts_smp) == S_OK && ts_smp);
+                            ReenterCopierCb *rcb = (ReenterCopierCb *)calloc(1, sizeof *rcb);
+                            CHECK(rcb != NULL);
+                            if (rcb && ts_smp) {
+                                rcb->lpVtbl = &reenter_cb_vtbl;
+                                rcb->refs = 1;
+                                rcb->mft = mft;
+                                rcb->done_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
+                                rcb->sync_hr = E_FAIL;
+                                rcb->async_hr = E_FAIL;
+                                CHECK(ts_obj->lpVtbl->SetAllocator(ts_obj, (IMFAsyncCallback *)rcb, NULL) == S_OK);
+                                ts_obj->lpVtbl->Release(ts_obj);
+                                CHECK(IMFTransform_ProcessInput(mft, 0, ts_smp, 0) == S_OK);
+                                /* Drop our ref so copier holds the last ref; Flush/ProcessOutput releases it and fires callback */
+                                IMFSample_Release(ts_smp);
+                                if (pass == 0) {
+                                    CHECK(IMFTransform_ProcessMessage(mft, MFT_MESSAGE_COMMAND_FLUSH, 0) == S_OK);
+                                } else {
+                                    MFT_OUTPUT_DATA_BUFFER t_odb = { 0, out_s, 0, NULL };
+                                    CHECK(IMFTransform_ProcessOutput(mft, 0, 1, &t_odb, &status) == S_OK);
+                                }
+                                CHECK(WaitForSingleObject(rcb->done_evt, 5000) == WAIT_OBJECT_0);
+                                CHECK(rcb->sync_called == 1 && rcb->sync_hr == S_OK);
+                                CHECK(rcb->async_called == 1 && rcb->async_hr == S_OK);
+                                rcb->lpVtbl->Release((IMFAsyncCallback *)rcb);
+                            } else {
+                                if (ts_smp) IMFSample_Release(ts_smp);
+                                ts_obj->lpVtbl->Release(ts_obj);
+                                free(rcb);
+                            }
+                        }
+                    }
+                }
+            }
+
             /* Audio PCM roundtrip copy */
             CHECK(IMFTransform_SetInputType(mft, 0, amt, 0) == S_OK);
             CHECK(IMFTransform_SetOutputType(mft, 0, amt, 0) == S_OK);
@@ -2016,6 +2130,7 @@ static void test_mf_parity(void)
 
             CHECK(qm->lpVtbl->NotifyTopology(qm, topo) == S_OK);
             CHECK(qm->lpVtbl->NotifyPresentationClock(qm, clock) == S_OK);
+            CHECK(qm->lpVtbl->NotifyPresentationClock(qm, clock) == S_OK);   /* same-clock idempotent (Low #12) */
             CHECK(qm->lpVtbl->NotifyProcessInput(qm, NULL, 0, NULL) == S_OK);
             CHECK(qm->lpVtbl->NotifyProcessOutput(qm, NULL, 0, NULL) == S_OK);
             CHECK(qm->lpVtbl->NotifyQualityEvent(qm, NULL, NULL) == E_POINTER);
@@ -2102,6 +2217,14 @@ static void test_mf_parity(void)
             CHECK(pTranscode(&GUID_NULL, 0, NULL, &col) == MF_E_TRANSCODE_NO_MATCHING_ENCODER && !col);
             col = (IMFCollection *)1;
             CHECK(pTranscode(&MFVideoFormat_H264, 0, NULL, &col) == MF_E_TRANSCODE_NO_MATCHING_ENCODER && !col);
+            /* Medium #7: flags excluding MFT_ENUM_FLAG_SYNCMFT do not fall back to software types */
+            col = (IMFCollection *)1;
+            CHECK(pTranscode(&MFAudioFormat_AAC, MFT_ENUM_FLAG_HARDWARE, NULL, &col) == MF_E_TRANSCODE_NO_MATCHING_ENCODER && !col);
+            col = (IMFCollection *)1;
+            CHECK(pTranscode(&MFAudioFormat_PCM, MFT_ENUM_FLAG_ASYNCMFT, NULL, &col) == MF_E_TRANSCODE_NO_MATCHING_ENCODER && !col);
+            col = NULL;
+            CHECK(pTranscode(&MFAudioFormat_AAC, MFT_ENUM_FLAG_SYNCMFT, NULL, &col) == S_OK && col);
+            if (col) IMFCollection_Release(col);
 
             const GUID *subs[4] = { &MFAudioFormat_AAC, &MFAudioFormat_MP3, &MFAudioFormat_PCM, &MFAudioFormat_WMAudioV8_t };
             for (int i = 0; i < 4; i++) {
