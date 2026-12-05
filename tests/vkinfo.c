@@ -493,11 +493,18 @@ static void test_multi_device_dispatch_pair(VkInstance inst, VkPhysicalDevice pd
     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, 1, &qci, 0, NULL, 0, NULL, NULL };
     VkDevice d0 = VK_NULL_HANDLE, d1 = VK_NULL_HANDLE;
     if (vkCreateDevice(pd0, &dci, NULL, &d0) != VK_SUCCESS) return;
+    /* Pin vkDeviceWaitIdle to d0's direct ICD pointer BEFORE creating d1, then invoke it on d1
+     * via vkGetInstanceProcAddr without calling vkGetDeviceProcAddr(d1, "vkDeviceWaitIdle") first
+     * (H1 regression: vkCreateDevice must detect a second ICD and downgrade DEV_DIRECT pointers). */
+    PFN_vkDeviceWaitIdle dwi0 = (PFN_vkDeviceWaitIdle)vkGetDeviceProcAddr(d0, "vkDeviceWaitIdle");
+    CHECKT(dwi0 != NULL && dwi0(d0) == VK_SUCCESS);
     if (vkCreateDevice(pd1, &dci, NULL, &d1) != VK_SUCCESS) {
         PFN_vkDestroyDevice dd0 = (PFN_vkDestroyDevice)vkGetDeviceProcAddr(d0, "vkDestroyDevice");
         if (dd0) dd0(d0, NULL);
         return;
     }
+    PFN_vkDeviceWaitIdle dwi_inst = (PFN_vkDeviceWaitIdle)gipa(inst, "vkDeviceWaitIdle");
+    CHECKT(dwi_inst != NULL && dwi_inst(d1) == VK_SUCCESS);
     PFN_vkCreateDescriptorPool cdp0 = (PFN_vkCreateDescriptorPool)vkGetDeviceProcAddr(d0, "vkCreateDescriptorPool");
     PFN_vkCreateDescriptorPool cdp1 = (PFN_vkCreateDescriptorPool)vkGetDeviceProcAddr(d1, "vkCreateDescriptorPool");
     PFN_vkCreateDescriptorSetLayout cdsl0 = (PFN_vkCreateDescriptorSetLayout)vkGetDeviceProcAddr(d0, "vkCreateDescriptorSetLayout");

@@ -64,7 +64,8 @@ static std::vector<dev_fn_entry> *dev_fns(void)
 static uint8_t dev_state[TT_VK_NFUNCS];
 static void *dev_direct_fn[TT_VK_NFUNCS];
 static dev_disp_cache dev_cache[TT_VK_NFUNCS];
-static void *first_icd_probe;
+static void *first_icd_probe[2];
+static bool have_icd_probe;
 static bool multi_icd_process;
 static int live_devices;
 
@@ -144,15 +145,21 @@ static void dev_dispatch_register(VkDevice dev)
 {
     if (!dev) return;
     PFN_vkGetDeviceProcAddr real_gdpa = __atomic_load_n(&tt_real_vkGetDeviceProcAddr, __ATOMIC_ACQUIRE);
-    void *probe = real_gdpa ? (void *)real_gdpa(dev, "vkDestroyDevice") : NULL;
+    /* Probe non-loader-intercepted core Vulkan 1.0 commands (vkDestroyDevice is intercepted by
+     * libvulkan.so.1 and returns the identical loader trampoline for every ICD). */
+    void *p0 = real_gdpa ? (void *)real_gdpa(dev, "vkCmdDraw") : NULL;
+    void *p1 = real_gdpa ? (void *)real_gdpa(dev, "vkDeviceWaitIdle") : NULL;
     tt::ScopedLock l(vk_lock);
     live_devices++;
-    if (!first_icd_probe) {
-        first_icd_probe = probe;
+    if (!have_icd_probe) {
+        first_icd_probe[0] = p0;
+        first_icd_probe[1] = p1;
+        have_icd_probe = true;
         return;
     }
-    if (!probe || probe == first_icd_probe || multi_icd_process) return;
-    /* Second ICD detected: downgrade all currently pinned single-ICD pointers before returning dev */
+    if (multi_icd_process || (p0 == first_icd_probe[0] && p1 == first_icd_probe[1])) return;
+    /* Second ICD (or per-device specialized entrypoint) detected: downgrade all currently pinned
+     * single-ICD pointers before returning dev. */
     multi_icd_process = true;
     for (int i = 0; i < TT_VK_NFUNCS; i++)
         if (dev_state[i] == DEV_DIRECT) dev_downgrade_locked(i);
@@ -175,14 +182,15 @@ static void dev_dispatch_forget(VkDevice dev)
         }
     }
     if (live_devices > 0 && --live_devices == 0) {
-        first_icd_probe = NULL;
+        first_icd_probe[0] = first_icd_probe[1] = NULL;
+        have_icd_probe = false;
         multi_icd_process = false;
         for (int i = 0; i < TT_VK_NFUNCS; i++) {
             if (dev_state[i] == DEV_INIT) continue;
             dev_state[i] = DEV_INIT;
             dev_direct_fn[i] = NULL;
-            if (any_instance && tt_vk_funcs[i].level != 0) {
-                void *tramp = (void *)host_gipa(any_instance, tt_vk_funcs[i].name);
+            if (tt_vk_funcs[i].level != 0) {
+                void *tramp = find_loader_trampoline(tt_vk_funcs[i].name);
                 if (tramp) __atomic_store_n(tt_vk_funcs[i].real, tramp, __ATOMIC_RELEASE);
             }
         }
@@ -206,7 +214,8 @@ static void dev_dispatch_reset_all_locked(void)
             __atomic_store_n(&c->seq, s + 2, __ATOMIC_RELEASE);
         }
     }
-    first_icd_probe = NULL;
+    first_icd_probe[0] = first_icd_probe[1] = NULL;
+    have_icd_probe = false;
     multi_icd_process = false;
     live_devices = 0;
 }

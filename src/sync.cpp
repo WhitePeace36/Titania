@@ -1223,6 +1223,10 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                 if (!have_deadline) {
                     rel.tv_sec = (time_t)(timeout / 1000);
                     rel.tv_nsec = (long)(timeout % 1000) * 1000000L;
+                    ms_now(&deadline);
+                    deadline.tv_sec += rel.tv_sec; deadline.tv_nsec += rel.tv_nsec;
+                    if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
+                    have_deadline = true;
                 } else {
                     struct timespec now; ms_now(&now);
                     rel.tv_sec = deadline.tv_sec - now.tv_sec; rel.tv_nsec = deadline.tv_nsec - now.tv_nsec;
@@ -1232,33 +1236,13 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
                 prel = &rel;
             }
             if (poll && (!prel || rel.tv_sec > 0 || rel.tv_nsec > 100000000L)) {
-                if (timeout != INFINITE && !have_deadline) {
-                    ms_now(&deadline);
-                    deadline.tv_sec += timeout / 1000; deadline.tv_nsec += (timeout % 1000) * 1000000L;
-                    if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
-                    have_deadline = true;
-                }
                 rel.tv_sec = 0; rel.tv_nsec = 100000000L; prel = &rel; slice = true;
-            }
-            if (extra && timeout != INFINITE && !have_deadline) {
-                ms_now(&deadline);
-                deadline.tv_sec += timeout / 1000; deadline.tv_nsec += (timeout % 1000) * 1000000L;
-                if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
-                have_deadline = true;
             }
             __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
             int r = 0;
             if (__atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_PENDING) r = ms_futex_wait(&me->wake_seq, seq, prel);
             __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
-            if (timeout != INFINITE) {
-                if (!slice && r != 0 && ms_errno() == ETIMEDOUT) timed_out = true;
-                else if (!have_deadline && __atomic_load_n(&q.signaled, __ATOMIC_ACQUIRE) == Q_PENDING) {
-                    ms_now(&deadline);
-                    deadline.tv_sec += timeout / 1000; deadline.tv_nsec += (timeout % 1000) * 1000000L;
-                    if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
-                    have_deadline = true;
-                }
-            }
+            if (timeout != INFINITE && !slice && r != 0 && ms_errno() == ETIMEDOUT) timed_out = true;
             if (slice && !all) for (DWORD i = 0; i < count && q.signaled == Q_PENDING; i++) any_try(&q, i);
         }
         /* a signaller that claimed us is still publishing: a few instructions */
@@ -2730,25 +2714,25 @@ struct alignas(64) addr_bucket {
 };
 static addr_bucket addr_buckets[1024];
 
-static TT_AI void ablock(addr_bucket *b) { tt_nosuspend_enter(); lk(&b->lock); }
-static TT_AI void abunlock(addr_bucket *b)
+static TT_AI void ab_nosuspend_leave(void)
 {
-    unlk(&b->lock);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     if (--tt_nosuspend == 0 && tt_suspend_pending) ms_nosuspend_slow();
 }
+static TT_AI void ablock(addr_bucket *b) { tt_nosuspend_enter(); lk(&b->lock); }
+static TT_AI void abunlock(addr_bucket *b) { unlk(&b->lock); ab_nosuspend_leave(); }
 static TT_AI void addr_link(addr_bucket *b, addr_waiter *w)
 {
-    w->linked = true;
     w->next = NULL; w->prev = b->tail;
     if (b->tail) b->tail->next = w; else b->head = w;
     b->tail = w;
+    __atomic_store_n(&w->linked, true, __ATOMIC_RELEASE);
 }
 static TT_AI void addr_unlink(addr_bucket *b, addr_waiter *w)
 {
     if (w->prev) w->prev->next = w->next; else b->head = w->next;
     if (w->next) w->next->prev = w->prev; else b->tail = w->prev;
-    w->linked = false;
+    __atomic_store_n(&w->linked, false, __ATOMIC_RELEASE);
 }
 static void addr_waiter_cancel(void *vp, void **outer_out)
 {
@@ -2814,11 +2798,14 @@ TT_COLD_FN static uintptr_t cold_wake_address_single(uintptr_t bp, uintptr_t ap)
         }
         break;
     }
-    abunlock(b);
+    /* Keep tt_nosuspend active across wake_addr_thread + tt_thread_unref so SuspendThread /
+     * TerminateThread cannot strand the unlinked waiter or leak t->refs (same invariant as ounlock). */
+    unlk(&b->lock);
     if (t) {
         wake_addr_thread(t);
         tt_thread_unref(t);
     }
+    ab_nosuspend_leave();
     return 0;
 }
 TT_COLD_FN static uintptr_t cold_wake_address_all(uintptr_t bp, uintptr_t ap)
@@ -2854,11 +2841,12 @@ TT_COLD_FN static uintptr_t cold_wake_address_all(uintptr_t bp, uintptr_t ap)
             }
             w = next;
         }
-        abunlock(b);
+        unlk(&b->lock);
         for (int i = 0; i < n; i++) {
             wake_addr_thread(wake[i]);
             tt_thread_unref(wake[i]);
         }
+        ab_nosuspend_leave();
         if (!more) break;
     }
     return 0;
@@ -2882,9 +2870,18 @@ static WINAPI __attribute__((noinline)) TT_NOSP bool wait_on_address_slow(volati
     w.woken = 0;
     w.linked = false;
 
+    /* Snapshot *cmp before taking b->lock (tt_nosuspend) so we never dereference cmp under the lock */
+    uint64_t cmp_val = 0;
+    switch (size) {
+    case 1: *(uint8_t *)&cmp_val = *(const uint8_t *)cmp; break;
+    case 2: *(uint16_t *)&cmp_val = *(const uint16_t *)cmp; break;
+    case 4: *(uint32_t *)&cmp_val = *(const uint32_t *)cmp; break;
+    default: cmp_val = *(const uint64_t *)cmp; break;
+    }
+
     ablock(b);
     __atomic_add_fetch(&b->count, 1, __ATOMIC_SEQ_CST);
-    if (addr_differs(addr, cmp, size)) {
+    if (addr_differs(addr, &cmp_val, size)) {
         __atomic_sub_fetch(&b->count, 1, __ATOMIC_RELAXED);
         abunlock(b);
         return true;
@@ -2914,6 +2911,10 @@ static WINAPI __attribute__((noinline)) TT_NOSP bool wait_on_address_slow(volati
         if (rel) {
             if (!have_deadline) {
                 rem = *rel;
+                ms_now(&deadline);
+                deadline.tv_sec += rem.tv_sec; deadline.tv_nsec += rem.tv_nsec;
+                if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
+                have_deadline = true;
             } else {
                 struct timespec now; ms_now(&now);
                 rem.tv_sec = deadline.tv_sec - now.tv_sec; rem.tv_nsec = deadline.tv_nsec - now.tv_nsec;
@@ -2935,15 +2936,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP bool wait_on_address_slow(volati
             else while (__atomic_load_n(&w.woken, __ATOMIC_ACQUIRE) == 1) __builtin_ia32_pause();
             return true;
         }
-        if (rel) {
-            if (r != 0 && ms_errno() == ETIMEDOUT) break;
-            if (!have_deadline) {
-                ms_now(&deadline);
-                deadline.tv_sec += rel->tv_sec; deadline.tv_nsec += rel->tv_nsec;
-                if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
-                have_deadline = true;
-            }
-        }
+        if (rel && r != 0 && ms_errno() == ETIMEDOUT) break;
     }
     ablock(b);
     bool woke = !w.linked;

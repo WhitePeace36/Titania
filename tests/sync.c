@@ -2222,6 +2222,14 @@ static DWORD WINAPI woa_term_waiter(void *p)
     LONG zero = 0;
     return WaitOnAddress(w, &zero, sizeof zero, INFINITE) ? 0 : 1;
 }
+static void CALLBACK woa_noop_apc(ULONG_PTR p) { (void)p; }
+static DWORD WINAPI woa_apc_nudger(void *p)
+{
+    HANDLE h = (HANDLE)p;
+    Sleep(100);
+    QueueUserAPC(woa_noop_apc, h, 0);
+    return 0;
+}
 static unsigned woa_bucket_idx(const void *a)
 {
 #ifdef _WIN64
@@ -2354,6 +2362,35 @@ static void test_wait_on_address_fifo_and_stress(void)
         SetEvent(e2);
         CHECK(WaitForMultipleObjects(2, hs, TRUE, 5000) == WAIT_OBJECT_0);
         CloseHandle(e1); CloseHandle(e2);
+    }
+
+    /* 6. Spurious wake_seq wakeup (QueueUserAPC during non-alertable timed wait) must NOT extend
+     * deadline to ~2x timeout in wait_core or WaitOnAddress (review 355 H2). */
+    {
+        HANDLE self_dup = NULL;
+        CHECK(DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self_dup, 0, FALSE, DUPLICATE_SAME_ACCESS));
+        if (self_dup) {
+            HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+            HANDLE nt = thread(woa_apc_nudger, self_dup);
+            DWORD t0 = GetTickCount();
+            CHECK(WaitForSingleObject(ev, 200) == WAIT_TIMEOUT);
+            DWORD dt = GetTickCount() - t0;
+            join(nt);
+            SleepEx(0, TRUE);   /* drain queued APC */
+            CHECK(dt >= 160 && dt < 270);
+            CloseHandle(ev);
+
+            volatile LONG w = 0;
+            LONG zero = 0;
+            nt = thread(woa_apc_nudger, self_dup);
+            t0 = GetTickCount();
+            CHECK(!WaitOnAddress(&w, &zero, sizeof zero, 200) && GetLastError() == ERROR_TIMEOUT);
+            dt = GetTickCount() - t0;
+            join(nt);
+            SleepEx(0, TRUE);   /* drain queued APC */
+            CHECK(dt >= 160 && dt < 270);
+            CloseHandle(self_dup);
+        }
     }
 }
 
