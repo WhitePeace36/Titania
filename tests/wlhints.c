@@ -1253,8 +1253,18 @@ static void test_proto_cursor(void)
     CHECK((constraints_until(cw, 5, 0, 3000) & 5) == 0);
     pump_for(100);
     expect("@cursor mode=custom after_unlock=1 committed_after_role=1 hx=2 hy=3 bad_order=0 premature_destroy=0");
-    /* rapid cursor updates: deferred wl_buffer release never destroys a busy buffer */
+    /* rapid cursor updates + immediate retirement of a re-attached cached buffer (A -> B -> A -> B -> DestroyCursor(A)):
+     * in-flight attach refcount must never prematurely destroy wl_buffer before all compositor releases arrive */
     for (int i = 0; i < 20; i++) SetCursor((i & 1) ? c2 : c4);
+    HCURSOR c5 = make_proto_cursor(0xFF00FFFF, 3, 5);
+    CHECK(c5 != NULL);
+    if (c5) {
+        SetCursor(c5);
+        SetCursor(c2);
+        SetCursor(c5);
+        SetCursor(c2);
+        CHECK(DestroyCursor(c5));
+    }
     pump_for(200);
     expect("@cursor mode=custom bad_order=0 premature_destroy=0");
     /* cleanup */
