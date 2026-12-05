@@ -545,7 +545,7 @@ HRESULT compile_hlsl47(const void *data, SIZE_T size, const char *file, const SH
 }
 bool is_sm4_non_exec_opcode(uint32_t op)
 {
-    if (op == 11 /* CUSTOMDATA */) return true;
+    if (op == 53 /* CUSTOMDATA */) return true;
     if (op >= 88 && op <= 106) return true;        /* DCL_RESOURCE .. DCL_GLOBAL_FLAGS */
     if (op >= 113 && op <= 116) return true;       /* HS_DECLS .. HS_JOIN_PHASE */
     if (op >= 143 && op <= 162) return true;       /* DCL_STREAM .. DCL_RESOURCE_STRUCTURED */
@@ -1011,18 +1011,19 @@ const char *sm4_opcode_name(uint32_t op)
     switch (op) {
     case 0: return "add"; case 1: return "and"; case 2: return "break"; case 3: return "breakc";
     case 4: return "call"; case 5: return "callc"; case 6: return "case"; case 7: return "continue";
-    case 8: return "continuec"; case 9: return "cut"; case 10: return "default"; case 11: return "customdata";
-    case 12: return "deriv_rtx"; case 13: return "deriv_rty"; case 14: return "discard"; case 15: return "div";
-    case 16: return "dp2"; case 17: return "dp3"; case 18: return "dp4"; case 19: return "else";
-    case 20: return "emit"; case 21: return "emitThenCut"; case 22: return "endif"; case 23: return "endloop";
-    case 24: return "endswitch"; case 25: return "eq"; case 26: return "exp"; case 27: return "frc";
-    case 28: return "ftoi"; case 29: return "ftou"; case 30: return "ge"; case 31: return "iadd";
-    case 32: return "if"; case 33: return "ieq"; case 34: return "ige"; case 35: return "ilt";
-    case 36: return "imad"; case 37: return "imax"; case 38: return "imin"; case 39: return "imul";
-    case 40: return "ine"; case 41: return "ineg"; case 42: return "ishl"; case 43: return "ishr";
-    case 44: return "itof"; case 45: return "label"; case 46: return "ld"; case 47: return "ld_ms";
-    case 48: return "log"; case 49: return "loop"; case 50: return "lt"; case 51: return "mad";
-    case 52: return "min"; case 53: return "max"; case 54: return "mov"; case 55: return "movc";
+    case 8: return "continuec"; case 9: return "cut"; case 10: return "default";
+    case 11: return "deriv_rtx"; case 12: return "deriv_rty"; case 13: return "discard"; case 14: return "div";
+    case 15: return "dp2"; case 16: return "dp3"; case 17: return "dp4"; case 18: return "else";
+    case 19: return "emit"; case 20: return "emitThenCut"; case 21: return "endif"; case 22: return "endloop";
+    case 23: return "endswitch"; case 24: return "eq"; case 25: return "exp"; case 26: return "frc";
+    case 27: return "ftoi"; case 28: return "ftou"; case 29: return "ge"; case 30: return "iadd";
+    case 31: return "if"; case 32: return "ieq"; case 33: return "ige"; case 34: return "ilt";
+    case 35: return "imad"; case 36: return "imax"; case 37: return "imin"; case 38: return "imul";
+    case 39: return "ine"; case 40: return "ineg"; case 41: return "ishl"; case 42: return "ishr";
+    case 43: return "itof"; case 44: return "label"; case 45: return "ld"; case 46: return "ld_ms";
+    case 47: return "log"; case 48: return "loop"; case 49: return "lt"; case 50: return "mad";
+    case 51: return "min"; case 52: return "max"; case 53: return "customdata";
+    case 54: return "mov"; case 55: return "movc";
     case 56: return "mul"; case 57: return "ne"; case 58: return "nop"; case 59: return "not";
     case 60: return "or"; case 61: return "resinfo"; case 62: return "ret"; case 63: return "retc";
     case 64: return "round_ne"; case 65: return "round_ni"; case 66: return "round_pi"; case 67: return "round_z";
@@ -1073,7 +1074,7 @@ bool parse_shdr_insts(const void *src, SIZE_T size, std::vector<sm4_inst> &insts
         uint32_t tok = rd32(sh->data + (size_t)pos * 4);
         uint32_t op = tok & 0x7FFu;
         uint32_t len = (tok >> 24) & 0x7Fu;
-        if (op == 11 /* CUSTOMDATA */) {
+        if (op == 53 /* CUSTOMDATA */) {
             if (pos + 2 > total_dwords) return false;
             len = rd32(sh->data + (size_t)(pos + 1) * 4);
             if (len < 2 || len > total_dwords - pos) return false;

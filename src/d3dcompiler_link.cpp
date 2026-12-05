@@ -269,9 +269,10 @@ std::string to_lower_ascii(const std::string &s)
 }
 
 constexpr size_t MAX_PP_OUTPUT = 16u * 1024u * 1024u;
+constexpr size_t MAX_PP_EXPANSION_STEPS = 1000000u;
 
 bool expand_macros_rec(const std::string &in, const std::unordered_map<std::string, std::string> &macros,
-                       std::unordered_set<std::string> &active, std::string &dst, size_t max_out, int depth)
+                       std::unordered_set<std::string> &active, std::string &dst, size_t max_out, size_t &steps, int depth)
 {
     if (depth > 32) return false;
     bool in_q = false;
@@ -279,6 +280,7 @@ bool expand_macros_rec(const std::string &in, const std::unordered_map<std::stri
         if (dst.size() > max_out) return false;
         if (in[i] == '"') {
             in_q = !in_q;
+            if (dst.size() >= max_out) return false;
             dst += in[i++];
         } else if (!in_q && (isalpha((unsigned char)in[i]) || in[i] == '_')) {
             size_t j = i + 1;
@@ -286,8 +288,9 @@ bool expand_macros_rec(const std::string &in, const std::unordered_map<std::stri
             std::string id = in.substr(i, j - i);
             auto it = macros.find(id);
             if (it != macros.end() && !active.count(id)) {
+                if (++steps > MAX_PP_EXPANSION_STEPS) return false;
                 active.insert(id);
-                bool ok = expand_macros_rec(it->second, macros, active, dst, max_out, depth + 1);
+                bool ok = expand_macros_rec(it->second, macros, active, dst, max_out, steps, depth + 1);
                 active.erase(id);
                 if (!ok) return false;
             } else {
@@ -350,8 +353,8 @@ struct pp_expr_eval {
         int64_t v = parse_mul();
         while (ok) {
             skip();
-            if (*p == '+') { p++; v += parse_mul(); }
-            else if (*p == '-') { p++; v -= parse_mul(); }
+            if (*p == '+') { p++; v = (int64_t)((uint64_t)v + (uint64_t)parse_mul()); }
+            else if (*p == '-') { p++; v = (int64_t)((uint64_t)v - (uint64_t)parse_mul()); }
             else break;
         }
         return v;
@@ -361,10 +364,18 @@ struct pp_expr_eval {
         int64_t v = parse_unary();
         while (ok) {
             skip();
-            if (*p == '*') { p++; v *= parse_unary(); }
-            else if (*p == '/') { p++; int64_t r = parse_unary(); if (!r) { ok = false; return 0; } v /= r; }
-            else if (*p == '%') { p++; int64_t r = parse_unary(); if (!r) { ok = false; return 0; } v %= r; }
-            else break;
+            if (*p == '*') { p++; v = (int64_t)((uint64_t)v * (uint64_t)parse_unary()); }
+            else if (*p == '/') {
+                p++;
+                int64_t r = parse_unary();
+                if (!r || (v == INT64_MIN && r == -1)) { ok = false; return 0; }
+                v /= r;
+            } else if (*p == '%') {
+                p++;
+                int64_t r = parse_unary();
+                if (!r || (v == INT64_MIN && r == -1)) { ok = false; return 0; }
+                v %= r;
+            } else break;
         }
         return v;
     }
@@ -374,9 +385,9 @@ struct pp_expr_eval {
         skip();
         int64_t r = 0;
         if (*p == '!') { p++; r = !parse_unary(); }
-        else if (*p == '~') { p++; r = ~parse_unary(); }
+        else if (*p == '~') { p++; r = (int64_t)(~(uint64_t)parse_unary()); }
         else if (*p == '+') { p++; r = parse_unary(); }
-        else if (*p == '-') { p++; r = -parse_unary(); }
+        else if (*p == '-') { p++; r = (int64_t)(0u - (uint64_t)parse_unary()); }
         else if (*p == '(') {
             p++;
             r = parse_or();
@@ -385,9 +396,10 @@ struct pp_expr_eval {
             else p++;
         } else if (isdigit((unsigned char)*p)) {
             char *ep = nullptr;
-            r = strtoll(p, &ep, 0);
+            unsigned long long uv = strtoull(p, &ep, 0);
             if (ep == p) ok = false;
             else {
+                r = (int64_t)uv;
                 p = ep;
                 while (*p == 'u' || *p == 'U' || *p == 'l' || *p == 'L') p++;
             }
@@ -403,7 +415,8 @@ struct pp_expr_eval {
     }
 };
 
-bool eval_pp_cond(const std::string &raw, const std::unordered_map<std::string, std::string> &macros, bool &result, std::string &errors)
+bool eval_pp_cond(const std::string &raw, const std::unordered_map<std::string, std::string> &macros,
+                  size_t &steps, bool &result, std::string &errors)
 {
     /* First resolve defined(X) / defined X before macro expansion */
     std::string pre;
@@ -438,7 +451,7 @@ bool eval_pp_cond(const std::string &raw, const std::unordered_map<std::string, 
     }
     std::string exp;
     std::unordered_set<std::string> active;
-    if (!expand_macros_rec(pre, macros, active, exp, 65536u, 0)) {
+    if (!expand_macros_rec(pre, macros, active, exp, 65536u, steps, 0)) {
         errors += "error: macro expansion limit exceeded in #if\n";
         return false;
     }
@@ -456,7 +469,7 @@ bool eval_pp_cond(const std::string &raw, const std::unordered_map<std::string, 
 /* Lightweight preprocessor for SM1-3 assembly (handles comments, continuations, #define/#undef, #if/#ifdef/#ifndef/#elif/#else/#endif, #line, #include) */
 bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                          std::unordered_map<std::string, std::string> &macros, ID3DInclude_ *inc,
-                         std::string &out, std::string &errors, int depth)
+                         std::string &out, std::string &errors, size_t &steps, int depth)
 {
     if (depth > 32) { errors += "error: #include nesting too deep\n"; return false; }
 
@@ -485,6 +498,14 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
     struct CondFrame { bool parent_active, this_active, any_taken, seen_else; };
     std::vector<CondFrame> conds;
     auto is_active = [&]() { return conds.empty() || (conds.back().parent_active && conds.back().this_active); };
+    auto append_nl = [&]() -> bool {
+        if (out.size() >= MAX_PP_OUTPUT) {
+            errors += "error: preprocessor output limit exceeded\n";
+            return false;
+        }
+        out += '\n';
+        return true;
+    };
 
     size_t pos = 0;
     int line_no = 1;
@@ -521,7 +542,7 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                 bool cond = false;
                 if (parent) {
                     if (dir == "if") {
-                        if (!eval_pp_cond(line.substr(a), macros, cond, errors)) return false;
+                        if (!eval_pp_cond(line.substr(a), macros, steps, cond, errors)) return false;
                     } else {
                         size_t ne = a;
                         while (ne < line.size() && (isalnum((unsigned char)line[ne]) || line[ne] == '_')) ne++;
@@ -531,7 +552,7 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                     }
                 }
                 conds.push_back({ parent, cond, cond, false });
-                out += '\n';
+                if (!append_nl()) return false;
                 line_no++;
                 continue;
             } else if (dir == "elif") {
@@ -539,13 +560,13 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                 auto &cf = conds.back();
                 if (cf.parent_active && !cf.any_taken) {
                     bool cond = false;
-                    if (!eval_pp_cond(line.substr(a), macros, cond, errors)) return false;
+                    if (!eval_pp_cond(line.substr(a), macros, steps, cond, errors)) return false;
                     cf.this_active = cond;
                     if (cond) cf.any_taken = true;
                 } else {
                     cf.this_active = false;
                 }
-                out += '\n';
+                if (!append_nl()) return false;
                 line_no++;
                 continue;
             } else if (dir == "else") {
@@ -554,19 +575,19 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                 cf.seen_else = true;
                 cf.this_active = cf.parent_active && !cf.any_taken;
                 cf.any_taken = true;
-                out += '\n';
+                if (!append_nl()) return false;
                 line_no++;
                 continue;
             } else if (dir == "endif") {
                 if (conds.empty()) { errors += "error: unexpected #endif\n"; return false; }
                 conds.pop_back();
-                out += '\n';
+                if (!append_nl()) return false;
                 line_no++;
                 continue;
             }
 
             if (!is_active()) {
-                out += '\n';
+                if (!append_nl()) return false;
                 line_no++;
                 continue;
             }
@@ -579,13 +600,17 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                 std::string val = line.substr(ne);
                 while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.pop_back();
                 if (!name.empty()) macros[name] = val;
-                out += '\n';
+                if (!append_nl()) return false;
             } else if (dir == "undef") {
                 size_t ne = a;
                 while (ne < line.size() && (isalnum((unsigned char)line[ne]) || line[ne] == '_')) ne++;
                 macros.erase(line.substr(a, ne - a));
-                out += '\n';
+                if (!append_nl()) return false;
             } else if (dir == "line") {
+                if (out.size() >= MAX_PP_OUTPUT || line.size() + 1 > MAX_PP_OUTPUT - out.size()) {
+                    errors += "error: preprocessor output limit exceeded\n";
+                    return false;
+                }
                 out += line;
                 out += '\n';
             } else if (dir == "include") {
@@ -603,40 +628,36 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                     errors += "error: failed to open include '" + inc_name + "'\n";
                     return false;
                 }
-                bool ok = preprocess_asm_impl((const char *)idata, ibytes, inc_name.c_str(), macros, inc, out, errors, depth + 1);
+                bool ok = preprocess_asm_impl((const char *)idata, ibytes, inc_name.c_str(), macros, inc, out, errors, steps, depth + 1);
                 inc->Close(idata);
-                if (!ok) return false;
-                out += '\n';
+                if (!ok || !append_nl()) return false;
             } else if (dir == "error") {
                 errors += "error: #error " + line.substr(a) + "\n";
                 return false;
             } else if (dir == "pragma" || dir.empty()) {
-                out += '\n';
+                if (!append_nl()) return false;
             } else {
                 errors += "error: unsupported preprocessor directive '#" + dir + "'\n";
                 return false;
             }
         } else if (is_active()) {
             if (macros.empty()) {
-                if (line.size() + 1 > MAX_PP_OUTPUT - out.size()) {
+                if (out.size() >= MAX_PP_OUTPUT || line.size() + 1 > MAX_PP_OUTPUT - out.size()) {
                     errors += "error: preprocessor output limit exceeded\n";
                     return false;
                 }
                 out += line;
+                out += '\n';
             } else {
                 std::unordered_set<std::string> active;
-                if (!expand_macros_rec(line, macros, active, out, MAX_PP_OUTPUT - 1, 0)) {
+                if (!expand_macros_rec(line, macros, active, out, MAX_PP_OUTPUT - 1, steps, 0)) {
                     errors += "error: macro expansion limit exceeded\n";
                     return false;
                 }
+                if (!append_nl()) return false;
             }
-            out += '\n';
         } else {
-            out += '\n';
-        }
-        if (out.size() > MAX_PP_OUTPUT) {
-            errors += "error: preprocessor output limit exceeded\n";
-            return false;
+            if (!append_nl()) return false;
         }
         line_no++;
     }
@@ -657,24 +678,25 @@ bool preprocess_asm(const char *src, size_t len, const char *filename, const SHA
         for (size_t i = 0; defs[i].Name; i++)
             macros[defs[i].Name] = defs[i].Definition ? defs[i].Definition : "";
     }
-    return preprocess_asm_impl(src, len, filename, macros, inc, out, errors, 0);
+    size_t steps = 0;
+    return preprocess_asm_impl(src, len, filename, macros, inc, out, errors, steps, 0);
 }
 
 bool parse_int_expr(const char *&p, int &out)
 {
     auto skip = [&]() { while (*p == ' ' || *p == '\t') p++; };
     skip();
-    int acc = 0;
+    int64_t acc = 0;
     bool any = false;
-    int sign = 1;
+    int64_t sign = 1;
     while (true) {
         skip();
         if (*p == '+') { p++; skip(); }
         else if (*p == '-') { sign = -sign; p++; skip(); }
         char *end = nullptr;
-        long v = strtol(p, &end, 0);
+        long long v = strtoll(p, &end, 0);
         if (end == p) return false;
-        acc += sign * (int)v;
+        acc = (int64_t)((uint64_t)acc + (uint64_t)sign * (uint64_t)v);
         p = end;
         any = true;
         sign = 1;
@@ -683,8 +705,8 @@ bool parse_int_expr(const char *&p, int &out)
         if (*p == '-') { sign = -1; p++; continue; }
         break;
     }
-    if (!any) return false;
-    out = acc;
+    if (!any || acc < -1000000 || acc > 1000000) return false;
+    out = (int)acc;
     return true;
 }
 
@@ -867,7 +889,7 @@ bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, u
 
     auto apply_reg_offset = [&](int delta) -> bool {
         if (reg_type == 2 || reg_type == 11 || reg_type == 12 || reg_type == 13) {
-            int abs_num = (int)reg_num + (reg_type == 11 ? 2048 : reg_type == 12 ? 4096 : reg_type == 13 ? 6144 : 0) + delta;
+            int64_t abs_num = (int64_t)reg_num + (reg_type == 11 ? 2048 : reg_type == 12 ? 4096 : reg_type == 13 ? 6144 : 0) + (int64_t)delta;
             if (abs_num < 0 || abs_num > 8191) return false;
             if (abs_num < 2048) { reg_type = 2; reg_num = (uint32_t)abs_num; }
             else if (abs_num < 4096) { reg_type = 11; reg_num = (uint32_t)(abs_num - 2048); }
@@ -875,7 +897,7 @@ bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, u
             else { reg_type = 13; reg_num = (uint32_t)(abs_num - 6144); }
             return true;
         }
-        int nn = (int)reg_num + delta;
+        int64_t nn = (int64_t)reg_num + (int64_t)delta;
         if (nn < 0 || nn > 2047) return false;
         reg_num = (uint32_t)nn;
         return true;
@@ -2049,7 +2071,7 @@ bool patch_sm4_operand(uint32_t *dw, uint32_t &p, uint32_t end, uint32_t &inst_t
             auto uit = inst.srv_as_uav_map.find(slot);
             if (uit != inst.srv_as_uav_map.end()) {
                 uint32_t cur_op = inst_tok & 0x7FFu;
-                if (cur_op == 46 /* ld */) {
+                if (cur_op == 45 /* ld */) {
                     if (has_ext_inst_tok) {
                         err = "error: cannot rebind SRV as UAV on ld instruction with extended modifier\n";
                         return false;
@@ -2133,7 +2155,7 @@ bool patch_shdr_bindings(std::vector<unsigned char> &shdr_buf, const ModuleInsta
         uint32_t tok = dw[pos];
         uint32_t opcode = tok & 0x7FFu;
         uint32_t len = (tok >> 24) & 0x7Fu;
-        if (opcode == 11 /* CUSTOMDATA */) {
+        if (opcode == 53 /* CUSTOMDATA */) {
             if (pos + 2 > total_dw) { err = "error: truncated CUSTOMDATA instruction\n"; return false; }
             len = dw[pos + 1];
             if (len < 2 || len > total_dw - pos) { err = "error: invalid CUSTOMDATA length\n"; return false; }
@@ -2179,7 +2201,7 @@ bool patch_shdr_bindings(std::vector<unsigned char> &shdr_buf, const ModuleInsta
                         if (uit != inst.srv_as_uav_map.end()) {
                             if (opcode == 88 /* DCL_RESOURCE */) {
                                 uint32_t dim = (dw[pos] >> 11) & 0x1Fu;
-                                if (dim != 1 && dim != 2 && dim != 3 && dim != 5 && dim != 7 && dim != 9) {
+                                if (dim != 1 && dim != 2 && dim != 3 && dim != 5 && dim != 7 && dim != 8) {
                                     err = "error: resource dimension cannot be bound as UAV\n";
                                     return false;
                                 }
@@ -2254,9 +2276,15 @@ void patch_rdef_bindings(std::vector<unsigned char> &rdef_buf, const ModuleInsta
 
 HRESULT patch_dxbc_bindings(const void *src_bytes, size_t src_len, const ModuleInstance &mi, ID3DBlob_ **shader, ID3DBlob_ **messages)
 {
+    auto set_msg = [&](const char *s, size_t n) {
+        if (!messages) return;
+        if (*messages) { (*messages)->Release(); *messages = nullptr; }
+        new_blob(s, n, messages);
+    };
     std::vector<dxbc_chunk> cs;
     if (!parse_dxbc(src_bytes, src_len, cs)) {
-        if (messages) { const char *e = "error: invalid DXBC container\n"; new_blob(e, strlen(e) + 1, messages); }
+        const char *e = "error: invalid DXBC container\n";
+        set_msg(e, strlen(e) + 1);
         return E_FAIL;
     }
     std::vector<std::vector<unsigned char>> owned;
@@ -2268,7 +2296,7 @@ HRESULT patch_dxbc_bindings(const void *src_bytes, size_t src_len, const ModuleI
             owned.emplace_back(c.data, c.data + c.size);
             std::string perr;
             if (!patch_shdr_bindings(owned.back(), mi, perr)) {
-                if (messages && !perr.empty()) new_blob(perr.c_str(), perr.size() + 1, messages);
+                if (!perr.empty()) set_msg(perr.c_str(), perr.size() + 1);
                 return E_FAIL;
             }
             patched.push_back({ c.tag, owned.back().data(), (uint32_t)owned.back().size() });
