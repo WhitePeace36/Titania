@@ -633,6 +633,7 @@ namespace {
 /* the signer's checks: messageDigest over the content's value bytes, signature over the attributes */
 long verify_signer(PKCS7 *p7, const std::vector<unsigned char> &content, bool whole, X509 **signer_out)
 {
+    if (!p7 || !p7->d.sign) return 0x800B0100;
     STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(p7);
     if (!sis || sk_PKCS7_SIGNER_INFO_num(sis) < 1) return 0x800B0100;   /* TRUST_E_NOSIGNATURE */
     PKCS7_SIGNER_INFO *si = sk_PKCS7_SIGNER_INFO_value(sis, 0);
@@ -777,6 +778,7 @@ namespace {
  * decides whether a root Microsoft disabled later still anchors it. Validity periods aside. */
 long chain_check(void *store, const CERT_CONTEXT *signer, const char *usage, uint64_t ts, DWORD flags)
 {
+    if (!signer) return 0x800B010A;   /* CERT_E_CHAINING */
     typedef BOOL (WINAPI *chain_t)(void *, const CERT_CONTEXT *, const FT *, void *, const void *, DWORD, void *, const void **);
     typedef void (WINAPI *free_t)(const void *);
     const char *oids[] = { usage };
@@ -785,44 +787,62 @@ long chain_check(void *store, const CERT_CONTEXT *signer, const char *usage, uin
     FT t; memcpy(&t, &ts, sizeof t);
     if (ts) flags |= 0x200 /* CERT_CHAIN_TIMESTAMP_TIME */;
     const void *chain = nullptr;
-    long bad = 0;
-    if (((chain_t)tt_builtin_lookup("crypt32", "CertGetCertificateChain"))(nullptr, signer, ts ? &t : nullptr, store, &para, flags, nullptr, &chain) && chain) {
+    long bad = 0x800B010A;   /* fail closed if CertGetCertificateChain fails */
+    auto get_chain = (chain_t)tt_builtin_lookup("crypt32", "CertGetCertificateChain");
+    if (get_chain && get_chain(nullptr, signer, ts ? &t : nullptr, store, &para, flags, nullptr, &chain) && chain) {
         struct TS { DWORD e, i; };
         struct CC { DWORD cbSize; TS ts; };
         DWORD e = ((const CC *)chain)->ts.e;
+        bad = 0;
         if (e & 0x4000000 /* CERT_TRUST_IS_EXPLICIT_DISTRUST */) bad = 0x800B0111;   /* TRUST_E_EXPLICIT_DISTRUST */
         else if (e & 0x8 /* CERT_TRUST_IS_NOT_SIGNATURE_VALID (weak hashes too) */) bad = 0x80096004;   /* TRUST_E_CERT_SIGNATURE */
         else if (e & 0x80 /* CERT_TRUST_IS_CYCLIC */) bad = 0x800B010A;           /* CERT_E_CHAINING */
         else if (e & 0x20 /* CERT_TRUST_IS_UNTRUSTED_ROOT */) bad = 0x800B0109; /* CERT_E_UNTRUSTEDROOT */
         else if (e & 0x10000 /* CERT_TRUST_IS_PARTIAL_CHAIN */) bad = 0x800B010A;
         else if (e & 0x10 /* CERT_TRUST_IS_NOT_VALID_FOR_USAGE */) bad = 0x800B0110;   /* CERT_E_WRONG_USAGE */
+        else if (e & 0x400 /* CERT_TRUST_INVALID_BASIC_CONSTRAINTS */) bad = 0x80096019;   /* TRUST_E_BASIC_CONSTRAINTS */
+        else if (e & 0x200 /* CERT_TRUST_INVALID_POLICY_CONSTRAINTS */) bad = 0x800B0113;  /* CERT_E_INVALID_POLICY */
+        else if (e & 0x8000000 /* CERT_TRUST_HAS_NOT_SUPPORTED_CRITICAL_EXT */) bad = 0x800B0105;   /* CERT_E_CRITICAL */
+        else if (e & 0x4 /* CERT_TRUST_IS_REVOKED */) bad = 0x800B010C;           /* CERT_E_REVOKED */
         ((free_t)tt_builtin_lookup("crypt32", "CertFreeCertificateChain"))(chain);
     }
     return bad;
 }
-/* the chain of a signature's first signer (code signing for a file, time stamping for a timestamp token) */
-long chain_verdict(const std::vector<unsigned char> &sig, const char *usage, uint64_t ts, DWORD flags)
+/* Verify the chain of the OpenSSL-verified signer directly, using the PKCS#7's embedded certs/CRLs
+ * rather than re-decoding the PKCS#7 with a second parser (avoids ASN.1/X509_NAME differentials). */
+long chain_verdict(X509 *signer, STACK_OF(X509) *certs, STACK_OF(X509_CRL) *crls, const char *usage, uint64_t ts, DWORD flags)
 {
-    DWORD derr;
-    void *m = msg_decode(sig.data(), sig.size(), true, &derr);
-    if (!m) return 0;
-    long bad = 0;
-    void *store = msg_cert_store(m);
-    DWORD l = 0;
-    std::vector<unsigned char> sib;
-    if (msg_get_param(m, 6 /* CMSG_SIGNER_INFO_PARAM */, 0, nullptr, &l)) {
-        sib.resize(l);
-        msg_get_param(m, 6, 0, sib.data(), &l);
-        SIGNER_INFO *si = (SIGNER_INFO *)sib.data();
-        CERT_INFO ci; memset(&ci, 0, sizeof ci); ci.Issuer = si->Issuer; ci.SerialNumber = si->SerialNumber;
-        typedef const CERT_CONTEXT *(WINAPI *subj_t)(void *, DWORD, CERT_INFO *);
-        if (const CERT_CONTEXT *signer = ((subj_t)tt_builtin_lookup("crypt32", "CertGetSubjectCertificateFromStore"))(store, 0x10001, &ci)) {
-            bad = chain_check(store, signer, usage, ts, flags);
-            cert_free(signer);
-        }
+    if (!signer) return 0x800B010A;   /* CERT_E_CHAINING */
+    unsigned char *sder = nullptr;
+    int sdl = i2d_X509(signer, &sder);
+    const CERT_CONTEXT *cc = sdl > 0 ? cert_create(sder, (size_t)sdl) : nullptr;
+    OPENSSL_free(sder);
+    if (!cc) return 0x800B010A;
+    void *store = store_new_memory();
+    if (!store) { cert_free(cc); return 0x800B010A; }
+    typedef BOOL (WINAPI *add_cert_t)(void *, DWORD, const BYTE *, DWORD, DWORD, const CERT_CONTEXT **);
+    typedef BOOL (WINAPI *add_crl_t)(void *, DWORD, const BYTE *, DWORD, DWORD, const CRL_CONTEXT **);
+    auto add_cert = (add_cert_t)tt_builtin_lookup("crypt32", "CertAddEncodedCertificateToStore");
+    auto add_crl = (add_crl_t)tt_builtin_lookup("crypt32", "CertAddEncodedCRLToStore");
+    for (int i = 0; certs && i < sk_X509_num(certs); i++) {
+        X509 *x = sk_X509_value(certs, i);
+        if (!x) continue;
+        unsigned char *der = nullptr;
+        int dl = i2d_X509(x, &der);
+        if (dl > 0 && add_cert) add_cert(store, 1 /* X509_ASN_ENCODING */, der, (DWORD)dl, 4 /* CERT_STORE_ADD_ALWAYS */, nullptr);
+        OPENSSL_free(der);
     }
+    for (int i = 0; crls && i < sk_X509_CRL_num(crls); i++) {
+        X509_CRL *crl = sk_X509_CRL_value(crls, i);
+        if (!crl) continue;
+        unsigned char *der = nullptr;
+        int dl = i2d_X509_CRL(crl, &der);
+        if (dl > 0 && add_crl) add_crl(store, 1 /* X509_ASN_ENCODING */, der, (DWORD)dl, 4 /* CERT_STORE_ADD_ALWAYS */, nullptr);
+        OPENSSL_free(der);
+    }
+    long bad = chain_check(store, cc, usage, ts, flags);
     store_close(store);
-    msg_close(m);
+    cert_free(cc);
     return bad;
 }
 /* a SignerInfo's signature over its authenticated attributes by `x`, and its messageDigest attribute
@@ -867,8 +887,9 @@ uint64_t asn1_time_ft(const ASN1_TIME *t)
  * (unsigned attribute 1.3.6.1.4.1.311.3.3.1) whose messageImprint is the hash of the signer's signature,
  * or an Authenticode countersignature (1.2.840.113549.1.9.6) whose messageDigest is (its signingTime);
  * either signed correctly by a certificate whose chain is trusted for time stamping */
-uint64_t timestamp_ft(PKCS7 *p7, const std::vector<unsigned char> &sig, DWORD flags)
+uint64_t timestamp_ft(PKCS7 *p7, DWORD flags)
 {
+    if (!p7 || !p7->d.sign) return 0;
     STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(p7);
     if (!sis || sk_PKCS7_SIGNER_INFO_num(sis) < 1) return 0;
     PKCS7_SIGNER_INFO *si = sk_PKCS7_SIGNER_INFO_value(sis, 0);
@@ -881,7 +902,7 @@ uint64_t timestamp_ft(PKCS7 *p7, const std::vector<unsigned char> &sig, DWORD fl
         const unsigned char *p = ASN1_STRING_get0_data(v->value.sequence); long n = asn1_len(v->value.sequence);
         uint64_t ft = 0;
         if (!strcmp(o, "1.3.6.1.4.1.311.3.3.1")) {
-            std::vector<unsigned char> tok(p, p + n), tst;
+            std::vector<unsigned char> tst;
             PKCS7 *t = d2i_PKCS7(NULL, &p, n);
             bool whole = true; X509 *tsa = nullptr;
             if (t && PKCS7_type_is_signed(t) && signed_content(t, tst, &whole) && whole && !verify_signer(t, tst, true, &tsa)) {
@@ -895,7 +916,7 @@ uint64_t timestamp_ft(PKCS7 *p7, const std::vector<unsigned char> &sig, DWORD fl
                         ft = asn1_time_ft(TS_TST_INFO_get_time(ti));
                     TS_TST_INFO_free(ti);
                 }
-                if (ft && (!tsa_eku_ok(tsa) || chain_verdict(tok, "1.3.6.1.5.5.7.3.8", ft, flags))) ft = 0;
+                if (ft && (!tsa_eku_ok(tsa) || chain_verdict(tsa, t->d.sign->cert, t->d.sign->crl, "1.3.6.1.5.5.7.3.8", ft, flags))) ft = 0;
             }
             PKCS7_free(t);
         } else if (!strcmp(o, "1.2.840.113549.1.9.6")) {
@@ -904,15 +925,7 @@ uint64_t timestamp_ft(PKCS7 *p7, const std::vector<unsigned char> &sig, DWORD fl
             if (x && tsa_eku_ok(x) && signer_attrs_ok(cs, x, sv, sn)) {
                 const ASN1_TYPE *st = PKCS7_get_signed_attribute(cs, NID_pkcs9_signingTime);
                 if (st && (st->type == V_ASN1_UTCTIME || st->type == V_ASN1_GENERALIZEDTIME)) ft = asn1_time_ft(st->value.utctime);
-                unsigned char *der = nullptr; int dl = i2d_X509(x, &der);
-                const CERT_CONTEXT *cc = dl > 0 ? cert_create(der, (size_t)dl) : nullptr;
-                OPENSSL_free(der);
-                DWORD derr; void *m = ft ? msg_decode(sig.data(), sig.size(), true, &derr) : nullptr;
-                void *store = m ? msg_cert_store(m) : nullptr;
-                if (ft && (!cc || !store || chain_check(store, cc, "1.3.6.1.5.5.7.3.8", ft, flags))) ft = 0;
-                if (store) store_close(store);
-                if (m) msg_close(m);
-                if (cc) cert_free(cc);
+                if (ft && chain_verdict(x, p7->d.sign->cert, p7->d.sign->crl, "1.3.6.1.5.5.7.3.8", ft, flags)) ft = 0;
             }
             PKCS7_SIGNER_INFO_free(cs);
         }
@@ -993,7 +1006,7 @@ long verify_pe(const std::vector<unsigned char> &f, const std::string &name, boo
         unsigned char key[32];
         verdict_key(sig, chain_flags, key);
         if (!verdict_cached(key)) {
-            r = chain_verdict(sig, "1.3.6.1.5.5.7.3.3", timestamp_ft(m->p7, sig, chain_flags), chain_flags);
+            r = chain_verdict(signer, m->p7->d.sign->cert, m->p7->d.sign->crl, "1.3.6.1.5.5.7.3.3", timestamp_ft(m->p7, chain_flags), chain_flags);
             if (!r) verdict_remember(key);
         }
     }
@@ -1390,11 +1403,14 @@ static LONG win_verify_trust(const GUID *action, void *data)
                 r = 0x800B0100;
             } else {
                 std::vector<unsigned char> content; bool whole = true;
+                X509 *signer = nullptr;
                 if (!signed_content(m->p7, content, &whole)) r = 0x80096010;
-                else r = verify_signer(m->p7, content, whole, nullptr);
-                if (!r) r = chain_verdict(cat, "1.3.6.1.5.5.7.3.3",
-                                          timestamp_ft(m->p7, cat, (d->dwProvFlags & 0x1000) ? 0x4 : 0),
-                                          (d->dwProvFlags & 0x1000) ? 0x4 : 0);
+                else r = verify_signer(m->p7, content, whole, &signer);
+                if (!r) {
+                    DWORD cf = (d->dwProvFlags & 0x1000) ? 0x4 : 0;
+                    r = chain_verdict(signer, m->p7->d.sign->cert, m->p7->d.sign->crl, "1.3.6.1.5.5.7.3.3",
+                                      timestamp_ft(m->p7, cf), cf);
+                }
                 PKCS7_free(m->p7); delete m;
             }
         }

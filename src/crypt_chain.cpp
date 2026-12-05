@@ -181,8 +181,8 @@ std::vector<const CERT_CONTEXT *> candidates(const CERT_CONTEXT *subject, const 
     }
     return v;
 }
-const char *const supported_critical[] = { "2.5.29.15", "2.5.29.19", "2.5.29.10", "2.5.29.17", "2.5.29.18", "2.5.29.30", "2.5.29.32", "2.5.29.33",
-    "2.5.29.36", "2.5.29.37", "2.5.29.54", "2.5.29.35", "2.5.29.14", "1.3.6.1.4.1.311.21.10", "1.3.6.1.4.1.311.21.7", "1.3.6.1.4.1.311.10.2",
+const char *const supported_critical[] = { "2.5.29.15", "2.5.29.19", "2.5.29.10", "2.5.29.17", "2.5.29.18", "2.5.29.32",
+    "2.5.29.37", "2.5.29.35", "2.5.29.14", "1.3.6.1.4.1.311.21.10", "1.3.6.1.4.1.311.21.7", "1.3.6.1.4.1.311.10.2",
     "1.3.6.1.4.1.311.21.1", "2.16.840.1.113730.1.1", "1.3.6.1.5.5.7.1.1", "2.5.29.31", "2.5.29.7", "2.5.29.8" };
 bool critical_ok(const CERT_CONTEXT *c)
 {
@@ -1111,8 +1111,9 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
         break;
     }
     case 7: {   /* MICROSOFT_ROOT */
-        st->dwError = 0; st->lChainIndex = st->lElementIndex = -1;
-        if (!c->cChain || !c->rgpChain[0]->cElement || !is_ms_root(c->rgpChain[0]->rgpElement[c->rgpChain[0]->cElement - 1]->pCertContext)) {
+        base_policy(c, flags, st);
+        if (!st->dwError && (!c->cChain || !c->rgpChain[0]->cElement ||
+            !is_ms_root(c->rgpChain[0]->rgpElement[c->rgpChain[0]->cElement - 1]->pCertContext))) {
             st->dwError = CERT_E_UNTRUSTEDROOT_; st->lChainIndex = 0; st->lElementIndex = c->cChain ? (LONG)c->rgpChain[0]->cElement - 1 : -1;
         }
         break;
