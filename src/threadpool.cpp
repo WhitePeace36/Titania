@@ -293,8 +293,8 @@ void submit(item_owner *o, void *arg, tp_pool *pool = nullptr, bool counted = fa
     if (p->idle) { p->idle--; p->claimed++; }   /* this job's worker: a later submit does not count on it */
     else if ((DWORD)p->workers < burst_cap(p)) spawn = reserve_workers_locked(p, 1);
     else if ((DWORD)p->workers < p->max) injector_kick_locked();
+    pthread_cond_signal(&p->cond);   /* under q_lock: a worker on a closing private pool may free p after unlock */
     pthread_mutex_unlock(&q_lock);
-    pthread_cond_signal(&p->cond);
     if (spawn) start_workers(p, spawn);
 }
 /* drop this owner's queued (not yet running) jobs */
@@ -805,11 +805,11 @@ static WINAPI void tt_WaitForThreadpoolTimerCallbacks(tp_timer *t, BOOL cancel)
     wait_idle(&t->owner, cancel);
 }
 /* stops the timer; frees it now or after its outstanding callbacks (asynchronous, as on Windows) */
-static void close_timer_async(tp_timer *t, int *others)
+static bool close_timer_async(tp_timer *t, int *others)
 {
     timer_arm(&t->entry, 0, 0, false);
     timer_forget(&t->entry);
-    close_async(&t->owner, others);
+    return close_async(&t->owner, others);
 }
 static WINAPI void tt_CloseThreadpoolTimer(tp_timer *t) { if (t) close_timer_async(t, nullptr); }
 
@@ -1386,11 +1386,9 @@ static BOOL delete_timer(legacy_timer *l, HANDLE completion, bool claimed)
         return TRUE;
     }
     o->done_event = completion;
-    pthread_mutex_lock(&o->lock);
-    bool busy = o->queued || o->running;
-    pthread_mutex_unlock(&o->lock);
-    close_timer_async(t, nullptr);   /* may free l and t */
-    if (busy) { tt_set_last_error(997 /* ERROR_IO_PENDING */); return FALSE; }
+    /* Disarm first under t_lock (close_timer_async), then sample idle atomically under o->lock via close_async
+     * so a timer firing between sampling and disarming can never cause a premature TRUE return. */
+    if (!close_timer_async(t, nullptr)) { tt_set_last_error(997 /* ERROR_IO_PENDING */); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_DeleteTimerQueueTimer(HANDLE queue, HANDLE timer, HANDLE completion)

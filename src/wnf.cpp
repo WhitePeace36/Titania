@@ -180,7 +180,7 @@ static WINAPI NTSTATUS_ tt_RtlSubscribeWnfStateChangeNotification(void **out, ui
         if (!t) {
             pthread_mutex_lock(&sub_lock);
             watcher_started = false;
-            subs->pop_back();
+            for (auto it = subs->begin(); it != subs->end(); ++it) if (*it == s) { subs->erase(it); break; }
             pthread_mutex_unlock(&sub_lock);
             delete s;
             return ST_NO_MEMORY;

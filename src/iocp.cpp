@@ -216,10 +216,12 @@ void tt_iocp_post(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR
     }
     p->waiters = w->next;
     tt_thread *t = w->t;   /* w lives on the waiter's stack: gone once it sees the state */
+    tt_thread_ref(t);      /* pin t across unlock + wake_thread so reap_threads cannot free t first */
     w->pk = pk;
     __atomic_store_n(&w->state, (uint32_t)W_PACKET, __ATOMIC_RELEASE);
     port_unlock(p);
     wake_thread(t);
+    tt_thread_unref(t);
 }
 /* threadpool.cpp: the port of thread-pool I/O (CreateThreadpoolIo, BindIoCompletionCallback). It has no handle,
  * so only completions of the files bound to it reach it, and each goes straight to sink (on the completing thread:
@@ -275,12 +277,13 @@ void tt_iocp_last_close(tt_object *o)
         while (p->waiters && n < 64) {
             waiter *w = p->waiters;
             p->waiters = w->next;
+            tt_thread_ref(w->t);
             wake[n++] = w->t;
             __atomic_store_n(&w->state, (uint32_t)W_ABANDONED, __ATOMIC_RELEASE);
         }
         bool more = p->waiters != nullptr;
         port_unlock(p);
-        for (int i = 0; i < n; i++) wake_thread(wake[i]);
+        for (int i = 0; i < n; i++) { wake_thread(wake[i]); tt_thread_unref(wake[i]); }
         n = 0;
         if (!more) break;
     }
@@ -585,7 +588,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 64 << 10);
     if (pthread_create(&th, &a, worker, p)) {
         pthread_attr_destroy(&a);
-        { tt::ScopedLock l(pend_lock); pend.pop_back(); }
+        { tt::ScopedLock l(pend_lock); for (auto it = pend.begin(); it != pend.end(); ++it) if (*it == p) { pend.erase(it); break; } }
         close(p->cancel); if (p->fd >= 0) close(p->fd); tt_object_release(o); delete p;
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
@@ -616,7 +619,7 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 64 << 10);
     bool ok = pthread_create(&th, &a, worker, p) == 0;
     pthread_attr_destroy(&a);
-    if (!ok) { { tt::ScopedLock l(pend_lock); pend.pop_back(); } close(p->cancel); tt_object_release(o); delete p; }
+    if (!ok) { { tt::ScopedLock l(pend_lock); for (auto it = pend.begin(); it != pend.end(); ++it) if (*it == p) { pend.erase(it); break; } } close(p->cancel); tt_object_release(o); delete p; }
     return ok;
 }
 /* DisconnectNamedPipe: end the operations still waiting on a handle */

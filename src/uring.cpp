@@ -34,6 +34,7 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#include <deque>
 #include <vector>
 
 typedef struct { ULONG_PTR Internal, InternalHigh; union { struct { DWORD Offset, OffsetHigh; }; void *Pointer; }; HANDLE hEvent; } OVERLAPPED_;
@@ -56,6 +57,7 @@ struct op {
      * or a short completion), and the bytes done so far */
     char *buf = nullptr; uint64_t off = 0; DWORD got = 0;
     uint64_t issuer = tt_issuer();   /* CancelIo matches it (review 100 F3: the bare pointer matched a recycled thread) */
+    uint64_t id = 0;                 /* monotonic 64-bit user_data id: eliminates raw-pointer ABA on cancel */
 };
 struct ring {
     int fd = -1;
@@ -72,6 +74,26 @@ bool wfail_hook;           /* TITANIA_IO_URING=wfail + TITANIA_TEST_HOOKS=1: a w
 uint64_t page_size = 4096;
 pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* submissions, setup, the pending list */
 std::vector<op *> pending;
+uint64_t next_op_id;
+
+uint64_t alloc_op_id_locked(void) { if (!++next_op_id) ++next_op_id; return next_op_id; }
+void erase_pending_locked(op *x)
+{
+    for (size_t i = 0; i < pending.size(); i++)
+        if (pending[i] == x) { pending[i] = pending.back(); pending.pop_back(); break; }
+}
+op *find_pending_locked(uint64_t id)
+{
+    for (op *x : pending) if (x->id == id) return x;
+    return nullptr;
+}
+void drain_cqes(std::deque<io_uring_cqe> &out)
+{
+    unsigned head = *R.cq_head, tail = __atomic_load_n(R.cq_tail, __ATOMIC_ACQUIRE);
+    if (head == tail) return;
+    for (; head != tail; head++) out.push_back(R.cqes[head & R.cq_mask]);
+    __atomic_store_n(R.cq_head, head, __ATOMIC_RELEASE);
+}
 
 int setup_locked(void)
 {
@@ -138,24 +160,48 @@ bool readable_now(int fd, uint64_t off, DWORD n)
     return cs.nr_cache >= (end + pg - 1) / pg - off / pg;
 }
 
-/* lock held: queue one SQE and submit it */
-bool submit_locked(uint8_t opcode, int fd, void *addr, unsigned len, uint64_t off, uint64_t user, unsigned poll_events = 0)
+enum submit_res { SUBMIT_OK = 0, SUBMIT_ERR = 1, SUBMIT_CANCELLED = 2 };
+/* lock held on entry and exit: queue one SQE and submit it. Temporarily unlocks lock across EAGAIN/EBUSY
+ * backoff so tt_uring_reaper can drain CQEs without AB-BA deadlock; rolls back *R.sq_tail + neutralizes SQE
+ * if io_uring_enter fails before consumption so a freed op is never submitted later. addr is uint64_t so
+ * 64-bit op ids are preserved on i386 for IORING_OP_ASYNC_CANCEL. */
+submit_res submit_locked(uint8_t opcode, int fd, uint64_t addr, unsigned len, uint64_t off, uint64_t user,
+                         unsigned poll_events = 0, op *tracked = nullptr, std::deque<io_uring_cqe> *reaper_cqes = nullptr)
 {
-    unsigned tail = *R.sq_tail;
-    if (tail - __atomic_load_n(R.sq_head, __ATOMIC_ACQUIRE) >= R.sq_entries) return false;   /* cannot happen: submitted at once */
-    unsigned idx = tail & R.sq_mask;
-    io_uring_sqe *s = &R.sqes[idx];
-    memset(s, 0, sizeof *s);
-    s->opcode = opcode; s->fd = fd; s->addr = (uint64_t)(uintptr_t)addr; s->len = len; s->off = off; s->user_data = user;
-    if (opcode == IORING_OP_POLL_ADD) s->poll32_events = poll_events;
-    R.sq_array[idx] = idx;
-    __atomic_store_n(R.sq_tail, tail + 1, __ATOMIC_RELEASE);
     for (;;) {
+        if (tracked && __atomic_load_n(&tracked->cancelled, __ATOMIC_ACQUIRE)) return SUBMIT_CANCELLED;
+        unsigned tail = *R.sq_tail;
+        if (tail - __atomic_load_n(R.sq_head, __ATOMIC_ACQUIRE) >= R.sq_entries) {
+            pthread_mutex_unlock(&lock);
+            if (reaper_cqes) drain_cqes(*reaper_cqes);
+            usleep(50);
+            pthread_mutex_lock(&lock);
+            continue;
+        }
+        unsigned idx = tail & R.sq_mask;
+        io_uring_sqe *s = &R.sqes[idx];
+        memset(s, 0, sizeof *s);
+        s->opcode = opcode; s->fd = fd; s->addr = addr; s->len = len; s->off = off; s->user_data = user;
+        if (opcode == IORING_OP_POLL_ADD) s->poll32_events = poll_events;
+        R.sq_array[idx] = idx;
+        __atomic_store_n(R.sq_tail, tail + 1, __ATOMIC_RELEASE);
         int r = (int)syscall(SYS_io_uring_enter, R.fd, 1, 0, 0, NULL, 0);
-        if (r >= 0) return true;
-        if (errno == EINTR) continue;
-        if (errno == EAGAIN || errno == EBUSY) { usleep(50); continue; }   /* out of kernel resources: completions free them */
-        return false;
+        if (r >= 0) return SUBMIT_OK;
+        int err = errno;
+        if (__atomic_load_n(R.sq_head, __ATOMIC_ACQUIRE) != tail) return SUBMIT_OK;   /* kernel already consumed it */
+        memset(s, 0, sizeof *s);
+        s->opcode = IORING_OP_NOP;
+        s->user_data = 0;
+        __atomic_store_n(R.sq_tail, tail, __ATOMIC_RELEASE);
+        if (err == EINTR) continue;
+        if (err == EAGAIN || err == EBUSY) {   /* out of kernel resources: drop lock so completions can drain */
+            pthread_mutex_unlock(&lock);
+            if (reaper_cqes) drain_cqes(*reaper_cqes);
+            usleep(50);
+            pthread_mutex_lock(&lock);
+            continue;
+        }
+        return SUBMIT_ERR;
     }
 }
 
@@ -195,36 +241,42 @@ unsigned part(DWORD left) { return short_hook && left > (64u << 10) ? 64u << 10 
 void *tt_uring_reaper(void *)
 {
     pthread_setname_np(pthread_self(), "tt-io_uring");
+    std::deque<io_uring_cqe> cqe_buf;
     for (;;) {
-        unsigned head = *R.cq_head, tail = __atomic_load_n(R.cq_tail, __ATOMIC_ACQUIRE);
-        if (head == tail) {
+        drain_cqes(cqe_buf);
+        if (cqe_buf.empty()) {
             int r = (int)syscall(SYS_io_uring_enter, R.fd, 0, 1, IORING_ENTER_GETEVENTS, NULL, 0);
             if (r < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) { TT_TRACE("io_uring_enter: %s\n", strerror(errno)); usleep(1000); }
             continue;
         }
-        for (; head != tail; head++) {
-            io_uring_cqe c = R.cqes[head & R.cq_mask];
-            __atomic_store_n(R.cq_head, head + 1, __ATOMIC_RELEASE);
-            op *x = (op *)(uintptr_t)c.user_data;
-            if (!x) continue;   /* an ASYNC_CANCEL's own completion */
+        while (!cqe_buf.empty()) {
+            io_uring_cqe c = cqe_buf.front();
+            cqe_buf.pop_front();
+            if (!c.user_data) continue;   /* an ASYNC_CANCEL or NOP completion */
+            op *x;
+            {
+                tt::ScopedLock l(lock);
+                x = find_pending_locked(c.user_data);
+            }
+            if (!x) continue;
             if (x->ready) {   /* a readiness request: transfer now, or poll again */
                 DWORD status = ST_CANCELLED, bytes = 0;
                 bool fin = true;
-                if (__atomic_load_n(&x->cancelled, __ATOMIC_RELAXED)) fin = true;   /* cancelled: no transfer (status stays CANCELLED) */
+                if (__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)) fin = true;   /* cancelled: no transfer (status stays CANCELLED) */
                 else if (c.res >= 0) fin = x->ready(x->ctx, c.res, &status, &bytes);
                 else if (c.res != -ECANCELED && c.res != -EINTR) status = 0xC0000185;   /* STATUS_IO_DEVICE_ERROR */
                 if (!fin) {
                     tt::ScopedLock l(lock);
-                    bool still = false;
-                    for (op *y : pending) if (y == x) still = true;
-                    if (still && !x->cancelled && submit_locked(IORING_OP_POLL_ADD, x->fd, NULL, 0, 0, (uint64_t)(uintptr_t)x, (unsigned)x->events)) continue;
+                    if (!__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE) &&
+                        submit_locked(IORING_OP_POLL_ADD, x->fd, 0, 0, 0, x->id, (unsigned)x->events, x, &cqe_buf) == SUBMIT_OK)
+                        continue;
                     status = ST_CANCELLED;   /* cancelled while it was being serviced (bug: the cancel found the poll
                                               * already completed, matched nothing, and the poll was armed again: the
                                               * request never completed) */
                 }
                 {
                     tt::ScopedLock l(lock);
-                    for (size_t i = 0; i < pending.size(); i++) if (pending[i] == x) { pending[i] = pending.back(); pending.pop_back(); break; }
+                    erase_pending_locked(x);
                 }
                 finish(x, status, bytes);
                 if (x->done) x->done(x->ctx);
@@ -242,17 +294,17 @@ void *tt_uring_reaper(void *)
                 x->got += (DWORD)c.res;
                 c.res = 0;
                 if (x->write || (x->off + x->got) % page_size == 0) {
-                    if (short_hook) for (int i = 0; i < 5000 && !__atomic_load_n(&x->cancelled, __ATOMIC_RELAXED); i++) usleep(1000);
+                    if (short_hook) for (int i = 0; i < 5000 && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE); i++) usleep(1000);
                     tt::ScopedLock l(lock);
-                    if (x->cancelled) stop = ST_CANCELLED;
-                    else if (submit_locked(x->write ? IORING_OP_WRITE : IORING_OP_READ, x->fd, x->buf + x->got, part(x->n - x->got),
-                                           x->off + x->got, (uint64_t)(uintptr_t)x)) continue;
-                    else stop = 0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
+                    submit_res sr = submit_locked(x->write ? IORING_OP_WRITE : IORING_OP_READ, x->fd, (uint64_t)(uintptr_t)(x->buf + x->got),
+                                                  part(x->n - x->got), x->off + x->got, x->id, 0, x, &cqe_buf);
+                    if (sr == SUBMIT_OK) continue;
+                    stop = sr == SUBMIT_CANCELLED ? ST_CANCELLED : 0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
                 }
             }
             {
                 tt::ScopedLock l(lock);
-                for (size_t i = 0; i < pending.size(); i++) if (pending[i] == x) { pending[i] = pending.back(); pending.pop_back(); break; }
+                erase_pending_locked(x);
             }
             /* bytes: what was transferred, also when the request failed or was cancelled part way (as on Windows:
              * the status says it did not complete; bug: a cancel or an error after a part reported success with
@@ -345,15 +397,22 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     ov->InternalHigh = 0;
     __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
+    submit_res sr;
     {
         tt::ScopedLock l(lock);
+        x->id = alloc_op_id_locked();
         pending.push_back(x);
-        if (!submit_locked(write ? IORING_OP_WRITE : IORING_OP_READ, fd, (char *)buf + got, part(n - got), off + got, (uint64_t)(uintptr_t)x)) {
-            pending.pop_back();
-            tt_object_release(o); delete x;
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return 0;
-        }
+        sr = submit_locked(write ? IORING_OP_WRITE : IORING_OP_READ, fd, (uint64_t)(uintptr_t)((char *)buf + got),
+                           part(n - got), off + got, x->id, 0, x);
+        if (sr != SUBMIT_OK) erase_pending_locked(x);
+    }
+    if (sr == SUBMIT_CANCELLED) {
+        finish(x, ST_CANCELLED, x->got);
+        tt_object_release(o); delete x;
+    } else if (sr == SUBMIT_ERR) {
+        tt_object_release(o); delete x;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
     }
     if (done) *done = 0;
     tt_set_last_error(997 /* ERROR_IO_PENDING */);
@@ -377,10 +436,21 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     ov->InternalHigh = 0;
     __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
-    tt::ScopedLock l(lock);
-    pending.push_back(x);
-    if (!submit_locked(IORING_OP_POLL_ADD, fd, NULL, 0, 0, (uint64_t)(uintptr_t)x, (unsigned)events)) {
-        pending.pop_back();
+    submit_res sr;
+    {
+        tt::ScopedLock l(lock);
+        x->id = alloc_op_id_locked();
+        pending.push_back(x);
+        sr = submit_locked(IORING_OP_POLL_ADD, fd, 0, 0, 0, x->id, (unsigned)events, x);
+        if (sr != SUBMIT_OK) erase_pending_locked(x);
+    }
+    if (sr == SUBMIT_CANCELLED) {
+        finish(x, ST_CANCELLED, 0);
+        if (x->done) x->done(x->ctx);
+        tt_object_release(o); delete x;
+        return true;
+    }
+    if (sr == SUBMIT_ERR) {
         tt_object_release(o); delete x;
         return false;
     }
@@ -392,13 +462,13 @@ bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only)
 {
     (void)h;
     if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) <= 0) return false;
-    bool any = false;
+    std::vector<uint64_t> ids;
     tt::ScopedLock l(lock);
     for (op *x : pending)
-        if (x->o == o && (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && !x->cancelled) {
-            __atomic_store_n(&x->cancelled, true, __ATOMIC_RELAXED);   /* a second CancelIoEx of it finds nothing (ERROR_NOT_FOUND), as on Windows */
-            submit_locked(IORING_OP_ASYNC_CANCEL, -1, (void *)x, 0, 0, 0);
-            any = true;
+        if (x->o == o && (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&x->cancelled, true, __ATOMIC_RELEASE);   /* a second CancelIoEx of it finds nothing (ERROR_NOT_FOUND), as on Windows */
+            ids.push_back(x->id);
         }
-    return any;
+    for (uint64_t id : ids) submit_locked(IORING_OP_ASYNC_CANCEL, -1, id, 0, 0, 0);
+    return !ids.empty();
 }
