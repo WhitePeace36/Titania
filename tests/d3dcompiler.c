@@ -27,6 +27,13 @@ typedef HRESULT (WINAPI *strip_t)(const void *, SIZE_T, UINT, ID3DBlob **);
 typedef HRESULT (WINAPI *disasm_t)(const void *, SIZE_T, UINT, const char *, ID3DBlob **);
 typedef HRESULT (WINAPI *readblob_t)(const WCHAR *, ID3DBlob **);
 typedef HRESULT (WINAPI *writeblob_t)(ID3DBlob *, const WCHAR *, BOOL);
+typedef HRESULT (WINAPI *assemble_t)(const void *, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *, ID3DInclude *, UINT, ID3DBlob **, ID3DBlob **);
+typedef HRESULT (WINAPI *trace_offs_t)(const void *, SIZE_T, UINT, SIZE_T, SIZE_T, SIZE_T *, SIZE_T *);
+typedef HRESULT (WINAPI *disasm_reg_t)(const void *, SIZE_T, UINT, LPCSTR, SIZE_T, SIZE_T, SIZE_T *, ID3DBlob **);
+typedef HRESULT (WINAPI *loadmod_t)(const void *, SIZE_T, ID3D11Module **);
+typedef HRESULT (WINAPI *createlinker_t)(ID3D11Linker **);
+typedef HRESULT (WINAPI *createflg_t)(UINT, ID3D11FunctionLinkingGraph **);
+typedef HRESULT (WINAPI *reflectlib_t)(const void *, SIZE_T, REFIID, void **);
 
 static HRESULT reflect11(reflect_t f, const void *d, SIZE_T n, ID3D11ShaderReflection **r) { return f(d, n, &IID_Refl47, (void **)r); }
 
@@ -415,6 +422,234 @@ int main(int argc, char **argv)
     CHECK(pD3DReadFileToBlob(L"shader.cso", &b) == S_OK && b && b->lpVtbl->GetBufferSize(b) == dn && !memcmp(b->lpVtbl->GetBufferPointer(b), dx, dn));
     if (b) b->lpVtbl->Release(b);
     DeleteFileA("shader.cso");
+
+    /* ---- D3DAssemble cross-checked with vkd3d D3DDisassemble ---- */
+    {
+        GET(assemble_t, D3DAssemble);
+        if (pD3DAssemble) {
+            static const char ps20[] =
+                "ps_2_0\n"
+                "def c0, 0.5, 0.25, 1.0, 1.0\n"
+                "dcl v0\n"
+                "mul r0, v0, c0\n"
+                "mov oC0, r0\n";
+            ID3DBlob *ab = NULL, *ae = NULL, *dis = NULL;
+            CHECK(pD3DAssemble(ps20, sizeof ps20 - 1, "ps20.psh", NULL, NULL, 0, &ab, &ae) == S_OK && ab && !ae);
+            if (ab) {
+                CHECK(pD3DDisassemble(ab->lpVtbl->GetBufferPointer(ab), ab->lpVtbl->GetBufferSize(ab), 0, NULL, &dis) == S_OK && dis);
+                if (dis) {
+                    const char *ds = (const char *)dis->lpVtbl->GetBufferPointer(dis);
+                    CHECK(strstr(ds, "ps_2_0") && strstr(ds, "mul"));
+                    dis->lpVtbl->Release(dis);
+                }
+                ab->lpVtbl->Release(ab);
+            }
+            if (ae) ae->lpVtbl->Release(ae);
+        }
+    }
+
+    /* ---- D3DGetTraceInstructionOffsets & D3DDisassembleRegion on compiled HLSL ---- */
+    {
+        GET(trace_offs_t, D3DGetTraceInstructionOffsets);
+        GET(disasm_reg_t, D3DDisassembleRegion);
+        if (pD3DGetTraceInstructionOffsets && pD3DDisassembleRegion) {
+            SIZE_T total_exec = 0, total_all = 0;
+            SIZE_T offs[32] = { 0 };
+            CHECK(pD3DGetTraceInstructionOffsets(dx, dn, 0, 0, 32, offs, &total_exec) == S_OK && total_exec >= 2);
+            CHECK(pD3DGetTraceInstructionOffsets(dx, dn, 1 /* INCLUDE_NON_EXEC */, 0, 0, NULL, &total_all) == S_OK && total_all > total_exec);
+            for (SIZE_T i = 1; i < total_exec && i < 32; i++) CHECK(offs[i] > offs[i - 1]);
+            SIZE_T finish = 0;
+            ID3DBlob *reg = NULL;
+            CHECK(pD3DDisassembleRegion(dx, dn, 0, "vs_region", offs[0], 1, &finish, &reg) == S_OK && reg);
+            if (reg) {
+                CHECK(strstr((const char *)reg->lpVtbl->GetBufferPointer(reg), "vs_region") != NULL);
+                if (total_exec >= 2) CHECK(finish == offs[1]);
+                reg->lpVtbl->Release(reg);
+            }
+        }
+    }
+
+    /* ---- D3DLoadModule + Bind*ByName + D3DCreateLinker + Link -> D3DReflect verifies rebound slots ---- */
+    {
+        GET(loadmod_t, D3DLoadModule);
+        GET(createlinker_t, D3DCreateLinker);
+        GET(createflg_t, D3DCreateFunctionLinkingGraph);
+        if (pD3DLoadModule && pD3DCreateLinker && pD3DCreateFunctionLinkingGraph) {
+            ID3DBlob *ivs = NULL, *ips = NULL;
+            CHECK(pD3DCompile(imgui_vs, sizeof imgui_vs - 1, NULL, NULL, NULL, "main", "vs_4_0", 0, 0, &ivs, NULL) == S_OK && ivs);
+            CHECK(pD3DCompile(imgui_ps, sizeof imgui_ps - 1, NULL, NULL, NULL, "main", "ps_4_0", 0, 0, &ips, NULL) == S_OK && ips);
+            ID3D11Linker *lnk = NULL;
+            CHECK(pD3DCreateLinker(&lnk) == S_OK && lnk);
+            if (ivs && lnk) {
+                ID3D11Module *mod = NULL;
+                ID3D11ModuleInstance *inst = NULL;
+                CHECK(pD3DLoadModule(ivs->lpVtbl->GetBufferPointer(ivs), ivs->lpVtbl->GetBufferSize(ivs), &mod) == S_OK && mod);
+                if (mod) {
+                    CHECK(mod->lpVtbl->CreateInstance(mod, "", &inst) == S_OK && inst);
+                    if (inst) {
+                        CHECK(inst->lpVtbl->BindConstantBufferByName(inst, "vertexBuffer", 3, 0) == S_OK);
+                        CHECK(inst->lpVtbl->BindConstantBufferByName(inst, "noSuchCB", 4, 0) == S_FALSE);
+                        ID3DBlob *linked = NULL, *lerr = NULL;
+                        CHECK(lnk->lpVtbl->Link(lnk, inst, "main", "vs_4_0", 0, &linked, &lerr) == S_OK && linked && !lerr);
+                        if (linked) {
+                            ID3D11ShaderReflection *rr = NULL;
+                            CHECK(reflect11(pD3DReflect, linked->lpVtbl->GetBufferPointer(linked), linked->lpVtbl->GetBufferSize(linked), &rr) == S_OK && rr);
+                            if (rr) {
+                                D3D11_SHADER_INPUT_BIND_DESC bd;
+                                CHECK(rr->lpVtbl->GetResourceBindingDescByName(rr, "vertexBuffer", &bd) == S_OK && bd.BindPoint == 3);
+                                rr->lpVtbl->Release(rr);
+                            }
+                            ID3DBlob *dis = NULL;
+                            CHECK(pD3DDisassemble(linked->lpVtbl->GetBufferPointer(linked), linked->lpVtbl->GetBufferSize(linked), 0, NULL, &dis) == S_OK && dis);
+                            if (dis) {
+                                CHECK(strstr((const char *)dis->lpVtbl->GetBufferPointer(dis), "cb3") != NULL);
+                                dis->lpVtbl->Release(dis);
+                            }
+                            linked->lpVtbl->Release(linked);
+                        }
+                        if (lerr) lerr->lpVtbl->Release(lerr);
+                        inst->lpVtbl->Release(inst);
+                    }
+                    mod->lpVtbl->Release(mod);
+                }
+            }
+            if (ips && lnk) {
+                ID3D11Module *mod = NULL;
+                ID3D11ModuleInstance *inst = NULL;
+                CHECK(pD3DLoadModule(ips->lpVtbl->GetBufferPointer(ips), ips->lpVtbl->GetBufferSize(ips), &mod) == S_OK && mod);
+                if (mod) {
+                    CHECK(mod->lpVtbl->CreateInstance(mod, "", &inst) == S_OK && inst);
+                    if (inst) {
+                        CHECK(inst->lpVtbl->BindResourceByName(inst, "texture0", 5, 1) == S_OK);
+                        CHECK(inst->lpVtbl->BindSamplerByName(inst, "sampler0", 2, 1) == S_OK);
+                        ID3DBlob *linked = NULL, *lerr = NULL;
+                        CHECK(lnk->lpVtbl->Link(lnk, inst, "main", "ps_4_0", 0, &linked, &lerr) == S_OK && linked && !lerr);
+                        if (linked) {
+                            ID3D11ShaderReflection *rr = NULL;
+                            CHECK(reflect11(pD3DReflect, linked->lpVtbl->GetBufferPointer(linked), linked->lpVtbl->GetBufferSize(linked), &rr) == S_OK && rr);
+                            if (rr) {
+                                D3D11_SHADER_INPUT_BIND_DESC bd;
+                                CHECK(rr->lpVtbl->GetResourceBindingDescByName(rr, "texture0", &bd) == S_OK && bd.BindPoint == 5);
+                                CHECK(rr->lpVtbl->GetResourceBindingDescByName(rr, "sampler0", &bd) == S_OK && bd.BindPoint == 2);
+                                rr->lpVtbl->Release(rr);
+                            }
+                            linked->lpVtbl->Release(linked);
+                        }
+                        if (lerr) lerr->lpVtbl->Release(lerr);
+                        inst->lpVtbl->Release(inst);
+                    }
+                    mod->lpVtbl->Release(mod);
+                }
+            }
+            /* FunctionLinkingGraph -> CreateModuleInstance -> Link("main", "vs_5_0") -> D3DReflect */
+            if (lnk) {
+                ID3D11FunctionLinkingGraph *flg = NULL;
+                CHECK(pD3DCreateFunctionLinkingGraph(0, &flg) == S_OK && flg);
+                if (flg) {
+                    D3D11_PARAMETER_DESC in_p[2] = {
+                        { "pos", "POSITION", D3D_SVT_FLOAT, D3D_SVC_VECTOR, 1, 4, D3D_INTERPOLATION_UNDEFINED, D3D_PF_IN, 0, 0, 0, 0 },
+                        { "col", "COLOR", D3D_SVT_FLOAT, D3D_SVC_VECTOR, 1, 4, D3D_INTERPOLATION_UNDEFINED, D3D_PF_IN, 0, 0, 0, 0 },
+                    };
+                    D3D11_PARAMETER_DESC out_p[2] = {
+                        { "outPos", "SV_Position", D3D_SVT_FLOAT, D3D_SVC_VECTOR, 1, 4, D3D_INTERPOLATION_UNDEFINED, D3D_PF_OUT, 0, 0, 0, 0 },
+                        { "outCol", "COLOR", D3D_SVT_FLOAT, D3D_SVC_VECTOR, 1, 4, D3D_INTERPOLATION_UNDEFINED, D3D_PF_OUT, 0, 0, 0, 0 },
+                    };
+                    ID3D11LinkingNode *in_n = NULL, *out_n = NULL;
+                    ID3D11ModuleInstance *fmi = NULL;
+                    ID3DBlob *linked = NULL, *lerr = NULL;
+                    CHECK(flg->lpVtbl->SetInputSignature(flg, in_p, 2, &in_n) == S_OK && in_n);
+                    CHECK(flg->lpVtbl->SetOutputSignature(flg, out_p, 2, &out_n) == S_OK && out_n);
+                    CHECK(flg->lpVtbl->PassValue(flg, in_n, 0, out_n, 0) == S_OK);
+                    CHECK(flg->lpVtbl->PassValueWithSwizzle(flg, in_n, 1, "bgra", out_n, 1, "rgba") == S_OK);
+                    CHECK(flg->lpVtbl->CreateModuleInstance(flg, &fmi, &lerr) == S_OK && fmi && !lerr);
+                    if (fmi) {
+                        CHECK(lnk->lpVtbl->Link(lnk, fmi, "main", "vs_5_0", 0, &linked, &lerr) == S_OK && linked);
+                        if (linked) {
+                            ID3D11ShaderReflection *rr = NULL;
+                            CHECK(reflect11(pD3DReflect, linked->lpVtbl->GetBufferPointer(linked), linked->lpVtbl->GetBufferSize(linked), &rr) == S_OK && rr);
+                            if (rr) {
+                                D3D11_SHADER_DESC sd;
+                                CHECK(rr->lpVtbl->GetDesc(rr, &sd) == S_OK && sd.InputParameters == 2 && sd.OutputParameters == 2 && SHVER_MAJOR(sd.Version) == 5);
+                                rr->lpVtbl->Release(rr);
+                            }
+                            linked->lpVtbl->Release(linked);
+                        }
+                        if (lerr) lerr->lpVtbl->Release(lerr);
+                        fmi->lpVtbl->Release(fmi);
+                    }
+                    if (in_n) in_n->lpVtbl->Release(in_n);
+                    if (out_n) out_n->lpVtbl->Release(out_n);
+                    flg->lpVtbl->Release(flg);
+                }
+                lnk->lpVtbl->Release(lnk);
+            }
+            if (ivs) ivs->lpVtbl->Release(ivs);
+            if (ips) ips->lpVtbl->Release(ips);
+        }
+    }
+
+    /* ---- D3DReflectLibrary wrapping a real compiled shader DXBC (RDEF CB/var/type/binding reflection) ---- */
+    {
+        GET(reflectlib_t, D3DReflectLibrary);
+        if (pD3DReflectLibrary) {
+            static const GUID IID_LibRefl = { 0x54384f1b, 0x5b3e, 0x4bb7, { 0xae, 0x01, 0x60, 0xba, 0x30, 0x97, 0xcb, 0xb6 } };
+            typedef struct { const char *Creator; UINT Flags, FunctionCount; } TLibDesc;
+            typedef struct TFuncRefl TFuncRefl;
+            typedef struct {
+                HRESULT (WINAPI *GetDesc)(TFuncRefl *, void *);
+                ID3D11ShaderReflectionConstantBuffer *(WINAPI *GetConstantBufferByIndex)(TFuncRefl *, UINT);
+                ID3D11ShaderReflectionConstantBuffer *(WINAPI *GetConstantBufferByName)(TFuncRefl *, const char *);
+                HRESULT (WINAPI *GetResourceBindingDesc)(TFuncRefl *, UINT, D3D11_SHADER_INPUT_BIND_DESC *);
+                ID3D11ShaderReflectionVariable *(WINAPI *GetVariableByName)(TFuncRefl *, const char *);
+                HRESULT (WINAPI *GetResourceBindingDescByName)(TFuncRefl *, const char *, D3D11_SHADER_INPUT_BIND_DESC *);
+                void *(WINAPI *GetFunctionParameter)(TFuncRefl *, INT);
+            } TFuncReflVtbl;
+            struct TFuncRefl { const TFuncReflVtbl *lpVtbl; };
+            typedef struct TLibRefl TLibRefl;
+            typedef struct {
+                HRESULT (WINAPI *QueryInterface)(TLibRefl *, REFIID, void **);
+                ULONG (WINAPI *AddRef)(TLibRefl *);
+                ULONG (WINAPI *Release)(TLibRefl *);
+                HRESULT (WINAPI *GetDesc)(TLibRefl *, TLibDesc *);
+                TFuncRefl *(WINAPI *GetFunctionByIndex)(TLibRefl *, INT);
+            } TLibReflVtbl;
+            struct TLibRefl { const TLibReflVtbl *lpVtbl; };
+
+            /* Wrap compiled `vs` DXBC (dx, dn) inside a LIBF chunk */
+            SIZE_T lib_sz = 36 + 8 + dn;
+            unsigned char *lib = (unsigned char *)calloc(1, lib_sz);
+            if (lib) {
+                DWORD total = (DWORD)lib_sz, cnt = 1, off0 = 36, tag_libf = 0x4642494Cu, sub_sz = (DWORD)dn, ver1 = 1;
+                memcpy(lib, "DXBC", 4);
+                memcpy(lib + 20, &ver1, 4); memcpy(lib + 24, &total, 4); memcpy(lib + 28, &cnt, 4); memcpy(lib + 32, &off0, 4);
+                memcpy(lib + 36, &tag_libf, 4); memcpy(lib + 40, &sub_sz, 4); memcpy(lib + 44, dx, dn);
+                TLibRefl *lr = NULL;
+                CHECK(pD3DReflectLibrary(lib, lib_sz, &IID_LibRefl, (void **)&lr) == S_OK && lr);
+                if (lr) {
+                    TLibDesc ld = { 0 };
+                    CHECK(lr->lpVtbl->GetDesc(lr, &ld) == S_OK && ld.FunctionCount == 1);
+                    TFuncRefl *fn = lr->lpVtbl->GetFunctionByIndex(lr, 0);
+                    CHECK(fn != NULL);
+                    if (fn) {
+                        ID3D11ShaderReflectionConstantBuffer *cb = fn->lpVtbl->GetConstantBufferByIndex(fn, 0);
+                        D3D11_SHADER_BUFFER_DESC cbd;
+                        CHECK(cb && cb->lpVtbl->GetDesc(cb, &cbd) == S_OK && cbd.Variables >= 1);
+                        ID3D11ShaderReflectionVariable *v = fn->lpVtbl->GetVariableByName(fn, "mvp");
+                        D3D11_SHADER_VARIABLE_DESC vd;
+                        CHECK(v && v->lpVtbl->GetDesc(v, &vd) == S_OK && !strcmp(vd.Name, "mvp") && vd.Size == 64);
+                        ID3D11ShaderReflectionType *t = v->lpVtbl->GetType(v);
+                        D3D11_SHADER_TYPE_DESC td;
+                        CHECK(t && t->lpVtbl->GetDesc(t, &td) == S_OK && td.Rows == 4 && td.Columns == 4);
+                        D3D11_SHADER_INPUT_BIND_DESC bd;
+                        CHECK(fn->lpVtbl->GetResourceBindingDesc(fn, 0, &bd) == S_OK && bd.Name != NULL);
+                        CHECK(fn->lpVtbl->GetResourceBindingDescByName(fn, bd.Name, &bd) == S_OK);
+                    }
+                    lr->lpVtbl->Release(lr);
+                }
+                free(lib);
+            }
+        }
+    }
 
     code->lpVtbl->Release(code);
     if (!fails) printf("D3DCOMPILER OK\n");

@@ -253,12 +253,208 @@ static void test_shader_helpers(const char *dll)
     CHECK(effect((void *)ps, sizeof ps, 0, NULL, NULL, &fx) == E_NOTIMPL && !fx);
 }
 
+/* ---- Minimal ID3D10Effect C implementation for D3D10DisassembleEffect & D3DDisassemble10Effect ---- */
+typedef struct { ID3D10EffectType iface; const char *tname; UINT members; UINT unpacked; } MockEffType;
+typedef struct { ID3D10EffectVariable iface; const char *name; const char *sem; UINT offset; MockEffType *ty; ID3D10EffectConstantBuffer *parent_cb; } MockEffVar;
+typedef struct { ID3D10EffectConstantBuffer iface; const char *name; MockEffType *ty; MockEffVar *member0; } MockEffCB;
+typedef struct { ID3D10EffectShaderVariable iface; const BYTE *bc; UINT bc_len; } MockEffShaderVar;
+typedef struct { ID3D10EffectPass iface; const char *name; MockEffShaderVar *ps_var; } MockEffPass;
+typedef struct { ID3D10EffectTechnique iface; const char *name; MockEffPass *pass0; } MockEffTech;
+typedef struct { ID3D10Effect iface; BOOL valid; MockEffCB *cb0; MockEffVar *glob0; MockEffTech *tech0; } MockEff;
+
+static BOOL WINAPI met_valid(ID3D10EffectType *t) { (void)t; return TRUE; }
+static HRESULT WINAPI met_desc(ID3D10EffectType *t, D3D10_EFFECT_TYPE_DESC *d)
+{
+    MockEffType *m = (MockEffType *)t;
+    memset(d, 0, sizeof *d);
+    d->TypeName = m->tname; d->Members = m->members; d->UnpackedSize = m->unpacked;
+    return S_OK;
+}
+static ID3D10EffectType *WINAPI met_mbi(ID3D10EffectType *t, UINT i) { (void)t; (void)i; return NULL; }
+static ID3D10EffectType *WINAPI met_mbn(ID3D10EffectType *t, LPCSTR n) { (void)t; (void)n; return NULL; }
+static ID3D10EffectType *WINAPI met_mbs(ID3D10EffectType *t, LPCSTR s) { (void)t; (void)s; return NULL; }
+static LPCSTR WINAPI met_mname(ID3D10EffectType *t, UINT i) { (void)t; (void)i; return NULL; }
+static LPCSTR WINAPI met_msem(ID3D10EffectType *t, UINT i) { (void)t; (void)i; return NULL; }
+static ID3D10EffectTypeVtbl mock_eff_type_vtbl = {
+    met_valid, met_desc, met_mbi, met_mbn, met_mbs, met_mname, met_msem
+};
+
+static BOOL WINAPI mev_valid(ID3D10EffectVariable *v) { (void)v; return TRUE; }
+static ID3D10EffectType *WINAPI mev_type(ID3D10EffectVariable *v) { return &((MockEffVar *)v)->ty->iface; }
+static HRESULT WINAPI mev_desc(ID3D10EffectVariable *v, D3D10_EFFECT_VARIABLE_DESC *d)
+{
+    MockEffVar *m = (MockEffVar *)v;
+    memset(d, 0, sizeof *d);
+    d->Name = m->name; d->Semantic = m->sem; d->BufferOffset = m->offset;
+    return S_OK;
+}
+static ID3D10EffectVariable *WINAPI mev_null_u(ID3D10EffectVariable *v, UINT i) { (void)v; (void)i; return NULL; }
+static ID3D10EffectVariable *WINAPI mev_null_s(ID3D10EffectVariable *v, LPCSTR s) { (void)v; (void)s; return NULL; }
+static ID3D10EffectConstantBuffer *WINAPI mev_parent(ID3D10EffectVariable *v) { return ((MockEffVar *)v)->parent_cb; }
+static HRESULT WINAPI mev_raw(ID3D10EffectVariable *v, void *d, UINT o, UINT c) { (void)v; (void)d; (void)o; (void)c; return E_NOTIMPL; }
+static ID3D10EffectVariableVtbl mock_eff_var_vtbl = {
+    mev_valid, mev_type, mev_desc, mev_null_u, mev_null_s, mev_null_u, mev_null_s, mev_null_s, mev_null_u, mev_parent,
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, mev_raw, mev_raw
+};
+
+static BOOL WINAPI mecb_valid(ID3D10EffectConstantBuffer *c) { (void)c; return TRUE; }
+static ID3D10EffectType *WINAPI mecb_type(ID3D10EffectConstantBuffer *c) { return &((MockEffCB *)c)->ty->iface; }
+static HRESULT WINAPI mecb_desc(ID3D10EffectConstantBuffer *c, D3D10_EFFECT_VARIABLE_DESC *d)
+{
+    MockEffCB *m = (MockEffCB *)c;
+    memset(d, 0, sizeof *d);
+    d->Name = m->name;
+    return S_OK;
+}
+static ID3D10EffectVariable *WINAPI mecb_mbi(ID3D10EffectConstantBuffer *c, UINT i)
+{
+    MockEffCB *m = (MockEffCB *)c;
+    return i == 0 ? &m->member0->iface : NULL;
+}
+static ID3D10EffectVariable *WINAPI mecb_null_u(ID3D10EffectConstantBuffer *c, UINT i) { (void)c; (void)i; return NULL; }
+static ID3D10EffectVariable *WINAPI mecb_null_s(ID3D10EffectConstantBuffer *c, LPCSTR s) { (void)c; (void)s; return NULL; }
+static ID3D10EffectConstantBuffer *WINAPI mecb_parent(ID3D10EffectConstantBuffer *c) { (void)c; return NULL; }
+static HRESULT WINAPI mecb_raw(ID3D10EffectConstantBuffer *c, void *d, UINT o, UINT n) { (void)c; (void)d; (void)o; (void)n; return E_NOTIMPL; }
+static ID3D10EffectConstantBufferVtbl mock_eff_cb_vtbl = {
+    mecb_valid, mecb_type, mecb_desc, mecb_null_u, mecb_null_s, mecb_mbi, mecb_null_s, mecb_null_s, mecb_null_u, mecb_parent,
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, mecb_raw, mecb_raw,
+    NULL, NULL, NULL, NULL
+};
+
+static BOOL WINAPI mesv_valid(ID3D10EffectShaderVariable *s) { (void)s; return TRUE; }
+static HRESULT WINAPI mesv_sdesc(ID3D10EffectShaderVariable *s, UINT i, D3D10_EFFECT_SHADER_DESC *d)
+{
+    MockEffShaderVar *m = (MockEffShaderVar *)s;
+    if (i != 0) return E_INVALIDARG;
+    memset(d, 0, sizeof *d);
+    d->pBytecode = m->bc; d->BytecodeLength = m->bc_len;
+    return S_OK;
+}
+static ID3D10EffectShaderVariableVtbl mock_eff_svar_vtbl = {
+    mesv_valid, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+    mesv_sdesc, NULL, NULL, NULL, NULL, NULL
+};
+
+static BOOL WINAPI mep_valid(ID3D10EffectPass *p) { (void)p; return TRUE; }
+static HRESULT WINAPI mep_desc(ID3D10EffectPass *p, D3D10_PASS_DESC *d)
+{
+    MockEffPass *m = (MockEffPass *)p;
+    memset(d, 0, sizeof *d);
+    d->Name = m->name;
+    return S_OK;
+}
+static HRESULT WINAPI mep_nosh(ID3D10EffectPass *p, D3D10_PASS_SHADER_DESC *d) { (void)p; memset(d, 0, sizeof *d); return S_OK; }
+static HRESULT WINAPI mep_ps(ID3D10EffectPass *p, D3D10_PASS_SHADER_DESC *d)
+{
+    MockEffPass *m = (MockEffPass *)p;
+    d->pShaderVariable = &m->ps_var->iface;
+    d->ShaderIndex = 0;
+    return S_OK;
+}
+static ID3D10EffectPassVtbl mock_eff_pass_vtbl = {
+    mep_valid, mep_desc, mep_nosh, mep_nosh, mep_ps, NULL, NULL, NULL, NULL
+};
+
+static BOOL WINAPI metech_valid(ID3D10EffectTechnique *t) { (void)t; return TRUE; }
+static HRESULT WINAPI metech_desc(ID3D10EffectTechnique *t, D3D10_TECHNIQUE_DESC *d)
+{
+    MockEffTech *m = (MockEffTech *)t;
+    memset(d, 0, sizeof *d);
+    d->Name = m->name; d->Passes = 1;
+    return S_OK;
+}
+static ID3D10EffectPass *WINAPI metech_pbi(ID3D10EffectTechnique *t, UINT i)
+{
+    MockEffTech *m = (MockEffTech *)t;
+    return i == 0 ? &m->pass0->iface : NULL;
+}
+static ID3D10EffectTechniqueVtbl mock_eff_tech_vtbl = {
+    metech_valid, metech_desc, NULL, NULL, metech_pbi, NULL, NULL
+};
+
+static HRESULT WINAPI me_qi(ID3D10Effect *e, REFIID riid, void **out) { (void)e; (void)riid; if (out) *out = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI me_ref(ID3D10Effect *e) { (void)e; return 1; }
+static BOOL WINAPI me_valid(ID3D10Effect *e) { return ((MockEff *)e)->valid; }
+static BOOL WINAPI me_pool(ID3D10Effect *e) { (void)e; return FALSE; }
+static HRESULT WINAPI me_dev(ID3D10Effect *e, ID3D10Device **d) { (void)e; if (d) *d = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI me_desc(ID3D10Effect *e, D3D10_EFFECT_DESC *d)
+{
+    (void)e;
+    memset(d, 0, sizeof *d);
+    d->ConstantBuffers = 1; d->GlobalVariables = 1; d->Techniques = 1;
+    return S_OK;
+}
+static ID3D10EffectConstantBuffer *WINAPI me_cbi(ID3D10Effect *e, UINT i) { return i == 0 ? &((MockEff *)e)->cb0->iface : NULL; }
+static ID3D10EffectConstantBuffer *WINAPI me_cbn(ID3D10Effect *e, LPCSTR n) { (void)e; (void)n; return NULL; }
+static ID3D10EffectVariable *WINAPI me_vbi(ID3D10Effect *e, UINT i) { return i == 0 ? &((MockEff *)e)->glob0->iface : NULL; }
+static ID3D10EffectVariable *WINAPI me_vbn(ID3D10Effect *e, LPCSTR n) { (void)e; (void)n; return NULL; }
+static ID3D10EffectVariable *WINAPI me_vbs(ID3D10Effect *e, LPCSTR s) { (void)e; (void)s; return NULL; }
+static ID3D10EffectTechnique *WINAPI me_tbi(ID3D10Effect *e, UINT i) { return i == 0 ? &((MockEff *)e)->tech0->iface : NULL; }
+static ID3D10EffectTechnique *WINAPI me_tbn(ID3D10Effect *e, LPCSTR n) { (void)e; (void)n; return NULL; }
+static HRESULT WINAPI me_opt(ID3D10Effect *e) { (void)e; return S_OK; }
+static BOOL WINAPI me_isopt(ID3D10Effect *e) { (void)e; return FALSE; }
+static ID3D10EffectVtbl mock_eff_vtbl = {
+    me_qi, me_ref, me_ref, me_valid, me_pool, me_dev, me_desc, me_cbi, me_cbn, me_vbi, me_vbn, me_vbs, me_tbi, me_tbn, me_opt, me_isopt
+};
+
+static void test_disassemble_effect(const char *dll)
+{
+    typedef HRESULT (WINAPI *disasm_fx10_t)(ID3D10Effect *, BOOL, ID3D10Blob **);
+    typedef HRESULT (WINAPI *disasm_fx47_t)(ID3D10Effect *, UINT, ID3D10Blob **);
+    HMODULE m = LoadLibraryA(dll);
+    disasm_fx10_t dis10 = (disasm_fx10_t)GetProcAddress(m, "D3D10DisassembleEffect");
+    CHECK(dis10 != NULL);
+    if (!dis10) return;
+
+    MockEffType cb_ty = { { &mock_eff_type_vtbl }, "cbuffer", 1, 16 };
+    MockEffType f4_ty = { { &mock_eff_type_vtbl }, "float4", 0, 16 };
+    MockEffType tex_ty = { { &mock_eff_type_vtbl }, "Texture2D", 0, 0 };
+    MockEffVar member0 = { { &mock_eff_var_vtbl }, "gTint", NULL, 0, &f4_ty, NULL };
+    MockEffCB cb0 = { { &mock_eff_cb_vtbl }, "Globals", &cb_ty, &member0 };
+    member0.parent_cb = &cb0.iface;
+    MockEffVar glob0 = { { &mock_eff_var_vtbl }, "gTex", "TEX0", 0, &tex_ty, NULL };
+    MockEffShaderVar ps_var = { { &mock_eff_svar_vtbl }, ps, sizeof ps };
+    MockEffPass pass0 = { { &mock_eff_pass_vtbl }, "P0", &ps_var };
+    MockEffTech tech0 = { { &mock_eff_tech_vtbl }, "RenderTech", &pass0 };
+    MockEff eff = { { &mock_eff_vtbl }, TRUE, &cb0, &glob0, &tech0 };
+
+    ID3D10Blob *b = (ID3D10Blob *)1;
+    CHECK(dis10(NULL, FALSE, &b) == E_INVALIDARG && !b);
+    CHECK(dis10(&eff.iface, FALSE, NULL) == E_INVALIDARG);
+    eff.valid = FALSE;
+    b = (ID3D10Blob *)1;
+    CHECK(dis10(&eff.iface, FALSE, &b) == E_INVALIDARG && !b);
+    eff.valid = TRUE;
+
+    CHECK(dis10(&eff.iface, FALSE, &b) == S_OK && b);
+    if (b) {
+        const char *s = BUF(b);
+        CHECK(strstr(s, "fx_4_0") && strstr(s, "cbuffer Globals") && strstr(s, "float4 gTint"));
+        CHECK(strstr(s, "Texture2D gTex") && strstr(s, "technique10 RenderTech") && strstr(s, "pass P0"));
+        CHECK(strstr(s, "SetPixelShader") && strstr(s, "mul") && strstr(s, "ret"));
+        RELEASE(b);
+    }
+
+    /* Also check D3DDisassemble10Effect from d3dcompiler_47 & d3dcompiler_46 directly */
+    HMODULE c47 = LoadLibraryA("d3dcompiler_47.dll"), c46 = LoadLibraryA("d3dcompiler_46.dll");
+    disasm_fx47_t d47 = c47 ? (disasm_fx47_t)GetProcAddress(c47, "D3DDisassemble10Effect") : NULL;
+    disasm_fx47_t d46 = c46 ? (disasm_fx47_t)GetProcAddress(c46, "D3DDisassemble10Effect") : NULL;
+    CHECK(d47 != NULL && d46 != NULL);
+    if (d47) {
+        CHECK(d47(&eff.iface, 0, &b) == S_OK && b && strstr(BUF(b), "technique10 RenderTech"));
+        RELEASE(b);
+    }
+}
+
 int main(void)
 {
     test_masks("d3d10.dll");
     test_masks("d3d10_1.dll");
     test_shader_helpers("d3d10.dll");
     test_shader_helpers("d3d10_1.dll");
+    test_disassemble_effect("d3d10.dll");
+    test_disassemble_effect("d3d10_1.dll");
     printf(fails ? "D3D10 FAIL (%d)\n" : "D3D10 OK\n", fails);
     return fails != 0;
 }
