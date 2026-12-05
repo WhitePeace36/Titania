@@ -541,7 +541,7 @@ $(BUILD)/tests/filedlg.exe: tests/filedlg.c | $(BUILD)/tests
 # setupapi INF engine, advpack, sfc, regsvr32, WOW64 redirection; a DLL with DllRegisterServer/DllInstall next to it
 $(BUILD)/tests/setupapi.exe: tests/setupapi.c tests/setupapi_reg.c $(BUILD)/tests/uacchild_admin_rc.o | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -Wl,--kill-at -o $(BUILD)/tests/setupapi_reg.dll tests/setupapi_reg.c -ladvapi32
-	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/uacchild_admin_rc.o $(TEST_LIBS) -lsetupapi
+	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/uacchild_admin_rc.o $(TEST_LIBS) -lsetupapi -lcfgmgr32
 # installing services needs an administrator: the program asks for it in its manifest (UAC)
 $(BUILD)/tests/services.exe: tests/services.c $(BUILD)/tests/uacchild_admin_rc.o | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/uacchild_admin_rc.o $(TEST_LIBS)
