@@ -1995,6 +1995,52 @@ static void test_builtin_export_dir(void)
             export_dir_matches_getprocaddress_min(wnc, 1);
             FreeLibrary(wnc);
         }
+        /* Review 358 H1: ucrtbase nullptr tombstones (crt_nls_ucrt) must NOT leak from msvcrt into
+         * ucrtbase's PE EAT, GetProcAddress, _o_* aliases, or api-ms-win-crt-* sets (while msvcrt keeps them). */
+        {
+            static const char *const blocked[] = {
+                "__crtCompareStringA", "__crtCompareStringW",
+                "__crtLCMapStringA", "__crtLCMapStringW", "__crtGetLocaleInfoW",
+            };
+            HMODULE ms = LoadLibraryA("msvcrt.dll");
+            HMODULE uc = LoadLibraryA("ucrtbase.dll");
+            HMODULE cl = LoadLibraryA("api-ms-win-crt-locale-l1-1-0.dll");
+            CHECK(ms && uc && cl);
+            if (ms && uc && cl) {
+                for (unsigned bi = 0; bi < sizeof blocked / sizeof blocked[0]; bi++) {
+                    const char *sym = blocked[bi];
+                    char osym[48];
+                    snprintf(osym, sizeof osym, "_o_%s", sym);
+                    CHECK(export_by_walk(ms, sym, &in_dir) != NULL && GetProcAddress(ms, sym) != NULL);
+                    CHECK(!export_by_walk(uc, sym, &in_dir));
+                    CHECK(GetProcAddress(uc, sym) == NULL);
+                    CHECK(GetProcAddress(uc, osym) == NULL);
+                    CHECK(GetProcAddress(cl, sym) == NULL);
+                }
+                CHECK(export_by_walk(uc, "malloc", &in_dir) != NULL && GetProcAddress(uc, "malloc") != NULL);
+                FreeLibrary(cl);
+                FreeLibrary(uc);
+                FreeLibrary(ms);
+            }
+        }
+        /* Review 358 M2: kernel32-hosted non-base builtins expose their own compact PE EATs */
+        {
+            static const struct { const char *dll, *sym, *lacks; } k32_hosted[] = {
+                { "netapi32.dll",         "NetApiBufferFree", "CreateFileW" },
+                { "bcryptprimitives.dll", "ProcessPrng",      "CreateFileW" },
+                { "lz32.dll",             "LZOpenFileW",      "CreateFileW" },
+            };
+            for (unsigned ki = 0; ki < sizeof k32_hosted / sizeof k32_hosted[0]; ki++) {
+                HMODULE hm = LoadLibraryA(k32_hosted[ki].dll);
+                CHECK(hm != NULL);
+                if (!hm) continue;
+                void *wp = export_by_walk(hm, k32_hosted[ki].sym, &in_dir);
+                CHECK(wp != NULL && !in_dir && export_target(wp) == (void *)GetProcAddress(hm, k32_hosted[ki].sym));
+                CHECK(!export_by_walk(hm, k32_hosted[ki].lacks, &in_dir));
+                export_dir_matches_getprocaddress_min(hm, 1);
+                FreeLibrary(hm);
+            }
+        }
     }
 }
 

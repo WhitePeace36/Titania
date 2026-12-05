@@ -289,17 +289,15 @@ void *tt_loader::module_base_by_addr(const void *addr)
  * first access (review 73b M1: built eagerly it cost every 32-bit process ~2.5 ms and 210 KB): the
  * pages are reserved PROT_NONE, and the first read faults into tt_lazy_export_dir (seh32.cpp's fault
  * handler; VirtualQuery, VirtualProtect, IsBadReadPtr and ReadProcessMemory build it first too).
- * The other builtins stay headers only. An RVA holds 32 bits. In a 32-bit process base + RVA wraps
- * around to the function itself: the directory gives GetProcAddress's address. On x86-64 the functions
- * (the Linux binary's text) are out of an image's reach, so each name's RVA is a 16-byte thunk inside
- * the image, "jmp [rip+disp]" and int3 padding through the image's function table, to the address GetProcAddress returns; the thunks
- * (reserved after the directory, outside the data directory's range: an RVA inside it means a forwarder
- * string to every parser) are built together with the directory. A thunk is code only: data exports
- * (ntdll's __wine_unix_call_dispatcher, the CRT's variables) are left out of the 64-bit directory, and
- * GetProcAddress and import resolution keep returning the functions themselves (no extra jump on any
- * call path, nothing built at start-up). Ordinal-only
- * exports ("#N") and the "_o_" aliases are left out; ordinals are positions (Base 1) and
- * GetProcAddress by ordinal does not resolve them (Windows' numbers differ per build anyway). */
+ * The 5 base DLLs (ntdll, kernel32, kernelbase, win32u, user32) keep full fixed spans and .rsrc/body
+ * pages; all other builtin DLLs with exportable code symbols expose compact page-rounded PE export
+ * directories scanning their own tables (plus explicit Windows table aliases) without group pollution,
+ * while API sets and builtins without code exports stay header-only. Each code export's RVA points to a
+ * 32-byte hookable in-image .text thunk (14-byte plain prologue + FF 25 indirect jump through the image's
+ * .data function table, relocated via .reloc on i386; syscall stubs and ntdll/kernel32 body pages on
+ * base DLLs) so manual PE EAT walks, GetProcAddress, and imports return the exact same MEM_IMAGE address.
+ * Data exports (e.g. CRT variables; exception: i386 Wow64Transition in .data), ordinal-only exports ("#N"),
+ * and "_o_" aliases are left out of the PE directory; GetProcAddress still resolves them. */
 static bool is_kernelbase_only(const char *name);
 static bool advapi32_lacks(const char *name);
 static const char *base_dll_name(const char *lname)
@@ -397,6 +395,26 @@ static bool normaliz_name(const char *n)
     return !strcmp(n, "NormalizeString") || !strcmp(n, "IsNormalizedString") ||
            !strcmp(n, "IdnToAscii") || !strcmp(n, "IdnToUnicode") || !strcmp(n, "IdnToNameprepUnicode");
 }
+static bool bcryptprimitives_name(const char *n) { return !strcmp(n, "ProcessPrng"); }
+static bool lz32_name(const char *n)
+{
+    return !strncmp(n, "LZ", 2) || !strcmp(n, "CopyLZFile") || !strncmp(n, "GetExpandedName", 15);
+}
+static bool dxva2_name(const char *n)
+{
+    return !strncmp(n, "DXVA2", 5) || !strncmp(n, "GetNumberOfPhysicalMonitors", 27) ||
+           !strncmp(n, "GetPhysicalMonitors", 19) || !strncmp(n, "DestroyPhysicalMonitor", 22) ||
+           !strcmp(n, "DegaussMonitor") || !strcmp(n, "GetCapabilitiesStringLength") ||
+           !strcmp(n, "CapabilitiesRequestAndCapabilitiesReply") || !strncmp(n, "GetMonitor", 10) ||
+           !strncmp(n, "SetMonitor", 10) || !strcmp(n, "GetTimingReport") ||
+           !strcmp(n, "GetVCPFeatureAndVCPFeatureReply") || !strcmp(n, "SetVCPFeature") ||
+           !strncmp(n, "RestoreMonitorFactory", 21) || !strncmp(n, "SaveCurrent", 11);
+}
+static bool credui_name(const char *n) { return !strncmp(n, "CredUI", 6); }
+static bool cryptui_name(const char *n) { return !strncmp(n, "CryptUI", 7); }
+static bool dhcp_name(const char *n) { return !strncmp(n, "Dhcp", 4); }
+static bool esent_name(const char *n) { return !strncmp(n, "Jet", 3) && n[3] >= 'A' && n[3] <= 'Z'; }
+static bool wevtapi_name(const char *n) { return !strncmp(n, "Evt", 3) && n[3] >= 'A' && n[3] <= 'Z'; }
 /* Non-base builtins scan ONLY their own tables plus explicit Windows table-alias mappings (never
  * pulling in unrelated group members such as user32/gdi32 into rpcrt4.dll). */
 template <class F>
@@ -423,10 +441,19 @@ static void visit_nonbase_sources(const char *lname, F &&fn)
     else if (!strcmp(lname, "powrprof")) fn("kernel32", powrprof_name);
     else if (!strcmp(lname, "wtsapi32")) fn("kernel32", wts_name);
     else if (!strcmp(lname, "dsrole")) fn("kernel32", dsrole_name);
+    else if (!strcmp(lname, "netapi32")) fn("kernel32", netapi_name);
     else if (!strcmp(lname, "netutils") || !strcmp(lname, "wkscli")) { fn("netapi32", netapi_name); fn("kernel32", netapi_name); }
     else if (!strcmp(lname, "icmp")) fn("iphlpapi", icmp_name);
     else if (!strcmp(lname, "imagehlp")) fn("dbghelp", nullptr);
     else if (!strcmp(lname, "normaliz")) fn("kernel32", normaliz_name);
+    else if (!strcmp(lname, "bcryptprimitives")) fn("kernel32", bcryptprimitives_name);
+    else if (!strcmp(lname, "lz32")) fn("kernel32", lz32_name);
+    else if (!strcmp(lname, "dxva2")) fn("kernel32", dxva2_name);
+    else if (!strcmp(lname, "credui")) fn("kernel32", credui_name);
+    else if (!strcmp(lname, "cryptui")) fn("kernel32", cryptui_name);
+    else if (!strcmp(lname, "dhcpcsvc")) fn("kernel32", dhcp_name);
+    else if (!strcmp(lname, "esent")) fn("kernel32", esent_name);
+    else if (!strcmp(lname, "wevtapi")) fn("kernel32", wevtapi_name);
 }
 static void scan_table_only(const char *table_dll, dir_scratch &sc, bool (*keep)(const char *))
 {
@@ -434,8 +461,10 @@ static void scan_table_only(const char *table_dll, dir_scratch &sc, bool (*keep)
         if (strcmp(t->dll, table_dll)) continue;
         for (size_t i = 0; i < t->count && sc.n < sc.cap; i++) {
             const tt_export *e = &t->exports[i];
-            if (e->name[0] == '#' || !e->fn || wine_internal_name(e->name) || !strncmp(e->name, "Titania", 7) || (keep && !keep(e->name))) continue;
-            if (!is_code(e->fn)) continue;
+            /* Keep e->fn == nullptr tombstones (e.g. ucrtbase crt_nls_ucrt) through sorting and
+             * deduplication so they suppress fallback-table entries of the same name. */
+            if (e->name[0] == '#' || wine_internal_name(e->name) || !strncmp(e->name, "Titania", 7) || (keep && !keep(e->name))) continue;
+            if (e->fn && !is_code(e->fn)) continue;
             sc.ex[sc.n++] = e;
         }
     }
@@ -547,6 +576,15 @@ static uint8_t *nt_body, *nt_body_base;   /* ntdll's in-image entry thunks (RtlU
 void *tt_ntdll_rtl_user_thread_start(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_UTS_OFF : nullptr; }
 void *tt_ntdll_tpp_worker_thread(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_TPW_OFF : nullptr; }
 void *tt_ntdll_tpp_waiter_thread(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_TPWAIT_OFF : nullptr; }
+/* Async-signal-safe string concatenation (no snprintf in SIGSEGV lazy-fault path). */
+static const char *join_str(char *buf, size_t bufsz, const char *a, const char *b)
+{
+    size_t la = strlen(a), lb = strlen(b);
+    if (la + lb >= bufsz) return nullptr;
+    memcpy(buf, a, la);
+    memcpy(buf + la, b, lb + 1);
+    return buf;
+}
 static const char *export_forwarder(const char *lname, const char *name, char *buf, size_t bufsz)
 {
     if (!strcmp(lname, "kernel32")) {
@@ -600,13 +638,10 @@ static const char *export_forwarder(const char *lname, const char *name, char *b
         if (!strcmp(name, "SHGetInstanceExplorer")) return "SHCORE.GetProcessReference";
         if (!strcmp(name, "SHSetInstanceExplorer")) return "SHCORE.SetProcessReference";
     } else if (!strcmp(lname, "icmp")) {
-        snprintf(buf, bufsz, "IPHLPAPI.%s", name);
-        return buf;
+        return join_str(buf, bufsz, "IPHLPAPI.", name);
     } else if (!strcmp(lname, "imagehlp")) {
-        if (strcmp(name, "CheckSumMappedFile") && strcmp(name, "MapFileAndCheckSumA") && strcmp(name, "MapFileAndCheckSumW")) {
-            snprintf(buf, bufsz, "DBGHELP.%s", name);
-            return buf;
-        }
+        if (strcmp(name, "CheckSumMappedFile") && strcmp(name, "MapFileAndCheckSumA") && strcmp(name, "MapFileAndCheckSumW"))
+            return join_str(buf, bufsz, "DBGHELP.", name);
     }
     return nullptr;
 }
@@ -682,8 +717,13 @@ static size_t collect_builtin_exports(const char *lname, uint8_t **out_mem, size
     }
     for (size_t i = 0; i < sc.n; i++) pos[i] = i;
     dir_sort(sc.ex, pos, sc.n);
-    size_t n = 0;   /* one entry per name: the first */
-    for (size_t i = 0; i < sc.n; i++) if (!n || strcmp(sc.ex[n - 1]->name, sc.ex[i]->name)) sc.ex[n++] = sc.ex[i];
+    const char *prev = nullptr;
+    size_t n = 0;   /* one entry per name: the first (nullptr own-table tombstone suppresses fallback tables) */
+    for (size_t i = 0; i < sc.n; i++) {
+        if (prev && !strcmp(prev, sc.ex[i]->name)) continue;
+        prev = sc.ex[i]->name;
+        if (sc.ex[i]->fn) sc.ex[n++] = sc.ex[i];
+    }
     if (!n) { munmap(mem, scratch); return 0; }
     *out_mem = mem;
     *out_scratch = scratch;
@@ -742,7 +782,7 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
     const bool is_base = is_base_dll(lname);
     const bool is_ntdll = !strcmp(lname, "ntdll");
     char label[104];   /* the relay's "kernel32.dll!Name" */
-    snprintf(label, sizeof label, lname_has_ext(lname) ? "%s" : "%s.dll", lname);
+    if (!join_str(label, sizeof label, lname, lname_has_ext(lname) ? "" : ".dll")) label[0] = 0;
     const uint32_t at = LAZY_DIR_AT;
     const size_t span = dir_end - at;
 #ifdef __x86_64__
@@ -1080,10 +1120,11 @@ static std::vector<uint8_t> builtin_rsrc_build(const char *lname, uint32_t rsrc_
 }
 
 /* The layout of a builtin's image, the same in memory and in its system32/SysWOW64 file (tt_builtin_image_file).
- * Headers only for non-base builtins; the 5 base DLLs (ntdll, kernel32, kernelbase, win32u, user32): .rdata over
- * the export directory, .text over the export thunks plus optional syscall stubs / kernelbase RaiseException /
- * ntdll/kernel32 body pages, .rsrc (RT_VERSION + RT_MESSAGETABLE), .reloc (i386 HIGHLOW fixups for .text thunks),
- * then .data with the pointer pages and function table the thunks jump through. */
+ * API sets and builtins without exportable code symbols stay header-only (4 KiB). All other builtins get .rdata
+ * over the export directory, .text over the export thunks, .reloc (i386 HIGHLOW fixups for .text thunks), and .data
+ * with the function table the thunks jump through — using tight page-rounded per-DLL spans for non-base builtins,
+ * while the 5 base DLLs (ntdll, kernel32, kernelbase, win32u, user32) keep full fixed spans plus optional syscall
+ * stubs, kernelbase RaiseException, ntdll/kernel32 body pages, and .rsrc (RT_VERSION + RT_MESSAGETABLE). */
 struct builtin_layout {
     size_t size;
     bool dir, stubs, raise, body, nt_body, w32_data;
@@ -1396,8 +1437,8 @@ int tt_builtin_image_view_fill(uint8_t *base, size_t size)
     if (nt->FileHeader.Machine != PE_MACHINE || nt->OptionalHeader.Magic != PE_MAGIC) return 0;   /* the loader refuses it */
     if (nt->OptionalHeader.NumberOfRvaAndSizes <= DIR_EXPORT || !nt->OptionalHeader.DataDirectory[DIR_EXPORT].VirtualAddress)
         return 0;   /* a header page: no thunks */
-    /* a builtin's file: a "Name" of a base DLL and a table (.data without file data). Anything else
-     * with such a bare DOS header (programs and tests write minimal PE files too) is no business of this */
+    /* a builtin's file: a "Name" of a builtin DLL with an export directory and a table (.data without file data).
+     * Anything else with such a bare DOS header (programs and tests write minimal PE files too) is no business of this */
     size_t sec_at = 0x40 + 24 + nt->FileHeader.SizeOfOptionalHeader;
     if (sec_at + 40ull * nt->FileHeader.NumberOfSections > 0x1000) return 0;
     const IMAGE_SECTION_HEADER *sec = (const IMAGE_SECTION_HEADER *)(const void *)(base + sec_at);
@@ -2523,6 +2564,12 @@ extern "C" void tt___chkstk(void);
 extern "C" void tt__chkstk(void);
 extern "C" void tt__alloca_probe(void);
 #endif
+#ifndef __x86_64__
+static bool is_i386_fpconv_name(const char *n)
+{
+    return !strcmp(n, "_ftol") || !strcmp(n, "_ftol2") || !strcmp(n, "_ftol2_sse") || !strcmp(n, "_ftol2_sse_excpt");
+}
+#endif
 static bool relay_norelay(void *target, const char *name)
 {
     if (name && (!strcmp(name, "__chkstk") || !strcmp(name, "_chkstk") ||
@@ -2532,6 +2579,9 @@ static bool relay_norelay(void *target, const char *name)
                  !strcmp(name, "LdrInitializeThunk") || !strcmp(name, "RtlUserThreadStart") ||
                  !strcmp(name, "DbgUserBreakPoint") || !strcmp(name, "DbgBreakPoint")))
         return true;
+#ifndef __x86_64__
+    if (name && is_i386_fpconv_name(name)) return true;
+#endif
     if (target == (void *)tt_RtlCaptureContext || target == (void *)tt_RtlUserThreadStart ||
         target == (void *)tt_KiUserExceptionDispatcher) return true;
 #ifdef __x86_64__
@@ -2896,6 +2946,18 @@ static const char *shlwapi_wrap_target(const char *func, char *out, size_t outsz
     }
     return nullptr;
 }
+/* True if `dll`'s own export tables explicitly tombstone `sym` with fn == nullptr (e.g. ucrtbase
+ * crt_nls_ucrt suppressing msvcrt's LCID-signature __crt* NLS wrappers). */
+static bool own_export_blocked(const char *dll, const char *sym)
+{
+    if (!dll || !sym) return false;
+    for (tt_export_table *t = export_tables; t; t = t->next) {
+        if (strcmp(t->dll, dll)) continue;
+        for (size_t i = 0; i < t->count; i++)
+            if (!strcmp(t->exports[i].name, sym)) return t->exports[i].fn == nullptr;
+    }
+    return false;
+}
 /* Find the owning builtin DLL name for code export `sym` within `group` (skipping `skip_dll`,
  * win32u, and synthetic table names). Returns nullptr for data exports or hidden/internal names. */
 static const char *find_export_owner(const char *group, const char *skip_dll, const char *sym)
@@ -2957,6 +3019,14 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
             if (!strcmp(lookup, "DbgUserBreakPoint")) return nb + NT_BODY_USERBP_OFF;
             if (!strcmp(lookup, "DbgBreakPoint")) return nb + NT_BODY_DBGBP_OFF;
         }
+#ifndef __x86_64__
+        /* On i386, seh32.cpp treats faults inside [tt_fpconv_begin, tt_fpconv_end) as program FP exceptions
+         * and tests/crtext.c verifies ExceptionAddress lies inside [msvcrt!_ftol, msvcrt!_ftol2_sse_excpt+64]:
+         * return the direct fpconv entry points from msvcrt (bypassing the .text thunk) while keeping them
+         * callable in msvcrt's PE EAT for manual walkers. */
+        if (lookup && !strcmp(mlname, "msvcrt") && is_i386_fpconv_name(lookup))
+            return tt_builtin_lookup(m->name, lookup);
+#endif
         if (lookup && ld) {
             lazy_dir_ensure(*ld, relay_enabled());
             const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(const void *)(ld->base + LAZY_DIR_AT);
@@ -2992,7 +3062,9 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
                 }
             }
         }
+        if (lookup && own_export_blocked(mlname, lookup)) return NULL;
         if (depth < 8 && lookup && !strncmp(lookup, "_o_", 3) && lookup[3] && !strcmp(mlname, "ucrtbase")) {
+            if (own_export_blocked(mlname, lookup + 3)) return NULL;
             if (void *r = find_export(m, lookup + 3, 0, depth + 1)) return r;
         }
         /* API sets (api-ms-win-*, ext-ms-win-*) are virtual forwarders to their host DLL on Windows: resolve
@@ -3003,7 +3075,16 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
                              : !strcmp(m->builtin_group, "user32")   ? "user32"
                              : !strcmp(m->builtin_group, "msvcrt")   ? "ucrtbase"
                              : nullptr;
-            if (host) return resolve_forwarder_target(m, host, name, 0, depth);
+            if (host) {
+                void *r = resolve_forwarder_target(m, host, name, 0, depth);
+                if (r || strcmp(host, "ucrtbase") != 0) return r;
+                /* ucrtbase is a fallback builtin: if TITANIA_DLLOVERRIDES=ucrtbase=n prevented loading it
+                 * (no native ucrtbase.dll on disk), fall through to tt_builtin_lookup; if ucrtbase did load
+                 * and genuinely lacks `name` (e.g. crt_nls_ucrt tombstones), keep returning NULL. */
+                bool loaded = false;
+                { tt::ScopedLock l(tt_loader_lock); loaded = tt_find_module_by_name("ucrtbase") != nullptr; }
+                if (loaded) return NULL;
+            }
         }
         /* Non-base builtins whose group fallback resolves an export owned by another builtin (e.g. shcore -> shlwapi,
          * sechost -> advapi32): route through the owning DLL's in-image thunk for pointer-identity parity. */
