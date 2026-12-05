@@ -391,14 +391,18 @@ std::vector<WndGesture> gesture_cfgs;
 static WINAPI BOOL tt_SetGestureConfig(HWND h, DWORD reserved, UINT count, const void *cfg, UINT cb)
 {
     if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (reserved || cb != sizeof(GestureConfig_) || count > 256 || (count && !cfg)) {
+    if (reserved || cb != sizeof(GestureConfig_) || !count || count > 256 || !cfg) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
     std::vector<GestureConfig_> incoming(count);
+    bool has_zero = false, has_specific = false;
     for (UINT i = 0; i < count; i++) {
         memcpy(&incoming[i], (const uint8_t *)cfg + i * sizeof(GestureConfig_), sizeof(GestureConfig_));
         if (incoming[i].dwWant & incoming[i].dwBlock) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (incoming[i].dwID == 0) has_zero = true;
+        else has_specific = true;
     }
+    if (has_zero && has_specific) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     pthread_mutex_lock(&gesture_lock);
     /* prune destroyed windows opportunistically */
     for (size_t i = 0; i < gesture_cfgs.size(); ) {
@@ -432,7 +436,7 @@ static WINAPI BOOL tt_GetGestureConfig(HWND h, DWORD reserved, DWORD flags, UINT
         GestureConfig_ g = {};
         memcpy(&g, (const uint8_t *)cfg + i * sizeof(GestureConfig_), sizeof(GestureConfig_));
         g.dwWant = 0; g.dwBlock = 0;
-        for (HWND cur = h; cur; cur = (flags & 1u) ? (tt_window_get(cur) ? tt_window_get(cur)->parent : nullptr) : nullptr) {
+        for (HWND cur = h; cur; ) {
             bool found = false;
             for (const auto &e : gesture_cfgs) {
                 if (e.hwnd == cur) {
@@ -441,7 +445,9 @@ static WINAPI BOOL tt_GetGestureConfig(HWND h, DWORD reserved, DWORD flags, UINT
                     break;
                 }
             }
-            if (found) break;
+            if (found || !(flags & 1u)) break;
+            tt_window *w = tt_window_get(cur);
+            cur = w ? w->parent : nullptr;
         }
         memcpy((uint8_t *)cfg + i * sizeof(GestureConfig_), &g, sizeof(GestureConfig_));
     }

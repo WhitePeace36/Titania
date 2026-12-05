@@ -183,6 +183,19 @@ static void test_nobus(void)
     CHECK(Shell_NotifyIconGetRect(&id, NULL) == E_INVALIDARG);
     id.cbSize = 4;
     CHECK(Shell_NotifyIconGetRect(&id, &rc) == E_INVALIDARG);
+    /* L2 regression: undersized struct at a page boundary must not read past cbSize */
+    {
+        SYSTEM_INFO si; GetSystemInfo(&si);
+        BYTE *mem = VirtualAlloc(NULL, si.dwPageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        DWORD old = 0;
+        CHECK(mem && VirtualProtect(mem + si.dwPageSize, si.dwPageSize, PAGE_NOACCESS, &old));
+        if (mem) {
+            DWORD *tail = (DWORD *)(mem + si.dwPageSize - sizeof(DWORD));
+            *tail = 4;
+            CHECK(Shell_NotifyIconGetRect((const NOTIFYICONIDENTIFIER *)tail, &rc) == E_INVALIDARG);
+            VirtualFree(mem, 0, MEM_RELEASE);
+        }
+    }
     id.cbSize = sizeof id;
     CHECK(Shell_NotifyIconGetRect(&id, &rc) == E_FAIL && rc.left == 0 && rc.right == 0 && rc.top == 0 && rc.bottom == 0);
     DestroyWindow(h);

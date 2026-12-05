@@ -1038,28 +1038,42 @@ int main(void)
     }
     test_async_send();
     test_more_user32();
-    /* SetGestureConfig / GetGestureConfig */
+    /* SetGestureConfig / GetGestureConfig (including M5 GCF_INCLUDE_ANCESTORS and L7 validation) */
     {
-        HWND gw = CreateWindowExW(0, L"STATIC", L"g", 0, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
-        CHECK(gw != NULL);
+        HWND gw = CreateWindowExW(0, L"STATIC", L"g", WS_OVERLAPPEDWINDOW, 0, 0, 40, 40, NULL, NULL, NULL, NULL);
+        HWND child = CreateWindowExW(0, L"STATIC", L"c", WS_CHILD, 0, 0, 10, 10, gw, NULL, NULL, NULL);
+        CHECK(gw != NULL && child != NULL);
         GESTURECONFIG gc[2] = { { GID_PAN, GC_PAN_WITH_GUTTER, GC_PAN_WITH_INERTIA }, { GID_ZOOM, GC_ZOOM, 0 } };
         SetLastError(0xdead);
         CHECK(!SetGestureConfig(NULL, 0, 1, gc, sizeof(GESTURECONFIG)) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
         SetLastError(0xdead);
         CHECK(!SetGestureConfig(gw, 1, 1, gc, sizeof(GESTURECONFIG)) && GetLastError() == ERROR_INVALID_PARAMETER);
         SetLastError(0xdead);
+        CHECK(!SetGestureConfig(gw, 0, 0, gc, sizeof(GESTURECONFIG)) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdead);
         CHECK(!SetGestureConfig(gw, 0, 1, gc, sizeof(GESTURECONFIG) - 1) && GetLastError() == ERROR_INVALID_PARAMETER);
         GESTURECONFIG bad = { GID_PAN, GC_PAN, GC_PAN };
         SetLastError(0xdead);
         CHECK(!SetGestureConfig(gw, 0, 1, &bad, sizeof(GESTURECONFIG)) && GetLastError() == ERROR_INVALID_PARAMETER);
+        GESTURECONFIG mixed[2] = { { 0, GC_ALLGESTURES, 0 }, { GID_PAN, GC_PAN, 0 } };
+        SetLastError(0xdead);
+        CHECK(!SetGestureConfig(gw, 0, 2, mixed, sizeof(GESTURECONFIG)) && GetLastError() == ERROR_INVALID_PARAMETER);
         CHECK(SetGestureConfig(gw, 0, 2, gc, sizeof(GESTURECONFIG)));
         GESTURECONFIG out[2] = { { GID_PAN, 0, 0 }, { GID_ZOOM, 0, 0 } };
         UINT n = 2;
         CHECK(GetGestureConfig(gw, 0, 0, &n, out, sizeof(GESTURECONFIG)) && n == 2);
         CHECK(out[0].dwWant == GC_PAN_WITH_GUTTER && out[0].dwBlock == GC_PAN_WITH_INERTIA);
         CHECK(out[1].dwWant == GC_ZOOM && out[1].dwBlock == 0);
+        /* Child without GCF_INCLUDE_ANCESTORS sees 0; with GCF_INCLUDE_ANCESTORS inherits parent */
+        GESTURECONFIG cout[1] = { { GID_PAN, 0, 0 } };
+        n = 1;
+        CHECK(GetGestureConfig(child, 0, 0, &n, cout, sizeof(GESTURECONFIG)) && cout[0].dwWant == 0 && cout[0].dwBlock == 0);
+        n = 1;
+        CHECK(GetGestureConfig(child, 0, GCF_INCLUDE_ANCESTORS, &n, cout, sizeof(GESTURECONFIG)) &&
+              cout[0].dwWant == GC_PAN_WITH_GUTTER && cout[0].dwBlock == GC_PAN_WITH_INERTIA);
         SetLastError(0xdead);
         CHECK(!GetGestureConfig(gw, 0, 0, NULL, out, sizeof(GESTURECONFIG)) && GetLastError() == ERROR_INVALID_PARAMETER);
+        DestroyWindow(child);
         DestroyWindow(gw);
     }
     if (!fails) printf("USER32EXT OK\n");

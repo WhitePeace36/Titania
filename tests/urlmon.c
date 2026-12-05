@@ -220,6 +220,31 @@ static void test_urls(void)
     CHECK(!wcscmp(mime(L"x.ttmimetest", NULL, 0, NULL, 0, &hr), L"") && hr == E_FAIL);
 }
 
+/* M4 regression: site Release() re-entering SecurityManager::GetSecuritySite must not deadlock */
+typedef struct {
+    const IUnknownVtbl *lpVtbl;
+    LONG refs;
+    IInternetSecurityManager *sm;
+    int reentered;
+} ReentrantSite;
+static HRESULT WINAPI rsite_qi(IUnknown *u, REFIID r, void **o)
+{
+    if (IsEqualIID(r, &IID_IUnknown)) { *o = u; u->lpVtbl->AddRef(u); return S_OK; }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI rsite_addref(IUnknown *u) { return (ULONG)InterlockedIncrement(&((ReentrantSite *)u)->refs); }
+static ULONG WINAPI rsite_release(IUnknown *u)
+{
+    ReentrantSite *r = (ReentrantSite *)u;
+    LONG n = InterlockedDecrement(&r->refs);
+    if (n == 1 && r->sm) {
+        IInternetSecurityMgrSite *cur = (IInternetSecurityMgrSite *)1;
+        if (IInternetSecurityManager_GetSecuritySite(r->sm, &cur) == S_OK && cur == NULL) r->reentered++;
+    }
+    return (ULONG)n;
+}
+static const IUnknownVtbl reentrant_site_vtbl = { rsite_qi, rsite_addref, rsite_release };
+
 static void test_security_manager(void)
 {
     IInternetSecurityManager *sm = (IInternetSecurityManager *)1;
@@ -227,11 +252,15 @@ static void test_security_manager(void)
     CHECK(CoInternetCreateSecurityManager(NULL, &sm, 1) == E_INVALIDARG && sm == NULL);
     CHECK(CoInternetCreateSecurityManager(NULL, &sm, 0) == S_OK && sm != NULL);
 
-    /* Security site get/set */
+    /* Security site get/set + M4 re-entrant Release() */
     IInternetSecurityMgrSite *site = (IInternetSecurityMgrSite *)1;
     CHECK(IInternetSecurityManager_GetSecuritySite(sm, NULL) == E_POINTER);
     CHECK(IInternetSecurityManager_GetSecuritySite(sm, &site) == S_OK && site == NULL);
-    CHECK(IInternetSecurityManager_SetSecuritySite(sm, NULL) == S_OK);
+    ReentrantSite rs = { &reentrant_site_vtbl, 1, sm, 0 };
+    CHECK(IInternetSecurityManager_SetSecuritySite(sm, (IInternetSecurityMgrSite *)&rs) == S_OK && rs.refs == 2);
+    CHECK(IInternetSecurityManager_GetSecuritySite(sm, &site) == S_OK && site == (IInternetSecurityMgrSite *)&rs && rs.refs == 3);
+    IUnknown_Release((IUnknown *)site);
+    CHECK(IInternetSecurityManager_SetSecuritySite(sm, NULL) == S_OK && rs.refs == 1 && rs.reentered == 1);
 
     /* MapUrlToZone */
     DWORD zone = 99;
@@ -256,6 +285,7 @@ static void test_security_manager(void)
 
     /* SetZoneMapping + GetZoneMappings + ProcessUrlAction */
     CHECK(IInternetSecurityManager_SetZoneMapping(sm, URLZONE_UNTRUSTED, L"*.bad.test", SZM_CREATE) == S_OK);
+    CHECK(IInternetSecurityManager_SetZoneMapping(sm, URLZONE_UNTRUSTED, L"*.worse.test", SZM_CREATE) == S_OK);
     CHECK(IInternetSecurityManager_MapUrlToZone(sm, L"https://sub.bad.test/x", &zone, 0) == S_OK && zone == URLZONE_UNTRUSTED);
 
     DWORD pol = 99;
@@ -264,14 +294,23 @@ static void test_security_manager(void)
     CHECK(IInternetSecurityManager_ProcessUrlAction(sm, L"https://example.com/", URLACTION_DOWNLOAD_UNSIGNED_ACTIVEX, (BYTE *)&pol, sizeof pol, NULL, 0, 0, 0) == S_FALSE && pol == URLPOLICY_DISALLOW);
     CHECK(IInternetSecurityManager_ProcessUrlAction(sm, L"https://example.com/", URLACTION_SCRIPT_RUN, (BYTE *)&pol, 2, NULL, 0, 0, 0) == E_INVALIDARG);
 
-    IEnumString *en = NULL;
+    /* IEnumString Next/Skip/Reset/Clone */
+    IEnumString *en = NULL, *cl = NULL;
     CHECK(IInternetSecurityManager_GetZoneMappings(sm, URLZONE_UNTRUSTED, &en, 0) == S_OK && en != NULL);
     LPOLESTR pat = NULL; ULONG got = 0;
+    CHECK(IEnumString_Skip(en, 1) == S_OK);
+    CHECK(IEnumString_Clone(en, &cl) == S_OK && cl != NULL);
+    CHECK(IEnumString_Next(cl, 1, &pat, &got) == S_OK && got == 1 && pat && !wcscmp(pat, L"*.worse.test"));
+    CoTaskMemFree(pat); pat = NULL;
+    CHECK(IEnumString_Skip(cl, 5) == S_FALSE);
+    CHECK(IEnumString_Next(cl, 1, &pat, &got) == S_FALSE && got == 0);
+    IEnumString_Release(cl);
+    CHECK(IEnumString_Reset(en) == S_OK);
     CHECK(IEnumString_Next(en, 1, &pat, &got) == S_OK && got == 1 && pat && !wcscmp(pat, L"*.bad.test"));
     CoTaskMemFree(pat);
-    CHECK(IEnumString_Next(en, 1, &pat, &got) == S_FALSE && got == 0);
     IEnumString_Release(en);
     CHECK(IInternetSecurityManager_SetZoneMapping(sm, URLZONE_UNTRUSTED, L"*.bad.test", SZM_DELETE) == S_OK);
+    CHECK(IInternetSecurityManager_SetZoneMapping(sm, URLZONE_UNTRUSTED, L"*.worse.test", SZM_DELETE) == S_OK);
 
     /* QueryCustomPolicy + QI for IInternetSecurityManagerEx */
     BYTE *cp = (BYTE *)1; DWORD cpcb = 99;

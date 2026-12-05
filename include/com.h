@@ -60,8 +60,11 @@ inline bool operator==(const PROPERTYKEY &a, const PROPERTYKEY &b) { return a.fm
 /* CoTaskMemAlloc'd UTF-16 copy (callers free it with CoTaskMemFree: the process heap) */
 inline WCHAR *tt_co_wcsdup(const WCHAR *s)
 {
-    size_t n = (tt_wcslen(s) + 1) * sizeof(WCHAR);
+    size_t len = tt_wcslen(s);
+    if (len >= SIZE_MAX / sizeof(WCHAR)) return nullptr;
+    size_t n = (len + 1) * sizeof(WCHAR);
     WCHAR *r = (WCHAR *)tt_heap_alloc(n, false);
+    if (!r) return nullptr;
     memcpy(r, s, n);
     return r;
 }

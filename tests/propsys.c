@@ -337,7 +337,7 @@ static void test_memory_store(void)
     INamedPropertyStore_Release(nps);
     IPropertyStore_Release(ps);
 
-    /* DllGetClassObject for CLSID_InMemoryPropertyStore */
+    /* DllGetClassObject + CoCreateInstance for CLSID_InMemoryPropertyStore (L1) */
     HMODULE mod = LoadLibraryA("propsys.dll");
     CHECK(mod != NULL);
     if (mod) {
@@ -353,6 +353,101 @@ static void test_memory_store(void)
             IClassFactory_Release(cf);
         }
         FreeLibrary(mod);
+    }
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    {
+        IPropertyStore *ps3 = NULL;
+        CHECK(CoCreateInstance(&CLSID_InMemoryPropertyStore, NULL, CLSCTX_INPROC_SERVER, &IID_IPropertyStore, (void **)&ps3) == S_OK && ps3 != NULL);
+        if (ps3) IPropertyStore_Release(ps3);
+    }
+    CoUninitialize();
+}
+
+/* M4 regression: COM Release() re-entering MemoryPropertyStore must not deadlock */
+typedef struct {
+    const IUnknownVtbl *lpVtbl;
+    LONG refs;
+    IPropertyStore *store;
+    INamedPropertyStore *named;
+    int reentered;
+} ReentrantUnk;
+static HRESULT WINAPI ru_qi(IUnknown *u, REFIID r, void **o)
+{
+    if (IsEqualIID(r, &IID_IUnknown)) { *o = u; u->lpVtbl->AddRef(u); return S_OK; }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI ru_addref(IUnknown *u) { return (ULONG)InterlockedIncrement(&((ReentrantUnk *)u)->refs); }
+static ULONG WINAPI ru_release(IUnknown *u)
+{
+    ReentrantUnk *r = (ReentrantUnk *)u;
+    LONG n = InterlockedDecrement(&r->refs);
+    if (n == 1) {
+        /* Displaced from the store (only caller's ref remains): re-enter store under what used to hold lock_ */
+        DWORD c = 99;
+        if (r->store && IPropertyStore_GetCount(r->store, &c) == S_OK) r->reentered++;
+        if (r->named && INamedPropertyStore_GetNameCount(r->named, &c) == S_OK) r->reentered++;
+    }
+    return (ULONG)n;
+}
+static const IUnknownVtbl reentrant_unk_vtbl = { ru_qi, ru_addref, ru_release };
+
+static void test_review_regressions(void)
+{
+    /* H3 + Nit: overflow guard in PropVariantToStringVectorAlloc and NULL pElems in PropVariantToStringVector */
+    {
+        PROPVARIANT bad = { 0 };
+        bad.vt = VT_VECTOR | VT_LPWSTR;
+        bad.calpwstr.cElems = 2;
+        bad.calpwstr.pElems = NULL;
+        LPWSTR *arr = (LPWSTR *)1; ULONG cnt = 9;
+        CHECK(pPropVariantToStringVectorAlloc(&bad, &arr, &cnt) == E_INVALIDARG && !arr && cnt == 0);
+        LPWSTR out[2] = { NULL, NULL };
+        CHECK(pPropVariantToStringVector(&bad, out, 2, &cnt) == E_INVALIDARG && cnt == 0);
+        if (sizeof(void *) == 4) {
+            WCHAR *dummy = L"x";
+            bad.calpwstr.cElems = 0x40000001u;
+            bad.calpwstr.pElems = &dummy;
+            arr = (LPWSTR *)1; cnt = 9;
+            CHECK(pPropVariantToStringVectorAlloc(&bad, &arr, &cnt) == E_OUTOFMEMORY && !arr && cnt == 0);
+        }
+    }
+
+    /* L3: VariantCompare on unsupported types returns nonzero (-1), not 0 (equal) */
+    {
+        VARIANT v1, v2;
+        VariantInit(&v1); VariantInit(&v2);
+        v1.vt = VT_UNKNOWN; v1.punkVal = (IUnknown *)1;
+        v2.vt = VT_UNKNOWN; v2.punkVal = (IUnknown *)2;
+        CHECK(pVariantCompare(&v1, &v2) != 0);
+    }
+
+    /* M4: re-entrant Release() during SetValue / SetValueAndState / SetNamedValue */
+    {
+        IPropertyStore *ps = NULL;
+        IPropertyStoreCache *psc = NULL;
+        INamedPropertyStore *nps = NULL;
+        CHECK(PSCreateMemoryPropertyStore(&IID_IPropertyStore, (void **)&ps) == S_OK && ps);
+        CHECK(IPropertyStore_QueryInterface(ps, &IID_IPropertyStoreCache, (void **)&psc) == S_OK && psc);
+        CHECK(IPropertyStore_QueryInterface(ps, &IID_INamedPropertyStore, (void **)&nps) == S_OK && nps);
+
+        ReentrantUnk obj = { &reentrant_unk_vtbl, 1, ps, nps, 0 };
+        PROPVARIANT pv = { 0 }, emp = { 0 };
+        pv.vt = VT_UNKNOWN; pv.punkVal = (IUnknown *)&obj;
+
+        CHECK(IPropertyStore_SetValue(ps, &PKEY_Title, &pv) == S_OK && obj.refs == 2);
+        CHECK(IPropertyStore_SetValue(ps, &PKEY_Title, &emp) == S_OK && obj.refs == 1 && obj.reentered == 2);
+
+        obj.reentered = 0;
+        CHECK(IPropertyStoreCache_SetValueAndState(psc, &PKEY_Title, &pv, PSC_DIRTY) == S_OK && obj.refs == 2);
+        CHECK(IPropertyStoreCache_SetValueAndState(psc, &PKEY_Title, &emp, PSC_NORMAL) == S_OK && obj.refs == 1 && obj.reentered == 2);
+
+        obj.reentered = 0;
+        CHECK(INamedPropertyStore_SetNamedValue(nps, L"reent", &pv) == S_OK && obj.refs == 2);
+        CHECK(INamedPropertyStore_SetNamedValue(nps, L"reent", &emp) == S_OK && obj.refs == 1 && obj.reentered == 2);
+
+        INamedPropertyStore_Release(nps);
+        IPropertyStoreCache_Release(psc);
+        IPropertyStore_Release(ps);
     }
 }
 
@@ -371,6 +466,7 @@ int main(void)
     test_compare();
     test_property_keys();
     test_memory_store();
+    test_review_regressions();
     FreeLibrary(hpropsys);
     if (fail) { fprintf(stderr, "PROPSYS FAIL (%d)\n", fail); return 1; }
     printf("PROPSYS OK\n");

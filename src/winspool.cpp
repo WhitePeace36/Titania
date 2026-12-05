@@ -867,7 +867,6 @@ const char16_t *validate_driver_env(const WCHAR *env)
     static const char16_t *const envs[] = { u"Windows x64", u"Windows NT x86", u"Windows ARM", u"Windows ARM64", u"Windows 4.0" };
     const char16_t *def = TT_64 ? u"Windows x64" : u"Windows NT x86";
     if (!env || !*env) return def;
-    if (same_name(wstr_of(u"all"), env)) return def;
     for (const char16_t *e : envs) if (same_name(wstr_of(e), env)) return e;
     tt_set_last_error(ERROR_INVALID_ENVIRONMENT_);
     return nullptr;
@@ -955,7 +954,6 @@ void pack_driver(packer &pk, uint8_t *at, DWORD level, const tt_printer_desc &p,
 static BOOL get_printer_driver(HANDLE hp, const WCHAR *env, DWORD level, void *buf, DWORD cb, DWORD *needed, bool wide)
 {
     if (!buf && cb) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
-    if (buf && cb) memset(buf, 0, cb);   /* Windows zeroes the caller buffer even on failure */
     handle_use h(hp);
     if (!h) return FALSE;
     if (!needed) { tt_set_last_error(RPC_X_NULL_REF_POINTER_); return FALSE; }
@@ -964,6 +962,7 @@ static BOOL get_printer_driver(HANDLE hp, const WCHAR *env, DWORD level, void *b
     if (!sz) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
     const char16_t *env_name = validate_driver_env(env);
     if (!env_name) return FALSE;
+    if (buf && cb) memset(buf, 0, cb);
     tt_printer_desc p;
     if (!tt_printer_find(h->p.name.c_str(), &p)) p = h->p;
     packer pk(buf, cb, sz, wide);

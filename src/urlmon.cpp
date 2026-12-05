@@ -147,7 +147,9 @@ bool is_text(const BYTE *b, DWORD n)
 
 HRESULT dup(const WCHAR *s, WCHAR **out)
 {
-    size_t n = (wlen(s) + 1) * sizeof(WCHAR);
+    size_t len = wlen(s);
+    if (len >= SIZE_MAX / sizeof(WCHAR)) return E_OUTOFMEMORY_;
+    size_t n = (len + 1) * sizeof(WCHAR);
     auto alloc = (void *(WINAPI *)(size_t))tt_builtin_lookup("ole32", "CoTaskMemAlloc");
     WCHAR *p = alloc ? (WCHAR *)alloc(n) : nullptr;
     if (!p) return E_OUTOFMEMORY_;
@@ -339,11 +341,13 @@ public:
         if (!rgelt && celt) return E_POINTER;
         if (celt > 1 && !fetched) return E_INVALIDARG_;
         ULONG n = 0;
+        size_t start_pos = pos_;
         while (n < celt && pos_ < items_.size()) {
             const auto &s = items_[pos_];
             WCHAR *p = tt_co_wcsdup((const WCHAR *)s.c_str());
             if (!p) {
-                for (ULONG j = 0; j < n; j++) tt_heap_free(rgelt[j]);
+                for (ULONG j = 0; j < n; j++) { tt_heap_free(rgelt[j]); rgelt[j] = nullptr; }
+                pos_ = start_pos;
                 return E_OUTOFMEMORY_;
             }
             rgelt[n++] = p;
@@ -403,11 +407,12 @@ public:
     }
     HRESULT WINAPI SetSecuritySite(tt::IUnknown *pSite) override
     {
-        pthread_mutex_lock(&lock_);
         if (pSite) pSite->AddRef();
-        if (site_) site_->Release();
+        pthread_mutex_lock(&lock_);
+        tt::IUnknown *old = site_;
         site_ = pSite;
         pthread_mutex_unlock(&lock_);
+        if (old) old->Release();
         return S_OK;
     }
     HRESULT WINAPI GetSecuritySite(tt::IUnknown **ppSite) override

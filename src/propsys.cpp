@@ -537,15 +537,19 @@ public:
         memcpy(&src, pv, sizeof src);
         HRESULT hr = pv_copy(&tmp, &src);
         if (hr < 0) return hr;
+        PROPVARIANT old = {};
+        bool has_old = false;
         pthread_mutex_lock(&lock_);
         Entry *e = find_locked(k);
         if (e) {
-            pv_clear(&e->val);
+            old = e->val;
+            has_old = true;
             e->val = tmp;
         } else {
             items_.push_back({ k, tmp, PSC_NORMAL_ });
         }
         pthread_mutex_unlock(&lock_);
+        if (has_old) pv_clear(&old);
         return S_OK;
     }
 
@@ -614,16 +618,20 @@ public:
             HRESULT hr = pv_copy(&tmp, &src);
             if (hr < 0) return hr;
         }
+        PROPVARIANT old = {};
+        bool has_old = false;
         pthread_mutex_lock(&lock_);
         Entry *e = find_locked(k);
         if (e) {
-            pv_clear(&e->val);
+            old = e->val;
+            has_old = true;
             e->val = tmp;
             e->state = state;
         } else {
             items_.push_back({ k, tmp, state });
         }
         pthread_mutex_unlock(&lock_);
+        if (has_old) pv_clear(&old);
         return S_OK;
     }
 
@@ -653,23 +661,29 @@ public:
         if (!pszName || !pv) return E_INVALIDARG_;
         PROPVARIANT src = {}, tmp = {};
         memcpy(&src, pv, sizeof src);
-        HRESULT hr = pv_copy(&tmp, &src);
-        if (hr < 0) return hr;
+        if (src.vt != VT_EMPTY) {
+            HRESULT hr = pv_copy(&tmp, &src);
+            if (hr < 0) return hr;
+        }
+        PROPVARIANT old = {};
+        bool has_old = false;
         pthread_mutex_lock(&lock_);
         NamedEntry *e = find_named_locked(pszName);
         if (src.vt == VT_EMPTY) {
-            pv_clear(&tmp);
             if (e) {
-                pv_clear(&e->val);
+                old = e->val;
+                has_old = true;
                 named_.erase(named_.begin() + (e - named_.data()));
             }
         } else if (e) {
-            pv_clear(&e->val);
+            old = e->val;
+            has_old = true;
             e->val = tmp;
         } else {
             named_.push_back({ std::u16string((const char16_t *)pszName, tt_wcslen(pszName)), tmp });
         }
         pthread_mutex_unlock(&lock_);
+        if (has_old) pv_clear(&old);
         return S_OK;
     }
 
@@ -950,14 +964,12 @@ static WINAPI HRESULT tt_InitPropVariantFromStringVector(const WCHAR *const *str
         memset(elems, 0, (size_t)count * sizeof(WCHAR *));
         for (ULONG i = 0; i < count; i++) {
             const WCHAR *s = strs[i] ? strs[i] : (const WCHAR *)u"";
-            size_t cb = (tt_wcslen(s) + 1) * sizeof(WCHAR);
-            WCHAR *dup = (WCHAR *)co_alloc(cb);
+            WCHAR *dup = tt_co_wcsdup(s);
             if (!dup) {
                 for (ULONG j = 0; j < i; j++) co_free(elems[j]);
                 co_free(elems);
                 return E_OUTOFMEMORY_;
             }
-            memcpy(dup, s, cb);
             elems[i] = dup;
         }
     }
@@ -1124,7 +1136,7 @@ static WINAPI INT tt_VariantCompare(const void *p1, const void *p2)
         return -1;
     }
 
-    return 0;
+    return -1;
 }
 
 static WINAPI HRESULT tt_PSGetPropertyKeyFromName(const WCHAR *name, PROPERTYKEY *pkey)
@@ -1346,6 +1358,7 @@ static WINAPI HRESULT tt_PropVariantToStringVectorAlloc(const PROPVARIANT *pprop
         ULONG n = v.ca.cElems;
         if (n == 0) return S_OK;
         if (!v.ca.pElems) return E_INVALIDARG_;
+        if (n > (SIZE_MAX / sizeof(WCHAR *))) return E_OUTOFMEMORY_;
         WCHAR **arr = (WCHAR **)co_alloc((size_t)n * sizeof(WCHAR *));
         if (!arr) return E_OUTOFMEMORY_;
         WCHAR *const *src = (WCHAR *const *)v.ca.pElems;
@@ -1380,10 +1393,11 @@ static WINAPI HRESULT tt_PropVariantToStringVector(const PROPVARIANT *ppropvar, 
     if (!ppropvar || (!prgsz && crgsz)) return E_INVALIDARG_;
     PV v = read_pv(ppropvar);
     if (v.vt == (VT_VECTOR | VT_LPWSTR)) {
+        if (v.ca.cElems > 0 && !v.ca.pElems) return E_INVALIDARG_;
         ULONG n = v.ca.cElems < crgsz ? v.ca.cElems : crgsz;
         WCHAR *const *src = (WCHAR *const *)v.ca.pElems;
         for (ULONG i = 0; i < n; i++) {
-            const WCHAR *s = (src && src[i]) ? src[i] : (const WCHAR *)u"";
+            const WCHAR *s = src[i] ? src[i] : (const WCHAR *)u"";
             prgsz[i] = tt_co_wcsdup(s);
             if (!prgsz[i]) {
                 for (ULONG j = 0; j < i; j++) { co_free(prgsz[j]); prgsz[j] = nullptr; }
@@ -1455,6 +1469,15 @@ static WINAPI HRESULT tt_PropVariantToFileTime(const PROPVARIANT *p, DWORD flags
     }
     return DISP_E_TYPEMISMATCH_;
 }
+
+static HRESULT create_mem_store(const GUID &iid, void **out)
+{
+    MemoryPropertyStore *s = new MemoryPropertyStore();
+    HRESULT hr = s->QueryInterface(iid, out);
+    s->Release();
+    return hr;
+}
+TT_COM_CLASS(InMemoryPropertyStore, CLSID_InMemoryPropertyStore_, create_mem_store)
 
 static WINAPI HRESULT tt_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {

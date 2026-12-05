@@ -95,6 +95,9 @@ def parse(path):
                 dst.add((dll, '#%d' % (v & 0xFFFF)))
             else:
                 rva = v - addr_base
+                if rva < 0:
+                    ilt += thunk
+                    continue
                 n = cstr(d, rva_to_off(secs, rva + 2))
                 if n:
                     dst.add((dll, n))

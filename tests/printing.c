@@ -194,15 +194,28 @@ static void test_printer_driver(void)
         SetLastError(0xdeadbeef);
         CHECK(!GetPrinterDriverW(h, NULL, bad_levels[i], NULL, 0, &need) && GetLastError() == ERROR_INVALID_LEVEL);
     }
-    /* Invalid environment, NULL pcbNeeded, NULL buf with nonzero cbBuf */
+    /* Invalid environment ("all" is only valid for EnumPrinterDrivers), NULL pcbNeeded, NULL buf with nonzero cbBuf */
     SetLastError(0xdeadbeef);
     CHECK(!GetPrinterDriverW(h, L"NoSuchEnv", 2, NULL, 0, &need) && GetLastError() == ERROR_INVALID_ENVIRONMENT);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetPrinterDriverW(h, L"all", 2, NULL, 0, &need) && GetLastError() == ERROR_INVALID_ENVIRONMENT);
     SetLastError(0xdeadbeef);
     CHECK(!GetPrinterDriverA(h, "NoSuchEnv", 2, NULL, 0, &need) && GetLastError() == ERROR_INVALID_ENVIRONMENT);
     SetLastError(0xdeadbeef);
     CHECK(!GetPrinterDriverW(h, NULL, 2, NULL, 0, NULL) && GetLastError() == RPC_X_NULL_REF_POINTER);
     SetLastError(0xdeadbeef);
     CHECK(!GetPrinterDriverW(h, NULL, 2, NULL, 128, &need) && GetLastError() == ERROR_INVALID_USER_BUFFER);
+    /* L6: invalid handle / level / env must not clobber caller buffer */
+    {
+        BYTE sentinel[16];
+        memset(sentinel, 0x5A, sizeof sentinel);
+        SetLastError(0xdeadbeef);
+        CHECK(!GetPrinterDriverW(NULL, NULL, 2, sentinel, sizeof sentinel, &need) && GetLastError() == ERROR_INVALID_HANDLE);
+        CHECK(sentinel[0] == 0x5A && sentinel[15] == 0x5A);
+        SetLastError(0xdeadbeef);
+        CHECK(!GetPrinterDriverW(h, NULL, 99, sentinel, sizeof sentinel, &need) && GetLastError() == ERROR_INVALID_LEVEL);
+        CHECK(sentinel[0] == 0x5A && sentinel[15] == 0x5A);
+    }
     /* Valid levels 1, 2, 3, 4, 5, 6, 8 (W and A) */
     const DWORD levels[] = { 1, 2, 3, 4, 5, 6, 8 };
     const WCHAR *exp_env_w = sizeof(void *) == 8 ? L"Windows x64" : L"Windows NT x86";

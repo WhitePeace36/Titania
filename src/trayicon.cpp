@@ -748,9 +748,9 @@ static_assert(sizeof(NotifyIconId_) == (TT_64 ? 40 : 28) && offsetof(NotifyIconI
 static WINAPI HRESULT tt_Shell_NotifyIconGetRect(const void *id_in, RECT *rect)
 {
     if (!id_in || !rect) return E_INVALIDARG;
-    NotifyIconId_ id = {};
-    memcpy(&id, id_in, sizeof id);
-    if (id.cbSize != sizeof(NotifyIconId_)) return E_INVALIDARG;
+    DWORD cb = 0;
+    memcpy(&cb, id_in, sizeof cb);
+    if (cb != sizeof(NotifyIconId_)) return E_INVALIDARG;
     RECT zero = {};
     memcpy(rect, &zero, sizeof zero);
     /* StatusNotifierItem does not expose screen geometry; report E_FAIL honestly (same as Windows when hidden). */
