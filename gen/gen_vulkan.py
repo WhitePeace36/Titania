@@ -23,10 +23,10 @@ SPECIAL = {
     # the QPC time domain (vulkan.cpp)
     "vkGetPhysicalDeviceCalibrateableTimeDomainsKHR", "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT",
     "vkGetCalibratedTimestampsKHR", "vkGetCalibratedTimestampsEXT",
-    # swapchains on another process's window (vulkan.cpp, 64-bit only)
+    # swapchains on another process's window (vulkan.cpp, 64-bit only) and WSI diagnostics
     "vkCreateSwapchainKHR", "vkDestroySwapchainKHR", "vkGetSwapchainImagesKHR", "vkAcquireNextImageKHR", "vkAcquireNextImage2KHR",
-    "vkQueuePresentKHR", "vkWaitForPresentKHR", "vkWaitForPresent2KHR", "vkDestroyDevice", "vkReleaseSwapchainImagesKHR",
-    "vkReleaseSwapchainImagesEXT",
+    "vkQueuePresentKHR", "vkWaitForPresentKHR", "vkWaitForPresent2KHR", "vkGetSwapchainStatusKHR", "vkDestroyDevice",
+    "vkReleaseSwapchainImagesKHR", "vkReleaseSwapchainImagesEXT",
 }
 GLOBAL = {"vkCreateInstance", "vkEnumerateInstanceExtensionProperties",
           "vkEnumerateInstanceLayerProperties", "vkEnumerateInstanceVersion", "vkGetInstanceProcAddr"}

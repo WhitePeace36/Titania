@@ -28,8 +28,9 @@ SPECIAL = {
     "vkEnumerateInstanceExtensionProperties", "vkEnumerateDeviceExtensionProperties",
     "vkGetPhysicalDeviceSurfaceCapabilitiesKHR", "vkGetPhysicalDeviceSurfaceCapabilities2KHR",
     "vkDestroySurfaceKHR", "vkGetPhysicalDeviceSurfaceSupportKHR", "vkCreateDebugUtilsMessengerEXT", "vkDestroyDebugUtilsMessengerEXT",
-    # swapchains on this process's windows (vulkan.cpp, bugs 266, 282)
-    "vkCreateSwapchainKHR", "vkDestroySwapchainKHR", "vkQueuePresentKHR",
+    # swapchains on this process's windows (vulkan.cpp, bugs 266, 282) and WSI diagnostics
+    "vkCreateSwapchainKHR", "vkDestroySwapchainKHR", "vkAcquireNextImageKHR", "vkAcquireNextImage2KHR",
+    "vkQueuePresentKHR", "vkWaitForPresentKHR", "vkWaitForPresent2KHR", "vkGetSwapchainStatusKHR",
     "vkCreateDebugReportCallbackEXT", "vkDestroyDebugReportCallbackEXT", "vkCreateDevice",
     "vkEnumerateInstanceLayerProperties", "vkEnumerateDeviceLayerProperties", "vkEnumerateInstanceVersion", "vkWaitSemaphores",
     # the QPC time domain (vulkan.cpp)
