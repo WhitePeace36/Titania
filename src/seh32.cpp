@@ -50,7 +50,6 @@ extern "C" void __attribute__((noreturn)) tt_restore_context32_iret(CONTEXT *);
 extern "C" {
 void tt_KiUserExceptionDispatcher(void);
 void *tt_instr_kued = (void *)tt_KiUserExceptionDispatcher;   /* loader.cpp: ntdll's in-image KiUserExceptionDispatcher thunk */
-uintptr_t tt_ntdll_userbp_pc32, tt_ntdll_dbgbp_pc32;          /* loader.cpp: ntdll's in-image int3; ret stubs */
 }
 extern "C" CDECL int tt__setjmp(void *);
 extern "C" CDECL int tt__setjmp3(void *, int, ...);
@@ -281,7 +280,7 @@ static void __attribute__((noreturn)) restore_context(CONTEXT *c, const FLOATING
         memcpy(fx + 24, &mxcsr, 4);
         __asm__ volatile("fxrstor %0" : : "m"(fx));
     }
-    if (c->ContextFlags & 0x10) tt_dr_restore(c);   /* (inline: every restore passes here) */
+    if ((c->ContextFlags & (CONTEXT_i386 | 0x10u)) == (CONTEXT_i386 | 0x10u)) tt_dr_restore(c);   /* (inline: every restore passes here) */
     if (c->EFlags & 0x10100u) tt_restore_context32_iret(c);   /* TF/RF: iretl (seh.cpp) */
     tt_restore_context32(c);
 }
@@ -958,10 +957,8 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         if (uintptr_t r = tt_peek_resume(pc)) { tt_peek_fault_addr = (uintptr_t)si->si_addr; tt_peek_fault_vm = vm; g[REG_EIP] = (greg_t)r; return; }
     }
     /* ntdll!DbgUserBreakPoint / DbgBreakPoint: real int3; ret stubs in the runtime or ntdll's image (pc points at ret) */
-    uintptr_t ubp = __atomic_load_n(&tt_ntdll_userbp_pc32, __ATOMIC_ACQUIRE);
-    uintptr_t dbp = __atomic_load_n(&tt_ntdll_dbgbp_pc32, __ATOMIC_ACQUIRE);
     bool dbg_bp_trap = sig == SIGTRAP && pe_thread && si->si_code != TRAP_TRACE && si->si_code != TRAP_HWBKPT
-                       && si->si_code != 6 && (tt_is_dbg_bp_addr(pc - 1) || (ubp && pc - 1 == ubp) || (dbp && pc - 1 == dbp));
+                       && si->si_code != 6 && tt_is_dbg_bp_addr(pc - 1);
     if (!pe_thread || (!chkstk_fault && !dbg_bp_trap && in_host_code(pc))) {
         if (vm == 2) {   /* the end of the stack: open what this code needs; the program gets the overflow when it is back there */
             tt_thread *t = tt_current();
@@ -1160,8 +1157,9 @@ static WINAPI NTSTATUS tt_NtRaiseException(EXCEPTION_RECORD *rec, CONTEXT *ctx, 
     if (first_chance) {
         dispatch_exception(&local_rec, &local_ctx);
     } else {
+        const FLOATING_SAVE_AREA orig_fp = local_ctx.FloatSave;
         if (tt_dbg_on && tt_dbg_exception(&local_rec, &local_ctx, false, false))
-            restore_context(&local_ctx);
+            restore_context(&local_ctx, &orig_fp);
         tt_log("unhandled NtRaiseException %#x at %p\n", (unsigned)local_rec.ExceptionCode, local_rec.ExceptionAddress);
         tt_exit_process((int)local_rec.ExceptionCode);
     }

@@ -674,21 +674,40 @@ tt_restore_context32_iret:
     movl 4(%esp), %eax
     movl 0xc4(%eax), %edx
     subl $24, %edx                     /* [eax][ecx][edx][eip][cs][eflags] below the target esp */
+    /* Read all fields from ctx before writing to (%edx) so a target esp overlapping ctx
+     * (including ctx+0x9c..0xc8) cannot corrupt unread registers, and handle overlap with (%esp). */
     movl 0x9c(%eax), %edi
     movl 0xa0(%eax), %esi
     movl 0xa4(%eax), %ebx
     movl 0xb4(%eax), %ebp
-    movl 0xb0(%eax), %ecx; movl %ecx, 0(%edx)
-    movl 0xac(%eax), %ecx; movl %ecx, 4(%edx)
-    movl 0xa8(%eax), %ecx; movl %ecx, 8(%edx)
-    movl 0xb8(%eax), %ecx; movl %ecx, 12(%edx)
-    xorl %ecx, %ecx
-    movw %cs, %cx
-    movl %ecx, 16(%edx)
     movl 0xc0(%eax), %ecx
     andl $0x250fd5, %ecx
     orl $0x202, %ecx
-    movl %ecx, 20(%edx)
+    pushl %ecx                         /* 20(%esp): eflags */
+    xorl %ecx, %ecx
+    movw %cs, %cx
+    pushl %ecx                         /* 16(%esp): cs */
+    pushl 0xb8(%eax)                   /* 12(%esp): eip */
+    pushl 0xa8(%eax)                   /*  8(%esp): edx */
+    pushl 0xac(%eax)                   /*  4(%esp): ecx */
+    pushl 0xb0(%eax)                   /*  0(%esp): eax */
+    cmpl %esp, %edx
+    ja 1f
+    movl  0(%esp), %ecx; movl %ecx,  0(%edx)
+    movl  4(%esp), %ecx; movl %ecx,  4(%edx)
+    movl  8(%esp), %ecx; movl %ecx,  8(%edx)
+    movl 12(%esp), %ecx; movl %ecx, 12(%edx)
+    movl 16(%esp), %ecx; movl %ecx, 16(%edx)
+    movl 20(%esp), %ecx; movl %ecx, 20(%edx)
+    jmp 2f
+1:
+    movl 20(%esp), %ecx; movl %ecx, 20(%edx)
+    movl 16(%esp), %ecx; movl %ecx, 16(%edx)
+    movl 12(%esp), %ecx; movl %ecx, 12(%edx)
+    movl  8(%esp), %ecx; movl %ecx,  8(%edx)
+    movl  4(%esp), %ecx; movl %ecx,  4(%edx)
+    movl  0(%esp), %ecx; movl %ecx,  0(%edx)
+2:
     movl %edx, %esp
     popl %eax
     popl %ecx
@@ -707,14 +726,29 @@ tt_restore_context32:
     movl 0xa0(%eax), %esi
     movl 0xa4(%eax), %ebx
     movl 0xb4(%eax), %ebp
-    movl 0xb0(%eax), %ecx; movl %ecx, 0(%edx)
-    movl 0xac(%eax), %ecx; movl %ecx, 4(%edx)
-    movl 0xa8(%eax), %ecx; movl %ecx, 8(%edx)
+    pushl 0xb8(%eax)                   /* 16(%esp): eip */
     movl 0xc0(%eax), %ecx
     andl $0x250fd5, %ecx
     orl $0x202, %ecx
-    movl %ecx, 12(%edx)
-    movl 0xb8(%eax), %ecx; movl %ecx, 16(%edx)
+    pushl %ecx                         /* 12(%esp): eflags */
+    pushl 0xa8(%eax)                   /*  8(%esp): edx */
+    pushl 0xac(%eax)                   /*  4(%esp): ecx */
+    pushl 0xb0(%eax)                   /*  0(%esp): eax */
+    cmpl %esp, %edx
+    ja 1f
+    movl  0(%esp), %ecx; movl %ecx,  0(%edx)
+    movl  4(%esp), %ecx; movl %ecx,  4(%edx)
+    movl  8(%esp), %ecx; movl %ecx,  8(%edx)
+    movl 12(%esp), %ecx; movl %ecx, 12(%edx)
+    movl 16(%esp), %ecx; movl %ecx, 16(%edx)
+    jmp 2f
+1:
+    movl 16(%esp), %ecx; movl %ecx, 16(%edx)
+    movl 12(%esp), %ecx; movl %ecx, 12(%edx)
+    movl  8(%esp), %ecx; movl %ecx,  8(%edx)
+    movl  4(%esp), %ecx; movl %ecx,  4(%edx)
+    movl  0(%esp), %ecx; movl %ecx,  0(%edx)
+2:
     movl %edx, %esp
     popl %eax
     popl %ecx

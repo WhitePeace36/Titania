@@ -1583,17 +1583,13 @@ asm(".text\n.p2align 4\n"
 extern "C" void WINAPI tt_DbgUserBreakPoint(void);
 extern "C" void WINAPI tt_DbgBreakPoint(void);
 
-#ifdef __x86_64__
 extern "C" uintptr_t tt_ntdll_userbp_pc, tt_ntdll_dbgbp_pc;
-#endif
 bool tt_is_dbg_bp_addr(uintptr_t pc)
 {
     if (pc == (uintptr_t)tt_DbgUserBreakPoint || pc == (uintptr_t)tt_DbgBreakPoint) return true;
-#ifdef __x86_64__
     uintptr_t u = __atomic_load_n(&tt_ntdll_userbp_pc, __ATOMIC_ACQUIRE);
     uintptr_t d = __atomic_load_n(&tt_ntdll_dbgbp_pc, __ATOMIC_ACQUIRE);
     if ((u && pc == u) || (d && pc == d)) return true;
-#endif
     return false;
 }
 
