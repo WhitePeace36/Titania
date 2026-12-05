@@ -1205,6 +1205,63 @@ static DWORD policy(LPCSTR pol, PCCERT_CHAIN_CONTEXT ch, DWORD flags, void *extr
     if (elem) *elem = ps.lElementIndex;
     return ps.dwError;
 }
+static void test_policy_debug_and_align(void)
+{
+    HCERTCHAINENGINE eng = pki_engine();
+    HCERTSTORE extra = pki_store();
+    /* M1 regression: AUTHTYPE_CLIENT with uninitialized/garbage pwszServerName on a failing chain
+     * must not crash under TITANIA_DEBUG=1 */
+    PCCERT_CHAIN_CONTEXT exp_ch = chain_of(eng, fx_expired_der, sizeof fx_expired_der, extra, 0, NULL);
+    if (exp_ch) {
+        SSL_EXTRA_CERT_CHAIN_POLICY_PARA ssl;
+        memset(&ssl, 0, sizeof ssl);
+        ssl.cbSize = sizeof ssl;
+        ssl.dwAuthType = AUTHTYPE_CLIENT;
+        ssl.pwszServerName = (WCHAR *)(ULONG_PTR)0xdeadbeef;
+        CHECK(policy(CERT_CHAIN_POLICY_SSL, exp_ch, 0, &ssl, NULL) == (DWORD)CERT_E_EXPIRED);
+        /* AUTHTYPE_SERVER with IGNORE_CERT_CN_INVALID and bogus pwszServerName on failing chain */
+        ssl.dwAuthType = AUTHTYPE_SERVER;
+        ssl.fdwChecks = SECURITY_FLAG_IGNORE_CERT_CN_INVALID;
+        CHECK(policy(CERT_CHAIN_POLICY_SSL, exp_ch, 0, &ssl, NULL) == (DWORD)CERT_E_EXPIRED);
+        /* N2: string policy OID and invalid pointer OID */
+        CERT_CHAIN_POLICY_PARA pp = { sizeof pp, 0, NULL };
+        CERT_CHAIN_POLICY_STATUS ps = { sizeof ps };
+        CHECKERR(CertVerifyCertificateChainPolicy("1.2.3.4.5.6.7", exp_ch, &pp, &ps), ERROR_FILE_NOT_FOUND);
+        CHECKERR(CertVerifyCertificateChainPolicy((LPCSTR)(ULONG_PTR)0xdeadbeef, exp_ch, &pp, &ps), ERROR_FILE_NOT_FOUND);
+        CertFreeCertificateChain(exp_ch);
+    }
+    /* M4 regression: unaligned SSL_EXTRA_CERT_CHAIN_POLICY_PARA and EV_EXTRA_CERT_CHAIN_POLICY_STATUS */
+    PCCERT_CHAIN_CONTEXT ch = chain_of(eng, fx_leaf_der, sizeof fx_leaf_der, extra, 0, szOID_PKIX_KP_SERVER_AUTH);
+    if (ch) {
+        unsigned char unal_ssl[sizeof(SSL_EXTRA_CERT_CHAIN_POLICY_PARA) + 8];
+        SSL_EXTRA_CERT_CHAIN_POLICY_PARA ssl;
+        memset(&ssl, 0, sizeof ssl);
+        ssl.cbSize = sizeof ssl;
+        ssl.dwAuthType = AUTHTYPE_SERVER;
+        ssl.pwszServerName = (WCHAR *)L"www.example.test";
+        memcpy(unal_ssl + 1, &ssl, sizeof ssl);
+        CHECK(policy(CERT_CHAIN_POLICY_SSL, ch, 0, unal_ssl + 1, NULL) == 0);
+        ssl.pwszServerName = (WCHAR *)L"wrong.example.test";
+        memcpy(unal_ssl + 1, &ssl, sizeof ssl);
+        CHECK(policy(CERT_CHAIN_POLICY_SSL, ch, 0, unal_ssl + 1, NULL) == (DWORD)CERT_E_CN_NO_MATCH);
+        CertFreeCertificateChain(ch);
+    }
+    PCCERT_CHAIN_CONTEXT ev_ch = chain_of(eng, fx_ev_der, sizeof fx_ev_der, extra, 0, NULL);
+    if (ev_ch) {
+        unsigned char unal_evs[sizeof(EV_EXTRA_CERT_CHAIN_POLICY_STATUS) + 8];
+        EV_EXTRA_CERT_CHAIN_POLICY_STATUS evs = { sizeof evs, 0, 0 };
+        memcpy(unal_evs + 1, &evs, sizeof evs);
+        CERT_CHAIN_POLICY_PARA pp = { sizeof pp, 0, NULL };
+        CERT_CHAIN_POLICY_STATUS ps = { sizeof ps, 0, 0, 0, unal_evs + 1 };
+        CHECK(CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_EV, ev_ch, &pp, &ps) && ps.dwError == 0);
+        memcpy(&evs, unal_evs + 1, sizeof evs);
+        CHECK(evs.dwQualifiers != 0);
+        CertFreeCertificateChain(ev_ch);
+    }
+    CertCloseStore(extra, 0);
+    CertFreeCertificateChainEngine(eng);
+}
+
 static void test_chains(void)
 {
     HCERTCHAINENGINE eng = pki_engine();
@@ -4056,6 +4113,12 @@ static void test_oid_functions(void)
 
 int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "policy_debug")) {
+        test_policy_debug_and_align();
+        printf("%d checks, %d failures\n", checks, fails);
+        if (!fails) printf("CRYPT32 POLICY DEBUG OK\n");
+        return fails != 0;
+    }
     test_integers();
     test_times();
     test_names();
@@ -4070,6 +4133,7 @@ int main(int argc, char **argv)
     test_find();
     test_name_strings();
     test_chains();
+    test_policy_debug_and_align();
     test_microsoft_chain();
     test_auto_root_update();
     test_root_rules();

@@ -9,6 +9,7 @@
  * CRYPT_E_REVOCATION_OFFLINE (CERT_TRUST_REVOCATION_STATUS_UNKNOWN | IS_OFFLINE_REVOCATION).
  */
 #include "crypt_int.h"
+#include "seh_diag.h"
 #include "authroot_ctl.h"
 #include "authroot_certs.h"
 #include "http.h"
@@ -1033,6 +1034,15 @@ bool is_ms_root(const CERT_CONTEXT *c)
     for (const char *r : ms_roots) if (!strcmp(r, hex)) return true;
     return false;
 }
+bool read_ssl_extra(const POLICY_PARA *para, SSL_EXTRA *out)
+{
+    if (!para || !para->pvExtraPolicyPara) return false;
+    DWORD cb = 0;
+    memcpy(&cb, para->pvExtraPolicyPara, sizeof cb);
+    if (cb < sizeof(SSL_EXTRA)) return false;
+    memcpy(out, para->pvExtraPolicyPara, sizeof(SSL_EXTRA));
+    return true;
+}
 }
 static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const CHAIN *c, const POLICY_PARA *para, POLICY_STATUS *st)
 {
@@ -1041,7 +1051,13 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
     if (id >> 16) {
         static const struct { const char *oid; uintptr_t id; } named[] = { { "1.3.6.1.4.1.311.10.3.1", 0 } };
         (void)named;
-        TT_TRACE("CertVerifyCertificateChainPolicy: unsupported policy OID %p\n", (const void *)policy);
+        if (tt_debug) {
+            char oid[128];
+            if (tt_seh_safe_cstr((uintptr_t)policy, oid, sizeof oid) && oid[0])
+                tt_log("CertVerifyCertificateChainPolicy: unsupported policy OID %s\n", oid);
+            else
+                tt_log("CertVerifyCertificateChainPolicy: unsupported policy OID %p\n", (const void *)policy);
+        }
         return fail(ERROR_FILE_NOT_FOUND);
     }
     if (id < 1 || id > 9) { TT_TRACE("CertVerifyCertificateChainPolicy: unknown policy %lu\n", (unsigned long)id); return fail(ERROR_FILE_NOT_FOUND); }
@@ -1067,8 +1083,9 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
         break;
     }
     case 4: case 9: {   /* SSL (and SSL_F12) */
-        const SSL_EXTRA *x = para && para->pvExtraPolicyPara ? (const SSL_EXTRA *)para->pvExtraPolicyPara : nullptr;
-        DWORD checks = x && x->cbSize >= sizeof(SSL_EXTRA) ? x->fdwChecks : 0;
+        SSL_EXTRA x = {};
+        bool have_x = read_ssl_extra(para, &x);
+        DWORD checks = have_x ? x.fdwChecks : 0;
         DWORD bflags = flags;
         if (checks & 0x100 /* SECURITY_FLAG_IGNORE_UNKNOWN_CA */) bflags |= F_ALLOW_UNKNOWN_CA;
         if (checks & 0x2000 /* IGNORE_CERT_DATE_INVALID */) bflags |= F_IGNORE_TIME;
@@ -1077,9 +1094,9 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
         base_policy(c, bflags, st);
         if ((checks & 0x80) && (st->dwError == E_REVOKED || st->dwError == E_REVOCATION_OFFLINE)) { st->dwError = 0; st->lChainIndex = st->lElementIndex = -1; }
         if (st->dwError == E_REVOKED) st->dwError = E_REVOKED;
-        if (!st->dwError && x && x->cbSize >= sizeof(SSL_EXTRA) && x->dwAuthType == 2 /* AUTHTYPE_SERVER */ && x->pwszServerName &&
+        if (!st->dwError && have_x && x.dwAuthType == 2 /* AUTHTYPE_SERVER */ && x.pwszServerName &&
             !(checks & 0x1000 /* IGNORE_CERT_CN_INVALID */) && c->cChain && c->rgpChain[0]->cElement) {
-            if (!name_matches(c->rgpChain[0]->rgpElement[0]->pCertContext, w2u(x->pwszServerName))) { st->dwError = CERT_E_CN_NO_MATCH_; st->lChainIndex = 0; st->lElementIndex = 0; }
+            if (!name_matches(c->rgpChain[0]->rgpElement[0]->pCertContext, w2u(x.pwszServerName))) { st->dwError = CERT_E_CN_NO_MATCH_; st->lChainIndex = 0; st->lElementIndex = 0; }
         }
         break;
     }
@@ -1102,8 +1119,18 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
     }
     case 8: {   /* EV: a trusted chain whose end certificate carries the CA/B Forum EV policy */
         base_policy(c, flags, st);
-        EV_STATUS *es = st->pvExtraPolicyStatus && ((EV_STATUS *)st->pvExtraPolicyStatus)->cbSize >= sizeof(EV_STATUS) ? (EV_STATUS *)st->pvExtraPolicyStatus : nullptr;
-        if (es) { es->dwQualifiers = 0; es->dwIssuanceUsageIndex = 0; }
+        EV_STATUS es = {};
+        bool have_es = false;
+        if (st->pvExtraPolicyStatus) {
+            DWORD cb = 0;
+            memcpy(&cb, st->pvExtraPolicyStatus, sizeof cb);
+            if (cb >= sizeof(EV_STATUS)) {
+                memcpy(&es, st->pvExtraPolicyStatus, sizeof es);
+                es.dwQualifiers = 0;
+                es.dwIssuanceUsageIndex = 0;
+                have_es = true;
+            }
+        }
         if (!st->dwError) {
             bool ev = false;
             if (POLICIES *p = decode_ext<POLICIES>(find_ext(c->rgpChain[0]->rgpElement[0]->pCertContext->pCertInfo, "2.5.29.32"), 16)) {
@@ -1111,19 +1138,19 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
                 tt_heap_free(p);
             }
             if (!ev) { st->dwError = CERT_E_CHAINING_; st->lChainIndex = 0; st->lElementIndex = 0; }
-            else if (es) es->dwQualifiers = 0x1 /* CERT_ROOT_PROGRAM_FLAG_ORG */;
+            else if (have_es) es.dwQualifiers = 0x1 /* CERT_ROOT_PROGRAM_FLAG_ORG */;
         }
+        if (have_es) memcpy(st->pvExtraPolicyStatus, &es, sizeof es);
         break;
     }
     }
     if (tt_debug && st->dwError) {
-        std::string host;
-        if ((id == 4 || id == 9) && para && para->pvExtraPolicyPara) {
-            const SSL_EXTRA *x = (const SSL_EXTRA *)para->pvExtraPolicyPara;
-            if (x->cbSize >= sizeof(SSL_EXTRA) && x->pwszServerName) host = w2u(x->pwszServerName);
-        }
+        char host[256] = "";
+        SSL_EXTRA x = {};
+        if ((id == 4 || id == 9) && read_ssl_extra(para, &x) && x.dwAuthType == 2 /* AUTHTYPE_SERVER */ && x.pwszServerName)
+            tt_seh_safe_wstr((uintptr_t)x.pwszServerName, host, sizeof host);
         tt_log("CertVerifyCertificateChainPolicy(policy=%lu%s%s): error %#x at chain %ld elem %ld (chain err=%#x)\n",
-               (unsigned long)id, host.empty() ? "" : " host=", host.c_str(),
+               (unsigned long)id, host[0] ? " host=" : "", host,
                (unsigned)st->dwError, (long)st->lChainIndex, (long)st->lElementIndex,
                (unsigned)c->TrustStatus.dwErrorStatus);
     }
@@ -1142,8 +1169,12 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
     const CERT_CONTEXT *start = nullptr;
     if (prev) { start = dupc(prev->rgpChain[0]->rgpElement[0]->pCertContext); tt_CertFreeCertificateChain(prev); }
     if (type != 1 /* CERT_CHAIN_FIND_BY_ISSUER */ || !para || !store_is(s)) { if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_); }
-    const FIND_BY_ISSUER *p = (const FIND_BY_ISSUER *)para;
-    if (p->cbSize < offsetof(FIND_BY_ISSUER, pdwIssuerChainIndex)) { if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_); }
+    DWORD fbi_cb = 0;
+    memcpy(&fbi_cb, para, sizeof fbi_cb);
+    if (fbi_cb < offsetof(FIND_BY_ISSUER, pdwIssuerChainIndex)) { if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_); }
+    FIND_BY_ISSUER fbi = {};
+    memcpy(&fbi, para, fbi_cb < sizeof fbi ? fbi_cb : sizeof fbi);
+    if (fbi.cIssuer && !fbi.rgIssuer) { if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_); }
     typedef const CERT_CONTEXT *(WINAPI *enum_t)(void *, const CERT_CONTEXT *);
     enum_t en = api<enum_t>("crypt32", "CertEnumCertificatesInStore");
     /* the prev chain's end certificate is not necessarily a context of s: find its position */
@@ -1158,29 +1189,35 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
         std::vector<BYTE> v;
         bool key = cert_get_prop(c, 2, v) || cert_get_prop(c, 5, v) || cert_get_prop(c, 78, v);
         if (!key && !(flags & 0x4000 /* NO_KEY_FLAG */)) continue;
-        if (p->dwKeySpec && key && cert_get_prop(c, 6, v) && v.size() == 4 && *(DWORD *)v.data() != p->dwKeySpec) continue;
+        if (fbi.dwKeySpec && key && cert_get_prop(c, 6, v) && v.size() == 4) {
+            DWORD ks = 0; memcpy(&ks, v.data(), sizeof ks);
+            if (ks != fbi.dwKeySpec) continue;
+        }
         CHAIN_PARA cp; memset(&cp, 0, sizeof cp); cp.cbSize = offsetof(CHAIN_PARA, RequestedIssuancePolicy);
-        char *usage = (char *)p->pszUsageIdentifier;
+        char *usage = (char *)fbi.pszUsageIdentifier;
         if (usage) { cp.RequestedUsage.Usage.cUsageIdentifier = 1; cp.RequestedUsage.Usage.rgpszUsageIdentifier = &usage; }
         const CHAIN *ch = nullptr;
         DWORD cflags = flags & 0x8 ? 8 : 0;
         if (!tt_CertGetCertificateChain(eng, c, nullptr, s, &cp, cflags, nullptr, &ch)) continue;
         bool ok = !(usage && (ch->TrustStatus.dwErrorStatus & T_NOT_VALID_FOR_USAGE));
         DWORD ci = 0, ei = 0;
-        if (ok && p->cIssuer) {
+        if (ok && fbi.cIssuer) {
             ok = false;
             for (DWORD i = 0; i < ch->cChain && !ok; i++)
                 for (DWORD j = 0; j < ch->rgpChain[i]->cElement && !ok; j++)
-                    for (DWORD k = 0; k < p->cIssuer && !ok; k++) {
+                    for (DWORD k = 0; k < fbi.cIssuer && !ok; k++) {
                         const CERT_CONTEXT *el = ch->rgpChain[i]->rgpElement[j]->pCertContext;
-                        if (blob_eq(el->pCertInfo->Issuer, p->rgIssuer[k])) { ok = true; ci = i; ei = j; }
+                        if (blob_eq(el->pCertInfo->Issuer, fbi.rgIssuer[k])) { ok = true; ci = i; ei = j; }
                     }
             if (!ok && (flags & 1 /* COMPARE_KEY_FLAG */)) ok = false;
         }
-        if (ok && p->pfnFindCallback) ok = p->pfnFindCallback(c, p->pvFindArg) != FALSE;
+        if (ok && fbi.pfnFindCallback) ok = fbi.pfnFindCallback(c, fbi.pvFindArg) != FALSE;
         if (ok && (flags & 0x8000 /* CERT_CHAIN_FIND_BY_ISSUER_CACHE_ONLY_FLAG (bug: was 0x2000) */) == 0 && (ch->TrustStatus.dwErrorStatus & (T_NOT_SIGNATURE_VALID))) ok = false;
         if (ok) {
-            if (p->cbSize >= sizeof(FIND_BY_ISSUER)) { if (p->pdwIssuerChainIndex) *p->pdwIssuerChainIndex = ci; if (p->pdwIssuerElementIndex) *p->pdwIssuerElementIndex = ei; }
+            if (fbi.cbSize >= sizeof(FIND_BY_ISSUER)) {
+                if (fbi.pdwIssuerChainIndex) memcpy(fbi.pdwIssuerChainIndex, &ci, sizeof ci);
+                if (fbi.pdwIssuerElementIndex) memcpy(fbi.pdwIssuerElementIndex, &ei, sizeof ei);
+            }
             cert_free(c);
             return ch;
         }

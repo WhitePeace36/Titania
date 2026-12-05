@@ -552,6 +552,7 @@ if want crypt32http; then
 C32HTTP=$(mktemp); python3 -I tests/http_server.py "$C32HTTP" ${SRV_LIFE:-120} "$PWD/$T" & C32HTTPPID=$!
 for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$C32HTTP" ] && break; sleep 0.2; done
 run "crypt32 (ASN.1, contexts, stores incl. registry/file/serialized/PKCS#7, properties, find, names, chains, policies, revocation)" "CRYPT32 OK" env TITANIA_PREFIX="$C32P" TITANIA_STRICT=1 ../titania crypt32.exe "$(cat $C32HTTP)"
+run "crypt32: TITANIA_DEBUG SSL client-auth policy trace" "CRYPT32 POLICY DEBUG OK" env TITANIA_DEBUG=1 TITANIA_STRICT=1 ../titania crypt32.exe policy_debug
 par_defer "kill $C32HTTPPID 2>/dev/null; rm -f '$C32HTTP'"
 fi
 #@ crypt32http

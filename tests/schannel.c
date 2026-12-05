@@ -161,14 +161,61 @@ int main(int argc, char **argv)
         memcpy(rbuf, "\x17\x03\x03", 3);
         CHECK(DecryptMessage(&ctx, &d, 0, NULL) == SEC_E_INCOMPLETE_MESSAGE && b[1].BufferType == SECBUFFER_MISSING && b[1].cbBuffer == 2, "incomplete header");
 
-        /* shutdown: close_notify */
+        /* M3 regression: cBuffers > 0 with pBuffers == NULL, and NULL pvBuffer in EncryptMessage / ISC */
+        SecBufferDesc null_bufs = { SECBUFFER_VERSION, 2, NULL };
+        CHECK(ApplyControlToken(&ctx, &null_bufs) == SEC_E_UNSUPPORTED_FUNCTION, "ApplyControlToken NULL pBuffers");
+        CHECK(EncryptMessage(&ctx, 0, &null_bufs, 0) == SEC_E_INVALID_TOKEN, "EncryptMessage NULL pBuffers");
+        CHECK(DecryptMessage(&ctx, &null_bufs, 0, NULL) == SEC_E_INVALID_TOKEN, "DecryptMessage NULL pBuffers");
+        DWORD tmp_attr = 0;
+        CHECK(InitializeSecurityContextA(&cred, &ctx, (SEC_CHAR *)"localhost", ISC_REQ_STREAM, 0, 0, &null_bufs, 0, NULL, &null_bufs, &tmp_attr, NULL) == SEC_E_OK, "ISC NULL pBuffers");
+
+        char enc_hdr[64], enc_dat[16] = "hi", enc_trl[64];
+        SecBuffer eb_null_hdr[3] = { { sizeof enc_hdr, SECBUFFER_STREAM_HEADER, NULL }, { 2, SECBUFFER_DATA, enc_dat }, { sizeof enc_trl, SECBUFFER_STREAM_TRAILER, enc_trl } };
+        SecBufferDesc ed_null_hdr = { SECBUFFER_VERSION, 3, eb_null_hdr };
+        CHECK(EncryptMessage(&ctx, 0, &ed_null_hdr, 0) == SEC_E_INVALID_TOKEN, "EncryptMessage NULL hdr pvBuffer");
+        SecBuffer eb_null_trl[3] = { { sizeof enc_hdr, SECBUFFER_STREAM_HEADER, enc_hdr }, { 2, SECBUFFER_DATA, enc_dat }, { sizeof enc_trl, SECBUFFER_STREAM_TRAILER, NULL } };
+        SecBufferDesc ed_null_trl = { SECBUFFER_VERSION, 3, eb_null_trl };
+        CHECK(EncryptMessage(&ctx, 0, &ed_null_trl, 0) == SEC_E_INVALID_TOKEN, "EncryptMessage NULL trl pvBuffer");
+        SecBuffer eb_null_dat[3] = { { sizeof enc_hdr, SECBUFFER_STREAM_HEADER, enc_hdr }, { 2, SECBUFFER_DATA, NULL }, { sizeof enc_trl, SECBUFFER_STREAM_TRAILER, enc_trl } };
+        SecBufferDesc ed_null_dat = { SECBUFFER_VERSION, 3, eb_null_dat };
+        CHECK(EncryptMessage(&ctx, 0, &ed_null_dat, 0) == SEC_E_INVALID_TOKEN, "EncryptMessage NULL data pvBuffer");
+
+        /* M4 regression: unaligned caller-supplied void* buffers in QueryContextAttributes & ApplyControlToken */
+        unsigned char unal_ss[sizeof(SecPkgContext_StreamSizes) + 8];
+        CHECK(QueryContextAttributesA(&ctx, SECPKG_ATTR_STREAM_SIZES, unal_ss + 1) == SEC_E_OK, "unaligned STREAM_SIZES");
+        SecPkgContext_StreamSizes ss_copy; memcpy(&ss_copy, unal_ss + 1, sizeof ss_copy);
+        CHECK(ss_copy.cbMaximumMessage == 16384 && ss_copy.cBuffers == 4, "unaligned STREAM_SIZES values");
+
+        unsigned char unal_ci[sizeof(SecPkgContext_ConnectionInfo) + 8];
+        CHECK(QueryContextAttributesA(&ctx, SECPKG_ATTR_CONNECTION_INFO, unal_ci + 1) == SEC_E_OK, "unaligned CONNECTION_INFO");
+        SecPkgContext_ConnectionInfo ci_copy; memcpy(&ci_copy, unal_ci + 1, sizeof ci_copy);
+        CHECK(ci_copy.dwProtocol == SP_PROT_TLS1_2_CLIENT && ci_copy.dwCipherStrength >= 128, "unaligned CONNECTION_INFO values");
+
+        unsigned char unal_cert[sizeof(PCCERT_CONTEXT) + 8];
+        CHECK(QueryContextAttributesA(&ctx, SECPKG_ATTR_REMOTE_CERT_CONTEXT, unal_cert + 1) == SEC_E_OK, "unaligned REMOTE_CERT_CONTEXT");
+        PCCERT_CONTEXT cert_copy = NULL; memcpy(&cert_copy, unal_cert + 1, sizeof cert_copy);
+        CHECK(cert_copy != NULL, "unaligned REMOTE_CERT_CONTEXT ptr");
+        if (cert_copy) CertFreeCertificateContext(cert_copy);
+
+        unsigned char unal_sz[sizeof(SecPkgContext_Sizes) + 8];
+        CHECK(QueryContextAttributesA(&ctx, SECPKG_ATTR_SIZES, unal_sz + 1) == SEC_E_OK, "unaligned ATTR_SIZES");
+        SecPkgContext_Sizes sz_copy; memcpy(&sz_copy, unal_sz + 1, sizeof sz_copy);
+        CHECK(sz_copy.cbMaxSignature == 16384 && sz_copy.cbBlockSize == 1, "unaligned ATTR_SIZES values");
+
+        /* shutdown: close_notify using an unaligned DWORD token buffer (M4) */
+        unsigned char unal_tok[sizeof(DWORD) + 4];
         DWORD type = SCHANNEL_SHUTDOWN;
-        SecBuffer tb = { sizeof type, SECBUFFER_TOKEN, &type };
+        memcpy(unal_tok + 1, &type, sizeof type);
+        SecBuffer tb = { sizeof type, SECBUFFER_TOKEN, unal_tok + 1 };
         SecBufferDesc td = { SECBUFFER_VERSION, 1, &tb };
-        CHECK(ApplyControlToken(&ctx, &td) == SEC_E_OK, "ApplyControlToken");
+        CHECK(ApplyControlToken(&ctx, &td) == SEC_E_OK, "ApplyControlToken unaligned");
+        /* M3 regression: non-alloc output buffer with pvBuffer == NULL must not crash */
+        SecBuffer ob_null = { 4096, SECBUFFER_TOKEN, NULL };
+        SecBufferDesc od_null = { SECBUFFER_VERSION, 1, &ob_null };
+        DWORD attr;
+        CHECK(InitializeSecurityContextA(&cred, &ctx, (SEC_CHAR *)"localhost", ISC_REQ_STREAM, 0, 0, NULL, 0, NULL, &od_null, &attr, NULL) == SEC_E_INVALID_TOKEN, "ISC non-alloc NULL pvBuffer");
         SecBuffer ob = { 0, SECBUFFER_TOKEN, NULL };
         SecBufferDesc od = { SECBUFFER_VERSION, 1, &ob };
-        DWORD attr;
         st = InitializeSecurityContextA(&cred, &ctx, (SEC_CHAR *)"localhost", ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM, 0, 0, NULL, 0, NULL, &od, &attr, NULL);
         CHECK(st == SEC_E_OK && ob.cbBuffer > 0, "close_notify token %#lx %lu", st, ob.cbBuffer);
         if (ob.pvBuffer) { send_all(s, ob.pvBuffer, (int)ob.cbBuffer); FreeContextBuffer(ob.pvBuffer); }
@@ -176,6 +223,18 @@ int main(int argc, char **argv)
     }
     closesocket(s);
     FreeCredentialsHandle(&cred);
+
+    /* M4 regression: unaligned SCHANNEL_CRED & QueryCredentialsAttributesA */
+    unsigned char unal_sc[sizeof(SCHANNEL_CRED) + 8];
+    memcpy(unal_sc + 1, &sc, sizeof sc);
+    CredHandle ucred;
+    CHECK(AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A, SECPKG_CRED_OUTBOUND, NULL, unal_sc + 1, NULL, NULL, &ucred, &exp) == SEC_E_OK, "unaligned SCHANNEL_CRED");
+    unsigned char unal_sp[sizeof(SecPkgCred_SupportedProtocols) + 8];
+    CHECK(QueryCredentialsAttributesA(&ucred, SECPKG_ATTR_SUPPORTED_PROTOCOLS, unal_sp + 1) == SEC_E_OK, "unaligned QueryCredentialsAttributes");
+    SecPkgCred_SupportedProtocols sp_copy; memcpy(&sp_copy, unal_sp + 1, sizeof sp_copy);
+    CHECK(sp_copy.grbitProtocol == SP_PROT_TLS1_2_CLIENT, "unaligned protocols %#lx", sp_copy.grbitProtocol);
+    CHECK(QueryCredentialsAttributesA(&ucred, SECPKG_ATTR_SUPPORTED_PROTOCOLS, NULL) == SEC_E_INVALID_PARAMETER, "NULL QueryCredentialsAttributes buf");
+    FreeCredentialsHandle(&ucred);
 
     /* automatic validation rejects the self-signed certificate */
     SCHANNEL_CRED sa = { 0 };
