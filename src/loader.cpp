@@ -14,6 +14,7 @@ pthread_mutex_t tt_loader_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 static bool processes_attached;   /* tt_process_attach_all has run (the program runs) */
 tt_export_table *tt_loader::export_tables;
 tt_module *tt_loader::tls_modules[64];
+pthread_mutex_t tt_loader::tls_lock = PTHREAD_MUTEX_INITIALIZER;
 static int tls_module_count;
 static PEB_LDR_DATA *ldr_data;
 char *tt_dll_path;   /* TITANIA_DLL_PATH */
@@ -2420,6 +2421,7 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
 /* The main executable always gets TLS index 0, as on Windows: linkers resolve an EXE's
  * __declspec(thread) accesses with a hardcoded slot 0 (no _tls_index load), and its imports are
  * set up before it. DLLs take indexes from 1. */
+static void tls_alloc_for_thread_locked(tt_thread *t);
 void tt_loader::tls_register(tt_module *m)
 {
     const IMAGE_DATA_DIRECTORY *td = pe_dir(m->base, DIR_TLS);
@@ -2427,26 +2429,29 @@ void tt_loader::tls_register(tt_module *m)
     IMAGE_TLS_DIRECTORY_N *tls = ((IMAGE_TLS_DIRECTORY_N*)rva(m, td->VirtualAddress));
     m->tls_dir = tls;
     bool exe = !(nt_headers(m->base)->FileHeader.Characteristics & 0x2000 /* IMAGE_FILE_DLL */);
+    pthread_mutex_lock(&tls_lock);
     if (!tls_module_count) tls_module_count = 1;   /* slot 0 is the executable's */
     if (exe && m == tt_main_module && !tls_modules[0]) m->tls_index = 0;   /* slot 0 only for the program itself (review 76 F2) */
     else {
         int free_slot = -1;   /* a slot an unloaded DLL left */
         for (int i = 1; i < tls_module_count && free_slot < 0; i++) if (!tls_modules[i]) free_slot = i;
-        if (free_slot < 0 && tls_module_count >= 64) { tt_log("too many TLS modules\n"); return; }
+        if (free_slot < 0 && tls_module_count >= 64) { pthread_mutex_unlock(&tls_lock); tt_log("too many TLS modules\n"); return; }
         m->tls_index = free_slot >= 0 ? free_slot : tls_module_count++;
     }
     tls_modules[m->tls_index] = m;
     if (tls->AddressOfIndex) *(DWORD *)(uintptr_t)tls->AddressOfIndex = (DWORD)m->tls_index;
-    /* existing threads need a block for this module too */
+    /* existing threads need a block for this module too (lock order: tt_loader_lock -> tls_lock -> tt_threads_lock) */
     pthread_mutex_lock(&tt_threads_lock);
-    for (tt_thread *t = tt_threads; t; t = t->next) tt_tls_alloc_for_thread(t);
+    for (tt_thread *t = tt_threads; t; t = t->next) tls_alloc_for_thread_locked(t);
     pthread_mutex_unlock(&tt_threads_lock);
+    pthread_mutex_unlock(&tls_lock);
 }
 
-/* every registered module's block (slot 0 may be filled after later ones) */
-void tt_tls_alloc_for_thread(tt_thread *t)
+/* every registered module's block (slot 0 may be filled after later ones); tls_lock held */
+static void tls_alloc_for_thread_locked(tt_thread *t)
 {
     void **blocks = t->tls_blocks ? t->tls_blocks : ((void**)calloc(64, sizeof(void *)));
+    if (!blocks) return;
     for (int i = 0; i < tls_module_count; i++) {
         if (blocks[i] || !tls_modules[i]) continue;
         IMAGE_TLS_DIRECTORY_N *tls = ((IMAGE_TLS_DIRECTORY_N*)tls_modules[i]->tls_dir);
@@ -2461,6 +2466,13 @@ void tt_tls_alloc_for_thread(tt_thread *t)
     t->tls_blocks = blocks;
     t->tls_count = tls_module_count;
     *(void ***)(t->teb + TEB_ThreadLocalStoragePointer) = blocks;
+}
+
+void tt_tls_alloc_for_thread(tt_thread *t)
+{
+    pthread_mutex_lock(&tls_lock);
+    tls_alloc_for_thread_locked(t);
+    pthread_mutex_unlock(&tls_lock);
 }
 
 /* DllMain, under the loader lock: the program's code, where the thread can be stopped (lock held, as on Windows).
@@ -2597,13 +2609,22 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
 {
     (void)t;
     pthread_mutex_lock(&tt_loader_lock);
-    loader_mirror_enter();
+    /* Snapshot & pin module refs before invoking DllMain/TLS callbacks: tt_loader_lock is recursive,
+     * so a callback calling FreeLibrary could otherwise unlink and free m or m->next mid-walk. */
+    std::vector<tt_module *> snap;
     for (tt_module *m = tt_modules; m; m = m->next) {
         if (m->builtin || !m->initialized) continue;
+        m->refcount++;
+        snap.push_back(m);
+    }
+    loader_mirror_enter();
+    for (tt_module *m : snap) {
+        if (!m->initialized) continue;
         call_tls_callbacks(m, reason);
         if (m != tt_main_module && m->entry && !m->no_thread_calls) call_dllmain(m, reason, NULL);
     }
     loader_mirror_leave();
+    for (tt_module *m : snap) release_module(m);
     pthread_mutex_unlock(&tt_loader_lock);
 }
 

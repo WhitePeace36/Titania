@@ -197,7 +197,6 @@ static WINAPI void tt_RtlGetUnloadEventTraceEx(ULONG **size, ULONG **count, void
 
 /* the last reference is gone: DLL_PROCESS_DETACH (TLS callbacks, DllMain), then the module leaves the
  * lists, releases the DLLs it imports, gives back its TLS slot and is unmapped (loader lock held) */
-static void release_module(tt_module *m);
 static void unload_module(tt_module *m)
 {
     TT_TRACE("unloading %s\n", m->name);
@@ -211,6 +210,19 @@ static void unload_module(tt_module *m)
     module_unlink(m);
     record_unload(m);
     modlist_synchronize();   /* no lookup can still see m */
+    /* Synchronize TLS slot teardown under tls_lock BEFORE freeing m or unmapping its .tls section,
+     * so concurrent tt_tls_alloc_for_thread cannot read freed m or unmapped image memory. */
+    if (m->tls_index > 0 && m->tls_index < 64) {
+        pthread_mutex_lock(&tls_lock);
+        if (tls_modules[m->tls_index] == m) {
+            tls_modules[m->tls_index] = NULL;
+            pthread_mutex_lock(&tt_threads_lock);
+            for (tt_thread *t = tt_threads; t; t = t->next)
+                if (t->tls_blocks) { free(t->tls_blocks[m->tls_index]); t->tls_blocks[m->tls_index] = NULL; }
+            pthread_mutex_unlock(&tt_threads_lock);
+        }
+        pthread_mutex_unlock(&tls_lock);
+    }
     /* the struct goes now; the rest works on a copy. TITANIA_LOADER_POISON=1 (tests/unload.c)
      * overwrites it with a poison pattern and keeps it, so a lookup that still touched a freed module
      * would crash instead of reading what malloc left there */
@@ -227,13 +239,6 @@ static void unload_module(tt_module *m)
         }
     for (int i = 0; i < c.nfwd_deps; i++) release_module(c.fwd_deps[i]);
     free(c.fwd_deps);
-    if (c.tls_index > 0 && tls_modules[c.tls_index] == m) {
-        tls_modules[c.tls_index] = NULL;
-        pthread_mutex_lock(&tt_threads_lock);
-        for (tt_thread *t = tt_threads; t; t = t->next)
-            if (t->tls_blocks && c.tls_index < 64) { free(t->tls_blocks[c.tls_index]); t->tls_blocks[c.tls_index] = NULL; }
-        pthread_mutex_unlock(&tt_threads_lock);
-    }
     tt_memory_unregister(c.base);
     extern void tt_share_image_remove(const void *key);
     tt_share_image_remove(c.base);
@@ -242,7 +247,7 @@ static void unload_module(tt_module *m)
     free(c.unix_path);
     free(c.win_path);
 }
-static void release_module(tt_module *m)
+void tt_loader::release_module(tt_module *m)
 {
     if (m->builtin || m == tt_main_module || m->pinned) { if (m->refcount > 1) m->refcount--; return; }
     if (--m->refcount > 0) return;
@@ -319,20 +324,29 @@ static BOOL module_handle_ex(DWORD flags, const void *name, bool wide, HMODULE *
 {
     if (!out || (flags & ~7u) || (flags & 3) == 3) { if (out) *out = NULL; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *out = NULL;
-    HMODULE h;
-    if (flags & 4 /* FROM_ADDRESS */) {
-        h = (HMODULE)module_base_by_addr(name);
-        if (!h) {
-            if (tt_debug) tt_trace_builtin_probe(wide ? "GetModuleHandleExW" : "GetModuleHandleExA", name, caller);
-            tt_set_last_error(ERROR_MOD_NOT_FOUND);
-        }
+    char *u8 = NULL;
+    if (!(flags & 4) && wide && name) {
+        u8 = tt_w2u((const WCHAR *)name, -1);
+        if (!u8) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     }
-    else h = wide ? tt_GetModuleHandleW((const WCHAR *)name) : u8_GetModuleHandle((const char *)name);
-    if (!h) return FALSE;
+    /* Lookup and pin/refcount atomically under tt_loader_lock so concurrent FreeLibrary cannot unload m in between. */
     pthread_mutex_lock(&tt_loader_lock);
-    tt_module *m = tt_find_module_by_addr(h);
-    if (m) { if (flags & 1 /* PIN */) m->pinned = true; else if (!(flags & 2 /* UNCHANGED_REFCOUNT */)) m->refcount++; }
+    HMODULE h = (flags & 4 /* FROM_ADDRESS */) ? (HMODULE)module_base_by_addr(name)
+                                               : u8_GetModuleHandle(wide ? u8 : (const char *)name);
+    tt_module *m = h ? tt_find_module_by_addr(h) : NULL;
+    if (m && m->base == (uint8_t *)h) {
+        if (flags & 1 /* PIN */) m->pinned = true;
+        else if (!(flags & 2 /* UNCHANGED_REFCOUNT */)) m->refcount++;
+    } else {
+        h = NULL;
+    }
     pthread_mutex_unlock(&tt_loader_lock);
+    free(u8);
+    if (!h) {
+        if ((flags & 4) && tt_debug) tt_trace_builtin_probe(wide ? "GetModuleHandleExW" : "GetModuleHandleExA", name, caller);
+        tt_set_last_error(ERROR_MOD_NOT_FOUND);
+        return FALSE;
+    }
     *out = h;
     return TRUE;
 }
