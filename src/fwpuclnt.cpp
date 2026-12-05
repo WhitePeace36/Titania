@@ -427,22 +427,33 @@ void fwp_free(void *p)
     if (owned) free(p);
 }
 
-/* Two-pass flat arena writer: pass 1 (buf == nullptr) computes size; pass 2 writes into one block */
+/* Two-pass flat arena writer: pass 1 (buf == nullptr) computes size; pass 2 writes into one block of `cap` bytes.
+ * Every size computation is checked: on i386 (32-bit size_t) many large blobs could otherwise wrap the measured
+ * size to a small allocation that pass 2 then overruns. Once `overflow` is set every further alloc returns null. */
 struct ArenaWriter {
     uint8_t *buf = nullptr;
     size_t pos = 0;
+    size_t cap = 0;
+    bool overflow = false;
 
     void *alloc(size_t sz, size_t align = 8)
     {
-        pos = (pos + align - 1) & ~(align - 1);
-        void *r = buf ? (buf + pos) : nullptr;
-        pos += sz;
-        return r;
+        if (overflow) return nullptr;
+        if (align - 1 > SIZE_MAX - pos) { overflow = true; return nullptr; }
+        size_t aligned = (pos + align - 1) & ~(align - 1);
+        if (sz > SIZE_MAX - aligned || (buf && aligned + sz > cap)) { overflow = true; return nullptr; }
+        pos = aligned + sz;
+        return buf ? (buf + aligned) : nullptr;
     }
-    template <class T> T *alloc_arr(size_t n) { return (T *)alloc(n * sizeof(T), alignof(T) > 8 ? alignof(T) : 8); }
+    template <class T> T *alloc_arr(size_t n)
+    {
+        if (n > SIZE_MAX / sizeof(T)) { overflow = true; return nullptr; }
+        return (T *)alloc(n * sizeof(T), alignof(T) > 8 ? alignof(T) : 8);
+    }
     WCHAR *put_str(bool has, const std::u16string &s)
     {
         if (!has) return nullptr;
+        if (s.size() >= SIZE_MAX / sizeof(WCHAR)) { overflow = true; return nullptr; }
         WCHAR *p = (WCHAR *)alloc((s.size() + 1) * sizeof(WCHAR), sizeof(WCHAR));
         if (p) {
             if (!s.empty()) memcpy(p, s.data(), s.size() * sizeof(WCHAR));
@@ -473,11 +484,9 @@ struct ValueRec {
     std::vector<uint8_t> bytes; /* byteArray6, byteArray16, byteBlob, sd, sid, tokenAccessInfo, v4/v6 */
     std::u16string str;
     bool has_str = false;
-    /* for FWP_RANGE_TYPE (cannot nest ranges in WFP) */
-    bool has_range = false;
-    UINT32 low_type = FWP_EMPTY_, high_type = FWP_EMPTY_;
-    uint64_t low_scalar = 0, high_scalar = 0;
-    std::vector<uint8_t> low_bytes, high_bytes;
+    /* FWP_RANGE_TYPE: [0] = valueLow, [1] = valueHigh, each a full simple value (strings and blobs included;
+     * WFP cannot nest ranges) */
+    std::vector<ValueRec> range;
 };
 
 bool copy_simple_value_in(const FWP_VALUE0_W &src, ValueRec &dst, DWORD &err)
@@ -548,6 +557,7 @@ bool copy_cond_value_in(const FWP_CONDITION_VALUE0_W &src, ValueRec &dst, DWORD 
     }
     if (src.type == FWP_V6_ADDR_MASK_) {
         if (!src.v6AddrMask) { err = FWP_E_NULL_POINTER_; return false; }
+        if (src.v6AddrMask->prefixLength > 128) { err = FWP_E_INVALID_PARAMETER_; return false; }
         dst = ValueRec{};
         dst.type = FWP_V6_ADDR_MASK_;
         dst.bytes.resize(sizeof(FWP_V6_ADDR_AND_MASK_W));
@@ -559,11 +569,13 @@ bool copy_cond_value_in(const FWP_CONDITION_VALUE0_W &src, ValueRec &dst, DWORD 
         ValueRec lo, hi;
         if (!copy_simple_value_in(src.rangeValue->valueLow, lo, err)) return false;
         if (!copy_simple_value_in(src.rangeValue->valueHigh, hi, err)) return false;
+        /* both ends of an FWP_RANGE0 have one (non-empty) type */
+        if (lo.type != hi.type || lo.type == FWP_EMPTY_) { err = FWP_E_INVALID_PARAMETER_; return false; }
         dst = ValueRec{};
         dst.type = FWP_RANGE_TYPE_;
-        dst.has_range = true;
-        dst.low_type = lo.type;   dst.low_scalar = lo.scalar;   dst.low_bytes = std::move(lo.bytes);
-        dst.high_type = hi.type;  dst.high_scalar = hi.scalar;  dst.high_bytes = std::move(hi.bytes);
+        dst.range.reserve(2);
+        dst.range.push_back(std::move(lo));
+        dst.range.push_back(std::move(hi));
         return true;
     }
     FWP_VALUE0_W v;
@@ -642,9 +654,9 @@ void write_cond_value(ArenaWriter &aw, const ValueRec &src, FWP_CONDITION_VALUE0
     }
     if (src.type == FWP_RANGE_TYPE_) {
         FWP_RANGE0_W *r = (FWP_RANGE0_W *)aw.alloc(sizeof(FWP_RANGE0_W), 8);
-        ValueRec lo, hi;
-        lo.type = src.low_type; lo.scalar = src.low_scalar; lo.bytes = src.low_bytes;
-        hi.type = src.high_type; hi.scalar = src.high_scalar; hi.bytes = src.high_bytes;
+        const ValueRec empty;
+        const ValueRec &lo = src.range.size() == 2 ? src.range[0] : empty;
+        const ValueRec &hi = src.range.size() == 2 ? src.range[1] : empty;
         write_simple_value(aw, lo, r ? &r->valueLow : nullptr);
         write_simple_value(aw, hi, r ? &r->valueHigh : nullptr);
         if (dst) { memset(dst, 0, sizeof *dst); dst->type = FWP_RANGE_TYPE_; dst->rangeValue = r; }
@@ -771,7 +783,10 @@ struct FwpEngine {
     UINT32 next_callout_id = 1;
     uint64_t guid_seq = 1;
     std::unordered_map<HANDLE, SessionRec> sessions;
-    std::unordered_map<HANDLE, DbSnapshot> txn_backups;
+    /* Committed state lives in `db`. The one write transaction (`active_write_txn`) works on `txn_staging`, a copy
+     * taken at FwpmTransactionBegin0: other sessions keep reading the committed `db` (no dirty reads), Commit
+     * moves the staging copy into `db`, Abort simply drops it (`db` is never rolled back to a stale copy). */
+    DbSnapshot txn_staging;
     HANDLE active_write_txn = nullptr;
     std::unordered_map<HANDLE, EnumRec> enums;
     DbSnapshot db;
@@ -832,7 +847,18 @@ struct FwpEngine {
         *out_s = s;
         return 0;
     }
+    /* the objects session h sees: its own uncommitted transaction, else the committed state */
+    const DbSnapshot &read_db_locked(HANDLE h) const { return (active_write_txn && active_write_txn == h) ? txn_staging : db; }
+    /* where session h's writes go (check_writable_locked has excluded other sessions' transactions) */
+    DbSnapshot &write_db_locked(HANDLE h) { return (active_write_txn && active_write_txn == h) ? txn_staging : db; }
 };
+
+/* Dynamic-session objects die with their session (FwpmEngineClose0), so an object owned by another lifetime
+ * (another dynamic session, or no session = static/persistent) may not reference them. */
+bool lifetime_ok(HANDLE referenced_owner, HANDLE new_owner)
+{
+    return !referenced_owner || referenced_owner == new_owner;
+}
 
 FwpEngine &engine()
 {
@@ -969,17 +995,21 @@ void write_session(ArenaWriter &aw, const SessionRec &r, FWPM_SESSION0_W *out)
     if (out) { out->displayData.name = nm; out->displayData.description = ds; }
 }
 
+/* Packs rec into one FwpmFreeMemory0 block; *out_ptr is the caller's local (written to the program after the
+ * engine lock is released). */
 template <class Rec, class Out, class Writer>
 DWORD marshal_single(const Rec &rec, Out **out_ptr, Writer &&writer)
 {
     ArenaWriter measure;
     measure.alloc(sizeof(Out), 8);
     writer(measure, rec, nullptr);
+    if (measure.overflow) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
     void *mem = fwp_alloc(measure.pos);
     if (!mem) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
-    ArenaWriter w{ (uint8_t *)mem, 0 };
+    ArenaWriter w{ (uint8_t *)mem, 0, measure.pos };
     Out *obj = (Out *)w.alloc(sizeof(Out), 8);
     writer(w, rec, obj);
+    if (w.overflow || !obj) { fwp_free(mem); return 8 /* ERROR_NOT_ENOUGH_MEMORY */; }
     *out_ptr = obj;
     return 0;
 }
@@ -989,19 +1019,21 @@ DWORD marshal_enum_batch(const std::vector<Rec> &vec, size_t start, size_t count
 {
     ArenaWriter measure;
     measure.alloc_arr<Out *>(count);
-    for (size_t i = 0; i < count; i++) {
+    for (size_t i = 0; i < count && !measure.overflow; i++) {
         measure.alloc(sizeof(Out), 8);
         writer(measure, vec[start + i], nullptr);
     }
+    if (measure.overflow) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
     void *mem = fwp_alloc(measure.pos);
     if (!mem) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
-    ArenaWriter w{ (uint8_t *)mem, 0 };
+    ArenaWriter w{ (uint8_t *)mem, 0, measure.pos };
     Out **arr = w.alloc_arr<Out *>(count);
-    for (size_t i = 0; i < count; i++) {
+    for (size_t i = 0; arr && i < count; i++) {
         Out *obj = (Out *)w.alloc(sizeof(Out), 8);
         arr[i] = obj;
         writer(w, vec[start + i], obj);
     }
+    if (w.overflow || !arr) { fwp_free(mem); return 8 /* ERROR_NOT_ENOUGH_MEMORY */; }
     *entries_out = arr;
     return 0;
 }
@@ -1066,13 +1098,21 @@ DWORD generic_enum_next(HANDLE engineHandle, HANDLE enumHandle, EnumKind expecte
     if (!entries || !numEntriesReturned) return FWP_E_NULL_POINTER_;
     *entries = nullptr;
     *numEntriesReturned = 0;
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
-    auto it = eng.enums.find(enumHandle);
-    if (it == eng.enums.end() || it->second.engine != engineHandle || it->second.kind != expected_kind)
-        return FWP_E_INVALID_ENUMERATOR_;
-    return fn(it->second, numEntriesRequested, entries, numEntriesReturned);
+    void **batch = nullptr;
+    UINT32 got = 0;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        auto it = eng.enums.find(enumHandle);
+        if (it == eng.enums.end() || it->second.engine != engineHandle || it->second.kind != expected_kind)
+            return FWP_E_INVALID_ENUMERATOR_;
+        if (DWORD err = fn(it->second, numEntriesRequested, &batch, &got)) return err;
+    }
+    /* program memory is written only after the engine lock is released (a fault there cannot leave it held) */
+    *entries = batch;
+    *numEntriesReturned = got;
+    return 0;
 }
 
 DWORD generic_enum_destroy(HANDLE engineHandle, HANDLE enumHandle, EnumKind expected_kind)
@@ -1087,6 +1127,58 @@ DWORD generic_enum_destroy(HANDLE engineHandle, HANDLE enumHandle, EnumKind expe
     eng.enums.erase(it);
     return 0;
 }
+
+/* Looks up one object under the engine lock and packs it (find_and_marshal); the result is written to the
+ * program's *out only after the lock is released. */
+template <class Out, class Fn>
+DWORD get_object(HANDLE engineHandle, Out **out, Fn &&find_and_marshal)
+{
+    Out *res = nullptr;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        if (DWORD err = find_and_marshal(eng, eng.read_db_locked(engineHandle), &res)) return err;
+    }
+    *out = res;
+    return 0;
+}
+
+/* Snapshots the objects session engineHandle sees (fill) into a new enumerator; *enumHandle is written after
+ * the engine lock is released. */
+template <class Fill>
+DWORD create_enum(HANDLE engineHandle, EnumKind kind, HANDLE *enumHandle, Fill &&fill)
+{
+    HANDLE h;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        EnumRec er;
+        er.kind = kind;
+        er.engine = engineHandle;
+        fill(eng, eng.read_db_locked(engineHandle), er);
+        h = eng.alloc_handle_locked();
+        eng.enums.emplace(h, std::move(er));
+    }
+    *enumHandle = h;
+    return 0;
+}
+
+const ProviderRec *find_provider(const DbSnapshot &db, const GUID &k)
+{
+    for (const auto &p : db.providers) if (p.key == k) return &p;
+    return nullptr;
+}
+
+/* bytes a stored value holds (strings, blobs, range ends): bounds what one filter may make the engine copy */
+size_t value_payload(const ValueRec &v)
+{
+    size_t n = v.bytes.size() + v.str.size() * sizeof(char16_t);
+    for (const auto &e : v.range) n += value_payload(e);
+    return n;
+}
+constexpr size_t MAX_OBJECT_PAYLOAD = 16u * 1024 * 1024;
 
 } // namespace
 
@@ -1130,12 +1222,15 @@ static WINAPI DWORD tt_FwpmEngineOpen0(const WCHAR *serverName, UINT32 authnServ
     auto gcpid = kapi<gcpid_t>("kernel32", "GetCurrentProcessId");
     sr.pid = gcpid ? gcpid() : 0;
 
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    if (is_zero_guid(sr.key)) sr.key = gen_guid(eng.guid_seq++);
-    HANDLE h = eng.alloc_handle_locked();
-    sr.handle = h;
-    eng.sessions.emplace(h, std::move(sr));
+    HANDLE h;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        if (is_zero_guid(sr.key)) sr.key = gen_guid(eng.guid_seq++);
+        h = eng.alloc_handle_locked();
+        sr.handle = h;
+        eng.sessions.emplace(h, std::move(sr));
+    }
     *engineHandle = h;
     return 0;
 }
@@ -1143,18 +1238,18 @@ static WINAPI DWORD tt_FwpmEngineOpen0(const WCHAR *serverName, UINT32 authnServ
 static WINAPI DWORD tt_FwpmEngineClose0(HANDLE engineHandle)
 {
     if (!engineHandle) return FWP_E_INVALID_PARAMETER_;
+    DbSnapshot dropped;   /* an uncommitted transaction's objects, freed after the lock is released */
     FwpEngine &eng = engine();
     std::lock_guard<std::mutex> g(eng.lock);
     auto sit = eng.sessions.find(engineHandle);
     if (sit == eng.sessions.end()) return FWP_E_INVALID_PARAMETER_;
 
-    /* Abort any uncommitted transaction on this session */
-    auto tit = eng.txn_backups.find(engineHandle);
-    if (tit != eng.txn_backups.end()) {
-        if (!sit->second.txn_read_only) eng.db = std::move(tit->second);
-        eng.txn_backups.erase(tit);
+    /* An uncommitted write transaction of this session is aborted: its staging copy is dropped */
+    if (eng.active_write_txn == engineHandle) {
+        dropped = std::move(eng.txn_staging);
+        eng.txn_staging = DbSnapshot{};
+        eng.active_write_txn = nullptr;
     }
-    if (eng.active_write_txn == engineHandle) eng.active_write_txn = nullptr;
 
     /* Destroy any open enumerators owned by this session */
     for (auto eit = eng.enums.begin(); eit != eng.enums.end(); ) {
@@ -1162,17 +1257,23 @@ static WINAPI DWORD tt_FwpmEngineClose0(HANDLE engineHandle)
         else ++eit;
     }
 
-    /* Dynamic session cleanup: remove filters -> callouts -> sublayers -> providers */
+    /* Dynamic session cleanup: remove filters -> callouts -> sublayers -> providers, from the committed state and
+     * from another session's open write transaction (else its Commit would bring them back). Nothing outside
+     * this session can reference them (lifetime_ok at Add). */
     if (sit->second.flags & FWPM_SESSION_FLAG_DYNAMIC_) {
         auto erase_owned = [engineHandle](auto &vec) {
             vec.erase(std::remove_if(vec.begin(), vec.end(),
                       [engineHandle](const auto &x) { return x.owner_session == engineHandle; }),
                       vec.end());
         };
-        erase_owned(eng.db.filters);
-        erase_owned(eng.db.callouts);
-        erase_owned(eng.db.sublayers);
-        erase_owned(eng.db.providers);
+        auto erase_all = [&](DbSnapshot &db) {
+            erase_owned(db.filters);
+            erase_owned(db.callouts);
+            erase_owned(db.sublayers);
+            erase_owned(db.providers);
+        };
+        erase_all(eng.db);
+        if (eng.active_write_txn) erase_all(eng.txn_staging);
     }
 
     eng.sessions.erase(sit);
@@ -1191,7 +1292,7 @@ static WINAPI DWORD tt_FwpmTransactionBegin0(HANDLE engineHandle, UINT32 flags)
     s->in_txn = true;
     s->txn_read_only = (flags & FWPM_TXN_READ_ONLY_) != 0;
     if (!s->txn_read_only) {
-        eng.txn_backups[engineHandle] = eng.db;
+        eng.txn_staging = eng.db;
         eng.active_write_txn = engineHandle;
     }
     return 0;
@@ -1199,6 +1300,7 @@ static WINAPI DWORD tt_FwpmTransactionBegin0(HANDLE engineHandle, UINT32 flags)
 
 static WINAPI DWORD tt_FwpmTransactionCommit0(HANDLE engineHandle)
 {
+    DbSnapshot old;   /* the replaced committed state, freed after the lock is released */
     FwpEngine &eng = engine();
     std::lock_guard<std::mutex> g(eng.lock);
     SessionRec *s = eng.find_session_locked(engineHandle);
@@ -1206,26 +1308,30 @@ static WINAPI DWORD tt_FwpmTransactionCommit0(HANDLE engineHandle)
     if (!s->in_txn) return FWP_E_NO_TXN_IN_PROGRESS_;
     s->in_txn = false;
     s->txn_read_only = false;
-    eng.txn_backups.erase(engineHandle);
-    if (eng.active_write_txn == engineHandle) eng.active_write_txn = nullptr;
+    if (eng.active_write_txn == engineHandle) {
+        old = std::move(eng.db);
+        eng.db = std::move(eng.txn_staging);
+        eng.txn_staging = DbSnapshot{};
+        eng.active_write_txn = nullptr;
+    }
     return 0;
 }
 
 static WINAPI DWORD tt_FwpmTransactionAbort0(HANDLE engineHandle)
 {
+    DbSnapshot dropped;
     FwpEngine &eng = engine();
     std::lock_guard<std::mutex> g(eng.lock);
     SessionRec *s = eng.find_session_locked(engineHandle);
     if (!s) return FWP_E_INVALID_PARAMETER_;
     if (!s->in_txn) return FWP_E_NO_TXN_IN_PROGRESS_;
-    auto it = eng.txn_backups.find(engineHandle);
-    if (it != eng.txn_backups.end()) {
-        if (!s->txn_read_only) eng.db = std::move(it->second);
-        eng.txn_backups.erase(it);
+    if (eng.active_write_txn == engineHandle) {
+        dropped = std::move(eng.txn_staging);
+        eng.txn_staging = DbSnapshot{};
+        eng.active_write_txn = nullptr;
     }
     s->in_txn = false;
     s->txn_read_only = false;
-    if (eng.active_write_txn == engineHandle) eng.active_write_txn = nullptr;
     return 0;
 }
 
@@ -1236,7 +1342,7 @@ static WINAPI DWORD tt_FwpmProviderAdd0(HANDLE engineHandle, const FWPM_PROVIDER
     if (!provider) return FWP_E_NULL_POINTER_;
     if (!provider->displayData.name || !provider->displayData.name[0]) return FWP_E_NULL_DISPLAY_NAME_;
     if (provider->providerData.size > 0 && !provider->providerData.data) return FWP_E_NULL_POINTER_;
-    if (provider->providerData.size > 16 * 1024 * 1024) return FWP_E_INVALID_PARAMETER_;
+    if (provider->providerData.size > MAX_OBJECT_PAYLOAD) return FWP_E_INVALID_PARAMETER_;
 
     ProviderRec rec;
     rec.key = provider->providerKey;
@@ -1260,10 +1366,11 @@ static WINAPI DWORD tt_FwpmProviderAdd0(HANDLE engineHandle, const FWPM_PROVIDER
     if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
     if ((s->flags & FWPM_SESSION_FLAG_DYNAMIC_) && (rec.flags & FWPM_PROVIDER_FLAG_PERSISTENT_))
         return FWP_E_LIFETIME_MISMATCH_;
+    DbSnapshot &db = eng.write_db_locked(engineHandle);
     if (is_zero_guid(rec.key)) rec.key = gen_guid(eng.guid_seq++);
-    for (const auto &p : eng.db.providers) if (p.key == rec.key) return FWP_E_ALREADY_EXISTS_;
+    if (find_provider(db, rec.key)) return FWP_E_ALREADY_EXISTS_;
     if (s->flags & FWPM_SESSION_FLAG_DYNAMIC_) rec.owner_session = engineHandle;
-    eng.db.providers.push_back(std::move(rec));
+    db.providers.push_back(std::move(rec));
     return 0;
 }
 
@@ -1275,11 +1382,12 @@ static WINAPI DWORD tt_FwpmProviderDeleteByKey0(HANDLE engineHandle, const GUID 
     std::lock_guard<std::mutex> g(eng.lock);
     SessionRec *s = nullptr;
     if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
-    for (const auto &sl : eng.db.sublayers) if (sl.has_provider && sl.provider_key == k) return FWP_E_IN_USE_;
-    for (const auto &f : eng.db.filters) if (f.has_provider && f.provider_key == k) return FWP_E_IN_USE_;
-    for (const auto &c : eng.db.callouts) if (c.has_provider && c.provider_key == k) return FWP_E_IN_USE_;
-    for (auto it = eng.db.providers.begin(); it != eng.db.providers.end(); ++it) {
-        if (it->key == k) { eng.db.providers.erase(it); return 0; }
+    DbSnapshot &db = eng.write_db_locked(engineHandle);
+    for (const auto &sl : db.sublayers) if (sl.has_provider && sl.provider_key == k) return FWP_E_IN_USE_;
+    for (const auto &f : db.filters) if (f.has_provider && f.provider_key == k) return FWP_E_IN_USE_;
+    for (const auto &c : db.callouts) if (c.has_provider && c.provider_key == k) return FWP_E_IN_USE_;
+    for (auto it = db.providers.begin(); it != db.providers.end(); ++it) {
+        if (it->key == k) { db.providers.erase(it); return 0; }
     }
     return FWP_E_PROVIDER_NOT_FOUND_;
 }
@@ -1289,13 +1397,11 @@ static WINAPI DWORD tt_FwpmProviderGetByKey0(HANDLE engineHandle, const GUID *ke
     if (!provider) return FWP_E_NULL_POINTER_;
     *provider = nullptr;
     if (!key) return FWP_E_NULL_POINTER_;
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
-    for (const auto &p : eng.db.providers) {
-        if (p.key == *key) return marshal_single(p, provider, write_provider);
-    }
-    return FWP_E_PROVIDER_NOT_FOUND_;
+    GUID k; memcpy(&k, key, sizeof k);
+    return get_object(engineHandle, provider, [&](FwpEngine &, const DbSnapshot &db, FWPM_PROVIDER0_W **res) -> DWORD {
+        const ProviderRec *p = find_provider(db, k);
+        return p ? marshal_single(*p, res, write_provider) : FWP_E_PROVIDER_NOT_FOUND_;
+    });
 }
 
 static WINAPI DWORD tt_FwpmProviderCreateEnumHandle0(HANDLE engineHandle, const FWPM_PROVIDER_ENUM_TEMPLATE0_W *tmpl, HANDLE *enumHandle)
@@ -1303,17 +1409,9 @@ static WINAPI DWORD tt_FwpmProviderCreateEnumHandle0(HANDLE engineHandle, const 
     (void)tmpl;
     if (!enumHandle) return FWP_E_NULL_POINTER_;
     *enumHandle = nullptr;
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
-    EnumRec er;
-    er.kind = ENUM_PROVIDER;
-    er.engine = engineHandle;
-    er.providers = eng.db.providers;
-    HANDLE h = eng.alloc_handle_locked();
-    eng.enums.emplace(h, std::move(er));
-    *enumHandle = h;
-    return 0;
+    return create_enum(engineHandle, ENUM_PROVIDER, enumHandle, [](FwpEngine &, const DbSnapshot &db, EnumRec &er) {
+        er.providers = db.providers;
+    });
 }
 
 static WINAPI DWORD tt_FwpmProviderEnum0(HANDLE engineHandle, HANDLE enumHandle, UINT32 numEntriesRequested,
@@ -1342,7 +1440,7 @@ static WINAPI DWORD tt_FwpmSubLayerAdd0(HANDLE engineHandle, const FWPM_SUBLAYER
     if (!subLayer) return FWP_E_NULL_POINTER_;
     if (!subLayer->displayData.name || !subLayer->displayData.name[0]) return FWP_E_NULL_DISPLAY_NAME_;
     if (subLayer->providerData.size > 0 && !subLayer->providerData.data) return FWP_E_NULL_POINTER_;
-    if (subLayer->providerData.size > 16 * 1024 * 1024) return FWP_E_INVALID_PARAMETER_;
+    if (subLayer->providerData.size > MAX_OBJECT_PAYLOAD) return FWP_E_INVALID_PARAMETER_;
 
     SubLayerRec rec;
     rec.key = subLayer->subLayerKey;
@@ -1364,15 +1462,16 @@ static WINAPI DWORD tt_FwpmSubLayerAdd0(HANDLE engineHandle, const FWPM_SUBLAYER
     if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
     if ((s->flags & FWPM_SESSION_FLAG_DYNAMIC_) && (rec.flags & FWPM_SUBLAYER_FLAG_PERSISTENT_))
         return FWP_E_LIFETIME_MISMATCH_;
+    if (s->flags & FWPM_SESSION_FLAG_DYNAMIC_) rec.owner_session = engineHandle;
+    DbSnapshot &db = eng.write_db_locked(engineHandle);
     if (rec.has_provider) {
-        bool found = false;
-        for (const auto &p : eng.db.providers) if (p.key == rec.provider_key) { found = true; break; }
-        if (!found) return FWP_E_PROVIDER_NOT_FOUND_;
+        const ProviderRec *p = find_provider(db, rec.provider_key);
+        if (!p) return FWP_E_PROVIDER_NOT_FOUND_;
+        if (!lifetime_ok(p->owner_session, rec.owner_session)) return FWP_E_LIFETIME_MISMATCH_;
     }
     if (is_zero_guid(rec.key)) rec.key = gen_guid(eng.guid_seq++);
-    for (const auto &sl : eng.db.sublayers) if (sl.key == rec.key) return FWP_E_ALREADY_EXISTS_;
-    if (s->flags & FWPM_SESSION_FLAG_DYNAMIC_) rec.owner_session = engineHandle;
-    eng.db.sublayers.push_back(std::move(rec));
+    for (const auto &sl : db.sublayers) if (sl.key == rec.key) return FWP_E_ALREADY_EXISTS_;
+    db.sublayers.push_back(std::move(rec));
     return 0;
 }
 
@@ -1384,11 +1483,13 @@ static WINAPI DWORD tt_FwpmSubLayerDeleteByKey0(HANDLE engineHandle, const GUID 
     std::lock_guard<std::mutex> g(eng.lock);
     SessionRec *s = nullptr;
     if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
-    for (const auto &f : eng.db.filters) if (f.sublayer_key == k) return FWP_E_IN_USE_;
-    for (auto it = eng.db.sublayers.begin(); it != eng.db.sublayers.end(); ++it) {
+    DbSnapshot &db = eng.write_db_locked(engineHandle);
+    for (auto it = db.sublayers.begin(); it != db.sublayers.end(); ++it) {
         if (it->key == k) {
+            /* a built-in sublayer is never deletable, whether or not filters use it */
             if (it->builtin) return FWP_E_BUILTIN_OBJECT_;
-            eng.db.sublayers.erase(it);
+            for (const auto &f : db.filters) if (f.sublayer_key == k) return FWP_E_IN_USE_;
+            db.sublayers.erase(it);
             return 0;
         }
     }
@@ -1400,13 +1501,12 @@ static WINAPI DWORD tt_FwpmSubLayerGetByKey0(HANDLE engineHandle, const GUID *ke
     if (!subLayer) return FWP_E_NULL_POINTER_;
     *subLayer = nullptr;
     if (!key) return FWP_E_NULL_POINTER_;
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
-    for (const auto &sl : eng.db.sublayers) {
-        if (sl.key == *key) return marshal_single(sl, subLayer, write_sublayer);
-    }
-    return FWP_E_SUBLAYER_NOT_FOUND_;
+    GUID k; memcpy(&k, key, sizeof k);
+    return get_object(engineHandle, subLayer, [&](FwpEngine &, const DbSnapshot &db, FWPM_SUBLAYER0_W **res) -> DWORD {
+        for (const auto &sl : db.sublayers)
+            if (sl.key == k) return marshal_single(sl, res, write_sublayer);
+        return FWP_E_SUBLAYER_NOT_FOUND_;
+    });
 }
 
 static WINAPI DWORD tt_FwpmSubLayerCreateEnumHandle0(HANDLE engineHandle, const FWPM_SUBLAYER_ENUM_TEMPLATE0_W *tmpl, HANDLE *enumHandle)
@@ -1414,21 +1514,14 @@ static WINAPI DWORD tt_FwpmSubLayerCreateEnumHandle0(HANDLE engineHandle, const 
     if (!enumHandle) return FWP_E_NULL_POINTER_;
     *enumHandle = nullptr;
     bool filt_prov = tmpl && tmpl->providerKey;
-    GUID prov = filt_prov ? *tmpl->providerKey : ZERO_GUID;
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
-    EnumRec er;
-    er.kind = ENUM_SUBLAYER;
-    er.engine = engineHandle;
-    for (const auto &sl : eng.db.sublayers) {
-        if (filt_prov && (!sl.has_provider || !(sl.provider_key == prov))) continue;
-        er.sublayers.push_back(sl);
-    }
-    HANDLE h = eng.alloc_handle_locked();
-    eng.enums.emplace(h, std::move(er));
-    *enumHandle = h;
-    return 0;
+    GUID prov = ZERO_GUID;
+    if (filt_prov) memcpy(&prov, tmpl->providerKey, sizeof prov);
+    return create_enum(engineHandle, ENUM_SUBLAYER, enumHandle, [&](FwpEngine &, const DbSnapshot &db, EnumRec &er) {
+        for (const auto &sl : db.sublayers) {
+            if (filt_prov && (!sl.has_provider || !(sl.provider_key == prov))) continue;
+            er.sublayers.push_back(sl);
+        }
+    });
 }
 
 static WINAPI DWORD tt_FwpmSubLayerEnum0(HANDLE engineHandle, HANDLE enumHandle, UINT32 numEntriesRequested,
@@ -1458,7 +1551,7 @@ static WINAPI DWORD tt_FwpmCalloutAdd0(HANDLE engineHandle, const FWPM_CALLOUT0_
     if (!callout->displayData.name || !callout->displayData.name[0]) return FWP_E_NULL_DISPLAY_NAME_;
     if (is_zero_guid(callout->applicableLayer)) return FWP_E_LAYER_NOT_FOUND_;
     if (callout->providerData.size > 0 && !callout->providerData.data) return FWP_E_NULL_POINTER_;
-    if (callout->providerData.size > 16 * 1024 * 1024) return FWP_E_INVALID_PARAMETER_;
+    if (callout->providerData.size > MAX_OBJECT_PAYLOAD) return FWP_E_INVALID_PARAMETER_;
 
     CalloutRec rec;
     rec.key = callout->calloutKey;
@@ -1474,23 +1567,27 @@ static WINAPI DWORD tt_FwpmCalloutAdd0(HANDLE engineHandle, const FWPM_CALLOUT0_
         rec.provider_data.assign(callout->providerData.data, callout->providerData.data + callout->providerData.size);
     rec.applicable_layer = callout->applicableLayer;
 
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    SessionRec *s = nullptr;
-    if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
-    if ((s->flags & FWPM_SESSION_FLAG_DYNAMIC_) && (rec.flags & FWPM_CALLOUT_FLAG_PERSISTENT_))
-        return FWP_E_LIFETIME_MISMATCH_;
-    if (rec.has_provider) {
-        bool found = false;
-        for (const auto &p : eng.db.providers) if (p.key == rec.provider_key) { found = true; break; }
-        if (!found) return FWP_E_PROVIDER_NOT_FOUND_;
+    UINT32 assigned;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        SessionRec *s = nullptr;
+        if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
+        if ((s->flags & FWPM_SESSION_FLAG_DYNAMIC_) && (rec.flags & FWPM_CALLOUT_FLAG_PERSISTENT_))
+            return FWP_E_LIFETIME_MISMATCH_;
+        if (s->flags & FWPM_SESSION_FLAG_DYNAMIC_) rec.owner_session = engineHandle;
+        DbSnapshot &db = eng.write_db_locked(engineHandle);
+        if (rec.has_provider) {
+            const ProviderRec *p = find_provider(db, rec.provider_key);
+            if (!p) return FWP_E_PROVIDER_NOT_FOUND_;
+            if (!lifetime_ok(p->owner_session, rec.owner_session)) return FWP_E_LIFETIME_MISMATCH_;
+        }
+        if (is_zero_guid(rec.key)) rec.key = gen_guid(eng.guid_seq++);
+        for (const auto &c : db.callouts) if (c.key == rec.key) return FWP_E_ALREADY_EXISTS_;
+        rec.callout_id = eng.next_callout_id++;
+        assigned = rec.callout_id;
+        db.callouts.push_back(std::move(rec));
     }
-    if (is_zero_guid(rec.key)) rec.key = gen_guid(eng.guid_seq++);
-    for (const auto &c : eng.db.callouts) if (c.key == rec.key) return FWP_E_ALREADY_EXISTS_;
-    rec.callout_id = eng.next_callout_id++;
-    if (s->flags & FWPM_SESSION_FLAG_DYNAMIC_) rec.owner_session = engineHandle;
-    UINT32 assigned = rec.callout_id;
-    eng.db.callouts.push_back(std::move(rec));
     if (id) memcpy(id, &assigned, sizeof assigned);
     return 0;
 }
@@ -1501,11 +1598,12 @@ static WINAPI DWORD tt_FwpmCalloutDeleteById0(HANDLE engineHandle, UINT32 id)
     std::lock_guard<std::mutex> g(eng.lock);
     SessionRec *s = nullptr;
     if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
-    for (auto it = eng.db.callouts.begin(); it != eng.db.callouts.end(); ++it) {
+    DbSnapshot &db = eng.write_db_locked(engineHandle);
+    for (auto it = db.callouts.begin(); it != db.callouts.end(); ++it) {
         if (it->callout_id == id) {
-            for (const auto &f : eng.db.filters)
+            for (const auto &f : db.filters)
                 if ((f.action_type & FWP_ACTION_FLAG_CALLOUT_) && f.action_guid == it->key) return FWP_E_IN_USE_;
-            eng.db.callouts.erase(it);
+            db.callouts.erase(it);
             return 0;
         }
     }
@@ -1520,10 +1618,11 @@ static WINAPI DWORD tt_FwpmCalloutDeleteByKey0(HANDLE engineHandle, const GUID *
     std::lock_guard<std::mutex> g(eng.lock);
     SessionRec *s = nullptr;
     if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
-    for (const auto &f : eng.db.filters)
+    DbSnapshot &db = eng.write_db_locked(engineHandle);
+    for (const auto &f : db.filters)
         if ((f.action_type & FWP_ACTION_FLAG_CALLOUT_) && f.action_guid == k) return FWP_E_IN_USE_;
-    for (auto it = eng.db.callouts.begin(); it != eng.db.callouts.end(); ++it) {
-        if (it->key == k) { eng.db.callouts.erase(it); return 0; }
+    for (auto it = db.callouts.begin(); it != db.callouts.end(); ++it) {
+        if (it->key == k) { db.callouts.erase(it); return 0; }
     }
     return FWP_E_CALLOUT_NOT_FOUND_;
 }
@@ -1532,13 +1631,11 @@ static WINAPI DWORD tt_FwpmCalloutGetById0(HANDLE engineHandle, UINT32 id, FWPM_
 {
     if (!callout) return FWP_E_NULL_POINTER_;
     *callout = nullptr;
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
-    for (const auto &c : eng.db.callouts) {
-        if (c.callout_id == id) return marshal_single(c, callout, write_callout);
-    }
-    return FWP_E_CALLOUT_NOT_FOUND_;
+    return get_object(engineHandle, callout, [&](FwpEngine &, const DbSnapshot &db, FWPM_CALLOUT0_W **res) -> DWORD {
+        for (const auto &c : db.callouts)
+            if (c.callout_id == id) return marshal_single(c, res, write_callout);
+        return FWP_E_CALLOUT_NOT_FOUND_;
+    });
 }
 
 static WINAPI DWORD tt_FwpmCalloutGetByKey0(HANDLE engineHandle, const GUID *key, FWPM_CALLOUT0_W **callout)
@@ -1546,13 +1643,12 @@ static WINAPI DWORD tt_FwpmCalloutGetByKey0(HANDLE engineHandle, const GUID *key
     if (!callout) return FWP_E_NULL_POINTER_;
     *callout = nullptr;
     if (!key) return FWP_E_NULL_POINTER_;
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
-    for (const auto &c : eng.db.callouts) {
-        if (c.key == *key) return marshal_single(c, callout, write_callout);
-    }
-    return FWP_E_CALLOUT_NOT_FOUND_;
+    GUID k; memcpy(&k, key, sizeof k);
+    return get_object(engineHandle, callout, [&](FwpEngine &, const DbSnapshot &db, FWPM_CALLOUT0_W **res) -> DWORD {
+        for (const auto &c : db.callouts)
+            if (c.key == k) return marshal_single(c, res, write_callout);
+        return FWP_E_CALLOUT_NOT_FOUND_;
+    });
 }
 
 static WINAPI DWORD tt_FwpmCalloutCreateEnumHandle0(HANDLE engineHandle, const FWPM_CALLOUT_ENUM_TEMPLATE0_W *tmpl, HANDLE *enumHandle)
@@ -1560,24 +1656,17 @@ static WINAPI DWORD tt_FwpmCalloutCreateEnumHandle0(HANDLE engineHandle, const F
     if (!enumHandle) return FWP_E_NULL_POINTER_;
     *enumHandle = nullptr;
     bool filt_prov = tmpl && tmpl->providerKey;
-    GUID prov = filt_prov ? *tmpl->providerKey : ZERO_GUID;
+    GUID prov = ZERO_GUID;
+    if (filt_prov) memcpy(&prov, tmpl->providerKey, sizeof prov);
     bool filt_layer = tmpl && !is_zero_guid(tmpl->layerKey);
     GUID layer = filt_layer ? tmpl->layerKey : ZERO_GUID;
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
-    EnumRec er;
-    er.kind = ENUM_CALLOUT;
-    er.engine = engineHandle;
-    for (const auto &c : eng.db.callouts) {
-        if (filt_prov && (!c.has_provider || !(c.provider_key == prov))) continue;
-        if (filt_layer && !(c.applicable_layer == layer)) continue;
-        er.callouts.push_back(c);
-    }
-    HANDLE h = eng.alloc_handle_locked();
-    eng.enums.emplace(h, std::move(er));
-    *enumHandle = h;
-    return 0;
+    return create_enum(engineHandle, ENUM_CALLOUT, enumHandle, [&](FwpEngine &, const DbSnapshot &db, EnumRec &er) {
+        for (const auto &c : db.callouts) {
+            if (filt_prov && (!c.has_provider || !(c.provider_key == prov))) continue;
+            if (filt_layer && !(c.applicable_layer == layer)) continue;
+            er.callouts.push_back(c);
+        }
+    });
 }
 
 static WINAPI DWORD tt_FwpmCalloutEnum0(HANDLE engineHandle, HANDLE enumHandle, UINT32 numEntriesRequested,
@@ -1612,7 +1701,7 @@ static WINAPI DWORD tt_FwpmFilterAdd0(HANDLE engineHandle, const FWPM_FILTER0_W 
     if (filter->numFilterConditions > 0 && !filter->filterCondition) return FWP_E_NULL_POINTER_;
     if (filter->numFilterConditions > 65536) return FWP_E_INVALID_PARAMETER_;
     if (filter->providerData.size > 0 && !filter->providerData.data) return FWP_E_NULL_POINTER_;
-    if (filter->providerData.size > 16 * 1024 * 1024) return FWP_E_INVALID_PARAMETER_;
+    if (filter->providerData.size > MAX_OBJECT_PAYLOAD) return FWP_E_INVALID_PARAMETER_;
 
     FilterRec rec;
     rec.key = filter->filterKey;
@@ -1653,7 +1742,10 @@ static WINAPI DWORD tt_FwpmFilterAdd0(HANDLE engineHandle, const FWPM_FILTER0_W 
         return FWP_E_INVALID_WEIGHT_;
     }
 
-    /* Deep copy conditions */
+    /* Deep copy conditions. The total the filter makes the engine hold (its providerData plus every condition
+     * value) has one budget, so a filter cannot pin 65536 x 16 MiB or overflow the size of one marshalled
+     * FWPM_FILTER0 on i386. */
+    size_t payload = rec.provider_data.size();
     rec.conditions.reserve(filter->numFilterConditions);
     for (UINT32 i = 0; i < filter->numFilterConditions; i++) {
         ConditionRec cr;
@@ -1661,31 +1753,42 @@ static WINAPI DWORD tt_FwpmFilterAdd0(HANDLE engineHandle, const FWPM_FILTER0_W 
         cr.match_type = filter->filterCondition[i].matchType;
         if (cr.match_type >= 13u) return FWP_E_INVALID_PARAMETER_;
         if (!copy_cond_value_in(filter->filterCondition[i].conditionValue, cr.value, err)) return err;
+        payload += value_payload(cr.value);
+        if (payload > MAX_OBJECT_PAYLOAD) return FWP_E_INVALID_PARAMETER_;
         rec.conditions.push_back(std::move(cr));
     }
 
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    SessionRec *s = nullptr;
-    if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
-    if ((s->flags & FWPM_SESSION_FLAG_DYNAMIC_) && (rec.flags & FWPM_FILTER_FLAG_PERSISTENT_))
-        return FWP_E_LIFETIME_MISMATCH_;
-    if (rec.has_provider) {
-        bool found = false;
-        for (const auto &p : eng.db.providers) if (p.key == rec.provider_key) { found = true; break; }
-        if (!found) return FWP_E_PROVIDER_NOT_FOUND_;
-    }
+    UINT64 assigned;
     {
-        bool found = false;
-        for (const auto &sl : eng.db.sublayers) if (sl.key == rec.sublayer_key) { found = true; break; }
-        if (!found) return FWP_E_SUBLAYER_NOT_FOUND_;
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        SessionRec *s = nullptr;
+        if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
+        if ((s->flags & FWPM_SESSION_FLAG_DYNAMIC_) && (rec.flags & FWPM_FILTER_FLAG_PERSISTENT_))
+            return FWP_E_LIFETIME_MISMATCH_;
+        if (s->flags & FWPM_SESSION_FLAG_DYNAMIC_) rec.owner_session = engineHandle;
+        DbSnapshot &db = eng.write_db_locked(engineHandle);
+        if (rec.has_provider) {
+            const ProviderRec *p = find_provider(db, rec.provider_key);
+            if (!p) return FWP_E_PROVIDER_NOT_FOUND_;
+            if (!lifetime_ok(p->owner_session, rec.owner_session)) return FWP_E_LIFETIME_MISMATCH_;
+        }
+        {
+            const SubLayerRec *sl = nullptr;
+            for (const auto &x : db.sublayers) if (x.key == rec.sublayer_key) { sl = &x; break; }
+            if (!sl) return FWP_E_SUBLAYER_NOT_FOUND_;
+            if (!lifetime_ok(sl->owner_session, rec.owner_session)) return FWP_E_LIFETIME_MISMATCH_;
+        }
+        if (rec.action_type & FWP_ACTION_FLAG_CALLOUT_) {
+            for (const auto &c : db.callouts)
+                if (c.key == rec.action_guid && !lifetime_ok(c.owner_session, rec.owner_session)) return FWP_E_LIFETIME_MISMATCH_;
+        }
+        if (is_zero_guid(rec.key)) rec.key = gen_guid(eng.guid_seq++);
+        for (const auto &f : db.filters) if (f.key == rec.key) return FWP_E_ALREADY_EXISTS_;
+        rec.filter_id = eng.next_filter_id++;
+        assigned = rec.filter_id;
+        db.filters.push_back(std::move(rec));
     }
-    if (is_zero_guid(rec.key)) rec.key = gen_guid(eng.guid_seq++);
-    for (const auto &f : eng.db.filters) if (f.key == rec.key) return FWP_E_ALREADY_EXISTS_;
-    rec.filter_id = eng.next_filter_id++;
-    if (s->flags & FWPM_SESSION_FLAG_DYNAMIC_) rec.owner_session = engineHandle;
-    UINT64 assigned = rec.filter_id;
-    eng.db.filters.push_back(std::move(rec));
     if (id) memcpy(id, &assigned, sizeof assigned);
     return 0;
 }
@@ -1696,8 +1799,9 @@ static WINAPI DWORD tt_FwpmFilterDeleteById0(HANDLE engineHandle, UINT64 id)
     std::lock_guard<std::mutex> g(eng.lock);
     SessionRec *s = nullptr;
     if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
-    for (auto it = eng.db.filters.begin(); it != eng.db.filters.end(); ++it) {
-        if (it->filter_id == id) { eng.db.filters.erase(it); return 0; }
+    DbSnapshot &db = eng.write_db_locked(engineHandle);
+    for (auto it = db.filters.begin(); it != db.filters.end(); ++it) {
+        if (it->filter_id == id) { db.filters.erase(it); return 0; }
     }
     return FWP_E_FILTER_NOT_FOUND_;
 }
@@ -1710,8 +1814,9 @@ static WINAPI DWORD tt_FwpmFilterDeleteByKey0(HANDLE engineHandle, const GUID *k
     std::lock_guard<std::mutex> g(eng.lock);
     SessionRec *s = nullptr;
     if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
-    for (auto it = eng.db.filters.begin(); it != eng.db.filters.end(); ++it) {
-        if (it->key == k) { eng.db.filters.erase(it); return 0; }
+    DbSnapshot &db = eng.write_db_locked(engineHandle);
+    for (auto it = db.filters.begin(); it != db.filters.end(); ++it) {
+        if (it->key == k) { db.filters.erase(it); return 0; }
     }
     return FWP_E_FILTER_NOT_FOUND_;
 }
@@ -1720,13 +1825,11 @@ static WINAPI DWORD tt_FwpmFilterGetById0(HANDLE engineHandle, UINT64 id, FWPM_F
 {
     if (!filter) return FWP_E_NULL_POINTER_;
     *filter = nullptr;
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
-    for (const auto &f : eng.db.filters) {
-        if (f.filter_id == id) return marshal_single(f, filter, write_filter);
-    }
-    return FWP_E_FILTER_NOT_FOUND_;
+    return get_object(engineHandle, filter, [&](FwpEngine &, const DbSnapshot &db, FWPM_FILTER0_W **res) -> DWORD {
+        for (const auto &f : db.filters)
+            if (f.filter_id == id) return marshal_single(f, res, write_filter);
+        return FWP_E_FILTER_NOT_FOUND_;
+    });
 }
 
 static WINAPI DWORD tt_FwpmFilterGetByKey0(HANDLE engineHandle, const GUID *key, FWPM_FILTER0_W **filter)
@@ -1734,13 +1837,12 @@ static WINAPI DWORD tt_FwpmFilterGetByKey0(HANDLE engineHandle, const GUID *key,
     if (!filter) return FWP_E_NULL_POINTER_;
     *filter = nullptr;
     if (!key) return FWP_E_NULL_POINTER_;
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
-    for (const auto &f : eng.db.filters) {
-        if (f.key == *key) return marshal_single(f, filter, write_filter);
-    }
-    return FWP_E_FILTER_NOT_FOUND_;
+    GUID k; memcpy(&k, key, sizeof k);
+    return get_object(engineHandle, filter, [&](FwpEngine &, const DbSnapshot &db, FWPM_FILTER0_W **res) -> DWORD {
+        for (const auto &f : db.filters)
+            if (f.key == k) return marshal_single(f, res, write_filter);
+        return FWP_E_FILTER_NOT_FOUND_;
+    });
 }
 
 static WINAPI DWORD tt_FwpmFilterCreateEnumHandle0(HANDLE engineHandle, const FWPM_FILTER_ENUM_TEMPLATE0_W *tmpl, HANDLE *enumHandle)
@@ -1748,37 +1850,32 @@ static WINAPI DWORD tt_FwpmFilterCreateEnumHandle0(HANDLE engineHandle, const FW
     if (!enumHandle) return FWP_E_NULL_POINTER_;
     *enumHandle = nullptr;
     if (tmpl && tmpl->enumType >= 2u) return FWP_E_INVALID_PARAMETER_;
+    if (tmpl && tmpl->numFilterConditions > 0 && !tmpl->filterCondition) return FWP_E_NULL_POINTER_;
     bool filt_prov = tmpl && tmpl->providerKey;
-    GUID prov = filt_prov ? *tmpl->providerKey : ZERO_GUID;
+    GUID prov = ZERO_GUID;
+    if (filt_prov) memcpy(&prov, tmpl->providerKey, sizeof prov);
     bool filt_layer = tmpl && !is_zero_guid(tmpl->layerKey);
     GUID layer = filt_layer ? tmpl->layerKey : ZERO_GUID;
     UINT32 action_mask = tmpl ? tmpl->actionMask : 0;
     bool filt_callout = tmpl && tmpl->calloutKey;
-    GUID callout = filt_callout ? *tmpl->calloutKey : ZERO_GUID;
+    GUID callout = ZERO_GUID;
+    if (filt_callout) memcpy(&callout, tmpl->calloutKey, sizeof callout);
     UINT32 flags = tmpl ? tmpl->flags : 0;
 
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
-    EnumRec er;
-    er.kind = ENUM_FILTER;
-    er.engine = engineHandle;
-    for (const auto &f : eng.db.filters) {
-        if ((f.flags & FWPM_FILTER_FLAG_DISABLED_) && !(flags & FWP_FILTER_ENUM_FLAG_INCLUDE_DISABLED_)) continue;
-        if (filt_prov && (!f.has_provider || !(f.provider_key == prov))) continue;
-        if (filt_layer && !(f.layer_key == layer)) continue;
-        if (action_mask && !(f.action_type & action_mask)) continue;
-        if (filt_callout && (!(f.action_type & FWP_ACTION_FLAG_CALLOUT_) || !(f.action_guid == callout))) continue;
-        er.filters.push_back(f);
-    }
-    if (flags & FWP_FILTER_ENUM_FLAG_SORTED_) {
-        std::stable_sort(er.filters.begin(), er.filters.end(),
-                         [](const FilterRec &a, const FilterRec &b) { return a.effective_weight > b.effective_weight; });
-    }
-    HANDLE h = eng.alloc_handle_locked();
-    eng.enums.emplace(h, std::move(er));
-    *enumHandle = h;
-    return 0;
+    return create_enum(engineHandle, ENUM_FILTER, enumHandle, [&](FwpEngine &, const DbSnapshot &db, EnumRec &er) {
+        for (const auto &f : db.filters) {
+            if ((f.flags & FWPM_FILTER_FLAG_DISABLED_) && !(flags & FWP_FILTER_ENUM_FLAG_INCLUDE_DISABLED_)) continue;
+            if (filt_prov && (!f.has_provider || !(f.provider_key == prov))) continue;
+            if (filt_layer && !(f.layer_key == layer)) continue;
+            if (action_mask && !(f.action_type & action_mask)) continue;
+            if (filt_callout && (!(f.action_type & FWP_ACTION_FLAG_CALLOUT_) || !(f.action_guid == callout))) continue;
+            er.filters.push_back(f);
+        }
+        if (flags & FWP_FILTER_ENUM_FLAG_SORTED_) {
+            std::stable_sort(er.filters.begin(), er.filters.end(),
+                             [](const FilterRec &a, const FilterRec &b) { return a.effective_weight > b.effective_weight; });
+        }
+    });
 }
 
 static WINAPI DWORD tt_FwpmFilterEnum0(HANDLE engineHandle, HANDLE enumHandle, UINT32 numEntriesRequested,
@@ -1806,26 +1903,23 @@ static WINAPI DWORD tt_FwpmLayerGetByKey0(HANDLE engineHandle, const GUID *key, 
     if (!layer) return FWP_E_NULL_POINTER_;
     *layer = nullptr;
     if (!key) return FWP_E_NULL_POINTER_;
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
-    for (const auto &l : eng.layers) {
-        if (l.key == *key) return marshal_single(l, layer, write_layer);
-    }
-    return FWP_E_LAYER_NOT_FOUND_;
+    GUID k; memcpy(&k, key, sizeof k);
+    return get_object(engineHandle, layer, [&](FwpEngine &eng, const DbSnapshot &, FWPM_LAYER0_W **res) -> DWORD {
+        for (const auto &l : eng.layers)
+            if (l.key == k) return marshal_single(l, res, write_layer);
+        return FWP_E_LAYER_NOT_FOUND_;
+    });
 }
 
 static WINAPI DWORD tt_FwpmLayerGetById0(HANDLE engineHandle, UINT16 id, FWPM_LAYER0_W **layer)
 {
     if (!layer) return FWP_E_NULL_POINTER_;
     *layer = nullptr;
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
-    for (const auto &l : eng.layers) {
-        if (l.layer_id == id) return marshal_single(l, layer, write_layer);
-    }
-    return FWP_E_LAYER_NOT_FOUND_;
+    return get_object(engineHandle, layer, [&](FwpEngine &eng, const DbSnapshot &, FWPM_LAYER0_W **res) -> DWORD {
+        for (const auto &l : eng.layers)
+            if (l.layer_id == id) return marshal_single(l, res, write_layer);
+        return FWP_E_LAYER_NOT_FOUND_;
+    });
 }
 
 static WINAPI DWORD tt_FwpmLayerCreateEnumHandle0(HANDLE engineHandle, const FWPM_LAYER_ENUM_TEMPLATE0_W *tmpl, HANDLE *enumHandle)
@@ -1833,17 +1927,9 @@ static WINAPI DWORD tt_FwpmLayerCreateEnumHandle0(HANDLE engineHandle, const FWP
     (void)tmpl;
     if (!enumHandle) return FWP_E_NULL_POINTER_;
     *enumHandle = nullptr;
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
-    EnumRec er;
-    er.kind = ENUM_LAYER;
-    er.engine = engineHandle;
-    er.layers = eng.layers;
-    HANDLE h = eng.alloc_handle_locked();
-    eng.enums.emplace(h, std::move(er));
-    *enumHandle = h;
-    return 0;
+    return create_enum(engineHandle, ENUM_LAYER, enumHandle, [](FwpEngine &eng, const DbSnapshot &, EnumRec &er) {
+        er.layers = eng.layers;
+    });
 }
 
 static WINAPI DWORD tt_FwpmLayerEnum0(HANDLE engineHandle, HANDLE enumHandle, UINT32 numEntriesRequested,
@@ -1871,17 +1957,9 @@ static WINAPI DWORD tt_FwpmSessionCreateEnumHandle0(HANDLE engineHandle, const F
     (void)tmpl;
     if (!enumHandle) return FWP_E_NULL_POINTER_;
     *enumHandle = nullptr;
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
-    EnumRec er;
-    er.kind = ENUM_SESSION;
-    er.engine = engineHandle;
-    for (const auto &kv : eng.sessions) er.sessions.push_back(kv.second);
-    HANDLE h = eng.alloc_handle_locked();
-    eng.enums.emplace(h, std::move(er));
-    *enumHandle = h;
-    return 0;
+    return create_enum(engineHandle, ENUM_SESSION, enumHandle, [](FwpEngine &eng, const DbSnapshot &, EnumRec &er) {
+        for (const auto &kv : eng.sessions) er.sessions.push_back(kv.second);
+    });
 }
 
 static WINAPI DWORD tt_FwpmSessionEnum0(HANDLE engineHandle, HANDLE enumHandle, UINT32 numEntriesRequested,
@@ -1927,6 +2005,8 @@ static WINAPI DWORD tt_FwpmGetAppIdFromFileName0(const WCHAR *fileName, FWP_BYTE
             DWORD e = gle ? gle() : 2;
             return e ? e : 2 /* ERROR_FILE_NOT_FOUND */;
         }
+        /* Windows opens the file (CreateFileW without FILE_FLAG_BACKUP_SEMANTICS): a directory is refused */
+        if (attr & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) return 5 /* ERROR_ACCESS_DENIED */;
     }
 
     std::u16string full((const char16_t *)fileName, tt_wcslen(fileName));
@@ -1939,11 +2019,33 @@ static WINAPI DWORD tt_FwpmGetAppIdFromFileName0(const WCHAR *fileName, FWP_BYTE
         }
     }
     for (char16_t &c : full) if (c == '/') c = '\\';
-    if (full.size() >= 4 && full[0] == '\\' && full[1] == '\\' && (full[2] == '?' || full[2] == '.') && full[3] == '\\')
+    auto ieq_prefix = [&](const char16_t *pre) {
+        size_t i = 0;
+        for (; pre[i]; i++) {
+            if (i >= full.size()) return false;
+            char16_t c = full[i], p = pre[i];
+            if (c >= 'a' && c <= 'z') c = (char16_t)(c - 32);
+            if (c != p) return false;
+        }
+        return true;
+    };
+    /* \\?\UNC\server\share\x (and \\.\UNC\) is the extended form of \\server\share\x */
+    bool unc = false;
+    if (ieq_prefix(u"\\\\?\\UNC\\") || ieq_prefix(u"\\\\.\\UNC\\")) {
+        full.erase(0, 8);
+        unc = true;
+    } else if (full.size() >= 4 && full[0] == '\\' && full[1] == '\\' && (full[2] == '?' || full[2] == '.') && full[3] == '\\') {
         full.erase(0, 4);
+    } else if (full.size() >= 2 && full[0] == '\\' && full[1] == '\\') {
+        full.erase(0, 2);
+        unc = true;
+    }
 
     std::u16string nt_path;
-    if (full.size() >= 2 && full[1] == ':' && ((full[0] >= 'A' && full[0] <= 'Z') || (full[0] >= 'a' && full[0] <= 'z'))) {
+    if (unc) {
+        nt_path = u"\\device\\mup\\";
+        nt_path += full;
+    } else if (full.size() >= 2 && full[1] == ':' && ((full[0] >= 'A' && full[0] <= 'Z') || (full[0] >= 'a' && full[0] <= 'z'))) {
         WCHAR drv[3] = { (WCHAR)(full[0] >= 'a' ? full[0] - 32 : full[0]), (WCHAR)':', 0 };
         WCHAR dev[256] = {};
         if (qdd && qdd(drv, dev, (DWORD)(sizeof dev / sizeof *dev)) > 0) {
@@ -1952,9 +2054,6 @@ static WINAPI DWORD tt_FwpmGetAppIdFromFileName0(const WCHAR *fileName, FWP_BYTE
             nt_path = u"\\device\\harddiskvolume1";
         }
         if (full.size() > 2) nt_path.append(full, 2, std::u16string::npos);
-    } else if (full.size() >= 2 && full[0] == '\\' && full[1] == '\\') {
-        nt_path = u"\\device\\mup\\";
-        nt_path.append(full, 2, std::u16string::npos);
     } else {
         nt_path = full;
     }
@@ -1962,15 +2061,18 @@ static WINAPI DWORD tt_FwpmGetAppIdFromFileName0(const WCHAR *fileName, FWP_BYTE
     for (char16_t &c : nt_path) if (c >= 'A' && c <= 'Z') c = (char16_t)(c + 32);
 
     /* Pack FWP_BYTE_BLOB + NUL-terminated UTF-16LE bytes into a single FwpmFreeMemory0 block */
+    if (nt_path.size() >= 0x7FFFFFFFu / sizeof(WCHAR)) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
     size_t str_bytes = (nt_path.size() + 1) * sizeof(WCHAR);
     ArenaWriter measure;
     measure.alloc(sizeof(FWP_BYTE_BLOB_W), 8);
     measure.alloc(str_bytes, 8);
+    if (measure.overflow) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
     void *mem = fwp_alloc(measure.pos);
     if (!mem) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
-    ArenaWriter w{ (uint8_t *)mem, 0 };
+    ArenaWriter w{ (uint8_t *)mem, 0, measure.pos };
     FWP_BYTE_BLOB_W *blob = (FWP_BYTE_BLOB_W *)w.alloc(sizeof(FWP_BYTE_BLOB_W), 8);
     WCHAR *data = (WCHAR *)w.alloc(str_bytes, 8);
+    if (!blob || !data) { fwp_free(mem); return 8 /* ERROR_NOT_ENOUGH_MEMORY */; }
     if (!nt_path.empty()) memcpy(data, nt_path.data(), nt_path.size() * sizeof(WCHAR));
     data[nt_path.size()] = 0;
     blob->size = (UINT32)str_bytes;
