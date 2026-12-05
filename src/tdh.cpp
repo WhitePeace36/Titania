@@ -187,6 +187,7 @@ struct tdh_payload_filter_predicate {
     USHORT CompareOp;
     WCHAR *Value;
 };
+static_assert(sizeof(tdh_payload_filter_predicate) == (TT_64 ? 24 : 12), "PAYLOAD_FILTER_PREDICATE");
 
 constexpr USHORT TDH_INTYPE_UNICODESTRING = 1;
 constexpr USHORT TDH_INTYPE_ANSISTRING = 2;
@@ -262,22 +263,47 @@ static std::string format_guid(const GUID &g)
 
 static std::u16string utf8_to_u16(const std::string &s)
 {
+    if (s.empty()) return {};
     tt::U16 w(s.c_str());
     if (!w.c_str()) return {};
     return std::u16string((const char16_t *)w.c_str());
 }
 
+static std::u16string acp_to_u16(const char *s, size_t n)
+{
+    if (!s || !n) return {};
+    int k = tt_acp_to_utf16(s, (int)n, nullptr, 0);
+    if (k <= 0) return {};
+    std::u16string out((size_t)k, u'\0');
+    tt_acp_to_utf16(s, (int)n, (WCHAR *)out.data(), k);
+    return out;
+}
+
 static bool wcs_ieq_ascii(const WCHAR *w, const char *a)
 {
     if (!w || !a) return false;
-    while (*w && *a) {
-        WCHAR cw = *w++;
-        unsigned char ca = (unsigned char)*a++;
+    for (size_t i = 0; ; i++) {
+        if (!tt_mem_readable(w + i, sizeof(WCHAR))) return false;
+        WCHAR cw = 0;
+        memcpy(&cw, w + i, sizeof cw);
+        unsigned char ca = (unsigned char)a[i];
+        if (!cw || !ca) return cw == 0 && ca == 0;
         if (cw >= 'A' && cw <= 'Z') cw += 32;
         if (ca >= 'A' && ca <= 'Z') ca += 32;
         if (cw != ca) return false;
     }
-    return *w == 0 && *a == 0;
+}
+
+static bool decode_prop_name(const tdh_property_data_descriptor *props, const WCHAR *&out)
+{
+    tdh_property_data_descriptor pd;
+    memcpy(&pd, props, sizeof pd);
+    if (!pd.PropertyName) return false;
+    if (!TT_64 && (pd.PropertyName >> 32) != 0) return false;
+    const WCHAR *p = (const WCHAR *)(uintptr_t)pd.PropertyName;
+    if (!tt_mem_readable(p, sizeof(WCHAR))) return false;
+    out = p;
+    return true;
 }
 
 static bool filter_valid_locked(const void *p)
@@ -436,9 +462,11 @@ static WINAPI ULONG tt_TdhGetPropertySize(const tdh_event_record *ev, ULONG ctx_
                                           ULONG prop_cnt, const tdh_property_data_descriptor *props, ULONG *out_size)
 {
     if (!ev || (ctx_cnt && !ctx) || !prop_cnt || !props || !out_size) return ERROR_INVALID_PARAMETER;
+    const WCHAR *pname = nullptr;
+    if (!decode_prop_name(props, pname)) return ERROR_INVALID_PARAMETER;
     if ((ev->EventHeader.Flags & EVENT_HEADER_FLAG_STRING_ONLY) && prop_cnt == 1) {
-        const WCHAR *pname = (const WCHAR *)(uintptr_t)props[0].PropertyName;
         if (wcs_ieq_ascii(pname, "String")) {
+            if (ev->UserDataLength && !ev->UserData) return ERROR_EVT_INVALID_EVENT_DATA;
             *out_size = ev->UserDataLength;
             return ERROR_SUCCESS;
         }
@@ -451,11 +479,14 @@ static WINAPI ULONG tt_TdhGetProperty(const tdh_event_record *ev, ULONG ctx_cnt,
                                       ULONG buf_size, BYTE *buf)
 {
     if (!ev || (ctx_cnt && !ctx) || !prop_cnt || !props || !buf) return ERROR_INVALID_PARAMETER;
+    const WCHAR *pname = nullptr;
+    if (!decode_prop_name(props, pname)) return ERROR_INVALID_PARAMETER;
     if ((ev->EventHeader.Flags & EVENT_HEADER_FLAG_STRING_ONLY) && prop_cnt == 1) {
-        const WCHAR *pname = (const WCHAR *)(uintptr_t)props[0].PropertyName;
         if (wcs_ieq_ascii(pname, "String")) {
+            if (ev->UserDataLength && (!ev->UserData || !tt_mem_readable(ev->UserData, ev->UserDataLength)))
+                return ERROR_EVT_INVALID_EVENT_DATA;
             if (buf_size < ev->UserDataLength) return ERROR_INSUFFICIENT_BUFFER;
-            if (ev->UserDataLength && ev->UserData) memcpy(buf, ev->UserData, ev->UserDataLength);
+            if (ev->UserDataLength) memcpy(buf, ev->UserData, ev->UserDataLength);
             return ERROR_SUCCESS;
         }
     }
@@ -477,19 +508,33 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
 
     switch (in_type) {
     case TDH_INTYPE_UNICODESTRING: {
-        size_t max_bytes = prop_len && prop_len < user_data_len ? prop_len : user_data_len;
+        if (prop_len > user_data_len) return ERROR_EVT_INVALID_EVENT_DATA;
+        size_t max_bytes = prop_len ? prop_len : user_data_len;
+        if (max_bytes == 0) {
+            used = 0;
+            break;
+        }
         size_t max_w = max_bytes / 2, len = 0;
-        const char16_t *ws = (const char16_t *)user_data;
-        while (len < max_w && ws[len]) len++;
-        result.assign(ws, len);
+        while (len < max_w) {
+            char16_t ch = 0;
+            memcpy(&ch, user_data + len * 2, 2);
+            if (!ch) break;
+            result.push_back(ch);
+            len++;
+        }
         used = (USHORT)((len < max_w ? len + 1 : len) * 2);
         break;
     }
     case TDH_INTYPE_ANSISTRING: {
-        size_t max_bytes = prop_len && prop_len < user_data_len ? prop_len : user_data_len;
+        if (prop_len > user_data_len) return ERROR_EVT_INVALID_EVENT_DATA;
+        size_t max_bytes = prop_len ? prop_len : user_data_len;
+        if (max_bytes == 0) {
+            used = 0;
+            break;
+        }
         size_t len = 0;
         while (len < max_bytes && user_data[len]) len++;
-        result = utf8_to_u16(std::string((const char *)user_data, len));
+        result = acp_to_u16((const char *)user_data, len);
         used = (USHORT)(len < max_bytes ? len + 1 : len);
         break;
     }
@@ -499,7 +544,9 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
         USHORT bytes;
         memcpy(&bytes, user_data, 2);
         if (2u + bytes > user_data_len) return ERROR_EVT_INVALID_EVENT_DATA;
-        result.assign((const char16_t *)(user_data + 2), bytes / 2);
+        size_t nw = bytes / 2;
+        result.resize(nw);
+        if (nw) memcpy(result.data(), user_data + 2, nw * 2);
         used = (USHORT)(2 + bytes);
         break;
     }
@@ -509,7 +556,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
         USHORT bytes;
         memcpy(&bytes, user_data, 2);
         if (2u + bytes > user_data_len) return ERROR_EVT_INVALID_EVENT_DATA;
-        result = utf8_to_u16(std::string((const char *)(user_data + 2), bytes));
+        result = acp_to_u16((const char *)(user_data + 2), bytes);
         used = (USHORT)(2 + bytes);
         break;
     }
@@ -632,7 +679,8 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
     }
     case TDH_INTYPE_POINTER:
     case TDH_INTYPE_SIZET: {
-        USHORT need = (ptr_size == 4) ? 4 : 8;
+        if (ptr_size != 4 && ptr_size != 8) return ERROR_INVALID_PARAMETER;
+        USHORT need = (USHORT)ptr_size;
         if (user_data_len < need) return ERROR_EVT_INVALID_EVENT_DATA;
         if (need == 4) {
             uint32_t v; memcpy(&v, user_data, 4);
@@ -662,12 +710,24 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
         if (user_data_len < 8) return ERROR_EVT_INVALID_EVENT_DATA;
         uint64_t ft; memcpy(&ft, user_data, 8);
         if (ft >= 116444736000000000ULL) {
-            time_t sec = (time_t)((ft - 116444736000000000ULL) / 10000000ULL);
-            struct tm tm_utc;
-            gmtime_r(&sec, &tm_utc);
-            snprintf(tmp, sizeof tmp, "%04d-%02d-%02dT%02d:%02d:%02dZ",
-                     tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday,
-                     tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec);
+            /* Pure 64-bit civil-from-days math (no 32-bit time_t / gmtime_r truncation on i386). */
+            uint64_t total_sec = (ft - 116444736000000000ULL) / 10000000ULL;
+            uint64_t rem = total_sec % 86400ULL;
+            int hour = (int)(rem / 3600ULL);
+            int min = (int)((rem % 3600ULL) / 60ULL);
+            int sec = (int)(rem % 60ULL);
+            int64_t z = (int64_t)(total_sec / 86400ULL) + 719468;
+            int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+            uint64_t doe = (uint64_t)(z - era * 146097);
+            uint64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+            int64_t y = (int64_t)yoe + era * 400;
+            uint64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            uint64_t mp = (5 * doy + 2) / 153;
+            int day = (int)(doy - (153 * mp + 2) / 5 + 1);
+            int month = (int)(mp < 10 ? mp + 3 : mp - 9);
+            if (month <= 2) y += 1;
+            snprintf(tmp, sizeof tmp, "%04" PRId64 "-%02d-%02dT%02d:%02d:%02dZ",
+                     y, month, day, hour, min, sec);
         } else {
             snprintf(tmp, sizeof tmp, "%" PRIu64, ft);
         }
@@ -693,7 +753,7 @@ static WINAPI ULONG tt_TdhFormatProperty(const tdh_trace_event_info *ev_info, co
     }
     case TDH_INTYPE_ANSICHAR: {
         if (user_data_len < 1) return ERROR_EVT_INVALID_EVENT_DATA;
-        result.assign(1, (char16_t)user_data[0]);
+        result = acp_to_u16((const char *)user_data, 1);
         used = 1;
         break;
     }
@@ -719,6 +779,9 @@ static WINAPI ULONG tt_TdhLoadManifest(WCHAR *manifest)
     free(up);
     if (!ok) return ERROR_FILE_NOT_FOUND;
     tt::ScopedLock lock(tdh_lock);
+    for (const std::string &existing : loaded_manifests) {
+        if (!strcasecmp(existing.c_str(), key.c_str())) return ERROR_SUCCESS;
+    }
     loaded_manifests.push_back(std::move(key));
     return ERROR_SUCCESS;
 }
@@ -755,22 +818,26 @@ static WINAPI ULONG tt_TdhCreatePayloadFilter(const GUID *provider, const tdh_ev
                                               BOOLEAN match_any, ULONG count,
                                               const tdh_payload_filter_predicate *preds, void **out_filter)
 {
-    if (!provider || !desc || !count || !preds || !out_filter) return ERROR_INVALID_PARAMETER;
+    constexpr ULONG MAX_PAYLOAD_PREDICATES = 4096;
+    if (!provider || !desc || !count || count > MAX_PAYLOAD_PREDICATES || !preds || !out_filter)
+        return ERROR_INVALID_PARAMETER;
     *out_filter = nullptr;
     std::vector<SavedPredicate> saved;
     saved.reserve(count);
     for (ULONG i = 0; i < count; i++) {
-        if (!preds[i].FieldName || !*preds[i].FieldName || !preds[i].Value) return ERROR_INVALID_PARAMETER;
-        char *fn = tt_w2u(preds[i].FieldName, -1);
-        char *vl = tt_w2u(preds[i].Value, -1);
-        SavedPredicate sp = { fn ? fn : "", preds[i].CompareOp, vl ? vl : "" };
+        tdh_payload_filter_predicate pred;
+        memcpy(&pred, &preds[i], sizeof pred);
+        if (!pred.FieldName || !*pred.FieldName || !pred.Value) return ERROR_INVALID_PARAMETER;
+        char *fn = tt_w2u(pred.FieldName, -1);
+        char *vl = tt_w2u(pred.Value, -1);
+        SavedPredicate sp = { fn ? fn : "", pred.CompareOp, vl ? vl : "" };
         free(fn);
         free(vl);
         saved.push_back(std::move(sp));
     }
     TdhPayloadFilter *f = new TdhPayloadFilter();
     f->magic = PAYLOAD_FILTER_MAGIC;
-    f->provider = *provider;
+    memcpy(&f->provider, provider, sizeof f->provider);
     memcpy(&f->desc, desc, sizeof f->desc);
     f->match_any = match_any;
     f->preds = std::move(saved);
@@ -803,25 +870,33 @@ static WINAPI ULONG tt_TdhAggregatePayloadFilters(ULONG count, void **filters, B
                                                   tdh_event_filter_descriptor *out_desc)
 {
     (void)match_all_flags;
-    if (!count || !filters || !out_desc) return ERROR_INVALID_PARAMETER;
+    constexpr ULONG MAX_AGGREGATE_FILTERS = 4096;
+    if (!count || count > MAX_AGGREGATE_FILTERS || !filters || !out_desc) return ERROR_INVALID_PARAMETER;
+    uint64_t sz64 = 24ull + (uint64_t)count * 16ull;
+    if (sz64 > 0x7FFFFFFFu) return ERROR_INVALID_PARAMETER;
+    ULONG blob_sz = (ULONG)sz64;
+
     tt::ScopedLock lock(tdh_lock);
     GUID prov = {};
     for (ULONG i = 0; i < count; i++) {
-        if (!filter_valid_locked(filters[i])) return ERROR_INVALID_PARAMETER;
-        const TdhPayloadFilter *f = (const TdhPayloadFilter *)filters[i];
+        void *fp = nullptr;
+        memcpy(&fp, &filters[i], sizeof fp);
+        if (!filter_valid_locked(fp)) return ERROR_INVALID_PARAMETER;
+        const TdhPayloadFilter *f = (const TdhPayloadFilter *)fp;
         if (i == 0) prov = f->provider;
         else if (!(f->provider == prov)) return ERROR_INVALID_PARAMETER;
     }
     /* Allocate a serialized aggregated payload filter header (EVENT_FILTER_HEADER = 24 bytes + count) */
-    ULONG blob_sz = 24 + count * 16;
     BYTE *blob = (BYTE *)calloc(1, blob_sz);
     if (!blob) return ERROR_OUTOFMEMORY;
     memcpy(blob + 16, &blob_sz, 4);
     active_aggregates.push_back(blob);
 
-    out_desc->Ptr = (ULONGLONG)(uintptr_t)blob;
-    out_desc->Size = blob_sz;
-    out_desc->Type = EVENT_FILTER_TYPE_PAYLOAD;
+    tdh_event_filter_descriptor d = {};
+    d.Ptr = (ULONGLONG)(uintptr_t)blob;
+    d.Size = blob_sz;
+    d.Type = EVENT_FILTER_TYPE_PAYLOAD;
+    memcpy(out_desc, &d, sizeof d);
     return ERROR_SUCCESS;
 }
 
