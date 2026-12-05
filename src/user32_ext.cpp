@@ -489,10 +489,10 @@ static WINAPI BOOL tt_DdeUninitialize(DWORD inst) { (void)inst; return TRUE; }
 static WINAPI HANDLE tt_DdeConnect(DWORD inst, HANDLE svc, HANDLE topic, void *cc) { (void)inst; (void)svc; (void)topic; (void)cc; return nullptr; }
 static WINAPI BOOL tt_DdeDisconnect(HANDLE c) { (void)c; return FALSE; }
 static WINAPI UINT tt_DdeGetLastError(DWORD inst) { (void)inst; return 0x400A; /* DMLERR_NO_CONV_ESTABLISHED */ }
-static WINAPI HANDLE tt_DdeCreateStringHandleW(DWORD inst, LPCWSTR s, int cp) { (void)inst; (void)cp; return s ? (HANDLE)(uintptr_t)0xDDE1 : nullptr; }
+static WINAPI HANDLE tt_DdeCreateStringHandleW(DWORD inst, LPCWSTR s, int cp) { (void)inst; (void)cp; return (s && s[0]) ? (HANDLE)(uintptr_t)0xDDE1 : nullptr; }
 static WINAPI HANDLE tt_DdeCreateStringHandleA(DWORD inst, LPCSTR s, int cp)
 {
-    if (!s || (cp && cp != 1004 /* CP_WINANSI */)) return nullptr;
+    if (!s || !s[0] || (cp && cp != 1004 /* CP_WINANSI */ && cp != 1200 /* CP_WINUNICODE */)) return nullptr;
     WCHAR *w = tt_acp2w(s, -1);
     if (!w) return nullptr;
     HANDLE h = tt_DdeCreateStringHandleW(inst, w, 1200 /* CP_WINUNICODE */);

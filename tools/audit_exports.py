@@ -28,7 +28,9 @@ import subprocess
 import sys
 from collections import defaultdict
 
-DEFAULT_WINE_DLLS = "/home/timon/Projects/titania-deps/wine-upstream/src/dlls"
+DEFAULT_WINE_DLLS = os.environ.get(
+    "WINE_DLLS", os.path.expanduser("~/Projects/titania-deps/wine-upstream/src/dlls")
+)
 CORE_AW_DLLS = ("user32", "kernel32", "advapi32", "gdi32", "shell32")
 NO_ZW_NT_EXPORTS = frozenset(("NtCurrentTeb", "NtGetTickCount"))
 
@@ -277,7 +279,13 @@ def query_resolve(binary, pairs, use_bwrap=True):
 
 def is_real_resolved(dll, name, resolved_set, win32u_real):
     if dll == "win32u":
-        return name in win32u_real
+        how = win32u_real.get(name)
+        if not how:
+            return False
+        if how.startswith("forward:"):
+            tdll, tfn = how[len("forward:"):].split("!", 1)
+            return (tdll, tfn) in resolved_set
+        return True
     return (dll, name) in resolved_set
 
 
@@ -364,6 +372,10 @@ def main():
 
     # Gather all (dll, name) pairs to query via --resolve
     queries = set()
+    for how in win32u_real.values():
+        if how.startswith("forward:"):
+            tdll, tfn = how[len("forward:"):].split("!", 1)
+            queries.add((tdll, tfn))
     forwarders = []  # (src_dll, src_name, dst_dll, dst_name, entry)
     for dll in all_builtin_dlls:
         for e in spec_by_dll.get(dll, []):

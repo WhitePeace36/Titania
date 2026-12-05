@@ -173,10 +173,10 @@ extern "C" __attribute__((visibility("hidden"))) WINAPI ULONG_PTR tt_syscall_uni
 
 /* win32u's calls that a user32 or gdi32 builtin serves directly: same argument count and types on both x64 and i386
  * (Windows 10's NtUserGetThreadDesktop takes 1 arg, matching GetThreadDesktop; NtGdiCreateSolidBrush takes 2 args and
- * goes through an adapter below). Calls whose real Windows 10 win32u signature or return type differs from user32
- * (NtUserCallNextHookEx, NtUserDrawIconEx, NtUserGetKeyboardLayoutName, NtUserMapVirtualKeyEx, NtUserPostQuitMessage,
- * NtUserQueryDisplayConfig, NtUserSetSysColors, NtUserVkKeyScanEx) are intentionally NOT aliased here. Other
- * unimplemented calls answer 0 (or STATUS_NOT_IMPLEMENTED for NTSTATUS families). */
+ * NtUserSetMenu takes 3 args, so both go through adapters below). Calls whose real Windows 10 win32u signature or
+ * return type differs from user32 (NtUserCallNextHookEx, NtUserDrawIconEx, NtUserGetKeyboardLayoutName,
+ * NtUserMapVirtualKeyEx, NtUserPostQuitMessage, NtUserQueryDisplayConfig, NtUserSetSysColors, NtUserVkKeyScanEx) are
+ * intentionally NOT aliased here. Other unimplemented calls answer 0 (or STATUS_NOT_IMPLEMENTED for NTSTATUS families). */
 static const struct { const char *nt, *dll, *fn; } w32_forward[] = {
     { "NtUserActivateKeyboardLayout", "user32", "ActivateKeyboardLayout" },
     { "NtUserAddClipboardFormatListener", "user32", "AddClipboardFormatListener" },
@@ -254,7 +254,7 @@ static const struct { const char *nt, *dll, *fn; } w32_forward[] = {
     { "NtUserSetClipboardViewer", "user32", "SetClipboardViewer" }, { "NtUserSetCursor", "user32", "SetCursor" },
     { "NtUserSetCursorPos", "user32", "SetCursorPos" }, { "NtUserSetFocus", "user32", "SetFocus" },
     { "NtUserSetForegroundWindow", "user32", "SetForegroundWindow" }, { "NtUserSetKeyboardState", "user32", "SetKeyboardState" },
-    { "NtUserSetLayeredWindowAttributes", "user32", "SetLayeredWindowAttributes" }, { "NtUserSetMenu", "user32", "SetMenu" },
+    { "NtUserSetLayeredWindowAttributes", "user32", "SetLayeredWindowAttributes" },
     { "NtUserSetMenuContextHelpId", "user32", "SetMenuContextHelpId" },
     { "NtUserSetMenuDefaultItem", "user32", "SetMenuDefaultItem" },
     { "NtUserSetObjectInformation", "user32", "SetUserObjectInformationW" }, { "NtUserSetParent", "user32", "SetParent" },
@@ -327,9 +327,10 @@ static const struct { const char *nt, *dll, *fn; } w32_forward[] = {
     { "NtGdiUnrealizeObject", "gdi32", "UnrealizeObject" }, { "NtGdiUpdateColors", "gdi32", "UpdateColors" },
 };
 
-/* adapters for win32u calls whose signature differs from user32/gdi32 (anti-debug window queries and 2-arg brush) */
+/* adapters for win32u calls whose signature differs from user32/gdi32 (anti-debug window queries, 2-arg brush, 3-arg SetMenu) */
 typedef BOOL (WINAPI *w32_enum_cb_t)(HWND, LPARAM);
 static HANDLE (WINAPI *w32_CreateSolidBrush)(DWORD);
+static BOOL (WINAPI *w32_SetMenu)(HWND, HMENU);
 static HWND (WINAPI *w32_FindWindowExW)(HWND, HWND, LPCWSTR, LPCWSTR);
 static DWORD (WINAPI *w32_GetWindowThreadProcessId)(HWND, DWORD *);
 static BOOL (WINAPI *w32_EnumWindows)(w32_enum_cb_t, LPARAM);
@@ -343,6 +344,12 @@ static WINAPI HANDLE tt_NtGdiCreateSolidBrush(DWORD color, HANDLE hbr)
 {
     (void)hbr;
     return w32_CreateSolidBrush ? w32_CreateSolidBrush(color) : nullptr;
+}
+/* NtUserSetMenu(hwnd, hmenu, redraw): 3 args on Windows (pops 12 bytes on i386); user32!SetMenu supplies TRUE */
+static WINAPI BOOL tt_NtUserSetMenu(HWND hwnd, HMENU hmenu, BOOL redraw)
+{
+    (void)redraw;
+    return w32_SetMenu ? w32_SetMenu(hwnd, hmenu) : FALSE;
 }
 static bool w32_us_to_wstr(const UNICODE_STRING *us, bool allow_atom, WCHAR *sbuf, size_t scap, const WCHAR **out, WCHAR **heap)
 {
@@ -459,6 +466,7 @@ static WINAPI NTSTATUS tt_NtUserBuildHwndList(HANDLE desktop, HWND parent, BOOLE
 extern "C" WINAPI BOOL tt_NtUserCallMsgFilter(void *, int);
 static const struct { const char *nt; void *fn; } w32_adapters[] = {
     { "NtGdiCreateSolidBrush", (void *)tt_NtGdiCreateSolidBrush },
+    { "NtUserSetMenu", (void *)tt_NtUserSetMenu },
     { "NtUserCallMsgFilter", (void *)tt_NtUserCallMsgFilter },
     { "NtUserFindWindowEx", (void *)tt_NtUserFindWindowEx },
     { "NtUserQueryWindow", (void *)tt_NtUserQueryWindow },
@@ -547,6 +555,7 @@ void tt_win32u_init(void)
     pthread_mutex_lock(&w32_init_lock);
     if (!w32_ready) {
         w32_CreateSolidBrush = (HANDLE (WINAPI *)(DWORD))tt_builtin_lookup("gdi32", "CreateSolidBrush");
+        w32_SetMenu = (BOOL (WINAPI *)(HWND, HMENU))tt_builtin_lookup("user32", "SetMenu");
         w32_FindWindowExW = (HWND (WINAPI *)(HWND, HWND, LPCWSTR, LPCWSTR))tt_builtin_lookup("user32", "FindWindowExW");
         w32_GetWindowThreadProcessId = (DWORD (WINAPI *)(HWND, DWORD *))tt_builtin_lookup("user32", "GetWindowThreadProcessId");
         w32_EnumWindows = (BOOL (WINAPI *)(w32_enum_cb_t, LPARAM))tt_builtin_lookup("user32", "EnumWindows");

@@ -162,18 +162,39 @@ static void test_cross_dll_forwarders(void)
     CHECK(GetProcAddress(kb, "_local_unwind") != NULL);
 #endif
 
-    /* ntdll window/dialog default procs */
+    /* ntdll window/dialog default procs + identity with user32 DefWindowProc/DefDlgProc (M1) */
+    HMODULE u32 = LoadLibraryA("user32.dll");
+    CHECK(u32 != NULL);
     LRESULT (WINAPI *pDefWA)(HWND, UINT, WPARAM, LPARAM) = (void *)GetProcAddress(nt, "NtdllDefWindowProc_A");
     LRESULT (WINAPI *pDefWW)(HWND, UINT, WPARAM, LPARAM) = (void *)GetProcAddress(nt, "NtdllDefWindowProc_W");
     LRESULT (WINAPI *pDefDA)(HWND, UINT, WPARAM, LPARAM) = (void *)GetProcAddress(nt, "NtdllDialogWndProc_A");
     LRESULT (WINAPI *pDefDW)(HWND, UINT, WPARAM, LPARAM) = (void *)GetProcAddress(nt, "NtdllDialogWndProc_W");
     CHECK(pDefWA && pDefWW && pDefDA && pDefDW);
-    if (pDefWA && pDefWW && pDefDA && pDefDW) {
+    if (u32 && pDefWA && pDefWW && pDefDA && pDefDW) {
+        CHECK((void *)pDefWA == (void *)GetProcAddress(u32, "DefWindowProcA"));
+        CHECK((void *)pDefWW == (void *)GetProcAddress(u32, "DefWindowProcW"));
+        CHECK((void *)pDefDA == (void *)GetProcAddress(u32, "DefDlgProcA"));
+        CHECK((void *)pDefDW == (void *)GetProcAddress(u32, "DefDlgProcW"));
         CHECK(pDefWA(NULL, WM_NULL, 0, 0) == 0);
         CHECK(pDefWW(NULL, WM_NULL, 0, 0) == 0);
         CHECK(pDefDA(NULL, WM_NULL, 0, 0) == 0);
         CHECK(pDefDW(NULL, WM_NULL, 0, 0) == 0);
+        /* verify CallWindowProcW/A recognize NtdllDialogWndProc_A/W's ANSI/Unicode kind */
+        HWND dlg = CreateWindowExW(0, L"#32770", L"init", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+        CHECK(dlg != NULL);
+        if (dlg) {
+            WCHAR title[32] = { 0 };
+            CallWindowProcW((WNDPROC)pDefDA, dlg, WM_SETTEXT, 0, (LPARAM)L"caf\x00E9");
+            CHECK(GetWindowTextW(dlg, title, 32) == 4 &&
+                  title[0] == L'c' && title[1] == L'a' && title[2] == L'f' && title[3] == 0x00E9);
+            memset(title, 0, sizeof title);
+            CallWindowProcA((WNDPROC)pDefDW, dlg, WM_SETTEXT, 0, (LPARAM)"ok\xE9!");
+            CHECK(GetWindowTextW(dlg, title, 32) == 4 &&
+                  title[0] == L'o' && title[1] == L'k' && title[2] == 0x00E9 && title[3] == L'!');
+            DestroyWindow(dlg);
+        }
     }
+    if (u32) FreeLibrary(u32);
 
     /* shell32 forwarders */
     HMODULE sh32 = LoadLibraryA("shell32.dll");
@@ -247,6 +268,10 @@ static void test_cross_dll_forwarders(void)
             pInitOem(&as, NULL);
             CHECK(as.Length == 0 && as.MaximumLength == 0 && as.Buffer == NULL);
         }
+        if (pDelSD) {
+            void *psd = NULL;
+            CHECK(pDelSD(&psd) == 0);
+        }
         FreeLibrary(net32);
     }
 
@@ -287,7 +312,7 @@ static void test_cross_dll_forwarders(void)
         if (pCfU) {
             WCHAR tmp[MAX_PATH], path[MAX_PATH];
             CHECK(GetTempPathW(MAX_PATH, tmp) > 0);
-            wsprintfW(path, L"%s\\ep304_cfu_%lu.tmp", tmp, GetCurrentProcessId());
+            wsprintfW(path, L"%sep304_cfu_%lu.tmp", tmp, GetCurrentProcessId());
             HANDLE f = pCfU(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
             CHECK(f != INVALID_HANDLE_VALUE);
             if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
@@ -321,7 +346,16 @@ static void test_cross_dll_forwarders(void)
         FreeLibrary(g32);
     }
     if (shlw) {
-        CHECK(GetProcAddress(shlw, "DelayLoadFailureHook") != NULL);
+        void *(WINAPI *pDelayHook)(LPCSTR, LPCSTR) = (void *)GetProcAddress(shlw, "DelayLoadFailureHook");
+        CHECK(pDelayHook != NULL && (void *)pDelayHook == (void *)GetProcAddress(k32, "DelayLoadFailureHook"));
+        if (pDelayHook) {
+            LONG_PTR (WINAPI *stub)(void) = (void *)pDelayHook("nosuch_304.dll", "NoSuchProc");
+            CHECK(stub != NULL);
+            if (stub) {
+                SetLastError(0);
+                CHECK(stub() == 0 && GetLastError() == ERROR_PROC_NOT_FOUND);
+            }
+        }
         FreeLibrary(shlw);
     }
     if (kb) FreeLibrary(kb);
@@ -374,6 +408,44 @@ static void test_win32u_forwarders(void)
     CHECK(pEnumAdapters2 && pCloseAdapter);
     if (pEnumAdapters2) {
         CHECK(pEnumAdapters2(NULL) != 0);
+    }
+    if (pCloseAdapter) {
+        CHECK(pCloseAdapter(NULL) == (LONG)0xC000000D);
+    }
+
+    /* H1: win32u!NtUserSetMenu takes 3 args (HWND, HMENU, BOOL) — verify behavior + i386 stdcall stack balance */
+    BOOL (WINAPI *pNtSetMenu)(HWND, HMENU, BOOL) = (void *)GetProcAddress(w32, "NtUserSetMenu");
+    CHECK(pNtSetMenu != NULL);
+    if (pNtSetMenu) {
+        HWND mw = CreateWindowExA(0, "STATIC", "m", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+        HMENU hm = CreateMenu();
+        CHECK(mw != NULL && hm != NULL);
+        if (mw && hm) {
+#ifdef __i386__
+            DWORD esp_before = 0, esp_after = 0;
+            BOOL sm_res = FALSE;
+            ULONG_PTR sm_args[3] = { (ULONG_PTR)mw, (ULONG_PTR)hm, (ULONG_PTR)TRUE };
+            __asm__ __volatile__(
+                "movl %%esp, %0\n\t"
+                "pushl 8(%3)\n\t"
+                "pushl 4(%3)\n\t"
+                "pushl 0(%3)\n\t"
+                "call *%4\n\t"
+                "movl %%esp, %1\n\t"
+                "movl %0, %%esp\n\t"
+                : "=&r"(esp_before), "=&r"(esp_after), "=a"(sm_res)
+                : "r"(sm_args), "r"(pNtSetMenu)
+                : "ecx", "edx", "memory", "cc");
+            CHECK(sm_res && esp_before == esp_after && GetMenu(mw) == hm);
+#else
+            CHECK(pNtSetMenu(mw, hm, TRUE) && GetMenu(mw) == hm);
+#endif
+            CHECK(pNtSetMenu(mw, NULL, FALSE) && GetMenu(mw) == NULL);
+            SetLastError(0);
+            CHECK(!pNtSetMenu(NULL, hm, TRUE) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+        }
+        if (mw) DestroyWindow(mw);
+        if (hm) DestroyMenu(hm);
     }
 
     /* NtUser* menu, accelerator, winsta/desktop, clipcursor */
@@ -472,6 +544,11 @@ static void test_aw_user32(void)
     CHECK(!EnumDesktopsA(ws, enum_cb_a, (LPARAM)&dc) && dc.count == 1);
     SetLastError(0);
     CHECK(!EnumDesktopsA(ws, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    CHECK(!EnumDesktopsA((HANDLE)(uintptr_t)0x1234, enum_cb_a, (LPARAM)&dc) &&
+          GetLastError() == ERROR_INVALID_HANDLE);
+    dc.count = 0; dc.stop_after = 0;
+    CHECK(EnumDesktopsA(NULL, enum_cb_a, (LPARAM)&dc) && dc.count > 0);
 
     /* SetUserObjectInformationA */
     USEROBJECTFLAGS uof = { FALSE, FALSE, 0 };
@@ -491,10 +568,14 @@ static void test_aw_user32(void)
     CHECK(hsz != NULL);
     HSZ hsz0 = DdeCreateStringHandleA(inst, "DefaultCP", 0);
     CHECK(hsz0 != NULL);
+    HSZ hszu = DdeCreateStringHandleA(inst, "UniCP", CP_WINUNICODE);
+    CHECK(hszu != NULL);
     CHECK(DdeCreateStringHandleA(inst, NULL, CP_WINANSI) == NULL);
+    CHECK(DdeCreateStringHandleA(inst, "", CP_WINANSI) == NULL);
     CHECK(DdeCreateStringHandleA(inst, "BadCP", 9999) == NULL);
     DdeFreeStringHandle(inst, hsz);
     DdeFreeStringHandle(inst, hsz0);
+    DdeFreeStringHandle(inst, hszu);
     DdeUninitialize(inst);
 }
 
@@ -516,7 +597,7 @@ static void test_aw_kernel32(void)
     /* CreateDirectoryExA (success, already-exists, NULL path, CP_ACP non-ASCII) */
     char tmp[MAX_PATH], dir1[MAX_PATH], dir2[MAX_PATH];
     CHECK(GetTempPathA(MAX_PATH, tmp) > 0);
-    wsprintfA(dir1, "%s\\ep304_dir_%lu", tmp, GetCurrentProcessId());
+    wsprintfA(dir1, "%sep304_dir_%lu", tmp, GetCurrentProcessId());
     RemoveDirectoryA(dir1);
     CHECK(CreateDirectoryExA(NULL, dir1, NULL));
     DWORD attr = GetFileAttributesA(dir1);
@@ -526,16 +607,20 @@ static void test_aw_kernel32(void)
     RemoveDirectoryA(dir1);
     SetLastError(0);
     CHECK(!CreateDirectoryExA(NULL, NULL, NULL) && GetLastError() == ERROR_PATH_NOT_FOUND);
-    wsprintfA(dir2, "%s\\ep304_caf\xE9_%lu", tmp, GetCurrentProcessId());
+    wsprintfA(dir2, "%sep304_caf\xE9_%lu", tmp, GetCurrentProcessId());
     RemoveDirectoryA(dir2);
     CHECK(CreateDirectoryExA(tmp, dir2, NULL));
     CHECK(GetFileAttributesA(dir2) != INVALID_FILE_ATTRIBUTES);
     RemoveDirectoryA(dir2);
 
-    /* GetVolumeNameForVolumeMountPointA */
+    /* GetVolumeNameForVolumeMountPointA (incl. M2: n >= 0x80000000 unsigned count) */
     char vol[128] = { 0 };
     CHECK(GetVolumeNameForVolumeMountPointA("C:\\", vol, sizeof vol));
     CHECK(!strncmp(vol, "\\\\?\\Volume{", 11));
+    memset(vol, 'Z', sizeof vol - 1); vol[sizeof vol - 1] = 0;
+    CHECK(GetVolumeNameForVolumeMountPointA("C:\\", vol, 0x80000000u) && !strncmp(vol, "\\\\?\\Volume{", 11));
+    memset(vol, 'Z', sizeof vol - 1); vol[sizeof vol - 1] = 0;
+    CHECK(GetVolumeNameForVolumeMountPointA("C:\\", vol, 0xFFFFFFFFu) && !strncmp(vol, "\\\\?\\Volume{", 11));
     SetLastError(0);
     CHECK(!GetVolumeNameForVolumeMountPointA("C:\\", vol, 10) && GetLastError() == ERROR_FILENAME_EXCED_RANGE);
     SetLastError(0);
@@ -563,10 +648,11 @@ static void test_aw_kernel32(void)
             memcpy(backup, saved, (slen + 1) * sizeof(WCHAR));
             backup[slen + 1] = 0;
 
-            char newenv[] = "EP304_A=hello\0EP304_ACP=caf\xE9\0";
+            char newenv[] = "=C:=C:\\\0EP304_A=hello\0EP304_ACP=caf\xE9\0";
             CHECK(SetEnvironmentStringsA(newenv));
             char va[64] = { 0 };
             WCHAR vw[64] = { 0 };
+            CHECK(GetEnvironmentVariableA("=C:", va, 64) == 3 && !strcmp(va, "C:\\"));
             CHECK(GetEnvironmentVariableA("EP304_A", va, 64) == 5 && !strcmp(va, "hello"));
             CHECK(GetEnvironmentVariableA("EP304_ACP", va, 64) == 4 && !strcmp(va, "caf\xE9"));
             CHECK(GetEnvironmentVariableW(L"EP304_ACP", vw, 64) == 4 &&
@@ -577,6 +663,11 @@ static void test_aw_kernel32(void)
             SetLastError(0);
             CHECK(!SetEnvironmentStringsA(badenv) && GetLastError() == ERROR_INVALID_PARAMETER);
             CHECK(GetEnvironmentVariableA("EP304_A", va, 64) == 5 && !strcmp(va, "hello"));
+
+            /* empty double-NUL block succeeds and clears variables */
+            char emptyenv[] = "\0";
+            CHECK(SetEnvironmentStringsA(emptyenv));
+            CHECK(GetEnvironmentVariableA("EP304_A", va, 64) == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
 
             SetLastError(0);
             CHECK(!SetEnvironmentStringsA(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
@@ -646,8 +737,24 @@ static void test_aw_advapi32_gdi32(void)
     TRUSTEE_A bogus = own;
     bogus.ptstrName = (LPSTR)"NoSuchAccount_304_XYZ";
     CHECK(BuildSecurityDescriptorA(&bogus, NULL, 0, NULL, 0, NULL, NULL, &sd_sz, &sd) == ERROR_NONE_MAPPED);
+    /* M3: NOT_USED_ACCESS entries must not dereference Trustee.ptstrName in BuildSecurityDescriptorA or SetEntriesInAclA */
+    EXPLICIT_ACCESS_A ea_mix[2] = { { 0 }, ea };
+    ea_mix[0].grfAccessMode = NOT_USED_ACCESS;
+    ea_mix[0].Trustee.TrusteeForm = TRUSTEE_IS_NAME;
+    ea_mix[0].Trustee.ptstrName = (LPSTR)(uintptr_t)0xDEAD;
+    EXPLICIT_ACCESS_A aud_unused = { 0 };
+    aud_unused.grfAccessMode = NOT_USED_ACCESS;
+    aud_unused.Trustee.TrusteeForm = TRUSTEE_IS_NAME;
+    aud_unused.Trustee.ptstrName = (LPSTR)(uintptr_t)0xBEEF;
+    sd = NULL; sd_sz = 0;
+    CHECK(BuildSecurityDescriptorA(&own, NULL, 2, ea_mix, 1, &aud_unused, NULL, &sd_sz, &sd) == ERROR_SUCCESS &&
+          sd != NULL && sd_sz > 0 && IsValidSecurityDescriptor(sd));
+    if (sd) LocalFree(sd);
+    PACL acl = NULL;
+    CHECK(SetEntriesInAclA(2, ea_mix, NULL, &acl) == ERROR_SUCCESS && acl != NULL);
+    if (acl) LocalFree(acl);
 
-    /* gdi32!CreateFontIndirectExA */
+    /* gdi32!CreateFontIndirectExA (incl. M4: non-NUL 32-byte lfFaceName) */
     ENUMLOGFONTEXDVA elf = { 0 };
     elf.elfEnumLogfontEx.elfLogFont.lfHeight = -16;
     elf.elfEnumLogfontEx.elfLogFont.lfWeight = FW_BOLD;
@@ -659,6 +766,43 @@ static void test_aw_advapi32_gdi32(void)
         CHECK(GetObjectW(hf, sizeof lfw, &lfw) == sizeof lfw &&
               lfw.lfHeight == -16 && lfw.lfWeight == FW_BOLD && !wcscmp(lfw.lfFaceName, L"Arial"));
         DeleteObject(hf);
+    }
+    /* M4a: full 32-byte non-NUL lfFaceName followed immediately by non-NUL elfFullName */
+    ENUMLOGFONTEXDVA elf_full = { 0 };
+    elf_full.elfEnumLogfontEx.elfLogFont.lfHeight = -12;
+    memset(elf_full.elfEnumLogfontEx.elfLogFont.lfFaceName, 'A', LF_FACESIZE);
+    memset(elf_full.elfEnumLogfontEx.elfFullName, 'B', LF_FULLFACESIZE);
+    HFONT hf_full = CreateFontIndirectExA(&elf_full);
+    CHECK(hf_full != NULL);
+    if (hf_full) {
+        LOGFONTW lfw = { 0 };
+        CHECK(GetObjectW(hf_full, sizeof lfw, &lfw) == sizeof lfw && wcslen(lfw.lfFaceName) == 31);
+        int all_a = 1;
+        for (int i = 0; i < 31; i++) if (lfw.lfFaceName[i] != L'A') all_a = 0;
+        CHECK(all_a && lfw.lfFaceName[31] == 0);
+        DeleteObject(hf_full);
+    }
+    /* M4b: standalone 32-byte non-NUL LOGFONTA flush against an unreadable guard page */
+    BYTE *pages = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(pages != NULL);
+    if (pages) {
+        DWORD oldp = 0;
+        CHECK(VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &oldp));
+        LOGFONTA *lf_edge = (LOGFONTA *)(pages + 4096 - sizeof(LOGFONTA));
+        memset(lf_edge, 0, sizeof *lf_edge);
+        lf_edge->lfHeight = -14;
+        memset(lf_edge->lfFaceName, 'C', LF_FACESIZE);
+        HFONT hf_edge = CreateFontIndirectA(lf_edge);
+        CHECK(hf_edge != NULL);
+        if (hf_edge) {
+            LOGFONTW lfw = { 0 };
+            CHECK(GetObjectW(hf_edge, sizeof lfw, &lfw) == sizeof lfw && wcslen(lfw.lfFaceName) == 31);
+            int all_c = 1;
+            for (int i = 0; i < 31; i++) if (lfw.lfFaceName[i] != L'C') all_c = 0;
+            CHECK(all_c && lfw.lfFaceName[31] == 0);
+            DeleteObject(hf_edge);
+        }
+        VirtualFree(pages, 0, MEM_RELEASE);
     }
     SetLastError(0);
     CHECK(CreateFontIndirectExA(NULL) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);

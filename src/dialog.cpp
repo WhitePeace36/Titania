@@ -772,3 +772,7 @@ TT_EXPORTS("user32", dialog,
     TT_X(DialogBoxIndirectParamAorW), TT_X(DialogBoxParamW), TT_X(DialogBoxParamA), TT_X(EndDialog), TT_X(IsDialogMessageW),
     TT_X(IsDialogMessageA), { "IsDialogMessage", (void *)tt_IsDialogMessageA }, TT_X(GetNextDlgTabItem), TT_X(GetNextDlgGroupItem),
     TT_X(CheckRadioButton), TT_X(MapDialogRect))
+/* user32!DefDlgProcA/W forward to ntdll on Windows; share the exact function pointer so
+ * runtime_takes_unicode() (user32_xlate.cpp) and DefDlgProc == NtdllDialogWndProc identity hold */
+TT_EXPORTS("ntdll", dialog_ntdll_procs,
+    { "NtdllDialogWndProc_A", (void *)tt_DefDlgProcA }, { "NtdllDialogWndProc_W", (void *)tt_DefDlgProcW })

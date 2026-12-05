@@ -959,11 +959,13 @@ static void test_win32u(void)
         ULONG_PTR z[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
         int ok = 0;
         ULONG_PTR r;
-        void *vr = (void *)GetProcAddress(w, "NtUserValidateRect");    /* nargs = 2, returns 0 */
-        void *swl = (void *)GetProcAddress(w, "NtUserSetWindowLong");  /* nargs = 4, returns 0 */
-        CHECK(vr && swl);
-        if (vr) { r = call_stdcall_check_esp(vr, 2, z, &ok); CHECK(ok && r == 0); }
+        void *eur = (void *)GetProcAddress(w, "NtUserExcludeUpdateRgn"); /* nargs = 2, unimplemented -> returns 0 */
+        void *swl = (void *)GetProcAddress(w, "NtUserSetWindowLong");  /* nargs = 4, unimplemented -> returns 0 */
+        void *sm = (void *)GetProcAddress(w, "NtUserSetMenu");         /* nargs = 3 adapter */
+        CHECK(eur && swl && sm);
+        if (eur) { r = call_stdcall_check_esp(eur, 2, z, &ok); CHECK(ok && r == 0); }
         if (swl) { r = call_stdcall_check_esp(swl, 4, z, &ok); CHECK(ok && r == 0); }
+        if (sm) { r = call_stdcall_check_esp(sm, 3, z, &ok); CHECK(ok && r == 0); }
         r = call_stdcall_check_esp((void *)ddddi, 1, z, &ok); CHECK(ok && (NTSTATUS)r == ST_NOT_IMPLEMENTED);
         r = call_stdcall_check_esp((void *)bnl, 4, z, &ok); CHECK(ok && (NTSTATUS)r == ST_NOT_IMPLEMENTED);
         r = call_stdcall_check_esp((void *)pil, 8, z, &ok); CHECK(ok && (NTSTATUS)r == ST_NOT_IMPLEMENTED);

@@ -131,7 +131,12 @@ static BOOL enum_user_objects(bool desktop, name_enum_w cb, LPARAM lp)
     return TRUE;
 }
 static WINAPI BOOL tt_EnumWindowStationsW(name_enum_w cb, LPARAM lp) { return cb ? enum_user_objects(false, cb, lp) : FALSE; }
-static WINAPI BOOL tt_EnumDesktopsW(HANDLE ws, name_enum_w cb, LPARAM lp) { (void)ws; return cb ? enum_user_objects(true, cb, lp) : FALSE; }
+static WINAPI BOOL tt_EnumDesktopsW(HANDLE ws, name_enum_w cb, LPARAM lp)
+{
+    if (ws && (!user_obj(ws) || user_obj(ws)->desktop)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return enum_user_objects(true, cb, lp);
+}
 typedef BOOL (WINAPI *name_enum_a)(char *, LPARAM);
 static BOOL enum_user_objects_a(bool desktop, name_enum_a cb, LPARAM lp)
 {
@@ -156,7 +161,7 @@ static WINAPI BOOL tt_EnumWindowStationsA(name_enum_a cb, LPARAM lp)
 }
 static WINAPI BOOL tt_EnumDesktopsA(HANDLE ws, name_enum_a cb, LPARAM lp)
 {
-    (void)ws;
+    if (ws && (!user_obj(ws) || user_obj(ws)->desktop)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return enum_user_objects_a(true, cb, lp);
 }

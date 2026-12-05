@@ -299,10 +299,13 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
                           uint8_t *table, uint32_t table_rva, bool relay = false)
 {
     bool is_ntdll = !strcmp(lname, "ntdll");
+    const char *nt_group = is_ntdll ? builtin_group(lname) : nullptr;
     size_t cap = 0, zw_cap = 0, zw_bytes = 0;
     for (tt_export_table *t = export_tables; t; t = t->next) {
         cap += t->count;
-        if (is_ntdll)
+        if (is_ntdll && (!strcmp(t->dll, lname) ||
+                         (nt_group && (!strcmp(t->dll, nt_group) ||
+                                       (builtin_group(t->dll, false) && !strcmp(builtin_group(t->dll, false), nt_group))))))
             for (size_t i = 0; i < t->count; i++)
                 if (t->exports[i].name && ntdll_has_zw_alias(t->exports[i].name)) {
                     zw_cap++;

@@ -986,12 +986,8 @@ void tt_user_on_pointer_axis(tt_window *w, bool horizontal, int value120)
     queue_input(t->thread, t->hwnd, horizontal ? WM_MOUSEHWHEEL : WM_MOUSEWHEEL, mouse_keys() | ((WPARAM)(uint16_t)(int16_t)value120 << 16), lp);
 }
 
-/* user32's DefWindowProc and DefDlgProc forward to ntdll on Windows */
-static WINAPI LRESULT tt_NtdllDialogWndProc_A(HWND h, UINT m, WPARAM wp, LPARAM lp) { return ((WNDPROC)tt_defdlgproc_a)(h, m, wp, lp); }
-static WINAPI LRESULT tt_NtdllDialogWndProc_W(HWND h, UINT m, WPARAM wp, LPARAM lp) { return ((WNDPROC)tt_defdlgproc_w)(h, m, wp, lp); }
-
 TT_EXPORTS("user32", user32_events, TT_X(DefWindowProcW), TT_X(DefWindowProcA), TT_X(CallWindowProcW), TT_X(CallWindowProcA), TT_X(RegisterHotKey),
     TT_X(UnregisterHotKey))
+/* user32!DefWindowProcA/W forward to ntdll on Windows (same function pointer preserves identity) */
 TT_EXPORTS("ntdll", user32_ntdll_procs,
-    { "NtdllDefWindowProc_A", (void *)tt_DefWindowProcA }, { "NtdllDefWindowProc_W", (void *)tt_DefWindowProcW },
-    TT_X(NtdllDialogWndProc_A), TT_X(NtdllDialogWndProc_W))
+    { "NtdllDefWindowProc_A", (void *)tt_DefWindowProcA }, { "NtdllDefWindowProc_W", (void *)tt_DefWindowProcW })

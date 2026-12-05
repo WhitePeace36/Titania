@@ -737,7 +737,11 @@ static LOGFONTW_ lf_from_a(const LOGFONTA_ *a)
 {
     LOGFONTW_ w; memcpy(&w, a, 28);
     memset(w.lfFaceName, 0, sizeof w.lfFaceName);
-    if (tt_acp_to_utf16(a->face, -1, w.lfFaceName, 32) < 0) w.lfFaceName[31] = 0;   /* the ANSI code page */
+    size_t len = strnlen(a->face, sizeof a->face);
+    if (len) {
+        tt_acp_to_utf16(a->face, (int)len, w.lfFaceName, 32);   /* the ANSI code page */
+        w.lfFaceName[31] = 0;
+    }
     return w;
 }
 static WINAPI HGDIOBJ tt_CreateFontIndirectA(const LOGFONTA_ *lf)

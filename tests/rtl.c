@@ -1625,7 +1625,7 @@ static void test_builtin_export_dir(void)
         IMAGE_EXPORT_DIRECTORY *ned = (IMAGE_EXPORT_DIRECTORY *)(nb + nh->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress);
         DWORD *nnames = (DWORD *)(nb + ned->AddressOfNames);
         DWORD zw_checked = 0, zw_bad = 0;
-        const char *zw_first = NULL;
+        char zw_first[128] = "";
         for (DWORD i = 0; i < ned->NumberOfNames; i++) {
             const char *nm = (const char *)nb + nnames[i];
             if (nm[0] != 'N' || nm[1] != 't' || nm[2] < 'A' || nm[2] > 'Z') continue;
@@ -1640,7 +1640,7 @@ static void test_builtin_export_dir(void)
             void *w_zw = export_by_walk(nt, zw, &in_dir);
             if (!p_nt || p_zw != p_nt || !w_zw || in_dir || export_target(w_zw) != p_zw) {
                 zw_bad++;
-                if (!zw_first) zw_first = zw;
+                if (!zw_first[0]) strcpy(zw_first, zw);
             }
             zw_checked++;
         }

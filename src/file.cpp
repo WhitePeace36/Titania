@@ -838,15 +838,16 @@ static WINAPI BOOL tt_GetVolumeNameForVolumeMountPointW(const WCHAR *mount, WCHA
 static WINAPI BOOL tt_GetVolumeNameForVolumeMountPointA(const char *mount, char *out, DWORD n)
 {
     if (!mount || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    WCHAR *wm = tt_acp2w(mount, -1);
+    UINT cp = tt_file_cp();
+    WCHAR *wm = tt_a2w(mount, -1, cp);
     if (!wm) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     WCHAR wout[64];
     BOOL ok = tt_GetVolumeNameForVolumeMountPointW(wm, wout, 64);
     free(wm);
     if (!ok) return FALSE;
-    int need = tt_utf16_to_acp(wout, -1, NULL, 0);
+    int need = tt_utf16_to_mb(cp, wout, -1, NULL, 0);
     if (need <= 0 || n < (DWORD)need) { tt_set_last_error(206 /* ERROR_FILENAME_EXCED_RANGE */); return FALSE; }
-    tt_utf16_to_acp(wout, -1, out, (int)n);
+    if (tt_utf16_to_mb(cp, wout, -1, out, need) <= 0) { tt_set_last_error(206 /* ERROR_FILENAME_EXCED_RANGE */); return FALSE; }
     return TRUE;
 }
 /* hard-link enumeration: not offered (programs fall back to the path they have) */
