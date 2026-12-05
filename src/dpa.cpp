@@ -117,9 +117,10 @@ static WINAPI BOOL tt_DPA_DeleteAllPtrs(DPA *d) { if (!d) return FALSE; d->count
 static WINAPI DPA *tt_DPA_Clone(DPA *src, DPA *dst)
 {
     if (!src) return nullptr;
-    if (!dst) { dst = tt_DPA_CreateEx(src->grow, src->heap); if (!dst) return nullptr; }
-    if (!dpa_reserve(dst, src->count)) return nullptr;
-    memcpy(dst->ptrs, src->ptrs, (size_t)src->count * sizeof(void *));
+    bool owned = !dst;
+    if (owned) { dst = tt_DPA_CreateEx(src->grow, src->heap); if (!dst) return nullptr; }
+    if (!dpa_reserve(dst, src->count)) { if (owned) tt_DPA_Destroy(dst); return nullptr; }
+    if (src->count) memcpy(dst->ptrs, src->ptrs, (size_t)src->count * sizeof(void *));
     dst->count = src->count;
     return dst;
 }
@@ -143,7 +144,8 @@ static WINAPI int tt_DPA_Search(DPA *d, void *find, int start, dpa_compare_t cmp
         if (opts & (2 | 4) /* DPAS_INSERTBEFORE | DPAS_INSERTAFTER */) return l;
         return -1;
     }
-    for (int i = start == -1 ? 0 : start; i < d->count; i++) if (cmp(find, d->ptrs[i], lp) == 0) return i;
+    if (start < -1) return -1;
+    for (int i = start < 0 ? 0 : start; i < d->count; i++) if (cmp(find, d->ptrs[i], lp) == 0) return i;
     return -1;
 }
 static WINAPI void tt_DPA_EnumCallback(DPA *d, enum_t f, void *data)
@@ -213,7 +215,11 @@ static bool dsa_reserve(DSA *d, int n)
 static WINAPI BOOL tt_DSA_SetItem(DSA *d, int i, void *src)
 {
     if (!d || i < 0 || i == INT_MAX || !src) return FALSE;
-    if (i >= d->count) { if (!dsa_reserve(d, i + 1)) return FALSE; d->count = i + 1; }
+    if (i >= d->count) {
+        if (!dsa_reserve(d, i + 1)) return FALSE;
+        if (i > d->count) memset((BYTE *)d->data + (size_t)d->count * d->item_size, 0, (size_t)(i - d->count) * d->item_size);
+        d->count = i + 1;
+    }
     memmove((BYTE *)d->data + (size_t)i * d->item_size, src, (size_t)d->item_size);
     return TRUE;
 }

@@ -517,15 +517,19 @@ static std::vector<std::u16string> drop_files(HANDLE drop, POINT *pt, BOOL *nc)
     const BYTE *p = drop ? (const BYTE *)k32<gl_t>("GlobalLock")(drop) : nullptr;
     if (!p) return out;
     SIZE_T size = k32<gs_t>("GlobalSize")(drop);
-    DWORD off = *(const DWORD *)p; BOOL wide = *(const BOOL *)(p + 16);
-    if (pt) { pt->x = *(const LONG *)(p + 4); pt->y = *(const LONG *)(p + 8); }
-    if (nc) *nc = *(const BOOL *)(p + 12);
-    for (SIZE_T o = off; o < size;) {
-        std::u16string f;
-        if (wide) { while (o + 1 < size && (p[o] || p[o + 1])) { f += (char16_t)(p[o] | p[o + 1] << 8); o += 2; } o += 2; }
-        else { std::string a; while (o < size && p[o]) a += (char)p[o++]; o++; tt::A16 w(a.c_str()); f = (const char16_t *)w.c_str(); }
-        if (f.empty()) break;
-        out.push_back(f);
+    if (size < 20) { k32<gu_t>("GlobalUnlock")(drop); return out; }
+    DWORD off; LONG x, y; BOOL fnc, wide;
+    memcpy(&off, p, 4); memcpy(&x, p + 4, 4); memcpy(&y, p + 8, 4); memcpy(&fnc, p + 12, 4); memcpy(&wide, p + 16, 4);
+    if (pt) { pt->x = x; pt->y = y; }
+    if (nc) *nc = fnc;
+    if (off >= 20 && off < size) {
+        for (SIZE_T o = off; o < size;) {
+            std::u16string f;
+            if (wide) { while (o + 1 < size && (p[o] || p[o + 1])) { f += (char16_t)(p[o] | p[o + 1] << 8); o += 2; } o += 2; }
+            else { std::string a; while (o < size && p[o]) a += (char)p[o++]; o++; tt::A16 w(a.c_str()); f = (const char16_t *)w.c_str(); }
+            if (f.empty()) break;
+            out.push_back(f);
+        }
     }
     k32<gu_t>("GlobalUnlock")(drop);
     return out;

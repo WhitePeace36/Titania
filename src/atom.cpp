@@ -682,6 +682,7 @@ static WINAPI ATOM_ tt_GlobalDeleteAtom(ATOM_ a)
 static WINAPI UINT tt_GlobalGetAtomNameW(ATOM_ a, WCHAR *buf, int count)
 {
     if (count <= 0) { tt_set_last_error(234 /* ERROR_MORE_DATA */); return 0; }
+    if (!buf) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return 0; }
     char16_t name[256]; size_t len;
     if (!a) { tt_set_last_error(87); return 0; }
     if (a < MAXINTATOM_) len = int_name(a, name, 256);
@@ -695,11 +696,13 @@ static WINAPI UINT tt_GlobalGetAtomNameW(ATOM_ a, WCHAR *buf, int count)
 static WINAPI UINT tt_GlobalGetAtomNameA(ATOM_ a, char *buf, int count)
 {
     if (count <= 0) { tt_set_last_error(234); return 0; }
+    if (!buf) { tt_set_last_error(87); return 0; }
     WCHAR w[MAX_ATOM_LEN + 1];
     UINT wl = tt_GlobalGetAtomNameW(a, w, MAX_ATOM_LEN + 1);
     if (!wl) return 0;
     char t[MAX_ATOM_LEN * 3 + 1];
     int len = tt_utf16_to_acp(w, (int)wl, t, (int)sizeof t);
+    if (len < 0) len = 0;
     int c = len < count - 1 ? len : count - 1;
     memcpy(buf, t, (size_t)c); buf[c] = 0;
     if (len >= count) { tt_set_last_error(234); return 0; }
@@ -750,6 +753,7 @@ static WINAPI ATOM_ tt_DeleteAtom(ATOM_ a)
 static WINAPI UINT tt_GetAtomNameW(ATOM_ a, WCHAR *buf, int count)
 {
     if (count <= 0) { tt_set_last_error(234); return 0; }
+    if (!buf) { tt_set_last_error(87); return 0; }
     WCHAR tmp[MAX_ATOM_LEN + 1]; ULONG len = sizeof tmp;
     if (!ok_or_error(local_query(get_local_table(), a, nullptr, nullptr, tmp, &len))) return 0;
     if (len > (ULONG)(count - 1) * 2) len = (ULONG)(count - 1) * 2;
@@ -761,11 +765,13 @@ static WINAPI UINT tt_GetAtomNameW(ATOM_ a, WCHAR *buf, int count)
 static WINAPI UINT tt_GetAtomNameA(ATOM_ a, char *buf, int count)
 {
     if (count <= 0) { tt_set_last_error(234); return 0; }
+    if (!buf) { tt_set_last_error(87); return 0; }
     WCHAR w[MAX_ATOM_LEN + 1];
     UINT wl = tt_GetAtomNameW(a, w, MAX_ATOM_LEN + 1);
     if (!wl) return 0;
     char t[MAX_ATOM_LEN * 3 + 1];
     int len = tt_utf16_to_acp(w, (int)wl, t, (int)sizeof t);
+    if (len < 0) len = 0;
     int c = len < count - 1 ? len : count - 1;
     memcpy(buf, t, (size_t)c); buf[c] = 0;
     if (len >= count) { tt_set_last_error(234); return (UINT)c; }
