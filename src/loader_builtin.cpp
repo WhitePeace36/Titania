@@ -509,7 +509,20 @@ static int stub_return_find(const char *key)
     }
     return -1;
 }
-/* the stub kind of dll!func; an API set (whose host is not named) takes the kind every DLL exporting the name agrees on */
+/* True if an unimplemented export of `lname` may fall back to cross-DLL name lookup (API sets and non-CRT/non-ICU
+ * builtin DLLs whose Wine .spec forwards exports without repeating their prototype or stdcall argument bytes). */
+static bool stub_fallback_allowed(const char *lname, bool *is_apiset)
+{
+    bool apiset = !strncmp(lname, "api-ms-", 7) || !strncmp(lname, "ext-ms-", 7);
+    if (is_apiset) *is_apiset = apiset;
+    /* CRT / ICU DLLs are cdecl, whatever another DLL's export of the name is (review 146 L1) */
+    if (!strncmp(lname, "api-ms-win-crt-", 15) || !strcmp(lname, "icu") || !strcmp(lname, "icuuc") || !strcmp(lname, "icuin"))
+        return false;
+    const char *group = tt_loader::builtin_group(lname, false);
+    if (group && !strcmp(group, "msvcrt")) return false;
+    return apiset || group != NULL;
+}
+/* the stub kind of dll!func; an API set or forwarded builtin takes the kind every DLL exporting the name agrees on */
 static stub_kind stub_return_kind(const char *dll, const char *func)
 {
     char lname[64], key[160];
@@ -517,7 +530,7 @@ static stub_kind stub_return_kind(const char *dll, const char *func)
     snprintf(key, sizeof key, "%s!%s", lname, func);
     int k = stub_return_find(key);
     if (k >= 0) return (stub_kind)k;
-    if (strncmp(lname, "api-ms-", 7) && strncmp(lname, "ext-ms-", 7)) return STUB_UNKNOWN;
+    if (!stub_fallback_allowed(lname, nullptr)) return STUB_UNKNOWN;
     for (const auto &e : stub_returns) {   /* (once per stub, at load) */
         const char *bang = strchr(e.name, '!');
         if (strcmp(bang + 1, func)) continue;
@@ -557,15 +570,16 @@ static uint16_t stub_arg_bytes(const char *dll, const char *func)
     base_name_lower(dll, lname, sizeof lname, true);
     snprintf(key, sizeof key, "%s!%s", lname, func);
     uint16_t n = stub_arg_lookup(key);
-    if (n || (strncmp(lname, "api-ms-", 7) && strncmp(lname, "ext-ms-", 7))) return n;
-    /* the UCRT's sets: cdecl (ucrtbase), whatever another DLL's export of the name is (review 146 L1) */
-    if (!strncmp(lname, "api-ms-win-crt-", 15)) return 0;
-    static const char *const hosts[] = { "kernel32", "kernelbase", "ntdll", "advapi32", "user32" };   /* API sets */
-    for (const char *h : hosts) { snprintf(key, sizeof key, "%s!%s", h, func); if ((n = stub_arg_lookup(key))) return n; }
-    /* any other host DLL of the name (api-ms-win-core-com: ole32, api-ms-win-devices-config: cfgmgr32, ...): by name
-     * alone, only where every DLL's spec agrees (gen_stub_args.py --byname; review 146 L1: a scan of every entry could
-     * pair a name with another DLL's different export). Bug: only the five above were tried, so on i386 such stubs
-     * returned without popping their arguments */
+    if (n) return n;
+    bool apiset = false;
+    if (!stub_fallback_allowed(lname, &apiset)) return 0;
+    if (apiset) {
+        static const char *const hosts[] = { "kernel32", "kernelbase", "ntdll", "advapi32", "user32" };   /* API sets */
+        for (const char *h : hosts) { snprintf(key, sizeof key, "%s!%s", h, func); if ((n = stub_arg_lookup(key))) return n; }
+    }
+    /* API sets whose host is another DLL (ole32, cfgmgr32, ...) and builtin DLLs whose Wine .spec forwards an export
+     * without repeating its argument list (cfgmgr32!CM_Request_Device_EjectW -> setupapi, cryptsp -> advapi32, ...):
+     * by name alone, only where every builtin DLL's spec agrees (gen_stub_args.py --byname; review 146 L1). */
     return stub_arg_find(stub_args_byname, func);
 }
 #endif
