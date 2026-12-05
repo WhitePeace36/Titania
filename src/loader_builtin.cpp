@@ -70,7 +70,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "activeds", "user32" },
     { "lz32", "kernel32" }, { "icu", "kernel32" }, { "icuuc", "kernel32" }, { "icuin", "kernel32" }, { "normaliz", "kernel32" },
     /* graphics bridge */
-    { "vulkan-1", "vulkan-1" }, { "winevulkan", "vulkan-1" },
+    { "dxcore", "dxcore" }, { "vulkan-1", "vulkan-1" }, { "winevulkan", "vulkan-1" },
 };
 
 /* listed DLLs never load from disk; ucrtbase/msvcr* and API sets are served by builtin_group() */
