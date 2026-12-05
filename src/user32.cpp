@@ -98,24 +98,93 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
      * entry (bug: set first, a PeekMessage in between cleared it, missed the entry, and a following
      * MsgWaitForMultipleObjects slept through the message) */
     pthread_mutex_lock(&q->lock);
-    int next = (q->tail + 1) % QMAX;
-    if (next == q->head) {
-        /* coalesce: drop the oldest mouse move to make room (input floods) */
-        pthread_mutex_unlock(&q->lock);
-        TT_FIXME("message queue overflow\n");
-        return false;
-    }
-    /* coalesce consecutive WM_MOUSEMOVE input like Windows does; a program's posted WM_MOUSEMOVEs stay
-     * apart, as there (bug: they were merged too, topic 83) */
-    if (m == WM_MOUSEMOVE && qs == QS_MOUSEMOVE_ && q->tail != q->head) {
+    /* Coalesce hardware WM_MOUSEMOVE (and WM_MOUSEWHEEL/WM_MOUSEHWHEEL on the same hwnd and button/modifier
+     * state with additive delta) like Windows / Wine server/queue.c: scan backward past QS_RAWINPUT_,
+     * QS_POSTED_, and non-key QS_INTERNAL_ (stopping at button/key/touch/pointer/capture/window barriers),
+     * and move the merged slot to tail - 1 so chronological order stays fresh and repeated bursts stay O(1).
+     * A program's posted WM_MOUSEMOVE/wheel messages (QS_POSTED_) stay apart (topic 83). */
+    if (q->tail != q->head &&
+        ((m == WM_MOUSEMOVE && qs == QS_MOUSEMOVE_) ||
+         ((m == WM_MOUSEWHEEL || m == WM_MOUSEHWHEEL) && qs == QS_MOUSEBUTTON_))) {
         int last = (q->tail + QMAX - 1) % QMAX;
-        if (q->ring[last].message == WM_MOUSEMOVE && q->ring[last].hwnd == h && q->hw[last] == hw && q->qs[last] == qs) {
-            q->ring[last].wParam = w; q->ring[last].lParam = l; q->ring[last].time = msg_time(); q->ring[last].pt = cursor_pos_get();
+        int match = -1;
+        WPARAM merged_w = w;
+        for (int i = last; ; i = (i + QMAX - 1) % QMAX) {
+            const MSG &em = q->ring[i];
+            uint16_t c = q->qs[i];
+            if (m == WM_MOUSEMOVE) {
+                if (em.message == WM_MOUSEMOVE && c == QS_MOUSEMOVE_) {
+                    if (em.hwnd == h && q->hw[i] == hw) match = i;
+                    break;
+                }
+            } else {
+                if (em.message == m && c == QS_MOUSEBUTTON_) {
+                    if (em.hwnd == h && q->hw[i] == hw && (em.wParam & 0xFFFF) == (w & 0xFFFF)) {
+                        int sum = (int)(int16_t)HIWORD_(em.wParam) + (int)(int16_t)HIWORD_(w);
+                        if (sum != 0 && sum >= INT16_MIN && sum <= INT16_MAX) {
+                            merged_w = (w & 0xFFFF) | ((WPARAM)(uint16_t)(int16_t)sum << 16);
+                            match = i;
+                        }
+                    }
+                    break;
+                }
+            }
+            bool can_skip = (c == QS_RAWINPUT_) || (c == QS_INTERNAL_) ||
+                            ((c & QS_POSTED_) != 0 && !(c & (QS_KEY_ | QS_MOUSEBUTTON_ | QS_MOUSEMOVE_ | QS_TOUCH_ | QS_POINTER_)));
+            if (!can_skip || i == q->head) break;
+        }
+        if (match >= 0) {
+            for (int j = match; j != last; ) {
+                int nxt = (j + 1) % QMAX;
+                q->ring[j] = q->ring[nxt];
+                q->hw[j] = q->hw[nxt];
+                q->qs[j] = q->qs[nxt];
+                q->xc[j] = q->xc[nxt];
+                q->pointer_frame_id[j] = q->pointer_frame_id[nxt];
+                q->extra[j] = q->extra[nxt];
+                j = nxt;
+            }
+            q->ring[last] = (MSG){ h, m, merged_w, l, msg_time(), cursor_pos_get() };
+            q->hw[last] = hw;
+            q->qs[last] = qs;
+            q->xc[last] = xc;
+            q->pointer_frame_id[last] = pointer_frame_id;
             q->extra[last] = in_send_input ? (LPARAM)injected_extra : 0;
-            __atomic_or_fetch(&q->changed, (uint32_t)qs, __ATOMIC_RELEASE);
+            __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
             pthread_mutex_unlock(&q->lock);
             tt_thread_wake(t);
             return true;
+        }
+    }
+    int next = (q->tail + 1) % QMAX;
+    if (next == q->head) {
+        /* overflow coalescing: drop the oldest hardware WM_MOUSEMOVE to make room during input floods */
+        int drop_idx = -1;
+        for (int i = q->head; i != q->tail; i = (i + 1) % QMAX) {
+            if (q->ring[i].message == WM_MOUSEMOVE && q->qs[i] == QS_MOUSEMOVE_) { drop_idx = i; break; }
+        }
+        if (drop_idx < 0) {
+            pthread_mutex_unlock(&q->lock);
+            TT_FIXME("message queue overflow\n");
+            return false;
+        }
+        for (int j = drop_idx; j != q->head; ) {
+            int p = (j + QMAX - 1) % QMAX;
+            q->ring[j] = q->ring[p];
+            q->hw[j] = q->hw[p];
+            q->qs[j] = q->qs[p];
+            q->xc[j] = q->xc[p];
+            q->pointer_frame_id[j] = q->pointer_frame_id[p];
+            q->extra[j] = q->extra[p];
+            j = p;
+        }
+        int new_head = (q->head + 1) % QMAX;
+        __atomic_store_n(&q->head, new_head, __ATOMIC_RELEASE);
+        if (qs != QS_MOUSEMOVE_) {
+            bool has_mm = false;
+            for (int j = new_head; j != q->tail; j = (j + 1) % QMAX)
+                if (q->qs[j] & QS_MOUSEMOVE_) { has_mm = true; break; }
+            if (!has_mm) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_MOUSEMOVE_, __ATOMIC_ACQ_REL);
         }
     }
     q->ring[q->tail] = (MSG){ h, m, w, l, msg_time(), cursor_pos_get() };

@@ -870,7 +870,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDevice(VkPhysicalDevice pd, con
 static VKT_WINAPI VkResult tt_vk_special_vkWaitSemaphores(VkDevice d, const VkSemaphoreWaitInfo *wi, uint64_t timeout)
 {
     VkResult r = tt_real_vkWaitSemaphores(d, wi, timeout);
-    if (tt_debug > 1 || (r == VK_TIMEOUT && tt_debug))
+    if (__builtin_expect(tt_debug > 2 || (r != VK_SUCCESS && tt_debug), 0))
         tt_log("vkWaitSemaphores(count=%u, value0=%llu, timeout=%llu) -> %d\n", wi->semaphoreCount,
                (unsigned long long)(wi->semaphoreCount ? wi->pValues[0] : 0), (unsigned long long)timeout, r);
     return r;

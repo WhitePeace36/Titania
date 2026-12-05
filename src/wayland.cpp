@@ -426,6 +426,16 @@ static void seat_caps(void *d, struct wl_seat *s, uint32_t caps)
         wl.pointer = wl_seat_get_pointer(s);
         wl_pointer_add_listener(wl.pointer, &pointer_listener, NULL);
         if (wl.relptr_mgr) { wl.relptr = zwp_relative_pointer_manager_v1_get_relative_pointer(wl.relptr_mgr, wl.pointer); zwp_relative_pointer_v1_add_listener(wl.relptr, &relptr_listener, NULL); }
+    } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && wl.pointer) {
+        if (wl.locked) drop_lock(false);
+        if (wl.confined) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; wl.confined_surface = NULL; }
+        clear_cursor_cache();
+        if (wl.cursor_dev) { wp_cursor_shape_device_v1_destroy(wl.cursor_dev); wl.cursor_dev = NULL; }
+        if (wl.relptr) { zwp_relative_pointer_v1_destroy(wl.relptr); wl.relptr = NULL; }
+        wl_pointer_destroy(wl.pointer);
+        wl.pointer = NULL;
+        wl.pointer_focus = NULL;
+        wl.pointer_serial = 0;
     }
     if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !wl.keyboard) {
         wl.keyboard = wl_seat_get_keyboard(s);
@@ -610,7 +620,10 @@ static void *event_thread(void *p)
         /* a protocol error (or a lost connection) makes prepare_read and dispatch fail for good:
          * this loop spun on them, and the process went on with windows that never got a configure */
         bool dead = false;
-        while (wl_display_prepare_read(wl.display) != 0) if (wl_display_dispatch_pending(wl.display) < 0) { dead = true; break; }
+        while (wl_display_prepare_read(wl.display) != 0) {
+            if (wl_display_dispatch_pending(wl.display) < 0) { dead = true; break; }
+            flush_pointer_rel();
+        }
         if (dead) break;
         warp_dispatch();   /* replies another thread's read put on the warp queue (nobody reads without us now) */
         wl_display_flush(wl.display);
@@ -624,6 +637,7 @@ static void *event_thread(void *p)
          * hangup in the same poll as the error event left "Wayland connection lost" without the
          * cause, wl_display_get_error() 0) */
         int pending = wl_display_dispatch_pending(wl.display);
+        flush_pointer_rel();
         drain_deferred();
         if (pending < 0 || (fds[0].revents & (POLLERR | POLLHUP))) break;
         warp_dispatch();

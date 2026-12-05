@@ -30,8 +30,12 @@ typedef HANDLE HGDIOBJ;
 struct RECT { LONG left, top, right, bottom; };
 typedef std::basic_string<WCHAR> wstring16;
 
+bool tt_wl_available(void);             /* wayland.cpp */
 void tt_wl_set_cursor_shape(int idc);   /* wayland_input.cpp */
 void tt_wl_set_cursor_image(const uint32_t *premul, int w, int h, int hx, int hy);   /* wayland_input.cpp */
+bool tt_wl_try_set_cached_cursor(uintptr_t handle, uint64_t gen, int w, int h, int hx, int hy);   /* wayland_input.cpp */
+void tt_wl_set_cursor_image_keyed(uintptr_t handle, uint64_t gen, const uint32_t *premul, int w, int h, int hx, int hy);   /* wayland_input.cpp */
+void tt_wl_invalidate_cursor_cache(uintptr_t handle, uint64_t gen);   /* wayland_input.cpp */
 
 namespace {
 constexpr DWORD ERROR_INVALID_CURSOR_HANDLE_ = 1402, ERROR_INVALID_ICON_HANDLE_ = 1414, ERROR_RESOURCE_NAME_NOT_FOUND_ = 1814,
@@ -43,6 +47,7 @@ struct icon_obj {
     uint32_t refs = 1;                        /* under icons_lock (table slot holds 1) */
     int w = 0, h = 0, hx = 0, hy = 0;
     uint64_t gen = 0;
+    int8_t blank_state = -1;                  /* cached once under icons_lock (-1 unknown, 0 visible, 1 blank) */
     bool is_icon = true;
     std::vector<uint32_t> argb;               /* 0xAARRGGBB, straight alpha, top-down */
     std::vector<uint8_t> and_mask;            /* 1 = transparent; w x h, one byte per pixel */
@@ -717,15 +722,18 @@ HANDLE tt_cursoricon_copy(HANDLE h, UINT type, int cx, int cy, UINT flags)
         if (v >= ICON_BASE && (v - ICON_BASE) % 4 == 0) {
             size_t idx = (v - ICON_BASE) / 4;
             icon_obj *del = nullptr;
+            uint64_t gone_gen = 0;
             pthread_mutex_lock(&icons_lock);
             if (idx < icons.size() && icons[idx] && !icons[idx]->shared) {
                 icon_obj *o = icons[idx];
+                gone_gen = o->gen;
                 icons[idx] = nullptr;
                 icon_epoch.fetch_add(1, std::memory_order_release);
                 if (--o->refs == 0) del = o;
             }
             pthread_mutex_unlock(&icons_lock);
             delete del;
+            if (gone_gen) tt_wl_invalidate_cursor_cache(v, gone_gen);
         }
     }
     return r;
@@ -749,6 +757,7 @@ static WINAPI BOOL destroy(HICON h)
         return FALSE;   /* in use (or invalid) */
     }
     icon_obj *del = nullptr;
+    uint64_t gone_gen = 0;
     pthread_mutex_lock(&icons_lock);
     if (idx >= icons.size() || !icons[idx]) {
         pthread_mutex_unlock(&icons_lock);
@@ -757,12 +766,14 @@ static WINAPI BOOL destroy(HICON h)
     }
     if (!icons[idx]->shared) {
         icon_obj *o = icons[idx];
+        gone_gen = o->gen;
         icons[idx] = nullptr;
         icon_epoch.fetch_add(1, std::memory_order_release);
         if (--o->refs == 0) del = o;
     }
     pthread_mutex_unlock(&icons_lock);
     delete del;
+    if (gone_gen) tt_wl_invalidate_cursor_cache(v, gone_gen);
     return TRUE;
 }
 static WINAPI BOOL tt_DestroyIcon(HICON h) { return destroy(h); }
@@ -1003,19 +1014,32 @@ bool tt_cursoricon_show(HCURSOR c, bool *blank, uint64_t *out_gen, int *out_w, i
     uint64_t obj_gen = 0;
     bool is_blank = false;
     anim_job *j = nullptr;
+    icon_ref ref;   /* declared outside anim_lock so ~icon_ref() never nests icons_lock inside anim_lock */
     pthread_mutex_lock(&icons_lock);
     icon_obj *o = idx < icons.size() ? icons[idx] : nullptr;
     if (o && o->w > 0 && o->h > 0 && o->argb.size() == (size_t)o->w * o->h && o->and_mask.size() >= o->argb.size()) {
-        pm = premultiplied(o);
         w = o->w; h = o->h; hx = o->hx; hy = o->hy;
         obj_gen = o->gen;
-        is_blank = o->seq.size() <= 1 && std::all_of(pm.begin(), pm.end(), [](uint32_t p) { return !(p >> 24); });
+        if (o->blank_state < 0) {
+            bool b = o->seq.size() <= 1;
+            if (b) {
+                for (size_t i = 0; i < o->argb.size(); i++) {
+                    if ((o->argb[i] >> 24) || (!o->xor_mono.empty() && o->and_mask[i] && o->xor_mono[i])) { b = false; break; }
+                }
+            }
+            o->blank_state = b ? 1 : 0;
+        }
+        is_blank = o->blank_state != 0;
         if (o->seq.size() > 1) {
+            pm = premultiplied(o);
             j = new anim_job{ {}, 0 };
             for (size_t i = 0; i < o->seq.size(); i++) {
                 const icon_obj &f = o->frames[(size_t)o->seq[i]];
                 j->steps.push_back({ premultiplied(&f), f.w, f.h, f.hx, f.hy, o->rate_ms[i] });
             }
+        } else {
+            o->refs++;
+            ref = icon_ref(o);
         }
     } else o = nullptr;
     pthread_mutex_unlock(&icons_lock);
@@ -1028,8 +1052,13 @@ bool tt_cursoricon_show(HCURSOR c, bool *blank, uint64_t *out_gen, int *out_w, i
     if (out_hy) *out_hy = hy;
     pthread_mutex_lock(&anim_lock);
     unsigned gen = anim_gen.fetch_add(1, std::memory_order_release) + 1;   /* any running animation stops */
-    if (j) j->gen = gen;
-    tt_wl_set_cursor_image(pm.data(), w, h, hx, hy);
+    if (j) {
+        j->gen = gen;
+        tt_wl_set_cursor_image(pm.data(), w, h, hx, hy);
+    } else if (!tt_wl_try_set_cached_cursor(v, obj_gen, w, h, hx, hy) && tt_wl_available()) {
+        pm = premultiplied(ref.get());
+        tt_wl_set_cursor_image_keyed(v, obj_gen, pm.data(), w, h, hx, hy);
+    }
     pthread_mutex_unlock(&anim_lock);
     if (j) {
         anim_steps.store(0, std::memory_order_relaxed);

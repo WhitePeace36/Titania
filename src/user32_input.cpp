@@ -52,7 +52,7 @@ void tt_user32::update_pointer_mode(void)
     prev_lock = pointer_locked;
     /* a new lock first: told the clip before it, the Wayland side made a confinement for one flush, which the
      * compositor may engage (and warp the pointer into) before the lock replaces it */
-    if (lock && !prev_lock) pointer_locked = true;
+    if (lock && !prev_lock) { pointer_locked = true; locked_moved = false; }
     pthread_mutex_unlock(&input_state_lock);
     if (lock && !prev_lock) tt_wl_pointer_lock(true);
     /* the clip confines the pointer to the active window's surface; while locked the Wayland side keeps only the lock.
@@ -74,28 +74,39 @@ void tt_user32::update_pointer_mode(void)
         if (lock != prev_lock || confine_changed)
             log_pointer_mode("update_pointer_mode", prev_lock, lock, confine, hidden, ca, pinned, warp_lock, di, act);
     }
-    bool need_unlock = false;
+    bool need_unlock = false, moved = false;
     POINT cur = {};
     if (!lock) {
         pthread_mutex_lock(&input_state_lock);
         need_unlock = pointer_locked;
+        moved = locked_moved;
         cur = cursor_pos;
         pthread_mutex_unlock(&input_state_lock);
     }
     if (need_unlock) {
         if (act && __atomic_load_n(&active_hwnd, __ATOMIC_RELAXED) == act) {
-            /* the virtual cursor moved with the user's motion while locked: the pointer comes back where
-             * the cursor is now (the lock hint, warped there on unlock), not where it was locked or last
-             * set. Unlocks the compositor makes (focus loss) never come here and warp nothing. */
-            tt_window *t = cursor_root(cur);
-            if (t && t->wl) { LONG ox, oy; surface_origin(t, &ox, &oy); tt_wl_warp_pointer(t->wl, (double)cur.x - ox, (double)cur.y - oy); }
+            /* Only warp on unlock when the virtual cursor actually moved while locked (or a
+             * SetCursorPos hint was already sent on the Wayland side); avoids spurious
+             * wp_pointer_warp_v1 + wl_display_sync + warp_swallow round-trips on SetCursor(NULL) -> SetCursor(h) swaps. */
+            if (moved) {
+                tt_window *t = cursor_root(cur);
+                if (t && t->wl) { LONG ox, oy; surface_origin(t, &ox, &oy); tt_wl_warp_pointer(t->wl, (double)cur.x - ox, (double)cur.y - oy); }
+            }
+            bool late_move = false;
             pthread_mutex_lock(&input_state_lock);
+            if (!moved && locked_moved) { late_move = true; cur = cursor_pos; }
             pointer_locked = false;
+            locked_moved = false;
             pthread_mutex_unlock(&input_state_lock);
+            if (late_move) {
+                tt_window *t = cursor_root(cur);
+                if (t && t->wl) { LONG ox, oy; surface_origin(t, &ox, &oy); tt_wl_warp_pointer(t->wl, (double)cur.x - ox, (double)cur.y - oy); }
+            }
             tt_wl_pointer_lock(false);
         } else {
             pthread_mutex_lock(&input_state_lock);
             pointer_locked = false;
+            locked_moved = false;
             pthread_mutex_unlock(&input_state_lock);
             tt_wl_pointer_unlock_nowarp();
         }
@@ -341,6 +352,7 @@ WINAPI BOOL tt_user32::tt_SetCursorPos(int x, int y)
     if (!pointer_locked && hidden && act) {
         lock_from_warp = true;
         pointer_locked = true;
+        locked_moved = false;
         do_lock = true;
         ca = clip_active;
         di = dinput_exclusive_mouse;

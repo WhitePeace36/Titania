@@ -313,6 +313,7 @@ void OffsetRect_(RECT *r, int dx, int dy);
 void overlay_uncover(tt_window *ov);
 extern __thread uint32_t paint_seq;
 extern bool pointer_locked;
+extern bool locked_moved;
 extern bool lock_from_warp;
 void update_pointer_mode(void);   /* the pointer lock and ClipCursor confinement the cursor, the clip and the active window ask for */
 bool pointer_message(UINT m, WPARAM wp, LPARAM lp);
@@ -440,6 +441,15 @@ extern bool clip_active;
 extern uint64_t raw_mouse_rt, raw_kbd_rt;
 void frame_insets(DWORD style, DWORD exstyle, RECT *ins);
 void frame_insets(const tt_window *w, RECT *ins);
+struct base_defprocs_t {
+    uintptr_t nt_lo, nt_size;
+    uintptr_t u32_lo, u32_size;
+    const void *ansi[5];   /* DefWindowProcA, DefDlgProcA, DefMDIChildProcA, NtdllDefWindowProc_A, NtdllDialogWndProc_A */
+    const void *wide[5];   /* DefWindowProcW, DefDlgProcW, DefMDIChildProcW, NtdllDefWindowProc_W, NtdllDialogWndProc_W */
+    int state;             /* 0: uninit, 1: partial, 2: both ntdll and user32 cached */
+};
+extern base_defprocs_t base_defprocs;
+__attribute__((noinline)) void base_defprocs_init(void);
 } // namespace tt_user32
 using namespace tt_user32;
 
@@ -482,7 +492,18 @@ static inline tt_window *window_get_inline(HWND h)
 }
 #define tt_window_get(h) window_get_inline(h)
 extern "C" char __executable_start[], etext[];
-static inline bool runtime_proc(const void *p) { return (const char *)p >= __executable_start && (const char *)p < etext; }
+static inline bool runtime_proc_elf(const void *p) { return (const char *)p >= __executable_start && (const char *)p < etext; }
+static inline bool runtime_proc(const void *p)
+{
+    if (runtime_proc_elf(p)) return true;
+    if (__builtin_expect(__atomic_load_n(&base_defprocs.state, __ATOMIC_ACQUIRE) < 2, 0)) base_defprocs_init();
+    uintptr_t a = (uintptr_t)p;
+    uintptr_t ns = __atomic_load_n(&base_defprocs.nt_size, __ATOMIC_ACQUIRE);
+    if (ns && a - base_defprocs.nt_lo < ns) return true;
+    uintptr_t us = __atomic_load_n(&base_defprocs.u32_size, __ATOMIC_ACQUIRE);
+    if (us && a - base_defprocs.u32_lo < us) return true;
+    return false;
+}
 static inline bool is_char_msg(UINT m) { return m == WM_CHAR || m == 0x0103 /* WM_DEADCHAR */ || m == WM_SYSCHAR || m == 0x0107 /* WM_SYSDEADCHAR */; }
 static constexpr bool xlate_msg_c(UINT m)
 {

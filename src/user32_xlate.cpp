@@ -20,10 +20,62 @@ bool tt_user32::value_char_msg(UINT m) { return is_char_msg(m) || m == 0x0286 ||
  * their code reads), whatever kind a caller takes them to be (review 99 M3: a raw control procedure
  * from GetClassLongPtr/GetClassInfo, or one set back by SetWindowLongPtrA, got text of the caller's
  * kind; DefDlgProcA/DefMDIChildProcA as class procedures got UTF-16 characters for ANSI code) */
+tt_user32::base_defprocs_t tt_user32::base_defprocs;
+static pthread_mutex_t defprocs_lock = PTHREAD_MUTEX_INITIALIZER;
+/* GetProcAddress and IAT imports for base DLLs (ntdll, user32) can resolve to in-image .text thunks
+ * rather than raw host ELF pointers inside [__executable_start, etext). Cache those thunk addresses
+ * once per module so runtime_proc() and runtime_takes_unicode() recognize DefWindowProc/DefDlgProc/
+ * DefMDIChildProc and NtdllDefWindowProc/NtdllDialogWndProc A/W identically to Windows on both x64 and i386. */
+__attribute__((noinline)) void tt_user32::base_defprocs_init(void)
+{
+    pthread_mutex_lock(&defprocs_lock);
+    if (base_defprocs.state >= 2) { pthread_mutex_unlock(&defprocs_lock); return; }
+    bool has_teb = tt_thread_has_teb();
+    DWORD saved_err = has_teb ? tt_get_last_error() : 0;
+    typedef void *(WINAPI *gpa_t)(HMODULE, LPCSTR);
+    gpa_t gpa = (gpa_t)tt_builtin_lookup("kernel32", "GetProcAddress");
+    if (gpa) {
+        if (!base_defprocs.nt_size) {
+            if (tt_module *nt = tt_find_module_by_name("ntdll.dll")) {
+                HMODULE h = (HMODULE)nt->base;
+                base_defprocs.ansi[3] = gpa(h, "NtdllDefWindowProc_A");
+                base_defprocs.ansi[4] = gpa(h, "NtdllDialogWndProc_A");
+                base_defprocs.wide[3] = gpa(h, "NtdllDefWindowProc_W");
+                base_defprocs.wide[4] = gpa(h, "NtdllDialogWndProc_W");
+                base_defprocs.nt_lo = (uintptr_t)nt->base;
+                __atomic_store_n(&base_defprocs.nt_size, nt->size, __ATOMIC_RELEASE);
+            }
+        }
+        if (!base_defprocs.u32_size) {
+            if (tt_module *u32 = tt_find_module_by_name("user32.dll")) {
+                HMODULE h = (HMODULE)u32->base;
+                base_defprocs.ansi[0] = gpa(h, "DefWindowProcA");
+                base_defprocs.ansi[1] = gpa(h, "DefDlgProcA");
+                base_defprocs.ansi[2] = gpa(h, "DefMDIChildProcA");
+                base_defprocs.wide[0] = gpa(h, "DefWindowProcW");
+                base_defprocs.wide[1] = gpa(h, "DefDlgProcW");
+                base_defprocs.wide[2] = gpa(h, "DefMDIChildProcW");
+                base_defprocs.u32_lo = (uintptr_t)u32->base;
+                __atomic_store_n(&base_defprocs.u32_size, u32->size, __ATOMIC_RELEASE);
+            }
+        }
+        if (base_defprocs.nt_size && base_defprocs.u32_size)
+            __atomic_store_n(&base_defprocs.state, 2, __ATOMIC_RELEASE);
+        else if (base_defprocs.nt_size || base_defprocs.u32_size)
+            __atomic_store_n(&base_defprocs.state, 1, __ATOMIC_RELEASE);
+    }
+    if (has_teb) tt_set_last_error(saved_err);
+    pthread_mutex_unlock(&defprocs_lock);
+}
 __attribute__((noinline)) bool tt_user32::runtime_takes_unicode(const tt_window *w, const void *p, bool unicode, UINT m)
 {
     if (p == (const void *)tt_DefWindowProcA || p == tt_defdlgproc_a || p == tt_defmdichildproc_a) return false;
     if (p == (const void *)tt_DefWindowProcW || p == tt_defdlgproc_w || p == tt_defmdichildproc_w) return true;
+    if (!runtime_proc_elf(p)) {
+        for (const void *a : base_defprocs.ansi) if (a && p == a) return false;
+        for (const void *u : base_defprocs.wide) if (u && p == u) return true;
+        return unicode;
+    }
     return value_char_msg(m) || m == 0x0087 /* WM_GETDLGCODE: the MSG's character */ || (w ? w->unicode : unicode);
 }
 static WCHAR acp_char(const char *b, int n)

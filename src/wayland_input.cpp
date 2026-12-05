@@ -24,21 +24,32 @@ static int idc_to_shape(int idc)
     }
 }
 
-/* custom cursor images (src/cursoricon.cpp): a cursor surface with a premultiplied ARGB buffer.
- * Each wl_buffer stays alive until the compositor sends wl_buffer.release (destroying a committed
- * buffer before release violates the shm protocol); retired buffers self-destroy on release. */
+/* custom cursor images (src/cursoricon.cpp): a persistent cursor surface with a bounded LRU cache
+ * of premultiplied ARGB wl_buffers keyed by (HCURSOR, gen). Each wl_buffer stays alive until the
+ * compositor sends wl_buffer.release (destroying a committed buffer before release violates the shm
+ * protocol); retired buffers self-destroy on release. */
+static constexpr size_t CURSOR_CACHE_MAX = 32;
 struct cursor_buf {
     struct wl_buffer *buf;
-    bool busy;     /* committed to compositor, release not yet received */
-    bool retire;   /* replaced or cleared; destroy once !busy */
+    uintptr_t handle;  /* HCURSOR key (0 = uncached, e.g. animated cursor frame) */
+    uint64_t gen;      /* monotonic cursoricon gen (0 = uncached) */
+    int w, h;
+    uint64_t lru;      /* monotonic access counter for LRU eviction */
+    bool busy;         /* committed to compositor, release not yet received */
+    bool retire;       /* evicted/invalidated/replaced; destroy once !busy */
+    bool cached;       /* owned by ccur.cache[] */
 };
 static struct {
     struct wl_surface *surface;
     struct wp_viewport *viewport;
-    cursor_buf *buf;
+    cursor_buf *buf;           /* currently selected custom cursor buffer */
+    cursor_buf *attached_buf;  /* last wl_buffer attached to ccur.surface (NULL if none) */
     int w, h, hx, hy;
     bool on;
-    bool dirty;    /* buf not yet attached/committed to the current surface */
+    bool dirty;                /* need wl_surface_attach + damage on next apply_cursor */
+    uint64_t lru_seq;
+    cursor_buf *cache[CURSOR_CACHE_MAX];
+    size_t cache_n;
 } ccur;
 
 static void cursor_buf_release(void *d, struct wl_buffer *b)
@@ -55,15 +66,29 @@ static void cursor_buf_release(void *d, struct wl_buffer *b)
 }
 static const struct wl_buffer_listener cursor_buf_listener = { cursor_buf_release };
 
-/* under the lock */
-static void retire_cursor_buf(cursor_buf *cb)
+/* under the lock: mark cb retired and destroy immediately if the compositor is done with it */
+static bool retire_cursor_buf(cursor_buf *cb)
 {
-    if (!cb) return;
+    if (!cb) return false;
     cb->retire = true;
     if (!cb->busy) {
         wl_buffer_destroy(cb->buf);
         delete cb;
+        return true;
     }
+    return false;
+}
+/* under the lock: replace ccur.buf, retiring the old one only when it is not owned by ccur.cache */
+static bool set_active_cursor_buf(cursor_buf *cb)
+{
+    cursor_buf *old = ccur.buf;
+    if (old == cb) return false;
+    ccur.buf = cb;
+    if (old && !old->cached) {
+        if (ccur.attached_buf == old) { ccur.attached_buf = NULL; ccur.dirty = true; }
+        return retire_cursor_buf(old);
+    }
+    return false;
 }
 static void clear_cursor_shape(void)
 {
@@ -72,25 +97,38 @@ static void clear_cursor_shape(void)
         wl.cursor_dev = NULL;
     }
 }
-static void clear_cursor_surface(void)
+/* under the lock: full teardown of cursor surface, viewport, active buffer and cache */
+void tt_wl::clear_cursor_cache(void)
 {
     if (ccur.viewport) { wp_viewport_destroy(ccur.viewport); ccur.viewport = NULL; }
     if (ccur.surface) { wl_surface_destroy(ccur.surface); ccur.surface = NULL; }
-    retire_cursor_buf(ccur.buf);
-    ccur.buf = NULL;
+    ccur.attached_buf = NULL;
     ccur.dirty = false;
+    cursor_buf *active = ccur.buf;
+    ccur.buf = NULL;
+    for (size_t i = 0; i < ccur.cache_n; i++) {
+        cursor_buf *cb = ccur.cache[i];
+        cb->cached = false;
+        if (cb == active) active = NULL;
+        retire_cursor_buf(cb);
+    }
+    ccur.cache_n = 0;
+    if (active) retire_cursor_buf(active);
 }
 
 /* under the lock: apply the current cursor (custom image, hidden, or system shape) to wl.pointer.
  * Custom cursors assign the cursor role (wl_pointer.set_cursor) BEFORE committing ccur.surface,
  * clear wp_cursor_shape_device_v1 so shape state never fights the custom surface, and always commit
- * ccur.surface afterwards (including on ptr_enter and pointer unlock). */
+ * ccur.surface afterwards (including on ptr_enter and pointer unlock). ccur.surface and ccur.viewport
+ * stay alive across cursor updates so rapid SetCursor(NULL) <-> SetCursor(hCustom) swaps avoid
+ * surface/viewport churn and SHM reallocation. */
 static void apply_cursor(void)
 {
     if (!wl.pointer || !wl.pointer_focus || !wl.pointer_serial) return;
     if (ccur.on && ccur.buf) {
         if (!ccur.surface && wl.compositor) {
             ccur.surface = wl_compositor_create_surface(wl.compositor);
+            ccur.attached_buf = NULL;
             ccur.dirty = true;
         }
         if (!ccur.surface) return;
@@ -116,11 +154,12 @@ static void apply_cursor(void)
         }
         wl_pointer_set_cursor(wl.pointer, wl.pointer_serial, ccur.surface, shx, shy);
         clear_cursor_shape();
-        if (ccur.dirty) {
+        if (ccur.dirty || ccur.attached_buf != ccur.buf) {
             wl_surface_attach(ccur.surface, ccur.buf->buf, 0, 0);
             if (sver >= 4) wl_surface_damage_buffer(ccur.surface, 0, 0, ccur.w, ccur.h);
             else wl_surface_damage(ccur.surface, 0, 0, dw, dh);
             ccur.buf->busy = true;
+            ccur.attached_buf = ccur.buf;
             ccur.dirty = false;
         }
         if (sver >= 3) wl_surface_set_buffer_scale(ccur.surface, bscale);
@@ -129,13 +168,13 @@ static void apply_cursor(void)
     } else if (wl.cursor_idc == 0) {
         wl_pointer_set_cursor(wl.pointer, wl.pointer_serial, NULL, 0, 0);
         clear_cursor_shape();
-        clear_cursor_surface();
+        set_active_cursor_buf(NULL);
     } else {
         if (wl.cursor_mgr) {
             if (!wl.cursor_dev) wl.cursor_dev = wp_cursor_shape_manager_v1_get_pointer(wl.cursor_mgr, wl.pointer);
             if (wl.cursor_dev) {
                 wp_cursor_shape_device_v1_set_shape(wl.cursor_dev, wl.pointer_serial, idc_to_shape(wl.cursor_idc));
-                clear_cursor_surface();
+                set_active_cursor_buf(NULL);
             }
         }
         /* without cursor-shape-v1 the compositor keeps its last cursor for system cursors */
@@ -150,17 +189,68 @@ void tt_wl::cursor_scale_changed(void)
 void tt_wl_set_cursor_shape(int idc)
 {
     tt_wl_lock();
-    if (wl.cursor_idc != idc || ccur.on) {
+    bool changed = wl.cursor_idc != idc || ccur.on;
+    if (changed) {
         wl.cursor_idc = idc;
         ccur.on = false;
+        set_active_cursor_buf(NULL);
         apply_cursor();
-        if ((!wl.pointer || !wl.pointer_focus || !wl.pointer_serial) && (idc == 0 || wl.cursor_mgr))
-            clear_cursor_surface();
     }
     tt_wl_unlock();
-    flush();
+    if (changed) flush();
 }
-void tt_wl_set_cursor_image(const uint32_t *premul, int w, int h, int hx, int hy)
+
+bool tt_wl_try_set_cached_cursor(uintptr_t handle, uint64_t gen, int w, int h, int hx, int hy)
+{
+    if (!tt_wl_available() || !handle || !gen || w <= 0 || h <= 0) return false;
+    tt_wl_lock();
+    cursor_buf *hit = NULL;
+    for (size_t i = 0; i < ccur.cache_n; i++) {
+        cursor_buf *cb = ccur.cache[i];
+        if (cb->handle == handle && cb->gen == gen && cb->w == w && cb->h == h) {
+            hit = cb;
+            break;
+        }
+    }
+    if (!hit) {
+        tt_wl_unlock();
+        return false;
+    }
+    hit->lru = ++ccur.lru_seq;
+    set_active_cursor_buf(hit);
+    ccur.w = w; ccur.h = h;
+    ccur.hx = hx; ccur.hy = hy;
+    ccur.on = true;
+    ccur.dirty = (ccur.attached_buf != hit);
+    wl.cursor_idc = -1;
+    apply_cursor();
+    tt_wl_unlock();
+    flush();
+    return true;
+}
+
+void tt_wl_invalidate_cursor_cache(uintptr_t handle, uint64_t gen)
+{
+    if (!tt_wl_available() || !handle || !gen) return;
+    bool destroyed = false;
+    tt_wl_lock();
+    for (size_t i = 0; i < ccur.cache_n; i++) {
+        cursor_buf *cb = ccur.cache[i];
+        if (cb->handle == handle && cb->gen == gen) {
+            ccur.cache[i] = ccur.cache[--ccur.cache_n];
+            cb->cached = false;
+            if (ccur.buf != cb) {
+                if (ccur.attached_buf == cb) { ccur.attached_buf = NULL; ccur.dirty = true; }
+                destroyed = retire_cursor_buf(cb);
+            }
+            break;
+        }
+    }
+    tt_wl_unlock();
+    if (destroyed) flush();
+}
+
+void tt_wl_set_cursor_image_keyed(uintptr_t handle, uint64_t gen, const uint32_t *premul, int w, int h, int hx, int hy)
 {
     if (!tt_wl_available() || !premul || w <= 0 || h <= 0 || w > 4096 || h > 4096) return;
     size_t stride = (size_t)w * 4, size = stride * (size_t)h;
@@ -174,18 +264,58 @@ void tt_wl_set_cursor_image(const uint32_t *premul, int w, int h, int hx, int hy
     munmap(map, size);
     tt_wl_lock();
     if (wl.shm && wl.compositor) {
-        struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)size);
-        struct wl_buffer *b = pool ? wl_shm_pool_create_buffer(pool, 0, w, h, (int32_t)stride, WL_SHM_FORMAT_ARGB8888) : NULL;
-        if (pool) wl_shm_pool_destroy(pool);
-        if (b) {
-            cursor_buf *cb = new cursor_buf{ b, false, false };
-            wl_buffer_add_listener(b, &cursor_buf_listener, cb);
-            retire_cursor_buf(ccur.buf);
-            ccur.buf = cb;
+        cursor_buf *cb = NULL;
+        bool want_cache = handle != 0 && gen != 0;
+        if (want_cache) {
+            for (size_t i = 0; i < ccur.cache_n; i++) {
+                if (ccur.cache[i]->handle == handle && ccur.cache[i]->gen == gen &&
+                    ccur.cache[i]->w == w && ccur.cache[i]->h == h) {
+                    cb = ccur.cache[i];
+                    cb->lru = ++ccur.lru_seq;
+                    break;
+                }
+            }
+        }
+        if (!cb) {
+            struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)size);
+            struct wl_buffer *b = pool ? wl_shm_pool_create_buffer(pool, 0, w, h, (int32_t)stride, WL_SHM_FORMAT_ARGB8888) : NULL;
+            if (pool) wl_shm_pool_destroy(pool);
+            if (b) {
+                cb = new cursor_buf{ b, handle, gen, w, h, ++ccur.lru_seq, false, false, false };
+                wl_buffer_add_listener(b, &cursor_buf_listener, cb);
+                if (want_cache) {
+                    if (ccur.cache_n >= CURSOR_CACHE_MAX) {
+                        /* Evict the least-recently-used non-active cached buffer, preferring !busy */
+                        size_t ev = CURSOR_CACHE_MAX;
+                        for (size_t i = 0; i < ccur.cache_n; i++) {
+                            cursor_buf *e = ccur.cache[i];
+                            if (e == ccur.buf) continue;
+                            if (ev == CURSOR_CACHE_MAX ||
+                                (!e->busy && ccur.cache[ev]->busy) ||
+                                (e->busy == ccur.cache[ev]->busy && e->lru < ccur.cache[ev]->lru))
+                                ev = i;
+                        }
+                        if (ev < ccur.cache_n) {
+                            cursor_buf *victim = ccur.cache[ev];
+                            ccur.cache[ev] = ccur.cache[--ccur.cache_n];
+                            victim->cached = false;
+                            if (ccur.attached_buf == victim) { ccur.attached_buf = NULL; ccur.dirty = true; }
+                            retire_cursor_buf(victim);
+                        }
+                    }
+                    if (ccur.cache_n < CURSOR_CACHE_MAX) {
+                        ccur.cache[ccur.cache_n++] = cb;
+                        cb->cached = true;
+                    }
+                }
+            }
+        }
+        if (cb) {
+            set_active_cursor_buf(cb);
             ccur.w = w; ccur.h = h;
             ccur.hx = hx; ccur.hy = hy;
             ccur.on = true;
-            ccur.dirty = true;
+            ccur.dirty = (ccur.attached_buf != cb);
             wl.cursor_idc = -1;
             apply_cursor();
         }
@@ -193,6 +323,10 @@ void tt_wl_set_cursor_image(const uint32_t *premul, int w, int h, int hx, int hy
     tt_wl_unlock();
     close(fd);
     flush();
+}
+void tt_wl_set_cursor_image(const uint32_t *premul, int w, int h, int hx, int hy)
+{
+    tt_wl_set_cursor_image_keyed(0, 0, premul, w, h, hx, hy);
 }
 
 static void locked_locked(void *d, struct zwp_locked_pointer_v1 *l) {}
@@ -471,9 +605,91 @@ void tt_wl::grab_end(void)
  * it set when the relative part was dispatched after the lock (bug, topic 108). Frames need wl_pointer v5. */
 static bool frame_abs_seen;
 static unsigned rel_delay_ms;   /* test hook: the event thread waits this long before each relative motion */
-static void abs_seen(struct wl_pointer *p) { if (wl_pointer_get_version(p) >= 5) frame_abs_seen = true; }
+/* Batched pointer frame state (event-thread only): accumulates ptr_motion, rel_motion, and
+ * ptr_axis* until wl_pointer.frame (matching the Wayland wl_pointer v5+ spec), flushing cleanly
+ * on ptr_button, ptr_leave, ptr_enter, or wl_pointer version < 5. */
+static struct {
+    bool has_motion;
+    tt_window *motion_win;
+    double ax, ay;
+    bool has_rel;
+    double rdx, rdy, rudx, rudy;
+    bool has_axis120[2];
+    int axis_v120[2];
+    bool axis_have120;
+    bool has_axis_legacy[2];
+    double axis_legacy[2];
+    tt_window *axis_win;
+} pframe;
+
+static bool pointer_has_frame(struct wl_pointer *p)
+{
+    if (!p) p = wl.pointer;
+    return p && wl_pointer_get_version(p) >= 5;
+}
+static void abs_seen(struct wl_pointer *p) { if (pointer_has_frame(p)) frame_abs_seen = true; }
+
+static void flush_pointer_frame(bool end_of_frame)
+{
+    bool has_motion = pframe.has_motion;
+    tt_window *motion_win = pframe.motion_win;
+    double ax = pframe.ax, ay = pframe.ay;
+    bool has_rel = pframe.has_rel;
+    double rdx = pframe.rdx, rdy = pframe.rdy, rudx = pframe.rudx, rudy = pframe.rudy;
+    bool axis_have120 = pframe.axis_have120;
+    bool has_axis120[2] = { pframe.has_axis120[0], pframe.has_axis120[1] };
+    int axis_v120[2] = { pframe.axis_v120[0], pframe.axis_v120[1] };
+    bool has_axis_legacy[2] = { pframe.has_axis_legacy[0], pframe.has_axis_legacy[1] };
+    double axis_legacy[2] = { pframe.axis_legacy[0], pframe.axis_legacy[1] };
+    tt_window *axis_win = pframe.axis_win;
+
+    pframe.has_motion = false;
+    pframe.motion_win = NULL;
+    pframe.has_rel = false;
+    pframe.rdx = pframe.rdy = pframe.rudx = pframe.rudy = 0.0;
+    pframe.has_axis120[0] = pframe.has_axis120[1] = false;
+    pframe.axis_v120[0] = pframe.axis_v120[1] = 0;
+    pframe.has_axis_legacy[0] = pframe.has_axis_legacy[1] = false;
+    pframe.axis_legacy[0] = pframe.axis_legacy[1] = 0.0;
+    pframe.axis_win = NULL;
+    if (end_of_frame) pframe.axis_have120 = false;
+
+    if (has_motion && motion_win) {
+        tt_user_on_pointer_motion(motion_win, ax, ay);
+        abs_seen(NULL);
+    }
+    if (has_rel)
+        tt_user_on_pointer_relative(rdx, rdy, rudx, rudy, frame_abs_seen);
+    if (axis_win) {
+        for (int a = 0; a < 2; a++) {
+            int delta = 0;
+            if (axis_have120) {
+                if (has_axis120[a]) delta = a == WL_POINTER_AXIS_VERTICAL_SCROLL ? -axis_v120[a] : axis_v120[a];
+            } else if (has_axis_legacy[a]) {
+                delta = (int)((a == WL_POINTER_AXIS_VERTICAL_SCROLL ? -axis_legacy[a] : axis_legacy[a]) * 12);
+            }
+            if (delta) tt_user_on_pointer_axis(axis_win, a == WL_POINTER_AXIS_HORIZONTAL_SCROLL, delta);
+        }
+    }
+    if (end_of_frame) frame_abs_seen = false;
+}
+
+/* Called on event_thread right after wl_display_dispatch_pending(): some compositors emit
+ * zwp_relative_pointer_v1.relative_motion without a trailing wl_pointer.frame while locked. */
+void tt_wl::flush_pointer_rel(void)
+{
+    if (pframe.has_rel && !pframe.has_motion) {
+        double rdx = pframe.rdx, rdy = pframe.rdy, rudx = pframe.rudx, rudy = pframe.rudy;
+        pframe.has_rel = false;
+        pframe.rdx = pframe.rdy = pframe.rudx = pframe.rudy = 0.0;
+        tt_user_on_pointer_relative(rdx, rdy, rudx, rudy, frame_abs_seen);
+    }
+}
+
 static void ptr_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y)
 {
+    (void)d;
+    flush_pointer_frame(true);
     tt_wl_lock();
     tt_window *grab_win = NULL;
     if (wl.grab_ww && wl.grab_left) { grab_win = wl.grab_ww->win; wl.grab_ww = NULL; }
@@ -499,6 +715,8 @@ static void ptr_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_
 }
 static void ptr_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s)
 {
+    (void)d; (void)p; (void)serial;
+    flush_pointer_frame(true);
     tt_wl_lock();
     struct tt_wl_window *ww = surface_window(s);
     tt_window *win = ww ? ww->win : NULL;
@@ -512,17 +730,23 @@ static void ptr_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_
 }
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y)
 {
+    (void)d; (void)t;
     tt_wl_lock();
     struct tt_wl_window *ww = wl.pointer_focus;
     tt_window *win = ww ? ww->win : NULL;
     if (!ww || !win || wl.locked || warp_swallow(ww, x, y)) { tt_wl_unlock(); return; }
     double ax, ay; map_pointer(ww, x, y, &ax, &ay);
     tt_wl_unlock();
-    tt_user_on_pointer_motion(win, ax, ay);
-    abs_seen(p);
+    pframe.has_motion = true;
+    pframe.motion_win = win;
+    pframe.ax = ax;
+    pframe.ay = ay;
+    if (!pointer_has_frame(p)) flush_pointer_frame(true);
 }
 void tt_wl::ptr_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t button, uint32_t state)
 {
+    (void)d; (void)t;
+    if (p) flush_pointer_frame(false);
     bool pressed = state == WL_POINTER_BUTTON_STATE_PRESSED;
     if (!pressed) drag_refused();
     tt_wl_lock();
@@ -536,33 +760,40 @@ void tt_wl::ptr_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t 
     if (end_grab) grab_end();   /* the compositor did not take the drag (or gave it back) */
     if (win) tt_user_on_pointer_button(win, button, pressed);
 }
-static int axis_acc[2];
-static bool axis_have120;
 static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t value)
 {
-    if (axis_have120) return;
+    (void)d; (void)t;
+    if (axis > 1) return;
     /* fallback for compositors without value120: 10 units ~= one notch */
     tt_wl_lock();
     struct tt_wl_window *ww = wl.pointer_focus;
     tt_window *win = ww ? ww->win : NULL;
     tt_wl_unlock();
-    if (win) tt_user_on_pointer_axis(win, axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL, (int)(-wl_fixed_to_double(value) * 12));
+    if (!win) return;
+    pframe.axis_legacy[axis] += wl_fixed_to_double(value);
+    pframe.has_axis_legacy[axis] = true;
+    pframe.axis_win = win;
+    if (!pointer_has_frame(p)) flush_pointer_frame(true);
 }
-static void ptr_frame(void *d, struct wl_pointer *p) { axis_have120 = false; frame_abs_seen = false; }
+static void ptr_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; flush_pointer_frame(true); }
 static void ptr_axis_source(void *d, struct wl_pointer *p, uint32_t s) {}
 static void ptr_axis_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t a) {}
 static void ptr_axis_discrete(void *d, struct wl_pointer *p, uint32_t a, int32_t v) {}
 static void ptr_axis_value120(void *d, struct wl_pointer *p, uint32_t axis, int32_t v120)
 {
+    (void)d;
     /* value120 maps 1:1 to WHEEL_DELTA (120 per notch); Wayland down = positive, Win32 down = negative */
-    axis_have120 = true;
+    pframe.axis_have120 = true;
     if (axis > 1) return;
     tt_wl_lock();
     struct tt_wl_window *ww = wl.pointer_focus;
     tt_window *win = ww ? ww->win : NULL;
     tt_wl_unlock();
-    axis_acc[axis] += v120;
-    if (win && axis_acc[axis]) { tt_user_on_pointer_axis(win, axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL, axis == WL_POINTER_AXIS_VERTICAL_SCROLL ? -axis_acc[axis] : axis_acc[axis]); axis_acc[axis] = 0; }
+    if (!win) return;
+    pframe.axis_v120[axis] += v120;
+    pframe.has_axis120[axis] = true;
+    pframe.axis_win = win;
+    if (!pointer_has_frame(p)) flush_pointer_frame(true);
 }
 static void ptr_axis_rel_dir(void *d, struct wl_pointer *p, uint32_t a, uint32_t dir) {}
 const struct wl_pointer_listener tt_wl::pointer_listener = {
@@ -571,8 +802,14 @@ const struct wl_pointer_listener tt_wl::pointer_listener = {
 
 static void rel_motion(void *d, struct zwp_relative_pointer_v1 *r, uint32_t hi, uint32_t lo, wl_fixed_t dx, wl_fixed_t dy, wl_fixed_t udx, wl_fixed_t udy)
 {
+    (void)d; (void)r; (void)hi; (void)lo;
     if (unsigned ms = __atomic_load_n(&rel_delay_ms, __ATOMIC_RELAXED)) usleep(ms * 1000);
-    tt_user_on_pointer_relative(wl_fixed_to_double(dx), wl_fixed_to_double(dy), wl_fixed_to_double(udx), wl_fixed_to_double(udy), frame_abs_seen);
+    pframe.has_rel = true;
+    pframe.rdx += wl_fixed_to_double(dx);
+    pframe.rdy += wl_fixed_to_double(dy);
+    pframe.rudx += wl_fixed_to_double(udx);
+    pframe.rudy += wl_fixed_to_double(udy);
+    if (!pointer_has_frame(NULL)) flush_pointer_frame(true);
 }
 void tt_wl_test_rel_delay(unsigned ms) { __atomic_store_n(&rel_delay_ms, ms, __ATOMIC_RELAXED); }
 const struct zwp_relative_pointer_v1_listener tt_wl::relptr_listener = { rel_motion };

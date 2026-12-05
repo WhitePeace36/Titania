@@ -492,6 +492,7 @@ void tt_user_on_focus(tt_window *w, bool focused)
             pthread_mutex_lock(&input_state_lock);
             lock_from_warp = false;
             pointer_locked = false;
+            locked_moved = false;
             pthread_mutex_unlock(&input_state_lock);
             tt_wl_pointer_unlock_nowarp();
             tt_wnf_foreground(false);
@@ -924,6 +925,7 @@ WPARAM tt_user32::mouse_keys(void)
     return k;
 }
 bool tt_user32::pointer_locked;
+bool tt_user32::locked_moved;
 
 /* caller holds input_state_lock */
 void tt_user32::clamp_clip(void)
@@ -994,9 +996,11 @@ void tt_user_on_pointer_relative(double dx, double dy, double udx, double udy, b
         pthread_mutex_lock(&input_state_lock);
         if (pointer_locked && pointer_window) {
             /* virtual cursor for games that warp the pointer (mouse-look) */
+            POINT old = cursor_pos;
             vcur_x += dx; vcur_y += dy;
             clamp_clip();
             cursor_pos.x = (LONG)vcur_x; cursor_pos.y = (LONG)vcur_y;
+            if (cursor_pos.x != old.x || cursor_pos.y != old.y) locked_moved = true;
             pw = pointer_window;
         }
         pthread_mutex_unlock(&input_state_lock);
