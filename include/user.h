@@ -226,7 +226,9 @@ int   tt_wl_test_activate(struct tt_wl_window *ww, int what);
 void  tt_wl_get_client_size(struct tt_wl_window *ww, int *w, int *h);
 void  tt_wl_set_content_offset(struct tt_wl_window *ww, int x, int y);   /* the client area's place in the surface */
 bool  tt_wl_has_tearing_control(void);
-bool  tt_wl_content_frame(struct tt_wl_window *ww, uint32_t *flag);   /* frame callback on the content surface (OpenGL pacing) */
+bool  tt_wl_is_shown(struct tt_wl_window *ww);                        /* true while toplevel is mapped & configured */
+bool  tt_wl_content_frame(struct tt_wl_window *ww, uint32_t *seq);    /* frame callback on the content surface (OpenGL pacing) */
+bool  tt_wl_toplevel_frame(struct tt_wl_window *ww, uint32_t *seq);   /* frame callback + empty commit on toplevel surface (interval >= 2 pacing) */
 void *tt_wl_display(void);
 void  tt_wl_set_alpha(struct tt_wl_window *ww, bool on);   /* layered windows with per-pixel alpha */
 /* layered windows / window regions (wayland.cpp): constant alpha 0-255, colour key (COLORREF, ~0u: none),

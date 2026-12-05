@@ -765,29 +765,51 @@ void *tt_wl_test_top_content(struct tt_wl_window *ww)
     return s;
 }
 
-/* OpenGL frame pacing: a frame callback on the content subsurface, requested before the commit
- * eglSwapBuffers makes. *flag becomes 1 (futex-woken) when the compositor wants the next frame.
- * `flag` must stay valid until then (opengl.cpp never frees its surface records). */
+bool tt_wl_is_shown(struct tt_wl_window *ww)
+{
+    if (!ww || !wl.ok) return false;
+    tt_wl_lock();
+    bool on = ww->shown && ww->configured && ww->surface != NULL;
+    tt_wl_unlock();
+    return on;
+}
+
+/* OpenGL frame pacing: a frame callback on the content subsurface (or toplevel surface for
+ * interval >= 2 extra vblanks). *seq is atomically incremented and futex-woken on callback.
+ * `seq` must stay valid until then (opengl.cpp never frees its surface records). */
 static void content_frame_done(void *data, struct wl_callback *cb, uint32_t t)
 {
     (void)t;
     uint32_t *f = (uint32_t *)data;
-    __atomic_store_n(f, 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(f, 1, __ATOMIC_RELEASE);
     syscall(SYS_futex, f, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
     wl_callback_destroy(cb);
 }
 static const struct wl_callback_listener content_frame_listener = { content_frame_done };
-bool tt_wl_content_frame(struct tt_wl_window *ww, uint32_t *flag)
+bool tt_wl_content_frame(struct tt_wl_window *ww, uint32_t *seq)
 {
     if (!ww || !wl.ok) return false;
     tt_wl_lock();
-    bool ok = ww->vk_surface != NULL;
+    bool ok = ww->shown && ww->configured && ww->vk_surface != NULL;
     if (ok) {
-        __atomic_store_n(flag, 0, __ATOMIC_RELEASE);
         struct wl_callback *cb = wl_surface_frame(ww->vk_surface);
-        wl_callback_add_listener(cb, &content_frame_listener, flag);
+        wl_callback_add_listener(cb, &content_frame_listener, seq);
     }
     tt_wl_unlock();
+    return ok;
+}
+bool tt_wl_toplevel_frame(struct tt_wl_window *ww, uint32_t *seq)
+{
+    if (!ww || !wl.ok) return false;
+    tt_wl_lock();
+    bool ok = ww->shown && ww->configured && ww->surface != NULL;
+    if (ok) {
+        struct wl_callback *cb = wl_surface_frame(ww->surface);
+        wl_callback_add_listener(cb, &content_frame_listener, seq);
+        wl_surface_commit(ww->surface);
+    }
+    tt_wl_unlock();
+    if (ok) flush();
     return ok;
 }
 
