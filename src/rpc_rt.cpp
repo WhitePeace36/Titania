@@ -118,7 +118,7 @@ struct Binding {
 };
 Binding *binding_of(void *h)
 {
-    if (!h || ((uintptr_t)h & (alignof(Binding) - 1))) return nullptr;
+    if ((uintptr_t)h < 0x10000 || ((uintptr_t)h & (alignof(Binding) - 1))) return nullptr;
     Binding *b = (Binding *)h;
     if (b->magic != 0x42435052) return nullptr;
     return b;
@@ -580,7 +580,7 @@ DWORD tt_rpc_send_receive(void *handle, RPC_MESSAGE_ *msg, DWORD *fault)
 /* client context handles */
 struct CCtx { uint32_t magic; Binding *b; uint32_t attr; GUID uuid; };
 constexpr uint32_t CCTX_MAGIC = 0x58544343;   /* 'CCTX' */
-static CCtx *cctx_of(void *p) { if (!p || ((uintptr_t)p & (alignof(CCtx) - 1))) return nullptr; CCtx *c = (CCtx *)p; return c->magic == CCTX_MAGIC ? c : nullptr; }
+static CCtx *cctx_of(void *p) { if ((uintptr_t)p < 0x10000 || ((uintptr_t)p & (alignof(CCtx) - 1))) return nullptr; CCtx *c = (CCtx *)p; return c->magic == CCTX_MAGIC ? c : nullptr; }
 void tt_rpc_cctx_marshal(void *ctx, uint8_t *wire)
 {
     memset(wire, 0, 20);

@@ -404,9 +404,9 @@ void tt_gdi::bitmap_to32(const gdi_bitmap *b, int x, int y, int w, int h, uint32
         const uint8_t *row = b->top + (long)(y + r) * b->pitch;
         uint32_t *o = out + (long)r * opitch;
         switch (b->bpp) {
-        case 32: memcpy(o, (const uint32_t *)row + x, (size_t)w * 4); break;
+        case 32: memcpy(o, row + (long)x * 4, (size_t)w * 4); break;
         case 24: { const uint8_t *s = row + (long)x * 3; for (int c = 0; c < w; c++, s += 3) o[c] = s[0] | s[1] << 8 | (uint32_t)s[2] << 16; break; }
-        case 16: { const uint16_t *s = (const uint16_t *)row + x; for (int c = 0; c < w; c++) o[c] = lut[s[c]]; break; }
+        case 16: { const uint8_t *s = row + (long)x * 2; for (int c = 0; c < w; c++, s += 2) { uint16_t px; memcpy(&px, s, 2); o[c] = lut[px]; } break; }
         case 8: { const uint8_t *s = row + x; for (int c = 0; c < w; c++) o[c] = b->pal[s[c]]; break; }
         case 4: for (int c = 0; c < w; c++) { int xx = x + c; o[c] = b->pal[(row[xx / 2] >> (xx & 1 ? 0 : 4)) & 15]; } break;
         case 1: for (int c = 0; c < w; c++) { int xx = x + c; o[c] = b->pal[(row[xx / 8] >> (7 - (xx & 7))) & 1]; } break;
@@ -421,12 +421,12 @@ void tt_gdi::bitmap_from32(gdi_bitmap *b, int x, int y, int w, int h, const uint
         uint8_t *row = b->top + (long)(y + r) * b->pitch;
         const uint32_t *s = in + (long)r * ipitch;
         switch (b->bpp) {
-        case 32: memcpy((uint32_t *)row + x, s, (size_t)w * 4); continue;
+        case 32: memcpy(row + (long)x * 4, s, (size_t)w * 4); continue;
         case 24: { uint8_t *d = row + (long)x * 3; for (int c = 0; c < w; c++, d += 3) { uint32_t p = s[c]; d[0] = (uint8_t)p; d[1] = (uint8_t)(p >> 8); d[2] = (uint8_t)(p >> 16); } continue; }
         case 16: {
-            uint16_t *d = (uint16_t *)row + x;
-            if (r565) for (int c = 0; c < w; c++) { uint32_t p = s[c]; d[c] = (uint16_t)(((p >> 19) & 31) << 11 | ((p >> 10) & 63) << 5 | ((p >> 3) & 31)); }
-            else for (int c = 0; c < w; c++) { uint32_t p = s[c]; d[c] = (uint16_t)(((p >> 19) & 31) << 10 | ((p >> 11) & 31) << 5 | ((p >> 3) & 31)); }
+            uint8_t *d = row + (long)x * 2;
+            if (r565) for (int c = 0; c < w; c++, d += 2) { uint32_t p = s[c]; uint16_t px = (uint16_t)(((p >> 19) & 31) << 11 | ((p >> 10) & 63) << 5 | ((p >> 3) & 31)); memcpy(d, &px, 2); }
+            else for (int c = 0; c < w; c++, d += 2) { uint32_t p = s[c]; uint16_t px = (uint16_t)(((p >> 19) & 31) << 10 | ((p >> 11) & 31) << 5 | ((p >> 3) & 31)); memcpy(d, &px, 2); }
             continue;
         }
         }

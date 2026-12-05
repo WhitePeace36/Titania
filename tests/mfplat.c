@@ -836,7 +836,46 @@ static void test_format_bounds(void)
             CHECK(IMFMediaType_GetItem(mt16, &MF_MT_USER_DATA, NULL) == MF_E_ATTRIBUTENOTFOUND);
             IMFMediaType_Release(mt16);
         }
+        IMFAudioMediaType *at16 = NULL;
+        CHECK(MFCreateAudioMediaType(w16, &at16) == S_OK);
+        if (at16) {
+            CHECK(IMFAudioMediaType_GetItem(at16, &MF_MT_USER_DATA, NULL) == MF_E_ATTRIBUTENOTFOUND);
+            IMFAudioMediaType_Release(at16);
+        }
         VirtualFree(page, 0, MEM_RELEASE);
+    }
+    /* 1-byte-aligned and 2-mod-4-aligned WAVEFORMATEXTENSIBLE (packed wire/RIFF buffers) */
+    {
+        WAVEFORMATEXTENSIBLE ext = {
+            { WAVE_FORMAT_EXTENSIBLE, 6, 48000, 48000 * 24, 24, 32, 22 },
+            { 24 }, 0x3F, { 0 }
+        };
+        ext.SubFormat = MFAudioFormat_Float;
+        _Alignas(8) BYTE buf[sizeof ext + 8];
+        for (size_t off = 1; off <= 2; off++) {
+            memset(buf, 0, sizeof buf);
+            memcpy(buf + off, &ext, sizeof ext);
+            IMFMediaType *mt = NULL;
+            CHECK(MFCreateMediaType(&mt) == S_OK);
+            if (mt) {
+                CHECK(MFInitMediaTypeFromWaveFormatEx(mt, (const WAVEFORMATEX *)(buf + off), sizeof ext) == S_OK);
+                GUID sub = { 0 };
+                UINT32 ch = 0, rate = 0, valid = 0, mask = 0;
+                CHECK(IMFMediaType_GetGUID(mt, &MF_MT_SUBTYPE, &sub) == S_OK && IsEqualGUID(&sub, &MFAudioFormat_Float));
+                CHECK(IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_NUM_CHANNELS, &ch) == S_OK && ch == 6);
+                CHECK(IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate) == S_OK && rate == 48000);
+                CHECK(IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, &valid) == S_OK && valid == 24);
+                CHECK(IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_CHANNEL_MASK, &mask) == S_OK && mask == 0x3F);
+                IMFMediaType_Release(mt);
+            }
+            IMFAudioMediaType *at = NULL;
+            CHECK(MFCreateAudioMediaType((const WAVEFORMATEX *)(buf + off), &at) == S_OK);
+            if (at) {
+                GUID sub = { 0 };
+                CHECK(IMFAudioMediaType_GetGUID(at, &MF_MT_SUBTYPE, &sub) == S_OK && IsEqualGUID(&sub, &MFAudioFormat_Float));
+                IMFAudioMediaType_Release(at);
+            }
+        }
     }
 }
 

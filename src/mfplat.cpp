@@ -1108,10 +1108,12 @@ static WINAPI HRESULT tt_MFCreateCollection(IMFCollection_ **out) { return tt_mf
 /* ================================================================== audio formats */
 
 namespace {
-#pragma pack(push, 2)
+#pragma pack(push, 1)
 struct WAVEFORMATEX_ { WORD wFormatTag, nChannels; DWORD nSamplesPerSec, nAvgBytesPerSec; WORD nBlockAlign, wBitsPerSample, cbSize; };
 struct WAVEFORMATEXTENSIBLE_ { WAVEFORMATEX_ Format; WORD wValidBitsPerSample; DWORD dwChannelMask; GUID SubFormat; };
 #pragma pack(pop)
+static_assert(sizeof(WAVEFORMATEX_) == 18 && sizeof(WAVEFORMATEXTENSIBLE_) == 40, "WAVEFORMATEX layouts");
+static_assert(alignof(WAVEFORMATEX_) == 1 && alignof(WAVEFORMATEXTENSIBLE_) == 1, "WAVEFORMATEX packing");
 const GUID media_subtype_base = { 0, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
 }
 
@@ -1121,7 +1123,7 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromWaveFormatEx(IMFMediaType_ *type, co
     GUID sub = media_subtype_base;
     sub.d1 = wfx->wFormatTag;
     bool ext = wfx->wFormatTag == 0xFFFE /* WAVE_FORMAT_EXTENSIBLE */;
-    if (ext) { if (size < sizeof(WAVEFORMATEXTENSIBLE_)) return E_INVALIDARG; sub = ((const WAVEFORMATEXTENSIBLE_ *)wfx)->SubFormat; }
+    if (ext) { if (size < sizeof(WAVEFORMATEXTENSIBLE_)) return E_INVALIDARG; memcpy(&sub, (const BYTE *)wfx + offsetof(WAVEFORMATEXTENSIBLE_, SubFormat), sizeof sub); }
     type->DeleteAllItems();
     type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
     type->SetGUID(MF_MT_SUBTYPE, sub);
@@ -1169,7 +1171,7 @@ static WINAPI HRESULT tt_MFCreateWaveFormatExFromMFMediaType(IMFMediaType_ *type
         x->wValidBitsPerSample = (WORD)(type->GetUINT32(MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, &valid) >= 0 ? valid : bits);
         if (!mask) mask = ch == 1 ? 0x4 : ch == 2 ? 0x3 : ch == 6 ? 0x3F : ch == 8 ? 0x63F : (1u << ch) - 1;
         x->dwChannelMask = mask;
-        x->SubFormat = sub;
+        memcpy((BYTE *)w + offsetof(WAVEFORMATEXTENSIBLE_, SubFormat), &sub, sizeof sub);
     } else {
         w->wFormatTag = (WORD)sub.d1;
         w->cbSize = (WORD)user;

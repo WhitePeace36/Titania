@@ -667,8 +667,8 @@ static WINAPI HRESULT tt_MFCreateAudioMediaType(const WAVEFORMATEX_hdr *wfx, IMF
     IMFMediaType_ *t = nullptr;
     HRESULT hr = tt_mf_create_media_type(&t);
     if (hr < 0) return hr;
-    /* PCM callers often leave cbSize as garbage: it has no extra bytes */
-    if ((hr = init(t, wfx, wfx->tag == 1 /* WAVE_FORMAT_PCM */ ? 18 : 18 + wfx->extra)) < 0) { t->Release(); return hr; }
+    /* PCM callers often leave cbSize as garbage or pass a 16-byte PCMWAVEFORMAT: it has no extra bytes */
+    if ((hr = init(t, wfx, wfx->tag == 1 /* WAVE_FORMAT_PCM */ ? 16 : 18 + wfx->extra)) < 0) { t->Release(); return hr; }
     *out = t;   /* answers IMFAudioMediaType */
     return S_OK;
 }

@@ -279,27 +279,81 @@ static void test_c99(void)
     /* aligned offsets: (p + offset) is aligned; _aligned_free releases it (odd offset leaves p unaligned) */
     void *(__cdecl *aom)(size_t, size_t, size_t) = (void *(__cdecl *)(size_t, size_t, size_t))ucrt("_aligned_offset_malloc");
     void *(__cdecl *aor)(void *, size_t, size_t, size_t) = (void *(__cdecl *)(void *, size_t, size_t, size_t))ucrt("_aligned_offset_realloc");
+    void *(__cdecl *aorc)(void *, size_t, size_t, size_t, size_t) = (void *(__cdecl *)(void *, size_t, size_t, size_t, size_t))ucrt("_aligned_offset_recalloc");
     size_t (__cdecl *ams)(void *, size_t, size_t) = (size_t (__cdecl *)(void *, size_t, size_t))ucrt("_aligned_msize");
     if (aom && aor) {
         char *p = aom(100, 64, 8);
         CHECK(p && ((uintptr_t)(p + 8) & 63) == 0);
-        if (p) { memset(p, 0x5A, 100); p = aor(p, 300, 64, 8); CHECK(p && ((uintptr_t)(p + 8) & 63) == 0 && p[99] == 0x5A); _aligned_free(p); }
+        if (p) { memset(p, 0x5A, 100); char *q = aor(p, 300, 64, 8); CHECK(q && ((uintptr_t)(q + 8) & 63) == 0 && q[99] == 0x5A); _aligned_free(q ? q : p); }
         p = aom(100, 64, 3);
         CHECK(p && ((uintptr_t)(p + 3) & 63) == 0 && (!ams || ams(p, 64, 3) == 100));
-        if (p) { memset(p, 0x3C, 100); p = aor(p, 200, 64, 3); CHECK(p && ((uintptr_t)(p + 3) & 63) == 0 && p[99] == 0x3C); _aligned_free(p); }
+        if (p) { memset(p, 0x3C, 100); char *q = aor(p, 200, 64, 3); CHECK(q && ((uintptr_t)(q + 3) & 63) == 0 && q[99] == 0x3C); _aligned_free(q ? q : p); }
+        if (aorc) {
+            p = aorc(NULL, 10, 4, 64, 3);
+            CHECK(p && ((uintptr_t)(p + 3) & 63) == 0 && p[0] == 0 && p[39] == 0);
+            if (p) { memset(p, 0x2B, 40); char *q = aorc(p, 20, 4, 64, 3); CHECK(q && ((uintptr_t)(q + 3) & 63) == 0 && q[39] == 0x2B && q[40] == 0 && q[79] == 0); _aligned_free(q ? q : p); }
+        }
         *err() = 0;
         CHECK(aom(100, 48, 0) == NULL && *err() == EINVAL);                /* not a power of two */
         CHECK(aom(16, 64, 16) == NULL);                                    /* offset beyond the block */
         *err() = 0;
         CHECK(aom((size_t)-1 - 8, 16, 0) == NULL && *err() == ENOMEM);      /* the size math would wrap */
     }
-    /* unaligned wide strings (packed structs / PIDLs) */
+    /* unaligned wide strings (packed structs / PIDLs): resolve from msvcrt to bypass inline headers */
     {
-        unsigned char raw[32];
-        static const WCHAR sample[] = L"Hello";
-        memcpy(raw + 1, sample, sizeof sample);
-        CHECK(wcscmp((const WCHAR *)(raw + 1), L"Hello") == 0);
-        CHECK(_wcsicmp((const WCHAR *)(raw + 1), L"hello") == 0);
+        HMODULE m = GetModuleHandleA("msvcrt.dll");
+        size_t (__cdecl *p_wcslen)(const WCHAR *) = (size_t (__cdecl *)(const WCHAR *))GetProcAddress(m, "wcslen");
+        size_t (__cdecl *p_wcsnlen)(const WCHAR *, size_t) = (size_t (__cdecl *)(const WCHAR *, size_t))GetProcAddress(m, "wcsnlen");
+        WCHAR *(__cdecl *p_wcscat)(WCHAR *, const WCHAR *) = (WCHAR *(__cdecl *)(WCHAR *, const WCHAR *))GetProcAddress(m, "wcscat");
+        WCHAR *(__cdecl *p_wcsncat)(WCHAR *, const WCHAR *, size_t) = (WCHAR *(__cdecl *)(WCHAR *, const WCHAR *, size_t))GetProcAddress(m, "wcsncat");
+        int (__cdecl *p_wcscpy_s)(WCHAR *, size_t, const WCHAR *) = (int (__cdecl *)(WCHAR *, size_t, const WCHAR *))GetProcAddress(m, "wcscpy_s");
+        int (__cdecl *p_wcscat_s)(WCHAR *, size_t, const WCHAR *) = (int (__cdecl *)(WCHAR *, size_t, const WCHAR *))GetProcAddress(m, "wcscat_s");
+        int (__cdecl *p_wcsncpy_s)(WCHAR *, size_t, const WCHAR *, size_t) = (int (__cdecl *)(WCHAR *, size_t, const WCHAR *, size_t))GetProcAddress(m, "wcsncpy_s");
+        int (__cdecl *p_wcsncat_s)(WCHAR *, size_t, const WCHAR *, size_t) = (int (__cdecl *)(WCHAR *, size_t, const WCHAR *, size_t))GetProcAddress(m, "wcsncat_s");
+        WCHAR *(__cdecl *p_wcsdup)(const WCHAR *) = (WCHAR *(__cdecl *)(const WCHAR *))GetProcAddress(m, "_wcsdup");
+        WCHAR *(__cdecl *p_wcstok_s)(WCHAR *, const WCHAR *, WCHAR **) = (WCHAR *(__cdecl *)(WCHAR *, const WCHAR *, WCHAR **))GetProcAddress(m, "wcstok_s");
+        WCHAR *(__cdecl *p_wmemset)(WCHAR *, WCHAR, size_t) = (WCHAR *(__cdecl *)(WCHAR *, WCHAR, size_t))GetProcAddress(m, "wmemset");
+        int (__cdecl *p_wmemcmp)(const WCHAR *, const WCHAR *, size_t) = (int (__cdecl *)(const WCHAR *, const WCHAR *, size_t))GetProcAddress(m, "wmemcmp");
+        WCHAR *(__cdecl *p_wmemchr)(const WCHAR *, WCHAR, size_t) = (WCHAR *(__cdecl *)(const WCHAR *, WCHAR, size_t))GetProcAddress(m, "wmemchr");
+        long (__cdecl *p_wcstol)(const WCHAR *, WCHAR **, int) = (long (__cdecl *)(const WCHAR *, WCHAR **, int))GetProcAddress(m, "wcstol");
+        _Alignas(4) unsigned char raw[64], raw2[64];
+        WCHAR *u1 = (WCHAR *)(raw + 1), *u2 = (WCHAR *)(raw2 + 1);
+        CHECK(((uintptr_t)u1 & 1) == 1 && ((uintptr_t)u2 & 1) == 1);
+        static const WCHAR sample[] = L"Hello", suffix[] = L", World", num[] = L" -42";
+        memcpy(u1, sample, sizeof sample);
+        memcpy(u2, suffix, sizeof suffix);
+        CHECK(wcscmp(u1, L"Hello") == 0 && _wcsicmp(u1, L"hello") == 0);
+        if (p_wcslen) CHECK(p_wcslen(u1) == 5);
+        if (p_wcsnlen) CHECK(p_wcsnlen(u1, 3) == 3 && p_wcsnlen(u1, 10) == 5);
+        if (p_wcscat) CHECK(p_wcscat(u1, u2) == u1 && wcscmp(u1, L"Hello, World") == 0);
+        if (p_wcsncat) CHECK(p_wcsncat(u1, u2, 2) == u1 && wcscmp(u1, L"Hello, World, ") == 0);
+        if (p_wcsdup) { WCHAR *dup = p_wcsdup(u1); CHECK(dup && wcscmp(dup, L"Hello, World, ") == 0); free(dup); }
+        if (p_wcscpy_s && p_wcscat_s && p_wcsncpy_s && p_wcsncat_s) {
+            CHECK(p_wcscpy_s(u1, 20, u2) == 0 && wcscmp(u1, L", World") == 0);
+            CHECK(p_wcscat_s(u1, 20, L"!") == 0 && wcscmp(u1, L", World!") == 0);
+            CHECK(p_wcsncpy_s(u1, 20, u2, 4) == 0 && wcscmp(u1, L", Wo") == 0);
+            CHECK(p_wcsncat_s(u1, 20, u2 + 4, 3) == 0 && wcscmp(u1, L", World") == 0);
+        }
+        if (p_wcstok_s) {
+            static const WCHAR tok[] = L"a;b", sep[] = L";";
+            memcpy(u1, tok, sizeof tok); memcpy(u2, sep, sizeof sep);
+            WCHAR *ctx = NULL;
+            WCHAR *t1 = p_wcstok_s(u1, u2, &ctx), *t2 = p_wcstok_s(NULL, u2, &ctx), *t3 = p_wcstok_s(NULL, u2, &ctx);
+            CHECK(t1 == u1 && wcscmp(t1, L"a") == 0 && t2 && wcscmp(t2, L"b") == 0 && t3 == NULL);
+        }
+        if (p_wmemset && p_wmemcmp && p_wmemchr) {
+            CHECK(p_wmemset(u1, L'Z', 4) == u1);
+            CHECK(p_wmemset(u2, L'Z', 4) == u2);
+            CHECK(p_wmemcmp(u1, u2, 4) == 0);
+            WCHAR x = L'X'; memcpy(raw + 1 + 4, &x, 2);
+            CHECK(p_wmemcmp(u1, u2, 4) < 0);
+            CHECK(p_wmemchr(u1, L'X', 4) == u1 + 2 && p_wmemchr(u1, L'Y', 4) == NULL);
+        }
+        if (p_wcstol) {
+            memcpy(u1, num, sizeof num);
+            WCHAR *ep = NULL;
+            CHECK(p_wcstol(u1, &ep, 10) == -42 && ep == u1 + 4);
+        }
     }
     int (__cdecl *heapmin_)(void) = (int (__cdecl *)(void))ucrt("_heapmin");
     if (heapmin_) CHECK(heapmin_() == 0);

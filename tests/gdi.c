@@ -842,7 +842,7 @@ static void test_robust_r2(void)
     CHECK(!CreateDIBitmap(NULL, &bih, 0, NULL, NULL, DIB_RGB_COLORS));
     /* 2-byte-aligned BITMAPINFOHEADER (as right after a 14-byte BITMAPFILEHEADER) */
     {
-        BYTE raw[14 + sizeof(BITMAPINFOHEADER) + 16];
+        _Alignas(4) BYTE raw[14 + sizeof(BITMAPINFOHEADER) + 16];
         memset(raw, 0, sizeof raw);
         BITMAPINFOHEADER small_bih = { sizeof small_bih, 2, 2, 1, 32 };
         DWORD px[4] = { 0x112233, 0x445566, 0x778899, 0xaabbcc };

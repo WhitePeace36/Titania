@@ -893,6 +893,8 @@ static void test_bindings(const char *name)
     CHECK_EQ(RpcBindingFree(&bogus), RPC_S_INVALID_BINDING);
     RPC_BINDING_HANDLE unaligned = (RPC_BINDING_HANDLE)((char *)&fails + 1);
     CHECK_EQ(RpcBindingFree(&unaligned), RPC_S_INVALID_BINDING);
+    RPC_BINDING_HANDLE low_addr = (RPC_BINDING_HANDLE)(uintptr_t)8;
+    CHECK_EQ(RpcBindingFree(&low_addr), RPC_S_INVALID_BINDING);
 
     /* no endpoint: resolved through the endpoint mapper */
     CHECK_EQ(RpcBindingFromStringBindingA((RPC_CSTR)"ncalrpc:", &h), RPC_S_OK);

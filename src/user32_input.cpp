@@ -351,10 +351,10 @@ static HANDLE dib_to_bitmap(const BYTE *bi, size_t avail)
     memcpy(&comp, bi + 16, 4);
     memcpy(&used, bi + 32, 4);
     DWORD colors = used ? used : (bpp <= 8 ? 1u << bpp : 0);
-    size_t off = hsz + (comp == 3 /* BI_BITFIELDS */ && hsz == 40 ? 12 : 0) + colors * 4;
+    uint64_t off = (uint64_t)hsz + (comp == 3 /* BI_BITFIELDS */ && hsz == 40 ? 12 : 0) + (uint64_t)colors * 4;
     if (off > avail) return NULL;
     HDC dc = ((getdc_t)tt_builtin_lookup("user32", "GetDC"))(NULL);
-    HANDLE b = ((cdib_t)tt_builtin_lookup("gdi32", "CreateDIBitmap"))(dc, bi, 4 /* CBM_INIT */, bi + off, bi, 0 /* DIB_RGB_COLORS */);
+    HANDLE b = ((cdib_t)tt_builtin_lookup("gdi32", "CreateDIBitmap"))(dc, bi, 4 /* CBM_INIT */, bi + (size_t)off, bi, 0 /* DIB_RGB_COLORS */);
     ((reldc_t)tt_builtin_lookup("user32", "ReleaseDC"))(NULL, dc);
     return b;
 }
