@@ -326,6 +326,7 @@ const struct { int code; const GUID *guid; WORD usage; const char *name; } joy_a
 constexpr int DPAD_POV = 100;                 /* src of a POV built from BTN_DPAD_* */
 
 struct Effect final : public tt::Com<Effect, IDirectInputEffect> {
+    LONG refs_ = 1;
     Device *dev;                              /* referenced while the effect lives */
     GUID guid;
     DWORD eff_type;                           /* DIEFT_* */
@@ -337,6 +338,16 @@ struct Effect final : public tt::Com<Effect, IDirectInputEffect> {
     int ff_id = -1; bool playing = false; DWORD started = 0, iterations = 0;
     explicit Effect(Device *d, const GUID &g, DWORD t);
     ~Effect();
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    bool try_addref()
+    {
+        LONG r = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (r > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &r, r + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return true;
+        }
+        return false;
+    }
+    ULONG WINAPI Release() override;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDirectInputEffect }); }
     HRESULT WINAPI Initialize(HINSTANCE inst, DWORD ver, const GUID *g) override { (void)inst; (void)ver; return g && *g == guid ? DI_OK : DIERR_DEVICENOTREG; }
     HRESULT WINAPI GetEffectGuid(GUID *g) override { if (!g) return E_POINTER_; *g = guid; return DI_OK; }
@@ -674,6 +685,18 @@ void tt_dinput_mouse_wheel(int delta)
 
 /* ------------------------------------------------------------------ device interface (A and W) */
 namespace {
+template <class T, class Make, class Free>
+T *lazy_slot(T **slot, Make make, Free del)
+{
+    T *p = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (p) return p;
+    T *n = make();
+    T *exp = nullptr;
+    if (__atomic_compare_exchange_n(slot, &exp, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return n;
+    del(n);
+    return exp;
+}
+
 template <class C> class DeviceT final : public IDirectInputDevice8T<C> {
     Device *v_;
 public:
@@ -683,17 +706,24 @@ public:
     {
         if (!out) return E_POINTER_;
         bool wide = sizeof(C) == 2;
-        if (iid == IID_IUnknown) { *out = v_->w ? (void *)v_->w : (void *)v_->a; ((tt::IUnknown *)*out)->AddRef(); return S_OK; }
+        if (iid == IID_IUnknown) {
+            void *u = __atomic_load_n(&v_->w, __ATOMIC_ACQUIRE);
+            if (!u) u = __atomic_load_n(&v_->a, __ATOMIC_ACQUIRE);
+            *out = u;
+            ((tt::IUnknown *)u)->AddRef();
+            return S_OK;
+        }
         bool is_w = iid == IID_IDirectInputDeviceW || iid == IID_IDirectInputDevice2W || iid == IID_IDirectInputDevice7W || iid == IID_IDirectInputDevice8W;
         bool is_a = iid == IID_IDirectInputDeviceA || iid == IID_IDirectInputDevice2A || iid == IID_IDirectInputDevice7A || iid == IID_IDirectInputDevice8A;
         bool is8 = iid == IID_IDirectInputDevice8W || iid == IID_IDirectInputDevice8A;
         if ((is8 && v_->version < 0x800) || (!is8 && (is_w || is_a) && v_->version >= 0x800)) { *out = nullptr; return E_NOINTERFACE; }
         if (is_w || is_a) {
             if (is_w == wide) { AddRef(); *out = this; return S_OK; }
-            if (is_w && !v_->w) v_->w = new DeviceT<WCHAR>(v_);
-            if (is_a && !v_->a) v_->a = new DeviceT<char>(v_);
+            void *res = is_w
+                ? (void *)lazy_slot(&v_->w, [&]() { return new DeviceT<WCHAR>(v_); }, [](DeviceT<WCHAR> *p) { delete p; })
+                : (void *)lazy_slot(&v_->a, [&]() { return new DeviceT<char>(v_); }, [](DeviceT<char> *p) { delete p; });
             v_->addref();
-            *out = is_w ? (void *)v_->w : (void *)v_->a;
+            *out = res;
             return S_OK;
         }
         *out = nullptr;
@@ -1075,7 +1105,7 @@ public:
         for (DWORD k = 0; k < f->dwNumObjs && !hr; k++) {
             const DIOBJECTDATAFORMAT_ &e = f->rgodf[k];
             DWORD need = (e.dwType & (DIDFT_AXIS | DIDFT_POV)) ? 4 : 1;
-            if (e.dwOfs + need > f->dwDataSize || ((e.dwType & (DIDFT_AXIS | DIDFT_POV)) && (e.dwOfs & 3))) { hr = DIERR_INVALIDPARAM; break; }
+            if ((uint64_t)e.dwOfs + need > f->dwDataSize || ((e.dwType & (DIDFT_AXIS | DIDFT_POV)) && (e.dwOfs & 3))) { hr = DIERR_INVALIDPARAM; break; }
             int found = -1;
             for (size_t i = 0; i < dv->objs.size() && found < 0; i++) {
                 const dobj &o = dv->objs[i];
@@ -1180,8 +1210,9 @@ public:
     {
         if (!cb || flags) return DIERR_INVALIDPARAM;
         pthread_mutex_lock(&di_lock);
-        std::vector<Effect *> list = v_->effects;
-        for (Effect *e : list) e->AddRef();
+        std::vector<Effect *> list;
+        list.reserve(v_->effects.size());
+        for (Effect *e : v_->effects) if (e->try_addref()) list.push_back(e);
         pthread_mutex_unlock(&di_lock);
         bool stop = false;
         for (Effect *e : list) { if (!stop && cb(e, ctx) == DIENUM_STOP) stop = true; e->Release(); }
@@ -1290,12 +1321,32 @@ Effect::Effect(Device *d, const GUID &g, DWORD t) : dev(d), guid(g), eff_type(t)
     p.dwSize = sizeof p; p.dwGain = 10000; p.dwDuration = INFINITE_; p.dwTriggerButton = INFINITE_;
     pthread_mutex_lock(&di_lock); dev->effects.push_back(this); pthread_mutex_unlock(&di_lock);
 }
+ULONG WINAPI Effect::Release()
+{
+    LONG r = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (r <= 0) return 0;
+        if (r == 1) {
+            /* Unlink from dev->effects under di_lock atomically with 1 -> 0 before blocking FF
+             * ioctls run in ~Effect(), so no concurrent enumeration/command can revive or double-delete. */
+            pthread_mutex_lock(&di_lock);
+            if (!__atomic_compare_exchange_n(&refs_, &r, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                pthread_mutex_unlock(&di_lock);
+                continue;
+            }
+            for (size_t i = 0; i < dev->effects.size(); i++)
+                if (dev->effects[i] == this) { dev->effects.erase(dev->effects.begin() + (long)i); break; }
+            pthread_mutex_unlock(&di_lock);
+            delete this;
+            return 0;
+        }
+        if (__atomic_compare_exchange_n(&refs_, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return (ULONG)(r - 1);
+    }
+}
 Effect::~Effect()
 {
     if (ff_id >= 0) { tt_joy_ff_play(dev->d.joy_id, ff_id, 0); tt_joy_ff_erase(dev->d.joy_id, ff_id); }
-    pthread_mutex_lock(&di_lock);
-    for (size_t i = 0; i < dev->effects.size(); i++) if (dev->effects[i] == this) { dev->effects.erase(dev->effects.begin() + (long)i); break; }
-    pthread_mutex_unlock(&di_lock);
     dev->release();
 }
 /* DirectInput direction -> evdev (0 = from below / pushing up, 0x4000 = left, 0x8000 = up, 0xC000 = right) */
@@ -1354,7 +1405,7 @@ HRESULT Effect::build(struct ff_effect *fe)
         fe->u.periodic.period = ms_of(pp.dwPeriod, 0);
         fe->u.periodic.magnitude = level((LONG)(pp.dwMagnitude > 10000 ? 10000 : pp.dwMagnitude), gain);
         fe->u.periodic.offset = level(pp.lOffset, gain);
-        fe->u.periodic.phase = (uint16_t)((uint64_t)(pp.dwPhase % 36000) * fe->u.periodic.period / 36000);
+        fe->u.periodic.phase = (uint16_t)((uint64_t)(pp.dwPhase % 36000) * 0x10000 / 36000);
         fe->u.periodic.envelope = envl;
         break;
     }
@@ -1382,6 +1433,7 @@ HRESULT Effect::GetParameters(DIEFFECT_ *e, DWORD flags)
     if (e->dwSize != sizeof(DIEFFECT_) && e->dwSize != EFFECT_DX5) return DIERR_INVALIDPARAM;
     if (e->dwSize == EFFECT_DX5 && (flags & DIEP_STARTDELAY)) return DIERR_INVALIDPARAM;
     if (flags & ~DIEP_ALLPARAMS) return DIERR_INVALIDPARAM;
+    pthread_mutex_lock(&di_lock);
     HRESULT hr = DI_OK;
     if (flags & DIEP_DURATION) e->dwDuration = p.dwDuration;
     if (flags & DIEP_SAMPLEPERIOD) e->dwSamplePeriod = p.dwSamplePeriod;
@@ -1392,12 +1444,12 @@ HRESULT Effect::GetParameters(DIEFFECT_ *e, DWORD flags)
     if (flags & (DIEP_AXES | DIEP_DIRECTION)) {
         DWORD cap = e->cAxes;
         e->cAxes = p.cAxes;
-        if (cap < p.cAxes) return DIERR_MOREDATA;
-        if ((flags & DIEP_AXES) && p.cAxes) { if (!e->rgdwAxes) return DIERR_INVALIDPARAM; memcpy(e->rgdwAxes, axes, p.cAxes * 4); }
+        if (cap < p.cAxes) { pthread_mutex_unlock(&di_lock); return DIERR_MOREDATA; }
+        if ((flags & DIEP_AXES) && p.cAxes) { if (!e->rgdwAxes) { pthread_mutex_unlock(&di_lock); return DIERR_INVALIDPARAM; } memcpy(e->rgdwAxes, axes, p.cAxes * 4); }
         if (flags & DIEP_DIRECTION) {
             DWORD coords = e->dwFlags & (DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL);
-            if (!coords) return DIERR_INVALIDPARAM;
-            if (p.cAxes && !e->rglDirection) return DIERR_INVALIDPARAM;
+            if (!coords) { pthread_mutex_unlock(&di_lock); return DIERR_INVALIDPARAM; }
+            if (p.cAxes && !e->rglDirection) { pthread_mutex_unlock(&di_lock); return DIERR_INVALIDPARAM; }
             e->dwFlags = (e->dwFlags & ~(DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL)) | (p.dwFlags & (DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL));
             if (p.cAxes) memcpy(e->rglDirection, dirs, p.cAxes * 4);
         }
@@ -1409,9 +1461,10 @@ HRESULT Effect::GetParameters(DIEFFECT_ *e, DWORD flags)
     if (flags & DIEP_TYPESPECIFICPARAMS) {
         DWORD cap = e->cbTypeSpecificParams;
         e->cbTypeSpecificParams = specific_size;
-        if (cap < specific_size) return DIERR_MOREDATA;
-        if (specific_size) { if (!e->lpvTypeSpecificParams) return DIERR_INVALIDPARAM; memcpy(e->lpvTypeSpecificParams, specific, specific_size); }
+        if (cap < specific_size) { pthread_mutex_unlock(&di_lock); return DIERR_MOREDATA; }
+        if (specific_size) { if (!e->lpvTypeSpecificParams) { pthread_mutex_unlock(&di_lock); return DIERR_INVALIDPARAM; } memcpy(e->lpvTypeSpecificParams, specific, specific_size); }
     }
+    pthread_mutex_unlock(&di_lock);
     return hr;
 }
 HRESULT Effect::SetParameters(const DIEFFECT_ *e, DWORD flags)
@@ -1420,28 +1473,39 @@ HRESULT Effect::SetParameters(const DIEFFECT_ *e, DWORD flags)
     if (e->dwSize != sizeof(DIEFFECT_) && e->dwSize != EFFECT_DX5) return DIERR_INVALIDPARAM;
     if (e->dwSize == EFFECT_DX5 && (flags & DIEP_STARTDELAY)) return DIERR_INVALIDPARAM;
     if (flags & ~(DIEP_ALLPARAMS | DIEP_START | DIEP_NORESTART | DIEP_NODOWNLOAD)) return DIERR_INVALIDPARAM;
+    if ((flags & DIEP_ENVELOPE) && e->lpEnvelope && e->lpEnvelope->dwSize != sizeof(DIENVELOPE_)) return DIERR_INVALIDPARAM;
+    if ((flags & DIEP_GAIN) && e->dwGain > 10000) return DIERR_INVALIDPARAM;
+    pthread_mutex_lock(&di_lock);
     /* validate everything before changing anything */
     DWORD naxes = (flags & DIEP_AXES) ? e->cAxes : p.cAxes;
     if (flags & DIEP_AXES) {
-        if (!e->cAxes || e->cAxes > 2 || !e->rgdwAxes) return DIERR_INVALIDPARAM;
-        if (!(e->dwFlags & (DIEFF_OBJECTIDS | DIEFF_OBJECTOFFSETS))) return DIERR_INVALIDPARAM;
+        if (!e->cAxes || e->cAxes > 2 || !e->rgdwAxes || !(e->dwFlags & (DIEFF_OBJECTIDS | DIEFF_OBJECTOFFSETS))) {
+            pthread_mutex_unlock(&di_lock);
+            return DIERR_INVALIDPARAM;
+        }
         for (DWORD i = 0; i < e->cAxes; i++) {
             int o = dev->find_obj((e->dwFlags & DIEFF_OBJECTIDS) ? DIPH_BYID : DIPH_BYOFFSET, e->rgdwAxes[i]);
-            if (o < 0 || !(dev->objs[(size_t)o].type & DIDFT_FFACTUATOR)) return DIERR_INVALIDPARAM;
+            if (o < 0 || !(dev->objs[(size_t)o].type & DIDFT_FFACTUATOR)) {
+                pthread_mutex_unlock(&di_lock);
+                return DIERR_INVALIDPARAM;
+            }
         }
     }
     if (flags & DIEP_DIRECTION) {
         DWORD c = e->dwFlags & (DIEFF_CARTESIAN | DIEFF_POLAR | DIEFF_SPHERICAL);
-        if (!c || (c & (c - 1)) || !naxes || !e->rglDirection) return DIERR_INVALIDPARAM;
-        if (c == DIEFF_POLAR && naxes != 2) return DIERR_INVALIDPARAM;
+        if (!c || (c & (c - 1)) || !naxes || !e->rglDirection || (c == DIEFF_POLAR && naxes != 2)) {
+            pthread_mutex_unlock(&di_lock);
+            return DIERR_INVALIDPARAM;
+        }
     }
     if (flags & DIEP_TYPESPECIFICPARAMS) {
         DWORD want = specific_size_for(eff_type, naxes);
         bool cond_one = eff_type == DIEFT_CONDITION && e->cbTypeSpecificParams == sizeof(DICONDITION_);
-        if (!e->lpvTypeSpecificParams || (e->cbTypeSpecificParams != want && !cond_one)) return DIERR_INVALIDPARAM;
+        if (!e->lpvTypeSpecificParams || (e->cbTypeSpecificParams != want && !cond_one)) {
+            pthread_mutex_unlock(&di_lock);
+            return DIERR_INVALIDPARAM;
+        }
     }
-    if ((flags & DIEP_ENVELOPE) && e->lpEnvelope && e->lpEnvelope->dwSize != sizeof(DIENVELOPE_)) return DIERR_INVALIDPARAM;
-    if ((flags & DIEP_GAIN) && e->dwGain > 10000) return DIERR_INVALIDPARAM;
     /* apply */
     if (flags & DIEP_DURATION) p.dwDuration = e->dwDuration;
     if (flags & DIEP_SAMPLEPERIOD) p.dwSamplePeriod = e->dwSamplePeriod;
@@ -1454,39 +1518,54 @@ HRESULT Effect::SetParameters(const DIEFFECT_ *e, DWORD flags)
     if (flags & DIEP_ENVELOPE) { has_env = e->lpEnvelope != nullptr; if (has_env) env = *e->lpEnvelope; }
     if (flags & DIEP_TYPESPECIFICPARAMS) { specific_size = e->cbTypeSpecificParams; memcpy(specific, e->lpvTypeSpecificParams, specific_size); }
     set_flags |= flags & DIEP_ALLPARAMS;
-    if (flags & DIEP_NODOWNLOAD) return DI_DOWNLOADSKIPPED;
-    pthread_mutex_lock(&di_lock);
-    bool excl = exclusive_acquired(dev);
-    pthread_mutex_unlock(&di_lock);
-    if (!excl) return DI_DOWNLOADSKIPPED;
+    bool nodl = (flags & DIEP_NODOWNLOAD) != 0;
+    bool excl = !nodl && exclusive_acquired(dev);
     bool was_playing = playing;
+    pthread_mutex_unlock(&di_lock);
+    if (nodl || !excl) return DI_DOWNLOADSKIPPED;
     HRESULT hr = Download();
     if (FAILED(hr)) return hr;
     if (flags & DIEP_START) return Start(1, 0);
-    if (was_playing && !(flags & DIEP_NORESTART)) { tt_joy_ff_play(dev->d.joy_id, ff_id, (int)(iterations == INFINITE_ ? 0x7FFFFFFF : iterations)); return DI_EFFECTRESTARTED; }
+    if (was_playing && !(flags & DIEP_NORESTART)) {
+        pthread_mutex_lock(&di_lock);
+        int id = ff_id;
+        DWORD iters = iterations;
+        uint32_t jid = dev->d.joy_id;
+        pthread_mutex_unlock(&di_lock);
+        if (id >= 0) tt_joy_ff_play(jid, id, (int)(iters == INFINITE_ ? 0x7FFFFFFF : iters));
+        return DI_EFFECTRESTARTED;
+    }
     return hr;
 }
 HRESULT Effect::Download()
 {
-    pthread_mutex_lock(&di_lock);
-    bool excl = exclusive_acquired(dev);
-    pthread_mutex_unlock(&di_lock);
-    if (!excl) return DIERR_NOTEXCLUSIVEACQUIRED;
     struct ff_effect fe;
+    uint32_t jid;
+    pthread_mutex_lock(&di_lock);
+    if (!exclusive_acquired(dev)) { pthread_mutex_unlock(&di_lock); return DIERR_NOTEXCLUSIVEACQUIRED; }
     HRESULT hr = build(&fe);
+    jid = dev->d.joy_id;
+    pthread_mutex_unlock(&di_lock);
     if (hr) return hr;
-    int r = tt_joy_ff_upload(dev->d.joy_id, &fe);
+    int r = tt_joy_ff_upload(jid, &fe);
     if (r == -ENOSPC) return DIERR_DEVICEFULL;
     if (r < 0) return r == -ENODEV ? DIERR_INPUTLOST : DIERR_GENERIC;
+    pthread_mutex_lock(&di_lock);
     ff_id = r;
+    pthread_mutex_unlock(&di_lock);
     return DI_OK;
 }
 HRESULT Effect::Unload()
 {
-    if (ff_id < 0) return DI_OK;
-    tt_joy_ff_play(dev->d.joy_id, ff_id, 0);
-    tt_joy_ff_erase(dev->d.joy_id, ff_id);
-    ff_id = -1; playing = false;
+    pthread_mutex_lock(&di_lock);
+    int id = ff_id;
+    uint32_t jid = dev->d.joy_id;
+    ff_id = -1;
+    playing = false;
+    pthread_mutex_unlock(&di_lock);
+    if (id < 0) return DI_OK;
+    tt_joy_ff_play(jid, id, 0);
+    tt_joy_ff_erase(jid, id);
     return DI_OK;
 }
 HRESULT Effect::Start(DWORD n, DWORD flags)
@@ -1496,42 +1575,51 @@ HRESULT Effect::Start(DWORD n, DWORD flags)
     pthread_mutex_lock(&di_lock);
     bool excl = exclusive_acquired(dev);
     std::vector<Effect *> others;
-    if (flags & DIES_SOLO) for (Effect *o : dev->effects) if (o != this && o->playing) { o->AddRef(); others.push_back(o); }
+    if (excl && (flags & DIES_SOLO))
+        for (Effect *o : dev->effects) if (o != this && o->playing && o->try_addref()) others.push_back(o);
+    int id = ff_id;
+    uint32_t jid = dev->d.joy_id;
     pthread_mutex_unlock(&di_lock);
-    if (!excl) { for (Effect *o : others) o->Release(); return DIERR_NOTEXCLUSIVEACQUIRED; }
+    if (!excl) return DIERR_NOTEXCLUSIVEACQUIRED;
     for (Effect *o : others) { o->Stop(); o->Release(); }
-    if (ff_id < 0) {
+    if (id < 0) {
         if (flags & DIES_NODOWNLOAD) return DIERR_NOTDOWNLOADED;
         HRESULT hr = Download();
         if (hr) return hr;
+        pthread_mutex_lock(&di_lock);
+        id = ff_id;
+        pthread_mutex_unlock(&di_lock);
+        if (id < 0) return DIERR_NOTDOWNLOADED;
     }
-    int r = tt_joy_ff_play(dev->d.joy_id, ff_id, (int)(n == INFINITE_ ? 0x7FFFFFFF : n));
+    int r = tt_joy_ff_play(jid, id, (int)(n == INFINITE_ ? 0x7FFFFFFF : n));
     if (r < 0) return DIERR_INPUTLOST;
-    playing = true; started = now_ms(); iterations = n;
+    pthread_mutex_lock(&di_lock);
+    if (ff_id == id) { playing = true; started = now_ms(); iterations = n; }
+    pthread_mutex_unlock(&di_lock);
     return DI_OK;
 }
 HRESULT Effect::Stop()
 {
     pthread_mutex_lock(&di_lock);
-    bool excl = exclusive_acquired(dev);
-    pthread_mutex_unlock(&di_lock);
-    if (!excl) return DIERR_NOTEXCLUSIVEACQUIRED;
-    if (ff_id >= 0) tt_joy_ff_play(dev->d.joy_id, ff_id, 0);
+    if (!exclusive_acquired(dev)) { pthread_mutex_unlock(&di_lock); return DIERR_NOTEXCLUSIVEACQUIRED; }
+    int id = ff_id;
+    uint32_t jid = dev->d.joy_id;
     playing = false;
+    pthread_mutex_unlock(&di_lock);
+    if (id >= 0) tt_joy_ff_play(jid, id, 0);
     return DI_OK;
 }
 HRESULT Effect::GetEffectStatus(DWORD *s)
 {
     if (!s) return E_POINTER_;
     pthread_mutex_lock(&di_lock);
-    bool excl = exclusive_acquired(dev);
-    pthread_mutex_unlock(&di_lock);
-    if (!excl) return DIERR_NOTEXCLUSIVEACQUIRED;
+    if (!exclusive_acquired(dev)) { pthread_mutex_unlock(&di_lock); return DIERR_NOTEXCLUSIVEACQUIRED; }
     if (playing && p.dwDuration != INFINITE_ && iterations != INFINITE_) {
         uint64_t total = (uint64_t)p.dwDuration / 1000 * iterations + p.dwStartDelay / 1000;
         if (now_ms() - started >= total) playing = false;
     }
     *s = playing ? (DWORD)DIEGES_PLAYING : 0u;
+    pthread_mutex_unlock(&di_lock);
     return DI_OK;
 }
 
@@ -1605,22 +1693,32 @@ template <class C> HRESULT WINAPI DeviceT<C>::SendForceFeedbackCommand(DWORD cmd
     if (!cmd || (cmd & (cmd - 1)) || cmd > DISFFC_SETACTUATORSOFF) return DIERR_INVALIDPARAM;
     pthread_mutex_lock(&di_lock);
     bool excl = exclusive_acquired(v_);
-    std::vector<Effect *> list = v_->effects;
-    for (Effect *e : list) e->AddRef();
+    std::vector<Effect *> list;
+    std::vector<int> stop_ids;
+    DWORD gain = v_->ff_gain;
     if (excl) {
+        if (cmd == DISFFC_RESET) {
+            list.reserve(v_->effects.size());
+            for (Effect *e : v_->effects) if (e->try_addref()) list.push_back(e);
+            v_->paused = false; v_->actuators = true;
+        } else if (cmd == DISFFC_STOPALL) {
+            for (Effect *e : v_->effects) {
+                if (e->ff_id >= 0) stop_ids.push_back(e->ff_id);
+                e->playing = false;
+            }
+        }
         if (cmd == DISFFC_PAUSE) v_->paused = true;
         if (cmd == DISFFC_CONTINUE) v_->paused = false;
         if (cmd == DISFFC_SETACTUATORSON) v_->actuators = true;
         if (cmd == DISFFC_SETACTUATORSOFF) v_->actuators = false;
-        if (cmd == DISFFC_RESET) { v_->paused = false; v_->actuators = true; }
     }
     pthread_mutex_unlock(&di_lock);
     if (excl) {
         uint32_t id = v_->d.joy_id;
         if (cmd == DISFFC_RESET) for (Effect *e : list) e->Unload();
-        else if (cmd == DISFFC_STOPALL) for (Effect *e : list) { if (e->ff_id >= 0) tt_joy_ff_play(id, e->ff_id, 0); e->playing = false; }
+        else if (cmd == DISFFC_STOPALL) for (int fid : stop_ids) tt_joy_ff_play(id, fid, 0);
         else if (cmd == DISFFC_PAUSE || cmd == DISFFC_SETACTUATORSOFF) tt_joy_ff_set(id, FF_GAIN, 0);
-        else if (cmd == DISFFC_CONTINUE || cmd == DISFFC_SETACTUATORSON) tt_joy_ff_set(id, FF_GAIN, (int)(v_->ff_gain * 0xFFFFull / 10000));
+        else if (cmd == DISFFC_CONTINUE || cmd == DISFFC_SETACTUATORSON) tt_joy_ff_set(id, FF_GAIN, (int)(gain * 0xFFFFull / 10000));
     }
     for (Effect *e : list) e->Release();
     return excl ? DI_OK : DIERR_NOTEXCLUSIVEACQUIRED;
@@ -1794,23 +1892,29 @@ template <class C, class I> HRESULT WINAPI DInputBase<C, I>::QueryInterface(cons
     else if (iid == IID_IDirectInputA || iid == IID_IDirectInput2A || iid == IID_IDirectInput7A) { slot = &s_->a7; which = 3; }
     else if (iid == IID_IUnknown) { AddRef(); *out = this; return S_OK; }
     else if (iid == IID_IDirectInputJoyConfig8) {
-        if (!s_->w8 && !s_->a8) return E_NOINTERFACE;
-        if (!s_->jc) s_->jc = new_joyconfig(s_);
+        if (!__atomic_load_n(&s_->w8, __ATOMIC_ACQUIRE) && !__atomic_load_n(&s_->a8, __ATOMIC_ACQUIRE)) return E_NOINTERFACE;
+        void *jc = lazy_slot(&s_->jc, [&]() { return new_joyconfig(s_); }, delete_joyconfig);
         AddRef();
-        *out = s_->jc;
+        *out = jc;
         return S_OK;
     }
     if (!slot) return E_NOINTERFACE;
-    bool v8 = s_->w8 || s_->a8, v7 = s_->w7 || s_->a7;   /* one object is either DirectInput8 or DirectInput 1-7 */
+    bool v8 = __atomic_load_n(&s_->w8, __ATOMIC_ACQUIRE) || __atomic_load_n(&s_->a8, __ATOMIC_ACQUIRE);
+    bool v7 = __atomic_load_n(&s_->w7, __ATOMIC_ACQUIRE) || __atomic_load_n(&s_->a7, __ATOMIC_ACQUIRE);   /* one object is either DirectInput8 or DirectInput 1-7 */
     if ((which < 2 && v7) || (which >= 2 && v8)) return E_NOINTERFACE;
-    if (!*slot) {
-        if (which == 0) *slot = new DInput8T<WCHAR>(s_);
-        else if (which == 1) *slot = new DInput8T<char>(s_);
-        else if (which == 2) *slot = new DInput7T<WCHAR>(s_);
-        else *slot = new DInput7T<char>(s_);
-    }
+    void *res = lazy_slot(slot, [&]() -> void * {
+        if (which == 0) return new DInput8T<WCHAR>(s_);
+        if (which == 1) return new DInput8T<char>(s_);
+        if (which == 2) return new DInput7T<WCHAR>(s_);
+        return new DInput7T<char>(s_);
+    }, [which](void *p) {
+        if (which == 0) delete (DInput8T<WCHAR> *)p;
+        else if (which == 1) delete (DInput8T<char> *)p;
+        else if (which == 2) delete (DInput7T<WCHAR> *)p;
+        else delete (DInput7T<char> *)p;
+    });
     AddRef();
-    *out = *slot;
+    *out = res;
     return S_OK;
 }
 
@@ -1851,14 +1955,18 @@ public:
         if (!out) return E_POINTER_;
         *out = nullptr;
         int want = -1;
-        if (iid == IID_IUnknown) want = s_->face[1] ? 1 : W;
+        if (iid == IID_IUnknown) want = __atomic_load_n(&s_->face[1], __ATOMIC_ACQUIRE) ? 1 : W;
         else if (s_->di8) { if (iid == IID_IDirectInputDevice8W) want = 1; else if (iid == IID_IDirectInputDevice8A) want = 0; }
         else if (iid == IID_IDirectInputDeviceW || iid == IID_IDirectInputDevice2W || iid == IID_IDirectInputDevice7W) want = 1;
         else if (iid == IID_IDirectInputDeviceA || iid == IID_IDirectInputDevice2A || iid == IID_IDirectInputDevice7A) want = 0;
         if (want < 0) return E_NOINTERFACE;
-        if (!s_->face[want]) s_->face[want] = want ? (void *)new DevShellT<WCHAR>(s_) : (void *)new DevShellT<char>(s_);
+        void *res = lazy_slot(&s_->face[want], [&]() -> void * {
+            return want ? (void *)new DevShellT<WCHAR>(s_) : (void *)new DevShellT<char>(s_);
+        }, [want](void *p) {
+            if (want) delete (DevShellT<WCHAR> *)p; else delete (DevShellT<char> *)p;
+        });
         AddRef();
-        *out = s_->face[want];
+        *out = res;
         return S_OK;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&s_->refs, 1, __ATOMIC_ACQ_REL); }

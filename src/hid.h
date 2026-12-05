@@ -38,6 +38,8 @@ struct tt_hid_dev {
 int tt_hid_refresh(void);
 tt_hid_dev *tt_hid_get(int i);
 int tt_hid_count(void);
+inline bool tt_hid_present(const tt_hid_dev *d) { return d && __atomic_load_n(&d->present, __ATOMIC_ACQUIRE); }
+bool tt_hid_copy_node(int i, char *out, size_t out_sz, bool *present = nullptr);
 /* the dev/coll a CreateFile path names ("\\?\hid#..."); implemented by devenum.cpp */
 bool tt_hid_path_lookup(const char *path, int *dev, int *coll);
 /* directory watched for hotplug (the /dev of the HID root) */

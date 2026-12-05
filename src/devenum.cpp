@@ -46,6 +46,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <memory>
 #include <algorithm>
 
 typedef DWORD CONFIGRET;
@@ -143,9 +144,9 @@ namespace {
 enum Kind { K_ROOT, K_USBDEV, K_USBIF, K_BT, K_BUS, K_HID, K_ADAPTER, K_MONITOR, K_XUSB, K_CUSTOM };
 struct Node {
     std::string id; int parent; Kind kind; int dev, coll; bool present; bool notified;   /* notified: what the watcher last reported */
-    tt_display_mon *mon;          /* K_MONITOR: identity as of the last scan (kept for phantoms) */
-    tt_display_adapter *adapter;  /* K_ADAPTER */
-    tt_joy_info *joy;             /* K_XUSB: the pad as of the last scan (dev: its joystick id, coll: its HID device or -1) */
+    std::shared_ptr<const tt_display_mon> mon;          /* K_MONITOR: immutable snapshot as of the last scan (kept for phantoms) */
+    std::shared_ptr<const tt_display_adapter> adapter;  /* K_ADAPTER */
+    std::shared_ptr<const tt_joy_info> joy;             /* K_XUSB: the pad as of the last scan (dev: its joystick id, coll: its HID device or -1) */
     GUID custom_cls{};            /* K_CUSTOM: setup class GUID */
     std::string custom_desc;      /* K_CUSTOM: device description */
     bool registered = true;       /* false for SetupDiCreateDeviceInfo before SetupDiRegisterDeviceInfo */
@@ -210,7 +211,7 @@ int hid_of_input(const char *syspath, int n)
     for (int di = 0; di < n; di++) {
         tt_hid_dev *d = tt_hid_get(di);
         size_t l = d ? strlen(d->syspath) : 0;
-        if (d && d->present && l && !strncmp(syspath, d->syspath, l) && syspath[l] == '/') return di;
+        if (tt_hid_present(d) && l && !strncmp(syspath, d->syspath, l) && syspath[l] == '/') return di;
     }
     return -1;
 }
@@ -260,7 +261,7 @@ void sync_nodes()
     bool want_pads = __atomic_load_n(&xusb_on, __ATOMIC_ACQUIRE);
     for (int di = 0; di < n && !want_pads; di++) {
         tt_hid_dev *d = tt_hid_get(di);
-        want_pads = d && d->present && game_coll(d) >= 0;
+        want_pads = tt_hid_present(d) && game_coll(d) >= 0;
     }
     std::vector<tt_joy_info> pads;
     if (want_pads) {
@@ -277,7 +278,7 @@ void sync_nodes()
     for (size_t i = 1; i < nodes.size(); i++) if (nodes[i].kind != K_CUSTOM) nodes[i].present = false;
     for (int di = 0; di < n; di++) {
         tt_hid_dev *d = tt_hid_get(di);
-        if (!d || !d->present) continue;
+        if (!tt_hid_present(d)) continue;
         int parent;
         if (d->bus == 3) {
             std::string inst = serial_ok(d->serial) ? d->serial : fmt("6&%08X&0&1", d->usb_hash);
@@ -310,21 +311,18 @@ void sync_nodes()
             ni = add_node_locked(fmt("%s&IG_00\\9&%08X&0&0000", hid_prefix(d).c_str(), d->hash), parent, K_XUSB, (int)j.id, di);
         } else
             ni = add_node_locked(fmt("USB\\VID_%04X&PID_%04X\\6&%08X&0&1", j.vendor, j.product, fnv((pad_position(j) + "/xusb").c_str())), 0, K_XUSB, (int)j.id, -1);
-        if (!nodes[ni].joy) nodes[ni].joy = new tt_joy_info;
-        *nodes[ni].joy = j;
+        nodes[ni].joy = std::make_shared<const tt_joy_info>(j);
     }
     /* the display adapter and its monitors */
     tt_display_adapter ad;
     tt_display_adapter_info(&ad);
     int an = add_node_locked(tt_display_adapter_id(ad), 0, K_ADAPTER, -1, -1);
-    if (!nodes[an].adapter) nodes[an].adapter = new tt_display_adapter;
-    *nodes[an].adapter = ad;
+    nodes[an].adapter = std::make_shared<const tt_display_adapter>(ad);
     for (int i = 0; i < tt_wl_monitor_count(); i++) {
         tt_display_mon m;
         tt_display_monitor(i, &m);
         int mn = add_node_locked(tt_display_monitor_id(m), an, K_MONITOR, i, -1);
-        if (!nodes[mn].mon) nodes[mn].mon = new tt_display_mon;
-        *nodes[mn].mon = m;
+        nodes[mn].mon = std::make_shared<const tt_display_mon>(m);
     }
 }
 /* the node of a DEVINST, or -1 */
@@ -971,7 +969,7 @@ bool iface_prop_ref(const IfaceRef &ir, const DEVPROPKEY &k, Prop &p)
         switch (k.pid) {
         case 2: prop_val(p, DEVPROP_TYPE_UINT16, (USHORT)c->usage_page); return true;
         case 3: prop_val(p, DEVPROP_TYPE_UINT16, (USHORT)c->usage); return true;
-        case 4: prop_val(p, DEVPROP_TYPE_BOOLEAN, (BYTE)(access(d->node, W_OK) ? 0xFF : 0)); return true;
+        case 4: { char node[512]; bool ro = !tt_hid_copy_node(n.dev, node, sizeof node) || access(node, W_OK); prop_val(p, DEVPROP_TYPE_BOOLEAN, (BYTE)(ro ? 0xFF : 0)); return true; }
         case 5: prop_val(p, DEVPROP_TYPE_UINT16, (USHORT)d->vid); return true;
         case 6: prop_val(p, DEVPROP_TYPE_UINT16, (USHORT)d->pid); return true;
         case 7: prop_val(p, DEVPROP_TYPE_UINT16, (USHORT)d->ver); return true;
@@ -3276,14 +3274,16 @@ struct Notif {
     cm_cb cb;
     HWND hwnd;
     bool dead;
-    int busy;                 /* callbacks running */
+    int busy;                 /* active CM callback invocations */
+    int refs;                 /* pins keeping Notif alive across deliver() and remove_notif() waits */
 };
 pthread_mutex_t notif_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t notif_cond = PTHREAD_COND_INITIALIZER;
 std::vector<Notif *> notifs;
-DWORD watcher_tid;
+DWORD watcher_tid;            /* atomic */
 bool watcher_started;
-int kick_fd = -1;   /* written by tt_devenum_kick, read by the watcher */
+pthread_once_t baseline_once = PTHREAD_ONCE_INIT;
+int kick_fd = -1;             /* atomic: written by tt_devenum_kick, read by the watcher */
 
 /* deliver one event to the registrations that want it; runs on the watcher (a Windows thread) */
 void deliver(const Node &n, bool arrival)
@@ -3291,13 +3291,38 @@ void deliver(const Node &n, bool arrival)
     const GUID *ic = iface_class(n.kind);
     std::string path = ic ? iface_path(n) : "";
     std::vector<Notif *> list;
-    { tt::ScopedLock l(notif_lock); for (Notif *r : notifs) if (!r->dead) { r->busy++; list.push_back(r); } }
+    { tt::ScopedLock l(notif_lock); for (Notif *r : notifs) if (!r->dead) { r->refs++; list.push_back(r); } }
     for (Notif *r : list) {
         std::vector<uint8_t> data;
         auto with_string = [&](size_t off, const std::string &s) {
             data.assign(off + put_w(s, NULL, 0) * 2, 0);
             put_w(s, (WCHAR *)(data.data() + off), (DWORD)(data.size() - off) / 2);
         };
+        /* Check r->dead under notif_lock before each delivery so an unregistered callback is never called. */
+        pthread_mutex_lock(&notif_lock);
+        if (r->dead) { pthread_mutex_unlock(&notif_lock); continue; }
+        if (r->type == 3) {
+            bool match = ic && (r->all || guid_eq(r->guid, *ic));
+            HWND hwnd = r->hwnd;
+            pthread_mutex_unlock(&notif_lock);
+            if (match) {
+                /* Do not hold r->busy across SendMessageTimeoutW: the UI thread's WM_DEVICECHANGE
+                 * handler may call UnregisterDeviceNotification, which would otherwise deadlock 5s. */
+                with_string(28, path);
+                DWORD hdr[3] = { (DWORD)data.size(), 5, 0 };
+                memcpy(data.data(), hdr, 12);
+                memcpy(data.data() + 12, ic, 16);
+                typedef LRESULT (WINAPI *smto_t)(HWND, UINT, WPARAM, LPARAM, UINT, UINT, DWORD_PTR *);
+                static smto_t smto;
+                if (!smto) smto = (smto_t)tt_builtin_lookup("user32", "SendMessageTimeoutW");
+                DWORD_PTR res;
+                if (smto) smto(hwnd, 0x0219 /* WM_DEVICECHANGE */, arrival ? 0x8000 /* DBT_DEVICEARRIVAL */ : 0x8004 /* DBT_DEVICEREMOVECOMPLETE */,
+                               (LPARAM)data.data(), 2 /* SMTO_ABORTIFHUNG */, 5000, &res);
+            }
+            continue;
+        }
+        r->busy++;
+        pthread_mutex_unlock(&notif_lock);
         if (r->type == 0 && ic && (r->all || guid_eq(r->guid, *ic))) {
             with_string(24, path);
             *(DWORD *)data.data() = 0;
@@ -3308,29 +3333,30 @@ void deliver(const Node &n, bool arrival)
             *(DWORD *)data.data() = 2;
             if (arrival) {
                 r->cb((HANDLE)r, r->ctx, 7 /* DEVICEINSTANCEENUMERATED */, data.data(), (DWORD)data.size());
-                r->cb((HANDLE)r, r->ctx, 8 /* DEVICEINSTANCESTARTED */, data.data(), (DWORD)data.size());
+                bool alive;
+                { tt::ScopedLock l(notif_lock); alive = !r->dead; }
+                if (alive) r->cb((HANDLE)r, r->ctx, 8 /* DEVICEINSTANCESTARTED */, data.data(), (DWORD)data.size());
             } else r->cb((HANDLE)r, r->ctx, 9 /* DEVICEINSTANCEREMOVED */, data.data(), (DWORD)data.size());
         } else if (r->type == 1 && !arrival && ((n.kind == K_HID && n.dev == r->dev) || (n.kind == K_XUSB && r->xjoy >= 0 && n.dev == r->xjoy))) {
             data.assign(32, 0);
             *(DWORD *)data.data() = 1;
             r->cb((HANDLE)r, r->ctx, 6 /* DEVICEREMOVECOMPLETE */, data.data(), (DWORD)data.size());
-        } else if (r->type == 3 && ic && (r->all || guid_eq(r->guid, *ic))) {
-            /* DEV_BROADCAST_DEVICEINTERFACE_W: size, type 5, reserved, class GUID, name */
-            with_string(28, path);
-            DWORD hdr[3] = { (DWORD)data.size(), 5, 0 };
-            memcpy(data.data(), hdr, 12);
-            memcpy(data.data() + 12, ic, 16);
-            typedef LRESULT (WINAPI *smto_t)(HWND, UINT, WPARAM, LPARAM, UINT, UINT, DWORD_PTR *);
-            static smto_t smto;
-            if (!smto) smto = (smto_t)tt_builtin_lookup("user32", "SendMessageTimeoutW");
-            DWORD_PTR res;
-            if (smto) smto(r->hwnd, 0x0219 /* WM_DEVICECHANGE */, arrival ? 0x8000 /* DBT_DEVICEARRIVAL */ : 0x8004 /* DBT_DEVICEREMOVECOMPLETE */,
-                           (LPARAM)data.data(), 2 /* SMTO_ABORTIFHUNG */, 5000, &res);
         }
+        pthread_mutex_lock(&notif_lock);
+        r->busy--;
+        pthread_cond_broadcast(&notif_cond);
+        pthread_mutex_unlock(&notif_lock);
     }
     tt::ScopedLock l(notif_lock);
-    for (Notif *r : list) r->busy--;
-    pthread_cond_broadcast(&notif_cond);
+    for (Notif *r : list) {
+        r->refs--;
+        if (r->dead && !r->refs && !r->busy) {
+            auto it = std::find(notifs.begin(), notifs.end(), r);
+            if (it != notifs.end()) notifs.erase(it);
+            tt::kill_magic(r->magic);
+            delete r;
+        }
+    }
 }
 
 /* rescan and report what changed since the last report (other threads rescan too, so the
@@ -3355,17 +3381,18 @@ void baseline()
 
 WINAPI DWORD watcher(void *)
 {
-    watcher_tid = (DWORD)syscall(SYS_gettid);
+    __atomic_store_n(&watcher_tid, (DWORD)syscall(SYS_gettid), __ATOMIC_RELEASE);
     int in = inotify_init1(IN_CLOEXEC);
     if (in < 0) return 0;
     inotify_add_watch(in, tt_hid_dev_dir(), IN_CREATE | IN_DELETE | IN_ATTRIB | IN_MOVED_TO | IN_MOVED_FROM);
     rescan_and_notify();   /* anything that changed between the registration and the watch */
     char buf[4096] __attribute__((aligned(8)));
+    int kfd = __atomic_load_n(&kick_fd, __ATOMIC_ACQUIRE);
     for (;;) {
-        struct pollfd w[2] = { { in, POLLIN, 0 }, { kick_fd, POLLIN, 0 } };
-        if (poll(w, kick_fd >= 0 ? 2 : 1, -1) < 0) { if (errno == EINTR) continue; break; }
-        if (w[1].revents & POLLIN) {   /* monitors changed (tt_devenum_kick) */
-            uint64_t v; if (read(kick_fd, &v, 8) != 8) {}
+        struct pollfd w[2] = { { in, POLLIN, 0 }, { kfd, POLLIN, 0 } };
+        if (poll(w, kfd >= 0 ? 2 : 1, -1) < 0) { if (errno == EINTR) continue; break; }
+        if (kfd >= 0 && (w[1].revents & POLLIN)) {   /* monitors changed (tt_devenum_kick) */
+            uint64_t v; if (read(kfd, &v, 8) != 8) {}
             rescan_and_notify();
             if (!(w[0].revents & POLLIN)) continue;
         }
@@ -3386,35 +3413,37 @@ WINAPI DWORD watcher(void *)
     close(in);
     return 0;
 }
-void start_watcher()
-{
-    tt::ScopedLock l(notif_lock);
-    if (watcher_started) return;
-    watcher_started = true;
-    kick_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-    typedef BOOL (WINAPI *ch_t)(HANDLE);
-    HANDLE t = ((ct_t)tt_builtin_lookup("kernel32", "CreateThread"))(NULL, 0, watcher, NULL, 0, NULL);
-    if (t) ((ch_t)tt_builtin_lookup("kernel32", "CloseHandle"))(t);
-}
 Notif *add_notif(Notif *n)
 {
-    bool first;
-    { tt::ScopedLock l(notif_lock); first = !watcher_started; }
-    if (first) baseline();   /* devices present now are not news */
-    { tt::ScopedLock l(notif_lock); notifs.push_back(n); }
-    start_watcher();
+    /* Run baseline() exactly once before any registration is added or watcher starts so concurrent
+     * first callers cannot race and clobber n.notified after watcher begins. */
+    pthread_once(&baseline_once, [] { baseline(); });
+    tt::ScopedLock l(notif_lock);
+    notifs.push_back(n);
+    if (!watcher_started) {
+        watcher_started = true;
+        int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        __atomic_store_n(&kick_fd, fd, __ATOMIC_RELEASE);
+        typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
+        typedef BOOL (WINAPI *ch_t)(HANDLE);
+        HANDLE t = ((ct_t)tt_builtin_lookup("kernel32", "CreateThread"))(NULL, 0, watcher, NULL, 0, NULL);
+        if (t) ((ch_t)tt_builtin_lookup("kernel32", "CloseHandle"))(t);
+    }
     return n;
 }
 bool remove_notif(Notif *n)
 {
     tt::ScopedLock l(notif_lock);
     auto it = std::find(notifs.begin(), notifs.end(), n);
-    if (it == notifs.end() || n->magic != NOTIFY_MAGIC) return false;
+    if (it == notifs.end() || n->magic != NOTIFY_MAGIC || n->dead) return false;
     n->dead = true;
+    notifs.erase(it);
+    n->refs++;
     /* wait for running callbacks, unless this is one of them */
-    if ((DWORD)syscall(SYS_gettid) != watcher_tid) while (n->busy) pthread_cond_wait(&notif_cond, &notif_lock);
-    if (!n->busy) { notifs.erase(it); tt::kill_magic(n->magic); delete n; }
+    if ((DWORD)syscall(SYS_gettid) != __atomic_load_n(&watcher_tid, __ATOMIC_ACQUIRE))
+        while (n->busy) pthread_cond_wait(&notif_cond, &notif_lock);
+    n->refs--;
+    if (!n->busy && !n->refs) { tt::kill_magic(n->magic); delete n; }
     return true;
 }
 }   /* namespace */
@@ -3426,7 +3455,7 @@ static WINAPI CONFIGRET tt_CM_Register_Notification(CM_NOTIFY_FILTER *f, void *c
     *out = NULL;
     if (f->cbSize != sizeof *f) return CR_INVALID_DATA;
     if (f->Flags & ~3u) return CR_INVALID_FLAG;
-    Notif *n = new Notif{ NOTIFY_MAGIC, f->FilterType, false, {}, "", -1, -1, ctx, cb, NULL, false, 0 };
+    Notif *n = new Notif{ NOTIFY_MAGIC, f->FilterType, false, {}, "", -1, -1, ctx, cb, NULL, false, 0, 0 };
     switch (f->FilterType) {
     case 0: n->all = f->Flags & 1; if (!n->all) { n->guid = f->u.ClassGuid; want_xusb(&n->guid); } break;
     case 1: {
@@ -3463,7 +3492,7 @@ static WINAPI HANDLE tt_RegisterDeviceNotificationW(HANDLE recipient, void *filt
     if (!filter) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     DWORD hdr[3]; memcpy(hdr, filter, sizeof hdr);
     if (hdr[0] < 12) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    Notif *n = new Notif{ NOTIFY_MAGIC, 3, false, {}, "", -1, -1, NULL, NULL, (HWND)recipient, false, 0 };
+    Notif *n = new Notif{ NOTIFY_MAGIC, 3, false, {}, "", -1, -1, NULL, NULL, (HWND)recipient, false, 0, 0 };
     if (hdr[1] == 5 /* DBT_DEVTYP_DEVICEINTERFACE */) {
         if (hdr[0] < sizeof(DEV_BROADCAST_DEVICEINTERFACE_)) { delete n; tt_set_last_error(ERROR_INVALID_DATA); return NULL; }
         n->all = flags & 4 /* DEVICE_NOTIFY_ALL_INTERFACE_CLASSES */;
