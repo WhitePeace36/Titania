@@ -758,6 +758,33 @@ static void WINAPI periodic_self_remove_cb(IUnknown *ctx)
     }
 }
 
+/* H1: RtwqShutdown() called from inside periodic callback A while periodic callback B is running */
+static HANDLE h1_b_entered, h1_a_done;
+static volatile LONG h1_a_ran, h1_b_ran, h1_b_done;
+static volatile HRESULT h1_shut_hr = E_FAIL;
+static volatile DWORD h1_b_key;
+
+static void WINAPI h1_cb_b(IUnknown *ctx)
+{
+    (void)ctx;
+    if (InterlockedExchange(&h1_b_ran, 1) == 0) {
+        SetEvent(h1_b_entered);
+        Sleep(80);
+        InterlockedExchange(&h1_b_done, 1);
+    }
+}
+static void WINAPI h1_cb_a(IUnknown *ctx)
+{
+    (void)ctx;
+    if (InterlockedExchange(&h1_a_ran, 1) == 0) {
+        WaitForSingleObject(h1_b_entered, 3000);
+        DWORD kb = (DWORD)InterlockedCompareExchange((volatile LONG *)&h1_b_key, 0, 0);
+        if (kb) pRtwqRemovePeriodicCallback(kb);   /* B is still in flight; active_periodic == 2, mine == 1 */
+        h1_shut_hr = pRtwqShutdown();              /* must wake when B finishes (2 -> 1 == mine), not deadlock! */
+        SetEvent(h1_a_done);
+    }
+}
+
 typedef struct {
     IRtwqAsyncCallback iface;
     volatile LONG ref;
@@ -868,6 +895,25 @@ static void test_audit_regressions(void)
         Sleep(30);
         CHECK(InterlockedCompareExchange(&self_rem_calls, 0, 0) == 1);
         CloseHandle(self_rem_done);
+    }
+    /* H1: RtwqShutdown() from periodic callback A while periodic callback B is running */
+    {
+        h1_b_entered = CreateEventW(NULL, TRUE, FALSE, NULL);
+        h1_a_done = CreateEventW(NULL, FALSE, FALSE, NULL);
+        h1_a_ran = h1_b_ran = h1_b_done = 0;
+        h1_shut_hr = E_FAIL;
+        h1_b_key = 0;
+        DWORD ka = 0, kb = 0;
+        CHECK(pRtwqAddPeriodicCallback(h1_cb_b, NULL, &kb) == S_OK && kb != 0);
+        InterlockedExchange((volatile LONG *)&h1_b_key, (LONG)kb);
+        CHECK(WaitForSingleObject(h1_b_entered, 3000) == WAIT_OBJECT_0);
+        CHECK(pRtwqAddPeriodicCallback(h1_cb_a, NULL, &ka) == S_OK && ka != 0);
+        CHECK(WaitForSingleObject(h1_a_done, 5000) == WAIT_OBJECT_0);
+        CHECK(h1_shut_hr == S_OK);
+        CHECK(InterlockedCompareExchange(&h1_b_done, 0, 0) == 1);
+        CHECK(pRtwqStartup() == S_OK);
+        CloseHandle(h1_b_entered);
+        CloseHandle(h1_a_done);
     }
 
     /* Arch #4: Priority-ordered dispatch on standard, window, and serial queues */

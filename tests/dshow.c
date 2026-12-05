@@ -683,11 +683,12 @@ static void test_filters(void)
     }
     if (ds) CHECK(IBaseFilter_Release(ds) == 0);
 
-    /* Medium #23: AudioRenderer (DSoundRender) with nAvgBytesPerSec == 0 or < nBlockAlign must not SIGFPE */
+    /* Medium #23 & M1: AudioRenderer (DSoundRender) with nAvgBytesPerSec == 0, < nBlockAlign, or low rate (<16 Hz) */
     {
         IPin mock_out = { &ds_mock_pin_vtbl };
-        static const DWORD test_abps[2] = { 0, 1 };
-        for (int k = 0; k < 2; k++) {
+        static const DWORD test_abps[3] = { 0, 1, 0 };
+        static const DWORD test_rates[3] = { 48000, 48000, 8 };
+        for (int k = 0; k < 3; k++) {
             IBaseFilter *ar = new_filter(&CLSID_DSoundRender);
             CHECK(ar != NULL);
             if (!ar) continue;
@@ -698,7 +699,7 @@ static void test_filters(void)
             memset(&wf, 0, sizeof wf);
             wf.wFormatTag = WAVE_FORMAT_PCM;
             wf.nChannels = 2;
-            wf.nSamplesPerSec = 48000;
+            wf.nSamplesPerSec = test_rates[k];
             wf.wBitsPerSample = 16;
             wf.nBlockAlign = 4;
             wf.nAvgBytesPerSec = test_abps[k];
@@ -725,8 +726,9 @@ static void test_filters(void)
                 if (IMemAllocator_GetBuffer(alloc, &smp, NULL, NULL, 0) == S_OK && smp) {
                     BYTE *p = NULL;
                     IMediaSample_GetPointer(smp, &p);
-                    memset(p, 0, 256);
-                    IMediaSample_SetActualDataLength(smp, 256);
+                    DWORD bytes = test_rates[k] < 16 ? 32 : 256;
+                    memset(p, 0, bytes);
+                    IMediaSample_SetActualDataLength(smp, (LONG)bytes);
                     CHECK_HR(IMemInputPin_Receive(mi, smp), S_OK);
                     IMediaSample_Release(smp);
                 }

@@ -3421,6 +3421,7 @@ typedef struct {
     DWORD reported_len;
     DWORD lock_len;
     HRESULT lock_hr;
+    BOOL null_ptr;
     int locks;
     int unlocks;
     int set_len_calls;
@@ -3440,7 +3441,7 @@ static HRESULT WINAPI tb_lock(IMFMediaBuffer *t, BYTE **p, DWORD *max, DWORD *cu
     TrickBuf *b = (TrickBuf *)t;
     if (b->lock_hr < 0) return b->lock_hr;
     b->locks++;
-    if (p) *p = b->data;
+    if (p) *p = b->null_ptr ? NULL : b->data;
     if (max) *max = b->max_len;
     if (cur) *cur = b->lock_len;
     return S_OK;
@@ -3463,8 +3464,8 @@ static void test_sample_copy_to_buffer_safety(void)
     CHECK(MFCreateSample(&smp) == S_OK && smp);
 
     /* Case A: dst->Lock fails -> returns error, never unlocks or sets length */
-    TrickBuf src = { { &tb_vtbl }, 1, { 1, 2, 3, 4 }, 128, 4, 4, S_OK, 0, 0, 0 };
-    TrickBuf dst = { { &tb_vtbl }, 1, { 0 }, 16, 0, 0, E_FAIL, 0, 0, 0 };
+    TrickBuf src = { { &tb_vtbl }, 1, { 1, 2, 3, 4 }, 128, 4, 4, S_OK, FALSE, 0, 0, 0 };
+    TrickBuf dst = { { &tb_vtbl }, 1, { 0 }, 16, 0, 0, E_FAIL, FALSE, 0, 0, 0 };
     CHECK(IMFSample_AddBuffer(smp, &src.iface) == S_OK);
     CHECK(IMFSample_CopyToBuffer(smp, &dst.iface) == E_FAIL);
     CHECK(dst.unlocks == 0 && dst.set_len_calls == 0);
@@ -3477,7 +3478,7 @@ static void test_sample_copy_to_buffer_safety(void)
 
     /* Case B2: ConvertToContiguousBuffer propagates Lock failure and keeps original buffers */
     {
-        TrickBuf src2 = { { &tb_vtbl }, 1, { 5, 6, 7, 8 }, 128, 4, 4, S_OK, 0, 0, 0 };
+        TrickBuf src2 = { { &tb_vtbl }, 1, { 5, 6, 7, 8 }, 128, 4, 4, S_OK, FALSE, 0, 0, 0 };
         CHECK(IMFSample_AddBuffer(smp, &src2.iface) == S_OK);
         IMFMediaBuffer *contig = (IMFMediaBuffer *)1;
         DWORD count = 0;
@@ -3508,6 +3509,14 @@ static void test_sample_copy_to_buffer_safety(void)
     dst.locks = dst.unlocks = dst.set_len_calls = 0;
     CHECK(IMFSample_CopyToBuffer(smp, &dst.iface) == S_OK);
     CHECK(dst.reported_len == 3 && dst.data[0] == 0x11 && dst.data[1] == 0x22 && dst.data[2] == 0x33);
+
+    /* Case E (L1): dst->Lock returns S_OK with NULL pointer -> E_UNEXPECTED, both unlocked */
+    dst.null_ptr = TRUE;
+    src.locks = src.unlocks = 0;
+    dst.locks = dst.unlocks = dst.set_len_calls = 0;
+    CHECK(IMFSample_CopyToBuffer(smp, &dst.iface) == E_UNEXPECTED);
+    CHECK(src.locks == 1 && src.unlocks == 1 && dst.locks == 1 && dst.unlocks == 1 && dst.set_len_calls == 0);
+    dst.null_ptr = FALSE;
 
     IMFSample_Release(smp);
     CHECK(src.refs == 1 && dst.refs == 1);
