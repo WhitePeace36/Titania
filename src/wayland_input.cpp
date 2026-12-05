@@ -414,6 +414,20 @@ void tt_wl_pointer_lock(bool lock)
     tt_wl_unlock();
     flush();
 }
+/* Focus loss / inactive teardown: drop any active pointer lock and confinement without warping
+ * the pointer (and clear want_lock / confine_ww so hovering over the unfocused window never
+ * creates a new constraint until focus returns and update_pointer_mode re-evaluates). */
+void tt_wl_pointer_unlock_nowarp(void)
+{
+    tt_wl_lock();
+    bool changed = wl.want_lock || wl.locked != NULL || wl.confine_ww != NULL || wl.confined != NULL;
+    wl.want_lock = false;
+    wl.confine_ww = NULL;
+    if (wl.locked) drop_lock(false);
+    if (wl.confined) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; wl.confined_surface = NULL; }
+    tt_wl_unlock();
+    if (changed) flush();
+}
 /* ClipCursor: w's surface confines the pointer (r: the rectangle in w's surface coordinates, NULL the whole surface); w NULL: none */
 void tt_wl_pointer_confine(tt_window *w, const RECT *r)
 {

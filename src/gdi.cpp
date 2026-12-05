@@ -336,16 +336,51 @@ gdi_bitmap *tt_gdi::new_bitmap(int w, int h, int bpp)
     return b;
 }
 static bool row_bits(int bpp) { return bpp == 1 || bpp == 4 || bpp == 8 || bpp == 16 || bpp == 24 || bpp == 32; }
+static inline bool std_bgra_masks(const uint32_t m[4])
+{
+    return m[0] == 0x00FF0000u && m[1] == 0x0000FF00u && m[2] == 0x000000FFu && (!m[3] || m[3] == 0xFF000000u);
+}
+static inline bool std_16_masks(const uint32_t m[4], bool *r565)
+{
+    if (m[3]) return false;
+    if (m[0] == 0xF800u && m[1] == 0x07E0u && m[2] == 0x001Fu) { *r565 = true; return true; }
+    if (m[0] == 0x7C00u && m[1] == 0x03E0u && m[2] == 0x001Fu) { *r565 = false; return true; }
+    return false;
+}
+static inline uint32_t mask_extract8(uint32_t px, uint32_t m)
+{
+    if (!m) return 0;
+    int sh = __builtin_ctz(m);
+    uint32_t v = (px & m) >> sh, maxv = m >> sh;
+    return maxv == 255 ? v : maxv ? (uint32_t)(((uint64_t)v * 255 + maxv / 2) / maxv) : 0;
+}
+static inline uint32_t mask_pack8(uint32_t c8, uint32_t m)
+{
+    if (!m) return 0;
+    int sh = __builtin_ctz(m);
+    uint32_t maxv = m >> sh;
+    return ((maxv == 255 ? c8 : (uint32_t)(((uint64_t)c8 * maxv + 127) / 255)) << sh) & m;
+}
 static inline uint32_t expand16(const gdi_bitmap *b, uint16_t v)
 {
-    if (b->bitfields && b->masks[1] == 0x07E0) { uint32_t r = (v >> 11) & 31, g = (v >> 5) & 63, bl = v & 31; return ((r << 19 | r << 14) & 0xFF0000) | ((g << 10 | g << 4) & 0xFF00) | ((bl << 3 | bl >> 2) & 0xFF); }
+    bool r565 = false;
+    if (b->bitfields) {
+        if (!std_16_masks(b->masks, &r565))
+            return (mask_extract8(v, b->masks[3]) << 24) | (mask_extract8(v, b->masks[0]) << 16) |
+                   (mask_extract8(v, b->masks[1]) << 8) | mask_extract8(v, b->masks[2]);
+        if (r565) { uint32_t r = (v >> 11) & 31, g = (v >> 5) & 63, bl = v & 31; return ((r << 19 | r << 14) & 0xFF0000) | ((g << 10 | g << 4) & 0xFF00) | ((bl << 3 | bl >> 2) & 0xFF); }
+    }
     uint32_t r = (v >> 10) & 31, g = (v >> 5) & 31, bl = v & 31;
     return ((r << 3 | r >> 2) << 16) | ((g << 3 | g >> 2) << 8) | (bl << 3 | bl >> 2);
 }
 static inline uint16_t pack16(const gdi_bitmap *b, uint32_t p)
 {
+    bool r565 = false;
+    if (b->bitfields && !std_16_masks(b->masks, &r565))
+        return (uint16_t)(mask_pack8((p >> 24) & 0xFF, b->masks[3]) | mask_pack8((p >> 16) & 0xFF, b->masks[0]) |
+                          mask_pack8((p >> 8) & 0xFF, b->masks[1]) | mask_pack8(p & 0xFF, b->masks[2]));
     uint32_t r = (p >> 16) & 0xFF, g = (p >> 8) & 0xFF, bl = p & 0xFF;
-    if (b->bitfields && b->masks[1] == 0x07E0) return (uint16_t)((r >> 3) << 11 | (g >> 2) << 5 | (bl >> 3));
+    if (r565) return (uint16_t)((r >> 3) << 11 | (g >> 2) << 5 | (bl >> 3));
     return (uint16_t)((r >> 3) << 10 | (g >> 3) << 5 | (bl >> 3));
 }
 static int nearest_index(const gdi_bitmap *b, uint32_t p)
@@ -396,28 +431,11 @@ static const uint32_t *lut16(bool r565)
     __atomic_store_n(&tables[r565], t, __ATOMIC_RELEASE);
     return t;
 }
-static inline bool std_bgra_masks(const uint32_t m[4])
-{
-    return m[0] == 0x00FF0000u && m[1] == 0x0000FF00u && m[2] == 0x000000FFu && (!m[3] || m[3] == 0xFF000000u);
-}
-static inline uint32_t mask_extract8(uint32_t px, uint32_t m)
-{
-    if (!m) return 0;
-    int sh = __builtin_ctz(m);
-    uint32_t v = (px & m) >> sh, maxv = m >> sh;
-    return maxv == 255 ? v : maxv ? (uint32_t)(((uint64_t)v * 255 + maxv / 2) / maxv) : 0;
-}
-static inline uint32_t mask_pack8(uint32_t c8, uint32_t m)
-{
-    if (!m) return 0;
-    int sh = __builtin_ctz(m);
-    uint32_t maxv = m >> sh;
-    return ((maxv == 255 ? c8 : (uint32_t)(((uint64_t)c8 * maxv + 127) / 255)) << sh) & m;
-}
 void tt_gdi::bitmap_to32(const gdi_bitmap *b, int x, int y, int w, int h, uint32_t *out, long opitch)
 {
     if (w <= 0 || h <= 0) return;
-    const uint32_t *lut = b->bpp == 16 ? lut16(b->bitfields && b->masks[1] == 0x07E0) : nullptr;
+    bool r565 = false, custom16 = b->bpp == 16 && b->bitfields && !std_16_masks(b->masks, &r565);
+    const uint32_t *lut = b->bpp == 16 && !custom16 ? lut16(r565) : nullptr;
     bool custom32 = b->bpp == 32 && b->bitfields && !std_bgra_masks(b->masks);
     for (int r = 0; r < h; r++) {
         const uint8_t *row = b->top + (long)(y + r) * b->pitch;
@@ -435,7 +453,16 @@ void tt_gdi::bitmap_to32(const gdi_bitmap *b, int x, int y, int w, int h, uint32
             }
             break;
         case 24: { const uint8_t *s = row + (long)x * 3; for (int c = 0; c < w; c++, s += 3) o[c] = s[0] | s[1] << 8 | (uint32_t)s[2] << 16; break; }
-        case 16: { const uint8_t *s = row + (long)x * 2; for (int c = 0; c < w; c++, s += 2) { uint16_t px; memcpy(&px, s, 2); o[c] = lut[px]; } break; }
+        case 16: {
+            const uint8_t *s = row + (long)x * 2;
+            if (!custom16) for (int c = 0; c < w; c++, s += 2) { uint16_t px; memcpy(&px, s, 2); o[c] = lut[px]; }
+            else for (int c = 0; c < w; c++, s += 2) {
+                uint16_t px; memcpy(&px, s, 2);
+                o[c] = (mask_extract8(px, b->masks[3]) << 24) | (mask_extract8(px, b->masks[0]) << 16) |
+                       (mask_extract8(px, b->masks[1]) << 8) | mask_extract8(px, b->masks[2]);
+            }
+            break;
+        }
         case 8: { const uint8_t *s = row + x; for (int c = 0; c < w; c++) o[c] = b->pal[s[c]]; break; }
         case 4: for (int c = 0; c < w; c++) { int xx = x + c; o[c] = b->pal[(row[xx / 2] >> (xx & 1 ? 0 : 4)) & 15]; } break;
         case 1: for (int c = 0; c < w; c++) { int xx = x + c; o[c] = b->pal[(row[xx / 8] >> (7 - (xx & 7))) & 1]; } break;
@@ -445,7 +472,7 @@ void tt_gdi::bitmap_to32(const gdi_bitmap *b, int x, int y, int w, int h, uint32
 void tt_gdi::bitmap_from32(gdi_bitmap *b, int x, int y, int w, int h, const uint32_t *in, long ipitch)
 {
     if (w <= 0 || h <= 0) return;
-    bool r565 = b->bitfields && b->masks[1] == 0x07E0;
+    bool r565 = false, custom16 = b->bpp == 16 && b->bitfields && !std_16_masks(b->masks, &r565);
     bool custom32 = b->bpp == 32 && b->bitfields && !std_bgra_masks(b->masks);
     for (int r = 0; r < h; r++) {
         uint8_t *row = b->top + (long)(y + r) * b->pitch;
@@ -466,7 +493,13 @@ void tt_gdi::bitmap_from32(gdi_bitmap *b, int x, int y, int w, int h, const uint
         case 24: { uint8_t *d = row + (long)x * 3; for (int c = 0; c < w; c++, d += 3) { uint32_t p = s[c]; d[0] = (uint8_t)p; d[1] = (uint8_t)(p >> 8); d[2] = (uint8_t)(p >> 16); } continue; }
         case 16: {
             uint8_t *d = row + (long)x * 2;
-            if (r565) for (int c = 0; c < w; c++, d += 2) { uint32_t p = s[c]; uint16_t px = (uint16_t)(((p >> 19) & 31) << 11 | ((p >> 10) & 63) << 5 | ((p >> 3) & 31)); memcpy(d, &px, 2); }
+            if (custom16) for (int c = 0; c < w; c++, d += 2) {
+                uint32_t p = s[c];
+                uint16_t px = (uint16_t)(mask_pack8((p >> 24) & 0xFF, b->masks[3]) | mask_pack8((p >> 16) & 0xFF, b->masks[0]) |
+                                         mask_pack8((p >> 8) & 0xFF, b->masks[1]) | mask_pack8(p & 0xFF, b->masks[2]));
+                memcpy(d, &px, 2);
+            }
+            else if (r565) for (int c = 0; c < w; c++, d += 2) { uint32_t p = s[c]; uint16_t px = (uint16_t)(((p >> 19) & 31) << 11 | ((p >> 10) & 63) << 5 | ((p >> 3) & 31)); memcpy(d, &px, 2); }
             else for (int c = 0; c < w; c++, d += 2) { uint32_t p = s[c]; uint16_t px = (uint16_t)(((p >> 19) & 31) << 10 | ((p >> 11) & 31) << 5 | ((p >> 3) & 31)); memcpy(d, &px, 2); }
             continue;
         }

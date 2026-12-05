@@ -150,12 +150,14 @@ bool decode_dib(const BYTE *data, size_t size, icon_obj *o)
     size_t pal_off = std::max<size_t>(hsz, mask_end);
     if (pal_off + (size_t)ncol * 4 > size) return false;
     uint32_t rm = 0x00FF0000u, gm = 0x0000FF00u, bm = 0x000000FFu, am = 0xFF000000u;
-    bool custom32 = false, r565 = false;
+    bool custom32 = false, custom16 = false, r565 = false;
     if (comp == 3 || comp == 6) {
         rm = rd32(data + 40); gm = rd32(data + 44); bm = rd32(data + 48);
         am = (comp == 6 || hsz >= 56) ? rd32(data + 52) : 0;
         if (bpp == 32) custom32 = !(rm == 0x00FF0000u && gm == 0x0000FF00u && bm == 0x000000FFu && (!am || am == 0xFF000000u));
-        else r565 = gm == 0x07E0u;
+        else if (!am && rm == 0xF800u && gm == 0x07E0u && bm == 0x001Fu) r565 = true;
+        else if (!am && rm == 0x7C00u && gm == 0x03E0u && bm == 0x001Fu) r565 = false;
+        else custom16 = true;
     }
     const BYTE *pal = data + pal_off;
     const BYTE *xorb = pal + (size_t)ncol * 4;
@@ -179,7 +181,10 @@ bool decode_dib(const BYTE *data, size_t size, icon_obj *o)
             else if (bpp == 24) px = (uint32_t)row[3 * x] | ((uint32_t)row[3 * x + 1] << 8) | ((uint32_t)row[3 * x + 2] << 16);
             else if (bpp == 16) {
                 WORD v = rd16(row + 2 * x);
-                if (r565) px = ((uint32_t)((v >> 11) & 31) * 255 / 31) << 16 | ((uint32_t)((v >> 5) & 63) * 255 / 63) << 8 | (uint32_t)(v & 31) * 255 / 31;
+                if (custom16) {
+                    px = (mask_extract8(v, am) << 24) | (mask_extract8(v, rm) << 16) | (mask_extract8(v, gm) << 8) | mask_extract8(v, bm);
+                    if (am) any_alpha |= (px >> 24) != 0;
+                } else if (r565) px = ((uint32_t)((v >> 11) & 31) * 255 / 31) << 16 | ((uint32_t)((v >> 5) & 63) * 255 / 63) << 8 | (uint32_t)(v & 31) * 255 / 31;
                 else px = ((uint32_t)((v >> 10) & 31) * 255 / 31) << 16 | ((uint32_t)((v >> 5) & 31) * 255 / 31) << 8 | (uint32_t)(v & 31) * 255 / 31;
             }
             else {
@@ -190,7 +195,7 @@ bool decode_dib(const BYTE *data, size_t size, icon_obj *o)
             o->and_mask[(size_t)y * w + x] = have_and ? (arow[x / 8] >> (7 - x % 8)) & 1 : 0;
         }
     }
-    if (bpp == 32 && any_alpha) o->alpha = true;
+    if ((bpp == 32 || (bpp == 16 && custom16 && am)) && any_alpha) o->alpha = true;
     else {
         for (size_t i = 0; i < o->argb.size(); i++) o->argb[i] = (o->argb[i] & 0xFFFFFF) | (o->and_mask[i] ? 0u : 0xFF000000u);
         if (bpp == 1) {                                       /* monochrome: keep the XOR plane for inverting pixels */

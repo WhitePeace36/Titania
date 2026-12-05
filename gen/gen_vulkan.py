@@ -63,7 +63,7 @@ def main():
             continue
         call = ", ".join("NULL" if a[2] else a[1] for a in args)
         rv = "" if ret == "void" else "return "
-        o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl}) {{ {rv}tt_real_{name}({call}); }}")
+        o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl}) {{ {rv}__atomic_load_n(&tt_real_{name}, __ATOMIC_ACQUIRE)({call}); }}")
     o.append("")
     o.append("typedef struct { const char *name; void *thunk; void **real; int level; } tt_vk_func;")
     o.append("static const tt_vk_func tt_vk_funcs[] = {")

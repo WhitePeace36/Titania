@@ -40,12 +40,15 @@ static void *libvk;
 static PFN_vkGetInstanceProcAddr host_gipa;
 static pthread_mutex_t vk_lock = PTHREAD_MUTEX_INITIALIZER;
 static VkInstance any_instance;
-static VkInstance live_instances[64];
-static int n_live_instances;
+static std::vector<VkInstance> *live_instances(void)
+{
+    static auto *v = new std::vector<VkInstance>();
+    return v;
+}
 
 static bool vk_load(void)
 {
-    if (host_gipa) return true;
+    if (__atomic_load_n(&host_gipa, __ATOMIC_ACQUIRE)) return true;
     pthread_mutex_lock(&vk_lock);
     if (!host_gipa) {
         libvk = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -53,13 +56,13 @@ static bool vk_load(void)
         if (libvk) {
             PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)dlsym(libvk, "vkGetInstanceProcAddr");
             for (int i = 0; i < TT_VK_NFUNCS; i++)
-                if (tt_vk_funcs[i].level == 0) *tt_vk_funcs[i].real = (void *)gipa(NULL, tt_vk_funcs[i].name);
-            tt_real_vkGetInstanceProcAddr = gipa;
+                if (tt_vk_funcs[i].level == 0) __atomic_store_n(tt_vk_funcs[i].real, (void *)gipa(NULL, tt_vk_funcs[i].name), __ATOMIC_RELEASE);
+            __atomic_store_n(&tt_real_vkGetInstanceProcAddr, gipa, __ATOMIC_RELEASE);
             __atomic_store_n(&host_gipa, gipa, __ATOMIC_RELEASE);
         } else tt_log("vulkan: cannot load host libvulkan.so.1: %s\n", dlerror());
     }
     pthread_mutex_unlock(&vk_lock);
-    return host_gipa != NULL;
+    return __atomic_load_n(&host_gipa, __ATOMIC_ACQUIRE) != NULL;
 }
 
 /* the thunk table sorted by name, made once: concurrent first lookups wait for it (bug: an unguarded "ready" flag
@@ -299,45 +302,143 @@ static void sort_surface_formats2(VkSurfaceFormat2KHR *fmts, uint32_t count)
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice pd, VkSurfaceKHR s, uint32_t *n, VkSurfaceFormatKHR *fmts)
 {
-    VkResult r = tt_real_vkGetPhysicalDeviceSurfaceFormatsKHR(pd, s, n, fmts);
-    if ((r == VK_SUCCESS || r == VK_INCOMPLETE) && fmts && n) sort_surface_formats(fmts, *n);
+    PFN_vkGetPhysicalDeviceSurfaceFormatsKHR real_fn = __atomic_load_n(&tt_real_vkGetPhysicalDeviceSurfaceFormatsKHR, __ATOMIC_ACQUIRE);
+    uint32_t cap = (fmts && n) ? *n : 0;
+    VkResult r = real_fn(pd, s, n, fmts);
+    if (r == VK_SUCCESS && fmts && n) {
+        sort_surface_formats(fmts, *n);
+        return r;
+    }
+    /* On truncated queries (e.g. *n == 1), fetch & sort the full host list so B8G8R8A8_UNORM still lands at index 0 */
+    if (r == VK_INCOMPLETE && fmts && n && cap > 0) {
+        uint32_t total = 0;
+        if (real_fn(pd, s, &total, NULL) == VK_SUCCESS && total > 0) {
+            std::vector<VkSurfaceFormatKHR> all(total);
+            VkResult r2 = real_fn(pd, s, &total, all.data());
+            if (r2 == VK_SUCCESS || r2 == VK_INCOMPLETE) {
+                uint32_t got = total < (uint32_t)all.size() ? total : (uint32_t)all.size();
+                sort_surface_formats(all.data(), got);
+                uint32_t copy = cap < got ? cap : got;
+                memcpy(fmts, all.data(), copy * sizeof *fmts);
+                *n = copy;
+                return (r2 == VK_INCOMPLETE || copy < got) ? VK_INCOMPLETE : VK_SUCCESS;
+            }
+        }
+        sort_surface_formats(fmts, *n);
+    }
     return r;
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceFormats2KHR(VkPhysicalDevice pd, const VkPhysicalDeviceSurfaceInfo2KHR *info, uint32_t *n, VkSurfaceFormat2KHR *fmts)
 {
-    VkResult r = tt_real_vkGetPhysicalDeviceSurfaceFormats2KHR(pd, info, n, fmts);
-    if ((r == VK_SUCCESS || r == VK_INCOMPLETE) && fmts && n) sort_surface_formats2(fmts, *n);
+    PFN_vkGetPhysicalDeviceSurfaceFormats2KHR real_fn = __atomic_load_n(&tt_real_vkGetPhysicalDeviceSurfaceFormats2KHR, __ATOMIC_ACQUIRE);
+    uint32_t cap = (fmts && n) ? *n : 0;
+    VkResult r = real_fn(pd, info, n, fmts);
+    if (r == VK_SUCCESS && fmts && n) {
+        sort_surface_formats2(fmts, *n);
+        return r;
+    }
+    if (r == VK_INCOMPLETE && fmts && n && cap > 0) {
+        bool any_pnext = false;
+        for (uint32_t i = 0; i < cap; i++) if (fmts[i].pNext) { any_pnext = true; break; }
+        if (!any_pnext) {
+            uint32_t total = 0;
+            if (real_fn(pd, info, &total, NULL) == VK_SUCCESS && total > 0) {
+                std::vector<VkSurfaceFormat2KHR> all(total);
+                for (uint32_t i = 0; i < total; i++) { all[i] = {}; all[i].sType = VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR; }
+                VkResult r2 = real_fn(pd, info, &total, all.data());
+                if (r2 == VK_SUCCESS || r2 == VK_INCOMPLETE) {
+                    uint32_t got = total < (uint32_t)all.size() ? total : (uint32_t)all.size();
+                    sort_surface_formats2(all.data(), got);
+                    uint32_t copy = cap < got ? cap : got;
+                    memcpy(fmts, all.data(), copy * sizeof *fmts);
+                    *n = copy;
+                    return (r2 == VK_INCOMPLETE || copy < got) ? VK_INCOMPLETE : VK_SUCCESS;
+                }
+            }
+        }
+        sort_surface_formats2(fmts, *n);
+    }
     return r;
 }
-/* Windows drivers always report a valid adapter LUID matching DXGI/D3DKMT/DXCore (display.cpp:
- * 0x54540001 for adapter 0, 0x54540002 for adapter 1, ...); Linux ICDs leave deviceLUIDValid == VK_FALSE. */
-static void fix_device_luid(VkPhysicalDeviceProperties2 *p)
+/* Windows drivers report a valid adapter LUID matching DXGI/D3DKMT/DXCore (display.cpp: 0x54540001 for
+ * adapter 0, 0x54540002 for adapter 1, ...); Linux ICDs leave deviceLUIDValid == VK_FALSE. Match by PCI
+ * BDF first (disambiguates identical multi-GPUs), then unique (vendorID, deviceID), and only fall back
+ * to adapter 0 when no PCI GPUs exist (leaving software ICDs like lavapipe without a colliding LUID). */
+static void fix_device_luid(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *p, PFN_vkGetPhysicalDeviceProperties2 real_fn)
 {
     if (!p) return;
     VkPhysicalDeviceIDProperties *id = NULL;
     VkPhysicalDeviceVulkan11Properties *v11 = NULL;
+    const VkPhysicalDevicePCIBusInfoPropertiesEXT *pci_in = NULL;
     int cnt = 0;
-    for (VkBaseOutStructure *x = (VkBaseOutStructure *)p->pNext; x && cnt < 64; x = x->pNext, cnt++) {
+    for (VkBaseOutStructure *x = (VkBaseOutStructure *)p->pNext; x && cnt < 1024; x = x->pNext, cnt++) {
         if (x->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES) id = (VkPhysicalDeviceIDProperties *)x;
         else if (x->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES) v11 = (VkPhysicalDeviceVulkan11Properties *)x;
+        else if (x->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT) pci_in = (const VkPhysicalDevicePCIBusInfoPropertiesEXT *)x;
     }
-    if ((!id || id->deviceLUIDValid) && (!v11 || v11->deviceLUIDValid)) return;
-    struct { DWORD lo; LONG hi; } luid = { 0x54540001u, 0 };
-    static_assert(sizeof luid == VK_LUID_SIZE, "LUID size mismatch");
+    if (!id && !v11) return;
     std::vector<tt_display_adapter> adapters;
     tt_display_adapters(adapters);
+    bool have_pci = false;
+    int ven_dev_matches = 0;
+    const tt_display_adapter *first_vd = NULL;
     for (const auto &a : adapters) {
-        if (a.pci && a.ven == p->properties.vendorID && a.dev == p->properties.deviceID) {
-            luid = { a.luid_low, a.luid_high };
-            break;
+        if (!a.pci) continue;
+        have_pci = true;
+        if (a.ven == p->properties.vendorID && a.dev == p->properties.deviceID) {
+            if (!first_vd) first_vd = &a;
+            ven_dev_matches++;
         }
     }
-    if (id && !id->deviceLUIDValid) {
+    VkPhysicalDevicePCIBusInfoPropertiesEXT pci_q = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT };
+    const VkPhysicalDevicePCIBusInfoPropertiesEXT *pci = pci_in;
+    if (!pci && ven_dev_matches > 1 && pd && real_fn) {
+        PFN_vkEnumerateDeviceExtensionProperties edep = __atomic_load_n(&tt_real_vkEnumerateDeviceExtensionProperties, __ATOMIC_ACQUIRE);
+        uint32_t ne = 0;
+        if (edep && edep(pd, NULL, &ne, NULL) == VK_SUCCESS && ne > 0) {
+            std::vector<VkExtensionProperties> exts(ne);
+            if (edep(pd, NULL, &ne, exts.data()) == VK_SUCCESS) {
+                uint32_t cnt_e = ne < (uint32_t)exts.size() ? ne : (uint32_t)exts.size();
+                for (uint32_t i = 0; i < cnt_e; i++) {
+                    if (!strcmp(exts[i].extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME)) {
+                        VkPhysicalDeviceProperties2 q2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pci_q };
+                        real_fn(pd, &q2);
+                        pci = &pci_q;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    const tt_display_adapter *match = NULL;
+    if (pci && have_pci) {
+        for (const auto &a : adapters) {
+            if (a.pci && a.ven == p->properties.vendorID && a.dev == p->properties.deviceID &&
+                a.pci_domain == pci->pciDomain && a.pci_bus == pci->pciBus &&
+                a.pci_dev == pci->pciDevice && a.pci_func == pci->pciFunction) {
+                match = &a;
+                break;
+            }
+        }
+    }
+    if (!match && first_vd) match = first_vd;
+    struct { DWORD lo; LONG hi; } luid = {};
+    static_assert(sizeof luid == VK_LUID_SIZE, "LUID size mismatch");
+    bool valid = false;
+    if (match) {
+        luid = { match->luid_low, match->luid_high };
+        valid = true;
+    } else if (!have_pci && !adapters.empty() && !adapters[0].pci) {
+        luid = { adapters[0].luid_low, adapters[0].luid_high };
+        valid = true;
+    }
+    if (!valid) return;
+    if (id) {
         memcpy(id->deviceLUID, &luid, sizeof id->deviceLUID);
         id->deviceNodeMask = 1;
         id->deviceLUIDValid = VK_TRUE;
     }
-    if (v11 && !v11->deviceLUIDValid) {
+    if (v11) {
         memcpy(v11->deviceLUID, &luid, sizeof v11->deviceLUID);
         v11->deviceNodeMask = 1;
         v11->deviceLUIDValid = VK_TRUE;
@@ -345,13 +446,15 @@ static void fix_device_luid(VkPhysicalDeviceProperties2 *p)
 }
 static VKT_WINAPI void tt_vk_special_vkGetPhysicalDeviceProperties2(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *p)
 {
-    tt_real_vkGetPhysicalDeviceProperties2(pd, p);
-    fix_device_luid(p);
+    PFN_vkGetPhysicalDeviceProperties2 real_fn = __atomic_load_n(&tt_real_vkGetPhysicalDeviceProperties2, __ATOMIC_ACQUIRE);
+    real_fn(pd, p);
+    fix_device_luid(pd, p, real_fn);
 }
 static VKT_WINAPI void tt_vk_special_vkGetPhysicalDeviceProperties2KHR(VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *p)
 {
-    tt_real_vkGetPhysicalDeviceProperties2KHR(pd, p);
-    fix_device_luid(p);
+    PFN_vkGetPhysicalDeviceProperties2KHR real_fn = __atomic_load_n(&tt_real_vkGetPhysicalDeviceProperties2KHR, __ATOMIC_ACQUIRE);
+    real_fn(pd, p);
+    fix_device_luid(pd, p, real_fn);
 }
 static VKT_WINAPI void tt_vk_special_vkDestroySurfaceKHR(VkInstance i, VkSurfaceKHR s, const VkAllocationCallbacks *a)
 {
@@ -485,9 +588,15 @@ static void resolve_instance_functions(VkInstance inst)
 static __attribute__((noinline)) void vk_log_exts(const char *what, VkResult r, const char *extra, const char *const *exts, uint32_t n)
 {
     std::string list;
-    for (uint32_t i = 0; i < n; i++) {
-        if (i) list += ',';
-        list += (exts && exts[i]) ? exts[i] : "(null)";
+    if (!exts) {
+        list = n ? "(null)" : "";
+    } else {
+        uint32_t lim = n > 64 ? 64 : n;
+        for (uint32_t i = 0; i < lim; i++) {
+            if (i) list += ',';
+            list += exts[i] ? exts[i] : "(null)";
+        }
+        if (n > lim) list += ",...";
     }
     if (extra) tt_log("%s -> %d (surface: %s, %u exts: [%s])\n", what, (int)r, extra, n, list.c_str());
     else tt_log("%s -> %d (%u exts: [%s])\n", what, (int)r, n, list.c_str());
@@ -543,7 +652,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
     free(exts);
     if (r == VK_SUCCESS) {
         tt::ScopedLock l(vk_lock);
-        if (n_live_instances < 64) live_instances[n_live_instances++] = *out;
+        live_instances()->push_back(*out);
         any_instance = *out;
         resolve_instance_functions(*out);
     }
@@ -554,19 +663,17 @@ static VKT_WINAPI void tt_vk_special_vkDestroyInstance(VkInstance i, const VkAll
 {
     (void)a;
     if (!i) return;
+    PFN_vkDestroyInstance real_di = NULL;
     {
         tt::ScopedLock l(vk_lock);
-        for (int k = 0; k < n_live_instances; k++) {
-            if (live_instances[k] == i) {
-                memmove(&live_instances[k], &live_instances[k + 1], (size_t)(n_live_instances - k - 1) * sizeof live_instances[0]);
-                n_live_instances--;
-                break;
-            }
-        }
-        any_instance = n_live_instances > 0 ? live_instances[n_live_instances - 1] : VK_NULL_HANDLE;
+        auto *v = live_instances();
+        auto it = std::find(v->begin(), v->end(), i);
+        if (it != v->end()) v->erase(it);
+        any_instance = v->empty() ? VK_NULL_HANDLE : v->back();
         if (any_instance) resolve_instance_functions(any_instance);
+        real_di = __atomic_load_n(&tt_real_vkDestroyInstance, __ATOMIC_ACQUIRE);
     }
-    tt_real_vkDestroyInstance(i, NULL);
+    if (real_di) real_di(i, NULL);
 }
 #ifdef __x86_64__
 static void remote_device_extensions(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, std::vector<const char *> *exts);
@@ -858,22 +965,40 @@ static inline VkResult wsi_acquire_result(const char *what, VkResult r)
 static VkResult wsi_swapchain_time_domains(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimeDomainPropertiesEXT *props, uint64_t *counter)
 {
     if (!props) return VK_SUCCESS;
+    PFN_vkGetSwapchainTimeDomainPropertiesEXT real_fn = __atomic_load_n(&tt_real_vkGetSwapchainTimeDomainPropertiesEXT, __ATOMIC_ACQUIRE);
     VkSwapchainTimeDomainPropertiesEXT host = *props;
     host.timeDomainCount = 0;
     host.pTimeDomains = NULL;
     host.pTimeDomainIds = NULL;
-    VkResult r = tt_real_vkGetSwapchainTimeDomainPropertiesEXT(dev, s, &host, counter);
+    VkResult r = real_fn(dev, s, &host, counter);
     if (r < 0) return wsi_result("vkGetSwapchainTimeDomainPropertiesEXT", r);
     if (!host.timeDomainCount) {
         props->timeDomainCount = 0;
         return wsi_result("vkGetSwapchainTimeDomainPropertiesEXT", r);
     }
-    std::vector<VkTimeDomainKHR> domains(host.timeDomainCount);
-    std::vector<uint64_t> ids(host.timeDomainCount);
-    host.pTimeDomains = domains.data();
-    host.pTimeDomainIds = ids.data();
-    r = tt_real_vkGetSwapchainTimeDomainPropertiesEXT(dev, s, &host, counter);
-    if (r < 0) return wsi_result("vkGetSwapchainTimeDomainPropertiesEXT", r);
+    std::vector<VkTimeDomainKHR> domains;
+    std::vector<uint64_t> ids;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        domains.resize(host.timeDomainCount);
+        ids.resize(host.timeDomainCount);
+        host.pTimeDomains = domains.data();
+        host.pTimeDomainIds = ids.data();
+        r = real_fn(dev, s, &host, counter);
+        if (r < 0) return wsi_result("vkGetSwapchainTimeDomainPropertiesEXT", r);
+        if (r != VK_INCOMPLETE || attempt == 3) break;
+        VkSwapchainTimeDomainPropertiesEXT cnt = *props;
+        cnt.timeDomainCount = 0;
+        cnt.pTimeDomains = NULL;
+        cnt.pTimeDomainIds = NULL;
+        VkResult rc = real_fn(dev, s, &cnt, counter);
+        if (rc < 0) return wsi_result("vkGetSwapchainTimeDomainPropertiesEXT", rc);
+        if (!cnt.timeDomainCount) {
+            props->timeDomainCount = 0;
+            return wsi_result("vkGetSwapchainTimeDomainPropertiesEXT", rc);
+        }
+        host.timeDomainCount = cnt.timeDomainCount;
+    }
+    bool host_incomplete = (r == VK_INCOMPLETE);
     uint32_t cap = props->timeDomainCount;
     bool fill = props->pTimeDomains != NULL || props->pTimeDomainIds != NULL;
     uint32_t count = host.timeDomainCount < (uint32_t)domains.size() ? host.timeDomainCount : (uint32_t)domains.size();
@@ -888,10 +1013,10 @@ static VkResult wsi_swapchain_time_domains(VkDevice dev, VkSwapchainKHR s, VkSwa
     }
     if (!fill) {
         props->timeDomainCount = kept;
-        return wsi_result("vkGetSwapchainTimeDomainPropertiesEXT", VK_SUCCESS);
+        return wsi_result("vkGetSwapchainTimeDomainPropertiesEXT", host_incomplete ? VK_INCOMPLETE : VK_SUCCESS);
     }
     props->timeDomainCount = kept < cap ? kept : cap;
-    return wsi_result("vkGetSwapchainTimeDomainPropertiesEXT", kept > cap ? VK_INCOMPLETE : VK_SUCCESS);
+    return wsi_result("vkGetSwapchainTimeDomainPropertiesEXT", (host_incomplete || kept > cap) ? VK_INCOMPLETE : VK_SUCCESS);
 }
 #ifndef __x86_64__   /* 64-bit: the same through the remote-swapchain wrappers below */
 static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, const VkAllocationCallbacks *a, VkSwapchainKHR *out)
@@ -937,11 +1062,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainStatusKHR(VkDevice dev, V
 }
 static VKT_WINAPI VkResult tt_vk_special_vkSetSwapchainPresentTimingQueueSizeEXT(VkDevice dev, VkSwapchainKHR s, uint32_t size)
 {
-    return wsi_result("vkSetSwapchainPresentTimingQueueSizeEXT", tt_real_vkSetSwapchainPresentTimingQueueSizeEXT(dev, s, size));
+    return wsi_result("vkSetSwapchainPresentTimingQueueSizeEXT", __atomic_load_n(&tt_real_vkSetSwapchainPresentTimingQueueSizeEXT, __ATOMIC_ACQUIRE)(dev, s, size));
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainTimingPropertiesEXT(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimingPropertiesEXT *props, uint64_t *counter)
 {
-    return wsi_result("vkGetSwapchainTimingPropertiesEXT", tt_real_vkGetSwapchainTimingPropertiesEXT(dev, s, props, counter));
+    return wsi_result("vkGetSwapchainTimingPropertiesEXT", __atomic_load_n(&tt_real_vkGetSwapchainTimingPropertiesEXT, __ATOMIC_ACQUIRE)(dev, s, props, counter));
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainTimeDomainPropertiesEXT(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimeDomainPropertiesEXT *props, uint64_t *counter)
 {
@@ -949,7 +1074,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainTimeDomainPropertiesEXT(V
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetPastPresentationTimingEXT(VkDevice dev, const VkPastPresentationTimingInfoEXT *info, VkPastPresentationTimingPropertiesEXT *props)
 {
-    return wsi_result("vkGetPastPresentationTimingEXT", tt_real_vkGetPastPresentationTimingEXT(dev, info, props));
+    return wsi_result("vkGetPastPresentationTimingEXT", __atomic_load_n(&tt_real_vkGetPastPresentationTimingEXT, __ATOMIC_ACQUIRE)(dev, info, props));
 }
 #endif
 
@@ -1665,13 +1790,13 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainStatusKHR(VkDevice dev, V
 static VKT_WINAPI VkResult tt_vk_special_vkSetSwapchainPresentTimingQueueSizeEXT(VkDevice dev, VkSwapchainKHR s, uint32_t size)
 {
     rswap *r = rswap_of(s);
-    if (!r) return wsi_result("vkSetSwapchainPresentTimingQueueSizeEXT", tt_real_vkSetSwapchainPresentTimingQueueSizeEXT(dev, s, size));
+    if (!r) return wsi_result("vkSetSwapchainPresentTimingQueueSizeEXT", __atomic_load_n(&tt_real_vkSetSwapchainPresentTimingQueueSizeEXT, __ATOMIC_ACQUIRE)(dev, s, size));
     return r->lost ? VK_ERROR_OUT_OF_DATE_KHR : VK_SUCCESS;
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainTimingPropertiesEXT(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimingPropertiesEXT *props, uint64_t *counter)
 {
     rswap *r = rswap_of(s);
-    if (!r) return wsi_result("vkGetSwapchainTimingPropertiesEXT", tt_real_vkGetSwapchainTimingPropertiesEXT(dev, s, props, counter));
+    if (!r) return wsi_result("vkGetSwapchainTimingPropertiesEXT", __atomic_load_n(&tt_real_vkGetSwapchainTimingPropertiesEXT, __ATOMIC_ACQUIRE)(dev, s, props, counter));
     if (r->lost) return VK_ERROR_OUT_OF_DATE_KHR;
     if (props) { props->refreshDuration = 0; props->refreshInterval = 0; }
     if (counter) *counter = 0;
@@ -1689,7 +1814,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainTimeDomainPropertiesEXT(V
 static VKT_WINAPI VkResult tt_vk_special_vkGetPastPresentationTimingEXT(VkDevice dev, const VkPastPresentationTimingInfoEXT *info, VkPastPresentationTimingPropertiesEXT *props)
 {
     rswap *r = info ? rswap_of(info->swapchain) : NULL;
-    if (!r) return wsi_result("vkGetPastPresentationTimingEXT", tt_real_vkGetPastPresentationTimingEXT(dev, info, props));
+    if (!r) return wsi_result("vkGetPastPresentationTimingEXT", __atomic_load_n(&tt_real_vkGetPastPresentationTimingEXT, __ATOMIC_ACQUIRE)(dev, info, props));
     if (r->lost) return VK_ERROR_OUT_OF_DATE_KHR;
     if (props) { props->timingPropertiesCounter = 0; props->timeDomainsCounter = 0; props->presentationTimingCount = 0; }
     return VK_SUCCESS;
@@ -1930,31 +2055,41 @@ static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetInstanceProcAddr(VkInsta
     const tt_vk_func *f = find_func(name);
     if (!f) { TT_TRACE("vkGetInstanceProcAddr: unknown command %s\n", name); return NULL; }
     if (!inst) return f->level == 0 ? (PFN_vkVoidFunction)f->thunk : NULL;
-    void *host = (void *)host_gipa(inst, name);
+    void *host = NULL;
+    {
+        tt::ScopedLock l(vk_lock);
+        auto *v = live_instances();
+        host = (void *)host_gipa(inst, name);
+        if (host && std::find(v->begin(), v->end(), inst) != v->end())
+            __atomic_store_n(f->real, host, __ATOMIC_RELEASE);
+    }
     if (!host) return NULL;
-    __atomic_store_n(f->real, host, __ATOMIC_RELEASE);
     return (PFN_vkVoidFunction)f->thunk;
 }
 
 static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetDeviceProcAddr(VkDevice dev, const char *name)
 {
-    if (!name) return NULL;
+    if (!dev || !name) return NULL;
     if (!strcmp(name, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)(void *)tt_vk_special_vkGetDeviceProcAddr;
     if (hidden_func(name)) return NULL;
     const tt_vk_func *f = find_func(name);
     if (!f || f->level != 2) return NULL;
-    void *host = (void *)tt_real_vkGetDeviceProcAddr(dev, name);   /* respects enabled extensions */
+    PFN_vkGetDeviceProcAddr real_gdpa = __atomic_load_n(&tt_real_vkGetDeviceProcAddr, __ATOMIC_ACQUIRE);
+    if (!real_gdpa) return NULL;
+    void *host = (void *)real_gdpa(dev, name);   /* respects enabled extensions */
     if (!host) return NULL;
     /* Prefer a loader trampoline from a live instance so multiple devices on different ICDs
      * dispatch through their own device tables; otherwise always refresh *f->real so a second
-     * device (e.g. rendersystemvulkan.dll after d3d11.dll) never inherits a stale dev1 ICD pointer. */
-    void *tramp = NULL;
+     * device (e.g. rendersystemvulkan.dll after d3d11.dll) never inherits a stale dev1 ICD pointer.
+     * Store inside vk_lock so vkDestroyInstance cannot race and have its refresh clobbered. */
     {
         tt::ScopedLock l(vk_lock);
-        for (int k = n_live_instances - 1; k >= 0 && !tramp; k--)
-            tramp = (void *)host_gipa(live_instances[k], name);
+        void *tramp = NULL;
+        auto *v = live_instances();
+        for (auto it = v->rbegin(); it != v->rend() && !tramp; ++it)
+            tramp = (void *)host_gipa(*it, name);
+        __atomic_store_n(f->real, tramp ? tramp : host, __ATOMIC_RELEASE);
     }
-    __atomic_store_n(f->real, tramp ? tramp : host, __ATOMIC_RELEASE);
     return (PFN_vkVoidFunction)f->thunk;
 }
 

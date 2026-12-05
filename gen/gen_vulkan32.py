@@ -277,7 +277,7 @@ def main():
     for ret, name, args, level in cmds:
         decl = ", ".join(a[0] for a in args) or "void"
         o.append(f"static PFN_{name} tt_real_{name};")
-        target = f"tt_real_{name}"
+        target = f"__atomic_load_n(&tt_real_{name}, __ATOMIC_ACQUIRE)"
         if name in SPECIAL:
             o.append(f"static VKT_WINAPI {ret} tt_vk_special_{name}({decl});")
             target = f"tt_vk_special_{name}"
