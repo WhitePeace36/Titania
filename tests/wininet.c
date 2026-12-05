@@ -154,6 +154,17 @@ static void CALLBACK status_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID 
     if (status == INTERNET_STATUS_HANDLE_CLOSING) InterlockedIncrement(&closing);
     if (status == INTERNET_STATUS_REQUEST_COMPLETE && ctx == 2) { result = *(INTERNET_ASYNC_RESULT *)info; SetEvent(done_ev); }
 }
+static volatile LONG close_cb_created, close_cb_closing;
+static void CALLBACK close_on_create_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID info, DWORD len)
+{
+    (void)ctx; (void)len;
+    if (status == INTERNET_STATUS_HANDLE_CREATED) {
+        InterlockedIncrement(&close_cb_created);
+        HINTERNET created_h = info ? (HINTERNET)((INTERNET_ASYNC_RESULT *)info)->dwResult : h;
+        InternetCloseHandle(created_h);
+    }
+    if (status == INTERNET_STATUS_HANDLE_CLOSING) InterlockedIncrement(&close_cb_closing);
+}
 static BOOL wait_op(BOOL ok)
 {
     if (ok) return TRUE;
@@ -201,6 +212,18 @@ static void async_tests(void)
         SetLastError(0);
         CHECK(!InternetCloseHandle(u) && GetLastError() == ERROR_INVALID_HANDLE, "double close InternetOpenUrl handle");
         CHECK(InternetCloseHandle(s2), "close session");
+    }
+    /* Review Low #4: InternetOpenUrl on async session where HANDLE_CREATED closes the handle must abort cleanly */
+    {
+        HINTERNET sa = InternetOpenA("TitaniaTest/1.0", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, INTERNET_FLAG_ASYNC);
+        CHECK(sa && InternetSetStatusCallbackA(sa, close_on_create_cb) == NULL, "async close-on-create session");
+        char url[128]; snprintf(url, sizeof url, "%shello", base);
+        SetLastError(0);
+        HINTERNET u = InternetOpenUrlA(sa, url, NULL, 0, INTERNET_FLAG_RELOAD, 1);
+        DWORD err = GetLastError();
+        CHECK(u == NULL && err == ERROR_INTERNET_OPERATION_CANCELLED, "open_url closed in HANDLE_CREATED err=%lu", err);
+        CHECK(close_cb_created == 1 && close_cb_closing >= 1, "open_url close-on-create callbacks c=%ld cl=%ld", close_cb_created, close_cb_closing);
+        CHECK(InternetCloseHandle(sa), "close async close-on-create session");
     }
 }
 

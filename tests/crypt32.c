@@ -1552,7 +1552,30 @@ static void test_microsoft_chain(void)
         CERT_CHAIN_POLICY_PARA pp = { sizeof pp }; CERT_CHAIN_POLICY_STATUS ps = { sizeof ps };
         CHECK(CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_MICROSOFT_ROOT, ch, &pp, &ps) &&
               ps.dwError == (DWORD)CERT_E_EXPIRED);
+        /* Review Low #1: MICROSOFT_ROOT flags (0x10000 ENABLE_TEST_ROOT_FLAG, etc.) must not act as BASE ignore flags */
+        pp.dwFlags = 0x10000 | CERT_CHAIN_POLICY_IGNORE_ALL_NOT_TIME_VALID_FLAGS;
+        memset(&ps, 0, sizeof ps); ps.cbSize = sizeof ps;
+        CHECK(CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_MICROSOFT_ROOT, ch, &pp, &ps) &&
+              ps.dwError == (DWORD)CERT_E_EXPIRED);
         CertFreeCertificateChain(ch);
+    }
+    /* Review Low #1: 0x10000 (MICROSOFT_ROOT ENABLE_TEST_ROOT_FLAG) must not mask CERT_TRUST_IS_EXPLICIT_DISTRUST */
+    {
+        HCERTSTORE dis = CertOpenSystemStoreW(0, L"Disallowed");
+        PCCERT_CONTEXT added = NULL;
+        CHECK(dis && CertAddEncodedCertificateToStore(dis, X509_ASN_ENCODING, ms_pca_2007, sizeof ms_pca_2007, CERT_STORE_ADD_REPLACE_EXISTING, &added));
+        ch = NULL;
+        CHECK(CertGetCertificateChain(NULL, pca, &when, NULL, &p, 0, NULL, &ch) && ch);
+        if (ch) {
+            CHECK(ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_EXPLICIT_DISTRUST);
+            CERT_CHAIN_POLICY_PARA pp = { sizeof pp, 0x10000 /* ENABLE_TEST_ROOT_FLAG */, NULL };
+            CERT_CHAIN_POLICY_STATUS ps = { sizeof ps };
+            CHECK(CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_MICROSOFT_ROOT, ch, &pp, &ps) &&
+                  ps.dwError == (DWORD)TRUST_E_EXPLICIT_DISTRUST);
+            CertFreeCertificateChain(ch);
+        }
+        if (added) CHECK(CertDeleteCertificateFromStore(added));
+        if (dis) CertCloseStore(dis, 0);
     }
     /* Audit High #11: unenforced critical extensions (NameConstraints, PolicyMappings, PolicyConstraints, InhibitAnyPolicy) fail closed */
     {

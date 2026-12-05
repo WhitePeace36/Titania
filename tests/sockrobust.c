@@ -1278,6 +1278,19 @@ static void buffer_arrays(void)
         badlist.a[0].lpSockaddr = NULL; badlist.a[0].iSockaddrLength = 0;
         DWORD outn = 0;
         EXPECT_ERR(WSAIoctl(u, SIO_ADDRESS_LIST_SORT, &badlist, sizeof badlist, &badlist, sizeof badlist, &outn, NULL, NULL), WSAEFAULT);
+        /* Review Medium #1: SIO_ADDRESS_LIST_SORT must probe pages beyond 1024 bytes */
+        char *pg = VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(pg != NULL);
+        if (pg) {
+            DWORD oldp;
+            CHECK(VirtualProtect(pg + 4096, 4096, PAGE_NOACCESS, &oldp));
+            /* place list 1504 bytes before unmapped page: >1024 bytes readable, but need (200 entries) crosses page 2 */
+            char *p = pg + 4096 - 1504;
+            *(INT *)p = 200;
+            DWORD bufsz = (DWORD)(sizeof(void *) + 200 * sizeof(SOCKET_ADDRESS));
+            EXPECT_ERR(WSAIoctl(u, SIO_ADDRESS_LIST_SORT, p, bufsz, p, bufsz, &outn, NULL, NULL), WSAEFAULT);
+            VirtualFree(pg, 0, MEM_RELEASE);
+        }
     }
     WSACloseEvent(ov.hEvent);
     closesocket(u); closesocket(srv);
@@ -1298,6 +1311,22 @@ static void buffer_arrays(void)
     CHECK(send(c, "ov", 2, 0) == 2);
     CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0);
     CHECK(WSAGetOverlappedResult(s, &ov, &got, FALSE, &flags) && got == 2 && fl == 1 && tiny[0] == 'A');
+    /* Review Low #2: WSARecvMsg on SOCK_STREAM ignores m->name (even if invalid pointer) */
+    if (precvmsg) {
+        WSAMSG sm = { 0 };
+        sm.name = (LPSOCKADDR)BAD; sm.namelen = 16;
+        sm.lpBuffers = &wb; sm.dwBufferCount = 1;
+        CHECK(send(c, "st", 2, 0) == 2); Sleep(20);
+        got = 0;
+        CHECK(!precvmsg(s, &sm, &got, NULL, NULL) && got == 2 && !memcmp(buf, "st", 2));
+        ResetEvent(ov.hEvent);
+        got = 0;
+        r = precvmsg(s, &sm, &got, &ov, NULL);
+        CHECK(r == 0 || WSAGetLastError() == WSA_IO_PENDING);
+        CHECK(send(c, "so", 2, 0) == 2);
+        CHECK(WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0);
+        CHECK(WSAGetOverlappedResult(s, &ov, &got, FALSE, &flags) && got == 2 && !memcmp(buf, "so", 2));
+    }
     WSACloseEvent(ov.hEvent);
     /* SIOCATMARK with SO_OOBINLINE: FALSE while urgent data is ahead (bug: TRUE before the mark) */
     BOOL on = TRUE; u_long mark = 7;

@@ -1236,6 +1236,13 @@ static void addrinfo_ex(void)
         CHECK(GetAddrInfoExW(L"not-an-ip-literal", NULL, NS_ALL, NULL, &ah, &wr, NULL, &fov, on_gai_done, NULL) == WSA_IO_PENDING);
         CHECK(WaitForSingleObject(gai_cb_done, 5000) == WAIT_OBJECT_0 && gai_cb_err != 0 && gai_cb_ov == &fov && wr == NULL);
         CloseHandle(gai_cb_done);
+        /* Review Medium #3 & Nit #2: async GetAddrInfoExW with local-host name path + NULL out guard */
+        ResetEvent(wov.hEvent); wr = NULL;
+        CHECK(GetAddrInfoExW(NULL, L"80", NS_ALL, NULL, NULL, &wr, NULL, &wov, NULL, NULL) == WSA_IO_PENDING);
+        CHECK(WaitForSingleObject(wov.hEvent, 5000) == WAIT_OBJECT_0 && GetAddrInfoExOverlappedResult(&wov) == 0 && wr != NULL);
+        if (wr) FreeAddrInfoExW(wr);
+        CHECK(getaddrinfo("127.0.0.1", "80", NULL, NULL) == WSAEFAULT);
+        CHECK(GetAddrInfoW(L"127.0.0.1", L"80", NULL, NULL) == WSAEFAULT);
     }
     /* GetAddrInfoExW with bad/read-only OVERLAPPED fails with WSAEFAULT without crashing */
     void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);

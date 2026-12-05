@@ -484,7 +484,22 @@ static void overlapped_event_reset(void)
                 CHECK(CancelIo((HANDLE)l3));
                 CHECK(WaitForSingleObject(aov2.hEvent, 3000) == WAIT_OBJECT_0);
                 CHECK(!WSAGetOverlappedResult(l3, &aov2, &got3, FALSE, &fl3) && WSAGetLastError() == WSA_OPERATION_ABORTED);
-                closesocket(cl4); closesocket(as4); closesocket(l3);
+                closesocket(cl4); closesocket(as4);
+                /* 5. Review Medium #1: AcceptEx with llen=4096 where buf+rlen+llen lies in PAGE_READONLY must fail WSAEFAULT */
+                char *pg2 = VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                if (pg2) {
+                    DWORD oldp;
+                    CHECK(VirtualProtect(pg2 + 4096, 4096, PAGE_READONLY, &oldp));
+                    SOCKET as5 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                    ResetEvent(aov2.hEvent);
+                    CHECK(!pAcceptEx(l3, as5, pg2, 0, 4096, sizeof(struct sockaddr_in) + 16, &n, &aov2)
+                          && WSAGetLastError() == WSAEFAULT);
+                    CHECK(!pAcceptEx(l3, as5, pg2, 4096, sizeof(struct sockaddr_in) + 16, sizeof(struct sockaddr_in) + 16, &n, &aov2)
+                          && WSAGetLastError() == WSAEFAULT);
+                    closesocket(as5);
+                    VirtualFree(pg2, 0, MEM_RELEASE);
+                }
+                closesocket(l3);
                 CloseHandle(aov2.hEvent);
             }
         }
