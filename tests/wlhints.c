@@ -631,6 +631,53 @@ static void test_cursor_focus_and_resize(void)
     CHECK(ClipCursor(NULL));
     DestroyWindow(m);
     pump_for(100);
+    /* Review 331 H1: warp-lock focus loss drops pointer lock & want_lock without warp (no unfocused
+     * hover re-lock, no spurious unlock warp on refocus, clean SetCursorPos re-lock on refocus), and
+     * DestroyWindow while warp-locked does not leak the lock onto the next activated window */
+    {
+        HCURSOR arrow = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+        HWND m1 = CreateWindowExW(0, L"WlHints", L"cfocus_h1", WS_POPUP | WS_VISIBLE, 0, 0, sw, sh, NULL, NULL, GetModuleHandleW(NULL), NULL);
+        pump_for(300);
+        SetForegroundWindow(m1);
+        CHECK(hints(m1, 12) >= 0);
+        keep_cursor = TRUE;
+        SetCursor(NULL);
+        CHECK(fake(0, 100, 100));
+        CHECK(wait_pos(100, 100, 2000));
+        CHECK(SetCursorPos(120, 110));
+        CHECK((constraints_until(m1, 5, 4, 3000) & 5) == 4);
+        CHECK(wait_warps_done(2000));
+        int w0 = warps(NULL, NULL);
+        CHECK(hints(m1, 11) >= 0);   /* kb_leave while pointer stays over m1 */
+        CHECK((constraints_until(m1, 5, 0, 3000) & 5) == 0);
+        CHECK(warps(NULL, NULL) == w0);   /* focus loss never warps */
+        /* hovering over unfocused m1 must not re-lock */
+        CHECK(fake(0, 150, 140));
+        CHECK(wait_pos(150, 140, 2000));
+        CHECK((constraints_until(m1, 5, 0, 200) & 5) == 0);
+        /* refocus: stays unlocked with no spurious unlock warp */
+        CHECK(hints(m1, 12) >= 0);
+        pump_for(150);
+        CHECK((constraints_until(m1, 5, 0, 500) & 5) == 0);
+        CHECK(warps(NULL, NULL) == w0);
+        /* SetCursorPos right after refocus cleanly re-acquires warp lock */
+        CHECK(SetCursorPos(130, 120));
+        CHECK((constraints_until(m1, 5, 4, 3000) & 5) == 4);
+        /* DestroyWindow while warp-locked must tear down lock/want_lock cleanly (no leak into m2) */
+        DestroyWindow(m1);
+        pump_for(100);
+        HWND m2 = CreateWindowExW(0, L"WlHints", L"cfocus_h1_next", WS_POPUP | WS_VISIBLE, 0, 0, sw, sh, NULL, NULL, GetModuleHandleW(NULL), NULL);
+        pump_for(300);
+        SetForegroundWindow(m2);
+        CHECK(hints(m2, 12) >= 0);
+        CHECK(fake(0, 200, 200));
+        CHECK(wait_pos(200, 200, 2000));
+        CHECK((constraints_until(m2, 5, 0, 500) & 5) == 0);   /* not stuck locked from destroyed m1 */
+        DestroyWindow(m2);
+        keep_cursor = FALSE;
+        SetCursor(arrow);
+        pump_for(100);
+    }
     printf("cursor focus/resize/migration checked\n");
 }
 

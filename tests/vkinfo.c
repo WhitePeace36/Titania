@@ -184,7 +184,9 @@ static int test_suspend_in_init(void)
     return fails;
 }
 
-static void test_luid_and_layers(VkInstance inst, VkPhysicalDevice pd, const char *name)
+static uint64_t seen_luids[16];
+static int n_seen_luids;
+static void test_luid_and_layers(VkInstance inst, VkPhysicalDevice pd, const VkPhysicalDeviceProperties *props, int have_hw_gpu)
 {
     LOAD(inst, vkEnumerateDeviceLayerProperties);
     LOAD(inst, vkGetPhysicalDeviceProperties2);
@@ -196,6 +198,7 @@ static void test_luid_and_layers(VkInstance inst, VkPhysicalDevice pd, const cha
     HMODULE gdi = GetModuleHandleA("gdi32.dll");
     open_luid_t open_luid = gdi ? (open_luid_t)GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid") : NULL;
     close_t close_ad = gdi ? (close_t)GetProcAddress(gdi, "D3DKMTCloseAdapter") : NULL;
+    int expect_valid = props->deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU || !have_hw_gpu;
     if (vkGetPhysicalDeviceProperties2) {
         VkPhysicalDeviceIDProperties id = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
         VkPhysicalDeviceVulkan11Properties v11 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES, &id };
@@ -203,13 +206,22 @@ static void test_luid_and_layers(VkInstance inst, VkPhysicalDevice pd, const cha
         vkGetPhysicalDeviceProperties2(pd, &p2);
         uint32_t lo = 0, hi = 0;
         memcpy(&lo, id.deviceLUID, 4); memcpy(&hi, id.deviceLUID + 4, 4);
-        printf("%s: LUID valid=%u/%u node=%u/%u luid=%08x:%08x\n", name, id.deviceLUIDValid, v11.deviceLUIDValid, id.deviceNodeMask, v11.deviceNodeMask, hi, lo);
-        CHECKT(id.deviceLUIDValid == VK_TRUE && id.deviceNodeMask == 1 && (lo || hi));
-        CHECKT(v11.deviceLUIDValid == VK_TRUE && v11.deviceNodeMask == 1 && !memcmp(v11.deviceLUID, id.deviceLUID, VK_LUID_SIZE));
-        if (open_luid && close_ad) {
-            struct { DWORD lo; LONG hi; UINT hAdapter; } d = { lo, (LONG)hi, 0 };
-            CHECKT(open_luid(&d) == 0 && d.hAdapter != 0);
-            if (d.hAdapter) CHECKT(close_ad(&d.hAdapter) == 0);
+        printf("%s (type=%d): LUID valid=%u/%u node=%u/%u luid=%08x:%08x\n",
+               props->deviceName, (int)props->deviceType, id.deviceLUIDValid, v11.deviceLUIDValid, id.deviceNodeMask, v11.deviceNodeMask, hi, lo);
+        if (expect_valid) {
+            CHECKT(id.deviceLUIDValid == VK_TRUE && id.deviceNodeMask == 1 && (lo || hi));
+            CHECKT(v11.deviceLUIDValid == VK_TRUE && v11.deviceNodeMask == 1 && !memcmp(v11.deviceLUID, id.deviceLUID, VK_LUID_SIZE));
+            uint64_t key = ((uint64_t)hi << 32) | lo;
+            for (int k = 0; k < n_seen_luids; k++) CHECKT(seen_luids[k] != key);   /* M1: no two physical devices share a LUID */
+            if (n_seen_luids < 16) seen_luids[n_seen_luids++] = key;
+            if (open_luid && close_ad) {
+                struct { DWORD lo; LONG hi; UINT hAdapter; } d = { lo, (LONG)hi, 0 };
+                CHECKT(open_luid(&d) == 0 && d.hAdapter != 0);
+                if (d.hAdapter) CHECKT(close_ad(&d.hAdapter) == 0);
+            }
+        } else {
+            /* M1: software ICD (lavapipe) alongside a real PCI GPU must not steal adapter 0's LUID */
+            CHECKT(id.deviceLUIDValid == VK_FALSE && v11.deviceLUIDValid == VK_FALSE);
         }
     }
     if (vkGetPhysicalDeviceProperties2KHR) {
@@ -218,7 +230,8 @@ static void test_luid_and_layers(VkInstance inst, VkPhysicalDevice pd, const cha
         vkGetPhysicalDeviceProperties2KHR(pd, &p2);
         uint32_t lo = 0, hi = 0;
         memcpy(&lo, id.deviceLUID, 4); memcpy(&hi, id.deviceLUID + 4, 4);
-        CHECKT(id.deviceLUIDValid == VK_TRUE && id.deviceNodeMask == 1 && (lo || hi));
+        if (expect_valid) CHECKT(id.deviceLUIDValid == VK_TRUE && id.deviceNodeMask == 1 && (lo || hi));
+        else CHECKT(id.deviceLUIDValid == VK_FALSE);
     }
 }
 
@@ -227,6 +240,11 @@ int main(int argc, char **argv) {
     if (!vk_init()) return 1;
     if (argc > 1 && !strcmp(argv[1], "suspend-init")) return test_suspend_in_init();
     test_gipa_race();
+    /* L4: vkGetDeviceProcAddr(NULL, ...) before or after vkCreateInstance must return NULL without crashing */
+    {
+        PFN_vkGetDeviceProcAddr gdpa_raw = (PFN_vkGetDeviceProcAddr)GetProcAddress(GetModuleHandleA("vulkan-1.dll"), "vkGetDeviceProcAddr");
+        if (gdpa_raw) CHECKT(gdpa_raw(VK_NULL_HANDLE, "vkCmdDraw") == NULL);
+    }
     LOAD(NULL, vkEnumerateInstanceVersion); LOAD(NULL, vkEnumerateInstanceExtensionProperties);
     LOAD(NULL, vkEnumerateInstanceLayerProperties); LOAD(NULL, vkCreateInstance);
     uint32_t v = 0; vkEnumerateInstanceVersion(&v);
@@ -259,12 +277,17 @@ int main(int argc, char **argv) {
     VkInstance inst; VkResult r = vkCreateInstance(&ci, NULL, &inst); printf("vkCreateInstance = %d\n", r); if (r) return 1;
     LOAD(inst, vkEnumeratePhysicalDevices); LOAD(inst, vkGetPhysicalDeviceProperties); LOAD(inst, vkEnumerateDeviceExtensionProperties); LOAD(inst, vkDestroyInstance);
     uint32_t nd = 4; VkPhysicalDevice pds[4]; vkEnumeratePhysicalDevices(inst, &nd, pds);
+    VkPhysicalDeviceProperties props[4];
+    int have_hw_gpu = 0;
     for (uint32_t i = 0; i < nd; i++) {
-        VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(pds[i], &p);
+        vkGetPhysicalDeviceProperties(pds[i], &props[i]);
+        if (props[i].deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU) have_hw_gpu = 1;
+    }
+    for (uint32_t i = 0; i < nd; i++) {
         uint32_t de = 0; vkEnumerateDeviceExtensionProperties(pds[i], NULL, &de, NULL);
-        printf("device %u: %s (Vulkan %u.%u.%u), %u device extensions\n", i, p.deviceName, VK_VERSION_MAJOR(p.apiVersion), VK_VERSION_MINOR(p.apiVersion), VK_VERSION_PATCH(p.apiVersion), de);
-        test_luid_and_layers(inst, pds[i], p.deviceName);
-        test_calibration(inst, pds[i], p.deviceName);
+        printf("device %u: %s (Vulkan %u.%u.%u), %u device extensions\n", i, props[i].deviceName, VK_VERSION_MAJOR(props[i].apiVersion), VK_VERSION_MINOR(props[i].apiVersion), VK_VERSION_PATCH(props[i].apiVersion), de);
+        test_luid_and_layers(inst, pds[i], &props[i], have_hw_gpu);
+        test_calibration(inst, pds[i], props[i].deviceName);
     }
     printf("vkGetInstanceProcAddr(vkCreateXlibSurfaceKHR) = %p (hidden)\n", (void *)gipa(inst, "vkCreateXlibSurfaceKHR"));
     vkDestroyInstance(inst, NULL);

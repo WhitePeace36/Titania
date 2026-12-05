@@ -616,6 +616,95 @@ static void test_alphabitfields(void)
     bmi.h.biBitCount = 32; bmi.masks[0] = 0;
     SetLastError(0);
     CHECK(CreateDIBSection(NULL, (const BITMAPINFO *)&bmi, DIB_RGB_COLORS, (void **)&bits, NULL, 0) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    /* L2: 16-bpp BI_ALPHABITFIELDS (ARGB4444) and custom 16-bpp BI_BITFIELDS (BGR565) in GDI + cursoricon */
+    {
+        struct { BITMAPINFOHEADER h; DWORD masks[4]; } b16;
+        memset(&b16, 0, sizeof b16);
+        b16.h.biSize = 40; b16.h.biWidth = 4; b16.h.biHeight = -4; b16.h.biPlanes = 1; b16.h.biBitCount = 16;
+        b16.h.biCompression = 6 /* BI_ALPHABITFIELDS */;
+        b16.masks[0] = 0x0F00; b16.masks[1] = 0x00F0; b16.masks[2] = 0x000F; b16.masks[3] = 0xF000;   /* ARGB4444 */
+        WORD *px16 = NULL;
+        HBITMAP bm16 = CreateDIBSection(NULL, (const BITMAPINFO *)&b16, DIB_RGB_COLORS, (void **)&px16, NULL, 0);
+        CHECK(bm16 != NULL && px16 != NULL);
+        if (bm16 && px16) {
+            memset(px16, 0, 4 * 8);
+            px16[0] = 0xFF00;   /* opaque red -> 0xFFFF0000 */
+            px16[1] = 0x800F;   /* ~53% alpha blue (0x880000FF) */
+            DWORD p0 = bmp_pixel(bm16, 0, 0, 4), p1 = bmp_pixel(bm16, 1, 0, 4);
+            CHECK(p0 == 0xFFFF0000 && (p1 & 0xFFFFFF) == 0x0000FF && (p1 >> 24) >= 0x80 && (p1 >> 24) <= 0x90);
+            DeleteObject(bm16);
+        }
+        /* BGR565 (R=0x001F, G=0x07E0, B=0xF800) */
+        b16.h.biCompression = BI_BITFIELDS;
+        b16.masks[0] = 0x001F; b16.masks[1] = 0x07E0; b16.masks[2] = 0xF800; b16.masks[3] = 0;
+        px16 = NULL;
+        bm16 = CreateDIBSection(NULL, (const BITMAPINFO *)&b16, DIB_RGB_COLORS, (void **)&px16, NULL, 0);
+        CHECK(bm16 != NULL && px16 != NULL);
+        if (bm16 && px16) {
+            memset(px16, 0, 4 * 8);
+            px16[0] = 0x001F;   /* red in BGR565 -> 0x00FF0000 */
+            px16[1] = 0xF800;   /* blue in BGR565 -> 0x000000FF */
+            CHECK((bmp_pixel(bm16, 0, 0, 4) & 0xFFFFFF) == 0xFF0000 && (bmp_pixel(bm16, 1, 0, 4) & 0xFFFFFF) == 0x0000FF);
+            DeleteObject(bm16);
+        }
+        /* 16-bpp ARGB4444 inside CreateIconFromResourceEx cursor DIB */
+        int n = 4, xstride = ((n * 16 + 31) / 32) * 4, astride = ((n + 31) / 32) * 4;
+        DWORD sz = 4 + 40 + 16 + (DWORD)(xstride * n + astride * n);
+        BYTE *buf = calloc(1, sz);
+        ((WORD *)buf)[0] = 1; ((WORD *)buf)[1] = 2;
+        BITMAPINFOHEADER *h = (BITMAPINFOHEADER *)(buf + 4);
+        h->biSize = 40; h->biWidth = n; h->biHeight = 2 * n; h->biPlanes = 1; h->biBitCount = 16; h->biCompression = 6;
+        DWORD *m = (DWORD *)(buf + 44);
+        m[0] = 0x0F00; m[1] = 0x00F0; m[2] = 0x000F; m[3] = 0xF000;
+        WORD *row0 = (WORD *)(buf + 60 + xstride * (n - 1));
+        row0[0] = 0xF0F0;   /* opaque green at (0, 0) */
+        row0[1] = 0x8F00;   /* translucent red at (1, 0) */
+        HCURSOR c16 = CreateIconFromResourceEx(buf, sz, FALSE, 0x30000, 0, 0, 0);
+        CHECK(c16 != NULL);
+        ICONINFO got;
+        if (c16 && GetIconInfo(c16, &got)) {
+            DWORD g0 = bmp_pixel(got.hbmColor, 0, 0, n), g1 = bmp_pixel(got.hbmColor, 1, 0, n);
+            CHECK(g0 == 0xFF00FF00 && (g1 & 0xFFFFFF) == 0xFF0000 && (g1 >> 24) >= 0x80 && (g1 >> 24) <= 0x90);
+            DeleteObject(got.hbmColor); DeleteObject(got.hbmMask);
+        }
+        if (c16) CHECK(DestroyCursor(c16));
+        free(buf);
+    }
+
+    /* M3: LoadImageW(IMAGE_BITMAP, LR_LOADFROMFILE) with BITMAPV2INFOHEADER (biSize=52) + BI_ALPHABITFIELDS (6):
+     * pixel bits start at offset 56 (max(52, 56)), and a truncated 52-byte header fails cleanly without OOB read */
+    {
+        WCHAR tmpdir[MAX_PATH], path[MAX_PATH];
+        GetTempPathW(MAX_PATH, tmpdir);
+        GetTempFileNameW(tmpdir, L"abm", 0, path);
+        BYTE bmp[14 + 56 + 16];
+        memset(bmp, 0, sizeof bmp);
+        bmp[0] = 'B'; bmp[1] = 'M';
+        *(DWORD *)(bmp + 2) = sizeof bmp;
+        *(DWORD *)(bmp + 10) = 14 + 56;
+        BITMAPINFOHEADER *h = (BITMAPINFOHEADER *)(bmp + 14);
+        h->biSize = 52; h->biWidth = 2; h->biHeight = -2; h->biPlanes = 1; h->biBitCount = 32; h->biCompression = 6;
+        DWORD *m = (DWORD *)(bmp + 14 + 40);
+        m[0] = 0x000000FF; m[1] = 0x0000FF00; m[2] = 0x00FF0000; m[3] = 0xFF000000;   /* RGBA; alpha mask at offset 52 */
+        DWORD *px = (DWORD *)(bmp + 14 + 56);
+        px[0] = 0xFF0000FF;   /* RGBA opaque red at (0, 0) -> BGRA 0x00FF0000/0xFFFF0000 */
+        px[1] = 0xFF00FF00;   /* RGBA opaque green at (1, 0) -> BGRA 0x0000FF00/0xFF00FF00 */
+        HANDLE fh = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        DWORD nw = 0;
+        if (fh != INVALID_HANDLE_VALUE) { WriteFile(fh, bmp, sizeof bmp, &nw, NULL); CloseHandle(fh); }
+        HBITMAP lb = (HBITMAP)LoadImageW(NULL, path, IMAGE_BITMAP, 0, 0, LR_LOADFROMFILE);
+        CHECK(lb != NULL);
+        if (lb) {
+            CHECK((bmp_pixel(lb, 0, 0, 2) & 0xFFFFFF) == 0xFF0000 && (bmp_pixel(lb, 1, 0, 2) & 0xFFFFFF) == 0x00FF00);
+            DeleteObject(lb);
+        }
+        /* truncated at 52 bytes (missing alpha mask DWORD): must fail cleanly */
+        fh = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (fh != INVALID_HANDLE_VALUE) { WriteFile(fh, bmp, 14 + 52, &nw, NULL); CloseHandle(fh); }
+        CHECK(LoadImageW(NULL, path, IMAGE_BITMAP, 0, 0, LR_LOADFROMFILE) == NULL);
+        DeleteFileW(path);
+    }
 }
 int main(void)
 {

@@ -174,16 +174,29 @@ static VkResult make_chain(struct dv *d, VkSurfaceKHR s, VkSwapchainKHR old, VkP
     int has_bgra = 0;
     for (uint32_t i = 0; i < nf; i++)
         if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) has_bgra = 1;
-    if (has_bgra)
+    if (has_bgra) {
         EXPECT(fmts[0].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[0].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
                "first surface format=%d space=%d, expected B8G8R8A8_UNORM + SRGB_NONLINEAR", fmts[0].format, fmts[0].colorSpace);
+        /* M2: truncated query (*n = 1) must still put B8G8R8A8_UNORM + SRGB_NONLINEAR at index 0 */
+        uint32_t one = 1; VkSurfaceFormatKHR f1 = { VK_FORMAT_UNDEFINED, 0 };
+        VkResult r1 = d->Formats(d->pd, s, &one, &f1);
+        EXPECT((r1 == VK_SUCCESS || r1 == VK_INCOMPLETE) && one == 1 &&
+               f1.format == VK_FORMAT_B8G8R8A8_UNORM && f1.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+               "truncated surface format(*n=1): r=%d n=%u fmt=%d space=%d", r1, one, f1.format, f1.colorSpace);
+    }
     if (d->Formats2 && has_bgra) {
         VkPhysicalDeviceSurfaceInfo2KHR si = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR, NULL, s };
         uint32_t nf2 = 64; VkSurfaceFormat2KHR fmts2[64];
         for (uint32_t i = 0; i < 64; i++) { memset(&fmts2[i], 0, sizeof fmts2[i]); fmts2[i].sType = VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR; }
-        if (d->Formats2(d->pd, &si, &nf2, fmts2) == VK_SUCCESS && nf2 > 0)
+        if (d->Formats2(d->pd, &si, &nf2, fmts2) == VK_SUCCESS && nf2 > 0) {
             EXPECT(fmts2[0].surfaceFormat.format == VK_FORMAT_B8G8R8A8_UNORM && fmts2[0].surfaceFormat.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
                    "first surface format2=%d space=%d, expected B8G8R8A8_UNORM + SRGB_NONLINEAR", fmts2[0].surfaceFormat.format, fmts2[0].surfaceFormat.colorSpace);
+            uint32_t one2 = 1; VkSurfaceFormat2KHR f2 = { VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR, NULL, { VK_FORMAT_UNDEFINED, 0 } };
+            VkResult r2 = d->Formats2(d->pd, &si, &one2, &f2);
+            EXPECT((r2 == VK_SUCCESS || r2 == VK_INCOMPLETE) && one2 == 1 &&
+                   f2.surfaceFormat.format == VK_FORMAT_B8G8R8A8_UNORM && f2.surfaceFormat.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+                   "truncated surface format2(*n=1): r=%d n=%u fmt=%d space=%d", r2, one2, f2.surfaceFormat.format, f2.surfaceFormat.colorSpace);
+        }
     }
     uint32_t nm = 8; VkPresentModeKHR modes[8]; d->Modes(d->pd, s, &nm, modes);
     VkPresentModeKHR pm = VK_PRESENT_MODE_FIFO_KHR;
