@@ -26,6 +26,10 @@ enum : DWORD { RF_ERROR = 1, RF_ENDOFSTREAM = 2, RF_CURRENTMEDIATYPECHANGED = 0x
 static bool guid_eq(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
 namespace {
 
+constexpr size_t MAX_STREAM_QUEUE_BYTES = 32u * 1024u * 1024u;
+constexpr size_t MAX_STREAM_QUEUE_PACKETS = 8192u;
+static size_t av_pkt_bytes(const AVPacket *p) { return (p && p->size > 0) ? (size_t)p->size : 0u; }
+
 struct Stream {
     int av_index;
     AVStream *st;
@@ -36,6 +40,8 @@ struct Stream {
     TtAvOut *out = nullptr;              /* the uncompressed output format */
     TtAvAnnexB annexb;                   /* native H.264/HEVC packets -> Annex B */
     std::deque<AVPacket *> packets;      /* demuxed, not yet consumed */
+    size_t packet_bytes = 0;
+    bool queue_capped = false;
     bool demux_eof = false, flushed = false, eos = false, type_changed = false;
 };
 
@@ -67,7 +73,39 @@ class SourceReader final : public tt::Com<SourceReader, IMFSourceReader_> {
     }
     DWORD index_of(const Stream *s) { return (DWORD)(s - streams_.data()); }
 
-    void clear_packets(Stream &s) { for (AVPacket *p : s.packets) av.av_packet_free(&p); s.packets.clear(); }
+    void clear_packets(Stream &s)
+    {
+        for (AVPacket *p : s.packets) av.av_packet_free(&p);
+        s.packets.clear();
+        s.packet_bytes = 0;
+        s.queue_capped = false;
+    }
+    void push_packet(Stream &s, AVPacket *p)
+    {
+        size_t sz = av_pkt_bytes(p);
+        while (!s.packets.empty() && (s.packets.size() >= MAX_STREAM_QUEUE_PACKETS || s.packet_bytes + sz > MAX_STREAM_QUEUE_BYTES)) {
+            if (!s.queue_capped) {
+                s.queue_capped = true;
+                tt_log("mf: source reader stream %d packet queue capped at %zu bytes / %zu packets; dropping oldest\n",
+                       s.av_index, s.packet_bytes, s.packets.size());
+            }
+            AVPacket *old = s.packets.front();
+            s.packets.pop_front();
+            size_t osz = av_pkt_bytes(old);
+            s.packet_bytes = s.packet_bytes > osz ? s.packet_bytes - osz : 0;
+            av.av_packet_free(&old);
+        }
+        s.packets.push_back(p);
+        s.packet_bytes += sz;
+    }
+    AVPacket *pop_packet(Stream &s)
+    {
+        AVPacket *p = s.packets.front();
+        s.packets.pop_front();
+        size_t sz = av_pkt_bytes(p);
+        s.packet_bytes = s.packet_bytes > sz ? s.packet_bytes - sz : 0;
+        return p;
+    }
 
     /* reads one packet from the container into its stream's queue; false at the end */
     bool demux()
@@ -80,7 +118,7 @@ class SourceReader final : public tt::Com<SourceReader, IMFSourceReader_> {
             return false;
         }
         for (auto &s : streams_)
-            if (s.av_index == p->stream_index && s.selected) { s.packets.push_back(p); return true; }
+            if (s.av_index == p->stream_index && s.selected) { push_packet(s, p); return true; }
         av.av_packet_free(&p);
         return true;
     }
@@ -94,7 +132,7 @@ class SourceReader final : public tt::Com<SourceReader, IMFSourceReader_> {
         if (!s.decode) {   /* the native type: packets as they are */
             while (s.packets.empty() && !s.demux_eof) demux();
             if (s.packets.empty()) { s.eos = true; return S_FALSE; }
-            AVPacket *p = s.packets.front(); s.packets.pop_front();
+            AVPacket *p = pop_packet(s);
             LONGLONG ts = tt_av_to_100ns(p->pts != AV_NOPTS_VALUE ? p->pts : p->dts, s.st->time_base);
             bool key = p->flags & AV_PKT_FLAG_KEY;
             HRESULT hr;
@@ -123,7 +161,7 @@ class SourceReader final : public tt::Com<SourceReader, IMFSourceReader_> {
             /* the decoder wants input */
             while (s.packets.empty() && !s.demux_eof) demux();
             if (!s.packets.empty()) {
-                AVPacket *p = s.packets.front(); s.packets.pop_front();
+                AVPacket *p = pop_packet(s);
                 av.avcodec_send_packet(s.dec, p);
                 av.av_packet_free(&p);
             } else if (!s.flushed) { av.avcodec_send_packet(s.dec, nullptr); s.flushed = true; }

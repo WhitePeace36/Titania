@@ -200,7 +200,8 @@ public:
                 uint8_t *raw = (uint8_t *)calloc(1, (size_t)need);
                 if (!raw) return E_OUTOFMEMORY;
                 IMFMediaBuffer_ *b = new MemoryBuffer(raw, total, 15);
-                CopyToBuffer(b);
+                HRESULT hr = CopyToBuffer(b);
+                if (hr < 0) { b->Release(); return hr; }
                 drop.swap(buffers_);
                 buffers_.push_back(b);
             }
@@ -247,20 +248,23 @@ public:
         tt::ScopedLock l(lock_);
         DWORD total = 0, max = 0;
         GetTotalLength(&total);
-        BYTE *out;
-        dst->Lock(&out, &max, nullptr);
+        BYTE *out = nullptr;
+        HRESULT hr = dst->Lock(&out, &max, nullptr);
+        if (hr < 0) return hr;
         if (total > max) { dst->Unlock(); return MF_E_BUFFERTOOSMALL; }
         DWORD off = 0;
         for (auto *b : buffers_) {
-            BYTE *p; DWORD n = 0;
-            b->Lock(&p, nullptr, &n);
-            memcpy(out + off, p, n);
+            BYTE *p = nullptr; DWORD n = 0;
+            hr = b->Lock(&p, nullptr, &n);
+            if (hr < 0) { dst->Unlock(); return hr; }
+            if (n > max - off) { b->Unlock(); dst->Unlock(); return MF_E_BUFFERTOOSMALL; }
+            if (n && !p) { b->Unlock(); dst->Unlock(); return E_UNEXPECTED_; }
+            if (n) memcpy(out + off, p, n);
             b->Unlock();
             off += n;
         }
         dst->Unlock();
-        dst->SetCurrentLength(total);
-        return S_OK;
+        return dst->SetCurrentLength(off);
     }
 };
 

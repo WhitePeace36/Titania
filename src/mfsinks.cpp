@@ -159,7 +159,8 @@ public:
     IMFMediaType_ *current_ = nullptr;
     std::deque<Item> items_;
     enum State { STOPPED, RUNNING, PAUSED } state_ = STOPPED;
-    bool shutdown_ = false, thread_running_ = false;
+    bool shutdown_ = false, thread_running_ = false, rendering_ = false, has_presenter_tid_ = false;
+    pthread_t presenter_tid_ = 0;
     int outstanding_ = 0;   /* sample requests not yet answered */
 
     explicit Sink(Renderer *r) : r_(r)
@@ -176,6 +177,8 @@ public:
         if (clock_) clock_->Release();
         if (time_source_) time_source_->Release();
         delete r_;
+        pthread_cond_destroy(&cond_);
+        pthread_mutex_destroy(&lock_);
     }
     size_t queued_samples() { size_t n = 0; for (auto &i : items_) if (i.sample) n++; return n; }
     void request_more()
@@ -202,6 +205,8 @@ public:
     {
         Sink *s = (Sink *)p;
         pthread_mutex_lock(&s->lock_);
+        s->presenter_tid_ = pthread_self();
+        s->has_presenter_tid_ = true;
         while (!s->shutdown_) {
             if (s->items_.empty() || s->state_ != RUNNING) {
                 struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
@@ -240,14 +245,18 @@ public:
             }
             s->items_.pop_front();
             if (d == Renderer::RENDER) {
+                s->rendering_ = true;
                 pthread_mutex_unlock(&s->lock_);
                 s->r_->render(smp);
                 pthread_mutex_lock(&s->lock_);
+                s->rendering_ = false;
+                if (s->shutdown_) pthread_cond_broadcast(&s->cond_);
             }
             smp->Release();
             s->request_more();
         }
         s->thread_running_ = false;
+        pthread_cond_broadcast(&s->cond_);
         pthread_mutex_unlock(&s->lock_);
         s->Release();
     }
@@ -347,6 +356,10 @@ public:
             clock = clock_; clock_ = nullptr;
             stream_.queue()->Shutdown();
             wake();
+            bool self = has_presenter_tid_ && pthread_equal(pthread_self(), presenter_tid_);
+            if (!self) {
+                while (rendering_) pthread_cond_wait(&cond_, &lock_);
+            }
         }
         if (clock) { clock->RemoveClockStateSink(&clock_sink_); clock->Release(); }
         r_->shutdown();
@@ -565,7 +578,10 @@ HRESULT WINAPI Services::GetService(const GUID &service, const GUID &iid, void *
 {
     if (!out) return E_POINTER;
     *out = nullptr;
-    if (sink->shutdown_) return MF_E_SHUTDOWN;
+    {
+        tt::ScopedLock l(sink->lock_);
+        if (sink->shutdown_) return MF_E_SHUTDOWN;
+    }
     return sink->r_->service(service, iid, out);
 }
 
@@ -623,12 +639,19 @@ public:
         if (attrs && attrs->GetUINT64(MF_SAMPLEGRABBERSINK_SAMPLE_TIME_OFFSET, &off) >= 0) offset_ = (LONGLONG)off;
         t->GetGUID(MF_MT_MAJOR_TYPE, &major_);
     }
-    ~Grabber() { type_->Release(); release_cb(); }
+    ~Grabber() { type_->Release(); release_cb(); pthread_mutex_destroy(&cb_lock_); }
     void release_cb()
     {
         if (cb_) cb_->Release();
         if (cb2_) cb2_->Release();
         cb_ = nullptr; cb2_ = nullptr;
+    }
+    IMFSampleGrabberSinkCallback_ *acquire_cb()
+    {
+        tt::ScopedLock l(cb_lock_);
+        IMFSampleGrabberSinkCallback_ *c = cb_;
+        if (c) c->AddRef();
+        return c;
     }
     /* the application's (partial) type: every attribute it sets must match */
     bool supports(IMFMediaType_ *t) override
@@ -660,28 +683,43 @@ public:
     }
     void render(IMFSample_ *s) override
     {
-        IMFMediaBuffer_ *b;
-        if (s->ConvertToContiguousBuffer(&b) < 0) return;
-        BYTE *p; DWORD len = 0;
-        b->Lock(&p, nullptr, &len);
+        IMFMediaBuffer_ *b = nullptr;
+        if (s->ConvertToContiguousBuffer(&b) < 0 || !b) return;
+        BYTE *p = nullptr; DWORD len = 0;
+        if (b->Lock(&p, nullptr, &len) < 0) { b->Release(); return; }
         LONGLONG t = 0, d = 0;
         DWORD flags = 0;
         s->GetSampleTime(&t); s->GetSampleDuration(&d); s->GetSampleFlags(&flags);
+        IMFSampleGrabberSinkCallback2_ *c2 = nullptr;
+        IMFSampleGrabberSinkCallback_ *c1 = nullptr;
         {
             tt::ScopedLock l(cb_lock_);
-            if (cb2_) cb2_->OnProcessSampleEx(major_, flags, t, d, p, len, s);
-            else if (cb_) cb_->OnProcessSample(major_, flags, t, d, p, len);
+            if (cb2_) { c2 = cb2_; c2->AddRef(); }
+            else if (cb_) { c1 = cb_; c1->AddRef(); }
         }
+        if (c2) { c2->OnProcessSampleEx(major_, flags, t, d, p, len, s); c2->Release(); }
+        else if (c1) { c1->OnProcessSample(major_, flags, t, d, p, len); c1->Release(); }
         b->Unlock();
         b->Release();
     }
-    void clock_start(LONGLONG sys, LONGLONG off) override { tt::ScopedLock l(cb_lock_); if (cb_) cb_->OnClockStart(sys, off); }
-    void clock_stop() override { tt::ScopedLock l(cb_lock_); if (cb_) cb_->OnClockStop(0); }
-    void clock_pause() override { tt::ScopedLock l(cb_lock_); if (cb_) cb_->OnClockPause(0); }
-    void clock_restart() override { tt::ScopedLock l(cb_lock_); if (cb_) cb_->OnClockRestart(0); }
-    void clock_rate(float r) override { tt::ScopedLock l(cb_lock_); if (cb_) cb_->OnClockSetRate(0, r); }
-    void clock_set(IMFPresentationClock_ *c) override { tt::ScopedLock l(cb_lock_); if (cb_) cb_->OnSetPresentationClock(c); }
-    void shutdown() override { tt::ScopedLock l(cb_lock_); if (cb_) cb_->OnShutdown(); release_cb(); }
+    void clock_start(LONGLONG sys, LONGLONG off) override { if (auto *c = acquire_cb()) { c->OnClockStart(sys, off); c->Release(); } }
+    void clock_stop() override { if (auto *c = acquire_cb()) { c->OnClockStop(0); c->Release(); } }
+    void clock_pause() override { if (auto *c = acquire_cb()) { c->OnClockPause(0); c->Release(); } }
+    void clock_restart() override { if (auto *c = acquire_cb()) { c->OnClockRestart(0); c->Release(); } }
+    void clock_rate(float r) override { if (auto *c = acquire_cb()) { c->OnClockSetRate(0, r); c->Release(); } }
+    void clock_set(IMFPresentationClock_ *clk) override { if (auto *c = acquire_cb()) { c->OnSetPresentationClock(clk); c->Release(); } }
+    void shutdown() override
+    {
+        IMFSampleGrabberSinkCallback_ *c1 = nullptr;
+        IMFSampleGrabberSinkCallback2_ *c2 = nullptr;
+        {
+            tt::ScopedLock l(cb_lock_);
+            c1 = cb_; c2 = cb2_;
+            cb_ = nullptr; cb2_ = nullptr;
+        }
+        if (c1) { c1->OnShutdown(); c1->Release(); }
+        if (c2) c2->Release();
+    }
 };
 
 struct GrabberArgs { IMFMediaType_ *type; IMFSampleGrabberSinkCallback_ *cb; };
@@ -720,11 +758,12 @@ namespace {
 class AudioVolume;
 class AudioRenderer final : public Renderer {
 public:
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;   /* serializes WASAPI, playback state, and volume */
     IAudioClient_ *client_ = nullptr;
     IAudioRenderClient_ *render_ = nullptr;
     UINT32 bufsize_ = 0, rate_ = 48000, channels_ = 2;
     DWORD mask_ = 3;
-    bool playing_ = false;
+    bool playing_ = false, shut_down_ = false;
     float clock_rate_ = 1.0f;
     LONGLONG end_ = 0;   /* presentation time at the end of the audio written so far */
     float master_ = 1.0f; BOOL mute_ = FALSE;
@@ -732,7 +771,15 @@ public:
     bool in_float_ = true; UINT in_bits_ = 32;
     std::vector<float> tmp_;
     AudioRenderer() { for (auto &c : chan_) c = 1.0f; }
-    ~AudioRenderer() { if (client_) { client_->Stop(); client_->Release(); } if (render_) render_->Release(); }
+    ~AudioRenderer()
+    {
+        {
+            tt::ScopedLock l(lock_);
+            if (client_) { client_->Stop(); client_->Release(); client_ = nullptr; }
+            if (render_) { render_->Release(); render_ = nullptr; }
+        }
+        pthread_mutex_destroy(&lock_);
+    }
     HRESULT open(IMFAttributes_ *attrs)
     {
         IMMDeviceEnumerator_ *en = nullptr;
@@ -796,7 +843,8 @@ public:
     }
     void set_type(IMFMediaType_ *t) override
     {
-        GUID sub; t->GetGUID(MF_MT_SUBTYPE, &sub);
+        GUID sub = {}; t->GetGUID(MF_MT_SUBTYPE, &sub);
+        tt::ScopedLock l(lock_);
         in_float_ = guid_eq(sub, MFAudioFormat_Float);
         in_bits_ = in_float_ ? 32 : 16;
     }
@@ -804,56 +852,84 @@ public:
     Due due(IMFSample_ *s, LONGLONG now, DWORD *wait) override
     {
         LONGLONG t = 0, d = 0;
-        s->GetSampleTime(&t); s->GetSampleDuration(&d);
+        DWORD len = 0;
+        s->GetSampleTime(&t); s->GetSampleDuration(&d); s->GetTotalLength(&len);
+        tt::ScopedLock l(lock_);
+        if (shut_down_ || !client_) return DROP;
         if (clock_rate_ != 1.0f) return t <= now ? DROP : (*wait = 5, WAIT);   /* other rates play muted */
         UINT32 pad = 0;
         client_->GetCurrentPadding(&pad);
         LONGLONG lead = (LONGLONG)pad * 10000000 / rate_;   /* what is queued plays before this sample */
         if (t + d < now - 2000000) return DROP;              /* 200 ms late (after a seek) */
-        UINT frames = 0;
-        DWORD len = 0; s->GetTotalLength(&len);
-        frames = len / (in_bits_ / 8 * channels_);
+        UINT frames = len / (in_bits_ / 8 * channels_);
         if (t > now + lead + 200000 || pad + frames > bufsize_) { *wait = 5; return WAIT; }
         return RENDER;
     }
     void render(IMFSample_ *s) override
     {
-        IMFMediaBuffer_ *b;
-        if (s->ConvertToContiguousBuffer(&b) < 0) return;
-        BYTE *p; DWORD len = 0;
-        b->Lock(&p, nullptr, &len);
-        UINT frames = len / (in_bits_ / 8 * channels_);
-        BYTE *dst = nullptr;
-        if (frames && render_->GetBuffer(frames, &dst) >= 0) {
-            float *o = (float *)dst;
-            float g = mute_ ? 0.0f : master_;
-            for (UINT i = 0; i < frames; i++)
-                for (UINT c = 0; c < channels_; c++) {
-                    float v = in_float_ ? ((float *)p)[i * channels_ + c] : ((int16_t *)p)[i * channels_ + c] / 32768.0f;
-                    o[i * channels_ + c] = v * g * chan_[c];
+        IMFMediaBuffer_ *b = nullptr;
+        if (s->ConvertToContiguousBuffer(&b) < 0 || !b) return;
+        BYTE *p = nullptr; DWORD len = 0;
+        if (b->Lock(&p, nullptr, &len) < 0) { b->Release(); return; }
+        LONGLONG t = 0;
+        s->GetSampleTime(&t);
+        {
+            tt::ScopedLock l(lock_);
+            if (!shut_down_ && client_ && render_ && p) {
+                UINT frames = len / (in_bits_ / 8 * channels_);
+                BYTE *dst = nullptr;
+                if (frames && render_->GetBuffer(frames, &dst) >= 0) {
+                    float *o = (float *)dst;
+                    float g = mute_ ? 0.0f : master_;
+                    for (UINT i = 0; i < frames; i++)
+                        for (UINT c = 0; c < channels_; c++) {
+                            float v = in_float_ ? ((float *)p)[i * channels_ + c] : ((int16_t *)p)[i * channels_ + c] / 32768.0f;
+                            o[i * channels_ + c] = v * g * chan_[c];
+                        }
+                    render_->ReleaseBuffer(frames, 0);
+                    if (!playing_) { client_->Start(); playing_ = true; }
+                    end_ = t + (LONGLONG)frames * 10000000 / rate_;
                 }
-            render_->ReleaseBuffer(frames, 0);
-            if (!playing_) { client_->Start(); playing_ = true; }
-            LONGLONG t = 0;
-            s->GetSampleTime(&t);
-            end_ = t + (LONGLONG)frames * 10000000 / rate_;
+            }
         }
         b->Unlock();
         b->Release();
     }
     bool marker_ready(LONGLONG now) override
     {
+        tt::ScopedLock l(lock_);
+        if (shut_down_ || !client_) return true;
         UINT32 pad = 0;
         client_->GetCurrentPadding(&pad);
         return !pad || now >= end_;
     }
-    void clock_start(LONGLONG, LONGLONG) override { end_ = 0; }
-    void clock_stop() override { if (playing_) client_->Stop(); playing_ = false; client_->Reset(); end_ = 0; }
-    void clock_pause() override { if (playing_) client_->Stop(); playing_ = false; }
+    void clock_start(LONGLONG, LONGLONG) override { tt::ScopedLock l(lock_); end_ = 0; }
+    void clock_stop() override
+    {
+        tt::ScopedLock l(lock_);
+        if (!shut_down_ && client_) {
+            if (playing_) client_->Stop();
+            playing_ = false;
+            client_->Reset();
+        }
+        end_ = 0;
+    }
+    void clock_pause() override
+    {
+        tt::ScopedLock l(lock_);
+        if (!shut_down_ && playing_ && client_) client_->Stop();
+        playing_ = false;
+    }
     void clock_restart() override { }
-    void clock_rate(float r) override { clock_rate_ = r; }
+    void clock_rate(float r) override { tt::ScopedLock l(lock_); clock_rate_ = r; }
     bool time_source() override { return true; }
-    void shutdown() override { if (playing_) client_->Stop(); playing_ = false; }
+    void shutdown() override
+    {
+        tt::ScopedLock l(lock_);
+        shut_down_ = true;
+        if (playing_ && client_) client_->Stop();
+        playing_ = false;
+    }
     HRESULT service(const GUID &service, const GUID &iid, void **out) override;
 };
 
@@ -863,10 +939,10 @@ public:
     AudioVolume(Sink *s, AudioRenderer *a) : sink(s), r(a) { s->AddRef(); }
     ~AudioVolume() { sink->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFSimpleAudioVolume }); }
-    HRESULT WINAPI SetMasterVolume(float v) override { if (v < 0 || v > 1) return E_INVALIDARG; r->master_ = v; return S_OK; }
-    HRESULT WINAPI GetMasterVolume(float *v) override { if (!v) return E_POINTER; *v = r->master_; return S_OK; }
-    HRESULT WINAPI SetMute(BOOL m) override { r->mute_ = m; return S_OK; }
-    HRESULT WINAPI GetMute(BOOL *m) override { if (!m) return E_POINTER; *m = r->mute_; return S_OK; }
+    HRESULT WINAPI SetMasterVolume(float v) override { if (v < 0 || v > 1) return E_INVALIDARG; tt::ScopedLock l(r->lock_); r->master_ = v; return S_OK; }
+    HRESULT WINAPI GetMasterVolume(float *v) override { if (!v) return E_POINTER; tt::ScopedLock l(r->lock_); *v = r->master_; return S_OK; }
+    HRESULT WINAPI SetMute(BOOL m) override { tt::ScopedLock l(r->lock_); r->mute_ = m; return S_OK; }
+    HRESULT WINAPI GetMute(BOOL *m) override { if (!m) return E_POINTER; tt::ScopedLock l(r->lock_); *m = r->mute_; return S_OK; }
 };
 class StreamVolume final : public tt::Com<StreamVolume, IMFAudioStreamVolume_> {
 public:
@@ -878,6 +954,7 @@ public:
     HRESULT WINAPI SetChannelVolume(UINT i, float v) override
     {
         if (i >= r->channels_ || v < 0 || v > 1) return E_INVALIDARG;
+        tt::ScopedLock l(r->lock_);
         r->chan_[i] = v;
         return S_OK;
     }
@@ -885,6 +962,7 @@ public:
     {
         if (!v) return E_POINTER;
         if (i >= r->channels_) return E_INVALIDARG;
+        tt::ScopedLock l(r->lock_);
         *v = r->chan_[i];
         return S_OK;
     }
@@ -893,6 +971,7 @@ public:
         if (!v) return E_POINTER;
         if (n != r->channels_) return E_INVALIDARG;
         for (UINT i = 0; i < n; i++) if (v[i] < 0 || v[i] > 1) return E_INVALIDARG;
+        tt::ScopedLock l(r->lock_);
         for (UINT i = 0; i < n; i++) r->chan_[i] = v[i];
         return S_OK;
     }
@@ -900,6 +979,7 @@ public:
     {
         if (!v) return E_POINTER;
         if (n != r->channels_) return E_INVALIDARG;
+        tt::ScopedLock l(r->lock_);
         for (UINT i = 0; i < n; i++) v[i] = r->chan_[i];
         return S_OK;
     }
@@ -1011,14 +1091,14 @@ public:
     }
     void render(IMFSample_ *s) override
     {
-        IMFMediaBuffer_ *b;
-        if (s->ConvertToContiguousBuffer(&b) < 0) return;
-        BYTE *p; DWORD len = 0;
-        b->Lock(&p, nullptr, &len);
+        IMFMediaBuffer_ *b = nullptr;
+        if (s->ConvertToContiguousBuffer(&b) < 0 || !b) return;
+        BYTE *p = nullptr; DWORD len = 0;
+        if (b->Lock(&p, nullptr, &len) < 0) { b->Release(); return; }
         {
             tt::ScopedLock l(lock_);
             size_t need = (size_t)w_ * h_ * 4;
-            if (len >= need) { frame_.assign(p, p + need); s->GetSampleTime(&frame_time_); }
+            if (p && len >= need) { frame_.assign(p, p + need); s->GetSampleTime(&frame_time_); }
         }
         b->Unlock();
         b->Release();

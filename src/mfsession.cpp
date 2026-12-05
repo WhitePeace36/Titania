@@ -908,15 +908,29 @@ static WINAPI HRESULT tt_MFCreatePresentationClock(IMFPresentationClock_ **out) 
 namespace {
 class Session;
 
+/* Weak anchor shared between Session and its EventListeners so EventListener does not
+ * form a COM refcount cycle with Session if released without Shutdown()/Close(). */
+struct SessionAnchor {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    Session *session = nullptr;
+    LONG refs = 1;
+    explicit SessionAnchor(Session *s) : session(s) {}
+    ~SessionAnchor() { pthread_mutex_destroy(&lock); }
+    void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    void release() { if (!__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) delete this; }
+};
+
 /* routes one event generator's events to the session */
 class EventListener final : public tt::Com<EventListener, IMFAsyncCallback_> {
 public:
-    Session *session;   /* a reference */
+    SessionAnchor *anchor;
     IMFMediaEventGenerator_ *gen;
     int kind;           /* 0 source, 1 stream, 2 stream sink */
-    bool stopped = false;
-    EventListener(Session *s, IMFMediaEventGenerator_ *g, int k);
+    int stopped = 0;    /* atomic */
+    EventListener(SessionAnchor *a, IMFMediaEventGenerator_ *g, int k);
     ~EventListener();
+    void stop() { __atomic_store_n(&stopped, 1, __ATOMIC_RELEASE); }
+    bool is_stopped() const { return __atomic_load_n(&stopped, __ATOMIC_ACQUIRE) != 0; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAsyncCallback }); }
     HRESULT WINAPI GetParameters(DWORD *, DWORD *) override { return E_NOTIMPL; }
     HRESULT WINAPI Invoke(IMFAsyncResult_ *r) override;
@@ -954,6 +968,8 @@ struct Branch {
 
 class Session final : public EventGen<Session, IMFMediaSession_> {
 public:
+    LONG srefs_ = 1;
+    SessionAnchor *anchor_ = nullptr;
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     enum State { NONE, STOPPED, STARTED, PAUSED, CLOSED, SHUTDOWN } state_ = NONE;
     PresentationClock *clock_;
@@ -974,8 +990,26 @@ public:
     std::deque<Command> commands_;
     bool busy_ = false;
 
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&srefs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&srefs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&srefs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&srefs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+
     Session(IMFAttributes_ *attrs)
     {
+        anchor_ = new SessionAnchor(this);
         clock_ = new PresentationClock;
         IMFPresentationTimeSource_ *ts = new SystemTimeSource;
         clock_->SetTimeSource(ts);
@@ -988,7 +1022,12 @@ public:
     }
     ~Session()
     {
-        teardown();
+        {
+            tt::ScopedLock l(anchor_->lock);
+            anchor_->session = nullptr;
+        }
+        shutdown_sinks();
+        anchor_->release();
         clock_->Release();
         attrs_->Release();
         if (custom_loader_) custom_loader_->Release();
@@ -1010,13 +1049,19 @@ public:
     }
     void listen(IMFMediaEventGenerator_ *g, int kind)
     {
-        EventListener *l = new EventListener(this, g, kind);
+        EventListener *l = new EventListener(anchor_, g, kind);
         listeners_.push_back(l);
-        if (g->BeginGetEvent(l, nullptr) < 0) l->stopped = true;
+        if (g->BeginGetEvent(l, nullptr) < 0) {
+            for (size_t i = 0; i < listeners_.size(); i++) {
+                if (listeners_[i] == l) { listeners_.erase(listeners_.begin() + (long)i); break; }
+            }
+            l->stop();
+            l->Release();
+        }
     }
     void teardown()
     {
-        for (auto *l : listeners_) { l->stopped = true; l->Release(); }
+        for (auto *l : listeners_) { l->stop(); l->Release(); }
         listeners_.clear();
         for (auto &b : branches_) {
             b.reset();
@@ -1221,7 +1266,7 @@ public:
     void on_event(EventListener *l, IMFMediaEvent_ *e)
     {
         tt::ScopedLock lk(lock_);
-        if (state_ == SHUTDOWN || l->stopped) return;
+        if (state_ == SHUTDOWN || l->is_stopped()) return;
         MediaEventType type = 0; HRESULT status = S_OK;
         e->GetType(&type); e->GetStatus(&status);
         PROPVARIANT v; memset(&v, 0, sizeof v);
@@ -1247,8 +1292,14 @@ public:
             s->Release();
             break;
         }
-        case MESourceStarted: case MESourceSeeked: case MESourcePaused: case MESourceStopped:
-            if (pending_ != P_NONE && --pending_count_ <= 0) complete_pending(status);
+        case MESourceStarted: case MESourceSeeked:
+            if (l->kind == 0 && pending_ == P_START && --pending_count_ <= 0) complete_pending(status);
+            break;
+        case MESourcePaused:
+            if (l->kind == 0 && pending_ == P_PAUSE && --pending_count_ <= 0) complete_pending(status);
+            break;
+        case MESourceStopped:
+            if (l->kind == 0 && pending_ == P_STOP && --pending_count_ <= 0) complete_pending(status);
             break;
         case MEStreamStarted: case MEStreamSeeked:
             for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream) == l->gen && b.await_start) b.await_start--;
@@ -1594,16 +1645,39 @@ public:
     }
 };
 
-EventListener::EventListener(Session *s, IMFMediaEventGenerator_ *g, int k) : session(s), gen(g), kind(k) { s->AddRef(); g->AddRef(); AddRef(); /* the session's reference */ }
-EventListener::~EventListener() { gen->Release(); session->Release(); }
+EventListener::EventListener(SessionAnchor *a, IMFMediaEventGenerator_ *g, int k) : anchor(a), gen(g), kind(k)
+{
+    a->addref();
+    g->AddRef();
+}
+EventListener::~EventListener()
+{
+    gen->Release();
+    anchor->release();
+}
 HRESULT WINAPI EventListener::Invoke(IMFAsyncResult_ *r)
 {
+    AddRef();
     IMFMediaEvent_ *e = nullptr;
     HRESULT hr = gen->EndGetEvent(r, &e);
-    if (hr < 0 || !e) { Release(); return S_OK; }
-    session->on_event(this, e);
-    e->Release();
-    if (stopped || gen->BeginGetEvent(this, nullptr) < 0) { Release(); return S_OK; }
+    if (hr >= 0 && e) {
+        Session *s = nullptr;
+        if (!is_stopped()) {
+            tt::ScopedLock lk(anchor->lock);
+            if (anchor->session && anchor->session->try_addref()) s = anchor->session;
+        }
+        if (s) {
+            s->on_event(this, e);
+            s->Release();
+        }
+        e->Release();
+        if (!is_stopped()) {
+            if (gen->BeginGetEvent(this, nullptr) < 0) stop();
+        }
+    } else {
+        stop();
+    }
+    Release();
     return S_OK;
 }
 

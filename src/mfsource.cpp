@@ -806,21 +806,67 @@ namespace {
 class MediaSource;
 struct IOrigin : IMFMediaSource_ { MediaSource *self; };
 
+constexpr size_t MAX_STREAM_QUEUE_BYTES = 32u * 1024u * 1024u;
+constexpr size_t MAX_STREAM_QUEUE_PACKETS = 8192u;
+static size_t av_pkt_bytes(const AVPacket *p) { return (p && p->size > 0) ? (size_t)p->size : 0u; }
+
 class SourceStream final : public EventGen<SourceStream, IMFMediaStream_> {
 public:
-    MediaSource *source = nullptr;   /* a reference until the source shuts down */
+    pthread_mutex_t source_lock_ = PTHREAD_MUTEX_INITIALIZER;
+    MediaSource *source = nullptr;   /* a reference until the source shuts down (guarded by source_lock_) */
     IMFStreamDescriptor_ *sd = nullptr;
     int av_index = 0;
     AVStream *st = nullptr;
     TtAvAnnexB annexb;
     bool active = false, was_active = false, eos = false;
     std::deque<AVPacket *> packets;
+    size_t packet_bytes = 0;
+    bool queue_capped = false;
     std::deque<tt::IUnknown *> requests;   /* tokens (nullptr allowed) */
     ~SourceStream();
-    void clear()
+    MediaSource *acquire_source();
+    MediaSource *detach_source();
+    bool has_source()
+    {
+        tt::ScopedLock l(source_lock_);
+        return source != nullptr;
+    }
+    void push_packet(AVPacket *p)
+    {
+        size_t sz = av_pkt_bytes(p);
+        while (!packets.empty() && (packets.size() >= MAX_STREAM_QUEUE_PACKETS || packet_bytes + sz > MAX_STREAM_QUEUE_BYTES)) {
+            if (!queue_capped) {
+                queue_capped = true;
+                tt_log("mf: media source stream %d packet queue capped at %zu bytes / %zu packets; dropping oldest\n",
+                       av_index, packet_bytes, packets.size());
+            }
+            AVPacket *old = packets.front();
+            packets.pop_front();
+            size_t osz = av_pkt_bytes(old);
+            packet_bytes = packet_bytes > osz ? packet_bytes - osz : 0;
+            av.av_packet_free(&old);
+        }
+        packets.push_back(p);
+        packet_bytes += sz;
+    }
+    AVPacket *pop_packet()
+    {
+        AVPacket *p = packets.front();
+        packets.pop_front();
+        size_t sz = av_pkt_bytes(p);
+        packet_bytes = packet_bytes > sz ? packet_bytes - sz : 0;
+        return p;
+    }
+    void clear_packets()
     {
         for (AVPacket *p : packets) av.av_packet_free(&p);
         packets.clear();
+        packet_bytes = 0;
+        queue_capped = false;
+    }
+    void clear()
+    {
+        clear_packets();
         for (auto *t : requests) if (t) t->Release();
         requests.clear();
     }
@@ -829,7 +875,7 @@ public:
     HRESULT WINAPI GetStreamDescriptor(IMFStreamDescriptor_ **out) override
     {
         if (!out) return E_POINTER;
-        if (!source) return MF_E_SHUTDOWN;
+        if (!has_source()) return MF_E_SHUTDOWN;
         *out = sd; sd->AddRef();
         return S_OK;
     }
@@ -947,7 +993,7 @@ public:
     void seek(LONGLONG t)
     {
         av.av_seek_frame(fmt_, -1, t / 10, AVSEEK_FLAG_BACKWARD);
-        for (auto *s : streams_) { for (AVPacket *p : s->packets) av.av_packet_free(&p); s->packets.clear(); s->eos = false; }
+        for (auto *s : streams_) { s->clear_packets(); s->eos = false; }
         demux_eof_ = false; ended_ = false;
     }
     HRESULT WINAPI Start(IMFPresentationDescriptor_ *pd, const GUID *format, const PROPVARIANT *pos) override
@@ -1010,16 +1056,19 @@ public:
     }
     HRESULT WINAPI Shutdown() override
     {
-        std::vector<SourceStream *> streams;
+        size_t detached = 0;
         {
             tt::ScopedLock l(lock_);
             if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
             state_ = SHUTDOWN;
             queue_->Shutdown();
-            streams = streams_;
-            for (auto *s : streams) { s->clear(); s->shutdown(); }
+            for (auto *s : streams_) {
+                s->clear();
+                s->shutdown();
+                if (s->detach_source()) detached++;
+            }
         }
-        for (auto *s : streams) if (s->source) { s->source = nullptr; Release(); }
+        while (detached--) Release();
         return S_OK;
     }
 
@@ -1034,7 +1083,7 @@ public:
         AVPacket *p = av.av_packet_alloc();
         if (av.av_read_frame(fmt_, p) < 0) { av.av_packet_free(&p); demux_eof_ = true; return; }
         for (auto *s : streams_)
-            if (s->av_index == p->stream_index && s->active && !s->eos) { s->packets.push_back(p); return; }
+            if (s->av_index == p->stream_index && s->active && !s->eos) { s->push_packet(p); return; }
         av.av_packet_free(&p);
     }
     /* answers the first request of `s`; false when nothing could be done */
@@ -1054,7 +1103,7 @@ public:
             if (all && !ended_) { ended_ = true; event(MEEndOfPresentation); }
             return;
         }
-        AVPacket *p = s->packets.front(); s->packets.pop_front();
+        AVPacket *p = s->pop_packet();
         AVRational tb = s->st->time_base;
         LONGLONG ts = tt_av_to_100ns(p->pts != AV_NOPTS_VALUE ? p->pts : p->dts, tb);
         bool key = p->flags & AV_PKT_FLAG_KEY;
@@ -1085,28 +1134,53 @@ public:
     }
 };
 
-SourceStream::~SourceStream() { clear(); if (sd) sd->Release(); }
+SourceStream::~SourceStream()
+{
+    clear();
+    if (sd) sd->Release();
+    pthread_mutex_destroy(&source_lock_);
+}
+MediaSource *SourceStream::acquire_source()
+{
+    tt::ScopedLock l(source_lock_);
+    if (!source) return nullptr;
+    source->AddRef();
+    return source;
+}
+MediaSource *SourceStream::detach_source()
+{
+    tt::ScopedLock l(source_lock_);
+    MediaSource *src = source;
+    source = nullptr;
+    return src;
+}
 HRESULT WINAPI SourceStream::GetMediaSource(IMFMediaSource_ **out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
-    MediaSource *src = source;
+    MediaSource *src = acquire_source();
     if (!src) return MF_E_SHUTDOWN;
-    *out = src; src->AddRef();
+    *out = src;
     return S_OK;
 }
 HRESULT WINAPI SourceStream::RequestSample(tt::IUnknown *token)
 {
-    MediaSource *src = source;
+    MediaSource *src = acquire_source();
     if (!src) return MF_E_SHUTDOWN;
-    tt::ScopedLock l(src->lock_);
-    if (src->state_ == MediaSource::SHUTDOWN) return MF_E_SHUTDOWN;
-    if (!active || src->state_ == MediaSource::STOPPED) return MF_E_MEDIA_SOURCE_WRONGSTATE;
-    if (eos) return MF_E_END_OF_STREAM;
-    if (token) token->AddRef();
-    requests.push_back(token);
-    src->kick();
-    return S_OK;
+    HRESULT hr = S_OK;
+    {
+        tt::ScopedLock l(src->lock_);
+        if (src->state_ == MediaSource::SHUTDOWN) hr = MF_E_SHUTDOWN;
+        else if (!active || src->state_ == MediaSource::STOPPED) hr = MF_E_MEDIA_SOURCE_WRONGSTATE;
+        else if (eos) hr = MF_E_END_OF_STREAM;
+        else {
+            if (token) token->AddRef();
+            requests.push_back(token);
+            src->kick();
+        }
+    }
+    src->Release();
+    return hr;
 }
 }   /* namespace */
 
