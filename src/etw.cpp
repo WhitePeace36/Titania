@@ -4,8 +4,11 @@
  * record nothing, EventEnabled/EventProviderEnabled answer FALSE and enable callbacks are never called. */
 #include "titania.h"
 #include "com.h"
+#include <pthread.h>
+#include <string.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <vector>
 
 /* ------------------------------------------------------------------ registrations
  * A REGHANDLE is the slot's tag (high 32 bits) and slot index + 1 (low): a handle stays invalid after
@@ -145,10 +148,260 @@ static WINAPI UCHAR tt_GetTraceEnableLevel(ULONG64 logger) { (void)logger; tt_se
 static CDECL ULONG tt_TraceMessage(ULONG64 logger, ULONG flags, const GUID *g, USHORT num) { (void)logger; (void)flags; (void)g; (void)num; return ERROR_INVALID_HANDLE; }
 static WINAPI ULONG tt_TraceMessageVa(ULONG64 logger, ULONG flags, const GUID *g, USHORT num, void *args) { (void)logger; (void)flags; (void)g; (void)num; (void)args; return ERROR_INVALID_HANDLE; }
 
+/* ------------------------------------------------------------------ ETW instance IDs & consumer callbacks */
+
+#ifndef ERROR_WMI_GUID_NOT_FOUND
+#define ERROR_WMI_GUID_NOT_FOUND 4200
+#endif
+#ifndef ERROR_WMI_INSTANCE_NOT_FOUND
+#define ERROR_WMI_INSTANCE_NOT_FOUND 4201
+#endif
+#ifndef ERROR_CALL_NOT_IMPLEMENTED
+#define ERROR_CALL_NOT_IMPLEMENTED 120
+#endif
+#ifndef ERROR_INSUFFICIENT_BUFFER
+#define ERROR_INSUFFICIENT_BUFFER 122
+#endif
+
+struct event_instance_info_ { HANDLE reg; ULONG id; };
+static ULONG trace_instance_seq;
+static WINAPI ULONG tt_CreateTraceInstanceId(HANDLE reg, event_instance_info_ *info)
+{
+    if (!reg || !info) return ERROR_INVALID_PARAMETER;
+    info->reg = reg;
+    info->id = __atomic_add_fetch(&trace_instance_seq, 1, __ATOMIC_RELAXED);
+    return ERROR_SUCCESS;
+}
+static WINAPI ULONG tt_TraceEventInstance(ULONG64 logger, void *hdr, void *inst, void *parent)
+{
+    (void)logger; (void)parent;
+    if (!hdr || !inst) return ERROR_INVALID_PARAMETER;
+    return ERROR_INVALID_HANDLE;
+}
+
+struct trace_cb_entry_ { GUID guid; void *cb; };
+static pthread_mutex_t trace_cb_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<trace_cb_entry_> trace_cbs;
+static WINAPI ULONG tt_SetTraceCallback(const GUID *guid, void *cb)
+{
+    if (!guid || !cb) return ERROR_INVALID_PARAMETER;
+    pthread_mutex_lock(&trace_cb_lock);
+    for (auto &e : trace_cbs) {
+        if (e.guid == *guid) { e.cb = cb; pthread_mutex_unlock(&trace_cb_lock); return ERROR_SUCCESS; }
+    }
+    trace_cbs.push_back({ *guid, cb });
+    pthread_mutex_unlock(&trace_cb_lock);
+    return ERROR_SUCCESS;
+}
+static WINAPI ULONG tt_RemoveTraceCallback(const GUID *guid)
+{
+    if (!guid) return ERROR_INVALID_PARAMETER;
+    pthread_mutex_lock(&trace_cb_lock);
+    for (auto it = trace_cbs.begin(); it != trace_cbs.end(); ++it) {
+        if (it->guid == *guid) { trace_cbs.erase(it); pthread_mutex_unlock(&trace_cb_lock); return ERROR_SUCCESS; }
+    }
+    pthread_mutex_unlock(&trace_cb_lock);
+    return ERROR_WMI_GUID_NOT_FOUND;
+}
+
+/* ------------------------------------------------------------------ legacy WMI data-block APIs (advapi32 + wmi) */
+
+static const ULONG MAX_WMI_BLOCKS = 512;
+static uint32_t wmi_block_tags[MAX_WMI_BLOCKS];
+static uint32_t wmi_block_seq;
+
+static bool wmi_block_valid(HANDLE h)
+{
+    uintptr_t v = (uintptr_t)h;
+    if (!v || v < 0x10000) return false;
+    uint32_t idx = (uint32_t)((v - 0x10000) & 0xFFFF);
+    uint32_t tag = (uint32_t)(v >> 16);
+    return idx < MAX_WMI_BLOCKS && tag && __atomic_load_n(&wmi_block_tags[idx], __ATOMIC_ACQUIRE) == tag;
+}
+static WINAPI ULONG tt_WmiOpenBlock(GUID *guid, ULONG access, HANDLE *handle)
+{
+    (void)access;
+    if (!guid || !handle) return ERROR_INVALID_PARAMETER;
+    uint32_t tag;
+    do { tag = __atomic_add_fetch(&wmi_block_seq, 1, __ATOMIC_RELAXED) & 0x7FFF; } while (!tag);
+    for (uint32_t i = 0; i < MAX_WMI_BLOCKS; i++) {
+        uint32_t zero = 0;
+        if (__atomic_compare_exchange_n(&wmi_block_tags[i], &zero, tag, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            *handle = (HANDLE)(uintptr_t)(((uintptr_t)tag << 16) | (0x10000u + i));
+            return ERROR_SUCCESS;
+        }
+    }
+    *handle = nullptr;
+    return ERROR_NO_SYSTEM_RESOURCES;
+}
+static WINAPI ULONG tt_WmiCloseBlock(HANDLE h)
+{
+    uintptr_t v = (uintptr_t)h;
+    if (!v || v < 0x10000) return ERROR_INVALID_HANDLE;
+    uint32_t idx = (uint32_t)((v - 0x10000) & 0xFFFF);
+    uint32_t tag = (uint32_t)(v >> 16);
+    if (idx >= MAX_WMI_BLOCKS || !tag) return ERROR_INVALID_HANDLE;
+    return __atomic_compare_exchange_n(&wmi_block_tags[idx], &tag, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)
+        ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
+}
+static WINAPI void tt_WmiFreeBuffer(void *buf) { if (buf) tt_heap_free(buf); }
+static WINAPI ULONG tt_WmiQueryAllDataA(HANDLE h, ULONG *size, void *buf)
+{
+    (void)buf;
+    if (!size) return ERROR_INVALID_PARAMETER;
+    if (!wmi_block_valid(h)) return ERROR_INVALID_HANDLE;
+    return ERROR_WMI_INSTANCE_NOT_FOUND;
+}
+static WINAPI ULONG tt_WmiQueryAllDataW(HANDLE h, ULONG *size, void *buf) { return tt_WmiQueryAllDataA(h, size, buf); }
+static WINAPI ULONG tt_WmiQuerySingleInstanceA(HANDLE h, const char *name, ULONG *size, void *buf)
+{
+    (void)buf;
+    if (!name || !size) return ERROR_INVALID_PARAMETER;
+    if (!wmi_block_valid(h)) return ERROR_INVALID_HANDLE;
+    return ERROR_WMI_INSTANCE_NOT_FOUND;
+}
+static WINAPI ULONG tt_WmiQuerySingleInstanceW(HANDLE h, const WCHAR *name, ULONG *size, void *buf)
+{
+    (void)buf;
+    if (!name || !size) return ERROR_INVALID_PARAMETER;
+    if (!wmi_block_valid(h)) return ERROR_INVALID_HANDLE;
+    return ERROR_WMI_INSTANCE_NOT_FOUND;
+}
+struct wmi_guid_info_ { ULONG size; BOOLEAN expensive; BOOLEAN event_only; };
+static WINAPI ULONG tt_WmiQueryGuidInformation(HANDLE h, wmi_guid_info_ *info)
+{
+    if (!info) return ERROR_INVALID_PARAMETER;
+    if (!wmi_block_valid(h)) return ERROR_INVALID_HANDLE;
+    info->size = sizeof *info;
+    info->expensive = FALSE;
+    info->event_only = FALSE;
+    return ERROR_SUCCESS;
+}
+static WINAPI ULONG tt_WmiNotificationRegistrationA(GUID *guid, BOOLEAN enable, void *info, ULONG_PTR ctx, ULONG flags)
+{
+    (void)enable; (void)info; (void)ctx; (void)flags;
+    if (!guid) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+static WINAPI ULONG tt_WmiNotificationRegistrationW(GUID *guid, BOOLEAN enable, void *info, ULONG_PTR ctx, ULONG flags)
+{
+    return tt_WmiNotificationRegistrationA(guid, enable, info, ctx, flags);
+}
+static WINAPI ULONG tt_WmiMofEnumerateResourcesA(HANDLE h, ULONG *count, void **res)
+{
+    (void)h;
+    if (!count || !res) return ERROR_INVALID_PARAMETER;
+    *count = 0; *res = nullptr;
+    return ERROR_SUCCESS;
+}
+static WINAPI ULONG tt_WmiMofEnumerateResourcesW(HANDLE h, ULONG *count, void **res) { return tt_WmiMofEnumerateResourcesA(h, count, res); }
+static WINAPI ULONG tt_WmiExecuteMethodA(HANDLE h, const char *name, ULONG method, ULONG in_sz, void *in_buf, ULONG *out_sz, void *out_buf)
+{
+    (void)method; (void)in_sz; (void)in_buf; (void)out_sz; (void)out_buf;
+    if (!name) return ERROR_INVALID_PARAMETER;
+    if (!wmi_block_valid(h)) return ERROR_INVALID_HANDLE;
+    return ERROR_CALL_NOT_IMPLEMENTED;
+}
+static WINAPI ULONG tt_WmiExecuteMethodW(HANDLE h, const WCHAR *name, ULONG method, ULONG in_sz, void *in_buf, ULONG *out_sz, void *out_buf)
+{
+    (void)method; (void)in_sz; (void)in_buf; (void)out_sz; (void)out_buf;
+    if (!name) return ERROR_INVALID_PARAMETER;
+    if (!wmi_block_valid(h)) return ERROR_INVALID_HANDLE;
+    return ERROR_CALL_NOT_IMPLEMENTED;
+}
+static WINAPI ULONG tt_WmiSetSingleInstanceA(HANDLE h, const char *name, ULONG reserved, ULONG sz, void *buf)
+{
+    (void)reserved; (void)sz; (void)buf;
+    if (!name || (sz && !buf)) return ERROR_INVALID_PARAMETER;
+    if (!wmi_block_valid(h)) return ERROR_INVALID_HANDLE;
+    return ERROR_WMI_INSTANCE_NOT_FOUND;
+}
+static WINAPI ULONG tt_WmiSetSingleInstanceW(HANDLE h, const WCHAR *name, ULONG reserved, ULONG sz, void *buf)
+{
+    (void)reserved; (void)sz; (void)buf;
+    if (!name || (sz && !buf)) return ERROR_INVALID_PARAMETER;
+    if (!wmi_block_valid(h)) return ERROR_INVALID_HANDLE;
+    return ERROR_WMI_INSTANCE_NOT_FOUND;
+}
+static WINAPI ULONG tt_WmiSetSingleItemA(HANDLE h, const char *name, ULONG id, ULONG reserved, ULONG sz, void *buf)
+{
+    (void)id; (void)reserved; (void)sz; (void)buf;
+    if (!name || (sz && !buf)) return ERROR_INVALID_PARAMETER;
+    if (!wmi_block_valid(h)) return ERROR_INVALID_HANDLE;
+    return ERROR_WMI_INSTANCE_NOT_FOUND;
+}
+static WINAPI ULONG tt_WmiSetSingleItemW(HANDLE h, const WCHAR *name, ULONG id, ULONG reserved, ULONG sz, void *buf)
+{
+    (void)id; (void)reserved; (void)sz; (void)buf;
+    if (!name || (sz && !buf)) return ERROR_INVALID_PARAMETER;
+    if (!wmi_block_valid(h)) return ERROR_INVALID_HANDLE;
+    return ERROR_WMI_INSTANCE_NOT_FOUND;
+}
+static WINAPI ULONG tt_WmiDevInstToInstanceNameA(char *out, ULONG out_len, char *devinst, ULONG idx)
+{
+    if (!devinst) return ERROR_INVALID_PARAMETER;
+    char tmp[32]; int n = snprintf(tmp, sizeof tmp, "_%lu", (unsigned long)idx);
+    size_t dl = strlen(devinst), need = dl + (size_t)n + 1;
+    if (!out || out_len < need) return ERROR_INSUFFICIENT_BUFFER;
+    memcpy(out, devinst, dl); memcpy(out + dl, tmp, (size_t)n + 1);
+    return (ULONG)need;
+}
+static WINAPI ULONG tt_WmiDevInstToInstanceNameW(WCHAR *out, ULONG out_len, WCHAR *devinst, ULONG idx)
+{
+    if (!devinst) return ERROR_INVALID_PARAMETER;
+    char tmp[32]; int n = snprintf(tmp, sizeof tmp, "_%lu", (unsigned long)idx);
+    size_t dl = tt_wcslen(devinst), need = dl + (size_t)n + 1;
+    if (!out || out_len < need) return ERROR_INSUFFICIENT_BUFFER;
+    memcpy(out, devinst, dl * sizeof(WCHAR));
+    for (int i = 0; i <= n; i++) out[dl + (size_t)i] = (WCHAR)tmp[i];
+    return (ULONG)need;
+}
+static WINAPI ULONG tt_WmiEnumerateGuids(GUID *guids, ULONG *count)
+{
+    (void)guids;
+    if (!count) return ERROR_INVALID_PARAMETER;
+    *count = 0;
+    return ERROR_SUCCESS;
+}
+static WINAPI ULONG tt_WmiFileHandleToInstanceNameA(HANDLE h, HANDLE file, ULONG *len, char *out)
+{
+    (void)file; (void)out;
+    if (!len) return ERROR_INVALID_PARAMETER;
+    if (!wmi_block_valid(h)) return ERROR_INVALID_HANDLE;
+    return ERROR_WMI_INSTANCE_NOT_FOUND;
+}
+static WINAPI ULONG tt_WmiFileHandleToInstanceNameW(HANDLE h, HANDLE file, ULONG *len, WCHAR *out)
+{
+    (void)file; (void)out;
+    if (!len) return ERROR_INVALID_PARAMETER;
+    if (!wmi_block_valid(h)) return ERROR_INVALID_HANDLE;
+    return ERROR_WMI_INSTANCE_NOT_FOUND;
+}
+
 TT_EXPORTS("advapi32", etw_provider, TT_X(EventRegister), TT_X(EventUnregister), TT_X(EventWrite), TT_X(EventWriteTransfer),
     TT_X(EventWriteEx), TT_X(EventWriteString), TT_X(EventEnabled), TT_X(EventProviderEnabled), TT_X(EventSetInformation),
     TT_X(EventActivityIdControl), TT_X(RegisterTraceGuidsW), TT_X(RegisterTraceGuidsA), TT_X(UnregisterTraceGuids), TT_X(TraceEvent),
-    TT_X(GetTraceLoggerHandle), TT_X(GetTraceEnableFlags), TT_X(GetTraceEnableLevel), TT_X(TraceMessage), TT_X(TraceMessageVa))
+    TT_X(GetTraceLoggerHandle), TT_X(GetTraceEnableFlags), TT_X(GetTraceEnableLevel), TT_X(TraceMessage), TT_X(TraceMessageVa),
+    TT_X(CreateTraceInstanceId), TT_X(TraceEventInstance), TT_X(SetTraceCallback), TT_X(RemoveTraceCallback),
+    TT_X(WmiOpenBlock), TT_X(WmiCloseBlock), TT_X(WmiFreeBuffer), TT_X(WmiQueryAllDataA), TT_X(WmiQueryAllDataW),
+    TT_X(WmiQuerySingleInstanceA), TT_X(WmiQuerySingleInstanceW), TT_X(WmiQueryGuidInformation),
+    TT_X(WmiNotificationRegistrationA), TT_X(WmiNotificationRegistrationW), TT_X(WmiMofEnumerateResourcesA),
+    TT_X(WmiMofEnumerateResourcesW), TT_X(WmiExecuteMethodA), TT_X(WmiExecuteMethodW),
+    TT_X(WmiSetSingleInstanceA), TT_X(WmiSetSingleInstanceW), TT_X(WmiSetSingleItemA), TT_X(WmiSetSingleItemW),
+    TT_X(WmiDevInstToInstanceNameA), TT_X(WmiDevInstToInstanceNameW), TT_X(WmiEnumerateGuids),
+    TT_X(WmiFileHandleToInstanceNameA), TT_X(WmiFileHandleToInstanceNameW))
+/* wmi.dll forwards all ETW provider & legacy WMI exports to advapi32 on Windows */
+TT_EXPORTS("wmi", wmi_etw_provider,
+    TT_X(RegisterTraceGuidsW), TT_X(RegisterTraceGuidsA), TT_X(UnregisterTraceGuids), TT_X(TraceEvent),
+    TT_X(GetTraceLoggerHandle), TT_X(GetTraceEnableFlags), TT_X(GetTraceEnableLevel),
+    TT_X(CreateTraceInstanceId), TT_X(TraceEventInstance), TT_X(SetTraceCallback), TT_X(RemoveTraceCallback),
+    TT_X(WmiOpenBlock), TT_X(WmiCloseBlock), TT_X(WmiFreeBuffer), TT_X(WmiQueryAllDataA), TT_X(WmiQueryAllDataW),
+    TT_X(WmiQuerySingleInstanceA), TT_X(WmiQuerySingleInstanceW), TT_X(WmiQueryGuidInformation),
+    TT_X(WmiNotificationRegistrationA), TT_X(WmiNotificationRegistrationW), TT_X(WmiMofEnumerateResourcesA),
+    TT_X(WmiMofEnumerateResourcesW), TT_X(WmiExecuteMethodA), TT_X(WmiExecuteMethodW),
+    TT_X(WmiSetSingleInstanceA), TT_X(WmiSetSingleInstanceW), TT_X(WmiSetSingleItemA), TT_X(WmiSetSingleItemW),
+    TT_X(WmiDevInstToInstanceNameA), TT_X(WmiDevInstToInstanceNameW), TT_X(WmiEnumerateGuids),
+    TT_X(WmiFileHandleToInstanceNameA), TT_X(WmiFileHandleToInstanceNameW))
 /* ntdll's names: advapi32 and kernelbase forward these to them on Windows */
 #define TT_ETW(n) { "Etw" #n, (void *)tt_##n }
 TT_EXPORTS("ntdll", etw_ntdll, TT_ETW(EventRegister), TT_ETW(EventUnregister), TT_ETW(EventWrite), TT_ETW(EventWriteTransfer),

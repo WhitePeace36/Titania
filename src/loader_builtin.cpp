@@ -31,7 +31,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     /* core */
     { "kernel32", "kernel32" }, { "kernelbase", "kernel32" }, { "ntdll", "kernel32" }, { "advapi32", "kernel32" }, { "sechost", "kernel32" },
     { "synchronization", "kernel32" }, { "powrprof", "kernel32" }, { "version", "kernel32" }, { "psapi", "kernel32" },
-    { "userenv", "kernel32" }, { "pdh", "kernel32" }, { "cfgmgr32", "kernel32" }, { "netapi32", "kernel32" },
+    { "userenv", "kernel32" }, { "pdh", "kernel32" }, { "wmi", "kernel32" }, { "cfgmgr32", "kernel32" }, { "netapi32", "kernel32" },
     { "dsrole", "kernel32" }, { "netutils", "kernel32" }, { "wkscli", "kernel32" },
     { "mpr", "kernel32" }, { "dnsapi", "kernel32" }, { "wldap32", "kernel32" }, { "wtsapi32", "kernel32" },
     /* security and crypto */
@@ -56,8 +56,9 @@ static const struct { const char *name; const char *group; } builtins[] = {
     /* network and web */
     { "ws2_32", "user32" }, { "wsock32", "user32" }, { "mswsock", "user32" }, { "iphlpapi", "user32" }, { "icmp", "user32" }, { "sensapi", "user32" }, { "qwave", "user32" }, { "rasapi32", "user32" }, { "winhttp", "user32" },
     { "wininet", "user32" }, { "urlmon", "user32" }, { "rpcrt4", "user32" },
-    /* XML */
+    /* XML & WMI */
     { "xmllite", "user32" }, { "msxml3", "user32" }, { "msxml6", "user32" }, { "taskschd", "user32" },
+    { "wbemprox", "user32" }, { "wmiutils", "user32" }, { "wbemdisp", "user32" },
     /* directory services (src/activeds.cpp) */
     { "activeds", "user32" },
     { "lz32", "kernel32" }, { "icu", "kernel32" }, { "icuuc", "kernel32" }, { "icuin", "kernel32" }, { "normaliz", "kernel32" },

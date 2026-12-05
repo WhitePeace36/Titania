@@ -875,6 +875,9 @@ TT_EXPORTS("advapi32", etw_control, TT_X(StartTraceW), TT_X(StartTraceA), TT_X(C
     TT_X(QueryTraceA), TT_X(StopTraceW), TT_X(StopTraceA), TT_X(UpdateTraceW), TT_X(UpdateTraceA), TT_X(FlushTraceW), TT_X(FlushTraceA),
     TT_X(QueryAllTracesW), TT_X(QueryAllTracesA), TT_X(EnableTrace), TT_X(EnableTraceEx), TT_X(EnableTraceEx2), TT_X(OpenTraceW), TT_X(OpenTraceA),
     TT_X(ProcessTrace), TT_X(CloseTrace), TT_X(TraceSetInformation), TT_X(TraceQueryInformation))
+TT_EXPORTS("wmi", wmi_etw_control, TT_X(StartTraceW), TT_X(StartTraceA), TT_X(ControlTraceW), TT_X(ControlTraceA),
+    TT_X(QueryAllTracesW), TT_X(QueryAllTracesA), TT_X(EnableTrace), TT_X(OpenTraceW), TT_X(OpenTraceA),
+    TT_X(ProcessTrace), TT_X(CloseTrace))
 TT_EXPORTS("advapi32", security, TT_X(MapGenericMask), TT_X(AccessCheck), TT_X(AccessCheckByType), TT_X(AccessCheckByTypeResultList),
     TT_X(AddConditionalAce), TT_X(CreateRestrictedToken), TT_X(LogonUserA), TT_X(LogonUserW), TT_X(CreateProcessAsUserW), TT_X(CreateProcessAsUserA), TT_X(CreateProcessWithTokenW),
     TT_X(LsaOpenPolicy), TT_X(LsaClose), TT_X(LsaFreeMemory), TT_X(LsaAddAccountRights), TT_X(LsaRemoveAccountRights),
