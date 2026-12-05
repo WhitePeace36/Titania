@@ -2814,6 +2814,272 @@ static void test_process_params(void)
     CHECK(pNorm(NULL) == NULL && pDeNorm(NULL) == NULL);
 }
 
+typedef struct { USTR ObjectName; USTR ObjectTypeName; } OBJ_DIR_INFO;
+
+static void test_object_namespace(void)
+{
+    NTF(NTSTATUS, NtOpenDirectoryObject, HANDLE *, ACCESS_MASK, OA *);
+    NTF(NTSTATUS, NtQueryDirectoryObject, HANDLE, void *, ULONG, BOOLEAN, BOOLEAN, ULONG *, ULONG *);
+    NTF(NTSTATUS, NtOpenSymbolicLinkObject, HANDLE *, ACCESS_MASK, OA *);
+    NTF(NTSTATUS, NtQuerySymbolicLinkObject, HANDLE, USTR *, ULONG *);
+    NTF(NTSTATUS, ZwOpenDirectoryObject, HANDLE *, ACCESS_MASK, OA *);
+    NTF(NTSTATUS, ZwQueryDirectoryObject, HANDLE, void *, ULONG, BOOLEAN, BOOLEAN, ULONG *, ULONG *);
+    NTF(NTSTATUS, ZwOpenSymbolicLinkObject, HANDLE *, ACCESS_MASK, OA *);
+    NTF(NTSTATUS, ZwQuerySymbolicLinkObject, HANDLE, USTR *, ULONG *);
+    CHECK(pNtOpenDirectoryObject && pNtQueryDirectoryObject && pNtOpenSymbolicLinkObject && pNtQuerySymbolicLinkObject);
+    CHECK(pZwOpenDirectoryObject && pZwQueryDirectoryObject && pZwOpenSymbolicLinkObject && pZwQuerySymbolicLinkObject);
+    if (!pNtQueryDirectoryObject || !pNtOpenSymbolicLinkObject || !pNtQuerySymbolicLinkObject) return;
+
+    /* ABI layout pinned on both x64 and i386 */
+#ifdef _WIN64
+    CHECK(sizeof(OBJ_DIR_INFO) == 32);
+    CHECK(offsetof(OBJ_DIR_INFO, ObjectTypeName) == 16);
+#else
+    CHECK(sizeof(OBJ_DIR_INFO) == 16);
+    CHECK(offsetof(OBJ_DIR_INFO, ObjectTypeName) == 8);
+#endif
+
+    const NTSTATUS ST_MORE_ENT = 0x00000105;
+    const NTSTATUS ST_NO_MORE = (NTSTATUS)0x8000001A;
+    const NTSTATUS ST_ACC_VIOL = (NTSTATUS)0xC0000005;
+    const NTSTATUS ST_BAD_HANDLE = (NTSTATUS)0xC0000008;
+    const NTSTATUS ST_BAD_PARAM = (NTSTATUS)0xC000000D;
+    const NTSTATUS ST_ACC_DENIED = (NTSTATUS)0xC0000022;
+    const NTSTATUS ST_BUF_SMALL = (NTSTATUS)0xC0000023;
+    const NTSTATUS ST_TYPE_MIS = (NTSTATUS)0xC0000024;
+    const NTSTATUS ST_NAME_INV = (NTSTATUS)0xC0000033;
+    const NTSTATUS ST_NAME_NF = (NTSTATUS)0xC0000034;
+    const NTSTATUS ST_PATH_NF = (NTSTATUS)0xC000003A;
+    const NTSTATUS ST_SYNTAX = (NTSTATUS)0xC000003B;
+
+    USTR name;
+    OA oa = { sizeof oa, NULL, &name, 0 };
+    HANDLE h = NULL, root = NULL, dos = NULL, link = NULL;
+    SetLastError(0x55AA1234);
+
+    /* Open standard directories */
+    const WCHAR *dirs[] = { L"\\", L"\\??", L"\\GLOBAL??", L"\\Device", L"\\BaseNamedObjects", L"\\Sessions\\1\\BaseNamedObjects" };
+    for (int i = 0; i < 6; i++) {
+        us(&name, dirs[i]); h = NULL;
+        CHECK(pNtOpenDirectoryObject(&h, 0x0001 /* DIRECTORY_QUERY */, &oa) == 0 && h != NULL);
+        if (h) CloseHandle(h);
+    }
+    CHECK(GetLastError() == 0x55AA1234);
+
+    /* Case sensitivity & OBJ_CASE_INSENSITIVE */
+    us(&name, L"\\device"); oa.Attributes = 0;
+    CHECK(pNtOpenDirectoryObject(&h, 1, &oa) == ST_NAME_NF);
+    oa.Attributes = 0x40; /* OBJ_CASE_INSENSITIVE */
+    CHECK(pNtOpenDirectoryObject(&h, 1, &oa) == 0 && h);
+    if (h) CloseHandle(h);
+    oa.Attributes = 0;
+
+    /* Pointer/OA/syntax validation for NtOpenDirectoryObject */
+    us(&name, L"\\");
+    CHECK(pNtOpenDirectoryObject(NULL, 1, &oa) == ST_ACC_VIOL);
+    CHECK(pNtOpenDirectoryObject((HANDLE *)(ULONG_PTR)0x100, 1, NULL) == ST_ACC_VIOL);
+    CHECK(pNtOpenDirectoryObject(&h, 1, NULL) == ST_BAD_PARAM);
+    CHECK(pNtOpenDirectoryObject(&h, 1, (OA *)(ULONG_PTR)0x100) == ST_ACC_VIOL);
+    OA bad_oa = { 4, NULL, &name, 0 };
+    CHECK(pNtOpenDirectoryObject(&h, 1, &bad_oa) == ST_BAD_PARAM);
+    us(&name, L"Device"); CHECK(pNtOpenDirectoryObject(&h, 1, &oa) == ST_SYNTAX);
+    us(&name, L"\\\\Device"); CHECK(pNtOpenDirectoryObject(&h, 1, &oa) == ST_NAME_INV);
+    us(&name, L"\\Device\\"); CHECK(pNtOpenDirectoryObject(&h, 1, &oa) == ST_NAME_INV);
+    us(&name, L"\\Device\\Null"); CHECK(pNtOpenDirectoryObject(&h, 1, &oa) == ST_TYPE_MIS);
+    us(&name, L"\\??\\C:"); CHECK(pNtOpenDirectoryObject(&h, 1, &oa) == ST_TYPE_MIS);
+
+    /* RootDirectory relative opens */
+    us(&name, L"\\");
+    CHECK(pNtOpenDirectoryObject(&root, 1, &oa) == 0 && root);
+    OA rel = { sizeof rel, root, &name, 0 };
+    us(&name, L"??");
+    CHECK(pNtOpenDirectoryObject(&dos, 1, &rel) == 0 && dos);
+    us(&name, L"");
+    CHECK(pNtOpenDirectoryObject(&h, 1, &rel) == 0 && h);
+    if (h) CloseHandle(h);
+    us(&name, L"\\Device");
+    CHECK(pNtOpenDirectoryObject(&h, 1, &rel) == ST_SYNTAX);
+    rel.ObjectName = NULL;
+    CHECK(pNtOpenDirectoryObject(&h, 1, &rel) == ST_NAME_INV);
+    rel.ObjectName = &name;
+
+    /* Access check: open directory with 0 access -> NtQueryDirectoryObject returns STATUS_ACCESS_DENIED */
+    us(&name, L"\\");
+    HANDLE no_acc = NULL;
+    CHECK(pNtOpenDirectoryObject(&no_acc, 0, &oa) == 0 && no_acc);
+    unsigned char rawbuf[2048];
+    ULONG ctx = 0, retlen = 0;
+    CHECK(pNtQueryDirectoryObject(no_acc, rawbuf, sizeof rawbuf, TRUE, TRUE, &ctx, &retlen) == ST_ACC_DENIED);
+    if (no_acc) CloseHandle(no_acc);
+
+    /* NtQueryDirectoryObject error cases & probing */
+    ctx = 0xdeadbeef; retlen = 0xdeadbeef;
+    CHECK(pNtQueryDirectoryObject(NULL, rawbuf, sizeof rawbuf, TRUE, TRUE, &ctx, &retlen) == ST_BAD_HANDLE);
+    CHECK(ctx == 0xdeadbeef && retlen == 0xdeadbeef);
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, L"Global\\tt_dir_enum_ev");
+    CHECK(ev != NULL);
+    CHECK(pNtQueryDirectoryObject(ev, rawbuf, sizeof rawbuf, TRUE, TRUE, &ctx, &retlen) == ST_TYPE_MIS);
+    CHECK(pNtQueryDirectoryObject(root, rawbuf, sizeof rawbuf, TRUE, TRUE, NULL, &retlen) == ST_ACC_VIOL);
+    CHECK(pNtQueryDirectoryObject(root, rawbuf, sizeof rawbuf, TRUE, TRUE, &ctx, (ULONG *)(ULONG_PTR)0x100) == ST_ACC_VIOL);
+    CHECK(pNtQueryDirectoryObject(root, NULL, 64, TRUE, TRUE, &ctx, &retlen) == ST_ACC_VIOL);
+
+    /* Single-entry scan + small buffer + exact buffer + end of scan */
+    ctx = 0xdeadbeef; retlen = 0;
+    CHECK(pNtQueryDirectoryObject(root, rawbuf, 0, TRUE, TRUE, &ctx, &retlen) == ST_BUF_SMALL);
+    CHECK(ctx == 0xdeadbeef && retlen > 2 * sizeof(OBJ_DIR_INFO));
+    ULONG need1 = retlen;
+    CHECK(pNtQueryDirectoryObject(root, rawbuf, need1 - 1, TRUE, TRUE, &ctx, &retlen) == ST_BUF_SMALL);
+    CHECK(retlen == need1);
+    CHECK(pNtQueryDirectoryObject(root, rawbuf, need1, TRUE, TRUE, &ctx, &retlen) == 0);
+    CHECK(ctx == 1 && retlen == need1);
+
+    /* Enumerate root completely with ReturnSingleEntry = TRUE using unaligned buffer (+1) */
+    int found_dev = 0, found_bno = 0, root_cnt = 0;
+    for (int step = 0; step < 64; step++) {
+        ULONG uctx = (ULONG)step, uret = 0;
+        NTSTATUS st = pNtQueryDirectoryObject(root, rawbuf + 1, sizeof rawbuf - 1, TRUE, step == 0, &uctx, &uret);
+        if (st == ST_NO_MORE) { CHECK(uret == sizeof(OBJ_DIR_INFO)); break; }
+        CHECK(st == 0 && uctx == (ULONG)(step + 1));
+        OBJ_DIR_INFO entry;
+        memcpy(&entry, rawbuf + 1, sizeof entry);
+        WCHAR nb[64] = {0}, tb[64] = {0};
+        if (entry.ObjectName.Length < sizeof nb) memcpy(nb, entry.ObjectName.Buffer, entry.ObjectName.Length);
+        if (entry.ObjectTypeName.Length < sizeof tb) memcpy(tb, entry.ObjectTypeName.Buffer, entry.ObjectTypeName.Length);
+        if (!wcscmp(nb, L"Device") && !wcscmp(tb, L"Directory")) found_dev = 1;
+        if (!wcscmp(nb, L"BaseNamedObjects") && !wcscmp(tb, L"Directory")) found_bno = 1;
+        root_cnt++;
+    }
+    CHECK(found_dev && found_bno && root_cnt >= 5);
+
+    /* Bulk scan (ReturnSingleEntry = FALSE): tiny buffer -> STATUS_MORE_ENTRIES, full buffer -> STATUS_SUCCESS */
+    ctx = 0xdeadbeef; retlen = 0;
+    CHECK(pNtQueryDirectoryObject(root, rawbuf, sizeof(OBJ_DIR_INFO), FALSE, TRUE, &ctx, &retlen) == ST_MORE_ENT);
+    CHECK(ctx == 0 && retlen == sizeof(OBJ_DIR_INFO));
+    ctx = 0; retlen = 0;
+    CHECK(pNtQueryDirectoryObject(root, rawbuf, need1, FALSE, TRUE, &ctx, &retlen) == ST_MORE_ENT);
+    CHECK(ctx == 1 && retlen == need1);
+    CHECK(pNtQueryDirectoryObject(root, rawbuf, sizeof rawbuf, FALSE, FALSE, &ctx, &retlen) == 0);
+    CHECK(ctx == (ULONG)root_cnt);
+    CHECK(pNtQueryDirectoryObject(root, rawbuf, sizeof rawbuf, FALSE, FALSE, &ctx, &retlen) == ST_NO_MORE);
+
+    /* Live named object appears in \BaseNamedObjects enumeration */
+    us(&name, L"\\BaseNamedObjects");
+    HANDLE bno = NULL;
+    CHECK(pNtOpenDirectoryObject(&bno, 1, &oa) == 0 && bno);
+    int found_ev = 0;
+    ctx = 0;
+    for (int step = 0; step < 256; step++) {
+        NTSTATUS st = pNtQueryDirectoryObject(bno, rawbuf, sizeof rawbuf, TRUE, step == 0, &ctx, &retlen);
+        if (st == ST_NO_MORE) break;
+        CHECK(st == 0);
+        OBJ_DIR_INFO *e = (OBJ_DIR_INFO *)rawbuf;
+        if (e->ObjectName.Length == wcslen(L"tt_dir_enum_ev") * 2 &&
+            !memcmp(e->ObjectName.Buffer, L"tt_dir_enum_ev", e->ObjectName.Length) &&
+            e->ObjectTypeName.Length == wcslen(L"Event") * 2 &&
+            !memcmp(e->ObjectTypeName.Buffer, L"Event", e->ObjectTypeName.Length))
+            found_ev = 1;
+    }
+    CHECK(found_ev);
+    if (bno) CloseHandle(bno);
+    if (ev) CloseHandle(ev);
+
+    /* \?? contains C: symlink */
+    int found_c = 0;
+    ctx = 0;
+    for (int step = 0; step < 256; step++) {
+        NTSTATUS st = pZwQueryDirectoryObject(dos, rawbuf, sizeof rawbuf, TRUE, step == 0, &ctx, &retlen);
+        if (st == ST_NO_MORE) break;
+        CHECK(st == 0);
+        OBJ_DIR_INFO *e = (OBJ_DIR_INFO *)rawbuf;
+        if (e->ObjectName.Length == 4 && !memcmp(e->ObjectName.Buffer, L"C:", 4) &&
+            e->ObjectTypeName.Length == wcslen(L"SymbolicLink") * 2 &&
+            !memcmp(e->ObjectTypeName.Buffer, L"SymbolicLink", e->ObjectTypeName.Length))
+            found_c = 1;
+    }
+    CHECK(found_c);
+
+    /* NtOpenSymbolicLinkObject & NtQuerySymbolicLinkObject */
+    us(&name, L"\\??\\C:");
+    CHECK(pNtOpenSymbolicLinkObject(NULL, 1, &oa) == ST_ACC_VIOL);
+    CHECK(pNtOpenSymbolicLinkObject(&link, 1, NULL) == ST_BAD_PARAM);
+    CHECK(pNtOpenSymbolicLinkObject(&link, 1, &oa) == 0 && link);
+    /* Symlink cannot be used as RootDirectory or queried as Directory */
+    OA sym_root = { sizeof sym_root, link, &name, 0 }; us(&name, L"x");
+    CHECK(pNtOpenDirectoryObject(&h, 1, &sym_root) == ST_TYPE_MIS);
+    CHECK(pNtQueryDirectoryObject(link, rawbuf, sizeof rawbuf, TRUE, TRUE, &ctx, &retlen) == ST_TYPE_MIS);
+
+    WCHAR dos_target[128] = {0};
+    DWORD qdd = QueryDosDeviceW(L"C:", dos_target, 128);
+    CHECK(qdd > 0);
+    WCHAR tbuf[128];
+    USTR target = { 0, sizeof tbuf, tbuf };
+    ULONG slen = 0xdeadbeef;
+    SetLastError(0x13572468);
+    CHECK(pNtQuerySymbolicLinkObject(link, &target, &slen) == 0);
+    CHECK(GetLastError() == 0x13572468);
+    CHECK(target.Length == wcslen(dos_target) * 2 && slen == target.Length + 2);
+    CHECK(!memcmp(tbuf, dos_target, target.Length + 2));
+
+    /* Exact boundary / too-small checks (must leave target.Length untouched on STATUS_BUFFER_TOO_SMALL) */
+    target.MaximumLength = target.Length; /* missing space for NUL */
+    target.Length = 0x4444;
+    slen = 0xdeadbeef;
+    CHECK(pNtQuerySymbolicLinkObject(link, &target, &slen) == ST_BUF_SMALL);
+    CHECK(target.Length == 0x4444 && slen == wcslen(dos_target) * 2 + 2);
+    target.MaximumLength = 0;
+    CHECK(pNtQuerySymbolicLinkObject(link, &target, &slen) == ST_BUF_SMALL);
+    CHECK(target.Length == 0x4444 && slen == wcslen(dos_target) * 2 + 2);
+    target.MaximumLength = (USHORT)(wcslen(dos_target) * 2 + 2);
+    CHECK(pNtQuerySymbolicLinkObject(link, &target, &slen) == 0 && target.Length == wcslen(dos_target) * 2);
+
+    /* Unaligned UNICODE_STRING & target buffer */
+    unsigned char ubuf[260];
+    USTR ut; ut.Length = 0; ut.MaximumLength = 200; ut.Buffer = (WCHAR *)(ubuf + 33);
+    memcpy(ubuf + 1, &ut, sizeof ut);
+    CHECK(pZwQuerySymbolicLinkObject(link, (USTR *)(ubuf + 1), (ULONG *)(ubuf + 25)) == 0);
+    memcpy(&ut, ubuf + 1, sizeof ut);
+    CHECK(ut.Length == wcslen(dos_target) * 2 && !memcmp(ubuf + 33, dos_target, ut.Length + 2));
+
+    /* Access check, invalid handle, type mismatch, bad pointers */
+    CHECK(pNtQuerySymbolicLinkObject(NULL, &target, &slen) == ST_BAD_HANDLE);
+    CHECK(pNtQuerySymbolicLinkObject(root, &target, &slen) == ST_TYPE_MIS);
+    CHECK(pNtQuerySymbolicLinkObject(link, NULL, &slen) == ST_ACC_VIOL);
+    CHECK(pNtQuerySymbolicLinkObject(link, &target, (ULONG *)(ULONG_PTR)0x100) == ST_ACC_VIOL);
+    USTR bad_t = { 0, 128, (WCHAR *)(ULONG_PTR)0x100 };
+    CHECK(pNtQuerySymbolicLinkObject(link, &bad_t, &slen) == ST_ACC_VIOL);
+    HANDLE link_noacc = NULL;
+    us(&name, L"\\??\\C:");
+    CHECK(pNtOpenSymbolicLinkObject(&link_noacc, 0, &oa) == 0 && link_noacc);
+    CHECK(pNtQuerySymbolicLinkObject(link_noacc, &target, &slen) == ST_ACC_DENIED);
+    if (link_noacc) CloseHandle(link_noacc);
+
+    /* Symlink open via \DosDevices\C:, \GLOBAL??\C:, relative to \??, and error paths */
+    HANDLE l2 = NULL;
+    us(&name, L"\\DosDevices\\C:");
+    CHECK(pZwOpenSymbolicLinkObject(&l2, 1, &oa) == 0 && l2);
+    if (l2) CloseHandle(l2);
+    us(&name, L"\\GLOBAL??\\NUL"); l2 = NULL;
+    CHECK(pNtOpenSymbolicLinkObject(&l2, 1, &oa) == 0 && l2);
+    if (l2) {
+        target.Buffer = tbuf; target.MaximumLength = sizeof tbuf; target.Length = 0;
+        CHECK(pNtQuerySymbolicLinkObject(l2, &target, &slen) == 0 && !wcscmp(tbuf, L"\\Device\\Null"));
+        CloseHandle(l2);
+    }
+    OA dos_rel = { sizeof dos_rel, dos, &name, 0 }; us(&name, L"C:"); l2 = NULL;
+    CHECK(pNtOpenSymbolicLinkObject(&l2, 1, &dos_rel) == 0 && l2);
+    if (l2) CloseHandle(l2);
+    us(&name, L"\\"); CHECK(pNtOpenSymbolicLinkObject(&l2, 1, &oa) == ST_TYPE_MIS);
+    us(&name, L"\\BaseNamedObjects"); CHECK(pNtOpenSymbolicLinkObject(&l2, 1, &oa) == ST_TYPE_MIS);
+    us(&name, L"\\??\\NoSuchSym"); CHECK(pNtOpenSymbolicLinkObject(&l2, 1, &oa) == ST_NAME_NF);
+    us(&name, L"\\NoSuchDir\\C:"); CHECK(pNtOpenSymbolicLinkObject(&l2, 1, &oa) == ST_PATH_NF);
+    us(&name, L"\\BaseNamedObjects\\"); CHECK(pNtOpenSymbolicLinkObject(&l2, 1, &oa) == ST_NAME_INV);
+    us(&name, L"\\BaseNamedObjects\\nope\\"); CHECK(pNtOpenSymbolicLinkObject(&l2, 1, &oa) == ST_PATH_NF);
+
+    if (link) CloseHandle(link);
+    if (dos) CloseHandle(dos);
+    if (root) CloseHandle(root);
+}
+
 int main(int argc, char **argv)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -3195,6 +3461,7 @@ int main(int argc, char **argv)
     }
 
     test_sync_objects();
+    test_object_namespace();
     test_named_create_race();
     test_sysinfo();
     test_external_affinity();

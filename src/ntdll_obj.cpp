@@ -16,31 +16,60 @@
  *   alerts       NtAlertThreadByThreadId/NtWaitForAlertByThreadId
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include <errno.h>
+#include <stddef.h>
 #include <sys/syscall.h>
 #include <linux/futex.h>
 #include <time.h>
 #include <unistd.h>
 #include <string>
+#include <utility>
+#include <vector>
+
+extern bool tt_mem_readable(const void *p, size_t n);
+extern bool tt_mem_writable(void *p, size_t n);
+extern void tt_named_enumerate(std::vector<std::pair<std::string, int>> &out);
 
 typedef DWORD ACCESS_MASK;
 
 namespace {
 
-constexpr NTSTATUS ST_SUCCESS = 0, ST_ALERTED = 0x101, ST_TIMEOUT = 0x102, ST_USER_APC = 0xC0,
-    ST_OBJECT_NAME_EXISTS = 0x40000000, ST_INVALID_INFO_CLASS = (NTSTATUS)0xC0000003, ST_INFO_LENGTH_MISMATCH = (NTSTATUS)0xC0000004,
+constexpr NTSTATUS ST_SUCCESS = 0, ST_MORE_ENTRIES = 0x105, ST_ALERTED = 0x101, ST_TIMEOUT = 0x102, ST_USER_APC = 0xC0,
+    ST_OBJECT_NAME_EXISTS = 0x40000000, ST_NO_MORE_ENTRIES = (NTSTATUS)0x8000001A,
+    ST_INVALID_INFO_CLASS = (NTSTATUS)0xC0000003, ST_INFO_LENGTH_MISMATCH = (NTSTATUS)0xC0000004,
     ST_ACCESS_VIOLATION = (NTSTATUS)0xC0000005, ST_INVALID_HANDLE = (NTSTATUS)0xC0000008, ST_INVALID_CID = (NTSTATUS)0xC000000B,
     ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D, ST_NO_MEMORY = (NTSTATUS)0xC0000017, ST_ACCESS_DENIED = (NTSTATUS)0xC0000022,
+    ST_BUFFER_TOO_SMALL = (NTSTATUS)0xC0000023,
     ST_OBJECT_TYPE_MISMATCH = (NTSTATUS)0xC0000024, ST_OBJECT_NAME_INVALID = (NTSTATUS)0xC0000033,
     ST_OBJECT_NAME_NOT_FOUND = (NTSTATUS)0xC0000034, ST_OBJECT_NAME_COLLISION = (NTSTATUS)0xC0000035,
     ST_OBJECT_PATH_NOT_FOUND = (NTSTATUS)0xC000003A, ST_OBJECT_PATH_SYNTAX_BAD = (NTSTATUS)0xC000003B,
     ST_MUTANT_NOT_OWNED = (NTSTATUS)0xC0000046, ST_SEMAPHORE_LIMIT_EXCEEDED = (NTSTATUS)0xC0000047,
     ST_INVALID_PARAMETER_1 = (NTSTATUS)0xC00000EF;
 constexpr ULONG OBJ_INHERIT = 0x2, OBJ_CASE_INSENSITIVE = 0x40, OBJ_OPENIF = 0x80;
-constexpr int DIR_KIND = 0x4E544449, KEYED_KIND = 0x4E544B45;   /* custom object kinds */
+constexpr ACCESS_MASK DIRECTORY_QUERY = 0x0001, SYMBOLIC_LINK_QUERY = 0x0001;
+constexpr int DIR_KIND = 0x4E544449, SYMLINK_KIND = 0x4E54534C, KEYED_KIND = 0x4E544B45;   /* custom object kinds */
+
+enum dir_id {
+    DIR_BNO_GLOBAL = -1,
+    DIR_BNO_SESS0 = 0,
+    DIR_BNO_SESS1 = 1,
+    DIR_ROOT = 10,
+    DIR_DOSDEVICES = 11,
+    DIR_GLOBAL_DOSDEVICES = 12,
+    DIR_DEVICE = 13,
+    DIR_SESSIONS = 14,
+    DIR_SESSION0 = 15,
+    DIR_SESSION1 = 16,
+};
 
 struct OA { ULONG Length; HANDLE RootDirectory; UNICODE_STRING *ObjectName; ULONG Attributes; void *SecurityDescriptor, *SecurityQualityOfService; };
 struct SA { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; };
+struct OBJECT_DIRECTORY_INFORMATION_ { UNICODE_STRING ObjectName; UNICODE_STRING ObjectTypeName; };
+static_assert(sizeof(UNICODE_STRING) == (TT_64 ? 16 : 8), "UNICODE_STRING size");
+static_assert(sizeof(OBJECT_DIRECTORY_INFORMATION_) == (TT_64 ? 32 : 16), "OBJECT_DIRECTORY_INFORMATION size");
+static_assert(offsetof(OBJECT_DIRECTORY_INFORMATION_, ObjectName) == 0, "OBJECT_DIRECTORY_INFORMATION.ObjectName");
+static_assert(offsetof(OBJECT_DIRECTORY_INFORMATION_, ObjectTypeName) == (TT_64 ? 16 : 8), "OBJECT_DIRECTORY_INFORMATION.ObjectTypeName");
 
 template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
 #define API(var, dll, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t var = (name##_t)tt_cached_builtin(&var##_slot_, dll, #name)
@@ -105,7 +134,10 @@ NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name)
         if (!r) return ST_INVALID_HANDLE;
         if (char *pfx = tt_pns_prefix(r.get())) { for (char *c = pfx; *c; c++) ns += (char16_t)*c; ns += u'\\'; free(pfx); }
         else if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != DIR_KIND) return ST_OBJECT_TYPE_MISMATCH;
-        else dir = dir_of(r.get());
+        else {
+            dir = dir_of(r.get());
+            if (dir != DIR_BNO_GLOBAL && dir != DIR_BNO_SESS0 && dir != DIR_BNO_SESS1) return ST_OBJECT_PATH_NOT_FOUND;
+        }
         if (n && s[0] == '\\') return ST_OBJECT_PATH_SYNTAX_BAD;
     } else {
         if (!n || s[0] != '\\') return ST_OBJECT_PATH_SYNTAX_BAD;
@@ -219,27 +251,449 @@ struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~Kee
 /* for the other Nt object files (ntdll_vm.cpp): the kernel32 name of an OBJECT_ATTRIBUTES */
 NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need_name) { return object_name((const OA *)oa, out, need_name); }
 
-/* ================================================================== directories */
+/* ================================================================== directories & symbolic links */
 
 static void dir_destroy(void *) {}
-/* the object directories named objects live in; only the BaseNamedObjects directories exist */
+struct symlink_obj { std::u16string target; };
+static void symlink_destroy(void *p) { delete (symlink_obj *)p; }
+
+static ACCESS_MASK map_dir_access(ACCESS_MASK a)
+{
+    ACCESS_MASK g = a & ~0xF2000000u;
+    if (a & 0x80000000u) g |= 0x20003u;   /* GENERIC_READ -> STANDARD_RIGHTS_READ | QUERY | TRAVERSE */
+    if (a & 0x40000000u) g |= 0x2000Cu;   /* GENERIC_WRITE -> STANDARD_RIGHTS_WRITE | CREATE_* */
+    if (a & 0x20000000u) g |= 0x20003u;   /* GENERIC_EXECUTE */
+    if (a & 0x10000000u) g |= 0xF000Fu;   /* GENERIC_ALL */
+    if (a & 0x02000000u) g |= 0xF000Fu;   /* MAXIMUM_ALLOWED */
+    return g;
+}
+static ACCESS_MASK map_symlink_access(ACCESS_MASK a)
+{
+    ACCESS_MASK g = a & ~0xF2000000u;
+    if (a & 0x80000000u) g |= 0x20001u;   /* GENERIC_READ -> STANDARD_RIGHTS_READ | SYMBOLIC_LINK_QUERY */
+    if (a & 0x40000000u) g |= 0x20000u;   /* GENERIC_WRITE */
+    if (a & 0x20000000u) g |= 0x20001u;   /* GENERIC_EXECUTE */
+    if (a & 0x10000000u) g |= 0xF0001u;   /* GENERIC_ALL */
+    if (a & 0x02000000u) g |= 0xF0001u;   /* MAXIMUM_ALLOWED */
+    return g;
+}
+
+static std::u16string u16_ascii(const std::string &s)
+{
+    std::u16string r; r.reserve(s.size());
+    for (unsigned char c : s) r.push_back((char16_t)c);
+    return r;
+}
+static std::u16string u16_utf8_unescape(const std::string &s, size_t skip)
+{
+    /* reverse object_name's U+FFFF escaping (U+FFFF U+0001 -> NUL, U+FFFF U+FFFF -> U+FFFF) */
+    WCHAR *w = tt_u2w(s.c_str() + skip, -1);
+    std::u16string out;
+    if (!w) return out;
+    for (size_t i = 0; w[i]; i++) {
+        if (w[i] == 0xFFFF && w[i + 1] && (w[i + 1] == 1 || w[i + 1] == 0xFFFF))
+            out.push_back(w[++i] == 1 ? (char16_t)0 : (char16_t)0xFFFF);
+        else out.push_back((char16_t)w[i]);
+    }
+    free(w);
+    return out;
+}
+static bool u16_eq(const std::u16string &a, const std::u16string &b, bool ci)
+{
+    if (a.size() != b.size()) return false;
+    if (!ci) return memcmp(a.data(), b.data(), a.size() * 2) == 0;
+    for (size_t i = 0; i < a.size(); i++) {
+        char16_t x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x = (char16_t)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (char16_t)(y + 32);
+        if (x != y) return false;
+    }
+    return true;
+}
+
+struct ns_entry {
+    std::u16string name;
+    std::u16string type;     /* "Directory", "SymbolicLink", "Device", "Event", ... */
+    std::u16string target;   /* non-empty for SymbolicLink */
+    int subdir;              /* valid dir_id for Directory, else -99 */
+};
+
+static std::string logical_drives()
+{
+    KeepLastError keep;
+    API(gld, "kernel32", GetLogicalDrives, DWORD (WINAPI *GetLogicalDrives_t)(void));
+    DWORD m = gld ? gld() : (1u << 2);
+    std::string r;
+    for (int i = 0; i < 26; i++) if ((m >> i) & 1) r.push_back((char)('A' + i));
+    return r;
+}
+
+static const char16_t *obj_type_u16(int type)
+{
+    switch (type) {
+    case TT_OBJ_EVENT: return u"Event";
+    case TT_OBJ_MUTEX: return u"Mutant";
+    case TT_OBJ_SEMAPHORE: return u"Semaphore";
+    case TT_OBJ_TIMER: return u"Timer";
+    case TT_OBJ_MAPPING: return u"Section";
+    case TT_OBJ_IOCP: return u"IoCompletion";
+    case TT_OBJ_CUSTOM: return u"KeyedEvent";
+    default: return u"Object";
+    }
+}
+
+static std::vector<ns_entry> dir_entries(int dir)
+{
+    std::vector<ns_entry> out;
+    auto add_dir = [&](const char16_t *n, int sub) { out.push_back({ n, u"Directory", {}, sub }); };
+    auto add_link = [&](std::u16string n, std::u16string t) { out.push_back({ std::move(n), u"SymbolicLink", std::move(t), -99 }); };
+    auto add_dev = [&](std::u16string n) { out.push_back({ std::move(n), u"Device", {}, -99 }); };
+    switch (dir) {
+    case DIR_ROOT:
+        add_dir(u"BaseNamedObjects", DIR_BNO_GLOBAL);
+        add_dir(u"Device", DIR_DEVICE);
+        add_link(u"DosDevices", u"\\??");
+        add_dir(u"GLOBAL??", DIR_GLOBAL_DOSDEVICES);
+        add_dir(u"Sessions", DIR_SESSIONS);
+        add_dir(u"??", DIR_DOSDEVICES);
+        break;
+    case DIR_SESSIONS:
+        add_dir(u"0", DIR_SESSION0);
+        add_dir(u"1", DIR_SESSION1);
+        break;
+    case DIR_SESSION0:
+        add_dir(u"BaseNamedObjects", DIR_BNO_SESS0);
+        break;
+    case DIR_SESSION1:
+        add_dir(u"BaseNamedObjects", DIR_BNO_SESS1);
+        break;
+    case DIR_DOSDEVICES:
+    case DIR_GLOBAL_DOSDEVICES: {
+        std::string dr = logical_drives();
+        for (char d : dr) add_link(u16_ascii(std::string(1, d) + ":"), u16_ascii(tt_fp::nt_volume(d)));
+        add_link(u"Global", u"\\GLOBAL??");
+        add_link(u"NUL", u"\\Device\\Null");
+        add_link(u"CON", u"\\Device\\ConDrv\\Console");
+        add_link(u"PIPE", u"\\Device\\NamedPipe");
+        add_link(u"MAILSLOT", u"\\Device\\MailSlot");
+        for (auto &dk : tt_fp::physical_disks()) {
+            std::string i = std::to_string(dk.number);
+            add_link(u16_ascii("PhysicalDrive" + i), u16_ascii("\\Device\\Harddisk" + i + "\\DR" + i));
+        }
+        for (char d : dr) {
+            std::string g = tt_fp::volume_guid(d);
+            if (!g.empty()) add_link(u16_ascii("Volume" + g), u16_ascii(tt_fp::nt_volume(d)));
+        }
+        break;
+    }
+    case DIR_DEVICE: {
+        add_dev(u"ConDrv");
+        std::vector<std::string> seen;
+        for (char d : logical_drives()) {
+            std::string v = tt_fp::nt_volume(d);
+            if (v.size() > 8 && !v.compare(0, 8, "\\Device\\")) {
+                std::string leaf = v.substr(8);
+                bool dup = false;
+                for (auto &s : seen) if (s == leaf) { dup = true; break; }
+                if (!dup) { seen.push_back(leaf); add_dev(u16_ascii(leaf)); }
+            }
+        }
+        add_dev(u"MailSlot");
+        add_dev(u"NamedPipe");
+        add_dev(u"Null");
+        break;
+    }
+    case DIR_BNO_GLOBAL:
+    case DIR_BNO_SESS0:
+    case DIR_BNO_SESS1: {
+        add_link(u"Global", u"\\BaseNamedObjects");
+        add_link(u"Local", dir == DIR_BNO_SESS1 ? u"\\Sessions\\1\\BaseNamedObjects" : u"\\BaseNamedObjects");
+        std::vector<std::pair<std::string, int>> live;
+        tt_named_enumerate(live);
+        bool want_global = (dir == DIR_BNO_GLOBAL || dir == DIR_BNO_SESS0);
+        for (const auto &kv : live) {
+            if (kv.first.empty() || kv.first[0] == 1) continue;   /* private namespace */
+            bool is_global = kv.first.size() > 7 && !kv.first.compare(0, 7, "Global\\");
+            if (is_global != want_global) continue;
+            std::u16string nm = u16_utf8_unescape(kv.first, is_global ? 7 : 0);
+            if (!nm.empty()) out.push_back({ std::move(nm), obj_type_u16(kv.second), {}, -99 });
+        }
+        break;
+    }
+    default: break;
+    }
+    return out;
+}
+
+static NTSTATUS probe_oa_open(const OA *oa, OA &oa_copy, std::u16string &name_out, bool &has_name)
+{
+    has_name = false;
+    name_out.clear();
+    if (!oa) return ST_INVALID_PARAMETER;
+    if (!tt_mem_readable(oa, sizeof(OA))) return ST_ACCESS_VIOLATION;
+    memcpy(&oa_copy, oa, sizeof(OA));
+    if (oa_copy.Length != sizeof(OA)) return ST_INVALID_PARAMETER;
+    if (oa_copy.ObjectName) {
+        if (!tt_mem_readable(oa_copy.ObjectName, sizeof(UNICODE_STRING))) return ST_ACCESS_VIOLATION;
+        UNICODE_STRING us;
+        memcpy(&us, oa_copy.ObjectName, sizeof us);
+        if (us.Length & 1) return ST_OBJECT_NAME_INVALID;
+        has_name = true;
+        if (us.Length > 0) {
+            if (!us.Buffer || !tt_mem_readable(us.Buffer, us.Length)) return ST_ACCESS_VIOLATION;
+            name_out.resize(us.Length / 2);
+            memcpy(name_out.data(), us.Buffer, us.Length);
+        }
+    }
+    return ST_SUCCESS;
+}
+
+/* Walk the NT object namespace from start_dir along rel_path (components separated by '\').
+ * want_symlink == false: expects a Directory (follows symbolic links); sets *out_dir.
+ * want_symlink == true:  expects a SymbolicLink (does not follow the final link); sets *out_target. */
+static NTSTATUS walk_namespace(int start_dir, const std::u16string &path, bool ci, bool want_symlink,
+                               int *out_dir, std::u16string *out_target, int depth)
+{
+    if (depth > 8) return ST_OBJECT_PATH_NOT_FOUND;
+    int cur = start_dir;
+    size_t pos = 0, len = path.size();
+    while (pos < len) {
+        size_t slash = path.find(u'\\', pos);
+        bool last = (slash == std::u16string::npos);
+        size_t end = last ? len : slash;
+        if (end == pos) return ST_OBJECT_NAME_INVALID;   /* double backslash */
+        std::u16string comp = path.substr(pos, end - pos);
+        bool trailing_slash = (!last && slash + 1 == len);
+        auto ents = dir_entries(cur);
+        const ns_entry *hit = nullptr;
+        for (const auto &e : ents) if (u16_eq(e.name, comp, ci)) { hit = &e; break; }
+        if (!hit) return last ? ST_OBJECT_NAME_NOT_FOUND : ST_OBJECT_PATH_NOT_FOUND;
+        if (trailing_slash) {
+            /* e.g. \BaseNamedObjects\: component exists, trailing slash is invalid object name */
+            return (hit->subdir != -99 || !hit->target.empty()) ? ST_OBJECT_NAME_INVALID : ST_OBJECT_PATH_NOT_FOUND;
+        }
+        if (!last) {
+            if (hit->subdir != -99) {
+                cur = hit->subdir;
+            } else if (!hit->target.empty() && hit->target[0] == u'\\') {
+                int next_dir = -99;
+                std::u16string sub = hit->target.size() > 1 ? hit->target.substr(1) : std::u16string();
+                NTSTATUS st = sub.empty() ? (next_dir = DIR_ROOT, ST_SUCCESS)
+                                          : walk_namespace(DIR_ROOT, sub, ci, false, &next_dir, nullptr, depth + 1);
+                if (st) return st == ST_OBJECT_TYPE_MISMATCH ? ST_OBJECT_PATH_NOT_FOUND : st;
+                cur = next_dir;
+            } else {
+                return ST_OBJECT_PATH_NOT_FOUND;
+            }
+            pos = slash + 1;
+            continue;
+        }
+        /* final component */
+        if (want_symlink) {
+            if (!hit->target.empty()) { *out_target = hit->target; return ST_SUCCESS; }
+            return ST_OBJECT_TYPE_MISMATCH;
+        }
+        if (hit->subdir != -99) { *out_dir = hit->subdir; return ST_SUCCESS; }
+        if (!hit->target.empty() && hit->target[0] == u'\\') {
+            std::u16string sub = hit->target.size() > 1 ? hit->target.substr(1) : std::u16string();
+            if (sub.empty()) { *out_dir = DIR_ROOT; return ST_SUCCESS; }
+            return walk_namespace(DIR_ROOT, sub, ci, false, out_dir, nullptr, depth + 1);
+        }
+        return ST_OBJECT_TYPE_MISMATCH;
+    }
+    if (want_symlink) return ST_OBJECT_TYPE_MISMATCH;
+    *out_dir = cur;
+    return ST_SUCCESS;
+}
+
+static NTSTATUS resolve_open_target(const OA *oa, bool want_symlink, OA &oa_copy, int *out_dir, std::u16string *out_target)
+{
+    std::u16string raw;
+    bool has_name = false;
+    if (NTSTATUS st = probe_oa_open(oa, oa_copy, raw, has_name)) return st;
+    bool ci = (oa_copy.Attributes & OBJ_CASE_INSENSITIVE) != 0;
+    int start_dir = DIR_ROOT;
+    if (oa_copy.RootDirectory) {
+        tt::Ref r = tt::handle(oa_copy.RootDirectory, 0);
+        if (!r) return ST_INVALID_HANDLE;
+        if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != DIR_KIND) return ST_OBJECT_TYPE_MISMATCH;
+        if (!has_name) return ST_OBJECT_NAME_INVALID;
+        if (!raw.empty() && raw[0] == u'\\') return ST_OBJECT_PATH_SYNTAX_BAD;
+        start_dir = dir_of(r.get());
+        if (raw.empty()) {
+            if (want_symlink) return ST_OBJECT_TYPE_MISMATCH;
+            *out_dir = start_dir;
+            return ST_SUCCESS;
+        }
+        return walk_namespace(start_dir, raw, ci, want_symlink, out_dir, out_target, 0);
+    }
+    if (!has_name || raw.empty() || raw[0] != u'\\') return ST_OBJECT_PATH_SYNTAX_BAD;
+    if (raw.size() == 1) {
+        if (want_symlink) return ST_OBJECT_TYPE_MISMATCH;
+        *out_dir = DIR_ROOT;
+        return ST_SUCCESS;
+    }
+    return walk_namespace(DIR_ROOT, raw.substr(1), ci, want_symlink, out_dir, out_target, 0);
+}
+
 static WINAPI NTSTATUS tt_NtOpenDirectoryObject(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
-    (void)access;
-    if (!out) return ST_ACCESS_VIOLATION;
-    if (!oa || !oa->ObjectName) return ST_OBJECT_PATH_SYNTAX_BAD;
-    const WCHAR *s = oa->ObjectName->Buffer; size_t n = oa->ObjectName->Length / 2;
-    if (oa->RootDirectory || !n || s[0] != '\\') return ST_OBJECT_PATH_SYNTAX_BAD;
-    while (n > 1 && s[n - 1] == '\\') n--;
-    int dir;
-    if (bno_prefix(s, n, (oa->Attributes & OBJ_CASE_INSENSITIVE) != 0, &dir) != n) return ST_OBJECT_NAME_NOT_FOUND;
-    if (!session_exists(dir)) return ST_OBJECT_PATH_NOT_FOUND;
+    if (!out || !tt_mem_writable(out, sizeof(HANDLE))) return ST_ACCESS_VIOLATION;
+    OA oa_copy = {};
+    int dir = DIR_ROOT;
+    if (NTSTATUS st = resolve_open_target(oa, false, oa_copy, &dir, nullptr)) return st;
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-    o->u.custom.kind = DIR_KIND; o->u.custom.data = (void *)(intptr_t)(dir + 2); o->u.custom.destroy = dir_destroy;   /* which one (dir_of) */
-    HANDLE h = tt_handle_alloc(o);
+    if (!o) return ST_NO_MEMORY;
+    o->u.custom.kind = DIR_KIND; o->u.custom.data = (void *)(intptr_t)(dir + 2); o->u.custom.destroy = dir_destroy;
+    HANDLE h = tt_handle_alloc_access(o, map_dir_access(access));
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    if (oa->Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
-    *out = h;
+    if (oa_copy.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
+    memcpy(out, &h, sizeof h);
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_NtQueryDirectoryObject(HANDLE dir_handle, void *buffer, ULONG length,
+                                                 BOOLEAN single_entry, BOOLEAN restart_scan,
+                                                 ULONG *context, ULONG *ret_length)
+{
+    if (!context || !tt_mem_writable(context, sizeof(ULONG))) return ST_ACCESS_VIOLATION;
+    if (ret_length && !tt_mem_writable(ret_length, sizeof(ULONG))) return ST_ACCESS_VIOLATION;
+    if (length && (!buffer || !tt_mem_writable(buffer, length))) return ST_ACCESS_VIOLATION;
+    tt::Ref r = tt::handle(dir_handle, 0);
+    if (!r) return ST_INVALID_HANDLE;
+    if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != DIR_KIND) return ST_OBJECT_TYPE_MISMATCH;
+    if (!(tt_handle_access(dir_handle) & DIRECTORY_QUERY)) return ST_ACCESS_DENIED;
+
+    ULONG ctx_in = 0;
+    memcpy(&ctx_in, context, sizeof ctx_in);
+    ULONG index = restart_scan ? 0 : ctx_in;
+
+    std::vector<ns_entry> ents = dir_entries(dir_of(r.get()));
+    const ULONG hdr_sz = (ULONG)sizeof(OBJECT_DIRECTORY_INFORMATION_);
+    OBJECT_DIRECTORY_INFORMATION_ empty = {};
+
+    if (index >= ents.size()) {
+        if (length >= hdr_sz) memcpy(buffer, &empty, hdr_sz);
+        if (ret_length) memcpy(ret_length, &hdr_sz, sizeof hdr_sz);
+        return ST_NO_MORE_ENTRIES;
+    }
+
+    if (single_entry) {
+        const ns_entry &e = ents[index];
+        ULONG name_b = (ULONG)(e.name.size() * 2), type_b = (ULONG)(e.type.size() * 2);
+        ULONG needed = 2 * hdr_sz + name_b + 2 + type_b + 2;
+        if (length < needed) {
+            if (length >= hdr_sz) memcpy(buffer, &empty, hdr_sz);
+            if (ret_length) memcpy(ret_length, &needed, sizeof needed);
+            return ST_BUFFER_TOO_SMALL;
+        }
+        char *dst = (char *)buffer;
+        ULONG str_off = 2 * hdr_sz;
+        OBJECT_DIRECTORY_INFORMATION_ rec = {};
+        rec.ObjectName.Length = (USHORT)name_b;
+        rec.ObjectName.MaximumLength = (USHORT)(name_b + 2);
+        rec.ObjectName.Buffer = (WCHAR *)(dst + str_off);
+        memcpy(dst + str_off, e.name.data(), name_b);
+        WCHAR nul = 0;
+        memcpy(dst + str_off + name_b, &nul, 2);
+        str_off += name_b + 2;
+
+        rec.ObjectTypeName.Length = (USHORT)type_b;
+        rec.ObjectTypeName.MaximumLength = (USHORT)(type_b + 2);
+        rec.ObjectTypeName.Buffer = (WCHAR *)(dst + str_off);
+        memcpy(dst + str_off, e.type.data(), type_b);
+        memcpy(dst + str_off + type_b, &nul, 2);
+        str_off += type_b + 2;
+
+        memcpy(dst, &rec, hdr_sz);
+        memcpy(dst + hdr_sz, &empty, hdr_sz);
+        ULONG new_ctx = index + 1;
+        memcpy(context, &new_ctx, sizeof new_ctx);
+        if (ret_length) memcpy(ret_length, &str_off, sizeof str_off);
+        return ST_SUCCESS;
+    }
+
+    ULONG used_count = 0, used_size = hdr_sz;
+    bool more = false;
+    for (size_t i = index; i < ents.size(); i++) {
+        ULONG entry_sz = hdr_sz + (ULONG)(ents[i].name.size() * 2) + 2 + (ULONG)(ents[i].type.size() * 2) + 2;
+        if (used_size + entry_sz > length) { more = true; break; }
+        used_size += entry_sz;
+        used_count++;
+    }
+    char *dst = (char *)buffer;
+    ULONG str_off = hdr_sz * (used_count + 1);
+    WCHAR nul = 0;
+    for (ULONG i = 0; i < used_count; i++) {
+        const ns_entry &e = ents[index + i];
+        ULONG name_b = (ULONG)(e.name.size() * 2), type_b = (ULONG)(e.type.size() * 2);
+        OBJECT_DIRECTORY_INFORMATION_ rec = {};
+        rec.ObjectName.Length = (USHORT)name_b;
+        rec.ObjectName.MaximumLength = (USHORT)(name_b + 2);
+        rec.ObjectName.Buffer = (WCHAR *)(dst + str_off);
+        memcpy(dst + str_off, e.name.data(), name_b);
+        memcpy(dst + str_off + name_b, &nul, 2);
+        str_off += name_b + 2;
+
+        rec.ObjectTypeName.Length = (USHORT)type_b;
+        rec.ObjectTypeName.MaximumLength = (USHORT)(type_b + 2);
+        rec.ObjectTypeName.Buffer = (WCHAR *)(dst + str_off);
+        memcpy(dst + str_off, e.type.data(), type_b);
+        memcpy(dst + str_off + type_b, &nul, 2);
+        str_off += type_b + 2;
+
+        memcpy(dst + i * hdr_sz, &rec, hdr_sz);
+    }
+    if (length >= hdr_sz) memcpy(dst + used_count * hdr_sz, &empty, hdr_sz);
+    ULONG new_ctx = index + used_count;
+    memcpy(context, &new_ctx, sizeof new_ctx);
+    if (ret_length) memcpy(ret_length, &str_off, sizeof str_off);
+    return more ? ST_MORE_ENTRIES : ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_NtOpenSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, const OA *oa)
+{
+    if (!out || !tt_mem_writable(out, sizeof(HANDLE))) return ST_ACCESS_VIOLATION;
+    OA oa_copy = {};
+    std::u16string target;
+    if (NTSTATUS st = resolve_open_target(oa, true, oa_copy, nullptr, &target)) return st;
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) return ST_NO_MEMORY;
+    symlink_obj *so = new symlink_obj{ std::move(target) };
+    o->u.custom.kind = SYMLINK_KIND; o->u.custom.data = so; o->u.custom.destroy = symlink_destroy;
+    HANDLE h = tt_handle_alloc_access(o, map_symlink_access(access));
+    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
+    if (oa_copy.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
+    memcpy(out, &h, sizeof h);
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_NtQuerySymbolicLinkObject(HANDLE link_handle, UNICODE_STRING *link_target, ULONG *ret_length)
+{
+    if (!link_target || !tt_mem_writable(link_target, sizeof(UNICODE_STRING))) return ST_ACCESS_VIOLATION;
+    if (ret_length && !tt_mem_writable(ret_length, sizeof(ULONG))) return ST_ACCESS_VIOLATION;
+    tt::Ref r = tt::handle(link_handle, 0);
+    if (!r) return ST_INVALID_HANDLE;
+    if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != SYMLINK_KIND) return ST_OBJECT_TYPE_MISMATCH;
+    if (!(tt_handle_access(link_handle) & SYMBOLIC_LINK_QUERY)) return ST_ACCESS_DENIED;
+
+    const std::u16string &target = ((const symlink_obj *)r->u.custom.data)->target;
+    ULONG target_bytes = (ULONG)(target.size() * 2);
+    ULONG full_len = target_bytes + 2;
+
+    UNICODE_STRING us;
+    memcpy(&us, link_target, sizeof us);
+    if (us.MaximumLength < full_len) {
+        if (ret_length) memcpy(ret_length, &full_len, sizeof full_len);
+        return ST_BUFFER_TOO_SMALL;
+    }
+    if (!us.Buffer || !tt_mem_writable(us.Buffer, full_len)) return ST_ACCESS_VIOLATION;
+    memcpy(us.Buffer, target.data(), target_bytes);
+    WCHAR nul = 0;
+    memcpy((char *)us.Buffer + target_bytes, &nul, 2);
+    us.Length = (USHORT)target_bytes;
+    memcpy(link_target, &us, sizeof us);
+    if (ret_length) memcpy(ret_length, &full_len, sizeof full_len);
     return ST_SUCCESS;
 }
 /* kernel32: the session's \Sessions\<n>\BaseNamedObjects directory (a service's: \BaseNamedObjects) */
@@ -722,13 +1176,16 @@ static WINAPI NTSTATUS tt_NtWaitForAlertByThreadId(const void *address, const LO
 }
 
 TT_EXPORTS("ntdll", ntdll_obj,
-    TT_X(NtOpenDirectoryObject), TT_X(NtCreateEvent), TT_X(NtOpenEvent), TT_X(NtSetEvent), TT_X(NtResetEvent), TT_X(NtClearEvent),
+    TT_X(NtOpenDirectoryObject), TT_X(NtQueryDirectoryObject), TT_X(NtOpenSymbolicLinkObject), TT_X(NtQuerySymbolicLinkObject),
+    TT_X(NtCreateEvent), TT_X(NtOpenEvent), TT_X(NtSetEvent), TT_X(NtResetEvent), TT_X(NtClearEvent),
     TT_X(NtPulseEvent), TT_X(NtSetEventBoostPriority), TT_X(NtQueryEvent), TT_X(NtCreateMutant), TT_X(NtOpenMutant), TT_X(NtReleaseMutant),
     TT_X(NtQueryMutant), TT_X(NtCreateSemaphore), TT_X(NtOpenSemaphore), TT_X(NtReleaseSemaphore), TT_X(NtQuerySemaphore),
     TT_X(NtCreateTimer), TT_X(NtOpenTimer), TT_X(NtSetTimer), TT_X(NtCancelTimer), TT_X(NtQueryTimer), TT_X(NtSignalAndWaitForSingleObject),
     TT_X(NtCreateKeyedEvent), TT_X(NtOpenKeyedEvent), TT_X(NtWaitForKeyedEvent), TT_X(NtReleaseKeyedEvent),
     TT_X(NtAlertThreadByThreadId), TT_X(NtWaitForAlertByThreadId),
-    { "ZwOpenDirectoryObject", (void *)tt_NtOpenDirectoryObject }, { "ZwCreateEvent", (void *)tt_NtCreateEvent },
+    { "ZwOpenDirectoryObject", (void *)tt_NtOpenDirectoryObject }, { "ZwQueryDirectoryObject", (void *)tt_NtQueryDirectoryObject },
+    { "ZwOpenSymbolicLinkObject", (void *)tt_NtOpenSymbolicLinkObject }, { "ZwQuerySymbolicLinkObject", (void *)tt_NtQuerySymbolicLinkObject },
+    { "ZwCreateEvent", (void *)tt_NtCreateEvent },
     { "ZwOpenEvent", (void *)tt_NtOpenEvent }, { "ZwSetEvent", (void *)tt_NtSetEvent }, { "ZwResetEvent", (void *)tt_NtResetEvent },
     { "ZwClearEvent", (void *)tt_NtClearEvent }, { "ZwPulseEvent", (void *)tt_NtPulseEvent }, { "ZwQueryEvent", (void *)tt_NtQueryEvent },
     { "ZwCreateMutant", (void *)tt_NtCreateMutant }, { "ZwOpenMutant", (void *)tt_NtOpenMutant }, { "ZwReleaseMutant", (void *)tt_NtReleaseMutant },

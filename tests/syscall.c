@@ -978,6 +978,59 @@ out:
     for (int i = 0; i < 4; i++) CHECK(FreeLibrary(w));
 }
 
+static void *sys_stub(size_t slot, DWORD n, int args)
+{
+#ifdef _WIN64
+    (void)args;
+    return raw_stub(slot, n);
+#else
+    return raw_stub_args(slot, n, args);
+#endif
+}
+
+static void test_p1_6_syscalls(void)
+{
+    typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } US_;
+    typedef struct { ULONG Length; HANDLE RootDirectory; US_ *ObjectName; ULONG Attributes; void *SD, *SQOS; } OA_;
+    typedef struct { US_ Name; US_ TypeName; } ODI_;
+    typedef NTSTATUS (WINAPI *open_obj_t)(HANDLE *, ACCESS_MASK, OA_ *);
+    typedef NTSTATUS (WINAPI *qdir_t)(HANDLE, void *, ULONG, BOOLEAN, BOOLEAN, ULONG *, ULONG *);
+    typedef NTSTATUS (WINAPI *qsym_t)(HANDLE, US_ *, ULONG *);
+
+    /* Direct syscall dispatch: NtOpenDirectoryObject (0x0058), NtQueryDirectoryObject (0x0144),
+     * NtOpenSymbolicLinkObject (0x012e), NtQuerySymbolicLinkObject (0x015f) */
+    open_obj_t sOpenDir = (open_obj_t)sys_stub(30, 0x0058, 3);
+    qdir_t sQueryDir = (qdir_t)sys_stub(31, 0x0144, 7);
+    open_obj_t sOpenSym = (open_obj_t)sys_stub(32, 0x012e, 3);
+    qsym_t sQuerySym = (qsym_t)sys_stub(33, 0x015f, 3);
+
+    WCHAR p_dos[] = L"\\??", p_c[] = L"\\??\\C:";
+    US_ u_dos = { sizeof p_dos - 2, sizeof p_dos, p_dos };
+    US_ u_c = { sizeof p_c - 2, sizeof p_c, p_c };
+    OA_ oa = { sizeof oa, NULL, &u_dos, 0, NULL, NULL };
+    HANDLE dir = NULL, sym = NULL;
+    CHECKX(sOpenDir(&dir, 1 /* DIRECTORY_QUERY */, &oa), ST_SUCCESS);
+    CHECK(dir != NULL);
+    if (dir) {
+        unsigned char buf[1024];
+        ULONG ctx = 0, ret = 0;
+        CHECKX(sQueryDir(dir, buf, sizeof buf, TRUE, TRUE, &ctx, &ret), ST_SUCCESS);
+        CHECK(ctx == 1 && ret > 2 * sizeof(ODI_));
+        CloseHandle(dir);
+    }
+    oa.ObjectName = &u_c;
+    CHECKX(sOpenSym(&sym, 1 /* SYMBOLIC_LINK_QUERY */, &oa), ST_SUCCESS);
+    CHECK(sym != NULL);
+    if (sym) {
+        WCHAR tbuf[128] = {0};
+        US_ target = { 0, sizeof tbuf, tbuf };
+        ULONG slen = 0;
+        CHECKX(sQuerySym(sym, &target, &slen), ST_SUCCESS);
+        CHECK(target.Length > 0 && slen == target.Length + 2 && wcsncmp(tbuf, L"\\Device\\", 8) == 0);
+        CloseHandle(sym);
+    }
+}
+
 int main(void)
 {
     code = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
@@ -995,6 +1048,7 @@ int main(void)
     test_calls("call fs:[0xC0]", raw_stub);
 #endif
     test_win32u();
+    test_p1_6_syscalls();
     test_disk();
     test_image_write();
     HANDLE t = CreateThread(NULL, 0, thread_calls, NULL, 0, NULL);

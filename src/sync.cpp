@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <string>
 #include <unordered_map>
+#include <vector>
 #include <linux/futex.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
@@ -481,6 +482,17 @@ static tt_object *named_find(const char *name, int type)
     return r;
 }
 tt_object *tt_named_lookup(const char *name) { return named_find(name, 0); }
+void tt_named_enumerate(std::vector<std::pair<std::string, int>> &out)
+{
+    pthread_mutex_lock(&named_lock);
+    out.reserve(named_index.size());
+    for (const auto &kv : named_index) {
+        tt_object *o = kv.second;
+        if (__atomic_load_n(&o->refs, __ATOMIC_ACQUIRE) > 0)
+            out.emplace_back(kv.first, o->type);
+    }
+    pthread_mutex_unlock(&named_lock);
+}
 tt_object *tt_named_insert(tt_object *o)
 {
     tt::ScopedLock l(named_lock);
