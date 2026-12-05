@@ -17,9 +17,18 @@ static void test_calibration(VkInstance inst, VkPhysicalDevice pd, const char *n
     LOAD(inst, vkGetPhysicalDeviceCalibrateableTimeDomainsKHR); LOAD(inst, vkGetPhysicalDeviceCalibrateableTimeDomainsEXT);
     uint32_t de = 0; vkEnumerateDeviceExtensionProperties(pd, NULL, &de, NULL);
     VkExtensionProperties *ext = calloc(de, sizeof *ext); vkEnumerateDeviceExtensionProperties(pd, NULL, &de, ext);
-    int khr = 0, timing = 0;
-    for (uint32_t i = 0; i < de; i++) { if (!strcmp(ext[i].extensionName, "VK_KHR_calibrated_timestamps")) khr = 1; if (!strcmp(ext[i].extensionName, "VK_EXT_present_timing")) timing = 1; }
+    int khr = 0, timing = 0, bad_ext = 0;
+    for (uint32_t i = 0; i < de; i++) {
+        if (!strcmp(ext[i].extensionName, "VK_KHR_calibrated_timestamps")) khr = 1;
+        if (!strcmp(ext[i].extensionName, "VK_EXT_present_timing")) timing = 1;
+        if (!strcmp(ext[i].extensionName, "VK_GOOGLE_display_timing") ||
+            !strcmp(ext[i].extensionName, "VK_KHR_shared_presentable_image") ||
+            !strcmp(ext[i].extensionName, "VK_EXT_full_screen_exclusive") ||
+            !strcmp(ext[i].extensionName, "VK_AMD_display_native_hdr") ||
+            !strcmp(ext[i].extensionName, "VK_KHR_maintenance7")) bad_ext++;
+    }
     free(ext);
+    CHECKT(bad_ext == 0);   /* incompatible host extensions stay hidden (Wine parity); VK_EXT_present_timing stays exposed */
     printf("%s: VK_KHR_calibrated_timestamps=%d VK_EXT_present_timing=%d\n", name, khr, timing);
     if (!khr || !vkGetPhysicalDeviceCalibrateableTimeDomainsKHR) { printf("%s: no calibrated timestamps, skipped\n", name); return; }
 
@@ -175,17 +184,74 @@ static int test_suspend_in_init(void)
     return fails;
 }
 
+static void test_luid_and_layers(VkInstance inst, VkPhysicalDevice pd, const char *name)
+{
+    LOAD(inst, vkEnumerateDeviceLayerProperties);
+    LOAD(inst, vkGetPhysicalDeviceProperties2);
+    LOAD(inst, vkGetPhysicalDeviceProperties2KHR);
+    uint32_t dl = 99;
+    CHECKT(vkEnumerateDeviceLayerProperties(pd, &dl, NULL) == VK_SUCCESS && dl == 0);
+    typedef LONG (WINAPI *open_luid_t)(void *);
+    typedef LONG (WINAPI *close_t)(void *);
+    HMODULE gdi = GetModuleHandleA("gdi32.dll");
+    open_luid_t open_luid = gdi ? (open_luid_t)GetProcAddress(gdi, "D3DKMTOpenAdapterFromLuid") : NULL;
+    close_t close_ad = gdi ? (close_t)GetProcAddress(gdi, "D3DKMTCloseAdapter") : NULL;
+    if (vkGetPhysicalDeviceProperties2) {
+        VkPhysicalDeviceIDProperties id = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
+        VkPhysicalDeviceVulkan11Properties v11 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES, &id };
+        VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &v11 };
+        vkGetPhysicalDeviceProperties2(pd, &p2);
+        uint32_t lo = 0, hi = 0;
+        memcpy(&lo, id.deviceLUID, 4); memcpy(&hi, id.deviceLUID + 4, 4);
+        printf("%s: LUID valid=%u/%u node=%u/%u luid=%08x:%08x\n", name, id.deviceLUIDValid, v11.deviceLUIDValid, id.deviceNodeMask, v11.deviceNodeMask, hi, lo);
+        CHECKT(id.deviceLUIDValid == VK_TRUE && id.deviceNodeMask == 1 && (lo || hi));
+        CHECKT(v11.deviceLUIDValid == VK_TRUE && v11.deviceNodeMask == 1 && !memcmp(v11.deviceLUID, id.deviceLUID, VK_LUID_SIZE));
+        if (open_luid && close_ad) {
+            struct { DWORD lo; LONG hi; UINT hAdapter; } d = { lo, (LONG)hi, 0 };
+            CHECKT(open_luid(&d) == 0 && d.hAdapter != 0);
+            if (d.hAdapter) CHECKT(close_ad(&d.hAdapter) == 0);
+        }
+    }
+    if (vkGetPhysicalDeviceProperties2KHR) {
+        VkPhysicalDeviceIDProperties id = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
+        VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id };
+        vkGetPhysicalDeviceProperties2KHR(pd, &p2);
+        uint32_t lo = 0, hi = 0;
+        memcpy(&lo, id.deviceLUID, 4); memcpy(&hi, id.deviceLUID + 4, 4);
+        CHECKT(id.deviceLUIDValid == VK_TRUE && id.deviceNodeMask == 1 && (lo || hi));
+    }
+}
+
 int main(int argc, char **argv) {
     resume_mode = argc > 1 && !strcmp(argv[1], "resume");
     if (!vk_init()) return 1;
     if (argc > 1 && !strcmp(argv[1], "suspend-init")) return test_suspend_in_init();
     test_gipa_race();
-    LOAD(NULL, vkEnumerateInstanceVersion); LOAD(NULL, vkEnumerateInstanceExtensionProperties); LOAD(NULL, vkCreateInstance);
+    LOAD(NULL, vkEnumerateInstanceVersion); LOAD(NULL, vkEnumerateInstanceExtensionProperties);
+    LOAD(NULL, vkEnumerateInstanceLayerProperties); LOAD(NULL, vkCreateInstance);
     uint32_t v = 0; vkEnumerateInstanceVersion(&v);
     printf("instance version %u.%u.%u\n", VK_VERSION_MAJOR(v), VK_VERSION_MINOR(v), VK_VERSION_PATCH(v));
+    /* host Linux layers must not leak into Windows programs; explicit layers are rejected */
+    uint32_t nl = 99;
+    CHECKT(vkEnumerateInstanceLayerProperties(&nl, NULL) == VK_SUCCESS && nl == 0);
+    {
+        const char *bad_layer = "VK_LAYER_NONEXISTENT_WINDOWS_TEST";
+        VkApplicationInfo lai = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "vkinfo", 1, "titania-test", 1, VK_API_VERSION_1_1 };
+        VkInstanceCreateInfo lci = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &lai, 1, &bad_layer, 0, NULL };
+        VkInstance linst = VK_NULL_HANDLE;
+        CHECKT(vkCreateInstance(&lci, NULL, &linst) == VK_ERROR_LAYER_NOT_PRESENT);
+        uint32_t le = 0;
+        CHECKT(vkEnumerateInstanceExtensionProperties(bad_layer, &le, NULL) == VK_ERROR_LAYER_NOT_PRESENT);
+    }
     uint32_t n = 0; vkEnumerateInstanceExtensionProperties(NULL, &n, NULL);
     VkExtensionProperties ext[256]; if (n > 256) n = 256; vkEnumerateInstanceExtensionProperties(NULL, &n, ext);
-    int win32 = 0, wl = 0; for (uint32_t i = 0; i < n; i++) { if (!strcmp(ext[i].extensionName, "VK_KHR_win32_surface")) win32 = 1; if (strstr(ext[i].extensionName, "wayland")) wl = 1; }
+    int win32 = 0, wl = 0, prot = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (!strcmp(ext[i].extensionName, "VK_KHR_win32_surface")) win32 = 1;
+        if (strstr(ext[i].extensionName, "wayland")) wl = 1;
+        if (!strcmp(ext[i].extensionName, "VK_KHR_surface_protected_capabilities")) prot = 1;
+    }
+    CHECKT(!prot);
     printf("%u instance extensions, VK_KHR_win32_surface=%d, wayland visible=%d\n", n, win32, wl);
     const char *exts[] = { "VK_KHR_surface", "VK_KHR_win32_surface" };
     VkApplicationInfo ai = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "vkinfo", 1, "titania-test", 1, VK_API_VERSION_1_3 };
@@ -197,6 +263,7 @@ int main(int argc, char **argv) {
         VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(pds[i], &p);
         uint32_t de = 0; vkEnumerateDeviceExtensionProperties(pds[i], NULL, &de, NULL);
         printf("device %u: %s (Vulkan %u.%u.%u), %u device extensions\n", i, p.deviceName, VK_VERSION_MAJOR(p.apiVersion), VK_VERSION_MINOR(p.apiVersion), VK_VERSION_PATCH(p.apiVersion), de);
+        test_luid_and_layers(inst, pds[i], p.deviceName);
         test_calibration(inst, pds[i], p.deviceName);
     }
     printf("vkGetInstanceProcAddr(vkCreateXlibSurfaceKHR) = %p (hidden)\n", (void *)gipa(inst, "vkCreateXlibSurfaceKHR"));

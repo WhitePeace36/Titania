@@ -330,7 +330,7 @@ static void test_warp(void)
     pump_for(200);
     CHECK(fake(1, 150, 80));
     CHECK(wait_pos(550, 380, 2000));
-    ClipCursor(NULL);                                /* still hidden: still locked */
+    ClipCursor(NULL);                                /* clip ended: releases clip-initiated lock even while hidden */
     ShowCursor(TRUE);
     CHECK(wait_warps_done(2000));
     pump_for(100);
@@ -510,8 +510,8 @@ static void test_cursor_constraints(HWND h, BOOL content)
     /* hidden + clip: mouse-look, the lock replaces the confinement */
     SetCursor(NULL);
     CHECK((constraints_until(h, 13, 4 | on, 3000) & 13) == (4 | on));
-    CHECK(ClipCursor(NULL));                         /* still hidden: still locked, never confined */
-    CHECK((constraints_until(h, 5, 4, 3000) & 5) == 4);
+    CHECK(ClipCursor(NULL));                         /* clip ended: releases clip-initiated lock even while hidden */
+    CHECK((constraints_until(h, 5, 0, 3000) & 5) == 0);
     SetCursor(arrow);
     CHECK((constraints_until(h, 5, 0, 3000) & 5) == 0);   /* shown, no clip: free */
     /* a transparent custom cursor hides the cursor as SetCursor(NULL) does */
@@ -543,6 +543,26 @@ static void test_cursor_constraints(HWND h, BOOL content)
     CHECK((constraints_until(h, 5, 4, 3000) & 5) == 4);
     CHECK(ClipCursor(NULL));
     CHECK((constraints_until(h, 5, 0, 3000) & 5) == 0);
+    /* Deadlock Run 3 regression: SetCursor(NULL) -> ClipCursor(1x1) (locks pointer) -> ClipCursor(NULL)
+     * while cursor is STILL NULL must destroy zwp_locked_pointer_v1 and resume absolute pointer motion */
+    keep_cursor = TRUE;
+    SetCursor(NULL);
+    CHECK(ClipCursor(&one));
+    CHECK((constraints_until(h, 13, 4 | on, 3000) & 13) == (4 | on));
+    CHECK(ClipCursor(NULL));
+    CHECK((constraints_until(h, 5, 0, 3000) & 5) == 0);
+    CHECK(wait_warps_done(2000));
+    pump_for(50);
+    CHECK(fake(0, wr.left + 123, wr.top + 87));
+    CHECK(wait_pos(wr.left + 123, wr.top + 87, 2000));
+    /* warp-initiated lock (SetCursorPos while hidden, no clip) locks and ClipCursor(NULL) releases it */
+    CHECK(SetCursorPos(wr.left + 140, wr.top + 95));
+    CHECK((constraints_until(h, 13, 4 | on, 3000) & 13) == (4 | on));
+    CHECK(ClipCursor(NULL));
+    CHECK((constraints_until(h, 5, 0, 3000) & 5) == 0);
+    CHECK(wait_warps_done(2000));
+    keep_cursor = FALSE;
+    SetCursor(arrow);
     CHECK(DestroyCursor(blank) && DestroyCursor(blank32));
     printf("cursor constraints checked (content subsurface: %d)\n", content);
     pump_for(50);

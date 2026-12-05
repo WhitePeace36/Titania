@@ -526,6 +526,97 @@ static void test_sdl3_and_reuse(void)
     SetCursor(saved);
     CHECK(DestroyCursor(c3) && DestroyCursor(moved));
 }
+/* BI_ALPHABITFIELDS (compression == 6, 4 DWORD masks R/G/B/A): CreateDIBSection -> CreateIconIndirect
+ * with both BGRA and RGBA masks, plus CreateIconFromResourceEx DIB decoding and invalid-case rejection */
+static void test_alphabitfields(void)
+{
+    struct { BITMAPINFOHEADER h; DWORD masks[4]; } bmi;
+    memset(&bmi, 0, sizeof bmi);
+    bmi.h.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.h.biWidth = 16;
+    bmi.h.biHeight = -16;
+    bmi.h.biPlanes = 1;
+    bmi.h.biBitCount = 32;
+    bmi.h.biCompression = 6 /* BI_ALPHABITFIELDS */;
+    /* standard BGRA masks */
+    bmi.masks[0] = 0x00FF0000; bmi.masks[1] = 0x0000FF00; bmi.masks[2] = 0x000000FF; bmi.masks[3] = 0xFF000000;
+    DWORD *bits = NULL;
+    HBITMAP color = CreateDIBSection(NULL, (const BITMAPINFO *)&bmi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    CHECK(color != NULL && bits != NULL);
+    HBITMAP mask = CreateBitmap(16, 16, 1, 1, NULL);
+    if (color && bits && mask) {
+        memset(bits, 0, 16 * 16 * 4);
+        bits[2 * 16 + 3] = 0xFFFF0000;   /* opaque red */
+        bits[4 * 16 + 5] = 0x800000FF;   /* translucent blue */
+        ICONINFO ii = { FALSE, 3, 2, mask, color };
+        HCURSOR cur = CreateIconIndirect(&ii);
+        CHECK(cur != NULL);
+        ICONINFO got;
+        if (cur && GetIconInfo(cur, &got)) {
+            CHECK(!got.fIcon && got.xHotspot == 3 && got.yHotspot == 2 && got.hbmColor && got.hbmMask);
+            CHECK(bmp_pixel(got.hbmColor, 0, 0, 16) == 0x00000000);
+            CHECK(bmp_pixel(got.hbmColor, 3, 2, 16) == 0xFFFF0000);
+            CHECK(bmp_pixel(got.hbmColor, 5, 4, 16) == 0x800000FF);
+            DeleteObject(got.hbmColor); DeleteObject(got.hbmMask);
+        }
+        if (cur) CHECK(DestroyCursor(cur));
+    }
+    if (color) DeleteObject(color);
+    /* RGBA byte order (R in low byte, B in byte 2, A in high byte) */
+    bmi.masks[0] = 0x000000FF; bmi.masks[1] = 0x0000FF00; bmi.masks[2] = 0x00FF0000; bmi.masks[3] = 0xFF000000;
+    bits = NULL;
+    color = CreateDIBSection(NULL, (const BITMAPINFO *)&bmi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    CHECK(color != NULL && bits != NULL);
+    if (color && bits && mask) {
+        memset(bits, 0, 16 * 16 * 4);
+        bits[1 * 16 + 1] = 0xFF0000FF;   /* RGBA opaque red -> BGRA 0xFFFF0000 */
+        bits[3 * 16 + 2] = 0x80FF0000;   /* RGBA translucent blue -> BGRA 0x800000FF */
+        ICONINFO ii = { FALSE, 1, 1, mask, color };
+        HCURSOR cur = CreateIconIndirect(&ii);
+        CHECK(cur != NULL);
+        ICONINFO got;
+        if (cur && GetIconInfo(cur, &got)) {
+            CHECK(bmp_pixel(got.hbmColor, 1, 1, 16) == 0xFFFF0000);
+            CHECK(bmp_pixel(got.hbmColor, 2, 3, 16) == 0x800000FF);
+            DeleteObject(got.hbmColor); DeleteObject(got.hbmMask);
+        }
+        if (cur) CHECK(DestroyCursor(cur));
+    }
+    if (color) DeleteObject(color);
+    if (mask) DeleteObject(mask);
+    /* BI_ALPHABITFIELDS inside a CreateIconFromResourceEx cursor DIB (4-byte hotspot + 40-byte BIH + 16-byte masks) */
+    {
+        int n = 8, astride = ((n + 31) / 32) * 4;
+        DWORD sz = 4 + 40 + 16 + n * n * 4 + astride * n;
+        BYTE *buf = calloc(1, sz);
+        ((WORD *)buf)[0] = 2; ((WORD *)buf)[1] = 4;
+        BITMAPINFOHEADER *h = (BITMAPINFOHEADER *)(buf + 4);
+        h->biSize = 40; h->biWidth = n; h->biHeight = 2 * n; h->biPlanes = 1; h->biBitCount = 32; h->biCompression = 6;
+        DWORD *m = (DWORD *)(buf + 44);
+        m[0] = 0x000000FF; m[1] = 0x0000FF00; m[2] = 0x00FF0000; m[3] = 0xFF000000;   /* RGBA */
+        DWORD *px = (DWORD *)(buf + 60);
+        px[(n - 1 - 1) * n + 2] = 0xFF00FF00;   /* opaque green at (2, 1) */
+        px[(n - 1 - 3) * n + 4] = 0x800000FF;   /* translucent red at (4, 3) */
+        HCURSOR cur = CreateIconFromResourceEx(buf, sz, FALSE, 0x30000, 0, 0, 0);
+        CHECK(cur != NULL);
+        ICONINFO got;
+        if (cur && GetIconInfo(cur, &got)) {
+            CHECK(!got.fIcon && got.xHotspot == 2 && got.yHotspot == 4);
+            CHECK(bmp_pixel(got.hbmColor, 2, 1, n) == 0xFF00FF00);
+            CHECK(bmp_pixel(got.hbmColor, 4, 3, n) == 0x80FF0000);
+            DeleteObject(got.hbmColor); DeleteObject(got.hbmMask);
+        }
+        if (cur) CHECK(DestroyCursor(cur));
+        free(buf);
+    }
+    /* failure cases: BI_ALPHABITFIELDS rejected for 24-bpp and zero RGB masks */
+    bmi.h.biBitCount = 24;
+    SetLastError(0);
+    CHECK(CreateDIBSection(NULL, (const BITMAPINFO *)&bmi, DIB_RGB_COLORS, (void **)&bits, NULL, 0) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    bmi.h.biBitCount = 32; bmi.masks[0] = 0;
+    SetLastError(0);
+    CHECK(CreateDIBSection(NULL, (const BITMAPINFO *)&bmi, DIB_RGB_COLORS, (void **)&bits, NULL, 0) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+}
 int main(void)
 {
     inst = GetModuleHandleA(NULL);
@@ -539,6 +630,7 @@ int main(void)
     test_corrupt_files();
     test_bits_at_page_end();
     test_sdl3_and_reuse();
+    test_alphabitfields();
     if (!fails) printf("CURSORICON OK\n");
     return fails;
 }

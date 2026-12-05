@@ -24,11 +24,16 @@ struct dv {
     VkInstance inst; VkPhysicalDevice pd; VkDevice dev; VkQueue q; uint32_t qi; VkCommandPool pool; VkCommandBuffer cb; VkFence fence;
     PFN_vkCreateWin32SurfaceKHR CreateWin32SurfaceKHR; PFN_vkDestroySurfaceKHR DestroySurfaceKHR;
     PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR Caps; PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR Caps2;
-    int has_surf_maint;
-    PFN_vkGetPhysicalDeviceSurfaceFormatsKHR Formats; PFN_vkGetPhysicalDeviceSurfacePresentModesKHR Modes;
+    int has_surf_maint, has_present_timing;
+    PFN_vkGetPhysicalDeviceSurfaceFormatsKHR Formats; PFN_vkGetPhysicalDeviceSurfaceFormats2KHR Formats2;
+    PFN_vkGetPhysicalDeviceSurfacePresentModesKHR Modes;
     PFN_vkGetPhysicalDeviceSurfaceSupportKHR Support;
     PFN_vkCreateSwapchainKHR CreateSwapchainKHR; PFN_vkDestroySwapchainKHR DestroySwapchainKHR; PFN_vkGetSwapchainImagesKHR GetSwapchainImagesKHR;
     PFN_vkGetSwapchainStatusKHR GetSwapchainStatusKHR;
+    PFN_vkSetSwapchainPresentTimingQueueSizeEXT SetSwapchainPresentTimingQueueSizeEXT;
+    PFN_vkGetSwapchainTimingPropertiesEXT GetSwapchainTimingPropertiesEXT;
+    PFN_vkGetSwapchainTimeDomainPropertiesEXT GetSwapchainTimeDomainPropertiesEXT;
+    PFN_vkGetPastPresentationTimingEXT GetPastPresentationTimingEXT;
     PFN_vkAcquireNextImageKHR AcquireNextImageKHR; PFN_vkQueuePresentKHR QueuePresentKHR; PFN_vkBeginCommandBuffer BeginCommandBuffer;
     PFN_vkEndCommandBuffer EndCommandBuffer; PFN_vkCmdPipelineBarrier CmdPipelineBarrier; PFN_vkCmdClearColorImage CmdClearColorImage;
     PFN_vkQueueSubmit QueueSubmit; PFN_vkWaitForFences WaitForFences; PFN_vkResetFences ResetFences; PFN_vkDeviceWaitIdle DeviceWaitIdle;
@@ -76,12 +81,13 @@ static int dv_init(struct dv *d, HWND h, VkSurfaceKHR *first)
     if (vkCreateInstance(&ici, NULL, &d->inst) != VK_SUCCESS) { printf("vkCreateInstance failed\n"); return 0; }
     VkInstance inst = d->inst;
     LOAD(inst, vkEnumeratePhysicalDevices); LOAD(inst, vkGetPhysicalDeviceQueueFamilyProperties); LOAD(inst, vkCreateDevice);
-    LOAD(inst, vkGetDeviceProcAddr); LOAD(inst, vkGetPhysicalDeviceProperties);
+    LOAD(inst, vkGetDeviceProcAddr); LOAD(inst, vkGetPhysicalDeviceProperties); LOAD(inst, vkEnumerateDeviceExtensionProperties);
     d->CreateWin32SurfaceKHR = (PFN_vkCreateWin32SurfaceKHR)gipa(inst, "vkCreateWin32SurfaceKHR");
     d->DestroySurfaceKHR = (PFN_vkDestroySurfaceKHR)gipa(inst, "vkDestroySurfaceKHR");
     d->Caps = (PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR)gipa(inst, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
     d->Caps2 = (PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR)gipa(inst, "vkGetPhysicalDeviceSurfaceCapabilities2KHR");
     d->Formats = (PFN_vkGetPhysicalDeviceSurfaceFormatsKHR)gipa(inst, "vkGetPhysicalDeviceSurfaceFormatsKHR");
+    d->Formats2 = (PFN_vkGetPhysicalDeviceSurfaceFormats2KHR)gipa(inst, "vkGetPhysicalDeviceSurfaceFormats2KHR");
     d->Modes = (PFN_vkGetPhysicalDeviceSurfacePresentModesKHR)gipa(inst, "vkGetPhysicalDeviceSurfacePresentModesKHR");
     d->Support = (PFN_vkGetPhysicalDeviceSurfaceSupportKHR)gipa(inst, "vkGetPhysicalDeviceSurfaceSupportKHR");
     d->DestroyInstance = (PFN_vkDestroyInstance)gipa(inst, "vkDestroyInstance");
@@ -99,13 +105,39 @@ static int dv_init(struct dv *d, HWND h, VkSurfaceKHR *first)
     printf("device: %s\n", props.deviceName);
     float prio = 1;
     VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, d->qi, 1, &prio };
-    const char *dexts[] = { "VK_KHR_swapchain" };
-    VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, 1, &qci, 0, NULL, 1, dexts, NULL };
-    if (vkCreateDevice(d->pd, &dci, NULL, &d->dev) != VK_SUCCESS) { printf("vkCreateDevice failed\n"); return 0; }
+    const char *dexts[4] = { "VK_KHR_swapchain" };
+    uint32_t ndexts = 1;
+    uint32_t nde = 0;
+    if (vkEnumerateDeviceExtensionProperties && vkEnumerateDeviceExtensionProperties(d->pd, NULL, &nde, NULL) == VK_SUCCESS && nde) {
+        VkExtensionProperties *deps = calloc(nde, sizeof *deps);
+        if (deps && vkEnumerateDeviceExtensionProperties(d->pd, NULL, &nde, deps) == VK_SUCCESS) {
+            for (uint32_t i = 0; i < nde; i++)
+                if (!strcmp(deps[i].extensionName, "VK_EXT_present_timing")) { dexts[ndexts++] = "VK_EXT_present_timing"; d->has_present_timing = 1; break; }
+        }
+        free(deps);
+    }
+    VkPhysicalDevicePresentTimingFeaturesEXT pt_feat = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT, NULL, VK_TRUE, VK_FALSE, VK_FALSE };
+    if (d->has_present_timing && d->Caps2) {
+        VkPresentTimingSurfaceCapabilitiesEXT ptc = { VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT };
+        VkSurfaceCapabilities2KHR sc2 = { VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR, &ptc };
+        VkPhysicalDeviceSurfaceInfo2KHR si2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR, NULL, *first };
+        if (d->Caps2(d->pd, &si2, &sc2) != VK_SUCCESS || !ptc.presentTimingSupported) d->has_present_timing = 0;
+    } else d->has_present_timing = 0;
+    if (!d->has_present_timing) ndexts = 1;
+    VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, d->has_present_timing ? &pt_feat : NULL, 0, 1, &qci, 0, NULL, ndexts, dexts, NULL };
+    if (vkCreateDevice(d->pd, &dci, NULL, &d->dev) != VK_SUCCESS) {
+        d->has_present_timing = 0;
+        dci.pNext = NULL; dci.enabledExtensionCount = 1;
+        if (vkCreateDevice(d->pd, &dci, NULL, &d->dev) != VK_SUCCESS) { printf("vkCreateDevice failed\n"); return 0; }
+    }
     VkDevice dev = d->dev;
 #define DL(f) d->f = (PFN_vk##f)vkGetDeviceProcAddr(dev, "vk" #f)
     DL(CreateSwapchainKHR); DL(DestroySwapchainKHR); DL(GetSwapchainImagesKHR); DL(AcquireNextImageKHR); DL(QueuePresentKHR);
     DL(GetSwapchainStatusKHR);
+    if (d->has_present_timing) {
+        DL(SetSwapchainPresentTimingQueueSizeEXT); DL(GetSwapchainTimingPropertiesEXT);
+        DL(GetSwapchainTimeDomainPropertiesEXT); DL(GetPastPresentationTimingEXT);
+    }
     DL(BeginCommandBuffer); DL(EndCommandBuffer); DL(CmdPipelineBarrier); DL(CmdClearColorImage); DL(QueueSubmit); DL(WaitForFences);
     DL(ResetFences); DL(DeviceWaitIdle); DL(DestroyDevice); DL(DestroyFence); DL(DestroyCommandPool);
     PFN_vkGetDeviceQueue GetDeviceQueue = (PFN_vkGetDeviceQueue)vkGetDeviceProcAddr(dev, "vkGetDeviceQueue");
@@ -138,6 +170,21 @@ static VkResult make_chain(struct dv *d, VkSurfaceKHR s, VkSwapchainKHR old, VkP
     EXPECT(caps.maxImageCount > 0 && caps.maxImageCount >= caps.minImageCount,
            "surface maxImageCount=%u (min=%u), must be > 0 and >= minImageCount", caps.maxImageCount, caps.minImageCount);
     uint32_t nf = 64; VkSurfaceFormatKHR fmts[64]; d->Formats(d->pd, s, &nf, fmts);
+    /* Windows drivers report B8G8R8A8_UNORM + SRGB_NONLINEAR first (Wine win32u parity) */
+    int has_bgra = 0;
+    for (uint32_t i = 0; i < nf; i++)
+        if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) has_bgra = 1;
+    if (has_bgra)
+        EXPECT(fmts[0].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[0].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+               "first surface format=%d space=%d, expected B8G8R8A8_UNORM + SRGB_NONLINEAR", fmts[0].format, fmts[0].colorSpace);
+    if (d->Formats2 && has_bgra) {
+        VkPhysicalDeviceSurfaceInfo2KHR si = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR, NULL, s };
+        uint32_t nf2 = 64; VkSurfaceFormat2KHR fmts2[64];
+        for (uint32_t i = 0; i < 64; i++) { memset(&fmts2[i], 0, sizeof fmts2[i]); fmts2[i].sType = VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR; }
+        if (d->Formats2(d->pd, &si, &nf2, fmts2) == VK_SUCCESS && nf2 > 0)
+            EXPECT(fmts2[0].surfaceFormat.format == VK_FORMAT_B8G8R8A8_UNORM && fmts2[0].surfaceFormat.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+                   "first surface format2=%d space=%d, expected B8G8R8A8_UNORM + SRGB_NONLINEAR", fmts2[0].surfaceFormat.format, fmts2[0].surfaceFormat.colorSpace);
+    }
     uint32_t nm = 8; VkPresentModeKHR modes[8]; d->Modes(d->pd, s, &nm, modes);
     VkPresentModeKHR pm = VK_PRESENT_MODE_FIFO_KHR;
     for (uint32_t i = 0; i < nm; i++) if (modes[i] == mode) pm = mode;
@@ -147,7 +194,8 @@ static VkResult make_chain(struct dv *d, VkSurfaceKHR s, VkSwapchainKHR old, VkP
         if (fi == nf) { printf("VKWSI SKIP (no non-sRGB colour space)\n"); exit(0); }
         static int shown; if (!shown++) printf("colour space %d, format %d\n", fmts[fi].colorSpace, fmts[fi].format);
     }
-    VkSwapchainCreateInfoKHR sw = { VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, NULL, 0, s, caps.minImageCount + 1, fmts[fi].format, fmts[fi].colorSpace,
+    VkSwapchainCreateInfoKHR sw = { VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, NULL,
+        d->has_present_timing ? VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT : 0, s, caps.minImageCount + 1, fmts[fi].format, fmts[fi].colorSpace,
         caps.currentExtent, 1, VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL,
         caps.currentTransform, VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, pm, VK_TRUE, old };
     if (caps.maxImageCount && sw.minImageCount > caps.maxImageCount) sw.minImageCount = caps.maxImageCount;
@@ -251,6 +299,43 @@ int main(int argc, char **argv)
     if (a.GetSwapchainStatusKHR) {
         VkResult sr = a.GetSwapchainStatusKHR(a.dev, c1);
         EXPECT(sr == VK_SUCCESS || sr == VK_SUBOPTIMAL_KHR, "vkGetSwapchainStatusKHR: %d", sr);
+    }
+    if (a.has_present_timing && a.GetSwapchainTimeDomainPropertiesEXT && a.GetSwapchainTimingPropertiesEXT &&
+        a.SetSwapchainPresentTimingQueueSizeEXT && a.GetPastPresentationTimingEXT) {
+        VkSwapchainTimeDomainPropertiesEXT td = { VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT };
+        uint64_t tdc = 0;
+        VkResult tr = a.GetSwapchainTimeDomainPropertiesEXT(a.dev, c1, &td, &tdc);
+        EXPECT(tr == VK_SUCCESS, "vkGetSwapchainTimeDomainPropertiesEXT count: %d", tr);
+        if (tr == VK_SUCCESS && td.timeDomainCount > 0 && td.timeDomainCount <= 16) {
+            VkTimeDomainKHR doms[16]; uint64_t ids[16];
+            uint32_t total = td.timeDomainCount;
+            td.pTimeDomains = doms; td.pTimeDomainIds = ids;
+            tr = a.GetSwapchainTimeDomainPropertiesEXT(a.dev, c1, &td, &tdc);
+            EXPECT(tr == VK_SUCCESS && td.timeDomainCount == total, "vkGetSwapchainTimeDomainPropertiesEXT fill: %d count=%u/%u", tr, td.timeDomainCount, total);
+            int linux_dom = 0;
+            for (uint32_t i = 0; i < td.timeDomainCount; i++)
+                if (doms[i] == VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR || doms[i] == VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR) linux_dom++;
+            EXPECT(linux_dom == 0, "swapchain time domains leaked %d Linux CLOCK_MONOTONIC domains", linux_dom);
+            if (total > 1) {
+                td.timeDomainCount = 1;
+                tr = a.GetSwapchainTimeDomainPropertiesEXT(a.dev, c1, &td, &tdc);
+                EXPECT(tr == VK_INCOMPLETE && td.timeDomainCount == 1, "short time domains query: %d count=%u", tr, td.timeDomainCount);
+            }
+        }
+        VkSwapchainTimingPropertiesEXT tp = { VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT };
+        uint64_t tpc = 0;
+        tr = a.GetSwapchainTimingPropertiesEXT(a.dev, c1, &tp, &tpc);
+        EXPECT(tr == VK_SUCCESS || tr == VK_NOT_READY, "vkGetSwapchainTimingPropertiesEXT: %d", tr);
+        tr = a.SetSwapchainPresentTimingQueueSizeEXT(a.dev, c1, 4);
+        EXPECT(tr == VK_SUCCESS, "vkSetSwapchainPresentTimingQueueSizeEXT: %d", tr);
+        VkPastPresentationTimingInfoEXT pti = { VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_INFO_EXT, NULL, 0, c1 };
+        VkPastPresentationTimingEXT items[4];
+        memset(items, 0, sizeof items);
+        for (int i = 0; i < 4; i++) items[i].sType = VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_EXT;
+        VkPastPresentationTimingPropertiesEXT ptp = { VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_PROPERTIES_EXT, NULL, 0, 0, 4, items };
+        tr = a.GetPastPresentationTimingEXT(a.dev, &pti, &ptp);
+        EXPECT(tr == VK_SUCCESS || tr == VK_NOT_READY || tr == VK_INCOMPLETE, "vkGetPastPresentationTimingEXT: %d", tr);
+        printf("VK_EXT_present_timing checked (domains=%u, past=%u)\n", td.timeDomainCount, ptp.presentationTimingCount);
     }
     EXPECT(present(&a, c1, 5, 0.1f), "frames on the first swapchain");
 
