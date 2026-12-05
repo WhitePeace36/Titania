@@ -989,12 +989,13 @@ static void *sys_stub(size_t slot, DWORD n, int args)
 }
 
 static volatile int sys_raise_caught, sys_raise_want_tf, sys_raise_steps;
+static volatile DWORD sys_raise_set_eflags;
 static LONG CALLBACK sys_raise_veh(EXCEPTION_POINTERS *ep)
 {
     if (ep && ep->ExceptionRecord && ep->ExceptionRecord->ExceptionCode == 0xE0005678u) {
         sys_raise_caught++;
-        if (sys_raise_want_tf && ep->ContextRecord)
-            ep->ContextRecord->EFlags |= 0x100u;   /* TF: exercises tt_restore_context_iret + SUD selector update (H1) */
+        if (sys_raise_set_eflags && ep->ContextRecord)
+            ep->ContextRecord->EFlags |= sys_raise_set_eflags;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     if (sys_raise_want_tf && ep && ep->ExceptionRecord && ep->ExceptionRecord->ExceptionCode == 0x80000004u /* STATUS_SINGLE_STEP */) {
@@ -1128,18 +1129,32 @@ static void test_p1_6_syscalls(void)
         EXCEPTION_RECORD rec; memset(&rec, 0, sizeof rec);
         rec.ExceptionCode = 0xE0005678u;
         CONTEXT ctx; memset(&ctx, 0, sizeof ctx);
-        sys_raise_caught = 0; sys_raise_want_tf = 0; sys_raise_steps = 0;
+        sys_raise_caught = 0; sys_raise_want_tf = 0; sys_raise_set_eflags = 0; sys_raise_steps = 0;
         RtlCaptureContext(&ctx);
         if (!sys_raise_caught) sRaise(&rec, &ctx, TRUE);
         CHECK(sys_raise_caught == 1);
 
         /* H1 + L6: Direct syscall NtRaiseException -> VEH sets TF -> tt_restore_context_iret ->
-         * single-step fires AND SUD selector is restored so the next direct syscall succeeds */
-        sys_raise_caught = 0; sys_raise_want_tf = 1; sys_raise_steps = 0;
+         * single-step fires */
+        sys_raise_caught = 0; sys_raise_want_tf = 1; sys_raise_set_eflags = 0x100u; sys_raise_steps = 0;
         RtlCaptureContext(&ctx);
         if (!sys_raise_caught) sRaise(&rec, &ctx, TRUE);
-        sys_raise_want_tf = 0;
+        sys_raise_want_tf = 0; sys_raise_set_eflags = 0;
         CHECK(sys_raise_caught == 1 && sys_raise_steps == 1);
+
+        /* H1 + L-R2: VEH sets RF (0x10000) -> tt_restore_context_iret returns directly without
+         * trapping on TF (so tt_restore_context_asm never runs), then immediately invoke a direct
+         * syscall to verify the SUD selector was restored before iretq */
+        sys_raise_caught = 0; sys_raise_want_tf = 0; sys_raise_set_eflags = 0x10000u; sys_raise_steps = 0;
+        RtlCaptureContext(&ctx);
+        if (!sys_raise_caught) sRaise(&rec, &ctx, TRUE);
+        sys_raise_set_eflags = 0;
+        HANDLE dbg_rf = NULL;
+        NTSTATUS st_rf = sCdbg(&dbg_rf, 0x1F000F, NULL, 0);
+        CHECK(sys_raise_caught == 1 && sys_raise_steps == 0);
+        CHECKX(st_rf, ST_SUCCESS);
+        CHECK(dbg_rf != NULL);
+        if (dbg_rf) CloseHandle(dbg_rf);
         RemoveVectoredExceptionHandler(veh);
     }
     HANDLE dbg = NULL;

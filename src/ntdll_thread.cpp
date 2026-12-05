@@ -360,9 +360,7 @@ static WINAPI NTSTATUS tt_NtTestAlert(void)
 {
     tt_thread *me = tt_current();
     bool alerted = __atomic_exchange_n(&me->user_alerted, 0, __ATOMIC_ACQ_REL) != 0;
-    API(se, "kernel32", SleepEx, DWORD (WINAPI *SleepEx_t)(DWORD, BOOL));
-    KeepLastError keep;
-    se(0, TRUE);
+    tt_run_apcs();
     return alerted ? 0x00000101 /* STATUS_ALERTED */ : ST_SUCCESS;
 }
 static WINAPI BOOL tt_QueueUserAPC2(void *fn, HANDLE thread, ULONG_PTR data, int flags)

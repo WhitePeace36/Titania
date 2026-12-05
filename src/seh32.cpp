@@ -148,7 +148,7 @@ static void __attribute__((noreturn)) restore_context(CONTEXT *c)
         uint32_t mxcsr = 0; memcpy(&mxcsr, fx + 24, 4);
         mxcsr &= host_mxcsr_mask;
         memcpy(fx + 24, &mxcsr, 4);
-        __asm__ volatile("fxrstor %0" : : "m"(*fx));
+        __asm__ volatile("fxrstor %0" : : "m"(fx));
     }
     if (c->ContextFlags & 0x10) tt_dr_restore(c);   /* (inline: every restore passes here) */
     if (c->EFlags & 0x10100u) tt_restore_context32_iret(c);   /* TF/RF: iretl (seh.cpp) */

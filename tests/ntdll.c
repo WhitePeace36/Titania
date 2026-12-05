@@ -3314,6 +3314,7 @@ static void test_vm_syscalls(void)
 
 struct alert_resume_ctx {
     HANDLE ready_ev;
+    HANDLE woke_ev;
     HANDLE never_ev;
     HANDLE alerted_ev;
     NTSTATUS st_test1;
@@ -3322,6 +3323,12 @@ struct alert_resume_ctx {
     NTSTATUS st_bytid;
     NTSTATUS st_test3;
 };
+
+static void CALLBACK r1_apc_cb(ULONG_PTR arg)
+{
+    LONG *cnt = (LONG *)arg;
+    if (cnt) (*cnt)++;
+}
 
 static DWORD WINAPI alert_resume_worker(void *arg)
 {
@@ -3335,6 +3342,8 @@ static DWORD WINAPI alert_resume_worker(void *arg)
     SetEvent(ac->ready_ev);
     LARGE_INTEGER to5; to5.QuadPart = -50000000LL; /* 5s */
     ac->st_wait = NtWaitForSingleObject(ac->never_ev, TRUE, &to5);
+    /* Signal parent after NtWaitForSingleObject consumed the first alert so consecutive alerts cannot coalesce */
+    SetEvent(ac->woke_ev);
     /* 3. Parent alerts us again; NtWaitForAlertByThreadId must NOT spuriously wake on NtAlertResumeThread */
     WaitForSingleObject(ac->alerted_ev, 5000);
     LARGE_INTEGER to50; to50.QuadPart = -500000LL; /* 50ms */
@@ -3382,9 +3391,10 @@ static void test_thread_process_io_syscalls(void)
     /* ---- NtAlertResumeThread + NtGetNextThread ---- */
     struct alert_resume_ctx ac = { 0 };
     ac.ready_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ac.woke_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     ac.never_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     ac.alerted_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
-    CHECK(ac.ready_ev && ac.never_ev && ac.alerted_ev);
+    CHECK(ac.ready_ev && ac.woke_ev && ac.never_ev && ac.alerted_ev);
     DWORD wtid = 0;
     HANDLE wt = CreateThread(NULL, 0, alert_resume_worker, &ac, CREATE_SUSPENDED, &wtid);
     CHECK(wt != NULL && wtid != 0);
@@ -3465,8 +3475,8 @@ static void test_thread_process_io_syscalls(void)
     Sleep(20);
     ULONG prev2 = 99;
     CHECK(pNtAlertResumeThread(wt, &prev2) == 0 && prev2 == 0);
-    /* Alert again and let worker test NtWaitForAlertByThreadId (must NOT wake) + NtTestAlert (must be STATUS_ALERTED) */
-    Sleep(20);
+    /* Wait for worker to exit NtWaitForSingleObject before alerting again so alerts cannot coalesce (L-R1) */
+    CHECK(WaitForSingleObject(ac.woke_ev, 5000) == WAIT_OBJECT_0);
     CHECK(pNtAlertResumeThread(wt, &prev2) == 0 && prev2 == 0);
     SetEvent(ac.alerted_ev);
     CHECK(WaitForSingleObject(wt, 5000) == WAIT_OBJECT_0);
@@ -3477,11 +3487,61 @@ static void test_thread_process_io_syscalls(void)
     CHECK(ac.st_test3 == 0x101 /* STATUS_ALERTED */);
     CloseHandle(wt);
     CloseHandle(ac.ready_ev);
+    CloseHandle(ac.woke_ev);
     CloseHandle(ac.never_ev);
     CloseHandle(ac.alerted_ev);
     CHECK(GetLastError() == 0xABCDEF01);
 
+    /* R1 regression: when BOTH user_alerted and a queued user APC are pending, APC-only drains
+     * (NtTestAlert, GetQueuedCompletionStatusEx, NtRemoveIoCompletionEx) must still execute the
+     * APC and preserve/report STATUS_ALERTED cleanly. */
+    {
+        NTF(NTSTATUS, NtTestAlert, void);
+        NTF(NTSTATUS, NtRemoveIoCompletionEx, HANDLE, void *, ULONG, ULONG *, LARGE_INTEGER *, BOOLEAN);
+        CHECK(pNtTestAlert != NULL && pNtRemoveIoCompletionEx != NULL);
+        if (pNtTestAlert && pNtRemoveIoCompletionEx) {
+            LONG apc_hits = 0;
+            ULONG aprev = 99;
+            /* 1. NtTestAlert with both user_alerted and queued APC pending */
+            CHECK(pNtAlertResumeThread(GetCurrentThread(), &aprev) == 0 && aprev == 0);
+            CHECK(QueueUserAPC(r1_apc_cb, GetCurrentThread(), (ULONG_PTR)&apc_hits) != 0);
+            CHECK(pNtTestAlert() == 0x101 /* STATUS_ALERTED */);
+            CHECK(apc_hits == 1);
+            CHECK(pNtTestAlert() == 0 /* STATUS_SUCCESS */);
+            CHECK(apc_hits == 1);
+
+            /* 2. Alertable IOCP drains with both user_alerted and queued APC pending */
+            HANDLE iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+            CHECK(iocp != NULL);
+            if (iocp) {
+                OVERLAPPED_ENTRY oe[1];
+                ULONG rem = 99;
+                CHECK(pNtAlertResumeThread(GetCurrentThread(), &aprev) == 0 && aprev == 0);
+                CHECK(QueueUserAPC(r1_apc_cb, GetCurrentThread(), (ULONG_PTR)&apc_hits) != 0);
+                SetLastError(0);
+                CHECK(!GetQueuedCompletionStatusEx(iocp, oe, 1, &rem, 0, TRUE));
+                CHECK(GetLastError() == WAIT_IO_COMPLETION && rem == 0);
+                CHECK(apc_hits == 2);
+                /* user_alerted must NOT have been consumed by run_apcs_now() */
+                CHECK(pNtTestAlert() == 0x101 /* STATUS_ALERTED */);
+                CHECK(pNtTestAlert() == 0);
+
+                unsigned char fioci[64] = { 0 };
+                LARGE_INTEGER zero_to = { { 0 } };
+                ULONG written = 99;
+                CHECK(pNtAlertResumeThread(GetCurrentThread(), &aprev) == 0 && aprev == 0);
+                CHECK(QueueUserAPC(r1_apc_cb, GetCurrentThread(), (ULONG_PTR)&apc_hits) != 0);
+                CHECK(pNtRemoveIoCompletionEx(iocp, fioci, 1, &written, &zero_to, TRUE) == 0xC0 /* STATUS_USER_APC */);
+                CHECK(written == 0 && apc_hits == 3);
+                CHECK(pNtTestAlert() == 0x101 /* STATUS_ALERTED */);
+                CHECK(pNtTestAlert() == 0);
+                CloseHandle(iocp);
+            }
+        }
+    }
+
     /* ---- NtGetNextProcess ---- */
+    SetLastError(0xABCDEF01);
     CHECK(pNtGetNextProcess(NULL, PROCESS_QUERY_LIMITED_INFORMATION, 0, 0, NULL) == ST_ACC_VIOL);
     CHECK(pNtGetNextProcess(NULL, PROCESS_QUERY_LIMITED_INFORMATION, 0, 1, &out) == ST_BAD_PARAM);
     CHECK(pNtGetNextProcess((HANDLE)(ULONG_PTR)0x77770, PROCESS_QUERY_LIMITED_INFORMATION, 0, 0, &out) == ST_BAD_HANDLE);

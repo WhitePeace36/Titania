@@ -194,8 +194,8 @@ int port_remove(port *p, packet *out, size_t max, size_t *got, DWORD ms, bool al
     }
     return PR_OK;
 }
-/* an APC ended an alertable wait: run the queued APCs (sync.cpp's alertable no-wait does) */
-void run_apcs_now(void) { tt_wait_single((HANDLE)(LONG_PTR)-1, 0, true); }
+/* an APC ended an alertable wait: run the queued APCs without touching user_alerted */
+void run_apcs_now(void) { tt_run_apcs(); }
 }
 
 void tt_iocp_post(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes)

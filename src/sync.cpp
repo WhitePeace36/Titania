@@ -993,6 +993,11 @@ void tt_alert_thread(tt_thread *t)
     if (__atomic_load_n(&t->sock_wait, __ATOMIC_RELAXED)) tt_sock_apc_kick(t);
     tt_thread_wake(t);
 }
+void tt_run_apcs(void)
+{
+    tt_thread *me = tt_current();
+    if (me && apc_pending(me)) run_apcs(me);
+}
 
 /* wake a thread blocked in a wait or in GetMessage (used when posting messages and APCs) */
 static __attribute__((noinline, cold)) void thread_wake_fd(tt_thread *t)

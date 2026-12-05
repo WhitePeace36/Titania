@@ -799,6 +799,7 @@ bool tt_event_op_prev(tt_object *o, int op);  /* NtSet/Reset/PulseEvent (op 0/1/
 extern uint32_t tt_steam_overlay_gen;         /* odd while __wine_steamclient_GameOverlayActivated is signaled, +1 per open/close (sync.cpp) */
 void tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg);   /* native threads too */
 void tt_alert_thread(tt_thread *t);                                             /* NtAlertResumeThread: user-mode alert */
+void tt_run_apcs(void);                                                         /* drain calling thread's queued user APCs without touching user_alerted */
 /* No-suspend regions. SuspendThread (and TerminateThread, which stops its target first) does not stop a
  * thread while it holds one of Titania's own locks: a thread parked for good, or killed, inside the handle
  * table's, the thread list's, the memory table's or the loader's lock took the next thread that needed it

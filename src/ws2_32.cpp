@@ -1079,8 +1079,8 @@ uint64_t tt_ws2::mono_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); ret
  * closed (or reused) descriptor. Every thread that waits keeps the signal blocked except inside the
  * ppoll below, so it never interrupts anything else. A closesocket of one of several handles leaves
  * the socket and its waiters alone. */
-/* runs the calling thread's queued user APCs (an alertable zero wait), outside the ms_abi callers' hot path */
-__attribute__((noinline)) void tt_ws2::run_user_apcs() { tt_wait_single((HANDLE)(LONG_PTR)-1, 0, true); }
+/* runs the calling thread's queued user APCs without touching user_alerted, outside the ms_abi callers' hot path */
+__attribute__((noinline)) void tt_ws2::run_user_apcs() { tt_run_apcs(); }
 __thread pid_t tt_ws2::sockwake_tid;
 void tt_ws2::sockwake_prepare()
 {
