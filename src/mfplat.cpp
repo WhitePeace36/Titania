@@ -8,35 +8,26 @@
  * queues serialise their items on it (see "work queues allocated by the application").
  */
 #include "mf.h"
+#include "rtworkq.h"
 #include "istream.h"
 #include <pthread.h>
 #include <math.h>
-#include <deque>
 #include <string>
 #include <vector>
 
 
 /* ================================================================== startup */
 
-static int startups;
-bool tt_mf_started(void) { return __atomic_load_n(&startups, __ATOMIC_ACQUIRE) > 0; }
+bool tt_mf_started(void) { return tt_rtwq_started(); }
 static WINAPI HRESULT tt_MFStartup(ULONG version, DWORD flags)
 {
     (void)flags;
     if ((version & 0xFFFF) != 0x0070 || ((version >> 16) != 1 && (version >> 16) != 2)) return MF_E_BAD_STARTUP_VERSION;
-    __atomic_add_fetch(&startups, 1, __ATOMIC_ACQ_REL);
-    return S_OK;
+    return tt_rtwq_startup();
 }
-void tt_mf_cancel_timed_items(void);
-static WINAPI HRESULT tt_MFShutdown(void)
-{
-    int s = __atomic_load_n(&startups, __ATOMIC_ACQUIRE);
-    while (s > 0 && !__atomic_compare_exchange_n(&startups, &s, s - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-    if (s == 1) tt_mf_cancel_timed_items();
-    return S_OK;
-}
-static WINAPI HRESULT tt_MFLockPlatform(void) { __atomic_add_fetch(&startups, 1, __ATOMIC_ACQ_REL); return S_OK; }
-static WINAPI HRESULT tt_MFUnlockPlatform(void) { return tt_MFShutdown(); }
+static WINAPI HRESULT tt_MFShutdown(void) { return tt_rtwq_shutdown(); }
+static WINAPI HRESULT tt_MFLockPlatform(void) { return tt_rtwq_lock_platform(); }
+static WINAPI HRESULT tt_MFUnlockPlatform(void) { return tt_rtwq_unlock_platform(); }
 
 /* ================================================================== attributes */
 
@@ -273,67 +264,9 @@ public:
     }
 };
 
-/* ================================================================== async results and work items */
-
-/* answers only our own results, which carry their callback in a field */
-const GUID IID_TT_AsyncResult = { 0x2f1c9a6e, 0x5b3d, 0x4e8a, { 0x9c, 0x71, 0x0d, 0x4e, 0x6b, 0x2a, 0x13, 0xf5 } };
-class AsyncResult final : public tt::Com<AsyncResult, IMFAsyncResult_> {
-public:
-    tt::IUnknown *object, *state;
-    IMFAsyncCallback_ *callback;
-    HRESULT status = S_OK;
-    AsyncResult(tt::IUnknown *o, IMFAsyncCallback_ *cb, tt::IUnknown *s) : object(o), state(s), callback(cb)
-    { if (o) o->AddRef(); if (s) s->AddRef(); if (cb) cb->AddRef(); }
-    ~AsyncResult() { if (object) object->Release(); if (state) state->Release(); if (callback) callback->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
-    {
-        if (out && guid_eq(iid, IID_TT_AsyncResult)) { *out = this; AddRef(); return S_OK; }
-        return qi(iid, out, { &IID_IMFAsyncResult });
-    }
-    HRESULT WINAPI GetState(tt::IUnknown **s) override { if (!s) return E_INVALIDARG; *s = state; if (!state) return E_POINTER; state->AddRef(); return S_OK; }
-    HRESULT WINAPI GetStatus() override { return status; }
-    HRESULT WINAPI SetStatus(HRESULT hr) override { status = hr; return S_OK; }
-    HRESULT WINAPI GetObject(tt::IUnknown **o) override { if (!o) return E_INVALIDARG; *o = object; if (!object) return E_POINTER; object->AddRef(); return S_OK; }
-    tt::IUnknown *WINAPI GetStateNoAddRef() override { return state; }
-};
-
-struct Work { void (*fn)(void *); void *ctx; };
-WINAPI DWORD work_thunk(void *p)
-{
-    Work *w = (Work *)p;
-    w->fn(w->ctx);
-    delete w;
-    return 0;
-}
-/* An application's result derives from MFASYNCRESULT, as Windows requires: its pCallback follows the
-   OVERLAPPED. Ours answer IID_TT_AsyncResult; anything else is never cast to AsyncResult. */
-struct MFASYNCRESULT_ {
-    void *vtbl;
-    ULONG_PTR internal, internal_high;
-    union { struct { DWORD offset, offset_high; } s; void *pointer; } u;
-    HANDLE overlapped_event;
-    IMFAsyncCallback_ *pCallback;
-    HRESULT hrStatusResult;
-    DWORD dwBytesTransferred;
-    HANDLE hEvent;
-};
-IMFAsyncCallback_ *result_callback(IMFAsyncResult_ *r)
-{
-    AsyncResult *own = nullptr;
-    if (r->QueryInterface(IID_TT_AsyncResult, (void **)&own) >= 0 && own) {
-        IMFAsyncCallback_ *cb = own->callback;
-        own->Release();
-        return cb;
-    }
-    return ((MFASYNCRESULT_ *)r)->pCallback;
-}
-void invoke_async(IMFAsyncResult_ *r);
-void invoke_result(void *p)
-{
-    IMFAsyncResult_ *r = (IMFAsyncResult_ *)p;
-    if (IMFAsyncCallback_ *cb = result_callback(r)) cb->Invoke(r);
-    r->Release();
-}
+/* ================================================================== async results and work queues
+ * Work-queue, async-result, timer, wait, periodic-callback and MMCSS implementations live in
+ * src/rtworkq.cpp (Windows 8+ delegates mfplat to rtworkq). */
 
 ULONG WINAPI Sample::Release()
 {
@@ -344,7 +277,7 @@ ULONG WINAPI Sample::Release()
     IMFAsyncResult_ *r = nullptr;
     if (n == tracked_refs_) { r = tracked_result_; tracked_result_ = nullptr; tracked_refs_ = 0; }
     pthread_mutex_unlock(&lock_);
-    if (r) invoke_async(r);   /* the work item owns the result (and so the sample) */
+    if (r) tt_rtwq_invoke_callback_take(r);   /* the work item owns the result (and so the sample) */
     return n;
 }
 HRESULT Sample::set_allocator(IMFAsyncCallback_ *cb, tt::IUnknown *state)
@@ -352,7 +285,8 @@ HRESULT Sample::set_allocator(IMFAsyncCallback_ *cb, tt::IUnknown *state)
     tt::ScopedLock l(lock_);
     if (tracked_result_) return MF_E_NOTACCEPTING;
     if (!cb) return E_INVALIDARG;
-    tracked_result_ = new AsyncResult(static_cast<IMFSample_ *>(this), cb, state);
+    HRESULT hr = tt_rtwq_create_async_result(static_cast<IMFSample_ *>(this), cb, state, &tracked_result_);
+    if (hr < 0) return hr;
     tracked_refs_ = 1 + (state == static_cast<tt::IUnknown *>(&tracked_iface_) || state == static_cast<tt::IUnknown *>(static_cast<IMFSample_ *>(this)));
     return S_OK;
 }
@@ -361,180 +295,7 @@ ULONG WINAPI TrackedIface::AddRef() { return s->AddRef(); }
 ULONG WINAPI TrackedIface::Release() { return s->Release(); }
 HRESULT WINAPI TrackedIface::SetAllocator(IMFAsyncCallback_ *cb, tt::IUnknown *state) { return s->set_allocator(cb, state); }
 
-/* ------------------------------------------------------------------ work queues allocated by the application
- * The standard queues (MFASYNC_CALLBACK_QUEUE_*) are the thread pool. MF_STANDARD_WORKQUEUE runs its items
- * one at a time in FIFO order, as the single thread of a Windows work queue does: a put on an idle queue
- * queues one drain job on the pool, which runs the items until the queue is empty (no thread per queue).
- * MF_WINDOW_WORKQUEUE is a thread of its own with a message loop (windows created in an item get their
- * messages); MF_MULTITHREADED_WORKQUEUE is the pool. MFLockWorkQueue/MFUnlockWorkQueue count; the last
- * unlock destroys the queue: pending items are released without a call, running ones are waited for
- * (except the caller's own), and later puts fail with MF_E_INVALID_WORKQUEUE. */
-enum { WQ_STANDARD = 0, WQ_WINDOW = 1, WQ_MULTITHREADED = 2 };
-struct UserQueue {
-    DWORD id;
-    int type;
-    int locks = 1;            /* under queues_lock */
-    int refs = 1;             /* the table's, each drain job's/the window thread's, each put in progress */
-    pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
-    pthread_cond_t idle = PTHREAD_COND_INITIALIZER;
-    std::deque<IMFAsyncResult_ *> items;
-    int running = 0;          /* items being called (a serial queue: 0 or 1) */
-    bool draining = false, dead = false;
-    HANDLE wake = nullptr;    /* window queues: auto-reset event */
-};
-pthread_mutex_t queues_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<UserQueue *> user_queues;
-DWORD next_queue = 0x10000;   /* private queues have bits in MFASYNC_CALLBACK_QUEUE_PRIVATE_MASK (0xFFFF0000) */
-__thread UserQueue *current_queue;   /* the queue whose item this thread runs */
-
-struct Win32 {
-    HANDLE (WINAPI *CreateEventW)(void *, BOOL, BOOL, const WCHAR *);
-    BOOL (WINAPI *SetEvent)(HANDLE);
-    BOOL (WINAPI *CloseHandle)(HANDLE);
-    DWORD (WINAPI *MsgWaitForMultipleObjectsEx)(DWORD, const HANDLE *, DWORD, DWORD, DWORD);
-    BOOL (WINAPI *PeekMessageW)(void *, void *, UINT, UINT, UINT);
-    BOOL (WINAPI *TranslateMessage)(const void *);
-    LRESULT (WINAPI *DispatchMessageW)(const void *);
-};
-const Win32 &w32()
-{
-    static const Win32 w = {
-        (decltype(Win32::CreateEventW))tt_builtin_lookup("kernel32", "CreateEventW"),
-        (decltype(Win32::SetEvent))tt_builtin_lookup("kernel32", "SetEvent"),
-        (decltype(Win32::CloseHandle))tt_builtin_lookup("kernel32", "CloseHandle"),
-        (decltype(Win32::MsgWaitForMultipleObjectsEx))tt_builtin_lookup("user32", "MsgWaitForMultipleObjectsEx"),
-        (decltype(Win32::PeekMessageW))tt_builtin_lookup("user32", "PeekMessageW"),
-        (decltype(Win32::TranslateMessage))tt_builtin_lookup("user32", "TranslateMessage"),
-        (decltype(Win32::DispatchMessageW))tt_builtin_lookup("user32", "DispatchMessageW"),
-    };
-    return w;
-}
-
-void unref_queue(UserQueue *q)
-{
-    if (__atomic_sub_fetch(&q->refs, 1, __ATOMIC_ACQ_REL)) return;
-    if (q->wake) w32().CloseHandle(q->wake);
-    pthread_cond_destroy(&q->idle);
-    delete q;
-}
-/* the queue with this id, referenced; nullptr if there is none */
-UserQueue *find_queue(DWORD id)
-{
-    tt::ScopedLock l(queues_lock);
-    for (UserQueue *q : user_queues)
-        if (q->id == id) { __atomic_add_fetch(&q->refs, 1, __ATOMIC_ACQ_REL); return q; }
-    return nullptr;
-}
-/* calls a taken item; the last unlock waits for running ones */
-void call_item(UserQueue *q, IMFAsyncResult_ *r)
-{
-    UserQueue *outer = current_queue;
-    current_queue = q;
-    invoke_result(r);
-    current_queue = outer;
-    tt::ScopedLock l(q->m);
-    q->running--;
-    if (q->dead) pthread_cond_broadcast(&q->idle);
-}
-/* a multithreaded queue's item on the pool: dropped uncalled once the queue is destroyed */
-struct MtItem { UserQueue *q; IMFAsyncResult_ *r; };
-void run_mt(void *p)
-{
-    MtItem *it = (MtItem *)p;
-    UserQueue *q = it->q;
-    IMFAsyncResult_ *r = it->r;
-    delete it;
-    bool dead;
-    {
-        tt::ScopedLock l(q->m);
-        dead = q->dead;
-        if (!dead) q->running++;
-    }
-    if (dead) r->Release(); else call_item(q, r);
-    unref_queue(q);
-}
-/* runs the queue's items one by one; false once the queue is empty or destroyed */
-bool run_one(UserQueue *q)
-{
-    IMFAsyncResult_ *r;
-    {
-        tt::ScopedLock l(q->m);
-        if (q->dead || q->items.empty()) { q->draining = false; return false; }
-        r = q->items.front();
-        q->items.pop_front();
-        q->running++;
-    }
-    call_item(q, r);
-    return true;
-}
-void drain_queue(void *p)
-{
-    UserQueue *q = (UserQueue *)p;
-    while (run_one(q)) {}
-    unref_queue(q);
-}
-void window_queue(void *p)
-{
-    UserQueue *q = (UserQueue *)p;
-    const Win32 &w = w32();
-    alignas(8) unsigned char msg[64];   /* MSG */
-    w.PeekMessageW(msg, nullptr, 0, 0, 0);   /* the thread's message queue */
-    for (;;) {
-        while (run_one(q)) {}
-        {
-            tt::ScopedLock l(q->m);
-            if (q->dead) break;
-        }
-        w.MsgWaitForMultipleObjectsEx(1, &q->wake, 0xFFFFFFFF, 0x04FF /* QS_ALLINPUT */, 4 /* MWMO_INPUTAVAILABLE */);
-        while (w.PeekMessageW(msg, nullptr, 0, 0, 1 /* PM_REMOVE */)) { w.TranslateMessage(msg); w.DispatchMessageW(msg); }
-    }
-    unref_queue(q);
-}
-
 }   /* namespace */
-
-void tt_mf_queue_work(void (*fn)(void *), void *ctx)
-{
-    typedef BOOL (WINAPI *quwi_t)(DWORD (WINAPI *)(void *), void *, ULONG);
-    static quwi_t quwi;
-    if (!quwi) quwi = (quwi_t)tt_builtin_lookup("kernel32", "QueueUserWorkItem");
-    Work *w = new Work{ fn, ctx };
-    if (!quwi || !quwi(work_thunk, w, 0)) { fn(ctx); delete w; }
-}
-
-/* queues a result, taking over the caller's reference on success */
-static HRESULT put_result(DWORD queue, IMFAsyncResult_ *r)
-{
-    if (queue <= 7 || queue == 0xFFFFFFFF) { tt_mf_queue_work(invoke_result, r); return S_OK; }
-    UserQueue *q = find_queue(queue);
-    if (!q) return MF_E_INVALID_WORKQUEUE;
-    bool start = false;
-    {
-        tt::ScopedLock l(q->m);
-        if (q->dead) { l.unlock(); unref_queue(q); return MF_E_INVALID_WORKQUEUE; }
-        if (q->type == WQ_MULTITHREADED) {   /* the pool; the job keeps the put's queue reference */
-            l.unlock();
-            tt_mf_queue_work(run_mt, new MtItem{ q, r });
-            return S_OK;
-        }
-        q->items.push_back(r);
-        if (q->type == WQ_STANDARD && !q->draining) { q->draining = start = true; __atomic_add_fetch(&q->refs, 1, __ATOMIC_ACQ_REL); }
-    }
-    if (start) tt_mf_queue_work(drain_queue, q);
-    else if (q->type == WQ_WINDOW) w32().SetEvent(q->wake);
-    unref_queue(q);
-    return S_OK;
-}
-namespace {
-/* MFInvokeCallback and fired timed items: the queue the callback's GetParameters names, else the standard one */
-void invoke_async(IMFAsyncResult_ *r)
-{
-    DWORD flags = 0, queue = 1 /* MFASYNC_CALLBACK_QUEUE_STANDARD */;
-    IMFAsyncCallback_ *cb = result_callback(r);
-    if (!cb || cb->GetParameters(&flags, &queue) < 0) queue = 1;
-    if (put_result(queue, r) < 0) put_result(1, r);   /* not a queue (any more) */
-}
-}
 
 static HRESULT create_memory_buffer(DWORD max, DWORD align, IMFMediaBuffer_ **out)
 {
@@ -572,318 +333,70 @@ static WINAPI HRESULT tt_MFCreateAlignedMemoryBuffer(DWORD max, DWORD align, IMF
 }
 static WINAPI HRESULT tt_MFCreateAsyncResult(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt::IUnknown *state, IMFAsyncResult_ **out)
 {
-    if (!out) return E_INVALIDARG;
-    *out = new AsyncResult(obj, cb, state);
-    return S_OK;
+    return tt_rtwq_create_async_result(obj, cb, state, out);
 }
-static WINAPI HRESULT tt_MFInvokeCallback(IMFAsyncResult_ *result)
-{
-    if (!result) return E_INVALIDARG;
-    if (!result_callback(result)) return E_INVALIDARG;
-    result->AddRef();
-    invoke_async(result);
-    return S_OK;
-}
-static WINAPI HRESULT tt_MFPutWorkItemEx(DWORD queue, IMFAsyncResult_ *result)
-{
-    if (!result) return E_INVALIDARG;
-    if (!result_callback(result)) return E_INVALIDARG;
-    result->AddRef();
-    HRESULT hr = put_result(queue, result);
-    if (hr < 0) result->Release();
-    return hr;
-}
-static WINAPI HRESULT tt_MFPutWorkItem(DWORD queue, IMFAsyncCallback_ *cb, tt::IUnknown *state)
-{
-    if (!cb) return E_INVALIDARG;
-    AsyncResult *r = new AsyncResult(nullptr, cb, state);
-    HRESULT hr = put_result(queue, r);
-    if (hr < 0) r->Release();
-    return hr;
-}
-static WINAPI HRESULT tt_MFPutWorkItem2(DWORD queue, LONG priority, IMFAsyncCallback_ *cb, tt::IUnknown *state) { (void)priority; return tt_MFPutWorkItem(queue, cb, state); }
-static WINAPI HRESULT tt_MFAllocateWorkQueueEx(int type, DWORD *queue)
-{
-    if (!queue) return E_INVALIDARG;
-    if (type != WQ_WINDOW && type != WQ_MULTITHREADED) type = WQ_STANDARD;
-    UserQueue *q = new UserQueue;
-    q->type = type;
-    if (type == WQ_WINDOW) {
-        q->wake = w32().CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        q->refs++;   /* the thread's */
-        if (!q->wake || !tt_mf_thread(window_queue, q)) { q->refs = 1; unref_queue(q); return E_OUTOFMEMORY; }
-    }
-    tt::ScopedLock l(queues_lock);
-    for (;;) {   /* skip ids still in use after the counter wrapped */
-        DWORD id = next_queue++;
-        if (next_queue == 0xFFFFFFFF) next_queue = 0x10000;
-        bool used = false;
-        for (UserQueue *u : user_queues) if (u->id == id) { used = true; break; }
-        if (!used) { q->id = id; break; }
-    }
-    user_queues.push_back(q);
-    *queue = q->id;
-    return S_OK;
-}
-static WINAPI HRESULT tt_MFAllocateWorkQueue(DWORD *queue) { return tt_MFAllocateWorkQueueEx(WQ_STANDARD, queue); }
-static WINAPI HRESULT tt_MFLockWorkQueue(DWORD queue)
-{
-    if (queue <= 7) return S_OK;
-    tt::ScopedLock l(queues_lock);
-    for (UserQueue *q : user_queues) if (q->id == queue) { q->locks++; return S_OK; }
-    return MF_E_INVALID_WORKQUEUE;
-}
-static WINAPI HRESULT tt_MFUnlockWorkQueue(DWORD queue)
-{
-    if (queue <= 7) return S_OK;
-    UserQueue *q = nullptr;
-    {
-        tt::ScopedLock l(queues_lock);
-        for (size_t i = 0; i < user_queues.size(); i++) {
-            if (user_queues[i]->id != queue) continue;
-            if (--user_queues[i]->locks) return S_OK;
-            q = user_queues[i];
-            user_queues.erase(user_queues.begin() + (long)i);
-            break;
-        }
-    }
-    if (!q) return MF_E_INVALID_WORKQUEUE;
-    std::deque<IMFAsyncResult_ *> dropped;
-    {
-        tt::ScopedLock l(q->m);
-        q->dead = true;
-        dropped.swap(q->items);
-        if (q->wake) w32().SetEvent(q->wake);
-    }
-    for (IMFAsyncResult_ *r : dropped) r->Release();
-    {
-        tt::ScopedLock l(q->m);
-        while (q->running > (current_queue == q ? 1 : 0)) pthread_cond_wait(&q->idle, &q->m);   /* not for itself */
-    }
-    unref_queue(q);   /* the table's */
-    return S_OK;
-}
-static WINAPI HRESULT tt_MFPutWorkItemEx2(DWORD queue, LONG priority, IMFAsyncResult_ *result) { (void)priority; return tt_MFPutWorkItemEx(queue, result); }
-
-/* ------------------------------------------------------------------ scheduled, waiting and periodic items
- * Thread-pool timers and waits, kept in a list under keys so MFCancelWorkItem can stop them. A one-shot
- * item belongs to whoever takes it off the list first: its callback (which queues the result) or the
- * cancel (which drops it; a cancelled waiting item still completes, with MF_E_OPERATION_CANCELLED). */
-typedef void (CDECL *MFPERIODICCALLBACK_)(tt::IUnknown *ctx);
-namespace {
-constexpr HRESULT MF_E_OPERATION_CANCELLED_ = (HRESULT)0xC00D36ED;
-constexpr ULONGLONG KEY_SCHEDULED = 1ull << 32, KEY_WAITING = 2ull << 32, KEY_PERIODIC = 4ull << 32;
-struct TimedItem {
-    ULONGLONG key;
-    IMFAsyncResult_ *r;      /* one-shot items */
-    void *tp;                /* PTP_TIMER or PTP_WAIT */
-    MFPERIODICCALLBACK_ cb;  /* periodic items */
-    tt::IUnknown *ctx;
-    int refs;                /* periodic items: the list's, and one per running callback (under timed_lock) */
-};
-pthread_mutex_t timed_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<TimedItem *> timed_items;
-DWORD next_timed_key;
-__thread TimedItem *periodic_running;   /* the periodic item this thread is calling: MFShutdown in it must not wait for itself */
-
-struct Tp {
-    void *(WINAPI *create_timer)(void *cb, void *ctx, void *env);
-    void (WINAPI *set_timer)(void *t, const LONGLONG *due, DWORD period, DWORD window);
-    void (WINAPI *wait_timer)(void *t, BOOL cancel);
-    void (WINAPI *close_timer)(void *t);
-    void *(WINAPI *create_wait)(void *cb, void *ctx, void *env);
-    void (WINAPI *set_wait)(void *w, HANDLE h, const LONGLONG *timeout);
-    void (WINAPI *wait_wait)(void *w, BOOL cancel);
-    void (WINAPI *close_wait)(void *w);
-};
-const Tp &tp()
-{
-    static const Tp t = {
-        (decltype(Tp::create_timer))tt_builtin_lookup("kernel32", "CreateThreadpoolTimer"),
-        (decltype(Tp::set_timer))tt_builtin_lookup("kernel32", "SetThreadpoolTimer"),
-        (decltype(Tp::wait_timer))tt_builtin_lookup("kernel32", "WaitForThreadpoolTimerCallbacks"),
-        (decltype(Tp::close_timer))tt_builtin_lookup("kernel32", "CloseThreadpoolTimer"),
-        (decltype(Tp::create_wait))tt_builtin_lookup("kernel32", "CreateThreadpoolWait"),
-        (decltype(Tp::set_wait))tt_builtin_lookup("kernel32", "SetThreadpoolWait"),
-        (decltype(Tp::wait_wait))tt_builtin_lookup("kernel32", "WaitForThreadpoolWaitCallbacks"),
-        (decltype(Tp::close_wait))tt_builtin_lookup("kernel32", "CloseThreadpoolWait"),
-    };
-    return t;
-}
-bool take_item(TimedItem *it)
-{
-    tt::ScopedLock l(timed_lock);
-    for (size_t i = 0; i < timed_items.size(); i++)
-        if (timed_items[i] == it) { timed_items.erase(timed_items.begin() + (long)i); return true; }
-    return false;
-}
-TimedItem *add_item(ULONGLONG kind, IMFAsyncResult_ *r, MFPERIODICCALLBACK_ cb, tt::IUnknown *ctx)
-{
-    TimedItem *it = new TimedItem{ 0, r, nullptr, cb, ctx, 1 };
-    if (r) r->AddRef();
-    if (ctx) ctx->AddRef();
-    tt::ScopedLock l(timed_lock);
-    it->key = kind | ++next_timed_key;
-    timed_items.push_back(it);
-    return it;
-}
-void free_item(TimedItem *it)
-{
-    if (it->r) it->r->Release();
-    if (it->ctx) it->ctx->Release();
-    delete it;
-}
-/* a one-shot item fired: queue its result unless a cancel took the item first */
-void fire_item(TimedItem *it, bool wait)
-{
-    if (!take_item(it)) return;
-    if (wait) tp().close_wait(it->tp); else tp().close_timer(it->tp);   /* asynchronous, safe in the callback */
-    IMFAsyncResult_ *r = it->r;
-    it->r = nullptr;
-    invoke_async(r);
-    free_item(it);
-}
-void release_periodic(TimedItem *it)
-{
-    {
-        tt::ScopedLock l(timed_lock);
-        if (--it->refs) return;
-    }
-    free_item(it);
-}
-WINAPI void timer_cb(void *, void *ctx, void *) { fire_item((TimedItem *)ctx, false); }
-WINAPI void wait_cb(void *, void *ctx, void *, DWORD) { fire_item((TimedItem *)ctx, true); }
-/* The timer's context is the key, not the item: a callback the pool still delivers after removal finds
-   nothing. A found item is held for the call, so removal never waits for application code. */
-WINAPI void periodic_cb(void *, void *ctx, void *)
-{
-    DWORD k = (DWORD)(uintptr_t)ctx;
-    TimedItem *it = nullptr;
-    {
-        tt::ScopedLock l(timed_lock);
-        for (TimedItem *t : timed_items)
-            if ((t->key & KEY_PERIODIC) && (DWORD)t->key == k) { it = t; it->refs++; break; }
-    }
-    if (!it) return;
-    periodic_running = it;
-    it->cb(it->ctx);
-    periodic_running = nullptr;
-    release_periodic(it);
-}
-
-HRESULT schedule(IMFAsyncResult_ *r, LONGLONG timeout_ms, ULONGLONG *key)
-{
-    TimedItem *it = add_item(KEY_SCHEDULED, r, nullptr, nullptr);
-    LONGLONG due = timeout_ms * 10000;   /* negative: relative, as Windows documents it */
-    ULONGLONG k = it->key;
-    it->tp = tp().create_timer((void *)timer_cb, it, nullptr);
-    if (!it->tp) { take_item(it); free_item(it); return E_OUTOFMEMORY; }
-    if (key) *key = k;   /* before arming: the item may be gone right after */
-    tp().set_timer(it->tp, &due, 0, 0);
-    return S_OK;
-}
-}   /* namespace */
-
-static WINAPI HRESULT tt_MFScheduleWorkItemEx(IMFAsyncResult_ *result, LONGLONG timeout, ULONGLONG *key)
-{
-    if (!result) return E_INVALIDARG;
-    if (!tt_mf_started()) return MF_E_SHUTDOWN;
-    return schedule(result, timeout, key);
-}
-static WINAPI HRESULT tt_MFScheduleWorkItem(IMFAsyncCallback_ *cb, tt::IUnknown *state, LONGLONG timeout, ULONGLONG *key)
-{
-    if (!cb) return E_INVALIDARG;
-    if (!tt_mf_started()) return MF_E_SHUTDOWN;
-    IMFAsyncResult_ *r = new AsyncResult(nullptr, cb, state);
-    HRESULT hr = schedule(r, timeout, key);
-    r->Release();
-    return hr;
-}
-static WINAPI HRESULT tt_MFPutWaitingWorkItem(HANDLE event, LONG priority, IMFAsyncResult_ *result, ULONGLONG *key)
-{
-    (void)priority;
-    if (!result || !event) return E_INVALIDARG;
-    if (!tt_mf_started()) return MF_E_SHUTDOWN;
-    TimedItem *it = add_item(KEY_WAITING, result, nullptr, nullptr);
-    ULONGLONG k = it->key;
-    it->tp = tp().create_wait((void *)wait_cb, it, nullptr);
-    if (!it->tp) { take_item(it); free_item(it); return E_OUTOFMEMORY; }
-    if (key) *key = k;
-    tp().set_wait(it->tp, event, nullptr);
-    return S_OK;
-}
-/* Stops an item taken off the list. One-shot items wait for their pool callback, which runs no
-   application code. A periodic item does not wait for a running callback (it holds its own reference),
-   except at shutdown, where none may run after MFShutdown returns unless it is the caller itself. */
-static void stop_item(TimedItem *it, bool shutdown)
-{
-    if (it->key & KEY_WAITING) {
-        tp().set_wait(it->tp, nullptr, nullptr);
-        tp().wait_wait(it->tp, TRUE);
-        tp().close_wait(it->tp);
-        return;
-    }
-    tp().set_timer(it->tp, nullptr, 0, 0);
-    if (!(it->key & KEY_PERIODIC) || (shutdown && periodic_running != it)) tp().wait_timer(it->tp, TRUE);
-    tp().close_timer(it->tp);
-}
-static void drop_item(TimedItem *it)
-{
-    if (it->key & KEY_PERIODIC) release_periodic(it); else free_item(it);
-}
-static HRESULT cancel_item(bool (*match)(const TimedItem *, ULONGLONG), ULONGLONG key)
-{
-    TimedItem *it = nullptr;
-    {
-        tt::ScopedLock l(timed_lock);
-        for (size_t i = 0; i < timed_items.size(); i++)
-            if (match(timed_items[i], key)) { it = timed_items[i]; timed_items.erase(timed_items.begin() + (long)i); break; }
-    }
-    if (!it) return MF_E_NOT_FOUND;
-    stop_item(it, false);
-    if (it->key & KEY_WAITING) {   /* a cancelled wait still completes */
-        IMFAsyncResult_ *r = it->r;
-        it->r = nullptr;
-        r->SetStatus(MF_E_OPERATION_CANCELLED_);
-        invoke_async(r);
-    }
-    drop_item(it);
-    return S_OK;
-}
-/* the last MFShutdown: pending items are dropped without a callback, as Windows and Wine do */
-void tt_mf_cancel_timed_items(void)
-{
-    std::vector<TimedItem *> all;
-    {
-        tt::ScopedLock l(timed_lock);
-        all.swap(timed_items);
-    }
-    for (TimedItem *it : all) { stop_item(it, true); drop_item(it); }
-}
-static WINAPI HRESULT tt_MFCancelWorkItem(ULONGLONG key)
-{
-    if (!tt_mf_started()) return MF_E_SHUTDOWN;
-    return cancel_item([](const TimedItem *it, ULONGLONG k) { return it->key == k && !(k & KEY_PERIODIC); }, key);
-}
-static WINAPI HRESULT tt_MFAddPeriodicCallback(MFPERIODICCALLBACK_ cb, tt::IUnknown *ctx, DWORD *key)
-{
-    if (!cb) return E_INVALIDARG;
-    if (!tt_mf_started()) return MF_E_SHUTDOWN;
-    TimedItem *it = add_item(KEY_PERIODIC, nullptr, cb, ctx);
-    DWORD k = (DWORD)it->key;
-    it->tp = tp().create_timer((void *)periodic_cb, (void *)(uintptr_t)k, nullptr);
-    if (!it->tp) { take_item(it); release_periodic(it); return E_OUTOFMEMORY; }
-    if (key) *key = k;
-    LONGLONG due = -10 * 10000;
-    tp().set_timer(it->tp, &due, 10, 0);   /* MFGetTimerPeriodicity */
-    return S_OK;
-}
-static WINAPI HRESULT tt_MFRemovePeriodicCallback(DWORD key)
-{
-    if (!tt_mf_started()) return MF_E_SHUTDOWN;
-    return cancel_item([](const TimedItem *it, ULONGLONG k) { return (it->key & KEY_PERIODIC) && (DWORD)it->key == (DWORD)k; }, key);
-}
+static WINAPI HRESULT tt_MFInvokeCallback(IMFAsyncResult_ *result) { return tt_rtwq_invoke_callback(result); }
+static WINAPI HRESULT tt_MFPutWorkItemEx(DWORD queue, IMFAsyncResult_ *result) { return tt_rtwq_put_work_item(queue, 0, result); }
+static WINAPI HRESULT tt_MFPutWorkItemEx2(DWORD queue, LONG priority, IMFAsyncResult_ *result) { return tt_rtwq_put_work_item(queue, priority, result); }
+static WINAPI HRESULT tt_MFPutWorkItem(DWORD queue, IMFAsyncCallback_ *cb, tt::IUnknown *state) { return tt_rtwq_put_work_item_cb(queue, 0, cb, state); }
+static WINAPI HRESULT tt_MFPutWorkItem2(DWORD queue, LONG priority, IMFAsyncCallback_ *cb, tt::IUnknown *state) { return tt_rtwq_put_work_item_cb(queue, priority, cb, state); }
+static WINAPI HRESULT tt_MFAllocateWorkQueueEx(int type, DWORD *queue) { return tt_rtwq_allocate_work_queue(type, queue); }
+static WINAPI HRESULT tt_MFAllocateWorkQueue(DWORD *queue) { return tt_rtwq_allocate_work_queue(0, queue); }
+static WINAPI HRESULT tt_MFAllocateSerialWorkQueue(DWORD target_queue, DWORD *queue) { return tt_rtwq_allocate_serial_work_queue(target_queue, queue); }
+static WINAPI HRESULT tt_MFLockWorkQueue(DWORD queue) { return tt_rtwq_lock_work_queue(queue); }
+static WINAPI HRESULT tt_MFUnlockWorkQueue(DWORD queue) { return tt_rtwq_unlock_work_queue(queue); }
+static WINAPI HRESULT tt_MFLockSharedWorkQueue(const WCHAR *usageclass, LONG priority, DWORD *taskid, DWORD *queue) { return tt_rtwq_lock_shared_work_queue(usageclass, priority, taskid, queue); }
+static WINAPI HRESULT tt_MFJoinWorkQueue(DWORD queue, HANDLE hFile, HANDLE *cookie) { return tt_rtwq_join_work_queue(queue, hFile, cookie); }
+static WINAPI HRESULT tt_MFUnjoinWorkQueue(DWORD queue, HANDLE cookie) { return tt_rtwq_unjoin_work_queue(queue, cookie); }
+static WINAPI HRESULT tt_MFBeginRegisterWorkQueueWithMMCSS(DWORD queue, const WCHAR *usage_class, DWORD taskid, IMFAsyncCallback_ *cb, tt::IUnknown *state) { return tt_rtwq_begin_register_work_queue_with_mmcss(queue, usage_class, taskid, 0, cb, state); }
+static WINAPI HRESULT tt_MFBeginRegisterWorkQueueWithMMCSSEx(DWORD queue, const WCHAR *usage_class, DWORD taskid, LONG priority, IMFAsyncCallback_ *cb, tt::IUnknown *state) { return tt_rtwq_begin_register_work_queue_with_mmcss(queue, usage_class, taskid, priority, cb, state); }
+static WINAPI HRESULT tt_MFEndRegisterWorkQueueWithMMCSS(IMFAsyncResult_ *result, DWORD *taskid) { return tt_rtwq_end_register_work_queue_with_mmcss(result, taskid); }
+static WINAPI HRESULT tt_MFBeginUnregisterWorkQueueWithMMCSS(DWORD queue, IMFAsyncCallback_ *cb, tt::IUnknown *state) { return tt_rtwq_begin_unregister_work_queue_with_mmcss(queue, cb, state); }
+static WINAPI HRESULT tt_MFEndUnregisterWorkQueueWithMMCSS(IMFAsyncResult_ *result) { return tt_rtwq_end_unregister_work_queue_with_mmcss(result); }
+static WINAPI HRESULT tt_MFGetWorkQueueMMCSSClass(DWORD queue, WCHAR *mmcss_class, DWORD *length) { return tt_rtwq_get_work_queue_mmcss_class(queue, mmcss_class, length); }
+static WINAPI HRESULT tt_MFGetWorkQueueMMCSSPriority(DWORD queue, LONG *priority) { return tt_rtwq_get_work_queue_mmcss_priority(queue, priority); }
+static WINAPI HRESULT tt_MFGetWorkQueueMMCSSTaskId(DWORD queue, DWORD *taskid) { return tt_rtwq_get_work_queue_mmcss_task_id(queue, taskid); }
+static WINAPI HRESULT tt_MFRegisterPlatformWithMMCSS(const WCHAR *usage_class, DWORD *taskid, LONG priority) { return tt_rtwq_register_platform_with_mmcss(usage_class, taskid, priority); }
+static WINAPI HRESULT tt_MFUnregisterPlatformFromMMCSS(void) { return tt_rtwq_unregister_platform_from_mmcss(); }
+static WINAPI HRESULT tt_MFScheduleWorkItemEx(IMFAsyncResult_ *result, LONGLONG timeout, ULONGLONG *key) { return tt_rtwq_schedule_work_item(result, timeout, key); }
+static WINAPI HRESULT tt_MFScheduleWorkItem(IMFAsyncCallback_ *cb, tt::IUnknown *state, LONGLONG timeout, ULONGLONG *key) { return tt_rtwq_schedule_work_item_cb(cb, state, timeout, key); }
+static WINAPI HRESULT tt_MFPutWaitingWorkItem(HANDLE event, LONG priority, IMFAsyncResult_ *result, ULONGLONG *key) { return tt_rtwq_put_waiting_work_item(event, priority, result, key); }
+static WINAPI HRESULT tt_MFCancelWorkItem(ULONGLONG key) { return tt_rtwq_cancel_work_item(key); }
+static WINAPI HRESULT tt_MFAddPeriodicCallback(MFPERIODICCALLBACK_ cb, tt::IUnknown *ctx, DWORD *key) { return tt_rtwq_add_periodic_callback_cdecl(cb, ctx, key); }
+static WINAPI HRESULT tt_MFRemovePeriodicCallback(DWORD key) { return tt_rtwq_remove_periodic_callback(key); }
 static WINAPI HRESULT tt_MFGetTimerPeriodicity(DWORD *period) { if (!period) return E_POINTER; *period = 10; return S_OK; }
+
+static WINAPI HRESULT tt_MFCreatePathFromURL(const WCHAR *url, WCHAR **ret_path)
+{
+    if (ret_path) *ret_path = nullptr;
+    if (!url || !ret_path) return E_POINTER;
+    typedef HRESULT (WINAPI *pcfu_t)(const WCHAR *, WCHAR *, DWORD *, DWORD);
+    typedef void *(WINAPI *alloc_t)(SIZE_T);
+    static const pcfu_t pcfu = (pcfu_t)tt_builtin_lookup("shlwapi", "PathCreateFromUrlW");
+    static const alloc_t co_alloc = (alloc_t)tt_builtin_lookup("ole32", "CoTaskMemAlloc");
+    if (!pcfu || !co_alloc) return E_FAIL;
+    DWORD len = 0;
+    WCHAR stack_buf[512];
+    len = (DWORD)(sizeof stack_buf / sizeof stack_buf[0]);
+    HRESULT hr = pcfu(url, stack_buf, &len, 0);
+    if (hr == E_POINTER && len > 0) {
+        std::vector<WCHAR> big(len + 1);
+        DWORD cap = len + 1;
+        hr = pcfu(url, big.data(), &cap, 0);
+        if (hr < 0) return hr;
+        WCHAR *out = (WCHAR *)co_alloc((cap + 1) * sizeof(WCHAR));
+        if (!out) return E_OUTOFMEMORY;
+        memcpy(out, big.data(), (cap + 1) * sizeof(WCHAR));
+        *ret_path = out;
+        return S_OK;
+    }
+    if (hr < 0) return hr;
+    WCHAR *out = (WCHAR *)co_alloc((len + 1) * sizeof(WCHAR));
+    if (!out) return E_OUTOFMEMORY;
+    memcpy(out, stack_buf, (len + 1) * sizeof(WCHAR));
+    *ret_path = out;
+    return S_OK;
+}
 
 /* ================================================================== events */
 
@@ -904,15 +417,15 @@ class EventQueue final : public tt::Com<EventQueue, IMFMediaEventQueue_> {
     pthread_mutex_t m_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t c_ = PTHREAD_COND_INITIALIZER;
     std::vector<IMFMediaEvent_ *> events_;
-    AsyncResult *waiting_ = nullptr;   /* a BeginGetEvent that has no event yet */
+    IMFAsyncResult_ *waiting_ = nullptr;   /* a BeginGetEvent that has no event yet */
     bool shutdown_ = false;
     /* hand the first event to the pending BeginGetEvent (lock held); returns the result to invoke */
-    AsyncResult *complete_locked()
+    IMFAsyncResult_ *complete_locked()
     {
         if (!waiting_ || events_.empty()) return nullptr;
-        AsyncResult *r = waiting_;
+        IMFAsyncResult_ *r = waiting_;
         waiting_ = nullptr;
-        r->object = events_.front();   /* the reference moves into the result */
+        tt_rtwq_set_async_object_take(r, events_.front());   /* the reference moves into the result */
         events_.erase(events_.begin());
         return r;
     }
@@ -938,15 +451,15 @@ public:
     HRESULT WINAPI BeginGetEvent(IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
         if (!cb) return E_INVALIDARG;
-        AsyncResult *r;
+        IMFAsyncResult_ *r;
         {
             tt::ScopedLock l(m_);
             if (shutdown_) return MF_E_SHUTDOWN;
             if (waiting_) return MF_E_MULTIPLE_BEGIN;
-            waiting_ = new AsyncResult(nullptr, cb, state);
+            tt_rtwq_create_async_result(nullptr, cb, state, &waiting_);
             r = complete_locked();
         }
-        if (r) invoke_async(r);
+        if (r) tt_rtwq_invoke_callback_take(r);
         return S_OK;
     }
     HRESULT WINAPI EndGetEvent(IMFAsyncResult_ *result, IMFMediaEvent_ **ev) override
@@ -962,7 +475,7 @@ public:
     HRESULT WINAPI QueueEvent(IMFMediaEvent_ *ev) override
     {
         if (!ev) return E_POINTER;
-        AsyncResult *r;
+        IMFAsyncResult_ *r;
         {
             tt::ScopedLock l(m_);
             if (shutdown_) return MF_E_SHUTDOWN;
@@ -971,7 +484,7 @@ public:
             pthread_cond_broadcast(&c_);
             r = complete_locked();
         }
-        if (r) invoke_async(r);
+        if (r) tt_rtwq_invoke_callback_take(r);
         return S_OK;
     }
     HRESULT WINAPI QueueEventParamVar(MediaEventType type, const GUID &ext, HRESULT status, const PROPVARIANT *value) override
@@ -991,7 +504,7 @@ public:
     }
     HRESULT WINAPI Shutdown() override
     {
-        AsyncResult *r = nullptr;
+        IMFAsyncResult_ *r = nullptr;
         std::vector<IMFMediaEvent_ *> drop;
         {
             tt::ScopedLock l(m_);
@@ -1002,7 +515,7 @@ public:
             pthread_cond_broadcast(&c_);
         }
         for (auto *e : drop) e->Release();
-        if (r) { r->status = MF_E_SHUTDOWN; invoke_async(r); }
+        if (r) { r->SetStatus(MF_E_SHUTDOWN); tt_rtwq_invoke_callback_take(r); }
         return S_OK;
     }
 };
@@ -1029,9 +542,10 @@ HRESULT tt_mf_create_async_result(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt::
 HRESULT tt_mf_invoke(IMFAsyncResult_ *r) { return tt_MFInvokeCallback(r); }
 
 namespace {
+struct ThreadWork { void (*fn)(void *); void *ctx; };
 WINAPI DWORD thread_thunk(void *p)
 {
-    Work *w = (Work *)p;
+    ThreadWork *w = (ThreadWork *)p;
     w->fn(w->ctx);
     delete w;
     return 0;
@@ -1041,9 +555,9 @@ bool tt_mf_thread(void (*fn)(void *), void *ctx)
 {
     typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
-    static ct_t ct; static ch_t ch;
-    if (!ct) { ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle"); ct = (ct_t)tt_builtin_lookup("kernel32", "CreateThread"); }
-    Work *w = new Work{ fn, ctx };
+    static const ct_t ct = (ct_t)tt_builtin_lookup("kernel32", "CreateThread");
+    static const ch_t ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    ThreadWork *w = new ThreadWork{ fn, ctx };
     HANDLE h = ct ? ct(nullptr, 0, thread_thunk, w, 0, nullptr) : nullptr;
     if (!h) { delete w; return false; }
     ch(h);
@@ -1758,9 +1272,15 @@ static WINAPI HRESULT tt_PropVariantToBoolean(const PROPVARIANT *p, BOOL *out)
 TT_EXPORTS("mfplat", mfplat,
     TT_X(MFStartup), TT_X(MFShutdown), TT_X(MFLockPlatform), TT_X(MFUnlockPlatform), TT_X(MFCreateAttributes), TT_X(MFCreateMediaType),
     TT_X(MFCreateSample), TT_X(MFCreateTrackedSample), TT_X(MFCreateMemoryBuffer), TT_X(MFCreateAlignedMemoryBuffer), TT_X(MFCreateAsyncResult), TT_X(MFInvokeCallback),
-    TT_X(MFPutWorkItem), TT_X(MFPutWorkItem2), TT_X(MFPutWorkItemEx), TT_X(MFAllocateWorkQueue), TT_X(MFAllocateWorkQueueEx),
-    TT_X(MFUnlockWorkQueue), TT_X(MFLockWorkQueue), TT_X(MFPutWorkItemEx2), TT_X(MFScheduleWorkItem), TT_X(MFScheduleWorkItemEx),
-    TT_X(MFPutWaitingWorkItem), TT_X(MFCancelWorkItem), TT_X(MFAddPeriodicCallback), TT_X(MFRemovePeriodicCallback), TT_X(MFGetTimerPeriodicity), TT_X(MFCreateMediaEvent), TT_X(MFCreateEventQueue),
+    TT_X(MFPutWorkItem), TT_X(MFPutWorkItem2), TT_X(MFPutWorkItemEx), TT_X(MFAllocateWorkQueue), TT_X(MFAllocateWorkQueueEx), TT_X(MFAllocateSerialWorkQueue),
+    TT_X(MFUnlockWorkQueue), TT_X(MFLockWorkQueue), TT_X(MFLockSharedWorkQueue), TT_X(MFJoinWorkQueue), TT_X(MFUnjoinWorkQueue),
+    TT_X(MFBeginRegisterWorkQueueWithMMCSS), TT_X(MFBeginRegisterWorkQueueWithMMCSSEx), TT_X(MFEndRegisterWorkQueueWithMMCSS),
+    TT_X(MFBeginUnregisterWorkQueueWithMMCSS), TT_X(MFEndUnregisterWorkQueueWithMMCSS),
+    TT_X(MFGetWorkQueueMMCSSClass), TT_X(MFGetWorkQueueMMCSSPriority), TT_X(MFGetWorkQueueMMCSSTaskId),
+    TT_X(MFRegisterPlatformWithMMCSS), TT_X(MFUnregisterPlatformFromMMCSS),
+    TT_X(MFPutWorkItemEx2), TT_X(MFScheduleWorkItem), TT_X(MFScheduleWorkItemEx),
+    TT_X(MFPutWaitingWorkItem), TT_X(MFCancelWorkItem), TT_X(MFAddPeriodicCallback), TT_X(MFRemovePeriodicCallback), TT_X(MFGetTimerPeriodicity),
+    TT_X(MFCreatePathFromURL), TT_X(MFCreateMediaEvent), TT_X(MFCreateEventQueue),
     TT_X(MFInitMediaTypeFromWaveFormatEx), TT_X(MFCreateWaveFormatExFromMFMediaType), TT_X(MFTRegister), TT_X(MFTUnregister),
     TT_X(MFCreateLegacyMediaBufferOnMFMediaBuffer), TT_X(MFCreateMediaBufferWrapper),
     TT_X(MFSerializeAttributesToStream), TT_X(MFDeserializeAttributesFromStream), TT_X(MFCreateCollection))

@@ -181,11 +181,21 @@ HRESULT end_count(IMFAsyncResult_ *r, ULONG *n)
     return r->GetStatus();
 }
 
+class StreamAttrs final : public Attributes<StreamAttrs, IMFAttributes_> {
+    tt::IUnknown *owner_;
+public:
+    explicit StreamAttrs(tt::IUnknown *owner) : owner_(owner) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+    ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+    ULONG WINAPI Release() override { return owner_->Release(); }
+};
+
 class FileStream final : public tt::Com<FileStream, IMFByteStream_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     int fd_;
     DWORD access_;
     QWORD pos_ = 0;
+    StreamAttrs attrs_{ this };
     HRESULT complete(HRESULT hr, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state)
     {
         ByteCount *c = new ByteCount(n);
@@ -200,7 +210,11 @@ class FileStream final : public tt::Com<FileStream, IMFByteStream_> {
 public:
     FileStream(int fd, DWORD access) : fd_(fd), access_(access) {}
     ~FileStream() { if (fd_ >= 0) close(fd_); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFByteStream }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (out && iid == IID_IMFAttributes) { *out = static_cast<IMFAttributes_ *>(&attrs_); AddRef(); return S_OK; }
+        return qi(iid, out, { &IID_IMFByteStream });
+    }
     HRESULT WINAPI GetCapabilities(DWORD *caps) override
     {
         if (!caps) return E_POINTER;
@@ -338,6 +352,7 @@ class StreamByteStream final : public tt::Com<StreamByteStream, IMFByteStream_> 
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     IStream_ *s_;
     QWORD pos_ = 0;
+    StreamAttrs attrs_{ this };
     HRESULT complete(HRESULT hr, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state)
     {
         ByteCount *c = new ByteCount(n);
@@ -353,7 +368,11 @@ class StreamByteStream final : public tt::Com<StreamByteStream, IMFByteStream_> 
 public:
     explicit StreamByteStream(IStream_ *s) : s_(s) { s->AddRef(); s->Seek(0, 0, nullptr); }
     ~StreamByteStream() { s_->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFByteStream }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (out && iid == IID_IMFAttributes) { *out = static_cast<IMFAttributes_ *>(&attrs_); AddRef(); return S_OK; }
+        return qi(iid, out, { &IID_IMFByteStream });
+    }
     HRESULT WINAPI GetCapabilities(DWORD *caps) override
     {
         if (!caps) return E_POINTER;
@@ -913,6 +932,236 @@ bool tt_mf_source_origin(tt::IUnknown *, char **url, IMFByteStream_ **bs) { *url
 /* ================================================================== the source resolver */
 
 namespace {
+constexpr DWORD RES_DISABLE_LOCAL_PLUGINS = 0x40;
+
+struct LocalSchemeHandler {
+    std::vector<WCHAR> scheme;   /* normalized without trailing ':' */
+    IMFActivate_ *activate;
+};
+struct LocalByteStreamHandler {
+    std::vector<WCHAR> ext;      /* e.g. ".foo" (may be empty) */
+    std::vector<WCHAR> mime;     /* e.g. "video/x-foo" (may be empty) */
+    IMFActivate_ *activate;
+};
+pthread_mutex_t local_handlers_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<LocalSchemeHandler> local_scheme_handlers;
+std::vector<LocalByteStreamHandler> local_bytestream_handlers;
+
+WCHAR w_lower(WCHAR c) { return (c >= 'A' && c <= 'Z') ? (WCHAR)(c + 32) : c; }
+bool wstr_ieq(const WCHAR *a, size_t alen, const WCHAR *b, size_t blen)
+{
+    if (alen != blen) return false;
+    for (size_t i = 0; i < alen; i++) if (w_lower(a[i]) != w_lower(b[i])) return false;
+    return true;
+}
+std::vector<WCHAR> copy_wvec(const WCHAR *s, bool strip_trailing_colon)
+{
+    if (!s) return {};
+    size_t n = tt_wcslen(s);
+    if (strip_trailing_colon && n > 0 && s[n - 1] == ':') n--;
+    return std::vector<WCHAR>(s, s + n);
+}
+
+class SyncResolveCallback final : public tt::Com<SyncResolveCallback, IMFAsyncCallback_> {
+    pthread_mutex_t m_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t c_ = PTHREAD_COND_INITIALIZER;
+    IMFAsyncResult_ *res_ = nullptr;
+    bool done_ = false;
+public:
+    ~SyncResolveCallback()
+    {
+        if (res_) res_->Release();
+        pthread_cond_destroy(&c_);
+        pthread_mutex_destroy(&m_);
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAsyncCallback }); }
+    HRESULT WINAPI GetParameters(DWORD *flags, DWORD *queue) override { (void)flags; (void)queue; return E_NOTIMPL; }
+    HRESULT WINAPI Invoke(IMFAsyncResult_ *r) override
+    {
+        tt::ScopedLock l(m_);
+        if (r) r->AddRef();
+        res_ = r;
+        done_ = true;
+        pthread_cond_broadcast(&c_);
+        return S_OK;
+    }
+    IMFAsyncResult_ *wait()
+    {
+        tt::ScopedLock l(m_);
+        while (!done_) pthread_cond_wait(&c_, &m_);
+        IMFAsyncResult_ *r = res_;
+        res_ = nullptr;
+        return r;
+    }
+};
+
+/* Extract URL scheme (without trailing ':'); returns false for Windows drive paths like "C:\foo". */
+bool extract_url_scheme(const WCHAR *url, const WCHAR **start, size_t *len)
+{
+    if (!url || !*url) return false;
+    if (((url[0] >= 'A' && url[0] <= 'Z') || (url[0] >= 'a' && url[0] <= 'z')) && url[1] == ':') return false;
+    const WCHAR *p = url;
+    while (*p && *p != ':' && *p != '/' && *p != '\\') p++;
+    if (*p != ':' || p == url) return false;
+    *start = url;
+    *len = (size_t)(p - url);
+    return true;
+}
+
+bool extract_url_ext(const WCHAR *url, const WCHAR **ext, size_t *len)
+{
+    if (!url || !*url) return false;
+    const WCHAR *end = url;
+    while (*end && *end != '?' && *end != '#') end++;
+    const WCHAR *dot = nullptr;
+    for (const WCHAR *p = end; p > url; p--) {
+        WCHAR c = p[-1];
+        if (c == '/' || c == '\\' || c == ':') break;
+        if (c == '.') { dot = p - 1; break; }
+    }
+    if (!dot || dot + 1 >= end) return false;
+    *ext = dot;
+    *len = (size_t)(end - dot);
+    return true;
+}
+
+bool has_local_bsh_for_url(const WCHAR *url)
+{
+    const WCHAR *ext = nullptr;
+    size_t elen = 0;
+    if (!extract_url_ext(url, &ext, &elen)) return false;
+    tt::ScopedLock l(local_handlers_lock);
+    for (const auto &h : local_bytestream_handlers) {
+        if (h.ext.empty()) continue;
+        if (wstr_ieq(h.ext.data(), h.ext.size(), ext, elen)) return true;
+        if (elen > 1 && h.ext[0] != '.' && wstr_ieq(h.ext.data(), h.ext.size(), ext + 1, elen - 1)) return true;
+    }
+    return false;
+}
+
+HRESULT try_local_bytestream_handlers(IMFByteStream_ *bs, const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *type, tt::IUnknown **out)
+{
+    if (flags & RES_DISABLE_LOCAL_PLUGINS) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+    const WCHAR *ext = nullptr;
+    size_t elen = 0;
+    extract_url_ext(url, &ext, &elen);
+
+    std::vector<WCHAR> mime;
+    IMFAttributes_ *attrs = nullptr;
+    if (bs->QueryInterface(IID_IMFAttributes, (void **)&attrs) >= 0 && attrs) {
+        UINT mlen = 0;
+        if (attrs->GetStringLength(MF_BYTESTREAM_CONTENT_TYPE, &mlen) >= 0 && mlen > 0 && mlen < 512) {
+            mime.resize(mlen + 1);
+            UINT got = 0;
+            if (attrs->GetString(MF_BYTESTREAM_CONTENT_TYPE, mime.data(), mlen + 1, &got) >= 0) mime.resize(got);
+            else mime.clear();
+        }
+        attrs->Release();
+    }
+
+    std::vector<IMFActivate_ *> matches;
+    {
+        tt::ScopedLock l(local_handlers_lock);
+        for (size_t i = local_bytestream_handlers.size(); i-- > 0;) {
+            const auto &h = local_bytestream_handlers[i];
+            bool ok = false;
+            if (!mime.empty() && !h.mime.empty() && wstr_ieq(h.mime.data(), h.mime.size(), mime.data(), mime.size())) ok = true;
+            if (!ok && ext && !h.ext.empty()) {
+                if (wstr_ieq(h.ext.data(), h.ext.size(), ext, elen)) ok = true;
+                else if (elen > 1 && h.ext[0] != '.' && wstr_ieq(h.ext.data(), h.ext.size(), ext + 1, elen - 1)) ok = true;
+            }
+            if (ok) { h.activate->AddRef(); matches.push_back(h.activate); }
+        }
+    }
+
+    HRESULT hr = MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+    for (IMFActivate_ *act : matches) {
+        if (hr < 0) {
+            IMFByteStreamHandler_ *h = nullptr;
+            if (act->ActivateObject(IID_IMFByteStreamHandler, (void **)&h) >= 0 && h) {
+                SyncResolveCallback *cb = new SyncResolveCallback;
+                tt::IUnknown *cancel = nullptr;
+                HRESULT bhr = h->BeginCreateObject(bs, url, flags, props, &cancel, cb, nullptr);
+                if (bhr >= 0) {
+                    IMFAsyncResult_ *res = cb->wait();
+                    if (res) {
+                        hr = h->EndCreateObject(res, type, out);
+                        res->Release();
+                    }
+                }
+                if (cancel) cancel->Release();
+                cb->Release();
+                h->Release();
+            }
+        }
+        act->Release();
+    }
+    return hr;
+}
+
+HRESULT resolve_bytestream(IMFByteStream_ *bs, const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *type, tt::IUnknown **out);
+
+HRESULT try_local_scheme_handlers(const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *type, tt::IUnknown **out)
+{
+    if (flags & RES_DISABLE_LOCAL_PLUGINS) return MF_E_UNSUPPORTED_SCHEME;
+    const WCHAR *scheme = nullptr;
+    size_t slen = 0;
+    if (!extract_url_scheme(url, &scheme, &slen)) return MF_E_UNSUPPORTED_SCHEME;
+
+    std::vector<IMFActivate_ *> matches;
+    {
+        tt::ScopedLock l(local_handlers_lock);
+        for (size_t i = local_scheme_handlers.size(); i-- > 0;) {
+            const auto &h = local_scheme_handlers[i];
+            if (wstr_ieq(h.scheme.data(), h.scheme.size(), scheme, slen)) {
+                h.activate->AddRef();
+                matches.push_back(h.activate);
+            }
+        }
+    }
+
+    HRESULT hr = MF_E_UNSUPPORTED_SCHEME;
+    for (IMFActivate_ *act : matches) {
+        if (hr < 0) {
+            IMFSchemeHandler_ *sh = nullptr;
+            if (act->ActivateObject(IID_IMFSchemeHandler, (void **)&sh) >= 0 && sh) {
+                SyncResolveCallback *cb = new SyncResolveCallback;
+                tt::IUnknown *cancel = nullptr;
+                HRESULT bhr = sh->BeginCreateObject(url, flags, props, &cancel, cb, nullptr);
+                if (bhr >= 0) {
+                    IMFAsyncResult_ *res = cb->wait();
+                    if (res) {
+                        DWORD otype = OBJ_INVALID;
+                        tt::IUnknown *obj = nullptr;
+                        hr = sh->EndCreateObject(res, &otype, &obj);
+                        res->Release();
+                        if (hr >= 0) {
+                            if ((flags & RES_MEDIASOURCE) && otype == OBJ_BYTESTREAM && obj) {
+                                IMFByteStream_ *bs = nullptr;
+                                if (obj->QueryInterface(IID_IMFByteStream, (void **)&bs) >= 0 && bs) {
+                                    hr = resolve_bytestream(bs, url, flags, props, type, out);
+                                    bs->Release();
+                                } else {
+                                    hr = MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+                                }
+                                obj->Release();
+                            } else {
+                                *type = otype;
+                                *out = obj;
+                            }
+                        }
+                    }
+                }
+                if (cancel) cancel->Release();
+                cb->Release();
+                sh->Release();
+            }
+        }
+        act->Release();
+    }
+    return hr;
+}
+
 struct IResolverResult : tt::IUnknown { DWORD type; tt::IUnknown *object; bool cancelled; };
 class ResolverResult final : public tt::Com<ResolverResult, IResolverResult> {
 public:
@@ -921,10 +1170,12 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_TtResolverResult }); }
 };
 
-HRESULT resolve_url(const WCHAR *url, DWORD flags, DWORD *type, tt::IUnknown **out)
+HRESULT resolve_url(const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *type, tt::IUnknown **out)
 {
     if ((flags & RES_MEDIASOURCE) && (flags & RES_BYTESTREAM)) return MF_E_SOURCERESOLVER_MUTUALLY_EXCLUSIVE_FLAGS;
     if (!(flags & (RES_MEDIASOURCE | RES_BYTESTREAM))) return E_INVALIDARG;
+    HRESULT lhr = try_local_scheme_handlers(url, flags, props, type, out);
+    if (lhr >= 0) return lhr;
     char *u = tt_mf_unix_url(url);
     const char *scheme_end = strstr(u, "://");
     bool network = scheme_end && strncmp(u, "file://", 7);
@@ -940,6 +1191,14 @@ HRESULT resolve_url(const WCHAR *url, DWORD flags, DWORD *type, tt::IUnknown **o
         hr = open_file(u, (flags & 0x20000 /* MF_RESOLUTION_WRITE */) ? 3 : 1, 0, &bs);
         if (hr >= 0) { *type = OBJ_BYTESTREAM; *out = bs; }
     } else {
+        if (!network && !(flags & RES_DISABLE_LOCAL_PLUGINS) && has_local_bsh_for_url(url)) {
+            IMFByteStream_ *bs = nullptr;
+            if (open_file(u, 1, 0, &bs) >= 0 && bs) {
+                hr = try_local_bytestream_handlers(bs, url, flags, props, type, out);
+                bs->Release();
+                if (hr >= 0) { free(u); return hr; }
+            }
+        }
         IMFMediaSource_ *src = nullptr;
         if (!network && access(u, F_OK) < 0) hr = (HRESULT)0x80070002;
         else hr = create_source(u, nullptr, &src);
@@ -948,12 +1207,15 @@ HRESULT resolve_url(const WCHAR *url, DWORD flags, DWORD *type, tt::IUnknown **o
     free(u);
     return hr;
 }
-HRESULT resolve_bytestream(IMFByteStream_ *bs, DWORD flags, DWORD *type, tt::IUnknown **out)
+HRESULT resolve_bytestream(IMFByteStream_ *bs, const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *type, tt::IUnknown **out)
 {
     if ((flags & RES_MEDIASOURCE) && (flags & RES_BYTESTREAM)) return MF_E_SOURCERESOLVER_MUTUALLY_EXCLUSIVE_FLAGS;
     if (!(flags & RES_MEDIASOURCE)) return E_INVALIDARG;
     QWORD pos = 0;
     bs->GetCurrentPosition(&pos);
+    HRESULT lhr = try_local_bytestream_handlers(bs, url, flags, props, type, out);
+    if (lhr >= 0) return lhr;
+    bs->SetCurrentPosition(pos);
     IMFMediaSource_ *src = nullptr;
     HRESULT hr = create_source(nullptr, bs, &src);
     if (hr < 0) { bs->SetCurrentPosition(pos); return hr; }
@@ -962,13 +1224,13 @@ HRESULT resolve_bytestream(IMFByteStream_ *bs, DWORD flags, DWORD *type, tt::IUn
 }
 
 class SourceResolver final : public tt::Com<SourceResolver, IMFSourceResolver_> {
-    struct Job { SourceResolver *self; WCHAR *url; IMFByteStream_ *bs; DWORD flags; ResolverResult *res; IMFAsyncCallback_ *cb; tt::IUnknown *state; };
+    struct Job { SourceResolver *self; WCHAR *url; IMFByteStream_ *bs; tt::IUnknown *props; DWORD flags; ResolverResult *res; IMFAsyncCallback_ *cb; tt::IUnknown *state; };
     static void run(void *p)
     {
         Job *j = (Job *)p;
         HRESULT hr;
         DWORD type = OBJ_INVALID; tt::IUnknown *obj = nullptr;
-        hr = j->bs ? resolve_bytestream(j->bs, j->flags, &type, &obj) : resolve_url(j->url, j->flags, &type, &obj);
+        hr = j->bs ? resolve_bytestream(j->bs, j->url, j->flags, j->props, &type, &obj) : resolve_url(j->url, j->flags, j->props, &type, &obj);
         if (j->res->cancelled) { if (obj) { IMFMediaSource_ *s; if (obj->QueryInterface(IID_IMFMediaSource, (void **)&s) >= 0) { s->Shutdown(); s->Release(); } obj->Release(); } obj = nullptr; hr = MF_E_OPERATION_CANCELLED; }
         j->res->type = type; j->res->object = obj;
         IMFAsyncResult_ *r;
@@ -979,19 +1241,20 @@ class SourceResolver final : public tt::Com<SourceResolver, IMFSourceResolver_> 
         j->res->Release(); j->cb->Release();
         if (j->state) j->state->Release();
         if (j->bs) j->bs->Release();
+        if (j->props) j->props->Release();
         free(j->url);
         j->self->Release();
         delete j;
     }
-    HRESULT begin(const WCHAR *url, IMFByteStream_ *bs, DWORD flags, tt::IUnknown **cancel, IMFAsyncCallback_ *cb, tt::IUnknown *state)
+    HRESULT begin(const WCHAR *url, IMFByteStream_ *bs, tt::IUnknown *props, DWORD flags, tt::IUnknown **cancel, IMFAsyncCallback_ *cb, tt::IUnknown *state)
     {
         if (cancel) *cancel = nullptr;
         if (!cb) return E_POINTER;
         ResolverResult *res = new ResolverResult;
         WCHAR *copy = nullptr;
         if (url) { size_t n = (tt_wcslen(url) + 1) * sizeof(WCHAR); copy = (WCHAR *)malloc(n); memcpy(copy, url, n); }
-        Job *j = new Job{ this, copy, bs, flags, res, cb, state };
-        AddRef(); cb->AddRef(); if (state) state->AddRef(); if (bs) bs->AddRef();
+        Job *j = new Job{ this, copy, bs, props, flags, res, cb, state };
+        AddRef(); cb->AddRef(); if (state) state->AddRef(); if (bs) bs->AddRef(); if (props) props->AddRef();
         if (cancel) { *cancel = res; res->AddRef(); }
         tt_mf_queue_work(run, j);
         return S_OK;
@@ -1015,30 +1278,26 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFSourceResolver }); }
     HRESULT WINAPI CreateObjectFromURL(const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *type, tt::IUnknown **out) override
     {
-        (void)props;
         if (!url || !type || !out) return E_POINTER;
         *out = nullptr; *type = OBJ_INVALID;
-        return resolve_url(url, flags, type, out);
+        return resolve_url(url, flags, props, type, out);
     }
     HRESULT WINAPI CreateObjectFromByteStream(IMFByteStream_ *bs, const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *type, tt::IUnknown **out) override
     {
-        (void)url; (void)props;
         if (!bs || !type || !out) return E_POINTER;
         *out = nullptr; *type = OBJ_INVALID;
-        return resolve_bytestream(bs, flags, type, out);
+        return resolve_bytestream(bs, url, flags, props, type, out);
     }
     HRESULT WINAPI BeginCreateObjectFromURL(const WCHAR *url, DWORD flags, tt::IUnknown *props, tt::IUnknown **cancel, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
-        (void)props;
         if (!url) return E_POINTER;
-        return begin(url, nullptr, flags, cancel, cb, state);
+        return begin(url, nullptr, props, flags, cancel, cb, state);
     }
     HRESULT WINAPI EndCreateObjectFromURL(IMFAsyncResult_ *result, DWORD *type, tt::IUnknown **out) override { return end(result, type, out); }
     HRESULT WINAPI BeginCreateObjectFromByteStream(IMFByteStream_ *bs, const WCHAR *url, DWORD flags, tt::IUnknown *props, tt::IUnknown **cancel, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
-        (void)url; (void)props;
         if (!bs) return E_POINTER;
-        return begin(nullptr, bs, flags, cancel, cb, state);
+        return begin(url, bs, props, flags, cancel, cb, state);
     }
     HRESULT WINAPI EndCreateObjectFromByteStream(IMFAsyncResult_ *result, DWORD *type, tt::IUnknown **out) override { return end(result, type, out); }
     HRESULT WINAPI CancelObjectCreation(tt::IUnknown *cancel) override
@@ -1052,6 +1311,28 @@ public:
     }
 };
 }   /* namespace */
+
+static WINAPI HRESULT tt_MFRegisterLocalSchemeHandler(const WCHAR *scheme, IMFActivate_ *activate)
+{
+    if (!scheme || !*scheme || !activate) return E_INVALIDARG;
+    std::vector<WCHAR> norm = copy_wvec(scheme, true);
+    if (norm.empty()) return E_INVALIDARG;
+    activate->AddRef();
+    tt::ScopedLock l(local_handlers_lock);
+    local_scheme_handlers.push_back({ std::move(norm), activate });
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MFRegisterLocalByteStreamHandler(const WCHAR *extension, const WCHAR *mime, IMFActivate_ *activate)
+{
+    if (((!extension || !*extension) && (!mime || !*mime)) || !activate) return E_INVALIDARG;
+    std::vector<WCHAR> e = copy_wvec(extension, false);
+    std::vector<WCHAR> m = copy_wvec(mime, false);
+    activate->AddRef();
+    tt::ScopedLock l(local_handlers_lock);
+    local_bytestream_handlers.push_back({ std::move(e), std::move(m), activate });
+    return S_OK;
+}
 
 static WINAPI HRESULT tt_MFCreateSourceResolver(IMFSourceResolver_ **out)
 {
@@ -1070,4 +1351,5 @@ TT_COM_CLASS(MFSourceResolver, CLSID_MFSourceResolver, create_resolver)
 
 TT_EXPORTS("mfplat", mfplat_source,
     TT_X(MFCreateSourceResolver), TT_X(MFCreateFile), TT_X(MFCreatePresentationDescriptor), TT_X(MFCreateStreamDescriptor),
-    TT_X(MFCreateMFByteStreamOnStream), TT_X(MFCreateTempFile), TT_X(MFBeginCreateFile), TT_X(MFEndCreateFile), TT_X(MFCancelCreateFile))
+    TT_X(MFCreateMFByteStreamOnStream), TT_X(MFCreateTempFile), TT_X(MFBeginCreateFile), TT_X(MFEndCreateFile), TT_X(MFCancelCreateFile),
+    TT_X(MFRegisterLocalSchemeHandler), TT_X(MFRegisterLocalByteStreamHandler))

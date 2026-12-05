@@ -914,7 +914,10 @@ TT_GUID(FORMAT_VideoInfo2_, 0xf72a76a0, 0xeb0a, 0x11d0, 0xac, 0xe4, 0x00, 0x00, 
 TT_GUID(FORMAT_MPEGVideo_, 0x05589f82, 0xc356, 0x11ce, 0xbf, 0x01, 0x00, 0xaa, 0x00, 0x55, 0x59, 0x5a);
 TT_GUID(FORMAT_MPEG2Video_, 0xe06d80e3, 0xdb46, 0x11cf, 0xb4, 0xd1, 0x00, 0x80, 0x5f, 0x6c, 0xbb, 0xea);
 TT_GUID(FORMAT_MFVideoFormat_, 0xaed4ab2d, 0x7326, 0x43cb, 0x94, 0x64, 0xc8, 0x79, 0xca, 0xb9, 0xc4, 0x3d);
+TT_GUID(FORMAT_DvInfo_, 0x05589f84, 0xc356, 0x11ce, 0xbf, 0x01, 0x00, 0xaa, 0x00, 0x55, 0x59, 0x5a);
 TT_GUID(MEDIASUBTYPE_ARGB32_, 0x773c9ac0, 0x3274, 0x11d0, 0xb7, 0x24, 0x00, 0xaa, 0x00, 0x6c, 0x1a, 0x01);
+TT_GUID(MEDIASUBTYPE_MPEG1Packet_, 0xe436eb80, 0x524f, 0x11ce, 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
+TT_GUID(MEDIASUBTYPE_MPEG1Payload_, 0xe436eb81, 0x524f, 0x11ce, 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
 TT_GUID(MF_MT_MPEG_START_TIME_CODE_, 0x91f67885, 0x4333, 0x4280, 0x97, 0xcd, 0xbd, 0x5a, 0x6c, 0x03, 0xa0, 0x6e);
 TT_GUID(MF_MT_MPEG2_FLAGS_, 0x31e3991d, 0xf701, 0x4b2f, 0xb4, 0x26, 0x8a, 0xe3, 0xbd, 0xa9, 0xe0, 0x4b);
 
@@ -967,6 +970,352 @@ static GUID mf_subtype_of_am(const GUID &g)
     if (g == MEDIASUBTYPE_ARGB32_) return mf_subtype(D3DFMT_A8R8G8B8);
     const VideoFormat *f = find_format(g);
     return f ? mf_subtype(f->code) : g;
+}
+
+static GUID am_subtype_of_mf(const GUID &g)
+{
+    if (g == mf_subtype(D3DFMT_A8R8G8B8)) return MEDIASUBTYPE_ARGB32_;
+    static const struct { DWORD code; DWORD ds_d1; } rgb_map[] = {
+        { D3DFMT_P8, 0xe436eb7a }, { D3DFMT_R5G6B5, 0xe436eb7b }, { D3DFMT_X1R5G5B5, 0xe436eb7c },
+        { D3DFMT_R8G8B8, 0xe436eb7d }, { D3DFMT_X8R8G8B8, 0xe436eb7e },
+    };
+    for (const auto &m : rgb_map) {
+        if (g == mf_subtype(m.code)) {
+            GUID ds = { m.ds_d1, 0x524f, 0x11ce, { 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
+            return ds;
+        }
+    }
+    return g;
+}
+
+static void *am_co_alloc(size_t n)
+{
+    typedef void *(WINAPI *alloc_t)(SIZE_T);
+    static const alloc_t fn = (alloc_t)tt_builtin_lookup("ole32", "CoTaskMemAlloc");
+    return fn ? fn(n) : nullptr;
+}
+static void am_co_free(void *p)
+{
+    typedef void (WINAPI *free_t)(void *);
+    static const free_t fn = (free_t)tt_builtin_lookup("ole32", "CoTaskMemFree");
+    if (fn && p) fn(p);
+}
+
+static void fill_vih_common(RECT_ *src, RECT_ *dst, DWORD *bitrate, DWORD *err_rate, LONGLONG *avg_time,
+                            BITMAPINFOHEADER_ *bmi, const GUID &sub, IMFMediaType_ *t)
+{
+    MFRatio_ fs = {}, fps = {};
+    get_ratio(t, MF_MT_FRAME_SIZE, &fs);
+    get_ratio(t, MF_MT_FRAME_RATE, &fps);
+    *bitrate = get_u32(t, MF_MT_AVG_BITRATE);
+    *err_rate = get_u32(t, MF_MT_AVG_BIT_ERROR_RATE);
+    ULONGLONG atpf = 0;
+    if (fps.num && fps.den) tt_MFFrameRateToAverageTimePerFrame(fps.num, fps.den, &atpf);
+    *avg_time = (LONGLONG)atpf;
+    src->left = src->top = 0; src->right = (LONG)fs.num; src->bottom = (LONG)fs.den;
+    *dst = *src;
+    const VideoFormat *vf = find_format(sub);
+    bmi->biSize = sizeof(BITMAPINFOHEADER_);
+    bmi->biWidth = (LONG)fs.num;
+    bmi->biHeight = (LONG)fs.den;
+    bmi->biPlanes = 1;
+    bmi->biBitCount = vf ? vf->bpp : 0;
+    if (vf && !vf->yuv) {
+        bmi->biCompression = (vf->code == D3DFMT_R5G6B5) ? 3u /* BI_BITFIELDS */ : 0u /* BI_RGB */;
+    } else {
+        bmi->biCompression = sub.d1;
+    }
+    UINT img = get_u32(t, MF_MT_SAMPLE_SIZE);
+    if (!img && vf && fs.num && fs.den) tt_MFCalculateImageSize(&sub, fs.num, fs.den, &img);
+    bmi->biSizeImage = img;
+}
+
+static HRESULT init_am_video(AM_MEDIA_TYPE_ *am, IMFMediaType_ *t)
+{
+    static const GUID null_guid = {};
+    if (am->formattype == FORMAT_WaveFormatEx) return E_INVALIDARG;
+    if (am->formattype == FORMAT_MFVideoFormat_) {
+        void *vf = nullptr; UINT sz = 0;
+        HRESULT hr = tt_mf_video_format(t, &vf, &sz);
+        if (hr < 0) return hr;
+        void *buf = am_co_alloc(sz);
+        if (!buf) { tt_heap_free(vf); return E_OUTOFMEMORY; }
+        memcpy(buf, vf, sz);
+        tt_heap_free(vf);
+        am->format = (BYTE *)buf;
+        am->cb_format = sz;
+        return S_OK;
+    }
+    if (am->formattype == null_guid) {
+        if (am->subtype == MEDIASUBTYPE_MPEG1Payload_ || am->subtype == MEDIASUBTYPE_MPEG1Packet_)
+            am->formattype = FORMAT_MPEGVideo_;
+        else if (am->subtype == MFVideoFormat_MPEG2)
+            am->formattype = FORMAT_MPEG2Video_;
+        else
+            am->formattype = FORMAT_VideoInfo_;
+    }
+    const VideoFormat *vf = find_format(am->subtype);
+    UINT extra = 0;
+    uint64_t total = 0;
+    if (am->formattype == FORMAT_VideoInfo_) {
+        t->GetBlobSize(MF_MT_USER_DATA, &extra);
+        total = sizeof(VIDEOINFOHEADER_) + (uint64_t)extra;
+    } else if (am->formattype == FORMAT_VideoInfo2_) {
+        t->GetBlobSize(MF_MT_USER_DATA, &extra);
+        total = sizeof(VIDEOINFOHEADER2_) + (uint64_t)extra;
+    } else if (am->formattype == FORMAT_MPEGVideo_) {
+        t->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER, &extra);
+        total = MPEG1_HEADER + (uint64_t)(extra ? extra : 1);
+    } else if (am->formattype == FORMAT_MPEG2Video_) {
+        t->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER, &extra);
+        total = MPEG2_HEADER + (uint64_t)(extra ? extra : 4);
+    } else {
+        am->formattype = null_guid;
+        return S_OK;
+    }
+    if (total > 0xFFFFFFFFu) return E_OUTOFMEMORY;
+    BYTE *buf = (BYTE *)am_co_alloc((size_t)total);
+    if (!buf) return E_OUTOFMEMORY;
+    memset(buf, 0, (size_t)total);
+    am->format = buf;
+    am->cb_format = (ULONG)total;
+
+    if (am->formattype == FORMAT_VideoInfo_) {
+        VIDEOINFOHEADER_ *v = (VIDEOINFOHEADER_ *)buf;
+        fill_vih_common(&v->src, &v->dst, &v->bitrate, &v->error_rate, &v->avg_time, &v->bmi, am->subtype, t);
+        if (extra) {
+            HRESULT hr = t->GetBlob(MF_MT_USER_DATA, buf + sizeof(VIDEOINFOHEADER_), extra, nullptr);
+            if (hr < 0) return hr;
+            v->bmi.biSize += extra;
+        }
+    } else if (am->formattype == FORMAT_VideoInfo2_) {
+        VIDEOINFOHEADER2_ *v2 = (VIDEOINFOHEADER2_ *)buf;
+        fill_vih_common(&v2->src, &v2->dst, &v2->bitrate, &v2->error_rate, &v2->avg_time, &v2->bmi, am->subtype, t);
+        MFRatio_ fs = {}, par = { 1, 1 };
+        get_ratio(t, MF_MT_FRAME_SIZE, &fs);
+        get_ratio(t, MF_MT_PIXEL_ASPECT_RATIO, &par);
+        if (!par.num || !par.den) { par.num = 1; par.den = 1; }
+        v2->aspect_x = fs.num ? (DWORD)((uint64_t)fs.num * par.num) : par.num;
+        v2->aspect_y = fs.den ? (DWORD)((uint64_t)fs.den * par.den) : par.den;
+        UINT il = get_u32(t, MF_MT_INTERLACE_MODE);
+        if (il == INTERLACE_MIXED) v2->interlace_flags = AMINTERLACE_IsInterlaced | AMINTERLACE_DisplayModeBobOrWeave;
+        else if (il && il != INTERLACE_PROGRESSIVE) v2->interlace_flags = AMINTERLACE_IsInterlaced;
+        if (extra) {
+            HRESULT hr = t->GetBlob(MF_MT_USER_DATA, buf + sizeof(VIDEOINFOHEADER2_), extra, nullptr);
+            if (hr < 0) return hr;
+            v2->bmi.biSize += extra;
+        }
+    } else if (am->formattype == FORMAT_MPEGVideo_) {
+        MPEG1VIDEOINFO_ *m1 = (MPEG1VIDEOINFO_ *)buf;
+        fill_vih_common(&m1->hdr.src, &m1->hdr.dst, &m1->hdr.bitrate, &m1->hdr.error_rate, &m1->hdr.avg_time, &m1->hdr.bmi, am->subtype, t);
+        m1->start_time_code = get_u32(t, MF_MT_MPEG_START_TIME_CODE_);
+        m1->cb_sequence_header = extra;
+        if (extra) {
+            HRESULT hr = t->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER, m1->sequence_header, extra, nullptr);
+            if (hr < 0) return hr;
+        }
+    } else if (am->formattype == FORMAT_MPEG2Video_) {
+        MPEG2VIDEOINFO_ *m2 = (MPEG2VIDEOINFO_ *)buf;
+        fill_vih_common(&m2->hdr.src, &m2->hdr.dst, &m2->hdr.bitrate, &m2->hdr.error_rate, &m2->hdr.avg_time, &m2->hdr.bmi, am->subtype, t);
+        m2->start_time_code = get_u32(t, MF_MT_MPEG_START_TIME_CODE_);
+        m2->profile = get_u32(t, MF_MT_MPEG2_PROFILE);
+        m2->level = get_u32(t, MF_MT_MPEG2_LEVEL);
+        m2->flags = get_u32(t, MF_MT_MPEG2_FLAGS_);
+        m2->cb_sequence_header = extra;
+        if (extra) {
+            HRESULT hr = t->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER, (BYTE *)m2->sequence_header, extra, nullptr);
+            if (hr < 0) return hr;
+        }
+    }
+    am->subtype = am_subtype_of_mf(am->subtype);
+    am->fixed_size = vf ? TRUE : FALSE;
+    am->temporal_compression = vf ? FALSE : TRUE;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MFInitAMMediaTypeFromMFMediaType(IMFMediaType_ *t, GUID format, AM_MEDIA_TYPE_ *am)
+{
+    if (!t || !am) return E_INVALIDARG;
+    memset(am, 0, sizeof *am);
+    am->formattype = format;
+    HRESULT hr = t->GetMajorType(&am->majortype);
+    if (hr >= 0) hr = t->GetGUID(MF_MT_SUBTYPE, &am->subtype);
+    if (hr < 0) return hr;
+
+    am->temporal_compression = !get_u32(t, MF_MT_ALL_SAMPLES_INDEPENDENT);
+    am->fixed_size = get_u32(t, MF_MT_FIXED_SIZE_SAMPLES) ? TRUE : FALSE;
+    am->sample_size = get_u32(t, MF_MT_SAMPLE_SIZE);
+
+    if (am->majortype == MFMediaType_Audio) {
+        static const GUID null_guid = {};
+        if (!(format == null_guid) && !(format == FORMAT_WaveFormatEx)) return E_INVALIDARG;
+        typedef HRESULT (WINAPI *wfx_t)(IMFMediaType_ *, void **, UINT *, UINT);
+        static const wfx_t to_wfx = (wfx_t)tt_builtin_lookup("mfplat", "MFCreateWaveFormatExFromMFMediaType");
+        void *wfx = nullptr; UINT cb = 0;
+        hr = to_wfx ? to_wfx(t, &wfx, &cb, 0) : E_FAIL;
+        if (hr >= 0) {
+            am->formattype = FORMAT_WaveFormatEx;
+            am->format = (BYTE *)wfx;
+            am->cb_format = cb;
+        }
+    } else if (am->majortype == MFMediaType_Video) {
+        hr = init_am_video(am, t);
+    } else {
+        hr = E_NOTIMPL;
+    }
+    if (hr < 0) {
+        am_co_free(am->format);
+        am->format = nullptr;
+        am->cb_format = 0;
+    }
+    return hr;
+}
+
+static WINAPI HRESULT tt_MFCreateAMMediaTypeFromMFMediaType(IMFMediaType_ *t, GUID format, AM_MEDIA_TYPE_ **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!t) return E_INVALIDARG;
+    AM_MEDIA_TYPE_ *mt = (AM_MEDIA_TYPE_ *)am_co_alloc(sizeof(AM_MEDIA_TYPE_));
+    if (!mt) return E_OUTOFMEMORY;
+    HRESULT hr = tt_MFInitAMMediaTypeFromMFMediaType(t, format, mt);
+    if (hr < 0) { am_co_free(mt); return hr; }
+    *out = mt;
+    return S_OK;
+}
+
+/* Validate that a DirectShow/MF format block buffer is large enough and self-consistent. */
+static WINAPI HRESULT tt_MFValidateMediaTypeSize(GUID format_type, BYTE *block, UINT32 size)
+{
+    static const GUID null_guid = {};
+    if (size && !block) return E_INVALIDARG;
+    if (format_type == null_guid) return size == 0 ? S_OK : MF_E_INVALIDMEDIATYPE;
+    if (!block) return MF_E_INVALIDMEDIATYPE;
+
+    if (format_type == FORMAT_WaveFormatEx) {
+        if (size < 16) return MF_E_INVALIDMEDIATYPE;
+        WORD tag = 0;
+        memcpy(&tag, block, 2);
+        if (tag == 1 /* WAVE_FORMAT_PCM */ && size == 16) return S_OK;
+        if (size < 18) return MF_E_INVALIDMEDIATYPE;
+        WORD extra = 0;
+        memcpy(&extra, block + 16, 2);
+        return extra <= size - 18 ? S_OK : MF_E_INVALIDMEDIATYPE;
+    }
+    if (format_type == FORMAT_VideoInfo_) {
+        if (size < sizeof(VIDEOINFOHEADER_)) return MF_E_INVALIDMEDIATYPE;
+        DWORD bisz = 0;
+        memcpy(&bisz, block + offsetof(VIDEOINFOHEADER_, bmi), 4);
+        if (bisz < sizeof(BITMAPINFOHEADER_) || bisz > size - offsetof(VIDEOINFOHEADER_, bmi)) return MF_E_INVALIDMEDIATYPE;
+        return S_OK;
+    }
+    if (format_type == FORMAT_VideoInfo2_) {
+        if (size < sizeof(VIDEOINFOHEADER2_)) return MF_E_INVALIDMEDIATYPE;
+        DWORD bisz = 0;
+        memcpy(&bisz, block + offsetof(VIDEOINFOHEADER2_, bmi), 4);
+        if (bisz < sizeof(BITMAPINFOHEADER_) || bisz > size - offsetof(VIDEOINFOHEADER2_, bmi)) return MF_E_INVALIDMEDIATYPE;
+        return S_OK;
+    }
+    if (format_type == FORMAT_MPEGVideo_) {
+        if (size < MPEG1_HEADER) return MF_E_INVALIDMEDIATYPE;
+        DWORD cb_seq = 0;
+        memcpy(&cb_seq, block + offsetof(MPEG1VIDEOINFO_, cb_sequence_header), 4);
+        return cb_seq <= size - MPEG1_HEADER ? S_OK : MF_E_INVALIDMEDIATYPE;
+    }
+    if (format_type == FORMAT_MPEG2Video_) {
+        if (size < MPEG2_HEADER) return MF_E_INVALIDMEDIATYPE;
+        DWORD cb_seq = 0;
+        memcpy(&cb_seq, block + offsetof(MPEG2VIDEOINFO_, cb_sequence_header), 4);
+        return cb_seq <= size - MPEG2_HEADER ? S_OK : MF_E_INVALIDMEDIATYPE;
+    }
+    if (format_type == FORMAT_MFVideoFormat_) {
+        if (size < sizeof(MFVIDEOFORMAT_)) return MF_E_INVALIDMEDIATYPE;
+        DWORD fsz = 0;
+        memcpy(&fsz, block, 4);
+        if (fsz < sizeof(MFVIDEOFORMAT_) || fsz > size) return MF_E_INVALIDMEDIATYPE;
+        return S_OK;
+    }
+    if (format_type == FORMAT_DvInfo_) {
+        return size >= 32 ? S_OK : MF_E_INVALIDMEDIATYPE;
+    }
+    return E_INVALIDARG;
+}
+
+/* ================================================================== IEEE 754 FP16 <-> FP32 */
+
+static uint32_t fp16_to_f32_bits(uint16_t h)
+{
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    if (exp == 0) {
+        if (mant == 0) return sign;
+        uint32_t e = 113u;   /* 127 - 14 */
+        while ((mant & 0x400u) == 0) { mant <<= 1; e--; }
+        return sign | (e << 23) | ((mant & 0x3FFu) << 13);
+    }
+    if (exp == 31u) {
+        if (mant == 0) return sign | 0x7F800000u;
+        return sign | 0x7FC00000u | (mant << 13);   /* quiet NaN preserving payload */
+    }
+    return sign | ((exp + 112u) << 23) | (mant << 13);
+}
+
+static uint16_t f32_to_fp16_bits(uint32_t f)
+{
+    uint16_t sign = (uint16_t)((f >> 16) & 0x8000u);
+    int exp = (int)((f >> 23) & 0xFFu) - 127;
+    uint32_t mant = f & 0x7FFFFFu;
+    if (exp == 128) {
+        if (mant == 0) return (uint16_t)(sign | 0x7C00u);
+        return (uint16_t)(sign | 0x7E00u | (uint16_t)(mant >> 13));
+    }
+    if (exp > 15) return (uint16_t)(sign | 0x7C00u);
+    if (exp >= -14) {
+        uint32_t half_mant = mant >> 13;
+        uint32_t round_bit = mant & 0x1000u;
+        uint32_t sticky = mant & 0x0FFFu;
+        if (round_bit && (sticky || (half_mant & 1u))) {
+            half_mant++;
+            if (half_mant == 0x400u) { half_mant = 0; exp++; }
+        }
+        if (exp > 15) return (uint16_t)(sign | 0x7C00u);
+        return (uint16_t)(sign | (uint16_t)((exp + 15) << 10) | (uint16_t)half_mant);
+    }
+    if (exp >= -25) {
+        uint32_t full = mant | 0x800000u;
+        int shift = (-14 - exp) + 13;   /* 14..24 */
+        uint32_t half_mant = full >> shift;
+        uint32_t rem = full & ((1u << shift) - 1u);
+        uint32_t halfway = 1u << (shift - 1);
+        if (rem > halfway || (rem == halfway && (half_mant & 1u))) half_mant++;
+        return (uint16_t)(sign | (uint16_t)half_mant);
+    }
+    return sign;
+}
+
+static WINAPI HRESULT tt_MFConvertFromFP16Array(float *dest, const WORD *src, DWORD count)
+{
+    if (!dest || !src) return E_POINTER;
+    for (DWORD i = 0; i < count; i++) {
+        WORD h;
+        memcpy(&h, src + i, sizeof h);
+        uint32_t bits = fp16_to_f32_bits(h);
+        memcpy(dest + i, &bits, sizeof bits);
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MFConvertToFP16Array(WORD *dest, const float *src, DWORD count)
+{
+    if (!dest || !src) return E_POINTER;
+    for (DWORD i = 0; i < count; i++) {
+        uint32_t bits;
+        memcpy(&bits, src + i, sizeof bits);
+        WORD h = f32_to_fp16_bits(bits);
+        memcpy(dest + i, &h, sizeof h);
+    }
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_MFInitMediaTypeFromAMMediaType(IMFMediaType_ *t, const AM_MEDIA_TYPE_ *am)
@@ -1030,10 +1379,13 @@ TT_EXPORTS("mfplat", mfplat_format,
     TT_X(MFCreateVideoMediaTypeFromVideoInfoHeader), TT_X(MFHeapAlloc), TT_X(MFHeapFree),
     TT_X(MFCreateVideoMediaTypeFromVideoInfoHeader2), TT_X(MFCreateVideoMediaTypeFromBitMapInfoHeader),
     TT_X(MFCreateVideoMediaTypeFromBitMapInfoHeaderEx), TT_X(MFCalculateBitmapImageSize), TT_X(MFGetUncompressedVideoFormat),
-    TT_X(MFInitMediaTypeFromMPEG1VideoInfo), TT_X(MFInitMediaTypeFromMPEG2VideoInfo), TT_X(MFInitMediaTypeFromAMMediaType))
+    TT_X(MFInitMediaTypeFromMPEG1VideoInfo), TT_X(MFInitMediaTypeFromMPEG2VideoInfo), TT_X(MFInitMediaTypeFromAMMediaType),
+    TT_X(MFInitAMMediaTypeFromMFMediaType), TT_X(MFCreateAMMediaTypeFromMFMediaType), TT_X(MFValidateMediaTypeSize),
+    TT_X(MFConvertFromFP16Array), TT_X(MFConvertToFP16Array))
 /* evr.dll exports the same helpers (Windows forwards most of them to mfplat) */
 TT_EXPORTS("evr", evr_format,
     TT_X(MFConvertColorInfoToDXVA), TT_X(MFCopyImage), TT_X(MFCreateVideoMediaType), TT_X(MFCreateVideoMediaTypeFromSubtype),
     TT_X(MFCreateVideoMediaTypeFromVideoInfoHeader), TT_X(MFGetPlaneSize), TT_X(MFGetStrideForBitmapInfoHeader),
     TT_X(MFInitVideoFormat_RGB), TT_X(MFIsFormatYUV), TT_X(MFCreateVideoMediaTypeFromBitMapInfoHeader),
-    TT_X(MFCreateVideoMediaTypeFromVideoInfoHeader2), TT_X(MFGetUncompressedVideoFormat))
+    TT_X(MFCreateVideoMediaTypeFromVideoInfoHeader2), TT_X(MFGetUncompressedVideoFormat),
+    TT_X(MFConvertFromFP16Array), TT_X(MFConvertToFP16Array))

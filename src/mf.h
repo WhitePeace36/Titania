@@ -266,6 +266,19 @@ struct IMFSourceResolver_ : tt::IUnknown {
     virtual HRESULT WINAPI EndCreateObjectFromByteStream(IMFAsyncResult_ *result, DWORD *type, tt::IUnknown **out) = 0;
     virtual HRESULT WINAPI CancelObjectCreation(tt::IUnknown *cancel) = 0;
 };
+TT_GUID(IID_IMFByteStreamHandler, 0xbb420aa4, 0x765b, 0x4a1f, 0x91, 0xfe, 0xd6, 0xa8, 0xa1, 0x43, 0x92, 0x4c);
+TT_GUID(IID_IMFSchemeHandler, 0x6d4c7b74, 0x52a0, 0x4bb7, 0xb0, 0xdb, 0x55, 0xf2, 0x9f, 0x47, 0xa6, 0x68);
+struct IMFByteStreamHandler_ : tt::IUnknown {
+    virtual HRESULT WINAPI BeginCreateObject(IMFByteStream_ *stream, const WCHAR *url, DWORD flags, tt::IUnknown *props, tt::IUnknown **cancel, IMFAsyncCallback_ *cb, tt::IUnknown *state) = 0;
+    virtual HRESULT WINAPI EndCreateObject(IMFAsyncResult_ *result, DWORD *obj_type, tt::IUnknown **object) = 0;
+    virtual HRESULT WINAPI CancelObjectCreation(tt::IUnknown *cancel) = 0;
+    virtual HRESULT WINAPI GetMaxNumberOfBytesRequiredForResolution(QWORD *bytes) = 0;
+};
+struct IMFSchemeHandler_ : tt::IUnknown {
+    virtual HRESULT WINAPI BeginCreateObject(const WCHAR *url, DWORD flags, tt::IUnknown *props, tt::IUnknown **cancel, IMFAsyncCallback_ *cb, tt::IUnknown *state) = 0;
+    virtual HRESULT WINAPI EndCreateObject(IMFAsyncResult_ *result, DWORD *obj_type, tt::IUnknown **object) = 0;
+    virtual HRESULT WINAPI CancelObjectCreation(tt::IUnknown *cancel) = 0;
+};
 struct IMFTopologyNode_ : IMFAttributes_ {
     virtual HRESULT WINAPI SetObject(tt::IUnknown *obj) = 0;
     virtual HRESULT WINAPI GetObject(tt::IUnknown **obj) = 0;
