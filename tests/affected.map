@@ -131,7 +131,9 @@ src/portal.cpp          ^(filedlg|shelldefaults|trayicon|wtsapi)
 src/trayicon.cpp        ^trayicon
 tests/fake_sni.py       ^trayicon
 src/eventlog.cpp        ^eventlog
-src/etw.cpp             ^etw\b
+src/etw.cpp             ^(etw|wmi)\b
+src/wmi*                ^(wmi|compat|comrt|fingerprint)\b
+src/wbemdisp.cpp        ^(wmi|comrt)\b
 src/session.cpp         ^(wtsapi|gameinput_os)
 tests/fake_logind.py    ^wtsapi
 src/oleaut32*.cpp        ^(oleaut32|typelib|comlocal|marshal|comrt|builtinprog)

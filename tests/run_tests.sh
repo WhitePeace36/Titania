@@ -1705,6 +1705,7 @@ run "msi: the builtin msiexec runs elevated with TITANIA_UAC=1 (its custom actio
 par_group ""
 run "storage (structured storage: compound files v3/v4, IStorage/IStream, transactions, share modes, ILockBytes, damaged files; property sets; OLE persistence; monikers)" "STORAGE OK" env TITANIA_STRICT=1 ../titania storage.exe
 run "propsys (PSCreateMemoryPropertyStore, InitPropVariantFrom*, VariantCompare, PropVariantCompareEx, PSGetPropertyKeyFromName, PSStringFromPropertyKey, PropVariantTo*)" "PROPSYS OK" env TITANIA_STRICT=1 ../titania propsys.exe
+run "wmi (wbemprox COM interfaces + async queries + refresher, wmiutils IWbemPath/StatusCodeText, wbemdisp SWbemLocator/IDispatch/WinMGMTS, wmi.dll ETW/WMI exports)" "WMI OK" env TITANIA_STRICT=1 ../titania wmi.exe
 par_group msi
 #@ wixl
 if want wixl; then

@@ -462,7 +462,9 @@ static void test_server_helpers(void)
     CHECK_HR(CoGetObject(L"Elevation:Administrator!new:{6D1F4A66-3C2B-4E59-9A1E-2B7C5D9E0F11}", NULL, &IID_IUnknown, (void **)&made), S_OK);
     if (made) IUnknown_Release(made);
     CoRevokeClassObject(cookie);
-    CHECK_HR(CoGetObject(L"winmgmts:\\\\.\\root\\nothing", NULL, &IID_IUnknown, (void **)&made), MK_E_SYNTAX);
+    /* winmgmts: now parses through CLSID_WinMGMTS (wbemdisp) and rejects an invalid namespace */
+    CHECK_HR(CoGetObject(L"winmgmts:\\\\.\\root\\nothing", NULL, &IID_IUnknown, (void **)&made), (HRESULT)0x8004100E);
+    CHECK_HR(CoGetObject(L"nosuchmoniker:foo", NULL, &IID_IUnknown, (void **)&made), MK_E_SYNTAX);
     CHECK_HR(CoGetObject(L"new:{6D1F4A66-3C2B-4E59-9A1E-2B7C5D9E0F11}", NULL, &IID_IUnknown, NULL), E_POINTER);
 }
 
