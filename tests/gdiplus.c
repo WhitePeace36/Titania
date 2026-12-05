@@ -584,6 +584,116 @@ static void test_draw_dib(void)
     DeleteDC(dc);
 }
 
+/* 32-bpp DIBSection preserves destination alpha for transparent layered windows (bug: surf_begin stamped 0xff
+ * onto every alpha byte in the drawn rect, turning transparent PNG splash backgrounds opaque black). */
+static void test_dib_alpha(void)
+{
+    BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), 16, -16, 1, 32, BI_RGB } };
+    DWORD *bits = NULL;
+    HBITMAP dib = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    HDC dc = CreateCompatibleDC(NULL);
+    HGDIOBJ old = SelectObject(dc, dib);
+    CHECK(dib && bits && dc);
+    if (!dib || !bits || !dc) return;
+    memset(bits, 0, 16 * 16 * sizeof *bits);
+
+    GpGraphics *g = NULL;
+    EXPECT(GdipCreateFromHDC(dc, &g), Ok);
+    if (!g) { SelectObject(dc, old); DeleteObject(dib); DeleteDC(dc); return; }
+
+    /* Decode the 3x2 RGBA PNG: row 0 = red, half-green (a=0x80), blue; row 1 = white, black, transparent (0) */
+    GpBitmap *png = load_strict(png_rgba, sizeof png_rgba, FALSE);
+    CHECK(png != NULL);
+    if (png) {
+        /* 1:1 fast path onto zero-filled 32-bpp DIB */
+        EXPECT(GdipDrawImageRectI(g, (GpImage *)png, 2, 2, 3, 2), Ok);
+        GdiFlush();
+        CHECK(bits[0] == 0x00000000u);                        /* outside rect: transparent */
+        CHECK(bits[2 * 16 + 2] == 0xffff0000u);               /* opaque red */
+        CHECK((bits[2 * 16 + 3] >> 24) == 0x80u);             /* semi-transparent green: alpha preserved */
+        CHECK(CLOSE((bits[2 * 16 + 3] >> 8) & 0xff, 0x80, 1) && (bits[2 * 16 + 3] & 0xff00ffu) == 0);
+        CHECK(bits[2 * 16 + 4] == 0xff0000ffu);               /* opaque blue */
+        CHECK(bits[3 * 16 + 2] == 0xffffffffu);               /* opaque white */
+        CHECK(bits[3 * 16 + 3] == 0xff000000u);               /* opaque black */
+        CHECK(bits[3 * 16 + 4] == 0x00000000u);               /* transparent PNG pixel stays alpha=0, NOT 0xff000000! */
+
+        /* Scaled bilinear path onto zero-filled region: transparent corner stays 0x00000000 */
+        EXPECT(GdipSetInterpolationMode(g, InterpolationModeNearestNeighbor), Ok);
+        EXPECT(GdipDrawImageRectI(g, (GpImage *)png, 8, 2, 6, 4), Ok);
+        GdiFlush();
+        CHECK(bits[2 * 16 + 8] == 0xffff0000u);
+        CHECK(bits[5 * 16 + 13] == 0x00000000u);              /* scaled transparent corner: alpha=0 */
+        GdipDisposeImage((GpImage *)png);
+    }
+
+    /* Second semi-transparent draw composites SourceOver in both RGB and alpha */
+    GpSolidFill *half_red = NULL;
+    EXPECT(GdipCreateSolidFill(0x80ff0000u, &half_red), Ok);
+    EXPECT(GdipFillRectangleI(g, (GpBrush *)half_red, 3, 2, 2, 2), Ok);
+    GdiFlush();
+    /* (3, 2) was premul 0x80008000; over with 0x80800000 -> A ~= 0xc0, R ~= 0x80, G ~= 0x40, B == 0 */
+    DWORD over = bits[2 * 16 + 3];
+    CHECK(CLOSE(over >> 24, 0xc0, 2) && CLOSE((over >> 16) & 0xff, 0x80, 2) &&
+          CLOSE((over >> 8) & 0xff, 0x40, 2) && (over & 0xff) == 0);
+    CHECK(bits[3 * 16 + 4] == 0x80800000u);                   /* over transparent 0x00000000 -> premul half red */
+    CHECK(bits[0] == 0x00000000u);                            /* outside stays transparent */
+
+    /* GdipGraphicsClear(g, 0) + antialiased FillEllipse onto 32-bpp DIB */
+    EXPECT(GdipGraphicsClear(g, 0x00000000u), Ok);
+    GdiFlush();
+    CHECK(bits[2 * 16 + 2] == 0x00000000u && bits[15 * 16 + 15] == 0x00000000u);
+    GpSolidFill *solid_red = NULL;
+    EXPECT(GdipCreateSolidFill(0xffff0000u, &solid_red), Ok);
+    EXPECT(GdipSetSmoothingMode(g, SmoothingModeAntiAlias), Ok);
+    EXPECT(GdipFillEllipseI(g, (GpBrush *)solid_red, 2, 2, 12, 12), Ok);
+    GdiFlush();
+    CHECK(bits[0] == 0x00000000u && bits[2 * 16 + 2] == 0x00000000u);   /* corners outside circle stay alpha=0 */
+    CHECK(bits[8 * 16 + 8] == 0xffff0000u);                              /* center opaque red */
+    int partial_alpha = 0;
+    for (int i = 0; i < 16 * 16; i++) {
+        BYTE a = (BYTE)(bits[i] >> 24);
+        if (a > 0 && a < 255) partial_alpha++;
+    }
+    CHECK(partial_alpha > 0);
+
+    /* UpdateLayeredWindow with ULW_ALPHA | AC_SRC_ALPHA accepts this GDI+-drawn DIB */
+    WNDCLASSA wc = { 0 };
+    wc.lpfnWndProc = DefWindowProcA; wc.hInstance = GetModuleHandleA(NULL); wc.lpszClassName = "GdipLayeredSplash";
+    RegisterClassA(&wc);
+    HWND hw = CreateWindowExA(WS_EX_LAYERED, "GdipLayeredSplash", "", WS_POPUP, 0, 0, 16, 16, NULL, NULL, wc.hInstance, NULL);
+    CHECK(hw != NULL);
+    if (hw) {
+        POINT pt = { 0, 0 }, src_pt = { 0, 0 };
+        SIZE sz = { 16, 16 };
+        BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+        CHECK(UpdateLayeredWindow(hw, NULL, &pt, &sz, dc, &src_pt, 0, &bf, ULW_ALPHA));
+        DestroyWindow(hw);
+    }
+
+    /* Opaque GDI FillRect (alpha=0, non-zero RGB) + GDI+ semi-transparent draw still blends RGB accurately */
+    RECT full = { 0, 0, 16, 16 };
+    HBRUSH blue_br = CreateSolidBrush(RGB(0, 0, 255));
+    FillRect(dc, &full, blue_br);
+    DeleteObject(blue_br);
+    GdiFlush();
+    GpSolidFill *half_green = NULL;
+    EXPECT(GdipCreateSolidFill(0x8000ff00u, &half_green), Ok);
+    EXPECT(GdipSetSmoothingMode(g, SmoothingModeNone), Ok);
+    EXPECT(GdipFillRectangleI(g, (GpBrush *)half_green, 4, 4, 4, 4), Ok);
+    GdiFlush();
+    CHECK((bits[0] & 0xffffffu) == 0x0000ffu);
+    DWORD blend_px = bits[5 * 16 + 5];
+    CHECK(CLOSE((blend_px >> 8) & 0xff, 0x80, 2) && CLOSE(blend_px & 0xff, 0x7f, 2) && ((blend_px >> 16) & 0xff) == 0);
+
+    GdipDeleteBrush((GpBrush *)half_green);
+    GdipDeleteBrush((GpBrush *)solid_red);
+    GdipDeleteBrush((GpBrush *)half_red);
+    EXPECT(GdipDeleteGraphics(g), Ok);
+    SelectObject(dc, old);
+    DeleteObject(dib);
+    DeleteDC(dc);
+}
+
 static void test_fill_bitmap(void)
 {
     GpBitmap *b = new_bitmap(10, 10, PixelFormat32bppARGB);
@@ -4130,6 +4240,7 @@ int main(void)
     test_scan0();
     test_lockbits();
     test_draw_dib();
+    test_dib_alpha();
     test_fill_bitmap();
     test_text();
     test_codecs();

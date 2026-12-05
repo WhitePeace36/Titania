@@ -140,7 +140,9 @@ GpStatus surf_begin(GpGraphics *g, INT x0, INT y0, INT x1, INT y1, Surf &s)
     f.BitBlt(g->memdc, 0, 0, s.w, s.h, g->hdc, x0, y0, SRCCOPY);
     f.GdiFlush();
     s.p = g->dibbits; s.stride = g->dibw * 4;
-    for (INT y = 0; y < s.h; y++) { BYTE *r = s.p + (size_t)y * s.stride; for (INT x = 0; x < s.w; x++) r[x * 4 + 3] = 0xff; }   /* a DC is opaque */
+    /* Preserve destination alpha: 32 bpp DIBs carry premultiplied ARGB (e.g. transparent layered windows via
+     * UpdateLayeredWindow with AC_SRC_ALPHA); blend() computes RGB independent of dst alpha, and non-32 bpp DCs
+     * drop the alpha byte on write-back. */
     return Ok;
 }
 GpStatus surf_end(GpGraphics *g, Surf &s)
