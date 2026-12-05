@@ -244,20 +244,24 @@ pthread_once_t runtimes_once = PTHREAD_ONCE_INIT;   /* the listener, and tt_hb_p
  * SCM_PIDFD), so a process that ended before the check cannot have left its pid to another one; -1 with
  * need_pidfd: refused (it was reaped), without: an old kernel, the pid alone. Without a /proc of this namespace
  * nothing can be checked and the uid decides, as before. */
-bool peer_is_titania(pid_t pid, int pidfd, bool need_pidfd)
+/* 1: /proc/<pid>/exe matches one of `runtimes`, 0: readable and not ours, -1: stat failed (gone / EACCES / no /proc) */
+int exe_matches_runtime(pid_t pid)
 {
-    if (pid <= 0) return false;
-    if (pid == getpid()) return true;
+    if (pid <= 0) return 0;
+    if (pid == getpid()) return 1;
     char p[48]; snprintf(p, sizeof p, "/proc/%d/exe", (int)pid);
     struct stat st;
-    if (stat(p, &st)) return tt_pidns_id() <= 1;   /* (gone, or no /proc of ours) */
-    bool ok = false;
-    for (int i = 0; i < n_runtimes && !ok; i++) ok = runtimes[i].dev == st.st_dev && runtimes[i].ino == st.st_ino;
-    if (!ok) {
-        char path[PATH_MAX];
-        if (exe_path(p, path)) for (int i = 0; i < n_runtimes && !ok; i++) ok = runtimes[i].path[0] && !strcmp(runtimes[i].path, path);
-    }
-    if (!ok) return false;
+    if (stat(p, &st)) return -1;
+    for (int i = 0; i < n_runtimes; i++) if (runtimes[i].dev == st.st_dev && runtimes[i].ino == st.st_ino) return 1;
+    char path[PATH_MAX];
+    if (exe_path(p, path)) for (int i = 0; i < n_runtimes; i++) if (runtimes[i].path[0] && !strcmp(runtimes[i].path, path)) return 1;
+    return 0;
+}
+bool peer_is_titania(pid_t pid, int pidfd, bool need_pidfd)
+{
+    int m = exe_matches_runtime(pid);
+    if (m < 0) return tt_pidns_id() <= 1;   /* (gone, or no /proc of ours) */
+    if (!m) return false;
     if (pidfd < 0) return !need_pidfd;
     pollfd x = { pidfd, POLLIN, 0 };
     return poll(&x, 1, 0) == 0;   /* (readable: it has ended, the pid checked may be another process's) */
@@ -655,10 +659,17 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
     auto left_ms = [&t0] { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return 1000 - ((t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000); };
     set_timeouts(s, (win && (m.flags & 1)) || fast ? 200 : brief ? 1000 : 5000);
     int tries = 0;
+    int titania_peer = -1;   /* fast + ENOENT: a newly started Titania sibling may not have bound its socket yet; host processes fail at once */
     while (connect(s, (sockaddr *)&a, al)) {
         int e = errno;
-        if ((e != ECONNREFUSED && e != ENOENT && e != EAGAIN) || (win && e == ENOENT) || (fast && e != ECONNREFUSED) || !tt_proc_alive(pid, start)
-            || ++tries > (win && (m.flags & 1) ? 0 : brief ? 100 : fast ? 20 : 500) || (brief && left_ms() <= 10)) {
+        if (fast && e == ENOENT && titania_peer < 0) {
+            pthread_once(&runtimes_once, runtimes_init);
+            titania_peer = exe_matches_runtime(pid) == 1 ? 1 : 0;
+        }
+        bool fast_retry = fast && (e == ECONNREFUSED || (e == ENOENT && titania_peer == 1 && !tt_proc_stopped(pid)));
+        int max_tries = (win && (m.flags & 1)) ? 0 : brief ? 100 : (fast && titania_peer == 1) ? 200 : fast ? 20 : 500;
+        if ((e != ECONNREFUSED && e != ENOENT && e != EAGAIN) || (win && e == ENOENT) || (fast && !fast_retry) || !tt_proc_alive(pid, start)
+            || ++tries > max_tries || (brief && left_ms() <= 10)) {
             close(s);
             return win && e != ENOENT && tt_proc_alive(pid, start) ? 1460 /* ERROR_TIMEOUT */ : ERROR_INVALID_HANDLE;
         }

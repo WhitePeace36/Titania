@@ -90,6 +90,8 @@ static std::string compat_layers(const WCHAR *win_path)
  * before any of its code or DLL entry point runs): see the comment at tt_elevated */
 void tt_token_main_image(const WCHAR *win_path, const char *manifest, size_t len)
 {
+    /* An explicit primary token from CreateProcessAsUser (adopted in tt_spawn_child_init) is authoritative */
+    if (tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_HAS_TOKEN) && tt_spawn_info->token_size) return;
     std::string layer = compat_layers(win_path);
     bool invoker = layer.find("runasinvoker") != std::string::npos, admin = layer.find("runasadmin") != std::string::npos;
     extern void tt_token_refresh_elevation(void);

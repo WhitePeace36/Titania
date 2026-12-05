@@ -280,6 +280,11 @@ void tt_spawn_child_init(void)
     if (m == MAP_FAILED || ((tt_spawn_shared *)m)->magic != SPAWN_MAGIC) return;
     tt_spawn_info = (tt_spawn_shared *)m;
     tt_elevated = (tt_spawn_info->flags & TT_SPAWN_ELEVATED) != 0;   /* the parent's token (or Explorer's filtered one) in either mode */
+    /* Adopt CreateProcessAsUser's primary token before tt_hbroker_start() opens the broker socket, so early
+     * cross-process requests (e.g. a sibling's TT_VM_PINFO) see the token's real integrity level immediately. */
+    if ((tt_spawn_info->flags & TT_SPAWN_HAS_TOKEN) && tt_spawn_info->token_size &&
+        (uint64_t)tt_spawn_info->token_off + tt_spawn_info->token_size <= tt_spawn_info->size)
+        tt_token_adopt((const uint8_t *)m + tt_spawn_info->token_off, tt_spawn_info->token_size, false);
     if (tt_spawn_info->flags & TT_SPAWN_CTRL_C_OFF) tt_ctrl_c_set_ignored(true);
     if (tt_spawn_info->flags & TT_SPAWN_SESSION0) tt_session0 = true;
     need_crt_fds = tt_spawn_info->size >= sizeof(tt_spawn_shared) && tt_spawn_info->reserved2_size;
@@ -369,8 +374,6 @@ bool tt_spawn_child_wait_resume(const CONTEXT *init, CONTEXT *start)
         futex(&sh->main_state, FUTEX_WAKE, INT32_MAX);
     }
     bool tok = sh->flags & TT_SPAWN_HAS_TOKEN;
-    /* the primary token CreateProcessAsUser gave us (after tt_token_main_image settled the elevation) */
-    if (tok && sh->token_size && (uint64_t)sh->token_off + sh->token_size <= sh->size) tt_token_adopt((const uint8_t *)sh + sh->token_off, sh->token_size, false);
     while (__atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE)) futex(&sh->suspended, FUTEX_WAIT, 1);
     /* the impersonation token the parent put on this thread while it waited (Chromium's sandbox: its initial token) */
     uint32_t isz = tok ? __atomic_load_n(&sh->imp_size, __ATOMIC_ACQUIRE) : 0;
