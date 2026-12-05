@@ -375,7 +375,12 @@ void Table::remove_row(const std::shared_ptr<Row> &r)
     unindex_row(*r);
     rows.erase(std::remove(rows.begin(), rows.end(), r), rows.end());
 }
-std::shared_ptr<Row> Table::find(const std::vector<Field> &keys) const
+bool Table::keys_unique() const
+{
+    ensure_index();
+    return pk_cols.empty() || pk_index.size() == rows.size();   /* the index keeps one row per key */
+}
+std::shared_ptr<Row> Table::find(const std::vector<Field> &keys, const std::unordered_set<const Row *> *skip) const
 {
     ensure_index();
     if (!pk_cols.empty() && keys.size() == pk_cols.size()) {
@@ -385,6 +390,7 @@ std::shared_ptr<Row> Table::find(const std::vector<Field> &keys) const
         return it == pk_index.end() ? nullptr : it->second;
     }
     for (auto &r : rows) {
+        if (skip && skip->count(r.get())) continue;
         bool m = true;
         for (size_t c = 0, k = 0; c < cols.size() && k < keys.size(); c++) {
             if (!(cols[c].type & T_KEY)) continue;
@@ -1373,16 +1379,27 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
         bool touches_key = false;
         for (size_t i = 0; i < q.set_cols.size(); i++)
             if (t->cols[q.set_cols[i].ci].type & T_KEY) touches_key = true;
+        /* a primary key changes: the rows as they were, for a failed UPDATE to leave the table unchanged.
+         * Two rows with one key would fail like on Windows (and the index, one row per key, would hide one). */
+        std::vector<std::vector<Field>> saved;
+        if (touches_key) { saved.reserve(rows.size()); for (auto &tu : rows) saved.push_back(tu[0]->v); }
+        auto undo = [&] {
+            if (!touches_key) return;
+            for (size_t i = 0; i < rows.size(); i++) rows[i][0]->v = saved[i];
+            t->invalidate_index();
+        };
         /* UPDATE parameters come first in the query, the WHERE parameters after them */
-        for (auto &tu : rows) {
+        for (auto &tu : rows)
             for (size_t i = 0; i < q.set_cols.size(); i++)
                 if (store_field(db, t, *tu[0], q.set_cols[i].ci, param_or_const(q.values[i].get(), params))) {
-                    if (touches_key) t->invalidate_index();
+                    undo();
                     return E_FUNCTION_FAILED;
                 }
-            commit_streams(db, t, *tu[0]);
+        if (touches_key) {
+            t->invalidate_index();
+            if (!t->keys_unique()) { undo(); return E_FUNCTION_FAILED; }
         }
-        if (touches_key) t->invalidate_index();
+        for (auto &tu : rows) commit_streams(db, t, *tu[0]);
         db->dirty = true;
         return ERROR_SUCCESS;
     }

@@ -191,8 +191,12 @@ struct Table {
     void add_row(const std::shared_ptr<Row> &r);
     void unindex_row(const Row &r);
     void remove_row(const std::shared_ptr<Row> &r);
-    /* the row with these primary key values (as in r's key fields), or null */
-    std::shared_ptr<Row> find(const std::vector<Field> &keys) const;
+    /* the row with these primary key values (as in r's key fields), or null. Fewer keys than key columns
+     * (a transform leaves temporary ones out) scan the rows, passing over those in skip (rows a transform
+     * deleted: out of the index, still in rows until it ends) */
+    std::shared_ptr<Row> find(const std::vector<Field> &keys, const std::unordered_set<const Row *> *skip = nullptr) const;
+    /* no two rows share a primary key (Windows' tables never hold such rows) */
+    bool keys_unique() const;
 };
 
 struct SummaryInfo;
@@ -383,12 +387,12 @@ struct Package : Obj {
     int reboot = 0;                          /* 1: at end, 2: now */
     int ui_level = 5;
     pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
-    struct LogFile {
+    struct LogFile {                         /* Package::log's open log (no open/close per line) */
         FILE *fp = nullptr;
         std::string path;
-        unsigned lines = 0;
+        uint32_t gen = 0;                    /* ui.log_gen it was opened for: MsiEnableLog again reopens it */
         pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-        void close() { tt::ScopedLock l(lock); if (fp) { fflush(fp); fclose(fp); fp = nullptr; path.clear(); lines = 0; } }
+        void close() { tt::ScopedLock l(lock); if (fp) { fflush(fp); fclose(fp); fp = nullptr; path.clear(); } }
         ~LogFile() { close(); }
     } log_file;
     Package() : Obj(O_PACKAGE) {}
@@ -424,6 +428,7 @@ struct UIState {
     void *handler = nullptr; DWORD filter = 0; void *context = nullptr; bool handler_ansi = false;
     void *rec_handler = nullptr; DWORD rec_filter = 0; void *rec_context = nullptr;
     std::string log_path; DWORD log_mode = 0; bool log_append = false;
+    uint32_t log_gen = 0;   /* counts MsiEnableLog calls: one may truncate the same path */
 };
 extern UIState ui;
 extern pthread_mutex_t ui_lock;

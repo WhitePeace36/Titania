@@ -1482,15 +1482,14 @@ static int find_nls(const tt_nls_locale *l, DWORD flags, const WCHAR *src, int s
     UCollator *c = collator(l, flags, &native);
     if (!c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
     if (mode == STARTS || mode == ENDS) {
-        if (sl == 0 || vl == 0) {
-            if (ucol_strcoll(c, U(src), 0, U(val), vl) == UCOL_EQUAL) {
-                if (found) *found = 0;
-                tt_set_last_error(0);
-                return mode == STARTS ? 0 : sl;
-            }
+        /* a value that is all ignorable (NORM_IGNORESYMBOLS and "-") matches the empty prefix/suffix:
+         * the shortest match, wherever else the search would find it in src */
+        if (ucol_strcoll(c, U(src), 0, U(val), vl) == UCOL_EQUAL) {
+            if (found) *found = 0;
             tt_set_last_error(0);
-            return -1;
+            return mode == STARTS ? 0 : sl;
         }
+        if (sl == 0 || vl == 0) { tt_set_last_error(0); return -1; }   /* (-1 lengths of empty strings) ICU searches no empty text */
         UErrorCode e = U_ZERO_ERROR;
         UStringSearch *ss = usearch_openFromCollator(U(val), vl, U(src), sl, c, nullptr, &e);
         if (U_FAILURE(e)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
@@ -1503,9 +1502,6 @@ static int find_nls(const tt_nls_locale *l, DWORD flags, const WCHAR *src, int s
             } else if (U_SUCCESS(e) && at > 0 && ucol_strcoll(c, U(src), at, U(src), 0) == UCOL_EQUAL) {
                 res = 0;
                 mlen = at + usearch_getMatchedLength(ss);
-            } else if (at < 0 && ucol_strcoll(c, U(src), 0, U(val), vl) == UCOL_EQUAL) {
-                res = 0;
-                mlen = 0;
             }
         } else {
             int32_t at = usearch_last(ss, &e);
@@ -1518,9 +1514,6 @@ static int find_nls(const tt_nls_locale *l, DWORD flags, const WCHAR *src, int s
                     res = at;
                     mlen = sl - at;
                 }
-            } else if (at < 0 && ucol_strcoll(c, U(src), 0, U(val), vl) == UCOL_EQUAL) {
-                res = sl;
-                mlen = 0;
             }
         }
         usearch_close(ss);

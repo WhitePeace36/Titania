@@ -3254,6 +3254,55 @@ static void test_pk_index_and_wildcard(void)
     RemoveDirectoryA(wdir);
 }
 
+/* an open package's log lines are in the file as they happen (programs and custom actions read it while the
+ * package is open), and MsiEnableLog again (truncating the file or making a new one at the path) is followed */
+static void test_package_log_live(const char *pkg)
+{
+    char log[MAX_PATH], buf[16384];
+    path(log, "live.log"); DeleteFileA(log);
+    CHECKR(MsiEnableLogA(INSTALLLOGMODE_VERBOSE, log, 0), 0);
+    MSIHANDLE h;
+    CHECKR(MsiOpenPackageA(pkg, &h), 0);
+    CHECKR(MsiDoActionA(h, "AppSearch"), 0);
+    CHECK(file_text(log, buf, sizeof buf) && strstr(buf, "Action start: AppSearch."));
+    CHECKR(MsiEnableLogA(INSTALLLOGMODE_VERBOSE, log, 0), 0);   /* the same path, not appending: truncated */
+    CHECKR(MsiDoActionA(h, "CostInitialize"), 0);
+    CHECK(file_text(log, buf, sizeof buf) && strstr(buf, "Action start: CostInitialize.") && !strstr(buf, "AppSearch"));
+    DeleteFileA(log);
+    CHECKR(MsiEnableLogA(INSTALLLOGMODE_VERBOSE, log, 0), 0);   /* a new file at the path: the package writes there */
+    CHECKR(MsiDoActionA(h, "FileCost"), 0);
+    CHECK(file_text(log, buf, sizeof buf) && strstr(buf, "Action start: FileCost.") && !strstr(buf, "CostInitialize"));
+    MsiCloseHandle(h);
+    MsiEnableLogA(0, NULL, 0);
+    DeleteFileA(log);
+}
+
+/* an UPDATE that would give two rows one primary key fails and leaves the table as it was (the key index
+ * holds one row per key: the other row would have become invisible to lookups) */
+static void test_update_duplicate_key(void)
+{
+    char dbp[MAX_PATH], out[256];
+    path(dbp, "dupkey.msi"); DeleteFileA(dbp);
+    MSIHANDLE db = 0;
+    CHECKR(MsiOpenDatabaseA(dbp, MSIDBOPEN_CREATE, &db), 0);
+    CHECKR(sql(db, "CREATE TABLE `Dup` (`K` CHAR(8) NOT NULL, `V` SHORT PRIMARY KEY `K`)"), 0);
+    CHECKR(sql(db, "INSERT INTO `Dup` (`K`, `V`) VALUES ('a', 1)"), 0);
+    CHECKR(sql(db, "INSERT INTO `Dup` (`K`, `V`) VALUES ('b', 2)"), 0);
+    CHECKR(sql(db, "INSERT INTO `Dup` (`K`, `V`) VALUES ('c', 3)"), 0);
+    CHECKR(sql(db, "UPDATE `Dup` SET `K` = 'a' WHERE `K` = 'b'"), ERROR_FUNCTION_FAILED);
+    CHECKR(sql(db, "UPDATE `Dup` SET `K` = 'z', `V` = 9 WHERE `V` > 1"), ERROR_FUNCTION_FAILED);   /* two rows to one key */
+    CHECK(fetch_all(db, "SELECT `K`, `V` FROM `Dup` WHERE `K` = 'a'", out, sizeof out) == 1 && !strcmp(out, "a,1;"));
+    CHECK(fetch_all(db, "SELECT `K`, `V` FROM `Dup` WHERE `K` = 'b'", out, sizeof out) == 1 && !strcmp(out, "b,2;"));
+    CHECK(fetch_all(db, "SELECT `K`, `V` FROM `Dup` WHERE `K` = 'c'", out, sizeof out) == 1 && !strcmp(out, "c,3;"));
+    CHECK(fetch_all(db, "SELECT `K` FROM `Dup` WHERE `K` = 'z'", out, sizeof out) == 0);
+    CHECK(fetch_all(db, "SELECT `K` FROM `Dup`", out, sizeof out) == 3);
+    /* a non-key column still updates */
+    CHECKR(sql(db, "UPDATE `Dup` SET `V` = 7 WHERE `K` = 'b'"), 0);
+    CHECK(fetch_all(db, "SELECT `V` FROM `Dup` WHERE `K` = 'b'", out, sizeof out) == 1 && !strcmp(out, "7;"));
+    MsiCloseHandle(db);
+    DeleteFileA(dbp);
+}
+
 int main(int argc, char **argv)
 {
     GetModuleFileNameA(NULL, selfexe, MAX_PATH);
@@ -3358,6 +3407,8 @@ int main(int argc, char **argv)
     test_assemblies();
     test_env_and_traversal();
     test_pk_index_and_wildcard();
+    test_package_log_live(pkg);
+    test_update_duplicate_key();
     CHECKR(MsiCloseAllHandles(), 0);
     printf(fails ? "MSI FAILED (%d)\n" : "MSI OK\n", fails);
     return fails != 0;

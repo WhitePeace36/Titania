@@ -878,6 +878,7 @@ static WINAPI UINT tt_MsiSetExternalUIRecord(void *handler, DWORD filter, void *
 static UINT enable_log(DWORD mode, const ustr &path, DWORD attrs, bool have_path)
 {
     tt::ScopedLock l(ui_lock);
+    ui.log_gen++;   /* open package logs reopen (this call may truncate their file) */
     if (!have_path || !mode) { ui.log_path.clear(); ui.log_mode = 0; return ERROR_SUCCESS; }
     std::string u = unix_path(path);
     if (u.empty()) return ERROR_INVALID_PARAMETER;

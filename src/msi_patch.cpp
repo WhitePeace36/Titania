@@ -301,7 +301,7 @@ static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int
              * DiskId when its own is taken (by another patch), and its PatchPackage row follows */
             if (tr && disk_col >= 0 && (mask & 1) && !rec[disk_col].null()) {
                 std::vector<Field> k{ rec[disk_col] };
-                if (t->find(k)) {
+                if (t->find(k, &deleted)) {
                     int mx = 0;
                     for (auto &r : t->rows) if (!deleted.count(r.get())) mx = std::max(mx, r->v[at[disk_col]].integer());
                     tr->disk_map[rec[disk_col].integer()] = mx + 1;
@@ -312,7 +312,8 @@ static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int
                 rec[media_col] = Field::of(tr->disk_map[rec[media_col].integer()]);
             std::vector<Field> keys;
             for (size_t c = 0; c < cols.size(); c++) if (cols[c].type & T_KEY) keys.push_back(rec[c]);
-            std::shared_ptr<Row> row = t->find(keys);
+            /* deleted rows stay in t->rows until the table is done (Compact): a lookup that scans skips them */
+            std::shared_ptr<Row> row = t->find(keys, &deleted);
             if (!mask) {
                 if (!row) { met |= XE_DELMISSINGROW; continue; }
                 t->unindex_row(*row);

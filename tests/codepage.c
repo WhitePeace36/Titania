@@ -1379,6 +1379,17 @@ static void test_nls_perf(void)
         /* Empty pattern matches at start (0) / end (sl) with length 0 */
         CHECK(fnFind(L"en-US", FIND_STARTSWITH, L"abc", -1, L"", -1, &found, NULL, NULL, 0) == 0 && found == 0);
         CHECK(fnFind(L"en-US", FIND_ENDSWITH, L"abc", -1, L"", -1, &found, NULL, NULL, 0) == 3 && found == 0);
+        /* an all-ignorable value matches the empty prefix/suffix, also where the search finds it inside src
+         * (bug: "-" found at 1 in "a-b" made FIND_STARTSWITH/ENDSWITH fail with -1) */
+        found = -7;
+        CHECK(fnFind(L"en-US", FIND_STARTSWITH | NORM_IGNORESYMBOLS, L"a-b", -1, L"-", -1, &found, NULL, NULL, 0) == 0 && found == 0 && GetLastError() == 0);
+        found = -7;
+        CHECK(fnFind(L"en-US", FIND_ENDSWITH | NORM_IGNORESYMBOLS, L"a-b", -1, L"-", -1, &found, NULL, NULL, 0) == 3 && found == 0 && GetLastError() == 0);
+        found = -7;
+        CHECK(fnFind(L"en-US", FIND_STARTSWITH | NORM_IGNORESYMBOLS, L"ab", -1, L"-", -1, &found, NULL, NULL, 0) == 0 && found == 0);
+        /* an empty src (-1) finds nothing that is not ignorable */
+        CHECK(fnFind(L"en-US", FIND_STARTSWITH, L"", -1, L"a", -1, &found, NULL, NULL, 0) == -1 && GetLastError() == 0);
+        CHECK(fnFind(L"en-US", FIND_ENDSWITH, L"", -1, L"a", -1, &found, NULL, NULL, 0) == -1 && GetLastError() == 0);
         /* Long non-matching string exercises O(N) UStringSearch instead of O(N^2) loop */
         WCHAR big[1025];
         for (int i = 0; i < 1024; i++) big[i] = L'a';

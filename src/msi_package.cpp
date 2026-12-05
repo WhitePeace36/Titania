@@ -228,27 +228,32 @@ void Package::log(const char *fmt, ...)
     va_end(a);
     TT_TRACE("msi: %s\n", b);
     std::string path;
+    uint32_t gen;
     {
         tt::ScopedLock l(ui_lock);
         path = ui.log_path;
+        gen = ui.log_gen;
     }
     tt::ScopedLock fl(log_file.lock);
     if (path.empty()) {
-        if (log_file.fp) { fflush(log_file.fp); fclose(log_file.fp); log_file.fp = nullptr; log_file.path.clear(); log_file.lines = 0; }
+        if (log_file.fp) { fclose(log_file.fp); log_file.fp = nullptr; log_file.path.clear(); }
         return;
     }
-    if (!log_file.fp || log_file.path != path) {
-        if (log_file.fp) { fflush(log_file.fp); fclose(log_file.fp); log_file.fp = nullptr; }
+    /* reopened after MsiEnableLog, even for the same path: it may have truncated the file */
+    if (!log_file.fp || log_file.path != path || log_file.gen != gen) {
+        if (log_file.fp) { fclose(log_file.fp); log_file.fp = nullptr; }
         log_file.fp = fopen(path.c_str(), "ae");
         if (!log_file.fp) { log_file.path.clear(); return; }
         log_file.path = path;
-        log_file.lines = 0;
+        log_file.gen = gen;
     }
     time_t t = time(nullptr);
     struct tm tm;
     localtime_r(&t, &tm);
     fprintf(log_file.fp, "MSI (s) [%02d:%02d:%02d]: %s\n", tm.tm_hour, tm.tm_min, tm.tm_sec, b);
-    if (++log_file.lines >= 32) { fflush(log_file.fp); log_file.lines = 0; }
+    /* every line out now: the frame lines (log_write), nested runs and custom actions write the file
+     * through their own streams, and programs read the log while the package is open */
+    fflush(log_file.fp);
 }
 
 /* Windows' verbose log frames every engine run, failed ones too: "=== Verbose logging started: ... Calling
