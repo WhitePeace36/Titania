@@ -18,8 +18,20 @@
 static std::string user_name() { return tt_user_name(); }
 static std::string full_name()
 {
-    struct passwd *p = getpwuid(getuid());
-    if (p && p->pw_gecos && *p->pw_gecos) { std::string g = p->pw_gecos; size_t c = g.find(','); if (c != std::string::npos) g.resize(c); if (!g.empty()) return g; }
+    long sz = sysconf(_SC_GETPW_R_SIZE_MAX);
+    size_t cap = sz > 0 && sz <= 65536 ? (size_t)sz : 1024;
+    struct passwd pwd, *p = nullptr;
+    std::vector<char> buf(cap);
+    uid_t uid = getuid();
+    int rc;
+    while ((rc = getpwuid_r(uid, &pwd, buf.data(), buf.size(), &p)) == ERANGE && buf.size() < 65536)
+        buf.resize(buf.size() * 2);
+    if (!rc && p && p->pw_gecos && *p->pw_gecos) {
+        std::string g = p->pw_gecos;
+        size_t c = g.find(',');
+        if (c != std::string::npos) g.resize(c);
+        if (!g.empty()) return g;
+    }
     return user_name();
 }
 static std::string computer_name() { return tt_fp::computer_name(); }   /* GetComputerName's (src/fingerprint.cpp) */

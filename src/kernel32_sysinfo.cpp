@@ -46,35 +46,43 @@ static WINAPI BOOL tt_GetSystemTimeAdjustment(DWORD *adj, DWORD *incr, BOOL *dis
 
 /* features that need OS support count only when the OS saves their registers (XCR0), as on
  * Windows: a CPU with AVX under a hypervisor that hides XSAVE reports no AVX */
-BOOL tt_processor_feature(DWORD f)
+static uint64_t proc_feature_mask;
+__attribute__((noinline)) static uint64_t compute_processor_features(void)
 {
-    unsigned a, b, c, d; __cpuid(1, a, b, c, d);
-    unsigned b7 = 0, c7 = 0, d7 = 0, a7 = 0; __cpuid_count(7, 0, a7, b7, c7, d7);
+    unsigned a = 0, b = 0, c = 0, d = 0; __cpuid(1, a, b, c, d);
+    unsigned b7 = 0, c7 = 0, d7 = 0, a7 = 0;
+    if (__get_cpuid_max(0, NULL) >= 7) __cpuid_count(7, 0, a7, b7, c7, d7);
     bool osxsave = (c >> 27) & 1;
     uint64_t xcr0 = 0;
     if (osxsave) { unsigned lo, hi; __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0)); xcr0 = ((uint64_t)hi << 32) | lo; }
     bool ymm = (xcr0 & 6) == 6, zmm = ymm && (xcr0 & 0xE0) == 0xE0;
-    switch (f) {
-    case 2: return 1;                 /* PF_COMPARE_EXCHANGE_DOUBLE */
-    case 3: return (d >> 23) & 1;     /* MMX */
-    case 6: return (d >> 25) & 1;     /* XMMI (SSE) */
-    case 7: return 0;                 /* 3DNOW */
-    case 8: return 1;                 /* RDTSC */
-    case 9: return 1;                 /* PAE */
-    case 10: return (d >> 26) & 1;    /* SSE2 */
-    case 12: return 1;                /* NX */
-    case 13: return c & 1;            /* SSE3 */
-    case 14: return (c >> 13) & 1;    /* CMPXCHG16B */
-    case 17: return osxsave;          /* XSAVE enabled */
-    case 23: return 1;                /* FASTFAIL */
-    case 36: return (c >> 9) & 1;     /* SSSE3 */
-    case 37: return (c >> 19) & 1;    /* SSE4_1 */
-    case 38: return (c >> 20) & 1;    /* SSE4_2 */
-    case 39: return ymm && ((c >> 28) & 1);      /* AVX */
-    case 40: return ymm && ((b7 >> 5) & 1);      /* AVX2 */
-    case 41: return zmm && ((b7 >> 16) & 1);     /* AVX512F */
-    default: return 0;
-    }
+    uint64_t m = 1ull << 63;                               /* initialized sentinel */
+    m |= 1ull << 2;                                        /* PF_COMPARE_EXCHANGE_DOUBLE */
+    if ((d >> 23) & 1) m |= 1ull << 3;                     /* MMX */
+    if ((d >> 25) & 1) m |= 1ull << 6;                     /* XMMI (SSE) */
+    m |= 1ull << 8;                                        /* RDTSC */
+    m |= 1ull << 9;                                        /* PAE */
+    if ((d >> 26) & 1) m |= 1ull << 10;                    /* SSE2 */
+    m |= 1ull << 12;                                       /* NX */
+    if (c & 1) m |= 1ull << 13;                            /* SSE3 */
+    if ((c >> 13) & 1) m |= 1ull << 14;                    /* CMPXCHG16B */
+    if (osxsave) m |= 1ull << 17;                          /* XSAVE enabled */
+    m |= 1ull << 23;                                       /* FASTFAIL */
+    if ((c >> 9) & 1) m |= 1ull << 36;                     /* SSSE3 */
+    if ((c >> 19) & 1) m |= 1ull << 37;                    /* SSE4_1 */
+    if ((c >> 20) & 1) m |= 1ull << 38;                    /* SSE4_2 */
+    if (ymm && ((c >> 28) & 1)) m |= 1ull << 39;           /* AVX */
+    if (ymm && ((b7 >> 5) & 1)) m |= 1ull << 40;           /* AVX2 */
+    if (zmm && ((b7 >> 16) & 1)) m |= 1ull << 41;          /* AVX512F */
+    __atomic_store_n(&proc_feature_mask, m, __ATOMIC_RELEASE);
+    return m;
+}
+BOOL tt_processor_feature(DWORD f)
+{
+    if (f >= 63) return 0;
+    uint64_t m = __atomic_load_n(&proc_feature_mask, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!m, 0)) m = compute_processor_features();
+    return (BOOL)((m >> f) & 1);
 }
 static WINAPI BOOL tt_IsProcessorFeaturePresent(DWORD f) { return tt_processor_feature(f); }
 

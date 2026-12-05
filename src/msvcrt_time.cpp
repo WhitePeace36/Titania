@@ -97,12 +97,27 @@ static void tz_read_locked(void)
     }
     free(e);
 }
-static void tz_lazy(void)
+struct tz_snap {
+    bool env;
+    int32_t timezone, dstbias, daylight;
+    char name[64];
+};
+static tz_snap tz_snapshot(bool need_name = false, bool dst_name = false)
 {
-    if (__atomic_load_n(&crt_tz_ready, __ATOMIC_ACQUIRE)) return;
     pthread_mutex_lock(&crt_tz_lock);
     if (!crt_tz_ready) { tz_read_locked(); __atomic_store_n(&crt_tz_ready, 1, __ATOMIC_RELEASE); }
+    tz_snap s;
+    s.env = crt_tz_env;
+    s.timezone = crt_timezone;
+    s.dstbias = crt_dstbias;
+    s.daylight = crt_daylight;
+    if (need_name) {
+        const char *src = crt_tzname[dst_name ? 1 : 0];
+        if (src) snprintf(s.name, sizeof s.name, "%s", src);
+        else s.name[0] = 0;
+    } else s.name[0] = 0;
     pthread_mutex_unlock(&crt_tz_lock);
+    return s;
 }
 /* an explicit _tzset reads the zone but leaves the CRT's "first time" flag alone: the first local conversion
  * after it reads TZ again (bug: it set the flag, so a TZ changed between _tzset and the first localtime
@@ -114,15 +129,16 @@ static CDECL void tt__tzset(void)
     pthread_mutex_unlock(&crt_tz_lock);
 }
 static_assert(sizeof(ms_tm) == 36, "MSVC struct tm");
-static void tm_from_ms(const ms_tm *m, struct tm *h, bool local)
+static void tm_from_ms(const ms_tm *m, struct tm *h, bool local, char tz_buf[64])
 {
     memset(h, 0, sizeof *h);
     h->tm_sec = m->tm_sec; h->tm_min = m->tm_min; h->tm_hour = m->tm_hour; h->tm_mday = m->tm_mday; h->tm_mon = m->tm_mon;
     h->tm_year = m->tm_year; h->tm_wday = m->tm_wday; h->tm_yday = m->tm_yday; h->tm_isdst = m->tm_isdst;
     if (local) {   /* %Z is _tzname[tm_isdst != 0], %z (UCRT) -(_timezone + _dstbias in summer time) */
-        tz_lazy();
-        h->tm_zone = crt_tzname[m->tm_isdst ? 1 : 0];
-        h->tm_gmtoff = -(long)(crt_timezone + (m->tm_isdst ? crt_dstbias : 0));
+        tz_snap s = tz_snapshot(true, m->tm_isdst != 0);
+        memcpy(tz_buf, s.name, 64);
+        h->tm_zone = tz_buf;
+        h->tm_gmtoff = -(long)(s.timezone + (m->tm_isdst ? s.dstbias : 0));
     } else h->tm_zone = "UTC";
 }
 /* Times are __time64_t internally. 32-bit Linux has a 32-bit time_t here, so the calendar is
@@ -184,13 +200,13 @@ static int64_t nth_sunday_yday(int64_t y, int mon, int week)
 }
 /* the CRT's _isindst for a TZ zone: tb is local standard time; summer time from 02:00 standard time on
  * the start day until 02:00 summer time (02:00 + _dstbias standard time) on the end day */
-static bool tz_us_isindst(const ms_tm *tb)
+static bool tz_us_isindst(const ms_tm *tb, int32_t dstbias)
 {
     int64_t y = (int64_t)tb->tm_year + 1900;
     int smon = 3, sweek = 2, emon = 11, eweek = 1;
     if (tb->tm_year < 107) { smon = 4; sweek = tb->tm_year < 87 ? 5 : 1; emon = 10; eweek = 5; }
     int64_t syd = nth_sunday_yday(y, smon, sweek), eyd = nth_sunday_yday(y, emon, eweek);
-    int64_t sms = 2 * 3600000LL, ems = 2 * 3600000LL + (int64_t)crt_dstbias * 1000;
+    int64_t sms = 2 * 3600000LL, ems = 2 * 3600000LL + (int64_t)dstbias * 1000;
     while (ems < 0) { ems += 86400000; eyd--; }
     while (ems >= 86400000) { ems -= 86400000; eyd++; }
     if (tb->tm_yday < syd || tb->tm_yday > eyd) return false;
@@ -200,10 +216,10 @@ static bool tz_us_isindst(const ms_tm *tb)
 }
 static bool local_breakdown(int64_t t, ms_tm *o)
 {
-    tz_lazy();
-    if (crt_tz_env) {
-        gm_breakdown(t - crt_timezone, o);
-        if (crt_daylight && tz_us_isindst(o)) { gm_breakdown(t - crt_timezone - crt_dstbias, o); o->tm_isdst = 1; }
+    tz_snap s = tz_snapshot();
+    if (s.env) {
+        gm_breakdown(t - s.timezone, o);
+        if (s.daylight && tz_us_isindst(o, s.dstbias)) { gm_breakdown(t - s.timezone - s.dstbias, o); o->tm_isdst = 1; }
         return true;
     }
     int dst, off = host_offset(t, &dst);
@@ -220,15 +236,16 @@ extern "C" void tt_crt_local_breakdown(int64_t t, void *out) { local_breakdown(t
 static int64_t ftime_dst_cache;                       /* (minute + 1) << 1 | flag */
 extern "C" void tt_crt_ftime_zone(int64_t t, int16_t *tz, int16_t *dst)
 {
-    tz_lazy();
-    *tz = (int16_t)(crt_timezone / 60);
+    tz_snap s = tz_snapshot();
+    *tz = (int16_t)(s.timezone / 60);
     int64_t key = (t / 60 + 1) << 1, v = __atomic_load_n(&ftime_dst_cache, __ATOMIC_RELAXED);
     if ((v & ~(int64_t)1) != key) {
         typedef DWORD (WINAPI *gtzi_t)(crt_tzi *);
         static gtzi_t gtzi;
-        if (!gtzi) gtzi = (gtzi_t)tt_builtin_lookup("kernel32", "GetTimeZoneInformation");
+        gtzi_t fn = __atomic_load_n(&gtzi, __ATOMIC_ACQUIRE);
+        if (!fn) { fn = (gtzi_t)tt_builtin_lookup("kernel32", "GetTimeZoneInformation"); __atomic_store_n(&gtzi, fn, __ATOMIC_RELEASE); }
         crt_tzi z;
-        DWORD id = gtzi ? gtzi(&z) : 0xFFFFFFFF;
+        DWORD id = fn ? fn(&z) : 0xFFFFFFFF;
         v = key | (id == 2 /* TIME_ZONE_ID_DAYLIGHT */ && z.DaylightDate.wMonth && z.DaylightBias);
         __atomic_store_n(&ftime_dst_cache, v, __ATOMIC_RELAXED);
     }
@@ -267,11 +284,12 @@ static int64_t crt_mktime(ms_tm *t, int64_t max, bool local)
 {
     if (!t) { errno = EINVAL; return -1; }
     int64_t f = fields_to_utc(t), r = f;
-    if (local) tz_lazy();
-    if (local && crt_tz_env) {   /* the CRT's arithmetic: the fields plus _timezone, plus _dstbias in summer time */
+    tz_snap s = {};
+    if (local) s = tz_snapshot();
+    if (local && s.env) {   /* the CRT's arithmetic: the fields plus _timezone, plus _dstbias in summer time */
         ms_tm n; gm_breakdown(f, &n);
-        r = f + crt_timezone;
-        if (t->tm_isdst > 0 || (t->tm_isdst < 0 && crt_daylight && tz_us_isindst(&n))) r += crt_dstbias;
+        r = f + s.timezone;
+        if (t->tm_isdst > 0 || (t->tm_isdst < 0 && s.daylight && tz_us_isindst(&n, s.dstbias))) r += s.dstbias;
     } else if (local) {
         int dst, off = host_offset(f, &dst);
         r = f - off;
@@ -296,7 +314,8 @@ static CDECL int32_t tt__mkgmtime32(ms_tm *t) { return (int32_t)crt_mktime(t, MA
 static size_t format_time(char *b, size_t n, const char *f, const ms_tm *t, const crt_lc_time_data *td, bool c99)
 {
     if (!b || !f || !n) { errno = EINVAL; return 0; }
-    struct tm h; if (t) tm_from_ms(t, &h, true);
+    char tz_buf[64];
+    struct tm h; if (t) tm_from_ms(t, &h, true, tz_buf);
     return crt_format_time(b, n, f, t ? &h : nullptr, td, c99);
 }
 /* the narrow forms: format and result in LC_TIME's code page (the engine works in UTF-8; bug: UTF-8 out) */

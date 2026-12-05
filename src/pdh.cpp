@@ -17,6 +17,7 @@
 #include <strings.h>
 #include <string>
 #include <unistd.h>
+#include <unordered_set>
 #include <vector>
 
 typedef LONG PDH_STATUS;
@@ -99,8 +100,22 @@ static bool parse(const char *p, kind *k, double *scale)
     return false;
 }
 
-static query *as_query(void *h) { query *q = (query *)h; return q && q->magic == QMAGIC ? q : nullptr; }
-static counter *as_counter(void *h) { counter *c = (counter *)h; return c && c->magic == CMAGIC ? c : nullptr; }
+static pthread_mutex_t pdh_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<query *> live_queries;
+static std::unordered_set<counter *> live_counters;
+
+static query *as_query_locked(void *h)
+{
+    if (!h) return nullptr;
+    auto it = live_queries.find((query *)h);
+    return it != live_queries.end() && (*it)->magic == QMAGIC ? *it : nullptr;
+}
+static counter *as_counter_locked(void *h)
+{
+    if (!h) return nullptr;
+    auto it = live_counters.find((counter *)h);
+    return it != live_counters.end() && (*it)->magic == CMAGIC ? *it : nullptr;
+}
 
 static WINAPI PDH_STATUS tt_PdhOpenQueryW(const WCHAR *src, DWORD_PTR user, void **out)
 {
@@ -108,6 +123,7 @@ static WINAPI PDH_STATUS tt_PdhOpenQueryW(const WCHAR *src, DWORD_PTR user, void
     if (!out) return PDH_INVALID_ARGUMENT;
     if (src && *src) return (PDH_STATUS)0x800007D0;   /* PDH_CSTATUS_NO_MACHINE: log files are not supported */
     query *q = new query(); q->magic = QMAGIC;
+    { tt::ScopedLock l(pdh_lock); live_queries.insert(q); }
     *out = q;
     return 0;
 }
@@ -115,13 +131,15 @@ static WINAPI PDH_STATUS tt_PdhOpenQueryA(const char *src, DWORD_PTR user, void 
 { return tt_PdhOpenQueryW(src && *src ? (const WCHAR *)u"x" : NULL, user, out); }
 static PDH_STATUS add_counter(void *hq, const char *path, void **out)
 {
-    query *q = as_query(hq);
+    tt::ScopedLock l(pdh_lock);
+    query *q = as_query_locked(hq);
     if (!q) return PDH_INVALID_HANDLE;
     if (!path || !out) return PDH_INVALID_ARGUMENT;
     kind k; double scale;
     if (!parse(path, &k, &scale)) return PDH_CSTATUS_NO_COUNTER;
     counter *c = new counter(); c->magic = CMAGIC; c->q = q; c->k = k; c->scale = scale;
     q->counters.push_back(c);
+    live_counters.insert(c);
     *out = c;
     return 0;
 }
@@ -140,7 +158,8 @@ static WINAPI PDH_STATUS tt_PdhValidatePathA(const char *path)
 
 static WINAPI PDH_STATUS tt_PdhCollectQueryData(void *hq)
 {
-    query *q = as_query(hq);
+    tt::ScopedLock l(pdh_lock);
+    query *q = as_query_locked(hq);
     if (!q) return PDH_INVALID_HANDLE;
     cpu_sample cpu = {}; bool have_cpu = false;
     for (counter *c : q->counters) {
@@ -161,7 +180,8 @@ static WINAPI PDH_STATUS tt_PdhCollectQueryData(void *hq)
 }
 static WINAPI PDH_STATUS tt_PdhGetFormattedCounterValue(void *hc, DWORD fmt, DWORD *type, PDH_FMT_COUNTERVALUE_ *v)
 {
-    counter *c = as_counter(hc);
+    tt::ScopedLock l(pdh_lock);
+    counter *c = as_counter_locked(hc);
     if (!c) return PDH_INVALID_HANDLE;
     if (!v) return PDH_INVALID_ARGUMENT;
     if (type) *type = 0;
@@ -185,8 +205,10 @@ static WINAPI PDH_STATUS tt_PdhGetFormattedCounterValue(void *hc, DWORD fmt, DWO
 }
 static WINAPI PDH_STATUS tt_PdhRemoveCounter(void *hc)
 {
-    counter *c = as_counter(hc);
+    tt::ScopedLock l(pdh_lock);
+    counter *c = as_counter_locked(hc);
     if (!c) return PDH_INVALID_HANDLE;
+    live_counters.erase(c);
     auto &v = c->q->counters;
     for (size_t i = 0; i < v.size(); i++) if (v[i] == c) { v.erase(v.begin() + i); break; }
     tt::kill_magic(c->magic); delete c;
@@ -194,9 +216,11 @@ static WINAPI PDH_STATUS tt_PdhRemoveCounter(void *hc)
 }
 static WINAPI PDH_STATUS tt_PdhCloseQuery(void *hq)
 {
-    query *q = as_query(hq);
+    tt::ScopedLock l(pdh_lock);
+    query *q = as_query_locked(hq);
     if (!q) return PDH_INVALID_HANDLE;
-    for (counter *c : q->counters) { tt::kill_magic(c->magic); delete c; }
+    live_queries.erase(q);
+    for (counter *c : q->counters) { live_counters.erase(c); tt::kill_magic(c->magic); delete c; }
     tt::kill_magic(q->magic); delete q;
     return 0;
 }

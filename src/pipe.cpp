@@ -534,6 +534,33 @@ static BOOL came_first(int fd)
     tt_set_last_error(gone ? ERROR_NO_DATA_ : ERROR_PIPE_CONNECTED_);
     return FALSE;
 }
+/* atomically install an accepted client socket on a server pipe object; closes c if disconnected or already set */
+static int install_accepted_fd(tt_object *o, tt_pipe *p, int c)
+{
+    if (p->n) {
+        guard(p->n);
+        ns_slot *s = slot_of(p);
+        if (s && s->state == S_DISCONNECTED) {
+            unguard(p->n);
+            close(c);
+            return -1;
+        }
+        int expected = -1;
+        if (!__atomic_compare_exchange_n(&o->u.file.fd, &expected, c, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            unguard(p->n);
+            close(c);
+            return expected;
+        }
+        unguard(p->n);
+        return c;
+    }
+    int expected = -1;
+    if (!__atomic_compare_exchange_n(&o->u.file.fd, &expected, c, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        close(c);
+        return expected;
+    }
+    return c;
+}
 static __thread bool listen_async;   /* FSCTL_PIPE_LISTEN on an overlapped handle, which waits here (not a synchronous wait) */
 static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
 {
@@ -545,13 +572,17 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
     if (s->state == S_DISCONNECTED) { s->state = S_LISTENING; bump(p->n); }   /* takes a client again */
     uint32_t st = s->state;
     unguard(p->n);
-    if (ref->u.file.fd >= 0 || st == S_CONNECTED) {
+    if (__atomic_load_n(&ref->u.file.fd, __ATOMIC_ACQUIRE) >= 0 || st == S_CONNECTED) {
         int fd = server_fd(ref.get(), p);
         if (fd >= 0) return came_first(fd);
     }
     if (ov) tt_overlapped_start(ov);
     int c = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);
-    if (c >= 0) { client_marked(p); ref->u.file.fd = c; return came_first(c); }
+    if (c >= 0) {
+        int fd = install_accepted_fd(ref.get(), p, c);
+        if (fd < 0) { tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }
+        return came_first(fd);
+    }
     if (p->nowait) { tt_set_last_error(ERROR_PIPE_LISTENING_); return FALSE; }
     if (ref->u.file.overlapped && ov) {
         __atomic_add_fetch(&p->accepts, 1, __ATOMIC_ACQ_REL);
@@ -568,7 +599,11 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
         }
         if (slot_state(p) == S_DISCONNECTED) { tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }   /* DisconnectNamedPipe from another thread */
         c = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);
-        if (c >= 0) { client_marked(p); ref->u.file.fd = c; break; }
+        if (c >= 0) {
+            int fd = install_accepted_fd(ref.get(), p, c);
+            if (fd < 0) { tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }
+            break;
+        }
         if (errno != EAGAIN && errno != EINTR && errno != ECONNABORTED) { tt_set_last_error(ERROR_BROKEN_PIPE_); return FALSE; }
     }
     if (ov) tt_overlapped_complete(ref.get(), ov, 0, 0, true);

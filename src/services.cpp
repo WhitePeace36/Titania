@@ -1109,10 +1109,11 @@ typedef void (WINAPI *service_main_w)(DWORD, WCHAR **);
 typedef DWORD (WINAPI *handler_ex)(DWORD, DWORD, void *, void *);
 typedef void (WINAPI *handler_plain)(DWORD);
 struct running {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::string name;
     handler_ex hex = nullptr; handler_plain h = nullptr; void *ctx = nullptr;
     status st;
-    volatile bool stopped = false;
+    bool stopped = false;
     DWORD bits = 0;   /* SetServiceBits: what the LanMan server would announce (Titania announces nothing) */
     std::vector<std::vector<WCHAR>> argv_store;
     std::vector<WCHAR *> argv;
@@ -1157,7 +1158,7 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
     for (auto &v : r->argv_store) r->argv.push_back(v.data());
     r->argv.push_back(nullptr);
     r->argv.pop_back();
-    current = r;
+    __atomic_store_n(&current, r, __ATOMIC_RELEASE);
     socklen_t al; sockaddr_un a;
     int ls = -1, lockf_ = -1;
     ino_t bound_ino = 0;
@@ -1201,7 +1202,7 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
     HANDLE t = k32<ct_t>("CreateThread")(nullptr, 0, service_thread, r, 0, nullptr);
     if (t) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(t);
     /* control requests until the service reports SERVICE_STOPPED */
-    while (!r->stopped) {
+    while (!__atomic_load_n(&r->stopped, __ATOMIC_ACQUIRE)) {
         pollfd p = { ls, POLLIN, 0 };
         if (ls < 0 || poll(&p, 1, 200) <= 0) { if (ls < 0) usleep(200000); continue; }
         int c = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
@@ -1217,8 +1218,10 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
                 TT_TRACE("service %s: a control request of another protocol refused\n", me.c_str());
             } else {
                 DWORD reply = 0;
-                if (r->hex) reply = r->hex((DWORD)code, 0, nullptr, r->ctx);
-                else if (r->h) r->h((DWORD)code);
+                handler_ex hex; handler_plain h; void *ctx;
+                { tt::ScopedLock l(r->lock); hex = r->hex; h = r->h; ctx = r->ctx; }
+                if (hex) reply = hex((DWORD)code, 0, nullptr, ctx);
+                else if (h) h((DWORD)code);
                 else reply = ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
                 if (code == 4 /* INTERROGATE */) reply = 0;
                 char b[16]; snprintf(b, sizeof b, "%u\n", reply);
@@ -1243,9 +1246,10 @@ static WINAPI BOOL tt_StartServiceCtrlDispatcherA(const table_entry<char> *t) { 
 static void *register_handler(const std::string &name, handler_ex hex, handler_plain h, void *ctx)
 {
     (void)name;
-    if (!current) { tt_set_last_error(ERROR_SERVICE_DOES_NOT_EXIST); return nullptr; }
-    current->hex = hex; current->h = h; current->ctx = ctx;
-    return current;
+    running *r = __atomic_load_n(&current, __ATOMIC_ACQUIRE);
+    if (!r) { tt_set_last_error(ERROR_SERVICE_DOES_NOT_EXIST); return nullptr; }
+    { tt::ScopedLock l(r->lock); r->hex = hex; r->h = h; r->ctx = ctx; }
+    return r;
 }
 static WINAPI void *tt_RegisterServiceCtrlHandlerExW(const WCHAR *n, handler_ex h, void *ctx) { return register_handler(w8(n), h, nullptr, ctx); }
 static WINAPI void *tt_RegisterServiceCtrlHandlerExA(const char *n, handler_ex h, void *ctx) { return register_handler(a8(n), h, nullptr, ctx); }
@@ -1253,13 +1257,19 @@ static WINAPI void *tt_RegisterServiceCtrlHandlerW(const WCHAR *n, handler_plain
 static WINAPI void *tt_RegisterServiceCtrlHandlerA(const char *n, handler_plain h) { return register_handler(a8(n), nullptr, h, nullptr); }
 static WINAPI BOOL tt_SetServiceStatus(void *h, const DWORD *st)
 {
+    running *cur = __atomic_load_n(&current, __ATOMIC_ACQUIRE);
     running *r = (running *)h;
-    if (!r || r != current || !st) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    r->st.type = st[0]; r->st.state = st[1]; r->st.controls = st[2]; r->st.exit = st[3]; r->st.specific = st[4]; r->st.checkpoint = st[5]; r->st.wait = st[6];
-    r->st.pid = (DWORD)getpid(); r->st.connected = st[1] != SVC_STOPPED;
-    write_status(r->name, r->st);
+    if (!r || r != cur || !st) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    status snap;
+    {
+        tt::ScopedLock l(r->lock);
+        r->st.type = st[0]; r->st.state = st[1]; r->st.controls = st[2]; r->st.exit = st[3]; r->st.specific = st[4]; r->st.checkpoint = st[5]; r->st.wait = st[6];
+        r->st.pid = (DWORD)getpid(); r->st.connected = st[1] != SVC_STOPPED;
+        snap = r->st;
+    }
+    write_status(r->name, snap);
     if (tt_debug > 1) TT_TRACE("service %s: state %u controls %#x\n", r->name.c_str(), st[1], st[2]);
-    if (st[1] == SVC_STOPPED) r->stopped = true;
+    if (st[1] == SVC_STOPPED) __atomic_store_n(&r->stopped, true, __ATOMIC_RELEASE);
     return TRUE;
 }
 /* service security (review 162): the service's descriptor (service_sd: stored or Windows' default), the SCM's default
