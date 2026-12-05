@@ -3412,6 +3412,133 @@ static void test_mfplat_parity(void)
     FreeLibrary(hevr);
 }
 
+/* Medium #22: Sample::CopyToBuffer / ConvertToContiguousBuffer Lock() error checks & TOCTOU overflow guard */
+typedef struct {
+    IMFMediaBuffer iface;
+    LONG refs;
+    BYTE data[128];
+    DWORD max_len;
+    DWORD reported_len;
+    DWORD lock_len;
+    HRESULT lock_hr;
+    int locks;
+    int unlocks;
+    int set_len_calls;
+} TrickBuf;
+
+static HRESULT WINAPI tb_qi(IMFMediaBuffer *t, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IMFMediaBuffer)) {
+        *out = t; IMFMediaBuffer_AddRef(t); return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI tb_addref(IMFMediaBuffer *t) { return InterlockedIncrement(&((TrickBuf *)t)->refs); }
+static ULONG WINAPI tb_release(IMFMediaBuffer *t) { return InterlockedDecrement(&((TrickBuf *)t)->refs); }
+static HRESULT WINAPI tb_lock(IMFMediaBuffer *t, BYTE **p, DWORD *max, DWORD *cur)
+{
+    TrickBuf *b = (TrickBuf *)t;
+    if (b->lock_hr < 0) return b->lock_hr;
+    b->locks++;
+    if (p) *p = b->data;
+    if (max) *max = b->max_len;
+    if (cur) *cur = b->lock_len;
+    return S_OK;
+}
+static HRESULT WINAPI tb_unlock(IMFMediaBuffer *t) { ((TrickBuf *)t)->unlocks++; return S_OK; }
+static HRESULT WINAPI tb_get_cur(IMFMediaBuffer *t, DWORD *n) { *n = ((TrickBuf *)t)->reported_len; return S_OK; }
+static HRESULT WINAPI tb_set_cur(IMFMediaBuffer *t, DWORD n)
+{
+    TrickBuf *b = (TrickBuf *)t;
+    b->set_len_calls++;
+    b->reported_len = b->lock_len = n;
+    return S_OK;
+}
+static HRESULT WINAPI tb_get_max(IMFMediaBuffer *t, DWORD *n) { *n = ((TrickBuf *)t)->max_len; return S_OK; }
+static IMFMediaBufferVtbl tb_vtbl = { tb_qi, tb_addref, tb_release, tb_lock, tb_unlock, tb_get_cur, tb_set_cur, tb_get_max };
+
+static void test_sample_copy_to_buffer_safety(void)
+{
+    IMFSample *smp = NULL;
+    CHECK(MFCreateSample(&smp) == S_OK && smp);
+
+    /* Case A: dst->Lock fails -> returns error, never unlocks or sets length */
+    TrickBuf src = { { &tb_vtbl }, 1, { 1, 2, 3, 4 }, 128, 4, 4, S_OK, 0, 0, 0 };
+    TrickBuf dst = { { &tb_vtbl }, 1, { 0 }, 16, 0, 0, E_FAIL, 0, 0, 0 };
+    CHECK(IMFSample_AddBuffer(smp, &src.iface) == S_OK);
+    CHECK(IMFSample_CopyToBuffer(smp, &dst.iface) == E_FAIL);
+    CHECK(dst.unlocks == 0 && dst.set_len_calls == 0);
+
+    /* Case B: src->Lock fails -> returns error, dst properly unlocked */
+    src.lock_hr = E_ACCESSDENIED;
+    dst.lock_hr = S_OK;
+    CHECK(IMFSample_CopyToBuffer(smp, &dst.iface) == E_ACCESSDENIED);
+    CHECK(dst.locks == 1 && dst.unlocks == 1 && dst.set_len_calls == 0);
+
+    /* Case B2: ConvertToContiguousBuffer propagates Lock failure and keeps original buffers */
+    {
+        TrickBuf src2 = { { &tb_vtbl }, 1, { 5, 6, 7, 8 }, 128, 4, 4, S_OK, 0, 0, 0 };
+        CHECK(IMFSample_AddBuffer(smp, &src2.iface) == S_OK);
+        IMFMediaBuffer *contig = (IMFMediaBuffer *)1;
+        DWORD count = 0;
+        CHECK(IMFSample_ConvertToContiguousBuffer(smp, &contig) == E_ACCESSDENIED && !contig);
+        CHECK(IMFSample_GetBufferCount(smp, &count) == S_OK && count == 2);
+        CHECK(IMFSample_RemoveBufferByIndex(smp, 1) == S_OK);
+        CHECK(src2.refs == 1);
+    }
+
+    /* Case C: TOCTOU growth (GetCurrentLength reports 4, Lock returns 64 into 8-byte dst) -> MF_E_BUFFERTOOSMALL, canary intact */
+    src.lock_hr = S_OK;
+    src.reported_len = 4;
+    src.lock_len = 64;
+    memset(src.data, 0xAA, 64);
+    dst.max_len = 8;
+    dst.locks = dst.unlocks = dst.set_len_calls = 0;
+    memset(dst.data, 0x55, sizeof dst.data);
+    CHECK(IMFSample_CopyToBuffer(smp, &dst.iface) == MF_E_BUFFERTOOSMALL);
+    CHECK(src.locks == 1 && src.unlocks == 1);
+    CHECK(dst.locks == 1 && dst.unlocks == 1 && dst.set_len_calls == 0);
+    for (int i = 8; i < 64; i++) CHECK(dst.data[i] == 0x55);
+
+    /* Case D: TOCTOU shrink (GetCurrentLength reports 8, Lock returns 3) -> copies 3 and sets current length 3 */
+    src.reported_len = 8;
+    src.lock_len = 3;
+    src.data[0] = 0x11; src.data[1] = 0x22; src.data[2] = 0x33;
+    dst.max_len = 16;
+    dst.locks = dst.unlocks = dst.set_len_calls = 0;
+    CHECK(IMFSample_CopyToBuffer(smp, &dst.iface) == S_OK);
+    CHECK(dst.reported_len == 3 && dst.data[0] == 0x11 && dst.data[1] == 0x22 && dst.data[2] == 0x33);
+
+    IMFSample_Release(smp);
+    CHECK(src.refs == 1 && dst.refs == 1);
+}
+
+/* High #16: reading only one stream while another stays selected must drain cleanly without stalling */
+static void test_reader_unread_stream(void)
+{
+    IMFSourceReader *r = NULL;
+    CHECK(MFCreateSourceReaderFromURL(L"mftest.mp4", NULL, &r) == S_OK && r);
+    if (!r) return;
+    /* Leave both video and audio selected (default), read ONLY video to EOS */
+    int vcount = 0;
+    for (;;) {
+        DWORD act = 0, flags = 0; LONGLONG ts = 0; IMFSample *s = NULL;
+        HRESULT hr = IMFSourceReader_ReadSample(r, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &act, &flags, &ts, &s);
+        CHECK(hr == S_OK);
+        if (s) { IMFSample_Release(s); vcount++; }
+        if (hr != S_OK || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) break;
+    }
+    CHECK(vcount >= 8);
+    /* Flushing and seeking still works cleanly after unread audio packets accumulated */
+    CHECK(IMFSourceReader_Flush(r, MF_SOURCE_READER_ALL_STREAMS) == S_OK);
+    PROPVARIANT pv; PropVariantInit(&pv); pv.vt = VT_I8; pv.hVal.QuadPart = 0;
+    CHECK(IMFSourceReader_SetCurrentPosition(r, &null_guid, &pv) == S_OK);
+    DWORD act = 0, flags = 0; LONGLONG ts = 0; IMFSample *s = NULL;
+    CHECK(IMFSourceReader_ReadSample(r, MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &act, &flags, &ts, &s) == S_OK && s);
+    if (s) IMFSample_Release(s);
+    IMFSourceReader_Release(r);
+}
+
 int main(int argc, char **argv)
 {
     IMFSourceReader *r = (IMFSourceReader *)1;
@@ -3432,7 +3559,8 @@ int main(int argc, char **argv)
     test_attr_serialize_and_wrapper();
     test_rtwq_mmcss_and_helpers();
     test_mfplat_parity();
-    if (argc > 1 && !strcmp(argv[1], "media")) { test_reader(); test_reader_strict_stream(); }
+    test_sample_copy_to_buffer_safety();
+    if (argc > 1 && !strcmp(argv[1], "media")) { test_reader(); test_reader_strict_stream(); test_reader_unread_stream(); }
     CHECK(MFShutdown() == S_OK);
     if (!fails) printf(argc > 1 ? "MFPLAT MEDIA OK\n" : "MFPLAT OK\n");
     return fails;

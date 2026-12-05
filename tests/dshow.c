@@ -430,6 +430,35 @@ static void test_graph(void)
 }
 
 /* ------------------------------------------------------------------ filters without media */
+static HRESULT WINAPI ds_mock_qi(IPin *t, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IPin)) { *out = t; return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI ds_mock_ref(IPin *t) { (void)t; return 1; }
+static HRESULT WINAPI ds_mock_enot(IPin *t) { (void)t; return E_NOTIMPL; }
+static HRESULT WINAPI ds_mock_dir(IPin *t, PIN_DIRECTION *d) { (void)t; *d = PINDIR_OUTPUT; return S_OK; }
+static IPinVtbl ds_mock_pin_vtbl = {
+    .QueryInterface = ds_mock_qi,
+    .AddRef = ds_mock_ref,
+    .Release = ds_mock_ref,
+    .Connect = (void *)ds_mock_enot,
+    .ReceiveConnection = (void *)ds_mock_enot,
+    .Disconnect = (void *)ds_mock_enot,
+    .ConnectedTo = (void *)ds_mock_enot,
+    .ConnectionMediaType = (void *)ds_mock_enot,
+    .QueryPinInfo = (void *)ds_mock_enot,
+    .QueryDirection = ds_mock_dir,
+    .QueryId = (void *)ds_mock_enot,
+    .QueryAccept = (void *)ds_mock_enot,
+    .EnumMediaTypes = (void *)ds_mock_enot,
+    .QueryInternalConnections = (void *)ds_mock_enot,
+    .EndOfStream = (void *)ds_mock_enot,
+    .BeginFlush = (void *)ds_mock_enot,
+    .EndFlush = (void *)ds_mock_enot,
+    .NewSegment = (void *)ds_mock_enot,
+};
+
 static void test_filters(void)
 {
     /* the File Source (Async) */
@@ -653,6 +682,68 @@ static void test_filters(void)
         IAMFilterMiscFlags_Release(mf);
     }
     if (ds) CHECK(IBaseFilter_Release(ds) == 0);
+
+    /* Medium #23: AudioRenderer (DSoundRender) with nAvgBytesPerSec == 0 or < nBlockAlign must not SIGFPE */
+    {
+        IPin mock_out = { &ds_mock_pin_vtbl };
+        static const DWORD test_abps[2] = { 0, 1 };
+        for (int k = 0; k < 2; k++) {
+            IBaseFilter *ar = new_filter(&CLSID_DSoundRender);
+            CHECK(ar != NULL);
+            if (!ar) continue;
+            IPin *in = find_pin(ar, PINDIR_INPUT, 0);
+            IMemInputPin *mi = NULL;
+            CHECK(in && IPin_QueryInterface(in, &IID_IMemInputPin, (void **)&mi) == S_OK && mi);
+            WAVEFORMATEX wf;
+            memset(&wf, 0, sizeof wf);
+            wf.wFormatTag = WAVE_FORMAT_PCM;
+            wf.nChannels = 2;
+            wf.nSamplesPerSec = 48000;
+            wf.wBitsPerSample = 16;
+            wf.nBlockAlign = 4;
+            wf.nAvgBytesPerSec = test_abps[k];
+            AM_MEDIA_TYPE mt;
+            memset(&mt, 0, sizeof mt);
+            mt.majortype = MEDIATYPE_Audio;
+            mt.subtype = MEDIASUBTYPE_PCM;
+            mt.formattype = FORMAT_WaveFormatEx;
+            mt.bFixedSizeSamples = TRUE;
+            mt.lSampleSize = 4;
+            mt.cbFormat = sizeof wf;
+            mt.pbFormat = (BYTE *)&wf;
+            CHECK_HR(IPin_QueryAccept(in, &mt), S_OK);
+            HRESULT hr = IPin_ReceiveConnection(in, &mock_out, &mt);
+            CHECK(hr == S_OK);
+            if (hr == S_OK && mi) {
+                IMemAllocator *alloc = NULL;
+                ALLOCATOR_PROPERTIES req = { 2, 1024, 4, 0 }, act;
+                CHECK(CoCreateInstance(&CLSID_MemoryAllocator, NULL, CLSCTX_INPROC_SERVER, &IID_IMemAllocator, (void **)&alloc) == S_OK && alloc);
+                CHECK(IMemAllocator_SetProperties(alloc, &req, &act) == S_OK);
+                CHECK(IMemAllocator_Commit(alloc) == S_OK);
+                CHECK_HR(IBaseFilter_Run(ar, 0), S_OK);
+                IMediaSample *smp = NULL;
+                if (IMemAllocator_GetBuffer(alloc, &smp, NULL, NULL, 0) == S_OK && smp) {
+                    BYTE *p = NULL;
+                    IMediaSample_GetPointer(smp, &p);
+                    memset(p, 0, 256);
+                    IMediaSample_SetActualDataLength(smp, 256);
+                    CHECK_HR(IMemInputPin_Receive(mi, smp), S_OK);
+                    IMediaSample_Release(smp);
+                }
+                CHECK_HR(IBaseFilter_Stop(ar), S_OK);
+                IMemAllocator_Decommit(alloc);
+                IMemAllocator_Release(alloc);
+                IPin_Disconnect(in);
+            }
+            /* Overflowing nSamplesPerSec * nBlockAlign must be rejected */
+            wf.nSamplesPerSec = 0x20000000u;
+            wf.nAvgBytesPerSec = 0;
+            CHECK_HR(IPin_QueryAccept(in, &mt), S_FALSE);
+            if (mi) IMemInputPin_Release(mi);
+            if (in) IPin_Release(in);
+            CHECK(IBaseFilter_Release(ar) == 0);
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ media */

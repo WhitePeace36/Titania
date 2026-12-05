@@ -709,6 +709,262 @@ static void test_mmcss_join_deadline(void)
     CloseHandle(cb.ev);
 }
 
+/* ---- Audit-A4b regression tests: High #15 (periodic sync + shutdown cleanup) & Arch #4 (priorities + MMCSS) ---- */
+
+typedef struct {
+    IUnknown iface;
+    volatile LONG ref;
+    HANDLE entered;
+    volatile LONG inside;
+    volatile LONG completed;
+    volatile LONG freed;
+} PeriodicSyncCtx;
+
+static HRESULT WINAPI ps_qi(IUnknown *t, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown)) { *out = t; IUnknown_AddRef(t); return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI ps_addref(IUnknown *t) { return InterlockedIncrement(&((PeriodicSyncCtx *)t)->ref); }
+static ULONG WINAPI ps_release(IUnknown *t) { return InterlockedDecrement(&((PeriodicSyncCtx *)t)->ref); }
+static IUnknownVtbl ps_vtbl = { ps_qi, ps_addref, ps_release };
+
+static void WINAPI periodic_sync_cb(IUnknown *ctx)
+{
+    PeriodicSyncCtx *c = (PeriodicSyncCtx *)ctx;
+    if (!c) return;
+    if (InterlockedExchange(&c->inside, 1) == 0) {
+        SetEvent(c->entered);
+        Sleep(60);
+        CHECK(InterlockedCompareExchange(&c->freed, 0, 0) == 0);
+        InterlockedIncrement(&c->completed);
+    }
+}
+
+static volatile DWORD self_rem_key;
+static volatile LONG self_rem_calls;
+static volatile HRESULT self_rem_hr = E_FAIL;
+static HANDLE self_rem_done;
+
+static void WINAPI periodic_self_remove_cb(IUnknown *ctx)
+{
+    (void)ctx;
+    LONG n = InterlockedIncrement(&self_rem_calls);
+    if (n == 1) {
+        DWORD k;
+        while ((k = (DWORD)InterlockedCompareExchange((volatile LONG *)&self_rem_key, 0, 0)) == 0) Sleep(1);
+        self_rem_hr = pRtwqRemovePeriodicCallback(k);
+        SetEvent(self_rem_done);
+    }
+}
+
+typedef struct {
+    IRtwqAsyncCallback iface;
+    volatile LONG ref;
+    HANDLE gate;
+    HANDLE blocked_ev;
+    HANDLE done_ev;
+    int expected;
+    volatile LONG count;
+    int order[16];
+} PrioCb;
+
+static HRESULT WINAPI pcb_qi(IRtwqAsyncCallback *t, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IRtwqAsyncCallback)) {
+        *out = t; IRtwqAsyncCallback_AddRef(t); return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI pcb_addref(IRtwqAsyncCallback *t) { return InterlockedIncrement(&((PrioCb *)t)->ref); }
+static ULONG WINAPI pcb_release(IRtwqAsyncCallback *t) { return InterlockedDecrement(&((PrioCb *)t)->ref); }
+static HRESULT WINAPI pcb_params(IRtwqAsyncCallback *t, DWORD *f, DWORD *q) { (void)t; (void)f; (void)q; return E_NOTIMPL; }
+static HRESULT WINAPI pcb_invoke(IRtwqAsyncCallback *t, IRtwqAsyncResult *r)
+{
+    PrioCb *c = (PrioCb *)t;
+    Token *tok = (Token *)IRtwqAsyncResult_GetStateNoAddRef(r);
+    int v = tok ? tok->value : -999;
+    if (v == -100) {
+        SetEvent(c->blocked_ev);
+        WaitForSingleObject(c->gate, 5000);
+        return S_OK;
+    }
+    LONG idx = InterlockedIncrement(&c->count) - 1;
+    if (idx >= 0 && idx < 16) c->order[idx] = v;
+    if (idx + 1 >= c->expected) SetEvent(c->done_ev);
+    return S_OK;
+}
+static IRtwqAsyncCallbackVtbl pcb_vtbl = { pcb_qi, pcb_addref, pcb_release, pcb_params, pcb_invoke };
+
+static void check_queue_priority_order(DWORD q)
+{
+    PrioCb cb = { { &pcb_vtbl }, 1, CreateEventW(NULL, TRUE, FALSE, NULL),
+                  CreateEventW(NULL, FALSE, FALSE, NULL), CreateEventW(NULL, FALSE, FALSE, NULL),
+                  7, 0, { 0 } };
+    Token blocker = { { &tok_vtbl }, 1, -100 };
+    static const LONG prios[7] = { -1, 0, 1, 0, 2, 1, -2 };
+    static const int ids[7]    = { 10, 20, 30, 21, 40, 31, 50 };
+    static const int expect[7] = { 40, 30, 31, 20, 21, 10, 50 };
+    Token toks[7];
+    IRtwqAsyncResult *res = NULL;
+
+    CHECK(pRtwqCreateAsyncResult(NULL, &cb.iface, &blocker.iface, &res) == S_OK);
+    CHECK(pRtwqPutWorkItem(q, 0, res) == S_OK);
+    IRtwqAsyncResult_Release(res);
+    CHECK(WaitForSingleObject(cb.blocked_ev, 3000) == WAIT_OBJECT_0);
+
+    for (int i = 0; i < 7; i++) {
+        toks[i].iface.lpVtbl = &tok_vtbl;
+        toks[i].ref = 1;
+        toks[i].value = ids[i];
+        CHECK(pRtwqCreateAsyncResult(NULL, &cb.iface, &toks[i].iface, &res) == S_OK);
+        CHECK(pRtwqPutWorkItem(q, prios[i], res) == S_OK);
+        IRtwqAsyncResult_Release(res);
+    }
+    SetEvent(cb.gate);
+    CHECK(WaitForSingleObject(cb.done_ev, 5000) == WAIT_OBJECT_0);
+    for (int i = 0; i < 7; i++) CHECK(cb.order[i] == expect[i]);
+    CHECK(wait_eq(&cb.ref, 1));
+    CloseHandle(cb.gate);
+    CloseHandle(cb.blocked_ev);
+    CloseHandle(cb.done_ev);
+}
+
+static void test_audit_regressions(void)
+{
+    /* High #15a: RemovePeriodicCallback keeps IUnknown ctx alive across in-flight callback (no UAF),
+     * RtwqShutdown waits for even a previously-removed in-flight callback, and self-removal works */
+    {
+        PeriodicSyncCtx *ctx = (PeriodicSyncCtx *)calloc(1, sizeof *ctx);
+        ctx->iface.lpVtbl = &ps_vtbl;
+        ctx->ref = 1;
+        ctx->entered = CreateEventW(NULL, FALSE, FALSE, NULL);
+        DWORD key = 0;
+        CHECK(pRtwqAddPeriodicCallback(periodic_sync_cb, &ctx->iface, &key) == S_OK && key != 0);
+        CHECK(WaitForSingleObject(ctx->entered, 3000) == WAIT_OBJECT_0);
+        /* Per Windows MSDN, RemovePeriodicCallback does not deadlock against a lock held by caller,
+         * and holds a COM ref on ctx until the in-flight callback finishes; RtwqShutdown waits for it. */
+        CHECK(pRtwqRemovePeriodicCallback(key) == S_OK);
+        CHECK(pRtwqShutdown() == S_OK);
+        CHECK(InterlockedCompareExchange(&ctx->completed, 0, 0) == 1);
+        InterlockedExchange(&ctx->freed, 1);
+        CHECK(ctx->ref == 1);
+        CHECK(pRtwqStartup() == S_OK);
+        Sleep(25);   /* verify callback never runs again after remove + restart */
+        CHECK(InterlockedCompareExchange(&ctx->completed, 0, 0) == 1);
+        CloseHandle(ctx->entered);
+        free(ctx);
+    }
+    {
+        self_rem_key = 0;
+        self_rem_calls = 0;
+        self_rem_hr = E_FAIL;
+        self_rem_done = CreateEventW(NULL, FALSE, FALSE, NULL);
+        DWORD key = 0;
+        CHECK(pRtwqAddPeriodicCallback(periodic_self_remove_cb, NULL, &key) == S_OK && key != 0);
+        InterlockedExchange((volatile LONG *)&self_rem_key, (LONG)key);
+        CHECK(WaitForSingleObject(self_rem_done, 3000) == WAIT_OBJECT_0);
+        CHECK(self_rem_hr == S_OK);
+        Sleep(30);
+        CHECK(InterlockedCompareExchange(&self_rem_calls, 0, 0) == 1);
+        CloseHandle(self_rem_done);
+    }
+
+    /* Arch #4: Priority-ordered dispatch on standard, window, and serial queues */
+    {
+        DWORD qstd = 0, qwin = 0, qser = 0;
+        CHECK(pRtwqAllocateWorkQueue(RTWQ_STANDARD_WORKQUEUE, &qstd) == S_OK);
+        check_queue_priority_order(qstd);
+        CHECK(pRtwqUnlockWorkQueue(qstd) == S_OK);
+
+        CHECK(pRtwqAllocateWorkQueue(RTWQ_WINDOW_WORKQUEUE, &qwin) == S_OK);
+        check_queue_priority_order(qwin);
+        CHECK(pRtwqUnlockWorkQueue(qwin) == S_OK);
+
+        CHECK(pRtwqAllocateWorkQueue(RTWQ_MULTITHREADED_WORKQUEUE, &qstd) == S_OK);
+        CHECK(pRtwqAllocateSerialWorkQueue(qstd, &qser) == S_OK);
+        check_queue_priority_order(qser);
+        CHECK(pRtwqUnlockWorkQueue(qser) == S_OK);
+        CHECK(pRtwqUnlockWorkQueue(qstd) == S_OK);
+    }
+
+    /* Arch #4: MMCSS-registered private, shared, and platform queues execute items cleanly */
+    {
+        DWORD q = 0, tid = 0, sq = 0, stid = 0;
+        SimpleCb cb = { { &scb_vtbl }, 1, CreateEventW(NULL, FALSE, FALSE, NULL), NULL, E_FAIL, 0 };
+        CHECK(pRtwqAllocateWorkQueue(RTWQ_STANDARD_WORKQUEUE, &q) == S_OK);
+        CHECK(pRtwqBeginRegisterWorkQueueWithMMCSS(q, L"Pro Audio", 0, 2, &cb.iface, NULL) == S_OK);
+        CHECK(WaitForSingleObject(cb.ev, 3000) == WAIT_OBJECT_0);
+        CHECK(pRtwqEndRegisterWorkQueueWithMMCSS(cb.last_res, &tid) == S_OK && tid != 0);
+
+        ResetEvent(cb.ev);
+        IRtwqAsyncResult *res = NULL;
+        CHECK(pRtwqCreateAsyncResult(NULL, &cb.iface, NULL, &res) == S_OK);
+        CHECK(pRtwqPutWorkItem(q, 1, res) == S_OK);
+        IRtwqAsyncResult_Release(res);
+        CHECK(WaitForSingleObject(cb.ev, 3000) == WAIT_OBJECT_0);
+        CHECK(pRtwqUnlockWorkQueue(q) == S_OK);
+
+        CHECK(pRtwqLockSharedWorkQueue(L"Playback", 1, &stid, &sq) == S_OK && stid != 0);
+        ResetEvent(cb.ev);
+        CHECK(pRtwqCreateAsyncResult(NULL, &cb.iface, NULL, &res) == S_OK);
+        CHECK(pRtwqPutWorkItem(sq, 0, res) == S_OK);
+        IRtwqAsyncResult_Release(res);
+        CHECK(WaitForSingleObject(cb.ev, 3000) == WAIT_OBJECT_0);
+        CHECK(pRtwqUnlockWorkQueue(sq) == S_OK);
+
+        DWORD ptid = 0;
+        CHECK(pRtwqRegisterPlatformWithMMCSS(L"Audio", &ptid, 1) == S_OK && ptid != 0);
+        ResetEvent(cb.ev);
+        CHECK(pRtwqCreateAsyncResult(NULL, &cb.iface, NULL, &res) == S_OK);
+        CHECK(pRtwqPutWorkItem(WQ_CB_STANDARD, 0, res) == S_OK);
+        IRtwqAsyncResult_Release(res);
+        CHECK(WaitForSingleObject(cb.ev, 3000) == WAIT_OBJECT_0);
+        CHECK(pRtwqUnregisterPlatformFromMMCSS() == S_OK);
+
+        if (cb.last_res) IRtwqAsyncResult_Release(cb.last_res);
+        CHECK(wait_eq(&cb.ref, 1));
+        CloseHandle(cb.ev);
+    }
+
+    /* High #15b: RtwqShutdown drains leaked open queues (including window thread), joins & deadlines */
+    {
+        DWORD qstd = 0, qwin = 0, qser = 0;
+        HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+        HANDLE cookie = NULL, dl = NULL;
+        CHECK(pRtwqAllocateWorkQueue(RTWQ_STANDARD_WORKQUEUE, &qstd) == S_OK);
+        CHECK(pRtwqAllocateWorkQueue(RTWQ_WINDOW_WORKQUEUE, &qwin) == S_OK);
+        CHECK(pRtwqAllocateSerialWorkQueue(qstd, &qser) == S_OK);
+        CHECK(pRtwqJoinWorkQueue(qstd, ev, &cookie) == S_OK && cookie != NULL);
+        CHECK(pRtwqSetDeadline(qstd, 100000, &dl) == S_OK && dl != NULL);
+
+        /* Shutdown without unlocking/unjoining/cancelling */
+        CHECK(pRtwqShutdown() == S_OK);
+        CHECK(pRtwqStartup() == S_OK);
+
+        /* Old queue IDs, join cookies, and deadline handles must all be gone */
+        CHECK(pRtwqUnlockWorkQueue(qstd) == RTWQ_E_INVALID_WORKQUEUE);
+        CHECK(pRtwqUnlockWorkQueue(qwin) == RTWQ_E_INVALID_WORKQUEUE);
+        CHECK(pRtwqUnlockWorkQueue(qser) == RTWQ_E_INVALID_WORKQUEUE);
+        CHECK(pRtwqCancelDeadline(dl) == E_INVALIDARG);
+        CloseHandle(ev);
+
+        /* New queues work cleanly after shutdown/startup cycle */
+        DWORD qnew = 0;
+        SimpleCb cb = { { &scb_vtbl }, 1, CreateEventW(NULL, FALSE, FALSE, NULL), NULL, E_FAIL, 0 };
+        IRtwqAsyncResult *res = NULL;
+        CHECK(pRtwqAllocateWorkQueue(RTWQ_WINDOW_WORKQUEUE, &qnew) == S_OK);
+        CHECK(pRtwqCreateAsyncResult(NULL, &cb.iface, NULL, &res) == S_OK);
+        CHECK(pRtwqPutWorkItem(qnew, 0, res) == S_OK);
+        IRtwqAsyncResult_Release(res);
+        CHECK(WaitForSingleObject(cb.ev, 3000) == WAIT_OBJECT_0);
+        CHECK(pRtwqUnlockWorkQueue(qnew) == S_OK);
+        if (cb.last_res) IRtwqAsyncResult_Release(cb.last_res);
+        CHECK(wait_eq(&cb.ref, 1));
+        CloseHandle(cb.ev);
+    }
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -718,6 +974,7 @@ int main(void)
         test_serial_and_shared_queues();
         test_waiting_scheduled_periodic();
         test_mmcss_join_deadline();
+        test_audit_regressions();
         CHECK(pRtwqShutdown() == S_OK);
     }
     if (!fails) printf("RTWORKQ OK\n");

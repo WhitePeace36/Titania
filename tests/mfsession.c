@@ -2250,6 +2250,441 @@ static void test_mf_parity(void)
     }
 }
 
+/* ================================================================== Audit-A4b regression tests */
+
+/* High #13: Grabber callback calling Shutdown() from OnProcessSample must not self-deadlock,
+ * and a buffer failing Lock() must not invoke OnProcessSample with an uninitialized pointer. */
+typedef struct {
+    IMFSampleGrabberSinkCallback iface;
+    LONG ref;
+    IMFMediaSink *sink;
+    HANDLE done;
+    volatile LONG got_sample;
+    volatile LONG got_shutdown;
+    volatile HRESULT shutdown_hr;
+} SelfShutdownGrabber;
+
+static HRESULT WINAPI ssg_qi(IMFSampleGrabberSinkCallback *i, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IMFClockStateSink) || IsEqualGUID(iid, &IID_IMFSampleGrabberSinkCallback)) {
+        *out = i; IMFSampleGrabberSinkCallback_AddRef(i); return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI ssg_addref(IMFSampleGrabberSinkCallback *i) { return InterlockedIncrement(&((SelfShutdownGrabber *)i)->ref); }
+static ULONG WINAPI ssg_release(IMFSampleGrabberSinkCallback *i) { return InterlockedDecrement(&((SelfShutdownGrabber *)i)->ref); }
+static HRESULT WINAPI ssg_start(IMFSampleGrabberSinkCallback *i, MFTIME s, LONGLONG o) { (void)i; (void)s; (void)o; return S_OK; }
+static HRESULT WINAPI ssg_stop(IMFSampleGrabberSinkCallback *i, MFTIME s) { (void)i; (void)s; return S_OK; }
+static HRESULT WINAPI ssg_pause(IMFSampleGrabberSinkCallback *i, MFTIME s) { (void)i; (void)s; return S_OK; }
+static HRESULT WINAPI ssg_restart(IMFSampleGrabberSinkCallback *i, MFTIME s) { (void)i; (void)s; return S_OK; }
+static HRESULT WINAPI ssg_rate(IMFSampleGrabberSinkCallback *i, MFTIME s, float r) { (void)i; (void)s; (void)r; return S_OK; }
+static HRESULT WINAPI ssg_setclock(IMFSampleGrabberSinkCallback *i, IMFPresentationClock *c) { (void)i; (void)c; return S_OK; }
+static HRESULT WINAPI ssg_sample(IMFSampleGrabberSinkCallback *i, REFGUID major, DWORD flags, LONGLONG t, LONGLONG d, const BYTE *buf, DWORD size)
+{
+    (void)major; (void)flags; (void)t; (void)d; (void)buf; (void)size;
+    SelfShutdownGrabber *g = (SelfShutdownGrabber *)i;
+    InterlockedIncrement(&g->got_sample);
+    if (g->sink) g->shutdown_hr = IMFMediaSink_Shutdown(g->sink);
+    if (g->done) SetEvent(g->done);
+    return S_OK;
+}
+static HRESULT WINAPI ssg_shutdown(IMFSampleGrabberSinkCallback *i)
+{
+    InterlockedIncrement(&((SelfShutdownGrabber *)i)->got_shutdown);
+    return S_OK;
+}
+static IMFSampleGrabberSinkCallbackVtbl ssg_vtbl = {
+    ssg_qi, ssg_addref, ssg_release, ssg_start, ssg_stop, ssg_pause, ssg_restart, ssg_rate, ssg_setclock, ssg_sample, ssg_shutdown
+};
+
+typedef struct {
+    IMFMediaBuffer iface;
+    LONG ref;
+} FailLockBuf;
+static HRESULT WINAPI flb_qi(IMFMediaBuffer *t, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IMFMediaBuffer)) { *out = t; IMFMediaBuffer_AddRef(t); return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI flb_addref(IMFMediaBuffer *t) { return InterlockedIncrement(&((FailLockBuf *)t)->ref); }
+static ULONG WINAPI flb_release(IMFMediaBuffer *t) { return InterlockedDecrement(&((FailLockBuf *)t)->ref); }
+static HRESULT WINAPI flb_lock(IMFMediaBuffer *t, BYTE **p, DWORD *m, DWORD *c) { (void)t; (void)p; (void)m; (void)c; return E_FAIL; }
+static HRESULT WINAPI flb_unlock(IMFMediaBuffer *t) { (void)t; return S_OK; }
+static HRESULT WINAPI flb_getcur(IMFMediaBuffer *t, DWORD *n) { (void)t; *n = 16; return S_OK; }
+static HRESULT WINAPI flb_setcur(IMFMediaBuffer *t, DWORD n) { (void)t; (void)n; return S_OK; }
+static HRESULT WINAPI flb_getmax(IMFMediaBuffer *t, DWORD *n) { (void)t; *n = 16; return S_OK; }
+static IMFMediaBufferVtbl flb_vtbl = { flb_qi, flb_addref, flb_release, flb_lock, flb_unlock, flb_getcur, flb_setcur, flb_getmax };
+
+/* High #14: Mock media source to test EventListener cycle/leak & BeginGetEvent failure */
+typedef struct {
+    IMFMediaSource iface;
+    LONG ref;
+    IMFMediaEventQueue *q;
+    IMFPresentationDescriptor *pd;
+    BOOL fail_begin;
+} MockSource;
+
+static HRESULT WINAPI ms_qi(IMFMediaSource *t, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IMFMediaEventGenerator) || IsEqualIID(iid, &IID_IMFMediaSource)) {
+        *out = t; IMFMediaSource_AddRef(t); return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI ms_addref(IMFMediaSource *t) { return InterlockedIncrement(&((MockSource *)t)->ref); }
+static ULONG WINAPI ms_release(IMFMediaSource *t) { return InterlockedDecrement(&((MockSource *)t)->ref); }
+static HRESULT WINAPI ms_getev(IMFMediaSource *t, DWORD f, IMFMediaEvent **e) { return IMFMediaEventQueue_GetEvent(((MockSource *)t)->q, f, e); }
+static HRESULT WINAPI ms_begin(IMFMediaSource *t, IMFAsyncCallback *cb, IUnknown *st)
+{
+    MockSource *m = (MockSource *)t;
+    if (m->fail_begin) return MF_E_SHUTDOWN;
+    return IMFMediaEventQueue_BeginGetEvent(m->q, cb, st);
+}
+static HRESULT WINAPI ms_end(IMFMediaSource *t, IMFAsyncResult *r, IMFMediaEvent **e) { return IMFMediaEventQueue_EndGetEvent(((MockSource *)t)->q, r, e); }
+static HRESULT WINAPI ms_qev(IMFMediaSource *t, MediaEventType ty, REFGUID g, HRESULT hr, const PROPVARIANT *v) { return IMFMediaEventQueue_QueueEventParamVar(((MockSource *)t)->q, ty, g, hr, v); }
+static HRESULT WINAPI ms_caps(IMFMediaSource *t, DWORD *c) { (void)t; *c = 0; return S_OK; }
+static HRESULT WINAPI ms_pd(IMFMediaSource *t, IMFPresentationDescriptor **pd) { return IMFPresentationDescriptor_Clone(((MockSource *)t)->pd, pd); }
+static HRESULT WINAPI ms_start(IMFMediaSource *t, IMFPresentationDescriptor *pd, const GUID *f, const PROPVARIANT *p) { (void)t; (void)pd; (void)f; (void)p; return S_OK; }
+static HRESULT WINAPI ms_stop(IMFMediaSource *t) { (void)t; return S_OK; }
+static HRESULT WINAPI ms_pause(IMFMediaSource *t) { (void)t; return S_OK; }
+static HRESULT WINAPI ms_shut(IMFMediaSource *t) { return IMFMediaEventQueue_Shutdown(((MockSource *)t)->q); }
+static IMFMediaSourceVtbl ms_vtbl = {
+    ms_qi, ms_addref, ms_release, ms_getev, ms_begin, ms_end, ms_qev, ms_caps, ms_pd, ms_start, ms_stop, ms_pause, ms_shut
+};
+
+typedef struct {
+    IMFPresentationClock *clock;
+    IMFSimpleAudioVolume *sv;
+    IMFAudioStreamVolume *av;
+    volatile LONG stop;
+} AudioRaceCtx;
+
+static DWORD WINAPI audio_race_thread(void *arg)
+{
+    AudioRaceCtx *c = (AudioRaceCtx *)arg;
+    for (int i = 0; !InterlockedCompareExchange(&c->stop, 0, 0) && i < 200; i++) {
+        if (c->sv) {
+            IMFSimpleAudioVolume_SetMasterVolume(c->sv, (i & 1) ? 0.5f : 0.8f);
+            IMFSimpleAudioVolume_SetMute(c->sv, (i & 2) != 0);
+        }
+        if (c->av) {
+            IMFAudioStreamVolume_SetChannelVolume(c->av, 0, (i & 1) ? 0.4f : 0.9f);
+        }
+        if (c->clock) {
+            if ((i % 4) == 0) IMFPresentationClock_Pause(c->clock);
+            else if ((i % 4) == 1) IMFPresentationClock_Start(c->clock, PRESENTATION_CURRENT_POSITION_);
+            else if ((i % 4) == 2) IMFPresentationClock_Stop(c->clock);
+            else IMFPresentationClock_Start(c->clock, 0);
+        }
+        Sleep(1);
+    }
+    return 0;
+}
+
+static void test_audit_a4b_basic(void)
+{
+    /* High #13a: Grabber OnProcessSample calling Sink::Shutdown must not self-deadlock */
+    {
+        SelfShutdownGrabber g = { { &ssg_vtbl }, 1, NULL, CreateEventW(NULL, FALSE, FALSE, NULL), 0, 0, E_FAIL };
+        IMFMediaType *mt = video_type(&MFVideoFormat_RGB32, 8, 8);
+        IMFActivate *act = NULL;
+        IMFMediaSink *sink = NULL;
+        IMFStreamSink *ss = NULL;
+        IMFMediaTypeHandler *h = NULL;
+        IMFPresentationClock *clock = NULL;
+        IMFPresentationTimeSource *ts = NULL;
+
+        CHECK(MFCreateSampleGrabberSinkActivate(mt, &g.iface, &act) == S_OK && act);
+        IMFActivate_SetUINT32(act, &MF_SAMPLEGRABBERSINK_IGNORE_CLOCK, 1);
+        CHECK(IMFActivate_ActivateObject(act, &IID_IMFMediaSink, (void **)&sink) == S_OK && sink);
+        g.sink = sink;
+        CHECK(IMFMediaSink_GetStreamSinkByIndex(sink, 0, &ss) == S_OK && ss);
+        CHECK(IMFStreamSink_GetMediaTypeHandler(ss, &h) == S_OK && h);
+        CHECK(IMFMediaTypeHandler_SetCurrentMediaType(h, mt) == S_OK);
+        CHECK(MFCreatePresentationClock(&clock) == S_OK && MFCreateSystemTimeSource(&ts) == S_OK);
+        CHECK(IMFPresentationClock_SetTimeSource(clock, ts) == S_OK);
+        CHECK(IMFMediaSink_SetPresentationClock(sink, clock) == S_OK);
+        CHECK(IMFPresentationClock_Start(clock, 0) == S_OK);
+
+        /* First submit a sample whose buffer fails Lock(): callback must NOT fire */
+        IMFSample *bad_smp = NULL;
+        FailLockBuf flb = { { &flb_vtbl }, 1 };
+        CHECK(MFCreateSample(&bad_smp) == S_OK && bad_smp);
+        CHECK(IMFSample_AddBuffer(bad_smp, &flb.iface) == S_OK);
+        IMFSample_SetSampleTime(bad_smp, 0);
+        CHECK(IMFStreamSink_ProcessSample(ss, bad_smp) == S_OK);
+        IMFSample_Release(bad_smp);
+        Sleep(30);
+        CHECK(InterlockedCompareExchange(&g.got_sample, 0, 0) == 0);
+
+        /* Now submit a valid sample: callback invokes Sink::Shutdown without deadlocking */
+        BYTE frame_zeros[8 * 8 * 4];
+        memset(frame_zeros, 0, sizeof frame_zeros);
+        IMFSample *good_smp = make_sample(frame_zeros, sizeof frame_zeros, 0, 333333);
+        CHECK(IMFStreamSink_ProcessSample(ss, good_smp) == S_OK);
+        IMFSample_Release(good_smp);
+        CHECK(WaitForSingleObject(g.done, 3000) == WAIT_OBJECT_0);
+        CHECK(g.got_sample == 1 && g.got_shutdown == 1 && g.shutdown_hr == S_OK);
+
+        IMFPresentationClock_Stop(clock);
+        IMFPresentationTimeSource_Release(ts);
+        IMFPresentationClock_Release(clock);
+        IMFMediaTypeHandler_Release(h);
+        IMFStreamSink_Release(ss);
+        IMFMediaSink_Release(sink);
+        IMFActivate_Release(act);
+        IMFMediaType_Release(mt);
+        CloseHandle(g.done);
+        CHECK(g.ref == 1);
+    }
+
+    /* High #13b: AudioRenderer concurrent WASAPI render / clock_stop / pause / volume / shutdown */
+    {
+        IMFMediaSink *sink = NULL;
+        if (MFCreateAudioRenderer(NULL, &sink) == S_OK && sink) {
+            IMFStreamSink *ss = NULL;
+            IMFMediaTypeHandler *h = NULL;
+            IMFMediaType *mt = NULL;
+            IMFPresentationClock *clock = NULL;
+            IMFPresentationTimeSource *ts = NULL;
+            IMFSimpleAudioVolume *sv = NULL;
+            IMFAudioStreamVolume *av = NULL;
+            CHECK(IMFMediaSink_GetStreamSinkByIndex(sink, 0, &ss) == S_OK && ss);
+            CHECK(IMFStreamSink_GetMediaTypeHandler(ss, &h) == S_OK && h);
+            CHECK(IMFMediaTypeHandler_GetMediaTypeByIndex(h, 0, &mt) == S_OK && mt);
+            CHECK(IMFMediaTypeHandler_SetCurrentMediaType(h, mt) == S_OK);
+            MFGetService((IUnknown *)sink, &MR_POLICY_VOLUME_SERVICE, &IID_IMFSimpleAudioVolume, (void **)&sv);
+            MFGetService((IUnknown *)sink, &MR_STREAM_VOLUME_SERVICE, &IID_IMFAudioStreamVolume, (void **)&av);
+            CHECK(MFCreatePresentationClock(&clock) == S_OK && MFCreateSystemTimeSource(&ts) == S_OK);
+            CHECK(IMFPresentationClock_SetTimeSource(clock, ts) == S_OK);
+            CHECK(IMFMediaSink_SetPresentationClock(sink, clock) == S_OK);
+            CHECK(IMFPresentationClock_Start(clock, 0) == S_OK);
+
+            UINT32 ba = 8;
+            IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_BLOCK_ALIGNMENT, &ba);
+            AudioRaceCtx ctx = { clock, sv, av, 0 };
+            HANDLE th = CreateThread(NULL, 0, audio_race_thread, &ctx, 0, NULL);
+            BYTE pcm_zeros[32 * 4 * 256];
+            memset(pcm_zeros, 0, sizeof pcm_zeros);
+            DWORD sample_bytes = ba * 256;
+            if (sample_bytes > sizeof pcm_zeros) sample_bytes = sizeof pcm_zeros;
+            for (int i = 0; i < 40; i++) {
+                IMFSample *s = make_sample(pcm_zeros, sample_bytes, (LONGLONG)i * 50000, 50000);
+                IMFStreamSink_ProcessSample(ss, s);
+                IMFSample_Release(s);
+                Sleep(1);
+            }
+            /* Shutdown concurrently with active rendering + clock/volume mutations */
+            CHECK(IMFMediaSink_Shutdown(sink) == S_OK);
+            InterlockedExchange(&ctx.stop, 1);
+            if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
+
+            if (sv) IMFSimpleAudioVolume_Release(sv);
+            if (av) IMFAudioStreamVolume_Release(av);
+            IMFPresentationTimeSource_Release(ts);
+            IMFPresentationClock_Release(clock);
+            IMFMediaType_Release(mt);
+            IMFMediaTypeHandler_Release(h);
+            IMFStreamSink_Release(ss);
+            IMFMediaSink_Release(sink);
+        }
+    }
+
+    /* High #14b: Session released without Shutdown() must not leak via EventListener cycle,
+     * and BeginGetEvent failure must not leak EventListener/Session/source. */
+    for (int mode = 0; mode < 2; mode++) {
+        IMFMediaSession *s = NULL;
+        IMFTopology *topo = NULL;
+        IMFTopologyNode *src_node = NULL, *out_node = NULL;
+        IMFMediaType *mt = audio_type(&MFAudioFormat_Float, 48000, 2, 32);
+        IMFStreamDescriptor *sd = NULL;
+        IMFPresentationDescriptor *pd = NULL;
+        Grabber g;
+        grabber_init(&g, 2);
+        IMFActivate *act = NULL;
+        IMFMediaSink *sink = NULL;
+        IMFStreamSink *ss = NULL;
+
+        MockSource ms = { { &ms_vtbl }, 1, NULL, NULL, mode == 1 };
+        CHECK(MFCreateEventQueue(&ms.q) == S_OK);
+        CHECK(MFCreateStreamDescriptor(0, 1, &mt, &sd) == S_OK);
+        CHECK(MFCreatePresentationDescriptor(1, &sd, &pd) == S_OK);
+        CHECK(IMFPresentationDescriptor_SelectStream(pd, 0) == S_OK);
+        ms.pd = pd;
+
+        CHECK(MFCreateSampleGrabberSinkActivate(mt, &g.iface, &act) == S_OK);
+        CHECK(IMFActivate_ActivateObject(act, &IID_IMFMediaSink, (void **)&sink) == S_OK);
+        CHECK(IMFMediaSink_GetStreamSinkByIndex(sink, 0, &ss) == S_OK);
+        IMFMediaTypeHandler *th = NULL;
+        IMFStreamSink_GetMediaTypeHandler(ss, &th);
+        IMFMediaTypeHandler_SetCurrentMediaType(th, mt);
+        IMFMediaTypeHandler_Release(th);
+
+        CHECK(MFCreateMediaSession(NULL, &s) == S_OK);
+        CHECK(MFCreateTopology(&topo) == S_OK);
+        CHECK(MFCreateTopologyNode(MF_TOPOLOGY_SOURCESTREAM_NODE, &src_node) == S_OK);
+        CHECK(MFCreateTopologyNode(MF_TOPOLOGY_OUTPUT_NODE, &out_node) == S_OK);
+        IMFTopologyNode_SetUnknown(src_node, &MF_TOPONODE_SOURCE, (IUnknown *)&ms.iface);
+        IMFTopologyNode_SetUnknown(src_node, &MF_TOPONODE_PRESENTATION_DESCRIPTOR, (IUnknown *)pd);
+        IMFTopologyNode_SetUnknown(src_node, &MF_TOPONODE_STREAM_DESCRIPTOR, (IUnknown *)sd);
+        IMFTopologyNode_SetObject(out_node, (IUnknown *)ss);
+        IMFTopology_AddNode(topo, src_node);
+        IMFTopology_AddNode(topo, out_node);
+        IMFTopologyNode_ConnectOutput(src_node, 0, out_node, 0);
+
+        CHECK(IMFMediaSession_SetTopology(s, MFSESSION_SETTOPOLOGY_NORESOLUTION, topo) == S_OK);
+        CHECK(wait_event((IMFMediaEventGenerator *)s, MESessionTopologySet, 3000, NULL) == S_OK);
+
+        /* Release Session WITHOUT calling Shutdown() or Close(): must reach refcount 0! */
+        CHECK(IMFMediaSession_Release(s) == 0);
+
+        /* Release caller's topology references and shutdown mock source queue so pending listener drops ms */
+        IMFTopologyNode_Release(src_node);
+        IMFTopologyNode_Release(out_node);
+        IMFTopology_Release(topo);
+        IMFMediaEventQueue_Shutdown(ms.q);
+        for (int i = 0; i < 200 && InterlockedCompareExchange(&ms.ref, 0, 0) > 1; i++) Sleep(5);
+        CHECK(ms.ref == 1);
+
+        IMFStreamSink_Release(ss);
+        IMFMediaSink_Release(sink);
+        IMFActivate_Release(act);
+        IMFPresentationDescriptor_Release(pd);
+        IMFStreamDescriptor_Release(sd);
+        IMFMediaType_Release(mt);
+        IMFMediaEventQueue_Release(ms.q);
+        grabber_free(&g);
+    }
+}
+
+/* High #12: SourceStream::GetMediaSource & RequestSample racing against MediaSource::Shutdown */
+typedef struct {
+    IMFMediaStream *stream;
+    volatile LONG stop;
+    volatile LONG ops;
+    volatile LONG bad_hr;
+} StreamRaceCtx;
+
+static DWORD WINAPI stream_race_thread(void *arg)
+{
+    StreamRaceCtx *c = (StreamRaceCtx *)arg;
+    while (!InterlockedCompareExchange(&c->stop, 0, 0)) {
+        IMFMediaSource *ms = NULL;
+        HRESULT hr = IMFMediaStream_GetMediaSource(c->stream, &ms);
+        if (hr == S_OK && ms) IMFMediaSource_Release(ms);
+        else if (hr != MF_E_SHUTDOWN) InterlockedIncrement(&c->bad_hr);
+
+        hr = IMFMediaStream_RequestSample(c->stream, NULL);
+        if (hr != S_OK && hr != MF_E_SHUTDOWN && hr != MF_E_MEDIA_SOURCE_WRONGSTATE && hr != MF_E_END_OF_STREAM)
+            InterlockedIncrement(&c->bad_hr);
+        InterlockedIncrement(&c->ops);
+    }
+    return 0;
+}
+
+static void test_audit_a4b_media(void)
+{
+    /* High #12: concurrent SourceStream::GetMediaSource/RequestSample vs MediaSource::Shutdown */
+    for (int iter = 0; iter < 12; iter++) {
+        IMFMediaSource *src = open_source(L"mfsess.mp4");
+        if (!src) { CHECK(!"open_source mfsess.mp4"); break; }
+        IMFPresentationDescriptor *pd = NULL;
+        CHECK(IMFMediaSource_CreatePresentationDescriptor(src, &pd) == S_OK && pd);
+        PROPVARIANT pv; PropVariantInit(&pv);
+        CHECK(IMFMediaSource_Start(src, pd, NULL, &pv) == S_OK);
+        PROPVARIANT evv; PropVariantInit(&evv);
+        IMFMediaStream *st = NULL;
+        if (wait_event((IMFMediaEventGenerator *)src, MENewStream, 2000, &evv) == S_OK && evv.vt == VT_UNKNOWN)
+            IUnknown_QueryInterface(evv.punkVal, &IID_IMFMediaStream, (void **)&st);
+        PropVariantClear(&evv);
+        CHECK(st != NULL);
+        if (st) {
+            StreamRaceCtx rctx = { st, 0, 0, 0 };
+            HANDLE th = CreateThread(NULL, 0, stream_race_thread, &rctx, 0, NULL);
+            Sleep(3);
+            CHECK(IMFMediaSource_Shutdown(src) == S_OK);
+            IMFMediaSource_Release(src);
+            src = NULL;
+            Sleep(3);
+            InterlockedExchange(&rctx.stop, 1);
+            if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
+            CHECK(rctx.ops > 0 && rctx.bad_hr == 0);
+            IMFMediaStream_Release(st);
+        }
+        if (pd) IMFPresentationDescriptor_Release(pd);
+        if (src) { IMFMediaSource_Shutdown(src); IMFMediaSource_Release(src); }
+    }
+
+    /* High #14a: Loop playback immediately on MESessionEnded (stale MESourceStopped must not corrupt P_START) */
+    {
+        IMFMediaSource *src = open_source(L"mfsess.mp4");
+        CHECK(src != NULL);
+        if (src) {
+            Grabber vg; grabber_init(&vg, 0);
+            IMFMediaType *vmt = video_type(&MFVideoFormat_RGB32, 0, 0);
+            IMFActivate *vact = NULL;
+            CHECK(MFCreateSampleGrabberSinkActivate(vmt, &vg.iface, &vact) == S_OK);
+            IMFActivate_SetUINT32(vact, &MF_SAMPLEGRABBERSINK_IGNORE_CLOCK, 1);
+
+            IMFMediaSession *sess = NULL;
+            IMFTopology *topo = NULL;
+            IMFPresentationDescriptor *pd = NULL;
+            DWORD nstreams = 0;
+            CHECK(MFCreateMediaSession(NULL, &sess) == S_OK);
+            CHECK(MFCreateTopology(&topo) == S_OK);
+            CHECK(IMFMediaSource_CreatePresentationDescriptor(src, &pd) == S_OK);
+            IMFPresentationDescriptor_GetStreamDescriptorCount(pd, &nstreams);
+            for (DWORD i = 0; i < nstreams; i++) {
+                BOOL sel = FALSE; IMFStreamDescriptor *sd = NULL; IMFMediaTypeHandler *h = NULL; GUID major = { 0 };
+                if (IMFPresentationDescriptor_GetStreamDescriptorByIndex(pd, i, &sel, &sd) != S_OK) continue;
+                IMFStreamDescriptor_GetMediaTypeHandler(sd, &h);
+                IMFMediaTypeHandler_GetMajorType(h, &major);
+                IMFMediaTypeHandler_Release(h);
+                if (IsEqualGUID(&major, &MFMediaType_Video)) {
+                    IMFTopologyNode *sn = NULL, *on = NULL;
+                    MFCreateTopologyNode(MF_TOPOLOGY_SOURCESTREAM_NODE, &sn);
+                    MFCreateTopologyNode(MF_TOPOLOGY_OUTPUT_NODE, &on);
+                    IMFTopologyNode_SetUnknown(sn, &MF_TOPONODE_SOURCE, (IUnknown *)src);
+                    IMFTopologyNode_SetUnknown(sn, &MF_TOPONODE_PRESENTATION_DESCRIPTOR, (IUnknown *)pd);
+                    IMFTopologyNode_SetUnknown(sn, &MF_TOPONODE_STREAM_DESCRIPTOR, (IUnknown *)sd);
+                    IMFTopologyNode_SetObject(on, (IUnknown *)vact);
+                    IMFTopology_AddNode(topo, sn); IMFTopology_AddNode(topo, on);
+                    IMFTopologyNode_ConnectOutput(sn, 0, on, 0);
+                    IMFTopologyNode_Release(sn); IMFTopologyNode_Release(on);
+                } else {
+                    IMFPresentationDescriptor_DeselectStream(pd, i);
+                }
+                IMFStreamDescriptor_Release(sd);
+            }
+            CHECK(IMFMediaSession_SetTopology(sess, 0, topo) == S_OK);
+            CHECK(wait_event((IMFMediaEventGenerator *)sess, MESessionTopologyStatus, 5000, NULL) == S_OK);
+
+            /* Play twice in a row: immediate Start on MESessionEnded */
+            for (int loop = 0; loop < 2; loop++) {
+                int before = vg.samples;
+                PROPVARIANT pv; PropVariantInit(&pv);
+                pv.vt = VT_I8; pv.hVal.QuadPart = 0;
+                CHECK(IMFMediaSession_Start(sess, &GUID_NULL, &pv) == S_OK);
+                CHECK(wait_event((IMFMediaEventGenerator *)sess, MESessionStarted, 5000, NULL) == S_OK);
+                CHECK(wait_event((IMFMediaEventGenerator *)sess, MESessionEnded, 10000, NULL) == S_OK);
+                CHECK(vg.samples >= before + 15);
+            }
+
+            IMFMediaSession_Close(sess);
+            wait_event((IMFMediaEventGenerator *)sess, MESessionClosed, 3000, NULL);
+            IMFMediaSession_Shutdown(sess);
+            IMFMediaSession_Release(sess);
+            IMFTopology_Release(topo);
+            IMFPresentationDescriptor_Release(pd);
+            IMFActivate_Release(vact);
+            IMFMediaType_Release(vmt);
+            IMFMediaSource_Shutdown(src);
+            IMFMediaSource_Release(src);
+            grabber_free(&vg);
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     BOOL media = argc > 1 && !strcmp(argv[1], "media");
@@ -2271,6 +2706,7 @@ int main(int argc, char **argv)
     test_sinks_basic();
     test_device_sources();
     test_mf_parity();
+    test_audit_a4b_basic();
     if (media) {
         test_resolver_files();
         test_media_source();
@@ -2283,6 +2719,7 @@ int main(int argc, char **argv)
         test_session_control();
         test_audio_renderer();
         test_video_renderer();
+        test_audit_a4b_media();
     }
     CHECK(MFShutdown() == S_OK);
     if (!fails) printf(media ? "MFSESSION MEDIA OK\n" : "MFSESSION OK\n");
