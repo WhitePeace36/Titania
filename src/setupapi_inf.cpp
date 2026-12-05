@@ -2322,6 +2322,96 @@ WINAPI BOOL tt_SetupUnRegisterOsComponent(const GUID_ *guid)
     return TRUE;
 }
 
+/* ------------------------------------------------------------------ SetupDiGetActualSectionToInstall */
+
+#ifdef __x86_64__
+#pragma pack(push, 8)
+#else
+#pragma pack(push, 1)
+#endif
+struct SP_ALTPLATFORM_INFO_V1_ { DWORD cbSize, Platform, MajorVersion, MinorVersion; WORD ProcessorArchitecture, Reserved; };
+struct SP_ALTPLATFORM_INFO_V2_ { DWORD cbSize, Platform, MajorVersion, MinorVersion; WORD ProcessorArchitecture, Flags; DWORD FirstValidatedMajorVersion, FirstValidatedMinorVersion; };
+#pragma pack(pop)
+static_assert(sizeof(SP_ALTPLATFORM_INFO_V1_) == 20, "SP_ALTPLATFORM_INFO_V1 size");
+static_assert(sizeof(SP_ALTPLATFORM_INFO_V2_) == 28, "SP_ALTPLATFORM_INFO_V2 size");
+
+bool inf_has_section(const Inf *head, const ustr &name)
+{
+    for (const Inf *f = head; f; f = f->next) if (f->find(name) >= 0) return true;
+    return false;
+}
+/* Windows INF platform decoration precedence: .NT<arch>.<maj>.<min> -> .NT<arch> -> .NT.<maj>.<min> -> .NT -> undecorated */
+bool resolve_actual_section(void *h, const ustr &base, const void *alt, ustr &actual, size_t &ext_pos)
+{
+    Inf *f = inf_of(h);
+    if (!f) { set_error(ERR_INVALID_HANDLE); return false; }
+    DWORD plat = 2 /* VER_PLATFORM_WIN32_NT */, maj = 10, min = 0;
+    WORD arch = TT_64 ? 9 /* PROCESSOR_ARCHITECTURE_AMD64 */ : 0 /* PROCESSOR_ARCHITECTURE_INTEL */;
+    if (alt) {
+        DWORD cb = 0; memcpy(&cb, alt, 4);
+        if (cb != sizeof(SP_ALTPLATFORM_INFO_V1_) && cb != sizeof(SP_ALTPLATFORM_INFO_V2_)) {
+            set_error(ERR_INVALID_USER_BUFFER);
+            return false;
+        }
+        SP_ALTPLATFORM_INFO_V1_ v1; memcpy(&v1, alt, sizeof v1);
+        plat = v1.Platform; maj = v1.MajorVersion; min = v1.MinorVersion; arch = v1.ProcessorArchitecture;
+    }
+    std::vector<ustr> suffixes;
+    if (plat == 2 /* NT */) {
+        ustr asuf;
+        if (arch == 9) asuf = u".NTamd64";
+        else if (arch == 0) asuf = u".NTx86";
+        else if (arch == 6) asuf = u".NTia64";
+        else if (arch == 12) asuf = u".NTarm64";
+        ustr ver = u"." + msi::itos((int)maj) + u"." + msi::itos((int)min);
+        if (!asuf.empty()) { suffixes.push_back(asuf + ver); suffixes.push_back(asuf); }
+        suffixes.push_back(u".NT" + ver);
+        suffixes.push_back(u".NT");
+    } else {
+        suffixes.push_back(u".Win");
+    }
+    for (const ustr &suf : suffixes) {
+        ustr cand = base + suf;
+        if (inf_has_section(f, cand)) { actual = cand; ext_pos = base.size(); return true; }
+    }
+    actual = base;
+    ext_pos = 0;
+    return true;
+}
+WINAPI BOOL tt_SetupDiGetActualSectionToInstallExW(void *h, const WCHAR *section, void *alt, WCHAR *out, DWORD size, DWORD *req, WCHAR **ext, void *reserved)
+{
+    (void)reserved;
+    if (!section) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (!out && size) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
+    ustr actual; size_t ext_pos = 0;
+    if (!resolve_actual_section(h, wz(section), alt, actual, ext_pos)) return FALSE;
+    if (!out_w(actual, out, size, req)) return FALSE;
+    if (ext) *ext = (out && ext_pos) ? out + ext_pos : nullptr;
+    set_error(0);
+    return TRUE;
+}
+WINAPI BOOL tt_SetupDiGetActualSectionToInstallExA(void *h, const char *section, void *alt, char *out, DWORD size, DWORD *req, char **ext, void *reserved)
+{
+    (void)reserved;
+    if (!section) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (!out && size) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
+    ustr actual; size_t ext_pos = 0;
+    if (!resolve_actual_section(h, from_a(section), alt, actual, ext_pos)) return FALSE;
+    if (!out_a(actual, out, size, req)) return FALSE;
+    if (ext) {
+        if (out && ext_pos) {
+            std::string prefix = u16_to_ansi(actual.substr(0, ext_pos));
+            *ext = out + prefix.size();
+        } else *ext = nullptr;
+    }
+    set_error(0);
+    return TRUE;
+}
+WINAPI BOOL tt_SetupDiGetActualSectionToInstallW(void *h, const WCHAR *section, WCHAR *out, DWORD size, DWORD *req, WCHAR **ext)
+{ return tt_SetupDiGetActualSectionToInstallExW(h, section, nullptr, out, size, req, ext, nullptr); }
+WINAPI BOOL tt_SetupDiGetActualSectionToInstallA(void *h, const char *section, char *out, DWORD size, DWORD *req, char **ext)
+{ return tt_SetupDiGetActualSectionToInstallExA(h, section, nullptr, out, size, req, ext, nullptr); }
+
 } // namespace
 
 TT_EXPORTS("setupapi", setupapi_inf,
@@ -2341,4 +2431,6 @@ TT_EXPORTS("setupapi", setupapi_inf,
     TT_X(SetupTermDefaultQueueCallback), TT_X(SetupDefaultQueueCallbackW), TT_X(SetupDefaultQueueCallbackA),
     TT_X(SetupInstallFilesFromInfSectionW), TT_X(SetupInstallFilesFromInfSectionA), TT_X(SetupInstallFromInfSectionW), TT_X(SetupInstallFromInfSectionA),
     TT_X(SetupIterateCabinetW), TT_X(SetupIterateCabinetA), TT_X(SetupDecompressOrCopyFileW), TT_X(SetupDecompressOrCopyFileA), TT_X(SetupCopyOEMInfW), TT_X(SetupCopyOEMInfA),
-    TT_X(SetupRegisterOsComponent), TT_X(SetupQueryRegisteredOsComponent), TT_X(SetupUnRegisterOsComponent))
+    TT_X(SetupRegisterOsComponent), TT_X(SetupQueryRegisteredOsComponent), TT_X(SetupUnRegisterOsComponent),
+    TT_X(SetupDiGetActualSectionToInstallW), TT_X(SetupDiGetActualSectionToInstallA),
+    TT_X(SetupDiGetActualSectionToInstallExW), TT_X(SetupDiGetActualSectionToInstallExA))
