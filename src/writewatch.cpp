@@ -14,12 +14,15 @@
  */
 #include "titania.h"
 #include <fcntl.h>
+#include <stdint.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <linux/fs.h>
 #include <linux/userfaultfd.h>
 #include <vector>
+
+extern bool tt_mem_writable(void *p, size_t n);
 
 namespace {
 pthread_mutex_t ww_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -87,14 +90,47 @@ void tt_write_watch_rearm(void *addr, size_t size)
     if (uffd >= 0 && find_locked((uintptr_t)addr, size)) register_range((uintptr_t)addr, size);
 }
 
-static WINAPI UINT tt_GetWriteWatch(DWORD flags, void *base, SIZE_T size, void **addrs, ULONG_PTR *count, ULONG *gran)
+static NTSTATUS ww_check_process(HANDLE process)
 {
-    if (!count || !gran || !addrs) { tt_set_last_error(998 /* ERROR_NOACCESS */); return ~0u; }
-    if ((flags & ~1u /* WRITE_WATCH_FLAG_RESET */) || !size || !*count) { tt_set_last_error(ERROR_INVALID_PARAMETER); return ~0u; }
-    uintptr_t a = (uintptr_t)base & ~(uintptr_t)0xFFF, e = ((uintptr_t)base + size + 0xFFF) & ~(uintptr_t)0xFFF;
+    if (process == (HANDLE)(LONG_PTR)-1) return 0;
+    tt::Ref r = tt::handle(process, 0);
+    if (!r) return (NTSTATUS)0xC0000008;                               /* STATUS_INVALID_HANDLE */
+    if (r->type != TT_OBJ_PROCESS) return (NTSTATUS)0xC0000024;       /* STATUS_OBJECT_TYPE_MISMATCH */
+    if (!tt_process_access_ok(process, 0x0008 /* PROCESS_VM_OPERATION */)) return (NTSTATUS)0xC0000022; /* STATUS_ACCESS_DENIED */
+    if (r->u.process.pid != getpid()) return (NTSTATUS)0xC00000BB;    /* STATUS_NOT_SUPPORTED */
+    return 0;
+}
+
+static bool ww_page_bounds(void *base, SIZE_T size, uintptr_t *lo, uintptr_t *hi)
+{
+    if (!size) return false;
+    uintptr_t raw = (uintptr_t)base;
+    if (size > ~(uintptr_t)0 - raw) return false;
+    uintptr_t end_raw = raw + size;
+    if (end_raw > ~(uintptr_t)0 - 0xFFF) return false;
+    uintptr_t a = raw & ~(uintptr_t)0xFFF;
+    uintptr_t e = (end_raw + 0xFFF) & ~(uintptr_t)0xFFF;
+    if (e <= a) return false;
+    *lo = a; *hi = e;
+    return true;
+}
+
+static WINAPI NTSTATUS tt_NtGetWriteWatch(HANDLE process, ULONG flags, void *base, SIZE_T size,
+                                          void **addrs, ULONG_PTR *count, ULONG *gran)
+{
+    constexpr NTSTATUS ST_ACC_VIOL = (NTSTATUS)0xC0000005, ST_BAD_PARAM = (NTSTATUS)0xC000000D;
+    if (!count || !tt_mem_writable(count, sizeof(ULONG_PTR))) return ST_ACC_VIOL;
+    if (!gran || !tt_mem_writable(gran, sizeof(ULONG))) return ST_ACC_VIOL;
+    if (NTSTATUS st = ww_check_process(process)) return st;
+    ULONG_PTR want = 0;
+    memcpy(&want, count, sizeof want);
+    if ((flags & ~1u /* WRITE_WATCH_FLAG_RESET */) || !size || !want) return ST_BAD_PARAM;
+    if (want > SIZE_MAX / sizeof(void *) || !addrs || !tt_mem_writable(addrs, want * sizeof(void *))) return ST_ACC_VIOL;
+    uintptr_t a = 0, e = 0;
+    if (!ww_page_bounds(base, size, &a, &e)) return ST_BAD_PARAM;
     tt::ScopedLock l(ww_lock);
-    if (uffd < 0 || e <= a || !find_locked(a, e - a)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return ~0u; }
-    ULONG_PTR want = *count, got = 0;
+    if (uffd < 0 || !find_locked(a, e - a)) return ST_BAD_PARAM;
+    ULONG_PTR got = 0;
     std::vector<struct page_region> out(64);
     uintptr_t at = a;
     while (got < want && at < e) {
@@ -106,23 +142,49 @@ static WINAPI UINT tt_GetWriteWatch(DWORD flags, void *base, SIZE_T size, void *
         s.max_pages = want - got;
         s.category_mask = PAGE_IS_WRITTEN; s.return_mask = PAGE_IS_WRITTEN;
         long n = ioctl(pagemap, PAGEMAP_SCAN, &s);
-        if (n < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return ~0u; }
+        if (n < 0) return ST_BAD_PARAM;
         for (long i = 0; i < n && got < want; i++)
-            for (uintptr_t p = out[i].start; p < out[i].end && got < want; p += 0x1000) addrs[got++] = (void *)p;
+            for (uintptr_t p = out[i].start; p < out[i].end && got < want; p += 0x1000) {
+                void *vp = (void *)p;
+                memcpy((char *)addrs + got * sizeof(void *), &vp, sizeof vp);
+                got++;
+            }
         if (s.walk_end <= at) break;
         at = s.walk_end;
     }
-    *count = got;
-    *gran = 0x1000;
-    return 0;
-}
-static WINAPI UINT tt_ResetWriteWatch(void *base, SIZE_T size)
-{
-    if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return ~0u; }
-    uintptr_t a = (uintptr_t)base & ~(uintptr_t)0xFFF, e = ((uintptr_t)base + size + 0xFFF) & ~(uintptr_t)0xFFF;
-    tt::ScopedLock l(ww_lock);
-    if (uffd < 0 || e <= a || !find_locked(a, e - a) || !protect(a, e - a)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return ~0u; }
+    ULONG g = 0x1000;
+    memcpy(count, &got, sizeof got);
+    memcpy(gran, &g, sizeof g);
     return 0;
 }
 
+static WINAPI NTSTATUS tt_NtResetWriteWatch(HANDLE process, void *base, SIZE_T size)
+{
+    constexpr NTSTATUS ST_BAD_PARAM = (NTSTATUS)0xC000000D;
+    if (NTSTATUS st = ww_check_process(process)) return st;
+    uintptr_t a = 0, e = 0;
+    if (!ww_page_bounds(base, size, &a, &e)) return ST_BAD_PARAM;
+    tt::ScopedLock l(ww_lock);
+    if (uffd < 0 || !find_locked(a, e - a) || !protect(a, e - a)) return ST_BAD_PARAM;
+    return 0;
+}
+
+static WINAPI UINT tt_GetWriteWatch(DWORD flags, void *base, SIZE_T size, void **addrs, ULONG_PTR *count, ULONG *gran)
+{
+    NTSTATUS st = tt_NtGetWriteWatch((HANDLE)(LONG_PTR)-1, flags, base, size, addrs, count, gran);
+    if (!st) return 0;
+    tt_set_last_error(st == (NTSTATUS)0xC0000005 ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_PARAMETER);
+    return ~0u;
+}
+static WINAPI UINT tt_ResetWriteWatch(void *base, SIZE_T size)
+{
+    NTSTATUS st = tt_NtResetWriteWatch((HANDLE)(LONG_PTR)-1, base, size);
+    if (!st) return 0;
+    tt_set_last_error(ERROR_INVALID_PARAMETER);
+    return ~0u;
+}
+
 TT_EXPORTS("kernel32", writewatch, TT_X(GetWriteWatch), TT_X(ResetWriteWatch))
+TT_EXPORTS("ntdll", writewatch_nt,
+    TT_X(NtGetWriteWatch), TT_X(NtResetWriteWatch),
+    { "ZwGetWriteWatch", (void *)tt_NtGetWriteWatch }, { "ZwResetWriteWatch", (void *)tt_NtResetWriteWatch })

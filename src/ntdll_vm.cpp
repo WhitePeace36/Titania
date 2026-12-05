@@ -15,12 +15,17 @@
 #include "titania.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <string>
 #include <vector>
+
+extern bool tt_mem_readable(const void *p, size_t n);
+extern bool tt_mem_writable(void *p, size_t n);
 
 NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need_name);
 uintptr_t tt_max_app_address(void);   /* kernel32.cpp */
@@ -704,6 +709,138 @@ static WINAPI NTSTATUS tt_NtFlushVirtualMemory(HANDLE process, void **base, SIZE
     return ST_SUCCESS;
 }
 
+struct VM_RANGE_ENTRY_ { void *VirtualAddress; SIZE_T NumberOfBytes; };
+static_assert(sizeof(VM_RANGE_ENTRY_) == (TT_64 ? 16 : 8), "MEMORY_RANGE_ENTRY size");
+static_assert(offsetof(VM_RANGE_ENTRY_, NumberOfBytes) == (TT_64 ? 8 : 4), "MEMORY_RANGE_ENTRY.NumberOfBytes");
+
+struct CFG_CALL_TARGET_INFO_ { ULONG_PTR Offset; ULONG_PTR Flags; };
+static_assert(sizeof(CFG_CALL_TARGET_INFO_) == (TT_64 ? 16 : 8), "CFG_CALL_TARGET_INFO size");
+
+struct CFG_CALL_TARGET_LIST_INFO_ {
+    ULONG NumberOfEntries;
+    ULONG Reserved;
+    ULONG *NumberOfEntriesProcessed;
+    CFG_CALL_TARGET_INFO_ *CallTargetInfo;
+    void *Section;
+    alignas(8) uint64_t FileOffset;
+};
+static_assert(sizeof(CFG_CALL_TARGET_LIST_INFO_) == (TT_64 ? 40 : 32), "CFG_CALL_TARGET_LIST_INFORMATION size");
+static_assert(offsetof(CFG_CALL_TARGET_LIST_INFO_, Section) == (TT_64 ? 24 : 16), "CFG_CALL_TARGET_LIST_INFORMATION.Section");
+static_assert(offsetof(CFG_CALL_TARGET_LIST_INFO_, FileOffset) == (TT_64 ? 32 : 24), "CFG_CALL_TARGET_LIST_INFORMATION.FileOffset");
+
+static NTSTATUS vm_check_process(HANDLE process, DWORD need_any, bool *self_out)
+{
+    if (process == (HANDLE)(LONG_PTR)-1) { *self_out = true; return ST_SUCCESS; }
+    tt::Ref r = tt::handle(process, 0);
+    if (!r) return ST_INVALID_HANDLE;
+    if (r->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
+    if (!tt_process_access_ok(process, need_any)) return ST_ACCESS_DENIED;
+    *self_out = (r->u.process.pid == getpid());
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_NtSetInformationVirtualMemory(HANDLE process, ULONG info_class,
+                                                        ULONG_PTR count, void *addresses,
+                                                        void *info, ULONG info_len)
+{
+    switch (info_class) {
+    case 0: { /* VmPrefetchInformation */
+        if (!info) return ST_INVALID_PARAMETER_5;
+        if (info_len != sizeof(ULONG)) return ST_INVALID_PARAMETER_6;
+        if (!tt_mem_readable(info, sizeof(ULONG))) return ST_ACCESS_VIOLATION;
+        if (!count) return ST_INVALID_PARAMETER_3;
+        if (count > SIZE_MAX / sizeof(VM_RANGE_ENTRY_) || !addresses ||
+            !tt_mem_readable(addresses, count * sizeof(VM_RANGE_ENTRY_)))
+            return ST_ACCESS_VIOLATION;
+        bool self = false;
+        if (NTSTATUS st = vm_check_process(process, 0x18 /* PROCESS_VM_OPERATION | PROCESS_VM_READ */, &self)) return st;
+        ULONG flags = 0;
+        memcpy(&flags, info, sizeof flags);
+        if (flags) return ST_INVALID_PARAMETER_5;
+        for (ULONG_PTR i = 0; i < count; i++) {
+            VM_RANGE_ENTRY_ e;
+            memcpy(&e, (const char *)addresses + i * sizeof e, sizeof e);
+            if (!e.NumberOfBytes || e.NumberOfBytes > ~(uintptr_t)0 - (uintptr_t)e.VirtualAddress)
+                return ST_INVALID_PARAMETER_4;
+        }
+        if (self) {
+            for (ULONG_PTR i = 0; i < count; i++) {
+                VM_RANGE_ENTRY_ e;
+                memcpy(&e, (const char *)addresses + i * sizeof e, sizeof e);
+                uintptr_t lo = (uintptr_t)e.VirtualAddress & ~(uintptr_t)0xFFF;
+                uintptr_t raw_end = (uintptr_t)e.VirtualAddress + e.NumberOfBytes;
+                uintptr_t hi = raw_end > ~(uintptr_t)0 - 0xFFF ? (~(uintptr_t)0 & ~(uintptr_t)0xFFF) : ((raw_end + 0xFFF) & ~(uintptr_t)0xFFF);
+                if (hi > lo) madvise((void *)lo, hi - lo, MADV_WILLNEED);
+            }
+        }
+        return ST_SUCCESS;
+    }
+    case 1: { /* VmPagePriorityInformation */
+        if (!info) return ST_INVALID_PARAMETER_5;
+        if (info_len != sizeof(ULONG)) return ST_INVALID_PARAMETER_6;
+        if (!tt_mem_readable(info, sizeof(ULONG))) return ST_ACCESS_VIOLATION;
+        if (!count) return ST_INVALID_PARAMETER_3;
+        if (count > SIZE_MAX / sizeof(VM_RANGE_ENTRY_) || !addresses ||
+            !tt_mem_readable(addresses, count * sizeof(VM_RANGE_ENTRY_)))
+            return ST_ACCESS_VIOLATION;
+        bool self = false;
+        if (NTSTATUS st = vm_check_process(process, 0x08 /* PROCESS_VM_OPERATION */, &self)) return st;
+        ULONG prio = 0;
+        memcpy(&prio, info, sizeof prio);
+        if (prio > 5) return ST_INVALID_PARAMETER_5;
+        for (ULONG_PTR i = 0; i < count; i++) {
+            VM_RANGE_ENTRY_ e;
+            memcpy(&e, (const char *)addresses + i * sizeof e, sizeof e);
+            if (!e.NumberOfBytes || e.NumberOfBytes > ~(uintptr_t)0 - (uintptr_t)e.VirtualAddress)
+                return ST_INVALID_PARAMETER_4;
+        }
+        return ST_SUCCESS;
+    }
+    case 2: { /* VmCfgCallTargetInformation */
+        if (!info) return ST_INVALID_PARAMETER_5;
+        if (info_len != sizeof(CFG_CALL_TARGET_LIST_INFO_) &&
+            info_len != offsetof(CFG_CALL_TARGET_LIST_INFO_, Section))
+            return ST_INVALID_PARAMETER_6;
+        if (!tt_mem_readable(info, info_len)) return ST_ACCESS_VIOLATION;
+        if (count != 1) return ST_INVALID_PARAMETER_3;
+        if (!addresses || !tt_mem_readable(addresses, sizeof(VM_RANGE_ENTRY_))) return ST_ACCESS_VIOLATION;
+        bool self = false;
+        if (NTSTATUS st = vm_check_process(process, 0x08 /* PROCESS_VM_OPERATION */, &self)) return st;
+        VM_RANGE_ENTRY_ range;
+        memcpy(&range, addresses, sizeof range);
+        if (!range.NumberOfBytes || range.NumberOfBytes > ~(uintptr_t)0 - (uintptr_t)range.VirtualAddress)
+            return ST_INVALID_PARAMETER_4;
+        CFG_CALL_TARGET_LIST_INFO_ cfg = {};
+        memcpy(&cfg, info, info_len);
+        if (cfg.Reserved) return ST_INVALID_PARAMETER_5;
+        if (cfg.NumberOfEntriesProcessed && !tt_mem_writable(cfg.NumberOfEntriesProcessed, sizeof(ULONG)))
+            return ST_ACCESS_VIOLATION;
+        if (cfg.NumberOfEntries > 0) {
+            if (cfg.NumberOfEntries > SIZE_MAX / sizeof(CFG_CALL_TARGET_INFO_) || !cfg.CallTargetInfo ||
+                !tt_mem_writable(cfg.CallTargetInfo, cfg.NumberOfEntries * sizeof(CFG_CALL_TARGET_INFO_)))
+                return ST_ACCESS_VIOLATION;
+        }
+        for (ULONG i = 0; i < cfg.NumberOfEntries; i++) {
+            CFG_CALL_TARGET_INFO_ ent;
+            memcpy(&ent, (const char *)cfg.CallTargetInfo + i * sizeof ent, sizeof ent);
+            if (ent.Offset >= range.NumberOfBytes) {
+                if (cfg.NumberOfEntriesProcessed) memcpy(cfg.NumberOfEntriesProcessed, &i, sizeof i);
+                return ST_INVALID_PARAMETER_5;
+            }
+            ent.Flags |= 0x2u; /* CFG_CALL_TARGET_PROCESSED */
+            memcpy((char *)cfg.CallTargetInfo + i * sizeof ent, &ent, sizeof ent);
+        }
+        if (cfg.NumberOfEntriesProcessed) {
+            ULONG done = cfg.NumberOfEntries;
+            memcpy(cfg.NumberOfEntriesProcessed, &done, sizeof done);
+        }
+        return ST_SUCCESS;
+    }
+    default:
+        return ST_INVALID_PARAMETER_2;
+    }
+}
+
 static void ws_record_pages(uintptr_t base, size_t count, ULONG_PTR mm, unsigned char *vec, char *out, SIZE_T cap, SIZE_T *n)
 {
     auto emit = [&](uintptr_t a, size_t cnt) {
@@ -889,10 +1026,11 @@ static WINAPI BOOL tt_VirtualUnlock(void *addr, SIZE_T size)
 TT_EXPORTS("ntdll", ntdll_vm,
     TT_X(NtCreateSection), TT_X(NtCreateSectionEx), TT_X(NtOpenSection), TT_X(NtMapViewOfSection), TT_X(NtMapViewOfSectionEx),
     TT_X(NtUnmapViewOfSection), TT_X(NtUnmapViewOfSectionEx), TT_X(NtAreMappedFilesTheSame), TT_X(NtAllocateVirtualMemory), TT_X(NtAllocateVirtualMemoryEx),
-    TT_X(NtLockVirtualMemory), TT_X(NtUnlockVirtualMemory), TT_X(NtFlushVirtualMemory),
+    TT_X(NtLockVirtualMemory), TT_X(NtUnlockVirtualMemory), TT_X(NtFlushVirtualMemory), TT_X(NtSetInformationVirtualMemory),
     { "ZwCreateSection", (void *)tt_NtCreateSection }, { "ZwOpenSection", (void *)tt_NtOpenSection },
     { "ZwMapViewOfSection", (void *)tt_NtMapViewOfSection }, { "ZwUnmapViewOfSection", (void *)tt_NtUnmapViewOfSection },
-    { "ZwAllocateVirtualMemory", (void *)tt_NtAllocateVirtualMemory }, { "ZwAllocateVirtualMemoryEx", (void *)tt_NtAllocateVirtualMemoryEx }, { "ZwFlushVirtualMemory", (void *)tt_NtFlushVirtualMemory })
+    { "ZwAllocateVirtualMemory", (void *)tt_NtAllocateVirtualMemory }, { "ZwAllocateVirtualMemoryEx", (void *)tt_NtAllocateVirtualMemoryEx },
+    { "ZwFlushVirtualMemory", (void *)tt_NtFlushVirtualMemory }, { "ZwSetInformationVirtualMemory", (void *)tt_NtSetInformationVirtualMemory })
 TT_EXPORTS("kernel32", vm_k32,
     TT_X(MapViewOfFile3), TT_X(MapViewOfFile3FromApp), TT_X(MapViewOfFileFromApp), TT_X(MapViewOfFileExNuma), TT_X(MapViewOfFileNuma2),
     TT_X(CreateFileMappingNumaW), TT_X(CreateFileMappingFromApp), TT_X(CreateFileMapping2), TT_X(VirtualAlloc2), TT_X(VirtualAlloc2FromApp),

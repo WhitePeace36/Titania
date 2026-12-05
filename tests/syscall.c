@@ -1029,6 +1029,34 @@ static void test_p1_6_syscalls(void)
         CHECK(target.Length > 0 && slen == target.Length + 2 && wcsncmp(tbuf, L"\\Device\\", 8) == 0);
         CloseHandle(sym);
     }
+
+    /* Direct syscall dispatch: NtSetInformationVirtualMemory (0x01a0, 6 args),
+     * NtGetWriteWatch (0x00fc, 7 args), NtResetWriteWatch (0x017b, 3 args) */
+    typedef struct { void *VirtualAddress; SIZE_T NumberOfBytes; } VMR_;
+    typedef NTSTATUS (WINAPI *setvm_t)(HANDLE, ULONG, ULONG_PTR, void *, void *, ULONG);
+    typedef NTSTATUS (WINAPI *gww_t)(HANDLE, ULONG, void *, SIZE_T, void **, ULONG_PTR *, ULONG *);
+    typedef NTSTATUS (WINAPI *rww_t)(HANDLE, void *, SIZE_T);
+    setvm_t sSetVm = (setvm_t)sys_stub(34, 0x01a0, 6);
+    gww_t sGetWW = (gww_t)sys_stub(35, 0x00fc, 7);
+    rww_t sResetWW = (rww_t)sys_stub(36, 0x017b, 3);
+    VMR_ vr = { &vr, sizeof vr };
+    ULONG zflag = 0;
+    CHECKX(sSetVm(GetCurrentProcess(), 0 /* VmPrefetchInformation */, 1, &vr, &zflag, sizeof zflag), ST_SUCCESS);
+    CHECKX(sSetVm(GetCurrentProcess(), 99, 1, &vr, &zflag, sizeof zflag), (NTSTATUS)0xC00000F0);
+    unsigned char *ww = (unsigned char *)VirtualAlloc(NULL, 0x4000, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+    if (ww) {
+        void *a[4]; ULONG_PTR cnt = 4; ULONG gran = 0;
+        ww[0x1000] = 7;
+        CHECKX(sGetWW(GetCurrentProcess(), 0, ww, 0x4000, a, &cnt, &gran), ST_SUCCESS);
+        CHECK(cnt == 1 && a[0] == ww + 0x1000 && gran == 0x1000);
+        CHECKX(sResetWW(GetCurrentProcess(), ww, 0x4000), ST_SUCCESS);
+        cnt = 4;
+        CHECKX(sGetWW(GetCurrentProcess(), 0, ww, 0x4000, a, &cnt, &gran), ST_SUCCESS);
+        CHECK(cnt == 0);
+        VirtualFree(ww, 0, MEM_RELEASE);
+    } else {
+        CHECKX(sResetWW(NULL, NULL, 0x1000), ST_INVALID_HANDLE);
+    }
 }
 
 int main(void)

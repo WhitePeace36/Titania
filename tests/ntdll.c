@@ -3080,6 +3080,183 @@ static void test_object_namespace(void)
     if (root) CloseHandle(root);
 }
 
+static void test_vm_syscalls(void)
+{
+    typedef struct { void *VirtualAddress; SIZE_T NumberOfBytes; } VM_RANGE;
+    typedef struct { ULONG_PTR Offset; ULONG_PTR Flags; } CFG_TGT;
+    typedef struct {
+        ULONG NumberOfEntries;
+        ULONG Reserved;
+        ULONG *NumberOfEntriesProcessed;
+        CFG_TGT *CallTargetInfo;
+        void *Section;
+        unsigned long long FileOffset;
+    } CFG_LIST;
+
+    NTF(NTSTATUS, NtGetWriteWatch, HANDLE, ULONG, void *, SIZE_T, void **, ULONG_PTR *, ULONG *);
+    NTF(NTSTATUS, NtResetWriteWatch, HANDLE, void *, SIZE_T);
+    NTF(NTSTATUS, NtSetInformationVirtualMemory, HANDLE, ULONG, ULONG_PTR, void *, void *, ULONG);
+    NTF(NTSTATUS, ZwGetWriteWatch, HANDLE, ULONG, void *, SIZE_T, void **, ULONG_PTR *, ULONG *);
+    NTF(NTSTATUS, ZwResetWriteWatch, HANDLE, void *, SIZE_T);
+    NTF(NTSTATUS, ZwSetInformationVirtualMemory, HANDLE, ULONG, ULONG_PTR, void *, void *, ULONG);
+    CHECK(pNtGetWriteWatch && pNtResetWriteWatch && pNtSetInformationVirtualMemory);
+    CHECK(pZwGetWriteWatch && pZwResetWriteWatch && pZwSetInformationVirtualMemory);
+    if (!pNtGetWriteWatch || !pNtResetWriteWatch || !pNtSetInformationVirtualMemory) return;
+
+#ifdef _WIN64
+    CHECK(sizeof(VM_RANGE) == 16 && sizeof(CFG_TGT) == 16 && sizeof(CFG_LIST) == 40);
+#else
+    CHECK(sizeof(VM_RANGE) == 8 && sizeof(CFG_TGT) == 8 && sizeof(CFG_LIST) == 32);
+#endif
+
+    const NTSTATUS ST_ACC_VIOL = (NTSTATUS)0xC0000005;
+    const NTSTATUS ST_BAD_HANDLE = (NTSTATUS)0xC0000008;
+    const NTSTATUS ST_BAD_PARAM = (NTSTATUS)0xC000000D;
+    const NTSTATUS ST_ACC_DENIED = (NTSTATUS)0xC0000022;
+    const NTSTATUS ST_TYPE_MIS = (NTSTATUS)0xC0000024;
+    const NTSTATUS ST_P2 = (NTSTATUS)0xC00000F0;
+    const NTSTATUS ST_P3 = (NTSTATUS)0xC00000F1;
+    const NTSTATUS ST_P4 = (NTSTATUS)0xC00000F2;
+    const NTSTATUS ST_P5 = (NTSTATUS)0xC00000F3;
+    const NTSTATUS ST_P6 = (NTSTATUS)0xC00000F4;
+
+    HANDLE self = GetCurrentProcess();
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HANDLE low_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+    CHECK(ev && low_proc);
+
+    /* ---- NtGetWriteWatch / NtResetWriteWatch ---- */
+    void *addrs[8] = {0};
+    ULONG_PTR cnt = 8;
+    ULONG gran = 0;
+    SetLastError(0x778899AA);
+    CHECK(pNtGetWriteWatch(self, 0, NULL, 0x1000, addrs, NULL, &gran) == ST_ACC_VIOL);
+    CHECK(pNtGetWriteWatch(self, 0, NULL, 0x1000, addrs, &cnt, NULL) == ST_ACC_VIOL);
+    CHECK(pNtGetWriteWatch(NULL, 0, NULL, 0x1000, addrs, &cnt, &gran) == ST_BAD_HANDLE);
+    CHECK(pNtGetWriteWatch(ev, 0, NULL, 0x1000, addrs, &cnt, &gran) == ST_TYPE_MIS);
+    CHECK(pNtGetWriteWatch(low_proc, 0, NULL, 0x1000, addrs, &cnt, &gran) == ST_ACC_DENIED);
+    CHECK(pNtResetWriteWatch(NULL, NULL, 0x1000) == ST_BAD_HANDLE);
+    CHECK(pNtResetWriteWatch(ev, NULL, 0x1000) == ST_TYPE_MIS);
+    CHECK(pNtResetWriteWatch(low_proc, NULL, 0x1000) == ST_ACC_DENIED);
+    CHECK(pNtResetWriteWatch(self, NULL, 0) == ST_BAD_PARAM);
+    CHECK(GetLastError() == 0x778899AA);
+
+    unsigned char *ww = (unsigned char *)VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+    if (ww) {
+        cnt = 8; gran = 0;
+        CHECK(pNtGetWriteWatch(self, 0, ww, 0x10000, addrs, &cnt, &gran) == 0 && cnt == 0 && gran == 0x1000);
+        ww[0x2000] = 1; ww[0x6000] = 2;
+        cnt = 8; gran = 0;
+        CHECK(pNtGetWriteWatch(self, 0, ww, 0x10000, addrs, &cnt, &gran) == 0 && cnt == 2 && addrs[0] == ww + 0x2000 && addrs[1] == ww + 0x6000 && gran == 0x1000);
+        /* Unaligned output buffers (+1 byte) */
+        unsigned char unaligned[128] = {0};
+        ULONG_PTR ucnt = 4; ULONG ugran = 0;
+        memcpy(unaligned + 1, &ucnt, sizeof ucnt);
+        CHECK(pZwGetWriteWatch(self, 1 /* WRITE_WATCH_FLAG_RESET */, ww, 0x10000,
+                               (void **)(unaligned + 17), (ULONG_PTR *)(unaligned + 1), (ULONG *)(unaligned + 11)) == 0);
+        memcpy(&ucnt, unaligned + 1, sizeof ucnt);
+        memcpy(&ugran, unaligned + 11, sizeof ugran);
+        void *p0 = NULL, *p1 = NULL;
+        memcpy(&p0, unaligned + 17, sizeof p0);
+        memcpy(&p1, unaligned + 17 + sizeof(void *), sizeof p1);
+        CHECK(ucnt == 2 && ugran == 0x1000 && p0 == ww + 0x2000 && p1 == ww + 0x6000);
+        cnt = 8;
+        CHECK(pNtGetWriteWatch(self, 0, ww, 0x10000, addrs, &cnt, &gran) == 0 && cnt == 0);
+        ww[0x4000] = 3;
+        CHECK(pZwResetWriteWatch(self, ww, 0x10000) == 0);
+        cnt = 8;
+        CHECK(pNtGetWriteWatch(self, 0, ww, 0x10000, addrs, &cnt, &gran) == 0 && cnt == 0);
+        /* Error cases on live write-watch range */
+        cnt = 8;
+        CHECK(pNtGetWriteWatch(self, 2, ww, 0x10000, addrs, &cnt, &gran) == ST_BAD_PARAM);
+        CHECK(pNtGetWriteWatch(self, 0, ww, 0, addrs, &cnt, &gran) == ST_BAD_PARAM);
+        cnt = 0;
+        CHECK(pNtGetWriteWatch(self, 0, ww, 0x10000, addrs, &cnt, &gran) == ST_BAD_PARAM);
+        cnt = 8;
+        CHECK(pNtGetWriteWatch(self, 0, ww, 0x10000, NULL, &cnt, &gran) == ST_ACC_VIOL);
+        CHECK(pNtGetWriteWatch(self, 0, ww, 0x10000, (void **)(ULONG_PTR)0x100, &cnt, &gran) == ST_ACC_VIOL);
+        CHECK(pNtGetWriteWatch(self, 0, ww, 0x20000, addrs, &cnt, &gran) == ST_BAD_PARAM);
+        CHECK(pNtResetWriteWatch(self, ww, 0x20000) == ST_BAD_PARAM);
+        CHECK(GetLastError() == 0x778899AA);
+        VirtualFree(ww, 0, MEM_RELEASE);
+    }
+
+    /* ---- NtSetInformationVirtualMemory ---- */
+    unsigned char *mem = (unsigned char *)VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(mem != NULL);
+    if (mem) {
+        VM_RANGE r[2] = { { mem, 0x4000 }, { mem + 0x8000, 0x2000 } };
+        ULONG zero = 0, bad_flag = 1;
+        SetLastError(0x44332211);
+
+        /* Invalid class */
+        CHECK(pNtSetInformationVirtualMemory(self, (ULONG)-1, 1, r, NULL, 32) == ST_P2);
+        CHECK(pNtSetInformationVirtualMemory(self, 99, 0, NULL, NULL, 0) == ST_P2);
+
+        /* VmPrefetchInformation (0) */
+        CHECK(pNtSetInformationVirtualMemory(self, 0, 1, r, NULL, 0) == ST_P5);
+        CHECK(pNtSetInformationVirtualMemory(self, 0, 1, r, &zero, 8) == ST_P6);
+        CHECK(pNtSetInformationVirtualMemory(self, 0, 1, r, &zero, 2) == ST_P6);
+        CHECK(pNtSetInformationVirtualMemory(self, 0, 0, NULL, &zero, 4) == ST_P3);
+        CHECK(pNtSetInformationVirtualMemory(self, 0, 1, NULL, &zero, 4) == ST_ACC_VIOL);
+        CHECK(pNtSetInformationVirtualMemory(self, 0, 1, r, (void *)(ULONG_PTR)0x100, 4) == ST_ACC_VIOL);
+        CHECK(pNtSetInformationVirtualMemory(self, 0, 1, r, &bad_flag, 4) == ST_P5);
+        CHECK(pNtSetInformationVirtualMemory(NULL, 0, 1, r, &zero, 4) == ST_BAD_HANDLE);
+        CHECK(pNtSetInformationVirtualMemory(ev, 0, 1, r, &zero, 4) == ST_TYPE_MIS);
+        CHECK(pNtSetInformationVirtualMemory(low_proc, 0, 1, r, &zero, 4) == ST_ACC_DENIED);
+        VM_RANGE bad_r = { mem, 0 };
+        CHECK(pNtSetInformationVirtualMemory(self, 0, 1, &bad_r, &zero, 4) == ST_P4);
+        VM_RANGE wrap_r = { (void *)(ULONG_PTR)~(ULONG_PTR)0xFFF, 0x2000 };
+        CHECK(pNtSetInformationVirtualMemory(self, 0, 1, &wrap_r, &zero, 4) == ST_P4);
+        VM_RANGE null_r = { NULL, 0x1000 };
+        CHECK(pNtSetInformationVirtualMemory(self, 0, 1, &null_r, &zero, 4) == 0);
+        CHECK(pNtSetInformationVirtualMemory(self, 0, 2, r, &zero, 4) == 0);
+        /* Unaligned VM_RANGE and flags */
+        unsigned char ub[64] = {0};
+        memcpy(ub + 1, &r[0], sizeof r[0]);
+        memcpy(ub + 33, &zero, sizeof zero);
+        CHECK(pZwSetInformationVirtualMemory(self, 0, 1, ub + 1, ub + 33, 4) == 0);
+
+        /* VmPagePriorityInformation (1) */
+        ULONG prio = 5, bad_prio = 6;
+        CHECK(pNtSetInformationVirtualMemory(self, 1, 1, r, &prio, 4) == 0);
+        CHECK(pNtSetInformationVirtualMemory(self, 1, 1, r, &bad_prio, 4) == ST_P5);
+        CHECK(pNtSetInformationVirtualMemory(self, 1, 1, r, &prio, 2) == ST_P6);
+        CHECK(pNtSetInformationVirtualMemory(self, 1, 0, r, &prio, 4) == ST_P3);
+        CHECK(pNtSetInformationVirtualMemory(self, 1, 1, &bad_r, &prio, 4) == ST_P4);
+
+        /* VmCfgCallTargetInformation (2) */
+        CFG_TGT tgts[2] = { { 0x10, 1 }, { 0x200, 1 } };
+        ULONG processed = 0xdeadbeef;
+        CFG_LIST cl = { 2, 0, &processed, tgts, NULL, 0 };
+        CHECK(pNtSetInformationVirtualMemory(self, 2, 1, r, &cl, sizeof cl) == 0);
+        CHECK(processed == 2 && (tgts[0].Flags & 2) && (tgts[1].Flags & 2));
+        /* Pre-RS5 shorter struct size (without Section/FileOffset) */
+        tgts[0].Flags = 1; tgts[1].Flags = 1; processed = 0;
+        CHECK(pNtSetInformationVirtualMemory(self, 2, 1, r, &cl, (ULONG)offsetof(CFG_LIST, Section)) == 0);
+        CHECK(processed == 2 && (tgts[0].Flags & 2) && (tgts[1].Flags & 2));
+        /* Out-of-range offset fails with partial processed count */
+        tgts[0].Offset = 0x10; tgts[0].Flags = 1;
+        tgts[1].Offset = 0x5000; tgts[1].Flags = 1; /* > r[0].NumberOfBytes (0x4000) */
+        processed = 99;
+        CHECK(pNtSetInformationVirtualMemory(self, 2, 1, r, &cl, sizeof cl) == ST_P5);
+        CHECK(processed == 1 && (tgts[0].Flags & 2) && !(tgts[1].Flags & 2));
+        /* Invalid args for VmCfgCallTargetInformation */
+        CHECK(pNtSetInformationVirtualMemory(self, 2, 2, r, &cl, sizeof cl) == ST_P3);
+        CHECK(pNtSetInformationVirtualMemory(self, 2, 1, r, &cl, 8) == ST_P6);
+        cl.Reserved = 1;
+        CHECK(pNtSetInformationVirtualMemory(self, 2, 1, r, &cl, sizeof cl) == ST_P5);
+        cl.Reserved = 0; cl.CallTargetInfo = (CFG_TGT *)(ULONG_PTR)0x100;
+        CHECK(pNtSetInformationVirtualMemory(self, 2, 1, r, &cl, sizeof cl) == ST_ACC_VIOL);
+        CHECK(GetLastError() == 0x44332211);
+
+        VirtualFree(mem, 0, MEM_RELEASE);
+    }
+
+    if (low_proc) CloseHandle(low_proc);
+    if (ev) CloseHandle(ev);
+}
+
 int main(int argc, char **argv)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -3462,6 +3639,7 @@ int main(int argc, char **argv)
 
     test_sync_objects();
     test_object_namespace();
+    test_vm_syscalls();
     test_named_create_race();
     test_sysinfo();
     test_external_affinity();
