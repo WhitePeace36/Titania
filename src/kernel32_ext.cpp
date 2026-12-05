@@ -1710,15 +1710,18 @@ bool tt_mem_readable(const void *p, size_t n)
 {
     if (!n) return true;
     if (!p) return false;
-    char buf[256];
-    for (size_t off = 0; off < n; ) {
-        size_t k = n - off < sizeof buf ? n - off : sizeof buf;
-        struct iovec l = { buf, k }, r = { (void *)((const char *)p + off), k };
-        if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != (ssize_t)k &&
-            (!tt_lazy_export_dir(r.iov_base, k) || process_vm_readv(getpid(), &l, 1, &r, 1, 0) != (ssize_t)k)) return false;   /* a builtin's export directory: built on first read */
-        off += k;
+    uintptr_t a = (uintptr_t)p, last = a + n - 1;
+    if (last < a) return false;   /* wraps around */
+    pid_t pid = getpid();
+    for (;;) {   /* the first byte of the range, then the first byte of every further page */
+        char b;
+        struct iovec l = { &b, 1 }, r = { (void *)a, 1 };
+        if (process_vm_readv(pid, &l, 1, &r, 1, 0) != 1 &&
+            (!tt_lazy_export_dir((const void *)a, 1) || process_vm_readv(pid, &l, 1, &r, 1, 0) != 1)) return false;   /* a builtin's export directory: built on first read */
+        uintptr_t next = (a | 4095) + 1;
+        if (next == 0 || next > last) return true;
+        a = next;
     }
-    return true;
 }
 /* writable: a byte of every page read and written back with process_vm_readv/writev, which fail with
  * EFAULT on unmapped or read-only pages instead of faulting (a write without FOLL_FORCE) */
@@ -1728,10 +1731,11 @@ bool tt_mem_writable(void *p, size_t n)
     if (!p) return false;
     uintptr_t a = (uintptr_t)p, last = a + n - 1;
     if (last < a) return false;   /* wraps around */
+    pid_t pid = getpid();
     for (;;) {   /* the first byte of the range, then the first byte of every further page */
         char b;
         struct iovec l = { &b, 1 }, r = { (void *)a, 1 };
-        if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != 1 || process_vm_writev(getpid(), &l, 1, &r, 1, 0) != 1) return false;
+        if (process_vm_readv(pid, &l, 1, &r, 1, 0) != 1 || process_vm_writev(pid, &l, 1, &r, 1, 0) != 1) return false;
         uintptr_t next = (a | 4095) + 1;
         if (next == 0 || next > last) return true;
         a = next;
