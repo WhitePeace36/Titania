@@ -243,12 +243,14 @@ void tt_iocp_file_gone(tt_object *file)
  * a racing CreateThreadpoolIo, or two CreateIoCompletionPort, both succeeded; one association was overwritten and its
  * port reference leaked) */
 static pthread_mutex_t bind_lock = PTHREAD_MUTEX_INITIALIZER;
+extern bool tt_http_queue_is(const tt_object *o);
+extern bool tt_http_queue_cancel(tt_object *o, void *ov, tt_thread *only);
 /* binds a file or socket handle to port with key, as CreateIoCompletionPort does: 0, or the error (an invalid
  * handle, one bound to a port already) */
 DWORD tt_iocp_bind(HANDLE file, tt_object *port_obj, ULONG_PTR key)
 {
     tt::Ref f = file && file != (HANDLE)(LONG_PTR)-1 ? tt::handle(file, 0) : tt::Ref();
-    if (!f || (f->type != TT_OBJ_FILE && f->type != TT_OBJ_SOCKET)) return ERROR_INVALID_HANDLE;
+    if (!f || (f->type != TT_OBJ_FILE && f->type != TT_OBJ_SOCKET && !tt_http_queue_is(f.get()))) return ERROR_INVALID_HANDLE;
     pthread_mutex_lock(&bind_lock);
     DWORD err = 0;
     if (__atomic_load_n(&f->port, __ATOMIC_ACQUIRE)) err = ERROR_INVALID_PARAMETER;
@@ -330,7 +332,7 @@ static WINAPI HANDLE tt_CreateIoCompletionPort(HANDLE file, HANDLE existing, ULO
         return tt_handle_alloc(o);
     }
     tt::Ref f = tt::handle(file, 0);
-    if (!f || (f->type != TT_OBJ_FILE && f->type != TT_OBJ_SOCKET)) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+    if (!f || (f->type != TT_OBJ_FILE && f->type != TT_OBJ_SOCKET && !tt_http_queue_is(f.get()))) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
     HANDLE ret = existing;
     tt_object *p;
     pthread_mutex_lock(&bind_lock);
@@ -638,6 +640,7 @@ static bool cancel_all_kinds(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
 {
     bool any = cancel_matching(o, ov, only);
     if (tt_uring_cancel(NULL, o, ov, only)) any = true;
+    if (tt_http_queue_is(o)) return tt_http_queue_cancel(o, ov, only) || any;
     if (o->type != TT_OBJ_FILE) return any;
     if (o->u.file.sock && tt_sock_cancel(o, ov, only)) any = true;
     if (o->u.file.watch && tt_dirwatch_cancel(o, ov, only)) any = true;
@@ -898,7 +901,7 @@ static WINAPI NTSTATUS tt_NtCancelIoFile(HANDLE h, IOSB_ *iosb)
     if (!iosb || !tt_mem_writable(iosb, sizeof *iosb)) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
     tt::Ref o = tt::handle(h, 0);
     if (!o) return (NTSTATUS)0xC0000008;                                              /* STATUS_INVALID_HANDLE */
-    if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
+    if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET && !tt_http_queue_is(o.get())) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
     cancel_all_kinds(o.get(), NULL, tt_current());
     IOSB_ out = {};
     memcpy(iosb, &out, sizeof out);
@@ -910,7 +913,7 @@ static WINAPI NTSTATUS tt_NtCancelIoFileEx(HANDLE h, IOSB_ *req, IOSB_ *iosb)
     if (!iosb || !tt_mem_writable(iosb, sizeof *iosb)) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
     tt::Ref o = tt::handle(h, 0);
     if (!o) return (NTSTATUS)0xC0000008;                                              /* STATUS_INVALID_HANDLE */
-    if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
+    if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET && !tt_http_queue_is(o.get())) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
     bool any = cancel_all_kinds(o.get(), (OVERLAPPED_ *)req, NULL);
     NTSTATUS st = any ? 0 : (NTSTATUS)0xC0000225;                                     /* STATUS_NOT_FOUND */
     IOSB_ out = {};
