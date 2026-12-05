@@ -234,9 +234,14 @@ tt_RaiseException:
     .globl tt_seh_fault_tramp
     .type tt_seh_fault_tramp, @function
 tt_seh_fault_tramp:
+    .cfi_startproc
+    .cfi_def_cfa %rbp, 16
+    .cfi_offset %rbp, -16
+    .cfi_offset %rip, -8
     andq $-16, %rsp
     subq $0x500, %rsp
     movq %rax, 0x20(%rsp)
+    movq %r11, 0x28(%rsp)
     leaq 0x30(%rsp), %rax
     SAVE_REGS
     movq (%rbp), %r10
@@ -247,10 +252,12 @@ tt_seh_fault_tramp:
     movq %r10, 0xf8(%rax)
     movq 0x20(%rsp), %rcx
     movq %rax, %rdx
-    call *%r11
+    call *0x28(%rsp)
     movq %rbp, %rsp
     popq %rbp
+    .cfi_def_cfa %rsp, 8
     ret
+    .cfi_endproc
     .size tt_seh_fault_tramp, . - tt_seh_fault_tramp
 
 /* void _CxxThrowException(void *object, const ThrowInfo *type): raised with the caller's context, so the

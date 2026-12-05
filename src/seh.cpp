@@ -547,6 +547,12 @@ static void raise_caller(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, char *
     if (m) snprintf(out, n, ", raised by %s+%#llx", m->name, (unsigned long long)(ret - (uintptr_t)m->base));
     else snprintf(out, n, ", raised by %#llx", (unsigned long long)ret);
 }
+static inline bool retriable_continue(CONTEXT *c, bool retriable, DWORD64 orig_rip, DWORD64 orig_rsp)
+{
+    if (!retriable || c->Rip != orig_rip || c->Rsp != orig_rsp) return false;
+    if (c->ContextFlags & 0x10) tt_dr_restore(c);
+    return true;
+}
 static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked, bool retriable = false, DWORD64 orig_rip = 0, DWORD64 orig_rsp = 0)
 {
     EXCEPTION_POINTERS ep = { rec, ctx };
@@ -555,12 +561,12 @@ static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int block
     if (tt_dbg_on) {
         if (tt_dbg_exception(rec, ctx, false, false)) {
             tt_nosuspend = region; tt_ns_blocked = blocked;
-            if (retriable && ctx->Rip == orig_rip && ctx->Rsp == orig_rsp) return;
+            if (retriable_continue(ctx, retriable, orig_rip, orig_rsp)) return;
             tt_RtlRestoreContext(ctx, NULL);
         }
     } else if (call_top_filter(&ep) == -1) {
         tt_nosuspend = region; tt_ns_blocked = blocked;
-        if (retriable && ctx->Rip == orig_rip && ctx->Rsp == orig_rsp) return;
+        if (retriable_continue(ctx, retriable, orig_rip, orig_rsp)) return;
         tt_RtlRestoreContext(ctx, rec);
     }   /* EXCEPTION_CONTINUE_EXECUTION */
     tt_module *m = tt_find_module_by_addr(rec->ExceptionAddress);
@@ -779,12 +785,12 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
     /* a debugger's first chance, before the vectored handlers (KiDispatchException); DBG_CONTINUE goes on at the context */
     if (tt_dbg_on && tt_dbg_exception(rec, orig, true, int3)) {
         tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
-        if (retriable && orig->Rip == orig_rip && orig->Rsp == orig_rsp) return;
+        if (retriable_continue(orig, retriable, orig_rip, orig_rsp)) return;
         tt_RtlRestoreContext(orig, NULL);
     }
     if (call_veh(veh_list, rec, orig) == -1) {
         call_veh(vch_list, rec, orig); tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
-        if (retriable && orig->Rip == orig_rip && orig->Rsp == orig_rsp) return;
+        if (retriable_continue(orig, retriable, orig_rip, orig_rsp)) return;
         tt_RtlRestoreContext(orig, rec);
     }
     int level = ddepth, start = ddepth;
@@ -817,7 +823,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
                 }
                 ddepth = level;
                 call_veh(vch_list, rec, orig);
-                if (retriable && orig->Rip == orig_rip && orig->Rsp == orig_rsp) return;
+                if (retriable_continue(orig, retriable, orig_rip, orig_rsp)) return;
                 tt_RtlRestoreContext(orig, rec);
             }
             if (r == ExceptionCollidedUnwind) {
@@ -1207,8 +1213,10 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     /* Re-entrancy guard (SA_NODEFER is set): checked before tt_vm_fault/lookup_entry/host chain so a
      * secondary fault during fatal crash logging never takes locks or enters Windows SEH dispatch. */
     if (in_fatal_crash) {
-        if (pc == (DWORD64)(uintptr_t)tt_peek_fault) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
-        if (uintptr_t r = tt_peek_resume((uintptr_t)pc)) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)r; return; }
+        if (sig == SIGSEGV || sig == SIGBUS) {
+            if (pc == (DWORD64)(uintptr_t)tt_peek_fault) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
+            if (uintptr_t r = tt_peek_resume((uintptr_t)pc)) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)r; return; }
+        }
         static const char msg[] = "titania: fatal signal while logging host crash, aborting\n";
         int fd = tt_process::tt_log_fd_cached();
         if (fd >= 0 && fd != 2 && write(fd, msg, sizeof msg - 1) < 0) {}
@@ -1258,9 +1266,17 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
             vm = 2; overflow_return = true;
         }
     }
-    /* tt_peek_word (kernel32.cpp) read an unmapped address: it returns false */
-    if (pc == (DWORD64)(uintptr_t)tt_peek_fault) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
-    if (uintptr_t r = tt_peek_resume((uintptr_t)pc)) { tt_peek_fault_addr = (uintptr_t)si->si_addr; tt_peek_fault_vm = vm; uc->uc_mcontext.gregs[REG_RIP] = (greg_t)r; return; }
+    /* tt_peek_word / tt_peek_table faulted on memory access (SIGSEGV/SIGBUS only, never SIGTRAP) */
+    if (sig == SIGSEGV || sig == SIGBUS) {
+        if (pc == (DWORD64)(uintptr_t)tt_peek_fault) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
+        if (uintptr_t r = tt_peek_resume((uintptr_t)pc)) {
+            bool gp = sig == SIGSEGV && si->si_code == SI_KERNEL && uc->uc_mcontext.gregs[REG_TRAPNO] == 13 && !vm;
+            tt_peek_fault_addr = gp ? ~(uintptr_t)0 : (uintptr_t)si->si_addr;
+            tt_peek_fault_vm = gp ? -1 : vm;
+            uc->uc_mcontext.gregs[REG_RIP] = (greg_t)r;
+            return;
+        }
+    }
     DWORD64 b; bool known = chkstk_fault;
     if (pe_thread && !known) lookup_entry(pc, &b, &known);
     /* No module or function table: the program's when it runs in memory the program allocated (a JIT without

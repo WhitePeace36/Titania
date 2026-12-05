@@ -598,8 +598,10 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     /* Re-entrancy guard (SA_NODEFER is set): checked before tt_vm_fault/in_host_code so a secondary
      * fault during fatal crash logging never takes locks or enters Windows SEH dispatch. */
     if (in_fatal_crash) {
-        if (pc == (uintptr_t)tt_peek_fault) { g[REG_EIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
-        if (uintptr_t r = tt_peek_resume(pc)) { g[REG_EIP] = (greg_t)r; return; }
+        if (sig == SIGSEGV || sig == SIGBUS) {
+            if (pc == (uintptr_t)tt_peek_fault) { g[REG_EIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
+            if (uintptr_t r = tt_peek_resume(pc)) { g[REG_EIP] = (greg_t)r; return; }
+        }
         static const char msg[] = "titania: fatal signal while logging host crash, aborting\n";
         int fd = tt_process::tt_log_fd_cached();
         if (fd >= 0 && fd != 2 && write(fd, msg, sizeof msg - 1) < 0) {}
@@ -641,9 +643,11 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
             vm = 2; overflow_return = true;
         }
     }
-    /* tt_peek_word (kernel32.cpp) read an unmapped address: it returns false */
-    if (pc == (uintptr_t)tt_peek_fault) { g[REG_EIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
-    if (uintptr_t r = tt_peek_resume(pc)) { tt_peek_fault_addr = (uintptr_t)si->si_addr; tt_peek_fault_vm = vm; g[REG_EIP] = (greg_t)r; return; }
+    /* tt_peek_word / tt_peek_table faulted on memory access (SIGSEGV/SIGBUS only, never SIGTRAP) */
+    if (sig == SIGSEGV || sig == SIGBUS) {
+        if (pc == (uintptr_t)tt_peek_fault) { g[REG_EIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
+        if (uintptr_t r = tt_peek_resume(pc)) { tt_peek_fault_addr = (uintptr_t)si->si_addr; tt_peek_fault_vm = vm; g[REG_EIP] = (greg_t)r; return; }
+    }
     /* ntdll!DbgUserBreakPoint / DbgBreakPoint: real int3; ret stubs in the runtime (pc points at ret) */
     bool dbg_bp_trap = sig == SIGTRAP && pe_thread && si->si_code != TRAP_TRACE && si->si_code != TRAP_HWBKPT
                        && si->si_code != 6 && tt_is_dbg_bp_addr(pc - 1);

@@ -2831,6 +2831,11 @@ static void test_md5_seh(void)
     CHECK(md5_veh_code == STATUS_ACCESS_VIOLATION && md5_veh_nparams == 2 && md5_veh_info0 == 1 && md5_veh_info1 == 0x4);
     CHECK(md5_catch_init(pInit, NULL) == 1);
     CHECK(md5_veh_code == STATUS_ACCESS_VIOLATION && md5_veh_nparams == 2 && md5_veh_info0 == 1 && md5_veh_info1 == 0);
+#ifdef _WIN64
+    /* Non-canonical x64 address (#GP): Windows reports { 0, ~(ULONG_PTR)0 } */
+    CHECK(md5_catch_init(pInit, (void *)(ULONG_PTR)0x0000800000000000ULL) == 1);
+    CHECK(md5_veh_code == STATUS_ACCESS_VIOLATION && md5_veh_nparams == 2 && md5_veh_info0 == 0 && md5_veh_info1 == ~(ULONG_PTR)0);
+#endif
 
     /* 1b. advapi32!MD5Init((void*)0x4) -> write AV at 0x4 */
     CHECK(md5_catch_init(pAdvInit, (void *)(ULONG_PTR)0x4) == 1);

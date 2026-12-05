@@ -2222,6 +2222,12 @@ static inline bool md5_copy_user(void *dst, const void *src, size_t n, bool writ
     if (!n) { if (done_out) *done_out = 0; return true; }
     const uint8_t *s = (const uint8_t *)src;
     uint8_t *d = (uint8_t *)dst;
+    if (!write_user) {
+        /* Probe local stack buffer endpoints outside tt_peek_table so any t->stack_guard page
+         * expands via tt_stack_zone_host instead of being misreported as a user read fault. */
+        *(volatile uint8_t *)d = 0;
+        *(volatile uint8_t *)(d + n - 1) = 0;
+    }
     size_t rem = n;
     int ok;
     __asm__ volatile(
@@ -2241,13 +2247,17 @@ static inline bool md5_copy_user(void *dst, const void *src, size_t n, bool writ
     }
     size_t done = n - rem;
     if (done_out) *done_out = done;
-    uintptr_t uptr = write_user ? (uintptr_t)d : (uintptr_t)s;
-    /* x64 #GP for non-canonical addresses leaves si_addr == 0; fall back to the faulting pointer. */
-    uintptr_t fail = (tt_peek_fault_addr || !uptr) ? tt_peek_fault_addr : uptr;
-    flt->code = (tt_peek_fault_vm == 1) ? 0x80000001u /* STATUS_GUARD_PAGE_VIOLATION */
-                                        : 0xC0000005u /* STATUS_ACCESS_VIOLATION */;
-    flt->info[0] = write_user ? 1 : 0;
-    flt->info[1] = (ULONG_PTR)fail;
+    if (tt_peek_fault_vm < 0) {
+        /* x64 #GP (non-canonical address): Windows reports { 0, ~(ULONG_PTR)0 }. */
+        flt->code = 0xC0000005u /* STATUS_ACCESS_VIOLATION */;
+        flt->info[0] = 0;
+        flt->info[1] = ~(ULONG_PTR)0;
+    } else {
+        flt->code = (tt_peek_fault_vm == 1) ? 0x80000001u /* STATUS_GUARD_PAGE_VIOLATION */
+                                            : 0xC0000005u /* STATUS_ACCESS_VIOLATION */;
+        flt->info[0] = write_user ? 1 : 0;
+        flt->info[1] = (ULONG_PTR)tt_peek_fault_addr;
+    }
     return false;
 }
 
@@ -2487,7 +2497,7 @@ extern "C" __attribute__((used)) WINAPI md5_resume_state *tt_md5_final_inner(voi
 /* Titania frames have no PE unwind info, so on x64 fault paths capture the caller's context via
  * tt_seh_fault_tramp (seh_asm.S) and raise via tt_raise_exception_retriable so both VEH
  * (including EXCEPTION_CONTINUE_EXECUTION retries) and frame-based __try/__except work cleanly. */
-extern "C" __attribute__((used)) WINAPI void tt_md5_handle_fault(md5_resume_state *tls, CONTEXT *caller_ctx)
+extern "C" __attribute__((used, no_sanitize_address)) WINAPI void tt_md5_handle_fault(md5_resume_state *tls, CONTEXT *caller_ctx)
 {
     md5_resume_state st = *tls;   /* local copy: re-entrant if a handler calls MD5* */
     for (;;) {
@@ -2499,12 +2509,16 @@ extern "C" __attribute__((used)) WINAPI void tt_md5_handle_fault(md5_resume_stat
 #define MD5_SEH_WRAP(sym, inner)                                                                       \
     extern "C" WINAPI void sym(void);                                                                  \
     __asm__(".pushsection .text\n\t.globl " #sym "\n\t.type " #sym ",@function\n" #sym ":\n\t"         \
-            "pushq %rbp\n\tmovq %rsp, %rbp\n\tandq $-16, %rsp\n\tsubq $0x20, %rsp\n\t"                 \
+            ".cfi_startproc\n\t"                                                                       \
+            "pushq %rbp\n\t.cfi_def_cfa_offset 16\n\t.cfi_offset %rbp, -16\n\t"                        \
+            "movq %rsp, %rbp\n\t.cfi_def_cfa_register %rbp\n\t"                                        \
+            "andq $-16, %rsp\n\tsubq $0x20, %rsp\n\t"                                                  \
             "call " #inner "\n\t"                                                                      \
             "testq %rax, %rax\n\tjnz 1f\n\t"                                                           \
-            "movq %rbp, %rsp\n\tpopq %rbp\n\tret\n"                                                    \
-            "1:\n\tleaq tt_md5_handle_fault(%rip), %r11\n\tjmp tt_seh_fault_tramp\n"                   \
-            ".size " #sym ", . - " #sym "\n\t.popsection\n");
+            "movq %rbp, %rsp\n\tpopq %rbp\n\t.cfi_remember_state\n\t.cfi_def_cfa %rsp, 8\n\tret\n"     \
+            "1:\n\t.cfi_restore_state\n\t"                                                             \
+            "leaq tt_md5_handle_fault(%rip), %r11\n\tjmp tt_seh_fault_tramp\n\t"                       \
+            ".cfi_endproc\n\t.size " #sym ", . - " #sym "\n\t.popsection\n");
 MD5_SEH_WRAP(tt_MD5Init, tt_md5_init_inner)
 MD5_SEH_WRAP(tt_MD5Update, tt_md5_update_inner)
 MD5_SEH_WRAP(tt_MD5Final, tt_md5_final_inner)
