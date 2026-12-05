@@ -1,0 +1,195 @@
+/*
+ * cryptdlg.dll: certificate display name helpers (GetFriendlyNameOfCertA/W),
+ * non-interactive CertViewPropertiesA/W validation, certificate trust policy
+ * entry points (CertTrustInit / CertTrustCertPolicy / CertTrustFinalPolicy / CertTrustCleanup),
+ * and certificate policy extension formatting (FormatVerisignExtension).
+ */
+#include "crypt_int.h"
+#include <cstdio>
+#include <cstring>
+
+using namespace cr;
+
+namespace {
+
+constexpr DWORD ERROR_CANCELLED_ = 1223;
+constexpr DWORD TRUST_E_NOSIGNATURE_ = 0x800B0100;
+
+struct CERT_VIEWPROPERTIES_STRUCT_A_ {
+    DWORD dwSize;
+    HWND hwndParent;
+    HANDLE hInstance;
+    DWORD dwFlags;
+    const char *szTitle;
+    const CERT_CONTEXT *pCertContext;
+    char **arrayPurposes;
+    DWORD cArrayPurposes;
+    DWORD cRootStores;
+    void **rghstoreRoots;
+    DWORD cStores;
+    void **rghstoreCAs;
+    DWORD cTrustStores;
+    void **rghstoreTrust;
+    ULONG_PTR hprov;
+    DWORD lCustData;
+    DWORD dwPad;
+    const char *szHelpFileName;
+    DWORD dwHelpId;
+    DWORD nStartPage;
+    DWORD cArrayPropSheetPages;
+    void *arrayPropSheetPages;
+};
+
+struct CERT_VIEWPROPERTIES_STRUCT_W_ {
+    DWORD dwSize;
+    HWND hwndParent;
+    HANDLE hInstance;
+    DWORD dwFlags;
+    const WCHAR *szTitle;
+    const CERT_CONTEXT *pCertContext;
+    char **arrayPurposes;
+    DWORD cArrayPurposes;
+    DWORD cRootStores;
+    void **rghstoreRoots;
+    DWORD cStores;
+    void **rghstoreCAs;
+    DWORD cTrustStores;
+    void **rghstoreTrust;
+    ULONG_PTR hprov;
+    DWORD lCustData;
+    DWORD dwPad;
+    const WCHAR *szHelpFileName;
+    DWORD dwHelpId;
+    DWORD nStartPage;
+    DWORD cArrayPropSheetPages;
+    void *arrayPropSheetPages;
+};
+
+static_assert(sizeof(CERT_VIEWPROPERTIES_STRUCT_A_) == sizeof(CERT_VIEWPROPERTIES_STRUCT_W_), "CERT_VIEWPROPERTIES_STRUCT A/W parity");
+
+} // namespace
+
+static WINAPI DWORD tt_GetFriendlyNameOfCertW(const CERT_CONTEXT *pccert, WCHAR *pchBuffer, DWORD cchBuffer)
+{
+    if (!pccert) {
+        if (pchBuffer && cchBuffer) pchBuffer[0] = 0;
+        return 1;
+    }
+    typedef DWORD (WINAPI *getname_t)(const CERT_CONTEXT *, DWORD, DWORD, void *, WCHAR *, DWORD);
+    auto fn = (getname_t)tt_builtin_lookup("crypt32", "CertGetNameStringW");
+    return fn ? fn(pccert, 5 /* CERT_NAME_FRIENDLY_DISPLAY_TYPE */, 0, nullptr, pchBuffer, cchBuffer) : 0;
+}
+
+static WINAPI DWORD tt_GetFriendlyNameOfCertA(const CERT_CONTEXT *pccert, char *pchBuffer, DWORD cchBuffer)
+{
+    if (!pccert) {
+        if (pchBuffer && cchBuffer) pchBuffer[0] = 0;
+        return 1;
+    }
+    typedef DWORD (WINAPI *getname_t)(const CERT_CONTEXT *, DWORD, DWORD, void *, char *, DWORD);
+    auto fn = (getname_t)tt_builtin_lookup("crypt32", "CertGetNameStringA");
+    return fn ? fn(pccert, 5 /* CERT_NAME_FRIENDLY_DISPLAY_TYPE */, 0, nullptr, pchBuffer, cchBuffer) : 0;
+}
+
+static WINAPI BOOL tt_CertViewPropertiesW(CERT_VIEWPROPERTIES_STRUCT_W_ *pCertViewInfo)
+{
+    if (!pCertViewInfo || !tt_mem_readable(pCertViewInfo, sizeof *pCertViewInfo) ||
+        pCertViewInfo->dwSize != sizeof *pCertViewInfo || !pCertViewInfo->pCertContext)
+        return fail(ERROR_INVALID_PARAMETER);
+    TT_FIXME("CertViewPropertiesW(%p): non-interactive runtime\n", pCertViewInfo);
+    return fail(ERROR_CANCELLED_);
+}
+
+static WINAPI BOOL tt_CertViewPropertiesA(CERT_VIEWPROPERTIES_STRUCT_A_ *pCertViewInfo)
+{
+    if (!pCertViewInfo || !tt_mem_readable(pCertViewInfo, sizeof *pCertViewInfo) ||
+        pCertViewInfo->dwSize != sizeof *pCertViewInfo || !pCertViewInfo->pCertContext)
+        return fail(ERROR_INVALID_PARAMETER);
+    TT_FIXME("CertViewPropertiesA(%p): non-interactive runtime\n", pCertViewInfo);
+    return fail(ERROR_CANCELLED_);
+}
+
+static WINAPI LONG tt_CertTrustInit(PROV_DATA *pProvData)
+{
+    if (!pProvData || !tt_mem_readable(pProvData, sizeof *pProvData)) return (LONG)E_INVALIDARG_;
+    if (pProvData->padwTrustStepErrors && pProvData->cdwTrustStepErrors > 0 && pProvData->padwTrustStepErrors[0] != 0)
+        return 1; /* S_FALSE */
+    return 0; /* S_OK */
+}
+
+static WINAPI BOOL tt_CertTrustCertPolicy(PROV_DATA *pProvData, DWORD idxSigner, BOOL fCounterSignerChain, DWORD idxCounterSigner)
+{
+    (void)fCounterSignerChain; (void)idxCounterSigner;
+    if (!pProvData || !tt_mem_readable(pProvData, sizeof *pProvData) ||
+        idxSigner >= pProvData->csSigners || !pProvData->pasSigners)
+        return fail(ERROR_INVALID_PARAMETER);
+    return pProvData->pasSigners[idxSigner].dwError == 0;
+}
+
+static WINAPI LONG tt_CertTrustFinalPolicy(PROV_DATA *pProvData)
+{
+    if (!pProvData || !tt_mem_readable(pProvData, sizeof *pProvData)) return (LONG)E_INVALIDARG_;
+    if (pProvData->dwFinalError != 0) return (LONG)pProvData->dwFinalError;
+    if (pProvData->csSigners == 0 || !pProvData->pasSigners) return (LONG)TRUST_E_NOSIGNATURE_;
+    return 0; /* S_OK */
+}
+
+static WINAPI LONG tt_CertTrustCleanup(PROV_DATA *pProvData)
+{
+    if (!pProvData || !tt_mem_readable(pProvData, sizeof *pProvData)) return (LONG)E_INVALIDARG_;
+    return 0; /* S_OK */
+}
+
+static WINAPI BOOL tt_FormatVerisignExtension(DWORD dwCertEncodingType, DWORD dwFormatType, DWORD dwFormatStrType,
+                                              void *pFormatStruct, const char *lpszStructType, const BYTE *pbEncoded,
+                                              DWORD cbEncoded, void *pbFormat, DWORD *pcbFormat)
+{
+    (void)dwCertEncodingType; (void)dwFormatType; (void)pFormatStruct; (void)lpszStructType;
+    if (!pbEncoded || !cbEncoded || !pcbFormat || !tt_mem_readable(pbEncoded, cbEncoded) ||
+        !tt_mem_readable(pcbFormat, sizeof *pcbFormat))
+        return fail(E_INVALIDARG_);
+
+    DWORD err = 0;
+    POLICIES *policies = (POLICIES *)decode_alloc(x509_type(16 /* X509_CERT_POLICIES */), pbEncoded, cbEncoded, &err);
+    if (!policies) return fail(err ? err : E_ASN1_BADTAG);
+
+    bool multiline = (dwFormatStrType & 0x1 /* CRYPT_FORMAT_STR_MULTI_LINE */) != 0;
+    const char *sep = multiline ? "\r\n" : ", ";
+    std::string text;
+    for (DWORD i = 0; i < policies->cPolicyInfo; i++) {
+        if (i) text += sep;
+        char hdr[64];
+        snprintf(hdr, sizeof hdr, "[%u]Certificate Policy: Policy Identifier=", (unsigned)(i + 1));
+        text += hdr;
+        if (policies->rgPolicyInfo[i].pszPolicyIdentifier) text += policies->rgPolicyInfo[i].pszPolicyIdentifier;
+        for (DWORD j = 0; j < policies->rgPolicyInfo[i].cPolicyQualifier; j++) {
+            const POLICY_QUALIFIER &q = policies->rgPolicyInfo[i].rgPolicyQualifier[j];
+            text += sep;
+            char qh[64];
+            snprintf(qh, sizeof qh, "[%u,%u]Policy Qualifier Info: Policy Qualifier Id=", (unsigned)(i + 1), (unsigned)(j + 1));
+            text += qh;
+            if (q.pszPolicyQualifierId) text += q.pszPolicyQualifierId;
+        }
+    }
+    tt_heap_free(policies);
+
+    std::vector<WCHAR> w = u2w(text);
+    DWORD need = (DWORD)(w.size() * sizeof(WCHAR));
+    if (!pbFormat) {
+        *pcbFormat = need;
+        return TRUE;
+    }
+    if (*pcbFormat < need) {
+        *pcbFormat = need;
+        return fail(ERROR_MORE_DATA);
+    }
+    memcpy(pbFormat, w.data(), need);
+    *pcbFormat = need;
+    return TRUE;
+}
+
+TT_EXPORTS("cryptdlg", cryptdlg,
+    TT_X(GetFriendlyNameOfCertA), TT_X(GetFriendlyNameOfCertW),
+    TT_X(CertViewPropertiesA), TT_X(CertViewPropertiesW),
+    TT_X(CertTrustInit), TT_X(CertTrustCertPolicy), TT_X(CertTrustFinalPolicy), TT_X(CertTrustCleanup),
+    TT_X(FormatVerisignExtension))
