@@ -235,6 +235,170 @@ static void test_luid_and_layers(VkInstance inst, VkPhysicalDevice pd, const VkP
     }
 }
 
+static VKAPI_ATTR VkBool32 VKAPI_CALL test_dbg_cb(
+    VkDebugUtilsMessageSeverityFlagBitsEXT sev, VkDebugUtilsMessageTypeFlagsEXT type,
+    const VkDebugUtilsMessengerCallbackDataEXT *data, void *ud)
+{
+    (void)sev; (void)type; (void)data; (void)ud;
+    return VK_FALSE;
+}
+/* Audit 1.3 (chained pNext debug messenger in vkCreateInstance) + Audit 1.4 (i386 discriminant guards
+ * in vkUpdateDescriptorSets and vkCreateGraphicsPipelines with garbage pointers in ignored fields). */
+static void test_pnext_and_discriminants(VkInstance inst, VkPhysicalDevice pd, int have_dbg_utils)
+{
+    if (have_dbg_utils) {
+        LOAD(NULL, vkCreateInstance);
+        VkDebugUtilsMessengerCreateInfoEXT dm2 = {
+            VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT, NULL, 0,
+            VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+            VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT,
+            test_dbg_cb, (void *)(uintptr_t)0x1234
+        };
+        VkDebugUtilsMessengerCreateInfoEXT dm1 = {
+            VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT, &dm2, 0,
+            VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT,
+            VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT,
+            test_dbg_cb, (void *)(uintptr_t)0x5678
+        };
+        const char *dexts[] = { "VK_EXT_debug_utils" };
+        VkApplicationInfo dai = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "vkinfo-dbg", 1, "titania-test", 1, VK_API_VERSION_1_1 };
+        VkInstanceCreateInfo dci = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, &dm1, 0, &dai, 0, NULL, 1, dexts };
+        VkInstance dinst = VK_NULL_HANDLE;
+        VkResult dr = vkCreateInstance(&dci, NULL, &dinst);
+        CHECKT(dr == VK_SUCCESS && dinst != VK_NULL_HANDLE);
+        if (dr == VK_SUCCESS && dinst != VK_NULL_HANDLE) {
+            LOAD(dinst, vkDestroyInstance);
+            vkDestroyInstance(dinst, NULL);
+        }
+    }
+
+    LOAD(inst, vkCreateDevice); LOAD(inst, vkGetDeviceProcAddr); LOAD(inst, vkGetPhysicalDeviceMemoryProperties);
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qi = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, 0, 1, &prio };
+    VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, 1, &qi, 0, NULL, 0, NULL, NULL };
+    VkDevice dev = VK_NULL_HANDLE;
+    VkResult r = vkCreateDevice(pd, &dci, NULL, &dev);
+    CHECKT(r == VK_SUCCESS && dev != VK_NULL_HANDLE);
+    if (r != VK_SUCCESS || !dev) return;
+
+#define DLOAD(f) PFN_##f f = (PFN_##f)vkGetDeviceProcAddr(dev, #f)
+    DLOAD(vkDestroyDevice);
+    DLOAD(vkCreateBuffer); DLOAD(vkDestroyBuffer); DLOAD(vkGetBufferMemoryRequirements);
+    DLOAD(vkAllocateMemory); DLOAD(vkFreeMemory); DLOAD(vkBindBufferMemory);
+    DLOAD(vkCreateDescriptorSetLayout); DLOAD(vkDestroyDescriptorSetLayout);
+    DLOAD(vkCreateDescriptorPool); DLOAD(vkDestroyDescriptorPool);
+    DLOAD(vkAllocateDescriptorSets); DLOAD(vkUpdateDescriptorSets);
+    DLOAD(vkCreateShaderModule); DLOAD(vkDestroyShaderModule);
+    DLOAD(vkCreatePipelineLayout); DLOAD(vkDestroyPipelineLayout);
+    DLOAD(vkCreateRenderPass); DLOAD(vkDestroyRenderPass);
+    DLOAD(vkCreateGraphicsPipelines); DLOAD(vkDestroyPipeline);
+#undef DLOAD
+
+    /* 1. vkUpdateDescriptorSets with UNIFORM_BUFFER and garbage pointers in pImageInfo / pTexelBufferView */
+    VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, 256, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL };
+    VkBuffer buf = VK_NULL_HANDLE;
+    CHECKT(vkCreateBuffer(dev, &bci, NULL, &buf) == VK_SUCCESS);
+    VkMemoryRequirements req; memset(&req, 0, sizeof req);
+    vkGetBufferMemoryRequirements(dev, buf, &req);
+    VkPhysicalDeviceMemoryProperties mp; memset(&mp, 0, sizeof mp);
+    vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+    uint32_t mtype = 0;
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++) { if (req.memoryTypeBits & (1u << i)) { mtype = i; break; } }
+    VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req.size, mtype };
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    CHECKT(vkAllocateMemory(dev, &mai, NULL, &mem) == VK_SUCCESS);
+    CHECKT(vkBindBufferMemory(dev, buf, mem, 0) == VK_SUCCESS);
+
+    VkDescriptorSetLayoutBinding bind = { 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL };
+    VkDescriptorSetLayoutCreateInfo dslci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 1, &bind };
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    CHECKT(vkCreateDescriptorSetLayout(dev, &dslci, NULL, &dsl) == VK_SUCCESS);
+    VkDescriptorPoolSize psz = { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 };
+    VkDescriptorPoolCreateInfo dpci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 1, 1, &psz };
+    VkDescriptorPool dp = VK_NULL_HANDLE;
+    CHECKT(vkCreateDescriptorPool(dev, &dpci, NULL, &dp) == VK_SUCCESS);
+    VkDescriptorSetAllocateInfo dsai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, dp, 1, &dsl };
+    VkDescriptorSet ds = VK_NULL_HANDLE;
+    CHECKT(vkAllocateDescriptorSets(dev, &dsai, &ds) == VK_SUCCESS);
+
+    VkDescriptorBufferInfo dbi = { buf, 0, 256 };
+    VkWriteDescriptorSet wds = {
+        VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        (const VkDescriptorImageInfo *)(uintptr_t)0xdeadbeefu,
+        &dbi,
+        (const VkBufferView *)(uintptr_t)0xdeadbeefu
+    };
+    vkUpdateDescriptorSets(dev, 1, &wds, 0, NULL);
+
+    vkDestroyDescriptorPool(dev, dp, NULL);
+    vkDestroyDescriptorSetLayout(dev, dsl, NULL);
+    vkDestroyBuffer(dev, buf, NULL);
+    vkFreeMemory(dev, mem, NULL);
+
+    /* 2. vkCreateGraphicsPipelines with rasterizerDiscardEnable=TRUE, vertex-only stage, and garbage
+     * pointers in pTessellationState / pViewportState / pMultisampleState / pDepthStencilState / pColorBlendState */
+    static const uint32_t vs_spv[] = {
+        0x07230203u, 0x00010000u, 0x0008000bu, 0x00000014u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
+        0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
+        0x0006000fu, 0x00000000u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x0000000du, 0x00030003u, 0x00000002u,
+        0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00060005u, 0x0000000bu, 0x505f6c67u,
+        0x65567265u, 0x78657472u, 0x00000000u, 0x00060006u, 0x0000000bu, 0x00000000u, 0x505f6c67u, 0x7469736fu,
+        0x006e6f69u, 0x00070006u, 0x0000000bu, 0x00000001u, 0x505f6c67u, 0x746e696fu, 0x657a6953u, 0x00000000u,
+        0x00070006u, 0x0000000bu, 0x00000002u, 0x435f6c67u, 0x4470696cu, 0x61747369u, 0x0065636eu, 0x00070006u,
+        0x0000000bu, 0x00000003u, 0x435f6c67u, 0x446c6c75u, 0x61747369u, 0x0065636eu, 0x00030005u, 0x0000000du,
+        0x00000000u, 0x00030047u, 0x0000000bu, 0x00000002u, 0x00050048u, 0x0000000bu, 0x00000000u, 0x0000000bu,
+        0x00000000u, 0x00050048u, 0x0000000bu, 0x00000001u, 0x0000000bu, 0x00000001u, 0x00050048u, 0x0000000bu,
+        0x00000002u, 0x0000000bu, 0x00000003u, 0x00050048u, 0x0000000bu, 0x00000003u, 0x0000000bu, 0x00000004u,
+        0x00020013u, 0x00000002u, 0x00030021u, 0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u, 0x00000020u,
+        0x00040017u, 0x00000007u, 0x00000006u, 0x00000004u, 0x00040015u, 0x00000008u, 0x00000020u, 0x00000000u,
+        0x0004002bu, 0x00000008u, 0x00000009u, 0x00000001u, 0x0004001cu, 0x0000000au, 0x00000006u, 0x00000009u,
+        0x0006001eu, 0x0000000bu, 0x00000007u, 0x00000006u, 0x0000000au, 0x0000000au, 0x00040020u, 0x0000000cu,
+        0x00000003u, 0x0000000bu, 0x0004003bu, 0x0000000cu, 0x0000000du, 0x00000003u, 0x00040015u, 0x0000000eu,
+        0x00000020u, 0x00000001u, 0x0004002bu, 0x0000000eu, 0x0000000fu, 0x00000000u, 0x0004002bu, 0x00000006u,
+        0x00000010u, 0x00000000u, 0x0007002cu, 0x00000007u, 0x00000011u, 0x00000010u, 0x00000010u, 0x00000010u,
+        0x00000010u, 0x00040020u, 0x00000012u, 0x00000003u, 0x00000007u, 0x00050036u, 0x00000002u, 0x00000004u,
+        0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x00050041u, 0x00000012u, 0x00000013u, 0x0000000du,
+        0x0000000fu, 0x0003003eu, 0x00000013u, 0x00000011u, 0x000100fdu, 0x00010038u,
+    };
+    VkShaderModuleCreateInfo smci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof vs_spv, vs_spv };
+    VkShaderModule sm = VK_NULL_HANDLE;
+    CHECKT(vkCreateShaderModule(dev, &smci, NULL, &sm) == VK_SUCCESS);
+    VkPipelineLayoutCreateInfo plci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, NULL, 0, 0, NULL, 0, NULL };
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    CHECKT(vkCreatePipelineLayout(dev, &plci, NULL, &pl) == VK_SUCCESS);
+    VkSubpassDescription subpass = { 0, VK_PIPELINE_BIND_POINT_GRAPHICS, 0, NULL, 0, NULL, NULL, NULL, 0, NULL };
+    VkRenderPassCreateInfo rpci = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, NULL, 0, 0, NULL, 1, &subpass, 0, NULL };
+    VkRenderPass rp = VK_NULL_HANDLE;
+    CHECKT(vkCreateRenderPass(dev, &rpci, NULL, &rp) == VK_SUCCESS);
+
+    VkPipelineShaderStageCreateInfo st = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, sm, "main", NULL };
+    VkPipelineVertexInputStateCreateInfo vis = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, NULL, 0, 0, NULL, 0, NULL };
+    VkPipelineInputAssemblyStateCreateInfo ias = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE };
+    VkPipelineRasterizationStateCreateInfo rs = {
+        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, NULL, 0,
+        VK_FALSE, VK_TRUE /* rasterizerDiscardEnable */, VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE,
+        VK_FRONT_FACE_COUNTER_CLOCKWISE, VK_FALSE, 0.0f, 0.0f, 0.0f, 1.0f
+    };
+    VkGraphicsPipelineCreateInfo gpci = {
+        VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, NULL, 0,
+        1, &st, &vis, &ias,
+        (const VkPipelineTessellationStateCreateInfo *)(uintptr_t)0xdeadbeefu,
+        (const VkPipelineViewportStateCreateInfo *)(uintptr_t)0xdeadbeefu,
+        &rs,
+        (const VkPipelineMultisampleStateCreateInfo *)(uintptr_t)0xdeadbeefu,
+        (const VkPipelineDepthStencilStateCreateInfo *)(uintptr_t)0xdeadbeefu,
+        (const VkPipelineColorBlendStateCreateInfo *)(uintptr_t)0xdeadbeefu,
+        NULL, pl, rp, 0, VK_NULL_HANDLE, -1
+    };
+    VkPipeline pipe = VK_NULL_HANDLE;
+    CHECKT(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gpci, NULL, &pipe) == VK_SUCCESS && pipe != VK_NULL_HANDLE);
+    if (pipe) vkDestroyPipeline(dev, pipe, NULL);
+    vkDestroyRenderPass(dev, rp, NULL);
+    vkDestroyPipelineLayout(dev, pl, NULL);
+    vkDestroyShaderModule(dev, sm, NULL);
+    vkDestroyDevice(dev, NULL);
+}
+
 int main(int argc, char **argv) {
     resume_mode = argc > 1 && !strcmp(argv[1], "resume");
     if (!vk_init()) return 1;
@@ -263,11 +427,12 @@ int main(int argc, char **argv) {
     }
     uint32_t n = 0; vkEnumerateInstanceExtensionProperties(NULL, &n, NULL);
     VkExtensionProperties ext[256]; if (n > 256) n = 256; vkEnumerateInstanceExtensionProperties(NULL, &n, ext);
-    int win32 = 0, wl = 0, prot = 0;
+    int win32 = 0, wl = 0, prot = 0, dbg_utils = 0;
     for (uint32_t i = 0; i < n; i++) {
         if (!strcmp(ext[i].extensionName, "VK_KHR_win32_surface")) win32 = 1;
         if (strstr(ext[i].extensionName, "wayland")) wl = 1;
         if (!strcmp(ext[i].extensionName, "VK_KHR_surface_protected_capabilities")) prot = 1;
+        if (!strcmp(ext[i].extensionName, "VK_EXT_debug_utils")) dbg_utils = 1;
     }
     CHECKT(!prot);
     printf("%u instance extensions, VK_KHR_win32_surface=%d, wayland visible=%d\n", n, win32, wl);
@@ -289,6 +454,7 @@ int main(int argc, char **argv) {
         test_luid_and_layers(inst, pds[i], &props[i], have_hw_gpu);
         test_calibration(inst, pds[i], props[i].deviceName);
     }
+    if (nd > 0 && !resume_mode) test_pnext_and_discriminants(inst, pds[0], dbg_utils);
     printf("vkGetInstanceProcAddr(vkCreateXlibSurfaceKHR) = %p (hidden)\n", (void *)gipa(inst, "vkCreateXlibSurfaceKHR"));
     vkDestroyInstance(inst, NULL);
     if (resume_mode) {

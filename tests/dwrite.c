@@ -220,6 +220,78 @@ static void test_analyzer_review174(IDWriteFactory *f, IDWriteTextAnalyzer *a, I
     CHECK(mt_bad == 0);
 }
 
+/* ---- Audit 1.7 & 2.4 regressions: foreign COM QI guards, re-entrant outline sink, repeated HasCharacter ---- */
+static HRESULT STDMETHODCALLTYPE foreign_qi(IUnknown *s, REFIID r, void **o)
+{
+    if (IsEqualIID(r, &IID_IUnknown_)) { *o = s; return S_OK; }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE foreign_ref(IUnknown *s) { (void)s; return 1; }
+static IUnknownVtbl foreign_vtbl = { foreign_qi, foreign_ref, foreign_ref };
+static IUnknown foreign_obj = { &foreign_vtbl };
+
+static HRESULT STDMETHODCALLTYPE foreign_ff_qi(IDWriteFontFile *s, REFIID r, void **o)
+{
+    if (IsEqualIID(r, &IID_IUnknown_)) { *o = s; return S_OK; }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE foreign_ff_ref(IDWriteFontFile *s) { (void)s; return 1; }
+static HRESULT STDMETHODCALLTYPE foreign_ff_key(IDWriteFontFile *s, const void **k, UINT32 *n) { (void)s; *k = NULL; *n = 0; return E_FAIL; }
+static HRESULT STDMETHODCALLTYPE foreign_ff_loader(IDWriteFontFile *s, IDWriteFontFileLoader **l) { (void)s; *l = NULL; return E_FAIL; }
+static HRESULT STDMETHODCALLTYPE foreign_ff_analyze(IDWriteFontFile *s, BOOL *sup, DWRITE_FONT_FILE_TYPE *ft, DWRITE_FONT_FACE_TYPE *fct, UINT32 *nf)
+{ (void)s; *sup = FALSE; *ft = 0; *fct = 0; *nf = 0; return E_FAIL; }
+static IDWriteFontFileVtbl foreign_ff_vtbl = { foreign_ff_qi, foreign_ff_ref, foreign_ff_ref, foreign_ff_key, foreign_ff_loader, foreign_ff_analyze };
+static IDWriteFontFile foreign_ff = { &foreign_ff_vtbl };
+
+static IDWriteFontFace *reent_face;
+static int reent_calls, reent_ok;
+static void STDMETHODCALLTYPE reent_begin(ID2D1SimplifiedGeometrySink *s, D2D1_POINT_2F p, D2D1_FIGURE_BEGIN b)
+{
+    (void)s; (void)p; (void)b;
+    if (reent_calls == 0 && reent_face) {
+        DWRITE_FONT_METRICS fm; memset(&fm, 0, sizeof fm);
+        IDWriteFontFace_GetMetrics(reent_face, &fm);
+        UINT32 cp = 'A'; UINT16 gi = 0;
+        HRESULT hr = IDWriteFontFace_GetGlyphIndices(reent_face, &cp, 1, &gi);
+        if (hr == S_OK && gi != 0 && fm.designUnitsPerEm >= 256) reent_ok = 1;
+    }
+    reent_calls++;
+}
+static ID2D1SimplifiedGeometrySinkVtbl reent_sink_vtbl = { sink_qi, sink_ref, sink_ref, sink_fill, sink_flags, reent_begin, sink_lines, sink_beziers, sink_end, sink_close };
+static ID2D1SimplifiedGeometrySink reent_sink = { &reent_sink_vtbl };
+
+static void test_audit_dwrite(IDWriteFactory *f, IDWriteFontCollection *coll, IDWriteGdiInterop *gdi,
+                              IDWriteFont *font, IDWriteFontFace *face, UINT16 g0)
+{
+    /* 1. Foreign COM objects rejected cleanly via private QI (no wild C++ cast / UB) */
+    IDWriteFont *out_font = (IDWriteFont *)(uintptr_t)0xdeadbeef;
+    CHECK(IDWriteFontCollection_GetFontFromFontFace(coll, (IDWriteFontFace *)&foreign_obj, &out_font) == DWRITE_E_NOFONT && out_font == NULL);
+    FLOAT adv = 16.0f;
+    DWRITE_GLYPH_RUN bad_run = { (IDWriteFontFace *)&foreign_obj, 16.0f, 1, &g0, &adv, NULL, FALSE, 0 };
+    IDWriteGlyphRunAnalysis *ga = (IDWriteGlyphRunAnalysis *)(uintptr_t)0xdeadbeef;
+    CHECK(IDWriteFactory_CreateGlyphRunAnalysis(f, &bad_run, 1.0f, NULL, DWRITE_RENDERING_MODE_NATURAL, DWRITE_MEASURING_MODE_NATURAL, 0, 0, &ga) == E_INVALIDARG);
+    LOGFONTW lf; memset(&lf, 0, sizeof lf); BOOL is_sys = TRUE;
+    CHECK(IDWriteGdiInterop_ConvertFontToLOGFONT(gdi, (IDWriteFont *)&foreign_obj, &lf, &is_sys) == E_INVALIDARG);
+    IDWriteFontFile *bad_ff = &foreign_ff;
+    IDWriteFontFace *out_face = NULL;
+    CHECK(FAILED(IDWriteFactory_CreateFontFace(f, DWRITE_FONT_FACE_TYPE_TRUETYPE, 1, &bad_ff, 0, DWRITE_FONT_SIMULATIONS_NONE, &out_face)) && out_face == NULL);
+
+    /* 2. Re-entrant geometry sink inside GetGlyphRunOutline must not self-deadlock on face/FT lock */
+    reent_face = face; reent_calls = 0; reent_ok = 0;
+    CHECK(IDWriteFontFace_GetGlyphRunOutline(face, 32.0f, &g0, &adv, NULL, 1, FALSE, FALSE, &reent_sink) == S_OK);
+    CHECK(reent_calls >= 1 && reent_ok == 1);
+    reent_face = NULL;
+
+    /* 3. Repeated HasCharacter queries (exercises cached FT face LRU) */
+    BOOL has_a = FALSE, has_nul = TRUE;
+    CHECK(IDWriteFont_HasCharacter(font, 'A', &has_a) == S_OK && has_a);
+    for (int i = 0; i < 500; i++) {
+        BOOL h = FALSE;
+        CHECK(IDWriteFont_HasCharacter(font, (UINT32)('A' + (i % 26)), &h) == S_OK && h);
+    }
+    CHECK(IDWriteFont_HasCharacter(font, 0x10FFFF, &has_nul) == S_OK && !has_nul);
+}
+
 static void test_text_analysis(IDWriteFactory *f, IDWriteFontCollection *coll, IDWriteFontFace *latin)
 {
     /* the runner says whether this architecture has HarfBuzz (TITANIA_TEST_HARFBUZZ=1) */
@@ -1171,6 +1243,7 @@ int main(void)
     IDWriteFont *none_font = NULL;
     CHECK(IDWriteGdiInterop_CreateFontFromLOGFONT(gdi, &lf, &none_font) == DWRITE_E_NOFONT && !none_font);
 
+    test_audit_dwrite(f, coll, gdi, font, face, gl[0]);
     test_text_analysis(f, coll, face);
     test_text_layout(f);
 

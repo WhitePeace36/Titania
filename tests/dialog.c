@@ -354,6 +354,64 @@ static void test_msgbox(void)
     if (!fails) printf("MSGBOX OK\n");
 }
 
+static HWND destroy_in_idle_dlg;
+static int destroy_in_idle_seen;
+static LRESULT CALLBACK idle_destroy_owner_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_ENTERIDLE && w == MSGF_DIALOGBOX && (HWND)l != NULL && !destroy_in_idle_seen) {
+        destroy_in_idle_seen = 1;
+        destroy_in_idle_dlg = (HWND)l;
+        DestroyWindow((HWND)l);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static INT_PTR CALLBACK stay_open_dlg(HWND d, UINT m, WPARAM w, LPARAM l)
+{
+    (void)d; (void)w; (void)l;
+    return m == WM_INITDIALOG ? TRUE : FALSE;
+}
+static int focus_destroy_seen;
+static LRESULT CALLBACK focus_destroy_parent_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_COMMAND && (HIWORD(w) == BN_SETFOCUS || HIWORD(w) == EN_SETFOCUS) && (HWND)l != NULL) {
+        focus_destroy_seen++;
+        DestroyWindow((HWND)l);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static void test_reentrant_destroy_uaf(void)
+{
+    /* Audit 1.14: modal dialog destroyed by owner inside WM_ENTERIDLE must not UAF modal loop */
+    WNDCLASSW wc = { 0, idle_destroy_owner_proc, 0, 0, inst, NULL, NULL, NULL, NULL, L"DlgIdleOwner" };
+    RegisterClassW(&wc);
+    HWND owner = CreateWindowExW(0, L"DlgIdleOwner", L"idle owner", WS_OVERLAPPEDWINDOW, 0, 0, 200, 150, NULL, NULL, inst, NULL);
+    CHECK(owner != NULL);
+    destroy_in_idle_dlg = NULL; destroy_in_idle_seen = 0;
+    DialogBoxIndirectParamW(inst, build_template(0), owner, stay_open_dlg, 0);
+    CHECK(destroy_in_idle_seen == 1 && destroy_in_idle_dlg != NULL && !IsWindow(destroy_in_idle_dlg));
+    CHECK(IsWindowEnabled(owner));
+    DestroyWindow(owner);
+
+    /* Audit 1.14: BUTTON (BS_NOTIFY) and EDIT destroyed by parent inside BN_SETFOCUS/EN_SETFOCUS during WM_LBUTTONDOWN */
+    WNDCLASSW pc = { 0, focus_destroy_parent_proc, 0, 0, inst, NULL, NULL, NULL, NULL, L"CtrlFocusDestroyParent" };
+    RegisterClassW(&pc);
+    HWND p = CreateWindowExW(0, L"CtrlFocusDestroyParent", L"p", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 300, 200, NULL, NULL, inst, NULL);
+    CHECK(p != NULL);
+    HWND btn = CreateWindowExW(0, L"BUTTON", L"Go", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | BS_NOTIFY, 10, 10, 80, 30, p, (HMENU)101, inst, NULL);
+    HWND ed = CreateWindowExW(0, L"EDIT", L"hi", WS_CHILD | WS_VISIBLE | ES_LEFT, 10, 50, 100, 24, p, (HMENU)102, inst, NULL);
+    CHECK(btn && ed);
+    SetFocus(p);
+    focus_destroy_seen = 0;
+    SendMessageW(btn, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(5, 5));
+    CHECK(focus_destroy_seen == 1 && !IsWindow(btn));
+    SetFocus(p);
+    SendMessageW(ed, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(5, 5));
+    CHECK(focus_destroy_seen == 2 && !IsWindow(ed));
+    DestroyWindow(p);
+}
+
 int main(int argc, char **argv)
 {
     inst = GetModuleHandleW(NULL);
@@ -704,6 +762,7 @@ int main(int argc, char **argv)
         SetCaretBlinkTime(530);
     }
     DestroyWindow(top);
+    test_reentrant_destroy_uaf();
 
     if (!fails) printf("DIALOG OK\n");
     return fails;

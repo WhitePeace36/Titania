@@ -87,6 +87,31 @@ static void test_open(void)
     oa.lpstrFilter = "Text\0*.txt\0"; oa.nFilterIndex = 1; oa.lpstrFile = fa; oa.nMaxFile = MAX_PATH;
     oa.lpstrInitialDir = dira; oa.lpstrTitle = "ansi"; oa.lpstrFileTitle = ta; oa.nMaxFileTitle = MAX_PATH; oa.Flags = OFN_NOCHANGEDIR;
     CHECK(GetOpenFileNameA(&oa) && !strcmp(ta, "open-f1-cText.txt") && !_strnicmp(fa, dira, strlen(dira)) && oa.nFileOffset == strlen(dira) + 1);
+    /* Audit 1.19: exact-size ANSI single-file & multi-file buffers must not write past nMaxFile and must double-NUL terminate multi-select */
+    {
+        char exact[MAX_PATH + 16];
+        DWORD single_len = (DWORD)strlen(fa) + 1;   /* includes NUL */
+        memset(exact, 0xA5, sizeof exact); exact[0] = 0;
+        oa.lpstrFile = exact; oa.nMaxFile = single_len - 1; oa.lpstrFileTitle = NULL; oa.nMaxFileTitle = 0; oa.lpstrTitle = "ansi"; oa.Flags = OFN_NOCHANGEDIR;
+        CHECK(!GetOpenFileNameA(&oa) && CommDlgExtendedError() == FNERR_BUFFERTOOSMALL);
+        memset(exact, 0xA5, sizeof exact); exact[0] = 0;
+        oa.nMaxFile = single_len;
+        CHECK(GetOpenFileNameA(&oa) && !strcmp(exact, fa) && (unsigned char)exact[single_len] == 0xA5);
+
+        /* multi-file ANSI: dir\0one.txt\0two.txt\0\0 */
+        DWORD multi_need = (DWORD)strlen(dira) + 1 + 8 + 8 + 1;
+        memset(exact, 0xA5, sizeof exact); exact[0] = 0;
+        oa.lpstrTitle = "multi"; oa.Flags = OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_NOCHANGEDIR;
+        oa.nMaxFile = multi_need - 1;
+        CHECK(!GetOpenFileNameA(&oa) && CommDlgExtendedError() == FNERR_BUFFERTOOSMALL);
+        memset(exact, 0xA5, sizeof exact); exact[0] = 0;
+        oa.nMaxFile = multi_need;
+        CHECK(GetOpenFileNameA(&oa));
+        CHECK(!_stricmp(exact, dira) && oa.nFileOffset == strlen(dira) + 1);
+        CHECK(!strcmp(exact + oa.nFileOffset, "one.txt") && !strcmp(exact + oa.nFileOffset + 8, "two.txt"));
+        CHECK(exact[multi_need - 2] == '\0' && exact[multi_need - 1] == '\0' && (unsigned char)exact[multi_need] == 0xA5);
+    }
+    oa.lpstrFile = fa; oa.nMaxFile = MAX_PATH; oa.Flags = OFN_NOCHANGEDIR;
     oa.lpstrTitle = "cancel";
     CHECK(!GetOpenFileNameA(&oa) && CommDlgExtendedError() == 0);
 }

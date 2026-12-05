@@ -164,6 +164,56 @@ static void test_empty_other_thread(void)
     CHECK(destroy_msgs == before + 1);
     CloseHandle(e); CloseHandle(o); CloseHandle(owner_ready); CloseHandle(owner_stop);
 }
+/* Cross-thread delayed rendering (WM_RENDERFORMAT): owner on thread A holds delayed format while
+ * thread B calls OpenClipboard + GetClipboardData; clip_lock must be dropped across SendMessageW
+ * so owner's WM_RENDERFORMAT -> SetClipboardData does not ABBA-deadlock. */
+static HANDLE render_ready, render_stop;
+static DWORD WINAPI delayed_owner_thread(void *p)
+{
+    (void)p;
+    HWND w = make_window(L"clip delayed owner", FALSE);
+    if (OpenClipboard(w)) { EmptyClipboard(); SetClipboardData(CF_UNICODETEXT, NULL); CloseClipboard(); }
+    SetEvent(render_ready);
+    while (WaitForSingleObject(render_stop, 0) != WAIT_OBJECT_0) {
+        IsClipboardFormatAvailable(CF_TEXT);   /* contend on clip_lock while pumping */
+        MsgWaitForMultipleObjects(0, NULL, FALSE, 10, QS_ALLINPUT);
+        pump();
+    }
+    DestroyWindow(w);
+    return 0;
+}
+static DWORD WINAPI delayed_reader_thread(void *p)
+{
+    int *ok = (int *)p;
+    *ok = 0;
+    if (OpenClipboard(NULL)) {
+        HANDLE h = GetClipboardData(CF_UNICODETEXT);
+        if (h) {
+            const WCHAR *s = (const WCHAR *)GlobalLock(h);
+            if (s && !wcscmp(s, L"rendered late")) *ok = 1;
+            GlobalUnlock(h);
+        }
+        CloseClipboard();
+    }
+    return 0;
+}
+static void test_render_other_thread(void)
+{
+    int before = render_requests, ok = 0;
+    render_ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    render_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE o = CreateThread(NULL, 0, delayed_owner_thread, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(render_ready, 5000) == WAIT_OBJECT_0);
+    HANDLE r = CreateThread(NULL, 0, delayed_reader_thread, &ok, 0, NULL);
+    if (WaitForSingleObject(r, 5000) != WAIT_OBJECT_0) {
+        printf("FAIL: cross-thread WM_RENDERFORMAT deadlocked\n");
+        TerminateProcess(GetCurrentProcess(), 1);
+    }
+    SetEvent(render_stop);
+    CHECK(WaitForSingleObject(o, 5000) == WAIT_OBJECT_0);
+    CHECK(ok == 1 && render_requests >= before + 1);
+    CloseHandle(r); CloseHandle(o); CloseHandle(render_ready); CloseHandle(render_stop);
+}
 
 static void test_local(void)
 {
@@ -860,6 +910,7 @@ int main(int argc, char **argv)
     test_local();
     test_render_all();
     test_empty_other_thread();
+    test_render_other_thread();
     test_drop();
     test_ole_clipboard();
     test_ole_clipboard_stream();

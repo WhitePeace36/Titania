@@ -1206,6 +1206,78 @@ static void test_smbios(void)
     CHECK(GetSystemFirmwareTable(0x58585858 /* 'XXXX' */, 0, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_FUNCTION);
 }
 
+static int lb_reent_mode, lb_del_seen, lb_focus_seen;
+static LRESULT CALLBACK lb_reent_parent_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_COMMAND && HIWORD(w) == LBN_SETFOCUS && lb_reent_mode == 1) {
+        lb_focus_seen++;
+        DestroyWindow((HWND)l);
+        return 0;
+    }
+    if (m == WM_DELETEITEM) {
+        DELETEITEMSTRUCT *di = (DELETEITEMSTRUCT *)l;
+        lb_del_seen++;
+        if (lb_reent_mode == 2 && di->hwndItem) {
+            /* destroy listbox inside WM_DELETEITEM */
+            DestroyWindow(di->hwndItem);
+        } else if (lb_reent_mode == 3 && di->hwndItem) {
+            /* mutate listbox (delete all remaining items) inside WM_DELETEITEM */
+            lb_reent_mode = 0;
+            SendMessageW(di->hwndItem, LB_RESETCONTENT, 0, 0);
+        }
+        return TRUE;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static void test_listbox_reentrant_uaf(void)
+{
+    /* Audit 1.14: LISTBOX destroyed in LBN_SETFOCUS (WM_LBUTTONDOWN), and destroyed/mutated in WM_DELETEITEM */
+    HINSTANCE hi = GetModuleHandleW(NULL);
+    WNDCLASSW wc = { 0, lb_reent_parent_proc, 0, 0, hi, NULL, NULL, NULL, NULL, L"LbReentParent" };
+    RegisterClassW(&wc);
+    HWND p = CreateWindowExW(0, L"LbReentParent", L"p", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 240, 200, NULL, NULL, hi, NULL);
+    CHECK(p != NULL);
+
+    /* 1. Destroy inside LBN_SETFOCUS during WM_LBUTTONDOWN */
+    HWND lb = CreateWindowExW(0, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | LBS_NOTIFY, 0, 0, 120, 120, p, (HMENU)201, hi, NULL);
+    CHECK(lb != NULL);
+    SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)L"one");
+    SetFocus(p);
+    lb_reent_mode = 1; lb_focus_seen = 0;
+    SendMessageW(lb, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 5));
+    CHECK(lb_focus_seen == 1 && !IsWindow(lb));
+
+    /* 2. Destroy inside WM_DELETEITEM during LB_DELETESTRING */
+    lb = CreateWindowExW(0, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | LBS_OWNERDRAWFIXED, 0, 0, 120, 120, p, (HMENU)202, hi, NULL);
+    CHECK(lb != NULL);
+    SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)11);
+    SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)22);
+    lb_reent_mode = 2; lb_del_seen = 0;
+    SendMessageW(lb, LB_DELETESTRING, 0, 0);
+    CHECK(lb_del_seen >= 1 && !IsWindow(lb));
+
+    /* 3. Destroy inside WM_DELETEITEM during LB_RESETCONTENT */
+    lb = CreateWindowExW(0, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | LBS_OWNERDRAWFIXED, 0, 0, 120, 120, p, (HMENU)203, hi, NULL);
+    CHECK(lb != NULL);
+    SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)11);
+    SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)22);
+    lb_reent_mode = 2; lb_del_seen = 0;
+    SendMessageW(lb, LB_RESETCONTENT, 0, 0);
+    CHECK(lb_del_seen >= 1 && !IsWindow(lb));
+
+    /* 4. Mutate (LB_RESETCONTENT) inside WM_DELETEITEM during LB_DELETESTRING */
+    lb = CreateWindowExW(0, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | LBS_OWNERDRAWFIXED, 0, 0, 120, 120, p, (HMENU)204, hi, NULL);
+    CHECK(lb != NULL);
+    SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)11);
+    SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)22);
+    SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)33);
+    lb_reent_mode = 3; lb_del_seen = 0;
+    SendMessageW(lb, LB_DELETESTRING, 0, 0);
+    CHECK(lb_del_seen >= 1 && IsWindow(lb) && SendMessageW(lb, LB_GETCOUNT, 0, 0) == 0);
+    DestroyWindow(lb);
+    DestroyWindow(p);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "topology")) {   /* tests/run_tests.sh: the sysfs detail is read on this call */
@@ -1226,6 +1298,7 @@ int main(int argc, char **argv)
     test_wmi();
     test_smbios();
     test_windows();
+    test_listbox_reentrant_uaf();
     test_misc();
     test_appusermodelid();
     if (fails) { printf("%d failures\n", fails); return 1; }

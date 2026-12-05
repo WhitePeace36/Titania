@@ -312,6 +312,56 @@ int main(int argc, char **argv)
     CHECK(!wglDeleteContext(rc) && GetLastError() == ERROR_INVALID_HANDLE);
     ReleaseDC(w, dc);
     DestroyWindow(w);
+
+    /* ---- BDO hidden-window SwapBuffers (no 100 ms frame-callback stall), alpha=8 PFD,
+     * swap interval > 1, and DestroyWindow while GL context is still current (no UAF) */
+    {
+        HWND hw = CreateWindowExA(0, "TitaniaGL", "gl hidden", WS_POPUP, 0, 0, 128, 128, NULL, NULL, GetModuleHandleA(NULL), NULL);
+        CHECK(hw != NULL);
+        HDC hdc = GetDC(hw);
+        PIXELFORMATDESCRIPTOR hpfd = { sizeof hpfd, 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 32 };
+        hpfd.cAlphaBits = 8; hpfd.cDepthBits = 24;
+        int hfmt = ChoosePixelFormat(hdc, &hpfd);
+        CHECK(hfmt > 0);
+        PIXELFORMATDESCRIPTOR hgot = {0};
+        CHECK(DescribePixelFormat(hdc, hfmt, sizeof hgot, &hgot) > 0 && hgot.cAlphaBits >= 8);
+        CHECK(SetPixelFormat(hdc, hfmt, &hgot));
+        HGLRC hrc = wglCreateContext(hdc);
+        CHECK(hrc && wglMakeCurrent(hdc, hrc));
+        GLint abits = 0; glGetIntegerv(GL_ALPHA_BITS, &abits);
+        CHECK(abits >= 8);
+        int (WINAPI *pGetSwapInterval)(void) = (int (WINAPI *)(void))wglGetProcAddress("wglGetSwapIntervalEXT");
+        CHECK(pGetSwapInterval != NULL);
+        CHECK(pSwapInterval(1) && (!pGetSwapInterval || pGetSwapInterval() == 1));
+        /* hidden window: 20 swaps at interval 1 must NOT stall on compositor frame callbacks */
+        QueryPerformanceCounter(&t0);
+        for (int i = 0; i < 20; i++) {
+            glClearColor(0.25f, 0.5f, 0.75f, 0.5f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            CHECK(SwapBuffers(hdc));
+        }
+        QueryPerformanceCounter(&t1);
+        double hidden_ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / f.QuadPart;
+        printf("20 hidden swaps at interval 1: %.1f ms\n", hidden_ms);
+        CHECK(hidden_ms < 500.0);
+        /* show window -> normal presentation resumes */
+        ShowWindow(hw, SW_SHOW); pump();
+        glViewport(0, 0, 128, 128);
+        glClearColor(0, 1, 0, 1); glClear(GL_COLOR_BUFFER_BIT);
+        CHECK(pixel_is(10, 10, 0, 255, 0));
+        CHECK(SwapBuffers(hdc)); pump();
+        /* interval > 1 (e.g. 2) is accepted and reported accurately */
+        CHECK(pSwapInterval(2) && (!pGetSwapInterval || pGetSwapInterval() == 2));
+        for (int i = 0; i < 2; i++) { glClear(GL_COLOR_BUFFER_BIT); CHECK(SwapBuffers(hdc)); pump(); }
+        CHECK(pSwapInterval(0) && (!pGetSwapInterval || pGetSwapInterval() == 0));
+        /* DestroyWindow while context is current: SwapBuffers must fail cleanly (no UAF) */
+        CHECK(DestroyWindow(hw));
+        CHECK(!SwapBuffers(hdc));
+        CHECK(wglMakeCurrent(NULL, NULL) && wglGetCurrentContext() == NULL);
+        CHECK(wglDeleteContext(hrc));
+        ReleaseDC(hw, hdc);
+    }
+
     if (!fails) printf("OPENGL OK\n");
     return fails != 0;
 }

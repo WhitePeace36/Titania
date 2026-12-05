@@ -33,9 +33,11 @@ static HWND last_move_hwnd;
 static LONG raw_dx, raw_dy;
 static HWND child_activated; static int child_activates;
 static BOOL keep_cursor;
+static HWND last_size_hwnd; static int last_size_w, last_size_h, size_msgs;
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     if (m == WM_SETCURSOR && keep_cursor) return TRUE;
+    if (m == WM_SIZE) { last_size_hwnd = h; last_size_w = LOWORD(lp); last_size_h = HIWORD(lp); size_msgs++; }
     if (m == WM_CHILDACTIVATE) { child_activated = h; child_activates++; }
     if (m == WM_MOUSEMOVE) { moves++; last_move.x = (short)LOWORD(lp); last_move.y = (short)HIWORD(lp); last_move_hwnd = h; }
     if (m == WM_INPUT) {
@@ -997,6 +999,25 @@ static void test_proto_reshow(void)
     pump_for(400);
     expect("sdlfs mapped=1 max=0 fs=0 fixed=1");
     DestroyWindow(s);
+    /* Deadlock SDL3 fullscreen sequence: ShowWindow -> immediate SetWindowLong(strip WS_CAPTION)
+     * before initial xdg_configure -> SetWindowPos(0, 0, sw, sh, SWP_NOZORDER) WITHOUT SWP_FRAMECHANGED.
+     * Must deliver WM_SIZE(sw, sh) immediately and enter unpinned fullscreen (no 29px height deficit). */
+    {
+        HWND d = CreateWindowExW(0, L"WlHints", L"deadlockfs", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 0, 0, sw, sh, NULL, NULL, GetModuleHandleW(NULL), NULL);
+        CHECK(d != NULL);
+        ShowWindow(d, SW_SHOW);
+        last_size_hwnd = NULL; last_size_w = last_size_h = size_msgs = 0;
+        SetWindowLongW(d, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+        CHECK(SetWindowPos(d, NULL, 0, 0, sw, sh, SWP_NOZORDER));
+        CHECK(last_size_hwnd == d && last_size_w == sw && last_size_h == sh && size_msgs > 0);
+        GetClientRect(d, &c);
+        CHECK(c.right == sw && c.bottom == sh);
+        pump_for(400);
+        expect("deadlockfs mapped=1 fs=1 fixed=0");
+        GetClientRect(d, &c);
+        CHECK(c.right == sw && c.bottom == sh);
+        DestroyWindow(d);
+    }
     /* H1: changing ClipCursor while a toplevel is hidden must never commit/map the hidden toplevel */
     HWND hid = CreateWindowExW(0, L"WlHints", L"cliphid", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 40, 200, 150, NULL, NULL, GetModuleHandleW(NULL), NULL);
     pump_for(400);
@@ -1697,11 +1718,38 @@ int main(int argc, char **argv)
         test_icon_wayland();
         test_dialog();
         test_foreground_wayland();
+        /* Deadlock SetWindowLong(strip WS_CAPTION) -> SetWindowPos(no SWP_FRAMECHANGED) WM_SIZE + fullscreen check */
+        {
+            int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+            HWND d = CreateWindowExW(0, L"WlHints", L"deadlockfs_wl", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 0, 0, sw, sh, NULL, NULL, wc.hInstance, NULL);
+            ShowWindow(d, SW_SHOW);
+            last_size_hwnd = NULL; last_size_w = last_size_h = size_msgs = 0;
+            SetWindowLongW(d, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+            CHECK(SetWindowPos(d, NULL, 0, 0, sw, sh, SWP_NOZORDER));
+            CHECK(last_size_hwnd == d && last_size_w == sw && last_size_h == sh && size_msgs > 0);
+            pump_for(400);
+            RECT cr; GetClientRect(d, &cr);
+            CHECK(cr.right == sw && cr.bottom == sh);
+            DestroyWindow(d);
+        }
     } else {
         win = CreateWindowExW(0, L"WlHints", L"wlhints", WS_POPUP | WS_VISIBLE, 100, 100, 200, 150, NULL, NULL, wc.hInstance, NULL);
         pump_for(100);
         test_mousemove();
         if (warps && warps(NULL, NULL) >= 0) { test_no_backend(); test_dead_pointer_window(); test_fs_refused(); }
+        /* Headless check of SetWindowLong(strip WS_CAPTION) -> SetWindowPos(no SWP_FRAMECHANGED) -> WM_SIZE */
+        {
+            int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+            HWND d = CreateWindowExW(0, L"WlHints", L"deadlockfs_hl", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, 0, 0, sw, sh, NULL, NULL, wc.hInstance, NULL);
+            ShowWindow(d, SW_SHOW);
+            last_size_hwnd = NULL; last_size_w = last_size_h = size_msgs = 0;
+            SetWindowLongW(d, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+            CHECK(SetWindowPos(d, NULL, 0, 0, sw, sh, SWP_NOZORDER));
+            CHECK(last_size_hwnd == d && last_size_w == sw && last_size_h == sh && size_msgs > 0);
+            RECT cr; GetClientRect(d, &cr);
+            CHECK(cr.right == sw && cr.bottom == sh);
+            DestroyWindow(d);
+        }
     }
     DestroyWindow(win);
     if (fails) { printf("%d failures\n", fails); return 1; }

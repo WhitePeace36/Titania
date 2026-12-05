@@ -706,6 +706,141 @@ static void test_alphabitfields(void)
         DeleteFileW(path);
     }
 }
+static void test_ani_and_dib_variants(void)
+{
+    typedef HCURSOR (WINAPI *gcfi_t)(HCURSOR, DWORD, DWORD, DWORD *, DWORD *);
+    gcfi_t gcfi = (gcfi_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetCursorFrameInfo");
+    ICONINFO ii;
+    int w = 0, h = 0, bpp = 0;
+    DWORD rate = 0, steps = 0;
+
+    /* 1. CreateIconFromResourceEx with RIFF/ACON (.ani) bytes directly (AF_ICON = 1, no 4-byte hotspot prefix) */
+    BYTE ani[8192];
+    DWORD n = read_whole("test.ani", ani, sizeof ani);
+    CHECK(n > 100 && !memcmp(ani, "RIFF", 4));
+    if (n > 100) {
+        HCURSOR c = (HCURSOR)CreateIconFromResourceEx(ani, n, FALSE, 0x30000, 0, 0, 0);
+        CHECK(c != NULL);
+        if (c) {
+            CHECK(GetIconInfo(c, &ii) && !ii.fIcon && ii.xHotspot == 3 && ii.yHotspot == 4);
+            if (ii.hbmColor) DeleteObject(ii.hbmColor);
+            if (ii.hbmMask) DeleteObject(ii.hbmMask);
+            CHECK(gcfi && gcfi(c, 0, 1, &rate, &steps) == c && steps == 2 && rate == 10);
+            DestroyCursor(c);
+        }
+        /* Deadlock pattern: non-square cx=48, cy=58 scaling of .ani resource */
+        HCURSOR c48 = (HCURSOR)CreateIconFromResourceEx(ani, n, FALSE, 0x30000, 48, 58, 0);
+        CHECK(c48 != NULL);
+        if (c48) {
+            CHECK(GetIconInfo(c48, &ii) && !ii.fIcon && ii.hbmMask != NULL);
+            if (ii.hbmColor) {
+                CHECK(bmp_size(ii.hbmColor, &w, &h, &bpp) && w == 48 && h == 58);
+                DeleteObject(ii.hbmColor);
+            } else if (ii.hbmMask) {
+                CHECK(bmp_size(ii.hbmMask, &w, &h, &bpp) && w == 48 && h == 116);
+            }
+            if (ii.hbmMask) DeleteObject(ii.hbmMask);
+            DestroyCursor(c48);
+        }
+    }
+
+    /* 2. RIFF/ACON (.ani) with AF_ICON clear (dwFlags == 0): raw DIB frames without icondir wrapper */
+    {
+        /* build two 4x4 32bpp DIB frames (40 header + 64 XOR + 16 AND = 120 bytes each) */
+        BYTE f0[120], f1[120];
+        memset(f0, 0, sizeof f0); memset(f1, 0, sizeof f1);
+        BITMAPINFOHEADER bh = { 40, 4, 8, 1, 32, BI_RGB };
+        memcpy(f0, &bh, 40); memcpy(f1, &bh, 40);
+        DWORD *p0 = (DWORD *)(f0 + 40), *p1 = (DWORD *)(f1 + 40);
+        for (int i = 0; i < 16; i++) { p0[i] = 0xFFFF0000; p1[i] = 0xFF00FF00; }
+        /* RIFF(12) + anih(8+36=44) + LIST fram(12 + 2*(8+120)=268) = 324 bytes */
+        BYTE raw_ani[324];
+        memset(raw_ani, 0, sizeof raw_ani);
+        BYTE *q = raw_ani;
+        memcpy(q, "RIFF", 4); *(DWORD *)(q + 4) = sizeof raw_ani - 8; memcpy(q + 8, "ACON", 4); q += 12;
+        memcpy(q, "anih", 4); *(DWORD *)(q + 4) = 36; q += 8;
+        *(DWORD *)(q + 0) = 36;   /* cbSize */
+        *(DWORD *)(q + 4) = 2;    /* nFrames */
+        *(DWORD *)(q + 8) = 2;    /* nSteps */
+        *(DWORD *)(q + 28) = 12;  /* iDispRate */
+        *(DWORD *)(q + 32) = 0;   /* dwFlags: AF_ICON clear */
+        q += 36;
+        memcpy(q, "LIST", 4); *(DWORD *)(q + 4) = 4 + 2 * (8 + 120); memcpy(q + 8, "fram", 4); q += 12;
+        memcpy(q, "icon", 4); *(DWORD *)(q + 4) = 120; memcpy(q + 8, f0, 120); q += 128;
+        memcpy(q, "icon", 4); *(DWORD *)(q + 4) = 120; memcpy(q + 8, f1, 120); q += 128;
+        HCURSOR rc = (HCURSOR)CreateIconFromResourceEx(raw_ani, sizeof raw_ani, FALSE, 0x30000, 0, 0, 0);
+        CHECK(rc != NULL);
+        if (rc) {
+            CHECK(GetIconInfo(rc, &ii) && !ii.fIcon && ii.hbmColor != NULL);
+            if (ii.hbmColor) {
+                CHECK(bmp_size(ii.hbmColor, &w, &h, &bpp) && w == 4 && h == 4);
+                CHECK(bmp_pixel(ii.hbmColor, 1, 1, 4) == 0xFFFF0000);
+                DeleteObject(ii.hbmColor);
+            }
+            if (ii.hbmMask) DeleteObject(ii.hbmMask);
+            CHECK(gcfi && gcfi(rc, 0, 0, &rate, &steps) == rc && steps == 2 && rate == 12);
+            DestroyCursor(rc);
+        }
+    }
+
+    /* 3. BITMAPCOREHEADER (biSize == 12, 8-bpp with 3-byte RGBTRIPLE palette) */
+    {
+        /* 12 header + 256*3 palette + 4x4 XOR (16) + 4x4 AND (16) = 812 bytes */
+        BYTE core[12 + 256 * 3 + 16 + 16];
+        memset(core, 0, sizeof core);
+        *(DWORD *)(core + 0) = 12;   /* bcSize */
+        *(WORD *)(core + 4) = 4;     /* bcWidth */
+        *(WORD *)(core + 6) = 8;     /* bcHeight (doubled) */
+        *(WORD *)(core + 8) = 1;     /* bcPlanes */
+        *(WORD *)(core + 10) = 8;    /* bcBitCount */
+        /* palette index 5 = BGR(0x11, 0x22, 0xEE) -> RGB 0xEE2211 */
+        core[12 + 5 * 3 + 0] = 0x11;
+        core[12 + 5 * 3 + 1] = 0x22;
+        core[12 + 5 * 3 + 2] = 0xEE;
+        memset(core + 12 + 256 * 3, 5, 16);
+        HICON ci = CreateIconFromResourceEx(core, sizeof core, TRUE, 0x30000, 0, 0, 0);
+        CHECK(ci != NULL);
+        if (ci) {
+            CHECK(GetIconInfo(ci, &ii) && ii.fIcon && ii.hbmColor != NULL);
+            if (ii.hbmColor) {
+                CHECK(bmp_size(ii.hbmColor, &w, &h, &bpp) && w == 4 && h == 4);
+                CHECK((bmp_pixel(ii.hbmColor, 2, 2, 4) & 0xFFFFFF) == 0xEE2211);
+                DeleteObject(ii.hbmColor);
+            }
+            if (ii.hbmMask) DeleteObject(ii.hbmMask);
+            DestroyIcon(ci);
+        }
+    }
+
+    /* 4. Top-down DIB cursor (biHeight = -8 for 4x4 32-bpp): row 0 red at top, row 3 blue at bottom */
+    {
+        BYTE td[4 + 40 + 64 + 16];
+        memset(td, 0, sizeof td);
+        *(WORD *)(td + 0) = 1; *(WORD *)(td + 2) = 2;   /* hotspot (1, 2) */
+        BITMAPINFOHEADER bh = { 40, 4, -8, 1, 32, BI_RGB };
+        memcpy(td + 4, &bh, 40);
+        DWORD *px = (DWORD *)(td + 44);
+        for (int x = 0; x < 4; x++) {
+            px[0 * 4 + x] = 0xFFFF0000;   /* top row: red */
+            px[1 * 4 + x] = 0xFF00FF00;
+            px[2 * 4 + x] = 0xFF00FF00;
+            px[3 * 4 + x] = 0xFF0000FF;   /* bottom row: blue */
+        }
+        HCURSOR tc = (HCURSOR)CreateIconFromResourceEx(td, sizeof td, FALSE, 0x30000, 0, 0, 0);
+        CHECK(tc != NULL);
+        if (tc) {
+            CHECK(GetIconInfo(tc, &ii) && !ii.fIcon && ii.xHotspot == 1 && ii.yHotspot == 2 && ii.hbmColor != NULL);
+            if (ii.hbmColor) {
+                CHECK(bmp_size(ii.hbmColor, &w, &h, &bpp) && w == 4 && h == 4);
+                CHECK(bmp_pixel(ii.hbmColor, 0, 0, 4) == 0xFFFF0000);
+                CHECK(bmp_pixel(ii.hbmColor, 0, 3, 4) == 0xFF0000FF);
+                DeleteObject(ii.hbmColor);
+            }
+            if (ii.hbmMask) DeleteObject(ii.hbmMask);
+            DestroyCursor(tc);
+        }
+    }
+}
 int main(void)
 {
     inst = GetModuleHandleA(NULL);
@@ -720,6 +855,7 @@ int main(void)
     test_bits_at_page_end();
     test_sdl3_and_reuse();
     test_alphabitfields();
+    test_ani_and_dib_variants();
     if (!fails) printf("CURSORICON OK\n");
     return fails;
 }

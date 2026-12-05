@@ -211,7 +211,10 @@ int main(void)
             pump();
             CHECK(chars_are(L"ax"));
             /* and with a MsgWaitForMultipleObjects in between, the key already seen: the wait does
-             * not run the commit ahead of the key (bug: "xa"), nor does it spin on it */
+             * not run the commit ahead of the key (bug: "xa"), nor does it spin on it.
+             * Drain asynchronous initial compositor map/focus messages (WM_ACTIVATEAPP/WM_ACTIVATE/
+             * WM_SETFOCUS on KWin) before asserting 200 ms of QS_POSTMESSAGE silence. */
+            for (DWORD end = GetTickCount() + 100; (LONG)(end - GetTickCount()) > 0; Sleep(5)) pump();
             nnotes = 0;
             inject_key(30, TRUE, 'a'); inject_key(30, FALSE, 'a');
             GetQueueStatus(QS_ALLINPUT);

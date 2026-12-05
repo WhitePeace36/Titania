@@ -27,12 +27,27 @@ static LRESULT CALLBACK sub2(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DW
     if (m == WM_USER + 1) { order[norder++] = '2'; if (id != 2 || ref != 22) return -1; return DefSubclassProc(h, m, w + 10, l); }
     return DefSubclassProc(h, m, w, l);
 }
+static LRESULT CALLBACK sub_self_remove(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR ref)
+{
+    if (m == WM_USER + 1) {
+        order[norder++] = 'R';
+        RemoveWindowSubclass(h, sub_self_remove, id);
+        return DefSubclassProc(h, m, w + (WPARAM)ref, l);
+    }
+    return DefSubclassProc(h, m, w, l);
+}
 
 /* ------------------------------------------------------------------ list view */
 
 typedef struct { int code, item, sub; UINT newst, oldst, changed; LPARAM lp; WORD vk; } note;
 static note notes[512]; static int nnotes;
-static int refuse_changing, quiet_delete_all, cd_mode, cd_items, ansi_parent;
+static int refuse_changing, quiet_delete_all, cd_mode, cd_items, ansi_parent, vista_dispinfo_write;
+typedef struct {
+    NMHDR hdr;
+    UINT mask; int iItem, iSubItem; UINT state, stateMask;
+    LPWSTR pszText; int cchTextMax, iImage; LPARAM lParam; int iIndent;
+    int iGroupId; UINT cColumns; UINT *puColumns; int *piColFmt; int iGroup;
+} NMLVDISPINFOW_VISTA;
 static HWND lvparent;
 static LRESULT CALLBACK lvparent_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
@@ -57,6 +72,15 @@ static LRESULT CALLBACK lvparent_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         NMLVDISPINFOW *di = (NMLVDISPINFOW *)l;
         if (di->item.mask & LVIF_TEXT) swprintf(di->item.pszText, di->item.cchTextMax, L"%ls%d", di->item.iSubItem ? L"sub" : L"item", di->item.iItem);
         if (di->item.mask & LVIF_IMAGE) di->item.iImage = di->item.iItem % 3;
+        if (vista_dispinfo_write) {
+            /* Audit 1.13: write all Vista+ LVITEMW fields; must not overflow comctl32's stack struct */
+            NMLVDISPINFOW_VISTA *vdi = (NMLVDISPINFOW_VISTA *)l;
+            vdi->iGroupId = 7;
+            vdi->cColumns = 2;
+            vdi->puColumns = NULL;
+            vdi->piColFmt = NULL;
+            vdi->iGroup = 3;
+        }
         return 0;
     }
     case LVN_GETDISPINFOA: {
@@ -2199,12 +2223,41 @@ int main(void)
     CHECK(RemoveWindowSubclass(w, sub1, 1) && IsWindowUnicode(w));
     DestroyWindow(w);
 
+    /* Audit 1.11: self-removing subclass (solo and middle of chain) calling DefSubclassProc must still reach lower procs & base */
+    w = CreateWindowExW(0, L"TitaniaSubclassTest", L"", 0, 0, 0, 10, 10, HWND_MESSAGE, NULL, NULL, NULL);
+    CHECK(SetWindowSubclass(w, sub_self_remove, 9, 5));
+    norder = 0;
+    CHECK(SendMessageW(w, WM_USER + 1, 1, 0) == 106 && norder == 2 && order[0] == 'R' && order[1] == 'B');
+    CHECK(!GetWindowSubclass(w, sub_self_remove, 9, &ref));
+    /* middle of chain: sub2 -> sub_self_remove -> sub1 -> base */
+    CHECK(SetWindowSubclass(w, sub1, 1, 11) && SetWindowSubclass(w, sub_self_remove, 9, 5) && SetWindowSubclass(w, sub2, 2, 22));
+    norder = 0;
+    CHECK(SendMessageW(w, WM_USER + 1, 0, 0) == 116 && norder == 4 && order[0] == '2' && order[1] == 'R' && order[2] == '1' && order[3] == 'B');
+    CHECK(!GetWindowSubclass(w, sub_self_remove, 9, &ref));
+    norder = 0;
+    CHECK(SendMessageW(w, WM_USER + 1, 0, 0) == 111 && norder == 3 && order[0] == '2' && order[1] == '1' && order[2] == 'B');
+    RemoveWindowSubclass(w, sub2, 2); RemoveWindowSubclass(w, sub1, 1);
+    DestroyWindow(w);
+
     /* image lists */
     HIMAGELIST il = ImageList_Create(16, 16, ILC_COLOR32 | ILC_MASK, 2, 2);
     CHECK(il != NULL);
     HICON icon = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
     CHECK(ImageList_ReplaceIcon(il, -1, icon) == 0 && ImageList_ReplaceIcon(il, -1, icon) == 1);
+    CHECK(ImageList_ReplaceIcon(il, 5, icon) == -1);   /* Audit 1.19: out-of-range index returns -1 */
     CHECK(ImageList_GetImageCount(il) == 2);
+    /* Audit 1.19: ImageList_Replace over icon, ImageList_SetImageCount shrink, ImageList_SetIconSize clear */
+    {
+        HBITMAP bm = CreateBitmap(16, 16, 1, 32, NULL);
+        CHECK(bm && ImageList_Replace(il, 0, bm, NULL));
+        if (bm) DeleteObject(bm);
+        CHECK(ImageList_SetImageCount(il, 1) && ImageList_GetImageCount(il) == 1);
+        CHECK(ImageList_SetIconSize(il, 24, 24) && ImageList_GetImageCount(il) == 0);
+        int ncx = 0, ncy = 0;
+        CHECK(ImageList_GetIconSize(il, &ncx, &ncy) && ncx == 24 && ncy == 24);
+        CHECK(ImageList_SetIconSize(il, 16, 16));
+        CHECK(ImageList_ReplaceIcon(il, -1, icon) == 0 && ImageList_ReplaceIcon(il, -1, icon) == 1);
+    }
     int cx = 0, cy = 0;
     CHECK(ImageList_GetIconSize(il, &cx, &cy) && cx == 16 && cy == 16);
     HICON got = ImageList_GetIcon(il, 1, ILD_NORMAL);
@@ -2219,10 +2272,54 @@ int main(void)
     lvparent = CreateWindowExW(0, L"LvParent", L"list view test", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 400, 300, NULL, NULL, NULL, NULL);
     test_listview_report();
     test_listview_more();
+    /* Audit 1.13 (Vista+ LVN_GETDISPINFOW stack safety) + Audit 2.3 (WM_SETREDRAW(FALSE) bulk insert in LVS_SMALLICON) */
+    {
+        HWND blv = make_lv(LVS_SMALLICON);
+        CHECK(blv != NULL);
+        LVITEMW cb = { LVIF_TEXT }; cb.iItem = 0; cb.pszText = LPSTR_TEXTCALLBACKW;
+        CHECK(ListView_InsertItem(blv, &cb) == 0);
+        WCHAR gbuf[64] = L"";
+        LVITEMW gi = { LVIF_TEXT }; gi.iItem = 0; gi.pszText = gbuf; gi.cchTextMax = 64;
+        vista_dispinfo_write = 1;
+        CHECK(ListView_GetItem(blv, &gi) && !wcscmp(gbuf, L"item0"));
+        vista_dispinfo_write = 0;
+        SendMessageW(blv, WM_SETREDRAW, FALSE, 0);
+        for (int k = 1; k < 500; k++) {
+            WCHAR t[32]; swprintf(t, 32, L"row %d", k);
+            CHECK(insert(blv, k, t, k) == k);
+        }
+        SendMessageW(blv, WM_SETREDRAW, TRUE, 0);
+        CHECK(ListView_GetItemCount(blv) == 500);
+        RECT ir = { LVIR_BOUNDS };
+        CHECK(SendMessageW(blv, LVM_GETITEMRECT, 499, (LPARAM)&ir) && ir.right > ir.left);
+        DestroyWindow(blv);
+    }
     pc.lpfnWndProc = tvparent_proc; pc.lpszClassName = L"TvParent";
     RegisterClassW(&pc);
     tvparent = CreateWindowExW(0, L"TvParent", L"tree view test", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 400, 300, NULL, NULL, NULL, NULL);
     test_treeview();
+    /* Audit 2.3: TreeView WM_SETREDRAW(FALSE) bulk 500-node insert */
+    {
+        HWND btv = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD | WS_VISIBLE | TVS_HASLINES | TVS_HASBUTTONS, 0, 0, 300, 200, tvparent, (HMENU)6, NULL, NULL);
+        CHECK(btv != NULL);
+        SendMessageW(btv, WM_SETREDRAW, FALSE, 0);
+        HTREEITEM root = NULL, last = NULL;
+        for (int k = 0; k < 500; k++) {
+            WCHAR t[32]; swprintf(t, 32, L"node %d", k);
+            TVINSERTSTRUCTW ins = { 0 };
+            ins.hParent = k == 0 ? TVI_ROOT : root;
+            ins.hInsertAfter = TVI_LAST;
+            ins.item.mask = TVIF_TEXT;
+            ins.item.pszText = t;
+            HTREEITEM h = (HTREEITEM)SendMessageW(btv, TVM_INSERTITEMW, 0, (LPARAM)&ins);
+            if (k == 0) root = h;
+            last = h;
+        }
+        SendMessageW(btv, WM_SETREDRAW, TRUE, 0);
+        CHECK(SendMessageW(btv, TVM_GETCOUNT, 0, 0) == 500 && root && last);
+        CHECK(SendMessageW(btv, TVM_EXPAND, TVE_EXPAND, (LPARAM)root));
+        DestroyWindow(btv);
+    }
     pc.lpfnWndProc = ccparent_proc; pc.lpszClassName = L"CcParent";
     RegisterClassW(&pc);
     ccparent = CreateWindowExW(0, L"CcParent", L"controls test", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 400, 300, NULL, NULL, NULL, NULL);

@@ -1148,6 +1148,35 @@ static void test_ico(void)
     frame_pixels(d, 2, &g, &w, &h, (BYTE *)out, 4, 4);
     CHECK(w == 1 && h == 1 && out[0] == 0xff1e140a);
     IWICBitmapDecoder_Release(d);
+
+    /* Audit 1.17: malformed ICO with biSize = 0xFFFFFFFC (32-bit wrap in pal_off = biSize + ncol*4) */
+    {
+        BYTE bad[6 + 16 + 64];
+        memset(bad, 0, sizeof bad);
+        BYTE bhdr[6] = { 0, 0, 1, 0, 1, 0 };
+        memcpy(bad, bhdr, 6);
+        UINT bsz = 64, boff = 22;
+        BYTE be[16] = { 2, 2, 0, 0, 1, 0, 8, 0 };
+        memcpy(be + 8, &bsz, 4); memcpy(be + 12, &boff, 4);
+        memcpy(bad + 6, be, 16);
+        BITMAPINFOHEADER bbih = { 0xFFFFFFFCu, 2, 4, 1, 8, BI_RGB };
+        bbih.biClrUsed = 1;
+        memcpy(bad + 22, &bbih, 40);
+        IWICBitmapDecoder *bd = decode_bytes(bad, sizeof bad, &hr);
+        if (bd) {
+            IWICBitmapFrameDecode *bfr = NULL;
+            HRESULT fhr = IWICBitmapDecoder_GetFrame(bd, 0, &bfr);
+            if (SUCCEEDED(fhr) && bfr) {
+                BYTE bout[16];
+                fhr = IWICBitmapFrameDecode_CopyPixels(bfr, NULL, 8, sizeof bout, bout);
+                IWICBitmapFrameDecode_Release(bfr);
+            }
+            CHECK(fhr == WINCODEC_ERR_BADIMAGE);
+            IWICBitmapDecoder_Release(bd);
+        } else {
+            CHECK(hr == WINCODEC_ERR_BADIMAGE);
+        }
+    }
 }
 
 /* ---- TIFF ---- */
