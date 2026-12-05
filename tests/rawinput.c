@@ -28,7 +28,11 @@ typedef struct { HDR64 header; union { RAWMOUSE mouse; RAWKEYBOARD keyboard; } d
 #define OTHER_HDR (sizeof(void *) == 8 ? 16 : 24)
 
 static HWND win, win2;
-static int n_input, n_move, n_lbutton, n_wheel, n_key, n_char, n_devchange, n_input2;
+static int n_input, n_move, n_lbutton, n_wheel, n_key, n_char, n_devchange, n_input2, n_user77;
+static LPARAM last_move_lp;
+static int last_wheel_delta;
+static UINT ev_log[32];
+static int ev_log_n;
 static LPARAM devchange[8]; static WPARAM devchange_wp[8];
 static RAWINPUT last_raw;
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
@@ -41,15 +45,16 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         break;
     }
     case WM_INPUT_DEVICE_CHANGE: if (n_devchange < 8) { devchange_wp[n_devchange] = wp; devchange[n_devchange] = lp; } n_devchange++; return 0;
-    case WM_MOUSEMOVE: n_move++; break;
-    case WM_LBUTTONDOWN: case WM_LBUTTONUP: n_lbutton++; break;
-    case WM_MOUSEWHEEL: n_wheel++; return 0;
-    case WM_KEYDOWN: case WM_KEYUP: n_key++; break;
+    case WM_MOUSEMOVE: n_move++; last_move_lp = lp; if (ev_log_n < 32) ev_log[ev_log_n++] = m; break;
+    case WM_LBUTTONDOWN: case WM_LBUTTONUP: n_lbutton++; if (ev_log_n < 32) ev_log[ev_log_n++] = m; break;
+    case WM_MOUSEWHEEL: n_wheel++; last_wheel_delta = (SHORT)HIWORD(wp); if (ev_log_n < 32) ev_log[ev_log_n++] = m; return 0;
+    case WM_KEYDOWN: case WM_KEYUP: n_key++; if (ev_log_n < 32) ev_log[ev_log_n++] = m; break;
     case WM_CHAR: n_char++; break;
+    case WM_USER + 77: n_user77++; return 0;
     }
     return DefWindowProcW(h, m, wp, lp);
 }
-static void reset(void) { n_input = n_move = n_lbutton = n_wheel = n_key = n_char = n_devchange = n_input2 = 0; memset(&last_raw, 0, sizeof last_raw); }
+static void reset(void) { n_input = n_move = n_lbutton = n_wheel = n_key = n_char = n_devchange = n_input2 = n_user77 = 0; last_move_lp = 0; last_wheel_delta = 0; ev_log_n = 0; memset(&last_raw, 0, sizeof last_raw); }
 static void pump(void) { MSG m; for (int k = 0; k < 3; k++) { while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); } Sleep(2); } }
 static void move(LONG dx, LONG dy, ULONG_PTR extra) { mouse_event(MOUSEEVENTF_MOVE, (DWORD)dx, (DWORD)dy, 0, extra); }
 static BOOL reg(USHORT usage, DWORD flags, HWND target) { RAWINPUTDEVICE d = { 1, usage, flags, target }; return RegisterRawInputDevices(&d, 1, sizeof d); }
@@ -512,6 +517,93 @@ static void test_devnotify(void)
     CHECK(RegisterRawInputDevices(rm, 2, sizeof rm[0]));
 }
 
+/* WM_MOUSEMOVE & WM_MOUSEWHEEL coalescing across interleaved WM_INPUT (GW2 map-drag 2 FPS fix),
+ * ordering barriers (buttons, keys, posted moves), and queue-overflow hardware WM_MOUSEMOVE eviction */
+static void test_coalesce(void)
+{
+    RECT cr; GetClientRect(win, &cr);
+    POINT origin = { 0, 0 }; ClientToScreen(win, &origin);
+    SetCursorPos(origin.x + 20, origin.y + 40);
+    pump(); reset();
+
+    /* 1. Raw mouse registered WITHOUT RIDEV_NOLEGACY: 50 interleaved [WM_INPUT, WM_MOUSEMOVE]
+     *    pairs must preserve all 50 WM_INPUTs while coalescing WM_MOUSEMOVE down to 1 latest move */
+    CHECK(reg(2, 0, win));
+    reset();
+    for (int i = 0; i < 50; i++) move(1, 0, 0);
+    pump();
+    CHECK(n_input == 50 && n_move == 1);
+    CHECK((short)LOWORD(last_move_lp) == 70 && (short)HIWORD(last_move_lp) == 40);
+
+    /* 2. Mouse button barrier stops WM_MOUSEMOVE coalescing and preserves chronological order */
+    reset();
+    for (int i = 0; i < 10; i++) move(1, 0, 0);
+    mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+    for (int i = 0; i < 10; i++) move(1, 0, 0);
+    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+    for (int i = 0; i < 10; i++) move(1, 0, 0);
+    pump();
+    CHECK(n_input == 32 && n_move == 3 && n_lbutton == 2);
+    CHECK(ev_log_n == 5 &&
+          ev_log[0] == WM_MOUSEMOVE && ev_log[1] == WM_LBUTTONDOWN &&
+          ev_log[2] == WM_MOUSEMOVE && ev_log[3] == WM_LBUTTONUP && ev_log[4] == WM_MOUSEMOVE);
+
+    /* 3. Keyboard barrier stops WM_MOUSEMOVE coalescing */
+    reset();
+    for (int i = 0; i < 5; i++) move(1, 0, 0);
+    keybd_event('A', 0, 0, 0);
+    keybd_event('A', 0, KEYEVENTF_KEYUP, 0);
+    for (int i = 0; i < 5; i++) move(1, 0, 0);
+    pump();
+    CHECK(n_move == 2 && n_key == 2);
+    CHECK(ev_log_n == 4 &&
+          ev_log[0] == WM_MOUSEMOVE && ev_log[1] == WM_KEYDOWN &&
+          ev_log[2] == WM_KEYUP && ev_log[3] == WM_MOUSEMOVE);
+
+    /* 4. WM_MOUSEWHEEL coalesces across interleaved WM_INPUT with additive delta; opposite-sign
+     *    cancellation (sum == 0) and WM_MOUSEMOVE barrier do not merge */
+    reset();
+    for (int i = 0; i < 4; i++) mouse_event(MOUSEEVENTF_WHEEL, 0, 0, (DWORD)WHEEL_DELTA, 0);
+    pump();
+    CHECK(n_input == 4 && n_wheel == 1 && last_wheel_delta == 4 * WHEEL_DELTA);
+
+    reset();
+    mouse_event(MOUSEEVENTF_WHEEL, 0, 0, (DWORD)WHEEL_DELTA, 0);
+    mouse_event(MOUSEEVENTF_WHEEL, 0, 0, (DWORD)-WHEEL_DELTA, 0);
+    pump();
+    CHECK(n_input == 2 && n_wheel == 2 && last_wheel_delta == -WHEEL_DELTA);
+
+    reset();
+    mouse_event(MOUSEEVENTF_WHEEL, 0, 0, (DWORD)WHEEL_DELTA, 0);
+    move(2, 0, 0);
+    mouse_event(MOUSEEVENTF_WHEEL, 0, 0, (DWORD)WHEEL_DELTA, 0);
+    pump();
+    CHECK(n_wheel == 2 && n_move == 1 && last_wheel_delta == WHEEL_DELTA);
+
+    /* 5. Application-posted WM_MOUSEMOVE (QS_POSTED) stays uncoalesced (topic 83) */
+    reset();
+    PostMessageW(win, WM_MOUSEMOVE, 0, MAKELPARAM(10, 10));
+    PostMessageW(win, WM_MOUSEMOVE, 0, MAKELPARAM(11, 11));
+    PostMessageW(win, WM_MOUSEMOVE, 0, MAKELPARAM(12, 12));
+    pump();
+    CHECK(n_move == 3);
+
+    unreg(2);
+
+    /* 6. Queue-overflow hardware WM_MOUSEMOVE eviction: fill the 4095-slot ring with 1 hardware
+     *    WM_MOUSEMOVE + 4094 posted messages, then post WM_USER+77 and verify it is NOT dropped */
+    reset();
+    SetCursorPos(origin.x + 20, origin.y + 40);
+    pump(); reset();
+    move(1, 0, 0);
+    int posted = 0;
+    for (int i = 0; i < 4094; i++) if (PostMessageW(win, WM_USER + 1, (WPARAM)i, 0)) posted++;
+    CHECK(posted == 4094);
+    CHECK(PostMessageW(win, WM_USER + 77, 0x1234, 0));
+    pump();
+    CHECK(n_user77 == 1 && n_move == 0);
+}
+
 static double now_us(void) { LARGE_INTEGER f, c; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c); return (double)c.QuadPart * 1e6 / (double)f.QuadPart; }
 static void bench(void)
 {
@@ -558,6 +650,7 @@ int main(int argc, char **argv)
     test_targets();
     test_nolegacy();
     test_devnotify();
+    test_coalesce();
     DestroyWindow(win2); DestroyWindow(win);
     if (fails) { printf("rawinput: %d failures\n", fails); return 1; }
     printf("RAWINPUT OK\n");

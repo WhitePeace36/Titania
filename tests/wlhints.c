@@ -339,6 +339,21 @@ static void test_warp(void)
     CHECK(pos_is(550, 380));
     CHECK(fake(1, 1, 1));
     CHECK(wait_pos(551, 381, 2000));
+    /* ClipCursor + SetCursor(NULL) -> SetCursor(arrow) with ZERO locked motion must NOT send an
+     * unlock warp (GW2 map-drag 2 FPS amplifier fix) */
+    {
+        HCURSOR arrow = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+        CHECK(ClipCursor(&all));
+        pump_for(100);
+        w0 = warps(NULL, NULL);
+        SetCursor(NULL);
+        pump_for(50);
+        SetCursor(arrow);
+        pump_for(50);
+        CHECK(warps(NULL, NULL) == w0);
+        ClipCursor(NULL);
+        pump_for(50);
+    }
     /* cost per call while locked (mouse-look recentring: a hint, no warp) */
     ShowCursor(FALSE);
     CHECK(SetCursorPos(cx - 5, cy) && wait_warps_done(2000));
@@ -1204,14 +1219,14 @@ static void test_proto_cursor(void)
     SetCursor(c3);
     pump_for(100);
     expect("@cursor mode=custom shape_dev=0 surf=1 committed_after_role=1 bad_order=0 hx=16 hy=16 premature_destroy=0");
-    /* custom -> hide (destroys cursor surface) */
+    /* custom -> hide (keeps cursor surface alive for reuse) */
     SetCursor(NULL);
     pump_for(100);
-    expect("@cursor mode=hidden shape_dev=0 surf=0 bad_order=0 premature_destroy=0");
-    /* hide -> shape (recreates cursor_shape_device) */
+    expect("@cursor mode=hidden shape_dev=0 surf=1 bad_order=0 premature_destroy=0");
+    /* hide -> shape (recreates cursor_shape_device, keeps cursor surface alive) */
     SetCursor(hand);
     pump_for(100);
-    expect("@cursor mode=shape shape_dev=1 surf=0 bad_order=0 premature_destroy=0");
+    expect("@cursor mode=shape shape_dev=1 surf=1 bad_order=0 premature_destroy=0");
     /* shape -> custom directly (clears cursor_shape_device, creates cursor surface) */
     SetCursor(c1);
     pump_for(100);
@@ -1246,7 +1261,7 @@ static void test_proto_cursor(void)
     keep_cursor = FALSE;
     SetCursor(arrow);
     pump_for(100);
-    expect("@cursor mode=shape shape_dev=1 surf=0 bad_order=0 premature_destroy=0");
+    expect("@cursor mode=shape shape_dev=1 surf=1 bad_order=0 premature_destroy=0");
     CHECK(DestroyCursor(c2) && DestroyCursor(c3) && DestroyCursor(c4) && DestroyCursor(moved));
     DestroyWindow(cw);
     pump_for(100);
@@ -1646,6 +1661,48 @@ static void test_minimize(void)
     DestroyWindow(h);
 }
 
+/* Base-DLL in-image .text thunk A<->W recognition (x64 + i386): CallWindowProcW/A with
+ * GetProcAddress(ntdll/user32, NtdllDefWindowProc_A/W | NtdllDialogWndProc_A/W | DefWindowProcA/W |
+ * DefDlgProcA/W | DefMDIChildProcA/W) must translate text identically to Windows */
+static void test_base_dll_defproc_xlate(void)
+{
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    CHECK(nt && u32);
+    if (!nt || !u32) return;
+    WNDPROC ntDefA = (WNDPROC)GetProcAddress(nt, "NtdllDefWindowProc_A");
+    WNDPROC ntDefW = (WNDPROC)GetProcAddress(nt, "NtdllDefWindowProc_W");
+    WNDPROC ntDlgA = (WNDPROC)GetProcAddress(nt, "NtdllDialogWndProc_A");
+    WNDPROC ntDlgW = (WNDPROC)GetProcAddress(nt, "NtdllDialogWndProc_W");
+    WNDPROC uDefA = (WNDPROC)GetProcAddress(u32, "DefWindowProcA");
+    WNDPROC uDefW = (WNDPROC)GetProcAddress(u32, "DefWindowProcW");
+    WNDPROC uDlgA = (WNDPROC)GetProcAddress(u32, "DefDlgProcA");
+    WNDPROC uDlgW = (WNDPROC)GetProcAddress(u32, "DefDlgProcW");
+    WNDPROC uMdiA = (WNDPROC)GetProcAddress(u32, "DefMDIChildProcA");
+    WNDPROC uMdiW = (WNDPROC)GetProcAddress(u32, "DefMDIChildProcW");
+    CHECK(ntDefA && ntDefW && ntDlgA && ntDlgW && uDefA && uDefW && uDlgA && uDlgW && uMdiA && uMdiW);
+    HWND dlg = CreateWindowExW(0, L"#32770", L"init", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+    CHECK(dlg != NULL);
+    if (!dlg) return;
+    WNDPROC ansi_procs[5] = { ntDefA, ntDlgA, uDefA, uDlgA, uMdiA };
+    WNDPROC wide_procs[5] = { ntDefW, ntDlgW, uDefW, uDlgW, uMdiW };
+    for (int i = 0; i < 5; i++) {
+        WCHAR title[32] = { 0 };
+        if (ansi_procs[i]) {
+            CallWindowProcW(ansi_procs[i], dlg, WM_SETTEXT, 0, (LPARAM)L"caf\x00E9");
+            CHECK(GetWindowTextW(dlg, title, 32) == 4 &&
+                  title[0] == L'c' && title[1] == L'a' && title[2] == L'f' && title[3] == 0x00E9);
+        }
+        memset(title, 0, sizeof title);
+        if (wide_procs[i]) {
+            CallWindowProcA(wide_procs[i], dlg, WM_SETTEXT, 0, (LPARAM)"ok\xE9!");
+            CHECK(GetWindowTextW(dlg, title, 32) == 4 &&
+                  title[0] == L'o' && title[1] == L'k' && title[2] == 0x00E9 && title[3] == L'!');
+        }
+    }
+    DestroyWindow(dlg);
+}
+
 int main(int argc, char **argv)
 {
     BOOL wayland = argc > 1 && !strcmp(argv[1], "wayland"), content = argc > 1 && !strcmp(argv[1], "content"), inhibit = argc > 1 && !strcmp(argv[1], "inhibit");
@@ -1667,6 +1724,7 @@ int main(int argc, char **argv)
         return 0;
     }
     test_cursor_api();
+    test_base_dll_defproc_xlate();
     test_owner_api();
     test_icon_messages();
     test_flash();

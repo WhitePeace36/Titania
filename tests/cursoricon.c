@@ -841,6 +841,68 @@ static void test_ani_and_dib_variants(void)
         }
     }
 }
+
+/* Cursor SHM cache & eviction/invalidation stress: >32 custom cursors, rapid NULL <-> custom swaps,
+ * DestroyCursor + handle slot reuse, and LR_COPYDELETEORG while active */
+static void test_cursor_cache_swaps(void)
+{
+    HCURSOR orig = GetCursor();
+    HCURSOR arrow = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    HCURSOR list[40];
+    BYTE and_bits[32 * 4];
+    memset(and_bits, 0, sizeof and_bits);
+    BITMAPINFO bi; memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = 16; bi.bmiHeader.biHeight = -16;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    for (int i = 0; i < 40; i++) {
+        void *px = NULL;
+        HBITMAP color = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &px, NULL, 0);
+        HBITMAP mask = CreateBitmap(16, 16, 1, 1, and_bits);
+        CHECK(color && px && mask);
+        if (px) {
+            DWORD col = 0xFF000000u | ((DWORD)(i * 6) << 16) | ((DWORD)(255 - i * 5) << 8) | (DWORD)(i * 3);
+            for (int k = 0; k < 16 * 16; k++) ((DWORD *)px)[k] = col;
+        }
+        ICONINFO ii = { FALSE, (DWORD)(i % 16), (DWORD)((i * 3) % 16), mask, color };
+        list[i] = CreateIconIndirect(&ii);
+        CHECK(list[i] != NULL);
+        DeleteObject(color); DeleteObject(mask);
+    }
+    /* cycle through all 40 cursors (> 32 LRU cache slots) with NULL and shape interleaving */
+    for (int r = 0; r < 3; r++) {
+        for (int i = 0; i < 40; i++) {
+            SetCursor(NULL);
+            CHECK(GetCursor() == NULL);
+            SetCursor(list[i]);
+            CHECK(GetCursor() == list[i]);
+            if ((i & 7) == 0) { SetCursor(arrow); CHECK(GetCursor() == arrow); }
+        }
+    }
+    /* destroy half while inactive (cache invalidation) and recreate reusing handle slots */
+    SetCursor(arrow);
+    for (int i = 0; i < 20; i++) { CHECK(DestroyCursor(list[i])); list[i] = NULL; }
+    for (int i = 0; i < 20; i++) {
+        void *px = NULL;
+        HBITMAP color = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &px, NULL, 0);
+        HBITMAP mask = CreateBitmap(16, 16, 1, 1, and_bits);
+        if (px) for (int k = 0; k < 16 * 16; k++) ((DWORD *)px)[k] = 0xFF804020u + (DWORD)i;
+        ICONINFO ii = { FALSE, 4, 5, mask, color };
+        list[i] = CreateIconIndirect(&ii);
+        CHECK(list[i] != NULL);
+        DeleteObject(color); DeleteObject(mask);
+        SetCursor(list[i]);
+        CHECK(GetCursor() == list[i]);
+    }
+    /* LR_COPYDELETEORG while active, then swap away and destroy cleanly */
+    SetCursor(list[0]);
+    HCURSOR moved = (HCURSOR)CopyImage(list[0], IMAGE_CURSOR, 0, 0, LR_COPYDELETEORG);
+    CHECK(moved != NULL && moved != list[0]);
+    list[0] = moved;
+    SetCursor(list[1]);
+    CHECK(GetCursor() == list[1]);
+    SetCursor(orig ? orig : arrow);
+    for (int i = 0; i < 40; i++) CHECK(DestroyCursor(list[i]));
+}
 int main(void)
 {
     inst = GetModuleHandleA(NULL);
@@ -856,6 +918,7 @@ int main(void)
     test_sdl3_and_reuse();
     test_alphabitfields();
     test_ani_and_dib_variants();
+    test_cursor_cache_swaps();
     if (!fails) printf("CURSORICON OK\n");
     return fails;
 }
