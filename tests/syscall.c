@@ -1170,10 +1170,143 @@ static void test_p1_6_syscalls(void)
         CHECKX(sDcont(dbg, &cid, 0x00010002), (NTSTATUS)0xC000000D);
         CloseHandle(dbg);
     }
+
+    /* Direct syscall dispatch: NtCreateUserProcess (0x00c9, 11 args — verifies 7-stack-arg SUD forwarding on x64
+     * and 11-arg WOW64 transition on i386!) */
+    {
+        typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } US_CUP;
+        typedef struct {
+            SIZE_T Size;
+            ULONG State;
+            union {
+                struct { ULONG InitFlags; ACCESS_MASK AdditionalFileAccess; } InitState;
+                struct { HANDLE FileHandle; } FailSection;
+                struct { USHORT DllCharacteristics; } ExeFormat;
+                struct { HANDLE IFEOKey; } ExeName;
+                struct {
+                    ULONG OutputFlags;
+                    HANDLE FileHandle;
+                    HANDLE SectionHandle;
+                    ULONGLONG UserProcessParametersNative;
+                    ULONG UserProcessParametersWow64;
+                    ULONG CurrentParameterFlags;
+                    ULONGLONG PebAddressNative;
+                    ULONG PebAddressWow64;
+                    ULONGLONG ManifestAddress;
+                    ULONG ManifestSize;
+                } SuccessState;
+            };
+        } PS_CI_CUP;
+        typedef struct { ULONG_PTR Attribute; SIZE_T Size; union { ULONG_PTR Value; void *ValuePtr; }; SIZE_T *ReturnLength; } PS_A_CUP;
+        typedef struct { SIZE_T TotalLength; PS_A_CUP Attributes[3]; } PS_AL_CUP;
+        typedef struct {
+            PVOID TransferAddress; ULONG ZeroBits; SIZE_T MaximumStackSize, CommittedStackSize;
+            ULONG SubSystemType; USHORT MinorSubsystemVersion, MajorSubsystemVersion;
+            USHORT MajorOperatingSystemVersion, MinorOperatingSystemVersion;
+            USHORT ImageCharacteristics, DllCharacteristics, Machine;
+            BOOLEAN ImageContainsCode; UCHAR ImageFlags;
+            ULONG LoaderFlags, ImageFileSize, CheckSum;
+        } SII_CUP;
+        _Static_assert(sizeof(PS_CI_CUP) == (sizeof(void *) == 8 ? 88 : 72), "PS_CREATE_INFO size");
+        _Static_assert(sizeof(SII_CUP) == (sizeof(void *) == 8 ? 64 : 48), "SECTION_IMAGE_INFORMATION size");
+
+        typedef NTSTATUS (WINAPI *rcpp_t)(void **, const US_CUP *, const US_CUP *, const US_CUP *, const US_CUP *,
+                                          void *, const US_CUP *, const US_CUP *, const US_CUP *, const US_CUP *, ULONG);
+        typedef NTSTATUS (WINAPI *rdpp_t)(void *);
+        typedef NTSTATUS (WINAPI *cup_t)(HANDLE *, HANDLE *, ACCESS_MASK, ACCESS_MASK, void *, void *,
+                                         ULONG, ULONG, void *, PS_CI_CUP *, void *);
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        rcpp_t pCreateParamsEx = (rcpp_t)GetProcAddress(nt, "RtlCreateProcessParametersEx");
+        rdpp_t pDestroyParams = (rdpp_t)GetProcAddress(nt, "RtlDestroyProcessParameters");
+        CHECK(GetProcAddress(nt, "NtCreateUserProcess") != NULL);
+        CHECK(GetProcAddress(nt, "ZwCreateUserProcess") != NULL);
+        CHECK(pCreateParamsEx != NULL && pDestroyParams != NULL);
+
+        cup_t sCup = (cup_t)sys_stub(48, 0x00c9, 11);
+
+        WCHAR self_path[MAX_PATH], nt_path[MAX_PATH + 8], cmd_buf[MAX_PATH + 32];
+        DWORD slen = GetModuleFileNameW(NULL, self_path, MAX_PATH);
+        CHECK(slen > 0 && slen < MAX_PATH);
+        wcscpy(nt_path, L"\\??\\");
+        wcscat(nt_path, self_path);
+        swprintf(cmd_buf, MAX_PATH + 32, L"\"%ls\" --cup-child", self_path);
+
+        US_CUP u_img = { (USHORT)(wcslen(self_path) * 2), (USHORT)((wcslen(self_path) + 1) * 2), self_path };
+        US_CUP u_cmd = { (USHORT)(wcslen(cmd_buf) * 2), (USHORT)((wcslen(cmd_buf) + 1) * 2), cmd_buf };
+        void *params = NULL;
+        CHECKX(pCreateParamsEx(&params, &u_img, NULL, NULL, &u_cmd, NULL, NULL, NULL, NULL, NULL, 1), ST_SUCCESS);
+        CHECK(params != NULL);
+
+        if (params) {
+            /* 1. Normal child via direct syscall 0xc9 with all 11 arguments */
+            PS_CI_CUP ci; memset(&ci, 0, sizeof ci); ci.Size = sizeof ci;
+            CID_S out_cid = { NULL, NULL };
+            SII_CUP out_sii; memset(&out_sii, 0, sizeof out_sii);
+            SIZE_T cid_len = 0, sii_len = 0;
+            PS_AL_CUP al; memset(&al, 0, sizeof al);
+            al.TotalLength = sizeof al;
+            al.Attributes[0].Attribute = 0x20005; /* PS_ATTRIBUTE_IMAGE_NAME */
+            al.Attributes[0].Size = wcslen(nt_path) * sizeof(WCHAR);
+            al.Attributes[0].ValuePtr = nt_path;
+            al.Attributes[1].Attribute = 0x10003; /* PS_ATTRIBUTE_CLIENT_ID */
+            al.Attributes[1].Size = sizeof out_cid;
+            al.Attributes[1].ValuePtr = &out_cid;
+            al.Attributes[1].ReturnLength = &cid_len;
+            al.Attributes[2].Attribute = 0x00006; /* PS_ATTRIBUTE_IMAGE_INFO */
+            al.Attributes[2].Size = sizeof out_sii;
+            al.Attributes[2].ValuePtr = &out_sii;
+            al.Attributes[2].ReturnLength = &sii_len;
+
+            HANDLE hproc = NULL, hthr = NULL;
+            NTSTATUS st = sCup(&hproc, &hthr, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL,
+                               0, 0, params, &ci, &al);
+            CHECKX(st, ST_SUCCESS);
+            CHECK(hproc != NULL && hthr != NULL);
+            CHECKX(ci.State, 6 /* PsCreateSuccess */);
+            CHECK(ci.SuccessState.PebAddressNative != 0);
+            CHECKX(cid_len, sizeof out_cid);
+            CHECKX(sii_len, sizeof out_sii);
+            CHECKX(out_sii.Machine, sizeof(void *) == 8 ? 0x8664 : 0x014C);
+            if (hproc && hthr) {
+                CHECKX((ULONG_PTR)out_cid.UniqueProcess, (ULONG_PTR)GetProcessId(hproc));
+                CHECKX((ULONG_PTR)out_cid.UniqueThread, (ULONG_PTR)GetThreadId(hthr));
+                CHECK(WaitForSingleObject(hproc, 15000) == WAIT_OBJECT_0);
+                DWORD code = 0;
+                CHECK(GetExitCodeProcess(hproc, &code) && code == 73);
+                CloseHandle(hthr);
+                CloseHandle(hproc);
+            }
+
+            /* 2. Suspended child via direct syscall 0xc9 (arg 8 ThreadFlags = 1) */
+            memset(&ci, 0, sizeof ci); ci.Size = sizeof ci;
+            hproc = hthr = NULL;
+            st = sCup(&hproc, &hthr, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL,
+                      0, 1 /* THREAD_CREATE_FLAGS_CREATE_SUSPENDED */, params, &ci, &al);
+            CHECKX(st, ST_SUCCESS);
+            CHECKX(ci.State, 6);
+            if (hproc && hthr) {
+                CHECK(WaitForSingleObject(hproc, 80) == WAIT_TIMEOUT);
+                CHECK(ResumeThread(hthr) == 1);
+                CHECK(WaitForSingleObject(hproc, 15000) == WAIT_OBJECT_0);
+                DWORD code = 0;
+                CHECK(GetExitCodeProcess(hproc, &code) && code == 73);
+                CloseHandle(hthr);
+                CloseHandle(hproc);
+            }
+
+            /* 3. Error validation via direct syscall 0xc9 */
+            memset(&ci, 0, sizeof ci); ci.Size = sizeof ci;
+            CHECKX(sCup(NULL, &hthr, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL, 0, 0, params, &ci, &al), (NTSTATUS)0xC0000005);
+            ci.Size = 0;
+            CHECKX(sCup(&hproc, &hthr, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL, 0, 0, params, &ci, &al), (NTSTATUS)0xC000000D);
+            pDestroyParams(params);
+        }
+    }
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc >= 2 && !strcmp(argv[1], "--cup-child")) return 73;
     code = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
     CHECK(code != NULL);
     if (!code) return 1;
