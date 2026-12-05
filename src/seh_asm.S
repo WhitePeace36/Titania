@@ -919,9 +919,9 @@ tt_gpa_entry32:
  * ESP = caller_ESP - EAX, preserving EAX, ECX, EDX, EFLAGS, and all callee-saved registers.
  * Never writes below min(target, S - 16) (for size >= 12, never writes below target at all)
  * and never reads below ESP.
- * Faults in [tt__chkstk, tt__chkstk_u1) are classified directly by seh32.cpp's fault_handler:
- * PAGE_GUARD (vm == 1) lifts and retries; stack_guard / fiber guard / unmapped faults unwind
- * the prologue frame and raise STATUS_STACK_OVERFLOW / STATUS_ACCESS_VIOLATION at the caller's
+ * Faults in [tt__chkstk, tt__chkstk_u3) are classified directly by seh32.cpp's fault_handler:
+ * PAGE_GUARD (vm == 1) lifts and retries; stack_guard / fiber guard / unmapped / read-only faults
+ * unwind the frame and raise STATUS_STACK_OVERFLOW / STATUS_ACCESS_VIOLATION at the caller's
  * return address with all registers restored. */
     .globl tt__alloca_probe
     .type tt__alloca_probe, @function
@@ -931,6 +931,8 @@ tt_gpa_entry32:
     .globl tt__chkstk_p2
     .globl tt__chkstk_p3
     .globl tt__chkstk_u1
+    .globl tt__chkstk_u2
+    .globl tt__chkstk_u3
     .globl tt__chkstk_end
 tt__alloca_probe:
 tt__chkstk:
@@ -970,23 +972,28 @@ tt__chkstk_p3:
     subl %eax, %ecx
     cmpl $12, %eax
     jb 6f
-    /* size >= 12 (target <= S - 12): copy [old_ecx, old_edx, RET] low-to-high to
-     * [target+0, target+4, target+8]. Never writes below target, never reads below ESP. */
+    /* size >= 12 (target <= S - 12): swap ESP to target before copying [old_ecx, old_edx, RET]
+     * from [ecx+0/4/8] to [esp+0/4/8] so no write ever lands below ESP and any read-only
+     * target write fault stays inside [tt__chkstk, tt__chkstk_u3). */
     popfl
     .cfi_adjust_cfa_offset -4
 tt__chkstk_u1:
-    movl 0(%esp), %edx                 /* old_ecx */
-    movl %edx, 0(%ecx)
-    movl 4(%esp), %edx                 /* old_edx */
-    movl %edx, 4(%ecx)
-    movl 8(%esp), %edx                 /* RET */
-    movl %edx, 8(%ecx)
-    movl %ecx, %esp                    /* esp = target */
+    xchgl %ecx, %esp                   /* esp = target, ecx = S - 12 (preserves EFLAGS) */
+    .cfi_def_cfa %ecx, 12
+tt__chkstk_u2:
+    movl 0(%ecx), %edx                 /* old_ecx */
+    movl %edx, 0(%esp)
+    movl 4(%ecx), %edx                 /* old_edx */
+    movl %edx, 4(%esp)
+    movl 8(%ecx), %edx                 /* RET */
+    movl %edx, 8(%esp)
+tt__chkstk_u3:
+    .cfi_def_cfa %esp, 12
     movl 4(%esp), %edx                 /* restore edx */
     movl 0(%esp), %ecx                 /* restore ecx */
     jmp *8(%esp)                       /* jump to RET with esp == target */
 6:
-    .cfi_def_cfa_offset 16
+    .cfi_def_cfa %esp, 16
     cmpl $4, %eax
     jbe 7f
     cmpl $8, %eax
@@ -996,6 +1003,7 @@ tt__chkstk_u1:
     popfl
     .cfi_adjust_cfa_offset -4
     leal -4(%esp), %esp                /* esp = S - 16 (preserves EFLAGS) */
+    .cfi_adjust_cfa_offset 4
     movl 4(%esp), %edx                 /* old_ecx */
     movl %edx, 0(%esp)                 /* [S-16] = old_ecx */
     movl 8(%esp), %edx                 /* old_edx */
@@ -1010,14 +1018,16 @@ tt__chkstk_u1:
 7:
     .cfi_def_cfa_offset 16
     /* 1 <= size <= 4 (target-12 in [S-16, S-13]): copy [old_ecx, old_edx, RET] low-to-high
-     * to [target-12, target-8, target-4], then popl/popl/ret leaves esp == target. */
+     * to [target-12, target-8, target-4], keeping ESP == S - 16 so no write lands below ESP. */
     popfl
     .cfi_adjust_cfa_offset -4
-    movl 0(%esp), %edx                 /* old_ecx */
+    leal -4(%esp), %esp                /* esp = S - 16 (preserves EFLAGS) */
+    .cfi_adjust_cfa_offset 4
+    movl 4(%esp), %edx                 /* old_ecx */
     movl %edx, -12(%ecx)
-    movl 4(%esp), %edx                 /* old_edx */
+    movl 8(%esp), %edx                 /* old_edx */
     movl %edx, -8(%ecx)
-    movl 8(%esp), %edx                 /* RET */
+    movl 12(%esp), %edx                /* RET */
     movl %edx, -4(%ecx)
     leal -12(%ecx), %esp
     popl %ecx
@@ -1030,6 +1040,7 @@ tt__chkstk_u1:
     popfl
     .cfi_adjust_cfa_offset -4
     leal -4(%esp), %esp                /* esp = S - 16 (preserves EFLAGS) */
+    .cfi_adjust_cfa_offset 4
     movl 4(%esp), %edx                 /* old_ecx */
     movl %edx, 0(%esp)                 /* [S-16] = old_ecx */
     movl 8(%esp), %edx                 /* old_edx */

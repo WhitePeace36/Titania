@@ -50,7 +50,8 @@ extern "C" CDECL int tt__setjmp3(void *, int, ...);
 extern "C" CDECL void tt_longjmp(void *, int);
 extern "C" void tt__chkstk(void);
 extern "C" void tt__alloca_probe(void);
-extern "C" char tt__chkstk_p1[], tt__chkstk_p2[], tt__chkstk_p3[], tt__chkstk_u1[];
+extern "C" char tt__chkstk_p1[], tt__chkstk_p2[], tt__chkstk_p3[];
+extern "C" char tt__chkstk_u1[], tt__chkstk_u2[], tt__chkstk_u3[];
 extern "C" int tt_vm_program_prot(const void *addr);
 namespace tt_process { int tt_log_fd(void); int tt_log_fd_cached(void); }
 
@@ -513,14 +514,15 @@ static void **program_return_slot(tt_thread *t, uintptr_t sp)
 static bool unwind_chkstk32(ucontext_t *uc, uintptr_t pc)
 {
     greg_t *g = uc->uc_mcontext.gregs;
-    uintptr_t sp = (uintptr_t)g[REG_ESP];
+    uintptr_t sp = pc >= (uintptr_t)tt__chkstk_u2 ? (uintptr_t)g[REG_ECX] : (uintptr_t)g[REG_ESP];
     size_t efl = (size_t)g[REG_EFL], ecx = (size_t)g[REG_ECX], edx = (size_t)g[REG_EDX], ret = 0;
     bool has_efl = false;
     int depth;
     if (pc < (uintptr_t)tt__chkstk_p1) depth = 0;
     else if (pc < (uintptr_t)tt__chkstk_p2) depth = 1;
     else if (pc < (uintptr_t)tt__chkstk_p3) depth = 2;
-    else depth = 3;
+    else if (pc < (uintptr_t)tt__chkstk_u1) depth = 3;
+    else depth = 2;
 
     if (depth >= 3) { if (!tt_peek_word((const size_t *)sp, &efl)) return false; has_efl = true; sp += 4; }
     if (depth >= 2) { if (!tt_peek_word((const size_t *)sp, &ecx)) return false; sp += 4; }
@@ -540,11 +542,11 @@ static bool unwind_chkstk32(ucontext_t *uc, uintptr_t pc)
 static bool fiber_guard_open32(tt_thread *t, void *fault_addr)
 {
     if (!t || !t->teb) return false;
-    if (!*(void **)(t->teb + 0x10)) return false;   /* TEB_FiberData (i386) */
+    if (!*(void **)(t->teb + 0x10) || !(t->teb[0xFCA] & 4)) return false;   /* TEB_FiberData + TEB_SameTebFlags.HasFiberData (i386) */
     uintptr_t dealloc = *(uintptr_t *)(t->teb + TEB_DeallocationStack);
     uintptr_t limit = *(uintptr_t *)(t->teb + TEB_StackLimit);
     bool on_thread_zone = t->stack_zone && (uintptr_t)t->stack_zone >= dealloc && (uintptr_t)t->stack_zone < limit;
-    if (on_thread_zone || !dealloc || limit != dealloc + 4096) return false;
+    if (on_thread_zone || !dealloc || (dealloc & 0xFFF) || limit != dealloc + 4096) return false;
     if ((uintptr_t)fault_addr < dealloc || (uintptr_t)fault_addr >= limit) return false;
     return mprotect((void *)dealloc, 4096, PROT_READ | PROT_WRITE) == 0;
 }
@@ -557,8 +559,9 @@ static size_t crash32_str(char *buf, size_t cap, size_t pos, const char *s)
 }
 static size_t crash32_dec(char *buf, size_t cap, size_t pos, int v)
 {
-    if (v < 0) { pos = crash32_str(buf, cap, pos, "-"); v = -v; }
-    char d[16]; int k = 0; unsigned u = (unsigned)v;
+    if (v < 0) pos = crash32_str(buf, cap, pos, "-");
+    char d[16]; int k = 0;
+    unsigned u = v < 0 ? -(unsigned)v : (unsigned)v;
     do { d[k++] = (char)('0' + u % 10); u /= 10; } while (u);
     while (k > 0 && pos + 1 < cap) buf[pos++] = d[--k];
     return pos;
@@ -603,10 +606,12 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     void *fault_addr = si->si_addr;
     /* a guard page (PAGE_GUARD) or the end of the thread's stack: kernel32.cpp lifts the protection (see seh.cpp) */
     int vm = sig == SIGSEGV && si->si_code == SEGV_ACCERR ? tt_vm_fault(si->si_addr, pe_thread ? tt_current() : NULL, (g[REG_ERR] & 2) != 0) : 0;
+    if (sig == SIGSEGV && tt_lazy_export_dir(si->si_addr, 1)) return;   /* built now: the read runs again */
+    if (vm == 3) return;
     bool overflow_return = false;
     bool chkstk_fault = false;
     if ((sig == SIGSEGV || sig == SIGBUS) && pe_thread
-        && pc >= (uintptr_t)tt__chkstk && pc < (uintptr_t)tt__chkstk_u1) {
+        && pc >= (uintptr_t)tt__chkstk && pc < (uintptr_t)tt__chkstk_u3) {
         if (vm == 1) return;   /* PAGE_GUARD lifted by tt_vm_fault: retry the probe */
         tt_thread *t = tt_current();
         if (vm == 2) tt_stack_zone_open(t);
@@ -628,8 +633,6 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     /* tt_peek_word (kernel32.cpp) read an unmapped address: it returns false */
     if (pc == (uintptr_t)tt_peek_fault) { g[REG_EIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
     if (uintptr_t r = tt_peek_resume(pc)) { g[REG_EIP] = (greg_t)r; return; }
-    if (sig == SIGSEGV && tt_lazy_export_dir(si->si_addr, 1)) return;   /* built now: the read runs again */
-    if (vm == 3) return;
     if (!pe_thread || (!chkstk_fault && in_host_code(pc))) {
         if (vm == 2) {   /* the end of the stack: open what this code needs; the program gets the overflow when it is back there */
             tt_thread *t = tt_current();

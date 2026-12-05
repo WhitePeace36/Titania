@@ -1084,11 +1084,11 @@ static bool unwind_chkstk64(ucontext_t *uc, DWORD64 pc)
 static bool fiber_guard_open(tt_thread *t, void *fault_addr)
 {
     if (!t || !t->teb) return false;
-    if (!*(void **)(t->teb + 0x20)) return false;   /* TEB_FiberData (x64) */
+    if (!*(void **)(t->teb + 0x20) || !(t->teb[0x17EE] & 4)) return false;   /* TEB_FiberData + TEB_SameTebFlags.HasFiberData (x64) */
     uintptr_t dealloc = *(uintptr_t *)(t->teb + TEB_DeallocationStack);
     uintptr_t limit = *(uintptr_t *)(t->teb + TEB_StackLimit);
     bool on_thread_zone = t->stack_zone && (uintptr_t)t->stack_zone >= dealloc && (uintptr_t)t->stack_zone < limit;
-    if (on_thread_zone || !dealloc || limit != dealloc + 4096) return false;
+    if (on_thread_zone || !dealloc || (dealloc & 0xFFF) || limit != dealloc + 4096) return false;
     if ((uintptr_t)fault_addr < dealloc || (uintptr_t)fault_addr >= limit) return false;
     return mprotect((void *)dealloc, 4096, PROT_READ | PROT_WRITE) == 0;
 }
@@ -1102,9 +1102,9 @@ static size_t crash_append_str(char *buf, size_t cap, size_t pos, const char *s)
 }
 static size_t crash_append_dec(char *buf, size_t cap, size_t pos, int64_t v)
 {
-    if (v < 0) { pos = crash_append_str(buf, cap, pos, "-"); v = -v; }
+    if (v < 0) pos = crash_append_str(buf, cap, pos, "-");
     char d[24]; int k = 0;
-    uint64_t u = (uint64_t)v;
+    uint64_t u = v < 0 ? -(uint64_t)v : (uint64_t)v;
     do { d[k++] = (char)('0' + u % 10); u /= 10; } while (u);
     while (k > 0 && pos + 1 < cap) buf[pos++] = d[--k];
     return pos;
@@ -1534,6 +1534,7 @@ static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc)
     /* Phase 2 (best-effort symbol/backtrace): guard against _dl_load_lock deadlock with a 2s SIGALRM failsafe. */
     struct sigaction alrm_sa = {}, prev_alrm = {};
     alrm_sa.sa_handler = crash_timeout_handler;
+    alrm_sa.sa_flags = SA_ONSTACK;
     sigemptyset(&alrm_sa.sa_mask);
     sigaction(SIGALRM, &alrm_sa, &prev_alrm);
     sigset_t alrm_set; sigemptyset(&alrm_set); sigaddset(&alrm_set, SIGALRM);

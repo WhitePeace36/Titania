@@ -1836,6 +1836,41 @@ static __attribute__((noinline)) void run_chkstk64(chkstk64_state *s)
         : "b"(s)
         : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "cc", "memory");
 }
+
+static __attribute__((noinline)) void run_chkstk64_sp(chkstk64_state *s, void *custom_sp)
+{
+    __asm__ __volatile__(
+        "movq %%rsp, %%r12\n\t"
+        "movq %1, %%rsp\n\t"
+        "pushfq\n\t"
+        "andq $-0x08d6, (%%rsp)\n\t"
+        "movq 16(%%rbx), %%rax\n\t"
+        "orq %%rax, (%%rsp)\n\t"
+        "popfq\n\t"
+        "movq 8(%%rbx), %%rax\n\t"
+        "movabs $0x1122334455667788, %%rcx\n\t"
+        "movabs $0x99aabbccddeeff01, %%rdx\n\t"
+        "movabs $0x0203040506070809, %%r8\n\t"
+        "movabs $0x1020304050607080, %%r9\n\t"
+        "movabs $0xa1b2c3d4e5f60718, %%r10\n\t"
+        "movabs $0xf0e1d2c3b4a59687, %%r11\n\t"
+        "movq %%rsp, 88(%%rbx)\n\t"
+        "call *0(%%rbx)\n\t"
+        "movq %%rsp, 96(%%rbx)\n\t"
+        "pushfq\n\t"
+        "movq %%rax, 24(%%rbx)\n\t"
+        "movq %%rcx, 32(%%rbx)\n\t"
+        "movq %%rdx, 40(%%rbx)\n\t"
+        "movq %%r8,  48(%%rbx)\n\t"
+        "movq %%r9,  56(%%rbx)\n\t"
+        "movq %%r10, 64(%%rbx)\n\t"
+        "movq %%r11, 72(%%rbx)\n\t"
+        "popq 80(%%rbx)\n\t"
+        "movq %%r12, %%rsp\n\t"
+        :
+        : "b"(s), "r"(custom_sp)
+        : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "r12", "cc", "memory");
+}
 #else
 typedef struct {
     void *fn;
@@ -1867,6 +1902,33 @@ static __attribute__((noinline)) void run_chkstk32(chkstk32_state *s)
         :
         : "S"(s)
         : "eax", "ecx", "edx", "cc", "memory");
+}
+
+static __attribute__((noinline)) void run_chkstk32_sp(chkstk32_state *s, void *custom_sp)
+{
+    __asm__ __volatile__(
+        "movl %%esp, %%edi\n\t"
+        "movl %%ebx, %%esp\n\t"
+        "pushfl\n\t"
+        "andl $-0x08d6, (%%esp)\n\t"
+        "movl 8(%%esi), %%eax\n\t"
+        "orl %%eax, (%%esp)\n\t"
+        "popfl\n\t"
+        "movl 4(%%esi), %%eax\n\t"
+        "movl $0x11223344, %%ecx\n\t"
+        "movl $0x55667788, %%edx\n\t"
+        "movl %%esp, 28(%%esi)\n\t"
+        "call *0(%%esi)\n\t"
+        "movl %%esp, 32(%%esi)\n\t"
+        "pushfl\n\t"
+        "movl %%eax, 12(%%esi)\n\t"
+        "movl %%ecx, 16(%%esi)\n\t"
+        "movl %%edx, 20(%%esi)\n\t"
+        "popl 24(%%esi)\n\t"
+        "movl %%edi, %%esp\n\t"
+        :
+        : "S"(s), "b"(custom_sp)
+        : "eax", "ecx", "edx", "edi", "cc", "memory");
 }
 #endif
 
@@ -1931,6 +1993,32 @@ static DWORD WINAPI chkstk_worker(void *arg)
                     VirtualProtect(p2, 4096, PAGE_READWRITE, &old);
                 }
             }
+        }
+    }
+    /* M1 (x64): retryable vm == 3 fault (SEC_RESERVE cross-view commit) during __chkstk retries transparently */
+    {
+        HANDLE hm = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_RESERVE, 0, 16384, NULL);
+        CHECK(hm != NULL);
+        if (hm && fns[0]) {
+            unsigned char *v1 = (unsigned char *)MapViewOfFile(hm, FILE_MAP_WRITE, 0, 0, 16384);
+            unsigned char *v2 = (unsigned char *)MapViewOfFile(hm, FILE_MAP_WRITE, 0, 0, 16384);
+            CHECK(v1 && v2);
+            if (v1 && v2) {
+                CHECK(VirtualAlloc(v1 + 8192, 8192, MEM_COMMIT, PAGE_READWRITE) != NULL);
+                CHECK(VirtualAlloc(v2, 8192, MEM_COMMIT, PAGE_READWRITE) != NULL);
+                v2[0] = 0x5A; v2[4096] = 0xA5;
+                chkstk64_state st;
+                memset(&st, 0, sizeof st);
+                st.fn = fns[0]; st.size = 0x2000; st.in_flags = 0x0845;
+                run_chkstk64_sp(&st, v1 + 16384 - 16);
+                CHECK(st.sp_before == (unsigned long long)(uintptr_t)(v1 + 16384 - 16));
+                CHECK(st.sp_after == st.sp_before);
+                CHECK(st.rax == 0x2000ULL && (st.flags & 0x08d5ULL) == 0x0845ULL);
+                CHECK(v1[4096] == 0xA5);
+            }
+            if (v2) UnmapViewOfFile(v2);
+            if (v1) UnmapViewOfFile(v1);
+            CloseHandle(hm);
         }
     }
 #else
@@ -2000,6 +2088,42 @@ static DWORD WINAPI chkstk_worker(void *arg)
             VirtualFree(two, 0, MEM_RELEASE);
         }
     }
+    /* M1 (i386): retryable vm == 3 fault (SEC_RESERVE cross-view commit) + PAGE_GUARD during _chkstk
+     * must retry transparently and adjust ESP to S - EAX (not unwind prematurely to unadjusted S). */
+    {
+        HANDLE hm = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE | SEC_RESERVE, 0, 16384, NULL);
+        CHECK(hm != NULL);
+        if (hm && fns[0]) {
+            unsigned char *v1 = (unsigned char *)MapViewOfFile(hm, FILE_MAP_WRITE, 0, 0, 16384);
+            unsigned char *v2 = (unsigned char *)MapViewOfFile(hm, FILE_MAP_WRITE, 0, 0, 16384);
+            CHECK(v1 && v2);
+            if (v1 && v2) {
+                CHECK(VirtualAlloc(v1 + 8192, 8192, MEM_COMMIT, PAGE_READWRITE) != NULL);
+                CHECK(VirtualAlloc(v2, 8192, MEM_COMMIT, PAGE_READWRITE) != NULL);
+                chkstk32_state st;
+                memset(&st, 0, sizeof st);
+                st.fn = fns[0]; st.size = 0x2000; st.in_flags = 0x0845;
+                run_chkstk32_sp(&st, v1 + 16384 - 16);
+                CHECK(st.sp_before == (unsigned int)(uintptr_t)(v1 + 16384 - 16));
+                CHECK(st.sp_after == (unsigned int)(uintptr_t)(v1 + 8192 - 16));
+                CHECK(st.eax == 0x2000u && st.ecx == 0x11223344u && st.edx == 0x55667788u);
+                CHECK((st.flags & 0x08d5u) == 0x0845u);
+                DWORD oldp = 0;
+                CHECK(VirtualProtect(v1 + 4096, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
+                memset(&st, 0, sizeof st);
+                st.fn = fns[0]; st.size = 0x2000; st.in_flags = 0x0081;
+                run_chkstk32_sp(&st, v1 + 16384 - 16);
+                CHECK(st.sp_after == (unsigned int)(uintptr_t)(v1 + 8192 - 16));
+                CHECK(st.eax == 0x2000u && st.ecx == 0x11223344u && st.edx == 0x55667788u);
+                CHECK((st.flags & 0x08d5u) == 0x0081u);
+                MEMORY_BASIC_INFORMATION gm = {0};
+                CHECK(VirtualQuery(v1 + 4096, &gm, sizeof gm) && !(gm.Protect & PAGE_GUARD));
+            }
+            if (v2) UnmapViewOfFile(v2);
+            if (v1) UnmapViewOfFile(v1);
+            CloseHandle(hm);
+        }
+    }
 #endif
     return 0;
 }
@@ -2011,6 +2135,10 @@ static volatile ULONG_PTR chkstk_last_addr;
 static volatile ULONG_PTR chkstk_saved_r1;
 static volatile ULONG_PTR chkstk_saved_r2;
 static volatile ULONG_PTR chkstk_saved_r3;
+static volatile ULONG_PTR chkstk_saved_sp;
+static volatile DWORD chkstk_saved_fl;
+static volatile ULONG_PTR chkstk_fault_op;
+static volatile ULONG_PTR chkstk_fault_va;
 static CONTEXT chkstk_so_ctx;
 static void (*volatile chkstk_so_target)(void);
 static void chkstk_so_recover(void) { ExitThread(0); }
@@ -2020,18 +2148,24 @@ static LONG CALLBACK chkstk_so_veh(EXCEPTION_POINTERS *ep)
     if (code != STATUS_STACK_OVERFLOW && code != STATUS_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
     chkstk_last_code = code;
     chkstk_last_addr = (ULONG_PTR)ep->ExceptionRecord->ExceptionAddress;
+    chkstk_fault_op = ep->ExceptionRecord->NumberParameters >= 1 ? ep->ExceptionRecord->ExceptionInformation[0] : ~(ULONG_PTR)0;
+    chkstk_fault_va = ep->ExceptionRecord->NumberParameters >= 2 ? ep->ExceptionRecord->ExceptionInformation[1] : 0;
     if (code == STATUS_STACK_OVERFLOW) InterlockedIncrement(&chkstk_so_caught);
     else InterlockedIncrement(&chkstk_av_caught);
 #ifdef _WIN64
     chkstk_saved_r1 = ep->ContextRecord->Rax;
     chkstk_saved_r2 = ep->ContextRecord->R10;
     chkstk_saved_r3 = ep->ContextRecord->R11;
+    chkstk_saved_sp = ep->ContextRecord->Rsp;
+    chkstk_saved_fl = ep->ContextRecord->EFlags;
     ep->ContextRecord->Rsp = (chkstk_so_ctx.Rsp & ~(ULONG_PTR)15) - 8;
     ep->ContextRecord->Rip = (ULONG_PTR)chkstk_so_target;
 #else
     chkstk_saved_r1 = ep->ContextRecord->Eax;
     chkstk_saved_r2 = ep->ContextRecord->Ecx;
     chkstk_saved_r3 = ep->ContextRecord->Edx;
+    chkstk_saved_sp = ep->ContextRecord->Esp;
+    chkstk_saved_fl = ep->ContextRecord->EFlags;
     ep->ContextRecord->Esp = (chkstk_so_ctx.Esp & ~(ULONG_PTR)15) - 4;
     ep->ContextRecord->Eip = (ULONG_PTR)chkstk_so_target;
 #endif
@@ -2156,6 +2290,30 @@ static DWORD WINAPI chkstk_jit_worker(void *arg)
     return 2;
 }
 
+#ifndef _WIN64
+/* H1 (i386 recheck): _chkstk with target landing on a PAGE_READONLY / PAGE_READONLY|PAGE_GUARD
+ * page (or straddling RW->RO boundary) must unwind cleanly and deliver STATUS_ACCESS_VIOLATION
+ * with caller registers, EFLAGS, and ESP intact (never a fatal host SIGSEGV). */
+typedef struct {
+    void *fn;
+    void *sp;
+    unsigned int size;
+    unsigned int in_flags;
+} chkstk_ro_args;
+
+static DWORD WINAPI chkstk_ro_target_worker(void *arg)
+{
+    chkstk_ro_args *a = (chkstk_ro_args *)arg;
+    RtlCaptureContext(&chkstk_so_ctx);
+    chkstk_so_target = chkstk_so_recover;
+    chkstk32_state st;
+    memset(&st, 0, sizeof st);
+    st.fn = a->fn; st.size = a->size; st.in_flags = a->in_flags;
+    run_chkstk32_sp(&st, a->sp);
+    return 2;
+}
+#endif
+
 static void test_chkstk(void)
 {
     HANDLE th = CreateThread(NULL, 512 * 1024, chkstk_worker, NULL, 0, NULL);
@@ -2207,13 +2365,13 @@ static void test_chkstk(void)
         CHECK(GetExitCodeThread(th2, &ec) && ec == 0 && chkstk_so_caught == 1 && chkstk_av_caught == 1);
         CloseHandle(th2);
     }
-    /* H1 Case 1: caller RSP/ESP within prologue push depth of TEB.StackLimit (depth 0 and depth 1) */
+    /* H1 Case 1: caller RSP/ESP within prologue push depth of TEB.StackLimit (depth 0, 1, and 2) */
 #ifdef _WIN64
-    size_t deltas[2] = { 8, 16 };
+    size_t deltas[3] = { 8, 16, 24 };
 #else
-    size_t deltas[2] = { 4, 8 };
+    size_t deltas[3] = { 4, 8, 12 };
 #endif
-    for (int d = 0; d < 2; d++) {
+    for (int d = 0; d < 3; d++) {
         chkstk_so_caught = 0; chkstk_av_caught = 0; chkstk_saved_r1 = chkstk_saved_r2 = chkstk_saved_r3 = 0;
         HANDLE thn = CreateThread(NULL, 512 * 1024, chkstk_near_limit_worker, (void *)(uintptr_t)deltas[d], 0, NULL);
         CHECK(thn != NULL);
@@ -2273,6 +2431,60 @@ static void test_chkstk(void)
             VirtualFree(jit, 0, MEM_RELEASE);
         }
     }
+#ifndef _WIN64
+    /* H1 (i386 recheck): _chkstk target on PAGE_READONLY, PAGE_READONLY|PAGE_GUARD, and RW->RO straddle */
+    {
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        void *fn = (void *)GetProcAddress(nt, "_chkstk");
+        for (int mode = 0; mode < 3; mode++) {
+            unsigned char *buf = (unsigned char *)VirtualAlloc(NULL, 16384, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            CHECK(buf != NULL);
+            if (!buf || !fn) { if (buf) VirtualFree(buf, 0, MEM_RELEASE); continue; }
+            DWORD oldp = 0;
+            chkstk_ro_args a;
+            a.fn = fn;
+            a.in_flags = 0x0845u;
+            ULONG_PTR exp_va = 0;
+            if (mode == 0) {
+                CHECK(VirtualProtect(buf, 4096, PAGE_READONLY, &oldp));
+                a.sp = buf + 12288 - 16;
+                a.size = 0x2000u;
+                exp_va = (ULONG_PTR)(buf + 4096 - 16);
+            } else if (mode == 1) {
+                CHECK(VirtualProtect(buf, 4096, PAGE_READONLY | PAGE_GUARD, &oldp));
+                a.sp = buf + 12288 - 16;
+                a.size = 0x2000u;
+                exp_va = (ULONG_PTR)(buf + 4096 - 16);
+            } else {
+                /* page 0 RW, page 1 RO, pages 2-3 RW: 0(%esp) writes [4092..4095] (RW), 4(%esp) faults at 4096 (RO) */
+                CHECK(VirtualProtect(buf + 4096, 4096, PAGE_READONLY, &oldp));
+                a.sp = buf + 16384 - 16;
+                a.size = 0x3000u - 12u;
+                exp_va = (ULONG_PTR)(buf + 4096);
+            }
+            chkstk_so_caught = 0; chkstk_av_caught = 0;
+            chkstk_saved_r1 = chkstk_saved_r2 = chkstk_saved_r3 = chkstk_saved_sp = 0;
+            chkstk_saved_fl = 0; chkstk_fault_op = 0; chkstk_fault_va = 0;
+            HANDLE thr = CreateThread(NULL, 512 * 1024, chkstk_ro_target_worker, &a, 0, NULL);
+            CHECK(thr != NULL);
+            if (thr) {
+                DWORD ec = 99;
+                CHECK(WaitForSingleObject(thr, 10000) == WAIT_OBJECT_0);
+                CHECK(GetExitCodeThread(thr, &ec) && ec == 0 && chkstk_av_caught == 1 && chkstk_so_caught == 0);
+                CHECK(chkstk_saved_r1 == a.size && chkstk_saved_r2 == 0x11223344u && chkstk_saved_r3 == 0x55667788u);
+                CHECK(chkstk_saved_sp == (ULONG_PTR)a.sp);
+                CHECK((chkstk_saved_fl & 0x08d5u) == a.in_flags);
+                CHECK(chkstk_fault_op == 1 && chkstk_fault_va == exp_va);
+                if (mode == 1) {
+                    MEMORY_BASIC_INFORMATION gm = {0};
+                    CHECK(VirtualQuery(buf, &gm, sizeof gm) && gm.Protect == PAGE_READONLY);
+                }
+                CloseHandle(thr);
+            }
+            VirtualFree(buf, 0, MEM_RELEASE);
+        }
+    }
+#endif
     if (veh) RemoveVectoredExceptionHandler(veh);
 }
 

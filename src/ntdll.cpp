@@ -2394,8 +2394,13 @@ static WINAPI NTSTATUS_ tt_RtlCreateProcessParametersEx(
         curdir_src = *CurrentDirectoryName;
     } else if (cur_params && cur_params->CurrentDirectoryPath.Length && cur_params->CurrentDirectoryPath.Buffer) {
         curdir_src = cur_params->CurrentDirectoryPath;
-        if (!(cur_params->Flags & PP_FLAG_NORMALIZED) && (uintptr_t)curdir_src.Buffer < cur_params->MaximumLength)
-            curdir_src.Buffer = (WCHAR *)((const uint8_t *)cur_params + (uintptr_t)curdir_src.Buffer);
+        if (!(cur_params->Flags & PP_FLAG_NORMALIZED)) {
+            if ((uintptr_t)curdir_src.Buffer < cur_params->MaximumLength &&
+                curdir_src.Length <= cur_params->MaximumLength - (uintptr_t)curdir_src.Buffer)
+                curdir_src.Buffer = (WCHAR *)((const uint8_t *)cur_params + (uintptr_t)curdir_src.Buffer);
+            else
+                curdir_src = null_str;
+        }
     } else {
         auto get_cwd = (DWORD (WINAPI *)(DWORD, WCHAR *))tt_builtin_lookup("kernel32", "GetCurrentDirectoryW");
         DWORD n = get_cwd ? get_cwd(MAX_PATH, curdir_buf) : 0;
