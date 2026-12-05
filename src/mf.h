@@ -488,6 +488,7 @@ HRESULT tt_mf_create_tracked_sample(IMFSample_ **out);
 /* mfformat.cpp: bytes of the first plane's row of an uncompressed fourcc/D3DFORMAT video format (0: not
  * one); *yuv tells whether it is a YUV format */
 UINT tt_mf_video_stride(DWORD code, UINT width, bool *yuv);
+uint64_t tt_mf_video_stride64(DWORD code, UINT width, bool *yuv);
 /* mfbuffer.cpp: MFCreate2DMediaBuffer (MF_E_INVALIDMEDIATYPE for unknown formats and bottom-up YUV) */
 HRESULT tt_mf_create_2d_buffer(DWORD width, DWORD height, DWORD fourcc, bool bottom_up, IMFMediaBuffer_ **out);
 struct IMFPresentationTimeSource_;

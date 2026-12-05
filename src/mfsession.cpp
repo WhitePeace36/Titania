@@ -1935,6 +1935,7 @@ public:
     HRESULT WINAPI GetMediaTypeByIndex(DWORD i, IMFMediaType_ **type) override
     {
         if (!type) return E_POINTER;
+        *type = nullptr;
         if (i > 0) return MF_E_NO_MORE_TYPES;
         tt::ScopedLock l(lock_);
         *type = type_;
@@ -2156,21 +2157,35 @@ public:
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         if (!type) return E_POINTER;
         *type = nullptr;
-        tt::ScopedLock l(lock_);
-        IMFMediaType_ *src = in_type_ ? in_type_ : out_type_;
-        if (!src || i > 0) return MF_E_NO_MORE_TYPES;
-        return clone_type(src, type);
+        if (i > 0) return MF_E_NO_MORE_TYPES;
+        IMFMediaType_ *src = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            src = in_type_ ? in_type_ : out_type_;
+            if (src) src->AddRef();
+        }
+        if (!src) return MF_E_NO_MORE_TYPES;
+        HRESULT hr = clone_type(src, type);
+        src->Release();
+        return hr;
     }
     HRESULT WINAPI SetInputType(DWORD id, IMFMediaType_ *type, DWORD flags) override
     {
         if (id) return MF_E_INVALIDSTREAMNUMBER;
-        tt::ScopedLock l(lock_);
         if (!type) {
             if (flags & 1 /* MFT_SET_TYPE_TEST_ONLY */) return S_OK;
-            if (in_type_) { in_type_->Release(); in_type_ = nullptr; }
-            if (out_type_) { out_type_->Release(); out_type_ = nullptr; }
-            in_size_ = out_size_ = 0;
-            if (sample_) { sample_->Release(); sample_ = nullptr; }
+            IMFMediaType_ *old_in = nullptr, *old_out = nullptr;
+            IMFSample_ *old_sample = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                old_in = in_type_; in_type_ = nullptr;
+                old_out = out_type_; out_type_ = nullptr;
+                old_sample = sample_; sample_ = nullptr;
+                in_size_ = out_size_ = 0;
+            }
+            if (old_sample) old_sample->Release();
+            if (old_in) old_in->Release();
+            if (old_out) old_out->Release();
             return S_OK;
         }
         UINT sz = 0;
@@ -2179,37 +2194,58 @@ public:
         IMFMediaType_ *mt = nullptr;
         hr = clone_type(type, &mt);
         if (hr < 0) return hr;
-        if (in_type_) in_type_->Release();
-        in_type_ = mt;
-        in_size_ = sz;
-        if (out_type_) { out_type_->Release(); out_type_ = nullptr; }
-        out_size_ = 0;
+        IMFMediaType_ *old_in = nullptr, *old_out = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            old_in = in_type_; in_type_ = mt;
+            in_size_ = sz;
+            old_out = out_type_; out_type_ = nullptr;
+            out_size_ = 0;
+        }
+        if (old_in) old_in->Release();
+        if (old_out) old_out->Release();
         return S_OK;
     }
     HRESULT WINAPI SetOutputType(DWORD id, IMFMediaType_ *type, DWORD flags) override
     {
         if (id) return MF_E_INVALIDSTREAMNUMBER;
-        tt::ScopedLock l(lock_);
         if (!type) {
             if (flags & 1 /* MFT_SET_TYPE_TEST_ONLY */) return S_OK;
-            if (out_type_) { out_type_->Release(); out_type_ = nullptr; }
-            out_size_ = 0;
+            IMFMediaType_ *old_out = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                old_out = out_type_; out_type_ = nullptr;
+                out_size_ = 0;
+            }
+            if (old_out) old_out->Release();
             return S_OK;
         }
         UINT sz = 0;
         HRESULT hr = compute_size(type, &sz);
         if (hr < 0) return hr;
-        if (in_type_) {
+        IMFMediaType_ *in_ref = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            in_ref = in_type_;
+            if (in_ref) in_ref->AddRef();
+        }
+        if (in_ref) {
             DWORD eq = 0;
-            if (in_type_->IsEqual(type, &eq) < 0 || (eq & 3) != 3) return MF_E_INVALIDMEDIATYPE;
+            bool ok = in_ref->IsEqual(type, &eq) >= 0 && (eq & 3) == 3;
+            in_ref->Release();
+            if (!ok) return MF_E_INVALIDMEDIATYPE;
         }
         if (flags & 1 /* MFT_SET_TYPE_TEST_ONLY */) return S_OK;
         IMFMediaType_ *mt = nullptr;
         hr = clone_type(type, &mt);
         if (hr < 0) return hr;
-        if (out_type_) out_type_->Release();
-        out_type_ = mt;
-        out_size_ = sz;
+        IMFMediaType_ *old_out = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            old_out = out_type_; out_type_ = mt;
+            out_size_ = sz;
+        }
+        if (old_out) old_out->Release();
         return S_OK;
     }
     HRESULT WINAPI GetInputCurrentType(DWORD id, IMFMediaType_ **type) override
@@ -2217,18 +2253,32 @@ public:
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         if (!type) return E_POINTER;
         *type = nullptr;
-        tt::ScopedLock l(lock_);
-        if (!in_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
-        return clone_type(in_type_, type);
+        IMFMediaType_ *src = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            src = in_type_;
+            if (src) src->AddRef();
+        }
+        if (!src) return MF_E_TRANSFORM_TYPE_NOT_SET;
+        HRESULT hr = clone_type(src, type);
+        src->Release();
+        return hr;
     }
     HRESULT WINAPI GetOutputCurrentType(DWORD id, IMFMediaType_ **type) override
     {
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         if (!type) return E_POINTER;
         *type = nullptr;
-        tt::ScopedLock l(lock_);
-        if (!out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
-        return clone_type(out_type_, type);
+        IMFMediaType_ *src = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            src = out_type_;
+            if (src) src->AddRef();
+        }
+        if (!src) return MF_E_TRANSFORM_TYPE_NOT_SET;
+        HRESULT hr = clone_type(src, type);
+        src->Release();
+        return hr;
     }
     HRESULT WINAPI GetInputStatus(DWORD id, DWORD *flags) override
     {
@@ -2251,11 +2301,13 @@ public:
     HRESULT WINAPI ProcessEvent(DWORD, IMFMediaEvent_ *) override { return E_NOTIMPL; }
     HRESULT WINAPI ProcessMessage(DWORD msg, ULONG_PTR) override
     {
-        tt::ScopedLock l(lock_);
-        if (msg == 0 /* MFT_MESSAGE_COMMAND_FLUSH */ && sample_) {
-            sample_->Release();
+        IMFSample_ *old = nullptr;
+        if (msg == 0 /* MFT_MESSAGE_COMMAND_FLUSH */) {
+            tt::ScopedLock l(lock_);
+            old = sample_;
             sample_ = nullptr;
         }
+        if (old) old->Release();
         return S_OK;
     }
     HRESULT WINAPI ProcessInput(DWORD id, IMFSample_ *sample, DWORD) override
@@ -2272,23 +2324,31 @@ public:
     HRESULT WINAPI ProcessOutput(DWORD, DWORD n, MFT_OUTPUT_DATA_BUFFER_ *bufs, DWORD *status) override
     {
         if (!bufs || !status) return E_POINTER;
-        if (!n) return E_INVALIDARG;
+        if (n != 1) return E_INVALIDARG;
+        if (bufs[0].dwStreamID != 0) return MF_E_INVALIDSTREAMNUMBER;
         *status = 0;
         bufs[0].dwStatus = 0;
         bufs[0].pEvents = nullptr;
-        tt::ScopedLock l(lock_);
-        if (!in_type_ || !out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
-        if (!sample_) return MF_E_TRANSFORM_NEED_MORE_INPUT;
-        if (!bufs[0].pSample) return E_INVALIDARG;
+        IMFSample_ *in_sample = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (!in_type_ || !out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+            if (!sample_) return MF_E_TRANSFORM_NEED_MORE_INPUT;
+            if (!bufs[0].pSample) return E_INVALIDARG;
+            in_sample = sample_;
+            sample_ = nullptr;
+        }
         IMFSample_ *dst = bufs[0].pSample;
-        sample_->CopyAllItems(dst);
-        LONGLONG t = 0; DWORD sf = 0;
-        if (sample_->GetSampleDuration(&t) >= 0) dst->SetSampleDuration(t);
-        if (sample_->GetSampleTime(&t) >= 0) dst->SetSampleTime(t);
-        if (sample_->GetSampleFlags(&sf) >= 0) dst->SetSampleFlags(sf);
-        HRESULT hr = copy_sample_buffers(sample_, dst);
-        sample_->Release();
-        sample_ = nullptr;
+        HRESULT hr = S_OK;
+        if (dst != in_sample) {
+            in_sample->CopyAllItems(dst);
+            LONGLONG t = 0; DWORD sf = 0;
+            if (in_sample->GetSampleDuration(&t) >= 0) dst->SetSampleDuration(t);
+            if (in_sample->GetSampleTime(&t) >= 0) dst->SetSampleTime(t);
+            if (in_sample->GetSampleFlags(&sf) >= 0) dst->SetSampleFlags(sf);
+            hr = copy_sample_buffers(in_sample, dst);
+        }
+        in_sample->Release();
         return hr;
     }
 };
@@ -2311,6 +2371,7 @@ public:
 };
 
 class StandardQualityManager final : public tt::Com<StandardQualityManager, IMFQualityManager_> {
+    pthread_mutex_t clock_op_lock_ = PTHREAD_MUTEX_INITIALIZER;   /* serializes clock attach/detach and Shutdown */
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     QualityClockSink sink_{ this };
     IMFTopology_ *topology_ = nullptr;
@@ -2344,26 +2405,20 @@ public:
     {
         IMFPresentationClock_ *old = nullptr;
         {
-            tt::ScopedLock l(lock_);
-            if (shutdown_) return MF_E_SHUTDOWN;
-            if (!clock) return E_POINTER;
+            tt::ScopedLock op(clock_op_lock_);
+            {
+                tt::ScopedLock l(lock_);
+                if (shutdown_) return MF_E_SHUTDOWN;
+                if (!clock) return E_POINTER;
+            }
+            if (clock_ == clock) return S_OK;
             old = clock_;
             clock_ = clock;
             clock_->AddRef();
+            if (old) old->RemoveClockStateSink(&sink_);
+            clock->AddClockStateSink(&sink_);
         }
-        if (old) {
-            old->RemoveClockStateSink(&sink_);
-            old->Release();
-        }
-        clock->AddRef();
-        clock->AddClockStateSink(&sink_);
-        bool stale = false;
-        {
-            tt::ScopedLock l(lock_);
-            stale = shutdown_ || clock_ != clock;
-        }
-        if (stale) clock->RemoveClockStateSink(&sink_);
-        clock->Release();
+        if (old) old->Release();
         return S_OK;
     }
     HRESULT WINAPI NotifyProcessInput(IMFTopologyNode_ *, LONG, IMFSample_ *) override
@@ -2387,19 +2442,19 @@ public:
         IMFPresentationClock_ *old_clock = nullptr;
         IMFTopology_ *old_topo = nullptr;
         {
-            tt::ScopedLock l(lock_);
-            if (!shutdown_) {
+            tt::ScopedLock op(clock_op_lock_);
+            {
+                tt::ScopedLock l(lock_);
+                if (shutdown_) return S_OK;
                 shutdown_ = true;
-                old_clock = clock_;
-                clock_ = nullptr;
                 old_topo = topology_;
                 topology_ = nullptr;
             }
+            old_clock = clock_;
+            clock_ = nullptr;
+            if (old_clock) old_clock->RemoveClockStateSink(&sink_);
         }
-        if (old_clock) {
-            old_clock->RemoveClockStateSink(&sink_);
-            old_clock->Release();
-        }
+        if (old_clock) old_clock->Release();
         if (old_topo) old_topo->Release();
         return S_OK;
     }
@@ -2618,8 +2673,10 @@ static WINAPI HRESULT tt_MFTranscodeGetAudioOutputAvailableTypes(const GUID *sub
             if (hr >= 0 && enc) {
                 IMFMediaType_ *mt = nullptr;
                 for (DWORD idx = 0; enc->GetOutputAvailableType(0, idx++, &mt) == S_OK; ) {
+                    if (!mt) break;
                     hr = col->AddElement(mt);
                     mt->Release();
+                    mt = nullptr;
                     if (hr < 0) break;
                 }
                 tt_MFShutdownObject(enc);
@@ -2633,6 +2690,10 @@ static WINAPI HRESULT tt_MFTranscodeGetAudioOutputAvailableTypes(const GUID *sub
         }
         if (acts) tt_heap_free(acts);
     }
+
+    /* Only fall back to built-in synchronous software types when caller allows MFT_ENUM_FLAG_SYNCMFT. */
+    if ((flags & 0x3F) && !(flags & 1 /* MFT_ENUM_FLAG_SYNCMFT */))
+        return MF_E_TRANSCODE_NO_MATCHING_ENCODER;
 
     /* Fall back to Titania's built-in transcode audio output types (FFmpeg sink writer codecs). */
     GUID wma9 = MFAudioFormat_PCM; wma9.d1 = 0x162;

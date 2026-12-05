@@ -679,20 +679,25 @@ public:
         free(linear_);
         surface_->Release();
     }
+    uint64_t buffer_bytes64(UINT pitch) const
+    {
+        uint64_t base = (uint64_t)pitch * height_;
+        switch (fourcc_) {
+        case fcc('I','M','C','1'): case fcc('I','M','C','3'):
+            if (base > UINT64_MAX / 2) return UINT64_MAX;
+            return base * 2;
+        case fcc('N','V','1','2'): case fcc('Y','V','1','2'): case fcc('I','4','2','0'): case fcc('I','Y','U','V'):
+        case fcc('I','M','C','2'): case fcc('I','M','C','4'): case fcc('N','V','1','1'): case fcc('P','0','1','0'):
+            if (base > UINT64_MAX / 3) return UINT64_MAX;
+            return base * 3 / 2;
+        default:
+            return base;
+        }
+    }
     DWORD buffer_bytes(INT pitch) const
     {
         if (pitch <= 0) return 0;
-        uint64_t p = (uint64_t)(UINT)pitch;
-        uint64_t total;
-        switch (fourcc_) {
-        case fcc('I','M','C','1'): case fcc('I','M','C','3'):
-            total = p * height_ * 2; break;
-        case fcc('N','V','1','2'): case fcc('Y','V','1','2'): case fcc('I','4','2','0'): case fcc('I','Y','U','V'):
-        case fcc('I','M','C','2'): case fcc('I','M','C','4'): case fcc('N','V','1','1'): case fcc('P','0','1','0'):
-            total = p * height_ * 3 / 2; break;
-        default:
-            total = p * height_; break;
-        }
+        uint64_t total = buffer_bytes64((UINT)pitch);
         return total > 0xFFFFFFFFu ? 0xFFFFFFFFu : (DWORD)total;
     }
     void copy_planes(BYTE *dst, UINT dpitch, const BYTE *src, UINT spitch) const
@@ -772,7 +777,7 @@ public:
             D3DLOCKED_RECT_ r = {};
             HRESULT hr = surface_->LockRect(&r, nullptr, 0);
             if (hr < 0) { free(buf); return hr; }
-            if (!r.pBits || r.Pitch < (INT)width_) { surface_->UnlockRect(); free(buf); return E_FAIL; }
+            if (!r.pBits || r.Pitch <= 0 || (UINT)r.Pitch < width_) { surface_->UnlockRect(); free(buf); return E_FAIL; }
             copy_to_linear(buf, (const BYTE *)r.pBits, (UINT)r.Pitch);
             surface_->UnlockRect();
             linear_ = buf;
@@ -791,7 +796,7 @@ public:
             D3DLOCKED_RECT_ r = {};
             HRESULT hr = surface_->LockRect(&r, nullptr, 0);
             if (hr >= 0) {
-                if (r.pBits && r.Pitch >= (INT)width_) copy_from_linear((BYTE *)r.pBits, (UINT)r.Pitch, linear_);
+                if (r.pBits && r.Pitch > 0 && (UINT)r.Pitch >= width_) copy_from_linear((BYTE *)r.pBits, (UINT)r.Pitch, linear_);
                 else hr = E_FAIL;
                 surface_->UnlockRect();
             }
@@ -801,8 +806,8 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI GetCurrentLength(DWORD *len) override { if (!len) return E_INVALIDARG; *len = cur_; return S_OK; }
-    HRESULT WINAPI SetCurrentLength(DWORD len) override { cur_ = len; return S_OK; }   /* Windows does not clamp to max */
+    HRESULT WINAPI GetCurrentLength(DWORD *len) override { if (!len) return E_INVALIDARG; *len = __atomic_load_n(&cur_, __ATOMIC_RELAXED); return S_OK; }
+    HRESULT WINAPI SetCurrentLength(DWORD len) override { __atomic_store_n(&cur_, len, __ATOMIC_RELAXED); return S_OK; }   /* Windows does not clamp to max */
     HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!len) return E_INVALIDARG; *len = plane_size_; return S_OK; }
 };
 
@@ -832,7 +837,7 @@ HRESULT WINAPI D3D9TwoD::ContiguousCopyTo(BYTE *dst, DWORD len)
     BYTE *p = nullptr, *start = nullptr; LONG pitch = 0;
     HRESULT hr = b->lock2d(LOCK_READ, &p, &pitch, &start, nullptr);
     if (hr < 0) return hr;
-    if (start && pitch >= (LONG)b->width_) b->copy_planes(dst, b->width_, start, (UINT)pitch);
+    if (start && pitch > 0 && (UINT)pitch >= b->width_) b->copy_to_linear(dst, start, (UINT)pitch);
     else hr = E_FAIL;
     b->unlock2d();
     return hr;
@@ -844,7 +849,7 @@ HRESULT WINAPI D3D9TwoD::ContiguousCopyFrom(const BYTE *src, DWORD len)
     BYTE *p = nullptr, *start = nullptr; LONG pitch = 0;
     HRESULT hr = b->lock2d(LOCK_WRITE, &p, &pitch, &start, nullptr);
     if (hr < 0) return hr;
-    if (start && pitch >= (LONG)b->width_) b->copy_planes(start, (UINT)pitch, src, b->width_);
+    if (start && pitch > 0 && (UINT)pitch >= b->width_) b->copy_from_linear(start, (UINT)pitch, src);
     else hr = E_FAIL;
     b->unlock2d();
     return hr;
@@ -865,11 +870,30 @@ HRESULT WINAPI D3D9TwoD::Copy2DTo(IMF2DBuffer2_ *dst)
     HRESULT hr = b->lock2d(LOCK_READ, &s, &sp, &sstart, nullptr);
     if (hr < 0) return hr;
     if ((hr = dst->Lock2DSize(LOCK_WRITE, &d, &dp, &dstart, &n)) >= 0) {
-        if (sstart && sp >= (LONG)b->width_ && dstart) {
-            if (dp >= (LONG)b->width_) b->copy_planes(dstart, (UINT)dp, sstart, (UINT)sp);
-            else if (dp <= -(LONG)b->width_) for (UINT i = 0; i < b->height_; i++) memcpy(d + (LONGLONG)dp * i, s + (LONGLONG)sp * i, b->width_);
-            else hr = E_FAIL;
-        } else hr = E_FAIL;
+        if (!s || !sstart || sp <= 0 || (UINT)sp < b->width_ || !d || !dstart) {
+            hr = E_FAIL;
+        } else if (dp > 0) {
+            UINT udp = (UINT)dp;
+            uint64_t need = b->buffer_bytes64(udp);
+            if (udp < b->width_ || need == 0 || need > n) hr = E_INVALIDARG;
+            else b->copy_planes(dstart, udp, sstart, (UINT)sp);
+        } else if (dp < 0) {
+            if (b->planar420_ || (uint64_t)b->plane_size_ != (uint64_t)b->width_ * b->height_ || dp == (LONG)0x80000000L) {
+                hr = E_INVALIDARG;
+            } else {
+                UINT adp = (UINT)(-(int64_t)dp);
+                if (adp < b->width_ || d < dstart ||
+                    (uint64_t)(d - dstart) < (uint64_t)adp * (b->height_ - 1) ||
+                    (uint64_t)(d - dstart) + b->width_ > n) {
+                    hr = E_INVALIDARG;
+                } else {
+                    for (UINT i = 0; i < b->height_; i++)
+                        memcpy(d - (size_t)adp * i, s + (size_t)(UINT)sp * i, b->width_);
+                }
+            }
+        } else {
+            hr = E_FAIL;
+        }
         if (hr >= 0) {
             IMFMediaBuffer_ *mb = nullptr;
             if (dst->QueryInterface(IID_IMFMediaBuffer, (void **)&mb) >= 0 && mb) { mb->SetCurrentLength(b->plane_size_); mb->Release(); }
@@ -908,17 +932,21 @@ static WINAPI HRESULT tt_MFCreateDXSurfaceBuffer(const GUID *riid, tt::IUnknown 
     if (hr < 0) { surf->Release(); return hr; }
     if (!desc.Width || !desc.Height) { surf->Release(); return MF_E_INVALIDMEDIATYPE; }
     bool yuv = false;
-    UINT stride = tt_mf_video_stride(desc.Format, desc.Width, &yuv);
-    if (!stride) { surf->Release(); return MF_E_INVALIDMEDIATYPE; }
+    uint64_t stride64 = tt_mf_video_stride64(desc.Format, desc.Width, &yuv);
+    if (!stride64) { surf->Release(); return MF_E_INVALIDMEDIATYPE; }
+    if (stride64 > 0x7FFFFFFFu) { surf->Release(); return E_INVALIDARG; }
+    UINT stride = (UINT)stride64;
+    uint64_t base = (uint64_t)stride * desc.Height;
+    if (base > 0xFFFFFFF0u) { surf->Release(); return E_INVALIDARG; }
     uint64_t plane;
     switch (desc.Format) {
     case fcc('I','M','C','1'): case fcc('I','M','C','3'):
-        plane = (uint64_t)stride * desc.Height * 2; break;
+        plane = base * 2; break;
     case fcc('N','V','1','2'): case fcc('Y','V','1','2'): case fcc('I','4','2','0'): case fcc('I','Y','U','V'):
     case fcc('I','M','C','2'): case fcc('I','M','C','4'): case fcc('N','V','1','1'): case fcc('P','0','1','0'):
-        plane = (uint64_t)stride * desc.Height * 3 / 2; break;
+        plane = base * 3 / 2; break;
     default:
-        plane = (uint64_t)stride * desc.Height; break;
+        plane = base; break;
     }
     if (plane > 0xFFFFFFF0u) { surf->Release(); return E_INVALIDARG; }
     D3D9SurfaceBuffer *b = new D3D9SurfaceBuffer(surf);   /* takes ownership of surf ref */
@@ -927,7 +955,8 @@ static WINAPI HRESULT tt_MFCreateDXSurfaceBuffer(const GUID *riid, tt::IUnknown 
     b->height_ = desc.Height;
     b->plane_size_ = (DWORD)plane;
     b->bottom_up_ = bottom_up && !yuv;
-    b->planar420_ = desc.Format == fcc('Y','V','1','2') || desc.Format == fcc('I','4','2','0') || desc.Format == fcc('I','Y','U','V');
+    b->planar420_ = desc.Format == fcc('Y','V','1','2') || desc.Format == fcc('I','4','2','0') || desc.Format == fcc('I','Y','U','V') ||
+                    desc.Format == fcc('I','M','C','2') || desc.Format == fcc('I','M','C','4') || desc.Format == fcc('N','V','1','1');
     *out = b;
     return S_OK;
 }

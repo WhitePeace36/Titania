@@ -263,12 +263,18 @@ static WINAPI HRESULT tt_MFGetStrideForBitmapInfoHeader(DWORD code, DWORD width,
     return S_OK;
 }
 
-UINT tt_mf_video_stride(DWORD code, UINT width, bool *yuv)
+uint64_t tt_mf_video_stride64(DWORD code, UINT width, bool *yuv)
 {
     const VideoFormat *f = find_code(code);
     if (!f) return 0;
     *yuv = f->yuv;
-    return stride_for(f, width);
+    return stride_for64(f, width);
+}
+
+UINT tt_mf_video_stride(DWORD code, UINT width, bool *yuv)
+{
+    uint64_t s = tt_mf_video_stride64(code, width, yuv);
+    return s > 0xFFFFFFFFu ? 0 : (UINT)s;
 }
 
 static WINAPI HRESULT tt_MFCalculateImageSize(const GUID *sub, UINT w, UINT h, UINT *size)
@@ -1428,11 +1434,27 @@ static WINAPI HRESULT tt_MFCreateMediaTypeFromRepresentation(GUID repr, void *da
         }
         typedef HRESULT (WINAPI *init_t)(IMFMediaType_ *, const void *, UINT);
         static const init_t init = (init_t)tt_builtin_lookup("mfplat", "MFInitMediaTypeFromWaveFormatEx");
-        hr = init ? init(t, data, sz) : E_FAIL;
+        if (!init) {
+            hr = E_FAIL;
+        } else if (((uintptr_t)data & 3) != 0) {
+            std::vector<uint64_t> aligned((sz + 7) / 8);
+            memcpy(aligned.data(), data, sz);
+            hr = init(t, aligned.data(), sz);
+        } else {
+            hr = init(t, data, sz);
+        }
     } else {   /* FORMAT_MFVideoFormat */
         DWORD sz = 0;
         memcpy(&sz, data, sizeof sz);
-        hr = tt_MFInitMediaTypeFromMFVideoFormat(t, (const MFVIDEOFORMAT_ *)data, sz);
+        if (sz < sizeof(MFVIDEOFORMAT_) || sz > (64u << 20)) {
+            hr = E_INVALIDARG;
+        } else if (((uintptr_t)data & 7) != 0) {
+            std::vector<uint64_t> aligned((sz + 7) / 8);
+            memcpy(aligned.data(), data, sz);
+            hr = tt_MFInitMediaTypeFromMFVideoFormat(t, (const MFVIDEOFORMAT_ *)aligned.data(), sz);
+        } else {
+            hr = tt_MFInitMediaTypeFromMFVideoFormat(t, (const MFVIDEOFORMAT_ *)data, sz);
+        }
     }
     if (hr < 0) { t->Release(); return hr; }
     *out = t;

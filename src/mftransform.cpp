@@ -649,27 +649,58 @@ public:
     {
         if (!out) return E_POINTER;
         *out = nullptr;
-        tt::ScopedLock l(lock_);
-        if (!object_) {
-            HRESULT hr;
-            if (factory_) {
-                IClassFactory_mft *cf = nullptr;
-                hr = factory_->QueryInterface(IID_IClassFactory, (void **)&cf);
-                if (hr >= 0) { hr = cf->CreateInstance(nullptr, IID_IMFTransform, (void **)&object_); cf->Release(); }
+        IMFTransform_ *existing = nullptr;
+        tt::IUnknown *factory = nullptr;
+        GUID clsid = {};
+        {
+            tt::ScopedLock l(lock_);
+            if (object_) {
+                existing = object_;
+                existing->AddRef();
+            } else if (factory_) {
+                factory = factory_;
+                factory->AddRef();
             } else {
-                GUID clsid = {};
-                hr = GetGUID(MFT_TRANSFORM_CLSID_Attribute, &clsid);
+                HRESULT hr = GetGUID(MFT_TRANSFORM_CLSID_Attribute, &clsid);
                 if (hr < 0) return hr;
-                hr = tt_com_create(clsid, IID_IMFTransform, (void **)&object_);
-                if (hr < 0) {   /* an application's MFT registered in the registry */
-                    typedef HRESULT (WINAPI *cci_t)(const GUID &, tt::IUnknown *, DWORD, const GUID &, void **);
-                    cci_t cci = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
-                    hr = cci ? cci(clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, IID_IMFTransform, (void **)&object_) : hr;
-                }
             }
-            if (hr < 0) { object_ = nullptr; return hr; }
         }
-        return object_->QueryInterface(iid, out);
+        if (existing) {
+            HRESULT hr = existing->QueryInterface(iid, out);
+            existing->Release();
+            return hr;
+        }
+        IMFTransform_ *created = nullptr;
+        HRESULT hr;
+        if (factory) {
+            IClassFactory_mft *cf = nullptr;
+            hr = factory->QueryInterface(IID_IClassFactory, (void **)&cf);
+            factory->Release();
+            if (hr >= 0 && cf) {
+                hr = cf->CreateInstance(nullptr, IID_IMFTransform, (void **)&created);
+                cf->Release();
+            } else if (hr >= 0) {
+                hr = E_NOINTERFACE;
+            }
+        } else {
+            hr = tt_com_create(clsid, IID_IMFTransform, (void **)&created);
+            if (hr < 0) {   /* an application's MFT registered in the registry */
+                typedef HRESULT (WINAPI *cci_t)(const GUID &, tt::IUnknown *, DWORD, const GUID &, void **);
+                cci_t cci = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
+                hr = cci ? cci(clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, IID_IMFTransform, (void **)&created) : hr;
+            }
+        }
+        if (hr < 0 || !created) return hr < 0 ? hr : E_FAIL;
+        IMFTransform_ *use = nullptr, *discard = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (!object_) { object_ = created; use = object_; use->AddRef(); }
+            else { use = object_; use->AddRef(); discard = created; }
+        }
+        if (discard) discard->Release();
+        hr = use->QueryInterface(iid, out);
+        use->Release();
+        return hr;
     }
     HRESULT WINAPI ShutdownObject() override
     {

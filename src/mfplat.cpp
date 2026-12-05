@@ -1294,8 +1294,18 @@ struct DisabledPlugin {
     GUID clsid;
 };
 pthread_mutex_t plugin_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<PreferredPlugin> preferred_plugins;
-std::vector<DisabledPlugin> disabled_plugins;
+size_t disabled_plugin_count = 0;
+
+std::vector<PreferredPlugin> &preferred_plugins()
+{
+    static auto *v = new std::vector<PreferredPlugin>;
+    return *v;
+}
+std::vector<DisabledPlugin> &disabled_plugins()
+{
+    static auto *v = new std::vector<DisabledPlugin>;
+    return *v;
+}
 
 bool valid_plugin_type(DWORD type) { return type <= 2 || type == (DWORD)-1; }
 WCHAR pc_lower(WCHAR c) { return (c >= 'A' && c <= 'Z') ? (WCHAR)(c + 32) : c; }
@@ -1316,7 +1326,7 @@ public:
         if (!clsid) return E_POINTER;
         if (!valid_plugin_type(type) || !selector || !*selector) return E_INVALIDARG;
         tt::ScopedLock l(plugin_lock);
-        for (const auto &e : preferred_plugins)
+        for (const auto &e : preferred_plugins())
             if (e.type == type && pc_selector_eq(e.selector.data(), selector)) {
                 memcpy(clsid, &e.clsid, sizeof(GUID));
                 return S_OK;
@@ -1330,7 +1340,7 @@ public:
         if (!valid_plugin_type(type)) return E_INVALIDARG;
         tt::ScopedLock l(plugin_lock);
         DWORD cur = 0;
-        for (const auto &e : preferred_plugins) {
+        for (const auto &e : preferred_plugins()) {
             if (e.type != type) continue;
             if (cur++ == index) {
                 WCHAR *dup = tt_co_wcsdup(e.selector.data());
@@ -1346,10 +1356,11 @@ public:
     {
         if (!valid_plugin_type(type) || !selector || !*selector) return E_INVALIDARG;
         tt::ScopedLock l(plugin_lock);
-        for (size_t i = 0; i < preferred_plugins.size(); i++) {
-            if (preferred_plugins[i].type == type && pc_selector_eq(preferred_plugins[i].selector.data(), selector)) {
-                if (!clsid) preferred_plugins.erase(preferred_plugins.begin() + (ptrdiff_t)i);
-                else memcpy(&preferred_plugins[i].clsid, clsid, sizeof(GUID));
+        auto &prefs = preferred_plugins();
+        for (size_t i = 0; i < prefs.size(); i++) {
+            if (prefs[i].type == type && pc_selector_eq(prefs[i].selector.data(), selector)) {
+                if (!clsid) prefs.erase(prefs.begin() + (ptrdiff_t)i);
+                else memcpy(&prefs[i].clsid, clsid, sizeof(GUID));
                 return S_OK;
             }
         }
@@ -1359,7 +1370,7 @@ public:
         p.type = type;
         p.selector.assign(selector, selector + len + 1);
         memcpy(&p.clsid, clsid, sizeof(GUID));
-        preferred_plugins.push_back(std::move(p));
+        prefs.push_back(std::move(p));
         return S_OK;
     }
     HRESULT WINAPI IsDisabled(DWORD type, const GUID *clsid) override
@@ -1368,8 +1379,9 @@ public:
         if (!valid_plugin_type(type)) return E_INVALIDARG;
         GUID g;
         memcpy(&g, clsid, sizeof g);
+        if (!__atomic_load_n(&disabled_plugin_count, __ATOMIC_ACQUIRE)) return MF_E_NOT_FOUND;
         tt::ScopedLock l(plugin_lock);
-        for (const auto &e : disabled_plugins)
+        for (const auto &e : disabled_plugins())
             if (e.type == type && guid_eq(e.clsid, g)) return S_OK;
         return MF_E_NOT_FOUND;
     }
@@ -1379,7 +1391,7 @@ public:
         if (!valid_plugin_type(type)) return E_INVALIDARG;
         tt::ScopedLock l(plugin_lock);
         DWORD cur = 0;
-        for (const auto &e : disabled_plugins) {
+        for (const auto &e : disabled_plugins()) {
             if (e.type != type) continue;
             if (cur++ == index) {
                 memcpy(clsid, &e.clsid, sizeof(GUID));
@@ -1395,13 +1407,20 @@ public:
         GUID g;
         memcpy(&g, clsid, sizeof g);
         tt::ScopedLock l(plugin_lock);
-        for (size_t i = 0; i < disabled_plugins.size(); i++) {
-            if (disabled_plugins[i].type == type && guid_eq(disabled_plugins[i].clsid, g)) {
-                if (!disable) disabled_plugins.erase(disabled_plugins.begin() + (ptrdiff_t)i);
+        auto &dis = disabled_plugins();
+        for (size_t i = 0; i < dis.size(); i++) {
+            if (dis[i].type == type && guid_eq(dis[i].clsid, g)) {
+                if (!disable) {
+                    dis.erase(dis.begin() + (ptrdiff_t)i);
+                    __atomic_store_n(&disabled_plugin_count, dis.size(), __ATOMIC_RELEASE);
+                }
                 return S_OK;
             }
         }
-        if (disable) disabled_plugins.push_back({ type, g });
+        if (disable) {
+            dis.push_back({ type, g });
+            __atomic_store_n(&disabled_plugin_count, dis.size(), __ATOMIC_RELEASE);
+        }
         return S_OK;
     }
 };
@@ -1409,8 +1428,9 @@ public:
 
 bool tt_mf_plugin_is_disabled(DWORD plugin_type, const GUID &clsid)
 {
+    if (!__atomic_load_n(&disabled_plugin_count, __ATOMIC_ACQUIRE)) return false;
     tt::ScopedLock l(plugin_lock);
-    for (const auto &e : disabled_plugins)
+    for (const auto &e : disabled_plugins())
         if (e.type == plugin_type && guid_eq(e.clsid, clsid)) return true;
     return false;
 }
