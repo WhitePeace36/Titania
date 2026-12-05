@@ -49,10 +49,11 @@ struct NPI_MODULEID_ {
     ULONG Type;          /* MIT_GUID = 1, MIT_IF_LUID = 2 */
     union {
         IP_GUID Guid;
-        ULONG64 IfLuid;
+        struct { DWORD LowPart; LONG HighPart; } IfLuid;
     };
 };
-static_assert(sizeof(NPI_MODULEID_) == 24 && offsetof(NPI_MODULEID_, Type) == 4 && offsetof(NPI_MODULEID_, Guid) == 8,
+static_assert(sizeof(NPI_MODULEID_) == 24 && alignof(NPI_MODULEID_) == 4 &&
+              offsetof(NPI_MODULEID_, Type) == 4 && offsetof(NPI_MODULEID_, Guid) == 8,
               "NPI_MODULEID layout");
 
 constexpr IP_GUID make_ms_npi_guid(uint32_t d1)
@@ -737,7 +738,7 @@ struct table_spec {
 
 bool lookup_spec(uint32_t mod, UINT table, table_spec *sp)
 {
-    memset(sp, 0, sizeof *sp);
+    *sp = {};
     switch (mod) {
     case tt_net::NSI_MOD_NDIS:
         if (table == NSI_NDIS_IFINFO_TABLE) {
@@ -918,7 +919,7 @@ DWORD do_enumerate(uint32_t mod, UINT table, const table_spec &sp,
         all.insert(all.end(), v6.begin(), v6.end());
         for (const conn &c : all) {
             if (table == NSI_TCP_LISTEN_TABLE && c.state != 2 /* LISTEN */) continue;
-            if (table == NSI_TCP_ESTAB_TABLE && c.state != 5 /* ESTAB */) continue;
+            if (table == NSI_TCP_ESTAB_TABLE && c.state == 2 /* LISTEN */) continue;
             if (n < cap) {
                 NSI_TCP_CONN_KEY k; NSI_TCP_CONN_DYN d; NSI_TCP_CONN_STAT s;
                 fill_tcp_conn(c, key_sz ? &k : nullptr, dyn_sz ? &d : nullptr, stat_sz ? &s : nullptr);
@@ -1212,6 +1213,10 @@ static WINAPI DWORD tt_NsiAllocateAndGetTable(
     DWORD *count, DWORD unk2)
 {
     (void)unk2;
+    if (key_data) *key_data = nullptr;
+    if (rw_data) *rw_data = nullptr;
+    if (dynamic_data) *dynamic_data = nullptr;
+    if (static_data) *static_data = nullptr;
     if (!module || !count) return NSI_ERR_INVALID_PARAM;
     if ((key_size && !key_data) || (rw_size && !rw_data) ||
         (dynamic_size && !dynamic_data) || (static_size && !static_data))
@@ -1315,7 +1320,7 @@ static WINAPI DWORD tt_NsiGetParameterEx(NSI_GET_PARAM_EX *params)
 
 static WINAPI DWORD tt_NsiGetParameter(
     DWORD unk, const NPI_MODULEID_ *module, DWORD table,
-    const void *key, DWORD key_size, DWORD param_type,
+    const void *key, DWORD key_size, ULONG_PTR param_type,
     void *data, DWORD data_size, DWORD data_offset)
 {
     if (!module) return NSI_ERR_INVALID_PARAM;
@@ -1336,7 +1341,9 @@ static WINAPI DWORD tt_NsiRequestChangeNotificationEx(NSI_REQ_NOTIF_EX *params)
 {
     if (!params || !params->module) return NSI_ERR_INVALID_PARAM;
     uint32_t mod = identify_module(params->module);
-    if (!mod || params->table > 0xFFFFFFFFu) return NSI_ERR_INVALID_PARAM;
+    table_spec sp;
+    if (!mod || params->table > 0xFFFFFFFFu || !lookup_spec(mod, (UINT)params->table, &sp))
+        return NSI_ERR_INVALID_PARAM;
     return tt_net::nsi_request_change(mod, (uint32_t)params->table, params->ovr, params->handle);
 }
 
