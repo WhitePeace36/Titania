@@ -172,14 +172,33 @@ bool tt_loader::in_system_dir(const char *unix_path)
 }
 static bool relay_lookup(const void *addr, const char **dll, void **target);
 static bool addr_in_titania(const void *p);
-static void *builtin_module_base_by_dll(const char *dll)
+static tt_module *builtin_exact_or_family_locked(const char *lname)
+{
+    if (tt_module *m = builtin_by_lname_locked(lname)) return m;
+    /* xinput exports live in TT_EXPORTS("xinput", ...) while loaded modules are xinput1_4.dll etc. */
+    if (!strcmp(lname, "xinput")) {
+        char have[64];
+        TT_FOR_EACH_MODULE(m) {
+            if (!m->builtin) continue;
+            base_name_lower(m->name, have, sizeof have, true);
+            if (!strncmp(have, "xinput", 6)) return m;
+        }
+    }
+    /* Table name is itself a builtin_group (e.g. "d3dcompiler" for d3dcompiler_47.dll) */
+    if (!builtin_group(lname, false)) {
+        TT_FOR_EACH_MODULE(m)
+            if (m->builtin && m->builtin_group && !strcmp(m->builtin_group, lname))
+                return m;
+    }
+    return NULL;
+}
+static void *builtin_module_base_by_dll_locked(const char *dll)
 {
     if (!dll || !dll[0]) return NULL;
     char lname[64];
     base_name_lower(dll, lname, sizeof lname, true);
+    if (tt_module *m = builtin_exact_or_family_locked(lname)) return m->base;
     const char *group = builtin_group(lname, false);
-    tt::ModListRead rd;
-    if (tt_module *m = builtin_by_lname_locked(lname)) return m->base;
     if (!group) return NULL;
     if (strcmp(group, lname)) {
         if (tt_module *m = builtin_by_lname_locked(group)) return m->base;
@@ -189,6 +208,52 @@ static void *builtin_module_base_by_dll(const char *dll)
         if (m->builtin && m->builtin_group && !strcmp(m->builtin_group, group))
             return m->base;
     return NULL;
+}
+static void *builtin_module_base_by_dll(const char *dll)
+{
+    tt::ModListRead rd;
+    return builtin_module_base_by_dll_locked(dll);
+}
+static int builtin_dll_priority(const char *dll)
+{
+    if (!strcmp(dll, "ntdll")) return 4;
+    if (!strcmp(dll, "kernel32") || !strcmp(dll, "user32") || !strcmp(dll, "gdi32") || !strcmp(dll, "msvcrt")) return 3;
+    if (!strcmp(dll, "win32u")) return 1;
+    return 2;
+}
+/* Resolve a Titania builtin export address against currently loaded builtin modules under ModListRead:
+ * prefer any matching export table whose exact module (or family/group-name table like xinput/d3dcompiler)
+ * is loaded, ordered ntdll > core > other > win32u; otherwise fall back to group resolution. */
+static void *builtin_base_by_addr(const void *addr)
+{
+    if (!addr) return NULL;
+    tt::ModListRead rd;
+    void *loaded_base = NULL;
+    int loaded_pri = 0;
+    const char *unloaded_dll = NULL;
+    int unloaded_pri = 0;
+    for (tt_export_table *t = export_tables; t; t = t->next) {
+        if (loaded_pri == 3 && strcmp(t->dll, "ntdll")) continue;
+        bool is_w32 = !strcmp(t->dll, "win32u");
+        int pri = builtin_dll_priority(t->dll);
+        if (loaded_pri && pri <= loaded_pri) continue;
+        size_t count = is_w32 ? __atomic_load_n(&t->count, __ATOMIC_ACQUIRE) : t->count;
+        bool matched = false;
+        for (size_t i = 0; i < count; i++) {
+            if (t->exports[i].fn == addr && !hidden_export(t->exports[i].name)) { matched = true; break; }
+        }
+        if (!matched) continue;
+        if (tt_module *m = builtin_exact_or_family_locked(t->dll)) {
+            loaded_base = m->base;
+            loaded_pri = pri;
+            if (pri == 4) return loaded_base;
+        } else if (pri > unloaded_pri) {
+            unloaded_dll = t->dll;
+            unloaded_pri = pri;
+        }
+    }
+    if (loaded_base) return loaded_base;
+    return unloaded_dll ? builtin_module_base_by_dll_locked(unloaded_dll) : NULL;
 }
 void *tt_loader::module_base_by_addr(const void *addr)
 {
@@ -203,10 +268,10 @@ void *tt_loader::module_base_by_addr(const void *addr)
     void *target = NULL;
     if (relay_lookup(addr, &dll, &target)) {
         if (void *b = builtin_module_base_by_dll(dll)) return b;
-        return target ? builtin_module_base_by_dll(builtin_dll_by_addr(target)) : NULL;
+        return target ? builtin_base_by_addr(target) : NULL;
     }
     if (addr_in_titania(addr))
-        return builtin_module_base_by_dll(builtin_dll_by_addr(addr));
+        return builtin_base_by_addr(addr);
     return NULL;
 }
 
@@ -1614,18 +1679,31 @@ static bool in_relay_pool(const void *a, uintptr_t *off)
         if ((uintptr_t)a - relay_pools[i].at < relay_pools[i].n) { *off = (uintptr_t)a - relay_pools[i].at; return true; }
     return false;
 }
+static void relay_cache_add(relay_entry e)
+{
+    if (relay_cache.empty() || (uintptr_t)relay_cache.back().tramp < (uintptr_t)e.tramp) {
+        relay_cache.push_back(e);
+        return;
+    }
+    auto it = std::lower_bound(relay_cache.begin(), relay_cache.end(), (uintptr_t)e.tramp,
+        [](const relay_entry &a, uintptr_t k) { return (uintptr_t)a.tramp < k; });
+    relay_cache.insert(it, e);
+}
 static bool relay_lookup(const void *addr, const char **dll, void **target)
 {
     uintptr_t off;
     if (!in_relay_pool(addr, &off)) return false;
     tt::ScopedLock l(relay_lock);
     uintptr_t a = (uintptr_t)addr;
-    for (const relay_entry &e : relay_cache)
-        if (a - (uintptr_t)e.tramp < e.size) {
-            *dll = e.dll;
-            *target = e.target;
-            return true;
-        }
+    auto it = std::upper_bound(relay_cache.begin(), relay_cache.end(), a,
+        [](uintptr_t k, const relay_entry &e) { return k < (uintptr_t)e.tramp; });
+    if (it == relay_cache.begin()) return false;
+    --it;
+    if (a - (uintptr_t)it->tramp < it->size) {
+        *dll = it->dll;
+        *target = it->target;
+        return true;
+    }
     return false;
 }
 /* TITANIA_RELAY=count: a call counter per function instead of the ring; tt_relay_counts_dump
@@ -1659,7 +1737,7 @@ static void *relay_count_wrap(void *target, const char *dll, const char *name, W
     *c++ = 0xF0; *c++ = 0x83; *c++ = 0x15; imm32(lo + 4); *c++ = 0;             /* lock adc dword [counter+4], 0 */
     *c++ = 0xE9; imm32((uint32_t)((uintptr_t)target - ((uintptr_t)c + 4)));     /* jmp target */
 #endif
-    relay_cache.push_back(relay_entry{ target, t, relay_intern(dll), 32 });
+    relay_cache_add(relay_entry{ target, t, relay_intern(dll), 32 });
     return t;
 }
 void tt_relay_counts_dump(void)
@@ -1756,7 +1834,7 @@ static void *relay_wrap(void *target, const char *dll, const char *name, WORD or
     *c++ = 0xC7; *c++ = 0x04; *c++ = 0x85; imm32(ring + 8); imm32((uint32_t)(uintptr_t)n);   /* mov [eax*4+names], name */
     *c++ = 0x59; *c++ = 0x58;                                                   /* pop ecx; pop eax */
     *c++ = 0xE9; imm32((uint32_t)((uintptr_t)target - ((uintptr_t)c + 4)));     /* jmp target */
-    relay_cache.push_back(relay_entry{ target, t, relay_intern(dll), 80 });
+    relay_cache_add(relay_entry{ target, t, relay_intern(dll), 80 });
     return t;
 #endif
     auto imm64 = [&](uint64_t v) { memcpy(c, &v, 8); c += 8; };
@@ -1771,7 +1849,7 @@ static void *relay_wrap(void *target, const char *dll, const char *name, WORD or
     *c++ = 0x4D; *c++ = 0x89; *c++ = 0x54; *c++ = 0xC3; *c++ = 0x08;             /* mov [r11 + rax*8 + 8], r10 */
     *c++ = 0x49; *c++ = 0xBB; imm64((uint64_t)(uintptr_t)target);               /* mov r11, target */
     *c++ = 0x41; *c++ = 0xFF; *c++ = 0xE3;                                       /* jmp r11 */
-    relay_cache.push_back(relay_entry{ target, t, relay_intern(dll), 80 });
+    relay_cache_add(relay_entry{ target, t, relay_intern(dll), 80 });
     return t;
 }
 /* TITANIA_RELAY=1 for ntdll's system call table (syscall.cpp stubs_init): the stubs' builtins through the relay */

@@ -104,7 +104,6 @@ namespace tt_loader {
 /* defined in one file of the loader.cpp group and used by the others */
 bool apiset_newer_than_reported(const char *lname);
 void base_name_lower(const char *in, char *out, size_t outsz, bool strip_ext);
-const char *builtin_dll_by_addr(const void *addr);
 const char *builtin_group(const char *lname /* lowercase, no .dll */, bool present = true);
 BOOL call_dllmain(tt_module *m, DWORD reason, void *reserved);
 void call_tls_callbacks(tt_module *m, DWORD reason);

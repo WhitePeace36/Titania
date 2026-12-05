@@ -53,11 +53,15 @@ static WINAPI NTSTATUS tt_LdrAddRefDll(ULONG flags, HMODULE h)
     HMODULE out;
     return gmh(4 /* FROM_ADDRESS */ | (flags & 1 ? 1 /* PIN */ : 0), h, &out) ? ST_SUCCESS : ST_DLL_NOT_FOUND;
 }
+namespace tt_loader { void *module_base_by_addr(const void *addr); }   /* loader.cpp */
 static WINAPI NTSTATUS tt_LdrFindEntryForAddress(const void *addr, LDR_DATA_TABLE_ENTRY **out)
 {
     if (!out) return ST_ACCESS_VIOLATION;
+    /* Resolve outside ModListRead: module_base_by_addr may take relay_lock for TITANIA_RELAY trampolines. */
+    void *base = tt_loader::module_base_by_addr(addr);
+    if (!base) return ST_NO_MORE_ENTRIES;
     tt::ModListRead rd;
-    tt_module *m = tt_find_module_by_addr(addr);
+    tt_module *m = tt_find_module_by_addr(base);
     if (!m || !m->ldr) return ST_NO_MORE_ENTRIES;
     *out = m->ldr;
     return ST_SUCCESS;
