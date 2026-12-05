@@ -41,6 +41,8 @@ enum {
     SL_ID_APPLICATION_ = 0,
     SL_ID_PRODUCT_SKU_ = 1,
     SL_ID_LICENSE_FILE_= 2,
+    SL_ID_LICENSE_     = 3,
+    SL_ID_PKEY_        = 4,
     SL_ID_LAST_        = 8,
 };
 
@@ -160,19 +162,23 @@ static void test_slc_sppc(void *bad)
     CHECK(pSLOpen && pSLClose && pSLGetWinInfo && pSLGetWinInfoDW && pSLGetPolInfo && pSLGetPolInfoDW);
     CHECK(pSLGetLicStatus && pSLGetAppInfo && pSLGetSkuInfo && pSLGetSLIDList);
     CHECK(pSppcOpen && pSppcClose && pSppcLicStatus && pSppcPersist);
-    if (!pSLOpen || !pSLClose || !pSLGetWinInfo || !pSLGetWinInfoDW || !pSLGetLicStatus ||
-        !pSLGetAppInfo || !pSLGetSkuInfo || !pSLGetSLIDList || !pSppcClose || !pSppcLicStatus || !pSppcPersist)
+    if (!pSLOpen || !pSLClose || !pSLGetWinInfo || !pSLGetWinInfoDW || !pSLGetPolInfo || !pSLGetPolInfoDW ||
+        !pSLGetLicStatus || !pSLGetAppInfo || !pSLGetSkuInfo || !pSLGetSLIDList ||
+        !pSppcOpen || !pSppcClose || !pSppcLicStatus || !pSppcPersist)
         return;
 
-    /* Handle open/close & validation */
+    /* Handle open/close & validation (including cross-DLL sppc!SLOpen -> slc!SLClose) */
     CHECK(pSLOpen(NULL) == E_INVALIDARG);
     CHECK(pSLOpen((HSLC *)bad) == E_POINTER);
     CHECK(pSLClose(NULL) == E_INVALIDARG);
     CHECK(pSLClose((HSLC)(uintptr_t)0xdeadbeef) == E_INVALIDARG);
 
-    HSLC h1 = NULL, h2 = NULL;
+    HSLC h1 = NULL, h2 = NULL, h3 = NULL;
     CHECK(pSLOpen(&h1) == S_OK && h1 != NULL);
     CHECK(pSLOpen(&h2) == S_OK && h2 != NULL && h2 != h1);
+    CHECK(pSppcOpen(&h3) == S_OK && h3 != NULL && h3 != h1 && h3 != h2);
+    CHECK(pSLClose(h3) == S_OK);
+    CHECK(pSppcClose(h3) == E_INVALIDARG); /* double close across DLLs */
     CHECK(pSLClose(h2) == S_OK);
     CHECK(pSLClose(h2) == E_INVALIDARG); /* double close */
 
@@ -238,6 +244,62 @@ static void test_slc_sppc(void *bad)
     CHECK(pSLGetWinInfo(L"Kernel-ProductInfo", (DWORD *)bad, &cb, &pb) == E_POINTER);
     CHECK(pSLGetWinInfo(L"Kernel-ProductInfo", &dtype, (UINT *)bad, &pb) == E_POINTER);
     CHECK(pSLGetWinInfo(L"Kernel-ProductInfo", &dtype, &cb, (BYTE **)bad) == E_POINTER);
+
+    /* NtQueryLicenseValue (ProductPolicy registry blob) delegation takes precedence over defaults */
+    {
+        BYTE blob[512] = { 0 };
+        size_t o = 20;
+        DWORD custom_dw = 0x12345678u, override_dw = 0x42u;
+        const WCHAR custom_sz[] = L"CustomPolicy";
+        struct { const WCHAR *name; ULONG type; const void *data; USHORT size; } ents[3] = {
+            { L"Titania-Test-Override-DW", REG_DWORD, &custom_dw, 4 },
+            { L"Titania-Test-Override-SZ", REG_SZ, custom_sz, (USHORT)sizeof(custom_sz) },
+            { L"Kernel-ProductInfo",       REG_DWORD, &override_dw, 4 },
+        };
+        for (int i = 0; i < 3; i++) {
+            USHORT cbn = (USHORT)(wcslen(ents[i].name) * 2);
+            USHORT rec = (USHORT)((16 + cbn + ents[i].size + 3) & ~3);
+            memcpy(blob + o, &rec, 2);
+            memcpy(blob + o + 2, &cbn, 2);
+            memcpy(blob + o + 4, &ents[i].type, 2);
+            memcpy(blob + o + 6, &ents[i].size, 2);
+            memcpy(blob + o + 16, ents[i].name, cbn);
+            memcpy(blob + o + 16 + cbn, ents[i].data, ents[i].size);
+            o += rec;
+        }
+        DWORD values = (DWORD)(o - 20), total = (DWORD)o + 4, endsz = 4;
+        memcpy(blob, &total, 4);
+        memcpy(blob + 4, &values, 4);
+        memcpy(blob + 8, &endsz, 4);
+        memcpy(blob + o, "\x45\x45\x45\x45", 4);
+
+        HKEY hk = NULL;
+        CHECK(RegCreateKeyExA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\ProductOptions",
+                              0, NULL, 0, KEY_ALL_ACCESS, NULL, &hk, NULL) == ERROR_SUCCESS);
+        if (hk) {
+            BYTE saved[4096];
+            DWORD saved_sz = sizeof(saved), saved_type = 0;
+            BOOL had = (RegQueryValueExA(hk, "ProductPolicy", NULL, &saved_type, saved, &saved_sz) == ERROR_SUCCESS);
+            CHECK(RegSetValueExA(hk, "ProductPolicy", 0, REG_BINARY, blob, total) == ERROR_SUCCESS);
+
+            dw = 0;
+            CHECK(pSLGetWinInfoDW(L"Titania-Test-Override-DW", &dw) == S_OK && dw == 0x12345678u);
+            dw = 0;
+            CHECK(pSLGetWinInfoDW(L"Kernel-ProductInfo", &dw) == S_OK && dw == 0x42u);
+            pb = NULL; cb = 0; dtype = 0;
+            CHECK(pSLGetWinInfo(L"Titania-Test-Override-SZ", &dtype, &cb, &pb) == S_OK);
+            CHECK(dtype == SL_DATA_SZ_ && cb == sizeof(custom_sz) && pb != NULL && wcscmp((const WCHAR *)pb, custom_sz) == 0);
+            if (pb) CHECK(LocalFree(pb) == NULL);
+
+            if (had) RegSetValueExA(hk, "ProductPolicy", 0, saved_type, saved, saved_sz);
+            else     RegDeleteValueA(hk, "ProductPolicy");
+            RegCloseKey(hk);
+
+            /* Confirm default table applies again after restoring ProductPolicy */
+            dw = 0;
+            CHECK(pSLGetWinInfoDW(L"Kernel-ProductInfo", &dw) == S_OK && dw == 0x30u);
+        }
+    }
 
     /* SLGetPolicyInformation / SLGetPolicyInformationDWORD handle checks */
     CHECK(pSLGetPolInfoDW(h1, L"Kernel-ProductInfo", &dw) == S_OK && dw == 0x30u);
@@ -343,6 +405,10 @@ static void test_slc_sppc(void *bad)
 
     CHECK(pSLGetSLIDList(h1, SL_ID_APPLICATION_, &UNKNOWN_GUID_, SL_ID_PRODUCT_SKU_, &nids, &ids) == SL_E_VALUE_NOT_FOUND_);
     CHECK(pSLGetSLIDList(h1, SL_ID_APPLICATION_, NULL, SL_ID_LICENSE_FILE_, &nids, &ids) == SL_E_VALUE_NOT_FOUND_);
+    /* Unsupported eQueryIdType must not match even when pQueryId is NULL or GUID_NULL */
+    const GUID null_guid = { 0 };
+    CHECK(pSLGetSLIDList(h1, SL_ID_PKEY_, NULL, SL_ID_APPLICATION_, &nids, &ids) == SL_E_VALUE_NOT_FOUND_);
+    CHECK(pSLGetSLIDList(h1, SL_ID_PKEY_, &null_guid, SL_ID_PRODUCT_SKU_, &nids, &ids) == SL_E_VALUE_NOT_FOUND_);
     CHECK(pSLGetSLIDList(h1, SL_ID_LAST_, NULL, SL_ID_APPLICATION_, &nids, &ids) == E_INVALIDARG);
     CHECK(pSLGetSLIDList(h1, SL_ID_APPLICATION_, NULL, SL_ID_LAST_, &nids, &ids) == E_INVALIDARG);
     CHECK(pSLGetSLIDList(h2, SL_ID_APPLICATION_, NULL, SL_ID_APPLICATION_, &nids, &ids) == E_INVALIDARG);
@@ -467,9 +533,59 @@ static void test_amsi(void *bad)
     memcpy(&got_r, ures + 1, sizeof(AMSI_RESULT_));
     CHECK(got_r == AMSI_RESULT_NOT_DETECTED_);
 
-    /* Cross-context session mismatch must fail */
+    /* Large script > 32 KB (> 20,000 WCHARs) must succeed without hitting a 16K cap (H2) */
+    {
+        const size_t nchars = 24000;
+        WCHAR *big_str = (WCHAR *)VirtualAlloc(NULL, (nchars + 1) * sizeof(WCHAR), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(big_str != NULL);
+        if (big_str) {
+            for (size_t i = 0; i < nchars; i++) big_str[i] = L'A';
+            big_str[nchars] = 0;
+            res = 0xdeadbeef;
+            CHECK(api.scan_str(c1, big_str, L"large.ps1", s1, &res) == S_OK && res == AMSI_RESULT_NOT_DETECTED_);
+            VirtualFree(big_str, 0, MEM_RELEASE);
+        }
+    }
+
+    /* Odd-aligned string spanning into a PAGE_NOACCESS guard page must fail safely with E_POINTER */
+    {
+        BYTE *pages = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(pages != NULL);
+        if (pages) {
+            DWORD oldp = 0;
+            CHECK(VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &oldp));
+            /* Unterminated string ending with a 2-byte WCHAR split across offset 4095 / 4096 */
+            memset(pages + 4080, 'X', 16);
+            CHECK(api.scan_str(c1, (LPCWSTR)(pages + 4081), NULL, s1, &res) == E_POINTER);
+            /* Terminated odd-aligned string fitting entirely before offset 4096 succeeds */
+            pages[4093] = 0;
+            pages[4094] = 0;
+            res = 0xdeadbeef;
+            CHECK(api.scan_str(c1, (LPCWSTR)(pages + 4081), NULL, s1, &res) == S_OK && res == AMSI_RESULT_NOT_DETECTED_);
+            VirtualFree(pages, 0, MEM_RELEASE);
+        }
+    }
+
+    /* Large buffer (2 MB) & address wrap-around safety (M3) */
+    {
+        const ULONG big_len = 2u * 1024u * 1024u;
+        void *big_buf = VirtualAlloc(NULL, big_len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(big_buf != NULL);
+        if (big_buf) {
+            res = 0xdeadbeef;
+            CHECK(api.scan_buf(c1, big_buf, big_len, L"big.bin", s1, &res) == S_OK && res == AMSI_RESULT_NOT_DETECTED_);
+            VirtualFree(big_buf, 0, MEM_RELEASE);
+        }
+        CHECK(IsBadReadPtr((const void *)(uintptr_t)-4, 8) == TRUE);
+        CHECK(api.scan_buf(c1, (void *)(uintptr_t)-4, 8, NULL, s1, &res) == E_POINTER);
+    }
+
+    /* Cross-context session mismatch must fail; closing s2 on c1 must leave s2 open on c2 */
     CHECK(api.scan_buf(c1, payload, sizeof(payload), NULL, s2, &res) == E_INVALIDARG);
     CHECK(api.scan_str(c2, L"x", NULL, s1, &res) == E_INVALIDARG);
+    api.close(c1, s2);
+    res = 0xdeadbeef;
+    CHECK(api.scan_buf(c2, payload, sizeof(payload), NULL, s2, &res) == S_OK && res == AMSI_RESULT_NOT_DETECTED_);
 
     /* Invalid/NULL/bad args on scan & notify */
     CHECK(api.scan_buf(NULL, payload, sizeof(payload), NULL, NULL, &res) == E_INVALIDARG);
@@ -526,7 +642,7 @@ static void test_amsi(void *bad)
     }
     for (int i = 0; i < 4; i++) {
         if (threads[i]) {
-            WaitForSingleObject(threads[i], 10000);
+            CHECK(WaitForSingleObject(threads[i], 10000) == WAIT_OBJECT_0);
             CloseHandle(threads[i]);
             CHECK(args[i].err == 0);
         }
@@ -605,12 +721,22 @@ static void test_wldp(void *bad)
     CHECK(pQueryTrust(NULL, NULL, 0) == E_INVALIDARG);
     CHECK(pQueryTrust(NULL, code_img, 0) == E_INVALIDARG);
     CHECK(pQueryTrust(NULL, bad, 64) == E_POINTER);
+    CHECK(pQueryTrust(NULL, (PVOID)(uintptr_t)-4, 8) == E_POINTER);
     CHECK(pQueryTrust(INVALID_HANDLE_VALUE, NULL, 0) == E_INVALIDARG);
     CHECK(pQueryTrust((HANDLE)(uintptr_t)0xbad1234, NULL, 0) == HRESULT_INVALID_HANDLE_);
 
     CHECK(pSetTrust(NULL) == E_INVALIDARG);
     CHECK(pSetTrust(INVALID_HANDLE_VALUE) == E_INVALIDARG);
     CHECK(pSetTrust((HANDLE)(uintptr_t)0xbad1234) == HRESULT_INVALID_HANDLE_);
+
+    /* Non-file kernel handle (event) must be rejected with HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE) */
+    HANDLE hev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(hev != NULL);
+    if (hev) {
+        CHECK(pQueryTrust(hev, NULL, 0) == HRESULT_INVALID_HANDLE_);
+        CHECK(pSetTrust(hev) == HRESULT_INVALID_HANDLE_);
+        CloseHandle(hev);
+    }
 
     /* Open a real temp file handle to validate file-handle trust checks */
     WCHAR tmp_dir[MAX_PATH], tmp_file[MAX_PATH];
@@ -699,13 +825,15 @@ static void test_apphelp(void *bad)
     SetLastError(0);
     CHECK(pCheckShell(&WINDOWS_APP_ID_, FALSE, (ULONGLONG *)bad) == FALSE && GetLastError() == ERROR_NOACCESS);
 
-    /* SdbInitDatabase / SdbReleaseDatabase */
+    /* SdbInitDatabase / SdbReleaseDatabase (M1: HID_DATABASE_FULLPATH = 0x2) */
     HSDB_ db1 = pSdbInit(0x80030000u /* SDB_DATABASE_MAIN_SHIM */, NULL);
-    HSDB_ db2 = pSdbInit(0x10000000u /* HID_DATABASE_FULLPATH */, L"C:\\Windows\\AppPatch\\sysmain.sdb");
-    CHECK(db1 != NULL && db2 != NULL && db1 != db2);
+    HSDB_ db2 = pSdbInit(0x00000002u /* HID_DATABASE_FULLPATH */, L"C:\\Windows\\AppPatch\\sysmain.sdb");
+    HSDB_ db3 = pSdbInit(0x10000000u /* high database-type bit, not FULLPATH */, NULL);
+    CHECK(db1 != NULL && db2 != NULL && db3 != NULL && db1 != db2 && db1 != db3);
+    pSdbRelease(db3);
 
     SetLastError(0);
-    CHECK(pSdbInit(0x10000000u, NULL) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(pSdbInit(0x00000002u /* HID_DATABASE_FULLPATH */, NULL) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0);
     CHECK(pSdbInit(0, L"") == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0);
@@ -751,15 +879,52 @@ static void test_apphelp(void *bad)
     SetLastError(0);
     CHECK(pSdbMatch(db1, L"C:\\test.exe", NULL, NULL, 0, (SDBQUERYRESULT_ *)bad) == FALSE && GetLastError() == ERROR_NOACCESS);
 
-    /* SdbGetAppPatchDir */
+    /* SdbGetAppPatchDir (H1 + L1 + L4 edge cases) */
     WCHAR patch_dir[64];
     memset(patch_dir, 0xAA, sizeof(patch_dir));
     pSdbPatchDir(db1, patch_dir, 64);
     CHECK(wcscmp(patch_dir, L"C:\\Windows\\AppPatch") == 0);
-    WCHAR tiny[5];
+
+    /* Exact fit (20 WCHARs = 19 chars + NUL) */
+    WCHAR exact_dir[20];
+    memset(exact_dir, 0xAA, sizeof(exact_dir));
+    pSdbPatchDir(NULL, exact_dir, 20);
+    CHECK(wcscmp(exact_dir, L"C:\\Windows\\AppPatch") == 0);
+
+    /* Short buffers (size <= 19) write empty string per MSDN/ReactOS */
+    WCHAR tiny[20];
+    memset(tiny, 0xAA, sizeof(tiny));
     pSdbPatchDir(NULL, tiny, 5);
-    CHECK(wcscmp(tiny, L"C:\\W") == 0);
-    pSdbPatchDir(NULL, (WCHAR *)bad, 16); /* must not crash */
+    CHECK(tiny[0] == 0);
+    memset(tiny, 0xAA, sizeof(tiny));
+    pSdbPatchDir(NULL, tiny, 19);
+    CHECK(tiny[0] == 0);
+    memset(tiny, 0xAA, sizeof(tiny));
+    pSdbPatchDir(NULL, tiny, 1);
+    CHECK(tiny[0] == 0 && tiny[1] == 0xAAAA);
+
+    /* size == 0 and invalid hsdb leave buffer untouched */
+    memset(tiny, 0x55, sizeof(tiny));
+    pSdbPatchDir(NULL, tiny, 0);
+    CHECK(tiny[0] == 0x5555);
+    pSdbPatchDir(db2 /* released */, tiny, 20);
+    CHECK(tiny[0] == 0x5555);
+
+    /* i386 overflow & over-probing regression (H1): size = 0x80000000u / 0x80000001u */
+    pSdbPatchDir(NULL, (WCHAR *)bad, 16);
+    pSdbPatchDir(NULL, (WCHAR *)bad, 0x80000000u);
+    pSdbPatchDir(NULL, (WCHAR *)bad, 0x80000001u);
+    memset(patch_dir, 0xAA, sizeof(patch_dir));
+    pSdbPatchDir(NULL, patch_dir, 0x80000000u);
+    CHECK(wcscmp(patch_dir, L"C:\\Windows\\AppPatch") == 0);
+
+    /* Unaligned path pointer */
+    BYTE upatch[64];
+    memset(upatch, 0xAA, sizeof(upatch));
+    pSdbPatchDir(NULL, (WCHAR *)(upatch + 1), 24);
+    WCHAR aligned_copy[24];
+    memcpy(aligned_copy, upatch + 1, sizeof(aligned_copy));
+    CHECK(wcscmp(aligned_copy, L"C:\\Windows\\AppPatch") == 0);
 
     pSdbRelease(db1);
     pSdbRelease(NULL);
@@ -788,15 +953,51 @@ static void test_apphelp(void *bad)
     memcpy(&f1, u_f1 + 1, sizeof(ULONG64));
     CHECK(reason == 0 && f1 == 0);
 
+    /* M2: INVALID_HANDLE_VALUE is the normal sentinel for "no file handle, evaluate by ApplicationName" */
+    reason = 0x99;
+    CHECK(pCheckRunAppEx(INVALID_HANDLE_VALUE, NULL, NULL, L"C:\\app.exe", NULL, 0,
+                         &reason, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == TRUE && reason == 0);
+
+    /* Real open FileHandle (with NULL ApplicationName, with path, with bad path, and after CloseHandle) */
+    {
+        WCHAR tmp_dir[MAX_PATH], tmp_file[MAX_PATH];
+        DWORD n = GetTempPathW(MAX_PATH, tmp_dir);
+        CHECK(n > 0 && GetTempFileNameW(tmp_dir, L"aph", 0, tmp_file) != 0);
+        HANDLE hf = CreateFileW(tmp_file, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        CHECK(hf != INVALID_HANDLE_VALUE);
+        if (hf != INVALID_HANDLE_VALUE) {
+            reason = 0x99;
+            CHECK(pCheckRunAppEx(hf, NULL, NULL, NULL, NULL, 0,
+                                 &reason, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == TRUE && reason == 0);
+            reason = 0x99;
+            CHECK(pCheckRunAppEx(hf, NULL, NULL, L"C:\\app.exe", NULL, 0,
+                                 &reason, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == TRUE && reason == 0);
+            SetLastError(0);
+            CHECK(pCheckRunAppEx(hf, NULL, NULL, (LPCWSTR)bad, NULL, 0,
+                                 NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == FALSE &&
+                  GetLastError() == ERROR_NOACCESS);
+            CloseHandle(hf);
+            SetLastError(0);
+            CHECK(pCheckRunAppEx(hf, NULL, NULL, NULL, NULL, 0,
+                                 NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == FALSE &&
+                  GetLastError() == ERROR_INVALID_HANDLE);
+        }
+    }
+
     /* Error cases for ApphelpCheckRunAppEx */
     SetLastError(0);
     CHECK(pCheckRunAppEx(NULL, NULL, NULL, NULL, NULL, 0,
                          &reason, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == FALSE &&
           GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0);
-    CHECK(pCheckRunAppEx(INVALID_HANDLE_VALUE, NULL, NULL, L"C:\\app.exe", NULL, 0,
+    CHECK(pCheckRunAppEx(INVALID_HANDLE_VALUE, NULL, NULL, NULL, NULL, 0,
                          NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == FALSE &&
-          GetLastError() == ERROR_INVALID_HANDLE);
+          GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    CHECK(pCheckRunAppEx(INVALID_HANDLE_VALUE, NULL, NULL, L"", NULL, 0,
+                         NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == FALSE &&
+          GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0);
     CHECK(pCheckRunAppEx((HANDLE)(uintptr_t)0xbad1234, NULL, NULL, NULL, NULL, 0,
                          NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == FALSE &&
@@ -822,6 +1023,33 @@ static void test_apphelp(void *bad)
     FreeLibrary(happ);
 }
 
+/* M4: Verify on-disk System32 stub PE images exist for all 5 DLLs */
+static void test_system32_stubs(void)
+{
+    WCHAR sysdir[MAX_PATH];
+    UINT n = GetSystemDirectoryW(sysdir, MAX_PATH);
+    CHECK(n > 0 && n < MAX_PATH - 32);
+    if (!n || n >= MAX_PATH - 32) return;
+
+    static const WCHAR *const dlls[] = { L"slc.dll", L"sppc.dll", L"amsi.dll", L"wldp.dll", L"apphelp.dll" };
+    for (size_t i = 0; i < sizeof(dlls) / sizeof(dlls[0]); i++) {
+        WCHAR full[MAX_PATH];
+        wcscpy(full, sysdir);
+        wcscat(full, L"\\");
+        wcscat(full, dlls[i]);
+        DWORD attr = GetFileAttributesW(full);
+        CHECK(attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY));
+        HANDLE hf = CreateFileW(full, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(hf != INVALID_HANDLE_VALUE);
+        if (hf != INVALID_HANDLE_VALUE) {
+            BYTE hdr[2] = { 0, 0 };
+            DWORD rd = 0;
+            CHECK(ReadFile(hf, hdr, 2, &rd, NULL) && rd == 2 && hdr[0] == 'M' && hdr[1] == 'Z');
+            CloseHandle(hf);
+        }
+    }
+}
+
 int main(void)
 {
     void *bad = bad_ptr_alloc();
@@ -832,6 +1060,7 @@ int main(void)
     test_amsi(bad);
     test_wldp(bad);
     test_apphelp(bad);
+    test_system32_stubs();
 
     VirtualFree(bad, 0, MEM_RELEASE);
 

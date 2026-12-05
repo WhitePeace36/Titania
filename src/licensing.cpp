@@ -28,26 +28,9 @@ bool read_guid(const void *p, GUID *out)
     return true;
 }
 
-bool write_u32(void *p, DWORD v)
-{
-    if (!p || !tt_mem_writable(p, sizeof(DWORD))) return false;
-    memcpy(p, &v, sizeof(DWORD));
-    return true;
-}
-
-bool write_u64(void *p, UINT64 v)
-{
-    if (!p || !tt_mem_writable(p, sizeof(UINT64))) return false;
-    memcpy(p, &v, sizeof(UINT64));
-    return true;
-}
-
-bool write_ptr(void *p, void *v)
-{
-    if (!p || !tt_mem_writable(p, sizeof(void *))) return false;
-    memcpy(p, &v, sizeof(void *));
-    return true;
-}
+void store_u32(void *p, DWORD v) { memcpy(p, &v, sizeof(DWORD)); }
+void store_u64(void *p, UINT64 v) { memcpy(p, &v, sizeof(UINT64)); }
+void store_ptr(void *p, void *v) { memcpy(p, &v, sizeof(void *)); }
 
 bool is_valid_file_handle(HANDLE h)
 {
@@ -61,25 +44,79 @@ bool is_valid_file_handle(HANDLE h)
     return ft != 0;
 }
 
-/* Safe, alignment-agnostic UTF-16LE string reader (probing page-by-page without faulting). */
+/* Safe, alignment-agnostic, zero-allocation UTF-16LE string probe (1 syscall per 4 KB page, no length cap). */
+bool probe_wstr(const WCHAR *s, bool *out_empty = nullptr)
+{
+    if (!s) return false;
+    const uint8_t *p = (const uint8_t *)s;
+    bool first = true;
+    uintptr_t last_probed_page = 0;
+    bool has_probed = false;
+    for (;;) {
+        uintptr_t addr = (uintptr_t)p;
+        size_t page_rem = 4096 - (addr & 4095);
+        size_t bytes = page_rem >= 2 ? (page_rem & ~(size_t)1) : 2;
+        uintptr_t end_byte = addr + bytes - 1;
+        if (end_byte < addr) return false;
+        uintptr_t p0 = addr & ~(uintptr_t)4095;
+        uintptr_t p1 = end_byte & ~(uintptr_t)4095;
+        if (!has_probed || p0 != last_probed_page) {
+            if (!tt_mem_readable((const void *)addr, 1)) return false;
+            last_probed_page = p0;
+            has_probed = true;
+        }
+        if (p1 != p0) {
+            if (!tt_mem_readable((const void *)p1, 1)) return false;
+            last_probed_page = p1;
+        }
+        for (size_t i = 0; i < bytes; i += 2) {
+            char16_t ch;
+            memcpy(&ch, p + i, 2);
+            if (ch == 0) {
+                if (out_empty) *out_empty = first;
+                return true;
+            }
+            first = false;
+        }
+        if (addr + bytes < addr) return false;
+        p += bytes;
+    }
+}
+
+/* Safe, alignment-agnostic UTF-16LE string reader (probing 1 byte per 4 KB page without faulting). */
 bool read_wstr(const WCHAR *s, std::u16string &out, size_t max_chars = 16384)
 {
     out.clear();
     if (!s) return false;
     const uint8_t *p = (const uint8_t *)s;
+    uintptr_t last_probed_page = 0;
+    bool has_probed = false;
     while (out.size() < max_chars) {
         uintptr_t addr = (uintptr_t)p;
         size_t page_rem = 4096 - (addr & 4095);
         size_t bytes = page_rem >= 2 ? (page_rem & ~(size_t)1) : 2;
         size_t cap_bytes = (max_chars - out.size()) * 2;
         if (bytes > cap_bytes) bytes = cap_bytes;
-        if (!tt_mem_readable(p, bytes)) return false;
+        uintptr_t end_byte = addr + bytes - 1;
+        if (end_byte < addr) return false;
+        uintptr_t p0 = addr & ~(uintptr_t)4095;
+        uintptr_t p1 = end_byte & ~(uintptr_t)4095;
+        if (!has_probed || p0 != last_probed_page) {
+            if (!tt_mem_readable((const void *)addr, 1)) return false;
+            last_probed_page = p0;
+            has_probed = true;
+        }
+        if (p1 != p0) {
+            if (!tt_mem_readable((const void *)p1, 1)) return false;
+            last_probed_page = p1;
+        }
         for (size_t i = 0; i < bytes; i += 2) {
             char16_t ch;
             memcpy(&ch, p + i, 2);
             if (ch == 0) return true;
             out.push_back(ch);
         }
+        if (addr + bytes < addr) return false;
         p += bytes;
     }
     return false;
@@ -156,7 +193,6 @@ static_assert(offsetof(SL_LICENSING_STATUS, dwTotalGraceDays) == 24);
 static_assert(offsetof(SL_LICENSING_STATUS, hrReason) == 28);
 static_assert(offsetof(SL_LICENSING_STATUS, qwValidityExpiration) == 32);
 
-constexpr HRESULT SL_E_RIGHT_NOT_CONSUMED        = (HRESULT)0xC004F002;
 constexpr HRESULT SL_E_VALUE_NOT_FOUND           = (HRESULT)0xC004F012;
 constexpr HRESULT SL_E_RIGHT_NOT_GRANTED         = (HRESULT)0xC004F013;
 constexpr HRESULT SL_E_DATATYPE_MISMATCHED       = (HRESULT)0xC004F01E;
@@ -179,15 +215,16 @@ bool sl_valid_handle(HSLC h)
     return ok;
 }
 
-/* Helper to allocate a LocalAlloc buffer (freed by caller via LocalFree) and copy payload. */
+/* Helper to allocate a LocalAlloc buffer (freed by caller via LocalFree) and copy payload.
+ * Callers must validate peDataType/pcbValue/ppbValue with tt_mem_writable upfront. */
 HRESULT sl_return_blob(SLDATATYPE type, const void *data, UINT size, SLDATATYPE *peDataType, UINT *pcbValue, BYTE **ppbValue)
 {
     BYTE *buf = (BYTE *)tt_local_alloc(size ? size : 1, false);
     if (!buf) return E_OUTOFMEMORY;
     if (size) memcpy(buf, data, size);
-    if (peDataType) write_u32(peDataType, (DWORD)type);
-    write_u32(pcbValue, size);
-    write_ptr(ppbValue, buf);
+    if (peDataType) store_u32(peDataType, (DWORD)type);
+    store_u32(pcbValue, size);
+    store_ptr(ppbValue, buf);
     return S_OK;
 }
 
@@ -307,7 +344,7 @@ static WINAPI HRESULT tt_SLOpen(HSLC *phSLC)
     }
     pthread_mutex_unlock(&sl_lock);
     if (!token) return E_OUTOFMEMORY;
-    write_ptr(phSLC, (HSLC)token);
+    store_ptr(phSLC, (HSLC)token);
     TT_TRACE("slc: SLOpen -> %p\n", (void *)token);
     return S_OK;
 }
@@ -356,7 +393,7 @@ static WINAPI HRESULT tt_SLGetWindowsInformationDWORD(LPCWSTR pwszValueName, DWO
 
     DWORD val = 0;
     memcpy(&val, data.data(), sizeof(val));
-    write_u32(pdwValue, val);
+    store_u32(pdwValue, val);
     return S_OK;
 }
 
@@ -390,10 +427,7 @@ static WINAPI HRESULT tt_SLGetLicensingStatusInformation(HSLC hSLC, const SLID *
         if (!read_guid(pProductSkuId, &sku_id)) return E_POINTER;
         has_sku = !is_null_guid(sku_id);
     }
-    if (pwszRightName) {
-        std::u16string right_name;
-        if (!read_wstr(pwszRightName, right_name)) return E_POINTER;
-    }
+    if (pwszRightName && !probe_wstr(pwszRightName)) return E_POINTER;
 
     if ((has_app && !(app_id == WINDOWS_APP_ID)) || (has_sku && !(sku_id == WINDOWS_PRO_SKU_ID)))
         return SL_E_VALUE_NOT_FOUND;
@@ -407,8 +441,8 @@ static WINAPI HRESULT tt_SLGetLicensingStatusInformation(HSLC hSLC, const SLID *
     st->hrReason             = S_OK;
     st->qwValidityExpiration = 0;
 
-    write_u32(pnStatusCount, 1);
-    write_ptr(ppLicensingStatus, st);
+    store_u32(pnStatusCount, 1);
+    store_ptr(ppLicensingStatus, st);
     return S_OK;
 }
 
@@ -478,9 +512,8 @@ static WINAPI HRESULT tt_SLGetSLIDList(HSLC hSLC, SLIDTYPE eQueryIdType, const S
     }
 
     auto query_matches = [&]() -> bool {
-        if (!has_qid) return true;
-        if (eQueryIdType == SL_ID_APPLICATION) return qid == WINDOWS_APP_ID;
-        if (eQueryIdType == SL_ID_PRODUCT_SKU) return qid == WINDOWS_PRO_SKU_ID;
+        if (eQueryIdType == SL_ID_APPLICATION) return !has_qid || qid == WINDOWS_APP_ID;
+        if (eQueryIdType == SL_ID_PRODUCT_SKU) return !has_qid || qid == WINDOWS_PRO_SKU_ID;
         return false;
     };
 
@@ -495,8 +528,8 @@ static WINAPI HRESULT tt_SLGetSLIDList(HSLC hSLC, SLIDTYPE eQueryIdType, const S
     SLID *out = (SLID *)tt_local_alloc(sizeof(SLID), false);
     if (!out) return E_OUTOFMEMORY;
     memcpy(out, result_id, sizeof(SLID));
-    write_u32(pnReturnIds, 1);
-    write_ptr(ppReturnIds, out);
+    store_u32(pnReturnIds, 1);
+    store_ptr(ppReturnIds, out);
     return S_OK;
 }
 
@@ -518,15 +551,12 @@ TT_EXPORTS("slc", licensing_slc,
     TT_X(SLGetPolicyInformation),
     TT_X(SLGetPolicyInformationDWORD),
     TT_X(SLGetLicensingStatusInformation),
-    TT_X(SLGetApplicationInformation),
     TT_X(SLGetProductSkuInformation),
     TT_X(SLGetSLIDList))
 
 TT_EXPORTS("sppc", licensing_sppc,
     TT_X(SLOpen),
     TT_X(SLClose),
-    TT_X(SLGetWindowsInformation),
-    TT_X(SLGetWindowsInformationDWORD),
     TT_X(SLGetPolicyInformation),
     TT_X(SLGetPolicyInformationDWORD),
     TT_X(SLGetLicensingStatusInformation),
@@ -599,7 +629,7 @@ static WINAPI HRESULT tt_AmsiInitialize(LPCWSTR appName, HAMSICONTEXT *amsiConte
     }
     pthread_mutex_unlock(&amsi_lock);
     if (!token) return E_OUTOFMEMORY;
-    write_ptr(amsiContext, (HAMSICONTEXT)token);
+    store_ptr(amsiContext, (HAMSICONTEXT)token);
     TT_TRACE("amsi: AmsiInitialize -> %p\n", (void *)token);
     return S_OK;
 }
@@ -638,7 +668,7 @@ static WINAPI HRESULT tt_AmsiOpenSession(HAMSICONTEXT amsiContext, HAMSISESSION 
     }
     pthread_mutex_unlock(&amsi_lock);
     if (!token) return E_OUTOFMEMORY;
-    write_ptr(amsiSession, (HAMSISESSION)token);
+    store_ptr(amsiSession, (HAMSISESSION)token);
     TT_TRACE("amsi: AmsiOpenSession(%p) -> %p\n", amsiContext, (void *)token);
     return S_OK;
 }
@@ -659,13 +689,10 @@ static WINAPI HRESULT tt_AmsiScanBuffer(HAMSICONTEXT amsiContext, void *buffer, 
     if (!amsiContext || !buffer || !length || !result) return E_INVALIDARG;
     if (!tt_mem_writable(result, sizeof(AMSI_RESULT))) return E_POINTER;
     if (!tt_mem_readable(buffer, length)) return E_POINTER;
-    if (contentName) {
-        std::u16string cname;
-        if (!read_wstr(contentName, cname)) return E_POINTER;
-    }
+    if (contentName && !probe_wstr(contentName)) return E_POINTER;
     if (!amsi_validate(amsiContext, amsiSession)) return E_INVALIDARG;
 
-    write_u32(result, AMSI_RESULT_NOT_DETECTED);
+    store_u32(result, AMSI_RESULT_NOT_DETECTED);
     return S_OK;
 }
 
@@ -674,15 +701,11 @@ static WINAPI HRESULT tt_AmsiScanString(HAMSICONTEXT amsiContext, LPCWSTR string
 {
     if (!amsiContext || !string || !result) return E_INVALIDARG;
     if (!tt_mem_writable(result, sizeof(AMSI_RESULT))) return E_POINTER;
-    std::u16string text;
-    if (!read_wstr(string, text)) return E_POINTER;
-    if (contentName) {
-        std::u16string cname;
-        if (!read_wstr(contentName, cname)) return E_POINTER;
-    }
+    if (!probe_wstr(string)) return E_POINTER;
+    if (contentName && !probe_wstr(contentName)) return E_POINTER;
     if (!amsi_validate(amsiContext, amsiSession)) return E_INVALIDARG;
 
-    write_u32(result, AMSI_RESULT_NOT_DETECTED);
+    store_u32(result, AMSI_RESULT_NOT_DETECTED);
     return S_OK;
 }
 
@@ -692,13 +715,10 @@ static WINAPI HRESULT tt_AmsiNotifyOperation(HAMSICONTEXT amsiContext, void *buf
     if (!amsiContext || !buffer || !length || !result) return E_INVALIDARG;
     if (!tt_mem_writable(result, sizeof(AMSI_RESULT))) return E_POINTER;
     if (!tt_mem_readable(buffer, length)) return E_POINTER;
-    if (contentName) {
-        std::u16string cname;
-        if (!read_wstr(contentName, cname)) return E_POINTER;
-    }
+    if (contentName && !probe_wstr(contentName)) return E_POINTER;
     if (!amsi_validate(amsiContext, nullptr)) return E_INVALIDARG;
 
-    write_u32(result, AMSI_RESULT_NOT_DETECTED);
+    store_u32(result, AMSI_RESULT_NOT_DETECTED);
     return S_OK;
 }
 
@@ -717,7 +737,6 @@ TT_EXPORTS("amsi", licensing_amsi,
 
 namespace {
 
-constexpr DWORD WLDP_LOCKDOWN_UNDEFINED            = 0x00000000u;
 constexpr DWORD WLDP_LOCKDOWN_DEFINED_FLAG         = 0x80000000u;
 constexpr DWORD WLDP_HOST_INFORMATION_REVISION     = 1u;
 constexpr HRESULT HRESULT_FROM_NT_SUCCESS          = (HRESULT)0x10000000;
@@ -760,10 +779,7 @@ HRESULT wldp_read_host_info(const WLDP_HOST_INFORMATION *info, WLDP_HOST_INFORMA
     memcpy(out, info, sizeof(WLDP_HOST_INFORMATION));
     if (out->dwRevision != WLDP_HOST_INFORMATION_REVISION || out->dwHostId >= WLDP_HOST_ID_MAX)
         return E_INVALIDARG;
-    if (out->szSource) {
-        std::u16string src;
-        if (!read_wstr(out->szSource, src)) return E_POINTER;
-    }
+    if (out->szSource && !probe_wstr(out->szSource)) return E_POINTER;
     return S_OK;
 }
 
@@ -773,7 +789,7 @@ static WINAPI HRESULT tt_WldpQueryWindowsLockdownMode(WLDP_WINDOWS_LOCKDOWN_MODE
 {
     if (!lockdownMode) return E_INVALIDARG;
     if (!tt_mem_writable(lockdownMode, sizeof(WLDP_WINDOWS_LOCKDOWN_MODE))) return E_POINTER;
-    write_u32(lockdownMode, WLDP_WINDOWS_LOCKDOWN_MODE_UNLOCKED);
+    store_u32(lockdownMode, WLDP_WINDOWS_LOCKDOWN_MODE_UNLOCKED);
     return S_OK;
 }
 
@@ -785,12 +801,12 @@ static WINAPI HRESULT tt_WldpGetLockdownPolicy(const WLDP_HOST_INFORMATION *host
         WLDP_HOST_INFORMATION hi = {};
         HRESULT hr = wldp_read_host_info(hostInformation, &hi);
         if (hr != S_OK) return hr;
-        write_u32(lockdownState, WLDP_LOCKDOWN_DEFINED_FLAG);
+        store_u32(lockdownState, WLDP_LOCKDOWN_DEFINED_FLAG);
         return S_OK;
     }
     /* Standard Windows 10 behavior when hostInformation is NULL:
      * sets *lockdownState = WLDP_LOCKDOWN_DEFINED_FLAG and returns HRESULT_FROM_NT(STATUS_SUCCESS) (0x10000000). */
-    write_u32(lockdownState, WLDP_LOCKDOWN_DEFINED_FLAG);
+    store_u32(lockdownState, WLDP_LOCKDOWN_DEFINED_FLAG);
     return HRESULT_FROM_NT_SUCCESS;
 }
 
@@ -798,7 +814,7 @@ static WINAPI HRESULT tt_WldpIsDynamicCodePolicyEnabled(BOOL *isEnabled)
 {
     if (!isEnabled) return E_INVALIDARG;
     if (!tt_mem_writable(isEnabled, sizeof(BOOL))) return E_POINTER;
-    write_u32(isEnabled, FALSE);
+    store_u32(isEnabled, FALSE);
     return S_OK;
 }
 
@@ -834,7 +850,7 @@ static WINAPI HRESULT tt_WldpIsClassInApprovedList(const GUID *classId, const WL
     HRESULT hr = wldp_read_host_info(hostInformation, &hi);
     if (hr != S_OK) return hr;
     if (!tt_mem_writable(isApproved, sizeof(BOOL))) return E_POINTER;
-    write_u32(isApproved, TRUE);
+    store_u32(isApproved, TRUE);
     return S_OK;
 }
 
@@ -858,7 +874,7 @@ typedef DWORD TAGREF;
 constexpr DWORD SDB_MAX_EXES_          = 16;
 constexpr DWORD SDB_MAX_LAYERS_        = 8;
 constexpr DWORD SDB_MAX_SDBS_          = 16;
-constexpr DWORD HID_DATABASE_FULLPATH_ = 0x10000000u;
+constexpr DWORD HID_DATABASE_FULLPATH_ = 0x00000002u;
 
 struct SDBQUERYRESULT_ {
     TAGREF atrExes[SDB_MAX_EXES_];
@@ -913,7 +929,8 @@ static WINAPI BOOL tt_ApphelpCheckShellObject(const GUID *clsid, BOOL shim, ULON
     GUID g = {};
     if (!read_guid(clsid, &g)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (flags) {
-        if (!write_u64(flags, 0)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        if (!tt_mem_writable(flags, sizeof(ULONGLONG))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        store_u64(flags, 0);
     }
     return TRUE;
 }
@@ -964,14 +981,11 @@ static WINAPI BOOL tt_SdbGetMatchingExe(HSDB hsdb, LPCWSTR path, LPCWSTR module_
     if (!path || !result) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (hsdb && !sdb_valid_handle(hsdb)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
 
-    std::u16string exe_path;
-    if (!read_wstr(path, exe_path)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (exe_path.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    bool exe_empty = false;
+    if (!probe_wstr(path, &exe_empty)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (exe_empty) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
 
-    if (module_name) {
-        std::u16string mod;
-        if (!read_wstr(module_name, mod)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    }
+    if (module_name && !probe_wstr(module_name)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (env && !tt_mem_readable(env, sizeof(WCHAR))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
@@ -996,13 +1010,17 @@ static WINAPI void tt_SdbGetAppPatchDir(HSDB hsdb, WCHAR *path, DWORD size)
 {
     if (hsdb && !sdb_valid_handle(hsdb)) return;
     if (!path || !size) return;
-    if (!tt_mem_writable(path, (size_t)size * sizeof(WCHAR))) return;
     static const char16_t dir[] = u"C:\\Windows\\AppPatch";
-    size_t len = sizeof(dir) / sizeof(dir[0]) - 1;
-    size_t copy = len < (size_t)(size - 1) ? len : (size_t)(size - 1);
-    if (copy) memcpy(path, dir, copy * sizeof(WCHAR));
-    char16_t nul = 0;
-    memcpy((uint8_t *)path + copy * sizeof(WCHAR), &nul, sizeof(WCHAR));
+    constexpr size_t len = sizeof(dir) / sizeof(dir[0]) - 1;
+    if ((size_t)size <= len) {
+        /* Per MSDN/ReactOS: buffer too small -> write empty string. */
+        if (!tt_mem_writable(path, sizeof(WCHAR))) return;
+        char16_t nul = 0;
+        memcpy(path, &nul, sizeof(WCHAR));
+        return;
+    }
+    if (!tt_mem_writable(path, (len + 1) * sizeof(WCHAR))) return;
+    memcpy(path, dir, (len + 1) * sizeof(WCHAR));
 }
 
 static WINAPI BOOL tt_ApphelpCheckRunAppEx(HANDLE FileHandle, void *Unk1, void *Unk2, LPCWSTR ApplicationName,
@@ -1012,14 +1030,15 @@ static WINAPI BOOL tt_ApphelpCheckRunAppEx(HANDLE FileHandle, void *Unk1, void *
                                            ULONG64 *SomeFlag1, ULONG *SomeFlag2)
 {
     (void)Unk1; (void)Unk2; (void)Environment; (void)ExeType;
-    if (!FileHandle && !ApplicationName) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (FileHandle == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (FileHandle && !is_valid_file_handle(FileHandle)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    bool has_file = (FileHandle != nullptr && FileHandle != INVALID_HANDLE_VALUE);
+    if (has_file && !is_valid_file_handle(FileHandle)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    bool has_app = false;
     if (ApplicationName) {
-        std::u16string app;
-        if (!read_wstr(ApplicationName, app)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        if (app.empty() && !FileHandle) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        bool app_empty = false;
+        if (!probe_wstr(ApplicationName, &app_empty)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        has_app = !app_empty;
     }
+    if (!has_file && !has_app) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
 
     if ((Reason && !tt_mem_writable(Reason, sizeof(ULONG))) ||
         (SdbQueryAppCompatData && !tt_mem_writable(SdbQueryAppCompatData, sizeof(void *))) ||
@@ -1033,34 +1052,28 @@ static WINAPI BOOL tt_ApphelpCheckRunAppEx(HANDLE FileHandle, void *Unk1, void *
         return FALSE;
     }
 
-    if (Reason)                    write_u32(Reason, 0);
-    if (SdbQueryAppCompatData)     write_ptr(SdbQueryAppCompatData, nullptr);
-    if (SdbQueryAppCompatDataSize) write_u32(SdbQueryAppCompatDataSize, 0);
-    if (SxsData)                   write_ptr(SxsData, nullptr);
-    if (SxsDataSize)               write_u32(SxsDataSize, 0);
-    if (FusionFlags)               write_u32(FusionFlags, 0);
-    if (SomeFlag1)                 write_u64(SomeFlag1, 0);
-    if (SomeFlag2)                 write_u32(SomeFlag2, 0);
+    if (Reason)                    store_u32(Reason, 0);
+    if (SdbQueryAppCompatData)     store_ptr(SdbQueryAppCompatData, nullptr);
+    if (SdbQueryAppCompatDataSize) store_u32(SdbQueryAppCompatDataSize, 0);
+    if (SxsData)                   store_ptr(SxsData, nullptr);
+    if (SxsDataSize)               store_u32(SxsDataSize, 0);
+    if (FusionFlags)               store_u32(FusionFlags, 0);
+    if (SomeFlag1)                 store_u64(SomeFlag1, 0);
+    if (SomeFlag2)                 store_u32(SomeFlag2, 0);
     return TRUE;
 }
 
 static WINAPI BOOL tt_ApphelpCheckInstallShieldPackage(void *ptr, LPCWSTR path)
 {
     (void)ptr;
-    if (path) {
-        std::u16string p;
-        if (!read_wstr(path, p)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    }
+    if (path && !probe_wstr(path)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 
 static WINAPI BOOL tt_ApphelpCheckMsiPackage(void *ptr, LPCWSTR path)
 {
     (void)ptr;
-    if (path) {
-        std::u16string p;
-        if (!read_wstr(path, p)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    }
+    if (path && !probe_wstr(path)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }
 
