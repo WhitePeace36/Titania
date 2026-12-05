@@ -97,6 +97,21 @@ bool var_str(const VARIANT &v, std::string *s)
     if (v.vt == VT_ERROR && v.scode == (SCODE)0x80020004) return true;
     return v.vt == VT_EMPTY || v.vt == VT_NULL;
 }
+bool valid_sddl(const std::string &sd)
+{
+    if (sd.empty()) return true;
+    for (unsigned char c : sd) if (c == '\r' || c == '\n' || c == '\0') return false;
+    if (sd.find(':') == std::string::npos) return false;
+    typedef BOOL (WINAPI *cvt_t)(const char *, DWORD, void **, ULONG *);
+    typedef void *(WINAPI *lfree_t)(void *);
+    cvt_t cvt = fn<cvt_t>("advapi32", "ConvertStringSecurityDescriptorToSecurityDescriptorA");
+    lfree_t lf = fn<lfree_t>("kernel32", "LocalFree");
+    if (!cvt) return false;
+    void *raw = nullptr; ULONG len = 0;
+    if (!cvt(sd.c_str(), 1 /* SDDL_REVISION_1 */, &raw, &len)) return false;
+    if (raw && lf) lf(raw);
+    return true;
+}
 std::string new_guid(void)
 {
     GUID g;
@@ -1183,11 +1198,13 @@ struct RegisteredTask final : Disp<RegisteredTask> {
     {
         (void)flags;
         if (!sddl) return E_INVALIDARG;
+        std::string sd = u8(sddl);
+        if (sd.empty() || !valid_sddl(sd)) return E_INVALIDARG;
         Node *t;
         if (HRESULT hr = load(&t)) return hr;
         node_unref(t);
         if (HRESULT hr = may_change(path())) return hr;
-        { StateLock lk; TaskState s = load_state(path()); s.sd = u8(sddl); save_state(path(), s); }
+        { StateLock lk; TaskState s = load_state(path()); s.sd = sd; if (!save_state(path(), s)) return TS_HR_WIN32(5); }
         return S_OK;
     }
     virtual HRESULT WINAPI Stop(LONG flags)
@@ -1271,7 +1288,7 @@ struct TaskFolder final : Disp<TaskFolder> {
         if (HRESULT hr = split_path(path(), u8(name), &p)) return hr;
         if (p.empty()) return E_INVALIDARG;
         std::string sd;
-        if (!var_str(sddl, &sd)) return E_INVALIDARG;
+        if (!var_str(sddl, &sd) || !valid_sddl(sd)) return E_INVALIDARG;
         std::string h = tasks_dir();
         if (h.empty()) return TS_HR_WIN32(206);   /* ERROR_FILENAME_EXCED_RANGE: the prefix's path is too long */
         bool created = false;
@@ -1284,7 +1301,7 @@ struct TaskFolder final : Disp<TaskFolder> {
             h = x;
         }
         if (!created) return ERR_ALREADY_EXISTS;
-        if (!sd.empty()) set_folder_sd(join_path(p), sd);
+        if (!sd.empty() && !set_folder_sd(join_path(p), sd)) return TS_HR_WIN32(5);
         if (out) *out = new TaskFolder(p);
         return S_OK;
     }
@@ -1395,8 +1412,10 @@ struct TaskFolder final : Disp<TaskFolder> {
     {
         (void)flags;
         if (!sddl) return E_INVALIDARG;
+        std::string sd = u8(sddl);
+        if (sd.empty() || !valid_sddl(sd)) return E_INVALIDARG;
         if (here().empty()) return ERR_FILE_NOT_FOUND;
-        set_folder_sd(path(), u8(sddl));
+        if (!set_folder_sd(path(), sd)) return TS_HR_WIN32(5);
         return S_OK;
     }
 };
@@ -1494,6 +1513,7 @@ HRESULT ts::register_task(const std::string &base, const std::string &name, Node
     enum { VALIDATE_ONLY = 1, CREATE = 2, UPDATE = 4, DISABLE = 8, IGNORE_REGISTRATION_TRIGGERS = 0x20 };
     if (flags & ~0x3F) return E_INVALIDARG;
     if (logon < 0 || logon > 6) return E_INVALIDARG;
+    if (!valid_sddl(sd)) return E_INVALIDARG;
     std::string n = name;
     if (n.empty()) n = new_guid();   /* no name: Windows names the task after a new GUID */
     std::vector<std::string> p;
@@ -1543,7 +1563,10 @@ HRESULT ts::register_task(const std::string &base, const std::string &name, Node
         if (!sd.empty()) st.sd = sd;
         st.elevated = rights == 2;   /* H2: only a task an administrator registered may run elevated */
         st.registered = time(nullptr);
-        save_state(tp, st);
+        if (!save_state(tp, st)) {
+            if (!exists) unlink(h.c_str());
+            return TS_HR_WIN32(5);
+        }
     }
     update_armed();
     bool reg = false;

@@ -101,10 +101,10 @@ struct TaskState { time_t last_run = 0; HRESULT result = SCHED_S_TASK_HAS_NOT_RU
  * across processes and threads; never nested): no lost update (review 168 L4) */
 struct StateLock { int fd; StateLock(); ~StateLock(); StateLock(const StateLock &) = delete; StateLock &operator=(const StateLock &) = delete; };
 TaskState load_state(const std::string &task_path);
-void save_state(const std::string &task_path, const TaskState &s);
+bool save_state(const std::string &task_path, const TaskState &s);
 void drop_state(const std::string &task_path);
 std::string folder_sd(const std::string &folder_path);
-void set_folder_sd(const std::string &folder_path, const std::string &sddl);
+bool set_folder_sd(const std::string &folder_path, const std::string &sddl);
 
 struct Instance { std::string guid, path, action; DWORD pid = 0; time_t start = 0; };
 std::vector<Instance> instances(const std::string &path_or_all);   /* running, from the scheduler's records */

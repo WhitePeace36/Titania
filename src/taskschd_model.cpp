@@ -12,6 +12,8 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/file.h>
+#include <sys/random.h>
+#include <openssl/sha.h>
 #include <errno.h>
 #include <time.h>
 #include <unistd.h>
@@ -733,11 +735,36 @@ static bool read_all(const std::string &p, std::vector<uint8_t> *out, size_t cap
 }
 static bool write_atomic(const std::string &path, const void *data, size_t n)
 {
-    std::string tmp = path + ".tt-" + std::to_string(getpid());
-    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    static uint32_t seq;
+    size_t sl = path.rfind('/');
+    std::string dir = sl == std::string::npos ? std::string() : path.substr(0, sl + 1);
+    std::string tmp;
+    int fd = -1;
+    for (int tries = 0; tries < 16; tries++) {
+        uint64_t r = 0;
+        if (getrandom(&r, sizeof r, 0) != (ssize_t)sizeof r) {
+            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+            r = (uint64_t)ts.tv_nsec ^ ((uint64_t)ts.tv_sec << 32) ^ ((uint64_t)getpid() << 16);
+        }
+        r ^= (uint64_t)__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED);
+        char sfx[32];
+        snprintf(sfx, sizeof sfx, ".tt-%016llx", (unsigned long long)r);
+        tmp = dir + sfx;
+        fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (fd >= 0) break;
+        if (errno != EEXIST) return false;
+    }
     if (fd < 0) return false;
-    bool ok = write(fd, data, n) == (ssize_t)n;
-    close(fd);
+    const uint8_t *p = (const uint8_t *)data;
+    size_t done = 0;
+    bool ok = true;
+    while (done < n) {
+        ssize_t w = write(fd, p + done, n - done);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) { ok = false; break; }
+        done += (size_t)w;
+    }
+    if (close(fd) != 0) ok = false;
     if (!ok || rename(tmp.c_str(), path.c_str())) { unlink(tmp.c_str()); return false; }
     return true;
 }
@@ -807,11 +834,10 @@ bool save_task(const std::string &host, Node *task)
     StateLock lk;
     TaskState st = load_state(tp);
     st.hash_prev = st.hash; st.hash = hash_bytes(b);
-    save_state(tp, st);
+    if (!save_state(tp, st)) return false;
     if (!write_atomic(host, b.data(), b.size())) { st.hash = st.hash_prev; st.hash_prev.clear(); save_state(tp, st); return false; }
     st.hash_prev.clear();
-    save_state(tp, st);
-    return true;
+    return save_state(tp, st);
 }
 void list_dir(const std::string &host, std::vector<std::string> *dirs, std::vector<std::string> *files)
 {
@@ -831,7 +857,8 @@ void list_dir(const std::string &host, std::vector<std::string> *dirs, std::vect
     if (files) std::sort(files->begin(), files->end(), ci);
 }
 
-/* a task path as a file name of the state directory (case-insensitive, as task names are) */
+/* a task path as a file name of the state directory (case-insensitive, as task names are);
+ * long encoded paths are truncated and suffixed with '~' + SHA-256 hex so they stay well under NAME_MAX */
 static std::string key(const std::string &path)
 {
     std::string k;
@@ -839,6 +866,15 @@ static std::string key(const std::string &path)
         c = (unsigned char)tolower(c);
         if (isalnum(c) || c == '-' || c == '_' || c == ' ') k += (char)c;
         else { char b[4]; snprintf(b, sizeof b, "%%%02X", c); k += b; }
+    }
+    if (k.size() > 160) {
+        uint8_t h[SHA256_DIGEST_LENGTH];
+        SHA256((const uint8_t *)k.data(), k.size(), h);
+        char hex[SHA256_DIGEST_LENGTH * 2 + 1];
+        for (int i = 0; i < SHA256_DIGEST_LENGTH; i++) snprintf(hex + i * 2, 3, "%02x", h[i]);
+        k.resize(95);
+        k += '~';
+        k += hex;
     }
     return k;
 }
@@ -862,13 +898,14 @@ TaskState load_state(const std::string &path)
     fclose(f);
     return s;
 }
-void save_state(const std::string &path, const TaskState &s)
+bool save_state(const std::string &path, const TaskState &s)
 {
+    if (s.sd.find('\n') != std::string::npos || s.sd.find('\r') != std::string::npos) return false;
     char b[192];
     snprintf(b, sizeof b, "lastrun=%lld\nresult=%08x\nmissed=%ld\nelevated=%d\nregistered=%lld\n", (long long)s.last_run, (unsigned)s.result, (long)s.missed,
              s.elevated ? 1 : 0, (long long)s.registered);
     std::string d = std::string(b) + "sd=" + s.sd + "\n" + (s.hash.empty() ? "" : "hash=" + s.hash + "\n") + (s.hash_prev.empty() ? "" : "hashprev=" + s.hash_prev + "\n");
-    write_atomic(state_dir("state") + "/" + key(path), d.data(), d.size());
+    return write_atomic(state_dir("state") + "/" + key(path), d.data(), d.size());
 }
 StateLock::StateLock() : fd(open((state_dir("state") + "/.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600))
 {
@@ -884,11 +921,12 @@ std::string folder_sd(const std::string &path)
     while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
     return s;
 }
-void set_folder_sd(const std::string &path, const std::string &sddl)
+bool set_folder_sd(const std::string &path, const std::string &sddl)
 {
+    if (sddl.find('\n') != std::string::npos || sddl.find('\r') != std::string::npos) return false;
     std::string f = state_dir("folders") + "/" + key(path);
-    if (sddl.empty()) unlink(f.c_str());
-    else write_atomic(f, sddl.data(), sddl.size());
+    if (sddl.empty()) { unlink(f.c_str()); return true; }
+    return write_atomic(f, sddl.data(), sddl.size());
 }
 
 std::vector<Instance> instances(const std::string &path)

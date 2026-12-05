@@ -71,14 +71,30 @@ int engine_connect(void)
     return fd;
 }
 bool engine_running(void) { int fd = engine_connect(); if (fd < 0) return false; close(fd); return true; }
+int64_t mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 bool read_line(int fd, std::string *out, int timeout_ms)
 {
     out->clear();
+    int64_t deadline = timeout_ms >= 0 ? mono_ms() + timeout_ms : -1;
     char c;
     for (;;) {
+        int rem = -1;
+        if (deadline >= 0) {
+            int64_t left = deadline - mono_ms();
+            if (left <= 0) return false;
+            rem = left > INT32_MAX ? INT32_MAX : (int)left;
+        }
         pollfd p = { fd, POLLIN, 0 };
-        if (poll(&p, 1, timeout_ms) <= 0) return false;
-        ssize_t n = read(fd, &c, 1);
+        int pr = poll(&p, 1, rem);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr <= 0) return false;
+        ssize_t n;
+        do n = read(fd, &c, 1); while (n < 0 && errno == EINTR);
         if (n <= 0) return false;
         if (c == '\n') return true;
         *out += c;
@@ -88,7 +104,12 @@ bool read_line(int fd, std::string *out, int timeout_ms)
 bool write_all(int fd, const std::string &s)
 {
     size_t at = 0;
-    while (at < s.size()) { ssize_t n = write(fd, s.data() + at, s.size() - at); if (n <= 0) return false; at += (size_t)n; }
+    while (at < s.size()) {
+        ssize_t n = write(fd, s.data() + at, s.size() - at);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        at += (size_t)n;
+    }
     return true;
 }
 /* the request protocol: "tts<PROTO>\t<request>"; a scheduler of another Titania version (one prefix, two runtimes)
@@ -195,14 +216,32 @@ std::string expand(const std::string &s)
     e(w.c_str(), b.data(), n + 1);
     return u8(b.data());
 }
-/* $(Arg0) ... $(Arg31): the parameters Run was given */
-std::string substitute(std::string s, const std::vector<std::string> &args)
+/* $(Arg0) ... $(Arg31): the parameters Run was given (single forward pass: no recursive expansion / DoS) */
+std::string substitute(const std::string &s, const std::vector<std::string> &args)
 {
-    for (int i = 31; i >= 0; i--) {
-        std::string k = "$(Arg" + std::to_string(i) + ")";
-        for (size_t at; (at = s.find(k)) != std::string::npos;) s.replace(at, k.size(), (size_t)i < args.size() ? args[(size_t)i] : "");
+    std::string out;
+    out.reserve(s.size());
+    size_t i = 0, n = s.size();
+    while (i < n) {
+        if (s[i] == '$' && i + 6 < n && !s.compare(i, 5, "$(Arg")) {
+            size_t j = i + 5;
+            if (j < n && s[j] >= '0' && s[j] <= '9') {
+                unsigned idx = (unsigned)(s[j] - '0');
+                size_t k = j + 1;
+                if (k < n && s[k] >= '0' && s[k] <= '9' && idx != 0) {
+                    idx = idx * 10 + (unsigned)(s[k] - '0');
+                    k++;
+                }
+                if (k < n && s[k] == ')' && idx < 32) {
+                    if (idx < args.size()) out += args[idx];
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        out += s[i++];
     }
-    return s;
+    return out;
 }
 void close_handle(HANDLE h) { if (h) fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h); }
 
