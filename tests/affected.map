@@ -181,3 +181,5 @@ src/cryptdlg.cpp        ^(wintrust_cryptnet|export_parity|builtin)
 src/nsi.cpp             ^(IP helper|nsi_dns|netprofm|export_parity|builtinprog)
 src/iphlpapi_shared.h   ^(IP helper|nsi_dns|netprofm|network carrier|export_parity)
 src/httpapi.cpp         ^(httpapi|export_parity)\b
+src/wlanapi.cpp         ^(netprofm|export_parity)\b
+src/winrt_net.cpp       ^(netprofm|export_parity|comrt)\b
