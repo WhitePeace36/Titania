@@ -380,11 +380,176 @@ static void test_imagehlp(void)
     if (me) CloseHandle(me);
 }
 
+static BOOL CALLBACK dbg_file_accept(HANDLE h, PCSTR path, PVOID ctx)
+{
+    (void)h; (void)path;
+    (*(int *)ctx)++;
+    return TRUE;
+}
+static BOOL CALLBACK dbg_file_reject(HANDLE h, PCSTR path, PVOID ctx)
+{
+    (void)h; (void)path;
+    (*(int *)ctx)++;
+    return FALSE;
+}
+
+static void test_dbghelp_318(void)
+{
+    HMODULE dh = LoadLibraryA("dbghelp.dll");
+    CHECK(dh != NULL);
+    if (!dh) return;
+
+    /* SymGetModuleInfo / SymGetModuleInfoW */
+    IMAGEHLP_MODULE mi; memset(&mi, 0, sizeof mi); mi.SizeOfStruct = sizeof mi;
+    CHECK(SymGetModuleInfo(proc, (ULONG_PTR)dbg_exported_one, &mi) && mi.BaseOfImage == (ULONG_PTR)GetModuleHandleA(NULL) && !strcmp(mi.ModuleName, "dbghelp"));
+    mi.SizeOfStruct = 4;
+    SetLastError(0xdead);
+    CHECK(!SymGetModuleInfo(proc, (ULONG_PTR)dbg_exported_one, &mi) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    IMAGEHLP_MODULEW miw; memset(&miw, 0, sizeof miw); miw.SizeOfStruct = sizeof miw;
+    CHECK(SymGetModuleInfoW(proc, (ULONG_PTR)dbg_exported_one, &miw) && miw.BaseOfImage == (ULONG_PTR)GetModuleHandleA(NULL) && !wcscmp(miw.ModuleName, L"dbghelp"));
+
+    /* SymGetSymFromName + SymGetSymNext/Prev (and 64 variants) */
+    char sb64[sizeof(IMAGEHLP_SYMBOL64) + 128];
+    IMAGEHLP_SYMBOL64 *s64 = (IMAGEHLP_SYMBOL64 *)sb64;
+    memset(sb64, 0, sizeof sb64); s64->SizeOfStruct = sizeof *s64; s64->MaxNameLength = 128;
+    CHECK(SymGetSymFromName64(proc, "dbghelp!dbg_exported_one", s64) && s64->Address == (DWORD64)(ULONG_PTR)dbg_exported_one);
+    DWORD64 first_addr = s64->Address;
+    BOOL (WINAPI *pNext64)(HANDLE, PIMAGEHLP_SYMBOL64) = (void *)GetProcAddress(dh, "SymGetSymNext64");
+    BOOL (WINAPI *pPrev64)(HANDLE, PIMAGEHLP_SYMBOL64) = (void *)GetProcAddress(dh, "SymGetSymPrev64");
+    CHECK(pNext64 && pPrev64);
+    if (pNext64 && pPrev64) {
+        if (pNext64(proc, s64)) {
+            CHECK(s64->Address > first_addr);
+            CHECK(pPrev64(proc, s64) && s64->Address == first_addr);
+        } else {
+            CHECK(pPrev64(proc, s64) && s64->Address < first_addr);
+            CHECK(pNext64(proc, s64) && s64->Address == first_addr);
+        }
+    }
+
+    char sb[sizeof(IMAGEHLP_SYMBOL) + 128];
+    IMAGEHLP_SYMBOL *sy = (IMAGEHLP_SYMBOL *)sb;
+    memset(sb, 0, sizeof sb); sy->SizeOfStruct = sizeof *sy; sy->MaxNameLength = 128;
+    CHECK(SymGetSymFromName(proc, "dbghelp!dbg_exported_one", sy) && sy->Address == (ULONG_PTR)dbg_exported_one);
+    ULONG_PTR sy_addr = sy->Address;
+    if (SymGetSymNext(proc, sy)) {
+        CHECK(sy->Address > sy_addr && SymGetSymPrev(proc, sy) && sy->Address == sy_addr);
+    } else {
+        CHECK(SymGetSymPrev(proc, sy) && sy->Address < sy_addr && SymGetSymNext(proc, sy) && sy->Address == sy_addr);
+    }
+
+    /* SymFromIndex / SymFromIndexW + SymFromInlineContext / W */
+    BOOL (WINAPI *pFromIdx)(HANDLE, ULONG64, DWORD, PSYMBOL_INFO) = (void *)GetProcAddress(dh, "SymFromIndex");
+    BOOL (WINAPI *pFromIdxW)(HANDLE, ULONG64, DWORD, PSYMBOL_INFOW) = (void *)GetProcAddress(dh, "SymFromIndexW");
+    BOOL (WINAPI *pFromInl)(HANDLE, DWORD64, ULONG, PDWORD64, PSYMBOL_INFO) = (void *)GetProcAddress(dh, "SymFromInlineContext");
+    BOOL (WINAPI *pFromInlW)(HANDLE, DWORD64, ULONG, PDWORD64, PSYMBOL_INFOW) = (void *)GetProcAddress(dh, "SymFromInlineContextW");
+    CHECK(pFromIdx && pFromIdxW && pFromInl && pFromInlW);
+    if (pFromIdx && pFromIdxW && pFromInl && pFromInlW) {
+        char sib[sizeof(SYMBOL_INFO) + 128]; SYMBOL_INFO *si = (SYMBOL_INFO *)sib;
+        memset(sib, 0, sizeof sib); si->SizeOfStruct = sizeof *si; si->MaxNameLen = 128;
+        DWORD64 disp = 0;
+        CHECK(SymFromAddr(proc, (DWORD64)(ULONG_PTR)dbg_exported_one, &disp, si) && si->info > 0);
+        ULONG idx = si->info; DWORD64 base = si->ModBase;
+        memset(sib, 0, sizeof sib); si->SizeOfStruct = sizeof *si; si->MaxNameLen = 128;
+        CHECK(pFromIdx(proc, base, idx, si) && !strcmp(si->Name, "dbg_exported_one") && si->Address == (DWORD64)(ULONG_PTR)dbg_exported_one);
+        SetLastError(0xdead);
+        CHECK(!pFromIdx(proc, base, 999999, si) && GetLastError() == ERROR_NOT_FOUND);
+
+        char sibw[sizeof(SYMBOL_INFOW) + 256]; SYMBOL_INFOW *siw = (SYMBOL_INFOW *)sibw;
+        memset(sibw, 0, sizeof sibw); siw->SizeOfStruct = sizeof *siw; siw->MaxNameLen = 128;
+        CHECK(pFromIdxW(proc, base, idx, siw) && !wcscmp(siw->Name, L"dbg_exported_one"));
+
+        memset(sib, 0, sizeof sib); si->SizeOfStruct = sizeof *si; si->MaxNameLen = 128; disp = 99;
+        CHECK(pFromInl(proc, (DWORD64)(ULONG_PTR)dbg_exported_one + 1, 0, &disp, si) && !strcmp(si->Name, "dbg_exported_one") && disp == 1);
+        SetLastError(0xdead);
+        CHECK(!pFromInl(proc, (DWORD64)(ULONG_PTR)dbg_exported_one, 0xC0000000u, &disp, si) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+        memset(sibw, 0, sizeof sibw); siw->SizeOfStruct = sizeof *siw; siw->MaxNameLen = 128; disp = 99;
+        CHECK(pFromInlW(proc, (DWORD64)(ULONG_PTR)dbg_exported_one + 1, 0, &disp, siw) && !wcscmp(siw->Name, L"dbg_exported_one") && disp == 1);
+    }
+
+    /* SymGetExtendedOption / SymSetExtendedOption */
+    BOOL (WINAPI *pGetExt)(DWORD) = (void *)GetProcAddress(dh, "SymGetExtendedOption");
+    BOOL (WINAPI *pSetExt)(DWORD, BOOL) = (void *)GetProcAddress(dh, "SymSetExtendedOption");
+    CHECK(pGetExt && pSetExt);
+    if (pGetExt && pSetExt) {
+        CHECK(!pGetExt(0));
+        CHECK(!pSetExt(0, TRUE) && pGetExt(0));
+        CHECK(pSetExt(0, FALSE) && !pGetExt(0));
+        CHECK(!pGetExt(99) && !pSetExt(99, TRUE));
+    }
+
+    /* SymGetLineFromName / Next / Prev / FromInlineContext validation */
+    IMAGEHLP_LINE64 l64 = { sizeof l64 }; LONG ldisp = 0; DWORD ddisp = 0;
+    SetLastError(0xdead);
+    CHECK(!SymGetLineFromName64(proc, "dbghelp", "dbghelp.c", 1, &ldisp, &l64) && GetLastError() == ERROR_NOT_FOUND);
+    SetLastError(0xdead);
+    CHECK(!SymGetLineFromName64(proc, "nosuchmod", "dbghelp.c", 1, &ldisp, &l64) && GetLastError() == ERROR_MOD_NOT_FOUND);
+    SetLastError(0xdead);
+    CHECK(!SymGetLineNext64(proc, &l64) && GetLastError() == ERROR_INVALID_ADDRESS);
+    SetLastError(0xdead);
+    CHECK(!SymGetLinePrev64(proc, &l64) && GetLastError() == ERROR_INVALID_ADDRESS);
+    IMAGEHLP_LINEW64 lw64 = { sizeof lw64 };
+    SetLastError(0xdead);
+    CHECK(!SymGetLineFromNameW64(proc, L"dbghelp", L"dbghelp.c", 1, &ldisp, &lw64) && GetLastError() == ERROR_NOT_FOUND);
+    SetLastError(0xdead);
+    CHECK(!SymGetLineNextW64(proc, &lw64) && GetLastError() == ERROR_INVALID_ADDRESS);
+    SetLastError(0xdead);
+    CHECK(!SymGetLinePrevW64(proc, &lw64) && GetLastError() == ERROR_INVALID_ADDRESS);
+    IMAGEHLP_LINE l32 = { sizeof l32 };
+    SetLastError(0xdead);
+    CHECK(!SymGetLineFromName(proc, "dbghelp", "dbghelp.c", 1, &ldisp, &l32) && GetLastError() == ERROR_NOT_FOUND);
+    SetLastError(0xdead);
+    CHECK(!SymGetLineNext(proc, &l32) && GetLastError() == ERROR_INVALID_ADDRESS);
+    SetLastError(0xdead);
+    CHECK(!SymGetLinePrev(proc, &l32) && GetLastError() == ERROR_INVALID_ADDRESS);
+    BOOL (WINAPI *pLineInl)(HANDLE, DWORD64, ULONG, DWORD64, PDWORD, PIMAGEHLP_LINE64) = (void *)GetProcAddress(dh, "SymGetLineFromInlineContext");
+    BOOL (WINAPI *pLineInlW)(HANDLE, DWORD64, ULONG, DWORD64, PDWORD, PIMAGEHLP_LINEW64) = (void *)GetProcAddress(dh, "SymGetLineFromInlineContextW");
+    CHECK(pLineInl && pLineInlW);
+    if (pLineInl && pLineInlW) {
+        SetLastError(0xdead);
+        CHECK(!pLineInl(proc, (DWORD64)(ULONG_PTR)dbg_exported_one, 0, 0, &ddisp, &l64) && GetLastError() == ERROR_INVALID_ADDRESS);
+        SetLastError(0xdead);
+        CHECK(!pLineInlW(proc, (DWORD64)(ULONG_PTR)dbg_exported_one, 0, 0, &ddisp, &lw64) && GetLastError() == ERROR_INVALID_ADDRESS);
+        SetLastError(0xdead);
+        CHECK(!pLineInl(proc, (DWORD64)(ULONG_PTR)dbg_exported_one, 0xC0000000u, 0, &ddisp, &l64) && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
+
+    /* FindDebugInfoFile / FindDebugInfoFileEx */
+    char tmp[MAX_PATH], fpath[MAX_PATH], outp[MAX_PATH];
+    GetTempPathA(sizeof tmp, tmp);
+    snprintf(fpath, sizeof fpath, "%stt_318_test.dbg", tmp);
+    HANDLE cf = CreateFileA(fpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(cf != INVALID_HANDLE_VALUE);
+    if (cf != INVALID_HANDLE_VALUE) { CloseHandle(cf); }
+    outp[0] = 0;
+    HANDLE hf = FindDebugInfoFile("tt_318_test.dbg", tmp, outp);
+    CHECK(hf != NULL && strstr(outp, "tt_318_test.dbg") != NULL);
+    if (hf) CloseHandle(hf);
+    int cb_hits = 0;
+    hf = FindDebugInfoFileEx("tt_318_test.dbg", tmp, outp, dbg_file_accept, &cb_hits);
+    CHECK(hf != NULL && cb_hits == 1);
+    if (hf) CloseHandle(hf);
+    cb_hits = 0;
+    hf = FindDebugInfoFileEx("tt_318_test.dbg", tmp, outp, dbg_file_reject, &cb_hits);
+    CHECK(hf == NULL && cb_hits >= 1);
+    DeleteFileA(fpath);
+    SetLastError(0xdead);
+    CHECK(FindDebugInfoFile("no_such_318.dbg", tmp, outp) == NULL && GetLastError() == ERROR_FILE_NOT_FOUND);
+
+    /* UnDecorateSymbolNameW */
+    WCHAR undw[128] = { 0 };
+    CHECK(UnDecorateSymbolNameW(L"plain_sym_318", undw, 128, 0) == 13 && !wcscmp(undw, L"plain_sym_318"));
+    CHECK(UnDecorateSymbolNameW(NULL, undw, 128, 0) == 0);
+}
+
 int main(void)
 {
     proc = GetCurrentProcess();
     test_symbols();
     test_sym32();
+    test_dbghelp_318();
     test_walk();
     test_images();
     test_imagehlp();

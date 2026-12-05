@@ -11,16 +11,23 @@ void tt_register_exports(tt_export_table *t) { t->next = export_tables; export_t
 static bool test_hooks;
 __attribute__((constructor(101))) static void read_test_hooks(void) { const char *e = getenv("TITANIA_TEST_HOOKS"); test_hooks = e && e[0] == '1'; }
 bool tt_loader::hidden_export(const char *n) { return !test_hooks && !strncmp(n, "Titania", 7); }
-/* the builtin export at exactly this address (dbghelp symbols for builtin functions) */
+/* the builtin export at exactly this address (dbghelp symbols for builtin functions); prefer canonical core
+ * DLLs over secondary alias tables (e.g. kernel32!CreateFileW over crypt32!CreateFileU regardless of init order) */
 const char *tt_builtin_symbol(const void *addr, const char **dll)
 {
     if (!addr) return nullptr;
+    const char *fallback = nullptr, *fallback_dll = nullptr;
     for (tt_export_table *t = export_tables; t; t = t->next) {
         if (!strcmp(t->dll, "win32u")) continue;   /* its exports stand for user32's and gdi32's functions: their names */
+        bool core = !strcmp(t->dll, "kernel32") || !strcmp(t->dll, "ntdll") || !strcmp(t->dll, "user32") || !strcmp(t->dll, "gdi32") || !strcmp(t->dll, "msvcrt");
         for (size_t i = 0; i < t->count; i++)
-            if (t->exports[i].fn == addr && t->exports[i].name[0] != '#' && !hidden_export(t->exports[i].name)) { if (dll) *dll = t->dll; return t->exports[i].name; }
+            if (t->exports[i].fn == addr && t->exports[i].name[0] != '#' && !hidden_export(t->exports[i].name)) {
+                if (core) { if (dll) *dll = t->dll; return t->exports[i].name; }
+                if (!fallback) { fallback = t->exports[i].name; fallback_dll = t->dll; }
+            }
     }
-    return nullptr;
+    if (fallback && dll) *dll = fallback_dll;
+    return fallback;
 }
 
 /* Builtin DLLs: always provided by Titania, never loaded from disk. Others (d3d11, dxgi, d3d12,
