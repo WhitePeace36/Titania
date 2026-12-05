@@ -14,9 +14,11 @@
 #include "iphlpapi_shared.h"
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/genetlink.h>
 #include <linux/netlink.h>
 #include <linux/nl80211.h>
+#include <net/if.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -24,6 +26,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <algorithm>
 #include <string>
@@ -442,6 +445,21 @@ struct WLAN_NOTIFICATION_DATA_ {
 static_assert(sizeof(WLAN_NOTIFICATION_DATA_) == (TT_64 ? 40 : 32));
 static_assert(offsetof(WLAN_NOTIFICATION_DATA_, pData) == (TT_64 ? 32 : 28));
 
+struct WLAN_CONNECTION_NOTIFICATION_DATA_ {
+    DWORD wlanConnectionMode;
+    WCHAR strProfileName[WLAN_MAX_NAME_LEN];
+    DOT11_SSID_ dot11Ssid;
+    DWORD dot11BssType;
+    BOOL bSecurityEnabled;
+    DWORD wlanReasonCode;
+    DWORD dwFlags;
+    WCHAR strProfileXml[1];
+};
+static_assert(sizeof(WLAN_CONNECTION_NOTIFICATION_DATA_) == 572);
+static_assert(offsetof(WLAN_CONNECTION_NOTIFICATION_DATA_, dot11Ssid) == 516);
+static_assert(offsetof(WLAN_CONNECTION_NOTIFICATION_DATA_, wlanReasonCode) == 560);
+static_assert(offsetof(WLAN_CONNECTION_NOTIFICATION_DATA_, strProfileXml) == 568);
+
 typedef void (WINAPI *WLAN_NOTIFICATION_CALLBACK_)(WLAN_NOTIFICATION_DATA_ *, void *);
 
 struct WLAN_RAW_DATA_ {
@@ -533,9 +551,23 @@ void copy_utf8_to_wbuf(const std::string &s, WCHAR *dst, size_t cap)
     dst[len] = 0;
 }
 
+constexpr size_t WLAN_MAX_BLOB_SIZE  = 1024 * 1024;
+constexpr size_t WLAN_MAX_STR_CHARS  = 512 * 1024;
+constexpr size_t WLAN_MAX_PROFILES   = 256;
+
+bool bounded_wcslen(const WCHAR *s, size_t max_chars, size_t *out_len)
+{
+    if (!s) return false;
+    size_t n = 0;
+    while (n <= max_chars && s[n]) n++;
+    if (n > max_chars) return false;
+    *out_len = n;
+    return true;
+}
+
 std::string read_trimmed(const std::string &path)
 {
-    FILE *f = fopen(path.c_str(), "r");
+    FILE *f = fopen(path.c_str(), "re");
     if (!f) return {};
     char buf[256] = {};
     if (!fgets(buf, sizeof buf, f)) { fclose(f); return {}; }
@@ -545,16 +577,21 @@ std::string read_trimmed(const std::string &path)
     return std::string(buf, n);
 }
 
+bool is_wireless_name(const std::string &name)
+{
+    struct stat st;
+    return stat(("/sys/class/net/" + name + "/wireless").c_str(), &st) == 0 ||
+           stat(("/sys/class/net/" + name + "/phy80211").c_str(), &st) == 0;
+}
+
 bool is_wireless_if(const tt_net::ifc &i)
 {
-    if (i.wireless) return true;
-    struct stat st;
-    return stat(("/sys/class/net/" + i.name + "/phy80211").c_str(), &st) == 0;
+    return i.wireless || is_wireless_name(i.name);
 }
 
 std::string wireless_description(const std::string &ifname)
 {
-    FILE *f = fopen(("/sys/class/net/" + ifname + "/device/uevent").c_str(), "r");
+    FILE *f = fopen(("/sys/class/net/" + ifname + "/device/uevent").c_str(), "re");
     std::string drv;
     if (f) {
         char line[256];
@@ -589,7 +626,7 @@ uint32_t rssi_to_quality(int rssi_dbm)
 
 bool read_proc_wireless(const std::string &ifname, int *rssi_dbm, uint32_t *quality)
 {
-    FILE *f = fopen("/proc/net/wireless", "r");
+    FILE *f = fopen("/proc/net/wireless", "re");
     if (!f) return false;
     char line[256];
     bool found = false;
@@ -603,16 +640,22 @@ bool read_proc_wireless(const std::string &ifname, int *rssi_dbm, uint32_t *qual
         unsigned status = 0;
         double link = 0, level = 0, noise = 0;
         if (sscanf(colon + 1, " %x %lf %lf %lf", &status, &link, &level, &noise) >= 3) {
+            /* Modern cfg80211 drivers report level == 0 when WEXT signal stats are unsupported */
             int rssi = (level > 0 && level <= 255) ? (int)(level - 256) : (int)level;
-            if (rssi < -120 || rssi > 0) rssi = -60;
-            if (rssi_dbm) *rssi_dbm = rssi;
-            if (quality) {
-                uint32_t q = rssi_to_quality(rssi);
-                if (link > 0 && link <= 70) q = (uint32_t)((link * 100.0) / 70.0 + 0.5);
-                if (q > 100) q = 100;
-                *quality = q;
+            bool valid_rssi = (level != 0.0) && (rssi >= -120 && rssi < 0);
+            bool valid_link = (link > 0.0);
+            if (valid_rssi || valid_link) {
+                if (!valid_rssi) rssi = -60;
+                if (rssi_dbm) *rssi_dbm = rssi;
+                if (quality) {
+                    uint32_t q = valid_rssi ? rssi_to_quality(rssi) : 75;
+                    if (valid_link && link <= 70.0) q = (uint32_t)((link * 100.0) / 70.0 + 0.5);
+                    else if (valid_link && link <= 100.0 && !valid_rssi) q = (uint32_t)(link + 0.5);
+                    if (q > 100) q = 100;
+                    *quality = q;
+                }
+                found = true;
             }
-            found = true;
         }
         break;
     }
@@ -625,8 +668,10 @@ void read_rfkill_state(const std::string &ifname, DWORD *sw_state, DWORD *hw_sta
     *sw_state = DOT11_RADIO_ON;
     *hw_state = DOT11_RADIO_ON;
     std::string dirp = "/sys/class/net/" + ifname + "/phy80211";
-    DIR *d = opendir(dirp.c_str());
-    if (!d) return;
+    int dfd = open(dirp.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) return;
+    DIR *d = fdopendir(dfd);
+    if (!d) { close(dfd); return; }
     while (dirent *e = readdir(d)) {
         if (strncmp(e->d_name, "rfkill", 6)) continue;
         std::string base = dirp + "/" + e->d_name;
@@ -645,10 +690,11 @@ struct nl_bss {
     BYTE bssid[6] = {};
     uint32_t freq_mhz = 0;
     int32_t rssi_dbm = -60;
+    bool has_signal = false;
     uint16_t beacon_int = 100;
     uint16_t capability = 0;
     uint64_t tsf = 0;
-    DWORD phy_type = DOT11_PHY_HT;
+    DWORD phy_type = DOT11_PHY_UNKNOWN;
     DWORD bss_type = DOT11_BSS_INFRA;
     bool associated = false;
     bool security = false;
@@ -668,10 +714,10 @@ void parse_80211_ies(const BYTE *ies, size_t len, nl_bss &out)
 {
     size_t pos = 0;
     bool has_rsn = false, has_wpa = false;
-    while (pos + 2 <= len) {
+    while (pos <= len && len - pos >= 2) {
         BYTE id = ies[pos], elen = ies[pos + 1];
         pos += 2;
-        if (pos + elen > len) break;
+        if (elen > len - pos) break;
         const BYTE *data = ies + pos;
         if (id == 0 && elen <= DOT11_SSID_MAX_LEN) {
             out.ssid.assign((const char *)data, elen);
@@ -703,34 +749,75 @@ void parse_80211_ies(const BYTE *ies, size_t len, nl_bss &out)
     }
 }
 
+uint64_t mono_ms()
+{
+    timespec ts = {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
+
 bool nl_send_recv(int fd, const void *req, size_t req_len, uint32_t seq,
                   void (*cb)(const nlmsghdr *, const genlmsghdr *, const BYTE *, size_t, void *), void *ctx)
 {
     sockaddr_nl sa = {};
     sa.nl_family = AF_NETLINK;
-    if (sendto(fd, req, req_len, 0, (sockaddr *)&sa, sizeof sa) < 0) return false;
-    BYTE buf[16384];
+    ssize_t sr;
+    do { sr = sendto(fd, req, req_len, 0, (sockaddr *)&sa, sizeof sa); } while (sr < 0 && errno == EINTR);
+    if (sr < 0) return false;
+
+    size_t buf_cap = 16384;
+    BYTE *buf = (BYTE *)malloc(buf_cap);
+    if (!buf) return false;
+    bool ok = false;
+    uint64_t deadline = mono_ms() + 250;
+
     for (;;) {
-        pollfd pfd = { fd, POLLIN, 0 };
-        int pr = poll(&pfd, 1, 250);
-        if (pr <= 0) return false;
-        ssize_t n = recv(fd, buf, sizeof buf, 0);
-        if (n < 0) { if (errno == EINTR) continue; return false; }
-        if (n == 0) return true;
-        size_t off = 0;
-        while (off + sizeof(nlmsghdr) <= (size_t)n) {
+        int pr;
+        for (;;) {
+            uint64_t now = mono_ms();
+            if (now >= deadline) { free(buf); return false; }
+            int rem = (int)(deadline - now);
+            pollfd pfd = { fd, POLLIN, 0 };
+            pr = poll(&pfd, 1, rem);
+            if (pr < 0 && errno == EINTR) continue;
+            break;
+        }
+        if (pr <= 0) break;
+
+        ssize_t peek;
+        do { peek = recv(fd, nullptr, 0, MSG_PEEK | MSG_TRUNC); } while (peek < 0 && errno == EINTR);
+        if (peek < 0) break;
+        if (peek == 0) { ok = true; break; }
+        size_t need = (size_t)peek;
+        if (need > WLAN_MAX_BLOB_SIZE) need = WLAN_MAX_BLOB_SIZE;
+        if (need > buf_cap) {
+            BYTE *nb = (BYTE *)realloc(buf, need);
+            if (!nb) break;
+            buf = nb;
+            buf_cap = need;
+        }
+
+        ssize_t n;
+        do { n = recv(fd, buf, buf_cap, 0); } while (n < 0 && errno == EINTR);
+        if (n < 0) break;
+        if (n == 0) { ok = true; break; }
+
+        size_t off = 0, un = (size_t)n;
+        bool finished = false;
+        while (off <= un && un - off >= sizeof(nlmsghdr)) {
             nlmsghdr hdr;
             memcpy(&hdr, buf + off, sizeof hdr);
-            if (hdr.nlmsg_len < sizeof(nlmsghdr) || off + hdr.nlmsg_len > (size_t)n) break;
+            if (hdr.nlmsg_len < sizeof(nlmsghdr) || hdr.nlmsg_len > un - off) break;
             if (hdr.nlmsg_seq == seq) {
-                if (hdr.nlmsg_type == NLMSG_DONE) return true;
+                if (hdr.nlmsg_type == NLMSG_DONE) { ok = true; finished = true; break; }
                 if (hdr.nlmsg_type == NLMSG_ERROR) {
                     if (hdr.nlmsg_len >= sizeof(nlmsghdr) + sizeof(nlmsgerr)) {
                         nlmsgerr err;
                         memcpy(&err, buf + off + sizeof(nlmsghdr), sizeof err);
-                        return err.error == 0;
+                        ok = (err.error == 0);
                     }
-                    return false;
+                    finished = true;
+                    break;
                 }
                 if (hdr.nlmsg_len >= NLMSG_HDRLEN + GENL_HDRLEN) {
                     genlmsghdr gh;
@@ -739,11 +826,16 @@ bool nl_send_recv(int fd, const void *req, size_t req_len, uint32_t seq,
                     size_t alen = hdr.nlmsg_len - (NLMSG_HDRLEN + GENL_HDRLEN);
                     cb(&hdr, &gh, attrs, alen, ctx);
                 }
-                if (!(hdr.nlmsg_flags & NLM_F_MULTI)) return true;
+                if (!(hdr.nlmsg_flags & NLM_F_MULTI)) { ok = true; finished = true; break; }
             }
-            off += NLMSG_ALIGN(hdr.nlmsg_len);
+            size_t step = NLMSG_ALIGN((size_t)hdr.nlmsg_len);
+            if (step < sizeof(nlmsghdr) || step > un - off) break;
+            off += step;
         }
+        if (finished) break;
     }
+    free(buf);
+    return ok;
 }
 
 void put_nla(BYTE *buf, size_t &off, uint16_t type, const void *data, size_t len)
@@ -779,16 +871,18 @@ int nl80211_open(uint16_t *fam_out)
     uint16_t fam = 0;
     auto on_fam = [](const nlmsghdr *, const genlmsghdr *, const BYTE *attrs, size_t alen, void *c) {
         size_t p = 0;
-        while (p + NLA_HDRLEN <= alen) {
+        while (p <= alen && alen - p >= NLA_HDRLEN) {
             nlattr a;
             memcpy(&a, attrs + p, sizeof a);
-            if (a.nla_len < NLA_HDRLEN || p + a.nla_len > alen) break;
+            if (a.nla_len < NLA_HDRLEN || a.nla_len > alen - p) break;
             if ((a.nla_type & NLA_TYPE_MASK) == CTRL_ATTR_FAMILY_ID && a.nla_len >= NLA_HDRLEN + 2) {
                 uint16_t id = 0;
                 memcpy(&id, attrs + p + NLA_HDRLEN, 2);
                 *(uint16_t *)c = id;
             }
-            p += NLA_ALIGN(a.nla_len);
+            size_t step = NLA_ALIGN((size_t)a.nla_len);
+            if (step < NLA_HDRLEN || step > alen - p) break;
+            p += step;
         }
     };
     if (!nl_send_recv(fd, req, off, 1, on_fam, &fam) || !fam) { close(fd); return -1; }
@@ -814,10 +908,10 @@ void nl80211_query_if(int fd, uint16_t fam, uint32_t ifindex, nl_if_info &out)
         nl_if_info *info = (nl_if_info *)c;
         info->got = true;
         size_t p = 0;
-        while (p + NLA_HDRLEN <= alen) {
+        while (p <= alen && alen - p >= NLA_HDRLEN) {
             nlattr a;
             memcpy(&a, attrs + p, sizeof a);
-            if (a.nla_len < NLA_HDRLEN || p + a.nla_len > alen) break;
+            if (a.nla_len < NLA_HDRLEN || a.nla_len > alen - p) break;
             const BYTE *val = attrs + p + NLA_HDRLEN;
             size_t vlen = a.nla_len - NLA_HDRLEN;
             switch (a.nla_type & NLA_TYPE_MASK) {
@@ -835,7 +929,9 @@ void nl80211_query_if(int fd, uint16_t fam, uint32_t ifindex, nl_if_info &out)
                 }
                 break;
             }
-            p += NLA_ALIGN(a.nla_len);
+            size_t step = NLA_ALIGN((size_t)a.nla_len);
+            if (step < NLA_HDRLEN || step > alen - p) break;
+            p += step;
         }
     };
     nl_send_recv(fd, req, off, 2, on_if, &out);
@@ -858,18 +954,18 @@ void nl80211_query_scan(int fd, uint16_t fam, uint32_t ifindex, std::vector<nl_b
     auto on_bss = [](const nlmsghdr *, const genlmsghdr *, const BYTE *attrs, size_t alen, void *c) {
         auto *vec = (std::vector<nl_bss> *)c;
         size_t p = 0;
-        while (p + NLA_HDRLEN <= alen) {
+        while (p <= alen && alen - p >= NLA_HDRLEN) {
             nlattr a;
             memcpy(&a, attrs + p, sizeof a);
-            if (a.nla_len < NLA_HDRLEN || p + a.nla_len > alen) break;
+            if (a.nla_len < NLA_HDRLEN || a.nla_len > alen - p) break;
             if ((a.nla_type & NLA_TYPE_MASK) == NL80211_ATTR_BSS) {
                 nl_bss b;
                 const BYTE *sub = attrs + p + NLA_HDRLEN;
                 size_t slen = a.nla_len - NLA_HDRLEN, sp = 0;
-                while (sp + NLA_HDRLEN <= slen) {
+                while (sp <= slen && slen - sp >= NLA_HDRLEN) {
                     nlattr sa;
                     memcpy(&sa, sub + sp, sizeof sa);
-                    if (sa.nla_len < NLA_HDRLEN || sp + sa.nla_len > slen) break;
+                    if (sa.nla_len < NLA_HDRLEN || sa.nla_len > slen - sp) break;
                     const BYTE *v = sub + sp + NLA_HDRLEN;
                     size_t vl = sa.nla_len - NLA_HDRLEN;
                     switch (sa.nla_type & NLA_TYPE_MASK) {
@@ -892,7 +988,7 @@ void nl80211_query_scan(int fd, uint16_t fam, uint32_t ifindex, std::vector<nl_b
                         }
                         break;
                     case NL80211_BSS_SIGNAL_MBM:
-                        if (vl >= 4) { int32_t mbm = 0; memcpy(&mbm, v, 4); b.rssi_dbm = mbm / 100; }
+                        if (vl >= 4) { int32_t mbm = 0; memcpy(&mbm, v, 4); b.rssi_dbm = mbm / 100; b.has_signal = true; }
                         break;
                     case NL80211_BSS_STATUS:
                         if (vl >= 4) {
@@ -903,16 +999,21 @@ void nl80211_query_scan(int fd, uint16_t fam, uint32_t ifindex, std::vector<nl_b
                         }
                         break;
                     case NL80211_BSS_INFORMATION_ELEMENTS:
-                        b.ies.assign(v, v + vl);
+                        if (vl <= 65536) b.ies.assign(v, v + vl);
                         break;
                     }
-                    sp += NLA_ALIGN(sa.nla_len);
+                    size_t sstep = NLA_ALIGN((size_t)sa.nla_len);
+                    if (sstep < NLA_HDRLEN || sstep > slen - sp) break;
+                    sp += sstep;
                 }
                 if (!b.ies.empty()) parse_80211_ies(b.ies.data(), b.ies.size(), b);
-                if (b.freq_mhz >= 5000 && b.phy_type < DOT11_PHY_OFDM) b.phy_type = DOT11_PHY_OFDM;
+                if (b.phy_type == DOT11_PHY_UNKNOWN)
+                    b.phy_type = (b.freq_mhz >= 5000) ? DOT11_PHY_OFDM : DOT11_PHY_ERP;
                 vec->push_back(std::move(b));
             }
-            p += NLA_ALIGN(a.nla_len);
+            size_t step = NLA_ALIGN((size_t)a.nla_len);
+            if (step < NLA_HDRLEN || step > alen - p) break;
+            p += step;
         }
     };
     nl_send_recv(fd, req, off, 3, on_bss, &out);
@@ -923,6 +1024,8 @@ struct wlan_if_snap {
     GUID guid;
     std::string desc;
     DWORD state;
+    std::string ssid;
+    bool secured = false;
 };
 
 std::vector<wlan_if_snap> enum_wlan_ifs()
@@ -961,6 +1064,11 @@ bool find_wlan_if(const GUID *guid, wlan_if_snap *out)
 
 /* ------------------------------------------------------------------ handle table, notifications & per-process state */
 
+struct active_cb_rec {
+    pthread_t tid;
+    uint32_t epoch;
+};
+
 struct wlan_handle {
     bool active = false;
     uint32_t gen = 0;
@@ -969,7 +1077,13 @@ struct wlan_handle {
     BOOL ignore_dup = FALSE;
     WLAN_NOTIFICATION_CALLBACK_ callback = nullptr;
     void *callback_ctx = nullptr;
-    std::vector<pthread_t> cb_threads;
+    uint32_t cb_epoch = 0;
+    uint32_t waiters = 0;
+    bool has_last = false;
+    DWORD last_src = 0;
+    DWORD last_code = 0;
+    GUID last_guid = {};
+    std::vector<active_cb_rec> active_cbs;
 };
 
 struct wlan_profile {
@@ -987,17 +1101,20 @@ struct wlan_if_state_cfg {
     BOOL bg_scan = TRUE;
     BOOL media_streaming = FALSE;
     DWORD bss_type = DOT11_BSS_INFRA;
-    DWORD op_mode = 1; /* DOT11_OPERATION_MODE_EXTENSIBLE_STATION */
+    DWORD op_mode = 0x00000004; /* DOT11_OPERATION_MODE_EXTENSIBLE_STATION */
     std::vector<wlan_profile> profiles;
 };
 
 struct wlan_state {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cb_cond = PTHREAD_COND_INITIALIZER;
+    pthread_cond_t scan_cond = PTHREAD_COND_INITIALIZER;
     std::vector<wlan_handle> handles;
     uint32_t next_gen = 1;
     bool listening = false;
     std::vector<wlan_if_snap> last_ifs;
+    bool scan_worker_started = false;
+    std::vector<GUID> scan_queue;
 
     /* Global AutoConfig parameters */
     BOOL show_denied = FALSE;
@@ -1049,10 +1166,14 @@ wlan_handle *lookup_handle_locked(wlan_state &st, HANDLE h, size_t *idx_out = nu
     return &e;
 }
 
-bool has_other_cb_locked(const wlan_handle &h)
+bool has_other_cb_locked(const wlan_handle &h, bool filter_epoch = false, uint32_t max_epoch = 0)
 {
     pthread_t self = pthread_self();
-    for (pthread_t t : h.cb_threads) if (!pthread_equal(t, self)) return true;
+    for (const active_cb_rec &r : h.active_cbs) {
+        if (pthread_equal(r.tid, self)) continue;
+        if (filter_epoch && r.epoch > max_epoch) continue;
+        return true;
+    }
     return false;
 }
 
@@ -1064,7 +1185,7 @@ DWORD check_handle(HANDLE h)
     return lookup_handle_locked(st, h) ? ERR_SUCCESS_ : ERR_INVALID_HANDLE_;
 }
 
-void dispatch_wlan_event(DWORD src, DWORD code, const GUID &guid)
+void dispatch_wlan_event(DWORD src, DWORD code, const GUID &guid, const void *data = nullptr, DWORD data_size = 0)
 {
     wlan_state &st = state();
     struct target { size_t idx; uint32_t gen; };
@@ -1081,18 +1202,28 @@ void dispatch_wlan_event(DWORD src, DWORD code, const GUID &guid)
     nd.NotificationSource = src;
     nd.NotificationCode = code;
     nd.InterfaceGuid = guid;
+    nd.dwDataSize = data_size;
+    nd.pData = const_cast<void *>(data);
     pthread_t self = pthread_self();
     for (const target &t : targets) {
         WLAN_NOTIFICATION_CALLBACK_ cb = nullptr;
         void *ctx = nullptr;
+        uint32_t epoch = 0;
         {
             tt::ScopedLock l(st.lock);
             if (t.idx < st.handles.size()) {
                 wlan_handle &h = st.handles[t.idx];
                 if (h.active && h.gen == t.gen && h.callback && (h.notif_src & src)) {
+                    if (h.ignore_dup && h.has_last && h.last_src == src && h.last_code == code && h.last_guid == guid)
+                        continue;
+                    h.has_last = true;
+                    h.last_src = src;
+                    h.last_code = code;
+                    h.last_guid = guid;
                     cb = h.callback;
                     ctx = h.callback_ctx;
-                    h.cb_threads.push_back(self);
+                    epoch = h.cb_epoch;
+                    h.active_cbs.push_back({ self, epoch });
                 }
             }
         }
@@ -1100,20 +1231,42 @@ void dispatch_wlan_event(DWORD src, DWORD code, const GUID &guid)
         cb(&nd, ctx);
         tt::ScopedLock l(st.lock);
         if (t.idx < st.handles.size() && st.handles[t.idx].gen == t.gen) {
-            auto &v = st.handles[t.idx].cb_threads;
+            auto &v = st.handles[t.idx].active_cbs;
             for (size_t k = 0; k < v.size(); k++) {
-                if (pthread_equal(v[k], self)) { v.erase(v.begin() + (long)k); break; }
+                if (pthread_equal(v[k].tid, self) && v[k].epoch == epoch) { v.erase(v.begin() + (long)k); break; }
             }
-            if (v.empty()) pthread_cond_broadcast(&st.cb_cond);
+            /* Unconditionally broadcast so a waiter inside another concurrent callback is never missed */
+            pthread_cond_broadcast(&st.cb_cond);
         }
     }
 }
+
+void fill_conn_notif(WLAN_CONNECTION_NOTIFICATION_DATA_ &cnd, const std::string &ssid, const std::string &fallback_name, bool secured)
+{
+    memset(&cnd, 0, sizeof cnd);
+    cnd.wlanConnectionMode = WLAN_CONN_MODE_AUTO;
+    const std::string &name = ssid.empty() ? fallback_name : ssid;
+    copy_utf8_to_wbuf(name, cnd.strProfileName, WLAN_MAX_NAME_LEN);
+    size_t slen = ssid.size() > DOT11_SSID_MAX_LEN ? DOT11_SSID_MAX_LEN : ssid.size();
+    cnd.dot11Ssid.uSSIDLength = (ULONG)slen;
+    if (slen) memcpy(cnd.dot11Ssid.ucSSID, ssid.data(), slen);
+    cnd.dot11BssType = DOT11_BSS_INFRA;
+    cnd.bSecurityEnabled = secured ? TRUE : FALSE;
+    cnd.wlanReasonCode = WLAN_REASON_SUCCESS;
+}
+
+bool tt_wlan_query_link_impl(const char *ifname, std::string *ssid_out, int *rssi_out, uint32_t *quality_out, bool *secured_out);
 
 void on_net_change(void *)
 {
     wlan_state &st = state();
     std::vector<wlan_if_snap> now = enum_wlan_ifs();
-    std::vector<std::pair<DWORD, GUID>> events;
+    for (auto &cur : now) {
+        if (cur.state == WLAN_IF_STATE_CONNECTED)
+            tt_wlan_query_link_impl(cur.ifc.name.c_str(), &cur.ssid, nullptr, nullptr, &cur.secured);
+    }
+    struct acm_ev { DWORD code; GUID guid; bool has_cnd; WLAN_CONNECTION_NOTIFICATION_DATA_ cnd; };
+    std::vector<acm_ev> events;
     {
         tt::ScopedLock l(st.lock);
         auto find_old = [&](const GUID &g) -> const wlan_if_snap * {
@@ -1123,22 +1276,134 @@ void on_net_change(void *)
         for (const auto &cur : now) {
             const wlan_if_snap *old = find_old(cur.guid);
             if (!old) {
-                events.push_back({ WLAN_NOTIF_ACM_INTERFACE_ARRIVAL, cur.guid });
+                events.push_back({ WLAN_NOTIF_ACM_INTERFACE_ARRIVAL, cur.guid, false, {} });
             } else if (old->state != cur.state) {
-                if (cur.state == WLAN_IF_STATE_CONNECTED)
-                    events.push_back({ WLAN_NOTIF_ACM_CONNECTION_COMPLETE, cur.guid });
-                else if (old->state == WLAN_IF_STATE_CONNECTED)
-                    events.push_back({ WLAN_NOTIF_ACM_DISCONNECTED, cur.guid });
+                if (cur.state == WLAN_IF_STATE_CONNECTED) {
+                    acm_ev ev{ WLAN_NOTIF_ACM_CONNECTION_COMPLETE, cur.guid, true, {} };
+                    fill_conn_notif(ev.cnd, cur.ssid, cur.ifc.name, cur.secured);
+                    events.push_back(ev);
+                } else if (old->state == WLAN_IF_STATE_CONNECTED) {
+                    acm_ev ev{ WLAN_NOTIF_ACM_DISCONNECTED, cur.guid, true, {} };
+                    fill_conn_notif(ev.cnd, old->ssid, old->ifc.name, old->secured);
+                    events.push_back(ev);
+                }
             }
         }
         for (const auto &old : st.last_ifs) {
             bool kept = false;
             for (const auto &cur : now) if (cur.guid == old.guid) { kept = true; break; }
-            if (!kept) events.push_back({ WLAN_NOTIF_ACM_INTERFACE_REMOVAL, old.guid });
+            if (!kept) events.push_back({ WLAN_NOTIF_ACM_INTERFACE_REMOVAL, old.guid, false, {} });
         }
         st.last_ifs = std::move(now);
     }
-    for (const auto &ev : events) dispatch_wlan_event(WLAN_NOTIF_SRC_ACM, ev.first, ev.second);
+    for (const auto &ev : events) {
+        if (ev.has_cnd)
+            dispatch_wlan_event(WLAN_NOTIF_SRC_ACM, ev.code, ev.guid, &ev.cnd, sizeof(ev.cnd));
+        else
+            dispatch_wlan_event(WLAN_NOTIF_SRC_ACM, ev.code, ev.guid);
+    }
+}
+
+pthread_once_t listen_once = PTHREAD_ONCE_INIT;
+void start_iphlp_listener()
+{
+    std::vector<wlan_if_snap> init = enum_wlan_ifs();
+    for (auto &cur : init) {
+        if (cur.state == WLAN_IF_STATE_CONNECTED)
+            tt_wlan_query_link_impl(cur.ifc.name.c_str(), &cur.ssid, nullptr, nullptr, &cur.secured);
+    }
+    {
+        wlan_state &st = state();
+        tt::ScopedLock l(st.lock);
+        if (!st.listening) {
+            st.last_ifs = std::move(init);
+            st.listening = true;
+        }
+    }
+    tt_iphlp_listen(on_net_change, nullptr);
+}
+
+DWORD WINAPI scan_worker_proc(void *)
+{
+    wlan_state &st = state();
+    for (;;) {
+        GUID guid = {};
+        {
+            tt::ScopedLock l(st.lock);
+            while (st.scan_queue.empty()) pthread_cond_wait(&st.scan_cond, &st.lock);
+            guid = st.scan_queue.front();
+            st.scan_queue.erase(st.scan_queue.begin());
+        }
+        dispatch_wlan_event(WLAN_NOTIF_SRC_ACM, WLAN_NOTIF_ACM_SCAN_COMPLETE, guid);
+    }
+    return 0;
+}
+
+void enqueue_scan_complete(const GUID &guid)
+{
+    wlan_state &st = state();
+    bool need_spawn = false;
+    {
+        tt::ScopedLock l(st.lock);
+        if (st.scan_queue.size() < 256) st.scan_queue.push_back(guid);
+        if (!st.scan_worker_started) {
+            st.scan_worker_started = true;
+            need_spawn = true;
+        }
+        pthread_cond_signal(&st.scan_cond);
+    }
+    if (need_spawn) {
+        using ct_t = HANDLE (WINAPI *)(void *, size_t, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
+        using ch_t = BOOL (WINAPI *)(HANDLE);
+        auto ct = (ct_t)tt_builtin_lookup("kernel32", "CreateThread");
+        auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+        HANDLE th = ct ? ct(nullptr, 64 << 10, scan_worker_proc, nullptr, 0, nullptr) : nullptr;
+        if (th) { if (ch) ch(th); }
+        else {
+            tt::ScopedLock l(st.lock);
+            st.scan_worker_started = false;
+        }
+    }
+}
+
+bool tt_wlan_query_link_impl(const char *ifname, std::string *ssid_out, int *rssi_out, uint32_t *quality_out, bool *secured_out)
+{
+    if (!ifname || !*ifname) return false;
+    std::string name(ifname);
+    int rssi = -60;
+    uint32_t quality = 75;
+    bool got_proc = read_proc_wireless(name, &rssi, &quality);
+    bool got_any = got_proc;
+    std::string ssid;
+    bool secured = false;
+
+    uint16_t fam = 0;
+    int fd = nl80211_open(&fam);
+    if (fd >= 0) {
+        uint32_t idx = if_nametoindex(name.c_str());
+        if (idx) {
+            nl_if_info info;
+            nl80211_query_if(fd, fam, idx, info);
+            if (!info.ssid.empty()) { ssid = info.ssid; got_any = true; }
+            std::vector<nl_bss> bss;
+            nl80211_query_scan(fd, fam, idx, bss);
+            for (const nl_bss &b : bss) {
+                if (!b.associated) continue;
+                if (ssid.empty() && !b.ssid.empty()) ssid = b.ssid;
+                /* Prefer live nl80211 signal strength over /proc/net/wireless */
+                if (b.has_signal) { rssi = b.rssi_dbm; quality = rssi_to_quality(rssi); }
+                secured = b.security;
+                got_any = true;
+                break;
+            }
+        }
+        close(fd);
+    }
+    if (ssid_out) *ssid_out = ssid;
+    if (rssi_out) *rssi_out = rssi;
+    if (quality_out) *quality_out = quality;
+    if (secured_out) *secured_out = secured;
+    return got_any;
 }
 
 std::u16string extract_xml_tag(const WCHAR *xml, const char16_t *open_tag, const char16_t *close_tag)
@@ -1212,45 +1477,15 @@ const char16_t *reason_text(DWORD code)
 
 } // namespace
 
-/* Internal helper shared with src/winrt_net.cpp for WLAN ConnectionProfile details */
+/* Internal helpers shared with src/winrt_net.cpp for WLAN ConnectionProfile details */
+bool tt_wlan_is_wireless(const char *ifname)
+{
+    return ifname && *ifname && is_wireless_name(ifname);
+}
+
 bool tt_wlan_query_link(const char *ifname, std::string *ssid_out, int *rssi_out, uint32_t *quality_out, bool *secured_out)
 {
-    if (!ifname || !*ifname) return false;
-    std::string name(ifname);
-    int rssi = -60;
-    uint32_t quality = 75;
-    bool got_proc = read_proc_wireless(name, &rssi, &quality);
-    bool got_any = got_proc;
-    std::string ssid;
-    bool secured = false;
-
-    uint16_t fam = 0;
-    int fd = nl80211_open(&fam);
-    if (fd >= 0) {
-        uint32_t idx = 0;
-        for (const tt_net::ifc &i : tt_net::interfaces()) if (i.name == name) { idx = i.index; break; }
-        if (idx) {
-            nl_if_info info;
-            nl80211_query_if(fd, fam, idx, info);
-            if (!info.ssid.empty()) { ssid = info.ssid; got_any = true; }
-            std::vector<nl_bss> bss;
-            nl80211_query_scan(fd, fam, idx, bss);
-            for (const nl_bss &b : bss) {
-                if (!b.associated) continue;
-                if (ssid.empty() && !b.ssid.empty()) ssid = b.ssid;
-                if (!got_proc) { rssi = b.rssi_dbm; quality = rssi_to_quality(rssi); }
-                secured = b.security;
-                got_any = true;
-                break;
-            }
-        }
-        close(fd);
-    }
-    if (ssid_out) *ssid_out = ssid;
-    if (rssi_out) *rssi_out = rssi;
-    if (quality_out) *quality_out = quality;
-    if (secured_out) *secured_out = secured;
-    return got_any;
+    return tt_wlan_query_link_impl(ifname, ssid_out, rssi_out, quality_out, secured_out);
 }
 
 /* ------------------------------------------------------------------ Exported WLAN API */
@@ -1282,7 +1517,7 @@ static WINAPI DWORD tt_WlanOpenHandle(DWORD dwClientVersion, void *pReserved, DW
     tt::ScopedLock l(st.lock);
     size_t slot = st.handles.size();
     for (size_t i = 0; i < st.handles.size(); i++) {
-        if (!st.handles[i].active && st.handles[i].cb_threads.empty()) { slot = i; break; }
+        if (!st.handles[i].active && st.handles[i].active_cbs.empty() && st.handles[i].waiters == 0) { slot = i; break; }
     }
     if (slot == st.handles.size()) {
         if (st.handles.size() >= 1024) return ERR_REMOTE_SESSION_LIMIT_;
@@ -1309,12 +1544,16 @@ static WINAPI DWORD tt_WlanCloseHandle(HANDLE hClientHandle, void *pReserved)
     size_t idx = 0;
     wlan_handle *e = lookup_handle_locked(st, hClientHandle, &idx);
     if (!e) return ERR_INVALID_HANDLE_;
+    uint32_t my_gen = e->gen;
     e->active = false;
     e->notif_src = 0;
     e->callback = nullptr;
     e->callback_ctx = nullptr;
-    while (has_other_cb_locked(st.handles[idx]))
+    e->cb_epoch++;
+    e->waiters++;
+    while (st.handles[idx].gen == my_gen && has_other_cb_locked(st.handles[idx]))
         pthread_cond_wait(&st.cb_cond, &st.lock);
+    st.handles[idx].waiters--;
     return ERR_SUCCESS_;
 }
 
@@ -1349,7 +1588,6 @@ static WINAPI DWORD tt_WlanRegisterNotification(HANDLE hClientHandle, DWORD dwNo
     if (dwNotifSource != WLAN_NOTIF_SRC_NONE && !funcCallback) return ERR_INVALID_PARAMETER_;
 
     wlan_state &st = state();
-    bool start_listen = false;
     DWORD prev = 0;
     {
         tt::ScopedLock l(st.lock);
@@ -1357,20 +1595,28 @@ static WINAPI DWORD tt_WlanRegisterNotification(HANDLE hClientHandle, DWORD dwNo
         wlan_handle *e = lookup_handle_locked(st, hClientHandle, &idx);
         if (!e) return ERR_INVALID_HANDLE_;
         prev = e->notif_src;
+        WLAN_NOTIFICATION_CALLBACK_ new_cb = dwNotifSource ? funcCallback : nullptr;
+        void *new_ctx = dwNotifSource ? pCallbackContext : nullptr;
+        bool need_drain = (dwNotifSource == WLAN_NOTIF_SRC_NONE) ||
+                          (e->callback && (e->callback != new_cb || e->callback_ctx != new_ctx));
+        uint32_t my_gen = e->gen;
+        uint32_t drain_epoch = e->cb_epoch;
+        if (need_drain) e->cb_epoch++;
         e->notif_src = dwNotifSource;
         e->ignore_dup = bIgnoreDuplicate;
-        e->callback = dwNotifSource ? funcCallback : nullptr;
-        e->callback_ctx = dwNotifSource ? pCallbackContext : nullptr;
-        if (dwNotifSource == WLAN_NOTIF_SRC_NONE) {
-            while (has_other_cb_locked(st.handles[idx]))
+        e->callback = new_cb;
+        e->callback_ctx = new_ctx;
+        e->has_last = false;
+        if (need_drain) {
+            e->waiters++;
+            while (st.handles[idx].gen == my_gen &&
+                   has_other_cb_locked(st.handles[idx], dwNotifSource != WLAN_NOTIF_SRC_NONE, drain_epoch))
                 pthread_cond_wait(&st.cb_cond, &st.lock);
-        } else if (!st.listening) {
-            st.listening = true;
-            st.last_ifs = enum_wlan_ifs();
-            start_listen = true;
+            st.handles[idx].waiters--;
         }
     }
-    if (start_listen) tt_iphlp_listen(on_net_change, nullptr);
+    /* Ensure the shared rtnetlink monitor is active before any registering caller returns */
+    if (dwNotifSource != WLAN_NOTIF_SRC_NONE) pthread_once(&listen_once, start_iphlp_listener);
     if (pdwPrevNotifSource) *pdwPrevNotifSource = prev;
     return ERR_SUCCESS_;
 }
@@ -1499,7 +1745,8 @@ static WINAPI DWORD tt_WlanQueryInterface(HANDLE hClientHandle, const GUID *pInt
         if (has_bss) memcpy(ca->wlanAssociationAttributes.dot11Bssid, assoc_bss.bssid, 6);
         ca->wlanAssociationAttributes.dot11PhyType = has_bss ? assoc_bss.phy_type : DOT11_PHY_HT;
         ca->wlanAssociationAttributes.uDot11PhyIndex = 0;
-        ca->wlanAssociationAttributes.wlanSignalQuality = got_proc ? quality : (has_bss ? rssi_to_quality(assoc_bss.rssi_dbm) : quality);
+        ca->wlanAssociationAttributes.wlanSignalQuality =
+            (has_bss && assoc_bss.has_signal) ? rssi_to_quality(assoc_bss.rssi_dbm) : (got_proc ? quality : 75);
         ULONG kbps = (ULONG)(snap.ifc.speed / 1000);
         if (!kbps) kbps = 54000;
         ca->wlanAssociationAttributes.ulRxRate = kbps;
@@ -1561,6 +1808,17 @@ static WINAPI DWORD tt_WlanSetInterface(HANDLE hClientHandle, const GUID *pInter
     if (herr) return herr;
     wlan_if_snap snap;
     if (!find_wlan_if(pInterfaceGuid, &snap)) return ERR_NOT_FOUND_;
+
+    switch (OpCode) {
+    case OP_AUTOCONF_ENABLED:
+    case OP_BG_SCAN_ENABLED:
+    case OP_MEDIA_STREAMING:
+    case OP_BSS_TYPE:
+    case OP_CURRENT_OP_MODE:
+        break;
+    default:
+        return ERR_NOT_SUPPORTED_;
+    }
     if (dwDataSize != sizeof(DWORD)) return ERR_INVALID_PARAMETER_;
 
     DWORD val = 0;
@@ -1656,15 +1914,16 @@ static WINAPI DWORD tt_WlanSetAutoConfigParameter(HANDLE hClientHandle, DWORD Op
     }
 }
 
-static WINAPI DWORD tt_WlanScan(HANDLE hClientHandle, const GUID *pInterfaceGuid, const DOT11_SSID_ *,
+static WINAPI DWORD tt_WlanScan(HANDLE hClientHandle, const GUID *pInterfaceGuid, const DOT11_SSID_ *pDot11Ssid,
                                 const WLAN_RAW_DATA_ *, void *pReserved)
 {
     if (!hClientHandle || !pInterfaceGuid || pReserved) return ERR_INVALID_PARAMETER_;
+    if (pDot11Ssid && pDot11Ssid->uSSIDLength > DOT11_SSID_MAX_LEN) return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
     wlan_if_snap snap;
     if (!find_wlan_if(pInterfaceGuid, &snap)) return ERR_NOT_FOUND_;
-    dispatch_wlan_event(WLAN_NOTIF_SRC_ACM, WLAN_NOTIF_ACM_SCAN_COMPLETE, snap.guid);
+    enqueue_scan_complete(snap.guid);
     return ERR_SUCCESS_;
 }
 
@@ -1762,6 +2021,7 @@ static WINAPI DWORD tt_WlanGetAvailableNetworkList2(HANDLE hClientHandle, const 
     for (size_t i = 0; i < nets.size(); i++) {
         WLAN_AVAILABLE_NETWORK_ v1 = {};
         fill_avail_v1(v1, nets[i], counts[i]);
+        static_assert(offsetof(WLAN_AVAILABLE_NETWORK_, dwReserved) == offsetof(WLAN_AVAILABLE_NETWORK_V2_, AccessNetworkOptions));
         memcpy(&list->Network[i], &v1, offsetof(WLAN_AVAILABLE_NETWORK_, dwReserved));
     }
     *ppList = list;
@@ -1773,6 +2033,8 @@ static WINAPI DWORD tt_WlanGetNetworkBssList(HANDLE hClientHandle, const GUID *p
                                              WLAN_BSS_LIST_ **ppWlanBssList)
 {
     if (!hClientHandle || !pInterfaceGuid || pReserved || !ppWlanBssList) return ERR_INVALID_PARAMETER_;
+    if (pDot11Ssid && pDot11Ssid->uSSIDLength > DOT11_SSID_MAX_LEN) return ERR_INVALID_PARAMETER_;
+    if (pDot11Ssid && (dot11BssType < DOT11_BSS_INFRA || dot11BssType > DOT11_BSS_ANY)) return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
     wlan_if_snap snap;
@@ -1908,6 +2170,8 @@ static WINAPI DWORD tt_WlanSetProfile(HANDLE hClientHandle, const GUID *pInterfa
 {
     if (!hClientHandle || !pInterfaceGuid || !strProfileXml || pReserved || !pdwReasonCode)
         return ERR_INVALID_PARAMETER_;
+    size_t xml_len = 0;
+    if (!bounded_wcslen(strProfileXml, WLAN_MAX_STR_CHARS, &xml_len)) return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
     wlan_if_snap snap;
@@ -1924,15 +2188,16 @@ static WINAPI DWORD tt_WlanSetProfile(HANDLE hClientHandle, const GUID *pInterfa
     for (auto &p : c.profiles) {
         if (p.name == name) {
             if (!bOverwrite) { *pdwReasonCode = WLAN_REASON_SUCCESS; return ERR_ALREADY_EXISTS_; }
-            p.xml.assign((const char16_t *)strProfileXml);
+            p.xml.assign((const char16_t *)strProfileXml, xml_len);
             p.flags = dwFlags;
             *pdwReasonCode = WLAN_REASON_SUCCESS;
             return ERR_SUCCESS_;
         }
     }
+    if (c.profiles.size() >= WLAN_MAX_PROFILES) return ERR_NOT_ENOUGH_MEMORY_;
     wlan_profile np;
     np.name = std::move(name);
-    np.xml.assign((const char16_t *)strProfileXml);
+    np.xml.assign((const char16_t *)strProfileXml, xml_len);
     np.flags = dwFlags;
     c.profiles.push_back(std::move(np));
     *pdwReasonCode = WLAN_REASON_SUCCESS;
@@ -1975,9 +2240,13 @@ static WINAPI DWORD tt_WlanRenameProfile(HANDLE hClientHandle, const GUID *pInte
     wlan_state &st = state();
     tt::ScopedLock l(st.lock);
     wlan_if_state_cfg &c = cfg_locked(st, snap.guid);
+    wlan_profile *target = nullptr;
+    for (auto &p : c.profiles) if (p.name == oldn) { target = &p; break; }
+    if (!target) return ERR_NOT_FOUND_;
+    if (oldn == newn) return ERR_SUCCESS_;
     for (const auto &p : c.profiles) if (p.name == newn) return ERR_ALREADY_EXISTS_;
-    for (auto &p : c.profiles) if (p.name == oldn) { p.name = std::move(newn); return ERR_SUCCESS_; }
-    return ERR_NOT_FOUND_;
+    target->name = std::move(newn);
+    return ERR_SUCCESS_;
 }
 
 static WINAPI DWORD tt_WlanGetProfileCustomUserData(HANDLE hClientHandle, const GUID *pInterfaceGuid,
@@ -2014,7 +2283,8 @@ static WINAPI DWORD tt_WlanSetProfileCustomUserData(HANDLE hClientHandle, const 
                                                     const WCHAR *strProfileName, DWORD dwDataSize,
                                                     const BYTE *pData, void *pReserved)
 {
-    if (!hClientHandle || !pInterfaceGuid || !strProfileName || !*strProfileName || pReserved || (dwDataSize && !pData))
+    if (!hClientHandle || !pInterfaceGuid || !strProfileName || !*strProfileName || pReserved ||
+        (dwDataSize && !pData) || dwDataSize > WLAN_MAX_BLOB_SIZE)
         return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
@@ -2048,17 +2318,20 @@ static WINAPI DWORD tt_WlanSetProfileList(HANDLE hClientHandle, const GUID *pInt
     tt::ScopedLock l(st.lock);
     wlan_if_state_cfg &c = cfg_locked(st, snap.guid);
     std::vector<wlan_profile> reordered;
+    std::vector<bool> used(c.profiles.size(), false);
     for (DWORD i = 0; i < dwItems; i++) {
         if (!strProfileNames[i]) return ERR_INVALID_PARAMETER_;
         std::u16string want((const char16_t *)strProfileNames[i]);
-        for (auto &p : c.profiles) {
-            if (p.name == want) { reordered.push_back(p); break; }
+        for (size_t j = 0; j < c.profiles.size(); j++) {
+            if (!used[j] && c.profiles[j].name == want) {
+                used[j] = true;
+                reordered.push_back(std::move(c.profiles[j]));
+                break;
+            }
         }
     }
-    for (auto &p : c.profiles) {
-        bool already = false;
-        for (const auto &r : reordered) if (r.name == p.name) { already = true; break; }
-        if (!already) reordered.push_back(p);
+    for (size_t j = 0; j < c.profiles.size(); j++) {
+        if (!used[j]) reordered.push_back(std::move(c.profiles[j]));
     }
     c.profiles = std::move(reordered);
     return ERR_SUCCESS_;
@@ -2095,7 +2368,7 @@ static WINAPI DWORD tt_WlanSetProfileEapUserData(HANDLE hClientHandle, const GUI
                                                  DWORD dwEapUserDataSize, const BYTE *pbEapUserData, void *pReserved)
 {
     if (!hClientHandle || !pInterfaceGuid || !strProfileName || !*strProfileName || pReserved ||
-        (dwEapUserDataSize && !pbEapUserData))
+        (dwEapUserDataSize && !pbEapUserData) || dwEapUserDataSize > WLAN_MAX_BLOB_SIZE)
         return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
@@ -2122,6 +2395,8 @@ static WINAPI DWORD tt_WlanSetProfileEapXmlUserData(HANDLE hClientHandle, const 
 {
     if (!hClientHandle || !pInterfaceGuid || !strProfileName || !*strProfileName || !strEapXmlUserData || pReserved)
         return ERR_INVALID_PARAMETER_;
+    size_t xml_len = 0;
+    if (!bounded_wcslen(strEapXmlUserData, WLAN_MAX_STR_CHARS, &xml_len)) return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
     wlan_if_snap snap;
@@ -2133,7 +2408,7 @@ static WINAPI DWORD tt_WlanSetProfileEapXmlUserData(HANDLE hClientHandle, const 
     wlan_if_state_cfg &c = cfg_locked(st, snap.guid);
     for (auto &p : c.profiles) {
         if (p.name == want) {
-            p.eap_xml.assign((const char16_t *)strEapXmlUserData);
+            p.eap_xml.assign((const char16_t *)strEapXmlUserData, xml_len);
             return ERR_SUCCESS_;
         }
     }
@@ -2243,16 +2518,18 @@ static WINAPI DWORD tt_WlanGetSecuritySettings(HANDLE hClientHandle, DWORD Secur
 
     static const char16_t default_sddl[] = u"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGX;;;AU)";
     std::u16string sddl;
+    bool user_set = false;
     {
         wlan_state &st = state();
         tt::ScopedLock l(st.lock);
-        sddl = st.sddls[SecurableObject].empty() ? std::u16string(default_sddl) : st.sddls[SecurableObject];
+        user_set = !st.sddls[SecurableObject].empty();
+        sddl = user_set ? st.sddls[SecurableObject] : std::u16string(default_sddl);
     }
     WCHAR *out = (WCHAR *)wlan_alloc((sddl.size() + 1) * sizeof(WCHAR));
     if (!out) return ERR_NOT_ENOUGH_MEMORY_;
     memcpy(out, sddl.data(), sddl.size() * sizeof(WCHAR));
     out[sddl.size()] = 0;
-    if (pValueType) *pValueType = WLAN_OPCODE_VAL_QUERY_ONLY;
+    if (pValueType) *pValueType = user_set ? WLAN_OPCODE_VAL_USER : WLAN_OPCODE_VAL_QUERY_ONLY;
     *pstrCurrentSDDL = out;
     if (pdwGrantedAccess) *pdwGrantedAccess = 0x001200A9; /* WLAN_EXECUTE_ACCESS */
     return ERR_SUCCESS_;
@@ -2262,11 +2539,13 @@ static WINAPI DWORD tt_WlanSetSecuritySettings(HANDLE hClientHandle, DWORD Secur
 {
     if (!hClientHandle || SecurableObject >= 17 || !strModifiedSDDL || !*strModifiedSDDL)
         return ERR_INVALID_PARAMETER_;
+    size_t sddl_len = 0;
+    if (!bounded_wcslen(strModifiedSDDL, WLAN_MAX_STR_CHARS, &sddl_len)) return ERR_INVALID_PARAMETER_;
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
     wlan_state &st = state();
     tt::ScopedLock l(st.lock);
-    st.sddls[SecurableObject].assign((const char16_t *)strModifiedSDDL);
+    st.sddls[SecurableObject].assign((const char16_t *)strModifiedSDDL, sddl_len);
     return ERR_SUCCESS_;
 }
 
@@ -2301,7 +2580,8 @@ static WINAPI DWORD tt_WlanExtractPsdIEDataList(HANDLE hClientHandle, DWORD dwIe
     out->dwNumberOfItems = (DWORD)found.size();
     size_t cur = hdr;
     for (size_t i = 0; i < found.size(); i++) {
-        out->DataList[i].dwDataOffset = (DWORD)cur;
+        size_t desc_off = offsetof(WLAN_RAW_DATA_LIST_, DataList) + i * sizeof(out->DataList[0]);
+        out->DataList[i].dwDataOffset = (DWORD)(cur - desc_off);
         out->DataList[i].dwDataSize = (DWORD)found[i].second;
         memcpy((BYTE *)out + cur, found[i].first, found[i].second);
         cur += (found[i].second + 3) & ~size_t(3);

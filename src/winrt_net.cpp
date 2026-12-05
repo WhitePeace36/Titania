@@ -25,6 +25,7 @@
 #include <vector>
 
 long tt_com_apartment(void); /* src/misc.cpp */
+bool tt_wlan_is_wireless(const char *ifname); /* src/wlanapi.cpp */
 bool tt_wlan_query_link(const char *ifname, std::string *ssid_out, int *rssi_out, uint32_t *quality_out, bool *secured_out); /* src/wlanapi.cpp */
 
 /* COM/WinRT interfaces Titania invokes on caller-supplied objects must have external linkage */
@@ -435,6 +436,7 @@ public:
     {
         if (handler_) handler_->Release();
         if (result_) result_->Release();
+        pthread_mutex_destroy(&lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -447,28 +449,43 @@ public:
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
     HRESULT WINAPI put_Completed(IAsyncOpHandler *h) override
     {
+        if (h) h->AddRef();
+        HRESULT err = S_OK;
         {
             tt::ScopedLock l(lock_);
-            if (closed()) return E_ILLEGAL_METHOD_CALL_;
-            if (handler_set_) return E_ILLEGAL_DELEGATE_ASSIGNMENT_;
-            handler_set_ = true;
-            if (h) (handler_ = h)->AddRef();
+            if (closed()) err = E_ILLEGAL_METHOD_CALL_;
+            else if (handler_set_) err = E_ILLEGAL_DELEGATE_ASSIGNMENT_;
+            else { handler_set_ = true; handler_ = h; }
         }
-        if (h) h->Invoke(static_cast<IAsyncOp_Obj *>(this), 1 /* Completed */);
+        if (err < 0) { if (h) h->Release(); return err; }
+        if (h) {
+            AddRef();
+            h->AddRef();
+            h->Invoke(static_cast<IAsyncOp_Obj *>(this), 1 /* Completed */);
+            h->Release();
+            Release();
+        }
         return S_OK;
     }
     HRESULT WINAPI get_Completed(IAsyncOpHandler **h) override
     {
         if (!h) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (closed()) return E_ILLEGAL_METHOD_CALL_;
-        if ((*h = handler_)) handler_->AddRef();
+        *h = nullptr;
+        IAsyncOpHandler *cur = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (closed()) return E_ILLEGAL_METHOD_CALL_;
+            cur = handler_;
+            if (cur) cur->AddRef();
+        }
+        *h = cur;
         return S_OK;
     }
     HRESULT WINAPI GetResults(IInspectable **out) override
     {
-        if (closed()) return E_ILLEGAL_METHOD_CALL_;
         if (!out) return E_POINTER;
+        *out = nullptr;
+        if (closed()) return E_ILLEGAL_METHOD_CALL_;
         if ((*out = result_)) result_->AddRef();
         return S_OK;
     }
@@ -490,6 +507,7 @@ class ObjView;
 class ObjIterator final : public tt::Com<ObjIterator, IIterator_Obj> {
     ObjView *v_;
     UINT32 i_ = 0;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
 public:
     explicit ObjIterator(ObjView *v);
     ~ObjIterator();
@@ -554,8 +572,9 @@ public:
     }
     HRESULT WINAPI GetMany(UINT32 start, UINT32 cap, IInspectable **out, UINT32 *n) override
     {
-        if (!n || (cap && !out)) return E_POINTER;
+        if (!n) return E_POINTER;
         *n = 0;
+        if (cap && !out) return E_POINTER;
         if (start > items.size()) return E_BOUNDS;
         UINT32 k = 0;
         for (; k < cap && start + k < items.size(); k++) (out[k] = items[start + k])->AddRef();
@@ -565,7 +584,7 @@ public:
 };
 
 ObjIterator::ObjIterator(ObjView *v) : v_(v) { v_->AddRef(); }
-ObjIterator::~ObjIterator() { v_->Release(); }
+ObjIterator::~ObjIterator() { v_->Release(); pthread_mutex_destroy(&lock_); }
 HRESULT WINAPI ObjIterator::QueryInterface(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
@@ -580,21 +599,32 @@ HRESULT WINAPI ObjIterator::get_Current(IInspectable **v)
 {
     if (!v) return E_POINTER;
     *v = nullptr;
+    tt::ScopedLock l(lock_);
     if (i_ >= v_->items.size()) return E_BOUNDS;
     (*v = v_->items[i_])->AddRef();
     return S_OK;
 }
-HRESULT WINAPI ObjIterator::get_HasCurrent(BYTE *v) { if (!v) return E_POINTER; *v = i_ < v_->items.size() ? 1 : 0; return S_OK; }
+HRESULT WINAPI ObjIterator::get_HasCurrent(BYTE *v)
+{
+    if (!v) return E_POINTER;
+    tt::ScopedLock l(lock_);
+    *v = i_ < v_->items.size() ? 1 : 0;
+    return S_OK;
+}
 HRESULT WINAPI ObjIterator::MoveNext(BYTE *v)
 {
     if (!v) return E_POINTER;
+    tt::ScopedLock l(lock_);
     if (i_ < v_->items.size()) i_++;
     *v = i_ < v_->items.size() ? 1 : 0;
     return S_OK;
 }
 HRESULT WINAPI ObjIterator::GetMany(UINT32 cap, IInspectable **out, UINT32 *n)
 {
-    if (!n || (cap && !out)) return E_POINTER;
+    if (!n) return E_POINTER;
+    *n = 0;
+    if (cap && !out) return E_POINTER;
+    tt::ScopedLock l(lock_);
     UINT32 k = 0;
     for (; k < cap && i_ < v_->items.size(); k++, i_++) (out[k] = v_->items[i_])->AddRef();
     *n = k;
@@ -605,6 +635,7 @@ class StrView;
 class StrIterator final : public tt::Com<StrIterator, IIterator_Str> {
     StrView *v_;
     UINT32 i_ = 0;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
 public:
     explicit StrIterator(StrView *v);
     ~StrIterator();
@@ -659,13 +690,17 @@ public:
     }
     HRESULT WINAPI GetMany(UINT32 start, UINT32 cap, HSTRING *out, UINT32 *n) override
     {
-        if (!n || (cap && !out)) return E_POINTER;
+        if (!n) return E_POINTER;
         *n = 0;
+        if (cap && !out) return E_POINTER;
         if (start > items.size()) return E_BOUNDS;
         UINT32 k = 0;
         for (; k < cap && start + k < items.size(); k++) {
             HRESULT hr = u16_to_hstr(items[start + k], &out[k]);
-            if (hr < 0) { for (UINT32 j = 0; j < k; j++) tt_hstring_delete(out[j]); return hr; }
+            if (hr < 0) {
+                for (UINT32 j = 0; j < k; j++) { tt_hstring_delete(out[j]); out[j] = nullptr; }
+                return hr;
+            }
         }
         *n = k;
         return S_OK;
@@ -673,30 +708,45 @@ public:
 };
 
 StrIterator::StrIterator(StrView *v) : v_(v) { v_->AddRef(); }
-StrIterator::~StrIterator() { v_->Release(); }
+StrIterator::~StrIterator() { v_->Release(); pthread_mutex_destroy(&lock_); }
 HRESULT WINAPI StrIterator::get_Current(HSTRING *v)
 {
     if (!v) return E_POINTER;
     *v = nullptr;
+    tt::ScopedLock l(lock_);
     if (i_ >= v_->items.size()) return E_BOUNDS;
     return u16_to_hstr(v_->items[i_], v);
 }
-HRESULT WINAPI StrIterator::get_HasCurrent(BYTE *v) { if (!v) return E_POINTER; *v = i_ < v_->items.size() ? 1 : 0; return S_OK; }
+HRESULT WINAPI StrIterator::get_HasCurrent(BYTE *v)
+{
+    if (!v) return E_POINTER;
+    tt::ScopedLock l(lock_);
+    *v = i_ < v_->items.size() ? 1 : 0;
+    return S_OK;
+}
 HRESULT WINAPI StrIterator::MoveNext(BYTE *v)
 {
     if (!v) return E_POINTER;
+    tt::ScopedLock l(lock_);
     if (i_ < v_->items.size()) i_++;
     *v = i_ < v_->items.size() ? 1 : 0;
     return S_OK;
 }
 HRESULT WINAPI StrIterator::GetMany(UINT32 cap, HSTRING *out, UINT32 *n)
 {
-    if (!n || (cap && !out)) return E_POINTER;
-    UINT32 k = 0;
-    for (; k < cap && i_ < v_->items.size(); k++, i_++) {
-        HRESULT hr = u16_to_hstr(v_->items[i_], &out[k]);
-        if (hr < 0) { for (UINT32 j = 0; j < k; j++) tt_hstring_delete(out[j]); return hr; }
+    if (!n) return E_POINTER;
+    *n = 0;
+    if (cap && !out) return E_POINTER;
+    tt::ScopedLock l(lock_);
+    UINT32 start = i_, k = 0;
+    for (; k < cap && start + k < v_->items.size(); k++) {
+        HRESULT hr = u16_to_hstr(v_->items[start + k], &out[k]);
+        if (hr < 0) {
+            for (UINT32 j = 0; j < k; j++) { tt_hstring_delete(out[j]); out[j] = nullptr; }
+            return hr;
+        }
     }
+    i_ = start + k;
     *n = k;
     return S_OK;
 }
@@ -905,7 +955,7 @@ adapter_snap make_snap(const tt_net::ifc &i, unsigned conn)
     s.iftype = (uint32_t)i.iftype;
     s.speed = i.speed ? i.speed : 1000000000ull;
     s.connectivity = conn;
-    s.wireless = i.wireless || (i.iftype == 71);
+    s.wireless = i.wireless || (i.iftype == 71) || tt_wlan_is_wireless(i.name.c_str());
     return s;
 }
 
@@ -921,11 +971,11 @@ std::vector<adapter_snap> connected_snaps()
         memcpy(&s.guid, n.guid, 16);
         s.iftype = (uint32_t)n.iftype;
         s.connectivity = n.connectivity;
-        s.wireless = (n.iftype == 71);
+        s.wireless = (n.iftype == 71) || tt_wlan_is_wireless(n.name.c_str());
         for (const tt_net::ifc &i : all) {
             if (i.index == n.index) {
                 if (i.speed) s.speed = i.speed;
-                s.wireless = i.wireless || (i.iftype == 71);
+                s.wireless = s.wireless || i.wireless || (i.iftype == 71);
                 break;
             }
         }
@@ -1083,9 +1133,9 @@ public:
 };
 
 class WlanDetailsObj final : public tt::Com<WlanDetailsObj, IWlanConnectionProfileDetails> {
-    std::u16string ssid_;
+    std::string ifname_;
 public:
-    explicit WlanDetailsObj(std::u16string ssid) : ssid_(std::move(ssid)) {}
+    explicit WlanDetailsObj(std::string ifname) : ifname_(std::move(ifname)) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IInspectable, &IID_IAgileObject, &IID_IWlanConnProfileDetails_ });
@@ -1093,7 +1143,14 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IWlanConnProfileDetails_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Networking.Connectivity.WlanConnectionProfileDetails", n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI GetConnectedSsid(HSTRING *v) override { return u16_to_hstr(ssid_, v); }
+    HRESULT WINAPI GetConnectedSsid(HSTRING *v) override
+    {
+        if (!v) return E_POINTER;
+        *v = nullptr;
+        std::string ssid;
+        tt_wlan_query_link(ifname_.c_str(), &ssid, nullptr, nullptr, nullptr);
+        return u16_to_hstr(utf8_to_u16(ssid), v);
+    }
 };
 
 class ProxyConfigObj final : public tt::Com<ProxyConfigObj, IProxyConfiguration> {
@@ -1120,7 +1177,7 @@ class ConnectionProfileObj final : public tt::Com<ConnectionProfileObj, IConnect
         HRESULT WINAPI get_WlanConnectionProfileDetails(IWlanConnectionProfileDetails **v) override
         {
             if (!v) return E_POINTER;
-            *v = o_->snap_.wireless ? new WlanDetailsObj(o_->profile_name_) : nullptr;
+            *v = o_->snap_.wireless ? new WlanDetailsObj(o_->snap_.name) : nullptr;
             return S_OK;
         }
         HRESULT WINAPI get_ServiceProviderGuid(IReference_T<GUID> **v) override { if (!v) return E_POINTER; *v = nullptr; return S_OK; }
@@ -1297,9 +1354,11 @@ public:
         *eq = 0;
         if (!other) return S_OK;
         int32_t otype = -1;
-        if (other->get_Type(&otype) < 0 || otype != host_.type) return S_OK;
+        HRESULT hr = other->get_Type(&otype);
+        if (hr < 0) return hr;
+        if (otype != host_.type) return S_OK;
         HSTRING ocanon = nullptr;
-        HRESULT hr = other->get_CanonicalName(&ocanon);
+        hr = other->get_CanonicalName(&ocanon);
         if (hr < 0) return hr;
         *eq = (hstr_to_u16(ocanon) == host_.canonical) ? 1 : 0;
         tt_hstring_delete(ocanon);
@@ -1370,6 +1429,7 @@ public:
     {
         if (local_host_) local_host_->Release();
         if (remote_host_) remote_host_->Release();
+        pthread_mutex_destroy(&lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1387,8 +1447,9 @@ public:
     }
     HRESULT WINAPI put_LocalHostName(IHostName *v) override
     {
+        if (v) v->AddRef();
         IHostName *old = nullptr;
-        { tt::ScopedLock l(lock_); old = local_host_; local_host_ = v; if (local_host_) local_host_->AddRef(); }
+        { tt::ScopedLock l(lock_); old = local_host_; local_host_ = v; }
         if (old) old->Release();
         return S_OK;
     }
@@ -1403,8 +1464,9 @@ public:
     }
     HRESULT WINAPI put_RemoteHostName(IHostName *v) override
     {
+        if (v) v->AddRef();
         IHostName *old = nullptr;
-        { tt::ScopedLock l(lock_); old = remote_host_; remote_host_ = v; if (remote_host_) remote_host_->AddRef(); }
+        { tt::ScopedLock l(lock_); old = remote_host_; remote_host_ = v; }
         if (old) old->Release();
         return S_OK;
     }
@@ -1450,14 +1512,19 @@ struct status_sink {
 };
 
 pthread_mutex_t status_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<status_sink> status_sinks;
+pthread_once_t status_listen_once = PTHREAD_ONCE_INIT;
 int64_t next_status_token = 1;
-bool status_listening = false;
+
+std::vector<status_sink> &status_sinks()
+{
+    static auto *v = new std::vector<status_sink>();
+    return *v;
+}
 
 bool status_registered(int64_t token)
 {
     tt::ScopedLock l(status_lock);
-    for (const auto &s : status_sinks) if (s.token == token) return true;
+    for (const auto &s : status_sinks()) if (s.token == token) return true;
     return false;
 }
 
@@ -1466,8 +1533,9 @@ void drop_ended_sink(int64_t token)
     INetworkStatusChangedEventHandler *gone = nullptr;
     {
         tt::ScopedLock l(status_lock);
-        for (size_t i = 0; i < status_sinks.size(); i++)
-            if (status_sinks[i].token == token) { gone = status_sinks[i].handler; status_sinks.erase(status_sinks.begin() + (long)i); break; }
+        auto &v = status_sinks();
+        for (size_t i = 0; i < v.size(); i++)
+            if (v[i].token == token) { gone = v[i].handler; v.erase(v.begin() + (long)i); break; }
     }
     if (gone) gone->Release();
 }
@@ -1493,7 +1561,7 @@ void on_network_status_change(void *)
     std::vector<status_sink> copy;
     {
         tt::ScopedLock l(status_lock);
-        for (const auto &s : status_sinks) { s.handler->AddRef(); copy.push_back(s); }
+        for (const auto &s : status_sinks()) { s.handler->AddRef(); copy.push_back(s); }
     }
     for (const auto &s : copy) {
         status_delivery *d = new status_delivery{ s.handler, s.token, s.apt };
@@ -1503,6 +1571,11 @@ void on_network_status_change(void *)
         s.handler->Release();
         drop_ended_sink(s.token);
     }
+}
+
+void start_status_listener()
+{
+    tt_iphlp_listen(on_network_status_change, nullptr);
 }
 
 void append_if_hostnames(ObjView *view, const tt_net::ifc &i, unsigned conn)
@@ -1633,10 +1706,16 @@ class NetworkInformationFactory final : public tt::IActivationFactory {
             ObjView *view = new ObjView(&vv_ep);
             if (it) {
                 BYTE has = 0;
-                while (it->get_HasCurrent(&has) == S_OK && has) {
+                for (;;) {
+                    hr = it->get_HasCurrent(&has);
+                    if (hr < 0) { it->Release(); view->Release(); return hr; }
+                    if (!has) break;
                     IInspectable *cur = nullptr;
-                    if (it->get_Current(&cur) == S_OK && cur) view->items.push_back(cur);
-                    if (it->MoveNext(&has) < 0) break;
+                    hr = it->get_Current(&cur);
+                    if (hr < 0) { it->Release(); view->Release(); return hr; }
+                    if (cur) view->items.push_back(cur);
+                    hr = it->MoveNext(&has);
+                    if (hr < 0) { it->Release(); view->Release(); return hr; }
                 }
                 it->Release();
             }
@@ -1651,14 +1730,12 @@ class NetworkInformationFactory final : public tt::IActivationFactory {
             long apt = tt_com_apartment();
             if (apt > 0) orpc::prepare_apartment();
             handler->AddRef();
-            bool start = false;
             {
                 tt::ScopedLock l(status_lock);
                 cookie->value = next_status_token++;
-                status_sinks.push_back({ cookie->value, handler, apt });
-                if (!status_listening) { status_listening = true; start = true; }
+                status_sinks().push_back({ cookie->value, handler, apt });
             }
-            if (start) tt_iphlp_listen(on_network_status_change, nullptr);
+            pthread_once(&status_listen_once, start_status_listener);
             return S_OK;
         }
         HRESULT WINAPI remove_NetworkStatusChanged(EventRegistrationToken cookie) override
@@ -1666,10 +1743,11 @@ class NetworkInformationFactory final : public tt::IActivationFactory {
             INetworkStatusChangedEventHandler *gone = nullptr;
             {
                 tt::ScopedLock l(status_lock);
-                for (size_t i = 0; i < status_sinks.size(); i++) {
-                    if (status_sinks[i].token == cookie.value) {
-                        gone = status_sinks[i].handler;
-                        status_sinks.erase(status_sinks.begin() + (long)i);
+                auto &v = status_sinks();
+                for (size_t i = 0; i < v.size(); i++) {
+                    if (v[i].token == cookie.value) {
+                        gone = v[i].handler;
+                        v.erase(v.begin() + (long)i);
                         break;
                     }
                 }
@@ -1720,10 +1798,11 @@ static WINAPI HRESULT tt_SetSocketMediaStreamingMode(BOOL value)
     return S_OK;
 }
 
-static WINAPI HRESULT tt_winnet_DllGetActivationFactory(HSTRING, tt::IActivationFactory **factory)
+static WINAPI HRESULT tt_winnet_DllGetActivationFactory(HSTRING classid, tt::IActivationFactory **factory)
 {
     if (!factory) return E_POINTER;
     *factory = nullptr;
+    if (!classid) return E_INVALIDARG;
     return CLASS_E_CLASSNOTAVAILABLE_;
 }
 
@@ -1763,6 +1842,7 @@ static WINAPI HRESULT tt_winrt_net_DllRegisterServer(void) { return S_OK; }
 TT_EXPORTS("windows.networking", windows_networking,
     TT_X(SetSocketMediaStreamingMode),
     { "DllGetActivationFactory", (void *)tt_winnet_DllGetActivationFactory },
+    { "DllGetClassObject", (void *)tt_winrt_net_DllGetClassObject },
     { "DllCanUnloadNow", (void *)tt_winrt_net_DllCanUnloadNow },
     { "DllRegisterServer", (void *)tt_winrt_net_DllRegisterServer },
     { "DllUnregisterServer", (void *)tt_winrt_net_DllRegisterServer })
