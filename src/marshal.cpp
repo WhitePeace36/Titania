@@ -60,7 +60,7 @@ HRESULT write_all(IStream_ *st, const void *p, ULONG n)
 uint64_t tell(IStream_ *st) { uint64_t pos = 0; st->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos); return pos; }
 
 /* ---- the standard marshaller: interfaces in a process table ---- */
-struct Entry { uint64_t cookie; tt::IUnknown *itf; tt::IUnknown *identity; DWORD flags; };
+struct Entry { uint64_t cookie; tt::IUnknown *itf; tt::IUnknown *identity; DWORD flags; int in_use = 0; bool removed = false; };
 pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<Entry> table;
 uint64_t next_cookie = 1;
@@ -114,19 +114,31 @@ public:
         tt::IUnknown *itf = nullptr;
         HRESULT hr = src->QueryInterface(iid, (void **)&itf);
         if (hr < 0) return hr;
+        tt::IUnknown *id = identity_of(itf);                /* outside table_lock: calls QueryInterface + Release */
         StdData d = { STD_MAGIC, (DWORD)getpid(), 0 };
         {
             tt::ScopedLock l(table_lock);
             d.cookie = next_cookie++;
             /* a weak table entry does not keep the object alive */
-            table.push_back({ d.cookie, itf, identity_of(itf), flags });
-            if (flags & MSHLFLAGS_TABLEWEAK) itf->Release();
+            table.push_back({ d.cookie, itf, id, flags, 0, false });
         }
+        if (flags & MSHLFLAGS_TABLEWEAK) itf->Release();
         hr = write_all(st, &d, sizeof d);
         if (hr < 0) {
-            tt::ScopedLock l(table_lock);
-            for (size_t i = 0; i < table.size(); i++)
-                if (table[i].cookie == d.cookie) { if (!(flags & MSHLFLAGS_TABLEWEAK)) itf->Release(); table.erase(table.begin() + (long)i); break; }
+            tt::IUnknown *drop = nullptr;
+            {
+                tt::ScopedLock l(table_lock);
+                for (size_t i = 0; i < table.size(); i++) {
+                    if (table[i].cookie != d.cookie || table[i].removed) continue;
+                    table[i].removed = true;
+                    if (table[i].in_use == 0) {
+                        if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) drop = table[i].itf;
+                        table.erase(table.begin() + (long)i);
+                    }
+                    break;
+                }
+            }
+            if (drop) drop->Release();
         }
         return hr;
     }
@@ -147,21 +159,41 @@ public:
         if (hr < 0) return hr;
         if (d.magic != STD_MAGIC || d.pid != (DWORD)getpid()) return CO_E_OBJNOTCONNECTED;
         tt::IUnknown *itf = nullptr;
-        bool consumed = false;
+        bool pinned = false;
         {
             tt::ScopedLock l(table_lock);
             for (size_t i = 0; i < table.size(); i++) {
-                if (table[i].cookie != d.cookie) continue;
+                if (table[i].cookie != d.cookie || table[i].removed) continue;
                 itf = table[i].itf;
-                itf->AddRef();
-                if (table[i].flags == MSHLFLAGS_NORMAL) { table.erase(table.begin() + (long)i); consumed = true; }
+                if (table[i].flags == MSHLFLAGS_NORMAL) {
+                    /* Transfer the normal entry's existing reference directly: no AddRef needed under lock. */
+                    table.erase(table.begin() + (long)i);
+                } else {
+                    table[i].in_use++;
+                    pinned = true;
+                }
                 break;
             }
         }
         if (!itf) return CO_E_OBJNOTCONNECTED;
+        if (pinned) {
+            itf->AddRef();                                  /* outside table_lock while entry is pinned against Release */
+            tt::IUnknown *drop = nullptr;
+            {
+                tt::ScopedLock l(table_lock);
+                for (size_t i = 0; i < table.size(); i++) {
+                    if (table[i].cookie != d.cookie) continue;
+                    if (--table[i].in_use == 0 && table[i].removed) {
+                        if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) drop = table[i].itf;
+                        table.erase(table.begin() + (long)i);
+                    }
+                    break;
+                }
+            }
+            if (drop) drop->Release();
+        }
         hr = itf->QueryInterface(iid, out);
         itf->Release();
-        if (consumed) itf->Release();   /* the reference the normal marshal held */
         return hr;
     }
     HRESULT WINAPI ReleaseMarshalData(IStream_ *st) override
@@ -184,9 +216,12 @@ public:
         {
             tt::ScopedLock l(table_lock);
             for (size_t i = 0; i < table.size(); i++) {
-                if (table[i].cookie != d.cookie) continue;
-                if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) release = table[i].itf;
-                table.erase(table.begin() + (long)i);
+                if (table[i].cookie != d.cookie || table[i].removed) continue;
+                table[i].removed = true;
+                if (table[i].in_use == 0) {
+                    if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) release = table[i].itf;
+                    table.erase(table.begin() + (long)i);
+                }
                 hr = S_OK;
                 goto found;
             }
@@ -206,9 +241,12 @@ void disconnect(tt::IUnknown *identity)
     {
         tt::ScopedLock l(table_lock);
         for (size_t i = 0; i < table.size();) {
-            if (table[i].identity == identity) {
-                if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) drop.push_back(table[i].itf);
-                table.erase(table.begin() + (long)i);
+            if (table[i].identity == identity && !table[i].removed) {
+                table[i].removed = true;
+                if (table[i].in_use == 0) {
+                    if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) drop.push_back(table[i].itf);
+                    table.erase(table.begin() + (long)i);
+                } else i++;
             } else i++;
         }
     }
