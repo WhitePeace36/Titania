@@ -374,7 +374,8 @@ bool tt_spawn_child_wait_resume(const CONTEXT *init, CONTEXT *start)
         futex(&sh->main_state, FUTEX_WAKE, INT32_MAX);
     }
     bool tok = sh->flags & TT_SPAWN_HAS_TOKEN;
-    while (__atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE)) futex(&sh->suspended, FUTEX_WAIT, 1);
+    for (uint32_t s = __atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE); s; s = __atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE))
+        futex(&sh->suspended, FUTEX_WAIT, s);
     /* the impersonation token the parent put on this thread while it waited (Chromium's sandbox: its initial token) */
     uint32_t isz = tok ? __atomic_load_n(&sh->imp_size, __ATOMIC_ACQUIRE) : 0;
     if (isz && isz <= sh->imp_cap && (uint64_t)sh->imp_off + sh->imp_cap <= sh->size) tt_token_adopt((const uint8_t *)sh + sh->imp_off, isz, true);
@@ -702,6 +703,7 @@ struct spawn_opts {
     bool has_handle_list = false;
     std::vector<HANDLE> handle_list;
     bool suspended = false;
+    bool proc_suspended = false;
     bool new_group = false;
     bool no_window_or_detached = false;
     bool ctrl_console = true;
@@ -816,14 +818,14 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     }
     uint32_t tok_size = (uint32_t)tok_blob.size(), tok_off = (size + 7) & ~7u;
     if (tok_size) size = tok_off + tok_size;
-    uint32_t imp_cap = opt.suspended ? TT_TOKEN_BLOB_MAX : 0, imp_off = (size + 7) & ~7u;
+    uint32_t imp_cap = (opt.suspended || opt.proc_suspended) ? TT_TOKEN_BLOB_MAX : 0, imp_off = (size + 7) & ~7u;
     if (imp_cap) size = imp_off + imp_cap;
     int mfd = memfd_create("titania-spawn", MFD_CLOEXEC);
     if (mfd < 0 || ftruncate(mfd, size)) { if (mfd >= 0) close(mfd); close_inh_fds(); return ERROR_NOT_ENOUGH_MEMORY; }
     tt_spawn_shared *sh = (tt_spawn_shared *)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
     if (sh == MAP_FAILED) { close(mfd); close_inh_fds(); return ERROR_NOT_ENOUGH_MEMORY; }
     sh->magic = SPAWN_MAGIC; sh->size = size;
-    sh->suspended = opt.suspended ? 1 : 0;
+    sh->suspended = (opt.suspended ? 1u : 0u) | (opt.proc_suspended ? 2u : 0u);
     sh->cmdline_off = hdr; sh->cmdline_chars = (uint32_t)opt.cmd.size();
     memcpy((BYTE *)sh + hdr, opt.cmd.c_str(), (opt.cmd.size() + 1) * 2);
     sh->env_off = hdr + (uint32_t)(opt.cmd.size() + 1) * 2; sh->env_chars = (uint32_t)opt.envb.size();
@@ -978,10 +980,11 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     HANDLE hproc = tt_handle_alloc_access(o, opt.proc_access);
     HANDLE hthr = hproc ? tt_handle_alloc_access(t, opt.thread_access) : NULL;
     if (!hproc || !hthr) {
+        if (hproc) { tt_spawn_terminate(hproc, 1); tt_handle_close(hproc); }
+        else if (o->u.process.pidfd >= 0) pidfd_kill(o->u.process.pidfd, SIGKILL);
+        else kill(pid, SIGKILL);
         if (!hproc) tt_object_release(o);
         if (!hthr) tt_object_release(t);
-        if (hproc) { tt_spawn_terminate(hproc, 1); tt_handle_close(hproc); }
-        else if (o->u.process.pidfd >= 0) pidfd_kill(o->u.process.pidfd, SIGKILL); else kill(pid, SIGKILL);
         return ERROR_NOT_ENOUGH_MEMORY;
     }
     if (opt.proc_inherit) tt_handle_set_flags(hproc, 1, 1);
@@ -1210,7 +1213,10 @@ DWORD tt_rthread_suspend(tt_object *t, bool resume)
         tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1;
     }
     if (resume && !__atomic_load_n(&t->u.thread.rsusp, __ATOMIC_ACQUIRE)) {   /* only the start suspension: no call into the child */
-        if (__atomic_exchange_n(&sh->suspended, 0, __ATOMIC_ACQ_REL)) { futex(&sh->suspended, FUTEX_WAKE, 1); return 1; }
+        if (__atomic_fetch_and(&sh->suspended, ~1u, __ATOMIC_ACQ_REL) & 1u) {
+            if (!__atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE)) futex(&sh->suspended, FUTEX_WAKE, 1);
+            return 1;
+        }
         /* not started yet and not suspended: nobody else can have suspended it (the handle is ours alone, the child
          * cannot suspend it before it runs), so 0 at once (review 106 R3: it waited for the child's start) */
         if (__atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE) <= TT_MAIN_READY) return 0;
@@ -1226,15 +1232,28 @@ DWORD tt_rthread_suspend(tt_object *t, bool resume)
         if (gone) { if (resume) return 0; err = ERROR_ACCESS_DENIED; }
         tt_set_last_error(err); return (DWORD)-1;
     }
-    uint32_t start = __atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE) ? 1 : 0;
+    uint32_t start = (__atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE) & 1u) ? 1 : 0;
     if (!resume) { __atomic_add_fetch(&t->u.thread.rsusp, 1, __ATOMIC_ACQ_REL); return local + start; }
     if (local) {
         uint32_t r = __atomic_load_n(&t->u.thread.rsusp, __ATOMIC_ACQUIRE);
         while (r && !__atomic_compare_exchange_n(&t->u.thread.rsusp, &r, r - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { }
         return local + start;
     }
-    if (__atomic_exchange_n(&sh->suspended, 0, __ATOMIC_ACQ_REL)) { futex(&sh->suspended, FUTEX_WAKE, 1); return 1; }
+    if (__atomic_fetch_and(&sh->suspended, ~1u, __ATOMIC_ACQ_REL) & 1u) {
+        if (!__atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE)) futex(&sh->suspended, FUTEX_WAKE, 1);
+        return 1;
+    }
     return 0;
+}
+/* Release initial PROCESS_CREATE_FLAGS_SUSPENDED hold (bit 1 of sh->suspended) on NtResumeProcess. */
+void tt_spawn_resume_process(HANDLE h)
+{
+    tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
+    if (!o || !o->u.process.shared) return;
+    tt_spawn_shared *sh = o->u.process.shared;
+    if (__atomic_fetch_and(&sh->suspended, ~2u, __ATOMIC_ACQ_REL) & 2u) {
+        if (!__atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE)) futex(&sh->suspended, FUTEX_WAKE, 1);
+    }
 }
 BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
 {
@@ -1824,7 +1843,7 @@ constexpr ULONG_PTR UP_ATTR_TEB_ADDRESS = 0x00010004u;
 constexpr ULONG_PTR UP_ATTR_IMAGE_NAME = 0x00020005u;
 constexpr ULONG_PTR UP_ATTR_IMAGE_INFO = 0x00000006u;
 constexpr ULONG_PTR UP_ATTR_STD_HANDLE_INFO = 0x0002000Au;
-constexpr ULONG_PTR UP_ATTR_HANDLE_LIST = 0x00020002u;
+constexpr ULONG_PTR UP_ATTR_HANDLE_LIST = 0x0002000Bu;
 constexpr ULONG_PTR UP_ATTR_JOB_LIST = 0x00020013u;
 constexpr ULONG_PTR UP_ATTR_MACHINE_TYPE = 0x0006001Cu;
 
@@ -2015,44 +2034,51 @@ bool istarts_ascii(const ws &s, const char *p)
     return true;
 }
 
-/* Convert an NT image path ("\??\C:\...", "\??\UNC\...", "\DosDevices\...", "\GLOBAL??\...",
- * "\Device\HarddiskVolumeN\...", or a DOS path) into a Win32 path. */
+/* Convert an NT image path ("\??\C:\...", "\??\UNC\...", "\??\GLOBALROOT\...", "\DosDevices\...",
+ * "\GLOBAL??\...", "\Device\HarddiskVolumeN\...", or a DOS path) into a Win32 path. */
 NTSTATUS nt_image_path_to_win32(const ws &in, ws &out)
 {
     ws n = in;
     while (!n.empty() && n.back() == u'\0') n.pop_back();
     if (n.empty() || n.find(u'\0') != ws::npos) return UP_OBJECT_NAME_INVALID;
-    bool had_nt_prefix = false;
-    if (istarts_ascii(n, "\\??\\")) { n = n.substr(4); had_nt_prefix = true; }
-    else if (istarts_ascii(n, "\\DosDevices\\")) { n = n.substr(12); had_nt_prefix = true; }
-    else if (istarts_ascii(n, "\\GLOBAL??\\")) { n = n.substr(10); had_nt_prefix = true; }
-    else if (istarts_ascii(n, "\\Device\\HarddiskVolume")) {
-        size_t pos = 22, end = pos;
-        unsigned long vol = 0;
-        while (end < n.size() && n[end] >= u'0' && n[end] <= u'9') {
-            vol = vol * 10 + (unsigned long)(n[end] - u'0');
-            if (vol > 100) return UP_OBJECT_PATH_NOT_FOUND;
-            end++;
+    for (int depth = 0; depth < 2; depth++) {
+        bool had_nt_prefix = false;
+        if (istarts_ascii(n, "\\??\\")) { n = n.substr(4); had_nt_prefix = true; }
+        else if (istarts_ascii(n, "\\DosDevices\\")) { n = n.substr(12); had_nt_prefix = true; }
+        else if (istarts_ascii(n, "\\GLOBAL??\\")) { n = n.substr(10); had_nt_prefix = true; }
+        else if (istarts_ascii(n, "\\Device\\HarddiskVolume")) {
+            size_t pos = 22, end = pos;
+            unsigned long vol = 0;
+            while (end < n.size() && n[end] >= u'0' && n[end] <= u'9') {
+                vol = vol * 10 + (unsigned long)(n[end] - u'0');
+                if (vol > 100) return UP_OBJECT_PATH_NOT_FOUND;
+                end++;
+            }
+            if (end == pos || (end < n.size() && n[end] != u'\\')) return UP_OBJECT_PATH_NOT_FOUND;
+            char16_t drive = 0;
+            if (vol == 1) drive = u'C';
+            else if (vol == 2) drive = u'Z';
+            else if (vol >= 3 && vol <= 28) drive = (char16_t)(u'A' + (vol - 3));
+            else return UP_OBJECT_PATH_NOT_FOUND;
+            out = ws(1, drive) + u":" + n.substr(end);
+            return UP_SUCCESS;
+        } else if (istarts_ascii(n, "\\Device\\")) {
+            return UP_OBJECT_PATH_NOT_FOUND;
+        } else if (istarts_ascii(n, "\\\\?\\")) {
+            n = n.substr(4);
+            had_nt_prefix = true;
         }
-        if (end == pos || (end < n.size() && n[end] != u'\\')) return UP_OBJECT_PATH_NOT_FOUND;
-        char16_t drive = 0;
-        if (vol == 1) drive = u'C';
-        else if (vol == 2) drive = u'Z';
-        else if (vol >= 3 && vol <= 28) drive = (char16_t)(u'A' + (vol - 3));
-        else return UP_OBJECT_PATH_NOT_FOUND;
-        out = ws(1, drive) + u":" + n.substr(end);
+        if (had_nt_prefix && istarts_ascii(n, "GLOBALROOT\\")) {
+            n = n.substr(10);   /* retain leading '\' and re-parse target NT path */
+            continue;
+        }
+        if (had_nt_prefix && istarts_ascii(n, "UNC\\")) n = u"\\\\" + n.substr(4);
+        else if (had_nt_prefix && istarts_ascii(n, "Volume{")) n = u"\\\\?\\" + n;
+        if (n.empty()) return UP_OBJECT_NAME_INVALID;
+        out = n;
         return UP_SUCCESS;
-    } else if (istarts_ascii(n, "\\Device\\")) {
-        return UP_OBJECT_PATH_NOT_FOUND;
-    } else if (istarts_ascii(n, "\\\\?\\")) {
-        n = n.substr(4);
-        had_nt_prefix = true;
     }
-    if (had_nt_prefix && istarts_ascii(n, "UNC\\")) n = u"\\\\" + n.substr(4);
-    else if (had_nt_prefix && istarts_ascii(n, "Volume{")) n = u"\\\\?\\" + n;
-    if (n.empty()) return UP_OBJECT_NAME_INVALID;
-    out = n;
-    return UP_SUCCESS;
+    return UP_OBJECT_NAME_INVALID;
 }
 
 NTSTATUS read_pp_buf(const void *base, bool normalized, const UNICODE_STRING &u, const uint8_t *&ptr)
@@ -2100,24 +2126,29 @@ NTSTATUS read_pp_bytes(const void *base, bool normalized, const UNICODE_STRING &
 NTSTATUS read_pp_env(const void *env, SIZE_T env_size, ws &out)
 {
     out.clear();
+    if (env_size == 1) {
+        if (!tt_mem_readable(env, 1)) return UP_ACCESS_VIOLATION;
+        out.assign(2, u'\0');
+        return UP_SUCCESS;
+    }
     SIZE_T limit = env_size ? (env_size > 4u * 1024u * 1024u ? 4u * 1024u * 1024u : env_size) : (1u * 1024u * 1024u);
     limit &= ~(SIZE_T)1;
-    if (!limit) { out.assign(2, u'\0'); return UP_SUCCESS; }
-    const uint8_t *p = (const uint8_t *)env;
+    uintptr_t base = (uintptr_t)env;
     SIZE_T off = 0;
     bool prev_nul = true;   /* true at start of each entry: an immediate NUL terminates the block */
     while (off + 2 <= limit) {
-        uintptr_t cur = (uintptr_t)(p + off);
-        if (cur < (uintptr_t)p) return UP_ACCESS_VIOLATION;
+        if (off > UINTPTR_MAX - base) return UP_ACCESS_VIOLATION;
+        uintptr_t cur = base + off;
         SIZE_T to_page = 4096 - (cur & 4095);
         SIZE_T chunk = limit - off;
         if (chunk > to_page) chunk = to_page;
         if (chunk < 2) chunk = 2;   /* straddles page boundary */
+        if (chunk - 1 > UINTPTR_MAX - cur) return UP_ACCESS_VIOLATION;
         if (!tt_mem_readable((const void *)cur, chunk)) return UP_ACCESS_VIOLATION;
         SIZE_T nchars = chunk / 2;
         for (SIZE_T i = 0; i < nchars; i++) {
             char16_t ch;
-            memcpy(&ch, p + off + i * 2, 2);
+            memcpy(&ch, (const void *)(cur + i * 2), 2);
             if (ch == u'\0') {
                 if (prev_nul) {
                     if (out.empty()) out.push_back(u'\0');
@@ -2139,13 +2170,14 @@ NTSTATUS read_pp_env(const void *env, SIZE_T env_size, ws &out)
 }
 
 NTSTATUS read_pe_image_info(const std::string &unix_path, SECTION_IMAGE_INFORMATION_ &sii,
-                            USHORT prohibited_chars, USHORT req_machine, ULONG &fail_state, USHORT &fail_dll_chars)
+                            USHORT prohibited_chars, bool has_req_machine, ULONG_PTR req_machine,
+                            ULONG &fail_state, USHORT &fail_dll_chars)
 {
     memset(&sii, 0, sizeof sii);
     fail_state = PsCreateFailOnFileOpen;
     fail_dll_chars = 0;
 
-    int fd = open(unix_path.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = open(unix_path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
         if (errno == ENOENT) {
             size_t sl = unix_path.find_last_of('/');
@@ -2246,7 +2278,7 @@ NTSTATUS read_pe_image_info(const std::string &unix_path, SECTION_IMAGE_INFORMAT
         fail_dll_chars = dll_chars;
         return UP_INVALID_IMAGE_FORMAT;
     }
-    if (req_machine && req_machine != machine) {
+    if (has_req_machine && (req_machine == 0 || req_machine > 0xFFFFu || (USHORT)req_machine != machine)) {
         fail_state = PsCreateFailMachineMismatch;
         return UP_INVALID_IMAGE_FORMAT;
     }
@@ -2365,6 +2397,11 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     } else {
         return UP_ACCESS_VIOLATION;
     }
+    /* Bound read fields by declared Length so older/shorter structs never read adjacent garbage */
+    if (pp.Length >= MIN_RUPP && pp.Length < pp_avail) {
+        memset((uint8_t *)&pp + pp.Length, 0, sizeof(UP_RUPP_) - pp.Length);
+        pp_avail = pp.Length;
+    }
     bool pp_norm = (pp.Flags & 1u) != 0;
     ws pp_curdir, pp_image, pp_cmd, pp_title;
     std::vector<BYTE> pp_runtime;
@@ -2389,10 +2426,11 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     if (attr_count > 256) return UP_INFO_LENGTH_MISMATCH;
     if (!tt_mem_readable(AttributeList, total_len)) return UP_ACCESS_VIOLATION;
 
-    bool has_image_name = false;
+    bool has_image_name = false, has_parent = false, has_token = false, has_debug = false;
+    bool has_std_info = false, has_req_machine = false, has_handle_list_attr = false;
     ws nt_image_name;
     HANDLE token_handle = nullptr, debug_handle = nullptr;
-    USHORT req_machine = 0;
+    ULONG_PTR req_machine = 0;
     int std_handle_state = -1;
     bool has_handle_list = false;
     std::vector<HANDLE> handle_list, job_list;
@@ -2435,6 +2473,7 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
             break;
         }
         case UP_ATTR_PARENT_PROCESS: {
+            if (has_parent) return UP_INVALID_PARAMETER;
             if (a.Size != sizeof(HANDLE)) return UP_INFO_LENGTH_MISMATCH;
             HANDLE parent = (HANDLE)a.Value;
             if (parent != (HANDLE)(LONG_PTR)-1) {
@@ -2443,21 +2482,28 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
                 if (r->type != TT_OBJ_PROCESS) return UP_OBJECT_TYPE_MISMATCH;
                 if (!tt_process_access_ok(parent, 0x0080u /* PROCESS_CREATE_PROCESS */)) return UP_ACCESS_DENIED;
             }
+            has_parent = true;
             break;
         }
         case UP_ATTR_TOKEN: {
+            if (has_token) return UP_INVALID_PARAMETER;
             if (a.Size != sizeof(HANDLE)) return UP_INFO_LENGTH_MISMATCH;
             token_handle = (HANDLE)a.Value;
+            has_token = true;
             break;
         }
         case UP_ATTR_DEBUG_PORT: {
+            if (has_debug) return UP_INVALID_PARAMETER;
             if (a.Size != sizeof(HANDLE)) return UP_INFO_LENGTH_MISMATCH;
             debug_handle = (HANDLE)a.Value;
+            has_debug = true;
             break;
         }
         case UP_ATTR_HANDLE_LIST: {
+            if (has_handle_list_attr) return UP_INVALID_PARAMETER;
             if (a.Size > 65536 || a.Size % sizeof(HANDLE) != 0) return UP_INFO_LENGTH_MISMATCH;
             if (a.Size > 0 && (!a.ValuePtr || !tt_mem_readable(a.ValuePtr, a.Size))) return UP_ACCESS_VIOLATION;
+            has_handle_list_attr = true;
             if (ProcessFlags & UP_PROC_INHERIT_HANDLES) {
                 has_handle_list = true;
                 size_t cnt = a.Size / sizeof(HANDLE);
@@ -2477,17 +2523,22 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
             break;
         }
         case UP_ATTR_STD_HANDLE_INFO: {
+            if (has_std_info) return UP_INVALID_PARAMETER;
             if (a.Size != sizeof(PS_STD_HANDLE_INFO_)) return UP_INFO_LENGTH_MISMATCH;
             if (!a.ValuePtr || !tt_mem_readable(a.ValuePtr, sizeof(PS_STD_HANDLE_INFO_))) return UP_ACCESS_VIOLATION;
             PS_STD_HANDLE_INFO_ sh = {};
             memcpy(&sh, a.ValuePtr, sizeof sh);
+            if ((sh.Flags & 3u) >= 3u) return UP_INVALID_PARAMETER;
             std_handle_state = (int)(sh.Flags & 3u);
+            has_std_info = true;
             break;
         }
         case UP_ATTR_MACHINE_TYPE: {
+            if (has_req_machine) return UP_INVALID_PARAMETER;
             if (a.Size != sizeof(USHORT) && a.Size != sizeof(ULONG) && a.Size != sizeof(ULONG_PTR))
                 return UP_INFO_LENGTH_MISMATCH;
-            req_machine = (USHORT)a.Value;
+            req_machine = a.Value;
+            has_req_machine = true;
             break;
         }
         default:
@@ -2498,28 +2549,36 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     }
     if (!has_image_name) return UP_INVALID_PARAMETER;
 
-    /* Validate debug port and job list handles before opening the image / spawning */
-    if (debug_handle) {
+    /* Validate debug port, token (on NULL), and job list handles before opening the image / spawning */
+    if (has_debug) {
+        if (!debug_handle) return UP_INVALID_HANDLE;
         if (NTSTATUS st = tt_dbg_validate_port(debug_handle)) return st;
     }
+    if (has_token && !token_handle) return UP_INVALID_HANDLE;
     for (HANDLE jh : job_list) {
         tt::Ref jr; job *j;
         if (NTSTATUS st = job_ref(jh, jr, &j)) return st;
     }
 
+    auto write_fail_info = [&](ULONG state, USHORT dll_chars = 0) {
+        memset(&ci, 0, sizeof ci);
+        ci.Size = sizeof(PS_CREATE_INFO_);
+        ci.State = state;
+        if (state == PsCreateFailExeFormat) ci.ExeFormat.DllCharacteristics = dll_chars;
+        memcpy(CreateInfo, &ci, sizeof ci);
+    };
+
     /* 5. Resolve NT image path -> Win32 -> Unix and inspect PE headers */
     ws win_image;
     if (NTSTATUS st = nt_image_path_to_win32(nt_image_name, win_image)) {
-        ci.State = PsCreateFailOnFileOpen;
-        memcpy(CreateInfo, &ci, sizeof ci);
+        write_fail_info(PsCreateFailOnFileOpen);
         return st;
     }
     char *u_img = tt_w2u((const WCHAR *)win_image.c_str(), -1);
     char *unix_img = u_img ? tt_win_to_unix(u_img) : nullptr;
     free(u_img);
     if (!unix_img) {
-        ci.State = PsCreateFailOnFileOpen;
-        memcpy(CreateInfo, &ci, sizeof ci);
+        write_fail_info(PsCreateFailOnFileOpen);
         return UP_OBJECT_PATH_NOT_FOUND;
     }
     std::string exe_path(unix_img);
@@ -2528,12 +2587,8 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     SECTION_IMAGE_INFORMATION_ sii = {};
     ULONG fail_state = PsCreateFailOnFileOpen;
     USHORT fail_dll_chars = 0;
-    if (NTSTATUS st = read_pe_image_info(exe_path, sii, prohibited_chars, req_machine, fail_state, fail_dll_chars)) {
-        memset(&ci, 0, sizeof ci);
-        ci.Size = sizeof(PS_CREATE_INFO_);
-        ci.State = fail_state;
-        if (fail_state == PsCreateFailExeFormat) ci.ExeFormat.DllCharacteristics = fail_dll_chars;
-        memcpy(CreateInfo, &ci, sizeof ci);
+    if (NTSTATUS st = read_pe_image_info(exe_path, sii, prohibited_chars, has_req_machine, req_machine, fail_state, fail_dll_chars)) {
+        write_fail_info(fail_state, fail_dll_chars);
         return st;
     }
 
@@ -2545,7 +2600,7 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
 
     if (!pp_curdir.empty()) {
         ws cd_win;
-        if (nt_image_path_to_win32(pp_curdir, cd_win) != UP_SUCCESS) cd_win = pp_curdir;
+        if (NTSTATUS st = nt_image_path_to_win32(pp_curdir, cd_win)) return st;
         char *u = tt_w2u((const WCHAR *)cd_win.c_str(), -1);
         char *x = u ? tt_win_to_unix(u) : nullptr;
         free(u);
@@ -2577,7 +2632,8 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     opt.inherit = (ProcessFlags & UP_PROC_INHERIT_HANDLES) != 0;
     opt.has_handle_list = has_handle_list;
     opt.handle_list = std::move(handle_list);
-    opt.suspended = (ThreadFlags & UP_THR_CREATE_SUSPENDED) != 0 || (ProcessFlags & UP_PROC_SUSPENDED) != 0;
+    opt.suspended = (ThreadFlags & UP_THR_CREATE_SUSPENDED) != 0;
+    opt.proc_suspended = (ProcessFlags & UP_PROC_SUSPENDED) != 0;
     opt.debug_port = debug_handle;
     opt.no_debug_inherit = (ProcessFlags & UP_PROC_NO_DEBUG_INHERIT) != 0;
     opt.proc_access = tt_process_rights(ProcessDesiredAccess);
@@ -2586,7 +2642,7 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     opt.thread_inherit = thread_inherit;
     ULONG win_flags = pp_avail >= offsetof(UP_RUPP_, WindowFlags) + sizeof(ULONG) ? pp.WindowFlags : 0;
     bool explicit_std = (win_flags & 0x100u /* STARTF_USESTDHANDLES */) != 0 ||
-        (std_handle_state != 0 && (pp.StandardInput || pp.StandardOutput || pp.StandardError));
+        pp.StandardInput != nullptr || pp.StandardOutput != nullptr || pp.StandardError != nullptr;
     if (explicit_std) {
         opt.use_std_handles = true;
         opt.std_handles[0] = pp.StandardInput;
@@ -2607,7 +2663,7 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
 
     /* 7. Apply optional primary token override and spawn */
     void *tok_saved = nullptr, *tok_held = nullptr;
-    if (token_handle) {
+    if (has_token) {
         if (NTSTATUS st = tt_spawn_token_enter(token_handle, &tok_saved, &tok_held)) return st;
     }
     PROCESS_INFORMATION_ pi = {};

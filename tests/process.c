@@ -724,6 +724,14 @@ static int child(int argc, wchar_t **argv)
         if (argc > 6 && !wcscmp(argv[6], L"pipe")) out("UP_PIPE_OK");
         return code;
     }
+    if (!wcscmp(mode, L"upinh") && argc > 4) {
+        HANDLE h_yes = (HANDLE)(ULONG_PTR)wcstoull(argv[3], NULL, 16);
+        HANDLE h_no = (HANDLE)(ULONG_PTR)wcstoull(argv[4], NULL, 16);
+        if (!SetEvent(h_yes)) return 81;
+        SetLastError(0);
+        if (SetEvent(h_no) || GetLastError() != ERROR_INVALID_HANDLE) return 82;
+        return 41;
+    }
     return 99;
 }
 
@@ -3650,6 +3658,7 @@ static void test_nt_create_user_process(void)
     typedef NTSTATUS_ (WINAPI *cup_t)(HANDLE *, HANDLE *, ACCESS_MASK, ACCESS_MASK, const OA_ *, const OA_ *,
                                       ULONG, ULONG, void *, PS_CI_UP *, void *);
     typedef NTSTATUS_ (WINAPI *ntterm_t)(HANDLE, LONG);
+    typedef NTSTATUS_ (WINAPI *ntresp_t)(HANDLE);
     typedef NTSTATUS_ (WINAPI *cdbg_t)(HANDLE *, ACCESS_MASK, const OA_ *, ULONG);
     typedef NTSTATUS_ (WINAPI *wdbg_t)(HANDLE, BOOLEAN, LARGE_INTEGER *, void *);
 
@@ -3659,10 +3668,11 @@ static void test_nt_create_user_process(void)
     cup_t pNtCUP = (cup_t)GetProcAddress(nt, "NtCreateUserProcess");
     cup_t pZwCUP = (cup_t)GetProcAddress(nt, "ZwCreateUserProcess");
     ntterm_t pNtTerm = (ntterm_t)GetProcAddress(nt, "NtTerminateProcess");
+    ntresp_t pNtResumeProc = (ntresp_t)GetProcAddress(nt, "NtResumeProcess");
     cdbg_t pCreateDbg = (cdbg_t)GetProcAddress(nt, "NtCreateDebugObject");
     wdbg_t pWaitDbg = (wdbg_t)GetProcAddress(nt, "NtWaitForDebugEvent");
-    CHECK(pCreateParamsEx && pDestroyParams && pNtCUP && pZwCUP && pNtTerm);
-    if (!pCreateParamsEx || !pDestroyParams || !pNtCUP || !pZwCUP || !pNtTerm) return;
+    CHECK(pCreateParamsEx && pDestroyParams && pNtCUP && pZwCUP && pNtTerm && pNtResumeProc);
+    if (!pCreateParamsEx || !pDestroyParams || !pNtCUP || !pZwCUP || !pNtTerm || !pNtResumeProc) return;
 
     WCHAR nt_self[MAX_PATH + 8];
     wcscpy(nt_self, L"\\??\\");
@@ -4043,9 +4053,284 @@ static void test_nt_create_user_process(void)
                 memset(&ci, 0, sizeof ci); ci.Size = sizeof ci;
                 CHECK(pNtCUP(&hp, &ht, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL, 0, 0, &bad_pp, &ci, &al) == (NTSTATUS_)0xC0000005);
             }
+
+            /* Review fixes edge cases: NULL TOKEN/DEBUG_PORT, duplicates, env_size==1 unmapped,
+             * MACHINE_TYPE 0 & 0x10000, embedded NUL curdir, FailOnFileOpen zeroing, StdHandleState==3 */
+            {
+                /* NULL PS_ATTRIBUTE_TOKEN & PS_ATTRIBUTE_DEBUG_PORT -> STATUS_INVALID_HANDLE */
+                al.TotalLength = sizeof(SIZE_T) + 2 * sizeof(PS_ATTR_UP);
+                al.Attributes[0].Attribute = 0x20005;
+                al.Attributes[0].Size = wcslen(nt_self) * sizeof(WCHAR);
+                al.Attributes[0].ValuePtr = nt_self;
+                al.Attributes[1].Attribute = 0x60002; /* PS_ATTRIBUTE_TOKEN */
+                al.Attributes[1].Size = sizeof(HANDLE);
+                al.Attributes[1].Value = 0;
+                memset(&ci, 0, sizeof ci); ci.Size = sizeof ci;
+                CHECK(pNtCUP(&hp, &ht, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL, 0, 0, params, &ci, &al) == (NTSTATUS_)0xC0000008);
+
+                al.Attributes[1].Attribute = 0x60001; /* PS_ATTRIBUTE_DEBUG_PORT */
+                al.Attributes[1].Size = sizeof(HANDLE);
+                al.Attributes[1].Value = 0;
+                CHECK(pNtCUP(&hp, &ht, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL, 0, 0, params, &ci, &al) == (NTSTATUS_)0xC0000008);
+
+                /* Duplicate single-valued attributes -> STATUS_INVALID_PARAMETER */
+                al.TotalLength = sizeof(SIZE_T) + 3 * sizeof(PS_ATTR_UP);
+                al.Attributes[1].Attribute = 0x60000; /* PS_ATTRIBUTE_PARENT_PROCESS */
+                al.Attributes[1].Size = sizeof(HANDLE);
+                al.Attributes[1].ValuePtr = GetCurrentProcess();
+                al.Attributes[2] = al.Attributes[1];
+                CHECK(pNtCUP(&hp, &ht, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL, 0, 0, params, &ci, &al) == (NTSTATUS_)0xC000000D);
+
+                /* Invalid StdHandleState == 3 -> STATUS_INVALID_PARAMETER */
+                STD_INFO_UP bad_std = { 3, 3 };
+                al.TotalLength = sizeof(SIZE_T) + 2 * sizeof(PS_ATTR_UP);
+                al.Attributes[1].Attribute = 0x2000A;
+                al.Attributes[1].Size = sizeof bad_std;
+                al.Attributes[1].ValuePtr = &bad_std;
+                CHECK(pNtCUP(&hp, &ht, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL, 0, 0, params, &ci, &al) == (NTSTATUS_)0xC000000D);
+
+                /* PS_ATTRIBUTE_MACHINE_TYPE == 0 and 0x10000 -> PsCreateFailMachineMismatch (4) */
+                al.Attributes[1].Attribute = 0x6001C;
+                al.Attributes[1].Size = sizeof(ULONG_PTR);
+                al.Attributes[1].Value = 0;
+                memset(&ci, 0, sizeof ci); ci.Size = sizeof ci;
+                CHECK(pNtCUP(&hp, &ht, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL, 0, 0, params, &ci, &al) == (NTSTATUS_)0xC000007B);
+                CHECK(ci.State == 4 /* PsCreateFailMachineMismatch */);
+                al.Attributes[1].Value = 0x10000u;
+                memset(&ci, 0, sizeof ci); ci.Size = sizeof ci;
+                CHECK(pNtCUP(&hp, &ht, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL, 0, 0, params, &ci, &al) == (NTSTATUS_)0xC000007B);
+                CHECK(ci.State == 4);
+
+                /* PsCreateFailOnFileOpen zeroes union bytes */
+                WCHAR bad_dev[] = L"\\Device\\NoSuchDevice324\\a.exe";
+                al.TotalLength = sizeof(SIZE_T) + sizeof(PS_ATTR_UP);
+                al.Attributes[0].ValuePtr = bad_dev;
+                al.Attributes[0].Size = wcslen(bad_dev) * sizeof(WCHAR);
+                memset(&ci, 0, sizeof ci); ci.Size = sizeof ci;
+                ci.InitState.InitFlags = 1;
+                ci.InitState.AdditionalFileAccess = 0x12345678u;
+                CHECK(pNtCUP(&hp, &ht, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL, 0, 0, params, &ci, &al) == (NTSTATUS_)0xC000003A);
+                CHECK(ci.State == 1 && ci.InitState.InitFlags == 0 && ci.InitState.AdditionalFileAccess == 0);
+
+                /* env_size == 1 with unmapped Environment -> STATUS_ACCESS_VIOLATION */
+                BYTE full_pp[0x420]; memset(full_pp, 0, sizeof full_pp);
+                RUPP_UP *fp = (RUPP_UP *)full_pp;
+                fp->MaximumLength = fp->Length = sizeof(void *) == 8 ? 0x410 : 0x2A4;
+                fp->Flags = 1;
+                fp->Environment = (void *)0x1234;
+                *(ULONG_PTR *)(full_pp + (sizeof(void *) == 8 ? 0x3F0 : 0x290)) = 1; /* EnvironmentSize = 1 */
+                al.Attributes[0].ValuePtr = nt_self;
+                al.Attributes[0].Size = wcslen(nt_self) * sizeof(WCHAR);
+                memset(&ci, 0, sizeof ci); ci.Size = sizeof ci;
+                CHECK(pNtCUP(&hp, &ht, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL, 0, 0, full_pp, &ci, &al) == (NTSTATUS_)0xC0000005);
+
+                /* Embedded NUL in CurrentDirectory.DosPath -> STATUS_OBJECT_NAME_INVALID */
+                WCHAR nul_dir[16] = L"C:\\windows\0evil";
+                memset(full_pp, 0, sizeof full_pp);
+                fp->MaximumLength = fp->Length = sizeof(void *) == 8 ? 0x410 : 0x2A4;
+                fp->Flags = 1;
+                fp->CurDirDosPath.Buffer = nul_dir;
+                fp->CurDirDosPath.Length = 15 * sizeof(WCHAR);
+                fp->CurDirDosPath.MaximumLength = 16 * sizeof(WCHAR);
+                memset(&ci, 0, sizeof ci); ci.Size = sizeof ci;
+                CHECK(pNtCUP(&hp, &ht, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL, 0, 0, full_pp, &ci, &al) == (NTSTATUS_)0xC0000033);
+            }
         }
         if (ro) VirtualFree(ro, 0, MEM_RELEASE);
         if (params) pDestroyParams(params);
+    }
+
+    /* 7. PS_ATTRIBUTE_HANDLE_LIST (0x0002000B): only listed handles are inherited */
+    {
+        SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+        HANDLE ev_yes = CreateEventW(&sa, TRUE, FALSE, NULL);
+        HANDLE ev_no = CreateEventW(&sa, TRUE, FALSE, NULL);
+        CHECK(ev_yes && ev_no);
+        WCHAR cmd[MAX_PATH + 96];
+        swprintf(cmd, MAX_PATH + 96, L"\"%ls\" child upinh %llx %llx", self,
+                 (unsigned long long)(ULONG_PTR)ev_yes, (unsigned long long)(ULONG_PTR)ev_no);
+        US_UP u_cmd = { (USHORT)(wcslen(cmd) * 2), (USHORT)((wcslen(cmd) + 1) * 2), cmd };
+        void *params = NULL;
+        CHECK(pCreateParamsEx(&params, &u_self, NULL, NULL, &u_cmd, NULL, NULL, NULL, NULL, NULL, 1) == 0);
+        if (params && ev_yes && ev_no) {
+            HANDLE list[1] = { ev_yes };
+            PS_CI_UP ci; memset(&ci, 0, sizeof ci); ci.Size = sizeof ci;
+            PS_AL8_UP al; memset(&al, 0, sizeof al);
+            al.TotalLength = sizeof(SIZE_T) + 2 * sizeof(PS_ATTR_UP);
+            al.Attributes[0].Attribute = 0x20005;
+            al.Attributes[0].Size = wcslen(nt_self) * sizeof(WCHAR);
+            al.Attributes[0].ValuePtr = nt_self;
+            al.Attributes[1].Attribute = 0x2000B; /* PS_ATTRIBUTE_HANDLE_LIST */
+            al.Attributes[1].Size = sizeof list;
+            al.Attributes[1].ValuePtr = list;
+
+            HANDLE hp = NULL, ht = NULL;
+            NTSTATUS_ st = pNtCUP(&hp, &ht, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL,
+                                  4 /* PROCESS_CREATE_FLAGS_INHERIT_HANDLES */, 0, params, &ci, &al);
+            CHECK(st == 0 && hp && ht);
+            if (hp && ht) {
+                DWORD code = 0;
+                CHECK(WaitForSingleObject(hp, 15000) == WAIT_OBJECT_0);
+                CHECK(GetExitCodeProcess(hp, &code) && code == 41);
+                CHECK(WaitForSingleObject(ev_yes, 0) == WAIT_OBJECT_0);
+                CHECK(WaitForSingleObject(ev_no, 0) == WAIT_TIMEOUT);
+                CloseHandle(ht); CloseHandle(hp);
+            }
+        }
+        if (params) pDestroyParams(params);
+        if (ev_yes) CloseHandle(ev_yes);
+        if (ev_no) CloseHandle(ev_no);
+    }
+
+    /* 8. PS_ATTRIBUTE_TOKEN with TOKEN_ASSIGN_PRIMARY only + short pp.Length clamping +
+     *    PsNeverDuplicate with explicit StandardOutput (no STARTF_USESTDHANDLES) +
+     *    PROCESS_CREATE_FLAGS_SUSPENDED resumed by NtResumeProcess + \??\GLOBALROOT\ path */
+    {
+        /* 8a. Primary token with only TOKEN_ASSIGN_PRIMARY */
+        HANDLE ptok = NULL, ap_tok = NULL;
+        CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &ptok));
+        if (ptok) CHECK(DuplicateTokenEx(ptok, TOKEN_ASSIGN_PRIMARY, NULL, SecurityIdentification, TokenPrimary, &ap_tok));
+        if (ap_tok) {
+            WCHAR cmd[MAX_PATH + 64];
+            swprintf(cmd, MAX_PATH + 64, L"\"%ls\" child upcheck 47", self);
+            US_UP u_cmd = { (USHORT)(wcslen(cmd) * 2), (USHORT)((wcslen(cmd) + 1) * 2), cmd };
+            void *params = NULL;
+            CHECK(pCreateParamsEx(&params, &u_self, NULL, NULL, &u_cmd, NULL, NULL, NULL, NULL, NULL, 1) == 0);
+            if (params) {
+                PS_CI_UP ci; memset(&ci, 0, sizeof ci); ci.Size = sizeof ci;
+                PS_AL8_UP al; memset(&al, 0, sizeof al);
+                al.TotalLength = sizeof(SIZE_T) + 2 * sizeof(PS_ATTR_UP);
+                al.Attributes[0].Attribute = 0x20005;
+                al.Attributes[0].Size = wcslen(nt_self) * sizeof(WCHAR);
+                al.Attributes[0].ValuePtr = nt_self;
+                al.Attributes[1].Attribute = 0x60002; /* PS_ATTRIBUTE_TOKEN */
+                al.Attributes[1].Size = sizeof(HANDLE);
+                al.Attributes[1].ValuePtr = ap_tok;
+                HANDLE hp = NULL, ht = NULL;
+                CHECK(pNtCUP(&hp, &ht, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL, 0, 0, params, &ci, &al) == 0);
+                if (hp && ht) {
+                    DWORD code = 0;
+                    CHECK(WaitForSingleObject(hp, 15000) == WAIT_OBJECT_0);
+                    CHECK(GetExitCodeProcess(hp, &code) && code == 47);
+                    CloseHandle(ht); CloseHandle(hp);
+                }
+                pDestroyParams(params);
+            }
+            CloseHandle(ap_tok);
+        }
+        if (ptok) CloseHandle(ptok);
+
+        /* 8b. Compact ProcessParameters (Length ends right after Environment) with poisoned tail bytes */
+        {
+            BYTE raw_pp[0x420];
+            memset(raw_pp, 0xCC, sizeof raw_pp); /* poison tail: bogus WindowTitle/RuntimeData/EnvironmentSize */
+            size_t min_len = offsetof(RUPP_UP, StartingX);
+            memset(raw_pp, 0, min_len);
+            RUPP_UP *sp = (RUPP_UP *)raw_pp;
+            sp->MaximumLength = sp->Length = (ULONG)min_len;
+            sp->Flags = 1;
+            WCHAR cmd[MAX_PATH + 64];
+            swprintf(cmd, MAX_PATH + 64, L"\"%ls\" child upcheck 48 short_pp", self);
+            sp->ImagePathName = u_self;
+            sp->CommandLine.Buffer = cmd;
+            sp->CommandLine.Length = (USHORT)(wcslen(cmd) * sizeof(WCHAR));
+            sp->CommandLine.MaximumLength = (USHORT)((wcslen(cmd) + 1) * sizeof(WCHAR));
+            WCHAR env_block[] = L"TT_UP_VAR=short_pp\0PATH=C:\\windows\\system32\0";
+            sp->Environment = env_block;
+
+            PS_CI_UP ci; memset(&ci, 0, sizeof ci); ci.Size = sizeof ci;
+            PS_AL8_UP al; memset(&al, 0, sizeof al);
+            al.TotalLength = sizeof(SIZE_T) + sizeof(PS_ATTR_UP);
+            al.Attributes[0].Attribute = 0x20005;
+            al.Attributes[0].Size = wcslen(nt_self) * sizeof(WCHAR);
+            al.Attributes[0].ValuePtr = nt_self;
+            HANDLE hp = NULL, ht = NULL;
+            CHECK(pNtCUP(&hp, &ht, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL, 0, 0, raw_pp, &ci, &al) == 0);
+            if (hp && ht) {
+                DWORD code = 0;
+                CHECK(WaitForSingleObject(hp, 15000) == WAIT_OBJECT_0);
+                CHECK(GetExitCodeProcess(hp, &code) && code == 48);
+                CloseHandle(ht); CloseHandle(hp);
+            }
+        }
+
+        /* 8c. PsNeverDuplicate (0) with explicit StandardOutput and WindowFlags == 0 */
+        {
+            SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+            HANDLE rd = NULL, wr = NULL;
+            CHECK(CreatePipe(&rd, &wr, &sa, 0));
+            if (rd) SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+            WCHAR cmd[MAX_PATH + 64];
+            swprintf(cmd, MAX_PATH + 64, L"\"%ls\" child upcheck 49 - - pipe", self);
+            US_UP u_cmd = { (USHORT)(wcslen(cmd) * 2), (USHORT)((wcslen(cmd) + 1) * 2), cmd };
+            RUPP_UP *params = NULL;
+            CHECK(pCreateParamsEx((void **)&params, &u_self, NULL, NULL, &u_cmd, NULL, NULL, NULL, NULL, NULL, 1) == 0);
+            if (params && rd && wr) {
+                params->StandardOutput = wr;
+                params->WindowFlags = 0; /* no STARTF_USESTDHANDLES */
+                STD_INFO_UP never_dup = { 0 /* PsNeverDuplicate */, 3 };
+                PS_CI_UP ci; memset(&ci, 0, sizeof ci); ci.Size = sizeof ci;
+                PS_AL8_UP al; memset(&al, 0, sizeof al);
+                al.TotalLength = sizeof(SIZE_T) + 2 * sizeof(PS_ATTR_UP);
+                al.Attributes[0].Attribute = 0x20005;
+                al.Attributes[0].Size = wcslen(nt_self) * sizeof(WCHAR);
+                al.Attributes[0].ValuePtr = nt_self;
+                al.Attributes[1].Attribute = 0x2000A;
+                al.Attributes[1].Size = sizeof never_dup;
+                al.Attributes[1].ValuePtr = &never_dup;
+                HANDLE hp = NULL, ht = NULL;
+                CHECK(pNtCUP(&hp, &ht, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL, 0, 0, params, &ci, &al) == 0);
+                CloseHandle(wr); wr = NULL;
+                char pbuf[64] = ""; DWORD got = 0, r = 0;
+                while (got < sizeof pbuf - 1 && ReadFile(rd, pbuf + got, sizeof pbuf - 1 - got, &r, NULL) && r) got += r;
+                pbuf[got] = 0;
+                CHECK(!strcmp(pbuf, "UP_PIPE_OK"));
+                if (hp && ht) {
+                    DWORD code = 0;
+                    CHECK(WaitForSingleObject(hp, 15000) == WAIT_OBJECT_0);
+                    CHECK(GetExitCodeProcess(hp, &code) && code == 49);
+                    CloseHandle(ht); CloseHandle(hp);
+                }
+            }
+            if (wr) CloseHandle(wr);
+            if (rd) CloseHandle(rd);
+            if (params) pDestroyParams(params);
+        }
+
+        /* 8d. PROCESS_CREATE_FLAGS_SUSPENDED (0x200) resumed by NtResumeProcess (not ResumeThread)
+         *     + \??\GLOBALROOT\ image path */
+        {
+            WCHAR global_nt[MAX_PATH + 24];
+            wcscpy(global_nt, L"\\??\\GLOBALROOT\\??\\");
+            wcscat(global_nt, self);
+            WCHAR cmd[MAX_PATH + 64];
+            swprintf(cmd, MAX_PATH + 64, L"\"%ls\" child upcheck 50", self);
+            US_UP u_cmd = { (USHORT)(wcslen(cmd) * 2), (USHORT)((wcslen(cmd) + 1) * 2), cmd };
+            void *params = NULL;
+            CHECK(pCreateParamsEx(&params, &u_self, NULL, NULL, &u_cmd, NULL, NULL, NULL, NULL, NULL, 1) == 0);
+            if (params) {
+                PS_CI_UP ci; memset(&ci, 0, sizeof ci); ci.Size = sizeof ci;
+                PS_AL8_UP al; memset(&al, 0, sizeof al);
+                al.TotalLength = sizeof(SIZE_T) + sizeof(PS_ATTR_UP);
+                al.Attributes[0].Attribute = 0x20005;
+                al.Attributes[0].Size = wcslen(global_nt) * sizeof(WCHAR);
+                al.Attributes[0].ValuePtr = global_nt;
+                HANDLE hp = NULL, ht = NULL;
+                CHECK(pNtCUP(&hp, &ht, PROCESS_ALL_ACCESS, THREAD_ALL_ACCESS, NULL, NULL,
+                             0x200 /* PROCESS_CREATE_FLAGS_SUSPENDED */, 0, params, &ci, &al) == 0);
+                if (hp && ht) {
+                    CHECK(WaitForSingleObject(hp, 80) == WAIT_TIMEOUT);
+                    CHECK(ResumeThread(ht) == 0); /* thread not suspended; process is */
+                    CHECK(WaitForSingleObject(hp, 50) == WAIT_TIMEOUT);
+                    CHECK(pNtResumeProc(hp) == 0);
+                    DWORD code = 0;
+                    CHECK(WaitForSingleObject(hp, 15000) == WAIT_OBJECT_0);
+                    CHECK(GetExitCodeProcess(hp, &code) && code == 50);
+                    CloseHandle(ht); CloseHandle(hp);
+                }
+                pDestroyParams(params);
+            }
+        }
     }
 }
 

@@ -505,13 +505,14 @@ static BOOL create_process_token(HANDLE tok, const WCHAR *app, WCHAR *cmd, void 
     spawn_token = saved;
     return r;
 }
-/* Scoped primary token override for NtCreateUserProcess (PS_ATTRIBUTE_TOKEN): validates tok and installs
- * it as spawn_token without modifying LastError. Returns 0 on success or an NTSTATUS on error. */
+/* Scoped primary token override for NtCreateUserProcess (PS_ATTRIBUTE_TOKEN): validates tok (requiring
+ * TOKEN_ASSIGN_PRIMARY, as native NtCreateUserProcess does) and installs it as spawn_token without modifying
+ * LastError. Returns 0 on success or an NTSTATUS on error. */
 NTSTATUS tt_spawn_token_enter(HANDLE tok, void **saved, void **held)
 {
     *saved = nullptr; *held = nullptr;
-    if (!tok) return 0;
-    TokRef t(tok, 0x8 | 0x2 | 0x1 /* TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY */);
+    if (!tok) return (NTSTATUS)0xC0000008u; /* STATUS_INVALID_HANDLE */
+    TokRef t(tok, 0x1 /* TOKEN_ASSIGN_PRIMARY */);
     if (!t) {
         if (t.err == ERROR_ACCESS_DENIED) return (NTSTATUS)0xC0000022u; /* STATUS_ACCESS_DENIED */
         if ((intptr_t)tok > 0) {

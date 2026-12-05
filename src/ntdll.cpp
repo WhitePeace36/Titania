@@ -2102,7 +2102,12 @@ static WINAPI NTSTATUS_ process_signal(HANDLE h, int sig)
     return r ? ST_ACCESS_DENIED : ST_SUCCESS;
 }
 static WINAPI NTSTATUS_ tt_NtSuspendProcess(HANDLE h) { return process_signal(h, SIGSTOP); }
-static WINAPI NTSTATUS_ tt_NtResumeProcess(HANDLE h) { return process_signal(h, SIGCONT); }
+static WINAPI NTSTATUS_ tt_NtResumeProcess(HANDLE h)
+{
+    NTSTATUS_ st = process_signal(h, SIGCONT);
+    if (!st) { extern void tt_spawn_resume_process(HANDLE h); tt_spawn_resume_process(h); }
+    return st;
+}
 static WINAPI NTSTATUS_ tt_NtReadVirtualMemory(HANDLE h, const void *addr, void *buf, SIZE_T n, SIZE_T *done)
 {
     typedef BOOL (WINAPI *rpm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
