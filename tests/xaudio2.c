@@ -69,6 +69,66 @@ static IXAPO tap = { &tap_vtbl };
 static void tap_start(void) { tap_frames = 0; tap_on = 1; }
 static void tap_stop(void) { tap_on = 0; }
 
+/* Test XAPO for multi-FX mastering buffer routing and lock_fx lock/unlock balance checks */
+typedef struct {
+    IXAPO iface;
+    int inplace;
+    UINT32 reject_rate;
+    float scale;
+    LONG locks;
+    LONG bad_unlocks;
+} ScaleXapo;
+static HRESULT WINAPI sx_qi(IXAPO *This, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IXAPO)) { *out = This; return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static HRESULT WINAPI sx_props(IXAPO *This, XAPO_REGISTRATION_PROPERTIES **p)
+{
+    ScaleXapo *s = (ScaleXapo *)This;
+    *p = CoTaskMemAlloc(sizeof **p); memset(*p, 0, sizeof **p);
+    (*p)->Flags = s->inplace ? (XAPO_FLAG_INPLACE_REQUIRED | XAPO_FLAG_CHANNELS_MUST_MATCH) : XAPO_FLAG_CHANNELS_MUST_MATCH;
+    (*p)->MinInputBufferCount = (*p)->MaxInputBufferCount = (*p)->MinOutputBufferCount = (*p)->MaxOutputBufferCount = 1;
+    return S_OK;
+}
+static HRESULT WINAPI sx_lock(IXAPO *This, UINT32 ni, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS *in, UINT32 no, const XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS *out)
+{
+    ScaleXapo *s = (ScaleXapo *)This;
+    (void)no; (void)out;
+    if (ni != 1) return E_INVALIDARG;
+    if (s->reject_rate && in->pFormat->nSamplesPerSec == s->reject_rate) return E_FAIL;
+    InterlockedIncrement(&s->locks);
+    return S_OK;
+}
+static void WINAPI sx_unlock(IXAPO *This)
+{
+    ScaleXapo *s = (ScaleXapo *)This;
+    if (InterlockedDecrement(&s->locks) < 0) InterlockedIncrement(&s->bad_unlocks);
+}
+static void WINAPI sx_process(IXAPO *This, UINT32 ni, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32 no, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL en)
+{
+    ScaleXapo *s = (ScaleXapo *)This;
+    (void)ni; (void)no;
+    const float *src = (const float *)in->pBuffer;
+    float *dst = (float *)out->pBuffer;
+    UINT32 n = in->ValidFrameCount;
+    float g = en ? s->scale : 1.0f;
+    for (UINT32 i = 0; i < n; i++) dst[i] = src[i] * g;
+    out->ValidFrameCount = n;
+    out->BufferFlags = in->BufferFlags;
+}
+static IXAPOVtbl sx_vtbl = { sx_qi, tap_ref, tap_ref, sx_props, tap_fmt, tap_fmt, tap_init, tap_reset, sx_lock, sx_unlock, sx_process, tap_calc, tap_calc };
+
+DEFINE_GUID(IID_IAudioMeterInformation_, 0xc02216f6, 0x8c67, 0x4b5b, 0x9d, 0x00, 0xd0, 0x08, 0xe7, 0x3e, 0x00, 0x64);
+typedef struct IAudioMeterInformation_ IAudioMeterInformation_;
+typedef struct {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IAudioMeterInformation_ *, REFIID, void **);
+    ULONG (STDMETHODCALLTYPE *AddRef)(IAudioMeterInformation_ *);
+    ULONG (STDMETHODCALLTYPE *Release)(IAudioMeterInformation_ *);
+    HRESULT (STDMETHODCALLTYPE *GetPeakValue)(IAudioMeterInformation_ *, float *);
+} IAudioMeterInformationVtbl_;
+struct IAudioMeterInformation_ { const IAudioMeterInformationVtbl_ *lpVtbl; };
+
 /* ------------------------------------------------------------------ a voice callback */
 static volatile LONG n_start, n_end, n_loop, n_stream, n_pass_start, n_pass_end;
 static void *last_end_ctx;
@@ -411,6 +471,68 @@ static void test_xaudio29(HMODULE xa_dll)
     IXAudio2SourceVoice_DestroyVoice(src);
     IUnknown_Release(rv);
 
+    /* ---- lock_fx balance/rollback & SetOutputVoices error propagation + multi-FX mastering voice output buffer */
+    {
+        ScaleXapo fx1 = { { &sx_vtbl }, 0, 0, 0.5f, 0, 0 };
+        ScaleXapo fx2 = { { &sx_vtbl }, 1, 44100, 0.5f, 0, 0 };
+        IXAudio2SubmixVoice *s44 = NULL;
+        CHECK(IXAudio2_CreateSubmixVoice(xa, &s44, 1, 44100, 0, 1, NULL, NULL) == S_OK && s44);
+        /* Failing LockForProcess on fx2 must cleanly unlock fx1 and never call UnlockForProcess on unlocked effects */
+        XAUDIO2_EFFECT_DESCRIPTOR d2[2] = { { (IUnknown *)&fx1, TRUE, 1 }, { (IUnknown *)&fx2, TRUE, 1 } };
+        XAUDIO2_EFFECT_CHAIN ch2 = { 2, d2 };
+        XAUDIO2_SEND_DESCRIPTOR sd44 = { 0, (IXAudio2Voice *)s44 };
+        XAUDIO2_VOICE_SENDS vs44 = { 1, &sd44 };
+        IXAudio2SourceVoice *sv = NULL;
+        CHECK(IXAudio2_CreateSourceVoice(xa, &sv, &f32, 0, 2.0f, NULL, &vs44, &ch2) == XAUDIO2_E_INVALID_CALL && !sv);
+        CHECK(fx1.locks == 0 && fx1.bad_unlocks == 0 && fx2.locks == 0 && fx2.bad_unlocks == 0);
+        /* Succeeds at 48 kHz (master), then SetOutputVoices to 44.1 kHz must fail and roll back to locked 48 kHz */
+        CHECK(IXAudio2_CreateSourceVoice(xa, &sv, &f32, 0, 2.0f, NULL, NULL, &ch2) == S_OK && sv);
+        CHECK(fx1.locks == 1 && fx2.locks == 1 && fx1.bad_unlocks == 0 && fx2.bad_unlocks == 0);
+        if (sv) {
+            CHECK(IXAudio2SourceVoice_SetOutputVoices(sv, &vs44) == XAUDIO2_E_INVALID_CALL);
+            CHECK(fx1.locks == 1 && fx2.locks == 1 && fx1.bad_unlocks == 0 && fx2.bad_unlocks == 0);
+            IXAudio2SourceVoice_DestroyVoice(sv);
+            CHECK(fx1.locks == 0 && fx2.locks == 0 && fx1.bad_unlocks == 0 && fx2.bad_unlocks == 0);
+        }
+        if (s44) IXAudio2SubmixVoice_DestroyVoice(s44);
+
+        /* Multi-FX on mastering voice: out-of-place (0.5x) followed by in-place (0.5x) must deliver 0.25x to WASAPI
+         * (bug: process_pass checked only fx.back().inplace and read unprocessed m->in = 1.0x!) */
+        fx2.reject_rate = 0;
+        CHECK(IXAudio2MasteringVoice_SetEffectChain(master, &ch2) == S_OK);
+        for (int i = 0; i < 14400; i++) src_f[i] = 1.0f;
+        CHECK(IXAudio2_CreateSourceVoice(xa, &sv, &f32, 0, 2.0f, &vcb, NULL, NULL) == S_OK && sv);
+        if (sv) {
+            XAUDIO2_BUFFER dc = { XAUDIO2_END_OF_STREAM, 14400 * 4, (const BYTE *)src_f, 0, 0, 0, 0, 0, NULL };
+            IMMDeviceEnumerator *en = NULL; IMMDevice *dev = NULL; IAudioMeterInformation_ *mi = NULL;
+            if (CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en) == S_OK) {
+                if (IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &dev) == S_OK) {
+                    IMMDevice_Activate(dev, &IID_IAudioMeterInformation_, CLSCTX_ALL, NULL, (void **)&mi);
+                    IMMDevice_Release(dev);
+                }
+                IMMDeviceEnumerator_Release(en);
+            }
+            cb_reset();
+            IXAudio2SourceVoice_SubmitSourceBuffer(sv, &dc, NULL);
+            IXAudio2SourceVoice_Start(sv, 0, XAUDIO2_COMMIT_NOW);
+            /* Wait past the 40 ms WASAPI buffer so any prior reverb tail is flushed and dc reaches the endpoint */
+            Sleep(100);
+            float pk = 0.0f;
+            for (int tries = 0; tries < 20; tries++) {
+                if (mi) mi->lpVtbl->GetPeakValue(mi, &pk);
+                if (pk > 0.20f && pk < 0.30f) break;
+                Sleep(10);
+            }
+            if (!(mi != NULL && pk > 0.20f && pk < 0.30f))
+                printf("multi-fx master peak: mi=%p pk=%.4f\n", (void *)mi, pk);
+            CHECK(mi != NULL && pk > 0.20f && pk < 0.30f);
+            CHECK(wait_for(&n_stream, 1, 2000));
+            if (mi) mi->lpVtbl->Release(mi);
+            IXAudio2SourceVoice_DestroyVoice(sv);
+        }
+        CHECK(IXAudio2MasteringVoice_SetEffectChain(master, &tapc) == S_OK);
+    }
+
     /* ---- effects must offer IXAPO (2.8+), not just the 2.7 interface */
     tap_ixapo27 = 1;
     IXAudio2SubmixVoice *sx = NULL;
@@ -542,6 +664,23 @@ static void test_x3daudio(HMODULE dll)
     l.Velocity = (X3DAUDIO_VECTOR){ 0, 0, 34.3f };   /* the listener approaches instead */
     calc(h, &l, &e, X3DAUDIO_CALCULATE_DOPPLER, &dsp);
     CHECK(fabsf(dsp.DopplerFactor - 1.1f) < 1e-3f);
+
+    /* Empty/NULL and degenerate (equal-distance) curves must not null-deref or produce NaN */
+    {
+        X3DAUDIO_DISTANCE_CURVE empty1 = { NULL, 0 };
+        X3DAUDIO_DISTANCE_CURVE_POINT pts[4] = { { 0.0f, 1.0f }, { 0.5f, 0.5f }, { 0.5f, 0.25f }, { 1.0f, 0.0f } };
+        X3DAUDIO_DISTANCE_CURVE empty2 = { pts, 0 };
+        X3DAUDIO_DISTANCE_CURVE deg = { pts, 4 };
+        e.Position = (X3DAUDIO_VECTOR){ 0, 0, 2 };
+        e.pVolumeCurve = &empty1; e.pLFECurve = &empty2;
+        calc(h, &l, &e, X3DAUDIO_CALCULATE_MATRIX, &dsp);
+        CHECK(!isnan(mat[0]) && !isnan(mat[1]) && mat[0] > 0.3f && mat[0] < 0.4f);
+        e.Position = (X3DAUDIO_VECTOR){ 0, 0, 0.5f };
+        e.pVolumeCurve = &deg; e.pLFECurve = &deg;
+        calc(h, &l, &e, X3DAUDIO_CALCULATE_MATRIX, &dsp);
+        CHECK(!isnan(mat[0]) && !isnan(mat[1]) && isfinite(mat[0]) && isfinite(mat[1]) && mat[0] > 0.0f);
+        e.pVolumeCurve = NULL; e.pLFECurve = NULL;
+    }
 }
 
 /* ------------------------------------------------------------------ xWMA and XMA2 (FFmpeg) */
@@ -647,12 +786,20 @@ static void test_xwma(HMODULE xa_dll)
     CHECK(fabs(amp - 0.0884) < 0.01 && fabs(ampr - 0.0884) < 0.01);   /* FFmpeg spreads the mono 1/8 sine to stereo at -3 dB */
     CHECK(n_start == 1 && n_end == 1 && last_end_ctx == (void *)0x77);
 
-    /* a play region: PlayBegin/PlayLength in decoded samples */
-    b.PlayBegin = 2048 * 5; b.PlayLength = 2048 * 4;
-    cb_reset();
-    tap_start();
-    CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &b, &w) == S_OK);
-    CHECK(wait_for(&n_stream, 1, 3000));
+    /* a play region: PlayBegin/PlayLength in decoded samples, with caller-owned dpds freed right after SubmitSourceBuffer */
+    {
+        UINT32 *tmp_dpds = malloc(npkt * sizeof(UINT32));
+        CHECK(tmp_dpds != NULL);
+        memcpy(tmp_dpds, dpds, npkt * sizeof(UINT32));
+        XAUDIO2_BUFFER_WMA tw = { tmp_dpds, npkt };
+        b.PlayBegin = 2048 * 5; b.PlayLength = 2048 * 4;
+        cb_reset();
+        tap_start();
+        CHECK(IXAudio2SourceVoice_SubmitSourceBuffer(src, &b, &tw) == S_OK);
+        memset(tmp_dpds, 0xDD, npkt * sizeof(UINT32));
+        free(tmp_dpds);
+        CHECK(wait_for(&n_stream, 1, 3000));
+    }
     Sleep(60);
     tap_stop();
     span = tone_span(&first, &last);

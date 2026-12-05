@@ -356,6 +356,17 @@ static void test_private(void)
 /* reference counting as dsound does it (Wine's Windows-verified dsound8.c/duplex.c): IDirectSound and
  * IDirectSound8 share a count, IUnknown has its own, the object lives while either has references
  * (bug: one count for all, so the IUnknown AddRef after QueryInterface said 3 instead of 2) */
+typedef struct { IDirectSound8 *ds; volatile LONG go; volatile LONG bad; } RelCtx;
+static DWORD WINAPI rel_hammer(void *arg)
+{
+    RelCtx *c = (RelCtx *)arg;
+    while (!c->go) SwitchToThread();
+    for (int i = 0; i < 150; i++) {
+        ULONG r = IDirectSound8_Release(c->ds);
+        if (r > 300) InterlockedIncrement(&c->bad);   /* UINT32_MAX underflow check */
+    }
+    return 0;
+}
 static void test_refcount(void)
 {
     IDirectSound8 *ds8 = NULL;
@@ -383,6 +394,25 @@ static void test_refcount(void)
     CHECK(IUnknown_Release(unk) == 1);
     CHECK(IUnknown_Release(unk) == 0);   /* the last interface: the object goes */
 
+    /* Concurrent Release() on IDirectSound8 while IUnknown holds the object: atomic CAS prevents underflow */
+    {
+        IDirectSound8 *rds = NULL;
+        IUnknown *runk = NULL;
+        CHECK_HR(DirectSoundCreate8(NULL, &rds, NULL), DS_OK);
+        if (rds) {
+            CHECK_HR(IDirectSound8_QueryInterface(rds, &IID_IUnknown, (void **)&runk), DS_OK);
+            for (int k = 0; k < 199; k++) IDirectSound8_AddRef(rds);   /* total 200 refs on rds */
+            RelCtx rctx = { rds, 0, 0 };
+            HANDLE th[2];
+            for (int t = 0; t < 2; t++) th[t] = CreateThread(NULL, 0, rel_hammer, &rctx, 0, NULL);
+            rctx.go = 1;
+            WaitForMultipleObjects(2, th, TRUE, 5000);
+            CloseHandle(th[0]); CloseHandle(th[1]);
+            CHECK(rctx.bad == 0);
+            CHECK(IDirectSound8_Release(rds) == 0);
+            if (runk) CHECK(IUnknown_Release(runk) == 0);
+        }
+    }
     /* DirectSoundCapture (created without a device: its counts work all the same) */
     IDirectSoundCapture *c = NULL;
     CHECK_HR(CoCreateInstance(&CLSID_DirectSoundCapture, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectSoundCapture, (void **)&c), S_OK);
@@ -1967,6 +1997,7 @@ static void test_dmo_buffer(IDirectSound8 *ds)
         CHECK_HR(IMediaObject_SetInputType(m1, 0, NULL, DMO_SET_TYPEF_CLEAR), DMO_E_TYPE_NOT_ACCEPTED);
         omt = audio_type(&ow, WAVE_FORMAT_PCM, 11025, 8, 1);
         CHECK_HR(IMediaObject_SetInputType(m1, 0, &omt, 0), S_OK);   /* the buffer's own format */
+        CHECK_HR(IMediaObject_Flush(m1), S_OK);                     /* keeps device mixing rate while attached */
     }
     if (m2) IMediaObject_Release(m2);
     e[1].guidDSFXClass = GUID_NULL;
@@ -2351,6 +2382,28 @@ static void test_capture(void)
     d.dwFlags = DSCBCAPS_CTRLFX; d.dwFXCount = 1; d.lpDSCFXDesc = &aec;
     CHECK_HR(IDirectSoundCapture_CreateCaptureBuffer(c, &d, &cb, NULL), DSERR_FXUNAVAILABLE);   /* no echo cancellation */
     d.dwFlags = 0; d.dwFXCount = 0; d.lpDSCFXDesc = NULL;
+    /* 8-bit capture buffer: silence filled with 0x80 and stops cleanly on non-looping completion */
+    {
+        WAVEFORMATEX w8;
+        make_wfx(&w8, WAVE_FORMAT_PCM, 48000, 8, 1);
+        DSCBUFFERDESC d8 = { sizeof d8, 0, 4800, 0, &w8 };   /* 100 ms */
+        IDirectSoundCaptureBuffer *cb8 = NULL;
+        CHECK_HR(IDirectSoundCapture_CreateCaptureBuffer(c, &d8, &cb8, NULL), DS_OK);
+        if (cb8) {
+            void *q1 = NULL; DWORD qn1 = 0;
+            CHECK_HR(IDirectSoundCaptureBuffer_Lock(cb8, 0, 4800, &q1, &qn1, NULL, NULL, 0), DS_OK);
+            CHECK(q1 && qn1 == 4800 && ((BYTE *)q1)[0] == 0x80 && ((BYTE *)q1)[4799] == 0x80);
+            IDirectSoundCaptureBuffer_Unlock(cb8, q1, qn1, NULL, 0);
+            CHECK_HR(IDirectSoundCaptureBuffer_Start(cb8, 0), DS_OK);
+            DWORD st8 = DSCBSTATUS_CAPTURING;
+            for (int tries = 0; tries < 50 && (st8 & DSCBSTATUS_CAPTURING); tries++) {
+                Sleep(20);
+                IDirectSoundCaptureBuffer_GetStatus(cb8, &st8);
+            }
+            CHECK(st8 == 0);
+            IDirectSoundCaptureBuffer_Release(cb8);
+        }
+    }
     CHECK_HR(IDirectSoundCapture_CreateCaptureBuffer(c, &d, &cb, NULL), DS_OK);
     if (!cb) { IDirectSoundCapture_Release(c); return; }
     /* buffer queries */

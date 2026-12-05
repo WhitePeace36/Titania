@@ -1050,7 +1050,8 @@ static DWORD WINAPI notify_cb(HCMNOTIFICATION h, void *ctx, CM_NOTIFY_ACTION act
     SetEvent(action == CM_NOTIFY_ACTION_DEVICEINTERFACEARRIVAL ? arrived : removed);
     return ERROR_SUCCESS;
 }
-static int wm_arrival, wm_removal;
+static int wm_arrival, wm_removal, wm_unreg_self;
+static HDEVNOTIFY wm_self_dn;
 static WCHAR wm_path[512];
 static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -1059,10 +1060,40 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (b->dbcc_devicetype == DBT_DEVTYP_DEVICEINTERFACE && IsEqualGUID(&b->dbcc_classguid, &hid_guid)) {
             wcscpy(wm_path, b->dbcc_name);
             if (wp == DBT_DEVICEARRIVAL) wm_arrival++; else wm_removal++;
+            if (wm_unreg_self && wm_self_dn) {
+                HDEVNOTIFY h = wm_self_dn;
+                wm_self_dn = NULL;
+                CHECK(UnregisterDeviceNotification(h));
+                CHECK(!UnregisterDeviceNotification(h));
+            }
         }
         return TRUE;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
+}
+static HCMNOTIFICATION unreg_h1, unreg_h2;
+static HANDLE unreg_done;
+static LONG unreg_cb1_hits, unreg_cb2_hits;
+static DWORD WINAPI unreg_cb1(HCMNOTIFICATION h, void *ctx, CM_NOTIFY_ACTION action, PCM_NOTIFY_EVENT_DATA data, DWORD size)
+{
+    (void)ctx; (void)action; (void)data; (void)size;
+    InterlockedIncrement(&unreg_cb1_hits);
+    /* Self-unregister h1 and unregister later callback h2 from inside h1's callback */
+    CHECK(CM_Unregister_Notification(h) == CR_SUCCESS);
+    CHECK(CM_Unregister_Notification(h) == CR_INVALID_DATA);
+    if (unreg_h2) {
+        HCMNOTIFICATION h2 = unreg_h2;
+        unreg_h2 = NULL;
+        CHECK(CM_Unregister_Notification(h2) == CR_SUCCESS);
+    }
+    SetEvent(unreg_done);
+    return ERROR_SUCCESS;
+}
+static DWORD WINAPI unreg_cb2(HCMNOTIFICATION h, void *ctx, CM_NOTIFY_ACTION action, PCM_NOTIFY_EVENT_DATA data, DWORD size)
+{
+    (void)h; (void)ctx; (void)action; (void)data; (void)size;
+    InterlockedIncrement(&unreg_cb2_hits);
+    return ERROR_SUCCESS;
 }
 /* handle sent messages until *counter is set */
 static BOOL pump_wait(int *counter, DWORD ms)
@@ -1120,6 +1151,24 @@ static void test_hotplug(void)
     HANDLE hp = CreateFileW(cb_path, 0, 3, NULL, OPEN_EXISTING, 0, NULL);
     HIDD_ATTRIBUTES a = { sizeof a };
     CHECK(hp != INVALID_HANDLE_VALUE && HidD_GetAttributes(hp, &a) && a.VendorID == 0x1209 && a.ProductID == 1);
+    /* Descriptor has 4 individual usages with REPORT_COUNT=2: excess usages must be ignored without USHORT underflow or OOB */
+    if (hp != INVALID_HANDLE_VALUE) {
+        PHIDP_PREPARSED_DATA vpp = NULL;
+        HIDP_CAPS vcaps = { 0 };
+        CHECK(HidD_GetPreparsedData(hp, &vpp) && vpp && HidP_GetCaps(vpp, &vcaps) == HIDP_STATUS_SUCCESS);
+        CHECK(vcaps.InputReportByteLength == 3 && vcaps.NumberInputValueCaps == 2);
+        if (vpp) {
+            char vrep[5] = { 0, 0x12, 0x34, (char)0xAA, (char)0xBB };
+            ULONG vval = 0;
+            CHECK(HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_X, &vval, vpp, vrep, 3) == HIDP_STATUS_SUCCESS && vval == 0x12);
+            CHECK(HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_Y, &vval, vpp, vrep, 3) == HIDP_STATUS_SUCCESS && vval == 0x34);
+            CHECK(HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_Z, &vval, vpp, vrep, 3) == HIDP_STATUS_USAGE_NOT_FOUND);
+            CHECK(HidP_SetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_X, 0x56, vpp, vrep, 3) == HIDP_STATUS_SUCCESS);
+            CHECK(HidP_SetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, 0, HID_USAGE_GENERIC_Y, 0x78, vpp, vrep, 3) == HIDP_STATUS_SUCCESS);
+            CHECK((BYTE)vrep[1] == 0x56 && (BYTE)vrep[2] == 0x78 && (BYTE)vrep[3] == 0xAA && (BYTE)vrep[4] == 0xBB);
+            HidD_FreePreparsedData(vpp);
+        }
+    }
     CloseHandle(hp);
     /* the hotplugged virtual (uhid) device is root-enumerated, as software HID devices are on Windows */
     BYTE pb[512]; DEVPROPTYPE pt; DEVINST dev, parent; WCHAR id[256];
@@ -1156,6 +1205,29 @@ static void test_hotplug(void)
     CHECK(cb_count == before && wm_arrival == 1);
     send_cmd(pad, 0xBB);
     Sleep(300);
+
+    /* Unregister-during-callback & WM_DEVICECHANGE self-unregister (no 5s deadlock, no UAF on later callback) */
+    unreg_done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    unreg_cb1_hits = unreg_cb2_hits = 0;
+    f.cbSize = sizeof f; f.FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE; f.u.DeviceInterface.ClassGuid = hid_guid;
+    CHECK(CM_Register_Notification(&f, NULL, unreg_cb1, &unreg_h1) == CR_SUCCESS && unreg_h1);
+    CHECK(CM_Register_Notification(&f, NULL, unreg_cb2, &unreg_h2) == CR_SUCCESS && unreg_h2);
+    wm_arrival = 0; wm_unreg_self = 1;
+    wm_self_dn = RegisterDeviceNotificationW(hwnd, &filt, DEVICE_NOTIFY_WINDOW_HANDLE);
+    CHECK(wm_self_dn != NULL);
+    DWORD t0 = GetTickCount();
+    send_cmd(pad, 0xAA);
+    CHECK(pump_wait(&wm_arrival, 3000));
+    CHECK(WaitForSingleObject(unreg_done, 3000) == WAIT_OBJECT_0);
+    DWORD elapsed = GetTickCount() - t0;
+    CHECK(elapsed < 3000);   /* no 5-second SendMessageTimeout deadlock */
+    CHECK(unreg_cb1_hits == 1 && unreg_cb2_hits == 0 && wm_self_dn == NULL);
+    wm_unreg_self = 0;
+    if (unreg_h2) { CM_Unregister_Notification(unreg_h2); unreg_h2 = NULL; }
+    CloseHandle(unreg_done);
+    send_cmd(pad, 0xBB);
+    Sleep(300);
+
     DestroyWindow(hwnd);
     send_cmd(pad, 0xEE);   /* ends tests/fake_hid.py */
     CloseHandle(pad);

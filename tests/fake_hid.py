@@ -38,7 +38,11 @@ KBD = bytes.fromhex(
     "750595018101"
     "85030600ff0902150026ff0075089502b102"  # vendor feature report 3: 2 bytes
     "c0")
-VENDOR = bytes.fromhex("0600ff0901a1011500 26ff007508950181 02c0".replace(" ", ""))
+VENDOR = bytes.fromhex(
+    "0600ff0901a101"                      # Vendor / Usage 1 / Application
+    "05010930093109320933"               # 4 individual usages (X, Y, Z, Rx) ...
+    "150026ff00750895028102"             # ... with REPORT_COUNT = 2 (excess usages must not underflow)
+    "c0")
 
 def write(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)

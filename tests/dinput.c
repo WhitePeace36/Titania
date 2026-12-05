@@ -49,6 +49,26 @@ static int obj_count;
 static BOOL CALLBACK count_objects(const DIDEVICEOBJECTINSTANCEA *o, void *ctx) { (void)o; (void)ctx; obj_count++; return DIENUM_CONTINUE; }
 static int effect_count;
 static BOOL CALLBACK count_effects(const DIEFFECTINFOA *e, void *ctx) { (void)e; (void)ctx; effect_count++; return DIENUM_CONTINUE; }
+static BOOL CALLBACK enum_created_cb(LPDIRECTINPUTEFFECT eff, void *ctx)
+{
+    (void)ctx;
+    GUID g;
+    if (eff) IDirectInputEffect_GetEffectGuid(eff, &g);
+    return DIENUM_CONTINUE;
+}
+struct eff_race_arg { IDirectInputDevice8A *dev; volatile LONG stop; };
+static DWORD WINAPI effect_race_thr(void *p)
+{
+    struct eff_race_arg *a = (struct eff_race_arg *)p;
+    while (!a->stop) {
+        IDirectInputEffect *e1 = NULL, *e2 = NULL;
+        if (IDirectInputDevice8_CreateEffect(a->dev, &GUID_ConstantForce, NULL, &e1, NULL) == DI_OK && e1)
+            IDirectInputEffect_Release(e1);
+        if (IDirectInputDevice8_CreateEffect(a->dev, &GUID_Sine, NULL, &e2, NULL) == DI_OK && e2)
+            IDirectInputEffect_Release(e2);
+    }
+    return 0;
+}
 
 static void test_create(void)
 {
@@ -651,18 +671,36 @@ static void test_joystick(IDirectInput8A *di)
     IDirectInputEffect *sine = NULL;
     CHECK_HR(IDirectInputDevice8_CreateEffect(j, &GUID_Sine, NULL, &sine, NULL), DI_OK);
     if (sine) {
-        DIPERIODIC per = { 8000, 0, 0, 100000 };
+        DIPERIODIC per = { 8000, 0, 9000, 100000 };   /* 90 deg phase -> 0x4000 = 16384 in evdev (bug: scaled by period -> 25) */
         DIENVELOPE env = { sizeof env, 0, 50000, 0, 50000 };
         DIEFFECT pe = { sizeof pe, DIEFF_POLAR | DIEFF_OBJECTOFFSETS, 500000, 0, DI_FFNOMINALMAX, DIEB_NOTRIGGER, 0, 1, axes, dir, &env, sizeof per, &per, 0 };
         CHECK_HR(IDirectInputEffect_Start(sine, 1, 0), DIERR_INCOMPLETEEFFECT);
         CHECK_HR(IDirectInputEffect_SetParameters(sine, &pe, DIEP_AXES | DIEP_DIRECTION), DIERR_INVALIDPARAM);   /* polar needs two axes */
         pe.dwFlags = DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS;
         CHECK_HR(IDirectInputEffect_SetParameters(sine, &pe, DIEP_ALLPARAMS | DIEP_START), DI_OK);
-        CHECK(ff_has("wave 90 period 100 phase 0 mag 26214"));                              /* FF_SINE, 100 ms, 80% */
+        CHECK(ff_has("wave 90 period 100 phase 16384 mag 26214"));                           /* FF_SINE, 100 ms, 90 deg, 80% */
         CHECK_HR(IDirectInputDevice8_SendForceFeedbackCommand(j, DISFFC_STOPALL), DI_OK);
         IDirectInputEffect_Release(sine);
     }
+    /* Concurrent Effect::Release() vs EnumCreatedEffectObjects (bug: ~Effect UAF/double-delete on dev->effects) */
+    {
+        struct eff_race_arg ra = { j, 0 };
+        HANDLE th[2] = {
+            CreateThread(NULL, 0, effect_race_thr, &ra, 0, NULL),
+            CreateThread(NULL, 0, effect_race_thr, &ra, 0, NULL)
+        };
+        for (int r = 0; r < 60; r++)
+            CHECK_HR(IDirectInputDevice8_EnumCreatedEffectObjects(j, enum_created_cb, NULL, 0), DI_OK);
+        InterlockedExchange(&ra.stop, 1);
+        for (int i = 0; i < 2; i++) if (th[i]) { WaitForSingleObject(th[i], 5000); CloseHandle(th[i]); }
+    }
     IDirectInputDevice8_Unacquire(j);
+    /* SetDataFormat dwOfs + need 32-bit overflow check */
+    {
+        DIOBJECTDATAFORMAT bad_obj = { &GUID_XAxis, 0xFFFFFFFCu, DIDFT_AXIS | DIDFT_ANYINSTANCE, 0 };
+        DIDATAFORMAT bad_fmt = { sizeof bad_fmt, sizeof bad_obj, DIDF_ABSAXIS, 64, 1, &bad_obj };
+        CHECK_HR(IDirectInputDevice8_SetDataFormat(j, &bad_fmt), DIERR_INVALIDPARAM);
+    }
     if (eff) {
         CHECK_HR(IDirectInputEffect_Download(eff), DIERR_NOTEXCLUSIVEACQUIRED);
         CHECK_HR(IDirectInputDevice8_SendForceFeedbackCommand(j, DISFFC_STOPALL), DIERR_NOTEXCLUSIVEACQUIRED);

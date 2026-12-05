@@ -1031,6 +1031,76 @@ static void test_driver_callback_and_tasks(void)
     mmTaskYield();
 }
 
+/* ---- concurrent waveOutClose & self-thread close inside WOM_DONE ---- */
+typedef struct { HWAVEOUT h; volatile LONG go, ok, inv, other; } WoRaceCtx;
+static DWORD WINAPI wo_race_close(void *arg)
+{
+    WoRaceCtx *c = (WoRaceCtx *)arg;
+    while (!c->go) SwitchToThread();
+    MMRESULT r = waveOutClose(c->h);
+    if (r == MMSYSERR_NOERROR) InterlockedIncrement(&c->ok);
+    else if (r == MMSYSERR_INVALHANDLE) InterlockedIncrement(&c->inv);
+    else InterlockedIncrement(&c->other);
+    return 0;
+}
+static DWORD WINAPI wo_race_pos(void *arg)
+{
+    WoRaceCtx *c = (WoRaceCtx *)arg;
+    while (!c->go) SwitchToThread();
+    for (int i = 0; i < 100; i++) {
+        MMTIME mt = { TIME_BYTES };
+        MMRESULT r = waveOutGetPosition(c->h, &mt, sizeof mt);
+        if (r != MMSYSERR_NOERROR && r != MMSYSERR_INVALHANDLE) InterlockedIncrement(&c->other);
+    }
+    return 0;
+}
+static HANDLE self_close_ev;
+static volatile LONG self_close_res, self_closed_msg;
+static void CALLBACK self_close_cb(HWAVEOUT h, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PTR p2)
+{
+    (void)inst; (void)p1; (void)p2;
+    if (msg == WOM_DONE) {
+        self_close_res = (LONG)waveOutClose(h);
+    } else if (msg == WOM_CLOSE) {
+        InterlockedIncrement(&self_closed_msg);
+        SetEvent(self_close_ev);
+    }
+}
+static void test_waveout_concurrent_close(void)
+{
+    WAVEFORMATEX wf = { WAVE_FORMAT_PCM, 1, 8000, 8000, 1, 8, 0 };
+    for (int i = 0; i < 15; i++) {
+        HWAVEOUT h = NULL;
+        CHECK(waveOutOpen(&h, WAVE_MAPPER, &wf, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR && h);
+        if (!h) break;
+        WoRaceCtx ctx = { h, 0, 0, 0, 0 };
+        HANDLE th[3];
+        th[0] = CreateThread(NULL, 0, wo_race_close, &ctx, 0, NULL);
+        th[1] = CreateThread(NULL, 0, wo_race_close, &ctx, 0, NULL);
+        th[2] = CreateThread(NULL, 0, wo_race_pos, &ctx, 0, NULL);
+        ctx.go = 1;
+        CHECK(WaitForMultipleObjects(3, th, TRUE, 5000) == WAIT_OBJECT_0);
+        for (int k = 0; k < 3; k++) CloseHandle(th[k]);
+        CHECK(ctx.ok == 1 && ctx.inv == 1 && ctx.other == 0);
+    }
+    /* Self-thread waveOutClose from inside WOM_DONE callback (must defer cleanup to worker exit without hanging) */
+    self_close_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    self_close_res = -1; self_closed_msg = 0;
+    HWAVEOUT sh = NULL;
+    CHECK(waveOutOpen(&sh, WAVE_MAPPER, &wf, (DWORD_PTR)self_close_cb, 0, CALLBACK_FUNCTION) == MMSYSERR_NOERROR && sh);
+    if (sh) {
+        static BYTE sil[160];
+        memset(sil, 0x80, sizeof sil);
+        WAVEHDR hdr = { (LPSTR)sil, sizeof sil };
+        CHECK(waveOutPrepareHeader(sh, &hdr, sizeof hdr) == MMSYSERR_NOERROR);
+        CHECK(waveOutWrite(sh, &hdr, sizeof hdr) == MMSYSERR_NOERROR);
+        CHECK(WaitForSingleObject(self_close_ev, 5000) == WAIT_OBJECT_0);
+        CHECK(self_close_res == MMSYSERR_NOERROR && self_closed_msg == 1);
+        CHECK(waveOutClose(sh) == MMSYSERR_INVALHANDLE);
+    }
+    CloseHandle(self_close_ev);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "exitdetach")) return exit_child();
@@ -1167,6 +1237,9 @@ int main(int argc, char **argv)
         CHECK(waveOutClose(h) == MMSYSERR_NOERROR && WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0);   /* WOM_CLOSE */
         CloseHandle(ev);
     }
+
+    /* ---- concurrent waveOutClose & self-thread close inside WOM_DONE ---- */
+    test_waveout_concurrent_close();
 
     /* ---- waveIn: the test source, or no capture devices without a server ---- */
     if (devices_mode) { test_wavein(); test_wavein_alaw(); }

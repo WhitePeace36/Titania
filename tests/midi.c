@@ -1025,6 +1025,47 @@ static void test_stall_timeline(void)
     CHECK(on1 >= 0 && on2 > on1 && fabs(got - sent) < 15);
 }
 
+/* Concurrent midiStreamClose + midiStreamPosition race (bug: unlocked find() -> UAF / double-delete) */
+typedef struct { HMIDISTRM s; volatile LONG go, ok, inv, other; } MidiRaceCtx;
+static DWORD WINAPI midi_race_close(void *arg)
+{
+    MidiRaceCtx *c = (MidiRaceCtx *)arg;
+    while (!c->go) SwitchToThread();
+    MMRESULT r = midiStreamClose(c->s);
+    if (r == MMSYSERR_NOERROR) InterlockedIncrement(&c->ok);
+    else if (r == MMSYSERR_INVALHANDLE) InterlockedIncrement(&c->inv);
+    else InterlockedIncrement(&c->other);
+    return 0;
+}
+static DWORD WINAPI midi_race_pos(void *arg)
+{
+    MidiRaceCtx *c = (MidiRaceCtx *)arg;
+    while (!c->go) SwitchToThread();
+    for (int i = 0; i < 100; i++) {
+        MMTIME mt = { TIME_MS };
+        MMRESULT r = midiStreamPosition(c->s, &mt, sizeof mt);
+        if (r != MMSYSERR_NOERROR && r != MMSYSERR_INVALHANDLE) InterlockedIncrement(&c->other);
+    }
+    return 0;
+}
+static void test_concurrent_stream_close(void)
+{
+    for (int i = 0; i < 15; i++) {
+        HMIDISTRM s = NULL; UINT dev = 0;
+        CHECK(midiStreamOpen(&s, &dev, 1, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR && s);
+        if (!s) break;
+        MidiRaceCtx ctx = { s, 0, 0, 0, 0 };
+        HANDLE th[3];
+        th[0] = CreateThread(NULL, 0, midi_race_close, &ctx, 0, NULL);
+        th[1] = CreateThread(NULL, 0, midi_race_close, &ctx, 0, NULL);
+        th[2] = CreateThread(NULL, 0, midi_race_pos, &ctx, 0, NULL);
+        ctx.go = 1;
+        CHECK(WaitForMultipleObjects(3, th, TRUE, 5000) == WAIT_OBJECT_0);
+        for (int k = 0; k < 3; k++) CloseHandle(th[k]);
+        CHECK(ctx.ok == 1 && ctx.inv == 1 && ctx.other == 0);
+    }
+}
+
 int main(int argc, char **argv)
 {
     char synth[32] = "";
@@ -1055,6 +1096,7 @@ int main(int argc, char **argv)
     } else printf("midi: TITANIA_MIDI_DUMP not set, rendered output not checked\n");
     test_tempo0();
     test_long_sysex();
+    if (argc <= 1) test_concurrent_stream_close();
     if (!fails) printf("MIDI OK\n");
     return fails;
 }

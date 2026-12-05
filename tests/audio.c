@@ -1032,6 +1032,49 @@ static void test_conformance(IMMDevice *dev)
         if (rc) IAudioRenderClient_Release(rc);
         IAudioClockAdjustment_Release(adj);
     }
+    /* ---- packed 24-bit PCM session volume scaling (bug: apply_volume skipped FMT_S24) */
+    {
+        WAVEFORMATEX w24 = { WAVE_FORMAT_PCM, 2, 48000, 48000 * 6, 6, 24, 0 };
+        IAudioClient *c24 = new_client(dev);
+        IAudioRenderClient *r24 = NULL;
+        ISimpleAudioVolume *v24 = NULL;
+        IAudioMeterInformation *m24 = NULL;
+        GUID s24 = { 0x33600024, 0x1111, 0x2222, { 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA } };
+        if (c24 && IAudioClient_Initialize(c24, AUDCLNT_SHAREMODE_SHARED, 0, 2000000, 0, &w24, &s24) == S_OK) {
+            IAudioClient_GetService(c24, &IID_IAudioRenderClient, (void **)&r24);
+            IAudioClient_GetService(c24, &IID_ISimpleAudioVolume, (void **)&v24);
+            IAudioSessionControl *sc24 = NULL;
+            IAudioClient_GetService(c24, &IID_IAudioSessionControl, (void **)&sc24);
+            if (sc24) {
+                IAudioSessionControl_QueryInterface(sc24, &IID_IAudioMeterInformation, (void **)&m24);
+                IAudioSessionControl_Release(sc24);
+            }
+            if (r24 && v24 && m24) {
+                UINT32 bs24 = 0; IAudioClient_GetBufferSize(c24, &bs24);
+                CHECK(ISimpleAudioVolume_SetMasterVolume(v24, 0.25f, NULL) == S_OK, "24-bit SetMasterVolume(0.25)");
+                BYTE *p24 = NULL;
+                if (IAudioRenderClient_GetBuffer(r24, bs24, &p24) == S_OK) {
+                    /* +0x7FFFFF (full scale positive 24-bit little-endian) on both channels */
+                    for (UINT32 i = 0; i < bs24 * 2; i++) { p24[i * 3] = 0xFF; p24[i * 3 + 1] = 0xFF; p24[i * 3 + 2] = 0x7F; }
+                    IAudioRenderClient_ReleaseBuffer(r24, bs24, 0);
+                }
+                IAudioClient_Start(c24);
+                float pk = 0.0f;
+                for (int tries = 0; tries < 40 && pk == 0.0f; tries++) {
+                    Sleep(15);
+                    IAudioMeterInformation_GetPeakValue(m24, &pk);
+                }
+                CHECK(pk > 0.20f && pk < 0.30f, "24-bit PCM volume 0.25 -> peak %.3f (expected ~0.25)", pk);
+                IAudioClient_Stop(c24);
+                ISimpleAudioVolume_SetMasterVolume(v24, 1.0f, NULL);
+            } else CHECK(0, "24-bit services");
+        } else CHECK(0, "Initialize packed 24-bit PCM");
+        if (m24) IAudioMeterInformation_Release(m24);
+        if (v24) ISimpleAudioVolume_Release(v24);
+        if (r24) IAudioRenderClient_Release(r24);
+        if (c24) IAudioClient_Release(c24);
+    }
+
     IAudioClient_Release(ac);
     CloseHandle(ev); CloseHandle(ev2);
     CoTaskMemFree(mix);
@@ -1252,6 +1295,12 @@ int main(int argc, char **argv) {
         IMMDevice_Activate(dev, &IID_IAudioClient3, CLSCTX_ALL, NULL, (void **)&a3);
         IAudioClient3_GetMixFormat(a3, &mf);
         CHECK(IAudioClient3_GetSharedModeEnginePeriod(a3, mf, &pdef, &pfund, &pmin, &pmax) == S_OK && pmin <= pdef, "GetSharedModeEnginePeriod");
+        /* nSamplesPerSec == 0 must fail cleanly with E_INVALIDARG (bug: SIGFPE before validate_format) */
+        {
+            WAVEFORMATEX zero_rate = { WAVE_FORMAT_PCM, 2, 0, 0, 4, 16, 0 };
+            CHECK(IAudioClient3_InitializeSharedAudioStream(a3, 0, 480, &zero_rate, NULL) == E_INVALIDARG,
+                  "InitializeSharedAudioStream(nSamplesPerSec == 0) -> E_INVALIDARG");
+        }
         CHECK(IAudioClient3_InitializeSharedAudioStream(a3, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, pmin / 2, mf, NULL) == AUDCLNT_E_INVALID_DEVICE_PERIOD,
               "a period below the minimum -> AUDCLNT_E_INVALID_DEVICE_PERIOD");
         CHECK(IAudioClient3_InitializeSharedAudioStream(a3, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, pmin, mf, NULL) == S_OK, "InitializeSharedAudioStream(min)");
