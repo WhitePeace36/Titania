@@ -931,10 +931,19 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
     *out = tt_CreateIoCompletionPort((HANDLE)(LONG_PTR)-1, NULL, 0, threads);
     return *out ? 0 : (LONG)0xC0000017;
 }
+static LONG iocp_ref(HANDLE h, tt::Ref &o)
+{
+    LONG_PTR v = (LONG_PTR)h;
+    if (v == -1 || v == -2 || v == -4 || v == -5 || v == -6) return (LONG)0xC0000024;   /* STATUS_OBJECT_TYPE_MISMATCH */
+    o = tt::handle(h, 0);
+    if (!o) return (LONG)0xC0000008;                                                    /* STATUS_INVALID_HANDLE */
+    if (o->type != TT_OBJ_IOCP) return (LONG)0xC0000024;                                /* STATUS_OBJECT_TYPE_MISMATCH */
+    return 0;
+}
 static WINAPI LONG tt_NtSetIoCompletion(HANDLE h, ULONG_PTR key, void *ctx, LONG status, ULONG_PTR info)
 {
-    tt::Ref o = tt::handle(h, TT_OBJ_IOCP);
-    if (!o) return (LONG)0xC0000008;
+    tt::Ref o;
+    if (LONG err = iocp_ref(h, o)) return err;
     tt_iocp_post(o.get(), key, ctx, (DWORD)status, info);
     return 0;
 }
@@ -951,8 +960,8 @@ static WINAPI LONG tt_NtRemoveIoCompletion(HANDLE h, ULONG_PTR *key, void **ctx,
         if (!tt_probe_read_i64(timeout, &tv, &st)) return (LONG)st;
         ms = tt_nt_timeout_val_ms(tv);
     }
-    tt::Ref o = tt::handle(h, TT_OBJ_IOCP);
-    if (!o) return (LONG)0xC0000008;
+    tt::Ref o;
+    if (LONG err = iocp_ref(h, o)) return err;
     packet pk; size_t n;
     int r = port_remove(port_of(o.get()), &pk, 1, &n, ms, false);
     if (r != PR_OK) return r == PR_ABANDONED ? 0x80 /* STATUS_ABANDONED_WAIT_0 */ : 0x102;   /* STATUS_TIMEOUT */
@@ -977,8 +986,8 @@ static WINAPI LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULONG count
         if (!tt_probe_read_i64(timeout, &tv, &st)) return (LONG)st;
         ms = tt_nt_timeout_val_ms(tv);
     }
-    tt::Ref o = tt::handle(h, TT_OBJ_IOCP);
-    if (!o) return (LONG)0xC0000008;
+    tt::Ref o;
+    if (LONG err = iocp_ref(h, o)) return err;
     packet pk[64]; size_t n;
     int r = port_remove(port_of(o.get()), pk, count > 64 ? 64 : count, &n, ms, alertable);
     ULONG w = (ULONG)n;

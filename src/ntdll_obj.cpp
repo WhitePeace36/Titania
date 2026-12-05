@@ -218,6 +218,9 @@ const WCHAR *wname(const std::u16string &n) { return n.empty() ? NULL : (const W
 /* a reference of the given type: INVALID_HANDLE / OBJECT_TYPE_MISMATCH otherwise */
 NTSTATUS typed(HANDLE h, int type, tt::Ref &r)
 {
+    if (h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-4 ||
+        h == (HANDLE)(LONG_PTR)-5 || h == (HANDLE)(LONG_PTR)-6)
+        return ST_OBJECT_TYPE_MISMATCH;
     r = tt::handle(h, 0);
     if (!r) return ST_INVALID_HANDLE;
     return r->type == type ? ST_SUCCESS : ST_OBJECT_TYPE_MISMATCH;
@@ -1281,10 +1284,24 @@ static WINAPI NTSTATUS tt_NtOpenKeyedEvent(HANDLE *out, ACCESS_MASK access, cons
     *out = h;
     return ST_SUCCESS;
 }
+static __attribute__((noinline)) void trace_direct_keyed_wait(HANDLE h, const void *key, BOOLEAN alertable,
+                                                              const LONGLONG *timeout, NTSTATUS st, const void *ra)
+{
+    const void *caller = tt_sud_unwrap_caller(ra);
+    if (caller == ra) return;   /* direct raw syscall (SUD) only */
+    void tt_code_name(const void *pc, char *out, size_t n);
+    char c[96];
+    tt_code_name(caller, c, sizeof c);
+    TT_TRACE("NtWaitForKeyedEvent(h=%p, key=%p, alertable=%u, t=%p) -> %#x from %s\n",
+             h, key, (unsigned)alertable, (const void *)timeout, (unsigned)st, c);
+}
 static WINAPI NTSTATUS tt_NtWaitForKeyedEvent(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *timeout)
 {
     (void)alertable;
-    return keyed_op(h, key, timeout, false);
+    NTSTATUS st = keyed_op(h, key, timeout, false);
+    if (__builtin_expect(tt_debug, 0))
+        trace_direct_keyed_wait(h, key, alertable, timeout, st, __builtin_return_address(0));
+    return st;
 }
 static WINAPI NTSTATUS tt_NtReleaseKeyedEvent(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *timeout)
 {
