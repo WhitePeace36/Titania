@@ -13,10 +13,9 @@
 
 namespace shl {
 
-/* another builtin's export, looked up once per call site (lookups are memoised by the loader) */
+/* another builtin's export, looked up atomically once per call site */
 template <class F> inline F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
-#define SHL_API(dll, name, ret, ...) \
-    ([]() { typedef ret (WINAPI *fn_t)(__VA_ARGS__); static fn_t f; if (!f) f = shl::api<fn_t>(dll, #name); return f; }())
+#define SHL_API(dll, name, ret, ...) TT_BUILTIN_FN(dll, name, ret __VA_OPT__(,) __VA_ARGS__)
 
 constexpr size_t MAXP = 260;
 

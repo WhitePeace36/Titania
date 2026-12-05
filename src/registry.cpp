@@ -883,12 +883,10 @@ bool ensure_log(int hive)
         }
     }
     std::string body = std::string("TITANIA REGLOG 1 ") + std::to_string(file_epoch(hive)) + " " + reg.boot_id + "\n#\n";
-    std::string tmp = log_path(hive) + ".tmp";
-    int fd = open(tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) { tt_log("registry: cannot write %s\n", tmp.c_str()); return false; }
-    bool ok = write(fd, body.data(), body.size()) == (ssize_t)body.size();
-    close(fd);
-    if (!ok || rename(tmp.c_str(), log_path(hive).c_str())) { unlink(tmp.c_str()); return false; }
+    if (!tt_write_file_atomic(log_path(hive).c_str(), body.data(), body.size(), 0644, false)) {
+        tt_log("registry: cannot write %s\n", log_path(hive).c_str());
+        return false;
+    }
     if (h.log_fd >= 0) close(h.log_fd);
     h.log_fd = open(log_path(hive).c_str(), O_RDWR | O_APPEND | O_CLOEXEC);
     struct stat st;
@@ -964,6 +962,7 @@ void volatile_records(Key *k, const u16 &path, std::string &out)
         volatile_records(c.second, p, out);
     }
 }
+int open_unique_tmp(const std::string &path, std::string &tmp_out, mode_t mode = 0644);
 /* rewrite the snapshot with everything in it and start a new log (exclusive lock held) */
 void compact(int hive)
 {
@@ -973,8 +972,10 @@ void compact(int hive)
     load_hive(&fresh, hive, &fd, &dev, &ino, &off);
     if (fd >= 0) close(fd);
     uint64_t epoch = file_epoch(hive) + 1;
-    std::string path = hive_path(hive), tmp = path + ".tmp";
-    FILE *f = fopen(tmp.c_str(), "w");
+    std::string path = hive_path(hive), tmp;
+    int sfd = open_unique_tmp(path, tmp, 0644);
+    FILE *f = sfd >= 0 ? fdopen(sfd, "w") : nullptr;
+    if (sfd >= 0 && !f) { close(sfd); unlink(tmp.c_str()); }
     bool ok = f != nullptr;
     if (f) {
         /* "#arch=": Wine's line, which Lutris reads (cabinstall: where a cab's DLLs go) and keeps when it rewrites
@@ -984,22 +985,18 @@ void compact(int hive)
         ok = !ferror(f) && !fflush(f) && !fsync(fileno(f));
         ok = !fclose(f) && ok;
     }
-    if (!ok || rename(tmp.c_str(), path.c_str())) { tt_log("registry: cannot write %s\n", tmp.c_str()); unlink(tmp.c_str()); destroy_children(&fresh); return; }
+    if (!ok || rename(tmp.c_str(), path.c_str())) { tt_log("registry: cannot write %s\n", tmp.empty() ? path.c_str() : tmp.c_str()); if (!tmp.empty()) unlink(tmp.c_str()); destroy_children(&fresh); return; }
     /* the new log: this epoch, and the volatile keys */
     std::string body = std::string("TITANIA REGLOG 1 ") + std::to_string(epoch) + " " + reg.boot_id + "\n";
     volatile_records(&fresh, u16(), body);
     body += "#\n";   /* changes start after this line */
     destroy_children(&fresh);
-    std::string ltmp = log_path(hive) + ".tmp";
-    int lfd = open(ltmp.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (lfd >= 0 && write_all(lfd, body) && !close(lfd) && !rename(ltmp.c_str(), log_path(hive).c_str())) {
+    if (tt_write_file_atomic(log_path(hive).c_str(), body.data(), body.size(), 0644, false)) {
         if (h.log_fd >= 0) close(h.log_fd);
         h.log_fd = open(log_path(hive).c_str(), O_RDWR | O_APPEND | O_CLOEXEC);
         struct stat st;
         if (h.log_fd >= 0 && !fstat(h.log_fd, &st)) { h.log_dev = st.st_dev; h.log_ino = st.st_ino; h.log_off = st.st_size; h.checked_ino = st.st_ino; }
     } else {
-        if (lfd >= 0) close(lfd);
-        unlink(ltmp.c_str());   /* the old log (older epoch) is ignored next to the new snapshot */
         if (h.log_fd >= 0) close(h.log_fd);
         h.log_fd = -1;
     }
@@ -3040,7 +3037,7 @@ std::string host_path(const char16_t *win)
     return r;
 }
 /* open a unique O_EXCL|O_NOFOLLOW temp file in the same directory as `path` */
-int open_unique_tmp(const std::string &path, std::string &tmp_out, mode_t mode = 0644)
+int open_unique_tmp(const std::string &path, std::string &tmp_out, mode_t mode)
 {
     static uint32_t seq;
     size_t sl = path.rfind('/');

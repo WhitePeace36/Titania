@@ -47,79 +47,21 @@ bool is_valid_file_handle(HANDLE h)
 /* Safe, alignment-agnostic, zero-allocation UTF-16LE string probe (1 syscall per 4 KB page, no length cap). */
 bool probe_wstr(const WCHAR *s, bool *out_empty = nullptr)
 {
-    if (!s) return false;
-    const uint8_t *p = (const uint8_t *)s;
-    bool first = true;
-    uintptr_t last_probed_page = 0;
-    bool has_probed = false;
-    for (;;) {
-        uintptr_t addr = (uintptr_t)p;
-        size_t page_rem = 4096 - (addr & 4095);
-        size_t bytes = page_rem >= 2 ? (page_rem & ~(size_t)1) : 2;
-        uintptr_t end_byte = addr + bytes - 1;
-        if (end_byte < addr) return false;
-        uintptr_t p0 = addr & ~(uintptr_t)4095;
-        uintptr_t p1 = end_byte & ~(uintptr_t)4095;
-        if (!has_probed || p0 != last_probed_page) {
-            if (!tt_mem_readable((const void *)addr, 1)) return false;
-            last_probed_page = p0;
-            has_probed = true;
-        }
-        if (p1 != p0) {
-            if (!tt_mem_readable((const void *)p1, 1)) return false;
-            last_probed_page = p1;
-        }
-        for (size_t i = 0; i < bytes; i += 2) {
-            char16_t ch;
-            memcpy(&ch, p + i, 2);
-            if (ch == 0) {
-                if (out_empty) *out_empty = first;
-                return true;
-            }
-            first = false;
-        }
-        if (addr + bytes < addr) return false;
-        p += bytes;
-    }
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(s, SIZE_MAX, &len)) return false;
+    if (out_empty) *out_empty = (len == 0);
+    return true;
 }
 
 /* Safe, alignment-agnostic UTF-16LE string reader (probing 1 byte per 4 KB page without faulting). */
 bool read_wstr(const WCHAR *s, std::u16string &out, size_t max_chars = 16384)
 {
     out.clear();
-    if (!s) return false;
-    const uint8_t *p = (const uint8_t *)s;
-    uintptr_t last_probed_page = 0;
-    bool has_probed = false;
-    while (out.size() < max_chars) {
-        uintptr_t addr = (uintptr_t)p;
-        size_t page_rem = 4096 - (addr & 4095);
-        size_t bytes = page_rem >= 2 ? (page_rem & ~(size_t)1) : 2;
-        size_t cap_bytes = (max_chars - out.size()) * 2;
-        if (bytes > cap_bytes) bytes = cap_bytes;
-        uintptr_t end_byte = addr + bytes - 1;
-        if (end_byte < addr) return false;
-        uintptr_t p0 = addr & ~(uintptr_t)4095;
-        uintptr_t p1 = end_byte & ~(uintptr_t)4095;
-        if (!has_probed || p0 != last_probed_page) {
-            if (!tt_mem_readable((const void *)addr, 1)) return false;
-            last_probed_page = p0;
-            has_probed = true;
-        }
-        if (p1 != p0) {
-            if (!tt_mem_readable((const void *)p1, 1)) return false;
-            last_probed_page = p1;
-        }
-        for (size_t i = 0; i < bytes; i += 2) {
-            char16_t ch;
-            memcpy(&ch, p + i, 2);
-            if (ch == 0) return true;
-            out.push_back(ch);
-        }
-        if (addr + bytes < addr) return false;
-        p += bytes;
-    }
-    return false;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(s, max_chars, &len) || len >= max_chars) return false;
+    out.resize(len);
+    if (len) memcpy(out.data(), s, len * sizeof(WCHAR));
+    return true;
 }
 
 bool ascii_ieq(const std::u16string &a, const char16_t *b)

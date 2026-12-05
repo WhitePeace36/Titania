@@ -25,32 +25,13 @@
 #include <string>
 #include <vector>
 
-bool tt_mem_readable(const void *p, size_t n);                                  /* kernel32_ext.cpp: no faults */
-bool tt_mem_writable(void *p, size_t n);
-/* the length in units (1 or 2 bytes) of a string, at most max, read page by page after tt_mem_readable: false
- * when a byte it needs is unreadable; for host code reading guest strings that may be bad */
-bool tt_safe_strnlen(const void *p, size_t unit, size_t max, size_t *len)
-{
-    uintptr_t a = (uintptr_t)p, ok_end = a;
-    size_t n = 0;
-    for (; n < max; n++, a += unit) {
-        if (a + unit > ok_end) {
-            uintptr_t pg_end = ((a + unit - 1) | 4095) + 1;
-            if (!tt_mem_readable((const void *)a, pg_end - a)) return false;
-            ok_end = pg_end;
-        }
-        if (unit == 1 ? !*(const char *)a : !(((const uint8_t *)a)[0] | ((const uint8_t *)a)[1])) break;
-    }
-    *len = n;
-    return true;
-}
 extern "C" int tt_crt_write_file(void *f, const char *s, size_t n);            /* msvcrt_io.cpp */
 extern "C" int tt_crt_write_file_w(void *f, const WCHAR *s, size_t n);        /* as fputwc writes them */
 extern "C" void tt_crt_invalid_parameter(void);                                /* msvcrt.cpp: calls the handler */
 
 namespace {
 constexpr int EINVAL_ = 22, ERANGE_ = 34;
-int *crt_errno() { static int *(CDECL *f)(void); if (!f) f = (int *(CDECL *)(void))tt_builtin_lookup("msvcrt", "_errno"); return f(); }
+int *crt_errno() { static void *slot; return tt::builtin_fn<int *(CDECL *)(void)>(slot, "msvcrt", "_errno")(); }
 void set_errno(int e) { *crt_errno() = e; }
 
 enum : uint64_t {
@@ -650,7 +631,7 @@ static int to_file(void *f, const std::basic_string<WCHAR> &w)
     if (!f) { tt_crt_invalid_parameter(); set_errno(EINVAL_); return -1; }
     return tt_crt_write_file_w(f, w.data(), w.size()) < 0 ? -1 : (int)w.size();
 }
-static void *stdout_file(void) { static void *(CDECL *f)(unsigned); if (!f) f = (void *(CDECL *)(unsigned))tt_builtin_lookup("msvcrt", "__acrt_iob_func"); return f(1); }
+static void *stdout_file(void) { static void *slot; return tt::builtin_fn<void *(CDECL *)(unsigned)>(slot, "msvcrt", "__acrt_iob_func")(1); }
 /* console output for _cprintf: CONOUT$ through the kernel32 console */
 static int to_console(const std::string &s)
 {

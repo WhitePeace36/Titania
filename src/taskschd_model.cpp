@@ -12,7 +12,6 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/file.h>
-#include <sys/random.h>
 #include <openssl/sha.h>
 #include <errno.h>
 #include <time.h>
@@ -735,39 +734,7 @@ static bool read_all(const std::string &p, std::vector<uint8_t> *out, size_t cap
 }
 static bool write_atomic(const std::string &path, const void *data, size_t n)
 {
-    static uint32_t seq;
-    size_t sl = path.rfind('/');
-    std::string dir = sl == std::string::npos ? std::string() : path.substr(0, sl + 1);
-    std::string tmp;
-    int fd = -1;
-    for (int tries = 0; tries < 16; tries++) {
-        uint64_t r = 0;
-        if (getrandom(&r, sizeof r, 0) != (ssize_t)sizeof r) {
-            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-            r = (uint64_t)ts.tv_nsec ^ ((uint64_t)ts.tv_sec << 32) ^ ((uint64_t)getpid() << 16);
-        }
-        r ^= (uint64_t)__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED);
-        char sfx[32];
-        snprintf(sfx, sizeof sfx, ".tt-%016llx", (unsigned long long)r);
-        tmp = dir + sfx;
-        fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
-        if (fd >= 0) break;
-        if (errno != EEXIST) return false;
-    }
-    if (fd < 0) return false;
-    const uint8_t *p = (const uint8_t *)data;
-    size_t done = 0;
-    bool ok = true;
-    while (done < n) {
-        ssize_t w = write(fd, p + done, n - done);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) { ok = false; break; }
-        done += (size_t)w;
-    }
-    if (ok && fsync(fd) != 0) ok = false;
-    if (close(fd) != 0) ok = false;
-    if (!ok || rename(tmp.c_str(), path.c_str())) { unlink(tmp.c_str()); return false; }
-    return true;
+    return tt_write_file_atomic(path.c_str(), data, n, 0644, true);
 }
 /* a task file of the store: its tree once it is a valid task (H5: a file dropped by hand without the task namespace or
  * with bad values never runs); a bad file is logged once per process */

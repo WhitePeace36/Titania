@@ -21,8 +21,8 @@
 #include <string.h>
 
 template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
-#define U32(name, ...) using name##_t = __VA_ARGS__; static name##_t name##_; if (!name##_) name##_ = api<name##_t>("user32", #name)
-#define K32(name, ...) using name##_t = __VA_ARGS__; static name##_t name##_; if (!name##_) name##_ = api<name##_t>("kernel32", #name)
+#define U32(name, ...) using name##_t = __VA_ARGS__; static void *name##_slot_; name##_t const name##_ = tt::builtin_fn<name##_t>(name##_slot_, "user32", #name)
+#define K32(name, ...) using name##_t = __VA_ARGS__; static void *name##_slot_; name##_t const name##_ = tt::builtin_fn<name##_t>(name##_slot_, "kernel32", #name)
 
 #define CLIPBRD_E_CANT_OPEN ((HRESULT)0x800401D0)
 #define CLIPBRD_E_CANT_EMPTY ((HRESULT)0x800401D1)

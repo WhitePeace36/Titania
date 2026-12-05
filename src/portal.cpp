@@ -84,12 +84,10 @@ std::string uri_to_path(const char *uri)
 /* the window messages of this thread while the portal dialog is up */
 void pump_messages()
 {
-    typedef BOOL (WINAPI *peek_t)(void *, HWND, UINT, UINT, UINT);
-    typedef BOOL (WINAPI *tr_t)(const void *);
-    typedef LRESULT (WINAPI *disp_t)(const void *);
-    static peek_t peek; static tr_t tr; static disp_t disp;
-    if (!peek) { peek = (peek_t)tt_builtin_lookup("user32", "PeekMessageW"); tr = (tr_t)tt_builtin_lookup("user32", "TranslateMessage"); disp = (disp_t)tt_builtin_lookup("user32", "DispatchMessageW"); }
-    if (!peek) return;
+    auto peek = TT_BUILTIN_FN("user32", PeekMessageW, BOOL, void *, HWND, UINT, UINT, UINT);
+    auto tr = TT_BUILTIN_FN("user32", TranslateMessage, BOOL, const void *);
+    auto disp = TT_BUILTIN_FN("user32", DispatchMessageW, LRESULT, const void *);
+    if (!peek || !tr || !disp) return;
     uint8_t msg[64];
     for (int i = 0; i < 64 && peek(msg, nullptr, 0, 0, 1 /* PM_REMOVE */); i++) { tr(msg); disp(msg); }
 }

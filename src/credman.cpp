@@ -273,30 +273,7 @@ bool file_save(const std::string &path, const std::vector<cred_rec> &recs)
     OPENSSL_cleanse(key, sizeof key);
     OPENSSL_cleanse(plain.data(), plain.size());
     if (!ok) return false;
-    std::string tmp;
-    int fd = -1;
-    for (int tries = 0; tries < 16; tries++) {
-        uint64_t rnd = 0;
-        if (!rand_bytes(&rnd, sizeof rnd)) return false;
-        char sfx[32]; snprintf(sfx, sizeof sfx, ".tmp.%016llx", (unsigned long long)rnd);
-        tmp = path + sfx;
-        fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (fd >= 0) break;
-        if (errno != EEXIST) return false;
-    }
-    if (fd < 0) return false;
-    size_t done = 0;
-    bool w = true;
-    while (done < out.size()) {
-        ssize_t r = write(fd, out.data() + done, out.size() - done);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) { w = false; break; }
-        done += (size_t)r;
-    }
-    w = w && fsync(fd) == 0;
-    if (close(fd) != 0) w = false;
-    if (!w || rename(tmp.c_str(), path.c_str())) { unlink(tmp.c_str()); return false; }
-    return true;
+    return tt_write_file_atomic(path.c_str(), out.data(), out.size(), 0600, true);
 }
 /* whole-file read-modify-write under an flock on "<file>.lock" (other Titania processes) */
 struct file_lock {

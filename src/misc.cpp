@@ -35,9 +35,7 @@ static void ensure_dir(const char *winpath)
 static bool shell_folder_value(bool common, const char *name, char *out, size_t n)
 {
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
-    typedef LONG (WINAPI *rgv_t)(HANDLE, LPCWSTR, LPCWSTR, DWORD, DWORD *, void *, DWORD *);
-    static rgv_t rgv;
-    if (!rgv) rgv = (rgv_t)tt_builtin_lookup("advapi32", "RegGetValueW");
+    auto rgv = TT_BUILTIN_FN("advapi32", RegGetValueW, LONG, HANDLE, LPCWSTR, LPCWSTR, DWORD, DWORD *, void *, DWORD *);
     if (!rgv) return false;
     WCHAR *wn = tt_u2w(name, -1), buf[MAX_PATH];
     DWORD len = sizeof buf;
@@ -324,8 +322,7 @@ static WINAPI LPWSTR *tt_CommandLineToArgvW(LPCWSTR cl, int *argc)
     if (!argc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     WCHAR self[MAX_PATH + 1];
     if (!cl || !*cl) {   /* an empty line: the program's path, one argument */
-        typedef DWORD (WINAPI *gmfn_t)(HMODULE, WCHAR *, DWORD);
-        static gmfn_t gmfn = (gmfn_t)tt_builtin_lookup("kernel32", "GetModuleFileNameW");
+        auto gmfn = TT_BUILTIN_FN("kernel32", GetModuleFileNameW, DWORD, HMODULE, WCHAR *, DWORD);
         DWORD l = gmfn(NULL, self, MAX_PATH);
         self[l < MAX_PATH ? l : MAX_PATH] = 0;
         size_t n = tt_wcslen(self);
@@ -545,16 +542,11 @@ static WINAPI LONG tt_CoWaitForMultipleHandles(DWORD flags, DWORD ms, ULONG n, c
     if (!index) return E_INVALIDARG;
     *index = 0;
     if (!n || !hs) return (LONG)0x80010120;   /* RPC_E_NO_SYNC */
-    typedef DWORD (WINAPI *wfmo_t)(DWORD, const HANDLE *, BOOL, DWORD, BOOL);
-    typedef DWORD (WINAPI *mwfmo_t)(DWORD, const HANDLE *, DWORD, DWORD, DWORD);
-    typedef BOOL (WINAPI *peek_t)(void *, HWND, UINT, UINT, UINT);
-    typedef BOOL (WINAPI *tm_t)(const void *);
-    typedef LRESULT (WINAPI *dm_t)(const void *);
-    static wfmo_t wfmo = (wfmo_t)tt_builtin_lookup("kernel32", "WaitForMultipleObjectsEx");
-    static mwfmo_t mwfmo = (mwfmo_t)tt_builtin_lookup("user32", "MsgWaitForMultipleObjectsEx");
-    static peek_t peek = (peek_t)tt_builtin_lookup("user32", "PeekMessageW");
-    static tm_t tmsg = (tm_t)tt_builtin_lookup("user32", "TranslateMessage");
-    static dm_t dmsg = (dm_t)tt_builtin_lookup("user32", "DispatchMessageW");
+    auto wfmo = TT_BUILTIN_FN("kernel32", WaitForMultipleObjectsEx, DWORD, DWORD, const HANDLE *, BOOL, DWORD, BOOL);
+    auto mwfmo = TT_BUILTIN_FN("user32", MsgWaitForMultipleObjectsEx, DWORD, DWORD, const HANDLE *, DWORD, DWORD, DWORD);
+    auto peek = TT_BUILTIN_FN("user32", PeekMessageW, BOOL, void *, HWND, UINT, UINT, UINT);
+    auto tmsg = TT_BUILTIN_FN("user32", TranslateMessage, BOOL, const void *);
+    auto dmsg = TT_BUILTIN_FN("user32", DispatchMessageW, LRESULT, const void *);
     bool all = flags & 1, alertable = flags & 2;
     bool implicit; int apt = current_apartment(&implicit);
     bool pump = (apt == APT_STA || apt == APT_MAINSTA) && mwfmo && peek && n < 64;
@@ -1242,8 +1234,7 @@ void tt_com_register_progid(const char *progid, const GUID *clsid)
 static WINAPI HRESULT tt_CLSIDFromProgID(LPCWSTR progid, GUID *out)
 {
     if (!progid || !out) return E_INVALIDARG;
-    typedef LONG (WINAPI *rgv_fn)(void *, LPCWSTR, LPCWSTR, DWORD, DWORD *, void *, DWORD *);
-    static rgv_fn rgv = (rgv_fn)tt_builtin_lookup("advapi32", "RegGetValueW");
+    auto rgv = TT_BUILTIN_FN("advapi32", RegGetValueW, LONG, void *, LPCWSTR, LPCWSTR, DWORD, DWORD *, void *, DWORD *);
     char *a = nullptr;
     for (int pass = 0; pass < 2; pass++) {
         if (rgv) {

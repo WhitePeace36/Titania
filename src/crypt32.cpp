@@ -670,7 +670,7 @@ bool read_unix(const std::string &path, std::vector<BYTE> &out)
 }
 bool write_unix(const std::string &path, const std::vector<BYTE> &d)
 {
-    return write_file_atomic(path, d.data(), d.size(), 0644);
+    return tt_write_file_atomic(path.c_str(), d.data(), d.size(), 0644, true);
 }
 typedef BOOL (WINAPI *rw_t)(HANDLE, void *, DWORD, DWORD *, void *);
 typedef DWORD (WINAPI *seek_t)(HANDLE, LONG, LONG *, DWORD);

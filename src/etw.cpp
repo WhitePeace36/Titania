@@ -699,15 +699,6 @@ static bool props_range_valid(const void *props, size_t off, size_t bytes)
     return true;
 }
 
-static bool wchar_ptr_readable(const BYTE *ptr, bool first)
-{
-    uintptr_t addr = (uintptr_t)ptr;
-    if (addr > (~(uintptr_t)0) - (sizeof(WCHAR) - 1)) return false;
-    if (first || (((addr + sizeof(WCHAR) - 1) & 4095u) < sizeof(WCHAR)))
-        return tt_mem_readable(ptr, sizeof(WCHAR));
-    return true;
-}
-
 static ULONG trace_props_check(const void *props, ULONG *out_bufsize = nullptr)
 {
     if (!props || !tt_mem_readable(props, sizeof(etw_trace_properties))) return ERROR_INVALID_PARAMETER;
@@ -880,37 +871,25 @@ static std::string read_prop_string(const void *props_ptr, ULONG total_sz, ULONG
     }
     const BYTE *base = (const BYTE *)props_ptr + off;
     if (wide) {
-        size_t max_w = avail / sizeof(WCHAR);
-        std::vector<WCHAR> wbuf;
-        for (size_t n = 0; n < max_w; n++) {
-            const BYTE *ptr = base + n * sizeof(WCHAR);
-            if (!wchar_ptr_readable(ptr, n == 0)) {
-                if (ok) *ok = false;
-                return {};
-            }
-            WCHAR ch = 0;
-            memcpy(&ch, ptr, sizeof ch);
-            if (!ch) break;
-            wbuf.push_back(ch);
+        size_t max_w = avail / sizeof(WCHAR), wlen = 0;
+        if (!tt_safe_wcsnlen((const WCHAR *)base, max_w, &wlen)) {
+            if (ok) *ok = false;
+            return {};
         }
-        if (wbuf.empty()) return {};
-        char *u = tt_w2u(wbuf.data(), (int)wbuf.size());
+        if (!wlen) return {};
+        std::vector<WCHAR> wbuf(wlen);
+        memcpy(wbuf.data(), base, wlen * sizeof(WCHAR));
+        char *u = tt_w2u(wbuf.data(), (int)wlen);
         std::string r = u ? u : "";
         free(u);
         return r;
     }
-    std::string abuf;
-    for (size_t n = 0; n < avail; n++) {
-        const BYTE *ptr = base + n;
-        if ((n == 0 || (((uintptr_t)ptr & 4095u) == 0)) && !tt_mem_readable(ptr, 1)) {
-            if (ok) *ok = false;
-            return {};
-        }
-        char ch = (char)*ptr;
-        if (!ch) break;
-        abuf.push_back(ch);
+    size_t alen = 0;
+    if (!tt_safe_strnlen(base, 1, avail, &alen)) {
+        if (ok) *ok = false;
+        return {};
     }
-    return acp_to_u8(abuf.data(), (int)abuf.size());
+    return acp_to_u8((const char *)base, (int)alen);
 }
 
 static ULONG register_provider(const GUID *guid, bool classic, void *cb, void *ctx, ULONGLONG *h)
@@ -1018,17 +997,8 @@ static ULONG write_event_impl(ULONGLONG h, const etw_event_descriptor *desc, con
     if (str_only) {
         constexpr size_t MAX_STR_WCHARS = 32766; /* leaves room for trailing NUL within 65534 bytes */
         size_t wl = 0;
-        while (wl < MAX_STR_WCHARS) {
-            if (wl * sizeof(WCHAR) > (~(uintptr_t)0) - (uintptr_t)str_only)
-                return ERROR_NOACCESS;
-            const BYTE *ptr = (const BYTE *)((uintptr_t)str_only + wl * sizeof(WCHAR));
-            if (!wchar_ptr_readable(ptr, wl == 0))
-                return ERROR_NOACCESS;
-            WCHAR ch = 0;
-            memcpy(&ch, ptr, sizeof ch);
-            if (!ch) break;
-            wl++;
-        }
+        if (!tt_safe_wcsnlen((const WCHAR *)str_only, MAX_STR_WCHARS, &wl))
+            return ERROR_NOACCESS;
         size_t nb = (wl + 1) * sizeof(WCHAR);
         payload.resize(nb, 0);
         if (wl) memcpy(payload.data(), str_only, wl * sizeof(WCHAR));
