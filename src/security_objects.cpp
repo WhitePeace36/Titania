@@ -478,12 +478,21 @@ DWORD tt_key_store(HANDLE k, DWORD what, const void *sdp, bool autoinh)
     tt_key_sd_put(k, build_sd(v, 0xF), d);
     return 0;
 }
+/* initial SD for a new key created with SECURITY_ATTRIBUTES (registry.cpp commits it atomically with OP_CREATE) */
+bool tt_key_creation_sd(const void *sa, std::vector<BYTE> *sd, bool *dyn)
+{
+    set_parts sp;
+    if (!creation_parts(sa_sd(sa), &key_mapping, true, sp)) return false;
+    *sd = build_sd(sp.v, 0xF);
+    *dyn = sp.dyn;
+    return true;
+}
 /* RegCreateKeyEx made a new key */
 void tt_key_created(HANDLE k, const void *sa)
 {
-    set_parts sp;
-    if (!creation_parts(sa_sd(sa), &key_mapping, true, sp)) return;
-    tt_key_sd_put(k, build_sd(sp.v, 0xF), sp.dyn);
+    std::vector<BYTE> sd; bool dyn = false;
+    if (!tt_key_creation_sd(sa, &sd, &dyn)) return;
+    tt_key_sd_put(k, sd, dyn);
 }
 /* "MACHINE\Software", "CURRENT_USER\...", "CLASSES_ROOT\...", "USERS\..." (GetNamedSecurityInfo's key names) */
 static HANDLE open_named_key(const char *n, DWORD access, DWORD *err)

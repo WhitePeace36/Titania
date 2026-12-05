@@ -32,6 +32,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include <wctype.h>
 #include <unistd.h>
@@ -78,6 +79,7 @@ __thread bool tt_reg_app;
 bool tt_reg_checks;
 /* security_objects.cpp: a key's access check from its descriptor chain (tt_key_sd_chain) */
 DWORD tt_key_access(const std::vector<std::vector<BYTE>> &chain, const std::vector<char> &dyn, int kind, DWORD desired, DWORD *granted);
+bool tt_key_creation_sd(const void *sa, std::vector<BYTE> *sd, bool *dyn);
 
 namespace {
 #define PRIVATE_KEY u"SECURITY\\Runtime"   /* Titania's own per-prefix data (seed_defaults, tt_reg_private_*) */
@@ -95,11 +97,40 @@ struct Value {
     std::vector<uint8_t> data;
 };
 
+uint64_t next_tracked_map_id()
+{
+    static uint64_t seq;
+    return __atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED);
+}
+
+/* std::map wrapper whose mutation counter advances on every change (for O(1) enumeration caches) */
+template <class T>
+struct TrackedMap {
+    using Map = std::map<u16, T>;
+    Map m;
+    const uint64_t id = next_tracked_map_id();
+    uint64_t gen = 0;
+
+    bool empty() const { return m.empty(); }
+    size_t size() const { return m.size(); }
+    size_t count(const u16 &k) const { return m.count(k); }
+    auto begin() const { return m.cbegin(); }
+    auto end() const { return m.cend(); }
+    auto find(const u16 &k) const { return m.find(k); }
+
+    void set(const u16 &k, const T &v) { m[k] = v; gen++; }
+    void set(const u16 &k, T &&v) { m[k] = std::move(v); gen++; }
+    size_t erase(const u16 &k) { size_t n = m.erase(k); if (n) gen++; return n; }
+    auto erase(typename Map::const_iterator it) { gen++; return m.erase(it); }
+    void clear() { if (!m.empty()) { m.clear(); gen++; } }
+    void assign(const TrackedMap &o) { m = o.m; gen++; }
+};
+
 struct Key {
     u16 name;
     Key *parent = nullptr;
-    std::map<u16, Key *> children;      /* by lowercase name */
-    std::map<u16, Value> values;        /* by lowercase name ("" = default value) */
+    TrackedMap<Key *> children;          /* by lowercase name */
+    TrackedMap<Value> values;            /* by lowercase name ("" = default value) */
     uint64_t write_time = 0;
     bool deleted = false;
     bool vol = false;                    /* REG_OPTION_VOLATILE: never written to the hive file */
@@ -126,6 +157,7 @@ struct Registry {
         dev_t log_dev = 0; ino_t log_ino = 0;
         off_t log_off = 0;               /* how much of it is in the live tree */
         ino_t checked_ino = 0;           /* the log ensure_log found fit for appending */
+        bool wrote = false;              /* this process appended to the log since the last compaction */
         std::string pending;             /* records of the current write, appended when it ends */
     } hv[2];
     char boot_id[40] = "";
@@ -225,7 +257,7 @@ void notify(Key *k, DWORD what)
 /* a deleted key completes every notification pending on it */
 void notify_deleted(Key *k) { for (size_t i = 0; i < watches.size();) if (watches[i].key == k || watches[i].key2 == k) fire(i); else i++; }
 
-Key *child(Key *k, const u16 &name, bool create, bool *created = nullptr, bool vol = false)
+Key *child(Key *k, const u16 &name, bool create, bool *created = nullptr, bool vol = false, bool live = true)
 {
     u16 l = lower(name);
     auto it = k->children.find(l);
@@ -233,15 +265,17 @@ Key *child(Key *k, const u16 &name, bool create, bool *created = nullptr, bool v
     if (!create) return nullptr;
     Key *c = new Key;
     c->name = name; c->parent = k; c->hive = k->hive; c->write_time = now_ft(); c->vol = vol || k->vol;
-    k->children[l] = c;
-    record(OP_CREATE, c);
-    notify(k, NOTIFY_NAME);
+    k->children.set(l, c);
+    if (live) {
+        record(OP_CREATE, c);
+        notify(k, NOTIFY_NAME);
+    }
     if (created) *created = true;
     return c;
 }
 
 /* walk "a\b\c" below k; keys it creates are volatile if vol is set (or their parent is) */
-Key *walk(Key *k, const char16_t *path, bool create, bool *created = nullptr, bool vol = false)
+Key *walk(Key *k, const char16_t *path, bool create, bool *created = nullptr, bool vol = false, bool live = true)
 {
     if (created) *created = false;
     if (!path) return k;
@@ -252,7 +286,7 @@ Key *walk(Key *k, const char16_t *path, bool create, bool *created = nullptr, bo
         const char16_t *e = p;
         while (*e && *e != u'\\') e++;
         bool c = false;
-        k = child(k, u16(p, e - p), create, &c, vol);
+        k = child(k, u16(p, e - p), create, &c, vol, live);
         if (created && c) *created = true;
         p = e;
     }
@@ -309,21 +343,23 @@ std::string escape(const u16 &s)
     return out;
 }
 
-/* parse an escaped string starting after the opening quote; advances *p past the closing quote */
-u16 unescape(const char **p)
+/* parse an escaped string starting after the opening quote (or up to NUL when delim == 0);
+ * advances *p past the closing delimiter when present */
+u16 unescape(const char **p, char delim = '"')
 {
     std::string out;
     const char *s = *p;
-    while (*s && *s != '"') {
+    auto is_hex = [](char c) { return (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'f'); };
+    while (*s && (!delim || *s != delim)) {
         if (*s == '\\' && s[1]) {
             s++;
             if (*s == 'n') out += '\n';
-            else if (*s == 'x' && s[1] && s[2]) { char h[3] = { s[1], s[2], 0 }; out += (char)strtol(h, nullptr, 16); s += 2; }
+            else if (*s == 'x' && is_hex(s[1]) && is_hex(s[2])) { char h[3] = { s[1], s[2], 0 }; out += (char)strtol(h, nullptr, 16); s += 2; }
             else out += *s;
             s++;
         } else out += *s++;
     }
-    if (*s == '"') s++;
+    if (delim && *s == delim) s++;
     *p = s;
     return utf16(out);
 }
@@ -522,20 +558,20 @@ bool parse_op(const char *p, Op &op)
  * private one (a snapshot being built); reg.loading is set */
 void apply(Key *root, const Op &op, bool live)
 {
-    Key *k = walk(root, op.path.c_str(), op.kind == OP_CREATE || op.kind == OP_SET, nullptr, op.vol);
+    Key *k = walk(root, op.path.c_str(), op.kind == OP_CREATE || op.kind == OP_SET, nullptr, op.vol, live);
     if (!k) return;
     switch (op.kind) {
     case OP_CREATE: break;
     case OP_SD:
         k->sd = op.val.data; k->sd_dyn = op.val.type != 0;
-        if (!k->sd.empty()) tt_reg_checks = true;
+        if (live && !k->sd.empty()) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
         if (live) notify(k, NOTIFY_SECURITY);
         break;
     case OP_SET: {
         u16 l = lower(op.val.name);
         auto it = k->values.find(l);
         bool same = it != k->values.end() && it->second.name == op.val.name && it->second.type == op.val.type && it->second.data == op.val.data;
-        k->values[l] = op.val; k->write_time = op.time;
+        k->values.set(l, op.val); k->write_time = op.time;
         if (live && !same) notify(k, NOTIFY_LAST_SET);
         break;
     }
@@ -562,10 +598,11 @@ void apply(Key *root, const Op &op, bool live)
         if (k == root || !k->parent || op.val.name.empty()) break;
         Key *p = k->parent;
         u16 to = lower(op.val.name);
-        if (p->children.count(to) && p->children[to] != k) break;
+        auto ex = p->children.find(to);
+        if (ex != p->children.end() && ex->second != k) break;
         p->children.erase(lower(k->name));
         k->name = op.val.name;
-        p->children[to] = k;
+        p->children.set(to, k);
         k->write_time = op.time;
         if (live) notify(p, NOTIFY_NAME);
         break;
@@ -578,8 +615,8 @@ void apply(Key *root, const Op &op, bool live)
 std::string hive_path(int hive) { return std::string(tt_prefix) + (hive == 0 ? "/system.reg" : "/user.reg"); }
 std::string log_path(int hive) { return hive_path(hive) + ".log"; }
 
-/* read a hive file into root (reg.loading set by the caller); its epoch */
-uint64_t load_text(Key *root, const char *path)
+/* read a hive file into root (offline when live == false: touches no globals or watches); its epoch */
+uint64_t load_text(Key *root, const char *path, bool live = false, bool *saw_sd = nullptr)
 {
     FILE *f = fopen(path, "r");
     if (!f) return 0;
@@ -595,20 +632,24 @@ uint64_t load_text(Key *root, const char *path)
             if (!end) continue;
             std::string raw(p, end - p);
             const char *q = raw.c_str();
-            std::string unesc;
-            while (*q) { if (*q == '\\' && q[1]) { q++; unesc += *q++; } else unesc += *q++; }
-            u16 kpath = utf16(unesc);
-            cur = walk(root, kpath.c_str(), true);
+            u16 kpath = unescape(&q, '\0');
+            cur = walk(root, kpath.c_str(), true, nullptr, false, live);
             cur->write_time = strtoull(end + 1, nullptr, 10);
         } else if ((!strncmp(line, "#sd=", 4) || !strncmp(line, "@sd ", 4)) && cur) {   /* "@sd ": files before 2026-12 */
             bool dyn;
-            if (parse_sd(line + 4, cur->sd, &dyn)) { cur->sd_dyn = dyn; if (!cur->sd.empty()) tt_reg_checks = true; }
-            else cur->sd.clear();
+            if (parse_sd(line + 4, cur->sd, &dyn)) {
+                cur->sd_dyn = dyn;
+                if (!cur->sd.empty()) {
+                    if (live) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
+                    if (saw_sd) *saw_sd = true;
+                }
+            } else cur->sd.clear();
         } else if ((line[0] == '"' || (line[0] == '@' && line[1] == '=')) && cur) {   /* '@': Wine's default value */
             const char *p = line + 1;
             Value v; if (line[0] == '"') v.name = unescape(&p);
             if (*p != '=' || !parse_value(p + 1, v)) continue;
-            cur->values[lower(v.name)] = std::move(v);
+            u16 l = lower(v.name);
+            cur->values.set(l, std::move(v));
         } else if (!strncmp(line, "TITANIA REGISTRY 1 ", 19)) epoch = strtoull(line + 19, nullptr, 10);
         else if (!strncmp(line, "#titania-epoch=", 15) && !epoch) epoch = strtoull(line + 15, nullptr, 10);   /* header dropped (Lutris) */
     }
@@ -616,7 +657,7 @@ uint64_t load_text(Key *root, const char *path)
     fclose(f);
     return epoch;
 }
-uint64_t load_file(Key *root, int hive) { return load_text(root, hive_path(hive).c_str()); }
+uint64_t load_file(Key *root, int hive) { return load_text(root, hive_path(hive).c_str(), false); }
 /* the snapshot's epoch: its header, or (a file Lutris rewrote without it) the meta line under its first key */
 uint64_t file_epoch(int hive)
 {
@@ -746,19 +787,24 @@ bool same_values(const Key *a, const Key *b)
 }
 void sync(Key *live, Key *fresh)
 {
-    if (!same_values(live, fresh)) { live->values = fresh->values; notify(live, NOTIFY_LAST_SET); }
+    if (!same_values(live, fresh)) { live->values.assign(fresh->values); notify(live, NOTIFY_LAST_SET); }
     if (fresh->write_time) live->write_time = fresh->write_time;
     live->vol = fresh->vol;
     if (live->sd != fresh->sd || live->sd_dyn != fresh->sd_dyn) { live->sd = fresh->sd; live->sd_dyn = fresh->sd_dyn; notify(live, NOTIFY_SECURITY); }
+    if (!live->sd.empty()) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
     std::vector<u16> gone;
     for (auto &c : live->children) if (!fresh->children.count(c.first)) gone.push_back(c.first);
-    for (auto &g : gone) { Key *c = live->children[g]; live->children.erase(g); free_tree(c); notify(live, NOTIFY_NAME); }
+    for (auto &g : gone) {
+        auto it = live->children.find(g);
+        if (it == live->children.end()) continue;
+        Key *c = it->second; live->children.erase(it); free_tree(c); notify(live, NOTIFY_NAME);
+    }
     for (auto &c : fresh->children) {
         auto it = live->children.find(c.first);
         Key *l;
         if (it == live->children.end()) {
             l = new Key; l->name = c.second->name; l->parent = live; l->hive = live->hive;
-            live->children[c.first] = l;
+            live->children.set(c.first, l);
             notify(live, NOTIFY_NAME);
         } else l = it->second;
         if (l->name != c.second->name) l->name = c.second->name;
@@ -822,7 +868,12 @@ bool ensure_log(int hive)
 {
     Registry::Hive &h = reg.hv[hive];
     catch_up(hive);
-    if (h.log_fd >= 0 && h.log_ino == h.checked_ino) return true;
+    if (h.log_fd >= 0 && h.log_ino == h.checked_ino) {
+        char head[96] = ""; uint64_t le = 0; bool boot = true;
+        ssize_t n = pread(h.log_fd, head, sizeof head - 1, 0);
+        if (n > 0) { head[n] = 0; parse_log_header(head, &le, &boot); }
+        if (boot) return true;
+    }
     if (h.log_fd >= 0) {
         char head[96] = ""; uint64_t le = 0; bool boot = false;
         ssize_t n = pread(h.log_fd, head, sizeof head - 1, 0);
@@ -878,6 +929,7 @@ void flush_pending(int hive)
     }
     if (!write_all(h.log_fd, recs)) { tt_log("registry: cannot append to %s: %s\n", log_path(hive).c_str(), strerror(errno)); return; }
     h.log_off = st.st_size + (off_t)recs.size();
+    h.wrote = true;
     bump(hive);
     if (h.log_off >= COMPACT_AT) compact(hive);
 }
@@ -919,12 +971,9 @@ void compact(int hive)
 {
     Registry::Hive &h = reg.hv[hive];
     Key fresh; fresh.name = hive_root(hive)->name; fresh.hive = hive;
-    bool was = reg.loading;
-    reg.loading = true;
     int fd; dev_t dev; ino_t ino; off_t off;
     load_hive(&fresh, hive, &fd, &dev, &ino, &off);
     if (fd >= 0) close(fd);
-    reg.loading = was;
     uint64_t epoch = file_epoch(hive) + 1;
     std::string path = hive_path(hive), tmp = path + ".tmp";
     FILE *f = fopen(tmp.c_str(), "w");
@@ -956,6 +1005,7 @@ void compact(int hive)
         if (h.log_fd >= 0) close(h.log_fd);
         h.log_fd = -1;
     }
+    h.wrote = false;
     bump(hive);
 }
 
@@ -967,25 +1017,25 @@ void set_sz(Key *k, const char16_t *name, const std::string &val, DWORD type = R
     Value v; v.name = name; v.type = type;
     v.data.assign((const uint8_t *)s.c_str(), (const uint8_t *)(s.c_str() + s.size() + 1));
     record(OP_SET, k, &v);
-    k->values[lower(name)] = std::move(v);
+    k->values.set(lower(name), std::move(v));
 }
 void set_dword(Key *k, const char16_t *name, uint32_t d)
 {
     Value v; v.name = name; v.type = REG_DWORD; v.data.assign((uint8_t *)&d, (uint8_t *)&d + 4);
     record(OP_SET, k, &v);
-    k->values[lower(name)] = std::move(v);
+    k->values.set(lower(name), std::move(v));
 }
 void set_qword(Key *k, const char16_t *name, uint64_t q)
 {
     Value v; v.name = name; v.type = 11 /* REG_QWORD */; v.data.assign((uint8_t *)&q, (uint8_t *)&q + 8);
     record(OP_SET, k, &v);
-    k->values[lower(name)] = std::move(v);
+    k->values.set(lower(name), std::move(v));
 }
 void set_binary(Key *k, const char16_t *name, const void *data, size_t n)
 {
     Value v; v.name = name; v.type = 3 /* REG_BINARY */; v.data.assign((const uint8_t *)data, (const uint8_t *)data + n);
     record(OP_SET, k, &v);
-    k->values[lower(name)] = std::move(v);
+    k->values.set(lower(name), std::move(v));
 }
 bool has(Key *k, const char16_t *name) { return k->values.count(lower(name)) != 0; }
 bool get_dword(Key *k, const char16_t *name, uint32_t *out)
@@ -1110,7 +1160,7 @@ void put_value(Key *k, const char16_t *name, DWORD type, const void *data, size_
     if (value_is(k, lower(name), type, data, n)) return;
     Value v; v.name = name; v.type = type; v.data.assign((const uint8_t *)data, (const uint8_t *)data + n);
     record(OP_SET, k, &v);
-    k->values[lower(name)] = std::move(v);
+    k->values.set(lower(name), std::move(v));
 }
 void put_sz(Key *k, const char16_t *name, const std::u16string &s) { put_value(k, name, REG_SZ, s.c_str(), (s.size() + 1) * 2); }
 void put_sz(Key *k, const char16_t *name, const std::string &s) { put_sz(k, name, utf16(s)); }
@@ -1296,7 +1346,7 @@ void seed_volatile(Key *m)
 {
     bool was = reg.loading;
     reg.loading = true;
-    walk(m, u"HARDWARE", true, nullptr, true)->vol = true;
+    walk(m, u"HARDWARE", true, nullptr, true, false)->vol = true;
     /* the processor (review 136 R3): CPUID's family, model and stepping (was "Intel64 Family 6 Model 0 Stepping 0" on
      * every CPU) and the nominal clock (was /proc/cpuinfo's current one, a new value every start), as WMI says */
     struct cpu_vals { std::string model, vendor, ident; uint32_t mhz; };
@@ -1324,17 +1374,17 @@ void seed_volatile(Key *m)
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     for (long i = 0; i < (ncpu > 0 ? ncpu : 1) && i < 256; i++) {
         char p[96]; snprintf(p, sizeof p, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\%ld", i);
-        Key *c = walk(m, utf16(p).c_str(), true, nullptr, true);
+        Key *c = walk(m, utf16(p).c_str(), true, nullptr, true, false);
         set_sz(c, u"ProcessorNameString", cv.model);
         set_sz(c, u"VendorIdentifier", cv.vendor);
         set_sz(c, u"Identifier", cv.ident);
         set_dword(c, u"~MHz", mhz);
         /* each processor's floating-point unit, as Windows lists it next to the processor */
         snprintf(p, sizeof p, "HARDWARE\\DESCRIPTION\\System\\FloatingPointProcessor\\%ld", i);
-        set_sz(walk(m, utf16(p).c_str(), true, nullptr, true), u"Identifier", cv.ident);
+        set_sz(walk(m, utf16(p).c_str(), true, nullptr, true, false), u"Identifier", cv.ident);
     }
-    walk(m, u"HARDWARE\\DEVICEMAP", true, nullptr, true);     /* device names (filled by drivers on Windows) */
-    walk(m, u"HARDWARE\\RESOURCEMAP", true, nullptr, true);
+    walk(m, u"HARDWARE\\DEVICEMAP", true, nullptr, true, false);     /* device names (filled by drivers on Windows) */
+    walk(m, u"HARDWARE\\RESOURCEMAP", true, nullptr, true, false);
     /* the firmware (review 136 R3): from the DMI fields WMI and the SMBIOS table use (src/wmi.cpp) */
     struct bios_vals { std::string ver, date; std::vector<std::pair<const char16_t *, std::string>> sz; uint32_t major, minor; };
     static const bios_vals bv = [] {
@@ -1353,11 +1403,11 @@ void seed_volatile(Key *m)
         r.date = d.size() == 10 && d[2] == '/' && d[5] == '/' ? d.substr(0, 6) + d.substr(8) : d;
         return r;
     }();
-    Key *sys = walk(m, u"HARDWARE\\DESCRIPTION\\System", true, nullptr, true);
+    Key *sys = walk(m, u"HARDWARE\\DESCRIPTION\\System", true, nullptr, true, false);
     set_sz(sys, u"SystemBiosVersion", bv.ver, REG_MULTI_SZ);
     set_sz(sys, u"SystemBiosDate", bv.date);
     set_sz(sys, u"Identifier", "AT/AT COMPATIBLE");
-    Key *bios = walk(m, u"HARDWARE\\DESCRIPTION\\System\\BIOS", true, nullptr, true);
+    Key *bios = walk(m, u"HARDWARE\\DESCRIPTION\\System\\BIOS", true, nullptr, true, false);
     for (auto &v : bv.sz) set_sz(bios, v.first, v.second);
     set_dword(bios, u"BiosMajorRelease", bv.major); set_dword(bios, u"BiosMinorRelease", bv.minor);
     set_dword(bios, u"ECFirmwareMajorRelease", 0xFF); set_dword(bios, u"ECFirmwareMinorRelease", 0xFF);   /* none (SMBIOS type 0) */
@@ -2376,7 +2426,7 @@ void drop_closed(Key *tree)
  * Nt*Key call is checked, Titania's wrappers' too, except Titania's own lookups inside a tt_reg_system scope (fonts,
  * COM, the SCM: the kernel and the system's services); a handle the program opened is checked whoever uses it. KEY_TRACKED marks a handle with granted rights. */
 const DWORD KEY_TRACKED = 0x08000000, KEY_QUERY = 0x1, KEY_SET = 0x2, KEY_CREATE_SUB = 0x4, KEY_ENUM = 0x8, KEY_NOTIFY_ = 0x10, DELETE_ = 0x10000;
-bool checks_on() { return tt_access_limited() || tt_reg_checks; }
+bool checks_on() { return tt_access_limited() || __atomic_load_n(&tt_reg_checks, __ATOMIC_ACQUIRE); }
 /* generic rights as key rights (KEY_READ, KEY_WRITE, KEY_EXECUTE, KEY_ALL_ACCESS) */
 DWORD tt_key_map(DWORD a)
 {
@@ -2437,7 +2487,8 @@ LONG need_privilege(DWORD luid)
 
 /* the key sub below p in a view, created (with its parents) when missing and create is set; check: the program's
  * create needs KEY_CREATE_SUB_KEY on the deepest existing key */
-LONG find_key(Key *p, const char16_t *sub, int view, bool create, bool vol, Key **out, bool *created, bool check = false, HANDLE ph = nullptr)
+LONG find_key(Key *p, const char16_t *sub, int view, bool create, bool vol, Key **out, bool *created, bool check = false, HANDLE ph = nullptr,
+              const std::vector<uint8_t> *init_sd = nullptr, bool init_sd_dyn = false)
 {
     *out = nullptr; *created = false;
     if (closed(p, sub)) return ERROR_ACCESS_DENIED;
@@ -2464,7 +2515,18 @@ LONG find_key(Key *p, const char16_t *sub, int view, bool create, bool vol, Key 
     if (check) if (LONG e = a == p0 && ph && !is_predefined(ph) ? need(ph, a, KEY_CREATE_SUB) : need_key(a, KEY_CREATE_SUB)) return e;
     Key *k = walk(p, sub, true, created, vol);
     if (!k) return ERROR_FILE_NOT_FOUND;
-    if (*created) touch(k);
+    if (*created) {
+        touch(k);
+        if (init_sd) {
+            /* commit the creator's SD in the same Txn and lock scope as OP_CREATE (no ACL TOCTOU window) */
+            k->sd = *init_sd;
+            k->sd_dyn = init_sd_dyn;
+            if (!k->sd.empty()) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
+            Value v; v.type = init_sd_dyn; v.data = k->sd;
+            record(OP_SD, k, &v);
+            notify(k, NOTIFY_SECURITY);
+        }
+    }
     *out = k;
     return ERROR_SUCCESS;
 }
@@ -2492,7 +2554,8 @@ int existing_depth(Key *p, const char16_t *sub, int view)
 /* RegOpenKeyEx/RegCreateKeyEx. A subkey starting with a backslash is ERROR_BAD_PATHNAME (HKCR, a
  * merged view on Windows, skips it); RegOpenKeyEx of a predefined key without a subkey returns the
  * predefined key itself; a non-volatile key cannot be created below a volatile one. */
-LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWORD *disp, bool vol, DWORD sam)
+LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWORD *disp, bool vol, DWORD sam,
+                   const std::vector<uint8_t> *init_sd = nullptr, bool init_sd_dyn = false)
 {
     if (!out) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock l(reg.lock);
@@ -2539,14 +2602,14 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
         }
         if (!create) { *out = nullptr; return ERROR_FILE_NOT_FOUND; }
         bool user = existing_depth(cr.user, sub, view) > existing_depth(cr.mach, sub, view);
-        r = find_key(user ? cr.user : cr.mach, sub, view, true, vol, &k, &created, check, parent);
+        r = find_key(user ? cr.user : cr.mach, sub, view, true, vol, &k, &created, check, parent, init_sd, init_sd_dyn);
         if (!r) r = grant(k, created, &g);
         if (r) { *out = nullptr; return r; }
         if (disp) *disp = created ? 1 /* REG_CREATED_NEW_KEY */ : 2 /* REG_OPENED_EXISTING_KEY */;
         *out = user ? new_cr_handle(k, nullptr, view, g) : new_cr_handle(nullptr, k, view, g);
         return ERROR_SUCCESS;
     }
-    r = find_key(p, sub, view, create, vol, &k, &created, check, parent);
+    r = find_key(p, sub, view, create, vol, &k, &created, check, parent, init_sd, init_sd_dyn);
     if (!r) r = grant(k, created, &g);
     if (r) { *out = nullptr; return r; }
     if (disp) *disp = created ? 1 /* REG_CREATED_NEW_KEY */ : 2 /* REG_OPENED_EXISTING_KEY */;
@@ -2555,9 +2618,10 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
 }
 /* ... and a key a program looks for a Microsoft runtime with (src/redist.cpp: WebView2Loader's EdgeUpdate key)
  * that is not there may start that runtime's install; outside the registry lock */
-LONG open_key(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWORD *disp, bool vol = false, DWORD sam = 0)
+LONG open_key(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWORD *disp, bool vol = false, DWORD sam = 0,
+              const std::vector<uint8_t> *init_sd = nullptr, bool init_sd_dyn = false)
 {
-    LONG r = open_key_impl(parent, sub, create, out, disp, vol, sam);
+    LONG r = open_key_impl(parent, sub, create, out, disp, vol, sam, init_sd, init_sd_dyn);
     if (r == ERROR_FILE_NOT_FOUND && !create && sub && *sub) {
         size_t n = 0;
         while (sub[n]) n++;
@@ -2577,7 +2641,7 @@ LONG open_key(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWOR
 void merge_missing(Key *dst, const Key *src)
 {
     for (auto &v : src->values)
-        if (!dst->values.count(v.first)) { record(OP_SET, dst, &v.second); dst->values[v.first] = v.second; }
+        if (!dst->values.count(v.first)) { record(OP_SET, dst, &v.second); dst->values.set(v.first, v.second); }
     for (auto &c : src->children) if (!c.second->vol) merge_missing(child(dst, c.second->name, true), c.second);
 }
 void migrate_below(Key *src, Key *dst, std::vector<Comp> &path)
@@ -2599,7 +2663,7 @@ void migrate_below(Key *src, Key *dst, std::vector<Comp> &path)
             Key *d = child(dst, k->name, true);
             if (rel == 2 || inst == 2) {
                 /* a parent of a shared key or of Installer: its values, then its children one by one */
-                for (auto &v : k->values) if (!d->values.count(v.first)) { record(OP_SET, d, &v.second); d->values[v.first] = v.second; }
+                for (auto &v : k->values) if (!d->values.count(v.first)) { record(OP_SET, d, &v.second); d->values.set(v.first, v.second); }
                 migrate_below(k, d, path);
             } else merge_missing(d, k);
         }
@@ -2679,29 +2743,63 @@ const Value *find_value(Key *k, const Cr &cr, const char16_t *name)
     }
     return nullptr;
 }
-/* the idx-th entry of the union of two maps by lowercase name (a's entry where both have one): HKCR's
- * subkeys and values. b may be nullptr. Returns nullptr past the end; *count (if set) gets the size. */
+/* O(1) cached enumeration of a TrackedMap (or the HKCR union of two TrackedMaps), invalidated
+ * automatically whenever either map's mutation generation changes; accessed only under reg.lock. */
 template <class T>
-const T *merged_at(const std::map<u16, T> &a, const std::map<u16, T> *b, size_t idx, size_t *count = nullptr)
-{
-    if (!b || b == &a) {
-        if (count) *count = a.size();
-        if (idx >= a.size()) return nullptr;
-        auto it = a.begin(); std::advance(it, idx); return &it->second;
+struct EnumCache {
+    struct Slot {
+        uint64_t ida = 0, idb = 0, ga = 0, gb = 0;
+        std::vector<const T *> items;
+        uint64_t stamp = 0;
+    };
+    Slot slots[16];
+    uint64_t clock = 0;
+
+    const T *at(const TrackedMap<T> &a, const TrackedMap<T> *b, size_t idx, size_t *count = nullptr)
+    {
+        if (b == &a) b = nullptr;
+        uint64_t ida = a.id, idb = b ? b->id : 0, ga = a.gen, gb = b ? b->gen : 0;
+        Slot *hit = nullptr, *victim = &slots[0];
+        for (auto &s : slots) {
+            if (s.ida == ida && s.idb == idb && s.ga == ga && s.gb == gb) { hit = &s; break; }
+            if (s.stamp < victim->stamp) victim = &s;
+        }
+        if (!hit) {
+            /* fast path: probing index 0 without count (e.g. checking if a key is empty) avoids building a vector */
+            if (!count && idx == 0) {
+                if (!b) return a.empty() ? nullptr : &a.begin()->second;
+                if (a.empty()) return b->empty() ? nullptr : &b->begin()->second;
+                if (b->empty()) return &a.begin()->second;
+                return a.begin()->first <= b->begin()->first ? &a.begin()->second : &b->begin()->second;
+            }
+            hit = victim;
+            hit->ida = ida; hit->idb = idb; hit->ga = ga; hit->gb = gb;
+            hit->items.clear();
+            if (!b) {
+                hit->items.reserve(a.size());
+                for (auto &kv : a) hit->items.push_back(&kv.second);
+            } else {
+                hit->items.reserve(a.size() + b->size());
+                auto ia = a.begin(), ib = b->begin();
+                while (ia != a.end() || ib != b->end()) {
+                    if (ib == b->end() || (ia != a.end() && ia->first < ib->first)) { hit->items.push_back(&ia->second); ++ia; }
+                    else if (ia == a.end() || ib->first < ia->first) { hit->items.push_back(&ib->second); ++ib; }
+                    else { hit->items.push_back(&ia->second); ++ia; ++ib; }
+                }
+            }
+        }
+        hit->stamp = ++clock;
+        if (count) *count = hit->items.size();
+        return idx < hit->items.size() ? hit->items[idx] : nullptr;
     }
-    auto ia = a.begin(), ib = b->begin();
-    size_t n = 0;
-    const T *hit = nullptr;
-    while (ia != a.end() || ib != b->end()) {
-        const T *cur;
-        if (ib == b->end() || (ia != a.end() && ia->first < ib->first)) cur = &(ia++)->second;
-        else if (ia == a.end() || ib->first < ia->first) cur = &(ib++)->second;
-        else { cur = &ia->second; ++ia; ++ib; }
-        if (n++ == idx) { hit = cur; if (!count) return hit; }
-    }
-    if (count) *count = n;
-    return hit;
-}
+};
+EnumCache<Key *> key_enum_cache;
+EnumCache<Value> val_enum_cache;
+
+Key *const *merged_at(const TrackedMap<Key *> &a, const TrackedMap<Key *> *b, size_t idx, size_t *count = nullptr)
+{ return key_enum_cache.at(a, b, idx, count); }
+const Value *merged_at(const TrackedMap<Value> &a, const TrackedMap<Value> *b, size_t idx, size_t *count = nullptr)
+{ return val_enum_cache.at(a, b, idx, count); }
 
 LONG query_value(HANDLE h, const char16_t *name, DWORD *type, BYTE *data, DWORD *len, bool ansi)
 {
@@ -2730,7 +2828,8 @@ LONG set_value(HANDLE h, const char16_t *name, DWORD type, const BYTE *data, DWO
     else if (len) v.data.assign(data, data + len);
     /* stored as given, also without a terminator (Windows); readers that need one (RegGetValue) add it */
     record(OP_SET, k, &v);
-    k->values[lower(v.name)] = std::move(v);
+    u16 ln = lower(v.name);
+    k->values.set(ln, std::move(v));
     touch(k);
     notify(k, NOTIFY_LAST_SET);
     return ERROR_SUCCESS;
@@ -2809,7 +2908,7 @@ LONG enum_key(HANDLE h, DWORD idx, char16_t *name, DWORD *nlen, uint64_t *ft, bo
     Key *k = key_of(h, nullptr, &cr);
     if (!k) return no_key();
     if (LONG e = need(h, k, KEY_ENUM)) return e;
-    Key *const *c = merged_at(k->children, cr.on && cr.mach ? &cr.mach->children : nullptr, idx);
+    const Key *const *c = merged_at(k->children, cr.on && cr.mach ? &cr.mach->children : nullptr, idx);
     if (!c) return ERROR_NO_MORE_ITEMS;
     const u16 &n = (*c)->name;
     /* too small (for the name, or a class buffer of size 0: keys have no class here): nothing is
@@ -2893,8 +2992,8 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0)
 Key *clone(const Key *src)
 {
     Key *k = new Key;
-    k->name = src->name; k->values = src->values; k->write_time = src->write_time; k->vol = src->vol;
-    for (auto &c : src->children) { Key *d = clone(c.second); d->parent = k; k->children[c.first] = d; }
+    k->name = src->name; k->values.assign(src->values); k->write_time = src->write_time; k->vol = src->vol;
+    for (auto &c : src->children) { Key *d = clone(c.second); d->parent = k; k->children.set(c.first, d); }
     return k;
 }
 void destroy(Key *k) { destroy_children(k); delete k; }
@@ -2903,7 +3002,7 @@ void copy_into(Key *dst, const Key *src, bool vol)
 {
     for (auto &v : src->values) {
         record(OP_SET, dst, &v.second);
-        dst->values[v.first] = v.second;
+        dst->values.set(v.first, v.second);
     }
     if (!src->values.empty()) { touch(dst); notify(dst, NOTIFY_LAST_SET); }
     for (auto &c : src->children) copy_into(child(dst, c.second->name, true, nullptr, vol), c.second, vol);
@@ -2941,21 +3040,53 @@ std::string host_path(const char16_t *win)
     free(u); free(x);
     return r;
 }
-/* a subtree as a hive file (RegSaveKey, loaded hives): written whole, then renamed over the file */
+/* open a unique O_EXCL|O_NOFOLLOW temp file in the same directory as `path` */
+int open_unique_tmp(const std::string &path, std::string &tmp_out, mode_t mode = 0644)
+{
+    static uint32_t seq;
+    size_t sl = path.rfind('/');
+    std::string dir = sl == std::string::npos ? std::string() : path.substr(0, sl + 1);
+    size_t base_len = sl == std::string::npos ? path.size() : path.size() - sl - 1;
+    for (int tries = 0; tries < 16; tries++) {
+        uint64_t r = 0;
+        if (syscall(SYS_getrandom, &r, sizeof r, 0) != (ssize_t)sizeof r) {
+            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+            r = (uint64_t)ts.tv_nsec ^ ((uint64_t)ts.tv_sec << 32) ^ ((uint64_t)getpid() << 16);
+        }
+        r ^= (uint64_t)__atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED);
+        char sfx[32];
+        snprintf(sfx, sizeof sfx, ".tt-%016llx", (unsigned long long)r);
+        tmp_out = base_len > 220 ? dir + sfx : path + sfx;
+        int fd = open(tmp_out.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+        if (fd >= 0) return fd;
+        if (errno != EEXIST) return -1;
+    }
+    errno = EEXIST;
+    return -1;
+}
+/* a subtree as a hive file (RegSaveKey, loaded hives): written whole to a unique temp file, then renamed */
 bool save_tree(Key *k, const std::string &path, bool keep_vol)
 {
-    std::string tmp = path + ".tt-tmp";
-    FILE *f = fopen(tmp.c_str(), "w");
-    if (!f) return false;
+    std::string tmp;
+    int fd = open_unique_tmp(path, tmp, 0644);
+    if (fd < 0) return false;
+    FILE *f = fdopen(fd, "w");
+    if (!f) { int e = errno; close(fd); unlink(tmp.c_str()); errno = e; return false; }
     fprintf(f, "TITANIA REGISTRY 1\n");
     write_key(f, k, u16(), keep_vol);
     bool ok = !ferror(f) && !fflush(f) && !fsync(fileno(f));
-    ok = !fclose(f) && ok;
-    if (!ok || rename(tmp.c_str(), path.c_str())) { unlink(tmp.c_str()); return false; }
+    int err = ok ? 0 : errno;
+    if (fclose(f)) { if (ok) err = errno; ok = false; }
+    if (!ok || rename(tmp.c_str(), path.c_str())) {
+        if (ok) err = errno;
+        unlink(tmp.c_str());
+        errno = err;
+        return false;
+    }
     return true;
 }
-/* a hive file into a private tree: ERROR_SUCCESS, ERROR_FILE_NOT_FOUND or ERROR_BADDB */
-LONG load_tree(const std::string &path, Key *root)
+/* a hive file into a private tree (safe outside reg.lock: touches no global state): ERROR_SUCCESS, ERROR_FILE_NOT_FOUND or ERROR_BADDB */
+LONG load_tree(const std::string &path, Key *root, bool *saw_sd = nullptr)
 {
     FILE *f = fopen(path.c_str(), "r");
     if (!f) return ERROR_FILE_NOT_FOUND;
@@ -2963,10 +3094,7 @@ LONG load_tree(const std::string &path, Key *root)
     bool ours = fgets(head, sizeof head, f) && !strncmp(head, "TITANIA REGISTRY 1", 18);
     fclose(f);
     if (!ours) return 1009 /* ERROR_BADDB */;
-    bool was = reg.loading;
-    reg.loading = true;
-    load_text(root, path.c_str());
-    reg.loading = was;
+    load_text(root, path.c_str(), false, saw_sd);
     return ERROR_SUCCESS;
 }
 
@@ -3035,7 +3163,7 @@ LONG rename_key(HANDLE h, const char16_t *sub, const char16_t *to)
     record(OP_RENAME, k, &v);
     parent->children.erase(from);
     k->name = to;
-    parent->children[nl] = k;
+    parent->children.set(nl, k);
     touch(k);
     notify(parent, NOTIFY_NAME);
     return ERROR_SUCCESS;
@@ -3058,7 +3186,7 @@ LONG save_key(HANDLE h, const char16_t *file)
         if (closed_child(k, it->second)) { aside.push_back(*it); it = k->children.erase(it); } else ++it;
     bool ok = save_tree(k, path, false);
     int e = errno;
-    for (auto &c : aside) k->children.insert(c);
+    for (auto &c : aside) k->children.set(c.first, c.second);
     return ok ? ERROR_SUCCESS : e == ENOENT ? ERROR_PATH_NOT_FOUND : ERROR_ACCESS_DENIED;
 }
 
@@ -3147,12 +3275,14 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD options, DWORD reserv
     for (auto &m : mounts) if (!m.root->parent && m.file == path && !m.root->deleted) { *out = new_handle(m.root); return ERROR_SUCCESS; }
     Key *root = new Key;
     root->name = u"AppKey";
-    LONG r = load_tree(path, root);
+    bool saw_sd = false;
+    LONG r = load_tree(path, root, &saw_sd);
     if (r == ERROR_FILE_NOT_FOUND) {   /* a new hive file */
         if (!save_tree(root, path, true)) { delete root; return errno == ENOENT ? ERROR_PATH_NOT_FOUND : ERROR_ACCESS_DENIED; }
         r = ERROR_SUCCESS;
     }
     if (r) { destroy(root); return r; }
+    if (saw_sd) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
     mounts.push_back({ root, path, false });
     *out = new_handle(root);
     return ERROR_SUCCESS;
@@ -3332,7 +3462,7 @@ bool tt_key_sd_put(HANDLE k, const std::vector<BYTE> &sd, bool dyn)
     Txn t(key->hive);
     if (key->deleted) return false;
     key->sd = sd; key->sd_dyn = dyn;
-    if (!sd.empty()) tt_reg_checks = true;
+    if (!sd.empty()) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
     Value v; v.type = dyn; v.data.assign(sd.begin(), sd.end());
     record(OP_SD, key, &v);
     notify(key, NOTIFY_SECURITY);
@@ -3502,15 +3632,31 @@ bool tt_fp::sync_disk_table(const std::vector<std::string> &keys, const std::vec
     return match(kept);
 }
 
-/* at exit (and before CreateProcess): every change is in the log already; fold the changes into the
- * snapshot, so the hive files alone describe the registry when no process runs (tools outside, such
- * as the VC++ runtime check, read system.reg) */
+/* before CreateProcess: changes are already in the WAL for the child; only save dirty loaded mounts
+ * and compact if a WAL has reached COMPACT_AT (no unconditional fsync + prefix-wide reload storm) */
+void tt_registry_flush(void)
+{
+    if (!reg.loaded) return;
+    tt::ScopedLock l(reg.lock);
+    save_mounts();
+    for (int h = 0; h < 2; h++) {
+        if (!reg.hv[h].pending.empty() || reg.hv[h].log_off >= COMPACT_AT) {
+            Txn t(h);
+            if (reg.hv[h].log_off >= COMPACT_AT && log_has_changes(h)) compact(h);
+        }
+    }
+}
+
+/* at exit: fold this process's WAL changes (or an oversized WAL) into the snapshot so hive files alone
+ * describe the registry for external tools (Lutris, vcredist checks), without a read-only helper
+ * forcing compaction on live writers */
 void tt_registry_save(void)
 {
     if (!reg.loaded) return;
     tt::ScopedLock l(reg.lock);
     save_mounts();
     for (int h = 0; h < 2; h++) {
+        if (!reg.hv[h].wrote && reg.hv[h].log_off < COMPACT_AT) continue;
         Txn t(h);
         if (log_has_changes(h)) compact(h);
     }
@@ -3566,12 +3712,14 @@ static WINAPI LONG tt_RegOpenKeyA(HANDLE k, LPCSTR sub, HANDLE *out)
 static LONG create_key_sa(HANDLE k, const char16_t *sub, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
 {
     if (DWORD e = tt_sa_check(sa)) return (LONG)e;
+    std::vector<uint8_t> init_sd;
+    bool init_sd_dyn = false;
+    bool has_sd = sa && tt_key_creation_sd(sa, &init_sd, &init_sd_dyn);
     DWORD d = 0;
-    LONG r = open_key(k, sub, true, out, &d, opt & REG_OPTION_VOLATILE, sam);
+    LONG r = open_key(k, sub, true, out, &d, opt & REG_OPTION_VOLATILE, sam, has_sd ? &init_sd : nullptr, init_sd_dyn);
     if (disp) *disp = d;
     if (r || !out || !*out || !sa) return r;
     if (tt_sa_inherit(sa) && !is_predefined(*out)) tt_handle_set_flags(*out, 1, 1);
-    if (d == 1 /* REG_CREATED_NEW_KEY */) tt_key_created(*out, sa);
     return r;
 }
 static WINAPI LONG tt_RegCreateKeyExW(HANDLE k, LPCWSTR sub, DWORD r, LPWSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
@@ -3866,29 +4014,57 @@ static WINAPI LONG tt_RegReplaceKeyA(HANDLE k, LPCSTR sub, LPCSTR nf, LPCSTR of)
  * total size when it is too small */
 struct VALENTW_ { WCHAR *name; DWORD len; ULONG_PTR ptr; DWORD type; };
 struct VALENTA_ { char *name; DWORD len; ULONG_PTR ptr; DWORD type; };
-template <class V, class Q>
-static LONG query_multiple(V *list, DWORD n, BYTE *buf, DWORD *total, Q query)
+template <class V>
+static LONG query_multiple(HANDLE h, V *list, DWORD n, BYTE *buf, DWORD *total, bool ansi)
 {
-    if (!list || !total) return ERROR_INVALID_PARAMETER;
+    if ((!list && n) || !total) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock l(reg.lock);
+    Cr cr;
+    Key *k = key_of(h, nullptr, &cr);
+    if (!k) return no_key();
+    if (LONG e = need(h, k, KEY_QUERY)) return e;
     DWORD max = *total;
     *total = 0;
+    struct Item { DWORD type; std::vector<uint8_t> conv; const std::vector<uint8_t> *data; };
+    std::vector<Item> items(n);
+    uint64_t sum = 0;
     for (DWORD i = 0; i < n; i++) {
-        list[i].len = 0;
-        LONG r = query(list[i].name, &list[i].type, (BYTE *)nullptr, &list[i].len);
-        if (r) return r;
-        if (buf && *total + list[i].len <= max) {
-            r = query(list[i].name, &list[i].type, buf + *total, &list[i].len);
-            if (r) return r;
-            list[i].ptr = (ULONG_PTR)(buf + *total);
+        u16 wname;
+        const char16_t *name = nullptr;
+        if constexpr (std::is_same_v<V, VALENTW_>) {
+            name = (const char16_t *)list[i].name;
+        } else {
+            if (list[i].name) { wname = from_a(list[i].name); name = wname.c_str(); }
         }
-        *total += list[i].len;
+        const Value *found = find_value(k, cr, name);
+        if (!found) return ERROR_FILE_NOT_FOUND;
+        items[i].type = found->type;
+        if (ansi && is_string_type(found->type)) {
+            items[i].conv = to_ansi(found->data);
+            items[i].data = &items[i].conv;
+        } else {
+            items[i].data = &found->data;
+        }
+        if (items[i].data->size() > UINT32_MAX - sum) return 534 /* ERROR_ARITHMETIC_OVERFLOW */;
+        sum += items[i].data->size();
+        list[i].type = items[i].type;
+        list[i].len = (DWORD)items[i].data->size();
     }
-    return buf && *total <= max ? ERROR_SUCCESS : ERROR_MORE_DATA;
+    *total = (DWORD)sum;
+    if (n && (!buf || sum > max)) return ERROR_MORE_DATA;
+    size_t off = 0;
+    for (DWORD i = 0; i < n; i++) {
+        size_t sz = items[i].data->size();
+        if (sz) memcpy(buf + off, items[i].data->data(), sz);
+        list[i].ptr = (ULONG_PTR)(buf + off);
+        off += sz;
+    }
+    return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_RegQueryMultipleValuesW(HANDLE k, VALENTW_ *list, DWORD n, LPWSTR buf, DWORD *total)
-{ TT_REG_CALL; return query_multiple(list, n, (BYTE *)buf, total, [k](WCHAR *name, DWORD *t, BYTE *d, DWORD *l) { return query_value(k, (const char16_t *)name, t, d, l, false); }); }
+{ TT_REG_CALL; return query_multiple(k, list, n, (BYTE *)buf, total, false); }
 static WINAPI LONG tt_RegQueryMultipleValuesA(HANDLE k, VALENTA_ *list, DWORD n, LPSTR buf, DWORD *total)
-{ TT_REG_CALL; return query_multiple(list, n, (BYTE *)buf, total, [k](char *name, DWORD *t, BYTE *d, DWORD *l) { u16 w = from_a(name); return query_value(k, name ? w.c_str() : nullptr, t, d, l, true); }); }
+{ TT_REG_CALL; return query_multiple(k, list, n, (BYTE *)buf, total, true); }
 
 static WINAPI LONG tt_RegLoadMUIStringW(HANDLE k, LPCWSTR value, LPWSTR buf, DWORD bytes, DWORD *needed, DWORD flags, LPCWSTR dir)
 { TT_REG_CALL; return load_mui_string(k, (const char16_t *)value, buf, bytes, needed, flags, (const char16_t *)dir); }

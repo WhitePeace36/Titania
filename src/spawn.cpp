@@ -733,7 +733,7 @@ struct spawn_opts {
 
 static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
 {
-    { extern void tt_registry_save(void); tt_registry_save(); }   /* the child reads the registry as it is now */
+    { extern void tt_registry_flush(void); tt_registry_flush(); }   /* child reads the WAL; avoid full compaction storm on CreateProcess */
     /* the child's foreground permission (Windows: a process the foreground one starts may take the foreground): an
      * xdg_activation token in its host environment, used by its first window. Asked for now, so the compositor's round
      * trip overlaps the setup below. Not for hidden helpers, a console program without a console window
