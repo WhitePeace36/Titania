@@ -151,26 +151,35 @@ static CDECL int tt__controlfp_s(unsigned *cur, unsigned nw, unsigned mask)
 {
     unsigned valid = MCW_EM | MCW_RC | MCW_DN | (TT_64 ? 0 : MCW_PC | MCW_IC);
     if (mask & ~valid & ~EM_DENORMAL) {
-        if (cur) *cur = tt__controlfp(0, 0);
+        if (cur) { unsigned v = tt__controlfp(0, 0); memcpy(cur, &v, sizeof v); }
         tt_crt_invalid_parameter();
         *((int *(CDECL *)(void))tt_builtin_lookup("msvcrt", "_errno"))() = 22;
         return 22;
     }
     unsigned v = tt__controlfp(nw, mask);
-    if (cur) *cur = v;
+    if (cur) memcpy(cur, &v, sizeof v);
     return 0;
 }
 #ifndef __x86_64__
 /* __control87_2 (x86): the x87 and SSE2 words separately; either pointer may be NULL */
 static CDECL int tt___control87_2(unsigned nw, unsigned mask, unsigned *x87, unsigned *sse)
 {
-    control_both(nw, mask, x87, sse);
+    unsigned x, s;
+    control_both(nw, mask, x87 ? &x : nullptr, sse ? &s : nullptr);
+    if (x87) memcpy(x87, &x, sizeof x);
+    if (sse) memcpy(sse, &s, sizeof s);
     return 1;
 }
 #endif
 static CDECL unsigned tt__statusfp(void) { return status_hw(nullptr, nullptr); }
 #ifndef __x86_64__
-static CDECL void tt__statusfp2(unsigned *x87, unsigned *sse) { status_hw(x87, sse); }
+static CDECL void tt__statusfp2(unsigned *x87, unsigned *sse)
+{
+    unsigned x, s;
+    status_hw(x87 ? &x : nullptr, sse ? &s : nullptr);
+    if (x87) memcpy(x87, &x, sizeof x);
+    if (sse) memcpy(sse, &s, sizeof s);
+}
 #endif
 static CDECL unsigned tt__clearfp(void) { unsigned s = status_hw(nullptr, nullptr); clear_hw(); return s; }
 /* _fpreset: the state a Windows thread starts in (x87: all masked, 53-bit precision, 0x27F; MXCSR 0x1F80) */
@@ -183,18 +192,27 @@ static CDECL void tt__fpreset(void)
     set_mxcsr(0x1f80);
 }
 
-/* ---- the UCRT's <fenv.h>: FE_* use the _SW_/_RC_ values; fenv_t is { control, status } ---- */
-struct ms_fenv { unsigned long ctl, stat; };
+/* ---- the UCRT's <fenv.h>: FE_* use the _SW_/_RC_ values; fenv_t is { ULONG control, status } (8 bytes on x64 too) ---- */
+struct ms_fenv { ULONG ctl, stat; };
+static_assert(sizeof(ms_fenv) == 8);
 static const unsigned FE_ALL = SW_INEXACT | SW_UNDERFLOW | SW_OVERFLOW | SW_ZERODIVIDE | SW_INVALID;
 static CDECL int tt_fegetround(void) { return (int)(tt__controlfp(0, 0) & MCW_RC); }
 static CDECL int tt_fesetround(int r) { if ((unsigned)r & ~MCW_RC) return 1; tt__controlfp((unsigned)r, MCW_RC); return 0; }
-static CDECL int tt_fegetenv(ms_fenv *e) { if (!e) return 1; e->ctl = tt__controlfp(0, 0); e->stat = tt__statusfp(); return 0; }
+static CDECL int tt_fegetenv(ms_fenv *e)
+{
+    if (!e) return 1;
+    ms_fenv v = { tt__controlfp(0, 0), tt__statusfp() };
+    memcpy(e, &v, sizeof v);
+    return 0;
+}
 static CDECL int tt_fesetenv(const ms_fenv *e)
 {
     if (!e) return 1;
-    tt__controlfp((unsigned)e->ctl, MCW_EM | MCW_RC | MCW_DN);
+    ms_fenv v;
+    memcpy(&v, e, sizeof v);
+    tt__controlfp((unsigned)v.ctl, MCW_EM | MCW_RC | MCW_DN);
     clear_hw();
-    unsigned s = (unsigned)e->stat & FE_ALL;
+    unsigned s = (unsigned)v.stat & FE_ALL;
     if (s) {   /* set the flags without trapping: MXCSR flags are plain bits */
         set_mxcsr(get_mxcsr() | hw_from_ms_em(s));
     }
@@ -213,11 +231,19 @@ static CDECL int tt_feclearexcept(int ex)
 #endif
     return 0;
 }
-static CDECL int tt_fegetexceptflag(unsigned long *f, int ex) { if (!f) return 1; *f = tt__statusfp() & (unsigned)ex & FE_ALL; return 0; }
-static CDECL int tt_fesetexceptflag(const unsigned long *f, int ex)
+static CDECL int tt_fegetexceptflag(ULONG *f, int ex)
 {
     if (!f) return 1;
-    unsigned want = (unsigned)*f & (unsigned)ex & FE_ALL;
+    ULONG v = tt__statusfp() & (unsigned)ex & FE_ALL;
+    memcpy(f, &v, sizeof v);
+    return 0;
+}
+static CDECL int tt_fesetexceptflag(const ULONG *f, int ex)
+{
+    if (!f) return 1;
+    ULONG v;
+    memcpy(&v, f, sizeof v);
+    unsigned want = (unsigned)v & (unsigned)ex & FE_ALL;
     tt_feclearexcept(ex);
     set_mxcsr(get_mxcsr() | hw_from_ms_em(want));
     return 0;
@@ -248,41 +274,105 @@ static CDECL int tt_feupdateenv(const ms_fenv *e)
     return tt_feraiseexcept((int)raised);
 }
 
+/* Windows <fpieee.h> _FPIEEE_RECORD (identical 112-byte / 16-byte-aligned layout on x86 and x64 because _FP128 and
+ * _FPQ64 carry _CRT_ALIGN(16)). Passed by address in ExceptionInformation[0] for software-raised STATUS_FLOAT_*. */
+struct alignas(16) fpieee_value {
+    union { double fp64; uint64_t raw[2]; };
+    uint32_t flags;   /* bit 0: OperandValid, bits 1..4: Format (_FpFormatFp64 = 1) */
+    uint32_t pad[3];
+};
+struct alignas(16) fpieee_record {
+    uint32_t header;   /* RoundingMode:2 | Precision:3 | Operation:12 */
+    uint32_t cause;    /* Inexact:1 | Underflow:1 | Overflow:1 | ZeroDivide:1 | InvalidOperation:1 */
+    uint32_t enable;
+    uint32_t status;
+    fpieee_value op1, op2, result;
+};
+static_assert(sizeof(fpieee_value) == 32 && alignof(fpieee_value) == 16);
+static_assert(sizeof(fpieee_record) == 112 && alignof(fpieee_record) == 16);
+static_assert(offsetof(fpieee_record, cause) == 4 && offsetof(fpieee_record, enable) == 8 && offsetof(fpieee_record, status) == 12);
+static_assert(offsetof(fpieee_record, op1) == 16 && offsetof(fpieee_record, op2) == 48 && offsetof(fpieee_record, result) == 80);
+
 /* _except1 (msvcr120, the UCRT): the error path of MSVC's math helpers. `fpe` names the exception(s) the operation
- * hit (1 overflow, 2 underflow, 4 zero divide, 8 invalid, 0x10 inexact, which may come with the first three); `cw` is
- * the caller's control word, x87 layout on x86 and MXCSR on x64. Masked in `cw`: the status flag is set and an
- * overflow/underflow result becomes infinity/zero of its sign; unmasked: the STATUS_FLOAT_* exception is raised with
- * the operation code as its argument. Then `cw` becomes the control word and the (adjusted) result is returned. */
+ * hit (1 overflow, 2 underflow, 4 zero divide, 8 invalid, 0x10 inexact, which may come with the first four); `cw` is
+ * the caller's control word, x87 layout on x86 and MXCSR on x64. Each exception's mask bit is checked independently;
+ * masked exceptions set status flags and adjust overflow/underflow results, while unmasked ones restore `cw` first
+ * (so an unwinding __except handler does not inherit the math helper's internal word) and raise STATUS_FLOAT_* with
+ * an _FPIEEE_RECORD whose Result is read back on continue. */
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
-static CDECL double tt__except1(DWORD fpe, int op, double arg, double res, DWORD cw, void *unk)
+static CDECL double tt__except1(DWORD fpe, int op, double arg, double res, DWORD raw_cw, void *unk)
 {
-    (void)arg; (void)unk;
+    (void)unk;
 #ifdef __x86_64__
-    cw = ((cw >> 7) & 0x3f) | ((cw >> 3) & 0xc00);   /* MXCSR masks and rounding into the x87 positions */
+    DWORD cw = ((raw_cw >> 7) & 0x3f) | ((raw_cw >> 3) & 0xc00);   /* MXCSR masks and rounding in x87 positions */
+    unsigned pc_ieee = 0;   /* _FpPrecisionFull (no x87 precision control on x64) */
+#else
+    DWORD cw = raw_cw;
+    unsigned pc_hw = (cw >> 8) & 3;
+    unsigned pc_ieee = pc_hw == 0 ? 2 /* _FpPrecision24 */ : pc_hw == 2 ? 1 /* _FpPrecision53 */ : 0 /* _FpPrecisionFull */;
 #endif
-    unsigned raise = 0; DWORD code = 0;
-    if (fpe & 0x1) {
-        if ((fpe == 0x1 && (cw & 0x8)) || (fpe == 0x11 && (cw & 0x28))) { raise = SW_OVERFLOW | (fpe & 0x10 ? SW_INEXACT : 0); res = __builtin_signbit(res) ? -__builtin_inf() : __builtin_inf(); }
-        else code = 0xC0000091;   /* STATUS_FLOAT_OVERFLOW */
-    } else if (fpe & 0x2) {
-        if ((fpe == 0x2 && (cw & 0x10)) || (fpe == 0x12 && (cw & 0x30))) { raise = SW_UNDERFLOW | (fpe & 0x10 ? SW_INEXACT : 0); res = __builtin_signbit(res) ? -0.0 : 0.0; }
-        else code = 0xC0000093;   /* STATUS_FLOAT_UNDERFLOW */
-    } else if (fpe & 0x4) {
-        if ((fpe == 0x4 && (cw & 0x4)) || (fpe == 0x14 && (cw & 0x24))) raise = SW_ZERODIVIDE | (fpe & 0x10 ? SW_INEXACT : 0);
-        else code = 0xC000008E;   /* STATUS_FLOAT_DIVIDE_BY_ZERO */
-    } else if (fpe & 0x8) {
-        if (fpe == 0x8 && (cw & 0x1)) raise = SW_INVALID;
+    unsigned raise = 0;
+    DWORD code = 0;
+    bool overflow = (fpe & 0x01) != 0, underflow = (fpe & 0x02) != 0,
+         zerodiv  = (fpe & 0x04) != 0, invalid   = (fpe & 0x08) != 0,
+         inexact  = (fpe & 0x10) != 0;
+    if (invalid) {
+        if (cw & 0x01) raise |= SW_INVALID;
         else code = 0xC0000090;   /* STATUS_FLOAT_INVALID_OPERATION */
-    } else if (fpe & 0x10) {
-        if (fpe == 0x10 && (cw & 0x20)) raise = SW_INEXACT;
+    } else if (zerodiv) {
+        if (cw & 0x04) raise |= SW_ZERODIVIDE;
+        else code = 0xC000008E;   /* STATUS_FLOAT_DIVIDE_BY_ZERO */
+    } else if (overflow) {
+        if (cw & 0x08) {
+            raise |= SW_OVERFLOW;
+            bool neg = __builtin_signbit(res);
+            unsigned rc = (cw >> 10) & 3;
+            double inf = __builtin_inf(), dmax = 1.7976931348623157e+308;
+            if (rc == 1 /* down */) res = neg ? -inf : dmax;
+            else if (rc == 2 /* up */) res = neg ? -dmax : inf;
+            else if (rc == 3 /* chop */) res = neg ? -dmax : dmax;
+            else res = neg ? -inf : inf;
+        } else code = 0xC0000091;   /* STATUS_FLOAT_OVERFLOW */
+    } else if (underflow) {
+        if (cw & 0x10) {
+            raise |= SW_UNDERFLOW;
+            res = __builtin_signbit(res) ? -0.0 : 0.0;
+        } else code = 0xC0000093;   /* STATUS_FLOAT_UNDERFLOW */
+    }
+    if (!code && inexact) {
+        if (cw & 0x20) raise |= SW_INEXACT;
         else code = 0xC000008F;   /* STATUS_FLOAT_INEXACT_RESULT */
     }
-    /* the flags directly: an operation that produced them would trap on the current, maybe unmasked, word */
-    if (!code && raise) set_mxcsr(get_mxcsr() | hw_from_ms_em(raise));
-    if (code) { WORD operation = (WORD)(op << 5); ULONG_PTR a = (ULONG_PTR)&operation; tt_RaiseException(code, 0, 1, &a); }
-    unsigned rc = (cw >> 10) & 3, pc = cw & 0x300;
-    unsigned w = ms_em_from_hw(cw & 0x3f) | hw_rc_to_ms(rc) | (pc == 0 ? PC_24 : pc == 0x200 ? PC_53 : 0) | (cw & 0x1000 ? IC_AFFINE : 0);
-    control87(w, MCW_EM | MCW_RC | MCW_PC | MCW_IC);
+
+    fpieee_record rec = {};
+    if (code) {
+        unsigned fpe_sw = (inexact ? 0x01u : 0) | (underflow ? 0x02u : 0) | (overflow ? 0x04u : 0) |
+                          (zerodiv ? 0x08u : 0) | (invalid ? 0x10u : 0);
+        unsigned enable = (~ms_em_from_hw(cw & 0x3f)) & 0x1fu;
+        rec.header = (((cw >> 10) & 3u) | ((pc_ieee & 7u) << 2) | (((unsigned)op & 0xfffu) << 5));
+        rec.enable = enable;
+        rec.status = fpe_sw;
+        rec.cause = fpe_sw & enable;
+        memcpy(&rec.op1.fp64, &arg, sizeof arg);
+        rec.op1.flags = 1u | (1u << 1);   /* OperandValid = 1, Format = _FpFormatFp64 (1) */
+        memcpy(&rec.result.fp64, &res, sizeof res);
+        rec.result.flags = 1u | (1u << 1);
+    }
+
+    /* Restore caller's control word before RaiseException (also preserves x64 MCW_DN); using memcpy above avoids
+     * x87 instructions between fldcw and RaiseException on i386. */
+#ifdef __x86_64__
+    control87(sse_to_ms(raw_cw), MCW_EM | MCW_RC | MCW_DN);
+#else
+    control87(x87_to_ms((unsigned short)raw_cw), MCW_EM | MCW_RC | MCW_PC | MCW_IC);
+#endif
+    /* Set only masked flags directly: ldmxcsr never traps on pending bits. */
+    if (raise) set_mxcsr(get_mxcsr() | hw_from_ms_em(raise));
+    if (code) {
+        ULONG_PTR a = (ULONG_PTR)&rec;
+        tt_RaiseException(code, 0, 1, &a);
+        if (rec.result.flags & 1u) memcpy(&res, &rec.result.fp64, sizeof res);
+    }
     return res;
 }
 TT_EXPORTS("ucrtbase", ucrt_fenv, TT_X(_except1))

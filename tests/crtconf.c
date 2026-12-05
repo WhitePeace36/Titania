@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fenv.h>
 #include <float.h>
+#include <fpieee.h>
 #include <math.h>
 #include <stdint.h>
 #include <winternl.h>
@@ -371,15 +372,25 @@ static LONG CALLBACK on_fpe(EXCEPTION_POINTERS *ep)
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 /* ---- _except1 (ucrtbase, api-ms-win-crt-math): masked in the caller's word: the flag and the adjusted result;
- * unmasked: STATUS_FLOAT_* with the operation code; the word becomes the control word (bug: missing, the i386 imports
- * of libcrypto-3.dll and BlackDesertPatcher32 failed) ---- */
-static DWORD ex1_code; static WORD ex1_op; static DWORD ex1_nparams;
+ * unmasked: restores cw BEFORE raising STATUS_FLOAT_* with a full _FPIEEE_RECORD whose Result is read back on
+ * continue (bug: missing; then Wine bitmask bug swallowed unmasked O/U/Z when inexact was masked) ---- */
+_Static_assert(sizeof(_FPIEEE_RECORD) == 112, "_FPIEEE_RECORD size on x86/x64");
+static DWORD ex1_code; static DWORD ex1_nparams; static unsigned ex1_cw_in_handler;
+static _FPIEEE_RECORD ex1_rec; static int ex1_override_res; static double ex1_new_res;
 static LONG CALLBACK on_ex1(EXCEPTION_POINTERS *ep)
 {
     DWORD c = ep->ExceptionRecord->ExceptionCode;
     if (c < 0xC000008D || c > 0xC0000093) return EXCEPTION_CONTINUE_SEARCH;
     ex1_code = c; ex1_nparams = ep->ExceptionRecord->NumberParameters;
-    if (ex1_nparams) ex1_op = *(WORD *)ep->ExceptionRecord->ExceptionInformation[0];
+    ex1_cw_in_handler = _controlfp(0, 0);
+    if (ex1_nparams && ep->ExceptionRecord->ExceptionInformation[0]) {
+        _FPIEEE_RECORD *rec = (_FPIEEE_RECORD *)ep->ExceptionRecord->ExceptionInformation[0];
+        ex1_rec = *rec;
+        if (ex1_override_res) {
+            rec->Result.Value.Fp64Value = ex1_new_res;
+            rec->Result.OperandValid = 1;
+        }
+    }
     return EXCEPTION_CONTINUE_EXECUTION;   /* a software exception: resumes after RaiseException */
 }
 static void test_except1(void)
@@ -390,16 +401,40 @@ static void test_except1(void)
     CHECK(ex1 && ex1m);
     if (!ex1 || !ex1m) return;
 #ifdef _WIN64
-    const DWORD all_masked = 0x1f80, no_inexact = 0x1f80 & ~0x1000u, no_overflow = 0x1f80 & ~0x0400u, round_down = 0x1f80 | 0x2000;
+    const DWORD all_masked   = 0x1f80,
+                no_inexact   = 0x1f80 & ~0x1000u,
+                no_underflow = 0x1f80 & ~0x0800u,
+                no_overflow  = 0x1f80 & ~0x0400u,
+                no_zerodiv   = 0x1f80 & ~0x0200u,
+                no_invalid   = 0x1f80 & ~0x0080u,
+                round_down   = 0x1f80 | 0x2000u,
+                round_up     = 0x1f80 | 0x4000u,
+                round_chop   = 0x1f80 | 0x6000u,
+                dn_flush     = 0x1f80 | 0x8040u;
 #else
-    const DWORD all_masked = 0x27f, no_inexact = 0x27f & ~0x20u, no_overflow = 0x27f & ~0x08u, round_down = 0x27f | 0x400;
+    const DWORD all_masked   = 0x27f,
+                no_inexact   = 0x27f & ~0x20u,
+                no_underflow = 0x27f & ~0x10u,
+                no_overflow  = 0x27f & ~0x08u,
+                no_zerodiv   = 0x27f & ~0x04u,
+                no_invalid   = 0x27f & ~0x01u,
+                round_down   = 0x27f | 0x400u,
+                round_up     = 0x27f | 0x800u,
+                round_chop   = 0x27f | 0xc00u;
 #endif
     _clearfp();
-    /* masked: the flags, the result (overflow: an infinity of its sign, underflow: a zero of its sign) */
+    /* masked: the flags, the result (overflow: infinity or DBL_MAX per rounding mode, underflow: zero of its sign) */
     CHECK(ex1(0x10, 2, 1.0, 2.5, all_masked, NULL) == 2.5 && (_statusfp() & _SW_INEXACT));
     _clearfp();
     double r = ex1m(0x11, 2, 1e300, -1e308, all_masked, NULL);
     CHECK(isinf(r) && r < 0 && (_statusfp() & (_SW_OVERFLOW | _SW_INEXACT)) == (_SW_OVERFLOW | _SW_INEXACT));
+    _clearfp();
+    CHECK(ex1(0x11, 2, 1e300,  1e308, round_chop, NULL) ==  DBL_MAX);
+    CHECK(ex1(0x11, 2, 1e300, -1e308, round_chop, NULL) == -DBL_MAX);
+    CHECK(ex1(0x11, 2, 1e300,  1e308, round_down, NULL) ==  DBL_MAX);
+    CHECK(isinf(ex1(0x11, 2, 1e300, -1e308, round_down, NULL)));
+    CHECK(ex1(0x11, 2, 1e300, -1e308, round_up,   NULL) == -DBL_MAX);
+    CHECK(isinf(ex1(0x11, 2, 1e300,  1e308, round_up,   NULL)));
     _clearfp();
     r = ex1(0x12, 2, 1e-300, -1e-310, all_masked, NULL);
     CHECK(r == 0.0 && signbit(r) && (_statusfp() & _SW_UNDERFLOW));
@@ -408,22 +443,87 @@ static void test_except1(void)
     _clearfp();
     CHECK(ex1(0x8, 3, 1.0, 9.0, all_masked, NULL) == 9.0 && (_statusfp() & _SW_INVALID));
     _clearfp();
-    /* unmasked: the exception, its argument points at the operation code << 5; no flag set */
+    /* H2: fpe == 0x18 (invalid + inexact) with all masked must NOT spuriously raise */
+    CHECK(ex1(0x18, 3, 1.0, 9.0, all_masked, NULL) == 9.0 && (_statusfp() & (_SW_INVALID | _SW_INEXACT)) == (_SW_INVALID | _SW_INEXACT));
+    _clearfp();
+
+    /* unmasked: H2 all compound flag combinations, M1 full _FPIEEE_RECORD + Result writeback, M2 cw restored before RaiseException */
     void *h = AddVectoredExceptionHandler(1, on_ex1);
-    ex1_code = 0;
-    CHECK(ex1(0x10, 5, 1.0, 3.0, no_inexact, NULL) == 3.0 && ex1_code == STATUS_FLOAT_INEXACT_RESULT && ex1_nparams == 1 && ex1_op == 5 << 5);
+    ex1_override_res = 0;
+
+    /* H2 + M1: fpe = 0x10 (inexact), op = 0x905 (tests 12-bit Operation > 0x7ff, previously truncated in WORD) */
+    ex1_code = 0; memset(&ex1_rec, 0, sizeof ex1_rec);
+    CHECK(ex1(0x10, 0x905, 1.5, 3.0, no_inexact, NULL) == 3.0);
+    CHECK(ex1_code == STATUS_FLOAT_INEXACT_RESULT && ex1_nparams == 1);
+    CHECK(ex1_rec.Operation == 0x905 && ex1_rec.RoundingMode == _FpRoundNearest);
+    CHECK(ex1_rec.Cause.Inexact && !ex1_rec.Cause.Overflow && ex1_rec.Enable.Inexact && ex1_rec.Status.Inexact);
+    CHECK(ex1_rec.Operand1.OperandValid && ex1_rec.Operand1.Format == _FpFormatFp64 && ex1_rec.Operand1.Value.Fp64Value == 1.5);
+    CHECK(!ex1_rec.Operand2.OperandValid);
+    CHECK(ex1_rec.Result.OperandValid && ex1_rec.Result.Format == _FpFormatFp64 && ex1_rec.Result.Value.Fp64Value == 3.0);
     _controlfp(_MCW_EM, _MCW_EM); _clearfp();
-    ex1_code = 0;
-    r = ex1(0x1, 6, 1.0, 4.0, no_overflow, NULL);
+
+    /* H2: fpe = 0x11 (overflow|inexact) with overflow unmasked, inexact masked -> MUST raise STATUS_FLOAT_OVERFLOW */
+    ex1_code = 0; memset(&ex1_rec, 0, sizeof ex1_rec);
+    r = ex1(0x11, 6, 2.5, 4.0, no_overflow, NULL);
     CHECK(r == 4.0 && ex1_code == STATUS_FLOAT_OVERFLOW && !(_statusfp() & _SW_OVERFLOW));
+    CHECK(ex1_rec.Cause.Overflow && !ex1_rec.Cause.Inexact && ex1_rec.Status.Overflow && ex1_rec.Status.Inexact);
     _controlfp(_MCW_EM, _MCW_EM); _clearfp();
+
+    /* H2: fpe = 0x11 (overflow|inexact) with overflow masked, inexact unmasked -> MUST raise STATUS_FLOAT_INEXACT_RESULT */
+    ex1_code = 0; memset(&ex1_rec, 0, sizeof ex1_rec);
+    r = ex1(0x11, 6, 2.5, 1e308, no_inexact, NULL);
+    CHECK(isinf(r) && r > 0 && ex1_code == STATUS_FLOAT_INEXACT_RESULT);
+    CHECK(ex1_rec.Cause.Inexact && !ex1_rec.Cause.Overflow && ex1_rec.Status.Overflow && ex1_rec.Status.Inexact);
+    _controlfp(_MCW_EM, _MCW_EM); _clearfp();
+
+    /* H2: fpe = 0x12 (underflow|inexact): unmasked underflow, then unmasked inexact */
+    ex1_code = 0;
+    CHECK(ex1(0x12, 7, 1e-300, -1e-310, no_underflow, NULL) == -1e-310 && ex1_code == STATUS_FLOAT_UNDERFLOW);
+    _controlfp(_MCW_EM, _MCW_EM); _clearfp();
+    ex1_code = 0;
+    r = ex1(0x12, 7, 1e-300, -1e-310, no_inexact, NULL);
+    CHECK(r == 0.0 && signbit(r) && ex1_code == STATUS_FLOAT_INEXACT_RESULT);
+    _controlfp(_MCW_EM, _MCW_EM); _clearfp();
+
+    /* H2: fpe = 0x14 (zerodiv|inexact): unmasked zerodiv, then unmasked inexact */
+    ex1_code = 0;
+    CHECK(ex1(0x14, 8, 0.0, 7.0, no_zerodiv, NULL) == 7.0 && ex1_code == STATUS_FLOAT_DIVIDE_BY_ZERO);
+    _controlfp(_MCW_EM, _MCW_EM); _clearfp();
+    ex1_code = 0;
+    CHECK(ex1(0x14, 8, 0.0, 7.0, no_inexact, NULL) == 7.0 && ex1_code == STATUS_FLOAT_INEXACT_RESULT);
+    _controlfp(_MCW_EM, _MCW_EM); _clearfp();
+
+    /* H2: fpe = 0x18 (invalid|inexact): unmasked invalid, then unmasked inexact */
+    ex1_code = 0;
+    CHECK(ex1(0x18, 9, -1.0, 9.0, no_invalid, NULL) == 9.0 && ex1_code == STATUS_FLOAT_INVALID_OPERATION);
+    _controlfp(_MCW_EM, _MCW_EM); _clearfp();
+    ex1_code = 0;
+    CHECK(ex1(0x18, 9, -1.0, 9.0, no_inexact, NULL) == 9.0 && ex1_code == STATUS_FLOAT_INEXACT_RESULT);
+    _controlfp(_MCW_EM, _MCW_EM); _clearfp();
+
+    /* M1 + M2: handler modifies rec->Result (read back on continue) AND sees cw ALREADY restored before RaiseException */
+    _controlfp(_RC_CHOP | _MCW_EM, _MCW_RC | _MCW_EM);   /* simulate math helper's internal temporary cw */
+    ex1_code = 0; ex1_cw_in_handler = 0; ex1_override_res = 1; ex1_new_res = 42.5;
+    r = ex1(0x11, 10, 3.25, 4.0, (no_overflow | (round_down & ~all_masked)), NULL);
+    ex1_override_res = 0;
+    CHECK(ex1_code == STATUS_FLOAT_OVERFLOW && r == 42.5);
+    CHECK((ex1_cw_in_handler & _MCW_RC) == _RC_DOWN && !(ex1_cw_in_handler & _EM_OVERFLOW));
+    CHECK(ex1_rec.RoundingMode == _FpRoundMinusInfinity);
+    _controlfp(_MCW_EM | _RC_NEAR, _MCW_EM | _MCW_RC); _clearfp();
+
     RemoveVectoredExceptionHandler(h);
-    /* the caller's word becomes the control word */
+    /* the caller's word becomes the control word (including x64 denormal control MCW_DN) */
     ex1(0x10, 2, 1.0, 1.0, round_down, NULL);
     CHECK((_controlfp(0, 0) & _MCW_RC) == _RC_DOWN && (_controlfp(0, 0) & (_MCW_EM & ~_EM_DENORMAL)) == (_MCW_EM & ~_EM_DENORMAL));
+#ifdef _WIN64
+    ex1(0x10, 2, 1.0, 1.0, dn_flush, NULL);
+    CHECK((_controlfp(0, 0) & _MCW_DN) == _DN_FLUSH);
+#endif
     ex1(0x10, 2, 1.0, 1.0, all_masked, NULL);
     CHECK((_controlfp(0, 0) & _MCW_RC) == _RC_NEAR);
-#ifndef _WIN64
+#ifdef _WIN64
+    CHECK((_controlfp(0, 0) & _MCW_DN) == _DN_SAVE);
+#else
     CHECK((_controlfp(0, 0) & _MCW_PC) == _PC_53);
 #endif
     _clearfp();
@@ -465,9 +565,16 @@ static void test_fenv(void)
     CHECK(_statusfp() == 0 && !p_fetestexcept(0x1f));
     CHECK(p_feraiseexcept(UFE_INVALID) == 0 && p_fetestexcept(UFE_INVALID));
     CHECK(p_feclearexcept(UFE_INVALID) == 0 && !p_fetestexcept(UFE_INVALID));
-    unsigned long env[2]; CHECK(p_fegetenv(env) == 0);
+    /* fegetenv / fegetexceptflag must write exactly 8 / 4 bytes on x64 too (sibling LP64 unsigned long bug) */
+    struct { fenv_t env; DWORD canary; } ev = { { 0, 0 }, 0xDEADBEEFu };
+    CHECK(p_fegetenv(&ev.env) == 0 && ev.canary == 0xDEADBEEFu);
     p_fesetround(UFE_DOWNWARD);
-    CHECK(p_fesetenv(env) == 0 && p_fegetround() == 0);
+    CHECK(p_fesetenv(&ev.env) == 0 && p_fegetround() == 0);
+    int (__cdecl *p_fegetexceptflag)(fexcept_t *, int) = (void *)GetProcAddress(u, "fegetexceptflag");
+    if (p_fegetexceptflag) {
+        struct { fexcept_t fl; DWORD canary; } ef = { 0, 0xCAFEBABEu };
+        CHECK(p_fegetexceptflag(&ef.fl, FE_ALL_EXCEPT) == 0 && ef.canary == 0xCAFEBABEu);
+    }
     /* an unmasked exception traps as a STATUS_FLOAT_* exception; the handler masks it and resumes
      * (bug: CONTEXT::MxCsr was overwritten by FltSave's on resume, so the fault repeated forever) */
     void *h = AddVectoredExceptionHandler(1, on_fpe);
