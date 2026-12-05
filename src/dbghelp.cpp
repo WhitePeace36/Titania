@@ -155,7 +155,7 @@ void load_symbols(module_info &mi)
     mi.loaded_syms = true;
     DWORD size = 0;
     const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)dir_data((void *)mi.base, 0, &size);
-    if (ed && (!mi.builtin || TT_64)) {
+    if (ed) {
         const uint8_t *b = (const uint8_t *)mi.base;
         const DWORD *funcs = (const DWORD *)(b + ed->AddressOfFunctions), *names = (const DWORD *)(b + ed->AddressOfNames);
         const WORD *ords = (const WORD *)(b + ed->AddressOfNameOrdinals);

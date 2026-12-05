@@ -311,11 +311,10 @@ static bool has_export_dir(const char *lname) { return base_dll_name(lname) != n
 #ifdef __x86_64__
 /* the DLLs whose Nt exports are system call stubs (syscall.cpp): TT_STUBS_*, -1 for the others */
 static int stub_set(const char *lname) { return !strcmp(lname, "ntdll") ? TT_STUBS_NTDLL : !strcmp(lname, "win32u") ? TT_STUBS_WIN32U : -1; }
-extern "C" char __executable_start[], etext[];   /* the Linux binary's code */
-static bool is_code(const void *fn) { return (const char *)fn >= __executable_start && (const char *)fn < etext; }
 #endif
 /* a return address inside Titania's own code (a registry call of Titania's, not the program's) */
 extern "C" char __executable_start[], etext[], _end[];
+static bool is_code(const void *fn) { return (const char *)fn >= __executable_start && (const char *)fn < etext; }
 bool tt_code_is_titania(const void *p)
 {
     return (const char *)p >= __executable_start && (const char *)p < etext;
@@ -347,9 +346,8 @@ static void scan_order(const char *lname, dir_scratch &sc, bool (*keep)(const ch
                 /* never the test hooks, also with TITANIA_TEST_HOOKS=1: the directory is the same in every process and in the
                  * system32 file (tt_builtin_image_file) */
                 if (e->name[0] == '#' || !e->fn || wine_internal_name(e->name) || !strncmp(e->name, "Titania", 7) || (keep && !keep(e->name))) continue;
-#ifdef __x86_64__
-                if (!is_code(e->fn)) continue;   /* a thunk cannot stand for data */
-#endif
+                /* a thunk cannot stand for data (exception: i386 Wow64Transition lives directly in .data) */
+                if (!is_code(e->fn) && (TT_64 || strcmp(e->name, "Wow64Transition"))) continue;
                 sc.ex[sc.n++] = e;
             }
         }
@@ -370,13 +368,15 @@ static void dir_sort(const tt_export **ex, size_t *pos, size_t n)
         }
 }
 
-/* the reserved directories: [base + LAZY_DIR_AT, base + LAZY_DIR_END), on x86-64 followed by the thunks up to
+/* the reserved directories: [base + LAZY_DIR_AT, base + LAZY_DIR_END), followed by the thunks up to
  * base + LAZY_END; built once */
-enum : uint32_t { LAZY_DIR_AT = 0x1000, LAZY_DIR_END = 0x100000, LAZY_THUNK = 32, LAZY_END = TT_64 ? 0x200000 : LAZY_DIR_END,
-                  LAZY_TABLE = TT_64 ? 0x80000 : 0, LAZY_DIR_MAX = 8 };
-/* table: x86-64's function pointers the thunks jump through (base + the image's last section) */
-struct lazy_dir { uint8_t *base; const char *lname; uint8_t *table; int state; };   /* state: 0 reserved, 1 building, 2 built */
+enum : uint32_t { LAZY_DIR_AT = 0x1000, LAZY_DIR_END = 0x100000, LAZY_THUNK = 32, LAZY_END = 0x200000,
+                  LAZY_TABLE = TT_64 ? 0x80000 : 0x40000, LAZY_RELOC = TT_64 ? 0 : 0x20000, LAZY_DIR_MAX = 8 };
+/* table: function pointers the thunks jump through (base + the image's last section) */
+struct lazy_dir { uint8_t *base; const char *lname; uint8_t *table; uint32_t reloc_rva, data_rva; int state; };   /* state: 0 reserved, 1 building, 2 built */
 static lazy_dir lazy_dirs[LAZY_DIR_MAX];
+extern "C" void *tt_instr_kued;       /* src/seh.cpp / src/seh32.cpp */
+extern "C" void tt_KiUserExceptionDispatcher(void);
 #ifdef __x86_64__
 /* ntdll's and win32u's system call stubs (base + LAZY_END, syscall.cpp), once their modules have them */
 static uint8_t *ntdll_stubs, *win32u_stubs;
@@ -385,11 +385,9 @@ static bool is_stub_base(const uint8_t *at) { return at == __atomic_load_n(&ntdl
 uint8_t *tt_ntdll_stubs(void) { return __atomic_load_n(&ntdll_stubs, __ATOMIC_ACQUIRE); }
 extern "C" { uintptr_t tt_raise_return_pc; uintptr_t tt_ntdll_fault_pc; uintptr_t tt_ntdll_userbp_pc; uintptr_t tt_ntdll_dbgbp_pc; }   /* src/seh.cpp, src/debugapi.cpp */
 extern "C" void *tt_instr_continue;   /* src/instrcb.cpp */
-extern "C" void *tt_instr_kued;       /* src/seh.cpp */
 extern "C" void *tt_instr_kuad;       /* src/instrcb.cpp */
 extern "C" void *tt_instr_ldr;        /* src/instrcb.cpp */
 extern "C" uint8_t *tt_instr_w32_stub_base;   /* src/instrcb.cpp */
-extern "C" void tt_KiUserExceptionDispatcher(void);
 extern "C" char tt_KiUserApcDispatcher[], tt_LdrInitializeThunk[];
 /* 14-byte plain, register/flag/XMM/memory-preserving prologue shared by all x64 base-DLL export thunks and
  * ntdll's nt_body entry thunks: hookable by 5/6/12/13/14-byte detours without relocating RIP-relative operands,
@@ -400,9 +398,23 @@ static const uint8_t nt_body_head[] = {
     0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00,       /* nop dword ptr [rax+0] */
     0x90,                                           /* nop (14 bytes through here) */
 };
+#else
+extern "C" uintptr_t tt_ntdll_userbp_pc32, tt_ntdll_dbgbp_pc32;   /* src/seh32.cpp */
+/* 14-byte plain, 80386-universal, register/flag/stack-preserving prologue shared by all i386 base-DLL export
+ * thunks and ntdll's nt_body entry thunks (starting with Win32 hotpatch mov edi, edi): hookable by 2/5/6/7/10/12/14-byte
+ * detours without touching FF 25 abs32 (jmp dword ptr [abs32]) into .data, relocated cleanly via .reloc. */
+static const uint8_t nt_body_head[] = {
+    0x8B, 0xFF,                                     /* mov edi, edi (Win32 hotpatch prologue) */
+    0x8B, 0xC0,                                     /* mov eax, eax */
+    0x8B, 0xC9,                                     /* mov ecx, ecx */
+    0x8B, 0xD2,                                     /* mov edx, edx */
+    0x8B, 0xDB,                                     /* mov ebx, ebx */
+    0x8B, 0xF6,                                     /* mov esi, esi */
+    0x90, 0x90,                                     /* nop; nop (14 bytes through here) */
+};
+#endif
 enum : uint32_t { NT_BODY_JMP = sizeof nt_body_head };
 static_assert(NT_BODY_JMP == 14 && NT_BODY_JMP + 6 <= LAZY_THUNK, "lazy export thunk fits its slot");
-#endif
 static int lazy_dir_count;
 static void *relay_wrap(void *target, const char *dll, const char *name, WORD ord);
 static bool relay_enabled(void);
@@ -422,18 +434,19 @@ static bool lazy_place(uint8_t *at, uint8_t *p, size_t span, int prot)
  * does not fit */
 #ifdef __x86_64__
 static uint32_t k32_body_rva(void);   /* kernel32's GetProcAddress body (layout_of) */
-static uint32_t nt_body_base_rva(void);   /* ntdll's in-image entry thunks page (layout_of) */
 #endif
+static uint32_t nt_body_base_rva(void);   /* ntdll's in-image entry thunks page (layout_of) */
 enum : uint32_t {
     NT_BODY_UTS_OFF    = 0x00,   /* RtlUserThreadStart */
     NT_BODY_TPW_OFF    = 0x20,   /* TppWorkerThread */
     NT_BODY_TPWAIT_OFF = 0x40,   /* TppWaiterpThread */
     NT_BODY_RET_OFF    = 0x60,   /* reserved for ntdll fault PC */
-    NT_BODY_KUED_OFF   = 0x80,   /* KiUserExceptionDispatcher (x64) */
+    NT_BODY_KUED_OFF   = 0x80,   /* KiUserExceptionDispatcher */
     NT_BODY_KUAD_OFF   = 0xA0,   /* KiUserApcDispatcher (x64) */
     NT_BODY_LDR_OFF    = 0xC0,   /* LdrInitializeThunk (x64) */
     NT_BODY_USERBP_OFF = 0xE0,   /* DbgUserBreakPoint (int3; ret) */
     NT_BODY_DBGBP_OFF  = 0x100,  /* DbgBreakPoint (int3; ret) */
+    NT_DATA_WOW64_OFF  = 0x10,   /* i386 ntdll!Wow64Transition pointer in .data page */
 };
 extern "C" void tt_RtlUserThreadStart(void);
 extern WINAPI DWORD tt_tp_worker_main(void *arg);
@@ -442,46 +455,57 @@ static uint8_t *nt_body, *nt_body_base;   /* ntdll's in-image entry thunks (RtlU
 void *tt_ntdll_rtl_user_thread_start(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_UTS_OFF : nullptr; }
 void *tt_ntdll_tpp_worker_thread(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_TPW_OFF : nullptr; }
 void *tt_ntdll_tpp_waiter_thread(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_TPWAIT_OFF : nullptr; }
-#ifdef __x86_64__
-/* Real Windows kernel32 -> NTDLL threadpool forwarders (src/threadpool.cpp TP_ALIAS): emitted as PE export
- * forwarder strings inside kernel32's .rdata export directory so GetProcAddress(kernel32, ...) resolves to the
- * exact same in-image ntdll thunk as GetProcAddress(ntdll, ...), matching Windows (kernelext test_tp_ntdll). */
-static const char *kernel32_ntdll_forwarder(const char *name)
+static const char *base_dll_forwarder(const char *lname, const char *name)
 {
-    static const struct { const char *k32, *fwd; } fwds[] = {
-        { "CloseThreadpool",                       "NTDLL.TpReleasePool" },
-        { "SetThreadpoolThreadMaximum",            "NTDLL.TpSetPoolMaxThreads" },
-        { "SubmitThreadpoolWork",                  "NTDLL.TpPostWork" },
-        { "WaitForThreadpoolWorkCallbacks",        "NTDLL.TpWaitForWork" },
-        { "CloseThreadpoolWork",                   "NTDLL.TpReleaseWork" },
-        { "SetThreadpoolTimer",                    "NTDLL.TpSetTimer" },
-        { "SetThreadpoolTimerEx",                  "NTDLL.TpSetTimerEx" },
-        { "IsThreadpoolTimerSet",                  "NTDLL.TpIsTimerSet" },
-        { "WaitForThreadpoolTimerCallbacks",       "NTDLL.TpWaitForTimer" },
-        { "CloseThreadpoolTimer",                  "NTDLL.TpReleaseTimer" },
-        { "SetThreadpoolWait",                     "NTDLL.TpSetWait" },
-        { "SetThreadpoolWaitEx",                   "NTDLL.TpSetWaitEx" },
-        { "WaitForThreadpoolWaitCallbacks",        "NTDLL.TpWaitForWait" },
-        { "CloseThreadpoolWait",                   "NTDLL.TpReleaseWait" },
-        { "CloseThreadpoolCleanupGroup",           "NTDLL.TpReleaseCleanupGroup" },
-        { "CloseThreadpoolCleanupGroupMembers",    "NTDLL.TpReleaseCleanupGroupMembers" },
-        { "StartThreadpoolIo",                     "NTDLL.TpStartAsyncIoOperation" },
-        { "CancelThreadpoolIo",                    "NTDLL.TpCancelAsyncIoOperation" },
-        { "WaitForThreadpoolIoCallbacks",          "NTDLL.TpWaitForIoCompletion" },
-        { "CloseThreadpoolIo",                     "NTDLL.TpReleaseIoCompletion" },
-        { "SetEventWhenCallbackReturns",           "NTDLL.TpCallbackSetEventOnCompletion" },
-        { "ReleaseSemaphoreWhenCallbackReturns",   "NTDLL.TpCallbackReleaseSemaphoreOnCompletion" },
-        { "ReleaseMutexWhenCallbackReturns",       "NTDLL.TpCallbackReleaseMutexOnCompletion" },
-        { "LeaveCriticalSectionWhenCallbackReturns","NTDLL.TpCallbackLeaveCriticalSectionOnCompletion" },
-        { "FreeLibraryWhenCallbackReturns",        "NTDLL.TpCallbackUnloadDllOnCompletion" },
-        { "DisassociateCurrentThreadFromCallback", "NTDLL.TpDisassociateCallback" },
-    };
-    for (const auto &e : fwds) if (!strcmp(name, e.k32)) return e.fwd;
+    if (!strcmp(lname, "kernel32")) {
+        /* Real Windows kernel32 -> NTDLL threadpool forwarders (src/threadpool.cpp TP_ALIAS): emitted as PE export
+         * forwarder strings inside kernel32's .rdata export directory so GetProcAddress(kernel32, ...) resolves to the
+         * exact same in-image ntdll thunk as GetProcAddress(ntdll, ...), matching Windows (kernelext test_tp_ntdll). */
+        static const struct { const char *sym, *fwd; } fwds[] = {
+            { "CloseThreadpool",                       "NTDLL.TpReleasePool" },
+            { "SetThreadpoolThreadMaximum",            "NTDLL.TpSetPoolMaxThreads" },
+            { "SubmitThreadpoolWork",                  "NTDLL.TpPostWork" },
+            { "WaitForThreadpoolWorkCallbacks",        "NTDLL.TpWaitForWork" },
+            { "CloseThreadpoolWork",                   "NTDLL.TpReleaseWork" },
+            { "SetThreadpoolTimer",                    "NTDLL.TpSetTimer" },
+            { "SetThreadpoolTimerEx",                  "NTDLL.TpSetTimerEx" },
+            { "IsThreadpoolTimerSet",                  "NTDLL.TpIsTimerSet" },
+            { "WaitForThreadpoolTimerCallbacks",       "NTDLL.TpWaitForTimer" },
+            { "CloseThreadpoolTimer",                  "NTDLL.TpReleaseTimer" },
+            { "SetThreadpoolWait",                     "NTDLL.TpSetWait" },
+            { "SetThreadpoolWaitEx",                   "NTDLL.TpSetWaitEx" },
+            { "WaitForThreadpoolWaitCallbacks",        "NTDLL.TpWaitForWait" },
+            { "CloseThreadpoolWait",                   "NTDLL.TpReleaseWait" },
+            { "CloseThreadpoolCleanupGroup",           "NTDLL.TpReleaseCleanupGroup" },
+            { "CloseThreadpoolCleanupGroupMembers",    "NTDLL.TpReleaseCleanupGroupMembers" },
+            { "StartThreadpoolIo",                     "NTDLL.TpStartAsyncIoOperation" },
+            { "CancelThreadpoolIo",                    "NTDLL.TpCancelAsyncIoOperation" },
+            { "WaitForThreadpoolIoCallbacks",          "NTDLL.TpWaitForIoCompletion" },
+            { "CloseThreadpoolIo",                     "NTDLL.TpReleaseIoCompletion" },
+            { "SetEventWhenCallbackReturns",           "NTDLL.TpCallbackSetEventOnCompletion" },
+            { "ReleaseSemaphoreWhenCallbackReturns",   "NTDLL.TpCallbackReleaseSemaphoreOnCompletion" },
+            { "ReleaseMutexWhenCallbackReturns",       "NTDLL.TpCallbackReleaseMutexOnCompletion" },
+            { "LeaveCriticalSectionWhenCallbackReturns","NTDLL.TpCallbackLeaveCriticalSectionOnCompletion" },
+            { "FreeLibraryWhenCallbackReturns",        "NTDLL.TpCallbackUnloadDllOnCompletion" },
+            { "DisassociateCurrentThreadFromCallback", "NTDLL.TpDisassociateCallback" },
+        };
+        for (const auto &e : fwds) if (!strcmp(name, e.sym)) return e.fwd;
+    } else if (!strcmp(lname, "user32")) {
+        /* Real Windows user32 -> NTDLL default window/dialog proc forwarders: keeps
+         * GetProcAddress(user32, "DefWindowProc*") == GetProcAddress(ntdll, "NtdllDefWindowProc_*"). */
+        static const struct { const char *sym, *fwd; } fwds[] = {
+            { "DefWindowProcA", "NTDLL.NtdllDefWindowProc_A" },
+            { "DefWindowProcW", "NTDLL.NtdllDefWindowProc_W" },
+            { "DefDlgProcA",    "NTDLL.NtdllDialogWndProc_A" },
+            { "DefDlgProcW",    "NTDLL.NtdllDialogWndProc_W" },
+        };
+        for (const auto &e : fwds) if (!strcmp(name, e.sym)) return e.fwd;
+    }
     return nullptr;
 }
-#endif
 static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, uint8_t *dir, size_t span, uint8_t *thunks,
-                          uint8_t *table, uint32_t table_rva, bool relay = false)
+                          uint8_t *table, uint32_t table_rva, bool relay = false, uint32_t image_base = 0,
+                          uint8_t *reloc = nullptr, uint32_t *reloc_used = nullptr, uint32_t data_rva = 0)
 {
     bool is_ntdll = !strcmp(lname, "ntdll");
     const char *nt_group = is_ntdll ? builtin_group(lname) : nullptr;
@@ -538,17 +562,20 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
 #ifdef __x86_64__
     const bool is_k32 = !strcmp(lname, "kernel32");
     const uint32_t body_rva = is_k32 ? k32_body_rva() : 0;
-    const uint32_t ntb_rva = is_ntdll ? nt_body_base_rva() : 0;
+#else
+    const bool is_w32 = !strcmp(lname, "win32u");
+    (void)stubs;
 #endif
+    (void)base;
+    const uint32_t ntb_rva = is_ntdll ? nt_body_base_rva() : 0;
     size_t strings = strlen(lname) + 5;
     for (size_t i = 0; i < n; i++) {
         strings += strlen(sc.ex[i]->name) + 1;
-#ifdef __x86_64__
-        if (is_k32) if (const char *fwd = kernel32_ntdll_forwarder(sc.ex[i]->name)) strings += strlen(fwd) + 1;
-#endif
+        if (const char *fwd = base_dll_forwarder(lname, sc.ex[i]->name)) strings += strlen(fwd) + 1;
     }
+    constexpr size_t PTR = sizeof(void *);
     uint32_t funcs = at + sizeof(IMAGE_EXPORT_DIRECTORY), names = funcs + 4 * (uint32_t)n, ords = names + 4 * (uint32_t)n, str = ords + 2 * (uint32_t)n;
-    bool ok = n && str - at + strings <= span && (!TT_64 || (n * LAZY_THUNK <= LAZY_END - LAZY_DIR_END && n * 8 <= LAZY_TABLE));
+    bool ok = n && str - at + strings <= span && n * LAZY_THUNK <= LAZY_END - LAZY_DIR_END && n * PTR <= LAZY_TABLE;
     if (n && !ok) tt_log("%s.dll: export directory of %zu names does not fit its reservation\n", lname, n);
     if (ok) {
         IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)dir;
@@ -556,61 +583,141 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
         ed->AddressOfFunctions = funcs; ed->AddressOfNames = names; ed->AddressOfNameOrdinals = ords;
         size_t so = str - at, l = strlen(lname);
         memcpy(dir + so, lname, l); memcpy(dir + so + l, ".dll", 5); so += l + 5;
+#ifndef __x86_64__
+        uint32_t cur_page = 0, blk_off = 0, roff = 0;
+        bool reloc_ok = true;
+        auto reloc_flush = [&]() {
+            if (!reloc || !cur_page) return;
+            if ((roff - blk_off) & 2u) {
+                if (roff + 2u > LAZY_RELOC) { reloc_ok = false; cur_page = 0; return; }
+                uint16_t pad = 0;
+                memcpy(reloc + roff, &pad, 2);
+                roff += 2u;
+            }
+            uint32_t bsz = roff - blk_off;
+            memcpy(reloc + blk_off + 4u, &bsz, 4);
+            cur_page = 0;
+        };
+        auto reloc_add = [&](uint32_t rva) {
+            if (!reloc || !reloc_ok) return;
+            uint32_t page = rva & ~0xFFFu;
+            uint16_t entry = (uint16_t)(0x3000u | (rva & 0xFFFu));   /* IMAGE_REL_BASED_HIGHLOW */
+            if (page != cur_page) {
+                reloc_flush();
+                if (!reloc_ok || roff + 12u > LAZY_RELOC) { reloc_ok = false; return; }
+                blk_off = roff; cur_page = page;
+                uint32_t zero = 0;
+                memcpy(reloc + roff, &page, 4);
+                memcpy(reloc + roff + 4u, &zero, 4);
+                roff += 8u;
+            }
+            if (roff + 2u > LAZY_RELOC) { reloc_ok = false; return; }
+            memcpy(reloc + roff, &entry, 2);
+            roff += 2u;
+        };
+#else
+        (void)image_base; (void)reloc; (void)reloc_used; (void)data_rva;
+#endif
         for (size_t i = 0; i < n; i++) {
             uint32_t name_rva = at + (uint32_t)so, f;
-            size_t nl = strlen(sc.ex[i]->name) + 1;
-            memcpy(dir + so, sc.ex[i]->name, nl);
+            const char *en = sc.ex[i]->name;
+            size_t nl = strlen(en) + 1;
+            memcpy(dir + so, en, nl);
             so += nl;
             uint16_t ord = (uint16_t)i;
             void *fn = sc.ex[i]->fn;
-#ifdef __x86_64__
-            const char *fwd = is_k32 ? kernel32_ntdll_forwarder(sc.ex[i]->name) : nullptr;
+            const char *fwd = base_dll_forwarder(lname, en);
             if (fwd) {
                 memset(thunks + i * LAZY_THUNK, 0xCC, LAZY_THUNK);
                 f = at + (uint32_t)so;
                 size_t fl = strlen(fwd) + 1;
                 memcpy(dir + so, fwd, fl);
                 so += fl;
+#ifndef __x86_64__
+            } else if ((is_ntdll || is_w32) && !strcmp(en, "Wow64Transition")) {
+                memset(thunks + i * LAZY_THUNK, 0xCC, LAZY_THUNK);
+                f = is_ntdll ? (data_rva + NT_DATA_WOW64_OFF) : data_rva;
+#endif
             } else {
-                /* 14-byte plain hook-safe prologue + jmp [rip + disp] and int3 padding (32 bytes per export):
-                 * thunk i jumps through table entry i (code bytes do not depend on image base or function addresses,
-                 * so memory, \KnownDlls, and system32 disk image match byte-for-byte). */
-                uint8_t jmp[LAZY_THUNK];
-                memset(jmp, 0xCC, sizeof jmp);
-                memcpy(jmp, nt_body_head, NT_BODY_JMP);
-                jmp[NT_BODY_JMP] = 0xFF; jmp[NT_BODY_JMP + 1] = 0x25;
-                int32_t disp = (int32_t)((int64_t)table_rva + 8 * (int64_t)i - (LAZY_DIR_END + (int64_t)i * LAZY_THUNK + NT_BODY_JMP + 6));
-                memcpy(jmp + NT_BODY_JMP + 2, &disp, 4);
-                memcpy(thunks + i * LAZY_THUNK, jmp, LAZY_THUNK);
                 if (table) {
                     /* TITANIA_RELAY=1 (built at load by builtin_module): a program that walks the directory by hand (a
                      * protector resolving kernel32 and ntdll itself) calls through the relay as GetProcAddress's do */
-                    void *to = relay ? relay_wrap(fn, label, sc.ex[i]->name, 0) : fn;
-                    memcpy(table + 8 * i, &to, 8);
+                    void *to = relay ? relay_wrap(fn, label, en, 0) : fn;
+                    memcpy(table + PTR * i, &to, PTR);
                 }
                 f = LAZY_DIR_END + (uint32_t)(i * LAZY_THUNK);
-                int sn = stubs ? tt_syscall_stub_index(stub_set(lname), sc.ex[i]->name) : -1;
-                if (sn >= 0) f = LAZY_END + 32u * (uint32_t)sn;   /* the system call stub, the address GetProcAddress gives */
-                if (body_rva && !strcmp(sc.ex[i]->name, "GetProcAddress")) f = body_rva;   /* kernel32's in-image body */
+                bool has_special = false;
+#ifdef __x86_64__
+                int sn = stubs ? tt_syscall_stub_index(stub_set(lname), en) : -1;
+                if (sn >= 0) { f = LAZY_END + 32u * (uint32_t)sn; has_special = true; }   /* the system call stub, the address GetProcAddress gives */
+                if (body_rva && !strcmp(en, "GetProcAddress")) { f = body_rva; has_special = true; }   /* kernel32's in-image body */
+#endif
                 if (ntb_rva) {
-                    const char *en = sc.ex[i]->name;
-                    if (!strcmp(en, "RtlUserThreadStart")) f = ntb_rva + NT_BODY_UTS_OFF;
-                    else if (!strcmp(en, "KiUserExceptionDispatcher")) f = ntb_rva + NT_BODY_KUED_OFF;
-                    else if (!strcmp(en, "KiUserApcDispatcher")) f = ntb_rva + NT_BODY_KUAD_OFF;
-                    else if (!strcmp(en, "LdrInitializeThunk")) f = ntb_rva + NT_BODY_LDR_OFF;
-                    else if (!strcmp(en, "DbgUserBreakPoint")) f = ntb_rva + NT_BODY_USERBP_OFF;
-                    else if (!strcmp(en, "DbgBreakPoint")) f = ntb_rva + NT_BODY_DBGBP_OFF;
+                    if (!strcmp(en, "RtlUserThreadStart")) { f = ntb_rva + NT_BODY_UTS_OFF; has_special = true; }
+                    else if (!strcmp(en, "KiUserExceptionDispatcher")) { f = ntb_rva + NT_BODY_KUED_OFF; has_special = true; }
+#ifdef __x86_64__
+                    else if (!strcmp(en, "KiUserApcDispatcher")) { f = ntb_rva + NT_BODY_KUAD_OFF; has_special = true; }
+                    else if (!strcmp(en, "LdrInitializeThunk")) { f = ntb_rva + NT_BODY_LDR_OFF; has_special = true; }
+#endif
+                    else if (!strcmp(en, "DbgUserBreakPoint")) { f = ntb_rva + NT_BODY_USERBP_OFF; has_special = true; }
+                    else if (!strcmp(en, "DbgBreakPoint")) { f = ntb_rva + NT_BODY_DBGBP_OFF; has_special = true; }
+                }
+                /* Real Windows ntdll aliases Zw* directly to the exact same EAT RVA as Nt*. Since exports are sorted
+                 * alphabetically ('N' < 'Z'), Nt* is already in sc.ex[0..i-1] and its RVA is already in dir. */
+                if (!has_special && is_ntdll && en[0] == 'Z' && en[1] == 'w' && en[2] >= 'A' && en[2] <= 'Z') {
+                    size_t lo = 0, hi = i;
+                    while (lo < hi) {
+                        size_t mid = (lo + hi) / 2;
+                        const char *m = sc.ex[mid]->name;
+                        int c = m[0] != 'N' ? (int)(unsigned char)m[0] - 'N'
+                              : m[1] != 't' ? (int)(unsigned char)m[1] - 't'
+                              : strcmp(m + 2, en + 2);
+                        if (!c) {
+                            if (sc.ex[mid]->fn == fn) {
+                                memcpy(&f, dir + (funcs - at) + 4 * mid, 4);
+                                has_special = true;
+                            }
+                            break;
+                        }
+                        if (c < 0) lo = mid + 1; else hi = mid;
+                    }
+                }
+                if (has_special) {
+                    memset(thunks + i * LAZY_THUNK, 0xCC, LAZY_THUNK);
+                } else {
+                    /* 14-byte plain hook-safe prologue + jmp [rip+disp] (x64) / jmp dword ptr [abs32] (i386) and int3
+                     * padding (32 bytes per export): thunk i jumps through table entry i. */
+                    uint8_t jmp[LAZY_THUNK];
+                    memset(jmp, 0xCC, sizeof jmp);
+                    memcpy(jmp, nt_body_head, NT_BODY_JMP);
+                    jmp[NT_BODY_JMP] = 0xFF; jmp[NT_BODY_JMP + 1] = 0x25;
+#ifdef __x86_64__
+                    int32_t disp = (int32_t)((int64_t)table_rva + 8 * (int64_t)i - (LAZY_DIR_END + (int64_t)i * LAZY_THUNK + NT_BODY_JMP + 6));
+                    memcpy(jmp + NT_BODY_JMP + 2, &disp, 4);
+#else
+                    uint32_t thunk_rva = LAZY_DIR_END + (uint32_t)(i * LAZY_THUNK);
+                    uint32_t abs_slot = image_base + table_rva + 4u * (uint32_t)i;
+                    memcpy(jmp + NT_BODY_JMP + 2, &abs_slot, 4);
+                    reloc_add(thunk_rva + NT_BODY_JMP + 2);
+#endif
+                    memcpy(thunks + i * LAZY_THUNK, jmp, LAZY_THUNK);
                 }
             }
-#else
-            (void)thunks; (void)table; (void)table_rva; (void)stubs;
-            if (is_ntdll && !strcmp(sc.ex[i]->name, "RtlUserThreadStart")) f = (uint32_t)LAZY_END + (uint32_t)NT_BODY_UTS_OFF;
-            else f = (uint32_t)(uintptr_t)fn - (uint32_t)(uintptr_t)base;   /* base + RVA wraps around to the function */
-#endif
             memcpy(dir + (funcs - at) + 4 * i, &f, 4);
             memcpy(dir + (names - at) + 4 * i, &name_rva, 4);
             memcpy(dir + (ords - at) + 2 * i, &ord, 2);
         }
+#ifndef __x86_64__
+        if (ntb_rva) {
+            reloc_add(ntb_rva + NT_BODY_UTS_OFF + NT_BODY_JMP + 2);
+            reloc_add(ntb_rva + NT_BODY_TPW_OFF + NT_BODY_JMP + 2);
+            reloc_add(ntb_rva + NT_BODY_TPWAIT_OFF + NT_BODY_JMP + 2);
+            reloc_add(ntb_rva + NT_BODY_KUED_OFF + NT_BODY_JMP + 2);
+        }
+        reloc_flush();
+        if (!reloc_ok) ok = false;
+        if (reloc_used) *reloc_used = ok ? roff : 0;
+#endif
     }
     munmap(mem, scratch);
     return ok;
@@ -618,21 +725,29 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
 static void lazy_dir_build(lazy_dir &d, bool relay = false)
 {
     size_t span = LAZY_DIR_END - LAZY_DIR_AT, tspan = LAZY_END - LAZY_DIR_END;
-    uint8_t *dir = scratch_map(span), *thunks = TT_64 ? scratch_map(tspan) : NULL, *table = TT_64 ? scratch_map(LAZY_TABLE) : NULL;
+    uint8_t *dir = scratch_map(span), *thunks = scratch_map(tspan), *table = scratch_map(LAZY_TABLE);
+    uint8_t *reloc = LAZY_RELOC != 0 ? scratch_map(LAZY_RELOC) : NULL;
     bool stubs = false;
 #ifdef __x86_64__
     stubs = is_stub_base(d.base + LAZY_END);
 #endif
-    bool ok = dir && (!TT_64 || (thunks && table)) &&
-              lazy_dir_fill(d.lname, d.base, stubs, dir, span, thunks, table, (uint32_t)(d.table - d.base), relay);
+    bool ok = dir && thunks && table && (LAZY_RELOC == 0 || reloc) &&
+              lazy_dir_fill(d.lname, d.base, stubs, dir, span, thunks, table, (uint32_t)(d.table - d.base),
+                            relay, (uint32_t)(uintptr_t)d.base, reloc, nullptr, d.data_rva);
     /* the table, then the thunks: whoever reads an RVA finds its thunk in place, and the thunk its function */
-    if (ok && TT_64) { ok = lazy_place(d.table, table, LAZY_TABLE, PROT_READ); table = NULL; }
-    if (ok && TT_64) { ok = lazy_place(d.base + LAZY_DIR_END, thunks, tspan, PROT_READ | PROT_EXEC); thunks = NULL; }
+    if (ok) { ok = lazy_place(d.table, table, LAZY_TABLE, PROT_READ); table = NULL; }
+    if (ok && LAZY_RELOC != 0) { ok = lazy_place(d.base + d.reloc_rva, reloc, LAZY_RELOC, PROT_READ); reloc = NULL; }
+    if (ok) { ok = lazy_place(d.base + LAZY_DIR_END, thunks, tspan, PROT_READ | PROT_EXEC); thunks = NULL; }
     if (!ok && dir) memset(dir, 0, span);   /* an empty directory */
     if (!dir || !lazy_place(d.base + LAZY_DIR_AT, dir, span, PROT_READ)) mprotect(d.base + LAZY_DIR_AT, span, PROT_READ);
     if (thunks) munmap(thunks, tspan);
     if (table) munmap(table, LAZY_TABLE);
-    if (TT_64 && !ok) { mprotect(d.base + LAZY_DIR_END, tspan, PROT_READ); mprotect(d.table, LAZY_TABLE, PROT_READ); }
+    if (reloc) munmap(reloc, LAZY_RELOC);
+    if (!ok) {
+        mprotect(d.base + LAZY_DIR_END, tspan, PROT_READ);
+        mprotect(d.table, LAZY_TABLE, PROT_READ);
+        if (LAZY_RELOC != 0) mprotect(d.base + d.reloc_rva, LAZY_RELOC, PROT_READ);
+    }
 }
 static void lazy_dir_ensure(lazy_dir &d, bool relay = false)
 {
@@ -665,9 +780,11 @@ extern "C" bool tt_lazy_export_dir(const void *addr, size_t len)
         lazy_dir &d = lazy_dirs[i];
         uintptr_t dir_lo = (uintptr_t)d.base + LAZY_DIR_AT, dir_hi = (uintptr_t)d.base + LAZY_END;
         uintptr_t tbl_lo = (uintptr_t)d.table, tbl_hi = tbl_lo + LAZY_TABLE;
+        uintptr_t rel_lo = (uintptr_t)d.base + d.reloc_rva, rel_hi = rel_lo + LAZY_RELOC;
         bool in_dir = a < dir_hi && e > dir_lo;
-        bool in_table = TT_64 && a < tbl_hi && e > tbl_lo;
-        if (!in_dir && !in_table) continue;
+        bool in_table = a < tbl_hi && e > tbl_lo;
+        bool in_reloc = LAZY_RELOC != 0 && d.reloc_rva && a < rel_hi && e > rel_lo;
+        if (!in_dir && !in_table && !in_reloc) continue;
         if (__atomic_load_n(&d.state, __ATOMIC_ACQUIRE) == 2) continue;   /* built: a fault there is a real one (a write) */
         lazy_dir_ensure(d, false);
         hit = true;
@@ -714,15 +831,15 @@ static std::vector<uint8_t> builtin_rsrc_build(const char *lname, uint32_t rsrc_
     return rs;
 }
 
-/* The layout of a builtin's image, the same in memory and in its system32 file (tt_builtin_image_file). Headers only;
- * the base DLLs (ntdll, kernel32, kernelbase, win32u, user32): .rdata over the export directory, on x86-64 .text over
- * the thunks, then ntdll's/win32u's system call stubs or kernelbase's RaiseException page or ntdll/kernel32 body pages,
- * then .rsrc (RT_VERSION + RT_MESSAGETABLE), then .data with the pointer pages and table the thunks jump through;
- * x86: .rdata, optional .text (kernelbase RaiseException / ntdll nt_body), then .rsrc. */
+/* The layout of a builtin's image, the same in memory and in its system32/SysWOW64 file (tt_builtin_image_file).
+ * Headers only for non-base builtins; the 5 base DLLs (ntdll, kernel32, kernelbase, win32u, user32): .rdata over
+ * the export directory, .text over the export thunks plus optional syscall stubs / kernelbase RaiseException /
+ * ntdll/kernel32 body pages, .rsrc (RT_VERSION + RT_MESSAGETABLE), .reloc (i386 HIGHLOW fixups for .text thunks),
+ * then .data with the pointer pages and function table the thunks jump through. */
 struct builtin_layout {
     size_t size;
-    bool dir, stubs, raise, body, nt_body;
-    uint32_t raise_rva, body_rva, nt_body_rva, rsrc_rva, rsrc_size, rsrc_span, data_rva, table_rva;
+    bool dir, stubs, raise, body, nt_body, w32_data;
+    uint32_t raise_rva, body_rva, nt_body_rva, rsrc_rva, rsrc_size, rsrc_span, reloc_rva, data_rva, table_rva;
 };
 static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_size = 0)
 {
@@ -735,12 +852,14 @@ static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_
     extern bool tt_syscall_stubs_active(void);
     L.stubs = L.dir && stub_set(lname) >= 0 && tt_syscall_stubs_active();
     if (L.stubs) L.size += tt_syscall_stub_span(stub_set(lname));
+#else
+    L.w32_data = L.dir && !strcmp(lname, "win32u");
 #endif
     if (L.raise) { L.raise_rva = (uint32_t)L.size; L.size += 0x1000; }
-    /* ntdll's in-image entry thunks (code page in .text; x64 pointer page lives at start of .data after .rsrc) */
+    /* ntdll's in-image entry thunks (code page in .text; pointer page lives at start of .data) */
     if (L.nt_body) { L.nt_body_rva = (uint32_t)L.size; L.size += 0x1000; }
 #ifdef __x86_64__
-    /* kernel32's GetProcAddress body (code page in .text; pointer page lives at start of .data after .rsrc) */
+    /* kernel32's GetProcAddress body (code page in .text; pointer page lives at start of .data) */
     L.body = L.dir && !strcmp(lname, "kernel32");
     if (L.body) { L.body_rva = (uint32_t)L.size; L.size += 0x1000; }
 #endif
@@ -749,10 +868,12 @@ static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_
         L.rsrc_size = rsrc_size;
         L.rsrc_span = (rsrc_size + 0xFFFu) & ~0xFFFu;
         L.size += L.rsrc_span;
-    }
-    if (L.dir && TT_64) {
+        if (LAZY_RELOC != 0) {
+            L.reloc_rva = (uint32_t)L.size;
+            L.size += LAZY_RELOC;
+        }
         L.data_rva = (uint32_t)L.size;
-        L.table_rva = L.data_rva + ((L.body || L.nt_body) ? 0x1000u : 0u);
+        L.table_rva = L.data_rva + ((L.body || L.nt_body || L.w32_data) ? 0x1000u : 0u);
         L.size = (size_t)L.table_rva + LAZY_TABLE;
     }
     return L;
@@ -813,14 +934,28 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
     at[NT_BODY_USERBP_OFF] = 0xCC; at[NT_BODY_USERBP_OFF + 1] = 0xC3;   /* int3; ret */
     at[NT_BODY_DBGBP_OFF]  = 0xCC; at[NT_BODY_DBGBP_OFF + 1]  = 0xC3;   /* int3; ret */
 }
-static uint32_t nt_body_base_rva(void) { return layout_of("ntdll", true).nt_body_rva; }
 #else
-static void nt_body_ret_code32(uint8_t *at)
+static_assert(NT_BODY_JMP + 6 <= NT_BODY_TPW_OFF - NT_BODY_UTS_OFF, "nt_body thunk fits its slot");
+static void nt_body_code32(uint8_t *at, uint32_t image_base, uint32_t ptr_rva)
 {
-    static const uint8_t code[] = { 0x55, 0x89, 0xE5, 0xC9, 0xC2, 0x10, 0x00 };   /* push ebp; mov ebp,esp; leave; ret $16 */
-    memcpy(at + NT_BODY_RET_OFF, code, sizeof code);
+    memset(at, 0xCC, 0x1000);
+    auto emit = [&](uint32_t off, uint32_t slot_off) {
+        memcpy(at + off, nt_body_head, NT_BODY_JMP);
+        at[off + NT_BODY_JMP] = 0xFF; at[off + NT_BODY_JMP + 1] = 0x25;
+        uint32_t abs_slot = image_base + ptr_rva + slot_off;
+        memcpy(at + off + NT_BODY_JMP + 2, &abs_slot, 4);
+    };
+    emit(NT_BODY_UTS_OFF, 0x00);
+    emit(NT_BODY_TPW_OFF, 0x04);
+    emit(NT_BODY_TPWAIT_OFF, 0x08);
+    static const uint8_t ret_code[] = { 0x55, 0x89, 0xE5, 0xC9, 0xC2, 0x10, 0x00 };   /* push ebp; mov ebp,esp; leave; ret $16 */
+    memcpy(at + NT_BODY_RET_OFF, ret_code, sizeof ret_code);
+    emit(NT_BODY_KUED_OFF, 0x0C);
+    at[NT_BODY_USERBP_OFF] = 0xCC; at[NT_BODY_USERBP_OFF + 1] = 0xC3;   /* int3; ret */
+    at[NT_BODY_DBGBP_OFF]  = 0xCC; at[NT_BODY_DBGBP_OFF + 1]  = 0xC3;   /* int3; ret */
 }
 #endif
+static uint32_t nt_body_base_rva(void) { return layout_of("ntdll", true).nt_body_rva; }
 /* the headers of a builtin image into the zeroed page b. Every section's file data lies at its RVA (PointerToRawData ==
  * VirtualAddress), so the system32 file is the image as memory has it; the table is zeros on disk (no raw data). */
 static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_base)
@@ -844,14 +979,16 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
     /* .rdata over the directory, code over the thunks and pages after (RtlImageRvaToSection, "is it in an executable
      * section" checks on an export resolved by hand) */
     add(".rdata", LAZY_DIR_AT, LAZY_DIR_END - LAZY_DIR_AT, LAZY_DIR_END - LAZY_DIR_AT, 0x40000040 /* initialized data, read */, true);
-    nt->OptionalHeader.SizeOfInitializedData = LAZY_DIR_END - LAZY_DIR_AT + L.rsrc_span;
-    uint32_t code_at = TT_64 ? LAZY_DIR_END : (L.raise ? L.raise_rva : L.nt_body_rva);
-    uint32_t code_end = TT_64 ? L.rsrc_rva : (code_at + 0x1000);
-    if (TT_64 || L.raise || L.nt_body) {
-        add(".text", code_at, code_end - code_at, code_end - code_at, 0x60000020 /* code, execute, read */, true);
-        nt->OptionalHeader.BaseOfCode = code_at; nt->OptionalHeader.SizeOfCode = code_end - code_at;
-    }
+    nt->OptionalHeader.SizeOfInitializedData = LAZY_DIR_END - LAZY_DIR_AT + L.rsrc_span + (L.reloc_rva ? LAZY_RELOC : 0u);
+    uint32_t code_at = LAZY_DIR_END;
+    uint32_t code_end = L.rsrc_rva;
+    add(".text", code_at, code_end - code_at, code_end - code_at, 0x60000020 /* code, execute, read */, true);
+    nt->OptionalHeader.BaseOfCode = code_at; nt->OptionalHeader.SizeOfCode = code_end - code_at;
+#ifndef __x86_64__
+    nt->OptionalHeader.BaseOfData = L.data_rva;
+#endif
     if (L.rsrc_span) add(".rsrc", L.rsrc_rva, L.rsrc_size, L.rsrc_span, 0x40000040 /* initialized data, read */, true);
+    if (L.reloc_rva) add(".reloc", L.reloc_rva, LAZY_RELOC, LAZY_RELOC, 0x42000040 /* initialized data, discardable, read */, true);
     if (L.data_rva) add(".data", L.data_rva, L.table_rva + LAZY_TABLE - L.data_rva, 0, 0x40000040, false);
     nt->OptionalHeader.NumberOfRvaAndSizes = 16;
     nt->OptionalHeader.DataDirectory[DIR_EXPORT].VirtualAddress = LAZY_DIR_AT;
@@ -860,8 +997,12 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
         nt->OptionalHeader.DataDirectory[DIR_RESOURCE].VirtualAddress = L.rsrc_rva;
         nt->OptionalHeader.DataDirectory[DIR_RESOURCE].Size = L.rsrc_size;
     }
+    if (L.reloc_rva) {
+        nt->OptionalHeader.DataDirectory[DIR_BASERELOC].VirtualAddress = L.reloc_rva;
+        nt->OptionalHeader.DataDirectory[DIR_BASERELOC].Size = LAZY_RELOC;
+    }
 }
-/* the code of the page after kernelbase's thunks (x86: its directory): where RaiseException raises from */
+/* the code of the page after kernelbase's thunks: where RaiseException raises from */
 static void raise_page_code(uint8_t *at)
 {
     memset(at, 0xCC, 0x1000);
@@ -875,10 +1016,9 @@ static void raise_page_code(uint8_t *at)
 /* The system32 (x86: SysWOW64) file of a builtin of this architecture (src/builtin_programs.cpp writes it): the
  * module's image as memory has it, headers and sections at their RVAs, ImageBase the usual preferred one. Programs
  * read a system DLL from disk: protectors take ntdll's system call numbers from its file when they find no Wine
- * (AION 2's), integrity checks compare disk and memory. On x86-64 the headers, the directory, the thunks, ntdll's
- * stubs, .rsrc and kernelbase's page are byte for byte what memory has; the thunks' table (.data) is zeros on disk, as a
- * DLL's IAT. Gap: a 32-bit directory's RVAs lead to the functions themselves (outside the image) and differ per
- * process, so a 32-bit file has an empty directory. Other builtins: their header page. */
+ * (AION 2's), integrity checks compare disk and memory. On both x86-64 and i386 the headers, export directory,
+ * .text thunks (relocated via .reloc on i386), ntdll's stubs/body, .rsrc and kernelbase's page match memory;
+ * the thunks' table (.data) is zeros on disk, as a DLL's IAT. Other builtins: their header page. */
 bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
 {
     if (!strcmp(lname, "win32u")) tt_win32u_init();
@@ -890,24 +1030,27 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
     }
     size_t fsize = !L.dir ? 0x1000 : L.data_rva ? L.data_rva : L.size;
     out.assign(fsize, 0);
-    builtin_headers(out.data(), L, TT_64 ? 0x180000000ull : 0x10000000ull);
+    const uint64_t image_base = TT_64 ? 0x180000000ull : 0x10000000ull;
+    builtin_headers(out.data(), L, image_base);
     if (!L.dir) return true;
-#ifdef __x86_64__
     uint8_t *b = out.data();
-    if (!lazy_dir_fill(lname, nullptr, L.stubs, b + LAZY_DIR_AT, LAZY_DIR_END - LAZY_DIR_AT, b + LAZY_DIR_END, nullptr, L.table_rva)) {
+    uint32_t reloc_bytes = 0;
+    if (!lazy_dir_fill(lname, nullptr, L.stubs, b + LAZY_DIR_AT, LAZY_DIR_END - LAZY_DIR_AT, b + LAZY_DIR_END, nullptr,
+                       L.table_rva, false, (uint32_t)image_base, L.reloc_rva ? b + L.reloc_rva : nullptr, &reloc_bytes, L.data_rva)) {
         memset(b + LAZY_DIR_AT, 0, LAZY_END - LAZY_DIR_AT);   /* an empty directory, as memory has then */
+        if (L.reloc_rva) memset(b + L.reloc_rva, 0, LAZY_RELOC);
+        reloc_bytes = 0;
     }
+#ifdef __x86_64__
     if (L.stubs) tt_syscall_write_stubs(stub_set(lname), b + LAZY_END);
     if (L.nt_body) nt_body_code(b + L.nt_body_rva, L.nt_body_rva, L.data_rva);
     if (L.body) k32_body_code(b + L.body_rva, L.body_rva, L.data_rva);
 #else
-    if (L.nt_body) {
-        memset(out.data() + L.nt_body_rva, 0xCC, 0x1000);
-        nt_body_ret_code32(out.data() + L.nt_body_rva);
-    }
+    (void)reloc_bytes;
+    if (L.nt_body) nt_body_code32(b + L.nt_body_rva, (uint32_t)image_base, L.data_rva);
 #endif
-    if (L.raise) raise_page_code(out.data() + L.raise_rva);
-    if (!rsrc.empty()) memcpy(out.data() + L.rsrc_rva, rsrc.data(), rsrc.size());
+    if (L.raise) raise_page_code(b + L.raise_rva);
+    if (!rsrc.empty()) memcpy(b + L.rsrc_rva, rsrc.data(), rsrc.size());
     return true;
 }
 
@@ -983,12 +1126,11 @@ int tt_builtin_image_view_fill(uint8_t *base, size_t size)
 {
     extern bool tt_builtin_image_header(const uint8_t *b, size_t n);   /* builtin_programs.cpp */
     if (size < 0x1000 || !tt_builtin_image_header(base, size)) return 0;
-#ifdef __x86_64__
     const IMAGE_NT_HEADERS_N *nt = (const IMAGE_NT_HEADERS_N *)(const void *)(base + 0x40);
     if (nt->FileHeader.Machine != PE_MACHINE || nt->OptionalHeader.Magic != PE_MAGIC) return 0;   /* the loader refuses it */
     if (nt->OptionalHeader.NumberOfRvaAndSizes <= DIR_EXPORT || !nt->OptionalHeader.DataDirectory[DIR_EXPORT].VirtualAddress)
         return 0;   /* a header page: no thunks */
-    /* a builtin's file: a "Name" of ntdll, kernel32 or kernelbase and a table (.data without file data). Anything else
+    /* a builtin's file: a "Name" of a base DLL and a table (.data without file data). Anything else
      * with such a bare DOS header (programs and tests write minimal PE files too) is no business of this */
     size_t sec_at = 0x40 + 24 + nt->FileHeader.SizeOfOptionalHeader;
     if (sec_at + 40ull * nt->FileHeader.NumberOfSections > 0x1000) return 0;
@@ -1020,6 +1162,7 @@ int tt_builtin_image_view_fill(uint8_t *base, size_t size)
     const IMAGE_EXPORT_DIRECTORY *fed = (const IMAGE_EXPORT_DIRECTORY *)(const void *)dir;
     uint8_t *view_table = base + table_rva;
     if (ret > 0) mprotect(view_table, (table_size + 0xFFF) & ~(size_t)0xFFF, PROT_READ | PROT_WRITE);
+    constexpr size_t PTR = sizeof(void *);
     for (size_t i = 0; ret > 0 && i < n; i++) {
         uint32_t name_rva, f;
         uint16_t ord;
@@ -1028,37 +1171,51 @@ int tt_builtin_image_view_fill(uint8_t *base, size_t size)
         const char *name = str_at(name_rva);
         if (!name || ord >= ed->NumberOfFunctions) { ret = -1; break; }
         memcpy(&f, base + ed->AddressOfFunctions + 4 * (size_t)ord, 4);
-        /* only a thunk (14-byte head + "jmp [rip + disp]" or bare "jmp [rip + disp]" into the table) or
-         * kernel32's GetProcAddress body / ntdll's nt_body thunks need their entry; syscall stubs and
-         * DbgBreakPoint/DbgUserBreakPoint are self-contained */
+#ifndef __x86_64__
+        if (!strcmp(name, "Wow64Transition") && f >= table_rva && f + 4 <= table_rva + table_size) {
+            extern void *tt_syscall_wow64_transition(void);
+            void *wt = tt_syscall_wow64_transition();
+            memcpy(base + f, &wt, 4);
+            continue;
+        }
+#endif
+        /* only a thunk (14-byte head + FF 25 into the table) or kernel32's GetProcAddress body / ntdll's nt_body
+         * thunks need their entry; forwarders, syscall stubs and DbgBreakPoint/DbgUserBreakPoint are self-contained */
         uint32_t j = f;
+#ifdef __x86_64__
         if (f >= LAZY_END && f <= size - (K32_BODY_JMP + 6) && !memcmp(base + f, k32_body_head, K32_BODY_JMP)) j = f + K32_BODY_JMP;
-        else if (f >= LAZY_END && f <= size - (NT_BODY_JMP + 6) && !memcmp(base + f, nt_body_head, NT_BODY_JMP)) j = f + NT_BODY_JMP;
+        else
+#endif
+        if (f >= LAZY_END && f <= size - (NT_BODY_JMP + 6) && !memcmp(base + f, nt_body_head, NT_BODY_JMP)) j = f + NT_BODY_JMP;
         else if (f < LAZY_DIR_END || f >= LAZY_END) continue;
         else if (f <= size - (NT_BODY_JMP + 6) && !memcmp(base + f, nt_body_head, NT_BODY_JMP)) j = f + NT_BODY_JMP;
         if (j > size - 6 || base[j] != 0xFF || base[j + 1] != 0x25) continue;
+#ifdef __x86_64__
         int32_t disp; memcpy(&disp, base + j + 2, 4);
         int64_t slot = (int64_t)j + 6 + disp;
-        if (slot < table_rva || slot + 8 > (int64_t)table_rva + table_size || (slot - table_rva) % 8) { ret = -1; break; }
+#else
+        uint32_t abs_slot; memcpy(&abs_slot, base + j + 2, 4);
+        uint32_t view_base = (uint32_t)(uintptr_t)base;
+        if (abs_slot < view_base) { ret = -1; break; }
+        int64_t slot = (int64_t)(abs_slot - view_base);
+#endif
+        if (slot < table_rva || slot + (int64_t)PTR > (int64_t)table_rva + table_size || (slot - table_rva) % (int64_t)PTR) { ret = -1; break; }
         size_t lo = 0, hi = fed->NumberOfNames;   /* the name in this process's directory */
         void *fn = nullptr;
         while (lo < hi) {
             size_t mid = (lo + hi) / 2;
             uint32_t r; memcpy(&r, dir + (fed->AddressOfNames - LAZY_DIR_AT) + 4 * mid, 4);
             int c = strcmp((const char *)dir + (r - LAZY_DIR_AT), name);
-            if (!c) { memcpy(&fn, table + 8 * mid, 8); break; }
+            if (!c) { memcpy(&fn, table + PTR * mid, PTR); break; }
             if (c < 0) lo = mid + 1; else hi = mid;
         }
         if (!fn) { ret = -1; break; }   /* a name this runtime has no function for (a file of another runtime) */
-        memcpy(view_table + (slot - table_rva), &fn, 8);
+        memcpy(view_table + (slot - table_rva), &fn, PTR);
     }
     if (dir) munmap(dir, span);
     if (thunks) munmap(thunks, tspan);
     if (table) munmap(table, LAZY_TABLE);
     return ret;
-#else
-    return 0;   /* a 32-bit file's directory is empty: no thunks */
-#endif
 }
 
 /* A builtin module gets a small fake image (valid MZ/PE headers; the base DLLs an export
@@ -1089,7 +1246,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
      * AllocationBase (review 88 M2: the directory and the thunks were private allocations of their own) */
     tt_memory_register(m->base, m->size, 0x02 /* PAGE_READONLY */, 0x1000000 /* MEM_IMAGE */, m->base);
     if (dir) {   /* the directory's size is the reservation: its end is zeros */
-        if (TT_64) tt_memory_register(m->base + LAZY_DIR_END, LAZY_END - LAZY_DIR_END, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base);
+        tt_memory_register(m->base + LAZY_DIR_END, LAZY_END - LAZY_DIR_END, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base);
 #ifdef __x86_64__
         if (L.stubs) {
             /* ntdll's (win32u's) system call stubs after the thunks (syscall.cpp): built now, they are what Nt and Zw
@@ -1153,25 +1310,40 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             __atomic_store_n(&tt_instr_kuad, (void *)(at + NT_BODY_KUAD_OFF), __ATOMIC_RELEASE);
             __atomic_store_n(&tt_instr_ldr, (void *)(at + NT_BODY_LDR_OFF), __ATOMIC_RELEASE);
 #else
+            extern void *tt_syscall_wow64_transition(void);
+            uint8_t *ptrs = m->base + L.data_rva;
+            void *fn_uts = (void *)tt_RtlUserThreadStart, *fn_tpw = (void *)tt_tp_worker_main, *fn_tpwait = (void *)tt_tp_waiter_main;
+            void *fn_kued = (void *)tt_KiUserExceptionDispatcher, *fn_w64 = tt_syscall_wow64_transition();
             mprotect(at, 0x1000, PROT_READ | PROT_WRITE);
-            memset(at, 0xCC, 0x1000);
-            auto emit_jmp = [](uint8_t *p, void *dst) {
-                p[0] = 0xE9;
-                int32_t rel = (int32_t)((uintptr_t)dst - ((uintptr_t)p + 5));
-                memcpy(p + 1, &rel, 4);
-            };
-            emit_jmp(at + NT_BODY_UTS_OFF, (void *)tt_RtlUserThreadStart);
-            emit_jmp(at + NT_BODY_TPW_OFF, (void *)tt_tp_worker_main);
-            emit_jmp(at + NT_BODY_TPWAIT_OFF, (void *)tt_tp_waiter_main);
-            nt_body_ret_code32(at);
+            mprotect(ptrs, 0x1000, PROT_READ | PROT_WRITE);
+            nt_body_code32(at, (uint32_t)(uintptr_t)m->base, L.data_rva);
+            memcpy(ptrs + 0x00, &fn_uts, sizeof fn_uts);
+            memcpy(ptrs + 0x04, &fn_tpw, sizeof fn_tpw);
+            memcpy(ptrs + 0x08, &fn_tpwait, sizeof fn_tpwait);
+            memcpy(ptrs + 0x0C, &fn_kued, sizeof fn_kued);
+            memcpy(ptrs + NT_DATA_WOW64_OFF, &fn_w64, sizeof fn_w64);
             mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
+            mprotect(ptrs, 0x1000, PROT_READ);
             extern uintptr_t tt_ntdll_fault_pc32;   /* src/seh32.cpp */
             __atomic_store_n(&tt_ntdll_fault_pc32, (uintptr_t)(at + NT_BODY_RET_OFF + 3), __ATOMIC_RELEASE);
+            __atomic_store_n(&tt_ntdll_userbp_pc32, (uintptr_t)(at + NT_BODY_USERBP_OFF), __ATOMIC_RELEASE);
+            __atomic_store_n(&tt_ntdll_dbgbp_pc32, (uintptr_t)(at + NT_BODY_DBGBP_OFF), __ATOMIC_RELEASE);
+            __atomic_store_n(&tt_instr_kued, (void *)(at + NT_BODY_KUED_OFF), __ATOMIC_RELEASE);
 #endif
             tt_memory_register(at, 0x1000, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base);
             __atomic_store_n(&nt_body, at, __ATOMIC_RELEASE);
             __atomic_store_n(&nt_body_base, m->base, __ATOMIC_RELEASE);
         }
+#ifndef __x86_64__
+        if (L.w32_data) {
+            extern void *tt_syscall_wow64_transition(void);
+            uint8_t *ptrs = m->base + L.data_rva;
+            void *fn_w64 = tt_syscall_wow64_transition();
+            mprotect(ptrs, 0x1000, PROT_READ | PROT_WRITE);
+            memcpy(ptrs, &fn_w64, sizeof fn_w64);
+            mprotect(ptrs, 0x1000, PROT_READ);
+        }
+#endif
 #ifdef __x86_64__
         if (L.body) {   /* kernel32's GetProcAddress (k32_body_code): built now, imports bind to it */
             uint8_t *at = m->base + L.body_rva;
@@ -1198,6 +1370,8 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
         lazy_dir &d = lazy_dirs[lazy_dir_count];
         d.base = m->base;
         d.table = m->base + L.table_rva;
+        d.reloc_rva = L.reloc_rva;
+        d.data_rva = L.data_rva;
         d.lname = base_dll_name(lname_noext);
         /* TITANIA_RELAY=1: built now, outside a fault handler and before the directory is published, so the thunks can
          * go through the relay (relay_wrap locks and allocates) and no fault handler builds it meanwhile (review 258 L4) */
@@ -2046,9 +2220,9 @@ static bool relay_enabled(void)
  * R10/R11/RAX/RFLAGS (x64) or EFLAGS (i386), which breaks __chkstk/_chkstk/_alloca_probe,
  * RtlCaptureContext, and KiUserExceptionDispatcher. */
 extern "C" void tt_RtlCaptureContext(void *);
+extern "C" void tt_KiUserExceptionDispatcher(void);
 #ifdef __x86_64__
 extern "C" void tt___chkstk(void);
-extern "C" void tt_KiUserExceptionDispatcher(void);
 #else
 extern "C" void tt__chkstk(void);
 extern "C" void tt__alloca_probe(void);
@@ -2062,9 +2236,10 @@ static bool relay_norelay(void *target, const char *name)
                  !strcmp(name, "LdrInitializeThunk") || !strcmp(name, "RtlUserThreadStart") ||
                  !strcmp(name, "DbgUserBreakPoint") || !strcmp(name, "DbgBreakPoint")))
         return true;
-    if (target == (void *)tt_RtlCaptureContext || target == (void *)tt_RtlUserThreadStart) return true;
+    if (target == (void *)tt_RtlCaptureContext || target == (void *)tt_RtlUserThreadStart ||
+        target == (void *)tt_KiUserExceptionDispatcher) return true;
 #ifdef __x86_64__
-    if (target == (void *)tt___chkstk || target == (void *)tt_KiUserExceptionDispatcher) return true;
+    if (target == (void *)tt___chkstk) return true;
 #else
     if (target == (void *)tt__chkstk || target == (void *)tt__alloca_probe) return true;
 #endif
@@ -2416,27 +2591,30 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
             *--c = '#';
             memmove(ord, c, (size_t)(ord + sizeof ord - c));
         }
-#ifdef __x86_64__
-        /* On x86-64, base DLLs (ntdll, kernel32, kernelbase, win32u, user32) return their in-image
-         * MEM_IMAGE PAGE_EXECUTE_READ thunks/stubs matching PE EAT & \KnownDlls; under TITANIA_RELAY=1
-         * the .data table slots hold relay_wrap(...) so relay tracing keeps working. */
+        /* Base DLLs (ntdll, kernel32, kernelbase, win32u, user32) return their in-image MEM_IMAGE
+         * PAGE_EXECUTE_READ thunks/stubs (and i386 .data Wow64Transition) matching PE EAT & \KnownDlls;
+         * under TITANIA_RELAY=1 the .data table slots hold relay_wrap(...) so relay tracing keeps working. */
         lazy_dir *ld = nullptr;
         int ldc = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE);
         for (int i = 0; i < ldc; i++) if (lazy_dirs[i].base == m->base) { ld = &lazy_dirs[i]; break; }
         const char *lookup = name;
         if (!lookup && ld) lookup = ordinal_name(ld->lname, ord);
+#ifdef __x86_64__
         if (lookup && is_stub_base(m->base + LAZY_END)) {
             int set = m->base + LAZY_END == __atomic_load_n(&win32u_stubs, __ATOMIC_ACQUIRE) ? TT_STUBS_WIN32U : TT_STUBS_NTDLL;
             int i = tt_syscall_stub_index(set, lookup);
             if (i >= 0) return m->base + LAZY_END + 32 * i;
         }
         if (lookup && m->base == k32_body_base && !strcmp(lookup, "GetProcAddress")) return __atomic_load_n(&k32_body, __ATOMIC_ACQUIRE);
+#endif
         if (lookup && m->base == __atomic_load_n(&nt_body_base, __ATOMIC_ACQUIRE)) {
             uint8_t *nb = __atomic_load_n(&nt_body, __ATOMIC_RELAXED);
             if (!strcmp(lookup, "RtlUserThreadStart")) return nb + NT_BODY_UTS_OFF;
             if (!strcmp(lookup, "KiUserExceptionDispatcher")) return nb + NT_BODY_KUED_OFF;
+#ifdef __x86_64__
             if (!strcmp(lookup, "KiUserApcDispatcher")) return nb + NT_BODY_KUAD_OFF;
             if (!strcmp(lookup, "LdrInitializeThunk")) return nb + NT_BODY_LDR_OFF;
+#endif
             if (!strcmp(lookup, "DbgUserBreakPoint")) return nb + NT_BODY_USERBP_OFF;
             if (!strcmp(lookup, "DbgBreakPoint")) return nb + NT_BODY_DBGBP_OFF;
         }
@@ -2461,10 +2639,8 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
                 }
             }
         }
-#else
-        if (name && m->base == __atomic_load_n(&nt_body_base, __ATOMIC_ACQUIRE) && !strcmp(name, "RtlUserThreadStart"))
-            return __atomic_load_n(&nt_body, __ATOMIC_RELAXED) + NT_BODY_UTS_OFF;
-#endif
+        if (name && !strcmp(m->name, "shlwapi.dll") && !strcmp(name, "DelayLoadFailureHook"))
+            return resolve_forwarder(m, "kernel32.DelayLoadFailureHook", depth);
         if (name) return relay_wrap(tt_builtin_lookup(m->name, name), m->name, name, 0);
         return relay_wrap(tt_builtin_lookup(m->name, ord), m->name, NULL, ordinal);
     }
@@ -2793,7 +2969,7 @@ static bool init_module(tt_module *m)
  * shows its owner while DllMain and TLS callbacks run, so "do I hold the loader lock?" checks
  * (Chromium's chrome_elf reads LoaderLock->OwningThread directly) see what they would on Windows. */
 struct rtl_cs { void *DebugInfo; LONG LockCount, RecursionCount; HANDLE OwningThread, LockSemaphore; ULONG_PTR SpinCount; };
-TT_ASSERT64(sizeof(rtl_cs) == 40, "RTL_CRITICAL_SECTION");
+static_assert(sizeof(rtl_cs) == (TT_64 ? 40 : 24), "RTL_CRITICAL_SECTION");
 static rtl_cs loader_lock_mirror = { NULL, -1, 0, NULL, NULL, 0 };
 void tt_loader::loader_mirror_enter(void)
 {
@@ -2834,7 +3010,7 @@ static WINAPI NTSTATUS tt_LdrUnlockLoaderLock(ULONG flags, ULONG_PTR cookie)
     tt_mutex_unlock_plain(&tt_loader_lock);
     return 0;
 }
-void tt_loader_publish_lock(void) { *(rtl_cs **)(tt_peb + 0x110 /* PEB.LoaderLock */) = &loader_lock_mirror; }
+void tt_loader_publish_lock(void) { *(rtl_cs **)(tt_peb + (TT_64 ? 0x110 : 0x0A0) /* PEB.LoaderLock */) = &loader_lock_mirror; }
 
 void tt_process_attach_all(void)
 {
