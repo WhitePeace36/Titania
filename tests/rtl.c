@@ -1379,7 +1379,7 @@ static void *export_by_walk(HMODULE m, const char *name, DWORD *in_dir)
     return NULL;
 }
 /* review 73b L1: every name in the directory is one GetProcAddress resolves, to the same address */
-static void export_dir_matches_getprocaddress(HMODULE m)
+static void export_dir_matches_getprocaddress_min(HMODULE m, DWORD min_names)
 {
     BYTE *b = (BYTE *)m;
     IMAGE_NT_HEADERS *h = (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
@@ -1392,13 +1392,14 @@ static void export_dir_matches_getprocaddress(HMODULE m)
     for (DWORD i = 0; i < ed->NumberOfNames; i++) {
         const char *n = (const char *)b + names[i];
         DWORD rva = funcs[ords[i]];
+        void *got = (void *)GetProcAddress(m, n);
         void *want = NULL;
         if (rva >= dd->VirtualAddress && rva < dd->VirtualAddress + dd->Size) {
-            /* PE forwarder string (e.g. kernel32 -> NTDLL.Tp*) */
+            /* PE forwarder string (e.g. kernel32 -> NTDLL.Tp*, shlwapi -> KERNEL32.DelayLoadFailureHook) */
             const char *fwd = (const char *)(b + rva);
             const char *dot = strchr(fwd, '.');
-            if (dot && dot - fwd < 32) {
-                char dll[40];
+            if (dot && dot - fwd < 64) {
+                char dll[72];
                 snprintf(dll, sizeof dll, "%.*s.dll", (int)(dot - fwd), fwd);
                 HMODULE tm = GetModuleHandleA(dll);
                 if (tm) want = (void *)GetProcAddress(tm, dot + 1);
@@ -1406,12 +1407,12 @@ static void export_dir_matches_getprocaddress(HMODULE m)
         } else {
             want = export_target(b + rva);
         }
-        void *got = (void *)GetProcAddress(m, n);
         if (!got || got != want) { bad++; if (!first) first = n; }
     }
-    CHECK(ed->NumberOfNames > 500 && !bad);
+    CHECK(ed->NumberOfNames >= min_names && !bad);
     if (bad) printf("  %lu names of the directory differ from GetProcAddress, first %s\n", bad, first);
 }
+static void export_dir_matches_getprocaddress(HMODULE m) { export_dir_matches_getprocaddress_min(m, 501); }
 #ifdef _WIN64
 /* kernel32!GetProcAddress is code inside kernel32's image, and this program's import, GetProcAddress and the export
  * directory all give it, as on Windows and in Wine: a hook patched over its first bytes runs for every caller. EOS Easy
@@ -1897,9 +1898,104 @@ static void test_builtin_export_dir(void)
             if (am) FreeLibrary(am);
         }
     }
-    HMODULE adv = GetModuleHandleA("advapi32.dll");
-    if (!adv) adv = LoadLibraryA("advapi32.dll");
-    CHECK(adv != NULL && !export_by_walk(adv, "RegCloseKey", &in_dir));
+    /* Topic 358: ALL non-base builtin DLLs now expose compact, walkable PE export directories
+     * (own-table-only without group pollution, tight per-DLL spans, sorted AddressOfNames,
+     * MEM_IMAGE PAGE_EXECUTE_READ thunks, and exact i386 .reloc bounds). */
+    {
+        static const struct {
+            const char *dll, *has_sym, *lacks_sym;
+            DWORD min_names, max_img_size;
+        } nonbase[] = {
+            { "rpcrt4.dll",   "RpcStringBindingComposeW", "MessageBoxW",            50,  0x20000 },
+            { "advapi32.dll", "RegCloseKey",              "CreateFileW",           200,  0x40000 },
+            { "ws2_32.dll",   "WSAStartup",               "MessageBoxW",            50,  0x20000 },
+            { "crypt32.dll",  "CertOpenStore",            "CreateFileW",            50,  0x20000 },
+            { "bcrypt.dll",   "BCryptGenRandom",          "CreateFileW",            20,  0x20000 },
+            { "shlwapi.dll",  "PathFileExistsW",          "MessageBoxW",           100,  0x30000 },
+            { "dbghelp.dll",  "SymInitialize",            "MessageBoxW",            50,  0x20000 },
+        };
+        for (unsigned i = 0; i < sizeof nonbase / sizeof nonbase[0]; i++) {
+            HMODULE nm = GetModuleHandleA(nonbase[i].dll);
+            if (!nm) nm = LoadLibraryA(nonbase[i].dll);
+            CHECK(nm != NULL);
+            if (!nm) continue;
+            BYTE *mb = (BYTE *)nm;
+            IMAGE_NT_HEADERS *nh = (IMAGE_NT_HEADERS *)(mb + ((IMAGE_DOS_HEADER *)mb)->e_lfanew);
+            CHECK(nh->OptionalHeader.SizeOfImage > 0x1000 && nh->OptionalHeader.SizeOfImage <= nonbase[i].max_img_size);
+#ifndef _WIN64
+            /* Strict i386 .reloc check BEFORE touching .rdata/.text */
+            {
+                IMAGE_DATA_DIRECTORY *rd = &nh->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+                IMAGE_SECTION_HEADER *esec = IMAGE_FIRST_SECTION(nh);
+                DWORD rsec_vsz = 0, rsec_raw = 0;
+                for (WORD si = 0; si < nh->FileHeader.NumberOfSections; si++)
+                    if (!memcmp(esec[si].Name, ".reloc", 7)) { rsec_vsz = esec[si].Misc.VirtualSize; rsec_raw = esec[si].SizeOfRawData; }
+                CHECK(rd->VirtualAddress != 0 && rd->Size >= 8 && rd->Size <= rsec_raw && rsec_vsz == rd->Size);
+                DWORD at = 0, blks = 0, bad_rel = 0;
+                while (at < rd->Size) {
+                    if (rd->Size - at < 8) { bad_rel++; break; }
+                    DWORD pg = 0, bsz = 0;
+                    memcpy(&pg, mb + rd->VirtualAddress + at, 4);
+                    memcpy(&bsz, mb + rd->VirtualAddress + at + 4, 4);
+                    if (!pg || bsz < 8 || (bsz & 3) || bsz > rd->Size - at) { bad_rel++; break; }
+                    for (DWORD k = 8; k + 2 <= bsz; k += 2) {
+                        WORD e = 0; memcpy(&e, mb + rd->VirtualAddress + at + k, 2);
+                        WORD ty = (WORD)(e >> 12);
+                        if (ty != 0 && ty != 3) bad_rel++;
+                    }
+                    blks++;
+                    at += bsz;
+                }
+                CHECK(!bad_rel && blks > 0 && at == rd->Size);
+            }
+#endif
+            IMAGE_DATA_DIRECTORY *edd = &nh->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+            CHECK(edd->VirtualAddress == 0x1000 && edd->Size > 0 && edd->VirtualAddress + edd->Size <= nh->OptionalHeader.SizeOfImage);
+            IMAGE_EXPORT_DIRECTORY *eed = (IMAGE_EXPORT_DIRECTORY *)(mb + edd->VirtualAddress);
+            CHECK(eed->Base == 1 && eed->NumberOfNames >= nonbase[i].min_names && eed->NumberOfNames == eed->NumberOfFunctions);
+            CHECK(!_stricmp((const char *)(mb + eed->Name), nonbase[i].dll));
+            /* AddressOfNames must be strictly sorted alphabetically for binary search */
+            const DWORD *en = (const DWORD *)(mb + eed->AddressOfNames);
+            int is_sorted = 1;
+            for (DWORD k = 1; k < eed->NumberOfNames; k++)
+                if (strcmp((const char *)(mb + en[k - 1]), (const char *)(mb + en[k])) >= 0) is_sorted = 0;
+            CHECK(is_sorted);
+            /* Own export found & matches GetProcAddress; unrelated group member absent */
+            DWORD f_in_dir = 1;
+            void *p = export_by_walk(nm, nonbase[i].has_sym, &f_in_dir);
+            CHECK(p != NULL && !f_in_dir && export_target(p) == (void *)GetProcAddress(nm, nonbase[i].has_sym));
+            CHECK(!export_by_walk(nm, nonbase[i].lacks_sym, &f_in_dir));
+            MEMORY_BASIC_INFORMATION mbi;
+            CHECK(p && VirtualQuery(p, &mbi, sizeof mbi) == sizeof mbi &&
+                  mbi.Type == MEM_IMAGE && mbi.AllocationBase == nm && mbi.Protect == PAGE_EXECUTE_READ);
+            export_dir_matches_getprocaddress_min(nm, nonbase[i].min_names);
+        }
+        /* advapi32 must not list kernelbase-only CheckTokenMembershipEx in its PE EAT */
+        HMODULE adv = GetModuleHandleA("advapi32.dll");
+        CHECK(adv && !export_by_walk(adv, "CheckTokenMembershipEx", &in_dir));
+        /* PE forwarders in non-base builtins: shlwapi -> kernel32, imagehlp -> dbghelp */
+        HMODULE shl = GetModuleHandleA("shlwapi.dll");
+        void *dlfh = shl ? export_by_walk(shl, "DelayLoadFailureHook", &in_dir) : NULL;
+        CHECK(dlfh && in_dir && !strcmp((const char *)dlfh, "KERNEL32.DelayLoadFailureHook"));
+        CHECK(GetProcAddress(shl, "DelayLoadFailureHook") == GetProcAddress(k, "DelayLoadFailureHook"));
+        HMODULE ih = LoadLibraryA("imagehlp.dll");
+        void *ih_sym = ih ? export_by_walk(ih, "SymInitialize", &in_dir) : NULL;
+        CHECK(ih && ih_sym && in_dir && !strcmp((const char *)ih_sym, "DBGHELP.SymInitialize"));
+        CHECK(GetProcAddress(ih, "SymInitialize") == GetProcAddress(GetModuleHandleA("dbghelp.dll"), "SymInitialize"));
+        /* Long WinRT builtin DLL name (> 24 chars) fits without truncation */
+        HMODULE wnc = LoadLibraryA("windows.networking.connectivity.dll");
+        CHECK(wnc != NULL);
+        if (wnc) {
+            BYTE *wb = (BYTE *)wnc;
+            IMAGE_NT_HEADERS *wh = (IMAGE_NT_HEADERS *)(wb + ((IMAGE_DOS_HEADER *)wb)->e_lfanew);
+            IMAGE_DATA_DIRECTORY *wdd = &wh->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+            CHECK(wdd->VirtualAddress == 0x1000 && wdd->Size > 0);
+            IMAGE_EXPORT_DIRECTORY *wed = (IMAGE_EXPORT_DIRECTORY *)(wb + wdd->VirtualAddress);
+            CHECK(wed->NumberOfNames > 0 && !_stricmp((const char *)(wb + wed->Name), "windows.networking.connectivity.dll"));
+            export_dir_matches_getprocaddress_min(wnc, 1);
+            FreeLibrary(wnc);
+        }
+    }
 }
 
 /* ---- RtlIpv6AddressToString(Ex)A/W (src/rtl.cpp): Windows' forms, from Wine's ntdll tests ---- */

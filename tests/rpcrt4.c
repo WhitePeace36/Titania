@@ -65,6 +65,56 @@ int main(void)
     HMODULE nu = LoadLibraryA("ext-ms-win-ntuser-window-l1-1-0.dll");
     CHECK(nu && GetProcAddress(nu, "GetWindowLongPtrW") != NULL);
 
+    /* Topic 358: manual PE EAT walk of rpcrt4.dll (zero GetProcAddress), resolving and calling
+     * RpcStringBindingComposeW + RpcStringFreeW live, and checking GetProcAddress consistency. */
+    {
+        HMODULE rpc = GetModuleHandleA("rpcrt4.dll");
+        CHECK(rpc != NULL);
+        if (rpc) {
+            BYTE *rb = (BYTE *)rpc;
+            IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(rb + ((IMAGE_DOS_HEADER *)rb)->e_lfanew);
+            IMAGE_DATA_DIRECTORY *dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+            CHECK(nt->Signature == IMAGE_NT_SIGNATURE && dd->VirtualAddress != 0 && dd->Size > 0);
+            IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)(rb + dd->VirtualAddress);
+            CHECK(ed->NumberOfNames >= 50 && ed->NumberOfNames == ed->NumberOfFunctions);
+            DWORD *names = (DWORD *)(rb + ed->AddressOfNames);
+            DWORD *funcs = (DWORD *)(rb + ed->AddressOfFunctions);
+            WORD *ords = (WORD *)(rb + ed->AddressOfNameOrdinals);
+            int sorted = 1;
+            for (DWORD i = 1; i < ed->NumberOfNames; i++)
+                if (strcmp((const char *)(rb + names[i - 1]), (const char *)(rb + names[i])) >= 0) sorted = 0;
+            CHECK(sorted);
+
+            void *pCompose = NULL, *pFreeW = NULL, *pBogus = NULL, *pU32 = NULL;
+            const char *targets[4] = { "RpcStringBindingComposeW", "RpcStringFreeW", "NoSuchRpcExport", "MessageBoxW" };
+            void **outs[4] = { &pCompose, &pFreeW, &pBogus, &pU32 };
+            for (int t = 0; t < 4; t++) {
+                long lo = 0, hi = (long)ed->NumberOfNames - 1;
+                while (lo <= hi) {
+                    long mid = (lo + hi) / 2;
+                    int c = strcmp((const char *)(rb + names[mid]), targets[t]);
+                    if (!c) { *outs[t] = rb + funcs[ords[mid]]; break; }
+                    if (c < 0) lo = mid + 1; else hi = mid - 1;
+                }
+            }
+            CHECK(pCompose != NULL && pCompose == (void *)GetProcAddress(rpc, "RpcStringBindingComposeW"));
+            CHECK(pFreeW != NULL && pFreeW == (void *)GetProcAddress(rpc, "RpcStringFreeW"));
+            CHECK(pBogus == NULL && pU32 == NULL);   /* no user32 group pollution in rpcrt4 EAT */
+            MEMORY_BASIC_INFORMATION mbi;
+            CHECK(pCompose && VirtualQuery(pCompose, &mbi, sizeof mbi) == sizeof mbi &&
+                  mbi.Type == MEM_IMAGE && mbi.AllocationBase == rpc && mbi.Protect == PAGE_EXECUTE_READ);
+            if (pCompose && pFreeW) {
+                typedef RPC_STATUS (WINAPI *compose_w_fn)(RPC_WSTR, RPC_WSTR, RPC_WSTR, RPC_WSTR, RPC_WSTR, RPC_WSTR *);
+                typedef RPC_STATUS (WINAPI *free_w_fn)(RPC_WSTR *);
+                RPC_WSTR binding = NULL;
+                RPC_STATUS cst = ((compose_w_fn)pCompose)(NULL, (RPC_WSTR)L"ncacn_ip_tcp", (RPC_WSTR)L"127.0.0.1",
+                                                          (RPC_WSTR)L"135", NULL, &binding);
+                CHECK(cst == RPC_S_OK && binding != NULL && !wcscmp(binding, L"ncacn_ip_tcp:127.0.0.1[135]"));
+                CHECK(((free_w_fn)pFreeW)(&binding) == RPC_S_OK && binding == NULL);
+            }
+        }
+    }
+
     if (!fails) printf("RPCRT4 OK\n");
     return fails;
 }
