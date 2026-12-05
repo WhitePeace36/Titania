@@ -122,8 +122,8 @@ static LONG call_veh(veh **list, EXCEPTION_RECORD *rec, CONTEXT *ctx)
             pthread_mutex_lock(&veh_lock);
             for (veh *v = *list; v; v = v->next) if (v->id == ids[i]) { fn = v->fn; break; }
             pthread_mutex_unlock(&veh_lock);
-            if (!fn) continue;
         }
+        if (!fn) continue;
         if (fn(&ep) == -1) { if (ids != stack_ids) free(ids); return -1; }
     }
     if (ids != stack_ids) free(ids);

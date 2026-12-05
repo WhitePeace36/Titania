@@ -313,8 +313,9 @@ static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, R
     for (;;) {
         info = (UNWIND_INFO *)(base + fe->UnwindData);
         /* in chained entries the pc is past their prolog: every code has been executed;
-         * frame tracks the current RSP when no FrameRegister is established */
+         * frame and *frame_ret track the current RSP when no FrameRegister is established */
         frame = ctx->Rsp;
+        *frame_ret = frame;
         DWORD64 off = chained ? ~(DWORD64)0 : pc - base - fe->BeginAddress;
         if (info->Version != 1 && info->Version != 2) { tt_log("unwind: bad UNWIND_INFO version %d at pc %#llx\n", info->Version, (unsigned long long)pc); return NULL; }
         if (info->FrameRegister) {
@@ -635,8 +636,8 @@ static LONG call_veh(veh **list, EXCEPTION_RECORD *rec, CONTEXT *ctx)
             pthread_mutex_lock(&veh_lock);
             for (veh *v = *list; v; v = v->next) if (v->id == ids[i]) { fn = v->fn; break; }
             pthread_mutex_unlock(&veh_lock);
-            if (!fn) continue;
         }
+        if (!fn) continue;
         if (fn(&ep) == -1) { if (ids != stack_ids) free(ids); return -1; }
     }
     if (ids != stack_ids) free(ids);

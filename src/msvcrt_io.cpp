@@ -1244,8 +1244,13 @@ int flush_buffer(FILEm *f)
     int ret = 0;
     if ((f->_flag & (IOREAD | IOWRT)) == IOWRT && (f->_flag & (IOMYBUF | IOUSERBUF))) {
         int n = (int)(f->_ptr - f->_base);
-        if (n > 0 && tt__write(f->_file, f->_base, (unsigned)n) != n) { f->_flag |= IOERR; ret = EOF_; }
-        else if (f->_flag & IORW) f->_flag &= ~IOWRT;
+        const char *p = f->_base;
+        while (n > 0) {
+            int w = tt__write(f->_file, p, (unsigned)n);
+            if (w <= 0) { f->_flag |= IOERR; ret = EOF_; break; }
+            p += w; n -= w;
+        }
+        if (!ret && (f->_flag & IORW)) f->_flag &= ~IOWRT;
     }
     f->_ptr = f->_base;
     f->_cnt = 0;

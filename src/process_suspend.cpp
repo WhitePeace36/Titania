@@ -1195,6 +1195,11 @@ extern bool tt_signal_foreign(int sig, siginfo_t *si, void *ucv);   /* syscall.c
  * (tt_thread_terminated_at_exit): never run tt_thread_teardown (locks/free) inside SIG_SUSPEND. */
 static void __attribute__((noreturn)) term_deferred_entry(void)
 {
+    /* Block SIG_SUSPEND and clear stale region state so no queued SIG_SUSPEND or lock unlock
+     * inside tt_thread_teardown can re-enter suspend_handler and park forever mid-teardown. */
+    tt_nosuspend = tt_ns_blocked = tt_suspend_pending = 0;
+    sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
+    pthread_sigmask(SIG_BLOCK, &m, NULL);
     tt_thread *t = tt_current();
     extern void tt_thread_teardown(tt_thread *t);
     tt_thread_teardown(t);
@@ -1267,6 +1272,9 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         __atomic_store_n(&t->susp_ack, r, __ATOMIC_RELEASE);
         futex_op(&t->susp_ack, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL);
         ucontext_t *uc = (ucontext_t *)ucv;
+        sigaddset(&uc->uc_sigmask, SIG_SUSPEND);
+        tt_nosuspend = tt_ns_blocked = tt_suspend_pending = 0;
+        { extern void tt_syscall_context_moved(uintptr_t old_pc, uintptr_t new_pc); tt_syscall_context_moved(UC_PC(ucv), (uintptr_t)term_deferred_entry); }
 #ifdef __x86_64__
         uintptr_t sp = (UC_SP(ucv) - 128) & ~(uintptr_t)15;   /* skip SysV red zone, 16-byte align */
         sp -= 8;
@@ -1280,7 +1288,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         uc->uc_mcontext.gregs[REG_ESP] = (greg_t)sp;
         uc->uc_mcontext.gregs[REG_EIP] = (greg_t)(uintptr_t)term_deferred_entry;
 #endif
-        uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x400;   /* clear DF for SysV ABI entry */
+        uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x500;   /* clear DF and TF for SysV ABI entry */
         return;
     }
     /* acknowledge the newest request each time round: a ResumeThread followed at once by another
@@ -1319,10 +1327,14 @@ void tt_nosuspend_leave_slow(void)
 {
     tt_suspend_pending = 0;
     tt_thread *t = tt_thread_has_teb() ? tt_current() : NULL;
-    if (t && __atomic_load_n(&t->term_deferred, __ATOMIC_SEQ_CST) &&
-        __atomic_exchange_n(&t->term_deferred, 0, __ATOMIC_SEQ_CST)) {
-        __atomic_store_n(&t->susp_in, 1, __ATOMIC_SEQ_CST);
-        term_deferred_entry();
+    if (t && __atomic_load_n(&t->term_deferred, __ATOMIC_SEQ_CST)) {
+        sigset_t m, old; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
+        pthread_sigmask(SIG_BLOCK, &m, &old);
+        if (__atomic_exchange_n(&t->term_deferred, 0, __ATOMIC_SEQ_CST)) {
+            __atomic_store_n(&t->susp_in, 1, __ATOMIC_SEQ_CST);
+            term_deferred_entry();
+        }
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
     }
     stop_signal((pid_t)syscall(SYS_gettid), true);   /* the deferred suspension */
 }

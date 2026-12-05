@@ -273,12 +273,12 @@ void *tt_uring_reaper(void *)
                 else if (c.res != -ECANCELED && c.res != -EINTR) status = 0xC0000185;   /* STATUS_IO_DEVICE_ERROR */
                 if (!fin) {
                     tt::ScopedLock l(lock);
-                    if (!__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE) &&
-                        submit_locked(IORING_OP_POLL_ADD, x->fd, 0, 0, 0, x->id, (unsigned)x->events, x, &cqe_buf) == SUBMIT_OK)
-                        continue;
-                    status = ST_CANCELLED;   /* cancelled while it was being serviced (bug: the cancel found the poll
-                                              * already completed, matched nothing, and the poll was armed again: the
-                                              * request never completed) */
+                    if (__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)) status = ST_CANCELLED;
+                    else {
+                        submit_res sr = submit_locked(IORING_OP_POLL_ADD, x->fd, 0, 0, 0, x->id, (unsigned)x->events, x, &cqe_buf);
+                        if (sr == SUBMIT_OK) continue;
+                        status = sr == SUBMIT_CANCELLED ? ST_CANCELLED : 0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
+                    }
                 }
                 {
                     tt::ScopedLock l(lock);

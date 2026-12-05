@@ -1530,6 +1530,7 @@ extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp)
 #else
     uintptr_t lo = *(uintptr_t *)(teb + TEB_StackLimit), hi = *(uintptr_t *)(teb + TEB_StackBase);
 #endif
+    if (lo && hi && !(sp >= lo && sp <= hi)) return;   /* cross-stack target (another fiber/stack) */
     tt_wait_q *q = (tt_wait_q *)__atomic_load_n(&t->wait_q, __ATOMIC_ACQUIRE);
     while (q) {
         uintptr_t qa = (uintptr_t)q;

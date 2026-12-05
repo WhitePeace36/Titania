@@ -92,10 +92,14 @@ static pthread_once_t env_once = PTHREAD_ONCE_INIT;
 static void build_env_once(void)
 {
     extern char **tt_env; extern int tt_env_n;
-    char **env = ((char**)calloc((size_t)tt_env_n + 1, sizeof(char *)));
-    WCHAR **wenv = ((WCHAR**)calloc((size_t)tt_env_n + 1, sizeof(WCHAR *)));
-    if (!env || !wenv) { free(env); free(wenv); return; }
-    for (int i = 0; i < tt_env_n; i++) { env[i] = tt_u2a(tt_env[i], -1, tt_acp); wenv[i] = tt_u2w(tt_env[i], -1); }   /* _environ: ANSI */
+    extern pthread_mutex_t tt_env_lock;
+    pthread_mutex_lock(&tt_env_lock);
+    int n = tt_env_n;
+    char **env = ((char**)calloc((size_t)n + 1, sizeof(char *)));
+    WCHAR **wenv = ((WCHAR**)calloc((size_t)n + 1, sizeof(WCHAR *)));
+    if (!env || !wenv) { pthread_mutex_unlock(&tt_env_lock); free(env); free(wenv); return; }
+    for (int i = 0; i < n; i++) { env[i] = tt_u2a(tt_env[i], -1, tt_acp); wenv[i] = tt_u2w(tt_env[i], -1); }   /* _environ: ANSI */
+    pthread_mutex_unlock(&tt_env_lock);
     crt_environ = crt_initenv = env;
     crt_wenviron = crt_winitenv = wenv;
 }
@@ -266,7 +270,7 @@ static CDECL vfn tt__onexit(vfn f)
     if (!f) return NULL;
     pthread_mutex_lock(&exit_lock);
     if (n_exit_fns == cap_exit_fns) {
-        if (cap_exit_fns > INT_MAX / 2) { pthread_mutex_unlock(&exit_lock); return NULL; }
+        if ((size_t)cap_exit_fns > SIZE_MAX / (2 * sizeof *exit_fns) || cap_exit_fns > INT_MAX / 2) { pthread_mutex_unlock(&exit_lock); return NULL; }
         int ncap = cap_exit_fns ? cap_exit_fns * 2 : 64;
         vfn *p = (vfn *)realloc(exit_fns, (size_t)ncap * sizeof *p);
         if (!p) { pthread_mutex_unlock(&exit_lock); return NULL; }

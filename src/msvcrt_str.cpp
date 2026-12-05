@@ -125,12 +125,14 @@ static CDECL int tt_rand(void) { rand_state = rand_state * 214013 + 2531011; ret
 static CDECL int tt_rand_s(unsigned *v)
 {
     if (!v) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    int saved = errno;
     unsigned r = 0;
     long got;
     do got = syscall(SYS_getrandom, &r, sizeof r, 0);
     while (got < 0 && errno == EINTR);
     if (got != (long)sizeof r) { unsigned z = 0; memcpy(v, &z, sizeof z); errno = EINVAL; return EINVAL; }
     memcpy(v, &r, sizeof r);
+    errno = saved;
     return 0;
 }
 

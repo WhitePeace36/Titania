@@ -318,21 +318,35 @@ static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name)
 }
 static WINAPI HMODULE tt_GetModuleHandleW(LPCWSTR name) { if (!name) return tt_main_module->base; char *s = tt_w2u(name, -1); HMODULE h = u8_GetModuleHandle(s); free(s); return h; }
 void tt_trace_builtin_probe(const char *api, const void *addr, const void *caller);   /* loader.cpp (TITANIA_DEBUG=1) */
+extern bool tt_safe_strnlen(const void *p, size_t unit, size_t max, size_t *len);   /* msvcrt_printf.cpp */
 /* GetModuleHandleEx takes a reference (released with FreeLibrary) unless UNCHANGED_REFCOUNT; PIN keeps
  * the module for good */
 static BOOL module_handle_ex(DWORD flags, const void *name, bool wide, HMODULE *out, const void *caller)
 {
-    if (!out || (flags & ~7u) || (flags & 3) == 3) { if (out) *out = NULL; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!out || (flags & ~7u) || (flags & 3) == 3) {
+        if (out && tt_mem_writable(out, sizeof *out)) *out = NULL;
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!tt_mem_writable(out, sizeof *out)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     *out = NULL;
     char *u8 = NULL;
-    if (!(flags & 4) && wide && name) {
-        u8 = tt_w2u((const WCHAR *)name, -1);
+    if (!(flags & 4) && name) {
+        size_t unit = wide ? sizeof(WCHAR) : 1, slen = 0;
+        if (!tt_mem_readable(name, unit) || !tt_safe_strnlen(name, unit, 32768, &slen)) {
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            return FALSE;
+        }
+        u8 = wide ? tt_w2u((const WCHAR *)name, (int)slen) : tt_a2u((const char *)name, (int)slen, tt_acp);
         if (!u8) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     }
     /* Lookup and pin/refcount atomically under tt_loader_lock so concurrent FreeLibrary cannot unload m in between. */
     pthread_mutex_lock(&tt_loader_lock);
     HMODULE h = (flags & 4 /* FROM_ADDRESS */) ? (HMODULE)module_base_by_addr(name)
-                                               : u8_GetModuleHandle(wide ? u8 : (const char *)name);
+                                               : u8_GetModuleHandle(u8);
     tt_module *m = h ? tt_find_module_by_addr(h) : NULL;
     if (m && m->base == (uint8_t *)h) {
         if (flags & 1 /* PIN */) m->pinned = true;
@@ -356,8 +370,7 @@ static WINAPI BOOL tt_GetModuleHandleExW(DWORD flags, LPCWSTR name, HMODULE *out
 }
 static WINAPI BOOL tt_GetModuleHandleExA(DWORD flags, LPCSTR name, HMODULE *out)
 {
-    if (flags & 4 /* GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS */) return module_handle_ex(flags, name, false, out, __builtin_return_address(0));
-    return module_handle_ex(flags, tt::AU(name), false, out, __builtin_return_address(0));
+    return module_handle_ex(flags, name, false, out, __builtin_return_address(0));
 }
 /* the A functions: names in the ANSI code page */
 static WINAPI HMODULE tt_LoadLibraryA(LPCSTR name) { return u8_LoadLibrary(tt::AU(name)); }
