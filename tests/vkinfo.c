@@ -397,6 +397,89 @@ static void test_pnext_and_discriminants(VkInstance inst, VkPhysicalDevice pd, i
     vkDestroyPipelineLayout(dev, pl, NULL);
     vkDestroyShaderModule(dev, sm, NULL);
     vkDestroyDevice(dev, NULL);
+
+    /* 3. Review A-H4 (i386 GPL masks): vertex-input-only graphics pipeline library with
+     * VkPipelineCreateFlags2CreateInfo (or flags), garbage stageCount/pStages, and composite link
+     * via VkPipelineLibraryCreateInfoKHR with garbage vertex-input/stages pointers. */
+    LOAD(inst, vkEnumerateDeviceExtensionProperties);
+    uint32_t nde = 0; vkEnumerateDeviceExtensionProperties(pd, NULL, &nde, NULL);
+    VkExtensionProperties *dexts = nde ? calloc(nde, sizeof *dexts) : NULL;
+    if (dexts) vkEnumerateDeviceExtensionProperties(pd, NULL, &nde, dexts);
+    int have_gpl = 0, have_pl = 0, have_m5 = 0;
+    for (uint32_t i = 0; i < nde; i++) {
+        if (!strcmp(dexts[i].extensionName, "VK_EXT_graphics_pipeline_library")) have_gpl = 1;
+        if (!strcmp(dexts[i].extensionName, "VK_KHR_pipeline_library")) have_pl = 1;
+        if (!strcmp(dexts[i].extensionName, "VK_KHR_maintenance5")) have_m5 = 1;
+    }
+    free(dexts);
+    if (have_gpl && have_pl) {
+        const char *gexts[3]; uint32_t ngexts = 0;
+        gexts[ngexts++] = "VK_KHR_pipeline_library";
+        gexts[ngexts++] = "VK_EXT_graphics_pipeline_library";
+        if (have_m5) gexts[ngexts++] = "VK_KHR_maintenance5";
+        VkPhysicalDeviceMaintenance5Features m5f = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES, NULL, VK_TRUE };
+        VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gplf = {
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT, have_m5 ? (void *)&m5f : NULL, VK_TRUE
+        };
+        VkDeviceCreateInfo gdci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &gplf, 0, 1, &qi, 0, NULL, ngexts, gexts, NULL };
+        VkDevice gdev = VK_NULL_HANDLE;
+        if (vkCreateDevice(pd, &gdci, NULL, &gdev) == VK_SUCCESS && gdev) {
+            PFN_vkCreateGraphicsPipelines cgp = (PFN_vkCreateGraphicsPipelines)vkGetDeviceProcAddr(gdev, "vkCreateGraphicsPipelines");
+            PFN_vkDestroyPipeline dp_fn = (PFN_vkDestroyPipeline)vkGetDeviceProcAddr(gdev, "vkDestroyPipeline");
+            PFN_vkDestroyDevice dd_fn = (PFN_vkDestroyDevice)vkGetDeviceProcAddr(gdev, "vkDestroyDevice");
+            VkPipelineCreateFlags2CreateInfo f2 = { VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO, NULL, VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR };
+            VkGraphicsPipelineLibraryCreateInfoEXT vi_gpl = {
+                VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
+                have_m5 ? (const void *)&f2 : NULL,
+                VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT
+            };
+            VkGraphicsPipelineCreateInfo vi_ci = {
+                VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &vi_gpl,
+                have_m5 ? 0u : (VkPipelineCreateFlags)VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
+                sizeof(void *) == 4 ? 99u : 0u, (const VkPipelineShaderStageCreateInfo *)(uintptr_t)0xdeadbeefu,
+                &vis, &ias,
+                (const VkPipelineTessellationStateCreateInfo *)(uintptr_t)0xdeadbeefu,
+                (const VkPipelineViewportStateCreateInfo *)(uintptr_t)0xdeadbeefu,
+                (const VkPipelineRasterizationStateCreateInfo *)(uintptr_t)0xdeadbeefu,
+                (const VkPipelineMultisampleStateCreateInfo *)(uintptr_t)0xdeadbeefu,
+                (const VkPipelineDepthStencilStateCreateInfo *)(uintptr_t)0xdeadbeefu,
+                (const VkPipelineColorBlendStateCreateInfo *)(uintptr_t)0xdeadbeefu,
+                NULL, VK_NULL_HANDLE, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, -1
+            };
+            VkPipeline vi_lib = VK_NULL_HANDLE;
+            VkResult vr = cgp(gdev, VK_NULL_HANDLE, 1, &vi_ci, NULL, &vi_lib);
+            CHECKT(vr == VK_SUCCESS && vi_lib != VK_NULL_HANDLE);
+            if (vi_lib != VK_NULL_HANDLE) {
+                /* Composite library linking vi_lib with garbage VI/IA/stages pointers */
+                VkPipelineLibraryCreateInfoKHR link_info = {
+                    VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
+                    have_m5 ? (const void *)&f2 : NULL,
+                    1, &vi_lib
+                };
+                VkGraphicsPipelineCreateInfo link_ci = {
+                    VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &link_info,
+                    have_m5 ? 0u : (VkPipelineCreateFlags)VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
+                    sizeof(void *) == 4 ? 77u : 0u, (const VkPipelineShaderStageCreateInfo *)(uintptr_t)0xdeadbeefu,
+                    (const VkPipelineVertexInputStateCreateInfo *)(uintptr_t)0xdeadbeefu,
+                    (const VkPipelineInputAssemblyStateCreateInfo *)(uintptr_t)0xdeadbeefu,
+                    (const VkPipelineTessellationStateCreateInfo *)(uintptr_t)0xdeadbeefu,
+                    (const VkPipelineViewportStateCreateInfo *)(uintptr_t)0xdeadbeefu,
+                    (const VkPipelineRasterizationStateCreateInfo *)(uintptr_t)0xdeadbeefu,
+                    (const VkPipelineMultisampleStateCreateInfo *)(uintptr_t)0xdeadbeefu,
+                    (const VkPipelineDepthStencilStateCreateInfo *)(uintptr_t)0xdeadbeefu,
+                    (const VkPipelineColorBlendStateCreateInfo *)(uintptr_t)0xdeadbeefu,
+                    NULL,
+                    VK_NULL_HANDLE, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, -1
+                };
+                VkPipeline comp_lib = VK_NULL_HANDLE;
+                VkResult lr = cgp(gdev, VK_NULL_HANDLE, 1, &link_ci, NULL, &comp_lib);
+                CHECKT(lr == VK_SUCCESS && comp_lib != VK_NULL_HANDLE);
+                if (comp_lib) dp_fn(gdev, comp_lib, NULL);
+                dp_fn(gdev, vi_lib, NULL);
+            }
+            dd_fn(gdev, NULL);
+        }
+    }
 }
 
 int main(int argc, char **argv) {

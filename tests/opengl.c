@@ -32,6 +32,21 @@ static HWND make_window(const char *title)
 }
 static void pump(void) { MSG m; while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&m); }
 
+struct gl_race_ctx { HDC dc; HGLRC rc; volatile LONG ready, stop; };
+static DWORD WINAPI gl_swap_race_thread(void *arg)
+{
+    struct gl_race_ctx *c = (struct gl_race_ctx *)arg;
+    if (!wglMakeCurrent(c->dc, c->rc)) { InterlockedExchange(&c->ready, 1); return 1; }
+    InterlockedExchange(&c->ready, 1);
+    for (int i = 0; i < 400 && !InterlockedCompareExchange(&c->stop, 0, 0); i++) {
+        glClearColor(0.1f, 0.2f, 0.3f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        if (!SwapBuffers(c->dc)) break;
+    }
+    wglMakeCurrent(NULL, NULL);
+    return 0;
+}
+
 static volatile LONG dbg_calls; static const void *dbg_user; static char dbg_msg[64];
 static void APIENTRY on_debug(GLenum src, GLenum type, GLuint id, GLenum sev, GLsizei len, const GLchar *msg, const void *user)
 {
@@ -360,6 +375,29 @@ int main(int argc, char **argv)
         CHECK(wglMakeCurrent(NULL, NULL) && wglGetCurrentContext() == NULL);
         CHECK(wglDeleteContext(hrc));
         ReleaseDC(hw, hdc);
+    }
+
+    /* ---- Review A-H1: concurrent SwapBuffers on render thread + DestroyWindow on window thread (no wl_surface UAF) */
+    for (int iter = 0; iter < 6; iter++) {
+        HWND rw = CreateWindowExA(0, "TitaniaGL", "gl race", WS_POPUP | WS_VISIBLE, 0, 0, 128, 128, NULL, NULL, GetModuleHandleA(NULL), NULL);
+        CHECK(rw != NULL);
+        pump();
+        HDC rdc = GetDC(rw);
+        PIXELFORMATDESCRIPTOR rpfd = { sizeof rpfd, 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 32 };
+        int rfmt = ChoosePixelFormat(rdc, &rpfd);
+        CHECK(rfmt > 0 && SetPixelFormat(rdc, rfmt, &rpfd));
+        HGLRC rrc = wglCreateContext(rdc);
+        CHECK(rrc != NULL);
+        struct gl_race_ctx ctx = { rdc, rrc, 0, 0 };
+        HANDLE th = CreateThread(NULL, 0, gl_swap_race_thread, &ctx, 0, NULL);
+        CHECK(th != NULL);
+        for (int w_i = 0; w_i < 200 && !InterlockedCompareExchange(&ctx.ready, 0, 0); w_i++) Sleep(1);
+        Sleep(4);
+        CHECK(DestroyWindow(rw));
+        InterlockedExchange(&ctx.stop, 1);
+        if (th) { WaitForSingleObject(th, 10000); CloseHandle(th); }
+        CHECK(wglDeleteContext(rrc));
+        ReleaseDC(rw, rdc);
     }
 
     if (!fails) printf("OPENGL OK\n");

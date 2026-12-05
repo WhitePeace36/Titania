@@ -15,7 +15,26 @@ static LRESULT CALLBACK base_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (m == WM_USER + 1) { order[norder++] = 'B'; return 100 + (LRESULT)w; }
     if (m == WM_USER + 2) return SendMessageW(h, WM_USER + 1, 1000, 0);   /* the original proc sends itself a message */
+    if (m == WM_USER + 3) return 200 + (LRESULT)w;
     return DefWindowProcW(h, m, w, l);
+}
+static LRESULT CALLBACK sub_stress(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR ref)
+{
+    (void)id; (void)ref;
+    return DefSubclassProc(h, m, w, l);
+}
+struct sub_stress_ctx { HWND hwnd; volatile LONG done; int bad; };
+static DWORD WINAPI sub_stress_thread(void *arg)
+{
+    struct sub_stress_ctx *ctx = (struct sub_stress_ctx *)arg;
+    for (int i = 0; i < 200; i++) {
+        if (!SetWindowSubclass(ctx->hwnd, sub_stress, 100, (DWORD_PTR)(i + 1))) ctx->bad++;
+        DWORD_PTR ref = 0;
+        if (!GetWindowSubclass(ctx->hwnd, sub_stress, 100, &ref) || ref != (DWORD_PTR)(i + 1)) ctx->bad++;
+        if (!RemoveWindowSubclass(ctx->hwnd, sub_stress, 100)) ctx->bad++;
+    }
+    InterlockedExchange(&ctx->done, 1);
+    return 0;
 }
 static LRESULT CALLBACK sub1(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR ref)
 {
@@ -2238,6 +2257,25 @@ int main(void)
     CHECK(SendMessageW(w, WM_USER + 1, 0, 0) == 111 && norder == 3 && order[0] == '2' && order[1] == '1' && order[2] == 'B');
     RemoveWindowSubclass(w, sub2, 2); RemoveWindowSubclass(w, sub1, 1);
     DestroyWindow(w);
+
+    /* Review B-H1: concurrent uninstall/reinstall race while messages are dispatched must not drop messages or recurse */
+    {
+        HWND sw = CreateWindowExW(0, L"TitaniaSubclassTest", L"", 0, 0, 0, 10, 10, HWND_MESSAGE, NULL, NULL, NULL);
+        CHECK(sw != NULL);
+        struct sub_stress_ctx ctx = { sw, 0, 0 };
+        HANDLE th = CreateThread(NULL, 0, sub_stress_thread, &ctx, 0, NULL);
+        CHECK(th != NULL);
+        int msg_bad = 0;
+        for (int i = 0; i < 300; i++) {
+            LRESULT rv = SendMessageW(sw, WM_USER + 3, (WPARAM)(i & 15), 0);
+            if (rv != 200 + (i & 15)) msg_bad++;
+            if (InterlockedCompareExchange(&ctx.done, 0, 0) && i > 50) break;
+        }
+        if (th) { WaitForSingleObject(th, 10000); CloseHandle(th); }
+        CHECK(ctx.bad == 0 && msg_bad == 0);
+        CHECK(SendMessageW(sw, WM_USER + 3, 7, 0) == 207);
+        DestroyWindow(sw);
+    }
 
     /* image lists */
     HIMAGELIST il = ImageList_Create(16, 16, ILC_COLOR32 | ILC_MASK, 2, 2);

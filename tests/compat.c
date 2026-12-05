@@ -1207,6 +1207,7 @@ static void test_smbios(void)
 }
 
 static int lb_reent_mode, lb_del_seen, lb_focus_seen;
+static ULONG_PTR lb_del_items[16];
 static LRESULT CALLBACK lb_reent_parent_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (m == WM_COMMAND && HIWORD(w) == LBN_SETFOCUS && lb_reent_mode == 1) {
@@ -1216,6 +1217,7 @@ static LRESULT CALLBACK lb_reent_parent_proc(HWND h, UINT m, WPARAM w, LPARAM l)
     }
     if (m == WM_DELETEITEM) {
         DELETEITEMSTRUCT *di = (DELETEITEMSTRUCT *)l;
+        if (lb_del_seen < 16) lb_del_items[lb_del_seen] = di->itemData;
         lb_del_seen++;
         if (lb_reent_mode == 2 && di->hwndItem) {
             /* destroy listbox inside WM_DELETEITEM */
@@ -1224,6 +1226,10 @@ static LRESULT CALLBACK lb_reent_parent_proc(HWND h, UINT m, WPARAM w, LPARAM l)
             /* mutate listbox (delete all remaining items) inside WM_DELETEITEM */
             lb_reent_mode = 0;
             SendMessageW(di->hwndItem, LB_RESETCONTENT, 0, 0);
+        } else if (lb_reent_mode == 4 && di->hwndItem) {
+            /* insert at index 0 inside WM_DELETEITEM: must not cause LB_DELETESTRING to erase the shifted neighbor */
+            lb_reent_mode = 0;
+            SendMessageW(di->hwndItem, LB_INSERTSTRING, 0, (LPARAM)99);
         }
         return TRUE;
     }
@@ -1247,14 +1253,14 @@ static void test_listbox_reentrant_uaf(void)
     SendMessageW(lb, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(10, 5));
     CHECK(lb_focus_seen == 1 && !IsWindow(lb));
 
-    /* 2. Destroy inside WM_DELETEITEM during LB_DELETESTRING */
+    /* 2. Destroy inside WM_DELETEITEM during LB_DELETESTRING (Review B-M1: each item notified exactly once) */
     lb = CreateWindowExW(0, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | LBS_OWNERDRAWFIXED, 0, 0, 120, 120, p, (HMENU)202, hi, NULL);
     CHECK(lb != NULL);
     SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)11);
     SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)22);
     lb_reent_mode = 2; lb_del_seen = 0;
     SendMessageW(lb, LB_DELETESTRING, 0, 0);
-    CHECK(lb_del_seen >= 1 && !IsWindow(lb));
+    CHECK(lb_del_seen == 2 && lb_del_items[0] == 11 && lb_del_items[1] == 22 && !IsWindow(lb));
 
     /* 3. Destroy inside WM_DELETEITEM during LB_RESETCONTENT */
     lb = CreateWindowExW(0, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | LBS_OWNERDRAWFIXED, 0, 0, 120, 120, p, (HMENU)203, hi, NULL);
@@ -1265,7 +1271,7 @@ static void test_listbox_reentrant_uaf(void)
     SendMessageW(lb, LB_RESETCONTENT, 0, 0);
     CHECK(lb_del_seen >= 1 && !IsWindow(lb));
 
-    /* 4. Mutate (LB_RESETCONTENT) inside WM_DELETEITEM during LB_DELETESTRING */
+    /* 4. Mutate (LB_RESETCONTENT) inside WM_DELETEITEM during LB_DELETESTRING (each item notified exactly once) */
     lb = CreateWindowExW(0, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | LBS_OWNERDRAWFIXED, 0, 0, 120, 120, p, (HMENU)204, hi, NULL);
     CHECK(lb != NULL);
     SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)11);
@@ -1273,7 +1279,19 @@ static void test_listbox_reentrant_uaf(void)
     SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)33);
     lb_reent_mode = 3; lb_del_seen = 0;
     SendMessageW(lb, LB_DELETESTRING, 0, 0);
-    CHECK(lb_del_seen >= 1 && IsWindow(lb) && SendMessageW(lb, LB_GETCOUNT, 0, 0) == 0);
+    CHECK(lb_del_seen == 3 && lb_del_items[0] == 11 && lb_del_items[1] == 22 && lb_del_items[2] == 33 && IsWindow(lb) && SendMessageW(lb, LB_GETCOUNT, 0, 0) == 0);
+    DestroyWindow(lb);
+
+    /* 5. Insert at index 0 inside WM_DELETEITEM during LB_DELETESTRING(1): must erase item 22, keep [99, 11, 33] */
+    lb = CreateWindowExW(0, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | LBS_OWNERDRAWFIXED, 0, 0, 120, 120, p, (HMENU)205, hi, NULL);
+    CHECK(lb != NULL);
+    SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)11);
+    SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)22);
+    SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)33);
+    lb_reent_mode = 4; lb_del_seen = 0;
+    LRESULT rem = SendMessageW(lb, LB_DELETESTRING, 1, 0);
+    CHECK(rem == 3 && lb_del_seen == 1 && lb_del_items[0] == 22);
+    CHECK(SendMessageW(lb, LB_GETITEMDATA, 0, 0) == 99 && SendMessageW(lb, LB_GETITEMDATA, 1, 0) == 11 && SendMessageW(lb, LB_GETITEMDATA, 2, 0) == 33);
     DestroyWindow(lb);
     DestroyWindow(p);
 }

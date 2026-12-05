@@ -89,6 +89,32 @@ static LRESULT CALLBACK ncdestroy_sub_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     return r;
 }
+/* Review B-M2: owner destroys modal dialog synchronously inside WM_ENABLE(TRUE) during EndDialog / modal_loop */
+static HWND en_dlg_hwnd;
+static int en_destroy_seen;
+static LRESULT CALLBACK en_owner_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_ENABLE && wp == TRUE && en_dlg_hwnd && IsWindow(en_dlg_hwnd)) {
+        en_destroy_seen++;
+        DestroyWindow(en_dlg_hwnd);
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+static INT_PTR CALLBACK en_dlg_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    (void)wp;
+    if (m == WM_INITDIALOG) {
+        en_dlg_hwnd = h;
+        PostMessageW(h, WM_USER + 55, (WPARAM)lp, 0);
+        return TRUE;
+    }
+    if (m == WM_USER + 55) {
+        if (wp == 1) EndDialog(h, 99);
+        else PostQuitMessage(0);
+        return TRUE;
+    }
+    return FALSE;
+}
 static INT_PTR CALLBACK keys_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     (void)lp;
@@ -458,6 +484,22 @@ int main(int argc, char **argv)
     }
     CHECK(DialogBoxIndirectParamW(inst, build_template(0), top, keys_proc, 0) == IDCANCEL);
     CHECK(DialogBoxIndirectParamW(inst, build_template(0), top, enter_proc, 0) == 100 + IDOK);
+    /* Review B-M2: owner destroys dialog inside WM_ENABLE(TRUE) during EndDialog and modal_loop teardown */
+    {
+        WNDCLASSW ewc = { 0 }; ewc.lpfnWndProc = en_owner_proc; ewc.hInstance = inst; ewc.lpszClassName = L"DlgEnOwner";
+        RegisterClassW(&ewc);
+        HWND eo = CreateWindowExW(0, L"DlgEnOwner", L"eo", WS_OVERLAPPEDWINDOW, 0, 0, 120, 100, NULL, NULL, inst, NULL);
+        CHECK(eo != NULL);
+        en_dlg_hwnd = NULL; en_destroy_seen = 0;
+        DialogBoxIndirectParamW(inst, build_template(0), eo, en_dlg_proc, 1);
+        CHECK(en_destroy_seen == 1 && !IsWindow(en_dlg_hwnd) && IsWindowEnabled(eo));
+        en_dlg_hwnd = NULL; en_destroy_seen = 0;
+        DialogBoxIndirectParamW(inst, build_template(0), eo, en_dlg_proc, 2);
+        CHECK(en_destroy_seen == 1 && !IsWindow(en_dlg_hwnd) && IsWindowEnabled(eo));
+        MSG qm;
+        while (PeekMessageW(&qm, NULL, 0, 0, PM_REMOVE)) {}   /* consume re-posted WM_QUIT */
+        DestroyWindow(eo);
+    }
 
     /* ---- DialogBoxParamW / A (resources) ---- */
     SetLastError(0);
