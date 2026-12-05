@@ -89,18 +89,26 @@ class Transform final : public tt::Com<Transform, IMFTransform_> {
     IMFMediaType_ *geometry_ = nullptr;              /* the input type, completed with what the stream showed */
     TtAvOut conv_;
     AVCodecContext *dec_ = nullptr;
-    AVFrame *pending_ = nullptr;                     /* a frame ready for ProcessOutput */
+    AVFrame *frame_ = nullptr;                       /* persistent reusable frame */
+    AVPacket *pkt_ = nullptr;                        /* persistent reusable input packet */
+    bool has_pending_ = false;                       /* frame_ holds a decoded frame ready for ProcessOutput */
     IMFSample_ *raw_ = nullptr;                      /* converter: the input sample not yet converted */
     std::vector<uint8_t> fifo_;                      /* audio converted but not yet output */
+    size_t fifo_head_ = 0;                           /* head offset into fifo_ (compacted at >= size / 2) */
     LONGLONG fifo_ts_ = 0;
     bool draining_ = false, discontinuity_ = false;
 
+    size_t fifo_size() const { return fifo_.size() - fifo_head_; }
+    AVFrame *ensure_frame() { if (!frame_) frame_ = av.av_frame_alloc(); return frame_; }
+    AVPacket *ensure_pkt() { if (!pkt_) pkt_ = av.av_packet_alloc(); return pkt_; }
     bool compressed() const { return info_->decoder; }
     void reset_stream()
     {
-        if (pending_) av.av_frame_free(&pending_);
+        if (has_pending_ && frame_) av.av_frame_unref(frame_);
+        has_pending_ = false;
         if (raw_) { raw_->Release(); raw_ = nullptr; }
         fifo_.clear();
+        fifo_head_ = 0;
         if (dec_) av.avcodec_flush_buffers(dec_);
         conv_.reset();
         draining_ = false;
@@ -189,7 +197,9 @@ class Transform final : public tt::Com<Transform, IMFTransform_> {
         *out = nullptr;
         if (!info_->decoder) {
             if (!raw_) return MF_E_TRANSFORM_NEED_MORE_INPUT;
-            AVFrame *f = av.av_frame_alloc();
+            AVFrame *f = ensure_frame();
+            if (!f) return E_OUTOFMEMORY;
+            av.av_frame_unref(f);
             IMFMediaBuffer_ *b = nullptr;
             HRESULT hr = wrap_input(raw_, &b, f) ? tt_av_convert(conv_, f, TB_100NS, AVRational{ 0, 1 }, out) : E_INVALIDARG;
             LONGLONG dur = 0;
@@ -198,26 +208,27 @@ class Transform final : public tt::Com<Transform, IMFTransform_> {
             if (f->ch_layout.nb_channels) av.av_channel_layout_uninit(&f->ch_layout);
             f->extended_data = nullptr;
             memset(f->data, 0, sizeof f->data);
-            av.av_frame_free(&f);
+            av.av_frame_unref(f);
             raw_->Release(); raw_ = nullptr;
             return hr;
         }
-        if (!pending_) {
-            AVFrame *f = av.av_frame_alloc();
+        AVFrame *f = ensure_frame();
+        if (!f) return E_OUTOFMEMORY;
+        if (!has_pending_) {
+            av.av_frame_unref(f);
             int r = av.avcodec_receive_frame(dec_, f);
             if (r < 0) {
-                av.av_frame_free(&f);
                 if (r == AVERROR_EOF) { av.avcodec_flush_buffers(dec_); draining_ = false; }   /* drained: ready for a new stream */
                 return MF_E_TRANSFORM_NEED_MORE_INPUT;
             }
-            pending_ = f;
+            has_pending_ = true;
         }
         if (info_->video) {   /* the stream's size differs from what the input type said */
             ULONGLONG fs = 0; geometry_->GetUINT64(MF_MT_FRAME_SIZE, &fs);
-            if ((int)(fs >> 32) != pending_->width || (int)(UINT)fs != pending_->height) {
-                geometry_->SetUINT64(MF_MT_FRAME_SIZE, (ULONGLONG)pending_->width << 32 | (UINT)pending_->height);
-                if (pending_->sample_aspect_ratio.num)
-                    geometry_->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, (ULONGLONG)pending_->sample_aspect_ratio.num << 32 | (UINT)pending_->sample_aspect_ratio.den);
+            if ((int)(fs >> 32) != f->width || (int)(UINT)fs != f->height) {
+                geometry_->SetUINT64(MF_MT_FRAME_SIZE, (ULONGLONG)f->width << 32 | (UINT)f->height);
+                if (f->sample_aspect_ratio.num)
+                    geometry_->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, (ULONGLONG)f->sample_aspect_ratio.num << 32 | (UINT)f->sample_aspect_ratio.den);
                 if (out_) { out_->Release(); out_ = nullptr; }
                 return MF_E_TRANSFORM_STREAM_CHANGE;
             }
@@ -226,8 +237,9 @@ class Transform final : public tt::Com<Transform, IMFTransform_> {
         ULONGLONG fr = 0;
         AVRational fps = { 0, 1 };
         if (geometry_->GetUINT64(MF_MT_FRAME_RATE, &fr) >= 0 && (UINT)fr) fps = AVRational{ (int)(fr >> 32), (int)(UINT)fr };
-        HRESULT hr = tt_av_convert(conv_, pending_, TB_100NS, fps, out);
-        av.av_frame_free(&pending_);
+        HRESULT hr = tt_av_convert(conv_, f, TB_100NS, fps, out);
+        av.av_frame_unref(f);
+        has_pending_ = false;
         return hr;
     }
 
@@ -236,6 +248,8 @@ public:
     ~Transform()
     {
         close_decoder();
+        if (frame_) av.av_frame_free(&frame_);
+        if (pkt_) av.av_packet_free(&pkt_);
         if (in_) in_->Release();
         if (out_) out_->Release();
         if (geometry_) geometry_->Release();
@@ -405,11 +419,12 @@ public:
     }
     bool output_ready()
     {
-        if (!fifo_.empty() || pending_ || raw_) return true;
+        if (fifo_size() || has_pending_ || raw_) return true;
         if (dec_) {
-            AVFrame *f = av.av_frame_alloc();
-            if (av.avcodec_receive_frame(dec_, f) == 0) { pending_ = f; return true; }
-            av.av_frame_free(&f);
+            AVFrame *f = ensure_frame();
+            if (!f) return false;
+            av.av_frame_unref(f);
+            if (av.avcodec_receive_frame(dec_, f) == 0) { has_pending_ = true; return true; }
         }
         return false;
     }
@@ -460,9 +475,9 @@ public:
         if (sample->ConvertToContiguousBuffer(&b) < 0) return E_INVALIDARG;
         BYTE *p; DWORD len = 0;
         b->Lock(&p, nullptr, &len);
-        AVPacket *pkt = av.av_packet_alloc();
+        AVPacket *pkt = ensure_pkt();
         HRESULT hr = S_OK;
-        if (av.av_new_packet(pkt, (int)len) < 0) hr = E_OUTOFMEMORY;
+        if (!pkt || av.av_new_packet(pkt, (int)len) < 0) hr = E_OUTOFMEMORY;
         else {
             memcpy(pkt->data, p, len);
             LONGLONG ts, dur;
@@ -474,7 +489,7 @@ public:
             if (r == AVERROR(EAGAIN)) hr = MF_E_NOTACCEPTING;
             else if (r < 0 && r != AVERROR_INVALIDDATA) hr = E_FAIL;   /* corrupt data is dropped, like Windows */
         }
-        av.av_packet_free(&pkt);
+        if (pkt) av.av_packet_unref(pkt);
         b->Unlock(); b->Release();
         return hr;
     }
@@ -489,7 +504,7 @@ public:
         tt::ScopedLock l(lock_);
         if (!in_) return MF_E_TRANSFORM_TYPE_NOT_SET;
         IMFSample_ *dst = bufs[0].pSample;
-        if (info_->video || fifo_.empty()) {
+        if (info_->video || !fifo_size()) {
             IMFSample_ *s;
             HRESULT hr = next(&s);
             if (hr == MF_E_TRANSFORM_STREAM_CHANGE) { bufs[0].dwStatus = MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE; return hr; }
@@ -523,22 +538,24 @@ public:
             s->ConvertToContiguousBuffer(&src);
             BYTE *sp; DWORD slen = 0;
             src->Lock(&sp, nullptr, &slen);
+            fifo_head_ = 0;
             fifo_.assign(sp, sp + slen);
             src->Unlock(); src->Release();
             s->GetSampleTime(&fifo_ts_);
             s->Release();
-            if (fifo_.empty()) return MF_E_TRANSFORM_NEED_MORE_INPUT;
+            if (!fifo_size()) return MF_E_TRANSFORM_NEED_MORE_INPUT;
         }
         UINT32 align = 1, rate = 1;
         out_->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &align); out_->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
         IMFMediaBuffer_ *db;
         bool own = !dst;
-        if (own) { tt_mf_create_sample(&dst); tt_mf_create_memory_buffer((DWORD)fifo_.size(), &db); dst->AddBuffer(db); }
+        size_t avail = fifo_size();
+        if (own) { tt_mf_create_sample(&dst); tt_mf_create_memory_buffer((DWORD)avail, &db); dst->AddBuffer(db); }
         else if (dst->ConvertToContiguousBuffer(&db) < 0) return E_INVALIDARG;
         BYTE *dp; DWORD dmax = 0;
         db->Lock(&dp, &dmax, nullptr);
-        DWORD take = (DWORD)std::min<size_t>(fifo_.size(), dmax / align * align);
-        memcpy(dp, fifo_.data(), take);
+        DWORD take = (DWORD)std::min<size_t>(avail, dmax / align * align);
+        memcpy(dp, fifo_.data() + fifo_head_, take);
         db->Unlock();
         db->SetCurrentLength(take);
         db->Release();
@@ -548,9 +565,18 @@ public:
         dst->SetSampleDuration(dur);
         dst->SetUINT32(MFSampleExtension_CleanPoint, 1);
         if (discontinuity_) { dst->SetUINT32(MFSampleExtension_Discontinuity, 1); discontinuity_ = false; }
-        fifo_.erase(fifo_.begin(), fifo_.begin() + take);
+        fifo_head_ += take;
+        if (fifo_head_ == fifo_.size()) {
+            fifo_.clear();
+            fifo_head_ = 0;
+        } else if (fifo_head_ >= fifo_.size() / 2) {
+            size_t rem = fifo_.size() - fifo_head_;
+            memmove(fifo_.data(), fifo_.data() + fifo_head_, rem);
+            fifo_.resize(rem);
+            fifo_head_ = 0;
+        }
         fifo_ts_ += dur;
-        if (!fifo_.empty()) bufs[0].dwStatus = MFT_OUTPUT_DATA_BUFFER_INCOMPLETE;
+        if (fifo_size()) bufs[0].dwStatus = MFT_OUTPUT_DATA_BUFFER_INCOMPLETE;
         if (own) bufs[0].pSample = dst;
         return S_OK;
     }

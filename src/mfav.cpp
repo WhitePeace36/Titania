@@ -536,14 +536,14 @@ HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMF
     }
     int bps = av.av_get_bytes_per_sample(o.sfmt) * o.channels;
     int max = av.swr_get_out_samples(o.swr, f->nb_samples) + 32;
-    std::vector<uint8_t> tmp((size_t)max * bps);
-    uint8_t *outp = tmp.data();
+    o.audio_tmp.resize((size_t)max * bps);
+    uint8_t *outp = o.audio_tmp.data();
     int got = av.swr_convert(o.swr, &outp, max, (const uint8_t **)f->extended_data, f->nb_samples);
     if (got < 0) return E_FAIL;
     LONGLONG ts = pts != AV_NOPTS_VALUE ? tt_av_to_100ns(pts, tb) : o.next_ts >= 0 ? o.next_ts : 0;
     LONGLONG dur = (LONGLONG)((double)got * 1e7 / o.rate);
     o.next_ts = ts + dur;
-    HRESULT hr = tt_av_sample(tmp.data(), (size_t)got * bps, ts, dur, out);
+    HRESULT hr = tt_av_sample(o.audio_tmp.data(), (size_t)got * bps, ts, dur, out);
     if (hr >= 0) (*out)->SetUINT32(MFSampleExtension_CleanPoint, 1);
     return hr;
 }

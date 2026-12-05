@@ -268,7 +268,8 @@ class FrameSink final : public tt::Com<FrameSink, IMFSampleGrabberSinkCallback_>
 public:
     Engine *e;
     unsigned gen;
-    FrameSink(Engine *eng, unsigned g);
+    bool nv12;
+    FrameSink(Engine *eng, unsigned g, bool is_nv12);
     ~FrameSink();
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFClockStateSink, &IID_IMFSampleGrabberSinkCallback }); }
     HRESULT WINAPI OnClockStart(LONGLONG, LONGLONG) override { return S_OK; }
@@ -318,6 +319,7 @@ public:
     LONGLONG played_end_ = 0;
     bool loaded_ = false, has_video_ = false, has_audio_ = false, seekable_ = false;
     UINT vw_ = 0, vh_ = 0, par_n_ = 1, par_d_ = 1;
+    bool prefer_nv12_ = false;
     LONGLONG frame_dur_ = 0;
     DWORD characteristics_ = 0;
     unsigned gen_ = 0;           /* bumped by every load: events of older sessions are dropped */
@@ -341,10 +343,10 @@ public:
     bool scrub_started_ = false, scrub_done_ = false;
     struct timespec scrub_deadline_ = {};   /* scrub_started_ and no frame by then: show the last one before the target */
     bool resume_at_pos_ = false;   /* a timed-out scrub paused the session past pos_: Play starts at pos_ */
-    /* the newest video frame (BGRX), filled by the grabber at presentation time. Buffers are reference
+    /* the newest video frame (NV12 or BGRX), filled by the grabber at presentation time. Buffers are reference
      * counted: TransferVideoFrame scales one without frame_lock_ while the grabber stores the next.
      * Lock order: lock_ may be held when taking frame_lock_, never the other way round. */
-    struct FrameBuf { std::vector<uint8_t> px; UINT w = 0, h = 0; int refs = 0; };
+    struct FrameBuf { std::vector<uint8_t> px; UINT w = 0, h = 0; bool nv12 = false; int refs = 0; };
     pthread_mutex_t frame_lock_ = PTHREAD_MUTEX_INITIALIZER;
     FrameBuf *frame_ = nullptr;
     FrameBuf *held_ = nullptr;   /* a scrub's newest frame before its target, presented only if the clip ends first */
@@ -535,6 +537,7 @@ public:
         if (r->GetPresentationAttribute(0xFFFFFFFF, MF_SOURCE_READER_MEDIASOURCE_CHARACTERISTICS, &pv) >= 0 && pv.vt == VT_UI4) caps = pv.ulVal;
         bool video = false, audio = false;
         UINT w = 0, h = 0, pn = 1, pdn = 1; LONGLONG fdur = 0;
+        bool native_rgb = false;
         for (DWORD i = 0;; i++) {
             IMFMediaType_ *t = nullptr;
             if (r->GetNativeMediaType(i, 0, &t) < 0) break;
@@ -543,6 +546,9 @@ public:
             if (major == MFMediaType_Video && !video) {
                 ULONGLONG v = 0;
                 video = true;
+                GUID sub = {};
+                if (t->GetGUID(MF_MT_SUBTYPE, &sub) >= 0)
+                    native_rgb = sub == MFVideoFormat_RGB32 || sub == MFVideoFormat_ARGB32 || sub == MFVideoFormat_RGB24;
                 if (t->GetUINT64(MF_MT_FRAME_SIZE, &v) >= 0) { w = (UINT)(v >> 32); h = (UINT)v; }
                 if (t->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &v) >= 0 && (UINT)v && (UINT)(v >> 32)) { pn = (UINT)(v >> 32); pdn = (UINT)v; }
                 if (t->GetUINT64(MF_MT_FRAME_RATE, &v) >= 0 && (UINT)(v >> 32)) fdur = (LONGLONG)(1e7 * (double)(UINT)v / (double)(UINT)(v >> 32));
@@ -550,49 +556,58 @@ public:
             t->Release();
         }
         if (!video && !audio) { r->Release(); return MF_E_UNSUPPORTED_BYTESTREAM_TYPE; }
+        bool use_nv12 = !native_rgb && w >= 2 && h >= 2 && ((w | h) & 1) == 0;
         {
             tt::ScopedLock l(lock_);
             duration_ = dur; seekable_ = caps & 2; characteristics_ = caps;
             has_video_ = video && !(flags_ & CREATE_AUDIOONLY); has_audio_ = audio;
-            vw_ = w; vh_ = h; par_n_ = pn; par_d_ = pdn; frame_dur_ = fdur ? fdur : 333333;
+            vw_ = w; vh_ = h; par_n_ = pn; par_d_ = pdn; prefer_nv12_ = use_nv12; frame_dur_ = fdur ? fdur : 333333;
         }
         if (video && want_frame && w && h) {
             IMFMediaType_ *t;
             tt_mf_create_media_type(&t);
             t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-            t->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
             r->SetStreamSelection(0xFFFFFFFE, FALSE);
             r->SetStreamSelection(0xFFFFFFFC, TRUE);
-            if (r->SetCurrentMediaType(0xFFFFFFFC, nullptr, t) >= 0) {
+            bool got_nv12 = use_nv12;
+            t->SetGUID(MF_MT_SUBTYPE, got_nv12 ? MFVideoFormat_NV12 : MFVideoFormat_RGB32);
+            HRESULT thr = r->SetCurrentMediaType(0xFFFFFFFC, nullptr, t);
+            if (thr < 0 && got_nv12) {
+                got_nv12 = false;
+                t->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+                thr = r->SetCurrentMediaType(0xFFFFFFFC, nullptr, t);
+            }
+            if (thr >= 0) {
                 DWORD actual = 0, sflags = 0; LONGLONG ts = 0; IMFSample_ *s = nullptr;
-                if (r->ReadSample(0xFFFFFFFC, 0, &actual, &sflags, &ts, &s) >= 0 && s) { take_frame(s, ts); s->Release(); }
+                if (r->ReadSample(0xFFFFFFFC, 0, &actual, &sflags, &ts, &s) >= 0 && s) { take_frame(s, ts, got_nv12); s->Release(); }
             }
             t->Release();
         }
         r->Release();
         return S_OK;
     }
-    void take_frame(IMFSample_ *s, LONGLONG ts)
+    void take_frame(IMFSample_ *s, LONGLONG ts, bool nv12)
     {
         IMFMediaBuffer_ *b = nullptr;
         if (s->ConvertToContiguousBuffer(&b) < 0) return;
         BYTE *p; DWORD len = 0;
-        if (b->Lock(&p, nullptr, &len) >= 0) { store_frame(p, len, ts); b->Unlock(); }
+        if (b->Lock(&p, nullptr, &len) >= 0) { store_frame(p, len, ts, false, nv12); b->Unlock(); }
         b->Release();
     }
-    void store_frame(const BYTE *p, DWORD len, LONGLONG ts, bool hold = false)
+    void store_frame(const BYTE *p, DWORD len, LONGLONG ts, bool hold = false, bool nv12 = false)
     {
         UINT w, h;
         { tt::ScopedLock l(lock_); w = vw_; h = vh_; }
-        if (!w || !h || len < (DWORD)w * h * 4) return;
+        size_t need = nv12 ? (size_t)w * h * 3 / 2 : (size_t)w * h * 4;
+        if (!w || !h || len < need) return;
         FrameBuf *b;
         {
             tt::ScopedLock l(frame_lock_);
             if (spare_.empty()) b = new FrameBuf;
             else { b = spare_.back(); spare_.pop_back(); }
         }
-        b->px.assign(p, p + (size_t)w * h * 4);   /* outside the lock */
-        b->w = w; b->h = h; b->refs = 1;
+        b->px.assign(p, p + need);   /* outside the lock */
+        b->w = w; b->h = h; b->nv12 = nv12; b->refs = 1;
         tt::ScopedLock l(frame_lock_);
         if (hold) { put_frame_locked(held_); held_ = b; held_pts_ = ts; return; }
         put_frame_locked(held_);
@@ -727,11 +742,13 @@ public:
                     if (role_) act->SetUINT32(MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ROLE, role_);
                 }
             } else if (sel && major == MFMediaType_Video && !got_video && vid_ok && mode == MODE_FRAME_SERVER) {
+                bool use_nv12;
+                { tt::ScopedLock l(lock_); use_nv12 = prefer_nv12_; }
                 IMFMediaType_ *t;
                 tt_mf_create_media_type(&t);
                 t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-                t->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-                FrameSink *fs = new FrameSink(this, gen);
+                t->SetGUID(MF_MT_SUBTYPE, use_nv12 ? MFVideoFormat_NV12 : MFVideoFormat_RGB32);
+                FrameSink *fs = new FrameSink(this, gen, use_nv12);
                 if (mfapi<HRESULT (WINAPI *)(IMFMediaType_ *, IMFSampleGrabberSinkCallback_ *, IMFActivate_ **)>("mf", "MFCreateSampleGrabberSinkActivate")(t, fs, &act) >= 0)
                     got_video = true;
                 fs->Release();
@@ -1291,7 +1308,7 @@ public:
     }
 
     /* ---- frames ---- */
-    void on_sample(unsigned gen, LONGLONG t, LONGLONG d, const BYTE *buf, DWORD size)
+    void on_sample(unsigned gen, LONGLONG t, LONGLONG d, const BYTE *buf, DWORD size, bool nv12)
     {
         bool scrub, mark = false;
         unsigned seq = 0;
@@ -1308,7 +1325,7 @@ public:
                 seq = scrub_seq_;
             }
         }
-        store_frame(buf, size, t, scrub && !mark);
+        store_frame(buf, size, t, scrub && !mark, nv12);
         if (!mark) return;
         tt::ScopedLock l(lock_);
         if (!scrub_ || seq != scrub_seq_ || scrub_done_) return;
@@ -1384,21 +1401,27 @@ public:
         if (dw / dh > aspect + 1e-6) { bw = floor(dh * aspect + 0.5); bx = dl + floor((dw - bw) / 2); }
         else if (dw / dh < aspect - 1e-6) { bh = floor(dw / aspect + 0.5); by = dt + floor((dh - bh) / 2); }
         img_.resize((size_t)W * H * 4);
-        uint32_t black = 0xFF000000u;
-        uint32_t bc = border ? (uint32_t)border->rgbAlpha << 24 | (uint32_t)border->rgbRed << 16 | (uint32_t)border->rgbGreen << 8 | border->rgbBlue : black;
-        if (rgba) bc = (bc & 0xFF00FF00u) | (bc >> 16 & 0xFF) | (bc & 0xFF) << 16;
-        /* black, the destination rectangle (clipped to the image) in the border colour */
-        long long cx0 = dl < 0 ? 0 : dl, cy0 = dt < 0 ? 0 : dt, cx1 = dr > (long long)W ? W : dr, cy1 = db > (long long)H ? H : db;
         uint32_t *px = (uint32_t *)img_.data();
-        for (UINT y = 0; y < H; y++) {
-            bool row = (long long)y >= cy0 && (long long)y < cy1;
-            for (UINT x = 0; x < W; x++) px[(size_t)y * W + x] = row && (long long)x >= cx0 && (long long)x < cx1 ? bc : black;
+        long long vx0 = 0, vy0 = 0, vx1 = 0, vy1 = 0;
+        bool has_pic = bw >= 1 && bh >= 1;
+        if (has_pic) {
+            vx0 = (long long)fmax(bx, 0); vy0 = (long long)fmax(by, 0);
+            vx1 = (long long)fmin(bx + bw, (double)W); vy1 = (long long)fmin(by + bh, (double)H);
+            if (vx1 <= vx0 || vy1 <= vy0) has_pic = false;
         }
-        if (bw < 1 || bh < 1) return S_OK;
-        /* the visible part of the letterboxed picture: only that is scaled (a huge dst allocates nothing more) */
-        long long vx0 = (long long)fmax(bx, 0), vy0 = (long long)fmax(by, 0);
-        long long vx1 = (long long)fmin(bx + bw, (double)W), vy1 = (long long)fmin(by + bh, (double)H);
-        if (vx1 <= vx0 || vy1 <= vy0) return S_OK;
+        /* Skip the full-surface border/black fill when the picture covers {0, 0, W, H}. */
+        bool full_cover = has_pic && vx0 == 0 && vy0 == 0 && vx1 == (long long)W && vy1 == (long long)H;
+        if (!full_cover) {
+            uint32_t black = 0xFF000000u;
+            uint32_t bc = border ? (uint32_t)border->rgbAlpha << 24 | (uint32_t)border->rgbRed << 16 | (uint32_t)border->rgbGreen << 8 | border->rgbBlue : black;
+            if (rgba) bc = (bc & 0xFF00FF00u) | (bc >> 16 & 0xFF) | (bc & 0xFF) << 16;
+            long long cx0 = dl < 0 ? 0 : dl, cy0 = dt < 0 ? 0 : dt, cx1 = dr > (long long)W ? W : dr, cy1 = db > (long long)H ? H : db;
+            for (UINT y = 0; y < H; y++) {
+                bool row = (long long)y >= cy0 && (long long)y < cy1;
+                for (UINT x = 0; x < W; x++) px[(size_t)y * W + x] = row && (long long)x >= cx0 && (long long)x < cx1 ? bc : black;
+            }
+        }
+        if (!has_pic) return S_OK;
         double fx0 = (vx0 - bx) / bw, fx1 = (vx1 - bx) / bw, fy0 = (vy0 - by) / bh, fy1 = (vy1 - by) / bh;
         if (mirror) { double t = fx0; fx0 = 1 - fx1; fx1 = 1 - t; }
         int cx = sx + (int)floor(fx0 * sw), cw = sx + (int)ceil(fx1 * sw - 1e-9) - cx;
@@ -1408,18 +1431,38 @@ public:
         if (cx + cw > sx + sw) cx = sx + sw - cw;
         if (cy + ch > sy + sh) cy = sy + sh - ch;
         int ow = (int)(vx1 - vx0), oh = (int)(vy1 - vy0);
-        img2_.resize((size_t)ow * oh * 4);
-        SwsContext *c = sws(sws_scale_, cw, ch, AV_PIX_FMT_BGR0, ow, oh, rgba ? AV_PIX_FMT_RGBA : AV_PIX_FMT_BGRA);
+        AVPixelFormat in_fmt = f->nv12 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_BGR0;
+        const uint8_t *in[4] = {};
+        int inl[4] = {};
+        if (f->nv12) {
+            /* NV12 chroma plane is 2x2 subsampled: align crop origin and dimensions to even pixels */
+            int ox = cx & ~1, oy = cy & ~1;
+            int adj_w = (cw + (cx - ox) + 1) & ~1, adj_h = (ch + (cy - oy) + 1) & ~1;
+            if (adj_w < 2) adj_w = 2;
+            if (adj_h < 2) adj_h = 2;
+            if (ox + adj_w > (int)fw) { adj_w = (int)fw - ox; if (adj_w < 2 && ox >= 2) { ox -= 2; adj_w = 2; } }
+            if (oy + adj_h > (int)fh) { adj_h = (int)fh - oy; if (adj_h < 2 && oy >= 2) { oy -= 2; adj_h = 2; } }
+            cx = ox; cy = oy; cw = adj_w; ch = adj_h;
+            in[0] = f->px.data() + (size_t)cy * fw + (size_t)cx;
+            in[1] = f->px.data() + (size_t)fw * fh + (size_t)(cy / 2) * fw + (size_t)cx;
+            inl[0] = (int)fw;
+            inl[1] = (int)fw;
+        } else {
+            in[0] = f->px.data() + ((size_t)cy * fw + (size_t)cx) * 4;
+            inl[0] = (int)fw * 4;
+        }
+        /* Write directly into img_ at (vx0, vy0) with stride W*4; sws fills 0xFF alpha for non-alpha sources. */
+        SwsContext *c = sws(sws_scale_, cw, ch, in_fmt, ow, oh, rgba ? AV_PIX_FMT_RGBA : AV_PIX_FMT_BGRA);
         if (!c) return E_FAIL;
-        const uint8_t *in[4] = { f->px.data() + ((size_t)cy * fw + cx) * 4, nullptr, nullptr, nullptr };
-        int inl[4] = { (int)fw * 4, 0, 0, 0 };
-        uint8_t *outp[4] = { img2_.data(), nullptr, nullptr, nullptr };
-        int outl[4] = { ow * 4, 0, 0, 0 };
+        uint8_t *outp[4] = { img_.data() + ((size_t)vy0 * W + (size_t)vx0) * 4, nullptr, nullptr, nullptr };
+        int outl[4] = { (int)W * 4, 0, 0, 0 };
         av.sws_scale(c, in, inl, 0, ch, outp, outl);
-        const uint32_t *s2 = (const uint32_t *)img2_.data();
-        for (int y = 0; y < oh; y++)
-            for (int x = 0; x < ow; x++)
-                px[(size_t)(vy0 + y) * W + (size_t)(vx0 + x)] = s2[(size_t)y * ow + (mirror ? ow - 1 - x : x)] | 0xFF000000u;
+        if (mirror) {
+            for (int y = 0; y < oh; y++) {
+                uint32_t *row = px + (size_t)(vy0 + y) * W + (size_t)vx0;
+                for (int x = 0; x < ow / 2; x++) std::swap(row[x], row[ow - 1 - x]);
+            }
+        }
         return S_OK;
     }
 #endif
@@ -1436,9 +1479,51 @@ public:
         }
         if (d.SampleCount > 1 || d.Usage == D3D11_USAGE_IMMUTABLE_) return E_INVALIDARG;
         if (d.Format == DXGI_NV12_ && ((d.Width | d.Height) & 1)) return E_INVALIDARG;
+        bool nv12 = d.Format == DXGI_NV12_;
+        if (nv12) {
+            /* Direct NV12 pass-through when the decoded frame matches the target 1:1 with no crop/letterbox/mirror. */
+            UINT pn, pd; bool mirror;
+            { tt::ScopedLock l(lock_); pn = par_n_; pd = par_d_; mirror = mirror_; }
+            FrameBuf *f = nullptr;
+            {
+                tt::ScopedLock fl(frame_lock_);
+                f = frame_;
+                if (f) f->refs++;
+            }
+            if (f) {
+                bool direct = false;
+                HRESULT valid = S_OK;
+                float sl = 0, st = 0, sr = 1, sb = 1;
+                if (src) { sl = src->left; st = src->top; sr = src->right; sb = src->bottom; }
+                if (!(sl >= 0 && st >= 0 && sr <= 1 && sb <= 1 && sl < sr && st < sb)) valid = E_INVALIDARG;
+                long long dl = 0, dt = 0, dr = d.Width, db = d.Height;
+                if (dst) { dl = dst->left; dt = dst->top; dr = dst->right; db = dst->bottom; }
+                if (dl >= dr || dt >= db) valid = E_INVALIDARG;
+                if (valid >= 0 && f->nv12 && !mirror && d.Width == f->w && d.Height == f->h &&
+                    dl == 0 && dt == 0 && dr == (long long)d.Width && db == (long long)d.Height) {
+                    int sx = (int)(sl * f->w + 0.5f), sy = (int)(st * f->h + 0.5f);
+                    int sw = (int)(sr * f->w + 0.5f) - sx, sh = (int)(sb * f->h + 0.5f) - sy;
+                    if (sx == 0 && sy == 0 && sw == (int)f->w && sh == (int)f->h &&
+                        fabs((double)d.Width / (double)d.Height - (double)sw * pn / ((double)sh * pd)) <= 1e-6)
+                        direct = true;
+                }
+                if (valid < 0) {
+                    tt::ScopedLock fl(frame_lock_);
+                    put_frame_locked(f);
+                    return valid;
+                }
+                if (direct) {
+                    HRESULT hr = tt_mf_d3d11_write(tex, 0, f->px.data(), d.Width);
+                    tt::ScopedLock fl(frame_lock_);
+                    put_frame_locked(f);
+                    return hr;
+                }
+                tt::ScopedLock fl(frame_lock_);
+                put_frame_locked(f);
+            }
+        }
         std::vector<uint8_t> pic;
         UINT pitch = d.Width * 4;
-        bool nv12 = d.Format == DXGI_NV12_;
         {
             tt::ScopedLock x(xfer_lock_);
             HRESULT hr = compose(d.Width, d.Height, rgba, src, dst, border);
@@ -1718,11 +1803,11 @@ HRESULT WINAPI SessionEvents::Invoke(IMFAsyncResult_ *r)
     if (type != MESessionClosed) session->BeginGetEvent(this, nullptr);
     return S_OK;
 }
-FrameSink::FrameSink(Engine *eng, unsigned g) : e(eng), gen(g) { e->ref(); }
+FrameSink::FrameSink(Engine *eng, unsigned g, bool is_nv12) : e(eng), gen(g), nv12(is_nv12) { e->ref(); }
 FrameSink::~FrameSink() { e->unref(); }
 HRESULT WINAPI FrameSink::OnProcessSample(const GUID &, DWORD, LONGLONG t, LONGLONG d, const BYTE *buf, DWORD size)
 {
-    e->on_sample(gen, t, d, buf, size);
+    e->on_sample(gen, t, d, buf, size, nv12);
     return S_OK;
 }
 

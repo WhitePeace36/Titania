@@ -77,6 +77,7 @@ struct TtAvOut {
     AVSampleFormat sfmt = AV_SAMPLE_FMT_NONE; int rate = 0, channels = 0;
     SwsContext *sws = nullptr; int sws_w = 0, sws_h = 0, sws_fmt = -1;
     SwrContext *swr = nullptr;
+    std::vector<uint8_t> audio_tmp;   /* reused scratch for swr_convert */
     LONGLONG next_ts = -1;            /* audio: for frames without a timestamp */
     void reset();                     /* drops the scaler/resampler state (seek, flush) */
     void set_format(const TtAvOut &o)  /* takes the output format of `o` (not its state) */

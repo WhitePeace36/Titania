@@ -227,8 +227,10 @@ public:
     TtTexturePool *pool_ = nullptr;
     void *staging_ = nullptr;
     D3D11_MAPPED_SUBRESOURCE_ map_ = {};
-    BYTE *linear_ = nullptr;    /* Lock(): a contiguous copy */
-    unsigned locks_ = 0;        /* Lock() or Lock2D*() count */
+    std::vector<BYTE> linear_buf_;   /* reused contiguous scratch when staging RowPitch > row_bytes_ */
+    BYTE *linear_ptr_ = nullptr;     /* non-null while locked via Lock(): direct staging map or linear_buf_ */
+    bool linear_direct_ = false;
+    unsigned locks_ = 0;             /* Lock() or Lock2D*() count */
     DWORD lock_flags_ = 0;
     std::vector<std::pair<GUID, tt::IUnknown *>> private_;
 
@@ -236,7 +238,6 @@ public:
     ~DxgiBuffer()
     {
         if (locks_) unmap(0);   /* destroyed while locked (Lock or Lock2D): the staging copy stays mapped otherwise */
-        free(linear_);
         if (staging_) tt_d3d::unk(staging_)->Release();
         for (auto &p : private_) p.second->Release();
         if (pool_) pool_->give_back(tex_);
@@ -259,7 +260,8 @@ public:
         if (hr >= 0) {
             void *ctx = tt_d3d::immediate_context(dev);
             if (flags & LOCK_READ) tt_d3d::copy_region(ctx, staging_, 0, tex_, sub_);
-            hr = tt_d3d::map(ctx, staging_, 0, D3D11_MAP_READ_WRITE_, &map_);
+            UINT mode = flags == LOCK_READ ? D3D11_MAP_READ_ : flags == LOCK_WRITE ? D3D11_MAP_WRITE_ : D3D11_MAP_READ_WRITE_;
+            hr = tt_d3d::map(ctx, staging_, 0, mode, &map_);
             tt_d3d::unk(ctx)->Release();
         }
         tt_d3d::unk(dev)->Release();
@@ -279,9 +281,10 @@ public:
     HRESULT lock2d(DWORD flags, BYTE **scan0, LONG *pitch, BYTE **start, DWORD *len)
     {
         tt::ScopedLock l(lock_);
-        if (linear_) return MF_E_UNEXPECTED;
+        if (linear_ptr_) return MF_E_UNEXPECTED;
         if (!locks_) { HRESULT hr = map(flags); if (hr < 0) return hr; lock_flags_ = flags; }
         else if (lock_flags_ == LOCK_WRITE && flags != LOCK_WRITE) return HRESULT_ERROR_WAS_LOCKED;
+        else if (lock_flags_ == LOCK_READ && (flags & LOCK_WRITE)) return HRESULT_ERROR_WAS_LOCKED;
         else lock_flags_ |= flags;
         locks_++;
         *scan0 = (BYTE *)map_.pData; *pitch = (LONG)map_.RowPitch;
@@ -292,7 +295,7 @@ public:
     HRESULT unlock2d()
     {
         tt::ScopedLock l(lock_);
-        if (!locks_ || linear_) return HRESULT_ERROR_WAS_UNLOCKED;
+        if (!locks_ || linear_ptr_) return HRESULT_ERROR_WAS_UNLOCKED;
         if (!--locks_) { unmap(lock_flags_); lock_flags_ = 0; }
         return S_OK;
     }
@@ -307,15 +310,23 @@ public:
     {
         if (!data) return E_POINTER;
         tt::ScopedLock l(lock_);
-        if (!linear_) {
+        if (!linear_ptr_) {
             if (locks_) return MF_E_INVALIDREQUEST;   /* locked with Lock2D */
             HRESULT hr = map(LOCK_READWRITE);
             if (hr < 0) return hr;
-            linear_ = (BYTE *)malloc(size() ? size() : 1);
-            copy_rows(linear_, row_bytes_, (BYTE *)map_.pData, map_.RowPitch, row_bytes_, rows_);
+            if (map_.RowPitch == row_bytes_ || rows_ <= 1) {
+                /* Staging rows are already tightly packed: expose mapped memory directly with zero copy. */
+                linear_ptr_ = (BYTE *)map_.pData;
+                linear_direct_ = true;
+            } else {
+                linear_buf_.resize(size() ? size() : 1);
+                copy_rows(linear_buf_.data(), row_bytes_, (BYTE *)map_.pData, map_.RowPitch, row_bytes_, rows_);
+                linear_ptr_ = linear_buf_.data();
+                linear_direct_ = false;
+            }
         }
         locks_++;
-        *data = linear_;
+        *data = linear_ptr_;
         if (max) *max = size();
         if (cur) *cur = size();
         return S_OK;
@@ -323,12 +334,22 @@ public:
     HRESULT WINAPI Unlock() override
     {
         tt::ScopedLock l(lock_);
-        if (!linear_) return HRESULT_ERROR_WAS_UNLOCKED;
+        if (!linear_ptr_) return HRESULT_ERROR_WAS_UNLOCKED;
         if (!--locks_) {
-            copy_rows((BYTE *)map_.pData, map_.RowPitch, linear_, row_bytes_, row_bytes_, rows_);
-            unmap(LOCK_READWRITE);
-            free(linear_);
-            linear_ = nullptr;
+            DWORD upload = LOCK_READWRITE;
+            if (!linear_direct_) {
+                /* Skip the GPU upload when the caller only read the buffer and changed no bytes. */
+                bool dirty = false;
+                BYTE *dst = (BYTE *)map_.pData;
+                const BYTE *src = linear_buf_.data();
+                for (UINT y = 0; y < rows_; y++, dst += map_.RowPitch, src += row_bytes_) {
+                    if (memcmp(dst, src, row_bytes_) != 0) { memcpy(dst, src, row_bytes_); dirty = true; }
+                }
+                upload = dirty ? LOCK_READWRITE : LOCK_READ;
+            }
+            unmap(upload);
+            linear_ptr_ = nullptr;
+            linear_direct_ = false;
         }
         return S_OK;
     }
@@ -350,7 +371,7 @@ HRESULT WINAPI TwoD::GetScanline0AndPitch(BYTE **scan0, LONG *pitch)
 {
     if (!scan0 || !pitch) return E_POINTER;
     tt::ScopedLock l(b->lock_);
-    if (!b->locks_ || b->linear_) { *scan0 = nullptr; *pitch = 0; return HRESULT_ERROR_WAS_UNLOCKED; }
+    if (!b->locks_ || b->linear_ptr_) { *scan0 = nullptr; *pitch = 0; return HRESULT_ERROR_WAS_UNLOCKED; }
     *scan0 = (BYTE *)b->map_.pData; *pitch = (LONG)b->map_.RowPitch;
     return S_OK;
 }

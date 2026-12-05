@@ -401,6 +401,7 @@ public:
     const OutFormat *of_ = nullptr; LONG ow_ = 0, oh_ = 0, ostride_ = 0, osize_ = 0; bool bottom_up_ = false;
     SwsContext *sws_ = nullptr; int sws_w_ = 0, sws_h_ = 0, sws_f_ = -1;
     SwrContext *swr_ = nullptr; AVSampleFormat ofmt_ = AV_SAMPLE_FMT_S16; int orate_ = 0, och_ = 0, oblock_ = 0;
+    std::vector<uint8_t> audio_tmp_;
     LONGLONG next_audio_ = -1;
     SplitOut(Splitter *s, int index, AVStream *st, const WCHAR *name);
     ~SplitOut() { reset(); }
@@ -817,8 +818,8 @@ int SplitOut::deliver_audio(AVFrame *f, LONGLONG t)
         if (r < 0 || av.swr_init(swr_) < 0) { if (swr_) av.swr_free(&swr_); s_->notify(EC_ERRORABORT, E_FAIL, 0); return 2; }   /* as for the scaler */
     }
     int max = av.swr_get_out_samples(swr_, f->nb_samples) + 32;
-    std::vector<uint8_t> tmp((size_t)max * oblock_);
-    uint8_t *o = tmp.data();
+    audio_tmp_.resize((size_t)max * oblock_);
+    uint8_t *o = audio_tmp_.data();
     int got = av.swr_convert(swr_, &o, max, (const uint8_t **)f->extended_data, f->nb_samples);
     if (got <= 0) return 0;
     if (next_audio_ < 0 || t >= 0) next_audio_ = t >= 0 ? t : next_audio_;
@@ -831,7 +832,7 @@ int SplitOut::deliver_audio(AVFrame *f, LONGLONG t)
         size_t n = (size_t)smp->GetSize();
         n -= n % oblock_;
         if (n > bytes - off) n = bytes - off;
-        memcpy(p, tmp.data() + off, n);
+        memcpy(p, audio_tmp_.data() + off, n);
         smp->SetActualDataLength((LONG)n);
         LONGLONG ts = next_audio_, dur = (LONGLONG)((double)(n / oblock_) * 1e7 / orate_);
         REFERENCE_TIME st = (REFERENCE_TIME)((ts - s_->start_) / s_->rate_), en = (REFERENCE_TIME)((ts + dur - s_->start_) / s_->rate_);

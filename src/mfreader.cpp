@@ -55,6 +55,7 @@ class SourceReader final : public tt::Com<SourceReader, IMFSourceReader_> {
     HANDLE dxgi_handle_ = nullptr;
     TtTexturePool *pool_ = nullptr;
     UINT bind_extra_ = 0;                            /* MF_SA_D3D11_BINDFLAGS */
+    AVFrame *frame_ = nullptr;                       /* persistent reusable decode frame */
 
     Stream *stream(DWORD i)
     {
@@ -106,17 +107,19 @@ class SourceReader final : public tt::Com<SourceReader, IMFSourceReader_> {
             av.av_packet_free(&p);
             return hr;
         }
-        AVFrame *f = av.av_frame_alloc();
+        if (!frame_) frame_ = av.av_frame_alloc();
+        if (!frame_) return E_OUTOFMEMORY;
         for (;;) {
-            int r = av.avcodec_receive_frame(s.dec, f);
+            av.av_frame_unref(frame_);
+            int r = av.avcodec_receive_frame(s.dec, frame_);
             if (r == 0) {
-                HRESULT hr = tt_av_convert(*s.out, f, s.st->time_base, fps(s), out);
-                av.av_frame_free(&f);
+                HRESULT hr = tt_av_convert(*s.out, frame_, s.st->time_base, fps(s), out);
+                av.av_frame_unref(frame_);
                 if (hr >= 0 && dxgi_ && s.out->video) to_texture(*s.out, *out);
                 return hr;
             }
-            if (r == AVERROR_EOF) { av.av_frame_free(&f); s.eos = true; return S_FALSE; }
-            if (r != AVERROR(EAGAIN)) { av.av_frame_free(&f); return E_FAIL; }
+            if (r == AVERROR_EOF) { s.eos = true; return S_FALSE; }
+            if (r != AVERROR(EAGAIN)) return E_FAIL;
             /* the decoder wants input */
             while (s.packets.empty() && !s.demux_eof) demux();
             if (!s.packets.empty()) {
@@ -124,7 +127,7 @@ class SourceReader final : public tt::Com<SourceReader, IMFSourceReader_> {
                 av.avcodec_send_packet(s.dec, p);
                 av.av_packet_free(&p);
             } else if (!s.flushed) { av.avcodec_send_packet(s.dec, nullptr); s.flushed = true; }
-            else { av.av_frame_free(&f); s.eos = true; return S_FALSE; }
+            else { s.eos = true; return S_FALSE; }
         }
     }
 
@@ -232,6 +235,7 @@ public:
             if (s.current) s.current->Release();
         }
         tt_av_close(&fmt_, &io_);
+        if (frame_) av.av_frame_free(&frame_);
         if (bytes_) bytes_->Release();
         if (callback_) callback_->Release();
         tt_mf_texture_pool_release(pool_);
