@@ -24,9 +24,9 @@ __declspec(dllexport) DWORD call_stdcall_stub(void)
  * implemented (pick another if one gets implemented). Outputs stay untouched; the last error is
  * ERROR_CALL_NOT_IMPLEMENTED (void functions leave it alone). */
 __declspec(dllimport) NTSTATUS WINAPI LsaEnumerateAccounts(HANDLE, ULONG *, void **, ULONG, ULONG *);
-__declspec(dllimport) ULONG WINAPI EnumerateTraceGuids(void **, ULONG, ULONG *);
+__declspec(dllimport) ULONG WINAPI OpenEncryptedFileRawW(LPCWSTR, ULONG, void **);
 __declspec(dllimport) void WINAPI MD4Init(void *);
-__declspec(dllimport) DWORD WINAPI CM_Enumerate_Classes_Ex(ULONG, GUID *, ULONG, HANDLE);
+__declspec(dllimport) DWORD WINAPI CM_Request_Device_EjectW(DWORD, DWORD *, WCHAR *, ULONG, ULONG);
 __declspec(dllimport) LONG WINAPI QuerySecurityContextToken(void *, HANDLE *);
 /* an API set (no host named): the kind every DLL exporting the name agrees on (stubpage_apiset.def) */
 __declspec(dllimport) HANDLE WINAPI TtApisetMailslotW(LPCWSTR, DWORD, DWORD, SECURITY_ATTRIBUTES *);
@@ -43,18 +43,19 @@ static void expect(unsigned long long got, unsigned long long want, DWORD le, in
 #define EXPECT(call, want, le) do { SetLastError(0xdead); expect((unsigned long long)(call), want, le, __LINE__); } while (0)
 __declspec(dllexport) int stub_kinds(void)
 {
-    BOOL b = 0x5a5a; ULONG n = 0x5a5a, ctx = 7; void *p = (void *)0x5a5a; GUID g; HANDLE h = (HANDLE)0x5a5a;
-    memset(&g, 0x5a, sizeof g);
+    BOOL b = 0x5a5a; ULONG n = 0x5a5a, ctx = 7; void *p = (void *)0x5a5a; DWORD veto = 0x5a5a5a5a; HANDLE h = (HANDLE)0x5a5a;
+    WCHAR veto_name[16];
+    memset(veto_name, 0x5a, sizeof veto_name);
     unsigned char md5[128]; memset(md5, 0x5a, sizeof md5);
     for (int i = 0; i < 2; i++) {   /* twice: the second call (no log line) fails the same way */
         EXPECT((ULONG)ApplicationRecoveryInProgress(&b), 0x80004001 /* E_NOTIMPL */, ERROR_CALL_NOT_IMPLEMENTED);
         SCHECK(b == 0x5a5a);
         EXPECT((ULONG)LsaEnumerateAccounts((HANDLE)1, &ctx, &p, 0, &n), 0xC0000002 /* STATUS_NOT_IMPLEMENTED */, ERROR_CALL_NOT_IMPLEMENTED);
         SCHECK(ctx == 7 && p == (void *)0x5a5a && n == 0x5a5a);
-        EXPECT(EnumerateTraceGuids(NULL, 0, &n), ERROR_CALL_NOT_IMPLEMENTED, ERROR_CALL_NOT_IMPLEMENTED);
-        SCHECK(n == 0x5a5a);
-        EXPECT(CM_Enumerate_Classes_Ex(0, &g, 0, NULL), 0x34 /* CR_CALL_NOT_IMPLEMENTED */, ERROR_CALL_NOT_IMPLEMENTED);
-        SCHECK(g.Data1 == 0x5a5a5a5a);
+        EXPECT(OpenEncryptedFileRawW(L"C:\\none", 0, &p), ERROR_CALL_NOT_IMPLEMENTED, ERROR_CALL_NOT_IMPLEMENTED);
+        SCHECK(p == (void *)0x5a5a);
+        EXPECT(CM_Request_Device_EjectW(0, &veto, veto_name, 16, 0), 0x34 /* CR_CALL_NOT_IMPLEMENTED */, ERROR_CALL_NOT_IMPLEMENTED);
+        SCHECK(veto == 0x5a5a5a5a && veto_name[0] == 0x5a5a);
         EXPECT((ULONG)QuerySecurityContextToken(NULL, &h), 0x80090302 /* SEC_E_UNSUPPORTED_FUNCTION */, ERROR_CALL_NOT_IMPLEMENTED);
         SCHECK(h == (HANDLE)0x5a5a);
         EXPECT((ULONG_PTR)CreateMailslotW(L"\\\\.\\mailslot\\tt_stub", 0, 0, NULL), (ULONG_PTR)INVALID_HANDLE_VALUE, ERROR_CALL_NOT_IMPLEMENTED);
