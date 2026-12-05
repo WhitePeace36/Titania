@@ -167,3 +167,7 @@ src/diskdev.cpp         ^(fingerprint|files|ntdll)
 src/propsys.cpp         ^(propsys|mfplat)
 src/licensing.cpp       ^licensing
 src/fusion.cpp          ^fusion
+src/wintrust_cat.cpp    ^(Authenticode|wintrust_cryptnet|crypt32|export_parity|builtin)
+src/crypt_sip.cpp       ^(Authenticode|wintrust_cryptnet|crypt32|export_parity)
+src/cryptnet.cpp        ^(wintrust_cryptnet|crypt32|export_parity|builtin)
+src/cryptdlg.cpp        ^(wintrust_cryptnet|export_parity|builtin)
