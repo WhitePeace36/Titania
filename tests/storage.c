@@ -2363,6 +2363,147 @@ static void test_rot_reentrant_isequal(void)
     IRunningObjectTable_Release(rot);
 }
 
+/* regression (review 341): BindCtx::GetObjectParam & CoGetClassObject re-entrant AddRef, plus
+ * MSHLFLAGS_TABLEWEAK CoDisconnectObject waiting for concurrent unlocked UnmarshalInterface AddRef */
+typedef struct {
+    const IUnknownVtbl *lpVtbl;
+    LONG refs;
+    int mode; /* 0 = plain, 1 = BindCtx re-enter, 2 = ClassObject re-enter, 3 = TABLEWEAK delay */
+    IBindCtx *bc;
+    IUnknown *replacement;
+    DWORD class_cookie;
+    int reentered;
+    DWORD target_tid;
+    HANDLE ev_entered;
+    LONG addref_done;
+} ReviewUnk;
+
+static HRESULT WINAPI ru_qi(IUnknown *p, REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown)) {
+        *out = p;
+        IUnknown_AddRef(p);
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI ru_addref(IUnknown *p)
+{
+    ReviewUnk *u = (ReviewUnk *)p;
+    ULONG r = (ULONG)InterlockedIncrement(&u->refs);
+    if (u->mode == 1 && !u->reentered && u->bc) {
+        u->reentered = 1;
+        IBindCtx_RevokeObjectParam(u->bc, L"k");
+        if (u->replacement) IBindCtx_RegisterObjectParam(u->bc, L"k", u->replacement);
+    } else if (u->mode == 2 && !u->reentered && u->class_cookie) {
+        u->reentered = 1;
+        CoRevokeClassObject(u->class_cookie);
+    } else if (u->mode == 3 && u->target_tid && GetCurrentThreadId() == u->target_tid && !u->reentered) {
+        u->reentered = 1;
+        if (u->ev_entered) SetEvent(u->ev_entered);
+        Sleep(50);
+        InterlockedExchange(&u->addref_done, 1);
+    }
+    return r;
+}
+static ULONG WINAPI ru_release(IUnknown *p)
+{
+    ReviewUnk *u = (ReviewUnk *)p;
+    return (ULONG)InterlockedDecrement(&u->refs);
+}
+static const IUnknownVtbl ru_vt = { ru_qi, ru_addref, ru_release };
+
+typedef struct {
+    IStream *st;
+    ReviewUnk *obj;
+    HRESULT hr;
+} WeakUnmarshalCtx;
+
+static DWORD WINAPI weak_unmarshal_thread(void *arg)
+{
+    WeakUnmarshalCtx *ctx = (WeakUnmarshalCtx *)arg;
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    ctx->obj->target_tid = GetCurrentThreadId();
+    IUnknown *out = NULL;
+    ctx->hr = CoUnmarshalInterface(ctx->st, &IID_IUnknown, (void **)&out);
+    if (out) IUnknown_Release(out);
+    CoUninitialize();
+    return 0;
+}
+
+static void test_com_review_regressions(void)
+{
+    /* 1. BindCtx::GetObjectParam must not hold lock_ across guest AddRef() */
+    {
+        IBindCtx *bc = NULL;
+        CHECK_HR(CreateBindCtx(0, &bc), S_OK);
+        if (bc) {
+            ReviewUnk plain = { &ru_vt, 1, 0, NULL, NULL, 0, 0, 0, NULL, 0 };
+            ReviewUnk reent = { &ru_vt, 1, 0, bc, (IUnknown *)&plain, 0, 0, 0, NULL, 0 };
+            CHECK_HR(IBindCtx_RegisterObjectParam(bc, L"k", (IUnknown *)&reent), S_OK);
+            reent.mode = 1;
+            IUnknown *got = NULL;
+            CHECK_HR(IBindCtx_GetObjectParam(bc, L"k", &got), S_OK);
+            CHECK(got == (IUnknown *)&reent && reent.reentered == 1);
+            if (got) IUnknown_Release(got);
+            got = NULL;
+            CHECK_HR(IBindCtx_GetObjectParam(bc, L"k", &got), S_OK);
+            CHECK(got == (IUnknown *)&plain);
+            if (got) IUnknown_Release(got);
+            IBindCtx_Release(bc);
+            CHECK(reent.refs == 1 && plain.refs == 1);
+        }
+    }
+
+    /* 2. CoGetClassObject must not hold classes_lock across guest AddRef() */
+    {
+        static const GUID CLSID_ReentFactory = { 0x3411c1a5, 0x77b2, 0x4e91, { 0x91, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 } };
+        ReviewUnk fac = { &ru_vt, 1, 0, NULL, NULL, 0, 0, 0, NULL, 0 };
+        DWORD cookie = 0;
+        CHECK_HR(CoRegisterClassObject(&CLSID_ReentFactory, (IUnknown *)&fac, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &cookie), S_OK);
+        fac.class_cookie = cookie;
+        fac.mode = 2;
+        IUnknown *got = NULL;
+        CHECK_HR(CoGetClassObject(&CLSID_ReentFactory, CLSCTX_INPROC_SERVER, NULL, &IID_IUnknown, (void **)&got), S_OK);
+        CHECK(got == (IUnknown *)&fac && fac.reentered == 1);
+        if (got) IUnknown_Release(got);
+        got = NULL;
+        CHECK_HR(CoGetClassObject(&CLSID_ReentFactory, CLSCTX_INPROC_SERVER, NULL, &IID_IUnknown, (void **)&got), REGDB_E_CLASSNOTREG);
+        CHECK(fac.refs == 1);
+    }
+
+    /* 3. MSHLFLAGS_TABLEWEAK CoDisconnectObject must wait for concurrent UnmarshalInterface AddRef() */
+    {
+        IStream *st = NULL;
+        CHECK_HR(CreateStreamOnHGlobal(NULL, TRUE, &st), S_OK);
+        if (st) {
+            HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+            ReviewUnk obj = { &ru_vt, 1, 0, NULL, NULL, 0, 0, 0, ev, 0 };
+            CHECK_HR(CoMarshalInterface(st, &IID_IUnknown, (IUnknown *)&obj, MSHCTX_INPROC, NULL, MSHLFLAGS_TABLEWEAK), S_OK);
+            LARGE_INTEGER zero = { 0 };
+            CHECK_HR(IStream_Seek(st, zero, STREAM_SEEK_SET, NULL), S_OK);
+            obj.mode = 3;
+            WeakUnmarshalCtx ctx = { st, &obj, E_FAIL };
+            HANDLE th = CreateThread(NULL, 0, weak_unmarshal_thread, &ctx, 0, NULL);
+            CHECK(th != NULL);
+            if (th) {
+                CHECK(WaitForSingleObject(ev, 5000) == WAIT_OBJECT_0);
+                CHECK_HR(CoDisconnectObject((IUnknown *)&obj, 0), S_OK);
+                /* CoDisconnectObject must not return while worker's AddRef() is still in flight */
+                CHECK(InterlockedCompareExchange(&obj.addref_done, 0, 0) == 1);
+                CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
+                CloseHandle(th);
+                CHECK_HR(ctx.hr, S_OK);
+            }
+            CloseHandle(ev);
+            IStream_Release(st);
+            CHECK(obj.refs == 1);
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     GetTempPathW(MAX_PATH, tmpdir);
@@ -2406,6 +2547,7 @@ int main(int argc, char **argv)
     test_parse_long();
     test_lazy_rb_tree();
     test_rot_reentrant_isequal();
+    test_com_review_regressions();
     CoUninitialize();
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("STORAGE OK\n");

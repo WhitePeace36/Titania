@@ -2477,6 +2477,18 @@ static void test_wave_b1_regressions(void)
             DWORD extra = 9999;
             CHECK(SHRegWriteUSValueW(h, L"ZExtra", REG_DWORD, &extra, 4, SHREGSET_FORCE_HKLM) == 0);
             CHECK(SHRegQueryInfoUSKeyW(h, NULL, NULL, &vals, NULL, SHREGENUM_BOTH) == 0 && vals == 181);
+            /* SHRegCreateUSKeyW with relative HUSKEY must invalidate parent's SHREGENUM_BOTH subkey cache mid-enum */
+            HUSKEY subA = NULL, subB = NULL;
+            CHECK(SHRegCreateUSKeyW(L"SubA", KEY_ALL_ACCESS, h, &subA, SHREGSET_FORCE_HKCU) == 0 && subA);
+            if (subA) SHRegCloseUSKey(subA);
+            DWORD kn = 64;
+            CHECK(SHRegEnumUSKeyW(h, 0, vn, &kn, SHREGENUM_BOTH) == 0 && WEQ(vn, L"SubA"));
+            CHECK(SHRegCreateUSKeyW(L"SubB", KEY_ALL_ACCESS, h, &subB, SHREGSET_FORCE_HKCU) == 0 && subB);
+            if (subB) SHRegCloseUSKey(subB);
+            kn = 64;
+            CHECK(SHRegEnumUSKeyW(h, 1, vn, &kn, SHREGENUM_BOTH) == 0);
+            kn = 64;
+            CHECK(SHRegEnumUSKeyW(h, 2, vn, &kn, SHREGENUM_BOTH) == ERROR_NO_MORE_ITEMS);
             SHRegCloseUSKey(h);
         }
         RegDeleteTreeW(HKEY_CURRENT_USER, path); RegDeleteKeyW(HKEY_CURRENT_USER, path);
