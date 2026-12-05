@@ -1168,7 +1168,9 @@ static WINAPI DWORD tt_WinHttpWebSocketShutdown(void *s, USHORT status, void *re
         }
         unref(hp);
     })) {
-        w->state = WS_OPEN; unref(hp);
+        int shut = WS_SHUTDOWN;
+        w->state.compare_exchange_strong(shut, WS_OPEN);
+        unref(hp);
         return ERROR_NOT_ENOUGH_MEMORY;
     }
     return 0;

@@ -954,27 +954,18 @@ static WINAPI DWORD worker_main(void *p)
 bool tt_http_worker::post(std::function<void()> f)
 {
     pthread_mutex_lock(&mu);
-    q.push_back(std::move(f));
-    bool start = !running;
-    running = true;
-    pthread_cond_broadcast(&cv);
-    pthread_mutex_unlock(&mu);
-    if (start) {
+    if (!running) {
+        exited = false;
         static CreateThread_fn ct = (CreateThread_fn)tt_builtin_lookup("kernel32", "CreateThread");
         static CloseHandle_fn ch = (CloseHandle_fn)tt_builtin_lookup("kernel32", "CloseHandle");
         HANDLE t = ct(nullptr, 0, worker_main, this, 0, nullptr);
-        if (t) ch(t);
-        else {
-            pthread_mutex_lock(&mu);
-            q.clear();
-            running = false; exited = true;
-            std::function<void()> last = std::move(on_exit);
-            pthread_cond_broadcast(&cv);
-            pthread_mutex_unlock(&mu);
-            if (last) last();
-            return false;
-        }
+        if (!t) { pthread_mutex_unlock(&mu); return false; }
+        ch(t);
+        running = true;
     }
+    q.push_back(std::move(f));
+    pthread_cond_broadcast(&cv);
+    pthread_mutex_unlock(&mu);
     return true;
 }
 void tt_http_worker::finish(std::function<void()> last)
