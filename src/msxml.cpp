@@ -1129,9 +1129,10 @@ xmlNodePtr unwrap(IXMLDOMNode *n)
 
 /* ---- node lists (live children or a static set) and the attribute map ---- */
 struct NodeList final : IXMLDOMSelection {
-    LONG refs = 1; Document *doc; xmlNodePtr parent; std::vector<IXMLDOMNode *> items; bool live; LONG pos = 0;
-    NodeList(Document *d, xmlNodePtr p, bool lv) : doc(d), parent(p), live(lv) { d->AddRef(); }
-    ~NodeList() { for (auto *i : items) i->Release(); doc->Release(); }
+    LONG refs = 1; Document *doc = nullptr; NodeImpl<IXMLDOMNode> *owner = nullptr; std::vector<IXMLDOMNode *> items; bool live; LONG pos = 0;
+    explicit NodeList(Document *d) : doc(d), live(false) { d->AddRef(); }
+    explicit NodeList(NodeImpl<IXMLDOMNode> *o) : owner(o), live(true) { o->AddRef(); }
+    ~NodeList() { for (auto *i : items) i->Release(); if (owner) owner->Release(); if (doc) doc->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (same(iid, IID_IUnknown_) || same(iid, IID_IDispatch_) || same(iid, IID_NodeList) || same(iid, IID_Selection)) { AddRef(); *out = this; return S_OK; }
@@ -1143,13 +1144,13 @@ struct NodeList final : IXMLDOMSelection {
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **t) override { if (t) *t = NULL; return E_NOTIMPL; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
-    LONG count() { if (!live) return (LONG)items.size(); LONG n = 0; for (xmlNodePtr c = parent->children; c; c = c->next) n++; return n; }
+    LONG count() { if (!live) return (LONG)items.size(); LONG n = 0; for (xmlNodePtr c = owner->node->children; c; c = c->next) n++; return n; }
     IXMLDOMNode *at(LONG i)
     {
         if (i < 0) return NULL;
         if (!live) { if ((size_t)i >= items.size()) return NULL; items[i]->AddRef(); return items[i]; }
-        xmlNodePtr c = parent->children; while (c && i--) c = c->next;
-        return c ? wrap(c, doc) : NULL;
+        xmlNodePtr c = owner->node->children; while (c && i--) c = c->next;
+        return c ? wrap(c, owner->doc) : NULL;
     }
     HRESULT WINAPI get_item(LONG i, IXMLDOMNode **out) override { LOCK; if (!out) return E_INVALIDARG; *out = at(i); return *out ? S_OK : S_FALSE; }
     HRESULT WINAPI get_length(LONG *n) override { LOCK; if (!n) return E_INVALIDARG; *n = count(); return S_OK; }
@@ -1168,7 +1169,7 @@ struct NodeList final : IXMLDOMSelection {
     {
         LOCK;
         if (!out) return E_INVALIDARG;
-        NodeList *c = new NodeList(doc, parent, live);
+        NodeList *c = live ? new NodeList(owner) : new NodeList(doc);
         for (auto *i : items) { i->AddRef(); c->items.push_back(i); }
         *out = c;
         return S_OK;
@@ -1178,14 +1179,15 @@ struct NodeList final : IXMLDOMSelection {
 };
 IXMLDOMNodeList *static_list(const std::vector<xmlNodePtr> &nodes, Document *doc)
 {
-    NodeList *l = new NodeList(doc, nullptr, false);
+    NodeList *l = new NodeList(doc);
     for (xmlNodePtr n : nodes) l->items.push_back(wrap(n, doc));
     return l;
 }
 
 struct AttrMap final : IXMLDOMNamedNodeMap {
-    LONG refs = 1; Document *doc; xmlNodePtr elem; LONG pos = 0; IXMLDOMNode *owner;
-    AttrMap(Document *d, xmlNodePtr e, IXMLDOMNode *o) : doc(d), elem(e), owner(o) { o->AddRef(); }
+    LONG refs = 1; xmlNodePtr elem; LONG pos = 0; NodeImpl<IXMLDOMNode> *owner;
+    AttrMap(xmlNodePtr e, NodeImpl<IXMLDOMNode> *o) : elem(e), owner(o) { o->AddRef(); }
+    Document *cur_doc() const { return owner->doc; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (same(iid, IID_IUnknown_) || same(iid, IID_IDispatch_) || same(iid, IID_NamedNodeMap)) { AddRef(); *out = this; return S_OK; }
@@ -1201,13 +1203,13 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
     {
         LOCK; if (!out) return E_INVALIDARG;
         xmlAttrPtr a = find_attr(elem, utf8(name));
-        *out = a ? wrap((xmlNodePtr)a, doc) : NULL;
+        *out = a ? wrap((xmlNodePtr)a, cur_doc()) : NULL;
         return a ? S_OK : S_FALSE;
     }
     HRESULT WINAPI setNamedItem(IXMLDOMNode *n, IXMLDOMNode **out) override
     {
         LOCK;
-        IXMLDOMElement *e = (IXMLDOMElement *)wrap(elem, doc);
+        IXMLDOMElement *e = (IXMLDOMElement *)wrap(elem, cur_doc());
         IXMLDOMAttribute *a = NULL, *old = NULL;
         HRESULT hr = n && n->QueryInterface(IID_Attribute, (void **)&a) >= 0 ? e->setAttributeNode(a, &old) : E_INVALIDARG;
         if (a) a->Release();
@@ -1219,17 +1221,18 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
     HRESULT WINAPI removeNamedItem(BSTR name, IXMLDOMNode **out) override
     {
         LOCK;
+        Document *d = cur_doc();
         xmlAttrPtr a = find_attr(elem, utf8(name));
-        if (out) *out = a ? wrap((xmlNodePtr)a, doc) : NULL;
+        if (out) *out = a ? wrap((xmlNodePtr)a, d) : NULL;
         if (!a) return S_FALSE;
-        xmlUnlinkNode((xmlNodePtr)a); doc->detached.insert((xmlNodePtr)a);
+        xmlUnlinkNode((xmlNodePtr)a); d->detached.insert((xmlNodePtr)a);
         return S_OK;
     }
     HRESULT WINAPI get_item(LONG i, IXMLDOMNode **out) override
     {
         LOCK; if (!out) return E_INVALIDARG;
         xmlAttrPtr a = elem->properties; while (a && i > 0) { a = a->next; i--; }
-        *out = a && i == 0 ? wrap((xmlNodePtr)a, doc) : NULL;
+        *out = a && i == 0 ? wrap((xmlNodePtr)a, cur_doc()) : NULL;
         return *out ? S_OK : S_FALSE;
     }
     HRESULT WINAPI get_length(LONG *n) override { LOCK; if (!n) return E_INVALIDARG; LONG c = 0; for (xmlAttrPtr a = elem->properties; a; a = a->next) c++; *n = c; return S_OK; }
@@ -1238,22 +1241,23 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
         LOCK; if (!out || !name) return E_INVALIDARG;   /* a NULL name leaves *out alone */
         std::string n = utf8(name), u = utf8(uri);
         xmlAttrPtr a = u.empty() ? xmlHasProp(elem, X(n)) : xmlHasNsProp(elem, X(n), X(u));
-        *out = a ? wrap((xmlNodePtr)a, doc) : NULL;
+        *out = a ? wrap((xmlNodePtr)a, cur_doc()) : NULL;
         return a ? S_OK : S_FALSE;
     }
     HRESULT WINAPI removeQualifiedItem(BSTR name, BSTR uri, IXMLDOMNode **out) override
     {
         LOCK;
         if (!name) return E_INVALIDARG;
+        Document *d = cur_doc();
         std::string n = utf8(name), u = utf8(uri);
         xmlAttrPtr a = u.empty() ? xmlHasProp(elem, X(n)) : xmlHasNsProp(elem, X(n), X(u));
-        if (out) *out = a ? wrap((xmlNodePtr)a, doc) : NULL;
+        if (out) *out = a ? wrap((xmlNodePtr)a, d) : NULL;
         if (!a) return S_FALSE;
-        xmlUnlinkNode((xmlNodePtr)a); doc->detached.insert((xmlNodePtr)a);
+        xmlUnlinkNode((xmlNodePtr)a); d->detached.insert((xmlNodePtr)a);
         return S_OK;
     }
-    HRESULT WINAPI nextNode(IXMLDOMNode **out) override { HRESULT hr = get_item(pos, out); if (hr == S_OK) pos++; return hr; }
-    HRESULT WINAPI reset() override { pos = 0; return S_OK; }
+    HRESULT WINAPI nextNode(IXMLDOMNode **out) override { LOCK; HRESULT hr = get_item(pos, out); if (hr == S_OK) pos++; return hr; }
+    HRESULT WINAPI reset() override { LOCK; pos = 0; return S_OK; }
     HRESULT WINAPI get__newEnum(IUnknown **out) override { if (out) *out = NULL; return E_NOTIMPL; }
 };
 
@@ -1307,7 +1311,7 @@ template <class I> HRESULT WINAPI NodeImpl<I>::get_childNodes(IXMLDOMNodeList **
 {
     LOCK;
     if (!out) return E_INVALIDARG;
-    *out = new NodeList(doc, node, true);
+    *out = new NodeList((NodeImpl<IXMLDOMNode> *)this);
     return S_OK;
 }
 template <class I> HRESULT WINAPI NodeImpl<I>::get_attributes(IXMLDOMNamedNodeMap **out)
@@ -1315,7 +1319,7 @@ template <class I> HRESULT WINAPI NodeImpl<I>::get_attributes(IXMLDOMNamedNodeMa
     LOCK;
     if (!out) return E_INVALIDARG;
     if (node->type != XML_ELEMENT_NODE) { *out = NULL; return S_FALSE; }
-    *out = new AttrMap(doc, node, this);
+    *out = new AttrMap(node, (NodeImpl<IXMLDOMNode> *)this);
     return S_OK;
 }
 template <class I> HRESULT WINAPI NodeImpl<I>::get_ownerDocument(IXMLDOMDocument **out)
@@ -1395,7 +1399,7 @@ template <class I> HRESULT WINAPI NodeImpl<I>::put_nodeTypedValue(VARIANT v)
     LOCK;
     std::string dt = datatype();
     if ((dt == "bin.base64" || dt == "bin.hex") && v.vt == (VT_ARRAY | VT_UI1) && v.parray) {
-        if (v.parray->cDims < 1) return E_INVALIDARG;
+        if (v.parray->cDims != 1 || v.parray->cbElements != 1) return E_INVALIDARG;
         size_t n = v.parray->rgsabound[0].cElements;
         if (n && !v.parray->pvData) return E_INVALIDARG;
         const unsigned char *d = (const unsigned char *)v.parray->pvData;
@@ -2082,7 +2086,7 @@ HRESULT WINAPI Document::load(VARIANT src, VARIANT_BOOL *ok)
         tt_set_last_error(0);
         bytes = read_all(f);
     } else if (s.vt == (VT_ARRAY | VT_UI1) && s.parray) {
-        if (s.parray->cDims < 1 || (s.parray->rgsabound[0].cElements && !s.parray->pvData)) { tt_VariantClear(&s); return E_INVALIDARG; }
+        if (s.parray->cDims != 1 || s.parray->cbElements != 1 || (s.parray->rgsabound[0].cElements && !s.parray->pvData)) { tt_VariantClear(&s); return E_INVALIDARG; }
         size_t n = s.parray->rgsabound[0].cElements;
         if (n) bytes.assign((const char *)s.parray->pvData, n);
         tt_VariantClear(&s);

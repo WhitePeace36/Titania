@@ -687,13 +687,14 @@ void Eng::user_marshal_data(uint8_t *mem, const uint8_t *f)
         return;
     }
     if (must_alloc) memset(mem, 0, msize);
+    /* register LOG_USER before unmarshal so Eng::rollback frees partial allocations on mid-stream fault */
+    if (log) log->push_back({ LOG_USER, mem, nullptr, nullptr, f });
     cb.CBType = 2;
     uint8_t *start = m->Buffer;
     UmCall uc = { &q, &cb, 0, m->Buffer, mem, 0, nullptr, 2 };
     if (!tt_seh_guard(um_call_tramp, &uc, nullptr, nullptr, &code)) { fail(code ? code : RPC_X_BAD_STUB_DATA); return; }
     if (!uc.out_buf || uc.out_buf < start || uc.out_buf > m->BufferEnd) { fail(RPC_X_BAD_STUB_DATA); return; }
     m->Buffer = uc.out_buf;
-    if (log) log->push_back({ LOG_USER, mem, nullptr, nullptr, f });
 }
 
 void Eng::user_marshal(uint8_t *mem, const uint8_t *f)

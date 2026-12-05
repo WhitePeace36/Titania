@@ -403,6 +403,7 @@ long tt_com_apartment(void)
     if (com_init && com_apt != APT_MTA) return (long)syscall(SYS_gettid);
     return com_init || __atomic_load_n(&mta_users, __ATOMIC_ACQUIRE) ? 0 : -1;
 }
+namespace { void reset_sta_context(); }
 static WINAPI void tt_CoUninitialize(void)
 {
     if (!com_init) return;
@@ -414,6 +415,7 @@ static WINAPI void tt_CoUninitialize(void)
     else {
         tt_com_revoke_apartment((long)syscall(SYS_gettid));
         if (com_apt == APT_MAINSTA) __atomic_store_n(&main_sta_taken, false, __ATOMIC_RELEASE);
+        reset_sta_context();
     }
     com_apt = -1;
 }
@@ -468,14 +470,23 @@ struct IComThreadingInfo_ : tt::IUnknown {
     virtual HRESULT WINAPI SetCurrentLogicalThreadId(const GUID &id) = 0;
 };
 struct ComContext final : IComThreadingInfo_ {
+    bool immortal;
+    LONG refs;
+    explicit ComContext(bool imm) : immortal(imm), refs(1) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IUnknown_ctx || iid == IID_IComThreadingInfo_) { *out = this; return S_OK; }
+        if (iid == IID_IUnknown_ctx || iid == IID_IComThreadingInfo_) { AddRef(); *out = this; return S_OK; }
         *out = NULL; return E_NOINTERFACE;
     }
-    ULONG WINAPI AddRef() override { return 2; }    /* lives as long as its apartment: never freed */
-    ULONG WINAPI Release() override { return 1; }
+    ULONG WINAPI AddRef() override { return immortal ? 2u : (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        if (immortal) return 1u;
+        LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
     HRESULT WINAPI GetCurrentApartmentType(int *type) override
     {
         if (!type) return E_POINTER;
@@ -495,12 +506,19 @@ struct ComContext final : IComThreadingInfo_ {
     HRESULT WINAPI SetCurrentLogicalThreadId(const GUID &id) override { logical_id() = id; return S_OK; }
     static GUID &logical_id() { static thread_local GUID g; return g; }
 };
-ComContext mta_context;
-thread_local ComContext sta_context;
+ComContext mta_context(true);
+struct StaContextSlot {
+    ComContext *ctx = nullptr;
+    ComContext *get() { if (!ctx) ctx = new ComContext(false); return ctx; }
+    void reset() { if (ctx) { ctx->Release(); ctx = nullptr; } }
+    ~StaContextSlot() { reset(); }
+};
+thread_local StaContextSlot sta_context;
+void reset_sta_context() { sta_context.reset(); }
 ComContext *current_context(void)
 {
     bool implicit; int a = current_apartment(&implicit);
-    if (a == APT_STA || a == APT_MAINSTA) return &sta_context;
+    if (a == APT_STA || a == APT_MAINSTA) return sta_context.get();
     return &mta_context;   /* the MTA (also the implicit one) */
 }
 }

@@ -476,6 +476,12 @@ static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, 
     uint32_t scratch_cap = 0;
     memcpy(&scratch_cap, hdr + 4, 4);
     if (!scratch_cap) { *out = nullptr; if (len) *len = 0; return FALSE; }
+    if (!n) {
+        static const char empty_str[1] = "";
+        *out = (void *)empty_str;
+        if (len) *len = 0;
+        return TRUE;
+    }
     size_t off = (size_t)(v - (const uint8_t *)block);
     size_t vbytes = (size_t)n * 2;
     size_t scratch_off, slot_cap;

@@ -343,7 +343,7 @@ UINT r_view_modify(DWORD rh, int mode, Record *rec)
 int r_view_error(DWORD rh, ustr &col)
 {
     Wire q, a; q.u(OP_VIEW_ERROR).u(rh);
-    if (!rpc(q, a)) return -2;
+    if (!rpc(q, a)) return -1;
     int e = a.gi(); col = a.gs();
     return e;
 }

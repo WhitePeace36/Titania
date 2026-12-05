@@ -702,13 +702,14 @@ static WINAPI HRESULT tt_SafeArrayGetElement(SAFEARRAY *psa, LONG *idx, void *ou
 }
 static WINAPI HRESULT tt_SafeArrayCopyData(SAFEARRAY *src, SAFEARRAY *dst)
 {
-    if (!src || !dst || src->cDims != dst->cDims || src->cbElements != dst->cbElements) return E_INVALIDARG;
+    if (!src || !dst || !src->cDims || src->cDims != dst->cDims || src->cbElements != dst->cbElements) return E_INVALIDARG;
     for (USHORT i = 0; i < src->cDims; i++) if (src->rgsabound[i].cElements != dst->rgsabound[i].cElements) return E_INVALIDARG;
+    size_t bytes = 0;
+    if (!sa_bytes(src, src->rgsabound[0].cElements, &bytes)) return E_INVALIDARG;
     sa_clear_elements(dst);
     ULONG64 n = sa_count(src);
     if (!n) return S_OK;
-    size_t bytes = 0;
-    if (!src->pvData || !dst->pvData || !sa_bytes(src, src->rgsabound[0].cElements, &bytes)) return E_INVALIDARG;
+    if (!src->pvData || !dst->pvData) return E_INVALIDARG;
     if ((src->fFeatures & FADF_RECORD) && sa_rec(src)) {
         memset(dst->pvData, 0, bytes);
         for (ULONG64 i = 0; i < n; i++) {

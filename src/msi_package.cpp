@@ -98,6 +98,9 @@ static bool under_drive_c(const ustr &win)
             std::string cr(rp);
             return cr == croot || (cr.size() > croot.size() && cr.compare(0, croot.size(), croot) == 0 && cr[croot.size()] == '/');
         }
+        /* refuse dangling symlinks, symlink loops, or inaccessible path components */
+        struct stat lst;
+        if (lstat(probe.c_str(), &lst) == 0 || errno != ENOENT) return false;
         size_t sl = probe.rfind('/');
         if (sl == std::string::npos || sl == 0) return false;
         probe.resize(sl);
@@ -1922,10 +1925,21 @@ static UINT act_environment(Package *p, bool remove)
                 if (create_only && had && !is_part) return (UINT)ERROR_SUCCESS;
                 if (is_part) {
                     if (part.empty()) return (UINT)ERROR_SUCCESS;
-                    if (had && env_has_entry(old, part)) return (UINT)ERROR_SUCCESS;
-                    if (old.empty()) v = part;
-                    else if (append) v = old.back() == u';' ? old + part : old + u";" + part;
-                    else v = old[0] == u';' ? part + old : part + u";" + old;
+                    ustr add;
+                    for (size_t a = 0; a <= part.size(); ) {
+                        size_t b = part.find(u';', a);
+                        if (b == ustr::npos) b = part.size();
+                        ustr seg = part.substr(a, b - a);
+                        if (!seg.empty() && !(had && env_has_entry(old, seg)) && !env_has_entry(add, seg)) {
+                            if (!add.empty()) add += u';';
+                            add += seg;
+                        }
+                        a = b + 1;
+                    }
+                    if (add.empty()) return (UINT)ERROR_SUCCESS;
+                    if (old.empty()) v = add;
+                    else if (append) v = old.back() == u';' ? old + add : old + u";" + add;
+                    else v = old[0] == u';' ? add + old : add + u";" + old;
                 }
                 reg_set(root, key, name, v.find(u'%') != ustr::npos ? 2 : 1, v.c_str(), (DWORD)(v.size() + 1) * 2);
                 return (UINT)ERROR_SUCCESS;
@@ -2816,12 +2830,15 @@ UINT Package::sequence(const ustr &table)
         if (result != E_INSTALL_USEREXIT) result = E_INSTALL_FAILURE;
     } else rb_commit(rb, this);
     /* terminal actions: -1 success, -2 user exit, -3 failure, -4 suspend */
-    int term = result == ERROR_SUCCESS ? -1 : result == E_INSTALL_USEREXIT ? -2 : result == E_INSTALL_SUSPEND ? -4 : -3;
-    std::vector<Ptr<Record>> fin;
-    Ptr<Record> prm(new Record(1));
-    prm->f[1] = Field::of(term);
-    if (!db->run(u"SELECT `Action`, `Condition` FROM `" + table + u"` WHERE `Sequence` = ?", prm.get(), &fin))
-        for (auto &r : fin) if (eval_condition(r->str(2)) != 0) do_action(r->str(1));
+    {
+        JournalScope none(nullptr);
+        int term = result == ERROR_SUCCESS ? -1 : result == E_INSTALL_USEREXIT ? -2 : result == E_INSTALL_SUSPEND ? -4 : -3;
+        std::vector<Ptr<Record>> fin;
+        Ptr<Record> prm(new Record(1));
+        prm->f[1] = Field::of(term);
+        if (!db->run(u"SELECT `Action`, `Condition` FROM `" + table + u"` WHERE `Sequence` = ?", prm.get(), &fin))
+            for (auto &r : fin) if (eval_condition(r->str(2)) != 0) do_action(r->str(1));
+    }
     script_mode = false;
     return result;
 }

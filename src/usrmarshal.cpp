@@ -252,6 +252,23 @@ SfType sf_type(SAFEARRAY *sa, VARTYPE *vt_out)
     default: return SF_ERROR;
     }
 }
+bool vt_matches_sf(VARTYPE vt, SfType t)
+{
+    switch (t) {
+    case SF_I1: return vt == VT_I1 || vt == VT_UI1;
+    case SF_I2: return vt == VT_I2 || vt == VT_UI2 || vt == VT_BOOL;
+    case SF_I4: return vt == VT_I4 || vt == VT_UI4 || vt == VT_INT || vt == VT_UINT || vt == VT_R4 || vt == VT_ERROR ||
+                       (sizeof(void *) == 4 && (vt == VT_INT_PTR || vt == VT_UINT_PTR));
+    case SF_I8: return vt == VT_I8 || vt == VT_UI8 || vt == VT_R8 || vt == VT_DATE || vt == VT_CY ||
+                       (sizeof(void *) == 8 && (vt == VT_INT_PTR || vt == VT_UINT_PTR));
+    case SF_BSTR: return vt == VT_BSTR;
+    case SF_UNKNOWN: return vt == VT_UNKNOWN;
+    case SF_DISPATCH: return vt == VT_DISPATCH;
+    case SF_HAVEIID: return vt == VT_UNKNOWN || vt == VT_DISPATCH;
+    case SF_VARIANT: return vt == VT_VARIANT;
+    default: return false;
+    }
+}
 constexpr ULONG VARIANT_WIRE_HEADER = 20;   /* clSize, rpcReserved, vt, 3 reserved, switch_is */
 DWORD elem_wire_size(const SAFEARRAY *sa, SfType t)
 {
@@ -416,11 +433,14 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa)
     DWORD conf = 0;
     if (!w.get(conf)) return;
     if (conf != cells || expected != cells) { w.fail(RPC_S_INVALID_BOUND); return; }
+    if (t == SF_I1 || t == SF_I2 || t == SF_I4 || t == SF_I8) {
+        DWORD expect_el = t == SF_I1 ? 1u : t == SF_I2 ? 2u : t == SF_I4 ? 4u : 8u;
+        if (wire_elem != expect_el) { w.fail(RPC_X_BAD_STUB_DATA); return; }
+    }
     if (data_ptr) {
         if (t == SF_I1 || t == SF_I2 || t == SF_I4 || t == SF_I8) {
-            DWORD expect_el = t == SF_I1 ? 1u : t == SF_I2 ? 2u : t == SF_I4 ? 4u : 8u;
             uint64_t need_bytes = 0;
-            if (wire_elem != expect_el || __builtin_mul_overflow((uint64_t)cells, (uint64_t)wire_elem, &need_bytes) ||
+            if (__builtin_mul_overflow((uint64_t)cells, (uint64_t)wire_elem, &need_bytes) ||
                 need_bytes > 0xFFFFFFFFull || need_bytes > SIZE_MAX) {
                 w.fail(RPC_X_BAD_STUB_DATA);
                 return;
@@ -439,6 +459,7 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa)
         }
     }
     VARTYPE vt = (VARTYPE)(locks >> 16);
+    if (vt && !vt_matches_sf(vt, t)) { w.fail(RPC_S_INVALID_TAG); return; }
     if (!vt) {
         if (t == SF_HAVEIID) vt = (features & FADF_DISPATCH) ? VT_DISPATCH : VT_UNKNOWN;
         else if (t == SF_UNKNOWN) vt = VT_UNKNOWN;
@@ -459,15 +480,17 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa)
         if (api<sa_t>("oleaut32", "SafeArrayAllocData")(sa) < 0) { api<sa_t>("oleaut32", "SafeArrayDestroyDescriptor")(sa); sa = nullptr; }
     }
     if (!sa) { w.fail(RPC_X_NO_MEMORY); return; }
-    sa->fFeatures = (USHORT)((sa->fFeatures & AUTOSET) | (features & ~NO_COPY));   /* preserve type/IID flags; never mark heap data as static */
+    constexpr USHORT TYPE_FLAGS = FADF_BSTR | FADF_UNKNOWN | FADF_DISPATCH | FADF_VARIANT | FADF_HAVEIID | FADF_HAVEVARTYPE | FADF_RECORD;
+    sa->fFeatures = (USHORT)((sa->fFeatures & (AUTOSET | TYPE_FLAGS)) | (features & ~(NO_COPY | TYPE_FLAGS)));
     if (t == SF_HAVEIID) {
         sa->fFeatures |= FADF_HAVEIID;
         api<setiid_t>("oleaut32", "SafeArraySetIID")(sa, iid);
     }
     ULONG actual_cells = 0;
-    if (!cell_count_checked(sa, &actual_cells) || actual_cells != cells) {
+    bool bad_elem = sa->cbElements != elem_mem_size(wire_elem, t);
+    if (bad_elem || !cell_count_checked(sa, &actual_cells) || actual_cells != cells) {
         api<sa_t>("oleaut32", "SafeArrayDestroy")(sa);
-        w.fail(RPC_S_INVALID_BOUND);
+        w.fail(bad_elem ? RPC_X_BAD_STUB_DATA : RPC_S_INVALID_BOUND);
         return;
     }
     *psa = sa;
@@ -618,6 +641,7 @@ extern "C" WINAPI unsigned char *tt_VARIANT_UserMarshal(ULONG *flags, unsigned c
 }
 static void variant_unmarshal_w(ULONG *flags, Wire &w, VARIANT *v)
 {
+    if (!v) { w.fail(RPC_X_NULL_REF_POINTER); return; }
     if (w.depth >= MAX_WIRE_DEPTH) { w.fail(RPC_X_BAD_STUB_DATA); return; }
     if (!w.align(7)) return;
     DWORD cl_size = 0, rpc_res = 0, arm = 0;
@@ -780,10 +804,13 @@ extern "C" WINAPI unsigned char *tt_CLIPFORMAT_UserUnmarshal(ULONG *flags, unsig
     WCHAR last = 0;
     memcpy(&last, w.p + nbytes - 2, 2);
     if (last != 0) { w.fail(RPC_S_INVALID_BOUND); return w.p; }
-    std::vector<WCHAR> name(len);
-    memcpy(name.data(), w.p, nbytes);
-    w.p += nbytes;
-    UINT f = api<cfreg_t>("user32", "RegisterClipboardFormatW")(name.data());
+    UINT f = 0;
+    {
+        std::vector<WCHAR> name(len);
+        memcpy(name.data(), w.p, nbytes);
+        w.p += nbytes;
+        f = api<cfreg_t>("user32", "RegisterClipboardFormatW")(name.data());
+    }
     if (!f) { w.fail(DV_E_CLIPFORMAT_); return w.p; }
     *cf = (WORD)f;
     return w.p;
@@ -901,9 +928,14 @@ extern "C" WINAPI unsigned char *tt_HBITMAP_UserUnmarshal(ULONG *flags, unsigned
     memcpy(&bm, w.p, BITMAP_HEADER);
     w.p += BITMAP_HEADER;
     if (!w.need(n)) return w.p;
-    uint64_t row_bytes = 0, need_bits = 0;
+    uint64_t bpp = bm.bmBitsPixel ? (uint64_t)bm.bmBitsPixel : 1u;
+    uint64_t width_bits = 0, min_stride = 0, stride = 0, row_bytes = 0, need_bits = 0;
     if (bm.bmWidth < 0 || bm.bmHeight < 0 || bm.bmWidthBytes < 0 || !bm.bmPlanes ||
-        __builtin_mul_overflow((uint64_t)bm.bmHeight, (uint64_t)bm.bmWidthBytes, &row_bytes) ||
+        __builtin_mul_overflow((uint64_t)bm.bmWidth, bpp, &width_bits) ||
+        width_bits > UINT64_MAX - 15u ||
+        (min_stride = ((width_bits + 15u) / 16u) * 2u, bm.bmWidth > 0 && (uint64_t)bm.bmWidthBytes < min_stride) ||
+        (stride = (uint64_t)bm.bmWidthBytes > min_stride ? (uint64_t)bm.bmWidthBytes : min_stride,
+         __builtin_mul_overflow((uint64_t)bm.bmHeight, stride, &row_bytes)) ||
         __builtin_mul_overflow(row_bytes, (uint64_t)bm.bmPlanes, &need_bits) ||
         (uint64_t)n < need_bits) {
         w.fail(RPC_X_BAD_STUB_DATA);
