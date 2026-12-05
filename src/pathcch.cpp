@@ -270,8 +270,7 @@ static WINAPI HRESULT tt_PathCchFindExtension(const WCHAR *path, size_t cch, con
     if (ext) *ext = NULL;
     if (!path || !ext || !cch || cch > MAX_CCH) return E_INVALIDARG;
     const WCHAR *dot = NULL, *p = path;
-    for (; *p; p++) {
-        if ((size_t)(p - path) >= cch) return E_INVALIDARG;
+    for (; (size_t)(p - path) < cch && *p; p++) {
         if (*p == '\\' || *p == ' ') dot = NULL;
         else if (*p == '.') dot = p;
     }
@@ -334,13 +333,14 @@ static WINAPI HRESULT tt_PathCchSkipRoot(const WCHAR *path, const WCHAR **end)
 }
 static WINAPI HRESULT tt_PathCchStripToRoot(WCHAR *path, size_t cch)
 {
-    if (!path || !*path || !cch || cch > MAX_CCH) return E_INVALIDARG;
+    if (!path || !cch || cch > MAX_CCH) return E_INVALIDARG;
+    size_t n = wnlen(path, cch);
+    if (n == cch || !n) return E_INVALIDARG;
     if (is_unc(path) || is_prefixed_unc(path)) {           /* "\\a\b\c" -> "\\a\b" */
         WCHAR *e = (WCHAR *)seg_end(path + (is_unc(path) ? 2 : 8));
         if (!*e) return S_FALSE;
         e = (WCHAR *)seg_end(e + 1);
         if (!*e) return S_FALSE;
-        if ((size_t)(e - path) >= cch) return E_INVALIDARG;
         *e = 0;
         return S_OK;
     }

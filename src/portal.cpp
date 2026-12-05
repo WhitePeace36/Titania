@@ -97,6 +97,7 @@ unsigned token_counter;
 
 int tt_portal_choose(const tt_portal_request &req, std::vector<std::string> *paths, int *chosen_filter)
 {
+    if (!paths) return TT_PORTAL_UNAVAILABLE;
     paths->clear();
     if (chosen_filter) *chosen_filter = -1;
     if (!tt_dbus_load()) return TT_PORTAL_UNAVAILABLE;
@@ -109,7 +110,13 @@ int tt_portal_choose(const tt_portal_request &req, std::vector<std::string> *pat
     /* the Request object path follows from our unique name and the token */
     char token[64];
     snprintf(token, sizeof token, "titania%d_%u", (int)getpid(), __atomic_add_fetch(&token_counter, 1, __ATOMIC_RELAXED));
-    std::string sender = dbus.bus_get_unique_name(c) + 1;
+    const char *unique = dbus.bus_get_unique_name(c);
+    if (!unique || !unique[0]) {
+        TT_TRACE("portal: no bus unique name\n");
+        dbus.connection_close(c); dbus.connection_unref(c);
+        return TT_PORTAL_UNAVAILABLE;
+    }
+    std::string sender = unique[0] == ':' ? unique + 1 : unique;
     for (char &ch : sender) if (ch == '.') ch = '_';
     std::string path = "/org/freedesktop/portal/desktop/request/" + sender + "/" + token;
     std::string match = "type='signal',interface='org.freedesktop.portal.Request',member='Response',path='" + path + "'";
@@ -118,6 +125,7 @@ int tt_portal_choose(const tt_portal_request &req, std::vector<std::string> *pat
 
     const char *method = req.kind == tt_portal_request::SAVE ? "SaveFile" : "OpenFile";
     DBusMessage *m = dbus.new_method_call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.FileChooser", method);
+    if (!m) { dbus.connection_close(c); dbus.connection_unref(c); return TT_PORTAL_UNAVAILABLE; }
     DBusMessageIter_ it, arr;
     dbus.iter_init_append(m, &it);
     tt_dbus_append_str(&it, "");   /* parent window */
@@ -180,20 +188,22 @@ int tt_portal_choose(const tt_portal_request &req, std::vector<std::string> *pat
                 done = true;
                 DBusMessageIter_ si;
                 unsigned code = 2;
+                bool has_dict = false;
                 if (dbus.iter_init(s, &si) && dbus.iter_get_arg_type(&si) == T_UINT32) {
                     dbus.iter_get_basic(&si, &code);
-                    dbus.iter_next(&si);
+                    has_dict = dbus.iter_next(&si) != 0;
                 }
                 result = code == 0 ? TT_PORTAL_OK : code == 1 ? TT_PORTAL_CANCELLED : TT_PORTAL_UNAVAILABLE;
-                if (code == 0 && dbus.iter_get_arg_type(&si) == T_ARRAY) {
+                if (code == 0 && has_dict && dbus.iter_get_arg_type(&si) == T_ARRAY) {
                     DBusMessageIter_ dict;
                     dbus.iter_recurse(&si, &dict);
                     for (; dbus.iter_get_arg_type(&dict) == T_DICT; dbus.iter_next(&dict)) {
                         DBusMessageIter_ e, v;
                         const char *key = nullptr;
                         dbus.iter_recurse(&dict, &e);
+                        if (dbus.iter_get_arg_type(&e) != T_STRING) continue;
                         dbus.iter_get_basic(&e, &key);
-                        dbus.iter_next(&e);
+                        if (!dbus.iter_next(&e) || dbus.iter_get_arg_type(&e) != T_VARIANT) continue;
                         dbus.iter_recurse(&e, &v);
                         if (!key) continue;
                         if (!strcmp(key, "uris") && dbus.iter_get_arg_type(&v) == T_ARRAY) {
