@@ -214,14 +214,18 @@ static bool frame_ok(EXCEPTION_REGISTRATION_RECORD *f)
 /* region: the no-suspend state at the raise, back when the filter continues the code (bug: it stayed 0, the code's
  * region left -1) */
 uintptr_t tt_raise_return_pc32;   /* src/loader.cpp: "leave; ret 16" in kernelbase's image, after "push ebp; mov ebp,esp" */
+uintptr_t tt_ntdll_fault_pc32;    /* src/loader.cpp: "leave; ret 16" in ntdll's nt_body page */
+__thread uintptr_t tt_raise_fault_pc32;   /* one-shot per-call override for ntdll builtins (MD5*) */
 static void raise_caller(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, char *out, size_t n)
 {
     out[0] = 0;
     uintptr_t pc = __atomic_load_n(&tt_raise_return_pc32, __ATOMIC_ACQUIRE);
+    uintptr_t ntpc = __atomic_load_n(&tt_ntdll_fault_pc32, __ATOMIC_ACQUIRE);
+    uintptr_t ea = (uintptr_t)rec->ExceptionAddress;
+    bool match = (pc && ea == pc && (uintptr_t)ctx->Eip == pc) || (ntpc && ea == ntpc && (uintptr_t)ctx->Eip == ntpc);
     size_t ret;
     uintptr_t ra = (uintptr_t)ctx->Esp + 4;
-    if (!pc || (uintptr_t)rec->ExceptionAddress != pc || (uintptr_t)ctx->Eip != pc ||
-        ra < (uintptr_t)ctx->Esp || !tt_seh_safe_read(ra, &ret, sizeof ret)) return;
+    if (!match || ra < (uintptr_t)ctx->Esp || !tt_seh_safe_read(ra, &ret, sizeof ret)) return;
     tt_module *m = tt_find_module_by_addr((const void *)ret);
     if (m) snprintf(out, n, ", raised by %s+%#lx", m->name, (unsigned long)(ret - (uintptr_t)m->base));
     else snprintf(out, n, ", raised by %#lx", (unsigned long)ret);
@@ -376,7 +380,10 @@ extern "C" void __attribute__((noreturn)) tt_raise_exception_impl32(DWORD code, 
     /* raised from inside RaiseException, as on Windows, not from the caller: the context is at kernelbase's
      * "leave; ret 16" in an ebp frame below the return address (bug: ExceptionAddress was the caller's; the .NET Framework's
      * clr.dll takes a managed fault it re-raises for a fault of its own and fails fast, as on x64, topic 186) */
-    if (uintptr_t pc = __atomic_load_n(&tt_raise_return_pc32, __ATOMIC_ACQUIRE)) {
+    uintptr_t pc = tt_raise_fault_pc32;
+    tt_raise_fault_pc32 = 0;
+    if (!pc) pc = __atomic_load_n(&tt_raise_return_pc32, __ATOMIC_ACQUIRE);
+    if (pc) {
         /* the saved ebp goes to the padding between tt_RaiseException's CONTEXT and its return address */
         ctx->Eip = (DWORD)pc;
         ctx->Esp -= 24;

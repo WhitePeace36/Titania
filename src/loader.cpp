@@ -383,7 +383,7 @@ static uint8_t *ntdll_stubs, *win32u_stubs;
 static bool is_stub_base(const uint8_t *at) { return at == __atomic_load_n(&ntdll_stubs, __ATOMIC_ACQUIRE) || at == __atomic_load_n(&win32u_stubs, __ATOMIC_ACQUIRE); }
 /* instrcb.cpp: ntdll's system call stubs (NULL: none, the Nt exports are the builtins) */
 uint8_t *tt_ntdll_stubs(void) { return __atomic_load_n(&ntdll_stubs, __ATOMIC_ACQUIRE); }
-extern "C" { uintptr_t tt_raise_return_pc; }   /* src/seh.cpp */
+extern "C" { uintptr_t tt_raise_return_pc; uintptr_t tt_ntdll_fault_pc; }   /* src/seh.cpp */
 extern "C" void *tt_instr_continue;   /* src/instrcb.cpp */
 extern "C" void *tt_instr_kued;       /* src/seh.cpp */
 extern "C" void *tt_instr_kuad;       /* src/instrcb.cpp */
@@ -753,6 +753,7 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
     emit(NT_BODY_UTS_OFF, 0x00);
     emit(NT_BODY_TPW_OFF, 0x08);
     emit(NT_BODY_TPWAIT_OFF, 0x10);
+    at[NT_BODY_RET_OFF] = 0xC3;   /* ret: MD5* fault PC inside ntdll.dll */
     emit(NT_BODY_KUED_OFF, 0x18);
     emit(NT_BODY_KUAD_OFF, 0x20);
     emit(NT_BODY_LDR_OFF, 0x28);
@@ -760,6 +761,12 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
     at[NT_BODY_DBGBP_OFF]  = 0xCC; at[NT_BODY_DBGBP_OFF + 1]  = 0xC3;   /* int3; ret */
 }
 static uint32_t nt_body_base_rva(void) { return layout_of("ntdll", true).nt_body_rva; }
+#else
+static void nt_body_ret_code32(uint8_t *at)
+{
+    static const uint8_t code[] = { 0x55, 0x89, 0xE5, 0xC9, 0xC2, 0x10, 0x00 };   /* push ebp; mov ebp,esp; leave; ret $16 */
+    memcpy(at + NT_BODY_RET_OFF, code, sizeof code);
+}
 #endif
 /* the headers of a builtin image into the zeroed page b. Every section's file data lies at its RVA (PointerToRawData ==
  * VirtualAddress), so the system32 file is the image as memory has it; the table is zeros on disk (no raw data). */
@@ -841,7 +848,10 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
     if (L.nt_body) nt_body_code(b + L.nt_body_rva, L.nt_body_rva, L.data_rva);
     if (L.body) k32_body_code(b + L.body_rva, L.body_rva, L.data_rva);
 #else
-    if (L.nt_body) memset(out.data() + L.nt_body_rva, 0xCC, 0x1000);
+    if (L.nt_body) {
+        memset(out.data() + L.nt_body_rva, 0xCC, 0x1000);
+        nt_body_ret_code32(out.data() + L.nt_body_rva);
+    }
 #endif
     if (L.raise) raise_page_code(out.data() + L.raise_rva);
     if (!rsrc.empty()) memcpy(out.data() + L.rsrc_rva, rsrc.data(), rsrc.size());
@@ -1083,6 +1093,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             memcpy(ptrs + 0x28, &fn_ldr, sizeof fn_ldr);
             mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
             mprotect(ptrs, 0x1000, PROT_READ);
+            __atomic_store_n(&tt_ntdll_fault_pc, (uintptr_t)(at + NT_BODY_RET_OFF), __ATOMIC_RELEASE);
             __atomic_store_n(&tt_instr_kued, (void *)(at + NT_BODY_KUED_OFF), __ATOMIC_RELEASE);
             __atomic_store_n(&tt_instr_kuad, (void *)(at + NT_BODY_KUAD_OFF), __ATOMIC_RELEASE);
             __atomic_store_n(&tt_instr_ldr, (void *)(at + NT_BODY_LDR_OFF), __ATOMIC_RELEASE);
@@ -1097,7 +1108,10 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             emit_jmp(at + NT_BODY_UTS_OFF, (void *)tt_RtlUserThreadStart);
             emit_jmp(at + NT_BODY_TPW_OFF, (void *)tt_tp_worker_main);
             emit_jmp(at + NT_BODY_TPWAIT_OFF, (void *)tt_tp_waiter_main);
+            nt_body_ret_code32(at);
             mprotect(at, 0x1000, PROT_READ | PROT_EXEC);
+            extern uintptr_t tt_ntdll_fault_pc32;   /* src/seh32.cpp */
+            __atomic_store_n(&tt_ntdll_fault_pc32, (uintptr_t)(at + NT_BODY_RET_OFF + 3), __ATOMIC_RELEASE);
 #endif
             tt_memory_register(at, 0x1000, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base);
             __atomic_store_n(&nt_body, at, __ATOMIC_RELEASE);

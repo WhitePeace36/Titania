@@ -2419,8 +2419,11 @@ static void md5_transform(uint32_t state[4], const uint8_t block[64])
 extern __thread uintptr_t tt_peek_fault_addr;   /* kernel32_heap.cpp / seh*.cpp */
 extern __thread int tt_peek_fault_vm;
 #ifdef __x86_64__
-extern "C" WINAPI void tt_raise_exception_retriable(DWORD, DWORD, DWORD, const ULONG_PTR *, CONTEXT *);
+extern "C" uintptr_t tt_ntdll_fault_pc;
+extern "C" WINAPI void tt_raise_exception_retriable(DWORD, DWORD, DWORD, const ULONG_PTR *, CONTEXT *, uintptr_t fault_pc);
 #else
+extern uintptr_t tt_ntdll_fault_pc32;
+extern __thread uintptr_t tt_raise_fault_pc32;
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 #endif
 
@@ -2740,9 +2743,10 @@ extern "C" __attribute__((used)) WINAPI md5_resume_state *tt_md5_final_inner(voi
 extern "C" __attribute__((used, no_sanitize_address)) WINAPI void tt_md5_handle_fault(md5_resume_state *tls, CONTEXT *caller_ctx)
 {
     md5_resume_state st = *tls;   /* local copy: re-entrant if a handler calls MD5* */
+    uintptr_t fault_pc = __atomic_load_n(&tt_ntdll_fault_pc, __ATOMIC_ACQUIRE);
     for (;;) {
         CONTEXT ctx = *caller_ctx;
-        tt_raise_exception_retriable(st.flt.code, 0, 2, st.flt.info, &ctx);
+        tt_raise_exception_retriable(st.flt.code, 0, 2, st.flt.info, &ctx, fault_pc);
         if (md5_resume(&st)) return;
     }
 }
@@ -2769,7 +2773,9 @@ MD5_SEH_WRAP(tt_MD5Final, tt_md5_final_inner)
 static __attribute__((noinline, no_sanitize_address)) void md5_handle_fault_32(md5_resume_state *tls)
 {
     md5_resume_state st = *tls;
+    uintptr_t fault_pc = __atomic_load_n(&tt_ntdll_fault_pc32, __ATOMIC_ACQUIRE);
     for (;;) {
+        tt_raise_fault_pc32 = fault_pc;
         tt_RaiseException(st.flt.code, 0, 2, st.flt.info);
         if (md5_resume(&st)) return;
     }
@@ -3109,7 +3115,22 @@ static WINAPI BOOL tt_RefreshPolicy(BOOL machine) { (void)machine; return TRUE; 
 static WINAPI BOOL tt_RefreshPolicyEx(BOOL machine, DWORD opts) { (void)machine; (void)opts; return TRUE; }
 TT_EXPORTS("userenv", userenv_gp, TT_X(RegisterGPNotification), TT_X(UnregisterGPNotification), TT_X(RefreshPolicy), TT_X(RefreshPolicyEx))
 
+static WINAPI NTSTATUS_ tt_RtlWow64GetProcessMachines(HANDLE process, USHORT *current_ret, USHORT *native_ret)
+{
+    if (current_ret && !tt_mem_writable(current_ret, sizeof *current_ret)) return ST_ACCESS_VIOLATION;
+    if (native_ret && !tt_mem_writable(native_ret, sizeof *native_ret)) return ST_ACCESS_VIOLATION;
+    extern int tt_process_is_32bit(HANDLE h);
+    int r = tt_process_is_32bit(process);
+    if (r < 0) return ST_INVALID_HANDLE;
+    USHORT cur = r ? 0x014Cu /* IMAGE_FILE_MACHINE_I386 */ : 0u;
+    USHORT nat = 0x8664u /* IMAGE_FILE_MACHINE_AMD64 */;
+    if (current_ret) memcpy(current_ret, &cur, sizeof cur);
+    if (native_ret) memcpy(native_ret, &nat, sizeof nat);
+    return ST_SUCCESS;
+}
+
 TT_EXPORTS("ntdll", ntdll_nt,
+    TT_X(RtlWow64GetProcessMachines),
     TT_X(NtCreateFile), TT_X(NtOpenFile), TT_X(NtClose), TT_X(NtQueryInformationFile), TT_X(NtQueryAttributesFile), TT_X(NtQueryFullAttributesFile),
     { "ZwQueryAttributesFile", (void *)tt_NtQueryAttributesFile }, { "ZwQueryFullAttributesFile", (void *)tt_NtQueryFullAttributesFile }, TT_X(NtSetInformationFile),
     TT_X(NtQueryVolumeInformationFile), TT_X(NtQueryDirectoryFile), TT_X(NtDeviceIoControlFile), TT_X(NtFsControlFile), TT_X(NtCreateNamedPipeFile),

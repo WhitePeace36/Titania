@@ -184,13 +184,19 @@ NTSTATUS = {
     0xC0000035: "Object Name already exists.",
     0xC000003A: "{Path Not Found}\nThe path %hs does not exist.",
     0xC0000043: "A file cannot be opened because the share access flags are incompatible.",
+    0xC0000089: "Indicates the specified image file did not contain a resource section.",
+    0xC000008A: "Indicates the specified resource type cannot be found in the image file.",
+    0xC000008B: "Indicates the specified resource name cannot be found in the image file.",
+    0xC000008C: "{EXCEPTION}\nArray bounds exceeded.",
     0xC0000094: "{EXCEPTION}\nInteger division by zero.",
     0xC000009A: "Insufficient system resources exist to complete the API.",
     0xC00000FD: "A new guard page for the stack cannot be created.",
+    0xC0000109: "The system cannot find message text for message number 0x%1 in the message file for %2.",
     0xC0000120: "The I/O request was canceled.",
     0xC0000135: "{Unable To Locate Component}\nThis application has failed to start because %hs was not found. "
                 "Re-installing the application may fix this problem.",
     0xC0000139: "{Entry Point Not Found}\nThe procedure entry point %hs could not be located in the dynamic link library %hs.",
+    0xC0000204: "Indicates the specified resource language ID cannot be found in the image file.",
     0xC0000409: "The system detected an overrun of a stack-based buffer in this application. This overrun could "
                 "potentially allow a malicious user to gain control of this application.",
 }

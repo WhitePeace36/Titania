@@ -652,13 +652,16 @@ static LONG call_veh(veh **list, EXCEPTION_RECORD *rec, CONTEXT *ctx)
 /* RaiseException raises from kernelbase's "ret" (tt_raise_exception_impl): the logs name the caller too, the
  * return address on the context's stack (bug: every raised exception showed as kernelbase.dll+0x200000) */
 extern "C" uintptr_t tt_raise_return_pc;   /* src/loader.cpp */
+extern "C" uintptr_t tt_ntdll_fault_pc;    /* src/loader.cpp: "ret" in ntdll's nt_body page */
 static void raise_caller(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, char *out, size_t n)
 {
     out[0] = 0;
     uintptr_t pc = __atomic_load_n(&tt_raise_return_pc, __ATOMIC_ACQUIRE);
+    uintptr_t ntpc = __atomic_load_n(&tt_ntdll_fault_pc, __ATOMIC_ACQUIRE);
+    uintptr_t ea = (uintptr_t)rec->ExceptionAddress;
+    bool match = (pc && ea == pc && ctx->Rip == pc) || (ntpc && ea == ntpc && ctx->Rip == ntpc);
     size_t ret;
-    if (!pc || (uintptr_t)rec->ExceptionAddress != pc || ctx->Rip != pc ||
-        !tt_seh_safe_read((uintptr_t)ctx->Rsp, &ret, sizeof ret)) return;
+    if (!match || !tt_seh_safe_read((uintptr_t)ctx->Rsp, &ret, sizeof ret)) return;
     tt_module *m = tt_find_module_by_addr((const void *)ret);
     if (m) snprintf(out, n, ", raised by %s+%#llx", m->name, (unsigned long long)(ret - (uintptr_t)m->base));
     else snprintf(out, n, ", raised by %#llx", (unsigned long long)ret);
@@ -986,10 +989,12 @@ extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD na
 
 /* Retriable variant for builtin functions that raise Win32 faults from a PE caller's context:
  * returns if a handler returns EXCEPTION_CONTINUE_EXECUTION without redirecting Rip/Rsp so the
- * builtin can retry the faulting memory access (e.g. after PAGE_GUARD or VirtualProtect in VEH). */
-extern "C" WINAPI void tt_raise_exception_retriable(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
+ * builtin can retry the faulting memory access (e.g. after PAGE_GUARD or VirtualProtect in VEH).
+ * fault_pc overrides the default kernelbase return stub (e.g. tt_ntdll_fault_pc for ntdll!MD5*). */
+extern "C" WINAPI void tt_raise_exception_retriable(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx, uintptr_t fault_pc)
 {
-    if (uintptr_t pc = __atomic_load_n(&tt_raise_return_pc, __ATOMIC_ACQUIRE)) { ctx->Rip = pc; ctx->Rsp -= 8; }
+    uintptr_t pc = fault_pc ? fault_pc : __atomic_load_n(&tt_raise_return_pc, __ATOMIC_ACQUIRE);
+    if (pc) { ctx->Rip = pc; ctx->Rsp -= 8; }
     EXCEPTION_RECORD rec = { code, flags & EXCEPTION_NONCONTINUABLE, NULL, (void *)ctx->Rip, 0, { 0 } };
     if (nargs > EXCEPTION_MAXIMUM_PARAMETERS) nargs = EXCEPTION_MAXIMUM_PARAMETERS;
     if (args) { rec.NumberParameters = nargs; memcpy(rec.ExceptionInformation, args, nargs * sizeof(ULONG_PTR)); }
