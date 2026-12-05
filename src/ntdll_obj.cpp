@@ -314,13 +314,16 @@ bool tt_nt_known_dll_resolve(const void *oa_p, std::string &dll_out, bool &wow64
         return ST_OBJECT_NAME_NOT_FOUND;
     };
 
+    std::u16string raw; bool has = false;
+    NTSTATUS name_st = read_name(raw, has);
+    if (name_st == ST_ACCESS_VIOLATION) { *status_out = ST_ACCESS_VIOLATION; return true; }
+
     if (oa.RootDirectory) {
         tt::Ref r = tt::handle(oa.RootDirectory, 0);
         if (!r || r->type != TT_OBJ_CUSTOM || r->u.custom.kind != DIR_KIND) return false;
         int d = dir_of(r.get());
         if (d == DIR_KNOWNDLLS || d == DIR_KNOWNDLLS32) {
-            std::u16string raw; bool has = false;
-            if (NTSTATUS st = read_name(raw, has)) { *status_out = st; return true; }
+            if (name_st) { *status_out = name_st; return true; }
             if (!has) { *status_out = ST_OBJECT_NAME_INVALID; return true; }
             if (raw.empty()) { *status_out = ST_OBJECT_TYPE_MISMATCH; return true; }
             if (raw[0] == u'\\') { *status_out = ST_OBJECT_PATH_SYNTAX_BAD; return true; }
@@ -328,9 +331,7 @@ bool tt_nt_known_dll_resolve(const void *oa_p, std::string &dll_out, bool &wow64
             return true;
         }
         if (d == DIR_ROOT) {
-            std::u16string raw; bool has = false;
-            if (NTSTATUS st = read_name(raw, has)) { if (st == ST_ACCESS_VIOLATION) { *status_out = st; return true; } return false; }
-            if (!has || raw.empty()) return false;
+            if (name_st || !has || raw.empty()) return false;
             size_t u = 0;
             bool is32 = false;
             if (eq_prefix((const WCHAR *)raw.data(), raw.size(), "KnownDlls32", &u, ci) && (u == raw.size() || raw[u] == u'\\'))
@@ -344,9 +345,7 @@ bool tt_nt_known_dll_resolve(const void *oa_p, std::string &dll_out, bool &wow64
         return false;
     }
 
-    std::u16string raw; bool has = false;
-    if (NTSTATUS st = read_name(raw, has)) { if (st == ST_ACCESS_VIOLATION) { *status_out = st; return true; } return false; }
-    if (!has || raw.empty() || raw[0] != u'\\') return false;
+    if (name_st || !has || raw.empty() || raw[0] != u'\\') return false;
     size_t u = 0;
     bool is32 = false;
     if (eq_prefix((const WCHAR *)raw.data(), raw.size(), "\\KnownDlls32", &u, ci) && (u == raw.size() || raw[u] == u'\\'))

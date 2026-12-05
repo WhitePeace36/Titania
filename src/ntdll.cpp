@@ -2252,17 +2252,21 @@ static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T l
         SIZE_T need = sizeof(SII);
         if (ret) memcpy(ret, &need, sizeof need);
         if (!buf || len < sizeof(SII)) return ST_INFO_LENGTH_MISMATCH;
-        uint8_t hdr[4096] = {};
-        ssize_t got = pread(o->u.mapping.fd, hdr, sizeof hdr, 0);
-        if (got < 0x78 || hdr[0] != 'M' || hdr[1] != 'Z') return (NTSTATUS_)0xC000007B;
-        uint32_t pe = 0; memcpy(&pe, hdr + 0x3C, 4);
-        if (pe > (size_t)got - 0x78 || memcmp(hdr + pe, "PE\0\0", 4)) return (NTSTATUS_)0xC000007B;
+        uint8_t dos[0x40];
+        if (pread(o->u.mapping.fd, dos, sizeof dos, 0) != (ssize_t)sizeof dos || dos[0] != 'M' || dos[1] != 'Z')
+            return (NTSTATUS_)0xC000007B;
+        uint32_t pe = 0; memcpy(&pe, dos + 0x3C, 4);
+        uint8_t coff[24];
+        if (pe > 0x10000000u || pread(o->u.mapping.fd, coff, sizeof coff, (off_t)pe) != (ssize_t)sizeof coff || memcmp(coff, "PE\0\0", 4))
+            return (NTSTATUS_)0xC000007B;
         uint16_t machine = 0, ohsz = 0, chars = 0, magic = 0;
-        memcpy(&machine, hdr + pe + 4, 2);
-        memcpy(&ohsz, hdr + pe + 20, 2);
-        memcpy(&chars, hdr + pe + 22, 2);
-        const uint8_t *opt = hdr + pe + 24;
-        if ((size_t)pe + 24 + ohsz > (size_t)got) return (NTSTATUS_)0xC000007B;
+        memcpy(&machine, coff + 4, 2);
+        memcpy(&ohsz, coff + 20, 2);
+        memcpy(&chars, coff + 22, 2);
+        uint8_t opt[112] = {};
+        size_t want_opt = ohsz < sizeof opt ? ohsz : sizeof opt;
+        if (want_opt < 96 || pread(o->u.mapping.fd, opt, want_opt, (off_t)(pe + 24)) != (ssize_t)want_opt)
+            return (NTSTATUS_)0xC000007B;
         memcpy(&magic, opt, 2);
         if ((magic != 0x10Bu && magic != 0x20Bu) || ohsz < (magic == 0x20Bu ? 112 : 96)) return (NTSTATUS_)0xC000007B;
         uint32_t size_of_code = 0, entry_rva = 0, checksum = 0, loader_flags = 0;

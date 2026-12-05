@@ -4478,20 +4478,41 @@ static void test_known_dlls(void)
     OA bad_len_oa = { 0, NULL, &u, 0x40, NULL, NULL };
     CHECK(pNtOpenSection(&bad, SECTION_MAP_READ, &bad_len_oa) == ST_INVALID_PARAMETER);
 
-    /* H3: bad SectionHandle / ObjectAttributes / ObjectName pointers -> STATUS_ACCESS_VIOLATION */
+    /* H3 + RL1: bad SectionHandle / ObjectAttributes / ObjectName pointers -> STATUS_ACCESS_VIOLATION */
     oa = (OA){ sizeof oa, NULL, &u, 0x40, NULL, NULL };
     CHECK(pNtOpenSection(NULL, SECTION_MAP_READ, &oa) == (NTSTATUS)0xC0000005);
     CHECK(pNtOpenSection((HANDLE *)(ULONG_PTR)0x100, SECTION_MAP_READ, &oa) == (NTSTATUS)0xC0000005);
     CHECK(pNtOpenSection(&bad, SECTION_MAP_READ, (OA *)(ULONG_PTR)0x100) == (NTSTATUS)0xC0000005);
     OA bad_on_oa = { sizeof bad_on_oa, NULL, (USTR *)(ULONG_PTR)0x100, 0x40, NULL, NULL };
     CHECK(pNtOpenSection(&bad, SECTION_MAP_READ, &bad_on_oa) == (NTSTATUS)0xC0000005);
+    {
+        USTR bno_u; us(&bno_u, L"\\BaseNamedObjects");
+        OA bno_oa = { sizeof bno_oa, NULL, &bno_u, 0x40, NULL, NULL };
+        HANDLE bno = NULL;
+        CHECK(pNtOpenDirectoryObject(&bno, 1, &bno_oa) == 0 && bno != NULL);
+        if (bno) {
+            OA bno_bad_on = { sizeof bno_bad_on, bno, (USTR *)(ULONG_PTR)0x100, 0x40, NULL, NULL };
+            CHECK(pNtOpenSection(&bad, SECTION_MAP_READ, &bno_bad_on) == (NTSTATUS)0xC0000005);
+            USTR bad_buf_u = { 10, 10, (WCHAR *)(ULONG_PTR)0x100 };
+            OA bno_bad_buf = { sizeof bno_bad_buf, bno, &bad_buf_u, 0x40, NULL, NULL };
+            CHECK(pNtOpenSection(&bad, SECTION_MAP_READ, &bno_bad_buf) == (NTSTATUS)0xC0000005);
+            CloseHandle(bno);
+        }
+        OA inv_root_bad_on = { sizeof inv_root_bad_on, (HANDLE)(ULONG_PTR)0xdead, (USTR *)(ULONG_PTR)0x100, 0x40, NULL, NULL };
+        CHECK(pNtOpenSection(&bad, SECTION_MAP_READ, &inv_root_bad_on) == (NTSTATUS)0xC0000005);
+    }
 
-    /* M2: disallowed access masks (including combined with MAXIMUM_ALLOWED) and execute view right check */
+    /* M2 + RM2: disallowed access masks (including ACCESS_SYSTEM_SECURITY, reserved bits, and MAXIMUM_ALLOWED combos) */
     CHECK(pNtOpenSection(&bad, SECTION_MAP_WRITE, &oa) == ST_ACCESS_DENIED);
     CHECK(pNtOpenSection(&bad, MAXIMUM_ALLOWED | SECTION_MAP_WRITE, &oa) == ST_ACCESS_DENIED);
     CHECK(pNtOpenSection(&bad, DELETE, &oa) == ST_ACCESS_DENIED);
     CHECK(pNtOpenSection(&bad, WRITE_DAC, &oa) == ST_ACCESS_DENIED);
     CHECK(pNtOpenSection(&bad, WRITE_OWNER, &oa) == ST_ACCESS_DENIED);
+    CHECK(pNtOpenSection(&bad, 0x01000000 /* ACCESS_SYSTEM_SECURITY */, &oa) == (NTSTATUS)0xC0000061);
+    CHECK(pNtOpenSection(&bad, 0x01000000 | SECTION_MAP_READ, &oa) == (NTSTATUS)0xC0000061);
+    CHECK(pNtOpenSection(&bad, 0x01000000 | MAXIMUM_ALLOWED, &oa) == (NTSTATUS)0xC0000061);
+    CHECK(pNtOpenSection(&bad, 0x04000000, &oa) == ST_ACCESS_DENIED);
+    CHECK(pNtOpenSection(&bad, 0x08000000 | SECTION_MAP_READ, &oa) == ST_ACCESS_DENIED);
     HANDLE sec_ro = NULL;
     CHECK(pNtOpenSection(&sec_ro, SECTION_MAP_READ, &oa) == 0 && sec_ro != NULL);
     if (sec_ro) {

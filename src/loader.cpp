@@ -642,7 +642,8 @@ static uint8_t *k32_body, *k32_body_base;   /* the body, kernel32's module base 
 static uint32_t k32_body_rva(void) { return layout_of("kernel32", true).body_rva; }
 /* ntdll's in-image entry thunks on x86-64: 14 bytes of plain, register/flag/memory-preserving instructions
  * (hookable without relocating a RIP-relative jmp, matching k32_body_code), then jmp [rip + disp] through the
- * pointer page at +0x1000 (slot 0: RtlUserThreadStart, slot 1: TppWorkerThread). Disk bytes match memory. */
+ * pointer page at +0x1000 (slot 0: RtlUserThreadStart, slot 1: TppWorkerThread, slot 2: TppWaiterpThread).
+ * Disk bytes match memory. */
 static const uint8_t nt_body_head[] = {
     0x48, 0x8B, 0xC9,                               /* mov rcx, rcx */
     0x48, 0x8B, 0xD2,                               /* mov rdx, rdx */

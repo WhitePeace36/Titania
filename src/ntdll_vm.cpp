@@ -494,7 +494,10 @@ static void minimal_pe32_image(std::vector<uint8_t> &out)
 }
 static NTSTATUS open_known_dll_section(HANDLE *out, DWORD access, bool inherit, const std::string &dll, bool wow64)
 {
-    /* KnownDlls sections are read/execute only on Windows; reject any explicit disallowed rights even with MAXIMUM_ALLOWED */
+    /* KnownDlls sections are read/execute only on Windows; reject ACCESS_SYSTEM_SECURITY, reserved bits,
+     * and any explicit disallowed rights even when combined with MAXIMUM_ALLOWED. */
+    if (access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+    if (access & 0x0C000000u) return ST_ACCESS_DENIED;
     const DWORD allowed = 0x2000Du;   /* READ_CONTROL | SECTION_QUERY | SECTION_MAP_READ | SECTION_MAP_EXECUTE */
     DWORD explicit_req = tt_section_access(access & ~0x02000000u);
     if (explicit_req & ~allowed) return ST_ACCESS_DENIED;
@@ -508,6 +511,7 @@ static NTSTATUS open_known_dll_section(HANDLE *out, DWORD access, bool inherit, 
     bool is_builtin = !strcasecmp(lname.c_str(), "ntdll") || !strcasecmp(lname.c_str(), "kernel32") ||
                       !strcasecmp(lname.c_str(), "kernelbase") || !strcasecmp(lname.c_str(), "win32u");
     if (!is_builtin) {
+        tt::ModListRead rd;
         tt_module *m = tt_find_module_by_name(lname.c_str());
         if (m && m->builtin) is_builtin = true;
     }
