@@ -163,7 +163,9 @@ src/xinput.cpp          ^(xusb|gameinput|xinput|dinput)
 src/devenum.cpp         ^(xusb|gameinput|hid|display|setupapi)
 src/audio*.cpp          ^(audio|winmm|dsound|xaudio2|midi|mci|mfsession|avrt)
 src/midi_synth.cpp      ^(midi|mci|winmm)
-src/display.cpp         ^(display|dpi|dwm|vkinfo|d3d|window|nonclient)
+src/display.cpp         ^(display|dpi|dwm|dxcore|vkinfo|d3d|window|nonclient)
+src/d3dkmt.cpp          ^(dxcore|display|dwm|vkinfo|d3d)
+src/dxcore.cpp          ^(dxcore|export_parity)
 src/nonclient.cpp       ^(nonclient|window|dialog|combobox|comctl32|repaint|popup menu|dpi)
 src/ddraw.cpp           ^ddraw|DirectDraw|^d7vk
 src/pace.cpp            ^pace|^gdiwl|GDI pixels|layered|^repaint|^windows shown|^dwm
