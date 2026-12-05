@@ -63,6 +63,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     /* network and web */
     { "ws2_32", "user32" }, { "wsock32", "user32" }, { "mswsock", "user32" }, { "iphlpapi", "user32" }, { "nsi", "user32" }, { "icmp", "user32" }, { "sensapi", "user32" }, { "qwave", "user32" }, { "rasapi32", "user32" }, { "winhttp", "user32" },
     { "wininet", "user32" }, { "urlmon", "user32" }, { "rpcrt4", "user32" },
+    { "wlanapi", "wlanapi" },
     /* XML & WMI */
     { "xmllite", "user32" }, { "msxml3", "user32" }, { "msxml6", "user32" }, { "taskschd", "user32" },
     { "wbemprox", "user32" }, { "wmiutils", "user32" }, { "wbemdisp", "user32" },
