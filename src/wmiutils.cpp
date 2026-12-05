@@ -1,0 +1,1037 @@
+/*
+ * wmiutils.dll builtin: WMI object path parser/builder (CLSID_WbemDefPath: IWbemPath + IWbemPathKeyList)
+ * and WMI status code text formatter (CLSID_WbemStatusCode: IWbemStatusCodeText).
+ */
+#include "wmi_internal.h"
+#include "fingerprint.h"
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string>
+#include <vector>
+
+using namespace ttwmi;
+
+namespace {
+
+static void init_rec_mutex(pthread_mutex_t *m)
+{
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(m, &a);
+    pthread_mutexattr_destroy(&a);
+}
+
+static HRESULT copy_out_u16(const std::u16string &s, ULONG *len, LPWSTR buf)
+{
+    if (!len) return WBEM_E_INVALID_PARAMETER;
+    if (*len > 0 && !buf) return WBEM_E_INVALID_PARAMETER;
+    ULONG need = (ULONG)s.size() + 1;
+    if (!buf && *len == 0) { *len = need; return S_OK; }
+    if (*len < need) { *len = need; return WBEM_E_BUFFER_TOO_SMALL; }
+    memcpy(buf, s.c_str(), (size_t)need * sizeof(WCHAR));
+    *len = need;
+    return S_OK;
+}
+
+struct path_key {
+    std::u16string name;
+    ULONG cim = CIM_STRING;
+    std::u16string str_val;
+    ULONGLONG num_val = 0;
+    bool quoted = false;
+};
+
+static std::u16string escape_key_str(const std::u16string &s)
+{
+    std::u16string out; out.reserve(s.size() + 4);
+    for (char16_t c : s) {
+        if (c == u'\\' || c == u'"') out += u'\\';
+        out += c;
+    }
+    return out;
+}
+
+static std::u16string format_keys(const std::vector<path_key> &keys, bool singleton)
+{
+    if (singleton) return u"=@";
+    if (keys.empty()) return u"";
+    std::u16string out;
+    for (size_t i = 0; i < keys.size(); i++) {
+        const path_key &k = keys[i];
+        if (i == 0) out += k.name.empty() ? u"=" : u".";
+        else out += u",";
+        if (!k.name.empty()) { out += k.name; out += u"="; }
+        if (k.cim == CIM_STRING || k.cim == CIM_DATETIME || k.cim == CIM_REFERENCE || k.quoted) {
+            out += u"\""; out += escape_key_str(k.str_val); out += u"\"";
+        } else if (k.cim == CIM_BOOLEAN) {
+            out += k.num_val ? u"TRUE" : u"FALSE";
+        } else {
+            out += u16(std::to_string(k.num_val));
+        }
+    }
+    return out;
+}
+
+static bool parse_key_list(const std::u16string &text, std::vector<path_key> &out, bool &singleton)
+{
+    out.clear();
+    singleton = false;
+    if (text.empty()) return true;
+    size_t i = 0, n = text.size();
+    auto ws = [&]() { while (i < n && (text[i] == u' ' || text[i] == u'\t')) i++; };
+
+    if (text[0] == u'=') {
+        i = 1; ws();
+        if (i < n && text[i] == u'@') {
+            i++; ws();
+            if (i != n) return false;
+            singleton = true;
+            return true;
+        }
+        /* implied single key: Class="val" or Class=123 */
+        path_key k;
+        if (i >= n) return false;
+        if (text[i] == u'"' || text[i] == u'\'') {
+            char16_t q = text[i++];
+            k.cim = CIM_STRING; k.quoted = true;
+            while (i < n && text[i] != q) {
+                if (text[i] == u'\\' && i + 1 < n) i++;
+                k.str_val += text[i++];
+            }
+            if (i >= n || text[i] != q) return false;
+            i++; ws();
+            if (i != n) return false;
+        } else {
+            size_t s = i;
+            while (i < n && text[i] != u' ' && text[i] != u'\t') i++;
+            std::u16string v = text.substr(s, i - s);
+            ws(); if (i != n || v.empty()) return false;
+            if (ieq_u16(v, u"true") || ieq_u16(v, u"false")) {
+                k.cim = CIM_BOOLEAN; k.num_val = ieq_u16(v, u"true") ? 1 : 0;
+            } else {
+                k.cim = CIM_UINT32; k.str_val = v;
+                k.num_val = strtoull(u8((const WCHAR *)v.c_str()).c_str(), nullptr, 0);
+            }
+        }
+        out.push_back(std::move(k));
+        return true;
+    }
+
+    if (text[0] != u'.') return false;
+    i = 1;
+    while (i < n) {
+        ws();
+        size_t ns = i;
+        while (i < n && text[i] != u'=' && text[i] != u' ' && text[i] != u'\t' && text[i] != u',') i++;
+        std::u16string kname = text.substr(ns, i - ns);
+        ws();
+        if (kname.empty() || i >= n || text[i] != u'=') return false;
+        i++; ws();
+        if (i >= n) return false;
+        path_key k; k.name = std::move(kname);
+        if (text[i] == u'"' || text[i] == u'\'') {
+            char16_t q = text[i++];
+            k.cim = CIM_STRING; k.quoted = true;
+            while (i < n && text[i] != q) {
+                if (text[i] == u'\\' && i + 1 < n) i++;
+                k.str_val += text[i++];
+            }
+            if (i >= n || text[i] != q) return false;
+            i++;
+        } else {
+            size_t vs = i;
+            while (i < n && text[i] != u',' && text[i] != u' ' && text[i] != u'\t') i++;
+            std::u16string v = text.substr(vs, i - vs);
+            if (v.empty()) return false;
+            if (ieq_u16(v, u"true") || ieq_u16(v, u"false")) {
+                k.cim = CIM_BOOLEAN; k.num_val = ieq_u16(v, u"true") ? 1 : 0;
+            } else {
+                k.cim = CIM_UINT32; k.str_val = v;
+                k.num_val = strtoull(u8((const WCHAR *)v.c_str()).c_str(), nullptr, 0);
+            }
+        }
+        out.push_back(std::move(k));
+        ws();
+        if (i < n) {
+            if (text[i] != u',') return false;
+            i++;
+            if (i >= n) return false;
+        }
+    }
+    return !out.empty();
+}
+
+struct path_scope {
+    std::u16string cls;
+    std::vector<path_key> keys;
+    bool singleton = false;
+};
+
+class WbemDefPath;
+
+class PathKeyList final : public tt::Com<PathKeyList, IWbemPathKeyList> {
+    WbemDefPath *owner_;
+    int scope_idx_;   /* -1 = main class keys, >= 0 = scope index */
+    std::vector<path_key> *keys_locked();
+    bool *singleton_locked();
+    void lock();
+    void unlock();
+public:
+    PathKeyList(WbemDefPath *owner, int scope_idx = -1);
+    ~PathKeyList();
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemPathKeyList }); }
+    HRESULT WINAPI GetCount(ULONG *count) override;
+    HRESULT WINAPI SetKey(LPCWSTR name, ULONG flags, ULONG cim_type, void *val) override;
+    HRESULT WINAPI SetKey2(LPCWSTR name, ULONG flags, ULONG cim_type, VARIANT *val) override;
+    HRESULT WINAPI GetKey(ULONG idx, ULONG flags, ULONG *name_len, LPWSTR name, ULONG *val_len, void *val, ULONG *cim_type) override;
+    HRESULT WINAPI GetKey2(ULONG idx, ULONG flags, ULONG *name_len, LPWSTR name, VARIANT *val, ULONG *cim_type) override;
+    HRESULT WINAPI RemoveKey(LPCWSTR name, ULONG flags) override;
+    HRESULT WINAPI RemoveAllKeys(ULONG flags) override;
+    HRESULT WINAPI MakeSingleton(BYTE set) override;
+    HRESULT WINAPI GetInfo(ULONG req, ULONGLONG *resp) override;
+    HRESULT WINAPI GetText(LONG flags, ULONG *len, LPWSTR text) override;
+};
+
+class WbemDefPath final : public tt::Com<WbemDefPath, IWbemPath> {
+    friend class PathKeyList;
+    pthread_mutex_t lock_;
+    std::u16string orig_;
+    std::u16string server_;
+    bool has_server_ = false;
+    std::vector<std::u16string> namespaces_;
+    std::vector<path_scope> scopes_;
+    std::u16string cls_;
+    std::vector<path_key> keys_;
+    bool singleton_ = false;
+
+    void clear_locked()
+    {
+        orig_.clear(); server_.clear(); has_server_ = false;
+        namespaces_.clear(); scopes_.clear(); cls_.clear(); keys_.clear(); singleton_ = false;
+    }
+
+    std::u16string ns_text_locked() const
+    {
+        std::u16string out;
+        for (size_t i = 0; i < namespaces_.size(); i++) {
+            if (i) out += u"\\";
+            out += namespaces_[i];
+        }
+        return out;
+    }
+
+    std::u16string rel_text_locked() const
+    {
+        std::u16string out;
+        for (const auto &sc : scopes_) {
+            out += sc.cls + format_keys(sc.keys, sc.singleton) + u":";
+        }
+        out += cls_;
+        if (!cls_.empty()) out += format_keys(keys_, singleton_);
+        return out;
+    }
+
+public:
+    WbemDefPath() { init_rec_mutex(&lock_); }
+    ~WbemDefPath() { pthread_mutex_destroy(&lock_); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemPath }); }
+
+    HRESULT WINAPI SetText(ULONG mode, LPCWSTR path) override
+    {
+        if (!path || mode == 0) return WBEM_E_INVALID_PARAMETER;
+        if ((mode & (WBEMPATH_CREATE_ACCEPT_RELATIVE | WBEMPATH_CREATE_ACCEPT_ABSOLUTE | WBEMPATH_CREATE_ACCEPT_ALL)) == 0)
+            return WBEM_E_INVALID_PARAMETER;
+
+        std::u16string s((const char16_t *)path);
+        bool accept_all = (mode & WBEMPATH_CREATE_ACCEPT_ALL) != 0;
+        bool accept_rel = (mode & WBEMPATH_CREATE_ACCEPT_RELATIVE) != 0;
+        bool accept_abs = (mode & WBEMPATH_CREATE_ACCEPT_ABSOLUTE) != 0;
+        bool single_ns = (mode & WBEMPATH_TREAT_SINGLE_IDENT_AS_NS) != 0;
+
+        std::u16string server;
+        bool has_server = false;
+        std::vector<std::u16string> namespaces;
+        std::u16string cls;
+        std::vector<path_key> keys;
+        bool singleton = false;
+
+        size_t i = 0, n = s.size();
+        bool leading_sep = false;
+        if (n >= 2 && ((s[0] == u'\\' && s[1] == u'\\') || (s[0] == u'/' && s[1] == u'/'))) {
+            has_server = true;
+            i = 2;
+            size_t ss = i;
+            while (i < n && s[i] != u'\\' && s[i] != u'/') i++;
+            server = s.substr(ss, i - ss);
+            if (i < n) i++;
+        } else if (n >= 1 && (s[0] == u'\\' || s[0] == u'/')) {
+            /* reject mixed leading "/\" or "\/" */
+            if (n >= 2 && (s[1] == u'\\' || s[1] == u'/') && s[0] != s[1]) {
+                if (!accept_all) return WBEM_E_INVALID_PARAMETER;
+            }
+            if (accept_abs && !accept_rel && !accept_all) return WBEM_E_INVALID_PARAMETER;
+            leading_sep = true;
+            i = 1;
+        }
+
+        std::u16string rest = s.substr(i);
+        /* find ':' that separates namespace from class (before any '.', '=', '"', '\'') */
+        size_t colon = std::u16string::npos;
+        for (size_t k = 0; k < rest.size(); k++) {
+            char16_t c = rest[k];
+            if (c == u':') { colon = k; break; }
+            if (c == u'.' || c == u'=' || c == u'"' || c == u'\'') break;
+        }
+
+        std::u16string ns_part, cls_part;
+        if (colon != std::u16string::npos) {
+            ns_part = rest.substr(0, colon);
+            cls_part = rest.substr(colon + 1);
+        } else if (has_server || leading_sep || rest.find(u'\\') != std::u16string::npos || rest.find(u'/') != std::u16string::npos || single_ns) {
+            ns_part = rest;
+        } else {
+            cls_part = rest;
+        }
+
+        /* split ns_part on '\' or '/' */
+        size_t p = 0;
+        while (p < ns_part.size()) {
+            while (p < ns_part.size() && (ns_part[p] == u'\\' || ns_part[p] == u'/')) p++;
+            size_t e = p;
+            while (e < ns_part.size() && ns_part[e] != u'\\' && ns_part[e] != u'/') e++;
+            if (e > p) namespaces.push_back(ns_part.substr(p, e - p));
+            p = e;
+        }
+
+        if (!cls_part.empty()) {
+            size_t sep = cls_part.find_first_of(u".=");
+            if (sep == std::u16string::npos) {
+                cls = cls_part;
+            } else {
+                cls = cls_part.substr(0, sep);
+                if (cls.empty()) return WBEM_E_INVALID_PARAMETER;
+                if (!parse_key_list(cls_part.substr(sep), keys, singleton))
+                    return WBEM_E_INVALID_PARAMETER;
+            }
+        }
+
+        if (accept_abs && !accept_rel && !accept_all && !has_server)
+            return WBEM_E_INVALID_PARAMETER;
+
+        pthread_mutex_lock(&lock_);
+        clear_locked();
+        orig_ = std::move(s);
+        server_ = std::move(server);
+        has_server_ = has_server;
+        namespaces_ = std::move(namespaces);
+        cls_ = std::move(cls);
+        keys_ = std::move(keys);
+        singleton_ = singleton;
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetText(LONG flags, ULONG *len, LPWSTR text) override
+    {
+        if (!len) return WBEM_E_INVALID_PARAMETER;
+        if (*len > 0 && !text) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        std::u16string out;
+        if (flags == WBEMPATH_GET_ORIGINAL) {
+            out = orig_;
+        } else if (flags == WBEMPATH_GET_RELATIVE_ONLY) {
+            out = rel_text_locked();
+        } else if (flags == WBEMPATH_GET_NAMESPACE_ONLY) {
+            out = ns_text_locked();
+        } else if (flags == WBEMPATH_GET_SERVER_AND_NAMESPACE_ONLY) {
+            std::u16string ns = ns_text_locked();
+            if (has_server_ || !ns.empty()) {
+                out = u"\\\\" + (server_.empty() ? std::u16string(u".") : server_);
+                if (!ns.empty()) out += u"\\" + ns;
+            }
+        } else if (flags == WBEMPATH_GET_SERVER_TOO) {
+            std::u16string ns = ns_text_locked();
+            std::u16string rel = rel_text_locked();
+            if (has_server_ || !ns.empty() || !rel.empty()) {
+                if (has_server_ || !ns.empty()) {
+                    out = u"\\\\" + (server_.empty() ? std::u16string(u".") : server_);
+                    if (!ns.empty()) out += u"\\" + ns;
+                    if (!rel.empty()) out += u":" + rel;
+                } else {
+                    out = rel;
+                }
+            }
+        } else {
+            /* 0 or WBEMPATH_COMPRESSED */
+            std::u16string ns = ns_text_locked();
+            std::u16string rel = rel_text_locked();
+            if (!ns.empty() && !rel.empty()) out = ns + u":" + rel;
+            else if (!ns.empty()) out = ns;
+            else out = rel;
+        }
+        pthread_mutex_unlock(&lock_);
+        return copy_out_u16(out, len, text);
+    }
+
+    HRESULT WINAPI GetInfo(ULONG req, ULONGLONG *resp) override
+    {
+        if (!resp || req != 0) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        ULONGLONG f = WBEMPATH_INFO_CIM_COMPLIANT | WBEMPATH_INFO_V2_COMPLIANT;
+        if (has_server_) {
+            f |= WBEMPATH_INFO_PATH_HAD_SERVER;
+            if (server_.empty() || server_ == u".") f |= WBEMPATH_INFO_ANON_LOCAL_MACHINE;
+            else f |= WBEMPATH_INFO_HAS_MACHINE_NAME;
+        }
+        if (!scopes_.empty()) f |= WBEMPATH_INFO_HAS_SUBSCOPES;
+        if (!cls_.empty()) {
+            if (singleton_) {
+                f |= WBEMPATH_INFO_IS_INST_REF | WBEMPATH_INFO_IS_SINGLETON | WBEMPATH_INFO_CONTAINS_SINGLETON;
+            } else if (!keys_.empty()) {
+                f |= WBEMPATH_INFO_IS_INST_REF;
+                if (keys_.size() == 1 && keys_[0].name.empty()) f |= WBEMPATH_INFO_HAS_IMPLIED_KEY;
+            } else {
+                f |= WBEMPATH_INFO_IS_CLASS_REF;
+            }
+        } else if (has_server_ || !namespaces_.empty()) {
+            f |= WBEMPATH_INFO_SERVER_NAMESPACE_ONLY;
+        }
+        pthread_mutex_unlock(&lock_);
+        *resp = f;
+        return S_OK;
+    }
+
+    HRESULT WINAPI SetServer(LPCWSTR name) override
+    {
+        pthread_mutex_lock(&lock_);
+        if (!name) { server_.clear(); has_server_ = false; }
+        else { server_ = (const char16_t *)name; has_server_ = true; }
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetServer(ULONG *len, LPWSTR name) override
+    {
+        if (!len) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        if (!has_server_ && server_.empty()) { pthread_mutex_unlock(&lock_); return WBEM_E_NOT_AVAILABLE; }
+        std::u16string s = server_;
+        pthread_mutex_unlock(&lock_);
+        return copy_out_u16(s, len, name);
+    }
+
+    HRESULT WINAPI GetNamespaceCount(ULONG *count) override
+    {
+        if (!count) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        *count = (ULONG)namespaces_.size();
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+
+    HRESULT WINAPI SetNamespaceAt(ULONG idx, LPCWSTR name) override
+    {
+        if (!name || !*name) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        if (idx > namespaces_.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
+        if (idx == namespaces_.size()) namespaces_.push_back((const char16_t *)name);
+        else namespaces_.insert(namespaces_.begin() + (ptrdiff_t)idx, (const char16_t *)name);
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetNamespaceAt(ULONG idx, ULONG *len, LPWSTR name) override
+    {
+        if (!len) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        if (idx >= namespaces_.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
+        std::u16string s = namespaces_[idx];
+        pthread_mutex_unlock(&lock_);
+        return copy_out_u16(s, len, name);
+    }
+
+    HRESULT WINAPI RemoveNamespaceAt(ULONG idx) override
+    {
+        pthread_mutex_lock(&lock_);
+        if (idx >= namespaces_.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
+        namespaces_.erase(namespaces_.begin() + (ptrdiff_t)idx);
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+
+    HRESULT WINAPI RemoveAllNamespaces() override
+    {
+        pthread_mutex_lock(&lock_);
+        namespaces_.clear();
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetScopeCount(ULONG *count) override
+    {
+        if (!count) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        *count = (ULONG)scopes_.size();
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+
+    HRESULT WINAPI SetScope(ULONG idx, LPWSTR cls) override
+    {
+        if (!cls || !*cls) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        if (idx > scopes_.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
+        path_scope sc; sc.cls = (const char16_t *)cls;
+        if (idx == scopes_.size()) scopes_.push_back(std::move(sc));
+        else scopes_[idx] = std::move(sc);
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+
+    HRESULT WINAPI SetScopeFromText(ULONG idx, LPWSTR text) override
+    {
+        if (!text || !*text) return WBEM_E_INVALID_PARAMETER;
+        std::u16string s((const char16_t *)text);
+        path_scope sc;
+        size_t sep = s.find_first_of(u".=");
+        if (sep == std::u16string::npos) sc.cls = s;
+        else {
+            sc.cls = s.substr(0, sep);
+            if (!parse_key_list(s.substr(sep), sc.keys, sc.singleton)) return WBEM_E_INVALID_PARAMETER;
+        }
+        pthread_mutex_lock(&lock_);
+        if (idx > scopes_.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
+        if (idx == scopes_.size()) scopes_.push_back(std::move(sc));
+        else scopes_[idx] = std::move(sc);
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetScope(ULONG idx, ULONG *cls_len, LPWSTR cls, IWbemPathKeyList **keys) override
+    {
+        pthread_mutex_lock(&lock_);
+        if (idx >= scopes_.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
+        std::u16string sc = scopes_[idx].cls;
+        pthread_mutex_unlock(&lock_);
+        if (cls_len) {
+            HRESULT hr = copy_out_u16(sc, cls_len, cls);
+            if (FAILED(hr)) return hr;
+        }
+        if (keys) *keys = new PathKeyList(this, (int)idx);
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetScopeAsText(ULONG idx, ULONG *len, LPWSTR text) override
+    {
+        if (!len) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        if (idx >= scopes_.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
+        std::u16string s = scopes_[idx].cls + format_keys(scopes_[idx].keys, scopes_[idx].singleton);
+        pthread_mutex_unlock(&lock_);
+        return copy_out_u16(s, len, text);
+    }
+
+    HRESULT WINAPI RemoveScope(ULONG idx) override
+    {
+        pthread_mutex_lock(&lock_);
+        if (idx >= scopes_.size()) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
+        scopes_.erase(scopes_.begin() + (ptrdiff_t)idx);
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+
+    HRESULT WINAPI RemoveAllScopes() override
+    {
+        pthread_mutex_lock(&lock_);
+        scopes_.clear();
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+
+    HRESULT WINAPI SetClassName(LPCWSTR name) override
+    {
+        if (!name || !*name) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        cls_ = (const char16_t *)name;
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetClassName(ULONG *len, LPWSTR name) override
+    {
+        if (!len) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        std::u16string s = cls_;
+        pthread_mutex_unlock(&lock_);
+        return copy_out_u16(s, len, name);
+    }
+
+    HRESULT WINAPI GetKeyList(IWbemPathKeyList **out) override
+    {
+        if (!out) return WBEM_E_INVALID_PARAMETER;
+        *out = new PathKeyList(this, -1);
+        return S_OK;
+    }
+
+    HRESULT WINAPI CreateClassPart(LONG flags, LPCWSTR name) override
+    {
+        if (flags != 0 || !name || !*name) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        cls_ = (const char16_t *)name;
+        keys_.clear();
+        singleton_ = false;
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+
+    HRESULT WINAPI DeleteClassPart(LONG flags) override
+    {
+        if (flags != 0) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        cls_.clear();
+        keys_.clear();
+        singleton_ = false;
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+
+    BOOL WINAPI IsRelative(LPWSTR machine, LPWSTR ns) override
+    {
+        pthread_mutex_lock(&lock_);
+        bool ok = true;
+        if (has_server_ && !server_.empty() && server_ != u".") {
+            if (!machine || !ieq_u16(server_, (const char16_t *)machine)) ok = false;
+        }
+        if (ok && !namespaces_.empty()) {
+            std::u16string mine = ns_text_locked();
+            std::u16string arg = ns ? std::u16string((const char16_t *)ns) : u"";
+            for (char16_t &c : arg) if (c == u'/') c = u'\\';
+            if (!ieq_u16(mine, arg)) ok = false;
+        }
+        pthread_mutex_unlock(&lock_);
+        return ok ? TRUE : FALSE;
+    }
+
+    BOOL WINAPI IsRelativeOrChild(LPWSTR machine, LPWSTR ns, LONG flags) override
+    {
+        (void)flags;
+        pthread_mutex_lock(&lock_);
+        bool ok = true;
+        if (has_server_ && !server_.empty() && server_ != u".") {
+            if (!machine || !ieq_u16(server_, (const char16_t *)machine)) ok = false;
+        }
+        if (ok && !namespaces_.empty()) {
+            std::u16string mine = ns_text_locked();
+            std::u16string arg = ns ? std::u16string((const char16_t *)ns) : u"";
+            for (char16_t &c : arg) if (c == u'/') c = u'\\';
+            if (arg.empty()) ok = false;
+            else if (!ieq_u16(mine, arg)) {
+                if (mine.size() <= arg.size() || mine[arg.size()] != u'\\' || !ieq_u16(mine.substr(0, arg.size()), arg))
+                    ok = false;
+            }
+        }
+        pthread_mutex_unlock(&lock_);
+        return ok ? TRUE : FALSE;
+    }
+
+    BOOL WINAPI IsLocal(LPCWSTR machine) override
+    {
+        if (!machine || !*machine) return TRUE;
+        std::u16string m((const char16_t *)machine);
+        if (m == u"." || ieq_u16(m, u"localhost")) return TRUE;
+        std::u16string host = u16(tt_fp::computer_name());
+        return ieq_u16(m, host) ? TRUE : FALSE;
+    }
+
+    BOOL WINAPI IsSameClassName(LPCWSTR cls) override
+    {
+        if (!cls) return FALSE;
+        pthread_mutex_lock(&lock_);
+        bool same = !cls_.empty() && ieq_u16(cls_, (const char16_t *)cls);
+        pthread_mutex_unlock(&lock_);
+        return same ? TRUE : FALSE;
+    }
+};
+
+PathKeyList::PathKeyList(WbemDefPath *owner, int scope_idx) : owner_(owner), scope_idx_(scope_idx) { owner_->AddRef(); }
+PathKeyList::~PathKeyList() { owner_->Release(); }
+void PathKeyList::lock() { pthread_mutex_lock(&owner_->lock_); }
+void PathKeyList::unlock() { pthread_mutex_unlock(&owner_->lock_); }
+std::vector<path_key> *PathKeyList::keys_locked()
+{
+    if (scope_idx_ < 0) return &owner_->keys_;
+    if ((size_t)scope_idx_ >= owner_->scopes_.size()) return nullptr;
+    return &owner_->scopes_[(size_t)scope_idx_].keys;
+}
+bool *PathKeyList::singleton_locked()
+{
+    if (scope_idx_ < 0) return &owner_->singleton_;
+    if ((size_t)scope_idx_ >= owner_->scopes_.size()) return nullptr;
+    return &owner_->scopes_[(size_t)scope_idx_].singleton;
+}
+
+HRESULT WINAPI PathKeyList::GetCount(ULONG *count)
+{
+    if (!count) return WBEM_E_INVALID_PARAMETER;
+    lock();
+    auto *ks = keys_locked();
+    *count = ks ? (ULONG)ks->size() : 0;
+    unlock();
+    return S_OK;
+}
+
+HRESULT WINAPI PathKeyList::SetKey(LPCWSTR name, ULONG flags, ULONG cim_type, void *val)
+{
+    if (flags != 0 || !val) return WBEM_E_INVALID_PARAMETER;
+    path_key k;
+    if (name) k.name = (const char16_t *)name;
+    k.cim = cim_type;
+    switch (cim_type) {
+    case CIM_STRING: case CIM_DATETIME: case CIM_REFERENCE:
+        k.str_val = (const char16_t *)val;
+        k.quoted = true;
+        break;
+    case CIM_BOOLEAN: {
+        USHORT b; memcpy(&b, val, 2);
+        k.num_val = b ? 1 : 0;
+        break;
+    }
+    case CIM_UINT8: case CIM_SINT8: {
+        BYTE b; memcpy(&b, val, 1);
+        k.num_val = b;
+        break;
+    }
+    case CIM_UINT16: case CIM_SINT16: {
+        USHORT v; memcpy(&v, val, 2);
+        k.num_val = v;
+        break;
+    }
+    case CIM_UINT32: case CIM_SINT32: {
+        DWORD v; memcpy(&v, val, 4);
+        k.num_val = v;
+        break;
+    }
+    case CIM_UINT64: case CIM_SINT64: {
+        ULONGLONG v; memcpy(&v, val, 8);
+        k.num_val = v;
+        break;
+    }
+    default:
+        return WBEM_E_INVALID_PARAMETER;
+    }
+    lock();
+    auto *ks = keys_locked();
+    if (!ks) { unlock(); return WBEM_E_FAILED; }
+    *singleton_locked() = false;
+    for (auto &ex : *ks) {
+        if (ieq_u16(ex.name, k.name)) { ex = std::move(k); unlock(); return S_OK; }
+    }
+    ks->push_back(std::move(k));
+    unlock();
+    return S_OK;
+}
+
+HRESULT WINAPI PathKeyList::SetKey2(LPCWSTR name, ULONG flags, ULONG cim_type, VARIANT *val)
+{
+    if (flags != 0 || !val) return WBEM_E_INVALID_PARAMETER;
+    path_key k;
+    if (name) k.name = (const char16_t *)name;
+    switch (val->vt) {
+    case VT_BSTR:
+        k.cim = cim_type ? cim_type : (ULONG)CIM_STRING;
+        k.str_val = val->bstrVal ? std::u16string((const char16_t *)val->bstrVal) : u"";
+        k.quoted = true;
+        break;
+    case VT_BOOL:
+        k.cim = cim_type ? cim_type : (ULONG)CIM_BOOLEAN;
+        k.num_val = val->boolVal ? 1 : 0;
+        break;
+    case VT_I1: case VT_UI1:
+        k.cim = cim_type ? cim_type : (ULONG)CIM_UINT8;
+        k.num_val = val->bVal;
+        break;
+    case VT_I2: case VT_UI2:
+        k.cim = cim_type ? cim_type : (ULONG)CIM_UINT16;
+        k.num_val = val->uiVal;
+        break;
+    case VT_I4: case VT_UI4: case VT_INT: case VT_UINT:
+        k.cim = cim_type ? cim_type : (ULONG)CIM_UINT32;
+        k.num_val = val->ulVal;
+        break;
+    case VT_I8: case VT_UI8:
+        k.cim = cim_type ? cim_type : (ULONG)CIM_UINT64;
+        k.num_val = val->ullVal;
+        break;
+    default:
+        return WBEM_E_INVALID_PARAMETER;
+    }
+    lock();
+    auto *ks = keys_locked();
+    if (!ks) { unlock(); return WBEM_E_FAILED; }
+    *singleton_locked() = false;
+    for (auto &ex : *ks) {
+        if (ieq_u16(ex.name, k.name)) { ex = std::move(k); unlock(); return S_OK; }
+    }
+    ks->push_back(std::move(k));
+    unlock();
+    return S_OK;
+}
+
+HRESULT WINAPI PathKeyList::GetKey(ULONG idx, ULONG flags, ULONG *name_len, LPWSTR name, ULONG *val_len, void *val, ULONG *cim_type)
+{
+    if (flags != 0) return WBEM_E_INVALID_PARAMETER;
+    lock();
+    auto *ks = keys_locked();
+    if (!ks || idx >= ks->size()) { unlock(); return WBEM_E_INVALID_PARAMETER; }
+    path_key k = (*ks)[idx];
+    unlock();
+
+    if (cim_type) *cim_type = k.cim;
+    if (name_len) {
+        HRESULT hr = copy_out_u16(k.name, name_len, name);
+        if (FAILED(hr)) return hr;
+    }
+    if (val_len) {
+        if (*val_len > 0 && !val) return WBEM_E_INVALID_PARAMETER;
+        if (k.cim == CIM_STRING || k.cim == CIM_DATETIME || k.cim == CIM_REFERENCE || k.quoted) {
+            ULONG need_bytes = (ULONG)((k.str_val.size() + 1) * sizeof(WCHAR));
+            if (!val && *val_len == 0) { *val_len = need_bytes; return S_OK; }
+            if (*val_len < need_bytes) { *val_len = need_bytes; return WBEM_E_BUFFER_TOO_SMALL; }
+            memcpy(val, k.str_val.c_str(), need_bytes);
+            *val_len = need_bytes;
+        } else if (k.cim == CIM_BOOLEAN) {
+            ULONG need = 2;
+            if (!val && *val_len == 0) { *val_len = need; return S_OK; }
+            if (*val_len < need) { *val_len = need; return WBEM_E_BUFFER_TOO_SMALL; }
+            USHORT b = k.num_val ? 0xFFFF : 0;
+            memcpy(val, &b, 2); *val_len = need;
+        } else if (k.cim == CIM_UINT64 || k.cim == CIM_SINT64) {
+            ULONG need = 8;
+            if (!val && *val_len == 0) { *val_len = need; return S_OK; }
+            if (*val_len < need) { *val_len = need; return WBEM_E_BUFFER_TOO_SMALL; }
+            memcpy(val, &k.num_val, 8); *val_len = need;
+        } else {
+            ULONG need = 4;
+            if (!val && *val_len == 0) { *val_len = need; return S_OK; }
+            if (*val_len < need) { *val_len = need; return WBEM_E_BUFFER_TOO_SMALL; }
+            DWORD d = (DWORD)k.num_val;
+            memcpy(val, &d, 4); *val_len = need;
+        }
+    }
+    return S_OK;
+}
+
+HRESULT WINAPI PathKeyList::GetKey2(ULONG idx, ULONG flags, ULONG *name_len, LPWSTR name, VARIANT *val, ULONG *cim_type)
+{
+    if (flags != 0 || !val) return WBEM_E_INVALID_PARAMETER;
+    lock();
+    auto *ks = keys_locked();
+    if (!ks || idx >= ks->size()) { unlock(); return WBEM_E_INVALID_PARAMETER; }
+    path_key k = (*ks)[idx];
+    unlock();
+
+    if (cim_type) *cim_type = k.cim;
+    if (name_len) {
+        HRESULT hr = copy_out_u16(k.name, name_len, name);
+        if (FAILED(hr)) return hr;
+    }
+    tt_VariantInit(val);
+    if (k.cim == CIM_STRING || k.cim == CIM_DATETIME || k.cim == CIM_REFERENCE || k.quoted) {
+        val->vt = VT_BSTR; val->bstrVal = bstr(k.str_val);
+    } else if (k.cim == CIM_BOOLEAN) {
+        val->vt = VT_BOOL; val->boolVal = k.num_val ? VARIANT_TRUE : VARIANT_FALSE;
+    } else if (k.cim == CIM_UINT64 || k.cim == CIM_SINT64) {
+        val->vt = VT_BSTR; val->bstrVal = bstr_u8(std::to_string(k.num_val));
+    } else {
+        val->vt = VT_I4; val->lVal = (LONG)k.num_val;
+    }
+    return S_OK;
+}
+
+HRESULT WINAPI PathKeyList::RemoveKey(LPCWSTR name, ULONG flags)
+{
+    if (flags != 0 || !name) return WBEM_E_INVALID_PARAMETER;
+    std::u16string key((const char16_t *)name);
+    lock();
+    auto *ks = keys_locked();
+    if (!ks) { unlock(); return WBEM_E_FAILED; }
+    for (auto it = ks->begin(); it != ks->end(); ++it) {
+        if (ieq_u16(it->name, key)) { ks->erase(it); unlock(); return S_OK; }
+    }
+    unlock();
+    return WBEM_E_NOT_FOUND;
+}
+
+HRESULT WINAPI PathKeyList::RemoveAllKeys(ULONG flags)
+{
+    if (flags != 0) return WBEM_E_INVALID_PARAMETER;
+    lock();
+    auto *ks = keys_locked();
+    if (ks) ks->clear();
+    if (auto *s = singleton_locked()) *s = false;
+    unlock();
+    return S_OK;
+}
+
+HRESULT WINAPI PathKeyList::MakeSingleton(BYTE set)
+{
+    lock();
+    auto *ks = keys_locked();
+    auto *sg = singleton_locked();
+    if (!ks || !sg) { unlock(); return WBEM_E_FAILED; }
+    *sg = (set != 0);
+    if (*sg) ks->clear();
+    unlock();
+    return S_OK;
+}
+
+HRESULT WINAPI PathKeyList::GetInfo(ULONG req, ULONGLONG *resp)
+{
+    if (!resp || req != 0) return WBEM_E_INVALID_PARAMETER;
+    lock();
+    auto *ks = keys_locked();
+    auto *sg = singleton_locked();
+    ULONGLONG f = 0;
+    if (sg && *sg) f |= WBEMPATH_INFO_IS_SINGLETON;
+    if (ks && ks->size() == 1 && (*ks)[0].name.empty()) f |= WBEMPATH_INFO_HAS_IMPLIED_KEY;
+    if (ks && ks->size() > 1) f |= WBEMPATH_INFO_IS_COMPOUND;
+    unlock();
+    *resp = f;
+    return S_OK;
+}
+
+HRESULT WINAPI PathKeyList::GetText(LONG flags, ULONG *len, LPWSTR text)
+{
+    (void)flags;
+    if (!len) return WBEM_E_INVALID_PARAMETER;
+    lock();
+    auto *ks = keys_locked();
+    auto *sg = singleton_locked();
+    std::u16string s;
+    if (sg && *sg) s = u"@";
+    else if (ks) {
+        for (size_t i = 0; i < ks->size(); i++) {
+            if (i) s += u",";
+            if (!(*ks)[i].name.empty()) s += (*ks)[i].name + u"=";
+            if ((*ks)[i].cim == CIM_STRING || (*ks)[i].quoted)
+                s += u"\"" + escape_key_str((*ks)[i].str_val) + u"\"";
+            else if ((*ks)[i].cim == CIM_BOOLEAN)
+                s += (*ks)[i].num_val ? u"TRUE" : u"FALSE";
+            else
+                s += u16(std::to_string((*ks)[i].num_val));
+        }
+    }
+    unlock();
+    return copy_out_u16(s, len, text);
+}
+
+/* ------------------------------------------------------------------ IWbemStatusCodeText */
+
+static const char *wbem_error_text(HRESULT hr)
+{
+    switch ((ULONG)hr) {
+    case 0x00000000: return "No error";
+    case 0x00000001: return "False";
+    case 0x00040004: return "Timed out";
+    case 0x00040005: return "No more data";
+    case 0x00040006: return "Operation cancelled";
+    case 0x80041001: return "Generic failure";
+    case 0x80041002: return "Not found";
+    case 0x80041003: return "Access denied";
+    case 0x80041004: return "Provider failure";
+    case 0x80041005: return "Type mismatch";
+    case 0x80041006: return "Out of memory";
+    case 0x80041007: return "Invalid context";
+    case 0x80041008: return "Invalid parameter";
+    case 0x80041009: return "Not available";
+    case 0x8004100a: return "Critical error";
+    case 0x8004100c: return "Not supported";
+    case 0x8004100e: return "Invalid namespace";
+    case 0x8004100f: return "Invalid object";
+    case 0x80041010: return "Invalid class";
+    case 0x80041016: return "Invalid operation";
+    case 0x80041017: return "Invalid query";
+    case 0x80041018: return "Invalid query type";
+    case 0x80041019: return "Already exists";
+    case 0x80041021: return "Invalid syntax";
+    case 0x80041023: return "Read only";
+    case 0x80041030: return "System property";
+    case 0x80041031: return "Invalid property";
+    case 0x80041032: return "Call cancelled";
+    case 0x8004103a: return "Invalid object path";
+    case 0x8004103c: return "Buffer too small";
+    case 0x80041055: return "Method not implemented";
+    case 0x80041069: return "Timed out";
+    case 0x80041072: return "Invalid handle request";
+    default: return nullptr;
+    }
+}
+
+class WbemStatusCodeText final : public tt::Com<WbemStatusCodeText, IWbemStatusCodeText> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemStatusCodeText }); }
+    HRESULT WINAPI GetErrorCodeText(HRESULT res, LCID lcid, LONG flags, BSTR *text) override
+    {
+        (void)lcid; (void)flags;
+        if (!text) return WBEM_E_INVALID_PARAMETER;
+        const char *msg = wbem_error_text(res);
+        char buf[64];
+        if (!msg) { snprintf(buf, sizeof buf, "Error code: 0x%08x", (unsigned)res); msg = buf; }
+        *text = bstr_u8(msg);
+        return *text ? S_OK : WBEM_E_OUT_OF_MEMORY;
+    }
+    HRESULT WINAPI GetFacilityCodeText(HRESULT res, LCID lcid, LONG flags, BSTR *text) override
+    {
+        (void)lcid; (void)flags;
+        if (!text) return WBEM_E_INVALID_PARAMETER;
+        ULONG u = (ULONG)res;
+        ULONG fac = (u >> 16) & 0x1fff;
+        const char *msg = nullptr;
+        if ((u >= 0x80041000u && u <= 0x80044fffu) || (u >= 0x00040001u && u <= 0x00040020u)) msg = "WMI";
+        else if (fac == 0) msg = "General";
+        else if (fac == 4) msg = "Interface";
+        else if (fac == 7) msg = "Win32";
+        else if (fac == 1) msg = "RPC";
+        char buf[64];
+        if (!msg) { snprintf(buf, sizeof buf, "Facility code: 0x%04x", (unsigned)fac); msg = buf; }
+        *text = bstr_u8(msg);
+        return *text ? S_OK : WBEM_E_OUT_OF_MEMORY;
+    }
+};
+
+template <class T>
+HRESULT create_wmiutils(const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    T *o = new T();
+    HRESULT hr = o->QueryInterface(iid, out);
+    o->Release();
+    return hr;
+}
+} // anonymous namespace
+
+TT_COM_CLASS(WbemDefPath, CLSID_WbemDefPath, create_wmiutils<WbemDefPath>)
+TT_COM_CLASS(WbemStatusCode, CLSID_WbemStatusCode, create_wmiutils<WbemStatusCodeText>)
+
+HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+static WINAPI HRESULT tt_wmiutils_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!clsid || !iid) return E_INVALIDARG;
+    if (!(*clsid == CLSID_WbemDefPath) && !(*clsid == CLSID_WbemStatusCode))
+        return (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE */
+    return tt_com_builtin_class_object(*clsid, *iid, out);
+}
+static WINAPI HRESULT tt_wmiutils_DllCanUnloadNow(void) { return S_FALSE; }
+static WINAPI HRESULT tt_wmiutils_DllRegisterServer(void) { return S_OK; }
+
+TT_EXPORTS("wmiutils", wmiutils,
+    { "DllGetClassObject", (void *)tt_wmiutils_DllGetClassObject },
+    { "DllCanUnloadNow", (void *)tt_wmiutils_DllCanUnloadNow },
+    { "DllRegisterServer", (void *)tt_wmiutils_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_wmiutils_DllRegisterServer })
