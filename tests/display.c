@@ -252,11 +252,32 @@ static void test_display_config(void)
         /* reserved bit rejected */
         tp.value = 2;
         CHECK(DisplayConfigSetDeviceInfo(&tp.header) == ERROR_INVALID_PARAMETER);
-        /* size / adapter / id / unknown-type checks */
+        /* size / adapter / id / unknown-type / bad-pointer checks */
         tp.value = 0; tp.header.size = sizeof tp.header - 1;
         CHECK(DisplayConfigSetDeviceInfo(&tp.header) == ERROR_INVALID_PARAMETER);
         tp.header.size = sizeof tp.header;
         CHECK(DisplayConfigSetDeviceInfo(&tp.header) == ERROR_INVALID_PARAMETER);
+        tp.header.size = sizeof tp + 4;   /* oversized rejected (exact size required) */
+        CHECK(DisplayConfigSetDeviceInfo(&tp.header) == ERROR_INVALID_PARAMETER);
+        tp.header.size = 0xFFFFFFFFu;
+        CHECK(DisplayConfigSetDeviceInfo(&tp.header) == ERROR_INVALID_PARAMETER);
+        CHECK(DisplayConfigSetDeviceInfo((DISPLAYCONFIG_DEVICE_INFO_HEADER *)(ULONG_PTR)0x1000) == ERROR_NOACCESS);
+        /* page-boundary truncated packet: 20-byte readable header before an inaccessible guard page */
+        {
+            BYTE *pg = (BYTE *)VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            CHECK(pg != NULL);
+            if (pg) {
+                DWORD oldp = 0;
+                CHECK(VirtualProtect(pg + 4096, 4096, PAGE_NOACCESS, &oldp));
+                DISPLAYCONFIG_DEVICE_INFO_HEADER *edge = (DISPLAYCONFIG_DEVICE_INFO_HEADER *)(pg + 4096 - sizeof(DISPLAYCONFIG_DEVICE_INFO_HEADER));
+                edge->type = DISPLAYCONFIG_DEVICE_INFO_SET_TARGET_PERSISTENCE;
+                edge->size = sizeof(DISPLAYCONFIG_SET_TARGET_PERSISTENCE);
+                edge->adapterId = tt_luid;
+                edge->id = 0;
+                CHECK(DisplayConfigSetDeviceInfo(edge) == ERROR_NOACCESS);
+                VirtualFree(pg, 0, MEM_RELEASE);
+            }
+        }
         tp.header.size = sizeof tp; tp.header.adapterId.LowPart = 0xffff;
         CHECK(DisplayConfigSetDeviceInfo(&tp.header) == ERROR_GEN_FAILURE);
         tp.header.adapterId = tt_luid; tp.header.id = 9;
@@ -309,7 +330,27 @@ static void test_display_config(void)
         CHECK(SetDisplayConfig(1, pi, 2, mi, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_TOPOLOGY_EXTERNAL) == ERROR_INVALID_PARAMETER);
         CHECK(SetDisplayConfig(1, pi, 2, mi, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE) == ERROR_INVALID_PARAMETER);
         CHECK(SetDisplayConfig(1, pi, 2, mi, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_FORCE_MODE_ENUMERATION) == ERROR_INVALID_PARAMETER);
+        CHECK(SetDisplayConfig(1, pi, 2, mi, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_NO_OPTIMIZATION) == ERROR_INVALID_PARAMETER);
         CHECK(SetDisplayConfig(1, pi, 2, mi, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_PATH_ORDER_CHANGES) == ERROR_INVALID_PARAMETER);
+        CHECK(SetDisplayConfig(1, pi, 0, NULL, SDC_APPLY | SDC_TOPOLOGY_SUPPLIED | SDC_PATH_PERSIST_IF_REQUIRED) == ERROR_INVALID_PARAMETER);
+        CHECK(SetDisplayConfig(0, NULL, 0, NULL, SDC_APPLY | SDC_USE_DATABASE_CURRENT | SDC_FORCE_MODE_ENUMERATION) == ERROR_INVALID_PARAMETER);
+        CHECK(SetDisplayConfig(0, NULL, 0, NULL, SDC_VALIDATE | SDC_USE_DATABASE_CURRENT | SDC_ALLOW_CHANGES) == ERROR_INVALID_PARAMETER);
+        CHECK(SetDisplayConfig(0, NULL, 0, NULL, SDC_VALIDATE | SDC_USE_DATABASE_CURRENT | SDC_PATH_PERSIST_IF_REQUIRED) == ERROR_SUCCESS);
+        /* unprobed bad pointers & count overflow */
+        CHECK(SetDisplayConfig(1, (DISPLAYCONFIG_PATH_INFO *)(ULONG_PTR)0x1000, 0, NULL, SDC_VALIDATE | SDC_TOPOLOGY_SUPPLIED) == ERROR_NOACCESS);
+        CHECK(SetDisplayConfig(1, pi, 1, (DISPLAYCONFIG_MODE_INFO *)(ULONG_PTR)0x1000, SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG) == ERROR_NOACCESS);
+        {
+            LONG ov = SetDisplayConfig(0x04000000u, pi, 0, NULL, SDC_VALIDATE | SDC_TOPOLOGY_SUPPLIED);
+            CHECK(sizeof(void *) == 4 ? ov == ERROR_INVALID_PARAMETER : ov == ERROR_NOACCESS);
+        }
+        /* unaligned caller buffers must succeed cleanly via byte-offset memcpy */
+        {
+            BYTE raw_p[sizeof(DISPLAYCONFIG_PATH_INFO) + 4], raw_m[sizeof(DISPLAYCONFIG_MODE_INFO) * 2 + 4];
+            memcpy(raw_p + 1, &pi[0], sizeof(DISPLAYCONFIG_PATH_INFO));
+            memcpy(raw_m + 3, &mi[0], sizeof(DISPLAYCONFIG_MODE_INFO) * 2);
+            CHECK(SetDisplayConfig(1, (DISPLAYCONFIG_PATH_INFO *)(raw_p + 1), 2, (DISPLAYCONFIG_MODE_INFO *)(raw_m + 3),
+                                   SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG) == ERROR_SUCCESS);
+        }
         CHECK(SetDisplayConfig(0, NULL, 0, NULL, SDC_VALIDATE | SDC_TOPOLOGY_CLONE) == ERROR_NOT_SUPPORTED);
         CHECK(SetDisplayConfig(0, NULL, 0, NULL, SDC_VALIDATE | SDC_TOPOLOGY_INTERNAL) == ERROR_NOT_SUPPORTED);
         CHECK(SetDisplayConfig(0, NULL, 0, NULL, SDC_VALIDATE | SDC_TOPOLOGY_EXTERNAL) == ERROR_SUCCESS);
@@ -387,11 +428,26 @@ static void test_display_config(void)
         if (pGetAR && pGetPref && pSetPref) {
             SetLastError(0xdeadbeef);
             CHECK(!pGetAR(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0xdeadbeef);
+            CHECK(!pGetAR((AR_STATE *)(ULONG_PTR)0x1000) && GetLastError() == ERROR_NOACCESS);
             AR_STATE st = 0;
             CHECK(pGetAR(&st) && (st & AR_NOSENSOR) && (st & AR_NOT_SUPPORTED));
 
             SetLastError(0xdeadbeef);
             CHECK(!pGetPref(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0xdeadbeef);
+            CHECK(!pGetPref((ORIENTATION_PREFERENCE *)(ULONG_PTR)0x1000) && GetLastError() == ERROR_NOACCESS);
+            {
+                void *ro = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
+                CHECK(ro != NULL);
+                if (ro) {
+                    SetLastError(0xdeadbeef);
+                    CHECK(!pGetAR((AR_STATE *)ro) && GetLastError() == ERROR_NOACCESS);
+                    SetLastError(0xdeadbeef);
+                    CHECK(!pGetPref((ORIENTATION_PREFERENCE *)ro) && GetLastError() == ERROR_NOACCESS);
+                    VirtualFree(ro, 0, MEM_RELEASE);
+                }
+            }
             ORIENTATION_PREFERENCE pref = (ORIENTATION_PREFERENCE)0x99;
             CHECK(pGetPref(&pref) && pref == ORIENTATION_PREFERENCE_NONE);
 

@@ -323,11 +323,16 @@ static void test_mouse(IDirectInput8A *di)
     CHECK(SendInput(1, NULL, sizeof in) == 0 && GetLastError() == ERROR_NOACCESS);
     POINT before, after;
     GetCursorPos(&before);
+    HWND mw = CreateWindowA("STATIC", "", WS_POPUP | WS_VISIBLE | SS_NOTIFY, before.x - 10, before.y - 10, 100, 100, NULL, NULL, NULL, NULL);
+    CHECK(mw != NULL);
     in.type = INPUT_MOUSE; in.mi.dx = 7; in.mi.dy = 2; in.mi.dwFlags = MOUSEEVENTF_MOVE; in.mi.dwExtraInfo = 0x5151;
     CHECK(SendInput(1, &in, sizeof in) == 1);
     GetCursorPos(&after);
     CHECK(after.x == before.x + 7 && after.y == before.y + 2);
+    MSG mm;
+    CHECK(PeekMessageA(&mm, mw, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE));
     CHECK(GetMessageExtraInfo() == 0x5151);
+    if (mw) DestroyWindow(mw);
     keybd_event(VK_F7, 0, 0, 0);
     CHECK(GetAsyncKeyState(VK_F7) & 0x8000);
     keybd_event(VK_F7, 0, KEYEVENTF_KEYUP, 0);

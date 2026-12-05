@@ -229,7 +229,7 @@ static WINAPI UINT tt_GetRawInputBuffer(void *data, UINT *size, UINT hdr)
             }
         }
         if (keep) {
-            if (w != r) { q->ring[w] = q->ring[r]; q->hw[w] = q->hw[r]; q->qs[w] = q->qs[r]; q->xc[w] = q->xc[r]; q->pointer_frame_id[w] = q->pointer_frame_id[r]; }
+            if (w != r) { q->ring[w] = q->ring[r]; q->hw[w] = q->hw[r]; q->qs[w] = q->qs[r]; q->xc[w] = q->xc[r]; q->pointer_frame_id[w] = q->pointer_frame_id[r]; q->extra[w] = q->extra[r]; }
             w = (w + 1) % QMAX;
         }
     }
@@ -645,13 +645,16 @@ static WINAPI UINT tt_SendInput(UINT n, INPUT_ *in, int sz)
     if (!n || sz != (int)sizeof(INPUT_)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (!in) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
     note_input();
+    bool prev_in = in_send_input;
+    ULONG_PTR prev_extra = injected_extra;
     in_send_input = true;
     for (UINT i = 0; i < n; i++) {
-        if (in[i].type == 1 /* INPUT_KEYBOARD */) { injected_extra = in[i].ki.dwExtraInfo; last_msg_extra = (LPARAM)injected_extra; inject_key(in[i].ki); }
-        else if (in[i].type == 0 /* INPUT_MOUSE */) { injected_extra = in[i].mi.dwExtraInfo; last_msg_extra = (LPARAM)injected_extra; inject_mouse(in[i].mi); }
+        if (in[i].type == 1 /* INPUT_KEYBOARD */) { injected_extra = in[i].ki.dwExtraInfo; inject_key(in[i].ki); }
+        else if (in[i].type == 0 /* INPUT_MOUSE */) { injected_extra = in[i].mi.dwExtraInfo; inject_mouse(in[i].mi); }
         /* INPUT_HARDWARE: no device-specific messages to deliver */
     }
-    in_send_input = false;
+    in_send_input = prev_in;
+    injected_extra = prev_extra;
     return n;
 }
 static WINAPI void tt_keybd_event(BYTE vk, BYTE scan, DWORD f, ULONG_PTR e)

@@ -125,7 +125,7 @@ bool tt_xwin_local_info(HWND h, tt_xwin_info *i)
     LONG x, y; client_origin(w, &x, &y);
     i->client = (RECT){ x, y, x + (w->client.right - w->client.left), y + (w->client.bottom - w->client.top) };
     i->parent = (uint32_t)(uintptr_t)w->parent; i->owner = (uint32_t)(uintptr_t)w->owner;
-    i->monitor = w->fullscreen ? w->fs_monitor : monitor_from_rect(&w->rect);
+    i->monitor = window_monitor(w);
     i->id = (uint64_t)w->id; i->userdata = (uint64_t)w->userdata; i->instance = (uint64_t)(uintptr_t)w->inst;
     return true;
 }
@@ -181,8 +181,9 @@ WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx,
             || (!(flags & SWP_NOSIZE) && (cx != w->rect.right - w->rect.left || cy != w->rect.bottom - w->rect.top))))
         overlay_uncover(w);   /* the old place shows the owner again */
     if (!(flags & SWP_NOMOVE) && (x != w->rect.left || y != w->rect.top) && drag_by_setwindowpos(w)) flags |= SWP_NOMOVE;   /* the compositor moves it */
-    if (!(flags & SWP_NOMOVE)) { int ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top; w->rect = (RECT){ x, y, x + ww, y + hh }; __atomic_store_n(&w->inherited_mon1, 0, __ATOMIC_RELAXED); }
+    if (!(flags & SWP_NOMOVE)) { int ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top; w->rect = (RECT){ x, y, x + ww, y + hh }; }
     if (!(flags & SWP_NOSIZE)) { w->rect.right = w->rect.left + (cx < 0 ? 0 : cx); w->rect.bottom = w->rect.top + (cy < 0 ? 0 : cy); }
+    if (!(flags & SWP_NOMOVE)) __atomic_store_n(&w->inherited_mon1, 0, __ATOMIC_RELEASE);
     RECT old_client = w->client;
     update_client(w, true);
     bool changed = memcmp(&old, &w->rect, sizeof old) != 0 || (flags & SWP_FRAMECHANGED) || memcmp(&old_client, &w->client, sizeof old_client) != 0;
@@ -254,31 +255,32 @@ static WINAPI BOOL tt_BringWindowToTop(HWND h)
     else if ((w->style & (WS_MINIMIZE | WS_VISIBLE)) == WS_VISIBLE && active_hwnd != h) foreground(w, false);   /* (not a hidden one) */
     return TRUE;
 }
-/* SwitchToThisWindow: restores a minimized window when alt_tab (fUnknown) is TRUE, brings to top and activates. */
+/* SwitchToThisWindow: restores a visible minimized window when alt_tab (fUnknown) is TRUE,
+ * brings to top and activates (never shows/activates a hidden window or a still-minimized one). */
 static WINAPI void tt_SwitchToThisWindow(HWND h, BOOL alt_tab)
 {
     tt_window *w = tt_window_get(h);
     if (!w) {
         tt_xwin_info xi;
-        if (foreign(h, &xi)) {
+        if (foreign(h, &xi) && xi.visible) {
             if (xi.iconic && alt_tab) tt_ShowWindow(h, SW_RESTORE);
             tt_BringWindowToTop(h);
         }
         return;
     }
-    if (w->minimized && alt_tab) {
-        tt_ShowWindow(h, SW_RESTORE);
-        if (!(w = tt_window_get(h))) return;
+    tt_window *top = tt_is_child_style(w->style) ? tt_window_get(tt_GetAncestor(h, 2 /* GA_ROOT */)) : w;
+    if (!top || !top->visible) return;
+    HWND top_hwnd = top->hwnd;
+    if (top->minimized && alt_tab) {
+        tt_ShowWindow(top_hwnd, SW_RESTORE);
+        if (!(w = tt_window_get(h)) || !(top = tt_window_get(top_hwnd))) return;
     }
     tt_SetWindowPos(h, (HWND)0 /* HWND_TOP */, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    if (!(w = tt_window_get(h))) return;
-    if (tt_is_child_style(w->style)) {
-        send_message(h, 0x0022 /* WM_CHILDACTIVATE */, 0, 0);
-        tt_window *root = tt_window_get(tt_GetAncestor(h, 2 /* GA_ROOT */));
-        if (root) foreground(root, true);
-    } else {
-        foreground(w, true);
-    }
+    if (!(w = tt_window_get(h)) || !(top = tt_window_get(top_hwnd))) return;
+    if (tt_is_child_style(w->style)) send_message(h, 0x0022 /* WM_CHILDACTIVATE */, 0, 0);
+    if (!(top = tt_window_get(top_hwnd))) return;
+    if ((top->style & (WS_MINIMIZE | WS_VISIBLE)) == WS_VISIBLE && active_hwnd != top_hwnd)
+        foreground(top, true);
 }
 /* WM_SHOWWINDOW (SW_PARENTCLOSING / SW_PARENTOPENING) to every window h owns: a visible one to hide, one hidden that
  * way to show again; DefWindowProc does the hiding and showing (user32_events.cpp) */

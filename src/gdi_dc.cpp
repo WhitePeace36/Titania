@@ -8,7 +8,8 @@ static gdi_bitmap *get_screen_surface()
 {
     if (!screen_surface) {
         tt_monitor *m = tt_wl_monitor(0);
-        int w = m->emu_w ? m->emu_w : m->logical_w, h = m->emu_h ? m->emu_h : m->logical_h;
+        int ew = __atomic_load_n(&m->emu_w, __ATOMIC_RELAXED), eh = __atomic_load_n(&m->emu_h, __ATOMIC_RELAXED);
+        int w = ew ? ew : m->logical_w, h = eh ? eh : m->logical_h;
         screen_surface = new_bitmap(w > 0 ? w : 1920, h > 0 ? h : 1080, 32);
         if (!screen_surface) screen_surface = new_bitmap(1, 1, 32);
         screen_surface->stock = true;
@@ -510,8 +511,10 @@ static int caps(gdi_dc *dc, int idx)
 {
     if (dc && dc->print) return print_caps(dc->print, idx);
     tt_monitor *m = tt_wl_monitor(dc && dc->monitor < tt_wl_monitor_count() ? dc->monitor : 0);
-    int w = m->emu_w ? m->emu_w : m->logical_w, h = m->emu_h ? m->emu_h : m->logical_h;
-    int bpp = m->emu_bpp ? m->emu_bpp : 32;   /* the emulated mode's depth (DirectDraw), this process only */
+    int ew = __atomic_load_n(&m->emu_w, __ATOMIC_RELAXED), eh = __atomic_load_n(&m->emu_h, __ATOMIC_RELAXED);
+    int eb = __atomic_load_n(&m->emu_bpp, __ATOMIC_RELAXED);
+    int w = ew ? ew : m->logical_w, h = eh ? eh : m->logical_h;
+    int bpp = eb ? eb : 32;   /* the emulated mode's depth (DirectDraw), this process only */
     switch (idx) {
     case 0: return 0x4000;                                 /* DRIVERVERSION */
     case 2: return dc && dc->kind == 4 ? 5 : 1;            /* TECHNOLOGY: DT_RASDISPLAY, DT_METAFILE */

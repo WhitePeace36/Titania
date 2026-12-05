@@ -987,8 +987,8 @@ static WINAPI BOOL tt_EnumChildWindows(HWND p, wndenum_fn fn, LPARAM lp)
 }
 
 /* GetWindowModuleFileNameA/W: resolves the owning module of a window belonging to this process
- * (Windows rejects foreign-process handles with ERROR_INVALID_WINDOW_HANDLE). Falls back to the
- * main executable if GWLP_HINSTANCE is NULL or unmapped. */
+ * (Windows rejects foreign-process handles with ERROR_INVALID_WINDOW_HANDLE and delegates directly
+ * to GetModuleFileName(GWLP_HINSTANCE, ...), returning 0 / ERROR_MOD_NOT_FOUND for invalid non-NULL handles). */
 static WINAPI UINT tt_GetWindowModuleFileNameW(HWND h, LPWSTR buf, UINT cap)
 {
     tt_window *w = tt_window_get(h);
@@ -996,16 +996,9 @@ static WINAPI UINT tt_GetWindowModuleFileNameW(HWND h, LPWSTR buf, UINT cap)
     if (!cap) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     typedef DWORD (WINAPI *gmfn_w_t)(HMODULE, LPWSTR, DWORD);
-    gmfn_w_t gmfn = (gmfn_w_t)tt_builtin_lookup("kernel32", "GetModuleFileNameW");
+    static const gmfn_w_t gmfn = (gmfn_w_t)tt_builtin_lookup("kernel32", "GetModuleFileNameW");
     if (!gmfn) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return 0; }
-    HINSTANCE inst = w->inst;
-    DWORD prev_err = tt_get_last_error();
-    DWORD r = gmfn(inst, buf, cap);
-    if (!r && inst && tt_get_last_error() == ERROR_MOD_NOT_FOUND) {
-        tt_set_last_error(prev_err);
-        r = gmfn(NULL, buf, cap);
-    }
-    return (UINT)r;
+    return (UINT)gmfn(w->inst, buf, cap);
 }
 static WINAPI UINT tt_GetWindowModuleFileNameA(HWND h, LPSTR buf, UINT cap)
 {
@@ -1014,16 +1007,9 @@ static WINAPI UINT tt_GetWindowModuleFileNameA(HWND h, LPSTR buf, UINT cap)
     if (!cap) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     typedef DWORD (WINAPI *gmfn_a_t)(HMODULE, LPSTR, DWORD);
-    gmfn_a_t gmfn = (gmfn_a_t)tt_builtin_lookup("kernel32", "GetModuleFileNameA");
+    static const gmfn_a_t gmfn = (gmfn_a_t)tt_builtin_lookup("kernel32", "GetModuleFileNameA");
     if (!gmfn) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return 0; }
-    HINSTANCE inst = w->inst;
-    DWORD prev_err = tt_get_last_error();
-    DWORD r = gmfn(inst, buf, cap);
-    if (!r && inst && tt_get_last_error() == ERROR_MOD_NOT_FOUND) {
-        tt_set_last_error(prev_err);
-        r = gmfn(NULL, buf, cap);
-    }
-    return (UINT)r;
+    return (UINT)gmfn(w->inst, buf, cap);
 }
 
 TT_EXPORTS("user32", user32_window, TT_X(CreateWindowExW), TT_X(CreateWindowExA), TT_X(DestroyWindow), TT_X(ShowWindow), TT_X(ShowWindowAsync),

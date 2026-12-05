@@ -1474,11 +1474,12 @@ static void test_game_core_user32(HINSTANCE inst)
         SetLastError(0xdeadbeef);
         CHECK(GetWindowModuleFileNameW(w, NULL, 16) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
 
-        /* Unmapped GWLP_HINSTANCE falls back to main module; valid DLL module returns that DLL */
+        /* Invalid non-NULL GWLP_HINSTANCE fails with ERROR_MOD_NOT_FOUND; valid DLL module returns that DLL */
         SetWindowLongPtrW(w, GWLP_HINSTANCE, (LONG_PTR)0x12345);
-        ba[0] = 0; bw[0] = 0;
-        CHECK(GetWindowModuleFileNameA(w, ba, MAX_PATH) == len_a && !strcmp(ba, exe_a));
-        CHECK(GetWindowModuleFileNameW(w, bw, MAX_PATH) == len_w && !wcscmp(bw, exe_w));
+        SetLastError(0xdeadbeef);
+        CHECK(GetWindowModuleFileNameA(w, ba, MAX_PATH) == 0 && GetLastError() == ERROR_MOD_NOT_FOUND);
+        SetLastError(0xdeadbeef);
+        CHECK(GetWindowModuleFileNameW(w, bw, MAX_PATH) == 0 && GetLastError() == ERROR_MOD_NOT_FOUND);
 
         HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
         WCHAR k32_path[MAX_PATH] = L"";
@@ -1543,6 +1544,49 @@ static void test_game_core_user32(HINSTANCE inst)
                 CHECK(SetMessageExtraInfo(0) == (LPARAM)0x7788 && GetMessageExtraInfo() == 0);
             }
         }
+
+        /* M6 & H2: SendInput must not clobber calling thread's extra info before PeekMessage,
+         * and GetRawInputBuffer queue compaction must keep extra[] synchronized with remaining messages. */
+        {
+            HWND ew = CreateWindowExW(0, L"STATIC", L"extra", WS_POPUP | WS_VISIBLE | SS_NOTIFY, 40, 40, 200, 200, NULL, NULL, inst, NULL);
+            CHECK(ew != NULL);
+            if (ew) {
+                SetFocus(ew);
+                SetCursorPos(100, 100);
+                pump();
+                RAWINPUTDEVICE rid = { 1, 2, RIDEV_INPUTSINK, ew };   /* mouse raw input */
+                CHECK(RegisterRawInputDevices(&rid, 1, sizeof rid));
+                SetMessageExtraInfo((LPARAM)0x4321);
+                INPUT in[2];
+                memset(in, 0, sizeof in);
+                in[0].type = INPUT_MOUSE;
+                in[0].mi.dx = 5; in[0].mi.dy = 3; in[0].mi.dwFlags = MOUSEEVENTF_MOVE;
+                in[0].mi.dwExtraInfo = 0x1111;
+                in[1].type = INPUT_KEYBOARD;
+                in[1].ki.wVk = VK_F9; in[1].ki.dwExtraInfo = 0x2222;
+                CHECK(SendInput(2, in, sizeof in[0]) == 2);
+                /* SendInput must not overwrite calling thread's SetMessageExtraInfo before PeekMessage */
+                CHECK(GetMessageExtraInfo() == (LPARAM)0x4321);
+                /* Drain WM_INPUT via GetRawInputBuffer (compacts queue ahead of WM_KEYDOWN) */
+                BYTE rbuf[1024]; UINT rsz = sizeof rbuf;
+                UINT rcnt = GetRawInputBuffer((PRAWINPUT)rbuf, &rsz, sizeof(RAWINPUTHEADER));
+                CHECK(rcnt >= 1);
+                /* Now retrieve WM_MOUSEMOVE (extra 0x1111) and WM_KEYDOWN (extra 0x2222) */
+                MSG rm;
+                CHECK(PeekMessageW(&rm, ew, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE));
+                CHECK(GetMessageExtraInfo() == (LPARAM)0x1111);
+                CHECK(PeekMessageW(&rm, ew, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE));
+                CHECK(GetMessageExtraInfo() == (LPARAM)0x2222);
+                /* Clean up key state & raw input registration */
+                in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+                SendInput(1, &in[1], sizeof in[0]);
+                rid.dwFlags = RIDEV_REMOVE; rid.hwndTarget = NULL;
+                RegisterRawInputDevices(&rid, 1, sizeof rid);
+                pump();
+                DestroyWindow(ew);
+                SetMessageExtraInfo(0);
+            }
+        }
     }
 
     /* 3. SetCoalescableTimer (+ win32u!NtUserSetTimer) */
@@ -1564,10 +1608,18 @@ static void test_game_core_user32(HINSTANCE inst)
             SetLastError(0xdeadbeef);
             CHECK(pSCT((HWND)(ULONG_PTR)0xdeadbeef, 1, 20, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
 
-            /* Valid tolerance bounds: MAX and NO_COALESCING */
-            UINT_PTR id_max = pSCT(tw, 77, 10000, NULL, 0x7FFFFFF5u);
+            /* Valid tolerance bounds: clamped_ms + tol <= USER_TIMER_MAXIMUM (0x7FFFFFFF) */
+            UINT_PTR id_max = pSCT(tw, 77, 10, NULL, 0x7FFFFFF5u);
             CHECK(id_max == 77);
             KillTimer(tw, 77);
+            SetLastError(0xdeadbeef);
+            CHECK(pSCT(tw, 78, 11, NULL, 0x7FFFFFF5u) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0xdeadbeef);
+            CHECK(pSCT(tw, 79, 0x7FFFFFFFu, NULL, 1) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+            CHECK(pSCT(tw, 80, 0x7FFFFFFFu, NULL, 0) == 80);
+            KillTimer(tw, 80);
+            CHECK(pSCT(tw, 81, 0x7FFFFFFFu, NULL, 0xFFFFFFFFu) == 81);
+            KillTimer(tw, 81);
 
             /* Window timer fires with TIMERV_NO_COALESCING */
             UINT_PTR wid = pSCT(tw, 42, 15, NULL, 0xFFFFFFFFu);
@@ -1624,14 +1676,26 @@ static void test_game_core_user32(HINSTANCE inst)
         SwitchToThisWindow(w2, TRUE);
         CHECK(GetForegroundWindow() == w2);
 
-        /* Minimized window: fUnknown=FALSE keeps iconic; fUnknown=TRUE restores & activates */
+        /* Minimized window: fUnknown=FALSE keeps iconic and does not activate; fUnknown=TRUE restores & activates */
         ShowWindow(w1, SW_MINIMIZE);
-        CHECK(IsIconic(w1));
+        SwitchToThisWindow(w2, FALSE);
+        CHECK(IsIconic(w1) && GetForegroundWindow() == w2);
         SwitchToThisWindow(w1, FALSE);
-        CHECK(IsIconic(w1));
+        CHECK(IsIconic(w1) && GetForegroundWindow() == w2);
         SwitchToThisWindow(w1, TRUE);
         CHECK(!IsIconic(w1) && GetForegroundWindow() == w1);
 
+        /* Hidden windows (normal or minimized) must not be shown or activated */
+        HWND wh = CreateWindowExW(0, L"STATIC", L"swh", WS_OVERLAPPEDWINDOW, 50, 50, 100, 60, NULL, NULL, inst, NULL);
+        HWND whm = CreateWindowExW(0, L"STATIC", L"swhm", WS_OVERLAPPEDWINDOW | WS_MINIMIZE, 50, 50, 100, 60, NULL, NULL, inst, NULL);
+        CHECK(wh && whm && !IsWindowVisible(wh) && !IsWindowVisible(whm));
+        SwitchToThisWindow(wh, TRUE);
+        CHECK(!IsWindowVisible(wh) && GetForegroundWindow() == w1);
+        SwitchToThisWindow(whm, TRUE);
+        CHECK(!IsWindowVisible(whm) && GetForegroundWindow() == w1);
+
+        DestroyWindow(whm);
+        DestroyWindow(wh);
         DestroyWindow(w2);
         DestroyWindow(w1);
     }

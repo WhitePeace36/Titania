@@ -1222,6 +1222,7 @@ static WINAPI BOOL tt_SkipPointerFrameMessages(UINT32 pointerId)
             if (w != r) {
                 q->ring[w] = q->ring[r]; q->hw[w] = q->hw[r]; q->qs[w] = q->qs[r];
                 q->xc[w] = q->xc[r]; q->pointer_frame_id[w] = q->pointer_frame_id[r];
+                q->extra[w] = q->extra[r];
             }
             w = (w + 1) % QMAX;
         }

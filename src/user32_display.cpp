@@ -5,13 +5,22 @@
 
 typedef struct { DWORD cbSize; RECT rcMonitor, rcWork; DWORD dwFlags; WCHAR szDevice[32]; } MONITORINFOEXW;
 typedef struct { DWORD cbSize; RECT rcMonitor, rcWork; DWORD dwFlags; char szDevice[32]; } MONITORINFOEXA;
-static int window_monitor(const tt_window *w)
+int tt_user32::window_monitor(const tt_window *w)
 {
     if (w->fullscreen) return w->fs_monitor;
-    int mon1 = __atomic_load_n(&w->inherited_mon1, __ATOMIC_RELAXED);
+    int mon1 = __atomic_load_n(&w->inherited_mon1, __ATOMIC_ACQUIRE);
     if (mon1 > 0 && mon1 - 1 < tt_wl_monitor_count())
         return mon1 - 1;
-    return monitor_from_rect(&w->rect);
+    RECT r = w->rect;
+    if (tt_is_child(w)) {
+        if (tt_window *p = tt_window_get(w->parent)) {
+            LONG x, y; client_origin(p, &x, &y); OffsetRect_(&r, x, y);
+        } else {
+            LONG x = 0, y = 0;
+            if (foreign_parent_origin(w, &x, &y)) OffsetRect_(&r, x, y);
+        }
+    }
+    return monitor_from_rect(&r);
 }
 static WINAPI HMONITOR tt_MonitorFromWindow(HWND h, DWORD f)
 {
@@ -122,7 +131,7 @@ static WINAPI BOOL tt_EnumDisplaySettingsExW(LPCWSTR dev, DWORD idx, DEVMODEW *d
     if (mon < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_monitor *m = tt_wl_monitor(mon);
     int w, h, bpp = 32;
-    if (idx == (DWORD)-1 /* ENUM_CURRENT_SETTINGS */) { w = monitor_w(m); h = monitor_h(m); if (m->emu_bpp) bpp = m->emu_bpp; }
+    if (idx == (DWORD)-1 /* ENUM_CURRENT_SETTINGS */) { w = monitor_w(m); h = monitor_h(m); int eb = __atomic_load_n(&m->emu_bpp, __ATOMIC_RELAXED); if (eb) bpp = eb; }
     else if (idx == (DWORD)-2 /* ENUM_REGISTRY_SETTINGS: the mode outside any program's change */) { w = monitor_w(m); h = monitor_h(m); }
     else if (!mode_at(mon, idx, &w, &h)) { tt_set_last_error(18); return FALSE; }
     fill_devmode(dm, mon, w, h, bpp);
@@ -150,19 +159,24 @@ static ULONG display_uniqueness = 1;
 static WINAPI ULONG tt_GdiEntry13(void) { return __atomic_load_n(&display_uniqueness, __ATOMIC_RELAXED); }
 TT_EXPORTS("gdi32", gdi_ddraw, TT_X(GdiEntry13))
 
+static pthread_mutex_t emu_mode_lock = PTHREAD_MUTEX_INITIALIZER;
 static void apply_emu_mode(int mon, int w, int hh, int bpp)
 {
     tt_monitor *m = tt_wl_monitor(mon);
     int nw = proc_dpi_aware() ? m->native_w : m->logical_w, nh = proc_dpi_aware() ? m->native_h : m->logical_h;
     if (w == nw && hh == nh) w = hh = 0;
     if (bpp == 32) bpp = 0;
-    if (m->emu_w == w && m->emu_h == hh && m->emu_bpp == bpp) return;
-    m->emu_w = w; m->emu_h = hh; m->emu_bpp = bpp;
+    pthread_mutex_lock(&emu_mode_lock);
+    if (m->emu_w == w && m->emu_h == hh && m->emu_bpp == bpp) { pthread_mutex_unlock(&emu_mode_lock); return; }
+    __atomic_store_n(&m->emu_w, w, __ATOMIC_RELAXED);
+    __atomic_store_n(&m->emu_h, hh, __ATOMIC_RELAXED);
+    __atomic_store_n(&m->emu_bpp, bpp, __ATOMIC_RELAXED);
     __atomic_add_fetch(&display_uniqueness, 1, __ATOMIC_RELAXED);
-    TT_TRACE("display mode on %s: %dx%d %d bpp (emulated via viewport)\n", m->name, w ? w : nw, hh ? hh : nh, bpp ? bpp : 32);
-    RECT r = monitor_rect(mon);
+    int eff_w = w ? w : nw, eff_h = hh ? hh : nh, eff_bpp = bpp ? bpp : 32;
+    pthread_mutex_unlock(&emu_mode_lock);
+    TT_TRACE("display mode on %s: %dx%d %d bpp (emulated via viewport)\n", m->name, eff_w, eff_h, eff_bpp);
     FOR_WINDOWS(c) if (!c->destroyed && !(tt_is_child(c)))
-        tt_PostMessageW(c->hwnd, WM_DISPLAYCHANGE, (WPARAM)(bpp ? bpp : 32), (LPARAM)(((r.bottom - r.top) << 16) | ((r.right - r.left) & 0xFFFF)));
+        tt_PostMessageW(c->hwnd, WM_DISPLAYCHANGE, (WPARAM)eff_bpp, (LPARAM)((eff_h << 16) | (eff_w & 0xFFFF)));
 }
 static WINAPI LONG tt_ChangeDisplaySettingsExW(LPCWSTR dev, DEVMODEW *dm, HWND h, DWORD flags, void *p)
 {
@@ -357,7 +371,8 @@ static WINAPI LONG tt_QueryDisplayConfig(UINT f, UINT *np, DC_PATH *pi, UINT *nm
         memset(s, 0, sizeof *s); memset(t, 0, sizeof *t);
         s->infoType = 1; s->id = i; s->adapterId = dc_luid;
         s->u.source.width = (UINT)(r.right - r.left); s->u.source.height = (UINT)(r.bottom - r.top);
-        s->u.source.pixelFormat = m->emu_bpp == 8 ? 1 : m->emu_bpp == 16 ? 2 : m->emu_bpp == 24 ? 3 : 4;
+        int eb = __atomic_load_n(&m->emu_bpp, __ATOMIC_RELAXED);
+        s->u.source.pixelFormat = eb == 8 ? 1 : eb == 16 ? 2 : eb == 24 ? 3 : 4;
         s->u.source.x = r.left; s->u.source.y = r.top;
         t->infoType = 2; t->id = i; t->adapterId = dc_luid;
         t->u.target = signal_of((int)i, m->native_w, m->native_h);
@@ -385,7 +400,7 @@ static UINT current_display_topology(void)
 /* SetDisplayConfig: validates flags, topology and supplied paths/modes against Titania's emulated display
  * model. Never alters real Wayland hardware modes; on SDC_APPLY updates per-monitor emulated resolution/bpp
  * consistently with ChangeDisplaySettingsEx / QueryDisplayConfig. */
-static WINAPI LONG tt_SetDisplayConfig(UINT num_paths, DC_PATH *paths, UINT num_modes, DC_MODE *modes, UINT flags)
+static WINAPI LONG tt_SetDisplayConfig(UINT num_paths, const void *paths, UINT num_modes, const void *modes, UINT flags)
 {
     enum : UINT {
         SDC_TOPOLOGY_INTERNAL          = 0x00000001u,
@@ -397,6 +412,7 @@ static WINAPI LONG tt_SetDisplayConfig(UINT num_paths, DC_PATH *paths, UINT num_
         SDC_USE_SUPPLIED_DISPLAY_CONFIG = 0x00000020u,
         SDC_VALIDATE                   = 0x00000040u,
         SDC_APPLY                      = 0x00000080u,
+        SDC_NO_OPTIMIZATION            = 0x00000100u,
         SDC_SAVE_TO_DATABASE           = 0x00000200u,
         SDC_ALLOW_CHANGES              = 0x00000400u,
         SDC_PATH_PERSIST_IF_REQUIRED   = 0x00000800u,
@@ -411,10 +427,21 @@ static WINAPI LONG tt_SetDisplayConfig(UINT num_paths, DC_PATH *paths, UINT num_
     if (!(flags & 0x3Fu)) return ERROR_INVALID_PARAMETER;    /* must choose a config/topology source */
     if ((num_paths != 0) != (paths != NULL)) return ERROR_INVALID_PARAMETER;
     if ((num_modes != 0) != (modes != NULL)) return ERROR_INVALID_PARAMETER;
+    if ((flags & SDC_NO_OPTIMIZATION) && !apply) return ERROR_INVALID_PARAMETER;
     if ((flags & SDC_SAVE_TO_DATABASE) && !(apply && (flags & SDC_USE_SUPPLIED_DISPLAY_CONFIG))) return ERROR_INVALID_PARAMETER;
-    if ((flags & SDC_FORCE_MODE_ENUMERATION) && !apply) return ERROR_INVALID_PARAMETER;
-    if ((flags & (SDC_ALLOW_PATH_ORDER_CHANGES | SDC_PATH_PERSIST_IF_REQUIRED)) && !(flags & SDC_TOPOLOGY_SUPPLIED))
+    if ((flags & SDC_FORCE_MODE_ENUMERATION) && !(apply && (flags & SDC_USE_SUPPLIED_DISPLAY_CONFIG)))
         return ERROR_INVALID_PARAMETER;
+    if ((flags & SDC_ALLOW_CHANGES) && !(flags & SDC_USE_SUPPLIED_DISPLAY_CONFIG)) return ERROR_INVALID_PARAMETER;
+    if ((flags & SDC_ALLOW_PATH_ORDER_CHANGES) && !(flags & SDC_TOPOLOGY_SUPPLIED)) return ERROR_INVALID_PARAMETER;
+    if ((flags & SDC_PATH_PERSIST_IF_REQUIRED) && !(flags & SDC_USE_DATABASE_CURRENT)) return ERROR_INVALID_PARAMETER;
+
+    if (num_paths > SIZE_MAX / sizeof(DC_PATH) || num_modes > SIZE_MAX / sizeof(DC_MODE))
+        return ERROR_INVALID_PARAMETER;
+    if (num_paths && !tt_mem_readable(paths, (size_t)num_paths * sizeof(DC_PATH))) return ERROR_NOACCESS;
+    if (num_modes && !tt_mem_readable(modes, (size_t)num_modes * sizeof(DC_MODE))) return ERROR_NOACCESS;
+
+    const uint8_t *pbytes = (const uint8_t *)paths;
+    const uint8_t *mbytes = (const uint8_t *)modes;
 
     UINT n = (UINT)tt_wl_monitor_count();
     if (!n) return 31;   /* ERROR_GEN_FAILURE */
@@ -426,11 +453,11 @@ static WINAPI LONG tt_SetDisplayConfig(UINT num_paths, DC_PATH *paths, UINT num_
         bool virt = (flags & SDC_VIRTUAL_MODE_AWARE) != 0;
         struct pending_mode { int mon, w, h, bpp; };
         std::vector<pending_mode> updates;
-        std::vector<uint8_t> seen_tgt(n, 0);
+        std::vector<uint8_t> seen_tgt(n, 0), seen_src(n, 0);
         UINT active = 0;
         for (UINT i = 0; i < num_paths; i++) {
             DC_PATH p;
-            memcpy(&p, &paths[i], sizeof p);
+            memcpy(&p, pbytes + (size_t)i * sizeof(DC_PATH), sizeof p);
             if (p.src.adapterId.LowPart != dc_luid.LowPart || p.src.adapterId.HighPart != dc_luid.HighPart ||
                 p.tgt.adapterId.LowPart != dc_luid.LowPart || p.tgt.adapterId.HighPart != dc_luid.HighPart)
                 return 31;   /* ERROR_GEN_FAILURE */
@@ -440,7 +467,9 @@ static WINAPI LONG tt_SetDisplayConfig(UINT num_paths, DC_PATH *paths, UINT num_
             if (p.tgt.scanLineOrdering > 3) return ERROR_INVALID_PARAMETER;
             if (!(p.flags & 1u /* DISPLAYCONFIG_PATH_ACTIVE */)) continue;
             if (seen_tgt[p.tgt.id]) return ERROR_INVALID_PARAMETER;
+            if (seen_src[p.src.id] || p.src.id != p.tgt.id) return ERROR_NOT_SUPPORTED;
             seen_tgt[p.tgt.id] = 1;
+            seen_src[p.src.id] = 1;
             active++;
 
             uint32_t si = virt ? (p.src.modeInfoIdx >> 16) : p.src.modeInfoIdx;
@@ -452,7 +481,7 @@ static WINAPI LONG tt_SetDisplayConfig(UINT num_paths, DC_PATH *paths, UINT num_
                 if (di != 0xFFFFu) {
                     if (di >= num_modes) return ERROR_INVALID_PARAMETER;
                     DC_MODE dm;
-                    memcpy(&dm, &modes[di], sizeof dm);
+                    memcpy(&dm, mbytes + (size_t)di * sizeof(DC_MODE), sizeof dm);
                     if (dm.infoType != 3 /* DESKTOP_IMAGE */ || dm.id != p.tgt.id ||
                         dm.adapterId.LowPart != dc_luid.LowPart || dm.adapterId.HighPart != dc_luid.HighPart)
                         return ERROR_INVALID_PARAMETER;
@@ -461,7 +490,7 @@ static WINAPI LONG tt_SetDisplayConfig(UINT num_paths, DC_PATH *paths, UINT num_
             if (has_src) {
                 if (si >= num_modes) return ERROR_INVALID_PARAMETER;
                 DC_MODE sm;
-                memcpy(&sm, &modes[si], sizeof sm);
+                memcpy(&sm, mbytes + (size_t)si * sizeof(DC_MODE), sizeof sm);
                 if (sm.infoType != 1 || sm.id != p.src.id ||
                     sm.adapterId.LowPart != dc_luid.LowPart || sm.adapterId.HighPart != dc_luid.HighPart)
                     return ERROR_INVALID_PARAMETER;
@@ -476,7 +505,7 @@ static WINAPI LONG tt_SetDisplayConfig(UINT num_paths, DC_PATH *paths, UINT num_
             if (has_tgt) {
                 if (ti >= num_modes) return ERROR_INVALID_PARAMETER;
                 DC_MODE tm;
-                memcpy(&tm, &modes[ti], sizeof tm);
+                memcpy(&tm, mbytes + (size_t)ti * sizeof(DC_MODE), sizeof tm);
                 if (tm.infoType != 2 || tm.id != p.tgt.id ||
                     tm.adapterId.LowPart != dc_luid.LowPart || tm.adapterId.HighPart != dc_luid.HighPart)
                     return ERROR_INVALID_PARAMETER;
@@ -491,20 +520,22 @@ static WINAPI LONG tt_SetDisplayConfig(UINT num_paths, DC_PATH *paths, UINT num_
     }
 
     if (flags & SDC_TOPOLOGY_SUPPLIED) {
-        if (flags & (SDC_USE_DATABASE_CURRENT | SDC_ALLOW_CHANGES)) return ERROR_INVALID_PARAMETER;
+        if (flags & SDC_USE_DATABASE_CURRENT) return ERROR_INVALID_PARAMETER;
         if (!num_paths || num_modes) return ERROR_INVALID_PARAMETER;
-        std::vector<uint8_t> seen_tgt(n, 0);
+        std::vector<uint8_t> seen_tgt(n, 0), seen_src(n, 0);
         UINT active = 0;
         for (UINT i = 0; i < num_paths; i++) {
             DC_PATH p;
-            memcpy(&p, &paths[i], sizeof p);
+            memcpy(&p, pbytes + (size_t)i * sizeof(DC_PATH), sizeof p);
             if (p.src.adapterId.LowPart != dc_luid.LowPart || p.src.adapterId.HighPart != dc_luid.HighPart ||
                 p.tgt.adapterId.LowPart != dc_luid.LowPart || p.tgt.adapterId.HighPart != dc_luid.HighPart)
                 return 31;
             if (p.src.id >= n || p.tgt.id >= n) return ERROR_INVALID_PARAMETER;
             if (!(p.flags & 1u)) continue;
             if (seen_tgt[p.tgt.id]) return ERROR_INVALID_PARAMETER;
+            if (seen_src[p.src.id] || p.src.id != p.tgt.id) return ERROR_NOT_SUPPORTED;
             seen_tgt[p.tgt.id] = 1;
+            seen_src[p.src.id] = 1;
             active++;
         }
         return active ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
@@ -585,13 +616,14 @@ static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
     }
     return ERROR_INVALID_PARAMETER;
 }
-static WINAPI LONG tt_DisplayConfigSetDeviceInfo(DC_HEADER *h)
+static WINAPI LONG tt_DisplayConfigSetDeviceInfo(const void *h)
 {
     if (!h) return ERROR_INVALID_PARAMETER;
     DC_HEADER hdr;
+    if (!tt_mem_readable(h, sizeof hdr)) return ERROR_NOACCESS;
     memcpy(&hdr, h, sizeof hdr);
     if (hdr.size < sizeof hdr) return ERROR_INVALID_PARAMETER;
-    static const struct { UINT type, min_size; } specs[] = {
+    static const struct { UINT type, size; } specs[] = {
         { 5, 24 },   /* SET_TARGET_PERSISTENCE */
         { 8, 24 },   /* SET_SUPPORT_VIRTUAL_RESOLUTION */
         { 10, 24 },  /* SET_ADVANCED_COLOR_STATE */
@@ -599,9 +631,10 @@ static WINAPI LONG tt_DisplayConfigSetDeviceInfo(DC_HEADER *h)
         { 16, 24 },  /* SET_HDR_STATE */
         { 17, 24 },  /* SET_WCG_STATE */
     };
-    UINT min_size = 0;
-    for (const auto &s : specs) if (s.type == hdr.type) { min_size = s.min_size; break; }
-    if (!min_size || hdr.size < min_size) return ERROR_INVALID_PARAMETER;
+    UINT expected_size = 0;
+    for (const auto &s : specs) if (s.type == hdr.type) { expected_size = s.size; break; }
+    if (!expected_size || hdr.size != expected_size) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_readable(h, expected_size)) return ERROR_NOACCESS;
     if (hdr.adapterId.LowPart != dc_luid.LowPart || hdr.adapterId.HighPart != dc_luid.HighPart) return 31; /* ERROR_GEN_FAILURE */
     int n = tt_wl_monitor_count();
     if (hdr.id >= (UINT)n) return ERROR_INVALID_PARAMETER;
@@ -639,6 +672,7 @@ static UINT32 proc_orientation_pref;
 static WINAPI BOOL tt_GetAutoRotationState(UINT32 *state)
 {
     if (!state) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(state, sizeof(UINT32))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     UINT32 v = 0x10u /* AR_NOSENSOR */ | 0x20u /* AR_NOT_SUPPORTED */ | (tt_wl_monitor_count() > 1 ? 0x8u /* AR_MULTIMON */ : 0u);
     memcpy(state, &v, sizeof v);
     return TRUE;
@@ -646,6 +680,7 @@ static WINAPI BOOL tt_GetAutoRotationState(UINT32 *state)
 static WINAPI BOOL tt_GetDisplayAutoRotationPreferences(UINT32 *orientation)
 {
     if (!orientation) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(orientation, sizeof(UINT32))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     UINT32 v = __atomic_load_n(&proc_orientation_pref, __ATOMIC_RELAXED);
     memcpy(orientation, &v, sizeof v);
     return TRUE;
@@ -948,7 +983,7 @@ static WINAPI BOOL tt_InheritWindowMonitor(HWND h, HWND inherit)
     HWND src_hwnd = inherit;
     if (!src_hwnd) src_hwnd = w->owner ? w->owner : w->parent;
     if (!src_hwnd) {
-        __atomic_store_n(&w->inherited_mon1, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&w->inherited_mon1, 0, __ATOMIC_RELEASE);
         return TRUE;
     }
     int mon = -1;
@@ -962,7 +997,7 @@ static WINAPI BOOL tt_InheritWindowMonitor(HWND h, HWND inherit)
         else if (inherit) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     }
     int n = tt_wl_monitor_count();
-    __atomic_store_n(&w->inherited_mon1, (mon < 0 || mon >= n) ? 0 : mon + 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&w->inherited_mon1, (mon < 0 || mon >= n) ? 0 : mon + 1, __ATOMIC_RELEASE);
     return TRUE;
 }
 /* a system aware context answers its own DPI (one with 96 taken before the process became aware stays
@@ -1005,7 +1040,7 @@ static bool phys_map(HWND h, POINT *pt, bool to_phys)
     if (!w || !pt) { tt_set_last_error(w ? ERROR_INVALID_PARAMETER : ERROR_INVALID_WINDOW_HANDLE); return false; }
     RECT r = w->rect;
     if (tt_window *p = tt_window_get(w->parent)) { LONG x, y; client_origin(p, &x, &y); OffsetRect_(&r, x, y); }
-    int mi = w->fullscreen ? w->fs_monitor : monitor_from_rect(&r);
+    int mi = window_monitor(w);
     tt_monitor *m = tt_wl_monitor(mi), *p0 = tt_wl_monitor(0);
     double s = proc_dpi_aware() ? 1.0 : m->scale;
     long lx = m->x - p0->x, ly = m->y - p0->y, px = lround(lx * m->scale), py = lround(ly * m->scale);

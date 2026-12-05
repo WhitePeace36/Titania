@@ -376,7 +376,7 @@ bool tt_post_ime_keys_then_call(HWND h, unsigned nback, unsigned ndel, void (*fn
     DWORD t = msg_time();
     auto put = [&](UINT m, WPARAM wp, LPARAM lp, uint16_t qs, uint64_t xc) {
         q->ring[i] = (MSG){ m == TT_WM_CALL ? NULL : h, m, wp, lp, t, cursor_pos };
-        q->hw[i] = false; q->qs[i] = qs; q->xc[i] = xc; q->pointer_frame_id[i] = 0;
+        q->hw[i] = false; q->qs[i] = qs; q->xc[i] = xc; q->pointer_frame_id[i] = 0; q->extra[i] = 0;
         __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
         i = (i + 1) % QMAX;
     };
@@ -406,6 +406,7 @@ void tt_user_on_popup_configure(tt_window *w, int x, int y, int width, int heigh
     if (nx == w->rect.left && ny == w->rect.top) return;
     int ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top;
     w->rect = (RECT){ nx, ny, nx + ww, ny + hh };
+    __atomic_store_n(&w->inherited_mon1, 0, __ATOMIC_RELEASE);
 }
 /* dismissed (a click outside a menu): the window's thread cancels its mode */
 void tt_user_on_popup_done(tt_window *w) { queue_post(w->thread, w->hwnd, 0x001F /* WM_CANCELMODE */, 0, 0); }
@@ -584,6 +585,7 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri)
                         o.d.mouse.lLastX += ri->d.mouse.lLastX; o.d.mouse.lLastY += ri->d.mouse.lLastY;
                         o.d.mouse.ulExtraInformation = ri->d.mouse.ulExtraInformation;
                         q->ring[r].time = msg_time(); q->ring[r].pt = cursor_pos;
+                        q->extra[r] = in_send_input ? (LPARAM)injected_extra : 0;
                         merged = true;
                     }
                 }
@@ -603,6 +605,7 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri)
     q->qs[q->tail] = qs;
     q->xc[q->tail] = 0;
     q->pointer_frame_id[q->tail] = 0;
+    q->extra[q->tail] = in_send_input ? (LPARAM)injected_extra : 0;
     __atomic_store_n(&q->tail, next, __ATOMIC_RELEASE);
     __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&q->lock);

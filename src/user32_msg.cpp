@@ -795,23 +795,31 @@ static WINAPI BOOL tt_IsGUIThread(BOOL convert)
 }
 
 /* SetCoalescableTimer / NtUserSetTimer: uToleranceDelay must be TIMERV_DEFAULT_COALESCING (0),
- * TIMERV_NO_COALESCING (0xFFFFFFFF), or 1..TIMERV_COALESCING_MAX (0x7FFFFFF5). */
+ * TIMERV_NO_COALESCING (0xFFFFFFFF), or 1..TIMERV_COALESCING_MAX (0x7FFFFFF5) with
+ * clamped_ms + tol <= USER_TIMER_MAXIMUM (0x7FFFFFFF). */
 static WINAPI UINT_PTR tt_SetCoalescableTimer(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG tol)
 {
     if (tol > 0x7FFFFFF5u && tol != 0xFFFFFFFFu) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
+    if (ms < 10) ms = 10;
+    else if (ms > 0x7FFFFFFFu) ms = 0x7FFFFFFFu;
+    if (tol && tol != 0xFFFFFFFFu && (uint64_t)ms + tol > 0x7FFFFFFFu) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     tt_window *tw = nullptr;
     if (h) {
         tw = tt_window_get(h);
-        if (!tw) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+        if (!tw) {
+            tt_set_last_error(tt_xwin_owner(h, NULL) ? ERROR_ACCESS_DENIED : ERROR_INVALID_WINDOW_HANDLE);
+            return 0;
+        }
     }
     queue_ref ref(tw ? tw->thread : tt_ensure_thread());
     struct tt_msgq *q = ref.q;
-    if (q == &dead_queue) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }   /* its thread ended */
-    if (ms < 10) ms = 10;
-    else if (ms > 0x7FFFFFFFu) ms = 0x7FFFFFFFu;
+    if (q == &dead_queue) { tt_set_last_error(h ? ERROR_INVALID_WINDOW_HANDLE : ERROR_NOT_ENOUGH_MEMORY); return 0; }   /* ended or OOM */
     pthread_mutex_lock(&q->lock);
     tt_timer *t;
     for (t = q->timers; t; t = t->next) if (t->hwnd == h && t->id == id) break;
