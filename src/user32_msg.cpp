@@ -237,7 +237,7 @@ static bool range_matches(UINT fmin, UINT fmax, UINT m) { return (!fmin && !fmax
 static void remove_entry(struct tt_msgq *q, int i)
 {
     /* remove entry i, keeping order */
-    for (int j = i; j != q->head; ) { int p = (j + QMAX - 1) % QMAX; q->ring[j] = q->ring[p]; q->hw[j] = q->hw[p]; q->qs[j] = q->qs[p]; q->xc[j] = q->xc[p]; q->pointer_frame_id[j] = q->pointer_frame_id[p]; j = p; }
+    for (int j = i; j != q->head; ) { int p = (j + QMAX - 1) % QMAX; q->ring[j] = q->ring[p]; q->hw[j] = q->hw[p]; q->qs[j] = q->qs[p]; q->xc[j] = q->xc[p]; q->pointer_frame_id[j] = q->pointer_frame_id[p]; q->extra[j] = q->extra[p]; j = p; }
     q->head = (q->head + 1) % QMAX;
 }
 /* an internal entry left the queue (under q->lock): the class it was reported as is no longer "new"
@@ -255,9 +255,10 @@ static void internal_left_locked(struct tt_msgq *q, uint16_t qs)
  * quit flag, hardware input, WM_PAINT, WM_TIMER (sent messages are handled before any of them).
  * qsmask (PeekMessage's PM_QS_* high word, 0: all) picks the classes; Titania's internal messages
  * pass any filter. Looking clears the "changed" bits of the classes looked for (GetQueueStatus). */
-static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw, uint32_t qsmask)
+static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw, uint32_t qsmask, LPARAM *extra)
 {
     if (hw) *hw = false;
+    if (extra) *extra = 0;
     struct tt_msgq *q = my_queue();
     uint32_t mask = qsmask ? qsmask : 0xFFFF;
     if (mask & QS_POSTMESSAGE_) mask |= QS_ALLPOSTMESSAGE_ | QS_TIMER_ | QS_HOTKEY_;   /* PM_QS_POSTMESSAGE covers timers and hot keys */
@@ -300,6 +301,7 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
             }
             *out = *m;
             if (hw) *hw = q->hw[i];
+            if (extra) *extra = q->extra[i];
             if (q->xc[i]) key_chars_stash(out, q->xc[i]);   /* for TranslateMessage */
             if (remove) {
                 if ((c & QS_POINTER_) && q->pointer_frame_id[i])
@@ -362,10 +364,10 @@ static bool paint_pending(struct tt_msgq *q)
     FOR_WINDOWS(w) if (!w->destroyed && w->needs_paint && w->visible && w->thread == q->owner && shown_on_screen(w)) return true;
     return false;
 }
-static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw = nullptr, uint32_t qsmask = 0)
+static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool *hw = nullptr, uint32_t qsmask = 0, LPARAM *extra = nullptr)
 {
     bool hwl = false;
-    bool r = peek_queue(out, filter, fmin, fmax, remove, &hwl, qsmask);
+    bool r = peek_queue(out, filter, fmin, fmax, remove, &hwl, qsmask, extra);
     if (hw) *hw = hwl;
     if (r && out->message == WM_PAINT) {
         if (remove && !paint_batch) { paint_batch = true; tt_gdi_defer(true); }
@@ -581,19 +583,27 @@ static WINAPI int tt_TitaniaDmabufTest(int what, const void *table, UINT size, c
     return (int)(n | (nscan << 16));
 }
 static WINAPI DWORD tt_GetMessagePos(void) { return (DWORD)(uint16_t)last_msg_pt.x | ((DWORD)(uint16_t)last_msg_pt.y << 16); }
-ULONG_PTR tt_user32::injected_extra;                      /* dwExtraInfo of the last SendInput event (GetMessageExtraInfo) */
-static WINAPI LPARAM tt_GetMessageExtraInfo(void) { return (LPARAM)injected_extra; }
+__thread ULONG_PTR tt_user32::injected_extra;             /* dwExtraInfo of the current SendInput event */
+__thread LPARAM tt_user32::last_msg_extra;                /* per-thread GetMessageExtraInfo / SetMessageExtraInfo value */
+static WINAPI LPARAM tt_GetMessageExtraInfo(void) { return last_msg_extra; }
+static WINAPI LPARAM tt_SetMessageExtraInfo(LPARAM lp)
+{
+    LPARAM prev = last_msg_extra;
+    last_msg_extra = lp;
+    return prev;
+}
 
 WINAPI BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, UINT flags)
 {
     for (;;) {
         bool hw;
+        LPARAM extra = 0;
         uint32_t qs = flags >> 16;   /* PM_QS_*: which classes */
-        if (!peek(m, h, a, b, flags & PM_REMOVE, &hw, qs)) return FALSE;
+        if (!peek(m, h, a, b, flags & PM_REMOVE, &hw, qs, &extra)) return FALSE;
         if (m->message == TT_WM_CONFIGURE) { if (!(flags & PM_REMOVE)) peek(m, h, a, b, true, nullptr, qs); handle_internal(m); continue; }
         if (m->message == TT_WM_CALL) { if (!(flags & PM_REMOVE)) peek(m, h, a, b, true, nullptr, qs); ((void (*)(void *))m->wParam)((void *)m->lParam); continue; }
         if (hw && !hit_test_input(m, flags & PM_REMOVE)) { if (!(flags & PM_REMOVE)) peek(m, h, a, b, true, nullptr, qs); continue; }   /* nowhere to go: dropped */
-        if (flags & PM_REMOVE) { last_msg_time = m->time; last_msg_pt = m->pt; }
+        if (flags & PM_REMOVE) { last_msg_time = m->time; last_msg_pt = m->pt; last_msg_extra = extra; }
         return TRUE;
     }
 }
@@ -771,21 +781,55 @@ static WINAPI LRESULT tt_DispatchMessageA(const MSG *m) { return dispatch_messag
 /* IsDialogMessageA (dialog.cpp): an ANSI character message in UTF-16; false: a lead byte, kept */
 bool tt_msg_char_atow(MSG *m) { return !value_char_msg(m->message) || char_atow(m->message, &m->wParam, MAP_DIALOG); }
 
-static WINAPI UINT_PTR tt_SetTimer(HWND h, UINT_PTR id, UINT ms, void *proc)
+/* IsGUIThread: checks whether the calling thread has a Win32 message queue; with bConvert=TRUE,
+ * initializes it (returning ERROR_NOT_ENOUGH_MEMORY directly on OOM, as on Windows). */
+static WINAPI BOOL tt_IsGUIThread(BOOL convert)
 {
-    tt_window *tw = h ? tt_window_get(h) : nullptr;
+    tt_thread *me = tt_ensure_thread();
+    struct tt_msgq *q = __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE);
+    if (q && q != &dead_queue) return TRUE;
+    if (!convert) return FALSE;
+    q = queue_of(me);
+    if (!q || q == &dead_queue) return ERROR_NOT_ENOUGH_MEMORY;
+    return TRUE;
+}
+
+/* SetCoalescableTimer / NtUserSetTimer: uToleranceDelay must be TIMERV_DEFAULT_COALESCING (0),
+ * TIMERV_NO_COALESCING (0xFFFFFFFF), or 1..TIMERV_COALESCING_MAX (0x7FFFFFF5). */
+static WINAPI UINT_PTR tt_SetCoalescableTimer(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG tol)
+{
+    if (tol > 0x7FFFFFF5u && tol != 0xFFFFFFFFu) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    tt_window *tw = nullptr;
+    if (h) {
+        tw = tt_window_get(h);
+        if (!tw) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    }
     queue_ref ref(tw ? tw->thread : tt_ensure_thread());
     struct tt_msgq *q = ref.q;
     if (q == &dead_queue) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }   /* its thread ended */
+    if (ms < 10) ms = 10;
+    else if (ms > 0x7FFFFFFFu) ms = 0x7FFFFFFFu;
     pthread_mutex_lock(&q->lock);
     tt_timer *t;
     for (t = q->timers; t; t = t->next) if (t->hwnd == h && t->id == id) break;
-    if (!t) { t = ((tt_timer*)calloc(1, sizeof *t)); t->next = q->timers; q->timers = t; if (!h) { static UINT_PTR next = 0x7000; id = ++next; } }
-    t->hwnd = h; t->id = id; t->ms = ms < 10 ? 10 : ms; t->due = now_ms() + t->ms; t->proc = proc;
+    if (!t) {
+        t = (tt_timer *)calloc(1, sizeof *t);
+        if (!t) { pthread_mutex_unlock(&q->lock); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
+        t->next = q->timers; q->timers = t;
+        if (!h) { static UINT_PTR next = 0x7000; id = __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED); }
+    }
+    t->hwnd = h; t->id = id; t->ms = ms; t->due = now_ms() + t->ms; t->proc = proc;
     timers_changed_locked(q);
     pthread_mutex_unlock(&q->lock);
     tt_thread_wake(q->owner);
     return id ? id : 1;
+}
+static WINAPI UINT_PTR tt_SetTimer(HWND h, UINT_PTR id, UINT ms, void *proc)
+{
+    return tt_SetCoalescableTimer(h, id, ms, proc, 0 /* TIMERV_DEFAULT_COALESCING */);
 }
 static WINAPI BOOL tt_KillTimer(HWND h, UINT_PTR id)
 {
@@ -800,9 +844,9 @@ static WINAPI BOOL tt_KillTimer(HWND h, UINT_PTR id)
 TT_EXPORTS("user32", user32_testhooks_msg, TT_X(TitaniaInjectKey), TT_X(TitaniaTestPostCall), TT_X(TitaniaWlTestHold), TT_X(TitaniaWlFramePixel),
     TT_X(TitaniaWlTestCompose), TT_X(TitaniaWlTestFrames), TT_X(TitaniaWlTestPointer), TT_X(TitaniaWlTestGrab), TT_X(TitaniaWlTestPace),
     TT_X(TitaniaXpTest), TT_X(TitaniaXembedTest), TT_X(TitaniaWlTestFocus), TT_X(TitaniaDmabufTest))
-TT_EXPORTS("user32", user32_msg, TT_X(GetMessageTime), TT_X(GetMessagePos), TT_X(GetMessageExtraInfo), TT_X(SendMessageW), TT_X(SendMessageA),
+TT_EXPORTS("user32", user32_msg, TT_X(GetMessageTime), TT_X(GetMessagePos), TT_X(GetMessageExtraInfo), TT_X(SetMessageExtraInfo), TT_X(SendMessageW), TT_X(SendMessageA),
     TT_X(SendMessageTimeoutW), TT_X(SendMessageTimeoutA), TT_X(SendNotifyMessageW), TT_X(SendNotifyMessageA), TT_X(SendMessageCallbackW),
     TT_X(SendMessageCallbackA), TT_X(PostMessageW), TT_X(PostMessageA), TT_X(PostThreadMessageW), TT_X(PostThreadMessageA), TT_X(PostQuitMessage),
     TT_X(PeekMessageW), TT_X(PeekMessageA), TT_X(GetMessageW), TT_X(GetMessageA), TT_X(WaitMessage), TT_X(MsgWaitForMultipleObjects),
-    TT_X(MsgWaitForMultipleObjectsEx), TT_X(GetQueueStatus), TT_X(GetInputState), TT_X(TranslateMessage), TT_X(DispatchMessageW),
-    TT_X(DispatchMessageA), TT_X(SetTimer), TT_X(KillTimer))
+    TT_X(MsgWaitForMultipleObjectsEx), TT_X(GetQueueStatus), TT_X(GetInputState), TT_X(IsGUIThread), TT_X(TranslateMessage), TT_X(DispatchMessageW),
+    TT_X(DispatchMessageA), TT_X(SetTimer), TT_X(SetCoalescableTimer), TT_X(KillTimer))

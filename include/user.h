@@ -74,6 +74,9 @@ typedef struct tt_window {
     bool hidden_by_owner;      /* hidden by ShowOwnedPopups(FALSE): ShowOwnedPopups(TRUE) shows it again */
     uint32_t dpi_ctx;          /* DPI awareness context it was created with (a child: its parent's) */
     int dpi_hosting;           /* the creating thread's DPI_HOSTING_BEHAVIOR */
+    int inherited_mon1;        /* InheritWindowMonitor: monitor index + 1 (0: none; cleared on move) */
+    uint8_t dlg_dpi_behavior;      /* SetDialogDpiChangeBehavior flags (DDC_*) */
+    uint8_t dlg_ctl_dpi_behavior;  /* SetDialogControlDpiChangeBehavior flags (DCDC_*) */
     /* the kind of the current window procedure (IsWindowUnicode, A/W message translation): the class's
      * (a system control: the creating API's), then the API that installed the procedure (SetWindowLong(Ptr)A/W).
      * `unicode` stays the class procedure's: builtin controls read text parameters by it */

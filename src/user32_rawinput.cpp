@@ -647,8 +647,8 @@ static WINAPI UINT tt_SendInput(UINT n, INPUT_ *in, int sz)
     note_input();
     in_send_input = true;
     for (UINT i = 0; i < n; i++) {
-        if (in[i].type == 1 /* INPUT_KEYBOARD */) { injected_extra = in[i].ki.dwExtraInfo; inject_key(in[i].ki); }
-        else if (in[i].type == 0 /* INPUT_MOUSE */) { injected_extra = in[i].mi.dwExtraInfo; inject_mouse(in[i].mi); }
+        if (in[i].type == 1 /* INPUT_KEYBOARD */) { injected_extra = in[i].ki.dwExtraInfo; last_msg_extra = (LPARAM)injected_extra; inject_key(in[i].ki); }
+        else if (in[i].type == 0 /* INPUT_MOUSE */) { injected_extra = in[i].mi.dwExtraInfo; last_msg_extra = (LPARAM)injected_extra; inject_mouse(in[i].mi); }
         /* INPUT_HARDWARE: no device-specific messages to deliver */
     }
     in_send_input = false;

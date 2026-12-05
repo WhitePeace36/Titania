@@ -14,6 +14,7 @@ struct tt_msgq *tt_user32::queue_of(tt_thread *t)
 {
     if (!__atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE)) {
         struct tt_msgq *q = ((tt_msgq*)calloc(1, sizeof *q));
+        if (!q) return &dead_queue;
         pthread_mutex_init(&q->lock, NULL);
         q->owner = t;
         q->earliest_due = ~0ull;
@@ -109,6 +110,7 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
         int last = (q->tail + QMAX - 1) % QMAX;
         if (q->ring[last].message == WM_MOUSEMOVE && q->ring[last].hwnd == h && q->hw[last] == hw && q->qs[last] == qs) {
             q->ring[last].wParam = w; q->ring[last].lParam = l; q->ring[last].time = msg_time(); q->ring[last].pt = cursor_pos;
+            q->extra[last] = in_send_input ? (LPARAM)injected_extra : 0;
             __atomic_or_fetch(&q->changed, (uint32_t)qs, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&q->lock);
             tt_thread_wake(t);
@@ -120,6 +122,7 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
     q->qs[q->tail] = qs;
     q->xc[q->tail] = xc;
     q->pointer_frame_id[q->tail] = pointer_frame_id;
+    q->extra[q->tail] = (in_send_input && !(qs & (QS_POSTED_ | QS_INTERNAL_))) ? (LPARAM)injected_extra : 0;
     __atomic_store_n(&q->tail, next, __ATOMIC_RELEASE);
     __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&q->lock);

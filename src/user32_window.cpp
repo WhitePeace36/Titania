@@ -178,6 +178,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
                           HWND parent, HMENU menu, HINSTANCE inst, void *param, bool unicode, bool kind)
 {
     tt_thread *me = tt_ensure_thread();
+    if (queue_of(me) == &dead_queue) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     tt_class *cls = find_or_system_class(cls_name, unicode);
     if (!cls) {
         /* system classes used by games/launchers for hidden helper windows */
@@ -985,9 +986,50 @@ static WINAPI BOOL tt_EnumChildWindows(HWND p, wndenum_fn fn, LPARAM lp)
     return TRUE;
 }
 
+/* GetWindowModuleFileNameA/W: resolves the owning module of a window belonging to this process
+ * (Windows rejects foreign-process handles with ERROR_INVALID_WINDOW_HANDLE). Falls back to the
+ * main executable if GWLP_HINSTANCE is NULL or unmapped. */
+static WINAPI UINT tt_GetWindowModuleFileNameW(HWND h, LPWSTR buf, UINT cap)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (!cap) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    typedef DWORD (WINAPI *gmfn_w_t)(HMODULE, LPWSTR, DWORD);
+    gmfn_w_t gmfn = (gmfn_w_t)tt_builtin_lookup("kernel32", "GetModuleFileNameW");
+    if (!gmfn) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return 0; }
+    HINSTANCE inst = w->inst;
+    DWORD prev_err = tt_get_last_error();
+    DWORD r = gmfn(inst, buf, cap);
+    if (!r && inst && tt_get_last_error() == ERROR_MOD_NOT_FOUND) {
+        tt_set_last_error(prev_err);
+        r = gmfn(NULL, buf, cap);
+    }
+    return (UINT)r;
+}
+static WINAPI UINT tt_GetWindowModuleFileNameA(HWND h, LPSTR buf, UINT cap)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (!cap) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    typedef DWORD (WINAPI *gmfn_a_t)(HMODULE, LPSTR, DWORD);
+    gmfn_a_t gmfn = (gmfn_a_t)tt_builtin_lookup("kernel32", "GetModuleFileNameA");
+    if (!gmfn) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return 0; }
+    HINSTANCE inst = w->inst;
+    DWORD prev_err = tt_get_last_error();
+    DWORD r = gmfn(inst, buf, cap);
+    if (!r && inst && tt_get_last_error() == ERROR_MOD_NOT_FOUND) {
+        tt_set_last_error(prev_err);
+        r = gmfn(NULL, buf, cap);
+    }
+    return (UINT)r;
+}
+
 TT_EXPORTS("user32", user32_window, TT_X(CreateWindowExW), TT_X(CreateWindowExA), TT_X(DestroyWindow), TT_X(ShowWindow), TT_X(ShowWindowAsync),
     TT_X(IsWindow), TT_X(IsWindowVisible), TT_X(IsWindowEnabled), TT_X(EnableWindow), TT_X(IsIconic), TT_X(IsZoomed), TT_X(IsWindowUnicode),
     TT_X(IsChild), TT_X(GetParent), TT_X(GetAncestor), TT_X(SetParent), TT_X(GetDesktopWindow), TT_X(GetShellWindow), TT_X(GetWindow),
-    TT_X(GetTopWindow), TT_X(GetLastActivePopup), TT_X(GetWindowThreadProcessId), TT_X(FindWindowW), TT_X(FindWindowA), TT_X(FindWindowExW),
+    TT_X(GetTopWindow), TT_X(GetLastActivePopup), TT_X(GetWindowThreadProcessId), TT_X(GetWindowModuleFileNameW), TT_X(GetWindowModuleFileNameA),
+    { "GetWindowModuleFileName", (void *)tt_GetWindowModuleFileNameA }, TT_X(FindWindowW), TT_X(FindWindowA), TT_X(FindWindowExW),
     TT_X(FindWindowExA), TT_X(EnumWindows), TT_X(EnumThreadWindows), TT_X(EnumChildWindows), TT_X(SetWinEventHook), TT_X(UnhookWinEvent),
     TT_X(NotifyWinEvent), TT_X(IsWinEventHookInstalled))

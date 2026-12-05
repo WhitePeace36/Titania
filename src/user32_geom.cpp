@@ -181,7 +181,7 @@ WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx,
             || (!(flags & SWP_NOSIZE) && (cx != w->rect.right - w->rect.left || cy != w->rect.bottom - w->rect.top))))
         overlay_uncover(w);   /* the old place shows the owner again */
     if (!(flags & SWP_NOMOVE) && (x != w->rect.left || y != w->rect.top) && drag_by_setwindowpos(w)) flags |= SWP_NOMOVE;   /* the compositor moves it */
-    if (!(flags & SWP_NOMOVE)) { int ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top; w->rect = (RECT){ x, y, x + ww, y + hh }; }
+    if (!(flags & SWP_NOMOVE)) { int ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top; w->rect = (RECT){ x, y, x + ww, y + hh }; __atomic_store_n(&w->inherited_mon1, 0, __ATOMIC_RELAXED); }
     if (!(flags & SWP_NOSIZE)) { w->rect.right = w->rect.left + (cx < 0 ? 0 : cx); w->rect.bottom = w->rect.top + (cy < 0 ? 0 : cy); }
     RECT old_client = w->client;
     update_client(w, true);
@@ -253,6 +253,32 @@ static WINAPI BOOL tt_BringWindowToTop(HWND h)
     if (tt_is_child_style(w->style)) send_message(h, 0x0022 /* WM_CHILDACTIVATE */, 0, 0);
     else if ((w->style & (WS_MINIMIZE | WS_VISIBLE)) == WS_VISIBLE && active_hwnd != h) foreground(w, false);   /* (not a hidden one) */
     return TRUE;
+}
+/* SwitchToThisWindow: restores a minimized window when alt_tab (fUnknown) is TRUE, brings to top and activates. */
+static WINAPI void tt_SwitchToThisWindow(HWND h, BOOL alt_tab)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) {
+        tt_xwin_info xi;
+        if (foreign(h, &xi)) {
+            if (xi.iconic && alt_tab) tt_ShowWindow(h, SW_RESTORE);
+            tt_BringWindowToTop(h);
+        }
+        return;
+    }
+    if (w->minimized && alt_tab) {
+        tt_ShowWindow(h, SW_RESTORE);
+        if (!(w = tt_window_get(h))) return;
+    }
+    tt_SetWindowPos(h, (HWND)0 /* HWND_TOP */, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (!(w = tt_window_get(h))) return;
+    if (tt_is_child_style(w->style)) {
+        send_message(h, 0x0022 /* WM_CHILDACTIVATE */, 0, 0);
+        tt_window *root = tt_window_get(tt_GetAncestor(h, 2 /* GA_ROOT */));
+        if (root) foreground(root, true);
+    } else {
+        foreground(w, true);
+    }
 }
 /* WM_SHOWWINDOW (SW_PARENTCLOSING / SW_PARENTOPENING) to every window h owns: a visible one to hide, one hidden that
  * way to show again; DefWindowProc does the hiding and showing (user32_events.cpp) */
@@ -558,7 +584,7 @@ static WINAPI LONG tt_SetWindowLongA(HWND h, int i, LONG v) { return (LONG)set_w
 TT_EXPORTS("user32", user32_geom, TT_X(ShowOwnedPopups), TT_X(SetWindowTextW), TT_X(SetWindowTextA), TT_X(GetWindowTextW), TT_X(GetWindowTextA), TT_X(GetWindowTextLengthW),
     TT_X(GetWindowTextLengthA), TT_X(GetWindowRect), TT_X(GetClientRect), TT_X(ClientToScreen), TT_X(ScreenToClient), TT_X(MapWindowPoints),
     TT_X(AdjustWindowRectEx), TT_X(AdjustWindowRect), TT_X(AdjustWindowRectExForDpi), TT_X(SetWindowPos), TT_X(MoveWindow), TT_X(BringWindowToTop),
-    TT_X(SetForegroundWindow), TT_X(GetForegroundWindow), TT_X(GetActiveWindow), TT_X(SetActiveWindow), TT_X(GetFocus), TT_X(SetFocus),
+    TT_X(SwitchToThisWindow), TT_X(SetForegroundWindow), TT_X(GetForegroundWindow), TT_X(GetActiveWindow), TT_X(SetActiveWindow), TT_X(GetFocus), TT_X(SetFocus),
     TT_X(SetCapture), TT_X(ReleaseCapture), TT_X(GetCapture), TT_X(FlashWindow), TT_X(FlashWindowEx), TT_X(UpdateWindow), TT_X(InvalidateRect),
     TT_X(ValidateRect), TT_X(RedrawWindow), TT_X(GetWindowPlacement), TT_X(SetWindowPlacement), TT_X(GetWindowLongPtrW), TT_X(SetWindowLongPtrW),
     TT_X(GetWindowLongPtrA), TT_X(SetWindowLongPtrA), TT_X(GetWindowLongW), TT_X(SetWindowLongW), TT_X(GetWindowLongA), TT_X(SetWindowLongA))
