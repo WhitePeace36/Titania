@@ -1100,6 +1100,99 @@ static void test_conformance(IMMDevice *dev)
     CoTaskMemFree(mix);
 }
 
+/* Canonical WASAPI/MMDevAPI COM ABI & interface-inheritance smoke check (Arch #3: src/wasapi_com.h) */
+static void test_wasapi_abi(IMMDevice *dev)
+{
+    CHECK(sizeof(WAVEFORMATEX) == 18 && sizeof(WAVEFORMATEXTENSIBLE) == 40, "WAVEFORMATEX ABI sizes");
+    CHECK(sizeof(AUDIO_VOLUME_NOTIFICATION_DATA) == 32 && sizeof(AudioClientProperties) == 16 && sizeof(PROPERTYKEY) == 20,
+          "WASAPI struct ABI sizes");
+
+    /* IAudioClient -> IAudioClient2 -> IAudioClient3 -> IAudioClient QI & vtable dispatch */
+    IAudioClient *ac = NULL;
+    IAudioClient2 *ac2 = NULL;
+    IAudioClient3 *ac3 = NULL;
+    IAudioClient *ac_back = NULL;
+    CHECK(IMMDevice_Activate(dev, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&ac) == S_OK && ac, "ABI: Activate IAudioClient");
+    if (ac) {
+        CHECK(IAudioClient_QueryInterface(ac, &IID_IAudioClient2, (void **)&ac2) == S_OK && ac2, "ABI: QI IAudioClient2");
+        if (ac2) {
+            BOOL off = TRUE;
+            CHECK(IAudioClient2_IsOffloadCapable(ac2, AudioCategory_Other, &off) == S_OK && !off, "ABI: IAudioClient2::IsOffloadCapable");
+            CHECK(IAudioClient2_QueryInterface(ac2, &IID_IAudioClient3, (void **)&ac3) == S_OK && ac3, "ABI: QI IAudioClient3");
+            if (ac3) {
+                WAVEFORMATEX *mix = NULL;
+                CHECK(IAudioClient3_GetMixFormat(ac3, &mix) == S_OK && mix, "ABI: IAudioClient3::GetMixFormat");
+                if (mix) {
+                    UINT32 d = 0, f = 0, mn = 0, mx = 0;
+                    CHECK(IAudioClient3_GetSharedModeEnginePeriod(ac3, mix, &d, &f, &mn, &mx) == S_OK && d > 0, "ABI: IAudioClient3::GetSharedModeEnginePeriod");
+                    CoTaskMemFree(mix);
+                }
+                CHECK(IAudioClient3_QueryInterface(ac3, &IID_IAudioClient, (void **)&ac_back) == S_OK && ac_back, "ABI: IAudioClient3 -> IAudioClient");
+                if (ac_back) IAudioClient_Release(ac_back);
+                IAudioClient3_Release(ac3);
+            }
+            IAudioClient2_Release(ac2);
+        }
+        IAudioClient_Release(ac);
+    }
+
+    /* IAudioSessionManager -> IAudioSessionManager2 -> GetAudioSessionControl -> IAudioSessionControl2 */
+    IAudioSessionManager *sm = NULL;
+    IAudioSessionManager2 *sm2 = NULL;
+    CHECK(IMMDevice_Activate(dev, &IID_IAudioSessionManager, CLSCTX_ALL, NULL, (void **)&sm) == S_OK && sm, "ABI: Activate IAudioSessionManager");
+    if (sm) {
+        IAudioSessionControl *sc = NULL;
+        CHECK(IAudioSessionManager_GetAudioSessionControl(sm, NULL, 0, &sc) == S_OK && sc, "ABI: GetAudioSessionControl");
+        if (sc) {
+            IAudioSessionControl2 *sc2 = NULL;
+            CHECK(IAudioSessionControl_QueryInterface(sc, &IID_IAudioSessionControl2, (void **)&sc2) == S_OK && sc2, "ABI: QI IAudioSessionControl2");
+            if (sc2) {
+                DWORD pid = 0;
+                CHECK(IAudioSessionControl2_GetProcessId(sc2, &pid) == S_OK && pid == GetCurrentProcessId(), "ABI: IAudioSessionControl2::GetProcessId");
+                IAudioSessionControl2_Release(sc2);
+            }
+            IAudioSessionControl_Release(sc);
+        }
+        CHECK(IAudioSessionManager_QueryInterface(sm, &IID_IAudioSessionManager2, (void **)&sm2) == S_OK && sm2, "ABI: QI IAudioSessionManager2");
+        if (sm2) {
+            IAudioSessionEnumerator *se = NULL;
+            CHECK(IAudioSessionManager2_GetSessionEnumerator(sm2, &se) == S_OK && se, "ABI: GetSessionEnumerator");
+            if (se) {
+                int cnt = -1;
+                CHECK(IAudioSessionEnumerator_GetCount(se, &cnt) == S_OK && cnt >= 1, "ABI: IAudioSessionEnumerator::GetCount");
+                if (cnt >= 1) {
+                    IAudioSessionControl *sc0 = NULL;
+                    CHECK(IAudioSessionEnumerator_GetSession(se, 0, &sc0) == S_OK && sc0, "ABI: IAudioSessionEnumerator::GetSession");
+                    if (sc0) {
+                        IAudioSessionControl2 *sc02 = NULL;
+                        CHECK(IAudioSessionControl_QueryInterface(sc0, &IID_IAudioSessionControl2, (void **)&sc02) == S_OK && sc02, "ABI: enumerator QI IAudioSessionControl2");
+                        if (sc02) IAudioSessionControl2_Release(sc02);
+                        IAudioSessionControl_Release(sc0);
+                    }
+                }
+                IAudioSessionEnumerator_Release(se);
+            }
+            IAudioSessionManager2_Release(sm2);
+        }
+        IAudioSessionManager_Release(sm);
+    }
+
+    /* IAudioEndpointVolume -> IAudioEndpointVolumeEx QI & vtable dispatch */
+    IAudioEndpointVolume *ev = NULL;
+    IAudioEndpointVolumeEx *evx = NULL;
+    CHECK(IMMDevice_Activate(dev, &IID_IAudioEndpointVolume, CLSCTX_ALL, NULL, (void **)&ev) == S_OK && ev, "ABI: Activate IAudioEndpointVolume");
+    if (ev) {
+        CHECK(IAudioEndpointVolume_QueryInterface(ev, &IID_IAudioEndpointVolumeEx, (void **)&evx) == S_OK && evx, "ABI: QI IAudioEndpointVolumeEx");
+        if (evx) {
+            float mn = 1.0f, mx = -1.0f, inc = 0.0f;
+            CHECK(IAudioEndpointVolumeEx_GetVolumeRangeChannel(evx, 0, &mn, &mx, &inc) == S_OK && mn < mx && inc > 0.0f,
+                  "ABI: IAudioEndpointVolumeEx::GetVolumeRangeChannel");
+            IAudioEndpointVolumeEx_Release(evx);
+        }
+        IAudioEndpointVolume_Release(ev);
+    }
+}
+
 int main(int argc, char **argv) {
     double secs = argc > 1 ? atof(argv[1]) : 1.0;
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -1372,6 +1465,7 @@ int main(int argc, char **argv) {
     if (tmic) test_endpoint_volume(tmic, 1);
     else if (null_mode) test_endpoint_volume(dev, 0);
     test_sessions(dev);
+    test_wasapi_abi(dev);
     test_conformance(dev);
     test_loopback(dev, !null_mode);
     test_ambisonics(dev, !null_mode);

@@ -115,6 +115,19 @@ static int uinput_check(void) {
     return !ok;
 }
 
+static volatile LONG rumble_stress_stop;
+static DWORD WINAPI rumble_stress_thread(LPVOID unused)
+{
+    (void)unused;
+    for (int i = 0; !InterlockedCompareExchange(&rumble_stress_stop, 0, 0) && i < 80; i++) {
+        /* avoid 40000/20000 which triggers fake_pad.py's unplug response */
+        XINPUT_VIBRATION v = { (WORD)(i & 1 ? 12000 : 24000), (WORD)(i & 1 ? 6000 : 12000) };
+        if (XInputSetState(0, &v) != 0) break;
+        Sleep(1);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     HMODULE xi = LoadLibraryA("xinput1_4.dll");
     get_state_ex = (get_state_fn)GetProcAddress(xi, (LPCSTR)100);
@@ -296,6 +309,26 @@ int main(int argc, char **argv) {
         CHECK(XInputGetState(1, &os) == 0 && os.dwPacketNumber != 0xcccccccc && os.Gamepad.wButtons == 0, "overlay initial-signaled: neutral");
         CloseHandle(ov);
         CHECK(XInputGetState(1, &os) == 0 && os.Gamepad.wButtons == XINPUT_GAMEPAD_Y, "overlay handle closed: Y restored");
+    }
+    /* Concurrent XInputSetState / XInputGetState (Medium #21: unlocked rumble ioctl/write path):
+     * hammering vibration must not stall or break concurrent state polls on either controller. */
+    {
+        InterlockedExchange(&rumble_stress_stop, 0);
+        HANDLE th = CreateThread(NULL, 0, rumble_stress_thread, NULL, 0, NULL);
+        CHECK(th != NULL, "start rumble stress thread");
+        int polls = 0, bad = 0;
+        DWORD st0 = GetTickCount();
+        while (GetTickCount() - st0 < 150) {
+            XINPUT_STATE s0 = { 0 }, s1 = { 0 };
+            if (XInputGetState(0, &s0) != 0 || XInputGetState(1, &s1) != 0) bad++;
+            polls++;
+            Sleep(1);
+        }
+        InterlockedExchange(&rumble_stress_stop, 1);
+        if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
+        CHECK(polls >= 10 && bad == 0, "concurrent XInputGetState under rumble stress (%d polls, %d failures)", polls, bad);
+        XINPUT_VIBRATION z = { 0, 0 };
+        CHECK(XInputSetState(0, &z) == 0 && last_rumble_is("rumble 0 0"), "rumble stress cleanly stopped");
     }
     XINPUT_VIBRATION vib = { 40000, 20000 };
     CHECK(XInputSetState(0, &vib) == 0, "XInputSetState");

@@ -792,11 +792,44 @@ static void test_gamepad(void)
         if (f) {
             fputs("20\n", f); fclose(f);
             CHECK(XInputGetBatteryInformation(0, BATTERY_DEVTYPE_GAMEPAD, &xb) == 0 && xb.BatteryLevel == BATTERY_LEVEL_FULL);   /* kept for a second */
+            /* WGI TryGetBatteryReport uses the same async battery cache (Perf #4): must return cached 73,
+             * never perform a synchronous sysfs read returning 20 on the game thread */
+            {
+                IGameControllerBatteryInfo *bi2 = NULL;
+                __x_ABI_CWindows_CDevices_CPower_CIBatteryReport *br2 = NULL;
+                __FIReference_1_INT32 *ref2 = NULL; INT32 v2 = -1;
+                if (IGamepad_QueryInterface(gamepad, &IID_IGameControllerBatteryInfo, (void **)&bi2) == S_OK && bi2) {
+                    CHECK_HR(IGameControllerBatteryInfo_TryGetBatteryReport(bi2, &br2), S_OK);
+                    if (br2) {
+                        CHECK_HR(__x_ABI_CWindows_CDevices_CPower_CIBatteryReport_get_RemainingCapacityInMilliwattHours(br2, &ref2), S_OK);
+                        CHECK(ref2 && __FIReference_1_INT32_get_Value(ref2, &v2) == S_OK && v2 == 73);
+                        if (ref2) __FIReference_1_INT32_Release(ref2);
+                        __x_ABI_CWindows_CDevices_CPower_CIBatteryReport_Release(br2);
+                    }
+                    IGameControllerBatteryInfo_Release(bi2);
+                }
+            }
             Sleep(1100);
             CHECK(XInputGetBatteryInformation(0, BATTERY_DEVTYPE_GAMEPAD, &xb) == 0 && xb.BatteryLevel == BATTERY_LEVEL_FULL);   /* asks, gets the old one */
             t0 = GetTickCount();
             while (XInputGetBatteryInformation(0, BATTERY_DEVTYPE_GAMEPAD, &xb) == 0 && xb.BatteryLevel != BATTERY_LEVEL_LOW && GetTickCount() - t0 < 3000) Sleep(10);
             CHECK(xb.BatteryType == BATTERY_TYPE_NIMH && xb.BatteryLevel == BATTERY_LEVEL_LOW);
+            /* once battery_thread refreshed asynchronously, WGI TryGetBatteryReport sees the updated 20 */
+            {
+                IGameControllerBatteryInfo *bi2 = NULL;
+                __x_ABI_CWindows_CDevices_CPower_CIBatteryReport *br2 = NULL;
+                __FIReference_1_INT32 *ref2 = NULL; INT32 v2 = -1;
+                if (IGamepad_QueryInterface(gamepad, &IID_IGameControllerBatteryInfo, (void **)&bi2) == S_OK && bi2) {
+                    CHECK_HR(IGameControllerBatteryInfo_TryGetBatteryReport(bi2, &br2), S_OK);
+                    if (br2) {
+                        CHECK_HR(__x_ABI_CWindows_CDevices_CPower_CIBatteryReport_get_RemainingCapacityInMilliwattHours(br2, &ref2), S_OK);
+                        CHECK(ref2 && __FIReference_1_INT32_get_Value(ref2, &v2) == S_OK && v2 == 20);
+                        if (ref2) __FIReference_1_INT32_Release(ref2);
+                        __x_ABI_CWindows_CDevices_CPower_CIBatteryReport_Release(br2);
+                    }
+                    IGameControllerBatteryInfo_Release(bi2);
+                }
+            }
             /* charging on its USB cable (the fake pad's bus): wired and full, as XInput on Windows
              * reports a cabled pad (bug: NiMH with its charge) */
             if ((f = fopen(stp, "wb"))) { fputs("Charging\n", f); fclose(f); }

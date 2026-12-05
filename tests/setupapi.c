@@ -923,6 +923,15 @@ static void test_devenum_cfgmgr32(void)
         CHECK(CM_Get_Device_ID_List_ExA(NULL, bufA, szA, 0, NULL) == CR_SUCCESS);
         CHECK(CM_Get_Device_ID_List_ExW(NULL, bufW, szW, 0, NULL) == CR_SUCCESS);
         CHECK(bufW[szW - 1] == 0 && (szW == 1 || bufW[szW - 2] == 0));
+        /* Back-to-back paired size+data queries hit the cached snapshot and must stay consistent (Perf #5) */
+        {
+            ULONG szW2 = 0;
+            CHECK(CM_Get_Device_ID_List_SizeW(&szW2, NULL, 0) == CR_SUCCESS && szW2 == szW);
+            WCHAR *bufW2 = calloc(szW2 + 4, sizeof(WCHAR));
+            CHECK(CM_Get_Device_ID_ListW(NULL, bufW2, szW2, 0) == CR_SUCCESS);
+            CHECK(szW2 == szW && memcmp(bufW, bufW2, szW * sizeof(WCHAR)) == 0);
+            free(bufW2);
+        }
         CHECK(CM_Get_Device_ID_ListA(NULL, bufA, 1, 0) == CR_BUFFER_SMALL);
         CHECK(CM_Get_Device_ID_ListA(NULL, bufA, 0, 0) == CR_BUFFER_SMALL);
         CHECK(CM_Get_Device_ID_ListA(NULL, NULL, szA, 0) == CR_INVALID_POINTER);
@@ -952,6 +961,26 @@ static void test_devenum_cfgmgr32(void)
         el = sizeof eb;
         CHECK(CM_Enumerate_Enumerators_ExA(0, eb, &el, 0, bogus) == CR_ACCESS_DENIED);
         CHECK(CM_Enumerate_Enumerators_ExW(9999, ebw, &elw, 0, NULL) == CR_NO_SUCH_VALUE);
+        /* Looped CM_Enumerate_EnumeratorsW must produce a consistent, duplicate-free list across cached scans */
+        {
+            WCHAR first_pass[16][64], second_pass[16][64];
+            ULONG n1 = 0, n2 = 0;
+            for (; n1 < 16; n1++) {
+                ULONG l = 64;
+                CONFIGRET cr = CM_Enumerate_EnumeratorsW(n1, first_pass[n1], &l, 0);
+                if (cr == CR_NO_SUCH_VALUE) break;
+                CHECK(cr == CR_SUCCESS && l == (ULONG)lstrlenW(first_pass[n1]) + 1);
+                for (ULONG j = 0; j < n1; j++) CHECK(_wcsicmp(first_pass[j], first_pass[n1]) != 0);
+            }
+            for (; n2 < 16; n2++) {
+                ULONG l = 64;
+                CONFIGRET cr = CM_Enumerate_EnumeratorsW(n2, second_pass[n2], &l, 0);
+                if (cr == CR_NO_SUCH_VALUE) break;
+                CHECK(cr == CR_SUCCESS && l == (ULONG)lstrlenW(second_pass[n2]) + 1);
+            }
+            CHECK(n1 >= 1 && n1 == n2);
+            for (ULONG j = 0; j < n1 && j < n2; j++) CHECK(wcscmp(first_pass[j], second_pass[j]) == 0);
+        }
     }
 
     /* ---- CM_Get_Class_Key_Name(_Ex)A/W, CM_Open_Class_Key(_Ex)A/W ---- */
