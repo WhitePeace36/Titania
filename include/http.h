@@ -65,9 +65,20 @@ struct tt_http_req {
     uint64_t last_data_ms = 0;
     bool websocket = false;                                   /* WinHTTP upgrade: ws/wss handshake, the connection is kept */
     void *ws_curl = nullptr; void *ws_hdrs = nullptr;          /* after a 101: the libcurl handle (tt_ws_take moves it out) */
+    tt_http_share *xfer_share = nullptr;                       /* pinned ref for the active transfer thread */
+    tt_http_share *ws_share = nullptr;                         /* pinned ref for ws_curl until tt_ws_take / cleanup */
     tt_http_req();
     ~tt_http_req();
 };
+
+void tt_http_apply_sec_flags(tt_http_req *r, DWORD flags);     /* SECURITY_FLAG_IGNORE_* / SXH_SERVER_CERT_IGNORE_* -> verify + ignore_cert */
+inline tt_http_err tt_http_get_err(tt_http_req *r) { pthread_mutex_lock(&r->mu); tt_http_err e = r->err; pthread_mutex_unlock(&r->mu); return e; }
+inline std::string tt_http_effective_url(tt_http_req *r) { pthread_mutex_lock(&r->mu); std::string u = r->effective_url; pthread_mutex_unlock(&r->mu); return u; }
+inline size_t tt_http_raw_size(tt_http_req *r) { pthread_mutex_lock(&r->mu); size_t n = r->raw.size(); pthread_mutex_unlock(&r->mu); return n; }
+inline uint64_t tt_http_up_sent(tt_http_req *r) { pthread_mutex_lock(&r->mu); uint64_t n = r->up_sent; pthread_mutex_unlock(&r->mu); return n; }
+inline bool tt_http_headers_done(tt_http_req *r) { pthread_mutex_lock(&r->mu); bool d = r->headers_done; pthread_mutex_unlock(&r->mu); return d; }
+inline bool tt_http_is_done(tt_http_req *r) { pthread_mutex_lock(&r->mu); bool d = r->done; pthread_mutex_unlock(&r->mu); return d; }
+inline long tt_http_status(tt_http_req *r) { pthread_mutex_lock(&r->mu); long s = r->status; pthread_mutex_unlock(&r->mu); return s; }
 
 bool tt_http_available(void);                          /* libcurl could be loaded */
 bool tt_http_start(tt_http_req *r);                    /* false: TT_HTTP_NOLIB (r->err set) */
@@ -115,9 +126,10 @@ template <class C> DWORD tt_crack_url(const C *url, DWORD n, DWORD flags, tt_url
 struct tt_http_worker {
     pthread_mutex_t mu; pthread_cond_t cv;
     std::deque<std::function<void()>> q;
-    bool quit = false, running = false;
+    bool quit = false, running = false, active = false, exited = false;
     std::function<void()> on_exit;   /* runs on the worker after the last job (frees the owner) */
     tt_http_worker();
+    ~tt_http_worker();
     void post(std::function<void()> f);   /* starts the thread on first use */
     void finish(std::function<void()> last);   /* run `last` after the queued jobs, then exit; runs inline when idle */
 };

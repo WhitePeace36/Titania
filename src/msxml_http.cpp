@@ -288,9 +288,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         r->agent = "Mozilla/4.0 (compatible; Win32; WinHttp.WinHttpRequest.5)";
         r->connect_ms = timeout_connect; r->recv_ms = timeout_recv;
         /* SXH_SERVER_CERT_IGNORE_*: each flag drops one check, the default verifies everything */
-        r->verify = (cert_flags & 0x3300) != 0x3300;   /* all of them: no checks (any TLS backend) */
-        r->ignore_cert = ((cert_flags & 0x100) ? TT_CERT_IGNORE_UNKNOWN_CA : 0) | ((cert_flags & 0x200) ? TT_CERT_IGNORE_WRONG_USAGE : 0) |
-                         ((cert_flags & 0x1000) ? TT_CERT_IGNORE_CN : 0) | ((cert_flags & 0x2000) ? TT_CERT_IGNORE_DATE : 0);
+        tt_http_apply_sec_flags(r, cert_flags);
         r->proxy = proxy;
         r->decompress = true;
         if (!data.empty() || method == "POST" || method == "PUT") {

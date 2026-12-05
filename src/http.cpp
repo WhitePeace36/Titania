@@ -192,16 +192,26 @@ std::string trim(const std::string &s)
 } // namespace
 
 /* ---- share: cookies, DNS, TLS sessions, connections ---- */
+constexpr size_t SHARE_LOCK_SLOTS = 32;
 struct tt_http_share {
+    std::atomic<int> refs{ 1 };
     CURLSH *sh = nullptr;
-    pthread_mutex_t locks[CURL_LOCK_DATA_LAST];
+    pthread_mutex_t locks[SHARE_LOCK_SLOTS];
     pthread_mutex_t jar_mu = PTHREAD_MUTEX_INITIALIZER;
     CURL *jar = nullptr;   /* easy handle bound to the share: Set/GetCookie go through it */
     pthread_mutex_t chain_mu = PTHREAD_MUTEX_INITIALIZER;
     std::vector<std::vector<std::string>> chains;   /* full handshakes' peer chains (want_tls only), see share_chain */
 };
-static void share_lock(CURL *, curl_lock_data d, curl_lock_access, void *p) { pthread_mutex_lock(&((tt_http_share *)p)->locks[d]); }
-static void share_unlock(CURL *, curl_lock_data d, void *p) { pthread_mutex_unlock(&((tt_http_share *)p)->locks[d]); }
+static void share_lock(CURL *, curl_lock_data d, curl_lock_access, void *p)
+{
+    size_t idx = (size_t)d < SHARE_LOCK_SLOTS ? (size_t)d : SHARE_LOCK_SLOTS - 1;
+    pthread_mutex_lock(&((tt_http_share *)p)->locks[idx]);
+}
+static void share_unlock(CURL *, curl_lock_data d, void *p)
+{
+    size_t idx = (size_t)d < SHARE_LOCK_SLOTS ? (size_t)d : SHARE_LOCK_SLOTS - 1;
+    pthread_mutex_unlock(&((tt_http_share *)p)->locks[idx]);
+}
 
 tt_http_share *tt_http_share_new(void)
 {
@@ -222,12 +232,31 @@ static pthread_once_t global_once = PTHREAD_ONCE_INIT;
 static tt_http_share *global_share;
 static void global_init(void) { global_share = tt_http_share_new(); }
 tt_http_share *tt_http_share_global(void) { pthread_once(&global_once, global_init); return global_share; }
-void tt_http_share_free(tt_http_share *s)
+static tt_http_share *share_ref(tt_http_share *s)
+{
+    if (s && s != global_share) s->refs.fetch_add(1, std::memory_order_relaxed);
+    return s;
+}
+static void share_unref(tt_http_share *s)
 {
     if (!s || s == global_share) return;
+    if (s->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
     if (s->jar) cu.easy_cleanup(s->jar);
-    if (s->sh) cu.share_cleanup(s->sh);   /* fails while transfers still use it: then it stays */
+    if (s->sh) cu.share_cleanup(s->sh);
+    for (auto &m : s->locks) pthread_mutex_destroy(&m);
+    pthread_mutex_destroy(&s->jar_mu);
+    pthread_mutex_destroy(&s->chain_mu);
     delete s;
+}
+void tt_http_share_free(tt_http_share *s) { share_unref(s); }
+
+void tt_http_apply_sec_flags(tt_http_req *r, DWORD flags)
+{
+    r->verify = (flags & 0x3300u) != 0x3300u;
+    r->ignore_cert = ((flags & 0x100u) ? TT_CERT_IGNORE_UNKNOWN_CA : 0) |
+                     ((flags & 0x200u) ? TT_CERT_IGNORE_WRONG_USAGE : 0) |
+                     ((flags & 0x1000u) ? TT_CERT_IGNORE_CN : 0) |
+                     ((flags & 0x2000u) ? TT_CERT_IGNORE_DATE : 0);
 }
 static CURL *jar_handle(tt_http_share *s)
 {
@@ -299,13 +328,15 @@ tt_http_req::~tt_http_req()
 {
     tt_http_stop(this);
     if (ws_curl) { cu.easy_cleanup((CURL *)ws_curl); cu.slist_free_all((curl_slist *)ws_hdrs); }   /* an upgrade nobody completed */
+    share_unref(ws_share); ws_share = nullptr;
+    share_unref(xfer_share); xfer_share = nullptr;
     pthread_mutex_destroy(&mu); pthread_cond_destroy(&cv);
 }
 
 bool tt_http_available(void) { return cu_ready(); }
 
 namespace {
-struct xfer { tt_http_req *r; CURL *h; };
+struct xfer { tt_http_req *r; CURL *h; tt_http_share *sh; };
 
 size_t on_header(char *p, size_t sz, size_t n, void *u)
 {
@@ -413,7 +444,7 @@ int on_prereq(void *u, char *, char *, int, int)
         /* shortcut: other TLS backends (GnuTLS, ...) report no peer; add theirs (gnutls_certificate_get_peers) when such a libcurl matters */
         if (ti->backend == CURLSSLBACKEND_OPENSSL && ossl_ready_peer()) ossl_peer(ti->internals, t);
         else TT_FIXME("HTTP: TLS peer certificates need libcurl on OpenSSL (backend %d)\n", (int)ti->backend);
-        if (!t.certs.empty() && r->share) share_chain(r->share, t.certs);
+        if (!t.certs.empty() && x->sh) share_chain(x->sh, t.certs);
     }
     pthread_mutex_lock(&r->mu);
     r->tls = std::move(t);   /* per request sent: after a redirect, the final server's */
@@ -449,8 +480,10 @@ tt_http_err map_error(CURLcode c, tt_http_req *r)
 void *transfer(void *p)
 {
     tt_http_req *r = (tt_http_req *)p;
+    tt_http_share *sh = r->xfer_share;
+    r->xfer_share = nullptr;
     CURL *h = cu.easy_init();
-    xfer x{ r, h };
+    xfer x{ r, h, sh };
     curl_slist *hl = nullptr;
     bool has_ua = false, has_cookie = false;
     for (auto &kv : r->headers) {
@@ -506,7 +539,7 @@ void *transfer(void *p)
         cu.easy_setopt(h, CURLOPT_HTTPAUTH, (long)CURLAUTH_ANY);
     }
     /* a connection or TLS session set up with checks skipped is never shared with strict requests */
-    if (r->share && r->share->sh && !r->ignore_cert) cu.easy_setopt(h, CURLOPT_SHARE, r->share->sh);
+    if (sh && sh->sh && r->verify && !r->ignore_cert) cu.easy_setopt(h, CURLOPT_SHARE, sh->sh);
     if (r->cookies) cu.easy_setopt(h, CURLOPT_COOKIEFILE, "");
     const std::string &m = r->method;
     if (m == "HEAD") cu.easy_setopt(h, CURLOPT_NOBODY, 1L);
@@ -532,18 +565,19 @@ void *transfer(void *p)
     else TT_TRACE("HTTP %s %s -> %ld (%llu bytes)\n", m.c_str(), r->url.c_str(), r->status, (unsigned long long)r->received);
     pthread_mutex_lock(&r->mu);
     bool keep = r->websocket && r->err == TT_HTTP_OK && r->status == 101;
-    if (keep) { r->ws_curl = h; r->ws_hdrs = hl; }
+    if (keep) { r->ws_curl = h; r->ws_hdrs = hl; r->ws_share = sh; }
     pthread_mutex_unlock(&r->mu);
     if (keep) return nullptr;
     cu.easy_cleanup(h);
     cu.slist_free_all(hl);
+    share_unref(sh);
     return nullptr;
 }
 } // namespace
 
 /* ---- WebSocket connection ---- */
 struct tt_ws_conn {
-    CURL *h; curl_slist *hl; int fd, wake;
+    CURL *h; curl_slist *hl; tt_http_share *share = nullptr; int fd, wake;
     pthread_mutex_t io = PTHREAD_MUTEX_INITIALIZER;   /* libcurl calls, never held while waiting */
     std::atomic<bool> cancelled{ false };
 };
@@ -555,14 +589,14 @@ tt_ws_conn *tt_ws_take(tt_http_req *r)
     pthread_mutex_unlock(&r->mu);
     tt_http_stop(r);
     pthread_mutex_lock(&r->mu);
-    CURL *h = (CURL *)r->ws_curl; curl_slist *hl = (curl_slist *)r->ws_hdrs;
-    r->ws_curl = r->ws_hdrs = nullptr;
+    CURL *h = (CURL *)r->ws_curl; curl_slist *hl = (curl_slist *)r->ws_hdrs; tt_http_share *sh = r->ws_share;
+    r->ws_curl = r->ws_hdrs = nullptr; r->ws_share = nullptr;
     pthread_mutex_unlock(&r->mu);
-    if (!h) return nullptr;
+    if (!h) { share_unref(sh); return nullptr; }
     curl_socket_t fd = CURL_SOCKET_BAD;
-    if (cu.easy_getinfo(h, CURLINFO_ACTIVESOCKET, &fd) != CURLE_OK || fd == CURL_SOCKET_BAD) { cu.easy_cleanup(h); cu.slist_free_all(hl); return nullptr; }
+    if (cu.easy_getinfo(h, CURLINFO_ACTIVESOCKET, &fd) != CURLE_OK || fd == CURL_SOCKET_BAD) { cu.easy_cleanup(h); cu.slist_free_all(hl); share_unref(sh); return nullptr; }
     tt_ws_conn *c = new tt_ws_conn;
-    c->h = h; c->hl = hl; c->fd = fd; c->wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    c->h = h; c->hl = hl; c->share = sh; c->fd = fd; c->wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     return c;
 }
 static bool ws_wait(tt_ws_conn *c, short ev)
@@ -615,6 +649,7 @@ void tt_ws_free(tt_ws_conn *c)
     shutdown(c->fd, SHUT_RDWR);   /* the connection ends with the WebSocket (libcurl would park it in the share's pool) */
     cu.easy_cleanup(c->h);
     cu.slist_free_all(c->hl);
+    share_unref(c->share);
     if (c->wake >= 0) close(c->wake);
     pthread_mutex_destroy(&c->io);
     delete c;
@@ -623,17 +658,18 @@ void tt_ws_free(tt_ws_conn *c)
 bool tt_http_start(tt_http_req *r)
 {
     tt_http_stop(r);
-    if (r->ws_curl) { cu.easy_cleanup((CURL *)r->ws_curl); cu.slist_free_all((curl_slist *)r->ws_hdrs); r->ws_curl = r->ws_hdrs = nullptr; }
+    if (r->ws_curl) { cu.easy_cleanup((CURL *)r->ws_curl); cu.slist_free_all((curl_slist *)r->ws_hdrs); share_unref(r->ws_share); r->ws_curl = r->ws_hdrs = nullptr; r->ws_share = nullptr; }
     r->sent = r->send_go = r->headers_done = r->done = r->cancel = r->paused = r->timed_out = false;
     r->err = TT_HTTP_OK; r->errtext.clear(); r->status = 0; r->status_text.clear(); r->raw.clear(); r->resp.clear();
     r->body.clear(); r->body_pos = 0; r->received = 0; r->up_sent = 0; r->last_data_ms = 0;
     r->effective_url = r->url; r->tls = tt_http_tls();
     if (!cu_ready()) { r->err = TT_HTTP_NOLIB; r->errtext = "libcurl not available"; r->done = r->headers_done = true; return false; }
     if (!r->share) r->share = tt_http_share_global();
+    r->xfer_share = share_ref(r->share);
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 1 << 20);
     int e = pthread_create(&r->th, &a, transfer, r);
     pthread_attr_destroy(&a);
-    if (e) { r->err = TT_HTTP_OTHER; r->done = r->headers_done = true; return false; }
+    if (e) { share_unref(r->xfer_share); r->xfer_share = nullptr; r->err = TT_HTTP_OTHER; r->done = r->headers_done = true; return false; }
     r->started = true; r->joined = false;
     return true;
 }
@@ -886,6 +922,7 @@ template bool tt_url_split<WCHAR>(const WCHAR *, size_t, tt_url_parts &);
 typedef HANDLE (WINAPI *CreateThread_fn)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
 typedef BOOL (WINAPI *CloseHandle_fn)(HANDLE);
 tt_http_worker::tt_http_worker() { pthread_mutex_init(&mu, nullptr); pthread_cond_init(&cv, nullptr); }
+tt_http_worker::~tt_http_worker() { pthread_mutex_destroy(&mu); pthread_cond_destroy(&cv); }
 static WINAPI DWORD worker_main(void *p)
 {
     tt_http_worker *w = (tt_http_worker *)p;
@@ -895,11 +932,15 @@ static WINAPI DWORD worker_main(void *p)
         if (w->q.empty()) break;
         std::function<void()> f = std::move(w->q.front());
         w->q.pop_front();
+        w->active = true;
         pthread_mutex_unlock(&w->mu);
         f();
         pthread_mutex_lock(&w->mu);
+        w->active = false;
     }
     std::function<void()> last = std::move(w->on_exit);
+    w->exited = true;
+    pthread_cond_broadcast(&w->cv);
     pthread_mutex_unlock(&w->mu);
     if (last) last();   /* may free the worker */
     return 0;
@@ -917,12 +958,26 @@ void tt_http_worker::post(std::function<void()> f)
         static CloseHandle_fn ch = (CloseHandle_fn)tt_builtin_lookup("kernel32", "CloseHandle");
         HANDLE t = ct(nullptr, 0, worker_main, this, 0, nullptr);
         if (t) ch(t);
+        else {
+            pthread_mutex_lock(&mu);
+            running = false; exited = true;
+            pthread_cond_broadcast(&cv);
+            pthread_mutex_unlock(&mu);
+        }
     }
 }
 void tt_http_worker::finish(std::function<void()> last)
 {
     pthread_mutex_lock(&mu);
     if (!running) { pthread_mutex_unlock(&mu); last(); return; }
+    if (!active && q.empty()) {
+        quit = true;
+        pthread_cond_broadcast(&cv);
+        while (!exited) pthread_cond_wait(&cv, &mu);
+        pthread_mutex_unlock(&mu);
+        last();
+        return;
+    }
     on_exit = std::move(last);
     quit = true;
     pthread_cond_broadcast(&cv);
