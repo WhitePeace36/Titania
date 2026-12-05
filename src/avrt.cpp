@@ -156,7 +156,10 @@ void rt_track(pid_t tid, const Sched &old)   /* mm_lock held */
 }
 void rt_untrack(pid_t tid)
 {
-    for (RtSlot &s : rt_slots) if (__atomic_load_n(&s.tid, __ATOMIC_ACQUIRE) == tid) __atomic_store_n(&s.tid, (pid_t)0, __ATOMIC_RELEASE);
+    for (RtSlot &s : rt_slots) {
+        pid_t cur = __atomic_load_n(&s.tid, __ATOMIC_ACQUIRE);
+        if (cur == tid) __atomic_compare_exchange_n(&s.tid, &cur, (pid_t)0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    }
 }
 
 /* ------------------------------------------------------------------ RLIMIT_RTTIME and SIGXCPU */
@@ -181,16 +184,20 @@ void xcpu_handler(int sig, siginfo_t *si, void *uc)
         raise(SIGXCPU);   /* delivered when this handler returns: the default action */
         return;
     }
+    pid_t me = gettid_();
     int demoted = 0;
     for (RtSlot &s : rt_slots) {
         pid_t tid = __atomic_load_n(&s.tid, __ATOMIC_ACQUIRE);
-        if (tid <= 0) continue;
+        if (tid != me) continue;
+        int pol = s.policy, ni = s.nice;
+        /* Claim our slot via CAS before acting so a concurrent rt_untrack + rt_track cannot be clobbered. */
+        if (!__atomic_compare_exchange_n(&s.tid, &tid, (pid_t)0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
         struct sched_param sp = {};
         /* an unprivileged thread cannot drop SCHED_RESET_ON_FORK */
-        sched_setscheduler(tid, s.policy | SCHED_RESET_ON_FORK, &sp);
-        setpriority(PRIO_PROCESS, (id_t)tid, s.nice);
-        __atomic_store_n(&s.tid, (pid_t)0, __ATOMIC_RELEASE);
+        sched_setscheduler(me, pol | SCHED_RESET_ON_FORK, &sp);
+        setpriority(PRIO_PROCESS, (id_t)me, ni);
         demoted++;
+        break;
     }
     /* armed again for the next runaway; with nobody demoted the kernel's next signal comes a second later */
     struct rlimit r;

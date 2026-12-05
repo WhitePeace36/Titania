@@ -400,8 +400,8 @@ void pick_defaults_locked()
 {
     for (int f = 0; f < 2; f++) {
         Device *def = nullptr;
-        for (Device *d : be.devs[f]) if (d->state == DEVICE_STATE_ACTIVE && d->name == be.default_name[f]) def = d;
-        if (!def) for (Device *d : be.devs[f]) if (d->state == DEVICE_STATE_ACTIVE) { def = d; break; }
+        for (Device *d : be.devs[f]) if (__atomic_load_n(&d->state, __ATOMIC_RELAXED) == DEVICE_STATE_ACTIVE && d->name == be.default_name[f]) def = d;
+        if (!def) for (Device *d : be.devs[f]) if (__atomic_load_n(&d->state, __ATOMIC_RELAXED) == DEVICE_STATE_ACTIVE) { def = d; break; }
         be.def[f] = def;
     }
 }
@@ -421,8 +421,10 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
 {
     unsigned ch = channels > 8 ? 8 : channels ? channels : 2;
     Device *d = nullptr;
-    bool added = false, revived = false;
+    bool added = false, revived = false, def_changed = false;
+    std::string def_id;
     pthread_mutex_lock(&be.lock);
+    Device *old_def = be.def[flow];
     for (Device *x : be.devs[flow]) if (x->name == name) d = x;
     if (!d) {
         d = new Device();
@@ -432,18 +434,25 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
         d->id = std::string(flow == eRender ? "{0.0.0.00000000}." : "{0.0.1.00000000}.") + d->guid;
         be.devs[flow].push_back(d);
         added = be.ready;
-    } else if (d->state != DEVICE_STATE_ACTIVE) {
-        d->state = DEVICE_STATE_ACTIVE;
+    } else if (__atomic_load_n(&d->state, __ATOMIC_RELAXED) != DEVICE_STATE_ACTIVE) {
+        __atomic_store_n(&d->state, (DWORD)DEVICE_STATE_ACTIVE, __ATOMIC_RELEASE);
         revived = true;
     }
     d->desc = desc && *desc ? desc : name;
     d->index = index;
     unsigned old_rate = d->rate, old_ch = d->channels;
     DWORD old_mask = d->mask;
-    if (rate) d->rate = rate;
-    d->channels = ch; d->mask = mask && (unsigned)__builtin_popcount(mask) == ch ? mask : default_mask(ch);
+    if (rate) __atomic_store_n(&d->rate, rate, __ATOMIC_RELEASE);
+    DWORD new_mask = mask && (unsigned)__builtin_popcount(mask) == ch ? mask : default_mask(ch);
+    __atomic_store_n(&d->channels, ch, __ATOMIC_RELEASE);
+    __atomic_store_n(&d->mask, new_mask, __ATOMIC_RELEASE);
     /* the engine format changed (the sink now runs at another rate): apps that cache the mix format re-query */
     bool fmt_changed = !added && be.ready && (d->rate != old_rate || d->channels != old_ch || d->mask != old_mask);
+    if (added || revived) {
+        pick_defaults_locked();
+        def_changed = be.ready && be.def[flow] != old_def;
+        if (be.def[flow]) def_id = be.def[flow]->id;
+    }
     std::string id = d->id;
     pthread_mutex_unlock(&be.lock);
     bool changed = false;
@@ -462,18 +471,31 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
     }
     if (added) post_device_event(0, id, DEVICE_STATE_ACTIVE, flow);
     if (revived) post_device_event(1, id, DEVICE_STATE_ACTIVE, flow);
+    if (def_changed) post_device_event(2, def_id, 0, flow);
     if (fmt_changed) post_device_event(3, id, 0, flow);
     if (changed && be.ready && !added) post_volume_event(d, GUID_NULL_);
 }
 
 void be_device_removed(int flow, uint32_t index)
 {
-    std::string id;
+    std::string id, def_id;
+    bool def_changed = false;
     pthread_mutex_lock(&be.lock);
+    Device *old_def = be.def[flow];
     for (Device *d : be.devs[flow])
-        if (d->index == index && d->state == DEVICE_STATE_ACTIVE) { d->state = DEVICE_STATE_NOTPRESENT; d->index = 0xFFFFFFFF; id = d->id; }
+        if (d->index == index && __atomic_load_n(&d->state, __ATOMIC_RELAXED) == DEVICE_STATE_ACTIVE) {
+            __atomic_store_n(&d->state, (DWORD)DEVICE_STATE_NOTPRESENT, __ATOMIC_RELEASE);
+            d->index = 0xFFFFFFFF;
+            id = d->id;
+        }
+    if (!id.empty()) {
+        pick_defaults_locked();
+        def_changed = be.ready && be.def[flow] != old_def;
+        if (be.def[flow]) def_id = be.def[flow]->id;
+    }
     pthread_mutex_unlock(&be.lock);
     if (!id.empty()) post_device_event(1, id, DEVICE_STATE_NOTPRESENT, flow);
+    if (def_changed) post_device_event(2, def_id, 0, flow);
 }
 
 void be_defaults(const char *sink, const char *source)
@@ -1003,6 +1025,7 @@ public:
     {
         if (!wf) return E_POINTER;
         if (!period) return E_INVALIDARG;
+        if (HRESULT hr = validate_format(wf)) return hr;
         REFERENCE_TIME p = (REFERENCE_TIME)((UINT64)period * 10000000 / wf->nSamplesPerSec);
         if (p < MIN_PERIOD) return AUDCLNT_E_INVALID_DEVICE_PERIOD;
         return init(AUDCLNT_SHAREMODE_SHARED, flags, 0, p, wf, session, true);
@@ -1137,7 +1160,7 @@ private:
         if (HRESULT hr = validate_format(wf)) return hr;   /* bug: malformed formats were accepted */
         tt::ScopedLock l(lock_);
         if (initialized_) return AUDCLNT_E_ALREADY_INITIALIZED;
-        if (dev_->state != DEVICE_STATE_ACTIVE) return AUDCLNT_E_DEVICE_INVALIDATED;
+        if (__atomic_load_n(&dev_->state, __ATOMIC_ACQUIRE) != DEVICE_STATE_ACTIVE) return AUDCLNT_E_DEVICE_INVALIDATED;
         loopback_ = flags & AUDCLNT_STREAMFLAGS_LOOPBACK;
         if (loopback_ && (dev_->flow != eRender || mode != AUDCLNT_SHAREMODE_SHARED)) return AUDCLNT_E_WRONG_ENDPOINT_TYPE;
         capture_ = loopback_ || dev_->flow == eCapture;
@@ -1210,7 +1233,8 @@ private:
     {
         Format f = fmt_;
         if (amb_) {   /* the server gets the decoded speaker feeds */
-            f.channels = dev_->channels; f.mask = dev_->mask; f.block = 4 * f.channels;
+            MixFmt m = mix_format();
+            f.channels = m.channels; f.mask = m.mask; f.block = 4 * f.channels;
             amb_ch_ = f.channels; amb_mask_ = f.mask;
         }
         stream_ = be.impl->open(dev_->name, dev_->flow, follow_default_, loopback_, f, period_frames_, app_name());
@@ -1234,13 +1258,45 @@ private:
         bool unity = true;
         for (unsigned c = 0; c < ch && unity; c++) unity = g[c] == 1.0f;
         if (unity) return;
-        size_t n = (size_t)frames * ch;
         switch (fmt_.fmt) {
-        case tt_audio_be::FMT_F32: { float *f = (float *)p; for (size_t i = 0; i < n; i++) f[i] *= g[i % ch]; break; }
-        case tt_audio_be::FMT_S16: { int16_t *s = (int16_t *)p; for (size_t i = 0; i < n; i++) s[i] = (int16_t)(s[i] * g[i % ch]); break; }
-        case tt_audio_be::FMT_S32: case tt_audio_be::FMT_S24_32: { int32_t *s = (int32_t *)p; for (size_t i = 0; i < n; i++) s[i] = (int32_t)((double)s[i] * g[i % ch]); break; }
-        case tt_audio_be::FMT_U8: { uint8_t *s = p; for (size_t i = 0; i < n; i++) s[i] = (uint8_t)(128 + (int)((s[i] - 128) * g[i % ch])); break; }
-        default: break;   /* packed 24-bit: volume left to the server */
+        case tt_audio_be::FMT_F32: {
+            float *dst = (float *)p;
+            for (UINT32 f = 0; f < frames; f++, dst += ch) for (unsigned c = 0; c < ch; c++) dst[c] *= g[c];
+            break;
+        }
+        case tt_audio_be::FMT_S16: {
+            int16_t *dst = (int16_t *)p;
+            for (UINT32 f = 0; f < frames; f++, dst += ch) for (unsigned c = 0; c < ch; c++) dst[c] = (int16_t)(dst[c] * g[c]);
+            break;
+        }
+        case tt_audio_be::FMT_S32: case tt_audio_be::FMT_S24_32: {
+            int32_t *dst = (int32_t *)p;
+            for (UINT32 f = 0; f < frames; f++, dst += ch) for (unsigned c = 0; c < ch; c++) dst[c] = (int32_t)((double)dst[c] * g[c]);
+            break;
+        }
+        case tt_audio_be::FMT_U8: {
+            uint8_t *dst = p;
+            for (UINT32 f = 0; f < frames; f++, dst += ch) for (unsigned c = 0; c < ch; c++) dst[c] = (uint8_t)(128 + (int)((dst[c] - 128) * g[c]));
+            break;
+        }
+        case tt_audio_be::FMT_S24: {
+            for (UINT32 f = 0; f < frames; f++) {
+                BYTE *fp = p + (size_t)f * fmt_.block;
+                for (unsigned c = 0; c < ch; c++) {
+                    BYTE *b = fp + c * 3;
+                    int32_t v = (int32_t)((uint32_t)b[0] << 8 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 24) >> 8;
+                    int32_t s = (int32_t)lrint((double)v * g[c]);
+                    if (s > 0x7FFFFF) s = 0x7FFFFF;
+                    else if (s < -0x800000) s = -0x800000;
+                    uint32_t u = (uint32_t)s;
+                    b[0] = (BYTE)(u & 0xFF);
+                    b[1] = (BYTE)((u >> 8) & 0xFF);
+                    b[2] = (BYTE)((u >> 16) & 0xFF);
+                }
+            }
+            break;
+        }
+        default: break;
         }
     }
 
@@ -1458,7 +1514,7 @@ private:
     void run()
     {
         tt_mmcss_scope mmcss("Pro Audio");   /* the engine's period thread, like audiodg's on Windows */
-        long period_ns = (long)period_ * 100;
+        int64_t period_ns = (int64_t)period_ * 100;
         struct timespec next;
         clock_gettime(CLOCK_MONOTONIC, &next);   /* Start() may come before this thread first runs: never sleep on an unset deadline */
         pthread_mutex_lock(&lock_);
@@ -1473,11 +1529,12 @@ private:
                 }
                 signal_event();
             } else tick();
-            next.tv_nsec += period_ns;
-            while (next.tv_nsec >= 1000000000L) { next.tv_nsec -= 1000000000L; next.tv_sec++; }
+            int64_t ns = (int64_t)next.tv_nsec + period_ns;
+            next.tv_sec += (time_t)(ns / 1000000000LL);
+            next.tv_nsec = (long)(ns % 1000000000LL);
             struct timespec now;
             clock_gettime(CLOCK_MONOTONIC, &now);
-            if ((now.tv_sec - next.tv_sec) * 1000000000L + (now.tv_nsec - next.tv_nsec) > 4 * period_ns) next = now;   /* fell far behind */
+            if (((int64_t)now.tv_sec - (int64_t)next.tv_sec) * 1000000000LL + ((int64_t)now.tv_nsec - (int64_t)next.tv_nsec) > 4 * period_ns) next = now;   /* fell far behind */
             pthread_mutex_unlock(&lock_);
             clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr);
             pthread_mutex_lock(&lock_);
@@ -1499,7 +1556,7 @@ private:
     bool gone() const
     {
         if (__atomic_load_n(&invalidated_, __ATOMIC_RELAXED)) return true;
-        if (follow_default_ || __atomic_load_n(&dev_->state, __ATOMIC_RELAXED) == DEVICE_STATE_ACTIVE) return false;
+        if (follow_default_ || __atomic_load_n(&dev_->state, __ATOMIC_ACQUIRE) == DEVICE_STATE_ACTIVE) return false;
         __atomic_store_n(&invalidated_, true, __ATOMIC_RELAXED);
         return true;
     }
@@ -1747,11 +1804,11 @@ class Meter final : public tt::Com<Meter, IAudioMeterInformation> {
 public:
     Meter(Device *d, Session *s) : d_(d), s_(s) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IAudioMeterInformation }); }
-    unsigned channels() const { return d_->channels; }
+    unsigned channels() const { return __atomic_load_n(&d_->channels, __ATOMIC_ACQUIRE); }
     HRESULT collect(float *pk, unsigned n)
     {
         for (unsigned c = 0; c < n; c++) pk[c] = 0.0f;
-        if (d_->state != DEVICE_STATE_ACTIVE) return AUDCLNT_E_DEVICE_INVALIDATED;
+        if (__atomic_load_n(&d_->state, __ATOMIC_ACQUIRE) != DEVICE_STATE_ACTIVE) return AUDCLNT_E_DEVICE_INVALIDATED;
         UINT64 now = now_100ns();
         tt::ScopedLock l(sess_lock);
         for (Session *s : sessions) {
@@ -1783,7 +1840,7 @@ public:
     {
         if (!n) return E_POINTER;
         *n = channels();
-        return d_->state == DEVICE_STATE_ACTIVE ? S_OK : AUDCLNT_E_DEVICE_INVALIDATED;
+        return __atomic_load_n(&d_->state, __ATOMIC_ACQUIRE) == DEVICE_STATE_ACTIVE ? S_OK : AUDCLNT_E_DEVICE_INVALIDATED;
     }
     HRESULT WINAPI GetChannelsPeakValues(UINT32 n, float *peaks) override
     {
@@ -2078,7 +2135,7 @@ class EndpointVolume final : public tt::Com<EndpointVolume, IAudioEndpointVolume
             cv = d_->vol; mute = d_->mute;
             d_->want_vol = cv; d_->want_mute = mute; d_->want_until = now_100ns() + 10000000;
         }
-        if (be.impl && !d_->name.empty() && d_->state == DEVICE_STATE_ACTIVE) {
+        if (be.impl && !d_->name.empty() && __atomic_load_n(&d_->state, __ATOMIC_ACQUIRE) == DEVICE_STATE_ACTIVE) {
             if (is_mute) be.impl->set_mute(d_->name, d_->flow, mute);
             else be.impl->set_volume(d_->name, d_->flow, cv);
         }

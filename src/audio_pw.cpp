@@ -108,6 +108,7 @@ struct Node {
 };
 std::vector<Node *> nodes;   /* loop thread only */
 pw_proxy *metadata, *settings;
+uint32_t metadata_id = SPA_ID_INVALID, settings_id = SPA_ID_INVALID;
 spa_hook metadata_listener, settings_listener;
 unsigned clock_rate;         /* the graph's clock.rate ("settings" metadata), 0: not known */
 
@@ -200,10 +201,18 @@ void registry_global(void *, uint32_t id, uint32_t, const char *type, uint32_t, 
         const char *mn = spa_dict_lookup(props, PW_KEY_METADATA_NAME);
         if (mn && !strcmp(mn, "default") && !metadata) {
             metadata = (pw_proxy *)pw_registry_bind(registry, id, PW_TYPE_INTERFACE_Metadata, PW_VERSION_METADATA, 0);
-            if (metadata) pw_metadata_add_listener((pw_metadata *)metadata, &metadata_listener, &metadata_events, nullptr);
+            if (metadata) {
+                metadata_id = id;
+                metadata_listener = {};
+                pw_metadata_add_listener((pw_metadata *)metadata, &metadata_listener, &metadata_events, nullptr);
+            }
         } else if (mn && !strcmp(mn, "settings") && !settings) {
             settings = (pw_proxy *)pw_registry_bind(registry, id, PW_TYPE_INTERFACE_Metadata, PW_VERSION_METADATA, 0);
-            if (settings) pw_metadata_add_listener((pw_metadata *)settings, &settings_listener, &settings_events, nullptr);
+            if (settings) {
+                settings_id = id;
+                settings_listener = {};
+                pw_metadata_add_listener((pw_metadata *)settings, &settings_listener, &settings_events, nullptr);
+            }
         }
         return;
     }
@@ -236,6 +245,20 @@ void registry_global(void *, uint32_t id, uint32_t, const char *type, uint32_t, 
 }
 void registry_global_remove(void *, uint32_t id)
 {
+    if (metadata && id == metadata_id) {
+        spa_hook_remove(&metadata_listener);
+        pw.p_pw_proxy_destroy(metadata);
+        metadata = nullptr;
+        metadata_id = SPA_ID_INVALID;
+        return;
+    }
+    if (settings && id == settings_id) {
+        spa_hook_remove(&settings_listener);
+        pw.p_pw_proxy_destroy(settings);
+        settings = nullptr;
+        settings_id = SPA_ID_INVALID;
+        return;
+    }
     for (size_t i = 0; i < nodes.size(); i++)
         if (nodes[i]->id == id) {
             Node *n = nodes[i];
@@ -282,8 +305,8 @@ void teardown()
     if (loop) pw.p_pw_thread_loop_stop(loop);
     for (Node *n : nodes) { if (n->proxy) spa_hook_remove(&n->listener); delete n; }
     nodes.clear();
-    if (metadata) { spa_hook_remove(&metadata_listener); metadata = nullptr; }
-    if (settings) { spa_hook_remove(&settings_listener); settings = nullptr; }
+    if (metadata) { spa_hook_remove(&metadata_listener); metadata = nullptr; metadata_id = SPA_ID_INVALID; }
+    if (settings) { spa_hook_remove(&settings_listener); settings = nullptr; settings_id = SPA_ID_INVALID; }
     if (core) {
         if (registry) spa_hook_remove(&registry_listener);
         spa_hook_remove(&core_listener);
@@ -322,7 +345,7 @@ spa_audio_format spa_fmt(SampleFmt f)
 class PwStream final : public Stream {
 public:
     pw_stream *s_ = nullptr;
-    spa_hook listener_;
+    spa_hook listener_ = {};
     bool capture_;
     unsigned block_, rate_;
     uint32_t period_;
@@ -346,8 +369,12 @@ public:
     }
     ~PwStream()
     {
+        if (!s_) return;
         LoopLock l;
-        if (s_) { spa_hook_remove(&listener_); pw.p_pw_stream_destroy(s_); }
+        /* Do not remove listener_ before pw_stream_destroy(): with PW_STREAM_FLAG_RT_PROCESS,
+         * PipeWire's RT data thread walks the listener list without holding the thread-loop lock.
+         * pw_stream_destroy() disconnects, synchronizes with the RT loop, and cleans listeners. */
+        pw.p_pw_stream_destroy(s_);
     }
     static uint64_t ld(const uint64_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
     static void st(uint64_t *p, uint64_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
@@ -359,6 +386,7 @@ public:
         if (!b) return;
         spa_data *d = &b->buffer->datas[0];
         if (!d->data) { pw.p_pw_stream_queue_buffer(s_, b); return; }
+        uint32_t pulled = 0;
         if (!capture_) {
             uint32_t n = d->maxsize / block_;
             if (b->requested && b->requested < n) n = (uint32_t)b->requested;
@@ -375,7 +403,7 @@ public:
             }
             if (k < n) memset(dst + (size_t)k * block_, silence_, (size_t)(n - k) * block_);   /* underrun: silence */
             st(&r_, r + k);
-            __atomic_add_fetch(&consumed_, n, __ATOMIC_RELEASE);
+            pulled = k;
             d->chunk->offset = 0;
             d->chunk->stride = block_;
             d->chunk->size = n * block_;
@@ -395,6 +423,9 @@ public:
             st(&w_, w + n);
         }
         pw.p_pw_stream_queue_buffer(s_, b);
+        /* Advance consumed_ by real app frames only (never silence fill), and only after queuing b
+         * so played_frames() never sees consumed_ ahead of PipeWire's queued count. */
+        if (!capture_ && pulled) __atomic_add_fetch(&consumed_, pulled, __ATOMIC_RELEASE);
     }
 
     void set_active(bool on) override { LoopLock l; pw.p_pw_stream_set_active(s_, on); }
