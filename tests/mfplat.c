@@ -826,6 +826,16 @@ static void test_format_bounds(void)
             CHECK(IMFAudioMediaType_GetItem(at, &MF_MT_USER_DATA, NULL) == MF_E_ATTRIBUTENOTFOUND);
             IMFAudioMediaType_Release(at);
         }
+        /* 16-byte PCMWAVEFORMAT right before the guard page: must not read cbSize past size */
+        WAVEFORMATEX *w16 = (WAVEFORMATEX *)(page + 0x1000 - 16);
+        memcpy(w16, &pcm, 16);
+        IMFMediaType *mt16 = NULL;
+        CHECK(MFCreateMediaType(&mt16) == S_OK);
+        if (mt16) {
+            CHECK(MFInitMediaTypeFromWaveFormatEx(mt16, w16, 16) == S_OK);
+            CHECK(IMFMediaType_GetItem(mt16, &MF_MT_USER_DATA, NULL) == MF_E_ATTRIBUTENOTFOUND);
+            IMFMediaType_Release(mt16);
+        }
         VirtualFree(page, 0, MEM_RELEASE);
     }
 }

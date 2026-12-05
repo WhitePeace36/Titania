@@ -318,7 +318,7 @@ public:
         EngineHold l(e()->lock);
         size_t keep = v_->started && !v_->q.empty() && v_->q.front().started ? 1 : 0;   /* a running voice keeps the buffer it plays */
         size_t old = v_->flushed.size();   /* entries already reported (a flush from OnBufferEnd) keep their place */
-        while (v_->q.size() > keep) { v_->flushed.push_back(v_->q.back().b.pContext); v_->q.pop_back(); }
+        while (v_->q.size() > keep) { void *ctx = v_->q.back().b.pContext; v_->flushed.push_back(ctx); v_->q.pop_back(); }
         std::reverse(v_->flushed.begin() + (ptrdiff_t)old, v_->flushed.end());   /* in queue order */
         if (!keep) { v_->rs.reset(v_->in_ch); v_->cdata = nullptr; }
         return S_OK;

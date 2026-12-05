@@ -657,7 +657,8 @@ static WINAPI HRESULT tt_MFCreateVideoMediaType(const MFVIDEOFORMAT_ *f, IMFMedi
     return S_OK;
 }
 
-struct WAVEFORMATEX_hdr { WORD tag, channels; DWORD rate, bytes; WORD align, bits, extra; };
+struct __attribute__((packed)) WAVEFORMATEX_hdr { WORD tag, channels; DWORD rate, bytes; WORD align, bits, extra; };
+static_assert(sizeof(WAVEFORMATEX_hdr) == 18, "WAVEFORMATEX_hdr size");
 static WINAPI HRESULT tt_MFCreateAudioMediaType(const WAVEFORMATEX_hdr *wfx, IMFMediaType_ **out)
 {
     if (!out || !wfx) return E_INVALIDARG;

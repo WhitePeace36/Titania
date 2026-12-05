@@ -1136,8 +1136,8 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromWaveFormatEx(IMFMediaType_ *type, co
         type->SetUINT32(MF_MT_AUDIO_CHANNEL_MASK, x->dwChannelMask);
     } else type->SetUINT32(MF_MT_AUDIO_PREFER_WAVEFORMATEX, 1);
     if (guid_eq(sub, MFAudioFormat_PCM) || guid_eq(sub, MFAudioFormat_Float)) type->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
-    size_t extra = ext ? sizeof(WAVEFORMATEXTENSIBLE_) - sizeof(WAVEFORMATEX_) : wfx->cbSize;
-    if (!ext && wfx->cbSize && size >= sizeof(WAVEFORMATEX_) + wfx->cbSize) type->SetBlob(MF_MT_USER_DATA, (const BYTE *)(wfx + 1), (UINT)extra);
+    size_t extra = ext ? sizeof(WAVEFORMATEXTENSIBLE_) - sizeof(WAVEFORMATEX_) : (size >= sizeof(WAVEFORMATEX_) ? wfx->cbSize : 0);
+    if (!ext && extra && size >= sizeof(WAVEFORMATEX_) + extra) type->SetBlob(MF_MT_USER_DATA, (const BYTE *)(wfx + 1), (UINT)extra);
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateWaveFormatExFromMFMediaType(IMFMediaType_ *type, WAVEFORMATEX_ **out, UINT *size, UINT flags)

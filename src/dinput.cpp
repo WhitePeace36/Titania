@@ -332,7 +332,7 @@ struct Effect final : public tt::Com<Effect, IDirectInputEffect> {
     DIEFFECT_ p = {};                         /* parameters, with copies of the arrays below */
     DWORD axes[4] = {}; LONG dirs[4] = {};
     DIENVELOPE_ env = {}; bool has_env = false;
-    BYTE specific[sizeof(DICONDITION_) * 4] = {}; DWORD specific_size = 0;
+    alignas(8) BYTE specific[sizeof(DICONDITION_) * 4] = {}; DWORD specific_size = 0;
     DWORD set_flags = 0;                      /* DIEP_* given so far */
     int ff_id = -1; bool playing = false; DWORD started = 0, iterations = 0;
     explicit Effect(Device *d, const GUID &g, DWORD t);
@@ -1339,23 +1339,29 @@ HRESULT Effect::build(struct ff_effect *fe)
         envl.fade_length = ms_of(env.dwFadeTime, 0x7FFF); envl.fade_level = (uint16_t)(env.dwFadeLevel > 10000 ? 0x7FFF : env.dwFadeLevel * 0x7FFF / 10000);
     }
     switch (eff_type) {
-    case DIEFT_CONSTANTFORCE: fe->u.constant.level = level(((DICONSTANTFORCE_ *)specific)->lMagnitude, gain); fe->u.constant.envelope = envl; break;
-    case DIEFT_RAMPFORCE: fe->u.ramp.start_level = level(((DIRAMPFORCE_ *)specific)->lStart, gain); fe->u.ramp.end_level = level(((DIRAMPFORCE_ *)specific)->lEnd, gain);
-                          fe->u.ramp.envelope = envl; break;
+    case DIEFT_CONSTANTFORCE: {
+        DICONSTANTFORCE_ cf; memcpy(&cf, specific, sizeof cf);
+        fe->u.constant.level = level(cf.lMagnitude, gain); fe->u.constant.envelope = envl; break;
+    }
+    case DIEFT_RAMPFORCE: {
+        DIRAMPFORCE_ rf; memcpy(&rf, specific, sizeof rf);
+        fe->u.ramp.start_level = level(rf.lStart, gain); fe->u.ramp.end_level = level(rf.lEnd, gain);
+        fe->u.ramp.envelope = envl; break;
+    }
     case DIEFT_PERIODIC: {
-        const DIPERIODIC_ *pp = (DIPERIODIC_ *)specific;
+        DIPERIODIC_ pp; memcpy(&pp, specific, sizeof pp);
         fe->u.periodic.waveform = (uint16_t)effect_kinds[k].wave;
-        fe->u.periodic.period = ms_of(pp->dwPeriod, 0);
-        fe->u.periodic.magnitude = level((LONG)(pp->dwMagnitude > 10000 ? 10000 : pp->dwMagnitude), gain);
-        fe->u.periodic.offset = level(pp->lOffset, gain);
-        fe->u.periodic.phase = (uint16_t)((uint64_t)(pp->dwPhase % 36000) * fe->u.periodic.period / 36000);
+        fe->u.periodic.period = ms_of(pp.dwPeriod, 0);
+        fe->u.periodic.magnitude = level((LONG)(pp.dwMagnitude > 10000 ? 10000 : pp.dwMagnitude), gain);
+        fe->u.periodic.offset = level(pp.lOffset, gain);
+        fe->u.periodic.phase = (uint16_t)((uint64_t)(pp.dwPhase % 36000) * fe->u.periodic.period / 36000);
         fe->u.periodic.envelope = envl;
         break;
     }
     case DIEFT_CONDITION: {
         DWORD n = specific_size / sizeof(DICONDITION_);
         for (DWORD i = 0; i < 2; i++) {
-            const DICONDITION_ &c = ((DICONDITION_ *)specific)[i < n ? i : 0];
+            DICONDITION_ c; memcpy(&c, specific + (size_t)(i < n ? i : 0) * sizeof c, sizeof c);
             auto sat = [](DWORD s) { return (uint16_t)(s > 10000 ? 0xFFFF : (uint64_t)s * 0xFFFF / 10000); };
             fe->u.condition[i].right_saturation = sat(c.dwPositiveSaturation);
             fe->u.condition[i].left_saturation = sat(c.dwNegativeSaturation);
