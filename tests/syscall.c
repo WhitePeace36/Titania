@@ -1304,6 +1304,80 @@ static void test_p1_6_syscalls(void)
     }
 }
 
+#ifdef _WIN64
+/* Topic 329: GetProcAddress(ntdll, "Nt*") and win32u "Nt*" must resolve to in-image syscall stubs
+ * inside the module's PE image (MEM_IMAGE, PAGE_EXECUTE_READ, matching the PE export directory)
+ * both normally and under TITANIA_RELAY=1. */
+static void *pe_export_by_name(HMODULE mod, const char *want)
+{
+    const unsigned char *b = (const unsigned char *)mod;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)b;
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(b + dos->e_lfanew);
+    const IMAGE_DATA_DIRECTORY *ed = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!ed->VirtualAddress || !ed->Size) return NULL;
+    const IMAGE_EXPORT_DIRECTORY *dir = (const IMAGE_EXPORT_DIRECTORY *)(b + ed->VirtualAddress);
+    const DWORD *names = (const DWORD *)(b + dir->AddressOfNames);
+    const WORD *ords = (const WORD *)(b + dir->AddressOfNameOrdinals);
+    const DWORD *funcs = (const DWORD *)(b + dir->AddressOfFunctions);
+    for (DWORD i = 0; i < dir->NumberOfNames; i++) {
+        if (!strcmp((const char *)(b + names[i]), want))
+            return (void *)(b + funcs[ords[i]]);
+    }
+    return NULL;
+}
+static void test_stub_in_image(void)
+{
+    typedef PVOID (WINAPI *pc2fh_t)(PVOID, PVOID *);
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    CHECK(nt != NULL);
+    if (!nt) return;
+    pc2fh_t pRtlPcToFileHeader = (pc2fh_t)GetProcAddress(nt, "RtlPcToFileHeader");
+    const IMAGE_NT_HEADERS *nth = (const IMAGE_NT_HEADERS *)((const unsigned char *)nt + ((const IMAGE_DOS_HEADER *)nt)->e_lfanew);
+    SIZE_T nt_sz = nth->OptionalHeader.SizeOfImage;
+
+    const char *nt_names[] = { "NtClose", "ZwClose", "NtQuerySystemInformation" };
+    for (size_t i = 0; i < sizeof nt_names / sizeof nt_names[0]; i++) {
+        void *fn = (void *)GetProcAddress(nt, nt_names[i]);
+        void *dir_fn = pe_export_by_name(nt, nt_names[i]);
+        CHECK(fn != NULL);
+        CHECK((ULONG_PTR)fn >= (ULONG_PTR)nt && (ULONG_PTR)fn < (ULONG_PTR)nt + nt_sz);
+        CHECKX(fn, dir_fn);
+        MEMORY_BASIC_INFORMATION mbi;
+        CHECK(VirtualQuery(fn, &mbi, sizeof mbi) == sizeof mbi);
+        CHECKX(mbi.AllocationBase, nt);
+        CHECKX(mbi.Type, MEM_IMAGE);
+        CHECKX(mbi.Protect, PAGE_EXECUTE_READ);
+        if (pRtlPcToFileHeader) {
+            void *hdr = NULL;
+            CHECKX(pRtlPcToFileHeader(fn, &hdr), nt);
+            CHECKX(hdr, nt);
+        }
+    }
+    /* Verify the in-image NtClose stub actually executes cleanly (including under TITANIA_RELAY=1) */
+    f1 pNtClose = (f1)GetProcAddress(nt, "NtClose");
+    CHECKX(pNtClose((HANDLE)(ULONG_PTR)0xdeadbeef), ST_INVALID_HANDLE);
+
+    /* win32u.dll Nt* stubs must also remain in-image under TITANIA_RELAY=1 */
+    HMODULE w32 = LoadLibraryA("win32u.dll");
+    CHECK(w32 != NULL);
+    if (w32) {
+        const IMAGE_NT_HEADERS *wh = (const IMAGE_NT_HEADERS *)((const unsigned char *)w32 + ((const IMAGE_DOS_HEADER *)w32)->e_lfanew);
+        SIZE_T w_sz = wh->OptionalHeader.SizeOfImage;
+        void *wfn = (void *)GetProcAddress(w32, "NtUserGetDC");
+        void *wdir = pe_export_by_name(w32, "NtUserGetDC");
+        CHECK(wfn != NULL);
+        CHECK((ULONG_PTR)wfn >= (ULONG_PTR)w32 && (ULONG_PTR)wfn < (ULONG_PTR)w32 + w_sz);
+        CHECKX(wfn, wdir);
+        MEMORY_BASIC_INFORMATION mbi;
+        CHECK(VirtualQuery(wfn, &mbi, sizeof mbi) == sizeof mbi);
+        CHECKX(mbi.AllocationBase, w32);
+        CHECKX(mbi.Type, MEM_IMAGE);
+        CHECKX(mbi.Protect, PAGE_EXECUTE_READ);
+        FreeLibrary(w32);
+    }
+}
+#endif
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && !strcmp(argv[1], "--cup-child")) return 73;
@@ -1322,6 +1396,9 @@ int main(int argc, char **argv)
     test_calls("call fs:[0xC0]", raw_stub);
 #endif
     test_win32u();
+#ifdef _WIN64
+    test_stub_in_image();
+#endif
     test_p1_6_syscalls();
     test_disk();
     test_image_write();

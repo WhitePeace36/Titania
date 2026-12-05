@@ -2133,11 +2133,12 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
 {
     if (m->builtin) {   /* builtin ordinal exports are registered as "#N" */
 #ifdef __x86_64__
-        if (name && is_stub_base(m->base + LAZY_END)) {   /* ntdll's Nt and Zw, win32u's Nt: their stubs */
-            void *fn = tt_builtin_lookup(m->name, name);   /* (NULL for a number without a builtin: its stub) */
-            int i = !fn || relay_wrap(fn, m->name, name, 0) == fn ? tt_syscall_stub_index(m->base + LAZY_END == win32u_stubs ? TT_STUBS_WIN32U : TT_STUBS_NTDLL, name) : -1;
+        /* ntdll's Nt/Zw and win32u's Nt: always return their in-image syscall stubs (TABLE_PAGE already
+         * wraps entries with tt_relay_wrap_export under TITANIA_RELAY=1, so relay tracing stays intact) */
+        if (name && is_stub_base(m->base + LAZY_END)) {
+            int set = m->base + LAZY_END == __atomic_load_n(&win32u_stubs, __ATOMIC_ACQUIRE) ? TT_STUBS_WIN32U : TT_STUBS_NTDLL;
+            int i = tt_syscall_stub_index(set, name);
             if (i >= 0) return m->base + LAZY_END + 32 * i;
-            return relay_wrap(fn, m->name, name, 0);
         }
 #endif
 #ifdef __x86_64__
