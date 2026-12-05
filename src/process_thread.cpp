@@ -446,7 +446,7 @@ static void shutdown_watchdog(int sig)
     static const char msg_exit[] = "titania: the process exit did not finish within 5 s, ending the process\n";
     const char *msg = shutdown_in_detach ? msg_detach : msg_exit;
     size_t len = shutdown_in_detach ? sizeof msg_detach - 1 : sizeof msg_exit - 1;
-    int fd = log_fd_cached >= 0 ? log_fd_cached : -1;
+    int fd = tt_log_fd_cached();
     struct stat st;
     if (fd < 0 && fstat(2, &st) == 0) fd = S_ISREG(st.st_mode) ? 2 : open("/proc/self/fd/2", O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
     if (fd >= 0 && write(fd, msg, len) < 0) { /* dropped */ }

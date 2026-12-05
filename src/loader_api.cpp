@@ -754,20 +754,57 @@ static const WORD *res_name(const res_ctx &c, DWORD name)
     const WORD *s = (const WORD *)(c.root + off);
     return (c.lim - off - 2) / 2 < s[0] ? NULL : s;
 }
-static RES_ENTRY *res_find(const res_ctx &c, DWORD dir_off, LPCWSTR id)
+/* Fault-safe length of a caller-supplied LPCWSTR resource ID (PE resource name length fits in WORD).
+ * Returns false if any character faults (unmapped/unreadable pointer). */
+static bool res_wstr_len(LPCWSTR id, size_t *out_len)
 {
+    for (size_t i = 0; i <= 0xFFFF; i++) {
+        uint16_t ch = 0;
+        if (!tt_peek_u16(id + i, &ch)) return false;
+        if (!ch) { *out_len = i; return true; }
+    }
+    return false;
+}
+/* Fault-safe check for a caller-supplied LPCSTR resource ID before passing to tt_acp2w. */
+static bool res_astr_readable(LPCSTR s)
+{
+    uintptr_t a = (uintptr_t)s;
+    for (size_t done = 0; done <= 0xFFFF; ) {
+        size_t chunk = 4096 - (a & 4095);
+        if (!tt_mem_readable((const void *)a, 1)) return false;
+        const char *p = (const char *)a;
+        for (size_t i = 0; i < chunk; i++) {
+            if (!p[i]) return true;
+            if (++done > 0xFFFF) return false;
+        }
+        a += chunk;
+    }
+    return false;
+}
+static RES_ENTRY *res_find(const res_ctx &c, DWORD dir_off, LPCWSTR id, bool *faulted = nullptr)
+{
+    if (faulted) *faulted = false;
     int n;
     RES_DIR *dir = res_dir(c, dir_off, &n);
     if (!dir) return NULL;
+    bool is_str = ((uintptr_t)id >> 16) != 0;
+    size_t len = 0;
+    if (is_str && !res_wstr_len(id, &len)) {
+        if (faulted) *faulted = true;
+        return NULL;
+    }
     RES_ENTRY *e = (RES_ENTRY *)(dir + 1);
     for (int i = 0; i < n; i++) {
-        if ((uintptr_t)id >> 16) {
+        if (is_str) {
             if (!(e[i].Name & 0x80000000)) continue;
             const WORD *s = res_name(c, e[i].Name);
-            size_t len = tt_wcslen(id);
             if (!s || s[0] != len) continue;
             bool eq = true;
-            for (size_t k = 0; k < len; k++) if (towupper(s[1 + k]) != towupper(id[k])) { eq = false; break; }
+            for (size_t k = 0; k < len; k++) {
+                uint16_t ch = 0;
+                if (!tt_peek_u16(id + k, &ch)) { if (faulted) *faulted = true; return NULL; }
+                if (towupper(s[1 + k]) != towupper(ch)) { eq = false; break; }
+            }
             if (eq) return &e[i];
         } else if (!(e[i].Name & 0x80000000) && (e[i].Name & 0xFFFF) == (uintptr_t)id) return &e[i];
     }
@@ -829,10 +866,13 @@ static NTSTATUS res_locate(const res_ctx *c, LPCWSTR type, LPCWSTR name, WORD la
     if (level > 3 || (dir && level == 3)) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
     if (level == 0) { *out = c->root; return 0; }
     int n;
-    RES_ENTRY *e = res_find(*c, 0, type);
+    bool faulted = false;
+    RES_ENTRY *e = res_find(*c, 0, type, &faulted);
+    if (faulted) return (NTSTATUS)0xC0000005;
     if (!e || !(e->OffsetToData & 0x80000000) || !res_dir(*c, e->OffsetToData & 0x7FFFFFFF, &n)) return RES_TYPE_NOT_FOUND;
     if (level == 1) { *out = c->root + (e->OffsetToData & 0x7FFFFFFF); return 0; }
-    e = res_find(*c, e->OffsetToData & 0x7FFFFFFF, name);
+    e = res_find(*c, e->OffsetToData & 0x7FFFFFFF, name, &faulted);
+    if (faulted) return (NTSTATUS)0xC0000005;
     RES_DIR *ld = e && (e->OffsetToData & 0x80000000) ? res_dir(*c, e->OffsetToData & 0x7FFFFFFF, &n) : NULL;
     if (!ld) return RES_NAME_NOT_FOUND;
     if (level == 2) { *out = ld; return 0; }
@@ -877,6 +917,7 @@ static WINAPI HANDLE tt_FindResourceExW(HMODULE h, LPCWSTR type, LPCWSTR name, W
     bool have = res_root(h, &c);
     switch (res_locate(have ? &c : NULL, type, name, lang, 3, false, &r)) {
     case 0: return r;
+    case (NTSTATUS)0xC0000005: tt_set_last_error(998 /* ERROR_NOACCESS */); return NULL;
     case RES_NAME_NOT_FOUND: tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */); return NULL;
     case RES_LANG_NOT_FOUND: tt_set_last_error(1815 /* ERROR_RESOURCE_LANG_NOT_FOUND */); return NULL;
     case RES_DATA_NOT_FOUND: if (have) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return NULL; } [[fallthrough]];
@@ -890,7 +931,9 @@ static NTSTATUS ldr_find(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level,
 {
     if (!out) return (NTSTATUS)0xC0000005;
     if (!h) return RES_DATA_NOT_FOUND;
-    if (level && !info) return (NTSTATUS)0xC0000005;
+    if (level > 3 || (dir && level == 3)) return (NTSTATUS)0xC000000D;
+    size_t need = level == 1 ? sizeof(ULONG_PTR) : level == 2 ? 2 * sizeof(ULONG_PTR) : sizeof(LDR_RESOURCE_INFO_);
+    if (level && (!info || !tt_mem_readable(info, need))) return (NTSTATUS)0xC0000005;
     res_ctx c;
     return res_locate(res_root(h, &c) ? &c : NULL, level ? (LPCWSTR)info->Type : NULL, level > 1 ? (LPCWSTR)info->Name : NULL,
                       level > 2 ? (WORD)info->Language : 0, level, dir, out);
@@ -899,9 +942,11 @@ static WINAPI NTSTATUS tt_LdrFindResource_U(HMODULE h, const LDR_RESOURCE_INFO_ 
 static WINAPI NTSTATUS tt_LdrFindResourceDirectory_U(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level, void **dir) { return ldr_find(h, info, level, true, dir); }
 static WINAPI NTSTATUS tt_LdrAccessResource(HMODULE h, const RES_DATA *entry, void **ptr, ULONG *size)
 {
-    if (!entry) return (NTSTATUS)0xC0000005;
-    uint8_t *base = h ? res_image(h) : NULL;
+    if (!entry || !tt_mem_readable(entry, sizeof *entry)) return (NTSTATUS)0xC0000005;
+    size_t img_size = 0;
+    uint8_t *base = h ? res_image(h, &img_size) : NULL;
     if (!base) return RES_DATA_NOT_FOUND;
+    if (!rva_in(img_size, entry->OffsetToData, entry->Size)) return RES_DATA_NOT_FOUND;
     if (ptr) *ptr = base + entry->OffsetToData;
     if (size) *size = entry->Size;
     return 0;
@@ -909,6 +954,10 @@ static WINAPI NTSTATUS tt_LdrAccessResource(HMODULE h, const RES_DATA *entry, vo
 static WINAPI HANDLE tt_FindResourceW(HMODULE h, LPCWSTR name, LPCWSTR type) { return tt_FindResourceExW(h, type, name, 0); }
 static WINAPI HANDLE tt_FindResourceA(HMODULE h, LPCSTR name, LPCSTR type)
 {
+    if (((uintptr_t)name >> 16 && !res_astr_readable(name)) || ((uintptr_t)type >> 16 && !res_astr_readable(type))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return NULL;
+    }
     WCHAR *wn = ((uintptr_t)name >> 16) ? tt_acp2w(name, -1) : (WCHAR *)name, *wt = ((uintptr_t)type >> 16) ? tt_acp2w(type, -1) : (WCHAR *)type;
     HANDLE r = tt_FindResourceExW(h, wt, wn, 0);
     if ((uintptr_t)name >> 16) free(wn);
@@ -956,7 +1005,9 @@ static WINAPI BOOL tt_EnumResourceNamesW(HMODULE h, LPCWSTR type, enum_names_w f
     res_ctx c;
     int n;
     if (!res_root(h, &c) || !fn) { tt_set_last_error(1813); return FALSE; }
-    RES_ENTRY *t = res_find(c, 0, type);
+    bool faulted = false;
+    RES_ENTRY *t = res_find(c, 0, type, &faulted);
+    if (faulted) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     RES_DIR *d = t && (t->OffsetToData & 0x80000000) ? res_dir(c, t->OffsetToData & 0x7FFFFFFF, &n) : NULL;
     if (!d) { tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */); return FALSE; }
     RES_ENTRY *e = (RES_ENTRY *)(d + 1);
@@ -971,9 +1022,12 @@ static WINAPI BOOL tt_EnumResourceLanguagesW(HMODULE h, LPCWSTR type, LPCWSTR na
     res_ctx c;
     int n;
     if (!res_root(h, &c) || !fn) { tt_set_last_error(1813); return FALSE; }
-    RES_ENTRY *t = res_find(c, 0, type);
+    bool faulted = false;
+    RES_ENTRY *t = res_find(c, 0, type, &faulted);
+    if (faulted) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (!t || !(t->OffsetToData & 0x80000000) || !res_dir(c, t->OffsetToData & 0x7FFFFFFF, &n)) { tt_set_last_error(1813); return FALSE; }
-    RES_ENTRY *ne = res_find(c, t->OffsetToData & 0x7FFFFFFF, name);
+    RES_ENTRY *ne = res_find(c, t->OffsetToData & 0x7FFFFFFF, name, &faulted);
+    if (faulted) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     RES_DIR *d = ne && (ne->OffsetToData & 0x80000000) ? res_dir(c, ne->OffsetToData & 0x7FFFFFFF, &n) : NULL;
     if (!d) { tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */); return FALSE; }
     RES_ENTRY *e = (RES_ENTRY *)(d + 1);
@@ -988,11 +1042,21 @@ static WINAPI BOOL types_a_thunk(HMODULE h, LPWSTR t, LONG_PTR p)
 { enum_a_ctx *c = (enum_a_ctx *)p; char *a = res_id_a(t); BOOL r = ((BOOL (WINAPI *)(HMODULE, LPSTR, LONG_PTR))c->fn)(h, a, c->p); res_id_a_free(t, a); return r; }
 static WINAPI BOOL names_a_thunk(HMODULE h, LPCWSTR t, LPWSTR n, LONG_PTR p)
 { enum_a_ctx *c = (enum_a_ctx *)p; char *ta = res_id_a(t), *na = res_id_a(n); BOOL r = ((BOOL (WINAPI *)(HMODULE, LPCSTR, LPSTR, LONG_PTR))c->fn)(h, ta, na, c->p); res_id_a_free(t, ta); res_id_a_free(n, na); return r; }
-static WCHAR *res_id_w(LPCSTR id) { return (uintptr_t)id >> 16 ? tt_acp2w(id, -1) : (WCHAR *)id; }
+static WCHAR *res_id_w(LPCSTR id, bool *faulted)
+{
+    if (!((uintptr_t)id >> 16)) return (WCHAR *)id;
+    if (!res_astr_readable(id)) { *faulted = true; return NULL; }
+    return tt_acp2w(id, -1);
+}
 static void res_id_w_free(LPCSTR id, WCHAR *s) { if ((uintptr_t)id >> 16) free(s); }
 static WINAPI BOOL tt_EnumResourceTypesA(HMODULE h, void *fn, LONG_PTR p) { enum_a_ctx c = { fn, p }; return tt_EnumResourceTypesW(h, types_a_thunk, (LONG_PTR)&c); }
 static WINAPI BOOL tt_EnumResourceNamesA(HMODULE h, LPCSTR type, void *fn, LONG_PTR p)
-{ enum_a_ctx c = { fn, p }; WCHAR *t = res_id_w(type); BOOL r = tt_EnumResourceNamesW(h, t, names_a_thunk, (LONG_PTR)&c); res_id_w_free(type, t); return r; }
+{
+    bool faulted = false;
+    enum_a_ctx c = { fn, p }; WCHAR *t = res_id_w(type, &faulted);
+    if (faulted) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    BOOL r = tt_EnumResourceNamesW(h, t, names_a_thunk, (LONG_PTR)&c); res_id_w_free(type, t); return r;
+}
 /* the Ex variants: flags RESOURCE_ENUM_LN (1) / RESOURCE_ENUM_MUI (2) / RESOURCE_ENUM_VALIDATE (8),
  * a language filter (0 = every language); builtin modules have no MUI satellites, so a MUI-only
  * enumeration finds nothing */
@@ -1014,7 +1078,9 @@ static WINAPI BOOL langs_a_thunk(HMODULE h, LPCWSTR t, LPCWSTR n, WORD l, LONG_P
 }
 static WINAPI BOOL tt_EnumResourceLanguagesExA(HMODULE h, LPCSTR type, LPCSTR name, void *fn, LONG_PTR p, DWORD flags, WORD lang)
 {
-    enum_a_ctx c = { fn, p }; WCHAR *t = res_id_w(type), *n = res_id_w(name);
+    bool faulted = false;
+    enum_a_ctx c = { fn, p }; WCHAR *t = res_id_w(type, &faulted), *n = res_id_w(name, &faulted);
+    if (faulted) { res_id_w_free(type, t); res_id_w_free(name, n); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     BOOL r = tt_EnumResourceLanguagesExW(h, t, n, fn ? langs_a_thunk : nullptr, (LONG_PTR)&c, flags, lang);
     DWORD e = tt_get_last_error();
     res_id_w_free(type, t); res_id_w_free(name, n);

@@ -35,8 +35,24 @@ void tt_log(const char *fmt, ...)
 int tt_process::log_fd_cached = -2;
 int tt_process::tt_log_fd(void)
 {
-    if (log_fd_cached == -2) { const char *p = getenv("TITANIA_LOG"); log_fd_cached = p && *p ? open(p, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644) : -1; }
-    return log_fd_cached;
+    int fd = __atomic_load_n(&log_fd_cached, __ATOMIC_ACQUIRE);
+    if (fd == -2) {
+        const char *p = getenv("TITANIA_LOG");
+        int opened = p && *p ? open(p, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644) : -1;
+        int expected = -2;
+        if (!__atomic_compare_exchange_n(&log_fd_cached, &expected, opened, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (opened >= 0) close(opened);
+            return expected;
+        }
+        return opened;
+    }
+    return fd;
+}
+/* Async-signal-safe accessor: never calls getenv() or open(); returns cached fd or -1. */
+int tt_process::tt_log_fd_cached(void)
+{
+    int fd = __atomic_load_n(&log_fd_cached, __ATOMIC_ACQUIRE);
+    return fd >= 0 ? fd : -1;
 }
 
 void tt_milestone(int kind, const char *what)
@@ -394,6 +410,7 @@ bool tt_registry_environment(bool path_only)
 static void process_params_fill(void)
 {
     RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
+    pp->Flags |= 1;   /* RTL_USER_PROC_PARAMS_NORMALIZED: string buffers below are absolute pointers */
     pp->CommandLine.Buffer = tt_cmdline_w;
     pp->CommandLine.Length = (USHORT)(tt_wcslen(tt_cmdline_w) * 2);
     pp->CommandLine.MaximumLength = pp->CommandLine.Length + 2;
@@ -1545,6 +1562,7 @@ int main(int argc, char **argv)
         ai++;
     }
     if (getenv("TITANIA_DEBUG")) tt_debug = atoi(getenv("TITANIA_DEBUG"));
+    (void)tt_process::tt_log_fd();   /* pre-open TITANIA_LOG at startup so signal handlers never call getenv()/open() */
     if (ai >= argc) {
         fprintf(stderr, "usage: titania [--debug] program.exe [args...]\n"
                         "       titania --imports program.exe   (list unresolved imports of it and its DLLs, run nothing)\n"

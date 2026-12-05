@@ -1586,10 +1586,13 @@ static bool relay_enabled(void)
     if (relay_on < 0) { const char *r = getenv("TITANIA_RELAY"); relay_on = !r ? 0 : !strcmp(r, "count") ? 2 : 1; if (relay_on == 2) relay_start_timer(); }
     return relay_on > 0;
 }
-/* Custom-ABI stack probe helpers (-norelay in Wine): relay trampolines clobber R10/R11/RAX/RFLAGS
- * (x64) or EFLAGS (i386), which violates __chkstk/_chkstk/_alloca_probe's register-preserving ABI. */
+/* Custom-ABI / context-sensitive exports (-norelay in Wine): relay trampolines clobber
+ * R10/R11/RAX/RFLAGS (x64) or EFLAGS (i386), which breaks __chkstk/_chkstk/_alloca_probe,
+ * RtlCaptureContext, and KiUserExceptionDispatcher. */
+extern "C" void tt_RtlCaptureContext(void *);
 #ifdef __x86_64__
 extern "C" void tt___chkstk(void);
+extern "C" void tt_KiUserExceptionDispatcher(void);
 #else
 extern "C" void tt__chkstk(void);
 extern "C" void tt__alloca_probe(void);
@@ -1598,10 +1601,12 @@ static bool relay_norelay(void *target, const char *name)
 {
     if (name && (!strcmp(name, "__chkstk") || !strcmp(name, "_chkstk") ||
                  !strcmp(name, "_alloca_probe") || !strcmp(name, "_alloca_probe_16") ||
-                 !strcmp(name, "_alloca_probe_8")))
+                 !strcmp(name, "_alloca_probe_8") || !strcmp(name, "RtlCaptureContext") ||
+                 !strcmp(name, "KiUserExceptionDispatcher")))
         return true;
+    if (target == (void *)tt_RtlCaptureContext) return true;
 #ifdef __x86_64__
-    if (target == (void *)tt___chkstk) return true;
+    if (target == (void *)tt___chkstk || target == (void *)tt_KiUserExceptionDispatcher) return true;
 #else
     if (target == (void *)tt__chkstk || target == (void *)tt__alloca_probe) return true;
 #endif
@@ -1617,10 +1622,13 @@ static void *relay_wrap(void *target, const char *dll, const char *name, WORD or
      * TITANIA_RELAY=1) is named after the DLL the program took it from */
     for (relay_entry &e : relay_cache) if (e.target == target && !strcasecmp(e.dll, dll ? dll : "")) return e.tramp;
     if (relay_on == 2) return relay_count_wrap(target, dll, name, ord);
-    if (!relay) {
-        relay = (relay_ring *)calloc(1, sizeof *relay);
-        __atomic_store_n(&tt_relay_ring_on, relay != nullptr, __ATOMIC_RELEASE);   /* syscall.cpp records into it from now */
+    relay_ring *r = __atomic_load_n(&relay, __ATOMIC_RELAXED);
+    if (!r) {
+        r = (relay_ring *)calloc(1, sizeof *r);
+        __atomic_store_n(&relay, r, __ATOMIC_RELEASE);
+        __atomic_store_n(&tt_relay_ring_on, r != nullptr, __ATOMIC_RELEASE);   /* syscall.cpp records into it from now */
     }
+    if (!r) return target;
     if (!relay_pool || relay_used + 80 > relay_cap) {
         relay_cap = 1 << 20; relay_used = 0;
         relay_pool = (uint8_t *)mmap(NULL, relay_cap, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -1634,28 +1642,30 @@ static void *relay_wrap(void *target, const char *dll, const char *name, WORD or
     uint8_t *c = t;
 #ifndef __x86_64__   /* x86: ring { u64 idx; names[4096] at 8; tids[4096] at 0x4008 } */
     auto imm32 = [&](uint32_t v) { memcpy(c, &v, 4); c += 4; };
-    uint32_t ring = (uint32_t)(uintptr_t)relay;
+    uint32_t ring = (uint32_t)(uintptr_t)r;
     *c++ = 0x50; *c++ = 0x51;                                                   /* push eax; push ecx */
     *c++ = 0xB8; imm32(1);                                                       /* mov eax, 1 */
     *c++ = 0xF0; *c++ = 0x0F; *c++ = 0xC1; *c++ = 0x05; imm32(ring);            /* lock xadd [ring], eax */
     *c++ = 0x25; imm32(0xFFF);                                                   /* and eax, 0xfff */
-    *c++ = 0xC7; *c++ = 0x04; *c++ = 0x85; imm32(ring + 8); imm32((uint32_t)(uintptr_t)n);   /* mov [eax*4+names], name */
+    /* write tid before name (TSO store order), matching tt_relay_note */
     *c++ = 0x64; *c++ = 0x8B; *c++ = 0x0D; imm32(0x24);                         /* mov ecx, fs:[0x24] (TEB thread id) */
     *c++ = 0x89; *c++ = 0x0C; *c++ = 0x85; imm32(ring + 0x4008);                /* mov [eax*4+tids], ecx */
+    *c++ = 0xC7; *c++ = 0x04; *c++ = 0x85; imm32(ring + 8); imm32((uint32_t)(uintptr_t)n);   /* mov [eax*4+names], name */
     *c++ = 0x59; *c++ = 0x58;                                                   /* pop ecx; pop eax */
     *c++ = 0xE9; imm32((uint32_t)((uintptr_t)target - ((uintptr_t)c + 4)));     /* jmp target */
     relay_cache.push_back(relay_entry{ target, t, relay_intern(dll) });
     return t;
 #endif
     auto imm64 = [&](uint64_t v) { memcpy(c, &v, 8); c += 8; };
-    *c++ = 0x49; *c++ = 0xBB; imm64((uint64_t)(uintptr_t)relay);                 /* mov r11, ring */
-    *c++ = 0x49; *c++ = 0xBA; imm64((uint64_t)(uintptr_t)n);                     /* mov r10, name */
+    *c++ = 0x49; *c++ = 0xBB; imm64((uint64_t)(uintptr_t)r);                     /* mov r11, ring */
     *c++ = 0xB8; *c++ = 1; *c++ = 0; *c++ = 0; *c++ = 0;                         /* mov eax, 1 */
     *c++ = 0xF0; *c++ = 0x49; *c++ = 0x0F; *c++ = 0xC1; *c++ = 0x03;             /* lock xadd [r11], rax */
     *c++ = 0x25; *c++ = 0xFF; *c++ = 0x0F; *c++ = 0; *c++ = 0;                   /* and eax, 0xfff */
-    *c++ = 0x4D; *c++ = 0x89; *c++ = 0x54; *c++ = 0xC3; *c++ = 0x08;             /* mov [r11 + rax*8 + 8], r10 */
+    /* write tid before name (TSO store order), matching tt_relay_note */
     *c++ = 0x65; *c++ = 0x44; *c++ = 0x8B; *c++ = 0x14; *c++ = 0x25; *c++ = 0x48; *c++ = 0; *c++ = 0; *c++ = 0;   /* mov r10d, gs:[0x48] (TEB thread id) */
     *c++ = 0x45; *c++ = 0x89; *c++ = 0x94; *c++ = 0x83; *c++ = 0x08; *c++ = 0x80; *c++ = 0; *c++ = 0;              /* mov [r11 + rax*4 + 0x8008], r10d */
+    *c++ = 0x49; *c++ = 0xBA; imm64((uint64_t)(uintptr_t)n);                     /* mov r10, name */
+    *c++ = 0x4D; *c++ = 0x89; *c++ = 0x54; *c++ = 0xC3; *c++ = 0x08;             /* mov [r11 + rax*8 + 8], r10 */
     *c++ = 0x49; *c++ = 0xBB; imm64((uint64_t)(uintptr_t)target);               /* mov r11, target */
     *c++ = 0x41; *c++ = 0xFF; *c++ = 0xE3;                                       /* jmp r11 */
     relay_cache.push_back(relay_entry{ target, t, relay_intern(dll) });
@@ -1679,7 +1689,7 @@ void tt_relay_note(const char *name)
     __atomic_store_n(&r->tids[k], (uint32_t)syscall(SYS_gettid), __ATOMIC_RELAXED);
     __atomic_store_n(&r->names[k], name, __ATOMIC_RELEASE);
 }
-namespace tt_process { int tt_log_fd(void); }
+namespace tt_process { int tt_log_fd_cached(void); }
 static size_t relay_append_str(char *buf, size_t cap, size_t pos, const char *s)
 {
     if (!s) return pos;
@@ -1730,26 +1740,29 @@ static void relay_dump_tid(uint32_t tid, int n, const char *head)
         for (const char *z : noise) if (strstr(nm, z)) { skip = true; break; }
         if (!skip) picked[npicked++] = nm;
     }
-    int fd = tt_process::tt_log_fd();
+    int fd = tt_process::tt_log_fd_cached();
     if (fd < 0) fd = 2;
     uint32_t caller_tid = (uint32_t)syscall(SYS_gettid);
     char line[1024];
     size_t len = relay_append_str(line, sizeof line, 0, head);
+    bool wrote_any = false;
     for (int i = npicked; i > 0; i--) {
         const char *nm = picked[i - 1];
         size_t nlen = strlen(nm);
         if (len > 2 && len + 1 + nlen >= sizeof line) {
             relay_write_line(fd, caller_tid, line, len);
+            wrote_any = true;
             len = relay_append_str(line, sizeof line, 0, "  ");
         }
         len = relay_append_str(line, sizeof line, len, " ");
         len = relay_append_str(line, sizeof line, len, nm);
         if (len > 900) {
             relay_write_line(fd, caller_tid, line, len);
+            wrote_any = true;
             len = relay_append_str(line, sizeof line, 0, "  ");
         }
     }
-    relay_write_line(fd, caller_tid, line, len);
+    if (!wrote_any || len > 2) relay_write_line(fd, caller_tid, line, len);
 }
 /* the calling thread's most recent relayed calls, without the very frequent ones */
 void tt_relay_dump(int n)

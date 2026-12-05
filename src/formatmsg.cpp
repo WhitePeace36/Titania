@@ -40,11 +40,12 @@ const char *system_message(DWORD id)
     if (!s && (id & 0xFFFF0000) == 0x80070000) s = table_find(system_messages, sizeof system_messages / sizeof *system_messages, id & 0xFFFF);
     return s;
 }
-/* the system tables exist in English only; a request for another specific language fails */
+/* the system tables exist in English only; mask to 16-bit LANGID and accept any English sublanguage
+ * (en-GB 0x0809, en-AU 0x0C09, en-CA 0x1009, etc.), matching Windows/Wine primary-language fallback */
 bool english_ok(DWORD lang)
 {
-    WORD primary = lang & 0x3FF;
-    return !lang || primary == 0 /* LANG_NEUTRAL */ || lang == 0x409 || lang == 0x400 /* LANG_USER_DEFAULT */ || lang == 0x800 /* LANG_SYSTEM_DEFAULT */ || (primary == 9 /* LANG_ENGLISH, neutral sublanguage */ && !(lang >> 10));
+    WORD primary = (WORD)lang & 0x3FF;
+    return primary == 0 /* LANG_NEUTRAL / USER_DEFAULT / SYSTEM_DEFAULT */ || primary == 9 /* LANG_ENGLISH */;
 }
 
 template <typename F> F k32(const char *name) { return (F)tt_builtin_lookup("kernel32", name); }
@@ -102,16 +103,20 @@ const MESSAGE_RESOURCE_ENTRY_ *builtin_message_entry(const char *text)
         pthread_mutex_unlock(&builtin_msg_lock);
         return e;
     }
+    /* Synthesize MESSAGE_RESOURCE_UNICODE (Flags = 1, UTF-16LE), matching native Windows ntdll/kernelbase. */
     size_t slen = strlen(text);
-    if (slen > 0xFFF0) slen = 0xFFF0;
-    size_t total = (4 + slen + 1 + 3) & ~(size_t)3;
+    if (slen > 0x7FF0) slen = 0x7FF0;
+    size_t total = (4 + (slen + 1) * 2 + 3) & ~(size_t)3;
     uint8_t *buf = (uint8_t *)calloc(1, total);
     const MESSAGE_RESOURCE_ENTRY_ *e = nullptr;
     if (buf) {
-        WORD len16 = (WORD)total, flags16 = 0;
+        WORD len16 = (WORD)total, flags16 = 1 /* MESSAGE_RESOURCE_UNICODE */;
         memcpy(buf, &len16, 2);
         memcpy(buf + 2, &flags16, 2);
-        memcpy(buf + 4, text, slen);
+        for (size_t i = 0; i < slen; i++) {
+            uint16_t ch = (uint8_t)text[i];
+            memcpy(buf + 4 + i * 2, &ch, 2);
+        }
         e = (const MESSAGE_RESOURCE_ENTRY_ *)buf;
         builtin_msg_cache[text] = e;
     }
@@ -122,25 +127,29 @@ const MESSAGE_RESOURCE_ENTRY_ *builtin_message_entry(const char *text)
 /* a message out of a module's message table: UTF-16 in *out; 0 or the error */
 DWORD module_message(HMODULE h, DWORD id, DWORD lang, std::u16string *out, bool *ascii_table, const char **ascii)
 {
-    tt_module *m = h ? tt_find_module_by_addr(h) : tt_main_module;
     *ascii = nullptr;
-    if (!m) return E_RES_TYPE;
-    if (m->builtin) {
-        bool nt = !strcmp(m->name, "ntdll.dll"), sys = !strcmp(m->name, "kernel32.dll") || !strcmp(m->name, "kernelbase.dll");
-        if (!nt && !sys) return E_RES_TYPE;
-        if (!english_ok(lang)) return E_RES_LANG;
-        *ascii = nt ? table_find(ntdll_messages, sizeof ntdll_messages / sizeof *ntdll_messages, id) : system_message(id);
-        *ascii_table = true;
-        return *ascii ? 0 : E_MR_MID_NOT_FOUND;
+    HMODULE res_mod = h;
+    if (((uintptr_t)h & 3) == 0) {
+        tt_module *m = h ? tt_find_module_by_addr(h) : tt_main_module;
+        if (!m) return E_RES_TYPE;
+        if (m->builtin) {
+            bool nt = !strcmp(m->name, "ntdll.dll"), sys = !strcmp(m->name, "kernel32.dll") || !strcmp(m->name, "kernelbase.dll");
+            if (!nt && !sys) return E_RES_TYPE;
+            if (!english_ok(lang)) return E_RES_LANG;
+            *ascii = nt ? table_find(ntdll_messages, sizeof ntdll_messages / sizeof *ntdll_messages, id) : system_message(id);
+            *ascii_table = true;
+            return *ascii ? 0 : E_MR_MID_NOT_FOUND;
+        }
+        res_mod = (HMODULE)m->base;
     }
     auto find = k32<HANDLE (WINAPI *)(HMODULE, LPCWSTR, LPCWSTR, WORD)>("FindResourceExW");
     auto load = k32<void *(WINAPI *)(HMODULE, HANDLE)>("LoadResource");
     auto szof = k32<DWORD (WINAPI *)(HMODULE, HANDLE)>("SizeofResource");
     auto lasterr = k32<DWORD (WINAPI *)(void)>("GetLastError");
-    HANDLE r = find((HMODULE)m->base, (LPCWSTR)(uintptr_t)11 /* RT_MESSAGETABLE */, (LPCWSTR)(uintptr_t)1, (WORD)lang);
+    HANDLE r = find(res_mod, (LPCWSTR)(uintptr_t)11 /* RT_MESSAGETABLE */, (LPCWSTR)(uintptr_t)1, (WORD)lang);
     if (!r) { DWORD e = lasterr(); return e == E_RES_LANG ? E_RES_LANG : E_RES_TYPE; }
-    const uint8_t *d = (const uint8_t *)load((HMODULE)m->base, r);
-    DWORD res_size = szof ? szof((HMODULE)m->base, r) : 0;
+    const uint8_t *d = (const uint8_t *)load(res_mod, r);
+    DWORD res_size = szof ? szof(res_mod, r) : 0;
     if (!d || !res_size) return E_RES_TYPE;
     const MESSAGE_RESOURCE_ENTRY_ *ent = find_message_entry(d, res_size, id);
     if (!ent) return E_MR_MID_NOT_FOUND;
@@ -428,6 +437,9 @@ static WINAPI NTSTATUS tt_RtlFindMessage(HMODULE hmod, ULONG type, ULONG lang, U
 
     if (!ret) return ST_INVALID_PARAM;
     if (!hmod) return ST_RES_DATA;
+    /* type is a 16-bit integer resource type ID (e.g. RT_MESSAGETABLE = 11); values > 0xFFFF
+     * cannot be integer IDs and must never be passed as string pointers into LdrFindResource_U. */
+    if (type > 0xFFFF) return ST_RES_TYPE;
 
     if (((uintptr_t)hmod & 3) == 0) {
         tt_module *m = tt_find_module_by_addr(hmod);

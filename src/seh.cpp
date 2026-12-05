@@ -41,6 +41,8 @@ extern void tt_KiUserExceptionDispatcher(void);
 extern CDECL int tt__setjmp(void *, void *);
 extern CDECL void __attribute__((noreturn)) tt_longjmp_raw(void *, int);
 extern void tt___chkstk(void);
+extern char tt___chkstk_p1[], tt___chkstk_p2[], tt___chkstk_p3[];
+extern char tt___chkstk_u1[], tt___chkstk_u2[], tt___chkstk_u3[], tt___chkstk_end[];
 }
 /* longjmp: Winsock calls in the frames it leaves end (their pins are dropped), then the registers */
 static CDECL void __attribute__((noreturn)) tt_longjmp(void *buf, int v)
@@ -1012,17 +1014,21 @@ extern "C" void *tt_stack_zone_return(tt_thread *t, void **addr);
 /* The runtime's code touched the zone at the end of the stack (kernel32.cpp): where the return address into the
  * program's code lies, found by walking the host frames with their CFI from the fault handler. NULL: no such
  * frame (a thread's own start, code without CFI). */
+static bool program_code_addr(DWORD64 ip)
+{
+    DWORD64 base; bool known = false;
+    lookup_entry(ip, &base, &known);
+    return known || tt_vm_program_prot((const void *)ip) >= 0;
+}
 struct ret_walk { void **slot; int frames; };
 static _Unwind_Reason_Code ret_frame(struct _Unwind_Context *uc, void *arg)
 {
     ret_walk *w = (ret_walk *)arg;
     DWORD64 ip = (DWORD64)_Unwind_GetIP(uc);
     if (!ip || ++w->frames > 128) return _URC_END_OF_STACK;
-    DWORD64 base; bool known = false;
-    lookup_entry(ip, &base, &known);
     /* ip: the return address into this frame; the CFA here is still the callee's, right above that address */
     /* (tt_pe_ret_tramp: a return into the program that applies a pending SetThreadContext first, process.cpp) */
-    if (known || ip == (DWORD64)(uintptr_t)tt_pe_ret_tramp) { if (w->frames > 1) w->slot = (void **)((DWORD64)_Unwind_GetCFA(uc) - sizeof(void *)); return _URC_END_OF_STACK; }
+    if (program_code_addr(ip) || ip == (DWORD64)(uintptr_t)tt_pe_ret_tramp) { if (w->frames > 1) w->slot = (void **)((DWORD64)_Unwind_GetCFA(uc) - sizeof(void *)); return _URC_END_OF_STACK; }
     return _URC_NO_REASON;
 }
 static void **program_return_slot(tt_thread *t, DWORD64 sp)
@@ -1039,13 +1045,96 @@ static void **program_return_slot(tt_thread *t, DWORD64 sp)
         _Unwind_Backtrace(ret_frame, &w);
         /* on this thread's stack, above the interrupted code's frames, and what it holds is a return into the program */
         if (w.slot && (DWORD64)w.slot >= sp && (uint8_t *)w.slot < (uint8_t *)t->stack_base && !((DWORD64)w.slot & 7)) {
-            DWORD64 base; bool known = false;
-            lookup_entry((DWORD64)*w.slot, &base, &known);
-            if (known || *w.slot == (void *)tt_pe_ret_tramp) found = w.slot;
+            if (program_code_addr((DWORD64)*w.slot) || *w.slot == (void *)tt_pe_ret_tramp) found = w.slot;
         }
     }
     tt_unwind_guard = outer;
     return found;
+}
+
+/* Unwind a fault inside tt___chkstk back to the caller frame (restoring R10, R11, RFLAGS, RSP, RIP). */
+static bool unwind_chkstk64(ucontext_t *uc, DWORD64 pc)
+{
+    greg_t *g = uc->uc_mcontext.gregs;
+    uintptr_t sp = (uintptr_t)g[REG_RSP];
+    size_t r11 = (size_t)g[REG_R11], r10 = (size_t)g[REG_R10], efl = (size_t)g[REG_EFL], ret = 0;
+    bool has_efl = false;
+    int depth;
+    if (pc < (DWORD64)(uintptr_t)tt___chkstk_p1 || pc >= (DWORD64)(uintptr_t)tt___chkstk_u3) depth = 0;
+    else if (pc < (DWORD64)(uintptr_t)tt___chkstk_p2 || pc >= (DWORD64)(uintptr_t)tt___chkstk_u2) depth = 1;
+    else if (pc < (DWORD64)(uintptr_t)tt___chkstk_p3 || pc >= (DWORD64)(uintptr_t)tt___chkstk_u1) depth = 2;
+    else depth = 3;
+
+    if (depth >= 3) { if (!tt_peek_word((const size_t *)sp, &r11)) return false; sp += 8; }
+    if (depth >= 2) { if (!tt_peek_word((const size_t *)sp, &r10)) return false; sp += 8; }
+    if (depth >= 1) { if (!tt_peek_word((const size_t *)sp, &efl)) return false; has_efl = true; sp += 8; }
+    if (!tt_peek_word((const size_t *)sp, &ret)) return false;
+    sp += 8;
+
+    g[REG_R11] = (greg_t)r11;
+    g[REG_R10] = (greg_t)r10;
+    if (has_efl) g[REG_EFL] = (g[REG_EFL] & ~(greg_t)0x00000CD5ULL) | ((greg_t)efl & (greg_t)0x00000CD5ULL);
+    g[REG_RSP] = (greg_t)sp;
+    g[REG_RIP] = (greg_t)ret;
+    return true;
+}
+
+/* Fiber stacks (fiber.cpp) protect [dealloc, dealloc + 4096) with PROT_NONE without setting t->stack_guard.
+ * Open that guard page on first overflow so the fiber's VEH/SEH handler gets STATUS_STACK_OVERFLOW. */
+static bool fiber_guard_open(tt_thread *t, void *fault_addr)
+{
+    if (!t || !t->teb) return false;
+    if (!*(void **)(t->teb + 0x20)) return false;   /* TEB_FiberData (x64) */
+    uintptr_t dealloc = *(uintptr_t *)(t->teb + TEB_DeallocationStack);
+    uintptr_t limit = *(uintptr_t *)(t->teb + TEB_StackLimit);
+    bool on_thread_zone = t->stack_zone && (uintptr_t)t->stack_zone >= dealloc && (uintptr_t)t->stack_zone < limit;
+    if (on_thread_zone || !dealloc || limit != dealloc + 4096) return false;
+    if ((uintptr_t)fault_addr < dealloc || (uintptr_t)fault_addr >= limit) return false;
+    return mprotect((void *)dealloc, 4096, PROT_READ | PROT_WRITE) == 0;
+}
+
+namespace tt_process { int tt_log_fd(void); int tt_log_fd_cached(void); }
+static size_t crash_append_str(char *buf, size_t cap, size_t pos, const char *s)
+{
+    if (!s) return pos;
+    while (*s && pos + 1 < cap) buf[pos++] = *s++;
+    return pos;
+}
+static size_t crash_append_dec(char *buf, size_t cap, size_t pos, int64_t v)
+{
+    if (v < 0) { pos = crash_append_str(buf, cap, pos, "-"); v = -v; }
+    char d[24]; int k = 0;
+    uint64_t u = (uint64_t)v;
+    do { d[k++] = (char)('0' + u % 10); u /= 10; } while (u);
+    while (k > 0 && pos + 1 < cap) buf[pos++] = d[--k];
+    return pos;
+}
+static size_t crash_append_hex(char *buf, size_t cap, size_t pos, uint64_t v)
+{
+    static const char hx[] = "0123456789abcdef";
+    char d[16]; int k = 0;
+    do { d[k++] = hx[v & 15]; v >>= 4; } while (v);
+    while (k > 0 && pos + 1 < cap) buf[pos++] = d[--k];
+    return pos;
+}
+static size_t crash_append_hex2(char *buf, size_t cap, size_t pos, uint8_t v)
+{
+    static const char hx[] = "0123456789abcdef";
+    if (pos + 2 < cap) { buf[pos++] = hx[v >> 4]; buf[pos++] = hx[v & 15]; }
+    return pos;
+}
+static void crash_write_line(int fd, const char *text, size_t n)
+{
+    char out[640];
+    size_t p = 0;
+    p = crash_append_str(out, sizeof out, p, "[titania:");
+    p = crash_append_dec(out, sizeof out, p, (int64_t)syscall(SYS_gettid));
+    p = crash_append_str(out, sizeof out, p, "] ");
+    size_t room = sizeof out - p - 1;
+    if (n > room) n = room;
+    if (n) { memcpy(out + p, text, n); p += n; }
+    out[p++] = '\n';
+    if (write(fd, out, p) < 0) {}
 }
 
 static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc);
@@ -1055,6 +1144,17 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     DWORD64 pc = uc->uc_mcontext.gregs[REG_RIP];
     /* the stop handler's walk of libc's frames met a wrong unwind table (process.cpp) */
     { extern __thread sigjmp_buf *tt_unwind_guard; if (tt_unwind_guard) tt_real_siglongjmp(*tt_unwind_guard, 1); }
+    /* Re-entrancy guard (SA_NODEFER is set): checked before tt_vm_fault/lookup_entry/host chain so a
+     * secondary fault during fatal crash logging never takes locks or enters Windows SEH dispatch. */
+    if (in_fatal_crash) {
+        if (pc == (DWORD64)(uintptr_t)tt_peek_fault) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
+        if (uintptr_t r = tt_peek_resume((uintptr_t)pc)) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)r; return; }
+        static const char msg[] = "titania: fatal signal while logging host crash, aborting\n";
+        int fd = tt_process::tt_log_fd_cached();
+        if (fd >= 0 && fd != 2 && write(fd, msg, sizeof msg - 1) < 0) {}
+        if (write(2, msg, sizeof msg - 1) < 0) {}
+        _exit(128 + sig);
+    }
     /* the return to the program of a call that was stopped and given a new context (process.cpp, the program's last frame) */
     if (sig == SIGILL && pc == (uintptr_t)tt_pe_ret_tramp) {
         if (tt_pe_ret_apply(ucv)) return;
@@ -1072,6 +1172,21 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     if (sig == SIGSEGV && tt_lazy_export_dir(si->si_addr, 1)) return;   /* a base DLL's export directory, built now: the access runs again */
     if (vm == 3) return;
     bool overflow_return = false;
+    bool chkstk_fault = false;
+    if ((sig == SIGSEGV || sig == SIGBUS) && pe_thread
+        && pc >= (DWORD64)(uintptr_t)tt___chkstk && pc < (DWORD64)(uintptr_t)tt___chkstk_end) {
+        if (vm == 1) return;   /* PAGE_GUARD lifted by tt_vm_fault: retry the probe */
+        tt_thread *t = tt_current();
+        if (vm == 2) tt_stack_zone_open(t);
+        else if (vm == 0 && sig == SIGSEGV && si->si_code == SEGV_ACCERR && fiber_guard_open(t, fault_addr)) vm = 2;
+        if (unwind_chkstk64(uc, pc)) {
+            pc = (DWORD64)uc->uc_mcontext.gregs[REG_RIP];
+            if (pc == (DWORD64)(uintptr_t)tt_pe_ret_tramp && tt_pe_ret_apply(ucv))
+                pc = (DWORD64)uc->uc_mcontext.gregs[REG_RIP];
+            chkstk_fault = true;
+            overflow_return = (vm == 2);
+        }
+    }
     if (sig == SIGSEGV && pe_thread && pc && pc == tt_stack_overflow_magic()) {
         /* a call of the runtime that touched the end of the stack has returned: STATUS_STACK_OVERFLOW, at the
          * program's real return address, with the registers the call left */
@@ -1086,8 +1201,8 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     /* tt_peek_word (kernel32.cpp) read an unmapped address: it returns false */
     if (pc == (DWORD64)(uintptr_t)tt_peek_fault) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)tt_peek_fixup; return; }
     if (uintptr_t r = tt_peek_resume((uintptr_t)pc)) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)r; return; }
-    DWORD64 b; bool known = false;
-    if (pe_thread) lookup_entry(pc, &b, &known);
+    DWORD64 b; bool known = chkstk_fault;
+    if (pe_thread && !known) lookup_entry(pc, &b, &known);
     /* No module or function table: the program's when it runs in memory the program allocated (a JIT without
      * tables), or when its own jmp/call landed in its memory that cannot run (NX, decommitted, PAGE_GUARD: the
      * program gets the access violation or the guard page violation, as on Windows). An instruction fetch fault
@@ -1142,14 +1257,26 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         for (int sh = 28; sh >= 0; sh -= 4) *p++ = "0123456789abcdef"[(code >> sh) & 15];
         const char *tail = "): process terminated (STATUS_STACK_BUFFER_OVERRUN)\n";
         while (*tail) *p++ = *tail++;
+        int fd = tt_process::tt_log_fd_cached();
+        if (fd >= 0 && fd != 2 && write(fd, msg, (size_t)(p - msg)) < 0) {}
         if (write(2, msg, (size_t)(p - msg)) < 0) { /* nothing to do */ }
-        if (getenv("TITANIA_RELAY")) {   /* debugging: where from (not async-signal-safe, but the process ends anyway) */
+        extern int tt_relay_ring_on;
+        if (__atomic_load_n(&tt_relay_ring_on, __ATOMIC_ACQUIRE)) {   /* async-signal-safe relay dump */
             extern void tt_relay_dump(int n);
             tt_module *m = tt_find_module_by_addr((void *)pc);
-            tt_log("__fastfail at %s+%#lx\n", m ? m->name : "?", m ? (unsigned long)((uint8_t *)pc - m->base) : 0ul);
+            char loc[256];
+            size_t lp = 0;
+            lp = crash_append_str(loc, sizeof loc, lp, "__fastfail at ");
+            lp = crash_append_str(loc, sizeof loc, lp, m ? m->name : "?");
+            lp = crash_append_str(loc, sizeof loc, lp, "+0x");
+            lp = crash_append_hex(loc, sizeof loc, lp, m ? (uint64_t)((uint8_t *)pc - m->base) : 0ull);
+            crash_write_line(fd >= 0 ? fd : 2, loc, lp);
             tt_relay_dump(120);
         }
         _exit((int)0xC0000409);
+    }
+    if (vm == 0 && sig == SIGSEGV && si->si_code == SEGV_ACCERR && fiber_guard_open(tt_current(), fault_addr)) {
+        vm = 2; overflow_return = true;
     }
     if (vm == 2 && !overflow_return) tt_stack_zone_open(tt_current());   /* the program's own touch: the zone is the handlers' room */
     DWORD64 rsp = uc->uc_mcontext.gregs[REG_RSP];
@@ -1342,32 +1469,81 @@ static void stackdump_handler(int sig, siginfo_t *si, void *ucv)
     pe_frames(ctx, line, &len, (int)sizeof line);
     tt_log("%s\n", line);
 }
-namespace tt_process { int tt_log_fd(void); }
+static volatile sig_atomic_t fatal_crash_sig;
+static void crash_timeout_handler(int)
+{
+    static const char msg[] = "titania: host crash backtrace timed out, aborting\n";
+    int fd = tt_process::tt_log_fd_cached();
+    if (fd >= 0 && fd != 2 && write(fd, msg, sizeof msg - 1) < 0) {}
+    if (write(2, msg, sizeof msg - 1) < 0) {}
+    _exit(128 + (int)fatal_crash_sig);
+}
 static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc)
 {
-    /* Guard against re-entry (SA_NODEFER is set on fault_handler): if logging itself faults
-     * (e.g. corrupt host heap/state), never recurse infinitely. */
-    if (in_fatal_crash) {
-        static const char msg[] = "titania: fatal signal while logging host crash, aborting\n";
-        int fd = tt_process::tt_log_fd();
-        if (fd >= 0 && fd != 2 && write(fd, msg, sizeof msg - 1) < 0) {}
-        if (write(2, msg, sizeof msg - 1) < 0) {}
-        _exit(128 + sig);
-    }
     in_fatal_crash = 1;
-    DWORD64 pc = (DWORD64)uc->uc_mcontext.gregs[REG_RIP];
-    DWORD64 rsp = (DWORD64)uc->uc_mcontext.gregs[REG_RSP];
+    fatal_crash_sig = sig;
+    int fd = tt_process::tt_log_fd_cached();
+    if (fd < 0) fd = 2;
+    const greg_t *g = uc->uc_mcontext.gregs;
+    DWORD64 pc = (DWORD64)g[REG_RIP];
+    DWORD64 rsp = (DWORD64)g[REG_RSP];
+    /* Phase 1 (strictly async-signal-safe): flush primary crash line, code bytes, registers, and
+     * relay ring BEFORE calling dladdr() or _Unwind_Backtrace() (which acquire _dl_load_lock). */
+    {
+        char buf[512]; size_t p = 0;
+        p = crash_append_str(buf, sizeof buf, p, "fatal signal ");
+        p = crash_append_dec(buf, sizeof buf, p, sig);
+        p = crash_append_str(buf, sizeof buf, p, " in host code at 0x");
+        p = crash_append_hex(buf, sizeof buf, p, pc);
+        p = crash_append_str(buf, sizeof buf, p, " addr=0x");
+        p = crash_append_hex(buf, sizeof buf, p, (uint64_t)(uintptr_t)si->si_addr);
+        p = crash_append_str(buf, sizeof buf, p, " si_code=");
+        p = crash_append_dec(buf, sizeof buf, p, si->si_code);
+        p = crash_append_str(buf, sizeof buf, p, " err=0x");
+        p = crash_append_hex(buf, sizeof buf, p, (uint64_t)g[REG_ERR]);
+        p = crash_append_str(buf, sizeof buf, p, " rsp=0x");
+        p = crash_append_hex(buf, sizeof buf, p, rsp);
+        crash_write_line(fd, buf, p);
+    }
+    size_t w0 = 0, w1 = 0;
+    if (pc >= 0x10000 && tt_seh_safe_read((uintptr_t)pc, &w0, sizeof w0)) {
+        if ((uintptr_t)pc + 8 > (uintptr_t)pc) tt_seh_safe_read((uintptr_t)pc + 8, &w1, sizeof w1);
+        uint8_t b[16]; memcpy(b, &w0, 8); memcpy(b + 8, &w1, 8);
+        char buf[128]; size_t p = crash_append_str(buf, sizeof buf, 0, "  code:");
+        for (int i = 0; i < 16; i++) {
+            p = crash_append_str(buf, sizeof buf, p, " ");
+            p = crash_append_hex2(buf, sizeof buf, p, b[i]);
+        }
+        crash_write_line(fd, buf, p);
+    }
+    {
+        static const struct { const char *name; int reg; } regs[] = {
+            { "rax=0x", REG_RAX }, { " rcx=0x", REG_RCX }, { " rdx=0x", REG_RDX },
+            { " rbx=0x", REG_RBX }, { " rbp=0x", REG_RBP }, { " rsi=0x", REG_RSI },
+            { " rdi=0x", REG_RDI }, { " r8=0x",  REG_R8  }, { " r9=0x",  REG_R9  },
+            { " r10=0x", REG_R10 }, { " r11=0x", REG_R11 },
+        };
+        char buf[512]; size_t p = crash_append_str(buf, sizeof buf, 0, "  regs: ");
+        for (size_t i = 0; i < sizeof regs / sizeof regs[0]; i++) {
+            p = crash_append_str(buf, sizeof buf, p, regs[i].name);
+            p = crash_append_hex(buf, sizeof buf, p, (uint64_t)g[regs[i].reg]);
+        }
+        crash_write_line(fd, buf, p);
+    }
+    { extern void tt_relay_dump(int n); tt_relay_dump(120); }   /* no-op unless relay ring is active */
+    /* Phase 2 (best-effort symbol/backtrace): guard against _dl_load_lock deadlock with a 2s SIGALRM failsafe. */
+    struct sigaction alrm_sa = {}, prev_alrm = {};
+    alrm_sa.sa_handler = crash_timeout_handler;
+    sigemptyset(&alrm_sa.sa_mask);
+    sigaction(SIGALRM, &alrm_sa, &prev_alrm);
+    sigset_t alrm_set; sigemptyset(&alrm_set); sigaddset(&alrm_set, SIGALRM);
+    sigprocmask(SIG_UNBLOCK, &alrm_set, NULL);
+    alarm(2);
     Dl_info di = {};
     if (pc >= 0x10000 && dladdr((void *)pc, &di) && di.dli_fname) {
         const char *fn = strrchr(di.dli_fname, '/'); fn = fn ? fn + 1 : di.dli_fname;
-        tt_log("fatal signal %d in host code at %#llx (%s+%#llx %s) addr=%p si_code=%d err=%#llx rsp=%#llx\n",
-               sig, (unsigned long long)pc, fn, (unsigned long long)(pc - (size_t)di.dli_fbase),
-               di.dli_sname ? di.dli_sname : "?", si->si_addr, si->si_code,
-               (unsigned long long)uc->uc_mcontext.gregs[REG_ERR], (unsigned long long)rsp);
-    } else {
-        tt_log("fatal signal %d in host code at %#llx (addr %p) si_code=%d err=%#llx rsp=%#llx\n",
-               sig, (unsigned long long)pc, si->si_addr, si->si_code,
-               (unsigned long long)uc->uc_mcontext.gregs[REG_ERR], (unsigned long long)rsp);
+        tt_log("  sym: %s+%#llx %s\n", fn, (unsigned long long)(pc - (size_t)di.dli_fbase),
+               di.dli_sname ? di.dli_sname : "?");
     }
     size_t ret;   /* a call through a NULL pointer: the caller is at [rsp] (which may be unreadable) */
     if (pc < 0x10000 && tt_seh_safe_read((uintptr_t)rsp, &ret, sizeof ret)) {
@@ -1379,19 +1555,6 @@ static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc)
         else
             tt_log("  called from %#llx (%s+%#llx)\n", (unsigned long long)ret, m ? m->name : "?", m ? (unsigned long long)(ret - (DWORD64)m->base) : 0ull);
     }
-    size_t w0 = 0, w1 = 0;
-    if (pc >= 0x10000 && tt_seh_safe_read((uintptr_t)pc, &w0, sizeof w0)) {
-        if ((uintptr_t)pc + 8 > (uintptr_t)pc) tt_seh_safe_read((uintptr_t)pc + 8, &w1, sizeof w1);
-        uint8_t b[16]; memcpy(b, &w0, 8); memcpy(b + 8, &w1, 8);
-        tt_log("  code: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
-               b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
-    }
-    const greg_t *g = uc->uc_mcontext.gregs;
-    tt_log("  regs: rax=%#llx rcx=%#llx rdx=%#llx rbx=%#llx rbp=%#llx rsi=%#llx rdi=%#llx r8=%#llx r9=%#llx r10=%#llx r11=%#llx\n",
-           (unsigned long long)g[REG_RAX], (unsigned long long)g[REG_RCX], (unsigned long long)g[REG_RDX],
-           (unsigned long long)g[REG_RBX], (unsigned long long)g[REG_RBP], (unsigned long long)g[REG_RSI],
-           (unsigned long long)g[REG_RDI], (unsigned long long)g[REG_R8], (unsigned long long)g[REG_R9],
-           (unsigned long long)g[REG_R10], (unsigned long long)g[REG_R11]);
     char line[1024]; int len = snprintf(line, sizeof line, "  trace:");
     CONTEXT ctx; ucontext_to_context(uc, &ctx);
     host_walk w = { &ctx, line, &len, (int)sizeof line, 0, false, 0 };
@@ -1404,7 +1567,8 @@ static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc)
     }
     tt_unwind_guard = prev;
     tt_log("%s\n", line);
-    if (getenv("TITANIA_RELAY")) { extern void tt_relay_dump(int n); tt_relay_dump(120); }
+    alarm(0);
+    sigaction(SIGALRM, &prev_alrm, NULL);
 }
 void tt_dump_thread_stacks(void)
 {
@@ -1419,6 +1583,7 @@ void tt_seh_init(void)
     static bool done;
     if (done) return;
     done = true;
+    (void)tt_process::tt_log_fd();
     {
         struct sigaction sd; memset(&sd, 0, sizeof sd);
         sd.sa_sigaction = stackdump_handler; sd.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;   /* not on a stack that may be at its end */

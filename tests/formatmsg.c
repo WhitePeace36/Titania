@@ -272,12 +272,16 @@ static HMODULE load_corrupt_msg_datafile(WCHAR *path_out)
     sec->SizeOfRawData = 0x400;
     sec->PointerToRawData = 0x400;
 
-    /* Resource tree at RVA 0x400: root -> type 11 (RT_MESSAGETABLE) -> name 1 -> 5 lang entries */
+    /* Resource tree at RVA 0x400: root (1 named type "CUSTOM" + 1 ID type 11) -> name 1 -> 5 lang entries */
     BYTE *r = img + 0x400;
     IMAGE_RESOURCE_DIRECTORY *d0 = (IMAGE_RESOURCE_DIRECTORY *)(r + 0x00);
     IMAGE_RESOURCE_DIRECTORY_ENTRY *e0 = (IMAGE_RESOURCE_DIRECTORY_ENTRY *)(d0 + 1);
+    d0->NumberOfNamedEntries = 1;
     d0->NumberOfIdEntries = 1;
-    e0[0].Id = 11; e0[0].OffsetToData = 0x80000000u | 0x20u;
+    e0[0].Name = 0x80000000u | 0xE0u; e0[0].OffsetToData = 0x80000000u | 0xD0u;
+    e0[1].Id = 11; e0[1].OffsetToData = 0x80000000u | 0x20u;
+    static const WORD custom_name[] = { 6, 'C', 'U', 'S', 'T', 'O', 'M' };
+    memcpy(r + 0xE0, custom_name, sizeof custom_name);
 
     IMAGE_RESOURCE_DIRECTORY *d1 = (IMAGE_RESOURCE_DIRECTORY *)(r + 0x20);
     IMAGE_RESOURCE_DIRECTORY_ENTRY *e1 = (IMAGE_RESOURCE_DIRECTORY_ENTRY *)(d1 + 1);
@@ -359,19 +363,34 @@ static void test_rtl_find_message(void)
     CHECK(pFind(self, (ULONG)(uintptr_t)RT_MESSAGETABLE, MAKELANGID(LANG_FRENCH, SUBLANG_FRENCH), 1, &ent) == (LONG)0xC0000204 && ent == sentinel);
     CHECK(pFind(self, (ULONG)(uintptr_t)RT_DIALOG, 0, 1, &ent) == (LONG)0xC000008A && ent == sentinel);
 
-    /* Builtin ntdll / kernel32 / user32 */
-    CHECK(pFind(nt, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0, 0xC0000008u, &ent) == 0 && mre_contains(ent, "invalid HANDLE"));
+    /* Builtin ntdll / kernel32 / user32 (+ L4 UNICODE flag + M3 English sublanguages & upper-bits lang) */
+    CHECK(pFind(nt, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0, 0xC0000008u, &ent) == 0 && (ent->Flags & 1) && mre_contains(ent, "invalid HANDLE"));
+    CHECK(pFind(nt, (ULONG)(uintptr_t)RT_MESSAGETABLE, MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_UK), 0xC0000008u, &ent) == 0 && mre_contains(ent, "invalid HANDLE"));
+    CHECK(pFind(nt, (ULONG)(uintptr_t)RT_MESSAGETABLE, MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_AUS), 0xC0000008u, &ent) == 0 && mre_contains(ent, "invalid HANDLE"));
+    CHECK(pFind(nt, (ULONG)(uintptr_t)RT_MESSAGETABLE, MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_CAN), 0xC0000008u, &ent) == 0 && mre_contains(ent, "invalid HANDLE"));
+    CHECK(pFind(nt, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0x12340409u, 0xC0000008u, &ent) == 0 && mre_contains(ent, "invalid HANDLE"));
+    CHECK(pFind(nt, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0x56780809u, 0xC0000008u, &ent) == 0 && mre_contains(ent, "invalid HANDLE"));
     CHECK(pFind(nt, (ULONG)(uintptr_t)RT_MESSAGETABLE, MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN), 0xC0000008u, &ent) == (LONG)0xC0000204);
     CHECK(pFind(nt, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0, 0xC0FFEE00u, &ent) == (LONG)0xC0000109);
     CHECK(pFind(nt, (ULONG)(uintptr_t)RT_DIALOG, 0, 0xC0000008u, &ent) == (LONG)0xC000008A);
-    CHECK(pFind(k32, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0, ERROR_FILE_NOT_FOUND, &ent) == 0 && mre_contains(ent, "cannot find the file"));
+    CHECK(pFind(k32, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0, ERROR_FILE_NOT_FOUND, &ent) == 0 && (ent->Flags & 1) && mre_contains(ent, "cannot find the file"));
+    CHECK(pFind(k32, (ULONG)(uintptr_t)RT_MESSAGETABLE, MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_UK), ERROR_FILE_NOT_FOUND, &ent) == 0 && mre_contains(ent, "cannot find the file"));
     CHECK(pFind(LoadLibraryA("user32.dll"), (ULONG)(uintptr_t)RT_MESSAGETABLE, 0, 1, &ent) == (LONG)0xC000008A);
+
+    /* M3 sibling: FormatMessageW with non-US English sublanguage (en-GB 0x0809) and upper-bits lang */
+    {
+        WCHAR wbuf[256];
+        CHECK(FormatMessageW(FORMAT_MESSAGE_FROM_HMODULE | FORMAT_MESSAGE_IGNORE_INSERTS, nt, 0xC0000008u, 0x0809u, wbuf, 256, NULL) > 0);
+        CHECK(FormatMessageW(FORMAT_MESSAGE_FROM_HMODULE | FORMAT_MESSAGE_IGNORE_INSERTS, nt, 0xC0000008u, 0x12340809u, wbuf, 256, NULL) > 0);
+        CHECK(FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, ERROR_FILE_NOT_FOUND, 0x0809u, wbuf, 256, NULL) > 0);
+        CHECK(FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, ERROR_FILE_NOT_FOUND, 0x56780C09u, wbuf, 256, NULL) > 0);
+    }
 
     /* NULL / invalid args */
     CHECK(pFind(self, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0, 1, NULL) == (LONG)0xC000000D);
     CHECK(pFind(NULL, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0, 1, &ent) == (LONG)0xC0000089);
 
-    /* Corrupt / truncated RT_MESSAGETABLE in LOAD_LIBRARY_AS_DATAFILE: never crashes or hangs */
+    /* Corrupt / truncated RT_MESSAGETABLE + H2 bogus type >= 0x10000 / bad pointers on named-resource PE */
     WCHAR tmp[MAX_PATH + 32];
     HMODULE bad = load_corrupt_msg_datafile(tmp);
     CHECK(bad != NULL);
@@ -381,6 +400,34 @@ static void test_rtl_find_message(void)
         CHECK(pFind(bad, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0x0402, 2, &ent) == (LONG)0xC0000109);
         CHECK(pFind(bad, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0x0403, 1, &ent) == (LONG)0xC0000109);
         CHECK(pFind(bad, (ULONG)(uintptr_t)RT_MESSAGETABLE, 0x0404, 1, &ent) == (LONG)0xC0000109);
+        /* L4 sibling: FormatMessageW on LOAD_LIBRARY_AS_DATAFILE handle */
+        WCHAR dfbuf[64] = {0};
+        CHECK(FormatMessageW(FORMAT_MESSAGE_FROM_HMODULE | FORMAT_MESSAGE_IGNORE_INSERTS, bad, 7, 0x0405, dfbuf, 64, NULL) > 0 && wcsstr(dfbuf, L"DATAOK") != NULL);
+        /* H2: RtlFindMessage with type >= 0x10000 on PE containing named resource type "CUSTOM" must not SIGSEGV */
+        CHECK(pFind(bad, 0x10000u, 0, 1, &ent) == (LONG)0xC000008A);
+        CHECK(pFind(bad, 0xDEADBEEFu, 0, 1, &ent) == (LONG)0xC000008A);
+        /* H2 sibling: LdrFindResource_U / LdrFindResourceDirectory_U / FindResourceExW / FindResourceA with bogus pointers */
+        typedef struct { ULONG_PTR Type, Name; ULONG Language; } TEST_LDR_RES_INFO;
+        typedef LONG (WINAPI *ldr_find_t)(HMODULE, const TEST_LDR_RES_INFO *, ULONG, void **);
+        ldr_find_t pLdrFind = (ldr_find_t)GetProcAddress(nt, "LdrFindResource_U");
+        ldr_find_t pLdrFindDir = (ldr_find_t)GetProcAddress(nt, "LdrFindResourceDirectory_U");
+        CHECK(pLdrFind != NULL && pLdrFindDir != NULL);
+        if (pLdrFind && pLdrFindDir) {
+            void *out_r = NULL;
+            TEST_LDR_RES_INFO bad_type = { 0x10000u, 1, 0 };
+            TEST_LDR_RES_INFO bad_name = { 11, 0x10000u, 0 };
+            CHECK(pLdrFind(bad, &bad_type, 3, &out_r) == (LONG)0xC0000005);
+            CHECK(pLdrFind(bad, &bad_name, 3, &out_r) == (LONG)0xC0000005);
+            CHECK(pLdrFind(bad, (const TEST_LDR_RES_INFO *)(uintptr_t)0x10000u, 3, &out_r) == (LONG)0xC0000005);
+            CHECK(pLdrFindDir(bad, &bad_type, 1, &out_r) == (LONG)0xC0000005);
+            /* Valid named resource lookup still succeeds */
+            TEST_LDR_RES_INFO good_named = { (ULONG_PTR)L"CUSTOM", 0, 0 };
+            CHECK(pLdrFindDir(bad, &good_named, 1, &out_r) == 0 && out_r != NULL);
+        }
+        SetLastError(0);
+        CHECK(FindResourceExW(bad, (LPCWSTR)(uintptr_t)0x10000u, MAKEINTRESOURCEW(1), 0) == NULL && GetLastError() == ERROR_NOACCESS);
+        SetLastError(0);
+        CHECK(FindResourceA(bad, MAKEINTRESOURCEA(1), (LPCSTR)(uintptr_t)0x10000u) == NULL && GetLastError() == ERROR_NOACCESS);
         FreeLibrary(bad);
         DeleteFileW(tmp);
     }

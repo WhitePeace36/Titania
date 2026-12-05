@@ -2334,8 +2334,9 @@ static bool pp_valid_ustr(const UNICODE_STRING *u)
 static UNICODE_STRING pp_norm_ustr(const UNICODE_STRING *u, USHORT min_max)
 {
     UNICODE_STRING r = *u;
-    if (r.MaximumLength < r.Length)
-        r.MaximumLength = r.Length <= 0xFFFDu ? (USHORT)(r.Length + 2u) : r.Length;
+    if (r.Length > 0xFFFCu) r.Length = 0xFFFCu;
+    USHORT need = r.Length ? (USHORT)(r.Length + sizeof(WCHAR)) : 0;
+    if (r.MaximumLength < need) r.MaximumLength = need;
     if (r.MaximumLength < min_max) r.MaximumLength = min_max;
     return r;
 }
@@ -2387,20 +2388,33 @@ static WINAPI NTSTATUS_ tt_RtlCreateProcessParametersEx(
     const RTL_USER_PROCESS_PARAMETERS *cur_params = tt_peb ? *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters) : nullptr;
 
     WCHAR curdir_buf[MAX_PATH + 2];
+    WCHAR *curdir_dyn = nullptr;
     UNICODE_STRING curdir_src = null_str;
     if (CurrentDirectoryName) {
         curdir_src = *CurrentDirectoryName;
     } else if (cur_params && cur_params->CurrentDirectoryPath.Length && cur_params->CurrentDirectoryPath.Buffer) {
         curdir_src = cur_params->CurrentDirectoryPath;
+        if (!(cur_params->Flags & PP_FLAG_NORMALIZED) && (uintptr_t)curdir_src.Buffer < cur_params->MaximumLength)
+            curdir_src.Buffer = (WCHAR *)((const uint8_t *)cur_params + (uintptr_t)curdir_src.Buffer);
     } else {
         auto get_cwd = (DWORD (WINAPI *)(DWORD, WCHAR *))tt_builtin_lookup("kernel32", "GetCurrentDirectoryW");
         DWORD n = get_cwd ? get_cwd(MAX_PATH, curdir_buf) : 0;
+        WCHAR *buf = nullptr;
         if (n > 0 && n < MAX_PATH) {
-            if (curdir_buf[n - 1] != (WCHAR)'\\') curdir_buf[n++] = (WCHAR)'\\';
-            curdir_buf[n] = 0;
+            buf = curdir_buf;
+        } else if (n >= MAX_PATH && n <= 0x7FFCu) {
+            curdir_dyn = (WCHAR *)malloc((size_t)(n + 2) * sizeof(WCHAR));
+            if (curdir_dyn) {
+                DWORD n2 = get_cwd(n + 1, curdir_dyn);
+                if (n2 > 0 && n2 <= n) { n = n2; buf = curdir_dyn; }
+            }
+        }
+        if (buf && n > 0) {
+            if (buf[n - 1] != (WCHAR)'\\') buf[n++] = (WCHAR)'\\';
+            buf[n] = 0;
             curdir_src.Length = (USHORT)(n * sizeof(WCHAR));
-            curdir_src.MaximumLength = (USHORT)(MAX_PATH * sizeof(WCHAR));
-            curdir_src.Buffer = curdir_buf;
+            curdir_src.MaximumLength = (USHORT)((n + 1) * sizeof(WCHAR));
+            curdir_src.Buffer = buf;
         }
     }
 
@@ -2424,7 +2438,6 @@ static WINAPI NTSTATUS_ tt_RtlCreateProcessParametersEx(
         }
     }
     size_t env_bytes = env_src ? pp_env_bytes(env_src) : 0;
-    size_t env_alloc = pp_round(env_bytes);
 
     size_t size = sizeof(TT_RTL_USER_PROCESS_PARAMETERS)
         + pp_round(u_curdir.MaximumLength)
@@ -2436,14 +2449,24 @@ static WINAPI NTSTATUS_ tt_RtlCreateProcessParametersEx(
         + pp_round(u_shell.MaximumLength)
         + pp_round(u_runtime.MaximumLength);
 
-    auto get_heap = (HANDLE (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetProcessHeap");
-    auto alloc_heap = (void *(WINAPI *)(HANDLE, ULONG, SIZE_T))tt_builtin_lookup("kernel32", "RtlAllocateHeap");
-    void *mem = (get_heap && alloc_heap) ? alloc_heap(get_heap(), 0x00000008u /* HEAP_ZERO_MEMORY */, size + env_alloc) : nullptr;
-    if (!mem) {
+    auto cleanup_tmp = [&]() {
+        free(curdir_dyn);
         if (env_owned) {
             auto free_env = (BOOL (WINAPI *)(WCHAR *))tt_builtin_lookup("kernel32", "FreeEnvironmentStringsW");
             if (free_env) free_env(env_owned);
         }
+    };
+    if (env_bytes > SIZE_MAX - sizeof(void *) || pp_round(env_bytes) > SIZE_MAX - size) {
+        cleanup_tmp();
+        return (NTSTATUS_)0xC0000017u; /* STATUS_NO_MEMORY */
+    }
+    size_t env_alloc = pp_round(env_bytes);
+
+    auto get_heap = (HANDLE (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetProcessHeap");
+    auto alloc_heap = (void *(WINAPI *)(HANDLE, ULONG, SIZE_T))tt_builtin_lookup("kernel32", "RtlAllocateHeap");
+    void *mem = (get_heap && alloc_heap) ? alloc_heap(get_heap(), 0x00000008u /* HEAP_ZERO_MEMORY */, size + env_alloc) : nullptr;
+    if (!mem) {
+        cleanup_tmp();
         return (NTSTATUS_)0xC0000017u; /* STATUS_NO_MEMORY */
     }
 
@@ -2467,10 +2490,7 @@ static WINAPI NTSTATUS_ tt_RtlCreateProcessParametersEx(
         params->Environment = cursor;
         memcpy(cursor, env_src, env_bytes);
     }
-    if (env_owned) {
-        auto free_env = (BOOL (WINAPI *)(WCHAR *))tt_builtin_lookup("kernel32", "FreeEnvironmentStringsW");
-        if (free_env) free_env(env_owned);
-    }
+    cleanup_tmp();
     if (!(flags & PP_FLAG_NORMALIZED)) tt_RtlDeNormalizeProcessParams(params);
     *result = params;
     return ST_SUCCESS;

@@ -91,6 +91,7 @@ bool thread_from_handle_ok(HANDLE h);
 void thread_list_remove(tt_thread *t);
 WINAPI void __attribute__((noreturn)) tt_ExitThread(DWORD code);
 int tt_log_fd(void);
+int tt_log_fd_cached(void);
 extern int bind_delay_ms, create_delay_ms;
 } // namespace tt_process
 using namespace tt_process;

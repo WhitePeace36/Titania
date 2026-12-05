@@ -532,22 +532,32 @@ tt_gpa_entry64:
 /* ntdll!__chkstk (x86-64): RAX = stack frame size to probe before caller's `sub rsp, rax`.
  * Probes every 4096-byte page from caller's RSP down to max(0, RSP - RAX) without modifying
  * memory or RSP, preserving all registers (RAX, RCX, RDX, R8-R11, etc.) and RFLAGS.
- * On a thread stack [TEB.StackLimit, TEB.StackBase), if the target falls below StackLimit,
- * probes down to StackLimit - 4096 first; when Titania's stack_guard is armed, that touch
- * rewrites the return slot to so_magic and we return immediately to raise STATUS_STACK_OVERFLOW
- * instead of probing off into glibc's guard page. */
+ * Faults in [tt___chkstk, tt___chkstk_end) are classified directly by seh.cpp's fault_handler:
+ * PAGE_GUARD (vm == 1) lifts and retries; stack_guard / fiber guard / unmapped faults unwind
+ * the small prologue frame here and raise STATUS_STACK_OVERFLOW / STATUS_ACCESS_VIOLATION at
+ * the caller's return address with all registers restored. */
     .globl tt___chkstk
+    .globl tt___chkstk_p1
+    .globl tt___chkstk_p2
+    .globl tt___chkstk_p3
+    .globl tt___chkstk_u1
+    .globl tt___chkstk_u2
+    .globl tt___chkstk_u3
+    .globl tt___chkstk_end
     .type tt___chkstk, @function
 tt___chkstk:
     .cfi_startproc
     pushfq
     .cfi_adjust_cfa_offset 8
+tt___chkstk_p1:
     pushq %r10
     .cfi_adjust_cfa_offset 8
     .cfi_rel_offset %r10, 0
+tt___chkstk_p2:
     pushq %r11
     .cfi_adjust_cfa_offset 8
     .cfi_rel_offset %r11, 0
+tt___chkstk_p3:
     leaq 32(%rsp), %r11                /* caller's RSP before call */
     movq %r11, %r10
     subq %rax, %r10                    /* target = caller_rsp - rax */
@@ -558,40 +568,6 @@ tt___chkstk:
     andq $-4096, %r10
     cmpq %r11, %r10
     jae 4f                             /* same page (or rax == 0): nothing to probe */
-    cmpq %gs:0x10, %r10                /* target >= TEB.StackLimit? */
-    jae 3f
-    cmpq %gs:0x10, %r11                /* caller_rsp < TEB.StackLimit? (custom/opened stack) */
-    jb 3f
-    cmpq %gs:0x08, %r11                /* caller_rsp >= TEB.StackBase? (custom stack) */
-    jae 3f
-    pushq %rcx
-    .cfi_adjust_cfa_offset 8
-    .cfi_rel_offset %rcx, 0
-    movq 32(%rsp), %rcx                /* original return address */
-    pushq %r10                         /* save real target page */
-    .cfi_adjust_cfa_offset 8
-    movq %gs:0x10, %r10
-    subq $4096, %r10
-    jae 5f
-    xorl %r10d, %r10d
-5:
-    andq $-4096, %r10
-    cmpq %r11, %r10
-    jae 7f
-6:
-    subq $4096, %r11
-    testb $0, (%r11)
-    cmpq %r10, %r11
-    ja 6b
-7:
-    popq %r10
-    .cfi_adjust_cfa_offset -8
-    cmpq 32(%rsp), %rcx                /* did stack_guard arm so_magic on our return slot? */
-    popq %rcx
-    .cfi_adjust_cfa_offset -8
-    jne 4f
-    cmpq %r11, %r10
-    jae 4f
 3:
     subq $4096, %r11
     testb $0, (%r11)
@@ -600,12 +576,18 @@ tt___chkstk:
 4:
     popq %r11
     .cfi_adjust_cfa_offset -8
+    .cfi_restore %r11
+tt___chkstk_u1:
     popq %r10
     .cfi_adjust_cfa_offset -8
+    .cfi_restore %r10
+tt___chkstk_u2:
     popfq
     .cfi_adjust_cfa_offset -8
+tt___chkstk_u3:
     ret
     .cfi_endproc
+tt___chkstk_end:
 #else   /* ======================================================================= i386 */
 /*
  * x86: stdcall entry points that capture their caller's context and continue in C.
@@ -933,127 +915,145 @@ tt_gpa_entry32:
     jmp tt_GetProcAddress
 
 /* ntdll!_chkstk and ntdll!_alloca_probe (i386): EAX = bytes to allocate on the stack.
- * Probes every 4096-byte page from caller's ESP down to max(0, ESP - EAX), subtracts EAX
- * from ESP, preserves EAX/ECX/EDX/EBX/ESI/EDI/EBP and EFLAGS, and returns to caller. */
+ * Probes every 4096-byte page from caller's ESP down to max(0, ESP - EAX), then returns with
+ * ESP = caller_ESP - EAX, preserving EAX, ECX, EDX, EFLAGS, and all callee-saved registers.
+ * Never writes below min(target, S - 16) (for size >= 12, never writes below target at all)
+ * and never reads below ESP.
+ * Faults in [tt__chkstk, tt__chkstk_u1) are classified directly by seh32.cpp's fault_handler:
+ * PAGE_GUARD (vm == 1) lifts and retries; stack_guard / fiber guard / unmapped faults unwind
+ * the prologue frame and raise STATUS_STACK_OVERFLOW / STATUS_ACCESS_VIOLATION at the caller's
+ * return address with all registers restored. */
     .globl tt__alloca_probe
     .type tt__alloca_probe, @function
     .globl tt__chkstk
     .type tt__chkstk, @function
+    .globl tt__chkstk_p1
+    .globl tt__chkstk_p2
+    .globl tt__chkstk_p3
+    .globl tt__chkstk_u1
+    .globl tt__chkstk_end
 tt__alloca_probe:
 tt__chkstk:
     .cfi_startproc
-    pushfl
-    .cfi_adjust_cfa_offset 4
-    pushl %ecx
-    .cfi_adjust_cfa_offset 4
-    .cfi_rel_offset %ecx, 0
-    pushl %edx
+    pushl %edx                         /* [S-8] = old_edx (preserves EFLAGS) */
     .cfi_adjust_cfa_offset 4
     .cfi_rel_offset %edx, 0
-    /* [esp+0]=edx, [esp+4]=ecx, [esp+8]=eflags, [esp+12]=RET; caller ESP (S) = esp+16 */
+tt__chkstk_p1:
+    pushl %ecx                         /* [S-12] = old_ecx (preserves EFLAGS) */
+    .cfi_adjust_cfa_offset 4
+    .cfi_rel_offset %ecx, 0
+tt__chkstk_p2:
+    pushfl                             /* [S-16] = old_efl */
+    .cfi_adjust_cfa_offset 4
+tt__chkstk_p3:
+    /* [esp+0]=eflags, [esp+4]=ecx, [esp+8]=edx, [esp+12]=RET; caller ESP (S) = esp+16 */
     testl %eax, %eax
     jz 9f                              /* size == 0: nothing to probe or adjust */
     leal 16(%esp), %edx                /* edx = S */
     movl %edx, %ecx
     subl %eax, %ecx                    /* ecx = target = S - size */
     jae 1f
-    xorl %ecx, %ecx                    /* underflow: clamp target to 0 */
+    xorl %ecx, %ecx                    /* underflow: clamp target to 0 (probe loop will fault) */
 1:
-    pushl %ecx                         /* save exact target at [esp+0]; RET is now at [esp+16] */
-    .cfi_adjust_cfa_offset 4
     andl $-4096, %edx
     andl $-4096, %ecx
     cmpl %edx, %ecx
     jae 4f                             /* same page: no probe needed */
-    cmpl %fs:0x08, %ecx                /* target >= TEB.StackLimit? */
-    jae 3f
-    cmpl %fs:0x08, %edx                /* S < TEB.StackLimit? */
-    jb 3f
-    cmpl %fs:0x04, %edx                /* S >= TEB.StackBase? */
-    jae 3f
-    /* target < StackLimit on the thread stack: probe to StackLimit - 4096 first and check if
-     * stack_guard armed so_magic on our return slot. */
-    pushl %ebx
-    .cfi_adjust_cfa_offset 4
-    .cfi_rel_offset %ebx, 0
-    movl 20(%esp), %ebx                /* original RET */
-    pushl %ecx                         /* save real target page */
-    .cfi_adjust_cfa_offset 4
-    movl %fs:0x08, %ecx
-    subl $4096, %ecx
-    jae 5f
-    xorl %ecx, %ecx
-5:
-    andl $-4096, %ecx
-    cmpl %edx, %ecx
-    jae 6f
-55:
-    subl $4096, %edx
-    testb $0, (%edx)
-    cmpl %ecx, %edx
-    ja 55b
-6:
-    popl %ecx
-    .cfi_adjust_cfa_offset -4
-    cmpl 20(%esp), %ebx                /* did stack_guard rewrite our return slot to so_magic? */
-    popl %ebx
-    .cfi_adjust_cfa_offset -4
-    jne 8f
-    cmpl %edx, %ecx
-    jae 4f
 3:
     subl $4096, %edx
     testb $0, (%edx)
     cmpl %ecx, %edx
     ja 3b
 4:
-    popl %ecx                          /* ecx = exact target = S - eax */
-    .cfi_adjust_cfa_offset -4
-    cmpl $24, %eax
-    jb 7f
-    /* size >= 24: [target..target+7] is strictly below [S-16..S) and already probed.
-     * Never writes below target, never reads below ESP, preserves EAX/ECX/EDX/EFLAGS. */
-    movl 12(%esp), %edx                /* RET */
-    movl %edx, (%ecx)                  /* [target+0] = RET */
-    movl 4(%esp), %edx                 /* old_ecx */
-    movl %edx, 4(%ecx)                 /* [target+4] = old_ecx */
-    popl %edx
-    .cfi_adjust_cfa_offset -4
-    addl $4, %esp
-    .cfi_adjust_cfa_offset -4
+    /* Recompute exact target = S - eax (if eax > S, loop 3 above already faulted on page 0). */
+    leal 16(%esp), %ecx
+    subl %eax, %ecx
+    cmpl $12, %eax
+    jb 6f
+    /* size >= 12 (target <= S - 12): copy [old_ecx, old_edx, RET] low-to-high to
+     * [target+0, target+4, target+8]. Never writes below target, never reads below ESP. */
     popfl
     .cfi_adjust_cfa_offset -4
+tt__chkstk_u1:
+    movl 0(%esp), %edx                 /* old_ecx */
+    movl %edx, 0(%ecx)
+    movl 4(%esp), %edx                 /* old_edx */
+    movl %edx, 4(%ecx)
+    movl 8(%esp), %edx                 /* RET */
+    movl %edx, 8(%ecx)
     movl %ecx, %esp                    /* esp = target */
-    movl 4(%esp), %ecx                 /* restore ecx */
-    jmp *(%esp)                        /* jump to RET with esp == target */
+    movl 4(%esp), %edx                 /* restore edx */
+    movl 0(%esp), %ecx                 /* restore ecx */
+    jmp *8(%esp)                       /* jump to RET with esp == target */
+6:
+    .cfi_def_cfa_offset 16
+    cmpl $4, %eax
+    jbe 7f
+    cmpl $8, %eax
+    jbe 8f
+    /* 9 <= size <= 11 (target in [S-11, S-9]): stash old_ecx at [S-16], copy [old_edx, RET]
+     * to [target+0, target+4]. Never writes below S - 16, never reads below ESP. */
+    popfl
+    .cfi_adjust_cfa_offset -4
+    leal -4(%esp), %esp                /* esp = S - 16 (preserves EFLAGS) */
+    movl 4(%esp), %edx                 /* old_ecx */
+    movl %edx, 0(%esp)                 /* [S-16] = old_ecx */
+    movl 8(%esp), %edx                 /* old_edx */
+    movl %edx, 0(%ecx)                 /* [target+0] = old_edx */
+    movl 12(%esp), %edx                /* RET */
+    movl %edx, 4(%ecx)                 /* [target+4] = RET */
+    movl %ecx, %edx                    /* edx = target */
+    movl 0(%esp), %ecx                 /* restore ecx from [S-16] */
+    movl %edx, %esp                    /* esp = target */
+    movl 0(%esp), %edx                 /* restore edx */
+    jmp *4(%esp)                       /* jump to RET with esp == target */
 7:
     .cfi_def_cfa_offset 16
-    /* 1 <= size < 24: copy saved frame [S-16..S) down to [target-16..target-4] low-to-high
-     * (dest < src, so no overlap), then restore edx/ecx/eflags and ret (leaves esp == target). */
-    testb $0, -16(%ecx)
-    movl 0(%esp), %edx
-    movl %edx, -16(%ecx)
-    movl 4(%esp), %edx
+    /* 1 <= size <= 4 (target-12 in [S-16, S-13]): copy [old_ecx, old_edx, RET] low-to-high
+     * to [target-12, target-8, target-4], then popl/popl/ret leaves esp == target. */
+    popfl
+    .cfi_adjust_cfa_offset -4
+    movl 0(%esp), %edx                 /* old_ecx */
     movl %edx, -12(%ecx)
-    movl 8(%esp), %edx
+    movl 4(%esp), %edx                 /* old_edx */
     movl %edx, -8(%ecx)
-    movl 12(%esp), %edx
+    movl 8(%esp), %edx                 /* RET */
     movl %edx, -4(%ecx)
-    leal -16(%ecx), %esp
-    jmp 9f
+    leal -12(%ecx), %esp
+    popl %ecx
+    popl %edx
+    ret
 8:
-    .cfi_def_cfa_offset 20
-    addl $4, %esp                      /* discard saved target; return via so_magic with S intact */
+    .cfi_def_cfa_offset 16
+    /* 5 <= size <= 8 (target-4 in [S-12, S-8]): stash old_ecx at [S-16], copy [old_edx, RET]
+     * to [target-4, target+0], then popl %edx leaves esp == target, jmp *0(%esp). */
+    popfl
+    .cfi_adjust_cfa_offset -4
+    leal -4(%esp), %esp                /* esp = S - 16 (preserves EFLAGS) */
+    movl 4(%esp), %edx                 /* old_ecx */
+    movl %edx, 0(%esp)                 /* [S-16] = old_ecx */
+    movl 8(%esp), %edx                 /* old_edx */
+    movl %edx, -4(%ecx)                /* [target-4] = old_edx */
+    movl 12(%esp), %edx                /* RET */
+    movl %edx, 0(%ecx)                 /* [target+0] = RET */
+    leal -4(%ecx), %edx                /* edx = target - 4 */
+    movl 0(%esp), %ecx                 /* restore ecx from [S-16] */
+    movl %edx, %esp                    /* esp = target - 4 */
+    popl %edx                          /* restore edx; esp = target */
+    jmp *0(%esp)                       /* jump to RET with esp == target */
 9:
     .cfi_def_cfa_offset 16
-    popl %edx
+    popfl
     .cfi_adjust_cfa_offset -4
     popl %ecx
     .cfi_adjust_cfa_offset -4
-    popfl
+    .cfi_restore %ecx
+    popl %edx
     .cfi_adjust_cfa_offset -4
+    .cfi_restore %edx
     ret
     .cfi_endproc
+tt__chkstk_end:
 #endif
 
     .section .note.GNU-stack,"",@progbits

@@ -1887,9 +1887,11 @@ static DWORD WINAPI chkstk_worker(void *arg)
     unsigned char *p1 = (unsigned char *)(sp_page - 0x8000);
     unsigned char *p2 = (unsigned char *)(sp_page - 0x12000);
 #ifdef _WIN64
-    void *fns[2] = { (void *)GetProcAddress(nt, "__chkstk"), (void *)GetProcAddress(k32, "__chkstk") };
-    CHECK(fns[0] != NULL && fns[1] != NULL);
-    for (int f = 0; f < 2; f++) {
+    HMODULE kb = GetModuleHandleA("kernelbase.dll");
+    void *fns[3] = { (void *)GetProcAddress(nt, "__chkstk"), (void *)GetProcAddress(k32, "__chkstk"),
+                     kb ? (void *)GetProcAddress(kb, "__chkstk") : NULL };
+    CHECK(fns[0] != NULL && fns[1] != NULL && (!kb || fns[2] != NULL));
+    for (int f = 0; f < 3; f++) {
         if (!fns[f]) continue;
         unsigned long long sizes[] = { 0, 1, 123, 4096, 4104, 0x14000 };
         unsigned long long fls[] = { 0x08d5, 0 };
@@ -1937,7 +1939,7 @@ static DWORD WINAPI chkstk_worker(void *arg)
     CHECK(fns[0] != NULL && fns[1] != NULL);
     for (int f = 0; f < 2; f++) {
         if (!fns[f]) continue;
-        unsigned int sizes[] = { 0, 1, 4, 8, 12, 15, 16, 20, 23, 24, 4096, 0x14000 };
+        unsigned int sizes[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 20, 23, 24, 4096, 0x14000 };
         unsigned int fls[] = { 0x08d5, 0 };
         for (size_t si = 0; si < sizeof sizes / sizeof sizes[0]; si++) {
             for (size_t fi = 0; fi < 2; fi++) {
@@ -1970,32 +1972,95 @@ static DWORD WINAPI chkstk_worker(void *arg)
             }
         }
     }
+    /* L5 (i386): size = 12 near a PAGE_GUARD page boundary must NOT touch target - 16 on the page below */
+    {
+        unsigned char *two = (unsigned char *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(two != NULL);
+        if (two && fns[0]) {
+            DWORD oldp = 0;
+            CHECK(VirtualProtect(two, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
+            void *sp_near = two + 4096 + 24;
+            unsigned int out_eax = 0, out_ecx = 0, out_edx = 0, out_sp = 0;
+            __asm__ __volatile__(
+                "movl %%esp, %%edi\n\t"
+                "movl %5, %%esp\n\t"
+                "movl $12, %%eax\n\t"
+                "movl $0x11223344, %%ecx\n\t"
+                "movl $0x55667788, %%edx\n\t"
+                "call *%4\n\t"
+                "movl %%esp, %3\n\t"
+                "movl %%edi, %%esp\n\t"
+                : "=a"(out_eax), "=c"(out_ecx), "=d"(out_edx), "=r"(out_sp)
+                : "r"(fns[0]), "r"(sp_near)
+                : "edi", "cc", "memory");
+            CHECK(out_eax == 12u && out_ecx == 0x11223344u && out_edx == 0x55667788u);
+            CHECK(out_sp == (unsigned int)(uintptr_t)(two + 4096 + 12));
+            MEMORY_BASIC_INFORMATION gm = {0};
+            CHECK(VirtualQuery(two, &gm, sizeof gm) && (gm.Protect & PAGE_GUARD));
+            VirtualFree(two, 0, MEM_RELEASE);
+        }
+    }
 #endif
     return 0;
 }
 
 static volatile LONG chkstk_so_caught;
+static volatile LONG chkstk_av_caught;
+static volatile DWORD chkstk_last_code;
+static volatile ULONG_PTR chkstk_last_addr;
+static volatile ULONG_PTR chkstk_saved_r1;
+static volatile ULONG_PTR chkstk_saved_r2;
+static volatile ULONG_PTR chkstk_saved_r3;
 static CONTEXT chkstk_so_ctx;
-static void chkstk_so_recover(void) { ExitThread(chkstk_so_caught == 1 ? 0 : 1); }
+static void (*volatile chkstk_so_target)(void);
+static void chkstk_so_recover(void) { ExitThread(0); }
 static LONG CALLBACK chkstk_so_veh(EXCEPTION_POINTERS *ep)
 {
-    if (ep->ExceptionRecord->ExceptionCode != STATUS_STACK_OVERFLOW) return EXCEPTION_CONTINUE_SEARCH;
-    InterlockedIncrement(&chkstk_so_caught);
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code != STATUS_STACK_OVERFLOW && code != STATUS_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    chkstk_last_code = code;
+    chkstk_last_addr = (ULONG_PTR)ep->ExceptionRecord->ExceptionAddress;
+    if (code == STATUS_STACK_OVERFLOW) InterlockedIncrement(&chkstk_so_caught);
+    else InterlockedIncrement(&chkstk_av_caught);
 #ifdef _WIN64
+    chkstk_saved_r1 = ep->ContextRecord->Rax;
+    chkstk_saved_r2 = ep->ContextRecord->R10;
+    chkstk_saved_r3 = ep->ContextRecord->R11;
     ep->ContextRecord->Rsp = (chkstk_so_ctx.Rsp & ~(ULONG_PTR)15) - 8;
-    ep->ContextRecord->Rip = (ULONG_PTR)chkstk_so_recover;
+    ep->ContextRecord->Rip = (ULONG_PTR)chkstk_so_target;
 #else
+    chkstk_saved_r1 = ep->ContextRecord->Eax;
+    chkstk_saved_r2 = ep->ContextRecord->Ecx;
+    chkstk_saved_r3 = ep->ContextRecord->Edx;
     ep->ContextRecord->Esp = (chkstk_so_ctx.Esp & ~(ULONG_PTR)15) - 4;
-    ep->ContextRecord->Eip = (ULONG_PTR)chkstk_so_recover;
+    ep->ContextRecord->Eip = (ULONG_PTR)chkstk_so_target;
 #endif
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
+static void chkstk_second_overflow_stage2(void)
+{
+    /* Second overflow without _resetstkoflw (unarmed stack_guard): must deliver STATUS_ACCESS_VIOLATION, not host SIGSEGV. */
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    chkstk_so_target = chkstk_so_recover;
+#ifdef _WIN64
+    void *fn = (void *)GetProcAddress(nt, "__chkstk");
+    chkstk64_state st; memset(&st, 0, sizeof st); st.fn = fn; st.size = ~0ULL;
+    run_chkstk64(&st);
+#else
+    void *fn = (void *)GetProcAddress(nt, "_chkstk");
+    chkstk32_state st; memset(&st, 0, sizeof st); st.fn = fn; st.size = 0xFFFFFFFFu;
+    run_chkstk32(&st);
+#endif
+    ExitThread(2);
+}
+
 static DWORD WINAPI chkstk_overflow_worker(void *arg)
 {
-    (void)arg;
+    int two_stage = (int)(intptr_t)arg;
     HMODULE nt = GetModuleHandleA("ntdll.dll");
     RtlCaptureContext(&chkstk_so_ctx);
+    chkstk_so_target = two_stage ? chkstk_second_overflow_stage2 : chkstk_so_recover;
 #ifdef _WIN64
     void *fn = (void *)GetProcAddress(nt, "__chkstk");
     if (!fn) return 3;
@@ -2014,6 +2079,83 @@ static DWORD WINAPI chkstk_overflow_worker(void *arg)
     return 2;
 }
 
+/* H1 Case 1: caller RSP/ESP within prologue push depth of TEB.StackLimit. */
+static DWORD WINAPI chkstk_near_limit_worker(void *arg)
+{
+    size_t delta = (size_t)(uintptr_t)arg;
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    RtlCaptureContext(&chkstk_so_ctx);
+    chkstk_so_target = chkstk_so_recover;
+    uintptr_t limit = (uintptr_t)((NT_TIB *)NtCurrentTeb())->StackLimit;
+    uintptr_t near_sp = limit + delta;
+#ifdef _WIN64
+    void *fn = (void *)GetProcAddress(nt, "__chkstk");
+    if (!fn) return 3;
+    __asm__ __volatile__(
+        "movq %0, %%rsp\n\t"
+        "movq $0x2000, %%rax\n\t"
+        "movabs $0xaa11223344556677, %%r10\n\t"
+        "movabs $0xbb8899aabbccddee, %%r11\n\t"
+        "call *%1\n\t"
+        : : "r"(near_sp), "r"(fn) : "rax", "r10", "r11", "memory");
+#else
+    void *fn = (void *)GetProcAddress(nt, "_chkstk");
+    if (!fn) return 3;
+    __asm__ __volatile__(
+        "movl %0, %%esp\n\t"
+        "movl $0x2000, %%eax\n\t"
+        "movl $0x13572468, %%ecx\n\t"
+        "movl $0x24681357, %%edx\n\t"
+        "call *%1\n\t"
+        : : "r"(near_sp), "r"(fn) : "eax", "ecx", "edx", "memory");
+#endif
+    return 2;
+}
+
+/* H1 Case 3a: fiber stack overflow via __chkstk / _chkstk. */
+static void *chkstk_main_fiber;
+static void chkstk_fiber_recover(void) { SwitchToFiber(chkstk_main_fiber); }
+static void WINAPI chkstk_fiber_proc(void *arg)
+{
+    (void)arg;
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    RtlCaptureContext(&chkstk_so_ctx);
+    chkstk_so_target = chkstk_fiber_recover;
+#ifdef _WIN64
+    void *fn = (void *)GetProcAddress(nt, "__chkstk");
+    chkstk64_state st; memset(&st, 0, sizeof st); st.fn = fn; st.size = 0x80000ULL;
+    run_chkstk64(&st);
+#else
+    void *fn = (void *)GetProcAddress(nt, "_chkstk");
+    chkstk32_state st; memset(&st, 0, sizeof st); st.fn = fn; st.size = 0x80000u;
+    run_chkstk32(&st);
+#endif
+    SwitchToFiber(chkstk_main_fiber);
+}
+static DWORD WINAPI chkstk_fiber_worker(void *arg)
+{
+    (void)arg;
+    chkstk_main_fiber = ConvertThreadToFiber(NULL);
+    if (!chkstk_main_fiber) return 3;
+    void *f = CreateFiber(256 * 1024, chkstk_fiber_proc, NULL);
+    if (!f) { ConvertFiberToThread(); return 4; }
+    SwitchToFiber(f);
+    DeleteFiber(f);
+    ConvertFiberToThread();
+    return 0;
+}
+
+/* H1 Case 3b: unregistered JIT caller invoking __chkstk / _chkstk with overflowing size. */
+static void *chkstk_jit_buf;
+static DWORD WINAPI chkstk_jit_worker(void *arg)
+{
+    (void)arg;
+    RtlCaptureContext(&chkstk_so_ctx);
+    chkstk_so_target = chkstk_so_recover;
+    ((void (*)(void))chkstk_jit_buf)();
+    return 2;
+}
+
 static void test_chkstk(void)
 {
     HANDLE th = CreateThread(NULL, 512 * 1024, chkstk_worker, NULL, 0, NULL);
@@ -2022,16 +2164,114 @@ static void test_chkstk(void)
         CHECK(WaitForSingleObject(th, 10000) == WAIT_OBJECT_0);
         CloseHandle(th);
     }
-    /* Underflow/oversized allocation (~0) must raise STATUS_STACK_OVERFLOW cleanly, not crash */
-    chkstk_so_caught = 0;
+    /* L1: RtlCaptureContext must be -norelay (preserves caller RAX/R10/R11/RFLAGS under TITANIA_RELAY=1/count) */
+    {
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        void *rc_fns[2] = { (void *)GetProcAddress(nt, "RtlCaptureContext"), (void *)GetProcAddress(k32, "RtlCaptureContext") };
+        for (int i = 0; i < 2; i++) {
+            if (!rc_fns[i]) continue;
+            CONTEXT c;
+            memset(&c, 0, sizeof c);
+#ifdef _WIN64
+            __asm__ __volatile__(
+                "movq %0, %%rcx\n\t"
+                "movabs $0x123456789abcdef0, %%rax\n\t"
+                "movabs $0x0fedcba987654321, %%r10\n\t"
+                "movabs $0x55aa55aa55aa55aa, %%r11\n\t"
+                "call *%1\n\t"
+                : : "r"(&c), "r"(rc_fns[i])
+                : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "cc", "memory");
+            CHECK(c.Rax == 0x123456789abcdef0ULL && c.R10 == 0x0fedcba987654321ULL && c.R11 == 0x55aa55aa55aa55aaULL);
+#else
+            __asm__ __volatile__(
+                "pushl %0\n\t"
+                "movl $0x12345678, %%eax\n\t"
+                "movl $0x9abcdef0, %%ecx\n\t"
+                "movl $0x55aa33cc, %%edx\n\t"
+                "call *%1\n\t"
+                : : "r"(&c), "r"(rc_fns[i])
+                : "eax", "ecx", "edx", "cc", "memory");
+            CHECK(c.Eax == 0x12345678u && c.Ecx == 0x9abcdef0u && c.Edx == 0x55aa33ccu);
+#endif
+        }
+    }
+    /* Underflow/oversized allocation (~0) + second overflow without _resetstkoflw (unarmed stack_guard -> AV) */
+    chkstk_so_caught = 0; chkstk_av_caught = 0;
     PVOID veh = AddVectoredExceptionHandler(1, chkstk_so_veh);
-    HANDLE th2 = CreateThread(NULL, 512 * 1024, chkstk_overflow_worker, NULL, 0, NULL);
+    HANDLE th2 = CreateThread(NULL, 512 * 1024, chkstk_overflow_worker, (void *)(intptr_t)1, 0, NULL);
     CHECK(th2 != NULL);
     if (th2) {
         DWORD ec = 99;
         CHECK(WaitForSingleObject(th2, 10000) == WAIT_OBJECT_0);
-        CHECK(GetExitCodeThread(th2, &ec) && ec == 0 && chkstk_so_caught == 1);
+        CHECK(GetExitCodeThread(th2, &ec) && ec == 0 && chkstk_so_caught == 1 && chkstk_av_caught == 1);
         CloseHandle(th2);
+    }
+    /* H1 Case 1: caller RSP/ESP within prologue push depth of TEB.StackLimit (depth 0 and depth 1) */
+#ifdef _WIN64
+    size_t deltas[2] = { 8, 16 };
+#else
+    size_t deltas[2] = { 4, 8 };
+#endif
+    for (int d = 0; d < 2; d++) {
+        chkstk_so_caught = 0; chkstk_av_caught = 0; chkstk_saved_r1 = chkstk_saved_r2 = chkstk_saved_r3 = 0;
+        HANDLE thn = CreateThread(NULL, 512 * 1024, chkstk_near_limit_worker, (void *)(uintptr_t)deltas[d], 0, NULL);
+        CHECK(thn != NULL);
+        if (thn) {
+            DWORD ec = 99;
+            CHECK(WaitForSingleObject(thn, 10000) == WAIT_OBJECT_0);
+            CHECK(GetExitCodeThread(thn, &ec) && ec == 0 && chkstk_so_caught == 1 && chkstk_av_caught == 0);
+#ifdef _WIN64
+            CHECK(chkstk_saved_r1 == 0x2000ULL && chkstk_saved_r2 == 0xaa11223344556677ULL && chkstk_saved_r3 == 0xbb8899aabbccddeeULL);
+#else
+            CHECK(chkstk_saved_r1 == 0x2000u && chkstk_saved_r2 == 0x13572468u && chkstk_saved_r3 == 0x24681357u);
+#endif
+            CloseHandle(thn);
+        }
+    }
+    /* H1 Case 3a: fiber stack overflow via __chkstk / _chkstk */
+    chkstk_so_caught = 0; chkstk_av_caught = 0;
+    HANDLE thf = CreateThread(NULL, 512 * 1024, chkstk_fiber_worker, NULL, 0, NULL);
+    CHECK(thf != NULL);
+    if (thf) {
+        DWORD ec = 99;
+        CHECK(WaitForSingleObject(thf, 10000) == WAIT_OBJECT_0);
+        CHECK(GetExitCodeThread(thf, &ec) && ec == 0 && chkstk_so_caught == 1);
+        CloseHandle(thf);
+    }
+    /* H1 Case 3b: unregistered JIT caller overflow via __chkstk / _chkstk */
+    {
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        unsigned char *jit = (unsigned char *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        CHECK(jit != NULL);
+        if (jit) {
+            unsigned char *p = jit;
+#ifdef _WIN64
+            void *fn = (void *)GetProcAddress(nt, "__chkstk");
+            *p++ = 0x48; *p++ = 0xB8; memset(p, 0xFF, 8); p += 8;                 /* movabs $-1, %rax */
+            *p++ = 0x48; *p++ = 0xBA; memcpy(p, &fn, 8); p += 8;                  /* movabs $fn, %rdx */
+            *p++ = 0xFF; *p++ = 0xD2;                                             /* call *%rdx */
+            *p++ = 0xC3;                                                          /* ret */
+#else
+            void *fn = (void *)GetProcAddress(nt, "_chkstk");
+            *p++ = 0xB8; memset(p, 0xFF, 4); p += 4;                              /* mov $-1, %eax */
+            *p++ = 0xBA; memcpy(p, &fn, 4); p += 4;                               /* mov $fn, %edx */
+            *p++ = 0xFF; *p++ = 0xD2;                                             /* call *%edx */
+            *p++ = 0xC3;                                                          /* ret */
+#endif
+            chkstk_jit_buf = jit;
+            chkstk_so_caught = 0; chkstk_av_caught = 0; chkstk_last_addr = 0;
+            HANDLE thj = CreateThread(NULL, 512 * 1024, chkstk_jit_worker, NULL, 0, NULL);
+            CHECK(thj != NULL);
+            if (thj) {
+                DWORD ec = 99;
+                CHECK(WaitForSingleObject(thj, 10000) == WAIT_OBJECT_0);
+                CHECK(GetExitCodeThread(thj, &ec) && ec == 0 && chkstk_so_caught == 1);
+                CHECK(chkstk_last_addr >= (ULONG_PTR)jit && chkstk_last_addr < (ULONG_PTR)p);
+                CloseHandle(thj);
+            }
+            VirtualFree(jit, 0, MEM_RELEASE);
+        }
     }
     if (veh) RemoveVectoredExceptionHandler(veh);
 }
@@ -2142,6 +2382,15 @@ static void test_md5(void)
         pFinal(uctx);
         memcpy(&snap, uctx, sizeof snap);
         CHECK(!memcmp(snap.digest, wexp, 16));
+
+        /* 32-bit i[0] bit-count carry into i[1] */
+        test_md5_ctx carry_ctx;
+        pInit(&carry_ctx);
+        carry_ctx.i[0] = 0xFFFFFF80u;
+        carry_ctx.i[1] = 0;
+        unsigned char zeros32[32] = {0};
+        pUpdate(&carry_ctx, zeros32, 32); /* +256 bits = +0x100 */
+        CHECK(carry_ctx.i[0] == 0x80u && carry_ctx.i[1] == 1u);
     }
 }
 
@@ -2268,14 +2517,74 @@ static void test_process_params(void)
         CHECK(pDestroy(p) == 0);
     }
 
-    /* 3. MaximumLength < Length clamped safely */
+    /* 3. MaximumLength <= Length gets NUL-termination room (M2) */
     USTR tight = { u_img.Length, 0, img_w };
     p = NULL;
     CHECK(pCreateEx(&p, &tight, NULL, NULL, NULL, env_w, NULL, NULL, NULL, NULL, 1) == 0 && p != NULL);
     if (p) {
-        CHECK(p->ImagePathName.Length == u_img.Length && p->ImagePathName.MaximumLength >= u_img.Length);
-        CHECK(!memcmp(p->ImagePathName.Buffer, img_w, u_img.Length));
+        CHECK(p->ImagePathName.Length == u_img.Length && p->ImagePathName.MaximumLength >= u_img.Length + sizeof(WCHAR));
+        CHECK(!wcscmp(p->ImagePathName.Buffer, img_w));
         CHECK(pDestroy(p) == 0);
+    }
+    /* M2a: CurrentDirectory of exact length MAX_PATH (520 bytes) with MaximumLength == 520 must still NUL-terminate */
+    {
+        WCHAR longdir[MAX_PATH + 1];
+        longdir[0] = L'C'; longdir[1] = L':'; longdir[2] = L'\\';
+        for (int i = 3; i < MAX_PATH - 1; i++) longdir[i] = L'a';
+        longdir[MAX_PATH - 1] = L'\\';
+        longdir[MAX_PATH] = 0;
+        USTR u_long = { (USHORT)(MAX_PATH * sizeof(WCHAR)), (USHORT)(MAX_PATH * sizeof(WCHAR)), longdir };
+        p = NULL;
+        CHECK(pCreateEx(&p, &u_img, &u_dll, &u_long, NULL, env_w, NULL, NULL, NULL, NULL, 1) == 0 && p != NULL);
+        if (p) {
+            CHECK(p->CurrentDirectory.DosPath.Length == MAX_PATH * sizeof(WCHAR));
+            CHECK(p->CurrentDirectory.DosPath.MaximumLength >= MAX_PATH * sizeof(WCHAR) + sizeof(WCHAR));
+            CHECK(p->CurrentDirectory.DosPath.Buffer[MAX_PATH] == 0);
+            CHECK(!wcscmp(p->CurrentDirectory.DosPath.Buffer, longdir));
+            CHECK(!wcscmp(p->DllPath.Buffer, dll_w));
+            CHECK(pDestroy(p) == 0);
+        }
+    }
+    /* M2b: CurrentDirectoryName == NULL fallback when process CWD is >= MAX_PATH (dynamic buffer + NUL-terminated) */
+    {
+        WCHAR saved_cwd[512];
+        DWORD saved_n = GetCurrentDirectoryW(512, saved_cwd);
+        WCHAR base[512];
+        DWORD tn = GetTempPathW(512, base);
+        if (saved_n > 0 && saved_n < 512 && tn > 0 && tn < 300) {
+            WCHAR created[8][640];
+            int depth = 0;
+            WCHAR cur[640];
+            wcscpy(cur, base);
+            if (cur[wcslen(cur) - 1] != L'\\') wcscat(cur, L"\\");
+            while (wcslen(cur) < MAX_PATH + 8 && depth < 8) {
+                WCHAR seg[64];
+                swprintf(seg, 64, L"tt_pp_longdir_%d_0123456789abcdef0123456789", depth);
+                wcscat(cur, seg);
+                if (!CreateDirectoryW(cur, NULL) && GetLastError() != ERROR_ALREADY_EXISTS) break;
+                wcscpy(created[depth++], cur);
+                wcscat(cur, L"\\");
+            }
+            if (depth > 0 && wcslen(created[depth - 1]) >= MAX_PATH && SetCurrentDirectoryW(created[depth - 1])) {
+                WCHAR got_cwd[640];
+                DWORD gn = GetCurrentDirectoryW(640, got_cwd);
+                CHECK(gn >= MAX_PATH);
+                p = NULL;
+                CHECK(pCreateEx(&p, &u_img, &u_dll, NULL, NULL, env_w, NULL, NULL, NULL, NULL, 1) == 0 && p != NULL);
+                if (p) {
+                    size_t expect_len = (size_t)gn + (got_cwd[gn - 1] == L'\\' ? 0 : 1);
+                    CHECK(p->CurrentDirectory.DosPath.Length == expect_len * sizeof(WCHAR));
+                    CHECK(p->CurrentDirectory.DosPath.MaximumLength >= p->CurrentDirectory.DosPath.Length + sizeof(WCHAR));
+                    CHECK(p->CurrentDirectory.DosPath.Buffer != NULL && p->CurrentDirectory.DosPath.Buffer[expect_len] == 0);
+                    CHECK(wcsncmp(p->CurrentDirectory.DosPath.Buffer, got_cwd, gn) == 0);
+                    CHECK(p->CurrentDirectory.DosPath.Buffer[expect_len - 1] == L'\\');
+                    CHECK(!wcscmp(p->DllPath.Buffer, dll_w));
+                    CHECK(pDestroy(p) == 0);
+                }
+                SetCurrentDirectoryW(saved_cwd);
+            }
+            for (int d = depth - 1; d >= 0; d--) RemoveDirectoryW(created[d]);
+        }
     }
 
     /* 4. Failure / misuse: NULL out, NULL ImagePathName, bad UNICODE_STRING, NULL destroy/norm */
@@ -2316,6 +2625,16 @@ int main(int argc, char **argv)
         test_chkstk();
         printf(fails ? "NTDLL CHKSTK FAIL\n" : "NTDLL CHKSTK OK\n");
         return fails;
+    }
+    if (argc > 1 && !strcmp(argv[1], "fastfail")) {
+        /* M1 verification: populate relay ring then trigger int 0x29 (__fastfail(7)). */
+        (void)GetVersion();
+#ifdef _WIN64
+        __asm__ __volatile__("movl $7, %%ecx\n\tint $0x29\n\t" : : : "rcx");
+#else
+        __asm__ __volatile__("movl $7, %%ecx\n\tint $0x29\n\t" : : : "ecx");
+#endif
+        return 1;
     }
     test_chkstk();
     test_md5();
