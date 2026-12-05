@@ -823,6 +823,10 @@ check-cc:
 	if [ $$r = 3 ]; then echo "check-cc: $(WINE_I386) has no symbols (stripped), skipped; set WINE_I386 to a Wine build"; exit 0; fi; \
 	[ $$r = 0 ] || { grep '^MISMATCH' $(BUILD)/ccaudit.log || tail -5 $(BUILD)/ccaudit.log; echo "check-cc: failed, see $(BUILD)/ccaudit.log"; exit 1; }
 .PHONY: check-cc
+# audit-guardrails: mechanical regression checks (tools/audit_guardrails.py); passes --obj $(BUILD) on x86_64 when built
+audit-guardrails:
+	python3 -I tools/audit_guardrails.py $(if $(filter x86_64,$(ARCH)),$(if $(wildcard $(BUILD)/sync.o),--obj $(BUILD)))
+.PHONY: audit-guardrails
 check: runtime test-bins check-tlb
 	@r=0; TITANIA_TEST_BUILD=$(BUILD) TITANIA_TEST_JOBS=$(TEST_JOBS) $(if $(TT_QUIET),TITANIA_TEST_QUIET=1 )./tests/run_tests.sh || r=1; \
 	$(MAKE) --no-print-directory check-cc || r=1; exit $$r
