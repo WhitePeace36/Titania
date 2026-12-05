@@ -87,9 +87,9 @@ ULONG pack(const WCHAR *url, const WCHAR *sddl, void *out, ULONG outlen, ULONG *
     BYTE *p_url = base + sizeof(URLACL_SET);
     BYTE *p_sddl = p_url + lu * 2;
     URLACL_SET s = { (WCHAR *)p_url, (WCHAR *)p_sddl };
-    memcpy(base, &s, sizeof s);
-    memcpy(p_url, url, lu * 2);
+    memmove(p_url, url, lu * 2);
     memcpy(p_sddl, sddl, ls * 2);
+    memcpy(base, &s, sizeof s);
     return NO_ERROR;
 }
 } // namespace
@@ -137,11 +137,11 @@ static WINAPI ULONG tt_HttpDeleteServiceConfiguration(HANDLE h, ULONG id, void *
     memcpy(&s, info, sizeof s);
     if (!valid_prefix(s.url)) return ERROR_INVALID_PARAMETER;
     HKEY k = nullptr;
-    LONG err = acl_key(false, KEY_SET_VALUE_ | KEY_QUERY_VALUE_, &k);
+    LONG err = acl_key(false, KEY_SET_VALUE_, &k);
     if (err) return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? ERROR_FILE_NOT_FOUND : (ULONG)err;
     LONG e = adv<delv_t>("RegDeleteValueW")(k, s.url);
     adv<close_t>("RegCloseKey")(k);
-    return e == 0 ? NO_ERROR : (e == ERROR_FILE_NOT_FOUND ? ERROR_FILE_NOT_FOUND : (ULONG)e);
+    return e == 0 ? NO_ERROR : (ULONG)e;
 }
 static WINAPI ULONG tt_HttpQueryServiceConfiguration(HANDLE h, ULONG id, void *in, ULONG inlen, void *out, ULONG outlen, ULONG *ret, void *ov)
 {

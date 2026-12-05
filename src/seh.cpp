@@ -368,6 +368,8 @@ static __thread int ddepth;
  * frame as on Windows, where a machine frame links the callback to it. */
 #define STATUS_UNWIND_CONSOLIDATE_ 0x80000029u
 extern "C" void tt_seh_frames_left(uintptr_t sp);
+extern __thread CONTEXT *tt_ldr_init_host;   /* instrcb.cpp: active LdrInitializeThunk host resume CONTEXT */
+extern WINAPI void tt_instr_ldr_restore_check(const CONTEXT *ctx, uintptr_t sp, uintptr_t cur_sp, uintptr_t lo, uintptr_t hi);
 extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *rec)
 {
     tt_seh_frames_left((uintptr_t)ctx->Rsp);   /* before a consolidated unwind's catch block runs */
@@ -380,6 +382,8 @@ extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *c
         uintptr_t lo = *(uintptr_t *)(teb + TEB_DeallocationStack), hi = *(uintptr_t *)(teb + TEB_StackBase), sp = (uintptr_t)ctx->Rsp;
         if (lo && hi && sp > lo && sp <= hi)
             while (ddepth > 0 && (uintptr_t)dstack_ctx(ddepth - 1) >= lo && (uintptr_t)dstack_ctx(ddepth - 1) < sp) ddepth--;
+        if (__builtin_expect(tt_ldr_init_host != nullptr, 0))
+            tt_instr_ldr_restore_check(ctx, sp, (uintptr_t)__builtin_frame_address(0), lo, hi);
     }
     if (rec && rec->ExceptionCode == STATUS_UNWIND_CONSOLIDATE_ && rec->NumberParameters >= 1) {
         typedef void *(WINAPI *consolidate_t)(EXCEPTION_RECORD *);
@@ -1609,28 +1613,21 @@ static WINAPI void __attribute__((noreturn)) tt_RtlExitUserThread(DWORD code)
  * Programs call it through a direct system call too (syscall.cpp). Bad pointer: STATUS_ACCESS_VIOLATION, as the
  * kernel's probe of the record answers. */
 extern void tt_syscall_pc_set(uintptr_t pc);   /* syscall.cpp: the dispatch selector that goes with the new PC */
-extern __thread CONTEXT *tt_ldr_init_ctx;      /* instrcb.cpp: active LdrInitializeThunk CONTEXT on thread start */
-extern "C" char tt_instr_kiuser_resume[];      /* instrcb.cpp: resume point inside tt_instr_kiuser_call */
+extern WINAPI CONTEXT *tt_instr_ldr_continue(const CONTEXT *ctx, uintptr_t cur_sp, int ddepth);   /* instrcb.cpp */
 extern "C" __attribute__((visibility("hidden"))) WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert);   /* (instrcb.cpp) */
 extern "C" WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert)
 {
     size_t w;
     if (!ctx || !tt_peek_word((const size_t *)ctx, &w) || !tt_peek_word((const size_t *)((const uint8_t *)ctx + sizeof *ctx - 8), &w))
         return (NTSTATUS)0xC0000005;
-    if (__builtin_expect(tt_ldr_init_ctx != nullptr && ctx == tt_ldr_init_ctx, 0)) {
-        tt_ldr_init_ctx = nullptr;
-        if (alert) { typedef NTSTATUS (WINAPI *test_t)(void); if (test_t t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert")) t(); }
-        /* LdrInitializeThunk passed the thread's real initial Rip/Rsp through NtContinue (256b L2); stash any
-         * hook edits in P6Home/P5Home and return to tt_instr_kiuser_call so DLL_THREAD_ATTACH runs next. */
-        ctx->P6Home = ctx->Rip;
-        ctx->P5Home = ctx->Rsp;
-        ctx->Rip = (DWORD64)(uintptr_t)tt_instr_kiuser_resume;
-        ctx->Rsp = (DWORD64)(uintptr_t)ctx;
-        tt_syscall_pc_set((uintptr_t)ctx->Rip);
-        tt_RtlRestoreContext(ctx, NULL);
+    if (__builtin_expect(tt_ldr_init_host != nullptr, 0)) {
+        if (CONTEXT *resume = tt_instr_ldr_continue(ctx, (uintptr_t)__builtin_frame_address(0), ddepth))
+            ctx = resume;
     }
     if (alert) { typedef NTSTATUS (WINAPI *test_t)(void); if (test_t t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert")) t(); }
-    tt_syscall_pc_set((uintptr_t)ctx->Rip);
+    ULONG_PTR pc;
+    memcpy(&pc, (const uint8_t *)ctx + offsetof(CONTEXT, Rip), sizeof pc);
+    tt_syscall_pc_set((uintptr_t)pc);
     tt_RtlRestoreContext(ctx, NULL);
 }
 static CDECL void tt___fastfail(unsigned code) { tt_log("__fastfail(%u)\n", code); tt_exit_process((int)0xC0000409); }

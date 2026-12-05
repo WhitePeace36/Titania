@@ -50,10 +50,79 @@ extern "C" {
 extern char tt_instr_nt_entry[], tt_KiUserApcDispatcher[], tt_LdrInitializeThunk[];
 WINAPI void tt_instr_kiuser_call(void *entry, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, ULONG_PTR *regs);
 }
-/* active LdrInitializeThunk CONTEXT on this thread: read by tt_NtContinue (seh.cpp) so LdrInitializeThunk passes
- * the real initial Rip (RtlUserThreadStart) and Rsp through NtContinue untouched instead of an internal host address */
-__thread CONTEXT *tt_ldr_init_ctx;
-extern "C" __attribute__((visibility("hidden"))) void tt_instr_ldr_ctx_set(void *ctx) { tt_ldr_init_ctx = (CONTEXT *)ctx; }
+/* active LdrInitializeThunk state on this thread: tt_instr_kiuser_call captures an untouched host resume CONTEXT
+ * alongside a clean guest CONTEXT passed to LdrInitializeThunk, so hooks on LdrInitializeThunk or NtContinue can
+ * inspect real Rip/Rsp, edit/copy CONTEXT, or zero Rbp/callee-saved regs/set TF without corrupting the host frame */
+struct ldr_init_state {
+    CONTEXT *guest_ctx;
+    ULONG_PTR *regs;
+    uintptr_t frame_sp;
+};
+__thread CONTEXT *tt_ldr_init_host;
+static __thread ldr_init_state ldr_init;
+void tt_instr_ldr_clear(void)
+{
+    tt_ldr_init_host = nullptr;
+    ldr_init = {};
+}
+extern "C" __attribute__((visibility("hidden"))) void tt_instr_ldr_setup(CONTEXT *guest_ctx, CONTEXT *host_ctx, ULONG_PTR *regs)
+{
+    static_assert(sizeof(CONTEXT) == 0x4d0, "tt_instr_kiuser_call assumes sizeof(CONTEXT) == 0x4d0");
+    host_ctx->EFlags &= ~0x10100u;   /* never trap/RF inside host tt_instr_kiuser_resume */
+    memset(guest_ctx, 0, sizeof *guest_ctx);
+    guest_ctx->ContextFlags = CONTEXT_FULL | CONTEXT_AMD64 | 0x4 | 0x10;
+    guest_ctx->P1Home = guest_ctx->Rcx = regs[0];
+    guest_ctx->P2Home = guest_ctx->Rdx = regs[1];
+    guest_ctx->Rip = regs[2];
+    guest_ctx->Rsp = regs[3];
+    guest_ctx->SegCs = host_ctx->SegCs;
+    guest_ctx->SegDs = host_ctx->SegDs;
+    guest_ctx->SegEs = host_ctx->SegEs;
+    guest_ctx->SegFs = host_ctx->SegFs;
+    guest_ctx->SegGs = host_ctx->SegGs;
+    guest_ctx->SegSs = host_ctx->SegSs;
+    guest_ctx->EFlags = 0x202;
+    guest_ctx->MxCsr = 0x1F80;
+    guest_ctx->FltSave.ControlWord = 0x27F;
+    guest_ctx->FltSave.MxCsr = 0x1F80;
+    ldr_init.guest_ctx = guest_ctx;
+    ldr_init.regs = regs;
+    ldr_init.frame_sp = (uintptr_t)guest_ctx;
+    tt_ldr_init_host = host_ctx;
+}
+extern "C" __attribute__((visibility("hidden"))) CONTEXT *tt_instr_ldr_enter(CONTEXT *ctx)
+{
+    if (tt_ldr_init_host) ldr_init.guest_ctx = ctx;
+    return ctx;
+}
+extern "C" char tt_instr_kiuser_resume[];
+WINAPI CONTEXT *tt_instr_ldr_continue(const CONTEXT *ctx, uintptr_t cur_sp, int ddepth)
+{
+    CONTEXT *host_ctx = tt_ldr_init_host;
+    if (!host_ctx) return nullptr;
+    ULONG_PTR rip, rsp;
+    memcpy(&rip, (const uint8_t *)ctx + offsetof(CONTEXT, Rip), sizeof rip);
+    memcpy(&rsp, (const uint8_t *)ctx + offsetof(CONTEXT, Rsp), sizeof rsp);
+    /* nested APC/exception/local NtContinue inside a hook resumes a frame strictly between cur_sp and frame_sp */
+    bool nested = ddepth > 0
+        || rip == (ULONG_PTR)tt_instr_kiuser_resume
+        || (rsp > cur_sp && rsp < ldr_init.frame_sp);
+    if (ctx != ldr_init.guest_ctx && nested) return nullptr;
+    ULONG_PTR *regs = ldr_init.regs;
+    memcpy(&regs[0], (const uint8_t *)ctx + offsetof(CONTEXT, Rcx), sizeof regs[0]);
+    memcpy(&regs[1], (const uint8_t *)ctx + offsetof(CONTEXT, Rdx), sizeof regs[1]);
+    regs[2] = rip;
+    regs[3] = rsp;
+    tt_instr_ldr_clear();
+    return host_ctx;
+}
+WINAPI void tt_instr_ldr_restore_check(const CONTEXT *ctx, uintptr_t sp, uintptr_t cur_sp, uintptr_t lo, uintptr_t hi)
+{
+    if (!tt_ldr_init_host) return;
+    /* clear active state if RtlRestoreContext bypasses NtContinue or unwinds out of tt_instr_kiuser_call's frame */
+    if (ctx == ldr_init.guest_ctx || !lo || !hi || sp < lo || sp > hi || sp <= cur_sp || sp >= ldr_init.frame_sp)
+        tt_instr_ldr_clear();
+}
 /* tt_instr_nt_entry: the table page's entry for every system call stub while a callback is set. Entered by the stub's
  * jump with the stub caller's registers (eax the number, rcx = r10 rdx r8 r9 the first arguments, the rest at
  * [rsp + 0x28], [rsp] the return address): the stack arguments are copied below an aligned frame (as tt_sud_nt_entry
@@ -120,12 +189,12 @@ __asm__(".pushsection .text\n"
         "    .cfi_endproc\n"
         ".size tt_instr_nt_entry, .-tt_instr_nt_entry\n"
         /* tt_instr_kiuser_call(entry, fn, a1, a2, a3, regs) (ms_abi): a transition to user mode at entry
-         * (KiUserApcDispatcher, LdrInitializeThunk) through the callback. The caller's state is captured into a CONTEXT
-         * on the stack (its P1Home-P4Home a1, a2, a3, fn; its Rcx, Rdx a1, a2; with regs (Rcx, Rdx, Rip, Rsp) its Rip
-         * and Rsp regs[2], regs[3]), the thread goes to the callback (none any more: to entry) with r10 = entry and
-         * rcx = rsp = the CONTEXT; entry ends in NtContinue of that CONTEXT, which comes back here once more (the flag
-         * at [rbp - 8]) and returns to the caller. LdrInitializeThunk keeps the Rip and Rsp it was to go on at in
-         * P6Home and P5Home and puts tt_instr_kiuser_resume back: regs gets Rcx, Rdx and those, what a hook changed. */
+         * (KiUserApcDispatcher, LdrInitializeThunk) through the callback. For APCs (regs == NULL), the caller's state
+         * is captured into a CONTEXT on the stack (P1Home-P4Home a1, a2, a3, fn; Rcx, Rdx a1, a2) and KiUserApcDispatcher
+         * calls NtContinue on it to come back here once more (the flag at [rbp - 8]). For LdrInitializeThunk (regs !=
+         * NULL), the host frame is captured into an untouched host CONTEXT at [rsp + 0x4d0] while a clean initial guest
+         * CONTEXT at [rsp] carries regs (Rcx, Rdx, Rip, Rsp); tt_NtContinue (seh.cpp) copies hook edits to those four
+         * registers into regs and restores the untouched host CONTEXT to resume here. */
         ".globl tt_instr_kiuser_call\n.hidden tt_instr_kiuser_call\n.type tt_instr_kiuser_call,@function\n"
         "tt_instr_kiuser_call:\n"
         "    .cfi_startproc\n"
@@ -142,15 +211,24 @@ __asm__(".pushsection .text\n"
         "    movq %r9, -0x28(%rbp)\n"
         "    movq 0x30(%rbp), %rax\n"            /* a3: [entry rsp + 0x28] */
         "    movq %rax, -0x30(%rbp)\n"
+        "    cmpq $0, 0x38(%rbp)\n"              /* regs: [entry rsp + 0x30] */
+        "    jne 5f\n"
         "    subq $0x4d0, %rsp\n"                /* sizeof (CONTEXT) */
         "    andq $-16, %rsp\n"
         "    movq %rsp, %rcx\n"
-        "    call tt_RtlCaptureContext\n"
+        "    jmp 6f\n"
+        "5:  subq $0x9a0, %rsp\n"                /* guest CONTEXT at rsp, untouched host CONTEXT at rsp + 0x4d0 */
+        "    andq $-16, %rsp\n"
+        "    leaq 0x4d0(%rsp), %rcx\n"
+        "6:  call tt_RtlCaptureContext\n"
         ".globl tt_instr_kiuser_resume\n.hidden tt_instr_kiuser_resume\n"
         "tt_instr_kiuser_resume:\n"             /* the captured Rip */
         "    cmpq $0, -0x08(%rbp)\n"             /* back from NtContinue */
         "    jne 2f\n"
         "    movq $1, -0x08(%rbp)\n"
+        "    movq 0x38(%rbp), %rdx\n"            /* regs: [entry rsp + 0x30] */
+        "    testq %rdx, %rdx\n"
+        "    jnz 3f\n"
         "    movq -0x20(%rbp), %rax\n"
         "    movq %rax, 0x00(%rsp)\n"            /* P1Home */
         "    movq %rax, 0x80(%rsp)\n"            /* Rcx */
@@ -161,34 +239,18 @@ __asm__(".pushsection .text\n"
         "    movq %rax, 0x10(%rsp)\n"            /* P3Home */
         "    movq -0x18(%rbp), %rax\n"
         "    movq %rax, 0x18(%rsp)\n"            /* P4Home */
-        "    movq 0x38(%rbp), %rax\n"            /* regs: [entry rsp + 0x30] */
-        "    testq %rax, %rax\n"
-        "    jz 3f\n"
-        "    movq 0x10(%rax), %r10\n"
-        "    movq %r10, 0xf8(%rsp)\n"           /* Rip */
-        "    movq 0x18(%rax), %r10\n"
-        "    movq %r10, 0x98(%rsp)\n"           /* Rsp */
-        "    movq %rsp, %rdi\n"
-        "    call tt_instr_ldr_ctx_set\n"       /* seh.cpp tt_NtContinue resumes here after hooks see real Rip/Rsp */
-        "3:  movq -0x10(%rbp), %r10\n"
+        "    jmp 4f\n"
+        "3:  movq %rsp, %rdi\n"                  /* guest_ctx */
+        "    leaq 0x4d0(%rsp), %rsi\n"           /* host_ctx */
+        "    call tt_instr_ldr_setup\n"
+        "4:  movq -0x10(%rbp), %r10\n"
         "    movq %rsp, %rcx\n"
         "    movq tt_instr_callback(%rip), %rax\n"
         "    testq %rax, %rax\n"
         "    jz 1f\n"
         "    jmp *%rax\n"
         "1:  jmp *%r10\n"
-        "2:  movq 0x38(%rbp), %rax\n"            /* rsp: the CONTEXT LdrInitializeThunk continued */
-        "    testq %rax, %rax\n"
-        "    jz 4f\n"
-        "    movq 0x80(%rsp), %r10\n"
-        "    movq %r10, 0x00(%rax)\n"           /* Rcx */
-        "    movq 0x88(%rsp), %r10\n"
-        "    movq %r10, 0x08(%rax)\n"           /* Rdx */
-        "    movq 0x28(%rsp), %r10\n"
-        "    movq %r10, 0x10(%rax)\n"           /* P6Home: Rip */
-        "    movq 0x20(%rsp), %r10\n"
-        "    movq %r10, 0x18(%rax)\n"           /* P5Home: Rsp */
-        "4:  movq %rbp, %rsp\n"
+        "2:  movq %rbp, %rsp\n"
         "    popq %rbp\n"
         "    .cfi_def_cfa %rsp, 8\n"
         "    ret\n"
@@ -227,13 +289,17 @@ __asm__(".pushsection .text\n"
         ".size tt_KiUserApcDispatcher, .-tt_KiUserApcDispatcher\n"
         /* ntdll!LdrInitializeThunk(CONTEXT *): the thread's initialisation runs after it (process.cpp); NtContinue of the
          * CONTEXT with its real Rip (RtlUserThreadStart) and Rsp intact so hooks on NtContinue see Windows' values, then
-         * tt_NtContinue (seh.cpp) stashes any hook edits in P6Home/P5Home and resumes tt_instr_kiuser_call. */
+         * tt_NtContinue (seh.cpp) transfers any hook edits to regs and restores the saved host frame. */
         ".globl tt_LdrInitializeThunk\n.hidden tt_LdrInitializeThunk\n.type tt_LdrInitializeThunk,@function\n"
         "tt_LdrInitializeThunk:\n"
         "    .cfi_startproc\n"
         "    .cfi_undefined %rip\n"
         "    cld\n"
-        "    subq $0x20, %rsp\n"                /* Win64 shadow space below CONTEXT, keeping rsp 16-byte aligned */
+        "    subq $0x20, %rsp\n"                /* Win64 shadow space below CONTEXT */
+        "    andq $-16, %rsp\n"                 /* align stack even if a hook entered via call instead of tail jmp */
+        "    movq %rcx, %rdi\n"                 /* update active guest_ctx if a hook forwarded a copy */
+        "    call tt_instr_ldr_enter\n"
+        "    movq %rax, %rcx\n"
         "    xorl %edx, %edx\n"
         "    call *tt_instr_continue(%rip)\n"
         "    ud2\n"
@@ -274,7 +340,7 @@ void tt_instr_apc(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
 void tt_instr_thread_start(ULONG_PTR regs[4])
 {
     tt_instr_kiuser_call((void *)tt_LdrInitializeThunk, NULL, regs[0], regs[1], 0, regs);
-    tt_ldr_init_ctx = nullptr;
+    tt_instr_ldr_clear();
 }
 TT_EXPORTS("ntdll", instrcb, { "KiUserApcDispatcher", (void *)tt_KiUserApcDispatcher },
            { "LdrInitializeThunk", (void *)tt_LdrInitializeThunk })

@@ -24,8 +24,9 @@ typedef NTSTATUS (WINAPI *close_fn)(HANDLE);
 typedef NTSTATUS (WINAPI *qpc_fn)(LARGE_INTEGER *, LARGE_INTEGER *);
 typedef NTSTATUS (WINAPI *cont_fn)(CONTEXT *, BOOLEAN);
 typedef void (WINAPI *cap_fn)(CONTEXT *);
+typedef void (WINAPI *restore_fn)(CONTEXT *, EXCEPTION_RECORD *);
 static sip_fn sip; static qip_fn qip; static yield_fn yield; static close_fn nclose; static qpc_fn nqpc;
-static cont_fn ncontinue; static cap_fn capture;
+static cont_fn ncontinue; static cap_fn capture; static restore_fn restore_ctx;
 static HMODULE nt;
 #define ST_INFO_LENGTH_MISMATCH ((NTSTATUS)0xC0000004)
 #define ST_INVALID_INFO_CLASS ((NTSTATUS)0xC0000003)
@@ -43,6 +44,7 @@ static void resolve(void)
     nqpc = (qpc_fn)GetProcAddress(nt, "NtQueryPerformanceCounter");
     ncontinue = (cont_fn)GetProcAddress(nt, "NtContinue");
     capture = (cap_fn)GetProcAddress(nt, "RtlCaptureContext");
+    restore_ctx = (restore_fn)GetProcAddress(nt, "RtlRestoreContext");
 }
 
 #ifdef _WIN64
@@ -533,6 +535,268 @@ static void test_hooks(void)
     CHECKX(hook_ctx[2].P4Home, apc_fn);
 }
 
+/* Review 311 regression tests (H1, M1, M2, L1):
+ * - TLS callback + implicit PE TLS verify thread_attach_calls (TLS / DLL_THREAD_ATTACH) actually ran;
+ * - H1: LdrInitializeThunk and NtContinue hooks forwarding a STACK COPY or HEAP COPY of CONTEXT (with edited
+ *   Rcx/Rdx/Rip/Rsp) still complete thread initialization and exit cleanly without killing the process;
+ * - M1: NtContinue hook clobbering Rbp, callee-saved regs (Rbx/Rsi/Rdi/R12-R15), and EFlags.TF never crashes
+ *   or corrupts the host frame (tt_instr_kiuser_resume);
+ * - M2: LdrInitializeThunk hook bypassing NtContinue via RtlRestoreContext clears thread-init state so a later
+ *   normal NtContinue on the same thread succeeds cleanly (and ExitThread still exits only that thread);
+ * - Nested user APC inside an LdrInitializeThunk hook is not mistaken for the thread-start NtContinue. */
+static volatile LONG tls_attach_count;
+static __thread DWORD tls_magic = 0x13579BDFu;
+static void NTAPI instr_tls_cb(void *module, DWORD reason, void *reserved)
+{
+    (void)module; (void)reserved;
+    if (reason == DLL_THREAD_ATTACH) InterlockedIncrement(&tls_attach_count);
+}
+static PIMAGE_TLS_CALLBACK instr_tls_entry __attribute__((section(".CRT$XLB"), used)) = (PIMAGE_TLS_CALLBACK)instr_tls_cb;
+
+static void hook_unhook(int which)
+{
+    DWORD old;
+    VirtualProtect(hook_target[which], 12, PAGE_EXECUTE_READWRITE, &old);
+    memcpy(hook_target[which], hook_saved[which], 12);
+    VirtualProtect(hook_target[which], 12, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), hook_target[which], 12);
+}
+
+static volatile LONG tls_magic_ok;
+static DWORD WINAPI start_tls(void *p)
+{
+    if (tls_magic == 0x13579BDFu) InterlockedIncrement(&tls_magic_ok);
+    return (DWORD)(ULONG_PTR)p + 300;
+}
+
+static unsigned char *custom_stack_lo, *custom_stack_hi;
+static volatile LONG custom_sp_ok;
+static DWORD WINAPI start_custom_sp(void *p)
+{
+    volatile unsigned char marker = 0;
+    if (tls_magic == 0x13579BDFu) InterlockedIncrement(&tls_magic_ok);
+    if (&marker >= custom_stack_lo && &marker < custom_stack_hi) InterlockedIncrement(&custom_sp_ok);
+    return (DWORD)(ULONG_PTR)p + 400;
+}
+
+/* H1 + M1 configurable NtContinue hook: supports stack copy, heap copy, Rsp edit, and M1 host-frame clobbering */
+static int cont_copy_mode;   /* 0 = in-place, 1 = stack copy, 2 = heap copy */
+static int cont_clobber_m1;  /* 1 = zero Rbp + clobber callee-saved + set TF; 2 = unmapped Rbp + clobber + TF */
+static ULONG_PTR cont_edit_rsp;
+static CONTEXT *cont_heap_buf;
+static NTSTATUS WINAPI hook_cont_robust(CONTEXT *ctx, BOOLEAN alert)
+{
+    hook_hits[2]++;
+    hook_ctx[2] = *ctx;
+    hook_rsp[2] = (ULONG_PTR)ctx;
+    hook_unhook(2);
+    CONTEXT stack_copy;
+    CONTEXT *target = ctx;
+    if (cont_copy_mode == 1) {
+        stack_copy = *ctx;
+        target = &stack_copy;
+    } else if (cont_copy_mode == 2) {
+        cont_heap_buf = (CONTEXT *)HeapAlloc(GetProcessHeap(), 0, sizeof(CONTEXT));
+        *cont_heap_buf = *ctx;
+        target = cont_heap_buf;
+    }
+    if (hook_edit[0]) target->Rcx = hook_edit[0];
+    if (hook_edit[1]) target->Rdx = hook_edit[1];
+    if (hook_edit[2]) target->Rip = hook_edit[2];
+    if (cont_edit_rsp) target->Rsp = cont_edit_rsp;
+    if (cont_clobber_m1) {
+        target->Rbp = cont_clobber_m1 == 2 ? 0x1000 : 0;
+        target->Rbx = 0xDEAD0001u;
+        target->Rsi = 0xDEAD0002u;
+        target->Rdi = 0xDEAD0003u;
+        target->R12 = 0xDEAD0004u;
+        target->R13 = 0xDEAD0005u;
+        target->R14 = 0xDEAD0006u;
+        target->R15 = 0xDEAD0007u;
+        target->EFlags |= 0x100u;   /* TF: must NOT trap inside host tt_instr_kiuser_resume */
+    }
+    return ((cont_fn)hook_target[2])(target, alert);
+}
+
+/* Trampoline so LdrInitializeThunk C hooks enter with standard Win64 rsp = 8 mod 16 */
+void hook_ldr_tramp(void);
+void (WINAPI *hook_ldr_cb)(CONTEXT *ctx);
+__asm__(".text\n.globl hook_ldr_tramp\nhook_ldr_tramp:\n"
+        "    subq $0x20, %rsp\n"
+        "    call *hook_ldr_cb(%rip)\n"
+        "    ud2\n");
+
+/* H1 + L1: LdrInitializeThunk hook forwarding a stack copy via C call (enters tt_LdrInitializeThunk with rsp = 8 mod 16) */
+static void WINAPI hook_ldr_stack_copy(CONTEXT *ctx)
+{
+    hook_hits[0]++;
+    hook_ctx[0] = *ctx;
+    hook_unhook(0);
+    CONTEXT copy = *ctx;
+    copy.Rcx = (DWORD64)(ULONG_PTR)start_tls;
+    copy.Rdx = 21;
+    copy.Rbp = 0x2000;
+    copy.EFlags |= 0x100u;
+    ((void (WINAPI *)(CONTEXT *))hook_target[0])(&copy);
+}
+
+/* M2: LdrInitializeThunk hook bypassing NtContinue via RtlRestoreContext */
+static volatile LONG bypass_hits;
+static void WINAPI hook_ldr_bypass_rtlrestore(CONTEXT *ctx)
+{
+    InterlockedIncrement(&bypass_hits);
+    hook_unhook(0);
+    restore_ctx(ctx, NULL);
+}
+static volatile LONG bypass_ntcont_resumed;
+static DWORD WINAPI start_after_bypass(void *p)
+{
+    volatile int pass = 0;
+    CONTEXT lc;
+    capture(&lc);
+    if (++pass == 1) {
+        ncontinue(&lc, FALSE);
+        return 0xEE;
+    }
+    if (pass == 2) InterlockedIncrement(&bypass_ntcont_resumed);
+    return (DWORD)(ULONG_PTR)p + 0x50;
+}
+
+/* Nested APC inside LdrInitializeThunk hook (verifies nested NtContinue is not misclassified) */
+static volatile LONG nested_apc_hits;
+static void WINAPI nested_apc_fn(ULONG_PTR a) { if (a == 0x5A) InterlockedIncrement(&nested_apc_hits); }
+static void WINAPI hook_ldr_nested_apc(CONTEXT *ctx)
+{
+    hook_hits[0]++;
+    hook_unhook(0);
+    QueueUserAPC(nested_apc_fn, GetCurrentThread(), 0x5A);
+    SleepEx(0, TRUE);
+    CONTEXT copy = *ctx;
+    copy.Rcx = (DWORD64)(ULONG_PTR)start_tls;
+    copy.Rdx = 44;
+    ((void (WINAPI *)(CONTEXT *))hook_target[0])(&copy);
+}
+
+static volatile LONG unexpected_ss_hits;
+static LONG CALLBACK m1_ss_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
+    InterlockedIncrement(&unexpected_ss_hits);
+    ep->ContextRecord->EFlags &= ~0x100u;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+static void test_hooks_robustness(void)
+{
+    CHECK(set_cb(NULL) == 0);
+    CHECK(restore_ctx != NULL);
+    LONG attach_before;
+
+    /* H1a: NtContinue hook forwarding a STACK COPY of CONTEXT */
+    attach_before = tls_attach_count;
+    tls_magic_ok = 0;
+    cont_copy_mode = 1; cont_clobber_m1 = 0; cont_edit_rsp = 0;
+    hook_edit[0] = (ULONG_PTR)start_tls; hook_edit[1] = 17; hook_edit[2] = 0;
+    CHECK(hook_set(2, "NtContinue", (void (*)(void))hook_cont_robust));
+    CHECKX(hook_run(start_a, 5), 317);
+    CHECK(hook_hits[2] == 1);
+    CHECK(tls_attach_count == attach_before + 1);
+    CHECK(tls_magic_ok == 1);
+    CHECKX(hook_ctx[2].Rbp, 0);   /* clean initial guest CONTEXT */
+
+    /* H1b: NtContinue hook forwarding a STACK COPY with edited Rip (start_c) */
+    attach_before = tls_attach_count;
+    cont_copy_mode = 1; cont_clobber_m1 = 0; cont_edit_rsp = 0;
+    hook_edit[0] = 18; hook_edit[1] = 0; hook_edit[2] = (ULONG_PTR)start_c;
+    CHECK(hook_set(2, "NtContinue", (void (*)(void))hook_cont_robust));
+    CHECKX(hook_run(start_a, 5), 218);
+    CHECK(hook_hits[2] == 1);
+    CHECK(tls_attach_count == attach_before + 1);
+
+    /* H1c: NtContinue hook forwarding a STACK COPY with edited Rsp (custom stack) */
+    custom_stack_lo = (unsigned char *)VirtualAlloc(NULL, 65536, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(custom_stack_lo != NULL);
+    if (custom_stack_lo) {
+        custom_stack_hi = custom_stack_lo + 65536;
+        attach_before = tls_attach_count;
+        tls_magic_ok = 0; custom_sp_ok = 0;
+        cont_copy_mode = 1; cont_clobber_m1 = 0;
+        cont_edit_rsp = (ULONG_PTR)(custom_stack_hi - 0x108);   /* 8 mod 16: Win64 function entry */
+        hook_edit[0] = (ULONG_PTR)start_custom_sp; hook_edit[1] = 19; hook_edit[2] = 0;
+        CHECK(hook_set(2, "NtContinue", (void (*)(void))hook_cont_robust));
+        CHECKX(hook_run(start_a, 5), 419);
+        CHECK(hook_hits[2] == 1);
+        CHECK(tls_attach_count == attach_before + 1);
+        CHECK(tls_magic_ok == 1);
+        CHECK(custom_sp_ok == 1);
+        VirtualFree(custom_stack_lo, 0, MEM_RELEASE);
+    }
+
+    /* H1d: NtContinue hook forwarding a HEAP COPY of CONTEXT */
+    attach_before = tls_attach_count;
+    tls_magic_ok = 0;
+    cont_copy_mode = 2; cont_clobber_m1 = 0; cont_edit_rsp = 0; cont_heap_buf = NULL;
+    hook_edit[0] = (ULONG_PTR)start_tls; hook_edit[1] = 22; hook_edit[2] = 0;
+    CHECK(hook_set(2, "NtContinue", (void (*)(void))hook_cont_robust));
+    CHECKX(hook_run(start_a, 5), 322);
+    CHECK(hook_hits[2] == 1);
+    CHECK(tls_attach_count == attach_before + 1);
+    CHECK(tls_magic_ok == 1);
+    if (cont_heap_buf) { HeapFree(GetProcessHeap(), 0, cont_heap_buf); cont_heap_buf = NULL; }
+
+    /* H1e + L1: LdrInitializeThunk hook forwarding a STACK COPY via C call (rsp = 8 mod 16) */
+    attach_before = tls_attach_count;
+    tls_magic_ok = 0;
+    hook_ldr_cb = hook_ldr_stack_copy;
+    CHECK(hook_set(0, "LdrInitializeThunk", hook_ldr_tramp));
+    CHECKX(hook_run(start_a, 5), 321);
+    CHECK(hook_hits[0] == 1);
+    CHECK(tls_attach_count == attach_before + 1);
+    CHECK(tls_magic_ok == 1);
+
+    /* M1: NtContinue hook clobbering Rbp (0 and unmapped 0x1000), Rbx/Rsi/Rdi/R12-R15, and EFlags.TF */
+    void *vh = AddVectoredExceptionHandler(1, m1_ss_veh);
+    unexpected_ss_hits = 0;
+    for (int mode = 0; mode <= 1; mode++) {   /* 0 = in-place, 1 = stack copy */
+        attach_before = tls_attach_count;
+        tls_magic_ok = 0;
+        cont_copy_mode = mode;
+        cont_clobber_m1 = mode + 1;   /* 1: Rbp = 0; 2: Rbp = 0x1000 */
+        cont_edit_rsp = 0;
+        hook_edit[0] = (ULONG_PTR)start_tls; hook_edit[1] = (ULONG_PTR)(33 + mode); hook_edit[2] = 0;
+        CHECK(hook_set(2, "NtContinue", (void (*)(void))hook_cont_robust));
+        CHECKX(hook_run(start_a, 5), 333 + mode);
+        CHECK(hook_hits[2] == 1);
+        CHECK(tls_attach_count == attach_before + 1);
+        CHECK(tls_magic_ok == 1);
+    }
+    CHECK(unexpected_ss_hits == 0);
+    RemoveVectoredExceptionHandler(vh);
+    cont_copy_mode = 0; cont_clobber_m1 = 0; cont_edit_rsp = 0;
+    memset(hook_edit, 0, sizeof hook_edit);
+
+    /* M2: LdrInitializeThunk hook bypassing NtContinue via RtlRestoreContext, followed by a normal NtContinue */
+    attach_before = tls_attach_count;
+    bypass_hits = 0; bypass_ntcont_resumed = 0;
+    hook_ldr_cb = hook_ldr_bypass_rtlrestore;
+    CHECK(hook_set(0, "LdrInitializeThunk", hook_ldr_tramp));
+    CHECKX(hook_run(start_after_bypass, 5), 0x55);
+    CHECK(bypass_hits == 1);
+    CHECK(bypass_ntcont_resumed == 1);
+    CHECK(tls_attach_count == attach_before);   /* bypassed LdrInitializeThunk skipped DLL_THREAD_ATTACH */
+
+    /* Nested APC inside LdrInitializeThunk hook + stack copy forward */
+    attach_before = tls_attach_count;
+    nested_apc_hits = 0; tls_magic_ok = 0;
+    hook_ldr_cb = hook_ldr_nested_apc;
+    CHECK(hook_set(0, "LdrInitializeThunk", hook_ldr_tramp));
+    CHECKX(hook_run(start_a, 5), 344);
+    CHECK(hook_hits[0] == 1);
+    CHECK(nested_apc_hits == 1);
+    CHECK(tls_attach_count == attach_before + 1);
+    CHECK(tls_magic_ok == 1);
+}
+
 /* a callback that raises an exception inside itself (Disabled set: the exception's transition passes through) */
 static volatile LONG raise_veh_hits;
 static LONG CALLBACK raise_veh(EXCEPTION_POINTERS *ep)
@@ -775,6 +1039,7 @@ int main(int argc, char **argv)
     yield();
     CHECK(cb_count == 0);
     test_hooks();
+    test_hooks_robustness();
     test_other_process();
     test_win32u_instr();
     if (fails) { printf("%d failures\n", fails); return 1; }

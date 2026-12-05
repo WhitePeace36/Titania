@@ -920,15 +920,46 @@ static void *thread_trampoline(void *p)
         st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE);
         if (st != START_KILLED) for (;;) pause();
     }
+    sigjmp_buf jb;
+    DWORD code = 0;
     if (st != START_KILLED) {
-        /* With a context set before it ran, they run below the stack pointer that context was given, as Windows'
-         * thread initialisation runs below the initial context: what the program put on the stack above it (the
-         * arguments of the code it starts the thread at) is still there when that code runs. (Bug: they ran in
-         * the 32 KiB above it, and a DllMain that used enough stack overwrote it.) */
-        if (t->init_ctx) tt_call_at_sp(thread_init_calls, t, (t->init_sp - 1024) & ~(uintptr_t)15);
-        else thread_init_calls(t);
-        st = START_GO;
-        __atomic_compare_exchange_n(&t->resume_futex, &st, START_RUNNING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        t->exit_jmp = &jb;
+        if (!sigsetjmp(jb, 0)) {
+            /* Always run thread initialisation below init_sp (as Windows' LdrInitializeThunk runs below the initial
+             * context's Rsp): preserves anything placed above init_sp on suspended threads and keeps init_sp strictly
+             * above tt_instr_kiuser_call's frame on every thread. */
+            tt_call_at_sp(thread_init_calls, t, (t->init_sp - 1024) & ~(uintptr_t)15);
+            st = START_GO;
+            __atomic_compare_exchange_n(&t->resume_futex, &st, START_RUNNING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+            if (st != START_KILLED) {
+                DWORD (WINAPI *start)(void *) = t->start; void *arg = t->arg;
+                if (const CONTEXT *ic = t->init_ctx) {   /* SetThreadContext before it ran */
+#ifdef __x86_64__
+                    bool moved = ic->Rip != (DWORD64)(uintptr_t)tt_RtlUserThreadStart || ic->Rsp != t->init_sp;
+                    start = (DWORD (WINAPI *)(void *))(uintptr_t)ic->Rcx; arg = (void *)(uintptr_t)ic->Rdx;
+#else
+                    bool moved = ic->Eip != (DWORD)(uintptr_t)tt_RtlUserThreadStart || ic->Esp != t->init_sp;
+                    start = (DWORD (WINAPI *)(void *))(uintptr_t)ic->Eax; arg = (void *)(uintptr_t)ic->Ebx;
+#endif
+                    if (moved) {
+                        /* on the stack this thread was given, a return ends the thread (Windows has no return address there) */
+                        if ((uintptr_t)ic->TT_CTX_SP == t->init_sp) *(void **)t->init_sp = (void *)tt_thread_start_ret;
+                        thread_start_at(ic);
+                    }
+                }
+                code = tt_call_entry(start, arg, TT_ENTRY_THREAD);
+            }
+        } else {
+            extern void tt_syscall_pc_set(uintptr_t pc);
+            tt_syscall_pc_set(0);   /* (selector at BLOCK: DLL_THREAD_DETACH runs the program's code) */
+#ifdef __x86_64__
+            extern void tt_instr_ldr_clear(void);
+            tt_instr_ldr_clear();
+#endif
+            st = START_GO;
+            __atomic_compare_exchange_n(&t->resume_futex, &st, START_RUNNING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+            code = t->exit_code;
+        }
     }
     if (st == START_KILLED) {
         /* to the program it ended when TerminateThread returned (handle signalled with the exit code, no
@@ -945,28 +976,6 @@ static void *thread_trampoline(void *p)
         reap_threads(t);
         return NULL;
     }
-    sigjmp_buf jb;
-    t->exit_jmp = &jb;
-    DWORD code;
-    if (!sigsetjmp(jb, 0)) {
-        DWORD (WINAPI *start)(void *) = t->start; void *arg = t->arg;
-        if (const CONTEXT *ic = t->init_ctx) {   /* SetThreadContext before it ran */
-#ifdef __x86_64__
-            bool moved = ic->Rip != (DWORD64)(uintptr_t)tt_RtlUserThreadStart || ic->Rsp != t->init_sp;
-            start = (DWORD (WINAPI *)(void *))(uintptr_t)ic->Rcx; arg = (void *)(uintptr_t)ic->Rdx;
-#else
-            bool moved = ic->Eip != (DWORD)(uintptr_t)tt_RtlUserThreadStart || ic->Esp != t->init_sp;
-            start = (DWORD (WINAPI *)(void *))(uintptr_t)ic->Eax; arg = (void *)(uintptr_t)ic->Ebx;
-#endif
-            if (moved) {
-                /* on the stack this thread was given, a return ends the thread (Windows has no return address there) */
-                if ((uintptr_t)ic->TT_CTX_SP == t->init_sp) *(void **)t->init_sp = (void *)tt_thread_start_ret;
-                thread_start_at(ic);
-            }
-        }
-        code = tt_call_entry(start, arg, TT_ENTRY_THREAD);
-    }
-    else { extern void tt_syscall_pc_set(uintptr_t pc); tt_syscall_pc_set(0); code = t->exit_code; }   /* (selector at BLOCK: DLL_THREAD_DETACH runs the program's code) */
     t->exit_code = code;
     drop_live(t, code);
     tt_fls_thread_exit(t);

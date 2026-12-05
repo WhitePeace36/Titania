@@ -259,6 +259,7 @@ int exe_matches_runtime(pid_t pid)
 }
 bool peer_is_titania(pid_t pid, int pidfd, bool need_pidfd)
 {
+    if (pid == getpid()) return true;
     int m = exe_matches_runtime(pid);
     if (m < 0) return tt_pidns_id() <= 1;   /* (gone, or no /proc of ours) */
     if (!m) return false;
@@ -645,12 +646,15 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
      * about one window waits 5 s, as the one listener may be busy with another client (failures there say
      * 1460: the window is there, try again). A process we just created may not listen yet: the handle
      * operations retry while it lives. A process setting (HB_VM with m.flags 4: TT_VM_PINFO) asks any pid of a process
-     * handle, host processes too (Toolhelp, OpenProcess): no socket is final there, so is a full backlog (EAGAIN after
-     * the 200 ms send timeout), only a listener not yet listening is retried (200 ms) (H1 of review 248: 5 s each,
-     * minutes for a process walk); its caller falls back to the defaults. Our own child that is just starting is no case
-     * for retries: tt_vm_target waited for its setup (tt_spawn_wait_setup). The answer is waited for as usual (5 s; a
-     * query, m.flags 8: 1 s): a live target's one listener may be busy, and a request it gets late is dropped (review
-     * 248 R-M1: a set was lost); a stopped target is not asked at all (tt_hbroker_pinfo) */
+     * handle, host processes too (Toolhelp, OpenProcess): no socket is final for host processes (0 ms), so is a full
+     * backlog (EAGAIN after the 200 ms send timeout); a newly spawned Titania sibling whose /proc/<pid>/exe matches
+     * ours retries ENOENT up to 2 s while alive and not stopped (sibling CreateProcessAsUserW race before
+     * tt_hbroker_start), and a listener not yet listening (ECONNREFUSED) is retried while not stopped (200 ms for
+     * unknown/host peers, within the 2 s budget for Titania peers) (H1 of review 248: 5 s each, minutes for a process
+     * walk); its caller falls back to the defaults. Our own child that is just starting is no case for retries:
+     * tt_vm_target waited for its setup (tt_spawn_wait_setup). The answer is waited for as usual (5 s; a query,
+     * m.flags 8: 1 s): a live target's one listener may be busy, and a request it gets late is dropped (review 248
+     * R-M1: a set was lost); a stopped target is not asked at all (tt_hbroker_pinfo) */
     bool fast = m.op == HB_VM && (m.flags & 4);
     bool win = m.op == HB_WININFO || m.op == HB_WINPRESENT || m.op == HB_WINMSG || m.op == HB_WINEMBED || m.op == HB_WINASK;
     /* HB_WINASK: a nested embed request waits for it (topic 107): 1 s in all, connecting included (review 107 R-M1) */
@@ -666,7 +670,7 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
             pthread_once(&runtimes_once, runtimes_init);
             titania_peer = exe_matches_runtime(pid) == 1 ? 1 : 0;
         }
-        bool fast_retry = fast && (e == ECONNREFUSED || (e == ENOENT && titania_peer == 1 && !tt_proc_stopped(pid)));
+        bool fast_retry = fast && (e == ECONNREFUSED || (e == ENOENT && titania_peer == 1)) && !tt_proc_stopped(pid);
         int max_tries = (win && (m.flags & 1)) ? 0 : brief ? 100 : (fast && titania_peer == 1) ? 200 : fast ? 20 : 500;
         if ((e != ECONNREFUSED && e != ENOENT && e != EAGAIN) || (win && e == ENOENT) || (fast && !fast_retry) || !tt_proc_alive(pid, start)
             || ++tries > max_tries || (brief && left_ms() <= 10)) {
