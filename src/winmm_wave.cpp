@@ -164,7 +164,7 @@ struct wave_out {
     tt_acm::Format acm;
     std::vector<int16_t> dec;                /* decoded frames of the current header not yet in the endpoint */
     DWORD dec_pos = 0, dec_frames = 0;
-    bool paused = false, quit = false, reset_req = false;
+    bool paused = false, quit = false, reset_req = false, self_close = false;
     DWORD volume = 0xFFFFFFFF;
     IAudioClient_ *client = nullptr;
     IAudioRenderClient_ *render = nullptr;
@@ -174,28 +174,47 @@ struct wave_out {
     DWORD tid = 0;
     HRESULT init_hr = S_OK;
     bool ready = false;
+    unsigned users = 0;   /* handles_lock: in-flight API calls keeping w alive */
+    bool closing = false; /* handles_lock: waveOutClose claimed this handle */
 };
 
 std::mutex handles_lock;
+std::condition_variable handles_idle;
 DWORD device_volume = 0xFFFFFFFF;            /* waveOutSetVolume on the device ID */
 wave_out *handles[64];
-wave_out *from_handle(HANDLE h)
-{
-    std::lock_guard<std::mutex> l(handles_lock);
-    for (auto *w : handles) if (w && (HANDLE)w == h) return w;
-    return nullptr;
-}
+struct WaveOutUse {
+    wave_out *w = nullptr;
+    explicit WaveOutUse(HANDLE h)
+    {
+        std::lock_guard<std::mutex> l(handles_lock);
+        for (auto *x : handles) if (x && (HANDLE)x == h && !x->closing) { w = x; w->users++; break; }
+    }
+    ~WaveOutUse()
+    {
+        if (!w) return;
+        std::lock_guard<std::mutex> l(handles_lock);
+        if (!--w->users && w->closing) handles_idle.notify_all();
+    }
+    WaveOutUse(const WaveOutUse &) = delete;
+    WaveOutUse &operator=(const WaveOutUse &) = delete;
+    wave_out *get() const { return w; }
+};
 
+struct CbInfo { HANDLE h; DWORD type; DWORD_PTR cb, inst; };
+void fire_cb(const CbInfo &c, UINT msg, DWORD_PTR p1)
+{
+    switch (c.type) {
+    case CALLBACK_FUNCTION:
+        if (c.cb) ((void (WINAPI *)(HANDLE, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR))c.cb)(c.h, msg, c.inst, p1, 0);
+        break;
+    case CALLBACK_WINDOW: api<BOOL (WINAPI *)(HANDLE, UINT, WPARAM, LPARAM)>("user32", "PostMessageW")((HANDLE)c.cb, msg, (WPARAM)c.h, (LPARAM)p1); break;
+    case CALLBACK_THREAD: api<BOOL (WINAPI *)(DWORD, UINT, WPARAM, LPARAM)>("user32", "PostThreadMessageW")((DWORD)c.cb, msg, (WPARAM)c.h, (LPARAM)p1); break;
+    case CALLBACK_EVENT: api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")((HANDLE)c.cb); break;
+    }
+}
 void callback(wave_out *w, UINT msg, DWORD_PTR p1)
 {
-    switch (w->cb_type) {
-    case CALLBACK_FUNCTION:
-        if (w->cb) ((void (WINAPI *)(HANDLE, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR))w->cb)((HANDLE)w, msg, w->inst, p1, 0);
-        break;
-    case CALLBACK_WINDOW: api<BOOL (WINAPI *)(HANDLE, UINT, WPARAM, LPARAM)>("user32", "PostMessageW")((HANDLE)w->cb, msg, (WPARAM)w, (LPARAM)p1); break;
-    case CALLBACK_THREAD: api<BOOL (WINAPI *)(DWORD, UINT, WPARAM, LPARAM)>("user32", "PostThreadMessageW")((DWORD)w->cb, msg, (WPARAM)w, (LPARAM)p1); break;
-    case CALLBACK_EVENT: api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")((HANDLE)w->cb); break;
-    }
+    fire_cb({ (HANDLE)w, w->cb_type, w->cb, w->inst }, msg, p1);
 }
 
 /* the format handed to WASAPI: the application's, completed the way Windows' wave mapper does it
@@ -372,7 +391,7 @@ DWORD WINAPI worker(void *arg)
 {
     wave_out *w = (wave_out *)arg;
     tt_mmcss_scope mmcss("Audio");
-    api<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 0 /* COINIT_MULTITHREADED */);
+    HRESULT co_hr = api<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 0 /* COINIT_MULTITHREADED */);
     IMMDevice_ *dev = get_dev(eRender_, w->dev);
     HRESULT hr = dev ? dev->Activate(IID_IAudioClient_, 1, nullptr, (void **)&w->client) : E_FAIL;
     if (hr == S_OK) hr = w->client->Initialize(0 /* SHARED */, 0x40000 /* EVENTCALLBACK */, 1000000 /* 100 ms */, 0, (const WAVEFORMATEX_ *)&w->wfx, nullptr);
@@ -381,13 +400,21 @@ DWORD WINAPI worker(void *arg)
     if (hr == S_OK) hr = w->client->GetService(IID_IAudioRenderClient_, (void **)&w->render);
     if (hr == S_OK) w->client->GetService(IID_ISimpleAudioVolume_, (void **)&w->simple);
     if (dev) dev->Release();
+    if (hr != S_OK) {
+        if (w->simple) { w->simple->Release(); w->simple = nullptr; }
+        if (w->render) { w->render->Release(); w->render = nullptr; }
+        if (w->client) { w->client->Release(); w->client = nullptr; }
+    }
     {
         std::lock_guard<std::mutex> l(w->lock);
         w->init_hr = hr;
         w->ready = true;
     }
     w->cv.notify_all();
-    if (hr != S_OK) return 1;
+    if (hr != S_OK) {
+        if (co_hr == S_OK || co_hr == S_FALSE) api<void (WINAPI *)()>("ole32", "CoUninitialize")();
+        return 1;
+    }
     w->client->Start();
     auto wait = api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
     std::vector<WAVEHDR_ *> done;
@@ -402,9 +429,18 @@ DWORD WINAPI worker(void *arg)
         done.clear();
     }
     w->client->Stop();
-    if (w->simple) w->simple->Release();
-    if (w->render) w->render->Release();
+    if (w->simple) { w->simple->Release(); w->simple = nullptr; }
+    if (w->render) { w->render->Release(); w->render = nullptr; }
     w->client->Release();
+    w->client = nullptr;
+    if (co_hr == S_OK || co_hr == S_FALSE) api<void (WINAPI *)()>("ole32", "CoUninitialize")();
+    if (w->self_close) {
+        callback(w, WOM_CLOSE, 0);
+        auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+        close_h(w->thread); close_h(w->event);
+        tt::kill_magic(w->magic);
+        delete w;
+    }
     return 0;
 }
 
@@ -454,7 +490,7 @@ template <class C> MMRESULT error_text(MMRESULT e, C *buf, UINT n)
 static WINAPI UINT tt_waveOutGetNumDevs(void) { return num_devs(eRender_); }
 static WINAPI MMRESULT tt_waveOutGetDevCapsW(UINT_PTR id, WAVEOUTCAPSW_ *caps, UINT size)
 {
-    if (wave_out *w = from_handle((HANDLE)id)) id = w->dev;                            /* a handle stands for its device */
+    { WaveOutUse u((HANDLE)id); if (wave_out *w = u.get()) id = w->dev; }               /* a handle stands for its device */
     if ((UINT)id != WAVE_MAPPER && (UINT)id >= num_devs(eRender_)) return MMSYSERR_BADDEVICEID;
     if (!caps) return MMSYSERR_INVALPARAM;
     WAVEOUTCAPSW_ c = {};
@@ -507,25 +543,31 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
         wasapi_format(&pcm, &w->wfx);
     } else wasapi_format(fmt, &w->wfx);
     w->cb_type = type; w->cb = cb; w->inst = inst;
+    auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
     w->event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
-    w->thread = api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, worker, w, 0, &w->tid);
+    w->thread = w->event ? api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, worker, w, 0, &w->tid) : nullptr;
+    if (!w->thread) {
+        if (w->event) close_h(w->event);
+        delete w;
+        return MMSYSERR_NOMEM;
+    }
     {
         std::unique_lock<std::mutex> l(w->lock);
         w->cv.wait(l, [&] { return w->ready; });
     }
-    auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-    if (w->init_hr != S_OK) {
-        api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(w->thread, 5000);
+    bool placed = false;
+    if (w->init_hr == S_OK) {
+        std::lock_guard<std::mutex> l(handles_lock);
+        for (auto &slot : handles) if (!slot) { slot = w; placed = true; break; }
+    }
+    if (!placed) {
+        MMRESULT r = w->init_hr == S_OK ? MMSYSERR_ALLOCATED : MMSYSERR_NODRIVER;
+        { std::lock_guard<std::mutex> l(w->lock); w->quit = true; }
+        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(w->event);
+        api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(w->thread, 0xFFFFFFFF);
         close_h(w->thread); close_h(w->event);
         delete w;
-        return MMSYSERR_NODRIVER;
-    }
-    {
-        std::lock_guard<std::mutex> l(handles_lock);
-        bool placed = false;
-        for (auto &slot : handles) if (!slot) { slot = w; placed = true; break; }
-        if (!placed) { std::lock_guard<std::mutex> l2(w->lock); w->quit = true; }
-        if (!placed) return MMSYSERR_ALLOCATED;
+        return r;
     }
     *out = (HANDLE)w;
     callback(w, WOM_OPEN, 0);
@@ -533,19 +575,32 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
 }
 static WINAPI MMRESULT tt_waveOutClose(HANDLE h)
 {
-    wave_out *w = from_handle(h);
-    if (!w) return MMSYSERR_INVALHANDLE;
+    wave_out *w = nullptr;
+    {
+        std::unique_lock<std::mutex> l(handles_lock);
+        for (auto *x : handles) if (x && (HANDLE)x == h && !x->closing) { w = x; w->closing = true; break; }
+        if (!w) return MMSYSERR_INVALHANDLE;
+        handles_idle.wait(l, [w] { return w->users == 0; });
+    }
+    bool self = api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == w->tid;
+    bool busy = false;
     {
         std::lock_guard<std::mutex> l(w->lock);
-        if (!w->queue.empty()) return WAVERR_STILLPLAYING;
-        w->quit = true;
+        if (!w->queue.empty()) busy = true;
+        else { w->quit = true; if (self) w->self_close = true; }
     }
-    api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(w->event);
-    api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(w->thread, 5000);
+    if (busy) {
+        std::lock_guard<std::mutex> l(handles_lock);
+        w->closing = false;
+        return WAVERR_STILLPLAYING;
+    }
     {
         std::lock_guard<std::mutex> l(handles_lock);
-        for (auto &slot : handles) if (slot == w) slot = nullptr;
+        for (auto &slot : handles) if (slot == w) { slot = nullptr; break; }
     }
+    api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(w->event);
+    if (self) return MMSYSERR_NOERROR;
+    api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(w->thread, 0xFFFFFFFF);
     callback(w, WOM_CLOSE, 0);
     auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
     close_h(w->thread); close_h(w->event);
@@ -555,21 +610,22 @@ static WINAPI MMRESULT tt_waveOutClose(HANDLE h)
 }
 static WINAPI MMRESULT tt_waveOutPrepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT size)
 {
-    wave_out *w = from_handle(h);
-    if (MMRESULT r = check_hdr(w, hdr, size)) return r;
+    WaveOutUse u(h);
+    if (MMRESULT r = check_hdr(u.get(), hdr, size)) return r;
     return prepare(hdr);
 }
 static WINAPI MMRESULT tt_waveOutUnprepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT size)
 {
-    wave_out *w = from_handle(h);
-    if (MMRESULT r = check_hdr(w, hdr, size)) return r;
+    WaveOutUse u(h);
+    if (MMRESULT r = check_hdr(u.get(), hdr, size)) return r;
     if (hdr->dwFlags & WHDR_INQUEUE) return WAVERR_STILLPLAYING;
     hdr->dwFlags &= ~WHDR_PREPARED;
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_waveOutWrite(HANDLE h, WAVEHDR_ *hdr, UINT size)
 {
-    wave_out *w = from_handle(h);
+    WaveOutUse u(h);
+    wave_out *w = u.get();
     if (MMRESULT r = check_hdr(w, hdr, size)) return r;
     if (!(hdr->dwFlags & WHDR_PREPARED)) return WAVERR_UNPREPARED;
     if (hdr->dwFlags & WHDR_INQUEUE) return WAVERR_STILLPLAYING;
@@ -584,7 +640,8 @@ static WINAPI MMRESULT tt_waveOutWrite(HANDLE h, WAVEHDR_ *hdr, UINT size)
 }
 static WINAPI MMRESULT tt_waveOutPause(HANDLE h)
 {
-    wave_out *w = from_handle(h);
+    WaveOutUse u(h);
+    wave_out *w = u.get();
     if (!w) return MMSYSERR_INVALHANDLE;
     std::lock_guard<std::mutex> l(w->lock);
     if (!w->paused) { w->paused = true; w->client->Stop(); }
@@ -592,7 +649,8 @@ static WINAPI MMRESULT tt_waveOutPause(HANDLE h)
 }
 static WINAPI MMRESULT tt_waveOutRestart(HANDLE h)
 {
-    wave_out *w = from_handle(h);
+    WaveOutUse u(h);
+    wave_out *w = u.get();
     if (!w) return MMSYSERR_INVALHANDLE;
     std::lock_guard<std::mutex> l(w->lock);
     if (w->paused) { w->paused = false; w->client->Start(); }
@@ -601,10 +659,13 @@ static WINAPI MMRESULT tt_waveOutRestart(HANDLE h)
 /* stop, return every queued header (WHDR_DONE, WOM_DONE) and set the position back to 0 */
 static WINAPI MMRESULT tt_waveOutReset(HANDLE h)
 {
-    wave_out *w = from_handle(h);
-    if (!w) return MMSYSERR_INVALHANDLE;
     std::vector<WAVEHDR_ *> done;
+    CbInfo cb;
     {
+        WaveOutUse u(h);
+        wave_out *w = u.get();
+        if (!w) return MMSYSERR_INVALHANDLE;
+        cb = { (HANDLE)w, w->cb_type, w->cb, w->inst };
         std::lock_guard<std::mutex> l(w->lock);
         w->client->Stop();
         w->client->Reset();
@@ -615,12 +676,13 @@ static WINAPI MMRESULT tt_waveOutReset(HANDLE h)
         w->paused = false;
         w->client->Start();
     }
-    for (auto *hd : done) callback(w, WOM_DONE, (DWORD_PTR)hd);
+    for (auto *hd : done) fire_cb(cb, WOM_DONE, (DWORD_PTR)hd);
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_waveOutBreakLoop(HANDLE h)
 {
-    wave_out *w = from_handle(h);
+    WaveOutUse u(h);
+    wave_out *w = u.get();
     if (!w) return MMSYSERR_INVALHANDLE;
     std::lock_guard<std::mutex> l(w->lock);
     if (w->loop_start != (size_t)-1) w->break_loop = true;
@@ -628,7 +690,8 @@ static WINAPI MMRESULT tt_waveOutBreakLoop(HANDLE h)
 }
 static WINAPI MMRESULT tt_waveOutGetPosition(HANDLE h, MMTIME_ *t, UINT size)
 {
-    wave_out *w = from_handle(h);
+    WaveOutUse u(h);
+    wave_out *w = u.get();
     if (!w) return MMSYSERR_INVALHANDLE;
     if (!t) return MMSYSERR_INVALPARAM;
     if (size < sizeof(MMTIME_)) return MMSYSERR_ERROR;
@@ -647,15 +710,18 @@ static WINAPI MMRESULT tt_waveOutGetVolume(HANDLE h, DWORD *vol)
 {
     if (!vol) return MMSYSERR_INVALPARAM;
     if ((ULONG_PTR)h == 0 || (ULONG_PTR)h == WAVE_MAPPER) { *vol = device_volume; return MMSYSERR_NOERROR; }
-    wave_out *w = from_handle(h);
+    WaveOutUse u(h);
+    wave_out *w = u.get();
     if (!w) return MMSYSERR_INVALHANDLE;
+    std::lock_guard<std::mutex> l(w->lock);
     *vol = w->volume;
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_waveOutSetVolume(HANDLE h, DWORD vol)
 {
     if ((ULONG_PTR)h == 0 || (ULONG_PTR)h == WAVE_MAPPER) { device_volume = vol; return MMSYSERR_NOERROR; }
-    wave_out *w = from_handle(h);
+    WaveOutUse u(h);
+    wave_out *w = u.get();
     if (!w) return MMSYSERR_INVALHANDLE;
     std::lock_guard<std::mutex> l(w->lock);
     w->volume = vol;
@@ -667,7 +733,8 @@ static WINAPI MMRESULT tt_waveOutSetVolume(HANDLE h, DWORD vol)
  * device's ID) */
 static WINAPI MMRESULT tt_waveOutGetID(HANDLE h, UINT *id)
 {
-    wave_out *w = from_handle(h);
+    WaveOutUse u(h);
+    wave_out *w = u.get();
     if (!w) return MMSYSERR_INVALHANDLE;
     if (!id) return MMSYSERR_INVALPARAM;
     *id = w->dev;
@@ -715,16 +782,19 @@ MMRESULT dev_message(int flow, UINT dev, UINT m, DWORD_PTR a, DWORD_PTR b)
     }
     return MMSYSERR_NOTSUPPORTED;
 }
-static WINAPI MMRESULT tt_waveOutGetPitch(HANDLE h, DWORD *p) { (void)p; return from_handle(h) ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
-static WINAPI MMRESULT tt_waveOutSetPitch(HANDLE h, DWORD p) { (void)p; return from_handle(h) ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
-static WINAPI MMRESULT tt_waveOutGetPlaybackRate(HANDLE h, DWORD *p) { (void)p; return from_handle(h) ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
-static WINAPI MMRESULT tt_waveOutSetPlaybackRate(HANDLE h, DWORD p) { (void)p; return from_handle(h) ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
+static WINAPI MMRESULT tt_waveOutGetPitch(HANDLE h, DWORD *p) { (void)p; return WaveOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
+static WINAPI MMRESULT tt_waveOutSetPitch(HANDLE h, DWORD p) { (void)p; return WaveOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
+static WINAPI MMRESULT tt_waveOutGetPlaybackRate(HANDLE h, DWORD *p) { (void)p; return WaveOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
+static WINAPI MMRESULT tt_waveOutSetPlaybackRate(HANDLE h, DWORD p) { (void)p; return WaveOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
 static WINAPI MMRESULT tt_waveOutMessage(HANDLE h, UINT m, DWORD_PTR a, DWORD_PTR b)
 {
     UINT dev;
-    if (wave_out *w = from_handle(h)) dev = w->dev;
-    else if ((UINT)(ULONG_PTR)h == WAVE_MAPPER || (ULONG_PTR)h < num_devs(eRender_)) dev = (UINT)(ULONG_PTR)h;
-    else return MMSYSERR_INVALHANDLE;
+    bool got = false;
+    { WaveOutUse u(h); if (wave_out *w = u.get()) { dev = w->dev; got = true; } }
+    if (!got) {
+        if ((UINT)(ULONG_PTR)h == WAVE_MAPPER || (ULONG_PTR)h < num_devs(eRender_)) dev = (UINT)(ULONG_PTR)h;
+        else return MMSYSERR_INVALHANDLE;
+    }
     return dev_message(eRender_, dev, m, a, b);
 }
 static WINAPI MMRESULT tt_waveOutGetErrorTextW(MMRESULT e, WCHAR *b, UINT n) { return error_text(e, b, n); }
@@ -746,30 +816,37 @@ struct wave_in {
     std::condition_variable cv;
     std::deque<WAVEHDR_ *> queue;  /* added, not yet returned (WHDR_INQUEUE), filled in order */
     uint64_t bytes = 0;            /* recorded since the last reset (waveInGetPosition) */
-    bool started = false, quit = false;
+    bool started = false, quit = false, self_close = false;
     IAudioClient_ *client = nullptr;
     IAudioCaptureClient_ *capture = nullptr;
     HANDLE thread = nullptr, event = nullptr;
+    DWORD tid = 0;
     HRESULT init_hr = S_OK;
     bool ready = false;
+    unsigned users = 0;
+    bool closing = false;
 };
 wave_in *in_handles[64];
-wave_in *in_from_handle(HANDLE h)
-{
-    std::lock_guard<std::mutex> l(handles_lock);
-    for (auto *w : in_handles) if (w && (HANDLE)w == h) return w;
-    return nullptr;
-}
+struct WaveInUse {
+    wave_in *w = nullptr;
+    explicit WaveInUse(HANDLE h)
+    {
+        std::lock_guard<std::mutex> l(handles_lock);
+        for (auto *x : in_handles) if (x && (HANDLE)x == h && !x->closing) { w = x; w->users++; break; }
+    }
+    ~WaveInUse()
+    {
+        if (!w) return;
+        std::lock_guard<std::mutex> l(handles_lock);
+        if (!--w->users && w->closing) handles_idle.notify_all();
+    }
+    WaveInUse(const WaveInUse &) = delete;
+    WaveInUse &operator=(const WaveInUse &) = delete;
+    wave_in *get() const { return w; }
+};
 void in_callback(wave_in *w, UINT msg, DWORD_PTR p1)
 {
-    switch (w->cb_type) {
-    case CALLBACK_FUNCTION:
-        if (w->cb) ((void (WINAPI *)(HANDLE, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR))w->cb)((HANDLE)w, msg, w->inst, p1, 0);
-        break;
-    case CALLBACK_WINDOW: api<BOOL (WINAPI *)(HANDLE, UINT, WPARAM, LPARAM)>("user32", "PostMessageW")((HANDLE)w->cb, msg, (WPARAM)w, (LPARAM)p1); break;
-    case CALLBACK_THREAD: api<BOOL (WINAPI *)(DWORD, UINT, WPARAM, LPARAM)>("user32", "PostThreadMessageW")((DWORD)w->cb, msg, (WPARAM)w, (LPARAM)p1); break;
-    case CALLBACK_EVENT: api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")((HANDLE)w->cb); break;
-    }
+    fire_cb({ (HANDLE)w, w->cb_type, w->cb, w->inst }, msg, p1);
 }
 void in_complete(WAVEHDR_ *h, std::vector<WAVEHDR_ *> &done)
 {
@@ -813,20 +890,27 @@ DWORD WINAPI in_worker(void *arg)
 {
     wave_in *w = (wave_in *)arg;
     tt_mmcss_scope mmcss("Capture");
-    api<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 0 /* COINIT_MULTITHREADED */);
+    HRESULT co_hr = api<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 0 /* COINIT_MULTITHREADED */);
     IMMDevice_ *dev = get_dev(eCapture_, w->dev);
     HRESULT hr = dev ? dev->Activate(IID_IAudioClient_, 1, nullptr, (void **)&w->client) : E_FAIL;
     if (hr == S_OK) hr = w->client->Initialize(0 /* SHARED */, 0x40000 /* EVENTCALLBACK */, 2000000 /* 200 ms */, 0, (const WAVEFORMATEX_ *)&w->wfx, nullptr);
     if (hr == S_OK) hr = w->client->SetEventHandle(w->event);
     if (hr == S_OK) hr = w->client->GetService(IID_IAudioCaptureClient_, (void **)&w->capture);
     if (dev) dev->Release();
+    if (hr != S_OK) {
+        if (w->capture) { w->capture->Release(); w->capture = nullptr; }
+        if (w->client) { w->client->Release(); w->client = nullptr; }
+    }
     {
         std::lock_guard<std::mutex> l(w->lock);
         w->init_hr = hr;
         w->ready = true;
     }
     w->cv.notify_all();
-    if (hr != S_OK) return 1;
+    if (hr != S_OK) {
+        if (co_hr == S_OK || co_hr == S_FALSE) api<void (WINAPI *)()>("ole32", "CoUninitialize")();
+        return 1;
+    }
     auto wait = api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
     std::vector<WAVEHDR_ *> done;
     for (;;) {
@@ -841,7 +925,17 @@ DWORD WINAPI in_worker(void *arg)
     }
     w->client->Stop();
     w->capture->Release();
+    w->capture = nullptr;
     w->client->Release();
+    w->client = nullptr;
+    if (co_hr == S_OK || co_hr == S_FALSE) api<void (WINAPI *)()>("ole32", "CoUninitialize")();
+    if (w->self_close) {
+        in_callback(w, WIM_CLOSE, 0);
+        auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+        close_h(w->thread); close_h(w->event);
+        tt::kill_magic(w->magic);
+        delete w;
+    }
     return 0;
 }
 MMRESULT in_check_hdr(wave_in *w, WAVEHDR_ *h, UINT size)
@@ -855,7 +949,7 @@ MMRESULT in_check_hdr(wave_in *w, WAVEHDR_ *h, UINT size)
 static WINAPI UINT tt_waveInGetNumDevs(void) { return num_devs(eCapture_); }
 static WINAPI MMRESULT tt_waveInGetDevCapsW(UINT_PTR id, WAVEINCAPSW_ *caps, UINT size)
 {
-    if (wave_in *w = in_from_handle((HANDLE)id)) id = w->dev;
+    { WaveInUse u((HANDLE)id); if (wave_in *w = u.get()) id = w->dev; }
     if (!caps) return MMSYSERR_INVALPARAM;
     UINT n = num_devs(eCapture_);
     if ((UINT)id == WAVE_MAPPER ? !n : (UINT)id >= n) return MMSYSERR_BADDEVICEID;
@@ -909,13 +1003,18 @@ static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *
         wasapi_format(&pcm, &w->wfx);
     } else wasapi_format(fmt, &w->wfx);
     w->cb_type = type; w->cb = cb; w->inst = inst;
+    auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
     w->event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
-    w->thread = api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, in_worker, w, 0, nullptr);
+    w->thread = w->event ? api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, in_worker, w, 0, &w->tid) : nullptr;
+    if (!w->thread) {
+        if (w->event) close_h(w->event);
+        delete w;
+        return MMSYSERR_NOMEM;
+    }
     {
         std::unique_lock<std::mutex> l(w->lock);
         w->cv.wait(l, [&] { return w->ready; });
     }
-    auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
     bool placed = false;
     if (w->init_hr == S_OK) {
         std::lock_guard<std::mutex> l(handles_lock);
@@ -925,7 +1024,7 @@ static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *
         MMRESULT r = w->init_hr == S_OK ? MMSYSERR_ALLOCATED : MMSYSERR_NODRIVER;
         { std::lock_guard<std::mutex> l(w->lock); w->quit = true; }
         api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(w->event);
-        api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(w->thread, 5000);
+        api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(w->thread, 0xFFFFFFFF);
         close_h(w->thread); close_h(w->event);
         delete w;
         return r;
@@ -936,19 +1035,32 @@ static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *
 }
 static WINAPI MMRESULT tt_waveInClose(HANDLE h)
 {
-    wave_in *w = in_from_handle(h);
-    if (!w) return MMSYSERR_INVALHANDLE;
+    wave_in *w = nullptr;
+    {
+        std::unique_lock<std::mutex> l(handles_lock);
+        for (auto *x : in_handles) if (x && (HANDLE)x == h && !x->closing) { w = x; w->closing = true; break; }
+        if (!w) return MMSYSERR_INVALHANDLE;
+        handles_idle.wait(l, [w] { return w->users == 0; });
+    }
+    bool self = api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId")() == w->tid;
+    bool busy = false;
     {
         std::lock_guard<std::mutex> l(w->lock);
-        if (!w->queue.empty()) return WAVERR_STILLPLAYING;
-        w->quit = true;
+        if (!w->queue.empty()) busy = true;
+        else { w->quit = true; if (self) w->self_close = true; }
     }
-    api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(w->event);
-    api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(w->thread, 5000);
+    if (busy) {
+        std::lock_guard<std::mutex> l(handles_lock);
+        w->closing = false;
+        return WAVERR_STILLPLAYING;
+    }
     {
         std::lock_guard<std::mutex> l(handles_lock);
-        for (auto &slot : in_handles) if (slot == w) slot = nullptr;
+        for (auto &slot : in_handles) if (slot == w) { slot = nullptr; break; }
     }
+    api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(w->event);
+    if (self) return MMSYSERR_NOERROR;
+    api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(w->thread, 0xFFFFFFFF);
     in_callback(w, WIM_CLOSE, 0);
     auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
     close_h(w->thread); close_h(w->event);
@@ -958,21 +1070,22 @@ static WINAPI MMRESULT tt_waveInClose(HANDLE h)
 }
 static WINAPI MMRESULT tt_waveInPrepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT size)
 {
-    wave_in *w = in_from_handle(h);
-    if (MMRESULT r = in_check_hdr(w, hdr, size)) return r;
+    WaveInUse u(h);
+    if (MMRESULT r = in_check_hdr(u.get(), hdr, size)) return r;
     return prepare(hdr);
 }
 static WINAPI MMRESULT tt_waveInUnprepareHeader(HANDLE h, WAVEHDR_ *hdr, UINT size)
 {
-    wave_in *w = in_from_handle(h);
-    if (MMRESULT r = in_check_hdr(w, hdr, size)) return r;
+    WaveInUse u(h);
+    if (MMRESULT r = in_check_hdr(u.get(), hdr, size)) return r;
     if (hdr->dwFlags & WHDR_INQUEUE) return WAVERR_STILLPLAYING;
     hdr->dwFlags &= ~WHDR_PREPARED;
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_waveInAddBuffer(HANDLE h, WAVEHDR_ *hdr, UINT size)
 {
-    wave_in *w = in_from_handle(h);
+    WaveInUse u(h);
+    wave_in *w = u.get();
     if (MMRESULT r = in_check_hdr(w, hdr, size)) return r;
     if (!(hdr->dwFlags & WHDR_PREPARED)) return WAVERR_UNPREPARED;
     if (hdr->dwFlags & WHDR_INQUEUE) return WAVERR_STILLPLAYING;
@@ -985,7 +1098,8 @@ static WINAPI MMRESULT tt_waveInAddBuffer(HANDLE h, WAVEHDR_ *hdr, UINT size)
 }
 static WINAPI MMRESULT tt_waveInStart(HANDLE h)
 {
-    wave_in *w = in_from_handle(h);
+    WaveInUse u(h);
+    wave_in *w = u.get();
     if (!w) return MMSYSERR_INVALHANDLE;
     std::lock_guard<std::mutex> l(w->lock);
     if (!w->started) { w->started = true; w->client->Start(); }
@@ -994,10 +1108,13 @@ static WINAPI MMRESULT tt_waveInStart(HANDLE h)
 /* stops recording; the header being filled is returned with what it holds, empty ones stay queued */
 static WINAPI MMRESULT tt_waveInStop(HANDLE h)
 {
-    wave_in *w = in_from_handle(h);
-    if (!w) return MMSYSERR_INVALHANDLE;
     std::vector<WAVEHDR_ *> done;
+    CbInfo cb;
     {
+        WaveInUse u(h);
+        wave_in *w = u.get();
+        if (!w) return MMSYSERR_INVALHANDLE;
+        cb = { (HANDLE)w, w->cb_type, w->cb, w->inst };
         std::lock_guard<std::mutex> l(w->lock);
         if (w->started) {
             in_pump(w, done);
@@ -1006,16 +1123,19 @@ static WINAPI MMRESULT tt_waveInStop(HANDLE h)
         }
         if (!w->queue.empty() && w->queue.front()->dwBytesRecorded) { WAVEHDR_ *f = w->queue.front(); w->queue.pop_front(); in_complete(f, done); }
     }
-    for (auto *hd : done) in_callback(w, WIM_DATA, (DWORD_PTR)hd);
+    for (auto *hd : done) fire_cb(cb, WIM_DATA, (DWORD_PTR)hd);
     return MMSYSERR_NOERROR;
 }
 /* stops recording, returns every queued header and sets the position back to 0 */
 static WINAPI MMRESULT tt_waveInReset(HANDLE h)
 {
-    wave_in *w = in_from_handle(h);
-    if (!w) return MMSYSERR_INVALHANDLE;
     std::vector<WAVEHDR_ *> done;
+    CbInfo cb;
     {
+        WaveInUse u(h);
+        wave_in *w = u.get();
+        if (!w) return MMSYSERR_INVALHANDLE;
+        cb = { (HANDLE)w, w->cb_type, w->cb, w->inst };
         std::lock_guard<std::mutex> l(w->lock);
         if (w->started) { in_pump(w, done); w->started = false; w->client->Stop(); }
         w->client->Reset();
@@ -1023,12 +1143,13 @@ static WINAPI MMRESULT tt_waveInReset(HANDLE h)
         w->queue.clear();
         w->bytes = 0;
     }
-    for (auto *hd : done) in_callback(w, WIM_DATA, (DWORD_PTR)hd);
+    for (auto *hd : done) fire_cb(cb, WIM_DATA, (DWORD_PTR)hd);
     return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_waveInGetPosition(HANDLE h, MMTIME_ *t, UINT size)
 {
-    wave_in *w = in_from_handle(h);
+    WaveInUse u(h);
+    wave_in *w = u.get();
     if (!w) return MMSYSERR_INVALHANDLE;
     if (!t) return MMSYSERR_INVALPARAM;
     if (size < sizeof(MMTIME_)) return MMSYSERR_ERROR;
@@ -1041,7 +1162,8 @@ static WINAPI MMRESULT tt_waveInGetPosition(HANDLE h, MMTIME_ *t, UINT size)
 }
 static WINAPI MMRESULT tt_waveInGetID(HANDLE h, UINT *id)
 {
-    wave_in *w = in_from_handle(h);
+    WaveInUse u(h);
+    wave_in *w = u.get();
     if (!w) return MMSYSERR_INVALHANDLE;
     if (!id) return MMSYSERR_INVALPARAM;
     *id = w->dev;   /* WAVE_MAPPER for a handle opened on it, as waveOutGetID */
@@ -1050,9 +1172,12 @@ static WINAPI MMRESULT tt_waveInGetID(HANDLE h, UINT *id)
 static WINAPI MMRESULT tt_waveInMessage(HANDLE h, UINT m, DWORD_PTR a, DWORD_PTR b)
 {
     UINT dev;
-    if (wave_in *w = in_from_handle(h)) dev = w->dev;
-    else if ((UINT)(ULONG_PTR)h == WAVE_MAPPER || (ULONG_PTR)h < num_devs(eCapture_)) dev = (UINT)(ULONG_PTR)h;
-    else return MMSYSERR_INVALHANDLE;
+    bool got = false;
+    { WaveInUse u(h); if (wave_in *w = u.get()) { dev = w->dev; got = true; } }
+    if (!got) {
+        if ((UINT)(ULONG_PTR)h == WAVE_MAPPER || (ULONG_PTR)h < num_devs(eCapture_)) dev = (UINT)(ULONG_PTR)h;
+        else return MMSYSERR_INVALHANDLE;
+    }
     return dev_message(eCapture_, dev, m, a, b);
 }
 static WINAPI MMRESULT tt_waveInGetErrorTextW(MMRESULT e, WCHAR *b, UINT n) { return error_text(e, b, n); }
@@ -1441,7 +1566,8 @@ MMRESULT mixer_id(HANDLE obj, DWORD flags, UINT *out)
         *out = (UINT)v;
         return MMSYSERR_NOERROR;
     case MIXER_OBJECTF_HANDLE | OBJ_WAVEOUT: {
-        wave_out *w = from_handle(obj);
+        WaveOutUse u(obj);
+        wave_out *w = u.get();
         if (!w) return MMSYSERR_INVALHANDLE;
         UINT d = w->dev == WAVE_MAPPER ? default_id(eRender_) : w->dev;
         if (d >= nout) return MMSYSERR_NODRIVER;
@@ -1454,7 +1580,8 @@ MMRESULT mixer_id(HANDLE obj, DWORD flags, UINT *out)
         *out = nout + (UINT)v;
         return MMSYSERR_NOERROR;
     case MIXER_OBJECTF_HANDLE | OBJ_WAVEIN: {
-        wave_in *w = in_from_handle(obj);
+        WaveInUse u(obj);
+        wave_in *w = u.get();
         if (!w) return MMSYSERR_INVALHANDLE;
         UINT d = w->dev == WAVE_MAPPER ? default_id(eCapture_) : w->dev;
         if (d >= n - nout) return MMSYSERR_NODRIVER;
@@ -1531,8 +1658,8 @@ HANDLE widen_handle(UINT id, DWORD flags)
     if (!(flags & MIXER_OBJECTF_HANDLE)) return (HANDLE)(UINT_PTR)id;
     std::lock_guard<std::mutex> l(handles_lock);
     DWORD type = flags & MIXER_OBJECTF_TYPEMASK;
-    if (type == OBJ_WAVEOUT) { for (auto *w : handles) if (w && (UINT)(UINT_PTR)w == id) return (HANDLE)w; }
-    else if (type == OBJ_WAVEIN) { for (auto *w : in_handles) if (w && (UINT)(UINT_PTR)w == id) return (HANDLE)w; }
+    if (type == OBJ_WAVEOUT) { for (auto *w : handles) if (w && !w->closing && (UINT)(UINT_PTR)w == id) return (HANDLE)w; }
+    else if (type == OBJ_WAVEIN) { for (auto *w : in_handles) if (w && !w->closing && (UINT)(UINT_PTR)w == id) return (HANDLE)w; }
     else if (type == OBJ_MIXER) { for (auto *m : mixer_handles) if (m && (UINT)(UINT_PTR)m == id) return (HANDLE)m; }
     return (HANDLE)(UINT_PTR)id;
 }

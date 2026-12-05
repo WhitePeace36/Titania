@@ -485,10 +485,13 @@ float curve(const X3DAUDIO_DISTANCE_CURVE *c, float nd, const X3DAUDIO_DISTANCE_
 {
     const X3DAUDIO_DISTANCE_CURVE_POINT *p = c && c->pPoints && c->PointCount ? c->pPoints : def;
     UINT32 n = c && c->pPoints && c->PointCount ? c->PointCount : ndef;
+    if (!p || !n) return 1.0f;
     if (nd <= p[0].Distance) return p[0].DSPSetting;
     for (UINT32 i = 1; i < n; i++)
         if (nd <= p[i].Distance) {
-            float t = (nd - p[i - 1].Distance) / (p[i].Distance - p[i - 1].Distance);
+            float span = p[i].Distance - p[i - 1].Distance;
+            if (span <= 0.0f) return p[i].DSPSetting;
+            float t = (nd - p[i - 1].Distance) / span;
             return p[i - 1].DSPSetting + t * (p[i].DSPSetting - p[i - 1].DSPSetting);
         }
     return p[n - 1].DSPSetting;
@@ -553,7 +556,7 @@ static CDECL void tt_X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTEN
     static const X3DAUDIO_DISTANCE_CURVE_POINT lpf_direct[] = { { 0, 1.0f }, { 1, 0.75f } }, lpf_reverb[] = { { 0, 0.75f }, { 1, 0.75f } },
                                                reverb[] = { { 0, 1.0f }, { 1, 0.0f } };
     float att;
-    if (e->pVolumeCurve) att = curve(e->pVolumeCurve, nd, nullptr, 0);
+    if (e->pVolumeCurve && e->pVolumeCurve->pPoints && e->pVolumeCurve->PointCount) att = curve(e->pVolumeCurve, nd, nullptr, 0);
     else att = nd <= 1.0f ? 1.0f : 1.0f / nd;   /* inverse square law (intensity), as amplitude */
     /* listener and emitter cones */
     X3DVEC to_listener = norm(scale(d, -1.0f)), to_emitter = norm(d);
@@ -576,7 +579,7 @@ static CDECL void tt_X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTEN
         for (UINT32 i = 0; i < n; i++) skip[i] = lfe[i] || ((flags & X3D_ZEROCENTER) && az[i] == 0 && (h.mask & 4) && i == (UINT32)__builtin_popcount(h.mask & 3));
         float *m = dsp->pMatrixCoefficients;
         memset(m, 0, sizeof(float) * src * dsp->DstChannelCount);
-        float lfe_gain = e->pLFECurve ? curve(e->pLFECurve, nd, nullptr, 0) : att;
+        float lfe_gain = e->pLFECurve && e->pLFECurve->pPoints && e->pLFECurve->PointCount ? curve(e->pLFECurve, nd, nullptr, 0) : att;
         X3DVEC etop = norm(e->OrientTop), efront = norm(e->OrientFront), eright = cross(etop, efront);
         for (UINT32 s = 0; s < src; s++) {
             X3DVEC p = d;

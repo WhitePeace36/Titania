@@ -95,6 +95,8 @@ public:
                 if (cap->GetBuffer(&d, &n, &f, nullptr, nullptr) != S_OK || !n) break;
                 if (capturing) store(d, n * block, f & 0x2 /* AUDCLNT_BUFFERFLAGS_SILENT */);
                 cap->ReleaseBuffer(n);
+                /* Non-looping capture ended: stop WASAPI after ReleaseBuffer so Reset() sees no pending packet */
+                if (!capturing && running) { client->Stop(); client->Reset(); running = false; break; }
             }
             if (npend) flush();
             pthread_mutex_unlock(&lock);
@@ -116,11 +118,10 @@ public:
     ULONG WINAPI AddRef() override { LONG r = __atomic_add_fetch(&ref_, 1, __ATOMIC_ACQ_REL); if (r == 1) iface_up(); return (ULONG)r; }
     ULONG WINAPI Release() override
     {
-        LONG r = __atomic_load_n(&ref_, __ATOMIC_ACQUIRE);
-        if (r <= 0) return 0;
-        r = __atomic_sub_fetch(&ref_, 1, __ATOMIC_ACQ_REL);
-        if (!r) iface_down();
-        return (ULONG)r;
+        bool zero = false;
+        ULONG r = dec_ref_cas(ref_, &zero);
+        if (zero) iface_down();
+        return r;
     }
     HRESULT WINAPI GetCaps(DSCBCAPS *c) override
     {
@@ -233,11 +234,10 @@ public:
     ULONG WINAPI AddRef() override { LONG r = __atomic_add_fetch(&ref_, 1, __ATOMIC_ACQ_REL); if (r == 1) iface_up(); return (ULONG)r; }
     ULONG WINAPI Release() override
     {
-        LONG r = __atomic_load_n(&ref_, __ATOMIC_ACQUIRE);
-        if (r <= 0) return 0;
-        r = __atomic_sub_fetch(&ref_, 1, __ATOMIC_ACQ_REL);
-        if (!r) iface_down();
-        return (ULONG)r;
+        bool zero = false;
+        ULONG r = dec_ref_cas(ref_, &zero);
+        if (zero) iface_down();
+        return r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -286,6 +286,7 @@ public:
         b->block = f.block;
         b->len = (desc->dwBufferBytes + f.block - 1) / f.block * f.block;
         b->mem = (BYTE *)calloc(1, b->len);
+        if (!b->mem) { delete b; return DSERR_OUTOFMEMORY; }
         b->silence = f.kind == K_U8 ? 0x80 : 0;
         if (b->silence) memset(b->mem, 0x80, b->len);
         b->flags = desc->dwFlags & ~DSCBCAPS_CTRLFX;
@@ -300,8 +301,9 @@ public:
         if (hr == S_OK) hr = b->client->Initialize(0, 0x40000 /* EVENTCALLBACK */, 200000, 0, (const WAVEFORMATEX *)wf.data(), nullptr);
         if (hr == S_OK) hr = b->client->SetEventHandle(b->event);
         if (hr == S_OK) hr = b->client->GetService(IID_IAudioCaptureClient_, (void **)&b->cap);
-        if (hr != S_OK || !b->mem) { delete b; return DSERR_BADFORMAT; }
+        if (hr != S_OK) { delete b; return DSERR_BADFORMAT; }
         b->thread = start_thread([](void *p) WINAPI -> DWORD { tt_mmcss_scope mmcss("Capture"); ((CaptureBuffer *)p)->run(); return 0; }, b);
+        if (!b->thread) { delete b; return DSERR_NODRIVER; }
         *out = b;
         return DS_OK_;
     }
@@ -324,11 +326,10 @@ public:
     ULONG WINAPI AddRef() override { LONG r = __atomic_add_fetch(&ref_, 1, __ATOMIC_ACQ_REL); if (r == 1) iface_up(); return (ULONG)r; }
     ULONG WINAPI Release() override
     {
-        LONG r = __atomic_load_n(&ref_, __ATOMIC_ACQUIRE);
-        if (r <= 0) return 0;
-        r = __atomic_sub_fetch(&ref_, 1, __ATOMIC_ACQ_REL);
-        if (!r) iface_down();
-        return (ULONG)r;
+        bool zero = false;
+        ULONG r = dec_ref_cas(ref_, &zero);
+        if (zero) iface_down();
+        return r;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {

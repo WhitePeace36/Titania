@@ -312,14 +312,14 @@ struct Send {
 struct Fx {
     IXAPO *xapo;
     IXAPOParameters *params;
-    bool enabled, inplace;
+    bool enabled, inplace, locked;
     UINT32 out_ch;
 };
 struct QBuf {
     XAUDIO2_BUFFER b;
     UINT32 total, play_end, loop_begin, loop_end, pos, loops;
     bool started, exit_loop;
-    const UINT32 *dpds;   /* xWMA: decoded bytes after each packet (XAUDIO2_BUFFER_WMA; the application's memory) */
+    std::vector<UINT32> dpds;   /* xWMA: owned copy of XAUDIO2_BUFFER_WMA::pDecodedPacketCumulativeBytes */
 };
 enum Kind { SOURCE, SUBMIX, MASTER };
 
@@ -357,7 +357,6 @@ struct Voice {
     /* mastering voice */
     IAudioClient_ *client = nullptr;
     IAudioRenderClient_ *render = nullptr;
-    HANDLE event = nullptr;
     UINT32 bufsize = 0;
     bool lost = false;   /* the device went away; OnCriticalError was sent */
     /* destroyed during a processing pass (from a callback on the engine thread): out of Engine::voices,
@@ -405,7 +404,7 @@ public:
     bool self_delete = false;   /* the final Release came from a callback: the engine thread frees the engine */
     UINT64 pass = 0;
     UINT32 glitches = 0;
-    HANDLE thread = nullptr, wake = nullptr;
+    HANDLE thread = nullptr, wake = nullptr, dev_event = nullptr;
     DWORD thread_id = 0;
     /* Application code (voice and engine callbacks, XAPO Process) runs on the engine thread WITHOUT
      * the lock, so API calls from other threads never wait for it (bug: a callback waiting for an app
@@ -427,6 +426,7 @@ public:
         pthread_mutex_init(&lock.m, &a);
         pthread_mutexattr_destroy(&a);
         wake = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
+        dev_event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
         thread = api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(
             nullptr, 0, [](void *p) WINAPI -> DWORD {
                 Engine *e = (Engine *)p;
@@ -460,6 +460,7 @@ public:
         auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
         close_h(thread);
         while (!voices.empty()) destroy(voices.back(), true);
+        if (dev_event) close_h(dev_event);
         close_h(wake);
         pthread_mutex_destroy(&lock.m);
     }
@@ -560,7 +561,7 @@ public:
     void run();
     void process_pass(float *out, UINT32 frames);
     void process_source(Voice *v);
-    void process_mix(Voice *v);
+    std::vector<float> *process_mix(Voice *v);
     void mix_to_sends(Voice *v, float *buf, UINT32 frames, UINT32 ch);
     void apply_fx(Voice *v, std::vector<float> *&buf, UINT32 frames, UINT32 *ch);
     UINT32 out_rate(Voice *v) { return v->sends.empty() ? (v->kind == MASTER ? v->in_rate : v->in_rate) : v->sends[0].dst->in_rate; }

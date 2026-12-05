@@ -8,8 +8,9 @@ namespace tt_xa2 {
 HRESULT lock_fx(Voice *v, UINT32 rate)
 {
     UINT32 ch = v->in_ch, maxf = rate / 100 + 2;
-    for (Fx &f : v->fx) f.xapo->UnlockForProcess();
-    for (Fx &f : v->fx) {
+    for (Fx &f : v->fx) if (f.locked) { f.xapo->UnlockForProcess(); f.locked = false; }
+    for (size_t i = 0; i < v->fx.size(); i++) {
+        Fx &f = v->fx[i];
         WAVEFORMATEXTENSIBLE in = {}, out;
         in.Format.wFormatTag = 3; in.Format.nChannels = (WORD)ch; in.Format.nSamplesPerSec = rate; in.Format.wBitsPerSample = 32;
         in.Format.nBlockAlign = (WORD)(4 * ch); in.Format.nAvgBytesPerSec = rate * 4 * ch;
@@ -17,7 +18,13 @@ HRESULT lock_fx(Voice *v, UINT32 rate)
         out.Format.nChannels = (WORD)f.out_ch; out.Format.nBlockAlign = (WORD)(4 * f.out_ch); out.Format.nAvgBytesPerSec = rate * 4 * f.out_ch;
         XAPO_LOCKFORPROCESS_BUFFER_PARAMETERS li = { &in.Format, maxf }, lo = { &out.Format, maxf };
         HRESULT hr = f.xapo->LockForProcess(1, &li, 1, &lo);
-        if (hr != S_OK) return XAUDIO2_E_INVALID_CALL;
+        if (hr != S_OK) {
+            for (size_t j = 0; j < i; j++) {
+                if (v->fx[j].locked) { v->fx[j].xapo->UnlockForProcess(); v->fx[j].locked = false; }
+            }
+            return XAUDIO2_E_INVALID_CALL;
+        }
+        f.locked = true;
         ch = f.out_ch;
     }
     v->fx_rate = rate;
@@ -58,7 +65,7 @@ HRESULT set_chain(Voice *v, const XAUDIO2_EFFECT_CHAIN *chain, UINT32 rate)
         v->fx.swap(old);
         return hr;
     }
-    for (Fx &f : old) { f.xapo->UnlockForProcess(); if (f.params) f.params->Release(); f.xapo->Release(); }
+    for (Fx &f : old) { if (f.locked) { f.xapo->UnlockForProcess(); f.locked = false; } if (f.params) f.params->Release(); f.xapo->Release(); }
     v->out_ch = ch;
     return S_OK;
 }
@@ -92,8 +99,16 @@ HRESULT set_sends(Engine *e, Voice *v, const XAUDIO2_VOICE_SENDS *sends)
         for (Send &o : v->sends) if (o.dst == s.dst && o.m.size() == (size_t)och * s.dst->in_ch) { s.m = o.m; s.filt = o.filt; kept = true; }
         if (!kept) { s.m.resize((size_t)och * s.dst->in_ch); default_matrix(och, smask, s.dst->in_ch, s.dst->in_mask, s.m.data()); }
     }
+    UINT32 old_rate = v->fx_rate;
     v->sends.swap(ns);
-    if (v->kind == SOURCE && v->fx_rate != e->out_rate(v) && !v->fx.empty()) lock_fx(v, e->out_rate(v));
+    if (v->kind == SOURCE && v->fx_rate != e->out_rate(v) && !v->fx.empty()) {
+        HRESULT hr = lock_fx(v, e->out_rate(v));
+        if (hr != S_OK) {
+            v->sends.swap(ns);
+            if (old_rate) lock_fx(v, old_rate);
+            return hr;
+        }
+    }
     return S_OK;
 }
 
@@ -290,7 +305,7 @@ public:
         if (!!wma != xwma) return XAUDIO2_E_INVALID_CALL;   /* the packet table comes with xWMA buffers, and only with them */
         if (v_->q.size() >= XAUDIO2_MAX_QUEUED_BUFFERS || b->AudioBytes % (compressed(f) ? packet_bytes(f) : f.block)) return XAUDIO2_E_INVALID_CALL;
         if (wma) {
-            if (!wma->pDecodedPacketCumulativeBytes || wma->PacketCount != b->AudioBytes / f.block) return XAUDIO2_E_INVALID_CALL;
+            if (!wma->pDecodedPacketCumulativeBytes || !wma->PacketCount || wma->PacketCount != b->AudioBytes / f.block) return XAUDIO2_E_INVALID_CALL;
             for (UINT32 i = 0; i < wma->PacketCount; i++)
                 if ((i && wma->pDecodedPacketCumulativeBytes[i] < wma->pDecodedPacketCumulativeBytes[i - 1]) ||
                     wma->pDecodedPacketCumulativeBytes[i] % (2u * f.ch)) return XAUDIO2_E_INVALID_CALL;
@@ -299,7 +314,7 @@ public:
             return XAUDIO2_E_INVALID_CALL;   /* XMA regions are whole 128-sample blocks */
         QBuf q = {};
         q.b = *b;
-        q.dpds = wma ? wma->pDecodedPacketCumulativeBytes : nullptr;
+        if (wma) q.dpds.assign(wma->pDecodedPacketCumulativeBytes, wma->pDecodedPacketCumulativeBytes + wma->PacketCount);
         q.total = buffer_frames(f, b->AudioBytes, wma);
         q.play_end = b->PlayLength ? b->PlayBegin + b->PlayLength : q.total;
         if (b->PlayBegin >= q.total || q.play_end > q.total || q.play_end <= b->PlayBegin) return XAUDIO2_E_INVALID_CALL;
@@ -310,7 +325,7 @@ public:
             if ((q.loop_begin >= q.play_end || q.loop_end > q.play_end || q.loop_end <= b->PlayBegin)) return XAUDIO2_E_INVALID_CALL;
             if (q.loop_end > q.total || q.loop_begin >= q.loop_end) return XAUDIO2_E_INVALID_CALL;
         } else if (b->LoopBegin || b->LoopLength) return XAUDIO2_E_INVALID_CALL;
-        v_->q.push_back(q);
+        v_->q.push_back(std::move(q));
         return S_OK;
     }
     HRESULT WINAPI FlushSourceBuffers() override

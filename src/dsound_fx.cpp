@@ -496,6 +496,7 @@ struct DmoState {
     WAVEFORMATEX in = {}, out = {};
     bool in_set = false, out_set = false;
     bool attached = false;   /* on a buffer: the types are the buffer's format and stay */
+    unsigned mix_rate = 0;   /* device mixing rate while attached to a buffer */
     std::mutex pm;           /* parameter changes: SetParam's read-modify-write is atomic against SetAllParameters */
     IMediaBuffer *held = nullptr;   /* ProcessInput's buffer until ProcessOutput used it up */
     DWORD held_pos = 0;
@@ -563,7 +564,7 @@ struct DmoState {
     }
 };
 
-void dmo_attach(DmoState *d, const BYTE *wfx, size_t n)
+void dmo_attach(DmoState *d, const BYTE *wfx, size_t n, unsigned mix_rate)
 {
     tt::ScopedLock l(d->m);
     WAVEFORMATEX f = {};
@@ -571,12 +572,14 @@ void dmo_attach(DmoState *d, const BYTE *wfx, size_t n)
     f.cbSize = 0;
     if (d->held) { d->held->Release(); d->held = nullptr; }
     d->in = d->out = f;
+    d->mix_rate = mix_rate;
     d->in_set = d->out_set = d->attached = true;
 }
 void dmo_detach(DmoState *d)
 {
     tt::ScopedLock l(d->m);
     d->attached = d->in_set = d->out_set = false;
+    d->mix_rate = 0;
     d->in = d->out = {};
 }
 
@@ -714,7 +717,8 @@ public:
         if (st->in_set) {   /* drops the effect's tail */
             pthread_mutex_t *dl = st->core->dev_lock();
             if (dl) pthread_mutex_lock(dl);
-            st->core->configure(st->in.nSamplesPerSec, st->in.nChannels);
+            unsigned r = st->attached && st->mix_rate ? st->mix_rate : st->in.nSamplesPerSec;
+            st->core->configure(r, st->in.nChannels);
             if (dl) pthread_mutex_unlock(dl);
         }
         return S_OK;

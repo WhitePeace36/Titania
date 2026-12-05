@@ -359,7 +359,12 @@ HRESULT Device::open(IMMDevice_ *dev)
         }
         return 0;
     }, this);
-    return thread ? DS_OK_ : DSERR_NODRIVER;
+    if (!thread) {
+        client->Stop();
+        release();
+        return DSERR_NODRIVER;
+    }
+    return DS_OK_;
 }
 
 void Device::shutdown()
@@ -903,7 +908,7 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
         slots.clear();
     }
     std::vector<FxSlot> old;
-    for (FxSlot &s : slots) if (s.core->dmo) dmo_attach(s.core->dmo, wfx.data(), wfx.size());   /* outside the device lock (lock order) */
+    for (FxSlot &s : slots) if (s.core->dmo) dmo_attach(s.core->dmo, wfx.data(), wfx.size(), dev->rate);   /* outside the device lock (lock order) */
     {
         tt::ScopedLock l(dev->lock);
         for (FxSlot &s : slots) {

@@ -223,14 +223,12 @@ HRESULT open_device(Voice *v, LPCWSTR device, UINT32 ch, UINT32 rate)
     f.Format.wFormatTag = 0xFFFE; f.Format.nChannels = (WORD)v->in_ch; f.Format.nSamplesPerSec = v->in_rate;
     f.Format.wBitsPerSample = 32; f.Format.nBlockAlign = (WORD)(4 * v->in_ch); f.Format.nAvgBytesPerSec = v->in_rate * 4 * v->in_ch;
     f.Format.cbSize = 22; f.wValidBitsPerSample = 32; f.dwChannelMask = v->in_mask; f.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_;
-    v->event = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
     hr = v->client->Initialize(0, 0x40000 /* EVENTCALLBACK */, 400000 /* 40 ms */, 0, &f.Format, nullptr);
-    if (hr == S_OK) hr = v->client->SetEventHandle(v->event);
+    if (hr == S_OK) hr = v->client->SetEventHandle(v->e->dev_event);
     if (hr == S_OK) hr = v->client->GetBufferSize(&v->bufsize);
     if (hr == S_OK) hr = v->client->GetService(IID_IAudioRenderClient_, (void **)&v->render);
     if (hr != S_OK) {
         v->client->Release(); v->client = nullptr;
-        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(v->event); v->event = nullptr;
         return XAUDIO2_E_DEVICE_INVALIDATED;
     }
     return S_OK;
@@ -239,7 +237,7 @@ HRESULT open_device(Voice *v, LPCWSTR device, UINT32 ch, UINT32 rate)
 void release_fx(Voice *v)
 {
     for (Fx &f : v->fx) {
-        f.xapo->UnlockForProcess();
+        if (f.locked) { f.xapo->UnlockForProcess(); f.locked = false; }
         if (f.params) f.params->Release();
         f.xapo->Release();
     }
@@ -283,7 +281,6 @@ void Engine::free_voice(Voice *v)
     release_fx(v);
     if (v->kind == MASTER) {
         if (v->client) { v->client->Stop(); v->render->Release(); v->client->Release(); }
-        if (v->event) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(v->event);
     }
     if (v->free_iface) v->free_iface(v->iface);
     tt_xa_codec_close(v->codec);
@@ -346,7 +343,7 @@ void Engine::mix_to_sends(Voice *v, float *buf, UINT32 frames, UINT32 ch)
 UINT32 buffer_frames(const SrcFormat &f, UINT32 bytes, const XAUDIO2_BUFFER_WMA *wma)
 {
     if (f.tag == WAVE_FORMAT_XMA2) return 0x7FFFFFFF;
-    if (compressed(f)) return wma && wma->PacketCount ? wma->pDecodedPacketCumulativeBytes[wma->PacketCount - 1] / (2u * f.ch) : 0;
+    if (compressed(f)) return wma && wma->PacketCount && wma->pDecodedPacketCumulativeBytes ? wma->pDecodedPacketCumulativeBytes[wma->PacketCount - 1] / (2u * f.ch) : 0;
     return f.tag == 2 ? bytes / f.block * f.spb : bytes / f.block;
 }
 
@@ -361,9 +358,9 @@ UINT32 fetch_compressed(Voice *v, QBuf &qb, UINT32 s, UINT32 n, float *dst, bool
     if (v->cdata != qb.b.pAudioData || s < v->cbase) {
         tt_xa_codec_flush(v->codec);
         UINT32 k = 0;
-        if (qb.dpds) while (k + 1 < npkt && qb.dpds[k] / (2 * ch) <= s) k++;
+        if (!qb.dpds.empty()) while (k + 1 < npkt && k < qb.dpds.size() && qb.dpds[k] / (2 * ch) <= s) k++;
         v->next_pkt = k;
-        v->cbase = k && qb.dpds ? qb.dpds[k - 1] / (2 * ch) : 0;
+        v->cbase = k && k <= qb.dpds.size() ? qb.dpds[k - 1] / (2 * ch) : 0;
         v->cache.clear();
         v->ceof = false;
         v->cdata = qb.b.pAudioData;
@@ -534,17 +531,17 @@ void Engine::process_source(Voice *v)
 }
 
 /* submix and mastering voices: their mixed input -> filter -> effects -> volume -> rate conversion -> sends */
-void Engine::process_mix(Voice *v)
+std::vector<float> *Engine::process_mix(Voice *v)
 {
     UINT32 n = pass_frames(v->in_rate, pass), c = v->in_ch;
     std::vector<float> *buf = &v->in;
     if (v->kind == SUBMIX && (v->flags & XAUDIO2_VOICE_USEFILTER)) run_filter(v->filt, v->fstate, buf->data(), n, c);
     apply_fx(v, buf, n, &c);
-    if (v->dead || quit) return;   /* destroyed by another thread while its effects ran */
+    if (v->dead || quit) return nullptr;   /* destroyed by another thread while its effects ran */
     for (UINT32 i = 0; i < n; i++) for (UINT32 k = 0; k < c; k++) (*buf)[(size_t)i * c + k] *= v->vol * v->chvol[k];
-    if (v->kind == MASTER) return;
+    if (v->kind == MASTER) return buf;
     UINT32 orate = out_rate(v);
-    if (orate == v->in_rate) { mix_to_sends(v, buf->data(), n, c); return; }
+    if (orate == v->in_rate) { mix_to_sends(v, buf->data(), n, c); return buf; }
     if (v->rs.ch != c) v->rs.reset(c);
     v->rs.push(buf->data(), n);
     UINT32 on = pass_frames(orate, pass);
@@ -552,6 +549,7 @@ void Engine::process_mix(Voice *v)
     std::vector<float> res((size_t)on * c, 0.0f);
     v->rs.run(res.data(), on, (double)v->in_rate / orate, nullptr);
     mix_to_sends(v, res.data(), on, c);
+    return buf;
 }
 
 /* callbacks may create and destroy voices (destroyed ones stay allocated until the end: Engine::destroy),
@@ -582,15 +580,14 @@ void Engine::process_pass(float *out, UINT32 frames)
         for (size_t i = 1; i < subs.size(); i++)   /* stable sort by processing stage */
             for (size_t j = i; j > 0 && subs[j - 1]->stage > subs[j]->stage; j--) std::swap(subs[j - 1], subs[j]);
         for (Voice *v : subs) if (!v->dead && !quit) process_mix(v);
-        if (m && master == m && !m->dead && !quit) process_mix(m);
-        if (m && master == m && !m->dead && !quit) {   /* not destroyed while its effects ran */
+        std::vector<float> *mbuf = nullptr;
+        if (m && master == m && !m->dead && !quit) mbuf = process_mix(m);
+        if (mbuf && m && master == m && !m->dead && !quit) {   /* not destroyed while its effects ran */
             UINT32 c = m->out_ch ? m->out_ch : m->in_ch;
-            std::vector<float> *buf = &m->in;
-            if (!m->fx.empty()) buf = m->fx.back().inplace && m->fx.back().out_ch == m->in_ch ? &m->in : &m->a;
             /* the device takes in_ch channels; effects changing the count are mapped by position */
             for (UINT32 i = 0; i < frames; i++)
                 for (UINT32 k = 0; k < m->in_ch; k++) {
-                    float s = k < c && (size_t)i * c + k < buf->size() ? (*buf)[(size_t)i * c + k] : 0.0f;
+                    float s = k < c && (size_t)i * c + k < mbuf->size() ? (*mbuf)[(size_t)i * c + k] : 0.0f;
                     out[(size_t)i * m->in_ch + k] = s > 1.0f ? 1.0f : s < -1.0f ? -1.0f : s;
                 }
         }
@@ -623,12 +620,11 @@ void Engine::run()
     tt_mmcss_scope mmcss("Audio");
     auto wait_multi = api<DWORD (WINAPI *)(DWORD, const HANDLE *, BOOL, DWORD)>("kernel32", "WaitForMultipleObjects");
     for (;;) {
-        HANDLE hs[2] = { wake, nullptr };
-        DWORD n = 1;
+        HANDLE hs[2] = { wake, dev_event };
+        DWORD n = dev_event ? 2 : 1;
         {
             EngineHold l(lock);
             if (quit) return;
-            if (master && master->event) hs[n++] = master->event;
         }
         wait_multi(n, hs, FALSE, 50);
         EngineHold l(lock);

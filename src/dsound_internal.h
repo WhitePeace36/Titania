@@ -376,7 +376,7 @@ struct FxCore {
     virtual ~FxCore() { if (pin) fx_unpin(pin); }
 };
 /* a buffer's effect: its DMO types become the buffer's format (wfx), and stay while attached */
-void dmo_attach(DmoState *d, const BYTE *wfx, size_t n);
+void dmo_attach(DmoState *d, const BYTE *wfx, size_t n, unsigned mix_rate);
 void dmo_detach(DmoState *d);
 /* the standard effects: a COM object answering IUnknown and its parameter interface */
 HRESULT create_fx(const GUID &clsid, tt::IUnknown **obj, FxCore **core);
@@ -477,6 +477,17 @@ inline float dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 inline V3 cross(V3 a, V3 b) { return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x }; }
 inline float len(V3 a) { return sqrtf(dot(a, a)); }
 inline V3 norm(V3 a) { float l = len(a); return l > 1e-12f ? a * (1.0f / l) : V3{ 0, 0, 0 }; }
+inline ULONG dec_ref_cas(LONG &ref, bool *hit_zero)
+{
+    LONG r = __atomic_load_n(&ref, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (r <= 0) { *hit_zero = false; return 0; }
+        if (__atomic_compare_exchange_n(&ref, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            *hit_zero = (r == 1);
+            return (ULONG)(r - 1);
+        }
+    }
+}
 /* reference counting with one count per interface, like dsound: the object lives while any
  * interface has references (tear-offs are members of the object) */
 template <class I, class Owner> class TearOff : public I {
@@ -489,11 +500,10 @@ public:
     ULONG WINAPI AddRef() override { LONG r = __atomic_add_fetch(&ref_, 1, __ATOMIC_ACQ_REL); if (r == 1) o_->iface_up(); return (ULONG)r; }
     ULONG WINAPI Release() override
     {
-        LONG r = __atomic_load_n(&ref_, __ATOMIC_ACQUIRE);
-        if (r <= 0) return 0;
-        r = __atomic_sub_fetch(&ref_, 1, __ATOMIC_ACQ_REL);
-        if (!r) o_->iface_down();
-        return (ULONG)r;
+        bool zero = false;
+        ULONG r = dec_ref_cas(ref_, &zero);
+        if (zero) o_->iface_down();
+        return r;
     }
 };
 
@@ -624,11 +634,10 @@ public:
     ULONG WINAPI AddRef() override { LONG r = __atomic_add_fetch(&ref_, 1, __ATOMIC_ACQ_REL); if (r == 1) iface_up(); return (ULONG)r; }
     ULONG WINAPI Release() override
     {
-        LONG r = __atomic_load_n(&ref_, __ATOMIC_ACQUIRE);
-        if (r <= 0) return 0;   /* the primary buffer's count stops at 0 (it belongs to the device) */
-        r = __atomic_sub_fetch(&ref_, 1, __ATOMIC_ACQ_REL);
-        if (!r) iface_down();
-        return (ULONG)r;
+        bool zero = false;
+        ULONG r = dec_ref_cas(ref_, &zero);   /* the primary buffer's count stops at 0 (it belongs to the device) */
+        if (zero) iface_down();
+        return r;
     }
     HRESULT WINAPI GetCaps(DSBCAPS *caps) override;
     HRESULT WINAPI GetCurrentPosition(DWORD *play, DWORD *write) override;
@@ -675,11 +684,10 @@ public:
     ULONG WINAPI AddRef() override { LONG r = __atomic_add_fetch(&ref_, 1, __ATOMIC_ACQ_REL); if (r == 1) iface_up(); return (ULONG)r; }
     ULONG WINAPI Release() override
     {
-        LONG r = __atomic_load_n(&ref_, __ATOMIC_ACQUIRE);
-        if (r <= 0) return 0;
-        r = __atomic_sub_fetch(&ref_, 1, __ATOMIC_ACQ_REL);
-        if (!r) iface_down();
-        return (ULONG)r;
+        bool zero = false;
+        ULONG r = dec_ref_cas(ref_, &zero);
+        if (zero) iface_down();
+        return r;
     }
     ~DSound()
     {
