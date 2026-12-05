@@ -55,15 +55,14 @@ struct WAVEINCAPSW_ { WORD wMid, wPid; UINT vDriverVersion; WCHAR szPname[32]; D
 struct WAVEINCAPSA_ { WORD wMid, wPid; UINT vDriverVersion; char szPname[32]; DWORD dwFormats; WORD wChannels, wReserved1; };
 struct MMTIME_ { UINT wType; union { DWORD ms, sample, cb, ticks; struct { BYTE hour, min, sec, frame, fps, dummy, pad[2]; } smpte; DWORD songptrpos; } u; };
 
-TT_GUID(CLSID_MMDeviceEnumerator_, 0xBCDE0395, 0xE52F, 0x467C, 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E);
-TT_GUID(IID_IMMDeviceEnumerator_, 0xA95664D2, 0x9614, 0x4F35, 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6);
-TT_GUID(IID_IAudioClient_, 0x1CB9AD4C, 0xDBFA, 0x4C32, 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2);
-TT_GUID(IID_IAudioRenderClient_, 0xF294ACFC, 0x3146, 0x4483, 0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2);
-TT_GUID(IID_ISimpleAudioVolume_, 0x87CE5498, 0x68D6, 0x44E5, 0x92, 0x15, 0x6D, 0xA4, 0x7E, 0xF8, 0x83, 0xD8);
-TT_GUID(IID_IAudioCaptureClient_, 0xC8ADBD64, 0xE71E, 0x48A0, 0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17);
-TT_GUID(FMTID_Device_, 0xA45C254E, 0xDF1C, 0x4EFD, 0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0);
-const PROPERTYKEY PKEY_Device_FriendlyName_ = { FMTID_Device_, 14 };
-enum { eRender_, eCapture_ };
+constexpr const GUID &CLSID_MMDeviceEnumerator_ = tt_wasapi::CLSID_MMDeviceEnumerator;
+constexpr const GUID &IID_IMMDeviceEnumerator_ = tt_wasapi::IID_IMMDeviceEnumerator;
+constexpr const GUID &IID_IAudioClient_ = tt_wasapi::IID_IAudioClient;
+constexpr const GUID &IID_IAudioRenderClient_ = tt_wasapi::IID_IAudioRenderClient;
+constexpr const GUID &IID_ISimpleAudioVolume_ = tt_wasapi::IID_ISimpleAudioVolume;
+constexpr const GUID &IID_IAudioCaptureClient_ = tt_wasapi::IID_IAudioCaptureClient;
+constexpr const PROPERTYKEY &PKEY_Device_FriendlyName_ = tt_wasapi::PKEY_Device_FriendlyName;
+constexpr int eRender_ = tt_wasapi::eRender, eCapture_ = tt_wasapi::eCapture;
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 
@@ -1425,38 +1424,11 @@ static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
  * thread or event callback hear about every change of the session's volume or mute
  * (MM_MIXM_CONTROL_CHANGE with the control ID; also changes made elsewhere, e.g. waveOutSetVolume).
  */
-namespace tt_wmm {
-struct IAudioSessionEvents_ : IUnk {
-    virtual HRESULT WINAPI OnDisplayNameChanged(LPCWSTR, const GUID *) = 0;
-    virtual HRESULT WINAPI OnIconPathChanged(LPCWSTR, const GUID *) = 0;
-    virtual HRESULT WINAPI OnSimpleVolumeChanged(float v, BOOL mute, const GUID *ctx) = 0;
-    virtual HRESULT WINAPI OnChannelVolumeChanged(DWORD n, float *v, DWORD ch, const GUID *ctx) = 0;
-    virtual HRESULT WINAPI OnGroupingParamChanged(const GUID *, const GUID *) = 0;
-    virtual HRESULT WINAPI OnStateChanged(int) = 0;
-    virtual HRESULT WINAPI OnSessionDisconnected(int) = 0;
-};
-struct IAudioSessionControl_ : IUnk {
-    virtual HRESULT WINAPI GetState(int *) = 0;
-    virtual HRESULT WINAPI GetDisplayName(LPWSTR *) = 0;
-    virtual HRESULT WINAPI SetDisplayName(LPCWSTR, const GUID *) = 0;
-    virtual HRESULT WINAPI GetIconPath(LPWSTR *) = 0;
-    virtual HRESULT WINAPI SetIconPath(LPCWSTR, const GUID *) = 0;
-    virtual HRESULT WINAPI GetGroupingParam(GUID *) = 0;
-    virtual HRESULT WINAPI SetGroupingParam(const GUID *, const GUID *) = 0;
-    virtual HRESULT WINAPI RegisterAudioSessionNotification(IAudioSessionEvents_ *) = 0;
-    virtual HRESULT WINAPI UnregisterAudioSessionNotification(IAudioSessionEvents_ *) = 0;
-};
-struct IAudioSessionManager_ : IUnk {
-    virtual HRESULT WINAPI GetAudioSessionControl(const GUID *session, DWORD flags, IAudioSessionControl_ **out) = 0;
-    virtual HRESULT WINAPI GetSimpleAudioVolume(const GUID *session, DWORD flags, ISimpleAudioVolume_ **out) = 0;
-};
-}   // namespace tt_wmm
-
 namespace {
 
-TT_GUID(IID_IAudioSessionManager_, 0xBFA971F1, 0x4D5E, 0x40BB, 0x93, 0x5E, 0x96, 0x70, 0x39, 0xBF, 0xBE, 0xE4);
-TT_GUID(IID_IAudioSessionEvents_, 0x24918ACC, 0x64B3, 0x37C1, 0x8C, 0xA9, 0x74, 0xA6, 0x6E, 0x99, 0x57, 0xA8);
-TT_GUID(IID_IUnknown_, 0x00000000, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+constexpr const GUID &IID_IAudioSessionManager_ = tt_wasapi::IID_IAudioSessionManager;
+constexpr const GUID &IID_IAudioSessionEvents_ = tt_wasapi::IID_IAudioSessionEvents;
+constexpr const GUID &IID_IUnknown_ = IID_IUnknown;
 
 constexpr MMRESULT MIXERR_INVALLINE = 1024, MIXERR_INVALCONTROL = 1025;
 constexpr DWORD MIXER_OBJECTF_HANDLE = 0x80000000, MIXER_OBJECTF_TYPEMASK = 0x70000000, OBJ_MIXER = 0, OBJ_WAVEOUT = 0x10000000,

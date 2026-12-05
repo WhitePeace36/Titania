@@ -1,7 +1,7 @@
 /* dsound_internal.h: declarations shared by the dsound*.cpp files (DirectSound, see dsound.cpp) */
 #pragma once
 
-#include "com.h"
+#include "wasapi_com.h"
 #include "mmcss.h"
 #include <math.h>
 #include <mutex>
@@ -12,11 +12,8 @@
  * interfaces it implements keep external linkage: CLAUDE.md, "Known gotchas". Layouts follow the
  * SDK's dsound.h, mmdeviceapi.h and audioclient.h. */
 namespace tt_ds {
-#pragma pack(push, 1)
-struct WAVEFORMATEX { WORD wFormatTag, nChannels; DWORD nSamplesPerSec, nAvgBytesPerSec; WORD nBlockAlign, wBitsPerSample, cbSize; };
-struct WAVEFORMATEXTENSIBLE { WAVEFORMATEX Format; WORD wValidBitsPerSample; DWORD dwChannelMask; GUID SubFormat; };
-#pragma pack(pop)
-static_assert(sizeof(WAVEFORMATEX) == 18 && sizeof(WAVEFORMATEXTENSIBLE) == 40);
+using tt_wasapi::WAVEFORMATEX;
+using tt_wasapi::WAVEFORMATEXTENSIBLE;
 struct D3DVECTOR { float x, y, z; };
 struct DSCAPS {
     DWORD dwSize, dwFlags, dwMinSecondarySampleRate, dwMaxSecondarySampleRate, dwPrimaryBuffers, dwMaxHwMixingAllBuffers,
@@ -174,50 +171,14 @@ struct IDirectSoundFXI3DL2Reverb : IDirectSoundFX<DSFXI3DL2Reverb> {
     virtual HRESULT WINAPI GetQuality(LONG *quality) = 0;
 };
 
-/* WASAPI slices (SDK vtable order) */
-struct IAudioClient_ : tt::IUnknown {
-    virtual HRESULT WINAPI Initialize(int mode, DWORD flags, int64_t dur, int64_t period, const WAVEFORMATEX *fmt, const GUID *session) = 0;
-    virtual HRESULT WINAPI GetBufferSize(UINT32 *frames) = 0;
-    virtual HRESULT WINAPI GetStreamLatency(int64_t *lat) = 0;
-    virtual HRESULT WINAPI GetCurrentPadding(UINT32 *frames) = 0;
-    virtual HRESULT WINAPI IsFormatSupported(int mode, const WAVEFORMATEX *fmt, WAVEFORMATEX **closest) = 0;
-    virtual HRESULT WINAPI GetMixFormat(WAVEFORMATEX **fmt) = 0;
-    virtual HRESULT WINAPI GetDevicePeriod(int64_t *def, int64_t *min) = 0;
-    virtual HRESULT WINAPI Start() = 0;
-    virtual HRESULT WINAPI Stop() = 0;
-    virtual HRESULT WINAPI Reset() = 0;
-    virtual HRESULT WINAPI SetEventHandle(HANDLE ev) = 0;
-    virtual HRESULT WINAPI GetService(const GUID &iid, void **out) = 0;
-};
-struct IAudioRenderClient_ : tt::IUnknown {
-    virtual HRESULT WINAPI GetBuffer(UINT32 frames, BYTE **data) = 0;
-    virtual HRESULT WINAPI ReleaseBuffer(UINT32 frames, DWORD flags) = 0;
-};
-struct IAudioCaptureClient_ : tt::IUnknown {
-    virtual HRESULT WINAPI GetBuffer(BYTE **data, UINT32 *frames, DWORD *flags, UINT64 *devpos, UINT64 *qpcpos) = 0;
-    virtual HRESULT WINAPI ReleaseBuffer(UINT32 frames) = 0;
-    virtual HRESULT WINAPI GetNextPacketSize(UINT32 *frames) = 0;
-};
-struct IPropertyStore_ : tt::IUnknown {
-    virtual HRESULT WINAPI GetCount(DWORD *n) = 0;
-    virtual HRESULT WINAPI GetAt(DWORD i, PROPERTYKEY *key) = 0;
-    virtual HRESULT WINAPI GetValue(const PROPERTYKEY &key, PROPVARIANT *v) = 0;
-};
-struct IMMDevice_ : tt::IUnknown {
-    virtual HRESULT WINAPI Activate(const GUID &iid, DWORD ctx, void *params, void **out) = 0;
-    virtual HRESULT WINAPI OpenPropertyStore(DWORD access, IPropertyStore_ **out) = 0;
-    virtual HRESULT WINAPI GetId(WCHAR **id) = 0;
-    virtual HRESULT WINAPI GetState(DWORD *state) = 0;
-};
-struct IMMDeviceCollection_ : tt::IUnknown {
-    virtual HRESULT WINAPI GetCount(UINT *n) = 0;
-    virtual HRESULT WINAPI Item(UINT i, IMMDevice_ **out) = 0;
-};
-struct IMMDeviceEnumerator_ : tt::IUnknown {
-    virtual HRESULT WINAPI EnumAudioEndpoints(int flow, DWORD mask, IMMDeviceCollection_ **out) = 0;
-    virtual HRESULT WINAPI GetDefaultAudioEndpoint(int flow, int role, IMMDevice_ **out) = 0;
-    virtual HRESULT WINAPI GetDevice(LPCWSTR id, IMMDevice_ **out) = 0;
-};
+/* WASAPI/MMDevAPI interfaces from canonical src/wasapi_com.h */
+using IAudioClient_ = tt_wasapi::IAudioClient;
+using IAudioRenderClient_ = tt_wasapi::IAudioRenderClient;
+using IAudioCaptureClient_ = tt_wasapi::IAudioCaptureClient;
+using IPropertyStore_ = tt_wasapi::IPropertyStore;
+using IMMDevice_ = tt_wasapi::IMMDevice;
+using IMMDeviceCollection_ = tt_wasapi::IMMDeviceCollection;
+using IMMDeviceEnumerator_ = tt_wasapi::IMMDeviceEnumerator;
 struct IClassFactory_ : tt::IUnknown {
     virtual HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) = 0;
     virtual HRESULT WINAPI LockServer(BOOL lock) = 0;
@@ -309,17 +270,17 @@ TT_GUID(DS3DALG_HRTF_FULL, 0xC2413340, 0x1C1B, 0x11D2, 0x94, 0xF5, 0x00, 0xC0, 0
 TT_GUID(DS3DALG_HRTF_LIGHT, 0xC2413342, 0x1C1B, 0x11D2, 0x94, 0xF5, 0x00, 0xC0, 0x4F, 0xC2, 0x8A, 0xCA);
 TT_GUID(GUID_All_Objects, 0xAA114DE5, 0xC262, 0x4169, 0xA1, 0xC8, 0x23, 0xD6, 0x98, 0xCC, 0x73, 0xB5);
 TT_GUID(GUID_NULL_, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-TT_GUID(KSDATAFORMAT_SUBTYPE_PCM_, 0x00000001, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
-TT_GUID(KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_, 0x00000003, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
-TT_GUID(CLSID_MMDeviceEnumerator_, 0xBCDE0395, 0xE52F, 0x467C, 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E);
-TT_GUID(IID_IMMDeviceEnumerator_, 0xA95664D2, 0x9614, 0x4F35, 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6);
-TT_GUID(IID_IAudioClient_, 0x1CB9AD4C, 0xDBFA, 0x4C32, 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2);
-TT_GUID(IID_IAudioRenderClient_, 0xF294ACFC, 0x3146, 0x4483, 0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2);
-TT_GUID(IID_IAudioCaptureClient_, 0xC8ADBD64, 0xE71E, 0x48A0, 0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17);
-TT_GUID(FMTID_Device_, 0xA45C254E, 0xDF1C, 0x4EFD, 0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0);
-TT_GUID(FMTID_AudioEndpoint_, 0x1DA5D803, 0xD492, 0x4EDD, 0x8C, 0x23, 0xE0, 0xC0, 0xFF, 0xEE, 0x7F, 0x0E);
-const PROPERTYKEY PKEY_Device_FriendlyName_ = { FMTID_Device_, 14 };
-const PROPERTYKEY PKEY_AudioEndpoint_GUID_ = { FMTID_AudioEndpoint_, 4 };
+inline constexpr const GUID &KSDATAFORMAT_SUBTYPE_PCM_ = tt_wasapi::KSDATAFORMAT_SUBTYPE_PCM;
+inline constexpr const GUID &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_ = tt_wasapi::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+inline constexpr const GUID &CLSID_MMDeviceEnumerator_ = tt_wasapi::CLSID_MMDeviceEnumerator;
+inline constexpr const GUID &IID_IMMDeviceEnumerator_ = tt_wasapi::IID_IMMDeviceEnumerator;
+inline constexpr const GUID &IID_IAudioClient_ = tt_wasapi::IID_IAudioClient;
+inline constexpr const GUID &IID_IAudioRenderClient_ = tt_wasapi::IID_IAudioRenderClient;
+inline constexpr const GUID &IID_IAudioCaptureClient_ = tt_wasapi::IID_IAudioCaptureClient;
+inline constexpr const GUID &FMTID_Device_ = tt_wasapi::FMTID_Device;
+inline constexpr const GUID &FMTID_AudioEndpoint_ = tt_wasapi::FMTID_AudioEndpoint;
+inline constexpr const PROPERTYKEY &PKEY_Device_FriendlyName_ = tt_wasapi::PKEY_Device_FriendlyName;
+inline constexpr const PROPERTYKEY &PKEY_AudioEndpoint_GUID_ = tt_wasapi::PKEY_AudioEndpoint_GUID;
 
 struct K32 {
     HANDLE (WINAPI *CreateEventW)(void *, BOOL, BOOL, const WCHAR *);

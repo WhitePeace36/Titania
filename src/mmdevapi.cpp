@@ -54,19 +54,17 @@ struct IClassFactory_ : tt::IUnknown {
     virtual HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) = 0;
     virtual HRESULT WINAPI LockServer(BOOL lock) = 0;
 };
-struct IMMDeviceActivator_ : tt::IUnknown {
-    virtual HRESULT WINAPI Activate(const GUID &iid, tt_wmm::IMMDevice_ *dev, void *params, void **out) = 0;
-};
 } // namespace tt_mmdev
 
 namespace {
 using namespace tt_mmdev;
 using tt_wmm::IMMDevice_;
 using tt_wmm::IMMDeviceEnumerator_;
+using tt_wmm::IMMDeviceActivator_;
 
-TT_GUID(CLSID_MMDeviceEnumerator_, 0xBCDE0395, 0xE52F, 0x467C, 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E);
-TT_GUID(IID_IMMDeviceEnumerator_, 0xA95664D2, 0x9614, 0x4F35, 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6);
-TT_GUID(IID_IMMNotificationClient_, 0x7991EEC9, 0x7E89, 0x4D85, 0x83, 0x90, 0x6C, 0x70, 0x3C, 0xEC, 0x60, 0xC0);
+constexpr const GUID &CLSID_MMDeviceEnumerator_ = tt_wasapi::CLSID_MMDeviceEnumerator;
+constexpr const GUID &IID_IMMDeviceEnumerator_ = tt_wasapi::IID_IMMDeviceEnumerator;
+constexpr const GUID &IID_IMMNotificationClient_ = tt_wasapi::IID_IMMNotificationClient;
 TT_GUID(IID_IActivateAudioInterfaceAsyncOperation, 0x72A22D78, 0xCDE4, 0x431D, 0xB8, 0xCC, 0x84, 0x3A, 0x71, 0x19, 0x9B, 0x6D);
 TT_GUID(IID_IDefaultAudioDeviceChangedEventArgs, 0x110F882F, 0x1C05, 0x4657, 0xA1, 0x8E, 0x47, 0xC9, 0xB6, 0x9F, 0x07, 0xAB);
 TT_GUID(IID_IMediaDeviceStatics, 0xAA2D9A40, 0x909F, 0x4BBA, 0xBF, 0x8B, 0x0C, 0x0D, 0x29, 0x6F, 0x14, 0xF0);
@@ -254,20 +252,20 @@ static WINAPI HRESULT tt_mmdevapi_DllRegisterServer(void) { return S_OK; }
  * preloads %WINDIR%\system32\audioses.dll to verify WASAPI availability). Serves IMMDeviceActivator class
  * factories for the WASAPI endpoint interfaces implemented in src/audio.cpp. */
 namespace {
-TT_GUID(IID_IMMDeviceActivator_, 0x3B0D0EA4, 0xD0A9, 0x4B0E, 0x93, 0x5B, 0x09, 0x51, 0x67, 0x46, 0xFA, 0xC0);
-TT_GUID(IID_IAudioClient_, 0x1CB9AD4C, 0xDBFA, 0x4C32, 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2);
-TT_GUID(IID_IAudioClient2_, 0x726778CD, 0xF60A, 0x4EDA, 0x82, 0xDE, 0xE4, 0x76, 0x10, 0xCD, 0x78, 0xAA);
-TT_GUID(IID_IAudioClient3_, 0x7ED4EE07, 0x8E67, 0x4CD4, 0x8C, 0x1A, 0x2B, 0x7A, 0x59, 0x87, 0xAD, 0x42);
-TT_GUID(IID_IAudioSessionManager_, 0xBFA971F1, 0x4D5E, 0x40BB, 0x93, 0x5E, 0x96, 0x70, 0x39, 0xBF, 0xBE, 0xE4);
-TT_GUID(IID_IAudioSessionManager2_, 0x77AA99A0, 0x1BD6, 0x484F, 0x8B, 0xC7, 0x2C, 0x65, 0x4C, 0x9A, 0x9B, 0x6F);
-TT_GUID(IID_IAudioEndpointVolume_, 0x5CDF2C82, 0x841E, 0x4546, 0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A);
-TT_GUID(IID_IAudioEndpointVolumeEx_, 0x66E11784, 0xF695, 0x4F28, 0xA5, 0x05, 0xA7, 0x08, 0x00, 0x81, 0xA7, 0x8F);
-TT_GUID(IID_IAudioMeterInformation_, 0xC02216F6, 0x8C67, 0x4B5B, 0x9D, 0x00, 0xD0, 0x08, 0xE7, 0x3E, 0x00, 0x64);
+constexpr const GUID &IID_IMMDeviceActivator_ = tt_wasapi::IID_IMMDeviceActivator;
+constexpr const GUID &IID_IAudioClient_ = tt_wasapi::IID_IAudioClient;
+constexpr const GUID &IID_IAudioClient2_ = tt_wasapi::IID_IAudioClient2;
+constexpr const GUID &IID_IAudioClient3_ = tt_wasapi::IID_IAudioClient3;
+constexpr const GUID &IID_IAudioSessionManager_ = tt_wasapi::IID_IAudioSessionManager;
+constexpr const GUID &IID_IAudioSessionManager2_ = tt_wasapi::IID_IAudioSessionManager2;
+constexpr const GUID &IID_IAudioEndpointVolume_ = tt_wasapi::IID_IAudioEndpointVolume;
+constexpr const GUID &IID_IAudioEndpointVolumeEx_ = tt_wasapi::IID_IAudioEndpointVolumeEx;
+constexpr const GUID &IID_IAudioMeterInformation_ = tt_wasapi::IID_IAudioMeterInformation;
 
 class AudioSesActivator final : public tt::Com<AudioSesActivator, IMMDeviceActivator_> {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMMDeviceActivator_ }); }
-    HRESULT WINAPI Activate(const GUID &iid, IMMDevice_ *dev, void *params, void **out) override
+    HRESULT WINAPI Activate(const GUID &iid, IMMDevice_ *dev, PROPVARIANT *params, void **out) override
     {
         if (!out) return E_POINTER;
         *out = nullptr;

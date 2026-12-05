@@ -34,7 +34,7 @@
  * Without a reachable sound server (or TITANIA_AUDIO=null) a null render endpoint consumes audio
  * at real time, so games that require an audio device still run; there are no capture endpoints.
  */
-#include "com.h"
+#include "wasapi_com.h"
 #include "audio_be.h"
 #include "mmcss.h"
 #include <initializer_list>
@@ -45,128 +45,30 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Callback interfaces Titania calls on application objects. They must have external linkage: in an
- * anonymous namespace GCC devirtualises calls to __cxa_pure_virtual (CLAUDE.md, "Known gotchas"). */
-namespace tt_audio {
-struct AUDIO_VOLUME_NOTIFICATION_DATA { GUID guidEventContext; BOOL bMuted; float fMasterVolume; UINT nChannels; float afChannelVolumes[1]; };
-struct IAudioEndpointVolumeCallback : tt::IUnknown {
-    virtual HRESULT WINAPI OnNotify(AUDIO_VOLUME_NOTIFICATION_DATA *data) = 0;
-};
-struct IMMNotificationClient : tt::IUnknown {
-    virtual HRESULT WINAPI OnDeviceStateChanged(LPCWSTR id, DWORD state) = 0;
-    virtual HRESULT WINAPI OnDeviceAdded(LPCWSTR id) = 0;
-    virtual HRESULT WINAPI OnDeviceRemoved(LPCWSTR id) = 0;
-    virtual HRESULT WINAPI OnDefaultDeviceChanged(int flow, int role, LPCWSTR id) = 0;
-    virtual HRESULT WINAPI OnPropertyValueChanged(LPCWSTR id, const PROPERTYKEY key) = 0;
-};
-struct IAudioSessionEvents : tt::IUnknown {
-    virtual HRESULT WINAPI OnDisplayNameChanged(LPCWSTR name, const GUID *ctx) = 0;
-    virtual HRESULT WINAPI OnIconPathChanged(LPCWSTR path, const GUID *ctx) = 0;
-    virtual HRESULT WINAPI OnSimpleVolumeChanged(float vol, BOOL mute, const GUID *ctx) = 0;
-    virtual HRESULT WINAPI OnChannelVolumeChanged(DWORD n, float *vols, DWORD changed, const GUID *ctx) = 0;
-    virtual HRESULT WINAPI OnGroupingParamChanged(const GUID *g, const GUID *ctx) = 0;
-    virtual HRESULT WINAPI OnStateChanged(int state) = 0;
-    virtual HRESULT WINAPI OnSessionDisconnected(int reason) = 0;
-};
-struct IAudioSessionNotification : tt::IUnknown {
-    virtual HRESULT WINAPI OnSessionCreated(tt::IUnknown *session) = 0;
-};
-} // namespace tt_audio
-using namespace tt_audio;
+using namespace tt_wasapi;
 
 namespace {
 
-TT_GUID(CLSID_MMDeviceEnumerator, 0xBCDE0395, 0xE52F, 0x467C, 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E);
-TT_GUID(IID_IMMDeviceEnumerator, 0xA95664D2, 0x9614, 0x4F35, 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6);
-TT_GUID(IID_IMMDevice, 0xD666063F, 0x1587, 0x4E43, 0x81, 0xF1, 0xB9, 0x48, 0xE8, 0x07, 0x36, 0x3F);
-TT_GUID(IID_IMMDeviceCollection, 0x0BD7A1BE, 0x7A1A, 0x44DB, 0x83, 0x97, 0xCC, 0x53, 0x92, 0x38, 0x7B, 0x5E);
-TT_GUID(IID_IMMEndpoint, 0x1BE09788, 0x6894, 0x4089, 0x85, 0x86, 0x9A, 0x2A, 0x6C, 0x26, 0x5A, 0xC5);
-TT_GUID(IID_IPropertyStore, 0x886D8EEB, 0x8CF2, 0x4446, 0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99);
-TT_GUID(IID_IAudioClient, 0x1CB9AD4C, 0xDBFA, 0x4C32, 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2);
-TT_GUID(IID_IAudioClient2, 0x726778CD, 0xF60A, 0x4EDA, 0x82, 0xDE, 0xE4, 0x76, 0x10, 0xCD, 0x78, 0xAA);
-TT_GUID(IID_IAudioClient3, 0x7ED4EE07, 0x8E67, 0x4CD4, 0x8C, 0x1A, 0x2B, 0x7A, 0x59, 0x87, 0xAD, 0x42);
-TT_GUID(IID_IAudioRenderClient, 0xF294ACFC, 0x3146, 0x4483, 0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2);
-TT_GUID(IID_IAudioCaptureClient, 0xC8ADBD64, 0xE71E, 0x48A0, 0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17);
-TT_GUID(IID_IAudioClock, 0xCD63314F, 0x3FBA, 0x4A1B, 0x81, 0x2C, 0xEF, 0x96, 0x35, 0x87, 0x28, 0xE7);
-TT_GUID(IID_IAudioAmbisonicsControl, 0x28724C91, 0xDF35, 0x4856, 0x9F, 0x76, 0xD6, 0xA2, 0x64, 0x13, 0xF3, 0xDF);
-TT_GUID(IID_IMMDeviceActivator, 0x3B0D0EA4, 0xD0A9, 0x4B0E, 0x93, 0x5B, 0x09, 0x51, 0x67, 0x46, 0xFA, 0xC0);
-TT_GUID(IID_IAudioClockAdjustment, 0xF6E4C0A0, 0x46D9, 0x4FB8, 0xBE, 0x21, 0x57, 0xA3, 0xEF, 0x2B, 0x62, 0x6C);
-TT_GUID(IID_IAudioClock2, 0x6F49FF73, 0x6727, 0x49AC, 0xA0, 0x08, 0xD9, 0x8C, 0xF5, 0xE7, 0x00, 0x48);
-TT_GUID(IID_ISimpleAudioVolume, 0x87CE5498, 0x68D6, 0x44E5, 0x92, 0x15, 0x6D, 0xA4, 0x7E, 0xF8, 0x83, 0xD8);
-TT_GUID(IID_IAudioStreamVolume, 0x93014887, 0x242D, 0x4068, 0x8A, 0x15, 0xCF, 0x5E, 0x93, 0xB9, 0x0F, 0xE3);
-TT_GUID(IID_IChannelAudioVolume, 0x1C158861, 0xB533, 0x4B30, 0xB1, 0xCF, 0xE8, 0x53, 0xE5, 0x1C, 0x59, 0xB8);
-TT_GUID(IID_IAudioSessionControl, 0xF4B1A599, 0x7266, 0x4319, 0xA8, 0xCA, 0xE7, 0x0A, 0xCB, 0x11, 0xE8, 0xCD);
-TT_GUID(IID_IAudioSessionControl2, 0xBFB7FF88, 0x7239, 0x4FC9, 0x8F, 0xA2, 0x07, 0xC9, 0x50, 0xBE, 0x9C, 0x6D);
-TT_GUID(IID_IAudioSessionManager, 0xBFA971F1, 0x4D5E, 0x40BB, 0x93, 0x5E, 0x96, 0x70, 0x39, 0xBF, 0xBE, 0xE4);
-TT_GUID(IID_IAudioSessionManager2, 0x77AA99A0, 0x1BD6, 0x484F, 0x8B, 0xC7, 0x2C, 0x65, 0x4C, 0x9A, 0x9B, 0x6F);
-TT_GUID(IID_IAudioSessionEnumerator, 0xE2F5BB11, 0x0570, 0x40CA, 0xAC, 0xDD, 0x3A, 0xA0, 0x12, 0x77, 0xDE, 0xE8);
-TT_GUID(IID_IAudioEndpointVolume, 0x5CDF2C82, 0x841E, 0x4546, 0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A);
-TT_GUID(IID_IAudioEndpointVolumeEx, 0x66E11784, 0xF695, 0x4F28, 0xA5, 0x05, 0xA7, 0x08, 0x00, 0x81, 0xA7, 0x8F);
-TT_GUID(IID_IAudioMeterInformation, 0xC02216F6, 0x8C67, 0x4B5B, 0x9D, 0x00, 0xD0, 0x08, 0xE7, 0x3E, 0x00, 0x64);
-TT_GUID(KSDATAFORMAT_SUBTYPE_PCM, 0x00000001, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
-TT_GUID(KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, 0x00000003, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
-TT_GUID(FMTID_Device, 0xA45C254E, 0xDF1C, 0x4EFD, 0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0);
-TT_GUID(FMTID_DeviceInterface, 0x026E516E, 0xB814, 0x414B, 0x83, 0xCD, 0x85, 0x6D, 0x6F, 0xEF, 0x48, 0x22);
-TT_GUID(FMTID_AudioEndpoint, 0x1DA5D803, 0xD492, 0x4EDD, 0x8C, 0x23, 0xE0, 0xC0, 0xFF, 0xEE, 0x7F, 0x0E);
-TT_GUID(FMTID_AudioEngine, 0xF19F064D, 0x082C, 0x4E27, 0xBC, 0x73, 0x68, 0x82, 0xA1, 0xBB, 0x8E, 0x4C);
 const GUID GUID_NULL_ = {};
 
-const PROPERTYKEY PKEY_Device_FriendlyName = { FMTID_Device, 14 };
-const PROPERTYKEY PKEY_Device_DeviceDesc = { FMTID_Device, 2 };
-const PROPERTYKEY PKEY_DeviceInterface_FriendlyName = { FMTID_DeviceInterface, 2 };
-const PROPERTYKEY PKEY_AudioEndpoint_FormFactor = { FMTID_AudioEndpoint, 0 };
-const PROPERTYKEY PKEY_AudioEndpoint_PhysicalSpeakers = { FMTID_AudioEndpoint, 3 };
-const PROPERTYKEY PKEY_AudioEndpoint_GUID = { FMTID_AudioEndpoint, 4 };
-const PROPERTYKEY PKEY_AudioEngine_DeviceFormat = { FMTID_AudioEngine, 0 };
 const PROPERTYKEY *const prop_keys[] = { &PKEY_Device_FriendlyName, &PKEY_Device_DeviceDesc, &PKEY_DeviceInterface_FriendlyName,
     &PKEY_AudioEndpoint_FormFactor, &PKEY_AudioEndpoint_PhysicalSpeakers, &PKEY_AudioEndpoint_GUID, &PKEY_AudioEngine_DeviceFormat };
 
-#define AUDCLNT_E_NOT_INITIALIZED ((HRESULT)0x88890001)
-#define AUDCLNT_E_ALREADY_INITIALIZED ((HRESULT)0x88890002)
-#define AUDCLNT_E_WRONG_ENDPOINT_TYPE ((HRESULT)0x88890003)
-#define AUDCLNT_E_DEVICE_INVALIDATED ((HRESULT)0x88890004)
-#define AUDCLNT_E_NOT_STOPPED ((HRESULT)0x88890005)
-#define AUDCLNT_E_BUFFER_TOO_LARGE ((HRESULT)0x88890006)
-#define AUDCLNT_E_OUT_OF_ORDER ((HRESULT)0x88890007)
-#define AUDCLNT_E_UNSUPPORTED_FORMAT ((HRESULT)0x88890008)
-#define AUDCLNT_E_INVALID_SIZE ((HRESULT)0x88890009)
-#define AUDCLNT_E_BUFFER_OPERATION_PENDING ((HRESULT)0x8889000B)
-#define AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED ((HRESULT)0x88890011)
-#define AUDCLNT_E_EVENTHANDLE_NOT_SET ((HRESULT)0x88890014)
-#define AUDCLNT_E_BUFFER_SIZE_ERROR ((HRESULT)0x88890016)
-#define AUDCLNT_E_INVALID_DEVICE_PERIOD ((HRESULT)0x88890020)
-#define AUDCLNT_S_BUFFER_EMPTY ((HRESULT)0x08890001)
-#define AUDCLNT_E_ENDPOINT_OFFLOAD_NOT_CAPABLE ((HRESULT)0x88890022)
 #define STG_E_ACCESSDENIED ((HRESULT)0x80030005)
 #define E_UNEXPECTED_ ((HRESULT)0x8000FFFF)
 /* HRESULT_FROM_WIN32(RPC_X_NULL_REF_POINTER): what the session interfaces return for a NULL pointer
  * on Windows (they are RPC proxies there); IAudioStreamVolume and the Get*Name/IconPath strings say E_POINTER */
 #define NULL_REF_ ((HRESULT)0x800706F4)
 
-#define AUDCLNT_SHAREMODE_SHARED 0
-#define AUDCLNT_STREAMFLAGS_LOOPBACK 0x00020000
-#define AUDCLNT_STREAMFLAGS_EVENTCALLBACK 0x00040000
-#define AUDCLNT_STREAMFLAGS_RATEADJUST 0x00100000
 /* every stream and session flag Windows knows: others fail Initialize with E_INVALIDARG */
 #define AUDCLNT_FLAGS_KNOWN 0xF81F0000u   /* CROSSPROCESS LOOPBACK EVENTCALLBACK NOPERSIST RATEADJUST, SRC_DEFAULT_QUALITY,
                                              EXPIREWHENUNOWNED DISPLAY_HIDE DISPLAY_HIDEWHENEXPIRED, AUTOCONVERTPCM */
-#define AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY 0x1
-#define AUDCLNT_BUFFERFLAGS_SILENT 0x2
 #define DEF_PERIOD 100000   /* 10 ms in 100 ns units */
 #define MIN_PERIOD 30000    /* 3 ms */
-enum { eRender, eCapture, eAll };
-enum : DWORD { DEVICE_STATE_ACTIVE = 1, DEVICE_STATE_DISABLED = 2, DEVICE_STATE_NOTPRESENT = 4, DEVICE_STATE_UNPLUGGED = 8, DEVICE_STATEMASK_ALL = 15 };
-enum { AudioSessionStateInactive, AudioSessionStateActive, AudioSessionStateExpired };
 /* endpoint volume range in dB; the scalar is the server's volume (tt_audio_be::VOL_NORM = 1.0), the dB value
  * the server's software-volume curve (60 * log10(scalar)) */
 constexpr float VOL_MIN_DB = -96.0f, VOL_MAX_DB = 0.0f, VOL_INC_DB = 0.5f;
 constexpr UINT VOL_STEPS = 101;   /* steps of 1 % */
-
-#pragma pack(push, 1)
-struct WAVEFORMATEX { WORD wFormatTag, nChannels; DWORD nSamplesPerSec, nAvgBytesPerSec; WORD nBlockAlign, wBitsPerSample, cbSize; };
-struct WAVEFORMATEXTENSIBLE { WAVEFORMATEX Format; WORD wValidBitsPerSample; DWORD dwChannelMask; GUID SubFormat; };
-#pragma pack(pop)
-static_assert(sizeof(WAVEFORMATEX) == 18 && sizeof(WAVEFORMATEXTENSIBLE) == 40);
 
 /* ------------------------------------------------------------------ format translation */
 
@@ -584,176 +486,6 @@ WINAPI int64_t tt_TitaniaAudioTest(int what)
 }
 
 namespace {
-
-
-/* ------------------------------------------------------------------ interfaces (vtable order matters) */
-
-struct IMMDevice;
-struct IMMDeviceCollection;
-struct IPropertyStore;
-
-struct IMMDeviceEnumerator : tt::IUnknown {
-    virtual HRESULT WINAPI EnumAudioEndpoints(int flow, DWORD mask, IMMDeviceCollection **out) = 0;
-    virtual HRESULT WINAPI GetDefaultAudioEndpoint(int flow, int role, IMMDevice **out) = 0;
-    virtual HRESULT WINAPI GetDevice(LPCWSTR id, IMMDevice **out) = 0;
-    virtual HRESULT WINAPI RegisterEndpointNotificationCallback(IMMNotificationClient *cb) = 0;
-    virtual HRESULT WINAPI UnregisterEndpointNotificationCallback(IMMNotificationClient *cb) = 0;
-};
-struct IMMDeviceCollection : tt::IUnknown {
-    virtual HRESULT WINAPI GetCount(UINT *n) = 0;
-    virtual HRESULT WINAPI Item(UINT i, IMMDevice **out) = 0;
-};
-struct IMMDevice : tt::IUnknown {
-    virtual HRESULT WINAPI Activate(const GUID &iid, DWORD ctx, PROPVARIANT *params, void **out) = 0;
-    virtual HRESULT WINAPI OpenPropertyStore(DWORD access, IPropertyStore **out) = 0;
-    virtual HRESULT WINAPI GetId(LPWSTR *id) = 0;
-    virtual HRESULT WINAPI GetState(DWORD *state) = 0;
-};
-struct IMMEndpoint : tt::IUnknown {
-    virtual HRESULT WINAPI GetDataFlow(int *flow) = 0;
-};
-struct IPropertyStore : tt::IUnknown {
-    virtual HRESULT WINAPI GetCount(DWORD *n) = 0;
-    virtual HRESULT WINAPI GetAt(DWORD i, PROPERTYKEY *key) = 0;
-    virtual HRESULT WINAPI GetValue(const PROPERTYKEY &key, PROPVARIANT *v) = 0;
-    virtual HRESULT WINAPI SetValue(const PROPERTYKEY &key, const PROPVARIANT &v) = 0;
-    virtual HRESULT WINAPI Commit() = 0;
-};
-struct IAudioClient3 : tt::IUnknown {
-    /* IAudioClient */
-    virtual HRESULT WINAPI Initialize(int mode, DWORD flags, REFERENCE_TIME dur, REFERENCE_TIME period, const WAVEFORMATEX *fmt, const GUID *session) = 0;
-    virtual HRESULT WINAPI GetBufferSize(UINT32 *frames) = 0;
-    virtual HRESULT WINAPI GetStreamLatency(REFERENCE_TIME *lat) = 0;
-    virtual HRESULT WINAPI GetCurrentPadding(UINT32 *frames) = 0;
-    virtual HRESULT WINAPI IsFormatSupported(int mode, const WAVEFORMATEX *fmt, WAVEFORMATEX **closest) = 0;
-    virtual HRESULT WINAPI GetMixFormat(WAVEFORMATEX **fmt) = 0;
-    virtual HRESULT WINAPI GetDevicePeriod(REFERENCE_TIME *def, REFERENCE_TIME *min) = 0;
-    virtual HRESULT WINAPI Start() = 0;
-    virtual HRESULT WINAPI Stop() = 0;
-    virtual HRESULT WINAPI Reset() = 0;
-    virtual HRESULT WINAPI SetEventHandle(HANDLE ev) = 0;
-    virtual HRESULT WINAPI GetService(const GUID &iid, void **out) = 0;
-    /* IAudioClient2 */
-    virtual HRESULT WINAPI IsOffloadCapable(int category, BOOL *capable) = 0;
-    virtual HRESULT WINAPI SetClientProperties(const void *props) = 0;
-    virtual HRESULT WINAPI GetBufferSizeLimits(const WAVEFORMATEX *fmt, BOOL event, REFERENCE_TIME *min, REFERENCE_TIME *max) = 0;
-    /* IAudioClient3 */
-    virtual HRESULT WINAPI GetSharedModeEnginePeriod(const WAVEFORMATEX *fmt, UINT32 *def, UINT32 *fund, UINT32 *min, UINT32 *max) = 0;
-    virtual HRESULT WINAPI GetCurrentSharedModeEnginePeriod(WAVEFORMATEX **fmt, UINT32 *period) = 0;
-    virtual HRESULT WINAPI InitializeSharedAudioStream(DWORD flags, UINT32 period, const WAVEFORMATEX *fmt, const GUID *session) = 0;
-};
-struct IAudioRenderClient : tt::IUnknown {
-    virtual HRESULT WINAPI GetBuffer(UINT32 frames, BYTE **data) = 0;
-    virtual HRESULT WINAPI ReleaseBuffer(UINT32 frames, DWORD flags) = 0;
-};
-struct IAudioCaptureClient : tt::IUnknown {
-    virtual HRESULT WINAPI GetBuffer(BYTE **data, UINT32 *frames, DWORD *flags, UINT64 *devpos, UINT64 *qpcpos) = 0;
-    virtual HRESULT WINAPI ReleaseBuffer(UINT32 frames) = 0;
-    virtual HRESULT WINAPI GetNextPacketSize(UINT32 *frames) = 0;
-};
-struct IAudioClock : tt::IUnknown {
-    virtual HRESULT WINAPI GetFrequency(UINT64 *f) = 0;
-    virtual HRESULT WINAPI GetPosition(UINT64 *pos, UINT64 *qpc) = 0;
-    virtual HRESULT WINAPI GetCharacteristics(DWORD *c) = 0;
-};
-struct IAudioAmbisonicsControl : tt::IUnknown {
-    virtual HRESULT WINAPI SetData(const void *params, UINT32 size) = 0;
-    virtual HRESULT WINAPI SetHeadTracking(BOOL on) = 0;
-    virtual HRESULT WINAPI GetHeadTracking(BOOL *on) = 0;
-    virtual HRESULT WINAPI SetRotation(float x, float y, float z, float w) = 0;
-};
-struct IMMDeviceActivator : tt::IUnknown {
-    virtual HRESULT WINAPI Activate(const GUID &iid, IMMDevice *dev, PROPVARIANT *params, void **out) = 0;
-};
-struct IAudioClockAdjustment : tt::IUnknown {
-    virtual HRESULT WINAPI SetSampleRate(float rate) = 0;
-};
-struct IAudioClock2 : tt::IUnknown {
-    virtual HRESULT WINAPI GetDevicePosition(UINT64 *pos, UINT64 *qpc) = 0;
-};
-struct ISimpleAudioVolume : tt::IUnknown {
-    virtual HRESULT WINAPI SetMasterVolume(float v, const GUID *ctx) = 0;
-    virtual HRESULT WINAPI GetMasterVolume(float *v) = 0;
-    virtual HRESULT WINAPI SetMute(BOOL m, const GUID *ctx) = 0;
-    virtual HRESULT WINAPI GetMute(BOOL *m) = 0;
-};
-struct IAudioStreamVolume : tt::IUnknown {
-    virtual HRESULT WINAPI GetChannelCount(UINT32 *n) = 0;
-    virtual HRESULT WINAPI SetChannelVolume(UINT32 i, float v) = 0;
-    virtual HRESULT WINAPI GetChannelVolume(UINT32 i, float *v) = 0;
-    virtual HRESULT WINAPI SetAllVolumes(UINT32 n, const float *v) = 0;
-    virtual HRESULT WINAPI GetAllVolumes(UINT32 n, float *v) = 0;
-};
-struct IChannelAudioVolume : tt::IUnknown {
-    virtual HRESULT WINAPI GetChannelCount(UINT32 *n) = 0;
-    virtual HRESULT WINAPI SetChannelVolume(UINT32 i, float v, const GUID *ctx) = 0;
-    virtual HRESULT WINAPI GetChannelVolume(UINT32 i, float *v) = 0;
-    virtual HRESULT WINAPI SetAllVolumes(UINT32 n, const float *v, const GUID *ctx) = 0;
-    virtual HRESULT WINAPI GetAllVolumes(UINT32 n, float *v) = 0;
-};
-struct IAudioSessionControl2 : tt::IUnknown {
-    /* IAudioSessionControl */
-    virtual HRESULT WINAPI GetState(int *state) = 0;
-    virtual HRESULT WINAPI GetDisplayName(LPWSTR *name) = 0;
-    virtual HRESULT WINAPI SetDisplayName(LPCWSTR name, const GUID *ctx) = 0;
-    virtual HRESULT WINAPI GetIconPath(LPWSTR *path) = 0;
-    virtual HRESULT WINAPI SetIconPath(LPCWSTR path, const GUID *ctx) = 0;
-    virtual HRESULT WINAPI GetGroupingParam(GUID *g) = 0;
-    virtual HRESULT WINAPI SetGroupingParam(const GUID *g, const GUID *ctx) = 0;
-    virtual HRESULT WINAPI RegisterAudioSessionNotification(IAudioSessionEvents *cb) = 0;
-    virtual HRESULT WINAPI UnregisterAudioSessionNotification(IAudioSessionEvents *cb) = 0;
-    /* IAudioSessionControl2 */
-    virtual HRESULT WINAPI GetSessionIdentifier(LPWSTR *id) = 0;
-    virtual HRESULT WINAPI GetSessionInstanceIdentifier(LPWSTR *id) = 0;
-    virtual HRESULT WINAPI GetProcessId(DWORD *pid) = 0;
-    virtual HRESULT WINAPI IsSystemSoundsSession() = 0;
-    virtual HRESULT WINAPI SetDuckingPreference(BOOL opt_out) = 0;
-};
-struct IAudioSessionEnumerator : tt::IUnknown {
-    virtual HRESULT WINAPI GetCount(int *n) = 0;
-    virtual HRESULT WINAPI GetSession(int i, IAudioSessionControl2 **out) = 0;
-};
-struct IAudioSessionManager2 : tt::IUnknown {
-    /* IAudioSessionManager */
-    virtual HRESULT WINAPI GetAudioSessionControl(const GUID *session, DWORD flags, IAudioSessionControl2 **out) = 0;
-    virtual HRESULT WINAPI GetSimpleAudioVolume(const GUID *session, DWORD cross_process, ISimpleAudioVolume **out) = 0;
-    /* IAudioSessionManager2 */
-    virtual HRESULT WINAPI GetSessionEnumerator(IAudioSessionEnumerator **out) = 0;
-    virtual HRESULT WINAPI RegisterSessionNotification(IAudioSessionNotification *cb) = 0;
-    virtual HRESULT WINAPI UnregisterSessionNotification(IAudioSessionNotification *cb) = 0;
-    virtual HRESULT WINAPI RegisterDuckNotification(LPCWSTR session_id, tt::IUnknown *cb) = 0;
-    virtual HRESULT WINAPI UnregisterDuckNotification(tt::IUnknown *cb) = 0;
-};
-struct IAudioEndpointVolumeEx : tt::IUnknown {
-    /* IAudioEndpointVolume */
-    virtual HRESULT WINAPI RegisterControlChangeNotify(IAudioEndpointVolumeCallback *cb) = 0;
-    virtual HRESULT WINAPI UnregisterControlChangeNotify(IAudioEndpointVolumeCallback *cb) = 0;
-    virtual HRESULT WINAPI GetChannelCount(UINT *n) = 0;
-    virtual HRESULT WINAPI SetMasterVolumeLevel(float db, const GUID *ctx) = 0;
-    virtual HRESULT WINAPI SetMasterVolumeLevelScalar(float v, const GUID *ctx) = 0;
-    virtual HRESULT WINAPI GetMasterVolumeLevel(float *db) = 0;
-    virtual HRESULT WINAPI GetMasterVolumeLevelScalar(float *v) = 0;
-    virtual HRESULT WINAPI SetChannelVolumeLevel(UINT ch, float db, const GUID *ctx) = 0;
-    virtual HRESULT WINAPI SetChannelVolumeLevelScalar(UINT ch, float v, const GUID *ctx) = 0;
-    virtual HRESULT WINAPI GetChannelVolumeLevel(UINT ch, float *db) = 0;
-    virtual HRESULT WINAPI GetChannelVolumeLevelScalar(UINT ch, float *v) = 0;
-    virtual HRESULT WINAPI SetMute(BOOL m, const GUID *ctx) = 0;
-    virtual HRESULT WINAPI GetMute(BOOL *m) = 0;
-    virtual HRESULT WINAPI GetVolumeStepInfo(UINT *step, UINT *count) = 0;
-    virtual HRESULT WINAPI VolumeStepUp(const GUID *ctx) = 0;
-    virtual HRESULT WINAPI VolumeStepDown(const GUID *ctx) = 0;
-    virtual HRESULT WINAPI QueryHardwareSupport(DWORD *mask) = 0;
-    virtual HRESULT WINAPI GetVolumeRange(float *min, float *max, float *inc) = 0;
-    /* IAudioEndpointVolumeEx */
-    virtual HRESULT WINAPI GetVolumeRangeChannel(UINT ch, float *min, float *max, float *inc) = 0;
-};
-
-struct IAudioMeterInformation : tt::IUnknown {
-    virtual HRESULT WINAPI GetPeakValue(float *peak) = 0;
-    virtual HRESULT WINAPI GetMeteringChannelCount(UINT *n) = 0;
-    virtual HRESULT WINAPI GetChannelsPeakValues(UINT32 n, float *peaks) = 0;
-    virtual HRESULT WINAPI QueryHardwareSupport(DWORD *mask) = 0;
-};
 
 const WCHAR empty_w[] = { 0 };
 bool vol_ok(float v) { return v >= 0.0f && v <= 1.0f; }
@@ -2367,7 +2099,7 @@ public:
     explicit SessionEnumerator(std::vector<Session *> l) : list_(std::move(l)) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IAudioSessionEnumerator }); }
     HRESULT WINAPI GetCount(int *n) override { if (!n) return E_POINTER; *n = (int)list_.size(); return S_OK; }
-    HRESULT WINAPI GetSession(int i, IAudioSessionControl2 **out) override
+    HRESULT WINAPI GetSession(int i, IAudioSessionControl **out) override
     {
         if (!out) return E_POINTER;
         *out = nullptr;
@@ -2382,7 +2114,7 @@ class SessionManager final : public tt::Com<SessionManager, IAudioSessionManager
 public:
     explicit SessionManager(Device *d) : d_(d) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IAudioSessionManager, &IID_IAudioSessionManager2 }); }
-    HRESULT WINAPI GetAudioSessionControl(const GUID *session, DWORD, IAudioSessionControl2 **out) override
+    HRESULT WINAPI GetAudioSessionControl(const GUID *session, DWORD, IAudioSessionControl **out) override
     {
         if (!out) return E_POINTER;
         *out = new SessionControl(session_get(d_, session));

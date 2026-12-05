@@ -1,7 +1,7 @@
 /* xaudio2_internal.h: declarations shared by the xaudio2*.cpp files (XAudio2, see xaudio2.cpp) */
 #pragma once
 
-#include "com.h"
+#include "wasapi_com.h"
 #include "mmcss.h"
 #include <algorithm>
 #include <deque>
@@ -21,10 +21,8 @@ void tt_xa_codec_close(tt_xa_codec *c);
 /* Interfaces Titania calls on application objects (callbacks, XAPOs) need external linkage:
  * CLAUDE.md, "Known gotchas". Layouts follow the SDK's xaudio2.h/xapo.h (2.8/2.9). */
 namespace tt_xa2 {
-#pragma pack(push, 1)
-struct WAVEFORMATEX { WORD wFormatTag, nChannels; DWORD nSamplesPerSec, nAvgBytesPerSec; WORD nBlockAlign, wBitsPerSample, cbSize; };
-struct WAVEFORMATEXTENSIBLE { WAVEFORMATEX Format; WORD wValidBitsPerSample; DWORD dwChannelMask; GUID SubFormat; };
-#pragma pack(pop)
+using tt_wasapi::WAVEFORMATEX;
+using tt_wasapi::WAVEFORMATEXTENSIBLE;
 /* xaudio2.h packs its structures (pointers after a UINT32 sit at offset 4) */
 #pragma pack(push, 1)
 struct XAUDIO2_VOICE_DETAILS { UINT32 CreationFlags, ActiveFlags, InputChannels, InputSampleRate; };
@@ -144,44 +142,13 @@ struct IXAPOParameters : tt::IUnknown {
     virtual void WINAPI SetParameters(const void *params, UINT32 size) = 0;
     virtual void WINAPI GetParameters(void *params, UINT32 size) = 0;
 };
-/* WASAPI slices used for the mastering voice (SDK vtable order) */
-struct IAudioClient_ : tt::IUnknown {
-    virtual HRESULT WINAPI Initialize(int mode, DWORD flags, int64_t dur, int64_t period, const WAVEFORMATEX *fmt, const GUID *session) = 0;
-    virtual HRESULT WINAPI GetBufferSize(UINT32 *frames) = 0;
-    virtual HRESULT WINAPI GetStreamLatency(int64_t *lat) = 0;
-    virtual HRESULT WINAPI GetCurrentPadding(UINT32 *frames) = 0;
-    virtual HRESULT WINAPI IsFormatSupported(int mode, const WAVEFORMATEX *fmt, WAVEFORMATEX **closest) = 0;
-    virtual HRESULT WINAPI GetMixFormat(WAVEFORMATEX **fmt) = 0;
-    virtual HRESULT WINAPI GetDevicePeriod(int64_t *def, int64_t *min) = 0;
-    virtual HRESULT WINAPI Start() = 0;
-    virtual HRESULT WINAPI Stop() = 0;
-    virtual HRESULT WINAPI Reset() = 0;
-    virtual HRESULT WINAPI SetEventHandle(HANDLE ev) = 0;
-    virtual HRESULT WINAPI GetService(const GUID &iid, void **out) = 0;
-};
-struct IAudioRenderClient_ : tt::IUnknown {
-    virtual HRESULT WINAPI GetBuffer(UINT32 frames, BYTE **data) = 0;
-    virtual HRESULT WINAPI ReleaseBuffer(UINT32 frames, DWORD flags) = 0;
-};
-struct IPropertyStore_ : tt::IUnknown {
-    virtual HRESULT WINAPI GetCount(DWORD *n) = 0;
-    virtual HRESULT WINAPI GetAt(DWORD i, PROPERTYKEY *key) = 0;
-    virtual HRESULT WINAPI GetValue(const PROPERTYKEY &key, PROPVARIANT *v) = 0;
-};
-struct IMMDevice_ : tt::IUnknown {
-    virtual HRESULT WINAPI Activate(const GUID &iid, DWORD ctx, void *params, void **out) = 0;
-    virtual HRESULT WINAPI OpenPropertyStore(DWORD access, IPropertyStore_ **out) = 0;
-    virtual HRESULT WINAPI GetId(WCHAR **id) = 0;
-};
-struct IMMDeviceCollection_ : tt::IUnknown {
-    virtual HRESULT WINAPI GetCount(UINT *n) = 0;
-    virtual HRESULT WINAPI Item(UINT i, IMMDevice_ **out) = 0;
-};
-struct IMMDeviceEnumerator_ : tt::IUnknown {
-    virtual HRESULT WINAPI EnumAudioEndpoints(int flow, DWORD mask, IMMDeviceCollection_ **out) = 0;
-    virtual HRESULT WINAPI GetDefaultAudioEndpoint(int flow, int role, IMMDevice_ **out) = 0;
-    virtual HRESULT WINAPI GetDevice(LPCWSTR id, IMMDevice_ **out) = 0;
-};
+/* WASAPI/MMDevAPI interfaces from canonical src/wasapi_com.h */
+using IAudioClient_ = tt_wasapi::IAudioClient;
+using IAudioRenderClient_ = tt_wasapi::IAudioRenderClient;
+using IPropertyStore_ = tt_wasapi::IPropertyStore;
+using IMMDevice_ = tt_wasapi::IMMDevice;
+using IMMDeviceCollection_ = tt_wasapi::IMMDeviceCollection;
+using IMMDeviceEnumerator_ = tt_wasapi::IMMDeviceEnumerator;
 } // namespace tt_xa2
 using namespace tt_xa2;
 
@@ -190,7 +157,7 @@ namespace tt_xa2 {
 
 #define XAUDIO2_E_INVALID_CALL ((HRESULT)0x88960001)
 #define XAUDIO2_E_DEVICE_INVALIDATED ((HRESULT)0x88960004)
-#define AUDCLNT_E_DEVICE_INVALIDATED_ ((HRESULT)0x88890004)
+inline constexpr HRESULT AUDCLNT_E_DEVICE_INVALIDATED_ = tt_wasapi::AUDCLNT_E_DEVICE_INVALIDATED;
 #define XAPO_E_FORMAT_UNSUPPORTED ((HRESULT)0x88970001)
 constexpr UINT32 XAUDIO2_COMMIT_NOW = 0, XAUDIO2_VOICE_NOPITCH = 0x2, XAUDIO2_VOICE_NOSRC = 0x4, XAUDIO2_VOICE_USEFILTER = 0x8,
     XAUDIO2_VOICE_MUSIC = 0x10, XAUDIO2_PLAY_TAILS = 0x20, XAUDIO2_END_OF_STREAM = 0x40, XAUDIO2_SEND_USEFILTER = 0x80,
@@ -205,12 +172,12 @@ TT_GUID(IID_IXAudio2_28, 0x60D8DAC8, 0x5AA1, 0x4E8E, 0xB5, 0x97, 0x2F, 0x5E, 0x2
 TT_GUID(IID_IXAudio2Extension, 0x84AC29BB, 0xD619, 0x44D2, 0xB1, 0x97, 0xE4, 0xAC, 0xF7, 0xDF, 0x3E, 0xD6);
 TT_GUID(IID_IXAPO, 0xA410B984, 0x9839, 0x4819, 0xA0, 0xBE, 0x28, 0x56, 0xAE, 0x6B, 0x3A, 0xDB);
 TT_GUID(IID_IXAPOParameters, 0x26D95C66, 0x80F2, 0x499A, 0xAD, 0x54, 0x5A, 0xE7, 0xF0, 0x1C, 0x6D, 0x98);
-TT_GUID(CLSID_MMDeviceEnumerator_, 0xBCDE0395, 0xE52F, 0x467C, 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E);
-TT_GUID(IID_IMMDeviceEnumerator_, 0xA95664D2, 0x9614, 0x4F35, 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6);
-TT_GUID(IID_IAudioClient_, 0x1CB9AD4C, 0xDBFA, 0x4C32, 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2);
-TT_GUID(IID_IAudioRenderClient_, 0xF294ACFC, 0x3146, 0x4483, 0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2);
-TT_GUID(KSDATAFORMAT_SUBTYPE_PCM_, 0x00000001, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
-TT_GUID(KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_, 0x00000003, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
+inline constexpr const GUID &CLSID_MMDeviceEnumerator_ = tt_wasapi::CLSID_MMDeviceEnumerator;
+inline constexpr const GUID &IID_IMMDeviceEnumerator_ = tt_wasapi::IID_IMMDeviceEnumerator;
+inline constexpr const GUID &IID_IAudioClient_ = tt_wasapi::IID_IAudioClient;
+inline constexpr const GUID &IID_IAudioRenderClient_ = tt_wasapi::IID_IAudioRenderClient;
+inline constexpr const GUID &KSDATAFORMAT_SUBTYPE_PCM_ = tt_wasapi::KSDATAFORMAT_SUBTYPE_PCM;
+inline constexpr const GUID &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_ = tt_wasapi::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 
