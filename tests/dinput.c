@@ -695,11 +695,32 @@ static void test_joystick(IDirectInput8A *di)
         for (int i = 0; i < 2; i++) if (th[i]) { WaitForSingleObject(th[i], 5000); CloseHandle(th[i]); }
     }
     IDirectInputDevice8_Unacquire(j);
-    /* SetDataFormat dwOfs + need 32-bit overflow check */
+    /* SetDataFormat dwOfs + need 32-bit overflow & matched-object bounds/alignment checks */
     {
         DIOBJECTDATAFORMAT bad_obj = { &GUID_XAxis, 0xFFFFFFFCu, DIDFT_AXIS | DIDFT_ANYINSTANCE, 0 };
         DIDATAFORMAT bad_fmt = { sizeof bad_fmt, sizeof bad_obj, DIDF_ABSAXIS, 64, 1, &bad_obj };
         CHECK_HR(IDirectInputDevice8_SetDataFormat(j, &bad_fmt), DIERR_INVALIDPARAM);
+        /* Matching axis/POV via GUID with DIDFT_ANYINSTANCE (no DIDFT_AXIS/DIDFT_POV bits in e.dwType):
+         * must still validate 4-byte size and 4-byte alignment against the matched device object */
+        DIOBJECTDATAFORMAT oob_axis = { &GUID_XAxis, 63, DIDFT_ANYINSTANCE, 0 };
+        bad_fmt.rgodf = &oob_axis;
+        CHECK_HR(IDirectInputDevice8_SetDataFormat(j, &bad_fmt), DIERR_INVALIDPARAM);
+        DIOBJECTDATAFORMAT unal_axis = { &GUID_XAxis, 2, DIDFT_ANYINSTANCE, 0 };
+        bad_fmt.rgodf = &unal_axis;
+        CHECK_HR(IDirectInputDevice8_SetDataFormat(j, &bad_fmt), DIERR_INVALIDPARAM);
+        DIOBJECTDATAFORMAT oob_pov = { &GUID_POV, 63, DIDFT_ANYINSTANCE, 0 };
+        bad_fmt.rgodf = &oob_pov;
+        CHECK_HR(IDirectInputDevice8_SetDataFormat(j, &bad_fmt), DIERR_INVALIDPARAM);
+        DIOBJECTDATAFORMAT unal_pov = { &GUID_POV, 2, DIDFT_ANYINSTANCE, 0 };
+        bad_fmt.rgodf = &unal_pov;
+        CHECK_HR(IDirectInputDevice8_SetDataFormat(j, &bad_fmt), DIERR_INVALIDPARAM);
+        DIOBJECTDATAFORMAT ok_objs[2] = {
+            { &GUID_XAxis, 0, DIDFT_ANYINSTANCE, 0 },
+            { &GUID_POV,   4, DIDFT_ANYINSTANCE, 0 },
+        };
+        DIDATAFORMAT ok_fmt = { sizeof ok_fmt, sizeof ok_objs[0], DIDF_ABSAXIS, 64, 2, ok_objs };
+        CHECK_HR(IDirectInputDevice8_SetDataFormat(j, &ok_fmt), DI_OK);
+        CHECK_HR(IDirectInputDevice8_SetDataFormat(j, &c_dfDIJoystick2), DI_OK);
     }
     if (eff) {
         CHECK_HR(IDirectInputEffect_Download(eff), DIERR_NOTEXCLUSIVEACQUIRED);

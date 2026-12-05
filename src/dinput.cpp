@@ -1120,8 +1120,11 @@ public:
                 if ((e.dwFlags & DIDOI_ASPECTMASK) && (e.dwFlags & DIDOI_ASPECTMASK) != (o.flags & DIDOI_ASPECTMASK)) continue;
                 found = (int)i;
             }
-            if (found >= 0) map[(size_t)found] = (int)e.dwOfs;
-            else if (!(e.dwType & DIDFT_OPTIONAL)) hr = DIERR_INVALIDPARAM;
+            if (found >= 0) {
+                DWORD oneed = (dv->objs[(size_t)found].type & (DIDFT_AXIS | DIDFT_POV)) ? 4 : 1;
+                if ((uint64_t)e.dwOfs + oneed > f->dwDataSize || (oneed == 4 && (e.dwOfs & 3))) { hr = DIERR_INVALIDPARAM; break; }
+                map[(size_t)found] = (int)e.dwOfs;
+            } else if (!(e.dwType & DIDFT_OPTIONAL)) hr = DIERR_INVALIDPARAM;
         }
         if (!hr) {
             for (size_t i = 0; i < dv->objs.size(); i++) dv->objs[i].ofs = map[i];

@@ -189,9 +189,11 @@ void xcpu_handler(int sig, siginfo_t *si, void *uc)
     for (RtSlot &s : rt_slots) {
         pid_t tid = __atomic_load_n(&s.tid, __ATOMIC_ACQUIRE);
         if (tid != me) continue;
+        /* Claim our slot with the -1 sentinel before reading policy/nice so a concurrent
+         * rt_untrack + rt_track cannot reuse it and race on the non-atomic fields. */
+        if (!__atomic_compare_exchange_n(&s.tid, &tid, (pid_t)-1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
         int pol = s.policy, ni = s.nice;
-        /* Claim our slot via CAS before acting so a concurrent rt_untrack + rt_track cannot be clobbered. */
-        if (!__atomic_compare_exchange_n(&s.tid, &tid, (pid_t)0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+        __atomic_store_n(&s.tid, (pid_t)0, __ATOMIC_RELEASE);
         struct sched_param sp = {};
         /* an unprivileged thread cannot drop SCHED_RESET_ON_FORK */
         sched_setscheduler(me, pol | SCHED_RESET_ON_FORK, &sp);
@@ -201,7 +203,8 @@ void xcpu_handler(int sig, siginfo_t *si, void *uc)
     }
     /* armed again for the next runaway; with nobody demoted the kernel's next signal comes a second later */
     struct rlimit r;
-    if (demoted && !getrlimit(RLIMIT_RTTIME, &r) && rttime_soft && r.rlim_cur != rttime_soft) { r.rlim_cur = rttime_soft; setrlimit(RLIMIT_RTTIME, &r); }
+    rlim_t soft = __atomic_load_n(&rttime_soft, __ATOMIC_ACQUIRE);
+    if (demoted && !getrlimit(RLIMIT_RTTIME, &r) && soft && r.rlim_cur != soft) { r.rlim_cur = soft; setrlimit(RLIMIT_RTTIME, &r); }
     __atomic_add_fetch(&xcpu_demotions, demoted, __ATOMIC_RELAXED);
     errno = saved_errno;
 }
@@ -219,7 +222,7 @@ bool ensure_rttime(long long max_hard)
     if (want.rlim_cur != r.rlim_cur || want.rlim_max != r.rlim_max) {
         if (setrlimit(RLIMIT_RTTIME, &want)) return false;
     }
-    if (!rttime_soft) {
+    if (!__atomic_load_n(&rttime_soft, __ATOMIC_ACQUIRE)) {
         struct sigaction sa = {};
         sa.sa_sigaction = xcpu_handler;
         sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;   /* (a realtime thread may be at the end of its stack) */

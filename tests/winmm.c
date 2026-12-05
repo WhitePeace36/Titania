@@ -1055,16 +1055,41 @@ static DWORD WINAPI wo_race_pos(void *arg)
     return 0;
 }
 static HANDLE self_close_ev;
-static volatile LONG self_close_res, self_closed_msg;
+static volatile LONG self_close_res, self_closed_msg, self_close_com_ok;
 static void CALLBACK self_close_cb(HWAVEOUT h, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PTR p2)
 {
     (void)inst; (void)p1; (void)p2;
     if (msg == WOM_DONE) {
         self_close_res = (LONG)waveOutClose(h);
     } else if (msg == WOM_CLOSE) {
+        /* COM must remain initialized during WOM_CLOSE on self_close (same as WOM_DONE) */
+        HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+        if (hr == S_FALSE) { self_close_com_ok = 1; CoUninitialize(); }
+        else if (hr == S_OK) { CoUninitialize(); }
         InterlockedIncrement(&self_closed_msg);
         SetEvent(self_close_ev);
     }
+}
+typedef struct { HWAVEOUT h; volatile LONG stop, bad_pos, bad_close; } WoBusyCloseCtx;
+static DWORD WINAPI wo_busy_close_thr(void *arg)
+{
+    WoBusyCloseCtx *c = (WoBusyCloseCtx *)arg;
+    for (int i = 0; i < 200; i++) {
+        MMRESULT r = waveOutClose(c->h);
+        if (r != WAVERR_STILLPLAYING) InterlockedIncrement(&c->bad_close);
+    }
+    InterlockedExchange(&c->stop, 1);
+    return 0;
+}
+static DWORD WINAPI wo_busy_pos_thr(void *arg)
+{
+    WoBusyCloseCtx *c = (WoBusyCloseCtx *)arg;
+    while (!c->stop) {
+        MMTIME mt = { TIME_BYTES };
+        MMRESULT r = waveOutGetPosition(c->h, &mt, sizeof mt);
+        if (r != MMSYSERR_NOERROR) InterlockedIncrement(&c->bad_pos);
+    }
+    return 0;
 }
 static void test_waveout_concurrent_close(void)
 {
@@ -1085,7 +1110,7 @@ static void test_waveout_concurrent_close(void)
     }
     /* Self-thread waveOutClose from inside WOM_DONE callback (must defer cleanup to worker exit without hanging) */
     self_close_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
-    self_close_res = -1; self_closed_msg = 0;
+    self_close_res = -1; self_closed_msg = 0; self_close_com_ok = 0;
     HWAVEOUT sh = NULL;
     CHECK(waveOutOpen(&sh, WAVE_MAPPER, &wf, (DWORD_PTR)self_close_cb, 0, CALLBACK_FUNCTION) == MMSYSERR_NOERROR && sh);
     if (sh) {
@@ -1095,10 +1120,35 @@ static void test_waveout_concurrent_close(void)
         CHECK(waveOutPrepareHeader(sh, &hdr, sizeof hdr) == MMSYSERR_NOERROR);
         CHECK(waveOutWrite(sh, &hdr, sizeof hdr) == MMSYSERR_NOERROR);
         CHECK(WaitForSingleObject(self_close_ev, 5000) == WAIT_OBJECT_0);
-        CHECK(self_close_res == MMSYSERR_NOERROR && self_closed_msg == 1);
+        CHECK(self_close_res == MMSYSERR_NOERROR && self_closed_msg == 1 && self_close_com_ok == 1);
         CHECK(waveOutClose(sh) == MMSYSERR_INVALHANDLE);
     }
     CloseHandle(self_close_ev);
+    /* Polling waveOutClose while a buffer is queued (WAVERR_STILLPLAYING) must not cause concurrent
+     * waveOutGetPosition calls to fail with transient MMSYSERR_INVALHANDLE */
+    {
+        HWAVEOUT bh = NULL;
+        CHECK(waveOutOpen(&bh, WAVE_MAPPER, &wf, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR && bh);
+        if (bh) {
+            static BYTE sil2[800];
+            memset(sil2, 0x80, sizeof sil2);
+            WAVEHDR hdr = { (LPSTR)sil2, sizeof sil2 };
+            CHECK(waveOutPause(bh) == MMSYSERR_NOERROR);
+            CHECK(waveOutPrepareHeader(bh, &hdr, sizeof hdr) == MMSYSERR_NOERROR);
+            CHECK(waveOutWrite(bh, &hdr, sizeof hdr) == MMSYSERR_NOERROR);
+            WoBusyCloseCtx bctx = { bh, 0, 0, 0 };
+            HANDLE th[2] = {
+                CreateThread(NULL, 0, wo_busy_close_thr, &bctx, 0, NULL),
+                CreateThread(NULL, 0, wo_busy_pos_thr, &bctx, 0, NULL)
+            };
+            CHECK(WaitForMultipleObjects(2, th, TRUE, 5000) == WAIT_OBJECT_0);
+            CloseHandle(th[0]); CloseHandle(th[1]);
+            CHECK(bctx.bad_close == 0 && bctx.bad_pos == 0);
+            CHECK(waveOutReset(bh) == MMSYSERR_NOERROR);
+            CHECK(waveOutUnprepareHeader(bh, &hdr, sizeof hdr) == MMSYSERR_NOERROR);
+            CHECK(waveOutClose(bh) == MMSYSERR_NOERROR);
+        }
+    }
 }
 
 int main(int argc, char **argv)

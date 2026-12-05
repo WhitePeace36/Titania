@@ -848,6 +848,17 @@ MMRESULT open_handle(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD f
 
 MMRESULT close_handle(HANDLE h, bool is_stream = false)
 {
+    /* Fast path for midiOutClose on a busy stream: avoid transiently setting closing=true
+     * while buffers remain queued. */
+    if (!is_stream) {
+        MidiOutUse u(h);
+        MidiOut *chk = u.get();
+        if (!chk) return MMSYSERR_INVALHANDLE;
+        if (chk->strm) {
+            std::lock_guard<std::mutex> sl(chk->strm->lock);
+            if (!chk->strm->q.empty()) return MIDIERR_STILLPLAYING;
+        }
+    }
     MidiOut *o = nullptr;
     {
         std::unique_lock<std::mutex> l(g.lock);

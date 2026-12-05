@@ -433,7 +433,6 @@ DWORD WINAPI worker(void *arg)
     if (w->render) { w->render->Release(); w->render = nullptr; }
     w->client->Release();
     w->client = nullptr;
-    if (co_hr == S_OK || co_hr == S_FALSE) api<void (WINAPI *)()>("ole32", "CoUninitialize")();
     if (w->self_close) {
         callback(w, WOM_CLOSE, 0);
         auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
@@ -441,6 +440,7 @@ DWORD WINAPI worker(void *arg)
         tt::kill_magic(w->magic);
         delete w;
     }
+    if (co_hr == S_OK || co_hr == S_FALSE) api<void (WINAPI *)()>("ole32", "CoUninitialize")();
     return 0;
 }
 
@@ -575,6 +575,15 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
 }
 static WINAPI MMRESULT tt_waveOutClose(HANDLE h)
 {
+    /* Fast path: avoid transiently flipping closing=true (causing concurrent callers to see
+     * MMSYSERR_INVALHANDLE) when buffers are visibly still queued. */
+    {
+        WaveOutUse u(h);
+        wave_out *chk = u.get();
+        if (!chk) return MMSYSERR_INVALHANDLE;
+        std::lock_guard<std::mutex> l(chk->lock);
+        if (!chk->queue.empty()) return WAVERR_STILLPLAYING;
+    }
     wave_out *w = nullptr;
     {
         std::unique_lock<std::mutex> l(handles_lock);
@@ -928,7 +937,6 @@ DWORD WINAPI in_worker(void *arg)
     w->capture = nullptr;
     w->client->Release();
     w->client = nullptr;
-    if (co_hr == S_OK || co_hr == S_FALSE) api<void (WINAPI *)()>("ole32", "CoUninitialize")();
     if (w->self_close) {
         in_callback(w, WIM_CLOSE, 0);
         auto close_h = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
@@ -936,6 +944,7 @@ DWORD WINAPI in_worker(void *arg)
         tt::kill_magic(w->magic);
         delete w;
     }
+    if (co_hr == S_OK || co_hr == S_FALSE) api<void (WINAPI *)()>("ole32", "CoUninitialize")();
     return 0;
 }
 MMRESULT in_check_hdr(wave_in *w, WAVEHDR_ *h, UINT size)
@@ -1035,6 +1044,14 @@ static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *
 }
 static WINAPI MMRESULT tt_waveInClose(HANDLE h)
 {
+    /* Fast path: avoid transiently flipping closing=true while buffers are queued. */
+    {
+        WaveInUse u(h);
+        wave_in *chk = u.get();
+        if (!chk) return MMSYSERR_INVALHANDLE;
+        std::lock_guard<std::mutex> l(chk->lock);
+        if (!chk->queue.empty()) return WAVERR_STILLPLAYING;
+    }
     wave_in *w = nullptr;
     {
         std::unique_lock<std::mutex> l(handles_lock);
