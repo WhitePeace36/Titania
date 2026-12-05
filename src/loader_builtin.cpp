@@ -106,6 +106,8 @@ const char *tt_loader::builtin_group(const char *lname /* lowercase, no .dll */,
     /* the CLR shim (src/mscoree.cpp): a builtin only while the .NET Framework is installed; before that
      * it is a missing DLL, which installs the framework (src/redist.cpp) */
     if (!strcmp(lname, "mscoree")) { return !present || tt_mscoree_present() ? "mscoree" : NULL; }
+    /* .NET Fusion GAC API (src/fusion.cpp): fallback builtin so a native fusion.dll from an installed .NET Framework wins */
+    if (!strcmp(lname, "fusion")) return "fusion";
     /* AMD's driver libraries (src/amd_*.cpp). AGS (amd_ags_x64 / amd_ags_x86, shipped by games) is always the
      * builtin: see tt_load_library. ADL (atiadlxx, atiadlxy: one table) and the D3D12 driver extension library
      * amdxc64 exist only where an AMD GPU is, as on Windows, where AMD's driver installs them */
