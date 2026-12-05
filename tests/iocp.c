@@ -291,11 +291,21 @@ static void test_nt_remove(void)
     CHECK(pNtRemoveIoCompletion((HANDLE)0xdeadbee0, &key, &ctx, &io, &zero) == STATUS_INVALID_HANDLE);
     /* Pseudo-handles (-1, -2, -4, -5, -6) and non-IOCP handles return STATUS_OBJECT_TYPE_MISMATCH (0xC0000024) */
     {
+        LONG (WINAPI *pNtCancelIoFile)(HANDLE, IO_STATUS_BLOCK *) =
+            (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtCancelIoFile");
+        LONG (WINAPI *pNtCancelIoFileEx)(HANDLE, IO_STATUS_BLOCK *, IO_STATUS_BLOCK *) =
+            (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtCancelIoFileEx");
+        LONG (WINAPI *pNtCancelSynchronousIoFile)(HANDLE, void *, IO_STATUS_BLOCK *) =
+            (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtCancelSynchronousIoFile");
         HANDLE phs[] = { (HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-2, (HANDLE)(INT_PTR)-4, (HANDLE)(INT_PTR)-5, (HANDLE)(INT_PTR)-6 };
         for (int pi = 0; pi < 5; pi++) {
             CHECK(pNtSetIoCompletion(phs[pi], 1, NULL, 0, 0) == (LONG)0xC0000024);
             CHECK(pNtRemoveIoCompletion(phs[pi], &key, &ctx, &io, &zero) == (LONG)0xC0000024);
             CHECK(pNtRemoveIoCompletionEx(phs[pi], fi, 1, &n, &zero, FALSE) == (LONG)0xC0000024);
+            if (pNtCancelIoFile) CHECK(pNtCancelIoFile(phs[pi], &io) == (LONG)0xC0000024);
+            if (pNtCancelIoFileEx) CHECK(pNtCancelIoFileEx(phs[pi], NULL, &io) == (LONG)0xC0000024);
+            if (pNtCancelSynchronousIoFile && phs[pi] != (HANDLE)(INT_PTR)-2)
+                CHECK(pNtCancelSynchronousIoFile(phs[pi], NULL, &io) == (LONG)0xC0000024);
         }
         HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
         CHECK(ev != NULL);
@@ -303,6 +313,7 @@ static void test_nt_remove(void)
             CHECK(pNtSetIoCompletion(ev, 1, NULL, 0, 0) == (LONG)0xC0000024);
             CHECK(pNtRemoveIoCompletion(ev, &key, &ctx, &io, &zero) == (LONG)0xC0000024);
             CHECK(pNtRemoveIoCompletionEx(ev, fi, 1, &n, &zero, FALSE) == (LONG)0xC0000024);
+            if (pNtCancelSynchronousIoFile) CHECK(pNtCancelSynchronousIoFile(ev, NULL, &io) == (LONG)0xC0000024);
             CloseHandle(ev);
         }
     }

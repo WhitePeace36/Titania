@@ -5432,7 +5432,16 @@ static void test_topic357_parity(void)
     NTF(NTSTATUS, NtQueryInformationFile, HANDLE, IOSB *, void *, ULONG, int);
     NTF(NTSTATUS, NtSetInformationFile, HANDLE, IOSB *, void *, ULONG, int);
     NTF(NTSTATUS, NtQueryDirectoryFile, HANDLE, HANDLE, void *, void *, IOSB *, void *, ULONG, int, BOOLEAN, USTR *, BOOLEAN);
+    NTF(NTSTATUS, NtQueryVolumeInformationFile, HANDLE, IOSB *, void *, ULONG, int);
+    NTF(NTSTATUS, NtDeviceIoControlFile, HANDLE, HANDLE, void *, void *, IOSB *, ULONG, void *, ULONG, void *, ULONG);
+    NTF(NTSTATUS, NtFsControlFile, HANDLE, HANDLE, void *, void *, IOSB *, ULONG, void *, ULONG, void *, ULONG);
+    NTF(NTSTATUS, NtFlushBuffersFile, HANDLE, IOSB *);
+    NTF(NTSTATUS, NtSetInformationThread, HANDLE, int, void *, ULONG);
+    NTF(NTSTATUS, NtQueryInformationProcess, HANDLE, int, void *, ULONG, ULONG *);
     NTF(NTSTATUS, NtSetInformationProcess, HANDLE, int, void *, ULONG);
+    NTF(NTSTATUS, NtQuerySection, HANDLE, int, void *, SIZE_T, SIZE_T *);
+    NTF(NTSTATUS, NtQueryDirectoryObject, HANDLE, void *, ULONG, BOOLEAN, BOOLEAN, ULONG *, ULONG *);
+    NTF(NTSTATUS, NtQuerySymbolicLinkObject, HANDLE, USTR *, ULONG *);
     NTF(NTSTATUS, NtRaiseHardError, NTSTATUS, ULONG, ULONG, ULONG_PTR *, ULONG, ULONG *);
     NTF(NTSTATUS, ZwRaiseHardError, NTSTATUS, ULONG, ULONG, ULONG_PTR *, ULONG, ULONG *);
     DWORD (WINAPI *pK32GetMappedFileNameW)(HANDLE, void *, WCHAR *, DWORD) =
@@ -5516,6 +5525,32 @@ static void test_topic357_parity(void)
                 CHECK(pNtUnmapViewOfSection(GetCurrentProcess(), view) == 0);
                 CHECK(pNtQueryVirtualMemory(GetCurrentProcess(), view, 2, &qbuf, sizeof qbuf, &ret) == ST_BAD_ADDR);
             }
+            /* Review M1: direct MapViewOfFile/UnmapViewOfFile on \KnownDlls\* tracks and forgets metadata cleanly across VA reuse */
+            void *wview = MapViewOfFile(sec, FILE_MAP_READ, 0, 0, 0);
+            CHECK(wview != NULL);
+            if (wview) {
+                WCHAR mfn[512]; DWORD mn = pK32GetMappedFileNameW(GetCurrentProcess(), wview, mfn, 512);
+                CHECK(mn > 10 && !wcsncmp(mfn, L"\\Device\\", 8));
+                CHECK(pNtAreMappedFilesTheSame(nt, wview) == 0);
+                CHECK(UnmapViewOfFile(wview));
+                /* Immediately map a different \KnownDlls section via MapViewOfFile (reuses bottom-up VA) */
+                USTR uk;
+                us(&uk, sizeof(void *) == 8 ? L"\\KnownDlls\\kernel32.dll" : L"\\KnownDlls32\\kernel32.dll");
+                OA oak = { sizeof oak, NULL, &uk, 0x40, NULL, NULL };
+                HANDLE seck = NULL;
+                if (pNtOpenSection(&seck, 0x000D, &oak) == 0 && seck) {
+                    void *wview2 = MapViewOfFile(seck, FILE_MAP_READ, 0, 0, 0);
+                    CHECK(wview2 != NULL);
+                    if (wview2) {
+                        DWORD mn2 = pK32GetMappedFileNameW(GetCurrentProcess(), wview2, mfn, 512);
+                        CHECK(mn2 > 10 && !wcsncmp(mfn, L"\\Device\\", 8));
+                        CHECK(pNtAreMappedFilesTheSame(k32, wview2) == 0);
+                        CHECK(pNtAreMappedFilesTheSame(nt, wview2) == ST_NOT_SAME);
+                        CHECK(UnmapViewOfFile(wview2));
+                    }
+                    CloseHandle(seck);
+                }
+            }
             CloseHandle(sec);
         }
     }
@@ -5537,23 +5572,68 @@ static void test_topic357_parity(void)
             CHECK(pNtSetInformationFile(ph, &io, buf, 4, 43) == ST_MISMATCH);
             memset(&io, 0, sizeof io);
             CHECK(pNtQueryDirectoryFile(ph, NULL, NULL, NULL, &io, buf, sizeof buf, 1, TRUE, NULL, TRUE) == ST_MISMATCH);
+            if (pNtQueryVolumeInformationFile) {
+                memset(&io, 0, sizeof io);
+                CHECK(pNtQueryVolumeInformationFile(ph, &io, buf, sizeof buf, 4) == ST_MISMATCH);
+            }
+            if (pNtDeviceIoControlFile)
+                CHECK(pNtDeviceIoControlFile(ph, NULL, NULL, NULL, &io, 0, NULL, 0, NULL, 0) == ST_MISMATCH);
+            if (pNtFsControlFile)
+                CHECK(pNtFsControlFile(ph, NULL, NULL, NULL, &io, 0, NULL, 0, NULL, 0) == ST_MISMATCH);
+            if (pNtFlushBuffersFile)
+                CHECK(pNtFlushBuffersFile(ph, &io) == ST_MISMATCH);
+            if (pNtQuerySection) {
+                SIZE_T sret = 0;
+                CHECK(pNtQuerySection(ph, 0, buf, sizeof buf, &sret) == ST_MISMATCH);
+            }
+            {
+                void *mv = NULL; SIZE_T msz = 0;
+                CHECK(pNtMapViewOfSection(ph, GetCurrentProcess(), &mv, 0, 0, NULL, &msz, 2, 0, PAGE_READONLY) == ST_MISMATCH);
+            }
+            if (pNtQueryDirectoryObject) {
+                ULONG ctx = 0, rl = 0;
+                CHECK(pNtQueryDirectoryObject(ph, buf, sizeof buf, TRUE, TRUE, &ctx, &rl) == ST_MISMATCH);
+            }
+            if (pNtQuerySymbolicLinkObject) {
+                USTR ls = { 0, sizeof buf, (WCHAR *)buf }; ULONG rl = 0;
+                CHECK(pNtQuerySymbolicLinkObject(ph, &ls, &rl) == ST_MISMATCH);
+            }
         }
         /* Precedence checks for NtWaitForKeyedEvent */
         CHECK(pNtWaitForKeyedEvent((HANDLE)(INT_PTR)-1, (void *)1, FALSE, &zero) == ST_BAD_P1);
         CHECK(pNtWaitForKeyedEvent((HANDLE)(INT_PTR)-1, (void *)0, FALSE, (const LARGE_INTEGER *)(INT_PTR)-10000) == ST_AV);
 
-        /* NtQueryInformationThread: -1/-4/-5/-6 -> OBJECT_TYPE_MISMATCH; -2 -> SUCCESS */
-        for (int i = 0; i < 4; i++)
+        /* NtQuery/SetInformationThread: -1/-4/-5/-6 -> OBJECT_TYPE_MISMATCH; -2 -> SUCCESS */
+        for (int i = 0; i < 4; i++) {
             CHECK(pNtQueryInformationThread(phs_not_thr[i], 0, buf, sizeof buf, NULL) == ST_MISMATCH);
+            if (pNtSetInformationThread)
+                CHECK(pNtSetInformationThread(phs_not_thr[i], 17, NULL, 0) == ST_MISMATCH);
+        }
         CHECK(pNtQueryInformationThread((HANDLE)(INT_PTR)-2, 0, buf, sizeof(void *) == 8 ? 48 : 28, NULL) == 0);
 
-        /* Real non-file handle on file NT syscalls -> OBJECT_TYPE_MISMATCH */
+        /* NtQuery/SetInformationProcess on token pseudo-handles (-4/-5/-6) -> OBJECT_TYPE_MISMATCH */
+        {
+            HANDLE toks[] = { (HANDLE)(INT_PTR)-4, (HANDLE)(INT_PTR)-5, (HANDLE)(INT_PTR)-6 };
+            for (int i = 0; i < 3; i++) {
+                if (pNtQueryInformationProcess)
+                    CHECK(pNtQueryInformationProcess(toks[i], 0, buf, sizeof buf, NULL) == ST_MISMATCH);
+                CHECK(pNtSetInformationProcess(toks[i], 31, buf, 4) == ST_MISMATCH);
+            }
+        }
+
+        /* Real non-file handle on file/volume/section/thread NT syscalls -> OBJECT_TYPE_MISMATCH */
         HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
         CHECK(ev != NULL);
         if (ev) {
             CHECK(pNtQueryInformationFile(ev, &io, buf, sizeof buf, 5) == ST_MISMATCH);
             CHECK(pNtSetInformationFile(ev, &io, buf, 4, 43) == ST_MISMATCH);
             CHECK(pNtQueryDirectoryFile(ev, NULL, NULL, NULL, &io, buf, sizeof buf, 1, TRUE, NULL, TRUE) == ST_MISMATCH);
+            if (pNtQueryVolumeInformationFile)
+                CHECK(pNtQueryVolumeInformationFile(ev, &io, buf, sizeof buf, 4) == ST_MISMATCH);
+            if (pNtSetInformationThread)
+                CHECK(pNtSetInformationThread(ev, 17, NULL, 0) == ST_MISMATCH);
+            if (pNtQuerySection)
+                CHECK(pNtQuerySection(ev, 0, buf, sizeof buf, NULL) == ST_MISMATCH);
             CloseHandle(ev);
         }
     }
@@ -5585,7 +5665,9 @@ static void test_topic357_parity(void)
         }
         CHECK(pNtRaiseHardError((NTSTATUS)0xC0000001, 0, 0, NULL, 6 /* OptionShutdownSystem */, &resp) == ST_PRIV);
         resp = 0xDEADBEEFu;
-        CHECK(pNtRaiseHardError((NTSTATUS)0xC0000001, 0, 0, NULL, 0 /* OptionAbortRetryIgnore */, &resp) == 0 && resp == 7 /* ResponseNotHandled */);
+        CHECK(pNtRaiseHardError((NTSTATUS)0xC0000001, 0, 0, NULL, 0 /* OptionAbortRetryIgnore */, &resp) == 0 && resp == 1 /* ResponseNotHandled */);
+        resp = 0xDEADBEEFu;
+        CHECK(pNtRaiseHardError((NTSTATUS)0xC0000001, 0, 0, NULL, 1 /* OptionOk */, &resp) == 0 && resp == 1 /* ResponseNotHandled */);
         resp = 0xDEADBEEFu;
         CHECK(pZwRaiseHardError((NTSTATUS)0xC0000001, 0, 0, NULL, 7 /* OptionOkNoWait */, &resp) == 0 && resp == 6 /* ResponseOk */);
     }
