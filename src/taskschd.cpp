@@ -100,6 +100,7 @@ bool var_str(const VARIANT &v, std::string *s)
 bool valid_sddl(const std::string &sd)
 {
     if (sd.empty()) return true;
+    if (sd.size() > 65536) return false;
     for (unsigned char c : sd) if (c == '\r' || c == '\n' || c == '\0') return false;
     if (sd.find(':') == std::string::npos) return false;
     typedef BOOL (WINAPI *cvt_t)(const char *, DWORD, void **, ULONG *);
@@ -1292,16 +1293,20 @@ struct TaskFolder final : Disp<TaskFolder> {
         std::string h = tasks_dir();
         if (h.empty()) return TS_HR_WIN32(206);   /* ERROR_FILENAME_EXCED_RANGE: the prefix's path is too long */
         bool created = false;
+        std::vector<std::string> made_dirs;
+        auto rollback_dirs = [&]() {
+            for (auto it = made_dirs.rbegin(); it != made_dirs.rend(); ++it) rmdir(it->c_str());
+        };
         for (size_t i = 0; i < p.size(); i++) {
             std::vector<std::string> sub(p.begin(), p.begin() + (long)i + 1);
             bool dir; std::string x = host_path(sub, &dir);
-            if (!x.empty() && !dir) return ERR_ALREADY_EXISTS;   /* a task of that name */
-            if (x.empty()) { x = h + "/" + p[i]; if (mkdir(x.c_str(), 0755)) return TS_HR_WIN32(5); created = true; }
+            if (!x.empty() && !dir) { rollback_dirs(); return ERR_ALREADY_EXISTS; }   /* a task of that name */
+            if (x.empty()) { x = h + "/" + p[i]; if (mkdir(x.c_str(), 0755)) { rollback_dirs(); return TS_HR_WIN32(5); } made_dirs.push_back(x); created = true; }
             else p[i] = sub[i];
             h = x;
         }
         if (!created) return ERR_ALREADY_EXISTS;
-        if (!sd.empty() && !set_folder_sd(join_path(p), sd)) return TS_HR_WIN32(5);
+        if (!sd.empty() && !set_folder_sd(join_path(p), sd)) { rollback_dirs(); return TS_HR_WIN32(5); }
         if (out) *out = new TaskFolder(p);
         return S_OK;
     }
@@ -1564,7 +1569,7 @@ HRESULT ts::register_task(const std::string &base, const std::string &name, Node
         st.elevated = rights == 2;   /* H2: only a task an administrator registered may run elevated */
         st.registered = time(nullptr);
         if (!save_state(tp, st)) {
-            if (!exists) unlink(h.c_str());
+            if (!exists) { unlink(h.c_str()); drop_state(tp); }
             return TS_HR_WIN32(5);
         }
     }

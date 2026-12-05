@@ -86,7 +86,7 @@ bool read_line(int fd, std::string *out, int timeout_ms)
         int rem = -1;
         if (deadline >= 0) {
             int64_t left = deadline - mono_ms();
-            if (left <= 0) return false;
+            if (left < 0) return false;
             rem = left > INT32_MAX ? INT32_MAX : (int)left;
         }
         pollfd p = { fd, POLLIN, 0 };
@@ -216,13 +216,14 @@ std::string expand(const std::string &s)
     e(w.c_str(), b.data(), n + 1);
     return u8(b.data());
 }
-/* $(Arg0) ... $(Arg31): the parameters Run was given (single forward pass: no recursive expansion / DoS) */
+/* $(Arg0) ... $(Arg31): the parameters Run was given (single forward pass, output capped to prevent OOM amplification) */
 std::string substitute(const std::string &s, const std::vector<std::string> &args)
 {
+    constexpr size_t MAX_SUB_OUT = 128 * 1024;
     std::string out;
-    out.reserve(s.size());
+    out.reserve(s.size() < MAX_SUB_OUT ? s.size() : MAX_SUB_OUT);
     size_t i = 0, n = s.size();
-    while (i < n) {
+    while (i < n && out.size() < MAX_SUB_OUT) {
         if (s[i] == '$' && i + 6 < n && !s.compare(i, 5, "$(Arg")) {
             size_t j = i + 5;
             if (j < n && s[j] >= '0' && s[j] <= '9') {
@@ -233,7 +234,11 @@ std::string substitute(const std::string &s, const std::vector<std::string> &arg
                     k++;
                 }
                 if (k < n && s[k] == ')' && idx < 32) {
-                    if (idx < args.size()) out += args[idx];
+                    if (idx < args.size()) {
+                        size_t rem = MAX_SUB_OUT - out.size();
+                        size_t take = args[idx].size() < rem ? args[idx].size() : rem;
+                        out.append(args[idx], 0, take);
+                    }
                     i = k + 1;
                     continue;
                 }

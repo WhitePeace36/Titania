@@ -145,18 +145,24 @@ static void access_check(const SD_ *sd, const token *tk, DWORD desired, const GE
         const BYTE *p = (const BYTE *)(acl + 1);
         for (WORD i = 0; i < acl->AceCount; i++) {
             WORD sz; memcpy(&sz, p + 2, 2);
-            if (!(p[1] & 0x08) && (p[0] == 0 || p[0] == 1 || p[0] == 0xA) && sid_eq(p + 8, ownr.b)) has_ownr = true;
+            if (!(p[1] & 0x08)) {
+                BYTE t = p[0];
+                if (t == 0 || t == 1 || t == 5 || t == 6 || t == 0xA || t == 0xC) {
+                    const BYTE *sid;
+                    if (ace_type_applies(p, types, ntypes, &sid) && sid_eq(sid, ownr.b)) has_ownr = true;
+                }
+            }
             p += sz;
         }
         DWORD implicit = has_ownr ? 0 : 0x00060000 /* READ_CONTROL | WRITE_DAC */;
         bool denied = false;
         DWORD g1 = dacl_pass(acl, snap, is_owner, false, self, want, max, map, types, ntypes, granted | (is_owner ? implicit : 0), &denied);
-        if (denied) { r.status = ST_ACCESS_DENIED_; return; }
+        if (denied) { r.status = ST_ACCESS_DENIED_; r.nused = 0; return; }
         if (!snap.restrict_sids.empty()) {
             bool r_owner = false;
             for (size_t i = 0; i < snap.restrict_sids.size() && owner; i++) if (sid_eq(owner, snap.restrict_sids[i].b)) r_owner = true;
             DWORD g2 = dacl_pass(acl, snap, r_owner, true, self, want, max, map, types, ntypes, granted | (r_owner ? implicit : 0), &denied);
-            if (denied) { r.status = ST_ACCESS_DENIED_; return; }
+            if (denied) { r.status = ST_ACCESS_DENIED_; r.nused = 0; return; }
             g1 &= g2;
         }
         granted = g1;
@@ -355,10 +361,13 @@ static WINAPI BOOL tt_AddConditionalAce(ACL_ *acl, DWORD rev, DWORD flags, UCHAR
     ok = ok && p == e;
     free(u);
     if (!ok) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    BYTE *end = acl_end(acl); DWORD l = 8 + sid_len(sid) + (DWORD)bin.size();
+    BYTE *end = acl_end(acl);
+    if (!end) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (acl->AceCount == 0xFFFF) { tt_set_last_error(1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
+    size_t l = 8 + (size_t)sid_len(sid) + bin.size();
     size_t used = (size_t)(end - (BYTE *)acl);
-    if (used + l > acl->AclSize) { if (rlen) *rlen = (DWORD)(used + l); tt_set_last_error(1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
-    end[0] = type; end[1] = (BYTE)flags; *(WORD *)(end + 2) = (WORD)l; memcpy(end + 4, &mask, 4);
+    if (l > 0xFFFF || l > (size_t)acl->AclSize - used) { if (rlen) *rlen = (DWORD)(used + l); tt_set_last_error(1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
+    end[0] = type; end[1] = (BYTE)flags; WORD wl = (WORD)l; memcpy(end + 2, &wl, 2); memcpy(end + 4, &mask, 4);
     memcpy(end + 8, sid, sid_len(sid)); memcpy(end + 8 + sid_len(sid), bin.data(), bin.size());
     acl->AceCount++;
     return TRUE;

@@ -237,17 +237,34 @@ bool file_load(const std::string &path, std::vector<cred_rec> *out)
     OPENSSL_cleanse(plain.data(), plain.size());
     return true;
 }
+bool rand_bytes(void *buf, size_t len)
+{
+    unsigned char *p = (unsigned char *)buf;
+    while (len > 0) {
+        ssize_t n = getrandom(p, len, 0);
+        if (n < 0) { if (errno == EINTR) continue; return false; }
+        if (n == 0) return false;
+        p += (size_t)n;
+        len -= (size_t)n;
+    }
+    return true;
+}
 bool file_save(const std::string &path, const std::vector<cred_rec> &recs)
 {
     std::string plain;
     put32(plain, (uint32_t)recs.size());
-    for (const cred_rec &r : recs) { std::string s = serialize(r); put32(plain, (uint32_t)s.size()); plain += s; }
+    for (const cred_rec &r : recs) {
+        std::string s = serialize(r);
+        put32(plain, (uint32_t)s.size());
+        plain += s;
+        OPENSSL_cleanse(s.data(), s.size());
+    }
     unsigned char key[32];
-    if (!tt_dpapi_key(key)) return false;
+    if (!tt_dpapi_key(key)) { OPENSSL_cleanse(plain.data(), plain.size()); return false; }
     std::string out(32 + plain.size(), '\0');
     memcpy(out.data(), "TTCR", 4);
     unsigned char *nonce = (unsigned char *)out.data() + 4, *tag = nonce + 12, *ct = tag + 16;
-    if (getrandom(nonce, 12, 0) != 12) { OPENSSL_cleanse(key, sizeof key); OPENSSL_cleanse(plain.data(), plain.size()); return false; }
+    if (!rand_bytes(nonce, 12)) { OPENSSL_cleanse(key, sizeof key); OPENSSL_cleanse(plain.data(), plain.size()); return false; }
     EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new(); int l = 0;
     int ok = EVP_EncryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, nonce) && EVP_EncryptUpdate(c, NULL, &l, (const unsigned char *)out.data(), 4) &&
              EVP_EncryptUpdate(c, ct, &l, (const unsigned char *)plain.data(), (int)plain.size()) && EVP_EncryptFinal_ex(c, ct + l, &l) &&
@@ -260,7 +277,7 @@ bool file_save(const std::string &path, const std::vector<cred_rec> &recs)
     int fd = -1;
     for (int tries = 0; tries < 16; tries++) {
         uint64_t rnd = 0;
-        if (getrandom(&rnd, sizeof rnd, 0) != (ssize_t)sizeof rnd) return false;
+        if (!rand_bytes(&rnd, sizeof rnd)) return false;
         char sfx[32]; snprintf(sfx, sizeof sfx, ".tmp.%016llx", (unsigned long long)rnd);
         tmp = path + sfx;
         fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -276,7 +293,7 @@ bool file_save(const std::string &path, const std::vector<cred_rec> &recs)
         if (r <= 0) { w = false; break; }
         done += (size_t)r;
     }
-    w = fsync(fd) == 0 && w;
+    w = w && fsync(fd) == 0;
     if (close(fd) != 0) w = false;
     if (!w || rename(tmp.c_str(), path.c_str())) { unlink(tmp.c_str()); return false; }
     return true;

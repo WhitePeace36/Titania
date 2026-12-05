@@ -373,15 +373,29 @@ WINAPI BOOL tt_sec::tt_InitializeAcl(ACL_ *acl, DWORD len, DWORD rev)
     acl->AclRevision = (BYTE)rev; acl->Sbz1 = 0; acl->AclSize = (WORD)(len & ~3u); acl->AceCount = 0; acl->Sbz2 = 0;
     return TRUE;
 }
-BYTE *tt_sec::acl_end(ACL_ *acl) { BYTE *p = (BYTE *)(acl + 1); for (WORD i = 0; i < acl->AceCount; i++) p += *(WORD *)(p + 2); return p; }
+BYTE *tt_sec::acl_end(ACL_ *acl)
+{
+    if (!acl || acl->AclSize < sizeof(ACL_)) return nullptr;
+    BYTE *p = (BYTE *)(acl + 1), *limit = (BYTE *)acl + acl->AclSize;
+    for (WORD i = 0; i < acl->AceCount; i++) {
+        if ((size_t)(limit - p) < 4) return nullptr;
+        WORD sz; memcpy(&sz, p + 2, 2);
+        if (sz < 4 || (size_t)sz > (size_t)(limit - p)) return nullptr;
+        p += sz;
+    }
+    return p;
+}
 BOOL tt_sec::add_ace(ACL_ *acl, BYTE type, BYTE flags, DWORD mask, const void *sid, DWORD rev)
 {
     if (!acl || !sid_valid(sid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    BYTE *e = acl_end(acl);
+    if (!e) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (acl->AceCount == 0xFFFF) { tt_set_last_error(1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
+    DWORD l = 8 + sid_len(sid);
+    if (l > (size_t)acl->AclSize - (size_t)(e - (BYTE *)acl)) { tt_set_last_error(1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
     /* a higher ACE revision raises the ACL's, as Windows' RtlAdd*Ace do (bug: it stayed) */
     if (rev > acl->AclRevision && rev <= 4) acl->AclRevision = (BYTE)rev;
-    BYTE *e = acl_end(acl); DWORD l = 8 + sid_len(sid);
-    if ((size_t)(e - (BYTE *)acl) + l > acl->AclSize) { tt_set_last_error(1344 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
-    e[0] = type; e[1] = flags; *(WORD *)(e + 2) = (WORD)l; *(DWORD *)(e + 4) = mask; memcpy(e + 8, sid, sid_len(sid));
+    e[0] = type; e[1] = flags; WORD wl = (WORD)l; memcpy(e + 2, &wl, 2); memcpy(e + 4, &mask, 4); memcpy(e + 8, sid, sid_len(sid));
     acl->AceCount++;
     return TRUE;
 }
@@ -402,11 +416,16 @@ static WINAPI BOOL tt_AddMandatoryAce(ACL_ *acl, DWORD rev, DWORD flags, DWORD p
 }
 static WINAPI BOOL tt_GetAce(ACL_ *acl, DWORD i, void **ace)
 {
-    if (!acl || i >= acl->AceCount || !ace) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    BYTE *p = (BYTE *)(acl + 1);
-    for (DWORD k = 0; k < i; k++) p += *(WORD *)(p + 2);
-    *ace = p;
-    return TRUE;
+    if (!acl || acl->AclSize < sizeof(ACL_) || i >= acl->AceCount || !ace) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    BYTE *p = (BYTE *)(acl + 1), *limit = (BYTE *)acl + acl->AclSize;
+    for (DWORD k = 0; k <= i; k++) {
+        if ((size_t)(limit - p) < 4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        WORD sz; memcpy(&sz, p + 2, 2);
+        if (sz < 4 || (size_t)sz > (size_t)(limit - p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (k == i) { *ace = p; return TRUE; }
+        p += sz;
+    }
+    return FALSE;
 }
 /* DeleteAce (RtlDeleteAce): the ACEs after it move up, the freed bytes are zeroed. clr.dll (the .NET
  * Framework 4) imports it and calls it at every start. */
@@ -431,6 +450,7 @@ static WINAPI BOOL tt_DeleteAce(ACL_ *acl, DWORD i)
 static WINAPI BOOL tt_AddAce(ACL_ *acl, DWORD rev, DWORD start, void *list, DWORD list_len)
 {
     if (!acl || acl->AclRevision < 2 || acl->AclRevision > 4 || acl->AclSize < sizeof(ACL_) || rev > 4 || !list) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (list_len > (DWORD)(acl->AclSize - sizeof(ACL_))) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     BYTE *l = (BYTE *)list, *p = l, *lend = l + list_len;
     DWORD add = 0;
     while (p < lend) {
@@ -452,7 +472,7 @@ static WINAPI BOOL tt_AddAce(ACL_ *acl, DWORD rev, DWORD start, void *list, DWOR
         end += sz;
     }
     if (!at) at = end;
-    if ((size_t)(end - (BYTE *)acl) + list_len > acl->AclSize) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (list_len > (size_t)acl->AclSize - (size_t)(end - (BYTE *)acl)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     memmove(at + list_len, at, (size_t)(end - at));
     memcpy(at, list, list_len);
     acl->AceCount = (WORD)(acl->AceCount + add);

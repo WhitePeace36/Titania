@@ -764,6 +764,7 @@ static bool write_atomic(const std::string &path, const void *data, size_t n)
         if (w <= 0) { ok = false; break; }
         done += (size_t)w;
     }
+    if (ok && fsync(fd) != 0) ok = false;
     if (close(fd) != 0) ok = false;
     if (!ok || rename(tmp.c_str(), path.c_str())) { unlink(tmp.c_str()); return false; }
     return true;
@@ -883,9 +884,12 @@ TaskState load_state(const std::string &path)
     TaskState s;
     FILE *f = fopen((state_dir("state") + "/" + key(path)).c_str(), "r");
     if (!f) return s;
-    char line[8192];
-    while (fgets(line, sizeof line, f)) {
-        std::string l = line; if (!l.empty() && l.back() == '\n') l.pop_back();
+    char *line = nullptr;
+    size_t cap = 0;
+    ssize_t n;
+    while ((n = getline(&line, &cap, f)) >= 0) {
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) n--;
+        std::string l(line, (size_t)n);
         if (!l.compare(0, 8, "lastrun=")) s.last_run = (time_t)strtoll(l.c_str() + 8, nullptr, 10);
         else if (!l.compare(0, 7, "result=")) s.result = (HRESULT)strtoul(l.c_str() + 7, nullptr, 16);
         else if (!l.compare(0, 7, "missed=")) s.missed = atol(l.c_str() + 7);
@@ -895,12 +899,13 @@ TaskState load_state(const std::string &path)
         else if (!l.compare(0, 5, "hash=")) s.hash = l.substr(5);
         else if (!l.compare(0, 9, "hashprev=")) s.hash_prev = l.substr(9);
     }
+    free(line);
     fclose(f);
     return s;
 }
 bool save_state(const std::string &path, const TaskState &s)
 {
-    if (s.sd.find('\n') != std::string::npos || s.sd.find('\r') != std::string::npos) return false;
+    if (s.sd.find('\n') != std::string::npos || s.sd.find('\r') != std::string::npos || s.sd.find('\0') != std::string::npos) return false;
     char b[192];
     snprintf(b, sizeof b, "lastrun=%lld\nresult=%08x\nmissed=%ld\nelevated=%d\nregistered=%lld\n", (long long)s.last_run, (unsigned)s.result, (long)s.missed,
              s.elevated ? 1 : 0, (long long)s.registered);
@@ -923,7 +928,7 @@ std::string folder_sd(const std::string &path)
 }
 bool set_folder_sd(const std::string &path, const std::string &sddl)
 {
-    if (sddl.find('\n') != std::string::npos || sddl.find('\r') != std::string::npos) return false;
+    if (sddl.find('\n') != std::string::npos || sddl.find('\r') != std::string::npos || sddl.find('\0') != std::string::npos) return false;
     std::string f = state_dir("folders") + "/" + key(path);
     if (sddl.empty()) { unlink(f.c_str()); return true; }
     return write_atomic(f, sddl.data(), sddl.size());
@@ -936,14 +941,17 @@ std::vector<Instance> instances(const std::string &path)
     std::string d = state_dir("run");
     DIR *dir = opendir(d.c_str());
     if (!dir) return r;
+    char *line = nullptr;
+    size_t cap = 0;
     while (dirent *e = readdir(dir)) {
         if (e->d_name[0] != '{') continue;
         FILE *f = fopen((d + "/" + e->d_name).c_str(), "r");
         if (!f) continue;
         Instance in; in.guid = e->d_name;
-        char line[8192];
-        while (fgets(line, sizeof line, f)) {
-            std::string l = line; if (!l.empty() && l.back() == '\n') l.pop_back();
+        ssize_t n;
+        while ((n = getline(&line, &cap, f)) >= 0) {
+            while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) n--;
+            std::string l(line, (size_t)n);
             if (!l.compare(0, 5, "path=")) in.path = l.substr(5);
             else if (!l.compare(0, 4, "pid=")) in.pid = (DWORD)strtoul(l.c_str() + 4, nullptr, 10);
             else if (!l.compare(0, 6, "start=")) in.start = (time_t)strtoll(l.c_str() + 6, nullptr, 10);
@@ -952,6 +960,7 @@ std::vector<Instance> instances(const std::string &path)
         fclose(f);
         if (!in.path.empty() && (path.empty() || !strcasecmp(path.c_str(), in.path.c_str()))) r.push_back(in);
     }
+    free(line);
     closedir(dir);
     std::sort(r.begin(), r.end(), [](const Instance &a, const Instance &b) { return a.start < b.start || (a.start == b.start && a.guid < b.guid); });
     return r;

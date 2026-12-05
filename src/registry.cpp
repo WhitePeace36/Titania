@@ -868,18 +868,16 @@ bool ensure_log(int hive)
 {
     Registry::Hive &h = reg.hv[hive];
     catch_up(hive);
-    if (h.log_fd >= 0 && h.log_ino == h.checked_ino) {
-        char head[96] = ""; uint64_t le = 0; bool boot = true;
-        ssize_t n = pread(h.log_fd, head, sizeof head - 1, 0);
-        if (n > 0) { head[n] = 0; parse_log_header(head, &le, &boot); }
-        if (boot) return true;
-    }
     if (h.log_fd >= 0) {
         char head[96] = ""; uint64_t le = 0; bool boot = false;
-        ssize_t n = pread(h.log_fd, head, sizeof head - 1, 0);
+        ssize_t n;
+        do n = pread(h.log_fd, head, sizeof head - 1, 0); while (n < 0 && errno == EINTR);
         if (n > 0) head[n] = 0;
-        if (parse_log_header(head, &le, &boot) && le == file_epoch(hive)) {
-            if (!boot) compact(hive);
+        bool hdr_ok = n > 0 && parse_log_header(head, &le, &boot);
+        bool boot_ok = boot || !reg.boot_id[0];
+        if (h.log_ino == h.checked_ino && hdr_ok && boot_ok) return true;
+        if (hdr_ok && le == file_epoch(hive)) {
+            if (!boot_ok) compact(hive);
             if (h.log_fd >= 0) h.checked_ino = h.log_ino;
             return h.log_fd >= 0;
         }
@@ -1907,8 +1905,8 @@ void seed_defaults()
 
 void ensure_loaded()
 {
-    if (reg.loaded) return;
-    reg.loaded = true;
+    if (__atomic_load_n(&reg.loaded, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&reg.loaded, true, __ATOMIC_RELEASE);
     reg.machine.name = u"MACHINE"; reg.machine.hive = 0;
     reg.users.name = u"USER"; reg.users.hive = 1;
     reg.current_user = walk(&reg.users, u".Default", true);
@@ -2485,9 +2483,9 @@ LONG need_privilege(DWORD luid)
     return tt_access_limited() && !tt_privilege_enabled(luid) ? 1314 /* ERROR_PRIVILEGE_NOT_HELD */ : 0;
 }
 
-/* the key sub below p in a view, created (with its parents) when missing and create is set; check: the program's
- * create needs KEY_CREATE_SUB_KEY on the deepest existing key */
-LONG find_key(Key *p, const char16_t *sub, int view, bool create, bool vol, Key **out, bool *created, bool check = false, HANDLE ph = nullptr,
+/* the key sub below p in a view, created (with its parents) when missing and create is set; enforce: the program's
+ * create needs KEY_CREATE_SUB_KEY on the deepest existing key (re-checked after Txn catch_up) */
+LONG find_key(Key *p, const char16_t *sub, int view, bool create, bool vol, Key **out, bool *created, bool enforce = false, HANDLE ph = nullptr,
               const std::vector<uint8_t> *init_sd = nullptr, bool init_sd_dyn = false)
 {
     *out = nullptr; *created = false;
@@ -2498,6 +2496,7 @@ LONG find_key(Key *p, const char16_t *sub, int view, bool create, bool vol, Key 
     if ((*out = walk(p, sub, false)) || !create) return *out ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
     Txn t(p->hive);
     if (p->deleted) return ERROR_KEY_DELETED;
+    if ((*out = walk(p, sub, false))) return ERROR_SUCCESS;
     /* the deepest key that exists: a volatile one takes only volatile subkeys */
     Key *a = p;
     for (const char16_t *s = sub; *s;) {
@@ -2512,7 +2511,7 @@ LONG find_key(Key *p, const char16_t *sub, int view, bool create, bool vol, Key 
     if (a->vol && !vol && !mount_of(a)) return ERROR_CHILD_MUST_BE_VOLATILE;
     /* the handle's rights when the new key goes right below it (its creator's handle may have rights its descriptor
      * does not give: Windows), else the descriptor of the deepest key on the way, which the kernel opens */
-    if (check) if (LONG e = a == p0 && ph && !is_predefined(ph) ? need(ph, a, KEY_CREATE_SUB) : need_key(a, KEY_CREATE_SUB)) return e;
+    if (enforce && app_checks()) if (LONG e = a == p0 && ph && !is_predefined(ph) ? need(ph, a, KEY_CREATE_SUB) : need_key(a, KEY_CREATE_SUB)) return e;
     Key *k = walk(p, sub, true, created, vol);
     if (!k) return ERROR_FILE_NOT_FOUND;
     if (*created) {
@@ -2564,12 +2563,12 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
     Key *p = key_of(parent, &pview, &cr);
     if (!p) { *out = nullptr; return no_key(); }
     int view = open_view(sam, pview);
-    bool check = app_checks();
     DWORD want = sam & ~(DWORD)(KEY_WOW64_32KEY | KEY_WOW64_64KEY);
-    /* the rights a handle to k gets: what the descriptor grants (a key just made: what was asked for, its creator's) */
+    /* the rights a handle to k gets: what the descriptor grants (a key just made: what was asked for, its creator's);
+     * re-evaluate app_checks() here because find_key() may have just committed init_sd or caught up a cross-process SD */
     auto grant = [&](Key *k, bool made, DWORD *g) -> LONG {
         *g = 0;
-        if (!check) return 0;
+        if (!app_checks()) return 0;
         if (made) *g = want & 0x02000000 ? 0xF003F : tt_key_map(want);
         else if (want) if (DWORD e = key_check(k, want, g)) return (LONG)e;
         *g |= KEY_TRACKED;
@@ -2602,14 +2601,14 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
         }
         if (!create) { *out = nullptr; return ERROR_FILE_NOT_FOUND; }
         bool user = existing_depth(cr.user, sub, view) > existing_depth(cr.mach, sub, view);
-        r = find_key(user ? cr.user : cr.mach, sub, view, true, vol, &k, &created, check, parent, init_sd, init_sd_dyn);
+        r = find_key(user ? cr.user : cr.mach, sub, view, true, vol, &k, &created, true, parent, init_sd, init_sd_dyn);
         if (!r) r = grant(k, created, &g);
         if (r) { *out = nullptr; return r; }
         if (disp) *disp = created ? 1 /* REG_CREATED_NEW_KEY */ : 2 /* REG_OPENED_EXISTING_KEY */;
         *out = user ? new_cr_handle(k, nullptr, view, g) : new_cr_handle(nullptr, k, view, g);
         return ERROR_SUCCESS;
     }
-    r = find_key(p, sub, view, create, vol, &k, &created, check, parent, init_sd, init_sd_dyn);
+    r = find_key(p, sub, view, create, vol, &k, &created, true, parent, init_sd, init_sd_dyn);
     if (!r) r = grant(k, created, &g);
     if (r) { *out = nullptr; return r; }
     if (disp) *disp = created ? 1 /* REG_CREATED_NEW_KEY */ : 2 /* REG_OPENED_EXISTING_KEY */;
@@ -3636,7 +3635,7 @@ bool tt_fp::sync_disk_table(const std::vector<std::string> &keys, const std::vec
  * and compact if a WAL has reached COMPACT_AT (no unconditional fsync + prefix-wide reload storm) */
 void tt_registry_flush(void)
 {
-    if (!reg.loaded) return;
+    if (!__atomic_load_n(&reg.loaded, __ATOMIC_ACQUIRE)) return;
     tt::ScopedLock l(reg.lock);
     save_mounts();
     for (int h = 0; h < 2; h++) {
@@ -3652,7 +3651,7 @@ void tt_registry_flush(void)
  * forcing compaction on live writers */
 void tt_registry_save(void)
 {
-    if (!reg.loaded) return;
+    if (!__atomic_load_n(&reg.loaded, __ATOMIC_ACQUIRE)) return;
     tt::ScopedLock l(reg.lock);
     save_mounts();
     for (int h = 0; h < 2; h++) {
@@ -4025,8 +4024,9 @@ static LONG query_multiple(HANDLE h, V *list, DWORD n, BYTE *buf, DWORD *total, 
     if (LONG e = need(h, k, KEY_QUERY)) return e;
     DWORD max = *total;
     *total = 0;
-    struct Item { DWORD type; std::vector<uint8_t> conv; const std::vector<uint8_t> *data; };
-    std::vector<Item> items(n);
+    struct Item { const Value *val; std::vector<uint8_t> conv; bool converted; };
+    std::vector<Item> items;
+    items.reserve(n < 64 ? n : 64);
     uint64_t sum = 0;
     for (DWORD i = 0; i < n; i++) {
         u16 wname;
@@ -4038,24 +4038,25 @@ static LONG query_multiple(HANDLE h, V *list, DWORD n, BYTE *buf, DWORD *total, 
         }
         const Value *found = find_value(k, cr, name);
         if (!found) return ERROR_FILE_NOT_FOUND;
-        items[i].type = found->type;
+        Item it = { found, {}, false };
         if (ansi && is_string_type(found->type)) {
-            items[i].conv = to_ansi(found->data);
-            items[i].data = &items[i].conv;
-        } else {
-            items[i].data = &found->data;
+            it.conv = to_ansi(found->data);
+            it.converted = true;
         }
-        if (items[i].data->size() > UINT32_MAX - sum) return 534 /* ERROR_ARITHMETIC_OVERFLOW */;
-        sum += items[i].data->size();
-        list[i].type = items[i].type;
-        list[i].len = (DWORD)items[i].data->size();
+        size_t sz = it.converted ? it.conv.size() : found->data.size();
+        if (sz > UINT32_MAX - sum) return 534 /* ERROR_ARITHMETIC_OVERFLOW */;
+        sum += sz;
+        list[i].type = found->type;
+        list[i].len = (DWORD)sz;
+        items.push_back(std::move(it));
     }
     *total = (DWORD)sum;
     if (n && (!buf || sum > max)) return ERROR_MORE_DATA;
     size_t off = 0;
     for (DWORD i = 0; i < n; i++) {
-        size_t sz = items[i].data->size();
-        if (sz) memcpy(buf + off, items[i].data->data(), sz);
+        const std::vector<uint8_t> &data = items[i].converted ? items[i].conv : items[i].val->data;
+        size_t sz = data.size();
+        if (sz) memcpy(buf + off, data.data(), sz);
         list[i].ptr = (ULONG_PTR)(buf + off);
         off += sz;
     }

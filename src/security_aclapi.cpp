@@ -119,7 +119,9 @@ static WINAPI BOOL tt_GetAclInformation(ACL_ *acl, void *info, DWORD len, int cl
     }
     if (cls == 2) {
         if (len < 12) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        DWORD used = (DWORD)(acl_end(acl) - (BYTE *)acl);
+        BYTE *end = acl_end(acl);
+        if (!end) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        DWORD used = (DWORD)(end - (BYTE *)acl);
         DWORD *o = (DWORD *)info; o[0] = acl->AceCount; o[1] = used; o[2] = acl->AclSize > used ? acl->AclSize - used : 0;
         return TRUE;
     }
