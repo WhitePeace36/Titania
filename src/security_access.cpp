@@ -505,6 +505,36 @@ static BOOL create_process_token(HANDLE tok, const WCHAR *app, WCHAR *cmd, void 
     spawn_token = saved;
     return r;
 }
+/* Scoped primary token override for NtCreateUserProcess (PS_ATTRIBUTE_TOKEN): validates tok and installs
+ * it as spawn_token without modifying LastError. Returns 0 on success or an NTSTATUS on error. */
+NTSTATUS tt_spawn_token_enter(HANDLE tok, void **saved, void **held)
+{
+    *saved = nullptr; *held = nullptr;
+    if (!tok) return 0;
+    TokRef t(tok, 0x8 | 0x2 | 0x1 /* TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY */);
+    if (!t) {
+        if (t.err == ERROR_ACCESS_DENIED) return (NTSTATUS)0xC0000022u; /* STATUS_ACCESS_DENIED */
+        if ((intptr_t)tok > 0) {
+            tt::Ref any = tt::handle(tok, 0);
+            if (any && (any->type != TT_OBJ_CUSTOM || any->u.custom.kind != 'K'))
+                return (NTSTATUS)0xC0000024u; /* STATUS_OBJECT_TYPE_MISMATCH */
+        }
+        return (NTSTATUS)0xC0000008u; /* STATUS_INVALID_HANDLE */
+    }
+    if (token_type_imp(t.t)) return (NTSTATUS)0xC00000A8u; /* STATUS_BAD_TOKEN_TYPE */
+    *saved = spawn_token;
+    *held = t.t;
+    token_ref(t.t);
+    spawn_token = t.t;
+    return 0;
+}
+void tt_spawn_token_leave(void *saved, void *held)
+{
+    if (!held) return;
+    spawn_token = (token *)saved;
+    token_unref((token *)held);
+}
+
 static WINAPI BOOL tt_CreateProcessAsUserW(HANDLE tok, const WCHAR *app, WCHAR *cmd, void *pa, void *ta, BOOL inh, DWORD flags, void *env, const WCHAR *dir, void *si, void *pi)
 { return create_process_token(tok, app, cmd, pa, ta, inh, flags, env, dir, si, pi); }
 static WINAPI BOOL tt_CreateProcessAsUserA(HANDLE tok, const char *app, char *cmd, void *pa, void *ta, BOOL inh, DWORD flags, void *env, const char *dir, void *si, void *pi)

@@ -1675,21 +1675,30 @@ static WINAPI BOOL tt_DebugBreakProcess(HANDLE h)
     if (err) { tt_set_last_error(err); return FALSE; }
     return TRUE;
 }
-/* CreateProcess with DEBUG_PROCESS/DEBUG_ONLY_THIS_PROCESS (the calling thread debugs it), or by a debuggee whose
- * children are debugged with it (inherited): the new process's port. False with the last error: it was not set up. */
-bool tt_dbg_created(DWORD pid, HANDLE hproc, DWORD flags)
+/* Validate a debug object handle for PS_ATTRIBUTE_DEBUG_PORT (NtCreateUserProcess) without touching LastError. */
+NTSTATUS tt_dbg_validate_port(HANDLE h)
 {
+    tt::Ref dr; debug_object *d = nullptr;
+    return dbg_obj_ref(h, DBG_PROCESS_ASSIGN, dr, &d);
+}
+static bool dbg_created_impl(DWORD pid, HANDLE hproc, DWORD flags, HANDLE explicit_dbg, bool only_this)
+{
+    bool attach = explicit_dbg != NULL || (flags & 3) != 0;
     /* a 32-bit debugger can not debug a 64-bit process (CreateProcess fails, as on Windows) */
-    if (!TT_64 && (flags & 3) && tt_process_is_32bit(hproc) == 0) { tt_set_last_error(50 /* ERROR_NOT_SUPPORTED */); return false; }
+    if (!TT_64 && attach && tt_process_is_32bit(hproc) == 0) { tt_set_last_error(50 /* ERROR_NOT_SUPPORTED */); return false; }
     tt::Ref proc_ref, dr;
     debug_object *d = nullptr;
     HANDLE own = NULL;
-    if (flags & 3) {
-        if (NTSTATUS st = tt_DbgUiConnectToDbg()) { tt_set_last_error(win32_from_dbg_nt(st)); return false; }
+    if (attach) {
+        HANDLE dh = explicit_dbg;
+        if (!dh) {
+            if (NTSTATUS st = tt_DbgUiConnectToDbg()) { tt_set_last_error(win32_from_dbg_nt(st)); return false; }
+            dh = tt_DbgUiGetThreadDebugObject();
+        }
         proc_ref = tt::handle(hproc, TT_OBJ_PROCESS);
         if (!proc_ref) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
-        if (dbg_obj_ref(tt_DbgUiGetThreadDebugObject(), DBG_PROCESS_ASSIGN, dr, &d) != DBG_ST_SUCCESS) {
-            tt_set_last_error(ERROR_INVALID_HANDLE); return false;
+        if (NTSTATUS st = dbg_obj_ref(dh, DBG_PROCESS_ASSIGN, dr, &d)) {
+            tt_set_last_error(win32_from_dbg_nt(st)); return false;
         }
         __atomic_add_fetch(&proc_ref->refs, 1, __ATOMIC_ACQ_REL);
         own = tt_handle_alloc(proc_ref.get());
@@ -1701,9 +1710,9 @@ bool tt_dbg_created(DWORD pid, HANDLE hproc, DWORD flags)
     DWORD err = tt_hbroker_debug((pid_t)pid, HD_CREATED, 0, sv[1], &out);
     close(sv[1]);
     if (err) { close(sv[0]); if (own) tt_handle_close(own); tt_set_last_error(err); return false; }
-    if (flags & 3) {
+    if (attach) {
         pthread_mutex_lock(&d->mu);
-        add_target_locked(d, pid, sv[0], own, (flags & 2) != 0);
+        add_target_locked(d, pid, sv[0], own, explicit_dbg ? only_this : (flags & 2) != 0);
         pthread_mutex_unlock(&d->mu);
         return true;
     }
@@ -1714,6 +1723,16 @@ bool tt_dbg_created(DWORD pid, HANDLE hproc, DWORD flags)
     close(sv[0]);
     if (!ok) { tt_set_last_error(ERROR_ACCESS_DENIED); return false; }
     return true;
+}
+/* CreateProcess with DEBUG_PROCESS/DEBUG_ONLY_THIS_PROCESS (the calling thread debugs it), or by a debuggee whose
+ * children are debugged with it (inherited): the new process's port. False with the last error: it was not set up. */
+bool tt_dbg_created(DWORD pid, HANDLE hproc, DWORD flags)
+{
+    return dbg_created_impl(pid, hproc, flags, NULL, (flags & 2) != 0);
+}
+bool tt_dbg_created_port(DWORD pid, HANDLE hproc, HANDLE dbg_handle, bool only_this)
+{
+    return dbg_created_impl(pid, hproc, 0, dbg_handle, only_this);
 }
 
 /* ================================================================== hardware breakpoints (Dr0-3, Dr7) */
