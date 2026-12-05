@@ -2067,6 +2067,110 @@ static void test_service_namespace(const char *self)
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(go); CloseHandle(rdy);
 }
 
+/* SRWLOCK writer fairness, TryAcquireSRWLock* under queued writer, and SleepConditionVariableSRW stress */
+static SRWLOCK srw_fair_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE srw_fair_cv = CONDITION_VARIABLE_INIT;
+static volatile LONG srw_active_readers, srw_active_writers, srw_violations, srw_stop, srw_writes_done, srw_reads_done;
+static DWORD WINAPI srw_reader_thr(void *arg)
+{
+    (void)arg;
+    while (!InterlockedCompareExchange(&srw_stop, 0, 0)) {
+        AcquireSRWLockShared(&srw_fair_lock);
+        InterlockedIncrement(&srw_active_readers);
+        if (InterlockedCompareExchange(&srw_active_writers, 0, 0) != 0) InterlockedIncrement(&srw_violations);
+        InterlockedIncrement(&srw_reads_done);
+        InterlockedDecrement(&srw_active_readers);
+        ReleaseSRWLockShared(&srw_fair_lock);
+    }
+    return 0;
+}
+static DWORD WINAPI srw_writer_thr(void *arg)
+{
+    int iters = (int)(INT_PTR)arg;
+    for (int i = 0; i < iters; i++) {
+        AcquireSRWLockExclusive(&srw_fair_lock);
+        LONG w = InterlockedIncrement(&srw_active_writers);
+        if (w != 1 || InterlockedCompareExchange(&srw_active_readers, 0, 0) != 0) InterlockedIncrement(&srw_violations);
+        InterlockedIncrement(&srw_writes_done);
+        InterlockedDecrement(&srw_active_writers);
+        ReleaseSRWLockExclusive(&srw_fair_lock);
+        if ((i & 7) == 0) Sleep(0);
+    }
+    return 0;
+}
+static SRWLOCK srw_block_lock = SRWLOCK_INIT;
+static HANDLE srw_block_ev;
+static DWORD WINAPI srw_queued_writer(void *arg)
+{
+    (void)arg;
+    SetEvent(srw_block_ev);
+    AcquireSRWLockExclusive(&srw_block_lock);
+    ReleaseSRWLockExclusive(&srw_block_lock);
+    return 0;
+}
+static DWORD WINAPI srw_cv_shared_waiter(void *arg)
+{
+    volatile LONG *ready = (volatile LONG *)arg;
+    AcquireSRWLockShared(&srw_fair_lock);
+    while (!InterlockedCompareExchange(ready, 0, 0))
+        SleepConditionVariableSRW(&srw_fair_cv, &srw_fair_lock, 5000, CONDITION_VARIABLE_LOCKMODE_SHARED);
+    if (InterlockedCompareExchange(&srw_active_writers, 0, 0) != 0) InterlockedIncrement(&srw_violations);
+    ReleaseSRWLockShared(&srw_fair_lock);
+    return 0;
+}
+static void test_srw_fairness(void)
+{
+    /* 1. TryAcquireSRWLockShared must yield once an exclusive writer is queued behind a shared reader */
+    InitializeSRWLock(&srw_block_lock);
+    srw_block_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    AcquireSRWLockShared(&srw_block_lock);
+    HANDLE w = thread(srw_queued_writer, NULL);
+    WaitForSingleObject(srw_block_ev, 5000);
+    /* Wait briefly for the writer to finish its fast spin and register WRITER_WAITING */
+    BOOLEAN blocked = FALSE;
+    for (int i = 0; i < 200; i++) {
+        if (!TryAcquireSRWLockShared(&srw_block_lock)) { blocked = TRUE; break; }
+        ReleaseSRWLockShared(&srw_block_lock);
+        Sleep(1);
+    }
+    CHECK(blocked);
+    CHECK(!TryAcquireSRWLockExclusive(&srw_block_lock));
+    ReleaseSRWLockShared(&srw_block_lock);
+    join(w);
+    CloseHandle(srw_block_ev);
+    CHECK(TryAcquireSRWLockExclusive(&srw_block_lock));
+    ReleaseSRWLockExclusive(&srw_block_lock);
+
+    /* 2. Writer fairness & mutual exclusion under heavy continuous reader pressure */
+    InitializeSRWLock(&srw_fair_lock);
+    srw_active_readers = srw_active_writers = srw_violations = srw_stop = srw_writes_done = srw_reads_done = 0;
+    HANDLE readers[6], writers[2];
+    for (int i = 0; i < 6; i++) readers[i] = thread(srw_reader_thr, NULL);
+    DWORD t0 = GetTickCount();
+    for (int i = 0; i < 2; i++) writers[i] = thread(srw_writer_thr, (void *)(INT_PTR)200);
+    for (int i = 0; i < 2; i++) join(writers[i]);
+    DWORD elapsed = GetTickCount() - t0;
+    InterlockedExchange(&srw_stop, 1);
+    for (int i = 0; i < 6; i++) join(readers[i]);
+    CHECK(srw_writes_done == 400);
+    CHECK(srw_reads_done > 0);
+    CHECK(srw_violations == 0);
+    CHECK(elapsed < 10000);
+
+    /* 3. SleepConditionVariableSRW in SHARED mode with WakeAllConditionVariable + exclusive producer */
+    InitializeConditionVariable(&srw_fair_cv);
+    volatile LONG ready = 0;
+    HANDLE cw[4];
+    for (int i = 0; i < 4; i++) cw[i] = thread(srw_cv_shared_waiter, (void *)&ready);
+    Sleep(20);
+    AcquireSRWLockExclusive(&srw_fair_lock);
+    InterlockedExchange(&ready, 1);
+    WakeAllConditionVariable(&srw_fair_cv);
+    ReleaseSRWLockExclusive(&srw_fair_lock);
+    for (int i = 0; i < 4; i++) join(cw[i]);
+    CHECK(srw_violations == 0);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "objtrace")) return objtrace();
@@ -2090,6 +2194,7 @@ int main(int argc, char **argv)
     test_timer_far_due();
     test_timer_clock_set();
     test_condvars();
+    test_srw_fairness();
     test_init_once();
     test_rtl_sync();
     test_named_namespaces();

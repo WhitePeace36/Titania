@@ -123,6 +123,23 @@ static void sync_tests(HINTERNET s)
     len = sizeof buf;
     CHECK(InternetGetCookieA(base, NULL, buf, &len) && strstr(buf, "tc=42"), "InternetGetCookie '%s'", buf);
     CHECK(InternetSetCookieA(base, "manual", "yes"), "InternetSetCookie");
+    /* Part 4 Bug #19: InternetGetCookieW exact WCHAR count (not byte count) for NULL query & insufficient buffer */
+    {
+        WCHAR wbase[128];
+        MultiByteToWideChar(CP_ACP, 0, base, -1, wbase, 128);
+        CHECK(InternetSetCookieW(wbase, L"wck", L"val123"), "InternetSetCookieW");
+        DWORD wlen = 0;
+        CHECK(InternetGetCookieW(wbase, L"wck", NULL, &wlen) && wlen == (DWORD)(wcslen(L"wck=val123") + 1),
+              "InternetGetCookieW NULL size %lu (want %u)", wlen, (unsigned)(wcslen(L"wck=val123") + 1));
+        WCHAR wbuf[32] = { 0 };
+        DWORD small = wlen - 1;
+        SetLastError(0xdead);
+        CHECK(!InternetGetCookieW(wbase, L"wck", wbuf, &small) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && small == wlen,
+              "InternetGetCookieW short buf err=%lu need=%lu", GetLastError(), small);
+        DWORD exact = wlen;
+        CHECK(InternetGetCookieW(wbase, L"wck", wbuf, &exact) && !wcscmp(wbuf, L"wck=val123"),
+              "InternetGetCookieW exact '%ls' len=%lu", wbuf, exact);
+    }
     r = HttpOpenRequestA(c, "GET", "/getcookie", NULL, NULL, NULL, 0, 0);
     CHECK(HttpSendRequestA(r, NULL, 0, NULL, 0) && read_all(r, buf, sizeof buf), "getcookie");
     CHECK(strstr(buf, "tc=42") && strstr(buf, "manual=yes"), "cookies sent '%s'", buf);
@@ -249,6 +266,30 @@ static void crack_tests(void)
     URL_COMPONENTSW wc = { sizeof wc };
     wc.dwHostNameLength = 1;
     CHECK(InternetCrackUrlW(wurl, 0, 0, &wc) && wc.nPort == 81 && wc.dwHostNameLength == 9, "W crack");
+
+    /* Part 4 Bug #19: InternetCreateUrlW insufficient-buffer returns WCHAR count (including NUL), not byte count */
+    {
+        URL_COMPONENTSW cu = { sizeof cu };
+        WCHAR sch[] = L"https", hst[] = L"example.com", pth[] = L"/hello";
+        cu.lpszScheme = sch; cu.dwSchemeLength = 5;
+        cu.lpszHostName = hst; cu.dwHostNameLength = 11;
+        cu.nPort = 8443;
+        cu.lpszUrlPath = pth; cu.dwUrlPathLength = 6;
+        const WCHAR *expect = L"https://example.com:8443/hello";
+        DWORD want_chars = (DWORD)wcslen(expect) + 1;
+        DWORD ulen = 0;
+        SetLastError(0xdead);
+        CHECK(!InternetCreateUrlW(&cu, 0, NULL, &ulen) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && ulen == want_chars,
+              "InternetCreateUrlW NULL size %lu (want %lu)", ulen, want_chars);
+        WCHAR out[64] = { 0 };
+        DWORD short_len = want_chars - 1;
+        SetLastError(0xdead);
+        CHECK(!InternetCreateUrlW(&cu, 0, out, &short_len) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && short_len == want_chars,
+              "InternetCreateUrlW short size %lu (want %lu)", short_len, want_chars);
+        DWORD ok_len = want_chars;
+        CHECK(InternetCreateUrlW(&cu, 0, out, &ok_len) && ok_len == want_chars - 1 && !wcscmp(out, expect),
+              "InternetCreateUrlW exact '%ls' len=%lu", out, ok_len);
+    }
 }
 
 /* InternetErrorDlg without a dialog (FLAGS_ERROR_UI_FLAGS_NO_UI), InternetSetFilePointer, InternetAttemptConnect */

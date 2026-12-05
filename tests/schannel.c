@@ -330,6 +330,53 @@ int main(int argc, char **argv)
         FreeCredentialsHandle(&mcred);
     }
 
+    /* Part 4 Perf #2: shared SSL_CTX cache across repeated AcquireCredentialsHandle + session reuse & isolation */
+    {
+        SCHANNEL_CRED sc_man = { 0 };
+        sc_man.dwVersion = SCHANNEL_CRED_VERSION;
+        sc_man.dwFlags = SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS;
+        sc_man.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
+        for (int i = 0; i < 64; i++) {
+            CredHandle ch; TimeStamp ce;
+            CHECK(AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A, SECPKG_CRED_OUTBOUND, NULL, &sc_man, NULL, NULL, &ch, &ce) == SEC_E_OK, "cached acquire %d", i);
+            FreeCredentialsHandle(&ch);
+        }
+        /* Two consecutive manual-validation handshakes to "localhost" reuse cached session cleanly */
+        CredHandle c1, c2; TimeStamp ce;
+        CHECK(AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A, SECPKG_CRED_OUTBOUND, NULL, &sc_man, NULL, NULL, &c1, &ce) == SEC_E_OK, "reuse cred1");
+        CHECK(AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A, SECPKG_CRED_OUTBOUND, NULL, &sc_man, NULL, NULL, &c2, &ce) == SEC_E_OK, "reuse cred2");
+        SOCKET s1 = dial(); CtxtHandle x1; rlen = 0;
+        CHECK(handshake(s1, &c1, &x1, "localhost") == SEC_E_OK, "reuse handshake 1");
+        CHECK(roundtrip(s1, &x1, "sess1", 5), "reuse roundtrip 1");
+        DeleteSecurityContext(&x1); closesocket(s1);
+        SOCKET s2 = dial(); CtxtHandle x2; rlen = 0;
+        CHECK(handshake(s2, &c2, &x2, "localhost") == SEC_E_OK, "reuse handshake 2");
+        CHECK(roundtrip(s2, &x2, "sess2", 5), "reuse roundtrip 2");
+        DeleteSecurityContext(&x2); closesocket(s2);
+        FreeCredentialsHandle(&c1); FreeCredentialsHandle(&c2);
+
+        /* SCH_CRED_DISABLE_RECONNECTS must also handshake cleanly */
+        SCHANNEL_CRED sc_norec = sc_man;
+        sc_norec.dwFlags |= 0x00000080 /* SCH_CRED_DISABLE_RECONNECTS */;
+        CredHandle cn;
+        CHECK(AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A, SECPKG_CRED_OUTBOUND, NULL, &sc_norec, NULL, NULL, &cn, &ce) == SEC_E_OK, "norec cred");
+        SOCKET s3 = dial(); CtxtHandle x3; rlen = 0;
+        CHECK(handshake(s3, &cn, &x3, "localhost") == SEC_E_OK, "norec handshake");
+        CHECK(roundtrip(s3, &x3, "norec", 5), "norec roundtrip");
+        DeleteSecurityContext(&x3); closesocket(s3); FreeCredentialsHandle(&cn);
+
+        /* Security isolation: verified credential to "localhost" MUST NOT reuse the manual/unverified session */
+        SCHANNEL_CRED sc_ver = { 0 };
+        sc_ver.dwVersion = SCHANNEL_CRED_VERSION;
+        sc_ver.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
+        CredHandle cv;
+        CHECK(AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A, SECPKG_CRED_OUTBOUND, NULL, &sc_ver, NULL, NULL, &cv, &ce) == SEC_E_OK, "verified cred");
+        SOCKET s4 = dial(); CtxtHandle x4; rlen = 0;
+        SECURITY_STATUS vst = handshake(s4, &cv, &x4, "localhost");
+        CHECK(vst == SEC_E_UNTRUSTED_ROOT, "verified must reject despite cached manual session (%#lx)", vst);
+        DeleteSecurityContext(&x4); closesocket(s4); FreeCredentialsHandle(&cv);
+    }
+
     if (!fails) printf("SCHANNEL OK\n");
     return fails != 0;
 }

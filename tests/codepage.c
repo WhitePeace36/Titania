@@ -1357,6 +1357,65 @@ static int test_sendperf(void)
     return 0;
 }
 
+/* Part 5 Perf #5: FindNLSStringEx (STARTSWITH/ENDSWITH via UStringSearch), LCMapStringEx fast path,
+ * lookup_name TLS cache, and from_crt static cache */
+static void test_nls_perf(void)
+{
+    typedef int (WINAPI *pFindNLSEx_t)(LPCWSTR, DWORD, LPCWSTR, int, LPCWSTR, int, LPINT, LPNLSVERSIONINFO, LPVOID, LPARAM);
+    typedef int (WINAPI *pLCMapEx_t)(LPCWSTR, DWORD, LPCWSTR, int, LPWSTR, int, LPNLSVERSIONINFO, LPVOID, LPARAM);
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    pFindNLSEx_t fnFind = (pFindNLSEx_t)GetProcAddress(k32, "FindNLSStringEx");
+    pLCMapEx_t fnMap = (pLCMapEx_t)GetProcAddress(k32, "LCMapStringEx");
+    CHECK(fnFind != NULL && fnMap != NULL);
+    if (fnFind) {
+        int found = -1;
+        CHECK(fnFind(L"en-US", FIND_STARTSWITH | NORM_IGNORECASE, L"Hello World", -1, L"hElLo", -1, &found, NULL, NULL, 0) == 0 && found == 5);
+        CHECK(fnFind(L"en-US", FIND_STARTSWITH, L"Hello World", -1, L"World", -1, &found, NULL, NULL, 0) == -1 && GetLastError() == 0);
+        CHECK(fnFind(L"en-US", FIND_ENDSWITH | NORM_IGNORECASE, L"Hello World", -1, L"wOrLd", -1, &found, NULL, NULL, 0) == 6 && found == 5);
+        CHECK(fnFind(L"en-US", FIND_ENDSWITH, L"Hello World", -1, L"Hello", -1, &found, NULL, NULL, 0) == -1 && GetLastError() == 0);
+        CHECK(fnFind(L"en-US", FIND_ENDSWITH, L"caf\x00e9", -1, L"e\x0301", -1, &found, NULL, NULL, 0) == 3 && found == 1);
+        CHECK(fnFind(L"en-US", FIND_STARTSWITH | NORM_IGNORESYMBOLS, L"-hello", -1, L"hello", -1, &found, NULL, NULL, 0) == 0 && found == 6);
+        CHECK(fnFind(L"en-US", FIND_ENDSWITH | NORM_IGNORESYMBOLS, L"hello-", -1, L"hello", -1, &found, NULL, NULL, 0) == 0 && found == 6);
+        /* Empty pattern matches at start (0) / end (sl) with length 0 */
+        CHECK(fnFind(L"en-US", FIND_STARTSWITH, L"abc", -1, L"", -1, &found, NULL, NULL, 0) == 0 && found == 0);
+        CHECK(fnFind(L"en-US", FIND_ENDSWITH, L"abc", -1, L"", -1, &found, NULL, NULL, 0) == 3 && found == 0);
+        /* Long non-matching string exercises O(N) UStringSearch instead of O(N^2) loop */
+        WCHAR big[1025];
+        for (int i = 0; i < 1024; i++) big[i] = L'a';
+        big[1024] = 0;
+        CHECK(fnFind(L"en-US", FIND_STARTSWITH, big, 1024, L"aaaaab", 6, &found, NULL, NULL, 0) == -1);
+        CHECK(fnFind(L"en-US", FIND_ENDSWITH, big, 1024, L"baaaaa", 6, &found, NULL, NULL, 0) == -1);
+    }
+    if (fnMap) {
+        /* Stack fast path (<= 256 WCHAR) & heap path (> 256 WCHAR), plus size query and error handling */
+        WCHAR in256[256], out256[256];
+        for (int i = 0; i < 256; i++) in256[i] = (WCHAR)(L'a' + (i % 26));
+        CHECK(fnMap(L"en-US", LCMAP_UPPERCASE, in256, 256, NULL, 0, NULL, NULL, 0) == 256);
+        SetLastError(0xdeadbeef);
+        CHECK(fnMap(L"en-US", LCMAP_UPPERCASE, in256, 256, out256, 100, NULL, NULL, 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+        CHECK(fnMap(L"en-US", LCMAP_UPPERCASE, in256, 256, out256, 256, NULL, NULL, 0) == 256);
+        CHECK(out256[0] == L'A' && out256[25] == L'Z' && out256[255] == (WCHAR)(L'A' + (255 % 26)));
+        /* In-place fast path + lookup_name TLS cache across alternating locales */
+        CHECK(fnMap(L"de-DE", LCMAP_LOWERCASE, out256, 256, out256, 256, NULL, NULL, 0) == 256 && out256[0] == L'a' && out256[25] == L'z');
+        WCHAR br[4] = { 0x1234, 0xABCD, 0, 0 }, bro[4] = { 0 };
+        CHECK(fnMap(L"en-US", LCMAP_BYTEREV, br, 2, bro, 4, NULL, NULL, 0) == 2 && bro[0] == 0x3412 && bro[1] == 0xCDAB);
+        /* Heap path (> 256 WCHAR) */
+        WCHAR in300[300], out300[300];
+        for (int i = 0; i < 300; i++) in300[i] = L'x';
+        CHECK(fnMap(L"en-US", LCMAP_UPPERCASE, in300, 300, out300, 300, NULL, NULL, 0) == 300 && out300[0] == L'X' && out300[299] == L'X');
+    }
+    /* Repeated setlocale exercises from_crt positive & negative cache */
+    const char *orig = setlocale(LC_ALL, NULL);
+    char saved[128] = "C";
+    if (orig) snprintf(saved, sizeof saved, "%s", orig);
+    for (int i = 0; i < 10; i++) {
+        CHECK(setlocale(LC_ALL, "German_Germany.1252") != NULL);
+        CHECK(setlocale(LC_ALL, "Japanese_Japan.932") != NULL);
+        CHECK(setlocale(LC_ALL, "NoSuchLang_NoSuchCountry") == NULL);
+    }
+    setlocale(LC_ALL, saved);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "conwrite")) {   /* on a terminal, console code page 932: the runner checks the bytes */
@@ -1382,6 +1441,7 @@ int main(int argc, char **argv)
     test_symbol();
     test_charnext();
     test_utf7();
+    test_nls_perf();
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("CODEPAGE OK\n");
     return 0;

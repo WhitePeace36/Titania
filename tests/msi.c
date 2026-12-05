@@ -3163,6 +3163,97 @@ static void test_env_and_traversal(void)
     }
 }
 
+/* Part 5 Perf #3 & #4: MSI primary-key hash index consistency, O(N) DISTINCT/DELETE, and linear RemoveFiles wildcard */
+static void test_pk_index_and_wildcard(void)
+{
+    char dbp[MAX_PATH]; path(dbp, "bulk_pk.msi"); DeleteFileA(dbp);
+    MSIHANDLE db = 0, view = 0, rec = 0;
+    CHECKR(MsiOpenDatabaseA(dbp, MSIDBOPEN_CREATE, &db), 0);
+    sql(db, "CREATE TABLE `Bulk` (`Id` CHAR(32) NOT NULL, `Grp` SHORT NOT NULL, `Val` CHAR(32) PRIMARY KEY `Id`)");
+    CHECKR(MsiDatabaseOpenViewA(db, "SELECT `Id`, `Grp`, `Val` FROM `Bulk`", &view), 0);
+    CHECKR(MsiViewExecute(view, 0), 0);
+    rec = MsiCreateRecord(3);
+    for (int i = 0; i < 600; i++) {
+        char id[32], val[32];
+        snprintf(id, sizeof id, "K_%04d", i);
+        snprintf(val, sizeof val, "V_%02d", i % 15);
+        MsiRecordSetStringA(rec, 1, id);
+        MsiRecordSetInteger(rec, 2, i & 1);
+        MsiRecordSetStringA(rec, 3, val);
+        CHECKR(MsiViewModify(view, MSIMODIFY_INSERT, rec), 0);
+    }
+    /* Duplicate primary key must fail */
+    MsiRecordSetStringA(rec, 1, "K_0123");
+    MsiRecordSetInteger(rec, 2, 0);
+    MsiRecordSetStringA(rec, 3, "DUP");
+    CHECK(MsiViewModify(view, MSIMODIFY_INSERT, rec) != 0);
+    /* SEEK via PK index */
+    MsiRecordSetStringA(rec, 1, "K_0456");
+    CHECKR(MsiViewModify(view, MSIMODIFY_SEEK, rec), 0);
+    char vb[32]; DWORD vn = sizeof vb;
+    CHECKR(MsiRecordGetStringA(rec, 3, vb, &vn), 0);
+    CHECK(!strcmp(vb, "V_06"));
+    MsiCloseHandle(rec);
+    MsiCloseHandle(view);
+
+    /* SELECT DISTINCT must deduplicate 600 rows into 15 values */
+    char out[4096];
+    CHECK(fetch_all(db, "SELECT DISTINCT `Val` FROM `Bulk`", out, sizeof out) == 15);
+
+    /* UPDATE primary key invalidates/updates index cleanly */
+    sql(db, "UPDATE `Bulk` SET `Val` = 'UPDATED' WHERE `Id` = 'K_0001'");
+    CHECK(fetch_all(db, "SELECT `Val` FROM `Bulk` WHERE `Id` = 'K_0001'", out, sizeof out) == 1 && !strcmp(out, "UPDATED;"));
+
+    /* Bulk DELETE removes 300 rows and updates PK index so deleted keys can be re-inserted */
+    sql(db, "DELETE FROM `Bulk` WHERE `Grp` = 1");
+    CHECK(fetch_all(db, "SELECT `Id` FROM `Bulk`", out, sizeof out) == 300);
+    sql(db, "INSERT INTO `Bulk` (`Id`, `Grp`, `Val`) VALUES ('K_0001', 1, 'REINSERTED')");
+    CHECK(fetch_all(db, "SELECT `Val` FROM `Bulk` WHERE `Id` = 'K_0001'", out, sizeof out) == 1 && !strcmp(out, "REINSERTED;"));
+    CHECKR(MsiDatabaseCommit(db), 0);
+    MsiCloseHandle(db);
+
+    /* Adversarial wildcard in RemoveFile (*a*a*...*b against many 'a's) must finish in milliseconds */
+    char wdir[MAX_PATH], keepf[MAX_PATH], killf[MAX_PATH], wmsi[MAX_PATH];
+    strcpy(wdir, "C:\\TTWILD_342");
+    CreateDirectoryA(wdir, NULL);
+    snprintf(keepf, sizeof keepf, "%s\\aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt", wdir);
+    snprintf(killf, sizeof killf, "%s\\aaaaaaaaaaaaaaaaab", wdir);
+    FILE *fp = fopen(keepf, "wb"); if (fp) { fputs("keep", fp); fclose(fp); }
+    fp = fopen(killf, "wb"); if (fp) { fputs("kill", fp); fclose(fp); }
+    path(wmsi, "wild_perf.msi"); DeleteFileA(wmsi);
+    CHECKR(MsiOpenDatabaseA(wmsi, MSIDBOPEN_CREATE, &db), 0);
+    create_schema(db);
+    sql(db, "CREATE TABLE `RemoveFile` (`FileKey` CHAR(72) NOT NULL, `Component_` CHAR(72) NOT NULL, `FileName` CHAR(255), `DirProperty` CHAR(72) NOT NULL, `InstallMode` SHORT NOT NULL PRIMARY KEY `FileKey`)");
+    sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductCode', '{9A000000-0000-0000-0000-000000000342}')");
+    sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductName', 'Titania Wild Perf')");
+    sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductVersion', '1.0.0')");
+    sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('Manufacturer', 'Titania')");
+    sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductLanguage', '1033')");
+    sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ARPSYSTEMCOMPONENT', '1')");
+    sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('TARGETDIR', '', 'SourceDir')");
+    sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('WDIR', 'TARGETDIR', 'TTWILD_342')");
+    sql(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`) VALUES ('CW', '{9A000000-0000-0000-0000-000000000343}', 'WDIR', 0)");
+    sql(db, "INSERT INTO `Feature` (`Feature`, `Title`, `Level`, `Attributes`) VALUES ('Main', 'Main', 1, 0)");
+    sql(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('Main', 'CW')");
+    sql(db, "INSERT INTO `RemoveFile` (`FileKey`, `Component_`, `FileName`, `DirProperty`, `InstallMode`) VALUES ('RF1', 'CW', '*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b', 'WDIR', 1)");
+    static const char *const wseq[][2] = {
+        { "CostInitialize", "800" }, { "FileCost", "900" }, { "CostFinalize", "1000" },
+        { "InstallValidate", "1400" }, { "InstallInitialize", "1500" }, { "ProcessComponents", "1600" },
+        { "RemoveFiles", "3500" }, { "InstallFinalize", "6600" } };
+    for (unsigned i = 0; i < sizeof wseq / sizeof wseq[0]; i++)
+        sqlf(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('%s', %s)", wseq[i][0], wseq[i][1]);
+    CHECKR(MsiDatabaseCommit(db), 0);
+    MsiCloseHandle(db);
+
+    DWORD t0 = GetTickCount();
+    CHECKR(MsiInstallProductA(wmsi, ""), 0);
+    CHECK(GetTickCount() - t0 < 5000);
+    CHECK(!exists(killf));
+    CHECK(exists(keepf));
+    DeleteFileA(keepf);
+    RemoveDirectoryA(wdir);
+}
+
 int main(int argc, char **argv)
 {
     GetModuleFileNameA(NULL, selfexe, MAX_PATH);
@@ -3266,6 +3357,7 @@ int main(int argc, char **argv)
     test_fdi();
     test_assemblies();
     test_env_and_traversal();
+    test_pk_index_and_wildcard();
     CHECKR(MsiCloseAllHandles(), 0);
     printf(fails ? "MSI FAILED (%d)\n" : "MSI OK\n", fails);
     return fails != 0;

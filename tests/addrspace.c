@@ -397,6 +397,64 @@ static void bench(void)
     }
 }
 
+/* AVL VM region tree stress: many reservations, page-level protect splits, guard-page consumption,
+ * coalescing on restore, and out-of-order MEM_RELEASE. */
+static volatile LONG vm_guard_hits;
+static LONG WINAPI vm_guard_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION) {
+        InterlockedIncrement(&vm_guard_hits);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static void test_vm_tree_stress(void)
+{
+    enum { N = 256 };
+    void *blks[N];
+    for (int i = 0; i < N; i++) {
+        blks[i] = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(blks[i] != NULL);
+    }
+    /* Split middle pages with PAGE_READONLY, then verify VirtualQuery sees all 3 pieces */
+    for (int i = 0; i < N; i += 2) {
+        if (!blks[i]) continue;
+        DWORD old = 0;
+        CHECK(VirtualProtect((BYTE *)blks[i] + 0x4000, 0x4000, PAGE_READONLY, &old) && old == PAGE_READWRITE);
+        MEMORY_BASIC_INFORMATION mbi;
+        CHECK(VirtualQuery(blks[i], &mbi, sizeof mbi) == sizeof mbi && mbi.RegionSize == 0x4000 && mbi.Protect == PAGE_READWRITE);
+        CHECK(VirtualQuery((BYTE *)blks[i] + 0x4000, &mbi, sizeof mbi) == sizeof mbi && mbi.RegionSize == 0x4000 && mbi.Protect == PAGE_READONLY);
+        CHECK(VirtualQuery((BYTE *)blks[i] + 0x8000, &mbi, sizeof mbi) == sizeof mbi && mbi.RegionSize == 0x8000 && mbi.Protect == PAGE_READWRITE);
+    }
+    /* Restore protection -> pieces must coalesce back to full 64 KiB region */
+    for (int i = 0; i < N; i += 2) {
+        if (!blks[i]) continue;
+        DWORD old = 0;
+        CHECK(VirtualProtect((BYTE *)blks[i] + 0x4000, 0x4000, PAGE_READWRITE, &old) && old == PAGE_READONLY);
+        MEMORY_BASIC_INFORMATION mbi;
+        CHECK(VirtualQuery(blks[i], &mbi, sizeof mbi) == sizeof mbi && mbi.RegionSize == 0x10000 && mbi.Protect == PAGE_READWRITE);
+    }
+    /* PAGE_GUARD faults inside split regions must lift guard one page at a time without crashing */
+    vm_guard_hits = 0;
+    PVOID vh = AddVectoredExceptionHandler(1, vm_guard_veh);
+    for (int i = 0; i < 32; i++) {
+        if (!blks[i]) continue;
+        DWORD old = 0;
+        volatile BYTE *gp = (volatile BYTE *)blks[i] + 0x2000;
+        CHECK(VirtualProtect((void *)gp, 0x2000, PAGE_READWRITE | PAGE_GUARD, &old));
+        *gp = (BYTE)i;
+        CHECK(*gp == (BYTE)i);
+        MEMORY_BASIC_INFORMATION mbi;
+        CHECK(VirtualQuery((void *)gp, &mbi, sizeof mbi) == sizeof mbi && mbi.Protect == PAGE_READWRITE);
+        CHECK(VirtualQuery((void *)(gp + 0x1000), &mbi, sizeof mbi) == sizeof mbi && mbi.Protect == (PAGE_READWRITE | PAGE_GUARD));
+    }
+    CHECK(vm_guard_hits == 32);
+    if (vh) RemoveVectoredExceptionHandler(vh);
+    /* Free in scrambled order (evens reverse, then odds forward) to stress AVL deletions */
+    for (int i = N - 2; i >= 0; i -= 2) if (blks[i]) CHECK(VirtualFree(blks[i], 0, MEM_RELEASE));
+    for (int i = 1; i < N; i += 2) if (blks[i]) CHECK(VirtualFree(blks[i], 0, MEM_RELEASE));
+}
+
 int main(int argc, char **argv)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -418,6 +476,7 @@ int main(int argc, char **argv)
     CHECK(si.lpMinimumApplicationAddress == (void *)0x10000);
     test_pointers();
     test_query_page();
+    test_vm_tree_stress();
     test_stack();
     test_limit();
     test_fill();

@@ -858,6 +858,70 @@ static void test_dnsapi(void)
         CHECK(fnRepU(&rec, 0, NULL, NULL, NULL) == DNS_ERROR_RCODE_NOT_IMPLEMENTED);
     }
 
+    /* 5. Part 4 Bug #19: RDATA boundary overrun in get_name() & WORD wDataLength overflow guard */
+    {
+        typedef DNS_STATUS (WINAPI *pExtractW_t)(PVOID, WORD, PDNS_RECORDW *);
+        typedef void (WINAPI *pRecFree_t)(PDNS_RECORDW, DNS_FREE_TYPE);
+        pExtractW_t fnExtractW = (pExtractW_t)GetProcAddress(hdns, "DnsExtractRecordsFromMessage_W");
+        pRecFree_t fnFree = (pRecFree_t)GetProcAddress(hdns, "DnsRecordListFree");
+        CHECK(fnExtractW != NULL && fnFree != NULL);
+        if (fnExtractW && fnFree) {
+            /* Packet 1: CNAME with rdlen=3 whose label byte (10) overruns rdlen into a following valid A record.
+             * DNS_HEADER counts are in host byte order (DNS_BYTE_FLIP_HEADER_COUNTS done): qdcount=1, ancount=2.
+             * Question (off 12): \x01a\x04test\x00 (8 bytes), QTYPE=A(1), QCLASS=IN(1) -> off 24
+             * RR1 (CNAME, off 24): name=0xC0 0x0C, type=5(CNAME), class=1, ttl=60, rdlen=3, rdata="\x0a""ab" (truncated!)
+             * RR2 (A, off 39): name=0xC0 0x0C, type=1(A), class=1, ttl=60, rdlen=4, rdata=1.2.3.4 */
+            BYTE pkt1[] = {
+                0x12, 0x34, 0x81, 0x80, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x01, 'a', 0x04, 't', 'e', 's', 't', 0x00, 0x00, 0x01, 0x00, 0x01,
+                0xC0, 0x0C, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x03, 0x0A, 'a', 'b',
+                0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 1, 2, 3, 4
+            };
+            PDNS_RECORDW recs = NULL;
+            CHECK(fnExtractW(pkt1, (WORD)sizeof pkt1, &recs) == 0);
+            /* Malformed CNAME must be rejected (skipped), valid A record preserved */
+            CHECK(recs != NULL && recs->wType == DNS_TYPE_A && recs->pNext == NULL && recs->Data.A.IpAddress == 0x04030201u);
+            if (recs) fnFree(recs, DnsFreeRecordList);
+
+            /* Packet 2: MX (rdlen=3, truncated compression ptr 0xC0 at last byte), SRV (rdlen=8, missing NUL),
+             * and a valid CNAME with backward compression pointer 0xC0 0x0C inside exact rdlen=2. */
+            BYTE pkt2[] = {
+                0x12, 0x35, 0x81, 0x80, 0x01, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x01, 'b', 0x04, 't', 'e', 's', 't', 0x00, 0x00, 0x01, 0x00, 0x01,
+                /* MX: pref=10, truncated ptr 0xC0 (rdlen=3) */
+                0xC0, 0x0C, 0x00, 0x0F, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x03, 0x00, 0x0A, 0xC0,
+                /* SRV: prio=1, wt=2, port=80, label len=5 with only 1 byte left (rdlen=8) */
+                0xC0, 0x0C, 0x00, 0x21, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x08, 0x00, 0x01, 0x00, 0x02, 0x00, 0x50, 0x05, 'x',
+                /* Valid CNAME pointing back to question name at offset 12 (rdlen=2) */
+                0xC0, 0x0C, 0x00, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x02, 0xC0, 0x0C
+            };
+            recs = NULL;
+            CHECK(fnExtractW(pkt2, (WORD)sizeof pkt2, &recs) == 0);
+            CHECK(recs != NULL && recs->wType == DNS_TYPE_CNAME && recs->pNext == NULL &&
+                  recs->Data.CNAME.pNameHost && wcscmp(recs->Data.CNAME.pNameHost, L"b.test") == 0);
+            if (recs) fnFree(recs, DnsFreeRecordList);
+
+            /* Packet 3: TXT record with 17000 empty strings (data_len > 0xFFFF on both x64 and i386) must not truncate wDataLength */
+            const unsigned ntxt = 17000;
+            size_t p3len = 12 + 12 + 12 + ntxt;
+            BYTE *pkt3 = (BYTE *)calloc(1, p3len);
+            CHECK(pkt3 != NULL);
+            if (pkt3) {
+                BYTE hdr[] = {
+                    0x12, 0x36, 0x81, 0x80, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    0x01, 't', 0x04, 't', 'e', 's', 't', 0x00, 0x00, 0x10, 0x00, 0x01,
+                    0xC0, 0x0C, 0x00, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, (BYTE)(ntxt >> 8), (BYTE)(ntxt & 0xFF)
+                };
+                memcpy(pkt3, hdr, sizeof hdr);
+                /* remaining ntxt bytes are 0x00 (ntxt empty TXT strings) */
+                recs = NULL;
+                CHECK(fnExtractW(pkt3, (WORD)p3len, &recs) == DNS_INFO_NO_RECORDS && recs == NULL);
+                if (recs) fnFree(recs, DnsFreeRecordList);
+                free(pkt3);
+            }
+        }
+    }
+
     FreeLibrary(hdns);
 }
 
