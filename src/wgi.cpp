@@ -10,11 +10,15 @@
  *    0..1, buttons, hats as eight-way switches), hardware ids, display name and a non-roamable id;
  *  - RacingWheel and FlightStick: wheels (ABS_WHEEL, gear buttons or "wheel" in the name) and
  *    joysticks (a trigger button and X/Y) that are no gamepads;
- *  - ArcadeStick: registered, with no devices (no evdev driver tells arcade sticks apart).
+ *  - ArcadeStick: registered, with no devices (no evdev driver tells arcade sticks apart);
+ *  - Custom.GameControllerFactoryManager: custom controller factories registered by hardware id,
+ *    XUSB type/subtype or GIP interface id, with Hid/Xusb IGameControllerProvider objects,
+ *    IGameControllerInputSink notifications and TryGetFactoryControllerFromGameController.
  * Windows.Gaming.UI.GameBar answers "not visible, no input redirected" (Titania has no Game Bar).
  * Wheels and joysticks with evdev force feedback have a ForceFeedbackMotor (RacingWheel.WheelMotor,
  * RawGameController.ForceFeedbackMotors; src/wgi_ff.cpp with the effect classes).
- * Every controller object also answers IGameController and IGameControllerBatteryInfo: the battery
+ * Every controller object also answers IGameController (with Headset returning null when none is
+ * attached, backed by HeadsetObj / IHeadset) and IGameControllerBatteryInfo: the battery
  * report comes from the controller's power supply in /sys/class/power_supply (null for wired ones). The lists are snapshots, as on
  * Windows; the objects of a controller stay the same while it is connected. Added/Removed handlers
  * run on a dispatcher thread (a Windows thread): the input layer's listener only signals it.
@@ -38,9 +42,22 @@ struct GamepadVibration { DOUBLE LeftMotor, RightMotor, LeftTrigger, RightTrigge
 struct RacingWheelReading { ULONGLONG Timestamp; UINT32 Buttons; INT32 PatternShifterGear; DOUBLE Wheel, Throttle, Brake, Clutch, Handbrake; };
 struct FlightStickReading { ULONGLONG Timestamp; UINT32 Buttons; INT32 HatSwitch; DOUBLE Roll, Pitch, Yaw, Throttle; };
 struct ArcadeStickReading { ULONGLONG Timestamp; UINT32 Buttons; };
+struct GameControllerVersionInfo { UINT16 Major, Minor, Build, Revision; };
+static_assert(sizeof(GameControllerVersionInfo) == 8);
+enum XusbDeviceType : INT32 { XusbDeviceType_Unknown = 0, XusbDeviceType_Gamepad = 1 };
+enum XusbDeviceSubtype : INT32 {
+    XusbDeviceSubtype_Unknown = 0, XusbDeviceSubtype_Gamepad = 1, XusbDeviceSubtype_ArcadePad = 2,
+    XusbDeviceSubtype_ArcadeStick = 3, XusbDeviceSubtype_FlightStick = 4, XusbDeviceSubtype_Wheel = 5,
+    XusbDeviceSubtype_Guitar = 6, XusbDeviceSubtype_GuitarAlternate = 7, XusbDeviceSubtype_GuitarBass = 8,
+    XusbDeviceSubtype_DrumKit = 9, XusbDeviceSubtype_DancePad = 10,
+};
 
 struct IEventHandler : tt::IUnknown {
     virtual HRESULT WINAPI Invoke(IInspectable *sender, IInspectable *args) = 0;
+};
+struct IHeadset : IInspectable {
+    virtual HRESULT WINAPI get_CaptureDeviceId(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_RenderDeviceId(HSTRING *v) = 0;
 };
 struct IGameController : IInspectable {
     virtual HRESULT WINAPI add_HeadsetConnected(tt::IUnknown *h, EventRegistrationToken *t) = 0;
@@ -49,9 +66,43 @@ struct IGameController : IInspectable {
     virtual HRESULT WINAPI remove_HeadsetDisconnected(EventRegistrationToken t) = 0;
     virtual HRESULT WINAPI add_UserChanged(tt::IUnknown *h, EventRegistrationToken *t) = 0;
     virtual HRESULT WINAPI remove_UserChanged(EventRegistrationToken t) = 0;
-    virtual HRESULT WINAPI get_Headset(IInspectable **v) = 0;
+    virtual HRESULT WINAPI get_Headset(IHeadset **v) = 0;
     virtual HRESULT WINAPI get_IsWireless(BYTE *v) = 0;
     virtual HRESULT WINAPI get_User(IInspectable **v) = 0;
+};
+struct IGameControllerInputSink : IInspectable {
+    virtual HRESULT WINAPI OnInputResumed(UINT64 timestamp) = 0;
+    virtual HRESULT WINAPI OnInputSuspended(UINT64 timestamp) = 0;
+};
+struct IGameControllerProvider : IInspectable {
+    virtual HRESULT WINAPI get_FirmwareVersionInfo(GameControllerVersionInfo *v) = 0;
+    virtual HRESULT WINAPI get_HardwareProductId(UINT16 *v) = 0;
+    virtual HRESULT WINAPI get_HardwareVendorId(UINT16 *v) = 0;
+    virtual HRESULT WINAPI get_HardwareVersionInfo(GameControllerVersionInfo *v) = 0;
+    virtual HRESULT WINAPI get_IsConnected(BYTE *v) = 0;
+};
+struct IHidGameControllerProvider : IInspectable {
+    virtual HRESULT WINAPI get_UsageId(UINT16 *v) = 0;
+    virtual HRESULT WINAPI get_UsagePage(UINT16 *v) = 0;
+    virtual HRESULT WINAPI GetFeatureReport(BYTE id, UINT32 report_len, BYTE *report_buf) = 0;
+    virtual HRESULT WINAPI SendFeatureReport(BYTE id, UINT32 report_len, BYTE *report_buf) = 0;
+    virtual HRESULT WINAPI SendOutputReport(BYTE id, UINT32 report_len, BYTE *report_buf) = 0;
+};
+struct IXusbGameControllerProvider : IInspectable {
+    virtual HRESULT WINAPI SetVibration(DOUBLE rumble_intensity, DOUBLE buzz_intensity) = 0;
+};
+struct ICustomGameControllerFactory : IInspectable {
+    virtual HRESULT WINAPI CreateGameController(IGameControllerProvider *provider, IInspectable **v) = 0;
+    virtual HRESULT WINAPI OnGameControllerAdded(IGameController *v) = 0;
+    virtual HRESULT WINAPI OnGameControllerRemoved(IGameController *v) = 0;
+};
+struct IGameControllerFactoryManagerStatics : IInspectable {
+    virtual HRESULT WINAPI RegisterCustomFactoryForGipInterface(ICustomGameControllerFactory *factory, GUID interfaceId) = 0;
+    virtual HRESULT WINAPI RegisterCustomFactoryForHardwareId(ICustomGameControllerFactory *factory, UINT16 vendor_id, UINT16 product_id) = 0;
+    virtual HRESULT WINAPI RegisterCustomFactoryForXusbType(ICustomGameControllerFactory *factory, XusbDeviceType type, XusbDeviceSubtype subtype) = 0;
+};
+struct IGameControllerFactoryManagerStatics2 : IInspectable {
+    virtual HRESULT WINAPI TryGetFactoryControllerFromGameController(ICustomGameControllerFactory *factory, IGameController *controller, IGameController **v) = 0;
 };
 struct IGameControllerBatteryInfo : IInspectable {
     virtual HRESULT WINAPI TryGetBatteryReport(IInspectable **v) = 0;
@@ -133,6 +184,14 @@ tt::IInspectable *tt_wgi_ff_motor(uint32_t id, const tt_joy_info &j, bool wheel)
 namespace {
 
 TT_GUID(IID_IGameController, 0x1BAF6522, 0x5F64, 0x42C5, 0x82, 0x67, 0xB9, 0xFE, 0x22, 0x15, 0xBF, 0xBD);
+TT_GUID(IID_IHeadset, 0x3FD156EF, 0x6925, 0x3FA8, 0x91, 0x81, 0x02, 0x9C, 0x52, 0x23, 0xAE, 0x3B);
+TT_GUID(IID_IGameControllerInputSink, 0x1FF6F922, 0xC640, 0x4C78, 0xA8, 0x20, 0x9A, 0x71, 0x5C, 0x55, 0x8B, 0xCB);
+TT_GUID(IID_IGameControllerProvider, 0xE6D73982, 0x2996, 0x4559, 0xB1, 0x6C, 0x3E, 0x57, 0xD4, 0x6E, 0x58, 0xD6);
+TT_GUID(IID_IHidGameControllerProvider, 0x95CE3AF4, 0xABF0, 0x4B68, 0xA0, 0x81, 0x3B, 0x7D, 0xE7, 0x3F, 0xF0, 0xE7);
+TT_GUID(IID_IXusbGameControllerProvider, 0x6E2971EB, 0x0EFB, 0x48B4, 0x80, 0x8B, 0x83, 0x76, 0x43, 0xB2, 0xF2, 0x16);
+TT_GUID(IID_ICustomGameControllerFactory, 0x69A0AE5E, 0x758E, 0x4CBE, 0xAC, 0xE6, 0x62, 0x15, 0x5F, 0xE9, 0x12, 0x6F);
+TT_GUID(IID_IGameControllerFactoryManagerStatics, 0x36CB66E3, 0xD0A1, 0x4986, 0xA2, 0x4C, 0x40, 0xB1, 0x37, 0xDE, 0xBA, 0x9E);
+TT_GUID(IID_IGameControllerFactoryManagerStatics2, 0xEACE5644, 0x19DF, 0x4115, 0xB3, 0x2A, 0x27, 0x93, 0xE2, 0xAE, 0xA3, 0xBB);
 TT_GUID(IID_IGamepad, 0xBC7BB43C, 0x0A69, 0x3903, 0x9E, 0x9D, 0xA5, 0x0F, 0x86, 0xA4, 0x5D, 0xE5);
 TT_GUID(IID_IGamepad2, 0x3C1689BD, 0x5915, 0x4245, 0xB0, 0xC0, 0xC8, 0x9F, 0xAE, 0x03, 0x08, 0xFF);
 TT_GUID(IID_IGamepadStatics, 0x8BBCE529, 0xD49C, 0x39E9, 0x95, 0x60, 0xE4, 0x7D, 0xDE, 0x96, 0xB7, 0xC8);
@@ -169,8 +228,6 @@ TT_GUID(IID_IR_Motor, 0x64CF69E0, 0x5464, 0x5B72, 0xBD, 0x4B, 0x82, 0xF7, 0xC3, 
 TT_GUID(IID_VV_Haptics, 0x5390F01E, 0xC701, 0x5382, 0x97, 0xCC, 0x94, 0xEA, 0xAC, 0x4B, 0x6C, 0xBF);
 TT_GUID(IID_IT_Haptics, 0xB50DA692, 0x4A2B, 0x5C8A, 0x8E, 0x14, 0x04, 0x39, 0xC0, 0xB1, 0xDB, 0xA4);
 TT_GUID(IID_IR_Haptics, 0x3C501BA4, 0xEDA4, 0x5238, 0xBD, 0xB7, 0xD1, 0x0B, 0xA3, 0x50, 0xCD, 0x83);
-/* private: hands a controller object's device to FromGameController */
-TT_GUID(IID_TtWgiDevice, 0x7174A001, 0x5767, 0x4900, 0xA1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01);
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 /* reading time stamps: QueryPerformanceCounter's clock in microseconds (it counts host suspend; bug: CLOCK_MONOTONIC) */
@@ -306,17 +363,52 @@ const ViewIids vv_haptics = { &IID_VV_Haptics, &IID_IT_Haptics, &IID_IR_Haptics,
 
 /* ------------------------------------------------------------------ devices */
 
+class HeadsetObj final : public tt::Com<HeadsetObj, IHeadset> {
+public:
+    std::u16string capture_id, render_id;
+    struct Battery final : Part<IGameControllerBatteryInfo, HeadsetObj> {
+        using Part::Part;
+        HRESULT WINAPI TryGetBatteryReport(IInspectable **v) override
+        {
+            if (!v) return E_POINTER;
+            *v = nullptr;   /* headset battery is not exposed by evdev */
+            return S_OK;
+        }
+    } battery{ this };
+    HeadsetObj(std::u16string cap, std::u16string ren) : capture_id(std::move(cap)), render_id(std::move(ren)) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject || iid == IID_IHeadset) {
+            AddRef(); *out = static_cast<IHeadset *>(this); return S_OK;
+        }
+        if (iid == IID_IGameControllerBatteryInfo) {
+            AddRef(); *out = static_cast<IGameControllerBatteryInfo *>(&battery); return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IHeadset, &IID_IGameControllerBatteryInfo }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Gaming.Input.Headset", n); }
+    HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
+    HRESULT WINAPI get_CaptureDeviceId(HSTRING *v) override { if (!v) return E_POINTER; return tt_hstring_create(capture_id.c_str(), v); }
+    HRESULT WINAPI get_RenderDeviceId(HSTRING *v) override { if (!v) return E_POINTER; return tt_hstring_create(render_id.c_str(), v); }
+};
+
 struct Dev {
     LONG refs = 1;
     uint32_t id;
     tt_joy_info info;
     tt_joy_layout lay;
-    bool connected = true, gamepad, wheel, stick;
+    bool connected = true, gamepad, xusb, wheel, stick;
     GamepadVibration vib = {};
     IInspectable *motor = nullptr;
+    HeadsetObj *headset = nullptr;   /* null when no controller headset is attached */
     bool motor_made = false;
-    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* vib, motor */
-    ~Dev() { if (motor) motor->Release(); }
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* vib, motor, headset */
+    ~Dev() { if (motor) motor->Release(); if (headset) headset->Release(); }
+    bool is_connected() const { return __atomic_load_n(&connected, __ATOMIC_ACQUIRE); }
+    void disconnect() { __atomic_store_n(&connected, false, __ATOMIC_RELEASE); }
     /* the force feedback motor (one per device, so StopAllEffects and the master gain cover every effect);
      * gamepads have none: their motors are Gamepad.Vibration, as on Windows */
     IInspectable *ff_motor()
@@ -330,7 +422,7 @@ struct Dev {
     void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release() { if (!__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) delete this; }
     /* current values: false once the device is gone (readings are then neutral) */
-    bool state(int *abs, uint8_t *keys) { memset(keys, 0, KEY_CNT / 8 + 1); return connected && tt_joy_state(id, abs, keys); }
+    bool state(int *abs, uint8_t *keys) { memset(keys, 0, KEY_CNT / 8 + 1); return is_connected() && tt_joy_state(id, abs, keys); }
     double unit(const int *abs, int code) const   /* 0..1 over the axis range */
     {
         const tt_joy_axis &a = info.abs[code];
@@ -351,6 +443,7 @@ void classify(Dev *d)
 {
     const tt_joy_info &j = d->info;
     d->gamepad = tt_joy_is_gamepad(&j);
+    d->xusb = d->gamepad && j.vendor != 0x054C && j.vendor != 0x057E;
     d->wheel = !d->gamepad && (j.abs[ABS_WHEEL].present || tt_joy_bit(j.keys, BTN_GEAR_DOWN) || tt_joy_bit(j.keys, BTN_GEAR_UP) || name_has(j.name, "wheel"));
     d->stick = !d->gamepad && !d->wheel && tt_joy_bit(j.keys, BTN_TRIGGER) && j.abs[ABS_X].present && j.abs[ABS_Y].present;
 }
@@ -398,7 +491,14 @@ template <class O> struct ControllerPart final : Part<IGameController, O> {
     HRESULT WINAPI remove_HeadsetDisconnected(EventRegistrationToken t) override { return remove_handler(headset_off, t); }
     HRESULT WINAPI add_UserChanged(tt::IUnknown *h, EventRegistrationToken *t) override { return add_handler(user, h, t); }
     HRESULT WINAPI remove_UserChanged(EventRegistrationToken t) override { return remove_handler(user, t); }
-    HRESULT WINAPI get_Headset(IInspectable **v) override { if (!v) return E_POINTER; *v = nullptr; return S_OK; }   /* no headset jack */
+    HRESULT WINAPI get_Headset(IHeadset **v) override
+    {
+        if (!v) return E_POINTER;
+        tt::ScopedLock l(this->o_->dev->lock);
+        *v = this->o_->dev->headset;
+        if (*v) (*v)->AddRef();
+        return S_OK;
+    }
     HRESULT WINAPI get_IsWireless(BYTE *v) override { if (!v) return E_POINTER; *v = this->o_->dev->info.bustype == BUS_BLUETOOTH; return S_OK; }
     HRESULT WINAPI get_User(IInspectable **v) override { if (!v) return E_POINTER; *v = nullptr; return S_OK; }   /* not paired to a user */
 };
@@ -471,7 +571,6 @@ template <class O, class Main> HRESULT controller_qi(O *o, Main *main, const GUI
     if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject || iid == main_iid) r = main;
     else if (iid == IID_IGameController) r = &o->ctl;
     else if (iid == IID_IGameControllerBatteryInfo) r = &o->battery;
-    else if (iid == IID_TtWgiDevice) { o->dev->addref(); *out = o->dev; return S_OK; }
     if (!r) { *out = nullptr; return E_NOINTERFACE; }
     r->AddRef();
     *out = r;
@@ -549,7 +648,7 @@ public:
             dev->vib = v;
         }
         /* low-frequency (left, strong) and high-frequency (right, weak) motors; evdev has no trigger motors */
-        if (dev->connected) tt_joy_rumble(dev->id, (uint16_t)(v.LeftMotor * 65535 + 0.5), (uint16_t)(v.RightMotor * 65535 + 0.5));
+        if (dev->is_connected()) tt_joy_rumble(dev->id, (uint16_t)(v.LeftMotor * 65535 + 0.5), (uint16_t)(v.RightMotor * 65535 + 0.5));
         return S_OK;
     }
     HRESULT WINAPI GetCurrentReading(GamepadReading *r) override
@@ -558,7 +657,7 @@ public:
         memset(r, 0, sizeof *r);
         r->Timestamp = now_us();
         tt_joy_pad p;
-        if (!dev->connected || !tt_joy_gamepad(dev->id, &p)) return S_OK;   /* gone: a neutral reading */
+        if (!dev->is_connected() || !tt_joy_gamepad(dev->id, &p)) return S_OK;   /* gone: a neutral reading */
         static const struct { uint16_t xi; UINT32 wgi; } map[] = {
             { 0x0010, 0x1 }, { 0x0020, 0x2 }, { 0x1000, 0x4 }, { 0x2000, 0x8 }, { 0x4000, 0x10 }, { 0x8000, 0x20 }, { 0x0001, 0x40 },
             { 0x0002, 0x80 }, { 0x0004, 0x100 }, { 0x0008, 0x200 }, { 0x0100, 0x400 }, { 0x0200, 0x800 }, { 0x0040, 0x1000 }, { 0x0080, 0x2000 },
@@ -764,6 +863,147 @@ public:
     }
 };
 
+/* ------------------------------------------------------------------ custom controller providers & wrappers */
+
+class ProviderObj final : public tt::Com<ProviderObj, IGameControllerProvider> {
+public:
+    Dev *dev;
+    bool xusb;
+    struct HidPart final : Part<IHidGameControllerProvider, ProviderObj> {
+        using Part::Part;
+        HRESULT WINAPI get_UsageId(UINT16 *v) override
+        {
+            if (!v) return E_POINTER;
+            UINT16 uid = o_->dev->gamepad ? 0x0005 : 0x0004;   /* Generic Desktop: Game Pad / Joystick */
+            memcpy(v, &uid, sizeof uid);
+            return S_OK;
+        }
+        HRESULT WINAPI get_UsagePage(UINT16 *v) override
+        {
+            if (!v) return E_POINTER;
+            UINT16 up = 0x0001;   /* Generic Desktop */
+            memcpy(v, &up, sizeof up);
+            return S_OK;
+        }
+        HRESULT WINAPI GetFeatureReport(BYTE, UINT32 len, BYTE *buf) override
+        {
+            if (len && !buf) return E_POINTER;
+            if (!o_->dev->is_connected()) return (HRESULT)0x8007048F;   /* ERROR_DEVICE_NOT_CONNECTED */
+            return E_NOTIMPL;   /* evdev exposes no raw HID feature reports */
+        }
+        HRESULT WINAPI SendFeatureReport(BYTE, UINT32 len, BYTE *buf) override
+        {
+            if (len && !buf) return E_POINTER;
+            if (!o_->dev->is_connected()) return (HRESULT)0x8007048F;
+            return E_NOTIMPL;
+        }
+        HRESULT WINAPI SendOutputReport(BYTE, UINT32 len, BYTE *buf) override
+        {
+            if (len && !buf) return E_POINTER;
+            if (!o_->dev->is_connected()) return (HRESULT)0x8007048F;
+            return E_NOTIMPL;
+        }
+    } hid{ this };
+    struct XusbPart final : Part<IXusbGameControllerProvider, ProviderObj> {
+        using Part::Part;
+        HRESULT WINAPI SetVibration(DOUBLE rumble, DOUBLE buzz) override
+        {
+            auto clamp = [](DOUBLE x) { return !(x > 0) ? 0.0 : x > 1 ? 1.0 : x; };
+            double s = clamp(rumble), w = clamp(buzz);
+            if (o_->dev->is_connected())
+                tt_joy_rumble(o_->dev->id, (uint16_t)(s * 65535 + 0.5), (uint16_t)(w * 65535 + 0.5));
+            return S_OK;
+        }
+    } xusb_part{ this };
+    ProviderObj(Dev *d, bool is_xusb) : dev(d), xusb(is_xusb) { d->addref(); }
+    ~ProviderObj() { dev->release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        tt::IUnknown *r = nullptr;
+        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject || iid == IID_IGameControllerProvider) r = static_cast<IGameControllerProvider *>(this);
+        else if (xusb && iid == IID_IXusbGameControllerProvider) r = static_cast<IXusbGameControllerProvider *>(&xusb_part);
+        else if (!xusb && iid == IID_IHidGameControllerProvider) r = static_cast<IHidGameControllerProvider *>(&hid);
+        if (!r) { *out = nullptr; return E_NOINTERFACE; }
+        r->AddRef();
+        *out = r;
+        return S_OK;
+    }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override
+    {
+        return xusb
+            ? tt_winrt_iids(c, g, { &IID_IXusbGameControllerProvider, &IID_IGameControllerProvider })
+            : tt_winrt_iids(c, g, { &IID_IHidGameControllerProvider, &IID_IGameControllerProvider });
+    }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
+    {
+        return class_name(xusb ? u"Windows.Gaming.Input.Custom.XusbGameControllerProvider" : u"Windows.Gaming.Input.Custom.HidGameControllerProvider", n);
+    }
+    HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
+    HRESULT WINAPI get_FirmwareVersionInfo(GameControllerVersionInfo *v) override
+    {
+        if (!v) return E_POINTER;
+        GameControllerVersionInfo info = {};
+        memcpy(v, &info, sizeof info);
+        return S_OK;
+    }
+    HRESULT WINAPI get_HardwareProductId(UINT16 *v) override
+    {
+        if (!v) return E_POINTER;
+        UINT16 pid = dev->info.product;
+        memcpy(v, &pid, sizeof pid);
+        return S_OK;
+    }
+    HRESULT WINAPI get_HardwareVendorId(UINT16 *v) override
+    {
+        if (!v) return E_POINTER;
+        UINT16 vid = dev->info.vendor;
+        memcpy(v, &vid, sizeof vid);
+        return S_OK;
+    }
+    HRESULT WINAPI get_HardwareVersionInfo(GameControllerVersionInfo *v) override
+    {
+        if (!v) return E_POINTER;
+        GameControllerVersionInfo info = { (UINT16)(dev->info.version >> 8), (UINT16)(dev->info.version & 0xff), 0, 0 };
+        memcpy(v, &info, sizeof info);
+        return S_OK;
+    }
+    HRESULT WINAPI get_IsConnected(BYTE *v) override
+    {
+        if (!v) return E_POINTER;
+        *v = dev->is_connected() ? 1 : 0;
+        return S_OK;
+    }
+};
+
+/* outer IGameController wrapper when a custom factory returns an inner IInspectable without IGameController */
+class CustomControllerWrap final : public tt::Com<CustomControllerWrap, IInspectable> {
+public:
+    Dev *dev;
+    IInspectable *inner;
+    ControllerPart<CustomControllerWrap> ctl{ this };
+    BatteryPart<CustomControllerWrap> battery{ this };
+    CustomControllerWrap(Dev *d, IInspectable *in) : dev(d), inner(in) { d->addref(); in->AddRef(); }
+    ~CustomControllerWrap()
+    {
+        AddRef();   /* guard against inner releasing an outer interface during teardown */
+        if (inner) inner->Release();
+        dev->release();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject) { AddRef(); *out = static_cast<IInspectable *>(this); return S_OK; }
+        if (iid == IID_IGameController) { AddRef(); *out = static_cast<IGameController *>(&ctl); return S_OK; }
+        if (iid == IID_IGameControllerBatteryInfo) { AddRef(); *out = static_cast<IGameControllerBatteryInfo *>(&battery); return S_OK; }
+        *out = nullptr;
+        return inner->QueryInterface(iid, out);
+    }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IGameController, &IID_IGameControllerBatteryInfo }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { if (!n) return E_POINTER; return inner->GetRuntimeClassName(n); }
+    HRESULT WINAPI GetTrustLevel(int *t) override { if (!t) return E_POINTER; return inner->GetTrustLevel(t); }
+};
+
 /* ------------------------------------------------------------------ the controller list */
 
 enum Kind { K_GAMEPAD, K_RAW, K_WHEEL, K_STICK, K_ARCADE, K_COUNT };
@@ -784,10 +1024,178 @@ struct Ctl {
         }
     }
 };
+enum FactoryRegKind { REG_GIP, REG_HWID, REG_XUSB };
+struct FactoryReg {
+    FactoryRegKind kind;
+    ICustomGameControllerFactory *factory;
+    void *factory_id;
+    GUID gip_id;
+    UINT16 vendor_id, product_id;
+    XusbDeviceType xusb_type;
+    XusbDeviceSubtype xusb_subtype;
+};
+struct CustomCtl {
+    Dev *dev;
+    ICustomGameControllerFactory *factory;
+    void *factory_id;
+    ProviderObj *provider;
+    IGameController *gc;
+    void *gc_id;
+    IGameControllerInputSink *sink;
+    bool added_sent;
+    bool pending_remove;
+};
 std::vector<Ctl> ctls;
+std::vector<FactoryReg> custom_regs;
+std::vector<CustomCtl *> custom_ctls;
+std::vector<std::pair<void *, Dev *>> custom_creating;
 Handlers added[K_COUNT], removed[K_COUNT];
 pthread_once_t init_once = PTHREAD_ONCE_INIT;
 tt_object *wake_obj;
+
+void *com_identity(tt::IUnknown *p)
+{
+    if (!p) return nullptr;
+    tt::IUnknown *u = nullptr;
+    if (p->QueryInterface(IID_IUnknown, (void **)&u) == S_OK && u) {
+        u->Release();
+        return u;
+    }
+    return p;
+}
+bool matches_reg(const FactoryReg &r, const Dev *d)
+{
+    switch (r.kind) {
+    case REG_HWID: return d->info.vendor == r.vendor_id && d->info.product == r.product_id;
+    case REG_XUSB: return d->xusb && r.xusb_type == XusbDeviceType_Gamepad && r.xusb_subtype == XusbDeviceSubtype_Gamepad;
+    case REG_GIP: return false;   /* evdev exposes no GIP protocol interfaces */
+    }
+    return false;
+}
+bool same_reg(const FactoryReg &a, const FactoryReg &b)
+{
+    if (a.kind != b.kind || a.factory_id != b.factory_id) return false;
+    switch (a.kind) {
+    case REG_HWID: return a.vendor_id == b.vendor_id && a.product_id == b.product_id;
+    case REG_XUSB: return a.xusb_type == b.xusb_type && a.xusb_subtype == b.xusb_subtype;
+    case REG_GIP: return a.gip_id == b.gip_id;
+    }
+    return false;
+}
+bool dev_in_ctls_locked(const Dev *d)
+{
+    for (auto &c : ctls) if (c.dev == d) return true;
+    return false;
+}
+void erase_creating_locked(void *fid, Dev *d)
+{
+    for (size_t i = 0; i < custom_creating.size(); i++)
+        if (custom_creating[i].first == fid && custom_creating[i].second == d) {
+            custom_creating.erase(custom_creating.begin() + (long)i);
+            return;
+        }
+}
+void finish_remove_custom(CustomCtl *cc)
+{
+    if (cc->sink) cc->sink->OnInputSuspended(now_us());
+    cc->factory->OnGameControllerRemoved(cc->gc);
+    if (cc->sink) cc->sink->Release();
+    cc->gc->Release();
+    cc->provider->Release();
+    cc->factory->Release();
+    cc->dev->release();
+    delete cc;
+}
+
+/* instantiate a custom controller for (factory, dev) with no lock held across guest COM calls */
+void attach_custom_controller(ICustomGameControllerFactory *factory, void *fid, Dev *dev, bool as_xusb)
+{
+    {
+        tt::ScopedLock l(g_lock);
+        if (!dev_in_ctls_locked(dev)) return;
+        for (CustomCtl *cc : custom_ctls) if (!cc->pending_remove && cc->factory_id == fid && cc->dev == dev) return;
+        for (auto &p : custom_creating) if (p.first == fid && p.second == dev) return;
+        custom_creating.push_back({ fid, dev });
+    }
+    ProviderObj *prov = new ProviderObj(dev, as_xusb);
+    IInspectable *raw_obj = nullptr;
+    HRESULT hr = factory->CreateGameController(static_cast<IGameControllerProvider *>(prov), &raw_obj);
+    if (hr < 0 || !raw_obj) {
+        {
+            tt::ScopedLock l(g_lock);
+            erase_creating_locked(fid, dev);
+        }
+        prov->Release();
+        return;
+    }
+    IGameController *gc = nullptr;
+    if (raw_obj->QueryInterface(IID_IGameController, (void **)&gc) != S_OK || !gc) {
+        CustomControllerWrap *wrap = new CustomControllerWrap(dev, raw_obj);
+        wrap->QueryInterface(IID_IGameController, (void **)&gc);
+        wrap->Release();
+    }
+    IGameControllerInputSink *sink = nullptr;
+    if (raw_obj->QueryInterface(IID_IGameControllerInputSink, (void **)&sink) != S_OK) sink = nullptr;
+    void *gc_id = com_identity(gc);
+    raw_obj->Release();
+    factory->AddRef();
+    dev->addref();
+    CustomCtl *cc = nullptr;
+    {
+        tt::ScopedLock l(g_lock);
+        erase_creating_locked(fid, dev);
+        if (dev_in_ctls_locked(dev)) {
+            cc = new CustomCtl{ dev, factory, fid, prov, gc, gc_id, sink, false, false };
+            custom_ctls.push_back(cc);
+        }
+    }
+    if (!cc) {
+        if (sink) sink->Release();
+        gc->Release();
+        prov->Release();
+        factory->Release();
+        dev->release();
+        return;
+    }
+    factory->OnGameControllerAdded(gc);
+    if (sink) sink->OnInputResumed(now_us());
+    bool remove_now = false;
+    {
+        tt::ScopedLock l(g_lock);
+        cc->added_sent = true;
+        if (cc->pending_remove) {
+            remove_now = true;
+            for (size_t i = 0; i < custom_ctls.size(); i++)
+                if (custom_ctls[i] == cc) { custom_ctls.erase(custom_ctls.begin() + (long)i); break; }
+        }
+    }
+    if (remove_now) finish_remove_custom(cc);
+}
+
+HRESULT register_custom_factory(FactoryRegKind kind, ICustomGameControllerFactory *factory, GUID gip_id,
+                                UINT16 vid, UINT16 pid, XusbDeviceType xtype, XusbDeviceSubtype xsub)
+{
+    if (!factory) return E_INVALIDARG;
+    void *fid = com_identity(factory);
+    FactoryReg reg = { kind, factory, fid, gip_id, vid, pid, xtype, xsub };
+    factory->AddRef();
+    std::vector<Dev *> matched;
+    bool dup = false;
+    {
+        tt::ScopedLock l(g_lock);
+        for (auto &r : custom_regs) if (same_reg(r, reg)) { dup = true; break; }
+        if (!dup) {
+            custom_regs.push_back(reg);
+            for (auto &c : ctls) if (matches_reg(reg, c.dev)) { c.dev->addref(); matched.push_back(c.dev); }
+        }
+    }
+    if (dup) { factory->Release(); return S_OK; }
+    for (Dev *d : matched) {
+        attach_custom_controller(factory, fid, d, kind == REG_XUSB);
+        d->release();
+    }
+    return S_OK;
+}
 
 Ctl make_ctl(const tt_joy_info &j)
 {
@@ -805,7 +1213,7 @@ Ctl make_ctl(const tt_joy_info &j)
 }
 void free_ctl(Ctl &c)
 {
-    c.dev->connected = false;
+    c.dev->disconnect();
     if (c.pad) c.pad->Release();
     c.raw->Release();
     if (c.wheel) c.wheel->Release();
@@ -827,27 +1235,54 @@ void fire(Handlers &h, IInspectable *obj)
 /* brings the list in line with the input layer and raises Added/Removed */
 void reconcile()
 {
+    struct PendingAttach { ICustomGameControllerFactory *factory; void *fid; Dev *dev; bool as_xusb; };
     std::vector<tt_joy_info> now(64);
     int n = tt_joy_list(now.data(), (int)now.size());
     now.resize((size_t)(n < 64 ? n : 64));
     std::vector<Ctl> gone, fresh;
+    std::vector<CustomCtl *> gone_custom;
+    std::vector<PendingAttach> to_attach;
     {
         tt::ScopedLock l(g_lock);
         for (size_t i = 0; i < ctls.size(); i++) {
             bool still = false;
             for (auto &j : now) still = still || j.id == ctls[i].dev->id;
-            if (!still) { gone.push_back(ctls[i]); ctls.erase(ctls.begin() + (long)i); i--; }
+            if (!still) {
+                Dev *gd = ctls[i].dev;
+                gd->disconnect();
+                gone.push_back(ctls[i]);
+                ctls.erase(ctls.begin() + (long)i);
+                i--;
+                for (size_t j = 0; j < custom_ctls.size(); j++) {
+                    if (custom_ctls[j]->dev != gd) continue;
+                    if (!custom_ctls[j]->added_sent) { custom_ctls[j]->pending_remove = true; continue; }
+                    gone_custom.push_back(custom_ctls[j]);
+                    custom_ctls.erase(custom_ctls.begin() + (long)j);
+                    j--;
+                }
+            }
         }
         for (auto &j : now) {
             bool known = false;
             for (auto &c : ctls) known = known || c.dev->id == j.id;
-            if (!known) { Ctl c = make_ctl(j); ctls.push_back(c); fresh.push_back(c); }
+            if (!known) {
+                Ctl c = make_ctl(j);
+                ctls.push_back(c);
+                fresh.push_back(c);
+                for (auto &r : custom_regs)
+                    if (matches_reg(r, c.dev)) { c.dev->addref(); to_attach.push_back({ r.factory, r.factory_id, c.dev, r.kind == REG_XUSB }); }
+            }
         }
     }
+    for (CustomCtl *cc : gone_custom) finish_remove_custom(cc);
     for (Ctl &c : gone) {
-        c.dev->connected = false;
+        c.dev->disconnect();
         for (int k = 0; k < K_COUNT; k++) if (IInspectable *o = c.item(k)) fire(removed[k], o);
         free_ctl(c);
+    }
+    for (auto &a : to_attach) {
+        attach_custom_controller(a.factory, a.fid, a.dev, a.as_xusb);
+        a.dev->release();
     }
     for (Ctl &c : fresh) for (int k = 0; k < K_COUNT; k++) if (IInspectable *o = c.item(k)) fire(added[k], o);
 }
@@ -885,17 +1320,57 @@ View *list_view(int k)
     return v;
 }
 
+/* resolves the underlying Dev for either a builtin or custom factory IGameController via COM identity */
+Dev *dev_from_controller(IGameController *gc)
+{
+    void *id = com_identity(gc);
+    tt::ScopedLock l(g_lock);
+    for (auto &c : ctls) {
+        for (int k = 0; k < K_COUNT; k++)
+            if (c.item(k) == id) { c.dev->addref(); return c.dev; }
+    }
+    for (CustomCtl *cc : custom_ctls) {
+        if (!cc->pending_remove && cc->gc_id == id) {
+            cc->dev->addref();
+            return cc->dev;
+        }
+    }
+    return nullptr;
+}
+
 /* the object of kind k for the controller behind gc (null if it is no such controller) */
 HRESULT from_controller(int k, IGameController *gc, IInspectable **out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!gc) return E_INVALIDARG;
-    Dev *d = nullptr;
-    if (gc->QueryInterface(IID_TtWgiDevice, (void **)&d) != S_OK || !d) return S_OK;
+    Dev *d = dev_from_controller(gc);
+    if (!d) return S_OK;
     {
         tt::ScopedLock l(g_lock);
         for (auto &c : ctls) if (c.dev == d) { if (IInspectable *o = c.item(k)) { o->AddRef(); *out = o; } break; }
+    }
+    d->release();
+    return S_OK;
+}
+
+HRESULT try_get_factory_controller(ICustomGameControllerFactory *factory, IGameController *gc, IGameController **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!factory || !gc) return E_INVALIDARG;
+    Dev *d = dev_from_controller(gc);
+    if (!d) return S_OK;
+    void *fid = com_identity(factory);
+    {
+        tt::ScopedLock l(g_lock);
+        for (CustomCtl *cc : custom_ctls) {
+            if (!cc->pending_remove && cc->dev == d && cc->factory_id == fid) {
+                cc->gc->AddRef();
+                *out = cc->gc;
+                break;
+            }
+        }
     }
     d->release();
     return S_OK;
@@ -959,6 +1434,57 @@ template <int K> HRESULT get_factory(const GUID &iid, void **out)
     return factories[K].QueryInterface(iid, out);
 }
 
+/* ------------------------------------------------------------------ Windows.Gaming.Input.Custom.GameControllerFactoryManager */
+
+class FactoryManager final : public tt::IActivationFactory {
+public:
+    struct S final : Part<IGameControllerFactoryManagerStatics, FactoryManager> {
+        using Part::Part;
+        HRESULT WINAPI RegisterCustomFactoryForGipInterface(ICustomGameControllerFactory *factory, GUID interfaceId) override
+        {
+            return register_custom_factory(REG_GIP, factory, interfaceId, 0, 0, XusbDeviceType_Unknown, XusbDeviceSubtype_Unknown);
+        }
+        HRESULT WINAPI RegisterCustomFactoryForHardwareId(ICustomGameControllerFactory *factory, UINT16 vid, UINT16 pid) override
+        {
+            return register_custom_factory(REG_HWID, factory, {}, vid, pid, XusbDeviceType_Unknown, XusbDeviceSubtype_Unknown);
+        }
+        HRESULT WINAPI RegisterCustomFactoryForXusbType(ICustomGameControllerFactory *factory, XusbDeviceType type, XusbDeviceSubtype subtype) override
+        {
+            return register_custom_factory(REG_XUSB, factory, {}, 0, 0, type, subtype);
+        }
+    } statics{ this };
+    struct S2 final : Part<IGameControllerFactoryManagerStatics2, FactoryManager> {
+        using Part::Part;
+        HRESULT WINAPI TryGetFactoryControllerFromGameController(ICustomGameControllerFactory *factory, IGameController *controller, IGameController **v) override
+        {
+            return try_get_factory_controller(factory, controller, v);
+        }
+    } statics2{ this };
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override   /* a static object: references do not matter */
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject || iid == IID_IActivationFactory) *out = static_cast<tt::IActivationFactory *>(this);
+        else if (iid == IID_IGameControllerFactoryManagerStatics) *out = static_cast<IGameControllerFactoryManagerStatics *>(&statics);
+        else if (iid == IID_IGameControllerFactoryManagerStatics2) *out = static_cast<IGameControllerFactoryManagerStatics2 *>(&statics2);
+        else { *out = nullptr; return E_NOINTERFACE; }
+        return S_OK;
+    }
+    ULONG WINAPI AddRef() override { return 2; }
+    ULONG WINAPI Release() override { return 1; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override
+    {
+        return tt_winrt_iids(c, g, { &IID_IActivationFactory, &IID_IGameControllerFactoryManagerStatics, &IID_IGameControllerFactoryManagerStatics2 });
+    }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Gaming.Input.Custom.GameControllerFactoryManager", n); }
+    HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
+    HRESULT WINAPI ActivateInstance(IInspectable **out) override { if (out) *out = nullptr; return E_NOTIMPL; }   /* static class */
+} factory_mgr;
+HRESULT get_factory_mgr(const GUID &iid, void **out)
+{
+    pthread_once(&init_once, init);
+    return factory_mgr.QueryInterface(iid, out);
+}
+
 /* ------------------------------------------------------------------ Windows.Gaming.UI.GameBar */
 
 /* Titania has no Game Bar overlay: never visible, never redirecting input, so the change events never fire
@@ -1009,4 +1535,5 @@ TT_WINRT_CLASS(wgi_raw, u"Windows.Gaming.Input.RawGameController", get_factory<K
 TT_WINRT_CLASS(wgi_wheel, u"Windows.Gaming.Input.RacingWheel", get_factory<K_WHEEL>)
 TT_WINRT_CLASS(wgi_stick, u"Windows.Gaming.Input.FlightStick", get_factory<K_STICK>)
 TT_WINRT_CLASS(wgi_arcade, u"Windows.Gaming.Input.ArcadeStick", get_factory<K_ARCADE>)
+TT_WINRT_CLASS(wgi_factory_mgr, u"Windows.Gaming.Input.Custom.GameControllerFactoryManager", get_factory_mgr)
 TT_WINRT_CLASS(wgi_gamebar, u"Windows.Gaming.UI.GameBar", get_gamebar)
