@@ -47,6 +47,7 @@ struct Wire {
     bool fail(DWORD code) { failed = true; raise(code); return false; }
     bool align(ULONG a)
     {
+        if (!p) return fail(RPC_X_BAD_STUB_DATA);
         uintptr_t cur = (uintptr_t)p;
         uintptr_t next = (cur + a) & ~(uintptr_t)a;
         if (next < cur || (end && (unsigned char *)next > end)) return fail(RPC_X_BAD_STUB_DATA);
@@ -55,9 +56,10 @@ struct Wire {
     }
     bool need(size_t n)
     {
+        if (!p) return fail(RPC_X_BAD_STUB_DATA);
         if (end) {
             if (p > end || (size_t)(end - p) < n) return fail(RPC_X_BAD_STUB_DATA);
-        } else if ((uintptr_t)p + n < (uintptr_t)p) {
+        } else if (n > (~(uintptr_t)0) - (uintptr_t)p) {
             return fail(RPC_X_BAD_STUB_DATA);
         }
         return true;
@@ -858,7 +860,13 @@ extern "C" WINAPI unsigned char *tt_HGLOBAL_UserUnmarshal(ULONG *flags, unsigned
     if (!w.align(3)) return w.p;
     DWORD context = 0;
     if (!w.get(context)) return w.p;
-    if (context == (sizeof(HANDLE) == 8 ? WDT_INPROC64_CALL : WDT_INPROC_CALL)) { HANDLE hv = nullptr; if (w.get(hv)) *h = hv; return w.p; }
+    bool inproc = ctx_of(flags) == MSHCTX_INPROC;
+    if (inproc) {
+        if (context != (sizeof(HANDLE) == 8 ? WDT_INPROC64_CALL : WDT_INPROC_CALL)) { w.fail(RPC_S_INVALID_TAG); return w.p; }
+        HANDLE hv = nullptr;
+        if (w.get(hv)) *h = hv;
+        return w.p;
+    }
     if (context != WDT_REMOTE_CALL) { w.fail(RPC_S_INVALID_TAG); return w.p; }
     DWORD handle = 0;
     if (!w.get(handle)) return w.p;
@@ -917,7 +925,13 @@ extern "C" WINAPI unsigned char *tt_HBITMAP_UserUnmarshal(ULONG *flags, unsigned
     if (!w.align(3)) return w.p;
     DWORD context = 0;
     if (!w.get(context)) return w.p;
-    if (context == WDT_INPROC_CALL) { LONG hv = 0; if (w.get(hv)) *h = (HANDLE)(LONG_PTR)hv; return w.p; }
+    bool inproc = ctx_of(flags) == MSHCTX_INPROC;
+    if (inproc) {
+        if (context != WDT_INPROC_CALL) { w.fail(RPC_S_INVALID_TAG); return w.p; }
+        LONG hv = 0;
+        if (w.get(hv)) *h = (HANDLE)(LONG_PTR)hv;
+        return w.p;
+    }
     if (context != WDT_REMOTE_CALL) { w.fail(RPC_S_INVALID_TAG); return w.p; }
     DWORD rid = 0;
     if (!w.get(rid)) return w.p;
@@ -981,7 +995,13 @@ extern "C" WINAPI unsigned char *tt_HPALETTE_UserUnmarshal(ULONG *flags, unsigne
     if (!w.align(3)) return w.p;
     DWORD context = 0;
     if (!w.get(context)) return w.p;
-    if (context == WDT_INPROC_CALL) { LONG hv = 0; if (w.get(hv)) *h = (HANDLE)(LONG_PTR)hv; return w.p; }
+    bool inproc = ctx_of(flags) == MSHCTX_INPROC;
+    if (inproc) {
+        if (context != WDT_INPROC_CALL) { w.fail(RPC_S_INVALID_TAG); return w.p; }
+        LONG hv = 0;
+        if (w.get(hv)) *h = (HANDLE)(LONG_PTR)hv;
+        return w.p;
+    }
     if (context != WDT_REMOTE_CALL) { w.fail(RPC_S_INVALID_TAG); return w.p; }
     DWORD rid = 0;
     if (!w.get(rid)) return w.p;

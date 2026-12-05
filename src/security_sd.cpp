@@ -431,14 +431,16 @@ static WINAPI BOOL tt_GetAce(ACL_ *acl, DWORD i, void **ace)
  * Framework 4) imports it and calls it at every start. */
 static WINAPI BOOL tt_DeleteAce(ACL_ *acl, DWORD i)
 {
-    if (!acl || i >= acl->AceCount) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!acl || acl->AclSize < sizeof(ACL_) || i >= acl->AceCount) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     BYTE *base = (BYTE *)(acl + 1), *end = (BYTE *)acl + acl->AclSize, *p = base, *at = nullptr;
     for (DWORD k = 0; k < acl->AceCount; k++) {
-        if (p + 4 > end || *(WORD *)(p + 2) < 4 || p + *(WORD *)(p + 2) > end) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if ((size_t)(end - p) < 4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        WORD sz; memcpy(&sz, p + 2, 2);
+        if (sz < 4 || (size_t)sz > (size_t)(end - p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (k == i) at = p;
-        p += *(WORD *)(p + 2);
+        p += sz;
     }
-    WORD n = *(WORD *)(at + 2);
+    WORD n; memcpy(&n, at + 2, 2);
     memmove(at, at + n, (size_t)(p - (at + n)));
     memset(p - n, 0, n);
     acl->AceCount--;
@@ -555,17 +557,30 @@ bool tt_sec::acl_ok(const ACL_ *acl)
 bool tt_sec::view_sd(const SD_ *sd, size_t len, sd_view &v, bool *bad_acl)
 {
     if (bad_acl) *bad_acl = false;
-    if (!sd || sd->Revision != 1) return false;
-    if ((sd->Control & 0x8000) && len != (size_t)-1) {
+    if (!sd) return false;
+    if (len != (size_t)-1) {
         if (len < 20) return false;
-        const DWORD *off = (const DWORD *)((const BYTE *)sd + 4);
+        if (sd->Revision != 1 || !(sd->Control & 0x8000)) return false;
+        const BYTE *base = (const BYTE *)sd;
         for (int i = 0; i < 4; i++) {
-            if (!off[i]) continue;
-            if (off[i] < 20 || (size_t)off[i] + 8 > len) return false;   /* size_t: no 32-bit wrap-around */
-            const BYTE *q = (const BYTE *)sd + off[i];
-            size_t l = i < 2 ? (sid_valid(q) ? sid_len(q) : (size_t)-1) : ((const ACL_ *)q)->AclSize;
-            if (l == (size_t)-1 || (size_t)off[i] + l > len) return false;
+            DWORD off = 0;
+            memcpy(&off, base + 4 + 4 * i, 4);
+            if (!off) continue;
+            if (off < 20 || (size_t)off > len || len - (size_t)off < 8) return false;
+            const BYTE *q = base + off;
+            size_t l = 0;
+            if (i < 2) {
+                if (!sid_valid(q)) return false;
+                l = sid_len(q);
+            } else {
+                WORD acl_sz = 0;
+                memcpy(&acl_sz, q + 2, 2);
+                l = acl_sz;
+            }
+            if (l < 8 || l > len - (size_t)off) return false;
         }
+    } else if (sd->Revision != 1) {
+        return false;
     }
     void *p[4]; sd_parts(sd, &p[0], &p[1], &p[2], &p[3]);
     for (int i = 0; i < 4; i++) v.part[i] = (const BYTE *)p[i];
@@ -711,7 +726,7 @@ void tt_sec::ace_put(std::vector<BYTE> &out, WORD &n, const BYTE *ace, BYTE flag
     memcpy(&out[o], ace, at);
     out[o + 1] = flags; *(WORD *)&out[o + 2] = (WORD)nl; memcpy(&out[o + 4], &mask, 4);
     memcpy(&out[o + at], sid, sid_len(sid));
-    memcpy(&out[o + at + sid_len(sid)], old + sid_len(old), tail);
+    if (tail) memcpy(out.data() + o + at + sid_len(sid), old + sid_len(old), tail);
     n++;
 }
 std::vector<BYTE> tt_sec::make_acl(const std::vector<BYTE> &aces, WORD n, BYTE rev)

@@ -314,7 +314,7 @@ static bool lit_at(const BYTE *b, size_t n, size_t &i, std::string &s, int depth
     if (t >= 1 && t <= 4) {
         if (n - i < 10) return false;
         int64_t v; memcpy(&v, b + i, 8); BYTE sign = b[i + 8], base = b[i + 9]; i += 10;
-        char buf[48]; uint64_t mag = v < 0 ? (uint64_t)-v : (uint64_t)v;
+        char buf[48]; uint64_t mag = v < 0 ? 0ull - (uint64_t)v : (uint64_t)v;
         const char *sg = sign == 2 || v < 0 ? "-" : sign == 1 ? "+" : "";
         if (base == 3) snprintf(buf, sizeof buf, "%s0x%llx", sg, (unsigned long long)mag);
         else if (base == 1) snprintf(buf, sizeof buf, "%s0%llo", sg, (unsigned long long)mag);

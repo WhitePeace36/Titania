@@ -54,11 +54,15 @@ void Eng::align(uint32_t n)
 {
     if (err) return;
     uintptr_t b = (uintptr_t)m->Buffer, a = (b + n - 1) & ~(uintptr_t)(n - 1);
+    if (a < b) { fail(RPC_X_BAD_STUB_DATA); return; }
     if (mode == M_MARSHAL && !dry) {
         if (a > (uintptr_t)m->BufferEnd) { fail(RPC_S_INTERNAL_ERROR); return; }
         memset(m->Buffer, 0, a - b);
     } else if (mode == M_UNMARSHAL) {
         if (a > (uintptr_t)m->BufferEnd) { fail(RPC_X_BAD_STUB_DATA); return; }
+    } else if (dry && a > 0x7FFFFFFFu) {
+        fail(RPC_S_OUT_OF_MEMORY);
+        return;
     }
     m->Buffer = (uint8_t *)a;
 }
@@ -68,9 +72,12 @@ void Eng::put(const void *p, uint64_t n)
     if (err) return;
     if (!dry) {
         if ((uint64_t)(m->BufferEnd - m->Buffer) < n) { fail(RPC_S_INTERNAL_ERROR); return; }
-        memcpy(m->Buffer, p, (size_t)n);
-    } else if ((uint64_t)(uintptr_t)m->Buffer + n > 0x7FFFFFFFu) { fail(RPC_S_OUT_OF_MEMORY); return; }
-    m->Buffer += (size_t)n;
+        if (n) memcpy(m->Buffer, p, (size_t)n);
+        m->Buffer += (size_t)n;
+    } else {
+        if ((uint64_t)(uintptr_t)m->Buffer + n > 0x7FFFFFFFu) { fail(RPC_S_OUT_OF_MEMORY); return; }
+        m->Buffer = (uint8_t *)((uintptr_t)m->Buffer + (size_t)n);
+    }
 }
 bool Eng::get(void *p, size_t n)
 {
@@ -585,7 +592,12 @@ void Eng::iface_data(uint8_t *slot, const uint8_t *f, uint8_t *sbase)
             static void *gsm;
             HRESULT hr = ((sizemax_fn)tt_cached_builtin(&gsm, "ole32", "CoGetMarshalSizeMax"))(&n, iid, p, ctx, m->pvDestContext, 0);
             if (hr < 0) { fail((DWORD)hr); return; }
-            align(4); m->Buffer += 8 + (size_t)n;
+            align(4);
+            if (!err) {
+                uint64_t need = 8ull + (uint64_t)n;
+                if ((uint64_t)(uintptr_t)m->Buffer + need > 0x7FFFFFFFu) { fail(RPC_S_OUT_OF_MEMORY); return; }
+                m->Buffer = (uint8_t *)((uintptr_t)m->Buffer + (size_t)need);
+            }
             return;
         }
         IStream_ *st = tt_create_memory_stream();
@@ -869,7 +881,8 @@ void Eng::pointer_layout(const uint8_t *pp, uint8_t *mem, uint8_t *wire, uint32_
                     continue;
                 }
                 uint8_t *save = m->Buffer;
-                m->Buffer = wire + start + (size_t)i * inc + u16(en + 2);
+                m->Buffer = dry ? (uint8_t *)((uintptr_t)wire + start + (size_t)i * inc + u16(en + 2))
+                                : wire + start + (size_t)i * inc + u16(en + 2);
                 pointer_member(slot, en + 4, mem);
                 m->Buffer = save;
             }
