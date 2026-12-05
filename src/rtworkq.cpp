@@ -1,0 +1,1341 @@
+/*
+ * Real-Time Work Queue (rtworkq.dll): unified work-queue, timer, wait, periodic-callback,
+ * deadline, handle-join and MMCSS engine shared with mfplat.dll.
+ *
+ * System queues (0..7, 0xFFFFFFFF) dispatch on the Windows thread pool. Private queues
+ * (0x10000+, MFASYNC_CALLBACK_QUEUE_PRIVATE_MASK) support:
+ *   - RTWQ_STANDARD_WORKQUEUE (0): FIFO serialized on the thread pool via a drain job.
+ *   - RTWQ_WINDOW_WORKQUEUE (1): dedicated Windows thread with a Win32 message loop.
+ *   - RTWQ_MULTITHREADED_WORKQUEUE (2): concurrent execution on the thread pool.
+ *   - Serial queues (AllocateSerialWorkQueue): strictly FIFO serialized items dispatched
+ *     one-at-a-time onto their locked target queue (standard, multithreaded, window, system,
+ *     or chained serial).
+ *   - Shared queues (LockSharedWorkQueue): reference-counted multithreaded queues shared by
+ *     case-insensitive (usageClass, basePriority) with MMCSS class/taskId/priority metadata.
+ */
+#include "rtworkq.h"
+#include <pthread.h>
+#include <limits.h>
+#include <deque>
+#include <vector>
+
+namespace {
+
+/* ================================================================== async results */
+
+/* Answers only our own results, which store their callback in a field. */
+const GUID IID_TT_AsyncResult = { 0x2f1c9a6e, 0x5b3d, 0x4e8a, { 0x9c, 0x71, 0x0d, 0x4e, 0x6b, 0x2a, 0x13, 0xf5 } };
+
+class AsyncResult final : public tt::Com<AsyncResult, IMFAsyncResult_> {
+public:
+    tt::IUnknown *object, *state;
+    IMFAsyncCallback_ *callback;
+    HRESULT status = S_OK;
+    AsyncResult(tt::IUnknown *o, IMFAsyncCallback_ *cb, tt::IUnknown *s) : object(o), state(s), callback(cb)
+    {
+        if (o) o->AddRef();
+        if (s) s->AddRef();
+        if (cb) cb->AddRef();
+    }
+    ~AsyncResult()
+    {
+        if (object) object->Release();
+        if (state) state->Release();
+        if (callback) callback->Release();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (out && iid == IID_TT_AsyncResult) { *out = this; AddRef(); return S_OK; }
+        /* IID_IRtwqAsyncResult and IID_IMFAsyncResult are identical GUIDs. */
+        return qi(iid, out, { &IID_IMFAsyncResult });
+    }
+    HRESULT WINAPI GetState(tt::IUnknown **s) override
+    {
+        if (!s) return E_INVALIDARG;
+        *s = state;
+        if (!state) return E_POINTER;
+        state->AddRef();
+        return S_OK;
+    }
+    HRESULT WINAPI GetStatus() override { return __atomic_load_n(&status, __ATOMIC_ACQUIRE); }
+    HRESULT WINAPI SetStatus(HRESULT hr) override { __atomic_store_n(&status, hr, __ATOMIC_RELEASE); return S_OK; }
+    HRESULT WINAPI GetObject(tt::IUnknown **o) override
+    {
+        if (!o) return E_INVALIDARG;
+        *o = object;
+        if (!object) return E_POINTER;
+        object->AddRef();
+        return S_OK;
+    }
+    tt::IUnknown *WINAPI GetStateNoAddRef() override { return state; }
+};
+
+/* Application-allocated results derive from MFASYNCRESULT / RTWQASYNCRESULT: pCallback follows OVERLAPPED. */
+struct RTWQASYNCRESULT_ {
+    void *vtbl;
+    ULONG_PTR internal, internal_high;
+    union { struct { DWORD offset, offset_high; } s; void *pointer; } u;
+    HANDLE overlapped_event;
+    IMFAsyncCallback_ *pCallback;
+    HRESULT hrStatusResult;
+    DWORD dwBytesTransferred;
+    HANDLE hEvent;
+};
+static_assert(offsetof(RTWQASYNCRESULT_, pCallback) == (TT_64 ? 40 : 24), "RTWQASYNCRESULT/MFASYNCRESULT layout");
+
+IMFAsyncCallback_ *result_callback(IMFAsyncResult_ *r)
+{
+    AsyncResult *own = nullptr;
+    if (r->QueryInterface(IID_TT_AsyncResult, (void **)&own) >= 0 && own) {
+        IMFAsyncCallback_ *cb = own->callback;
+        own->Release();
+        return cb;
+    }
+    return ((RTWQASYNCRESULT_ *)r)->pCallback;
+}
+
+struct Work { void (*fn)(void *); void *ctx; };
+WINAPI DWORD work_thunk(void *p)
+{
+    Work *w = (Work *)p;
+    w->fn(w->ctx);
+    delete w;
+    return 0;
+}
+
+void invoke_result(void *p)
+{
+    IMFAsyncResult_ *r = (IMFAsyncResult_ *)p;
+    if (IMFAsyncCallback_ *cb = result_callback(r)) cb->Invoke(r);
+    r->Release();
+}
+
+/* ================================================================== platform state & events */
+
+pthread_mutex_t platform_lock_m = PTHREAD_MUTEX_INITIALIZER;
+int startup_count = 0;
+int platform_lock_count = 0;
+std::vector<IRtwqPlatformEvents_ *> platform_events;
+
+bool platform_active(void)
+{
+    tt::ScopedLock l(platform_lock_m);
+    return startup_count > 0 && platform_lock_count > 0;
+}
+
+/* ================================================================== MMCSS helpers */
+
+constexpr size_t MMCSS_CLASS_MAX = 128;
+
+struct MmcssInfo {
+    WCHAR cls[MMCSS_CLASS_MAX] = {};
+    DWORD task_id = 0;
+    LONG priority = 0;
+    bool registered = false;
+};
+
+DWORD next_mmcss_task_id = 1;
+DWORD alloc_mmcss_task_id(void)
+{
+    for (;;) {
+        DWORD id = __atomic_fetch_add(&next_mmcss_task_id, 1, __ATOMIC_RELAXED);
+        if (id != 0) return id;
+    }
+}
+
+void copy_wstr_trunc(WCHAR *dst, size_t cap, const WCHAR *src)
+{
+    if (!cap) return;
+    if (!src) { dst[0] = 0; return; }
+    size_t i = 0;
+    while (i + 1 < cap && src[i]) { dst[i] = src[i]; i++; }
+    dst[i] = 0;
+}
+
+bool wcs_ieq(const WCHAR *a, const WCHAR *b)
+{
+    static const WCHAR empty_w[1] = { 0 };
+    if (!a) a = empty_w;
+    if (!b) b = empty_w;
+    for (; *a && *b; a++, b++) {
+        WCHAR ca = (*a >= 'A' && *a <= 'Z') ? (WCHAR)(*a + 32) : *a;
+        WCHAR cb = (*b >= 'A' && *b <= 'Z') ? (WCHAR)(*b + 32) : *b;
+        if (ca != cb) return false;
+    }
+    return *a == *b;
+}
+
+const GUID IID_TT_MmcssOp = { 0x6b2e91a4, 0x3c7d, 0x4f12, { 0x8e, 0x55, 0x19, 0xa2, 0x4c, 0x80, 0x7b, 0x31 } };
+
+class MmcssOp final : public tt::Com<MmcssOp, tt::IUnknown> {
+public:
+    DWORD task_id;
+    MmcssOp(DWORD tid) : task_id(tid) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (out && iid == IID_TT_MmcssOp) { *out = this; AddRef(); return S_OK; }
+        return qi(iid, out, {});
+    }
+};
+
+/* ================================================================== work queues */
+
+enum QueueType { WQ_STANDARD = 0, WQ_WINDOW = 1, WQ_MULTITHREADED = 2, WQ_SERIAL = 3 };
+
+struct UserQueue {
+    DWORD id = 0;
+    int type = WQ_STANDARD;
+    DWORD target_id = 0;      /* WQ_SERIAL: locked target queue */
+    int locks = 1;            /* under queues_lock */
+    int refs = 1;             /* table's, drain job's / window thread's, in-flight puts */
+    pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t idle = PTHREAD_COND_INITIALIZER;
+    std::deque<IMFAsyncResult_ *> items;
+    int running = 0;          /* items currently inside Invoke */
+    bool draining = false;    /* WQ_STANDARD: drain job active; WQ_SERIAL: item dispatched to target */
+    bool dead = false;
+    HANDLE wake = nullptr;    /* WQ_WINDOW: auto-reset event */
+    bool long_running = false;
+    /* shared work queue identity & MMCSS metadata (protected by queues_lock) */
+    bool is_shared = false;
+    WCHAR shared_class[MMCSS_CLASS_MAX] = {};
+    LONG shared_priority = 0;
+    MmcssInfo mmcss;
+};
+
+pthread_mutex_t queues_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<UserQueue *> user_queues;
+DWORD next_queue = 0x10000;   /* private queues: MFASYNC_CALLBACK_QUEUE_PRIVATE_MASK (0xFFFF0000) */
+MmcssInfo sys_mmcss[8];       /* MMCSS metadata for system queues 0..7 (under queues_lock) */
+MmcssInfo platform_mmcss;     /* platform-level MMCSS (under queues_lock) */
+bool sys_long_running[8];
+
+/* Stack-linked active queue frames on the current thread: supports arbitrary nesting
+ * (e.g., serial queue running on a private target queue) without deadlock on self-unlock. */
+struct ActiveQueueFrame {
+    UserQueue *q;
+    ActiveQueueFrame *prev;
+};
+__thread ActiveQueueFrame *active_queues = nullptr;
+
+bool is_current_queue(UserQueue *q)
+{
+    for (ActiveQueueFrame *f = active_queues; f; f = f->prev)
+        if (f->q == q) return true;
+    return false;
+}
+
+struct Win32 {
+    HANDLE (WINAPI *CreateEventW)(void *, BOOL, BOOL, const WCHAR *);
+    BOOL (WINAPI *SetEvent)(HANDLE);
+    BOOL (WINAPI *CloseHandle)(HANDLE);
+    DWORD (WINAPI *MsgWaitForMultipleObjectsEx)(DWORD, const HANDLE *, DWORD, DWORD, DWORD);
+    BOOL (WINAPI *PeekMessageW)(void *, void *, UINT, UINT, UINT);
+    BOOL (WINAPI *TranslateMessage)(const void *);
+    LRESULT (WINAPI *DispatchMessageW)(const void *);
+};
+
+const Win32 &w32()
+{
+    static const Win32 w = {
+        (decltype(Win32::CreateEventW))tt_builtin_lookup("kernel32", "CreateEventW"),
+        (decltype(Win32::SetEvent))tt_builtin_lookup("kernel32", "SetEvent"),
+        (decltype(Win32::CloseHandle))tt_builtin_lookup("kernel32", "CloseHandle"),
+        (decltype(Win32::MsgWaitForMultipleObjectsEx))tt_builtin_lookup("user32", "MsgWaitForMultipleObjectsEx"),
+        (decltype(Win32::PeekMessageW))tt_builtin_lookup("user32", "PeekMessageW"),
+        (decltype(Win32::TranslateMessage))tt_builtin_lookup("user32", "TranslateMessage"),
+        (decltype(Win32::DispatchMessageW))tt_builtin_lookup("user32", "DispatchMessageW"),
+    };
+    return w;
+}
+
+void unref_queue(UserQueue *q)
+{
+    if (__atomic_sub_fetch(&q->refs, 1, __ATOMIC_ACQ_REL)) return;
+    if (q->wake) w32().CloseHandle(q->wake);
+    pthread_cond_destroy(&q->idle);
+    pthread_mutex_destroy(&q->m);
+    delete q;
+}
+
+UserQueue *find_queue_locked(DWORD id)
+{
+    for (UserQueue *q : user_queues)
+        if (q->id == id) return q;
+    return nullptr;
+}
+
+UserQueue *find_queue(DWORD id)
+{
+    tt::ScopedLock l(queues_lock);
+    UserQueue *q = find_queue_locked(id);
+    if (q) __atomic_add_fetch(&q->refs, 1, __ATOMIC_ACQ_REL);
+    return q;
+}
+
+DWORD alloc_queue_id_locked(void)
+{
+    for (;;) {
+        DWORD id = next_queue++;
+        if (next_queue == 0xFFFFFFFF) next_queue = 0x10000;
+        if (!find_queue_locked(id)) return id;
+    }
+}
+
+void call_item(UserQueue *q, IMFAsyncResult_ *r)
+{
+    ActiveQueueFrame frame{ q, active_queues };
+    active_queues = &frame;
+    invoke_result(r);
+    active_queues = frame.prev;
+    tt::ScopedLock l(q->m);
+    q->running--;
+    if (q->dead) pthread_cond_broadcast(&q->idle);
+}
+
+struct MtItem { UserQueue *q; IMFAsyncResult_ *r; };
+void run_mt(void *p)
+{
+    MtItem *it = (MtItem *)p;
+    UserQueue *q = it->q;
+    IMFAsyncResult_ *r = it->r;
+    delete it;
+    bool dead;
+    {
+        tt::ScopedLock l(q->m);
+        dead = q->dead;
+        if (!dead) q->running++;
+    }
+    if (dead) r->Release(); else call_item(q, r);
+    unref_queue(q);
+}
+
+bool run_one(UserQueue *q)
+{
+    IMFAsyncResult_ *r;
+    {
+        tt::ScopedLock l(q->m);
+        if (q->dead || q->items.empty()) { q->draining = false; return false; }
+        r = q->items.front();
+        q->items.pop_front();
+        q->running++;
+    }
+    call_item(q, r);
+    return true;
+}
+
+void drain_queue(void *p)
+{
+    UserQueue *q = (UserQueue *)p;
+    while (run_one(q)) {}
+    unref_queue(q);
+}
+
+void window_queue(void *p)
+{
+    UserQueue *q = (UserQueue *)p;
+    const Win32 &w = w32();
+    alignas(8) unsigned char msg[64];   /* MSG */
+    w.PeekMessageW(msg, nullptr, 0, 0, 0);
+    for (;;) {
+        while (run_one(q)) {}
+        {
+            tt::ScopedLock l(q->m);
+            if (q->dead) break;
+        }
+        w.MsgWaitForMultipleObjectsEx(1, &q->wake, 0xFFFFFFFF, 0x04FF /* QS_ALLINPUT */, 4 /* MWMO_INPUTAVAILABLE */);
+        while (w.PeekMessageW(msg, nullptr, 0, 0, 1 /* PM_REMOVE */)) { w.TranslateMessage(msg); w.DispatchMessageW(msg); }
+    }
+    unref_queue(q);
+}
+
+HRESULT put_result(DWORD queue, IMFAsyncResult_ *r);
+void dispatch_serial_item(UserQueue *sq, IMFAsyncResult_ *inner);
+
+/* Serial-queue bridge: executes one serial item on the serial queue's target queue, then
+ * advances to the next queued item in strict FIFO order. Holds a reference on `sq` and
+ * owns `inner` until invoked or dropped. */
+class SerialStepCallback final : public tt::Com<SerialStepCallback, IMFAsyncCallback_> {
+    UserQueue *sq_;
+    IMFAsyncResult_ *inner_;
+public:
+    SerialStepCallback(UserQueue *sq, IMFAsyncResult_ *inner) : sq_(sq), inner_(inner) {}
+    ~SerialStepCallback()
+    {
+        /* If the target queue was shut down before Invoke ran, release the inner item and
+         * clear the serial queue's draining flag cleanly. */
+        if (inner_) {
+            inner_->Release();
+            inner_ = nullptr;
+            tt::ScopedLock l(sq_->m);
+            sq_->draining = false;
+            if (sq_->dead) pthread_cond_broadcast(&sq_->idle);
+        }
+        unref_queue(sq_);
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAsyncCallback }); }
+    HRESULT WINAPI GetParameters(DWORD *flags, DWORD *queue) override
+    {
+        if (flags) *flags = 0;
+        if (queue) *queue = sq_->target_id;
+        return S_OK;
+    }
+    HRESULT WINAPI Invoke(IMFAsyncResult_ *wrapper) override
+    {
+        (void)wrapper;
+        IMFAsyncResult_ *inner = inner_;
+        inner_ = nullptr;
+        if (!inner) return S_OK;
+        bool dead;
+        {
+            tt::ScopedLock l(sq_->m);
+            dead = sq_->dead;
+            if (!dead) sq_->running++;
+            else { sq_->draining = false; pthread_cond_broadcast(&sq_->idle); }
+        }
+        if (dead) {
+            inner->Release();
+            return S_OK;
+        }
+        ActiveQueueFrame frame{ sq_, active_queues };
+        active_queues = &frame;
+        invoke_result(inner);
+        active_queues = frame.prev;
+
+        IMFAsyncResult_ *next = nullptr;
+        {
+            tt::ScopedLock l(sq_->m);
+            sq_->running--;
+            if (sq_->dead) {
+                sq_->draining = false;
+                pthread_cond_broadcast(&sq_->idle);
+            } else if (!sq_->items.empty()) {
+                next = sq_->items.front();
+                sq_->items.pop_front();
+                __atomic_add_fetch(&sq_->refs, 1, __ATOMIC_ACQ_REL);
+            } else {
+                sq_->draining = false;
+            }
+        }
+        if (next) dispatch_serial_item(sq_, next);
+        return S_OK;
+    }
+};
+
+/* Caller already incremented sq->refs and owns `inner`. */
+void dispatch_serial_item(UserQueue *sq, IMFAsyncResult_ *inner)
+{
+    SerialStepCallback *cb = new SerialStepCallback(sq, inner);
+    AsyncResult *wrap = new AsyncResult(nullptr, cb, nullptr);
+    cb->Release();   /* wrap holds cb */
+    HRESULT hr = put_result(sq->target_id, wrap);
+    if (hr < 0) wrap->Release();   /* ~SerialStepCallback releases inner & clears draining */
+}
+
+HRESULT put_result(DWORD queue, IMFAsyncResult_ *r)
+{
+    if (queue <= 7 || queue == 0xFFFFFFFF) { tt_mf_queue_work(invoke_result, r); return S_OK; }
+    UserQueue *q = find_queue(queue);
+    if (!q) return RTWQ_E_INVALID_WORKQUEUE;
+    bool start = false;
+    IMFAsyncResult_ *serial_first = nullptr;
+    {
+        tt::ScopedLock l(q->m);
+        if (q->dead) { l.unlock(); unref_queue(q); return RTWQ_E_INVALID_WORKQUEUE; }
+        if (q->type == WQ_MULTITHREADED) {
+            l.unlock();
+            tt_mf_queue_work(run_mt, new MtItem{ q, r });
+            return S_OK;
+        }
+        if (q->type == WQ_SERIAL) {
+            if (!q->draining) {
+                q->draining = true;
+                serial_first = r;
+                __atomic_add_fetch(&q->refs, 1, __ATOMIC_ACQ_REL);
+            } else {
+                q->items.push_back(r);
+            }
+        } else {
+            q->items.push_back(r);
+            if (q->type == WQ_STANDARD && !q->draining) {
+                q->draining = start = true;
+                __atomic_add_fetch(&q->refs, 1, __ATOMIC_ACQ_REL);
+            }
+        }
+    }
+    if (serial_first) dispatch_serial_item(q, serial_first);
+    else if (start) tt_mf_queue_work(drain_queue, q);
+    else if (q->type == WQ_WINDOW) w32().SetEvent(q->wake);
+    unref_queue(q);
+    return S_OK;
+}
+
+void invoke_async_take(IMFAsyncResult_ *r)
+{
+    DWORD flags = 0, queue = 1 /* RTWQ_CALLBACK_QUEUE_STANDARD */;
+    IMFAsyncCallback_ *cb = result_callback(r);
+    if (!cb || cb->GetParameters(&flags, &queue) < 0) queue = 1;
+    if (put_result(queue, r) < 0) put_result(1, r);
+}
+
+/* ================================================================== scheduled, waiting, periodic items */
+
+constexpr ULONGLONG KEY_SCHEDULED = 1ull << 32, KEY_WAITING = 2ull << 32, KEY_PERIODIC = 4ull << 32;
+
+struct TimedItem {
+    ULONGLONG key;
+    IMFAsyncResult_ *r;      /* one-shot items */
+    void *tp;                /* PTP_TIMER or PTP_WAIT (nullable for wait with hEvent == NULL) */
+    void *cb;                /* periodic callback pointer */
+    bool cb_stdcall;         /* true: RTWQPERIODICCALLBACK (WINAPI); false: MFPERIODICCALLBACK (cdecl) */
+    tt::IUnknown *ctx;
+    int refs;                /* periodic items: list + running callbacks (under timed_lock) */
+};
+
+pthread_mutex_t timed_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<TimedItem *> timed_items;
+DWORD next_timed_key = 0;
+__thread TimedItem *periodic_running = nullptr;
+
+struct Tp {
+    void *(WINAPI *create_timer)(void *cb, void *ctx, void *env);
+    void (WINAPI *set_timer)(void *t, const LONGLONG *due, DWORD period, DWORD window);
+    void (WINAPI *wait_timer)(void *t, BOOL cancel);
+    void (WINAPI *close_timer)(void *t);
+    void *(WINAPI *create_wait)(void *cb, void *ctx, void *env);
+    void (WINAPI *set_wait)(void *w, HANDLE h, const LONGLONG *timeout);
+    void (WINAPI *wait_wait)(void *w, BOOL cancel);
+    void (WINAPI *close_wait)(void *w);
+};
+
+const Tp &tp()
+{
+    static const Tp t = {
+        (decltype(Tp::create_timer))tt_builtin_lookup("kernel32", "CreateThreadpoolTimer"),
+        (decltype(Tp::set_timer))tt_builtin_lookup("kernel32", "SetThreadpoolTimer"),
+        (decltype(Tp::wait_timer))tt_builtin_lookup("kernel32", "WaitForThreadpoolTimerCallbacks"),
+        (decltype(Tp::close_timer))tt_builtin_lookup("kernel32", "CloseThreadpoolTimer"),
+        (decltype(Tp::create_wait))tt_builtin_lookup("kernel32", "CreateThreadpoolWait"),
+        (decltype(Tp::set_wait))tt_builtin_lookup("kernel32", "SetThreadpoolWait"),
+        (decltype(Tp::wait_wait))tt_builtin_lookup("kernel32", "WaitForThreadpoolWaitCallbacks"),
+        (decltype(Tp::close_wait))tt_builtin_lookup("kernel32", "CloseThreadpoolWait"),
+    };
+    return t;
+}
+
+DWORD alloc_timed_seq(void)
+{
+    for (;;) {
+        DWORD s = __atomic_add_fetch(&next_timed_key, 1, __ATOMIC_RELAXED);
+        if (s != 0) return s;
+    }
+}
+
+bool take_item(TimedItem *it)
+{
+    tt::ScopedLock l(timed_lock);
+    for (size_t i = 0; i < timed_items.size(); i++)
+        if (timed_items[i] == it) { timed_items.erase(timed_items.begin() + (long)i); return true; }
+    return false;
+}
+
+void free_item(TimedItem *it)
+{
+    if (it->r) it->r->Release();
+    if (it->ctx) it->ctx->Release();
+    delete it;
+}
+
+void release_periodic(TimedItem *it)
+{
+    {
+        tt::ScopedLock l(timed_lock);
+        if (--it->refs) return;
+    }
+    free_item(it);
+}
+
+void fire_item(TimedItem *it, bool wait)
+{
+    if (!take_item(it)) return;
+    if (it->tp) {
+        if (wait) tp().close_wait(it->tp);
+        else tp().close_timer(it->tp);
+    }
+    IMFAsyncResult_ *r = it->r;
+    it->r = nullptr;
+    invoke_async_take(r);
+    free_item(it);
+}
+
+WINAPI void timer_cb(void *, void *ctx, void *) { fire_item((TimedItem *)ctx, false); }
+WINAPI void wait_cb(void *, void *ctx, void *, DWORD) { fire_item((TimedItem *)ctx, true); }
+
+WINAPI void periodic_cb(void *, void *ctx, void *)
+{
+    DWORD k = (DWORD)(uintptr_t)ctx;
+    TimedItem *it = nullptr;
+    {
+        tt::ScopedLock l(timed_lock);
+        for (TimedItem *t : timed_items)
+            if ((t->key & KEY_PERIODIC) && (DWORD)t->key == k) { it = t; it->refs++; break; }
+    }
+    if (!it) return;
+    TimedItem *outer = periodic_running;
+    periodic_running = it;
+    if (it->cb_stdcall) ((RTWQPERIODICCALLBACK_)it->cb)(it->ctx);
+    else ((MFPERIODICCALLBACK_)it->cb)(it->ctx);
+    periodic_running = outer;
+    release_periodic(it);
+}
+
+void stop_item(TimedItem *it, bool shutdown)
+{
+    if (!it->tp) return;
+    if (it->key & KEY_WAITING) {
+        tp().set_wait(it->tp, nullptr, nullptr);
+        tp().wait_wait(it->tp, TRUE);
+        tp().close_wait(it->tp);
+        return;
+    }
+    tp().set_timer(it->tp, nullptr, 0, 0);
+    if (!(it->key & KEY_PERIODIC) || (shutdown && periodic_running != it)) tp().wait_timer(it->tp, TRUE);
+    tp().close_timer(it->tp);
+}
+
+void drop_item(TimedItem *it)
+{
+    if (it->key & KEY_PERIODIC) release_periodic(it);
+    else free_item(it);
+}
+
+HRESULT cancel_item(bool (*match)(const TimedItem *, ULONGLONG), ULONGLONG key)
+{
+    TimedItem *it = nullptr;
+    {
+        tt::ScopedLock l(timed_lock);
+        for (size_t i = 0; i < timed_items.size(); i++)
+            if (match(timed_items[i], key)) { it = timed_items[i]; timed_items.erase(timed_items.begin() + (long)i); break; }
+    }
+    if (!it) return RTWQ_E_NOT_FOUND;
+    stop_item(it, false);
+    if (it->key & KEY_WAITING) {
+        IMFAsyncResult_ *r = it->r;
+        it->r = nullptr;
+        r->SetStatus(RTWQ_E_OPERATION_CANCELLED);
+        invoke_async_take(r);
+    }
+    drop_item(it);
+    return S_OK;
+}
+
+void cancel_all_timed_items(void)
+{
+    std::vector<TimedItem *> all;
+    {
+        tt::ScopedLock l(timed_lock);
+        all.swap(timed_items);
+    }
+    for (TimedItem *it : all) {
+        stop_item(it, true);
+        drop_item(it);
+    }
+}
+
+/* ================================================================== join & deadline tables */
+
+struct JoinEntry { HANDLE cookie; DWORD queue; HANDLE file; };
+struct DeadlineEntry { HANDLE handle; DWORD queue; LONGLONG deadline; LONGLONG predeadline; };
+
+pthread_mutex_t aux_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<JoinEntry> join_entries;
+std::vector<DeadlineEntry> deadline_entries;
+DWORD next_join_seq = 1;
+DWORD next_deadline_seq = 1;
+
+bool valid_queue_id(DWORD queue)
+{
+    if (queue <= 7) return true;
+    tt::ScopedLock l(queues_lock);
+    return find_queue_locked(queue) != nullptr;
+}
+
+/* Looks up the effective MMCSS info for a queue (queues_lock held). Serial queues fall back
+ * to their target queue if they have no registration of their own. */
+MmcssInfo *queue_mmcss_locked(DWORD queue, bool follow_serial)
+{
+    if (queue <= 7) return &sys_mmcss[queue];
+    UserQueue *q = find_queue_locked(queue);
+    if (!q) return nullptr;
+    if (follow_serial && q->type == WQ_SERIAL && !q->mmcss.registered)
+        return queue_mmcss_locked(q->target_id, true);
+    return &q->mmcss;
+}
+
+}   /* namespace */
+
+/* ================================================================== internal C++ API */
+
+void tt_mf_queue_work(void (*fn)(void *), void *ctx)
+{
+    typedef BOOL (WINAPI *quwi_t)(DWORD (WINAPI *)(void *), void *, ULONG);
+    static const quwi_t quwi = (quwi_t)tt_builtin_lookup("kernel32", "QueueUserWorkItem");
+    Work *w = new Work{ fn, ctx };
+    if (!quwi || !quwi(work_thunk, w, 0)) { fn(ctx); delete w; }
+}
+
+bool tt_rtwq_started(void) { return platform_active(); }
+
+HRESULT tt_rtwq_startup(void)
+{
+    std::vector<IRtwqPlatformEvents_ *> listeners;
+    {
+        tt::ScopedLock l(platform_lock_m);
+        int prev = startup_count++;
+        if (prev == 0) {
+            platform_lock_count++;
+            listeners = platform_events;
+            for (auto *ev : listeners) ev->AddRef();
+        }
+    }
+    for (auto *ev : listeners) {
+        ev->InitializationComplete();
+        ev->Release();
+    }
+    return S_OK;
+}
+
+HRESULT tt_rtwq_shutdown(void)
+{
+    std::vector<IRtwqPlatformEvents_ *> listeners;
+    {
+        tt::ScopedLock l(platform_lock_m);
+        if (startup_count <= 0) return S_OK;
+        if (--startup_count > 0) return S_OK;
+        listeners = platform_events;
+        for (auto *ev : listeners) ev->AddRef();
+    }
+    for (auto *ev : listeners) ev->ShutdownStart();
+    cancel_all_timed_items();
+    {
+        tt::ScopedLock l(queues_lock);
+        platform_mmcss = {};
+        for (int i = 0; i < 8; i++) sys_mmcss[i] = {};
+    }
+    {
+        tt::ScopedLock l(platform_lock_m);
+        platform_lock_count--;
+    }
+    for (auto *ev : listeners) {
+        ev->ShutdownComplete();
+        ev->Release();
+    }
+    return S_OK;
+}
+
+HRESULT tt_rtwq_lock_platform(void)
+{
+    tt::ScopedLock l(platform_lock_m);
+    platform_lock_count++;
+    return S_OK;
+}
+
+HRESULT tt_rtwq_unlock_platform(void)
+{
+    tt::ScopedLock l(platform_lock_m);
+    platform_lock_count--;
+    return S_OK;
+}
+
+HRESULT tt_rtwq_create_async_result(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt::IUnknown *state, IMFAsyncResult_ **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = new AsyncResult(obj, cb, state);
+    return S_OK;
+}
+
+void tt_rtwq_set_async_object_take(IMFAsyncResult_ *r, tt::IUnknown *obj)
+{
+    AsyncResult *own = nullptr;
+    if (r && r->QueryInterface(IID_TT_AsyncResult, (void **)&own) >= 0 && own) {
+        if (own->object) own->object->Release();
+        own->object = obj;   /* takes ownership of caller's reference */
+        own->Release();
+    } else if (obj) {
+        obj->Release();
+    }
+}
+
+void tt_rtwq_invoke_callback_take(IMFAsyncResult_ *r)
+{
+    if (!r) return;
+    invoke_async_take(r);
+}
+
+HRESULT tt_rtwq_invoke_callback(IMFAsyncResult_ *result)
+{
+    if (!result) return E_INVALIDARG;
+    if (!result_callback(result)) return E_INVALIDARG;
+    result->AddRef();
+    invoke_async_take(result);
+    return S_OK;
+}
+
+HRESULT tt_rtwq_put_work_item(DWORD queue, LONG priority, IMFAsyncResult_ *result)
+{
+    (void)priority;
+    if (!result) return E_INVALIDARG;
+    if (!result_callback(result)) return E_INVALIDARG;
+    if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    result->AddRef();
+    HRESULT hr = put_result(queue, result);
+    if (hr < 0) result->Release();
+    return hr;
+}
+
+HRESULT tt_rtwq_put_work_item_cb(DWORD queue, LONG priority, IMFAsyncCallback_ *cb, tt::IUnknown *state)
+{
+    (void)priority;
+    if (!cb) return E_INVALIDARG;
+    if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    AsyncResult *r = new AsyncResult(nullptr, cb, state);
+    HRESULT hr = put_result(queue, r);
+    if (hr < 0) r->Release();
+    return hr;
+}
+
+HRESULT tt_rtwq_allocate_work_queue(int type, DWORD *queue)
+{
+    if (!queue) return E_INVALIDARG;
+    if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    if (type != WQ_WINDOW && type != WQ_MULTITHREADED) type = WQ_STANDARD;
+    UserQueue *q = new UserQueue;
+    q->type = type;
+    if (type == WQ_WINDOW) {
+        q->wake = w32().CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        q->refs++;   /* the window thread's reference */
+        if (!q->wake || !tt_mf_thread(window_queue, q)) { q->refs = 1; unref_queue(q); return E_OUTOFMEMORY; }
+    }
+    tt::ScopedLock l(queues_lock);
+    q->id = alloc_queue_id_locked();
+    user_queues.push_back(q);
+    *queue = q->id;
+    return S_OK;
+}
+
+HRESULT tt_rtwq_allocate_serial_work_queue(DWORD target_queue, DWORD *queue)
+{
+    if (!queue) return E_INVALIDARG;
+    if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    HRESULT hr = tt_rtwq_lock_work_queue(target_queue);
+    if (hr < 0) return hr;
+    UserQueue *q = new UserQueue;
+    q->type = WQ_SERIAL;
+    q->target_id = target_queue;
+    tt::ScopedLock l(queues_lock);
+    q->id = alloc_queue_id_locked();
+    user_queues.push_back(q);
+    *queue = q->id;
+    return S_OK;
+}
+
+HRESULT tt_rtwq_lock_work_queue(DWORD queue)
+{
+    if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    if (queue <= 7) return S_OK;
+    tt::ScopedLock l(queues_lock);
+    UserQueue *q = find_queue_locked(queue);
+    if (!q) return RTWQ_E_INVALID_WORKQUEUE;
+    q->locks++;
+    return S_OK;
+}
+
+HRESULT tt_rtwq_unlock_work_queue(DWORD queue)
+{
+    if (queue <= 7) return S_OK;
+    UserQueue *q = nullptr;
+    {
+        tt::ScopedLock l(queues_lock);
+        for (size_t i = 0; i < user_queues.size(); i++) {
+            if (user_queues[i]->id != queue) continue;
+            if (--user_queues[i]->locks) return S_OK;
+            q = user_queues[i];
+            user_queues.erase(user_queues.begin() + (long)i);
+            break;
+        }
+    }
+    if (!q) return RTWQ_E_INVALID_WORKQUEUE;
+    std::deque<IMFAsyncResult_ *> dropped;
+    {
+        tt::ScopedLock l(q->m);
+        q->dead = true;
+        dropped.swap(q->items);
+        if (q->wake) w32().SetEvent(q->wake);
+    }
+    for (IMFAsyncResult_ *r : dropped) r->Release();
+    {
+        tt::ScopedLock l(q->m);
+        while (q->running > (is_current_queue(q) ? 1 : 0))
+            pthread_cond_wait(&q->idle, &q->m);
+    }
+    DWORD target = (q->type == WQ_SERIAL) ? q->target_id : 0;
+    unref_queue(q);
+    if (target) tt_rtwq_unlock_work_queue(target);
+    return S_OK;
+}
+
+HRESULT tt_rtwq_lock_shared_work_queue(const WCHAR *usageclass, LONG priority, DWORD *taskid, DWORD *queue)
+{
+    if (!usageclass || !queue) return E_POINTER;
+    if (!*usageclass && taskid) return E_INVALIDARG;
+    if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    tt::ScopedLock l(queues_lock);
+    for (UserQueue *q : user_queues) {
+        if (!q->is_shared) continue;
+        if (q->shared_priority == priority && wcs_ieq(q->shared_class, usageclass)) {
+            q->locks++;
+            if (*usageclass && taskid) *taskid = q->mmcss.task_id;
+            *queue = q->id;
+            return S_OK;
+        }
+    }
+    UserQueue *q = new UserQueue;
+    q->type = WQ_MULTITHREADED;
+    q->is_shared = true;
+    copy_wstr_trunc(q->shared_class, MMCSS_CLASS_MAX, usageclass);
+    q->shared_priority = priority;
+    if (*usageclass) {
+        copy_wstr_trunc(q->mmcss.cls, MMCSS_CLASS_MAX, usageclass);
+        q->mmcss.priority = priority;
+        q->mmcss.task_id = (taskid && *taskid) ? *taskid : alloc_mmcss_task_id();
+        q->mmcss.registered = true;
+        if (taskid) *taskid = q->mmcss.task_id;
+    }
+    q->id = alloc_queue_id_locked();
+    user_queues.push_back(q);
+    *queue = q->id;
+    return S_OK;
+}
+
+HRESULT tt_rtwq_schedule_work_item(IMFAsyncResult_ *result, LONGLONG timeout, ULONGLONG *key)
+{
+    if (!result) return E_INVALIDARG;
+    if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    TimedItem *it = new TimedItem{ KEY_SCHEDULED | alloc_timed_seq(), result, nullptr, nullptr, false, nullptr, 1 };
+    result->AddRef();
+    it->tp = tp().create_timer((void *)timer_cb, it, nullptr);
+    if (!it->tp) { free_item(it); return E_OUTOFMEMORY; }
+
+    LONGLONG clamped = timeout;
+    if (clamped < LLONG_MIN / 10000) clamped = LLONG_MIN / 10000;
+    else if (clamped > LLONG_MAX / 10000) clamped = LLONG_MAX / 10000;
+    LONGLONG due = clamped * 10000;
+
+    {
+        tt::ScopedLock l(timed_lock);
+        if (!platform_active()) {
+            l.unlock();
+            tp().close_timer(it->tp);
+            free_item(it);
+            return RTWQ_E_SHUTDOWN;
+        }
+        timed_items.push_back(it);
+        if (key) *key = it->key;
+        tp().set_timer(it->tp, &due, 0, 0);
+    }
+    return S_OK;
+}
+
+HRESULT tt_rtwq_schedule_work_item_cb(IMFAsyncCallback_ *cb, tt::IUnknown *state, LONGLONG timeout, ULONGLONG *key)
+{
+    if (!cb) return E_INVALIDARG;
+    if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    IMFAsyncResult_ *r = new AsyncResult(nullptr, cb, state);
+    HRESULT hr = tt_rtwq_schedule_work_item(r, timeout, key);
+    r->Release();
+    return hr;
+}
+
+HRESULT tt_rtwq_put_waiting_work_item(HANDLE event, LONG priority, IMFAsyncResult_ *result, ULONGLONG *key)
+{
+    (void)priority;
+    if (!result) return E_INVALIDARG;
+    if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    TimedItem *it = new TimedItem{ KEY_WAITING | alloc_timed_seq(), result, nullptr, nullptr, false, nullptr, 1 };
+    result->AddRef();
+    if (event) {
+        it->tp = tp().create_wait((void *)wait_cb, it, nullptr);
+        if (!it->tp) { free_item(it); return E_OUTOFMEMORY; }
+    }
+    {
+        tt::ScopedLock l(timed_lock);
+        if (!platform_active()) {
+            l.unlock();
+            if (it->tp) tp().close_wait(it->tp);
+            free_item(it);
+            return RTWQ_E_SHUTDOWN;
+        }
+        timed_items.push_back(it);
+        if (key) *key = it->key;
+        if (it->tp) tp().set_wait(it->tp, event, nullptr);
+    }
+    return S_OK;
+}
+
+HRESULT tt_rtwq_cancel_work_item(ULONGLONG key)
+{
+    if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    return cancel_item([](const TimedItem *it, ULONGLONG k) { return it->key == k && !(k & KEY_PERIODIC); }, key);
+}
+
+static HRESULT add_periodic_impl(void *cb, bool stdcall_cb, tt::IUnknown *ctx, DWORD *key)
+{
+    if (!cb) return E_INVALIDARG;
+    if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    DWORD seq = alloc_timed_seq();
+    TimedItem *it = new TimedItem{ KEY_PERIODIC | seq, nullptr, nullptr, cb, stdcall_cb, ctx, 1 };
+    if (ctx) ctx->AddRef();
+    it->tp = tp().create_timer((void *)periodic_cb, (void *)(uintptr_t)seq, nullptr);
+    if (!it->tp) { free_item(it); return E_OUTOFMEMORY; }
+    LONGLONG due = -10 * 10000;
+    {
+        tt::ScopedLock l(timed_lock);
+        if (!platform_active()) {
+            l.unlock();
+            tp().close_timer(it->tp);
+            free_item(it);
+            return RTWQ_E_SHUTDOWN;
+        }
+        timed_items.push_back(it);
+        if (key) *key = seq;
+        tp().set_timer(it->tp, &due, 10, 0);
+    }
+    return S_OK;
+}
+
+HRESULT tt_rtwq_add_periodic_callback(RTWQPERIODICCALLBACK_ cb, tt::IUnknown *ctx, DWORD *key)
+{
+    return add_periodic_impl((void *)cb, true, ctx, key);
+}
+
+HRESULT tt_rtwq_add_periodic_callback_cdecl(MFPERIODICCALLBACK_ cb, tt::IUnknown *ctx, DWORD *key)
+{
+    return add_periodic_impl((void *)cb, false, ctx, key);
+}
+
+HRESULT tt_rtwq_remove_periodic_callback(DWORD key)
+{
+    if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    return cancel_item([](const TimedItem *it, ULONGLONG k) { return (it->key & KEY_PERIODIC) && (DWORD)it->key == (DWORD)k; }, key);
+}
+
+HRESULT tt_rtwq_join_work_queue(DWORD queue, HANDLE hFile, HANDLE *cookie)
+{
+    if (!hFile || hFile == (HANDLE)(intptr_t)-1 || !cookie) return E_INVALIDARG;
+    if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    HRESULT hr = tt_rtwq_lock_work_queue(queue);
+    if (hr < 0) return hr;
+    HANDLE tok = nullptr;
+    {
+        tt::ScopedLock l(aux_lock);
+        DWORD seq = next_join_seq++;
+        if (!seq) seq = next_join_seq++;
+        tok = (HANDLE)(uintptr_t)(0x4A570000u ^ seq);
+        join_entries.push_back({ tok, queue, hFile });
+    }
+    *cookie = tok;
+    return S_OK;
+}
+
+HRESULT tt_rtwq_unjoin_work_queue(DWORD queue, HANDLE cookie)
+{
+    if (!cookie) return E_INVALIDARG;
+    if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    if (!valid_queue_id(queue)) return RTWQ_E_INVALID_WORKQUEUE;
+    bool found = false;
+    {
+        tt::ScopedLock l(aux_lock);
+        for (size_t i = 0; i < join_entries.size(); i++) {
+            if (join_entries[i].queue == queue && join_entries[i].cookie == cookie) {
+                join_entries.erase(join_entries.begin() + (long)i);
+                found = true;
+                break;
+            }
+        }
+    }
+    if (!found) return E_INVALIDARG;
+    tt_rtwq_unlock_work_queue(queue);
+    return S_OK;
+}
+
+HRESULT tt_rtwq_get_work_queue_mmcss_class(DWORD queue, WCHAR *mmcss_class, DWORD *length)
+{
+    if (!length) return E_POINTER;
+    if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    WCHAR tmp[MMCSS_CLASS_MAX];
+    {
+        tt::ScopedLock l(queues_lock);
+        MmcssInfo *info = queue_mmcss_locked(queue, true);
+        if (!info) return RTWQ_E_INVALID_WORKQUEUE;
+        copy_wstr_trunc(tmp, MMCSS_CLASS_MAX, info->cls);
+    }
+    DWORD needed = (DWORD)tt_wcslen(tmp) + 1;   /* WCHARs including NUL */
+    if (!mmcss_class) {
+        *length = needed;
+        return S_OK;
+    }
+    if (*length < needed) {
+        *length = needed;
+        return E_NOT_SUFFICIENT_BUFFER;   /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
+    }
+    memcpy(mmcss_class, tmp, needed * sizeof(WCHAR));
+    *length = needed;
+    return S_OK;
+}
+
+HRESULT tt_rtwq_get_work_queue_mmcss_priority(DWORD queue, LONG *priority)
+{
+    if (!priority) return E_POINTER;
+    if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    tt::ScopedLock l(queues_lock);
+    MmcssInfo *info = queue_mmcss_locked(queue, true);
+    if (!info) return RTWQ_E_INVALID_WORKQUEUE;
+    *priority = info->priority;
+    return S_OK;
+}
+
+HRESULT tt_rtwq_get_work_queue_mmcss_task_id(DWORD queue, DWORD *taskid)
+{
+    if (!taskid) return E_POINTER;
+    if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    tt::ScopedLock l(queues_lock);
+    MmcssInfo *info = queue_mmcss_locked(queue, true);
+    if (!info) return RTWQ_E_INVALID_WORKQUEUE;
+    *taskid = info->task_id;
+    return S_OK;
+}
+
+HRESULT tt_rtwq_begin_register_work_queue_with_mmcss(DWORD queue, const WCHAR *mmcss_class, DWORD taskid, LONG priority,
+                                                     IMFAsyncCallback_ *cb, tt::IUnknown *state)
+{
+    if (!mmcss_class || !cb) return E_INVALIDARG;
+    if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    DWORD tid = taskid;
+    {
+        tt::ScopedLock l(queues_lock);
+        MmcssInfo *info = queue_mmcss_locked(queue, false);
+        if (!info) return RTWQ_E_INVALID_WORKQUEUE;
+        if (*mmcss_class && !tid) tid = alloc_mmcss_task_id();
+        copy_wstr_trunc(info->cls, MMCSS_CLASS_MAX, mmcss_class);
+        info->task_id = tid;
+        info->priority = priority;
+        info->registered = *mmcss_class != 0;
+    }
+    MmcssOp *op = new MmcssOp(tid);
+    AsyncResult *r = new AsyncResult(op, cb, state);
+    op->Release();
+    r->SetStatus(S_OK);
+    /* Complete asynchronously through the queue's / callback's work queue. */
+    invoke_async_take(r);
+    return S_OK;
+}
+
+HRESULT tt_rtwq_end_register_work_queue_with_mmcss(IMFAsyncResult_ *result, DWORD *taskid)
+{
+    if (!result) return E_INVALIDARG;
+    tt::IUnknown *obj = nullptr;
+    if (result->GetObject(&obj) < 0 || !obj) return E_INVALIDARG;
+    MmcssOp *op = nullptr;
+    HRESULT hr = obj->QueryInterface(IID_TT_MmcssOp, (void **)&op);
+    obj->Release();
+    if (hr < 0 || !op) return E_INVALIDARG;
+    if (taskid) *taskid = op->task_id;
+    op->Release();
+    return result->GetStatus();
+}
+
+HRESULT tt_rtwq_begin_unregister_work_queue_with_mmcss(DWORD queue, IMFAsyncCallback_ *cb, tt::IUnknown *state)
+{
+    if (!cb) return E_INVALIDARG;
+    if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    {
+        tt::ScopedLock l(queues_lock);
+        MmcssInfo *info = queue_mmcss_locked(queue, false);
+        if (!info) return RTWQ_E_INVALID_WORKQUEUE;
+        *info = {};
+    }
+    MmcssOp *op = new MmcssOp(0);
+    AsyncResult *r = new AsyncResult(op, cb, state);
+    op->Release();
+    r->SetStatus(S_OK);
+    invoke_async_take(r);
+    return S_OK;
+}
+
+HRESULT tt_rtwq_end_unregister_work_queue_with_mmcss(IMFAsyncResult_ *result)
+{
+    if (!result) return E_INVALIDARG;
+    tt::IUnknown *obj = nullptr;
+    if (result->GetObject(&obj) < 0 || !obj) return E_INVALIDARG;
+    MmcssOp *op = nullptr;
+    HRESULT hr = obj->QueryInterface(IID_TT_MmcssOp, (void **)&op);
+    obj->Release();
+    if (hr < 0 || !op) return E_INVALIDARG;
+    op->Release();
+    return result->GetStatus();
+}
+
+HRESULT tt_rtwq_register_platform_with_mmcss(const WCHAR *mmcss_class, DWORD *taskid, LONG priority)
+{
+    if (!mmcss_class || !taskid) return E_INVALIDARG;
+    if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    DWORD tid = *taskid;
+    if (*mmcss_class && !tid) tid = alloc_mmcss_task_id();
+    {
+        tt::ScopedLock l(queues_lock);
+        copy_wstr_trunc(platform_mmcss.cls, MMCSS_CLASS_MAX, mmcss_class);
+        platform_mmcss.task_id = tid;
+        platform_mmcss.priority = priority;
+        platform_mmcss.registered = *mmcss_class != 0;
+        for (int i = 1; i <= 7; i++) {
+            copy_wstr_trunc(sys_mmcss[i].cls, MMCSS_CLASS_MAX, mmcss_class);
+            sys_mmcss[i].task_id = tid;
+            sys_mmcss[i].priority = priority;
+            sys_mmcss[i].registered = *mmcss_class != 0;
+        }
+    }
+    *taskid = tid;
+    return S_OK;
+}
+
+HRESULT tt_rtwq_unregister_platform_from_mmcss(void)
+{
+    if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    tt::ScopedLock l(queues_lock);
+    platform_mmcss = {};
+    for (int i = 1; i <= 7; i++) sys_mmcss[i] = {};
+    return S_OK;
+}
+
+HRESULT tt_rtwq_set_deadline(DWORD queue_id, LONGLONG deadline, LONGLONG predeadline, HANDLE *request)
+{
+    if (!request) return E_POINTER;
+    if (deadline < 0 || predeadline < 0) return E_INVALIDARG;
+    if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    if (!valid_queue_id(queue_id)) return RTWQ_E_INVALID_WORKQUEUE;
+    HANDLE h = nullptr;
+    {
+        tt::ScopedLock l(aux_lock);
+        DWORD seq = next_deadline_seq++;
+        if (!seq) seq = next_deadline_seq++;
+        h = (HANDLE)(uintptr_t)(0x444C0000u ^ seq);
+        deadline_entries.push_back({ h, queue_id, deadline, predeadline });
+    }
+    *request = h;
+    return S_OK;
+}
+
+HRESULT tt_rtwq_cancel_deadline(HANDLE request)
+{
+    if (!request) return E_INVALIDARG;
+    tt::ScopedLock l(aux_lock);
+    for (size_t i = 0; i < deadline_entries.size(); i++) {
+        if (deadline_entries[i].handle == request) {
+            deadline_entries.erase(deadline_entries.begin() + (long)i);
+            return S_OK;
+        }
+    }
+    return E_INVALIDARG;
+}
+
+HRESULT tt_rtwq_set_long_running(DWORD queue_id, BOOL enable)
+{
+    if (!platform_active()) return RTWQ_E_SHUTDOWN;
+    tt::ScopedLock l(queues_lock);
+    if (queue_id <= 7) { sys_long_running[queue_id] = enable != 0; return S_OK; }
+    UserQueue *q = find_queue_locked(queue_id);
+    if (!q) return RTWQ_E_INVALID_WORKQUEUE;
+    q->long_running = enable != 0;
+    return S_OK;
+}
+
+HRESULT tt_rtwq_register_platform_events(IRtwqPlatformEvents_ *events)
+{
+    if (!events) return E_INVALIDARG;
+    tt::ScopedLock l(platform_lock_m);
+    for (auto *e : platform_events) if (e == events) return S_OK;
+    events->AddRef();
+    platform_events.push_back(events);
+    return S_OK;
+}
+
+HRESULT tt_rtwq_unregister_platform_events(IRtwqPlatformEvents_ *events)
+{
+    if (!events) return E_INVALIDARG;
+    IRtwqPlatformEvents_ *drop = nullptr;
+    {
+        tt::ScopedLock l(platform_lock_m);
+        for (size_t i = 0; i < platform_events.size(); i++) {
+            if (platform_events[i] == events) {
+                drop = platform_events[i];
+                platform_events.erase(platform_events.begin() + (long)i);
+                break;
+            }
+        }
+    }
+    if (!drop) return RTWQ_E_NOT_FOUND;
+    drop->Release();
+    return S_OK;
+}
+
+/* ================================================================== rtworkq.dll exports */
+
+static WINAPI HRESULT tt_RtwqStartup(void) { return tt_rtwq_startup(); }
+static WINAPI HRESULT tt_RtwqShutdown(void) { return tt_rtwq_shutdown(); }
+static WINAPI HRESULT tt_RtwqLockPlatform(void) { return tt_rtwq_lock_platform(); }
+static WINAPI HRESULT tt_RtwqUnlockPlatform(void) { return tt_rtwq_unlock_platform(); }
+static WINAPI HRESULT tt_RtwqCreateAsyncResult(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt::IUnknown *state, IMFAsyncResult_ **out) { return tt_rtwq_create_async_result(obj, cb, state, out); }
+static WINAPI HRESULT tt_RtwqInvokeCallback(IMFAsyncResult_ *result) { return tt_rtwq_invoke_callback(result); }
+static WINAPI HRESULT tt_RtwqPutWorkItem(DWORD queue, LONG priority, IMFAsyncResult_ *result) { return tt_rtwq_put_work_item(queue, priority, result); }
+static WINAPI HRESULT tt_RtwqAllocateWorkQueue(int queue_type, DWORD *queue) { return tt_rtwq_allocate_work_queue(queue_type, queue); }
+static WINAPI HRESULT tt_RtwqAllocateSerialWorkQueue(DWORD target_queue, DWORD *queue) { return tt_rtwq_allocate_serial_work_queue(target_queue, queue); }
+static WINAPI HRESULT tt_RtwqLockWorkQueue(DWORD queue) { return tt_rtwq_lock_work_queue(queue); }
+static WINAPI HRESULT tt_RtwqUnlockWorkQueue(DWORD queue) { return tt_rtwq_unlock_work_queue(queue); }
+static WINAPI HRESULT tt_RtwqLockSharedWorkQueue(const WCHAR *usageclass, LONG priority, DWORD *taskid, DWORD *queue) { return tt_rtwq_lock_shared_work_queue(usageclass, priority, taskid, queue); }
+static WINAPI HRESULT tt_RtwqScheduleWorkItem(IMFAsyncResult_ *result, LONGLONG timeout, ULONGLONG *key) { return tt_rtwq_schedule_work_item(result, timeout, key); }
+static WINAPI HRESULT tt_RtwqPutWaitingWorkItem(HANDLE event, LONG priority, IMFAsyncResult_ *result, ULONGLONG *key) { return tt_rtwq_put_waiting_work_item(event, priority, result, key); }
+static WINAPI HRESULT tt_RtwqCancelWorkItem(ULONGLONG key) { return tt_rtwq_cancel_work_item(key); }
+static WINAPI HRESULT tt_RtwqAddPeriodicCallback(RTWQPERIODICCALLBACK_ cb, tt::IUnknown *ctx, DWORD *key) { return tt_rtwq_add_periodic_callback(cb, ctx, key); }
+static WINAPI HRESULT tt_RtwqRemovePeriodicCallback(DWORD key) { return tt_rtwq_remove_periodic_callback(key); }
+static WINAPI HRESULT tt_RtwqJoinWorkQueue(DWORD queue, HANDLE hFile, HANDLE *cookie) { return tt_rtwq_join_work_queue(queue, hFile, cookie); }
+static WINAPI HRESULT tt_RtwqUnjoinWorkQueue(DWORD queue, HANDLE cookie) { return tt_rtwq_unjoin_work_queue(queue, cookie); }
+static WINAPI HRESULT tt_RtwqGetWorkQueueMMCSSClass(DWORD queue, WCHAR *mmcss_class, DWORD *length) { return tt_rtwq_get_work_queue_mmcss_class(queue, mmcss_class, length); }
+static WINAPI HRESULT tt_RtwqGetWorkQueueMMCSSPriority(DWORD queue, LONG *priority) { return tt_rtwq_get_work_queue_mmcss_priority(queue, priority); }
+static WINAPI HRESULT tt_RtwqGetWorkQueueMMCSSTaskId(DWORD queue, DWORD *taskid) { return tt_rtwq_get_work_queue_mmcss_task_id(queue, taskid); }
+static WINAPI HRESULT tt_RtwqBeginRegisterWorkQueueWithMMCSS(DWORD queue, const WCHAR *mmcss_class, DWORD taskid, LONG priority, IMFAsyncCallback_ *cb, tt::IUnknown *state) { return tt_rtwq_begin_register_work_queue_with_mmcss(queue, mmcss_class, taskid, priority, cb, state); }
+static WINAPI HRESULT tt_RtwqEndRegisterWorkQueueWithMMCSS(IMFAsyncResult_ *result, DWORD *taskid) { return tt_rtwq_end_register_work_queue_with_mmcss(result, taskid); }
+static WINAPI HRESULT tt_RtwqBeginUnregisterWorkQueueWithMMCSS(DWORD queue, IMFAsyncCallback_ *cb, tt::IUnknown *state) { return tt_rtwq_begin_unregister_work_queue_with_mmcss(queue, cb, state); }
+static WINAPI HRESULT tt_RtwqEndUnregisterWorkQueueWithMMCSS(IMFAsyncResult_ *result) { return tt_rtwq_end_unregister_work_queue_with_mmcss(result); }
+static WINAPI HRESULT tt_RtwqRegisterPlatformWithMMCSS(const WCHAR *mmcss_class, DWORD *taskid, LONG priority) { return tt_rtwq_register_platform_with_mmcss(mmcss_class, taskid, priority); }
+static WINAPI HRESULT tt_RtwqUnregisterPlatformFromMMCSS(void) { return tt_rtwq_unregister_platform_from_mmcss(); }
+static WINAPI HRESULT tt_RtwqSetDeadline(DWORD queue_id, LONGLONG deadline, HANDLE *request) { return tt_rtwq_set_deadline(queue_id, deadline, 0, request); }
+static WINAPI HRESULT tt_RtwqSetDeadline2(DWORD queue_id, LONGLONG deadline, LONGLONG predeadline, HANDLE *request) { return tt_rtwq_set_deadline(queue_id, deadline, predeadline, request); }
+static WINAPI HRESULT tt_RtwqCancelDeadline(HANDLE request) { return tt_rtwq_cancel_deadline(request); }
+static WINAPI HRESULT tt_RtwqSetLongRunning(DWORD queue_id, BOOL enable) { return tt_rtwq_set_long_running(queue_id, enable); }
+static WINAPI HRESULT tt_RtwqRegisterPlatformEvents(IRtwqPlatformEvents_ *events) { return tt_rtwq_register_platform_events(events); }
+static WINAPI HRESULT tt_RtwqUnregisterPlatformEvents(IRtwqPlatformEvents_ *events) { return tt_rtwq_unregister_platform_events(events); }
+
+TT_EXPORTS("rtworkq", rtworkq,
+    TT_X(RtwqStartup), TT_X(RtwqShutdown), TT_X(RtwqLockPlatform), TT_X(RtwqUnlockPlatform),
+    TT_X(RtwqCreateAsyncResult), TT_X(RtwqInvokeCallback), TT_X(RtwqPutWorkItem),
+    TT_X(RtwqAllocateWorkQueue), TT_X(RtwqAllocateSerialWorkQueue),
+    TT_X(RtwqLockWorkQueue), TT_X(RtwqUnlockWorkQueue), TT_X(RtwqLockSharedWorkQueue),
+    TT_X(RtwqScheduleWorkItem), TT_X(RtwqPutWaitingWorkItem), TT_X(RtwqCancelWorkItem),
+    TT_X(RtwqAddPeriodicCallback), TT_X(RtwqRemovePeriodicCallback),
+    TT_X(RtwqJoinWorkQueue), TT_X(RtwqUnjoinWorkQueue),
+    TT_X(RtwqGetWorkQueueMMCSSClass), TT_X(RtwqGetWorkQueueMMCSSPriority), TT_X(RtwqGetWorkQueueMMCSSTaskId),
+    TT_X(RtwqBeginRegisterWorkQueueWithMMCSS), TT_X(RtwqEndRegisterWorkQueueWithMMCSS),
+    TT_X(RtwqBeginUnregisterWorkQueueWithMMCSS), TT_X(RtwqEndUnregisterWorkQueueWithMMCSS),
+    TT_X(RtwqRegisterPlatformWithMMCSS), TT_X(RtwqUnregisterPlatformFromMMCSS),
+    TT_X(RtwqSetDeadline), TT_X(RtwqSetDeadline2), TT_X(RtwqCancelDeadline),
+    TT_X(RtwqSetLongRunning), TT_X(RtwqRegisterPlatformEvents), TT_X(RtwqUnregisterPlatformEvents))

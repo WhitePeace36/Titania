@@ -883,7 +883,7 @@ std::vector<std::string> tt_proton_wine_dirs(void);
 static bool wine_dll_allowed(const char *fname)
 {
     static const char *const ok[] = {
-        "gdiplus.dll", "mlang.dll", "rtworkq.dll", "lsteamclient.dll",   /* mfplat and mfreadwrite are builtin */
+        "gdiplus.dll", "mlang.dll", "lsteamclient.dll",   /* mfplat, mfreadwrite and rtworkq are builtin */
         "libvkd3d-1.dll", "libvkd3d-shader-1.dll", "libvkd3d-utils-1.dll", NULL };
     /* OS components only. Never wined3d or what imports it (Wine's d3dcompiler_47, d3d8/9, dxgi, ddraw): Titania's
      * d3dcompiler (vkd3d-shader), DXVK, VKD3D-Proton and d7vk serve those. Never what a Microsoft redistributable
