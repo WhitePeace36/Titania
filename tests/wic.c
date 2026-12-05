@@ -1907,6 +1907,144 @@ static void test_stream_end_reads(void)
     IWICBitmap_Release(b);
 }
 
+static void put_le16(BYTE *p, WORD v) { p[0] = (BYTE)v; p[1] = (BYTE)(v >> 8); }
+static void put_le32(BYTE *p, DWORD v) { p[0] = (BYTE)v; p[1] = (BYTE)(v >> 8); p[2] = (BYTE)(v >> 16); p[3] = (BYTE)(v >> 24); }
+
+static void test_parser_and_arith_safety(void)
+{
+    /* C3: IWICStream::Write 32-bit pos + n wraparound & Seek signed 64-bit overflow */
+    {
+        IWICStream *s = NULL;
+        BYTE buf[16] = { 0 };
+        ULONG done = 0;
+        LARGE_INTEGER li;
+        ULARGE_INTEGER pos;
+        CHECKHR(IWICImagingFactory_CreateStream(fac, &s), S_OK);
+        CHECKHR(IWICStream_InitializeFromMemory(s, buf, sizeof buf), S_OK);
+        li.QuadPart = 4;
+        CHECKHR(IWICStream_Seek(s, li, STREAM_SEEK_SET, &pos), S_OK);
+        CHECK(pos.QuadPart == 4);
+        CHECKHR(IWICStream_Write(s, buf, 0xFFFFFFFFu, &done), STG_E_MEDIUMFULL);
+        li.QuadPart = 0x7FFFFFFFFFFFFFFFLL;
+        CHECKHR(IWICStream_Seek(s, li, STREAM_SEEK_CUR, &pos), HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW));
+        li.QuadPart = (-0x7FFFFFFFFFFFFFFFLL - 1LL);
+        CHECKHR(IWICStream_Seek(s, li, STREAM_SEEK_CUR, &pos), HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW));
+        IWICStream_Release(s);
+
+        IStream *base = stream_of("0123456789", 10);
+        CHECKHR(IWICImagingFactory_CreateStream(fac, &s), S_OK);
+        ULARGE_INTEGER off = { .QuadPart = 3 }, max = { .QuadPart = 4 };
+        CHECKHR(IWICStream_InitializeFromIStreamRegion(s, base, off, max), S_OK);
+        li.QuadPart = 1;
+        CHECKHR(IWICStream_Seek(s, li, STREAM_SEEK_SET, &pos), S_OK);
+        CHECKHR(IWICStream_Write(s, buf, 0xFFFFFFFFu, &done), STG_E_MEDIUMFULL);
+        li.QuadPart = 0x7FFFFFFFFFFFFFFFLL;
+        CHECKHR(IWICStream_Seek(s, li, STREAM_SEEK_CUR, &pos), HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW));
+        li.QuadPart = (-0x7FFFFFFFFFFFFFFFLL - 1LL);
+        CHECKHR(IWICStream_Seek(s, li, STREAM_SEEK_CUR, &pos), HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW));
+        IWICStream_Release(s);
+        IStream_Release(base);
+    }
+
+    /* C4: 32-bit stride truncation in CreateBitmap / CreateBitmapFromMemory & Scaler OOM */
+    {
+        IWICBitmap *bm = NULL;
+        BYTE px[16] = { 0 };
+        CHECKHR(IWICImagingFactory_CreateBitmap(fac, 0x40000001u, 1, &GUID_WICPixelFormat32bppBGRA, WICBitmapCacheOnDemand, &bm),
+                HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW));
+        CHECK(bm == NULL);
+        CHECKHR(IWICImagingFactory_CreateBitmapFromMemory(fac, 0x40000001u, 1, &GUID_WICPixelFormat32bppBGRA, 4, 4, px, &bm),
+                E_INVALIDARG);
+        CHECK(bm == NULL);
+        /* Scaler to 65536x65536 (16 GiB at 32bpp, wraps to 0 on i386): must return E_OUTOFMEMORY, not crash/abort */
+        CHECKHR(IWICImagingFactory_CreateBitmap(fac, 2, 2, &GUID_WICPixelFormat32bppBGRA, WICBitmapCacheOnLoad, &bm), S_OK);
+        if (bm) {
+            IWICBitmapScaler *sc = NULL;
+            CHECKHR(IWICImagingFactory_CreateBitmapScaler(fac, &sc), S_OK);
+            if (sc) {
+                CHECKHR(IWICBitmapScaler_Initialize(sc, (IWICBitmapSource *)bm, 65536, 65536, WICBitmapInterpolationModeNearestNeighbor), S_OK);
+                WICRect rc = { 0, 0, 1, 1 };
+                CHECKHR(IWICBitmapScaler_CopyPixels(sc, &rc, 4, 4, px), E_OUTOFMEMORY);
+                IWICBitmapScaler_Release(sc);
+            }
+            IWICBitmap_Release(bm);
+        }
+    }
+
+    /* C2: TIFF/EXIF IFD 32-bit off + 2 wraparound & IFD aliasing zip-bomb */
+    {
+        /* Minimal valid 1x1 8-bit greyscale TIFF with EXIF sub-IFD pointing to 0xFFFFFFFE (wraps off + 2 on i386) */
+        BYTE tiff[256];
+        memset(tiff, 0, sizeof tiff);
+        tiff[0] = 'I'; tiff[1] = 'I'; put_le16(tiff + 2, 42); put_le32(tiff + 4, 8);
+        put_le16(tiff + 8, 8); /* 8 IFD entries */
+        BYTE *e = tiff + 10;
+        /* 256 ImageWidth = 1 */       put_le16(e, 256); put_le16(e + 2, 4); put_le32(e + 4, 1); put_le32(e + 8, 1); e += 12;
+        /* 257 ImageLength = 1 */      put_le16(e, 257); put_le16(e + 2, 4); put_le32(e + 4, 1); put_le32(e + 8, 1); e += 12;
+        /* 258 BitsPerSample = 8 */    put_le16(e, 258); put_le16(e + 2, 3); put_le32(e + 4, 1); put_le32(e + 8, 8); e += 12;
+        /* 259 Compression = 1 */      put_le16(e, 259); put_le16(e + 2, 3); put_le32(e + 4, 1); put_le32(e + 8, 1); e += 12;
+        /* 262 Photometric = 1 */      put_le16(e, 262); put_le16(e + 2, 3); put_le32(e + 4, 1); put_le32(e + 8, 1); e += 12;
+        /* 273 StripOffsets = 200 */   put_le16(e, 273); put_le16(e + 2, 4); put_le32(e + 4, 1); put_le32(e + 8, 200); e += 12;
+        /* 279 StripByteCounts = 1 */  put_le16(e, 279); put_le16(e + 2, 4); put_le32(e + 4, 1); put_le32(e + 8, 1); e += 12;
+        /* 34665 EXIF IFD = 0xFFFFFFFE */
+        put_le16(e, 34665); put_le16(e + 2, 4); put_le32(e + 4, 1); put_le32(e + 8, 0xFFFFFFFEu); e += 12;
+        tiff[200] = 0x7F;
+        IStream *st = stream_of(tiff, sizeof tiff);
+        IWICBitmapDecoder *dec = NULL;
+        CHECKHR(IWICImagingFactory_CreateDecoderFromStream(fac, st, NULL, WICDecodeMetadataCacheOnDemand, &dec), S_OK);
+        if (dec) {
+            IWICBitmapFrameDecode *fr = NULL;
+            CHECKHR(IWICBitmapDecoder_GetFrame(dec, 0, &fr), S_OK);
+            if (fr) {
+                IWICMetadataQueryReader *qr = NULL;
+                CHECKHR(IWICBitmapFrameDecode_GetMetadataQueryReader(fr, &qr), S_OK);
+                if (qr) IWICMetadataQueryReader_Release(qr);
+                IWICBitmapFrameDecode_Release(fr);
+            }
+            IWICBitmapDecoder_Release(dec);
+        }
+        IStream_Release(st);
+
+        /* IFD aliasing zip-bomb: 1500 entries each aliasing 64 KiB of the same ~84 KiB TIFF (~96 MiB uncompressed) */
+        const UINT nentries = 1500;
+        const UINT blob_off = 256;
+        const UINT blob_len = 65536;
+        const UINT sub_off = blob_off + blob_len;
+        const UINT total = sub_off + 2 + nentries * 12 + 4;
+        BYTE *bomb = (BYTE *)calloc(1, total);
+        CHECK(bomb != NULL);
+        if (bomb) {
+            memcpy(bomb, tiff, sizeof tiff);
+            /* point EXIF IFD tag (8th entry, offset 10 + 7*12 + 8) to sub_off */
+            put_le32(bomb + 10 + 7 * 12 + 8, sub_off);
+            put_le16(bomb + sub_off, (WORD)nentries);
+            for (UINT i = 0; i < nentries; i++) {
+                BYTE *se = bomb + sub_off + 2 + i * 12;
+                put_le16(se, (WORD)(1000 + i));
+                put_le16(se + 2, 7); /* UNDEFINED -> VT_BLOB */
+                put_le32(se + 4, blob_len);
+                put_le32(se + 8, blob_off);
+            }
+            IStream *bst = stream_of(bomb, total);
+            dec = NULL;
+            CHECKHR(IWICImagingFactory_CreateDecoderFromStream(fac, bst, NULL, WICDecodeMetadataCacheOnDemand, &dec), S_OK);
+            if (dec) {
+                IWICBitmapFrameDecode *fr = NULL;
+                CHECKHR(IWICBitmapDecoder_GetFrame(dec, 0, &fr), S_OK);
+                if (fr) {
+                    IWICMetadataQueryReader *qr = NULL;
+                    CHECKHR(IWICBitmapFrameDecode_GetMetadataQueryReader(fr, &qr), S_OK);
+                    if (qr) IWICMetadataQueryReader_Release(qr);
+                    IWICBitmapFrameDecode_Release(fr);
+                }
+                IWICBitmapDecoder_Release(dec);
+            }
+            IStream_Release(bst);
+            free(bomb);
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -1941,6 +2079,7 @@ int main(int argc, char **argv)
     test_sniff_short_streams();
     test_truncated();
     test_info();
+    test_parser_and_arith_safety();
     IWICImagingFactory_Release(fac);
     if (!fails) printf("WIC OK\n");
     return fails;

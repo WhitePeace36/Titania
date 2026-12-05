@@ -1440,6 +1440,87 @@ static void test_ext_create_region(void)
         free(o); free(d);
     }
 }
+static void test_overflow_and_ub_safety(void)
+{
+    /* C4: 65536x65536 1-bpp bitmap (512 MiB) wraps w * h to 0 on i386 and would OOM-abort (16 GiB) on x64
+     * in CreatePatternBrush / CreateDIBPatternBrushPt */
+    HBITMAP huge_mono = CreateBitmap(65536, 65536, 1, 1, NULL);
+    if (huge_mono) {
+        SetLastError(0);
+        HBRUSH br = CreatePatternBrush(huge_mono);
+        CHECK(!br && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+        if (br) DeleteObject(br);
+        DeleteObject(huge_mono);
+    }
+    struct { BITMAPINFOHEADER h; DWORD pal[2]; BYTE bits[8]; } huge_dib = { 0 };
+    huge_dib.h.biSize = sizeof(BITMAPINFOHEADER);
+    huge_dib.h.biWidth = 65536;
+    huge_dib.h.biHeight = 65536;
+    huge_dib.h.biPlanes = 1;
+    huge_dib.h.biBitCount = 1;
+    SetLastError(0);
+    HBRUSH dbr = CreateDIBPatternBrushPt(&huge_dib, DIB_RGB_COLORS);
+    CHECK(!dbr && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+    if (dbr) DeleteObject(dbr);
+
+    /* C4: row-by-row conversion in CreateBitmap (24-bpp, WORD-aligned rows) and CreateDIBitmap (CBM_INIT, DWORD-aligned rows) */
+    BYTE b24_ddb[2 * 6] = {
+        0x11, 0x22, 0x33,  0x44, 0x55, 0x66,
+        0x77, 0x88, 0x99,  0xAA, 0xBB, 0xCC,
+    };
+    HBITMAP bm24 = CreateBitmap(2, 2, 1, 24, b24_ddb);
+    CHECK(bm24 != NULL);
+    if (bm24) {
+        HDC mdc = CreateCompatibleDC(NULL);
+        HGDIOBJ old = SelectObject(mdc, bm24);
+        CHECK(GetPixel(mdc, 0, 0) == RGB(0x33, 0x22, 0x11));
+        CHECK(GetPixel(mdc, 1, 0) == RGB(0x66, 0x55, 0x44));
+        CHECK(GetPixel(mdc, 0, 1) == RGB(0x99, 0x88, 0x77));
+        CHECK(GetPixel(mdc, 1, 1) == RGB(0xCC, 0xBB, 0xAA));
+        SelectObject(mdc, old);
+        DeleteDC(mdc);
+        DeleteObject(bm24);
+    }
+    {
+        BYTE b24_dib[2 * 8] = {
+            0x11, 0x22, 0x33,  0x44, 0x55, 0x66,  0, 0,
+            0x77, 0x88, 0x99,  0xAA, 0xBB, 0xCC,  0, 0,
+        };
+        HDC sdc = GetDC(NULL);
+        HDC dc = CreateCompatibleDC(sdc);
+        BITMAPINFOHEADER bih = { 0 };
+        bih.biSize = sizeof bih; bih.biWidth = 2; bih.biHeight = -2; bih.biPlanes = 1; bih.biBitCount = 24;
+        HBITMAP dib = CreateDIBitmap(sdc, &bih, CBM_INIT, b24_dib, (const BITMAPINFO *)&bih, DIB_RGB_COLORS);
+        CHECK(dib != NULL);
+        if (dib) {
+            HGDIOBJ old = SelectObject(dc, dib);
+            CHECK(GetPixel(dc, 0, 0) == RGB(0x33, 0x22, 0x11));
+            CHECK(GetPixel(dc, 1, 0) == RGB(0x66, 0x55, 0x44));
+            CHECK(GetPixel(dc, 0, 1) == RGB(0x99, 0x88, 0x77));
+            CHECK(GetPixel(dc, 1, 1) == RGB(0xCC, 0xBB, 0xAA));
+            SelectObject(dc, old);
+            DeleteObject(dib);
+        }
+        DeleteDC(dc);
+        ReleaseDC(NULL, sdc);
+    }
+
+    /* M5: RoundRect / Arc with INT_MIN and INT_MAX coordinates (no -INT_MIN or signed overflow UB) */
+    {
+        HDC dc = CreateCompatibleDC(NULL);
+        HBITMAP bm = CreateBitmap(32, 32, 1, 32, NULL);
+        HGDIOBJ old = SelectObject(dc, bm);
+        CHECK(RoundRect(dc, 0, 0, 20, 20, INT_MIN, INT_MIN));
+        CHECK(RoundRect(dc, INT_MIN, INT_MIN, INT_MAX, INT_MAX, 4, 4));
+        CHECK(RoundRect(dc, 0, 0, INT_MAX, INT_MAX, 0, 0));
+        CHECK(BeginPath(dc) && RoundRect(dc, 2, 2, 12, 12, 0, 0) && EndPath(dc));
+        CHECK(Arc(dc, INT_MIN, INT_MIN, INT_MAX, INT_MAX, 0, 0, 10, 10));
+        SelectObject(dc, old);
+        DeleteObject(bm);
+        DeleteDC(dc);
+    }
+}
+
 int main(void)
 {
     test_ext_create_region();
@@ -1802,6 +1883,7 @@ int main(void)
     test_huge_window_surface();
     test_gamma_ramp();
     test_uxtheme();
+    test_overflow_and_ub_safety();
     if (!fails) printf("GDI OK\n");
     return fails;
 }

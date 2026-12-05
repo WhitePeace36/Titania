@@ -4119,6 +4119,39 @@ static void test_messages(void)
     CHECKERR(CryptVerifyMessageSignature(&vp, 0, bad, ml, out, &ol, NULL), NTE_BAD_SIGNATURE);
     vp.cbSize = 4;
     CHECKERR(CryptVerifyMessageSignature(&vp, 0, msg, ml, out, &ol, NULL), E_INVALIDARG);
+    /* H8: Win8+ CRYPT_VERIFY_MESSAGE_PARA V2 (trailing pStrongSignPara) accepted alongside V1 */
+    {
+        struct {
+            DWORD cbSize, dwMsgAndCertEncodingType;
+            HCRYPTPROV_LEGACY hCryptProv;
+            PFN_CRYPT_GET_SIGNER_CERTIFICATE pfnGetSignerCertificate;
+            void *pvGetArg;
+            const void *pStrongSignPara;
+        } vp2;
+        DWORD v1_sz = (DWORD)offsetof(__typeof__(vp2), pStrongSignPara);
+        DWORD v2_sz = (DWORD)sizeof(vp2);
+        memset(&vp2, 0, sizeof vp2);
+        vp2.dwMsgAndCertEncodingType = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+        vp2.cbSize = v1_sz;
+        ol = sizeof out;
+        CHECK(CryptVerifyMessageSignature((CRYPT_VERIFY_MESSAGE_PARA *)&vp2, 0, msg, ml, out, &ol, NULL) && ol == 5 && !memcmp(out, "hello", 5));
+        vp2.cbSize = v2_sz;
+        ol = sizeof out;
+        CHECK(CryptVerifyMessageSignature((CRYPT_VERIFY_MESSAGE_PARA *)&vp2, 0, msg, ml, out, &ol, NULL) && ol == 5 && !memcmp(out, "hello", 5));
+        vp2.cbSize = v1_sz + 1;
+        ol = sizeof out;
+        CHECKERR(CryptVerifyMessageSignature((CRYPT_VERIFY_MESSAGE_PARA *)&vp2, 0, msg, ml, out, &ol, NULL), E_INVALIDARG);
+        vp2.cbSize = v2_sz + 4;
+        ol = sizeof out;
+        CHECKERR(CryptVerifyMessageSignature((CRYPT_VERIFY_MESSAGE_PARA *)&vp2, 0, msg, ml, out, &ol, NULL), E_INVALIDARG);
+        /* detached signature with V2 cbSize too */
+        BYTE dmsg[8192]; DWORD dml = sizeof dmsg;
+        CHECK(CryptSignMessage(&sp, TRUE, 1, items, sizes, dmsg, &dml));
+        vp2.cbSize = v2_sz;
+        CHECK(CryptVerifyDetachedMessageSignature((CRYPT_VERIFY_MESSAGE_PARA *)&vp2, 0, dmsg, dml, 1, items, sizes, NULL));
+        vp2.cbSize = v1_sz - 1;
+        CHECKERR(CryptVerifyDetachedMessageSignature((CRYPT_VERIFY_MESSAGE_PARA *)&vp2, 0, dmsg, dml, 1, items, sizes, NULL), E_INVALIDARG);
+    }
     vp.cbSize = sizeof vp;
     CHECKERR(CryptSignMessage(NULL, FALSE, 1, items, sizes, msg, &ml), E_INVALIDARG);
     HCERTSTORE ms = CryptGetMessageCertificates(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0, 0, msg, ml);

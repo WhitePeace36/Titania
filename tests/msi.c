@@ -3303,6 +3303,129 @@ static void test_update_duplicate_key(void)
     DeleteFileA(dbp);
 }
 
+static void test_parser_and_cab_safety(void)
+{
+    /* H11: MSI SQL recursion depth cap (nested parens & NOT) + deep flat AND/OR chains */
+    {
+        char dbp[MAX_PATH];
+        path(dbp, "sql_depth.msi");
+        DeleteFileA(dbp);
+        MSIHANDLE db = 0;
+        CHECKR(MsiOpenDatabaseA(dbp, MSIDBOPEN_CREATE, &db), 0);
+        sql(db, "CREATE TABLE `T` (`K` SHORT NOT NULL, `V` CHAR(32) PRIMARY KEY `K`)");
+        sql(db, "INSERT INTO `T` (`K`, `V`) VALUES (1, 'one')");
+        sql(db, "INSERT INTO `T` (`K`, `V`) VALUES (2, 'two')");
+
+        /* 100 nested parentheses -> ERROR_BAD_QUERY_SYNTAX (no stack overflow) */
+        char qbuf[8192];
+        size_t pos = (size_t)snprintf(qbuf, sizeof qbuf, "SELECT `V` FROM `T` WHERE ");
+        for (int i = 0; i < 100; i++) qbuf[pos++] = '(';
+        pos += (size_t)snprintf(qbuf + pos, sizeof qbuf - pos, "`K` = 1");
+        for (int i = 0; i < 100; i++) qbuf[pos++] = ')';
+        qbuf[pos] = 0;
+        MSIHANDLE v = 0;
+        CHECKR(MsiDatabaseOpenViewA(db, qbuf, &v), ERROR_BAD_QUERY_SYNTAX);
+        if (v) MsiCloseHandle(v);
+
+        /* 100 nested NOTs -> ERROR_BAD_QUERY_SYNTAX */
+        pos = (size_t)snprintf(qbuf, sizeof qbuf, "SELECT `V` FROM `T` WHERE ");
+        for (int i = 0; i < 100; i++) pos += (size_t)snprintf(qbuf + pos, sizeof qbuf - pos, "NOT ");
+        snprintf(qbuf + pos, sizeof qbuf - pos, "`K` = 1");
+        v = 0;
+        CHECKR(MsiDatabaseOpenViewA(db, qbuf, &v), ERROR_BAD_QUERY_SYNTAX);
+        if (v) MsiCloseHandle(v);
+
+        /* 500-term flat OR chain -> iterative resolve_expr / eval / ~Expr succeed cleanly */
+        char *bigq = (char *)malloc(16384);
+        CHECK(bigq != NULL);
+        if (bigq) {
+            pos = (size_t)snprintf(bigq, 16384, "SELECT `V` FROM `T` WHERE ");
+            for (int i = 0; i < 500; i++) pos += (size_t)snprintf(bigq + pos, 16384 - pos, "`K` = 999 OR ");
+            snprintf(bigq + pos, 16384 - pos, "`K` = 2");
+            v = 0;
+            CHECKR(MsiDatabaseOpenViewA(db, bigq, &v), 0);
+            if (v) {
+                CHECKR(MsiViewExecute(v, 0), 0);
+                MSIHANDLE rec = 0;
+                CHECKR(MsiViewFetch(v, &rec), 0);
+                char val[32] = { 0 }; DWORD vl = sizeof val;
+                CHECKR(MsiRecordGetStringA(rec, 1, val, &vl), 0);
+                CHECK(!strcmp(val, "two"));
+                MsiCloseHandle(rec);
+                MsiCloseHandle(v);
+            }
+            free(bigq);
+        }
+        MsiCloseHandle(db);
+        DeleteFileA(dbp);
+    }
+
+    /* H10: crafted CAB claiming CFFILE.cbFile = 0xFFFFFFFF (4 GiB) must fail cleanly without OOM abort */
+    {
+        char cabp[MAX_PATH], pkgp[MAX_PATH];
+        path(cabp, "bomb4g.cab");
+        path(pkgp, "bomb4g.msi");
+        /* Minimal CAB header (36) + 1 CFFOLDER (8) + 1 CFFILE (16 + "f_bomb\0" = 23) + 1 CFDATA (8 + 4 bytes) = 79 bytes */
+        BYTE cab[79];
+        memset(cab, 0, sizeof cab);
+        memcpy(cab, "MSCF", 4);
+        *(DWORD *)(cab + 8) = sizeof cab;   /* cbCabinet */
+        *(DWORD *)(cab + 16) = 36 + 8;      /* coffFiles */
+        cab[24] = 3; cab[25] = 1;           /* version 1.3 */
+        *(WORD *)(cab + 26) = 1;            /* cFolders */
+        *(WORD *)(cab + 28) = 1;            /* cFiles */
+        /* CFFOLDER at 36 */
+        *(DWORD *)(cab + 36) = 36 + 8 + 23; /* coffCabStart = 67 */
+        *(WORD *)(cab + 40) = 1;            /* cCFData */
+        *(WORD *)(cab + 42) = 0;            /* typeCompress = NONE */
+        /* CFFILE at 44: cbFile = 0xFFFFFFFF (4 GiB zip-bomb claim!) */
+        *(DWORD *)(cab + 44) = 0xFFFFFFFFu;
+        *(DWORD *)(cab + 48) = 0;           /* uoffFolderStart */
+        *(WORD *)(cab + 52) = 0;            /* iFolder */
+        memcpy(cab + 60, "f_bomb", 7);
+        /* CFDATA at 67: 4 bytes payload, truncated relative to 4 GiB cbFile */
+        *(WORD *)(cab + 71) = 4;            /* cbData */
+        *(WORD *)(cab + 73) = 4;            /* cbUncomp */
+        memcpy(cab + 75, "ABCD", 4);
+        FILE *f = fopen(cabp, "wb");
+        CHECK(f != NULL);
+        if (f) { fwrite(cab, 1, sizeof cab, f); fclose(f); }
+
+        DeleteFileA(pkgp);
+        MSIHANDLE db = 0;
+        CHECKR(MsiOpenDatabaseA(pkgp, MSIDBOPEN_CREATE, &db), 0);
+        create_schema(db);
+        sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductCode', '{0B7C3D40-9A6E-4C1B-8E2F-5D6C7B8A9F99}')");
+        sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductName', 'Titania MSI Bomb Test')");
+        sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductVersion', '1.0.0')");
+        sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('Manufacturer', 'Titania')");
+        sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductLanguage', '1033')");
+        sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ALLUSERS', '1')");
+        sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('TARGETDIR', '', 'SourceDir')");
+        sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('ProgramFilesFolder', 'TARGETDIR', '.')");
+        sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('INSTALLDIR', 'ProgramFilesFolder', 'TTBOMB|Titania MSI Bomb')");
+        sql(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`, `KeyPath`) VALUES ('CB', '{0B7C3D40-9A6E-4C1B-8E2F-5D6C7B8A9F98}', 'INSTALLDIR', 0, 'f_bomb')");
+        sql(db, "INSERT INTO `Feature` (`Feature`, `Title`, `Level`, `Attributes`) VALUES ('Main', 'Main', 1, 0)");
+        sql(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('Main', 'CB')");
+        sql(db, "INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Sequence`) VALUES ('f_bomb', 'CB', 'bomb.bin', 4, 1)");
+        sql(db, "INSERT INTO `Media` (`DiskId`, `LastSequence`, `Cabinet`) VALUES (1, 1, 'bomb4g.cab')");
+        for (int i = 0; sequence[i][0]; i++)
+            if (!strcmp(sequence[i][0], "CostInitialize") || !strcmp(sequence[i][0], "FileCost") || !strcmp(sequence[i][0], "CostFinalize") ||
+                !strcmp(sequence[i][0], "InstallValidate") || !strcmp(sequence[i][0], "InstallInitialize") || !strcmp(sequence[i][0], "ProcessComponents") ||
+                !strcmp(sequence[i][0], "InstallFiles") || !strcmp(sequence[i][0], "InstallFinalize"))
+                sqlf(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('%s', '%s', %s)", sequence[i][0], sequence[i][1], sequence[i][2]);
+        set_suminfo(db, "x64;1033", "{9A000000-0000-0000-0000-0000000000F9}", 2);
+        CHECKR(MsiDatabaseCommit(db), 0);
+        MsiCloseHandle(db);
+        MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+        UINT rc = MsiInstallProductA(pkgp, NULL);
+        CHECK(rc != 0);
+        CHECK(!exists("C:\\Program Files\\Titania MSI Bomb\\bomb.bin") && !exists("C:\\Program Files (x86)\\Titania MSI Bomb\\bomb.bin"));
+        DeleteFileA(pkgp);
+        DeleteFileA(cabp);
+    }
+}
+
 int main(int argc, char **argv)
 {
     GetModuleFileNameA(NULL, selfexe, MAX_PATH);
@@ -3409,6 +3532,7 @@ int main(int argc, char **argv)
     test_pk_index_and_wildcard();
     test_package_log_live(pkg);
     test_update_duplicate_key();
+    test_parser_and_cab_safety();
     CHECKR(MsiCloseAllHandles(), 0);
     printf(fails ? "MSI FAILED (%d)\n" : "MSI OK\n", fails);
     return fails != 0;

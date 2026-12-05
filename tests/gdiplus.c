@@ -4222,6 +4222,123 @@ static void test_bounded(void)
 }
 
 
+static void test_parser_and_bounds_safety(void)
+{
+    /* C1: TrueType/OpenType 32-bit offset wraparound in GdipPrivateAddMemoryFont */
+    GpFontCollection *fc = NULL;
+    EXPECT(GdipNewPrivateFontCollection(&fc), Ok);
+    if (fc) {
+        /* TTC with face offset 0xFFFFFFFC (wraps off + 12 on i386) */
+        BYTE ttc1[16] = { 't','t','c','f', 0,1,0,0, 0,0,0,1, 0xFF,0xFF,0xFF,0xFC };
+        EXPECT(GdipPrivateAddMemoryFont(fc, ttc1, sizeof ttc1), FileNotFound);
+        /* TTC with huge face count 0x40000001 (wraps 4 * i on i386) */
+        BYTE ttc2[16] = { 't','t','c','f', 0,1,0,0, 0x40,0,0,1, 0,0,0,0 };
+        EXPECT(GdipPrivateAddMemoryFont(fc, ttc2, sizeof ttc2), FileNotFound);
+        /* OTF with name table no = 0xFFFFFFFC, nl = 8 (wraps no + 6 / no + nl on i386) */
+        BYTE ttf1[32] = { 0,1,0,0, 0,1, 0,0,0,0,0,0,
+                          'n','a','m','e', 0,0,0,0, 0xFF,0xFF,0xFF,0xFC, 0,0,0,8, 0,0,0,0 };
+        EXPECT(GdipPrivateAddMemoryFont(fc, ttf1, sizeof ttf1), FileNotFound);
+        /* OTF with name table nl = 4 (< 6) */
+        BYTE ttf2[36] = { 0,1,0,0, 0,1, 0,0,0,0,0,0,
+                          'n','a','m','e', 0,0,0,0, 0,0,0,28, 0,0,0,4, 0,0,0,1, 0,0,0,0 };
+        EXPECT(GdipPrivateAddMemoryFont(fc, ttf2, sizeof ttf2), FileNotFound);
+        /* OTF with name record so + o + len overflowing nl */
+        BYTE ttf3[48] = { 0,1,0,0, 0,1, 0,0,0,0,0,0,
+                          'n','a','m','e', 0,0,0,0, 0,0,0,28, 0,0,0,20,
+                          0,0, 0,1, 0xFF,0xFF,
+                          0,3, 0,1, 4,9, 0,1, 0,8, 0xFF,0xFF };
+        EXPECT(GdipPrivateAddMemoryFont(fc, ttf3, sizeof ttf3), FileNotFound);
+        GdipDeletePrivateFontCollection(&fc);
+    }
+
+    /* H9: deep right-leaning region tree in GdipCreateRegionRgnData -> rn_bounds / rn_transform */
+    {
+        const UINT depth = 6000;
+        /* header (16) + depth * (CombineModeUnion (4) + RGNDATA_RECT (20)) + final RGNDATA_RECT (20) */
+        UINT sz = 16 + depth * 24 + 20;
+        BYTE *blob = (BYTE *)calloc(1, sz);
+        CHECK(blob != NULL);
+        if (blob) {
+            DWORD *p = (DWORD *)blob;
+            p[0] = sz - 8;
+            p[1] = 0;
+            p[2] = 0xdbc01002;
+            p[3] = depth * 2;
+            DWORD *w = p + 4;
+            for (UINT i = 0; i < depth; i++) {
+                *w++ = CombineModeUnion;
+                *w++ = 0x10000000; /* RGNDATA_RECT */
+                float rc[4] = { (float)i, 0.0f, 1.0f, 1.0f };
+                memcpy(w, rc, 16); w += 4;
+            }
+            *w++ = 0x10000000;
+            float rc_last[4] = { (float)depth, 0.0f, 1.0f, 1.0f };
+            memcpy(w, rc_last, 16);
+            GpRegion *r = NULL;
+            EXPECT(GdipCreateRegionRgnData(blob, (INT)sz, &r), Ok);
+            if (r) {
+                GpBitmap *bm = NULL; GpGraphics *g = NULL;
+                EXPECT(GdipCreateBitmapFromScan0(16, 16, 0, PixelFormat32bppARGB, NULL, &bm), Ok);
+                EXPECT(GdipGetImageGraphicsContext(bm, &g), Ok);
+                GpRectF b = { 0 };
+                BOOL empty = TRUE;
+                EXPECT(GdipGetRegionBounds(r, g, &b), Ok);
+                CHECK(b.X == 0.0f && b.Y == 0.0f && b.Width == (float)(depth + 1) && b.Height == 1.0f);
+                EXPECT(GdipIsEmptyRegion(r, g, &empty), Ok);
+                CHECK(!empty);
+                GpMatrix *m = NULL;
+                EXPECT(GdipCreateMatrix2(2.0f, 0.0f, 0.0f, 3.0f, 5.0f, 7.0f, &m), Ok);
+                EXPECT(GdipTransformRegion(r, m), Ok);
+                EXPECT(GdipGetRegionBounds(r, g, &b), Ok);
+                CHECK(b.X == 5.0f && b.Y == 7.0f && b.Width == (float)(depth + 1) * 2.0f && b.Height == 3.0f);
+                GdipDeleteMatrix(m);
+                GdipDeleteGraphics(g);
+                GdipDisposeImage(bm);
+                GdipDeleteRegion(r);
+            }
+            free(blob);
+        }
+    }
+
+    /* M5: GdipMeasureCharacterRanges with -INT_MIN and signed addition overflow */
+    {
+        typedef GpStatus (WINGDIPAPI *mcr_fn)(GpGraphics *, const WCHAR *, INT, const GpFont *, const GpRectF *, const GpStringFormat *, INT, GpRegion **);
+        mcr_fn pMeasureRanges = (mcr_fn)GetProcAddress(GetModuleHandleA("gdiplus.dll"), "GdipMeasureCharacterRanges");
+        CHECK(pMeasureRanges != NULL);
+        GpBitmap *bm = NULL; GpGraphics *g = NULL;
+        GpFontFamily *fam = NULL; GpFont *font = NULL; GpStringFormat *fmt = NULL;
+        GpRegion *rgns[1] = { NULL };
+        EXPECT(GdipCreateBitmapFromScan0(64, 32, 0, PixelFormat32bppARGB, NULL, &bm), Ok);
+        EXPECT(GdipGetImageGraphicsContext(bm, &g), Ok);
+        EXPECT(GdipGetGenericFontFamilySansSerif(&fam), Ok);
+        EXPECT(GdipCreateFont(fam, 12.0f, FontStyleRegular, UnitPixel, &font), Ok);
+        EXPECT(GdipCreateStringFormat(0, 0, &fmt), Ok);
+        EXPECT(GdipCreateRegion(&rgns[0]), Ok);
+        GpRectF layout = { 0, 0, 64, 32 };
+        CharacterRange bad_cases[4] = {
+            { 0, INT_MIN },
+            { 5, INT_MIN },
+            { INT_MAX, 1 },
+            { INT_MAX, INT_MAX },
+        };
+        if (pMeasureRanges) {
+            for (int i = 0; i < 4; i++) {
+                EXPECT(GdipSetStringFormatMeasurableCharacterRanges(fmt, 1, &bad_cases[i]), Ok);
+                EXPECT(pMeasureRanges(g, L"hello", 5, font, &layout, fmt, 1, rgns), InvalidParameter);
+            }
+            CharacterRange ok_r = { 1, 2 };
+            EXPECT(GdipSetStringFormatMeasurableCharacterRanges(fmt, 1, &ok_r), Ok);
+            EXPECT(pMeasureRanges(g, L"hello", 5, font, &layout, fmt, 1, rgns), Ok);
+        }
+        GdipDeleteRegion(rgns[0]);
+        GdipDeleteStringFormat(fmt);
+        GdipDeleteFont(font);
+        GdipDeleteFontFamily(fam);
+        GdipDeleteGraphics(g);
+        GdipDisposeImage(bm);
+    }
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);   /* the lines before a crash */
@@ -4268,6 +4385,7 @@ int main(void)
     test_clip();
     test_bounded();
     test_region_data();
+    test_parser_and_bounds_safety();
     GdiplusShutdown(tok);
     RemoveDirectoryW(dir);
     if (!fails) printf("GDIPLUS OK\n");
