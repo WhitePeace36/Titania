@@ -370,7 +370,9 @@ static WINAPI void *tt_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD l
         if (off || n > o->u.mapping.size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
         DWORD err = 0;
         void *v = map_image_view(o->u.mapping.fd, addr, &err);
-        if (!v) tt_set_last_error(err);
+        if (!v) { tt_set_last_error(err); return NULL; }
+        extern void tt_image_view_meta_record(tt_object *sec_obj, void *base, size_t size);
+        tt_image_view_meta_record(o.get(), v, (size_t)((o->u.mapping.size + 0xFFF) & ~(uint64_t)0xFFF));
         return v;
     }
     /* address space from the runtime's allocator (kernel32.cpp: bottom-up from low addresses, as Windows places
@@ -406,6 +408,8 @@ static WINAPI BOOL tt_UnmapViewOfFile(const void *p)
     extern bool tt_memory_view_size(const void *p, size_t *size);
     size_t n = 0;
     if (image_view_take(p, &n)) {   /* a SEC_IMAGE view */
+        extern void tt_image_view_meta_forget(const void *base);
+        tt_image_view_meta_forget(p);   /* before tt_vm_unmap so VA reuse on another thread never races */
         tt_memory_unregister((void *)p);
         tt_vm_unmap((void *)p, n);
         return TRUE;

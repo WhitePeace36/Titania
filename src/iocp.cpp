@@ -857,10 +857,20 @@ static WINAPI BOOL tt_CancelSynchronousIo(HANDLE th)
 struct sio_status { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; };
 /* NtCancelSynchronousIoFile(thread, iosb: only the request with that IO_STATUS_BLOCK (NULL: any), status): the status
  * goes to *status too (STATUS_SUCCESS or STATUS_NOT_FOUND, Information 0) */
+static inline bool iocp_pseudo_handle(HANDLE h, bool include_thread)
+{
+    LONG_PTR v = (LONG_PTR)h;
+    return v == -1 || v == -4 || v == -5 || v == -6 || (include_thread && v == -2);
+}
 static WINAPI NTSTATUS tt_NtCancelSynchronousIoFile(HANDLE th, void *iosb, sio_status *status)
 {
     if (!th) return (NTSTATUS)0xC0000008;
-    if (th != (HANDLE)(LONG_PTR)-2 && !tt::handle(th, TT_OBJ_THREAD)) return (NTSTATUS)0xC0000008;
+    if (th != (HANDLE)(LONG_PTR)-2) {
+        if (iocp_pseudo_handle(th, false)) return (NTSTATUS)0xC0000024;   /* STATUS_OBJECT_TYPE_MISMATCH */
+        tt::Ref tr = tt::handle(th, 0);
+        if (!tr) return (NTSTATUS)0xC0000008;
+        if (tr->type != TT_OBJ_THREAD) return (NTSTATUS)0xC0000024;
+    }
     if (!status || !tt_mem_writable(status, sizeof *status)) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
     NTSTATUS st = cancel_sync(th, iosb);
     if (st == (NTSTATUS)0xC0000022) return st;
@@ -902,6 +912,7 @@ static_assert(offsetof(IOSB_, Information) == (TT_64 ? 8 : 4), "IO_STATUS_BLOCK.
 static WINAPI NTSTATUS tt_NtCancelIoFile(HANDLE h, IOSB_ *iosb)
 {
     if (!iosb || !tt_mem_writable(iosb, sizeof *iosb)) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
+    if (iocp_pseudo_handle(h, true)) return (NTSTATUS)0xC0000024;                     /* STATUS_OBJECT_TYPE_MISMATCH */
     tt::Ref o = tt::handle(h, 0);
     if (!o) return (NTSTATUS)0xC0000008;                                              /* STATUS_INVALID_HANDLE */
     if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET && !tt_http_queue_is(o.get())) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
@@ -914,6 +925,7 @@ static WINAPI NTSTATUS tt_NtCancelIoFile(HANDLE h, IOSB_ *iosb)
 static WINAPI NTSTATUS tt_NtCancelIoFileEx(HANDLE h, IOSB_ *req, IOSB_ *iosb)
 {
     if (!iosb || !tt_mem_writable(iosb, sizeof *iosb)) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
+    if (iocp_pseudo_handle(h, true)) return (NTSTATUS)0xC0000024;                     /* STATUS_OBJECT_TYPE_MISMATCH */
     tt::Ref o = tt::handle(h, 0);
     if (!o) return (NTSTATUS)0xC0000008;                                              /* STATUS_INVALID_HANDLE */
     if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET && !tt_http_queue_is(o.get())) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
@@ -933,8 +945,7 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
 }
 static LONG iocp_ref(HANDLE h, tt::Ref &o)
 {
-    LONG_PTR v = (LONG_PTR)h;
-    if (v == -1 || v == -2 || v == -4 || v == -5 || v == -6) return (LONG)0xC0000024;   /* STATUS_OBJECT_TYPE_MISMATCH */
+    if (iocp_pseudo_handle(h, true)) return (LONG)0xC0000024;                           /* STATUS_OBJECT_TYPE_MISMATCH */
     o = tt::handle(h, 0);
     if (!o) return (LONG)0xC0000008;                                                    /* STATUS_INVALID_HANDLE */
     if (o->type != TT_OBJ_IOCP) return (LONG)0xC0000024;                                /* STATUS_OBJECT_TYPE_MISMATCH */

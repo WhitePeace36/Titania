@@ -31,6 +31,8 @@ void tt_file_object_destroy(tt_object *o)
         if (o->u.find.dir) closedir(((DIR*)o->u.find.dir));
         free(o->u.find.dirpath); free(o->u.find.pattern);
     } else if (o->type == TT_OBJ_MAPPING) {
+        extern void tt_known_sec_forget(tt_object *o);
+        tt_known_sec_forget(o);
         extern void tt_named_section_release(int fd, const char *name);
         if (o->u.mapping.held) {   /* a file-backed named section: its hold */
             if (!o->name_released) tt_named_section_unhold(o->u.mapping.hold, o->u.mapping.slot, o->name);

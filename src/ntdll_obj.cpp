@@ -219,7 +219,8 @@ const WCHAR *wname(const std::u16string &n) { return n.empty() ? NULL : (const W
 NTSTATUS typed(HANDLE h, int type, tt::Ref &r)
 {
     if (h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-4 ||
-        h == (HANDLE)(LONG_PTR)-5 || h == (HANDLE)(LONG_PTR)-6)
+        h == (HANDLE)(LONG_PTR)-5 || h == (HANDLE)(LONG_PTR)-6 ||
+        (h == (HANDLE)(LONG_PTR)-2 && type != TT_OBJ_THREAD))
         return ST_OBJECT_TYPE_MISMATCH;
     r = tt::handle(h, 0);
     if (!r) return ST_INVALID_HANDLE;
@@ -687,9 +688,9 @@ static WINAPI NTSTATUS tt_NtQueryDirectoryObject(HANDLE dir_handle, void *buffer
     if (!context || !tt_mem_writable(context, sizeof(ULONG))) return ST_ACCESS_VIOLATION;
     if (ret_length && !tt_mem_writable(ret_length, sizeof(ULONG))) return ST_ACCESS_VIOLATION;
     if (length && (!buffer || !tt_mem_writable(buffer, length))) return ST_ACCESS_VIOLATION;
-    tt::Ref r = tt::handle(dir_handle, 0);
-    if (!r) return ST_INVALID_HANDLE;
-    if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != DIR_KIND) return ST_OBJECT_TYPE_MISMATCH;
+    tt::Ref r;
+    if (NTSTATUS hst = typed(dir_handle, TT_OBJ_CUSTOM, r)) return hst;
+    if (r->u.custom.kind != DIR_KIND) return ST_OBJECT_TYPE_MISMATCH;
     if (!(tt_handle_access(dir_handle) & DIRECTORY_QUERY)) return ST_ACCESS_DENIED;
 
     ULONG ctx_in = 0;
@@ -807,9 +808,9 @@ static WINAPI NTSTATUS tt_NtQuerySymbolicLinkObject(HANDLE link_handle, UNICODE_
 {
     if (!link_target || !tt_mem_writable(link_target, sizeof(UNICODE_STRING))) return ST_ACCESS_VIOLATION;
     if (ret_length && !tt_mem_writable(ret_length, sizeof(ULONG))) return ST_ACCESS_VIOLATION;
-    tt::Ref r = tt::handle(link_handle, 0);
-    if (!r) return ST_INVALID_HANDLE;
-    if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != SYMLINK_KIND) return ST_OBJECT_TYPE_MISMATCH;
+    tt::Ref r;
+    if (NTSTATUS hst = typed(link_handle, TT_OBJ_CUSTOM, r)) return hst;
+    if (r->u.custom.kind != SYMLINK_KIND) return ST_OBJECT_TYPE_MISMATCH;
     if (!(tt_handle_access(link_handle) & SYMBOLIC_LINK_QUERY)) return ST_ACCESS_DENIED;
 
     const std::u16string &target = ((const symlink_obj *)r->u.custom.data)->target;

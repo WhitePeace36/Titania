@@ -660,8 +660,10 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
     if (!io) return ST_INVALID_PARAMETER;
     io->Information = 0;
     if (h == (HANDLE)(LONG_PTR)-10 || h == (HANDLE)(LONG_PTR)-11 || h == (HANDLE)(LONG_PTR)-12) h = tt_std_handle(-(int)(LONG_PTR)h - 10);
+    if (is_pseudo_handle(h, true)) return io->Status = ST_OBJECT_TYPE_MISMATCH;
     tt::Ref o = tt::handle(h, 0);
     if (!o) return io->Status = ST_INVALID_HANDLE;
+    if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET) return io->Status = ST_OBJECT_TYPE_MISMATCH;
     uint8_t *b = (uint8_t *)buf;
     if (cls == 4) {   /* FileFsDeviceInformation: what kind of object is behind the handle */
         if (len < 8) return io->Status = ST_INFO_LENGTH_MISMATCH;
@@ -790,8 +792,10 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
  * wait on an overlapped one pends: STATUS_PENDING, and io, ev, the APC or the completion port get the result */
 static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc, void *ctx, IOSB *io, ULONG code, void *in, ULONG inl, void *out, ULONG outl)
 {
+    if (is_pseudo_handle(h, true)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref o = tt::handle(h, 0);
     if (!o) return (NTSTATUS_)0xC0000008;   /* STATUS_INVALID_HANDLE */
+    if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET) return ST_OBJECT_TYPE_MISMATCH;
     if (o->type == TT_OBJ_FILE && (o->u.file.hid || o->u.file.xusb)) {
         DWORD n = 0, saved = tt_get_last_error();
         NTSTATUS_ st = 0;
@@ -859,6 +863,7 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
 /* named pipes take the FSCTL_PIPE_* codes (pipe.cpp; synchronous) */
 static WINAPI NTSTATUS_ tt_NtFsControlFile(HANDLE h, HANDLE ev, void *apc, void *ctx, IOSB *io, ULONG code, void *in, ULONG inl, void *out, ULONG outl)
 {
+    if (is_pseudo_handle(h, true)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref o = tt::handle(h, 0);
     if (o && o->type == TT_OBJ_FILE && o->u.file.pipe && (code >> 16) == 0x11 /* FILE_DEVICE_NAMED_PIPE */) {
         o = tt::Ref();
@@ -876,8 +881,8 @@ static WINAPI NTSTATUS_ tt_NtFsControlFile(HANDLE h, HANDLE ev, void *apc, void 
 }
 static WINAPI NTSTATUS_ tt_NtFlushBuffersFile(HANDLE h, IOSB *io)
 {
-    tt::Ref o = tt::handle(h, TT_OBJ_FILE);
-    if (!o) return ST_INVALID_HANDLE;
+    tt::Ref o;
+    if (NTSTATUS_ st = file_ref(h, o)) return st;
     if (o->u.file.fd >= 0) fsync(o->u.file.fd);
     if (io) { io->Status = 0; io->Information = 0; }
     return ST_SUCCESS;
@@ -1172,6 +1177,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     /* one check for every class (process_of gives the same answers): a process handle with a query right (bug: any handle was taken, a thread's and a closed one too, and a handle
      * opened with SYNCHRONIZE only could query) */
     if (h != (HANDLE)(LONG_PTR)-1) {
+        if (is_pseudo_handle(h, true)) return ST_OBJECT_TYPE_MISMATCH;
         tt::Ref r = tt::handle(h, 0);
         if (!r) return ST_INVALID_HANDLE;
         if (r->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
@@ -1341,6 +1347,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *bu
 static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len)
 {
     if (h != (HANDLE)(LONG_PTR)-1) {
+        if (is_pseudo_handle(h, true)) return ST_OBJECT_TYPE_MISMATCH;
         tt::Ref r = tt::handle(h, 0);
         if (!r) return ST_INVALID_HANDLE;
         if (r->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
@@ -1513,7 +1520,11 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf
 }
 static WINAPI NTSTATUS_ tt_NtSetInformationThread(HANDLE h, int cls, void *buf, ULONG len)
 {
-    if (!thread_of_ok(h)) return ST_INVALID_HANDLE;
+    if (!thread_of_ok(h)) {
+        if (is_pseudo_handle(h, false)) return ST_OBJECT_TYPE_MISMATCH;
+        tt::Ref any = tt::handle(h, 0);
+        return any ? ST_OBJECT_TYPE_MISMATCH : ST_INVALID_HANDLE;
+    }
     if (cls == 5) {   /* ThreadImpersonationToken: a token handle, NULL to stop impersonating */
         if (len != sizeof(HANDLE)) return ST_INFO_LENGTH_MISMATCH;
         if (!buf) return (NTSTATUS_)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
@@ -1898,7 +1909,7 @@ static __attribute__((noinline)) void trace_query_object_fail(HANDLE h, int cls,
     if (st == ST_INFO_LENGTH_MISMATCH && ret) return;   /* expected two-call size probe */
     const void *caller = tt_sud_unwrap_caller(ra);
     if (tt_code_is_titania(caller)) return;
-    if (__atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) >= 200) return;
+    if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 200 || __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) >= 200) return;
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
     tt_code_name(caller, c, sizeof c);
@@ -2179,11 +2190,11 @@ static __attribute__((noinline)) void trace_query_vm_fail(HANDLE p, const void *
                                                           SIZE_T *ret, NTSTATUS_ st, const void *ra)
 {
     static int n;
-    if (st == ST_INFO_LENGTH_MISMATCH && ret) return;   /* expected size probe */
+    if ((st == ST_INFO_LENGTH_MISMATCH || st == ST_BUFFER_OVERFLOW) && ret) return;   /* expected size probe */
     if (st == (NTSTATUS_)0xC0000141 /* STATUS_INVALID_ADDRESS */ && cls != 2) return;
     const void *caller = tt_sud_unwrap_caller(ra);
     if (tt_code_is_titania(caller)) return;
-    if (__atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) >= 200) return;
+    if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 200 || __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) >= 200) return;
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
     tt_code_name(caller, c, sizeof c);
@@ -2676,8 +2687,10 @@ static WINAPI BOOL tt_FlsSetValue2(DWORD i, void *v) { static void *slot; return
 /* SectionBasicInformation (0) and SectionImageInformation (1, for SEC_IMAGE sections) */
 static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T len, SIZE_T *ret)
 {
-    tt::Ref o = tt::handle(h, TT_OBJ_MAPPING);
+    if (is_pseudo_handle(h, true)) return ST_OBJECT_TYPE_MISMATCH;
+    tt::Ref o = tt::handle(h, 0);
     if (!o) return ST_INVALID_HANDLE;
+    if (o->type != TT_OBJ_MAPPING) return ST_OBJECT_TYPE_MISMATCH;
     if (ret && !tt_mem_writable(ret, sizeof *ret)) return ST_ACCESS_VIOLATION;
     if (len && (!buf || !tt_mem_writable(buf, len))) return ST_ACCESS_VIOLATION;
     if (cls == 1) {
@@ -3601,72 +3614,68 @@ static __attribute__((noinline)) void trace_raise_hard_error(NTSTATUS_ status, U
 static WINAPI NTSTATUS_ tt_NtRaiseHardError(NTSTATUS_ status, ULONG nparams, ULONG str_mask,
                                             ULONG_PTR *params, ULONG option, ULONG *response)
 {
+    const void *ra = __builtin_return_address(0);
+    std::u16string strs[5];
+    auto finish = [&](NTSTATUS_ st, ULONG resp) -> NTSTATUS_ {
+        if (__builtin_expect(tt_debug, 0))
+            trace_raise_hard_error(status, nparams, str_mask, strs, option, resp, st, ra);
+        return st;
+    };
     NTSTATUS pst = 0;
-    if (!tt_probe_write_range(response, sizeof(ULONG), &pst)) {
-        if (__builtin_expect(tt_debug, 0)) {
-            std::u16string empty[5];
-            trace_raise_hard_error(status, nparams, str_mask, empty, option, 0, (NTSTATUS_)pst, __builtin_return_address(0));
-        }
-        return (NTSTATUS_)pst;
-    }
+    if (!tt_probe_write_range(response, sizeof(ULONG), &pst))
+        return finish((NTSTATUS_)pst, 0);
     bool svc_notif = (((ULONG)status & ~0x10000000u) == 0x40000018u);   /* STATUS_SERVICE_NOTIFICATION */
     ULONG max_p = svc_notif ? 5u : 4u;
-    if (option > 8u || nparams > max_p) {
-        if (__builtin_expect(tt_debug, 0)) {
-            std::u16string empty[5];
-            trace_raise_hard_error(status, nparams, str_mask, empty, option, 0, ST_INVALID_PARAMETER, __builtin_return_address(0));
-        }
-        return ST_INVALID_PARAMETER;
-    }
+    if (option > 8u || nparams > max_p)
+        return finish(ST_INVALID_PARAMETER, 0);
     ULONG_PTR local_params[5] = {};
     if (nparams) {
-        if (!params || !tt_mem_readable(params, (size_t)nparams * sizeof(ULONG_PTR))) return ST_ACCESS_VIOLATION;
+        if (!params || !tt_mem_readable(params, (size_t)nparams * sizeof(ULONG_PTR)))
+            return finish(ST_ACCESS_VIOLATION, 0);
         memcpy(local_params, params, (size_t)nparams * sizeof(ULONG_PTR));
     }
-    std::u16string strs[5];
     for (ULONG i = 0; i < nparams; i++) {
         if (!(str_mask & (1u << i))) continue;
         const void *up = (const void *)local_params[i];
-        if (!up || !tt_mem_readable(up, sizeof(UNICODE_STRING))) return ST_ACCESS_VIOLATION;
+        if (!up || !tt_mem_readable(up, sizeof(UNICODE_STRING)))
+            return finish(ST_ACCESS_VIOLATION, 0);
         UNICODE_STRING us;
         memcpy(&us, up, sizeof us);
-        if ((us.Length & 1u) || us.Length > us.MaximumLength) return ST_INVALID_PARAMETER;
+        if ((us.Length & 1u) || us.Length > us.MaximumLength)
+            return finish(ST_INVALID_PARAMETER, 0);
         if (us.Length) {
-            if (!us.Buffer || !tt_mem_readable(us.Buffer, us.Length)) return ST_ACCESS_VIOLATION;
+            if (!us.Buffer || !tt_mem_readable(us.Buffer, us.Length))
+                return finish(ST_ACCESS_VIOLATION, 0);
             strs[i].resize(us.Length / 2);
             memcpy(&strs[i][0], us.Buffer, us.Length);
         }
     }
     if (option == 6u /* OptionShutdownSystem */) {
         extern bool tt_privilege_enabled(DWORD luid);
-        if (!tt_privilege_enabled(19 /* SeShutdownPrivilege */)) {
-            const NTSTATUS_ ST_PRIVILEGE_NOT_HELD = (NTSTATUS_)0xC0000061;
-            if (__builtin_expect(tt_debug, 0))
-                trace_raise_hard_error(status, nparams, str_mask, strs, option, 0, ST_PRIVILEGE_NOT_HELD, __builtin_return_address(0));
-            return ST_PRIVILEGE_NOT_HELD;
-        }
+        if (!tt_privilege_enabled(19 /* SeShutdownPrivilege */))
+            return finish((NTSTATUS_)0xC0000061 /* STATUS_PRIVILEGE_NOT_HELD */, 0);
     }
-    ULONG resp = (option == 7u /* OptionOkNoWait */) ? 6u /* ResponseOk */ : 7u /* ResponseNotHandled */;
+    /* Windows _HARDERROR_RESPONSE enum: ReturnToCaller=0, NotHandled=1, Abort=2, Cancel=3, Ignore=4,
+     * No=5, Ok=6, Retry=7, Yes=8, TryAgain=9, Continue=10 */
+    ULONG resp = (option == 7u /* OptionOkNoWait */) ? 6u /* ResponseOk */ : 1u /* ResponseNotHandled */;
     if (svc_notif && nparams >= 3 && (str_mask & 3u) == 3u) {
         FN(mb, "user32", MessageBoxW, int (WINAPI *MessageBoxW_t)(HWND, LPCWSTR, LPCWSTR, UINT));
         int btn = mb ? mb(NULL, (LPCWSTR)strs[0].c_str(), (LPCWSTR)strs[1].c_str(), (UINT)local_params[2]) : 0;
         switch (btn) {
         case 1: resp = 6u; break;   /* IDOK -> ResponseOk */
-        case 2: resp = 2u; break;   /* IDCANCEL -> ResponseCancel */
-        case 3: resp = 1u; break;   /* IDABORT -> ResponseAbort */
-        case 4: resp = 8u; break;   /* IDRETRY -> ResponseRetry */
+        case 2: resp = 3u; break;   /* IDCANCEL -> ResponseCancel */
+        case 3: resp = 2u; break;   /* IDABORT -> ResponseAbort */
+        case 4: resp = 7u; break;   /* IDRETRY -> ResponseRetry */
         case 5: resp = 4u; break;   /* IDIGNORE -> ResponseIgnore */
-        case 6: resp = 9u; break;   /* IDYES -> ResponseYes */
+        case 6: resp = 8u; break;   /* IDYES -> ResponseYes */
         case 7: resp = 5u; break;   /* IDNO -> ResponseNo */
-        case 10: resp = 10u; break; /* IDTRYAGAIN -> ResponseTryAgain */
-        case 11: resp = 11u; break; /* IDCONTINUE -> ResponseContinue */
-        default: resp = 7u; break;  /* ResponseNotHandled */
+        case 10: resp = 9u; break;  /* IDTRYAGAIN -> ResponseTryAgain */
+        case 11: resp = 10u; break; /* IDCONTINUE -> ResponseContinue */
+        default: resp = 1u; break;  /* ResponseNotHandled */
         }
     }
     memcpy(response, &resp, sizeof resp);
-    if (__builtin_expect(tt_debug, 0))
-        trace_raise_hard_error(status, nparams, str_mask, strs, option, resp, ST_SUCCESS, __builtin_return_address(0));
-    return ST_SUCCESS;
+    return finish(ST_SUCCESS, resp);
 }
 
 TT_EXPORTS("ntdll", ntdll_nt,

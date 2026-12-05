@@ -76,10 +76,18 @@ bool is_self(HANDLE process)
     tt::Ref r = tt::handle(process, TT_OBJ_PROCESS);
     return r && r->u.process.pid == getpid();
 }
+bool is_pseudo_handle(HANDLE h, bool include_thread)
+{
+    LONG_PTR v = (LONG_PTR)h;
+    return v == -1 || v == -4 || v == -5 || v == -6 || (include_thread && v == -2);
+}
 NTSTATUS process_status(HANDLE process)
 {
     if (is_self(process)) return ST_SUCCESS;
-    return tt::handle(process, TT_OBJ_PROCESS) ? ST_NOT_SUPPORTED : ST_INVALID_HANDLE;
+    if (is_pseudo_handle(process, true)) return ST_OBJECT_TYPE_MISMATCH;
+    tt::Ref r = tt::handle(process, 0);
+    if (!r) return ST_INVALID_HANDLE;
+    return r->type == TT_OBJ_PROCESS ? ST_NOT_SUPPORTED : ST_OBJECT_TYPE_MISMATCH;
 }
 /* the process NtAllocateVirtualMemory(Ex) names, with PROCESS_VM_OPERATION: *pid 0 for ours (review 145 F4: another
  * process's was STATUS_NOT_SUPPORTED) */
@@ -392,7 +400,7 @@ void record_image_view_meta(tt_object *sec_obj, void *base, size_t size)
     }
     image_views_meta->push_back({ base, size, std::move(wp), dev, ino, has_file });
 }
-void forget_image_view_meta(void *base)
+void forget_image_view_meta(const void *base)
 {
     tt::ScopedLock lk(image_view_meta_lock);
     if (!image_views_meta) return;
@@ -407,6 +415,7 @@ void forget_image_view_meta(void *base)
 NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE_T *size, ULONG alloc_type, ULONG prot)
 {
     if (!base || !size) return ST_ACCESS_VIOLATION;
+    if (is_pseudo_handle(sec, true)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref o = tt::handle(sec, 0);
     if (!o) return ST_INVALID_HANDLE;
     if (o->type != TT_OBJ_MAPPING) return ST_OBJECT_TYPE_MISMATCH;
@@ -435,7 +444,6 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
     if (!p) { DWORD e = tt_get_last_error(); return e == 193 /* ERROR_BAD_EXE_FORMAT */ ? ST_INVALID_IMAGE_FORMAT : from_error(e); }
     if ((alloc_type & SEC_NO_CHANGE) || (o->u.mapping.prot & SEC_NO_CHANGE)) tt_memory_mark_no_change(p);
     SIZE_T mapped_sz = (o->u.mapping.prot & SEC_IMAGE) ? page_up(total) : page_up(n);
-    if (o->u.mapping.prot & SEC_IMAGE) record_image_view_meta(o.get(), p, mapped_sz);
     *base = p; *size = mapped_sz;
     if (o->u.mapping.prot & SEC_IMAGE) {   /* an image view away from its preferred base: STATUS_IMAGE_NOT_AT_BASE */
         const uint8_t *b = (const uint8_t *)p;
@@ -454,9 +462,7 @@ NTSTATUS unmap_view(HANDLE process, void *addr)
     if (!addr || !query(addr, &m) || (m.Type != MEM_MAPPED_ && m.Type != MEM_IMAGE_)) return ST_NOT_MAPPED_VIEW;   /* SEC_IMAGE views too */
     API(uv, "kernel32", UnmapViewOfFile, BOOL (WINAPI *UnmapViewOfFile_t)(const void *));
     KeepLastError keep;
-    if (!uv(m.AllocationBase)) return ST_NOT_MAPPED_VIEW;
-    forget_image_view_meta(m.AllocationBase);
-    return ST_SUCCESS;
+    return uv(m.AllocationBase) ? ST_SUCCESS : ST_NOT_MAPPED_VIEW;
 }
 /* the file a mapped address shows in /proc/self/maps, as stat() identifies it (false: not file-backed, or
  * the path no longer names that inode). stat() on both sides: btrfs reports the superblock's device in
@@ -754,8 +760,10 @@ static WINAPI NTSTATUS tt_NtMapViewOfSectionEx(HANDLE sec, HANDLE process, void 
     if (req.LowestStartingAddress || req.HighestEndingAddress) {   /* pick the address, then map there */
         if (!base || !size) return trace(ST_ACCESS_VIOLATION);
         if (*base) return trace(ST_INVALID_PARAMETER);
-        tt::Ref o = tt::handle(sec, TT_OBJ_MAPPING);
+        if (is_pseudo_handle(sec, true)) return trace(ST_OBJECT_TYPE_MISMATCH);
+        tt::Ref o = tt::handle(sec, 0);
         if (!o) return trace(ST_INVALID_HANDLE);
+        if (o->type != TT_OBJ_MAPPING) return trace(ST_OBJECT_TYPE_MISMATCH);
         uint64_t off = offset ? (uint64_t)offset->QuadPart : 0;
         SIZE_T n = page_up(*size ? *size : (o->u.mapping.size > off ? o->u.mapping.size - off : 0));
         uintptr_t lo = (uintptr_t)req.LowestStartingAddress, hi = req.HighestEndingAddress ? (uintptr_t)req.HighestEndingAddress : tt_max_app_address();
@@ -785,8 +793,11 @@ static WINAPI NTSTATUS tt_NtUnmapViewOfSectionEx(HANDLE process, void *addr, ULO
     if (__builtin_expect(tt_debug, 0) && st < 0) TT_TRACE("NtUnmapViewOfSectionEx(proc %p, addr %p, flags %#x) = %#x\n", process, addr, (unsigned)flags, (unsigned)st);
     return st;
 }
+void tt_known_sec_forget(tt_object *obj) { forget_known_sec(obj); }
+void tt_image_view_meta_record(tt_object *sec_obj, void *base, size_t size) { record_image_view_meta(sec_obj, base, size); }
+void tt_image_view_meta_forget(const void *base) { forget_image_view_meta(base); }
 /* Lookup canonical Windows path for a mapped SEC_IMAGE view (e.g. \KnownDlls\* or NtCreateSection(SEC_IMAGE)),
- * verifying the region is still a live MEM_IMAGE view at the recorded AllocationBase (handles direct UnmapViewOfFile). */
+ * verifying the region is still a live MEM_IMAGE view at the recorded AllocationBase. */
 bool tt_image_view_win_path(const void *addr, std::u16string *out)
 {
     void *ebase = nullptr;

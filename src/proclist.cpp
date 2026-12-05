@@ -12,6 +12,7 @@
 #include "titania.h"
 #include <dirent.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -22,6 +23,7 @@ struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
 uint64_t tt_proc_start(pid_t pid);            /* hbroker.cpp */
 bool tt_proc_alive(pid_t pid, uint64_t start);
 uint64_t tt_pidns_id(void);
+bool tt_other_runtime_candidates(char cand[4][PATH_MAX]);   /* process.cpp */
 
 static char proc_path[512];
 static pthread_once_t proc_once = PTHREAD_ONCE_INIT;
@@ -143,6 +145,54 @@ bool tt_procinfo_of(DWORD pid, tt_procinfo &out)
     out = en.pi;
     return true;
 }
+namespace {
+struct rt_entry { dev_t dev; ino_t ino; char path[PATH_MAX]; };
+rt_entry proclist_rt[8];
+int proclist_n_rt;
+pthread_once_t proclist_rt_once = PTHREAD_ONCE_INIT;
+
+bool readlink_exe_stripped(const char *link, char out[PATH_MAX])
+{
+    ssize_t n = readlink(link, out, PATH_MAX - 1);
+    if (n <= 0) return false;
+    out[n] = '\0';
+    static const char del[] = " (deleted)";
+    if ((size_t)n > sizeof del - 1 && !strcmp(out + n - (sizeof del - 1), del))
+        out[n - (sizeof del - 1)] = '\0';
+    return true;
+}
+void proclist_rt_init(void)
+{
+    auto add = [](const char *p, bool is_link) {
+        if (proclist_n_rt >= 8 || !p[0]) return;
+        struct stat st;
+        if (stat(p, &st) != 0) return;
+        rt_entry &r = proclist_rt[proclist_n_rt++];
+        r.dev = st.st_dev; r.ino = st.st_ino; r.path[0] = '\0';
+        if (is_link) { if (!readlink_exe_stripped(p, r.path)) r.path[0] = '\0'; }
+        else if (!realpath(p, r.path)) r.path[0] = '\0';
+    };
+    add("/proc/self/exe", true);
+    static char cand[4][PATH_MAX], own[3][PATH_MAX];
+    if (proclist_n_rt && proclist_rt[0].path[0]) {
+        const char *sl = strrchr(proclist_rt[0].path, '/');
+        int dl = sl ? (int)(sl - proclist_rt[0].path) : 0;
+        snprintf(own[0], PATH_MAX, "%.*s/titania", dl, proclist_rt[0].path);
+        snprintf(own[1], PATH_MAX, "%.*s/%s", dl, proclist_rt[0].path, TT_64 ? "wine64-preloader" : "wine-preloader");
+        int pl = dl;
+        while (pl > 0 && proclist_rt[0].path[pl - 1] != '/') pl--;
+        snprintf(own[2], PATH_MAX, "%.*s%s", pl, proclist_rt[0].path, TT_64 ? "i386/wine-preloader" : "x86_64/wine64-preloader");
+        for (char *o : { own[0], own[1], own[2] }) {
+            if (!strcmp(o, proclist_rt[0].path) || proclist_n_rt >= 8) continue;
+            rt_entry &r = proclist_rt[proclist_n_rt++];
+            snprintf(r.path, PATH_MAX, "%s", o);
+            r.dev = (dev_t)-1; r.ino = (ino_t)-1;
+        }
+    }
+    if (tt_other_runtime_candidates(cand)) for (auto &c : cand) add(c, false);
+}
+} // namespace
+
 /* the Windows image path of a process (UTF-16, malloc'd), or NULL */
 WCHAR *tt_process_image_path(DWORD pid)
 {
@@ -156,17 +206,18 @@ WCHAR *tt_process_image_path(DWORD pid)
     tt_procinfo pi;
     if (tt_procinfo_of(pid, pi)) return tt_u2w(pi.image.c_str(), -1);
     /* non-Titania live Linux process (e.g., Steam/reaper parent): fall back to /proc/<pid>/exe -> Z:\...;
-     * never leak Titania's own host binary if a Titania process has no valid prefix proclist entry */
-    char proc_exe[64], target[4096];
+     * never leak any Titania runtime binary (same-arch, cross-arch titania32/preloader, or unlinked/upgraded) */
+    pthread_once(&proclist_rt_once, proclist_rt_init);
+    if (!proclist_n_rt) return nullptr;
+    char proc_exe[64], target[PATH_MAX];
     snprintf(proc_exe, sizeof proc_exe, "/proc/%u/exe", (unsigned)pid);
-    ssize_t n = readlink(proc_exe, target, sizeof target - 1);
-    if (n <= 0) return nullptr;
-    target[n] = '\0';
-    if (n > 10 && !strcmp(target + n - 10, " (deleted)")) target[n - 10] = '\0';
-    struct stat self_st, tgt_st;
-    if (stat("/proc/self/exe", &self_st) == 0 && stat(target, &tgt_st) == 0 &&
-        self_st.st_dev == tgt_st.st_dev && self_st.st_ino == tgt_st.st_ino)
-        return nullptr;
+    struct stat tgt_st;
+    if (stat(proc_exe, &tgt_st) != 0) return nullptr;
+    for (int i = 0; i < proclist_n_rt; i++)
+        if (proclist_rt[i].dev == tgt_st.st_dev && proclist_rt[i].ino == tgt_st.st_ino) return nullptr;
+    if (!readlink_exe_stripped(proc_exe, target)) return nullptr;
+    for (int i = 0; i < proclist_n_rt; i++)
+        if (proclist_rt[i].path[0] && !strcmp(proclist_rt[i].path, target)) return nullptr;
     char *win = tt_unix_to_win(target);
     if (!win) return nullptr;
     WCHAR *w = tt_u2w(win, -1);
