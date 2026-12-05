@@ -892,9 +892,25 @@ static int test_file_ids(void)
     SetLastError(0);
     RCHECK(x != INVALID_HANDLE_VALUE && open_by_id(dir, FileIdType, &id2, 8, GENERIC_READ, 7, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_SHARING_VIOLATION);
     CloseHandle(x);
-    /* failures */
+    /* failures + unaligned/bad caller buffers */
     SetLastError(0);
     RCHECK(OpenFileById(dir, NULL, GENERIC_READ, 7, NULL, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER);
+    {
+        FILE_ID_DESCRIPTOR bad_sz; memset(&bad_sz, 0, sizeof bad_sz); bad_sz.dwSize = 16; bad_sz.Type = FileIdType; memcpy(&bad_sz.FileId, &id, 8);
+        SetLastError(0);
+        RCHECK(OpenFileById(dir, &bad_sz, GENERIC_READ, 7, NULL, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER);
+        LONGLONG zero = 0;
+        SetLastError(0);
+        RCHECK(open_by_id(dir, FileIdType, &zero, 8, GENERIC_READ, 7, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER);
+        BYTE ubuf[sizeof(FILE_ID_DESCRIPTOR) + 3];
+        FILE_ID_DESCRIPTOR good_d; memset(&good_d, 0, sizeof good_d); good_d.dwSize = sizeof good_d; good_d.Type = FileIdType; memcpy(&good_d.FileId, &id, 8);
+        memcpy(ubuf + 1, &good_d, sizeof good_d);
+        HANDLE uf = OpenFileById(dir, (LPFILE_ID_DESCRIPTOR)(ubuf + 1), GENERIC_READ, 7, NULL, 0);
+        RCHECK(uf != INVALID_HANDLE_VALUE);
+        if (uf != INVALID_HANDLE_VALUE) CloseHandle(uf);
+        SetLastError(0);
+        RCHECK(OpenFileById(dir, (LPFILE_ID_DESCRIPTOR)(ULONG_PTR)0x1000, GENERIC_READ, 7, NULL, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_NOACCESS);
+    }
     SetLastError(0);
     RCHECK(open_by_id(dir, (FILE_ID_TYPE)3, &id, 8, GENERIC_READ, 7, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0);
@@ -921,10 +937,37 @@ static int test_file_ids(void)
     RCHECK(!FindNextFileNameW(fn, &n, name) && GetLastError() == ERROR_HANDLE_EOF);
     FindClose(fn);
     RCHECK(CreateHardLinkW(L"fid_d\\fid_link.bin", L"fid_a.bin", NULL));
+    n = 0;
+    SetLastError(0);
+    RCHECK(FindFirstFileNameW(L"fid_a.bin", 0, &n, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_MORE_DATA &&
+           (n == wcslen(full + 2) + 1 || n == wcslen(full2 + 2) + 1));
     n = 1;
     SetLastError(0);
     RCHECK(FindFirstFileNameW(L"fid_a.bin", 0, &n, name) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_MORE_DATA &&
            (n == wcslen(full + 2) + 1 || n == wcslen(full2 + 2) + 1));
+    {
+        /* unaligned len + name buffers; bad pointers */
+        BYTE ulen[8]; DWORD init_n = MAX_PATH; memcpy(ulen + 1, &init_n, 4);
+        BYTE uname[MAX_PATH * sizeof(WCHAR) + 3];
+        HANDLE ufn = FindFirstFileNameW(L"fid_a.bin", 0, (DWORD *)(ulen + 1), (WCHAR *)(uname + 1));
+        DWORD got_n = 0; memcpy(&got_n, ulen + 1, 4);
+        RCHECK(ufn != INVALID_HANDLE_VALUE && got_n > 1);
+        if (ufn != INVALID_HANDLE_VALUE) {
+            SetLastError(0);
+            RCHECK(!FindNextFileNameW(ufn, (DWORD *)(ULONG_PTR)0x1000, name) && GetLastError() == ERROR_NOACCESS);
+            n = MAX_PATH; SetLastError(0);
+            RCHECK(!FindNextFileNameW(ufn, &n, (WCHAR *)(ULONG_PTR)0x1000) && GetLastError() == ERROR_NOACCESS);
+            /* failed write did not consume the second link */
+            RCHECK(FindNextFileNameW(ufn, &n, name));
+            FindClose(ufn);
+        }
+        SetLastError(0);
+        RCHECK(FindFirstFileNameW(L"", 0, &n, name) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND);
+        SetLastError(0);
+        RCHECK(FindFirstFileNameW((LPCWSTR)(ULONG_PTR)0x1000, 0, &n, name) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_NOACCESS);
+        SetLastError(0);
+        RCHECK(FindFirstFileNameW(L"fid_a.bin", 0, (DWORD *)(ULONG_PTR)0x1000, name) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_NOACCESS);
+    }
     n = MAX_PATH;
     fn = FindFirstFileNameW(L"fid_d\\fid_link.bin", 0, &n, name);
     RCHECK(fn != INVALID_HANDLE_VALUE);

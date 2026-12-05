@@ -5289,33 +5289,49 @@ static void test_core_299(void)
     BOOL (WINAPI *pMem)(void *, ULONG, ULONG *) = K32("GetNumaAvailableMemory");
     DWORD (WINAPI *pOffer)(void *, SIZE_T, int) = K32("OfferVirtualMemory");
     DWORD (WINAPI *pReclaim)(const void *, SIZE_T) = K32("ReclaimVirtualMemory");
+    DWORD (WINAPI *pDiscard)(void *, SIZE_T) = K32("DiscardVirtualMemory");
     HRESULT (WINAPI *pGetRec)(HANDLE, APPLICATION_RECOVERY_CALLBACK *, PVOID *, DWORD *, DWORD *) = K32("GetApplicationRecoveryCallback");
-    CHECK(pMap && pMem && pOffer && pReclaim && pGetRec);
-    if (!pMap || !pMem || !pOffer || !pReclaim || !pGetRec) return;
+    CHECK(pMap && pMem && pOffer && pReclaim && pDiscard && pGetRec);
+    if (!pMap || !pMem || !pOffer || !pReclaim || !pDiscard || !pGetRec) return;
     /* SYSTEM_NUMA_INFORMATION: the node GetNumaHighestNodeNumber / GetNumaNodeProcessorMask report */
-    BYTE nb[8 + 64 * sizeof(GROUP_AFFINITY)]; ULONG ret = 99, high = 99, hn = 77;
+    BYTE nb[8 + 64 * sizeof(GROUP_AFFINITY) + 4]; ULONG ret = 99, high = 99, hn = 77;
     memset(nb, 0xCC, sizeof nb);
-    CHECK(pMap(nb, sizeof nb, &ret) && ret == 8 + sizeof(GROUP_AFFINITY));
+    CHECK(pMap(nb, sizeof nb - 4, &ret) && ret == 8 + sizeof(GROUP_AFFINITY));
     GROUP_AFFINITY ga; ULONGLONG mask = 0;
     memcpy(&high, nb, 4); memcpy(&ga, nb + 8, sizeof ga);
     CHECK(GetNumaHighestNodeNumber(&hn) && hn == high && high == 0);
     CHECK(GetNumaNodeProcessorMask(0, &mask) && (ULONG_PTR)mask == ga.Mask && ga.Mask && ga.Group == 0);
     CHECK(nb[ret] == 0xCC);                                                              /* nothing past the node */
+    /* unaligned map + ret buffers; read-only buffer -> ERROR_NOACCESS */
+    {
+        BYTE uret[8]; ULONG ugot = 0;
+        memset(nb, 0xCC, sizeof nb);
+        CHECK(pMap(nb + 1, sizeof nb - 4, (ULONG *)(uret + 1)));
+        memcpy(&ugot, uret + 1, 4);
+        CHECK(ugot == 8 + sizeof(GROUP_AFFINITY));
+        void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+        CHECK(ro != NULL);
+        ret = 99; SetLastError(0);
+        CHECK(!pMap(ro, 4096, &ret) && ret == 0 && GetLastError() == ERROR_NOACCESS);
+        SetLastError(0);
+        CHECK(!pMap(nb, 64, (ULONG *)ro) && GetLastError() == ERROR_NOACCESS);
+        VirtualFree(ro, 0, MEM_RELEASE);
+    }
     memset(nb, 0xCC, sizeof nb); ret = 99;
     CHECK(pMap(nb, 4, &ret) && ret == 4 && nb[0] == 0 && nb[4] == 0xCC);                 /* the highest node only */
     ret = 99; SetLastError(0);
     CHECK(!pMap(nb, 3, &ret) && ret == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
-    SetLastError(0); CHECK(!pMap(nb, sizeof nb, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
-    ret = 99; SetLastError(0); CHECK(!pMap(NULL, sizeof nb, &ret) && ret == 0 && GetLastError() == ERROR_NOACCESS);
+    SetLastError(0); CHECK(!pMap(nb, sizeof nb - 4, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    ret = 99; SetLastError(0); CHECK(!pMap(NULL, sizeof nb - 4, &ret) && ret == 0 && GetLastError() == ERROR_NOACCESS);
     ret = 99;
-    CHECK(pMem(nb, sizeof nb, &ret) && ret == 16);
+    CHECK(pMem(nb, sizeof nb - 4, &ret) && ret == 16);
     ULONGLONG av = 0, avn = 0; memcpy(&av, nb + 8, 8); memcpy(&high, nb, 4);
     CHECK(GetNumaAvailableMemoryNode(0, &avn) && av && high == 0);
     CHECK((av > avn ? av - avn : avn - av) < (avn / 4 + (256ull << 20)));                 /* the same figure, taken a moment apart */
     ret = 99; SetLastError(0); CHECK(!pMem(nb, 2, &ret) && ret == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
     CHECK(pMem(nb, 15, &ret) && ret == 4);
 
-    /* offered memory is kept: reclaimed intact */
+    /* offered memory is kept: reclaimed intact; DiscardVirtualMemory validates range + RW protection */
     BYTE *p = VirtualAlloc(NULL, 3 * 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     CHECK(p != NULL);
     p[0] = 7; p[4096] = 8;
@@ -5325,6 +5341,14 @@ static void test_core_299(void)
     CHECK(pOffer(p + 1, 4096, 4) == ERROR_INVALID_PARAMETER && pReclaim(p + 1, 4096) == ERROR_INVALID_PARAMETER);
     CHECK(pOffer(p, 100, 4) == ERROR_INVALID_PARAMETER && pOffer(p, 0, 4) == ERROR_INVALID_PARAMETER && pReclaim(p, 0) == ERROR_INVALID_PARAMETER);
     CHECK(pOffer(NULL, 4096, 4) == ERROR_INVALID_PARAMETER);
+    CHECK(pDiscard(NULL, 4096) == ERROR_INVALID_PARAMETER && pDiscard(p, 0) == ERROR_INVALID_PARAMETER && pDiscard(p, ~(SIZE_T)0) == ERROR_INVALID_PARAMETER);
+    {
+        DWORD oldp = 0;
+        CHECK(VirtualProtect(p, 4096, PAGE_READONLY, &oldp));
+        CHECK(pDiscard(p, 4096) == ERROR_INVALID_PARAMETER && p[0] == 7);   /* read-only not discarded */
+        CHECK(VirtualProtect(p, 4096, PAGE_READWRITE, &oldp));
+        CHECK(pDiscard(p, 4096) == ERROR_SUCCESS);
+    }
     CHECK(VirtualFree(p + 4096, 4096, MEM_DECOMMIT));
     CHECK(pOffer(p, 3 * 4096, 4) == ERROR_INVALID_PARAMETER && pReclaim(p, 3 * 4096) == ERROR_INVALID_PARAMETER);   /* a hole */
     CHECK(pOffer(p + 2 * 4096, 4096, 4) == ERROR_SUCCESS);
@@ -5334,19 +5358,28 @@ static void test_core_299(void)
     CHECK(r && pOffer(r, 4096, 4) == ERROR_INVALID_PARAMETER);                           /* reserved only */
     VirtualFree(r, 0, MEM_RELEASE);
 
-    /* the recovery callback: kept until unregistered */
+    /* the recovery callback: kept until unregistered; S_FALSE when unregistered */
     APPLICATION_RECOVERY_CALLBACK cb = NULL; PVOID prm = NULL; DWORD ping = 0, fl = 9;
-    CHECK(pGetRec(GetCurrentProcess(), &cb, &prm, &ping, &fl) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
+    CHECK(pGetRec(GetCurrentProcess(), &cb, &prm, &ping, &fl) == S_FALSE);
     CHECK(RegisterApplicationRecoveryCallback(NULL, NULL, 0, 0) == E_INVALIDARG);
     CHECK(RegisterApplicationRecoveryCallback(rec_cb, NULL, 5 * 60 * 1000 + 1, 0) == E_INVALIDARG);
     CHECK(RegisterApplicationRecoveryCallback(rec_cb, (PVOID)0x1234, 0, 0) == S_OK);
     CHECK(pGetRec(GetCurrentProcess(), &cb, &prm, &ping, &fl) == S_OK && cb == rec_cb && prm == (PVOID)0x1234 && ping == 5000 && fl == 0);
+    {
+        BYTE ucb[16], uping[8];
+        CHECK(pGetRec(GetCurrentProcess(), (APPLICATION_RECOVERY_CALLBACK *)(ucb + 1), NULL, (DWORD *)(uping + 1), NULL) == S_OK);
+        APPLICATION_RECOVERY_CALLBACK got_cb = NULL; DWORD got_ping = 0;
+        memcpy(&got_cb, ucb + 1, sizeof got_cb); memcpy(&got_ping, uping + 1, 4);
+        CHECK(got_cb == rec_cb && got_ping == 5000);
+        CHECK(pGetRec(GetCurrentProcess(), (APPLICATION_RECOVERY_CALLBACK *)(ULONG_PTR)0x1000, NULL, NULL, NULL) == HRESULT_FROM_WIN32(ERROR_NOACCESS));
+    }
     CHECK(RegisterApplicationRecoveryCallback(rec_cb, NULL, 5 * 60 * 1000, 0) == S_OK);
     CHECK(pGetRec(GetCurrentProcess(), &cb, NULL, &ping, NULL) == S_OK && ping == 5 * 60 * 1000);
+    CHECK(pGetRec(NULL, &cb, &prm, &ping, &fl) == E_INVALIDARG);
     CHECK(pGetRec(GetCurrentProcess(), NULL, &prm, &ping, &fl) == E_INVALIDARG);
     CHECK(pGetRec((HANDLE)(ULONG_PTR)0xdead0, &cb, &prm, &ping, &fl) == HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE));
     CHECK(UnregisterApplicationRecoveryCallback() == S_OK);
-    CHECK(pGetRec(GetCurrentProcess(), &cb, &prm, &ping, &fl) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
+    CHECK(pGetRec(GetCurrentProcess(), &cb, &prm, &ping, &fl) == S_FALSE);
 
     /* FreeResource is obsolete: FALSE whatever it is given */
     HMODULE k = GetModuleHandleA("kernel32.dll");
@@ -5371,11 +5404,18 @@ static void test_core_299(void)
     ACTCTX_SECTION_KEYED_DATA kd; memset(&kd, 0, sizeof kd); kd.cbSize = sizeof kd;
     GUID g = { 0x12345678 };
     SetLastError(0); CHECK(!FindActCtxSectionGuid(0, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, &kd) && GetLastError() == ERROR_SXS_KEY_NOT_FOUND);
+    SetLastError(0); CHECK(!FindActCtxSectionGuid(FIND_ACTCTX_SECTION_KEY_RETURN_FLAGS, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, &kd) && GetLastError() == ERROR_SXS_KEY_NOT_FOUND);
     SetLastError(0); CHECK(!FindActCtxSectionGuid(0, NULL, 99, &g, &kd) && GetLastError() == ERROR_SXS_SECTION_NOT_FOUND);
     SetLastError(0); CHECK(!FindActCtxSectionStringW(0, NULL, 99, L"x.dll", &kd) && GetLastError() == ERROR_SXS_SECTION_NOT_FOUND);   /* (bug: 14001) */
     SetLastError(0); CHECK(!FindActCtxSectionGuid(0, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, NULL, &kd) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0); CHECK(!FindActCtxSectionGuid(0, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0); CHECK(!FindActCtxSectionGuid(0x80, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, &kd) && GetLastError() == ERROR_INVALID_PARAMETER);
+    {
+        BYTE ukd[sizeof kd + 4]; memcpy(ukd + 1, &kd, sizeof kd);
+        SetLastError(0); CHECK(!FindActCtxSectionGuid(0, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, (PACTCTX_SECTION_KEYED_DATA)(ukd + 1)) && GetLastError() == ERROR_SXS_KEY_NOT_FOUND);
+        SetLastError(0); CHECK(!FindActCtxSectionGuid(0, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, (const GUID *)(ULONG_PTR)0x1000, &kd) && GetLastError() == ERROR_NOACCESS);
+        SetLastError(0); CHECK(!FindActCtxSectionGuid(0, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, (PACTCTX_SECTION_KEYED_DATA)(ULONG_PTR)0x1000) && GetLastError() == ERROR_NOACCESS);
+    }
     kd.cbSize = 4;
     SetLastError(0); CHECK(!FindActCtxSectionGuid(0, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &g, &kd) && GetLastError() == ERROR_INVALID_PARAMETER);
 }

@@ -27,8 +27,8 @@
 
 namespace {
 constexpr DWORD ERROR_NO_MORE_FILES_ = 18, ERROR_FILENAME_EXCED_RANGE_ = 206, ERROR_MORE_DATA_ = 234, ERROR_INVALID_NAME_ = 123,
-    ERROR_FILE_NOT_FOUND_ = 2, ERROR_INSUFFICIENT_BUFFER_ = 122, ERROR_INVALID_PARAMETER_ = 87, ERROR_INVALID_HANDLE_ = 6,
-    ERROR_PRIVILEGE_NOT_HELD_ = 1314;
+    ERROR_FILE_NOT_FOUND_ = 2, ERROR_PATH_NOT_FOUND_ = 3, ERROR_INSUFFICIENT_BUFFER_ = 122, ERROR_INVALID_PARAMETER_ = 87,
+    ERROR_INVALID_HANDLE_ = 6, ERROR_NOACCESS_ = 998, ERROR_PRIVILEGE_NOT_HELD_ = 1314;
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 /* the drives, in order (GetLogicalDrives) */
 std::string drives()
@@ -454,7 +454,8 @@ static WINAPI DWORD tt_GetFinalPathNameByHandleW(HANDLE h, WCHAR *buf, DWORD n, 
     WCHAR *w = tt_u2w(p.c_str(), -1);
     DWORD l = (DWORD)tt_wcslen(w);
     if (l >= n || !buf) { free(w); if ((flags & 7) == 1) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return l + 1; }
-    memcpy(buf, w, (l + 1) * sizeof(WCHAR));
+    if (!tt_mem_writable(buf, ((size_t)l + 1) * sizeof(WCHAR))) { free(w); tt_set_last_error(ERROR_NOACCESS_); return 0; }
+    memcpy(buf, w, ((size_t)l + 1) * sizeof(WCHAR));
     free(w);
     return l;
 }
@@ -468,6 +469,7 @@ static WINAPI DWORD tt_GetFinalPathNameByHandleA(HANDLE h, char *buf, DWORD n, D
     int need = w2m(0 /* CP_ACP */, 0, w, -1, nullptr, 0, nullptr, nullptr);   /* with the terminator */
     if (need <= 0) { free(w); return 0; }
     if ((DWORD)need > n || !buf) { free(w); if ((flags & 7) == 1) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return (DWORD)need; }
+    if (!tt_mem_writable(buf, (size_t)need)) { free(w); tt_set_last_error(ERROR_NOACCESS_); return 0; }
     w2m(0, 0, w, -1, buf, need, nullptr, nullptr);
     free(w);
     return (DWORD)need - 1;
@@ -574,19 +576,24 @@ void find_inode(const std::string &root, dev_t dev, ino_t ino, size_t max, std::
 static WINAPI HANDLE tt_OpenFileById(HANDLE hint, const void *id, DWORD acc, DWORD share, void *sa, DWORD flags)
 {
     if (!id) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return INVALID_HANDLE_VALUE; }
-    DWORD type; ULONGLONG lo, hi;   /* FILE_ID_DESCRIPTOR { DWORD dwSize; FILE_ID_TYPE Type; union at 8 } (unaligned: memcpy) */
+    if (!tt_mem_readable(id, 4)) { tt_set_last_error(ERROR_NOACCESS_); return INVALID_HANDLE_VALUE; }
+    DWORD sz = 0, type = 0; ULONGLONG lo = 0, hi = 0;   /* FILE_ID_DESCRIPTOR { DWORD dwSize; FILE_ID_TYPE Type; union at 8 } (24 B on x64 & i386; unaligned: memcpy) */
+    memcpy(&sz, id, 4);
+    if (sz < 24) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return INVALID_HANDLE_VALUE; }
+    if (!tt_mem_readable(id, 24)) { tt_set_last_error(ERROR_NOACCESS_); return INVALID_HANDLE_VALUE; }
     memcpy(&type, (const BYTE *)id + 4, 4); memcpy(&lo, (const BYTE *)id + 8, 8); memcpy(&hi, (const BYTE *)id + 16, 8);
     if (type > 2 /* ExtendedFileIdType */) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return INVALID_HANDLE_VALUE; }
     tt::Ref o = data_file(hint);
     struct stat hs;
     if (!o || fstat(o->u.file.fd, &hs)) { tt_set_last_error(ERROR_INVALID_HANDLE_); return INVALID_HANDLE_VALUE; }
     if (type == 1 /* ObjectIdType */) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return INVALID_HANDLE_VALUE; }
-    if ((type == 2 && hi) || (ino_t)lo != lo) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return INVALID_HANDLE_VALUE; }
+    if ((type == 2 && hi) || !lo || (ino_t)lo != lo) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return INVALID_HANDLE_VALUE; }
     std::string hp = current_unix_path(o.get());
     std::vector<std::string> found;
-    if (hs.st_ino == lo) found.push_back(hp);
+    if (hs.st_ino == (ino_t)lo && hs.st_nlink > 0 && !hp.empty()) found.push_back(hp);
     else if (!hp.empty()) {
         if (S_ISDIR(hs.st_mode)) find_inode(hp, hs.st_dev, (ino_t)lo, 1, &found);
+        else if (size_t sl = hp.rfind('/'); sl && sl != std::string::npos) find_inode(hp.substr(0, sl), hs.st_dev, (ino_t)lo, 1, &found);
         std::string root = volume_root(hp.c_str());
         if (found.empty() && !root.empty()) find_inode(root, hs.st_dev, (ino_t)lo, 1, &found);
     }
@@ -617,13 +624,17 @@ static WINAPI HANDLE tt_OpenFileById(HANDLE hint, const void *id, DWORD acc, DWO
 namespace {
 bool take_link_name(char *list, DWORD *len, WCHAR *name)
 {
+    if (!tt_mem_writable(len, sizeof *len)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+    DWORD avail = 0;
+    memcpy(&avail, len, sizeof avail);
     WCHAR *w = tt_u2w(list, -1);
     if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return false; }
     DWORD need = (DWORD)tt_wcslen(w) + 1;
-    if (*len < need || !name) { free(w); *len = need; tt_set_last_error(ERROR_MORE_DATA_); return false; }
-    memcpy(name, w, need * sizeof(WCHAR));
+    if (avail < need || !name) { free(w); memcpy(len, &need, sizeof need); tt_set_last_error(ERROR_MORE_DATA_); return false; }
+    if (!tt_mem_writable(name, (size_t)need * sizeof(WCHAR))) { free(w); tt_set_last_error(ERROR_NOACCESS_); return false; }
+    memcpy(name, w, (size_t)need * sizeof(WCHAR));
     free(w);
-    *len = need;
+    memcpy(len, &need, sizeof need);
     size_t l = strlen(list) + 1, rest = l;
     while (list[rest]) rest += strlen(list + rest) + 1;
     memmove(list, list + l, rest + 1 - l);
@@ -633,6 +644,10 @@ bool take_link_name(char *list, DWORD *len, WCHAR *name)
 static WINAPI HANDLE tt_FindFirstFileNameW(const WCHAR *f, DWORD flags, DWORD *len, WCHAR *name)
 {
     if (flags || !f || !len) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return INVALID_HANDLE_VALUE; }
+    if (!tt_mem_readable(f, sizeof(WCHAR)) || !tt_mem_writable(len, sizeof *len)) { tt_set_last_error(ERROR_NOACCESS_); return INVALID_HANDLE_VALUE; }
+    WCHAR first_ch = 0;
+    memcpy(&first_ch, f, sizeof first_ch);
+    if (!first_ch) { tt_set_last_error(ERROR_PATH_NOT_FOUND_); return INVALID_HANDLE_VALUE; }
     char *u = tt_win_to_unix(tt::U8(f));
     struct stat st;
     if (!u || stat(u, &st)) { DWORD e = u ? tt_path_error(u, errno) : ERROR_NOT_ENOUGH_MEMORY_; free(u); tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
@@ -665,6 +680,7 @@ static WINAPI BOOL tt_FindNextFileNameW(HANDLE h, DWORD *len, WCHAR *name)
     tt::Ref o = tt::handle(h, TT_OBJ_FIND);
     if (!o || o->u.find.dirpath || !o->u.find.pattern) { tt_set_last_error(ERROR_INVALID_HANDLE_); return FALSE; }
     if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!tt_mem_writable(len, sizeof *len)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     if (!o->u.find.pattern[0]) { tt_set_last_error(ERROR_HANDLE_EOF_); return FALSE; }
     return take_link_name(o->u.find.pattern, len, name);
 }

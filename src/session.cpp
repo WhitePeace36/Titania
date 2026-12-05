@@ -608,21 +608,30 @@ static WINAPI HRESULT tt_UnregisterApplicationRestart(void)
 }
 static WINAPI HRESULT tt_GetApplicationRestartSettings(HANDLE process, WCHAR *cmd, DWORD *size, DWORD *flags)
 {
-    if (!size) return (HRESULT)0x80070057;   /* E_INVALIDARG */
+    if (!process || !size) return (HRESULT)0x80070057;   /* E_INVALIDARG */
+    if (!tt_mem_writable(size, sizeof *size) || (flags && !tt_mem_writable(flags, sizeof *flags)))
+        return (HRESULT)0x800703E6;   /* HRESULT_FROM_WIN32(ERROR_NOACCESS) */
     typedef DWORD (WINAPI *gpi_t)(HANDLE);
     DWORD pid = ((gpi_t)tt_builtin_lookup("kernel32", "GetProcessId"))(process);
     if (!pid) return (HRESULT)0x80070006;    /* HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE) */
     if (pid != ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentProcessId"))())
         return (HRESULT)0x80070490;          /* another process's registration: not visible here (ERROR_NOT_FOUND) */
+    DWORD avail = 0;
+    memcpy(&avail, size, sizeof avail);
     pthread_mutex_lock(&restart_lock);
     HRESULT hr = 0;
     if (!restart_registered) hr = (HRESULT)0x80070490;   /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
     else {
         DWORD need = (DWORD)restart_cmd.size();
-        if (cmd && *size < need) hr = (HRESULT)0x8007007A;   /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
-        else if (cmd) memcpy(cmd, restart_cmd.data(), need * sizeof(WCHAR));
-        *size = need;
-        if (flags) *flags = restart_flags;
+        if (cmd && avail < need) hr = (HRESULT)0x8007007A;   /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
+        else if (cmd) {
+            if (!tt_mem_writable(cmd, (size_t)need * sizeof(WCHAR))) hr = (HRESULT)0x800703E6;
+            else memcpy(cmd, restart_cmd.data(), (size_t)need * sizeof(WCHAR));
+        }
+        if (hr != (HRESULT)0x800703E6) {
+            memcpy(size, &need, sizeof need);
+            if (flags) memcpy(flags, &restart_flags, sizeof restart_flags);
+        }
     }
     pthread_mutex_unlock(&restart_lock);
     return hr;
@@ -650,20 +659,23 @@ static WINAPI HRESULT tt_UnregisterApplicationRecoveryCallback(void)
 }
 static WINAPI HRESULT tt_GetApplicationRecoveryCallback(HANDLE process, void **cb, void **param, DWORD *ping, DWORD *flags)
 {
-    if (!cb) return (HRESULT)0x80070057;   /* E_INVALIDARG */
+    if (!process || !cb) return (HRESULT)0x80070057;   /* E_INVALIDARG */
+    if (!tt_mem_writable(cb, sizeof *cb) || (param && !tt_mem_writable(param, sizeof *param)) ||
+        (ping && !tt_mem_writable(ping, sizeof *ping)) || (flags && !tt_mem_writable(flags, sizeof *flags)))
+        return (HRESULT)0x800703E6;   /* HRESULT_FROM_WIN32(ERROR_NOACCESS) */
     typedef DWORD (WINAPI *gpi_t)(HANDLE);
     DWORD pid = ((gpi_t)tt_builtin_lookup("kernel32", "GetProcessId"))(process);
     if (!pid) return (HRESULT)0x80070006;    /* HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE) */
     if (pid != ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentProcessId"))())
-        return (HRESULT)0x80070490;          /* another process's registration: not visible here (ERROR_NOT_FOUND) */
+        return 1 /* S_FALSE */;              /* another process's registration: not visible here */
     pthread_mutex_lock(&restart_lock);
     auto r = recovery;
     pthread_mutex_unlock(&restart_lock);
-    if (!r.cb) return (HRESULT)0x80070490;
-    *cb = r.cb;
-    if (param) *param = r.param;
-    if (ping) *ping = r.ping;
-    if (flags) *flags = r.flags;
+    if (!r.cb) return 1 /* S_FALSE */;       /* not registered: S_FALSE, as Windows documents */
+    memcpy(cb, &r.cb, sizeof r.cb);
+    if (param) memcpy(param, &r.param, sizeof r.param);
+    if (ping) memcpy(ping, &r.ping, sizeof r.ping);
+    if (flags) memcpy(flags, &r.flags, sizeof r.flags);
     return 0;
 }
 

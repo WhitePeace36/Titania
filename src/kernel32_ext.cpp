@@ -1459,23 +1459,27 @@ static WINAPI BOOL tt_GetNumaProcessorNodeEx(PROCESSOR_NUMBER_ *p, USHORT *node)
 static WINAPI BOOL tt_GetNumaNodeProcessorMask(UCHAR node, ULONGLONG *mask)
 {
     if (!mask) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (node) { *mask = 0; return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }
-    *mask = all_cpus_mask();
-    return TRUE;
+    if (!tt_mem_writable(mask, sizeof *mask)) return set_error_ret(ERROR_NOACCESS, FALSE);
+    ULONGLONG v = node ? 0 : all_cpus_mask();
+    memcpy(mask, &v, sizeof v);
+    return node ? set_error_ret(ERROR_INVALID_PARAMETER, FALSE) : TRUE;
 }
 static WINAPI BOOL tt_GetNumaNodeProcessorMaskEx(USHORT node, GROUP_AFFINITY_ *ga)
 {
     if (!ga) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    memset(ga, 0, sizeof *ga);
-    if (node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    ga->Mask = (ULONG_PTR)all_cpus_mask();
-    return TRUE;
+    if (!tt_mem_writable(ga, sizeof *ga)) return set_error_ret(ERROR_NOACCESS, FALSE);
+    GROUP_AFFINITY_ v = {};
+    if (!node) v.Mask = (ULONG_PTR)all_cpus_mask();
+    memcpy(ga, &v, sizeof v);
+    return node ? set_error_ret(ERROR_INVALID_PARAMETER, FALSE) : TRUE;
 }
 static WINAPI BOOL tt_GetNumaAvailableMemoryNodeEx(USHORT node, ULONGLONG *bytes)
 {
     if (!bytes || node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!tt_mem_writable(bytes, sizeof *bytes)) return set_error_ret(ERROR_NOACCESS, FALSE);
     tt_mem mem; tt_mem_snapshot(&mem);   /* the one node's: GlobalMemoryStatusEx's ullAvailPhys (bug: sysinfo's MemFree) */
-    *bytes = mem.avail;
+    ULONGLONG v = mem.avail;
+    memcpy(bytes, &v, sizeof v);
     return TRUE;
 }
 static WINAPI BOOL tt_GetNumaAvailableMemoryNode(UCHAR node, ULONGLONG *bytes) { return tt_GetNumaAvailableMemoryNodeEx(node, bytes); }
@@ -1485,14 +1489,16 @@ static WINAPI BOOL tt_GetNumaAvailableMemoryNode(UCHAR node, ULONGLONG *bytes) {
 static BOOL numa_map(int cls, void *map, ULONG len, ULONG *ret)
 {
     if (!ret) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    *ret = 0;
+    if (!tt_mem_writable(ret, sizeof *ret)) return set_error_ret(ERROR_NOACCESS, FALSE);
+    ULONG zero = 0;
+    memcpy(ret, &zero, sizeof zero);
     if (len < sizeof(ULONG)) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
     typedef LONG (WINAPI *qsi_t)(int, void *, ULONG, ULONG *);
     typedef ULONG (WINAPI *conv_t)(LONG);
     ULONG n = 0;
     LONG st = ((qsi_t)tt_builtin_lookup("ntdll", "NtQuerySystemInformation"))(cls, map, len, &n);
     if (st) return set_error_ret(((conv_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError"))(st), FALSE);
-    *ret = n;
+    memcpy(ret, &n, sizeof n);
     return TRUE;
 }
 static WINAPI BOOL tt_GetNumaProcessorMap(void *map, ULONG len, ULONG *ret) { return numa_map(55 /* SystemNumaProcessorMap */, map, len, ret); }
@@ -2240,23 +2246,26 @@ static WINAPI LONG tt_DeriveAppContainerSidFromAppContainerName(const WCHAR *nam
 
 /* ------------------------------------------------------------------ memory reuse hints, power status */
 
-static WINAPI DWORD tt_DiscardVirtualMemory(void *addr, SIZE_T size)
-{
-    uintptr_t a = (uintptr_t)addr;
-    if (a & 4095) return ERROR_INVALID_PARAMETER;
-    madvise(addr, (size + 4095) & ~(SIZE_T)4095, MADV_DONTNEED);   /* contents become zero, as Windows allows */
-    return 0;
-}
-/* Offer/ReclaimVirtualMemory: offered memory may be discarded on Windows; keeping it is always valid, so Reclaim
- * never reports loss (ERROR_BUSY). The range must be page-aligned, not empty and committed private memory, the
- * priority VmOfferPriorityVeryLow (1) to Normal (4), else ERROR_INVALID_PARAMETER (bug: anything succeeded). */
-static DWORD offer_range_check(const void *addr, SIZE_T size)
+/* Offer/Reclaim/DiscardVirtualMemory: offered memory may be discarded on Windows; keeping it is always valid, so
+ * Reclaim never reports loss (ERROR_BUSY). The range must be page-aligned, not empty and committed private memory
+ * (and writable without PAGE_GUARD for Discard, so read-only/guard pages are not zeroed); Offer's priority is
+ * VmOfferPriorityVeryLow (1) to Normal (4), else ERROR_INVALID_PARAMETER (bug: anything succeeded). */
+static DWORD offer_range_check(const void *addr, SIZE_T size, bool need_rw = false)
 {
     uintptr_t a = (uintptr_t)addr, end = a + size;
     if ((a & 4095) || !size || (size & 4095) || end < a) return ERROR_INVALID_PARAMETER;
-    for (vm_region g; a < end; a = g.end)
+    for (vm_region g; a < end; a = g.end) {
         if (!query_region(0, a, g) || g.state != 0x1000 /* MEM_COMMIT */ || g.type != 0x20000 /* MEM_PRIVATE */ || g.end <= a)
             return ERROR_INVALID_PARAMETER;
+        if (need_rw && ((g.protect & 0x100 /* PAGE_GUARD */) || ((g.protect & 0xFF) != 0x04 /* PAGE_READWRITE */ && (g.protect & 0xFF) != 0x40 /* PAGE_EXECUTE_READWRITE */)))
+            return ERROR_INVALID_PARAMETER;
+    }
+    return 0;
+}
+static WINAPI DWORD tt_DiscardVirtualMemory(void *addr, SIZE_T size)
+{
+    if (DWORD e = offer_range_check(addr, size, true)) return e;
+    madvise(addr, size, MADV_DONTNEED);   /* contents become zero, as Windows allows */
     return 0;
 }
 static WINAPI DWORD tt_OfferVirtualMemory(void *addr, SIZE_T size, int priority)

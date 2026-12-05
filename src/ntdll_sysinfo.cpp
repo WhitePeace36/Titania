@@ -386,22 +386,24 @@ void tt_commit_kb(unsigned long long *charge, unsigned long long *limit)
  * (only the highest node number below their size), the length returned says how far. */
 static NTSTATUS numa_info(bool memory, void *buf, ULONG len, ULONG *ret)
 {
-    if (ret) *ret = 0;
+    if (ret && !tt_mem_writable(ret, sizeof *ret)) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
+    ULONG zero = 0;
+    if (ret) memcpy(ret, &zero, sizeof zero);
     if (len < sizeof(ULONG)) return ST_INFO_LENGTH_MISMATCH;
-    if (!buf) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
-    struct { ULONG_PTR mask; WORD group, reserved[3]; } ga = {};
+    struct ga_t { ULONG_PTR mask; WORD group, reserved[3]; } ga = {};
+    static_assert(sizeof(ga_t) == (TT_64 ? 16 : 12), "GROUP_AFFINITY ABI size");
     unsigned long long avail = 0;
     const ULONG entry = memory ? (ULONG)sizeof avail : (ULONG)sizeof ga;
-    *(ULONG *)buf = 0;   /* HighestNodeNumber */
-    ULONG n = sizeof(ULONG);
-    if (len >= 8 + entry) {
+    ULONG n = len >= 8 + entry ? 8 + entry : (ULONG)sizeof(ULONG);
+    if (!buf || !tt_mem_writable(buf, n)) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
+    memcpy(buf, &zero, sizeof zero);   /* HighestNodeNumber */
+    if (n > sizeof(ULONG)) {
         if (memory) { tt_mem m; tt_mem_snapshot(&m); avail = m.avail; }
         else { int c = tt_ncpus(); ga.mask = c >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << c) - 1; }
-        ((ULONG *)buf)[1] = 0;
+        memcpy((char *)buf + 4, &zero, sizeof zero);   /* Reserved */
         memcpy((char *)buf + 8, memory ? (const void *)&avail : (const void *)&ga, entry);
-        n = 8 + entry;
     }
-    if (ret) *ret = n;
+    if (ret) memcpy(ret, &n, sizeof n);
     return ST_SUCCESS;
 }
 

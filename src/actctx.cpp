@@ -763,17 +763,33 @@ static WINAPI BOOL tt_QueryActCtxSettingsW(DWORD flags, HANDLE h, LPCWSTR ns, LP
 typedef struct { ULONG cbSize, ulDataFormatVersion; void *lpData; ULONG ulLength; void *lpSectionGlobalData; ULONG ulSectionGlobalDataLength; void *lpSectionBase;
                  ULONG ulSectionTotalLength; HANDLE hActCtx; ULONG ulAssemblyRosterIndex; } KEYED_DATA;
 #define FIND_ACTCTX_SECTION_KEY_RETURN_HACTCTX 1
+#define FIND_ACTCTX_SECTION_KEY_RETURN_FLAGS 2
+#define FIND_ACTCTX_SECTION_KEY_RETURN_ASSEMBLY_METADATA 4
 /* what a DLL redirection entry of a shared assembly looks like (ACTIVATION_CONTEXT_DATA_DLL_REDIRECTION:
  * the path omits the assembly root, no path segments) */
 static const ULONG dll_redirection[5] = { 20, 2, 0, 0, 0 };
+
+/* validate flags and caller-supplied ACTCTX_SECTION_KEYED_DATA without assuming alignment or valid memory */
+static bool actctx_keyed_data_ok(DWORD flags, const void *ext, void *data, ULONG *out_size)
+{
+    if (!data || (flags & ~7u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    if (!tt_mem_readable(data, sizeof(ULONG)) || (ext && !tt_mem_readable(ext, 16))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return false; }
+    ULONG cb = 0;
+    memcpy(&cb, data, sizeof cb);
+    if (cb < offsetof(KEYED_DATA, hActCtx)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    if (!tt_mem_writable(data, cb < sizeof(KEYED_DATA) ? cb : sizeof(KEYED_DATA))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return false; }
+    *out_size = cb;
+    return true;
+}
 
 /* Section 2 (DLL redirection): a file name that an assembly of the active context (or of the
  * program's manifest) holds, or that the loader bound through a DLL's own manifest. The other
  * sections have no entries. */
 static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULONG id, LPCWSTR str, void *data)
 {
-    KEYED_DATA *kd = (KEYED_DATA *)data;
-    if (!str || !kd || kd->cbSize < offsetof(KEYED_DATA, hActCtx) || (flags & ~(DWORD)FIND_ACTCTX_SECTION_KEY_RETURN_HACTCTX)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    ULONG size = 0;
+    if (!str) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!actctx_keyed_data_ok(flags, ext, data, &size)) return FALSE;
     if (ext || id != 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */) { tt_set_last_error(id >= 1 && id <= 11 ? ERROR_SXS_KEY_NOT_FOUND : ERROR_SXS_SECTION_NOT_FOUND); return FALSE; }
     tt::U8 u(str);
     std::string lname = lower(u.c_str());
@@ -791,17 +807,17 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
     if (!found && bound_names().count(lname)) { found = true; roster = 2; }
     pthread_mutex_unlock(&sxs_lock);
     if (!found) { tt_set_last_error(ERROR_SXS_KEY_NOT_FOUND); return FALSE; }
-    ULONG size = kd->cbSize;
-    memset(kd, 0, size < sizeof *kd ? size : sizeof *kd);
-    kd->cbSize = size;
-    kd->ulDataFormatVersion = 1;
-    kd->lpData = (void *)dll_redirection; kd->ulLength = sizeof dll_redirection;
-    kd->lpSectionBase = (void *)dll_redirection; kd->ulSectionTotalLength = sizeof dll_redirection;
+    KEYED_DATA out = {};
+    out.cbSize = size;
+    out.ulDataFormatVersion = 1;
+    out.lpData = (void *)dll_redirection; out.ulLength = sizeof dll_redirection;
+    out.lpSectionBase = (void *)dll_redirection; out.ulSectionTotalLength = sizeof dll_redirection;
     if (size >= offsetof(KEYED_DATA, hActCtx) + sizeof(HANDLE) && (flags & FIND_ACTCTX_SECTION_KEY_RETURN_HACTCTX)) {
         if (owner) __atomic_add_fetch(&owner->refs, 1, __ATOMIC_ACQ_REL);   /* the frame holds one: safe; the caller releases this one */
-        kd->hActCtx = (HANDLE)owner;
+        out.hActCtx = (HANDLE)owner;
     }
-    if (size >= sizeof *kd) kd->ulAssemblyRosterIndex = roster;
+    if (size >= sizeof out) out.ulAssemblyRosterIndex = roster;
+    memcpy(data, &out, size < sizeof out ? size : sizeof out);
     return TRUE;
 }
 /* the string in the ANSI code page (bug: read as UTF-8) */
@@ -816,9 +832,10 @@ static WINAPI BOOL tt_FindActCtxSectionStringA(DWORD flags, const void *ext, ULO
  * elements are not read (registration-free COM). Arguments are checked as for FindActCtxSectionString. */
 static WINAPI BOOL tt_FindActCtxSectionGuid(DWORD flags, const void *ext, ULONG id, const void *guid, void *data)
 {
-    (void)ext;
-    KEYED_DATA *kd = (KEYED_DATA *)data;
-    if (!guid || !kd || kd->cbSize < offsetof(KEYED_DATA, hActCtx) || (flags & ~(DWORD)FIND_ACTCTX_SECTION_KEY_RETURN_HACTCTX)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    ULONG size = 0;
+    if (!guid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_readable(guid, 16)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (!actctx_keyed_data_ok(flags, ext, data, &size)) return FALSE;
     tt_set_last_error(id >= 1 && id <= 11 ? ERROR_SXS_KEY_NOT_FOUND : ERROR_SXS_SECTION_NOT_FOUND);
     return FALSE;
 }
