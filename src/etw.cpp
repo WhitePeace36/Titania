@@ -1,160 +1,36 @@
-/* etw.cpp: ETW providers (EventRegister, EventWrite, RegisterTraceGuids, the activity ID) and their ntdll Etw* names.
- * Titania keeps no trace sessions (security_access.cpp: the controllers and consumers), so no provider is ever
- * enabled: registration hands out real handles that are checked on every call, writes validate their arguments and
- * record nothing, EventEnabled/EventProviderEnabled answer FALSE and enable callbacks are never called. */
+/* etw.cpp: unified ETW engine (providers, sessions/controllers, consumers, security ACLs, legacy WMI data-blocks)
+ * exported across advapi32, sechost, wmi, and ntdll.
+ *
+ * Fast path: disabled providers do lock-free atomic tag + enable_count loads in EventEnabled / EventProviderEnabled /
+ * EventWrite*, keeping zero-overhead behavior when no session listens.
+ * Control plane: real in-process sessions (up to 64, matching Windows) with StartTrace/ControlTrace/QueryAllTraces,
+ * EnableTrace/Ex/Ex2 invoking registered provider callbacks OUTSIDE internal locks, EnumerateTraceGuids(Ex),
+ * TraceQueryInformation/TraceSetInformation, OpenTrace/ProcessTrace/CloseTrace real-time delivery, and
+ * EventAccessControl/Query/Remove security descriptors. */
 #include "titania.h"
 #include "com.h"
+#include "etw_int.h"
+#include "security_internal.h"
+#include <ctype.h>
+#include <deque>
 #include <pthread.h>
+#include <stdio.h>
 #include <string.h>
+#include <string>
+#include <sys/stat.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 #include <vector>
 
-/* ------------------------------------------------------------------ registrations
- * A REGHANDLE is the slot's tag (high 32 bits) and slot index + 1 (low): a handle stays invalid after
- * EventUnregister even when its slot is reused. Lock-free: register claims a free slot with a CAS, unregister
- * clears it with one, and the write paths only load it. */
-static const ULONG MAX_PROVIDERS = 2048;   /* Windows' per-process limit of registered providers */
-static uint32_t reg_tags[MAX_PROVIDERS];   /* 0: free */
-static uint32_t reg_next_tag;
-
-static bool reg_valid(ULONGLONG h)
-{
-    uint32_t idx = (uint32_t)h - 1, tag = (uint32_t)(h >> 32);
-    return idx < MAX_PROVIDERS && tag && __atomic_load_n(&reg_tags[idx], __ATOMIC_ACQUIRE) == tag;
-}
-static ULONG reg_add(ULONGLONG *h)
-{
-    uint32_t tag;
-    do tag = __atomic_add_fetch(&reg_next_tag, 1, __ATOMIC_RELAXED); while (!tag);
-    for (uint32_t i = 0; i < MAX_PROVIDERS; i++) {
-        uint32_t free_tag = 0;
-        if (__atomic_compare_exchange_n(&reg_tags[i], &free_tag, tag, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-            *h = (ULONGLONG)tag << 32 | (i + 1);
-            return ERROR_SUCCESS;
-        }
-    }
-    *h = 0;
-    return ERROR_NO_SYSTEM_RESOURCES;
-}
-static bool reg_remove(ULONGLONG h)
-{
-    uint32_t idx = (uint32_t)h - 1, tag = (uint32_t)(h >> 32);
-    return idx < MAX_PROVIDERS && tag && __atomic_compare_exchange_n(&reg_tags[idx], &tag, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
-}
-
-/* ------------------------------------------------------------------ manifest and TraceLogging providers */
-/* the enable callback would run here if a session had enabled the provider already; none can have */
-static WINAPI ULONG tt_EventRegister(const GUID *provider, void *callback, void *ctx, ULONGLONG *h)
-{
-    (void)callback; (void)ctx;
-    if (!provider || !h) return ERROR_INVALID_PARAMETER;
-    return reg_add(h);
-}
-static WINAPI ULONG tt_EventUnregister(ULONGLONG h) { return reg_remove(h) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE; }
-
-static const ULONG MAX_EVENT_DATA_DESCRIPTORS = 128;
-static ULONG write_check(ULONGLONG h, const void *desc, ULONG n, const void *data)
-{
-    if (!reg_valid(h)) return ERROR_INVALID_HANDLE;
-    if (!desc || n > MAX_EVENT_DATA_DESCRIPTORS || (n && !data)) return ERROR_INVALID_PARAMETER;
-    return ERROR_SUCCESS;   /* no session listens: nothing to record */
-}
-static WINAPI ULONG tt_EventWrite(ULONGLONG h, const void *desc, ULONG n, void *data) { return write_check(h, desc, n, data); }
-static WINAPI ULONG tt_EventWriteTransfer(ULONGLONG h, const void *desc, const GUID *activity, const GUID *related, ULONG n, void *data)
-{ (void)activity; (void)related; return write_check(h, desc, n, data); }
-static WINAPI ULONG tt_EventWriteEx(ULONGLONG h, const void *desc, ULONG64 filter, ULONG flags, const GUID *activity, const GUID *related, ULONG n, void *data)
-{ (void)filter; (void)flags; (void)activity; (void)related; return write_check(h, desc, n, data); }
-static WINAPI ULONG tt_EventWriteString(ULONGLONG h, UCHAR level, ULONGLONG keyword, const WCHAR *s)
-{
-    (void)level; (void)keyword;
-    if (!reg_valid(h)) return ERROR_INVALID_HANDLE;
-    return s ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
-}
-static WINAPI BOOLEAN tt_EventEnabled(ULONGLONG h, const void *desc) { (void)h; (void)desc; return FALSE; }
-static WINAPI BOOLEAN tt_EventProviderEnabled(ULONGLONG h, UCHAR level, ULONGLONG keyword) { (void)h; (void)level; (void)keyword; return FALSE; }
-
-/* EVENT_INFO_CLASS: EventProviderBinaryTrackInfo 0, EventProviderSetReserved1 1, EventProviderSetTraits 2,
- * EventProviderUseDescriptorType 3. Traits (TraceLogging's provider name and group) start with their UINT16
- * total size; UseDescriptorType takes a BOOLEAN. */
-static WINAPI ULONG tt_EventSetInformation(ULONGLONG h, int cls, void *info, ULONG len)
-{
-    if (!reg_valid(h)) return ERROR_INVALID_HANDLE;
-    switch (cls) {
-    case 0: return ERROR_SUCCESS;
-    case 2: {
-        if (!info || len < sizeof(uint16_t)) return ERROR_INVALID_PARAMETER;
-        uint16_t size; memcpy(&size, info, sizeof size);
-        return size < sizeof size || size > len ? ERROR_INVALID_PARAMETER : ERROR_SUCCESS;
-    }
-    case 3: return info && len >= sizeof(BOOLEAN) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
-    default: return ERROR_NOT_SUPPORTED;
-    }
-}
-
-/* ------------------------------------------------------------------ the thread's activity ID (TEB.ActivityId) */
-/* unique on the machine: a per-process random half and a counter */
-static void new_activity_id(GUID *id)
-{
-    static const uint64_t salt = [] { uint64_t s = 0; if (syscall(SYS_getrandom, &s, sizeof s, 0) != (long)sizeof s) s = (uint64_t)getpid() << 32 ^ (uintptr_t)&s; return s; }();
-    static uint64_t counter;
-    uint64_t n = __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED);
-    memcpy(id, &n, 8);
-    memcpy((BYTE *)id + 8, &salt, 8);
-}
-/* EVENT_ACTIVITY_CTRL_GET_ID 1, SET_ID 2, CREATE_ID 3, GET_SET_ID 4, CREATE_SET_ID 5 */
-static WINAPI ULONG tt_EventActivityIdControl(ULONG code, GUID *id)
-{
-    if (!id || code < 1 || code > 5) return ERROR_INVALID_PARAMETER;
-    BYTE *cur = tt_teb() + TEB_ActivityId;
-    GUID old; memcpy(&old, cur, sizeof old);
-    switch (code) {
-    case 1: memcpy(id, &old, sizeof old); break;
-    case 2: memcpy(cur, id, sizeof *id); break;
-    case 3: new_activity_id(id); break;
-    case 4: memcpy(cur, id, sizeof *id); memcpy(id, &old, sizeof old); break;
-    case 5: { GUID n; new_activity_id(&n); memcpy(cur, &n, sizeof n); memcpy(id, &old, sizeof old); break; }
-    }
-    return ERROR_SUCCESS;
-}
-
-/* ------------------------------------------------------------------ classic (MOF/WPP) providers
- * The registration shares the provider table. A session would pass its logger handle to the control callback
- * (GetTraceLoggerHandle); none does, so every logger handle is invalid. */
-struct trace_guid_reg_ { const GUID *guid; HANDLE reg; };   /* TRACE_GUID_REGISTRATION */
-static ULONG register_trace_guids(void *cb, const GUID *control, ULONG n, trace_guid_reg_ *regs, ULONG64 *h)
-{
-    if (!cb || !control || !h || (n && !regs)) return ERROR_INVALID_PARAMETER;
-    ULONG e = reg_add(h);
-    if (e) return e;
-    for (ULONG i = 0; i < n; i++) regs[i].reg = (HANDLE)(uintptr_t)*h;   /* opaque per-class handle */
-    return ERROR_SUCCESS;
-}
-static WINAPI ULONG tt_RegisterTraceGuidsW(void *cb, void *ctx, const GUID *g, ULONG n, trace_guid_reg_ *regs, const WCHAR *mof, const WCHAR *res, ULONG64 *h)
-{ (void)ctx; (void)mof; (void)res; return register_trace_guids(cb, g, n, regs, h); }
-static WINAPI ULONG tt_RegisterTraceGuidsA(void *cb, void *ctx, const GUID *g, ULONG n, trace_guid_reg_ *regs, const char *mof, const char *res, ULONG64 *h)
-{ (void)ctx; (void)mof; (void)res; return register_trace_guids(cb, g, n, regs, h); }
-static WINAPI ULONG tt_UnregisterTraceGuids(ULONG64 h)
-{
-    if (!h) return ERROR_INVALID_PARAMETER;
-    return reg_remove(h) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
-}
-static WINAPI ULONG tt_TraceEvent(ULONG64 logger, void *hdr) { (void)logger; return hdr ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER; }
-static WINAPI ULONG64 tt_GetTraceLoggerHandle(void *buf) { (void)buf; tt_set_last_error(ERROR_INVALID_HANDLE); return (ULONG64)-1; }
-static WINAPI ULONG tt_GetTraceEnableFlags(ULONG64 logger) { (void)logger; tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
-static WINAPI UCHAR tt_GetTraceEnableLevel(ULONG64 logger) { (void)logger; tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
-/* WPP's TraceMessage (varargs: cdecl) and TraceMessageVa (WMIAPI == stdcall: pops 24 bytes on x86;
- * mingw-w64's evntrace.h omits WMIAPI on TraceMessageVa, though libadvapi32.a/libntdll.a and Windows export @24) */
-static CDECL ULONG tt_TraceMessage(ULONG64 logger, ULONG flags, const GUID *g, USHORT num) { (void)logger; (void)flags; (void)g; (void)num; return ERROR_INVALID_HANDLE; }
-static WINAPI ULONG tt_TraceMessageVa(ULONG64 logger, ULONG flags, const GUID *g, USHORT num, void *args) { (void)logger; (void)flags; (void)g; (void)num; (void)args; return ERROR_INVALID_HANDLE; }
-
-/* ------------------------------------------------------------------ ETW instance IDs & consumer callbacks */
-
-#ifndef ERROR_WMI_GUID_NOT_FOUND
-#define ERROR_WMI_GUID_NOT_FOUND 4200
+#ifndef ERROR_FILE_NOT_FOUND
+#define ERROR_FILE_NOT_FOUND 2
 #endif
-#ifndef ERROR_WMI_INSTANCE_NOT_FOUND
-#define ERROR_WMI_INSTANCE_NOT_FOUND 4201
+#ifndef ERROR_BAD_LENGTH
+#define ERROR_BAD_LENGTH 24
+#endif
+#ifndef ERROR_NOT_SUPPORTED
+#define ERROR_NOT_SUPPORTED 50
 #endif
 #ifndef ERROR_CALL_NOT_IMPLEMENTED
 #define ERROR_CALL_NOT_IMPLEMENTED 120
@@ -162,8 +38,1800 @@ static WINAPI ULONG tt_TraceMessageVa(ULONG64 logger, ULONG flags, const GUID *g
 #ifndef ERROR_INSUFFICIENT_BUFFER
 #define ERROR_INSUFFICIENT_BUFFER 122
 #endif
+#ifndef ERROR_ALREADY_EXISTS
+#define ERROR_ALREADY_EXISTS 183
+#endif
+#ifndef ERROR_MORE_DATA
+#define ERROR_MORE_DATA 234
+#endif
+#ifndef ERROR_CANCELLED
+#define ERROR_CANCELLED 1223
+#endif
+#ifndef ERROR_WMI_GUID_NOT_FOUND
+#define ERROR_WMI_GUID_NOT_FOUND 4200
+#endif
+#ifndef ERROR_WMI_INSTANCE_NOT_FOUND
+#define ERROR_WMI_INSTANCE_NOT_FOUND 4201
+#endif
 
+namespace {
+
+/* ------------------------------------------------------------------ Windows ABI structs (x64 & i386 pinned) */
+
+struct etw_wnode_header {
+    ULONG BufferSize;
+    ULONG ProviderId;
+    alignas(8) ULONG64 HistoricalContext;
+    alignas(8) LONGLONG TimeStamp;
+    GUID Guid;
+    ULONG ClientContext;
+    ULONG Flags;
+};
+static_assert(sizeof(etw_wnode_header) == 48 && alignof(etw_wnode_header) == 8, "WNODE_HEADER");
+
+struct etw_trace_properties {
+    etw_wnode_header Wnode;
+    ULONG BufferSize;
+    ULONG MinimumBuffers;
+    ULONG MaximumBuffers;
+    ULONG MaximumFileSize;
+    ULONG LogFileMode;
+    ULONG FlushTimer;
+    ULONG EnableFlags;
+    LONG AgeLimit;
+    ULONG NumberOfBuffers;
+    ULONG FreeBuffers;
+    ULONG EventsLost;
+    ULONG BuffersWritten;
+    ULONG LogBuffersLost;
+    ULONG RealTimeBuffersLost;
+    HANDLE LoggerThreadId;
+    ULONG LogFileNameOffset;
+    ULONG LoggerNameOffset;
+};
+static_assert(sizeof(etw_trace_properties) == 120 && alignof(etw_trace_properties) == 8, "EVENT_TRACE_PROPERTIES");
+static_assert(offsetof(etw_trace_properties, LoggerThreadId) == 104, "EVENT_TRACE_PROPERTIES.LoggerThreadId");
+static_assert(offsetof(etw_trace_properties, LogFileNameOffset) == (TT_64 ? 112 : 108), "EVENT_TRACE_PROPERTIES.LogFileNameOffset");
+static_assert(offsetof(etw_trace_properties, LoggerNameOffset) == (TT_64 ? 116 : 112), "EVENT_TRACE_PROPERTIES.LoggerNameOffset");
+
+struct etw_event_descriptor {
+    USHORT Id;
+    UCHAR Version;
+    UCHAR Channel;
+    UCHAR Level;
+    UCHAR Opcode;
+    USHORT Task;
+    alignas(8) ULONGLONG Keyword;
+};
+static_assert(sizeof(etw_event_descriptor) == 16 && offsetof(etw_event_descriptor, Keyword) == 8, "EVENT_DESCRIPTOR");
+
+struct etw_event_data_descriptor {
+    alignas(8) ULONGLONG Ptr;
+    ULONG Size;
+    ULONG Reserved;
+};
+static_assert(sizeof(etw_event_data_descriptor) == 16, "EVENT_DATA_DESCRIPTOR");
+
+struct etw_event_filter_descriptor {
+    alignas(8) ULONGLONG Ptr;
+    ULONG Size;
+    ULONG Type;
+};
+static_assert(sizeof(etw_event_filter_descriptor) == 16, "EVENT_FILTER_DESCRIPTOR");
+
+struct etw_enable_trace_params_v1 {
+    ULONG Version;
+    ULONG EnableProperty;
+    ULONG ControlFlags;
+    GUID SourceId;
+    etw_event_filter_descriptor *EnableFilterDesc;
+};
+struct etw_enable_trace_params {
+    ULONG Version;
+    ULONG EnableProperty;
+    ULONG ControlFlags;
+    GUID SourceId;
+    etw_event_filter_descriptor *EnableFilterDesc;
+    ULONG FilterDescCount;
+};
+static_assert(sizeof(etw_enable_trace_params_v1) == (TT_64 ? 40 : 32), "ENABLE_TRACE_PARAMETERS_V1");
+static_assert(sizeof(etw_enable_trace_params) == (TT_64 ? 48 : 36), "ENABLE_TRACE_PARAMETERS");
+
+struct etw_buffer_context {
+    UCHAR ProcessorNumber;
+    UCHAR Alignment;
+    USHORT LoggerId;
+};
+static_assert(sizeof(etw_buffer_context) == 4, "ETW_BUFFER_CONTEXT");
+
+struct etw_event_header {
+    USHORT Size;
+    USHORT HeaderType;
+    USHORT Flags;
+    USHORT EventProperty;
+    ULONG ThreadId;
+    ULONG ProcessId;
+    alignas(8) LONGLONG TimeStamp;
+    GUID ProviderId;
+    etw_event_descriptor EventDescriptor;
+    alignas(8) ULONG64 ProcessorTime;
+    GUID ActivityId;
+};
+static_assert(sizeof(etw_event_header) == 80 && alignof(etw_event_header) == 8, "EVENT_HEADER");
+
+struct etw_event_record {
+    etw_event_header EventHeader;
+    etw_buffer_context BufferContext;
+    USHORT ExtendedDataCount;
+    USHORT UserDataLength;
+    void *ExtendedData;
+    void *UserData;
+    void *UserContext;
+};
+static_assert(sizeof(etw_event_record) == (TT_64 ? 112 : 104) && alignof(etw_event_record) == 8, "EVENT_RECORD");
+
+struct etw_event_trace_header {
+    USHORT Size;
+    USHORT FieldTypeFlags;
+    ULONG Version;
+    ULONG ThreadId;
+    ULONG ProcessId;
+    alignas(8) LONGLONG TimeStamp;
+    GUID Guid;
+    alignas(8) ULONG64 ProcessorTime;
+};
+static_assert(sizeof(etw_event_trace_header) == 48, "EVENT_TRACE_HEADER");
+
+struct etw_event_trace {
+    etw_event_trace_header Header;
+    ULONG InstanceId;
+    ULONG ParentInstanceId;
+    GUID ParentGuid;
+    void *MofData;
+    ULONG MofLength;
+    ULONG ClientContext;
+};
+static_assert(sizeof(etw_event_trace) == 88, "EVENT_TRACE");
+
+struct etw_tz_info {
+    LONG Bias;
+    WCHAR StandardName[32];
+    WORD StandardDate[8];
+    LONG StandardBias;
+    WCHAR DaylightName[32];
+    WORD DaylightDate[8];
+    LONG DaylightBias;
+};
+static_assert(sizeof(etw_tz_info) == 172, "TIME_ZONE_INFORMATION");
+
+struct etw_trace_logfile_header {
+    ULONG BufferSize;
+    ULONG Version;
+    ULONG ProviderVersion;
+    ULONG NumberOfProcessors;
+    alignas(8) LONGLONG EndTime;
+    ULONG TimerResolution;
+    ULONG MaximumFileSize;
+    ULONG LogFileMode;
+    ULONG BuffersWritten;
+    ULONG StartBuffers;
+    ULONG PointerSize;
+    ULONG EventsLost;
+    ULONG CpuSpeedInMHz;
+    void *LoggerName;
+    void *LogFileName;
+    etw_tz_info TimeZone;
+    alignas(8) LONGLONG BootTime;
+    alignas(8) LONGLONG PerfFreq;
+    alignas(8) LONGLONG StartTime;
+    ULONG ReservedFlags;
+    ULONG BuffersLost;
+};
+static_assert(sizeof(etw_trace_logfile_header) == (TT_64 ? 280 : 272), "TRACE_LOGFILE_HEADER");
+
+struct etw_trace_logfile {
+    void *LogFileName;
+    void *LoggerName;
+    alignas(8) LONGLONG CurrentTime;
+    ULONG BuffersRead;
+    ULONG ProcessTraceMode;
+    etw_event_trace CurrentEvent;
+    etw_trace_logfile_header LogfileHeader;
+    void *BufferCallback;
+    ULONG BufferSize;
+    ULONG Filled;
+    ULONG EventsLost;
+    void *EventCallback;   /* union with EventRecordCallback */
+    ULONG IsKernelTrace;
+    void *Context;
+};
+static_assert(sizeof(etw_trace_logfile) == (TT_64 ? 448 : 416), "EVENT_TRACE_LOGFILE");
+static_assert(offsetof(etw_trace_logfile, BufferCallback) == (TT_64 ? 400 : 384), "EVENT_TRACE_LOGFILE.BufferCallback");
+static_assert(offsetof(etw_trace_logfile, EventCallback) == (TT_64 ? 424 : 400), "EVENT_TRACE_LOGFILE.EventCallback");
+static_assert(offsetof(etw_trace_logfile, Context) == (TT_64 ? 440 : 408), "EVENT_TRACE_LOGFILE.Context");
+
+struct etw_trace_guid_properties {
+    GUID Guid;
+    ULONG GuidType;
+    ULONG LoggerId;
+    ULONG EnableLevel;
+    ULONG EnableFlags;
+    BOOLEAN IsEnable;
+};
+static_assert(sizeof(etw_trace_guid_properties) == 36, "TRACE_GUID_PROPERTIES");
+
+struct etw_trace_guid_info {
+    ULONG InstanceCount;
+    ULONG Reserved;
+};
+static_assert(sizeof(etw_trace_guid_info) == 8, "TRACE_GUID_INFO");
+
+struct etw_trace_provider_instance_info {
+    ULONG NextOffset;
+    ULONG EnableCount;
+    ULONG Pid;
+    ULONG Flags;
+};
+static_assert(sizeof(etw_trace_provider_instance_info) == 16, "TRACE_PROVIDER_INSTANCE_INFO");
+
+struct etw_trace_enable_info {
+    ULONG IsEnabled;
+    UCHAR Level;
+    UCHAR Reserved1;
+    USHORT LoggerId;
+    ULONG EnableProperty;
+    ULONG Reserved2;
+    alignas(8) ULONGLONG MatchAnyKeyword;
+    alignas(8) ULONGLONG MatchAllKeyword;
+};
+static_assert(sizeof(etw_trace_enable_info) == 32 && offsetof(etw_trace_enable_info, MatchAnyKeyword) == 16, "TRACE_ENABLE_INFO");
+
+struct etw_trace_partition_info {
+    GUID PartitionId;
+    GUID ParentId;
+    alignas(8) LONGLONG QpcOffsetFromRoot;
+    ULONG PartitionType;
+};
+static_assert(sizeof(etw_trace_partition_info) == 48, "ETW_TRACE_PARTITION_INFORMATION");
+
+struct trace_guid_reg_ { const GUID *guid; HANDLE reg; };
 struct event_instance_info_ { HANDLE reg; ULONG id; };
+struct wmi_guid_info_ { ULONG size; BOOLEAN expensive; BOOLEAN event_only; };
+
+typedef void (WINAPI *etw_enable_cb_t)(const GUID *SourceId, ULONG IsEnabled, UCHAR Level, ULONGLONG MatchAnyKeyword,
+                                       ULONGLONG MatchAllKeyword, etw_event_filter_descriptor *FilterData, void *Context);
+typedef ULONG (WINAPI *etw_wmi_request_t)(ULONG RequestCode, void *RequestContext, ULONG *BufferSize, void *Buffer);
+typedef ULONG (WINAPI *etw_buffer_cb_t)(etw_trace_logfile *Logfile);
+typedef void (WINAPI *etw_event_cb_t)(etw_event_trace *pEvent);
+typedef void (WINAPI *etw_record_cb_t)(etw_event_record *EventRecord);
+struct etw_filetime { DWORD dwLowDateTime, dwHighDateTime; };
+
+constexpr ULONG ETP_SIZE = sizeof(etw_trace_properties);
+constexpr ULONG MAX_PROVIDERS = 2048;
+constexpr ULONG MAX_SESSIONS = 64;
+constexpr ULONG MAX_CONSUMERS = 64;
+constexpr ULONG MAX_EVENT_DATA_DESCRIPTORS = 128;
+constexpr size_t MAX_BUFFERED_EVENTS = 4096;
+constexpr ULONG64 INVALID_PROCESSTRACE = ~0ull;
+
+constexpr ULONG ETW_REAL_TIME_MODE = 0x00000100;
+constexpr ULONG ETW_PROC_REAL_TIME = 0x00000100;
+constexpr ULONG ETW_PROC_EVENT_RECORD = 0x10000000;
+constexpr ULONG ETW_WNODE_TRACED_GUID = 0x00020000;
+constexpr USHORT ETW_HDR_FLAG_STRING_ONLY = 0x0004;
+constexpr USHORT ETW_HDR_FLAG_32BIT = 0x0020;
+constexpr USHORT ETW_HDR_FLAG_64BIT = 0x0040;
+constexpr ULONG ETW_PROVIDER_FLAG_LEGACY = 0x00000001;
+constexpr ULONG ETW_CTRL_DISABLE = 0;
+constexpr ULONG ETW_CTRL_ENABLE = 1;
+constexpr ULONG ETW_CTRL_CAPTURE_STATE = 2;
+constexpr ULONG WMI_REQ_ENABLE_EVENTS = 4;
+constexpr ULONG WMI_REQ_DISABLE_EVENTS = 5;
+constexpr ULONG WMI_REQ_CAPTURE_STATE = 10;
+
+/* ------------------------------------------------------------------ helpers */
+
+static inline bool guid_is_zero(const GUID &g)
+{
+    GUID z = {};
+    return !memcmp(&g, &z, sizeof g);
+}
+static inline ULONG current_pid(void)
+{
+    ULONG_PTR v = 0;
+    memcpy(&v, tt_teb() + TEB_ClientId, sizeof v);
+    return (ULONG)v;
+}
+static inline ULONG current_tid(void)
+{
+    ULONG_PTR v = 0;
+    memcpy(&v, tt_teb() + TEB_ClientId + sizeof(ULONG_PTR), sizeof v);
+    return (ULONG)v;
+}
+static LONGLONG now_filetime(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (LONGLONG)ts.tv_sec * 10000000LL + (LONGLONG)(ts.tv_nsec / 100) + 116444736000000000LL;
+}
+static void new_unique_guid(GUID *id)
+{
+    static const uint64_t salt = [] {
+        uint64_t s = 0;
+        if (syscall(SYS_getrandom, &s, sizeof s, 0) != (long)sizeof s) s = (uint64_t)getpid() << 32 ^ (uintptr_t)&s;
+        return s;
+    }();
+    static uint64_t counter;
+    uint64_t n = __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED);
+    memcpy(id, &n, 8);
+    memcpy((BYTE *)id + 8, &salt, 8);
+}
+static bool str_ieq(const std::string &a, const std::string &b)
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++)
+        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return false;
+    return true;
+}
+
+/* ------------------------------------------------------------------ unified ETW state */
+
+pthread_mutex_t etw_lock = PTHREAD_MUTEX_INITIALIZER;
+
+struct ProviderSlot {
+    uint32_t tag;             /* atomic: 0 = free */
+    uint32_t enable_count;    /* atomic: count of active sessions enabling this provider */
+    GUID guid;
+    bool classic;
+    void *callback;
+    void *context;
+    std::string name;         /* optional TraceLogging provider name from EventProviderSetTraits */
+};
+ProviderSlot providers[MAX_PROVIDERS];
+uint32_t reg_next_tag;
+
+struct ProviderEnable {
+    GUID provider_guid;
+    GUID source_id;
+    UCHAR level;
+    ULONG flags;              /* classic EnableTrace flags */
+    ULONG enable_property;
+    ULONGLONG match_any;
+    ULONGLONG match_all;
+};
+
+struct BufferedEvent {
+    etw_event_header hdr;
+    USHORT logger_id;
+    std::vector<BYTE> data;
+};
+
+struct TraceSession {
+    bool active;
+    USHORT logger_id;         /* 1..MAX_SESSIONS */
+    ULONG64 handle;           /* ((gen << 16) | logger_id), always non-zero */
+    std::string name;
+    std::string log_file;
+    GUID guid;
+    ULONG buffer_size;
+    ULONG min_buffers;
+    ULONG max_buffers;
+    ULONG max_file_size;
+    ULONG log_file_mode;
+    ULONG flush_timer;
+    ULONG enable_flags;
+    LONG age_limit;
+    ULONG client_context;
+    ULONG events_written;
+    ULONG buffers_written;
+    ULONG events_lost;
+    ULONG64 start_time;
+    std::vector<ProviderEnable> enables;
+    std::deque<BufferedEvent> events;
+};
+TraceSession sessions[MAX_SESSIONS];
+uint32_t session_next_gen;
+
+struct TraceConsumer {
+    bool active;
+    ULONG64 handle;           /* ((0x80000000 | gen) << 16) | (slot + 1) */
+    ULONG64 session_handle;
+    std::string logger_name;
+    ULONG process_mode;
+    bool is_wide;
+    void *buffer_cb;
+    void *event_cb;
+    void *context;
+    etw_trace_logfile logfile_copy;
+};
+TraceConsumer consumers[MAX_CONSUMERS];
+uint32_t consumer_next_gen;
+
+struct PendingCallback {
+    void *callback;
+    void *context;
+    bool classic;
+    GUID provider_guid;
+    GUID source_id;
+    ULONG control;
+    UCHAR level;
+    ULONGLONG match_any;
+    ULONGLONG match_all;
+    ULONG64 session_handle;
+    etw_event_filter_descriptor filter_copy;
+    bool has_filter;
+};
+
+struct EtwAce {
+    BYTE type;    /* 0 allowed, 1 denied, 2 audit */
+    BYTE flags;
+    ULONG rights;
+    std::vector<BYTE> sid;
+};
+struct EtwAclEntry {
+    GUID guid;
+    bool has_dacl;
+    bool has_sacl;
+    std::vector<EtwAce> dacl;
+    std::vector<EtwAce> sacl;
+};
+std::vector<EtwAclEntry> etw_acls;
+
+static inline bool reg_valid_fast(ULONGLONG h, uint32_t *out_idx = nullptr, uint32_t *out_tag = nullptr)
+{
+    uint32_t idx = (uint32_t)h - 1, tag = (uint32_t)(h >> 32);
+    if (idx >= MAX_PROVIDERS || !tag) return false;
+    if (__atomic_load_n(&providers[idx].tag, __ATOMIC_ACQUIRE) != tag) return false;
+    if (out_idx) *out_idx = idx;
+    if (out_tag) *out_tag = tag;
+    return true;
+}
+
+static void invoke_callbacks(const std::vector<PendingCallback> &cbs)
+{
+    for (const PendingCallback &c : cbs) {
+        if (!c.callback) continue;
+        if (!c.classic) {
+            etw_event_filter_descriptor f = c.filter_copy;
+            ((etw_enable_cb_t)c.callback)(&c.source_id, c.control, c.level, c.match_any, c.match_all,
+                                          c.has_filter ? &f : nullptr, c.context);
+        } else {
+            etw_wnode_header w = {};
+            w.BufferSize = sizeof w;
+            w.HistoricalContext = c.session_handle;
+            w.Guid = c.provider_guid;
+            w.Flags = ETW_WNODE_TRACED_GUID;
+            ULONG len = sizeof w;
+            ULONG req = c.control == ETW_CTRL_DISABLE ? WMI_REQ_DISABLE_EVENTS
+                      : c.control == ETW_CTRL_CAPTURE_STATE ? WMI_REQ_CAPTURE_STATE
+                      : WMI_REQ_ENABLE_EVENTS;
+            ((etw_wmi_request_t)c.callback)(req, c.context, &len, &w);
+        }
+    }
+}
+
+/* Recompute enable_count for every provider slot matching guid; etw_lock held. */
+static void refresh_provider_enables_locked(const GUID &guid)
+{
+    uint32_t cnt = 0;
+    for (ULONG s = 0; s < MAX_SESSIONS; s++) {
+        if (!sessions[s].active) continue;
+        for (const auto &e : sessions[s].enables) {
+            if (e.provider_guid == guid) { cnt++; break; }
+        }
+    }
+    for (ULONG i = 0; i < MAX_PROVIDERS; i++) {
+        if (providers[i].tag && providers[i].guid == guid)
+            __atomic_store_n(&providers[i].enable_count, cnt, __ATOMIC_RELEASE);
+    }
+}
+
+static bool enable_matches(const ProviderEnable &e, UCHAR level, ULONGLONG keyword)
+{
+    if (level != 0 && e.level != 0 && level > e.level) return false;
+    if (keyword != 0) {
+        if (e.match_any != 0 && (keyword & e.match_any) == 0) return false;
+        if ((keyword & e.match_all) != e.match_all) return false;
+    }
+    return true;
+}
+
+static TraceSession *find_session_by_handle_locked(ULONG64 h)
+{
+    if (!h) return nullptr;
+    USHORT id = (USHORT)(h & 0xFFFFu);
+    if (id < 1 || id > MAX_SESSIONS) return nullptr;
+    TraceSession &s = sessions[id - 1];
+    return (s.active && s.handle == h) ? &s : nullptr;
+}
+
+static TraceSession *find_session_by_name_locked(const std::string &name)
+{
+    if (name.empty()) return nullptr;
+    for (ULONG i = 0; i < MAX_SESSIONS; i++)
+        if (sessions[i].active && str_ieq(sessions[i].name, name)) return &sessions[i];
+    return nullptr;
+}
+
+static TraceConsumer *find_consumer_by_handle_locked(ULONG64 h)
+{
+    if (!h || h == INVALID_PROCESSTRACE) return nullptr;
+    ULONG idx = (ULONG)(h & 0xFFFFu);
+    if (idx < 1 || idx > MAX_CONSUMERS) return nullptr;
+    TraceConsumer &c = consumers[idx - 1];
+    return (c.active && c.handle == h) ? &c : nullptr;
+}
+
+static ULONG trace_props_check(const void *props, ULONG *out_bufsize = nullptr)
+{
+    if (!props) return ERROR_INVALID_PARAMETER;
+    ULONG size = 0;
+    memcpy(&size, props, 4);   /* Wnode.BufferSize */
+    if (size < ETP_SIZE) return ERROR_BAD_LENGTH;
+    if (out_bufsize) *out_bufsize = size;
+    return ERROR_SUCCESS;
+}
+
+static ULONG write_session_props(const TraceSession &s, void *props_ptr, bool wide)
+{
+    etw_trace_properties p;
+    memcpy(&p, props_ptr, sizeof p);
+    ULONG total_sz = p.Wnode.BufferSize;
+    if (total_sz < ETP_SIZE) return ERROR_BAD_LENGTH;
+
+    ULONG orig_log_off = p.LogFileNameOffset;
+    ULONG orig_name_off = p.LoggerNameOffset;
+
+    p.Wnode.HistoricalContext = s.handle;
+    p.Wnode.Guid = s.guid;
+    p.Wnode.ClientContext = s.client_context;
+    p.Wnode.Flags = ETW_WNODE_TRACED_GUID;
+    p.BufferSize = s.buffer_size;
+    p.MinimumBuffers = s.min_buffers;
+    p.MaximumBuffers = s.max_buffers;
+    p.MaximumFileSize = s.max_file_size;
+    p.LogFileMode = s.log_file_mode;
+    p.FlushTimer = s.flush_timer;
+    p.EnableFlags = s.enable_flags;
+    p.AgeLimit = s.age_limit;
+    p.NumberOfBuffers = s.min_buffers ? s.min_buffers : 2;
+    p.FreeBuffers = p.NumberOfBuffers;
+    p.EventsLost = s.events_lost;
+    p.BuffersWritten = s.buffers_written;
+    p.LogBuffersLost = 0;
+    p.RealTimeBuffersLost = 0;
+    p.LoggerThreadId = (HANDLE)(uintptr_t)current_tid();
+
+    BYTE *base = (BYTE *)props_ptr;
+    ULONG cursor = ETP_SIZE;
+
+    /* Logger name */
+    if (wide) {
+        tt::U16 wn(s.name.c_str());
+        size_t wlen = wn.c_str() ? tt_wcslen(wn.c_str()) : 0;
+        ULONG bytes = (ULONG)((wlen + 1) * sizeof(WCHAR));
+        ULONG off = (orig_name_off >= ETP_SIZE && orig_name_off < total_sz) ? orig_name_off : cursor;
+        if (off + bytes <= total_sz) {
+            if (wn.c_str()) memcpy(base + off, wn.c_str(), bytes);
+            else memset(base + off, 0, sizeof(WCHAR));
+            p.LoggerNameOffset = off;
+            if (off + bytes > cursor) cursor = off + bytes;
+        } else {
+            p.LoggerNameOffset = 0;
+        }
+    } else {
+        ULONG bytes = (ULONG)(s.name.size() + 1);
+        ULONG off = (orig_name_off >= ETP_SIZE && orig_name_off < total_sz) ? orig_name_off : cursor;
+        if (off + bytes <= total_sz) {
+            memcpy(base + off, s.name.c_str(), bytes);
+            p.LoggerNameOffset = off;
+            if (off + bytes > cursor) cursor = off + bytes;
+        } else {
+            p.LoggerNameOffset = 0;
+        }
+    }
+
+    /* Log file name if present */
+    if (!s.log_file.empty()) {
+        if (wide) {
+            tt::U16 wf(s.log_file.c_str());
+            size_t wlen = wf.c_str() ? tt_wcslen(wf.c_str()) : 0;
+            ULONG bytes = (ULONG)((wlen + 1) * sizeof(WCHAR));
+            ULONG off = (orig_log_off >= ETP_SIZE && orig_log_off < total_sz &&
+                         (p.LoggerNameOffset == 0 || orig_log_off != p.LoggerNameOffset)) ? orig_log_off : cursor;
+            if (off + bytes <= total_sz) {
+                if (wf.c_str()) memcpy(base + off, wf.c_str(), bytes);
+                else memset(base + off, 0, sizeof(WCHAR));
+                p.LogFileNameOffset = off;
+            } else {
+                p.LogFileNameOffset = 0;
+            }
+        } else {
+            ULONG bytes = (ULONG)(s.log_file.size() + 1);
+            ULONG off = (orig_log_off >= ETP_SIZE && orig_log_off < total_sz &&
+                         (p.LoggerNameOffset == 0 || orig_log_off != p.LoggerNameOffset)) ? orig_log_off : cursor;
+            if (off + bytes <= total_sz) {
+                memcpy(base + off, s.log_file.c_str(), bytes);
+                p.LogFileNameOffset = off;
+            } else {
+                p.LogFileNameOffset = 0;
+            }
+        }
+    } else {
+        p.LogFileNameOffset = 0;
+    }
+
+    memcpy(props_ptr, &p, sizeof p);
+    return ERROR_SUCCESS;
+}
+
+static std::string read_prop_string(const void *props_ptr, ULONG total_sz, ULONG off, bool wide)
+{
+    if (!off || off < ETP_SIZE || off >= total_sz) return {};
+    const BYTE *base = (const BYTE *)props_ptr + off;
+    ULONG avail = total_sz - off;
+    if (wide) {
+        size_t max_w = avail / sizeof(WCHAR), n = 0;
+        const WCHAR *ws = (const WCHAR *)base;
+        while (n < max_w && ws[n]) n++;
+        if (!n) return {};
+        char *u = tt_w2u(ws, (int)n);
+        std::string r = u ? u : "";
+        free(u);
+        return r;
+    }
+    const char *cs = (const char *)base;
+    size_t n = 0;
+    while (n < avail && cs[n]) n++;
+    return std::string(cs, n);
+}
+
+static ULONG register_provider(const GUID *guid, bool classic, void *cb, void *ctx, ULONGLONG *h)
+{
+    std::vector<PendingCallback> pending;
+    {
+        tt::ScopedLock lock(etw_lock);
+        uint32_t tag;
+        do { tag = __atomic_add_fetch(&reg_next_tag, 1, __ATOMIC_RELAXED); } while (!tag);
+        ULONG slot = MAX_PROVIDERS;
+        for (ULONG i = 0; i < MAX_PROVIDERS; i++) {
+            if (providers[i].tag == 0) { slot = i; break; }
+        }
+        if (slot == MAX_PROVIDERS) {
+            *h = 0;
+            return ERROR_NO_SYSTEM_RESOURCES;
+        }
+        ProviderSlot &p = providers[slot];
+        p.guid = *guid;
+        p.classic = classic;
+        p.callback = cb;
+        p.context = ctx;
+        p.name.clear();
+        uint32_t ecnt = 0;
+        for (ULONG s = 0; s < MAX_SESSIONS; s++) {
+            if (!sessions[s].active) continue;
+            for (const auto &e : sessions[s].enables) {
+                if (e.provider_guid == *guid) {
+                    ecnt++;
+                    if (cb) {
+                        PendingCallback pc = {};
+                        pc.callback = cb;
+                        pc.context = ctx;
+                        pc.classic = classic;
+                        pc.provider_guid = *guid;
+                        pc.source_id = e.source_id;
+                        pc.control = ETW_CTRL_ENABLE;
+                        pc.level = e.level;
+                        pc.match_any = e.match_any;
+                        pc.match_all = e.match_all;
+                        pc.session_handle = sessions[s].handle;
+                        pending.push_back(pc);
+                    }
+                }
+            }
+        }
+        __atomic_store_n(&p.enable_count, ecnt, __ATOMIC_RELEASE);
+        __atomic_store_n(&p.tag, tag, __ATOMIC_RELEASE);
+        *h = ((ULONGLONG)tag << 32) | (slot + 1);
+    }
+    if (!pending.empty()) invoke_callbacks(pending);
+    return ERROR_SUCCESS;
+}
+
+static bool unregister_provider(ULONGLONG h)
+{
+    uint32_t idx = (uint32_t)h - 1, tag = (uint32_t)(h >> 32);
+    if (idx >= MAX_PROVIDERS || !tag) return false;
+    tt::ScopedLock lock(etw_lock);
+    if (providers[idx].tag != tag) return false;
+    __atomic_store_n(&providers[idx].tag, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&providers[idx].enable_count, 0, __ATOMIC_RELEASE);
+    providers[idx].callback = nullptr;
+    providers[idx].context = nullptr;
+    providers[idx].name.clear();
+    return true;
+}
+
+/* Record an event into every active session enabling this provider and matching (level, keyword). */
+static ULONG write_event_impl(ULONGLONG h, const etw_event_descriptor *desc, const GUID *activity,
+                              ULONG data_cnt, const etw_event_data_descriptor *data,
+                              const WCHAR *str_only, UCHAR str_level, ULONGLONG str_kw)
+{
+    uint32_t idx = 0, tag = 0;
+    if (!reg_valid_fast(h, &idx, &tag)) return ERROR_INVALID_HANDLE;
+    if (!str_only && (!desc || data_cnt > MAX_EVENT_DATA_DESCRIPTORS || (data_cnt && !data)))
+        return ERROR_INVALID_PARAMETER;
+    if (!__atomic_load_n(&providers[idx].enable_count, __ATOMIC_ACQUIRE))
+        return ERROR_SUCCESS;   /* fast path: no session enables this provider */
+
+    tt::ScopedLock lock(etw_lock);
+    if (providers[idx].tag != tag) return ERROR_INVALID_HANDLE;
+    const GUID pguid = providers[idx].guid;
+
+    etw_event_descriptor ed = {};
+    if (str_only) {
+        ed.Level = str_level;
+        ed.Keyword = str_kw;
+    } else {
+        memcpy(&ed, desc, sizeof ed);
+    }
+
+    GUID act = {};
+    if (activity) memcpy(&act, activity, sizeof act);
+    else memcpy(&act, tt_teb() + TEB_ActivityId, sizeof act);
+
+    LONGLONG ts = 0;
+    ULONG pid = 0, tid = 0;
+    bool built_payload = false;
+    std::vector<BYTE> payload;
+
+    for (ULONG s = 0; s < MAX_SESSIONS; s++) {
+        TraceSession &sess = sessions[s];
+        if (!sess.active) continue;
+        bool matched = false;
+        for (const auto &e : sess.enables) {
+            if (e.provider_guid == pguid && enable_matches(e, ed.Level, ed.Keyword)) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) continue;
+        sess.events_written++;
+        if (!(sess.log_file_mode & ETW_REAL_TIME_MODE)) continue;
+        if (sess.events.size() >= MAX_BUFFERED_EVENTS) {
+            sess.events_lost++;
+            continue;
+        }
+        if (!built_payload) {
+            ts = now_filetime();
+            pid = current_pid();
+            tid = current_tid();
+            if (str_only) {
+                size_t wl = tt_wcslen(str_only);
+                size_t nb = (wl + 1) * sizeof(WCHAR);
+                if (nb > 65534) nb = 65534;
+                payload.resize(nb);
+                memcpy(payload.data(), str_only, nb);
+            } else {
+                size_t total = 0;
+                for (ULONG k = 0; k < data_cnt; k++) {
+                    etw_event_data_descriptor dd;
+                    memcpy(&dd, &data[k], sizeof dd);
+                    if (dd.Size && dd.Ptr && total < 65535) {
+                        size_t take = dd.Size;
+                        if (total + take > 65535) take = 65535 - total;
+                        const BYTE *src = (const BYTE *)(uintptr_t)dd.Ptr;
+                        payload.insert(payload.end(), src, src + take);
+                        total += take;
+                    }
+                }
+            }
+            built_payload = true;
+        }
+        BufferedEvent ev;
+        memset(&ev.hdr, 0, sizeof ev.hdr);
+        ev.hdr.Size = sizeof ev.hdr;
+        ev.hdr.Flags = (TT_64 ? ETW_HDR_FLAG_64BIT : ETW_HDR_FLAG_32BIT) | (str_only ? ETW_HDR_FLAG_STRING_ONLY : 0);
+        ev.hdr.ThreadId = tid;
+        ev.hdr.ProcessId = pid;
+        ev.hdr.TimeStamp = ts;
+        ev.hdr.ProviderId = pguid;
+        ev.hdr.EventDescriptor = ed;
+        ev.hdr.ActivityId = act;
+        ev.logger_id = sess.logger_id;
+        ev.data = payload;
+        sess.events.push_back(std::move(ev));
+    }
+    return ERROR_SUCCESS;
+}
+
+static bool provider_enabled_check(ULONGLONG h, UCHAR level, ULONGLONG keyword)
+{
+    uint32_t idx = 0, tag = 0;
+    if (!reg_valid_fast(h, &idx, &tag)) return false;
+    if (!__atomic_load_n(&providers[idx].enable_count, __ATOMIC_ACQUIRE)) return false;
+    tt::ScopedLock lock(etw_lock);
+    if (providers[idx].tag != tag) return false;
+    const GUID pguid = providers[idx].guid;
+    for (ULONG s = 0; s < MAX_SESSIONS; s++) {
+        if (!sessions[s].active) continue;
+        for (const auto &e : sessions[s].enables) {
+            if (e.provider_guid == pguid && enable_matches(e, level, keyword)) return true;
+        }
+    }
+    return false;
+}
+
+static ULONG start_trace_impl(ULONG64 *h, const std::string &name_u8, void *props_ptr, bool wide)
+{
+    ULONG total_sz = 0;
+    if (ULONG e = trace_props_check(props_ptr, &total_sz)) return e;
+    etw_trace_properties p;
+    memcpy(&p, props_ptr, sizeof p);
+
+    /* Validate offsets and space for logger name */
+    ULONG name_bytes = 0;
+    if (wide) {
+        tt::U16 wn(name_u8.c_str());
+        name_bytes = (ULONG)(((wn.c_str() ? tt_wcslen(wn.c_str()) : 0) + 1) * sizeof(WCHAR));
+    } else {
+        name_bytes = (ULONG)(name_u8.size() + 1);
+    }
+    if (p.LoggerNameOffset && (p.LoggerNameOffset < ETP_SIZE || p.LoggerNameOffset >= total_sz))
+        return ERROR_INVALID_PARAMETER;
+    ULONG name_off = p.LoggerNameOffset ? p.LoggerNameOffset : ETP_SIZE;
+    if (name_off + name_bytes > total_sz) return ERROR_BAD_LENGTH;
+
+    std::string log_file = read_prop_string(props_ptr, total_sz, p.LogFileNameOffset, wide);
+
+    tt::ScopedLock lock(etw_lock);
+    if (find_session_by_name_locked(name_u8)) {
+        *h = 0;
+        return ERROR_ALREADY_EXISTS;
+    }
+    ULONG slot = MAX_SESSIONS;
+    for (ULONG i = 0; i < MAX_SESSIONS; i++) {
+        if (!sessions[i].active) { slot = i; break; }
+    }
+    if (slot == MAX_SESSIONS) {
+        *h = 0;
+        return ERROR_NO_SYSTEM_RESOURCES;
+    }
+    uint32_t gen;
+    do { gen = __atomic_add_fetch(&session_next_gen, 1, __ATOMIC_RELAXED) & 0x7FFFFFFFu; } while (!gen);
+    TraceSession &s = sessions[slot];
+    s.active = true;
+    s.logger_id = (USHORT)(slot + 1);
+    s.handle = ((ULONG64)gen << 16) | s.logger_id;
+    s.name = name_u8;
+    s.log_file = log_file;
+    s.guid = guid_is_zero(p.Wnode.Guid) ? [&] { GUID g; new_unique_guid(&g); return g; }() : p.Wnode.Guid;
+    s.buffer_size = p.BufferSize ? p.BufferSize : 64;
+    s.min_buffers = p.MinimumBuffers ? p.MinimumBuffers : 2;
+    s.max_buffers = p.MaximumBuffers >= s.min_buffers ? p.MaximumBuffers : s.min_buffers + 20;
+    s.max_file_size = p.MaximumFileSize;
+    s.log_file_mode = p.LogFileMode;
+    s.flush_timer = p.FlushTimer;
+    s.enable_flags = p.EnableFlags;
+    s.age_limit = p.AgeLimit;
+    s.client_context = p.Wnode.ClientContext ? p.Wnode.ClientContext : 1;
+    s.events_written = 0;
+    s.buffers_written = 0;
+    s.events_lost = 0;
+    s.start_time = (ULONG64)now_filetime();
+    s.enables.clear();
+    s.events.clear();
+
+    write_session_props(s, props_ptr, wide);
+    *h = s.handle;
+    return ERROR_SUCCESS;
+}
+
+static ULONG control_trace_impl(ULONG64 h, const std::string &name_u8, bool has_name, void *props_ptr, ULONG code, bool wide)
+{
+    if (code > 5) return ERROR_INVALID_PARAMETER;
+    ULONG total_sz = 0;
+    if (ULONG e = trace_props_check(props_ptr, &total_sz)) return e;
+    if (!h && !has_name) return ERROR_INVALID_PARAMETER;
+
+    std::vector<PendingCallback> disable_cbs;
+    {
+        tt::ScopedLock lock(etw_lock);
+        TraceSession *s = h ? find_session_by_handle_locked(h) : find_session_by_name_locked(name_u8);
+        if (!s) return ERROR_WMI_INSTANCE_NOT_FOUND;
+
+        switch (code) {
+        case 0:   /* EVENT_TRACE_CONTROL_QUERY */
+            write_session_props(*s, props_ptr, wide);
+            break;
+        case 1: { /* EVENT_TRACE_CONTROL_STOP */
+            write_session_props(*s, props_ptr, wide);
+            std::vector<ProviderEnable> old_enables = std::move(s->enables);
+            ULONG64 sh = s->handle;
+            s->active = false;
+            s->enables.clear();
+            s->events.clear();
+            for (const auto &e : old_enables) {
+                refresh_provider_enables_locked(e.provider_guid);
+                for (ULONG i = 0; i < MAX_PROVIDERS; i++) {
+                    if (providers[i].tag && providers[i].guid == e.provider_guid && providers[i].callback) {
+                        PendingCallback pc = {};
+                        pc.callback = providers[i].callback;
+                        pc.context = providers[i].context;
+                        pc.classic = providers[i].classic;
+                        pc.provider_guid = e.provider_guid;
+                        pc.source_id = e.source_id;
+                        pc.control = ETW_CTRL_DISABLE;
+                        pc.level = 0;
+                        pc.match_any = 0;
+                        pc.match_all = 0;
+                        pc.session_handle = sh;
+                        disable_cbs.push_back(pc);
+                    }
+                }
+            }
+            break;
+        }
+        case 2: { /* EVENT_TRACE_CONTROL_UPDATE */
+            etw_trace_properties p;
+            memcpy(&p, props_ptr, sizeof p);
+            s->enable_flags = p.EnableFlags;
+            if (p.FlushTimer) s->flush_timer = p.FlushTimer;
+            if (p.MaximumBuffers) s->max_buffers = p.MaximumBuffers;
+            if (p.LogFileMode) s->log_file_mode = p.LogFileMode;
+            std::string lf = read_prop_string(props_ptr, total_sz, p.LogFileNameOffset, wide);
+            if (!lf.empty()) s->log_file = lf;
+            write_session_props(*s, props_ptr, wide);
+            break;
+        }
+        case 3:   /* EVENT_TRACE_CONTROL_FLUSH */
+            if (!s->events.empty()) s->buffers_written++;
+            write_session_props(*s, props_ptr, wide);
+            break;
+        case 4:   /* EVENT_TRACE_CONTROL_INCREMENT_FILE */
+            write_session_props(*s, props_ptr, wide);
+            break;
+        case 5:   /* EVENT_TRACE_CONTROL_CONVERT_TO_REALTIME */
+            s->log_file_mode |= ETW_REAL_TIME_MODE;
+            write_session_props(*s, props_ptr, wide);
+            break;
+        }
+    }
+    if (!disable_cbs.empty()) invoke_callbacks(disable_cbs);
+    return ERROR_SUCCESS;
+}
+
+static ULONG enable_trace_impl(ULONG64 session_h, const GUID *provider, ULONG control, UCHAR level,
+                               ULONG classic_flags, ULONGLONG match_any, ULONGLONG match_all,
+                               const etw_enable_trace_params *params)
+{
+    if (!session_h || !provider || control > 3) return ERROR_INVALID_PARAMETER;
+    GUID source_id = {};
+    ULONG enable_prop = 0;
+    etw_event_filter_descriptor filter_copy = {};
+    bool has_filter = false;
+    if (params) {
+        if (params->Version != 1 && params->Version != 2) return ERROR_INVALID_PARAMETER;
+        enable_prop = params->EnableProperty;
+        source_id = params->SourceId;
+        if (params->EnableFilterDesc) {
+            memcpy(&filter_copy, params->EnableFilterDesc, sizeof filter_copy);
+            has_filter = true;
+        }
+    }
+
+    std::vector<PendingCallback> cbs;
+    {
+        tt::ScopedLock lock(etw_lock);
+        TraceSession *s = find_session_by_handle_locked(session_h);
+        if (!s) return ERROR_INVALID_HANDLE;
+
+        if (control == ETW_CTRL_DISABLE) {
+            for (auto it = s->enables.begin(); it != s->enables.end(); ++it) {
+                if (it->provider_guid == *provider) { s->enables.erase(it); break; }
+            }
+        } else if (control == ETW_CTRL_ENABLE) {
+            bool found = false;
+            for (auto &e : s->enables) {
+                if (e.provider_guid == *provider) {
+                    e.source_id = source_id;
+                    e.level = level;
+                    e.flags = classic_flags;
+                    e.enable_property = enable_prop;
+                    e.match_any = match_any;
+                    e.match_all = match_all;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                ProviderEnable pe = {};
+                pe.provider_guid = *provider;
+                pe.source_id = source_id;
+                pe.level = level;
+                pe.flags = classic_flags;
+                pe.enable_property = enable_prop;
+                pe.match_any = match_any;
+                pe.match_all = match_all;
+                s->enables.push_back(pe);
+            }
+        }
+        /* CAPTURE_STATE (2/3) preserves current enable entries and invokes callbacks */
+        refresh_provider_enables_locked(*provider);
+
+        for (ULONG i = 0; i < MAX_PROVIDERS; i++) {
+            if (providers[i].tag && providers[i].guid == *provider && providers[i].callback) {
+                PendingCallback pc = {};
+                pc.callback = providers[i].callback;
+                pc.context = providers[i].context;
+                pc.classic = providers[i].classic;
+                pc.provider_guid = *provider;
+                pc.source_id = source_id;
+                pc.control = control;
+                pc.level = level;
+                pc.match_any = match_any;
+                pc.match_all = match_all;
+                pc.session_handle = session_h;
+                pc.filter_copy = filter_copy;
+                pc.has_filter = has_filter;
+                cbs.push_back(pc);
+            }
+        }
+    }
+    if (!cbs.empty()) invoke_callbacks(cbs);
+    return ERROR_SUCCESS;
+}
+
+static ULONG64 open_trace_impl(etw_trace_logfile *lf, bool wide)
+{
+    if (!lf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_PROCESSTRACE; }
+    if (lf->ProcessTraceMode & ETW_PROC_REAL_TIME) {
+        std::string lname;
+        if (wide) {
+            if (!lf->LoggerName || !*(const WCHAR *)lf->LoggerName) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER);
+                return INVALID_PROCESSTRACE;
+            }
+            char *u = tt_w2u((const WCHAR *)lf->LoggerName, -1);
+            if (u) { lname = u; free(u); }
+        } else {
+            if (!lf->LoggerName || !*(const char *)lf->LoggerName) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER);
+                return INVALID_PROCESSTRACE;
+            }
+            lname = (const char *)lf->LoggerName;
+        }
+        tt::ScopedLock lock(etw_lock);
+        TraceSession *s = find_session_by_name_locked(lname);
+        if (!s) {
+            tt_set_last_error(ERROR_WMI_INSTANCE_NOT_FOUND);
+            return INVALID_PROCESSTRACE;
+        }
+        ULONG slot = MAX_CONSUMERS;
+        for (ULONG i = 0; i < MAX_CONSUMERS; i++) {
+            if (!consumers[i].active) { slot = i; break; }
+        }
+        if (slot == MAX_CONSUMERS) {
+            tt_set_last_error(ERROR_NO_SYSTEM_RESOURCES);
+            return INVALID_PROCESSTRACE;
+        }
+        uint32_t gen;
+        do { gen = __atomic_add_fetch(&consumer_next_gen, 1, __ATOMIC_RELAXED) & 0x7FFFu; } while (!gen);
+        ULONG64 ch = ((ULONG64)(0x80000000u | gen) << 16) | (slot + 1);
+
+        lf->LogfileHeader.BufferSize = s->buffer_size * 1024;
+        lf->LogfileHeader.NumberOfProcessors = (ULONG)sysconf(_SC_NPROCESSORS_ONLN);
+        lf->LogfileHeader.LogFileMode = s->log_file_mode;
+        lf->LogfileHeader.PointerSize = sizeof(void *);
+        lf->LogfileHeader.PerfFreq = 10000000LL;
+        lf->LogfileHeader.StartTime = (LONGLONG)s->start_time;
+        lf->BufferSize = s->buffer_size * 1024;
+
+        TraceConsumer &c = consumers[slot];
+        c.active = true;
+        c.handle = ch;
+        c.session_handle = s->handle;
+        c.logger_name = lname;
+        c.process_mode = lf->ProcessTraceMode;
+        c.is_wide = wide;
+        c.buffer_cb = lf->BufferCallback;
+        c.event_cb = lf->EventCallback;
+        c.context = lf->Context;
+        memcpy(&c.logfile_copy, lf, sizeof c.logfile_copy);
+
+        tt_set_last_error(ERROR_SUCCESS);
+        return ch;
+    }
+
+    /* File mode (.etl): validate existence */
+    std::string fname;
+    if (wide) {
+        if (!lf->LogFileName || !*(const WCHAR *)lf->LogFileName) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return INVALID_PROCESSTRACE;
+        }
+        char *u = tt_w2u((const WCHAR *)lf->LogFileName, -1);
+        if (u) { fname = u; free(u); }
+    } else {
+        if (!lf->LogFileName || !*(const char *)lf->LogFileName) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return INVALID_PROCESSTRACE;
+        }
+        fname = (const char *)lf->LogFileName;
+    }
+    char *u = tt_win_to_unix(fname.c_str());
+    struct stat st;
+    bool exists = u && !stat(u, &st) && S_ISREG(st.st_mode);
+    free(u);
+    tt_set_last_error(exists ? ERROR_NOT_SUPPORTED : ERROR_FILE_NOT_FOUND);
+    return INVALID_PROCESSTRACE;
+}
+
+static std::vector<BYTE> build_etw_acl(const std::vector<EtwAce> &list)
+{
+    std::vector<BYTE> aces;
+    WORD count = 0;
+    for (const EtwAce &a : list) {
+        if (a.sid.empty()) continue;
+        WORD sz = (WORD)(8 + a.sid.size());
+        size_t pos = aces.size();
+        aces.resize(pos + sz);
+        aces[pos + 0] = a.type;
+        aces[pos + 1] = a.flags;
+        memcpy(&aces[pos + 2], &sz, 2);
+        memcpy(&aces[pos + 4], &a.rights, 4);
+        memcpy(&aces[pos + 8], a.sid.data(), a.sid.size());
+        count++;
+    }
+    return tt_sec::make_acl(aces, count);
+}
+
+} /* anonymous namespace */
+
+/* ------------------------------------------------------------------ internal helpers for src/tdh.cpp */
+
+std::vector<tt_etw_provider_info> tt_etw_snapshot_providers(void)
+{
+    std::vector<tt_etw_provider_info> out;
+    tt::ScopedLock lock(etw_lock);
+    for (ULONG i = 0; i < MAX_PROVIDERS; i++) {
+        if (!providers[i].tag) continue;
+        bool dup = false;
+        for (auto &x : out) {
+            if (x.guid == providers[i].guid) {
+                if (x.name.empty() && !providers[i].name.empty()) x.name = providers[i].name;
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) out.push_back({ providers[i].guid, providers[i].name, providers[i].classic });
+    }
+    return out;
+}
+
+bool tt_etw_find_provider(const GUID &guid, tt_etw_provider_info *out)
+{
+    tt::ScopedLock lock(etw_lock);
+    for (ULONG i = 0; i < MAX_PROVIDERS; i++) {
+        if (providers[i].tag && providers[i].guid == guid) {
+            if (out) *out = { providers[i].guid, providers[i].name, providers[i].classic };
+            return true;
+        }
+    }
+    return false;
+}
+
+/* ------------------------------------------------------------------ manifest and TraceLogging providers */
+
+static WINAPI ULONG tt_EventRegister(const GUID *provider, void *callback, void *ctx, ULONGLONG *h)
+{
+    if (!provider || !h) return ERROR_INVALID_PARAMETER;
+    return register_provider(provider, false, callback, ctx, h);
+}
+static WINAPI ULONG tt_EventUnregister(ULONGLONG h) { return unregister_provider(h) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE; }
+
+static WINAPI ULONG tt_EventWrite(ULONGLONG h, const etw_event_descriptor *desc, ULONG n, etw_event_data_descriptor *data)
+{ return write_event_impl(h, desc, nullptr, n, data, nullptr, 0, 0); }
+static WINAPI ULONG tt_EventWriteTransfer(ULONGLONG h, const etw_event_descriptor *desc, const GUID *activity, const GUID *related, ULONG n, etw_event_data_descriptor *data)
+{ (void)related; return write_event_impl(h, desc, activity, n, data, nullptr, 0, 0); }
+static WINAPI ULONG tt_EventWriteEx(ULONGLONG h, const etw_event_descriptor *desc, ULONG64 filter, ULONG flags, const GUID *activity, const GUID *related, ULONG n, etw_event_data_descriptor *data)
+{ (void)filter; (void)flags; (void)related; return write_event_impl(h, desc, activity, n, data, nullptr, 0, 0); }
+static WINAPI ULONG tt_EventWriteString(ULONGLONG h, UCHAR level, ULONGLONG keyword, const WCHAR *s)
+{
+    if (!reg_valid_fast(h)) return ERROR_INVALID_HANDLE;
+    if (!s) return ERROR_INVALID_PARAMETER;
+    return write_event_impl(h, nullptr, nullptr, 0, nullptr, s, level, keyword);
+}
+static WINAPI BOOLEAN tt_EventEnabled(ULONGLONG h, const etw_event_descriptor *desc)
+{
+    if (!desc) return FALSE;
+    etw_event_descriptor d;
+    memcpy(&d, desc, sizeof d);
+    return provider_enabled_check(h, d.Level, d.Keyword) ? TRUE : FALSE;
+}
+static WINAPI BOOLEAN tt_EventProviderEnabled(ULONGLONG h, UCHAR level, ULONGLONG keyword)
+{
+    return provider_enabled_check(h, level, keyword) ? TRUE : FALSE;
+}
+
+/* EVENT_INFO_CLASS: EventProviderBinaryTrackInfo 0, EventProviderSetReserved1 1, EventProviderSetTraits 2,
+ * EventProviderUseDescriptorType 3. Traits (TraceLogging's provider name and group) start with their UINT16
+ * total size followed by NUL-terminated UTF-8 provider name. */
+static WINAPI ULONG tt_EventSetInformation(ULONGLONG h, int cls, void *info, ULONG len)
+{
+    uint32_t idx = 0, tag = 0;
+    if (!reg_valid_fast(h, &idx, &tag)) return ERROR_INVALID_HANDLE;
+    switch (cls) {
+    case 0: return ERROR_SUCCESS;
+    case 2: {
+        if (!info || len < sizeof(uint16_t)) return ERROR_INVALID_PARAMETER;
+        uint16_t size;
+        memcpy(&size, info, sizeof size);
+        if (size < sizeof size || size > len) return ERROR_INVALID_PARAMETER;
+        const char *ns = (const char *)info + sizeof size;
+        size_t max_n = size - sizeof size, n = 0;
+        while (n < max_n && ns[n]) n++;
+        tt::ScopedLock lock(etw_lock);
+        if (providers[idx].tag != tag) return ERROR_INVALID_HANDLE;
+        providers[idx].name.assign(ns, n);
+        return ERROR_SUCCESS;
+    }
+    case 3: return info && len >= sizeof(BOOLEAN) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
+    default: return ERROR_NOT_SUPPORTED;
+    }
+}
+
+/* ------------------------------------------------------------------ the thread's activity ID (TEB.ActivityId) */
+
+static WINAPI ULONG tt_EventActivityIdControl(ULONG code, GUID *id)
+{
+    if (!id || code < 1 || code > 5) return ERROR_INVALID_PARAMETER;
+    BYTE *cur = tt_teb() + TEB_ActivityId;
+    GUID old;
+    memcpy(&old, cur, sizeof old);
+    switch (code) {
+    case 1: memcpy(id, &old, sizeof old); break;
+    case 2: memcpy(cur, id, sizeof *id); break;
+    case 3: new_unique_guid(id); break;
+    case 4: memcpy(cur, id, sizeof *id); memcpy(id, &old, sizeof old); break;
+    case 5: { GUID n; new_unique_guid(&n); memcpy(cur, &n, sizeof n); memcpy(id, &old, sizeof old); break; }
+    }
+    return ERROR_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ classic (MOF/WPP) providers */
+
+static ULONG register_trace_guids(void *cb, void *ctx, const GUID *control, ULONG n, trace_guid_reg_ *regs, ULONG64 *h)
+{
+    if (!cb || !control || !h || (n && !regs)) return ERROR_INVALID_PARAMETER;
+    ULONG e = register_provider(control, true, cb, ctx, h);
+    if (e) return e;
+    for (ULONG i = 0; i < n; i++) regs[i].reg = (HANDLE)(uintptr_t)*h;
+    return ERROR_SUCCESS;
+}
+static WINAPI ULONG tt_RegisterTraceGuidsW(void *cb, void *ctx, const GUID *g, ULONG n, trace_guid_reg_ *regs, const WCHAR *mof, const WCHAR *res, ULONG64 *h)
+{ (void)mof; (void)res; return register_trace_guids(cb, ctx, g, n, regs, h); }
+static WINAPI ULONG tt_RegisterTraceGuidsA(void *cb, void *ctx, const GUID *g, ULONG n, trace_guid_reg_ *regs, const char *mof, const char *res, ULONG64 *h)
+{ (void)mof; (void)res; return register_trace_guids(cb, ctx, g, n, regs, h); }
+static WINAPI ULONG tt_UnregisterTraceGuids(ULONG64 h)
+{
+    if (!h) return ERROR_INVALID_PARAMETER;
+    return unregister_provider(h) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
+}
+static WINAPI ULONG tt_TraceEvent(ULONG64 logger, void *hdr)
+{
+    if (!hdr) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lock(etw_lock);
+    TraceSession *s = find_session_by_handle_locked(logger);
+    if (!s) return ERROR_INVALID_HANDLE;
+    s->events_written++;
+    return ERROR_SUCCESS;
+}
+static WINAPI ULONG64 tt_GetTraceLoggerHandle(void *buf)
+{
+    if (!buf) { tt_set_last_error(ERROR_INVALID_HANDLE); return (ULONG64)-1; }
+    etw_wnode_header w;
+    memcpy(&w, buf, sizeof w);
+    if (w.BufferSize < sizeof w) { tt_set_last_error(ERROR_INVALID_HANDLE); return (ULONG64)-1; }
+    tt::ScopedLock lock(etw_lock);
+    TraceSession *s = find_session_by_handle_locked(w.HistoricalContext);
+    if (!s) { tt_set_last_error(ERROR_INVALID_HANDLE); return (ULONG64)-1; }
+    tt_set_last_error(ERROR_SUCCESS);
+    return s->handle;
+}
+static WINAPI ULONG tt_GetTraceEnableFlags(ULONG64 logger)
+{
+    tt::ScopedLock lock(etw_lock);
+    TraceSession *s = find_session_by_handle_locked(logger);
+    if (!s) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    tt_set_last_error(ERROR_SUCCESS);
+    return !s->enables.empty() ? s->enables.back().flags : s->enable_flags;
+}
+static WINAPI UCHAR tt_GetTraceEnableLevel(ULONG64 logger)
+{
+    tt::ScopedLock lock(etw_lock);
+    TraceSession *s = find_session_by_handle_locked(logger);
+    if (!s) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    tt_set_last_error(ERROR_SUCCESS);
+    return !s->enables.empty() ? s->enables.back().level : 0;
+}
+/* WPP's TraceMessage (varargs: cdecl) and TraceMessageVa (WMIAPI == stdcall: pops 24 bytes on x86) */
+static CDECL ULONG tt_TraceMessage(ULONG64 logger, ULONG flags, const GUID *g, USHORT num)
+{
+    (void)flags; (void)g; (void)num;
+    tt::ScopedLock lock(etw_lock);
+    TraceSession *s = find_session_by_handle_locked(logger);
+    if (!s) return ERROR_INVALID_HANDLE;
+    s->events_written++;
+    return ERROR_SUCCESS;
+}
+static WINAPI ULONG tt_TraceMessageVa(ULONG64 logger, ULONG flags, const GUID *g, USHORT num, void *args)
+{
+    (void)flags; (void)g; (void)num; (void)args;
+    tt::ScopedLock lock(etw_lock);
+    TraceSession *s = find_session_by_handle_locked(logger);
+    if (!s) return ERROR_INVALID_HANDLE;
+    s->events_written++;
+    return ERROR_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ controllers & sessions */
+
+static WINAPI ULONG tt_StartTraceW(ULONG64 *h, const WCHAR *name, void *props)
+{
+    if (!h || !name || !*name) return ERROR_INVALID_PARAMETER;
+    char *u = tt_w2u(name, -1);
+    std::string ns = u ? u : "";
+    free(u);
+    if (ns.empty()) return ERROR_INVALID_PARAMETER;
+    return start_trace_impl(h, ns, props, true);
+}
+static WINAPI ULONG tt_StartTraceA(ULONG64 *h, const char *name, void *props)
+{
+    if (!h || !name || !*name) return ERROR_INVALID_PARAMETER;
+    return start_trace_impl(h, std::string(name), props, false);
+}
+static WINAPI ULONG tt_ControlTraceW(ULONG64 h, const WCHAR *name, void *props, ULONG code)
+{
+    bool has = name && *name;
+    std::string ns;
+    if (has) { char *u = tt_w2u(name, -1); if (u) { ns = u; free(u); } }
+    return control_trace_impl(h, ns, has, props, code, true);
+}
+static WINAPI ULONG tt_ControlTraceA(ULONG64 h, const char *name, void *props, ULONG code)
+{
+    bool has = name && *name;
+    return control_trace_impl(h, has ? std::string(name) : std::string(), has, props, code, false);
+}
+static WINAPI ULONG tt_QueryTraceW(ULONG64 h, const WCHAR *name, void *props) { return tt_ControlTraceW(h, name, props, 0); }
+static WINAPI ULONG tt_QueryTraceA(ULONG64 h, const char *name, void *props) { return tt_ControlTraceA(h, name, props, 0); }
+static WINAPI ULONG tt_StopTraceW(ULONG64 h, const WCHAR *name, void *props) { return tt_ControlTraceW(h, name, props, 1); }
+static WINAPI ULONG tt_StopTraceA(ULONG64 h, const char *name, void *props) { return tt_ControlTraceA(h, name, props, 1); }
+static WINAPI ULONG tt_UpdateTraceW(ULONG64 h, const WCHAR *name, void *props) { return tt_ControlTraceW(h, name, props, 2); }
+static WINAPI ULONG tt_UpdateTraceA(ULONG64 h, const char *name, void *props) { return tt_ControlTraceA(h, name, props, 2); }
+static WINAPI ULONG tt_FlushTraceW(ULONG64 h, const WCHAR *name, void *props) { return tt_ControlTraceW(h, name, props, 3); }
+static WINAPI ULONG tt_FlushTraceA(ULONG64 h, const char *name, void *props) { return tt_ControlTraceA(h, name, props, 3); }
+
+static ULONG query_all_traces_impl(void **props, ULONG count, ULONG *ret, bool wide)
+{
+    if (!props || !count || count > MAX_SESSIONS || !ret) return ERROR_INVALID_PARAMETER;
+    for (ULONG i = 0; i < count; i++)
+        if (ULONG e = trace_props_check(props[i])) return e;
+    tt::ScopedLock lock(etw_lock);
+    ULONG written = 0, total = 0;
+    for (ULONG i = 0; i < MAX_SESSIONS; i++) {
+        if (!sessions[i].active) continue;
+        total++;
+        if (written < count) {
+            write_session_props(sessions[i], props[written], wide);
+            written++;
+        }
+    }
+    *ret = written;
+    return total > count ? ERROR_MORE_DATA : ERROR_SUCCESS;
+}
+static WINAPI ULONG tt_QueryAllTracesW(void **props, ULONG count, ULONG *ret) { return query_all_traces_impl(props, count, ret, true); }
+static WINAPI ULONG tt_QueryAllTracesA(void **props, ULONG count, ULONG *ret) { return query_all_traces_impl(props, count, ret, false); }
+
+static WINAPI ULONG tt_EnableTrace(ULONG enable, ULONG flags, ULONG level, const GUID *g, ULONG64 session)
+{
+    if (enable > 1 || !g || !session) return ERROR_INVALID_PARAMETER;
+    return enable_trace_impl(session, g, enable ? ETW_CTRL_ENABLE : ETW_CTRL_DISABLE, (UCHAR)level, flags, flags, 0, nullptr);
+}
+static WINAPI ULONG tt_EnableTraceEx(const GUID *g, const GUID *src, ULONG64 session, ULONG enable, UCHAR level,
+                                     ULONG64 any, ULONG64 all, ULONG prop, etw_event_filter_descriptor *filter)
+{
+    if (enable > 2 || !g || !session) return ERROR_INVALID_PARAMETER;
+    etw_enable_trace_params p = {};
+    p.Version = 1;
+    p.EnableProperty = prop;
+    if (src) p.SourceId = *src;
+    p.EnableFilterDesc = filter;
+    return enable_trace_impl(session, g, enable, level, (ULONG)any, any, all, &p);
+}
+static WINAPI ULONG tt_EnableTraceEx2(ULONG64 session, const GUID *g, ULONG control, UCHAR level,
+                                      ULONG64 any, ULONG64 all, ULONG timeout, etw_enable_trace_params *params)
+{
+    (void)timeout;
+    if (control > 3 || !g || !session) return ERROR_INVALID_PARAMETER;
+    return enable_trace_impl(session, g, control, level, (ULONG)any, any, all, params);
+}
+
+/* ------------------------------------------------------------------ provider enumeration & trace info */
+
+static WINAPI ULONG tt_EnumerateTraceGuids(etw_trace_guid_properties **arr, ULONG count, ULONG *ret)
+{
+    if (!ret || (count && !arr)) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lock(etw_lock);
+    std::vector<etw_trace_guid_properties> list;
+    for (ULONG i = 0; i < MAX_PROVIDERS; i++) {
+        if (!providers[i].tag) continue;
+        bool dup = false;
+        for (const auto &x : list) if (x.Guid == providers[i].guid) { dup = true; break; }
+        if (dup) continue;
+        etw_trace_guid_properties gp = {};
+        gp.Guid = providers[i].guid;
+        gp.GuidType = 0;
+        for (ULONG s = 0; s < MAX_SESSIONS; s++) {
+            if (!sessions[s].active) continue;
+            for (const auto &e : sessions[s].enables) {
+                if (e.provider_guid == providers[i].guid) {
+                    gp.IsEnable = TRUE;
+                    gp.LoggerId = sessions[s].logger_id;
+                    gp.EnableLevel = e.level;
+                    gp.EnableFlags = e.flags;
+                    break;
+                }
+            }
+            if (gp.IsEnable) break;
+        }
+        list.push_back(gp);
+    }
+    *ret = (ULONG)list.size();
+    ULONG n = (ULONG)list.size() < count ? (ULONG)list.size() : count;
+    for (ULONG i = 0; i < n; i++) {
+        if (!arr[i]) return ERROR_INVALID_PARAMETER;
+        memcpy(arr[i], &list[i], sizeof(etw_trace_guid_properties));
+    }
+    return list.size() > count ? ERROR_MORE_DATA : ERROR_SUCCESS;
+}
+
+static WINAPI ULONG tt_EnumerateTraceGuidsEx(ULONG cls, void *in, ULONG in_size, void *out, ULONG out_size, ULONG *ret)
+{
+    if (!ret) return ERROR_INVALID_PARAMETER;
+    *ret = 0;
+    tt::ScopedLock lock(etw_lock);
+    if (cls == 0 /* TraceGuidQueryList */ || cls == 2 /* TraceGuidQueryProcess */) {
+        std::vector<GUID> guids;
+        for (ULONG i = 0; i < MAX_PROVIDERS; i++) {
+            if (!providers[i].tag) continue;
+            bool dup = false;
+            for (const auto &g : guids) if (g == providers[i].guid) { dup = true; break; }
+            if (!dup) guids.push_back(providers[i].guid);
+        }
+        ULONG need = (ULONG)(guids.size() * sizeof(GUID));
+        *ret = need;
+        if (need > out_size || (need && !out)) return ERROR_INSUFFICIENT_BUFFER;
+        if (need) memcpy(out, guids.data(), need);
+        return ERROR_SUCCESS;
+    }
+    if (cls == 1 /* TraceGuidQueryInfo */) {
+        if (!in || in_size < sizeof(GUID)) return ERROR_INVALID_PARAMETER;
+        GUID target;
+        memcpy(&target, in, sizeof target);
+        bool reg = false, classic = false;
+        for (ULONG i = 0; i < MAX_PROVIDERS; i++) {
+            if (providers[i].tag && providers[i].guid == target) {
+                reg = true;
+                if (providers[i].classic) classic = true;
+            }
+        }
+        std::vector<etw_trace_enable_info> enables;
+        for (ULONG s = 0; s < MAX_SESSIONS; s++) {
+            if (!sessions[s].active) continue;
+            for (const auto &e : sessions[s].enables) {
+                if (e.provider_guid == target) {
+                    etw_trace_enable_info ti = {};
+                    ti.IsEnabled = 1;
+                    ti.Level = e.level;
+                    ti.LoggerId = sessions[s].logger_id;
+                    ti.EnableProperty = e.enable_property;
+                    ti.MatchAnyKeyword = e.match_any;
+                    ti.MatchAllKeyword = e.match_all;
+                    enables.push_back(ti);
+                }
+            }
+        }
+        bool has_inst = reg || !enables.empty();
+        ULONG need = sizeof(etw_trace_guid_info);
+        if (has_inst) need += sizeof(etw_trace_provider_instance_info) + (ULONG)(enables.size() * sizeof(etw_trace_enable_info));
+        *ret = need;
+        if (!out || out_size < need) return ERROR_INSUFFICIENT_BUFFER;
+        BYTE *p = (BYTE *)out;
+        etw_trace_guid_info gi = { has_inst ? 1u : 0u, 0 };
+        memcpy(p, &gi, sizeof gi);
+        p += sizeof gi;
+        if (has_inst) {
+            etw_trace_provider_instance_info pi = {};
+            pi.NextOffset = 0;
+            pi.EnableCount = (ULONG)enables.size();
+            pi.Pid = current_pid();
+            pi.Flags = classic ? ETW_PROVIDER_FLAG_LEGACY : 0;
+            memcpy(p, &pi, sizeof pi);
+            p += sizeof pi;
+            if (!enables.empty()) memcpy(p, enables.data(), enables.size() * sizeof(etw_trace_enable_info));
+        }
+        return ERROR_SUCCESS;
+    }
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI ULONG tt_TraceSetInformation(ULONG64 h, int cls, void *info, ULONG len)
+{
+    if (!info && len) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lock(etw_lock);
+    if (h) {
+        TraceSession *s = find_session_by_handle_locked(h);
+        if (!s) return ERROR_INVALID_HANDLE;
+        switch (cls) {
+        case 3:  /* TraceStackTracingInfo */
+        case 15: /* TraceCompressionInfo */
+        case 18: /* TraceProviderBinaryTracking */
+            return ERROR_SUCCESS;
+        case 4:  /* TraceSystemTraceEnableFlagsInfo */
+            if (!info || len < sizeof(ULONG)) return ERROR_BAD_LENGTH;
+            memcpy(&s->enable_flags, info, sizeof(ULONG));
+            return ERROR_SUCCESS;
+        default:
+            return ERROR_NOT_SUPPORTED;
+        }
+    }
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI ULONG tt_TraceQueryInformation(ULONG64 h, int cls, void *info, ULONG len, ULONG *ret)
+{
+    if (!info && len) return ERROR_INVALID_PARAMETER;
+    if (ret) *ret = 0;
+    if (cls == 11 /* TraceVersionInfo */) {
+        struct { ULONG ver; ULONG res; } v = { 2, 0 };
+        if (ret) *ret = sizeof v;
+        if (!info || len < sizeof v) return ERROR_BAD_LENGTH;
+        memcpy(info, &v, sizeof v);
+        return ERROR_SUCCESS;
+    }
+    if (cls == 19 /* TraceMaxLoggersQuery */) {
+        ULONG mx = MAX_SESSIONS;
+        if (ret) *ret = sizeof mx;
+        if (!info || len < sizeof mx) return ERROR_BAD_LENGTH;
+        memcpy(info, &mx, sizeof mx);
+        return ERROR_SUCCESS;
+    }
+    if (!h && (cls == 0 || cls == 2)) {
+        ULONG dummy = 0;
+        return tt_EnumerateTraceGuidsEx((ULONG)cls, nullptr, 0, info, len, ret ? ret : &dummy);
+    }
+    if (h) {
+        tt::ScopedLock lock(etw_lock);
+        TraceSession *s = find_session_by_handle_locked(h);
+        if (!s) return ERROR_INVALID_HANDLE;
+        if (cls == 4 /* TraceSystemTraceEnableFlagsInfo */) {
+            if (ret) *ret = sizeof(ULONG);
+            if (!info || len < sizeof(ULONG)) return ERROR_BAD_LENGTH;
+            memcpy(info, &s->enable_flags, sizeof(ULONG));
+            return ERROR_SUCCESS;
+        }
+    }
+    return ERROR_NOT_SUPPORTED;
+}
+
+/* ------------------------------------------------------------------ consumers */
+
+static WINAPI ULONG64 tt_OpenTraceW(etw_trace_logfile *lf) { return open_trace_impl(lf, true); }
+static WINAPI ULONG64 tt_OpenTraceA(etw_trace_logfile *lf) { return open_trace_impl(lf, false); }
+
+static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_filetime *start, const etw_filetime *end)
+{
+    if (!handles || !count || count > MAX_CONSUMERS) return ERROR_INVALID_PARAMETER;
+    LONGLONG ts_start = 0, ts_end = 0;
+    if (start) ts_start = (LONGLONG)(((ULONGLONG)start->dwHighDateTime << 32) | start->dwLowDateTime);
+    if (end)   ts_end = (LONGLONG)(((ULONGLONG)end->dwHighDateTime << 32) | end->dwLowDateTime);
+
+    struct ConsumerBatch {
+        ULONG process_mode;
+        void *buffer_cb;
+        void *event_cb;
+        void *context;
+        etw_trace_logfile lf;
+        std::vector<BufferedEvent> events;
+    };
+    std::vector<ConsumerBatch> batches;
+    batches.reserve(count);
+    {
+        tt::ScopedLock lock(etw_lock);
+        for (ULONG i = 0; i < count; i++) {
+            TraceConsumer *c = find_consumer_by_handle_locked(handles[i]);
+            if (!c) return ERROR_INVALID_HANDLE;
+            ConsumerBatch b;
+            b.process_mode = c->process_mode;
+            b.buffer_cb = c->buffer_cb;
+            b.event_cb = c->event_cb;
+            b.context = c->context;
+            b.lf = c->logfile_copy;
+            TraceSession *s = find_session_by_handle_locked(c->session_handle);
+            if (s && !s->events.empty()) {
+                b.events.assign(std::make_move_iterator(s->events.begin()), std::make_move_iterator(s->events.end()));
+                s->events.clear();
+                s->buffers_written++;
+            }
+            batches.push_back(std::move(b));
+        }
+    }
+
+    for (auto &b : batches) {
+        for (auto &ev : b.events) {
+            if (start && ev.hdr.TimeStamp < ts_start) continue;
+            if (end && ev.hdr.TimeStamp > ts_end) continue;
+            b.lf.CurrentTime = ev.hdr.TimeStamp;
+            if (b.event_cb) {
+                if (b.process_mode & ETW_PROC_EVENT_RECORD) {
+                    etw_event_record rec = {};
+                    rec.EventHeader = ev.hdr;
+                    rec.BufferContext.Alignment = 8;
+                    rec.BufferContext.LoggerId = ev.logger_id;
+                    rec.UserDataLength = (USHORT)(ev.data.size() > 65535 ? 65535 : ev.data.size());
+                    rec.UserData = ev.data.empty() ? nullptr : ev.data.data();
+                    rec.UserContext = b.context;
+                    ((etw_record_cb_t)b.event_cb)(&rec);
+                } else {
+                    etw_event_trace et = {};
+                    et.Header.Size = sizeof et.Header;
+                    et.Header.ThreadId = ev.hdr.ThreadId;
+                    et.Header.ProcessId = ev.hdr.ProcessId;
+                    et.Header.TimeStamp = ev.hdr.TimeStamp;
+                    et.Header.Guid = ev.hdr.ProviderId;
+                    et.MofData = ev.data.empty() ? nullptr : ev.data.data();
+                    et.MofLength = (ULONG)ev.data.size();
+                    ((etw_event_cb_t)b.event_cb)(&et);
+                }
+            }
+        }
+        if (b.buffer_cb) {
+            b.lf.BuffersRead++;
+            if (!((etw_buffer_cb_t)b.buffer_cb)(&b.lf)) return ERROR_CANCELLED;
+        }
+    }
+    return ERROR_SUCCESS;
+}
+
+static WINAPI ULONG tt_CloseTrace(ULONG64 h)
+{
+    tt::ScopedLock lock(etw_lock);
+    TraceConsumer *c = find_consumer_by_handle_locked(h);
+    if (!c) return ERROR_INVALID_HANDLE;
+    c->active = false;
+    c->handle = 0;
+    c->session_handle = 0;
+    c->logger_name.clear();
+    return ERROR_SUCCESS;
+}
+
+static WINAPI ULONG tt_QueryTraceProcessingHandle(ULONG64 h, ULONG cls, void *in, ULONG in_len, void *out, ULONG out_len, ULONG *ret)
+{
+    (void)in; (void)in_len;
+    if (ret) *ret = 0;
+    {
+        tt::ScopedLock lock(etw_lock);
+        if (!find_consumer_by_handle_locked(h)) return ERROR_INVALID_HANDLE;
+    }
+    if (cls == 1 /* EtwQueryPartitionInformation */) {
+        if (ret) *ret = sizeof(etw_trace_partition_info);
+        if (!out || out_len < sizeof(etw_trace_partition_info)) return ERROR_INSUFFICIENT_BUFFER;
+        etw_trace_partition_info pi = {};
+        pi.PartitionType = 1;
+        memcpy(out, &pi, sizeof pi);
+        return ERROR_SUCCESS;
+    }
+    return ERROR_NOT_SUPPORTED;
+}
+
+/* ------------------------------------------------------------------ EventAccessControl / Query / Remove */
+
+static WINAPI ULONG tt_EventAccessControl(GUID *guid, ULONG op, void *sid, ULONG rights, BOOLEAN allow)
+{
+    if (!guid || !sid || op >= 4 || !tt_sec::sid_valid(sid)) return ERROR_INVALID_PARAMETER;
+    DWORD slen = tt_sec::sid_len(sid);
+    EtwAce ace;
+    ace.type = (op == 1 || op == 3) ? 2 /* SYSTEM_AUDIT_ACE_TYPE */ : (allow ? 0 /* ALLOWED */ : 1 /* DENIED */);
+    ace.flags = (op == 1 || op == 3) ? 0xC0 : 0;
+    ace.rights = rights;
+    ace.sid.assign((const BYTE *)sid, (const BYTE *)sid + slen);
+
+    tt::ScopedLock lock(etw_lock);
+    EtwAclEntry *ent = nullptr;
+    for (auto &e : etw_acls) if (e.guid == *guid) { ent = &e; break; }
+    if (!ent) {
+        etw_acls.push_back({});
+        ent = &etw_acls.back();
+        ent->guid = *guid;
+        ent->has_dacl = false;
+        ent->has_sacl = false;
+    }
+    switch (op) {
+    case 0: /* EventSecuritySetDACL */ ent->has_dacl = true; ent->dacl.clear(); ent->dacl.push_back(std::move(ace)); break;
+    case 1: /* EventSecuritySetSACL */ ent->has_sacl = true; ent->sacl.clear(); ent->sacl.push_back(std::move(ace)); break;
+    case 2: /* EventSecurityAddDACL */ ent->has_dacl = true; ent->dacl.push_back(std::move(ace)); break;
+    case 3: /* EventSecurityAddSACL */ ent->has_sacl = true; ent->sacl.push_back(std::move(ace)); break;
+    }
+    return ERROR_SUCCESS;
+}
+
+static WINAPI ULONG tt_EventAccessQuery(GUID *guid, void *buf, ULONG *buf_size)
+{
+    if (!buf_size) return ERROR_INVALID_PARAMETER;
+    std::vector<EtwAce> dacl_aces, sacl_aces;
+    bool has_dacl = false, has_sacl = false;
+    {
+        tt::ScopedLock lock(etw_lock);
+        if (guid) {
+            for (const auto &e : etw_acls) {
+                if (e.guid == *guid) {
+                    has_dacl = e.has_dacl;
+                    has_sacl = e.has_sacl;
+                    dacl_aces = e.dacl;
+                    sacl_aces = e.sacl;
+                    break;
+                }
+            }
+        }
+    }
+    tt_sec::sid_buf owner = tt_sec::user_sid();
+    tt_sec::sid_buf group = tt_sec::none_group_sid();
+    if (!has_dacl) {
+        /* Default ETW GUID DACL: Administrators + SYSTEM + current user granted WMIGUID_ALL_ACCESS (0x120FFF) */
+        tt_sec::sid_buf admins = tt_sec::make_sid(5, { 32, 544 });
+        tt_sec::sid_buf sys = tt_sec::make_sid(5, { 18 });
+        auto push_allow = [&](const tt_sec::sid_buf &sb, ULONG mask) {
+            DWORD sl = tt_sec::sid_len(sb.b);
+            dacl_aces.push_back({ 0, 0, mask, std::vector<BYTE>(sb.b, sb.b + sl) });
+        };
+        push_allow(admins, 0x00120FFFu);
+        push_allow(sys, 0x00120FFFu);
+        push_allow(owner, 0x00120FFFu);
+    }
+    std::vector<BYTE> dacl_bin = build_etw_acl(dacl_aces);
+    std::vector<BYTE> sacl_bin = has_sacl ? build_etw_acl(sacl_aces) : std::vector<BYTE>();
+
+    sd_view v = {};
+    v.part[0] = owner.b;
+    v.part[1] = group.b;
+    v.part[2] = has_sacl ? sacl_bin.data() : nullptr;
+    v.part[3] = dacl_bin.data();
+    v.ctrl = 0x0004 /* SE_DACL_PRESENT */ | (has_sacl ? 0x0010 /* SE_SACL_PRESENT */ : 0);
+    DWORD what = 0x07 | (has_sacl ? 0x08 : 0);
+    std::vector<BYTE> sd = tt_sec::build_sd(v, what);
+
+    if (!buf || *buf_size < sd.size()) {
+        *buf_size = (ULONG)sd.size();
+        return ERROR_MORE_DATA;
+    }
+    memcpy(buf, sd.data(), sd.size());
+    *buf_size = (ULONG)sd.size();
+    return ERROR_SUCCESS;
+}
+
+static WINAPI ULONG tt_EventAccessRemove(GUID *guid)
+{
+    if (!guid) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lock(etw_lock);
+    for (auto it = etw_acls.begin(); it != etw_acls.end(); ++it) {
+        if (it->guid == *guid) { etw_acls.erase(it); break; }
+    }
+    return ERROR_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ ETW instance IDs & consumer callbacks */
+
 static ULONG trace_instance_seq;
 static WINAPI ULONG tt_CreateTraceInstanceId(HANDLE reg, event_instance_info_ *info)
 {
@@ -174,9 +1842,13 @@ static WINAPI ULONG tt_CreateTraceInstanceId(HANDLE reg, event_instance_info_ *i
 }
 static WINAPI ULONG tt_TraceEventInstance(ULONG64 logger, void *hdr, void *inst, void *parent)
 {
-    (void)logger; (void)parent;
+    (void)parent;
     if (!hdr || !inst) return ERROR_INVALID_PARAMETER;
-    return ERROR_INVALID_HANDLE;
+    tt::ScopedLock lock(etw_lock);
+    TraceSession *s = find_session_by_handle_locked(logger);
+    if (!s) return ERROR_INVALID_HANDLE;
+    s->events_written++;
+    return ERROR_SUCCESS;
 }
 
 struct trace_cb_entry_ { GUID guid; void *cb; };
@@ -267,7 +1939,6 @@ static WINAPI ULONG tt_WmiQuerySingleInstanceW(HANDLE h, const WCHAR *name, ULON
     if (!wmi_block_valid(h)) return ERROR_INVALID_HANDLE;
     return ERROR_WMI_INSTANCE_NOT_FOUND;
 }
-struct wmi_guid_info_ { ULONG size; BOOLEAN expensive; BOOLEAN event_only; };
 static WINAPI ULONG tt_WmiQueryGuidInformation(HANDLE h, wmi_guid_info_ *info)
 {
     if (!info) return ERROR_INVALID_PARAMETER;
@@ -378,11 +2049,20 @@ static WINAPI ULONG tt_WmiFileHandleToInstanceNameW(HANDLE h, HANDLE file, ULONG
     return ERROR_WMI_INSTANCE_NOT_FOUND;
 }
 
-TT_EXPORTS("advapi32", etw_provider, TT_X(EventRegister), TT_X(EventUnregister), TT_X(EventWrite), TT_X(EventWriteTransfer),
+/* ------------------------------------------------------------------ exports */
+
+TT_EXPORTS("advapi32", etw_provider,
+    TT_X(EventRegister), TT_X(EventUnregister), TT_X(EventWrite), TT_X(EventWriteTransfer),
     TT_X(EventWriteEx), TT_X(EventWriteString), TT_X(EventEnabled), TT_X(EventProviderEnabled), TT_X(EventSetInformation),
     TT_X(EventActivityIdControl), TT_X(RegisterTraceGuidsW), TT_X(RegisterTraceGuidsA), TT_X(UnregisterTraceGuids), TT_X(TraceEvent),
     TT_X(GetTraceLoggerHandle), TT_X(GetTraceEnableFlags), TT_X(GetTraceEnableLevel), TT_X(TraceMessage), TT_X(TraceMessageVa),
     TT_X(CreateTraceInstanceId), TT_X(TraceEventInstance), TT_X(SetTraceCallback), TT_X(RemoveTraceCallback),
+    TT_X(StartTraceW), TT_X(StartTraceA), TT_X(ControlTraceW), TT_X(ControlTraceA), TT_X(QueryTraceW), TT_X(QueryTraceA),
+    TT_X(StopTraceW), TT_X(StopTraceA), TT_X(UpdateTraceW), TT_X(UpdateTraceA), TT_X(FlushTraceW), TT_X(FlushTraceA),
+    TT_X(QueryAllTracesW), TT_X(QueryAllTracesA), TT_X(EnableTrace), TT_X(EnableTraceEx), TT_X(EnableTraceEx2),
+    TT_X(EnumerateTraceGuids), TT_X(EnumerateTraceGuidsEx), TT_X(OpenTraceW), TT_X(OpenTraceA), TT_X(ProcessTrace),
+    TT_X(CloseTrace), TT_X(TraceSetInformation), TT_X(TraceQueryInformation), TT_X(QueryTraceProcessingHandle),
+    TT_X(EventAccessControl), TT_X(EventAccessQuery), TT_X(EventAccessRemove),
     TT_X(WmiOpenBlock), TT_X(WmiCloseBlock), TT_X(WmiFreeBuffer), TT_X(WmiQueryAllDataA), TT_X(WmiQueryAllDataW),
     TT_X(WmiQuerySingleInstanceA), TT_X(WmiQuerySingleInstanceW), TT_X(WmiQueryGuidInformation),
     TT_X(WmiNotificationRegistrationA), TT_X(WmiNotificationRegistrationW), TT_X(WmiMofEnumerateResourcesA),
@@ -390,11 +2070,25 @@ TT_EXPORTS("advapi32", etw_provider, TT_X(EventRegister), TT_X(EventUnregister),
     TT_X(WmiSetSingleInstanceA), TT_X(WmiSetSingleInstanceW), TT_X(WmiSetSingleItemA), TT_X(WmiSetSingleItemW),
     TT_X(WmiDevInstToInstanceNameA), TT_X(WmiDevInstToInstanceNameW), TT_X(WmiEnumerateGuids),
     TT_X(WmiFileHandleToInstanceNameA), TT_X(WmiFileHandleToInstanceNameW))
-/* wmi.dll forwards all ETW provider & legacy WMI exports to advapi32 on Windows */
+
+/* sechost.dll ETW exports (Windows 7+ host for ETW control/consumer APIs; advapi32 forwards to sechost) */
+TT_EXPORTS("sechost", sechost_etw,
+    TT_X(CloseTrace), TT_X(ControlTraceA), TT_X(ControlTraceW), TT_X(EnableTraceEx2),
+    TT_X(EnumerateTraceGuidsEx), TT_X(EventAccessControl), TT_X(EventAccessQuery), TT_X(EventAccessRemove),
+    TT_X(OpenTraceA), TT_X(OpenTraceW), TT_X(ProcessTrace), TT_X(QueryAllTracesA), TT_X(QueryAllTracesW),
+    TT_X(QueryTraceProcessingHandle), TT_X(RegisterTraceGuidsA), TT_X(RegisterTraceGuidsW),
+    TT_X(RemoveTraceCallback), TT_X(SetTraceCallback), TT_X(StartTraceA), TT_X(StartTraceW),
+    TT_X(StopTraceA), TT_X(StopTraceW), TT_X(TraceQueryInformation), TT_X(TraceSetInformation),
+    TT_X(UnregisterTraceGuids))
+
+/* wmi.dll forwards ETW provider, controller/consumer & legacy WMI exports to advapi32 on Windows */
 TT_EXPORTS("wmi", wmi_etw_provider,
     TT_X(RegisterTraceGuidsW), TT_X(RegisterTraceGuidsA), TT_X(UnregisterTraceGuids), TT_X(TraceEvent),
     TT_X(GetTraceLoggerHandle), TT_X(GetTraceEnableFlags), TT_X(GetTraceEnableLevel),
     TT_X(CreateTraceInstanceId), TT_X(TraceEventInstance), TT_X(SetTraceCallback), TT_X(RemoveTraceCallback),
+    TT_X(StartTraceW), TT_X(StartTraceA), TT_X(ControlTraceW), TT_X(ControlTraceA),
+    TT_X(QueryAllTracesW), TT_X(QueryAllTracesA), TT_X(EnableTrace), TT_X(OpenTraceW), TT_X(OpenTraceA),
+    TT_X(ProcessTrace), TT_X(CloseTrace),
     TT_X(WmiOpenBlock), TT_X(WmiCloseBlock), TT_X(WmiFreeBuffer), TT_X(WmiQueryAllDataA), TT_X(WmiQueryAllDataW),
     TT_X(WmiQuerySingleInstanceA), TT_X(WmiQuerySingleInstanceW), TT_X(WmiQueryGuidInformation),
     TT_X(WmiNotificationRegistrationA), TT_X(WmiNotificationRegistrationW), TT_X(WmiMofEnumerateResourcesA),
@@ -402,9 +2096,11 @@ TT_EXPORTS("wmi", wmi_etw_provider,
     TT_X(WmiSetSingleInstanceA), TT_X(WmiSetSingleInstanceW), TT_X(WmiSetSingleItemA), TT_X(WmiSetSingleItemW),
     TT_X(WmiDevInstToInstanceNameA), TT_X(WmiDevInstToInstanceNameW), TT_X(WmiEnumerateGuids),
     TT_X(WmiFileHandleToInstanceNameA), TT_X(WmiFileHandleToInstanceNameW))
+
 /* ntdll's names: advapi32 and kernelbase forward these to them on Windows */
 #define TT_ETW(n) { "Etw" #n, (void *)tt_##n }
-TT_EXPORTS("ntdll", etw_ntdll, TT_ETW(EventRegister), TT_ETW(EventUnregister), TT_ETW(EventWrite), TT_ETW(EventWriteTransfer),
+TT_EXPORTS("ntdll", etw_ntdll,
+    TT_ETW(EventRegister), TT_ETW(EventUnregister), TT_ETW(EventWrite), TT_ETW(EventWriteTransfer),
     TT_ETW(EventWriteEx), TT_ETW(EventWriteString), TT_ETW(EventEnabled), TT_ETW(EventProviderEnabled), TT_ETW(EventSetInformation),
     TT_ETW(EventActivityIdControl), TT_ETW(RegisterTraceGuidsW), TT_ETW(RegisterTraceGuidsA), TT_ETW(UnregisterTraceGuids),
     { "EtwLogTraceEvent", (void *)tt_TraceEvent }, TT_ETW(GetTraceLoggerHandle), TT_ETW(GetTraceEnableFlags), TT_ETW(GetTraceEnableLevel),
