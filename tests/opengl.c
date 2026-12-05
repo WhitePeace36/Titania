@@ -32,11 +32,13 @@ static HWND make_window(const char *title)
 }
 static void pump(void) { MSG m; while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&m); }
 
-struct gl_race_ctx { HDC dc; HGLRC rc; volatile LONG ready, stop; };
+struct gl_race_ctx { HDC dc; HGLRC rc; int interval; volatile LONG ready, stop; };
 static DWORD WINAPI gl_swap_race_thread(void *arg)
 {
     struct gl_race_ctx *c = (struct gl_race_ctx *)arg;
     if (!wglMakeCurrent(c->dc, c->rc)) { InterlockedExchange(&c->ready, 1); return 1; }
+    BOOL (WINAPI *si)(int) = (BOOL (WINAPI *)(int))wglGetProcAddress("wglSwapIntervalEXT");
+    if (si) si(c->interval);
     InterlockedExchange(&c->ready, 1);
     for (int i = 0; i < 400 && !InterlockedCompareExchange(&c->stop, 0, 0); i++) {
         glClearColor(0.1f, 0.2f, 0.3f, 1.0f);
@@ -377,7 +379,58 @@ int main(int argc, char **argv)
         ReleaseDC(hw, hdc);
     }
 
-    /* ---- Review A-H1: concurrent SwapBuffers on render thread + DestroyWindow on window thread (no wl_surface UAF) */
+    /* ---- BDO Run 7 regression: SwapBuffers with no current context (CEF3 ScopedGLContext calling
+     * wglMakeCurrent(NULL, NULL) before SwapBuffers) and cross-surface SwapBuffers (swapping B while A is current) */
+    {
+        HWND wa = CreateWindowExA(0, "TitaniaGL", "gl unbound A", WS_POPUP | WS_VISIBLE, 0, 0, 128, 128, NULL, NULL, GetModuleHandleA(NULL), NULL);
+        HWND wb = CreateWindowExA(0, "TitaniaGL", "gl unbound B", WS_POPUP | WS_VISIBLE, 140, 0, 128, 128, NULL, NULL, GetModuleHandleA(NULL), NULL);
+        CHECK(wa && wb);
+        pump();
+        HDC dca = GetDC(wa), dcb = GetDC(wb);
+        PIXELFORMATDESCRIPTOR upfd = { sizeof upfd, 1, PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, PFD_TYPE_RGBA, 32 };
+        int fa = ChoosePixelFormat(dca, &upfd), fb = ChoosePixelFormat(dcb, &upfd);
+        CHECK(fa > 0 && SetPixelFormat(dca, fa, &upfd));
+        CHECK(fb > 0 && SetPixelFormat(dcb, fb, &upfd));
+        /* SwapBuffers after SetPixelFormat before any wglMakeCurrent must succeed (Windows parity) */
+        CHECK(SwapBuffers(dcb));
+        HGLRC rca = wglCreateContext(dca), rcb = wglCreateContext(dcb);
+        CHECK(rca && rcb);
+
+        /* 1. Unbound SwapBuffers: draw -> wglMakeCurrent(NULL, NULL) -> SwapBuffers(dca) */
+        CHECK(wglMakeCurrent(dca, rca));
+        glViewport(0, 0, 128, 128);
+        glClearColor(0.0f, 0.5f, 1.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        CHECK(wglMakeCurrent(NULL, NULL) && wglGetCurrentContext() == NULL);
+        for (int i = 0; i < 3; i++) {
+            CHECK(SwapBuffers(dca));
+            CHECK(wglGetCurrentContext() == NULL && wglGetCurrentDC() == NULL);
+            pump();
+        }
+
+        /* 2. Cross-surface SwapBuffers: render B, make A current, SwapBuffers(dcb) -> A stays current! */
+        CHECK(wglMakeCurrent(dcb, rcb));
+        glViewport(0, 0, 128, 128);
+        glClearColor(1.0f, 0.25f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        CHECK(wglMakeCurrent(dca, rca));
+        glClearColor(0.0f, 1.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        CHECK(SwapBuffers(dcb));
+        CHECK(wglGetCurrentContext() == rca && wglGetCurrentDC() == dca);
+        CHECK(pixel_is(16, 16, 0, 255, 0));   /* A's context & draw buffer stayed intact */
+        CHECK(SwapBuffers(dca));
+
+        CHECK(wglMakeCurrent(NULL, NULL));
+        CHECK(wglDeleteContext(rcb));
+        CHECK(wglDeleteContext(rca));
+        ReleaseDC(wb, dcb);
+        ReleaseDC(wa, dca);
+        CHECK(DestroyWindow(wb));
+        CHECK(DestroyWindow(wa));
+    }
+
+    /* ---- Review A-H1 + M4: concurrent SwapBuffers (interval 0 & 1) + DestroyWindow (CLOCK_MONOTONIC wait, no UAF) */
     for (int iter = 0; iter < 6; iter++) {
         HWND rw = CreateWindowExA(0, "TitaniaGL", "gl race", WS_POPUP | WS_VISIBLE, 0, 0, 128, 128, NULL, NULL, GetModuleHandleA(NULL), NULL);
         CHECK(rw != NULL);
@@ -388,7 +441,7 @@ int main(int argc, char **argv)
         CHECK(rfmt > 0 && SetPixelFormat(rdc, rfmt, &rpfd));
         HGLRC rrc = wglCreateContext(rdc);
         CHECK(rrc != NULL);
-        struct gl_race_ctx ctx = { rdc, rrc, 0, 0 };
+        struct gl_race_ctx ctx = { rdc, rrc, iter & 1, 0, 0 };
         HANDLE th = CreateThread(NULL, 0, gl_swap_race_thread, &ctx, 0, NULL);
         CHECK(th != NULL);
         for (int w_i = 0; w_i < 200 && !InterlockedCompareExchange(&ctx.ready, 0, 0); w_i++) Sleep(1);

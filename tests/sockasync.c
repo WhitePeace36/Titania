@@ -551,6 +551,119 @@ static void zero_byte_overlapped_tcp_recv(void)
     closesocket(s); closesocket(c);
 }
 
+/* H6 regression: overlapped UDP/TCP immediate-completion zero-alloc fast path, >16 WSABUF fallback,
+ * IOCP FILE_SKIP_COMPLETION_PORT_ON_SUCCESS, completion-routine immediate APC, and WSAEFAULT/WSAENOTSOCK. */
+static volatile LONG fp_apc_calls;
+static volatile DWORD fp_apc_bytes;
+static void CALLBACK fp_apc_cb(DWORD err, DWORD bytes, LPWSAOVERLAPPED ov, DWORD flags)
+{
+    (void)ov; (void)flags;
+    if (err == 0) { InterlockedIncrement(&fp_apc_calls); fp_apc_bytes = bytes; }
+}
+static void overlapped_fastpath_stress(void)
+{
+    /* 1. UDP burst: 200 immediate-completion WSASendTo + WSARecvFrom packets + IOCP skip mode */
+    SOCKET u1 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    SOCKET u2 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    CHECK(u1 != INVALID_SOCKET && u2 != INVALID_SOCKET);
+    struct sockaddr_in a1 = { AF_INET }; a1.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(u1, (struct sockaddr *)&a1, sizeof a1) == 0);
+    int al1 = sizeof a1; getsockname(u1, (struct sockaddr *)&a1, &al1);
+    struct sockaddr_in a2 = { AF_INET }; a2.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(u2, (struct sockaddr *)&a2, sizeof a2) == 0);
+    int al2 = sizeof a2; getsockname(u2, (struct sockaddr *)&a2, &al2);
+
+    HANDLE cp = CreateIoCompletionPort((HANDLE)u1, NULL, 0xABCD, 0);
+    CHECK(cp != NULL);
+    CHECK(SetFileCompletionNotificationModes((HANDLE)u1, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS));
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    CHECK(ev != NULL);
+
+    for (int i = 0; i < 200; i++) {
+        char tx[16], rx[16] = { 0 };
+        memcpy(tx, "pkt", 3); tx[3] = (char)(i & 0x7F);
+        WSABUF sb = { 4, tx }, rb = { sizeof rx, rx };
+        WSAOVERLAPPED sov = { 0 }, rov = { 0 };
+        sov.hEvent = ev; rov.hEvent = ev;
+        DWORD sent = 0, recvd = 0, flags = 0;
+        CHECK(WSASendTo(u2, &sb, 1, &sent, 0, (struct sockaddr *)&a1, sizeof a1, &sov, NULL) == 0 && sent == 4);
+        /* Wait briefly until kernel delivers loopback packet so WSARecvFrom hits immediate fast path */
+        WSAPOLLFD pfd = { u1, POLLRDNORM, 0 };
+        CHECK(WSAPoll(&pfd, 1, 1000) == 1 && (pfd.revents & POLLRDNORM));
+        struct sockaddr_in from = { 0 }; int fl = sizeof from;
+        int rc = WSARecvFrom(u1, &rb, 1, &recvd, &flags, (struct sockaddr *)&from, &fl, &rov, NULL);
+        CHECK(rc == 0 && recvd == 4 && memcmp(rx, tx, 4) == 0 && from.sin_port == a2.sin_port);
+    }
+    /* Because FILE_SKIP_COMPLETION_PORT_ON_SUCCESS was set, immediate completions must NOT have queued to cp */
+    DWORD got = 0; ULONG_PTR key = 0; LPOVERLAPPED pov = NULL;
+    CHECK(!GetQueuedCompletionStatus(cp, &got, &key, &pov, 0) && GetLastError() == WAIT_TIMEOUT);
+
+    /* 2. Pending UDP WSARecvFrom -> async completion via IOCP */
+    {
+        char rx[16] = { 0 }; WSABUF rb = { sizeof rx, rx };
+        WSAOVERLAPPED rov = { 0 }; DWORD recvd = 0, flags = 0;
+        CHECK(WSARecvFrom(u1, &rb, 1, &recvd, &flags, NULL, NULL, &rov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+        CHECK(sendto(u2, "async", 5, 0, (struct sockaddr *)&a1, sizeof a1) == 5);
+        CHECK(GetQueuedCompletionStatus(cp, &got, &key, &pov, 2000) && key == 0xABCD && pov == &rov && got == 5 && !memcmp(rx, "async", 5));
+    }
+
+    /* 3. Immediate completion routine (APC) on overlapped WSASendTo */
+    {
+        fp_apc_calls = 0; fp_apc_bytes = 0;
+        char tx[8] = "apcfast"; WSABUF sb = { 7, tx };
+        WSAOVERLAPPED sov = { 0 }; DWORD sent = 0;
+        CHECK(WSASendTo(u2, &sb, 1, &sent, 0, (struct sockaddr *)&a1, sizeof a1, &sov, fp_apc_cb) == 0 && sent == 7);
+        SleepEx(100, TRUE);
+        CHECK(fp_apc_calls == 1 && fp_apc_bytes == 7);
+        char drain[16]; recv(u1, drain, sizeof drain, 0);
+    }
+
+    /* 4. Error paths on fast path: invalid OVERLAPPED -> WSAEFAULT */
+    {
+        char tx[4] = "bad"; WSABUF sb = { 3, tx }; DWORD sent = 0, flags = 0;
+        CHECK(WSASendTo(u2, &sb, 1, &sent, 0, (struct sockaddr *)&a1, sizeof a1, (WSAOVERLAPPED *)(uintptr_t)0x1000, NULL) == SOCKET_ERROR
+              && WSAGetLastError() == WSAEFAULT);
+        CHECK(WSARecvFrom(u1, &sb, 1, &sent, &flags, NULL, NULL, (WSAOVERLAPPED *)(uintptr_t)0x1000, NULL) == SOCKET_ERROR
+              && WSAGetLastError() == WSAEFAULT);
+    }
+
+    /* 5. TCP scatter-gather: stack fast path (4 bufs) and >16 heap fallback (20 bufs) */
+    {
+        SOCKET c, s;
+        pair(&c, &s);
+        char chunks[20][4];
+        WSABUF wbs[20];
+        for (int i = 0; i < 20; i++) {
+            memset(chunks[i], 'A' + i, 4);
+            wbs[i].buf = chunks[i]; wbs[i].len = 4;
+        }
+        WSAOVERLAPPED ov = { 0 }; ov.hEvent = ev; DWORD n = 0, fl = 0;
+        CHECK(WSASend(c, wbs, 4, &n, 0, &ov, NULL) == 0 && n == 16);
+        char rbuf[80] = { 0 }; WSABUF rwb = { 16, rbuf };
+        WSAPOLLFD pfd = { s, POLLRDNORM, 0 };
+        CHECK(WSAPoll(&pfd, 1, 1000) == 1);
+        CHECK(WSARecv(s, &rwb, 1, &n, &fl, &ov, NULL) == 0 && n == 16 && !memcmp(rbuf, "AAAABBBBCCCCDDDD", 16));
+
+        /* >16 buffers (20 bufs = 80 bytes) */
+        ResetEvent(ev); memset(&ov, 0, sizeof ov); ov.hEvent = ev; n = 0;
+        int rc = WSASend(c, wbs, 20, &n, 0, &ov, NULL);
+        CHECK(rc == 0 && n == 80);
+        size_t tot = 0;
+        while (tot < 80) {
+            int k = recv(s, rbuf + tot, (int)(80 - tot), 0);
+            CHECK(k > 0);
+            if (k <= 0) break;
+            tot += (size_t)k;
+        }
+        CHECK(tot == 80 && !memcmp(rbuf + 76, "TTTT", 4));
+        closesocket(c); closesocket(s);
+    }
+
+    CloseHandle(ev);
+    CloseHandle(cp);
+    closesocket(u1); closesocket(u2);
+}
+
 int main(void)
 {
     WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
@@ -564,6 +677,7 @@ int main(void)
     cancelio_thread();
     overlapped_event_reset();
     zero_byte_overlapped_tcp_recv();
+    overlapped_fastpath_stress();
     WSACleanup();
     if (!fails) printf("SOCKASYNC OK\n");
     return fails;

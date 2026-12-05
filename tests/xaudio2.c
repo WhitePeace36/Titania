@@ -2353,6 +2353,110 @@ static void test_callbacks_unlocked(IXAudio2 *xa)
     DeleteCriticalSection(&cbl_cs);
 }
 
+/* C4 regression: concurrent SetOutputMatrix/SetChannelVolumes/SetFilterParameters/SetFrequencyRatio
+ * (both COMMIT_NOW and deferred opset) + FlushSourceBuffers + DestroyVoice + immediate VirtualFree(pAudioData)
+ * under active unlocked DSP mixing, plus >64-float deferred output matrix parity. */
+struct dsp3d_ctx {
+    IXAudio2 *xa;
+    IXAudio2SubmixVoice *sub;
+    volatile LONG stop;
+    volatile LONG iters;
+    volatile LONG errs;
+};
+static DWORD WINAPI dsp3d_worker(void *arg)
+{
+    struct dsp3d_ctx *c = (struct dsp3d_ctx *)arg;
+    XAUDIO2_SEND_DESCRIPTOR sd = { XAUDIO2_SEND_USEFILTER, (IXAudio2Voice *)c->sub };
+    XAUDIO2_VOICE_SENDS sends = { 1, &sd };
+    while (!InterlockedCompareExchange(&c->stop, 0, 0)) {
+        short *pcm = (short *)VirtualAlloc(NULL, 48000 * 2 * sizeof(short), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!pcm) { InterlockedIncrement(&c->errs); break; }
+        for (int i = 0; i < 4800; i++) pcm[i] = (short)((i * 37) & 0x1FFF);
+        IXAudio2SourceVoice *v = NULL;
+        if (IXAudio2_CreateSourceVoice(c->xa, &v, &life_fmt, XAUDIO2_VOICE_USEFILTER, 4.0f, NULL, &sends, NULL) != S_OK || !v) {
+            VirtualFree(pcm, 0, MEM_RELEASE);
+            InterlockedIncrement(&c->errs);
+            break;
+        }
+        XAUDIO2_BUFFER b = { 0 };
+        b.AudioBytes = 48000 * 2 * sizeof(short);
+        b.pAudioData = (const BYTE *)pcm;
+        b.LoopCount = XAUDIO2_LOOP_INFINITE;
+        IXAudio2SourceVoice_SubmitSourceBuffer(v, &b, NULL);
+        IXAudio2SourceVoice_Start(v, 0, XAUDIO2_COMMIT_NOW);
+        for (int k = 0; k < 24; k++) {
+            float mat[4] = { 0.5f + 0.01f * k, 0.25f, 0.25f, 0.5f - 0.01f * k };
+            float cv[2] = { 0.8f, 0.6f };
+            XAUDIO2_FILTER_PARAMETERS fp = { LowPassFilter, 0.4f + 0.01f * k, 1.0f };
+            UINT32 op = (k & 3) == 0 ? 77u : XAUDIO2_COMMIT_NOW;
+            if (IXAudio2SourceVoice_SetOutputMatrix(v, (IXAudio2Voice *)c->sub, 2, 2, mat, op) != S_OK)
+                InterlockedIncrement(&c->errs);
+            if (IXAudio2SourceVoice_SetChannelVolumes(v, 2, cv, op) != S_OK)
+                InterlockedIncrement(&c->errs);
+            if (IXAudio2SourceVoice_SetVolume(v, 0.5f, op) != S_OK)
+                InterlockedIncrement(&c->errs);
+            if (IXAudio2SourceVoice_SetFrequencyRatio(v, 0.9f + 0.02f * (k & 7), op) != S_OK)
+                InterlockedIncrement(&c->errs);
+            if (IXAudio2SourceVoice_SetFilterParameters(v, &fp, op) != S_OK)
+                InterlockedIncrement(&c->errs);
+            if (IXAudio2SourceVoice_SetOutputFilterParameters(v, (IXAudio2Voice *)c->sub, &fp, op) != S_OK)
+                InterlockedIncrement(&c->errs);
+            if (op != XAUDIO2_COMMIT_NOW) IXAudio2_CommitChanges(c->xa, op);
+            XAUDIO2_VOICE_STATE st = { 0 };
+            IXAudio2SourceVoice_GetState(v, &st, 0);
+            if ((k & 7) == 7) Sleep(1);
+        }
+        IXAudio2SourceVoice_FlushSourceBuffers(v);
+        IXAudio2SourceVoice_DestroyVoice(v);
+        /* DestroyVoice MUST be synchronous with respect to unlocked DSP decode: immediate unmap catches any UAF */
+        VirtualFree(pcm, 0, MEM_RELEASE);
+        InterlockedIncrement(&c->iters);
+    }
+    return 0;
+}
+static void test_unlocked_dsp_3d_race(IXAudio2 *xa, IXAudio2MasteringVoice *master)
+{
+    (void)master;
+    /* 1. Verify deferred opset >64-float output matrix (9x9 = 81 floats -> Pending::fbig) and COMMIT_NOW */
+    IXAudio2SubmixVoice *s9a = NULL, *s9b = NULL;
+    CHECK(IXAudio2_CreateSubmixVoice(xa, &s9b, 9, 48000, 0, 2, NULL, NULL) == S_OK && s9b);
+    XAUDIO2_SEND_DESCRIPTOR sd9 = { 0, (IXAudio2Voice *)s9b };
+    XAUDIO2_VOICE_SENDS sends9 = { 1, &sd9 };
+    CHECK(IXAudio2_CreateSubmixVoice(xa, &s9a, 9, 48000, 0, 1, &sends9, NULL) == S_OK && s9a);
+    if (s9a && s9b) {
+        float m81[81], got81[81];
+        for (int i = 0; i < 81; i++) m81[i] = (float)(i + 1) / 100.0f;
+        CHECK(IXAudio2SubmixVoice_SetOutputMatrix(s9a, (IXAudio2Voice *)s9b, 9, 9, m81, 55u) == S_OK);
+        memset(got81, 0, sizeof got81);
+        IXAudio2SubmixVoice_GetOutputMatrix(s9a, (IXAudio2Voice *)s9b, 9, 9, got81);
+        CHECK(fabsf(got81[80] - m81[80]) > 0.01f);   /* not committed yet */
+        CHECK(IXAudio2_CommitChanges(xa, 55u) == S_OK);
+        IXAudio2SubmixVoice_GetOutputMatrix(s9a, (IXAudio2Voice *)s9b, 9, 9, got81);
+        CHECK(fabsf(got81[0] - m81[0]) < 1e-5f && fabsf(got81[80] - m81[80]) < 1e-5f);
+        m81[0] = 0.77f; m81[80] = 0.33f;
+        CHECK(IXAudio2SubmixVoice_SetOutputMatrix(s9a, (IXAudio2Voice *)s9b, 9, 9, m81, XAUDIO2_COMMIT_NOW) == S_OK);
+        IXAudio2SubmixVoice_GetOutputMatrix(s9a, (IXAudio2Voice *)s9b, 9, 9, got81);
+        CHECK(fabsf(got81[0] - 0.77f) < 1e-5f && fabsf(got81[80] - 0.33f) < 1e-5f);
+    }
+    if (s9a) IXAudio2SubmixVoice_DestroyVoice(s9a);
+    if (s9b) IXAudio2SubmixVoice_DestroyVoice(s9b);
+
+    /* 2. Concurrent 3D updates + DestroyVoice + VirtualFree under active unlocked DSP mixing */
+    IXAudio2SubmixVoice *sub = NULL;
+    CHECK(IXAudio2_CreateSubmixVoice(xa, &sub, 2, 48000, XAUDIO2_VOICE_USEFILTER, 0, NULL, NULL) == S_OK && sub);
+    if (!sub) return;
+    struct dsp3d_ctx ctx = { xa, sub, 0, 0, 0 };
+    HANDLE th[4];
+    for (int i = 0; i < 4; i++) th[i] = CreateThread(NULL, 0, dsp3d_worker, &ctx, 0, NULL);
+    Sleep(400);
+    InterlockedExchange(&ctx.stop, 1);
+    CHECK(WaitForMultipleObjects(4, th, TRUE, 15000) == WAIT_OBJECT_0);
+    for (int i = 0; i < 4; i++) CloseHandle(th[i]);
+    CHECK(ctx.errs == 0 && ctx.iters >= 16);
+    IXAudio2SubmixVoice_DestroyVoice(sub);
+    CHECK(le_settle(2));
+}
+
 static void test_lifetime(HMODULE xa_dll)
 {
     create_t create = (create_t)GetProcAddress(xa_dll, "XAudio2Create");
@@ -2371,6 +2475,7 @@ static void test_lifetime(HMODULE xa_dll)
         test_destroy_in_callback(xa);
         test_flush_in_callback(xa);
         test_stress(xa);
+        test_unlocked_dsp_3d_race(xa, master);
         test_callbacks_unlocked(xa);
     }
     IXAudio2_Release(xa);

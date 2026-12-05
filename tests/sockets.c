@@ -64,6 +64,22 @@ int main(void) {
     char b[16] = { 0 }; struct sockaddr_in from; int fl = sizeof from;
     CHECK(recvfrom(u1, b, sizeof b, 0, (struct sockaddr *)&from, &fl) == 5 && !strcmp(b, "dgram") && from.sin_family == AF_INET, "udp recvfrom");
     closesocket(u1); closesocket(u2);
+    /* H6 regression: WSAPoll stack path (<=32 sockets) and heap fallback (>32 sockets) */
+    {
+        SOCKET us[40]; WSAPOLLFD pfds[40]; struct sockaddr_in ua = { AF_INET }; ua.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        int ual = sizeof ua;
+        for (int i = 0; i < 40; i++) {
+            us[i] = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            pfds[i].fd = us[i]; pfds[i].events = POLLRDNORM; pfds[i].revents = 0;
+        }
+        bind(us[39], (struct sockaddr *)&ua, sizeof ua); getsockname(us[39], (struct sockaddr *)&ua, &ual);
+        CHECK(WSAPoll(pfds, 16, 1) == 0, "WSAPoll stack-path timeout");
+        CHECK(WSAPoll(pfds, 40, 1) == 0, "WSAPoll heap-path timeout");
+        sendto(us[0], "hi", 2, 0, (struct sockaddr *)&ua, sizeof ua);
+        CHECK(WSAPoll(pfds, 40, 1000) == 1 && (pfds[39].revents & POLLRDNORM), "WSAPoll 40-socket readable");
+        char db[4]; recv(us[39], db, sizeof db, 0);
+        for (int i = 0; i < 40; i++) closesocket(us[i]);
+    }
     /* resolver */
     struct addrinfo hints = { 0 }, *res = NULL; hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM; hints.ai_flags = AI_NUMERICSERV;
     CHECK(getaddrinfo("localhost", "8080", &hints, &res) == 0 && res, "getaddrinfo localhost");
