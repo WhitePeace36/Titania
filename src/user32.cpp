@@ -69,6 +69,7 @@ void tt_user32::note_input(void) { raise_word(last_input_word()); }
 void tt_user_note_input(void) { note_input(); }   /* wayland.cpp: the seat's idle notifier resumed */
 POINT tt_user32::cursor_pos;                   /* virtual cursor in screen coordinates */
 double tt_user32::vcur_x, tt_user32::vcur_y;
+pthread_mutex_t tt_user32::input_state_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* what an entry counts as for GetQueueStatus / GetInputState and the "new" bits: Titania's internal
  * messages are reported as the class they are retrieved with (input-ordered ones as keys, the others
@@ -109,7 +110,7 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
     if (m == WM_MOUSEMOVE && qs == QS_MOUSEMOVE_ && q->tail != q->head) {
         int last = (q->tail + QMAX - 1) % QMAX;
         if (q->ring[last].message == WM_MOUSEMOVE && q->ring[last].hwnd == h && q->hw[last] == hw && q->qs[last] == qs) {
-            q->ring[last].wParam = w; q->ring[last].lParam = l; q->ring[last].time = msg_time(); q->ring[last].pt = cursor_pos;
+            q->ring[last].wParam = w; q->ring[last].lParam = l; q->ring[last].time = msg_time(); q->ring[last].pt = cursor_pos_get();
             q->extra[last] = in_send_input ? (LPARAM)injected_extra : 0;
             __atomic_or_fetch(&q->changed, (uint32_t)qs, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&q->lock);
@@ -117,7 +118,7 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
             return true;
         }
     }
-    q->ring[q->tail] = (MSG){ h, m, w, l, msg_time(), cursor_pos };
+    q->ring[q->tail] = (MSG){ h, m, w, l, msg_time(), cursor_pos_get() };
     q->hw[q->tail] = hw;
     q->qs[q->tail] = qs;
     q->xc[q->tail] = xc;

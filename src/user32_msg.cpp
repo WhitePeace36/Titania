@@ -313,7 +313,7 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
             return true;
         }
         if (pass == 0 && q->quit && (mask & QS_POSTMESSAGE_) && range_matches(fmin, fmax, WM_QUIT)) {
-            *out = (MSG){ NULL, WM_QUIT, (WPARAM)q->quit_code, 0, msg_time(), cursor_pos };
+            *out = (MSG){ NULL, WM_QUIT, (WPARAM)q->quit_code, 0, msg_time(), cursor_pos_get() };
             if (remove) q->quit = false;
             pthread_mutex_unlock(&q->lock);
             return true;
@@ -331,7 +331,7 @@ paint:
                 if (!hwnd_matches(filter, w->hwnd)) continue;
                 for (tt_window *p = w; (tt_is_child(p)) && (p = tt_window_get(p->parent)) && p->thread == q->owner; )
                     if (p->needs_paint && hwnd_matches(filter, p->hwnd)) w = p;
-                *out = (MSG){ w->hwnd, WM_PAINT, 0, 0, msg_time(), cursor_pos };
+                *out = (MSG){ w->hwnd, WM_PAINT, 0, 0, msg_time(), cursor_pos_get() };
                 __atomic_store_n(&q->paint_hint, 1, __ATOMIC_RELEASE);
                 return true;
             }
@@ -344,7 +344,7 @@ paint:
         uint64_t now = now_ms();
         for (tt_timer *t = q->timers; t; t = t->next) {
             if (t->due > now || !hwnd_matches(filter, t->hwnd)) continue;
-            *out = (MSG){ t->hwnd, WM_TIMER, t->id, (LPARAM)t->proc, msg_time(), cursor_pos };
+            *out = (MSG){ t->hwnd, WM_TIMER, t->id, (LPARAM)t->proc, msg_time(), cursor_pos_get() };
             if (remove) { t->due = now + (t->ms ? t->ms : 1); timers_changed_locked(q); }
             pthread_mutex_unlock(&q->lock);
             return true;

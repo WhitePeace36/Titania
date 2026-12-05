@@ -595,13 +595,17 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     if (focus_hwnd == h) focus_hwnd = NULL;
     if (__atomic_load_n(&active_hwnd, __ATOMIC_RELAXED) == h) {
         __atomic_store_n(&active_hwnd, (HWND)NULL, __ATOMIC_RELAXED);
-        __atomic_store_n(&lock_from_warp, false, __ATOMIC_RELAXED);
+        pthread_mutex_lock(&input_state_lock);
+        lock_from_warp = false;
+        pthread_mutex_unlock(&input_state_lock);
         tt_wnf_foreground(false);
         update_pointer_mode();
     }
     if (wl_focus_hwnd == h) __atomic_store_n(&wl_focus_hwnd, (HWND)NULL, __ATOMIC_RELAXED);   /* the compositor focuses another surface next */
     if (capture_hwnd == h) capture_hwnd = NULL;   /* the capture goes with its window (Wine's server clears it silently too) */
+    pthread_mutex_lock(&input_state_lock);
     if (pointer_window == w) pointer_window = NULL;   /* the backend's leave for a dead surface never comes */
+    pthread_mutex_unlock(&input_state_lock);
     hotkeys_window_destroyed(h);
     pointer_window_destroyed(h);
     if (w->parent && !tt_window_get(w->parent) && tt_xwin_owner(w->parent, NULL))   /* a child of another process's window: it forgets it */

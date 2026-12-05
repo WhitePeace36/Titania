@@ -53,7 +53,9 @@ HWND clip_owner, clip_open_wnd, clip_viewer;
 tt_thread *clip_owner_thread;             /* renders delayed formats */
 DWORD clip_open_tid;
 DWORD clip_seq = 1;
-bool clip_changed, clip_rendering;
+bool clip_changed;
+int clip_rendering;
+thread_local bool in_render_format;
 DWORD clip_render_all_tid;   /* the owner's thread in its WM_RENDERALLFORMATS: data it sets again is not a change */
 DWORD cur_tid() { return k32<DWORD (WINAPI *)(void)>("GetCurrentThreadId")(); }
 bool foreign_pending; std::vector<std::string> foreign_mimes;   /* from the event thread, applied by the next call */
@@ -469,14 +471,35 @@ void apply_foreign()
     for (auto &f : foreign_formats(foreign_mimes, false)) clip.push_back({ f.first, nullptr, false, f.second });
 }
 
-/* data for a foreign entry: read and converted on first use */
-HANDLE render_foreign(clip_entry &e)
+/* data for a foreign entry: read and converted outside clip_lock so tt-wayland never stalls */
+HANDLE render_foreign(UINT fmt, const std::string &mime)
 {
-    std::string mime = e.mime, b;
-    if (!tt_wl_clip_read(mime.c_str(), b, 5000)) return nullptr;   /* Windows programs wait on a slow source too */
-    std::string d = import_bytes(e.fmt, mime, b);
-    HANDLE h = d.empty() && (is_text(e.fmt) || is_image(e.fmt) || e.fmt == CF_HDROP) ? nullptr : global_from(d.data(), d.size());
-    e.data = h;
+    DWORD seq = clip_seq;
+    pthread_mutex_unlock(&clip_lock);
+    std::string b;
+    bool ok = tt_wl_clip_read(mime.c_str(), b, 5000);   /* Windows programs wait on a slow source too */
+    std::string d;
+    HANDLE h = nullptr;
+    if (ok) {
+        d = import_bytes(fmt, mime, b);
+        h = d.empty() && (is_text(fmt) || is_image(fmt) || fmt == CF_HDROP) ? nullptr : global_from(d.data(), d.size());
+    }
+    pthread_mutex_lock(&clip_lock);
+    if (!ok || !h) return nullptr;
+    if (clip_seq != seq || foreign_pending) {
+        if (fmt == CF_BITMAP) g32<BOOL (WINAPI *)(HANDLE)>("DeleteObject")(h); else global_free(h);
+        return nullptr;
+    }
+    clip_entry *e = find(fmt);
+    if (!e) {
+        if (fmt == CF_BITMAP) g32<BOOL (WINAPI *)(HANDLE)>("DeleteObject")(h); else global_free(h);
+        return nullptr;
+    }
+    if (e->data) {
+        if (fmt == CF_BITMAP) g32<BOOL (WINAPI *)(HANDLE)>("DeleteObject")(h); else global_free(h);
+        return e->data;
+    }
+    e->data = h;
     return h;
 }
 
@@ -486,11 +509,20 @@ HANDLE get(UINT fmt)
 {
     clip_entry *e = find(fmt);
     if (e) {
-        if (!e->data && !e->mime.empty()) render_foreign(*e);
-        else if (!e->data && clip_owner && !clip_rendering) {   /* delayed rendering */
-            clip_rendering = true;
-            u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW")(clip_owner, 0x0305 /* WM_RENDERFORMAT */, fmt, 0);
-            clip_rendering = false;
+        if (!e->data && !e->mime.empty()) {
+            std::string mime = e->mime;
+            return render_foreign(fmt, mime);
+        }
+        if (!e->data && clip_owner && !in_render_format) {   /* delayed rendering: drop clip_lock to prevent cross-thread ABBA deadlock */
+            HWND owner = clip_owner;
+            clip_rendering++;
+            in_render_format = true;
+            pthread_mutex_unlock(&clip_lock);
+            u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW")(owner, 0x0305 /* WM_RENDERFORMAT */, fmt, 0);
+            pthread_mutex_lock(&clip_lock);
+            in_render_format = false;
+            clip_rendering--;
+            if (foreign_pending) return nullptr;
             e = find(fmt);
         }
         return e ? e->data : nullptr;
@@ -534,7 +566,15 @@ HANDLE synthesize(UINT want)
             out = global_from(d.data(), d.size());
         }
     } else return nullptr;
-    if (out) clip.push_back({ want, out, true, std::string() });
+    if (out) {
+        if (clip_entry *ex = find(want)) {
+            if (ex->data) {
+                if (want == CF_BITMAP) g32<BOOL (WINAPI *)(HANDLE)>("DeleteObject")(out); else global_free(out);
+                return ex->data;
+            }
+            ex->data = out;
+        } else clip.push_back({ want, out, true, std::string() });
+    }
     return out;
 }
 bool available(UINT fmt)
@@ -640,10 +680,13 @@ void render_delayed(void *p)
     {
         tt::ScopedLock l(clip_lock);
         if (j->gen == export_gen) {
-            for (export_item &e : exports) if (e.mime == j->mime) x = e;
-            HANDLE h = get(x.fmt);
-            UINT as;
-            if (h) { x.raw = raw_of(x.fmt, &as); x.fmt = as; }
+            bool found = false;
+            for (export_item &e : exports) if (e.mime == j->mime) { x = e; found = true; break; }
+            if (found && x.fmt) {
+                HANDLE h = get(x.fmt);
+                UINT as;
+                if (h && j->gen == export_gen) { x.raw = raw_of(x.fmt, &as); x.fmt = as; }
+            }
         }
     }
     start_writer(j->fd, x);

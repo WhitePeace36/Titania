@@ -256,6 +256,7 @@ int client_w(const tt_window *w);
 extern HCURSOR current_cursor;
 uint32_t current_dpi_ctx(void);
 extern POINT cursor_pos;
+extern pthread_mutex_t input_state_lock;   /* leaf lock for cursor_pos, vcur_x/y, clip_rect/active, pointer_locked/lock_from_warp/pointer_window; NEVER held across tt_wl_* */
 extern struct tt_msgq dead_queue;
 tt_window *deepest_child(tt_window *w, POINT pt);
 void descendants(HWND parent, std::vector<HWND> &out);
@@ -443,6 +444,13 @@ void frame_insets(const tt_window *w, RECT *ins);
 using namespace tt_user32;
 
 /* hot helpers, inline in every file */
+static inline POINT cursor_pos_get(void)
+{
+    pthread_mutex_lock(&input_state_lock);
+    POINT p = cursor_pos;
+    pthread_mutex_unlock(&input_state_lock);
+    return p;
+}
 struct queue_ref {
     struct tt_msgq *q;
     bool held;
