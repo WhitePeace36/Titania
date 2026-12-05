@@ -134,23 +134,44 @@ entry *attach(dev_t dev, ino_t ino)
     entries.push_back(e);
     return e;
 }
+/* remove the lock file only if nobody else holds B_OPEN and the path still names this exact inode */
+void unlink_if_same(entry *e)   /* guard held */
+{
+    if (others(e->fd, B_OPEN)) return;
+    std::string p = lock_path(e->dev, e->ino);
+    struct stat a, b;
+    if (!fstat(e->fd, &a) && !lstat(p.c_str(), &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev)
+        unlink(p.c_str());
+}
 /* drop the guard; an entry the process no longer uses goes, with the lock file if nobody else uses it */
 void drop(entry *e)   /* guard held */
 {
-    if (!others(e->fd, B_OPEN)) unlink(lock_path(e->dev, e->ino).c_str());
+    unlink_if_same(e);
     close(e->fd);   /* releases the guard */
     for (size_t i = 0; i < entries.size(); i++) if (entries[i] == e) { entries[i] = entries.back(); entries.pop_back(); break; }
     delete e;
 }
-void release(entry *e)
+void release_no_evict(entry *e)
 {
     if (e->cnt[B_OPEN]) { unguard(e->fd); return; }
-    if (idle.size() < IDLE_MAX) { e->idle = true; idle.push_back(e); unguard(e->fd); return; }
-    entry *old = idle.front();   /* the cache is full: the oldest goes for good */
-    idle.erase(idle.begin());
-    guard(old->fd);
-    drop(old);
-    drop(e);
+    e->idle = true;
+    idle.push_back(e);
+    unguard(e->fd);
+}
+/* evict excess idle entries one by one with no other OFD guard held (prevents cross-process ABBA deadlock) */
+void trim_idle()
+{
+    while (idle.size() > IDLE_MAX) {
+        entry *old = idle.front();
+        idle.erase(idle.begin());
+        guard(old->fd);
+        drop(old);
+    }
+}
+void release(entry *e)
+{
+    release_no_evict(e);
+    trim_idle();
 }
 /* the access an open counts with: read (FILE_READ_DATA, FILE_EXECUTE), write (FILE_WRITE_DATA,
  * FILE_APPEND_DATA), delete; the share mode bits have the same order */
@@ -516,8 +537,9 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
                                  : errno == EACCES || errno == EPERM ? ST_ACCESS_DENIED : (NTSTATUS)0xC000003A;
         else { tt_shortcuts_changed_unix(src); tt_shortcuts_changed_unix(dst); }
     }
-    if (ed) release(ed);
-    if (es) release(es);
+    if (ed) release_no_evict(ed);
+    if (es) release_no_evict(es);
+    trim_idle();
     return st;
 }
 
@@ -554,7 +576,7 @@ void tt_share_exit(void)
 {
     if (pthread_mutex_trylock(&share_lock)) return;
     for (entry *e : idle) {
-        if (lk(e->fd, F_OFD_SETLK, F_WRLCK, B_GUARD) && !others(e->fd, B_OPEN)) unlink(lock_path(e->dev, e->ino).c_str());
+        if (lk(e->fd, F_OFD_SETLK, F_WRLCK, B_GUARD)) unlink_if_same(e);
         close(e->fd);
     }
     idle.clear();
