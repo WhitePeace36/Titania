@@ -27,6 +27,7 @@
 #include <sys/sysinfo.h>
 #include <sys/times.h>
 #include <sys/random.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 #include <wctype.h>
@@ -2176,49 +2177,143 @@ static void md5_transform(uint32_t state[4], const uint8_t block[64])
     state[0] += a; state[1] += b; state[2] += c; state[3] += d;
 }
 
-static WINAPI void tt_MD5Init(void *ctx_raw)
+extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp */
+extern bool tt_vm_guard_consume(const void *addr);                  /* kernel32_vm.cpp */
+#ifndef __x86_64__
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+#endif
+
+struct md5_fault {
+    DWORD code;
+    ULONG_PTR info[2];
+};
+
+static bool md5_safe_read(void *dst, const void *src, size_t n, md5_fault *flt)
 {
-    if (!ctx_raw) return;
-    uint32_t hdr[6] = { 0, 0, 0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u };
-    memcpy(ctx_raw, hdr, sizeof hdr);
+    pid_t pid = getpid();
+    uintptr_t a = (uintptr_t)src;
+    uint8_t *out = (uint8_t *)dst;
+    bool retried = false;
+    while (n) {
+        size_t max_no_wrap = (~(uintptr_t)0 - a) + 1;
+        size_t chunk = (a && n > max_no_wrap) ? max_no_wrap : n;
+        struct iovec l = { out, chunk }, r = { (void *)a, chunk };
+        ssize_t got = process_vm_readv(pid, &l, 1, &r, 1, 0);
+        if (got == (ssize_t)chunk) {
+            out += chunk;
+            n -= chunk;
+            if (!n) return true;
+            a += chunk;
+            retried = false;
+            continue;
+        }
+        size_t done = got > 0 ? (size_t)got : 0;
+        uintptr_t fail = a + done;
+        if (done) retried = false;
+        if (!retried && tt_lazy_export_dir((const void *)fail, 1)) {
+            out += done;
+            a = fail;
+            n -= done;
+            retried = true;
+            continue;
+        }
+        flt->code = tt_vm_guard_consume((const void *)fail) ? 0x80000001u /* STATUS_GUARD_PAGE_VIOLATION */
+                                                            : 0xC0000005u /* STATUS_ACCESS_VIOLATION */;
+        flt->info[0] = 0;
+        flt->info[1] = (ULONG_PTR)fail;
+        return false;
+    }
+    return true;
 }
 
-static WINAPI void tt_MD5Update(void *ctx_raw, const unsigned char *data, unsigned int len)
+static bool md5_safe_write(void *dst, const void *src, size_t n, md5_fault *flt)
 {
-    if (!ctx_raw || !len || !data) return;
+    pid_t pid = getpid();
+    uintptr_t a = (uintptr_t)dst;
+    const uint8_t *in = (const uint8_t *)src;
+    while (n) {
+        size_t max_no_wrap = (~(uintptr_t)0 - a) + 1;
+        size_t chunk = (a && n > max_no_wrap) ? max_no_wrap : n;
+        struct iovec l = { const_cast<uint8_t *>(in), chunk }, r = { (void *)a, chunk };
+        ssize_t got = process_vm_writev(pid, &l, 1, &r, 1, 0);
+        if (got == (ssize_t)chunk) {
+            in += chunk;
+            n -= chunk;
+            if (!n) return true;
+            a += chunk;
+            continue;
+        }
+        size_t done = got > 0 ? (size_t)got : 0;
+        uintptr_t fail = a + done;
+        flt->code = tt_vm_guard_consume((const void *)fail) ? 0x80000001u /* STATUS_GUARD_PAGE_VIOLATION */
+                                                            : 0xC0000005u /* STATUS_ACCESS_VIOLATION */;
+        flt->info[0] = 1;
+        flt->info[1] = (ULONG_PTR)fail;
+        return false;
+    }
+    return true;
+}
+
+static bool md5_init_impl(void *ctx_raw, md5_fault *flt)
+{
+    if (!ctx_raw) return true;
+    uint32_t hdr[6] = { 0, 0, 0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u };
+    return md5_safe_write(ctx_raw, hdr, sizeof hdr, flt);
+}
+
+static bool md5_update_impl(void *ctx_raw, const unsigned char *data, unsigned int len, md5_fault *flt)
+{
+    if (!ctx_raw || !len || !data) return true;
     TT_MD5_CTX c;
-    memcpy(&c, ctx_raw, sizeof c);
+    constexpr size_t state_sz = offsetof(TT_MD5_CTX, digest);
+    if (!md5_safe_read(&c, ctx_raw, state_sz, flt)) return false;
     uint32_t prev = c.i[0];
     uint32_t used = (prev >> 3) & 63u;
     c.i[0] = prev + (len << 3);
     if (c.i[0] < prev) c.i[1]++;
     c.i[1] += (len >> 29);
-    if (used) {
-        uint32_t fill = 64u - used;
-        if (len < fill) {
-            memcpy(c.in + used, data, len);
-            memcpy(ctx_raw, &c, sizeof c);
-            return;
+    /* Write bit count first, matching Windows (read-only ctx faults before reading data). */
+    if (!md5_safe_write(ctx_raw, c.i, sizeof c.i, flt)) return false;
+    uint8_t chunk[4096];
+    while (len) {
+        uint32_t take = len < sizeof chunk ? len : (uint32_t)sizeof chunk;
+        if (!md5_safe_read(chunk, data, take, flt)) return false;
+        const uint8_t *p = chunk;
+        uint32_t rem = take;
+        if (used) {
+            uint32_t fill = 64u - used;
+            if (rem < fill) {
+                memcpy(c.in + used, p, rem);
+                used += rem;
+                rem = 0;
+            } else {
+                memcpy(c.in + used, p, fill);
+                md5_transform(c.buf, c.in);
+                p += fill;
+                rem -= fill;
+                used = 0;
+            }
         }
-        memcpy(c.in + used, data, fill);
-        md5_transform(c.buf, c.in);
-        data += fill;
-        len -= fill;
+        while (rem >= 64u) {
+            md5_transform(c.buf, p);
+            p += 64u;
+            rem -= 64u;
+        }
+        if (rem) {
+            memcpy(c.in, p, rem);
+            used = rem;
+        }
+        data += take;
+        len -= take;
     }
-    while (len >= 64u) {
-        md5_transform(c.buf, data);
-        data += 64u;
-        len -= 64u;
-    }
-    if (len) memcpy(c.in, data, len);
-    memcpy(ctx_raw, &c, sizeof c);
+    return md5_safe_write(ctx_raw, &c, state_sz, flt);
 }
 
-static WINAPI void tt_MD5Final(void *ctx_raw)
+static bool md5_final_impl(void *ctx_raw, md5_fault *flt)
 {
-    if (!ctx_raw) return;
+    if (!ctx_raw) return true;
     TT_MD5_CTX c;
-    memcpy(&c, ctx_raw, sizeof c);
+    if (!md5_safe_read(&c, ctx_raw, offsetof(TT_MD5_CTX, digest), flt)) return false;
     uint32_t used = (c.i[0] >> 3) & 63u;
     c.in[used++] = 0x80u;
     if (used > 56u) {
@@ -2230,8 +2325,60 @@ static WINAPI void tt_MD5Final(void *ctx_raw)
     memcpy(c.in + 56, c.i, 8);
     md5_transform(c.buf, c.in);
     memcpy(c.digest, c.buf, 16);
-    memcpy(ctx_raw, &c, sizeof c);
+    return md5_safe_write(ctx_raw, &c, sizeof c, flt);
 }
+
+#ifdef __x86_64__
+/* Titania frames have no PE unwind info, so on x64 raise via a tail-jump to tt_RaiseException after
+ * restoring the caller's frame (like CXX_GUARDED in cxx_throw.h) so both VEH and __try/__except catch it. */
+static __thread md5_fault md5_pending_fault;
+static_assert(offsetof(md5_fault, code) == 0 && offsetof(md5_fault, info) == 8, "md5_fault asm offsets");
+extern "C" __attribute__((used)) WINAPI const md5_fault *tt_md5_init_inner(void *ctx_raw)
+{
+    return md5_init_impl(ctx_raw, &md5_pending_fault) ? nullptr : &md5_pending_fault;
+}
+extern "C" __attribute__((used)) WINAPI const md5_fault *tt_md5_update_inner(void *ctx_raw, const unsigned char *data, unsigned int len)
+{
+    return md5_update_impl(ctx_raw, data, len, &md5_pending_fault) ? nullptr : &md5_pending_fault;
+}
+extern "C" __attribute__((used)) WINAPI const md5_fault *tt_md5_final_inner(void *ctx_raw)
+{
+    return md5_final_impl(ctx_raw, &md5_pending_fault) ? nullptr : &md5_pending_fault;
+}
+#define MD5_SEH_WRAP(sym, inner)                                                                       \
+    extern "C" WINAPI void sym(void);                                                                  \
+    __asm__(".text\n\t.globl " #sym "\n\t.type " #sym ",@function\n" #sym ":\n\t"                      \
+            "pushq %rbp\n\tmovq %rsp, %rbp\n\tandq $-16, %rsp\n\tsubq $0x20, %rsp\n\t"                 \
+            "call " #inner "\n\t"                                                                      \
+            "testq %rax, %rax\n\tjnz 1f\n\t"                                                           \
+            "movq %rbp, %rsp\n\tpopq %rbp\n\tret\n"                                                    \
+            "1:\n\t"                                                                                   \
+            "movl (%rax), %ecx\n\t"                                                                    \
+            "xorl %edx, %edx\n\t"                                                                      \
+            "movl $2, %r8d\n\t"                                                                        \
+            "leaq 8(%rax), %r9\n\t"                                                                    \
+            "movq %rbp, %rsp\n\tpopq %rbp\n\tjmp tt_RaiseException\n");
+MD5_SEH_WRAP(tt_MD5Init, tt_md5_init_inner)
+MD5_SEH_WRAP(tt_MD5Update, tt_md5_update_inner)
+MD5_SEH_WRAP(tt_MD5Final, tt_md5_final_inner)
+#undef MD5_SEH_WRAP
+#else
+static WINAPI void tt_MD5Init(void *ctx_raw)
+{
+    md5_fault f;
+    if (!md5_init_impl(ctx_raw, &f)) tt_RaiseException(f.code, 0, 2, f.info);
+}
+static WINAPI void tt_MD5Update(void *ctx_raw, const unsigned char *data, unsigned int len)
+{
+    md5_fault f;
+    if (!md5_update_impl(ctx_raw, data, len, &f)) tt_RaiseException(f.code, 0, 2, f.info);
+}
+static WINAPI void tt_MD5Final(void *ctx_raw)
+{
+    md5_fault f;
+    if (!md5_final_impl(ctx_raw, &f)) tt_RaiseException(f.code, 0, 2, f.info);
+}
+#endif
 
 TT_EXPORTS("ntdll", ntdll_md5, TT_X(MD5Init), TT_X(MD5Update), TT_X(MD5Final))
 TT_EXPORTS("advapi32", advapi32_md5, TT_X(MD5Init), TT_X(MD5Update), TT_X(MD5Final))
