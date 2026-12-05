@@ -1287,6 +1287,158 @@ static void test_hw_breakpoints(void)
     }
 }
 
+/* ------------------------------------------------------------------ DbgUi* layer (topic 318) */
+typedef struct { EXCEPTION_RECORD ExceptionRecord; ULONG FirstChance; } T_DBGKM_EXCEPTION;
+typedef struct { ULONG SubSystemKey; PVOID StartAddress; } T_DBGKM_CREATE_THREAD;
+typedef struct { ULONG SubSystemKey; HANDLE FileHandle; PVOID BaseOfImage; ULONG DebugInfoFileOffset, DebugInfoSize; T_DBGKM_CREATE_THREAD InitialThread; } T_DBGKM_CREATE_PROCESS;
+typedef struct { NTSTATUS ExitStatus; } T_DBGKM_EXIT_THREAD, T_DBGKM_EXIT_PROCESS;
+typedef struct { HANDLE FileHandle; PVOID BaseOfDll; ULONG DebugInfoFileOffset, DebugInfoSize; PVOID NamePointer; } T_DBGKM_LOAD_DLL;
+typedef struct { PVOID BaseAddress; } T_DBGKM_UNLOAD_DLL;
+typedef struct { HANDLE HandleToThread; T_DBGKM_CREATE_THREAD NewThread; } T_DBGUI_CREATE_THREAD;
+typedef struct { HANDLE HandleToProcess, HandleToThread; T_DBGKM_CREATE_PROCESS NewProcess; } T_DBGUI_CREATE_PROCESS;
+typedef struct {
+    ULONG NewState;
+    CLIENT_ID AppClientId;
+    union {
+        T_DBGKM_EXCEPTION Exception;
+        T_DBGUI_CREATE_THREAD CreateThread;
+        T_DBGUI_CREATE_PROCESS CreateProcessInfo;
+        T_DBGKM_EXIT_THREAD ExitThread;
+        T_DBGKM_EXIT_PROCESS ExitProcess;
+        T_DBGKM_LOAD_DLL LoadDll;
+        T_DBGKM_UNLOAD_DLL UnloadDll;
+    } StateInfo;
+} T_DBGUI_WAIT_STATE_CHANGE;
+
+static volatile LONG user_bp_seen;
+static LONG CALLBACK user_bp_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT) {
+        user_bp_seen++;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void test_dbgui(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    NTSTATUS (WINAPI *pConnect)(void) = (void *)GetProcAddress(nt, "DbgUiConnectToDbg");
+    HANDLE (WINAPI *pGet)(void) = (void *)GetProcAddress(nt, "DbgUiGetThreadDebugObject");
+    void (WINAPI *pSet)(HANDLE) = (void *)GetProcAddress(nt, "DbgUiSetThreadDebugObject");
+    NTSTATUS (WINAPI *pAttach)(HANDLE) = (void *)GetProcAddress(nt, "DbgUiDebugActiveProcess");
+    NTSTATUS (WINAPI *pStop)(HANDLE) = (void *)GetProcAddress(nt, "DbgUiStopDebugging");
+    NTSTATUS (WINAPI *pWait)(T_DBGUI_WAIT_STATE_CHANGE *, LARGE_INTEGER *) = (void *)GetProcAddress(nt, "DbgUiWaitStateChange");
+    NTSTATUS (WINAPI *pCont)(CLIENT_ID *, NTSTATUS) = (void *)GetProcAddress(nt, "DbgUiContinue");
+    NTSTATUS (WINAPI *pConv)(const T_DBGUI_WAIT_STATE_CHANGE *, DEBUG_EVENT *) = (void *)GetProcAddress(nt, "DbgUiConvertStateChangeStructure");
+    NTSTATUS (WINAPI *pConvEx)(const T_DBGUI_WAIT_STATE_CHANGE *, DEBUG_EVENT *) = (void *)GetProcAddress(nt, "DbgUiConvertStateChangeStructureEx");
+    NTSTATUS (WINAPI *pBreak)(HANDLE) = (void *)GetProcAddress(nt, "DbgUiIssueRemoteBreakin");
+    void (WINAPI *pUserBp)(void) = (void *)GetProcAddress(nt, "DbgUserBreakPoint");
+    NTSTATUS (WINAPI *pNtWait)(HANDLE, BOOLEAN, LARGE_INTEGER *, T_DBGUI_WAIT_STATE_CHANGE *) = (void *)GetProcAddress(nt, "NtWaitForDebugEvent");
+    CHECK(pConnect && pGet && pSet && pAttach && pStop && pWait && pCont && pConv && pConvEx && pBreak && pUserBp && pNtWait);
+    if (!pConnect || !pGet || !pSet || !pAttach || !pStop || !pWait || !pCont || !pConv || !pConvEx || !pBreak || !pUserBp || !pNtWait) return;
+
+    /* Save existing debug object (previous tests already connected this thread), verify swap & connect */
+    HANDLE saved = pGet();
+    CHECK(saved != NULL);
+    pSet(NULL);
+    CHECK(pGet() == NULL);
+    CHECK(pConnect() == 0);
+    HANDLE h1 = pGet();
+    CHECK(h1 != NULL && h1 != saved);
+    CHECK(pConnect() == 0 && pGet() == h1);   /* idempotent */
+
+    /* Immediate timeout on empty debug object */
+    T_DBGUI_WAIT_STATE_CHANGE st;
+    LARGE_INTEGER zero = { 0 };
+    CHECK(pWait(&st, &zero) == (NTSTATUS)0x00000102 /* STATUS_TIMEOUT */);
+    CHECK(pNtWait(h1, FALSE, &zero, &st) == (NTSTATUS)0x00000102);
+    CHECK(pNtWait(h1, FALSE, &zero, NULL) == (NTSTATUS)0xC0000005);
+    CHECK(pNtWait(NULL, FALSE, &zero, &st) == (NTSTATUS)0xC0000008);
+
+    /* DbgUiConvertStateChangeStructure vs Ex (ANSI & wide debug string, RIP, invalid state) */
+    DEBUG_EVENT ev;
+    memset(&st, 0, sizeof st);
+    st.NewState = 6; /* DbgExceptionStateChange */
+    st.AppClientId.UniqueProcess = (HANDLE)123;
+    st.AppClientId.UniqueThread = (HANDLE)456;
+    st.StateInfo.Exception.ExceptionRecord.ExceptionCode = 0x40010006u; /* DBG_PRINTEXCEPTION_C */
+    st.StateInfo.Exception.ExceptionRecord.NumberParameters = 2;
+    st.StateInfo.Exception.ExceptionRecord.ExceptionInformation[0] = 5;
+    st.StateInfo.Exception.ExceptionRecord.ExceptionInformation[1] = 0x12340;
+    CHECK(pConv(&st, &ev) == 0 && ev.dwDebugEventCode == OUTPUT_DEBUG_STRING_EVENT && ev.dwProcessId == 123 && ev.dwThreadId == 456 &&
+          ev.u.DebugString.fUnicode == 0 && ev.u.DebugString.nDebugStringLength == 5);
+    st.StateInfo.Exception.ExceptionRecord.ExceptionCode = 0x4001000Au; /* DBG_PRINTEXCEPTION_WIDE_C */
+    CHECK(pConv(&st, &ev) == 0 && ev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT);
+    CHECK(pConvEx(&st, &ev) == 0 && ev.dwDebugEventCode == OUTPUT_DEBUG_STRING_EVENT && ev.u.DebugString.fUnicode == 1 && ev.u.DebugString.nDebugStringLength == 5);
+    st.StateInfo.Exception.ExceptionRecord.ExceptionCode = 0x40010007u; /* DBG_RIPEXCEPTION */
+    CHECK(pConv(&st, &ev) == 0 && ev.dwDebugEventCode == RIP_EVENT && ev.u.RipInfo.dwError == 5 && ev.u.RipInfo.dwType == 0x12340);
+    st.NewState = 99;
+    CHECK(pConv(&st, &ev) == (NTSTATUS)0xC0000001);
+    CHECK(pConv(NULL, &ev) == (NTSTATUS)0xC0000005 && pConv(&st, NULL) == (NTSTATUS)0xC0000005);
+
+    /* DbgUiIssueRemoteBreakin error handling */
+    HANDLE dummy_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    CHECK(pBreak(NULL) == (NTSTATUS)0xC0000008);
+    CHECK(pBreak(dummy_ev) == (NTSTATUS)0xC0000024);
+    CloseHandle(dummy_ev);
+
+    /* DbgUserBreakPoint raises EXCEPTION_BREAKPOINT */
+    user_bp_seen = 0;
+    PVOID vh = AddVectoredExceptionHandler(1, user_bp_veh);
+    pUserBp();
+    RemoveVectoredExceptionHandler(vh);
+    CHECK(user_bp_seen == 1);
+
+    /* Live attach/wait/convert/continue/stop against a spawned child using DbgUi* */
+    PROCESS_INFORMATION pi;
+    CHECK(start_child("child attach", CREATE_SUSPENDED, &pi) != NULL);
+    if (pi.hProcess) {
+        char name[64];
+        snprintf(name, sizeof name, "dbgtest_ready_%lu", pi.dwProcessId);
+        HANDLE ready = CreateEventA(NULL, TRUE, FALSE, name);
+        snprintf(name, sizeof name, "dbgtest_go_%lu", pi.dwProcessId);
+        HANDLE go = CreateEventA(NULL, TRUE, FALSE, name);
+        ResumeThread(pi.hThread);
+        CHECK(WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0);
+        HANDLE qonly = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pi.dwProcessId);
+        CHECK(qonly && pBreak(qonly) == (NTSTATUS)0xC0000022);
+        if (qonly) CloseHandle(qonly);
+
+        CHECK(pAttach(pi.hProcess) == 0);
+        BOOL cp = FALSE, dll = FALSE, bp = FALSE;
+        LARGE_INTEGER rel;
+        rel.QuadPart = -100000000LL; /* 10 s */
+        for (int n = 0; n < 400 && !bp; n++) {
+            NTSTATUS wst = pWait(&st, &rel);
+            CHECK(wst == 0);
+            if (wst != 0) break;
+            CHECK(pConv(&st, &ev) == 0);
+            if (ev.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT) {
+                cp = TRUE;
+                CHECK(ev.dwProcessId == pi.dwProcessId);
+                if (ev.u.CreateProcessInfo.hFile) CloseHandle(ev.u.CreateProcessInfo.hFile);
+            } else if (ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT) {
+                dll = TRUE;
+                if (ev.u.LoadDll.hFile) CloseHandle(ev.u.LoadDll.hFile);
+            } else if (ev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT && ev.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_BREAKPOINT) {
+                bp = TRUE;
+            }
+            CHECK(pCont(&st.AppClientId, DBG_CONTINUE) == 0);
+        }
+        CHECK(cp && dll && bp);
+        CHECK(pStop(pi.hProcess) == 0);
+        CHECK(pStop(pi.hProcess) == (NTSTATUS)0xC0000353 /* STATUS_PORT_NOT_SET */);
+        SetEvent(go);
+        DWORD code = 0;
+        CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 2);
+        CloseHandle(ready); CloseHandle(go); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    }
+
+    CloseHandle(h1);
+    pSet(saved);
+}
+
 int main(int argc, char **argv)
 {
     GetModuleFileNameA(NULL, self_path, sizeof self_path);
@@ -1322,6 +1474,7 @@ int main(int argc, char **argv)
     test_freeze();
     test_wait_single_step();
     test_open_thread_access();
+    test_dbgui();
     if (find_other()) test_cross(); else printf("(no %s debugapi.exe beside this one: cross-architecture skipped)\n", sizeof(void *) == 8 ? "32-bit" : "64-bit");
     CHECK(!IsDebuggerPresent());
     if (fails) { printf("%d failures\n", fails); return 1; }

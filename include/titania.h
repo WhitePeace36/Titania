@@ -342,6 +342,7 @@ static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS, CommandLine) == (TT_64 ? 0x7
 #define TEB_LastErrorValue    0x068
 #define TEB_DeallocationStack 0x1478
 #define TEB_TlsSlots          0x1480
+#define TEB_DbgSsReserved     0x16A0   /* PVOID[2]: [1] is the thread's debug object handle (DbgUi*) */
 #define TEB_ActivityId        0x1710   /* GUID: the thread's ETW activity ID */
 #define TEB_ReservedForOle    0x1758   /* SOleTlsData: ole32's per-thread block (apartment flags at +0x14) */
 #define TEB_TlsExpansionSlots 0x1780
@@ -355,6 +356,7 @@ static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS, CommandLine) == (TT_64 ? 0x7
 #define TEB_LastErrorValue    0x034
 #define TEB_DeallocationStack 0xE0C
 #define TEB_TlsSlots          0xE10
+#define TEB_DbgSsReserved     0xF20    /* PVOID[2]: [1] is the thread's debug object handle (DbgUi*) */
 #define TEB_ActivityId        0xF50
 #define TEB_ReservedForOle    0xF80    /* SOleTlsData (apartment flags at +0x0C) */
 #define TEB_TlsExpansionSlots 0xF94

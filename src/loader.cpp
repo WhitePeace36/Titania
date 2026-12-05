@@ -873,6 +873,13 @@ bool tt_dll_dir_remove(void *cookie)
     free(*slot); *slot = NULL;
     return true;
 }
+std::vector<std::string> tt_dll_dirs_copy(void)
+{
+    tt::ScopedLock l(tt_loader_lock);
+    std::vector<std::string> out;
+    for (int i = 0; i < 32; i++) if (user_dll_dirs[i]) out.emplace_back(user_dll_dirs[i]);
+    return out;
+}
 
 /* Fallback for system DLLs Titania does not provide: Wine's PE builds of DLLs that work without
  * Wine's Unix side (pure Windows code on top of APIs Titania implements). Directories: the

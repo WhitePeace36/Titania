@@ -4314,6 +4314,36 @@ int main(int argc, char **argv)
             CHECK(fullname(NULL, &sp) == (LONG)0xC0000023);
             CHECK(nocallouts(GetModuleHandleA(NULL)) == 0 && nocallouts((HMODULE)0x7654) == (LONG)0xC0000135);
         }
+        /* LdrGetDllPath + RtlReleasePath (topic 318) */
+        LONG (WINAPI *getdllpath)(const WCHAR *, ULONG, WCHAR **, WCHAR **) = (void *)GetProcAddress(nt, "LdrGetDllPath");
+        void (WINAPI *relpath)(WCHAR *) = (void *)GetProcAddress(nt, "RtlReleasePath");
+        CHECK(getdllpath && relpath);
+        if (getdllpath && relpath) {
+            WCHAR *dp = NULL, *unk = (WCHAR *)(ULONG_PTR)1;
+            CHECK(getdllpath(NULL, 0, &dp, &unk) == 0 && dp && dp[0] && unk == NULL);
+            if (dp) {
+                WCHAR low[2048];
+                size_t i = 0;
+                for (; dp[i] && i + 1 < 2048; i++) low[i] = (dp[i] >= L'A' && dp[i] <= L'Z') ? (WCHAR)(dp[i] + 32) : dp[i];
+                low[i] = 0;
+                CHECK(wcsstr(low, L"system32") != NULL);
+                WCHAR exe[MAX_PATH];
+                GetModuleFileNameW(NULL, exe, MAX_PATH);
+                WCHAR *sl = wcsrchr(exe, L'\\');
+                if (sl) {
+                    *sl = 0;
+                    for (WCHAR *q = exe; *q; q++) if (*q >= L'A' && *q <= L'Z') *q = (WCHAR)(*q + 32);
+                    CHECK(wcsstr(low, exe) != NULL);
+                }
+                relpath(dp);
+            }
+            dp = NULL;
+            CHECK(getdllpath(L"C:\\custom\\mod.dll", 0x00000100 /* LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR */, &dp, NULL) == 0 && dp && !_wcsicmp(dp, L"C:\\custom"));
+            if (dp) relpath(dp);
+            CHECK(getdllpath(L"relative.dll", 0x00000100, &dp, NULL) == (LONG)0xC000000D);
+            CHECK(getdllpath(NULL, 0x00000008 | 0x00000800, &dp, NULL) == (LONG)0xC000000D);
+            CHECK(getdllpath(NULL, 0, NULL, NULL) == (LONG)0xC0000005);
+        }
     }
 
     test_sync_objects();

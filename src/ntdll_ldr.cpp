@@ -163,6 +163,131 @@ static WINAPI NTSTATUS tt_LdrGetDllDirectory(UNICODE_STRING *dir)
     return ST_SUCCESS;
 }
 
+extern std::vector<std::string> tt_dll_dirs_copy(void);
+extern DWORD tt_default_dll_dirs(void);
+
+static void append_search_dir(std::u16string &out, std::u16string d)
+{
+    while (d.size() > 3 && (d.back() == u'\\' || d.back() == u'/')) d.pop_back();
+    if (d.empty()) return;
+    if (!out.empty()) out.push_back(u';');
+    out += d;
+}
+static std::u16string dir_of_wpath(const WCHAR *p)
+{
+    if (!p || !*p) return {};
+    const WCHAR *last = nullptr;
+    for (const WCHAR *q = p; *q; q++) if (*q == '\\' || *q == '/') last = q;
+    if (!last) return {};
+    size_t n = (size_t)(last - p);
+    if (n == 2 && p[1] == ':') n = 3;   /* keep "C:\" */
+    return std::u16string((const char16_t *)p, n);
+}
+
+/* LdrGetDllPath: returns a semicolon-separated UTF-16 DLL search path allocated on the process heap
+ * (freed via RtlReleasePath / RtlFreeHeap), matching Windows / Titania's loader search order. */
+static WINAPI NTSTATUS tt_LdrGetDllPath(const WCHAR *module, ULONG flags, WCHAR **path, WCHAR **unknown)
+{
+    if (!path || !tt_mem_writable(path, sizeof *path)) return ST_ACCESS_VIOLATION;
+    if (unknown && !tt_mem_writable(unknown, sizeof *unknown)) return ST_ACCESS_VIOLATION;
+
+    constexpr ULONG kAltered = 0x00000008u;     /* LOAD_WITH_ALTERED_SEARCH_PATH */
+    constexpr ULONG kDllDir  = 0x00000100u;     /* LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR */
+    constexpr ULONG kAppDir  = 0x00000200u;     /* LOAD_LIBRARY_SEARCH_APPLICATION_DIR */
+    constexpr ULONG kUserDir = 0x00000400u;     /* LOAD_LIBRARY_SEARCH_USER_DIRS */
+    constexpr ULONG kSysDir  = 0x00000800u;     /* LOAD_LIBRARY_SEARCH_SYSTEM32 */
+    constexpr ULONG kDefDirs = 0x00001000u;     /* LOAD_LIBRARY_SEARCH_DEFAULT_DIRS */
+    constexpr ULONG kSearchMask = kDllDir | kAppDir | kUserDir | kSysDir | kDefDirs;
+
+    ULONG def_flags = tt_default_dll_dirs();
+    if (flags & kAltered) {
+        if (flags & kSearchMask) return ST_INVALID_PARAMETER;
+        if (def_flags) flags |= def_flags | kDllDir;
+    } else if (!(flags & kSearchMask)) {
+        flags |= def_flags;
+    }
+
+    std::u16string mod_dir = dir_of_wpath(module);
+    if ((flags & kDllDir) && mod_dir.empty()) return ST_INVALID_PARAMETER;
+
+    KeepLastError keep;
+    API(gsys, "kernel32", GetSystemDirectoryW, UINT (WINAPI *GetSystemDirectoryW_t)(WCHAR *, UINT));
+    API(gwin, "kernel32", GetWindowsDirectoryW, UINT (WINAPI *GetWindowsDirectoryW_t)(WCHAR *, UINT));
+    API(gdll, "kernel32", GetDllDirectoryW, DWORD (WINAPI *GetDllDirectoryW_t)(DWORD, WCHAR *));
+    API(genv, "kernel32", GetEnvironmentVariableW, DWORD (WINAPI *GetEnvironmentVariableW_t)(const WCHAR *, WCHAR *, DWORD));
+    API(gph, "kernel32", GetProcessHeap, HANDLE (WINAPI *GetProcessHeap_t)(void));
+    API(halloc, "ntdll", RtlAllocateHeap, void *(WINAPI *RtlAllocateHeap_t)(HANDLE, ULONG, SIZE_T));
+
+    WCHAR sys[512] = {}, win[512] = {}, dlldir[1024] = {};
+    UINT sys_n = gsys ? gsys(sys, 512) : 0;
+    UINT win_n = gwin ? gwin(win, 512) : 0;
+    DWORD dll_n = gdll ? gdll(1024, dlldir) : 0;
+    if (dll_n >= 1024) dll_n = 0;
+
+    std::u16string app_dir;
+    {
+        tt::ScopedLock l(tt_loader_lock);
+        if (tt_main_module && tt_main_module->win_path) app_dir = dir_of_wpath(tt_main_module->win_path);
+    }
+
+    std::u16string result;
+    if (flags & kSearchMask) {
+        ULONG eff = flags;
+        if (eff & kDefDirs) eff |= kAppDir | kUserDir | kSysDir;
+        if (eff & kDllDir) append_search_dir(result, mod_dir);
+        if (eff & kAppDir) append_search_dir(result, app_dir);
+        if (eff & kUserDir) {
+            if (dll_n) append_search_dir(result, std::u16string((const char16_t *)dlldir, dll_n));
+            for (const std::string &u : tt_dll_dirs_copy()) {
+                char *wp = tt_unix_to_win(u.c_str());
+                if (wp) {
+                    WCHAR *w16 = tt_u2w(wp, -1);
+                    if (w16) { append_search_dir(result, (const char16_t *)w16); free(w16); }
+                    free(wp);
+                }
+            }
+        }
+        if ((eff & kSysDir) && sys_n) append_search_dir(result, std::u16string((const char16_t *)sys, sys_n));
+    } else {
+        if ((flags & kAltered) && !mod_dir.empty()) append_search_dir(result, mod_dir);
+        else append_search_dir(result, app_dir);
+        if (sys_n) append_search_dir(result, std::u16string((const char16_t *)sys, sys_n));
+        if (win_n) {
+            std::u16string wdir((const char16_t *)win, win_n);
+            append_search_dir(result, wdir + u"\\system");
+            append_search_dir(result, wdir);
+        }
+        if (dll_n) append_search_dir(result, std::u16string((const char16_t *)dlldir, dll_n));
+        else append_search_dir(result, u".");
+        if (genv) {
+            static const WCHAR kPathVar[] = { 'P', 'A', 'T', 'H', 0 };
+            DWORD pn = genv(kPathVar, nullptr, 0);
+            if (pn > 1) {
+                std::vector<WCHAR> env_path(pn);
+                DWORD got = genv(kPathVar, env_path.data(), pn);
+                if (got > 0 && got < pn) append_search_dir(result, std::u16string((const char16_t *)env_path.data(), got));
+            }
+        }
+    }
+
+    SIZE_T bytes = (result.size() + 1) * sizeof(WCHAR);
+    WCHAR *buf = (halloc && gph) ? (WCHAR *)halloc(gph(), 0, bytes) : nullptr;
+    if (!buf) return ST_NO_MEMORY;
+    if (!result.empty()) memcpy(buf, result.data(), result.size() * sizeof(WCHAR));
+    buf[result.size()] = 0;
+    *path = buf;
+    if (unknown) *unknown = nullptr;
+    return ST_SUCCESS;
+}
+
+static WINAPI void tt_RtlReleasePath(WCHAR *path)
+{
+    if (!path) return;
+    API(gph, "kernel32", GetProcessHeap, HANDLE (WINAPI *GetProcessHeap_t)(void));
+    API(hfree, "ntdll", RtlFreeHeap, BOOLEAN (WINAPI *RtlFreeHeap_t)(HANDLE, ULONG, void *));
+    if (gph && hfree) hfree(gph(), 0, path);
+}
+
 /* ================================================================== images */
 
 /* applies one IMAGE_BASE_RELOCATION block's entries to page (also the loader's, loader.cpp); returns what follows them, NULL for a
@@ -249,4 +374,5 @@ static WINAPI NTSTATUS tt_LdrQueryImageFileExecutionOptions(const UNICODE_STRING
 TT_EXPORTS("ntdll", ntdll_ldr,
     TT_X(LdrAddRefDll), TT_X(LdrFindEntryForAddress), TT_X(LdrEnumerateLoadedModules), TT_X(LdrQueryProcessModuleInformation),
     TT_X(LdrAddDllDirectory), TT_X(LdrRemoveDllDirectory), TT_X(LdrSetDefaultDllDirectories), TT_X(LdrSetDllDirectory), TT_X(LdrGetDllDirectory),
+    TT_X(LdrGetDllPath), TT_X(RtlReleasePath),
     TT_X(LdrProcessRelocationBlock), TT_X(LdrQueryImageFileExecutionOptions))
