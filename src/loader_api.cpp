@@ -312,16 +312,20 @@ static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name)
     return h;
 }
 static WINAPI HMODULE tt_GetModuleHandleW(LPCWSTR name) { if (!name) return tt_main_module->base; char *s = tt_w2u(name, -1); HMODULE h = u8_GetModuleHandle(s); free(s); return h; }
+void tt_trace_builtin_probe(const char *api, const void *addr, const void *caller);   /* loader.cpp (TITANIA_DEBUG=1) */
 /* GetModuleHandleEx takes a reference (released with FreeLibrary) unless UNCHANGED_REFCOUNT; PIN keeps
  * the module for good */
-static BOOL module_handle_ex(DWORD flags, const void *name, bool wide, HMODULE *out)
+static BOOL module_handle_ex(DWORD flags, const void *name, bool wide, HMODULE *out, const void *caller)
 {
     if (!out || (flags & ~7u) || (flags & 3) == 3) { if (out) *out = NULL; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *out = NULL;
     HMODULE h;
     if (flags & 4 /* FROM_ADDRESS */) {
         h = (HMODULE)module_base_by_addr(name);
-        if (!h) tt_set_last_error(ERROR_MOD_NOT_FOUND);
+        if (!h) {
+            if (tt_debug) tt_trace_builtin_probe(wide ? "GetModuleHandleExW" : "GetModuleHandleExA", name, caller);
+            tt_set_last_error(ERROR_MOD_NOT_FOUND);
+        }
     }
     else h = wide ? tt_GetModuleHandleW((const WCHAR *)name) : u8_GetModuleHandle((const char *)name);
     if (!h) return FALSE;
@@ -332,17 +336,14 @@ static BOOL module_handle_ex(DWORD flags, const void *name, bool wide, HMODULE *
     *out = h;
     return TRUE;
 }
-void tt_trace_builtin_probe(const char *api, const void *addr, const void *caller);   /* loader.cpp (TITANIA_DEBUG=1) */
 static WINAPI BOOL tt_GetModuleHandleExW(DWORD flags, LPCWSTR name, HMODULE *out)
 {
-    if (tt_debug && (flags & 4)) tt_trace_builtin_probe("GetModuleHandleExW", name, __builtin_return_address(0));
-    return module_handle_ex(flags, name, true, out);
+    return module_handle_ex(flags, name, true, out, __builtin_return_address(0));
 }
 static WINAPI BOOL tt_GetModuleHandleExA(DWORD flags, LPCSTR name, HMODULE *out)
 {
-    if (tt_debug && (flags & 4)) tt_trace_builtin_probe("GetModuleHandleExA", name, __builtin_return_address(0));
-    if (flags & 4 /* GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS */) return module_handle_ex(flags, name, false, out);
-    return module_handle_ex(flags, tt::AU(name), false, out);
+    if (flags & 4 /* GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS */) return module_handle_ex(flags, name, false, out, __builtin_return_address(0));
+    return module_handle_ex(flags, tt::AU(name), false, out, __builtin_return_address(0));
 }
 /* the A functions: names in the ANSI code page */
 static WINAPI HMODULE tt_LoadLibraryA(LPCSTR name) { return u8_LoadLibrary(tt::AU(name)); }
@@ -719,9 +720,9 @@ static WINAPI BOOL tt_DisableThreadLibraryCalls(HMODULE h)
 /* RtlPcToFileHeader / RtlImageNtHeader */
 static WINAPI PVOID tt_RtlPcToFileHeader(PVOID pc, PVOID *base)
 {
-    if (tt_debug) { void tt_trace_builtin_probe(const char *, const void *, const void *); tt_trace_builtin_probe("RtlPcToFileHeader", pc, __builtin_return_address(0)); }
     void *b = module_base_by_addr(pc);
-    *base = b;
+    if (tt_debug && !b) tt_trace_builtin_probe("RtlPcToFileHeader", pc, __builtin_return_address(0));
+    if (base) *base = b;
     return b;
 }
 static WINAPI PVOID tt_RtlImageNtHeader(HMODULE h) { return h ? nt_headers(((uint8_t*)h)) : NULL; }

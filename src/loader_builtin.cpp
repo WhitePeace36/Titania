@@ -29,6 +29,30 @@ const char *tt_builtin_symbol(const void *addr, const char **dll)
     if (fallback && dll) *dll = fallback_dll;
     return fallback;
 }
+/* the builtin DLL owning an exported address (module_base_by_addr for RtlPcToFileHeader and
+ * GetModuleHandleEx(FROM_ADDRESS)): includes ordinal-only and win32u exports, preferring ntdll then core DLLs */
+const char *tt_loader::builtin_dll_by_addr(const void *addr)
+{
+    if (!addr) return nullptr;
+    const char *best = nullptr;
+    int best_pri = 0;
+    for (tt_export_table *t = export_tables; t; t = t->next) {
+        bool is_w32 = !strcmp(t->dll, "win32u");
+        int pri = !strcmp(t->dll, "ntdll") ? 4
+                : (!strcmp(t->dll, "kernel32") || !strcmp(t->dll, "user32") || !strcmp(t->dll, "gdi32") || !strcmp(t->dll, "msvcrt")) ? 3
+                : is_w32 ? 1 : 2;
+        if (pri <= best_pri) continue;
+        size_t count = is_w32 ? __atomic_load_n(&t->count, __ATOMIC_ACQUIRE) : t->count;
+        for (size_t i = 0; i < count; i++) {
+            if (t->exports[i].fn != addr || hidden_export(t->exports[i].name)) continue;
+            best = t->dll;
+            best_pri = pri;
+            if (pri == 4) return best;
+            break;
+        }
+    }
+    return best;
+}
 
 /* Builtin DLLs: always provided by Titania, never loaded from disk. Others (d3d11, dxgi, d3d12,
  * d3dcompiler_47, ...) prefer a native PE file when one is found. Each builtin is served from a group

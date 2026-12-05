@@ -146,16 +146,20 @@ tt_module *tt_loader::module_by_file(const char *real)
     TT_FOR_EACH_MODULE(m) if (!m->builtin && m->unix_path && !strcmp(m->unix_path, real)) return m;
     return NULL;
 }
-static tt_module *builtin_by_lname(const char *lname)
+static tt_module *builtin_by_lname_locked(const char *lname)
 {
     char have[64];
-    tt::ModListRead rd;
     TT_FOR_EACH_MODULE(m) {
         if (!m->builtin) continue;
         base_name_lower(m->name, have, sizeof have, true);
         if (!strcmp(lname, have)) return m;
     }
     return NULL;
+}
+static tt_module *builtin_by_lname(const char *lname)
+{
+    tt::ModListRead rd;
+    return builtin_by_lname_locked(lname);
 }
 /* a Unix path directly in the prefix's system32 or SysWOW64 (where Windows' own DLLs, the builtins, live) */
 bool tt_loader::in_system_dir(const char *unix_path)
@@ -166,11 +170,44 @@ bool tt_loader::in_system_dir(const char *unix_path)
     if (strncasecmp(r, "system32/", 9) && strncasecmp(r, "syswow64/", 9)) return false;
     return r[9] && !strchr(r + 9, '/');
 }
+static bool relay_lookup(const void *addr, const char **dll, void **target);
+static bool addr_in_titania(const void *p);
+static void *builtin_module_base_by_dll(const char *dll)
+{
+    if (!dll || !dll[0]) return NULL;
+    char lname[64];
+    base_name_lower(dll, lname, sizeof lname, true);
+    const char *group = builtin_group(lname, false);
+    tt::ModListRead rd;
+    if (tt_module *m = builtin_by_lname_locked(lname)) return m->base;
+    if (!group) return NULL;
+    if (strcmp(group, lname)) {
+        if (tt_module *m = builtin_by_lname_locked(group)) return m->base;
+    }
+    /* group host itself not loaded (e.g. ucrtbase without msvcrt, or gdi32 without user32) */
+    TT_FOR_EACH_MODULE(m)
+        if (m->builtin && m->builtin_group && !strcmp(m->builtin_group, group))
+            return m->base;
+    return NULL;
+}
 void *tt_loader::module_base_by_addr(const void *addr)
 {
-    tt::ModListRead rd;
-    tt_module *m = module_by_addr(addr);
-    return m ? m->base : NULL;
+    if (!addr) return NULL;
+    {
+        tt::ModListRead rd;
+        if (tt_module *m = module_by_addr(addr)) return m->base;
+    }
+    /* Builtin exports live in Titania's ELF or TITANIA_RELAY trampolines rather than their PE image.
+     * Acquire relay_lock outside ModListRead so lock order stays strictly acyclic. */
+    const char *dll = NULL;
+    void *target = NULL;
+    if (relay_lookup(addr, &dll, &target)) {
+        if (void *b = builtin_module_base_by_dll(dll)) return b;
+        return target ? builtin_module_base_by_dll(builtin_dll_by_addr(target)) : NULL;
+    }
+    if (addr_in_titania(addr))
+        return builtin_module_base_by_dll(builtin_dll_by_addr(addr));
+    return NULL;
 }
 
 /* The export directory of the builtin ntdll, kernel32 and kernelbase: the names GetProcAddress
@@ -209,10 +246,14 @@ extern "C" char __executable_start[], etext[];   /* the Linux binary's code */
 static bool is_code(const void *fn) { return (const char *)fn >= __executable_start && (const char *)fn < etext; }
 #endif
 /* a return address inside Titania's own code (a registry call of Titania's, not the program's) */
-extern "C" char __executable_start[], etext[];
+extern "C" char __executable_start[], etext[], _end[];
 bool tt_code_is_titania(const void *p)
 {
     return (const char *)p >= __executable_start && (const char *)p < etext;
+}
+static bool addr_in_titania(const void *p)
+{
+    return (const char *)p >= __executable_start && (const char *)p < _end;
 }
 /* the unix-library and path helpers Proton's components look up by name (__wine_unix_call, wine_get_unix_file_name,
  * ...): GetProcAddress resolves them, a directory of Windows' DLLs does not list them */
@@ -1555,7 +1596,7 @@ const char *relay_intern(const char *dll)
 pthread_mutex_t relay_lock = PTHREAD_MUTEX_INITIALIZER;
 /* one trampoline per function and DLL name (the label); dll interned whole (review 258 M2: a char[24] cut api-set names,
  * so they never matched again and every lookup made a new trampoline) */
-struct relay_entry { void *target; void *tramp; const char *dll; };
+struct relay_entry { void *target; void *tramp; const char *dll; uint8_t size; };
 std::vector<relay_entry> relay_cache;
 uint8_t *relay_pool; size_t relay_used, relay_cap;
 }
@@ -1571,6 +1612,20 @@ static bool in_relay_pool(const void *a, uintptr_t *off)
     int n = __atomic_load_n(&relay_npools, __ATOMIC_ACQUIRE);
     for (int i = 0; i < n; i++)
         if ((uintptr_t)a - relay_pools[i].at < relay_pools[i].n) { *off = (uintptr_t)a - relay_pools[i].at; return true; }
+    return false;
+}
+static bool relay_lookup(const void *addr, const char **dll, void **target)
+{
+    uintptr_t off;
+    if (!in_relay_pool(addr, &off)) return false;
+    tt::ScopedLock l(relay_lock);
+    uintptr_t a = (uintptr_t)addr;
+    for (const relay_entry &e : relay_cache)
+        if (a - (uintptr_t)e.tramp < e.size) {
+            *dll = e.dll;
+            *target = e.target;
+            return true;
+        }
     return false;
 }
 /* TITANIA_RELAY=count: a call counter per function instead of the ring; tt_relay_counts_dump
@@ -1604,7 +1659,7 @@ static void *relay_count_wrap(void *target, const char *dll, const char *name, W
     *c++ = 0xF0; *c++ = 0x83; *c++ = 0x15; imm32(lo + 4); *c++ = 0;             /* lock adc dword [counter+4], 0 */
     *c++ = 0xE9; imm32((uint32_t)((uintptr_t)target - ((uintptr_t)c + 4)));     /* jmp target */
 #endif
-    relay_cache.push_back(relay_entry{ target, t, relay_intern(dll) });
+    relay_cache.push_back(relay_entry{ target, t, relay_intern(dll), 32 });
     return t;
 }
 void tt_relay_counts_dump(void)
@@ -1701,7 +1756,7 @@ static void *relay_wrap(void *target, const char *dll, const char *name, WORD or
     *c++ = 0xC7; *c++ = 0x04; *c++ = 0x85; imm32(ring + 8); imm32((uint32_t)(uintptr_t)n);   /* mov [eax*4+names], name */
     *c++ = 0x59; *c++ = 0x58;                                                   /* pop ecx; pop eax */
     *c++ = 0xE9; imm32((uint32_t)((uintptr_t)target - ((uintptr_t)c + 4)));     /* jmp target */
-    relay_cache.push_back(relay_entry{ target, t, relay_intern(dll) });
+    relay_cache.push_back(relay_entry{ target, t, relay_intern(dll), 80 });
     return t;
 #endif
     auto imm64 = [&](uint64_t v) { memcpy(c, &v, 8); c += 8; };
@@ -1716,7 +1771,7 @@ static void *relay_wrap(void *target, const char *dll, const char *name, WORD or
     *c++ = 0x4D; *c++ = 0x89; *c++ = 0x54; *c++ = 0xC3; *c++ = 0x08;             /* mov [r11 + rax*8 + 8], r10 */
     *c++ = 0x49; *c++ = 0xBB; imm64((uint64_t)(uintptr_t)target);               /* mov r11, target */
     *c++ = 0x41; *c++ = 0xFF; *c++ = 0xE3;                                       /* jmp r11 */
-    relay_cache.push_back(relay_entry{ target, t, relay_intern(dll) });
+    relay_cache.push_back(relay_entry{ target, t, relay_intern(dll), 80 });
     return t;
 }
 /* TITANIA_RELAY=1 for ntdll's system call table (syscall.cpp stubs_init): the stubs' builtins through the relay */
@@ -1858,8 +1913,8 @@ void tt_code_name(const void *pc, char *out, size_t n)
 }
 /* TITANIA_DEBUG=1: a program asked about the address of a builtin function (Titania's own code: what GetProcAddress
  * and imports give for every builtin DLL but ntdll's and kernel32's walked exports), with VirtualQuery,
- * NtQueryVirtualMemory, GetModuleHandleEx(FROM_ADDRESS) or RtlPcToFileHeader. On Windows that address lies in its DLL's
- * image; a protector that checks its imports that way sees the difference here. First 50. */
+ * NtQueryVirtualMemory, or an unresolved GetModuleHandleEx(FROM_ADDRESS) / RtlPcToFileHeader. On Windows that address
+ * lies in its DLL's image; a protector that checks its imports that way sees the difference here. First 50. */
 void tt_trace_builtin_probe(const char *api, const void *addr, const void *caller)
 {
     static int n;
