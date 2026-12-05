@@ -757,7 +757,7 @@ static void test_etw(void)
     memset(&props, 0, sizeof props);
     props.p.Wnode.BufferSize = sizeof props; props.p.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
     props.p.LogFileMode = EVENT_TRACE_REAL_TIME_MODE; props.p.LoggerNameOffset = sizeof props.p;
-    /* StartTrace: argument checks, then "not supported"; the handle is cleared */
+    /* StartTrace: argument checks, then real in-process session start/stop */
     CHECK(StartTraceW(NULL, L"TitaniaTest", pp) == ERROR_INVALID_PARAMETER);
     CHECK(StartTraceW(&h, NULL, pp) == ERROR_INVALID_PARAMETER && h == 0x1234);
     CHECK(StartTraceW(&h, L"", pp) == ERROR_INVALID_PARAMETER);
@@ -765,8 +765,15 @@ static void test_etw(void)
     props.p.Wnode.BufferSize = sizeof props.p - 1;
     CHECK(StartTraceW(&h, L"TitaniaTest", pp) == ERROR_BAD_LENGTH && h == 0x1234);
     props.p.Wnode.BufferSize = sizeof props;
-    CHECK(StartTraceW(&h, L"TitaniaTest", pp) == ERROR_NOT_SUPPORTED && h == 0);
-    h = 5; CHECK(StartTraceA(&h, "TitaniaTest", pp) == ERROR_NOT_SUPPORTED && h == 0);
+    CHECK(StartTraceW(&h, L"TitaniaTest", pp) == ERROR_SUCCESS && h != 0);
+    CHECK(StopTraceW(h, NULL, pp) == ERROR_SUCCESS);
+    h = 5;
+    memset(&props, 0, sizeof props);
+    props.p.Wnode.BufferSize = sizeof props; props.p.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+    props.p.LogFileMode = EVENT_TRACE_REAL_TIME_MODE; props.p.LoggerNameOffset = sizeof props.p;
+    CHECK(StartTraceA(&h, "TitaniaTest", pp) == ERROR_SUCCESS && h != 0);
+    CHECK(StopTraceA(h, NULL, pp) == ERROR_SUCCESS);
+    h = 0;
     /* controlling a session: none exists under any name or handle */
     CHECK(ControlTraceW(0, L"NT Kernel Logger", pp, EVENT_TRACE_CONTROL_QUERY) == ERROR_WMI_INSTANCE_NOT_FOUND);
     CHECK(ControlTraceA(0, "TitaniaTest", pp, EVENT_TRACE_CONTROL_STOP) == ERROR_WMI_INSTANCE_NOT_FOUND);

@@ -1,12 +1,13 @@
-/* ETW providers (src/etw.cpp): EventRegister/EventUnregister/EventWrite*, EventSetInformation, EventEnabled,
- * EventActivityIdControl, RegisterTraceGuids/UnregisterTraceGuids, the logger-handle calls, and ntdll's Etw* names.
- * Titania has no trace sessions: handles are real and checked, writes record nothing, nothing is enabled.
- * Error codes follow Wine's advapi32 eventlog tests (which record Windows' answers) and Microsoft's docs. */
+/* ETW providers, real in-process sessions/controllers/consumers (advapi32 + sechost + ntdll Etw*),
+ * EventAccessControl/Query/Remove, and tdh.dll builtin. */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <windows.h>
 #include <evntprov.h>
 #include <evntrace.h>
+#include <evntcons.h>
+#include <tdh.h>
 #include "abi32.h"
 
 static int fails;
@@ -233,6 +234,441 @@ static void test_ntdll(void)
     }
 }
 
+/* ------------------------------------------------------------------ ETW sessions, sechost, consumers, EventAccess, TDH */
+
+static int sess_cb_count;
+static ULONG sess_cb_ctl;
+static UCHAR sess_cb_lvl;
+static ULONGLONG sess_cb_any;
+static void *sess_cb_ctx;
+static void WINAPI sess_enable_cb(LPCGUID src, ULONG ctl, UCHAR lvl, ULONGLONG any, ULONGLONG all, PEVENT_FILTER_DESCRIPTOR f, PVOID ctx)
+{
+    (void)src; (void)all; (void)f;
+    sess_cb_count++;
+    sess_cb_ctl = ctl;
+    sess_cb_lvl = lvl;
+    sess_cb_any = any;
+    sess_cb_ctx = ctx;
+}
+
+static int classic_cb_count;
+static ULONG classic_cb_req;
+static TRACEHANDLE classic_logger_h;
+static ULONG classic_enable_flags;
+static UCHAR classic_enable_level;
+static ULONG WINAPI classic_session_cb(WMIDPREQUESTCODE code, PVOID ctx, ULONG *len, PVOID buf)
+{
+    (void)ctx; (void)len;
+    classic_cb_count++;
+    classic_cb_req = code;
+    if (code == WMI_ENABLE_EVENTS) {
+        classic_logger_h = GetTraceLoggerHandle(buf);
+        classic_enable_flags = GetTraceEnableFlags(classic_logger_h);
+        classic_enable_level = GetTraceEnableLevel(classic_logger_h);
+    }
+    return ERROR_SUCCESS;
+}
+
+static int rec_count;
+static int rec_bin_seen;
+static int rec_str_seen;
+static ULONG rec_bin_val;
+static WCHAR rec_str_val[64];
+static void *rec_ctx_seen;
+static int buf_cb_count;
+
+typedef ULONG (WINAPI *tdh_get_ev_info_fn)(PEVENT_RECORD, ULONG, PTDH_CONTEXT, PTRACE_EVENT_INFO, ULONG *);
+typedef ULONG (WINAPI *tdh_get_prop_sz_fn)(PEVENT_RECORD, ULONG, PTDH_CONTEXT, ULONG, PPROPERTY_DATA_DESCRIPTOR, ULONG *);
+typedef ULONG (WINAPI *tdh_get_prop_fn)(PEVENT_RECORD, ULONG, PTDH_CONTEXT, ULONG, PPROPERTY_DATA_DESCRIPTOR, ULONG, PBYTE);
+static tdh_get_ev_info_fn g_tdh_get_ev_info;
+static tdh_get_prop_sz_fn g_tdh_get_prop_sz;
+static tdh_get_prop_fn g_tdh_get_prop;
+
+static void WINAPI consumer_rec_cb(PEVENT_RECORD rec)
+{
+    rec_count++;
+    rec_ctx_seen = rec->UserContext;
+    if (rec->EventHeader.Flags & EVENT_HEADER_FLAG_STRING_ONLY) {
+        rec_str_seen++;
+        if (g_tdh_get_ev_info && g_tdh_get_prop_sz && g_tdh_get_prop) {
+            ULONG sz = 0;
+            if (g_tdh_get_ev_info(rec, 0, NULL, NULL, &sz) == ERROR_INSUFFICIENT_BUFFER && sz >= sizeof(TRACE_EVENT_INFO)) {
+                TRACE_EVENT_INFO *tei = (TRACE_EVENT_INFO *)malloc(sz);
+                if (tei && g_tdh_get_ev_info(rec, 0, NULL, tei, &sz) == ERROR_SUCCESS && tei->PropertyCount == 1) {
+                    PROPERTY_DATA_DESCRIPTOR pdd = { (ULONGLONG)(uintptr_t)L"String", ULONG_MAX, 0 };
+                    ULONG psz = 0;
+                    if (g_tdh_get_prop_sz(rec, 0, NULL, 1, &pdd, &psz) == ERROR_SUCCESS && psz <= sizeof rec_str_val) {
+                        g_tdh_get_prop(rec, 0, NULL, 1, &pdd, psz, (PBYTE)rec_str_val);
+                    }
+                }
+                free(tei);
+            }
+        }
+    } else if (rec->UserData && rec->UserDataLength == sizeof(ULONG)) {
+        rec_bin_seen++;
+        memcpy(&rec_bin_val, rec->UserData, sizeof(ULONG));
+    }
+}
+static ULONG WINAPI consumer_buf_cb(PEVENT_TRACE_LOGFILEW lf)
+{
+    (void)lf;
+    buf_cb_count++;
+    return TRUE;
+}
+
+static void test_sessions_and_sechost(void)
+{
+    HMODULE sec = LoadLibraryA("sechost.dll");
+    HMODULE tdh = LoadLibraryA("tdh.dll");
+    CHECK(sec != NULL);
+    CHECK(tdh != NULL);
+    if (!sec) return;
+    if (tdh) {
+        g_tdh_get_ev_info = (tdh_get_ev_info_fn)(void *)GetProcAddress(tdh, "TdhGetEventInformation");
+        g_tdh_get_prop_sz = (tdh_get_prop_sz_fn)(void *)GetProcAddress(tdh, "TdhGetPropertySize");
+        g_tdh_get_prop = (tdh_get_prop_fn)(void *)GetProcAddress(tdh, "TdhGetProperty");
+    }
+
+    typedef ULONG (WINAPI *startw_fn)(PTRACEHANDLE, LPCWSTR, PEVENT_TRACE_PROPERTIES);
+    typedef ULONG (WINAPI *starta_fn)(PTRACEHANDLE, LPCSTR, PEVENT_TRACE_PROPERTIES);
+    typedef ULONG (WINAPI *ctlw_fn)(TRACEHANDLE, LPCWSTR, PEVENT_TRACE_PROPERTIES, ULONG);
+    typedef ULONG (WINAPI *stopw_fn)(TRACEHANDLE, LPCWSTR, PEVENT_TRACE_PROPERTIES);
+    typedef ULONG (WINAPI *qallw_fn)(PEVENT_TRACE_PROPERTIES *, ULONG, PULONG);
+    typedef ULONG (WINAPI *en2_fn)(TRACEHANDLE, LPCGUID, ULONG, UCHAR, ULONGLONG, ULONGLONG, ULONG, PENABLE_TRACE_PARAMETERS);
+    typedef ULONG (WINAPI *enumex_fn)(TRACE_QUERY_INFO_CLASS, PVOID, ULONG, PVOID, ULONG, PULONG);
+    typedef TRACEHANDLE (WINAPI *openw_fn)(PEVENT_TRACE_LOGFILEW);
+    typedef ULONG (WINAPI *proc_fn)(PTRACEHANDLE, ULONG, LPFILETIME, LPFILETIME);
+    typedef ULONG (WINAPI *close_fn)(TRACEHANDLE);
+    typedef ULONG (WINAPI *tset_fn)(TRACEHANDLE, TRACE_INFO_CLASS, PVOID, ULONG);
+    typedef ULONG (WINAPI *tquery_fn)(TRACEHANDLE, TRACE_INFO_CLASS, PVOID, ULONG, PULONG);
+
+    startw_fn pSecStartW = (startw_fn)(void *)GetProcAddress(sec, "StartTraceW");
+    starta_fn pSecStartA = (starta_fn)(void *)GetProcAddress(sec, "StartTraceA");
+    ctlw_fn pSecCtlW = (ctlw_fn)(void *)GetProcAddress(sec, "ControlTraceW");
+    stopw_fn pSecStopW = (stopw_fn)(void *)GetProcAddress(sec, "StopTraceW");
+    qallw_fn pSecQAllW = (qallw_fn)(void *)GetProcAddress(sec, "QueryAllTracesW");
+    en2_fn pSecEn2 = (en2_fn)(void *)GetProcAddress(sec, "EnableTraceEx2");
+    enumex_fn pSecEnumEx = (enumex_fn)(void *)GetProcAddress(sec, "EnumerateTraceGuidsEx");
+    openw_fn pSecOpenW = (openw_fn)(void *)GetProcAddress(sec, "OpenTraceW");
+    proc_fn pSecProc = (proc_fn)(void *)GetProcAddress(sec, "ProcessTrace");
+    close_fn pSecClose = (close_fn)(void *)GetProcAddress(sec, "CloseTrace");
+    tset_fn pSecTSet = (tset_fn)(void *)GetProcAddress(sec, "TraceSetInformation");
+    tquery_fn pSecTQuery = (tquery_fn)(void *)GetProcAddress(sec, "TraceQueryInformation");
+
+    CHECK(pSecStartW && pSecStartA && pSecCtlW && pSecStopW && pSecQAllW && pSecEn2 && pSecEnumEx);
+    CHECK(pSecOpenW && pSecProc && pSecClose && pSecTSet && pSecTQuery);
+    CHECK(GetProcAddress(sec, "ControlTraceA") && GetProcAddress(sec, "OpenTraceA") && GetProcAddress(sec, "QueryAllTracesA"));
+    CHECK(GetProcAddress(sec, "StopTraceA") && GetProcAddress(sec, "RegisterTraceGuidsA") && GetProcAddress(sec, "RegisterTraceGuidsW"));
+    CHECK(GetProcAddress(sec, "UnregisterTraceGuids"));
+
+    struct { EVENT_TRACE_PROPERTIES p; WCHAR name[64]; } pr1, pr2, q1, q2;
+    memset(&pr1, 0, sizeof pr1);
+    pr1.p.Wnode.BufferSize = sizeof pr1;
+    pr1.p.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+    pr1.p.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+    pr1.p.LoggerNameOffset = sizeof pr1.p;
+
+    TRACEHANDLE sh1 = 0, sh_dup = 0x99, sh2 = 0;
+    CHECK(StartTraceW(&sh1, L"TitaniaSession1", &pr1.p) == ERROR_SUCCESS && sh1 != 0);
+    CHECK(pr1.p.Wnode.HistoricalContext == sh1);
+    CHECK(!wcscmp((WCHAR *)((BYTE *)&pr1.p + pr1.p.LoggerNameOffset), L"TitaniaSession1"));
+    /* duplicate session name (case-insensitive) fails with ERROR_ALREADY_EXISTS */
+    CHECK(pSecStartW(&sh_dup, L"titaniasession1", &pr1.p) == ERROR_ALREADY_EXISTS && sh_dup == 0);
+
+    /* start second session via sechost StartTraceA */
+    memset(&pr2, 0, sizeof pr2);
+    pr2.p.Wnode.BufferSize = sizeof pr2;
+    pr2.p.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+    pr2.p.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+    pr2.p.LoggerNameOffset = sizeof pr2.p;
+    CHECK(pSecStartA(&sh2, "TitaniaSession2", &pr2.p) == ERROR_SUCCESS && sh2 != 0 && sh2 != sh1);
+
+    /* QueryTraceW by handle & by name */
+    memset(&q1, 0, sizeof q1); q1.p.Wnode.BufferSize = sizeof q1; q1.p.LoggerNameOffset = sizeof q1.p;
+    CHECK(QueryTraceW(sh1, NULL, &q1.p) == ERROR_SUCCESS && q1.p.Wnode.HistoricalContext == sh1);
+    CHECK(!wcscmp((WCHAR *)((BYTE *)&q1.p + q1.p.LoggerNameOffset), L"TitaniaSession1"));
+    memset(&q2, 0, sizeof q2); q2.p.Wnode.BufferSize = sizeof q2; q2.p.LoggerNameOffset = sizeof q2.p;
+    CHECK(pSecCtlW(0, L"TitaniaSession1", &q2.p, EVENT_TRACE_CONTROL_QUERY) == ERROR_SUCCESS && q2.p.Wnode.HistoricalContext == sh1);
+
+    /* QueryAllTracesW via sechost sees both sessions */
+    EVENT_TRACE_PROPERTIES *qarr[2] = { &q1.p, &q2.p };
+    ULONG scount = 0;
+    CHECK(pSecQAllW(qarr, 1, &scount) == ERROR_MORE_DATA && scount == 1);
+    CHECK(pSecQAllW(qarr, 2, &scount) == ERROR_SUCCESS && scount == 2);
+
+    /* FlushTraceW, UpdateTraceW, TraceSetInformation, TraceQueryInformation */
+    CHECK(FlushTraceW(sh1, NULL, &q1.p) == ERROR_SUCCESS);
+    q1.p.EnableFlags = 0x123;
+    CHECK(UpdateTraceW(sh1, NULL, &q1.p) == ERROR_SUCCESS && q1.p.EnableFlags == 0x123);
+    ULONG ef = 0x456, ef_out = 0, retlen = 0;
+    CHECK(pSecTSet(sh1, TraceSystemTraceEnableFlagsInfo, &ef, sizeof ef) == ERROR_SUCCESS);
+    CHECK(pSecTQuery(sh1, TraceSystemTraceEnableFlagsInfo, &ef_out, sizeof ef_out, &retlen) == ERROR_SUCCESS && ef_out == 0x456);
+    TRACE_VERSION_INFO tvi = { 0 };
+    CHECK(pSecTQuery(0, TraceVersionInfo, &tvi, sizeof tvi, &retlen) == ERROR_SUCCESS && tvi.EtwTraceProcessingVersion >= 1);
+    ULONG maxlog = 0;
+    CHECK(pSecTQuery(0, TraceMaxLoggersQuery, &maxlog, sizeof maxlog, &retlen) == ERROR_SUCCESS && maxlog == 64);
+
+    /* Register manifest provider + set traits name, enable via sechost!EnableTraceEx2 */
+    static const GUID pguid = { 0xaaaa1111, 0x2222, 0x3333, { 4, 5, 6, 7, 8, 9, 10, 11 } };
+    REGHANDLE ph = 0;
+    sess_cb_count = 0;
+    CHECK(EventRegister(&pguid, sess_enable_cb, (void *)(uintptr_t)0x1234, &ph) == ERROR_SUCCESS && ph != 0);
+    struct { USHORT size; char name[16]; } traits = { sizeof traits, "TitaniaSessProv" };
+    CHECK(EventSetInformation(ph, (EVENT_INFO_CLASS)2, &traits, sizeof traits) == ERROR_SUCCESS);
+    EVENT_DESCRIPTOR ed_ok, ed_hi, ed_kw;
+    EventDescCreate(&ed_ok, 10, 0, 0, TRACE_LEVEL_INFORMATION, 0, 0, 0x10);
+    EventDescCreate(&ed_hi, 11, 0, 0, TRACE_LEVEL_VERBOSE, 0, 0, 0x10);
+    EventDescCreate(&ed_kw, 12, 0, 0, TRACE_LEVEL_INFORMATION, 0, 0, 0x20);
+    CHECK(!EventEnabled(ph, &ed_ok) && !EventProviderEnabled(ph, TRACE_LEVEL_INFORMATION, 0x10));
+
+    CHECK(pSecEn2(sh1, &pguid, EVENT_CONTROL_CODE_ENABLE_PROVIDER, TRACE_LEVEL_INFORMATION, 0x10, 0, 0, NULL) == ERROR_SUCCESS);
+    CHECK(sess_cb_count == 1 && sess_cb_ctl == EVENT_CONTROL_CODE_ENABLE_PROVIDER && sess_cb_lvl == TRACE_LEVEL_INFORMATION);
+    CHECK(sess_cb_any == 0x10 && sess_cb_ctx == (void *)(uintptr_t)0x1234);
+    CHECK(EventEnabled(ph, &ed_ok));
+    CHECK(!EventEnabled(ph, &ed_hi));
+    CHECK(!EventEnabled(ph, &ed_kw));
+    CHECK(EventProviderEnabled(ph, TRACE_LEVEL_WARNING, 0x10));
+    CHECK(!EventProviderEnabled(ph, TRACE_LEVEL_VERBOSE, 0x10));
+
+    /* Classic provider enable callback + GetTraceLoggerHandle / Level / Flags / TraceEvent */
+    static const GUID cguid = { 0xbbbb1111, 0x2222, 0x3333, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+    TRACEHANDLE ch_reg = 0;
+    classic_cb_count = 0; classic_logger_h = 0;
+    CHECK(RegisterTraceGuidsW(classic_session_cb, NULL, &cguid, 0, NULL, NULL, NULL, &ch_reg) == ERROR_SUCCESS && ch_reg);
+    CHECK(EnableTrace(TRUE, 0xBEEF, TRACE_LEVEL_WARNING, &cguid, sh1) == ERROR_SUCCESS);
+    CHECK(classic_cb_count == 1 && classic_cb_req == WMI_ENABLE_EVENTS);
+    CHECK(classic_logger_h == sh1 && classic_enable_flags == 0xBEEF && classic_enable_level == TRACE_LEVEL_WARNING);
+    EVENT_TRACE_HEADER ehdr; memset(&ehdr, 0, sizeof ehdr); ehdr.Size = sizeof ehdr; ehdr.Guid = cguid;
+    CHECK(TraceEvent(classic_logger_h, &ehdr) == ERROR_SUCCESS);
+    CHECK(UnregisterTraceGuids(ch_reg) == ERROR_SUCCESS);
+
+    /* EnumerateTraceGuids & EnumerateTraceGuidsEx */
+    ULONG need = 0;
+    CHECK(pSecEnumEx(TraceGuidQueryList, NULL, 0, NULL, 0, &need) == ERROR_INSUFFICIENT_BUFFER && need >= sizeof(GUID));
+    GUID *glist = (GUID *)malloc(need);
+    CHECK(glist && pSecEnumEx(TraceGuidQueryList, NULL, 0, glist, need, &need) == ERROR_SUCCESS);
+    int found_pguid = 0;
+    for (ULONG i = 0; glist && i < need / sizeof(GUID); i++)
+        if (!memcmp(&glist[i], &pguid, sizeof pguid)) found_pguid = 1;
+    CHECK(found_pguid == 1);
+    free(glist);
+
+    ULONG ineed = 0;
+    CHECK(pSecEnumEx(TraceGuidQueryInfo, (void *)&pguid, sizeof pguid, NULL, 0, &ineed) == ERROR_INSUFFICIENT_BUFFER &&
+          ineed >= sizeof(TRACE_GUID_INFO) + sizeof(TRACE_PROVIDER_INSTANCE_INFO) + sizeof(TRACE_ENABLE_INFO));
+    BYTE *ibuf = (BYTE *)malloc(ineed);
+    CHECK(ibuf && pSecEnumEx(TraceGuidQueryInfo, (void *)&pguid, sizeof pguid, ibuf, ineed, &ineed) == ERROR_SUCCESS);
+    if (ibuf) {
+        TRACE_GUID_INFO *tgi = (TRACE_GUID_INFO *)ibuf;
+        TRACE_PROVIDER_INSTANCE_INFO *tpi = (TRACE_PROVIDER_INSTANCE_INFO *)(tgi + 1);
+        TRACE_ENABLE_INFO *tei = (TRACE_ENABLE_INFO *)(tpi + 1);
+        CHECK(tgi->InstanceCount == 1 && tpi->EnableCount == 1 && tpi->Pid == GetCurrentProcessId());
+        CHECK(tei->IsEnabled == 1 && tei->Level == TRACE_LEVEL_INFORMATION && tei->MatchAnyKeyword == 0x10);
+        free(ibuf);
+    }
+
+    TRACE_GUID_PROPERTIES gp0 = { 0 }, *gpa[1] = { &gp0 };
+    ULONG gcnt = 0;
+    ULONG er = EnumerateTraceGuids(gpa, 1, &gcnt);
+    CHECK((er == ERROR_SUCCESS || er == ERROR_MORE_DATA) && gcnt >= 1);
+
+    /* Real-time consumer delivery: EventWrite + EventWriteString -> OpenTraceW -> ProcessTrace -> CloseTrace */
+    ULONG payload_val = 0x55AA1234;
+    EVENT_DATA_DESCRIPTOR edd;
+    EventDataDescCreate(&edd, &payload_val, sizeof payload_val);
+    CHECK(EventWrite(ph, &ed_ok, 1, &edd) == ERROR_SUCCESS);
+    CHECK(EventWriteString(ph, TRACE_LEVEL_INFORMATION, 0x10, L"HelloETW") == ERROR_SUCCESS);
+
+    rec_count = 0; rec_bin_seen = 0; rec_str_seen = 0; rec_bin_val = 0; rec_str_val[0] = 0; rec_ctx_seen = NULL; buf_cb_count = 0;
+    EVENT_TRACE_LOGFILEW lf;
+    memset(&lf, 0, sizeof lf);
+    lf.LoggerName = (WCHAR *)L"TitaniaSession1";
+    lf.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+    lf.EventRecordCallback = consumer_rec_cb;
+    lf.BufferCallback = consumer_buf_cb;
+    lf.Context = (void *)(uintptr_t)0xCAFE;
+    TRACEHANDLE ch = pSecOpenW(&lf);
+    CHECK(ch != INVALID_PROCESSTRACE_HANDLE);
+    CHECK(pSecProc(&ch, 1, NULL, NULL) == ERROR_SUCCESS);
+    CHECK(rec_count == 2 && rec_bin_seen == 1 && rec_str_seen == 1);
+    CHECK(rec_bin_val == 0x55AA1234 && !wcscmp(rec_str_val, L"HelloETW"));
+    CHECK(rec_ctx_seen == (void *)(uintptr_t)0xCAFE && buf_cb_count == 1);
+    CHECK(pSecClose(ch) == ERROR_SUCCESS);
+    CHECK(pSecClose(ch) == ERROR_INVALID_HANDLE);
+
+    /* StopTraceW disables provider and clears session */
+    CHECK(pSecStopW(sh1, NULL, &q1.p) == ERROR_SUCCESS);
+    CHECK(sess_cb_count == 2 && sess_cb_ctl == EVENT_CONTROL_CODE_DISABLE_PROVIDER);
+    CHECK(!EventEnabled(ph, &ed_ok));
+    CHECK(pSecCtlW(sh1, NULL, &q1.p, EVENT_TRACE_CONTROL_QUERY) == ERROR_WMI_INSTANCE_NOT_FOUND);
+    CHECK(StopTraceA(sh2, NULL, &q2.p) == ERROR_SUCCESS);
+    CHECK(EventUnregister(ph) == ERROR_SUCCESS);
+
+#ifdef __i386__
+    {
+        unsigned eax = 0;
+        unsigned a_en2[11] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        CHECK(abi32_esp_drift((const void *)pSecEn2, a_en2, 11, 0, &eax) == 0 && eax == ERROR_INVALID_PARAMETER);
+        unsigned a_cl[2] = { 0x11, 0x22 };
+        CHECK(abi32_esp_drift((const void *)pSecClose, a_cl, 2, 0, &eax) == 0 && eax == ERROR_INVALID_HANDLE);
+    }
+#endif
+
+    if (tdh) FreeLibrary(tdh);
+    FreeLibrary(sec);
+}
+
+static void test_event_access(void)
+{
+    GUID ag = { 0xcccc1111, 0x2222, 0x3333, { 9, 8, 7, 6, 5, 4, 3, 2 } };
+    ULONG sz = 0;
+    CHECK(EventAccessQuery(&ag, NULL, NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(EventAccessQuery(&ag, NULL, &sz) == ERROR_MORE_DATA && sz > 0);
+    BYTE *sd = (BYTE *)malloc(sz);
+    CHECK(sd && EventAccessQuery(&ag, sd, &sz) == ERROR_SUCCESS && IsValidSecurityDescriptor(sd));
+    free(sd);
+
+    SID_IDENTIFIER_AUTHORITY world = SECURITY_WORLD_SID_AUTHORITY;
+    PSID everyone = NULL;
+    CHECK(AllocateAndInitializeSid(&world, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0, &everyone));
+    CHECK(EventAccessControl(NULL, EventSecuritySetDACL, everyone, WMIGUID_QUERY, TRUE) == ERROR_INVALID_PARAMETER);
+    CHECK(EventAccessControl((LPGUID)&ag, EventSecurityMax, everyone, WMIGUID_QUERY, TRUE) == ERROR_INVALID_PARAMETER);
+    CHECK(EventAccessControl((LPGUID)&ag, EventSecuritySetDACL, everyone, WMIGUID_QUERY | TRACELOG_LOG_EVENT, TRUE) == ERROR_SUCCESS);
+    sz = 0;
+    CHECK(EventAccessQuery((LPGUID)&ag, NULL, &sz) == ERROR_MORE_DATA && sz > 0);
+    sd = (BYTE *)malloc(sz);
+    CHECK(sd && EventAccessQuery((LPGUID)&ag, sd, &sz) == ERROR_SUCCESS && IsValidSecurityDescriptor(sd));
+    free(sd);
+    CHECK(EventAccessRemove(NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(EventAccessRemove((LPGUID)&ag) == ERROR_SUCCESS);
+    FreeSid(everyone);
+}
+
+static void test_tdh(void)
+{
+    /* Verify tdh.dll stub image exists in System32 */
+    WCHAR sysdir[MAX_PATH], tdh_path[MAX_PATH];
+    UINT sl = GetSystemDirectoryW(sysdir, MAX_PATH);
+    CHECK(sl > 0 && sl < MAX_PATH - 16);
+    _snwprintf(tdh_path, MAX_PATH, L"%ls\\tdh.dll", sysdir);
+    CHECK(GetFileAttributesW(tdh_path) != INVALID_FILE_ATTRIBUTES);
+
+    HMODULE tdh = LoadLibraryA("tdh.dll");
+    CHECK(tdh != NULL);
+    if (!tdh) return;
+
+    typedef ULONG (WINAPI *enum_prov_fn)(PPROVIDER_ENUMERATION_INFO, ULONG *);
+    typedef ULONG (WINAPI *fmt_prop_fn)(PTRACE_EVENT_INFO, PEVENT_MAP_INFO, ULONG, USHORT, USHORT, USHORT, USHORT, PBYTE, PULONG, PWCHAR, PUSHORT);
+    typedef ULONG (WINAPI *load_mem_fn)(LPCVOID, ULONG);
+    typedef struct { WCHAR *FieldName; USHORT CompareOp; WCHAR *Value; } payload_pred_t;
+    typedef ULONG (WINAPI *create_pf_fn)(LPCGUID, PCEVENT_DESCRIPTOR, BOOLEAN, ULONG, const payload_pred_t *, PVOID *);
+    typedef ULONG (WINAPI *del_pf_fn)(PVOID *);
+    typedef ULONG (WINAPI *agg_pf_fn)(ULONG, PVOID *, PBOOLEAN, PEVENT_FILTER_DESCRIPTOR);
+    typedef ULONG (WINAPI *clean_pf_fn)(PEVENT_FILTER_DESCRIPTOR);
+
+    enum_prov_fn pEnumProv = (enum_prov_fn)(void *)GetProcAddress(tdh, "TdhEnumerateProviders");
+    fmt_prop_fn pFmt = (fmt_prop_fn)(void *)GetProcAddress(tdh, "TdhFormatProperty");
+    load_mem_fn pLoadMem = (load_mem_fn)(void *)GetProcAddress(tdh, "TdhLoadManifestFromMemory");
+    create_pf_fn pCreatePf = (create_pf_fn)(void *)GetProcAddress(tdh, "TdhCreatePayloadFilter");
+    del_pf_fn pDelPf = (del_pf_fn)(void *)GetProcAddress(tdh, "TdhDeletePayloadFilter");
+    agg_pf_fn pAggPf = (agg_pf_fn)(void *)GetProcAddress(tdh, "TdhAggregatePayloadFilters");
+    clean_pf_fn pCleanPf = (clean_pf_fn)(void *)GetProcAddress(tdh, "TdhCleanupPayloadEventFilterDescriptor");
+
+    CHECK(pEnumProv && pFmt && pLoadMem && pCreatePf && pDelPf && pAggPf && pCleanPf);
+    CHECK(GetProcAddress(tdh, "TdhEnumerateProviderFieldInformation") && GetProcAddress(tdh, "TdhQueryProviderFieldInformation"));
+    CHECK(GetProcAddress(tdh, "TdhGetEventInformation") && GetProcAddress(tdh, "TdhGetEventMapInformation"));
+    CHECK(GetProcAddress(tdh, "TdhGetPropertySize") && GetProcAddress(tdh, "TdhGetProperty"));
+    CHECK(GetProcAddress(tdh, "TdhLoadManifest") && GetProcAddress(tdh, "TdhUnloadManifest"));
+
+    /* Register a provider with traits and see it in TdhEnumerateProviders */
+    static const GUID tguid = { 0xdddd2222, 0x3333, 0x4444, { 0xaa, 0xbb, 0xcc, 0xdd, 1, 2, 3, 4 } };
+    REGHANDLE rh = 0;
+    CHECK(EventRegister(&tguid, NULL, NULL, &rh) == ERROR_SUCCESS && rh);
+    struct { USHORT size; char name[15]; } tr = { sizeof tr, "TitaniaTdhProv" };
+    CHECK(EventSetInformation(rh, (EVENT_INFO_CLASS)2, &tr, sizeof tr) == ERROR_SUCCESS);
+
+    ULONG bsz = 0;
+    CHECK(pEnumProv(NULL, NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(pEnumProv(NULL, &bsz) == ERROR_INSUFFICIENT_BUFFER && bsz >= sizeof(PROVIDER_ENUMERATION_INFO));
+    PROVIDER_ENUMERATION_INFO *pei = (PROVIDER_ENUMERATION_INFO *)malloc(bsz);
+    CHECK(pei && pEnumProv(pei, &bsz) == ERROR_SUCCESS && pei->NumberOfProviders >= 1);
+    int found = 0;
+    for (ULONG i = 0; pei && i < pei->NumberOfProviders; i++) {
+        if (!memcmp(&pei->TraceProviderInfoArray[i].ProviderGuid, &tguid, sizeof tguid)) {
+            const WCHAR *nm = (const WCHAR *)((const BYTE *)pei + pei->TraceProviderInfoArray[i].ProviderNameOffset);
+            if (!wcscmp(nm, L"TitaniaTdhProv")) found = 1;
+        }
+    }
+    CHECK(found == 1);
+    free(pei);
+    CHECK(EventUnregister(rh) == ERROR_SUCCESS);
+
+    /* TdhFormatProperty: INT32, UINT64, UNICODESTRING, GUID, HEXINT32, BOOLEAN + buffer sizing */
+    WCHAR out[128];
+    ULONG osz;
+    USHORT used;
+
+    INT32 i32 = -42;
+    osz = 0; used = 99;
+    CHECK(pFmt(NULL, NULL, sizeof(void *), 7 /* INT32 */, 0, 4, sizeof i32, (PBYTE)&i32, &osz, NULL, &used) == ERROR_INSUFFICIENT_BUFFER && osz == 8);
+    CHECK(pFmt(NULL, NULL, sizeof(void *), 7 /* INT32 */, 0, 4, sizeof i32, (PBYTE)&i32, &osz, out, &used) == ERROR_SUCCESS);
+    CHECK(!wcscmp(out, L"-42") && used == 4);
+
+    UINT64 u64 = 123456789012345ULL;
+    osz = sizeof out; used = 0;
+    CHECK(pFmt(NULL, NULL, sizeof(void *), 10 /* UINT64 */, 0, 8, sizeof u64, (PBYTE)&u64, &osz, out, &used) == ERROR_SUCCESS);
+    CHECK(!wcscmp(out, L"123456789012345") && used == 8);
+
+    const WCHAR wstr[] = L"Hello TDH";
+    osz = sizeof out; used = 0;
+    CHECK(pFmt(NULL, NULL, sizeof(void *), 1 /* UNICODESTRING */, 0, 0, sizeof wstr, (PBYTE)wstr, &osz, out, &used) == ERROR_SUCCESS);
+    CHECK(!wcscmp(out, L"Hello TDH") && used == sizeof wstr);
+
+    osz = sizeof out; used = 0;
+    CHECK(pFmt(NULL, NULL, sizeof(void *), 15 /* GUID */, 0, 16, sizeof prov, (PBYTE)&prov, &osz, out, &used) == ERROR_SUCCESS);
+    CHECK(!wcscmp(out, L"{5EB1C0DE-1234-4321-0102-030405060708}") && used == 16);
+
+    UINT32 hx = 0xdeadbeef;
+    osz = sizeof out; used = 0;
+    CHECK(pFmt(NULL, NULL, sizeof(void *), 20 /* HEXINT32 */, 0, 4, sizeof hx, (PBYTE)&hx, &osz, out, &used) == ERROR_SUCCESS);
+    CHECK(!wcscmp(out, L"0xdeadbeef") && used == 4);
+
+    UINT32 bval = 1;
+    osz = sizeof out; used = 0;
+    CHECK(pFmt(NULL, NULL, sizeof(void *), 13 /* BOOLEAN */, 0, 4, sizeof bval, (PBYTE)&bval, &osz, out, &used) == ERROR_SUCCESS);
+    CHECK(!wcscmp(out, L"true") && used == 4);
+
+    /* Manifest from memory & payload filters */
+    const char fake_xml[] = "<instrumentationManifest/>";
+    CHECK(pLoadMem(NULL, 10) == ERROR_INVALID_PARAMETER);
+    CHECK(pLoadMem(fake_xml, sizeof fake_xml) == ERROR_SUCCESS);
+
+    EVENT_DESCRIPTOR pf_ed; EventDescCreate(&pf_ed, 1, 0, 0, 4, 0, 0, 0);
+    payload_pred_t pred = { (WCHAR *)L"FieldA", 0, (WCHAR *)L"Value1" };
+    void *pf = NULL;
+    CHECK(pCreatePf(NULL, &pf_ed, TRUE, 1, &pred, &pf) == ERROR_INVALID_PARAMETER);
+    CHECK(pCreatePf(&tguid, &pf_ed, TRUE, 1, &pred, &pf) == ERROR_SUCCESS && pf != NULL);
+    EVENT_FILTER_DESCRIPTOR efd = { 0 };
+    BOOLEAN mall = FALSE;
+    CHECK(pAggPf(1, &pf, &mall, &efd) == ERROR_SUCCESS && efd.Ptr != 0 && efd.Size > 0);
+    CHECK(pCleanPf(&efd) == ERROR_SUCCESS && efd.Ptr == 0 && efd.Size == 0);
+    CHECK(pDelPf(&pf) == ERROR_SUCCESS && pf == NULL);
+    CHECK(pDelPf(&pf) == ERROR_INVALID_PARAMETER);
+
+#ifdef __i386__
+    {
+        unsigned eax = 0;
+        void *pQpf = (void *)GetProcAddress(tdh, "TdhQueryProviderFieldInformation");
+        unsigned a_qpf[6] = { 0, 0, 0, 0, 0, 0 };
+        CHECK(abi32_esp_drift(pQpf, a_qpf, 6, 0, &eax) == 0 && eax == ERROR_INVALID_PARAMETER);
+        unsigned a_fmt[11] = { 0 };
+        CHECK(abi32_esp_drift((const void *)pFmt, a_fmt, 11, 0, &eax) == 0 && eax == ERROR_INVALID_PARAMETER);
+    }
+#endif
+
+    FreeLibrary(tdh);
+}
+
 int main(void)
 {
     test_register();
@@ -241,6 +677,9 @@ int main(void)
     test_activity();
     test_classic();
     test_ntdll();
+    test_sessions_and_sechost();
+    test_event_access();
+    test_tdh();
     if (fails) { printf("ETW FAILED (%d)\n", fails); return 1; }
     printf("ETW OK\n");
     return 0;

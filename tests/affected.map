@@ -133,7 +133,10 @@ src/portal.cpp          ^(filedlg|shelldefaults|trayicon|wtsapi)
 src/trayicon.cpp        ^trayicon
 tests/fake_sni.py       ^trayicon
 src/eventlog.cpp        ^eventlog
-src/etw.cpp             ^(etw|wmi)\b
+src/etw.cpp             ^(etw|wmi|security|export_parity)\b
+src/etw_int.h           ^(etw|wmi|security)\b
+src/tdh.cpp             ^(etw|export_parity|builtinprog)\b
+src/perflib.cpp         ^(perflib|export_parity)\b
 src/wmi*                ^(wmi|compat|comrt|fingerprint)\b
 src/wbemdisp.cpp        ^(wmi|comrt)\b
 src/session.cpp         ^(wtsapi|gameinput_os)
