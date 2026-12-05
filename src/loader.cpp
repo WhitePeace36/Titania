@@ -92,9 +92,11 @@ static inline tt_module *module_by_lname(const char *want)
 }
 static inline tt_module *module_by_addr(const void *addr)
 {
-    const uint8_t *a = ((const uint8_t*)addr);
-    TT_FOR_EACH_MODULE(m)
-        if (a >= m->base && a < m->base + m->size) return m;
+    uintptr_t a = (uintptr_t)addr;
+    TT_FOR_EACH_MODULE(m) {
+        uintptr_t lo = (uintptr_t)m->base;
+        if (a >= lo && a - lo < m->size) return m;
+    }
     return NULL;
 }
 tt_module *tt_find_module_by_name(const char *name)
@@ -430,13 +432,17 @@ static void lazy_dir_build(lazy_dir &d, bool relay = false)
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len)
 {
     int n = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE);
-    const uint8_t *a = (const uint8_t *)addr;
+    uintptr_t a = (uintptr_t)addr;
+    uintptr_t e = a + (len ? len : 1);
+    if (e <= a) return false;   /* wraparound (e.g. addr == (void *)-1, len == 0) */
     bool hit = false;
     for (int i = 0; i < n; i++) {
         lazy_dir &d = lazy_dirs[i];
-        const uint8_t *e = len ? a + len : a + 1;
-        bool in_dir = a < d.base + LAZY_END && e > d.base + LAZY_DIR_AT, in_table = TT_64 && a < d.table + LAZY_TABLE && e > d.table;
-        if ((!in_dir && !in_table) || a + len < a) continue;
+        uintptr_t dir_lo = (uintptr_t)d.base + LAZY_DIR_AT, dir_hi = (uintptr_t)d.base + LAZY_END;
+        uintptr_t tbl_lo = (uintptr_t)d.table, tbl_hi = tbl_lo + LAZY_TABLE;
+        bool in_dir = a < dir_hi && e > dir_lo;
+        bool in_table = TT_64 && a < tbl_hi && e > tbl_lo;
+        if (!in_dir && !in_table) continue;
         int st = __atomic_load_n(&d.state, __ATOMIC_ACQUIRE);
         if (st == 2) continue;   /* built: a fault there is a real one (a write) */
         int zero = 0;
@@ -2261,13 +2267,18 @@ void tt_loader::call_tls_callbacks(tt_module *m, DWORD reason)
     if (!tls || !tls->AddressOfCallBacks) return;
     tt::AppCall app;   /* the program's code under the loader lock: the thread can be stopped here, as on Windows */
     /* review 116 F4: every slot read lies inside the image, not only the first (tls_dir_ok) */
-    for (tls_cb_t *cb = (tls_cb_t *)(uintptr_t)tls->AddressOfCallBacks; (uint8_t *)(cb + 1) <= m->base + m->size && *cb; cb++)
+    uintptr_t lo = (uintptr_t)m->base, hi = lo + m->size;
+    for (uintptr_t p = (uintptr_t)tls->AddressOfCallBacks; p >= lo && p <= hi && hi - p >= sizeof(tls_cb_t); p += sizeof(tls_cb_t)) {
+        tls_cb_t fn;
+        memcpy(&fn, (const void *)p, sizeof fn);
+        if (!fn) break;
 #ifdef __i386__
-    {   const uintptr_t a[3] = { (uintptr_t)m->base, reason, 0 };
-        tt_call_entry_n((const void *)*cb, m == tt_main_module ? TT_ENTRY_EXE_TLS : TT_ENTRY_DLLMAIN, 3, a); }
+        const uintptr_t a[3] = { (uintptr_t)m->base, reason, 0 };
+        tt_call_entry_n((const void *)fn, m == tt_main_module ? TT_ENTRY_EXE_TLS : TT_ENTRY_DLLMAIN, 3, a);
 #else
-        (*cb)(m->base, reason, NULL);
+        fn(m->base, reason, NULL);
 #endif
+    }
 }
 
 /* ------------------------------------------------------------------ init order */

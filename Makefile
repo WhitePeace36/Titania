@@ -49,7 +49,8 @@ ifeq ($(SAN),ubsan)
 # memcpy(d, NULL, 0) (an empty buffer: programs pass it, Windows allows it)
 SANFLAGS := -fsanitize=undefined -fno-sanitize=alignment,vptr,nonnull-attribute -fno-omit-frame-pointer
 else ifeq ($(SAN),asan)
-SANFLAGS := -fsanitize=address -fno-omit-frame-pointer
+# GCC 16 ASan + -fstack-protector-strong (distro default) + ms_abi emits a mismatched %rsp canary offset
+SANFLAGS := -fsanitize=address -fno-omit-frame-pointer -fno-stack-protector
 else ifneq ($(SAN),)
 $(error SAN=$(SAN): ubsan or asan)
 endif
