@@ -79,7 +79,11 @@ struct sch_ctx {
     sch_cred *cred; SSL *ssl; BIO *rb, *wb;
     bool done = false, manual = false, no_reconnect = false, shutdown = false, closed = false, tried_resume = false;
     bool pending_out = false;
+    bool accepted = false;               /* manual validation: the program used the connection (accept_peer) */
     int min_ver = 0, max_ver = 0;
+    STACK_OF(X509) *resume_chain = nullptr;   /* the cached session's server chain, for a resumed handshake */
+    SSL_SESSION *pending_sess = nullptr;      /* manual validation: a new session held back until accepted */
+    STACK_OF(X509) *pending_chain = nullptr;
     SECURITY_STATUS pending_st = SEC_E_OK;
     size_t pending_extra = 0;
     std::string target;
@@ -98,9 +102,15 @@ static void init_ssl_ex() { ssl_ex_idx = SSL_get_ex_new_index(0, nullptr, nullpt
 
 static pthread_mutex_t sess_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 static constexpr size_t MAX_SESS_CACHE = 64;
-struct SessEntry { std::string key; SSL_SESSION *sess; };
+/* A resumed handshake carries no Certificate message, so OpenSSL may report no peer chain for it
+ * (SSL_get_peer_cert_chain(3)); each entry keeps the chain the full handshake saw, which
+ * SECPKG_ATTR_REMOTE_CERT_CONTEXT hands out again on resumption (CertGetCertificateChain needs the
+ * intermediates). */
+struct SessEntry { std::string key; SSL_SESSION *sess; STACK_OF(X509) *chain; };
 static std::list<SessEntry> sess_lru;
 static std::unordered_map<std::string, std::list<SessEntry>::iterator> sess_map;
+
+static void free_chain(STACK_OF(X509) *chain) { if (chain) sk_X509_pop_free(chain, X509_free); }
 
 static std::string sess_key(const std::string &target, int min_ver, int max_ver, bool manual)
 {
@@ -113,34 +123,73 @@ static std::string sess_key(const std::string &target, int min_ver, int max_ver,
     return k;
 }
 
+/* takes ownership of sess and chain */
+static void sess_cache_put(const std::string &key, SSL_SESSION *sess, STACK_OF(X509) *chain)
+{
+    tt::ScopedLock l(sess_cache_lock);
+    auto it = sess_map.find(key);
+    if (it != sess_map.end()) {
+        SSL_SESSION_free(it->second->sess);
+        free_chain(it->second->chain);
+        it->second->sess = sess;
+        it->second->chain = chain;
+        sess_lru.splice(sess_lru.begin(), sess_lru, it->second);
+        return;
+    }
+    while (sess_lru.size() >= MAX_SESS_CACHE) {
+        auto &back = sess_lru.back();
+        SSL_SESSION_free(back.sess);
+        free_chain(back.chain);
+        sess_map.erase(back.key);
+        sess_lru.pop_back();
+    }
+    sess_lru.push_front({ key, sess, chain });
+    sess_map[key] = sess_lru.begin();
+}
+
+/* the server's chain for a session of this connection: the handshake's own, or (resumed) the cached one */
+static STACK_OF(X509) *conn_chain(const sch_ctx *c)
+{
+    STACK_OF(X509) *chain = SSL_get_peer_cert_chain(c->ssl);
+    if ((!chain || !sk_X509_num(chain)) && SSL_session_reused(c->ssl)) chain = c->resume_chain;
+    return chain;
+}
+
 static int on_new_session(SSL *ssl, SSL_SESSION *sess)
 {
     if (ssl_ex_idx < 0 || !sess) return 0;
     sch_ctx *c = (sch_ctx *)SSL_get_ex_data(ssl, ssl_ex_idx);
     if (!c || c->no_reconnect || c->target.empty()) return 0;
     if (!c->manual && SSL_get_verify_result(ssl) != X509_V_OK) return 0;
-    std::string key = sess_key(c->target, c->min_ver, c->max_ver, c->manual);
-    tt::ScopedLock l(sess_cache_lock);
-    auto it = sess_map.find(key);
-    if (it != sess_map.end()) {
-        SSL_SESSION_free(it->second->sess);
-        it->second->sess = sess;
-        sess_lru.splice(sess_lru.begin(), sess_lru, it->second);
+    STACK_OF(X509) *chain = conn_chain(c);
+    chain = chain ? X509_chain_up_ref(chain) : nullptr;
+    /* manual validation: the program has not judged the server's certificate yet. Hold the session
+     * back until it uses the connection (EncryptMessage/DecryptMessage); a program that rejects the
+     * certificate deletes the context and the session dies with it, never to be resumed. */
+    if (c->manual && !c->accepted) {
+        if (c->pending_sess) SSL_SESSION_free(c->pending_sess);
+        free_chain(c->pending_chain);
+        c->pending_sess = sess; c->pending_chain = chain;
         return 1;
     }
-    while (sess_lru.size() >= MAX_SESS_CACHE) {
-        auto &back = sess_lru.back();
-        SSL_SESSION_free(back.sess);
-        sess_map.erase(back.key);
-        sess_lru.pop_back();
-    }
-    sess_lru.push_front({ key, sess });
-    sess_map[key] = sess_lru.begin();
+    sess_cache_put(sess_key(c->target, c->min_ver, c->max_ver, c->manual), sess, chain);
     return 1;   /* cache took ownership of sess */
 }
 
-static SSL_SESSION *sess_cache_get(const std::string &target, int min_ver, int max_ver, bool manual)
+/* the program uses the connection, so it accepted the server's certificate: publish a held-back session */
+static void accept_peer(sch_ctx *c)
 {
+    if (c->accepted) return;
+    c->accepted = true;
+    if (!c->pending_sess) return;
+    sess_cache_put(sess_key(c->target, c->min_ver, c->max_ver, c->manual), c->pending_sess, c->pending_chain);
+    c->pending_sess = nullptr; c->pending_chain = nullptr;
+}
+
+/* returns a session reference (and in *chain a chain reference, or null) the caller owns */
+static SSL_SESSION *sess_cache_get(const std::string &target, int min_ver, int max_ver, bool manual, STACK_OF(X509) **chain)
+{
+    *chain = nullptr;
     std::string key = sess_key(target, min_ver, max_ver, manual);
     tt::ScopedLock l(sess_cache_lock);
     auto it = sess_map.find(key);
@@ -154,18 +203,21 @@ static SSL_SESSION *sess_cache_get(const std::string &target, int min_ver, int m
     long to = SSL_SESSION_get_timeout(s);
     if (!SSL_SESSION_is_resumable(s) || (to > 0 && (int64_t)time(nullptr) >= t + to)) {
         SSL_SESSION_free(s);
+        free_chain(it->second->chain);
         sess_lru.erase(it->second);
         sess_map.erase(it);
         return nullptr;
     }
     if (SSL_SESSION_get_protocol_version(s) >= TLS1_3_VERSION) {
         /* TLS 1.3 tickets are single-use by design; pop and let NewSessionTicket refresh. */
+        *chain = it->second->chain;
         sess_lru.erase(it->second);
         sess_map.erase(it);
         return s;   /* caller owns reference */
     }
     sess_lru.splice(sess_lru.begin(), sess_lru, it->second);
     SSL_SESSION_up_ref(s);
+    if (it->second->chain) *chain = X509_chain_up_ref(it->second->chain);
     return s;
 }
 
@@ -176,6 +228,7 @@ static void sess_cache_evict(const std::string &target, int min_ver, int max_ver
     auto it = sess_map.find(key);
     if (it == sess_map.end()) return;
     SSL_SESSION_free(it->second->sess);
+    free_chain(it->second->chain);
     sess_lru.erase(it->second);
     sess_map.erase(it);
 }
@@ -349,10 +402,12 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
             }
         }
         if (!c->no_reconnect && !target.empty()) {
-            if (SSL_SESSION *cached = sess_cache_get(target, c->min_ver, c->max_ver, c->manual)) {
-                if (SSL_set_session(c->ssl, cached) == 1) c->tried_resume = true;
+            STACK_OF(X509) *chain = nullptr;
+            if (SSL_SESSION *cached = sess_cache_get(target, c->min_ver, c->max_ver, c->manual, &chain)) {
+                if (SSL_set_session(c->ssl, cached) == 1) { c->tried_resume = true; c->resume_chain = chain; chain = nullptr; }
                 SSL_SESSION_free(cached);
             }
+            free_chain(chain);
         }
         if (newctx) { newctx->dwLower = (ULONG_PTR)c; newctx->dwUpper = CTX_MAGIC; }
         TT_TRACE("Schannel: handshake with %s\n", target.c_str());
@@ -447,6 +502,7 @@ SECURITY_STATUS encrypt(SecHandle *h, SecBufferDesc *d)
 {
     sch_ctx *c = get_ctx(h);
     if (!c || !c->done) return SEC_E_INVALID_HANDLE;
+    if (c->manual) accept_peer(c);
     SecBuffer *hb = find(d, SECBUFFER_STREAM_HEADER), *db = find(d, SECBUFFER_DATA), *tb = find(d, SECBUFFER_STREAM_TRAILER);
     if (!hb || !db || !tb) return SEC_E_INVALID_TOKEN;
     if (!hb->pvBuffer || !tb->pvBuffer || (db->cbBuffer && !db->pvBuffer)) return SEC_E_INVALID_TOKEN;
@@ -490,6 +546,7 @@ SECURITY_STATUS decrypt(SecHandle *h, SecBufferDesc *d)
         return SEC_E_INCOMPLETE_MESSAGE;
     }
     if (d->cBuffers < 4) return SEC_E_INVALID_TOKEN;   /* header, data, trailer, extra */
+    if (c->manual && c->done) accept_peer(c);   /* before SSL_read: TLS 1.3 tickets arrive in it */
     BIO_write(c->rb, p, (int)len);
     uint8_t plain[16384 + 256];
     size_t got = 0;
@@ -539,7 +596,7 @@ void *remote_cert(sch_ctx *c)
     X509 *leaf = SSL_get1_peer_certificate(c->ssl);
     if (!leaf || !open || !add) { if (leaf) X509_free(leaf); return nullptr; }
     void *store = open((const char *)2 /* CERT_STORE_PROV_MEMORY */, 0, 0, 0, nullptr);
-    STACK_OF(X509) *chain = SSL_get_peer_cert_chain(c->ssl);
+    STACK_OF(X509) *chain = conn_chain(c);
     for (int i = 0; chain && i < sk_X509_num(chain); i++) {
         X509 *x = sk_X509_value(chain, i);
         if (!X509_cmp(x, leaf)) continue;
@@ -702,7 +759,14 @@ static WINAPI SECURITY_STATUS tt_DeleteSecurityContext(SecHandle *h)
     sch_ctx *c = get_ctx(h);
     if (!c) return SEC_E_INVALID_HANDLE;
     if (ssl_ex_idx >= 0) SSL_set_ex_data(c->ssl, ssl_ex_idx, nullptr);
+    /* Programs often close the socket without a close_notify (ApplyControlToken(SCHANNEL_SHUTDOWN)), and
+     * Schannel still resumes the session (TLS 1.1+ allows it, RFC 4346 F.1.4). OpenSSL's SSL_free would mark
+     * the session not resumable for a connection that was not shut down: a cached session never resumed. */
+    if (c->done) SSL_set_shutdown(c->ssl, SSL_get_shutdown(c->ssl) | SSL_SENT_SHUTDOWN);
     SSL_free(c->ssl);   /* frees both BIOs */
+    free_chain(c->resume_chain);
+    if (c->pending_sess) SSL_SESSION_free(c->pending_sess);   /* never accepted: never cached */
+    free_chain(c->pending_chain);
     h->dwUpper = 0;
     delete c;
     return SEC_E_OK;

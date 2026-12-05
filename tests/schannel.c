@@ -1,5 +1,5 @@
 /* SSPI Schannel client against tests/tls_echo.py (self-signed CN=localhost, echoes upper-cased).
- * usage: schannel.exe PORT */
+ * usage: schannel.exe PORT [CHAINPORT] */
 #define SECURITY_WIN32
 #include <winsock2.h>
 #include <windows.h>
@@ -14,7 +14,7 @@
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); fails++; } } while (0)
 
-static int port;
+static int port, chain_port;   /* chain_port: the listener whose certificate an intermediate CA issued */
 static char rbuf[1 << 17];
 static int rlen;   /* received, not yet used bytes in rbuf */
 
@@ -112,10 +112,54 @@ static int roundtrip(SOCKET s, CtxtHandle *ctx, const char *msg, int len)
     return have == len;
 }
 
+/* "RESUMED?" through the connection: 1 if the server says the handshake resumed a session, 0 if not, -1 on error */
+static int resumed(SOCKET s, CtxtHandle *ctx)
+{
+    SecPkgContext_StreamSizes sz;
+    if (QueryContextAttributesA(ctx, SECPKG_ATTR_STREAM_SIZES, &sz) != SEC_E_OK) return -1;
+    static char out[512];
+    memcpy(out + sz.cbHeader, "RESUMED?", 8);
+    SecBuffer b[4] = { { sz.cbHeader, SECBUFFER_STREAM_HEADER, out }, { 8, SECBUFFER_DATA, out + sz.cbHeader },
+                       { sz.cbTrailer, SECBUFFER_STREAM_TRAILER, out + sz.cbHeader + 8 }, { 0, SECBUFFER_EMPTY, NULL } };
+    SecBufferDesc d = { SECBUFFER_VERSION, 4, b };
+    if (EncryptMessage(ctx, 0, &d, 0) != SEC_E_OK || !send_all(s, out, (int)(b[0].cbBuffer + b[1].cbBuffer + b[2].cbBuffer))) return -1;
+    for (;;) {
+        if (!rlen && recv_more(s) <= 0) return -1;
+        SecBuffer r[4] = { { (ULONG)rlen, SECBUFFER_DATA, rbuf }, { 0, SECBUFFER_EMPTY, NULL }, { 0, SECBUFFER_EMPTY, NULL }, { 0, SECBUFFER_EMPTY, NULL } };
+        SecBufferDesc rd = { SECBUFFER_VERSION, 4, r };
+        SECURITY_STATUS st = DecryptMessage(ctx, &rd, 0, NULL);
+        if (st == SEC_E_INCOMPLETE_MESSAGE) { if (recv_more(s) <= 0) return -1; continue; }
+        if (st != SEC_E_OK) return -1;
+        SecBuffer *data = NULL, *extra = NULL;
+        for (int i = 0; i < 4; i++) { if (r[i].BufferType == SECBUFFER_DATA) data = &r[i]; if (r[i].BufferType == SECBUFFER_EXTRA) extra = &r[i]; }
+        int ans = -1;
+        if (data && data->cbBuffer == 3 && !memcmp(data->pvBuffer, "YES", 3)) ans = 1;
+        if (data && data->cbBuffer == 2 && !memcmp(data->pvBuffer, "NO", 2)) ans = 0;
+        if (extra) { memmove(rbuf, rbuf + rlen - extra->cbBuffer, extra->cbBuffer); rlen = (int)extra->cbBuffer; } else rlen = 0;
+        if (data && data->cbBuffer) return ans;
+    }
+}
+/* the certificates SECPKG_ATTR_REMOTE_CERT_CONTEXT's store holds; *inter: one is CN=Titania Test Intermediate */
+static int remote_chain(CtxtHandle *ctx, int *inter)
+{
+    PCCERT_CONTEXT cert = NULL;
+    *inter = 0;
+    if (QueryContextAttributesA(ctx, SECPKG_ATTR_REMOTE_CERT_CONTEXT, &cert) != SEC_E_OK || !cert) return -1;
+    int n = 0;
+    for (PCCERT_CONTEXT c = NULL; (c = CertEnumCertificatesInStore(cert->hCertStore, c)); n++) {
+        char name[128] = "";
+        CertGetNameStringA(c, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL, name, sizeof name);
+        if (!strcmp(name, "Titania Test Intermediate")) *inter = 1;
+    }
+    CertFreeCertificateContext(cert);
+    return n;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) { printf("usage: schannel PORT\n"); return 2; }
     port = atoi(argv[1]);
+    if (argc > 2) chain_port = atoi(argv[2]);
     WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd);
 
     PSecurityFunctionTableA t = InitSecurityInterfaceA();
@@ -376,6 +420,58 @@ int main(int argc, char **argv)
         CHECK(vst == SEC_E_UNTRUSTED_ROOT, "verified must reject despite cached manual session (%#lx)", vst);
         DeleteSecurityContext(&x4); closesocket(s4); FreeCredentialsHandle(&cv);
     }
+
+    /* manual validation: a session is resumed only after the program used its connection (EncryptMessage /
+     * DecryptMessage), which means it accepted the server's certificate. One it dropped unused (a rejected
+     * certificate) is never resumed: the next connection checks a certificate again. */
+    {
+        SCHANNEL_CRED sm = { 0 };
+        sm.dwVersion = SCHANNEL_CRED_VERSION;
+        sm.dwFlags = SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS;
+        sm.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
+        CredHandle mc; TimeStamp me;
+        CHECK(AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A, SECPKG_CRED_OUTBOUND, NULL, &sm, NULL, NULL, &mc, &me) == SEC_E_OK, "manual cred (rejection)");
+        SOCKET sa = dial(); CtxtHandle xa; rlen = 0;
+        CHECK(handshake(sa, &mc, &xa, "reject.localhost") == SEC_E_OK, "rejected handshake");
+        DeleteSecurityContext(&xa); closesocket(sa);   /* the program did not like the certificate */
+        SOCKET sb = dial(); CtxtHandle xb; rlen = 0;
+        CHECK(handshake(sb, &mc, &xb, "reject.localhost") == SEC_E_OK, "handshake after rejection");
+        int rb = resumed(sb, &xb);
+        CHECK(rb == 0, "a rejected (never used) session must not be resumed (%d)", rb);
+        DeleteSecurityContext(&xb); closesocket(sb);
+        SOCKET sc2 = dial(); CtxtHandle xc; rlen = 0;
+        CHECK(handshake(sc2, &mc, &xc, "reject.localhost") == SEC_E_OK, "handshake after an accepted session");
+        int rc = resumed(sc2, &xc);
+        CHECK(rc == 1, "an accepted (used) session is resumed (%d)", rc);
+        DeleteSecurityContext(&xc); closesocket(sc2);
+        FreeCredentialsHandle(&mc);
+    }
+
+    /* a resumed handshake has no Certificate message: REMOTE_CERT_CONTEXT still carries the server's
+     * intermediate (the chain of the session's full handshake), as CertGetCertificateChain needs it */
+    if (chain_port) {
+        int main_port = port;
+        port = chain_port;
+        SCHANNEL_CRED sm = { 0 };
+        sm.dwVersion = SCHANNEL_CRED_VERSION;
+        sm.dwFlags = SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS;
+        sm.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
+        CredHandle mc; TimeStamp me;
+        CHECK(AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A, SECPKG_CRED_OUTBOUND, NULL, &sm, NULL, NULL, &mc, &me) == SEC_E_OK, "manual cred (chain)");
+        for (int round = 0; round < 3; round++) {
+            SOCKET sx = dial(); CtxtHandle xx; rlen = 0; int inter = 0;
+            CHECK(handshake(sx, &mc, &xx, "chain.localhost") == SEC_E_OK, "chain handshake %d", round);
+            int n = remote_chain(&xx, &inter);
+            CHECK(n == 2 && inter, "round %d: leaf and intermediate in the remote certificate's store (%d, %d)", round, n, inter);
+            int r = resumed(sx, &xx);
+            CHECK(r == (round ? 1 : 0), "round %d resumed %d", round, r);
+            n = remote_chain(&xx, &inter);
+            CHECK(n == 2 && inter, "round %d after use: chain (%d, %d)", round, n, inter);
+            DeleteSecurityContext(&xx); closesocket(sx);
+        }
+        FreeCredentialsHandle(&mc);
+        port = main_port;
+    } else printf("skip: no chain server port\n");
 
     if (!fails) printf("SCHANNEL OK\n");
     return fails != 0;

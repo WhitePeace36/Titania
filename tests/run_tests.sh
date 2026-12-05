@@ -807,10 +807,10 @@ fi
 if want tls; then
 # TLS through SSPI/Schannel (OpenSSL): a local TLS echo server with a fresh self-signed certificate
 if command -v openssl >/dev/null; then
-    TLSPORT=$(mktemp); python3 -I tests/tls_echo.py "$TLSPORT" ${SRV_LIFE:-60} & TLSPID=$!
-    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do [ -s "$TLSPORT" ] && break; sleep 0.2; done
-    run "Schannel (SSPI TLS client: handshake, stream messages, certificates)" "SCHANNEL OK" ../titania schannel.exe "$(cat $TLSPORT)"
-    par_defer "kill $TLSPID 2>/dev/null; rm -f '$TLSPORT'"
+    TLSPORT=$(mktemp); TLSCHAIN=$(mktemp); python3 -I tests/tls_echo.py "$TLSPORT" ${SRV_LIFE:-60} "$TLSCHAIN" & TLSPID=$!
+    for i in $(seq 1 25); do [ -s "$TLSPORT" ] && [ -s "$TLSCHAIN" ] && break; sleep 0.2; done
+    run "Schannel (SSPI TLS client: handshake, stream messages, certificates)" "SCHANNEL OK" ../titania schannel.exe "$(cat $TLSPORT)" "$(cat $TLSCHAIN)"
+    par_defer "kill $TLSPID 2>/dev/null; rm -f '$TLSPORT' '$TLSCHAIN'"
 else skip schannel "no openssl command for the test certificate"; fi
 fi
 #@ tls
