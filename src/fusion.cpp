@@ -136,6 +136,21 @@ enum : DWORD {
     ASSEMBLYINFO_FLAG_PAYLOADRESIDENT_ = 0x2,
 };
 
+enum AssemblyComparisonResult_ : DWORD {
+    ACR_Unknown_                     = 0,
+    ACR_EquivalentFullMatch_         = 1,
+    ACR_EquivalentWeakNamed_         = 2,
+    ACR_EquivalentFXUnified_         = 3,
+    ACR_EquivalentUnified_           = 4,
+    ACR_NonEquivalentVersion_        = 5,
+    ACR_NonEquivalent_               = 6,
+    ACR_EquivalentPartialMatch_      = 7,
+    ACR_EquivalentPartialWeakNamed_  = 8,
+    ACR_EquivalentPartialUnified_    = 9,
+    ACR_EquivalentPartialFXUnified_  = 10,
+    ACR_NonEquivalentPartialVersion_ = 11,
+};
+
 struct FUSION_INSTALL_REFERENCE_ {
     DWORD cbSize;
     DWORD dwFlags;
@@ -199,7 +214,7 @@ struct IApplicationContext_ : tt::IUnknown {
     virtual HRESULT WINAPI GetDynamicDirectory(WCHAR *wzDynamicDir, DWORD *pdwSize) = 0;
     virtual HRESULT WINAPI GetAppCacheDirectory(WCHAR *wzAppCacheDir, DWORD *pdwSize) = 0;
     virtual HRESULT WINAPI RegisterKnownAssembly(IAssemblyName_ *pName, const WCHAR *pwzAsmURL,
-                                                 IAssemblyName_ **ppAsmOut) = 0;
+                                                 void **ppAsmOut) = 0;
     virtual HRESULT WINAPI PrefetchAppConfigFile() = 0;
     virtual HRESULT WINAPI SxsActivateContext(ULONG_PTR *lpCookie) = 0;
     virtual HRESULT WINAPI SxsDeactivateContext(ULONG_PTR ulCookie) = 0;
@@ -252,6 +267,22 @@ TT_GUID(IID_IAssemblyCache_,        0xe707dcde, 0xd1cd, 0x11d2, 0xba, 0xb9, 0x00
 TT_GUID(IID_IAssemblyEnum_,         0x21b8916c, 0xf28e, 0x11d2, 0xa4, 0x73, 0x00, 0xc0, 0x4f, 0x8e, 0xf4, 0x48);
 /* Private internal IID used to safely recognize Titania's own AssemblyNameImpl objects. */
 TT_GUID(IID_TitaniaAsmNameInt_,     0x71a9f001, 0x3130, 0x4f55, 0x93, 0x13, 0x74, 0x69, 0x74, 0x61, 0x6e, 0x01);
+
+/* Documented Windows Fusion install reference scheme GUIDs (fusion.idl). */
+TT_GUID(FUSION_REFCOUNT_UNINSTALL_SUBKEY_GUID_, 0x8cedc215, 0xac4b, 0x488b, 0x93, 0xc0, 0xa5, 0x0a, 0x49, 0xcb, 0x2f, 0xb8);
+TT_GUID(FUSION_REFCOUNT_FILEPATH_GUID_,         0xb02f9d65, 0xfb77, 0x4f7a, 0xaf, 0xa5, 0xb3, 0x91, 0x30, 0x9f, 0x11, 0xc9);
+TT_GUID(FUSION_REFCOUNT_OPAQUE_STRING_GUID_,    0x2ec93463, 0xb0c3, 0x45e1, 0x83, 0x64, 0x32, 0x7e, 0x96, 0xae, 0xa8, 0x56);
+TT_GUID(FUSION_REFCOUNT_MSI_GUID_,              0x25df0fc1, 0x7f97, 0x4070, 0xad, 0xd7, 0x4b, 0x13, 0xbb, 0xfd, 0x7c, 0xb8);
+TT_GUID(FUSION_REFCOUNT_OSINSTALL_GUID_,        0xd16d444c, 0x56d8, 0x11d5, 0x88, 0x2d, 0x00, 0x80, 0xc8, 0x47, 0xb1, 0x95);
+
+static bool is_valid_ref_scheme(const GUID &g)
+{
+    return g == FUSION_REFCOUNT_UNINSTALL_SUBKEY_GUID_ ||
+           g == FUSION_REFCOUNT_FILEPATH_GUID_ ||
+           g == FUSION_REFCOUNT_OPAQUE_STRING_GUID_ ||
+           g == FUSION_REFCOUNT_MSI_GUID_ ||
+           g == FUSION_REFCOUNT_OSINSTALL_GUID_;
+}
 
 /* ------------------------------------------------------------------ unaligned & safe-probe helpers */
 
@@ -355,6 +386,180 @@ static HRESULT write_u16_buf(WCHAR *dst, DWORD *pcch, const std::u16string &src)
     return S_OK;
 }
 
+/* Fallible byte buffer so caller-driven allocations return E_OUTOFMEMORY under -fno-exceptions. */
+struct ByteBuf {
+    uint8_t *ptr = nullptr;
+    size_t len = 0;
+
+    ByteBuf() = default;
+    ~ByteBuf() { free(ptr); }
+    ByteBuf(ByteBuf &&o) noexcept : ptr(o.ptr), len(o.len) { o.ptr = nullptr; o.len = 0; }
+    ByteBuf &operator=(ByteBuf &&o) noexcept
+    {
+        if (this != &o) { free(ptr); ptr = o.ptr; len = o.len; o.ptr = nullptr; o.len = 0; }
+        return *this;
+    }
+    ByteBuf(const ByteBuf &) = delete;
+    ByteBuf &operator=(const ByteBuf &) = delete;
+
+    void clear() { free(ptr); ptr = nullptr; len = 0; }
+    bool empty() const { return len == 0; }
+    uint8_t *data() { return ptr; }
+    const uint8_t *data() const { return ptr; }
+    size_t size() const { return len; }
+
+    bool alloc(size_t n)
+    {
+        clear();
+        if (n == 0) return true;
+        uint8_t *p = (uint8_t *)malloc(n);
+        if (!p) return false;
+        ptr = p;
+        len = n;
+        return true;
+    }
+    bool assign(const void *src, size_t n)
+    {
+        if (!alloc(n)) return false;
+        if (n > 0) memcpy(ptr, src, n);
+        return true;
+    }
+    bool copy_from(const ByteBuf &o) { return assign(o.ptr, o.len); }
+    bool equals(const ByteBuf &o) const
+    {
+        return len == o.len && (len == 0 || memcmp(ptr, o.ptr, len) == 0);
+    }
+};
+
+static constexpr size_t kMaxPropBlobBytes = 16u * 1024u * 1024u;
+
+/* Strict single-filename-component validator for untrusted PE metadata strings
+ * (meta.name, meta.culture, meta.external_files). Prevents host path traversal,
+ * Windows reserved syntax, drive prefixes, and directory escape. */
+static bool is_safe_path_component(const std::string &s, bool allow_underscore = true)
+{
+    if (s.empty() || s.size() > 255) return false;
+    if (s == "." || s == "..") return false;
+    if (s.back() == '.' || s.back() == ' ') return false;
+    for (unsigned char c : s) {
+        if (c < 0x20 || c == 0x7F) return false;
+        if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' ||
+            c == '"' || c == '<' || c == '>' || c == '|')
+            return false;
+        if (!allow_underscore && c == '_') return false;
+    }
+    return true;
+}
+
+static bool read_all_fd(int fd, uint8_t *dst, size_t len)
+{
+    size_t got = 0;
+    while (got < len) {
+        ssize_t r = read(fd, dst + got, len - got);
+        if (r == 0) return false;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        got += (size_t)r;
+    }
+    return true;
+}
+
+static bool write_all_fd(int fd, const uint8_t *src, size_t len)
+{
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, src + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        off += (size_t)w;
+    }
+    return true;
+}
+
+/* Case-insensitive single-directory lookup confined to dir_fd. */
+static bool find_entry_ci(int dir_fd, const std::string &want, std::string &actual)
+{
+    int dup_fd = dup(dir_fd);
+    if (dup_fd < 0) return false;
+    DIR *d = fdopendir(dup_fd);
+    if (!d) { close(dup_fd); return false; }
+    rewinddir(d);
+    bool found = false;
+    struct dirent *de;
+    while ((de = readdir(d)) != nullptr) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        if (strcasecmp(de->d_name, want.c_str()) == 0) {
+            actual = de->d_name;
+            found = true;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+/* Open or create a direct child directory inside parent_fd with O_NOFOLLOW (never follows symlinks,
+ * reuses case-insensitively matched directory on ext4 to avoid case duplicates). */
+static int ensure_child_dir_ci(int parent_fd, const std::string &want, std::string &actual_name, bool &created)
+{
+    created = false;
+    if (!is_safe_path_component(want)) return -1;
+
+    std::string existing;
+    if (find_entry_ci(parent_fd, want, existing)) {
+        int fd = openat(parent_fd, existing.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd >= 0) {
+            actual_name = existing;
+            return fd;
+        }
+        return -1;
+    }
+
+    if (mkdirat(parent_fd, want.c_str(), 0755) == 0) {
+        int fd = openat(parent_fd, want.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd >= 0) {
+            actual_name = want;
+            created = true;
+            return fd;
+        }
+        unlinkat(parent_fd, want.c_str(), AT_REMOVEDIR);
+        return -1;
+    }
+    if (errno == EEXIST) {
+        if (find_entry_ci(parent_fd, want, existing)) {
+            int fd = openat(parent_fd, existing.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (fd >= 0) {
+                actual_name = existing;
+                return fd;
+            }
+        }
+    }
+    return -1;
+}
+
+static bool files_equal_fd(int fd1, int fd2)
+{
+    struct stat st1, st2;
+    if (fstat(fd1, &st1) != 0 || fstat(fd2, &st2) != 0) return false;
+    if (!S_ISREG(st1.st_mode) || !S_ISREG(st2.st_mode)) return false;
+    if (st1.st_dev == st2.st_dev && st1.st_ino == st2.st_ino) return true;
+    if (st1.st_size != st2.st_size) return false;
+    if (lseek(fd1, 0, SEEK_SET) < 0 || lseek(fd2, 0, SEEK_SET) < 0) return false;
+    uint8_t b1[8192], b2[8192];
+    off_t rem = st1.st_size;
+    while (rem > 0) {
+        size_t chunk = (size_t)std::min<off_t>(rem, (off_t)sizeof b1);
+        if (!read_all_fd(fd1, b1, chunk) || !read_all_fd(fd2, b2, chunk)) return false;
+        if (memcmp(b1, b2, chunk) != 0) return false;
+        rem -= (off_t)chunk;
+    }
+    return true;
+}
+
 static bool mkdir_p_unix(const std::string &path)
 {
     if (path.empty()) return false;
@@ -400,8 +605,12 @@ static std::string get_download_cache_win()
 {
     char *local = tt_env_get("LOCALAPPDATA");
     std::string base;
-    if (local && *local) base = local;
-    else base = "C:\\users\\Public\\AppData\\Local";
+    if (local && *local) {
+        base = local;
+    } else {
+        const char *user = tt_user_name();
+        base = std::string("C:\\users\\") + ((user && *user) ? user : "Public") + "\\AppData\\Local";
+    }
     free(local);
     while (!base.empty() && (base.back() == '\\' || base.back() == '/')) base.pop_back();
     return base + "\\assembly\\dl3";
@@ -409,20 +618,36 @@ static std::string get_download_cache_win()
 
 static std::string get_clr_version_utf8()
 {
-    /* Query mscoree!GetCORVersion only if mscoree.dll is already loaded in this process
-     * so calling GetCachePath(ASM_CACHE_ZAP) never triggers a redist install or load failure. */
-    tt_module *m = tt_find_module_by_name("mscoree.dll");
-    if (m) {
-        typedef HRESULT (WINAPI *get_cor_ver_fn)(WCHAR *, DWORD, DWORD *);
-        auto fn = (get_cor_ver_fn)tt_get_proc_address(m, "GetCORVersion", 0);
-        if (fn) {
-            WCHAR ver[128] = {};
-            DWORD len = 0;
-            if (fn(ver, 128, &len) == S_OK && ver[0]) {
-                std::u16string u;
-                if (read_wstr_safe(ver, u, 128) && !u.empty())
-                    return u16_to_utf8(u);
+    /* Acquire a refcounted handle via GetModuleHandleExA(0, ...) so mscoree.dll cannot
+     * be unloaded on another thread while we query GetCORVersion, and never triggers
+     * a new load or redist install when mscoree.dll is not already loaded. */
+    typedef BOOL (WINAPI *gmhe_fn)(DWORD, LPCSTR, HMODULE *);
+    typedef FARPROC (WINAPI *gpa_fn)(HMODULE, LPCSTR);
+    typedef BOOL (WINAPI *fl_fn)(HMODULE);
+    auto gmhe = (gmhe_fn)tt_builtin_lookup("kernel32", "GetModuleHandleExA");
+    auto gpa  = (gpa_fn)tt_builtin_lookup("kernel32", "GetProcAddress");
+    auto fl   = (fl_fn)tt_builtin_lookup("kernel32", "FreeLibrary");
+    if (gmhe && gpa && fl) {
+        DWORD saved_err = tt_get_last_error();
+        HMODULE hm = nullptr;
+        if (gmhe(0, "mscoree.dll", &hm) && hm) {
+            typedef HRESULT (WINAPI *get_cor_ver_fn)(WCHAR *, DWORD, DWORD *);
+            auto fn = (get_cor_ver_fn)gpa(hm, "GetCORVersion");
+            std::string res;
+            if (fn) {
+                WCHAR ver[128] = {};
+                DWORD len = 0;
+                if (fn(ver, 128, &len) == S_OK && ver[0]) {
+                    std::u16string u;
+                    if (read_wstr_safe(ver, u, 128) && !u.empty())
+                        res = u16_to_utf8(u);
+                }
             }
+            fl(hm);
+            tt_set_last_error(saved_err);
+            if (!res.empty()) return res;
+        } else {
+            tt_set_last_error(saved_err);
         }
     }
     return "v4.0.30319";
@@ -432,8 +657,15 @@ static std::atomic<bool> g_fusion_initialized{false};
 
 /* ------------------------------------------------------------------ install reference registry */
 
+struct AsmIdentity {
+    std::u16string name;
+    WORD version[4] = {};
+    std::u16string culture;
+    uint8_t pubkey_token[8] = {};
+    PEKIND_ pekind = peNone_;
+};
+
 struct StoredInstallRef {
-    std::u16string asm_key; /* lowercase simple name or full identity key */
     DWORD flags = 0;
     GUID scheme{};
     std::u16string identifier;
@@ -441,10 +673,330 @@ struct StoredInstallRef {
 };
 
 static pthread_mutex_t g_fusion_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<StoredInstallRef> &install_refs()
+
+static std::u16string ascii_lower_u16(const std::u16string &s)
 {
-    static auto *v = new std::vector<StoredInstallRef>();
-    return *v;
+    std::u16string out;
+    out.reserve(s.size());
+    for (char16_t c : s) out.push_back(ascii_tolower16(c));
+    return out;
+}
+
+static std::u16string sha1_hex_u16(const void *data, size_t len)
+{
+    uint8_t hash[20] = {};
+    unsigned int hlen = 0;
+    if (EVP_Digest(data, len, hash, &hlen, EVP_sha1(), nullptr) != 1 || hlen != 20)
+        return {};
+    static constexpr char16_t hex[] = u"0123456789abcdef";
+    std::u16string out;
+    out.reserve(40);
+    for (int i = 0; i < 20; i++) {
+        out.push_back(hex[(hash[i] >> 4) & 0xF]);
+        out.push_back(hex[hash[i] & 0xF]);
+    }
+    return out;
+}
+
+static std::u16string format_asm_identity_key(const AsmIdentity &id)
+{
+    static constexpr char16_t hex[] = u"0123456789abcdef";
+    std::u16string out = ascii_lower_u16(id.name);
+    out.push_back(u'|');
+    char vbuf[48];
+    int vn = snprintf(vbuf, sizeof vbuf, "%u.%u.%u.%u",
+                      id.version[0], id.version[1], id.version[2], id.version[3]);
+    for (int i = 0; i < vn; i++) out.push_back((char16_t)(unsigned char)vbuf[i]);
+    out.push_back(u'|');
+    out += ascii_lower_u16(id.culture);
+    out.push_back(u'|');
+    for (int i = 0; i < 8; i++) {
+        out.push_back(hex[(id.pubkey_token[i] >> 4) & 0xF]);
+        out.push_back(hex[id.pubkey_token[i] & 0xF]);
+    }
+    out.push_back(u'|');
+    char pbuf[16];
+    int pn = snprintf(pbuf, sizeof pbuf, "%u", (unsigned)id.pekind);
+    for (int i = 0; i < pn; i++) out.push_back((char16_t)(unsigned char)pbuf[i]);
+    return out;
+}
+
+static bool parse_asm_identity_key(const std::u16string &key, AsmIdentity &out)
+{
+    size_t p1 = key.find(u'|');
+    if (p1 == std::u16string::npos || p1 == 0) return false;
+    size_t p2 = key.find(u'|', p1 + 1);
+    if (p2 == std::u16string::npos) return false;
+    size_t p3 = key.find(u'|', p2 + 1);
+    if (p3 == std::u16string::npos) return false;
+    size_t p4 = key.find(u'|', p3 + 1);
+    if (p4 == std::u16string::npos) return false;
+
+    out.name = key.substr(0, p1);
+    std::string vstr = u16_to_utf8(key.substr(p1 + 1, p2 - p1 - 1));
+    unsigned v0 = 0, v1 = 0, v2 = 0, v3 = 0;
+    if (sscanf(vstr.c_str(), "%u.%u.%u.%u", &v0, &v1, &v2, &v3) != 4 ||
+        v0 > 0xFFFF || v1 > 0xFFFF || v2 > 0xFFFF || v3 > 0xFFFF)
+        return false;
+    out.version[0] = (WORD)v0;
+    out.version[1] = (WORD)v1;
+    out.version[2] = (WORD)v2;
+    out.version[3] = (WORD)v3;
+
+    out.culture = key.substr(p2 + 1, p3 - p2 - 1);
+
+    std::u16string tstr = key.substr(p3 + 1, p4 - p3 - 1);
+    if (tstr.size() != 16) return false;
+    for (int i = 0; i < 8; i++) {
+        auto hval = [](char16_t c, uint8_t &v) -> bool {
+            if (c >= u'0' && c <= u'9') { v = (uint8_t)(c - u'0'); return true; }
+            if (c >= u'a' && c <= u'f') { v = (uint8_t)(c - u'a' + 10); return true; }
+            if (c >= u'A' && c <= u'F') { v = (uint8_t)(c - u'A' + 10); return true; }
+            return false;
+        };
+        uint8_t hi = 0, lo = 0;
+        if (!hval(tstr[(size_t)i * 2], hi) || !hval(tstr[(size_t)i * 2 + 1], lo)) return false;
+        out.pubkey_token[i] = (uint8_t)((hi << 4) | lo);
+    }
+
+    std::string pstr = u16_to_utf8(key.substr(p4 + 1));
+    unsigned pk = 0;
+    if (sscanf(pstr.c_str(), "%u", &pk) != 1 || pk > (unsigned)peARM_) return false;
+    out.pekind = (PEKIND_)pk;
+    return true;
+}
+
+static std::u16string make_asm_ref_subkey(const AsmIdentity &id)
+{
+    std::string utf8 = u16_to_utf8(format_asm_identity_key(id));
+    return sha1_hex_u16(utf8.data(), utf8.size());
+}
+
+static std::u16string make_ref_val_name(const StoredInstallRef &ref)
+{
+    std::string buf(sizeof(GUID), '\0');
+    memcpy(buf.data(), &ref.scheme, sizeof(GUID));
+    buf += u16_to_utf8(ascii_lower_u16(ref.identifier));
+    return std::u16string(u"r_") + sha1_hex_u16(buf.data(), buf.size());
+}
+
+/* Registry persistence under HKLM\SOFTWARE\Microsoft\Fusion\References (64-bit view shared
+ * across x64 and i386 processes via Titania's cross-process synced registry). */
+struct FusionRegApi {
+    typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
+    typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    typedef LONG (WINAPI *set_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
+    typedef LONG (WINAPI *query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *enum_key_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
+    typedef LONG (WINAPI *enum_val_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *del_val_t)(HANDLE, const WCHAR *);
+    typedef LONG (WINAPI *del_key_ex_t)(HANDLE, const WCHAR *, DWORD, DWORD);
+    typedef LONG (WINAPI *close_t)(HANDLE);
+
+    create_t     create     = (create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
+    open_t       open       = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+    set_t        set        = (set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
+    query_t      query      = (query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+    enum_key_t   enum_key   = (enum_key_t)tt_builtin_lookup("advapi32", "RegEnumKeyExW");
+    enum_val_t   enum_val   = (enum_val_t)tt_builtin_lookup("advapi32", "RegEnumValueW");
+    del_val_t    del_val    = (del_val_t)tt_builtin_lookup("advapi32", "RegDeleteValueW");
+    del_key_ex_t del_key_ex = (del_key_ex_t)tt_builtin_lookup("advapi32", "RegDeleteKeyExW");
+    close_t      close      = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+
+    bool ok() const { return create && open && set && query && enum_key && enum_val && del_val && del_key_ex && close; }
+};
+
+static inline HANDLE fusion_hklm() { return (HANDLE)(uintptr_t)0x80000002u; }
+#define FUSION_HKLM fusion_hklm()
+static constexpr DWORD  FUSION_KEY_WOW64 = 0x0100u; /* KEY_WOW64_64KEY */
+static constexpr DWORD  FUSION_KEY_READ  = 0x20019u | FUSION_KEY_WOW64;
+static constexpr DWORD  FUSION_KEY_ALL   = 0xF003Fu | FUSION_KEY_WOW64;
+static constexpr char16_t FUSION_REFS_ROOT[] = u"SOFTWARE\\Microsoft\\Fusion\\References";
+static constexpr uint32_t FUSION_REF_BLOB_MAGIC = 0x52465331u; /* "1SFR" */
+
+struct RefBlobHeader {
+    uint32_t magic;
+    uint32_t flags;
+    GUID     scheme;
+    uint32_t id_chars;
+    uint32_t data_chars;
+};
+static_assert(sizeof(RefBlobHeader) == 32, "RefBlobHeader size");
+
+static bool serialize_install_ref(const StoredInstallRef &ref, ByteBuf &out)
+{
+    if (ref.identifier.size() > 32768 || ref.non_canonical.size() > 32768) return false;
+    size_t total = sizeof(RefBlobHeader) + (ref.identifier.size() + ref.non_canonical.size()) * sizeof(char16_t);
+    if (!out.alloc(total)) return false;
+    RefBlobHeader hdr{};
+    hdr.magic = FUSION_REF_BLOB_MAGIC;
+    hdr.flags = ref.flags;
+    hdr.scheme = ref.scheme;
+    hdr.id_chars = (uint32_t)ref.identifier.size();
+    hdr.data_chars = (uint32_t)ref.non_canonical.size();
+    memcpy(out.data(), &hdr, sizeof hdr);
+    size_t off = sizeof hdr;
+    if (!ref.identifier.empty()) {
+        memcpy(out.data() + off, ref.identifier.data(), ref.identifier.size() * sizeof(char16_t));
+        off += ref.identifier.size() * sizeof(char16_t);
+    }
+    if (!ref.non_canonical.empty()) {
+        memcpy(out.data() + off, ref.non_canonical.data(), ref.non_canonical.size() * sizeof(char16_t));
+    }
+    return true;
+}
+
+static bool deserialize_install_ref(const uint8_t *data, size_t len, StoredInstallRef &out)
+{
+    if (len < sizeof(RefBlobHeader)) return false;
+    RefBlobHeader hdr{};
+    memcpy(&hdr, data, sizeof hdr);
+    if (hdr.magic != FUSION_REF_BLOB_MAGIC) return false;
+    if (hdr.id_chars > 32768 || hdr.data_chars > 32768) return false;
+    size_t expected = sizeof(RefBlobHeader) + ((size_t)hdr.id_chars + (size_t)hdr.data_chars) * sizeof(char16_t);
+    if (len != expected) return false;
+    out.flags = hdr.flags;
+    out.scheme = hdr.scheme;
+    out.identifier.assign(hdr.id_chars, u'\0');
+    size_t off = sizeof hdr;
+    if (hdr.id_chars > 0) {
+        memcpy(out.identifier.data(), data + off, (size_t)hdr.id_chars * sizeof(char16_t));
+        off += (size_t)hdr.id_chars * sizeof(char16_t);
+    }
+    out.non_canonical.assign(hdr.data_chars, u'\0');
+    if (hdr.data_chars > 0) {
+        memcpy(out.non_canonical.data(), data + off, (size_t)hdr.data_chars * sizeof(char16_t));
+    }
+    return !out.identifier.empty();
+}
+
+static bool reg_add_install_ref_locked(const AsmIdentity &id, const StoredInstallRef &ref)
+{
+    tt_reg_system reg_sys_;
+    FusionRegApi reg;
+    if (!reg.ok()) return false;
+
+    std::u16string subkey = std::u16string(FUSION_REFS_ROOT) + u"\\" + make_asm_ref_subkey(id);
+    HANDLE hkey = nullptr;
+    if (reg.create(FUSION_HKLM, (const WCHAR *)subkey.c_str(), 0, nullptr, 0,
+                   FUSION_KEY_ALL, nullptr, &hkey, nullptr) != 0)
+        return false;
+
+    std::u16string id_str = format_asm_identity_key(id);
+    DWORD id_bytes = (DWORD)((id_str.size() + 1) * sizeof(char16_t));
+    reg.set(hkey, (const WCHAR *)u"_id", 0, 1 /* REG_SZ */, (const BYTE *)id_str.c_str(), id_bytes);
+
+    ByteBuf blob;
+    bool ok = false;
+    if (serialize_install_ref(ref, blob)) {
+        std::u16string vname = make_ref_val_name(ref);
+        ok = (reg.set(hkey, (const WCHAR *)vname.c_str(), 0, 3 /* REG_BINARY */,
+                      blob.data(), (DWORD)blob.size()) == 0);
+    }
+    reg.close(hkey);
+    return ok;
+}
+
+static void reg_load_refs_from_hkey(const FusionRegApi &reg, HANDLE hkey, std::vector<StoredInstallRef> &out)
+{
+    for (DWORD i = 0; ; i++) {
+        WCHAR vname[128] = {};
+        DWORD vlen = 128;
+        DWORD vtype = 0;
+        DWORD dlen = 0;
+        LONG r = reg.enum_val(hkey, i, vname, &vlen, nullptr, &vtype, nullptr, &dlen);
+        if (r == 259 /* ERROR_NO_MORE_ITEMS */) break;
+        if (r != 0 && r != 234 /* ERROR_MORE_DATA */) break;
+        if (vtype != 3 /* REG_BINARY */ || vlen < 2 || vname[0] != u'r' || vname[1] != u'_')
+            continue;
+        if (dlen < sizeof(RefBlobHeader) || dlen > 256 * 1024u) continue;
+        ByteBuf buf;
+        if (!buf.alloc(dlen)) continue;
+        vlen = 128;
+        DWORD got_len = dlen;
+        if (reg.enum_val(hkey, i, vname, &vlen, nullptr, &vtype, buf.data(), &got_len) == 0 &&
+            vtype == 3) {
+            StoredInstallRef ref;
+            if (deserialize_install_ref(buf.data(), got_len, ref))
+                out.push_back(std::move(ref));
+        }
+    }
+}
+
+static bool reg_hkey_has_any_refs(const FusionRegApi &reg, HANDLE hkey)
+{
+    for (DWORD i = 0; ; i++) {
+        WCHAR vname[128] = {};
+        DWORD vlen = 128;
+        DWORD vtype = 0;
+        LONG r = reg.enum_val(hkey, i, vname, &vlen, nullptr, &vtype, nullptr, nullptr);
+        if (r == 259 /* ERROR_NO_MORE_ITEMS */) break;
+        if (r != 0 && r != 234 /* ERROR_MORE_DATA */) break;
+        if (vtype == 3 /* REG_BINARY */ && vlen >= 2 && vname[0] == u'r' && vname[1] == u'_')
+            return true;
+    }
+    return false;
+}
+
+static bool reg_has_any_install_refs_locked(const AsmIdentity &id)
+{
+    tt_reg_system reg_sys_;
+    FusionRegApi reg;
+    if (!reg.ok()) return false;
+
+    std::u16string subkey = std::u16string(FUSION_REFS_ROOT) + u"\\" + make_asm_ref_subkey(id);
+    HANDLE hkey = nullptr;
+    if (reg.open(FUSION_HKLM, (const WCHAR *)subkey.c_str(), 0, FUSION_KEY_READ, &hkey) != 0)
+        return false;
+    bool any = reg_hkey_has_any_refs(reg, hkey);
+    reg.close(hkey);
+    return any;
+}
+
+static void reg_remove_install_ref_locked(const AsmIdentity &id, const StoredInstallRef &ref,
+                                          bool &erased, bool &any_left)
+{
+    erased = false;
+    any_left = false;
+
+    tt_reg_system reg_sys_;
+    FusionRegApi reg;
+    if (!reg.ok()) return;
+
+    std::u16string leaf = make_asm_ref_subkey(id);
+    std::u16string subkey = std::u16string(FUSION_REFS_ROOT) + u"\\" + leaf;
+    HANDLE hkey = nullptr;
+    if (reg.open(FUSION_HKLM, (const WCHAR *)subkey.c_str(), 0, FUSION_KEY_ALL, &hkey) != 0)
+        return;
+
+    std::u16string vname = make_ref_val_name(ref);
+    if (reg.del_val(hkey, (const WCHAR *)vname.c_str()) == 0)
+        erased = true;
+
+    any_left = reg_hkey_has_any_refs(reg, hkey);
+    reg.close(hkey);
+
+    if (!any_left) {
+        HANDLE hroot = nullptr;
+        if (reg.open(FUSION_HKLM, (const WCHAR *)FUSION_REFS_ROOT, 0, FUSION_KEY_ALL, &hroot) == 0) {
+            reg.del_key_ex(hroot, (const WCHAR *)leaf.c_str(), FUSION_KEY_WOW64, 0);
+            reg.close(hroot);
+        }
+    }
+}
+
+static void reg_delete_empty_subkey_locked(const AsmIdentity &id)
+{
+    tt_reg_system reg_sys_;
+    FusionRegApi reg;
+    if (!reg.ok()) return;
+
+    std::u16string leaf = make_asm_ref_subkey(id);
+    HANDLE hroot = nullptr;
+    if (reg.open(FUSION_HKLM, (const WCHAR *)FUSION_REFS_ROOT, 0, FUSION_KEY_ALL, &hroot) == 0) {
+        reg.del_key_ex(hroot, (const WCHAR *)leaf.c_str(), FUSION_KEY_WOW64, 0);
+        reg.close(hroot);
+    }
 }
 
 class InstallReferenceItemImpl final : public tt::Com<InstallReferenceItemImpl, IInstallReferenceItem_> {
@@ -517,7 +1069,7 @@ public:
 class ApplicationContextImpl final : public tt::Com<ApplicationContextImpl, IApplicationContext_> {
     struct Entry {
         std::u16string key;
-        std::vector<BYTE> data;
+        ByteBuf data;
         DWORD flags = 0;
     };
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
@@ -542,11 +1094,12 @@ public:
     HRESULT WINAPI SetContextNameObject(IAssemblyName_ *pName) override
     {
         if (pName && !tt_mem_readable(pName, sizeof(void *))) return E_POINTER;
-        pthread_mutex_lock(&lock_);
         if (pName) pName->AddRef();
-        if (name_) name_->Release();
+        pthread_mutex_lock(&lock_);
+        IAssemblyName_ *old = name_;
         name_ = pName;
         pthread_mutex_unlock(&lock_);
+        if (old) old->Release();
         return S_OK;
     }
 
@@ -566,12 +1119,11 @@ public:
         std::u16string key;
         if (!szName || !read_wstr_safe(szName, key) || key.empty()) return E_INVALIDARG;
         if (cbValue > 0 && (!pvValue || !tt_mem_readable(pvValue, cbValue))) return E_INVALIDARG;
+        if (cbValue > kMaxPropBlobBytes) return E_OUTOFMEMORY;
 
-        std::vector<BYTE> bytes;
-        if (cbValue > 0) {
-            bytes.resize(cbValue);
-            memcpy(bytes.data(), pvValue, cbValue);
-        }
+        ByteBuf bytes;
+        if (cbValue > 0 && !bytes.assign(pvValue, cbValue)) return E_OUTOFMEMORY;
+
         pthread_mutex_lock(&lock_);
         bool found = false;
         for (auto &e : props_) {
@@ -582,7 +1134,13 @@ public:
                 break;
             }
         }
-        if (!found) props_.push_back({ std::move(key), std::move(bytes), dwFlags });
+        if (!found) {
+            Entry ne;
+            ne.key = std::move(key);
+            ne.data = std::move(bytes);
+            ne.flags = dwFlags;
+            props_.push_back(std::move(ne));
+        }
         pthread_mutex_unlock(&lock_);
         return S_OK;
     }
@@ -610,7 +1168,7 @@ public:
         }
         pthread_mutex_unlock(&lock_);
         wr_u32(pcbValue, 0);
-        return HRESULT(0x80070002); /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) / S_FALSE */
+        return E_NOTFOUND;
     }
 
     HRESULT WINAPI GetDynamicDirectory(WCHAR *wzDynamicDir, DWORD *pdwSize) override
@@ -639,7 +1197,7 @@ public:
     }
 
     HRESULT WINAPI RegisterKnownAssembly(IAssemblyName_ *pName, const WCHAR *pwzAsmURL,
-                                         IAssemblyName_ **ppAsmOut) override
+                                         void **ppAsmOut) override
     {
         (void)pName; (void)pwzAsmURL;
         if (ppAsmOut && tt_mem_writable(ppAsmOut, sizeof(void *))) wr_ptr(ppAsmOut, nullptr);
@@ -747,7 +1305,6 @@ public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     bool finalized_ = false;
 
-    std::u16string display_name_;
     std::u16string gac_path_;
 
     bool has_name_ = false;
@@ -765,19 +1322,19 @@ public:
 
     bool has_pubkey_ = false;
     bool null_pubkey_ = false;
-    std::vector<uint8_t> pubkey_;
+    ByteBuf pubkey_;
 
     PEKIND_ pekind_ = peNone_;
     std::u16string procarch_; /* preserves original spelling for GetDisplayName */
 
     bool has_custom_ = false;
-    std::vector<uint8_t> custom_;
+    ByteBuf custom_;
 
     bool has_retarget_ = false;
     BOOL retarget_ = 0;
 
     /* Generic storage for remaining ASM_NAME_* properties */
-    std::vector<uint8_t> extra_[ASM_NAME_MAX_PARAMS_];
+    ByteBuf extra_[ASM_NAME_MAX_PARAMS_];
     bool has_extra_[ASM_NAME_MAX_PARAMS_] = {};
 
     AssemblyNameImpl() = default;
@@ -873,11 +1430,13 @@ public:
             return S_OK;
         }
         if (val.empty() || (val.size() & 1) != 0) return FUSION_E_INVALID_NAME_;
-        std::vector<uint8_t> bytes(val.size() / 2);
+        if (val.size() / 2 > kMaxPropBlobBytes) return E_OUTOFMEMORY;
         for (size_t i = 0; i < val.size(); i++)
             if (!is_hex16(val[i])) return FUSION_E_INVALID_NAME_;
+        ByteBuf bytes;
+        if (!bytes.alloc(val.size() / 2)) return E_OUTOFMEMORY;
         for (size_t i = 0; i < bytes.size(); i++)
-            bytes[i] = (uint8_t)((hexval16(val[i * 2]) << 4) | hexval16(val[i * 2 + 1]));
+            bytes.data()[i] = (uint8_t)((hexval16(val[i * 2]) << 4) | hexval16(val[i * 2 + 1]));
         pubkey_ = std::move(bytes);
         has_pubkey_ = true;
         null_pubkey_ = false;
@@ -896,11 +1455,13 @@ public:
             return S_OK;
         }
         if ((val.size() & 1) != 0) return FUSION_E_INVALID_NAME_;
-        std::vector<uint8_t> bytes(val.size() / 2);
+        if (val.size() / 2 > kMaxPropBlobBytes) return E_OUTOFMEMORY;
         for (size_t i = 0; i < val.size(); i++)
             if (!is_hex16(val[i])) return FUSION_E_INVALID_NAME_;
+        ByteBuf bytes;
+        if (!bytes.alloc(val.size() / 2)) return E_OUTOFMEMORY;
         for (size_t i = 0; i < bytes.size(); i++)
-            bytes[i] = (uint8_t)((hexval16(val[i * 2]) << 4) | hexval16(val[i * 2 + 1]));
+            bytes.data()[i] = (uint8_t)((hexval16(val[i * 2]) << 4) | hexval16(val[i * 2 + 1]));
         custom_ = std::move(bytes);
         has_custom_ = true;
         return S_OK;
@@ -908,8 +1469,6 @@ public:
 
     HRESULT parse_display_name(const std::u16string &input)
     {
-        display_name_ = input;
-
         /* Find first comma outside quotes */
         size_t comma = std::u16string::npos;
         char16_t quote = 0;
@@ -926,18 +1485,24 @@ public:
         }
         if (quote) return FUSION_E_INVALID_NAME_;
 
-        std::u16string simple = (comma == std::u16string::npos) ? input : input.substr(0, comma);
-        if (comma == std::u16string::npos) {
-            /* Bare name without comma: spaces are invalid unless quoted (e.g. "wine PublicKeyToken=...") */
-            if (!simple.empty() && simple.front() != u'"' && simple.find(u' ') != std::u16string::npos)
+        std::u16string simple = trim_ws16((comma == std::u16string::npos) ? input : input.substr(0, comma));
+        if (simple.empty()) return FUSION_E_INVALID_NAME_;
+        if (simple.front() == u'"' || simple.front() == u'\'') {
+            char16_t qc = simple.front();
+            if (simple.size() < 2 || simple.back() != qc) return FUSION_E_INVALID_NAME_;
+            simple = simple.substr(1, simple.size() - 2);
+            if (simple.find(qc) != std::u16string::npos) return FUSION_E_INVALID_NAME_;
+        } else {
+            if (simple.find(u'"') != std::u16string::npos || simple.find(u'\'') != std::u16string::npos)
+                return FUSION_E_INVALID_NAME_;
+            if (comma == std::u16string::npos && simple.find(u' ') != std::u16string::npos)
                 return FUSION_E_INVALID_NAME_;
         }
-        simple = trim_ws16(simple);
-        if (simple.size() >= 2 && (simple.front() == u'"' || simple.front() == u'\'') &&
-            simple.back() == simple.front()) {
-            simple = simple.substr(1, simple.size() - 2);
-        }
         if (simple.empty()) return FUSION_E_INVALID_NAME_;
+        for (char16_t c : simple) {
+            if (c == u'/' || c == u'\\' || c == u':' || c == u'=' || c < 0x20)
+                return FUSION_E_INVALID_NAME_;
+        }
         has_name_ = true;
         name_ = simple;
 
@@ -1046,9 +1611,13 @@ public:
                 extra_[PropertyId].clear();
                 break;
             }
-            display_name_.clear();
             pthread_mutex_unlock(&lock_);
             return S_OK;
+        }
+
+        if (cbProperty > kMaxPropBlobBytes) {
+            pthread_mutex_unlock(&lock_);
+            return E_OUTOFMEMORY;
         }
 
         auto read_u16_prop = [&](std::u16string &dst) -> HRESULT {
@@ -1098,9 +1667,10 @@ public:
             has_pubkey_token_ = true;
             null_pubkey_token_ = false;
             break;
-        case ASM_NAME_PUBLIC_KEY_:
-            pubkey_.resize(cbProperty);
-            memcpy(pubkey_.data(), pvProperty, cbProperty);
+        case ASM_NAME_PUBLIC_KEY_: {
+            ByteBuf tmp;
+            if (!tmp.assign(pvProperty, cbProperty)) { hr = E_OUTOFMEMORY; break; }
+            pubkey_ = std::move(tmp);
             has_pubkey_ = true;
             null_pubkey_ = false;
             if (compute_pubkey_token(pubkey_.data(), pubkey_.size(), pubkey_token_)) {
@@ -1108,11 +1678,14 @@ public:
                 null_pubkey_token_ = false;
             }
             break;
-        case ASM_NAME_CUSTOM_:
-            custom_.resize(cbProperty);
-            memcpy(custom_.data(), pvProperty, cbProperty);
+        }
+        case ASM_NAME_CUSTOM_: {
+            ByteBuf tmp;
+            if (!tmp.assign(pvProperty, cbProperty)) { hr = E_OUTOFMEMORY; break; }
+            custom_ = std::move(tmp);
             has_custom_ = true;
             break;
+        }
         case ASM_NAME_ARCHITECTURE_: {
             if (cbProperty != sizeof(DWORD)) { hr = E_INVALIDARG; break; }
             DWORD v = rd_u32(pvProperty);
@@ -1136,13 +1709,14 @@ public:
         case ASM_NAME_NULL_CUSTOM_:
             has_custom_ = false; custom_.clear();
             break;
-        default:
-            extra_[PropertyId].resize(cbProperty);
-            memcpy(extra_[PropertyId].data(), pvProperty, cbProperty);
+        default: {
+            ByteBuf tmp;
+            if (!tmp.assign(pvProperty, cbProperty)) { hr = E_OUTOFMEMORY; break; }
+            extra_[PropertyId] = std::move(tmp);
             has_extra_[PropertyId] = true;
             break;
         }
-        if (hr_ok(hr)) display_name_.clear();
+        }
         pthread_mutex_unlock(&lock_);
         return hr;
     }
@@ -1156,12 +1730,12 @@ public:
         pthread_mutex_lock(&lock_);
 
         if (PropertyId == ASM_NAME_NULL_PUBLIC_KEY_) {
-            HRESULT hr = (has_pubkey_ || has_pubkey_token_) ? S_OK : S_FALSE;
+            HRESULT hr = null_pubkey_ ? S_OK : S_FALSE;
             pthread_mutex_unlock(&lock_);
             return hr;
         }
         if (PropertyId == ASM_NAME_NULL_PUBLIC_KEY_TOKEN_) {
-            HRESULT hr = has_pubkey_token_ ? S_OK : S_FALSE;
+            HRESULT hr = null_pubkey_token_ ? S_OK : S_FALSE;
             pthread_mutex_unlock(&lock_);
             return hr;
         }
@@ -1183,6 +1757,7 @@ public:
 
         auto return_u16 = [&](bool present, const std::u16string &s) -> HRESULT {
             if (!present) { wr_u32(pcbProperty, 0); pthread_mutex_unlock(&lock_); return S_OK; }
+            if (s.size() >= (size_t)0x3ffffffeu) { pthread_mutex_unlock(&lock_); return E_OUTOFMEMORY; }
             DWORD req = (DWORD)((s.size() + 1) * sizeof(WCHAR));
             wr_u32(pcbProperty, req);
             if (!pvProperty || cap < req) { pthread_mutex_unlock(&lock_); return HR_INSUFFICIENT_BUFFER; }
@@ -1288,15 +1863,12 @@ public:
         if (!pccDisplayName || !tt_mem_writable(pccDisplayName, sizeof(DWORD))) return E_INVALIDARG;
 
         pthread_mutex_lock(&lock_);
-        std::u16string result;
-        if (dwDisplayFlags == 0) {
-            if (!display_name_.empty()) result = display_name_;
-            else if (has_name_ && !name_.empty()) result = format_display_locked(ASM_DISPLAYF_FULL_);
-            else { pthread_mutex_unlock(&lock_); return FUSION_E_INVALID_NAME_; }
-        } else {
-            if (!has_name_ || name_.empty()) { pthread_mutex_unlock(&lock_); return FUSION_E_INVALID_NAME_; }
-            result = format_display_locked(dwDisplayFlags);
+        if (!has_name_ || name_.empty()) {
+            pthread_mutex_unlock(&lock_);
+            return FUSION_E_INVALID_NAME_;
         }
+        DWORD effective_flags = (dwDisplayFlags == 0) ? ASM_DISPLAYF_FULL_ : dwDisplayFlags;
+        std::u16string result = format_display_locked(effective_flags);
         pthread_mutex_unlock(&lock_);
 
         return write_u16_buf(szDisplayName, pccDisplayName, result);
@@ -1362,10 +1934,23 @@ public:
         uint8_t pubkey_token[8] = {};
         PEKIND_ pekind = peNone_;
         bool has_custom = false;
-        std::vector<uint8_t> custom;
+        ByteBuf custom;
         bool has_retarget = false;
         BOOL retarget = 0;
     };
+
+    AsmIdentity identity()
+    {
+        AsmIdentity id;
+        pthread_mutex_lock(&lock_);
+        id.name = name_;
+        memcpy(id.version, version_, sizeof id.version);
+        id.culture = culture_;
+        memcpy(id.pubkey_token, pubkey_token_, 8);
+        id.pekind = pekind_;
+        pthread_mutex_unlock(&lock_);
+        return id;
+    }
 
     Snapshot snapshot()
     {
@@ -1382,7 +1967,7 @@ public:
         memcpy(s.pubkey_token, pubkey_token_, 8);
         s.pekind = pekind_;
         s.has_custom = has_custom_;
-        s.custom = custom_;
+        if (has_custom_) s.custom.copy_from(custom_);
         s.has_retarget = has_retarget_;
         s.retarget = retarget_;
         pthread_mutex_unlock(&lock_);
@@ -1396,10 +1981,19 @@ public:
             return true;
         }
         if (!iface || !tt_mem_readable(iface, sizeof(void *))) return false;
-        WCHAR buf[512];
+        WCHAR buf[512] = {};
+        auto copy_wbuf_clamped = [](const WCHAR *src, DWORD cb_bytes, std::u16string &out) -> bool {
+            out.clear();
+            size_t max_chars = std::min<size_t>(512, cb_bytes / sizeof(WCHAR));
+            if (max_chars == 0) return false;
+            size_t len = 0;
+            while (len < max_chars && src[len] != 0) len++;
+            out.assign((const char16_t *)src, len);
+            return true;
+        };
         DWORD cb = sizeof buf;
         if (iface->GetProperty(ASM_NAME_NAME_, buf, &cb) == S_OK && cb >= sizeof(WCHAR)) {
-            s.has_name = read_wstr_safe(buf, s.name, 512);
+            s.has_name = copy_wbuf_clamped(buf, cb, s.name);
         }
         for (int i = 0; i < 4; i++) {
             WORD v = 0;
@@ -1409,13 +2003,18 @@ public:
                 s.ver_mask |= (uint8_t)(1u << i);
             }
         }
+        memset(buf, 0, sizeof buf);
         cb = sizeof buf;
         if (iface->GetProperty(ASM_NAME_CULTURE_, buf, &cb) == S_OK && cb >= sizeof(WCHAR)) {
-            s.has_culture = read_wstr_safe(buf, s.culture, 512);
+            s.has_culture = copy_wbuf_clamped(buf, cb, s.culture);
         }
         cb = sizeof s.pubkey_token;
         if (iface->GetProperty(ASM_NAME_PUBLIC_KEY_TOKEN_, s.pubkey_token, &cb) == S_OK && cb == 8) {
             s.has_pubkey_token = true;
+        } else {
+            DWORD zcb = 0;
+            if (iface->GetProperty(ASM_NAME_NULL_PUBLIC_KEY_TOKEN_, nullptr, &zcb) == S_OK)
+                s.null_pubkey_token = true;
         }
         DWORD pk = 0;
         cb = sizeof pk;
@@ -1444,49 +2043,54 @@ public:
         if (flags & ASM_CMPF_DEFAULT_)
             flags |= ASM_CMPF_IL_ALL_ | ASM_CMPF_ARCHITECTURE_ | ASM_CMPF_CUSTOM_ | ASM_CMPF_RETARGET_;
 
+        /* Windows Fusion IsEqual is asymmetric: properties omitted on `this` (a) act as
+         * wildcards, while any property specified on `this` must also be present and equal on pName (b). */
         if (flags & ASM_CMPF_NAME_) {
-            if (a.has_name != b.has_name) return S_FALSE;
-            if (a.has_name && u16_icmp(a.name, b.name) != 0) return S_FALSE;
+            if (a.has_name && (!b.has_name || u16_icmp(a.name, b.name) != 0)) return S_FALSE;
         }
-        if ((flags & ASM_CMPF_MAJOR_VERSION_) && (a.ver_mask & 1) && (b.ver_mask & 1) && a.version[0] != b.version[0])
+        if ((flags & ASM_CMPF_MAJOR_VERSION_) && (a.ver_mask & 1) &&
+            (!(b.ver_mask & 1) || a.version[0] != b.version[0]))
             return S_FALSE;
-        if ((flags & ASM_CMPF_MINOR_VERSION_) && (a.ver_mask & 2) && (b.ver_mask & 2) && a.version[1] != b.version[1])
+        if ((flags & ASM_CMPF_MINOR_VERSION_) && (a.ver_mask & 2) &&
+            (!(b.ver_mask & 2) || a.version[1] != b.version[1]))
             return S_FALSE;
-        if ((flags & ASM_CMPF_BUILD_NUMBER_) && (a.ver_mask & 4) && (b.ver_mask & 4) && a.version[2] != b.version[2])
+        if ((flags & ASM_CMPF_BUILD_NUMBER_) && (a.ver_mask & 4) &&
+            (!(b.ver_mask & 4) || a.version[2] != b.version[2]))
             return S_FALSE;
-        if ((flags & ASM_CMPF_REVISION_NUMBER_) && (a.ver_mask & 8) && (b.ver_mask & 8) && a.version[3] != b.version[3])
+        if ((flags & ASM_CMPF_REVISION_NUMBER_) && (a.ver_mask & 8) &&
+            (!(b.ver_mask & 8) || a.version[3] != b.version[3]))
             return S_FALSE;
 
         if (flags & ASM_CMPF_PUBLIC_KEY_TOKEN_) {
-            if (a.has_pubkey_token && b.has_pubkey_token) {
-                if (memcmp(a.pubkey_token, b.pubkey_token, 8) != 0) return S_FALSE;
-            } else if ((a.null_pubkey_token && b.has_pubkey_token) || (b.null_pubkey_token && a.has_pubkey_token)) {
-                return S_FALSE;
+            if (a.has_pubkey_token) {
+                if (!b.has_pubkey_token || memcmp(a.pubkey_token, b.pubkey_token, 8) != 0)
+                    return S_FALSE;
+            } else if (a.null_pubkey_token) {
+                if (b.has_pubkey_token || !b.null_pubkey_token)
+                    return S_FALSE;
             }
         }
-        if ((flags & ASM_CMPF_CULTURE_) && a.has_culture && b.has_culture) {
-            if (u16_icmp(a.culture, b.culture) != 0) return S_FALSE;
+        if ((flags & ASM_CMPF_CULTURE_) && a.has_culture) {
+            if (!b.has_culture || u16_icmp(a.culture, b.culture) != 0) return S_FALSE;
         }
-        if ((flags & ASM_CMPF_ARCHITECTURE_) && a.pekind != peNone_ && b.pekind != peNone_) {
-            if (a.pekind != b.pekind) return S_FALSE;
+        if ((flags & ASM_CMPF_ARCHITECTURE_) && a.pekind != peNone_) {
+            if (b.pekind == peNone_ || a.pekind != b.pekind) return S_FALSE;
         }
-        if ((flags & ASM_CMPF_CUSTOM_) && a.has_custom && b.has_custom) {
-            if (a.custom != b.custom) return S_FALSE;
+        if ((flags & ASM_CMPF_CUSTOM_) && a.has_custom) {
+            if (!b.has_custom || !a.custom.equals(b.custom)) return S_FALSE;
         }
-        if ((flags & ASM_CMPF_RETARGET_) && a.has_retarget && b.has_retarget) {
-            if (a.retarget != b.retarget) return S_FALSE;
+        if ((flags & ASM_CMPF_RETARGET_) && a.has_retarget) {
+            if (!b.has_retarget || a.retarget != b.retarget) return S_FALSE;
         }
         return S_OK;
     }
 
-    HRESULT WINAPI Clone(IAssemblyName_ **ppName) override
+    AssemblyNameImpl *clone_internal(bool finalized)
     {
-        if (!ppName || !tt_mem_writable(ppName, sizeof(void *))) return E_INVALIDARG;
         auto *copy = new (std::nothrow) AssemblyNameImpl();
-        if (!copy) return E_OUTOFMEMORY;
+        if (!copy) return nullptr;
 
         pthread_mutex_lock(&lock_);
-        copy->display_name_ = display_name_;
         copy->gac_path_ = gac_path_;
         copy->has_name_ = has_name_;
         copy->name_ = name_;
@@ -1499,25 +2103,111 @@ public:
         memcpy(copy->pubkey_token_, pubkey_token_, 8);
         copy->has_pubkey_ = has_pubkey_;
         copy->null_pubkey_ = null_pubkey_;
-        copy->pubkey_ = pubkey_;
+        bool ok = (!has_pubkey_ || copy->pubkey_.copy_from(pubkey_));
         copy->pekind_ = pekind_;
         copy->procarch_ = procarch_;
         copy->has_custom_ = has_custom_;
-        copy->custom_ = custom_;
+        if (ok && has_custom_) ok = copy->custom_.copy_from(custom_);
         copy->has_retarget_ = has_retarget_;
         copy->retarget_ = retarget_;
-        for (DWORD i = 0; i < ASM_NAME_MAX_PARAMS_; i++) {
+        for (DWORD i = 0; ok && i < ASM_NAME_MAX_PARAMS_; i++) {
             copy->has_extra_[i] = has_extra_[i];
-            copy->extra_[i] = extra_[i];
+            if (has_extra_[i]) ok = copy->extra_[i].copy_from(extra_[i]);
         }
-        /* Cloned IAssemblyName starts unfinalized per Windows behavior. */
-        copy->finalized_ = false;
+        copy->finalized_ = finalized;
         pthread_mutex_unlock(&lock_);
 
+        if (!ok) {
+            copy->Release();
+            return nullptr;
+        }
+        return copy;
+    }
+
+    HRESULT WINAPI Clone(IAssemblyName_ **ppName) override
+    {
+        if (!ppName || !tt_mem_writable(ppName, sizeof(void *))) return E_INVALIDARG;
+        /* Cloned IAssemblyName starts unfinalized per Windows behavior. */
+        AssemblyNameImpl *copy = clone_internal(false);
+        if (!copy) return E_OUTOFMEMORY;
         wr_ptr(ppName, static_cast<IAssemblyName_ *>(copy));
         return S_OK;
     }
 };
+
+static bool identity_matches_snapshot(const AsmIdentity &id, const AssemblyNameImpl::Snapshot &flt)
+{
+    if (flt.null_pubkey_token) return false;
+    if (flt.has_name && u16_icmp(id.name, flt.name) != 0) return false;
+    for (int i = 0; i < 4; i++) {
+        if ((flt.ver_mask & (1u << i)) && id.version[i] != flt.version[i])
+            return false;
+    }
+    if (flt.has_culture && u16_icmp(id.culture, flt.culture) != 0) return false;
+    if (flt.has_pubkey_token && memcmp(id.pubkey_token, flt.pubkey_token, 8) != 0) return false;
+    if (flt.pekind != peNone_ && id.pekind != flt.pekind) return false;
+    return true;
+}
+
+static void reg_query_refs_matching_locked(const AssemblyNameImpl::Snapshot &flt,
+                                           std::vector<StoredInstallRef> &out)
+{
+    if (!flt.has_name || flt.name.empty() || flt.null_pubkey_token) return;
+
+    tt_reg_system reg_sys_;
+    FusionRegApi reg;
+    if (!reg.ok()) return;
+
+    /* Fast exact lookup when all 5 identity components are specified. */
+    if ((flt.ver_mask & 0x0F) == 0x0F && flt.has_culture && flt.has_pubkey_token && flt.pekind != peNone_) {
+        AsmIdentity id;
+        id.name = flt.name;
+        memcpy(id.version, flt.version, sizeof id.version);
+        id.culture = flt.culture;
+        memcpy(id.pubkey_token, flt.pubkey_token, 8);
+        id.pekind = flt.pekind;
+        std::u16string subkey = std::u16string(FUSION_REFS_ROOT) + u"\\" + make_asm_ref_subkey(id);
+        HANDLE hkey = nullptr;
+        if (reg.open(FUSION_HKLM, (const WCHAR *)subkey.c_str(), 0, FUSION_KEY_READ, &hkey) == 0) {
+            reg_load_refs_from_hkey(reg, hkey, out);
+            reg.close(hkey);
+        }
+        return;
+    }
+
+    HANDLE hroot = nullptr;
+    if (reg.open(FUSION_HKLM, (const WCHAR *)FUSION_REFS_ROOT, 0, FUSION_KEY_READ, &hroot) != 0)
+        return;
+
+    for (DWORD i = 0; ; i++) {
+        WCHAR kname[128] = {};
+        DWORD klen = 128;
+        LONG r = reg.enum_key(hroot, i, kname, &klen, nullptr, nullptr, nullptr, nullptr);
+        if (r == 259 /* ERROR_NO_MORE_ITEMS */) break;
+        if (r != 0) continue;
+
+        HANDLE hsub = nullptr;
+        if (reg.open(hroot, kname, 0, FUSION_KEY_READ, &hsub) != 0) continue;
+
+        DWORD vtype = 0, vlen = 0;
+        if (reg.query(hsub, (const WCHAR *)u"_id", nullptr, &vtype, nullptr, &vlen) == 0 &&
+            vtype == 1 /* REG_SZ */ && vlen >= sizeof(WCHAR) && vlen <= 65536) {
+            ByteBuf idbuf;
+            if (idbuf.alloc(vlen) &&
+                reg.query(hsub, (const WCHAR *)u"_id", nullptr, &vtype, idbuf.data(), &vlen) == 0 &&
+                vtype == 1) {
+                size_t chars = vlen / sizeof(WCHAR);
+                std::u16string id_str((const char16_t *)idbuf.data(), chars);
+                while (!id_str.empty() && id_str.back() == u'\0') id_str.pop_back();
+                AsmIdentity parsed;
+                if (parse_asm_identity_key(id_str, parsed) && identity_matches_snapshot(parsed, flt))
+                    reg_load_refs_from_hkey(reg, hsub, out);
+            }
+        }
+        reg.close(hsub);
+    }
+    reg.close(hroot);
+}
 
 static WINAPI HRESULT tt_CreateAssemblyNameObject(IAssemblyName_ **ppAssemblyNameObj,
                                                   const WCHAR *szAssemblyName,
@@ -1533,10 +2223,11 @@ static WINAPI HRESULT tt_CreateAssemblyNameObject(IAssemblyName_ **ppAssemblyNam
     bool has_input = false;
     if (szAssemblyName) {
         if (!read_wstr_safe(szAssemblyName, input)) return E_INVALIDARG;
+        if (input.empty()) return E_INVALIDARG;
         has_input = true;
     }
 
-    if ((dwFlags & CANOF_PARSE_DISPLAY_NAME_) && (!has_input || input.empty()))
+    if ((dwFlags & CANOF_PARSE_DISPLAY_NAME_) && !has_input)
         return E_INVALIDARG;
 
     auto *obj = new (std::nothrow) AssemblyNameImpl();
@@ -1551,7 +2242,6 @@ static WINAPI HRESULT tt_CreateAssemblyNameObject(IAssemblyName_ **ppAssemblyNam
     } else if (has_input) {
         obj->has_name_ = true;
         obj->name_ = input;
-        obj->display_name_ = input;
     }
 
     wr_ptr(ppAssemblyNameObj, static_cast<IAssemblyName_ *>(obj));
@@ -1575,17 +2265,26 @@ static bool pe_rva_to_off(const uint8_t *buf, size_t sz, size_t sec_off, uint16_
 {
     if (nsec == 0) return false;
     if (sec_off + (size_t)nsec * 40 > sz) return false;
-    uint32_t first_raw = rd_u32(buf + sec_off + 20);
-    if (rva < first_raw && rva < sz) { out_off = rva; return true; }
+    uint32_t min_raw = 0xFFFFFFFFu;
     for (uint16_t i = 0; i < nsec; i++) {
         const uint8_t *sh = buf + sec_off + (size_t)i * 40;
-        uint32_t vsize = rd_u32(sh + 8);
+        uint32_t rsize = rd_u32(sh + 16);
+        uint32_t rptr  = rd_u32(sh + 20);
+        if (rsize > 0 && rptr > 0 && rptr < min_raw) min_raw = rptr;
+    }
+    if (min_raw != 0xFFFFFFFFu && rva < min_raw && rva < sz) {
+        out_off = rva;
+        return true;
+    }
+    for (uint16_t i = 0; i < nsec; i++) {
+        const uint8_t *sh = buf + sec_off + (size_t)i * 40;
         uint32_t va    = rd_u32(sh + 12);
         uint32_t rsize = rd_u32(sh + 16);
         uint32_t rptr  = rd_u32(sh + 20);
-        uint32_t limit = rsize ? rsize : vsize;
-        if (rva >= va && (uint64_t)rva < (uint64_t)va + limit) {
-            uint64_t foff = rptr ? ((uint64_t)(rva - va) + rptr) : rva;
+        /* Skip unbacked sections (e.g. .bss with SizeOfRawData == 0 or PointerToRawData == 0). */
+        if (rsize == 0 || rptr == 0) continue;
+        if (rva >= va && (uint64_t)rva < (uint64_t)va + rsize) {
+            uint64_t foff = (uint64_t)(rva - va) + rptr;
             if (foff >= sz) return false;
             out_off = (uint32_t)foff;
             return true;
@@ -1627,8 +2326,11 @@ static uint32_t clr_table_row_size(int tid, const uint32_t rows[64], uint32_t st
     case 0x00: return 2 + str_sz + guid_sz * 3;                                          /* Module */
     case 0x01: return coded(2, {0x00, 0x1A, 0x23, 0x01}) + str_sz * 2;                   /* TypeRef */
     case 0x02: return 4 + str_sz * 2 + coded(2, {0x02, 0x01, 0x1B}) + idx(0x04) + idx(0x06); /* TypeDef */
+    case 0x03: return idx(0x04);                                                         /* FieldPtr (#-) */
     case 0x04: return 2 + str_sz + blob_sz;                                              /* Field */
+    case 0x05: return idx(0x06);                                                         /* MethodPtr (#-) */
     case 0x06: return 4 + 2 + 2 + str_sz + blob_sz + idx(0x08);                          /* MethodDef */
+    case 0x07: return idx(0x08);                                                         /* ParamPtr (#-) */
     case 0x08: return 2 + 2 + str_sz;                                                    /* Param */
     case 0x09: return idx(0x02) + coded(2, {0x02, 0x01, 0x1B});                          /* InterfaceImpl */
     case 0x0A: return coded(3, {0x02, 0x01, 0x1A, 0x06, 0x1B}) + str_sz + blob_sz;       /* MemberRef */
@@ -1643,8 +2345,10 @@ static uint32_t clr_table_row_size(int tid, const uint32_t rows[64], uint32_t st
     case 0x10: return 4 + idx(0x04);                                                     /* FieldLayout */
     case 0x11: return blob_sz;                                                           /* StandAloneSig */
     case 0x12: return idx(0x02) + idx(0x14);                                             /* EventMap */
+    case 0x13: return idx(0x14);                                                         /* EventPtr (#-) */
     case 0x14: return 2 + str_sz + coded(2, {0x02, 0x01, 0x1B});                         /* Event */
     case 0x15: return idx(0x02) + idx(0x17);                                             /* PropertyMap */
+    case 0x16: return idx(0x17);                                                         /* PropertyPtr (#-) */
     case 0x17: return 2 + str_sz + blob_sz;                                              /* Property */
     case 0x18: return 2 + idx(0x06) + coded(1, {0x14, 0x17});                            /* MethodSemantics */
     case 0x19: return idx(0x02) + coded(1, {0x06, 0x0A}) * 2;                            /* MethodImpl */
@@ -1652,6 +2356,8 @@ static uint32_t clr_table_row_size(int tid, const uint32_t rows[64], uint32_t st
     case 0x1B: return blob_sz;                                                           /* TypeSpec */
     case 0x1C: return 2 + coded(1, {0x04, 0x06}) + str_sz + idx(0x1A);                   /* ImplMap */
     case 0x1D: return 4 + idx(0x04);                                                     /* FieldRVA */
+    case 0x1E: return 8;                                                                 /* ENCLog (#-) */
+    case 0x1F: return 4;                                                                 /* ENCMap (#-) */
     case 0x20: return 4 + 2 + 2 + 2 + 2 + 4 + blob_sz + str_sz + str_sz;                 /* Assembly */
     case 0x21: return 4;                                                                 /* AssemblyProcessor */
     case 0x22: return 12;                                                                /* AssemblyOS */
@@ -1681,22 +2387,17 @@ static bool read_heap_str(const uint8_t *buf, size_t sz, uint32_t heap_off, uint
     return true;
 }
 
-static HRESULT parse_clr_assembly_file(const std::string &unix_path, ParsedAssemblyMeta &meta)
+static HRESULT parse_clr_assembly_fd(int fd, ParsedAssemblyMeta &meta)
 {
-    int fd = open(unix_path.c_str(), O_RDONLY);
-    if (fd < 0) return HR_FILE_NOT_FOUND;
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return HR_FILE_NOT_FOUND; }
-    if (st.st_size < 64 || st.st_size > 256 * 1024 * 1024LL) { close(fd); return COR_E_ASSEMBLYEXPECTED_; }
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return HR_FILE_NOT_FOUND;
+    constexpr long long max_asm_sz = TT_64 ? (128LL * 1024 * 1024) : (64LL * 1024 * 1024);
+    if (st.st_size < 64 || st.st_size > max_asm_sz) return COR_E_ASSEMBLYEXPECTED_;
+    if (lseek(fd, 0, SEEK_SET) < 0) return COR_E_ASSEMBLYEXPECTED_;
 
-    std::vector<uint8_t> data((size_t)st.st_size);
-    size_t got = 0;
-    while (got < data.size()) {
-        ssize_t r = read(fd, data.data() + got, data.size() - got);
-        if (r <= 0) { close(fd); return COR_E_ASSEMBLYEXPECTED_; }
-        got += (size_t)r;
-    }
-    close(fd);
+    ByteBuf data;
+    if (!data.alloc((size_t)st.st_size)) return E_OUTOFMEMORY;
+    if (!read_all_fd(fd, data.data(), data.size())) return COR_E_ASSEMBLYEXPECTED_;
 
     const uint8_t *b = data.data();
     size_t sz = data.size();
@@ -1705,8 +2406,9 @@ static HRESULT parse_clr_assembly_file(const std::string &unix_path, ParsedAssem
     uint32_t pe_off = rd_u32(b + 60);
     if ((uint64_t)pe_off + 24 > sz || rd_u32(b + pe_off) != 0x00004550) return COR_E_ASSEMBLYEXPECTED_; /* PE\0\0 */
 
-    uint16_t nsec = rd_u16(b + pe_off + 6);
-    uint16_t opt_sz = rd_u16(b + pe_off + 20);
+    uint16_t machine = rd_u16(b + pe_off + 4);
+    uint16_t nsec    = rd_u16(b + pe_off + 6);
+    uint16_t opt_sz  = rd_u16(b + pe_off + 20);
     size_t opt_off = (size_t)pe_off + 24;
     size_t sec_off = opt_off + opt_sz;
     if (opt_sz < 2 || sec_off > sz) return COR_E_ASSEMBLYEXPECTED_;
@@ -1734,11 +2436,6 @@ static HRESULT parse_clr_assembly_file(const std::string &unix_path, ParsedAssem
     uint32_t md_rva = rd_u32(b + clr_off + 8);
     uint32_t clr_flags = rd_u32(b + clr_off + 16);
 
-    if (rt_maj == 2 && rt_min == 0) meta.arch = peNone_;
-    else if (is_pe64) meta.arch = peAMD64_;
-    else if ((clr_flags & 1u) && !(clr_flags & 2u)) meta.arch = peMSIL_;
-    else meta.arch = peI386_;
-
     uint32_t md_off = 0;
     if (!md_rva || !pe_rva_to_off(b, sz, sec_off, nsec, md_rva, md_off) || (uint64_t)md_off + 16 > sz)
         return COR_E_ASSEMBLYEXPECTED_;
@@ -1750,6 +2447,13 @@ static HRESULT parse_clr_assembly_file(const std::string &unix_path, ParsedAssem
         const char *vp = (const char *)(b + md_off + 16);
         meta.clr_version.assign(vp, strnlen(vp, ver_len));
     }
+
+    /* Route .NET 4.x assemblies into GAC_{64,32,MSIL} (never legacy GAC root). */
+    bool is_v4 = (strncmp(meta.clr_version.c_str(), "v4.", 3) == 0);
+    if (!is_v4 && rt_maj == 2 && rt_min == 0) meta.arch = peNone_;
+    else if (is_pe64) meta.arch = (machine == 0x0200) ? peIA64_ : peAMD64_;
+    else if ((clr_flags & 1u) && !(clr_flags & 2u)) meta.arch = peMSIL_;
+    else meta.arch = peI386_;
 
     size_t st_pos = (size_t)md_off + 16 + ver_len;
     /* BSJB stores Flags(2) + Streams(2) right after the padded Version string */
@@ -1771,13 +2475,14 @@ static HRESULT parse_clr_assembly_file(const std::string &unix_path, ParsedAssem
         if (st_pos >= sz) return COR_E_ASSEMBLYEXPECTED_;
         std::string sname((const char *)(b + name_start), st_pos - name_start);
         st_pos++;
-        st_pos = (st_pos + 3u) & ~(size_t)3u;
+        /* Align stream-name end to 4-byte boundary relative to BSJB metadata root (ECMA-335 II.24.2.2). */
+        size_t rel_st = st_pos - (size_t)md_off;
+        st_pos = (size_t)md_off + ((rel_st + 3u) & ~(size_t)3u);
 
-        uint32_t abs_off = 0;
-        if (!pe_rva_to_off(b, sz, sec_off, nsec, md_rva + rel, abs_off)) {
-            if ((uint64_t)md_off + rel >= sz) return COR_E_ASSEMBLYEXPECTED_;
-            abs_off = md_off + rel;
-        }
+        /* Stream Offset is relative to metadata root (64-bit arithmetic prevents uint32 wraparound). */
+        uint64_t abs64 = (uint64_t)md_off + (uint64_t)rel;
+        if (abs64 >= sz) return COR_E_ASSEMBLYEXPECTED_;
+        uint32_t abs_off = (uint32_t)abs64;
         if ((uint64_t)abs_off + ssz > sz) ssz = (uint32_t)(sz - abs_off);
         if (sname == "#~" || sname == "#-") { tbl_off = abs_off; tbl_sz = ssz; }
         else if (sname == "#Strings" || sname == "Strings") { str_off = abs_off; str_sz = ssz; }
@@ -1801,6 +2506,11 @@ static HRESULT parse_clr_assembly_file(const std::string &unix_path, ParsedAssem
             rows[t] = rd_u32(b + cur);
             cur += 4;
         }
+    }
+    /* Uncompressed #- headers with heap_sizes bit 0x40 include a 4-byte ExtraData field after rows[]. */
+    if (heap_sizes & 0x40) {
+        if (cur + 4 > tbl_end) return COR_E_ASSEMBLYEXPECTED_;
+        cur += 4;
     }
 
     size_t tbl_offsets[64] = {};
@@ -1833,8 +2543,14 @@ static HRESULT parse_clr_assembly_file(const std::string &unix_path, ParsedAssem
 
     if (!read_heap_str(b, sz, str_off, str_sz, name_idx, meta.name) || meta.name.empty())
         return COR_E_ASSEMBLYEXPECTED_;
-    if (cult_idx != 0)
-        read_heap_str(b, sz, str_off, str_sz, cult_idx, meta.culture);
+    if (!is_safe_path_component(meta.name))
+        return FUSION_E_INVALID_NAME_;
+    if (cult_idx != 0) {
+        if (!read_heap_str(b, sz, str_off, str_sz, cult_idx, meta.culture))
+            return COR_E_ASSEMBLYEXPECTED_;
+        if (!meta.culture.empty() && !is_safe_path_component(meta.culture, false))
+            return FUSION_E_INVALID_NAME_;
+    }
 
     if (pk_idx != 0 && pk_idx < blob_sz) {
         uint32_t blen = 0;
@@ -1853,36 +2569,42 @@ static HRESULT parse_clr_assembly_file(const std::string &unix_path, ParsedAssem
             size_t rpos = foff + (size_t)i * frow_sz + 4;
             uint32_t fidx = (str_idx_sz == 4) ? rd_u32(b + rpos) : rd_u16(b + rpos);
             std::string fn;
-            if (read_heap_str(b, sz, str_off, str_sz, fidx, fn) && !fn.empty())
-                meta.external_files.push_back(std::move(fn));
+            if (!read_heap_str(b, sz, str_off, str_sz, fidx, fn) || fn.empty())
+                return COR_E_ASSEMBLYEXPECTED_;
+            if (!is_safe_path_component(fn))
+                return FUSION_E_INVALID_NAME_;
+            meta.external_files.push_back(std::move(fn));
         }
     }
     return S_OK;
 }
 
-static bool copy_unix_file(const std::string &src, const std::string &dst)
+static HRESULT parse_clr_assembly_file(const std::string &unix_path, ParsedAssemblyMeta &meta)
 {
-    int in_fd = open(src.c_str(), O_RDONLY);
-    if (in_fd < 0) return false;
-    int out_fd = open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (out_fd < 0) { close(in_fd); return false; }
+    int fd = open(unix_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return HR_FILE_NOT_FOUND;
+    HRESULT hr = parse_clr_assembly_fd(fd, meta);
+    close(fd);
+    return hr;
+}
 
-    char buf[16384];
+/* Copy from an already-opened regular source fd into a newly created temp file inside dst_dir_fd. */
+static bool copy_fd_to_temp_in_dir(int in_fd, int dst_dir_fd, const std::string &tmp_name)
+{
+    if (lseek(in_fd, 0, SEEK_SET) < 0) return false;
+    int out_fd = openat(dst_dir_fd, tmp_name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (out_fd < 0) return false;
+
+    uint8_t buf[16384];
     bool ok = true;
     for (;;) {
         ssize_t n = read(in_fd, buf, sizeof buf);
         if (n == 0) break;
         if (n < 0) { if (errno == EINTR) continue; ok = false; break; }
-        ssize_t off = 0;
-        while (off < n) {
-            ssize_t w = write(out_fd, buf + off, (size_t)(n - off));
-            if (w < 0) { if (errno == EINTR) continue; ok = false; break; }
-            off += w;
-        }
-        if (!ok) break;
+        if (!write_all_fd(out_fd, buf, (size_t)n)) { ok = false; break; }
     }
-    close(in_fd);
     if (close(out_fd) != 0) ok = false;
+    if (!ok) unlinkat(dst_dir_fd, tmp_name.c_str(), 0);
     return ok;
 }
 
@@ -2025,10 +2747,10 @@ static void scan_gac_root(const GacRootSpec &spec, const AssemblyNameImpl::Snaps
             cand->culture_ = cult_u16;
             cand->pekind_ = spec.pekind;
             if (const char16_t *cn = pekind_canonical_name(spec.pekind)) cand->procarch_ = cn;
-            cand->display_name_ = cand->format_display_locked(ASM_DISPLAYF_FULL_);
 
             std::string full_win = spec.win_path + "\\" + asm_de->d_name + "\\" + ver_de->d_name + "\\" + actual_file;
             cand->gac_path_ = utf8_to_u16(full_win);
+            cand->finalized_ = true;
 
             if (!matches_filter(cand, flt)) {
                 cand->Release();
@@ -2056,6 +2778,58 @@ static void collect_gac_assemblies(const AssemblyNameImpl::Snapshot *flt, std::v
     };
     for (const auto &r : roots) scan_gac_root(r, flt, out);
     std::sort(out.begin(), out.end(), gac_item_less);
+}
+
+static bool is_arch_process_compatible(PEKIND_ pk)
+{
+    if (pk == peMSIL_ || pk == peNone_) return true;
+    return TT_64 ? (pk == peAMD64_) : (pk == peI386_);
+}
+
+static int query_arch_priority(PEKIND_ pk)
+{
+    if (TT_64) {
+        switch (pk) {
+        case peAMD64_: return 4;
+        case peMSIL_:  return 3;
+        case peI386_:  return 2;
+        case peNone_:  return 1;
+        default:       return 0;
+        }
+    } else {
+        switch (pk) {
+        case peI386_:  return 4;
+        case peMSIL_:  return 3;
+        case peNone_:  return 2;
+        case peAMD64_: return 1;
+        default:       return 0;
+        }
+    }
+}
+
+/* Prefer process-compatible architecture tier, then highest 4-part version, then
+ * process-preferred architecture (GAC_64 > GAC_MSIL > GAC_32 on x64; GAC_32 > GAC_MSIL on i386),
+ * then .NET 4.x root, then neutral culture. */
+static bool query_match_better(const AssemblyNameImpl *a, const AssemblyNameImpl *b)
+{
+    bool ca = is_arch_process_compatible(a->pekind_);
+    bool cb = is_arch_process_compatible(b->pekind_);
+    if (ca != cb) return ca;
+
+    for (int i = 0; i < 4; i++) {
+        if (a->version_[i] != b->version_[i]) return a->version_[i] > b->version_[i];
+    }
+
+    int pa = query_arch_priority(a->pekind_);
+    int pb = query_arch_priority(b->pekind_);
+    if (pa != pb) return pa > pb;
+
+    bool v4a = a->gac_path_.find(u"\\Microsoft.NET\\assembly\\") != std::u16string::npos;
+    bool v4b = b->gac_path_.find(u"\\Microsoft.NET\\assembly\\") != std::u16string::npos;
+    if (v4a != v4b) return v4a;
+
+    if (a->culture_.empty() != b->culture_.empty()) return a->culture_.empty();
+    return false;
 }
 
 class AssemblyEnumImpl final : public tt::Com<AssemblyEnumImpl, IAssemblyEnum_> {
@@ -2087,11 +2861,19 @@ public:
             wr_ptr(ppName, nullptr);
             return S_FALSE;
         }
-        AssemblyNameImpl *cur = items_[idx_++];
-        cur->AddRef();
+        AssemblyNameImpl *src = items_[idx_++];
+        src->AddRef();
         pthread_mutex_unlock(&lock_);
 
-        wr_ptr(ppName, static_cast<IAssemblyName_ *>(cur));
+        /* Yield an independent finalized clone so Reset()/Clone() and caller state stay isolated. */
+        AssemblyNameImpl *yielded = src->clone_internal(true);
+        src->Release();
+        if (!yielded) {
+            wr_ptr(ppName, nullptr);
+            return E_OUTOFMEMORY;
+        }
+
+        wr_ptr(ppName, static_cast<IAssemblyName_ *>(yielded));
         return S_OK;
     }
 
@@ -2132,8 +2914,8 @@ static WINAPI HRESULT tt_CreateAssemblyEnum(IAssemblyEnum_ **pEnum, tt::IUnknown
              pEnum, pUnkReserved, pName, dwFlags, pvReserved);
     if (!pEnum || !tt_mem_writable(pEnum, sizeof(void *))) return E_INVALIDARG;
 
-    constexpr DWORD valid_enum_flags = ASM_CACHE_ZAP_ | ASM_CACHE_GAC_ | ASM_CACHE_DOWNLOAD_;
-    if (dwFlags == 0 || (dwFlags & ~valid_enum_flags) != 0)
+    /* Windows requires a single cache flag (not combined bitmasks). */
+    if (dwFlags != ASM_CACHE_ZAP_ && dwFlags != ASM_CACHE_GAC_ && dwFlags != ASM_CACHE_DOWNLOAD_)
         return E_INVALIDARG;
 
     AssemblyNameImpl::Snapshot flt;
@@ -2144,8 +2926,11 @@ static WINAPI HRESULT tt_CreateAssemblyEnum(IAssemblyEnum_ **pEnum, tt::IUnknown
     }
 
     std::vector<AssemblyNameImpl *> items;
-    if (dwFlags & ASM_CACHE_GAC_)
+    if (dwFlags == ASM_CACHE_GAC_) {
+        pthread_mutex_lock(&g_fusion_lock);
         collect_gac_assemblies(flt_ptr, items);
+        pthread_mutex_unlock(&g_fusion_lock);
+    }
 
     auto *en = new (std::nothrow) AssemblyEnumImpl(std::move(items));
     if (!en) {
@@ -2210,12 +2995,42 @@ static bool read_install_ref_safe(const FUSION_INSTALL_REFERENCE_ *pRefData, Sto
     FUSION_INSTALL_REFERENCE_ r;
     memcpy(&r, pRefData, sizeof r);
     if (r.cbSize != sizeof(FUSION_INSTALL_REFERENCE_)) return false;
+    if (r.dwFlags != 0) return false;
+    if (!is_valid_ref_scheme(r.guidScheme)) return false;
+    if (!r.szIdentifier || !read_wstr_safe(r.szIdentifier, out.identifier) || out.identifier.empty())
+        return false;
     out.flags = r.dwFlags;
     out.scheme = r.guidScheme;
-    if (r.szIdentifier && !read_wstr_safe(r.szIdentifier, out.identifier)) return false;
-    if (r.szNonCannonicalData && !read_wstr_safe(r.szNonCannonicalData, out.non_canonical)) return false;
+    out.non_canonical.clear();
+    if (r.szNonCannonicalData && !read_wstr_safe(r.szNonCannonicalData, out.non_canonical))
+        return false;
     return true;
 }
+
+static bool delete_gac_entry_files(const std::u16string &gac_path_u16)
+{
+    std::string win_p = u16_to_utf8(gac_path_u16);
+    char *unix_p = tt_win_to_unix(win_p.c_str());
+    bool deleted = false;
+    if (unix_p) {
+        if (unlink(unix_p) == 0) {
+            deleted = true;
+            std::string p(unix_p);
+            size_t s1 = p.find_last_of('/');
+            if (s1 != std::string::npos) {
+                std::string ver_dir = p.substr(0, s1);
+                remove_dir_contents(ver_dir);
+                rmdir(ver_dir.c_str());
+                size_t s2 = ver_dir.find_last_of('/');
+                if (s2 != std::string::npos) rmdir(ver_dir.substr(0, s2).c_str());
+            }
+        }
+        free(unix_p);
+    }
+    return deleted;
+}
+
+static std::atomic<uint64_t> g_tmp_seq{0};
 
 class AssemblyCacheImpl final : public tt::Com<AssemblyCacheImpl, IAssemblyCache_> {
 public:
@@ -2228,8 +3043,8 @@ public:
                                      const FUSION_INSTALL_REFERENCE_ *pRefData,
                                      ULONG *pulDisposition) override
     {
-        (void)dwFlags;
         TT_TRACE("fusion: UninstallAssembly(0x%x, %p, %p, %p)\n", dwFlags, pszAssemblyName, pRefData, pulDisposition);
+        if (dwFlags != 0) return E_INVALIDARG;
         if (pulDisposition && !tt_mem_writable(pulDisposition, sizeof(ULONG))) return E_POINTER;
 
         StoredInstallRef ref;
@@ -2243,85 +3058,92 @@ public:
         HRESULT hr = tt_CreateAssemblyNameObject(&query, pszAssemblyName, CANOF_PARSE_DISPLAY_NAME_, nullptr);
         if (hr_failed(hr)) return hr;
         auto *qimpl = AssemblyNameImpl::try_cast(query);
-        if (qimpl && qimpl->null_pubkey_token_) {
+        if (!qimpl) {
+            query->Release();
+            return HR_UNEXPECTED;
+        }
+        if (qimpl->null_pubkey_token_) {
             query->Release();
             return FUSION_E_PRIVATE_ASM_DISALLOWED_;
         }
-
-        pthread_mutex_lock(&g_fusion_lock);
         AssemblyNameImpl::Snapshot flt = qimpl->snapshot();
-        std::vector<AssemblyNameImpl *> matches;
-        collect_gac_assemblies(&flt, matches);
         query->Release();
 
-        if (matches.empty()) {
+        struct TargetEntry {
+            AsmIdentity id;
+            std::u16string gac_path;
+        };
+        std::vector<TargetEntry> targets;
+
+        pthread_mutex_lock(&g_fusion_lock);
+        std::vector<AssemblyNameImpl *> matches;
+        collect_gac_assemblies(&flt, matches);
+        targets.reserve(matches.size());
+        for (auto *m : matches) {
+            targets.push_back({ m->identity(), m->gac_path_ });
+        }
+
+        if (targets.empty()) {
             pthread_mutex_unlock(&g_fusion_lock);
+            for (auto *m : matches) m->Release();
             if (pulDisposition) wr_u32(pulDisposition, IASSEMBLYCACHE_UNINSTALL_DISPOSITION_ALREADY_UNINSTALLED_);
             return S_FALSE;
         }
 
-        AssemblyNameImpl *target = matches[0];
-        std::u16string target_name = target->name_;
-        std::u16string target_path = target->gac_path_;
-        for (auto *m : matches) m->Release();
+        bool any_uninstalled = false;
+        bool any_has_refs = false;
+        bool any_ref_not_found = false;
 
-        auto &refs = install_refs();
-        if (has_ref) {
-            bool erased = false;
-            for (auto it = refs.begin(); it != refs.end(); ++it) {
-                if (u16_icmp(it->asm_key, target_name) == 0 && it->scheme == ref.scheme &&
-                    u16_icmp(it->identifier, ref.identifier) == 0) {
-                    refs.erase(it);
-                    erased = true;
-                    break;
+        for (const auto &t : targets) {
+            if (has_ref) {
+                bool erased = false, any_left = false;
+                reg_remove_install_ref_locked(t.id, ref, erased, any_left);
+                if (!erased) {
+                    /* Mismatched ref: never delete even if assembly currently has 0 refs. */
+                    any_ref_not_found = true;
+                    continue;
+                }
+                if (any_left) {
+                    any_has_refs = true;
+                    continue;
+                }
+            } else {
+                if (reg_has_any_install_refs_locked(t.id)) {
+                    any_has_refs = true;
+                    continue;
                 }
             }
-            bool any_left = false;
-            for (const auto &r : refs)
-                if (u16_icmp(r.asm_key, target_name) == 0) { any_left = true; break; }
-            if (!erased && any_left) {
-                pthread_mutex_unlock(&g_fusion_lock);
-                if (pulDisposition) wr_u32(pulDisposition, IASSEMBLYCACHE_UNINSTALL_DISPOSITION_REFERENCE_NOT_FOUND_);
-                return S_FALSE;
+            if (delete_gac_entry_files(t.gac_path)) {
+                reg_delete_empty_subkey_locked(t.id);
+                any_uninstalled = true;
             }
-            if (any_left) {
-                pthread_mutex_unlock(&g_fusion_lock);
-                if (pulDisposition) wr_u32(pulDisposition, IASSEMBLYCACHE_UNINSTALL_DISPOSITION_HAS_INSTALL_REFERENCES_);
-                return S_FALSE;
-            }
-        }
-
-        std::string win_p = u16_to_utf8(target_path);
-        char *unix_p = tt_win_to_unix(win_p.c_str());
-        bool deleted = false;
-        if (unix_p) {
-            if (unlink(unix_p) == 0) {
-                deleted = true;
-                std::string p(unix_p);
-                size_t s1 = p.find_last_of('/');
-                if (s1 != std::string::npos) {
-                    std::string ver_dir = p.substr(0, s1);
-                    remove_dir_contents(ver_dir);
-                    rmdir(ver_dir.c_str());
-                    size_t s2 = ver_dir.find_last_of('/');
-                    if (s2 != std::string::npos) rmdir(ver_dir.substr(0, s2).c_str());
-                }
-            }
-            free(unix_p);
         }
         pthread_mutex_unlock(&g_fusion_lock);
+        for (auto *m : matches) m->Release();
 
-        if (pulDisposition) {
-            wr_u32(pulDisposition, deleted ? IASSEMBLYCACHE_UNINSTALL_DISPOSITION_UNINSTALLED_
-                                           : IASSEMBLYCACHE_UNINSTALL_DISPOSITION_ALREADY_UNINSTALLED_);
+        ULONG disp = IASSEMBLYCACHE_UNINSTALL_DISPOSITION_ALREADY_UNINSTALLED_;
+        HRESULT ret = S_FALSE;
+        if (any_uninstalled && !any_has_refs && !any_ref_not_found) {
+            disp = IASSEMBLYCACHE_UNINSTALL_DISPOSITION_UNINSTALLED_;
+            ret = S_OK;
+        } else if (any_has_refs) {
+            disp = IASSEMBLYCACHE_UNINSTALL_DISPOSITION_HAS_INSTALL_REFERENCES_;
+            ret = S_FALSE;
+        } else if (any_ref_not_found) {
+            disp = IASSEMBLYCACHE_UNINSTALL_DISPOSITION_REFERENCE_NOT_FOUND_;
+            ret = S_FALSE;
         }
-        return deleted ? S_OK : S_FALSE;
+        if (pulDisposition) wr_u32(pulDisposition, disp);
+        return ret;
     }
 
     HRESULT WINAPI QueryAssemblyInfo(DWORD dwFlags, const WCHAR *pszAssemblyName,
                                      ASSEMBLY_INFO_ *pAsmInfo) override
     {
         TT_TRACE("fusion: QueryAssemblyInfo(0x%x, %p, %p)\n", dwFlags, pszAssemblyName, pAsmInfo);
+        constexpr DWORD valid_query_flags = QUERYASMINFO_FLAG_VALIDATE_ | QUERYASMINFO_FLAG_GETSIZE_;
+        if (dwFlags & ~valid_query_flags) return E_INVALIDARG;
+
         ASSEMBLY_INFO_ info{};
         if (pAsmInfo) {
             if (!tt_mem_readable(pAsmInfo, sizeof(ASSEMBLY_INFO_)) ||
@@ -2338,35 +3160,41 @@ public:
         HRESULT hr = tt_CreateAssemblyNameObject(&query, pszAssemblyName, CANOF_PARSE_DISPLAY_NAME_, nullptr);
         if (hr_failed(hr)) return hr;
         auto *qimpl = AssemblyNameImpl::try_cast(query);
-        if (qimpl && qimpl->null_pubkey_token_) {
+        if (!qimpl) {
+            query->Release();
+            return HR_UNEXPECTED;
+        }
+        if (qimpl->null_pubkey_token_) {
             query->Release();
             return FUSION_E_PRIVATE_ASM_DISALLOWED_;
         }
-
-        pthread_mutex_lock(&g_fusion_lock);
         AssemblyNameImpl::Snapshot flt = qimpl->snapshot();
-        std::vector<AssemblyNameImpl *> matches;
-        collect_gac_assemblies(&flt, matches);
         query->Release();
 
-        if (matches.empty()) {
-            pthread_mutex_unlock(&g_fusion_lock);
-            return HR_FILE_NOT_FOUND;
-        }
-
-        std::u16string gac_path = matches[0]->gac_path_;
-        for (auto *m : matches) m->Release();
-
+        std::vector<AssemblyNameImpl *> matches;
+        std::u16string gac_path;
         uint64_t size_kb = 0;
-        if (pAsmInfo && (dwFlags & QUERYASMINFO_FLAG_GETSIZE_)) {
-            std::string wp = u16_to_utf8(gac_path);
-            if (char *up = tt_win_to_unix(wp.c_str())) {
-                size_kb = calc_dir_size_kb(up);
-                free(up);
+
+        pthread_mutex_lock(&g_fusion_lock);
+        collect_gac_assemblies(&flt, matches);
+        if (!matches.empty()) {
+            AssemblyNameImpl *best = matches[0];
+            for (size_t i = 1; i < matches.size(); i++) {
+                if (query_match_better(matches[i], best)) best = matches[i];
+            }
+            gac_path = best->gac_path_;
+            if (pAsmInfo && (dwFlags & QUERYASMINFO_FLAG_GETSIZE_)) {
+                std::string wp = u16_to_utf8(gac_path);
+                if (char *up = tt_win_to_unix(wp.c_str())) {
+                    size_kb = calc_dir_size_kb(up);
+                    free(up);
+                }
             }
         }
         pthread_mutex_unlock(&g_fusion_lock);
+        for (auto *m : matches) m->Release();
 
+        if (gac_path.empty()) return HR_FILE_NOT_FOUND;
         if (!pAsmInfo) return S_OK;
 
         info.dwAssemblyFlags = ASSEMBLYINFO_FLAG_INSTALLED_;
@@ -2416,8 +3244,11 @@ public:
     HRESULT WINAPI InstallAssembly(DWORD dwFlags, const WCHAR *pszManifestFilePath,
                                    const FUSION_INSTALL_REFERENCE_ *pRefData) override
     {
-        (void)dwFlags;
         TT_TRACE("fusion: InstallAssembly(0x%x, %p, %p)\n", dwFlags, pszManifestFilePath, pRefData);
+        constexpr DWORD valid_inst_flags = IASSEMBLYCACHE_INSTALL_FLAG_REFRESH_ |
+                                           IASSEMBLYCACHE_INSTALL_FLAG_FORCE_REFRESH_;
+        if (dwFlags & ~valid_inst_flags) return E_INVALIDARG;
+
         std::u16string path_u16;
         if (!pszManifestFilePath || !read_wstr_safe(pszManifestFilePath, path_u16) || path_u16.empty())
             return E_INVALIDARG;
@@ -2433,21 +3264,33 @@ public:
         size_t dot = win_src.find_last_of('.');
         if (dot == std::string::npos) return HR_INVALID_NAME;
         std::string ext = win_src.substr(dot);
-        if (strcasecmp(ext.c_str(), ".dll") != 0 && strcasecmp(ext.c_str(), ".exe") != 0)
-            return HR_INVALID_NAME;
+        std::string ext_lower;
+        if (strcasecmp(ext.c_str(), ".dll") == 0) ext_lower = ".dll";
+        else if (strcasecmp(ext.c_str(), ".exe") == 0) ext_lower = ".exe";
+        else return HR_INVALID_NAME;
 
         char *unix_src = tt_win_to_unix(win_src.c_str());
         if (!unix_src) return HR_FILE_NOT_FOUND;
-        struct stat st;
-        if (stat(unix_src, &st) != 0 || !S_ISREG(st.st_mode)) {
+
+        int main_src_fd = open(unix_src, O_RDONLY | O_CLOEXEC);
+        struct stat main_src_st{};
+        if (main_src_fd < 0 || fstat(main_src_fd, &main_src_st) != 0 || !S_ISREG(main_src_st.st_mode)) {
+            if (main_src_fd >= 0) close(main_src_fd);
             free(unix_src);
             return HR_FILE_NOT_FOUND;
         }
 
         ParsedAssemblyMeta meta;
-        HRESULT hr = parse_clr_assembly_file(unix_src, meta);
-        if (hr_failed(hr)) { free(unix_src); return hr; }
-        if (!meta.has_pubkey) { free(unix_src); return FUSION_E_PRIVATE_ASM_DISALLOWED_; }
+        HRESULT hr = parse_clr_assembly_fd(main_src_fd, meta);
+        if (hr_failed(hr)) { close(main_src_fd); free(unix_src); return hr; }
+        if (!meta.has_pubkey) { close(main_src_fd); free(unix_src); return FUSION_E_PRIVATE_ASM_DISALLOWED_; }
+
+        std::string main_target = meta.name + ext_lower;
+        if (!is_safe_path_component(main_target)) {
+            close(main_src_fd);
+            free(unix_src);
+            return FUSION_E_INVALID_NAME_;
+        }
 
         bool is_v4 = (strncmp(meta.clr_version.c_str(), "v4.", 3) == 0);
         std::string gac_root = get_windir_utf8() + (is_v4 ? "\\Microsoft.NET\\assembly\\GAC" : "\\assembly\\GAC");
@@ -2455,8 +3298,13 @@ public:
         case peMSIL_:  gac_root += "_MSIL"; break;
         case peI386_:  gac_root += "_32";   break;
         case peAMD64_: gac_root += "_64";   break;
-        case peNone_:  break;
-        default:       free(unix_src); return COR_E_ASSEMBLYEXPECTED_;
+        case peNone_:
+            if (is_v4) { close(main_src_fd); free(unix_src); return COR_E_ASSEMBLYEXPECTED_; }
+            break;
+        default:
+            close(main_src_fd);
+            free(unix_src);
+            return COR_E_ASSEMBLYEXPECTED_;
         }
 
         char ver_buf[64];
@@ -2464,43 +3312,204 @@ public:
                  meta.version[0], meta.version[1], meta.version[2], meta.version[3]);
         std::string tok_str = u16_to_utf8(bytes_to_hex16(meta.pubkey_token, 8));
         std::string subdir = (is_v4 ? "v4.0_" : "") + std::string(ver_buf) + "_" + meta.culture + "_" + tok_str;
-        std::string dst_dir_win = gac_root + "\\" + meta.name + "\\" + subdir;
+        if (!is_safe_path_component(subdir)) {
+            close(main_src_fd);
+            free(unix_src);
+            return FUSION_E_INVALID_NAME_;
+        }
+
+        std::string src_unix_str(unix_src);
+        free(unix_src);
+        size_t sslash = src_unix_str.find_last_of('/');
+        std::string src_dir = (sslash != std::string::npos) ? src_unix_str.substr(0, sslash) : ".";
+        if (src_dir.empty()) src_dir = "/";
+
+        AsmIdentity asm_id;
+        asm_id.name = utf8_to_u16(meta.name);
+        memcpy(asm_id.version, meta.version, sizeof asm_id.version);
+        asm_id.culture = utf8_to_u16(meta.culture);
+        memcpy(asm_id.pubkey_token, meta.pubkey_token, 8);
+        asm_id.pekind = meta.arch;
 
         pthread_mutex_lock(&g_fusion_lock);
-        char *dst_dir_unix = tt_win_to_unix(dst_dir_win.c_str());
-        if (!dst_dir_unix || !mkdir_p_unix(dst_dir_unix)) {
-            free(dst_dir_unix);
-            free(unix_src);
+
+        char *gac_root_unix = tt_win_to_unix(gac_root.c_str());
+        if (!gac_root_unix || !mkdir_p_unix(gac_root_unix)) {
+            free(gac_root_unix);
+            close(main_src_fd);
+            pthread_mutex_unlock(&g_fusion_lock);
+            return E_FAIL;
+        }
+        int gac_root_fd = open(gac_root_unix, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        free(gac_root_unix);
+        if (gac_root_fd < 0) {
+            close(main_src_fd);
             pthread_mutex_unlock(&g_fusion_lock);
             return E_FAIL;
         }
 
-        std::string src_unix_str(unix_src);
-        size_t sslash = src_unix_str.find_last_of('/');
-        std::string src_dir = (sslash != std::string::npos) ? src_unix_str.substr(0, sslash + 1) : "";
-        std::string src_file = (sslash != std::string::npos) ? src_unix_str.substr(sslash + 1) : src_unix_str;
-        std::string dst_file = std::string(dst_dir_unix) + "/" + src_file;
+        std::string actual_asm_dir, actual_ver_dir;
+        bool created_asm_dir = false, created_ver_dir = false;
+        int asm_dir_fd = ensure_child_dir_ci(gac_root_fd, meta.name, actual_asm_dir, created_asm_dir);
+        int ver_dir_fd = (asm_dir_fd >= 0)
+            ? ensure_child_dir_ci(asm_dir_fd, subdir, actual_ver_dir, created_ver_dir) : -1;
 
-        bool ok = copy_unix_file(src_unix_str, dst_file);
-        for (size_t i = 0; ok && i < meta.external_files.size(); i++) {
-            ok = copy_unix_file(src_dir + meta.external_files[i],
-                                std::string(dst_dir_unix) + "/" + meta.external_files[i]);
+        auto cleanup_dirs = [&]() {
+            if (ver_dir_fd >= 0) { close(ver_dir_fd); ver_dir_fd = -1; }
+            if (created_ver_dir && asm_dir_fd >= 0)
+                unlinkat(asm_dir_fd, actual_ver_dir.c_str(), AT_REMOVEDIR);
+            if (asm_dir_fd >= 0) { close(asm_dir_fd); asm_dir_fd = -1; }
+            if (created_asm_dir && gac_root_fd >= 0)
+                unlinkat(gac_root_fd, actual_asm_dir.c_str(), AT_REMOVEDIR);
+            if (gac_root_fd >= 0) { close(gac_root_fd); gac_root_fd = -1; }
+        };
+
+        if (ver_dir_fd < 0) {
+            cleanup_dirs();
+            close(main_src_fd);
+            pthread_mutex_unlock(&g_fusion_lock);
+            return E_FAIL;
         }
 
-        if (ok && has_ref) {
-            ref.asm_key = utf8_to_u16(meta.name);
-            bool dup = false;
-            for (const auto &r : install_refs()) {
-                if (u16_icmp(r.asm_key, ref.asm_key) == 0 && r.scheme == ref.scheme &&
-                    u16_icmp(r.identifier, ref.identifier) == 0) { dup = true; break; }
+        /* Check if target already exists; honor dwFlags == 0 (no overwrite, still record ref). */
+        std::string existing_main;
+        bool main_exists = find_entry_ci(ver_dir_fd, main_target, existing_main);
+        struct stat existing_main_st{};
+        if (main_exists) {
+            if (fstatat(ver_dir_fd, existing_main.c_str(), &existing_main_st, AT_SYMLINK_NOFOLLOW) != 0 ||
+                !S_ISREG(existing_main_st.st_mode)) {
+                cleanup_dirs();
+                close(main_src_fd);
+                pthread_mutex_unlock(&g_fusion_lock);
+                return E_FAIL;
             }
-            if (!dup) install_refs().push_back(std::move(ref));
+            if (dwFlags == 0) {
+                if (has_ref) reg_add_install_ref_locked(asm_id, ref);
+                close(ver_dir_fd);
+                close(asm_dir_fd);
+                close(gac_root_fd);
+                close(main_src_fd);
+                pthread_mutex_unlock(&g_fusion_lock);
+                return S_OK;
+            }
         }
 
-        free(dst_dir_unix);
-        free(unix_src);
+        struct StagedFile {
+            std::string tmp_name;
+            std::string final_name;
+            std::string existing_ci;
+        };
+        std::vector<StagedFile> staged;
+        uint64_t seq = ++g_tmp_seq;
+        pid_t pid = getpid();
+        HRESULT fail_hr = S_OK;
+
+        auto stage_one = [&](int in_fd, const struct stat &in_st, const std::string &target_name,
+                             size_t idx) -> HRESULT {
+            std::string exist_ci;
+            bool exists = find_entry_ci(ver_dir_fd, target_name, exist_ci);
+            if (exists) {
+                struct stat dst_st{};
+                if (fstatat(ver_dir_fd, exist_ci.c_str(), &dst_st, AT_SYMLINK_NOFOLLOW) != 0 ||
+                    !S_ISREG(dst_st.st_mode))
+                    return E_FAIL;
+                /* Same inode: never truncate or overwrite self. */
+                if (in_st.st_dev == dst_st.st_dev && in_st.st_ino == dst_st.st_ino)
+                    return S_OK;
+                /* REFRESH (without FORCE_REFRESH): skip if target is byte-identical. */
+                if (dwFlags == IASSEMBLYCACHE_INSTALL_FLAG_REFRESH_) {
+                    int dst_fd = openat(ver_dir_fd, exist_ci.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                    if (dst_fd >= 0) {
+                        bool same = files_equal_fd(in_fd, dst_fd);
+                        close(dst_fd);
+                        if (same) return S_OK;
+                    }
+                }
+            }
+            char tbuf[96];
+            snprintf(tbuf, sizeof tbuf, ".fusion_%d_%llu_%zu.tmp",
+                     (int)pid, (unsigned long long)seq, idx);
+            std::string tmp_name(tbuf);
+            if (!copy_fd_to_temp_in_dir(in_fd, ver_dir_fd, tmp_name))
+                return E_FAIL;
+            staged.push_back({ std::move(tmp_name), target_name, exists ? exist_ci : std::string() });
+            return S_OK;
+        };
+
+        fail_hr = stage_one(main_src_fd, main_src_st, main_target, 0);
+        close(main_src_fd);
+        main_src_fd = -1;
+
+        if (hr_ok(fail_hr) && !meta.external_files.empty()) {
+            int src_dir_fd = open(src_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (src_dir_fd < 0) {
+                fail_hr = HR_FILE_NOT_FOUND;
+            } else {
+                for (size_t i = 0; hr_ok(fail_hr) && i < meta.external_files.size(); i++) {
+                    std::string actual_ext;
+                    if (!find_entry_ci(src_dir_fd, meta.external_files[i], actual_ext)) {
+                        fail_hr = HR_FILE_NOT_FOUND;
+                        break;
+                    }
+                    /* Open strictly inside src_dir_fd with O_NOFOLLOW to prevent symlink escape. */
+                    int ext_fd = openat(src_dir_fd, actual_ext.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+                    if (ext_fd < 0) {
+                        fail_hr = (errno == ELOOP) ? FUSION_E_INVALID_NAME_ : HR_FILE_NOT_FOUND;
+                        break;
+                    }
+                    struct stat ext_st{};
+                    if (fstat(ext_fd, &ext_st) != 0 || !S_ISREG(ext_st.st_mode)) {
+                        close(ext_fd);
+                        fail_hr = FUSION_E_INVALID_NAME_;
+                        break;
+                    }
+                    fail_hr = stage_one(ext_fd, ext_st, meta.external_files[i], i + 1);
+                    close(ext_fd);
+                }
+                close(src_dir_fd);
+            }
+        }
+
+        if (hr_failed(fail_hr)) {
+            for (const auto &sf : staged)
+                unlinkat(ver_dir_fd, sf.tmp_name.c_str(), 0);
+            cleanup_dirs();
+            pthread_mutex_unlock(&g_fusion_lock);
+            return fail_hr;
+        }
+
+        /* Commit all staged temp files atomically into ver_dir_fd. */
+        size_t committed = 0;
+        for (; committed < staged.size(); committed++) {
+            const auto &sf = staged[committed];
+            if (renameat(ver_dir_fd, sf.tmp_name.c_str(), ver_dir_fd, sf.final_name.c_str()) != 0) {
+                fail_hr = E_FAIL;
+                break;
+            }
+            if (!sf.existing_ci.empty() && sf.existing_ci != sf.final_name)
+                unlinkat(ver_dir_fd, sf.existing_ci.c_str(), 0);
+        }
+
+        if (hr_failed(fail_hr)) {
+            for (size_t i = committed; i < staged.size(); i++)
+                unlinkat(ver_dir_fd, staged[i].tmp_name.c_str(), 0);
+            if (created_ver_dir) {
+                for (size_t i = 0; i < committed; i++)
+                    unlinkat(ver_dir_fd, staged[i].final_name.c_str(), 0);
+            }
+            cleanup_dirs();
+            pthread_mutex_unlock(&g_fusion_lock);
+            return fail_hr;
+        }
+
+        if (has_ref)
+            reg_add_install_ref_locked(asm_id, ref);
+
+        close(ver_dir_fd);
+        close(asm_dir_fd);
+        close(gac_root_fd);
         pthread_mutex_unlock(&g_fusion_lock);
-        return ok ? S_OK : E_FAIL;
+        return S_OK;
     }
 };
 
@@ -2601,20 +3610,12 @@ static WINAPI HRESULT tt_CreateInstallReferenceEnum(IInstallReferenceEnum_ **ppR
     if (!pName || !tt_mem_readable(pName, sizeof(void *))) return E_INVALIDARG;
     if (dwFlags != 0 || pvReserved != nullptr) return E_INVALIDARG;
 
-    /* Extract simple assembly name (if available) to match stored install references. */
-    std::u16string key;
-    WCHAR namebuf[260] = {};
-    DWORD cch = 260;
-    if (pName->GetName(&cch, namebuf) == S_OK && cch > 1) {
-        read_wstr_safe(namebuf, key, 260);
-    }
+    AssemblyNameImpl::Snapshot flt;
+    if (!AssemblyNameImpl::snapshot_from_com(pName, flt)) return E_INVALIDARG;
 
     std::vector<StoredInstallRef> matched;
     pthread_mutex_lock(&g_fusion_lock);
-    for (const auto &r : install_refs()) {
-        if (!key.empty() && u16_icmp(r.asm_key, key) == 0)
-            matched.push_back(r);
-    }
+    reg_query_refs_matching_locked(flt, matched);
     pthread_mutex_unlock(&g_fusion_lock);
 
     auto *en = new (std::nothrow) InstallReferenceEnumImpl(std::move(matched));
@@ -2635,16 +3636,145 @@ static WINAPI HRESULT tt_CreateApplicationContext(IAssemblyName_ *pName, IApplic
     return S_OK;
 }
 
+static WINAPI HRESULT tt_CompareAssemblyIdentity(const WCHAR *pwzAssemblyIdentity1, BOOL fUnified1,
+                                                 const WCHAR *pwzAssemblyIdentity2, BOOL fUnified2,
+                                                 BOOL *pfEquivalent, DWORD *pResult)
+{
+    TT_TRACE("fusion: CompareAssemblyIdentity(%p, %d, %p, %d, %p, %p)\n",
+             pwzAssemblyIdentity1, fUnified1, pwzAssemblyIdentity2, fUnified2, pfEquivalent, pResult);
+    if (!pfEquivalent || !tt_mem_writable(pfEquivalent, sizeof(BOOL))) return E_INVALIDARG;
+    if (!pResult || !tt_mem_writable(pResult, sizeof(DWORD))) return E_INVALIDARG;
+    wr_u32(pfEquivalent, 0);
+    wr_u32(pResult, ACR_Unknown_);
+
+    std::u16string s1, s2;
+    if (!pwzAssemblyIdentity1 || !read_wstr_safe(pwzAssemblyIdentity1, s1) || s1.empty()) return E_INVALIDARG;
+    if (!pwzAssemblyIdentity2 || !read_wstr_safe(pwzAssemblyIdentity2, s2) || s2.empty()) return E_INVALIDARG;
+
+    AssemblyNameImpl a1, a2;
+    HRESULT hr = a1.parse_display_name(s1);
+    if (hr_failed(hr)) return hr;
+    hr = a2.parse_display_name(s2);
+    if (hr_failed(hr)) return hr;
+
+    bool full1 = (a1.ver_mask_ == 0x0F) && a1.has_culture_ && (a1.has_pubkey_token_ || a1.null_pubkey_token_);
+    bool full2 = (a2.ver_mask_ == 0x0F) && a2.has_culture_ && (a2.has_pubkey_token_ || a2.null_pubkey_token_);
+    bool partial = !(full1 && full2);
+
+    if (u16_icmp(a1.name_, a2.name_) != 0) {
+        wr_u32(pResult, ACR_NonEquivalent_);
+        return S_OK;
+    }
+    if (a1.has_culture_ && a2.has_culture_ && u16_icmp(a1.culture_, a2.culture_) != 0) {
+        wr_u32(pResult, ACR_NonEquivalent_);
+        return S_OK;
+    }
+    if (a1.pekind_ != peNone_ && a2.pekind_ != peNone_ && a1.pekind_ != a2.pekind_) {
+        wr_u32(pResult, ACR_NonEquivalent_);
+        return S_OK;
+    }
+
+    bool strong1 = a1.has_pubkey_token_;
+    bool strong2 = a2.has_pubkey_token_;
+    if (strong1 && strong2) {
+        if (memcmp(a1.pubkey_token_, a2.pubkey_token_, 8) != 0) {
+            wr_u32(pResult, ACR_NonEquivalent_);
+            return S_OK;
+        }
+    } else if ((strong1 && a2.null_pubkey_token_) || (strong2 && a1.null_pubkey_token_) ||
+               (!partial && strong1 != strong2)) {
+        wr_u32(pResult, ACR_NonEquivalent_);
+        return S_OK;
+    }
+
+    bool weak = !strong1 && !strong2;
+    if (weak) {
+        wr_u32(pfEquivalent, 1);
+        wr_u32(pResult, partial ? ACR_EquivalentPartialWeakNamed_ : ACR_EquivalentWeakNamed_);
+        return S_OK;
+    }
+
+    bool ver_match = true;
+    for (int i = 0; i < 4; i++) {
+        uint8_t bit = (uint8_t)(1u << i);
+        if ((a1.ver_mask_ & bit) && (a2.ver_mask_ & bit) && a1.version_[i] != a2.version_[i]) {
+            ver_match = false;
+            break;
+        }
+    }
+    if (ver_match) {
+        wr_u32(pfEquivalent, 1);
+        wr_u32(pResult, partial ? ACR_EquivalentPartialMatch_ : ACR_EquivalentFullMatch_);
+    } else if (fUnified1 || fUnified2) {
+        wr_u32(pfEquivalent, 1);
+        wr_u32(pResult, partial ? ACR_EquivalentPartialUnified_ : ACR_EquivalentUnified_);
+    } else {
+        wr_u32(pfEquivalent, 0);
+        wr_u32(pResult, partial ? ACR_NonEquivalentPartialVersion_ : ACR_NonEquivalentVersion_);
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_GetAssemblyIdentityFromFile(const WCHAR *pwzFilePath, const GUID *riid,
+                                                     tt::IUnknown **ppIdentity)
+{
+    TT_TRACE("fusion: GetAssemblyIdentityFromFile(%p, %p, %p)\n", pwzFilePath, riid, ppIdentity);
+    if (!ppIdentity || !tt_mem_writable(ppIdentity, sizeof(void *))) return E_INVALIDARG;
+    wr_ptr(ppIdentity, nullptr);
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+
+    std::u16string path_u16;
+    if (!pwzFilePath || !read_wstr_safe(pwzFilePath, path_u16) || path_u16.empty())
+        return E_INVALIDARG;
+
+    GUID want;
+    memcpy(&want, riid, sizeof want);
+    if (!(want == IID_IUnknown || want == IID_IAssemblyName_))
+        return E_NOINTERFACE;
+
+    std::string win_p = u16_to_utf8(path_u16);
+    char *unix_p = tt_win_to_unix(win_p.c_str());
+    if (!unix_p) return HR_FILE_NOT_FOUND;
+
+    ParsedAssemblyMeta meta;
+    HRESULT hr = parse_clr_assembly_file(unix_p, meta);
+    free(unix_p);
+    if (hr_failed(hr)) return hr;
+
+    auto *obj = new (std::nothrow) AssemblyNameImpl();
+    if (!obj) return E_OUTOFMEMORY;
+    obj->has_name_ = true;
+    obj->name_ = utf8_to_u16(meta.name);
+    memcpy(obj->version_, meta.version, sizeof obj->version_);
+    obj->ver_mask_ = 0x0F;
+    obj->has_culture_ = true;
+    obj->culture_ = utf8_to_u16(meta.culture);
+    if (meta.has_pubkey) {
+        memcpy(obj->pubkey_token_, meta.pubkey_token, 8);
+        obj->has_pubkey_token_ = true;
+    } else {
+        obj->null_pubkey_token_ = true;
+    }
+    obj->pekind_ = meta.arch;
+    if (const char16_t *cn = pekind_canonical_name(meta.arch)) obj->procarch_ = cn;
+    obj->finalized_ = true;
+
+    wr_ptr(ppIdentity, static_cast<tt::IUnknown *>(obj));
+    return S_OK;
+}
+
 } // namespace
 
 TT_EXPORTS("fusion", fusion,
     TT_X(CopyPDBs),
     TT_X(ClearDownloadCache),
+    TT_X(CompareAssemblyIdentity),
     TT_X(CreateApplicationContext),
     TT_X(CreateAssemblyCache),
     TT_X(CreateAssemblyEnum),
     TT_X(CreateAssemblyNameObject),
     TT_X(CreateInstallReferenceEnum),
+    TT_X(GetAssemblyIdentityFromFile),
     TT_X(GetCachePath),
     TT_X(InitializeFusion),
 )
