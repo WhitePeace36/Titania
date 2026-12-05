@@ -1387,6 +1387,77 @@ static void test_param_iid(void)
     CHECK_HR(get(2, it_str, NULL, &g, NULL), E_INVALIDARG);
 }
 
+typedef struct { IUnknown iface; LONG refs; } test_spy;
+static HRESULT WINAPI spy_qi(IUnknown *u, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown)) { *out = u; IUnknown_AddRef(u); return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI spy_addref(IUnknown *u) { return InterlockedIncrement(&((test_spy *)u)->refs); }
+static ULONG WINAPI spy_release(IUnknown *u) { return InterlockedDecrement(&((test_spy *)u)->refs); }
+static const IUnknownVtbl spy_vt = { spy_qi, spy_addref, spy_release };
+
+static void test_malloc_and_spy(void)
+{
+    /* IMalloc from CoGetMalloc and SHGetMalloc must actually allocate memory (bug: looked up CoTaskMemAlloc in kernel32) */
+    IMalloc *cm = NULL, *sm = NULL;
+    CHECK_HR(CoGetMalloc(1, &cm), S_OK);
+    CHECK(cm != NULL);
+    if (cm) {
+        void *p = IMalloc_Alloc(cm, 64);
+        CHECK(p != NULL);
+        if (p) {
+            memset(p, 0x5A, 64);
+            void *q = IMalloc_Realloc(cm, p, 128);
+            CHECK(q != NULL && ((unsigned char *)q)[0] == 0x5A && ((unsigned char *)q)[63] == 0x5A);
+            IMalloc_Free(cm, q ? q : p);
+        }
+        IMalloc_Release(cm);
+    }
+    HMODULE sh32 = LoadLibraryA("shell32.dll");
+    HRESULT (WINAPI *pSHGetMalloc)(IMalloc **) = sh32 ? (void *)GetProcAddress(sh32, "SHGetMalloc") : NULL;
+    CHECK(pSHGetMalloc != NULL);
+    if (pSHGetMalloc) {
+        CHECK_HR(pSHGetMalloc(&sm), S_OK);
+        CHECK(sm != NULL);
+        if (sm) {
+            void *p = IMalloc_Alloc(sm, 64);
+            CHECK(p != NULL);
+            if (p) {
+                memset(p, 0x3C, 64);
+                void *q = IMalloc_Realloc(sm, p, 128);
+                CHECK(q != NULL && ((unsigned char *)q)[0] == 0x3C && ((unsigned char *)q)[63] == 0x3C);
+                IMalloc_Free(sm, q ? q : p);
+            }
+            IMalloc_Release(sm);
+        }
+    }
+
+    /* CoRegisterInitializeSpy / CoRevokeInitializeSpy must use a real cookie table and reject forged cookies */
+    HMODULE ole = GetModuleHandleA("ole32.dll");
+    HRESULT (WINAPI *pRegSpy)(IUnknown *, ULARGE_INTEGER *) = ole ? (void *)GetProcAddress(ole, "CoRegisterInitializeSpy") : NULL;
+    HRESULT (WINAPI *pRevSpy)(ULARGE_INTEGER) = ole ? (void *)GetProcAddress(ole, "CoRevokeInitializeSpy") : NULL;
+    CHECK(pRegSpy && pRevSpy);
+    if (pRegSpy && pRevSpy) {
+        test_spy spy = { { (IUnknownVtbl *)&spy_vt }, 1 };
+        ULARGE_INTEGER cookie = { 0 }, bad = { 0 };
+        CHECK_HR(pRegSpy(&spy.iface, &cookie), S_OK);
+        CHECK(cookie.QuadPart != 0 && spy.refs == 2);
+        bad.QuadPart = 0;
+        CHECK_HR(pRevSpy(bad), E_INVALIDARG);
+        bad.QuadPart = 0x123456789ABCDEF0ULL;
+        CHECK_HR(pRevSpy(bad), E_INVALIDARG);
+        bad.QuadPart = 0xFFFF0000ULL;
+        CHECK_HR(pRevSpy(bad), E_INVALIDARG);
+        CHECK(spy.refs == 2);
+        CHECK_HR(pRevSpy(cookie), S_OK);
+        CHECK(spy.refs == 1);
+        /* double revoke must fail cleanly without double-releasing */
+        CHECK_HR(pRevSpy(cookie), E_INVALIDARG);
+        CHECK(spy.refs == 1);
+    }
+}
+
 int main(void)
 {
     DWORD c;
@@ -1401,6 +1472,7 @@ int main(void)
     test_bind_ctx();
     test_rot();
     test_server_helpers();
+    test_malloc_and_spy();
     CoUninitialize();
     test_ole_document_helpers();
     test_ole_duplicate_data();

@@ -382,6 +382,11 @@ static int test_acp(UINT want_acp, UINT want_oem)
         CHECK(!IsDBCSLeadByte(0x82));
     } else if (want_acp == 65001) {
         CHECK(MultiByteToWideChar(CP_ACP, 0, "\xe2\x82\xac", 3, w, 8) == 1 && w[0] == 0x20ac);
+        /* regression: GetStringTypeA under UTF-8 ACP must decode multibyte UTF-8 and write 1 WORD per character */
+        WORD ty[4] = { 0xBEEF, 0xBEEF, 0xBEEF, 0xBEEF };
+        CHECK(GetStringTypeA(LOCALE_USER_DEFAULT, CT_CTYPE1, "\xc3\xa9" "1", 3, ty) &&
+              (ty[0] & C1_LOWER) && (ty[0] & C1_ALPHA) && (ty[1] & C1_DIGIT) &&
+              ty[2] == 0xBEEF && ty[3] == 0xBEEF);
     }
     if (want_oem == 866) CHECK(MultiByteToWideChar(CP_OEMCP, 0, "\xa0", 1, w, 8) == 1 && w[0] == 0x430);
     /* the console code pages: valid code pages only */

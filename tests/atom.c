@@ -192,6 +192,21 @@ static void test_ntdll(void)
     CHECK(pRtlQueryAtomInAtomTable(t, a, NULL, NULL, name, &len) == 0 && len == 4 && !wcscmp(name, L"Al"));
     len = 0;
     CHECK(pRtlQueryAtomInAtomTable(t, a, NULL, NULL, name, &len) == ST_BUFFER_TOO_SMALL && len == 10);
+    /* regression: *len < sizeof(WCHAR) must not underflow (*len - 2) or write caller memory; *len == 3 writes only 2-byte NUL */
+    {
+        unsigned char guard[16];
+        memset(guard, 0xA5, sizeof guard);
+        len = 1;
+        CHECK(pRtlQueryAtomInAtomTable(t, a, NULL, NULL, (WCHAR *)guard, &len) == ST_BUFFER_TOO_SMALL && len == 10);
+        int intact = 1;
+        for (size_t i = 0; i < sizeof guard; i++) if (guard[i] != 0xA5) intact = 0;
+        CHECK(intact);
+        len = 3;
+        CHECK(pRtlQueryAtomInAtomTable(t, a, NULL, NULL, (WCHAR *)guard, &len) == 0 && len == 0 && guard[0] == 0 && guard[1] == 0);
+        intact = 1;
+        for (size_t i = 2; i < sizeof guard; i++) if (guard[i] != 0xA5) intact = 0;
+        CHECK(intact);
+    }
     CHECK(pRtlQueryAtomInAtomTable(t, 0, NULL, NULL, NULL, NULL) == ST_INVALID_PARAMETER);
     CHECK(pRtlQueryAtomInAtomTable(t, 0xC999, NULL, NULL, NULL, NULL) == ST_INVALID_HANDLE);
     /* pinned atoms are not deleted, and survive emptying the table unless asked */

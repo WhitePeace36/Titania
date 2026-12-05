@@ -433,6 +433,47 @@ static void test_rtl_find_message(void)
     }
 }
 
+static void test_audit_regressions(void)
+{
+    char out[256];
+    WCHAR wout[256];
+    /* floating-point formats: on i386 a double occupies two 32-bit slots */
+    CHECK(fmt(S, "%1!.2f!", 0, 0, out, sizeof out, 3.14159) == 4 && IS("3.14"));
+    CHECK(fmt(S, "%1!.3g!", 0, 0, out, sizeof out, 12.5) == 4 && IS("12.5"));
+    CHECK(fmtw(S, L"%1!.2f!", 0, 0, wout, 256, 2.5) == 4 && !wcscmp(wout, L"2.50"));
+    {
+        double d = 6.25;
+#ifdef _WIN64
+        ULONG_PTR a[2];
+        memcpy(&a[0], &d, sizeof d);
+        a[1] = 42;
+        CHECK(FormatMessageA(S | FORMAT_MESSAGE_ARGUMENT_ARRAY, "%1!.2f! %2!d!", 0, 0, out, sizeof out, (va_list *)a) == 7 && IS("6.25 42"));
+#else
+        ULONG_PTR a[3];
+        memcpy(&a[0], &d, sizeof d);
+        a[2] = 42;
+        CHECK(FormatMessageA(S | FORMAT_MESSAGE_ARGUMENT_ARRAY, "%1!.2f! %3!d!", 0, 0, out, sizeof out, (va_list *)a) == 7 && IS("6.25 42"));
+#endif
+    }
+    /* va != NULL with *va == NULL must not crash when an insert is referenced */
+    {
+        va_list null_ap;
+        memset(&null_ap, 0, sizeof null_ap);
+        SetLastError(0xdeadbeef);
+        CHECK(FormatMessageA(S, "%1", 0, 0, out, sizeof out, &null_ap) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
+    /* NULL output buffer with non-zero size (without ALLOCATE_BUFFER) must fail cleanly */
+    SetLastError(0xdeadbeef);
+    CHECK(FormatMessageA(S | FORMAT_MESSAGE_IGNORE_INSERTS, "hello", 0, 0, NULL, 64, NULL) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(FormatMessageW(S | FORMAT_MESSAGE_IGNORE_INSERTS, L"hello", 0, 0, NULL, 64, NULL) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* excessive flag repetition must not overflow the internal printf format buffer */
+    SetLastError(0xdeadbeef);
+    CHECK(fmt(S, "%1!--------------------d!", 0, 0, out, sizeof out, 7) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* repeated valid flags within cap are deduplicated and still format properly */
+    CHECK(fmt(S, "%1!---4d!", 0, 0, out, sizeof out, 7) == 4 && IS("7   "));
+}
+
 int main(void)
 {
     test_strings();
@@ -441,6 +482,7 @@ int main(void)
     test_system();
     test_module_table();
     test_rtl_find_message();
+    test_audit_regressions();
     printf("%s\n", fails ? "FORMATMSG FAIL" : "FORMATMSG OK");
     return fails != 0;
 }

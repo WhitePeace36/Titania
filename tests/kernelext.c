@@ -565,6 +565,14 @@ static void test_nls(void)
         WORD ty[4];
         CHECK(GetStringTypeA(0x409, CT_CTYPE1, "a1 ", 3, ty) && (ty[0] & C1_ALPHA) && (ty[1] & C1_DIGIT) && (ty[2] & C1_SPACE));
         CHECK(GetStringTypeExA(0x409, CT_CTYPE1, "\xe9\x80", 2, ty) && (ty[0] & C1_ALPHA) && (ty[0] & C1_LOWER) && !(ty[1] & C1_ALPHA));   /* 1252: e acute, euro sign */
+        /* regression: DBCS GetStringTypeExA converts via LCID codepage and writes 1 WORD per character, not per byte */
+        {
+            WORD ty2[4] = { 0xBEEF, 0xBEEF, 0xBEEF, 0xBEEF };
+            /* cp932 (0x0411): 0x82 0xA0 = U+3042 (Hiragana A), 'A' = U+0041 -> 2 characters, 2 WORDs */
+            CHECK(GetStringTypeExA(0x0411, CT_CTYPE1, "\x82\xa0" "A", 3, ty2) &&
+                  (ty2[0] & C1_ALPHA) && (ty2[1] & C1_UPPER) && (ty2[1] & C1_ALPHA) &&
+                  ty2[2] == 0xBEEF && ty2[3] == 0xBEEF);
+        }
         /* regression: non-ASCII letters had no C1_ALPHA/C1_LOWER (iswalpha in the C locale) and CT_CTYPE2/3 returned zeros */
         CHECK(GetStringTypeW(CT_CTYPE1, L"\x00e9\x00c9\x0661 \t", 5, ty) && ty[0] == (C1_LOWER | C1_ALPHA | C1_DEFINED) && ty[1] == (C1_UPPER | C1_ALPHA | C1_DEFINED)
               && (ty[2] & C1_DIGIT) && ty[3] == (C1_SPACE | C1_BLANK | C1_DEFINED) && ty[4] == (C1_CNTRL | C1_SPACE | C1_BLANK | C1_DEFINED));

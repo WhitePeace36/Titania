@@ -1561,8 +1561,18 @@ static UINT DIAMONDAPI fdi_read(INT_PTR h, void *b, UINT n)
 }
 static unsigned fdi_sums[64];   /* FNV-1a of what each file got */
 static unsigned fnv(unsigned h, const void *b, UINT n) { const unsigned char *p = b; while (n--) { h ^= *p++; h *= 16777619u; } return h; }
-static UINT DIAMONDAPI fdi_write(INT_PTR h, void *b, UINT n) { if (h >= 1000) { fdi_sizes[h - 1000] += n; fdi_sums[h - 1000] = fnv(fdi_sums[h - 1000], b, n); return n; } return (UINT)_write((int)h, b, n); }
-static int DIAMONDAPI fdi_close(INT_PTR h) { return h >= 1000 ? 0 : _close((int)h); }
+static int fdi_fail_write, fdi_abort_closed;
+static UINT DIAMONDAPI fdi_write(INT_PTR h, void *b, UINT n)
+{
+    if (fdi_fail_write && h >= 1000 && h != 2000) return (UINT)-1;
+    if (h >= 1000) { fdi_sizes[h - 1000] += n; fdi_sums[h - 1000] = fnv(fdi_sums[h - 1000], b, n); return n; }
+    return (UINT)_write((int)h, b, n);
+}
+static int DIAMONDAPI fdi_close(INT_PTR h)
+{
+    if (h >= 1000 && h != 2000) { fdi_abort_closed++; return 0; }
+    return h >= 1000 ? 0 : _close((int)h);
+}
 static LONG DIAMONDAPI fdi_seek(INT_PTR h, LONG d, int t)
 {
     if (h != 2000) return _lseek((int)h, d, t);
@@ -1648,6 +1658,72 @@ static void test_fdi(void)
             if (memcab_bad) printf("memcab cut %ld: %d of %d reads at the end\n", (long)cuts[k], memcab_bad, memcab_reads);
             CHECK(memcab_bad == (cuts[k] ? 0 : 2));   /* empty: the header read finds the end (Windows reads it there too) */
         }
+    }
+    /* regression: LZX odd-length uncompressed block ending at exact 32 KiB frame boundary must not
+     * consume byte 0 of the following frame */
+    {
+        static BYTE lzx_cab[36 + 8 + 24 + 8 + 32802 + 8 + 32];
+        static BYTE expected[32768 + 16];
+        memset(lzx_cab, 0, sizeof lzx_cab);
+        expected[0] = 'A';
+        for (int i = 0; i < 32767; i++) expected[1 + i] = (BYTE)((i * 7 + 3) & 0xFF);
+        memcpy(expected + 32768, "FRAME2_BOUNDARY!", 16);
+        DWORD total_sz = (DWORD)sizeof lzx_cab;
+        /* CFHEADER */
+        memcpy(lzx_cab, "MSCF", 4);
+        memcpy(lzx_cab + 8, &total_sz, 4);
+        DWORD coff_files = 36 + 8; memcpy(lzx_cab + 16, &coff_files, 4);
+        lzx_cab[24] = 3; lzx_cab[25] = 1; /* version 1.3 */
+        *(WORD *)(lzx_cab + 26) = 1; /* cFolders */
+        *(WORD *)(lzx_cab + 28) = 1; /* cFiles */
+        *(WORD *)(lzx_cab + 32) = 1; /* setID */
+        /* CFFOLDER at 36 */
+        DWORD coff_data = 36 + 8 + 24; memcpy(lzx_cab + 36, &coff_data, 4);
+        *(WORD *)(lzx_cab + 40) = 2;      /* cCFData */
+        *(WORD *)(lzx_cab + 42) = 0x0F03; /* LZX window 15 (32 KiB) */
+        /* CFFILE at 44 (16 + 8 bytes) */
+        DWORD cb_file = 32768 + 16; memcpy(lzx_cab + 44, &cb_file, 4);
+        memcpy(lzx_cab + 60, "lzx_odd", 8);
+        /* CFDATA 1 at 68: 32802 compressed -> 32768 uncompressed */
+        BYTE *d1 = lzx_cab + 68;
+        *(WORD *)(d1 + 4) = 32802;
+        *(WORD *)(d1 + 6) = 32768;
+        BYTE *p = d1 + 8;
+        /* Frame 1, block 1: intel=0, type=3, size=1 (w0=0x3000, w1=0x0010), R0=R1=R2=1, 1 byte, 1 pad */
+        p[0] = 0x00; p[1] = 0x30; p[2] = 0x10; p[3] = 0x00; p += 4;
+        DWORD ones[3] = { 1, 1, 1 };
+        memcpy(p, ones, 12); p += 12;
+        *p++ = expected[0];
+        *p++ = 0; /* odd-length pad */
+        /* Frame 1, block 2: type=3, size=32767 (w0=0x600F, w1=0xFFE0), R0=R1=R2=1, 32767 bytes, 1 pad */
+        p[0] = 0x0F; p[1] = 0x60; p[2] = 0xE0; p[3] = 0xFF; p += 4;
+        memcpy(p, ones, 12); p += 12;
+        memcpy(p, expected + 1, 32767); p += 32767;
+        *p++ = 0; /* odd-length pad at frame end */
+        /* CFDATA 2: 32 compressed -> 16 uncompressed */
+        BYTE *d2 = p;
+        *(WORD *)(d2 + 4) = 32;
+        *(WORD *)(d2 + 6) = 16;
+        p = d2 + 8;
+        /* Frame 2, block 3: type=3, size=16 (w0=0x6000, w1=0x0200), R0=R1=R2=1, 16 bytes */
+        p[0] = 0x00; p[1] = 0x60; p[2] = 0x00; p[3] = 0x02; p += 4;
+        memcpy(p, ones, 12); p += 12;
+        memcpy(p, expected + 32768, 16);
+
+        memcab = lzx_cab; memcab_size = (LONG)sizeof lzx_cab; memcab_pos = 0;
+        fdi_files = fdi_closed = 0; fdi_sizes[0] = 0; fdi_sums[0] = 2166136261u;
+        memset(&erf, 0, sizeof erf);
+        CHECK(FDICopy(h, "memcab", pathbuf, 0, fdi_notify, NULL, NULL));
+        CHECK(fdi_files == 1 && fdi_closed == 1 && fdi_sizes[0] == 32784 &&
+              fdi_sums[0] == fnv(2166136261u, expected, sizeof expected));
+
+        /* regression: early abort during FDICopy must close open target file handles */
+        memcab_pos = 0; fdi_files = fdi_closed = fdi_abort_closed = 0;
+        fdi_fail_write = 1;
+        memset(&erf, 0, sizeof erf);
+        CHECK(!FDICopy(h, "memcab", pathbuf, 0, fdi_notify, NULL, NULL));
+        fdi_fail_write = 0;
+        CHECK(fdi_abort_closed == 1);
     }
     CHECK(FDIDestroy(h));
 }
@@ -2914,6 +2990,137 @@ static void test_msi_services(const char *good, const char *driver, const char *
     svc_cleanup("TitaniaMsiSvcbad");
 }
 
+/* regression: RemoveEnvironmentStrings must not unconditionally delete PATH/env vars;
+ * path traversal in File.FileName must be rejected; MsiViewGetError must report real DB error */
+static void test_env_and_traversal(void)
+{
+    /* 1. MsiViewGetErrorA reports MSIDBERROR_DUPLICATEKEY and key column name */
+    {
+        char dbp[MAX_PATH]; path(dbp, "err_audit.msi"); DeleteFileA(dbp);
+        MSIHANDLE db = 0, v = 0, rec = 0;
+        CHECKR(MsiOpenDatabaseA(dbp, MSIDBOPEN_CREATE, &db), 0);
+        sql(db, "CREATE TABLE `DupT` (`KeyCol` CHAR(32) NOT NULL PRIMARY KEY `KeyCol`)");
+        sql(db, "INSERT INTO `DupT` (`KeyCol`) VALUES ('alpha')");
+        CHECKR(MsiDatabaseOpenViewA(db, "SELECT `KeyCol` FROM `DupT`", &v), 0);
+        CHECKR(MsiViewExecute(v, 0), 0);
+        rec = MsiCreateRecord(1);
+        MsiRecordSetStringA(rec, 1, "alpha");
+        CHECK(MsiViewModify(v, MSIMODIFY_INSERT, rec) != 0);
+        char col[64] = { 0 }; DWORD cch = sizeof col;
+        CHECK(MsiViewGetErrorA(v, col, &cch) == MSIDBERROR_DUPLICATEKEY && !strcmp(col, "KeyCol"));
+        MsiCloseHandle(rec);
+        MsiCloseHandle(v);
+        MsiCloseHandle(db);
+    }
+
+    /* 2. RemoveEnvironmentStrings preserves existing PATH/entries */
+    {
+        static const char *code = "{9A000000-0000-0000-0000-0000000000E1}";
+        HKEY envk = NULL;
+        CHECKR(RegCreateKeyExA(HKEY_CURRENT_USER, "Environment", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &envk, NULL), 0);
+        const char *base = "C:\\Existing";
+        RegSetValueExA(envk, "TT_MSI_PATH", 0, REG_SZ, (const BYTE *)base, (DWORD)strlen(base) + 1);
+        RegSetValueExA(envk, "TT_MSI_PATH2", 0, REG_SZ, (const BYTE *)base, (DWORD)strlen(base) + 1);
+        RegSetValueExA(envk, "TT_MSI_DEL", 0, REG_SZ, (const BYTE *)"pre", 4);
+        RegSetValueExA(envk, "TT_MSI_KEEP", 0, REG_SZ, (const BYTE *)"pre", 4);
+
+        char msi[MAX_PATH]; path(msi, "env_audit.msi"); DeleteFileA(msi);
+        MSIHANDLE db = 0;
+        CHECKR(MsiOpenDatabaseA(msi, MSIDBOPEN_CREATE, &db), 0);
+        create_schema(db);
+        sql(db, "CREATE TABLE `Environment` (`Environment` CHAR(72) NOT NULL, `Name` CHAR(255) NOT NULL, `Value` CHAR(255), `Component_` CHAR(72) NOT NULL PRIMARY KEY `Environment`)");
+        sqlf(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductCode', '%s')", code);
+        sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductName', 'Titania Env Audit')");
+        sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductVersion', '1.0.0')");
+        sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('Manufacturer', 'Titania')");
+        sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductLanguage', '1033')");
+        sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ARPSYSTEMCOMPONENT', '1')");
+        sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('TARGETDIR', '', 'SourceDir')");
+        sql(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`) VALUES ('CEnv', '{9A000000-0000-0000-0000-0000000000E2}', 'TARGETDIR', 0)");
+        sql(db, "INSERT INTO `Feature` (`Feature`, `Title`, `Level`, `Attributes`) VALUES ('Main', 'Main', 1, 0)");
+        sql(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('Main', 'CEnv')");
+        sql(db, "INSERT INTO `Environment` (`Environment`, `Name`, `Value`, `Component_`) VALUES ('E1', '=TT_MSI_PATH', '[~];C:\\AppNoMinus', 'CEnv')");
+        sql(db, "INSERT INTO `Environment` (`Environment`, `Name`, `Value`, `Component_`) VALUES ('E2', '=-TT_MSI_PATH2', '[~];C:\\AppWithMinus', 'CEnv')");
+        sql(db, "INSERT INTO `Environment` (`Environment`, `Name`, `Value`, `Component_`) VALUES ('E3', '=-TT_MSI_DEL', 'newdel', 'CEnv')");
+        sql(db, "INSERT INTO `Environment` (`Environment`, `Name`, `Value`, `Component_`) VALUES ('E4', '=TT_MSI_KEEP', 'newkeep', 'CEnv')");
+        static const char *const seq[][2] = {
+            { "CostInitialize", "800" }, { "FileCost", "900" }, { "CostFinalize", "1000" },
+            { "InstallValidate", "1400" }, { "InstallInitialize", "1500" }, { "ProcessComponents", "1600" },
+            { "RemoveEnvironmentStrings", "3300" }, { "WriteEnvironmentStrings", "5200" },
+            { "RegisterUser", "6000" }, { "RegisterProduct", "6100" }, { "PublishFeatures", "6300" },
+            { "PublishProduct", "6400" }, { "InstallFinalize", "6600" } };
+        for (unsigned i = 0; i < sizeof seq / sizeof seq[0]; i++)
+            sqlf(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('%s', %s)", seq[i][0], seq[i][1]);
+        CHECKR(MsiDatabaseCommit(db), 0);
+        MsiCloseHandle(db);
+
+        CHECKR(MsiInstallProductA(msi, ""), 0);
+        char val[256]; DWORD sz, ty;
+        sz = sizeof val; CHECKR(RegQueryValueExA(envk, "TT_MSI_PATH", NULL, &ty, (BYTE *)val, &sz), 0);
+        CHECK(!strcmp(val, "C:\\Existing;C:\\AppNoMinus"));
+        sz = sizeof val; CHECKR(RegQueryValueExA(envk, "TT_MSI_PATH2", NULL, &ty, (BYTE *)val, &sz), 0);
+        CHECK(!strcmp(val, "C:\\Existing;C:\\AppWithMinus"));
+        sz = sizeof val; CHECKR(RegQueryValueExA(envk, "TT_MSI_DEL", NULL, &ty, (BYTE *)val, &sz), 0);
+        CHECK(!strcmp(val, "newdel"));
+        sz = sizeof val; CHECKR(RegQueryValueExA(envk, "TT_MSI_KEEP", NULL, &ty, (BYTE *)val, &sz), 0);
+        CHECK(!strcmp(val, "newkeep"));
+
+        CHECKR(MsiConfigureProductA(code, INSTALLLEVEL_DEFAULT, INSTALLSTATE_ABSENT), 0);
+        /* TT_MSI_PATH (no '-'): must NOT be deleted on uninstall */
+        sz = sizeof val; CHECKR(RegQueryValueExA(envk, "TT_MSI_PATH", NULL, &ty, (BYTE *)val, &sz), 0);
+        CHECK(strstr(val, "C:\\Existing") != NULL);
+        /* TT_MSI_PATH2 ('-' with [~]): only package entry stripped, existing preserved */
+        sz = sizeof val; CHECKR(RegQueryValueExA(envk, "TT_MSI_PATH2", NULL, &ty, (BYTE *)val, &sz), 0);
+        CHECK(!strcmp(val, "C:\\Existing"));
+        /* TT_MSI_DEL ('-' without [~]): deleted */
+        sz = sizeof val; CHECK(RegQueryValueExA(envk, "TT_MSI_DEL", NULL, &ty, (BYTE *)val, &sz) == ERROR_FILE_NOT_FOUND);
+        /* TT_MSI_KEEP (no '-', no [~]): preserved */
+        sz = sizeof val; CHECKR(RegQueryValueExA(envk, "TT_MSI_KEEP", NULL, &ty, (BYTE *)val, &sz), 0);
+        CHECK(!strcmp(val, "newkeep"));
+
+        RegDeleteValueA(envk, "TT_MSI_PATH");
+        RegDeleteValueA(envk, "TT_MSI_PATH2");
+        RegDeleteValueA(envk, "TT_MSI_DEL");
+        RegDeleteValueA(envk, "TT_MSI_KEEP");
+        RegCloseKey(envk);
+    }
+
+    /* 3. Path traversal in File.FileName must be rejected during install */
+    {
+        char msi[MAX_PATH]; path(msi, "trav_audit.msi"); DeleteFileA(msi);
+        DeleteFileA("C:\\tt_msi_escape.txt");
+        DeleteFileA("C:\\Program Files\\tt_msi_escape.txt");
+        MSIHANDLE db = 0;
+        CHECKR(MsiOpenDatabaseA(msi, MSIDBOPEN_CREATE, &db), 0);
+        create_schema(db);
+        sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductCode', '{9A000000-0000-0000-0000-0000000000E9}')");
+        sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductName', 'Titania Trav Audit')");
+        sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductVersion', '1.0.0')");
+        sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('Manufacturer', 'Titania')");
+        sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ProductLanguage', '1033')");
+        sql(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('ARPSYSTEMCOMPONENT', '1')");
+        sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('TARGETDIR', '', 'SourceDir')");
+        sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('ProgramFilesFolder', 'TARGETDIR', '.')");
+        sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('INSTDIR', 'ProgramFilesFolder', 'TTTRAV')");
+        sql(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`, `KeyPath`) VALUES ('CTrav', '{9A000000-0000-0000-0000-0000000000EA}', 'INSTDIR', 0, 'f_small')");
+        sql(db, "INSERT INTO `Feature` (`Feature`, `Title`, `Level`, `Attributes`) VALUES ('Main', 'Main', 1, 0)");
+        sql(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('Main', 'CTrav')");
+        sql(db, "INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Attributes`, `Sequence`) VALUES ('f_small', 'CTrav', '..\\..\\tt_msi_escape.txt', 33, 0, 1)");
+        sql(db, "INSERT INTO `Media` (`DiskId`, `LastSequence`, `Cabinet`) VALUES (1, 10, 'msi_store.cab')");
+        static const char *const seq[][2] = {
+            { "CostInitialize", "800" }, { "FileCost", "900" }, { "CostFinalize", "1000" },
+            { "InstallValidate", "1400" }, { "InstallInitialize", "1500" }, { "ProcessComponents", "1600" },
+            { "InstallFiles", "4000" }, { "InstallFinalize", "6600" } };
+        for (unsigned i = 0; i < sizeof seq / sizeof seq[0]; i++)
+            sqlf(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('%s', %s)", seq[i][0], seq[i][1]);
+        CHECKR(MsiDatabaseCommit(db), 0);
+        MsiCloseHandle(db);
+
+        CHECK(MsiInstallProductA(msi, "") != 0);
+        CHECK(!exists("C:\\tt_msi_escape.txt") && !exists("C:\\Program Files\\tt_msi_escape.txt"));
+    }
+}
+
 int main(int argc, char **argv)
 {
     GetModuleFileNameA(NULL, selfexe, MAX_PATH);
@@ -3016,6 +3223,7 @@ int main(int argc, char **argv)
     test_net_assemblies();
     test_fdi();
     test_assemblies();
+    test_env_and_traversal();
     CHECKR(MsiCloseAllHandles(), 0);
     printf(fails ? "MSI FAILED (%d)\n" : "MSI OK\n", fails);
     return fails != 0;

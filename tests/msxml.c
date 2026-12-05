@@ -1224,6 +1224,108 @@ static void test_load_strict_stream(void)
     }
     IXMLDOMDocument2_Release(d);
 }
+/* regression: detached parent+child double-free on Document::destroy, cross-document adopt
+ * wrapper rebinding, and invalid SAFEARRAY bounds validation */
+static void test_detached_and_adopt(void)
+{
+    /* 1. detached parent + child + grandchild destroyed cleanly with document (no double-free) */
+    for (int iter = 0; iter < 64; iter++) {
+        IXMLDOMDocument2 *d = new_doc(&CLSID_DOMDocument60);
+        IXMLDOMElement *p = NULL, *c = NULL, *g = NULL;
+        IXMLDOMNode *out = NULL;
+        BSTR np = SysAllocString(L"parent"), nc = SysAllocString(L"child"), ng = SysAllocString(L"grand");
+        CHECK(IXMLDOMDocument2_createElement(d, np, &p) == S_OK && p);
+        CHECK(IXMLDOMDocument2_createElement(d, nc, &c) == S_OK && c);
+        CHECK(IXMLDOMDocument2_createElement(d, ng, &g) == S_OK && g);
+        CHECK(IXMLDOMElement_appendChild(p, (IXMLDOMNode *)c, &out) == S_OK);
+        if (out) { IXMLDOMNode_Release(out); out = NULL; }
+        CHECK(IXMLDOMElement_appendChild(c, (IXMLDOMNode *)g, &out) == S_OK);
+        if (out) { IXMLDOMNode_Release(out); out = NULL; }
+        SysFreeString(np); SysFreeString(nc); SysFreeString(ng);
+        IXMLDOMElement_Release(g);
+        IXMLDOMElement_Release(c);
+        IXMLDOMElement_Release(p);
+        IXMLDOMDocument2_Release(d);
+    }
+
+    /* 2. cross-document adopt: detached subtree in doc1 adopted into doc2 must rebind ownerDocument
+     * and survive releasing doc1, and doc2 releasing before child wrappers */
+    {
+        IXMLDOMDocument2 *d1 = new_doc(&CLSID_DOMDocument60);
+        IXMLDOMDocument2 *d2 = new_doc(&CLSID_DOMDocument60);
+        CHECK(load_str(d2, L"<root/>") == S_OK);
+        IXMLDOMElement *root2 = NULL, *p = NULL, *c = NULL;
+        IXMLDOMNode *out = NULL;
+        BSTR np = SysAllocString(L"adopted"), nc = SysAllocString(L"sub"), txt = SysAllocString(L"ok");
+        CHECK(IXMLDOMDocument2_get_documentElement(d2, &root2) == S_OK && root2);
+        CHECK(IXMLDOMDocument2_createElement(d1, np, &p) == S_OK && p);
+        CHECK(IXMLDOMDocument2_createElement(d1, nc, &c) == S_OK && c);
+        CHECK(IXMLDOMElement_put_text(c, txt) == S_OK);
+        CHECK(IXMLDOMElement_appendChild(p, (IXMLDOMNode *)c, &out) == S_OK);
+        if (out) { IXMLDOMNode_Release(out); out = NULL; }
+        /* adopt detached p->c from d1 into d2's root */
+        CHECK(IXMLDOMElement_appendChild(root2, (IXMLDOMNode *)p, &out) == S_OK);
+        if (out) { IXMLDOMNode_Release(out); out = NULL; }
+        /* destroy d1 completely while p and c live in d2 */
+        IXMLDOMDocument2_Release(d1);
+        d1 = NULL;
+        IXMLDOMDocument *op = NULL, *oc = NULL;
+        CHECK(IXMLDOMElement_get_ownerDocument(p, &op) == S_OK && op != NULL);
+        CHECK(IXMLDOMElement_get_ownerDocument(c, &oc) == S_OK && oc != NULL);
+        IUnknown *u2 = NULL, *up = NULL, *uc = NULL;
+        IXMLDOMDocument2_QueryInterface(d2, &IID_IUnknown, (void **)&u2);
+        if (op) IXMLDOMDocument_QueryInterface(op, &IID_IUnknown, (void **)&up);
+        if (oc) IXMLDOMDocument_QueryInterface(oc, &IID_IUnknown, (void **)&uc);
+        CHECK(u2 && up == u2 && uc == u2);
+        if (u2) IUnknown_Release(u2);
+        if (up) IUnknown_Release(up);
+        if (uc) IUnknown_Release(uc);
+        if (op) IXMLDOMDocument_Release(op);
+        if (oc) IXMLDOMDocument_Release(oc);
+        BSTR got = NULL;
+        CHECK(IXMLDOMElement_get_text(c, &got) == S_OK && beq(got, L"ok"));
+        SysFreeString(got);
+        /* release d2 before p, c, root2 to confirm wrapper refs keep doc2 alive */
+        IXMLDOMDocument2_Release(d2);
+        got = NULL;
+        CHECK(IXMLDOMElement_get_text(p, &got) == S_OK && beq(got, L"ok"));
+        SysFreeString(got);
+        SysFreeString(np); SysFreeString(nc); SysFreeString(txt);
+        IXMLDOMElement_Release(c);
+        IXMLDOMElement_Release(p);
+        IXMLDOMElement_Release(root2);
+    }
+
+    /* 3. invalid SAFEARRAY (cDims == 0 or non-empty with pvData == NULL) rejected safely */
+    {
+        IXMLDOMDocument2 *d = new_doc(&CLSID_DOMDocument60);
+        SAFEARRAY bad0;
+        memset(&bad0, 0, sizeof bad0);
+        SAFEARRAY bad_null;
+        memset(&bad_null, 0, sizeof bad_null);
+        bad_null.cDims = 1;
+        bad_null.cbElements = 1;
+        bad_null.rgsabound[0].cElements = 4;
+        bad_null.pvData = NULL;
+        VARIANT v; VARIANT_BOOL ok = VARIANT_TRUE;
+        VariantInit(&v); v.vt = VT_ARRAY | VT_UI1; v.parray = &bad0;
+        CHECK(IXMLDOMDocument2_load(d, v, &ok) != S_OK && ok == VARIANT_FALSE);
+        v.parray = &bad_null; ok = VARIANT_TRUE;
+        CHECK(IXMLDOMDocument2_load(d, v, &ok) != S_OK && ok == VARIANT_FALSE);
+        CHECK(load_str(d, L"<r xmlns:dt='urn:schemas-microsoft-com:datatypes' dt:dt='bin.base64'/>") == S_OK);
+        IXMLDOMElement *root = NULL;
+        CHECK(IXMLDOMDocument2_get_documentElement(d, &root) == S_OK && root);
+        if (root) {
+            v.parray = &bad0;
+            CHECK(IXMLDOMElement_put_nodeTypedValue(root, v) == E_INVALIDARG);
+            v.parray = &bad_null;
+            CHECK(IXMLDOMElement_put_nodeTypedValue(root, v) == E_INVALIDARG);
+            IXMLDOMElement_Release(root);
+        }
+        IXMLDOMDocument2_Release(d);
+    }
+}
+
 int main(int argc, char **argv)
 {
     CoInitialize(NULL);
@@ -1385,6 +1487,7 @@ int main(int argc, char **argv)
     test_schema_imports();
     test_threads();
     test_deep();
+    test_detached_and_adopt();
     if (argc > 1) { test_xmlhttp(argv[1]); test_xmlhttp_async(argv[1]); test_response_xml(argv[1]); }
     else printf("  (no HTTP server port: XMLHTTP checks skipped)\n");
     if (argc > 2) test_xmlhttp_tls(argv[2]); else printf("  (no TLS server port: certificate flag checks skipped)\n");

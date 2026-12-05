@@ -1834,6 +1834,38 @@ int main(void)
     WORD *tr = NULL;
     CHECK(VerQueryValueW(vb, L"\\VarFileInfo\\Translation", (void **)&tr, &pl) && pl == 4 && tr[0] == 0x409 && tr[1] == 1200);
     CHECK(!VerQueryValueW(vb, L"\\StringFileInfo\\040904B0\\Missing", (void **)&pn, &pl));
+    /* regression: VerQueryValueA must not write past the buffer when FE2X scratch tail is absent or undersized */
+    {
+        unsigned short raw_len = *(unsigned short *)vb;
+        BYTE *raw = malloc((size_t)raw_len + 64);
+        CHECK(raw != NULL);
+        if (raw) {
+            memcpy(raw, vb, raw_len);
+            memset(raw + raw_len, 0xCC, 64);
+            char *pa2 = NULL; UINT pl2 = 0;
+            CHECK(!VerQueryValueA(raw, "\\StringFileInfo\\040904b0\\ProductName", (void **)&pa2, &pl2));
+            int intact = 1;
+            for (int i = 0; i < 64; i++) if (raw[raw_len + i] != 0xCC) intact = 0;
+            CHECK(intact);
+            free(raw);
+        }
+        /* undersized GetFileVersionInfoA buffer: canary bytes past supplied size must remain untouched */
+        DWORD small_sz = (DWORD)raw_len + 12; /* fits raw block + 8-byte FE2X header + only 4 bytes scratch */
+        BYTE *small_buf = malloc(small_sz + 64);
+        CHECK(small_buf != NULL);
+        if (small_buf) {
+            memset(small_buf, 0xCC, small_sz + 64);
+            CHECK(GetFileVersionInfoW(self, 0, small_sz, small_buf));
+            char *pa2 = NULL; UINT pl2 = 0;
+            if (VerQueryValueA(small_buf, "\\StringFileInfo\\040904b0\\ProductName", (void **)&pa2, &pl2)) {
+                CHECK(pl2 >= 1 && pl2 <= 4 && pa2[pl2 - 1] == '\0');
+            }
+            int intact = 1;
+            for (int i = 0; i < 64; i++) if (small_buf[small_sz + i] != 0xCC) intact = 0;
+            CHECK(intact);
+            free(small_buf);
+        }
+    }
     free(vb);
     vs = GetFileVersionInfoSizeW(L"kernel32.dll", &vh);
     CHECK(vs > 0);

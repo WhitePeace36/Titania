@@ -653,6 +653,155 @@ static void test_wdtp(void)
     EXPECT_RAISE(RPC_X_BAD_STUB_DATA, WdtpInterfacePointer_UserUnmarshal(&flags_inproc, wire, &back, &IID_ITest));
 }
 
+static void test_usrmarshal_audit(void)
+{
+    DWORD *w = (DWORD *)wire;
+    MIDL_STUB_MESSAGE sm;
+    USER_MARSHAL_CB cb;
+    memset(&sm, 0, sizeof sm);
+    memset(&cb, 0, sizeof cb);
+    cb.Flags = flags_inproc;
+    cb.pStubMsg = &sm;
+    cb.Signature = 0x55535243u; /* USER_MARSHAL_CB_SIGNATURE */
+
+    /* BufferEnd enforcement on truncated BSTR / VARIANT / LPSAFEARRAY */
+    {
+        BSTR b = SysAllocString(L"Hello"), back = NULL;
+        BSTR_UserMarshal(&flags_inproc, wire, &b);
+        sm.BufferStart = wire; sm.BufferEnd = wire + 16;
+        EXPECT_RAISE(RPC_X_BAD_STUB_DATA, BSTR_UserUnmarshal(&cb.Flags, wire, &back));
+        CHECK(back == NULL);
+        SysFreeString(b);
+    }
+    {
+        VARIANT v, back;
+        VariantInit(&v); V_VT(&v) = VT_I4; V_I4(&v) = 0x12345678;
+        VARIANT_UserMarshal(&flags_inproc, wire, &v);
+        sm.BufferStart = wire; sm.BufferEnd = wire + 16;
+        VariantInit(&back);
+        EXPECT_RAISE(RPC_X_BAD_STUB_DATA, VARIANT_UserUnmarshal(&cb.Flags, wire, &back));
+    }
+    {
+        SAFEARRAY *sa = SafeArrayCreateVector(VT_I4, 0, 3), *back = NULL;
+        LPSAFEARRAY_UserMarshal(&flags_inproc, wire, &sa);
+        sm.BufferStart = wire; sm.BufferEnd = wire + 24;
+        EXPECT_RAISE(RPC_X_BAD_STUB_DATA, LPSAFEARRAY_UserUnmarshal(&cb.Flags, wire, &back));
+        CHECK(back == NULL);
+        /* 2D SAFEARRAY with overflowing cell_count (0x40000000 * 4 wraps to 0) */
+        SAFEARRAYBOUND b2[2] = { { 2, 0 }, { 2, 0 } };
+        SAFEARRAY *sa2 = SafeArrayCreate(VT_I4, 2, b2);
+        BYTE *end = LPSAFEARRAY_UserMarshal(&flags_inproc, wire, &sa2);
+        w[8] = 0x40000000u; w[10] = 4u;
+        sm.BufferStart = wire; sm.BufferEnd = end;
+        EXPECT_RAISE(RPC_S_INVALID_BOUND, LPSAFEARRAY_UserUnmarshal(&cb.Flags, wire, &back));
+        CHECK(back == NULL);
+        SafeArrayDestroy(sa2);
+        SafeArrayDestroy(sa);
+    }
+    /* HBITMAP (remote): n < bmHeight * bmWidthBytes must raise RPC_X_BAD_STUB_DATA */
+    {
+        HBITMAP hb = NULL;
+        memset(wire, 0, 64);
+        w[0] = WDT_REMOTE_CALL;
+        w[1] = 1; /* referent */
+        w[2] = 4; /* cbSize */
+        w[3] = 0; /* bmType */
+        w[4] = 100; /* bmWidth */
+        w[5] = 100; /* bmHeight */
+        w[6] = 400; /* bmWidthBytes */
+        *(WORD *)(wire + 28) = 1; /* bmPlanes */
+        *(WORD *)(wire + 30) = 32; /* bmBitsPixel */
+        cb.Flags = flags_remote;
+        sm.BufferStart = wire; sm.BufferEnd = wire + 48;
+        EXPECT_RAISE(RPC_X_BAD_STUB_DATA, HBITMAP_UserUnmarshal(&cb.Flags, wire, &hb));
+        CHECK(hb == NULL);
+    }
+    /* HPALETTE (remote): huge palNumEntries overflow must raise RPC_X_BAD_STUB_DATA */
+    {
+        HPALETTE hp = NULL;
+        memset(wire, 0, 32);
+        w[0] = WDT_REMOTE_CALL;
+        w[1] = 1; /* referent */
+        w[2] = 0x40000001u; /* cEntries */
+        *(WORD *)(wire + 12) = 0x0300; /* palVersion */
+        *(WORD *)(wire + 14) = 1;
+        cb.Flags = flags_remote;
+        sm.BufferStart = wire; sm.BufferEnd = wire + 32;
+        EXPECT_RAISE(RPC_X_BAD_STUB_DATA, HPALETTE_UserUnmarshal(&cb.Flags, wire, &hp));
+        CHECK(hp == NULL);
+    }
+    cb.Flags = flags_inproc;
+
+    /* VT_DECIMAL: unmarshaling must not clobber scale/sign/Hi32 (which share wReserved1..3) */
+    {
+        VARIANT v, back;
+        VariantInit(&v);
+        v.decVal.wReserved = VT_DECIMAL;
+        v.decVal.scale = 4;
+        v.decVal.sign = 0x80;
+        v.decVal.Hi32 = 0x12345678u;
+        v.decVal.Lo64 = 999999999ull;
+        BYTE *end = VARIANT_UserMarshal(&flags_inproc, wire, &v);
+        /* zero wire header wReserved1..3 (bytes 10..15) as another marshaler would */
+        memset(wire + 10, 0, 6);
+        VariantInit(&back);
+        sm.BufferStart = wire; sm.BufferEnd = end;
+        CHECK(VARIANT_UserUnmarshal(&cb.Flags, wire, &back) == end);
+        CHECK(V_VT(&back) == VT_DECIMAL && back.decVal.scale == 4 && back.decVal.sign == 0x80 &&
+              back.decVal.Hi32 == 0x12345678u && back.decVal.Lo64 == 999999999ull);
+    }
+
+    /* VT_BYREF with NULL pointer must raise RPC_X_NULL_REF_POINTER */
+    {
+        VARIANT v;
+        VariantInit(&v);
+        V_VT(&v) = VT_I4 | VT_BYREF;
+        V_I4REF(&v) = NULL;
+        EXPECT_RAISE(RPC_X_NULL_REF_POINTER, VARIANT_UserSize(&flags_inproc, 0, &v));
+        EXPECT_RAISE(RPC_X_NULL_REF_POINTER, VARIANT_UserMarshal(&flags_inproc, wire, &v));
+    }
+
+    /* VT_INT_PTR / VT_UINT_PTR SAFEARRAY element size matches sizeof(void *) (4 on i386, 8 on x64) */
+    {
+        SAFEARRAY *sa = SafeArrayCreateVector(VT_INT_PTR, 0, 2);
+        CHECK(sa && sa->cbElements == sizeof(void *));
+        struct { DWORD pre; INT_PTR val; DWORD post; } slot = { 0xCAFEBABEu, (INT_PTR)0x12345678, 0xDEADBEEFu };
+        LONG idx = 0;
+        CHECK(SafeArrayPutElement(sa, &idx, &slot.val) == S_OK);
+        slot.val = 0;
+        CHECK(SafeArrayGetElement(sa, &idx, &slot.val) == S_OK);
+        CHECK(slot.pre == 0xCAFEBABEu && slot.post == 0xDEADBEEFu && slot.val == (INT_PTR)0x12345678);
+        SafeArrayDestroy(sa);
+    }
+
+    /* SAFEARRAY with FADF_HAVEIID preserves FADF_HAVEIID, FADF_UNKNOWN, IID and element ownership */
+    {
+        ITest obj = { &test_vtbl, 1, 77, NULL };
+        SAFEARRAY *sa = SafeArrayCreateVectorEx(VT_UNKNOWN, 0, 1, (void *)&IID_ITest), *back = NULL;
+        CHECK(sa && (sa->fFeatures & FADF_HAVEIID) && (sa->fFeatures & FADF_UNKNOWN));
+        LONG idx = 0;
+        CHECK(SafeArrayPutElement(sa, &idx, (IUnknown *)&obj) == S_OK && obj.refs == 2);
+        ULONG sz = LPSAFEARRAY_UserSize(&flags_inproc, 0, &sa);
+        BYTE *end = LPSAFEARRAY_UserMarshal(&flags_inproc, wire, &sa);
+        CHECK(end == wire + sz);
+        sm.BufferStart = wire; sm.BufferEnd = end;
+        CHECK(LPSAFEARRAY_UserUnmarshal(&cb.Flags, wire, &back) == end && back);
+        if (back) {
+            GUID got_iid = { 0 };
+            VARTYPE got_vt = VT_EMPTY;
+            CHECK((back->fFeatures & FADF_HAVEIID) && (back->fFeatures & FADF_UNKNOWN));
+            CHECK(SafeArrayGetIID(back, &got_iid) == S_OK && IsEqualIID(&got_iid, &IID_ITest));
+            CHECK(SafeArrayGetVartype(back, &got_vt) == S_OK && got_vt == VT_UNKNOWN);
+            IUnknown *el = NULL;
+            CHECK(SafeArrayGetElement(back, &idx, &el) == S_OK && el == (IUnknown *)&obj);
+            if (el) IUnknown_Release(el);
+            SafeArrayDestroy(back);
+        }
+        SafeArrayDestroy(sa);
+        CHECK(obj.refs == 1);
+    }
+}
+
 int main(void)
 {
     AddVectoredExceptionHandler(1, veh);
@@ -665,6 +814,7 @@ int main(void)
     test_handles();
     test_wdtp();
     test_proxy_dll();
+    test_usrmarshal_audit();
     CoUninitialize();
     if (!fails) printf("MARSHAL OK\n");
     return fails;
