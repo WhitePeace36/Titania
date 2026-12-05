@@ -308,6 +308,7 @@ void clip_set_pending(uint32_t serial);
 bool configure_current(struct tt_wl_window *ww, struct xdg_surface *x);
 void create_roles(struct tt_wl_window *ww);
 void create_surfaces(struct tt_wl_window *ww);
+void cursor_scale_changed(void);
 extern const struct wl_data_device_listener data_device_listener;
 extern const struct zwp_linux_dmabuf_feedback_v1_listener dfb_listener;
 extern dmabuf_fb dmabuf_default;

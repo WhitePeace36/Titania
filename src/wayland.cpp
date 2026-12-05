@@ -340,17 +340,18 @@ static void ensure_data_device(void)
 }
 static void seat_caps(void *d, struct wl_seat *s, uint32_t caps)
 {
+    tt_wl_lock();
     ensure_data_device();
     if ((caps & WL_SEAT_CAPABILITY_POINTER) && !wl.pointer) {
         wl.pointer = wl_seat_get_pointer(s);
         wl_pointer_add_listener(wl.pointer, &pointer_listener, NULL);
         if (wl.relptr_mgr) { wl.relptr = zwp_relative_pointer_manager_v1_get_relative_pointer(wl.relptr_mgr, wl.pointer); zwp_relative_pointer_v1_add_listener(wl.relptr, &relptr_listener, NULL); }
-        if (wl.cursor_mgr) wl.cursor_dev = wp_cursor_shape_manager_v1_get_pointer(wl.cursor_mgr, wl.pointer);
     }
     if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !wl.keyboard) {
         wl.keyboard = wl_seat_get_keyboard(s);
         wl_keyboard_add_listener(wl.keyboard, &keyboard_listener, NULL);
     }
+    tt_wl_unlock();
 }
 static void seat_name(void *d, struct wl_seat *s, const char *n) {}
 static const struct wl_seat_listener seat_listener = { seat_caps, seat_name };

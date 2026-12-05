@@ -1027,7 +1027,18 @@ const struct xdg_surface_listener tt_wl::xdg_surface_listener = { xdg_configure 
 static void deco_configure(void *d, struct zxdg_toplevel_decoration_v1 *dc, uint32_t mode) {}
 static const struct zxdg_toplevel_decoration_v1_listener deco_listener = { deco_configure };
 
-static void fscale_preferred(void *d, struct wp_fractional_scale_v1 *f, uint32_t scale120) { struct tt_wl_window *ww = ((tt_wl_window*)d); ww->scale = scale120 / 120.0; }
+static void fscale_preferred(void *d, struct wp_fractional_scale_v1 *f, uint32_t scale120)
+{
+    struct tt_wl_window *ww = ((tt_wl_window*)d);
+    if (!scale120) return;
+    tt_wl_lock();
+    double s = scale120 / 120.0;
+    if (ww->scale != s) {
+        ww->scale = s;
+        if (wl.pointer_focus == ww) cursor_scale_changed();
+    }
+    tt_wl_unlock();
+}
 static const struct wp_fractional_scale_v1_listener fscale_listener = { fscale_preferred };
 
 void tt_wl::create_surfaces(struct tt_wl_window *ww)

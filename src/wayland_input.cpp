@@ -24,27 +24,142 @@ static int idc_to_shape(int idc)
     }
 }
 
-/* custom cursor images (src/cursoricon.cpp): a cursor surface with a premultiplied ARGB buffer */
-static struct { struct wl_surface *surface; struct wl_buffer *buffer; int hx, hy; bool on; } ccur;
+/* custom cursor images (src/cursoricon.cpp): a cursor surface with a premultiplied ARGB buffer.
+ * Each wl_buffer stays alive until the compositor sends wl_buffer.release (destroying a committed
+ * buffer before release violates the shm protocol); retired buffers self-destroy on release. */
+struct cursor_buf {
+    struct wl_buffer *buf;
+    bool busy;     /* committed to compositor, release not yet received */
+    bool retire;   /* replaced or cleared; destroy once !busy */
+};
+static struct {
+    struct wl_surface *surface;
+    struct wp_viewport *viewport;
+    cursor_buf *buf;
+    int w, h, hx, hy;
+    bool on;
+    bool dirty;    /* buf not yet attached/committed to the current surface */
+} ccur;
+
+static void cursor_buf_release(void *d, struct wl_buffer *b)
+{
+    (void)b;
+    tt_wl_lock();
+    cursor_buf *cb = (cursor_buf *)d;
+    cb->busy = false;
+    if (cb->retire) {
+        wl_buffer_destroy(cb->buf);
+        delete cb;
+    }
+    tt_wl_unlock();
+}
+static const struct wl_buffer_listener cursor_buf_listener = { cursor_buf_release };
+
+/* under the lock */
+static void retire_cursor_buf(cursor_buf *cb)
+{
+    if (!cb) return;
+    cb->retire = true;
+    if (!cb->busy) {
+        wl_buffer_destroy(cb->buf);
+        delete cb;
+    }
+}
+static void clear_cursor_shape(void)
+{
+    if (wl.cursor_dev) {
+        wp_cursor_shape_device_v1_destroy(wl.cursor_dev);
+        wl.cursor_dev = NULL;
+    }
+}
+static void clear_cursor_surface(void)
+{
+    if (ccur.viewport) { wp_viewport_destroy(ccur.viewport); ccur.viewport = NULL; }
+    if (ccur.surface) { wl_surface_destroy(ccur.surface); ccur.surface = NULL; }
+    retire_cursor_buf(ccur.buf);
+    ccur.buf = NULL;
+    ccur.dirty = false;
+}
+
+/* under the lock: apply the current cursor (custom image, hidden, or system shape) to wl.pointer.
+ * Custom cursors assign the cursor role (wl_pointer.set_cursor) BEFORE committing ccur.surface,
+ * clear wp_cursor_shape_device_v1 so shape state never fights the custom surface, and always commit
+ * ccur.surface afterwards (including on ptr_enter and pointer unlock). */
 static void apply_cursor(void)
 {
-    if (!wl.pointer || !wl.pointer_serial) return;
-    if (ccur.on && ccur.surface) wl_pointer_set_cursor(wl.pointer, wl.pointer_serial, ccur.surface, ccur.hx, ccur.hy);
-    else if (wl.cursor_idc == 0) wl_pointer_set_cursor(wl.pointer, wl.pointer_serial, NULL, 0, 0);
-    else if (wl.cursor_dev) wp_cursor_shape_device_v1_set_shape(wl.cursor_dev, wl.pointer_serial, idc_to_shape(wl.cursor_idc));
-    /* without cursor-shape-v1 the compositor keeps its last cursor for system cursors */
+    if (!wl.pointer || !wl.pointer_focus || !wl.pointer_serial) return;
+    if (ccur.on && ccur.buf) {
+        if (!ccur.surface && wl.compositor) {
+            ccur.surface = wl_compositor_create_surface(wl.compositor);
+            ccur.dirty = true;
+        }
+        if (!ccur.surface) return;
+        if (!ccur.viewport && wl.viewporter)
+            ccur.viewport = wp_viewporter_get_viewport(wl.viewporter, ccur.surface);
+        double scale = wl.pointer_focus->scale > 0.0 ? wl.pointer_focus->scale : 1.0;
+        int hx = ccur.hx, hy = ccur.hy;
+        if (hx < 0 || hx >= ccur.w || hy < 0 || hy >= ccur.h) { hx = ccur.w / 2; hy = ccur.h / 2; }
+        uint32_t sver = wl_surface_get_version(ccur.surface);
+        int bscale = sver >= 3 ? std::max(1, (int)lround(scale)) : 1;
+        if (ccur.w % bscale != 0 || ccur.h % bscale != 0) bscale = 1;
+        int dw, dh, shx, shy;
+        if (ccur.viewport) {
+            dw = std::max(1, (int)lround(ccur.w / scale));
+            dh = std::max(1, (int)lround(ccur.h / scale));
+            shx = std::clamp((int)lround(hx / scale), 0, dw - 1);
+            shy = std::clamp((int)lround(hy / scale), 0, dh - 1);
+        } else {
+            dw = std::max(1, ccur.w / bscale);
+            dh = std::max(1, ccur.h / bscale);
+            shx = std::clamp((int)lround((double)hx / bscale), 0, dw - 1);
+            shy = std::clamp((int)lround((double)hy / bscale), 0, dh - 1);
+        }
+        wl_pointer_set_cursor(wl.pointer, wl.pointer_serial, ccur.surface, shx, shy);
+        clear_cursor_shape();
+        if (ccur.dirty) {
+            wl_surface_attach(ccur.surface, ccur.buf->buf, 0, 0);
+            if (sver >= 4) wl_surface_damage_buffer(ccur.surface, 0, 0, ccur.w, ccur.h);
+            else wl_surface_damage(ccur.surface, 0, 0, dw, dh);
+            ccur.buf->busy = true;
+            ccur.dirty = false;
+        }
+        if (sver >= 3) wl_surface_set_buffer_scale(ccur.surface, bscale);
+        if (ccur.viewport) wp_viewport_set_destination(ccur.viewport, dw, dh);
+        wl_surface_commit(ccur.surface);
+    } else if (wl.cursor_idc == 0) {
+        wl_pointer_set_cursor(wl.pointer, wl.pointer_serial, NULL, 0, 0);
+        clear_cursor_shape();
+        clear_cursor_surface();
+    } else {
+        if (wl.cursor_mgr) {
+            if (!wl.cursor_dev) wl.cursor_dev = wp_cursor_shape_manager_v1_get_pointer(wl.cursor_mgr, wl.pointer);
+            if (wl.cursor_dev) wp_cursor_shape_device_v1_set_shape(wl.cursor_dev, wl.pointer_serial, idc_to_shape(wl.cursor_idc));
+        }
+        /* without cursor-shape-v1 the compositor keeps its last cursor for system cursors */
+        clear_cursor_surface();
+    }
+}
+
+void tt_wl::cursor_scale_changed(void)
+{
+    if (ccur.on && ccur.buf) apply_cursor();
 }
 
 void tt_wl_set_cursor_shape(int idc)
 {
     tt_wl_lock();
-    if (wl.cursor_idc != idc || ccur.on) { wl.cursor_idc = idc; ccur.on = false; apply_cursor(); }
+    if (wl.cursor_idc != idc || ccur.on) {
+        wl.cursor_idc = idc;
+        ccur.on = false;
+        apply_cursor();
+        if (!wl.pointer || !wl.pointer_focus || !wl.pointer_serial) clear_cursor_surface();
+    }
     tt_wl_unlock();
     flush();
 }
 void tt_wl_set_cursor_image(const uint32_t *premul, int w, int h, int hx, int hy)
 {
-    if (!tt_wl_available() || w <= 0 || h <= 0) return;
+    if (!tt_wl_available() || !premul || w <= 0 || h <= 0 || w > 4096 || h > 4096) return;
     tt_wl_lock();
     if (wl.shm && wl.compositor) {
         size_t stride = (size_t)w * 4, size = stride * (size_t)h;
@@ -54,17 +169,20 @@ void tt_wl_set_cursor_image(const uint32_t *premul, int w, int h, int hx, int hy
             memcpy(map, premul, size);
             munmap(map, size);
             struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)size);
-            struct wl_buffer *b = wl_shm_pool_create_buffer(pool, 0, w, h, (int32_t)stride, WL_SHM_FORMAT_ARGB8888);
-            wl_shm_pool_destroy(pool);
-            if (!ccur.surface) ccur.surface = wl_compositor_create_surface(wl.compositor);
-            wl_surface_attach(ccur.surface, b, 0, 0);
-            wl_surface_damage(ccur.surface, 0, 0, w, h);
-            wl_surface_commit(ccur.surface);
-            if (ccur.buffer) wl_buffer_destroy(ccur.buffer);
-            ccur.buffer = b;
-            ccur.hx = hx; ccur.hy = hy; ccur.on = true;
-            wl.cursor_idc = -1;
-            apply_cursor();
+            struct wl_buffer *b = pool ? wl_shm_pool_create_buffer(pool, 0, w, h, (int32_t)stride, WL_SHM_FORMAT_ARGB8888) : NULL;
+            if (pool) wl_shm_pool_destroy(pool);
+            if (b) {
+                cursor_buf *cb = new cursor_buf{ b, false, false };
+                wl_buffer_add_listener(b, &cursor_buf_listener, cb);
+                retire_cursor_buf(ccur.buf);
+                ccur.buf = cb;
+                ccur.w = w; ccur.h = h;
+                ccur.hx = hx; ccur.hy = hy;
+                ccur.on = true;
+                ccur.dirty = true;
+                wl.cursor_idc = -1;
+                apply_cursor();
+            }
         }
         if (fd >= 0) close(fd);
     }
@@ -204,6 +322,9 @@ void tt_wl::drop_lock(bool unlock)
     /* the hint may never have been committed (no frame since): the warp puts the pointer there */
     if (unlock && pw.hint_ww && pw.hint_ww == pw.lock_ww) warp_send(pw.hint_ww, pw.hint_x, pw.hint_y);
     pw.lock_ww = pw.hint_ww = NULL;
+    /* SetCursor may have arrived while the pointer lock was held (SDL3 exits relative mouse mode by
+     * calling SetCursor before ClipCursor(NULL)); re-apply after destroying the lock so the compositor restores it */
+    if (unlock) apply_cursor();
 }
 /* under the lock: ClipCursor's rectangle on the confining window's surface (surface units, clamped to it); false: the
  * whole surface (no region) or nothing of it (*empty) */
@@ -335,24 +456,31 @@ static void ptr_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_
     struct tt_wl_window *ww = surface_window(s);
     if (wl.grab_ww && wl.grab_left) grab_end();
     if (!ww) return;
+    tt_wl_lock();
     wl.pointer_serial = serial;
     wl.pointer_focus = ww;
     pointer_surface = s;
     apply_cursor();
     update_constraint();
-    if (ww->win) {
-        tt_user_on_pointer_enter(ww->win, true);
-        if (!warp_swallow(ww, x, y)) { double ax, ay; map_pointer(ww, x, y, &ax, &ay); tt_user_on_pointer_motion(ww->win, ax, ay); abs_seen(p); }
+    tt_window *win = ww->win;
+    tt_wl_unlock();
+    if (win) {
+        tt_user_on_pointer_enter(win, true);
+        if (!warp_swallow(ww, x, y)) { double ax, ay; map_pointer(ww, x, y, &ax, &ay); tt_user_on_pointer_motion(win, ax, ay); abs_seen(p); }
     }
 }
 static void ptr_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s)
 {
     struct tt_wl_window *ww = surface_window(s);
-    if (ww && ww->win) tt_user_on_pointer_enter(ww->win, false);
-    if (wl.pointer_focus == ww) wl.pointer_focus = NULL;
+    tt_wl_lock();
+    tt_window *win = ww ? ww->win : NULL;
+    if (wl.pointer_focus == ww) { wl.pointer_focus = NULL; wl.pointer_serial = 0; }
     wl.buttons_down = 0;
-    if (wl.grab_ww) wl.grab_left = true;
-    else if (ww && ww->win) tt_user_on_pointer_buttons_lost();   /* the releases go elsewhere */
+    bool grabbing = wl.grab_ww != NULL;
+    if (grabbing) wl.grab_left = true;
+    tt_wl_unlock();
+    if (win) tt_user_on_pointer_enter(win, false);
+    if (!grabbing && win) tt_user_on_pointer_buttons_lost();   /* the releases go elsewhere */
 }
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y)
 {
