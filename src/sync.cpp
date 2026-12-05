@@ -1397,6 +1397,7 @@ static WINAPI DWORD tt_QueueUserAPC(void (WINAPI *fn)(ULONG_PTR), HANDLE th, ULO
 {
     tt::Ref o = tt::handle(th, TT_OBJ_THREAD);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (!tt_process_access_ok(th, 0x10 /* THREAD_SET_CONTEXT */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
     if (!o->u.thread.t) { tt_set_last_error(ERROR_NOT_SUPPORTED); return 0; }   /* a child's primary thread: no APCs into another process */
     if (o->u.thread.t->finished) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return 0; }   /* STATUS_UNSUCCESSFUL */
     tt_queue_apc(o->u.thread.t, fn, arg);
@@ -1424,28 +1425,24 @@ static WINAPI void tt_Sleep(DWORD ms) { tt_SleepEx(ms, FALSE); }
 
 /* NtDelayExecution: interval in 100ns, negative = relative. Used by games for precise sleeps. */
 /* Alertable: queued APCs run and the call returns STATUS_USER_APC (the wait is in whole ms). */
-static __attribute__((noinline)) NTSTATUS delay_alertable(const LONGLONG *interval)
+static __attribute__((noinline)) NTSTATUS delay_alertable(int64_t v)
 {
-    DWORD ms = INFINITE;
-    if (interval) {
-        LONGLONG v = *interval;
-        if (v > 0) {   /* absolute UTC FILETIME */
-            struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
-            v -= (LONGLONG)now.tv_sec * 10000000 + now.tv_nsec / 100 + 116444736000000000LL;
-            v = v > 0 ? -v : 0;
-        }
-        uint64_t r = (0 - (uint64_t)v + 9999) / 10000;   /* unsigned: INT64_MIN */
-        ms = r >= INFINITE ? INFINITE : (DWORD)r;          /* more than 49 days: no timeout */
+    if (v > 0) {   /* absolute UTC FILETIME */
+        struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
+        v -= (LONGLONG)now.tv_sec * 10000000 + now.tv_nsec / 100 + 116444736000000000LL;
+        v = v > 0 ? -v : 0;
     }
+    uint64_t r = (0 - (uint64_t)v + 9999) / 10000;   /* unsigned: INT64_MIN */
+    DWORD ms = r >= INFINITE ? INFINITE : (DWORD)r;   /* more than 49 days: no timeout */
     DWORD err;
-    DWORD r = wait_core(NULL, 0, false, ms, true, NULL, NULL, &err);
-    return r == WAIT_IO_COMPLETION ? 0xC0 /* STATUS_USER_APC */ : r == 0x101 ? 0x101 /* STATUS_ALERTED */ : 0;
+    DWORD wr = wait_core(NULL, 0, false, ms, true, NULL, NULL, &err);
+    return wr == WAIT_IO_COMPLETION ? 0xC0 /* STATUS_USER_APC */ : wr == 0x101 ? 0x101 /* STATUS_ALERTED */ : 0;
 }
 static WINAPI NTSTATUS tt_NtDelayExecution(BOOLEAN alertable, const LONGLONG *interval)
 {
-    if (alertable) return delay_alertable(interval);
-    if (!interval) { for (;;) pause(); }
-    LONGLONG v = *interval;
+    int64_t v = 0; NTSTATUS st = 0;
+    if (!tt_probe_read_i64(interval, &v, &st)) return st;
+    if (alertable) return delay_alertable(v);
     if (v == 0) { sched_yield(); return 0; }
     struct timespec ts;
     /* an interval the clock cannot hold (INT64_MIN, a far-future time) is "forever": on i386 its seconds
@@ -1638,7 +1635,9 @@ void tt_trace_obj(const char *fn, const WCHAR *name, size_t n, DWORD access, HAN
                   const void *caller)
 {
     static int count;
-    if (!tt_debug || tt_code_is_titania(caller)) return;
+    if (!tt_debug) return;
+    caller = tt_sud_unwrap_caller(caller);
+    if (tt_code_is_titania(caller)) return;
     if (create && (!name || !n || !*name)) return;   /* unnamed */
     if (create && (nt ? !code : h && code != ERROR_ALREADY_EXISTS)) return;   /* a new object */
     if (__atomic_fetch_add(&count, 1, __ATOMIC_RELAXED) >= 2000) return;

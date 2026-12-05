@@ -1334,8 +1334,9 @@ static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
         tt_handle_set_access(h, tt_thread_rights(access));
         return h;
     }
-    HANDLE h = tt_handle_alloc(obj);
-    if (!h) { tt_object_release(obj); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }   /* the handle table is full (bug: the reference leaked) */
+    HANDLE h = tt_handle_alloc_access(obj, tt_thread_rights(access));
+    if (!h) { tt_object_release(obj); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }   /* the handle table is full (bug: the reference leaked) */
+    if (inherit) tt_handle_set_flags(h, 1, 1);
     return h;
 }
 

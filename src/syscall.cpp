@@ -790,8 +790,18 @@ static __thread uintptr_t tt_sud_rsp[SUD_NEST] __attribute__((tls_model("local-e
 /* the thread's own stack (tt_syscall_thread_init) */
 static __thread uintptr_t sud_stk_lo, sud_stk_hi;
 __attribute__((visibility("hidden"))) __thread uintptr_t tt_sud_rsp32 __attribute__((tls_model("local-exec")));
-extern char tt_sud_nt_entry[], tt_sud_host_entry[], tt_sud_host_entry_end[], tt_sud_host_syscall[], tt_sud_host_block[],
+__attribute__((visibility("hidden"))) __thread uintptr_t tt_sud_last_caller __attribute__((tls_model("local-exec")));
+extern char tt_sud_nt_entry[], tt_sud_nt_entry_end[], tt_sud_host_entry[], tt_sud_host_entry_end[], tt_sud_host_syscall[], tt_sud_host_block[],
     tt_sud_host_popped[], tt_sud_host_entry32[], tt_sud_host_entry32_end[], tt_sud_host_int80[], tt_sud_host_block32[];
+}
+const void *tt_sud_unwrap_caller(const void *ra)
+{
+    uintptr_t pc = (uintptr_t)ra;
+    if (pc >= (uintptr_t)tt_sud_nt_entry && pc < (uintptr_t)tt_sud_nt_entry_end) {
+        uintptr_t c = tt_sud_last_caller;
+        if (c) return (const void *)c;
+    }
+    return ra;
 }
 /* tt_sud_nt_entry: a Windows system call, entered from the SIGSYS handler (or the fault handler for int 0x2e)
  * with the program's registers: eax the number, rcx (= r10) rdx r8 r9 the first arguments, the rest at
@@ -813,6 +823,9 @@ __asm__(".pushsection .text\n"
         "    .cfi_rel_offset %rbp, 0\n"
         "    movq %rsp, %rbp\n"
         "    .cfi_def_cfa_register %rbp\n"
+        "    movq %fs:tt_sud_last_caller@tpoff, %r10\n"
+        "    pushq %r10\n"                       /* -8(%rbp): previous caller for nested syscalls */
+        "    movq %r11, %fs:tt_sud_last_caller@tpoff\n"
         "    movl %eax, %r10d\n"
         "    andl $0x1FFF, %r10d\n"              /* bit 12: the second table (win32k, win32u's numbers) */
         "    cmpl $0x1000, %r10d\n"
@@ -838,6 +851,8 @@ __asm__(".pushsection .text\n"
         "2:  subq $0x20, %rsp\n"
         "    andq $-16, %rsp\n"
         "5:  call *%r11\n"
+        "    movq -8(%rbp), %r10\n"
+        "    movq %r10, %fs:tt_sud_last_caller@tpoff\n"
         "    movq %rbp, %rsp\n"
         "    popq %rbp\n"
         "    .cfi_def_cfa %rsp, 8\n"
@@ -849,6 +864,9 @@ __asm__(".pushsection .text\n"
         "    leaq tt_w32_syscall_nargs-0x1000(%rip), %rax\n"
         "    jmp 9b\n"
         "3:  movl $0xC000001C, %eax\n"          /* STATUS_INVALID_SYSTEM_SERVICE */
+        "    movq -8(%rbp), %r10\n"
+        "    movq %r10, %fs:tt_sud_last_caller@tpoff\n"
+        "    movq %rbp, %rsp\n"
         "    popq %rbp\n"
         "    .cfi_def_cfa %rsp, 8\n"
         "    jmp 6f\n"
@@ -857,6 +875,8 @@ __asm__(".pushsection .text\n"
         "    subq $0x20, %rsp\n"
         "    andq $-16, %rsp\n"
         "    call tt_syscall_unimplemented\n"
+        "    movq -8(%rbp), %r10\n"
+        "    movq %r10, %fs:tt_sud_last_caller@tpoff\n"
         "    movq %rbp, %rsp\n"
         "    popq %rbp\n"
         "    .cfi_def_cfa %rsp, 8\n"
@@ -873,6 +893,8 @@ __asm__(".pushsection .text\n"
         "    popq %r11\n"
         "    jmp *%rcx\n"
         "    .cfi_endproc\n"
+        ".globl tt_sud_nt_entry_end\n.hidden tt_sud_nt_entry_end\n"
+        "tt_sud_nt_entry_end:\n"
         ".size tt_sud_nt_entry, .-tt_sud_nt_entry\n"
         /* host code's own system call, again, with the selector at ALLOW from tt_sud_host_syscall up to
          * tt_sud_host_block (the selector is a function of the PC: tt_syscall_pc_set). rcx and r11 are the syscall
@@ -1670,6 +1692,7 @@ bool tt_signal_host_chain(int, siginfo_t *, void *) { return false; }
 bool tt_signal_foreign(int, siginfo_t *, void *) { return false; }
 bool tt_syscall_dispatch_active(void) { return false; }
 bool tt_syscall_instrument(bool) { return false; }
+const void *tt_sud_unwrap_caller(const void *ra) { return ra; }
 /* (no longjmp of the executable's own on i386: libc's) */
 extern "C" void tt_real_siglongjmp(struct __jmp_buf_tag *env, int val) { siglongjmp(env, val); }
 #endif

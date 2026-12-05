@@ -111,16 +111,65 @@ NTSTATUS_ nt_to_win32(const OBJECT_ATTRIBUTES_ *oa, std::u16string &out)
         out += n;
         return ST_SUCCESS;
     }
-    if (istarts(n, "\\??\\")) n = n.substr(4);
-    else if (istarts(n, "\\DosDevices\\")) n = n.substr(12);
-    else if (istarts(n, "\\GLOBAL??\\")) n = n.substr(10);
-    else if (istarts(n, "\\Device\\")) return ST_OBJECT_PATH_NOT_FOUND;   /* device objects (\Device\Afd ...) are not files here */
+    /* NT object namespace resolution: \??\, \DosDevices\, \GLOBAL??\ (including the \GLOBAL??\GLOBALROOT -> \
+     * symlink), \SystemRoot -> C:\windows, and \Device\HarddiskVolumeN -> <drive>:\... */
+    bool had_nt_prefix = false;
+    for (int depth = 0; depth < 8; depth++) {
+        bool stripped_dos = false;
+        if (istarts(n, "\\??\\")) { n = n.substr(4); stripped_dos = true; }
+        else if (istarts(n, "\\DosDevices\\")) { n = n.substr(12); stripped_dos = true; }
+        else if (istarts(n, "\\GLOBAL??\\")) { n = n.substr(10); stripped_dos = true; }
+        if (stripped_dos) {
+            had_nt_prefix = true;
+            if (istarts(n, "GLOBALROOT\\")) {
+                n = n.substr(10);   /* keep the leading '\' so the loop resolves the NT-root target */
+                continue;
+            }
+            break;
+        }
+        if (istarts(n, "\\SystemRoot") && (n.size() == 11 || n[11] == u'\\')) {
+            n = u"C:\\windows" + n.substr(11);
+            had_nt_prefix = true;
+            break;
+        }
+        if (istarts(n, "\\Device\\HarddiskVolume")) {
+            size_t pos = 22;
+            if (pos < n.size() && n[pos] >= u'1' && n[pos] <= u'9') {
+                unsigned long vol = 0;
+                size_t end = pos;
+                while (end < n.size() && n[end] >= u'0' && n[end] <= u'9') {
+                    if (vol > 1000000ul) { vol = 0; break; }
+                    vol = vol * 10 + (unsigned long)(n[end] - u'0');
+                    end++;
+                }
+                if (vol && (end == n.size() || n[end] == u'\\')) {
+                    std::string want = "\\Device\\HarddiskVolume" + std::to_string(vol);
+                    char letter = 0;
+                    for (char l = 'A'; l <= 'Z'; l++) {
+                        if (tt_fp::nt_volume(l) == want) { letter = l; break; }
+                    }
+                    if (letter) {
+                        if (end == n.size()) {
+                            out = u"\\\\.\\"; out += (char16_t)letter; out += u':';
+                            return ST_SUCCESS;
+                        }
+                        n = std::u16string(1, (char16_t)letter) + u":" + n.substr(end);
+                        had_nt_prefix = true;
+                        break;
+                    }
+                }
+            }
+            return ST_OBJECT_PATH_NOT_FOUND;
+        }
+        if (istarts(n, "\\Device\\")) return ST_OBJECT_PATH_NOT_FOUND;   /* device objects (\Device\Afd ...) are not files here */
+        break;
+    }
     if (istarts(n, "UNC\\")) n = u"\\\\" + n.substr(4);
     /* "\??\PhysicalDrive0", "\??\C:": the devices themselves, as "\\.\PhysicalDrive0" (diskdev.cpp) */
-    else if (n != ustr(oa->ObjectName) && (istarts(n, "PhysicalDrive") || (n.size() == 2 && n[1] == u':'))) n = u"\\\\.\\" + n;
+    else if (had_nt_prefix && (istarts(n, "PhysicalDrive") || (n.size() == 2 && n[1] == u':'))) n = u"\\\\.\\" + n;
     /* "\??\Volume{G}" (the volume device) and "\??\Volume{G}\path" (a file on that drive), as "\\?\Volume{G}..." (diskdev.cpp,
      * tt_win_to_unix; review 136: they opened a relative "Volume{...}") */
-    else if (n != ustr(oa->ObjectName) && istarts(n, "Volume{")) n = u"\\\\?\\" + n;
+    else if (had_nt_prefix && istarts(n, "Volume{")) n = u"\\\\?\\" + n;
     out = n;
     return ST_SUCCESS;
 }
@@ -908,6 +957,7 @@ static WINAPI NTSTATUS_ tt_NtQuerySystemInformation(int cls, void *buf, ULONG le
         void *main_start = (tt_main_module && tt_main_module->entry) ? tt_main_module->entry : fallback_start;
 
         DWORD self_pid = (DWORD)getpid();
+        DWORD self_tid = tt_thread_has_teb() ? (DWORD)tt_current()->tid : 0;
         std::vector<proc_rec> procs;
         {
             proc_rec self_p = { self_pid, (DWORD)tt_parent_pid(), (DWORD)tt_handle_enum(NULL, 0, false), u"titania.exe", {} };
@@ -989,7 +1039,7 @@ static WINAPI NTSTATUS_ tt_NtQuerySystemInformation(int cls, void *buf, ULONG le
                 sti.UniqueThread = (HANDLE)(ULONG_PTR)pr.threads[j].tid;
                 sti.Priority = 8;
                 sti.BasePriority = 8;
-                sti.ThreadState = 5;   /* Waiting */
+                sti.ThreadState = (pr.pid == self_pid && pr.threads[j].tid == self_tid) ? 2 /* Running */ : 5 /* Waiting */;
                 memcpy(ep + sizeof(SYS_PROC_INFO_) + j * sizeof(SYS_THREAD_INFO_), &sti, sizeof sti);
             }
             pos += entry_sizes[i];
@@ -1411,7 +1461,13 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf
         o->Priority = 8; o->BasePriority = 8;
         return ST_SUCCESS;
     }
-    case 9: { if (!need(sizeof(void *))) return ST_INFO_LENGTH_MISMATCH; *(void **)b = (void *)t->start; return ST_SUCCESS; }   /* ThreadQuerySetWin32StartAddress */
+    case 9: {
+        if (!need(sizeof(void *))) return ST_INFO_LENGTH_MISMATCH;
+        void *sa = (void *)t->start;
+        if (!sa) sa = (tt_main_module && tt_main_module->entry) ? tt_main_module->entry : tt_ntdll_rtl_user_thread_start();
+        *(void **)b = sa;
+        return ST_SUCCESS;
+    }   /* ThreadQuerySetWin32StartAddress */
     case 17: { if (!need(1)) return ST_INFO_LENGTH_MISMATCH; b[0] = t->dbg_hidden; return ST_SUCCESS; }           /* ThreadHideFromDebugger */
     case 20: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = t->finished ? 1 : 0; return ST_SUCCESS; } /* ThreadIsTerminated */
     case 12: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 0; return ST_SUCCESS; }                   /* ThreadAmILastThread */
@@ -1806,18 +1862,18 @@ static WINAPI NTSTATUS_ tt_NtDuplicateObject(HANDLE sp, HANDLE src, HANDLE tp, H
     return tt_get_last_error() == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : ST_INVALID_HANDLE;   /* S1: no PROCESS_DUP_HANDLE */
 }
 /* NT timeouts: NULL = infinite, negative = relative 100 ns, positive = absolute FILETIME */
-static DWORD timeout_ms(const LONGLONG *t)
+static __attribute__((noinline)) DWORD timeout_abs_ms(int64_t v)
 {
-    if (!t) return 0xFFFFFFFF;
-    int64_t v = *t;
-    uint64_t d;   /* 100 ns units, unsigned: INT64_MIN ("forever") has no positive counterpart */
-    if (v < 0) d = 0 - (uint64_t)v;
-    else {
-        struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
-        int64_t rel = v - to_ft(now);
-        if (rel <= 0) return 0;
-        d = (uint64_t)rel;
-    }
+    struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
+    int64_t rel = v - to_ft(now);
+    if (rel <= 0) return 0;
+    uint64_t ms = ((uint64_t)rel + 9999) / 10000;
+    return ms >= 0xFFFFFFFF ? 0xFFFFFFFF : (DWORD)ms;
+}
+static inline DWORD timeout_val_ms(int64_t v)
+{
+    if (v >= 0) return timeout_abs_ms(v);
+    uint64_t d = 0 - (uint64_t)v;   /* unsigned: INT64_MIN ("forever") has no positive counterpart */
     /* bug: the millisecond count was cut to 32 bits, so a very long timeout became some short one */
     uint64_t ms = (d + 9999) / 10000;
     return ms >= 0xFFFFFFFF ? 0xFFFFFFFF : (DWORD)ms;
@@ -1834,15 +1890,39 @@ static NTSTATUS_ wait_failure(DWORD saved_error, ULONG n)
 }
 static WINAPI NTSTATUS_ tt_NtWaitForMultipleObjects(ULONG n, const HANDLE *hs, int type, BOOLEAN alertable, const LONGLONG *t)
 {
+    if (n == 0 || n > 64) return (NTSTATUS_)0xC00000EF;   /* STATUS_INVALID_PARAMETER_1 */
+    if (type != 0 && type != 1) return (NTSTATUS_)0xC00000F1;   /* STATUS_INVALID_PARAMETER_3 */
+    uintptr_t ha = (uintptr_t)hs, umax = tt_probe_user_max();
+    size_t hbytes = (size_t)n * sizeof(HANDLE);
+    if (!ha || ha > umax || ha + hbytes - 1 < ha || ha + hbytes - 1 > umax) return ST_ACCESS_VIOLATION;
+    HANDLE local_hs[64];
+    for (ULONG i = 0; i < n; i++) {
+        void *hv = NULL;
+        if (!tt_peek_ptr(hs + i, &hv))
+            return tt_peek_fault_vm == 1 ? (NTSTATUS_)0x80000001 : ST_ACCESS_VIOLATION;
+        local_hs[i] = (HANDLE)hv;
+    }
+    DWORD ms = 0xFFFFFFFF;
+    if (t) {
+        int64_t v = 0; NTSTATUS st = 0;
+        if (!tt_probe_read_i64(t, &v, &st)) return (NTSTATUS_)st;
+        ms = timeout_val_ms(v);
+    }
     DWORD saved = tt_get_last_error();
-    DWORD r = tt_wait(n, hs, type == 0 /* WaitAll */, timeout_ms(t), alertable);
+    DWORD r = tt_wait(n, local_hs, type == 0 /* WaitAll */, ms, alertable);
     if (r == 0xFFFFFFFF) return wait_failure(saved, n);
     return (NTSTATUS_)r;   /* WAIT_OBJECT_0+i, WAIT_ABANDONED_0+i, STATUS_TIMEOUT (0x102), STATUS_USER_APC (0xC0) */
 }
 static WINAPI NTSTATUS_ tt_NtWaitForSingleObject(HANDLE h, BOOLEAN alertable, const LONGLONG *t)
 {
+    DWORD ms = 0xFFFFFFFF;
+    if (t) {
+        int64_t v = 0; NTSTATUS st = 0;
+        if (!tt_probe_read_i64(t, &v, &st)) return (NTSTATUS_)st;
+        ms = timeout_val_ms(v);
+    }
     DWORD saved = tt_get_last_error();
-    DWORD r = tt_wait_single(h, timeout_ms(t), alertable);
+    DWORD r = tt_wait_single(h, ms, alertable);
     return r == 0xFFFFFFFF ? wait_failure(saved, 1) : (NTSTATUS_)r;
 }
 /* events, mutants, semaphores, timers, keyed events: src/ntdll_obj.cpp */

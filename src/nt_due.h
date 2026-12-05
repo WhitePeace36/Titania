@@ -37,10 +37,13 @@ uint32_t tt_clock_set_seq(void);
 /* an ntdll timeout (NULL: INFINITE) in ms for a wait that takes one, at most INFINITE - 1. The wall clock is read for
  * absolute ones only. Limits (audit2 L3): an absolute timeout is converted once, so it neither follows a clock set
  * nor lasts beyond ~49.7 days */
+static inline uint32_t tt_nt_timeout_val_ms(int64_t v)
+{
+    uint64_t ft = 0;
+    if (v > 0) { struct timespec n; clock_gettime(CLOCK_REALTIME, &n); ft = (uint64_t)n.tv_sec * 10000000 + (uint64_t)n.tv_nsec / 100 + 116444736000000000ULL; }
+    return tt_due_ms(tt_due_100ns(v, ft), 0xFFFFFFFEu);   /* (bug, audit2 9.14: -INT64_MIN overflowed) */
+}
 static inline uint32_t tt_nt_timeout_ms(const int64_t *t)
 {
-    if (!t) return 0xFFFFFFFFu;
-    uint64_t ft = 0;
-    if (*t > 0) { struct timespec n; clock_gettime(CLOCK_REALTIME, &n); ft = (uint64_t)n.tv_sec * 10000000 + (uint64_t)n.tv_nsec / 100 + 116444736000000000ULL; }
-    return tt_due_ms(tt_due_100ns(*t, ft), 0xFFFFFFFEu);   /* (bug, audit2 9.14: -INT64_MIN overflowed) */
+    return t ? tt_nt_timeout_val_ms(*t) : 0xFFFFFFFFu;
 }

@@ -938,34 +938,55 @@ static WINAPI LONG tt_NtSetIoCompletion(HANDLE h, ULONG_PTR key, void *ctx, LONG
     tt_iocp_post(o.get(), key, ctx, (DWORD)status, info);
     return 0;
 }
-/* an absolute one waits until then (bug, audit2 9.14: any absolute time timed out at once, and -INT64_MIN
- * overflowed) */
-static DWORD nt_timeout_ms(const LONGLONG *timeout) { return tt_nt_timeout_ms(timeout); }
 static WINAPI LONG tt_NtRemoveIoCompletion(HANDLE h, ULONG_PTR *key, void **ctx, IOSB_ *io, LONGLONG *timeout)
 {
+    if ((key && !tt_mem_writable(key, sizeof *key)) ||
+        (ctx && !tt_mem_writable(ctx, sizeof *ctx)) ||
+        (io && !tt_mem_writable(io, sizeof *io)))
+        return (LONG)0xC0000005;
+    DWORD ms = INFINITE;
+    if (timeout) {
+        int64_t tv = 0; NTSTATUS st = 0;
+        if (!tt_probe_read_i64(timeout, &tv, &st)) return (LONG)st;
+        ms = tt_nt_timeout_val_ms(tv);
+    }
     tt::Ref o = tt::handle(h, TT_OBJ_IOCP);
     if (!o) return (LONG)0xC0000008;
     packet pk; size_t n;
-    int r = port_remove(port_of(o.get()), &pk, 1, &n, nt_timeout_ms(timeout), false);
+    int r = port_remove(port_of(o.get()), &pk, 1, &n, ms, false);
     if (r != PR_OK) return r == PR_ABANDONED ? 0x80 /* STATUS_ABANDONED_WAIT_0 */ : 0x102;   /* STATUS_TIMEOUT */
-    if (key) *key = pk.key;
-    if (ctx) *ctx = pk.ov;
-    if (io) { io->Status = (LONG)pk.status; io->Information = pk.bytes; }
+    if (key) memcpy(key, &pk.key, sizeof *key);
+    if (ctx) memcpy(ctx, &pk.ov, sizeof *ctx);
+    if (io) { IOSB_ out = { (LONG)pk.status, pk.bytes }; memcpy(io, &out, sizeof out); }
     return 0;
 }
 /* FILE_IO_COMPLETION_INFORMATION */
 struct FIOCI_ { ULONG_PTR CompletionKey; ULONG_PTR CompletionValue; IOSB_ IoStatusBlock; };
 static WINAPI LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULONG count, ULONG *written, LONGLONG *timeout, BOOLEAN alertable)
 {
+    if (!count) return (LONG)0xC000000D;
+    if (!info || !written || (size_t)count > (~(size_t)0) / sizeof(FIOCI_) ||
+        !tt_mem_writable(info, (size_t)count * sizeof(FIOCI_)) ||
+        !tt_mem_writable(written, sizeof *written))
+        return (LONG)0xC0000005;
+    DWORD ms = INFINITE;
+    if (timeout) {
+        int64_t tv = 0; NTSTATUS st = 0;
+        if (!tt_probe_read_i64(timeout, &tv, &st)) return (LONG)st;
+        ms = tt_nt_timeout_val_ms(tv);
+    }
     tt::Ref o = tt::handle(h, TT_OBJ_IOCP);
     if (!o) return (LONG)0xC0000008;
-    if (!info || !count || !written) return (LONG)0xC000000D;
     packet pk[64]; size_t n;
-    int r = port_remove(port_of(o.get()), pk, count > 64 ? 64 : count, &n, nt_timeout_ms(timeout), alertable);
-    *written = (ULONG)n;
+    int r = port_remove(port_of(o.get()), pk, count > 64 ? 64 : count, &n, ms, alertable);
+    ULONG w = (ULONG)n;
+    memcpy(written, &w, sizeof w);
     if (r == PR_ALERTED) { run_apcs_now(); return 0xC0; /* STATUS_USER_APC */ }
     if (r != PR_OK) return r == PR_ABANDONED ? 0x80 : 0x102;
-    for (size_t i = 0; i < n; i++) { info[i].CompletionKey = pk[i].key; info[i].CompletionValue = (ULONG_PTR)pk[i].ov; info[i].IoStatusBlock.Status = (LONG)pk[i].status; info[i].IoStatusBlock.Information = pk[i].bytes; }
+    for (size_t i = 0; i < n; i++) {
+        FIOCI_ fi = { pk[i].key, (ULONG_PTR)pk[i].ov, { (LONG)pk[i].status, pk[i].bytes } };
+        memcpy(info + i, &fi, sizeof fi);
+    }
     return 0;
 }
 

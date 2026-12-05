@@ -1693,6 +1693,46 @@ int main(int argc, char **argv)
             signal(SIGABRT, SIG_DFL); abort();
         }, NULL);
     }
+    /* TITANIA_DEBUG>=1: capture guest thread stacks when killed externally with SIGTERM (e.g. Steam Stop).
+     * The signal handler itself only flips an atomic flag and wakes a dedicated watcher thread via futex
+     * (100% async-signal-safe; no mutex/malloc/logging in the handler), and SA_RESETHAND ensures a second
+     * SIGTERM terminates immediately with default disposition. */
+    if (tt_debug >= 1) {
+        static uint32_t sigterm_seen;
+        struct sigaction prev_term = {};
+        if (!sigaction(SIGTERM, NULL, &prev_term) && prev_term.sa_handler == SIG_DFL) {
+            pthread_t sth;
+            if (!pthread_create(&sth, NULL, [](void *) -> void * {
+                while (!__atomic_load_n(&sigterm_seen, __ATOMIC_ACQUIRE))
+                    tt_futex_wait(&sigterm_seen, 0, NULL);
+                extern void tt_dump_thread_stacks(void);
+                tt_log("SIGTERM: thread stacks\n");
+                tt_dump_thread_stacks();
+                struct timespec ts = { 0, 200000000 };   /* let SIG_STACKDUMP handlers flush to stderr */
+                nanosleep(&ts, NULL);
+                struct sigaction dfl = {};
+                dfl.sa_handler = SIG_DFL;
+                sigemptyset(&dfl.sa_mask);
+                sigaction(SIGTERM, &dfl, NULL);
+                sigset_t unb; sigemptyset(&unb); sigaddset(&unb, SIGTERM);
+                sigprocmask(SIG_UNBLOCK, &unb, NULL);
+                raise(SIGTERM);
+                _exit(128 + SIGTERM);
+            }, NULL)) {
+                pthread_detach(sth);
+                struct sigaction sa = {};
+                sa.sa_handler = [](int) {
+                    int e = errno;
+                    if (!__atomic_exchange_n(&sigterm_seen, 1, __ATOMIC_ACQ_REL))
+                        tt_futex_wake(&sigterm_seen, 1);
+                    errno = e;
+                };
+                sa.sa_flags = SA_RESTART | SA_RESETHAND;
+                sigemptyset(&sa.sa_mask);
+                sigaction(SIGTERM, &sa, NULL);
+            }
+        }
+    }
     /* other processes of this user may read our memory (ReadProcessMemory: crash reporters,
      * debuggers, anti-cheat-free tools), as same-user processes can on Windows; under Yama
      * ptrace_scope 1 that otherwise works only from an ancestor */

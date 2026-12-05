@@ -500,6 +500,72 @@ static inline __attribute__((always_inline)) bool tt_peek_u16(const void *a, uin
 fault:
     return false;
 }
+/* zero-syscall fault-safe 64-bit / pointer reads via tt_peek_table (i386 splits the 64-bit read so
+ * page-straddling LARGE_INTEGERs fault-handle either half) */
+static inline __attribute__((always_inline)) bool tt_peek_i64(const void *a, int64_t *out)
+{
+#ifdef __x86_64__
+    int64_t v;
+    __asm__ goto("1: movq (%1), %0\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                 : "=r"(v) : "r"(a) : "memory" : fault);
+    *out = v;
+    return true;
+fault:
+    return false;
+#else
+    uint32_t lo, hi;
+    __asm__ goto("1: movl (%2), %0\n"
+                 "2: movl 4(%2), %1\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n"
+                 ".long 1b - .\n.long %l[fault] - .\n"
+                 ".long 2b - .\n.long %l[fault] - .\n"
+                 ".popsection\n"
+                 : "=&r"(lo), "=r"(hi) : "r"(a) : "memory" : fault);
+    *out = (int64_t)(((uint64_t)hi << 32) | lo);
+    return true;
+fault:
+    return false;
+#endif
+}
+static inline __attribute__((always_inline)) bool tt_peek_ptr(const void *a, void **out)
+{
+    uintptr_t v;
+    __asm__ goto("1: mov (%1), %0\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                 : "=r"(v) : "r"(a) : "memory" : fault);
+    *out = (void *)v;
+    return true;
+fault:
+    return false;
+}
+extern __thread int tt_peek_fault_vm;   /* kernel32_heap.cpp / seh*.cpp: 1 if tt_peek_* consumed a PAGE_GUARD */
+uintptr_t tt_max_app_address(void);     /* kernel32_vm.cpp */
+static inline __attribute__((always_inline)) uintptr_t tt_probe_user_max(void)
+{
+#ifdef __x86_64__
+    return (uintptr_t)0x7FFFFFFEFFFFull;
+#else
+    return tt_max_app_address();
+#endif
+}
+/* User-mode NT syscall probe for a 64-bit value (PLARGE_INTEGER Timeout / DueTime): rejects NULL,
+ * wrap-around, kernel-space and [vsyscall] pointers without faulting, then reads via tt_peek_i64
+ * and maps a consumed PAGE_GUARD to STATUS_GUARD_PAGE_VIOLATION (0x80000001). */
+static inline __attribute__((always_inline)) bool tt_probe_read_i64(const LONGLONG *p, int64_t *out, NTSTATUS *status)
+{
+    uintptr_t a = (uintptr_t)p;
+    uintptr_t max = tt_probe_user_max();
+    if (!a || a > max || a + sizeof(int64_t) - 1 < a || a + sizeof(int64_t) - 1 > max) {
+        *status = STATUS_ACCESS_VIOLATION;
+        return false;
+    }
+    if (!tt_peek_i64(p, out)) {
+        *status = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */ : STATUS_ACCESS_VIOLATION;
+        return false;
+    }
+    return true;
+}
 bool tt_mem_readable(const void *p, size_t n);   /* probes without faulting (process_vm_readv) */
 bool tt_mem_writable(void *p, size_t n);         /* the same for writing (a byte per page read and written back) */
 /* page-wise guest string probing (1 tt_mem_readable call per 4 KiB page; safe_util.cpp):
@@ -776,6 +842,7 @@ void tt_trace_obj(const char *fn, const WCHAR *name, size_t n, DWORD access, HAN
                   const void *caller);
 void tt_trace_objA(const char *fn, const char *name, DWORD access, HANDLE h, bool create, const void *caller);
 void tt_trace_obj_nt(const char *fn, const void *oa, DWORD access, const HANDLE *out, NTSTATUS st, bool create, const void *caller);
+const void *tt_sud_unwrap_caller(const void *ra);   /* syscall.cpp: raw SUD syscall caller -> guest resume PC */
 #define TT_TRACE_NI __attribute__((noinline))
 /* named sections (shobj.cpp "named sections"), pagefile- and file-backed. file_fd >= 0 (with create): a section of
  * that file (the caller's descriptor; the result's fd is the reachable copy of it, never the caller's); size/prot: the

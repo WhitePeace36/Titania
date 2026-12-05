@@ -636,6 +636,7 @@ static WINAPI BOOL tt_TerminateThread(HANDLE h, DWORD code)
         }
         tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE;
     }
+    if (!tt_process_access_ok(h, 0x1 /* THREAD_TERMINATE */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (t == tt_current()) tt_ExitThread(code);
     terminate_thread(t, code);
     drop_live(t, code);

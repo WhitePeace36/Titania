@@ -1461,10 +1461,8 @@ static WINAPI DWORD tt_ResumeThread(HANDLE h)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return (DWORD)-1; }
-    if (tt_thread_obj_remote(o.get())) {   /* a child's primary thread, another process's (OpenThread: its rights) */
-        if (!tt_process_access_ok(h, 0x1002 /* THREAD_SUSPEND_RESUME, THREAD_RESUME */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
-        return tt_rthread_suspend(o.get(), true);
-    }
+    if (!tt_process_access_ok(h, 0x1002 /* THREAD_SUSPEND_RESUME, THREAD_RESUME */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
+    if (tt_thread_obj_remote(o.get())) return tt_rthread_suspend(o.get(), true);
     return resume_thread(o->u.thread.t);
 }
 static WINAPI DWORD tt_SuspendThread(HANDLE h)
@@ -1477,6 +1475,7 @@ static WINAPI DWORD tt_SuspendThread(HANDLE h)
         }
         tt_set_last_error(ERROR_INVALID_HANDLE); return (DWORD)-1;
     }
+    if (!tt_process_access_ok(h, 0x2 /* THREAD_SUSPEND_RESUME */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
     if (t->finished) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
     return suspend_thread(t, false);
 }
@@ -1918,6 +1917,7 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set)
         return tt_rthread_context(href.get(), c, set);
     }
     if (!t || !c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!tt_process_access_ok(h, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (t == tt_current()) {
         /* only its debug registers (hardware breakpoints on itself, as anti-tamper and hooking code sets them) */
         DWORD f = c->ContextFlags & ~(DWORD)CONTEXT_ARCH;

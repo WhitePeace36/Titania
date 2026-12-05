@@ -138,24 +138,49 @@ static WINAPI NTSTATUS tt_RtlCreateUserThread(HANDLE process, void *sd, BOOLEAN 
 }
 static WINAPI NTSTATUS tt_NtOpenThread(HANDLE *out, DWORD access, const OA *oa, const CLIENT_ID_ *cid)
 {
-    if (!out || !cid) return ST_ACCESS_VIOLATION;
-    if (cid->UniqueProcess && (ULONG_PTR)cid->UniqueProcess != (ULONG_PTR)getpid()) return ST_INVALID_CID;
+    if (!out || !cid || !tt_mem_writable(out, sizeof(HANDLE)) || !tt_mem_readable(cid, sizeof *cid)) return ST_ACCESS_VIOLATION;
+    if (oa && !tt_mem_readable(oa, sizeof *oa)) return ST_ACCESS_VIOLATION;
+    CLIENT_ID_ c;
+    memcpy(&c, cid, sizeof c);
+    ULONG attrs = 0;
+    if (oa) memcpy(&attrs, &oa->Attributes, sizeof attrs);
+    if (c.UniqueProcess && (ULONG_PTR)c.UniqueProcess != (ULONG_PTR)getpid()) return ST_INVALID_CID;
     API(ot, "kernel32", OpenThread, HANDLE (WINAPI *OpenThread_t)(DWORD, BOOL, DWORD));
     KeepLastError keep;
-    HANDLE h = ot(access, oa && (oa->Attributes & 2), (DWORD)(ULONG_PTR)cid->UniqueThread);
-    if (!h) return tt_get_last_error() == ERROR_INVALID_PARAMETER ? ST_INVALID_CID : last_status();
-    *out = h;
-    return ST_SUCCESS;
+    HANDLE h = ot(access, (attrs & 2) != 0, (DWORD)(ULONG_PTR)c.UniqueThread);
+    NTSTATUS st = h ? ST_SUCCESS : (tt_get_last_error() == ERROR_INVALID_PARAMETER ? ST_INVALID_CID : last_status());
+    if (h) memcpy(out, &h, sizeof h);
+    if (__builtin_expect(tt_debug, 0) && tt_thread_has_teb() && (DWORD)(ULONG_PTR)c.UniqueThread == (DWORD)tt_current()->tid)
+        TT_TRACE("NtOpenThread(self tid=%u, access=%#x, h=%p) -> %#x from %p\n",
+                 (unsigned)(ULONG_PTR)c.UniqueThread, (unsigned)access, h, (unsigned)st,
+                 tt_sud_unwrap_caller(__builtin_return_address(0)));
+    return st;
 }
 static WINAPI NTSTATUS tt_NtSuspendThread(HANDLE h, ULONG *prev)
 {
+    if (prev && !tt_mem_writable(prev, sizeof(ULONG))) return ST_ACCESS_VIOLATION;
     tt::Ref r;
     if (NTSTATUS st = thread_ref(h, r)) return st;
+    if (!tt_process_access_ok(h, 0x2 /* THREAD_SUSPEND_RESUME */)) {
+        if (__builtin_expect(tt_debug, 0))
+            TT_TRACE("NtSuspendThread(h=%p, prev=%p) -> STATUS_ACCESS_DENIED from %p\n",
+                     h, prev, tt_sud_unwrap_caller(__builtin_return_address(0)));
+        return ST_ACCESS_DENIED;
+    }
+    if (__builtin_expect(tt_debug, 0) && tt_thread_has_teb() && r->u.thread.t == tt_current())
+        TT_TRACE("NtSuspendThread(self h=%p, prev=%p) from %p\n",
+                 h, prev, tt_sud_unwrap_caller(__builtin_return_address(0)));
     API(st_, "kernel32", SuspendThread, DWORD (WINAPI *SuspendThread_t)(HANDLE));
     KeepLastError keep;
     DWORD n = st_(h);
-    if (n == 0xFFFFFFFF) return last_status();
-    if (prev) *prev = n;
+    if (n == 0xFFFFFFFF) {
+        NTSTATUS err = last_status();
+        if (__builtin_expect(tt_debug, 0))
+            TT_TRACE("NtSuspendThread(h=%p, prev=%p) -> %#x from %p\n",
+                     h, prev, (unsigned)err, tt_sud_unwrap_caller(__builtin_return_address(0)));
+        return err;
+    }
+    if (prev) memcpy(prev, &n, sizeof n);
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_NtResumeThread(HANDLE h, ULONG *prev)
@@ -331,6 +356,7 @@ static WINAPI NTSTATUS tt_NtQueueApcThread(HANDLE h, void *fn, ULONG_PTR a1, ULO
 {
     tt::Ref r;
     if (NTSTATUS st = thread_ref(h, r)) return st;
+    if (!tt_process_access_ok(h, 0x10 /* THREAD_SET_CONTEXT */)) return ST_ACCESS_DENIED;
     if (!fn) return ST_INVALID_PARAMETER;
     apc3 *a = (apc3 *)malloc(sizeof *a);
     if (!a) return ST_NO_MEMORY;

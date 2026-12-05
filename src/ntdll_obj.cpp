@@ -231,20 +231,18 @@ static uint64_t nt_timeout_rel_100ns(LONGLONG v)
     uint64_t now = realtime_100ns(), abs = (uint64_t)v;
     return abs > now ? abs - now : 0;
 }
-/* NT timeout (NULL infinite, negative relative 100 ns, positive absolute FILETIME) -> ms for kernel32 */
-DWORD timeout_ms(const LONGLONG *t)
+/* NT timeout value (negative relative 100 ns, positive absolute FILETIME) -> ms for kernel32 */
+DWORD timeout_val_ms(int64_t v)
 {
-    if (!t) return INFINITE;
-    uint64_t d = nt_timeout_rel_100ns(*t);
+    uint64_t d = nt_timeout_rel_100ns(v);
     if (!d) return 0;
     uint64_t ms = (d + 9999) / 10000;
     return ms >= INFINITE ? INFINITE : (DWORD)ms;   /* more than 49 days: no timeout */
 }
 /* ... -> an absolute CLOCK_MONOTONIC deadline in ns (-1: none) */
-int64_t deadline_ns(const LONGLONG *t)
+int64_t deadline_val_ns(int64_t v)
 {
-    if (!t) return -1;
-    uint64_t d = nt_timeout_rel_100ns(*t);
+    uint64_t d = nt_timeout_rel_100ns(v);
     if (!d) return mono_ns();
     /* beyond what the clock holds (the deadline's seconds must fit a 32-bit time_t on i386, and d * 100
      * overflowed before that): no deadline */
@@ -1082,15 +1080,18 @@ static bool timer_signaled(tt_object *o) { tt_obj_lock(o); tt_shobj_lock(o); boo
 /* the APC routine has the PTIMERAPCROUTINE signature; period in ms */
 static WINAPI NTSTATUS tt_NtSetTimer(HANDLE h, const LONGLONG *due, void *apc, void *ctx, BOOLEAN resume, LONG period, BOOLEAN *prev)
 {
+    int64_t due_val = 0; NTSTATUS st = 0;
+    if (!tt_probe_read_i64(due, &due_val, &st)) return st;
+    if (prev && !tt_mem_writable(prev, sizeof(BOOLEAN))) return ST_ACCESS_VIOLATION;
     KeepLastError keep;
-    tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_TIMER, r);
+    tt::Ref r; st = typed(h, TT_OBJ_TIMER, r);
     if (st) return st;
-    if (!due) return ST_ACCESS_VIOLATION;
     if (period < 0) return ST_INVALID_PARAMETER;
     bool was = timer_signaled(r.get());
     API(swt, "kernel32", SetWaitableTimer, BOOL (WINAPI *SetWaitableTimer_t)(HANDLE, const LONGLONG *, LONG, void *, void *, BOOL));
-    if (!swt(h, due, period, apc, ctx, FALSE)) return ST_INVALID_PARAMETER;
-    if (prev) *prev = was;
+    LONGLONG local_due = (LONGLONG)due_val;
+    if (!swt(h, &local_due, period, apc, ctx, FALSE)) return ST_INVALID_PARAMETER;
+    if (prev) { BOOLEAN b = was ? 1 : 0; memcpy(prev, &b, sizeof b); }
     return resume ? (NTSTATUS)0x40000025 /* STATUS_TIMER_RESUME_IGNORED: no wake from suspend */ : ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_NtCancelTimer(HANDLE h, BOOLEAN *state)
@@ -1127,9 +1128,15 @@ static WINAPI NTSTATUS tt_NtQueryTimer(HANDLE h, int cls, void *buf, ULONG len, 
 
 static WINAPI NTSTATUS tt_NtSignalAndWaitForSingleObject(HANDLE sig, HANDLE wait, BOOLEAN alertable, const LONGLONG *timeout)
 {
+    DWORD ms = INFINITE;
+    if (timeout) {
+        int64_t v = 0; NTSTATUS st = 0;
+        if (!tt_probe_read_i64(timeout, &v, &st)) return st;
+        ms = timeout_val_ms(v);
+    }
     KeepLastError keep;
     API(soaw, "kernel32", SignalObjectAndWait, DWORD (WINAPI *SignalObjectAndWait_t)(HANDLE, HANDLE, DWORD, BOOL));
-    DWORD r = soaw(sig, wait, timeout_ms(timeout), alertable);
+    DWORD r = soaw(sig, wait, ms, alertable);
     if (r != WAIT_FAILED) return (NTSTATUS)r;   /* 0, 0x80 abandoned, 0xC0 user APC, 0x102 timeout */
     switch (tt_get_last_error()) {
     case ERROR_NOT_OWNER: return ST_MUTANT_NOT_OWNED;
@@ -1169,6 +1176,11 @@ ACCESS_MASK keyed_rights(ACCESS_MASK a)
 NTSTATUS keyed_op(HANDLE h, const void *key, const LONGLONG *timeout, bool release)
 {
     if ((ULONG_PTR)key & 1) return ST_INVALID_PARAMETER_1;
+    int64_t tv = 0;
+    if (timeout) {
+        NTSTATUS st = 0;
+        if (!tt_probe_read_i64(timeout, &tv, &st)) return st;
+    }
     tt::Ref ref;
     keyed_event *k = &global_keyed;
     if (h) {
@@ -1179,7 +1191,7 @@ NTSTATUS keyed_op(HANDLE h, const void *key, const LONGLONG *timeout, bool relea
         if (rights && !(rights & (release ? KEYEDEVENT_WAKE : KEYEDEVENT_WAIT))) return ST_ACCESS_DENIED;
         k = (keyed_event *)ref->u.custom.data;
     }
-    int64_t deadline = deadline_ns(timeout);
+    int64_t deadline = timeout ? deadline_val_ns(tv) : -1;
     pthread_mutex_lock(&k->lock);
     for (keyed_entry **pp = &k->head; *pp; pp = &(*pp)->next) {
         keyed_entry *e = *pp;
@@ -1300,8 +1312,13 @@ static WINAPI NTSTATUS tt_NtAlertThreadByThreadId(HANDLE tid)
 static WINAPI NTSTATUS tt_NtWaitForAlertByThreadId(const void *address, const LONGLONG *timeout)
 {
     (void)address;
+    int64_t deadline = -1;
+    if (timeout) {
+        int64_t tv = 0; NTSTATUS st = 0;
+        if (!tt_probe_read_i64(timeout, &tv, &st)) return st;
+        deadline = deadline_val_ns(tv);
+    }
     tt_thread *me = tt_current();
-    int64_t deadline = deadline_ns(timeout);
     for (;;) {
         if (__atomic_exchange_n(&me->alert_word, 0, __ATOMIC_ACQ_REL)) return ST_ALERTED;
         if (!futex_wait_until(&me->alert_word, 0, deadline))
