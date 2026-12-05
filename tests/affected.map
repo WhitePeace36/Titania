@@ -180,3 +180,4 @@ src/cryptnet.cpp        ^(wintrust_cryptnet|crypt32|export_parity|builtin)
 src/cryptdlg.cpp        ^(wintrust_cryptnet|export_parity|builtin)
 src/nsi.cpp             ^(IP helper|nsi_dns|netprofm|export_parity|builtinprog)
 src/iphlpapi_shared.h   ^(IP helper|nsi_dns|netprofm|network carrier|export_parity)
+src/httpapi.cpp         ^(httpapi|export_parity)\b
