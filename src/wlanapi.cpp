@@ -1171,7 +1171,7 @@ bool has_other_cb_locked(const wlan_handle &h, bool filter_epoch = false, uint32
     pthread_t self = pthread_self();
     for (const active_cb_rec &r : h.active_cbs) {
         if (pthread_equal(r.tid, self)) continue;
-        if (filter_epoch && r.epoch > max_epoch) continue;
+        if (filter_epoch && (int32_t)(r.epoch - max_epoch) > 0) continue;
         return true;
     }
     return false;
@@ -1610,7 +1610,7 @@ static WINAPI DWORD tt_WlanRegisterNotification(HANDLE hClientHandle, DWORD dwNo
         if (need_drain) {
             e->waiters++;
             while (st.handles[idx].gen == my_gen &&
-                   has_other_cb_locked(st.handles[idx], dwNotifSource != WLAN_NOTIF_SRC_NONE, drain_epoch))
+                   has_other_cb_locked(st.handles[idx], true, drain_epoch))
                 pthread_cond_wait(&st.cb_cond, &st.lock);
             st.handles[idx].waiters--;
         }
@@ -2308,7 +2308,11 @@ static WINAPI DWORD tt_WlanSetProfileCustomUserData(HANDLE hClientHandle, const 
 static WINAPI DWORD tt_WlanSetProfileList(HANDLE hClientHandle, const GUID *pInterfaceGuid, DWORD dwItems,
                                           const WCHAR **strProfileNames, void *pReserved)
 {
-    if (!hClientHandle || !pInterfaceGuid || pReserved || (dwItems && !strProfileNames)) return ERR_INVALID_PARAMETER_;
+    if (!hClientHandle || !pInterfaceGuid || pReserved || (dwItems && !strProfileNames) || dwItems > 4096)
+        return ERR_INVALID_PARAMETER_;
+    for (DWORD i = 0; i < dwItems; i++) {
+        if (!strProfileNames[i]) return ERR_INVALID_PARAMETER_;
+    }
     DWORD herr = check_handle(hClientHandle);
     if (herr) return herr;
     wlan_if_snap snap;
@@ -2320,7 +2324,6 @@ static WINAPI DWORD tt_WlanSetProfileList(HANDLE hClientHandle, const GUID *pInt
     std::vector<wlan_profile> reordered;
     std::vector<bool> used(c.profiles.size(), false);
     for (DWORD i = 0; i < dwItems; i++) {
-        if (!strProfileNames[i]) return ERR_INVALID_PARAMETER_;
         std::u16string want((const char16_t *)strProfileNames[i]);
         for (size_t j = 0; j < c.profiles.size(); j++) {
             if (!used[j] && c.profiles[j].name == want) {

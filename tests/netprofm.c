@@ -719,6 +719,12 @@ static void test_wlanapi(IP_ADAPTER_ADDRESSES *aa)
         BYTE rs_buf[12] = {0};
         CHECK(pSetIf(cli2, &bogus, wlan_intf_opcode_radio_state, sizeof rs_buf, rs_buf, NULL) == ERROR_NOT_FOUND);
 
+        /* WlanSetProfileList with a NULL element must fail with ERROR_INVALID_PARAMETER before mutating state */
+        if (pSetProfList) {
+            LPCWSTR bad_list[2] = { L"Existing", NULL };
+            CHECK(pSetProfList(cli2, &bogus, 2, bad_list, NULL) == ERROR_INVALID_PARAMETER);
+        }
+
         CHECK(pScan(cli2, &bogus, NULL, NULL, NULL) == ERROR_NOT_FOUND);
         CHECK(pBss(cli2, &bogus, NULL, dot11_BSS_type_any, FALSE, NULL, &bl) == ERROR_NOT_FOUND);
         PWLAN_AVAILABLE_NETWORK_LIST_V2 al2 = NULL;
@@ -753,6 +759,19 @@ static void test_wlanapi(IP_ADAPTER_ADDRESSES *aa)
                 for (DWORD k = 0; k < pl->dwNumberOfItems; k++)
                     if (!wcscmp(pl->ProfileInfo[k].strProfileName, L"TtTestB")) cnt_b++;
                 CHECK(cnt_b == 1);
+                pFree(pl);
+            }
+            /* NULL element in WlanSetProfileList must fail without emptying earlier existing profiles */
+            LPCWSTR bad_order[2] = { L"TtTestB", NULL };
+            CHECK(pSetProfList(cli2, g, 2, bad_order, NULL) == ERROR_INVALID_PARAMETER);
+            pl = NULL;
+            if (pProfList(cli2, g, NULL, &pl) == ERROR_SUCCESS && pl) {
+                int cnt_a = 0, cnt_b = 0;
+                for (DWORD k = 0; k < pl->dwNumberOfItems; k++) {
+                    if (!wcscmp(pl->ProfileInfo[k].strProfileName, L"TtTestA")) cnt_a++;
+                    if (!wcscmp(pl->ProfileInfo[k].strProfileName, L"TtTestB")) cnt_b++;
+                }
+                CHECK(cnt_a == 1 && cnt_b == 1);
                 pFree(pl);
             }
             /* WlanRenameProfile: missing source -> ERROR_NOT_FOUND; self-rename -> ERROR_SUCCESS; collision -> ERROR_ALREADY_EXISTS */
