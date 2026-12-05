@@ -150,10 +150,13 @@ std::vector<ifc> tt_net::interfaces()
     gateways(list);
     {
         tt::ScopedLock l(ifc_cache_lock);
-        ifc_cache_list = list;
-        uint64_t now = ifc_now_ms();
-        ifc_cache_ms = now ? now : 1;
-        ifc_clean_gen = target;
+        /* a scan that began before the cached one (older target) does not replace it */
+        if (!ifc_cache_ms || (int32_t)(target - ifc_clean_gen) >= 0) {
+            ifc_cache_list = list;
+            uint64_t now = ifc_now_ms();
+            ifc_cache_ms = now ? now : 1;
+            ifc_clean_gen = target;
+        }
     }
     return list;
 }
@@ -941,6 +944,7 @@ WINAPI DWORD monitor(void *)
     sa.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE;
     if (fd < 0 || bind(fd, (sockaddr *)&sa, sizeof sa)) { if (fd >= 0) close(fd); return 1; }
     const unsigned mask = IFF_UP | IFF_RUNNING;
+    ifc_cache_invalidate();                 /* not a snapshot from before the bind */
     std::vector<ifc> prev = interfaces();   /* after bind: no change is lost between the two */
     std::map<unsigned, unsigned> state;     /* ifindex -> IFF_UP | IFF_RUNNING */
     for (const ifc &i : prev) state[i.index] = i.flags & mask;
@@ -955,6 +959,7 @@ WINAPI DWORD monitor(void *)
             n = 0;   /* messages lost: treat as a change of everything */
         }
         bool lost = n == 0, addr = lost, route = lost, addr4 = lost, addr6 = lost, route4 = lost, route6 = lost;
+        if (lost) ifc_cache_invalidate();
         struct link_change { unsigned index; int type; };
         struct addr_change { unsigned index; int type; sockaddr_storage a; };
         std::vector<link_change> links; std::vector<addr_change> addrs, refreshed;
@@ -996,6 +1001,7 @@ WINAPI DWORD monitor(void *)
                 else if (c.type == 1) { c.type = 0; refreshed.push_back(c); }   /* MibParameterNotification only */
             }
             if ((h->nlmsg_type == RTM_NEWROUTE || h->nlmsg_type == RTM_DELROUTE) && h->nlmsg_len >= NLMSG_LENGTH(sizeof(rtmsg))) {
+                ifc_cache_invalidate();   /* the adapters' default gateways (gateways()) */
                 route = true;
                 const rtmsg *rm = (const rtmsg *)NLMSG_DATA(h);
                 if (rm->rtm_family == AF_INET) route4 = true;

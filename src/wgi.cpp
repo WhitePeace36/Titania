@@ -25,7 +25,6 @@
  */
 #include "winrt.h"
 #include "joystick.h"
-bool tt_joy_battery_cached(uint32_t id, tt_joy_battery_info *out);   /* src/xinput.cpp */
 #include <dirent.h>
 #include <limits.h>
 #include <string>

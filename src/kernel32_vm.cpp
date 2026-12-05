@@ -1115,6 +1115,7 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
             res = a;
             if (k >= 0) rview_commit(k, a, size);
             region_set(a, size, prot, MEM_COMMIT);   /* the range may span regions split earlier */
+            region_ensure_slack_locked();   /* refill the nodes a guard fault may need (as VirtualProtect) */
         }
     } else res = alloc_new_locked(addr ? (void *)((uintptr_t)addr & ~0xFFFFul) : NULL, size, type, prot, 0, 0, 0x10000);
     mem_lock_leave();

@@ -73,6 +73,7 @@ struct {
     int (*get_error)(void *); void (*set_error)(void *, int);   /* X509_STORE_CTX_get_error/set_error */
     void *(*get_cert_store)(void *); void *(*d2i_x509)(void *, const unsigned char **, long);   /* SSL_CTX_get_cert_store, d2i_X509 */
     int (*store_add_cert)(void *, void *); void (*x509_free)(void *);                          /* X509_STORE_add_cert, X509_free */
+    int (*check_purpose)(void *, int, int);                                                    /* X509_check_purpose */
     void *roots[8];
     int nroots;
     bool ok;
@@ -99,6 +100,7 @@ void ossl_load(void)
     *(void **)&ossl.d2i_x509 = dlsym(cu.lib, "d2i_X509");
     *(void **)&ossl.store_add_cert = dlsym(cu.lib, "X509_STORE_add_cert");
     *(void **)&ossl.x509_free = dlsym(cu.lib, "X509_free");
+    *(void **)&ossl.check_purpose = dlsym(cu.lib, "X509_check_purpose");
     ossl.ok = ossl.ctx_set_verify && ossl.get_error && ossl.set_error && ossl.get_cert_store && ossl.d2i_x509 && ossl.store_add_cert && ossl.x509_free;
     if (ossl.ok) {
         /* Parse Microsoft's roots once at init so ossl_ctx_fn avoids per-handshake DER decoding. */
@@ -106,7 +108,12 @@ void ossl_load(void)
         int n = tt_windows_root_ders(ders, lens, 8);
         for (int i = 0; i < n; i++) {
             const unsigned char *p = ders[i];
-            if (void *x = ossl.d2i_x509(nullptr, &p, (long)lens[i])) ossl.roots[ossl.nroots++] = x;
+            void *x = ossl.d2i_x509(nullptr, &p, (long)lens[i]);
+            if (!x) continue;
+            /* every connection's store shares these X509s: fill their extension cache now, while one thread
+             * owns them (OpenSSL 1.1.1 fills it lazily during verification, unlocked: a data race) */
+            if (ossl.check_purpose) ossl.check_purpose(x, -1, 0);
+            ossl.roots[ossl.nroots++] = x;
         }
     }
     *(void **)&ossl.peer_cert = dlsym(cu.lib, "SSL_get1_peer_certificate");   /* 3.0; before: the same under the old name */

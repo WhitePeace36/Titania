@@ -1488,11 +1488,22 @@ public:
     tt::IUnknown *session_ctl_ = nullptr;   /* GetService(IAudioSessionControl): one object per client (lock_) */
 private:
     /* per-channel peaks of frames that went to (or came from) the device: IAudioMeterInformation */
+    /* Measured while a meter exists and for a grace time after one was last created, read or released:
+     * programs poll with short-lived meters (Activate, GetPeakValue, Release), which would otherwise never
+     * see a measured period. No cost for programs that never meter (meter_until_ stays 0). */
     static int meter_refs_;
-    static inline bool meter_active() { return __atomic_load_n(&meter_refs_, __ATOMIC_RELAXED) > 0; }
+    static UINT64 meter_until_;
+    static constexpr UINT64 METER_GRACE = 50000000;   /* 5 s in 100 ns units */
+    static inline bool meter_active()
+    {
+        if (__atomic_load_n(&meter_refs_, __ATOMIC_RELAXED) > 0) return true;
+        UINT64 until = __atomic_load_n(&meter_until_, __ATOMIC_RELAXED);
+        return until && now_100ns() < until;
+    }
 public:
-    static void meter_add() { __atomic_add_fetch(&meter_refs_, 1, __ATOMIC_RELAXED); }
-    static void meter_sub() { __atomic_sub_fetch(&meter_refs_, 1, __ATOMIC_RELAXED); }
+    static void meter_touch() { __atomic_store_n(&meter_until_, now_100ns() + METER_GRACE, __ATOMIC_RELAXED); }
+    static void meter_add() { __atomic_add_fetch(&meter_refs_, 1, __ATOMIC_RELAXED); meter_touch(); }
+    static void meter_sub() { meter_touch(); __atomic_sub_fetch(&meter_refs_, 1, __ATOMIC_RELAXED); }
 private:
     void measure_peaks(const BYTE *p, UINT32 frames, float *pk)
     {
@@ -1865,6 +1876,7 @@ WCHAR *co_u16dup(const std::u16string &s) { return tt_co_wcsdup(s.empty() ? empt
  * the whole endpoint or one session. Like on Windows a meter reads 0 while no stream runs; other
  * processes' streams are not seen (the server mixes them). */
 int AudioClient::meter_refs_ = 0;
+UINT64 AudioClient::meter_until_ = 0;
 
 class Meter final : public tt::Com<Meter, IAudioMeterInformation> {
     Device *d_;
@@ -1878,6 +1890,7 @@ public:
     {
         for (unsigned c = 0; c < n; c++) pk[c] = 0.0f;
         if (__atomic_load_n(&d_->state, __ATOMIC_ACQUIRE) != DEVICE_STATE_ACTIVE) return AUDCLNT_E_DEVICE_INVALIDATED;
+        AudioClient::meter_touch();
         UINT64 now = now_100ns();
         tt::ScopedLock l(sess_lock);
         for (Session *s : sessions) {

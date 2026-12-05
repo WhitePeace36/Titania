@@ -2524,7 +2524,7 @@ static WINAPI void tt_AcquireSRWLockExclusive(SRWLOCK *l)
 static WINAPI void tt_AcquireSRWLockShared(SRWLOCK *l)
 {
     uint32_t *s = (uint32_t *)l;
-    for (int spin = 0;; spin++) {
+    for (int spin = 0;; spin += spin < 100) {   /* saturates: retries after waits never overflow it */
         uint32_t v = __atomic_load_n(s, __ATOMIC_RELAXED);
         if (!(v & (SRW_EXCL | SRW_WWAIT_MASK))) {
             if ((v & SRW_SHARED_MASK) == SRW_SHARED_MASK) { __builtin_ia32_pause(); continue; }

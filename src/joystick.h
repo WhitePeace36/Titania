@@ -55,6 +55,9 @@ bool tt_joy_battery(const char *dev_path, tt_joy_battery_info *out);
 /* XInputGetBatteryInformation's view of a controller (BATTERY_TYPE_*, BATTERY_LEVEL_*): the last reading,
  * never sysfs on the caller's thread; false if the device is gone */
 bool tt_joy_xinput_battery(uint32_t id, uint8_t *type, uint8_t *level);
+/* Windows.Gaming.Input's battery report (src/wgi.cpp) from the same cache: the last full reading, never
+ * sysfs or HID on the caller's thread (a stale one is refreshed in the background); false if the device is gone */
+bool tt_joy_battery_cached(uint32_t id, tt_joy_battery_info *out);
 
 /* force feedback: effect upload (e->id -1 for a new slot; returns the slot or -errno), playback
  * (count 0 stops), erase, and the device-wide FF_GAIN / FF_AUTOCENTER (0..0xffff). The ioctl or write runs

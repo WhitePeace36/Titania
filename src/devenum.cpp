@@ -3417,8 +3417,12 @@ WINAPI DWORD watcher(void *)
     __atomic_store_n(&watcher_tid, (DWORD)syscall(SYS_gettid), __ATOMIC_RELEASE);
     int in = inotify_init1(IN_CLOEXEC);
     if (in < 0) return 0;
-    if (inotify_add_watch(in, tt_hid_dev_dir(), IN_CREATE | IN_DELETE | IN_ATTRIB | IN_MOVED_TO | IN_MOVED_FROM) >= 0)
+    if (inotify_add_watch(in, tt_hid_dev_dir(), IN_CREATE | IN_DELETE | IN_ATTRIB | IN_MOVED_TO | IN_MOVED_FROM) >= 0) {
+        /* the tree from before the watch may be stale: dirty it first, so a sync_nodes that sees the
+         * watcher active (and skips its TTL) still rescans once */
+        __atomic_add_fetch(&sync_dirty_gen, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&watcher_active, 1, __ATOMIC_RELEASE);
+    }
     rescan_and_notify();   /* anything that changed between the registration and the watch */
     char buf[4096] __attribute__((aligned(8)));
     int kfd = __atomic_load_n(&kick_fd, __ATOMIC_ACQUIRE);
@@ -3435,7 +3439,8 @@ WINAPI DWORD watcher(void *)
         bool hid = false;
         for (char *p = buf; p < buf + r; ) {
             struct inotify_event *e = (struct inotify_event *)p;
-            if (e->len && !strncmp(e->name, "hidraw", 6)) hid = true;
+            /* a queue overflow lost events: rescan as if a node changed */
+            if ((e->mask & IN_Q_OVERFLOW) || (e->len && !strncmp(e->name, "hidraw", 6))) hid = true;
             p += sizeof *e + e->len;
         }
         if (!hid) continue;
@@ -3445,6 +3450,9 @@ WINAPI DWORD watcher(void *)
         for (int i = 0; i < 4 && poll(&pf, 1, 50) > 0; i++) { r = read(in, buf, sizeof buf); (void)r; }
         rescan_and_notify();
     }
+    /* no more change events: back to sync_nodes' TTL, and rescan on the next call */
+    __atomic_store_n(&watcher_active, 0, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&sync_dirty_gen, 1, __ATOMIC_RELEASE);
     close(in);
     return 0;
 }

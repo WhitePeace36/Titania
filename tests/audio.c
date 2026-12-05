@@ -492,6 +492,26 @@ static void test_meter(IMMDevice *dev, IMMDevice *mic)
         ISimpleAudioVolume_SetMasterVolume(sv, 1.0f, NULL);
         ISimpleAudioVolume_Release(sv);
     }
+    /* short-lived meters (Activate, GetPeakValue, Release: how programs poll) read the peaks too (bug: with no
+     * meter alive between two polls nothing was measured, and every new meter read 0) */
+    if (sm) { IAudioMeterInformation_Release(sm); sm = NULL; }
+    IAudioMeterInformation_Release(m); m = NULL;
+    meter_run(ac, rc, &ph, 200);   /* no meter exists now: longer than the peaks' 100 ms window */
+    {
+        int polled = 0;
+        float last = -1;
+        for (int i = 0; i < 5; i++) {
+            IAudioMeterInformation *pm = NULL;
+            if (IMMDevice_Activate(dev, &IID_IAudioMeterInformation, CLSCTX_ALL, NULL, (void **)&pm) != S_OK || !pm) break;
+            HRESULT hr = IAudioMeterInformation_GetPeakValue(pm, &last);
+            IAudioMeterInformation_Release(pm);
+            if (hr == S_OK && fabsf(last - 0.5f) < 0.02f) polled++;
+            meter_run(ac, rc, &ph, 150);
+        }
+        CHECK(polled == 5, "short-lived meters read the stream's peak (%d of 5, last %f)", polled, last);
+    }
+    CHECK(IMMDevice_Activate(dev, &IID_IAudioMeterInformation, CLSCTX_ALL, NULL, (void **)&m) == S_OK && m, "Activate(IAudioMeterInformation) again");
+    if (!m) { IAudioClient_Stop(ac); IAudioRenderClient_Release(rc); IAudioClient_Release(ac); return; }
     /* stopped: back to 0 */
     IAudioClient_Stop(ac);
     Sleep(150);
