@@ -5189,11 +5189,16 @@ static void test_topic350_parity(void)
             CHECK(pNtSetTimer(tm, noacc, NULL, NULL, FALSE, 0, NULL) == ST_AV);
             CHECK(pNtSetTimer(tm, &soon, NULL, NULL, FALSE, 0, (BOOLEAN *)(pages + 0x1000)) == ST_AV);
             CHECK(pNtSetTimer(tm, &soon, NULL, NULL, FALSE, 0, (BOOLEAN *)(ULONG_PTR)0x100) == ST_AV);
+            CHECK(VirtualProtect(guard_p, 0x1000, PAGE_READWRITE | PAGE_GUARD, &oldp));
+            CHECK(pNtSetTimer(tm, &soon, NULL, NULL, FALSE, 0, (BOOLEAN *)guard_p) == ST_GUARD);
             struct { LARGE_INTEGER rem; BOOLEAN state; } tbi;
             memset(&tbi, 0xCC, sizeof tbi);
             CHECK(pNtQueryTimer(tm, 0, &tbi, 16, NULL) == 0 && tbi.rem.QuadPart == 0 && tbi.state == FALSE);
             CloseHandle(tm);
         }
+        /* NtSuspendThread on self with PAGE_GUARD prev returns STATUS_GUARD_PAGE_VIOLATION without self-suspending */
+        CHECK(VirtualProtect(guard_p, 0x1000, PAGE_READWRITE | PAGE_GUARD, &oldp));
+        CHECK(pNtSuspendThread(GetCurrentThread(), (ULONG *)guard_p) == ST_GUARD);
 
         CloseHandle(ev);
         VirtualFree(pages, 0, MEM_RELEASE);
@@ -5352,6 +5357,12 @@ static void test_topic350_parity(void)
                 void *qit_start = NULL;
                 CHECK(pNtQueryInformationThread(GetCurrentThread(), 9, &qit_start, sizeof qit_start, NULL) == 0 &&
                       qit_start != NULL && qit_start == spi_self_start);
+                /* Unaligned output buffer for NtQueryInformationThread(9) */
+                BYTE qit_unaligned[sizeof(void *) + 4];
+                memset(qit_unaligned, 0xAA, sizeof qit_unaligned);
+                CHECK(pNtQueryInformationThread(GetCurrentThread(), 9, qit_unaligned + 1, sizeof(void *), NULL) == 0);
+                void *qit_u = NULL; memcpy(&qit_u, qit_unaligned + 1, sizeof qit_u);
+                CHECK(qit_u == spi_self_start);
                 free(sbuf);
             }
 
@@ -5384,7 +5395,13 @@ static void test_topic350_parity(void)
             CHECK(pNtOpenFile(&fh, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &io, FILE_SHARE_READ | FILE_SHARE_WRITE, 0x20) == 0 && fh != NULL);
             if (fh) CloseHandle(fh);
         }
-        const WCHAR *bad_devs[] = { L"\\Device\\Afd", L"\\??\\GLOBALROOT\\Device\\Afd" };
+        const WCHAR *bad_devs[] = {
+            L"\\Device\\Afd",
+            L"\\??\\GLOBALROOT\\Device\\Afd",
+            /* >8 GLOBALROOT hops must be rejected with STATUS_OBJECT_PATH_NOT_FOUND, never bypassing \Device\* */
+            L"\\??\\GLOBALROOT\\??\\GLOBALROOT\\??\\GLOBALROOT\\??\\GLOBALROOT\\??\\GLOBALROOT\\??\\GLOBALROOT\\??\\GLOBALROOT\\??\\GLOBALROOT\\Device\\Afd",
+            L"\\??\\GLOBALROOT\\??\\GLOBALROOT\\??\\GLOBALROOT\\??\\GLOBALROOT\\??\\GLOBALROOT\\??\\GLOBALROOT\\??\\GLOBALROOT\\??\\GLOBALROOT\\??\\GLOBALROOT\\SystemRoot\\System32\\ntdll.dll",
+        };
         for (size_t i = 0; i < sizeof bad_devs / sizeof bad_devs[0]; i++) {
             USTR u; us(&u, bad_devs[i]);
             OA oa = { sizeof oa, NULL, &u, 0x40, NULL, NULL };

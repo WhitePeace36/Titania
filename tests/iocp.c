@@ -336,6 +336,28 @@ static void test_nt_remove(void)
         }
         n = 0;
         CHECK(pNtRemoveIoCompletionEx(p, fi, 4, &n, &zero, FALSE) == 0 && n == 1 && fi[0].CompletionKey == 95 && fi[0].IoStatusBlock.Information == 94);
+
+        /* M1: PAGE_GUARD output buffers return STATUS_GUARD_PAGE_VIOLATION (0x80000001) without dequeuing,
+         * and consume the guard page so a retry succeeds; kernel-space output pointers fail without faulting. */
+        BYTE *gp = (BYTE *)VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(gp != NULL);
+        if (gp) {
+            DWORD oldp = 0;
+            PostQueuedCompletionStatus(p, 97, 98, (OVERLAPPED *)0x99);
+            CHECK(pNtRemoveIoCompletion(p, (ULONG_PTR *)(INT_PTR)-10000, &ctx, &io, &zero) == (LONG)0xC0000005);
+            CHECK(VirtualProtect(gp, 0x1000, PAGE_READWRITE | PAGE_GUARD, &oldp));
+            CHECK(pNtRemoveIoCompletion(p, (ULONG_PTR *)gp, &ctx, &io, &zero) == (LONG)0x80000001);
+            CHECK(pNtRemoveIoCompletion(p, (ULONG_PTR *)gp, &ctx, &io, &zero) == 0 && *(ULONG_PTR *)gp == 98 && ctx == (void *)0x99 && io.Information == 97);
+
+            /* Multi-page info straddling into PAGE_GUARD on page 1 */
+            PostQueuedCompletionStatus(p, 101, 102, (OVERLAPPED *)0x103);
+            CHECK(VirtualProtect(gp + 0x1000, 0x1000, PAGE_READWRITE | PAGE_GUARD, &oldp));
+            FIOCI *gfi = (FIOCI *)(gp + 0x1000 - sizeof(FIOCI));
+            n = 0;
+            CHECK(pNtRemoveIoCompletionEx(p, gfi, 2, &n, &zero, FALSE) == (LONG)0x80000001);
+            CHECK(pNtRemoveIoCompletionEx(p, gfi, 2, &n, &zero, FALSE) == 0 && n == 1 && gfi[0].CompletionKey == 102 && gfi[0].IoStatusBlock.Information == 101);
+            VirtualFree(gp, 0, MEM_RELEASE);
+        }
     }
     CloseHandle(p);
 }
