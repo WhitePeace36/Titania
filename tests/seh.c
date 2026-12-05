@@ -1308,7 +1308,56 @@ static int veh_self_remove_tests(void)
     }
     InterlockedExchange(&veh_churn_stop, 1);
     if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
+    /* Nit #2: a NULL VEH handler at head (i == 0) must not crash on dispatch */
+    PVOID hnull = AddVectoredExceptionHandler(1, NULL);
+    __try { RaiseException(0xE000BEEF, 0, 0, NULL); ok = 0; }
+    __except (GetExceptionCode() == 0xE000BEEF ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {}
+    if (hnull) RemoveVectoredExceptionHandler(hnull);
     return ok;
+}
+
+/* Medium #2: GetModuleHandleExA/W with unreadable pointers must fail cleanly BEFORE taking tt_loader_lock */
+static DWORD WINAPI gmhex_probe_thread(void *arg)
+{
+    HMODULE h = NULL;
+    BOOL ok = GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, "kernel32.dll", &h);
+    *(int *)arg = (ok && h == GetModuleHandleA("kernel32.dll")) ? 1 : 0;
+    return 0;
+}
+static int gmhex_fault_does_not_leak_loader_lock(void)
+{
+    HMODULE h = (HMODULE)(ULONG_PTR)0x1;
+    int ok = 1;
+    SetLastError(0);
+    if (GetModuleHandleExA(0, (LPCSTR)(ULONG_PTR)0x40, &h) || GetLastError() != ERROR_NOACCESS || h != NULL) ok = 0;
+    h = (HMODULE)(ULONG_PTR)0x1;
+    SetLastError(0);
+    if (GetModuleHandleExW(0, (LPCWSTR)(ULONG_PTR)0x40, &h) || GetLastError() != ERROR_NOACCESS || h != NULL) ok = 0;
+    SetLastError(0);
+    if (GetModuleHandleExA(0, "kernel32.dll", (HMODULE *)(ULONG_PTR)0x40) || GetLastError() != ERROR_NOACCESS) ok = 0;
+
+    /* Unterminated string flush against PAGE_NOACCESS must also fail cleanly with ERROR_NOACCESS */
+    BYTE *pg = (BYTE *)VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (pg) {
+        DWORD old = 0;
+        VirtualProtect(pg + 0x1000, 0x1000, PAGE_NOACCESS, &old);
+        memcpy(pg + 0x1000 - 4, "kern", 4);
+        h = (HMODULE)(ULONG_PTR)0x1;
+        SetLastError(0);
+        if (GetModuleHandleExA(0, (LPCSTR)(pg + 0x1000 - 4), &h) || GetLastError() != ERROR_NOACCESS || h != NULL) ok = 0;
+        VirtualFree(pg, 0, MEM_RELEASE);
+    } else {
+        ok = 0;
+    }
+
+    int probe_ok = 0;
+    HANDLE th = CreateThread(NULL, 0, gmhex_probe_thread, &probe_ok, 0, NULL);
+    if (!th) return 0;
+    DWORD w = WaitForSingleObject(th, 5000);
+    CloseHandle(th);
+    if (!ok || w != WAIT_OBJECT_0 || !probe_ok)
+        printf("gmhex_fault_does_not_leak_loader_lock FAIL: ok=%d w=%lu probe=%d\n", ok, (unsigned long)w, probe_ok);
+    return ok && w == WAIT_OBJECT_0 && probe_ok;
 }
 
 #ifdef _WIN64
@@ -1379,9 +1428,12 @@ static int growable_and_chain_unwind_tests(void)
     PEXCEPTION_ROUTINE h = RtlVirtualUnwind(1 /* UNW_FLAG_EHANDLER */, (DWORD64)(ULONG_PTR)img,
                                             ctx.Rip, &child_fe, &ctx, &hdata, &eframe, NULL);
     if (ctx.Rbx != 0xCAFEBABE12345678ULL || ctx.Rip != 0x7777777700001234ULL ||
-        ctx.Rsp != (DWORD64)(ULONG_PTR)&stk[5] || h != (PEXCEPTION_ROUTINE)(ULONG_PTR)(img + handler_off)) {
-        printf("chain_unwind fail: rbx=%#llx rip=%#llx h=%p want=%p\n",
-               (unsigned long long)ctx.Rbx, (unsigned long long)ctx.Rip, (void *)h, (void *)(img + handler_off));
+        ctx.Rsp != (DWORD64)(ULONG_PTR)&stk[5] || eframe != (DWORD64)(ULONG_PTR)&stk[4] ||
+        h != (PEXCEPTION_ROUTINE)(ULONG_PTR)(img + handler_off)) {
+        printf("chain_unwind fail: rbx=%#llx rip=%#llx eframe=%#llx want=%#llx h=%p want=%p\n",
+               (unsigned long long)ctx.Rbx, (unsigned long long)ctx.Rip,
+               (unsigned long long)eframe, (unsigned long long)(ULONG_PTR)&stk[4],
+               (void *)h, (void *)(img + handler_off));
         ok = 0;
     }
     VirtualFree(img, 0, MEM_RELEASE);
@@ -1426,6 +1478,7 @@ int main(int argc, char **argv) {
     if (!guard_tests()) ok = 0;
     if (!collided_unwinds()) ok = 0;
     if (!veh_self_remove_tests()) ok = 0;
+    if (!gmhex_fault_does_not_leak_loader_lock()) ok = 0;
 #ifdef _WIN64
     if (!growable_and_chain_unwind_tests()) ok = 0;
     if (!jmp_faults()) ok = 0;

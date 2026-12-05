@@ -162,6 +162,17 @@ static int __cdecl tbl_rereg_cb(void)
     for (int i = 0; i < 64; i++) p_reg_onexit(g_rereg_tbl, tbl_extra_cb);
     return 0;
 }
+static volatile LONG g_env_stop;
+static DWORD WINAPI env_mut_worker(void *arg)
+{
+    (void)arg;
+    char val[32];
+    for (int i = 0; i < 400 && !InterlockedCompareExchange(&g_env_stop, 0, 0); i++) {
+        snprintf(val, sizeof val, "v%d", i);
+        SetEnvironmentVariableA("TT_CRT_ENV_RACE", val);
+    }
+    return 0;
+}
 static int g_exit_count;
 static void __cdecl exit_counter_fn(void) { g_exit_count++; }
 static void __cdecl exit_report_fn(void) { printf("ONEXIT=%d\n", g_exit_count); fflush(stdout); }
@@ -402,12 +413,26 @@ int main(int argc, char **argv) {
             unsigned vals[8] = { 0 };
             int any_diff = 0;
             for (int i = 0; i < 8; i++) {
-                CHECK(prand_s(&vals[i]) == 0);
+                *uerr() = 37;
+                CHECK(prand_s(&vals[i]) == 0 && *uerr() == 37);
                 if (i > 0 && vals[i] != vals[0]) any_diff = 1;
             }
             CHECK(any_diff);
             *uerr() = 0;
             CHECK(prand_s(NULL) == 22 && *uerr() == 22);
+        }
+        /* build_env synchronized with SetEnvironmentVariable (review Medium #3) */
+        {
+            char **(__cdecl *p_get_env)(void) = (void *)GetProcAddress(u, "_get_initial_narrow_environment");
+            CHECK(p_get_env != NULL);
+            if (p_get_env) {
+                g_env_stop = 0;
+                HANDLE th = CreateThread(NULL, 0, env_mut_worker, NULL, 0, NULL);
+                for (int i = 0; i < 100; i++) CHECK(p_get_env() != NULL);
+                InterlockedExchange(&g_env_stop, 1);
+                if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
+                SetEnvironmentVariableA("TT_CRT_ENV_RACE", NULL);
+            }
         }
         /* _dup vs _dup2 concurrency (must never AB-BA deadlock) */
         int (__cdecl *popen_crt)(const char *, int, int) = (void *)GetProcAddress(u, "_open");
