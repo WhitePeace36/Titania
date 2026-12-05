@@ -3,6 +3,7 @@
 #define WINVER 0x0A00
 #include <windows.h>
 #include "abi32.h"
+#include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -649,7 +650,7 @@ static void test_touch_pointer(void)
 
     UINT32 n = 5;
     POINTER_INPUT_TYPE type = 99;
-    POINTER_INFO pi[2]; POINTER_TOUCH_INFO pt[2]; POINTER_PEN_INFO pp[2]; POINTER_DEVICE_INFO di; POINTER_DEVICE_PROPERTY dp[2]; RECT r1, r2;
+    POINTER_INFO pi[2]; POINTER_TOUCH_INFO pt[2]; POINTER_PEN_INFO pp[4]; POINTER_DEVICE_INFO di; POINTER_DEVICE_PROPERTY dp[2]; RECT r1, r2;
     CHECK(GetPointerDevices(&n, NULL) && n == 0);
     BOOL rs[20]; DWORD es[20]; int k = 0;
 #define FAILS(call) (SetLastError(0xdeadbeef), rs[k] = call, es[k++] = GetLastError())
@@ -696,13 +697,19 @@ static void test_touch_pointer(void)
         if (w32u) {
             BOOL (WINAPI *ntIsMIP)(void) = (void *)GetProcAddress(w32u, "NtUserIsMouseInPointerEnabled");
             BOOL (WINAPI *ntEnMIP)(BOOL) = (void *)GetProcAddress(w32u, "NtUserEnableMouseInPointer");
-            CHECK(ntIsMIP && ntEnMIP);
+            BOOL (WINAPI *ntInitTI)(UINT32, DWORD) = (void *)GetProcAddress(w32u, "NtUserInitializeTouchInjection");
+            CHECK(ntIsMIP && ntEnMIP && ntInitTI);
             if (ntIsMIP && ntEnMIP) {
                 CHECK(ntIsMIP());
                 CHECK(ntEnMIP(TRUE));
                 SetLastError(0xdeadbeef);
                 CHECK(!ntEnMIP(FALSE) && GetLastError() == ERROR_ACCESS_DENIED);
             }
+            if (ntInitTI) {
+                SetLastError(0xdeadbeef);
+                CHECK(!ntInitTI(0, TOUCH_FEEDBACK_DEFAULT) && GetLastError() == ERROR_INVALID_PARAMETER);
+            }
+            FreeLibrary(w32u);
         }
     }
 
@@ -758,6 +765,14 @@ static void test_touch_pointer(void)
         SetLastError(0xdeadbeef);
         CHECK(!pInitTouchInj(4, 99) && GetLastError() == ERROR_INVALID_PARAMETER);
         CHECK(pInitTouchInj(10, TOUCH_FEEDBACK_DEFAULT));
+        {
+            HMODULE w32u2 = LoadLibraryA("win32u.dll");
+            if (w32u2) {
+                BOOL (WINAPI *ntInitTI)(UINT32, DWORD) = (void *)GetProcAddress(w32u2, "NtUserInitializeTouchInjection");
+                CHECK(ntInitTI && ntInitTI(10, TOUCH_FEEDBACK_DEFAULT));
+                FreeLibrary(w32u2);
+            }
+        }
 
         /* Create target windows for touch & pointer dispatch */
         WNDCLASSW pwc = { 0 };
@@ -813,7 +828,7 @@ static void test_touch_pointer(void)
 
         CHECK(pInjectTouch(2, tc));
 
-        /* Invalid InjectTouchInput cases: wrong type, duplicate pointerId, count > maxCount */
+        /* Invalid InjectTouchInput cases: wrong type, duplicate pointerId, count > maxCount, conflicting action flags */
         {
             POINTER_TOUCH_INFO bad[2] = { tc[0], tc[0] };
             SetLastError(0xdeadbeef);
@@ -823,6 +838,13 @@ static void test_touch_pointer(void)
             CHECK(!pInjectTouch(1, bad) && GetLastError() == ERROR_INVALID_PARAMETER);
             SetLastError(0xdeadbeef);
             CHECK(!pInjectTouch(11, tc) && GetLastError() == ERROR_INVALID_PARAMETER);
+            bad[0] = tc[0];
+            bad[0].pointerInfo.pointerFlags = POINTER_FLAG_DOWN | POINTER_FLAG_UPDATE;
+            SetLastError(0xdeadbeef);
+            CHECK(!pInjectTouch(1, bad) && GetLastError() == ERROR_INVALID_PARAMETER);
+            bad[0].pointerInfo.pointerFlags = POINTER_FLAG_UP | POINTER_FLAG_UPDATE;
+            SetLastError(0xdeadbeef);
+            CHECK(!pInjectTouch(1, bad) && GetLastError() == ERROR_INVALID_PARAMETER);
         }
 
         /* Inspect queued WM_POINTERDOWN and WM_TOUCH messages */
@@ -952,9 +974,57 @@ static void test_touch_pointer(void)
             CHECK(def_ht != NULL);
             SetLastError(0xdeadbeef);
             CHECK(!CloseTouchInputHandle(def_ht) && GetLastError() == ERROR_INVALID_HANDLE);
+
+            /* M1 regression: GetPointerFrameTouchInfoHistory(15) must NOT include prior pointerId 10 frames */
+            UINT32 fe = 0, fp = 0;
+            CHECK(GetPointerFrameTouchInfoHistory(15, &fe, &fp, NULL) && fe == 1 && fp == 1);
+            POINTER_TOUCH_INFO fh15[4];
+            fe = 4; fp = 1;
+            CHECK(GetPointerFrameTouchInfoHistory(15, &fe, &fp, fh15) && fe == 1 && fp == 1 && fh15[0].pointerInfo.pointerId == 15);
+            /* Low 8b: NULL buffer requires BOTH *entriesCount == 0 and *pointerCount == 0 */
+            fe = 1; fp = 0; SetLastError(0xdeadbeef);
+            CHECK(!GetPointerFrameTouchInfoHistory(15, &fe, &fp, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+            fe = 0; fp = 1; SetLastError(0xdeadbeef);
+            CHECK(!GetPointerFrameTouchInfoHistory(15, &fe, &fp, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
         }
 
-        /* SkipPointerFrameMessages purges remaining contacts of the same frame from queue */
+        /* M1 regression: multi-contact frame history preserves column-to-pointerId alignment even when input order swaps */
+        {
+            POINTER_TOUCH_INFO mc[2];
+            memset(mc, 0, sizeof mc);
+            mc[0].pointerInfo.pointerType = PT_TOUCH; mc[0].pointerInfo.pointerId = 40;
+            mc[0].pointerInfo.pointerFlags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN;
+            mc[0].pointerInfo.ptPixelLocation.x = 145; mc[0].pointerInfo.ptPixelLocation.y = 145;
+            mc[0].pressure = 300;
+            mc[1].pointerInfo.pointerType = PT_TOUCH; mc[1].pointerInfo.pointerId = 41;
+            mc[1].pointerInfo.pointerFlags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN;
+            mc[1].pointerInfo.ptPixelLocation.x = 175; mc[1].pointerInfo.ptPixelLocation.y = 145;
+            mc[1].pressure = 400;
+            CHECK(pInjectTouch(2, mc));
+
+            /* Frame 2: same 2 contacts in reversed order {41, 40} */
+            POINTER_TOUCH_INFO mc2[2] = { mc[1], mc[0] };
+            mc2[0].pointerInfo.pointerFlags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE;
+            mc2[0].pressure = 450;
+            mc2[1].pointerInfo.pointerFlags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE;
+            mc2[1].pressure = 350;
+            CHECK(pInjectTouch(2, mc2));
+
+            while (PeekMessageW(&m, tw, 0, 0, PM_REMOVE)) {
+                if (m.message == WM_TOUCH) CloseTouchInputHandle((HTOUCHINPUT)m.lParam);
+            }
+            UINT32 fe = 4, fp = 2;
+            POINTER_TOUCH_INFO fhb[8];
+            memset(fhb, 0, sizeof fhb);
+            CHECK(GetPointerFrameTouchInfoHistory(40, &fe, &fp, fhb) && fe == 2 && fp == 2);
+            /* Row 0 (newest) has {41, 40}; row 1 (older) must also be aligned as {41, 40} */
+            CHECK(fhb[0].pointerInfo.pointerId == 41 && fhb[0].pressure == 450);
+            CHECK(fhb[1].pointerInfo.pointerId == 40 && fhb[1].pressure == 350);
+            CHECK(fhb[2].pointerInfo.pointerId == 41 && fhb[2].pressure == 400);
+            CHECK(fhb[3].pointerInfo.pointerId == 40 && fhb[3].pressure == 300);
+        }
+
+        /* H1 regression: SkipPointerFrameMessages tags exact frames so back-to-back DOWN+UP at identical coordinates NEVER drops WM_POINTERUP */
         {
             POINTER_TOUCH_INFO sc[2];
             memset(sc, 0, sizeof sc);
@@ -965,14 +1035,151 @@ static void test_touch_pointer(void)
             sc[1].pointerInfo.pointerFlags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN;
             sc[1].pointerInfo.ptPixelLocation.x = 170; sc[1].pointerInfo.ptPixelLocation.y = 140;
             CHECK(pInjectTouch(2, sc));
-            int seen = 0;
+
+            /* Queue Frame 2 (UP at identical coordinates) BEFORE draining Frame 1 */
+            sc[0].pointerInfo.pointerFlags = POINTER_FLAG_UP;
+            sc[1].pointerInfo.pointerFlags = POINTER_FLAG_UP;
+            CHECK(pInjectTouch(2, sc));
+
+            int seen_down = 0, seen_up20 = 0, seen_up21 = 0;
             while (PeekMessageW(&m, tw, 0, 0, PM_REMOVE)) {
                 if (m.message == WM_POINTERDOWN) {
-                    seen++;
+                    seen_down++;
                     CHECK(SkipPointerFrameMessages(GET_POINTERID_WPARAM(m.wParam)));
+                } else if (m.message == WM_POINTERUP) {
+                    UINT32 pid = GET_POINTERID_WPARAM(m.wParam);
+                    if (pid == 20) seen_up20++;
+                    else if (pid == 21) seen_up21++;
                 } else if (m.message == WM_TOUCH) CloseTouchInputHandle((HTOUCHINPUT)m.lParam);
             }
-            CHECK(seen == 1); /* second contact's WM_POINTERDOWN was skipped */
+            CHECK(seen_down == 1);      /* second contact of Frame 1 was skipped */
+            CHECK(seen_up20 == 1 && seen_up21 == 1); /* Frame 2's WM_POINTERUPs were preserved */
+
+            /* Variant 2: Frame 1 = 2-finger DOWN (22, 23), Frame 2 = 1-finger UP (22) queued before draining */
+            sc[0].pointerInfo.pointerId = 22; sc[0].pointerInfo.pointerFlags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN;
+            sc[1].pointerInfo.pointerId = 23; sc[1].pointerInfo.pointerFlags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN;
+            CHECK(pInjectTouch(2, sc));
+            sc[0].pointerInfo.pointerFlags = POINTER_FLAG_UP;
+            CHECK(pInjectTouch(1, &sc[0]));
+            int d2 = 0, u22 = 0;
+            while (PeekMessageW(&m, tw, 0, 0, PM_REMOVE)) {
+                if (m.message == WM_POINTERDOWN) {
+                    d2++;
+                    CHECK(SkipPointerFrameMessages(GET_POINTERID_WPARAM(m.wParam)));
+                } else if (m.message == WM_POINTERUP && GET_POINTERID_WPARAM(m.wParam) == 22) {
+                    u22++;
+                } else if (m.message == WM_TOUCH) CloseTouchInputHandle((HTOUCHINPUT)m.lParam);
+            }
+            CHECK(d2 == 1 && u22 == 1);
+        }
+
+        /* M3 regression: injecting pointerId 0/1/0x8000 preserves GetPointerType(1) == PT_MOUSE and avoids collisions */
+        {
+            POINTER_TOUCH_INFO r3[3];
+            memset(r3, 0, sizeof r3);
+            UINT32 raw_ids[3] = { 0, 1, 0x8000u };
+            for (int i = 0; i < 3; i++) {
+                r3[i].pointerInfo.pointerType = PT_TOUCH;
+                r3[i].pointerInfo.pointerId = raw_ids[i];
+                r3[i].pointerInfo.pointerFlags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN;
+                r3[i].pointerInfo.ptPixelLocation.x = 140 + i * 10;
+                r3[i].pointerInfo.ptPixelLocation.y = 140;
+            }
+            CHECK(pInjectTouch(3, r3));
+            type = 0;
+            CHECK(GetPointerType(1, &type) && type == PT_MOUSE);
+            SetLastError(0xdeadbeef);
+            CHECK(!GetPointerInfo(1, &pi10) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+            UINT32 got_ids[3] = { 0, 0, 0 };
+            int ngot = 0;
+            while (PeekMessageW(&m, tw, 0, 0, PM_REMOVE)) {
+                if (m.message == WM_POINTERDOWN && ngot < 3) {
+                    got_ids[ngot++] = GET_POINTERID_WPARAM(m.wParam);
+                } else if (m.message == WM_TOUCH) CloseTouchInputHandle((HTOUCHINPUT)m.lParam);
+            }
+            CHECK(ngot == 3);
+            for (int i = 0; i < 3; i++) {
+                CHECK(got_ids[i] >= 2);
+                type = 0;
+                CHECK(GetPointerType(got_ids[i], &type) && type == PT_TOUCH);
+                for (int j = 0; j < i; j++) CHECK(got_ids[i] != got_ids[j]);
+            }
+        }
+
+        /* M2 regression: failed WM_TOUCH queue_post frees HTOUCHINPUT instead of leaking/evicting live handles */
+        {
+            POINTER_TOUCH_INFO tl;
+            memset(&tl, 0, sizeof tl);
+            tl.pointerInfo.pointerType = PT_TOUCH;
+            tl.pointerInfo.pointerId = 45;
+            tl.pointerInfo.pointerFlags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN;
+            tl.pointerInfo.ptPixelLocation.x = 150; tl.pointerInfo.ptPixelLocation.y = 150;
+            CHECK(pInjectTouch(1, &tl));
+            HTOUCHINPUT ht_live = NULL;
+            while (PeekMessageW(&m, tw, 0, 0, PM_REMOVE)) {
+                if (m.message == WM_TOUCH) ht_live = (HTOUCHINPUT)m.lParam;
+            }
+            CHECK(ht_live != NULL);
+
+            /* Fill queue to QMAX so subsequent WM_TOUCH posts fail */
+            int flooded = 0;
+            while (flooded < 5000 && PostMessageW(tw, WM_USER + 77, 0, 0)) flooded++;
+            CHECK(flooded > 100);
+            for (int i = 0; i < 70; i++) {
+                tl.pointerInfo.pointerFlags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE;
+                CHECK(pInjectTouch(1, &tl));
+            }
+            while (PeekMessageW(&m, tw, 0, 0, PM_REMOVE)) {
+                if (m.message == WM_TOUCH) CloseTouchInputHandle((HTOUCHINPUT)m.lParam);
+            }
+            /* ht_live must still be valid (not evicted by 70 failed WM_TOUCH posts) */
+            TOUCHINPUT ti_check;
+            memset(&ti_check, 0, sizeof ti_check);
+            CHECK(GetTouchInputInfo(ht_live, 1, &ti_check, sizeof ti_check) && ti_check.dwID == 45);
+            CHECK(CloseTouchInputHandle(ht_live));
+
+            /* Injecting toward a destroyed touch window also does not leak or crash */
+            HWND tw_gone = CreateWindowW(L"TitaniaPtrTestWnd", L"gone", WS_POPUP | WS_VISIBLE, 600, 100, 50, 50, NULL, NULL, pwc.hInstance, NULL);
+            CHECK(tw_gone != NULL && RegisterTouchWindow(tw_gone, 0));
+            DestroyWindow(tw_gone);
+            tl.pointerInfo.hwndTarget = tw_gone;
+            tl.pointerInfo.ptPixelLocation.x = 620; tl.pointerInfo.ptPixelLocation.y = 120;
+            CHECK(pInjectTouch(1, &tl));
+        }
+
+        /* Low 6 regression: extreme caller coordinates clamp cleanly without signed 32-bit overflow UB */
+        {
+            POINTER_TOUCH_INFO ext;
+            memset(&ext, 0, sizeof ext);
+            ext.pointerInfo.pointerType = PT_TOUCH;
+            ext.pointerInfo.pointerId = 46;
+            ext.pointerInfo.hwndTarget = tw;
+            ext.pointerInfo.pointerFlags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN;
+            ext.pointerInfo.ptPixelLocation.x = INT_MAX;
+            ext.pointerInfo.ptPixelLocation.y = INT_MIN;
+            ext.touchMask = TOUCH_MASK_CONTACTAREA;
+            ext.rcContact.left = INT_MIN; ext.rcContact.right = INT_MAX;
+            ext.rcContact.top = INT_MIN; ext.rcContact.bottom = INT_MAX;
+            CHECK(pInjectTouch(1, &ext));
+            HTOUCHINPUT ht_ext = NULL;
+            while (PeekMessageW(&m, tw, 0, 0, PM_REMOVE)) {
+                if (m.message == WM_TOUCH) ht_ext = (HTOUCHINPUT)m.lParam;
+            }
+            CHECK(ht_ext != NULL);
+            if (ht_ext) {
+                TOUCHINPUT ti_ext;
+                memset(&ti_ext, 0, sizeof ti_ext);
+                CHECK(GetTouchInputInfo(ht_ext, 1, &ti_ext, sizeof ti_ext));
+                CHECK(ti_ext.x == INT_MAX && ti_ext.y == INT_MIN && ti_ext.cxContact == UINT_MAX && ti_ext.cyContact == UINT_MAX);
+                CHECK(CloseTouchInputHandle(ht_ext));
+            }
+            POINTER_DEVICE_PROPERTY whp[2];
+            memset(whp, 0, sizeof whp);
+            whp[0].usagePageId = 0x0D; whp[0].usageId = 0x48;
+            whp[1].usagePageId = 0x0D; whp[1].usageId = 0x49;
+            LONG whv[2] = { 0, 0 };
+            CHECK(pGetRawData(46, 1, 2, whp, whv) && whv[0] == INT_MAX && whv[1] == INT_MAX);
         }
 
         /* ---- Synthetic Pointer Device (Pen) + Device Queries + Destruction ---- */
@@ -982,6 +1189,8 @@ static void test_touch_pointer(void)
         CHECK(pCreateSynth(PT_TOUCH, 0, POINTER_FEEDBACK_DEFAULT) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
         SetLastError(0xdeadbeef);
         CHECK(pCreateSynth(PT_TOUCH, 257, POINTER_FEEDBACK_DEFAULT) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef);
+        CHECK(pCreateSynth(PT_PEN, 2, POINTER_FEEDBACK_DEFAULT) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
         SetLastError(0xdeadbeef);
         CHECK(pCreateSynth(PT_PEN, 1, (POINTER_FEEDBACK_MODE)99) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
 
@@ -996,11 +1205,13 @@ static void test_touch_pointer(void)
         }
         CHECK(saw_arrival == 1);
 
-        /* Query GetPointerDevices / GetPointerDevice / Rects / Properties / Cursors */
+        /* Query GetPointerDevices / GetPointerDevice / Rects / Properties / Cursors (including ERROR_INSUFFICIENT_BUFFER) */
         UINT32 dcnt = 0;
         CHECK(GetPointerDevices(&dcnt, NULL) && dcnt == 1);
         POINTER_DEVICE_INFO dinfo;
         memset(&dinfo, 0, sizeof dinfo);
+        dcnt = 0; SetLastError(0xdeadbeef);
+        CHECK(!GetPointerDevices(&dcnt, &dinfo) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && dcnt == 1);
         CHECK(GetPointerDevices(&dcnt, &dinfo) && dcnt == 1 && dinfo.device == hpen &&
               dinfo.pointerDeviceType == POINTER_DEVICE_TYPE_EXTERNAL_PEN && dinfo.maxActiveContacts == 1);
         POINTER_DEVICE_INFO dinfo2;
@@ -1013,11 +1224,17 @@ static void test_touch_pointer(void)
         UINT32 pcnt = 0;
         CHECK(GetPointerDeviceProperties(hpen, &pcnt, NULL) && pcnt >= 4);
         POINTER_DEVICE_PROPERTY dprops[8];
-        CHECK(pcnt <= 8 && GetPointerDeviceProperties(hpen, &pcnt, dprops) && dprops[0].usagePageId == 0x01 && dprops[0].usageId == 0x30);
+        UINT32 psmall = 1; SetLastError(0xdeadbeef);
+        CHECK(!GetPointerDeviceProperties(hpen, &psmall, dprops) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && psmall == pcnt);
+        CHECK(pcnt <= 8 && GetPointerDeviceProperties(hpen, &pcnt, dprops) &&
+              dprops[0].usagePageId == 0x01 && dprops[0].usageId == 0x30 &&
+              dprops[0].unit == 0x11 && dprops[0].unitExponent == 0x0D);
 
         UINT32 ccnt = 0;
         CHECK(pGetDevCursors(hpen, &ccnt, NULL) && ccnt == 2);
         POINTER_DEVICE_CURSOR_INFO cursors[2];
+        UINT32 csmall = 1; SetLastError(0xdeadbeef);
+        CHECK(!pGetDevCursors(hpen, &csmall, cursors) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && csmall == 2);
         CHECK(pGetDevCursors(hpen, &ccnt, cursors) && ccnt == 2 &&
               cursors[0].cursor == POINTER_DEVICE_CURSOR_TYPE_TIP &&
               cursors[1].cursor == POINTER_DEVICE_CURSOR_TYPE_ERASER);
@@ -1073,7 +1290,34 @@ static void test_touch_pointer(void)
         UINT32 fhe = 2, fhp = 2;
         CHECK(GetPointerFramePenInfoHistory(30, &fhe, &fhp, pp) && fhe == 2 && fhp == 1 && pp[0].pressure == 900 && pp[1].pressure == 800);
 
-        /* CreateSyntheticPointerDevice2 with PT_TOUCHPAD + physical size */
+        /* M3 + Low 8a regression: synthetic pen with pointerId == 1 preserves PT_MOUSE; cross-type history stays isolated */
+        {
+            POINTER_TYPE_INFO pen1 = pti_in;
+            pen1.penInfo.pointerInfo.pointerId = 1;
+            pen1.penInfo.pointerInfo.pointerFlags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN;
+            CHECK(pInjectSynth(hpen, &pen1, 1));
+            type = 0;
+            CHECK(GetPointerType(1, &type) && type == PT_MOUSE);
+
+            POINTER_TOUCH_INFO t50;
+            memset(&t50, 0, sizeof t50);
+            t50.pointerInfo.pointerType = PT_TOUCH; t50.pointerInfo.pointerId = 50;
+            t50.pointerInfo.pointerFlags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN;
+            t50.pointerInfo.ptPixelLocation.x = 150; t50.pointerInfo.ptPixelLocation.y = 150;
+            CHECK(pInjectTouch(1, &t50));
+
+            POINTER_TYPE_INFO p50 = pti_in;
+            p50.penInfo.pointerInfo.pointerId = 50;
+            p50.penInfo.pointerInfo.pointerFlags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN;
+            CHECK(pInjectSynth(hpen, &p50, 1));
+            UINT32 ch = 0;
+            CHECK(GetPointerInfoHistory(50, &ch, NULL) && ch == 1);
+            POINTER_INFO pi50;
+            memset(&pi50, 0, sizeof pi50);
+            CHECK(GetPointerInfoHistory(50, &ch, &pi50) && ch == 1 && pi50.pointerType == PT_PEN);
+        }
+
+        /* CreateSyntheticPointerDevice2 with PT_TOUCHPAD + physical size + Low 5 validation checks */
         {
             struct {
                 POINTER_INPUT_TYPE pointerType;
@@ -1083,7 +1327,7 @@ static void test_touch_pointer(void)
                 ULONG deviceWidth;
                 ULONG deviceHeight;
                 DWORD options;
-            } tp = { PT_TOUCHPAD, 2, POINTER_FEEDBACK_NONE, NULL, 10000, 6000, 1 /* SDCO_PHYSICAL_SIZE */ };
+            } tp = { PT_TOUCHPAD, 2, POINTER_FEEDBACK_NONE, NULL, 10000, 6000, 1 /* SDCO_PHYSICAL_SIZE */ }, bad;
             HANDLE htp = pCreateSynth2(&tp);
             CHECK(htp != NULL);
             dcnt = 0;
@@ -1095,6 +1339,23 @@ static void test_touch_pointer(void)
             CHECK(GetPointerDevices(&dcnt, NULL) && dcnt == 1);
             SetLastError(0xdeadbeef);
             CHECK(pCreateSynth2(NULL) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+
+            /* Low 5: PT_TOUCHPAD maxCount > 5, missing SDCO_PHYSICAL_SIZE, invalid HMONITOR, wrong option on PT_TOUCH, > INT32_MAX dim */
+            bad = tp; bad.maxCount = 6;
+            SetLastError(0xdeadbeef);
+            CHECK(pCreateSynth2(&bad) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+            bad = tp; bad.options = 0;
+            SetLastError(0xdeadbeef);
+            CHECK(pCreateSynth2(&bad) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+            bad = tp; bad.deviceWidth = 0x80000001u;
+            SetLastError(0xdeadbeef);
+            CHECK(pCreateSynth2(&bad) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+            bad = tp; bad.pointerType = PT_TOUCH; bad.options = 2 /* SDCO_TOUCHPAD_GESTURE_ONLY */;
+            SetLastError(0xdeadbeef);
+            CHECK(pCreateSynth2(&bad) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+            bad = tp; bad.pointerType = PT_TOUCH; bad.options = 0; bad.hMonitor = (HMONITOR)(ULONG_PTR)(0x6D000 + 15);
+            SetLastError(0xdeadbeef);
+            CHECK(pCreateSynth2(&bad) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
         }
 
         /* DestroySyntheticPointerDevice removes pen device and sends removal notification */
