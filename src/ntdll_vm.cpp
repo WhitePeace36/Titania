@@ -90,7 +90,7 @@ NTSTATUS alloc_remote(pid_t pid, void **base, SIZE_T *size, ULONG type, ULONG pr
 }
 bool valid_section_prot(ULONG p) { return p == 2 || p == 4 || p == 8 || p == 0x10 || p == 0x20 || p == 0x40 || p == 0x80; }
 SIZE_T page_up(uint64_t n) { return (SIZE_T)((n + 0xFFF) & ~(uint64_t)0xFFF); }
-SIZE_T query(const void *p, MBI *m) { API(vq, "kernel32", VirtualQuery, SIZE_T (WINAPI *VirtualQuery_t)(const void *, MBI *, SIZE_T)); return vq(p, m, sizeof *m); }
+SIZE_T query(const void *p, MBI *m) { DWORD err = 0; return tt_virtual_query(p, m, sizeof *m, &err); }
 NTSTATUS from_error(DWORD e)
 {
     switch (e) {
@@ -613,27 +613,40 @@ static WINAPI NTSTATUS tt_NtAllocateVirtualMemoryEx(HANDLE process, void **base,
 /* MAP_PROCESS (1): resident in the working set; MAP_SYSTEM (2) needs a privilege programs lack */
 static WINAPI NTSTATUS tt_NtLockVirtualMemory(HANDLE process, void **base, SIZE_T *size, ULONG type)
 {
-    if (!base || !size) return ST_ACCESS_VIOLATION;
+    if (!base || !size || !tt_mem_writable(base, sizeof *base) || !tt_mem_writable(size, sizeof *size)) return ST_ACCESS_VIOLATION;
     if (NTSTATUS st = process_status(process)) return st;
     if (type != 1 && type != 2 && type != 3) return ST_INVALID_PARAMETER;
     if (type & 2) return (NTSTATUS)0xC0000061;   /* STATUS_PRIVILEGE_NOT_HELD */
-    uintptr_t a = (uintptr_t)*base & ~(uintptr_t)0xFFF, e = page_up((uintptr_t)*base + *size);
+    void *b; SIZE_T sz;
+    memcpy(&b, base, sizeof b); memcpy(&sz, size, sizeof sz);
+    uintptr_t b0 = (uintptr_t)b, a = b0 & ~(uintptr_t)0xFFF;
+    if (!sz || b0 + sz < b0) return ST_INVALID_PARAMETER;
+    uintptr_t e = page_up((uint64_t)b0 + sz);
+    if (e <= a) return ST_INVALID_PARAMETER;   /* 32-bit wraparound */
     for (uintptr_t p = a; p < e;) {   /* every page committed and accessible */
         MBI m;
-        if (!query((void *)p, &m) || m.State != MEM_COMMIT_ || (m.Protect & 0x1 /* PAGE_NOACCESS */) || (m.Protect & 0x100 /* PAGE_GUARD */)) return (NTSTATUS)0xC000002D;   /* STATUS_NOT_COMMITTED */
-        p = (uintptr_t)m.BaseAddress + m.RegionSize;
+        if (!query((void *)p, &m) || !m.RegionSize || m.State != MEM_COMMIT_ || (m.Protect & 0x1 /* PAGE_NOACCESS */) || (m.Protect & 0x100 /* PAGE_GUARD */)) return (NTSTATUS)0xC000002D;   /* STATUS_NOT_COMMITTED */
+        uintptr_t next = (uintptr_t)m.BaseAddress + m.RegionSize;
+        if (next <= p) break;
+        p = next;
     }
     if (mlock((void *)a, e - a)) return errno == ENOMEM || errno == EPERM || errno == EAGAIN ? ST_WORKING_SET_QUOTA : ST_INVALID_PARAMETER;
-    *base = (void *)a; *size = e - a;
+    void *ab = (void *)a; SIZE_T len = e - a;
+    memcpy(base, &ab, sizeof ab); memcpy(size, &len, sizeof len);
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_NtUnlockVirtualMemory(HANDLE process, void **base, SIZE_T *size, ULONG type)
 {
-    if (!base || !size) return ST_ACCESS_VIOLATION;
+    if (!base || !size || !tt_mem_writable(base, sizeof *base) || !tt_mem_writable(size, sizeof *size)) return ST_ACCESS_VIOLATION;
     if (NTSTATUS st = process_status(process)) return st;
     if (type != 1 && type != 2 && type != 3) return ST_INVALID_PARAMETER;
     if (type & 2) return (NTSTATUS)0xC0000061;
-    uintptr_t a = (uintptr_t)*base & ~(uintptr_t)0xFFF, e = page_up((uintptr_t)*base + *size);
+    void *b; SIZE_T sz;
+    memcpy(&b, base, sizeof b); memcpy(&sz, size, sizeof sz);
+    uintptr_t b0 = (uintptr_t)b, a = b0 & ~(uintptr_t)0xFFF;
+    if (!sz || b0 + sz < b0) return ST_INVALID_PARAMETER;
+    uintptr_t e = page_up((uint64_t)b0 + sz);
+    if (e <= a) return ST_INVALID_PARAMETER;   /* 32-bit wraparound */
     /* only locked pages unlock: ask the kernel whether the mapping holding the range is locked
      * (VM_LOCKED in /proc/self/smaps) */
     bool locked = false;
@@ -649,68 +662,129 @@ static WINAPI NTSTATUS tt_NtUnlockVirtualMemory(HANDLE process, void **base, SIZ
     }
     if (!locked) return ST_NOT_LOCKED;
     munlock((void *)a, e - a);
-    *base = (void *)a; *size = e - a;
+    void *ab = (void *)a; SIZE_T len = e - a;
+    memcpy(base, &ab, sizeof ab); memcpy(size, &len, sizeof len);
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_NtFlushVirtualMemory(HANDLE process, void **base, SIZE_T *size, void *iosb)
 {
-    if (!base || !size) return ST_ACCESS_VIOLATION;
+    if (!base || !size || !tt_mem_writable(base, sizeof *base) || !tt_mem_writable(size, sizeof *size) ||
+        (iosb && !tt_mem_writable(iosb, 2 * sizeof(ULONG_PTR)))) return ST_ACCESS_VIOLATION;
     if (NTSTATUS st = process_status(process)) return st;
+    void *b; SIZE_T sz;
+    memcpy(&b, base, sizeof b); memcpy(&sz, size, sizeof sz);
     MBI m;
-    if (!query(*base, &m) || m.State == MEM_FREE_) return ST_NOT_MAPPED_VIEW;
+    if (!query(b, &m) || m.State == MEM_FREE_) return ST_NOT_MAPPED_VIEW;
     if (m.Type == MEM_PRIVATE_) return ST_NOT_MAPPED_DATA;   /* VirtualAlloc memory has no file to write to */
-    uintptr_t a = (uintptr_t)*base & ~(uintptr_t)0xFFF;
+    uintptr_t b0 = (uintptr_t)b, a = b0 & ~(uintptr_t)0xFFF;
     SIZE_T n;
-    if (*size) n = page_up((uintptr_t)*base + *size) - a;
-    else {   /* 0: to the end of the view (its regions share the allocation base) */
+    if (sz) {
+        if (b0 + sz < b0) return ST_INVALID_PARAMETER;
+        uintptr_t e = page_up((uint64_t)b0 + sz);
+        if (e <= a) return ST_INVALID_PARAMETER;
+        n = e - a;
+    } else {   /* 0: to the end of the view (its regions share the allocation base) */
         uintptr_t end = (uintptr_t)m.BaseAddress + m.RegionSize;
-        for (MBI r; query((void *)end, &r) && r.State != MEM_FREE_ && r.AllocationBase == m.AllocationBase; ) end = (uintptr_t)r.BaseAddress + r.RegionSize;
-        n = end - a;
+        if (end <= (uintptr_t)m.BaseAddress) n = (SIZE_T)(0 - a);
+        else {
+            for (MBI r; query((void *)end, &r) && r.RegionSize && r.State != MEM_FREE_ && r.AllocationBase == m.AllocationBase; ) {
+                uintptr_t next = (uintptr_t)r.BaseAddress + r.RegionSize;
+                if (next <= end) { end = 0; break; }
+                end = next;
+            }
+            n = end - a;
+        }
     }
     /* Windows starts writing the dirty pages and does not wait for the disk (durability is FlushFileBuffers'
      * job); MS_SYNC waited for the writeback, ~3 ms per dirty page on btrfs */
     if (m.Type == MEM_MAPPED_ && m.State == MEM_COMMIT_) msync((void *)a, n, MS_ASYNC);
-    if (iosb) { ((ULONG_PTR *)iosb)[0] = 0; ((ULONG_PTR *)iosb)[1] = 0; }
-    *base = (void *)a; *size = n;
+    if (iosb) { ULONG_PTR z[2] = { 0, 0 }; memcpy(iosb, z, sizeof z); }
+    void *ab = (void *)a;
+    memcpy(base, &ab, sizeof ab); memcpy(size, &n, sizeof n);
     return ST_SUCCESS;
+}
+
+static void ws_record_pages(uintptr_t base, size_t count, ULONG_PTR mm, unsigned char *vec, char *out, SIZE_T cap, SIZE_T *n)
+{
+    auto emit = [&](uintptr_t a, size_t cnt) {
+        for (size_t i = 0; i < cnt; i++)
+            if (vec[i] & 1) {
+                if (*n < cap) {
+                    ULONG_PTR entry = (a + i * 4096) | mm;
+                    memcpy(out + (*n) * sizeof(ULONG_PTR), &entry, sizeof entry);
+                }
+                (*n)++;
+            }
+    };
+    if (!mincore((void *)base, count * 4096, vec)) { emit(base, count); return; }
+    if (errno != ENOMEM || count <= 1) return;
+    /* One concurrently unmapped page fails the whole mincore slice with ENOMEM: fall back to smaller chunks so
+     * unrelated resident pages in the 4 MiB slice are not dropped. */
+    for (size_t off = 0; off < count; ) {
+        size_t sub = count - off < 16 ? count - off : 16;
+        uintptr_t a = base + off * 4096;
+        if (!mincore((void *)a, sub * 4096, vec)) emit(a, sub);
+        else if (errno == ENOMEM && sub > 1) {
+            for (size_t i = 0; i < sub; i++) {
+                unsigned char b = 0;
+                if (!mincore((void *)(a + i * 4096), 4096, &b) && (b & 1)) {
+                    if (*n < cap) {
+                        ULONG_PTR entry = (a + i * 4096) | mm;
+                        memcpy(out + (*n) * sizeof(ULONG_PTR), &entry, sizeof entry);
+                    }
+                    (*n)++;
+                }
+            }
+        }
+        off += sub;
+    }
 }
 
 /* NtQueryVirtualMemory's MemoryWorkingSetInformation (this process): MEMORY_WORKING_SET_INFORMATION, a ULONG_PTR
  * NumberOfEntries and one ULONG_PTR block per resident page - Protection:5 (the MM_* protection, not PAGE_*),
  * ShareCount:3, Shared:1, Node:3, VirtualPage:20 (i386) / 52 (x64), so the page address is the block's bits from 12.
  * Resident pages come from mincore over the committed, accessible regions. A buffer too small for every entry gets
- * NumberOfEntries (the count needed) and STATUS_INFO_LENGTH_MISMATCH, as on Windows. Pages are in address order. */
+ * NumberOfEntries (the count needed), the entries that fit, ReturnLength and STATUS_INFO_LENGTH_MISMATCH, as on
+ * Windows. Pages are in address order. */
 NTSTATUS tt_vm_working_set(void *buf, SIZE_T len, SIZE_T *ret)
 {
     const NTSTATUS LENGTH_MISMATCH = (NTSTATUS)0xC0000004;
     if (len < sizeof(ULONG_PTR)) return LENGTH_MISMATCH;
-    if (!buf) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION: the probe of the buffer */
-    struct MBI_ { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) };
-    API(vq, "kernel32", VirtualQuery, SIZE_T (WINAPI *VirtualQuery_t)(const void *, void *, SIZE_T));
-    KeepLastError keep;
-    ULONG_PTR *out = (ULONG_PTR *)buf + 1;
+    if (!buf || !tt_mem_writable(buf, len) || (ret && !tt_mem_writable(ret, sizeof *ret))) return ST_ACCESS_VIOLATION;
+    char *out = (char *)buf + sizeof(ULONG_PTR);
     SIZE_T cap = (len - sizeof(ULONG_PTR)) / sizeof(ULONG_PTR), n = 0;
     const uintptr_t top = tt_max_app_address();
-    MBI_ m;
-    for (uintptr_t at = 0x10000; at < top && vq((void *)at, &m, sizeof m) && m.RegionSize; at = (uintptr_t)m.BaseAddress + m.RegionSize) {
+    unsigned char vec[1024];
+    MBI m;
+    for (uintptr_t at = 0x10000; at < top; ) {
+        if (!query((void *)at, &m) || !m.RegionSize) break;
+        uintptr_t base = (uintptr_t)m.BaseAddress;
+        uintptr_t next = base + m.RegionSize;
         DWORD p = m.Protect & 0xFF;
-        if (m.State != 0x1000 /* MEM_COMMIT */ || (m.Protect & 0x100 /* PAGE_GUARD */) || p == 0x01 /* PAGE_NOACCESS */) continue;
-        /* PAGE_READONLY 1, EXECUTE 2, EXECUTE_READ 3, READWRITE 4, WRITECOPY 5, EXECUTE_READWRITE 6, EXECUTE_WRITECOPY 7 */
         ULONG_PTR mm = p == 0x02 ? 1 : p == 0x10 ? 2 : p == 0x20 ? 3 : p == 0x04 ? 4 : p == 0x08 ? 5 : p == 0x40 ? 6 : p == 0x80 ? 7 : 0;
-        if (!mm) continue;
-        if (m.Protect & 0x400 /* PAGE_WRITECOMBINE */) mm |= 0x18; else if (m.Protect & 0x200 /* PAGE_NOCACHE */) mm |= 0x08;
-        if (m.Type != 0x20000 /* MEM_PRIVATE */) mm |= 1u << 5 | 1u << 8;   /* an image or a view: Shared, ShareCount 1 */
-        unsigned char vec[1024];
-        for (uintptr_t a = (uintptr_t)m.BaseAddress, end = a + m.RegionSize; a < end; a += sizeof vec * 4096) {
-            size_t pages = (end - a) / 4096 < sizeof vec ? (end - a) / 4096 : sizeof vec;
-            if (mincore((void *)a, pages * 4096, vec)) continue;   /* not mapped on the host (yet): nothing resident */
-            for (size_t i = 0; i < pages; i++)
-                if (vec[i] & 1) { if (n < cap) out[n] = (a + i * 4096) | mm; n++; }
+        if (base <= top && m.State == MEM_COMMIT_ && !(m.Protect & 0x100 /* PAGE_GUARD */) && mm) {
+            if (m.Protect & 0x400 /* PAGE_WRITECOMBINE */) mm |= 0x18; else if (m.Protect & 0x200 /* PAGE_NOCACHE */) mm |= 0x08;
+            if (m.Type != MEM_PRIVATE_) mm |= 1u << 5 | 1u << 8;   /* an image or a view: Shared, ShareCount 1 */
+            /* Drive the inner walk by remaining pages (never a += 4 MiB, which wraps modulo 2^32 for regions >= 0xFFC00000
+             * on i386 LAA processes) and clamp to [base, top]. */
+            size_t avail = (size_t)((top - base) / 4096) + 1;
+            size_t rem = m.RegionSize / 4096;
+            if (rem > avail) rem = avail;
+            for (uintptr_t a = base; rem; ) {
+                size_t pages = rem < sizeof vec ? rem : sizeof vec;
+                ws_record_pages(a, pages, mm, vec, out, cap, &n);
+                rem -= pages;
+                if (!rem) break;
+                a += pages * 4096;
+            }
         }
+        if (next <= at) break;   /* guard against 32-bit wraparound or non-progress */
+        at = next;
     }
-    *(ULONG_PTR *)buf = n;
+    memcpy(buf, &n, sizeof n);
+    SIZE_T need = sizeof(ULONG_PTR) * (n + 1);
+    if (ret) memcpy(ret, &need, sizeof need);
     if (n > cap) return LENGTH_MISMATCH;
-    if (ret) *ret = sizeof(ULONG_PTR) * (n + 1);
     return 0;
 }
 

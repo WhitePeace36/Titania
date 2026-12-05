@@ -1826,8 +1826,40 @@ static const PSAPI_WORKING_SET_BLOCK *ws_find(const PSAPI_WORKING_SET_INFORMATIO
         if (ws->WorkingSetInfo[i].VirtualPage == (ULONG_PTR)p >> 12) return &ws->WorkingSetInfo[i];
     return NULL;
 }
-static void test_working_set(void)
+#ifndef _WIN64
+/* H1 regression: on i386 LAA (PROTON_FORCE_LARGE_ADDRESS_AWARE=1), [stack] and top-down allocations sit >= 0xFFC00000;
+ * QueryWorkingSet must not wrap modulo 2^32 and hang. */
+static int ws_laa_child(void)
 {
+    typedef BOOL (WINAPI *qws_fn)(HANDLE, void *, DWORD);
+    qws_fn k32 = (qws_fn)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "K32QueryWorkingSet");
+    if (!k32) return 1;
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    if ((ULONG_PTR)si.lpMaximumApplicationAddress < 0xFFC00000u) {
+        printf("FAIL: ws_laa max app addr %p\n", si.lpMaximumApplicationAddress);
+        return 2;
+    }
+    /* Place a committed page at >= 0xFFC00000 where `a += 4 MiB` would wrap modulo 2^32. */
+    BYTE *hi = NULL;
+    for (ULONG_PTR a = 0xFFFD0000u; a >= 0xFFC00000u && !hi; a -= 0x10000u)
+        hi = VirtualAlloc((void *)a, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!hi) { printf("FAIL: ws_laa VirtualAlloc >= 0xFFC00000 failed\n"); return 3; }
+    hi[0] = 0x5A;
+    DWORD size = 1 << 22;
+    PSAPI_WORKING_SET_INFORMATION *ws = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!ws) return 4;
+    memset(ws, 0, size);
+    if (!k32(GetCurrentProcess(), ws, size)) { printf("FAIL: ws_laa QueryWorkingSet err %lu\n", GetLastError()); return 5; }
+    if (ws->NumberOfEntries <= 4) { printf("FAIL: ws_laa entries %Iu\n", ws->NumberOfEntries); return 6; }
+    if (!ws_find(ws, hi) || !ws_find(ws, &si)) { printf("FAIL: ws_laa missing hi=%p or stack=%p\n", hi, &si); return 7; }
+    VirtualFree(ws, 0, MEM_RELEASE);
+    VirtualFree(hi, 0, MEM_RELEASE);
+    return 44;
+}
+#endif
+static void test_working_set(const char *self)
+{
+    (void)self;
     typedef BOOL (WINAPI *qws_fn)(HANDLE, void *, DWORD);
     qws_fn k32 = (qws_fn)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "K32QueryWorkingSet");
     qws_fn ps = (qws_fn)(void *)GetProcAddress(LoadLibraryA("psapi.dll"), "QueryWorkingSet");
@@ -1835,7 +1867,7 @@ static void test_working_set(void)
     CHECK(k32 && ps && kb);
     CHECK(GetProcAddress(GetModuleHandleA("kernel32.dll"), "QueryWorkingSet") == NULL);   /* kernelbase's name only */
     if (!k32 || !ps || !kb) return;
-    HANDLE self = GetCurrentProcess();
+    HANDLE self_proc = GetCurrentProcess();
     BYTE *mem = VirtualAlloc(NULL, 16 * 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     CHECK(mem != NULL);
     if (!mem) return;
@@ -1844,7 +1876,7 @@ static void test_working_set(void)
     DWORD size = 1 << 22;
     PSAPI_WORKING_SET_INFORMATION *ws = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     memset(ws, 0, size);   /* resident before the call */
-    CHECK(k32(self, ws, size));
+    CHECK(k32(self_proc, ws, size));
     CHECK(ws->NumberOfEntries > 4 && ws->NumberOfEntries < (size - sizeof(ULONG_PTR)) / sizeof(ULONG_PTR));
     const PSAPI_WORKING_SET_BLOCK *b0 = ws_find(ws, mem), *b5 = ws_find(ws, mem + 5 * 4096), *b15 = ws_find(ws, mem + 15 * 4096);
     CHECK(b0 && b0->Protection == 4 /* MM_READWRITE */ && !b0->Shared);
@@ -1855,30 +1887,78 @@ static void test_working_set(void)
     CHECK(code && code->Shared && (code->Protection == 3 /* MM_EXECUTE_READ */ || code->Protection == 7 /* EXECUTE_WRITECOPY */));
     CHECK(ws_find(ws, ws) != NULL);   /* the buffer itself */
     /* the same answer through psapi, kernelbase and an opened handle with PROCESS_QUERY_INFORMATION | PROCESS_VM_READ */
-    CHECK(ps(self, ws, size) && ws_find(ws, mem + 5 * 4096));
-    CHECK(kb(self, ws, size) && ws_find(ws, mem));
+    CHECK(ps(self_proc, ws, size) && ws_find(ws, mem + 5 * 4096));
+    CHECK(kb(self_proc, ws, size) && ws_find(ws, mem));
     HANDLE qr = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, GetCurrentProcessId());
     CHECK(qr && k32(qr, ws, size) && ws_find(ws, mem));
-    /* a buffer for two entries: FALSE, ERROR_BAD_LENGTH, NumberOfEntries is the count needed; the header alone too */
+    /* a buffer for two entries: FALSE, ERROR_BAD_LENGTH, NumberOfEntries is the count needed and partial entries are filled */
     ULONG_PTR small[3] = { 0, 0xAA, 0xBB };
-    SetLastError(0); CHECK(!k32(self, small, sizeof small) && GetLastError() == ERROR_BAD_LENGTH && small[0] > 4);
+    SetLastError(0); CHECK(!k32(self_proc, small, sizeof small) && GetLastError() == ERROR_BAD_LENGTH && small[0] > 4);
+    CHECK(small[1] != 0xAA && small[2] != 0xBB && (small[1] >> 12) < (small[2] >> 12));
     small[0] = 0; SetLastError(0);
-    CHECK(!k32(self, small, sizeof(ULONG_PTR)) && GetLastError() == ERROR_BAD_LENGTH && small[0] > 4);
+    CHECK(!k32(self_proc, small, sizeof(ULONG_PTR)) && GetLastError() == ERROR_BAD_LENGTH && small[0] > 4);
     small[0] = 0x77; SetLastError(0);   /* shorter than the count: nothing written */
-    CHECK(!k32(self, small, sizeof(ULONG_PTR) - 1) && GetLastError() == ERROR_BAD_LENGTH && small[0] == 0x77);
-    SetLastError(0); CHECK(!k32(self, NULL, 0) && GetLastError() == ERROR_BAD_LENGTH);
-    SetLastError(0); CHECK(!k32(self, NULL, 64) && GetLastError() == ERROR_NOACCESS);
+    CHECK(!k32(self_proc, small, sizeof(ULONG_PTR) - 1) && GetLastError() == ERROR_BAD_LENGTH && small[0] == 0x77);
+    SetLastError(0); CHECK(!k32(self_proc, NULL, 0) && GetLastError() == ERROR_BAD_LENGTH);
+    SetLastError(0); CHECK(!k32(self_proc, NULL, 64) && GetLastError() == ERROR_NOACCESS);
+    /* H3: read-only, unmapped, partially-unwritable, and unaligned buf/ret pointers fail cleanly or succeed without faulting */
+    SetLastError(0); CHECK(!k32(self_proc, mem + 5 * 4096, 64) && GetLastError() == ERROR_NOACCESS);
+    SetLastError(0); CHECK(!k32(self_proc, (void *)(ULONG_PTR)0x1234, 64) && GetLastError() == ERROR_NOACCESS);
+    /* buffer straddling from writable page 4 into read-only page 5 */
+    SetLastError(0); CHECK(!k32(self_proc, mem + 5 * 4096 - 16, 64) && GetLastError() == ERROR_NOACCESS);
+    CHECK_EQ((ULONG)pNtQueryVirtualMemory(self_proc, NULL, 1, mem + 5 * 4096, 64, NULL), 0xC0000005);
+    CHECK_EQ((ULONG)pNtQueryVirtualMemory(self_proc, NULL, 1, (void *)(ULONG_PTR)0x1234, 64, NULL), 0xC0000005);
+    CHECK_EQ((ULONG)pNtQueryVirtualMemory(self_proc, NULL, 1, ws, size, (SIZE_T *)(mem + 5 * 4096)), 0xC0000005);
+    CHECK_EQ((ULONG)pNtQueryVirtualMemory(self_proc, NULL, 1, ws, size, (SIZE_T *)(ULONG_PTR)0x1234), 0xC0000005);
+    /* sibling NtQueryVirtualMemory classes: unwritable buf/ret must return STATUS_ACCESS_VIOLATION */
+    CHECK_EQ((ULONG)pNtQueryVirtualMemory(self_proc, mem, 0, mem + 5 * 4096, sizeof(MEMORY_BASIC_INFORMATION), NULL), 0xC0000005);
+    CHECK_EQ((ULONG)pNtQueryVirtualMemory(self_proc, mem, 0, ws, sizeof(MEMORY_BASIC_INFORMATION), (SIZE_T *)(mem + 5 * 4096)), 0xC0000005);
+    /* unaligned buf and unaligned ret */
+    char unaligned_ret[sizeof(SIZE_T) + 4];
+    memset(unaligned_ret, 0, sizeof unaligned_ret);
+    CHECK_EQ(pNtQueryVirtualMemory(self_proc, NULL, 1, (char *)ws + 1, size - 16, (SIZE_T *)(unaligned_ret + 1)), 0);
+    ULONG_PTR u_cnt = 0; SIZE_T u_ret = 0;
+    memcpy(&u_cnt, (char *)ws + 1, sizeof u_cnt);
+    memcpy(&u_ret, unaligned_ret + 1, sizeof u_ret);
+    CHECK(u_cnt > 4 && u_ret == sizeof(ULONG_PTR) * (u_cnt + 1));
     /* handles: not a process, NULL, without PROCESS_VM_READ */
     HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
     SetLastError(0); CHECK(!k32(ev, ws, size) && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0); CHECK(!k32(NULL, ws, size) && GetLastError() == ERROR_INVALID_HANDLE);
     HANDLE q = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, GetCurrentProcessId());
     SetLastError(0); CHECK(q && !k32(q, ws, size) && GetLastError() == ERROR_ACCESS_DENIED);
-    /* the native call: the status, NumberOfEntries and the length returned */
+    /* the native call: the status, NumberOfEntries and the length returned (including on STATUS_INFO_LENGTH_MISMATCH) */
     SIZE_T ret = 0;
-    CHECK_EQ(pNtQueryVirtualMemory(self, NULL, 1 /* MemoryWorkingSetInformation */, ws, size, &ret), 0);
+    CHECK_EQ(pNtQueryVirtualMemory(self_proc, NULL, 1 /* MemoryWorkingSetInformation */, ws, size, &ret), 0);
     CHECK_EQ(ret, sizeof(ULONG_PTR) * (ws->NumberOfEntries + 1));
-    CHECK_EQ((ULONG)pNtQueryVirtualMemory(self, NULL, 1, small, sizeof small, &ret), 0xC0000004);   /* STATUS_INFO_LENGTH_MISMATCH */
+    ret = 0;
+    CHECK_EQ((ULONG)pNtQueryVirtualMemory(self_proc, NULL, 1, small, sizeof small, &ret), 0xC0000004);   /* STATUS_INFO_LENGTH_MISMATCH */
+    CHECK_EQ(ret, sizeof(ULONG_PTR) * (small[0] + 1));
+#ifndef _WIN64
+    /* H1: copy vm.exe with IMAGE_FILE_LARGE_ADDRESS_AWARE set so top-down/stack pages lie >= 0xFFC00000 */
+    {
+        char tmpdir[MAX_PATH], laa_exe[MAX_PATH];
+        DWORD n = GetTempPathA(sizeof tmpdir, tmpdir);
+        CHECK(n > 0 && n < sizeof tmpdir - 32);
+        snprintf(laa_exe, sizeof laa_exe, "%svm_laa_%lu.exe", tmpdir, (unsigned long)GetCurrentProcessId());
+        CHECK(CopyFileA(self, laa_exe, FALSE));
+        HANDLE fh = CreateFileA(laa_exe, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(fh != INVALID_HANDLE_VALUE);
+        if (fh != INVALID_HANDLE_VALUE) {
+            DWORD pe = 0, got = 0; WORD ch = 0;
+            SetFilePointer(fh, 0x3C, NULL, FILE_BEGIN);
+            CHECK(ReadFile(fh, &pe, sizeof pe, &got, NULL) && got == sizeof pe);
+            SetFilePointer(fh, (LONG)(pe + 22), NULL, FILE_BEGIN);
+            CHECK(ReadFile(fh, &ch, sizeof ch, &got, NULL) && got == sizeof ch);
+            ch |= 0x0020;   /* IMAGE_FILE_LARGE_ADDRESS_AWARE */
+            SetFilePointer(fh, (LONG)(pe + 22), NULL, FILE_BEGIN);
+            CHECK(WriteFile(fh, &ch, sizeof ch, &got, NULL) && got == sizeof ch);
+            CloseHandle(fh);
+            run_child(laa_exe, "ws_laa", 44, __LINE__);
+        }
+        DeleteFileA(laa_exe);
+    }
+#endif
     CloseHandle(ev); CloseHandle(q); CloseHandle(qr);
     VirtualFree(ws, 0, MEM_RELEASE); VirtualFree(mem, 0, MEM_RELEASE);
 }
@@ -1892,6 +1972,9 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "overflow")) return overflow_child(0);
     if (argc > 1 && !strcmp(argv[1], "overflow_api")) return overflow_child(1);
     if (argc > 1 && !strcmp(argv[1], "nearzone")) return nearzone_child();
+#ifndef _WIN64
+    if (argc > 1 && !strcmp(argv[1], "ws_laa")) return ws_laa_child();
+#endif
     if (argc > 1 && !strcmp(argv[1], "compat")) return compat_main();
     if (argc > 1 && !strcmp(argv[1], "remapfail")) return remapfail_main();
     if (argc > 2 && !strcmp(argv[1], "reserve")) return reserve_child(argv[2]);
@@ -1913,7 +1996,7 @@ int main(int argc, char **argv)
     test_sec_reserve_lifetime();
     test_sec_reserve_ntmap();
     test_flush_icache();
-    test_working_set();
+    test_working_set(argv[0]);
 #ifdef _WIN64
     test_sec_reserve_query_cost();
 #endif
