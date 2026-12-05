@@ -604,6 +604,47 @@ static void test_coalesce(void)
     CHECK(n_user77 == 1 && n_move == 0);
 }
 
+/* Topic 360 H1: zero-syscall tt_probe_write_range in GetRawInputBuffer — bad/RO/guard pointers
+ * return ERROR_NOACCESS without crashing or consuming queued WM_INPUT events. */
+static void test_buffer_probe(void)
+{
+    char *mem = (char *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(mem != NULL);
+    if (!mem) return;
+    DWORD old = 0;
+    CHECK(VirtualProtect(mem, 4096, PAGE_READONLY, &old));
+
+    pump();
+    /* Empty queue with read-only size pointer must fail with ERROR_NOACCESS */
+    SetLastError(0xdeadbeef);
+    CHECK(GetRawInputBuffer(NULL, (UINT *)mem, sizeof(RAWINPUTHEADER)) == (UINT)-1 && GetLastError() == ERROR_NOACCESS);
+
+    /* Non-empty queue: bad/RO size and data pointers must fail without losing the queued event */
+    CHECK(reg(2, RIDEV_INPUTSINK | RIDEV_NOLEGACY, win));
+    move(7, 0, 0);
+    UINT sz = 128;
+    SetLastError(0xdeadbeef);
+    CHECK(GetRawInputBuffer((RAWINPUT *)(mem + 4096), (UINT *)mem, sizeof(RAWINPUTHEADER)) == (UINT)-1 && GetLastError() == ERROR_NOACCESS);
+    SetLastError(0xdeadbeef);
+    CHECK(GetRawInputBuffer((RAWINPUT *)mem, &sz, sizeof(RAWINPUTHEADER)) == (UINT)-1 && GetLastError() == ERROR_NOACCESS);
+    SetLastError(0xdeadbeef);
+    CHECK(GetRawInputBuffer((RAWINPUT *)(ULONG_PTR)0x1234, &sz, sizeof(RAWINPUTHEADER)) == (UINT)-1 && GetLastError() == ERROR_NOACCESS);
+
+    /* Guard page spanning second page: first call fails with ERROR_NOACCESS (consuming guard), second succeeds */
+    CHECK(VirtualProtect(mem, 4096, PAGE_READWRITE, &old));
+    CHECK(VirtualProtect(mem + 4096, 4096, PAGE_READWRITE | PAGE_GUARD, &old));
+    char *span = mem + 4096 - 16;   /* 16 bytes in page 0, rest in guarded page 1 */
+    sz = 128;
+    SetLastError(0xdeadbeef);
+    CHECK(GetRawInputBuffer((RAWINPUT *)span, &sz, sizeof(RAWINPUTHEADER)) == (UINT)-1 && GetLastError() == ERROR_NOACCESS);
+    sz = 128;
+    UINT n = GetRawInputBuffer((RAWINPUT *)span, &sz, sizeof(RAWINPUTHEADER));
+    CHECK(n == 1 && ((RAW64 *)span)->data.mouse.lLastX == 7);
+
+    unreg(2);
+    VirtualFree(mem, 0, MEM_RELEASE);
+}
+
 static double now_us(void) { LARGE_INTEGER f, c; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c); return (double)c.QuadPart * 1e6 / (double)f.QuadPart; }
 static void bench(void)
 {
@@ -646,6 +687,7 @@ int main(int argc, char **argv)
     test_register();
     test_DefRawInputProc();
     test_buffer();
+    test_buffer_probe();
     test_thread();
     test_targets();
     test_nolegacy();

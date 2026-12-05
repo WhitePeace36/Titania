@@ -950,6 +950,109 @@ static void test_msgwait_exit_and_unwind(void)
     }
 }
 
+/* Topic 360 C3 & M1: wake_sleeping zero-lost-wakeup cross-thread PostMessage/SendMessage/GetMessage
+ * stress, PeekMessageW empty-queue + paint_hint delivery, and lock-free GetCursorPos atomic read stress. */
+struct ws_arg {
+    HANDLE ready, done;
+    HWND hwnd;
+    volatile LONG posted_seen;
+    volatile LONG sent_seen;
+};
+static LRESULT CALLBACK ws_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    struct ws_arg *a = (struct ws_arg *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    if (m == WM_USER + 90) {
+        if (a) InterlockedIncrement(&a->posted_seen);
+        return 0;
+    }
+    if (m == WM_USER + 91) {
+        if (a) InterlockedIncrement(&a->sent_seen);
+        return (LRESULT)(w * 3 + 1);
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static DWORD WINAPI ws_receiver(void *p)
+{
+    struct ws_arg *a = (struct ws_arg *)p;
+    a->hwnd = CreateWindowW(L"QWake", L"w", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    SetWindowLongPtrW(a->hwnd, GWLP_USERDATA, (LONG_PTR)a);
+    SetEvent(a->ready);
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        DispatchMessageW(&msg);
+    }
+    DestroyWindow(a->hwnd);
+    SetEvent(a->done);
+    return 0;
+}
+struct cur_writer_arg { volatile LONG stop; };
+static DWORD WINAPI cur_writer(void *p)
+{
+    struct cur_writer_arg *a = (struct cur_writer_arg *)p;
+    for (int i = 0; i < 400 && !InterlockedCompareExchange(&a->stop, 0, 0); i++) {
+        int x = 10 + (i % 150);
+        SetCursorPos(x, x + 50);
+    }
+    return 0;
+}
+static void test_wake_sleeping_and_cursor_stress(void)
+{
+    /* 1. Cross-thread PostMessageW + SendMessageW into sleeping/waking GetMessageW loop (C3) */
+    WNDCLASSW wc = { 0, ws_proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"QWake" };
+    RegisterClassW(&wc);
+    struct ws_arg a = { CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL), NULL, 0, 0 };
+    HANDLE th = CreateThread(NULL, 0, ws_receiver, &a, 0, NULL);
+    CHECK(th != NULL && WaitForSingleObject(a.ready, 5000) == WAIT_OBJECT_0 && a.hwnd != NULL);
+    DWORD t0 = GetTickCount();
+    const int NPOST = 500, NSEND = 200;
+    for (int i = 0; i < NPOST; i++) {
+        CHECK(PostMessageW(a.hwnd, WM_USER + 90, (WPARAM)i, 0));
+        if ((i & 3) == 0) Sleep(0);
+    }
+    for (int i = 0; i < NSEND; i++) {
+        LRESULT r = SendMessageW(a.hwnd, WM_USER + 91, (WPARAM)i, 0);
+        CHECK(r == (LRESULT)(i * 3 + 1));
+    }
+    CHECK(PostMessageW(a.hwnd, WM_QUIT, 0, 0));
+    CHECK(WaitForSingleObject(a.done, 5000) == WAIT_OBJECT_0);
+    DWORD dt = GetTickCount() - t0;
+    CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
+    CHECK(a.posted_seen == NPOST && a.sent_seen == NSEND);
+    CHECK(dt < 4500);
+    CloseHandle(th); CloseHandle(a.ready); CloseHandle(a.done);
+
+    /* 2. Empty PeekMessageW polls followed by InvalidateRect must deliver WM_PAINT (M1 paint_hint) */
+    flush();
+    MSG pm;
+    for (int i = 0; i < 500; i++) CHECK(!PeekMessageW(&pm, NULL, 0, 0, PM_REMOVE));
+    InvalidateRect(g_hwnd, NULL, FALSE);
+    BOOL got_paint = FALSE;
+    for (int i = 0; i < 16 && PeekMessageW(&pm, g_hwnd, 0, 0, PM_REMOVE); i++) {
+        if (pm.message == WM_PAINT) { got_paint = TRUE; ValidateRect(g_hwnd, NULL); break; }
+        DispatchMessageW(&pm);
+    }
+    CHECK(got_paint);
+
+    /* 3. Lock-free GetCursorPos / GetPhysicalCursorPos: NULL error & zero torn reads under concurrent SetCursorPos (M1) */
+    SetLastError(0xdeadbeef);
+    CHECK(!GetCursorPos(NULL) && GetLastError() == ERROR_NOACCESS);
+    SetCursorPos(10, 60);
+    POINT p0 = { -1, -1 };
+    CHECK(GetCursorPos(&p0) && p0.x == 10 && p0.y == 60);
+    struct cur_writer_arg ca = { 0 };
+    HANDLE cw = CreateThread(NULL, 0, cur_writer, &ca, 0, NULL);
+    int torn = 0;
+    for (int i = 0; i < 10000; i++) {
+        POINT p;
+        if (!GetCursorPos(&p) || p.y - p.x != 50) torn++;
+        if (!GetPhysicalCursorPos(&p) || p.y - p.x != 50) torn++;
+    }
+    InterlockedExchange(&ca.stop, 1);
+    CHECK(WaitForSingleObject(cw, 5000) == WAIT_OBJECT_0);
+    CloseHandle(cw);
+    CHECK(torn == 0);
+}
+
 int main(int argc, char **argv)
 {
     int stress = argc > 1 && !strcmp(argv[1], "sendstress");
@@ -979,6 +1082,7 @@ int main(int argc, char **argv)
         test_winevents();
         test_winevent_flood();
         test_msgwait_exit_and_unwind();
+        test_wake_sleeping_and_cursor_stress();
     }
     SetEvent(ev_stop); WaitForSingleObject(th, 5000);
     printf(fails ? "MSGQUEUE FAILED (%d)\n" : "MSGQUEUE OK\n", fails);

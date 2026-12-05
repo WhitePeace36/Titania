@@ -2394,6 +2394,223 @@ static void test_wait_on_address_fifo_and_stress(void)
     }
 }
 
+/* Topic 360: CONDITION_VARIABLE per-CV FIFO, high-contention CS/SRW stress, deadline accuracy,
+ * RtlSleepConditionVariable* LastError invariance, and EnterSynchronizationBarrier phase/delete stress. */
+struct cv_single_ctx {
+    CONDITION_VARIABLE *cv;
+    SRWLOCK *srw;
+    volatile LONG *ready;
+    volatile LONG *woken;
+    volatile LONG *stop;
+};
+static DWORD WINAPI cv_single_waiter(void *p)
+{
+    struct cv_single_ctx *c = (struct cv_single_ctx *)p;
+    AcquireSRWLockExclusive(c->srw);
+    InterlockedIncrement(c->ready);
+    BOOL ok = SleepConditionVariableSRW(c->cv, c->srw, 10000, 0);
+    if (ok) InterlockedIncrement(c->woken);
+    ReleaseSRWLockExclusive(c->srw);
+    return ok ? 0 : 1;
+}
+struct cv_stress_ctx {
+    CONDITION_VARIABLE cv;
+    SRWLOCK srw;
+    CRITICAL_SECTION cs;
+    int use_cs;
+    int pending;
+    int done;
+    volatile LONG consumed;
+    volatile LONG errors;
+};
+static DWORD WINAPI cv_stress_consumer(void *p)
+{
+    struct cv_stress_ctx *c = (struct cv_stress_ctx *)p;
+    for (;;) {
+        if (c->use_cs) EnterCriticalSection(&c->cs);
+        else AcquireSRWLockExclusive(&c->srw);
+        while (c->pending == 0 && !c->done) {
+            BOOL ok = c->use_cs ? SleepConditionVariableCS(&c->cv, &c->cs, 5000)
+                                : SleepConditionVariableSRW(&c->cv, &c->srw, 5000, 0);
+            if (!ok) { InterlockedIncrement(&c->errors); break; }
+        }
+        int got = 0;
+        if (c->pending > 0) { c->pending--; got = 1; }
+        int fin = (c->done && c->pending == 0);
+        if (c->use_cs) LeaveCriticalSection(&c->cs);
+        else ReleaseSRWLockExclusive(&c->srw);
+        if (got) InterlockedIncrement(&c->consumed);
+        if (fin) break;
+    }
+    return 0;
+}
+struct cv_stress_prod_arg { struct cv_stress_ctx *c; int count; };
+static DWORD WINAPI cv_stress_producer(void *p)
+{
+    struct cv_stress_prod_arg *a = (struct cv_stress_prod_arg *)p;
+    struct cv_stress_ctx *c = a->c;
+    for (int i = 0; i < a->count; i++) {
+        if (c->use_cs) EnterCriticalSection(&c->cs);
+        else AcquireSRWLockExclusive(&c->srw);
+        c->pending++;
+        if (c->use_cs) LeaveCriticalSection(&c->cs);
+        else ReleaseSRWLockExclusive(&c->srw);
+        if ((i & 7) == 7) WakeAllConditionVariable(&c->cv);
+        else WakeConditionVariable(&c->cv);
+    }
+    return 0;
+}
+struct bar_stress_ctx {
+    SYNCHRONIZATION_BARRIER bar;
+    int phases;
+    DWORD flags;
+    volatile LONG last_count;
+    volatile LONG phase_vals[4];
+    volatile LONG errors;
+};
+struct bar_worker_arg { struct bar_stress_ctx *c; int id; };
+static DWORD WINAPI bar_stress_worker(void *p)
+{
+    struct bar_worker_arg *a = (struct bar_worker_arg *)p;
+    struct bar_stress_ctx *c = a->c;
+    for (int ph = 1; ph <= c->phases; ph++) {
+        InterlockedExchange(&c->phase_vals[a->id], ph);
+        if (EnterSynchronizationBarrier(&c->bar, c->flags)) InterlockedIncrement(&c->last_count);
+        for (int j = 0; j < 4; j++)
+            if (InterlockedCompareExchange(&c->phase_vals[j], 0, 0) < ph) InterlockedIncrement(&c->errors);
+        if (EnterSynchronizationBarrier(&c->bar, c->flags)) InterlockedIncrement(&c->last_count);
+    }
+    return 0;
+}
+static DWORD WINAPI bar_delete_worker(void *p)
+{
+    SYNCHRONIZATION_BARRIER *b = (SYNCHRONIZATION_BARRIER *)p;
+    EnterSynchronizationBarrier(b, SYNCHRONIZATION_BARRIER_FLAGS_BLOCK_ONLY);
+    return 0;
+}
+static void test_condvar_fifo_and_barrier_stress(void)
+{
+    /* 1. WakeConditionVariable must wake strictly 1 of 8 waiting threads (no thundering herd) */
+    CONDITION_VARIABLE cv = CONDITION_VARIABLE_INIT;
+    SRWLOCK srw = SRWLOCK_INIT;
+    volatile LONG ready = 0, woken = 0, stop = 0;
+    struct cv_single_ctx sctx = { &cv, &srw, &ready, &woken, &stop };
+    HANDLE th[8];
+    for (int i = 0; i < 8; i++) th[i] = thread(cv_single_waiter, &sctx);
+    for (int i = 0; i < 500 && InterlockedCompareExchange(&ready, 0, 0) < 8; i++) Sleep(1);
+    /* Acquiring & releasing srw guarantees all 8 waiters have enqueued and released srw */
+    AcquireSRWLockExclusive(&srw); ReleaseSRWLockExclusive(&srw);
+    Sleep(30);
+    CHECK(InterlockedCompareExchange(&woken, 0, 0) == 0);
+    for (int k = 1; k <= 4; k++) {
+        WakeConditionVariable(&cv);
+        for (int i = 0; i < 200 && InterlockedCompareExchange(&woken, 0, 0) < k; i++) Sleep(1);
+        Sleep(20);
+        CHECK(InterlockedCompareExchange(&woken, 0, 0) == k);
+    }
+    WakeAllConditionVariable(&cv);
+    for (int i = 0; i < 8; i++) join(th[i]);
+    CHECK(InterlockedCompareExchange(&woken, 0, 0) == 8);
+
+    /* 2. High-contention producer/consumer CV stress for both SRWLOCK and CRITICAL_SECTION */
+    for (int use_cs = 0; use_cs <= 1; use_cs++) {
+        struct cv_stress_ctx c;
+        memset(&c, 0, sizeof c);
+        InitializeConditionVariable(&c.cv);
+        InitializeSRWLock(&c.srw);
+        InitializeCriticalSection(&c.cs);
+        c.use_cs = use_cs;
+        HANDLE cons[4], prods[2];
+        struct cv_stress_prod_arg pa[2] = { { &c, 1000 }, { &c, 1000 } };
+        for (int i = 0; i < 4; i++) cons[i] = thread(cv_stress_consumer, &c);
+        for (int i = 0; i < 2; i++) prods[i] = thread(cv_stress_producer, &pa[i]);
+        for (int i = 0; i < 2; i++) join(prods[i]);
+        if (use_cs) EnterCriticalSection(&c.cs);
+        else AcquireSRWLockExclusive(&c.srw);
+        c.done = 1;
+        if (use_cs) LeaveCriticalSection(&c.cs);
+        else ReleaseSRWLockExclusive(&c.srw);
+        WakeAllConditionVariable(&c.cv);
+        for (int i = 0; i < 4; i++) join(cons[i]);
+        CHECK(c.consumed == 2000 && c.errors == 0 && c.pending == 0);
+        DeleteCriticalSection(&c.cs);
+    }
+
+    /* 3. CV timeout deadline accuracy under spurious QueueUserAPC + RtlSleepConditionVariable* LastError invariance */
+    {
+        HANDLE self_dup = NULL;
+        CHECK(DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self_dup, 0, FALSE, DUPLICATE_SAME_ACCESS));
+        if (self_dup) {
+            CONDITION_VARIABLE dcv = CONDITION_VARIABLE_INIT;
+            SRWLOCK dsrw = SRWLOCK_INIT;
+            CRITICAL_SECTION dcs; InitializeCriticalSection(&dcs);
+            HANDLE nudger = thread(woa_apc_nudger, self_dup);
+            AcquireSRWLockExclusive(&dsrw);
+            DWORD t0 = GetTickCount();
+            CHECK(!SleepConditionVariableSRW(&dcv, &dsrw, 200, 0) && GetLastError() == ERROR_TIMEOUT);
+            DWORD dt = GetTickCount() - t0;
+            ReleaseSRWLockExclusive(&dsrw);
+            join(nudger); SleepEx(0, TRUE);
+            CHECK(dt >= 160 && dt < 270);
+
+            nudger = thread(woa_apc_nudger, self_dup);
+            EnterCriticalSection(&dcs);
+            t0 = GetTickCount();
+            CHECK(!SleepConditionVariableCS(&dcv, &dcs, 200) && GetLastError() == ERROR_TIMEOUT);
+            dt = GetTickCount() - t0;
+            LeaveCriticalSection(&dcs);
+            join(nudger); SleepEx(0, TRUE);
+            CHECK(dt >= 160 && dt < 270);
+
+            /* RtlSleepConditionVariable*: zero/past/relative NT timeout must return STATUS_TIMEOUT and preserve LastError */
+            NTSTATUS_ (WINAPI *pSleepSRW)(CONDITION_VARIABLE *, SRWLOCK *, LARGE_INTEGER *, ULONG) = nt("RtlSleepConditionVariableSRW");
+            NTSTATUS_ (WINAPI *pSleepCS)(CONDITION_VARIABLE *, CRITICAL_SECTION *, LARGE_INTEGER *) = nt("RtlSleepConditionVariableCS");
+            if (pSleepSRW && pSleepCS) {
+                LARGE_INTEGER zero = { .QuadPart = 0 }, past = { .QuadPart = 1000 }, rel = { .QuadPart = -10 * 10000 };
+                AcquireSRWLockExclusive(&dsrw);
+                SetLastError(0xdeadbeef); CHECK(pSleepSRW(&dcv, &dsrw, &zero, 0) == 0x102 && GetLastError() == 0xdeadbeef);
+                SetLastError(0xdeadbeef); CHECK(pSleepSRW(&dcv, &dsrw, &past, 0) == 0x102 && GetLastError() == 0xdeadbeef);
+                SetLastError(0xdeadbeef); CHECK(pSleepSRW(&dcv, &dsrw, &rel, 0) == 0x102 && GetLastError() == 0xdeadbeef);
+                ReleaseSRWLockExclusive(&dsrw);
+                EnterCriticalSection(&dcs); EnterCriticalSection(&dcs);
+                SetLastError(0xdeadbeef); CHECK(pSleepCS(&dcv, &dcs, &zero) == 0x102 && GetLastError() == 0xdeadbeef && dcs.RecursionCount == 2);
+                SetLastError(0xdeadbeef); CHECK(pSleepCS(&dcv, &dcs, &rel) == 0x102 && GetLastError() == 0xdeadbeef && dcs.RecursionCount == 2);
+                LeaveCriticalSection(&dcs); LeaveCriticalSection(&dcs);
+            }
+            DeleteCriticalSection(&dcs);
+            CloseHandle(self_dup);
+        }
+    }
+
+    /* 4. EnterSynchronizationBarrier multi-thread phase stress (default spin, BLOCK_ONLY, SPIN_ONLY, NO_DELETE) */
+    DWORD modes[4] = { 0, SYNCHRONIZATION_BARRIER_FLAGS_BLOCK_ONLY, SYNCHRONIZATION_BARRIER_FLAGS_SPIN_ONLY, SYNCHRONIZATION_BARRIER_FLAGS_NO_DELETE };
+    for (int m = 0; m < 4; m++) {
+        struct bar_stress_ctx bctx;
+        memset(&bctx, 0, sizeof bctx);
+        bctx.phases = (modes[m] == SYNCHRONIZATION_BARRIER_FLAGS_BLOCK_ONLY) ? 200 : 400;
+        bctx.flags = modes[m];
+        CHECK(InitializeSynchronizationBarrier(&bctx.bar, 4, modes[m] == 0 ? 500 : -1));
+        struct bar_worker_arg args[4];
+        HANDLE bw[4];
+        for (int i = 0; i < 4; i++) { args[i].c = &bctx; args[i].id = i; bw[i] = thread(bar_stress_worker, &args[i]); }
+        for (int i = 0; i < 4; i++) join(bw[i]);
+        CHECK(bctx.last_count == bctx.phases * 2 && bctx.errors == 0);
+        CHECK(DeleteSynchronizationBarrier(&bctx.bar));
+    }
+
+    /* 5. DeleteSynchronizationBarrier concurrent drain with BLOCK_ONLY sleepers */
+    for (int rep = 0; rep < 20; rep++) {
+        SYNCHRONIZATION_BARRIER db;
+        CHECK(InitializeSynchronizationBarrier(&db, 4, 0));
+        HANDLE bw[3];
+        for (int i = 0; i < 3; i++) bw[i] = thread(bar_delete_worker, &db);
+        Sleep(2);
+        CHECK(EnterSynchronizationBarrier(&db, SYNCHRONIZATION_BARRIER_FLAGS_BLOCK_ONLY) == TRUE);
+        CHECK(DeleteSynchronizationBarrier(&db));
+        for (int i = 0; i < 3; i++) join(bw[i]);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "objtrace")) return objtrace();
@@ -2418,6 +2635,7 @@ int main(int argc, char **argv)
     test_timer_clock_set();
     test_condvars();
     test_wait_on_address_fifo_and_stress();
+    test_condvar_fifo_and_barrier_stress();
     test_srw_fairness();
     test_init_once();
     test_rtl_sync();
