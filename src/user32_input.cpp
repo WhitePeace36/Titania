@@ -291,13 +291,25 @@ WINAPI int tt_user32::tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR 
 }
 static WINAPI int tt_ToUnicode(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT f) { return tt_ToUnicodeEx(vk, scan, st, buf, n, f, NULL); }
 
-static WINAPI BOOL tt_GetCursorPos(POINT *p)
+#define TT_NOSP __attribute__((no_stack_protector))
+typedef uint64_t __attribute__((may_alias)) tt_u64_alias_t;
+static inline POINT cursor_pos_fast(void)
 {
-    if (!p) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    *p = cursor_pos_get();
+    uint64_t v = __atomic_load_n((const tt_u64_alias_t *)&cursor_pos, __ATOMIC_ACQUIRE);
+    return POINT{ (LONG)(uint32_t)v, (LONG)(uint32_t)(v >> 32) };
+}
+static inline void cursor_pos_store(LONG x, LONG y)
+{
+    uint64_t v = (uint64_t)(uint32_t)x | ((uint64_t)(uint32_t)y << 32);
+    __atomic_store_n((tt_u64_alias_t *)&cursor_pos, v, __ATOMIC_RELEASE);
+}
+static WINAPI TT_NOSP BOOL tt_GetCursorPos(POINT *p)
+{
+    if (__builtin_expect(!p, 0)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    *p = cursor_pos_fast();
     return TRUE;
 }
-static WINAPI BOOL tt_GetPhysicalCursorPos(POINT *p) { return tt_GetCursorPos(p); }
+static WINAPI TT_NOSP BOOL tt_GetPhysicalCursorPos(POINT *p) { return tt_GetCursorPos(p); }
 /* the top-level window under the cursor, cheaply: the locked pointer's window, the one the pointer is
  * on, the capture's, when the cursor is inside it; only else the full lookup (window_from_point
  * scans and sorts the window table twice: ~20 us, SetCursorPos runs per mouse report in mouse-look) */
@@ -340,7 +352,8 @@ WINAPI BOOL tt_user32::tt_SetCursorPos(int x, int y)
     old = cursor_pos;
     vcur_x = std::clamp((LONG)x, v.left, v.right - 1); vcur_y = std::clamp((LONG)y, v.top, v.bottom - 1);
     clamp_clip();
-    cur.x = cursor_pos.x = (LONG)vcur_x; cur.y = cursor_pos.y = (LONG)vcur_y;
+    cur.x = (LONG)vcur_x; cur.y = (LONG)vcur_y;
+    cursor_pos_store(cur.x, cur.y);
     pthread_mutex_unlock(&input_state_lock);
     cursor_moved(old, cur);
     /* a hidden cursor moved by the application: mouse-look, the pointer is locked and drives a
@@ -394,7 +407,8 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
     if (clip_active) {   /* a cursor outside the new rectangle moves into it at once */
         old = cursor_pos;
         clamp_clip();
-        cur.x = cursor_pos.x = (LONG)vcur_x; cur.y = cursor_pos.y = (LONG)vcur_y;
+        cur.x = (LONG)vcur_x; cur.y = (LONG)vcur_y;
+        cursor_pos_store(cur.x, cur.y);
         clamped = true;
     }
     pthread_mutex_unlock(&input_state_lock);
@@ -493,7 +507,7 @@ static WINAPI BOOL tt_GetCursorInfo(CURSORINFO *ci)
 {
     if (!ci) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     if (ci->cbSize != sizeof *ci) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    ci->flags = show_cursor_count >= 0 ? 1 : 0; ci->hCursor = current_cursor; ci->ptScreenPos = cursor_pos_get(); return TRUE;
+    ci->flags = show_cursor_count >= 0 ? 1 : 0; ci->hCursor = current_cursor; ci->ptScreenPos = cursor_pos_fast(); return TRUE;
 }
 /* bitmaps from RT_BITMAP resources or .bmp files are real DDBs (CreateDIBitmap); icons and cursors are
  * stock handles for now */

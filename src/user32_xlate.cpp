@@ -346,7 +346,10 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
             if (el < timeout && timeout - el < 5) wait_ns = (long)(timeout - el) * 1000000L;
         }
         struct timespec ts = { 0, wait_ns };
-        tt_futex_wait(&me->wake_seq, seq, &ts);
+        __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
+        if (!__atomic_load_n(&s->done, __ATOMIC_ACQUIRE) && __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) == seq)
+            tt_futex_wait(&me->wake_seq, seq, &ts);
+        __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
         /* a handler that destroys its own window and goes on (WM_CLOSE, a "quit" message) still answers: only
          * a message not started yet is given up with its window (M5: the result was lost) */
         if ((w->destroyed && !__atomic_load_n(&s->started, __ATOMIC_ACQUIRE)) || w->thread->finished) { gave_up = 2; break; }

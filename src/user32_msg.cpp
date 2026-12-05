@@ -234,6 +234,12 @@ bool tt_user32::hwnd_matches(HWND filter, HWND h)
     return w && is_descendant(w, filter);
 }
 static bool range_matches(UINT fmin, UINT fmax, UINT m) { return (!fmin && !fmax) || (m >= fmin && m <= fmax); }
+typedef uint64_t __attribute__((may_alias)) tt_u64_alias_t;
+static inline POINT cursor_pos_fast(void)
+{
+    uint64_t v = __atomic_load_n((const tt_u64_alias_t *)&cursor_pos, __ATOMIC_ACQUIRE);
+    return POINT{ (LONG)(uint32_t)v, (LONG)(uint32_t)(v >> 32) };
+}
 static void remove_entry(struct tt_msgq *q, int i)
 {
     /* remove entry i, keeping order */
@@ -313,7 +319,7 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
             return true;
         }
         if (pass == 0 && q->quit && (mask & QS_POSTMESSAGE_) && range_matches(fmin, fmax, WM_QUIT)) {
-            *out = (MSG){ NULL, WM_QUIT, (WPARAM)q->quit_code, 0, msg_time(), cursor_pos_get() };
+            *out = (MSG){ NULL, WM_QUIT, (WPARAM)q->quit_code, 0, msg_time(), cursor_pos_fast() };
             if (remove) q->quit = false;
             pthread_mutex_unlock(&q->lock);
             return true;
@@ -322,8 +328,10 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
     pthread_mutex_unlock(&q->lock);
 paint:
     /* WM_PAINT for invalid windows of this thread. The hint is cleared before the scan and set again
-     * on a hit, so a window invalidated meanwhile is never missed. */
-    if ((mask & QS_PAINT_) && filter != (HWND)(LONG_PTR)-1 && range_matches(fmin, fmax, WM_PAINT) && __atomic_exchange_n(&q->paint_hint, 0, __ATOMIC_ACQ_REL)) {
+     * on a hit, so a window invalidated meanwhile is never missed. Guard the lock xchg with a read-only
+     * load so empty polls never dirty q's cache line. */
+    if ((mask & QS_PAINT_) && filter != (HWND)(LONG_PTR)-1 && range_matches(fmin, fmax, WM_PAINT) &&
+        __atomic_load_n(&q->paint_hint, __ATOMIC_ACQUIRE) && __atomic_exchange_n(&q->paint_hint, 0, __ATOMIC_ACQ_REL)) {
         bool hit = false;
         FOR_WINDOWS(w) {
             if (!w->destroyed && w->needs_paint && w->visible && w->thread == q->owner && shown_on_screen(w)) {
@@ -331,7 +339,7 @@ paint:
                 if (!hwnd_matches(filter, w->hwnd)) continue;
                 for (tt_window *p = w; (tt_is_child(p)) && (p = tt_window_get(p->parent)) && p->thread == q->owner; )
                     if (p->needs_paint && hwnd_matches(filter, p->hwnd)) w = p;
-                *out = (MSG){ w->hwnd, WM_PAINT, 0, 0, msg_time(), cursor_pos_get() };
+                *out = (MSG){ w->hwnd, WM_PAINT, 0, 0, msg_time(), cursor_pos_fast() };
                 __atomic_store_n(&q->paint_hint, 1, __ATOMIC_RELEASE);
                 return true;
             }
@@ -344,7 +352,7 @@ paint:
         uint64_t now = now_ms();
         for (tt_timer *t = q->timers; t; t = t->next) {
             if (t->due > now || !hwnd_matches(filter, t->hwnd)) continue;
-            *out = (MSG){ t->hwnd, WM_TIMER, t->id, (LPARAM)t->proc, msg_time(), cursor_pos_get() };
+            *out = (MSG){ t->hwnd, WM_TIMER, t->id, (LPARAM)t->proc, msg_time(), cursor_pos_fast() };
             if (remove) { t->due = now + (t->ms ? t->ms : 1); timers_changed_locked(q); }
             pthread_mutex_unlock(&q->lock);
             return true;
@@ -593,7 +601,8 @@ static WINAPI LPARAM tt_SetMessageExtraInfo(LPARAM lp)
     return prev;
 }
 
-WINAPI BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, UINT flags)
+#define TT_NOSP __attribute__((no_stack_protector))
+static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *m, HWND h, UINT a, UINT b, UINT flags)
 {
     for (;;) {
         bool hw;
@@ -607,6 +616,24 @@ WINAPI BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, UINT flag
         return TRUE;
     }
 }
+WINAPI TT_NOSP BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, UINT flags)
+{
+    tt_thread *me = tt_current();
+    struct tt_msgq *q = me ? __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE) : NULL;
+    if (__builtin_expect(q && q != &dead_queue && !paint_batch, 1)) {
+        uint32_t qs = flags >> 16;
+        uint32_t mask = qs ? qs : 0xFFFF;
+        if (mask & QS_POSTMESSAGE_) mask |= QS_ALLPOSTMESSAGE_ | QS_TIMER_ | QS_HOTKEY_;
+        if (!(__atomic_load_n(&q->changed, __ATOMIC_ACQUIRE) & mask) &&
+            !__atomic_load_n(&q->sent, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE) == ~0ull &&
+            __atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&q->quit, __ATOMIC_ACQUIRE) &&
+            !__atomic_load_n(&q->paint_hint, __ATOMIC_ACQUIRE))
+            return FALSE;
+    }
+    return peek_message_w_slow(m, h, a, b, flags);
+}
 static WINAPI BOOL tt_GetMessageW(MSG *m, HWND h, UINT a, UINT b)
 {
     tt_thread *me = tt_ensure_thread();
@@ -615,7 +642,10 @@ static WINAPI BOOL tt_GetMessageW(MSG *m, HWND h, UINT a, UINT b)
         if (tt_PeekMessageW(m, h, a, b, PM_REMOVE)) return m->message != WM_QUIT;
         int64_t t = next_timer_ms();
         struct timespec ts = { (time_t)(t / 1000), (long)(t % 1000) * 1000000L };
-        tt_futex_wait(&me->wake_seq, seq, t >= 0 ? &ts : NULL);
+        __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) == seq)
+            tt_futex_wait(&me->wake_seq, seq, t >= 0 ? &ts : NULL);
+        __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
     }
 }
 /* the A forms: characters in the ANSI code page, a double-byte one as two WM_CHARs (bug: aliases of the

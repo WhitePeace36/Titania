@@ -67,7 +67,14 @@ volatile uint64_t *tt_user32::last_input_word(void)
 }
 void tt_user32::note_input(void) { raise_word(last_input_word()); }
 void tt_user_note_input(void) { note_input(); }   /* wayland.cpp: the seat's idle notifier resumed */
-POINT tt_user32::cursor_pos;                   /* virtual cursor in screen coordinates */
+alignas(8) POINT tt_user32::cursor_pos;        /* virtual cursor in screen coordinates (8-byte packed atomic) */
+static_assert(sizeof(POINT) == sizeof(uint64_t) && offsetof(POINT, x) == 0 && offsetof(POINT, y) == 4, "POINT packed layout");
+typedef uint64_t __attribute__((may_alias)) tt_u64_alias_t;
+static inline POINT cursor_pos_fast(void)
+{
+    uint64_t v = __atomic_load_n((const tt_u64_alias_t *)&cursor_pos, __ATOMIC_ACQUIRE);
+    return POINT{ (LONG)(uint32_t)v, (LONG)(uint32_t)(v >> 32) };
+}
 double tt_user32::vcur_x, tt_user32::vcur_y;
 pthread_mutex_t tt_user32::input_state_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -144,7 +151,7 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
                 q->extra[j] = q->extra[nxt];
                 j = nxt;
             }
-            q->ring[last] = (MSG){ h, m, merged_w, l, msg_time(), cursor_pos_get() };
+            q->ring[last] = (MSG){ h, m, merged_w, l, msg_time(), cursor_pos_fast() };
             q->hw[last] = hw;
             q->qs[last] = qs;
             q->xc[last] = xc;
@@ -187,7 +194,7 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
             if (!has_mm) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_MOUSEMOVE_, __ATOMIC_ACQ_REL);
         }
     }
-    q->ring[q->tail] = (MSG){ h, m, w, l, msg_time(), cursor_pos_get() };
+    q->ring[q->tail] = (MSG){ h, m, w, l, msg_time(), cursor_pos_fast() };
     q->hw[q->tail] = hw;
     q->qs[q->tail] = qs;
     q->xc[q->tail] = xc;
