@@ -509,7 +509,8 @@ static void raise_caller(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, char *
     out[0] = 0;
     uintptr_t pc = __atomic_load_n(&tt_raise_return_pc, __ATOMIC_ACQUIRE);
     size_t ret;
-    if (!pc || (uintptr_t)rec->ExceptionAddress != pc || ctx->Rip != pc || !tt_peek_word((const size_t *)ctx->Rsp, &ret)) return;
+    if (!pc || (uintptr_t)rec->ExceptionAddress != pc || ctx->Rip != pc ||
+        !tt_seh_safe_read((uintptr_t)ctx->Rsp, &ret, sizeof ret)) return;
     tt_module *m = tt_find_module_by_addr((const void *)ret);
     if (m) snprintf(out, n, ", raised by %s+%#llx", m->name, (unsigned long long)(ret - (uintptr_t)m->base));
     else snprintf(out, n, ", raised by %#llx", (unsigned long long)ret);
@@ -542,7 +543,10 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
                    (unsigned long long)ctx->Rsp, (unsigned long long)ctx->Rbp, (unsigned long long)ctx->Rsi, (unsigned long long)ctx->Rdi,
                    (unsigned long long)ctx->R8, (unsigned long long)ctx->R9, (unsigned long long)ctx->R10, (unsigned long long)ctx->R11);
             size_t spw[8] = {}; int nsp = 0;
-            for (int i = 0; i < 8; i++) if (tt_peek_word((const size_t *)(uintptr_t)(ctx->Rsp + i * 8), &spw[i])) nsp = i + 1; else break;
+            for (int i = 0; i < 8; i++) {
+                uintptr_t a = (uintptr_t)ctx->Rsp + (uintptr_t)i * 8;
+                if (a >= (uintptr_t)ctx->Rsp && tt_seh_safe_read(a, &spw[i], sizeof spw[i])) nsp = i + 1; else break;
+            }
             if (nsp > 0) {
                 char sl[512]; int slen = snprintf(sl, sizeof sl, "  [rsp]:");
                 for (int i = 0; i < nsp && slen < (int)sizeof sl - 64; i++) {
@@ -553,8 +557,8 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
                 tt_log("%s\n", sl);
                 uintptr_t code_at = (uintptr_t)rec->ExceptionAddress ? (uintptr_t)rec->ExceptionAddress : (spw[0] >= 16 ? spw[0] - 16 : 0);
                 size_t cw0 = 0, cw1 = 0;
-                if (code_at && tt_peek_word((const size_t *)code_at, &cw0)) {
-                    tt_peek_word((const size_t *)(code_at + 8), &cw1);
+                if (code_at && tt_seh_safe_read(code_at, &cw0, sizeof cw0)) {
+                    if (code_at + 8 > code_at) tt_seh_safe_read(code_at + 8, &cw1, sizeof cw1);
                     uint8_t cb[16]; memcpy(cb, &cw0, 8); memcpy(cb + 8, &cw1, 8);
                     tt_log("  code@%#lx: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
                            (unsigned long)code_at, cb[0], cb[1], cb[2], cb[3], cb[4], cb[5], cb[6], cb[7],
@@ -715,11 +719,12 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
             bool deliberate = rec->ExceptionCode == 0x80000003 || (rec->ExceptionCode == 0xC0000005 && rec->NumberParameters >= 2 && rec->ExceptionInformation[0] == 1 && rec->ExceptionInformation[1] == 0);
             if ((deliberate || getenv("TITANIA_RELAY")) && dumps++ < 4) tt_relay_dump(200);
         }
-        if (rec->ExceptionCode == 0xC0000005) {   /* likely callers: module addresses on the stack (fault-safe) */
+        if (rec->ExceptionCode == 0xC0000005) {   /* likely callers: module addresses on the stack (PAGE_GUARD-safe) */
             char line[512]; int len = 0, found = 0;
             for (int i = 0; i < 96 && found < 8; i++) {
+                uintptr_t addr = (uintptr_t)orig->Rsp + (uintptr_t)i * 8;
                 size_t w = 0;
-                if (!tt_peek_word((const size_t *)(uintptr_t)(orig->Rsp + (DWORD64)i * 8), &w)) break;
+                if (addr < (uintptr_t)orig->Rsp || !tt_seh_safe_read(addr, &w, sizeof w)) break;
                 tt_module *cm = tt_find_module_by_addr((void *)w);
                 if (!cm || cm->builtin) continue;
                 len += snprintf(line + len, sizeof line - len, " %s+%#llx", cm->name, (unsigned long long)(w - (DWORD64)cm->base));
@@ -1340,7 +1345,7 @@ static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc)
                (unsigned long long)uc->uc_mcontext.gregs[REG_ERR], (unsigned long long)rsp);
     }
     size_t ret;   /* a call through a NULL pointer: the caller is at [rsp] (which may be unreadable) */
-    if (pc < 0x10000 && tt_peek_word((const size_t *)rsp, &ret)) {
+    if (pc < 0x10000 && tt_seh_safe_read((uintptr_t)rsp, &ret, sizeof ret)) {
         tt_module *m = tt_find_module_by_addr((void *)ret);
         Dl_info rdi;   /* not a Windows module: the host library and its nearest symbol */
         if (!m && dladdr((void *)ret, &rdi) && rdi.dli_fname)
@@ -1350,8 +1355,8 @@ static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc)
             tt_log("  called from %#llx (%s+%#llx)\n", (unsigned long long)ret, m ? m->name : "?", m ? (unsigned long long)(ret - (DWORD64)m->base) : 0ull);
     }
     size_t w0 = 0, w1 = 0;
-    if (pc >= 0x10000 && tt_peek_word((const size_t *)pc, &w0)) {
-        tt_peek_word((const size_t *)(pc + 8), &w1);
+    if (pc >= 0x10000 && tt_seh_safe_read((uintptr_t)pc, &w0, sizeof w0)) {
+        if ((uintptr_t)pc + 8 > (uintptr_t)pc) tt_seh_safe_read((uintptr_t)pc + 8, &w1, sizeof w1);
         uint8_t b[16]; memcpy(b, &w0, 8); memcpy(b + 8, &w1, 8);
         tt_log("  code: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
@@ -1443,7 +1448,7 @@ static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DW
         char line[512]; int len = 0, found = 0;
         for (int i = 0; i < 256 && found < 12 && len < 440 && (uintptr_t)(sp + i + 1) <= top; i++) {
             size_t w = 0;
-            if (!tt_peek_word((const size_t *)(sp + i), &w)) break;
+            if (!tt_seh_safe_read((uintptr_t)(sp + i), &w, sizeof w)) break;
             tt_module *cm = tt_find_module_by_addr((void *)w);
             if (!cm || cm->builtin) continue;
             len += snprintf(line + len, sizeof line - len, " %s+%#llx", cm->name, (unsigned long long)(w - (uintptr_t)cm->base));

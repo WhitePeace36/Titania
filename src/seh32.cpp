@@ -163,8 +163,9 @@ static void raise_caller(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, char *
     out[0] = 0;
     uintptr_t pc = __atomic_load_n(&tt_raise_return_pc32, __ATOMIC_ACQUIRE);
     size_t ret;
+    uintptr_t ra = (uintptr_t)ctx->Esp + 4;
     if (!pc || (uintptr_t)rec->ExceptionAddress != pc || (uintptr_t)ctx->Eip != pc ||
-        !tt_peek_word((const size_t *)(uintptr_t)(ctx->Esp + 4), &ret)) return;
+        ra < (uintptr_t)ctx->Esp || !tt_seh_safe_read(ra, &ret, sizeof ret)) return;
     tt_module *m = tt_find_module_by_addr((const void *)ret);
     if (m) snprintf(out, n, ", raised by %s+%#lx", m->name, (unsigned long)(ret - (uintptr_t)m->base));
     else snprintf(out, n, ", raised by %#lx", (unsigned long)ret);
@@ -194,7 +195,10 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
                    (unsigned)ctx->Eax, (unsigned)ctx->Ecx, (unsigned)ctx->Edx, (unsigned)ctx->Ebx,
                    (unsigned)ctx->Esp, (unsigned)ctx->Ebp, (unsigned)ctx->Esi, (unsigned)ctx->Edi);
             size_t spw[8] = {}; int nsp = 0;
-            for (int i = 0; i < 8; i++) if (tt_peek_word((const size_t *)(uintptr_t)(ctx->Esp + (DWORD)i * 4), &spw[i])) nsp = i + 1; else break;
+            for (int i = 0; i < 8; i++) {
+                uintptr_t a = (uintptr_t)ctx->Esp + (uintptr_t)i * 4;
+                if (a >= (uintptr_t)ctx->Esp && tt_seh_safe_read(a, &spw[i], sizeof spw[i])) nsp = i + 1; else break;
+            }
             if (nsp > 0) {
                 char sl[512]; int slen = snprintf(sl, sizeof sl, "  [esp]:");
                 for (int i = 0; i < nsp && slen < (int)sizeof sl - 64; i++) {
@@ -205,8 +209,11 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
                 tt_log("%s\n", sl);
                 uintptr_t code_at = (uintptr_t)rec->ExceptionAddress ? (uintptr_t)rec->ExceptionAddress : (spw[0] >= 16 ? spw[0] - 16 : 0);
                 size_t cw[4] = {};
-                if (code_at && tt_peek_word((const size_t *)code_at, &cw[0])) {
-                    for (int i = 1; i < 4; i++) tt_peek_word((const size_t *)(code_at + (uintptr_t)i * 4), &cw[i]);
+                if (code_at && tt_seh_safe_read(code_at, &cw[0], sizeof cw[0])) {
+                    for (int i = 1; i < 4; i++) {
+                        uintptr_t ca = code_at + (uintptr_t)i * 4;
+                        if (ca >= code_at) tt_seh_safe_read(ca, &cw[i], sizeof cw[i]);
+                    }
                     uint8_t cb[16]; memcpy(cb, cw, sizeof cb);
                     tt_log("  code@%#lx: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
                            (unsigned long)code_at, cb[0], cb[1], cb[2], cb[3], cb[4], cb[5], cb[6], cb[7],
@@ -557,7 +564,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     /* debugging: a call through a NULL (or small) pointer goes to the program here even when the runtime made it
      * (in_host_code(0) is false); the caller is at [esp] and names who did */
     size_t ret;
-    if (tt_debug && sig == SIGSEGV && pc < 0x10000 && tt_peek_word((const size_t *)g[REG_ESP], &ret)) {
+    if (tt_debug && sig == SIGSEGV && pc < 0x10000 && tt_seh_safe_read((uintptr_t)g[REG_ESP], &ret, sizeof ret)) {
         tt_module *m = tt_find_module_by_addr((void *)ret);
         tt_log("execute fault at %#lx, called from %#lx (%s+%#lx)\n", (unsigned long)pc, (unsigned long)ret, m ? m->name : "host?",
                m ? (unsigned long)(ret - (uintptr_t)m->base) : (unsigned long)ret);
@@ -617,14 +624,16 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         tt_log("signal %d at %#lx addr %p err %#lx esp %#lx -> frame %p code %#x\n", sig, (unsigned long)pc, si->si_addr, (unsigned long)g[REG_ERR], (unsigned long)esp, (void *)ff, rec->ExceptionCode);
         /* the code and the stack may be unreadable (an execute fault, a broken esp): fault-safe reads, 0 for what is not */
         size_t c[2] = {}, w[16] = {};
-        tt_peek_word((const size_t *)pc, &c[0]); tt_peek_word((const size_t *)pc + 1, &c[1]);
+        tt_seh_safe_read((uintptr_t)pc, &c[0], sizeof c[0]);
+        if ((uintptr_t)pc + 4 > (uintptr_t)pc) tt_seh_safe_read((uintptr_t)pc + 4, &c[1], sizeof c[1]);
         const uint8_t *code = (const uint8_t *)c;
         tt_log("  eax %08x ebx %08x ecx %08x edx %08x esi %08x edi %08x ebp %08x  code %02x %02x %02x %02x %02x %02x %02x %02x\n",
                (unsigned)g[REG_EAX], (unsigned)g[REG_EBX], (unsigned)g[REG_ECX], (unsigned)g[REG_EDX], (unsigned)g[REG_ESI],
                (unsigned)g[REG_EDI], (unsigned)g[REG_EBP], code[0], code[1], code[2], code[3], code[4], code[5], code[6], code[7]);
         for (int k = 0; k < 64; k++) {   /* host (Titania) code addresses on the stack, by symbol */
+            uintptr_t sa = esp + (uintptr_t)k * 4;
             size_t v;
-            if (!tt_peek_word((const size_t *)esp + k, &v)) break;
+            if (sa < esp || !tt_seh_safe_read(sa, &v, sizeof v)) break;
             if (k < 16) w[k] = v;
             Dl_info di;
             if (dladdr((void *)v, &di) && di.dli_fname && strstr(di.dli_fname, "titania"))

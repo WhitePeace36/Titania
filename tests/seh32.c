@@ -293,6 +293,38 @@ static DWORD run_child_tail(const char *mode, char *out, DWORD cap)
     return code;
 }
 
+/* M2 regression helper (i386): trigger a caught AV with ESP 32 bytes below a PAGE_GUARD page */
+void fault_on_alt_esp(void *new_esp);
+extern char fault_on_alt_esp_resume[];
+__asm__(".text\n"
+    ".globl _fault_on_alt_esp\n"
+    "_fault_on_alt_esp:\n"
+    "\tmovl 4(%esp), %ecx\n"
+    "\tmovl %esp, %edx\n"
+    "\tmovl %ecx, %esp\n"
+    "\tmovl $0x28, %eax\n"
+    "\tmovl (%eax), %eax\n"
+    ".globl _fault_on_alt_esp_resume\n"
+    "_fault_on_alt_esp_resume:\n"
+    "\tmovl %edx, %esp\n"
+    "\tret\n");
+static volatile int guard_av_hits, guard_page_hits;
+static LONG WINAPI guard_av_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == STATUS_ACCESS_VIOLATION &&
+        ep->ExceptionRecord->NumberParameters >= 2 &&
+        ep->ExceptionRecord->ExceptionInformation[1] == 0x28) {
+        guard_av_hits++;
+        ep->ContextRecord->Eip = (DWORD)(ULONG_PTR)fault_on_alt_esp_resume;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (ep->ExceptionRecord->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION) {
+        guard_page_hits++;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static int child_diag_mode(const char *mode)
 {
     SetErrorMode(SEM_NOGPFAULTERRORBOX);
@@ -374,9 +406,43 @@ static int child_diag_mode(const char *mode)
         RaiseException(0x0EEDFADE, 0, 2, bad_delphi2);
         dobj.msg = L"delphi boom";
         RaiseException(0x0EEDFADE, 0, 2, bad_delphi2);
+        /* 4. Sanitization (C0/C1/non-ASCII/surrogates) and truncated NumberParameters */
+        dli.szDll = "a\rb\nc\x1b.dll";
+        dli.dlp.fImportByName = TRUE;
+        dli.dlp.szProcName = "p\x01\x7f\x80q";
+        dli.dwLastError = ERROR_PROC_NOT_FOUND;
+        RaiseException(EXC_PROC, 0, 1, &arg);
+        static const WCHAR delphi_san[] = { 'h', 'i', 0x0007, 0x0085, 0x009B, 0x00E9, 0xD800, '!', 0 };
+        dobj.msg = delphi_san;
+        RaiseException(0x0EEDFADE, 0, 2, bad_delphi2);
+        RaiseException(0xE06D7363, 0, 1, &arg);
+        RaiseException(0x0EEDFADE, 0, 1, &arg);
+        /* 5. PAGE_GUARD preservation under TITANIA_DEBUG */
+        BYTE *gmem = (BYTE *)VirtualAlloc(NULL, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        BYTE *stk = (BYTE *)VirtualAlloc(NULL, 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!gmem || !stk) return 2;
+        VirtualProtect(gmem + 0x1000, 0x1000, PAGE_READWRITE | PAGE_GUARD, &old);
+        dli.szDll = "guard_dl.dll";
+        dli.dlp.fImportByName = TRUE;
+        dli.dlp.szProcName = (LPCSTR)(gmem + 0x1000);
+        dli.dwLastError = ERROR_PROC_NOT_FOUND;
+        RaiseException(EXC_PROC, 0, 1, &arg);
         RemoveVectoredExceptionHandler(vh);
+
+        guard_av_hits = 0; guard_page_hits = 0;
+        PVOID gvh = AddVectoredExceptionHandler(1, guard_av_veh);
+        (void)*(volatile BYTE *)(gmem + 0x1000);
+        int g1 = guard_page_hits;
+        VirtualProtect(stk + 0xF000, 0x1000, PAGE_READWRITE | PAGE_GUARD, &old);
+        fault_on_alt_esp(stk + 0xF000 - 32);
+        (void)*(volatile BYTE *)(stk + 0xF000);
+        int g2 = guard_page_hits;
+        RemoveVectoredExceptionHandler(gvh);
+        VirtualFree(stk, 0, MEM_RELEASE);
+        VirtualFree(gmem, 0, MEM_RELEASE);
         VirtualFree(pages2, 0, MEM_RELEASE);
         VirtualFree(pages, 0, MEM_RELEASE);
+        if (g1 != 1 || guard_av_hits != 1 || g2 != 2) return 3;
         return 0;
     }
     if (!strcmp(mode, "dl_noparam")) { RaiseException(EXC_PROC, 0, 0, NULL); return 1; }
@@ -404,6 +470,31 @@ static int child_diag_mode(const char *mode)
         dli.dlp.fImportByName = TRUE;
         dli.dlp.szProcName = "ShouldNotRead";
         RaiseException(EXC_PROC, 0, 1, &arg);
+        return 1;
+    }
+    if (!strcmp(mode, "dl_bigcb")) {
+        dli.cb = 4097;
+        dli.szDll = "user32.dll";
+        dli.dlp.fImportByName = TRUE;
+        dli.dlp.szProcName = "ShouldNotRead";
+        RaiseException(EXC_PROC, 0, 1, &arg);
+        return 1;
+    }
+    if (!strcmp(mode, "failfast_bad")) {
+        RaiseFailFastException((EXCEPTION_RECORD *)(ULONG_PTR)0x1234, NULL, 0);
+        return 1;
+    }
+    if (!strcmp(mode, "failfast_dl")) {
+        dli.szDll = "ff.dll";
+        dli.dlp.fImportByName = TRUE;
+        dli.dlp.szProcName = "FfProc";
+        dli.dwLastError = ERROR_PROC_NOT_FOUND;
+        EXCEPTION_RECORD rec;
+        memset(&rec, 0, sizeof rec);
+        rec.ExceptionCode = EXC_PROC;
+        rec.NumberParameters = 1;
+        rec.ExceptionInformation[0] = arg;
+        RaiseFailFastException(&rec, NULL, 0);
         return 1;
     }
     if (!strcmp(mode, "cxx_valid") || !strcmp(mode, "cxx_badwhat")) {
@@ -451,8 +542,11 @@ static void diag_tests(void)
         { "dl_baddll",      EXC_PROC, "delay-load failure (proc not found): <unreadable>!RealProc (err=127)", NULL },
         { "dl_badproc",     EXC_PROC, "delay-load failure (proc not found): user32.dll!<unreadable> (err=127)", NULL },
         { "dl_tinycb",      EXC_PROC, "delay-load failure (proc not found): <invalid DelayLoadInfo cb=35>", NULL },
+        { "dl_bigcb",       EXC_PROC, "delay-load failure (proc not found): <invalid DelayLoadInfo cb=4097>", NULL },
+        { "failfast_bad",   0xC0000409, "RaiseFailFastException(0)", NULL },
+        { "failfast_dl",    0xC0000409, "delay-load failure (proc not found): ff.dll!FfProc (err=127)", NULL },
         { "cxx_valid",      0xE06D7363, "C++ exception .?AVtest_exception@@: boom", "unhandled exception 0xe06d7363" },
-        { "cxx_badwhat",    0xE06D7363, "C++ exception .?AVbad_exception@@", "unhandled exception 0xe06d7363" },
+        { "cxx_badwhat",    0xE06D7363, "C++ exception .?AVbad_exception@@\n", "unhandled exception 0xe06d7363" },
     };
     for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         out[0] = 0;
@@ -487,7 +581,10 @@ static int diag_debug_tests(void)
     pass = code == 0
            && strstr(out, "delay-load failure (proc not found): caught.dll!CaughtProc (err=127)") != NULL
            && strstr(out, "delay-load failure (proc not found): edge.dll!<unreadable> (err=127)") != NULL
-           && strstr(out, "Delphi exception: delphi boom") != NULL;
+           && strstr(out, "delay-load failure (proc not found): a?b?c?.dll!p???q (err=127)") != NULL
+           && strstr(out, "delay-load failure (proc not found): guard_dl.dll!<unreadable> (err=127)") != NULL
+           && strstr(out, "Delphi exception: delphi boom") != NULL
+           && strstr(out, "Delphi exception: hi???\xC3\xA9?!") != NULL;
     printf("diagdbg32 dl_caught: code=%#lx: %s\n", code, pass ? "ok" : "FAIL");
     if (!pass) { printf("  output: %.800s\n", out); ok = 0; }
     if (ok) printf("SEH32 DIAG OK\n");

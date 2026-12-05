@@ -136,7 +136,7 @@ static inline bool tt_seh_safe_wstr(uintptr_t addr, char *out, size_t cap)
             if (w == 0) { out[pos] = '\0'; return true; }
             if (w >= 0x20 && w < 0x7f) {
                 out[pos++] = (char)w;
-            } else if (w >= 0x80 && w < 0x800) {
+            } else if (w >= 0xA0 && w < 0x800) {
                 if (pos + 2 > limit) { out[pos] = '\0'; return true; }
                 out[pos++] = (char)(0xC0 | (w >> 6));
                 out[pos++] = (char)(0x80 | (w & 0x3F));
@@ -260,9 +260,10 @@ static inline void tt_seh_log_msvc_cxx(const EXCEPTION_RECORD *rec)
                 uintptr_t td_addr = base + (uintptr_t)ct.type_info;
                 uintptr_t td_name = td_addr + 2 * sizeof(uintptr_t);
                 if (td_addr >= base && td_name > td_addr) {
-                    char tmp[256];
-                    if (tt_seh_safe_cstr(td_name, tmp, sizeof tmp) && tmp[0])
-                        memcpy(name, tmp, sizeof name);
+                    if (!tt_seh_safe_cstr(td_name, name, sizeof name) || !name[0]) {
+                        name[0] = '?';
+                        name[1] = '\0';
+                    }
                 }
             }
         }
