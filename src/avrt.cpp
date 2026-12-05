@@ -541,6 +541,20 @@ void *tt_mmcss_begin(const char *task)
     apply(*e);
     return e;
 }
+void *tt_mmcss_begin_w(const WCHAR *task, LONG avprio)
+{
+    if (!task || !*task) return nullptr;
+    Task t;
+    if (!builtin_task((const char16_t *)task, &t) && !read_task(task, &t)) return nullptr;
+    Entry *e = new Entry;
+    e->tid = gettid_();
+    e->task = t;
+    e->avprio = clampi((int)avprio, -2, 2);
+    get_sched(e->tid, &e->saved);
+    tt::ScopedLock sl(mm_lock);
+    apply(*e);
+    return e;
+}
 void tt_mmcss_end(void *token)
 {
     if (!token) return;

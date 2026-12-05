@@ -1475,7 +1475,8 @@ public:
         const WAVEFORMATEX_DS *wf = (const WAVEFORMATEX_DS *)mt->pbFormat;
         bool pcm = mt->subtype == MEDIASUBTYPE_PCM && wf->wFormatTag == 1 && (wf->wBitsPerSample == 8 || wf->wBitsPerSample == 16);
         bool fl = mt->subtype == MEDIASUBTYPE_IEEE_FLOAT && wf->wFormatTag == 3 && wf->wBitsPerSample == 32;
-        if ((!pcm && !fl) || !wf->nChannels || wf->nChannels > 8 || !wf->nSamplesPerSec || wf->nBlockAlign != wf->nChannels * wf->wBitsPerSample / 8) return S_FALSE;
+        if ((!pcm && !fl) || !wf->nChannels || wf->nChannels > 8 || !wf->nSamplesPerSec || !wf->nBlockAlign || wf->nBlockAlign != wf->nChannels * wf->wBitsPerSample / 8) return S_FALSE;
+        if ((uint64_t)wf->nSamplesPerSec * wf->nBlockAlign > 0x0FFFFFFFull) return S_FALSE;
         return S_OK;
     }
     void close()
@@ -1489,6 +1490,10 @@ public:
     {
         memcpy(&wf_, mt->pbFormat, 16);
         wf_.cbSize = 0;
+        uint64_t bps = (uint64_t)wf_.nSamplesPerSec * wf_.nBlockAlign;
+        if (!bps || bps > 0x0FFFFFFFull) return VFW_E_TYPE_NOT_ACCEPTED;
+        /* normalize nAvgBytesPerSec from nSamplesPerSec * nBlockAlign so 0 or undersized values never cause SIGFPE */
+        wf_.nAvgBytesPerSec = (DWORD)bps;
         tt::ScopedLock l(dev_lock_);
         if (dsound_) {
             typedef HRESULT (WINAPI *create_t)(const GUID *, IDirectSound_ **, tt::IUnknown *);
@@ -1497,8 +1502,7 @@ public:
             typedef HWND (WINAPI *desk_t)(void);
             desk_t desk = (desk_t)tt_builtin_lookup("user32", "GetDesktopWindow");
             ds_->SetCooperativeLevel(desk ? desk() : nullptr, 1 /* DSSCL_NORMAL */);
-            size_ = wf_.nAvgBytesPerSec;   /* one second */
-            size_ -= size_ % wf_.nBlockAlign;
+            size_ = (DWORD)bps;   /* one second; exact multiple of nBlockAlign */
             DSBUFFERDESC_ d = {};
             d.dwSize = sizeof d;
             d.dwFlags = 0x10000 /* GETCURRENTPOSITION2 */ | 0x80 /* CTRLVOLUME */ | 0x40 /* CTRLPAN */ | 0x8000 /* GLOBALFOCUS */;
@@ -1541,7 +1545,8 @@ public:
     REFERENCE_TIME lead() override { return 2000000; }   /* 200 ms */
     void write_ds(const BYTE *p, DWORD n)
     {
-        DWORD silence = (DWORD)(wf_.nAvgBytesPerSec / 4);
+        if (!size_ || !wf_.nBlockAlign) return;
+        DWORD silence = size_ / 4;
         while (n) {
             DWORD play = 0, wr = 0;
             buf_->GetCurrentPosition(&play, &wr);

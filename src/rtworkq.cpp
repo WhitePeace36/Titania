@@ -14,10 +14,14 @@
  *     case-insensitive (usageClass, basePriority) with MMCSS class/taskId/priority metadata.
  */
 #include "rtworkq.h"
+#include "mmcss.h"
 #include <pthread.h>
 #include <limits.h>
 #include <deque>
 #include <vector>
+
+/* Defined in src/avrt.cpp: applies MMCSS scheduling for a wide task name + AVRT_PRIORITY (-2..2). */
+void *tt_mmcss_begin_w(const WCHAR *task, LONG avprio);
 
 namespace {
 
@@ -187,6 +191,11 @@ public:
 
 enum QueueType { WQ_STANDARD = 0, WQ_WINDOW = 1, WQ_MULTITHREADED = 2, WQ_SERIAL = 3 };
 
+struct WorkEntry {
+    IMFAsyncResult_ *r;
+    LONG priority;
+};
+
 struct UserQueue {
     DWORD id = 0;
     int type = WQ_STANDARD;
@@ -195,7 +204,7 @@ struct UserQueue {
     int refs = 1;             /* table's, drain job's / window thread's, in-flight puts */
     pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t idle = PTHREAD_COND_INITIALIZER;
-    std::deque<IMFAsyncResult_ *> items;
+    std::deque<WorkEntry> items;
     int running = 0;          /* items currently inside Invoke */
     bool draining = false;    /* WQ_STANDARD: drain job active; WQ_SERIAL: item dispatched to target */
     bool dead = false;
@@ -206,14 +215,47 @@ struct UserQueue {
     std::vector<WCHAR> shared_class;
     LONG shared_priority = 0;
     MmcssInfo mmcss;
+    int mmcss_active = 0;     /* atomic mirror of mmcss.registered for lock-free fast path */
 };
 
 pthread_mutex_t queues_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<UserQueue *> user_queues;
 DWORD next_queue = 0x10000;   /* private queues: MFASYNC_CALLBACK_QUEUE_PRIVATE_MASK (0xFFFF0000) */
 MmcssInfo sys_mmcss[8];       /* MMCSS metadata for system queues 0..7 (under queues_lock) */
+int sys_mmcss_active[8];      /* atomic mirror of sys_mmcss[i].registered */
 MmcssInfo platform_mmcss;     /* platform-level MMCSS (under queues_lock) */
 bool sys_long_running[8];
+
+/* Priority-ordered insertion: higher priority runs first; equal priority preserves FIFO order. */
+void insert_work_locked(UserQueue *q, IMFAsyncResult_ *r, LONG priority)
+{
+    if (q->items.empty() || priority <= q->items.back().priority) {
+        q->items.push_back({ r, priority });
+        return;
+    }
+    auto it = q->items.begin();
+    while (it != q->items.end() && it->priority >= priority) ++it;
+    q->items.insert(it, { r, priority });
+}
+
+bool snapshot_queue_mmcss(UserQueue *q, MmcssInfo *out)
+{
+    if (!__atomic_load_n(&q->mmcss_active, __ATOMIC_ACQUIRE)) return false;
+    tt::ScopedLock l(queues_lock);
+    if (!q->mmcss.registered || !q->mmcss.cls[0]) return false;
+    *out = q->mmcss;
+    return true;
+}
+
+bool snapshot_sys_mmcss(DWORD queue, MmcssInfo *out)
+{
+    DWORD idx = queue <= 7 ? queue : 1;
+    if (!__atomic_load_n(&sys_mmcss_active[idx], __ATOMIC_ACQUIRE)) return false;
+    tt::ScopedLock l(queues_lock);
+    if (!sys_mmcss[idx].registered || !sys_mmcss[idx].cls[0]) return false;
+    *out = sys_mmcss[idx];
+    return true;
+}
 
 /* Stack-linked active queue frames on the current thread: supports arbitrary nesting
  * (e.g., serial queue running on a private target queue) without deadlock on self-unlock. */
@@ -289,13 +331,29 @@ DWORD alloc_queue_id_locked(void)
 
 void call_item(UserQueue *q, IMFAsyncResult_ *r)
 {
+    MmcssInfo info;
+    void *mmcss_tok = snapshot_queue_mmcss(q, &info) ? tt_mmcss_begin_w(info.cls, info.priority) : nullptr;
     ActiveQueueFrame frame{ q, active_queues };
     active_queues = &frame;
     invoke_result(r);
     active_queues = frame.prev;
+    if (mmcss_tok) tt_mmcss_end(mmcss_tok);
     tt::ScopedLock l(q->m);
     q->running--;
     if (q->dead) pthread_cond_broadcast(&q->idle);
+}
+
+struct SysItem { DWORD queue; IMFAsyncResult_ *r; };
+void run_sys(void *p)
+{
+    SysItem *it = (SysItem *)p;
+    DWORD queue = it->queue;
+    IMFAsyncResult_ *r = it->r;
+    delete it;
+    MmcssInfo info;
+    void *mmcss_tok = snapshot_sys_mmcss(queue, &info) ? tt_mmcss_begin_w(info.cls, info.priority) : nullptr;
+    invoke_result(r);
+    if (mmcss_tok) tt_mmcss_end(mmcss_tok);
 }
 
 struct MtItem { UserQueue *q; IMFAsyncResult_ *r; };
@@ -321,7 +379,7 @@ bool run_one(UserQueue *q)
     {
         tt::ScopedLock l(q->m);
         if (q->dead || q->items.empty()) { q->draining = false; return false; }
-        r = q->items.front();
+        r = q->items.front().r;
         q->items.pop_front();
         q->running++;
     }
@@ -354,11 +412,11 @@ void window_queue(void *p)
     unref_queue(q);
 }
 
-HRESULT put_result(DWORD queue, IMFAsyncResult_ *r);
-void dispatch_serial_item(UserQueue *sq, IMFAsyncResult_ *inner);
+HRESULT put_result(DWORD queue, IMFAsyncResult_ *r, LONG priority = 0);
+void dispatch_serial_item(UserQueue *sq, IMFAsyncResult_ *inner, LONG priority);
 
 /* Serial-queue bridge: executes one serial item on the serial queue's target queue, then
- * advances to the next queued item in strict FIFO order. Holds a reference on `sq` and
+ * advances to the next queued item in priority-then-FIFO order. Holds a reference on `sq` and
  * owns `inner` until invoked or dropped. */
 class SerialStepCallback final : public tt::Com<SerialStepCallback, IMFAsyncCallback_> {
     UserQueue *sq_;
@@ -402,12 +460,15 @@ public:
             inner->Release();
             return S_OK;
         }
+        MmcssInfo info;
+        void *mmcss_tok = snapshot_queue_mmcss(sq_, &info) ? tt_mmcss_begin_w(info.cls, info.priority) : nullptr;
         ActiveQueueFrame frame{ sq_, active_queues };
         active_queues = &frame;
         invoke_result(inner);
         active_queues = frame.prev;
+        if (mmcss_tok) tt_mmcss_end(mmcss_tok);
 
-        IMFAsyncResult_ *next = nullptr;
+        WorkEntry next = { nullptr, 0 };
         {
             tt::ScopedLock l(sq_->m);
             sq_->running--;
@@ -422,24 +483,27 @@ public:
                 sq_->draining = false;
             }
         }
-        if (next) dispatch_serial_item(sq_, next);
+        if (next.r) dispatch_serial_item(sq_, next.r, next.priority);
         return S_OK;
     }
 };
 
 /* Caller already incremented sq->refs and owns `inner`. */
-void dispatch_serial_item(UserQueue *sq, IMFAsyncResult_ *inner)
+void dispatch_serial_item(UserQueue *sq, IMFAsyncResult_ *inner, LONG priority)
 {
     SerialStepCallback *cb = new SerialStepCallback(sq, inner);
     AsyncResult *wrap = new AsyncResult(nullptr, cb, nullptr);
     cb->Release();   /* wrap holds cb */
-    HRESULT hr = put_result(sq->target_id, wrap);
+    HRESULT hr = put_result(sq->target_id, wrap, priority);
     if (hr < 0) wrap->Release();   /* ~SerialStepCallback releases inner & clears draining */
 }
 
-HRESULT put_result(DWORD queue, IMFAsyncResult_ *r)
+HRESULT put_result(DWORD queue, IMFAsyncResult_ *r, LONG priority)
 {
-    if (queue <= 7 || queue == 0xFFFFFFFF) { tt_mf_queue_work(invoke_result, r); return S_OK; }
+    if (queue <= 7 || queue == 0xFFFFFFFF) {
+        tt_mf_queue_work(run_sys, new SysItem{ queue, r });
+        return S_OK;
+    }
     UserQueue *q = find_queue(queue);
     if (!q) return RTWQ_E_INVALID_WORKQUEUE;
     bool start = false;
@@ -458,29 +522,47 @@ HRESULT put_result(DWORD queue, IMFAsyncResult_ *r)
                 serial_first = r;
                 __atomic_add_fetch(&q->refs, 1, __ATOMIC_ACQ_REL);
             } else {
-                q->items.push_back(r);
+                insert_work_locked(q, r, priority);
             }
         } else {
-            q->items.push_back(r);
+            insert_work_locked(q, r, priority);
             if (q->type == WQ_STANDARD && !q->draining) {
                 q->draining = start = true;
                 __atomic_add_fetch(&q->refs, 1, __ATOMIC_ACQ_REL);
             }
         }
     }
-    if (serial_first) dispatch_serial_item(q, serial_first);
+    if (serial_first) dispatch_serial_item(q, serial_first, priority);
     else if (start) tt_mf_queue_work(drain_queue, q);
     else if (q->type == WQ_WINDOW) w32().SetEvent(q->wake);
     unref_queue(q);
     return S_OK;
 }
 
-void invoke_async_take(IMFAsyncResult_ *r)
+void invoke_async_take(IMFAsyncResult_ *r, LONG priority = 0)
 {
     DWORD flags = 0, queue = 1 /* RTWQ_CALLBACK_QUEUE_STANDARD */;
     IMFAsyncCallback_ *cb = result_callback(r);
     if (!cb || cb->GetParameters(&flags, &queue) < 0) queue = 1;
-    if (put_result(queue, r) < 0) put_result(1, r);
+    if (put_result(queue, r, priority) < 0) put_result(1, r, priority);
+}
+
+void destroy_queue(UserQueue *q)
+{
+    std::deque<WorkEntry> dropped;
+    {
+        tt::ScopedLock l(q->m);
+        q->dead = true;
+        dropped.swap(q->items);
+        if (q->wake) w32().SetEvent(q->wake);
+    }
+    for (WorkEntry &e : dropped) e.r->Release();
+    {
+        tt::ScopedLock l(q->m);
+        while (q->running > (is_current_queue(q) ? 1 : 0))
+            pthread_cond_wait(&q->idle, &q->m);
+    }
+    unref_queue(q);
 }
 
 /* ================================================================== scheduled, waiting, periodic items */
@@ -494,12 +576,33 @@ struct TimedItem {
     void *cb;                /* periodic callback pointer */
     tt::IUnknown *ctx;
     int refs;                /* periodic items: list + running callbacks (under timed_lock) */
+    LONG priority;           /* waiting work item priority */
 };
 
 pthread_mutex_t timed_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t periodic_idle = PTHREAD_COND_INITIALIZER;
+int active_periodic = 0;
 std::vector<TimedItem *> timed_items;
 DWORD next_timed_key = 0;
-__thread TimedItem *periodic_running = nullptr;
+
+struct PeriodicFrame {
+    TimedItem *it;
+    PeriodicFrame *prev;
+};
+__thread PeriodicFrame *periodic_frames = nullptr;
+
+bool is_periodic_running(TimedItem *it)
+{
+    for (PeriodicFrame *f = periodic_frames; f; f = f->prev)
+        if (f->it == it) return true;
+    return false;
+}
+int current_thread_periodic_depth(void)
+{
+    int n = 0;
+    for (PeriodicFrame *f = periodic_frames; f; f = f->prev) n++;
+    return n;
+}
 
 struct Tp {
     void *(WINAPI *create_timer)(void *cb, void *ctx, void *env);
@@ -567,8 +670,9 @@ void fire_item(TimedItem *it, bool wait)
         else tp().close_timer(it->tp);
     }
     IMFAsyncResult_ *r = it->r;
+    LONG prio = it->priority;
     it->r = nullptr;
-    invoke_async_take(r);
+    invoke_async_take(r, prio);
     free_item(it);
 }
 
@@ -599,14 +703,20 @@ WINAPI void periodic_cb(void *, void *ctx, void *)
     {
         tt::ScopedLock l(timed_lock);
         for (TimedItem *t : timed_items)
-            if ((t->key & KEY_PERIODIC) && (DWORD)t->key == k) { it = t; it->refs++; break; }
+            if ((t->key & KEY_PERIODIC) && (DWORD)t->key == k) { it = t; it->refs++; active_periodic++; break; }
     }
     if (!it) return;
-    TimedItem *outer = periodic_running;
-    periodic_running = it;
+    PeriodicFrame frame{ it, periodic_frames };
+    periodic_frames = &frame;
     invoke_periodic_callback(it->cb, it->ctx);
-    periodic_running = outer;
-    release_periodic(it);
+    periodic_frames = frame.prev;
+    bool free_now = false;
+    {
+        tt::ScopedLock l(timed_lock);
+        if (--active_periodic == 0) pthread_cond_broadcast(&periodic_idle);
+        free_now = (--it->refs == 0);
+    }
+    if (free_now) free_item(it);
 }
 
 void stop_item(TimedItem *it, bool shutdown)
@@ -619,7 +729,10 @@ void stop_item(TimedItem *it, bool shutdown)
         return;
     }
     tp().set_timer(it->tp, nullptr, 0, 0);
-    if (!(it->key & KEY_PERIODIC) || (shutdown && periodic_running != it)) tp().wait_timer(it->tp, TRUE);
+    /* Per Windows MSDN, MFRemovePeriodicCallback/RtwqRemovePeriodicCallback does NOT block on an
+     * in-flight periodic callback (callers may hold a lock the callback acquires; it->refs keeps
+     * it and its IUnknown context alive until the callback returns). Shutdown waits for all. */
+    if (!(it->key & KEY_PERIODIC) || (shutdown && !is_periodic_running(it))) tp().wait_timer(it->tp, TRUE);
     tp().close_timer(it->tp);
 }
 
@@ -641,9 +754,10 @@ HRESULT cancel_item(bool (*match)(const TimedItem *, ULONGLONG), ULONGLONG key)
     stop_item(it, false);
     if (it->key & KEY_WAITING) {
         IMFAsyncResult_ *r = it->r;
+        LONG prio = it->priority;
         it->r = nullptr;
         r->SetStatus(RTWQ_E_OPERATION_CANCELLED);
-        invoke_async_take(r);
+        invoke_async_take(r, prio);
     }
     drop_item(it);
     return S_OK;
@@ -660,6 +774,10 @@ void cancel_all_timed_items(void)
         stop_item(it, true);
         drop_item(it);
     }
+    /* Also wait for any periodic callback that was removed just before Shutdown and is still running. */
+    int mine = current_thread_periodic_depth();
+    tt::ScopedLock l(timed_lock);
+    while (active_periodic > mine) pthread_cond_wait(&periodic_idle, &timed_lock);
 }
 
 /* ================================================================== join & deadline tables */
@@ -771,9 +889,23 @@ HRESULT tt_rtwq_shutdown(void)
     }
     if (still_down) {
         cancel_all_timed_items();
-        tt::ScopedLock l(queues_lock);
-        platform_mmcss = {};
-        for (int i = 0; i < 8; i++) { sys_mmcss[i] = {}; sys_long_running[i] = false; }
+        {
+            tt::ScopedLock al(aux_lock);
+            join_entries.clear();
+            deadline_entries.clear();
+        }
+        std::vector<UserQueue *> remaining;
+        {
+            tt::ScopedLock l(queues_lock);
+            remaining.swap(user_queues);
+            platform_mmcss = {};
+            for (int i = 0; i < 8; i++) {
+                sys_mmcss[i] = {};
+                __atomic_store_n(&sys_mmcss_active[i], 0, __ATOMIC_RELEASE);
+                sys_long_running[i] = false;
+            }
+        }
+        for (UserQueue *q : remaining) destroy_queue(q);
     }
     for (auto *ev : listeners) {
         ev->ShutdownComplete();
@@ -838,23 +970,21 @@ HRESULT tt_rtwq_invoke_callback(IMFAsyncResult_ *result)
 
 HRESULT tt_rtwq_put_work_item(DWORD queue, LONG priority, IMFAsyncResult_ *result)
 {
-    (void)priority;
     if (!result) return E_INVALIDARG;
     if (!result_callback(result)) return E_INVALIDARG;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     result->AddRef();
-    HRESULT hr = put_result(queue, result);
+    HRESULT hr = put_result(queue, result, priority);
     if (hr < 0) result->Release();
     return hr;
 }
 
 HRESULT tt_rtwq_put_work_item_cb(DWORD queue, LONG priority, IMFAsyncCallback_ *cb, tt::IUnknown *state)
 {
-    (void)priority;
     if (!cb) return E_INVALIDARG;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     AsyncResult *r = new AsyncResult(nullptr, cb, state);
-    HRESULT hr = put_result(queue, r);
+    HRESULT hr = put_result(queue, r, priority);
     if (hr < 0) r->Release();
     return hr;
 }
@@ -920,21 +1050,8 @@ HRESULT tt_rtwq_unlock_work_queue(DWORD queue)
         }
     }
     if (!q) return RTWQ_E_INVALID_WORKQUEUE;
-    std::deque<IMFAsyncResult_ *> dropped;
-    {
-        tt::ScopedLock l(q->m);
-        q->dead = true;
-        dropped.swap(q->items);
-        if (q->wake) w32().SetEvent(q->wake);
-    }
-    for (IMFAsyncResult_ *r : dropped) r->Release();
-    {
-        tt::ScopedLock l(q->m);
-        while (q->running > (is_current_queue(q) ? 1 : 0))
-            pthread_cond_wait(&q->idle, &q->m);
-    }
     DWORD target = (q->type == WQ_SERIAL) ? q->target_id : 0;
-    unref_queue(q);
+    destroy_queue(q);
     if (target) tt_rtwq_unlock_work_queue(target);
     return S_OK;
 }
@@ -966,6 +1083,7 @@ HRESULT tt_rtwq_lock_shared_work_queue(const WCHAR *usageclass, LONG priority, D
         q->mmcss.priority = priority;
         q->mmcss.task_id = (taskid && *taskid) ? *taskid : alloc_mmcss_task_id();
         q->mmcss.registered = true;
+        __atomic_store_n(&q->mmcss_active, 1, __ATOMIC_RELEASE);
         if (taskid) *taskid = q->mmcss.task_id;
     }
     q->id = alloc_queue_id_locked();
@@ -978,7 +1096,7 @@ HRESULT tt_rtwq_schedule_work_item(IMFAsyncResult_ *result, LONGLONG timeout, UL
 {
     if (!result) return E_INVALIDARG;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
-    TimedItem *it = new TimedItem{ KEY_SCHEDULED | alloc_timed_seq(), result, nullptr, nullptr, nullptr, 1 };
+    TimedItem *it = new TimedItem{ KEY_SCHEDULED | alloc_timed_seq(), result, nullptr, nullptr, nullptr, 1, 0 };
     result->AddRef();
     it->tp = tp().create_timer((void *)timer_cb, it, nullptr);
     if (!it->tp) { free_item(it); return E_OUTOFMEMORY; }
@@ -1015,10 +1133,9 @@ HRESULT tt_rtwq_schedule_work_item_cb(IMFAsyncCallback_ *cb, tt::IUnknown *state
 
 HRESULT tt_rtwq_put_waiting_work_item(HANDLE event, LONG priority, IMFAsyncResult_ *result, ULONGLONG *key)
 {
-    (void)priority;
     if (!result) return E_INVALIDARG;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
-    TimedItem *it = new TimedItem{ KEY_WAITING | alloc_timed_seq(), result, nullptr, nullptr, nullptr, 1 };
+    TimedItem *it = new TimedItem{ KEY_WAITING | alloc_timed_seq(), result, nullptr, nullptr, nullptr, 1, priority };
     result->AddRef();
     if (event) {
         it->tp = tp().create_wait((void *)wait_cb, it, nullptr);
@@ -1050,7 +1167,7 @@ HRESULT tt_rtwq_add_periodic_callback(RTWQPERIODICCALLBACK_ cb, tt::IUnknown *ct
     if (!cb) return E_INVALIDARG;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     DWORD seq = alloc_timed_seq();
-    TimedItem *it = new TimedItem{ KEY_PERIODIC | seq, nullptr, nullptr, (void *)cb, ctx, 1 };
+    TimedItem *it = new TimedItem{ KEY_PERIODIC | seq, nullptr, nullptr, (void *)cb, ctx, 1, 0 };
     if (ctx) ctx->AddRef();
     it->tp = tp().create_timer((void *)periodic_cb, (void *)(uintptr_t)seq, nullptr);
     if (!it->tp) { free_item(it); return E_OUTOFMEMORY; }
@@ -1178,6 +1295,8 @@ HRESULT tt_rtwq_begin_register_work_queue_with_mmcss(DWORD queue, const WCHAR *m
         info->task_id = tid;
         info->priority = *mmcss_class ? priority : 0;
         info->registered = *mmcss_class != 0;
+        if (queue <= 7) __atomic_store_n(&sys_mmcss_active[queue], info->registered ? 1 : 0, __ATOMIC_RELEASE);
+        else if (UserQueue *uq = find_queue_locked(queue)) __atomic_store_n(&uq->mmcss_active, info->registered ? 1 : 0, __ATOMIC_RELEASE);
     }
     MmcssOp *op = new MmcssOp(tid, true);
     AsyncResult *r = new AsyncResult(op, cb, state);
@@ -1212,6 +1331,8 @@ HRESULT tt_rtwq_begin_unregister_work_queue_with_mmcss(DWORD queue, IMFAsyncCall
         MmcssInfo *info = queue_mmcss_locked(queue, false);
         if (!info) return RTWQ_E_INVALID_WORKQUEUE;
         *info = {};
+        if (queue <= 7) __atomic_store_n(&sys_mmcss_active[queue], 0, __ATOMIC_RELEASE);
+        else if (UserQueue *uq = find_queue_locked(queue)) __atomic_store_n(&uq->mmcss_active, 0, __ATOMIC_RELEASE);
     }
     MmcssOp *op = new MmcssOp(0, false);
     AsyncResult *r = new AsyncResult(op, cb, state);
@@ -1253,6 +1374,7 @@ HRESULT tt_rtwq_register_platform_with_mmcss(const WCHAR *mmcss_class, DWORD *ta
             sys_mmcss[i].task_id = tid;
             sys_mmcss[i].priority = prio;
             sys_mmcss[i].registered = *mmcss_class != 0;
+            __atomic_store_n(&sys_mmcss_active[i], sys_mmcss[i].registered ? 1 : 0, __ATOMIC_RELEASE);
         }
     }
     *taskid = tid;
@@ -1264,7 +1386,10 @@ HRESULT tt_rtwq_unregister_platform_from_mmcss(void)
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     tt::ScopedLock l(queues_lock);
     platform_mmcss = {};
-    for (int i = 1; i <= 7; i++) sys_mmcss[i] = {};
+    for (int i = 1; i <= 7; i++) {
+        sys_mmcss[i] = {};
+        __atomic_store_n(&sys_mmcss_active[i], 0, __ATOMIC_RELEASE);
+    }
     return S_OK;
 }
 
