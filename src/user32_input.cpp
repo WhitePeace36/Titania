@@ -280,8 +280,8 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
     return TRUE;
 }
 static WINAPI BOOL tt_GetClipCursor(RECT *r) { *r = clip_active ? clip_rect : monitor_rect(0); return TRUE; }
-bool tt_cursoricon_show(HCURSOR c, bool *blank, int *w, int *h, int *hx, int *hy);   /* cursoricon.cpp */
-void tt_cursoricon_stop_anim(void);
+bool tt_cursoricon_show(HCURSOR c, bool *blank, uint64_t *gen, int *w, int *h, int *hx, int *hy);   /* cursoricon.cpp */
+void tt_cursoricon_set_shape(int idc);
 uint64_t tt_cursoricon_epoch(void);
 uint64_t tt_cursoricon_gen(HCURSOR c);
 HCURSOR tt_set_cursor_internal(HCURSOR c);
@@ -329,18 +329,17 @@ HCURSOR tt_set_cursor_internal(HCURSOR c)
     bool visible = !(show_cursor_count < 0 || !c);
     bool is_custom = visible && (uintptr_t)c >= 0x10000;
     uint64_t epoch = is_custom ? tt_cursoricon_epoch() : 0;
-    if (c == applied && visible == applied_visible && (!is_custom || epoch == cursor_applied_epoch)) return o;
-    uint64_t gen = is_custom ? tt_cursoricon_gen(c) : 0;
-    if (c == applied && visible == applied_visible && gen == cursor_applied_gen) {
-        cursor_applied_epoch = epoch;
-        return o;
+    if (c == applied && visible == applied_visible) {
+        if (!is_custom || epoch == cursor_applied_epoch) return o;
+        if (tt_cursoricon_gen(c) == cursor_applied_gen) { cursor_applied_epoch = epoch; return o; }
     }
-    applied = c; applied_visible = visible; cursor_applied_gen = gen; cursor_applied_epoch = epoch;
     int idc = !visible ? 0 : ((uintptr_t)c < 0x10000 ? (int)(uintptr_t)c : 32512);
     bool blank = false;
+    uint64_t gen = 0;
     int cw = 0, ch = 0, chx = 0, chy = 0;
-    bool custom = is_custom && tt_cursoricon_show(c, &blank, &cw, &ch, &chx, &chy);
-    if (!custom) { tt_cursoricon_stop_anim(); tt_wl_set_cursor_shape(idc); }   /* custom images: cursoricon.cpp */
+    bool custom = is_custom && tt_cursoricon_show(c, &blank, &gen, &cw, &ch, &chx, &chy);
+    if (!custom) tt_cursoricon_set_shape(idc);   /* custom images: cursoricon.cpp */
+    applied = c; applied_visible = visible; cursor_applied_gen = custom ? gen : 0; cursor_applied_epoch = is_custom ? epoch : 0;
     if (__builtin_expect(tt_debug, 0)) log_cursor_change(c, show_cursor_count, custom, blank, idc, cw, ch, chx, chy);
     cursor_blank = blank;
     update_pointer_mode();

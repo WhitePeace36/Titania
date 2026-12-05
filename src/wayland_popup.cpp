@@ -194,7 +194,7 @@ static int replace_surface(struct tt_wl_window *ww)
     struct wl_surface *old = ww->surface;
     embeds_detach(old);   /* embedded children of other processes: their subsurfaces go with it (placed anew on the new one) */
     int lost = (wl.pointer_focus == ww ? 1 : 0) | (wl.keyboard_focus == ww ? 2 : 0);
-    if (lost & 1) { wl.pointer_focus = NULL; wl.buttons_down = 0; }
+    if (lost & 1) { wl.pointer_focus = NULL; wl.pointer_serial = 0; wl.buttons_down = 0; }
     if (lost & 2) { wl.keyboard_focus = NULL; stop_repeat(); }
     wl_surface_set_user_data(old, NULL);
     old_surface *o = new old_surface{ old, ww->fifo, ww->timer, ww->viewport, ww->fscale };
@@ -296,7 +296,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
 {
     if (!ww) return;
     tt_wl_lock();
-    if (wl.pointer_focus == ww) wl.pointer_focus = NULL;
+    if (wl.pointer_focus == ww) { wl.pointer_focus = NULL; wl.pointer_serial = 0; }
     if (wl.keyboard_focus == ww) wl.keyboard_focus = NULL;
     if (ww->attn) { ww->attn->ww = NULL; ww->attn = NULL; }   /* its token comes for nobody */
     if (ww->act) { ww->act->ww = NULL; ww->act = NULL; }

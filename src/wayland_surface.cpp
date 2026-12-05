@@ -1032,10 +1032,12 @@ static void fscale_preferred(void *d, struct wp_fractional_scale_v1 *f, uint32_t
     struct tt_wl_window *ww = ((tt_wl_window*)d);
     if (!scale120) return;
     tt_wl_lock();
-    double s = scale120 / 120.0;
-    if (ww->scale != s) {
-        ww->scale = s;
-        if (wl.pointer_focus == ww) cursor_scale_changed();
+    if (f == ww->fscale) {
+        double s = scale120 / 120.0;
+        if (ww->scale != s) {
+            ww->scale = s;
+            if (wl.pointer_focus == ww) cursor_scale_changed();
+        }
     }
     tt_wl_unlock();
 }
