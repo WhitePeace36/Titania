@@ -247,4 +247,54 @@ void *msg_open_encode(DWORD enc, DWORD flags, DWORD type, const void *info, cons
 const EVP_MD *md_of_oid(const char *oid);                       /* hash or signature algorithm OID -> digest */
 const EVP_MD *md_of_algid(DWORD algid);
 
+/* ---- Authenticode / Wintrust / SIP shared structures & helpers ---- */
+struct GUID_ { DWORD a; WORD b, c; BYTE d[8]; };
+static_assert(sizeof(GUID_) == 16, "GUID_ size");
+inline bool guid_eq(const GUID_ &x, const GUID_ &y) { return memcmp(&x, &y, sizeof x) == 0; }
+std::string guid_to_braced_upper(const GUID_ &g);
+
+#pragma pack(push, 8)
+struct PROV_CERT {
+    DWORD cbStruct; const CERT_CONTEXT *pCert; BOOL fCommercial, fTrustedRoot, fSelfSigned, fTestCert;
+    DWORD dwRevokedReason, dwConfidence, dwError; void *pTrustListContext; BOOL fTrustListSignerCert;
+    void *pCtlContext; DWORD dwCtlError; BOOL fIsCyclic; void *pChainElement;
+};
+struct PROV_SGNR {
+    DWORD cbStruct; FT sftVerifyAsOf; DWORD csCertChain; PROV_CERT *pasCertChain;
+    DWORD dwSignerType; void *psSigner; DWORD dwError;
+    DWORD csCounterSigners; PROV_SGNR *pasCounterSigners; const void *pChainContext;
+};
+struct PROV_PRIVDATA {
+    DWORD cbStruct; GUID_ gProviderID; DWORD cbProvData; void *pvProvData;
+};
+struct PROV_DATA {
+    DWORD cbStruct; void *pWintrustData; BOOL fOpenedFile; HWND hWndParent; GUID_ *pgActionID;
+    ULONG_PTR hProv; DWORD dwError, dwRegSecuritySettings, dwRegPolicySettings; void *psPfns;
+    DWORD cdwTrustStepErrors; DWORD *padwTrustStepErrors; DWORD chStores; void **pahStores;
+    DWORD dwEncoding; void *hMsg; DWORD csSigners; PROV_SGNR *pasSigners;
+    DWORD csProvPrivData; PROV_PRIVDATA *pasProvPrivData; DWORD dwSubjectChoice; void *pPDSip;
+    char *pszUsageOID; BOOL fRecallWithState; FT sftSystemTime; char *pszCTLSignerUsageOID;
+    DWORD dwProvFlags, dwFinalError; void *pRequestUsage; DWORD dwTrustPubSettings, dwUIStateFlags;
+};
+#pragma pack(pop)
+
+/* crypt_msg.cpp helpers shared with wintrust_cat.cpp and crypt_sip.cpp */
+bool read_file_w(const WCHAR *path, std::vector<unsigned char> &out);
+bool read_handle_all(HANDLE h, std::vector<unsigned char> &out);
+bool is_pe_file(const std::vector<unsigned char> &f);
+bool is_cfb_file(const std::vector<unsigned char> &f);
+bool is_cab_file(const std::vector<unsigned char> &f);
+bool pe_signature(const std::vector<unsigned char> &f, size_t *dir, uint32_t *off, uint32_t *len, std::vector<unsigned char> *sig);
+bool pe_image_hash_any(const std::vector<unsigned char> &f, const EVP_MD *md, std::vector<unsigned char> &out, bool require_sig = false);
+bool cfb_signature(const std::vector<unsigned char> &f, std::vector<unsigned char> *sig);
+bool cfb_image_hash(const std::vector<unsigned char> &f, const EVP_MD *md, std::vector<unsigned char> &out);
+bool cab_signature(const std::vector<unsigned char> &f, uint32_t *pos, std::vector<unsigned char> *sig);
+bool cab_image_hash(const std::vector<unsigned char> &f, const EVP_MD *md, std::vector<unsigned char> &out);
+bool file_signature(const std::vector<unsigned char> &f, std::vector<unsigned char> *sig);
+bool file_image_hash(const std::vector<unsigned char> &f, const EVP_MD *md, std::vector<unsigned char> &out);
+std::vector<unsigned char> file_hash_auth(const std::vector<unsigned char> &f, const EVP_MD *md);
+bool indirect_digest_der(const std::vector<unsigned char> &der, const EVP_MD **md, std::vector<unsigned char> &dig);
+bool is_catalog_bytes(const std::vector<unsigned char> &f);
+bool catalog_has_hash(const std::vector<unsigned char> &cat_bytes, const BYTE *hash, DWORD hash_len);
+
 } // namespace cr

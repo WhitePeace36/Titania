@@ -30,7 +30,7 @@ int asn1_len(const ASN1_STRING *a)
 typedef BLOB BLOB_;
 typedef CERT_INFO CERT_INFO_;
 typedef ALGID ALGID_;
-struct GUID { DWORD a; WORD b, c; BYTE d[8]; };
+typedef cr::GUID_ GUID;
 std::string wstr8(const WCHAR *w) { return w2u(w); }
 }
 
@@ -313,14 +313,33 @@ void *msg_cert_store(void *h)
 }
 uint32_t rd32(const std::vector<unsigned char> &f, size_t o) { return o + 4 <= f.size() ? (uint32_t)f[o] | f[o + 1] << 8 | f[o + 2] << 16 | (uint32_t)f[o + 3] << 24 : 0; }
 uint16_t rd16(const std::vector<unsigned char> &f, size_t o) { return o + 2 <= f.size() ? (uint16_t)(f[o] | f[o + 1] << 8) : 0; }
-/* the PE's security directory: offset of its entry, the certificate table, the PKCS#7 inside */
-bool pe_signature(const std::vector<unsigned char> &f, size_t *dir, uint32_t *off, uint32_t *len, std::vector<unsigned char> *sig)
+} // namespace
+
+namespace cr {
+std::string guid_to_braced_upper(const GUID_ &g)
+{
+    char b[48];
+    snprintf(b, sizeof b, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+             (unsigned)g.a, (unsigned)g.b, (unsigned)g.c,
+             g.d[0], g.d[1], g.d[2], g.d[3], g.d[4], g.d[5], g.d[6], g.d[7]);
+    return b;
+}
+bool is_pe_file(const std::vector<unsigned char> &f)
 {
     if (f.size() < 0x40 || f[0] != 'M' || f[1] != 'Z') return false;
     uint32_t pe = rd32(f, 0x3c);
     if ((size_t)pe + 24 + 96 > f.size() || memcmp(&f[pe], "PE\0\0", 4)) return false;
     uint16_t magic = rd16(f, pe + 24);
+    return magic == 0x10b || magic == 0x20b;
+}
+/* the PE's security directory: offset of its entry, the certificate table, the PKCS#7 inside */
+bool pe_signature(const std::vector<unsigned char> &f, size_t *dir, uint32_t *off, uint32_t *len, std::vector<unsigned char> *sig)
+{
+    if (!is_pe_file(f)) return false;
+    uint32_t pe = rd32(f, 0x3c);
+    uint16_t magic = rd16(f, pe + 24);
     size_t dd = pe + 24 + (magic == 0x20b ? 112 : 96);
+    if (dd + 5 * 8 > f.size()) return false;
     *dir = dd + 4 * 8;   /* IMAGE_DIRECTORY_ENTRY_SECURITY */
     *off = rd32(f, *dir); *len = rd32(f, *dir + 4);
     /* the table lies after the headers and inside the file (bug: an offset into the headers made the
@@ -331,23 +350,48 @@ bool pe_signature(const std::vector<unsigned char> &f, size_t *dir, uint32_t *of
     if (sig) sig->assign(f.begin() + *off + 8, f.begin() + *off + wl);
     return true;
 }
-bool pe_image_hash(const std::vector<unsigned char> &f, const EVP_MD *md, std::vector<unsigned char> &out)
+bool pe_image_hash_any(const std::vector<unsigned char> &f, const EVP_MD *md, std::vector<unsigned char> &out, bool require_sig)
 {
-    size_t dir; uint32_t off, len;
-    if (!pe_signature(f, &dir, &off, &len, nullptr)) return false;
-    size_t cks = rd32(f, 0x3c) + 24 + 64;   /* OptionalHeader.CheckSum */
+    if (!md) return false;
+    size_t dir = 0; uint32_t off = 0, len = 0;
+    if (pe_signature(f, &dir, &off, &len, nullptr)) {
+        size_t cks = rd32(f, 0x3c) + 24 + 64;   /* OptionalHeader.CheckSum */
+        EVP_MD_CTX *c = EVP_MD_CTX_new();
+        EVP_DigestInit_ex(c, md, NULL);
+        EVP_DigestUpdate(c, f.data(), cks);
+        EVP_DigestUpdate(c, f.data() + cks + 4, dir - (cks + 4));
+        EVP_DigestUpdate(c, f.data() + dir + 8, off - (dir + 8));
+        if ((size_t)off + len < f.size()) EVP_DigestUpdate(c, f.data() + off + len, f.size() - off - len);
+        unsigned char h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
+        EVP_DigestFinal_ex(c, h, &hl);
+        EVP_MD_CTX_free(c);
+        out.assign(h, h + hl);
+        return true;
+    }
+    if (require_sig || !is_pe_file(f)) return false;
+    uint32_t pe = rd32(f, 0x3c);
+    uint16_t magic = rd16(f, pe + 24);
+    size_t cks = (size_t)pe + 24 + 64;
+    dir = (size_t)pe + 24 + (magic == 0x20b ? 112 : 96) + 4 * 8;
+    if (dir + 8 > f.size()) return false;
     EVP_MD_CTX *c = EVP_MD_CTX_new();
     EVP_DigestInit_ex(c, md, NULL);
     EVP_DigestUpdate(c, f.data(), cks);
     EVP_DigestUpdate(c, f.data() + cks + 4, dir - (cks + 4));
-    EVP_DigestUpdate(c, f.data() + dir + 8, off - (dir + 8));
-    if ((size_t)off + len < f.size()) EVP_DigestUpdate(c, f.data() + off + len, f.size() - off - len);
+    EVP_DigestUpdate(c, f.data() + dir + 8, f.size() - (dir + 8));
+    if (size_t rem = f.size() & 7) {
+        static const unsigned char pad[7] = {};
+        EVP_DigestUpdate(c, pad, 8 - rem);
+    }
     unsigned char h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
     EVP_DigestFinal_ex(c, h, &hl);
     EVP_MD_CTX_free(c);
     out.assign(h, h + hl);
     return true;
 }
+} // namespace cr
+namespace {
+bool pe_image_hash(const std::vector<unsigned char> &f, const EVP_MD *md, std::vector<unsigned char> &out) { return pe_image_hash_any(f, md, out, true); }
 /* ---- Windows Installer packages (compound files: .msi, .msp): the signature is the PKCS#7 in the
  * root stream "\5DigitalSignature". Its digest covers every stream's bytes and every storage's
  * CLSID, the entries of a storage ordered by their names' UTF-16LE bytes, without "\5DigitalSignature".
@@ -426,6 +470,11 @@ bool cfb_stream(const msi::Storage &st, const char16_t *name, std::vector<unsign
     for (uint32_t i : st.children(0)) if (st.dir[i].type == 2 && st.dir[i].name == name) return st.read_stream(i, out);
     return false;
 }
+} // namespace
+
+namespace cr {
+bool is_cfb_file(const std::vector<unsigned char> &f) { return is_cfb(f); }
+bool is_cab_file(const std::vector<unsigned char> &f) { return f.size() >= 36 && !memcmp(f.data(), "MSCF", 4); }
 bool cfb_signature(const std::vector<unsigned char> &f, std::vector<unsigned char> *sig)
 {
     msi::Storage st;
@@ -493,7 +542,6 @@ bool cab_image_hash(const std::vector<unsigned char> &f, const EVP_MD *md, std::
     out.assign(h, h + hl);
     return true;
 }
-bool is_cab(const std::vector<unsigned char> &f) { return f.size() >= 36 && !memcmp(f.data(), "MSCF", 4); }
 /* a signed file of any of these kinds: its PKCS#7, and the digest that PKCS#7 must hold */
 bool file_signature(const std::vector<unsigned char> &f, std::vector<unsigned char> *sig)
 {
@@ -502,8 +550,21 @@ bool file_signature(const std::vector<unsigned char> &f, std::vector<unsigned ch
 }
 bool file_image_hash(const std::vector<unsigned char> &f, const EVP_MD *md, std::vector<unsigned char> &out)
 {
-    return is_cfb(f) ? cfb_image_hash(f, md, out) : is_cab(f) ? cab_image_hash(f, md, out) : pe_image_hash(f, md, out);
+    return is_cfb(f) ? cfb_image_hash(f, md, out) : is_cab_file(f) ? cab_image_hash(f, md, out) : pe_image_hash(f, md, out);
 }
+/* the Authenticode hash of a PE file (signed or unsigned); other files: the hash of the bytes */
+std::vector<unsigned char> file_hash_auth(const std::vector<unsigned char> &f, const EVP_MD *md)
+{
+    std::vector<unsigned char> h;
+    if (pe_image_hash_any(f, md, h, false)) return h;
+    if (is_cfb(f) && cfb_image_hash(f, md, h)) return h;
+    if (is_cab_file(f) && cab_image_hash(f, md, h)) return h;
+    unsigned char b[EVP_MAX_MD_SIZE]; unsigned l = 0;
+    EVP_Digest(f.data(), f.size(), b, &l, md, NULL);
+    return std::vector<unsigned char>(b, b + l);
+}
+} // namespace cr
+namespace {
 /* the signed content: DER of SpcIndirectDataContent (Authenticode) or the data octets */
 bool signed_content(PKCS7 *p7, std::vector<unsigned char> &der, bool *whole = nullptr)
 {
@@ -538,14 +599,23 @@ bool indirect_digest(const std::vector<unsigned char> &der, const EVP_MD **md, s
     X509_ALGOR *alg = d2i_X509_ALGOR(NULL, &q, di_end - q);
     if (!alg) return false;
     const ASN1_OBJECT *obj; X509_ALGOR_get0(&obj, NULL, NULL, alg);
-    *md = EVP_get_digestbyobj(obj);
+    const EVP_MD *dmd = EVP_get_digestbyobj(obj);
     X509_ALGOR_free(alg);
     ASN1_OCTET_STRING *os = d2i_ASN1_OCTET_STRING(NULL, &q, di_end - q);
-    if (!os || !*md) { ASN1_OCTET_STRING_free(os); return false; }
+    if (!os || !dmd) { ASN1_OCTET_STRING_free(os); return false; }
+    if (md) *md = dmd;
     dig.assign(ASN1_STRING_get0_data(os), ASN1_STRING_get0_data(os) + asn1_len(os));
     ASN1_OCTET_STRING_free(os);
     return true;
 }
+} // namespace
+namespace cr {
+bool indirect_digest_der(const std::vector<unsigned char> &der, const EVP_MD **md, std::vector<unsigned char> &dig)
+{
+    return indirect_digest(der, md, dig);
+}
+} // namespace cr
+namespace {
 /* the signer's checks: messageDigest over the content's value bytes, signature over the attributes */
 long verify_signer(PKCS7 *p7, const std::vector<unsigned char> &content, bool whole, X509 **signer_out)
 {
@@ -573,16 +643,19 @@ long verify_signer(PKCS7 *p7, const std::vector<unsigned char> &content, bool wh
     OPENSSL_free(abuf);
     return ok ? 0 : 0x80096010;
 }
+} // namespace
+namespace cr {
 bool read_file_w(const WCHAR *path, std::vector<unsigned char> &out)
 {
-    std::string w = wstr8(path);
+    if (!path || !*path) return false;
+    std::string w = w2u(path);
     char *u = tt_win_to_unix(w.c_str());
     if (!u) return false;
     int fd = open(u, O_RDONLY | O_CLOEXEC);
     free(u);
     if (fd < 0) return false;
     struct stat st;
-    if (fstat(fd, &st) || st.st_size > (off_t)1 << 31) { close(fd); return false; }
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size > (off_t)1 << 31) { close(fd); return false; }
     out.resize((size_t)st.st_size);
     size_t got = 0;
     while (got < out.size()) { ssize_t r = read(fd, out.data() + got, out.size() - got); if (r <= 0) break; got += (size_t)r; }
@@ -590,6 +663,8 @@ bool read_file_w(const WCHAR *path, std::vector<unsigned char> &out)
     out.resize(got);
     return true;
 }
+} // namespace cr
+namespace {
 /* the signer's chain as CertGetCertificateChain builds it (the Root store, the signature's certificates)
  * for a usage, mapped as the Authenticode policy does: 0, TRUST_E_EXPLICIT_DISTRUST, TRUST_E_CERT_SIGNATURE,
  * CERT_E_UNTRUSTEDROOT (it ends in a self-signed certificate the Root store does not hold), CERT_E_CHAINING
@@ -968,18 +1043,30 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
 /* ---- WinVerifyTrust: Authenticode of a file (path or handle), with provider data for the
  * WTHelper* functions while the state is open (WTD_STATEACTION_VERIFY ... CLOSE) ---- */
 struct WINTRUST_FILE_INFO_ { DWORD cbStruct; const WCHAR *pcwszFilePath; HANDLE hFile; const GUID *pgKnownSubject; };
+struct WINTRUST_CATALOG_INFO_ { DWORD cbStruct; DWORD dwCatalogVersion; const WCHAR *pcwszCatalogFilePath; const WCHAR *pcwszMemberTag;
+                                const WCHAR *pcwszMemberFilePath; HANDLE hMemberFile; BYTE *pbCalculatedFileHash; DWORD cbCalculatedFileHash;
+                                const CTL_CONTEXT *pcCatalogContext; HANDLE hCatAdmin; };
 struct WINTRUST_DATA_ { DWORD cbStruct; void *pPolicyCallbackData, *pSIPClientData; DWORD dwUIChoice, fdwRevocationChecks, dwUnionChoice; void *pChoice;
                         DWORD dwStateAction; HANDLE hWVTStateData; WCHAR *pwszURLReference; DWORD dwProvFlags, dwUIContext; void *pSignatureSettings; };
+namespace cr {
+bool read_handle_all(HANDLE h, std::vector<unsigned char> &out)
+{
+    typedef DWORD (WINAPI *seek_t)(HANDLE, LONG, LONG *, DWORD);
+    typedef BOOL (WINAPI *read_t)(HANDLE, void *, DWORD, DWORD *, void *);
+    seek_t pseek = (seek_t)tt_builtin_lookup("kernel32", "SetFilePointer");
+    read_t pread = (read_t)tt_builtin_lookup("kernel32", "ReadFile");
+    LONG hi = 0;
+    DWORD old_lo = pseek(h, 0, &hi, 1 /* FILE_CURRENT */);
+    bool have_pos = !(old_lo == 0xFFFFFFFF && tt_get_last_error() != 0);
+    if (pseek(h, 0, nullptr, 0 /* FILE_BEGIN */) == 0xFFFFFFFF && tt_get_last_error() != 0) return false;
+    unsigned char buf[65536]; DWORD got;
+    out.clear();
+    while (pread(h, buf, sizeof buf, &got, nullptr) && got) out.insert(out.end(), buf, buf + got);
+    if (have_pos) pseek(h, (LONG)old_lo, &hi, 0 /* FILE_BEGIN */);
+    return true;
+}
+} // namespace cr
 namespace {
-struct PROV_CERT { DWORD cbStruct; const CERT_CONTEXT *pCert; BOOL fCommercial, fTrustedRoot, fSelfSigned, fTestCert; DWORD dwRevokedReason, dwConfidence, dwError;
-                   void *pTrustListContext; BOOL fTrustListSignerCert; void *pCtlContext; DWORD dwCtlError; BOOL fIsCyclic; void *pChainElement; };
-struct PROV_SGNR { DWORD cbStruct; FT sftVerifyAsOf; DWORD csCertChain; PROV_CERT *pasCertChain; DWORD dwSignerType; void *psSigner; DWORD dwError;
-                   DWORD csCounterSigners; PROV_SGNR *pasCounterSigners; const void *pChainContext; };
-struct PROV_DATA { DWORD cbStruct; void *pWintrustData; BOOL fOpenedFile; HWND hWndParent; GUID *pgActionID; ULONG_PTR hProv; DWORD dwError, dwRegSecuritySettings,
-                   dwRegPolicySettings; void *psPfns; DWORD cdwTrustStepErrors; DWORD *padwTrustStepErrors; DWORD chStores; void **pahStores; DWORD dwEncoding;
-                   void *hMsg; DWORD csSigners; PROV_SGNR *pasSigners; DWORD csProvPrivData; void *pasProvPrivData; DWORD dwSubjectChoice; void *pPDSip;
-                   char *pszUsageOID; BOOL fRecallWithState; FT sftSystemTime; char *pszCTLSignerUsageOID; DWORD dwProvFlags, dwFinalError; void *pRequestUsage;
-                   DWORD dwTrustPubSettings, dwUIStateFlags; };
 constexpr DWORD WVT_MAGIC = 0x54535657;
 struct wvt_state {
     DWORD magic = WVT_MAGIC;
@@ -1004,16 +1091,6 @@ void wvt_free(wvt_state *s)
     if (s->store) store_close(s->store);
     tt::kill_magic(s->magic);
     delete s;
-}
-bool read_handle_all(HANDLE h, std::vector<unsigned char> &out)
-{
-    typedef DWORD (WINAPI *seek_t)(HANDLE, LONG, LONG *, DWORD);
-    typedef BOOL (WINAPI *read_t)(HANDLE, void *, DWORD, DWORD *, void *);
-    if (((seek_t)tt_builtin_lookup("kernel32", "SetFilePointer"))(h, 0, nullptr, 0) == 0xFFFFFFFF) return false;
-    unsigned char buf[65536]; DWORD got;
-    out.clear();
-    while (((read_t)tt_builtin_lookup("kernel32", "ReadFile"))(h, buf, sizeof buf, &got, nullptr) && got) out.insert(out.end(), buf, buf + got);
-    return true;
 }
 /* the provider data of a verified file: its signer, the signer's chain */
 wvt_state *wvt_make(const std::vector<unsigned char> &f, void *data, const GUID *action)
@@ -1112,7 +1189,31 @@ static LONG win_verify_trust(const GUID *action, void *data)
         d->hWVTStateData = NULL;
         return 0;
     }
-    if (d->dwUnionChoice != 1 /* WTD_CHOICE_FILE */ || !d->pChoice) return (LONG)0x800B0100;   /* catalogs, blobs: not here */
+    if (d->dwUnionChoice == 2 /* WTD_CHOICE_CATALOG */ && d->pChoice) {
+        WINTRUST_CATALOG_INFO_ *ci = (WINTRUST_CATALOG_INFO_ *)d->pChoice;
+        std::vector<unsigned char> cat;
+        if (!ci->pcwszCatalogFilePath || !read_file_w(ci->pcwszCatalogFilePath, cat) || !is_catalog_bytes(cat)) return (LONG)0x800B0003;
+        std::vector<unsigned char> want_hash;
+        if (ci->pbCalculatedFileHash && ci->cbCalculatedFileHash) {
+            want_hash.assign(ci->pbCalculatedFileHash, ci->pbCalculatedFileHash + ci->cbCalculatedFileHash);
+        } else {
+            std::vector<unsigned char> mf;
+            bool ok = ci->hMemberFile && ci->hMemberFile != (HANDLE)(intptr_t)-1 ? read_handle_all(ci->hMemberFile, mf) :
+                      ci->pcwszMemberFilePath && read_file_w(ci->pcwszMemberFilePath, mf);
+            if (ok) want_hash = file_hash_auth(mf, EVP_sha1());
+        }
+        if (!want_hash.empty() && !catalog_has_hash(cat, want_hash.data(), (DWORD)want_hash.size())) return (LONG)0x80096010;
+        p7msg *m = msg_from_der(cat.data(), cat.size());
+        if (!m) return (LONG)0x800B0100;
+        std::vector<unsigned char> content; bool whole = true;
+        long r = 0;
+        if (!signed_content(m->p7, content, &whole)) r = 0x80096010;
+        else r = verify_signer(m->p7, content, whole, nullptr);
+        if (!r) r = chain_verdict(cat, "1.3.6.1.5.5.7.3.3", timestamp_ft(m->p7, cat, (d->dwProvFlags & 0x1000) ? 0x4 : 0), (d->dwProvFlags & 0x1000) ? 0x4 : 0);
+        PKCS7_free(m->p7); delete m;
+        return r;
+    }
+    if (d->dwUnionChoice != 1 /* WTD_CHOICE_FILE */ || !d->pChoice) return (LONG)0x800B0100;   /* blobs, certs: not here */
     WINTRUST_FILE_INFO_ *fi = (WINTRUST_FILE_INFO_ *)d->pChoice;
     std::vector<unsigned char> f;
     bool ok = fi->hFile && fi->hFile != (HANDLE)(intptr_t)-1 ? read_handle_all(fi->hFile, f) : fi->pcwszFilePath && read_file_w(fi->pcwszFilePath, f);
@@ -1143,120 +1244,9 @@ static WINAPI void *tt_WTHelperGetProvCertFromChain(void *sgnr, DWORD idx)
     return &s->pasCertChain[idx];
 }
 
-/* ---- catalogs: hashes of files; no catalog files exist here, so no catalog holds a hash ---- */
-namespace {
-constexpr DWORD CAT_MAGIC = 0x54414343;
-struct cat_admin { DWORD magic = CAT_MAGIC; const EVP_MD *md = EVP_sha1(); };
-cat_admin *as_cat(void *h) { cat_admin *c = (cat_admin *)h; return c && tt_mem_readable(c, sizeof *c) && c->magic == CAT_MAGIC ? c : nullptr; }
-/* the Authenticode hash of a PE file (unsigned files too); other files: the hash of the bytes */
-std::vector<unsigned char> file_hash(const std::vector<unsigned char> &f, const EVP_MD *md)
-{
-    std::vector<unsigned char> h;
-    if (pe_image_hash(f, md, h)) return h;
-    unsigned char b[EVP_MAX_MD_SIZE]; unsigned l = 0;
-    if (f.size() >= 0x40 && f[0] == 'M' && f[1] == 'Z') {
-        uint32_t pe = rd32(f, 0x3c);
-        if ((size_t)pe + 24 + 96 + 8 * 8 <= f.size() && !memcmp(&f[pe], "PE\0\0", 4)) {
-            uint16_t magic = rd16(f, pe + 24);
-            size_t cks = pe + 24 + 64, dir = pe + 24 + (magic == 0x20b ? 112 : 96) + 4 * 8;
-            if (dir + 8 <= f.size()) {
-                EVP_MD_CTX *c = EVP_MD_CTX_new();
-                EVP_DigestInit_ex(c, md, NULL);
-                EVP_DigestUpdate(c, f.data(), cks);
-                EVP_DigestUpdate(c, f.data() + cks + 4, dir - (cks + 4));
-                EVP_DigestUpdate(c, f.data() + dir + 8, f.size() - (dir + 8));
-                EVP_DigestFinal_ex(c, b, &l); EVP_MD_CTX_free(c);
-                return std::vector<unsigned char>(b, b + l);
-            }
-        }
-    }
-    EVP_Digest(f.data(), f.size(), b, &l, md, NULL);
-    return std::vector<unsigned char>(b, b + l);
-}
-BOOL calc_hash(const EVP_MD *md, HANDLE file, DWORD *len, BYTE *out, DWORD flags)
-{
-    if (!file || file == (HANDLE)(intptr_t)-1 || !len || flags) return fail(ERROR_INVALID_PARAMETER);
-    DWORD need = (DWORD)EVP_MD_get_size(md);
-    if (!out || *len < need) { *len = need; return fail(122 /* ERROR_INSUFFICIENT_BUFFER */); }
-    std::vector<unsigned char> f;
-    if (!read_handle_all(file, f)) return fail(ERROR_INVALID_HANDLE);
-    std::vector<unsigned char> h = file_hash(f, md);
-    memcpy(out, h.data(), need); *len = need;
-    return TRUE;
-}
-}
-static WINAPI BOOL tt_CryptCATAdminAcquireContext(void **out, const GUID *subsystem, DWORD flags)
-{
-    (void)subsystem;
-    if (!out) return fail(ERROR_INVALID_PARAMETER);
-    if (flags) return fail(NTE_BAD_FLAGS_);
-    *out = new cat_admin();
-    return TRUE;
-}
-static WINAPI BOOL tt_CryptCATAdminAcquireContext2(void **out, const GUID *subsystem, const WCHAR *alg, const void *policy, DWORD flags)
-{
-    (void)subsystem; (void)policy;
-    if (!out) return fail(ERROR_INVALID_PARAMETER);
-    if (flags) return fail(NTE_BAD_FLAGS_);
-    cat_admin *c = new cat_admin();
-    if (alg) {
-        std::string a = w2u(alg);
-        if (a == "SHA256") c->md = EVP_sha256();
-        else if (a != "SHA1") { delete c; return fail(NTE_BAD_ALGID_); }
-    }
-    *out = c;
-    return TRUE;
-}
-static WINAPI BOOL tt_CryptCATAdminReleaseContext(void *h, DWORD flags)
-{
-    (void)flags;
-    cat_admin *c = as_cat(h);
-    if (!c) return fail(ERROR_INVALID_PARAMETER);
-    tt::kill_magic(c->magic); delete c;
-    return TRUE;
-}
-static WINAPI BOOL tt_CryptCATAdminCalcHashFromFileHandle(HANDLE file, DWORD *len, BYTE *out, DWORD flags)
-{
-    BOOL r = calc_hash(EVP_sha1(), file, len, out, flags);
-    TT_TRACE("CryptCATAdminCalcHashFromFileHandle(%p) -> %d\n", file, r);
-    return r;
-}
-static WINAPI BOOL tt_CryptCATAdminCalcHashFromFileHandle2(void *h, HANDLE file, DWORD *len, BYTE *out, DWORD flags)
-{
-    cat_admin *c = as_cat(h);
-    if (!c) return fail(ERROR_INVALID_PARAMETER);
-    BOOL r = calc_hash(c->md, file, len, out, flags);
-    TT_TRACE("CryptCATAdminCalcHashFromFileHandle2(%p) -> %d\n", file, r);
-    return r;
-}
-static WINAPI void *tt_CryptCATAdminEnumCatalogFromHash(void *h, BYTE *hash, DWORD len, DWORD flags, void **prev)
-{
-    (void)flags; (void)prev;
-    if (!as_cat(h) || !hash || !len) return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
-    TT_TRACE("CryptCATAdminEnumCatalogFromHash(%u-byte hash %02x%02x%02x%02x...) from %p: no catalog holds it\n", len, hash[0],
-             len > 1 ? hash[1] : 0, len > 2 ? hash[2] : 0, len > 3 ? hash[3] : 0, __builtin_return_address(0));
-    tt_set_last_error(1168 /* ERROR_NOT_FOUND */);
-    return nullptr;
-}
-static WINAPI BOOL tt_CryptCATAdminReleaseCatalogContext(void *h, void *ctx, DWORD flags)
-{
-    (void)flags;
-    if (!as_cat(h) || !ctx) return fail(ERROR_INVALID_PARAMETER);
-    return TRUE;
-}
-static WINAPI BOOL tt_CryptCATCatalogInfoFromContext(void *ctx, void *info, DWORD flags)
-{
-    (void)flags; (void)info;
-    (void)ctx;
-    return fail(ERROR_INVALID_PARAMETER);   /* no catalog context can exist */
-}
-
-
 TT_EXPORTS("crypt32", crypt32_msg,
     TT_X(CryptBinaryToStringA), TT_X(CryptBinaryToStringW), TT_X(CryptStringToBinaryA), TT_X(CryptStringToBinaryW),
     TT_X(CryptProtectData), TT_X(CryptUnprotectData), TT_X(CryptProtectMemory), TT_X(CryptUnprotectMemory),
     TT_X(CryptQueryObject))
 TT_EXPORTS("wintrust", wintrust, TT_X(WinVerifyTrust), TT_X(WinVerifyTrustEx), TT_X(WTHelperProvDataFromStateData),
-    TT_X(WTHelperGetProvSignerFromChain), TT_X(WTHelperGetProvCertFromChain), TT_X(CryptCATAdminAcquireContext), TT_X(CryptCATAdminAcquireContext2),
-    TT_X(CryptCATAdminReleaseContext), TT_X(CryptCATAdminCalcHashFromFileHandle), TT_X(CryptCATAdminCalcHashFromFileHandle2),
-    TT_X(CryptCATAdminEnumCatalogFromHash), TT_X(CryptCATAdminReleaseCatalogContext), TT_X(CryptCATCatalogInfoFromContext))
+    TT_X(WTHelperGetProvSignerFromChain), TT_X(WTHelperGetProvCertFromChain))
