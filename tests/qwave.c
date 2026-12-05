@@ -14,6 +14,7 @@
 #include <fwpmu.h>
 #include <qos2.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int fails;
@@ -63,8 +64,10 @@ typedef struct IUPnPNATVtbl_ {
 } IUPnPNATVtbl_;
 struct IUPnPNAT_ { const IUPnPNATVtbl_ *lpVtbl; };
 
+static void hnetcfg_seed_registry(void);
 static void test_hnetcfg(void)
 {
+    hnetcfg_seed_registry();   /* before hnetcfg first loads its policy */
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     CHECK(SUCCEEDED(hr));
 
@@ -241,7 +244,9 @@ static void test_hnetcfg(void)
                     WCHAR vn[128], vd[1024];
                     for (DWORD idx = 0;; idx++) {
                         DWORD vnl = 128, vdl = sizeof vd, vt = 0;
-                        if (RegEnumValueW(rk, idx, vn, &vnl, NULL, &vt, (BYTE *)vd, &vdl) != ERROR_SUCCESS) break;
+                        LONG er = RegEnumValueW(rk, idx, vn, &vnl, NULL, &vt, (BYTE *)vd, &vdl);
+                        if (er == ERROR_MORE_DATA) continue;   /* a long name / large value (hnetcfg_seed_registry) */
+                        if (er != ERROR_SUCCESS) break;
                         if (vt == REG_SZ && wcsstr(vd, L"Name=TitaniaTestRule|")) reg_found++;
                     }
                     RegCloseKey(rk);
@@ -911,6 +916,717 @@ static void test_fwpuclnt(void)
     FreeLibrary(mod);
 }
 
+/* ---- Review 346 regression coverage (hnetcfg / fwpuclnt) ---- */
+#define FW_RULES_KEY L"SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules"
+static WCHAR g_long_rule_value[320];
+
+static void set_rule_value(const WCHAR *name, const WCHAR *data, DWORD bytes)
+{
+    HKEY k = NULL;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, FW_RULES_KEY, 0, NULL, 0, KEY_WRITE, NULL, &k, NULL) != ERROR_SUCCESS) { CHECK(0); return; }
+    CHECK(RegSetValueExW(k, name, 0, REG_SZ, (const BYTE *)data, bytes) == ERROR_SUCCESS);
+    RegCloseKey(k);
+}
+
+/* the registry value of one rule, or "" */
+static void get_rule_value(const WCHAR *name, WCHAR *out, DWORD out_chars)
+{
+    out[0] = 0;
+    HKEY k = NULL;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, FW_RULES_KEY, 0, KEY_READ, &k) != ERROR_SUCCESS) return;
+    DWORD type = 0, sz = out_chars * sizeof(WCHAR);
+    if (RegQueryValueExW(k, name, NULL, &type, (BYTE *)out, &sz) != ERROR_SUCCESS || type != REG_SZ) out[0] = 0;
+    else out[out_chars - 1] = 0;
+    RegCloseKey(k);
+}
+
+/* registry value whose data names the rule (hnetcfg's own values have GUID names) */
+static int find_rule_value_by_name(const WCHAR *rule_name, WCHAR *data, DWORD data_chars)
+{
+    WCHAR needle[160];
+    wcscpy(needle, L"|Name=");
+    wcsncat(needle, rule_name, 140);
+    wcscat(needle, L"|");
+    HKEY k = NULL;
+    int found = 0;
+    data[0] = 0;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, FW_RULES_KEY, 0, KEY_READ, &k) != ERROR_SUCCESS) return 0;
+    for (DWORD idx = 0; !found; idx++) {
+        WCHAR vn[400];
+        DWORD vnl = 400, vdl = data_chars * sizeof(WCHAR), vt = 0;
+        LONG r = RegEnumValueW(k, idx, vn, &vnl, NULL, &vt, (BYTE *)data, &vdl);
+        if (r == ERROR_MORE_DATA) continue;
+        if (r != ERROR_SUCCESS) break;
+        data[data_chars - 1] = 0;
+        if (vt == REG_SZ && wcsstr(data, needle)) found = 1;
+    }
+    if (!found) data[0] = 0;
+    RegCloseKey(k);
+    return found;
+}
+
+/* Written before hnetcfg first loads its policy (start of test_hnetcfg): one value too large to load, one with
+ * a name longer than 256 characters, one in netsh / Windows grammar. All of them except the first must load
+ * (review 346 M2, M3). */
+static void hnetcfg_seed_registry(void)
+{
+    size_t huge_chars = 600 * 1024;   /* 1.2 MB of REG_SZ: above hnetcfg's 1 MiB load limit */
+    WCHAR *huge = (WCHAR *)malloc(huge_chars * sizeof(WCHAR));
+    if (huge) {
+        for (size_t i = 0; i < huge_chars - 1; i++) huge[i] = L'x';
+        huge[huge_chars - 1] = 0;
+        set_rule_value(L"!346a_huge", huge, (DWORD)(huge_chars * sizeof(WCHAR)));
+        free(huge);
+    }
+    wcscpy(g_long_rule_value, L"!346b_");
+    for (int i = 6; i < 300; i++) g_long_rule_value[i] = L'n';
+    g_long_rule_value[300] = 0;
+    static const WCHAR long_rule[] = L"v2.30|Action=Block|Active=FALSE|Dir=Out|Name=Titania346LongName|";
+    set_rule_value(g_long_rule_value, long_rule, sizeof long_rule);
+    static const WCHAR netsh_rule[] =
+        L"v2.30|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Domain|Profile=Public|LPort=80|LPort=443|"
+        L"LA4=10.0.0.1|LA6=fe80::1|IFType=Lan|IFType=Wireless|Name=Titania346Netsh|Desc=netsh rule|Edge=TRUE|";
+    set_rule_value(L"!346c_netsh", netsh_rule, sizeof netsh_rule);
+}
+
+/* A program's own INetFwRule (review 346 L3: its values are checked like FwRule's setters check them) */
+typedef struct { INetFwRule iface; const WCHAR *name; LONG protocol, profiles; NET_FW_RULE_DIRECTION dir; NET_FW_ACTION action; } CustomRule;
+static HRESULT WINAPI cr_qi(INetFwRule *This, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IDispatch) || IsEqualGUID(iid, &IID_INetFwRule)) { *out = This; return S_OK; }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI cr_addref(INetFwRule *This) { (void)This; return 2; }
+static ULONG WINAPI cr_release(INetFwRule *This) { (void)This; return 1; }
+static HRESULT WINAPI cr_gtic(INetFwRule *This, UINT *n) { (void)This; *n = 0; return S_OK; }
+static HRESULT WINAPI cr_gti(INetFwRule *This, UINT i, LCID l, ITypeInfo **t) { (void)This; (void)i; (void)l; *t = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI cr_gidn(INetFwRule *This, REFIID r, LPOLESTR *n, UINT c, LCID l, DISPID *d) { (void)This; (void)r; (void)n; (void)c; (void)l; (void)d; return E_NOTIMPL; }
+static HRESULT WINAPI cr_inv(INetFwRule *This, DISPID d, REFIID r, LCID l, WORD f, DISPPARAMS *p, VARIANT *v, EXCEPINFO *e, UINT *a)
+{ (void)This; (void)d; (void)r; (void)l; (void)f; (void)p; (void)v; (void)e; (void)a; return E_NOTIMPL; }
+static HRESULT WINAPI cr_get_name(INetFwRule *This, BSTR *b) { *b = SysAllocString(((CustomRule *)This)->name); return S_OK; }
+static HRESULT WINAPI cr_get_bstr(INetFwRule *This, BSTR *b) { (void)This; *b = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI cr_put_bstr(INetFwRule *This, BSTR b) { (void)This; (void)b; return E_NOTIMPL; }
+static HRESULT WINAPI cr_get_proto(INetFwRule *This, LONG *v) { *v = ((CustomRule *)This)->protocol; return S_OK; }
+static HRESULT WINAPI cr_get_profiles(INetFwRule *This, LONG *v) { *v = ((CustomRule *)This)->profiles; return S_OK; }
+static HRESULT WINAPI cr_put_long(INetFwRule *This, LONG v) { (void)This; (void)v; return E_NOTIMPL; }
+static HRESULT WINAPI cr_get_dir(INetFwRule *This, NET_FW_RULE_DIRECTION *v) { *v = ((CustomRule *)This)->dir; return S_OK; }
+static HRESULT WINAPI cr_put_dir(INetFwRule *This, NET_FW_RULE_DIRECTION v) { (void)This; (void)v; return E_NOTIMPL; }
+static HRESULT WINAPI cr_get_if(INetFwRule *This, VARIANT *v) { (void)This; VariantInit(v); return E_NOTIMPL; }
+static HRESULT WINAPI cr_put_if(INetFwRule *This, VARIANT v) { (void)This; (void)v; return E_NOTIMPL; }
+static HRESULT WINAPI cr_get_bool(INetFwRule *This, VARIANT_BOOL *v) { (void)This; *v = VARIANT_TRUE; return S_OK; }
+static HRESULT WINAPI cr_put_bool(INetFwRule *This, VARIANT_BOOL v) { (void)This; (void)v; return E_NOTIMPL; }
+static HRESULT WINAPI cr_get_action(INetFwRule *This, NET_FW_ACTION *v) { *v = ((CustomRule *)This)->action; return S_OK; }
+static HRESULT WINAPI cr_put_action(INetFwRule *This, NET_FW_ACTION v) { (void)This; (void)v; return E_NOTIMPL; }
+static INetFwRuleVtbl custom_rule_vtbl = {
+    cr_qi, cr_addref, cr_release, cr_gtic, cr_gti, cr_gidn, cr_inv,
+    cr_get_name, cr_put_bstr, cr_get_bstr, cr_put_bstr, cr_get_bstr, cr_put_bstr, cr_get_bstr, cr_put_bstr,
+    cr_get_proto, cr_put_long, cr_get_bstr, cr_put_bstr, cr_get_bstr, cr_put_bstr, cr_get_bstr, cr_put_bstr,
+    cr_get_bstr, cr_put_bstr, cr_get_bstr, cr_put_bstr, cr_get_dir, cr_put_dir, cr_get_if, cr_put_if,
+    cr_get_bstr, cr_put_bstr, cr_get_bool, cr_put_bool, cr_get_bstr, cr_put_bstr, cr_get_profiles, cr_put_long,
+    cr_get_bool, cr_put_bool, cr_get_action, cr_put_action,
+};
+
+/* A NAT callback whose AddRef/Release re-enter the event manager (review 346 M1: deadlocked under its lock) */
+typedef struct { IUnknown iface; LONG ref; I_NATEventManager *em; int armed, inside, reentered; } ReentrantCb;
+static HRESULT WINAPI rcb_qi(IUnknown *This, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown)) { *out = This; This->lpVtbl->AddRef(This); return S_OK; }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static void rcb_reenter(ReentrantCb *c)
+{
+    if (!c->armed || c->inside) return;
+    c->inside = 1;
+    c->em->lpVtbl->put_NumberOfEntriesCallback(c->em, NULL);
+    c->reentered++;
+    c->inside = 0;
+}
+static ULONG WINAPI rcb_addref(IUnknown *This) { ReentrantCb *c = (ReentrantCb *)This; ULONG r = (ULONG)InterlockedIncrement(&c->ref); rcb_reenter(c); return r; }
+static ULONG WINAPI rcb_release(IUnknown *This) { ReentrantCb *c = (ReentrantCb *)This; ULONG r = (ULONG)InterlockedDecrement(&c->ref); rcb_reenter(c); return r; }
+static IUnknownVtbl rcb_vtbl = { rcb_qi, rcb_addref, rcb_release };
+
+static SAFEARRAY *bstr_variant_array(const WCHAR *a, const WCHAR *b)
+{
+    SAFEARRAY *sa = SafeArrayCreateVector(VT_VARIANT, 0, 2);
+    if (!sa) return NULL;
+    VARIANT *el = NULL;
+    if (SUCCEEDED(SafeArrayAccessData(sa, (void **)&el))) {
+        el[0].vt = VT_BSTR; el[0].bstrVal = SysAllocString(a);
+        el[1].vt = VT_BSTR; el[1].bstrVal = SysAllocString(b);
+        SafeArrayUnaccessData(sa);
+    }
+    return sa;
+}
+
+static int variant_is_bstr_pair(const VARIANT *v, const WCHAR *a, const WCHAR *b)
+{
+    if (v->vt != (VT_ARRAY | VT_VARIANT) || !v->parray) return 0;
+    VARIANT *el = NULL;
+    int ok = 0;
+    if (v->parray->rgsabound[0].cElements == 2 && SUCCEEDED(SafeArrayAccessData(v->parray, (void **)&el))) {
+        ok = el[0].vt == VT_BSTR && el[1].vt == VT_BSTR && !wcscmp(el[0].bstrVal, a) && !wcscmp(el[1].bstrVal, b);
+        SafeArrayUnaccessData(v->parray);
+    }
+    return ok;
+}
+
+static void test_hnetcfg_review346(void)
+{
+    CHECK(SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED)));
+    INetFwPolicy2 *p2 = NULL;
+    INetFwRules *rules = NULL;
+    CHECK(CoCreateInstance(&CLSID_NetFwPolicy2, NULL, CLSCTX_INPROC_SERVER, &IID_INetFwPolicy2, (void **)&p2) == S_OK && p2);
+    if (p2) CHECK(INetFwPolicy2_get_Rules(p2, &rules) == S_OK && rules);
+    WCHAR data[2048];
+
+    if (p2 && rules) {
+        /* M3: the oversized value was skipped, the long-named one after it still loaded */
+        BSTR n_long = SysAllocString(L"Titania346LongName"), n_netsh = SysAllocString(L"Titania346Netsh");
+        INetFwRule *r = NULL;
+        CHECK(INetFwRules_Item(rules, n_long, &r) == S_OK && r);
+        if (r) {
+            NET_FW_ACTION act = NET_FW_ACTION_MAX; NET_FW_RULE_DIRECTION dir = NET_FW_RULE_DIR_MAX;
+            CHECK(INetFwRule_get_Action(r, &act) == S_OK && act == NET_FW_ACTION_BLOCK);
+            CHECK(INetFwRule_get_Direction(r, &dir) == S_OK && dir == NET_FW_RULE_DIR_OUT);
+            INetFwRule_Release(r); r = NULL;
+        }
+        /* M2: netsh / Windows grammar: Profile= tokens, repeated LPort/LA4/LA6/IFType, Edge */
+        CHECK(INetFwRules_Item(rules, n_netsh, &r) == S_OK && r);
+        if (r) {
+            LONG v = 0; BSTR s = NULL; VARIANT_BOOL vb = VARIANT_FALSE;
+            CHECK(INetFwRule_get_Profiles(r, &v) == S_OK && v == (NET_FW_PROFILE2_DOMAIN | NET_FW_PROFILE2_PUBLIC));
+            CHECK(INetFwRule_get_Protocol(r, &v) == S_OK && v == 6);
+            CHECK(INetFwRule_get_LocalPorts(r, &s) == S_OK && s && !wcscmp(s, L"80,443")); SysFreeString(s); s = NULL;
+            CHECK(INetFwRule_get_LocalAddresses(r, &s) == S_OK && s && !wcscmp(s, L"10.0.0.1,fe80::1")); SysFreeString(s); s = NULL;
+            CHECK(INetFwRule_get_RemoteAddresses(r, &s) == S_OK && s && !wcscmp(s, L"*")); SysFreeString(s); s = NULL;
+            CHECK(INetFwRule_get_InterfaceTypes(r, &s) == S_OK && s && !wcscmp(s, L"Lan,Wireless")); SysFreeString(s); s = NULL;
+            CHECK(INetFwRule_get_EdgeTraversal(r, &vb) == S_OK && vb == VARIANT_TRUE);
+            /* written back in the same grammar (also by a bound rule's single-field change) */
+            BSTR d = SysAllocString(L"changed346");
+            CHECK(INetFwRule_put_Description(r, d) == S_OK);
+            SysFreeString(d);
+            get_rule_value(L"!346c_netsh", data, 2048);
+            CHECK(wcsstr(data, L"|Protocol=6|Profile=Domain|Profile=Public|LPort=80|LPort=443|LA4=10.0.0.1|LA6=fe80::1|") != NULL);
+            CHECK(wcsstr(data, L"|IFType=Lan|IFType=Wireless|") != NULL);
+            CHECK(wcsstr(data, L"|Name=Titania346Netsh|Desc=changed346|") != NULL && wcsstr(data, L"|Edge=TRUE|") != NULL);
+            CHECK(!wcsstr(data, L"Profiles=") && !wcsstr(data, L"IfType=") && !wcsstr(data, L"RA4="));
+            INetFwRule_Release(r);
+        }
+        CHECK(INetFwRules_Remove(rules, n_long) == S_OK);
+        CHECK(INetFwRules_Remove(rules, n_netsh) == S_OK);
+        get_rule_value(L"!346c_netsh", data, 2048);
+        CHECK(data[0] == 0);   /* removal deletes the value */
+        get_rule_value(g_long_rule_value, data, 2048);
+        CHECK(data[0] == 0);
+        SysFreeString(n_long); SysFreeString(n_netsh);
+        HKEY k = NULL;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, FW_RULES_KEY, 0, KEY_WRITE, &k) == ERROR_SUCCESS) {
+            RegDeleteValueW(k, L"!346a_huge");
+            RegCloseKey(k);
+        }
+
+        /* M2: a rule hnetcfg creates for some profiles / IPv6 addresses / several ports */
+        INetFwRule *nr = NULL;
+        BSTR rn = SysAllocString(L"Titania346Fmt"), lp = SysAllocString(L"1000, 1002-1004"), ra = SysAllocString(L"192.168.1.0/24,2001:db8::1");
+        CHECK(CoCreateInstance(&CLSID_NetFwRule, NULL, CLSCTX_INPROC_SERVER, &IID_INetFwRule, (void **)&nr) == S_OK && nr);
+        if (nr) {
+            CHECK(INetFwRule_put_Name(nr, rn) == S_OK);
+            CHECK(INetFwRule_put_Protocol(nr, NET_FW_IP_PROTOCOL_UDP) == S_OK);
+            CHECK(INetFwRule_put_LocalPorts(nr, lp) == S_OK);
+            CHECK(INetFwRule_put_RemoteAddresses(nr, ra) == S_OK);
+            CHECK(INetFwRule_put_Profiles(nr, NET_FW_PROFILE2_PRIVATE) == S_OK);
+            CHECK(INetFwRules_Add(rules, nr) == S_OK);
+            CHECK(find_rule_value_by_name(L"Titania346Fmt", data, 2048));
+            CHECK(wcsstr(data, L"|Protocol=17|Profile=Private|LPort=1000|LPort=1002-1004|RA4=192.168.1.0/24|RA6=2001:db8::1|") != NULL);
+            CHECK(!wcsstr(data, L"Profile=Domain") && !wcsstr(data, L"Profile=Public") && !wcsstr(data, L"LA4="));
+            CHECK(INetFwRules_Remove(rules, rn) == S_OK);
+            INetFwRule_Release(nr);
+        }
+        SysFreeString(rn); SysFreeString(lp); SysFreeString(ra);
+
+        /* H6/H7: two bound objects of one rule; a group change and sibling changes are all kept (live, and in the
+         * registry), no stale snapshot written back */
+        BSTR gn = SysAllocString(L"TitaniaReview346"), grp = SysAllocString(L"TitaniaReview346Group");
+        CHECK(CoCreateInstance(&CLSID_NetFwRule, NULL, CLSCTX_INPROC_SERVER, &IID_INetFwRule, (void **)&nr) == S_OK && nr);
+        if (nr) {
+            CHECK(INetFwRule_put_Name(nr, gn) == S_OK);
+            CHECK(INetFwRule_put_Grouping(nr, grp) == S_OK);
+            CHECK(INetFwRule_put_Enabled(nr, VARIANT_TRUE) == S_OK);
+            CHECK(INetFwRules_Add(rules, nr) == S_OK);
+            INetFwRule_Release(nr);
+        }
+        INetFwRule *b1 = NULL, *b2 = NULL;
+        CHECK(INetFwRules_Item(rules, gn, &b1) == S_OK && b1);
+        CHECK(INetFwRules_Item(rules, gn, &b2) == S_OK && b2);
+        if (b1 && b2) {
+            VARIANT_BOOL en = VARIANT_TRUE; BSTR s = NULL;
+            CHECK(INetFwPolicy2_EnableRuleGroup(p2, NET_FW_PROFILE2_ALL, grp, VARIANT_FALSE) == S_OK);
+            BSTR d = SysAllocString(L"desc346"), lpx = SysAllocString(L"4242"), rpx = SysAllocString(L"4343");
+            CHECK(INetFwRule_put_Description(b1, d) == S_OK);
+            CHECK(INetFwRule_put_LocalPorts(b2, lpx) == S_OK);
+            CHECK(INetFwRule_put_RemotePorts(b1, rpx) == S_OK);
+            CHECK(INetFwRule_get_Enabled(b2, &en) == S_OK && en == VARIANT_FALSE);
+            CHECK(INetFwRule_get_Enabled(b1, &en) == S_OK && en == VARIANT_FALSE);
+            CHECK(INetFwRule_get_Description(b2, &s) == S_OK && s && !wcscmp(s, L"desc346")); SysFreeString(s); s = NULL;
+            CHECK(INetFwRule_get_LocalPorts(b1, &s) == S_OK && s && !wcscmp(s, L"4242")); SysFreeString(s); s = NULL;
+            CHECK(find_rule_value_by_name(L"TitaniaReview346", data, 2048));
+            CHECK(wcsstr(data, L"|Active=FALSE|") && wcsstr(data, L"|LPort=4242|") && wcsstr(data, L"|RPort=4343|") && wcsstr(data, L"|Desc=desc346|"));
+            /* removed: the objects keep working on their own copy, nothing is written back */
+            CHECK(INetFwRules_Remove(rules, gn) == S_OK);
+            CHECK(INetFwRule_put_Enabled(b1, VARIANT_TRUE) == S_OK);
+            CHECK(INetFwRule_get_Enabled(b1, &en) == S_OK && en == VARIANT_TRUE);
+            CHECK(!find_rule_value_by_name(L"TitaniaReview346", data, 2048));
+            SysFreeString(d); SysFreeString(lpx); SysFreeString(rpx);
+        }
+        if (b1) INetFwRule_Release(b1);
+        if (b2) INetFwRule_Release(b2);
+
+        /* H5: VARIANT properties: VT_BYREF is dereferenced and deep-copied (no pointer into the caller's storage
+         * is kept), interface pointers are refused */
+        CHECK(CoCreateInstance(&CLSID_NetFwRule, NULL, CLSCTX_INPROC_SERVER, &IID_INetFwRule, (void **)&nr) == S_OK && nr);
+        if (nr) {
+            VARIANT inner, ref, out;
+            VariantInit(&inner); VariantInit(&ref); VariantInit(&out);
+            inner.vt = VT_ARRAY | VT_VARIANT;
+            inner.parray = bstr_variant_array(L"eth0", L"wlan0");
+            ref.vt = VT_BYREF | VT_VARIANT;
+            ref.pvarVal = &inner;
+            CHECK(INetFwRule_put_Interfaces(nr, ref) == S_OK);
+            VariantClear(&inner);   /* the caller's storage is gone */
+            CHECK(INetFwRule_get_Interfaces(nr, &out) == S_OK && variant_is_bstr_pair(&out, L"eth0", L"wlan0"));
+            VariantClear(&out);
+            LONG five = 5;
+            VariantInit(&ref);
+            ref.vt = VT_BYREF | VT_I4;
+            ref.plVal = &five;
+            CHECK(INetFwRule_put_Interfaces(nr, ref) == S_OK);
+            five = 6;
+            CHECK(INetFwRule_get_Interfaces(nr, &out) == S_OK && out.vt == VT_I4 && out.lVal == 5);
+            VariantClear(&out);
+            /* an object, also one inside an array, is refused and the stored value kept */
+            VARIANT obj; VariantInit(&obj);
+            obj.vt = VT_UNKNOWN; obj.punkVal = (IUnknown *)nr;
+            CHECK(INetFwRule_put_Interfaces(nr, obj) == E_INVALIDARG);
+            VARIANT arr; VariantInit(&arr);
+            arr.vt = VT_ARRAY | VT_VARIANT;
+            arr.parray = SafeArrayCreateVector(VT_VARIANT, 0, 1);
+            if (arr.parray) {
+                VARIANT *el = NULL;
+                if (SUCCEEDED(SafeArrayAccessData(arr.parray, (void **)&el))) {
+                    el[0].vt = VT_DISPATCH; el[0].pdispVal = (IDispatch *)nr; INetFwRule_AddRef(nr);
+                    SafeArrayUnaccessData(arr.parray);
+                }
+                CHECK(INetFwRule_put_Interfaces(nr, arr) == E_INVALIDARG);
+                VariantClear(&arr);
+            }
+            CHECK(INetFwRule_get_Interfaces(nr, &out) == S_OK && out.vt == VT_I4 && out.lVal == 5);
+            VariantClear(&out);
+            VariantInit(&obj);   /* VT_EMPTY clears */
+            CHECK(INetFwRule_put_Interfaces(nr, obj) == S_OK);
+            CHECK(INetFwRule_get_Interfaces(nr, &out) == S_OK && out.vt == VT_EMPTY);
+
+            /* ExcludedInterfaces and RuleCategories take the same values */
+            VariantInit(&inner);
+            inner.vt = VT_ARRAY | VT_VARIANT;
+            inner.parray = bstr_variant_array(L"lo", L"tun0");
+            VariantInit(&ref);
+            ref.vt = VT_BYREF | VT_VARIANT;
+            ref.pvarVal = &inner;
+            CHECK(INetFwPolicy2_put_ExcludedInterfaces(p2, NET_FW_PROFILE2_DOMAIN, ref) == S_OK);
+            VariantClear(&inner);
+            CHECK(INetFwPolicy2_get_ExcludedInterfaces(p2, NET_FW_PROFILE2_DOMAIN, &out) == S_OK && variant_is_bstr_pair(&out, L"lo", L"tun0"));
+            VariantClear(&out);
+            obj.vt = VT_UNKNOWN; obj.punkVal = (IUnknown *)nr;
+            CHECK(INetFwPolicy2_put_ExcludedInterfaces(p2, NET_FW_PROFILE2_DOMAIN, obj) == E_INVALIDARG);
+            VariantInit(&obj);
+            CHECK(INetFwPolicy2_put_ExcludedInterfaces(p2, NET_FW_PROFILE2_DOMAIN, obj) == S_OK);
+
+            INetFwProduct *prod = NULL;
+            INetFwProducts *prods = NULL;
+            CHECK(CoCreateInstance(&CLSID_NetFwProduct, NULL, CLSCTX_INPROC_SERVER, &IID_INetFwProduct, (void **)&prod) == S_OK && prod);
+            CHECK(CoCreateInstance(&CLSID_NetFwProducts, NULL, CLSCTX_INPROC_SERVER, &IID_INetFwProducts, (void **)&prods) == S_OK && prods);
+            if (prod && prods) {
+                obj.vt = VT_DISPATCH; obj.pdispVal = (IDispatch *)nr;
+                CHECK(INetFwProduct_put_RuleCategories(prod, obj) == E_INVALIDARG);
+                VARIANT cats; VariantInit(&cats);
+                cats.vt = VT_ARRAY | VT_VARIANT;
+                cats.parray = SafeArrayCreateVector(VT_VARIANT, 0, 2);
+                if (cats.parray) {
+                    VARIANT *el = NULL;
+                    if (SUCCEEDED(SafeArrayAccessData(cats.parray, (void **)&el))) {
+                        el[0].vt = VT_I4; el[0].lVal = 2;
+                        el[1].vt = VT_I4; el[1].lVal = 3;
+                        SafeArrayUnaccessData(cats.parray);
+                    }
+                }
+                CHECK(INetFwProduct_put_RuleCategories(prod, cats) == S_OK);
+                VariantClear(&cats);
+                BSTR dn = SysAllocString(L"Titania346Product");
+                CHECK(INetFwProduct_put_DisplayName(prod, dn) == S_OK);
+                SysFreeString(dn);
+                IUnknown *reg = NULL;
+                LONG pc0 = -1, pc = -1;
+                CHECK(INetFwProducts_get_Count(prods, &pc0) == S_OK);
+                CHECK(INetFwProducts_Register(prods, prod, &reg) == S_OK && reg);
+                CHECK(INetFwProducts_get_Count(prods, &pc) == S_OK && pc == pc0 + 1);
+                INetFwProduct *got = NULL;
+                CHECK(INetFwProducts_Item(prods, pc - 1, &got) == S_OK && got);
+                if (got) {
+                    VARIANT gc; VariantInit(&gc);
+                    CHECK(INetFwProduct_get_RuleCategories(got, &gc) == S_OK && gc.vt == (VT_ARRAY | VT_VARIANT) && gc.parray);
+                    if (gc.parray) {
+                        VARIANT *el = NULL;
+                        if (SUCCEEDED(SafeArrayAccessData(gc.parray, (void **)&el))) {
+                            CHECK(el[0].vt == VT_I4 && el[0].lVal == 2 && el[1].vt == VT_I4 && el[1].lVal == 3);
+                            SafeArrayUnaccessData(gc.parray);
+                        }
+                    }
+                    VariantClear(&gc);
+                    INetFwProduct_Release(got);
+                }
+                if (reg) IUnknown_Release(reg);   /* unregisters: the entry and its stored categories go */
+                CHECK(INetFwProducts_get_Count(prods, &pc) == S_OK && pc == pc0);
+            }
+            if (prod) INetFwProduct_Release(prod);
+            if (prods) INetFwProducts_Release(prods);
+            INetFwRule_Release(nr);
+        }
+
+        /* L3: a program's own INetFwRule with out-of-range values is refused like the setters refuse them */
+        {
+            CustomRule cr = { { &custom_rule_vtbl }, L"Titania346Custom", 6, NET_FW_PROFILE2_PRIVATE, NET_FW_RULE_DIR_IN, NET_FW_ACTION_ALLOW };
+            BSTR cn = SysAllocString(L"Titania346Custom");
+            cr.protocol = 999;
+            CHECK(INetFwRules_Add(rules, &cr.iface) == E_INVALIDARG);
+            cr.protocol = 6; cr.profiles = 0;
+            CHECK(INetFwRules_Add(rules, &cr.iface) == E_INVALIDARG);
+            cr.profiles = 0x10;
+            CHECK(INetFwRules_Add(rules, &cr.iface) == E_INVALIDARG);
+            cr.profiles = NET_FW_PROFILE2_PRIVATE; cr.dir = (NET_FW_RULE_DIRECTION)7;
+            CHECK(INetFwRules_Add(rules, &cr.iface) == E_INVALIDARG);
+            cr.dir = NET_FW_RULE_DIR_IN; cr.action = (NET_FW_ACTION)5;
+            CHECK(INetFwRules_Add(rules, &cr.iface) == E_INVALIDARG);
+            INetFwRule *got = NULL;
+            CHECK(INetFwRules_Item(rules, cn, &got) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) && !got);
+            cr.action = NET_FW_ACTION_ALLOW;
+            CHECK(INetFwRules_Add(rules, &cr.iface) == S_OK);
+            CHECK(INetFwRules_Item(rules, cn, &got) == S_OK && got);
+            if (got) {
+                LONG v = 0;
+                CHECK(INetFwRule_get_Profiles(got, &v) == S_OK && v == NET_FW_PROFILE2_PRIVATE);
+                INetFwRule_Release(got);
+            }
+            CHECK(INetFwRules_Remove(rules, cn) == S_OK);
+            SysFreeString(cn);
+        }
+
+        /* L1: an explicit block rule wins over allow rules; with no rule the default inbound action decides */
+        INetFwMgr *mgr = NULL;
+        CHECK(CoCreateInstance(&CLSID_NetFwMgr, NULL, CLSCTX_INPROC_SERVER, &IID_INetFwMgr, (void **)&mgr) == S_OK && mgr);
+        if (mgr) {
+            BSTR an = SysAllocString(L"Titania346Allow"), bn = SysAllocString(L"Titania346Block"), port = SysAllocString(L"34601");
+            INetFwRule *ar = NULL, *br = NULL;
+            CoCreateInstance(&CLSID_NetFwRule, NULL, CLSCTX_INPROC_SERVER, &IID_INetFwRule, (void **)&ar);
+            CoCreateInstance(&CLSID_NetFwRule, NULL, CLSCTX_INPROC_SERVER, &IID_INetFwRule, (void **)&br);
+            CHECK(ar && br);
+            if (ar && br) {
+                INetFwRule_put_Name(ar, an); INetFwRule_put_Protocol(ar, NET_FW_IP_PROTOCOL_TCP);
+                INetFwRule_put_LocalPorts(ar, port); INetFwRule_put_Enabled(ar, VARIANT_TRUE);
+                INetFwRule_put_Action(ar, NET_FW_ACTION_ALLOW);
+                INetFwRule_put_Name(br, bn); INetFwRule_put_Protocol(br, NET_FW_IP_PROTOCOL_TCP);
+                INetFwRule_put_LocalPorts(br, port); INetFwRule_put_Enabled(br, VARIANT_TRUE);
+                INetFwRule_put_Action(br, NET_FW_ACTION_BLOCK);
+                VARIANT va, vr;
+                VariantInit(&va); VariantInit(&vr);
+                CHECK(INetFwRules_Add(rules, ar) == S_OK);
+                CHECK(INetFwMgr_IsPortAllowed(mgr, NULL, NET_FW_IP_VERSION_ANY, 34601, NULL, NET_FW_IP_PROTOCOL_TCP, &va, &vr) == S_OK);
+                CHECK(va.vt == VT_BOOL && va.boolVal == VARIANT_TRUE);
+                CHECK(INetFwRules_Add(rules, br) == S_OK);
+                CHECK(INetFwMgr_IsPortAllowed(mgr, NULL, NET_FW_IP_VERSION_ANY, 34601, NULL, NET_FW_IP_PROTOCOL_TCP, &va, &vr) == S_OK);
+                CHECK(va.vt == VT_BOOL && va.boolVal == VARIANT_FALSE);
+                CHECK(INetFwRules_Remove(rules, an) == S_OK);
+                CHECK(INetFwRules_Remove(rules, bn) == S_OK);
+                CHECK(INetFwMgr_IsPortAllowed(mgr, NULL, NET_FW_IP_VERSION_ANY, 34602, NULL, NET_FW_IP_PROTOCOL_TCP, &va, &vr) == S_OK);
+                CHECK(va.vt == VT_BOOL && va.boolVal == VARIANT_FALSE);
+                CHECK(INetFwPolicy2_put_DefaultInboundAction(p2, NET_FW_PROFILE2_PRIVATE, NET_FW_ACTION_ALLOW) == S_OK);
+                CHECK(INetFwMgr_IsPortAllowed(mgr, NULL, NET_FW_IP_VERSION_ANY, 34602, NULL, NET_FW_IP_PROTOCOL_TCP, &va, &vr) == S_OK);
+                CHECK(va.vt == VT_BOOL && va.boolVal == VARIANT_TRUE);
+                CHECK(INetFwPolicy2_put_DefaultInboundAction(p2, NET_FW_PROFILE2_PRIVATE, NET_FW_ACTION_BLOCK) == S_OK);
+            }
+            if (ar) INetFwRule_Release(ar);
+            if (br) INetFwRule_Release(br);
+            SysFreeString(an); SysFreeString(bn); SysFreeString(port);
+            INetFwMgr_Release(mgr);
+        }
+    }
+    if (rules) INetFwRules_Release(rules);
+    if (p2) INetFwPolicy2_Release(p2);
+
+    /* M1: callbacks are AddRef'd / Released outside the manager's lock (a re-entering callback used to hang) */
+    I_UPnPNAT *nat = NULL;
+    CHECK(CoCreateInstance(&CLSID_UPnPNAT_, NULL, CLSCTX_INPROC_SERVER, &IID_IUPnPNAT_, (void **)&nat) == S_OK && nat);
+    if (nat) {
+        I_NATEventManager *em = NULL;
+        CHECK(nat->lpVtbl->get_NATEventManager(nat, &em) == S_OK && em);
+        if (em) {
+            ReentrantCb cb = { { &rcb_vtbl }, 1, em, 1, 0, 0 };
+            CHECK(em->lpVtbl->put_ExternalIPAddressCallback(em, &cb.iface) == S_OK);
+            CHECK(cb.ref == 2 && cb.reentered >= 1);
+            CHECK(em->lpVtbl->put_ExternalIPAddressCallback(em, NULL) == S_OK);
+            CHECK(cb.ref == 1);
+            cb.armed = 0;
+            CHECK(em->lpVtbl->put_NumberOfEntriesCallback(em, &cb.iface) == S_OK && cb.ref == 2);
+            em->lpVtbl->Release(em);   /* the manager's destruction releases what it holds */
+            CHECK(cb.ref == 1);
+        }
+        nat->lpVtbl->Release(nat);
+    }
+    CoUninitialize();
+}
+
+static void test_fwpuclnt_review346(void)
+{
+    HMODULE mod = LoadLibraryA("fwpuclnt.dll");
+    CHECK(mod != NULL);
+    if (!mod) return;
+#define LOAD_FWP(fn) __typeof__(fn) *p_##fn = (__typeof__(fn) *)GetProcAddress(mod, #fn); CHECK(p_##fn != NULL)
+    LOAD_FWP(FwpmEngineOpen0);
+    LOAD_FWP(FwpmEngineClose0);
+    LOAD_FWP(FwpmFreeMemory0);
+    LOAD_FWP(FwpmTransactionBegin0);
+    LOAD_FWP(FwpmTransactionCommit0);
+    LOAD_FWP(FwpmTransactionAbort0);
+    LOAD_FWP(FwpmProviderAdd0);
+    LOAD_FWP(FwpmProviderGetByKey0);
+    LOAD_FWP(FwpmSubLayerAdd0);
+    LOAD_FWP(FwpmSubLayerDeleteByKey0);
+    LOAD_FWP(FwpmCalloutAdd0);
+    LOAD_FWP(FwpmFilterAdd0);
+    LOAD_FWP(FwpmFilterDeleteByKey0);
+    LOAD_FWP(FwpmFilterGetByKey0);
+    LOAD_FWP(FwpmFilterCreateEnumHandle0);
+    LOAD_FWP(FwpmFilterEnum0);
+    LOAD_FWP(FwpmFilterDestroyEnumHandle0);
+    LOAD_FWP(FwpmGetAppIdFromFileName0);
+#undef LOAD_FWP
+    if (!p_FwpmEngineOpen0 || !p_FwpmFilterAdd0 || !p_FwpmFilterGetByKey0) { FreeLibrary(mod); return; }
+
+    static const GUID kLayer = { 0xc38d57d1, 0x05a7, 0x4c33, { 0x90, 0x4f, 0x7f, 0xbc, 0xee, 0xe6, 0x0e, 0x82 } };
+    static const GUID kUniv  = { 0xeebecc03, 0xced4, 0x4380, { 0x81, 0x9a, 0x27, 0x34, 0x39, 0x7b, 0x2b, 0x74 } };
+    static const GUID kFA  = { 0x34600001, 0, 0, { 0x34, 0x6, 0, 0, 0, 0, 0, 1 } };
+    static const GUID kFA2 = { 0x34600002, 0, 0, { 0x34, 0x6, 0, 0, 0, 0, 0, 2 } };
+    static const GUID kFD  = { 0x34600003, 0, 0, { 0x34, 0x6, 0, 0, 0, 0, 0, 3 } };
+    static const GUID kPD  = { 0x34600004, 0, 0, { 0x34, 0x6, 0, 0, 0, 0, 0, 4 } };
+    static const GUID kSD  = { 0x34600005, 0, 0, { 0x34, 0x6, 0, 0, 0, 0, 0, 5 } };
+    static const GUID kFX  = { 0x34600006, 0, 0, { 0x34, 0x6, 0, 0, 0, 0, 0, 6 } };
+    static const GUID kSX  = { 0x34600007, 0, 0, { 0x34, 0x6, 0, 0, 0, 0, 0, 7 } };
+    static const GUID kField = { 0xc35a604d, 0xd22b, 0x4e1a, { 0x91, 0xb4, 0x68, 0xf6, 0x74, 0xdd, 0x67, 0x4b } };
+    FWPM_FILTER0 *fo = NULL;
+    UINT64 id = 0;
+
+    HANDLE a = NULL, b = NULL, d = NULL;
+    FWPM_SESSION0 dyn = { 0 };
+    dyn.flags = 1 /* FWPM_SESSION_FLAG_DYNAMIC */;
+    CHECK(p_FwpmEngineOpen0(NULL, RPC_C_AUTHN_WINNT, NULL, NULL, &a) == ERROR_SUCCESS && a);
+    CHECK(p_FwpmEngineOpen0(NULL, RPC_C_AUTHN_WINNT, NULL, NULL, &b) == ERROR_SUCCESS && b);
+    CHECK(p_FwpmEngineOpen0(NULL, RPC_C_AUTHN_WINNT, NULL, &dyn, &d) == ERROR_SUCCESS && d);
+
+    FWPM_FILTER0 f = { 0 };
+    f.layerKey = kLayer;
+    f.action.type = FWP_ACTION_PERMIT;
+
+    /* H2/H3: a write transaction works on its own copy: other sessions do not see it uncommitted; closing a
+     * dynamic session meanwhile removes its objects for good (Abort no longer restores a stale snapshot) */
+    f.filterKey = kFD; f.displayData.name = (wchar_t *)L"Dyn346";
+    CHECK(p_FwpmFilterAdd0(d, &f, NULL, &id) == ERROR_SUCCESS);
+    CHECK(p_FwpmTransactionBegin0(a, 0) == ERROR_SUCCESS);
+    f.filterKey = kFA; f.displayData.name = (wchar_t *)L"Txn346";
+    CHECK(p_FwpmFilterAdd0(a, &f, NULL, &id) == ERROR_SUCCESS);
+    CHECK(p_FwpmFilterGetByKey0(a, &kFA, &fo) == ERROR_SUCCESS && fo); p_FwpmFreeMemory0((void **)&fo);
+    CHECK(p_FwpmFilterGetByKey0(b, &kFA, &fo) == (DWORD)FWP_E_FILTER_NOT_FOUND && !fo);
+    {
+        HANDLE en = NULL;
+        CHECK(p_FwpmFilterCreateEnumHandle0(b, NULL, &en) == ERROR_SUCCESS && en);
+        if (en) {
+            FWPM_FILTER0 **fb = NULL; UINT32 got = 0; int seen = 0;
+            CHECK(p_FwpmFilterEnum0(b, en, 1000, &fb, &got) == ERROR_SUCCESS);
+            for (UINT32 i = 0; i < got; i++) if (IsEqualGUID(&fb[i]->filterKey, &kFA)) seen = 1;
+            CHECK(!seen);
+            p_FwpmFreeMemory0((void **)&fb);
+            p_FwpmFilterDestroyEnumHandle0(b, en);
+        }
+    }
+    CHECK(p_FwpmEngineClose0(d) == ERROR_SUCCESS); d = NULL;
+    CHECK(p_FwpmFilterGetByKey0(a, &kFD, &fo) == (DWORD)FWP_E_FILTER_NOT_FOUND);
+    CHECK(p_FwpmFilterGetByKey0(b, &kFD, &fo) == (DWORD)FWP_E_FILTER_NOT_FOUND);
+    CHECK(p_FwpmTransactionAbort0(a) == ERROR_SUCCESS);
+    CHECK(p_FwpmFilterGetByKey0(b, &kFD, &fo) == (DWORD)FWP_E_FILTER_NOT_FOUND);   /* not resurrected */
+    CHECK(p_FwpmFilterGetByKey0(b, &kFA, &fo) == (DWORD)FWP_E_FILTER_NOT_FOUND);
+    /* the same with Commit: committed objects become visible to every session, the closed session's stay gone */
+    CHECK(p_FwpmEngineOpen0(NULL, RPC_C_AUTHN_WINNT, NULL, &dyn, &d) == ERROR_SUCCESS && d);
+    f.filterKey = kFD; f.displayData.name = (wchar_t *)L"Dyn346";
+    CHECK(p_FwpmFilterAdd0(d, &f, NULL, &id) == ERROR_SUCCESS);
+    CHECK(p_FwpmTransactionBegin0(a, 0) == ERROR_SUCCESS);
+    f.filterKey = kFA2; f.displayData.name = (wchar_t *)L"Txn346b";
+    CHECK(p_FwpmFilterAdd0(a, &f, NULL, &id) == ERROR_SUCCESS);
+    CHECK(p_FwpmEngineClose0(d) == ERROR_SUCCESS); d = NULL;
+    CHECK(p_FwpmTransactionCommit0(a) == ERROR_SUCCESS);
+    CHECK(p_FwpmFilterGetByKey0(b, &kFA2, &fo) == ERROR_SUCCESS && fo); p_FwpmFreeMemory0((void **)&fo);
+    CHECK(p_FwpmFilterGetByKey0(b, &kFD, &fo) == (DWORD)FWP_E_FILTER_NOT_FOUND);
+    CHECK(p_FwpmFilterDeleteByKey0(b, &kFA2) == ERROR_SUCCESS);
+    /* closing a session with an open write transaction drops it */
+    HANDLE c = NULL;
+    CHECK(p_FwpmEngineOpen0(NULL, RPC_C_AUTHN_WINNT, NULL, NULL, &c) == ERROR_SUCCESS && c);
+    CHECK(p_FwpmTransactionBegin0(c, 0) == ERROR_SUCCESS);
+    f.filterKey = kFA; f.displayData.name = (wchar_t *)L"Txn346c";
+    CHECK(p_FwpmFilterAdd0(c, &f, NULL, &id) == ERROR_SUCCESS);
+    CHECK(p_FwpmEngineClose0(c) == ERROR_SUCCESS);
+    CHECK(p_FwpmFilterGetByKey0(b, &kFA, &fo) == (DWORD)FWP_E_FILTER_NOT_FOUND);
+    CHECK(p_FwpmTransactionBegin0(b, 0) == ERROR_SUCCESS);   /* and lets other writers in */
+    CHECK(p_FwpmTransactionAbort0(b) == ERROR_SUCCESS);
+
+    /* M4: nothing outside a dynamic session may reference its provider / sublayer / callout */
+    CHECK(p_FwpmEngineOpen0(NULL, RPC_C_AUTHN_WINNT, NULL, &dyn, &d) == ERROR_SUCCESS && d);
+    {
+        FWPM_PROVIDER0 pv = { 0 };
+        pv.providerKey = kPD; pv.displayData.name = (wchar_t *)L"DynProv346";
+        CHECK(p_FwpmProviderAdd0(d, &pv, NULL) == ERROR_SUCCESS);
+        FWPM_SUBLAYER0 sl = { 0 };
+        sl.subLayerKey = kSD; sl.displayData.name = (wchar_t *)L"DynSub346"; sl.providerKey = (GUID *)&kPD;
+        CHECK(p_FwpmSubLayerAdd0(d, &sl, NULL) == ERROR_SUCCESS);   /* same session: fine */
+        sl.subLayerKey = kSX;
+        CHECK(p_FwpmSubLayerAdd0(a, &sl, NULL) == (DWORD)FWP_E_LIFETIME_MISMATCH);
+        FWPM_CALLOUT0 co = { 0 };
+        co.displayData.name = (wchar_t *)L"Co346"; co.applicableLayer = kLayer; co.providerKey = (GUID *)&kPD;
+        UINT32 cid = 0;
+        CHECK(p_FwpmCalloutAdd0(a, &co, NULL, &cid) == (DWORD)FWP_E_LIFETIME_MISMATCH);
+        FWPM_FILTER0 xf = { 0 };
+        xf.filterKey = kFX; xf.displayData.name = (wchar_t *)L"Cross346"; xf.layerKey = kLayer; xf.action.type = FWP_ACTION_PERMIT;
+        xf.providerKey = (GUID *)&kPD;
+        CHECK(p_FwpmFilterAdd0(a, &xf, NULL, &id) == (DWORD)FWP_E_LIFETIME_MISMATCH);
+        xf.providerKey = NULL; xf.subLayerKey = kSD;
+        CHECK(p_FwpmFilterAdd0(a, &xf, NULL, &id) == (DWORD)FWP_E_LIFETIME_MISMATCH);
+        HANDLE d2 = NULL;   /* another dynamic session is another lifetime too */
+        CHECK(p_FwpmEngineOpen0(NULL, RPC_C_AUTHN_WINNT, NULL, &dyn, &d2) == ERROR_SUCCESS && d2);
+        CHECK(p_FwpmFilterAdd0(d2, &xf, NULL, &id) == (DWORD)FWP_E_LIFETIME_MISMATCH);
+        p_FwpmEngineClose0(d2);
+        CHECK(p_FwpmFilterAdd0(d, &xf, NULL, &id) == ERROR_SUCCESS);
+        CHECK(p_FwpmEngineClose0(d) == ERROR_SUCCESS); d = NULL;
+        FWPM_PROVIDER0 *po = NULL;
+        CHECK(p_FwpmProviderGetByKey0(a, &kPD, &po) == (DWORD)FWP_E_PROVIDER_NOT_FOUND);
+        CHECK(p_FwpmFilterGetByKey0(a, &kFX, &fo) == (DWORD)FWP_E_FILTER_NOT_FOUND);
+    }
+
+    /* H4: string ranges keep both ends; the ends must have one non-empty type */
+    {
+        FWP_RANGE0 rg;
+        memset(&rg, 0, sizeof rg);
+        rg.valueLow.type = FWP_UNICODE_STRING_TYPE; rg.valueLow.unicodeString = (wchar_t *)L"alpha346";
+        rg.valueHigh.type = FWP_UNICODE_STRING_TYPE; rg.valueHigh.unicodeString = (wchar_t *)L"omega346";
+        FWPM_FILTER_CONDITION0 cd = { 0 };
+        cd.fieldKey = kField; cd.matchType = FWP_MATCH_RANGE;
+        cd.conditionValue.type = FWP_RANGE_TYPE; cd.conditionValue.rangeValue = &rg;
+        f.filterKey = kFX; f.displayData.name = (wchar_t *)L"Range346";
+        f.numFilterConditions = 1; f.filterCondition = &cd;
+        CHECK(p_FwpmFilterAdd0(a, &f, NULL, &id) == ERROR_SUCCESS);
+        CHECK(p_FwpmFilterGetByKey0(a, &kFX, &fo) == ERROR_SUCCESS && fo);
+        if (fo) {
+            const FWP_RANGE0 *r = fo->numFilterConditions == 1 ? fo->filterCondition[0].conditionValue.rangeValue : NULL;
+            CHECK(r && r->valueLow.type == FWP_UNICODE_STRING_TYPE && r->valueLow.unicodeString && !wcscmp(r->valueLow.unicodeString, L"alpha346"));
+            CHECK(r && r->valueHigh.type == FWP_UNICODE_STRING_TYPE && r->valueHigh.unicodeString && !wcscmp(r->valueHigh.unicodeString, L"omega346"));
+            p_FwpmFreeMemory0((void **)&fo);
+        }
+        CHECK(p_FwpmFilterDeleteByKey0(a, &kFX) == ERROR_SUCCESS);
+        rg.valueLow.type = FWP_UINT16; rg.valueLow.uint16 = 1;
+        rg.valueHigh.type = FWP_UINT32; rg.valueHigh.uint32 = 2;
+        CHECK(p_FwpmFilterAdd0(a, &f, NULL, &id) == (DWORD)FWP_E_INVALID_PARAMETER);
+        rg.valueLow.type = FWP_EMPTY; rg.valueHigh.type = FWP_EMPTY;
+        CHECK(p_FwpmFilterAdd0(a, &f, NULL, &id) == (DWORD)FWP_E_INVALID_PARAMETER);
+        rg.valueLow.type = FWP_UINT16; rg.valueLow.uint16 = 10;
+        rg.valueHigh.type = FWP_UINT16; rg.valueHigh.uint16 = 20;
+        CHECK(p_FwpmFilterAdd0(a, &f, NULL, &id) == ERROR_SUCCESS);
+        CHECK(p_FwpmFilterDeleteByKey0(a, &kFX) == ERROR_SUCCESS);
+
+        /* L6: an IPv6 prefix is at most 128 bits */
+        FWP_V6_ADDR_AND_MASK v6;
+        memset(&v6, 0, sizeof v6);
+        v6.prefixLength = 129;
+        cd.matchType = FWP_MATCH_EQUAL;
+        cd.conditionValue.type = FWP_V6_ADDR_MASK; cd.conditionValue.v6AddrMask = &v6;
+        CHECK(p_FwpmFilterAdd0(a, &f, NULL, &id) == (DWORD)FWP_E_INVALID_PARAMETER);
+        v6.prefixLength = 128;
+        CHECK(p_FwpmFilterAdd0(a, &f, NULL, &id) == ERROR_SUCCESS);
+        CHECK(p_FwpmFilterDeleteByKey0(a, &kFX) == ERROR_SUCCESS);
+
+        /* H1: one filter's providerData plus condition values have one 16 MiB budget */
+        FWP_BYTE_BLOB big = { 9u * 1024 * 1024, NULL };
+        big.data = (UINT8 *)calloc(1, big.size);
+        if (big.data) {
+            FWPM_FILTER_CONDITION0 two[2];
+            memset(two, 0, sizeof two);
+            for (int i = 0; i < 2; i++) {
+                two[i].fieldKey = kField; two[i].matchType = FWP_MATCH_EQUAL;
+                two[i].conditionValue.type = FWP_BYTE_BLOB_TYPE; two[i].conditionValue.byteBlob = &big;
+            }
+            f.numFilterConditions = 2; f.filterCondition = two;
+            CHECK(p_FwpmFilterAdd0(a, &f, NULL, &id) == (DWORD)FWP_E_INVALID_PARAMETER);
+            f.numFilterConditions = 1;
+            f.providerData.size = 8u * 1024 * 1024; f.providerData.data = big.data;
+            CHECK(p_FwpmFilterAdd0(a, &f, NULL, &id) == (DWORD)FWP_E_INVALID_PARAMETER);
+            f.providerData.size = 0; f.providerData.data = NULL;
+            CHECK(p_FwpmFilterAdd0(a, &f, NULL, &id) == ERROR_SUCCESS);
+            CHECK(p_FwpmFilterGetByKey0(a, &kFX, &fo) == ERROR_SUCCESS && fo);
+            if (fo) {
+                CHECK(fo->numFilterConditions == 1 && fo->filterCondition[0].conditionValue.byteBlob &&
+                      fo->filterCondition[0].conditionValue.byteBlob->size == big.size);
+                p_FwpmFreeMemory0((void **)&fo);
+            }
+            CHECK(p_FwpmFilterDeleteByKey0(a, &kFX) == ERROR_SUCCESS);
+            free(big.data);
+        }
+        f.numFilterConditions = 0; f.filterCondition = NULL;
+    }
+
+    /* L6: the built-in sublayer is FWP_E_BUILTIN_OBJECT even while filters use it */
+    f.filterKey = kFX; f.displayData.name = (wchar_t *)L"Univ346";
+    memset(&f.subLayerKey, 0, sizeof f.subLayerKey);
+    CHECK(p_FwpmFilterAdd0(a, &f, NULL, &id) == ERROR_SUCCESS);
+    CHECK(p_FwpmSubLayerDeleteByKey0(a, &kUniv) == (DWORD)FWP_E_BUILTIN_OBJECT);
+    CHECK(p_FwpmFilterDeleteByKey0(a, &kFX) == ERROR_SUCCESS);
+
+    /* L4: an enum template's conditions must be there when it has some */
+    {
+        FWPM_FILTER_ENUM_TEMPLATE0 t = { 0 };
+        t.numFilterConditions = 1;
+        HANDLE en = (HANDLE)(ULONG_PTR)0x1;
+        CHECK(p_FwpmFilterCreateEnumHandle0(a, &t, &en) == (DWORD)FWP_E_NULL_POINTER && en == NULL);
+    }
+
+    /* L5: a directory is no application; \\?\UNC\server\share is \\server\share (\device\mup\...) */
+    {
+        FWP_BYTE_BLOB *app = NULL;
+        WCHAR dir[MAX_PATH];
+        GetWindowsDirectoryW(dir, MAX_PATH);
+        CHECK(p_FwpmGetAppIdFromFileName0(dir, &app) == ERROR_ACCESS_DENIED && app == NULL);
+        FWP_BYTE_BLOB *u1 = NULL, *u2 = NULL;
+        DWORD e1 = p_FwpmGetAppIdFromFileName0(L"\\\\localhost\\C$\\windows\\notepad.exe", &u1);
+        DWORD e2 = p_FwpmGetAppIdFromFileName0(L"\\\\?\\UNC\\localhost\\C$\\windows\\notepad.exe", &u2);
+        CHECK(e1 == e2);
+        if (!e1 && !e2 && u1 && u2) {
+            CHECK(u1->size == u2->size && !memcmp(u1->data, u2->data, u1->size));
+            CHECK(!wcsncmp((const WCHAR *)u2->data, L"\\device\\mup\\localhost\\c$\\", 25));
+        }
+        p_FwpmFreeMemory0((void **)&u1);
+        p_FwpmFreeMemory0((void **)&u2);
+    }
+
+    CHECK(p_FwpmEngineClose0(a) == ERROR_SUCCESS);
+    CHECK(p_FwpmEngineClose0(b) == ERROR_SUCCESS);
+    FreeLibrary(mod);
+}
+
 int main(void)
 {
     WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd);
@@ -1085,6 +1801,8 @@ int main(void)
 
     test_hnetcfg();
     test_fwpuclnt();
+    test_hnetcfg_review346();
+    test_fwpuclnt_review346();
 
     if (!fails) printf("QWAVE OK\n");
     return fails;
