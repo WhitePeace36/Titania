@@ -970,7 +970,7 @@ static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
 }
 static WINAPI int tt_GetObjectW(HGDIOBJ h, int n, void *out) { return get_object(h, n, out, false); }
 static WINAPI int tt_GetObjectA(HGDIOBJ h, int n, void *out) { return get_object(h, n, out, true); }
-static WINAPI DWORD tt_GetObjectType(HGDIOBJ h) { gdi_obj *o = gdi_get(h); if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; } return (DWORD)o->type; }
+static WINAPI DWORD tt_GetObjectType(HGDIOBJ h) { gdi_guard g; gdi_obj *o = gdi_get(h); if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; } return (DWORD)o->type; }
 WINAPI BOOL tt_gdi::tt_DeleteObject(HGDIOBJ h)
 {
     gdi_guard g;
@@ -989,7 +989,7 @@ void tt_gdi::deselect(gdi_obj *o)
     if (--o->selected <= 0) { o->selected = 0; if (o->doomed) destroy(o); }
 }
 void tt_gdi::select_ref(HGDIOBJ h) { if (gdi_obj *o = gdi_get(h)) o->selected++; }
-static WINAPI BOOL tt_UnrealizeObject(HGDIOBJ h) { return gdi_get(h) != nullptr; }
+static WINAPI BOOL tt_UnrealizeObject(HGDIOBJ h) { gdi_guard g; return gdi_get(h) != nullptr; }
 
 TT_EXPORTS("gdi32", gdi32_core_gdi, TT_X(GetStockObject), TT_X(CreatePen), TT_X(CreatePenIndirect), TT_X(ExtCreatePen), TT_X(CreateSolidBrush),
     TT_X(CreateHatchBrush), TT_X(CreatePatternBrush), TT_X(CreateBrushIndirect), TT_X(CreateDIBPatternBrushPt), TT_X(CreatePalette),

@@ -40,6 +40,7 @@ enum : UINT { LR_DEFAULTCOLOR = 0, LR_MONOCHROME = 1, LR_LOADFROMFILE = 0x10, LR
 enum : UINT { DI_MASK = 1, DI_IMAGE = 2, DI_NORMAL = 3, DI_COMPAT = 4, DI_DEFAULTSIZE = 8 };
 
 struct icon_obj {
+    uint32_t refs = 1;                        /* under icons_lock (table slot holds 1) */
     int w = 0, h = 0, hx = 0, hy = 0;
     uint64_t gen = 0;
     bool is_icon = true;
@@ -70,16 +71,39 @@ HICON add_icon(icon_obj *o)
     pthread_mutex_unlock(&icons_lock);
     return (HICON)(ICON_BASE + 4 * i);
 }
-/* the object behind a handle; icons are never freed while referenced here because only DestroyIcon frees */
-icon_obj *get_icon(HICON h)
+void icon_unref(icon_obj *o)
+{
+    if (!o) return;
+    icon_obj *del = nullptr;
+    pthread_mutex_lock(&icons_lock);
+    if (--o->refs == 0) del = o;
+    pthread_mutex_unlock(&icons_lock);
+    delete del;
+}
+struct icon_ref {
+    icon_obj *o = nullptr;
+    icon_ref() = default;
+    explicit icon_ref(icon_obj *p) : o(p) {}
+    icon_ref(const icon_ref &) = delete;
+    icon_ref &operator=(const icon_ref &) = delete;
+    icon_ref(icon_ref &&r) noexcept : o(r.o) { r.o = nullptr; }
+    icon_ref &operator=(icon_ref &&r) noexcept { if (this != &r) { icon_unref(o); o = r.o; r.o = nullptr; } return *this; }
+    ~icon_ref() { icon_unref(o); }
+    explicit operator bool() const { return o != nullptr; }
+    icon_obj *operator->() const { return o; }
+    icon_obj *get() const { return o; }
+};
+/* the object behind a handle, refcounted so a concurrent DestroyIcon cannot free it mid-use */
+icon_ref get_icon(HICON h)
 {
     uintptr_t v = (uintptr_t)h;
-    if (v < ICON_BASE || (v - ICON_BASE) % 4) return nullptr;
+    if (v < ICON_BASE || (v - ICON_BASE) % 4) return {};
     size_t i = (v - ICON_BASE) / 4;
     pthread_mutex_lock(&icons_lock);
     icon_obj *o = i < icons.size() ? icons[i] : nullptr;
+    if (o) o->refs++;
     pthread_mutex_unlock(&icons_lock);
-    return o;
+    return icon_ref(o);
 }
 bool is_stock(HICON h) { uintptr_t v = (uintptr_t)h; return v >= 32512 && v < 32700; }
 
@@ -263,7 +287,7 @@ static WINAPI int tt_LookupIconIdFromDirectoryEx(const BYTE *dir, BOOL icon, int
 }
 static WINAPI int tt_LookupIconIdFromDirectory(const BYTE *dir, BOOL icon) { return tt_LookupIconIdFromDirectoryEx(dir, icon, 0, 0, 0); }
 
-static HICON from_resource_bits(const BYTE *bits, DWORD size, BOOL icon, int cx, int cy, UINT flags, icon_obj **made)
+static HICON from_resource_bits(const BYTE *bits, DWORD size, BOOL icon, int cx, int cy, UINT flags)
 {
     if (!bits || size < (icon ? 40u : 44u)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
     icon_obj *o = new icon_obj();
@@ -274,7 +298,6 @@ static HICON from_resource_bits(const BYTE *bits, DWORD size, BOOL icon, int cx,
     if (icon) { o->hx = o->w / 2; o->hy = o->h / 2; }
     if (flags & LR_DEFAULTSIZE) { if (!cx) cx = metric(icon ? 11 : 13); if (!cy) cy = metric(icon ? 12 : 14); }
     scale_icon(o, cx ? cx : o->w, cy ? cy : o->h);
-    if (made) *made = o;
     return add_icon(o);
 }
 static WINAPI HICON tt_CreateIconFromResourceEx(const BYTE *bits, DWORD size, BOOL icon, DWORD ver, int cx, int cy, UINT flags)
@@ -283,10 +306,11 @@ static WINAPI HICON tt_CreateIconFromResourceEx(const BYTE *bits, DWORD size, BO
         if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconFromResourceEx", nullptr, icon != 0, cx, cy, 0, 0, "bad-ver");
         tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr;
     }
-    icon_obj *made = nullptr;
-    HICON h = from_resource_bits(bits, size, icon, cx, cy, flags & ~LR_SHARED, &made);
-    if (__builtin_expect(tt_debug, 0))
+    HICON h = from_resource_bits(bits, size, icon, cx, cy, flags & ~LR_SHARED);
+    if (__builtin_expect(tt_debug, 0)) {
+        icon_ref made = get_icon(h);
         log_cursor_create("CreateIconFromResourceEx", h, icon != 0, made ? made->w : cx, made ? made->h : cy, made ? made->hx : 0, made ? made->hy : 0, h ? "" : "failed");
+    }
     return h;
 }
 static WINAPI HICON tt_CreateIconFromResource(const BYTE *bits, DWORD size, BOOL icon, DWORD ver)
@@ -359,11 +383,15 @@ HICON from_file_data(const BYTE *d, size_t n, bool icon, int cx, int cy, UINT fl
 void drop_temp(HICON h)
 {
     uintptr_t i = ((uintptr_t)h - ICON_BASE) / 4;
+    icon_obj *del = nullptr;
     pthread_mutex_lock(&icons_lock);
     icon_obj *o = i < icons.size() ? icons[i] : nullptr;
-    if (o) icons[i] = nullptr;
+    if (o) {
+        icons[i] = nullptr;
+        if (--o->refs == 0) del = o;
+    }
     pthread_mutex_unlock(&icons_lock);
-    delete o;
+    delete del;
 }
 /* an animated cursor: every frame decoded; the object itself shows the first step */
 HICON from_ani(const ani_info &a, bool icon, int cx, int cy, UINT flags)
@@ -371,9 +399,12 @@ HICON from_ani(const ani_info &a, bool icon, int cx, int cy, UINT flags)
     icon_obj *o = new icon_obj();
     for (auto &f : a.frames) {
         HICON h = from_file_data(f.first, f.second, icon, cx, cy, flags);
-        icon_obj *fo = get_icon(h);
-        if (!fo) { delete o; return nullptr; }
-        o->frames.push_back(*fo);
+        {
+            icon_ref fo = get_icon(h);
+            if (!fo) { delete o; return nullptr; }
+            o->frames.push_back(*fo.get());
+            o->frames.back().refs = 1;
+        }
         drop_temp(h);
     }
     int steps = a.steps > 0 ? a.steps : (int)(a.seq.empty() ? a.frames.size() : a.seq.size());
@@ -443,7 +474,7 @@ HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int c
         fclose(f);
         HICON h = from_file_data(buf.data(), buf.size(), icon, cx, cy, flags);
         if (__builtin_expect(tt_debug, 0)) {
-            icon_obj *o = get_icon(h);
+            icon_ref o = get_icon(h);
             log_cursor_create("LoadFromFile", h, icon, o ? o->w : cx, o ? o->h : cy, o ? o->hx : 0, o ? o->hy : 0, p ? p : u.c_str());
         }
         free(p);
@@ -460,24 +491,24 @@ HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int c
     DWORD gsize = 0;
     const BYTE *grp = resource(m, name, (LPCWSTR)(uintptr_t)(icon ? 14 : 12), &gsize);
     HICON h = nullptr;
-    icon_obj *o = nullptr;
     if (grp) {
         int id = tt_LookupIconIdFromDirectoryEx(grp, icon, cx, cy, flags);
         DWORD isz = 0;
         const BYTE *img = id ? resource(m, (LPCWSTR)(uintptr_t)id, (LPCWSTR)(uintptr_t)(icon ? 3 : 1), &isz) : nullptr;
         if (!img) { tt_set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND_); return nullptr; }
-        h = from_resource_bits(img, isz, icon, cx, cy, flags, &o);
+        h = from_resource_bits(img, isz, icon, cx, cy, flags);
     } else if (!icon) {                                       /* animated cursors */
         DWORD asz = 0;
         const BYTE *ani = resource(m, name, (LPCWSTR)(uintptr_t)21 /* RT_ANICURSOR */, &asz);
         if (!ani) { tt_set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND_); return nullptr; }
         h = from_file_data(ani, asz, false, cx, cy, flags);
-        o = get_icon(h);
     } else { tt_set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND_); return nullptr; }
-    if (o) {
+    if (icon_ref o = get_icon(h)) {
+        pthread_mutex_lock(&icons_lock);
         o->module = m;
         if ((uintptr_t)name < 0x10000) o->res_id = (WORD)(uintptr_t)name; else o->res_name = name;
         o->shared = flags & LR_SHARED;
+        pthread_mutex_unlock(&icons_lock);
     }
     return h;
 }
@@ -609,12 +640,13 @@ static WINAPI HICON tt_CreateIcon(HINSTANCE inst, int w, int h, BYTE planes, BYT
 /* ---- copies, info, destruction ---- */
 static HICON copy_icon(HICON h, int cx, int cy, UINT flags)
 {
-    icon_obj *src = get_icon(h);
+    icon_ref src = get_icon(h);
     if (!src) {
         if (is_stock(h)) return h;
         tt_set_last_error(ERROR_INVALID_CURSOR_HANDLE_); return nullptr;
     }
-    icon_obj *o = new icon_obj(*src);
+    icon_obj *o = new icon_obj(*src.get());
+    o->refs = 1;
     o->shared = false;
     if (flags & LR_DEFAULTSIZE) { if (!cx) cx = metric(o->is_icon ? 11 : 13); if (!cy) cy = metric(o->is_icon ? 12 : 14); }
     scale_icon(o, cx ? cx : o->w, cy ? cy : o->h);
@@ -631,9 +663,10 @@ HANDLE tt_cursoricon_copy(HANDLE h, UINT type, int cx, int cy, UINT flags)
             icon_obj *del = nullptr;
             pthread_mutex_lock(&icons_lock);
             if (idx < icons.size() && icons[idx] && !icons[idx]->shared) {
-                del = icons[idx];
+                icon_obj *o = icons[idx];
                 icons[idx] = nullptr;
                 icon_epoch.fetch_add(1, std::memory_order_release);
+                if (--o->refs == 0) del = o;
             }
             pthread_mutex_unlock(&icons_lock);
             delete del;
@@ -667,9 +700,10 @@ static WINAPI BOOL destroy(HICON h)
         return FALSE;
     }
     if (!icons[idx]->shared) {
-        del = icons[idx];
+        icon_obj *o = icons[idx];
         icons[idx] = nullptr;
         icon_epoch.fetch_add(1, std::memory_order_release);
+        if (--o->refs == 0) del = o;
     }
     pthread_mutex_unlock(&icons_lock);
     delete del;
@@ -706,7 +740,7 @@ HBITMAP make_mono(int w, int h, const uint8_t *a, const uint8_t *b /* second hal
 static WINAPI BOOL tt_GetIconInfo(HICON h, ICONINFO_ *ii)
 {
     if (!ii) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    icon_obj *o = get_icon(h);
+    icon_ref o = get_icon(h);
     if (!o) {
         if (!is_stock(h)) { tt_set_last_error(ERROR_INVALID_CURSOR_HANDLE_); return FALSE; }
         /* system cursors and icons are drawn by the compositor/theme: an empty 32x32 image. IDI_APPLICATION
@@ -737,7 +771,7 @@ template <class C> static BOOL icon_info_ex(HICON h, ICONINFOEX_<C> *ii)
     if (!tt_GetIconInfo(h, &base)) return FALSE;
     ii->fIcon = base.fIcon; ii->xHotspot = base.xHotspot; ii->yHotspot = base.yHotspot; ii->hbmMask = base.hbmMask; ii->hbmColor = base.hbmColor;
     ii->wResID = 0; ii->szModName[0] = 0; ii->szResName[0] = 0;
-    icon_obj *o = get_icon(h);
+    icon_ref o = get_icon(h);
     if (o) {
         ii->wResID = o->res_id;
         if (o->module) {
@@ -755,7 +789,8 @@ static WINAPI BOOL tt_GetIconInfoExA(HICON h, ICONINFOEX_<char> *ii) { return ic
 /* ---- drawing ---- */
 static WINAPI BOOL tt_DrawIconEx(HDC dc, int x, int y, HICON h, int cx, int cy, UINT step, HBRUSH brush, UINT flags)
 {
-    icon_obj *o = get_icon(h);
+    icon_ref ref = get_icon(h);
+    icon_obj *o = ref.get();
     if (o && !o->frames.empty()) {   /* an animated cursor: the step's frame; past the last step fails */
         if (step >= o->seq.size()) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
         o = &o->frames[(size_t)o->seq[step]];
@@ -952,7 +987,7 @@ bool tt_cursoricon_show(HCURSOR c, bool *blank, uint64_t *out_gen, int *out_w, i
 static WINAPI HCURSOR tt_GetCursorFrameInfo(HCURSOR c, DWORD reserved, DWORD step, DWORD *rate, DWORD *steps)
 {
     (void)reserved;
-    icon_obj *o = get_icon((HICON)c);
+    icon_ref o = get_icon((HICON)c);
     if (!o || !rate || !steps) return nullptr;
     if (o->seq.empty()) { *rate = 0; *steps = 1; return c; }
     if (step >= o->seq.size()) return nullptr;

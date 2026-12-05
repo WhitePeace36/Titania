@@ -320,8 +320,12 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     }
     ww->win = NULL;
     if (ww->surface) embeds_detach(ww->surface);
-    for (int i = 0; i < 3; i++) { gdi_buf_free(&ww->gdi[i]); ww->gdi[i].owner = NULL; }
-    free(ww->pend); ww->pend = NULL;
+    for (int i = 0; i < 3; i++) {
+        ww->gdi[i].owner = NULL;
+        if (ww->gdi[i].writing) ww->gdi[i].retired = true;
+        else gdi_buf_free(&ww->gdi[i]);
+    }
+    free(ww->pend); ww->pend = NULL; ww->pend_composed = false;
     if (ww->tearing) wp_tearing_control_v1_destroy(ww->tearing);
     if (ww->ctype) { wp_content_type_v1_destroy(ww->ctype); ww->ctype = NULL; }
     if (ww->ksi) { zwp_keyboard_shortcuts_inhibitor_v1_destroy(ww->ksi); ww->ksi = NULL; }

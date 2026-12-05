@@ -250,17 +250,19 @@ public:
         }
         if (n < 40) return WINCODEC_ERR_BADIMAGE;
         UINT hs = le32(d), w = f.w, h = f.h, bpp = le16(d + 14);
+        if (hs < 40 || hs > n) return WINCODEC_ERR_BADIMAGE;
         if (le32(d + 16) != 0 && le32(d + 16) != 3) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
         if (bpp != 1 && bpp != 2 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return WINCODEC_ERR_BADIMAGE;
         UINT ncol = bpp <= 8 ? (le32(d + 32) ? std::min<UINT>(le32(d + 32), 256) : 1u << bpp) : 0;
-        size_t po = hs, xo = po + (size_t)ncol * 4;
-        /* 64-bit offsets: the row bounds check must see the real row size and position */
+        uint64_t po = hs, xo = po + (uint64_t)ncol * 4;
+        /* 64-bit offsets: the row bounds check must see the real row size and position (no 32-bit size_t wrap) */
         uint64_t xstride = (((uint64_t)w * bpp + 31) / 32) * 4, astride = (((uint64_t)w + 31) / 32) * 4;
+        if (xstride && h > (UINT64_MAX - xo) / xstride) return WINCODEC_ERR_BADIMAGE;
         uint64_t ao = xo + xstride * h;
         bool has_alpha = false;
         for (UINT y = 0; y < h; y++) {
             uint64_t so = xo + (uint64_t)(h - 1 - y) * xstride;
-            bool in = so + xstride <= n;
+            bool in = so <= n && xstride <= n - so;
             const BYTE *src = in ? d + so : d;
             BYTE *o = dst + (size_t)y * stride;
             for (UINT x = 0; x < w; x++) {
@@ -268,7 +270,7 @@ public:
                 if (!in) { b = g = r = 0; }
                 else if (bpp <= 8) {
                     unsigned idx = bpp == 8 ? src[x] : bpp == 4 ? (src[x / 2] >> (x & 1 ? 0 : 4)) & 15 : bpp == 2 ? (src[x / 4] >> (6 - 2 * (x & 3))) & 3 : (src[x / 8] >> (7 - (x & 7))) & 1;
-                    if (idx < ncol && po + 4 * idx + 3 <= n) { b = d[po + 4 * idx]; g = d[po + 4 * idx + 1]; r = d[po + 4 * idx + 2]; }
+                    if (idx < ncol && po <= n && (uint64_t)idx * 4 + 3 <= n - po) { b = d[po + 4 * idx]; g = d[po + 4 * idx + 1]; r = d[po + 4 * idx + 2]; }
                 } else if (bpp == 16) { unsigned v = le16(src + 2 * x); b = (BYTE)((v & 31) << 3 | (v & 31) >> 2); g = (BYTE)(((v >> 5) & 31) << 3 | ((v >> 5) & 31) >> 2); r = (BYTE)(((v >> 10) & 31) << 3 | ((v >> 10) & 31) >> 2); }
                 else if (bpp == 24) { b = src[3 * x]; g = src[3 * x + 1]; r = src[3 * x + 2]; }
                 else if (bpp == 32) { b = src[4 * x]; g = src[4 * x + 1]; r = src[4 * x + 2]; a = src[4 * x + 3]; if (a) has_alpha = true; }
@@ -277,10 +279,11 @@ public:
         }
         if (!has_alpha)   /* the AND mask: set bits are transparent */
             for (UINT y = 0; y < h; y++) {
+                if (astride && (uint64_t)(h - 1 - y) > (UINT64_MAX - ao) / astride) break;
                 uint64_t ro = ao + (uint64_t)(h - 1 - y) * astride;
                 BYTE *o = dst + (size_t)y * stride;
                 for (UINT x = 0; x < w; x++) {
-                    bool t = ro + x / 8 < n && ((d[ro + x / 8] >> (7 - (x & 7))) & 1);
+                    bool t = ro < n && (uint64_t)(x / 8) < n - ro && ((d[ro + x / 8] >> (7 - (x & 7))) & 1);
                     if (t) { o[4 * x] = o[4 * x + 1] = o[4 * x + 2] = 0; o[4 * x + 3] = 0; }
                     else o[4 * x + 3] = 255;
                 }

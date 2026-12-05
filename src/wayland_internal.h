@@ -90,11 +90,12 @@ struct tt_wl_window {
     bool pending_fs, pending_max, pending_act;
     uint32_t fs_req = 0;      /* the last set_(un)fullscreen request (fs_seq), 0 none */
     int64_t fs_req_ns = 0;    /* when it was sent (CLOCK_MONOTONIC) */
-    struct gdi_buf { struct wl_buffer *b; uint32_t *px; int w, h; size_t size; bool busy, alpha; struct tt_wl_window *owner; } gdi[3];   /* GDI content (tt_wl_present_surface) */
+    struct gdi_buf { struct wl_buffer *b; uint32_t *px; int w, h; size_t size; bool busy, alpha, writing, retired; struct tt_wl_window *owner; } gdi[3];   /* GDI content (tt_wl_present_surface) */
     int gdi_last;           /* the buffer holding the latest frame, -1 none */
+    uint64_t present_seq, gdi_committed_seq;   /* serialize concurrent presents on the same window */
     uint32_t *pend;         /* a frame that came while the compositor held all three buffers: committed on the next release */
     int pend_w, pend_h;
-    bool pend_alpha;
+    bool pend_alpha, pend_composed;
     RECT pend_damage;       /* what changed since the frame committed last (pend_full: all of it) */
     bool pend_full;
     bool alpha;             /* per-pixel alpha (layered windows): ARGB8888 buffers, premultiplied like GDI's */

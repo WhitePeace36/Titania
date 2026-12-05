@@ -993,10 +993,15 @@ HWND present_window(DirectDraw *d, RECT *client)
 void present_now(DirectDraw *d, RECT r)
 {
     Surface *p = d->primary;
+    if (!p) { d->pending = {}; return; }
+    Surface *f = front_of(p);
+    /* Never blit from the primary while it is CPU-locked or has a live GetDC; keep pending damage for Unlock/ReleaseDC. */
+    if (f->locked || f->dc_out) {
+        d->pending = rect_or(d->pending, r);
+        return;
+    }
     d->pending = {};
     d->last_present = now_ns();
-    if (!p) return;
-    Surface *f = front_of(p);
     RECT client;
     HWND w = present_window(d, &client);
     if (!w || !f->st->bmp) return;
@@ -1030,6 +1035,10 @@ DWORD WINAPI flusher(void *)
                 int64_t now = now_ns();
                 for (DirectDraw *d : g_ddraws) {
                     if (rect_empty(d->pending)) continue;
+                    if (d->primary) {
+                        Surface *f = front_of(d->primary);
+                        if (f->locked || f->dc_out) continue;
+                    }
                     int64_t due = d->last_present + MIN_PRESENT_NS;
                     if (due <= now) present_now(d, d->pending);
                     else if (wait < 0 || due - now < wait) wait = due - now;
@@ -1866,6 +1875,7 @@ HRESULT SurfIface::Unlock(void *)
     if (!s->locked) return DDERR_NOTLOCKED;
     s->locked = false;
     if (!(s->lock_flags & DDLOCK_READONLY)) { s->uniq++; primary_damage(s, s->lock_rect); }
+    else if (is_primary_chain(s) && s == front_of(s) && !rect_empty(s->dd->pending)) primary_damage(s, s->dd->pending);
     return DD_OK;
 }
 HRESULT SurfIface::GetDDInterface(void **out)

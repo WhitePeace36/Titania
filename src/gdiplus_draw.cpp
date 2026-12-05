@@ -138,7 +138,6 @@ GpStatus surf_begin(GpGraphics *g, INT x0, INT y0, INT x1, INT y1, Surf &s)
         g->dib = dib; g->dibbits = (BYTE *)bits; g->dibw = w; g->dibh = h;
     }
     f.BitBlt(g->memdc, 0, 0, s.w, s.h, g->hdc, x0, y0, SRCCOPY);
-    f.GdiFlush();
     s.p = g->dibbits; s.stride = g->dibw * 4;
     /* Preserve destination alpha: 32 bpp DIBs carry premultiplied ARGB (e.g. transparent layered windows via
      * UpdateLayeredWindow with AC_SRC_ALPHA); blend() computes RGB independent of dst alpha, and non-32 bpp DCs

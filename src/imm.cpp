@@ -23,6 +23,7 @@
 #include "user.h"
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
@@ -48,6 +49,7 @@ struct CANDIDATEFORM_ { DWORD dwIndex, dwStyle; POINT ptCurrentPos; RECT rcArea;
 
 struct imc {
     uint32_t magic = IMC_MAGIC;
+    uint32_t refs = 1;   /* under imm_lock (live_imcs holds 1 until ImmDestroyContext) */
     bool open = true, composing = false;
     std::u16string comp, result;
     int cursor = 0, target_begin = -1, target_end = -1, delta = 0;
@@ -57,31 +59,71 @@ struct imc {
 };
 pthread_mutex_t imm_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 imc default_imc;
+std::unordered_set<imc *> live_imcs;     /* created IMCs not yet destroyed */
 std::unordered_map<HWND, imc *> assoc;   /* windows with another context; nullptr: no IME */
 std::vector<DWORD> disabled_threads;     /* ImmDisableIME */
 bool disabled_process;
 std::unordered_map<DWORD, HWND> ime_windows;   /* ImmGetDefaultIMEWnd per thread */
 
-imc *ctx_of(void *h) { imc *c = (imc *)h; if (c == &default_imc) return c; return c && c->magic == IMC_MAGIC ? c : nullptr; }
+struct imc_ref {
+    imc *c = nullptr;
+    imc_ref() = default;
+    explicit imc_ref(imc *p) : c(p) {}
+    imc_ref(const imc_ref &) = delete;
+    imc_ref &operator=(const imc_ref &) = delete;
+    imc_ref(imc_ref &&o) noexcept : c(o.c) { o.c = nullptr; }
+    imc_ref &operator=(imc_ref &&o) noexcept { if (this != &o) { reset(); c = o.c; o.c = nullptr; } return *this; }
+    ~imc_ref() { reset(); }
+    void reset()
+    {
+        if (!c) return;
+        imc *del = nullptr;
+        if (c != &default_imc) {
+            tt::ScopedLock l(imm_lock);
+            if (--c->refs == 0) del = c;
+        }
+        c = nullptr;
+        if (del) { tt::kill_magic(del->magic); delete del; }
+    }
+    explicit operator bool() const { return c != nullptr; }
+    imc *operator->() const { return c; }
+    imc *get() const { return c; }
+};
+
+imc_ref ctx_of(void *h)
+{
+    if (!h) return {};
+    imc *c = (imc *)h;
+    if (c == &default_imc) return imc_ref(c);
+    tt::ScopedLock l(imm_lock);
+    if (!live_imcs.count(c)) return {};
+    c->refs++;
+    return imc_ref(c);
+}
 DWORD current_tid() { return api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId")(); }
 bool thread_disabled(DWORD tid)
 {
+    tt::ScopedLock l(imm_lock);
     if (disabled_process) return true;
     for (DWORD t : disabled_threads) if (t == tid) return true;
     return false;
 }
 /* the context a window uses: its association (walking up for IACE_CHILDREN ones), else the default */
-imc *window_ctx(HWND h)
+imc_ref window_ctx(HWND h)
 {
     tt::ScopedLock l(imm_lock);
     auto it = assoc.find(h);
-    if (it != assoc.end()) return it->second;
-    return &default_imc;
+    if (it != assoc.end()) {
+        imc *c = it->second;
+        if (c && c != &default_imc) c->refs++;
+        return imc_ref(c);
+    }
+    return imc_ref(&default_imc);
 }
 LRESULT send(HWND h, UINT m, WPARAM w, LPARAM l) { return api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendMessageW")(h, m, w, l); }
 HWND focus_window() { return api<HWND (WINAPI *)(void)>("user32", "GetFocus")(); }
 /* the window a context is used by now: the focus window if it uses it */
-HWND owner_of(imc *c) { HWND f = focus_window(); return f && window_ctx(f) == c ? f : nullptr; }
+HWND owner_of(imc *c) { HWND f = focus_window(); return f && window_ctx(f).get() == c ? f : nullptr; }
 
 std::string to_acp(const std::u16string &s)
 {
@@ -108,11 +150,15 @@ int acp_len(const std::u16string &s, int chars) { return (int)to_acp(s.substr(0,
 void report_cursor(HWND h)
 {
     if (!h) return;
-    imc *c = window_ctx(h);
+    imc_ref c = window_ctx(h);
     POINT p = { 0, 0 }; int height = 16;
-    if (c && (c->cand[0].dwStyle & 0x40 /* CFS_CANDIDATEPOS */)) p = c->cand[0].ptCurrentPos;
-    else if (c && (c->cf.dwStyle & (2 /* CFS_POINT */ | 1 /* CFS_RECT */ | 0x20 /* CFS_FORCE_POSITION */))) p = c->cf.ptCurrentPos;
-    else api<BOOL (WINAPI *)(POINT *)>("user32", "GetCaretPos")(&p);
+    bool have_pos = false;
+    if (c) {
+        tt::ScopedLock l(imm_lock);
+        if (c->cand[0].dwStyle & 0x40 /* CFS_CANDIDATEPOS */) { p = c->cand[0].ptCurrentPos; have_pos = true; }
+        else if (c->cf.dwStyle & (2 /* CFS_POINT */ | 1 /* CFS_RECT */ | 0x20 /* CFS_FORCE_POSITION */)) { p = c->cf.ptCurrentPos; have_pos = true; }
+    }
+    if (!have_pos) api<BOOL (WINAPI *)(POINT *)>("user32", "GetCaretPos")(&p);
     api<BOOL (WINAPI *)(HWND, POINT *)>("user32", "ClientToScreen")(h, &p);
     tt_window *top = tt_window_get(api<HWND (WINAPI *)(HWND, UINT)>("user32", "GetAncestor")(h, 2 /* GA_ROOT */));
     if (!top) return;
@@ -124,11 +170,21 @@ void report_cursor(HWND h)
 void composition_changed(HWND h, imc *c, bool had_result)
 {
     if (!h) return;
-    if (!c->composing && (!c->comp.empty() || had_result)) { c->composing = true; send(h, WM_IME_STARTCOMPOSITION, 0, 0); }
-    if (had_result) send(h, WM_IME_COMPOSITION, c->result.empty() ? 0 : c->result[0], GCS_RESULTSTR | GCS_RESULTCLAUSE);
-    if (!c->comp.empty()) send(h, WM_IME_COMPOSITION, c->comp.back(), GCS_COMPSTR | GCS_COMPATTR | GCS_COMPCLAUSE | GCS_CURSORPOS | GCS_DELTASTART);
-    else if (c->composing && !had_result) send(h, WM_IME_COMPOSITION, 0, 0);   /* the composition went away */
-    if (c->composing && c->comp.empty()) { c->composing = false; send(h, WM_IME_ENDCOMPOSITION, 0, 0); }
+    bool start = false, send_comp = false, send_gone = false, end = false;
+    WPARAM res_ch = 0, comp_ch = 0;
+    {
+        tt::ScopedLock l(imm_lock);
+        if (!c->composing && (!c->comp.empty() || had_result)) { c->composing = true; start = true; }
+        if (had_result) res_ch = c->result.empty() ? 0 : c->result[0];
+        if (!c->comp.empty()) { send_comp = true; comp_ch = c->comp.back(); }
+        else if (c->composing && !had_result) send_gone = true;
+        if (c->composing && c->comp.empty()) { c->composing = false; end = true; }
+    }
+    if (start) send(h, WM_IME_STARTCOMPOSITION, 0, 0);
+    if (had_result) send(h, WM_IME_COMPOSITION, res_ch, GCS_RESULTSTR | GCS_RESULTCLAUSE);
+    if (send_comp) send(h, WM_IME_COMPOSITION, comp_ch, GCS_COMPSTR | GCS_COMPATTR | GCS_COMPCLAUSE | GCS_CURSORPOS | GCS_DELTASTART);
+    else if (send_gone) send(h, WM_IME_COMPOSITION, 0, 0);   /* the composition went away */
+    if (end) send(h, WM_IME_ENDCOMPOSITION, 0, 0);
 }
 /* one text-input "done": preedit (cursor range in UTF-16 units, -1 hidden), commit, deletions */
 struct ime_event { HWND target; std::u16string preedit, commit; int cbegin, cend; unsigned del_before, del_after; };
@@ -147,19 +203,24 @@ void apply(void *p)
             e->del_before = e->del_after = 0;
             if (tt_post_ime_keys_then_call(h, b, d, apply, e)) return;
         }
-        imc *c = thread_disabled(current_tid()) ? nullptr : window_ctx(h);
-        if (!c || !c->open) {   /* no IME here: committed text arrives as characters */
-            for (char16_t ch : e->commit) { WCHAR c = ch; tt_post_chars(h, 0x0102 /* WM_CHAR */, &c, 1, 1); }   /* an ANSI window: its ANSI bytes (bug: UTF-16 codes) */
+        imc_ref c = thread_disabled(current_tid()) ? imc_ref() : window_ctx(h);
+        bool open = false;
+        if (c) { tt::ScopedLock l(imm_lock); open = c->open; }
+        if (!c || !open) {   /* no IME here: committed text arrives as characters */
+            for (char16_t ch : e->commit) { WCHAR wc = ch; tt_post_chars(h, 0x0102 /* WM_CHAR */, &wc, 1, 1); }   /* an ANSI window: its ANSI bytes (bug: UTF-16 codes) */
         } else {
             bool had_result = !e->commit.empty();
-            if (had_result) c->result = e->commit;
-            size_t old = c->comp.size();
-            c->comp = e->preedit;
-            size_t common = 0; while (common < old && common < c->comp.size()) common++;
-            c->delta = (int)common;
-            c->cursor = e->cbegin >= 0 ? e->cbegin : (int)c->comp.size();
-            c->target_begin = e->cbegin; c->target_end = e->cend;
-            composition_changed(h, c, had_result);
+            {
+                tt::ScopedLock l(imm_lock);
+                if (had_result) c->result = e->commit;
+                size_t old = c->comp.size();
+                c->comp = e->preedit;
+                size_t common = 0; while (common < old && common < c->comp.size()) common++;
+                c->delta = (int)common;
+                c->cursor = e->cbegin >= 0 ? e->cbegin : (int)c->comp.size();
+                c->target_begin = e->cbegin; c->target_end = e->cend;
+            }
+            composition_changed(h, c.get(), had_result);
         }
     }
     delete e;
@@ -181,9 +242,11 @@ void tt_imm_on_text_input(const char16_t *preedit, int cbegin, int cend, const c
 void tt_imm_focus_changed(HWND old_focus, HWND new_focus)
 {
     if (old_focus && tt_window_get(old_focus) && window_ctx(old_focus)) send(old_focus, WM_IME_SETCONTEXT, FALSE, (LPARAM)ISC_SHOWUIALL);
-    imc *c = new_focus ? window_ctx(new_focus) : nullptr;
+    imc_ref c = new_focus ? window_ctx(new_focus) : imc_ref();
+    bool open = false;
+    if (c) { tt::ScopedLock l(imm_lock); open = c->open; }
     tt_window *top = new_focus ? tt_window_get(api<HWND (WINAPI *)(HWND, UINT)>("user32", "GetAncestor")(new_focus, 2)) : nullptr;
-    if (top) tt_wl_text_input_enable(top->wl, c && c->open && !thread_disabled(current_tid()));
+    if (top) tt_wl_text_input_enable(top->wl, c && open && !thread_disabled(current_tid()));
     if (c) { send(new_focus, WM_IME_SETCONTEXT, TRUE, (LPARAM)ISC_SHOWUIALL); report_cursor(new_focus); }
 }
 
@@ -191,36 +254,52 @@ static WINAPI void *tt_ImmGetContext(HWND h)
 {
     if (!tt_window_get(h)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return nullptr; }
     if (thread_disabled(current_tid())) return nullptr;
-    return window_ctx(h);
+    return window_ctx(h).get();
 }
-static WINAPI BOOL tt_ImmReleaseContext(HWND h, void *himc) { (void)h; return ctx_of(himc) != nullptr; }
-static WINAPI void *tt_ImmCreateContext(void) { return new imc(); }
+static WINAPI BOOL tt_ImmReleaseContext(HWND h, void *himc) { (void)h; return (bool)ctx_of(himc); }
+static WINAPI void *tt_ImmCreateContext(void)
+{
+    imc *c = new imc();
+    tt::ScopedLock l(imm_lock);
+    live_imcs.insert(c);
+    return c;
+}
 static WINAPI BOOL tt_ImmDestroyContext(void *himc)
 {
-    imc *c = ctx_of(himc);
-    if (!c || c == &default_imc) { tt_set_last_error(87); return FALSE; }
+    imc *c = (imc *)himc;
+    imc *del = nullptr;
     {
         tt::ScopedLock l(imm_lock);
+        if (!c || c == &default_imc || !live_imcs.erase(c)) { tt_set_last_error(87); return FALSE; }
         for (auto &a : assoc) if (a.second == c) a.second = &default_imc;
+        if (--c->refs == 0) del = c;
     }
-    tt::kill_magic(c->magic); delete c;
+    if (del) { tt::kill_magic(del->magic); delete del; }
     return TRUE;
 }
 static WINAPI void *tt_ImmAssociateContext(HWND h, void *himc)
 {
     if (!tt_window_get(h)) { tt_set_last_error(1400); return nullptr; }
-    imc *c = himc ? ctx_of(himc) : nullptr;
-    if (himc && !c) { tt_set_last_error(87); return nullptr; }
-    imc *old = window_ctx(h);
-    { tt::ScopedLock l(imm_lock); assoc[h] = c; }
+    imc *old = nullptr;
+    {
+        tt::ScopedLock l(imm_lock);
+        imc *c = nullptr;
+        if (himc) {
+            imc *p = (imc *)himc;
+            if (p != &default_imc && !live_imcs.count(p)) { tt_set_last_error(87); return nullptr; }
+            c = p;
+        }
+        auto it = assoc.find(h);
+        old = it != assoc.end() ? it->second : &default_imc;
+        assoc[h] = c;
+    }
     if (h == focus_window()) tt_imm_focus_changed(nullptr, h);
     return old;
 }
 static WINAPI BOOL tt_ImmAssociateContextEx(HWND h, void *himc, DWORD flags)
 {
     if (!tt_window_get(h)) { tt_set_last_error(1400); return FALSE; }
-    imc *c = himc ? ctx_of(himc) : nullptr;
-    if (himc && !c && !(flags & IACE_DEFAULT)) { tt_set_last_error(87); return FALSE; }
+    if (himc && !(flags & IACE_DEFAULT) && !ctx_of(himc)) { tt_set_last_error(87); return FALSE; }
     std::vector<HWND> targets = { h };
     if (flags & IACE_CHILDREN) {   /* every descendant too */
         typedef HWND (WINAPI *gw_t)(HWND, UINT); gw_t gw = api<gw_t>("user32", "GetWindow");
@@ -229,6 +308,12 @@ static WINAPI BOOL tt_ImmAssociateContextEx(HWND h, void *himc, DWORD flags)
     }
     {
         tt::ScopedLock l(imm_lock);
+        imc *c = nullptr;
+        if (himc && !(flags & IACE_DEFAULT)) {
+            imc *p = (imc *)himc;
+            if (p != &default_imc && !live_imcs.count(p)) { tt_set_last_error(87); return FALSE; }
+            c = p;
+        }
         for (HWND t : targets) {
             if (flags & IACE_DEFAULT) assoc.erase(t);
             else if ((flags & IACE_IGNORENOCONTEXT) && assoc.count(t) && !assoc[t]) continue;
@@ -251,37 +336,51 @@ static WINAPI BOOL tt_ImmDisableIME(DWORD tid)
  * Windows answers once TSF is off. */
 static WINAPI BOOL tt_ImmDisableTextFrameService(DWORD tid) { (void)tid; return TRUE; }
 static WINAPI BOOL tt_ImmIsIME(void *hkl) { (void)hkl; return tt_wl_text_input_available(); }
-static WINAPI BOOL tt_ImmGetOpenStatus(void *himc) { imc *c = ctx_of(himc); return c && c->open; }
+static WINAPI BOOL tt_ImmGetOpenStatus(void *himc) { imc_ref c = ctx_of(himc); if (!c) return FALSE; tt::ScopedLock l(imm_lock); return c->open; }
 static WINAPI BOOL tt_ImmSetOpenStatus(void *himc, BOOL open)
 {
-    imc *c = ctx_of(himc);
+    imc_ref c = ctx_of(himc);
     if (!c) { tt_set_last_error(87); return FALSE; }
-    if (c->open == (open != 0)) return TRUE;
-    c->open = open != 0;
-    HWND h = owner_of(c);
+    bool was_composing = false;
+    {
+        tt::ScopedLock l(imm_lock);
+        if (c->open == (open != 0)) return TRUE;
+        c->open = open != 0;
+        if (!c->open && c->composing) { c->comp.clear(); was_composing = true; }
+    }
+    HWND h = owner_of(c.get());
     if (h) {
-        if (!c->open && c->composing) { c->comp.clear(); composition_changed(h, c, false); }
+        if (was_composing) composition_changed(h, c.get(), false);
         send(h, WM_IME_NOTIFY, IMN_SETOPENSTATUS, 0);
         tt_window *top = tt_window_get(api<HWND (WINAPI *)(HWND, UINT)>("user32", "GetAncestor")(h, 2));
-        if (top) tt_wl_text_input_enable(top->wl, c->open);
+        if (top) {
+            bool cur_open;
+            { tt::ScopedLock l(imm_lock); cur_open = c->open; }
+            tt_wl_text_input_enable(top->wl, cur_open);
+        }
     }
     return TRUE;
 }
 static WINAPI BOOL tt_ImmGetConversionStatus(void *himc, DWORD *conv, DWORD *sent)
 {
-    imc *c = ctx_of(himc);
+    imc_ref c = ctx_of(himc);
     if (!c) return FALSE;
+    tt::ScopedLock l(imm_lock);
     if (conv) *conv = c->conversion;
     if (sent) *sent = c->sentence;
     return TRUE;
 }
 static WINAPI BOOL tt_ImmSetConversionStatus(void *himc, DWORD conv, DWORD sent)
 {
-    imc *c = ctx_of(himc);
+    imc_ref c = ctx_of(himc);
     if (!c) return FALSE;
-    bool changed = c->conversion != conv || c->sentence != sent;
-    c->conversion = conv; c->sentence = sent;
-    HWND h = owner_of(c);
+    bool changed;
+    {
+        tt::ScopedLock l(imm_lock);
+        changed = c->conversion != conv || c->sentence != sent;
+        c->conversion = conv; c->sentence = sent;
+    }
+    HWND h = owner_of(c.get());
     if (h && changed) send(h, WM_IME_NOTIFY, IMN_SETCONVERSIONMODE, 0);
     return TRUE;
 }
@@ -290,30 +389,37 @@ static WINAPI BOOL tt_ImmSetConversionStatus(void *himc, DWORD conv, DWORD sent)
  * ANSI), clauses DWORD offsets */
 static LONG get_comp(void *himc, DWORD index, void *buf, DWORD len, bool ansi)
 {
-    imc *c = ctx_of(himc);
+    imc_ref c = ctx_of(himc);
     if (!c) return 0;
+    std::u16string comp, result;
+    int cursor = 0, target_begin = -1, target_end = -1, delta = 0;
+    {
+        tt::ScopedLock l(imm_lock);
+        comp = c->comp; result = c->result;
+        cursor = c->cursor; target_begin = c->target_begin; target_end = c->target_end; delta = c->delta;
+    }
     std::string bytes;
     switch (index) {
     case GCS_COMPSTR: case GCS_COMPREADSTR:
-        bytes = ansi ? to_acp(c->comp) : std::string((const char *)c->comp.data(), c->comp.size() * 2); break;
+        bytes = ansi ? to_acp(comp) : std::string((const char *)comp.data(), comp.size() * 2); break;
     case GCS_RESULTSTR: case GCS_RESULTREADSTR:
-        bytes = ansi ? to_acp(c->result) : std::string((const char *)c->result.data(), c->result.size() * 2); break;
+        bytes = ansi ? to_acp(result) : std::string((const char *)result.data(), result.size() * 2); break;
     case GCS_COMPATTR: case GCS_COMPREADATTR:
-        for (size_t i = 0; i < c->comp.size(); i++) {
-            BYTE a = ((int)i >= c->target_begin && (int)i < c->target_end) ? ATTR_TARGET_CONVERTED : ATTR_INPUT;
-            int n = ansi ? (int)to_acp(c->comp.substr(i, 1)).size() : 1;
+        for (size_t i = 0; i < comp.size(); i++) {
+            BYTE a = ((int)i >= target_begin && (int)i < target_end) ? ATTR_TARGET_CONVERTED : ATTR_INPUT;
+            int n = ansi ? (int)to_acp(comp.substr(i, 1)).size() : 1;
             bytes.append((size_t)n, (char)a);
         }
         break;
     case GCS_COMPCLAUSE: case GCS_COMPREADCLAUSE: case GCS_RESULTCLAUSE: case GCS_RESULTREADCLAUSE: {
-        const std::u16string &s = (index == GCS_RESULTCLAUSE || index == GCS_RESULTREADCLAUSE) ? c->result : c->comp;
+        const std::u16string &s = (index == GCS_RESULTCLAUSE || index == GCS_RESULTREADCLAUSE) ? result : comp;
         if (s.empty()) break;
         DWORD cl[2] = { 0, ansi ? (DWORD)to_acp(s).size() : (DWORD)s.size() };
         bytes.assign((const char *)cl, sizeof cl);
         break;
     }
-    case GCS_CURSORPOS: return ansi ? acp_len(c->comp, c->cursor) : c->cursor;
-    case GCS_DELTASTART: return ansi ? acp_len(c->comp, c->delta) : c->delta;
+    case GCS_CURSORPOS: return ansi ? acp_len(comp, cursor) : cursor;
+    case GCS_DELTASTART: return ansi ? acp_len(comp, delta) : delta;
     default: return IMM_ERROR_GENERAL;
     }
     if (!buf || !len) return (LONG)bytes.size();
@@ -325,13 +431,16 @@ static WINAPI LONG tt_ImmGetCompositionStringW(void *himc, DWORD index, void *bu
 static WINAPI LONG tt_ImmGetCompositionStringA(void *himc, DWORD index, void *buf, DWORD len) { return get_comp(himc, index, buf, len, true); }
 static BOOL set_comp(void *himc, DWORD index, const void *comp, DWORD clen, bool ansi)
 {
-    imc *c = ctx_of(himc);
+    imc_ref c = ctx_of(himc);
     if (!c || index != SCS_SETSTR) { tt_set_last_error(87); return FALSE; }
     std::u16string s;
     if (comp) s = ansi ? from_acp((const char *)comp, (int)clen) : std::u16string((const char16_t *)comp, clen / 2);
     while (!s.empty() && !s.back()) s.pop_back();
-    c->comp = s; c->cursor = (int)s.size(); c->target_begin = c->target_end = -1; c->delta = 0;
-    composition_changed(owner_of(c), c, false);
+    {
+        tt::ScopedLock l(imm_lock);
+        c->comp = s; c->cursor = (int)s.size(); c->target_begin = c->target_end = -1; c->delta = 0;
+    }
+    composition_changed(owner_of(c.get()), c.get(), false);
     return TRUE;
 }
 static WINAPI BOOL tt_ImmSetCompositionStringW(void *himc, DWORD index, const void *comp, DWORD clen, const void *read, DWORD rlen) { (void)read; (void)rlen; return set_comp(himc, index, comp, clen, false); }
@@ -340,53 +449,64 @@ static WINAPI BOOL tt_ImmSetCompositionStringA(void *himc, DWORD index, const vo
 static WINAPI BOOL tt_ImmNotifyIME(void *himc, DWORD action, DWORD index, DWORD value)
 {
     (void)value;
-    imc *c = ctx_of(himc);
+    imc_ref c = ctx_of(himc);
     if (!c) return FALSE;
     if (action != NI_COMPOSITIONSTR) return action == 0x10 /* NI_OPENCANDIDATE */ || action == 0x11 || action == 0x12 || action == 0x13 ? TRUE : FALSE;
-    HWND h = owner_of(c);
+    HWND h = owner_of(c.get());
+    bool had_result = false;
     switch (index) {
-    case CPS_COMPLETE:
+    case CPS_COMPLETE: {
+        tt::ScopedLock l(imm_lock);
         if (c->comp.empty()) return FALSE;
         c->result = c->comp; c->comp.clear(); c->cursor = 0;
-        composition_changed(h, c, true);
+        had_result = true;
         break;
-    case CPS_CANCEL:
+    }
+    case CPS_CANCEL: {
+        tt::ScopedLock l(imm_lock);
         if (c->comp.empty()) return FALSE;
         c->comp.clear(); c->cursor = 0;
-        composition_changed(h, c, false);
         break;
+    }
     case CPS_CONVERT: case CPS_REVERT: return FALSE;   /* the input method converts, not the program */
     default: return FALSE;
     }
+    composition_changed(h, c.get(), had_result);
     if (h) {   /* the input method starts over too */
         tt_window *top = tt_window_get(api<HWND (WINAPI *)(HWND, UINT)>("user32", "GetAncestor")(h, 2));
-        if (top) { tt_wl_text_input_enable(top->wl, false); tt_wl_text_input_enable(top->wl, c->open); }
+        if (top) {
+            bool cur_open;
+            { tt::ScopedLock l(imm_lock); cur_open = c->open; }
+            tt_wl_text_input_enable(top->wl, false); tt_wl_text_input_enable(top->wl, cur_open);
+        }
     }
     return TRUE;
 }
 static WINAPI BOOL tt_ImmSetCompositionWindow(void *himc, const COMPOSITIONFORM_ *cf)
 {
-    imc *c = ctx_of(himc);
+    imc_ref c = ctx_of(himc);
     if (!c || !cf) { tt_set_last_error(87); return FALSE; }
-    c->cf = *cf;
-    HWND h = owner_of(c);
+    { tt::ScopedLock l(imm_lock); c->cf = *cf; }
+    HWND h = owner_of(c.get());
     if (h) { send(h, WM_IME_NOTIFY, IMN_SETCOMPOSITIONWINDOW, 0); report_cursor(h); }
     return TRUE;
 }
-static WINAPI BOOL tt_ImmGetCompositionWindow(void *himc, COMPOSITIONFORM_ *cf) { imc *c = ctx_of(himc); if (!c || !cf) return FALSE; *cf = c->cf; return TRUE; }
+static WINAPI BOOL tt_ImmGetCompositionWindow(void *himc, COMPOSITIONFORM_ *cf) { imc_ref c = ctx_of(himc); if (!c || !cf) return FALSE; tt::ScopedLock l(imm_lock); *cf = c->cf; return TRUE; }
 static WINAPI BOOL tt_ImmSetCandidateWindow(void *himc, const CANDIDATEFORM_ *cand)
 {
-    imc *c = ctx_of(himc);
+    imc_ref c = ctx_of(himc);
     if (!c || !cand || cand->dwIndex > 3) { tt_set_last_error(87); return FALSE; }
-    c->cand[cand->dwIndex] = *cand;
-    HWND h = owner_of(c);
+    { tt::ScopedLock l(imm_lock); c->cand[cand->dwIndex] = *cand; }
+    HWND h = owner_of(c.get());
     if (h) { send(h, WM_IME_NOTIFY, IMN_SETCANDIDATEPOS, (LPARAM)(1u << cand->dwIndex)); report_cursor(h); }
     return TRUE;
 }
 static WINAPI BOOL tt_ImmGetCandidateWindow(void *himc, DWORD index, CANDIDATEFORM_ *cand)
 {
-    imc *c = ctx_of(himc);
-    if (!c || !cand || index > 3 || !c->cand[index].dwStyle) return FALSE;
+    imc_ref c = ctx_of(himc);
+    if (!c || !cand || index > 3) return FALSE;
+    tt::ScopedLock l(imm_lock);
+    if (!c->cand[index].dwStyle) return FALSE;
     *cand = c->cand[index];
     return TRUE;
 }

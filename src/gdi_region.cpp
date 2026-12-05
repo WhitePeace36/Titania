@@ -1,5 +1,6 @@
 /* gdi_region.cpp: the scanline rasteriser, regions, clipping, window surfaces and window DCs (split from gdi.cpp) */
 #include "gdi_internal.h"
+#include <memory>
 
 /* ------------------------------------------------------------------ the scanline rasteriser */
 
@@ -415,7 +416,14 @@ static WINAPI BOOL tt_RectVisible(HDC h, const RECT *lr)
 /* ------------------------------------------------------------------ window surfaces and window DCs */
 
 namespace tt_gdi {
-struct surface_entry { HWND top; gdi_bitmap *bmp; RECT pending; bool has_pending; uint64_t since; };   /* damage not presented yet, since when */
+struct surface_entry {
+    HWND top;
+    gdi_bitmap *bmp;
+    std::shared_ptr<uint8_t> backing;   /* owns bmp->mem so presents run outside gdi_lock */
+    RECT pending;
+    bool has_pending;
+    uint64_t since;
+};   /* damage not presented yet, since when */
 std::vector<surface_entry> surfaces;
 std::vector<std::pair<HWND, HDC>> own_dcs;   /* CS_OWNDC / CS_CLASSDC windows keep their DC */
 }
@@ -450,7 +458,7 @@ gdi_bitmap *gdi_window_surface(tt_window *top, bool create)
             uint8_t *m = bitmap_size(cw, ch, 32, &stride, &n) ? (uint8_t *)calloc(1, n) : nullptr;
             if (!m) return b;   /* too big: keep the old surface (drawing is clipped to it) */
             for (int y = 0; y < std::min(ch, b->h); y++) memcpy(m + (long)y * stride, b->top + (long)y * b->pitch, (size_t)std::min(cw, b->w) * 4);
-            free(b->mem);
+            e.backing.reset(m, free);
             b->mem = b->top = m; b->w = cw; b->h = ch; b->stride = b->pitch = stride;
         }
         return b;
@@ -458,10 +466,11 @@ gdi_bitmap *gdi_window_surface(tt_window *top, bool create)
     if (!create) return nullptr;
     gdi_bitmap *b = new_bitmap(cw, ch, 32);
     if (!b) b = new_bitmap(1, 1, 32);   /* a window too big for a surface: drawing is clipped away */
-    b->window_surface = true; b->stock = true;
+    b->window_surface = true; b->stock = true; b->owned = false;
+    std::shared_ptr<uint8_t> bk(b->mem, free);
     uint32_t *px = (uint32_t *)b->top;
     for (long i = 0; i < (long)b->w * b->h; i++) px[i] = 0xFFFFFF;   /* a new window is white until painted (the 1x1 fallback too: review 87 R1) */
-    surfaces.push_back({ top->hwnd, b, {}, false, 0 });
+    surfaces.push_back({ top->hwnd, b, std::move(bk), {}, false, 0 });
     return b;
 }
 void gdi_window_destroyed(tt_window *w);
@@ -475,7 +484,7 @@ void gdi_window_destroyed(tt_window *w)
          * on (bug: it kept the freed surface; GetClipBox read it, tests/repaint.c's update race under make asan) */
         for (gdi_obj *o : table)
             if (o && o->type == G_DC && static_cast<gdi_dc *>(o)->surface == surfaces[i].bmp) static_cast<gdi_dc *>(o)->surface = default_bitmap;
-        free(surfaces[i].bmp->mem); delete surfaces[i].bmp; surfaces.erase(surfaces.begin() + (long)i); break;
+        delete surfaces[i].bmp; surfaces.erase(surfaces.begin() + (long)i); break;
     }
 }
 /* point a window DC at the window's place in its toplevel's surface, clipped as Windows clips it:
@@ -528,21 +537,38 @@ static bool place_window_dc(gdi_dc *dc, DWORD flags)
  * they paint again. A batch that runs longer than a frame presents anyway. */
 static __thread int defer_depth;
 static uint64_t mono_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000; }
-static void flush_surface(surface_entry &e)
+struct pending_present {
+    HWND hwnd;
+    struct tt_wl_window *wl;
+    std::shared_ptr<uint8_t> backing;
+    const uint32_t *px;
+    int w, h;
+    long pitch;
+    RECT damage;
+    bool has_damage;
+};
+static void collect_surface_locked(surface_entry &e, std::vector<pending_present> &out)
 {
     if (!e.has_pending) return;
     e.has_pending = false;
     tt_window *top = tt_window_get(e.top);
     if (!top) return;
     gdi_bitmap *b = e.bmp;
-    if (!top->wl) {   /* a child of another process's window: its frames go there (xembed.cpp) */
-        tt_xembed_present(top->hwnd, (const uint32_t *)b->top, b->w, b->h, b->pitch / 4, &e.pending);
-        return;
-    }
-    if (tt_debug > 1) TT_TRACE("present %p %dx%d dirty %ld,%ld-%ld,%ld\n", top->hwnd, b->w, b->h, (long)e.pending.left, (long)e.pending.top, (long)e.pending.right, (long)e.pending.bottom);
-    tt_wl_present_surface(top->wl, (const uint32_t *)b->top, b->w, b->h, b->pitch / 4, &e.pending);
+    out.push_back({ top->hwnd, top->wl, e.backing, (const uint32_t *)b->top, b->w, b->h, b->pitch / 4, e.pending, true });
 }
-static void present(gdi_dc *dc)
+static void dispatch_presents(const std::vector<pending_present> &jobs)
+{
+    for (const pending_present &j : jobs) {
+        const RECT *dmg = j.has_damage ? &j.damage : NULL;
+        if (!j.wl) {   /* a child of another process's window: its frames go there (xembed.cpp) */
+            tt_xembed_present(j.hwnd, j.px, j.w, j.h, j.pitch, dmg);
+            continue;
+        }
+        if (tt_debug > 1 && dmg) TT_TRACE("present %p %dx%d dirty %ld,%ld-%ld,%ld\n", j.hwnd, j.w, j.h, (long)dmg->left, (long)dmg->top, (long)dmg->right, (long)dmg->bottom);
+        tt_wl_present_surface(j.wl, j.px, j.w, j.h, j.pitch, dmg);
+    }
+}
+static void collect_present_locked(gdi_dc *dc, std::vector<pending_present> &out)
 {
     if (!dc->has_dirty || !dc->surface || !dc->surface->window_surface) return;
     dc->has_dirty = false;
@@ -554,21 +580,35 @@ static void present(gdi_dc *dc)
             e.pending.right = std::max(e.pending.right, dc->dirty.right); e.pending.bottom = std::max(e.pending.bottom, dc->dirty.bottom);
         }
         if (defer_depth > 0 && mono_ms() - e.since < 16) return;
-        flush_surface(e);
+        collect_surface_locked(e, out);
         return;
     }
 }
 /* xembed.cpp (a native thread): a buffer came back to an embedded child with frames still pending */
 void tt_gdi_embed_reflush(HWND e)
 {
-    gdi_guard g;
-    for (surface_entry &x : surfaces)
-        if (x.top == e) { gdi_bitmap *b = x.bmp; tt_xembed_present(e, (const uint32_t *)b->top, b->w, b->h, b->pitch / 4, NULL); return; }
+    pending_present job = {};
+    bool found = false;
+    {
+        gdi_guard g;
+        for (surface_entry &x : surfaces)
+            if (x.top == e) {
+                gdi_bitmap *b = x.bmp;
+                job = { e, NULL, x.backing, (const uint32_t *)b->top, b->w, b->h, b->pitch / 4, {}, false };
+                found = true;
+                break;
+            }
+    }
+    if (found) tt_xembed_present(job.hwnd, job.px, job.w, job.h, job.pitch, NULL);
 }
 void tt_gdi_flush(void)
 {
-    gdi_guard g;
-    for (surface_entry &e : surfaces) flush_surface(e);
+    std::vector<pending_present> jobs;
+    {
+        gdi_guard g;
+        for (surface_entry &e : surfaces) collect_surface_locked(e, jobs);
+    }
+    dispatch_presents(jobs);
 }
 void tt_gdi_defer(bool on)
 {
@@ -622,14 +662,22 @@ static WINAPI HDC tt_GetDCEx(HWND h, HGDIOBJ clip, DWORD flags)
 static WINAPI int tt_ReleaseDC(HWND hwnd, HDC h)
 {
     (void)hwnd;
-    gdi_guard g;
-    gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return 0;
-    present(dc);
-    if (dc->kind != 1 && dc->kind != 2) return 0;   /* memory DCs are deleted with DeleteDC */
-    for (auto &e : own_dcs) if (e.second == h) { place_window_dc(dc, DCX_USESTYLE_); return 1; }   /* EndPaint's clip ends with it */
-    dc_free(dc);
-    return 1;
+    std::vector<pending_present> jobs;
+    int ret = 0;
+    {
+        gdi_guard g;
+        gdi_dc *dc = gdi_get_dc(h);
+        if (!dc) return 0;
+        collect_present_locked(dc, jobs);
+        if (dc->kind == 1 || dc->kind == 2) {   /* memory DCs are deleted with DeleteDC */
+            bool is_own = false;
+            for (auto &e : own_dcs) if (e.second == h) { place_window_dc(dc, DCX_USESTYLE_); is_own = true; break; }   /* EndPaint's clip ends with it */
+            if (!is_own) dc_free(dc);
+            ret = 1;
+        }
+    }
+    dispatch_presents(jobs);
+    return ret;
 }
 HWND tt_gdi_dc_window(HDC h);
 HWND tt_gdi_dc_window(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc && dc->kind == 1 ? dc->hwnd : nullptr; }   /* opengl.cpp */
@@ -687,8 +735,12 @@ static WINAPI BOOL tt_EndPaint(HWND h, const PAINTSTRUCT_ *ps)
 }
 static WINAPI BOOL tt_GdiFlush(void)
 {
-    gdi_guard g;
-    for (gdi_obj *o : table) if (o && o->type == G_DC) { gdi_dc *dc = static_cast<gdi_dc *>(o); if (dc->kind == 1) present(dc); }
+    std::vector<pending_present> jobs;
+    {
+        gdi_guard g;
+        for (gdi_obj *o : table) if (o && o->type == G_DC) { gdi_dc *dc = static_cast<gdi_dc *>(o); if (dc->kind == 1) collect_present_locked(dc, jobs); }
+    }
+    dispatch_presents(jobs);
     return TRUE;
 }
 static WINAPI DWORD tt_GdiSetBatchLimit(DWORD n) { (void)n; return 1; }
