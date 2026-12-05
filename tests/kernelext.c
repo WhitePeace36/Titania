@@ -3494,9 +3494,15 @@ static void test_set_env_strings(void)
     SetLastError(0xdeadbeef);
     CHECK(!GetEnvironmentVariableW(L"TTXSAVE", v, 64) && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
     CHECK(env_block_count() == 5);
-    /* empty, through kernelbase's export */
+    /* empty, through kernelbase's export: both W and A blocks must be double-NUL terminated */
     static WCHAR empty[] = L"\0";
     CHECK(ses_kb(empty) && env_block_count() == 0);
+    WCHAR *ew = GetEnvironmentStringsW();
+    CHECK(ew && ew[0] == 0 && ew[1] == 0);
+    if (ew) FreeEnvironmentStringsW(ew);
+    char *ea = GetEnvironmentStringsA();
+    CHECK(ea && ea[0] == 0 && ea[1] == 0);
+    if (ea) FreeEnvironmentStringsA(ea);
     CHECK(SetEnvironmentVariableW(L"TTA", L"x") && env_block_count() == 1);
     /* back */
     CHECK(ses(copy));

@@ -1141,7 +1141,7 @@ static LPSTR env_block_u8(void);
 static WINAPI LPSTR tt_GetEnvironmentStringsA(void)
 {
     char *u = env_block_u8();
-    if (tt_cp_is_utf8(tt_acp)) return u;
+    if (!u || tt_cp_is_utf8(tt_acp)) return u;
     size_t len = 0; while (u[len] || u[len + 1]) len++;
     len += 2;
     int wl = tt_mb_to_utf16(65001, u, (int)len, NULL, 0);   /* the whole double-NUL block */
@@ -1154,21 +1154,27 @@ static WINAPI LPSTR tt_GetEnvironmentStringsA(void)
 static LPSTR env_block_u8(void)
 {
     pthread_mutex_lock(&tt_env_lock);
-    size_t len = 1; for (int i = 0; i < tt_env_n; i++) len += strlen(tt_env[i]) + 1;
+    /* an empty environment block is still double-NUL terminated ("\0\0") */
+    size_t len = tt_env_n ? 1 : 2;
+    for (int i = 0; i < tt_env_n; i++) len += strlen(tt_env[i]) + 1;
     char *b = ((char*)malloc(len)), *p = b;
-    for (int i = 0; i < tt_env_n; i++) { size_t l = strlen(tt_env[i]) + 1; memcpy(p, tt_env[i], l); p += l; }
-    *p = 0;
+    if (b) {
+        for (int i = 0; i < tt_env_n; i++) { size_t l = strlen(tt_env[i]) + 1; memcpy(p, tt_env[i], l); p += l; }
+        *p++ = 0;
+        if (!tt_env_n) *p = 0;
+    }
     pthread_mutex_unlock(&tt_env_lock);
     return b;
 }
 static WINAPI LPWSTR tt_GetEnvironmentStringsW(void)
 {
     char *a = env_block_u8();
+    if (!a) return NULL;
     size_t len = 0; while (a[len] || a[len + 1]) len++;
     len += 2;
     int n = tt_utf8_to_utf16(a, (int)len, NULL, 0);
     WCHAR *w = ((WCHAR*)malloc((n + 1) * 2));
-    tt_utf8_to_utf16(a, (int)len, w, n);
+    if (w) tt_utf8_to_utf16(a, (int)len, w, n);
     free(a);
     return w;
 }
