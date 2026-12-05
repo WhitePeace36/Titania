@@ -1702,6 +1702,7 @@ run "msi patches (transforms: MsiDatabaseApplyTransform, TRANSFORMS; .msp: PATCH
 run "msi: the builtin msiexec runs elevated with TITANIA_UAC=1 (its custom actions)" "MSI MSIEXEC UAC OK" env TITANIA_STRICT=1 TITANIA_UAC=1 ../titania msi.exe msiexecuac
 par_group ""
 run "storage (structured storage: compound files v3/v4, IStorage/IStream, transactions, share modes, ILockBytes, damaged files; property sets; OLE persistence; monikers)" "STORAGE OK" env TITANIA_STRICT=1 ../titania storage.exe
+run "propsys (PSCreateMemoryPropertyStore, InitPropVariantFrom*, VariantCompare, PropVariantCompareEx, PSGetPropertyKeyFromName, PSStringFromPropertyKey, PropVariantTo*)" "PROPSYS OK" env TITANIA_STRICT=1 ../titania propsys.exe
 par_group msi
 #@ wixl
 if want wixl; then

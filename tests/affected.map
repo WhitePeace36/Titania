@@ -161,3 +161,4 @@ src/ddraw.cpp           ^ddraw|DirectDraw|^d7vk
 src/pace.cpp            ^pace|^gdiwl|GDI pixels|layered|^repaint|^windows shown|^dwm
 src/fingerprint.*       ^(fingerprint|compat|ntdll|registry|security|files|rtl|iphlpapi|kernelext)
 src/diskdev.cpp         ^(fingerprint|files|ntdll)
+src/propsys.cpp         ^(propsys|mfplat)
