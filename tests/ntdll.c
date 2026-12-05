@@ -4421,6 +4421,95 @@ static void test_known_dlls(void)
     if (dir) CloseHandle(dir);
 }
 
+static void test_object_types_info(void)
+{
+    typedef struct {
+        USTR TypeName;
+        ULONG TotalNumberOfObjects;
+        ULONG TotalNumberOfHandles;
+        ULONG TotalPagedPoolUsage;
+        ULONG TotalNonPagedPoolUsage;
+        ULONG TotalNamePoolUsage;
+        ULONG TotalHandleTableUsage;
+        ULONG HighWaterNumberOfObjects;
+        ULONG HighWaterNumberOfHandles;
+        ULONG HighWaterPagedPoolUsage;
+        ULONG HighWaterNonPagedPoolUsage;
+        ULONG HighWaterNamePoolUsage;
+        ULONG HighWaterHandleTableUsage;
+        ULONG InvalidAttributes;
+        GENERIC_MAPPING GenericMapping;
+        ULONG ValidAccessMask;
+        BOOLEAN SecurityRequired;
+        BOOLEAN MaintainHandleCount;
+        UCHAR TypeIndex;
+        CHAR ReservedByte;
+        ULONG PoolType;
+        ULONG DefaultPagedPoolCharge;
+        ULONG DefaultNonPagedPoolCharge;
+    } OTI_;
+    _Static_assert(sizeof(OTI_) == (sizeof(void *) == 8 ? 104 : 96), "OBJECT_TYPE_INFORMATION size");
+
+    /* 1. Too-small / NULL buffer -> STATUS_INFO_LENGTH_MISMATCH + required length */
+    ULONG need = 0;
+    CHECK(NtQueryObject(NULL, 3 /* ObjectTypesInformation */, NULL, 0, &need) == ST_INFO_LENGTH_MISMATCH);
+    CHECK(need > sizeof(ULONG) + sizeof(OTI_));
+
+    unsigned char tiny[64];
+    memset(tiny, 0xCC, sizeof tiny);
+    ULONG need2 = 0;
+    CHECK(NtQueryObject(NULL, 3, tiny, sizeof tiny, &need2) == ST_INFO_LENGTH_MISMATCH);
+    CHECK(need2 == need);
+    ULONG tiny_cnt = 0;
+    memcpy(&tiny_cnt, tiny, sizeof tiny_cnt);
+    CHECK(tiny_cnt > 0 && tiny_cnt < 100);
+
+    /* 2. Valid buffer: create a live Event handle first so Event count >= 1 */
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(ev != NULL);
+
+    unsigned char *buf = (unsigned char *)calloc(1, need + 64);
+    CHECK(buf != NULL);
+    if (buf) {
+        ULONG retlen = 0;
+        CHECK(NtQueryObject(NULL, 3, buf, need, &retlen) == 0);
+        CHECK(retlen == need);
+
+        ULONG ntypes = 0;
+        memcpy(&ntypes, buf, sizeof ntypes);
+        CHECK(ntypes == tiny_cnt && ntypes >= 10);
+
+        const ULONG_PTR align = sizeof(void *) - 1;
+        unsigned char *p = (unsigned char *)(((ULONG_PTR)(buf + sizeof(ULONG)) + align) & ~align);
+        int saw_event = 0, saw_file = 0, saw_section = 0, saw_proc = 0, saw_thr = 0, saw_dir = 0, saw_dbg = 0;
+        for (ULONG i = 0; i < ntypes; i++) {
+            CHECK(p + sizeof(OTI_) <= buf + retlen);
+            OTI_ *t = (OTI_ *)p;
+            CHECK(t->TypeName.Length > 0 && (t->TypeName.Length & 1) == 0);
+            CHECK(t->TypeName.MaximumLength == t->TypeName.Length + 2);
+            CHECK(t->TypeName.Buffer == (WCHAR *)(p + sizeof(OTI_)));
+            CHECK(t->TypeName.Buffer[t->TypeName.Length / 2] == 0);
+            CHECK(t->TypeIndex >= 2 && t->ValidAccessMask != 0);
+            if (!wcscmp(t->TypeName.Buffer, L"Event")) { saw_event = 1; CHECK(t->TotalNumberOfHandles >= 1 && t->TotalNumberOfObjects >= 1); }
+            if (!wcscmp(t->TypeName.Buffer, L"File")) saw_file = 1;
+            if (!wcscmp(t->TypeName.Buffer, L"Section")) saw_section = 1;
+            if (!wcscmp(t->TypeName.Buffer, L"Process")) saw_proc = 1;
+            if (!wcscmp(t->TypeName.Buffer, L"Thread")) saw_thr = 1;
+            if (!wcscmp(t->TypeName.Buffer, L"Directory")) saw_dir = 1;
+            if (!wcscmp(t->TypeName.Buffer, L"DebugObject")) saw_dbg = 1;
+            p = (unsigned char *)(((ULONG_PTR)((unsigned char *)t->TypeName.Buffer + t->TypeName.MaximumLength) + align) & ~align);
+        }
+        CHECK(p == buf + retlen);
+        CHECK(saw_event && saw_file && saw_section && saw_proc && saw_thr && saw_dir && saw_dbg);
+
+        /* Non-NULL handle is also accepted for ObjectTypesInformation */
+        ULONG retlen2 = 0;
+        CHECK(NtQueryObject(ev, 3, buf, need, &retlen2) == 0 && retlen2 == need);
+        free(buf);
+    }
+    if (ev) CloseHandle(ev);
+}
+
 int main(int argc, char **argv)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -4893,6 +4982,7 @@ int main(int argc, char **argv)
     test_external_affinity();
     test_sections();
     test_known_dlls();
+    test_object_types_info();
 
     if (!fails) printf("NTDLL OK\n");
     return fails;

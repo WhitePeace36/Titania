@@ -1340,10 +1340,73 @@ static const char *object_type_name(const tt_object *o)
         if (o->u.custom.kind == 0x4E544B45) return "KeyedEvent";
         if (o->u.custom.kind == 0x4E544449) return "Directory";
         if (o->u.custom.kind == 0x4E54534C) return "SymbolicLink";
-        if (o->u.custom.kind == 0x4E544442) return "DebugObject";
+        if (o->u.custom.kind == 0x4E544442 || o->u.custom.kind == 'D') return "DebugObject";
         return "Unknown";
     default: return "Unknown";
     }
+}
+struct OBJECT_TYPE_INFO_ {
+    UNICODE_STRING TypeName;
+    ULONG TotalNumberOfObjects;
+    ULONG TotalNumberOfHandles;
+    ULONG TotalPagedPoolUsage;
+    ULONG TotalNonPagedPoolUsage;
+    ULONG TotalNamePoolUsage;
+    ULONG TotalHandleTableUsage;
+    ULONG HighWaterNumberOfObjects;
+    ULONG HighWaterNumberOfHandles;
+    ULONG HighWaterPagedPoolUsage;
+    ULONG HighWaterNonPagedPoolUsage;
+    ULONG HighWaterNamePoolUsage;
+    ULONG HighWaterHandleTableUsage;
+    ULONG InvalidAttributes;
+    ULONG GenericRead, GenericWrite, GenericExecute, GenericAll;
+    ULONG ValidAccessMask;
+    BYTE SecurityRequired;
+    BYTE MaintainHandleCount;
+    BYTE TypeIndex;
+    BYTE ReservedByte;
+    ULONG PoolType;
+    ULONG DefaultPagedPoolCharge;
+    ULONG DefaultNonPagedPoolCharge;
+};
+static_assert(sizeof(OBJECT_TYPE_INFO_) == (TT_64 ? 104 : 96), "OBJECT_TYPE_INFORMATION size");
+static_assert(offsetof(OBJECT_TYPE_INFO_, TotalNumberOfObjects) == (TT_64 ? 16 : 8), "OBJECT_TYPE_INFORMATION.TotalNumberOfObjects");
+static_assert(offsetof(OBJECT_TYPE_INFO_, GenericRead) == (TT_64 ? 68 : 60), "OBJECT_TYPE_INFORMATION.GenericMapping");
+static_assert(offsetof(OBJECT_TYPE_INFO_, ValidAccessMask) == (TT_64 ? 84 : 76), "OBJECT_TYPE_INFORMATION.ValidAccessMask");
+static_assert(offsetof(OBJECT_TYPE_INFO_, TypeIndex) == (TT_64 ? 90 : 82), "OBJECT_TYPE_INFORMATION.TypeIndex");
+
+struct nt_obj_type_desc {
+    const char *name;
+    ULONG gr, gw, gx, ga, valid;
+};
+static const nt_obj_type_desc nt_object_types[] = {
+    { "Type",          0x00020000, 0x00020000, 0x00020000, 0x000F0001, 0x001F0001 },
+    { "Directory",     0x00020003, 0x0002000C, 0x00020003, 0x000F000F, 0x000F000F },
+    { "SymbolicLink",  0x00020001, 0x00020000, 0x00020001, 0x000F0001, 0x000F0001 },
+    { "Token",         0x00020008, 0x000200E0, 0x00020000, 0x000F01FF, 0x001F01FF },
+    { "Job",           0x00020004, 0x0002000B, 0x00020010, 0x001F001F, 0x001F001F },
+    { "Process",       0x00020410, 0x000200EE, 0x00120000, 0x001FFFFF, 0x001FFFFF },
+    { "Thread",        0x00020048, 0x00020037, 0x00120000, 0x001FFFFF, 0x001FFFFF },
+    { "DebugObject",   0x00020001, 0x00020002, 0x00120000, 0x001F000F, 0x001F000F },
+    { "Event",         0x00020001, 0x00020002, 0x00120000, 0x001F0003, 0x001F0003 },
+    { "Mutant",        0x00020001, 0x00020000, 0x00120000, 0x001F0001, 0x001F0001 },
+    { "Semaphore",     0x00020001, 0x00020002, 0x00120000, 0x001F0003, 0x001F0003 },
+    { "Timer",         0x00020001, 0x00020002, 0x00120000, 0x001F0003, 0x001F0003 },
+    { "KeyedEvent",    0x00020001, 0x00020002, 0x00020000, 0x000F0003, 0x001F0003 },
+    { "IoCompletion",  0x00020001, 0x00020002, 0x00120000, 0x001F0003, 0x001F0003 },
+    { "File",          0x00120089, 0x00120116, 0x001200A0, 0x001F01FF, 0x001F01FF },
+    { "Section",       0x00020005, 0x00020002, 0x00020008, 0x000F001F, 0x001F001F },
+    { "Key",           0x00020019, 0x00020006, 0x00020019, 0x000F003F, 0x001F003F },
+    { "Device",        0x00120089, 0x00120116, 0x001200A0, 0x001F01FF, 0x001F01FF },
+    { "WindowStation", 0x0002037F, 0x0002001C, 0x00020000, 0x000F037F, 0x000F037F },
+    { "Desktop",       0x00020041, 0x000200BE, 0x00020100, 0x000F01FF, 0x000F01FF },
+};
+static int find_obj_type_index(const char *name)
+{
+    for (size_t i = 0; i < sizeof nt_object_types / sizeof nt_object_types[0]; i++)
+        if (!strcmp(nt_object_types[i].name, name)) return (int)i;
+    return -1;
 }
 static WINAPI NTSTATUS_ tt_NtQueryObject(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
 {
@@ -1376,7 +1439,8 @@ static WINAPI NTSTATUS_ tt_NtQueryObject(HANDLE h, int cls, void *buf, ULONG len
     }
     case 1: case 2: {   /* ObjectNameInformation / ObjectTypeInformation: UNICODE_STRING + text */
         std::u16string s;
-        if (cls == 2) s = wide(object_type_name(o.get()));
+        const char *tname = cls == 2 ? object_type_name(o.get()) : nullptr;
+        if (cls == 2) s = wide(tname);
         else if (o->type == TT_OBJ_FILE && o->u.file.path) { std::u16string w = win_name(o->u.file.path); s = w.size() > 2 ? tt_fp::nt_path(w) : w; }
         else if (o->name) {   /* U+FFFF U+0001 is a NUL in the name, U+FFFF U+FFFF a U+FFFF (ntdll_obj.cpp object_name) */
             /* the canonical name (shobj.cpp tt_pns_translate): "Global\x" in \BaseNamedObjects, "x" in the session's
@@ -1390,12 +1454,90 @@ static WINAPI NTSTATUS_ tt_NtQueryObject(HANDLE h, int cls, void *buf, ULONG len
                 if (w[i] == 0xFFFF && i + 1 < w.size() && (w[i + 1] == 1 || w[i + 1] == 0xFFFF)) s += w[++i] == 1 ? u'\0' : u'\xFFFF';
                 else s += w[i];
         }
-        ULONG head = cls == 2 ? 104 : 16, total = head + (ULONG)(s.size() + 1) * 2;
-        if (ret) *ret = total;
+        ULONG head = cls == 2 ? (ULONG)sizeof(OBJECT_TYPE_INFO_) : (ULONG)sizeof(UNICODE_STRING);
+        ULONG total = head + (ULONG)(s.size() + 1) * 2;
+        if (ret) memcpy(ret, &total, sizeof total);
         if (len < total || !b) return ST_INFO_LENGTH_MISMATCH;
         memset(b, 0, head);
         WCHAR *p = (WCHAR *)(b + head); memcpy(p, s.c_str(), (s.size() + 1) * 2);
-        UNICODE_STRING *u = (UNICODE_STRING *)b; u->Length = (USHORT)(s.size() * 2); u->MaximumLength = (USHORT)(s.size() * 2 + 2); u->Buffer = s.empty() && cls == 1 ? NULL : p;
+        if (cls == 2) {
+            OBJECT_TYPE_INFO_ oti = {};
+            oti.TypeName.Length = (USHORT)(s.size() * 2);
+            oti.TypeName.MaximumLength = (USHORT)(s.size() * 2 + 2);
+            oti.TypeName.Buffer = p;
+            int idx = find_obj_type_index(tname);
+            if (idx >= 0) {
+                const nt_obj_type_desc &d = nt_object_types[idx];
+                oti.GenericRead = d.gr; oti.GenericWrite = d.gw; oti.GenericExecute = d.gx; oti.GenericAll = d.ga;
+                oti.ValidAccessMask = d.valid; oti.TypeIndex = (BYTE)(idx + 2);
+            }
+            memcpy(b, &oti, sizeof oti);
+        } else {
+            UNICODE_STRING u = {};
+            u.Length = (USHORT)(s.size() * 2);
+            u.MaximumLength = (USHORT)(s.size() * 2 + 2);
+            u.Buffer = s.empty() ? NULL : p;
+            memcpy(b, &u, sizeof u);
+        }
+        return ST_SUCCESS;
+    }
+    case 3: {   /* ObjectTypesInformation: ULONG NumberOfTypes + aligned array of OBJECT_TYPE_INFORMATION + TypeNames */
+        constexpr size_t NTYPES = sizeof nt_object_types / sizeof nt_object_types[0];
+        const ULONG align = (ULONG)(sizeof(ULONG_PTR) - 1);
+        ULONG pos = (ULONG)((sizeof(ULONG) + align) & ~align);
+        ULONG total = pos;
+        for (size_t i = 0; i < NTYPES; i++) {
+            ULONG nb = (ULONG)((strlen(nt_object_types[i].name) + 1) * 2);
+            total += (ULONG)sizeof(OBJECT_TYPE_INFO_) + ((nb + align) & ~align);
+        }
+        if (ret) memcpy(ret, &total, sizeof total);
+        if (!b || len < total) {
+            if (b && len >= sizeof(ULONG)) {
+                ULONG cnt = (ULONG)NTYPES;
+                memcpy(b, &cnt, sizeof cnt);
+            }
+            return ST_INFO_LENGTH_MISMATCH;
+        }
+        ULONG hnd_cnt[NTYPES] = {}, obj_cnt[NTYPES] = {};
+        int nh = tt_handle_enum(NULL, 0, false);
+        if (nh > 0) {
+            std::vector<HANDLE> hs((size_t)nh + 16);
+            int got = tt_handle_enum(hs.data(), (int)hs.size(), false);
+            std::vector<const tt_object *> seen;
+            seen.reserve((size_t)got);
+            for (int i = 0; i < got; i++) {
+                tt::Ref r = tt::handle(hs[i], 0);
+                if (!r) continue;
+                int idx = find_obj_type_index(object_type_name(r.get()));
+                if (idx < 0) continue;
+                hnd_cnt[idx]++;
+                bool dup = false;
+                for (const tt_object *p : seen) if (p == r.get()) { dup = true; break; }
+                if (!dup) { seen.push_back(r.get()); obj_cnt[idx]++; }
+            }
+        }
+        memset(b, 0, total);
+        ULONG cnt = (ULONG)NTYPES;
+        memcpy(b, &cnt, sizeof cnt);
+        for (size_t i = 0; i < NTYPES; i++) {
+            const nt_obj_type_desc &d = nt_object_types[i];
+            std::u16string w = wide(d.name);
+            ULONG nbytes = (ULONG)(w.size() * 2), maxbytes = nbytes + 2;
+            OBJECT_TYPE_INFO_ oti = {};
+            oti.TypeName.Length = (USHORT)nbytes;
+            oti.TypeName.MaximumLength = (USHORT)maxbytes;
+            oti.TypeName.Buffer = (WCHAR *)(b + pos + sizeof(OBJECT_TYPE_INFO_));
+            oti.TotalNumberOfObjects = obj_cnt[i];
+            oti.TotalNumberOfHandles = hnd_cnt[i];
+            oti.HighWaterNumberOfObjects = obj_cnt[i];
+            oti.HighWaterNumberOfHandles = hnd_cnt[i];
+            oti.GenericRead = d.gr; oti.GenericWrite = d.gw; oti.GenericExecute = d.gx; oti.GenericAll = d.ga;
+            oti.ValidAccessMask = d.valid;
+            oti.TypeIndex = (BYTE)(i + 2);
+            memcpy(b + pos, &oti, sizeof oti);
+            memcpy(b + pos + sizeof(OBJECT_TYPE_INFO_), w.c_str(), maxbytes);
+            pos += (ULONG)sizeof(OBJECT_TYPE_INFO_) + ((maxbytes + align) & ~align);
+        }
         return ST_SUCCESS;
     }
     default: return ST_INVALID_INFO_CLASS;
