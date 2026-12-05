@@ -434,6 +434,9 @@ static void async_tests(void)
         CHECK(!WinHttpWebSocketSend(ws, WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, "b", 1), "next send");
         CHECK(wait_cb() == WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE && last_bytes == 1, "next write complete");
         close_completes = 0;
+        /* Audit High #14: async WinHttpWebSocketShutdown with reason==NULL && len==0 must not trigger std::string UB */
+        CHECK(!WinHttpWebSocketShutdown(ws, 1000, NULL, 0), "async shutdown NULL reason");
+        CHECK(wait_cb() == WINHTTP_CALLBACK_STATUS_SHUTDOWN_COMPLETE, "async shutdown complete %#lx", last_status);
         CHECK(!WinHttpWebSocketClose(ws, 1000, NULL, 0), "close 2");
         for (int i = 0; i < 300 && !close_completes; i++) Sleep(10);
         CHECK(strstr(seen, "op2 len33554432;op2 len1;op8 len2;") != NULL, "opcodes after a refused send: %s", seen);

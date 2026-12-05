@@ -187,6 +187,21 @@ static void async_tests(void)
     InternetCloseHandle(c);
     InternetCloseHandle(s);
     CHECK(closing >= 2, "HANDLE_CLOSING callbacks %ld", closing);
+    /* Audit High #14: stale closed handle returns ERROR_INVALID_HANDLE cleanly, and InternetOpenUrl closes cleanly */
+    SetLastError(0);
+    CHECK(!InternetCloseHandle(r) && GetLastError() == ERROR_INVALID_HANDLE, "double close stale inet handle");
+    {
+        HINTERNET s2 = InternetOpenA("TitaniaTest/1.0", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
+        char url[128]; snprintf(url, sizeof url, "%shello", base);
+        HINTERNET u = InternetOpenUrlA(s2, url, NULL, 0, INTERNET_FLAG_RELOAD, 0);
+        CHECK(u != NULL, "InternetOpenUrlA");
+        char ubuf[128] = ""; DWORD ulen = sizeof ubuf;
+        CHECK(InternetQueryOptionA(u, INTERNET_OPTION_URL, ubuf, &ulen) && strstr(ubuf, "/hello"), "query effective url");
+        CHECK(InternetCloseHandle(u), "close InternetOpenUrl handle");
+        SetLastError(0);
+        CHECK(!InternetCloseHandle(u) && GetLastError() == ERROR_INVALID_HANDLE, "double close InternetOpenUrl handle");
+        CHECK(InternetCloseHandle(s2), "close session");
+    }
 }
 
 static void crack_tests(void)

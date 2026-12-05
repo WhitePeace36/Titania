@@ -1245,6 +1245,39 @@ static void buffer_arrays(void)
         EXPECT_ERR(precvmsg(srv, &msg, &got, &ov, NULL), WSAEFAULT);
         msg.lpBuffers = &wb; msg.dwBufferCount = 5000;
         EXPECT_ERR(precvmsg(srv, &msg, &got, &ov, NULL), WSAENOBUFS);
+        /* Audit High #13: WSARecvMsg with negative namelen must fail with WSAEFAULT, not wrap & overflow */
+        CHECK(send(u, "rm", 2, 0) == 2);
+        Sleep(20);
+        memset(tiny, 'B', sizeof tiny);
+        WSAMSG rmsg = { 0 };
+        rmsg.name = (LPSOCKADDR)tiny; rmsg.namelen = -1;
+        rmsg.lpBuffers = &wb; rmsg.dwBufferCount = 1;
+        EXPECT_ERR(precvmsg(srv, &rmsg, &got, NULL, NULL), WSAEFAULT);
+        CHECK(tiny[0] == 'B' && rmsg.namelen == -1);
+        EXPECT_ERR(precvmsg(srv, &rmsg, &got, &ov, NULL), WSAEFAULT);
+        CHECK(tiny[0] == 'B' && rmsg.namelen == -1);
+        /* Drain the queued datagram cleanly */
+        fl = sizeof from;
+        CHECK(recvfrom(srv, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl) == 2 && !memcmp(buf, "rm", 2));
+    }
+    /* Audit High #13: addr_in rejects len < 2 and unreadable pointers in sendto / WSASendTo / WSASendMsg */
+    {
+        char oneb = 2;
+        EXPECT_ERR(sendto(u, "x", 1, 0, (const struct sockaddr *)&oneb, 1), WSAEFAULT);
+        EXPECT_ERR(sendto(u, "x", 1, 0, BAD, sizeof from), WSAEFAULT);
+        EXPECT_ERR(WSASendTo(u, &one, 1, &sent, 0, (const struct sockaddr *)&oneb, 1, NULL, NULL), WSAEFAULT);
+        EXPECT_ERR(WSASendTo(u, &one, 1, &sent, 0, BAD, sizeof from, NULL, NULL), WSAEFAULT);
+        WSAMSG sm = { 0 }; sm.lpBuffers = &one; sm.dwBufferCount = 1;
+        sm.name = (LPSOCKADDR)&oneb; sm.namelen = 1;
+        EXPECT_ERR(WSASendMsg(u, &sm, 0, &sent, NULL, NULL), WSAEFAULT);
+        sm.name = (LPSOCKADDR)BAD; sm.namelen = sizeof from;
+        EXPECT_ERR(WSASendMsg(u, &sm, 0, &sent, NULL, NULL), WSAEFAULT);
+        /* Audit High #13: SIO_ADDRESS_LIST_SORT with huge iAddressCount must not wrap 32-bit size_t */
+        struct { INT count; SOCKET_ADDRESS a[1]; } badlist;
+        badlist.count = 0x20000001;
+        badlist.a[0].lpSockaddr = NULL; badlist.a[0].iSockaddrLength = 0;
+        DWORD outn = 0;
+        EXPECT_ERR(WSAIoctl(u, SIO_ADDRESS_LIST_SORT, &badlist, sizeof badlist, &badlist, sizeof badlist, &outn, NULL, NULL), WSAEFAULT);
     }
     WSACloseEvent(ov.hEvent);
     closesocket(u); closesocket(srv);

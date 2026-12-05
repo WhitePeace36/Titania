@@ -340,6 +340,18 @@ static void test_capi_sym(void)
           hexeq(buf, 32, "944deccb4b4389b5f462bacd5f6aaa7758505da3fad40d52b4c8914682efaa6f"));
     buf[31] ^= 0x55; len = 32;
     CHECK(!CryptDecrypt(k, 0, TRUE, 0, buf, &len) && GetLastError() == (DWORD)NTE_BAD_DATA);   /* broken padding */
+    /* Audit High #10: CryptEncrypt 32-bit DWORD wrap on final padding + constant-time padding rejection */
+    {
+        DWORD huge = 0xFFFFFFF0u;
+        SetLastError(0);
+        CHECK(!CryptEncrypt(k, 0, TRUE, 0, NULL, &huge, 0) && GetLastError() == (DWORD)NTE_BAD_LEN);
+        huge = 0xFFFFFFFFu;
+        SetLastError(0);
+        CHECK(!CryptEncrypt(k, 0, TRUE, 0, NULL, &huge, 0) && GetLastError() == (DWORD)NTE_BAD_LEN);
+        BYTE zero_blk[16] = { 0 };
+        len = 16;
+        CHECK(!CryptDecrypt(k, 0, TRUE, 0, zero_blk, &len) && GetLastError() == (DWORD)NTE_BAD_DATA);
+    }
     CryptDestroyKey(k);
     /* AES-128 from SHA-1: the extension although the hash is long enough (as Windows; bug: the
      * first 16 hash bytes were used), ECB mode via KP_MODE */
@@ -2631,6 +2643,24 @@ int main(int argc, char **argv)
           CryptHashData(h, (const BYTE *)"what do ya want for nothing?", 28, 0) && CryptGetHashParam(h, HP_HASHVAL, out, &ol, 0) &&
           hexeq(out, ol, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"));
     CryptDestroyHash(h); CryptDestroyKey(key);
+    /* Audit High #10: destroying the HMAC HCRYPTKEY before CryptHashData (and after CryptDuplicateHash) must not UAF */
+    {
+        HCRYPTKEY hk2 = 0; HCRYPTHASH hh = 0, hdup = 0;
+        CHECK(CryptImportKey(prov, (BYTE *)&kb, sizeof kb, 0, CRYPT_IPSEC_HMAC_KEY, &hk2));
+        CHECK(CryptCreateHash(prov, CALG_HMAC, hk2, 0, &hh));
+        CHECK(CryptSetHashParam(hh, HP_HMAC_INFO, (BYTE *)&hi, 0));
+        CHECK(CryptDuplicateHash(hh, NULL, 0, &hdup));
+        CHECK(CryptDestroyKey(hk2));   /* key freed BEFORE CryptHashData triggers capi_start */
+        ol = sizeof out;
+        CHECK(CryptHashData(hh, (const BYTE *)"what do ya want for nothing?", 28, 0) &&
+              CryptGetHashParam(hh, HP_HASHVAL, out, &ol, 0) &&
+              hexeq(out, ol, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"));
+        ol = sizeof out;
+        CHECK(CryptHashData(hdup, (const BYTE *)"what do ya want for nothing?", 28, 0) &&
+              CryptGetHashParam(hdup, HP_HASHVAL, out, &ol, 0) &&
+              hexeq(out, ol, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"));
+        CryptDestroyHash(hdup); CryptDestroyHash(hh);
+    }
     CHECK(CryptGenRandom(prov, 16, out));
     CryptReleaseContext(prov, 0);
 

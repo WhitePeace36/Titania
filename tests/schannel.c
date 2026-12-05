@@ -180,6 +180,23 @@ int main(int argc, char **argv)
         SecBufferDesc ed_null_dat = { SECBUFFER_VERSION, 3, eb_null_dat };
         CHECK(EncryptMessage(&ctx, 0, &ed_null_dat, 0) == SEC_E_INVALID_TOKEN, "EncryptMessage NULL data pvBuffer");
 
+        /* Audit High #8: 0-byte EncryptMessage succeeds cleanly with 0 header/trailer bytes */
+        {
+            SecPkgContext_StreamSizes zss;
+            CHECK(QueryContextAttributesA(&ctx, SECPKG_ATTR_STREAM_SIZES, &zss) == SEC_E_OK, "0-byte stream sizes");
+            unsigned char zhdr[64], ztrl[64];
+            SecBuffer zb[3] = {
+                { zss.cbHeader, SECBUFFER_STREAM_HEADER, zhdr },
+                { 0, SECBUFFER_DATA, NULL },
+                { zss.cbTrailer, SECBUFFER_STREAM_TRAILER, ztrl },
+            };
+            SecBufferDesc zd = { SECBUFFER_VERSION, 3, zb };
+            CHECK(EncryptMessage(&ctx, 0, &zd, 0) == SEC_E_OK && zb[0].cbBuffer == 0 && zb[2].cbBuffer == 0,
+                  "EncryptMessage 0-byte payload (%lu, %lu)", zb[0].cbBuffer, zb[2].cbBuffer);
+            /* Connection remains intact after 0-byte EncryptMessage */
+            CHECK(roundtrip(s, &ctx, "still-ok", 8), "roundtrip after 0-byte encrypt");
+        }
+
         /* M4 regression: unaligned caller-supplied void* buffers in QueryContextAttributes & ApplyControlToken */
         unsigned char unal_ss[sizeof(SecPkgContext_StreamSizes) + 8];
         CHECK(QueryContextAttributesA(&ctx, SECPKG_ATTR_STREAM_SIZES, unal_ss + 1) == SEC_E_OK, "unaligned STREAM_SIZES");
@@ -245,7 +262,73 @@ int main(int argc, char **argv)
     CHECK(st == SEC_E_UNTRUSTED_ROOT, "untrusted root expected, got %#lx", st);
     DeleteSecurityContext(&ctx);
     closesocket(s);
+
+    /* Audit High #8: invalid hostname/IP targets (with :port) must fail closed with SEC_E_INTERNAL_ERROR
+     * instead of silently disabling hostname/IP verification. */
+    {
+        CtxtHandle bctx; DWORD attr = 0;
+        SecBuffer ob = { 0, SECBUFFER_TOKEN, NULL }; SecBufferDesc od = { SECBUFFER_VERSION, 1, &ob };
+        SECURITY_STATUS bs1 = InitializeSecurityContextA(&cred, NULL, (SEC_CHAR *)"example.com:443",
+                                                         ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM, 0, 0, NULL, 0, &bctx, &od, &attr, NULL);
+        CHECK(bs1 == SEC_E_INTERNAL_ERROR, "target with :port must fail closed, got %#lx", bs1);
+        SECURITY_STATUS bs2 = InitializeSecurityContextA(&cred, NULL, (SEC_CHAR *)"[::1]:443",
+                                                         ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM, 0, 0, NULL, 0, &bctx, &od, &attr, NULL);
+        CHECK(bs2 == SEC_E_INTERNAL_ERROR, "bracketed IPv6 with :port must fail closed, got %#lx", bs2);
+    }
     FreeCredentialsHandle(&cred);
+
+    /* Audit High #8: SEC_E_BUFFER_TOO_SMALL retry without ISC_REQ_ALLOCATE_MEMORY must preserve
+     * pending handshake output without double-feeding the peer's input token. */
+    {
+        SCHANNEL_CRED sm = { 0 };
+        sm.dwVersion = SCHANNEL_CRED_VERSION;
+        sm.dwFlags = SCH_CRED_MANUAL_CRED_VALIDATION;
+        sm.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
+        CredHandle mcred; CtxtHandle mctx;
+        CHECK(AcquireCredentialsHandleA(NULL, (SEC_CHAR *)UNISP_NAME_A, SECPKG_CRED_OUTBOUND, NULL, &sm, NULL, NULL, &mcred, &exp) == SEC_E_OK, "buffer-too-small creds");
+        SOCKET ms = dial();
+        unsigned char obuf[16384], ibuf[16384];
+        size_t in_len = 0;
+        DWORD attr = 0, req = ISC_REQ_STREAM | ISC_REQ_MANUAL_CRED_VALIDATION;
+        SecBuffer ob = { 4, SECBUFFER_TOKEN, obuf };   /* deliberately too small for ClientHello */
+        SecBufferDesc od = { SECBUFFER_VERSION, 1, &ob };
+        SECURITY_STATUS mst = InitializeSecurityContextA(&mcred, NULL, (SEC_CHAR *)"localhost", req, 0, 0, NULL, 0, &mctx, &od, &attr, NULL);
+        CHECK(mst == SEC_E_BUFFER_TOO_SMALL && ob.cbBuffer > 4, "ClientHello BUFFER_TOO_SMALL (%#lx, need %lu)", mst, ob.cbBuffer);
+        if (mst == SEC_E_BUFFER_TOO_SMALL) {
+            mst = InitializeSecurityContextA(&mcred, &mctx, (SEC_CHAR *)"localhost", req, 0, 0, NULL, 0, NULL, &od, &attr, NULL);
+            CHECK(mst == SEC_I_CONTINUE_NEEDED && ob.cbBuffer > 0, "ClientHello retry (%#lx, %lu)", mst, ob.cbBuffer);
+            if (ob.cbBuffer) send_all(ms, obuf, (int)ob.cbBuffer);
+        }
+        int tested_mid_retry = 0;
+        while (mst == SEC_I_CONTINUE_NEEDED || mst == SEC_E_INCOMPLETE_MESSAGE) {
+            int r = recv(ms, (char *)ibuf + in_len, (int)(sizeof ibuf - in_len), 0);
+            if (r <= 0) break;
+            in_len += (size_t)r;
+            SecBuffer ib[2] = { { (ULONG)in_len, SECBUFFER_TOKEN, ibuf }, { 0, SECBUFFER_EMPTY, NULL } };
+            SecBufferDesc id = { SECBUFFER_VERSION, 2, ib };
+            ob.pvBuffer = obuf;
+            ob.cbBuffer = !tested_mid_retry ? 4 : sizeof obuf;   /* force mid-handshake SEC_E_BUFFER_TOO_SMALL */
+            mst = InitializeSecurityContextA(&mcred, &mctx, (SEC_CHAR *)"localhost", req, 0, 0, &id, 0, NULL, &od, &attr, NULL);
+            if (mst == SEC_E_BUFFER_TOO_SMALL) {
+                tested_mid_retry = 1;
+                CHECK(ob.cbBuffer > 4 && ob.cbBuffer <= sizeof obuf, "mid-handshake BUFFER_TOO_SMALL need %lu", ob.cbBuffer);
+                /* Retry with the SAME input buffer and required output size: must NOT double-feed! */
+                mst = InitializeSecurityContextA(&mcred, &mctx, (SEC_CHAR *)"localhost", req, 0, 0, &id, 0, NULL, &od, &attr, NULL);
+            }
+            if (mst == SEC_E_INCOMPLETE_MESSAGE) continue;
+            if (ob.cbBuffer && (mst == SEC_I_CONTINUE_NEEDED || mst == SEC_E_OK)) send_all(ms, obuf, (int)ob.cbBuffer);
+            if (ib[1].BufferType == SECBUFFER_EXTRA) { memmove(ibuf, ibuf + in_len - ib[1].cbBuffer, ib[1].cbBuffer); in_len = ib[1].cbBuffer; }
+            else in_len = 0;
+        }
+        CHECK(tested_mid_retry && mst == SEC_E_OK, "mid-handshake BUFFER_TOO_SMALL retry completed (%d, %#lx)", tested_mid_retry, mst);
+        if (mst == SEC_E_OK) {
+            rlen = 0;
+            CHECK(roundtrip(ms, &mctx, "retry-ok", 8), "retry roundtrip");
+        }
+        DeleteSecurityContext(&mctx);
+        closesocket(ms);
+        FreeCredentialsHandle(&mcred);
+    }
 
     if (!fails) printf("SCHANNEL OK\n");
     return fails != 0;

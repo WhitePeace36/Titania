@@ -1519,7 +1519,29 @@ static void test_microsoft_chain(void)
         }
         CERT_CHAIN_POLICY_PARA pp = { sizeof pp }; CERT_CHAIN_POLICY_STATUS ps = { sizeof ps };
         CHECK(CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_BASE, ch, &pp, &ps) && ps.dwError == 0);
+        memset(&ps, 0, sizeof ps); ps.cbSize = sizeof ps;
+        CHECK(CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_MICROSOFT_ROOT, ch, &pp, &ps) && ps.dwError == 0);
         CertFreeCertificateChain(ch);
+    }
+    /* Audit Critical #2: CERT_CHAIN_POLICY_MICROSOFT_ROOT must reject forged signatures and expired certs */
+    {
+        BYTE forged[sizeof ms_pca_2007];
+        memcpy(forged, ms_pca_2007, sizeof forged);
+        forged[sizeof forged - 1] ^= 0x01;   /* corrupt RSA signature bit while keeping Issuer = Microsoft Root Authority */
+        PCCERT_CONTEXT bad = mk(forged, sizeof forged);
+        CHECK(bad != NULL);
+        if (bad) {
+            ch = NULL;
+            CHECK(CertGetCertificateChain(NULL, bad, &when, NULL, &p, 0, NULL, &ch) && ch);
+            if (ch) {
+                CHECK(ch->rgpChain[0]->cElement == 2 && (ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_NOT_SIGNATURE_VALID));
+                CERT_CHAIN_POLICY_PARA pp = { sizeof pp }; CERT_CHAIN_POLICY_STATUS ps = { sizeof ps };
+                CHECK(CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_MICROSOFT_ROOT, ch, &pp, &ps) &&
+                      ps.dwError == (DWORD)TRUST_E_CERT_SIGNATURE);
+                CertFreeCertificateChain(ch);
+            }
+            CertFreeCertificateContext(bad);
+        }
     }
     /* today both certificates are expired: the chain is still complete, only its time is wrong */
     ch = NULL;
@@ -1527,7 +1549,37 @@ static void test_microsoft_chain(void)
     if (ch) {
         CHECK(ch->rgpChain[0]->cElement == 2 && (ch->TrustStatus.dwErrorStatus & CERT_TRUST_IS_NOT_TIME_VALID) &&
               !(ch->TrustStatus.dwErrorStatus & (CERT_TRUST_IS_PARTIAL_CHAIN | CERT_TRUST_IS_UNTRUSTED_ROOT | CERT_TRUST_INVALID_BASIC_CONSTRAINTS)));
+        CERT_CHAIN_POLICY_PARA pp = { sizeof pp }; CERT_CHAIN_POLICY_STATUS ps = { sizeof ps };
+        CHECK(CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_MICROSOFT_ROOT, ch, &pp, &ps) &&
+              ps.dwError == (DWORD)CERT_E_EXPIRED);
         CertFreeCertificateChain(ch);
+    }
+    /* Audit High #11: unenforced critical extensions (NameConstraints, PolicyMappings, PolicyConstraints, InhibitAnyPolicy) fail closed */
+    {
+        static const char *const unenforced[] = { "2.5.29.30", "2.5.29.33", "2.5.29.36", "2.5.29.54" };
+        BYTE seq_empty[] = { 0x30, 0x00 };
+        BYTE subj_der[256]; DWORD subj_len = sizeof subj_der;
+        CHECK(CertStrToNameA(X509_ASN_ENCODING, "CN=CritExtTest", CERT_X500_NAME_STR, NULL, subj_der, &subj_len, NULL));
+        CERT_NAME_BLOB subj = { subj_len, subj_der };
+        for (int i = 0; i < 4; i++) {
+            CERT_EXTENSION ext = { (LPSTR)unenforced[i], TRUE, { sizeof seq_empty, seq_empty } };
+            CERT_EXTENSIONS exts = { 1, &ext };
+            PCCERT_CONTEXT cc = CertCreateSelfSignCertificate(0, &subj, 0, NULL, NULL, NULL, NULL, &exts);
+            CHECK(cc != NULL);
+            if (cc) {
+                ch = NULL;
+                CHECK(CertGetCertificateChain(NULL, cc, NULL, NULL, &p, 0, NULL, &ch) && ch);
+                if (ch) {
+                    CHECK((ch->TrustStatus.dwErrorStatus & CERT_TRUST_HAS_NOT_SUPPORTED_CRITICAL_EXT) != 0);
+                    CERT_CHAIN_POLICY_PARA pp = { sizeof pp, CERT_CHAIN_POLICY_ALLOW_UNKNOWN_CA_FLAG, NULL };
+                    CERT_CHAIN_POLICY_STATUS ps = { sizeof ps };
+                    CHECK(CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_BASE, ch, &pp, &ps) &&
+                          ps.dwError == (DWORD)CERT_E_CRITICAL);
+                    CertFreeCertificateChain(ch);
+                }
+                CertFreeCertificateContext(cc);
+            }
+        }
     }
     /* Microsoft's roots are in the Root store: the 1997, 2001, 2010 and 2011 ones, by thumbprint */
     HCERTSTORE rootst = CertOpenSystemStoreA(0, "Root");

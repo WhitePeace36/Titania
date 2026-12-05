@@ -194,6 +194,24 @@ static void async_tests(void)
     WinHttpCloseHandle(c2);
     WinHttpCloseHandle(c);
     WinHttpCloseHandle(s);
+
+    /* Audit High #9: closing a session handle while an async request is in flight must not UAF tt_http_share */
+    {
+        HINTERNET s2 = WinHttpOpen(L"TitaniaTest/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, WINHTTP_FLAG_ASYNC);
+        HINTERNET c3 = WinHttpConnect(s2, L"127.0.0.1", port, 0);
+        HINTERNET r3 = get(c3, L"GET", L"/big?n=500000");
+        ResetEvent(done_ev); aerror = 0; atotal = 0; abad = 0; astatus = 0;
+        WinHttpSetStatusCallback(r3, cb, WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS, 0);
+        CHECK(WinHttpSendRequest(r3, NULL, 0, NULL, 0, 0, 7), "share-uaf async send");
+        WinHttpCloseHandle(s2);   /* close session while transfer is running! */
+        CHECK(WaitForSingleObject(done_ev, 15000) == WAIT_OBJECT_0 && !aerror && atotal == 500000,
+              "transfer survived session close (err %lu, bytes %lu)", aerror, atotal);
+        WinHttpCloseHandle(r3);
+        WinHttpCloseHandle(c3);
+        /* Stale closed handles must cleanly fail with ERROR_INVALID_HANDLE */
+        SetLastError(0);
+        CHECK(!WinHttpCloseHandle(r3) && GetLastError() == ERROR_INVALID_HANDLE, "double close stale handle");
+    }
 }
 
 /* ---- TLS: the server certificate (SERVER_CERT_CONTEXT, _CHAIN_CONTEXT, SECURITY_CERTIFICATE_STRUCT, _KEY_BITNESS,
@@ -561,6 +579,36 @@ int main(int argc, char **argv)
         tls_port = (INTERNET_PORT)atoi(argv[2]);
         tls_sync_tests();
         tls_async_tests();
+        /* Audit High #7: narrow SECURITY_FLAG_IGNORE_CERT_DATE_INVALID must NOT disable unknown-CA
+         * verification, and unverified TLS sessions must NOT pollute the session's shared CURLSH. */
+        {
+            HINTERNET s = WinHttpOpen(L"TitaniaTest/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+            HINTERNET c = WinHttpConnect(s, L"127.0.0.1", tls_port, 0);
+            /* 1. Only IGNORE_CERT_DATE_INVALID set on self-signed server: MUST still fail (unknown CA) */
+            HINTERNET r1 = WinHttpOpenRequest(c, L"GET", L"/hello", NULL, NULL, NULL, WINHTTP_FLAG_SECURE);
+            DWORD f_date = SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+            CHECK(r1 && WinHttpSetOption(r1, WINHTTP_OPTION_SECURITY_FLAGS, &f_date, sizeof f_date), "set date-only ignore");
+            SetLastError(0);
+            CHECK(!WinHttpSendRequest(r1, NULL, 0, NULL, 0, 0, 0) && GetLastError() == ERROR_WINHTTP_SECURE_FAILURE,
+                  "date-only ignore must still reject untrusted CA (err %lu)", GetLastError());
+            WinHttpCloseHandle(r1);
+            /* 2. Full ignore succeeds on this session */
+            HINTERNET r2 = WinHttpOpenRequest(c, L"GET", L"/hello", NULL, NULL, NULL, WINHTTP_FLAG_SECURE);
+            DWORD f_all = SECURITY_FLAG_IGNORE_UNKNOWN_CA | SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE |
+                          SECURITY_FLAG_IGNORE_CERT_CN_INVALID | SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+            CHECK(r2 && WinHttpSetOption(r2, WINHTTP_OPTION_SECURITY_FLAGS, &f_all, sizeof f_all), "set all ignore");
+            CHECK(WinHttpSendRequest(r2, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(r2, NULL) && status_of(r2) == 200,
+                  "all-ignore TLS request succeeds");
+            WinHttpCloseHandle(r2);
+            /* 3. Strict request on the SAME session MUST still fail (no CURLSH session reuse from r2!) */
+            HINTERNET r3 = WinHttpOpenRequest(c, L"GET", L"/hello", NULL, NULL, NULL, WINHTTP_FLAG_SECURE);
+            SetLastError(0);
+            CHECK(!WinHttpSendRequest(r3, NULL, 0, NULL, 0, 0, 0) && GetLastError() == ERROR_WINHTTP_SECURE_FAILURE,
+                  "strict request on same session must not reuse unverified TLS session (err %lu)", GetLastError());
+            WinHttpCloseHandle(r3);
+            WinHttpCloseHandle(c);
+            WinHttpCloseHandle(s);
+        }
     } else printf("winhttp: no TLS server, TLS option tests skipped\n");
     if (!fails) printf("WINHTTP OK\n");
     return fails != 0;

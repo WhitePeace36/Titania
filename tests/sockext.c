@@ -1222,6 +1222,21 @@ static void addrinfo_ex(void)
     CHECK(WaitForSingleObject(gai_cb_done, 5000) == WAIT_OBJECT_0 && gai_cb_err == 0 && wr);
     if (wr) FreeAddrInfoExW(wr);
     CloseHandle(ctx_ev); CloseHandle(gai_cb_done);
+    /* Audit Critical #3: failed async GetAddrInfoExW on native gai_lookup pthread must NOT touch TEB / SIGSEGV */
+    {
+        ADDRINFOEXW ah = { 0 }; ah.ai_family = AF_INET; ah.ai_flags = AI_NUMERICHOST;
+        ResetEvent(wov.hEvent); wr = (ADDRINFOEXW *)(ULONG_PTR)0x1;
+        CHECK(GetAddrInfoExW(L"not-an-ip-literal", NULL, NS_ALL, NULL, &ah, &wr, NULL, &wov, NULL, NULL) == WSA_IO_PENDING);
+        CHECK(WaitForSingleObject(wov.hEvent, 5000) == WAIT_OBJECT_0);
+        int fe = GetAddrInfoExOverlappedResult(&wov);
+        CHECK(fe != 0 && wr == NULL);
+        /* Also with completion routine */
+        gai_cb_done = CreateEventW(NULL, TRUE, FALSE, NULL);
+        OVERLAPPED fov = { 0 }; wr = (ADDRINFOEXW *)(ULONG_PTR)0x1; gai_cb_err = 0; gai_cb_ov = NULL;
+        CHECK(GetAddrInfoExW(L"not-an-ip-literal", NULL, NS_ALL, NULL, &ah, &wr, NULL, &fov, on_gai_done, NULL) == WSA_IO_PENDING);
+        CHECK(WaitForSingleObject(gai_cb_done, 5000) == WAIT_OBJECT_0 && gai_cb_err != 0 && gai_cb_ov == &fov && wr == NULL);
+        CloseHandle(gai_cb_done);
+    }
     /* GetAddrInfoExW with bad/read-only OVERLAPPED fails with WSAEFAULT without crashing */
     void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
     CHECK(GetAddrInfoExW(L"127.0.0.1", NULL, NS_ALL, NULL, &wh, &wr, NULL, (OVERLAPPED *)(ULONG_PTR)1, NULL, NULL) == WSAEFAULT);

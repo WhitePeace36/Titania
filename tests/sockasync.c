@@ -451,6 +451,42 @@ static void overlapped_event_reset(void)
             CHECK(ok2 || WSAGetLastError() == WSA_IO_PENDING);
             CHECK(WaitForSingleObject(cev2, 2000) == WAIT_OBJECT_0);
             CloseHandle(cev2); closesocket(cl2); closesocket(as2);
+
+            /* Audit High #12: AcceptEx buf/overflow validation, closed accept socket, and CancelIo(listen_sock) on rlen > 0 */
+            {
+                struct sockaddr_in a3; SOCKET l3 = listener(&a3);
+                WSAOVERLAPPED aov2 = { 0 }; aov2.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+                SOCKET as3 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                /* 1. rlen + llen + rmlen DWORD overflow -> WSAEFAULT */
+                CHECK(!pAcceptEx(l3, as3, abuf2, 0xFFFFFFF0u, 32, 32, &n, &aov2) && WSAGetLastError() == WSAEFAULT);
+                /* 2. Invalid/read-only buf -> WSAEFAULT */
+                CHECK(!pAcceptEx(l3, as3, (void *)(ULONG_PTR)1, 0, 32, 32, &n, &aov2) && WSAGetLastError() == WSAEFAULT);
+                if (ro) CHECK(!pAcceptEx(l3, as3, ro, 0, 32, 32, &n, &aov2) && WSAGetLastError() == WSAEFAULT);
+                /* 3. Accept socket closed before peer connects -> completes with WSA_OPERATION_ABORTED (no leak/hang) */
+                CHECK(!pAcceptEx(l3, as3, abuf2, 0, sizeof(struct sockaddr_in) + 16, sizeof(struct sockaddr_in) + 16, &n, &aov2)
+                      && WSAGetLastError() == WSA_IO_PENDING);
+                closesocket(as3);
+                SOCKET cl3 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                CHECK(connect(cl3, (struct sockaddr *)&a3, sizeof a3) == 0);
+                CHECK(WaitForSingleObject(aov2.hEvent, 3000) == WAIT_OBJECT_0);
+                DWORD got3 = 0, fl3 = 0;
+                CHECK(!WSAGetOverlappedResult(l3, &aov2, &got3, FALSE, &fl3) && WSAGetLastError() == WSA_OPERATION_ABORTED);
+                closesocket(cl3);
+                /* 4. rlen > 0 waiting for first data on accepted socket: CancelIo(listen_sock) cancels it! */
+                SOCKET as4 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                char rbuf4[64 + 2 * (sizeof(struct sockaddr_in) + 16)];
+                ResetEvent(aov2.hEvent);
+                CHECK(!pAcceptEx(l3, as4, rbuf4, 64, sizeof(struct sockaddr_in) + 16, sizeof(struct sockaddr_in) + 16, &n, &aov2)
+                      && WSAGetLastError() == WSA_IO_PENDING);
+                SOCKET cl4 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                CHECK(connect(cl4, (struct sockaddr *)&a3, sizeof a3) == 0);
+                Sleep(80);   /* let accept4 complete and move op onto as4->rq waiting for recv */
+                CHECK(CancelIo((HANDLE)l3));
+                CHECK(WaitForSingleObject(aov2.hEvent, 3000) == WAIT_OBJECT_0);
+                CHECK(!WSAGetOverlappedResult(l3, &aov2, &got3, FALSE, &fl3) && WSAGetLastError() == WSA_OPERATION_ABORTED);
+                closesocket(cl4); closesocket(as4); closesocket(l3);
+                CloseHandle(aov2.hEvent);
+            }
         }
         if (ro) VirtualFree(ro, 0, MEM_RELEASE);
         closesocket(l2); closesocket(c2); closesocket(s2);

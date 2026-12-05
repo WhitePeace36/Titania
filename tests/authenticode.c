@@ -399,6 +399,37 @@ int main(int argc, char **argv)
     if (trusted) CHECK(CertDeleteCertificateFromStore(trusted), "the test signer removed from the Root store");
     r = verify(signed_);
     CHECK(r == CERT_E_UNTRUSTEDROOT, "signer removed from Root again: %#lx", r);
+
+    /* Audit Critical #1 regression: flipping ASCII case in SignerInfo.issuerAndSerialNumber.issuer
+     * (outside authenticatedAttributes, so OpenSSL X509_find_by_issuer_and_serial still verifies the
+     * signature while raw DER blob_eq fails) must NOT fail open to ERROR_SUCCESS. */
+    {
+        HANDLE hf = CreateFileW(signed_, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        DWORD fsz = hf != INVALID_HANDLE_VALUE ? GetFileSize(hf, NULL) : 0;
+        BYTE *buf = fsz > 0 && fsz < (16u << 20) ? (BYTE *)malloc(fsz) : NULL;
+        DWORD rd = 0;
+        BOOL ok = hf != INVALID_HANDLE_VALUE && buf && ReadFile(hf, buf, fsz, &rd, NULL) && rd == fsz;
+        if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+        if (ok) {
+            const char *needle = "Titania Test Signer";
+            size_t nlen = strlen(needle), last = 0;
+            for (size_t i = 0; i + nlen <= fsz; i++)
+                if (!memcmp(buf + i, needle, nlen)) last = i;
+            CHECK(last > 0, "found SignerInfo issuer string in signed PE");
+            if (last > 0) {
+                buf[last] = 't';   /* "titania Test Signer" in SignerInfo only */
+                HANDLE wf = CreateFileW(L"signed_diff.exe", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+                DWORD wr = 0;
+                CHECK(wf != INVALID_HANDLE_VALUE && WriteFile(wf, buf, fsz, &wr, NULL) && wr == fsz, "write signed_diff.exe");
+                if (wf != INVALID_HANDLE_VALUE) CloseHandle(wf);
+                LONG dr = verify(L"signed_diff.exe");
+                CHECK(dr == CERT_E_UNTRUSTEDROOT, "X509_NAME case differential must not fail open: got %#lx", dr);
+                DeleteFileW(L"signed_diff.exe");
+            }
+        }
+        free(buf);
+    }
+
     timestamps(signed_);
     if (!fails) printf("AUTHENTICODE OK\n");
     return fails != 0;
