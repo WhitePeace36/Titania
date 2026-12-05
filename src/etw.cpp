@@ -403,7 +403,6 @@ static std::string u8_to_acp(const std::string &s)
 
 pthread_mutex_t etw_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t etw_cb_done = PTHREAD_COND_INITIALIZER;
-pthread_cond_t etw_consumer_done = PTHREAD_COND_INITIALIZER;
 
 constexpr size_t MAX_CB_DEPTH = 32;
 struct ActiveCbStack {
@@ -458,8 +457,7 @@ struct BufferedEvent {
     std::vector<BYTE> data;
 };
 
-struct TraceSession {
-    bool active;
+struct TraceSessionMeta {
     USHORT logger_id;         /* 1..MAX_SESSIONS */
     ULONG64 handle;           /* ((gen << 16) | logger_id), always non-zero */
     std::string name;
@@ -480,6 +478,10 @@ struct TraceSession {
     ULONG buffers_written;
     ULONG events_lost;
     ULONG64 start_time;
+};
+
+struct TraceSession : TraceSessionMeta {
+    bool active;
     std::vector<ProviderEnable> enables;
     std::deque<BufferedEvent> events;
 };
@@ -687,12 +689,31 @@ static void clear_consumer_slot_locked(TraceConsumer &c)
     c.context = nullptr;
 }
 
+static bool props_range_valid(const void *props, size_t off, size_t bytes)
+{
+    if (!props) return false;
+    uintptr_t base = (uintptr_t)props;
+    if (off > (~(uintptr_t)0) - base) return false;
+    uintptr_t start = base + off;
+    if (bytes > (~(uintptr_t)0) - start) return false;
+    return true;
+}
+
+static bool wchar_ptr_readable(const BYTE *ptr, bool first)
+{
+    uintptr_t addr = (uintptr_t)ptr;
+    if (addr > (~(uintptr_t)0) - (sizeof(WCHAR) - 1)) return false;
+    if (first || (((addr + sizeof(WCHAR) - 1) & 4095u) < sizeof(WCHAR)))
+        return tt_mem_readable(ptr, sizeof(WCHAR));
+    return true;
+}
+
 static ULONG trace_props_check(const void *props, ULONG *out_bufsize = nullptr)
 {
     if (!props || !tt_mem_readable(props, sizeof(etw_trace_properties))) return ERROR_INVALID_PARAMETER;
     ULONG size = 0;
     memcpy(&size, props, 4);   /* Wnode.BufferSize */
-    if (size < ETP_SIZE) return ERROR_BAD_LENGTH;
+    if (size < ETP_SIZE || (size_t)size > (~(uintptr_t)0) - (uintptr_t)props) return ERROR_BAD_LENGTH;
     if (out_bufsize) *out_bufsize = size;
     return ERROR_SUCCESS;
 }
@@ -785,13 +806,13 @@ static void encode_prop_string(const std::string &u8, bool wide, std::vector<BYT
     }
 }
 
-static ULONG write_session_props(const TraceSession &s, void *props_ptr, bool wide)
+static ULONG write_session_props(const TraceSessionMeta &s, void *props_ptr, bool wide)
 {
     if (!props_ptr || !tt_mem_writable(props_ptr, sizeof(etw_trace_properties))) return ERROR_INVALID_PARAMETER;
     etw_trace_properties p;
     memcpy(&p, props_ptr, sizeof p);
     ULONG total_sz = p.Wnode.BufferSize;
-    if (total_sz < ETP_SIZE) return ERROR_BAD_LENGTH;
+    if (total_sz < ETP_SIZE || (size_t)total_sz > (~(uintptr_t)0) - (uintptr_t)props_ptr) return ERROR_BAD_LENGTH;
 
     ULONG orig_log_off = p.LogFileNameOffset;
     ULONG orig_name_off = p.LoggerNameOffset;
@@ -807,8 +828,13 @@ static ULONG write_session_props(const TraceSession &s, void *props_ptr, bool wi
         return err;
 
     BYTE *base = (BYTE *)props_ptr;
-    if (!tt_mem_writable(base + name_off, name_buf.size())) return ERROR_BAD_LENGTH;
-    if (!log_buf.empty() && !tt_mem_writable(base + log_off, log_buf.size())) return ERROR_BAD_LENGTH;
+    if (!props_range_valid(props_ptr, name_off, name_buf.size()) ||
+        !tt_mem_writable(base + name_off, name_buf.size()))
+        return ERROR_BAD_LENGTH;
+    if (!log_buf.empty() &&
+        (!props_range_valid(props_ptr, log_off, log_buf.size()) ||
+         !tt_mem_writable(base + log_off, log_buf.size())))
+        return ERROR_BAD_LENGTH;
 
     p.Wnode.HistoricalContext = s.handle;
     p.Wnode.Guid = s.guid;
@@ -838,20 +864,30 @@ static ULONG write_session_props(const TraceSession &s, void *props_ptr, bool wi
     return ERROR_SUCCESS;
 }
 
-static std::string read_prop_string(const void *props_ptr, ULONG total_sz, ULONG off, bool wide)
+static std::string read_prop_string(const void *props_ptr, ULONG total_sz, ULONG off, bool wide, bool *ok = nullptr)
 {
-    if (!off || off < ETP_SIZE || off >= total_sz) return {};
-    const BYTE *base = (const BYTE *)props_ptr + off;
+    if (ok) *ok = true;
+    if (!props_ptr || !off || off < ETP_SIZE || off >= total_sz) return {};
+    if ((size_t)total_sz > (~(uintptr_t)0) - (uintptr_t)props_ptr) {
+        if (ok) *ok = false;
+        return {};
+    }
     ULONG avail = total_sz - off;
     if (avail > 65536u) avail = 65536u;
+    if (!props_range_valid(props_ptr, off, avail)) {
+        if (ok) *ok = false;
+        return {};
+    }
+    const BYTE *base = (const BYTE *)props_ptr + off;
     if (wide) {
         size_t max_w = avail / sizeof(WCHAR);
         std::vector<WCHAR> wbuf;
         for (size_t n = 0; n < max_w; n++) {
             const BYTE *ptr = base + n * sizeof(WCHAR);
-            if ((n == 0 || (((uintptr_t)ptr & 4095u) < sizeof(WCHAR))) &&
-                !tt_mem_readable(ptr, sizeof(WCHAR)))
-                break;
+            if (!wchar_ptr_readable(ptr, n == 0)) {
+                if (ok) *ok = false;
+                return {};
+            }
             WCHAR ch = 0;
             memcpy(&ch, ptr, sizeof ch);
             if (!ch) break;
@@ -866,8 +902,10 @@ static std::string read_prop_string(const void *props_ptr, ULONG total_sz, ULONG
     std::string abuf;
     for (size_t n = 0; n < avail; n++) {
         const BYTE *ptr = base + n;
-        if ((n == 0 || (((uintptr_t)ptr & 4095u) == 0)) && !tt_mem_readable(ptr, 1))
-            break;
+        if ((n == 0 || (((uintptr_t)ptr & 4095u) == 0)) && !tt_mem_readable(ptr, 1)) {
+            if (ok) *ok = false;
+            return {};
+        }
         char ch = (char)*ptr;
         if (!ch) break;
         abuf.push_back(ch);
@@ -980,15 +1018,15 @@ static ULONG write_event_impl(ULONGLONG h, const etw_event_descriptor *desc, con
     if (str_only) {
         constexpr size_t MAX_STR_WCHARS = 32766; /* leaves room for trailing NUL within 65534 bytes */
         size_t wl = 0;
-        while (true) {
-            const BYTE *ptr = (const BYTE *)(str_only + wl);
-            if ((wl == 0 || (((uintptr_t)ptr & 4095u) < sizeof(WCHAR))) &&
-                !tt_mem_readable(ptr, sizeof(WCHAR)))
+        while (wl < MAX_STR_WCHARS) {
+            if (wl * sizeof(WCHAR) > (~(uintptr_t)0) - (uintptr_t)str_only)
+                return ERROR_NOACCESS;
+            const BYTE *ptr = (const BYTE *)((uintptr_t)str_only + wl * sizeof(WCHAR));
+            if (!wchar_ptr_readable(ptr, wl == 0))
                 return ERROR_NOACCESS;
             WCHAR ch = 0;
             memcpy(&ch, ptr, sizeof ch);
             if (!ch) break;
-            if (wl >= MAX_STR_WCHARS) break;
             wl++;
         }
         size_t nb = (wl + 1) * sizeof(WCHAR);
@@ -1091,7 +1129,9 @@ static ULONG start_trace_impl(ULONG64 *h, const std::string &name_u8, void *prop
     if (p.LogFileNameOffset && (p.LogFileNameOffset < ETP_SIZE || p.LogFileNameOffset >= total_sz))
         return ERROR_INVALID_PARAMETER;
 
-    std::string log_file = read_prop_string(props_ptr, total_sz, p.LogFileNameOffset, wide);
+    bool lf_ok = true;
+    std::string log_file = read_prop_string(props_ptr, total_sz, p.LogFileNameOffset, wide, &lf_ok);
+    if (!lf_ok) return ERROR_NOACCESS;
 
     /* Validate space and non-overlapping offsets before allocating a session slot. */
     std::vector<BYTE> name_buf, log_buf;
@@ -1102,8 +1142,11 @@ static ULONG start_trace_impl(ULONG64 *h, const std::string &name_u8, void *prop
                                               (ULONG)name_buf.size(), (ULONG)log_buf.size(),
                                               chk_name_off, chk_log_off))
         return err;
-    if (!tt_mem_writable((BYTE *)props_ptr + chk_name_off, name_buf.size()) ||
-        (!log_buf.empty() && !tt_mem_writable((BYTE *)props_ptr + chk_log_off, log_buf.size())))
+    if (!props_range_valid(props_ptr, chk_name_off, name_buf.size()) ||
+        !tt_mem_writable((BYTE *)props_ptr + chk_name_off, name_buf.size()) ||
+        (!log_buf.empty() &&
+         (!props_range_valid(props_ptr, chk_log_off, log_buf.size()) ||
+          !tt_mem_writable((BYTE *)props_ptr + chk_log_off, log_buf.size()))))
         return ERROR_BAD_LENGTH;
 
     tt::ScopedLock lock(etw_lock);
@@ -1164,6 +1207,15 @@ static ULONG control_trace_impl(ULONG64 h, const std::string &name_u8, bool has_
     if (ULONG e = trace_props_check(props_ptr, &total_sz)) return e;
     if (!h && !has_name) return ERROR_INVALID_PARAMETER;
 
+    etw_trace_properties upd_props = {};
+    std::string upd_lf;
+    if (code == 2) {
+        memcpy(&upd_props, props_ptr, sizeof upd_props);
+        bool lf_ok = true;
+        upd_lf = read_prop_string(props_ptr, total_sz, upd_props.LogFileNameOffset, wide, &lf_ok);
+        if (!lf_ok) return ERROR_NOACCESS;
+    }
+
     std::vector<PendingCallback> disable_cbs;
     ULONG rc = ERROR_SUCCESS;
     {
@@ -1205,15 +1257,12 @@ static ULONG control_trace_impl(ULONG64 h, const std::string &name_u8, bool has_
             break;
         }
         case 2: { /* EVENT_TRACE_CONTROL_UPDATE */
-            etw_trace_properties p;
-            memcpy(&p, props_ptr, sizeof p);
-            std::string lf = read_prop_string(props_ptr, total_sz, p.LogFileNameOffset, wide);
-            TraceSession updated = *s;
-            updated.enable_flags = p.EnableFlags;
-            if (p.FlushTimer) updated.flush_timer = p.FlushTimer;
-            if (p.MaximumBuffers) updated.max_buffers = p.MaximumBuffers;
-            if (p.LogFileMode) updated.log_file_mode = p.LogFileMode;
-            if (!lf.empty()) updated.log_file = lf;
+            TraceSessionMeta updated = *s;
+            updated.enable_flags = upd_props.EnableFlags;
+            if (upd_props.FlushTimer) updated.flush_timer = upd_props.FlushTimer;
+            if (upd_props.MaximumBuffers) updated.max_buffers = upd_props.MaximumBuffers;
+            if (upd_props.LogFileMode) updated.log_file_mode = upd_props.LogFileMode;
+            if (!upd_lf.empty()) updated.log_file = std::move(upd_lf);
             rc = write_session_props(updated, props_ptr, wide);
             if (rc == ERROR_SUCCESS) {
                 s->enable_flags = updated.enable_flags;
@@ -2105,10 +2154,8 @@ static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_fil
             c->logfile_copy.EventsLost = b.lf.EventsLost;
             c->logfile_copy.CurrentTime = b.lf.CurrentTime;
             c->in_process--;
-            if (c->closing && c->in_process == 0) {
+            if (c->closing && c->in_process == 0)
                 clear_consumer_slot_locked(*c);
-                pthread_cond_broadcast(&etw_consumer_done);
-            }
         }
     }
     return rc;

@@ -1142,6 +1142,100 @@ static void test_review_regressions(void)
             FreeLibrary(tdh);
         }
     }
+
+    /* ---- R1: 32-bit pointer wraparound in EVENT_TRACE_PROPERTIES offsets ---- */
+    {
+        struct {
+            BYTE guard_before[64];
+            EVENT_TRACE_PROPERTIES p;
+            WCHAR buf[64];
+        } sp;
+        BYTE expected_guard[64];
+        memset(expected_guard, 0x5A, sizeof expected_guard);
+        memset(sp.guard_before, 0x5A, sizeof sp.guard_before);
+        TRACEHANDLE sh = 0;
+
+        /* StartTraceA with 1-char name ("a" -> 2 bytes): BufferSize=0xFFFFFFFF, LoggerNameOffset=0xFFFFFFFC */
+        memset(&sp.p, 0, sizeof sp.p);
+        memset(sp.buf, 0, sizeof sp.buf);
+        sp.p.Wnode.BufferSize = 0xFFFFFFFFu;
+        sp.p.LoggerNameOffset = 0xFFFFFFFCu;
+        CHECK(StartTraceA(&sh, "a", &sp.p) == ERROR_BAD_LENGTH && sh == 0);
+        CHECK(memcmp(sp.guard_before, expected_guard, sizeof expected_guard) == 0);
+
+        /* StartTraceW with 1-char name (L"a" -> 4 bytes): BufferSize=0xFFFFFFFF, LoggerNameOffset=0xFFFFFFFA */
+        memset(&sp.p, 0, sizeof sp.p);
+        memset(sp.buf, 0, sizeof sp.buf);
+        sp.p.Wnode.BufferSize = 0xFFFFFFFFu;
+        sp.p.LoggerNameOffset = 0xFFFFFFFAu;
+        CHECK(StartTraceW(&sh, L"a", &sp.p) == ERROR_BAD_LENGTH && sh == 0);
+        CHECK(memcmp(sp.guard_before, expected_guard, sizeof expected_guard) == 0);
+
+        /* Also test LoggerNameOffset=0xFFFFFFFC with StartTraceW(L"a") */
+        memset(&sp.p, 0, sizeof sp.p);
+        sp.p.Wnode.BufferSize = 0xFFFFFFFFu;
+        sp.p.LoggerNameOffset = 0xFFFFFFFCu;
+        CHECK(StartTraceW(&sh, L"a", &sp.p) == ERROR_BAD_LENGTH && sh == 0);
+        CHECK(memcmp(sp.guard_before, expected_guard, sizeof expected_guard) == 0);
+    }
+
+    /* ---- R2: odd-aligned WCHAR* crossing page offset 4095 into PAGE_NOACCESS ---- */
+    {
+        BYTE *pages = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(pages != NULL);
+        if (pages) {
+            DWORD old_prot = 0;
+            CHECK(VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &old_prot));
+
+            struct { EVENT_TRACE_PROPERTIES p; WCHAR buf[128]; } sp;
+            memset(&sp, 0, sizeof sp);
+            sp.p.Wnode.BufferSize = sizeof sp;
+            sp.p.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+            TRACEHANDLE sh = 0;
+            CHECK(StartTraceW(&sh, L"TitaniaR2Sess", &sp.p) == ERROR_SUCCESS && sh);
+
+            static const GUID g_r2 = { 0x32090002, 1, 2, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+            REGHANDLE rh = 0;
+            CHECK(EventRegister(&g_r2, NULL, NULL, &rh) == ERROR_SUCCESS);
+            CHECK(EnableTraceEx2(sh, &g_r2, EVENT_CONTROL_CODE_ENABLE_PROVIDER, 5, ~0ULL, 0, 0, NULL) == ERROR_SUCCESS);
+
+            /* EventWriteString: odd-aligned pointer directly at page_end - 1 (offset 4095) */
+            pages[4095] = 'X';
+            CHECK(EventWriteString(rh, 4, 1, (const WCHAR *)(pages + 4095)) == ERROR_NOACCESS);
+
+            /* EventWriteString: odd-aligned pointer starting at page_end - 3 (offset 4093),
+             * valid WCHAR at [4093,4094] then straddling [4095,4096] into PAGE_NOACCESS */
+            pages[4093] = 'A';
+            pages[4094] = 0;
+            pages[4095] = 'B';
+            CHECK(EventWriteString(rh, 4, 1, (const WCHAR *)(pages + 4093)) == ERROR_NOACCESS);
+
+            /* ControlTraceW(UPDATE): LogFileNameOffset at offset 4095 (page_end - 1) */
+            EVENT_TRACE_PROPERTIES *up = (EVENT_TRACE_PROPERTIES *)pages;
+            memset(up, 0, sizeof *up);
+            up->Wnode.BufferSize = 4096 + 64;
+            up->LoggerNameOffset = sizeof *up;
+            up->LogFileNameOffset = 4095;
+            pages[4095] = 'Y';
+            CHECK(ControlTraceW(sh, NULL, up, EVENT_TRACE_CONTROL_UPDATE) == ERROR_NOACCESS);
+
+            /* ControlTraceW(UPDATE): LogFileNameOffset at offset 4093, advancing into [4095,4096] */
+            memset(up, 0, sizeof *up);
+            up->Wnode.BufferSize = 4096 + 64;
+            up->LoggerNameOffset = sizeof *up;
+            up->LogFileNameOffset = 4093;
+            pages[4093] = 'A';
+            pages[4094] = 0;
+            pages[4095] = 'B';
+            CHECK(ControlTraceW(sh, NULL, up, EVENT_TRACE_CONTROL_UPDATE) == ERROR_NOACCESS);
+
+            /* Verify session and etw_lock remain completely healthy afterward */
+            CHECK(QueryTraceW(sh, NULL, &sp.p) == ERROR_SUCCESS);
+            CHECK(EventUnregister(rh) == ERROR_SUCCESS);
+            CHECK(StopTraceW(sh, NULL, &sp.p) == ERROR_SUCCESS);
+            VirtualFree(pages, 0, MEM_RELEASE);
+        }
+    }
 }
 
 int main(void)
