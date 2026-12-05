@@ -14,6 +14,7 @@
 #include <unistd.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
 
@@ -159,6 +160,43 @@ static WINAPI BOOL tt_CryptStringToBinaryW(const WCHAR *s, DWORD n, DWORD flags,
 /* ---- DPAPI: AES-256-GCM with a per-prefix key ---- */
 namespace {
 struct DATA_BLOB_ { DWORD cbData; BYTE *pbData; };
+bool read_dpapi_key_file(const std::string &path, unsigned char out[32])
+{
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return false;
+    size_t got = 0;
+    while (got < 32) {
+        ssize_t r = read(fd, out + got, 32 - got);
+        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    if (got == 32) return true;
+    OPENSSL_cleanse(out, 32);
+    return false;
+}
+bool write_full_fd(int fd, const unsigned char *buf, size_t n)
+{
+    size_t off = 0;
+    while (off < n) {
+        ssize_t w = write(fd, buf + off, n - off);
+        if (w < 0) { if (errno == EINTR) continue; return false; }
+        if (w == 0) return false;
+        off += (size_t)w;
+    }
+    return true;
+}
+bool fill_random(unsigned char *buf, size_t n)
+{
+    size_t off = 0;
+    while (off < n) {
+        ssize_t r = getrandom(buf + off, n - off, 0);
+        if (r < 0) { if (errno == EINTR) continue; return false; }
+        off += (size_t)r;
+    }
+    return true;
+}
 bool dpapi_key(unsigned char key[32], bool reload = false)
 {
     static unsigned char k[32]; static bool have;
@@ -167,17 +205,62 @@ bool dpapi_key(unsigned char key[32], bool reload = false)
     if (reload) have = false;   /* (read dpapi.key again: another process may have replaced it) */
     if (!have) {
         std::string path = std::string(tt_prefix) + "/dpapi.key";
-        int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd >= 0) { have = read(fd, k, 32) == 32; close(fd); }
-        if (!have) {
-            if (getrandom(k, 32, 0) != 32) return false;
-            fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-            if (fd < 0) return false;
-            have = write(fd, k, 32) == 32; close(fd);
+        if (read_dpapi_key_file(path, k)) {
+            have = true;
+        } else {
+            unsigned char cand[32];
+            if (!fill_random(cand, sizeof cand)) return false;
+            /* Publish atomically via a unique temp file + link() so concurrent processes racing to
+             * initialize dpapi.key never see a partial file and never fail permanently on EEXIST. */
+            std::string tmp;
+            int tfd = -1;
+            for (int attempt = 0; attempt < 32 && tfd < 0; attempt++) {
+                unsigned char rnd[8];
+                if (!fill_random(rnd, sizeof rnd)) { OPENSSL_cleanse(cand, sizeof cand); return false; }
+                char suf[32];
+                snprintf(suf, sizeof suf, ".tmp.%02x%02x%02x%02x%02x%02x%02x%02x",
+                         rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]);
+                tmp = path + suf;
+                tfd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+                if (tfd < 0 && errno != EEXIST) break;
+            }
+            bool linked = false;
+            int link_err = 0;
+            if (tfd >= 0) {
+                bool wok = write_full_fd(tfd, cand, sizeof cand) && (fsync(tfd) == 0 || errno == EINVAL || errno == EROFS);
+                if (close(tfd) != 0) wok = false;
+                if (wok) {
+                    if (link(tmp.c_str(), path.c_str()) == 0) linked = true;
+                    else link_err = errno;
+                }
+                unlink(tmp.c_str());
+            }
+            if (linked) {
+                memcpy(k, cand, 32);
+                have = true;
+            } else if (link_err == EEXIST) {
+                have = read_dpapi_key_file(path, k);
+            } else if (link_err == EPERM || link_err == EOPNOTSUPP || link_err == ENOSYS || link_err == EXDEV) {
+                int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+                if (fd >= 0) {
+                    bool wok = write_full_fd(fd, cand, sizeof cand) && (fsync(fd) == 0 || errno == EINVAL || errno == EROFS);
+                    if (close(fd) != 0) wok = false;
+                    if (wok) { memcpy(k, cand, 32); have = true; }
+                    else unlink(path.c_str());
+                } else if (errno == EEXIST) {
+                    for (int tries = 0; tries < 50; tries++) {
+                        if (read_dpapi_key_file(path, k)) { have = true; break; }
+                        struct timespec ts = { 0, 1000000 };
+                        nanosleep(&ts, nullptr);
+                    }
+                }
+            }
+            OPENSSL_cleanse(cand, sizeof cand);
         }
     }
+    if (!have) return false;
     memcpy(key, k, 32);
-    return have;
+    return true;
 }
 }
 bool tt_dpapi_key(unsigned char key[32], bool reload) { return dpapi_key(key, reload); }   /* the credential manager's file store (credman.cpp) */
@@ -188,7 +271,7 @@ bool dpapi_seal(const BYTE *in, size_t n, std::vector<BYTE> &out, const BYTE *aa
     unsigned char key[32];
     if (!dpapi_key(key)) return false;
     out.resize(28 + n);
-    if (getrandom(out.data(), 12, 0) != 12) return false;
+    if (!fill_random(out.data(), 12)) { OPENSSL_cleanse(key, 32); return false; }
     EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new(); int l = 0, la = 0;
     bool ok = EVP_EncryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, out.data()) && (!naad || EVP_EncryptUpdate(c, NULL, &la, aad, (int)naad)) &&
               (!n || EVP_EncryptUpdate(c, out.data() + 28, &l, in, (int)n)) &&
@@ -221,7 +304,7 @@ static WINAPI BOOL tt_CryptProtectData(DATA_BLOB_ *in, const WCHAR *desc, DATA_B
     BYTE *b = (BYTE *)tt_local_alloc(total, false);
     memcpy(b, "TTDP", 4); memcpy(b + 4, &dl, 4); if (dl) memcpy(b + 8, desc, dl);
     BYTE *nonce = b + hdr, *tag = nonce + 12, *ct = tag + 16;
-    if (getrandom(nonce, 12, 0) != 12) { tt_heap_free(b); return FALSE; }
+    if (!fill_random(nonce, 12)) { OPENSSL_cleanse(key, 32); tt_heap_free(b); return FALSE; }
     EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new(); int l;
     int ok = EVP_EncryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, nonce) && EVP_EncryptUpdate(c, NULL, &l, b, (int)hdr);
     if (ok && entropy && entropy->cbData) ok = EVP_EncryptUpdate(c, NULL, &l, entropy->pbData, (int)entropy->cbData);
@@ -247,7 +330,7 @@ static WINAPI BOOL tt_CryptUnprotectData(DATA_BLOB_ *in, WCHAR **desc, DATA_BLOB
     if (ok && entropy && entropy->cbData) ok = EVP_DecryptUpdate(c, NULL, &l, entropy->pbData, (int)entropy->cbData);
     ok = ok && EVP_DecryptUpdate(c, p, &l, ct, (int)clen) && EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_SET_TAG, 16, tag) && EVP_DecryptFinal_ex(c, p + l, &l2);
     EVP_CIPHER_CTX_free(c); OPENSSL_cleanse(key, 32);
-    if (!ok) { tt_heap_free(p); tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
+    if (!ok) { if (clen) OPENSSL_cleanse(p, clen); tt_heap_free(p); tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
     out->cbData = clen; out->pbData = p;
     if (desc) { *desc = (WCHAR *)tt_local_alloc(dl ? dl : 2, true); if (dl) memcpy(*desc, in->pbData + 8, dl); }
     return TRUE;
@@ -279,7 +362,7 @@ BOOL protect_memory(void *p, DWORD n, DWORD flags, bool enc)
     EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new(); int o1 = 0, o2 = 0;
     bool ok = c && EVP_CipherInit_ex(c, EVP_aes_256_cbc(), NULL, key, iv, enc) && EVP_CIPHER_CTX_set_padding(c, 0) &&
               EVP_CipherUpdate(c, (unsigned char *)p, &o1, (const unsigned char *)p, (int)n) && EVP_CipherFinal_ex(c, (unsigned char *)p + o1, &o2);
-    EVP_CIPHER_CTX_free(c); OPENSSL_cleanse(key, 32);
+    EVP_CIPHER_CTX_free(c); OPENSSL_cleanse(key, 32); OPENSSL_cleanse(iv, sizeof iv); OPENSSL_cleanse(ivh, sizeof ivh);
     return ok ? TRUE : fail(ERROR_INVALID_PARAMETER);
 }
 }
