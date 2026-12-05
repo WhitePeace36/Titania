@@ -457,10 +457,12 @@ static void map_pointer(struct tt_wl_window *ww, wl_fixed_t fx, wl_fixed_t fy, d
 /* the compositor's move/resize ended: the pointer is ours again (or never left: it refused) */
 void tt_wl::grab_end(void)
 {
+    tt_wl_lock();
     struct tt_wl_window *g = wl.grab_ww;
-    if (!g) return;
+    tt_window *win = g ? g->win : NULL;
     wl.grab_ww = NULL;
-    if (g->win) tt_user_on_grab_end(g->win);
+    tt_wl_unlock();
+    if (win) tt_user_on_grab_end(win);
 }
 /* the current wl_pointer.frame group had an absolute position the program got (we had not asked for a
  * lock when it was dispatched: ptr_motion drops positions from then on), and the group's relative_motion
@@ -472,19 +474,28 @@ static unsigned rel_delay_ms;   /* test hook: the event thread waits this long b
 static void abs_seen(struct wl_pointer *p) { if (wl_pointer_get_version(p) >= 5) frame_abs_seen = true; }
 static void ptr_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y)
 {
-    if (wl.grab_ww && wl.grab_left) grab_end();
     tt_wl_lock();
+    tt_window *grab_win = NULL;
+    if (wl.grab_ww && wl.grab_left) { grab_win = wl.grab_ww->win; wl.grab_ww = NULL; }
     struct tt_wl_window *ww = surface_window(s);
     tt_window *win = ww ? ww->win : NULL;
-    if (!ww || !win) { tt_wl_unlock(); return; }
+    if (!ww || !win) {
+        tt_wl_unlock();
+        if (grab_win) tt_user_on_grab_end(grab_win);
+        return;
+    }
     wl.pointer_serial = serial;
     wl.pointer_focus = ww;
     pointer_surface = s;
     apply_cursor();
     update_constraint();
+    double ax = 0, ay = 0;
+    bool send_motion = !warp_swallow(ww, x, y);
+    if (send_motion) map_pointer(ww, x, y, &ax, &ay);
     tt_wl_unlock();
+    if (grab_win) tt_user_on_grab_end(grab_win);
     tt_user_on_pointer_enter(win, true);
-    if (!warp_swallow(ww, x, y)) { double ax, ay; map_pointer(ww, x, y, &ax, &ay); tt_user_on_pointer_motion(win, ax, ay); abs_seen(p); }
+    if (send_motion) { tt_user_on_pointer_motion(win, ax, ay); abs_seen(p); }
 }
 static void ptr_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s)
 {
@@ -501,21 +512,29 @@ static void ptr_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_
 }
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y)
 {
+    tt_wl_lock();
     struct tt_wl_window *ww = wl.pointer_focus;
-    if (!ww || !ww->win || wl.locked || warp_swallow(ww, x, y)) return;
+    tt_window *win = ww ? ww->win : NULL;
+    if (!ww || !win || wl.locked || warp_swallow(ww, x, y)) { tt_wl_unlock(); return; }
     double ax, ay; map_pointer(ww, x, y, &ax, &ay);
-    tt_user_on_pointer_motion(ww->win, ax, ay);
+    tt_wl_unlock();
+    tt_user_on_pointer_motion(win, ax, ay);
     abs_seen(p);
 }
 void tt_wl::ptr_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t, uint32_t button, uint32_t state)
 {
+    bool pressed = state == WL_POINTER_BUTTON_STATE_PRESSED;
+    if (!pressed) drag_refused();
+    tt_wl_lock();
     wl.last_serial = serial;
-    if (state != WL_POINTER_BUTTON_STATE_PRESSED) drag_refused();
-    if (state == WL_POINTER_BUTTON_STATE_PRESSED) { wl.button_serial = serial; wl.buttons_down++; }
+    if (pressed) { wl.button_serial = serial; wl.buttons_down++; }
     else if (wl.buttons_down > 0) wl.buttons_down--;
-    if (wl.grab_ww) grab_end();   /* the compositor did not take the drag (or gave it back) */
+    bool end_grab = wl.grab_ww != NULL;
     struct tt_wl_window *ww = wl.pointer_focus;
-    if (ww && ww->win) tt_user_on_pointer_button(ww->win, button, state == WL_POINTER_BUTTON_STATE_PRESSED);
+    tt_window *win = ww ? ww->win : NULL;
+    tt_wl_unlock();
+    if (end_grab) grab_end();   /* the compositor did not take the drag (or gave it back) */
+    if (win) tt_user_on_pointer_button(win, button, pressed);
 }
 static int axis_acc[2];
 static bool axis_have120;
@@ -523,8 +542,11 @@ static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, w
 {
     if (axis_have120) return;
     /* fallback for compositors without value120: 10 units ~= one notch */
+    tt_wl_lock();
     struct tt_wl_window *ww = wl.pointer_focus;
-    if (ww && ww->win) tt_user_on_pointer_axis(ww->win, axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL, (int)(-wl_fixed_to_double(value) * 12));
+    tt_window *win = ww ? ww->win : NULL;
+    tt_wl_unlock();
+    if (win) tt_user_on_pointer_axis(win, axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL, (int)(-wl_fixed_to_double(value) * 12));
 }
 static void ptr_frame(void *d, struct wl_pointer *p) { axis_have120 = false; frame_abs_seen = false; }
 static void ptr_axis_source(void *d, struct wl_pointer *p, uint32_t s) {}
@@ -534,9 +556,13 @@ static void ptr_axis_value120(void *d, struct wl_pointer *p, uint32_t axis, int3
 {
     /* value120 maps 1:1 to WHEEL_DELTA (120 per notch); Wayland down = positive, Win32 down = negative */
     axis_have120 = true;
+    if (axis > 1) return;
+    tt_wl_lock();
     struct tt_wl_window *ww = wl.pointer_focus;
+    tt_window *win = ww ? ww->win : NULL;
+    tt_wl_unlock();
     axis_acc[axis] += v120;
-    if (ww && ww->win && axis_acc[axis]) { tt_user_on_pointer_axis(ww->win, axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL, axis == WL_POINTER_AXIS_VERTICAL_SCROLL ? -axis_acc[axis] : axis_acc[axis]); axis_acc[axis] = 0; }
+    if (win && axis_acc[axis]) { tt_user_on_pointer_axis(win, axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL, axis == WL_POINTER_AXIS_VERTICAL_SCROLL ? -axis_acc[axis] : axis_acc[axis]); axis_acc[axis] = 0; }
 }
 static void ptr_axis_rel_dir(void *d, struct wl_pointer *p, uint32_t a, uint32_t dir) {}
 const struct wl_pointer_listener tt_wl::pointer_listener = {
@@ -572,36 +598,44 @@ bool tt_wl::clip_pending;   /* the clipboard: our selection waits for the keyboa
 bool tt_wl::clip_awaiting; uint32_t tt_wl::clip_await_serial;   /* the focus came: the queued set waits for its selection event */
 static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s, struct wl_array *keys)
 {
+    tt_wl_lock();
     struct tt_wl_window *ww = surface_window(s);
     wl.last_serial = serial;
     if (ww) { wl.focus_away = false; __atomic_add_fetch(&wl.focus_epoch, 1, __ATOMIC_RELEASE); }
     if (ww && ww->is_popup) {   /* our grabbing menu has the keyboard: keys still go to its owner */
         while (ww->is_popup && ww->parent) ww = ww->parent;
         wl.keyboard_focus = ww;
+        tt_wl_unlock();
         clip_set_pending(serial);
         return;
     }
     wl.keyboard_focus = ww;
+    bool back = keyboard_grabbed_away && ww;
+    if (back) keyboard_grabbed_away = false;
+    tt_window *win = (!back && ww) ? ww->win : NULL;
+    tt_wl_unlock();
     clip_set_pending(serial);   /* a selection set without the focus */
     update_inhibit(ww);
-    if (keyboard_grabbed_away && ww) { keyboard_grabbed_away = false; update_constraint(); return; }   /* back from our popup: still active */
-    if (ww && ww->win) tt_user_on_focus(ww->win, true);
+    if (win) tt_user_on_focus(win, true);
     update_constraint();
 }
 void tt_wl::stop_repeat(void) { struct itimerspec its = { 0 }; if (wl.repeat_fd >= 0) timerfd_settime(wl.repeat_fd, 0, &its, NULL); wl.repeat_key = 0; }
 static void kb_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s)
 {
-    struct tt_wl_window *ww = surface_window(s);
     stop_repeat();
-    if (ww && ww->is_popup) return;
-    if (ngrab) { keyboard_grabbed_away = true; return; }   /* to our own menu: the window stays active */
-    if (ww && ww->win) tt_user_on_focus(ww->win, false);
+    tt_wl_lock();
+    struct tt_wl_window *ww = surface_window(s);
+    if (ww && ww->is_popup) { tt_wl_unlock(); return; }
+    if (ngrab) { keyboard_grabbed_away = true; tt_wl_unlock(); return; }   /* to our own menu: the window stays active */
+    tt_window *win = ww ? ww->win : NULL;
     if (wl.keyboard_focus == ww) wl.keyboard_focus = NULL;
     /* not for a surface we destroyed or hid (ShowWindow(SW_HIDE) unmaps it, shown is cleared first): the compositor moving
      * the focus away from it is no other program's doing; the process stays the foreground one, as on Windows (a splash
      * hidden, the main window shown: its SetForegroundWindow succeeds). Bug (review 241 M1): any leave counted. */
     if (ww && ww->shown) wl.focus_away = true;
-    tt_wl_lock(); ksi_focus_lost(ww); tt_wl_unlock();
+    ksi_focus_lost(ww);
+    tt_wl_unlock();
+    if (win) tt_user_on_focus(win, false);
     update_inhibit(ww);
     update_constraint();
 }
@@ -609,14 +643,24 @@ static void kb_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
  * event thread gets it; then whether another program is taken to be in front (-1: ww has no surface) */
 int tt_wl_test_keyboard(struct tt_wl_window *ww, bool enter)
 {
-    if (!ww || !ww->surface) return -1;
-    if (enter) { struct wl_array keys; wl_array_init(&keys); kb_enter(NULL, NULL, wl.last_serial, ww->surface, &keys); wl_array_release(&keys); }
-    else kb_leave(NULL, NULL, wl.last_serial, ww->surface);
-    return wl.focus_away;
+    tt_wl_lock();
+    struct wl_surface *surf = ww ? ww->surface : NULL;
+    uint32_t serial = wl.last_serial;
+    tt_wl_unlock();
+    if (!surf) return -1;
+    if (enter) { struct wl_array keys; wl_array_init(&keys); kb_enter(NULL, NULL, serial, surf, &keys); wl_array_release(&keys); }
+    else kb_leave(NULL, NULL, serial, surf);
+    tt_wl_lock();
+    int r = wl.focus_away;
+    tt_wl_unlock();
+    return r;
 }
 void tt_wl::key_event(uint32_t key, bool down, bool repeat)
 {
+    tt_wl_lock();
     struct tt_wl_window *ww = wl.keyboard_focus;
+    tt_window *win = ww ? ww->win : NULL;
+    tt_wl_unlock();
     uint32_t sym = 0, utf = 0;
     if (wl.keymap) {
         const xkb_keysym_t *syms;
@@ -624,13 +668,16 @@ void tt_wl::key_event(uint32_t key, bool down, bool repeat)
         if (xkb_keymap_key_get_syms_by_level(wl.keymap, key + 8, layout == XKB_LAYOUT_INVALID ? 0 : layout, 0, &syms) > 0) sym = syms[0];
         if (down && wl.xkb_state) utf = xkb_state_key_get_utf32(wl.xkb_state, key + 8);
     }
-    tt_user_on_key(ww ? ww->win : NULL, key, down, sym, utf, repeat);
+    tt_user_on_key(win, key, down, sym, utf, repeat);
 }
 static void kb_key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t t, uint32_t key, uint32_t state)
 {
-    if (wl.grab_ww && wl.grab_left) grab_end();
-    bool down = state == WL_KEYBOARD_KEY_STATE_PRESSED;
+    tt_wl_lock();
+    bool end_grab = wl.grab_ww && wl.grab_left;
     wl.last_serial = serial;
+    tt_wl_unlock();
+    if (end_grab) grab_end();
+    bool down = state == WL_KEYBOARD_KEY_STATE_PRESSED;
     key_event(key, down, false);
     if (down && wl.keymap && xkb_keymap_key_repeats(wl.keymap, key + 8) && wl.repeat_rate > 0 && wl.repeat_fd >= 0) {
         wl.repeat_key = key;

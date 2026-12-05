@@ -48,15 +48,35 @@ static void offer_free(clip_offer *c)
     if (c->offer) wl_data_offer_destroy(c->offer);
     delete c;
 }
-static void offer_offer(void *d, struct wl_data_offer *o, const char *mime) { clip_offer *c = find_offer(o); if (c) c->mimes.push_back(mime); }
-static void offer_source_actions(void *d, struct wl_data_offer *o, uint32_t a) { clip_offer *c = find_offer(o); if (c) c->src_actions = a; }
-static void offer_action(void *d, struct wl_data_offer *o, uint32_t a) { clip_offer *c = find_offer(o); if (c) c->action = a; }
+static void offer_offer(void *d, struct wl_data_offer *o, const char *mime)
+{
+    tt_wl_lock();
+    clip_offer *c = find_offer(o);
+    if (c && mime) c->mimes.push_back(mime);
+    tt_wl_unlock();
+}
+static void offer_source_actions(void *d, struct wl_data_offer *o, uint32_t a)
+{
+    tt_wl_lock();
+    clip_offer *c = find_offer(o);
+    if (c) c->src_actions = a;
+    tt_wl_unlock();
+}
+static void offer_action(void *d, struct wl_data_offer *o, uint32_t a)
+{
+    tt_wl_lock();
+    clip_offer *c = find_offer(o);
+    if (c) c->action = a;
+    tt_wl_unlock();
+}
 static const struct wl_data_offer_listener offer_listener = { offer_offer, offer_source_actions, offer_action };
 static void dd_data_offer(void *d, struct wl_data_device *dev, struct wl_data_offer *o)
 {
+    tt_wl_lock();
     clip_offer *c = new clip_offer{ o, {} };
     clip_offers.push_back(c);
     wl_data_offer_add_listener(o, &offer_listener, NULL);
+    tt_wl_unlock();
 }
 /* drag and drop from other clients: files (text/uri-list) dropped on a window that accepts them
  * (WS_EX_ACCEPTFILES) arrive as WM_DROPFILES; the data is read on a helper thread, since the drag
@@ -74,63 +94,90 @@ static bool offer_has(struct wl_data_offer *o, const char *mime)
 }
 static std::vector<std::string> dnd_mimes(void) { clip_offer *c = find_offer(dnd.offer); return c ? c->mimes : std::vector<std::string>(); }
 static uint32_t dnd_src_actions(void) { clip_offer *c = find_offer(dnd.offer); return c ? c->src_actions : 0; }
+/* pending OLE notifications collected under tt_wl_lock() and dispatched after unlocking */
+struct pending_ole {
+    bool send_leave = false; uint64_t leave_id = 0; HWND leave_hwnd = NULL; POINT leave_pt = {};
+    bool send_cur = false; int cur_kind = 0; uint64_t cur_id = 0; HWND cur_hwnd = NULL;
+    POINT cur_pt = {}; std::vector<std::string> cur_mimes; uint32_t cur_actions = 0;
+};
+static void dispatch_ole(const pending_ole &po)
+{
+    if (po.send_leave) tt_ole_on_dnd(2, po.leave_id, po.leave_hwnd, po.leave_pt, std::vector<std::string>(), 0);
+    if (po.send_cur) tt_ole_on_dnd(po.cur_kind, po.cur_id, po.cur_hwnd, po.cur_pt, po.cur_mimes, po.cur_actions);
+}
 /* a registered IDropTarget under the pointer gets the drag (enter / motion; it answers through
  * tt_wl_dnd_feedback); returns false when there is none */
-static bool dnd_route_ole(void)
+static bool dnd_route_ole(pending_ole &po)
 {
     POINT pt = {};
-    HWND ole = dnd.offer && dnd.ww && dnd.ww->win ? tt_ole_drop_target_at(dnd.ww->win, dnd.x, dnd.y, &pt) : NULL;
-    if (dnd.ole && dnd.ole != ole) tt_ole_on_dnd(2, dnd.id, dnd.ole, pt, std::vector<std::string>(), 0);
+    tt_window *win = dnd.ww ? dnd.ww->win : NULL;
+    HWND ole = dnd.offer && win ? tt_ole_drop_target_at(win, dnd.x, dnd.y, &pt) : NULL;
+    if (dnd.ole && dnd.ole != ole) { po.send_leave = true; po.leave_id = dnd.id; po.leave_hwnd = dnd.ole; po.leave_pt = pt; }
     if (!ole) {
         if (dnd.ole) { wl_data_offer_accept(dnd.offer, dnd.serial, NULL); dnd.ole = NULL; }
         return false;
     }
-    tt_ole_on_dnd(dnd.ole == ole ? 1 : 0, dnd.id, ole, pt, dnd_mimes(), dnd_src_actions());
+    po.send_cur = true; po.cur_kind = dnd.ole == ole ? 1 : 0; po.cur_id = dnd.id; po.cur_hwnd = ole;
+    po.cur_pt = pt; po.cur_mimes = dnd_mimes(); po.cur_actions = dnd_src_actions();
     dnd.ole = ole; dnd.target = nullptr;
     return true;
 }
-static void dnd_update(void)
+static void dnd_update(pending_ole &po)
 {
     if (!dnd.offer) return;
     dnd.target = nullptr;
-    if (dnd_route_ole()) return;
-    if (dnd.ww && dnd.ww->win && offer_has(dnd.offer, "text/uri-list")) dnd.target = tt_user_drop_target(dnd.ww->win, dnd.x, dnd.y);
+    if (dnd_route_ole(po)) return;
+    tt_window *win = dnd.ww ? dnd.ww->win : NULL;
+    if (win && offer_has(dnd.offer, "text/uri-list")) dnd.target = tt_user_drop_target(win, dnd.x, dnd.y);
     wl_data_offer_accept(dnd.offer, dnd.serial, dnd.target ? "text/uri-list" : NULL);
     if (wl_data_offer_get_version(dnd.offer) >= 3)
         wl_data_offer_set_actions(dnd.offer, dnd.target ? WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY | WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE : 0,
                                   dnd.target ? WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY : 0);
 }
-static void dnd_forget(void)
+static void dnd_forget(pending_ole &po)
 {
     if (!dnd.offer) return;
-    if (dnd.ole) { POINT pt = {}; tt_ole_on_dnd(2, dnd.id, dnd.ole, pt, std::vector<std::string>(), 0); dnd.ole = NULL; }
+    if (dnd.ole) { po.send_leave = true; po.leave_id = dnd.id; po.leave_hwnd = dnd.ole; po.leave_pt = {}; dnd.ole = NULL; }
     clip_offer *c = find_offer(dnd.offer);
     if (c) offer_free(c); else wl_data_offer_destroy(dnd.offer);
     dnd.offer = NULL; dnd.target = nullptr;
 }
 static void dd_enter(void *d, struct wl_data_device *dev, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *o)
 {
+    pending_ole prev = {}, cur = {};
     tt_wl_lock();
-    if (dnd.offer && dnd.offer != o) dnd_forget();
+    if (dnd.offer && dnd.offer != o) dnd_forget(prev);
     dnd.offer = o; dnd.serial = serial; dnd.ww = surface_window(s); dnd.id = ++dnd_gen; dnd.ole = NULL;
     dnd.x = wl_fixed_to_double(x); dnd.y = wl_fixed_to_double(y);
-    dnd_update();
+    dnd_update(cur);
     tt_wl_unlock();
     flush();
+    dispatch_ole(prev);
+    dispatch_ole(cur);
 }
-static void dd_leave(void *d, struct wl_data_device *dev) { tt_wl_lock(); dnd_forget(); tt_wl_unlock(); }
+static void dd_leave(void *d, struct wl_data_device *dev)
+{
+    pending_ole po = {};
+    tt_wl_lock();
+    dnd_forget(po);
+    tt_wl_unlock();
+    dispatch_ole(po);
+}
 static void dd_motion(void *d, struct wl_data_device *dev, uint32_t t, wl_fixed_t x, wl_fixed_t y)
 {
+    pending_ole po = {};
     tt_wl_lock();
     dnd.x = wl_fixed_to_double(x); dnd.y = wl_fixed_to_double(y);
     HWND before = dnd.target;
-    if (dnd.offer && (dnd.ole || (dnd.ww && dnd.ww->win && tt_ole_drop_target_at(dnd.ww->win, dnd.x, dnd.y, NULL)))) dnd_update();
-    else if (dnd.offer && dnd.ww && dnd.ww->win && offer_has(dnd.offer, "text/uri-list")) {
-        HWND now = tt_user_drop_target(dnd.ww->win, dnd.x, dnd.y);
-        if (now != before) dnd_update();
+    tt_window *win = dnd.ww ? dnd.ww->win : NULL;
+    if (dnd.offer && (dnd.ole || (win && tt_ole_drop_target_at(win, dnd.x, dnd.y, NULL)))) dnd_update(po);
+    else if (dnd.offer && win && offer_has(dnd.offer, "text/uri-list")) {
+        HWND now = tt_user_drop_target(win, dnd.x, dnd.y);
+        if (now != before) dnd_update(po);
     }
     tt_wl_unlock();
     flush();
+    dispatch_ole(po);
 }
 struct drop_job { struct wl_data_offer *offer; int fd; HWND target; POINT pt; clip_offer *rec; };
 static void *drop_reader(void *p)
@@ -174,7 +221,13 @@ static void dd_drop(void *d, struct wl_data_device *dev)
         return;
     }
     int p[2];
-    if (!dnd.offer || !dnd.target || !dnd.ww || !dnd.ww->win || pipe2(p, O_CLOEXEC) < 0) { dnd_forget(); tt_wl_unlock(); return; }
+    if (!dnd.offer || !dnd.target || !dnd.ww || !dnd.ww->win || pipe2(p, O_CLOEXEC) < 0) {
+        pending_ole po = {};
+        dnd_forget(po);
+        tt_wl_unlock();
+        dispatch_ole(po);
+        return;
+    }
     RECT sr; tt_window_surface_rect(dnd.ww->win, &sr);
     drop_job *j = new drop_job{ dnd.offer, p[0], dnd.target, { sr.left + (LONG)dnd.x, sr.top + (LONG)dnd.y }, find_offer(dnd.offer) };
     if (j->rec) for (size_t i = 0; i < clip_offers.size(); i++) if (clip_offers[i] == j->rec) { clip_offers.erase(clip_offers.begin() + (long)i); clip_offers.push_back(j->rec); break; }
@@ -261,7 +314,12 @@ std::string tt_wl::drag_marker;
 static bool drag_ignore_test;   /* test hook: start_drag is not sent, as a compositor that ignores it without a cancel */
 void tt_wl_test_ignore_drag(bool on) { tt_wl_lock(); drag_ignore_test = on; tt_wl_unlock(); }
 const std::string &tt_wl_drag_marker(void) { return drag_marker; }
-static void drag_target(void *d, struct wl_data_source *s, const char *mime) { if (s == drag.src) drag.engaged = true; }
+static void drag_target(void *d, struct wl_data_source *s, const char *mime)
+{
+    tt_wl_lock();
+    if (s == drag.src) drag.engaged = true;
+    tt_wl_unlock();
+}
 /* a button released to us while our drag should hold the pointer: the compositor did not start the drag
  * (a stale serial, the button already up); without this DoDragDrop waited for a drop that never comes */
 void tt_wl::drag_refused(void)
@@ -273,13 +331,42 @@ void tt_wl::drag_refused(void)
 }
 static void drag_send(void *d, struct wl_data_source *s, const char *mime, int32_t fd)
 {
-    if (s != drag.src || !drag.cb || !strcmp(mime, clip_marker)) { close(fd); return; }
-    drag.cb(TT_DRAG_SEND, mime, fd, 0);
+    tt_wl_lock();
+    void (*cb)(int, const char *, int, uint32_t) = (s == drag.src && mime && strcmp(mime, clip_marker)) ? drag.cb : NULL;
+    tt_wl_unlock();
+    if (!cb) { close(fd); return; }
+    cb(TT_DRAG_SEND, mime, fd, 0);
 }
-static void drag_cancelled(void *d, struct wl_data_source *s) { if (s == drag.src && drag.cb) drag.cb(TT_DRAG_CANCELLED, NULL, -1, 0); }
-static void drag_dropped(void *d, struct wl_data_source *s) { if (s == drag.src) drag.engaged = true; if (s == drag.src && drag.cb) drag.cb(TT_DRAG_DROPPED, NULL, -1, 0); }
-static void drag_finished(void *d, struct wl_data_source *s) { if (s == drag.src && drag.cb) drag.cb(TT_DRAG_FINISHED, NULL, -1, 0); }
-static void drag_action(void *d, struct wl_data_source *s, uint32_t a) { if (s == drag.src) drag.engaged = true; if (s == drag.src && drag.cb) drag.cb(TT_DRAG_ACTION, NULL, -1, a); }
+static void drag_cancelled(void *d, struct wl_data_source *s)
+{
+    tt_wl_lock();
+    void (*cb)(int, const char *, int, uint32_t) = s == drag.src ? drag.cb : NULL;
+    tt_wl_unlock();
+    if (cb) cb(TT_DRAG_CANCELLED, NULL, -1, 0);
+}
+static void drag_dropped(void *d, struct wl_data_source *s)
+{
+    tt_wl_lock();
+    void (*cb)(int, const char *, int, uint32_t) = NULL;
+    if (s == drag.src) { drag.engaged = true; cb = drag.cb; }
+    tt_wl_unlock();
+    if (cb) cb(TT_DRAG_DROPPED, NULL, -1, 0);
+}
+static void drag_finished(void *d, struct wl_data_source *s)
+{
+    tt_wl_lock();
+    void (*cb)(int, const char *, int, uint32_t) = s == drag.src ? drag.cb : NULL;
+    tt_wl_unlock();
+    if (cb) cb(TT_DRAG_FINISHED, NULL, -1, 0);
+}
+static void drag_action(void *d, struct wl_data_source *s, uint32_t a)
+{
+    tt_wl_lock();
+    void (*cb)(int, const char *, int, uint32_t) = NULL;
+    if (s == drag.src) { drag.engaged = true; cb = drag.cb; }
+    tt_wl_unlock();
+    if (cb) cb(TT_DRAG_ACTION, NULL, -1, a);
+}
 static const struct wl_data_source_listener drag_listener = { drag_target, drag_send, drag_cancelled, drag_dropped, drag_finished, drag_action };
 /* the drag icon: a surface with the image, the pointer at its hot spot */
 static struct { struct wl_surface *surface; struct wl_buffer *buf; int last; } drag_icon;
@@ -314,7 +401,7 @@ static void drag_icon_make_locked(const tt_drag_icon *icon)
     wl_surface_damage(drag_icon.surface, 0, 0, icon->w, icon->h);   /* committed after start_drag gave it its role */
     drag_icon.last = icon->w << 16 | icon->h;
 }
-int tt_wl_test_drag_icon(void) { return drag_icon.last; }
+int tt_wl_test_drag_icon(void) { tt_wl_lock(); int r = drag_icon.last; tt_wl_unlock(); return r; }
 bool tt_wl_drag_start(const std::vector<std::string> &mimes, uint32_t actions, void (*cb)(int, const char *, int, uint32_t), const tt_drag_icon *icon)
 {
     if (!tt_wl_available() || !actions) return false;
@@ -432,7 +519,10 @@ static void source_target(void *d, struct wl_data_source *s, const char *mime) {
 static void source_send(void *d, struct wl_data_source *s, const char *mime, int32_t fd)
 {
     /* an earlier selection of ours that is still the selection (a set queued) serves the current data */
-    if (!src_find(s) || is_marker(mime)) { close(fd); return; }
+    tt_wl_lock();
+    bool ok = src_find(s) != NULL && mime && !is_marker(mime);
+    tt_wl_unlock();
+    if (!ok) { close(fd); return; }
     tt_user_on_clip_send(mime, fd);   /* user32 writes and closes it on the owner's thread */
 }
 static void source_cancelled(void *d, struct wl_data_source *s)

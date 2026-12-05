@@ -366,9 +366,12 @@ void tt_wl_destroy(struct tt_wl_window *ww)
 
 void tt_wl_set_title(struct tt_wl_window *ww, const char *title)
 {
-    if (!ww || !ww->top) return;
-    xdg_toplevel_set_title(ww->top, title);
-    flush();
+    if (!ww) return;
+    tt_wl_lock();
+    bool sent = ww->top != NULL;
+    if (sent) xdg_toplevel_set_title(ww->top, title);
+    tt_wl_unlock();
+    if (sent) flush();
 }
 
 void tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable)
@@ -491,10 +494,10 @@ void tt_wl_set_maximized(struct tt_wl_window *ww, bool m)
  * is held (keyboard SC_MOVE, a click already over), nothing happens. */
 bool tt_wl_begin_grab(struct tt_wl_window *ww, int edges)
 {
-    if (!ww || !ww->top || !wl.ok) return false;
+    if (!ww || !wl.ok) return false;
     tt_wl_lock();
     bool test = wl.test_serial == wl.button_serial && wl.test_serial;   /* an injected press (test hooks) */
-    bool ok = wl.buttons_down > 0 && wl.button_serial && (wl.seat || test);
+    bool ok = ww->top && wl.buttons_down > 0 && wl.button_serial && (wl.seat || test);
     if (ok) {
         wl.grab_ww = ww; wl.grab_left = false; wl.grab_edges = edges; wl.grab_resizing = false;
         wl.test_edges = edges; wl.test_grabs++;
@@ -507,7 +510,14 @@ bool tt_wl_begin_grab(struct tt_wl_window *ww, int edges)
     if (ok) flush();
     return ok;
 }
-bool tt_wl_grab_active(struct tt_wl_window *ww) { return ww && wl.grab_ww == ww; }
+bool tt_wl_grab_active(struct tt_wl_window *ww)
+{
+    if (!ww) return false;
+    tt_wl_lock();
+    bool a = wl.grab_ww == ww;
+    tt_wl_unlock();
+    return a;
+}
 /* test hooks: a pointer button as the compositor would send it (serial given), and the last grab */
 void tt_wl_test_button(struct tt_wl_window *ww, uint32_t button, bool down, uint32_t serial)
 {
@@ -527,17 +537,30 @@ void tt_wl_test_reenter(struct tt_wl_window *ww)
     (void)ww;
     tt_wl_lock();
     wl.buttons_down = 0;
-    if (wl.grab_ww) wl.grab_left = true;
+    bool end = wl.grab_ww != NULL;
+    if (end) wl.grab_left = true;
     tt_wl_unlock();
-    if (wl.grab_ww) grab_end();
+    if (end) grab_end();
 }
-int tt_wl_test_grab(uint32_t *serial, int *edges) { *serial = wl.button_serial; *edges = wl.test_edges; return wl.test_grabs; }
-void tt_wl_set_minimized(struct tt_wl_window *ww) { if (ww && ww->top) { xdg_toplevel_set_minimized(ww->top); flush(); } }
+int tt_wl_test_grab(uint32_t *serial, int *edges) { tt_wl_lock(); *serial = wl.button_serial; *edges = wl.test_edges; int r = wl.test_grabs; tt_wl_unlock(); return r; }
+void tt_wl_set_minimized(struct tt_wl_window *ww)
+{
+    if (!ww) return;
+    tt_wl_lock();
+    bool sent = ww->top != NULL;
+    if (sent) xdg_toplevel_set_minimized(ww->top);
+    tt_wl_unlock();
+    if (sent) flush();
+}
 void tt_wl_set_decorated(struct tt_wl_window *ww, bool deco)
 {
     if (!ww) return;
+    tt_wl_lock();
     ww->decorated = deco;
-    if (ww->deco) { zxdg_toplevel_decoration_v1_set_mode(ww->deco, deco ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE); flush(); }
+    bool sent = ww->deco != NULL;
+    if (sent) zxdg_toplevel_decoration_v1_set_mode(ww->deco, deco ? ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE : ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+    tt_wl_unlock();
+    if (sent) flush();
 }
 
 /* the content subsurface (Vulkan swapchains, frames from other processes); under the lock */
@@ -647,6 +670,7 @@ static struct wl_surface *create_extra(struct tt_wl_window *ww)
     ww->fb_content = NULL;   /* x is on top: the vblank feedback goes with it (see tt_wl_vulkan_presented) */
     pres_request(ww, true);
     if (ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
+    ww->local_presenters++;
     __atomic_add_fetch(&tt_wl_wsi_extras, 1, __ATOMIC_RELAXED);
     TT_TRACE("wayland: Vulkan surface %u on window %p: sibling content subsurface wl_surface@%u\n", ww->vk_z_next, ww->win ? ww->win->hwnd : NULL, wl_proxy_get_id((struct wl_proxy *)x->s));
     return x->s;
@@ -658,6 +682,7 @@ static void destroy_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra
     if (x->sub) wl_subsurface_destroy(x->sub);
     wl_surface_destroy(x->s);
     delete x;
+    if (ww->local_presenters > 0) ww->local_presenters--;
     __atomic_sub_fetch(&tt_wl_wsi_extras, 1, __ATOMIC_RELAXED);
 }
 
@@ -698,8 +723,10 @@ void tt_wl_vulkan_surface_gone(struct tt_wl_window *ww, void *wls)
     tt_wl_window::vk_extra *x = ww->vk_extras;
     while (x && x->s != wls) x = x->next;
     bool changed = x != NULL;
-    if (x) destroy_extra(ww, x);
-    else {
+    if (x) {
+        destroy_extra(ww, x);
+        if (!ww->local_presenters && !ww->remote_content) update_constraint();
+    } else {
         if (ww->local_presenters > 0) ww->local_presenters--;
         if (ww->wsi_surfaces > 0) ww->wsi_surfaces--;
         if (!ww->local_presenters && !ww->remote_content) { update_constraint(); changed = true; }

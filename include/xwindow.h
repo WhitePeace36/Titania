@@ -129,6 +129,8 @@ void tt_wl_test_dmabuf_scanout(int mode, uint64_t modifier);
 struct wl_buffer *tt_wl_dmabuf_create(int fd, int w, int h, uint32_t format, uint64_t modifier, uint32_t offset, uint32_t stride,
                                       void (*release)(void *), void *data);
 void tt_wl_buffer_destroy(struct wl_buffer *b);
+/* Defer freeing an object referenced by Wayland listener user_data until the event thread finishes its dispatch batch */
+void tt_wl_defer_delete(void (*fn)(void *), void *p);
 /* linux-drm-syncobj-v1: is it there and may frames of other processes use it on this window (no
  * presenter of our own on its content surface, which would own the surface's one syncobj object) */
 bool tt_wl_syncobj_usable(tt_window *w);

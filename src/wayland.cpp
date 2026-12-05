@@ -20,50 +20,103 @@ void tt_wl_lock(void) { pthread_mutex_lock(&wl.lock); }
 void tt_wl_unlock(void) { pthread_mutex_unlock(&wl.lock); }
 bool tt_wl_available(void);
 
+/* ------------------------------------------------------------------ deferred listener cleanup */
+static std::vector<std::pair<void (*)(void *), void *>> deferred_deletes;
+static int deferred_count;
+void tt_wl_defer_delete(void (*fn)(void *), void *p)
+{
+    if (!fn || !p) return;
+    tt_wl_lock();
+    if (!wl.ok) { tt_wl_unlock(); fn(p); return; }
+    deferred_deletes.push_back({ fn, p });
+    __atomic_add_fetch(&deferred_count, 1, __ATOMIC_RELEASE);
+    tt_wl_unlock();
+}
+static void drain_deferred(void)
+{
+    if (!__atomic_load_n(&deferred_count, __ATOMIC_ACQUIRE)) return;
+    std::vector<std::pair<void (*)(void *), void *>> todo;
+    tt_wl_lock();
+    todo.swap(deferred_deletes);
+    __atomic_store_n(&deferred_count, 0, __ATOMIC_RELEASE);
+    tt_wl_unlock();
+    for (auto &d : todo) d.first(d.second);
+}
+
 /* ------------------------------------------------------------------ outputs */
 
 static int output_index(struct wl_output *o)
 {
-    for (int i = 0; i < wl.nmonitors; i++) if (wl.monitors[i].output == o) return i;
+    for (int i = 0; i < wl.nmonitors; i++) if (wl.monitors[i] && wl.monitors[i]->output == o) return i;
     return -1;
 }
 static void out_geometry(void *d, struct wl_output *o, int32_t x, int32_t y, int32_t pw, int32_t ph, int32_t sub, const char *make, const char *model, int32_t tr) {}
 static void out_mode(void *d, struct wl_output *o, uint32_t flags, int32_t w, int32_t h, int32_t refresh)
 {
+    if (!(flags & WL_OUTPUT_MODE_CURRENT)) return;
+    tt_wl_lock();
     int i = output_index(o);
-    if (i < 0 || !(flags & WL_OUTPUT_MODE_CURRENT)) return;
-    wl.monitors[i].native_w = w; wl.monitors[i].native_h = h; wl.monitors[i].refresh_mhz = refresh;
-    tt_vblank_mode(o, refresh);   /* the vblank counter continues over the mode change */
-    if (!wl.monitors[i].logical_w) { wl.monitors[i].logical_w = w; wl.monitors[i].logical_h = h; }
+    if (i >= 0) {
+        tt_monitor *m = wl.monitors[i];
+        m->native_w = w; m->native_h = h; m->refresh_mhz = refresh;
+        if (!m->logical_w) { m->logical_w = w; m->logical_h = h; }
+    }
+    tt_wl_unlock();
+    if (i >= 0) tt_vblank_mode(o, refresh);   /* the vblank counter continues over the mode change */
 }
 static void out_done(void *d, struct wl_output *o) { tt_user_on_monitors_changed(); }
-static void out_scale(void *d, struct wl_output *o, int32_t s) { int i = output_index(o); if (i >= 0 && wl.monitors[i].scale < 1.01) wl.monitors[i].scale = s; }
+static void out_scale(void *d, struct wl_output *o, int32_t s)
+{
+    tt_wl_lock();
+    int i = output_index(o);
+    if (i >= 0 && wl.monitors[i]->scale < 1.01) wl.monitors[i]->scale = s;
+    tt_wl_unlock();
+}
 static void apply_primary(void);
-static void out_name(void *d, struct wl_output *o, const char *n) { int i = output_index(o); if (i >= 0) { snprintf(wl.monitors[i].name, sizeof wl.monitors[i].name, "%s", n); apply_primary(); } }
+static void out_name(void *d, struct wl_output *o, const char *n)
+{
+    tt_wl_lock();
+    int i = output_index(o);
+    if (i >= 0) { snprintf(wl.monitors[i]->name, sizeof wl.monitors[i]->name, "%s", n); apply_primary(); }
+    tt_wl_unlock();
+}
 static void out_desc(void *d, struct wl_output *o, const char *n) {}
 static const struct wl_output_listener output_listener = { out_geometry, out_mode, out_done, out_scale, out_name, out_desc };
 
-static void xo_pos(void *d, struct zxdg_output_v1 *x, int32_t px, int32_t py) { tt_monitor *m = ((tt_monitor*)d); m->x = px; m->y = py; }
+static void xo_pos(void *d, struct zxdg_output_v1 *x, int32_t px, int32_t py)
+{
+    tt_monitor *m = ((tt_monitor*)d);
+    tt_wl_lock();
+    if (m) { m->x = px; m->y = py; }
+    tt_wl_unlock();
+}
 static void xo_size(void *d, struct zxdg_output_v1 *x, int32_t w, int32_t h)
 {
-    tt_monitor *m = ((tt_monitor*)d); m->logical_w = w; m->logical_h = h;
-    if (m->native_w && w) m->scale = (double)m->native_w / w;
+    tt_monitor *m = ((tt_monitor*)d);
+    tt_wl_lock();
+    if (m) {
+        m->logical_w = w; m->logical_h = h;
+        if (m->native_w && w) m->scale = (double)m->native_w / w;
+    }
+    tt_wl_unlock();
 }
 static void xo_done(void *d, struct zxdg_output_v1 *x) {}
 static void xo_name(void *d, struct zxdg_output_v1 *x, const char *n) {}
 static void xo_desc(void *d, struct zxdg_output_v1 *x, const char *n) {}
 static const struct zxdg_output_v1_listener xdg_output_listener = { xo_pos, xo_size, xo_done, xo_name, xo_desc };
 
-static void add_output(struct wl_output *o)
+static void add_output(struct wl_output *o, uint32_t name)
 {
     if (wl.nmonitors >= 16) return;
-    tt_monitor *m = &wl.monitors[wl.nmonitors];
-    memset(m, 0, sizeof *m);
+    /* heap-allocated so KDE primary-monitor swaps and hotplug removals keep listener user_data stable */
+    tt_monitor *m = new tt_monitor{};
     m->output = o; m->scale = 1.0;
     m->primary = wl.nmonitors == 0;   /* Wayland has no primary output: first one wins (KDE: see docs) */
     char dev[32]; snprintf(dev, sizeof dev, "\\\\.\\DISPLAY%d", wl.nmonitors + 1);
     for (int i = 0; i < 32; i++) m->device[i] = (WCHAR)dev[i];
-    wl_output_add_listener(o, &output_listener, NULL);
+    wl.monitors[wl.nmonitors] = m;
+    wl.output_names[wl.nmonitors] = name;
+    wl_output_add_listener(o, &output_listener, m);
     if (wl.xdg_output_mgr) {
         wl.xdg_outputs[wl.nmonitors] = zxdg_output_manager_v1_get_xdg_output(wl.xdg_output_mgr, o);
         zxdg_output_v1_add_listener(wl.xdg_outputs[wl.nmonitors], &xdg_output_listener, m);
@@ -72,7 +125,14 @@ static void add_output(struct wl_output *o)
     tt_vblank_mode(o, 0);   /* its vblank counter starts now; the mode event sets the rate */
 }
 
-int tt_wl_monitor_count(void) { tt_wl_available(); return wl.nmonitors ? wl.nmonitors : 1; }
+int tt_wl_monitor_count(void)
+{
+    tt_wl_available();
+    tt_wl_lock();
+    int n = wl.nmonitors ? wl.nmonitors : 1;
+    tt_wl_unlock();
+    return n;
+}
 tt_monitor *tt_wl_monitor(int i)
 {
     /* designated: bug, the positional list predated emu_bpp, so the headless monitor had emu_bpp 1 (EnumDisplaySettings
@@ -81,9 +141,14 @@ tt_monitor *tt_wl_monitor(int i)
                                    .x = 0, .y = 0, .logical_w = 1920, .logical_h = 1080, .native_w = 1920, .native_h = 1080, .refresh_mhz = 60000,
                                    .scale = 1.0, .emu_w = 0, .emu_h = 0, .emu_bpp = 0, .primary = true, .output = NULL };
     tt_wl_available();
-    if (!wl.nmonitors) return &headless;
-    if (i < 0 || i >= wl.nmonitors) i = 0;
-    return &wl.monitors[i];
+    tt_wl_lock();
+    tt_monitor *m = &headless;
+    if (wl.nmonitors) {
+        if (i < 0 || i >= wl.nmonitors) i = 0;
+        m = wl.monitors[i];
+    }
+    tt_wl_unlock();
+    return m;
 }
 
 /* ------------------------------------------------------------------ vblank timing (vblank.cpp) */
@@ -117,7 +182,7 @@ static int64_t fb_report(struct tt_wl_window *ww, struct wl_output *out, uint32_
     /* the output the frame was shown on, when it is one of ours (not one beyond the 16 monitors
      * kept, nor another library's wl_output binding): else the output the window is on */
     struct wl_output *o = out && output_index(out) >= 0 ? out : ww->out_last;
-    if (!o && wl.nmonitors) o = (struct wl_output *)wl.monitors[0].output;
+    if (!o && wl.nmonitors) o = (struct wl_output *)wl.monitors[0]->output;
     tt_wl_unlock();
     if (o) tt_vblank_feedback(o, ns, refresh, ((uint64_t)seq_hi << 32) | seq_lo, flags & WP_PRESENTATION_FEEDBACK_KIND_VSYNC);
     return ns;
@@ -300,7 +365,7 @@ static void surf_leave(void *d, struct wl_surface *s, struct wl_output *o)
     if (i >= 0) ww->out_mask &= ~(1u << i);
     if (ww->out_last == o) {
         ww->out_last = NULL;
-        for (int k = 0; k < wl.nmonitors; k++) if (ww->out_mask & (1u << k)) { ww->out_last = (struct wl_output *)wl.monitors[k].output; break; }
+        for (int k = 0; k < wl.nmonitors; k++) if (ww->out_mask & (1u << k)) { ww->out_last = (struct wl_output *)wl.monitors[k]->output; break; }
     }
     tt_wl_unlock();
 }
@@ -364,14 +429,16 @@ static const struct wl_seat_listener seat_listener = { seat_caps, seat_name };
 static void apply_primary(void)
 {
     if (!wl.order_first[0]) return;
-    for (int i = 0; i < wl.nmonitors; i++) wl.monitors[i].primary = !strcmp(wl.monitors[i].name, wl.order_first);
+    for (int i = 0; i < wl.nmonitors; i++) wl.monitors[i]->primary = !strcmp(wl.monitors[i]->name, wl.order_first);
 }
 static void order_output(void *d, struct kde_output_order_v1 *o, const char *name) { if (!wl.order_pending[0]) snprintf(wl.order_pending, sizeof wl.order_pending, "%s", name); }
 static void order_done(void *d, struct kde_output_order_v1 *o)
 {
+    tt_wl_lock();
     snprintf(wl.order_first, sizeof wl.order_first, "%s", wl.order_pending);
     wl.order_pending[0] = 0;
     apply_primary();
+    tt_wl_unlock();
 }
 static const struct kde_output_order_v1_listener order_listener = { order_output, order_done };
 
@@ -396,6 +463,7 @@ static void ensure_idle_note(void)
 #define BIND(iface, ver) (AnyPtr{ wl_registry_bind(r, name, &iface, version < (ver) ? version : (ver)) })
 static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char *iface, uint32_t version)
 {
+    tt_wl_lock();
     if (!strcmp(iface, wl_compositor_interface.name)) wl.compositor = BIND(wl_compositor_interface, 6);
     else if (!strcmp(iface, wl_subcompositor_interface.name)) wl.subcompositor = BIND(wl_subcompositor_interface, 1);
     else if (!strcmp(iface, wl_shm_interface.name)) wl.shm = BIND(wl_shm_interface, 1);
@@ -411,7 +479,13 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     else if (!strcmp(iface, zwp_pointer_constraints_v1_interface.name)) wl.constraints = BIND(zwp_pointer_constraints_v1_interface, 1);
     else if (!strcmp(iface, wp_cursor_shape_manager_v1_interface.name)) wl.cursor_mgr = BIND(wp_cursor_shape_manager_v1_interface, 1);
     else if (!strcmp(iface, zwp_idle_inhibit_manager_v1_interface.name)) wl.idle_mgr = BIND(zwp_idle_inhibit_manager_v1_interface, 1);
-    else if (!strcmp(iface, zxdg_output_manager_v1_interface.name)) wl.xdg_output_mgr = BIND(zxdg_output_manager_v1_interface, 3);
+    else if (!strcmp(iface, zxdg_output_manager_v1_interface.name)) {
+        wl.xdg_output_mgr = BIND(zxdg_output_manager_v1_interface, 3);
+        for (int i = 0; i < wl.nmonitors; i++) if (!wl.xdg_outputs[i] && wl.monitors[i] && wl.monitors[i]->output) {
+            wl.xdg_outputs[i] = zxdg_output_manager_v1_get_xdg_output(wl.xdg_output_mgr, (struct wl_output *)wl.monitors[i]->output);
+            zxdg_output_v1_add_listener(wl.xdg_outputs[i], &xdg_output_listener, wl.monitors[i]);
+        }
+    }
     else if (!strcmp(iface, wp_tearing_control_manager_v1_interface.name)) wl.tearing_mgr = BIND(wp_tearing_control_manager_v1_interface, 1);
     else if (!strcmp(iface, wp_alpha_modifier_v1_interface.name)) {
         const char *h = getenv("TITANIA_TEST_HOOKS"), *n = getenv("TITANIA_TEST_NO_ALPHA_MODIFIER");   /* tests: a compositor without it */
@@ -427,7 +501,7 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     }
     else if (!strcmp(iface, wp_linux_drm_syncobj_manager_v1_interface.name)) wl.syncobj_mgr = BIND(wp_linux_drm_syncobj_manager_v1_interface, 1);
     else if (!strcmp(iface, xdg_activation_v1_interface.name)) wl.activation = BIND(xdg_activation_v1_interface, 1);
-    else if (!strcmp(iface, wl_output_interface.name)) add_output(BIND(wl_output_interface, 4));
+    else if (!strcmp(iface, wl_output_interface.name)) add_output(BIND(wl_output_interface, 4), name);
     else if (!strcmp(iface, wp_presentation_interface.name)) { wl.presentation = BIND(wp_presentation_interface, 1); wp_presentation_add_listener(wl.presentation, &pres_listener, NULL); }
     /* the pacing managers only when TITANIA_COMMIT_PACING asks for them (read before the registry) */
     else if (!strcmp(iface, wp_fifo_manager_v1_interface.name)) {
@@ -446,8 +520,42 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     else if (!strcmp(iface, xdg_wm_dialog_v1_interface.name)) dlg.mgr = BIND(xdg_wm_dialog_v1_interface, 1);
     else if (!strcmp(iface, xdg_toplevel_icon_manager_v1_interface.name)) { ti_icon.mgr = BIND(xdg_toplevel_icon_manager_v1_interface, 1); xdg_toplevel_icon_manager_v1_add_listener(ti_icon.mgr, &icon_manager_listener, NULL); }
     else if (!strcmp(iface, kde_output_order_v1_interface.name)) { wl.kde_order = BIND(kde_output_order_v1_interface, 1); kde_output_order_v1_add_listener(wl.kde_order, &order_listener, NULL); }
+    tt_wl_unlock();
 }
-static void reg_remove(void *d, struct wl_registry *r, uint32_t name) {}
+static void reg_remove(void *d, struct wl_registry *r, uint32_t name)
+{
+    tt_wl_lock();
+    bool removed = false;
+    for (int i = 0; i < wl.nmonitors; i++) {
+        if (wl.output_names[i] != name) continue;
+        tt_monitor *m = wl.monitors[i];
+        if (wl.xdg_outputs[i]) { zxdg_output_v1_destroy(wl.xdg_outputs[i]); wl.xdg_outputs[i] = NULL; }
+        if (m && m->output) {
+            struct wl_output *o = (struct wl_output *)m->output;
+            if (wl_output_get_version(o) >= WL_OUTPUT_RELEASE_SINCE_VERSION) wl_output_release(o);
+            else wl_output_destroy(o);
+            m->output = NULL;
+        }
+        bool was_primary = m && m->primary;
+        for (int k = i; k + 1 < wl.nmonitors; k++) {
+            wl.monitors[k] = wl.monitors[k + 1];
+            wl.xdg_outputs[k] = wl.xdg_outputs[k + 1];
+            wl.output_names[k] = wl.output_names[k + 1];
+        }
+        wl.nmonitors--;
+        wl.monitors[wl.nmonitors] = NULL;
+        wl.xdg_outputs[wl.nmonitors] = NULL;
+        wl.output_names[wl.nmonitors] = 0;
+        if (was_primary && wl.nmonitors > 0) {
+            wl.monitors[0]->primary = true;
+            apply_primary();
+        }
+        removed = true;
+        break;
+    }
+    tt_wl_unlock();
+    if (removed) tt_user_on_monitors_changed();
+}
 
 
 static const struct wl_registry_listener registry_listener = { reg_global, reg_remove };
@@ -482,6 +590,7 @@ static void *event_thread(void *p)
          * hangup in the same poll as the error event left "Wayland connection lost" without the
          * cause, wl_display_get_error() 0) */
         int pending = wl_display_dispatch_pending(wl.display);
+        drain_deferred();
         if (pending < 0 || (fds[0].revents & (POLLERR | POLLHUP))) break;
         warp_dispatch();
         if (wl.repeat_fd >= 0 && (fds[1].revents & POLLIN)) {
@@ -544,10 +653,15 @@ static void wl_init(void)
     const char *tear = getenv("TITANIA_ALLOW_TEARING");
     wl.allow_tearing = wl.tearing_mgr && tear && *tear && strcmp(tear, "0") != 0;
     wl.ok = true;
-    /* Windows code assumes the primary monitor is the first one */
-    for (int i = 1; i < wl.nmonitors; i++) if (wl.monitors[i].primary) { tt_monitor t = wl.monitors[0]; wl.monitors[0] = wl.monitors[i]; wl.monitors[i] = t; struct zxdg_output_v1 *x = wl.xdg_outputs[0]; wl.xdg_outputs[0] = wl.xdg_outputs[i]; wl.xdg_outputs[i] = x; break; }
+    /* Windows code assumes the primary monitor is the first one (monitors[] holds stable heap pointers so listener user_data stays valid) */
+    for (int i = 1; i < wl.nmonitors; i++) if (wl.monitors[i]->primary) {
+        std::swap(wl.monitors[0], wl.monitors[i]);
+        std::swap(wl.xdg_outputs[0], wl.xdg_outputs[i]);
+        std::swap(wl.output_names[0], wl.output_names[i]);
+        break;
+    }
     TT_TRACE("wayland: %d outputs (primary %s%s), deco=%d viewporter=%d fscale=%d relptr=%d constraints=%d cursor-shape=%d tearing=%d pointer-warp=%d content-type=%d shortcuts-inhibit=%d toplevel-icon=%d (sizes:%zu) dialog=%d\n",
-             wl.nmonitors, wl.monitors[0].name, wl.kde_order ? " via kde_output_order_v1" : "", !!wl.deco_mgr, !!wl.viewporter, !!wl.fscale_mgr,
+             wl.nmonitors, wl.nmonitors ? wl.monitors[0]->name : "(none)", wl.kde_order ? " via kde_output_order_v1" : "", !!wl.deco_mgr, !!wl.viewporter, !!wl.fscale_mgr,
              !!wl.relptr_mgr, !!wl.constraints, !!wl.cursor_mgr, !!wl.tearing_mgr, !!pw.mgr, !!ct.mgr, !!ks.mgr, !!ti_icon.mgr, ti_icon.sizes.size(), !!dlg.mgr);
     pthread_create(&wl.thread, NULL, event_thread, NULL);
 }

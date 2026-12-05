@@ -684,9 +684,19 @@ struct channel {
      * and GDI channel (ctl), or a swapchain of its process on it */
     embed *e = NULL;
     bool ctl = false;
+    uint32_t refs = 1;
 };
-/* every channel there ever was (they are never freed); under tt_wl_lock */
+/* active channels (unlinked on teardown and freed once refs hit 0); under tt_wl_lock */
 std::vector<channel *> channels;
+/* bounded stats snapshot of recently closed non-embedded channels (for tt_xp_owner_info after teardown) */
+struct closed_channel_info { HWND hwnd; uint64_t modifier, resent, had_acquire, committed, has_parked, park_back, park_min, send_full; };
+std::deque<closed_channel_info> closed_infos;
+void channel_ref(channel *c) { c->refs++; }
+void channel_unref(channel *c)
+{
+    if (c && --c->refs == 0)
+        tt_wl_defer_delete([](void *p) { delete (channel *)p; }, c);
+}
 uint64_t now_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
 /* Messages to the presenter, under tt_wl_lock. They never block (the presenter may not be reading)
  * and are never dropped: what does not fit waits in the channel and goes out in order, tried again
@@ -762,6 +772,7 @@ void frame_shown(void *data, int64_t ns)
     shown_frame *s = (shown_frame *)data;
     tt_wl_lock();
     if (ns > 0 && (uint64_t)ns >= s->stamp) s->c->to_screen.add((uint64_t)ns - s->stamp); else s->c->discarded++;
+    channel_unref(s->c);
     tt_wl_unlock();
     delete s;
 }
@@ -802,9 +813,15 @@ bool show(channel *c, const frame &f)
     tt_wl_frame wf = { c->acquire, b->release, f.point, NULL, NULL };
     bool timed = f.stamp != 0;   /* TITANIA_XP_STATS in the presenter */
     shown_frame *sf = timed ? new shown_frame{ c, f.stamp } : NULL;   /* frame_shown's, once the buffer is committed */
-    if (timed) { wf.shown = frame_shown; wf.shown_data = sf; }
+    if (timed) { channel_ref(c); wf.shown = frame_shown; wf.shown_data = sf; }
+    channel_ref(c);   /* frame_done's ref */
     c->generation++;
-    if (!tt_wl_present_buffer(w, b->buf, b->w, b->h, frame_done, (void *)c, &wf)) { delete sf; release_now(c, f); return false; }   /* not on screen */
+    if (!tt_wl_present_buffer(w, b->buf, b->w, b->h, frame_done, (void *)c, &wf)) {
+        if (sf) { delete sf; channel_unref(c); }
+        channel_unref(c);
+        release_now(c, f);
+        return false;
+    }   /* not on screen */
     if (timed) { uint64_t t = now_ns(); if (t >= f.stamp) c->to_commit.add(t - f.stamp); if (sync) c->sync_frames++; }
     c->committed++;
     c->in_flight = true; c->flight_since = now_ms();
@@ -878,9 +895,15 @@ bool show_embed(channel *c, const frame &f)
     tt_wl_frame wf = { c->acquire, b->release, f.point, NULL, NULL };
     bool timed = f.stamp != 0;
     shown_frame *sf = timed ? new shown_frame{ c, f.stamp } : NULL;
-    if (timed) { wf.shown = frame_shown; wf.shown_data = sf; }
+    if (timed) { channel_ref(c); wf.shown = frame_shown; wf.shown_data = sf; }
+    channel_ref(c);   /* frame_done's ref */
     c->generation++;
-    if (!tt_wl_embed_present(e->surf, b->buf, b->w, b->h, c->ctl ? &f.dmg : NULL, frame_done, (void *)c, &wf)) { delete sf; release_now(c, f); return false; }
+    if (!tt_wl_embed_present(e->surf, b->buf, b->w, b->h, c->ctl ? &f.dmg : NULL, frame_done, (void *)c, &wf)) {
+        if (sf) { delete sf; channel_unref(c); }
+        channel_unref(c);
+        release_now(c, f);
+        return false;
+    }
     if (timed) { uint64_t t = now_ns(); if (t >= f.stamp) c->to_commit.add(t - f.stamp); if (sync) c->sync_frames++; }
     c->committed++;
     if (c->ctl) { e->frames_shm++; e->last = b; } else { e->frames_dmabuf++; e->last = NULL; }
@@ -1005,16 +1028,15 @@ void advance(channel *c)
         if (show(c, f)) break;
     }
 }
-/* the compositor wants the next frame (Wayland event thread, under tt_wl_lock); the channel
- * struct is never freed, so a late callback is harmless */
+/* the compositor wants the next frame (Wayland event thread, under tt_wl_lock) */
 void frame_done(void *data)
 {
     channel *c = (channel *)data;
     /* a parked frame was not committed and has no callback: this one is a late one of an earlier
      * commit (given up after 100 ms), and must not send back the frame kept for when the window is
      * free again */
-    if (c->has_parked) return;
-    advance(c);
+    if (!c->closed && !c->has_parked) advance(c);
+    channel_unref(c);
 }
 void present(channel *c, const frame &f, uint32_t mode)
 {
@@ -1027,16 +1049,27 @@ void present(channel *c, const frame &f, uint32_t mode)
 void drop(remote_buf *b)
 {
     tt_wl_lock();
+    if (!b->alive) { tt_wl_unlock(); return; }
     b->alive = false;
-    if (b->buf && b->c->e) embed_forget(b->c->e, b->buf);
+    channel *c = b->c;
+    if (b->buf && c->e) embed_forget(c->e, b->buf);
+    if (c->e && c->e->last == b) c->e->last = NULL;
     if (b->buf) tt_wl_buffer_destroy(b->buf);
     if (b->map) { munmap((void *)b->map, b->maplen); b->map = NULL; }
     b->buf = NULL;
     /* points already committed stay valid without the object (the compositor holds the syncobj) */
     tt_wl_syncobj_timeline_destroy(b->release);
     b->release = NULL;
+    c->bufs.erase(std::remove(c->bufs.begin(), c->bufs.end(), b), c->bufs.end());
+    tt_wl_defer_delete([](void *p) {
+        remote_buf *rb = (remote_buf *)p;
+        channel *ch = rb->c;
+        delete rb;
+        tt_wl_lock();
+        channel_unref(ch);
+        tt_wl_unlock();
+    }, b);
     tt_wl_unlock();
-    /* the struct stays: a release event may already be on its way to buffer_released */
 }
 
 /* the window a channel's frames go to: the host toplevel of an embedded child */
@@ -1167,7 +1200,7 @@ void ctl_buffer(channel *c, const tt_xp_msg &m)
     if (!b) TT_TRACE("window %p: embedded child %p: buffer %ux%u (format %u) refused\n", c->e->parent, c->hwnd, m.w, m.h, m.format);
     tt_xp_msg r = {}; r.op = XE_SHMBUF; r.id = m.id; r.w = m.w; r.h = m.h;
     tt_wl_lock();
-    if (b) c->bufs.push_back(b);
+    if (b) { channel_ref(c); c->bufs.push_back(b); }
     if (b) post(c, r, fd); else post(c, r);
     tt_wl_unlock();
     if (!b && fd >= 0) close(fd);
@@ -1279,7 +1312,7 @@ void *channel_thread(void *arg)
             remote_buf *b = new remote_buf{ m.id, NULL, (int)m.w, (int)m.h, c, true, NULL };
             if (fd >= 0 && !(m.flags & XPB_SHM)) b->buf = tt_wl_dmabuf_create(fd, (int)m.w, (int)m.h, m.format, m.modifier, m.offset, m.stride, buffer_released, b);
             if (fd >= 0) close(fd);
-            tt_wl_lock(); c->bufs.push_back(b); c->modifier = m.modifier; tt_wl_unlock();
+            tt_wl_lock(); channel_ref(c); c->bufs.push_back(b); c->modifier = m.modifier; tt_wl_unlock();
             break;
         }
         case XP_TIMELINE: {   /* a DRM syncobj: the swapchain's acquire timeline or one image's release timeline */
@@ -1329,33 +1362,53 @@ void *channel_thread(void *arg)
                (unsigned long long)c->to_screen.n, c->to_screen.n ? c->to_screen.sum / 1e6 / c->to_screen.n : 0.0, c->to_screen.min / 1e6, c->to_screen.max / 1e6,
                (unsigned long long)c->discarded);
     c->closed = true; c->queue.clear(); c->has_parked = false; outq_clear(c);
-    for (remote_buf *b : c->bufs) if (b->alive) drop(b);
+    while (!c->bufs.empty()) drop(c->bufs.back());
     tt_wl_syncobj_timeline_destroy(c->acquire);
     c->acquire = NULL;
     embed *e = c->e;
     if (e && !c->ctl && e->presenters > 0 && !--e->presenters) embed_post(e, XE_EXPOSE, 0, 0, 0);   /* GDI shows again */
-    if (e) channels.erase(std::remove(channels.begin(), channels.end(), c), channels.end());   /* review 104b M5 */
+    if (e && c->ctl && e->ctl == c) e->ctl = NULL;
+    if (!e) {
+        closed_channel_info ci = { c->hwnd, c->modifier, c->resent, c->had_acquire, c->committed, c->has_parked, c->park_back, c->park_min, c->send_full };
+        closed_infos.erase(std::remove_if(closed_infos.begin(), closed_infos.end(), [c](const closed_channel_info &x) { return x.hwnd == c->hwnd; }), closed_infos.end());
+        if (closed_infos.size() >= 16) closed_infos.pop_front();
+        closed_infos.push_back(ci);
+    }
+    channels.erase(std::remove(channels.begin(), channels.end(), c), channels.end());
+    int sock = c->sock;
+    bool ctl = c->ctl;
+    channel_unref(c);
     tt_wl_unlock();
-    if (e && c->ctl) embed_end(e);
-    close(c->sock);
-    /* c stays allocated: a frame callback may still be on its way (frame_done) */
+    if (e && ctl) embed_end(e);
+    close(sock);
     return NULL;
 }
 }
 
 bool tt_xp_owner_info(HWND hwnd, uint64_t out[9])
 {
-    channel *c = NULL;
+    bool found = false;
     tt_wl_lock();
-    for (channel *x : channels) if (x->hwnd == hwnd) c = x;   /* the newest */
+    channel *c = NULL;
+    for (channel *x : channels) if (x->hwnd == hwnd) c = x;   /* the newest active */
+    tt_window *w = tt_window_get(hwnd);
     if (c) {
-        tt_window *w = tt_window_get(hwnd);
         out[0] = c->modifier; out[1] = c->resent; out[2] = c->had_acquire;
         out[3] = c->committed; out[4] = c->has_parked; out[5] = w && tt_wl_remote_blocked(w);
         out[6] = c->park_back; out[7] = c->park_min; out[8] = c->send_full;
+        found = true;
+    } else {
+        for (const closed_channel_info &ci : closed_infos) {
+            if (ci.hwnd != hwnd) continue;
+            out[0] = ci.modifier; out[1] = ci.resent; out[2] = ci.had_acquire;
+            out[3] = ci.committed; out[4] = ci.has_parked; out[5] = w && tt_wl_remote_blocked(w);
+            out[6] = ci.park_back; out[7] = ci.park_min; out[8] = ci.send_full;
+            found = true;
+            break;
+        }
     }
     tt_wl_unlock();
-    return c != NULL;
+    return found;
 }
 bool tt_xp_owner_sndbuf(HWND hwnd, int bytes)
 {

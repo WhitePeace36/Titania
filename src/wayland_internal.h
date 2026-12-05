@@ -247,8 +247,9 @@ struct tt_wl_state {
     int confined_rgn[4];
     int repeat_rate, repeat_delay, repeat_fd = -1;
     uint32_t repeat_key;
-    tt_monitor monitors[16];
+    tt_monitor *monitors[16];
     struct zxdg_output_v1 *xdg_outputs[16];
+    uint32_t output_names[16];
     int nmonitors;
     pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     pthread_t thread;

@@ -18,12 +18,32 @@ const struct zwp_linux_dmabuf_v1_listener tt_wl::dmabuf_listener = { dmabuf_form
  * makes the tranches received since the last one current. State under the lock; the structs are
  * never freed (an event may be on its way to the listener). */
 dmabuf_fb tt_wl::dmabuf_default;
+/* Dedicated non-recursive mutex + CLOCK_MONOTONIC condvar for dfb_done wakeups (lock order: tt_wl_lock -> dfb_wait_lock) */
+static pthread_mutex_t dfb_wait_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t dfb_wait_cond;
+static pthread_once_t dfb_cond_once = PTHREAD_ONCE_INIT;
+static void dfb_cond_init(void)
+{
+    pthread_condattr_t a;
+    pthread_condattr_init(&a);
+    pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+    pthread_cond_init(&dfb_wait_cond, &a);
+    pthread_condattr_destroy(&a);
+}
+static void dfb_wake_locked(void)
+{
+    pthread_once(&dfb_cond_once, dfb_cond_init);
+    pthread_mutex_lock(&dfb_wait_lock);
+    pthread_cond_broadcast(&dfb_wait_cond);
+    pthread_mutex_unlock(&dfb_wait_lock);
+}
 static void dfb_done(void *d, struct zwp_linux_dmabuf_feedback_v1 *o)
 {
     (void)o; dmabuf_fb *f = (dmabuf_fb *)d;
     tt_wl_lock();
     f->current.swap(f->pending); f->pending.clear(); f->tranche.clear(); f->tranche_flags = 0;
     f->done = true;
+    dfb_wake_locked();
     tt_wl_unlock();
 }
 static void dfb_table(void *d, struct zwp_linux_dmabuf_feedback_v1 *o, int32_t fd, uint32_t size)
@@ -79,6 +99,7 @@ void tt_wl::dmabuf_fb_end(struct dmabuf_fb *f)
     if (f->table) munmap(f->table, f->table_size);
     f->table = NULL; f->table_size = 0;
     f->tranche.clear(); f->pending.clear(); f->current.clear(); f->done = false;
+    dfb_wake_locked();
 }
 uint64_t tt_wl_dmabuf_window_formats(tt_window *w, std::vector<tt_dmabuf_fmt> *out, bool wait)
 {
@@ -96,8 +117,22 @@ uint64_t tt_wl_dmabuf_window_formats(tt_window *w, std::vector<tt_dmabuf_fmt> *o
             flush();
         }
         sf = ww->content_fb;
-        /* the first feedback comes with the compositor's next events: a moment, not on the event thread */
-        for (int i = 0; wait && sf && sf->obj && !sf->done && i < 100; i++) { tt_wl_unlock(); usleep(5000); tt_wl_lock(); }
+        /* the first feedback comes with the compositor's next events: wait on condvar signaled by dfb_done */
+        if (wait && sf && sf->obj && !sf->done) {
+            pthread_once(&dfb_cond_once, dfb_cond_init);
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            ts.tv_nsec += 500000000L;
+            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+            while (sf->obj && !sf->done && ww->win == w) {
+                pthread_mutex_lock(&dfb_wait_lock);
+                tt_wl_unlock();
+                int r = pthread_cond_timedwait(&dfb_wait_cond, &dfb_wait_lock, &ts);
+                pthread_mutex_unlock(&dfb_wait_lock);
+                tt_wl_lock();
+                if (r == ETIMEDOUT) break;
+            }
+        }
         if (sf && (ww->win != w || !sf->done)) sf = NULL;   /* the window went meanwhile, or no answer: the default list */
     }
     if (sf) *out = sf->current;
@@ -147,7 +182,7 @@ struct wl_buffer *tt_wl_dmabuf_create(int fd, int w, int h, uint32_t format, uin
     zwp_linux_buffer_params_v1_add(p, fd, 0, offset, stride, (uint32_t)(modifier >> 32), (uint32_t)modifier);
     struct wl_buffer *b = zwp_linux_buffer_params_v1_create_immed(p, w, h, format, 0);
     zwp_linux_buffer_params_v1_destroy(p);
-    /* the listener data lives as long as the buffer could still be released: leaked with it */
+    /* listener data is freed via tt_wl_defer_delete when tt_wl_buffer_destroy runs */
     wl_buffer_add_listener(b, &dmabuf_buffer_listener, new dmabuf_rel{ release, data });
     tt_wl_unlock();
     flush();
@@ -156,7 +191,11 @@ struct wl_buffer *tt_wl_dmabuf_create(int fd, int w, int h, uint32_t format, uin
 void tt_wl_buffer_destroy(struct wl_buffer *b)
 {
     if (!b) return;
-    tt_wl_lock(); wl_buffer_destroy(b); tt_wl_unlock();
+    tt_wl_lock();
+    dmabuf_rel *r = (dmabuf_rel *)wl_buffer_get_user_data(b);
+    wl_buffer_destroy(b);
+    if (r) tt_wl_defer_delete([](void *p) { delete (dmabuf_rel *)p; }, r);
+    tt_wl_unlock();
     flush();
 }
 struct remote_frame { void (*cb)(void *); void *data; };

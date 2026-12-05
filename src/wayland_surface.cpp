@@ -9,6 +9,7 @@ static struct wl_buffer *solid_buffer(uint32_t argb, int w, int h)
     int fd = memfd_create("titania-bg", MFD_CLOEXEC);
     if (fd < 0 || ftruncate(fd, size) < 0) { if (fd >= 0) close(fd); return NULL; }
     uint32_t *px = ((uint32_t*)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    if (px == MAP_FAILED) { close(fd); return NULL; }
     for (int i = 0; i < w * h; i++) px[i] = argb;
     munmap(px, size);
     struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, size);
@@ -946,25 +947,39 @@ const struct xdg_wm_base_listener tt_wl::wm_base_listener = { wm_ping };
  * may be outside the window then (no wl_pointer.enter comes back), and the modal loop must still end. */
 void tt_wl::grab_resize_state(struct tt_wl_window *ww, bool resizing)
 {
-    if (wl.grab_ww != ww || !wl.grab_edges) return;
-    if (resizing) wl.grab_resizing = true;
-    else if (wl.grab_resizing) grab_end();
+    tt_wl_lock();
+    bool end = false;
+    if (wl.grab_ww == ww && wl.grab_edges) {
+        if (resizing) wl.grab_resizing = true;
+        else if (wl.grab_resizing) end = true;
+    }
+    tt_wl_unlock();
+    if (end) grab_end();
 }
 static void top_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *states)
 {
     struct tt_wl_window *ww = ((tt_wl_window*)d);
-    ww->pending_w = w; ww->pending_h = h;
-    ww->pending_fs = ww->pending_max = ww->pending_act = false;
-    bool resizing = false;
+    bool pending_fs = false, pending_max = false, pending_act = false, resizing = false;
     for (uint32_t *s = (uint32_t *)states->data; (const char *)s < (const char *)states->data + states->size; s++) {
-        if (*s == XDG_TOPLEVEL_STATE_FULLSCREEN) ww->pending_fs = true;
-        else if (*s == XDG_TOPLEVEL_STATE_MAXIMIZED) ww->pending_max = true;
-        else if (*s == XDG_TOPLEVEL_STATE_ACTIVATED) ww->pending_act = true;
+        if (*s == XDG_TOPLEVEL_STATE_FULLSCREEN) pending_fs = true;
+        else if (*s == XDG_TOPLEVEL_STATE_MAXIMIZED) pending_max = true;
+        else if (*s == XDG_TOPLEVEL_STATE_ACTIVATED) pending_act = true;
         else if (*s == XDG_TOPLEVEL_STATE_RESIZING) resizing = true;
     }
+    tt_wl_lock();
+    ww->pending_w = w; ww->pending_h = h;
+    ww->pending_fs = pending_fs; ww->pending_max = pending_max; ww->pending_act = pending_act;
+    tt_wl_unlock();
     grab_resize_state(ww, resizing);
 }
-static void top_close(void *d, struct xdg_toplevel *t) { struct tt_wl_window *ww = ((tt_wl_window*)d); tt_user_on_close(ww->win); }
+static void top_close(void *d, struct xdg_toplevel *t)
+{
+    struct tt_wl_window *ww = ((tt_wl_window*)d);
+    tt_wl_lock();
+    tt_window *win = ww ? ww->win : NULL;
+    tt_wl_unlock();
+    if (win) tt_user_on_close(win);
+}
 static void top_bounds(void *d, struct xdg_toplevel *t, int32_t w, int32_t h) {}
 static void top_caps(void *d, struct xdg_toplevel *t, struct wl_array *c) {}
 static const struct xdg_toplevel_listener toplevel_listener = { top_configure, top_close, top_bounds, top_caps };

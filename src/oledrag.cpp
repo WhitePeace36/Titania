@@ -88,6 +88,20 @@ pthread_mutex_t drop_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 std::vector<std::pair<HWND, IDropTarget_ *>> drop_targets;
 
 DWORD current_tid() { return api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId")(); }
+/* pure read-only lookup for tt-wayland (no Win32 TEB/SEH: never call PE COM AddRef/Release here) */
+HWND find_target_hwnd(HWND h)
+{
+    for (int depth = 0; h && depth < 64; depth++) {
+        {
+            tt::ScopedLock l(drop_lock);
+            for (auto &d : drop_targets) if (d.first == h) return h;
+        }
+        tt_window *w = tt_window_get(h);
+        if (!w || !(w->style & 0x40000000 /* WS_CHILD */)) break;
+        h = w->parent;
+    }
+    return nullptr;
+}
 /* the registered target of a window or its nearest ancestor (a reference for the caller) */
 IDropTarget_ *target_of(HWND h, HWND *found)
 {
@@ -456,8 +470,13 @@ void on_src_event(void *p)   /* the dragging thread */
 }
 void src_callback(int ev, const char *mime, int fd, uint32_t action)   /* the event thread */
 {
+    tt_thread *t;
+    {
+        tt::ScopedLock l(drop_lock);
+        t = src.active ? src.thread : nullptr;
+    }
     src_event *e = new src_event{ ev, mime ? mime : "", fd, action };
-    if (!src.thread || !tt_post_thread_call(src.thread, on_src_event, e)) { if (fd >= 0) close(fd); delete e; }
+    if (!t || !tt_post_thread_call(t, on_src_event, e)) { if (fd >= 0) close(fd); delete e; }
 }
 HRESULT wayland_drag(IDropSource_ *source, DWORD ok, DWORD *effect)
 {
@@ -507,10 +526,8 @@ HRESULT wayland_drag(IDropSource_ *source, DWORD ok, DWORD *effect)
  * the files path, WM_DROPFILES, applies); screen gets the point in screen coordinates */
 HWND tt_ole_drop_target_at(tt_window *top, double sx, double sy, POINT *screen)
 {
-    HWND h = tt_user_window_at(top, sx, sy, screen), th = nullptr;
-    IDropTarget_ *t = h ? target_of(h, &th) : nullptr;
-    if (t) t->Release();
-    return t ? th : nullptr;
+    HWND h = tt_user_window_at(top, sx, sy, screen);
+    return h ? find_target_hwnd(h) : nullptr;
 }
 /* event thread: a Wayland drag (kind 0 enter, 1 motion, 2 leave, 3 drop) for the window's thread */
 void tt_ole_on_dnd(int kind, uint64_t id, HWND target, POINT screen, const std::vector<std::string> &mimes, uint32_t src_actions)
