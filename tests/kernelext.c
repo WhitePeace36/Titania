@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <tlhelp32.h>
 #include <psapi.h>
+#include <processsnapshot.h>
 #include <objbase.h>
 #include <mmsystem.h>
 #include <shellapi.h>
@@ -5069,6 +5070,225 @@ static void test_gap_pss(void)
     CHECK(pGet(NULL, &pos) == ERROR_INVALID_PARAMETER && pSet(NULL, 1) == ERROR_INVALID_PARAMETER && pSeek(NULL) == ERROR_INVALID_PARAMETER);
     CHECK(pFree(NULL) == ERROR_INVALID_PARAMETER);
     CHECK(pCreate(NULL, &m) == ERROR_SUCCESS && pGet(m, NULL) == ERROR_INVALID_PARAMETER && pFree(m) == ERROR_SUCCESS);
+
+    /* Process snapshot capture / query / walk / duplicate / free on both kernel32 and kernelbase (topic 318) */
+    DWORD (WINAPI *pCap)(HANDLE, PSS_CAPTURE_FLAGS, DWORD, HPSS *) = K32("PssCaptureSnapshot");
+    DWORD (WINAPI *pQuery)(HPSS, PSS_QUERY_INFORMATION_CLASS, void *, DWORD) = K32("PssQuerySnapshot");
+    DWORD (WINAPI *pWalk)(HPSS, PSS_WALK_INFORMATION_CLASS, HPSSWALK, void *, DWORD) = K32("PssWalkSnapshot");
+    DWORD (WINAPI *pDup)(HANDLE, HPSS, HANDLE, HPSS *, PSS_DUPLICATE_FLAGS) = K32("PssDuplicateSnapshot");
+    DWORD (WINAPI *pFreeSnap)(HANDLE, HPSS) = K32("PssFreeSnapshot");
+    CHECK(pCap && pQuery && pWalk && pDup && pFreeSnap);
+    CHECK(KB("PssCaptureSnapshot") && KB("PssQuerySnapshot") && KB("PssWalkSnapshot") && KB("PssDuplicateSnapshot") && KB("PssFreeSnapshot"));
+    if (!pCap || !pQuery || !pWalk || !pDup || !pFreeSnap) return;
+
+    /* Bad arguments */
+    HPSS snap = NULL;
+    CHECK(pCap(GetCurrentProcess(), PSS_CAPTURE_NONE, 0, NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(pCap(GetCurrentProcess(), PSS_CAPTURE_RESERVED_00000002, 0, &snap) == ERROR_INVALID_PARAMETER);
+    CHECK(pCap((HANDLE)0x12340, PSS_CAPTURE_NONE, 0, &snap) == ERROR_INVALID_HANDLE);
+    CHECK(pFreeSnap(GetCurrentProcess(), NULL) == ERROR_INVALID_HANDLE);
+
+    HANDLE ev = CreateEventW(NULL, TRUE, TRUE, L"tt_pss_test_ev_318");
+    void *va_blk = VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(ev != NULL && va_blk != NULL);
+
+    PSS_CAPTURE_FLAGS flags = PSS_CAPTURE_VA_CLONE | PSS_CAPTURE_HANDLES | PSS_CAPTURE_HANDLE_NAME_INFORMATION |
+                              PSS_CAPTURE_HANDLE_BASIC_INFORMATION | PSS_CAPTURE_HANDLE_TYPE_SPECIFIC_INFORMATION |
+                              PSS_CAPTURE_THREADS | PSS_CAPTURE_THREAD_CONTEXT |
+                              PSS_CAPTURE_VA_SPACE | PSS_CAPTURE_VA_SPACE_SECTION_INFORMATION |
+                              PSS_CREATE_MEASURE_PERFORMANCE;
+    CHECK(pCap(GetCurrentProcess(), flags, CONTEXT_FULL, &snap) == ERROR_SUCCESS && snap != NULL);
+    if (snap) {
+        PSS_PROCESS_INFORMATION pi = { 0 };
+        CHECK(pQuery(snap, PSS_QUERY_PROCESS_INFORMATION, &pi, 4) == ERROR_BAD_LENGTH);
+        CHECK(pQuery(snap, PSS_QUERY_PROCESS_INFORMATION, NULL, sizeof pi) == ERROR_INVALID_PARAMETER);
+        CHECK(pQuery(snap, PSS_QUERY_PROCESS_INFORMATION, &pi, sizeof pi) == ERROR_SUCCESS);
+        CHECK(pi.ProcessId == GetCurrentProcessId() && pi.PebBaseAddress != NULL && pi.WorkingSetSize > 0 && wcsstr(pi.ImageFileName, L"kernelext.exe") != NULL);
+
+        PSS_VA_CLONE_INFORMATION vc = { 0 };
+        CHECK(pQuery(snap, PSS_QUERY_VA_CLONE_INFORMATION, &vc, sizeof vc) == ERROR_SUCCESS && vc.VaCloneHandle != NULL);
+        PSS_AUXILIARY_PAGES_INFORMATION aux = { 99 };
+        CHECK(pQuery(snap, PSS_QUERY_AUXILIARY_PAGES_INFORMATION, &aux, sizeof aux) == ERROR_SUCCESS && aux.AuxPagesCaptured == 0);
+        PSS_VA_SPACE_INFORMATION vsi = { 0 };
+        CHECK(pQuery(snap, PSS_QUERY_VA_SPACE_INFORMATION, &vsi, sizeof vsi) == ERROR_SUCCESS && vsi.RegionCount > 0);
+        PSS_HANDLE_INFORMATION hi = { 0 };
+        CHECK(pQuery(snap, PSS_QUERY_HANDLE_INFORMATION, &hi, sizeof hi) == ERROR_SUCCESS && hi.HandlesCaptured > 0);
+        PSS_THREAD_INFORMATION ti = { 0 };
+        CHECK(pQuery(snap, PSS_QUERY_THREAD_INFORMATION, &ti, sizeof ti) == ERROR_SUCCESS && ti.ThreadsCaptured >= 1 && ti.ContextLength == sizeof(CONTEXT));
+        PSS_HANDLE_TRACE_INFORMATION hti = { 0 };
+        CHECK(pQuery(snap, PSS_QUERY_HANDLE_TRACE_INFORMATION, &hti, sizeof hti) == ERROR_NOT_FOUND);
+        PSS_PERFORMANCE_COUNTERS pc = { 0 };
+        CHECK(pQuery(snap, PSS_QUERY_PERFORMANCE_COUNTERS, &pc, sizeof pc) == ERROR_SUCCESS);
+
+        /* Walk threads */
+        void *wm = NULL;
+        CHECK(pCreate(NULL, &wm) == ERROR_SUCCESS && wm);
+        PSS_THREAD_ENTRY te = { 0 };
+        DWORD tseen = 0; BOOL saw_me = FALSE;
+        CHECK(pWalk(snap, PSS_WALK_THREADS, (HPSSWALK)wm, &te, 4) == ERROR_BAD_LENGTH);
+        while (pWalk(snap, PSS_WALK_THREADS, (HPSSWALK)wm, &te, sizeof te) == ERROR_SUCCESS) {
+            tseen++;
+            if (te.ThreadId == GetCurrentThreadId()) {
+                saw_me = TRUE;
+                CHECK(te.ProcessId == GetCurrentProcessId() && te.TebBaseAddress != NULL && te.ContextRecord != NULL && te.SizeOfContextRecord == sizeof(CONTEXT));
+            }
+        }
+        CHECK(pWalk(snap, PSS_WALK_THREADS, (HPSSWALK)wm, &te, sizeof te) == ERROR_NO_MORE_ITEMS);
+        CHECK(tseen == ti.ThreadsCaptured && saw_me);
+
+        /* Walk handles */
+        CHECK(pSeek(wm) == ERROR_SUCCESS);
+        PSS_HANDLE_ENTRY he = { 0 };
+        DWORD hseen = 0; BOOL saw_ev = FALSE;
+        while (pWalk(snap, PSS_WALK_HANDLES, (HPSSWALK)wm, &he, sizeof he) == ERROR_SUCCESS) {
+            hseen++;
+            if (he.Handle == ev) {
+                saw_ev = TRUE;
+                CHECK(he.ObjectType == PSS_OBJECT_TYPE_EVENT && he.TypeSpecificInformation.Event.ManualReset && he.TypeSpecificInformation.Event.Signaled);
+                CHECK(he.TypeName && !wcscmp(he.TypeName, L"Event") && he.ObjectName && wcsstr(he.ObjectName, L"tt_pss_test_ev_318") != NULL);
+            }
+        }
+        CHECK(hseen == hi.HandlesCaptured && saw_ev);
+
+        /* Walk VA space */
+        CHECK(pSeek(wm) == ERROR_SUCCESS);
+        PSS_VA_SPACE_ENTRY ve = { 0 };
+        DWORD vseen = 0; BOOL saw_va = FALSE, saw_img = FALSE;
+        while (pWalk(snap, PSS_WALK_VA_SPACE, (HPSSWALK)wm, &ve, sizeof ve) == ERROR_SUCCESS) {
+            vseen++;
+            if (ve.BaseAddress == va_blk && ve.RegionSize >= 0x2000 && ve.State == MEM_COMMIT) saw_va = TRUE;
+            if (ve.Type == MEM_IMAGE && ve.ImageBase == (void *)GetModuleHandleW(NULL) && ve.MappedFileName && wcsstr(ve.MappedFileName, L"kernelext.exe")) saw_img = TRUE;
+        }
+        CHECK(vseen == vsi.RegionCount && saw_va && saw_img);
+        CHECK(pFree(wm) == ERROR_SUCCESS);
+
+        /* Duplicate & free */
+        HPSS dup = NULL;
+        CHECK(pDup(GetCurrentProcess(), snap, GetCurrentProcess(), &dup, PSS_DUPLICATE_NONE) == ERROR_SUCCESS && dup && dup != snap);
+        CHECK(pQuery(dup, PSS_QUERY_PROCESS_INFORMATION, &pi, sizeof pi) == ERROR_SUCCESS && pi.ProcessId == GetCurrentProcessId());
+        CHECK(pFreeSnap(GetCurrentProcess(), dup) == ERROR_SUCCESS);
+        CHECK(pFreeSnap(GetCurrentProcess(), dup) == ERROR_INVALID_HANDLE);
+        HPSS dup2 = NULL;
+        CHECK(pDup(GetCurrentProcess(), snap, GetCurrentProcess(), &dup2, PSS_DUPLICATE_CLOSE_SOURCE) == ERROR_SUCCESS && dup2);
+        CHECK(pQuery(snap, PSS_QUERY_PROCESS_INFORMATION, &pi, sizeof pi) == ERROR_INVALID_HANDLE);
+        CHECK(pFreeSnap(GetCurrentProcess(), dup2) == ERROR_SUCCESS);
+    }
+    if (va_blk) VirtualFree(va_blk, 0, MEM_RELEASE);
+    if (ev) CloseHandle(ev);
+}
+
+static int pagefile_cb_calls;
+static BOOL CALLBACK pagefile_cb_w(void *ctx, PENUM_PAGE_FILE_INFORMATION info, LPCWSTR name)
+{
+    (void)ctx;
+    if (info && info->cb == sizeof *info && name && name[0]) pagefile_cb_calls++;
+    return TRUE;
+}
+static BOOL CALLBACK pagefile_cb_a(void *ctx, PENUM_PAGE_FILE_INFORMATION info, LPCSTR name)
+{
+    (void)ctx;
+    if (info && info->cb == sizeof *info && name && name[0]) pagefile_cb_calls++;
+    return TRUE;
+}
+
+static void test_toolhelp_heap_and_k32(void)
+{
+    /* ToolHelp32 Heap32List* + Heap32First/Next + Toolhelp32ReadProcessMemory */
+    HANDLE hpriv = HeapCreate(0, 0x10000, 0);
+    CHECK(hpriv != NULL);
+    void *blk = hpriv ? HeapAlloc(hpriv, HEAP_ZERO_MEMORY, 123) : NULL;
+    CHECK(blk != NULL);
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPHEAPLIST, 0);
+    CHECK(snap != INVALID_HANDLE_VALUE);
+    if (snap != INVALID_HANDLE_VALUE) {
+        HEAPLIST32 hl = { 0 };
+        SetLastError(0xdead);
+        CHECK(!Heap32ListFirst(snap, &hl) && GetLastError() == ERROR_INVALID_PARAMETER);
+        hl.dwSize = sizeof hl;
+        BOOL saw_default = FALSE, saw_priv = FALSE;
+        for (BOOL ok = Heap32ListFirst(snap, &hl); ok; ok = Heap32ListNext(snap, &hl)) {
+            CHECK(hl.th32ProcessID == GetCurrentProcessId());
+            if ((hl.dwFlags & HF32_DEFAULT) && hl.th32HeapID == (ULONG_PTR)GetProcessHeap()) saw_default = TRUE;
+            if (hl.th32HeapID == (ULONG_PTR)hpriv) saw_priv = TRUE;
+        }
+        CHECK(GetLastError() == ERROR_NO_MORE_FILES);
+        CHECK(saw_default && saw_priv);
+        CloseHandle(snap);
+    }
+    if (hpriv && blk) {
+        HEAPENTRY32 he = { 0 };
+        SetLastError(0xdead);
+        CHECK(!Heap32First(&he, GetCurrentProcessId(), (ULONG_PTR)hpriv) && GetLastError() == ERROR_INVALID_PARAMETER);
+        he.dwSize = sizeof he;
+        BOOL saw_blk = FALSE;
+        for (BOOL ok = Heap32First(&he, GetCurrentProcessId(), (ULONG_PTR)hpriv); ok; ok = Heap32Next(&he)) {
+            CHECK(he.th32ProcessID == GetCurrentProcessId() && he.th32HeapID == (ULONG_PTR)hpriv);
+            if (he.dwAddress == (ULONG_PTR)blk && he.dwBlockSize == 123 && (he.dwFlags & LF32_FIXED)) saw_blk = TRUE;
+        }
+        CHECK(GetLastError() == ERROR_NO_MORE_FILES);
+        CHECK(saw_blk);
+        HeapFree(hpriv, 0, blk);
+        HeapDestroy(hpriv);
+    }
+
+    DWORD src_val = 0xCAFE1234u, dst_val = 0; SIZE_T nread = 0;
+    CHECK(Toolhelp32ReadProcessMemory(GetCurrentProcessId(), &src_val, &dst_val, sizeof src_val, &nread) && nread == sizeof src_val && dst_val == src_val);
+
+    /* K32* parity on kernel32, kernelbase, and psapi */
+    HMODULE psapi = LoadLibraryA("psapi.dll");
+    CHECK(psapi != NULL);
+    BOOL (WINAPI *pEdd)(void **, DWORD, DWORD *) = K32("K32EnumDeviceDrivers");
+    BOOL (WINAPI *pEpfW)(PENUM_PAGE_FILE_CALLBACKW, void *) = K32("K32EnumPageFilesW");
+    BOOL (WINAPI *pEpfA)(PENUM_PAGE_FILE_CALLBACKA, void *) = K32("K32EnumPageFilesA");
+    DWORD (WINAPI *pDdbA)(void *, char *, DWORD) = K32("K32GetDeviceDriverBaseNameA");
+    DWORD (WINAPI *pDdbW)(void *, WCHAR *, DWORD) = K32("K32GetDeviceDriverBaseNameW");
+    DWORD (WINAPI *pDdfA)(void *, char *, DWORD) = K32("K32GetDeviceDriverFileNameA");
+    DWORD (WINAPI *pDdfW)(void *, WCHAR *, DWORD) = K32("K32GetDeviceDriverFileNameW");
+    BOOL (WINAPI *pGws)(HANDLE, PSAPI_WS_WATCH_INFORMATION *, DWORD) = K32("K32GetWsChanges");
+    BOOL (WINAPI *pGwsEx)(HANDLE, PSAPI_WS_WATCH_INFORMATION_EX *, DWORD *) = K32("K32GetWsChangesEx");
+    CHECK(pEdd && pEpfW && pEpfA && pDdbA && pDdbW && pDdfA && pDdfW && pGws && pGwsEx);
+    CHECK(KB("K32EnumDeviceDrivers") && KB("K32EnumPageFilesA") && KB("K32EnumPageFilesW") && KB("K32GetWsChanges") && KB("K32GetWsChangesEx"));
+    CHECK(KB("EnumDeviceDrivers") && KB("EnumPageFilesA") && KB("EnumPageFilesW") && KB("GetWsChanges") && KB("GetWsChangesEx"));
+    if (psapi) {
+        CHECK(GetProcAddress(psapi, "EnumDeviceDrivers") && GetProcAddress(psapi, "EnumPageFilesA") && GetProcAddress(psapi, "EnumPageFilesW"));
+        CHECK(GetProcAddress(psapi, "GetDeviceDriverBaseNameA") && GetProcAddress(psapi, "GetDeviceDriverBaseNameW"));
+        CHECK(GetProcAddress(psapi, "GetDeviceDriverFileNameA") && GetProcAddress(psapi, "GetDeviceDriverFileNameW"));
+        CHECK(GetProcAddress(psapi, "GetWsChanges") && GetProcAddress(psapi, "GetWsChangesEx"));
+    }
+    if (pEdd && pEpfW && pEpfA && pDdbA && pDdbW && pDdfA && pDdfW && pGws && pGwsEx) {
+        void *drv[4]; DWORD need = 99;
+        CHECK(pEdd(drv, sizeof drv, &need) && need == 0);
+        SetLastError(0xdead);
+        CHECK(!pEdd(drv, sizeof drv, NULL) && GetLastError() == ERROR_NOACCESS);
+
+        char abuf[32] = "x"; WCHAR wbuf[32] = L"x";
+        CHECK(pDdbA((void *)0x1000, abuf, 32) == 0 && abuf[0] == 0);
+        CHECK(pDdbW((void *)0x1000, wbuf, 32) == 0 && wbuf[0] == 0);
+        CHECK(pDdfA((void *)0x1000, abuf, 32) == 0);
+        CHECK(pDdfW((void *)0x1000, wbuf, 32) == 0);
+
+        pagefile_cb_calls = 0;
+        CHECK(pEpfW(pagefile_cb_w, NULL));
+        CHECK(pEpfA(pagefile_cb_a, NULL));
+        SetLastError(0xdead);
+        CHECK(!pEpfW(NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+        PSAPI_WS_WATCH_INFORMATION ws[2];
+        SetLastError(0xdead);
+        CHECK(!pGws(GetCurrentProcess(), ws, sizeof ws) && GetLastError() == ERROR_NO_MORE_ITEMS);
+        SetLastError(0xdead);
+        CHECK(!pGws(GetCurrentProcess(), ws, 2) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+        SetLastError(0xdead);
+        CHECK(!pGws((HANDLE)0x12340, ws, sizeof ws) && GetLastError() == ERROR_INVALID_HANDLE);
+
+        PSAPI_WS_WATCH_INFORMATION_EX wsex[2]; DWORD wscb = 2;
+        SetLastError(0xdead);
+        CHECK(!pGwsEx(GetCurrentProcess(), wsex, &wscb) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && wscb >= sizeof wsex[0]);
+        wscb = sizeof wsex;
+        SetLastError(0xdead);
+        CHECK(!pGwsEx(GetCurrentProcess(), wsex, &wscb) && GetLastError() == ERROR_NO_MORE_ITEMS);
+    }
 }
 
 /* ---- geo ids: runs as "kernelext.exe geo" with TITANIA_LOCALE=de-DE, TITANIA_UI_LANGUAGE=en-US ---- */
@@ -6376,6 +6596,7 @@ int main(int argc, char **argv)
 
     test_expand_for_user();
     test_set_env_strings();
+    test_toolhelp_heap_and_k32();
     if (!fails) printf("KERNELEXT OK\n");
     return fails;
 }
