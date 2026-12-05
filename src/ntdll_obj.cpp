@@ -62,6 +62,18 @@ enum dir_id {
     DIR_SESSIONS = 14,
     DIR_SESSION0 = 15,
     DIR_SESSION1 = 16,
+    DIR_KNOWNDLLS = 17,
+    DIR_KNOWNDLLS32 = 18,
+};
+
+static const char *const known_dlls[] = {
+    "advapi32.dll", "bcrypt.dll", "clbcatq.dll", "combase.dll", "comdlg32.dll",
+    "crypt32.dll", "difxapi.dll", "gdi32.dll", "gdiplus.dll", "imagehlp.dll",
+    "imm32.dll", "kernel32.dll", "kernelbase.dll", "lpk.dll", "msasn1.dll",
+    "msctf.dll", "msvcrt.dll", "normaliz.dll", "nsi.dll", "ntdll.dll",
+    "ole32.dll", "oleaut32.dll", "psapi.dll", "rpcrt4.dll", "sechost.dll",
+    "setupapi.dll", "shell32.dll", "shlwapi.dll", "ucrtbase.dll", "user32.dll",
+    "usp10.dll", "win32u.dll", "wldap32.dll", "ws2_32.dll",
 };
 
 struct OA { ULONG Length; HANDLE RootDirectory; UNICODE_STRING *ObjectName; ULONG Attributes; void *SecurityDescriptor, *SecurityQualityOfService; };
@@ -252,6 +264,93 @@ struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~Kee
 /* for the other Nt object files (ntdll_vm.cpp): the kernel32 name of an OBJECT_ATTRIBUTES */
 NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need_name) { return object_name((const OA *)oa, out, need_name); }
 
+/* Resolve an OBJECT_ATTRIBUTES targeting \KnownDlls or \KnownDlls32 (directly or via RootDirectory).
+ * Returns true if the path belongs to \KnownDlls / \KnownDlls32 (with *status_out set; on ST_SUCCESS,
+ * dll_out holds the canonical lowercase DLL filename and wow64_out is true for \KnownDlls32).
+ * Returns false for any other namespace path so callers fall through to normal object_name() handling. */
+bool tt_nt_known_dll_resolve(const void *oa_p, std::string &dll_out, bool &wow64_out, NTSTATUS *status_out)
+{
+    dll_out.clear();
+    wow64_out = false;
+    if (!oa_p || !tt_mem_readable(oa_p, sizeof(OA))) return false;
+    OA oa;
+    memcpy(&oa, oa_p, sizeof oa);
+    bool ci = (oa.Attributes & OBJ_CASE_INSENSITIVE) != 0;
+
+    auto read_name = [&](std::u16string &raw, bool &has_name) -> NTSTATUS {
+        has_name = false;
+        raw.clear();
+        if (!oa.ObjectName) return ST_SUCCESS;
+        if (!tt_mem_readable(oa.ObjectName, sizeof(UNICODE_STRING))) return ST_ACCESS_VIOLATION;
+        UNICODE_STRING us;
+        memcpy(&us, oa.ObjectName, sizeof us);
+        if ((us.Length & 1) || us.Length > us.MaximumLength) return ST_OBJECT_NAME_INVALID;
+        has_name = true;
+        if (us.Length) {
+            if (!us.Buffer || !tt_mem_readable(us.Buffer, us.Length)) return ST_ACCESS_VIOLATION;
+            raw.resize(us.Length / 2);
+            memcpy(raw.data(), us.Buffer, us.Length);
+        }
+        return ST_SUCCESS;
+    };
+
+    auto match_leaf = [&](const std::u16string &leaf, bool is32) -> NTSTATUS {
+        if (leaf.empty()) return ST_OBJECT_NAME_INVALID;
+        if (leaf.find(u'\\') != std::u16string::npos) return ST_OBJECT_PATH_NOT_FOUND;
+        size_t u = 0;
+        if (ieq_prefix((const WCHAR *)leaf.data(), leaf.size(), "KnownDllPath", &u) && u == leaf.size())
+            return ST_OBJECT_TYPE_MISMATCH;
+        for (const char *d : known_dlls) {
+            if (ieq_prefix((const WCHAR *)leaf.data(), leaf.size(), d, &u) && u == leaf.size()) {
+                dll_out = d;
+                wow64_out = is32;
+                return ST_SUCCESS;
+            }
+        }
+        return ST_OBJECT_NAME_NOT_FOUND;
+    };
+
+    if (oa.RootDirectory) {
+        tt::Ref r = tt::handle(oa.RootDirectory, 0);
+        if (!r || r->type != TT_OBJ_CUSTOM || r->u.custom.kind != DIR_KIND) return false;
+        int d = dir_of(r.get());
+        if (d == DIR_KNOWNDLLS || d == DIR_KNOWNDLLS32) {
+            std::u16string raw; bool has = false;
+            if (NTSTATUS st = read_name(raw, has)) { *status_out = st; return true; }
+            if (!has || raw.empty()) { *status_out = ST_OBJECT_TYPE_MISMATCH; return true; }
+            if (raw[0] == u'\\') { *status_out = ST_OBJECT_PATH_SYNTAX_BAD; return true; }
+            *status_out = match_leaf(raw, d == DIR_KNOWNDLLS32);
+            return true;
+        }
+        if (d == DIR_ROOT) {
+            std::u16string raw; bool has = false;
+            if (read_name(raw, has) || !has || raw.empty()) return false;
+            size_t u = 0;
+            bool is32 = false;
+            if (eq_prefix((const WCHAR *)raw.data(), raw.size(), "KnownDlls32", &u, ci) && (u == raw.size() || raw[u] == u'\\'))
+                is32 = true;
+            else if (!(eq_prefix((const WCHAR *)raw.data(), raw.size(), "KnownDlls", &u, ci) && (u == raw.size() || raw[u] == u'\\')))
+                return false;
+            if (u == raw.size()) { *status_out = ST_OBJECT_TYPE_MISMATCH; return true; }
+            *status_out = match_leaf(raw.substr(u + 1), is32);
+            return true;
+        }
+        return false;
+    }
+
+    std::u16string raw; bool has = false;
+    if (read_name(raw, has) || !has || raw.empty() || raw[0] != u'\\') return false;
+    size_t u = 0;
+    bool is32 = false;
+    if (eq_prefix((const WCHAR *)raw.data(), raw.size(), "\\KnownDlls32", &u, ci) && (u == raw.size() || raw[u] == u'\\'))
+        is32 = true;
+    else if (!(eq_prefix((const WCHAR *)raw.data(), raw.size(), "\\KnownDlls", &u, ci) && (u == raw.size() || raw[u] == u'\\')))
+        return false;
+    if (u == raw.size()) { *status_out = ST_OBJECT_TYPE_MISMATCH; return true; }
+    *status_out = match_leaf(raw.substr(u + 1), is32);
+    return true;
+}
+
 /* ================================================================== directories & symbolic links */
 
 static void dir_destroy(void *) {}
@@ -363,8 +462,15 @@ static std::vector<ns_entry> dir_entries(int dir)
         add_dir(u"Device", DIR_DEVICE);
         add_link(u"DosDevices", u"\\??");
         add_dir(u"GLOBAL??", DIR_GLOBAL_DOSDEVICES);
+        add_dir(u"KnownDlls", DIR_KNOWNDLLS);
+        add_dir(u"KnownDlls32", DIR_KNOWNDLLS32);
         add_dir(u"Sessions", DIR_SESSIONS);
         add_dir(u"??", DIR_DOSDEVICES);
+        break;
+    case DIR_KNOWNDLLS:
+    case DIR_KNOWNDLLS32:
+        add_link(u"KnownDllPath", (TT_64 && dir == DIR_KNOWNDLLS) ? u"C:\\Windows\\System32" : u"C:\\Windows\\SysWOW64");
+        for (const char *d : known_dlls) out.push_back({ u16_ascii(d), u"Section", {}, -99 });
         break;
     case DIR_SESSIONS:
         add_dir(u"0", DIR_SESSION0);

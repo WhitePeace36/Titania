@@ -2074,7 +2074,7 @@ static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T l
     if (!buf || len < sizeof(SBI)) return ST_INFO_LENGTH_MISMATCH;
     SBI *o2 = (SBI *)buf;
     o2->BaseAddress = NULL;
-    o2->AllocationAttributes = 0x8000000;   /* SEC_COMMIT */
+    o2->AllocationAttributes = (o->u.mapping.prot & 0x1000000) ? 0x1000000 /* SEC_IMAGE */ : 0x8000000 /* SEC_COMMIT */;
     o2->MaximumSize = (LONGLONG)o->u.mapping.size;
     return ST_SUCCESS;
 }

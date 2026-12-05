@@ -13,6 +13,7 @@
  * out and relocated as an image; the loader maps the modules it loads itself.
  */
 #include "titania.h"
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
@@ -28,6 +29,9 @@ extern bool tt_mem_readable(const void *p, size_t n);
 extern bool tt_mem_writable(void *p, size_t n);
 
 NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need_name);
+bool tt_nt_known_dll_resolve(const void *oa_p, std::string &dll_out, bool &wow64_out, NTSTATUS *status_out);
+HANDLE tt_section_from_pe_fd(int fd, DWORD access, bool inherit);   /* file_map.cpp */
+bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out);   /* loader.cpp */
 uintptr_t tt_max_app_address(void);   /* kernel32.cpp */
 void *tt_virtual_alloc_placed(SIZE_T size, DWORD type, DWORD prot, uintptr_t lo, uintptr_t hi, size_t align);
 bool tt_valid_alloc_prot(DWORD p);   /* kernel32_vm.cpp */
@@ -308,8 +312,12 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
     DWORD access = 0x4 /* FILE_MAP_READ */;
     /* an image view gets each section's own protection whatever the caller asks (the loader maps PAGE_EXECUTE
      * image sections with PAGE_READWRITE views): no check of the view's protection against the section's */
-    if (!(o->u.mapping.prot & SEC_IMAGE))
+    if (!(o->u.mapping.prot & SEC_IMAGE)) {
         if (NTSTATUS st = view_access(prot, o->u.mapping.prot & 0xFF, &access)) return st;
+    } else if ((prot == 0x10 || prot == 0x20 || prot == 0x40 || prot == 0x80) &&
+               (tt_handle_access(sec) & 0x8) && !(tt_handle_access(sec) & 0x4)) {
+        access = 0x20 /* FILE_MAP_EXECUTE */;
+    }
     SIZE_T n = *size ? *size : (SIZE_T)(total - offset);
     if ((uintptr_t)*base > tt_max_app_address() || (*base && n > tt_max_app_address() - (uintptr_t)*base + 1)) return ST_INVALID_PARAMETER_3;   /* beyond user space */
     API(mv, "kernel32", MapViewOfFileEx, void *(WINAPI *MapViewOfFileEx_t)(HANDLE, DWORD, DWORD, DWORD, SIZE_T, void *));
@@ -452,9 +460,85 @@ static WINAPI NTSTATUS tt_NtCreateSection(HANDLE *out, DWORD access, const OA *o
     }
     return st;
 }
+static int open_ci_in_dir(const char *dir, const char *name)
+{
+    char path[4096];
+    if ((size_t)snprintf(path, sizeof path, "%s/%s", dir, name) < sizeof path) {
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) return fd;
+    }
+    DIR *d = opendir(dir);
+    if (!d) return -1;
+    int fd = -1;
+    while (struct dirent *de = readdir(d)) {
+        if (!strcasecmp(de->d_name, name)) {
+            if ((size_t)snprintf(path, sizeof path, "%s/%s", dir, de->d_name) < sizeof path)
+                fd = open(path, O_RDONLY | O_CLOEXEC);
+            break;
+        }
+    }
+    closedir(d);
+    return fd;
+}
+static void minimal_pe32_image(std::vector<uint8_t> &out)
+{
+    out.assign(0x1000, 0);
+    uint8_t *b = out.data();
+    auto w16 = [&](size_t o, uint16_t v) { memcpy(b + o, &v, 2); };
+    auto w32 = [&](size_t o, uint32_t v) { memcpy(b + o, &v, 4); };
+    b[0] = 'M'; b[1] = 'Z'; w32(0x3C, 0x40);
+    memcpy(b + 0x40, "PE\0\0", 4);
+    w16(0x44, 0x014C); w16(0x54, 224); w16(0x56, 0x2102);
+    w16(0x58 + 0, 0x010B); w32(0x58 + 28, 0x10000000); w32(0x58 + 32, 0x1000);
+    w32(0x58 + 36, 0x200); w16(0x58 + 40, 10); w32(0x58 + 56, 0x1000);
+    w32(0x58 + 60, 0x1000); w32(0x58 + 92, 16);
+}
+static NTSTATUS open_known_dll_section(HANDLE *out, DWORD access, bool inherit, const std::string &dll, bool wow64)
+{
+    /* KnownDlls sections are read/execute only on Windows (SECTION_MAP_WRITE/EXTEND -> ACCESS_DENIED) */
+    const DWORD allowed = 0x2000Du;   /* READ_CONTROL | SECTION_QUERY | SECTION_MAP_READ | SECTION_MAP_EXECUTE */
+    DWORD req = (access & 0x02000000u /* MAXIMUM_ALLOWED */) ? allowed : tt_section_access(access);
+    if (!(access & 0x02000000u) && (req & (0x0002u /* SECTION_MAP_WRITE */ | 0x0010u /* SECTION_EXTEND_SIZE */)))
+        return ST_ACCESS_DENIED;
+    DWORD granted = req ? req : 0x00800000u /* TT_ACCESS_NONE */;
+
+    HANDLE h = NULL;
+    if (tt_prefix && *tt_prefix) {
+        char sys[4096];
+        const char *rel = (TT_64 && !wow64) ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64";
+        if (*tt_prefix_path(sys, sizeof sys, tt_prefix, rel)) {
+            int fd = open_ci_in_dir(sys, dll.c_str());
+            if (fd >= 0) h = tt_section_from_pe_fd(fd, granted, inherit);
+        }
+    }
+    if (!h) {
+        std::string lname = dll;
+        if (lname.size() > 4 && !strcasecmp(lname.c_str() + lname.size() - 4, ".dll")) lname.resize(lname.size() - 4);
+        std::vector<uint8_t> img;
+        if (!wow64 || !TT_64) tt_builtin_image_file(lname.c_str(), img);
+        else minimal_pe32_image(img);
+        int fd = memfd_create("titania-knowndll", MFD_CLOEXEC);
+        if (fd < 0) return ST_NO_MEMORY;
+        size_t off = 0;
+        while (off < img.size()) {
+            ssize_t w = write(fd, img.data() + off, img.size() - off);
+            if (w < 0) { if (errno == EINTR) continue; close(fd); return ST_NO_MEMORY; }
+            off += (size_t)w;
+        }
+        h = tt_section_from_pe_fd(fd, granted, inherit);
+        if (!h) return ST_NO_MEMORY;
+    }
+    *out = h;
+    return ST_SUCCESS;
+}
 static NTSTATUS open_section(HANDLE *out, DWORD access, const OA *oa)
 {
     if (!out) return ST_ACCESS_VIOLATION;
+    std::string kdll; bool kwow64 = false; NTSTATUS kst = ST_SUCCESS;
+    if (tt_nt_known_dll_resolve(oa, kdll, kwow64, &kst)) {
+        if (kst) return kst;
+        return open_known_dll_section(out, access, oa && (oa->Attributes & OBJ_INHERIT), kdll, kwow64);
+    }
     std::u16string n;
     if (NTSTATUS st = tt_nt_object_name(oa, n, true)) return st;
     API(ofm, "kernel32", OpenFileMappingW, HANDLE (WINAPI *OpenFileMappingW_t)(DWORD, BOOL, const WCHAR *));

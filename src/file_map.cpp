@@ -436,5 +436,23 @@ static TT_TRACE_NI WINAPI HANDLE tt_OpenFileMappingW(DWORD a, BOOL i, LPCWSTR n)
     return h;
 }
 
+/* Create a SEC_IMAGE section object from an open PE file descriptor (takes ownership of fd).
+ * Used by NtOpenSection for \KnownDlls and \KnownDlls32 (ntdll_vm.cpp). */
+HANDLE tt_section_from_pe_fd(int fd, DWORD access, bool inherit)
+{
+    if (fd < 0) return NULL;
+    pe_layout l; std::vector<uint8_t> hdr;
+    if (!pe_layout_of(fd, &l, hdr)) { close(fd); return NULL; }
+    tt_object *o = tt_object_new(TT_OBJ_MAPPING);
+    if (!o) { close(fd); return NULL; }
+    o->u.mapping.fd = fd;
+    o->u.mapping.size = l.image_size;
+    o->u.mapping.prot = 0x20 /* PAGE_EXECUTE_READ */ | 0x1000000 /* SEC_IMAGE */;
+    HANDLE h = tt_handle_alloc_access(o, access);
+    if (!h) { tt_object_release(o); return NULL; }
+    if (inherit) tt_handle_set_flags(h, 1, 1);
+    return h;
+}
+
 TT_EXPORTS("kernel32", file_map, TT_X(CreateFileMappingW), TT_X(MapViewOfFile), TT_X(MapViewOfFileEx), TT_X(UnmapViewOfFile), TT_X(UnmapViewOfFileEx),
     TT_X(FlushViewOfFile), TT_X(OpenFileMappingW))

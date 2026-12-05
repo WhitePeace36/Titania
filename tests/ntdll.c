@@ -4258,6 +4258,169 @@ static void test_raise_and_debug_syscalls(void)
     if (ev) CloseHandle(ev);
 }
 
+/* Topic 329: \KnownDlls / \KnownDlls32 directory & SEC_IMAGE sections, plus NtQueryObject(ObjectTypesInformation) */
+static void test_known_dlls(void)
+{
+    NTF(NTSTATUS, NtOpenDirectoryObject, HANDLE *, ACCESS_MASK, OA *);
+    NTF(NTSTATUS, NtQueryDirectoryObject, HANDLE, void *, ULONG, BOOLEAN, BOOLEAN, ULONG *, ULONG *);
+    NTF(NTSTATUS, NtOpenSymbolicLinkObject, HANDLE *, ACCESS_MASK, OA *);
+    NTF(NTSTATUS, NtQuerySymbolicLinkObject, HANDLE, USTR *, ULONG *);
+    NTF(NTSTATUS, NtOpenSection, HANDLE *, ACCESS_MASK, OA *);
+    NTF(NTSTATUS, NtQuerySection, HANDLE, int, void *, SIZE_T, SIZE_T *);
+    NTF(NTSTATUS, NtMapViewOfSection, HANDLE, HANDLE, void **, ULONG_PTR, SIZE_T, LARGE_INTEGER *, SIZE_T *, int, ULONG, ULONG);
+    NTF(NTSTATUS, NtUnmapViewOfSection, HANDLE, void *);
+    if (!pNtOpenDirectoryObject || !pNtQueryDirectoryObject || !pNtOpenSymbolicLinkObject ||
+        !pNtQuerySymbolicLinkObject || !pNtOpenSection || !pNtQuerySection ||
+        !pNtMapViewOfSection || !pNtUnmapViewOfSection) return;
+
+    /* 1. Open and enumerate \KnownDlls */
+    USTR u; OA oa;
+    us(&u, L"\\KnownDlls");
+    oa = (OA){ sizeof oa, NULL, &u, 0x40 /* OBJ_CASE_INSENSITIVE */, NULL, NULL };
+    HANDLE dir = NULL;
+    CHECK(pNtOpenDirectoryObject(&dir, 1 /* DIRECTORY_QUERY */, &oa) == 0 && dir != NULL);
+    if (dir) {
+        typedef struct { USTR Name, TypeName; } ODI;
+        unsigned char buf[8192];
+        ULONG ctx = 0, ret = 0;
+        int saw_path = 0, saw_ntdll = 0, saw_k32 = 0, saw_kb = 0, saw_u32 = 0;
+        for (;;) {
+            NTSTATUS st = pNtQueryDirectoryObject(dir, buf, sizeof buf, FALSE, ctx == 0, &ctx, &ret);
+            if (st == (NTSTATUS)0x8000001A /* STATUS_NO_MORE_ENTRIES */) break;
+            CHECK(st == 0 || st == 0x105 /* STATUS_MORE_ENTRIES */);
+            if (st != 0 && st != 0x105) break;
+            for (ODI *e = (ODI *)buf; e->Name.Buffer; e++) {
+                if (!_wcsicmp(e->Name.Buffer, L"KnownDllPath") && !wcscmp(e->TypeName.Buffer, L"SymbolicLink")) saw_path = 1;
+                if (!_wcsicmp(e->Name.Buffer, L"ntdll.dll") && !wcscmp(e->TypeName.Buffer, L"Section")) saw_ntdll = 1;
+                if (!_wcsicmp(e->Name.Buffer, L"kernel32.dll") && !wcscmp(e->TypeName.Buffer, L"Section")) saw_k32 = 1;
+                if (!_wcsicmp(e->Name.Buffer, L"kernelbase.dll") && !wcscmp(e->TypeName.Buffer, L"Section")) saw_kb = 1;
+                if (!_wcsicmp(e->Name.Buffer, L"user32.dll") && !wcscmp(e->TypeName.Buffer, L"Section")) saw_u32 = 1;
+            }
+            if (st == 0) break;
+        }
+        CHECK(saw_path && saw_ntdll && saw_k32 && saw_kb && saw_u32);
+    }
+
+    /* 2. \KnownDlls\KnownDllPath symlink */
+    us(&u, L"\\KnownDlls\\KnownDllPath");
+    oa = (OA){ sizeof oa, NULL, &u, 0x40, NULL, NULL };
+    HANDLE lnk = NULL;
+    CHECK(pNtOpenSymbolicLinkObject(&lnk, 1 /* SYMBOLIC_LINK_QUERY */, &oa) == 0 && lnk != NULL);
+    if (lnk) {
+        WCHAR tbuf[260] = { 0 };
+        USTR target = { 0, sizeof tbuf, tbuf };
+        ULONG rl = 0;
+        CHECK(pNtQuerySymbolicLinkObject(lnk, &target, &rl) == 0 && target.Length > 0);
+        CloseHandle(lnk);
+    }
+
+    /* 3. \KnownDlls32 directory */
+    us(&u, L"\\KnownDlls32");
+    oa = (OA){ sizeof oa, NULL, &u, 0x40, NULL, NULL };
+    HANDLE dir32 = NULL;
+    CHECK(pNtOpenDirectoryObject(&dir32, 1, &oa) == 0 && dir32 != NULL);
+
+    /* 4. NtOpenSection + NtMapViewOfSection on KnownDlls entries (direct, case-insensitive, relative, fallback) */
+    const WCHAR *paths[] = {
+        L"\\KnownDlls\\ntdll.dll",
+        L"\\KnownDlls\\NTDLL.DLL",
+        L"\\KnownDlls\\kernelbase.dll",
+        L"\\KnownDlls\\kernel32.dll",
+        L"\\KnownDlls\\user32.dll",
+        L"\\KnownDlls\\sechost.dll",
+        L"\\KnownDlls32\\ntdll.dll",
+    };
+    for (size_t i = 0; i < sizeof paths / sizeof paths[0]; i++) {
+        us(&u, paths[i]);
+        oa = (OA){ sizeof oa, NULL, &u, 0x40, NULL, NULL };
+        HANDLE sec = NULL;
+        NTSTATUS st = pNtOpenSection(&sec, SECTION_MAP_READ | SECTION_MAP_EXECUTE | SECTION_QUERY, &oa);
+        CHECK(st == 0 && sec != NULL);
+        if (!sec) continue;
+        struct { void *Base; ULONG Attrs; LARGE_INTEGER Size; } sbi = { 0 };
+        SIZE_T sret = 0;
+        CHECK(pNtQuerySection(sec, 0, &sbi, sizeof sbi, &sret) == 0 && sbi.Attrs == 0x1000000 /* SEC_IMAGE */ && sbi.Size.QuadPart >= 0x1000);
+        void *base = NULL;
+        SIZE_T vsz = 0;
+        st = pNtMapViewOfSection(sec, GetCurrentProcess(), &base, 0, 0, NULL, &vsz, 2 /* ViewUnmap */, 0, PAGE_READONLY);
+        CHECK((st == 0 || st == 0x40000003 /* STATUS_IMAGE_NOT_AT_BASE */) && base != NULL && vsz >= 0x1000);
+        if (base) {
+            const unsigned char *b = (const unsigned char *)base;
+            const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)b;
+            CHECK(dos->e_magic == 0x5A4D && dos->e_lfanew >= 0x40 && (SIZE_T)dos->e_lfanew + 24 < vsz);
+            DWORD sig = 0;
+            memcpy(&sig, b + dos->e_lfanew, 4);
+            CHECK(sig == 0x00004550);
+#ifdef _WIN64
+            if (i == 0) {
+                /* Verify \KnownDlls\ntdll.dll mapped export directory matches loaded ntdll.dll */
+                HMODULE loaded = GetModuleHandleA("ntdll.dll");
+                const IMAGE_NT_HEADERS *lnth = (const IMAGE_NT_HEADERS *)((const unsigned char *)loaded + ((const IMAGE_DOS_HEADER *)loaded)->e_lfanew);
+                const IMAGE_NT_HEADERS *mnth = (const IMAGE_NT_HEADERS *)(b + dos->e_lfanew);
+                DWORD l_ed_rva = lnth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+                DWORD m_ed_rva = mnth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+                CHECK(l_ed_rva != 0 && m_ed_rva == l_ed_rva);
+                if (m_ed_rva) {
+                    const IMAGE_EXPORT_DIRECTORY *led = (const IMAGE_EXPORT_DIRECTORY *)((const unsigned char *)loaded + l_ed_rva);
+                    const IMAGE_EXPORT_DIRECTORY *med = (const IMAGE_EXPORT_DIRECTORY *)(b + m_ed_rva);
+                    CHECK(med->NumberOfNames > 0 && med->NumberOfNames == led->NumberOfNames);
+                    const DWORD *mnames = (const DWORD *)(b + med->AddressOfNames);
+                    int found_ntclose = 0;
+                    for (DWORD k = 0; k < med->NumberOfNames; k++)
+                        if (!strcmp((const char *)(b + mnames[k]), "NtClose")) { found_ntclose = 1; break; }
+                    CHECK(found_ntclose);
+                }
+            }
+#endif
+            CHECK(pNtUnmapViewOfSection(GetCurrentProcess(), base) == 0);
+        }
+        CloseHandle(sec);
+    }
+
+    /* 5. Relative open via RootDirectory = \KnownDlls handle + MAXIMUM_ALLOWED */
+    if (dir) {
+        us(&u, L"ntdll.dll");
+        oa = (OA){ sizeof oa, dir, &u, 0x40, NULL, NULL };
+        HANDLE sec = NULL;
+        CHECK(pNtOpenSection(&sec, MAXIMUM_ALLOWED, &oa) == 0 && sec != NULL);
+        if (sec) {
+            void *base = NULL; SIZE_T vsz = 0;
+            NTSTATUS st = pNtMapViewOfSection(sec, GetCurrentProcess(), &base, 0, 0, NULL, &vsz, 2, 0, PAGE_READONLY);
+            CHECK((st == 0 || st == 0x40000003) && base != NULL);
+            if (base) pNtUnmapViewOfSection(GetCurrentProcess(), base);
+            CloseHandle(sec);
+        }
+        /* Failure cases relative to dir */
+        us(&u, L"nope.dll");
+        HANDLE bad = (HANDLE)(ULONG_PTR)0xdead;
+        CHECK(pNtOpenSection(&bad, SECTION_MAP_READ, &oa) == (NTSTATUS)0xC0000034 && bad == (HANDLE)(ULONG_PTR)0xdead);
+    }
+
+    /* 6. Failure & access-denied cases */
+    HANDLE bad = (HANDLE)(ULONG_PTR)0xdead;
+    us(&u, L"\\KnownDlls\\nope.dll");
+    oa = (OA){ sizeof oa, NULL, &u, 0x40, NULL, NULL };
+    CHECK(pNtOpenSection(&bad, SECTION_MAP_READ, &oa) == (NTSTATUS)0xC0000034 /* STATUS_OBJECT_NAME_NOT_FOUND */);
+
+    us(&u, L"\\KnownDlls");
+    CHECK(pNtOpenSection(&bad, SECTION_MAP_READ, &oa) == ST_TYPE_MISMATCH);
+
+    us(&u, L"\\KnownDlls\\KnownDllPath");
+    CHECK(pNtOpenSection(&bad, SECTION_MAP_READ, &oa) == ST_TYPE_MISMATCH);
+
+    us(&u, L"\\KnownDlls\\");
+    CHECK(pNtOpenSection(&bad, SECTION_MAP_READ, &oa) == (NTSTATUS)0xC0000033 /* STATUS_OBJECT_NAME_INVALID */);
+
+    us(&u, L"\\KnownDlls\\sub\\ntdll.dll");
+    CHECK(pNtOpenSection(&bad, SECTION_MAP_READ, &oa) == (NTSTATUS)0xC000003A /* STATUS_OBJECT_PATH_NOT_FOUND */);
+
+    us(&u, L"\\KnownDlls\\ntdll.dll");
+    CHECK(pNtOpenSection(&bad, SECTION_MAP_WRITE, &oa) == ST_ACCESS_DENIED);
+
+    if (dir32) CloseHandle(dir32);
+    if (dir) CloseHandle(dir);
+}
+
 int main(int argc, char **argv)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -4729,6 +4892,7 @@ int main(int argc, char **argv)
     test_sysinfo();
     test_external_affinity();
     test_sections();
+    test_known_dlls();
 
     if (!fails) printf("NTDLL OK\n");
     return fails;
