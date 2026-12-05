@@ -162,7 +162,17 @@ struct capi_key {
     EVP_PKEY *pk = nullptr;                     /* RSA keys (CALG_RSA_KEYX / CALG_RSA_SIGN) */
     capi_prov *prov = nullptr;
 };
-struct capi_hash { DWORD magic = 0x48534843; DWORD algid; capi_key *key; hasher h; bool started = false; DWORD hmac_algid = 0; capi_prov *prov = nullptr; };
+struct capi_hash {
+    DWORD magic = 0x48534843;
+    DWORD algid = 0;
+    std::vector<unsigned char> hmac_key;
+    bool has_hmac_key = false;
+    hasher h;
+    bool started = false;
+    DWORD hmac_algid = 0;
+    capi_prov *prov = nullptr;
+    ~capi_hash() { if (!hmac_key.empty()) OPENSSL_cleanse(hmac_key.data(), hmac_key.size()); }
+};
 /* the live CryptoAPI objects: a handle is checked against this set before anything behind it is read
  * (bug: any value was dereferenced, so NCryptTranslateHandle with a bogus HCRYPTPROV 0x1234 crashed,
  * and a destroyed handle was read after free). Every object is registered when it is made and
@@ -189,10 +199,10 @@ BOOL fail(DWORD e) { tt_set_last_error(e); return FALSE; }
 bool capi_start(capi_hash *h)
 {
     if (h->started) return true;
-    if (h->algid == 0x8009) {   /* CALG_HMAC: key from CryptImportKey, digest from HP_HMAC_INFO */
+    if (h->algid == 0x8009) {   /* CALG_HMAC: key copied at CryptCreateHash, digest from HP_HMAC_INFO */
         const EVP_MD *md = md_by_algid(h->hmac_algid ? h->hmac_algid : 0x8004, NULL);
-        if (!md || !h->key) return false;
-        h->started = h->h.init(md, h->key->key.data(), h->key->key.size(), true);
+        if (!md || !h->has_hmac_key) return false;
+        h->started = h->h.init(md, h->hmac_key.data(), h->hmac_key.size(), true);
     } else h->started = h->h.init(md_by_algid(h->algid, NULL), NULL, 0, false);
     return h->started;
 }
@@ -267,14 +277,27 @@ static WINAPI BOOL sym_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DW
     *len = need;
     return TRUE;
 }
+static void prov_release(capi_prov *p);
 static WINAPI BOOL tt_CryptCreateHash(ULONG_PTR prov, DWORD algid, ULONG_PTR key, DWORD flags, ULONG_PTR *out)
 {
     (void)flags;
     if (!as_prov(prov) || !out) return fail(ERROR_INVALID_PARAMETER);
     if (algid != 0x8009 && !md_by_algid(algid, NULL)) return fail(NTE_BAD_ALGID);
-    if (algid == 0x8009 && !as_ckey(key)) return fail(NTE_BAD_KEY);
-    capi_hash *h = capi_reg(new capi_hash()); h->algid = algid; h->key = as_ckey(key); h->prov = as_prov(prov); if (h->prov) __atomic_add_fetch(&h->prov->refs, 1, __ATOMIC_ACQ_REL);
-    if (algid != 0x8009 && !capi_start(h)) { capi_unreg(h); delete h; return fail(NTE_BAD_ALGID); }
+    capi_key *k = algid == 0x8009 ? as_ckey(key) : nullptr;
+    if (algid == 0x8009 && !k) return fail(NTE_BAD_KEY);
+    capi_hash *h = capi_reg(new capi_hash());
+    h->algid = algid;
+    if (k) { h->hmac_key = k->key; h->has_hmac_key = true; }
+    h->prov = as_prov(prov);
+    if (h->prov) __atomic_add_fetch(&h->prov->refs, 1, __ATOMIC_ACQ_REL);
+    if (algid != 0x8009 && !capi_start(h)) {
+        capi_prov *p = h->prov;
+        capi_unreg(h);
+        tt::kill_magic(h->magic);
+        delete h;
+        prov_release(p);
+        return fail(NTE_BAD_ALGID);
+    }
     *out = (ULONG_PTR)h;
     return TRUE;
 }
@@ -319,14 +342,13 @@ static WINAPI BOOL tt_CryptGetHashParam(ULONG_PTR hh, DWORD param, BYTE *out, DW
     memcpy(out, &v, 4); *len = 4;
     return TRUE;
 }
-static void prov_release(capi_prov *p);
 static WINAPI BOOL tt_CryptDestroyHash(ULONG_PTR hh) { capi_hash *h = as_chash(hh); if (!h) return fail(NTE_BAD_HASH); capi_prov *p = h->prov; capi_unreg(h); tt::kill_magic(h->magic); delete h; prov_release(p); return TRUE; }
 static WINAPI BOOL tt_CryptDuplicateHash(ULONG_PTR hh, DWORD *res, DWORD flags, ULONG_PTR *out)
 {
     (void)res; (void)flags;
     capi_hash *h = as_chash(hh);
     if (!h || !out) return fail(NTE_BAD_HASH);
-    capi_hash *n = capi_reg(new capi_hash()); n->algid = h->algid; n->key = h->key; n->prov = h->prov; if (n->prov) __atomic_add_fetch(&n->prov->refs, 1, __ATOMIC_ACQ_REL); n->hmac_algid = h->hmac_algid; n->started = h->started;
+    capi_hash *n = capi_reg(new capi_hash()); n->algid = h->algid; n->hmac_key = h->hmac_key; n->has_hmac_key = h->has_hmac_key; n->prov = h->prov; if (n->prov) __atomic_add_fetch(&n->prov->refs, 1, __ATOMIC_ACQ_REL); n->hmac_algid = h->hmac_algid; n->started = h->started;
     hasher *c = h->h.clone();
     std::swap(n->h.md, c->md); std::swap(n->h.mac, c->mac); n->h.type = c->type; n->h.done = c->done; memcpy(n->h.value, c->value, sizeof c->value); n->h.vlen = c->vlen;
     delete c;
@@ -502,7 +524,9 @@ static WINAPI BOOL sym_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD 
     capi_hash *h = hh ? as_chash(hh) : nullptr;
     if (hh && !h) return fail(NTE_BAD_HASH);
     unsigned b = sym_block(k->algid);
-    DWORD n = *l, need = b && fin ? (n / b + 1) * b : n;
+    DWORD n = *l;
+    if (b && fin && n > UINT32_MAX - b) return fail(NTE_BAD_LEN_);
+    DWORD need = b && fin ? (n / b + 1) * b : n;
     if (b && !fin && n % b) return fail(NTE_BAD_DATA_);
     if (!d) { *l = need; return TRUE; }
     if (need > bl) { *l = need; return fail(ERROR_MORE_DATA); }
@@ -530,11 +554,15 @@ static WINAPI BOOL sym_CryptDecrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD 
     if (!b) rc4_run(k, d, n);
     else {
         if (!sym_blocks(k, false, d, n)) return fail(NTE_BAD_ALGID);
-        if (fin) {   /* strip and check the PKCS#5 padding */
-            unsigned pad = n ? d[n - 1] : 0;
-            bool ok = pad >= 1 && pad <= b && pad <= n;
-            for (unsigned i = 0; ok && i < pad; i++) ok = d[n - 1 - i] == pad;
-            if (!ok) { sym_reset(k); return fail(NTE_BAD_DATA_); }
+        if (fin) {   /* strip and check the PKCS#5 padding in constant time */
+            if (n < b) { sym_reset(k); return fail(NTE_BAD_DATA_); }
+            unsigned pad = d[n - 1];
+            unsigned diff = ((pad - 1u) >> 31) | ((b - pad) >> 31);
+            for (unsigned i = 0; i < b; i++) {
+                unsigned mask = 0u - ((i - pad) >> 31);
+                diff |= (d[n - 1 - i] ^ pad) & mask;
+            }
+            if (diff) { sym_reset(k); return fail(NTE_BAD_DATA_); }
             n -= pad;
         }
     }

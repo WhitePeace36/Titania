@@ -15,6 +15,7 @@
  */
 void tt_tls_add_windows_roots(void *ctx);   /* src/crypt32.cpp */
 #include "titania.h"
+#include <arpa/inet.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
@@ -72,6 +73,9 @@ struct sch_cred { SSL_CTX *ssl_ctx; bool manual; int min_ver, max_ver; };
 struct sch_ctx {
     sch_cred *cred; SSL *ssl; BIO *rb, *wb;
     bool done = false, manual = false, shutdown = false, closed = false;
+    bool pending_out = false;
+    SECURITY_STATUS pending_st = SEC_E_OK;
+    size_t pending_extra = 0;
     std::string target;
 };
 sch_cred *get_cred(SecHandle *h) { return h && h->dwUpper == CRED_MAGIC ? (sch_cred *)h->dwLower : nullptr; }
@@ -111,7 +115,7 @@ SECURITY_STATUS verify_error(SSL *ssl)
     long v = SSL_get_verify_result(ssl);
     switch (v) {
     case X509_V_OK: return SEC_E_ILLEGAL_MESSAGE;
-    case X509_V_ERR_HOSTNAME_MISMATCH: return SEC_E_WRONG_PRINCIPAL;
+    case X509_V_ERR_HOSTNAME_MISMATCH: case X509_V_ERR_IP_ADDRESS_MISMATCH: return SEC_E_WRONG_PRINCIPAL;
     case X509_V_ERR_CERT_HAS_EXPIRED: case X509_V_ERR_CERT_NOT_YET_VALID: return SEC_E_CERT_EXPIRED;
     case X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT: case X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN:
     case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY: case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT:
@@ -190,13 +194,28 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
         c->manual = cr->manual || (req & ISC_REQ_MANUAL_CRED_VALIDATION);
         c->ssl = SSL_new(cr->ssl_ctx);
         c->rb = BIO_new(BIO_s_mem()); c->wb = BIO_new(BIO_s_mem());
+        if (!c->ssl || !c->rb || !c->wb) {
+            if (c->ssl) SSL_free(c->ssl);
+            BIO_free(c->rb); BIO_free(c->wb);
+            delete c;
+            return SEC_E_INTERNAL_ERROR;
+        }
         SSL_set_bio(c->ssl, c->rb, c->wb);
         SSL_set_connect_state(c->ssl);
-        bool ip = !target.empty() && (strspn(target.c_str(), "0123456789.") == target.size() || target.find(':') != std::string::npos);
+        std::string host = target;
+        if (host.size() > 2 && host.front() == '[' && host.back() == ']')
+            host = host.substr(1, host.size() - 2);
+        unsigned char ip_buf[16];
+        bool ip = !host.empty() && (inet_pton(AF_INET, host.c_str(), ip_buf) == 1 ||
+                                    inet_pton(AF_INET6, host.c_str(), ip_buf) == 1);
         if (!target.empty() && !ip) SSL_set_tlsext_host_name(c->ssl, target.c_str());
         if (!c->manual) {
             SSL_set_verify(c->ssl, SSL_VERIFY_PEER, nullptr);
-            if (!target.empty()) { if (ip) X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(c->ssl), target.c_str()); else X509_VERIFY_PARAM_set1_host(SSL_get0_param(c->ssl), target.c_str(), 0); }
+            if (!target.empty()) {
+                int ok = ip ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(c->ssl), host.c_str())
+                            : X509_VERIFY_PARAM_set1_host(SSL_get0_param(c->ssl), target.c_str(), target.size());
+                if (ok != 1) { SSL_free(c->ssl); delete c; return SEC_E_INTERNAL_ERROR; }
+            }
         }
         if (newctx) { newctx->dwLower = (ULONG_PTR)c; newctx->dwUpper = CTX_MAGIC; }
         TT_TRACE("Schannel: handshake with %s\n", target.c_str());
@@ -204,33 +223,40 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
 
     SecBuffer *tin = find(in, SECBUFFER_TOKEN);
     size_t extra = 0;
-    if (tin && tin->cbBuffer && tin->pvBuffer && !c->shutdown) {
-        size_t need, used = complete_records((const uint8_t *)tin->pvBuffer, tin->cbBuffer, &need);
-        if (!used) {
-            if (in && in->pBuffers && in->cBuffers > 1 && btype(in->pBuffers[1]) == SECBUFFER_EMPTY) { in->pBuffers[1].BufferType = SECBUFFER_MISSING; in->pBuffers[1].cbBuffer = (ULONG)need; }
-            return SEC_E_INCOMPLETE_MESSAGE;
-        }
-        BIO_write(c->rb, tin->pvBuffer, (int)used);
-        extra = tin->cbBuffer - used;
-    }
-    SECURITY_STATUS st;
-    if (c->shutdown) {   /* after ApplyControlToken(SCHANNEL_SHUTDOWN): the close_notify alert */
-        SSL_shutdown(c->ssl);
-        c->closed = true;
-        st = SEC_E_OK;
+    SECURITY_STATUS st = SEC_E_OK;
+    if (c->pending_out) {
+        st = c->pending_st;
+        extra = c->pending_extra;
+    } else if (c->done && !c->shutdown && BIO_ctrl_pending(c->wb) > 0) {
+        if (tin && tin->cbBuffer) extra = tin->cbBuffer;
     } else {
-        ERR_clear_error();
-        int r = SSL_do_handshake(c->ssl);
-        if (r == 1) { st = SEC_E_OK; c->done = true; }
-        else {
-            int e = SSL_get_error(c->ssl, r);
-            if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) st = SEC_I_CONTINUE_NEEDED;
+        if (tin && tin->cbBuffer && tin->pvBuffer && !c->shutdown) {
+            size_t need, used = complete_records((const uint8_t *)tin->pvBuffer, tin->cbBuffer, &need);
+            if (!used) {
+                if (in && in->pBuffers && in->cBuffers > 1 && btype(in->pBuffers[1]) == SECBUFFER_EMPTY) { in->pBuffers[1].BufferType = SECBUFFER_MISSING; in->pBuffers[1].cbBuffer = (ULONG)need; }
+                return SEC_E_INCOMPLETE_MESSAGE;
+            }
+            BIO_write(c->rb, tin->pvBuffer, (int)used);
+            extra = tin->cbBuffer - used;
+        }
+        if (c->shutdown) {   /* after ApplyControlToken(SCHANNEL_SHUTDOWN): the close_notify alert */
+            SSL_shutdown(c->ssl);
+            c->closed = true;
+            st = SEC_E_OK;
+        } else {
+            ERR_clear_error();
+            int r = SSL_do_handshake(c->ssl);
+            if (r == 1) { st = SEC_E_OK; c->done = true; }
             else {
-                long vr = SSL_get_verify_result(c->ssl);
-                st = verify_error(c->ssl);
-                char buf[256]; ERR_error_string_n(ERR_peek_last_error(), buf, sizeof buf);
-                tt_log("Schannel: handshake with %s failed -> %#x: %s (verify %ld: %s)\n",
-                       c->target.c_str(), (unsigned)st, buf, vr, X509_verify_cert_error_string(vr));
+                int e = SSL_get_error(c->ssl, r);
+                if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) st = SEC_I_CONTINUE_NEEDED;
+                else {
+                    long vr = SSL_get_verify_result(c->ssl);
+                    st = verify_error(c->ssl);
+                    char buf[256]; ERR_error_string_n(ERR_peek_last_error(), buf, sizeof buf);
+                    tt_log("Schannel: handshake with %s failed -> %#x: %s (verify %ld: %s)\n",
+                           c->target.c_str(), (unsigned)st, buf, vr, X509_verify_cert_error_string(vr));
+                }
             }
         }
     }
@@ -249,10 +275,16 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
                 tout->pvBuffer = nullptr;
                 tout->cbBuffer = 0;
             }
-        } else if (pending > tout->cbBuffer) { tout->cbBuffer = (ULONG)pending; return SEC_E_BUFFER_TOO_SMALL; }
-        else if (pending && !tout->pvBuffer) { return SEC_E_INVALID_TOKEN; }
-        else { int n = pending ? BIO_read(c->wb, tout->pvBuffer, (int)pending) : 0; tout->cbBuffer = n > 0 ? (ULONG)n : 0; }
+        } else if (pending > tout->cbBuffer) {
+            c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
+            tout->cbBuffer = (ULONG)pending;
+            return SEC_E_BUFFER_TOO_SMALL;
+        } else if (pending && !tout->pvBuffer) {
+            c->pending_out = true; c->pending_st = st; c->pending_extra = extra;
+            return SEC_E_INVALID_TOKEN;
+        } else { int n = pending ? BIO_read(c->wb, tout->pvBuffer, (int)pending) : 0; tout->cbBuffer = n > 0 ? (ULONG)n : 0; }
     }
+    c->pending_out = false; c->pending_st = SEC_E_OK; c->pending_extra = 0;
     if (extra && in && in->pBuffers && in->cBuffers > 1) {   /* bytes past the handshake: the program passes them to DecryptMessage */
         in->pBuffers[1].BufferType = SECBUFFER_EXTRA;
         in->pBuffers[1].cbBuffer = (ULONG)extra;
@@ -276,15 +308,18 @@ SECURITY_STATUS encrypt(SecHandle *h, SecBufferDesc *d)
     ULONG hdr, trl; record_overhead(c->ssl, &hdr, &trl);
     if (db->cbBuffer > 16384) return SEC_E_INVALID_PARAMETER;
     if (hb->cbBuffer < hdr || tb->cbBuffer < trl) return SEC_E_BUFFER_TOO_SMALL;
-    if (db->cbBuffer) {
-        ERR_clear_error();
-        int r = SSL_write(c->ssl, db->pvBuffer, (int)db->cbBuffer);
-        if (r <= 0) {
-            int e = SSL_get_error(c->ssl, r);
-            char buf[256]; ERR_error_string_n(ERR_peek_last_error(), buf, sizeof buf);
-            tt_log("Schannel: EncryptMessage: ssl_err=%d %s\n", e, buf);
-            return SEC_E_INTERNAL_ERROR;
-        }
+    if (db->cbBuffer == 0) {
+        hb->cbBuffer = 0;
+        tb->cbBuffer = 0;
+        return SEC_E_OK;
+    }
+    ERR_clear_error();
+    int r = SSL_write(c->ssl, db->pvBuffer, (int)db->cbBuffer);
+    if (r <= 0) {
+        int e = SSL_get_error(c->ssl, r);
+        char buf[256]; ERR_error_string_n(ERR_peek_last_error(), buf, sizeof buf);
+        tt_log("Schannel: EncryptMessage: ssl_err=%d %s\n", e, buf);
+        return SEC_E_INTERNAL_ERROR;
     }
     size_t n = BIO_ctrl_pending(c->wb);
     std::vector<uint8_t> rec(n);
@@ -325,7 +360,13 @@ SECURITY_STATUS decrypt(SecHandle *h, SecBufferDesc *d)
         tt_log("Schannel: DecryptMessage: ssl_err=%d %s\n", e, buf);
         return SEC_E_DECRYPT_FAILURE;
     }
-    BIO_ctrl_pending(c->wb) ? (void)BIO_reset(c->wb) : (void)0;   /* nothing the program could send now (e.g. a key update answer) */
+    /* Flush a pending TLS 1.3 KeyUpdate reply into c->wb and signal SEC_I_RENEGOTIATE
+     * instead of dropping c->wb (which would desynchronize traffic keys). */
+    if (st == SEC_E_OK && SSL_get_key_update_type(c->ssl) != SSL_KEY_UPDATE_NONE) {
+        size_t wr = 0;
+        (void)SSL_write_ex(c->ssl, "", 0, &wr);
+    }
+    if (st == SEC_E_OK && BIO_ctrl_pending(c->wb) > 0) st = SEC_I_RENEGOTIATE;
     /* in place, like Schannel: header, plaintext, trailer, then the bytes of the next records */
     ULONG hdr = 5;
     if (got > len - hdr) got = len - hdr;
