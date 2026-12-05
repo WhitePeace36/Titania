@@ -890,6 +890,34 @@ static WINAPI BOOL tt_GetOverlappedResult(HANDLE h, OVERLAPPED_ *ov, DWORD *n, B
 /* ================================================================== ntdll */
 
 struct IOSB_ { union { LONG Status; void *Pointer; }; ULONG_PTR Information; };
+static_assert(sizeof(IOSB_) == (TT_64 ? 16 : 8), "IO_STATUS_BLOCK size");
+static_assert(offsetof(IOSB_, Information) == (TT_64 ? 8 : 4), "IO_STATUS_BLOCK.Information");
+
+static WINAPI NTSTATUS tt_NtCancelIoFile(HANDLE h, IOSB_ *iosb)
+{
+    if (!iosb || !tt_mem_writable(iosb, sizeof *iosb)) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
+    tt::Ref o = tt::handle(h, 0);
+    if (!o) return (NTSTATUS)0xC0000008;                                              /* STATUS_INVALID_HANDLE */
+    if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
+    cancel_all_kinds(o.get(), NULL, tt_current());
+    IOSB_ out = {};
+    memcpy(iosb, &out, sizeof out);
+    return 0;
+}
+
+static WINAPI NTSTATUS tt_NtCancelIoFileEx(HANDLE h, IOSB_ *req, IOSB_ *iosb)
+{
+    if (!iosb || !tt_mem_writable(iosb, sizeof *iosb)) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
+    tt::Ref o = tt::handle(h, 0);
+    if (!o) return (NTSTATUS)0xC0000008;                                              /* STATUS_INVALID_HANDLE */
+    if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
+    bool any = cancel_all_kinds(o.get(), (OVERLAPPED_ *)req, NULL);
+    NTSTATUS st = any ? 0 : (NTSTATUS)0xC0000225;                                     /* STATUS_NOT_FOUND */
+    IOSB_ out = {};
+    out.Status = (LONG)st;
+    memcpy(iosb, &out, sizeof out);
+    return st;
+}
 static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, ULONG threads)
 {
     (void)access; (void)oa;
@@ -939,4 +967,7 @@ TT_EXPORTS("kernel32", iocp,
     TT_X(CreateIoCompletionPort), TT_X(GetQueuedCompletionStatus), TT_X(GetQueuedCompletionStatusEx), TT_X(PostQueuedCompletionStatus),
     TT_X(SetFileCompletionNotificationModes), TT_X(CancelIoEx), TT_X(CancelIo), TT_X(CancelSynchronousIo),
     TT_X(GetOverlappedResult), TT_X(GetOverlappedResultEx))
-TT_EXPORTS("ntdll", iocp_nt, TT_X(NtCancelSynchronousIoFile), TT_X(NtCreateIoCompletion), TT_X(NtSetIoCompletion), TT_X(NtRemoveIoCompletion), TT_X(NtRemoveIoCompletionEx))
+TT_EXPORTS("ntdll", iocp_nt,
+    TT_X(NtCancelIoFile), TT_X(NtCancelIoFileEx), TT_X(NtCancelSynchronousIoFile),
+    TT_X(NtCreateIoCompletion), TT_X(NtSetIoCompletion), TT_X(NtRemoveIoCompletion), TT_X(NtRemoveIoCompletionEx),
+    { "ZwCancelIoFile", (void *)tt_NtCancelIoFile }, { "ZwCancelIoFileEx", (void *)tt_NtCancelIoFileEx })

@@ -3257,6 +3257,204 @@ static void test_vm_syscalls(void)
     if (ev) CloseHandle(ev);
 }
 
+static DWORD WINAPI alert_resume_worker(void *arg)
+{
+    HANDLE ev = (HANDLE)arg;
+    NTF(NTSTATUS, NtWaitForAlertByThreadId, void *, LARGE_INTEGER *);
+    LARGE_INTEGER to; to.QuadPart = -50000000LL; /* 5s */
+    NTSTATUS st = pNtWaitForAlertByThreadId ? pNtWaitForAlertByThreadId(NULL, &to) : -1;
+    if (ev) WaitForSingleObject(ev, 5000);
+    return (DWORD)st;
+}
+
+static void test_thread_process_io_syscalls(void)
+{
+    typedef struct { union { LONG Status; void *Pointer; } u; ULONG_PTR Information; } IOSB_T;
+    NTF(NTSTATUS, NtGetNextThread, HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, HANDLE *);
+    NTF(NTSTATUS, ZwGetNextThread, HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, HANDLE *);
+    NTF(NTSTATUS, NtGetNextProcess, HANDLE, ACCESS_MASK, ULONG, ULONG, HANDLE *);
+    NTF(NTSTATUS, ZwGetNextProcess, HANDLE, ACCESS_MASK, ULONG, ULONG, HANDLE *);
+    NTF(NTSTATUS, NtAlertResumeThread, HANDLE, ULONG *);
+    NTF(NTSTATUS, ZwAlertResumeThread, HANDLE, ULONG *);
+    NTF(NTSTATUS, NtCancelIoFile, HANDLE, IOSB_T *);
+    NTF(NTSTATUS, ZwCancelIoFile, HANDLE, IOSB_T *);
+    NTF(NTSTATUS, NtCancelIoFileEx, HANDLE, IOSB_T *, IOSB_T *);
+    NTF(NTSTATUS, ZwCancelIoFileEx, HANDLE, IOSB_T *, IOSB_T *);
+    CHECK(pNtGetNextThread && pZwGetNextThread && pNtGetNextProcess && pZwGetNextProcess);
+    CHECK(pNtAlertResumeThread && pZwAlertResumeThread && pNtCancelIoFile && pZwCancelIoFile && pNtCancelIoFileEx && pZwCancelIoFileEx);
+    if (!pNtGetNextThread || !pNtGetNextProcess || !pNtAlertResumeThread || !pNtCancelIoFile || !pNtCancelIoFileEx) return;
+
+#ifdef _WIN64
+    CHECK(sizeof(IOSB_T) == 16 && offsetof(IOSB_T, Information) == 8);
+#else
+    CHECK(sizeof(IOSB_T) == 8 && offsetof(IOSB_T, Information) == 4);
+#endif
+
+    const NTSTATUS ST_NO_MORE = (NTSTATUS)0x8000001A;
+    const NTSTATUS ST_ACC_VIOL = (NTSTATUS)0xC0000005;
+    const NTSTATUS ST_BAD_HANDLE = (NTSTATUS)0xC0000008;
+    const NTSTATUS ST_BAD_PARAM = (NTSTATUS)0xC000000D;
+    const NTSTATUS ST_ACC_DENIED = (NTSTATUS)0xC0000022;
+    const NTSTATUS ST_TYPE_MIS = (NTSTATUS)0xC0000024;
+    const NTSTATUS ST_NOT_FOUND = (NTSTATUS)0xC0000225;
+
+    HANDLE self = GetCurrentProcess();
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE low_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+    CHECK(ev && low_proc);
+
+    /* ---- NtAlertResumeThread + NtGetNextThread ---- */
+    DWORD wtid = 0;
+    HANDLE wt = CreateThread(NULL, 0, alert_resume_worker, ev, CREATE_SUSPENDED, &wtid);
+    CHECK(wt != NULL && wtid != 0);
+
+    SetLastError(0xABCDEF01);
+    HANDLE out = NULL;
+    CHECK(pNtGetNextThread(self, NULL, THREAD_QUERY_INFORMATION, 0, 0, NULL) == ST_ACC_VIOL);
+    CHECK(pNtGetNextThread(self, NULL, THREAD_QUERY_INFORMATION, 0, 0, (HANDLE *)(ULONG_PTR)0x100) == ST_ACC_VIOL);
+    CHECK(pNtGetNextThread(self, NULL, THREAD_QUERY_INFORMATION, 0, 1, &out) == ST_BAD_PARAM);
+    CHECK(pNtGetNextThread(self, NULL, THREAD_QUERY_INFORMATION, 0xFFFF0000u, 0, &out) == ST_BAD_PARAM);
+    CHECK(pNtGetNextThread(NULL, NULL, THREAD_QUERY_INFORMATION, 0, 0, &out) == ST_BAD_HANDLE);
+    CHECK(pNtGetNextThread(ev, NULL, THREAD_QUERY_INFORMATION, 0, 0, &out) == ST_TYPE_MIS);
+    CHECK(pNtGetNextThread(low_proc, NULL, THREAD_QUERY_INFORMATION, 0, 0, &out) == ST_ACC_DENIED);
+    CHECK(pNtGetNextThread(self, (HANDLE)(ULONG_PTR)0x77770, THREAD_QUERY_INFORMATION, 0, 0, &out) == ST_BAD_HANDLE);
+    CHECK(pNtGetNextThread(self, ev, THREAD_QUERY_INFORMATION, 0, 0, &out) == ST_TYPE_MIS);
+
+    /* Enumerate all threads of self, checking main tid & worker tid, inherit flag, and access right enforcement */
+    DWORD my_tid = GetCurrentThreadId();
+    int saw_main = 0, saw_worker = 0, tcnt = 0;
+    HANDLE cur = NULL, worker_ro = NULL;
+    for (int i = 0; i < 64; i++) {
+        unsigned char uout[16] = {0};
+        NTSTATUS st = (i & 1 ? pZwGetNextThread : pNtGetNextThread)(self, cur, THREAD_QUERY_INFORMATION, 2 /* OBJ_INHERIT */, 0, (HANDLE *)(uout + 1));
+        if (cur) CloseHandle(cur);
+        if (st == ST_NO_MORE) { cur = NULL; break; }
+        CHECK(st == 0);
+        memcpy(&cur, uout + 1, sizeof cur);
+        CHECK(cur != NULL);
+        DWORD hflags = 0;
+        CHECK(GetHandleInformation(cur, &hflags) && (hflags & HANDLE_FLAG_INHERIT));
+        DWORD tid = GetThreadId(cur);
+        if (tid == my_tid) saw_main++;
+        if (tid == wtid) {
+            saw_worker++;
+            DuplicateHandle(self, cur, self, &worker_ro, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        }
+        tcnt++;
+    }
+    if (cur) CloseHandle(cur);
+    CHECK(saw_main == 1 && saw_worker == 1 && tcnt >= 2);
+
+    /* NtAlertResumeThread access check on read-only thread handle + error paths + real alert+resume */
+    ULONG prev = 0xdeadbeef;
+    if (worker_ro) {
+        CHECK(pNtAlertResumeThread(worker_ro, &prev) == ST_ACC_DENIED);
+        CloseHandle(worker_ro);
+    }
+    CHECK(pNtAlertResumeThread(NULL, &prev) == ST_BAD_HANDLE);
+    CHECK(pNtAlertResumeThread(ev, &prev) == ST_TYPE_MIS);
+    CHECK(pNtAlertResumeThread(wt, (ULONG *)(ULONG_PTR)0x100) == ST_ACC_VIOL);
+    unsigned char uprev[12] = {0};
+    CHECK(pZwAlertResumeThread(wt, (ULONG *)(uprev + 1)) == 0);
+    memcpy(&prev, uprev + 1, sizeof prev);
+    CHECK(prev == 1);
+    SetEvent(ev);
+    CHECK(WaitForSingleObject(wt, 5000) == WAIT_OBJECT_0);
+    DWORD wexit = 0;
+    CHECK(GetExitCodeThread(wt, &wexit) && wexit == 0x101 /* STATUS_ALERTED */);
+    CloseHandle(wt);
+    CHECK(GetLastError() == 0xABCDEF01);
+
+    /* ---- NtGetNextProcess ---- */
+    CHECK(pNtGetNextProcess(NULL, PROCESS_QUERY_LIMITED_INFORMATION, 0, 0, NULL) == ST_ACC_VIOL);
+    CHECK(pNtGetNextProcess(NULL, PROCESS_QUERY_LIMITED_INFORMATION, 0, 1, &out) == ST_BAD_PARAM);
+    CHECK(pNtGetNextProcess((HANDLE)(ULONG_PTR)0x77770, PROCESS_QUERY_LIMITED_INFORMATION, 0, 0, &out) == ST_BAD_HANDLE);
+    CHECK(pNtGetNextProcess(ev, PROCESS_QUERY_LIMITED_INFORMATION, 0, 0, &out) == ST_TYPE_MIS);
+
+    DWORD my_pid = GetCurrentProcessId();
+    int saw_self_proc = 0;
+    HANDLE pcur = NULL;
+    for (int i = 0; i < 256; i++) {
+        unsigned char uout[16] = {0};
+        NTSTATUS st = (i & 1 ? pZwGetNextProcess : pNtGetNextProcess)(pcur, PROCESS_QUERY_LIMITED_INFORMATION, 0, 0, (HANDLE *)(uout + 1));
+        if (pcur) CloseHandle(pcur);
+        if (st == ST_NO_MORE) { pcur = NULL; break; }
+        CHECK(st == 0);
+        memcpy(&pcur, uout + 1, sizeof pcur);
+        CHECK(pcur != NULL);
+        if (GetProcessId(pcur) == my_pid) saw_self_proc++;
+    }
+    if (pcur) CloseHandle(pcur);
+    CHECK(saw_self_proc == 1);
+    /* DesiredAccess = 0 succeeds and grants no PROCESS_QUERY_INFORMATION */
+    HANDLE p0 = NULL;
+    CHECK(pNtGetNextProcess(NULL, 0, 0, 0, &p0) == 0 && p0 != NULL);
+    if (p0) {
+        CHECK(pNtGetNextThread(p0, NULL, THREAD_QUERY_INFORMATION, 0, 0, &out) == ST_ACC_DENIED);
+        CloseHandle(p0);
+    }
+    CHECK(GetLastError() == 0xABCDEF01);
+
+    /* ---- NtCancelIoFile / NtCancelIoFileEx ---- */
+    WCHAR pname[96];
+    swprintf(pname, 96, L"\\\\.\\pipe\\tt_nt_cancel_%lu", (unsigned long)my_pid);
+    HANDLE srv = CreateNamedPipeW(pname, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                                  PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, NULL);
+    CHECK(srv != INVALID_HANDLE_VALUE);
+    if (srv != INVALID_HANDLE_VALUE) {
+        HANDLE cli = CreateFileW(pname, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+        CHECK(cli != INVALID_HANDLE_VALUE);
+        if (cli != INVALID_HANDLE_VALUE) {
+            OVERLAPPED ov1 = {0}, ov2 = {0};
+            ov1.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+            ov2.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+            char b1[16], b2[16];
+            DWORD nr = 0;
+            CHECK(!ReadFile(srv, b1, sizeof b1, &nr, &ov1) && GetLastError() == ERROR_IO_PENDING);
+            CHECK(!ReadFile(srv, b2, sizeof b2, &nr, &ov2) && GetLastError() == ERROR_IO_PENDING);
+
+            IOSB_T iosb = { { 0x11111111 }, 0x2222 };
+            SetLastError(0x11223344);
+            /* Error cases */
+            CHECK(pNtCancelIoFile(srv, NULL) == ST_ACC_VIOL);
+            CHECK(pNtCancelIoFileEx(srv, NULL, NULL) == ST_ACC_VIOL);
+            CHECK(pNtCancelIoFile(NULL, &iosb) == ST_BAD_HANDLE && iosb.u.Status == 0x11111111);
+            CHECK(pNtCancelIoFileEx(NULL, NULL, &iosb) == ST_BAD_HANDLE && iosb.u.Status == 0x11111111);
+            CHECK(pNtCancelIoFile(ev, &iosb) == ST_TYPE_MIS);
+            CHECK(pNtCancelIoFileEx(ev, NULL, &iosb) == ST_TYPE_MIS);
+            CHECK(GetLastError() == 0x11223344);
+
+            /* Cancel only ov1 via NtCancelIoFileEx with unaligned IoStatusBlock (+1 byte) */
+            unsigned char uiosb[32] = {0};
+            CHECK(pZwCancelIoFileEx(srv, (IOSB_T *)&ov1, (IOSB_T *)(uiosb + 1)) == 0);
+            memcpy(&iosb, uiosb + 1, sizeof iosb);
+            CHECK(iosb.u.Status == 0 && iosb.Information == 0);
+            CHECK(GetLastError() == 0x11223344);
+            CHECK(!GetOverlappedResult(srv, &ov1, &nr, TRUE) && GetLastError() == ERROR_OPERATION_ABORTED);
+            /* Second cancel of ov1 -> STATUS_NOT_FOUND */
+            SetLastError(0x11223344);
+            CHECK(pNtCancelIoFileEx(srv, (IOSB_T *)&ov1, &iosb) == ST_NOT_FOUND && iosb.u.Status == ST_NOT_FOUND);
+            CHECK(GetLastError() == 0x11223344);
+            /* ov2 still pending; cancel it with NtCancelIoFile */
+            CHECK(WaitForSingleObject(ov2.hEvent, 0) == WAIT_TIMEOUT);
+            CHECK(pZwCancelIoFile(srv, (IOSB_T *)(uiosb + 1)) == 0);
+            memcpy(&iosb, uiosb + 1, sizeof iosb);
+            CHECK(iosb.u.Status == 0 && iosb.Information == 0);
+            CHECK(!GetOverlappedResult(srv, &ov2, &nr, TRUE) && GetLastError() == ERROR_OPERATION_ABORTED);
+            /* NtCancelIoFile with nothing pending still succeeds */
+            CHECK(pNtCancelIoFile(srv, &iosb) == 0 && iosb.u.Status == 0);
+
+            CloseHandle(ov1.hEvent);
+            CloseHandle(ov2.hEvent);
+            CloseHandle(cli);
+        }
+        CloseHandle(srv);
+    }
+
+    if (low_proc) CloseHandle(low_proc);
+    if (ev) CloseHandle(ev);
+}
+
 int main(int argc, char **argv)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -3640,6 +3838,7 @@ int main(int argc, char **argv)
     test_sync_objects();
     test_object_namespace();
     test_vm_syscalls();
+    test_thread_process_io_syscalls();
     test_named_create_race();
     test_sysinfo();
     test_external_affinity();

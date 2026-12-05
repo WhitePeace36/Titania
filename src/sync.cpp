@@ -301,6 +301,10 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
         *want = (opts & 2 /* DUPLICATE_SAME_ACCESS */) ? granted : tt_process_rights(access);
         return true;
     }
+    if (o->type == TT_OBJ_THREAD && granted) {
+        if (opts & 2 /* DUPLICATE_SAME_ACCESS */) *want = granted;
+        return true;
+    }
     if (o->type != TT_OBJ_MAPPING) return true;
     DWORD have = granted ? granted : 0xF001F;
     if (opts & 2 /* DUPLICATE_SAME_ACCESS */ || (access & 0x02000000 /* MAXIMUM_ALLOWED */)) { *want = granted; return true; }

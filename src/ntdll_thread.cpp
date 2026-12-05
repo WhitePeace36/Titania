@@ -13,11 +13,22 @@
  * STATUS_ACCESS_DENIED as CreateRemoteThread gives.
  */
 #include "titania.h"
+#include <algorithm>
+#include <linux/futex.h>
+#include <string>
+#include <sys/syscall.h>
 #include <unistd.h>
+#include <vector>
+
+struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
+extern std::vector<tt_procinfo> tt_proclist(void);
+extern HANDLE tt_spawn_open(DWORD pid);
+extern bool tt_mem_writable(void *p, size_t n);
 
 namespace {
 
-constexpr NTSTATUS ST_SUCCESS = 0, ST_ACCESS_VIOLATION = (NTSTATUS)0xC0000005, ST_INVALID_HANDLE = (NTSTATUS)0xC0000008,
+constexpr NTSTATUS ST_SUCCESS = 0, ST_NO_MORE_ENTRIES = (NTSTATUS)0x8000001A,
+    ST_ACCESS_VIOLATION = (NTSTATUS)0xC0000005, ST_INVALID_HANDLE = (NTSTATUS)0xC0000008,
     ST_INVALID_CID = (NTSTATUS)0xC000000B, ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D, ST_NO_MEMORY = (NTSTATUS)0xC0000017,
     ST_ACCESS_DENIED = (NTSTATUS)0xC0000022, ST_OBJECT_TYPE_MISMATCH = (NTSTATUS)0xC0000024, ST_NO_TOKEN = (NTSTATUS)0xC000007C,
     ST_SUSPEND_COUNT_EXCEEDED = (NTSTATUS)0xC000004A, ST_NOT_SUPPORTED = (NTSTATUS)0xC00000BB;
@@ -148,14 +159,156 @@ static WINAPI NTSTATUS tt_NtSuspendThread(HANDLE h, ULONG *prev)
 }
 static WINAPI NTSTATUS tt_NtResumeThread(HANDLE h, ULONG *prev)
 {
+    if (prev && !tt_mem_writable(prev, sizeof(ULONG))) return ST_ACCESS_VIOLATION;
     tt::Ref r;
     if (NTSTATUS st = thread_ref(h, r)) return st;
+    if (!tt_process_access_ok(h, 0x1002 /* THREAD_SUSPEND_RESUME | THREAD_RESUME */)) return ST_ACCESS_DENIED;
     API(rt, "kernel32", ResumeThread, DWORD (WINAPI *ResumeThread_t)(HANDLE));
     KeepLastError keep;
     DWORD n = rt(h);
     if (n == 0xFFFFFFFF) return last_status();
-    if (prev) *prev = n;
+    if (prev) memcpy(prev, &n, sizeof n);
     return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_NtAlertResumeThread(HANDLE h, ULONG *prev)
+{
+    if (prev && !tt_mem_writable(prev, sizeof(ULONG))) return ST_ACCESS_VIOLATION;
+    tt::Ref r;
+    if (NTSTATUS st = thread_ref(h, r)) return st;
+    if (!tt_process_access_ok(h, 0x2 /* THREAD_SUSPEND_RESUME */)) return ST_ACCESS_DENIED;
+    if (r->u.thread.t && !r->u.thread.t->finished) {
+        __atomic_store_n(&r->u.thread.t->alert_word, 1, __ATOMIC_RELEASE);
+        syscall(SYS_futex, &r->u.thread.t->alert_word, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0);
+    }
+    API(rt, "kernel32", ResumeThread, DWORD (WINAPI *ResumeThread_t)(HANDLE));
+    KeepLastError keep;
+    DWORD n = rt(h);
+    if (n == 0xFFFFFFFF) return last_status();
+    if (prev) memcpy(prev, &n, sizeof n);
+    return ST_SUCCESS;
+}
+
+static DWORD map_thread_access(DWORD access)
+{
+    DWORD r = access & ~0xF2000000u;
+    if (access & 0x80000000u) r |= 0x20048u;   /* GENERIC_READ */
+    if (access & 0x40000000u) r |= 0x20037u;   /* GENERIC_WRITE */
+    if (access & 0x20000000u) r |= 0x120002u;  /* GENERIC_EXECUTE */
+    if (access & 0x10000000u) r |= 0x1FFFFFu;  /* GENERIC_ALL */
+    if (access & 0x02000000u) r |= 0x1FFFFFu;  /* MAXIMUM_ALLOWED */
+    if (r & 0x40u) r |= 0x800u;                /* THREAD_QUERY_INFORMATION implies LIMITED */
+    if (r & 0x20u) r |= 0x400u;                /* THREAD_SET_INFORMATION implies LIMITED */
+    return r | TT_PROCESS_ACCESS_TRACKED;
+}
+
+static WINAPI NTSTATUS tt_NtGetNextThread(HANDLE process, HANDLE thread, DWORD access, ULONG attrs, ULONG flags, HANDLE *out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(HANDLE))) return ST_ACCESS_VIOLATION;
+    if (flags || (attrs & ~0x7F2u)) return ST_INVALID_PARAMETER;
+    pid_t pid = 0;
+    if (process == (HANDLE)(LONG_PTR)-1) {
+        pid = getpid();
+    } else {
+        tt::Ref pr = tt::handle(process, 0);
+        if (!pr) return ST_INVALID_HANDLE;
+        if (pr->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
+        if (!tt_process_access_ok(process, 0x0400 /* PROCESS_QUERY_INFORMATION */)) return ST_ACCESS_DENIED;
+        pid = pr->u.process.pid;
+    }
+
+    bool have_prev = false;
+    DWORD prev_tid = 0;
+    if (thread) {
+        tt::Ref tr;
+        if (NTSTATUS st = thread_ref(thread, tr)) return st;
+        if (pid == getpid()) {
+            if (!tr->u.thread.t) return ST_INVALID_PARAMETER;   /* remote thread handle for self process */
+            prev_tid = (DWORD)tr->u.thread.t->tid;
+        } else {
+            if (!tr->u.thread.proc || tr->u.thread.proc->u.process.pid != pid) return ST_INVALID_PARAMETER;
+            prev_tid = tr->u.thread.tid;
+        }
+        have_prev = true;
+    }
+
+    std::vector<DWORD> tids;
+    if (pid == getpid()) {
+        pthread_mutex_lock(&tt_threads_lock);
+        for (tt_thread *t = tt_threads; t; t = t->next)
+            if (!t->finished && t->tid) tids.push_back((DWORD)t->tid);
+        pthread_mutex_unlock(&tt_threads_lock);
+    } else {
+        uint32_t skip = 0;
+        for (;;) {
+            tt_rthread_ent page[64];
+            uint32_t n = 0;
+            if (tt_hbroker_tthread(pid, 0, TT_MT_LIST, skip, nullptr, 0, 0, nullptr, nullptr, page, &n) || !n) break;
+            for (uint32_t i = 0; i < n; i++) tids.push_back(page[i].tid);
+            skip += n;
+            if (n < 64) break;
+        }
+    }
+    std::sort(tids.begin(), tids.end());
+    tids.erase(std::unique(tids.begin(), tids.end()), tids.end());
+
+    API(ot, "kernel32", OpenThread, HANDLE (WINAPI *OpenThread_t)(DWORD, BOOL, DWORD));
+    KeepLastError keep;
+    DWORD granted = map_thread_access(access);
+    for (DWORD tid : tids) {
+        if (have_prev && tid <= prev_tid) continue;
+        HANDLE h = (pid == getpid()) ? ot(access ? access : 0x40, (attrs & 2) != 0, tid) : tt_rthread_open((DWORD)pid, tid);
+        if (!h) continue;   /* exited concurrently */
+        if (attrs & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
+        tt_handle_set_access(h, granted);
+        memcpy(out, &h, sizeof h);
+        return ST_SUCCESS;
+    }
+    return ST_NO_MORE_ENTRIES;
+}
+
+static WINAPI NTSTATUS tt_NtGetNextProcess(HANDLE process, DWORD access, ULONG attrs, ULONG flags, HANDLE *out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(HANDLE))) return ST_ACCESS_VIOLATION;
+    if (flags || (attrs & ~0x7F2u)) return ST_INVALID_PARAMETER;
+    bool have_prev = false;
+    DWORD prev_pid = 0;
+    if (process) {
+        if (process == (HANDLE)(LONG_PTR)-1) {
+            prev_pid = (DWORD)getpid();
+        } else {
+            tt::Ref pr = tt::handle(process, 0);
+            if (!pr) return ST_INVALID_HANDLE;
+            if (pr->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
+            prev_pid = (DWORD)pr->u.process.pid;
+        }
+        have_prev = true;
+    }
+
+    std::vector<DWORD> pids;
+    pids.push_back((DWORD)getpid());
+    for (const tt_procinfo &p : tt_proclist()) if (p.pid) pids.push_back(p.pid);
+    std::sort(pids.begin(), pids.end());
+    pids.erase(std::unique(pids.begin(), pids.end()), pids.end());
+
+    API(op, "kernel32", OpenProcess, HANDLE (WINAPI *OpenProcess_t)(DWORD, BOOL, DWORD));
+    KeepLastError keep;
+    for (DWORD pid : pids) {
+        if (have_prev && pid <= prev_pid) continue;
+        HANDLE h = NULL;
+        if (!access) {
+            h = tt_spawn_open(pid);
+            if (h) {
+                if (attrs & 2) tt_handle_set_flags(h, 1, 1);
+                tt_handle_set_access(h, TT_PROCESS_ACCESS_TRACKED);
+            }
+        } else {
+            h = op(access, (attrs & 2) != 0, pid);
+        }
+        if (!h) continue;   /* exited or access denied by MIC */
+        memcpy(out, &h, sizeof h);
+        return ST_SUCCESS;
+    }
+    return ST_NO_MORE_ENTRIES;
 }
 static WINAPI NTSTATUS tt_NtTerminateThread(HANDLE h, LONG code)
 {
@@ -281,13 +434,16 @@ static WINAPI NTSTATUS tt_NtOpenThreadTokenEx(HANDLE thread, DWORD access, BOOLE
 static WINAPI NTSTATUS tt_NtOpenThreadToken(HANDLE thread, DWORD access, BOOLEAN as_self, HANDLE *token) { return tt_NtOpenThreadTokenEx(thread, access, as_self, 0, token); }
 
 TT_EXPORTS("ntdll", ntdll_thread,
-    TT_X(NtCreateThreadEx), TT_X(RtlCreateUserThread), TT_X(NtOpenThread), TT_X(NtSuspendThread), TT_X(NtResumeThread), TT_X(NtTerminateThread),
+    TT_X(NtCreateThreadEx), TT_X(RtlCreateUserThread), TT_X(NtOpenThread), TT_X(NtSuspendThread), TT_X(NtResumeThread), TT_X(NtAlertResumeThread),
+    TT_X(NtGetNextThread), TT_X(NtGetNextProcess), TT_X(NtTerminateThread),
     TT_X(NtGetContextThread), TT_X(NtSetContextThread), TT_X(NtQueueApcThread), TT_X(NtQueueApcThreadEx), TT_X(NtQueueApcThreadEx2), TT_X(NtTestAlert),
     TT_X(NtTerminateProcess), TT_X(RtlExitUserProcess), TT_X(RtlIsCurrentProcess), TT_X(RtlIsCurrentThread), TT_X(RtlGetCurrentPeb),
     TT_X(NtGetCurrentProcessorNumber), TT_X(NtGetTickCount), TT_X(NtFlushProcessWriteBuffers),
     TT_X(NtOpenProcessToken), TT_X(NtOpenProcessTokenEx), TT_X(NtOpenThreadToken), TT_X(NtOpenThreadTokenEx),
     { "ZwCreateThreadEx", (void *)tt_NtCreateThreadEx }, { "ZwOpenThread", (void *)tt_NtOpenThread }, { "ZwSuspendThread", (void *)tt_NtSuspendThread },
-    { "ZwResumeThread", (void *)tt_NtResumeThread }, { "ZwTerminateThread", (void *)tt_NtTerminateThread },
+    { "ZwResumeThread", (void *)tt_NtResumeThread }, { "ZwAlertResumeThread", (void *)tt_NtAlertResumeThread },
+    { "ZwGetNextThread", (void *)tt_NtGetNextThread }, { "ZwGetNextProcess", (void *)tt_NtGetNextProcess },
+    { "ZwTerminateThread", (void *)tt_NtTerminateThread },
     { "ZwGetContextThread", (void *)tt_NtGetContextThread }, { "ZwSetContextThread", (void *)tt_NtSetContextThread },
     { "ZwQueueApcThread", (void *)tt_NtQueueApcThread }, { "ZwTerminateProcess", (void *)tt_NtTerminateProcess },
     { "ZwOpenProcessToken", (void *)tt_NtOpenProcessToken }, { "ZwOpenProcessTokenEx", (void *)tt_NtOpenProcessTokenEx },

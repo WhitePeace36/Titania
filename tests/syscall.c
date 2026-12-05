@@ -1057,6 +1057,36 @@ static void test_p1_6_syscalls(void)
     } else {
         CHECKX(sResetWW(NULL, NULL, 0x1000), ST_INVALID_HANDLE);
     }
+
+    /* Direct syscall dispatch: NtGetNextThread (0x00f9, 6 args), NtGetNextProcess (0x00f8, 5 args),
+     * NtAlertResumeThread (0x006e, 2 args), NtCancelIoFile (0x005d, 2 args), NtCancelIoFileEx (0x0092, 3 args) */
+    typedef struct { union { LONG Status; void *Pointer; } u; ULONG_PTR Information; } IOSB_S;
+    typedef NTSTATUS (WINAPI *gnt_t)(HANDLE, HANDLE, ACCESS_MASK, ULONG, ULONG, HANDLE *);
+    typedef NTSTATUS (WINAPI *gnp_t)(HANDLE, ACCESS_MASK, ULONG, ULONG, HANDLE *);
+    typedef NTSTATUS (WINAPI *art_t)(HANDLE, ULONG *);
+    typedef NTSTATUS (WINAPI *cio_t)(HANDLE, IOSB_S *);
+    typedef NTSTATUS (WINAPI *cioex_t)(HANDLE, IOSB_S *, IOSB_S *);
+    gnt_t sGnt = (gnt_t)sys_stub(37, 0x00f9, 6);
+    gnp_t sGnp = (gnp_t)sys_stub(38, 0x00f8, 5);
+    art_t sArt = (art_t)sys_stub(39, 0x006e, 2);
+    cio_t sCio = (cio_t)sys_stub(40, 0x005d, 2);
+    cioex_t sCioEx = (cioex_t)sys_stub(41, 0x0092, 3);
+
+    HANDLE th = NULL, ph = NULL;
+    CHECKX(sGnt(GetCurrentProcess(), NULL, THREAD_ALL_ACCESS, 0, 0, &th), ST_SUCCESS);
+    CHECK(th != NULL);
+    if (th) {
+        ULONG prev = 99;
+        CHECKX(sArt(th, &prev), ST_SUCCESS);
+        CHECKX(prev, 0);
+        CloseHandle(th);
+    }
+    CHECKX(sGnp(NULL, PROCESS_QUERY_LIMITED_INFORMATION, 0, 0, &ph), ST_SUCCESS);
+    CHECK(ph != NULL);
+    if (ph) CloseHandle(ph);
+    IOSB_S iosb = { { 0 }, 0 };
+    CHECKX(sCio(NULL, &iosb), ST_INVALID_HANDLE);
+    CHECKX(sCioEx(NULL, NULL, &iosb), ST_INVALID_HANDLE);
 }
 
 int main(void)
