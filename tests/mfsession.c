@@ -1825,6 +1825,308 @@ static void test_device_sources(void)
     IMFAttributes_Release(attrs);
 }
 
+static const GUID MFT_SUPPORT_DYNAMIC_FORMAT_CHANGE_t = { 0x53476a11, 0x3f13, 0x49fb, { 0xac, 0x42, 0xee, 0x27, 0x33, 0xc9, 0x67, 0x41 } };
+static const GUID MF_TOPONODE_SEQUENCE_ELEMENTID_t    = { 0x835c58ef, 0xe075, 0x4bc7, { 0xbc, 0xba, 0x4d, 0xe0, 0x00, 0xdf, 0x9a, 0xe6 } };
+static const GUID MF_EVENT_PRESENTATION_TIME_OFFSET_t = { 0x5ad914d1, 0x9b45, 0x4a8d, { 0xa2, 0xc0, 0x81, 0xd1, 0xe5, 0x0b, 0xfb, 0x07 } };
+static const GUID MFSampleExtension_CleanPoint_t      = { 0x9cdf01d8, 0xa0f0, 0x43ba, { 0xb0, 0x77, 0xea, 0xa0, 0x6c, 0xbd, 0x72, 0x8a } };
+static const GUID MFAudioFormat_WMAudioV8_t           = { 0x00000161, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+#ifndef MF_E_TRANSCODE_NO_MATCHING_ENCODER
+#define MF_E_TRANSCODE_NO_MATCHING_ENCODER ((HRESULT)0xC00DA412)
+#endif
+
+typedef struct QMTestVtbl {
+    HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(void *);
+    ULONG   (WINAPI *Release)(void *);
+    HRESULT (WINAPI *NotifyTopology)(void *, IMFTopology *);
+    HRESULT (WINAPI *NotifyPresentationClock)(void *, IMFPresentationClock *);
+    HRESULT (WINAPI *NotifyProcessInput)(void *, IMFTopologyNode *, LONG, IMFSample *);
+    HRESULT (WINAPI *NotifyProcessOutput)(void *, IMFTopologyNode *, LONG, IMFSample *);
+    HRESULT (WINAPI *NotifyQualityEvent)(void *, IUnknown *, IMFMediaEvent *);
+    HRESULT (WINAPI *Shutdown)(void *);
+} QMTestVtbl;
+typedef struct QMTest { const QMTestVtbl *lpVtbl; } QMTest;
+
+static void test_mf_parity(void)
+{
+    HMODULE hmf = GetModuleHandleW(L"mf.dll");
+    if (!hmf) hmf = LoadLibraryW(L"mf.dll");
+    CHECK(hmf != NULL);
+    if (!hmf) return;
+
+    /* 1. MFCreateSimpleTypeHandler */
+    {
+        HRESULT (WINAPI *pSimpleTH)(IMFMediaTypeHandler **) = (void *)GetProcAddress(hmf, "MFCreateSimpleTypeHandler");
+        CHECK(pSimpleTH != NULL);
+        if (pSimpleTH) {
+            IMFMediaTypeHandler *h = NULL;
+            CHECK(pSimpleTH(NULL) == E_POINTER);
+            CHECK(pSimpleTH(&h) == S_OK && h);
+            DWORD count = 0; GUID g = { 0 };
+            IMFMediaType *mt = (IMFMediaType *)1, *mt2 = NULL, *mt3 = NULL;
+            CHECK(IMFMediaTypeHandler_GetMediaTypeCount(h, NULL) == E_POINTER);
+            CHECK(IMFMediaTypeHandler_GetMediaTypeCount(h, &count) == S_OK && count == 1);
+            CHECK(IMFMediaTypeHandler_GetCurrentMediaType(h, NULL) == E_POINTER);
+            CHECK(IMFMediaTypeHandler_GetCurrentMediaType(h, &mt) == S_OK && mt == NULL);
+            CHECK(IMFMediaTypeHandler_GetMajorType(h, &g) == MF_E_NOT_INITIALIZED);
+            CHECK(IMFMediaTypeHandler_IsMediaTypeSupported(h, NULL, NULL) == MF_E_UNEXPECTED);
+
+            CHECK(MFCreateMediaType(&mt) == S_OK);
+            CHECK(IMFMediaTypeHandler_SetCurrentMediaType(h, mt) == S_OK);
+            CHECK(IMFMediaTypeHandler_GetMediaTypeByIndex(h, 0, &mt2) == S_OK && mt2 == mt);
+            IMFMediaType_Release(mt2);
+            CHECK(IMFMediaTypeHandler_GetMediaTypeByIndex(h, 1, &mt2) == MF_E_NO_MORE_TYPES);
+            CHECK(IMFMediaTypeHandler_GetMajorType(h, &g) == MF_E_ATTRIBUTENOTFOUND);
+            CHECK(IMFMediaTypeHandler_IsMediaTypeSupported(h, NULL, NULL) == E_INVALIDARG);
+
+            CHECK(IMFMediaType_SetGUID(mt, &MF_MT_MAJOR_TYPE, &MFMediaType_Video) == S_OK);
+            CHECK(IMFMediaType_SetGUID(mt, &MF_MT_SUBTYPE, &MFVideoFormat_RGB24) == S_OK);
+            CHECK(IMFMediaTypeHandler_GetMajorType(h, &g) == S_OK && IsEqualGUID(&g, &MFMediaType_Video));
+
+            mt3 = video_type(&MFVideoFormat_RGB24, 32, 32);
+            mt2 = (IMFMediaType *)1;
+            CHECK(IMFMediaTypeHandler_IsMediaTypeSupported(h, mt3, &mt2) == S_OK && !mt2);
+            IMFMediaType_Release(mt3);
+
+            mt3 = video_type(&MFVideoFormat_RGB32, 32, 32);
+            mt2 = (IMFMediaType *)1;
+            CHECK(IMFMediaTypeHandler_IsMediaTypeSupported(h, mt3, &mt2) == E_FAIL && !mt2);
+            IMFMediaType_Release(mt3);
+
+            CHECK(IMFMediaTypeHandler_SetCurrentMediaType(h, NULL) == S_OK);
+            mt2 = (IMFMediaType *)1;
+            CHECK(IMFMediaTypeHandler_GetCurrentMediaType(h, &mt2) == S_OK && !mt2);
+            CHECK(IMFMediaTypeHandler_GetMajorType(h, &g) == MF_E_NOT_INITIALIZED);
+            CHECK(IMFMediaTypeHandler_Release(h) == 0);
+            CHECK(IMFMediaType_Release(mt) == 0);
+        }
+    }
+
+    /* 2. MFCreateSampleCopierMFT */
+    {
+        HRESULT (WINAPI *pCopier)(IMFTransform **) = (void *)GetProcAddress(hmf, "MFCreateSampleCopierMFT");
+        CHECK(pCopier != NULL);
+        if (pCopier) {
+            IMFTransform *mft = NULL;
+            CHECK(pCopier(NULL) == E_POINTER);
+            CHECK(pCopier(&mft) == S_OK && mft);
+
+            DWORD imin = 0, imax = 0, omin = 0, omax = 0, ic = 0, oc = 0;
+            CHECK(IMFTransform_GetStreamLimits(mft, &imin, &imax, &omin, &omax) == S_OK && imin == 1 && imax == 1 && omin == 1 && omax == 1);
+            CHECK(IMFTransform_GetStreamCount(mft, &ic, &oc) == S_OK && ic == 1 && oc == 1);
+            CHECK(IMFTransform_GetStreamIDs(mft, 1, &ic, 1, &oc) == E_NOTIMPL);
+            IMFAttributes *attrs = NULL; UINT32 dyn = 0;
+            CHECK(IMFTransform_GetAttributes(mft, &attrs) == S_OK && attrs);
+            CHECK(IMFAttributes_GetUINT32(attrs, &MFT_SUPPORT_DYNAMIC_FORMAT_CHANGE_t, &dyn) == S_OK && dyn == 1);
+            IMFAttributes_Release(attrs);
+
+            IMFMediaType *avail = NULL; GUID g = { 0 };
+            CHECK(IMFTransform_GetInputAvailableType(mft, 0, 0, &avail) == S_OK && avail);
+            CHECK(IMFMediaType_GetMajorType(avail, &g) == S_OK && IsEqualGUID(&g, &MFMediaType_Video));
+            IMFMediaType_Release(avail);
+            CHECK(IMFTransform_GetInputAvailableType(mft, 0, 1, &avail) == S_OK && avail);
+            CHECK(IMFMediaType_GetMajorType(avail, &g) == S_OK && IsEqualGUID(&g, &MFMediaType_Audio));
+            IMFMediaType_Release(avail);
+            CHECK(IMFTransform_GetInputAvailableType(mft, 0, 2, &avail) == MF_E_NO_MORE_TYPES);
+            CHECK(IMFTransform_GetInputAvailableType(mft, 1, 0, &avail) == MF_E_INVALIDSTREAMNUMBER);
+            CHECK(IMFTransform_GetOutputAvailableType(mft, 0, 0, &avail) == MF_E_NO_MORE_TYPES);
+
+            IMFMediaType *vmt = video_type(&MFVideoFormat_RGB32, 8, 4);   /* 8*4*4 = 128 bytes */
+            IMFMediaType *amt = audio_type(&MFAudioFormat_PCM, 48000, 2, 16);
+            CHECK(IMFTransform_SetInputType(mft, 0, vmt, MFT_SET_TYPE_TEST_ONLY) == S_OK);
+            CHECK(IMFTransform_GetInputCurrentType(mft, 0, &avail) == MF_E_TRANSFORM_TYPE_NOT_SET);
+            CHECK(IMFTransform_SetInputType(mft, 0, vmt, 0) == S_OK);
+            MFT_INPUT_STREAM_INFO isi = { 0 }; MFT_OUTPUT_STREAM_INFO osi = { 0 };
+            CHECK(IMFTransform_GetInputStreamInfo(mft, 0, &isi) == S_OK && isi.cbSize == 128);
+            CHECK(IMFTransform_GetOutputStreamInfo(mft, 0, &osi) == S_OK && osi.cbSize == 128);
+            CHECK(IMFTransform_GetOutputAvailableType(mft, 0, 0, &avail) == S_OK && avail);
+            IMFMediaType_Release(avail);
+            CHECK(IMFTransform_SetOutputType(mft, 0, amt, 0) == MF_E_INVALIDMEDIATYPE);
+            CHECK(IMFTransform_SetOutputType(mft, 0, vmt, 0) == S_OK);
+
+            DWORD fl = 0;
+            CHECK(IMFTransform_GetInputStatus(mft, 0, &fl) == S_OK && fl == MFT_INPUT_STATUS_ACCEPT_DATA);
+            CHECK(IMFTransform_GetOutputStatus(mft, &fl) == S_OK && fl == 0);
+
+            /* 1D->1D roundtrip sample copy (payload, timestamp, duration, flags, attributes) */
+            BYTE payload[128];
+            for (int i = 0; i < 128; i++) payload[i] = (BYTE)(i ^ 0x5A);
+            IMFSample *in_s = make_sample(payload, 128, 123456LL, 333333LL);
+            IMFSample_SetSampleFlags(in_s, 7);
+            IMFSample_SetUINT32(in_s, &MFSampleExtension_CleanPoint_t, 1);
+
+            CHECK(IMFTransform_ProcessInput(mft, 0, in_s, 0) == S_OK);
+            CHECK(IMFTransform_ProcessInput(mft, 0, in_s, 0) == MF_E_NOTACCEPTING);
+            CHECK(IMFTransform_GetInputStatus(mft, 0, &fl) == S_OK && fl == 0);
+            CHECK(IMFTransform_GetOutputStatus(mft, &fl) == S_OK && fl == MFT_OUTPUT_STATUS_SAMPLE_READY);
+
+            IMFSample *out_s = NULL; IMFMediaBuffer *out_b = NULL;
+            CHECK(MFCreateSample(&out_s) == S_OK && MFCreateMemoryBuffer(128, &out_b) == S_OK);
+            IMFSample_AddBuffer(out_s, out_b);
+            MFT_OUTPUT_DATA_BUFFER odb = { 0, out_s, 0, NULL }; DWORD status = 99;
+            CHECK(IMFTransform_ProcessOutput(mft, 0, 1, &odb, &status) == S_OK && status == 0 && odb.dwStatus == 0);
+            LONGLONG ts = 0, dur = 0; DWORD sf = 0; UINT32 cp = 0;
+            CHECK(IMFSample_GetSampleTime(out_s, &ts) == S_OK && ts == 123456LL);
+            CHECK(IMFSample_GetSampleDuration(out_s, &dur) == S_OK && dur == 333333LL);
+            CHECK(IMFSample_GetSampleFlags(out_s, &sf) == S_OK && sf == 7);
+            CHECK(IMFSample_GetUINT32(out_s, &MFSampleExtension_CleanPoint_t, &cp) == S_OK && cp == 1);
+            BYTE *op = NULL; DWORD olen = 0;
+            CHECK(IMFMediaBuffer_Lock(out_b, &op, NULL, &olen) == S_OK && olen == 128 && !memcmp(op, payload, 128));
+            IMFMediaBuffer_Unlock(out_b);
+            CHECK(IMFTransform_ProcessOutput(mft, 0, 1, &odb, &status) == MF_E_TRANSFORM_NEED_MORE_INPUT);
+
+            /* Flush drops pending input sample */
+            CHECK(IMFTransform_ProcessInput(mft, 0, in_s, 0) == S_OK);
+            CHECK(IMFTransform_ProcessMessage(mft, MFT_MESSAGE_COMMAND_FLUSH, 0) == S_OK);
+            CHECK(IMFTransform_ProcessOutput(mft, 0, 1, &odb, &status) == MF_E_TRANSFORM_NEED_MORE_INPUT);
+
+            /* Audio PCM roundtrip copy */
+            CHECK(IMFTransform_SetInputType(mft, 0, amt, 0) == S_OK);
+            CHECK(IMFTransform_SetOutputType(mft, 0, amt, 0) == S_OK);
+            CHECK(IMFTransform_ProcessInput(mft, 0, in_s, 0) == S_OK);
+            CHECK(IMFTransform_ProcessOutput(mft, 0, 1, &odb, &status) == S_OK);
+
+            IMFMediaBuffer_Release(out_b);
+            IMFSample_Release(out_s);
+            IMFSample_Release(in_s);
+            IMFMediaType_Release(amt);
+            IMFMediaType_Release(vmt);
+            CHECK(IMFTransform_Release(mft) == 0);
+        }
+    }
+
+    /* 3. MFCreateStandardQualityManager */
+    {
+        HRESULT (WINAPI *pQM)(QMTest **) = (void *)GetProcAddress(hmf, "MFCreateStandardQualityManager");
+        CHECK(pQM != NULL);
+        if (pQM) {
+            QMTest *qm = NULL;
+            CHECK(pQM(NULL) == E_POINTER);
+            CHECK(pQM(&qm) == S_OK && qm);
+            IMFClockStateSink *sink = NULL;
+            CHECK(qm->lpVtbl->QueryInterface(qm, &IID_IMFClockStateSink, (void **)&sink) == S_OK && sink);
+            IMFClockStateSink_Release(sink);
+
+            CHECK(qm->lpVtbl->NotifyPresentationClock(qm, NULL) == E_POINTER);
+            CHECK(qm->lpVtbl->NotifyTopology(qm, NULL) == S_OK);
+
+            IMFPresentationClock *clock = NULL; IMFTopology *topo = NULL; IMFMediaEvent *ev = NULL;
+            CHECK(MFCreatePresentationClock(&clock) == S_OK && MFCreateTopology(&topo) == S_OK);
+            CHECK(MFCreateMediaEvent(MEQualityNotify, &GUID_NULL, S_OK, NULL, &ev) == S_OK);
+
+            CHECK(qm->lpVtbl->NotifyTopology(qm, topo) == S_OK);
+            CHECK(qm->lpVtbl->NotifyPresentationClock(qm, clock) == S_OK);
+            CHECK(qm->lpVtbl->NotifyProcessInput(qm, NULL, 0, NULL) == S_OK);
+            CHECK(qm->lpVtbl->NotifyProcessOutput(qm, NULL, 0, NULL) == S_OK);
+            CHECK(qm->lpVtbl->NotifyQualityEvent(qm, NULL, NULL) == E_POINTER);
+            CHECK(qm->lpVtbl->NotifyQualityEvent(qm, NULL, ev) == S_OK);
+
+            CHECK(qm->lpVtbl->Shutdown(qm) == S_OK);
+            CHECK(qm->lpVtbl->Shutdown(qm) == S_OK);   /* idempotent */
+            CHECK(qm->lpVtbl->NotifyTopology(qm, topo) == MF_E_SHUTDOWN);
+            CHECK(qm->lpVtbl->NotifyPresentationClock(qm, clock) == MF_E_SHUTDOWN);
+            CHECK(qm->lpVtbl->NotifyPresentationClock(qm, NULL) == MF_E_SHUTDOWN);
+            CHECK(qm->lpVtbl->NotifyProcessInput(qm, NULL, 0, NULL) == MF_E_SHUTDOWN);
+            CHECK(qm->lpVtbl->NotifyProcessOutput(qm, NULL, 0, NULL) == MF_E_SHUTDOWN);
+            CHECK(qm->lpVtbl->NotifyQualityEvent(qm, NULL, ev) == MF_E_SHUTDOWN);
+
+            IMFMediaEvent_Release(ev);
+            CHECK(IMFTopology_Release(topo) == 0);
+            CHECK(IMFPresentationClock_Release(clock) == 0);
+            CHECK(qm->lpVtbl->Release(qm) == 0);
+        }
+    }
+
+    /* 4. MFCreateSequencerSegmentOffset */
+    {
+        HRESULT (WINAPI *pSegOff)(DWORD, LONGLONG, PROPVARIANT *) = (void *)GetProcAddress(hmf, "MFCreateSequencerSegmentOffset");
+        CHECK(pSegOff != NULL);
+        if (pSegOff) {
+            PROPVARIANT pv;
+            PropVariantInit(&pv);
+            CHECK(pSegOff(0, 0, NULL) == E_POINTER);
+            CHECK(pSegOff(42, 50000000LL, &pv) == S_OK);
+            CHECK(pv.vt == VT_UNKNOWN && pv.punkVal != NULL);
+            IMFAttributes *attrs = NULL;
+            CHECK(IUnknown_QueryInterface(pv.punkVal, &IID_IMFAttributes, (void **)&attrs) == S_OK && attrs);
+            UINT32 sid = 0; UINT64 off = 0;
+            CHECK(IMFAttributes_GetUINT32(attrs, &MF_TOPONODE_SEQUENCE_ELEMENTID_t, &sid) == S_OK && sid == 42);
+            CHECK(IMFAttributes_GetUINT64(attrs, &MF_EVENT_PRESENTATION_TIME_OFFSET_t, &off) == S_OK && off == 50000000ULL);
+            IMFAttributes_Release(attrs);
+            CHECK(PropVariantClear(&pv) == S_OK && pv.vt == VT_EMPTY);
+        }
+    }
+
+    /* 5. MFGetSupportedMimeTypes & MFGetSupportedSchemes */
+    {
+        HRESULT (WINAPI *pMimes)(PROPVARIANT *) = (void *)GetProcAddress(hmf, "MFGetSupportedMimeTypes");
+        HRESULT (WINAPI *pSchemes)(PROPVARIANT *) = (void *)GetProcAddress(hmf, "MFGetSupportedSchemes");
+        CHECK(pMimes != NULL && pSchemes != NULL);
+        if (pMimes && pSchemes) {
+            PROPVARIANT pv;
+            PropVariantInit(&pv);
+            CHECK(pMimes(NULL) == E_POINTER);
+            CHECK(pMimes(&pv) == S_OK && pv.vt == (VT_VECTOR | VT_LPWSTR) && pv.calpwstr.cElems > 0);
+            BOOL has_mp4 = FALSE, has_mpeg = FALSE, has_wav = FALSE, has_asf = FALSE;
+            for (ULONG i = 0; i < pv.calpwstr.cElems; i++) {
+                if (!wcscmp(pv.calpwstr.pElems[i], L"video/mp4")) has_mp4 = TRUE;
+                if (!wcscmp(pv.calpwstr.pElems[i], L"audio/mpeg")) has_mpeg = TRUE;
+                if (!wcscmp(pv.calpwstr.pElems[i], L"audio/wav")) has_wav = TRUE;
+                if (!wcscmp(pv.calpwstr.pElems[i], L"video/x-ms-asf")) has_asf = TRUE;
+            }
+            CHECK(has_mp4 && has_mpeg && has_wav && has_asf);
+            CHECK(PropVariantClear(&pv) == S_OK && pv.vt == VT_EMPTY);
+
+            CHECK(pSchemes(NULL) == E_POINTER);
+            CHECK(pSchemes(&pv) == S_OK && pv.vt == (VT_VECTOR | VT_LPWSTR) && pv.calpwstr.cElems > 0);
+            BOOL has_file = FALSE, has_http = FALSE, has_https = FALSE;
+            for (ULONG i = 0; i < pv.calpwstr.cElems; i++) {
+                if (!wcscmp(pv.calpwstr.pElems[i], L"file:")) has_file = TRUE;
+                if (!wcscmp(pv.calpwstr.pElems[i], L"http:")) has_http = TRUE;
+                if (!wcscmp(pv.calpwstr.pElems[i], L"https:")) has_https = TRUE;
+            }
+            CHECK(has_file && has_http && has_https);
+            CHECK(PropVariantClear(&pv) == S_OK && pv.vt == VT_EMPTY);
+        }
+    }
+
+    /* 6. MFTranscodeGetAudioOutputAvailableTypes */
+    {
+        HRESULT (WINAPI *pTranscode)(REFGUID, DWORD, IMFAttributes *, IMFCollection **) = (void *)GetProcAddress(hmf, "MFTranscodeGetAudioOutputAvailableTypes");
+        CHECK(pTranscode != NULL);
+        if (pTranscode) {
+            IMFCollection *col = (IMFCollection *)1;
+            CHECK(pTranscode(&MFAudioFormat_AAC, 0, NULL, NULL) == E_POINTER);
+            CHECK(pTranscode(NULL, 0, NULL, &col) == E_INVALIDARG && !col);
+            col = (IMFCollection *)1;
+            CHECK(pTranscode(&GUID_NULL, 0, NULL, &col) == MF_E_TRANSCODE_NO_MATCHING_ENCODER && !col);
+            col = (IMFCollection *)1;
+            CHECK(pTranscode(&MFVideoFormat_H264, 0, NULL, &col) == MF_E_TRANSCODE_NO_MATCHING_ENCODER && !col);
+
+            const GUID *subs[4] = { &MFAudioFormat_AAC, &MFAudioFormat_MP3, &MFAudioFormat_PCM, &MFAudioFormat_WMAudioV8_t };
+            for (int i = 0; i < 4; i++) {
+                col = NULL;
+                CHECK(pTranscode(subs[i], 0, NULL, &col) == S_OK && col);
+                if (col) {
+                    DWORD n = 0;
+                    CHECK(IMFCollection_GetElementCount(col, &n) == S_OK && n > 0);
+                    IUnknown *u = NULL; IMFMediaType *mt = NULL;
+                    CHECK(IMFCollection_GetElement(col, 0, &u) == S_OK && u);
+                    CHECK(IUnknown_QueryInterface(u, &IID_IMFMediaType, (void **)&mt) == S_OK && mt);
+                    GUID major = { 0 }, sub = { 0 }; UINT32 rate = 0, ch = 0;
+                    CHECK(IMFMediaType_GetGUID(mt, &MF_MT_MAJOR_TYPE, &major) == S_OK && IsEqualGUID(&major, &MFMediaType_Audio));
+                    CHECK(IMFMediaType_GetGUID(mt, &MF_MT_SUBTYPE, &sub) == S_OK && IsEqualGUID(&sub, subs[i]));
+                    CHECK(IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate) == S_OK && rate > 0);
+                    CHECK(IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_NUM_CHANNELS, &ch) == S_OK && ch > 0);
+                    IMFMediaType_Release(mt);
+                    IUnknown_Release(u);
+                    CHECK(IMFCollection_Release(col) == 0);
+                }
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     BOOL media = argc > 1 && !strcmp(argv[1], "media");
@@ -1845,6 +2147,7 @@ int main(int argc, char **argv)
     test_session_basic();
     test_sinks_basic();
     test_device_sources();
+    test_mf_parity();
     if (media) {
         test_resolver_files();
         test_media_source();

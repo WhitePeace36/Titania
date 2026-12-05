@@ -9,6 +9,7 @@
 #define INITGUID
 #define _WIN32_WINNT 0x0A00
 #include <stdio.h>
+#include <stddef.h>
 #include <string.h>
 #include <stdlib.h>
 #include <windows.h>
@@ -2584,6 +2585,657 @@ static void test_rtwq_mmcss_and_helpers(void)
     CHECK(FAILED(MFCreatePathFromURL(L"http://example.com/a.mp4", &path)) && !path);
 }
 
+/* ------------------------------------------------------------------ mock IDirect3DSurface9 for MFCreateDXSurfaceBuffer */
+typedef struct MockD3DSurfVtbl {
+    HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(void *);
+    ULONG   (WINAPI *Release)(void *);
+    HRESULT (WINAPI *GetDevice)(void *, void **);
+    HRESULT (WINAPI *SetPrivateData)(void *, REFGUID, const void *, DWORD, DWORD);
+    HRESULT (WINAPI *GetPrivateData)(void *, REFGUID, void *, DWORD *);
+    HRESULT (WINAPI *FreePrivateData)(void *, REFGUID);
+    DWORD   (WINAPI *SetPriority)(void *, DWORD);
+    DWORD   (WINAPI *GetPriority)(void *);
+    void    (WINAPI *PreLoad)(void *);
+    DWORD   (WINAPI *GetType)(void *);
+    HRESULT (WINAPI *GetContainer)(void *, REFIID, void **);
+    HRESULT (WINAPI *GetDesc)(void *, D3DSURFACE_DESC *);
+    HRESULT (WINAPI *LockRect)(void *, D3DLOCKED_RECT *, const RECT *, DWORD);
+    HRESULT (WINAPI *UnlockRect)(void *);
+    HRESULT (WINAPI *GetDC)(void *, HDC *);
+    HRESULT (WINAPI *ReleaseDC)(void *, HDC);
+} MockD3DSurfVtbl;
+
+typedef struct MockD3DSurf {
+    const MockD3DSurfVtbl *lpVtbl;
+    LONG refs;
+    D3DSURFACE_DESC desc;
+    INT pitch;
+    BYTE pixels[32 * 4];   /* 4x3 ARGB32 at padded pitch=32 */
+    int locked;
+    int lock_calls;
+    int unlock_calls;
+} MockD3DSurf;
+
+static const GUID IID_IDirect3DSurface9_t = { 0x0cfbaf3a, 0x9ff6, 0x429a, { 0x99, 0xb3, 0xa2, 0x79, 0x6a, 0xf8, 0xb8, 0x9b } };
+static const GUID MR_BUFFER_SERVICE_t     = { 0xa562248c, 0x9ac6, 0x4ffc, { 0x9f, 0xba, 0x3a, 0xf8, 0xf8, 0xad, 0x1a, 0x4d } };
+static const GUID CLSID_CColorConvertDMO_t = { 0x98230571, 0x0087, 0x4204, { 0xb0, 0x20, 0x32, 0x82, 0x53, 0x8e, 0x57, 0xd3 } };
+
+static HRESULT WINAPI mock_d3dsurf_qi(void *self, REFIID riid, void **out)
+{
+    MockD3DSurf *s = (MockD3DSurf *)self;
+    if (!out) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IDirect3DSurface9_t)) {
+        *out = self;
+        InterlockedIncrement(&s->refs);
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI mock_d3dsurf_addref(void *self) { return (ULONG)InterlockedIncrement(&((MockD3DSurf *)self)->refs); }
+static ULONG WINAPI mock_d3dsurf_release(void *self) { return (ULONG)InterlockedDecrement(&((MockD3DSurf *)self)->refs); }
+static HRESULT WINAPI mock_d3dsurf_getdev(void *s, void **o) { (void)s; if (o) *o = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI mock_d3dsurf_setpd(void *s, REFGUID g, const void *d, DWORD n, DWORD f) { (void)s;(void)g;(void)d;(void)n;(void)f; return E_NOTIMPL; }
+static HRESULT WINAPI mock_d3dsurf_getpd(void *s, REFGUID g, void *d, DWORD *n) { (void)s;(void)g;(void)d;(void)n; return E_NOTIMPL; }
+static HRESULT WINAPI mock_d3dsurf_freepd(void *s, REFGUID g) { (void)s;(void)g; return E_NOTIMPL; }
+static DWORD WINAPI mock_d3dsurf_setprio(void *s, DWORD p) { (void)s;(void)p; return 0; }
+static DWORD WINAPI mock_d3dsurf_getprio(void *s) { (void)s; return 0; }
+static void WINAPI mock_d3dsurf_preload(void *s) { (void)s; }
+static DWORD WINAPI mock_d3dsurf_gettype(void *s) { (void)s; return 1; }
+static HRESULT WINAPI mock_d3dsurf_getcont(void *s, REFIID r, void **o) { (void)s;(void)r; if (o) *o = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI mock_d3dsurf_getdesc(void *self, D3DSURFACE_DESC *d)
+{
+    if (!d) return E_POINTER;
+    *d = ((MockD3DSurf *)self)->desc;
+    return S_OK;
+}
+static HRESULT WINAPI mock_d3dsurf_lockrect(void *self, D3DLOCKED_RECT *r, const RECT *rect, DWORD flags)
+{
+    MockD3DSurf *s = (MockD3DSurf *)self;
+    (void)rect; (void)flags;
+    if (!r) return E_POINTER;
+    if (s->locked) return (HRESULT)0x8876086C;   /* D3DERR_INVALIDCALL */
+    s->locked = 1;
+    s->lock_calls++;
+    r->Pitch = s->pitch;
+    r->pBits = s->pixels;
+    return S_OK;
+}
+static HRESULT WINAPI mock_d3dsurf_unlockrect(void *self)
+{
+    MockD3DSurf *s = (MockD3DSurf *)self;
+    if (!s->locked) return (HRESULT)0x8876086C;
+    s->locked = 0;
+    s->unlock_calls++;
+    return S_OK;
+}
+static HRESULT WINAPI mock_d3dsurf_getdc(void *s, HDC *h) { (void)s; if (h) *h = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI mock_d3dsurf_reldc(void *s, HDC h) { (void)s;(void)h; return E_NOTIMPL; }
+
+static const MockD3DSurfVtbl mock_d3dsurf_vtbl = {
+    mock_d3dsurf_qi, mock_d3dsurf_addref, mock_d3dsurf_release,
+    mock_d3dsurf_getdev, mock_d3dsurf_setpd, mock_d3dsurf_getpd, mock_d3dsurf_freepd,
+    mock_d3dsurf_setprio, mock_d3dsurf_getprio, mock_d3dsurf_preload, mock_d3dsurf_gettype,
+    mock_d3dsurf_getcont, mock_d3dsurf_getdesc, mock_d3dsurf_lockrect, mock_d3dsurf_unlockrect,
+    mock_d3dsurf_getdc, mock_d3dsurf_reldc
+};
+
+typedef struct WrapReadCb {
+    IMFAsyncCallbackVtbl *lpVtbl;
+    LONG refs;
+    HANDLE ev;
+    IMFAsyncResult *res;
+} WrapReadCb;
+
+static HRESULT WINAPI wrap_cb_qi(IMFAsyncCallback *self, REFIID riid, void **out)
+{
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IMFAsyncCallback)) {
+        *out = self; IMFAsyncCallback_AddRef(self); return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI wrap_cb_addref(IMFAsyncCallback *self) { return (ULONG)InterlockedIncrement(&((WrapReadCb *)self)->refs); }
+static ULONG WINAPI wrap_cb_release(IMFAsyncCallback *self) { return (ULONG)InterlockedDecrement(&((WrapReadCb *)self)->refs); }
+static HRESULT WINAPI wrap_cb_params(IMFAsyncCallback *self, DWORD *f, DWORD *q) { (void)self; *f = 0; *q = MFASYNC_CALLBACK_QUEUE_STANDARD; return S_OK; }
+static HRESULT WINAPI wrap_cb_invoke(IMFAsyncCallback *self, IMFAsyncResult *r)
+{
+    WrapReadCb *c = (WrapReadCb *)self;
+    c->res = r;
+    IMFAsyncResult_AddRef(r);
+    SetEvent(c->ev);
+    return S_OK;
+}
+static IMFAsyncCallbackVtbl wrap_cb_vtbl = { wrap_cb_qi, wrap_cb_addref, wrap_cb_release, wrap_cb_params, wrap_cb_invoke };
+
+/* Minimal mock IMFTransform + IMFShutdown + IClassFactory for testing MFCreateTransformActivate
+ * via CoRegisterClassObject (independent of FFmpeg availability on i386/x64). */
+typedef struct MockMftShutdownVtbl {
+    HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(void *);
+    ULONG   (WINAPI *Release)(void *);
+    HRESULT (WINAPI *Shutdown)(void *);
+    HRESULT (WINAPI *GetShutdownStatus)(void *, DWORD *);
+} MockMftShutdownVtbl;
+
+typedef struct MockMft {
+    const void *lpVtbl;
+    const MockMftShutdownVtbl *sd_vtbl;
+    LONG refs;
+    LONG *shutdowns;
+    LONG *destroyed;
+} MockMft;
+
+static const GUID CLSID_MockActivateMFT_t = { 0x778899aa, 0xbbcc, 0xddee, { 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80 } };
+static const GUID IID_IMFShutdown_t       = { 0x97ec2ea4, 0x0e42, 0x4937, { 0x97, 0xac, 0x9d, 0x6d, 0x32, 0x88, 0x24, 0xe1 } };
+
+static HRESULT WINAPI mock_mft_qi(void *self, REFIID riid, void **out)
+{
+    MockMft *m = (MockMft *)self;
+    if (!out) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IMFTransform)) {
+        *out = &m->lpVtbl; InterlockedIncrement(&m->refs); return S_OK;
+    }
+    if (IsEqualIID(riid, &IID_IMFShutdown_t)) {
+        *out = &m->sd_vtbl; InterlockedIncrement(&m->refs); return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI mock_mft_addref(void *self) { return (ULONG)InterlockedIncrement(&((MockMft *)self)->refs); }
+static ULONG WINAPI mock_mft_release(void *self)
+{
+    MockMft *m = (MockMft *)self;
+    ULONG r = (ULONG)InterlockedDecrement(&m->refs);
+    if (!r) { if (m->destroyed) InterlockedIncrement(m->destroyed); free(m); }
+    return r;
+}
+static HRESULT WINAPI mock_mft_sd_qi(void *self, REFIID riid, void **out)
+{
+    MockMft *m = (MockMft *)((BYTE *)self - offsetof(MockMft, sd_vtbl));
+    return mock_mft_qi(m, riid, out);
+}
+static ULONG WINAPI mock_mft_sd_addref(void *self)
+{
+    MockMft *m = (MockMft *)((BYTE *)self - offsetof(MockMft, sd_vtbl));
+    return mock_mft_addref(m);
+}
+static ULONG WINAPI mock_mft_sd_release(void *self)
+{
+    MockMft *m = (MockMft *)((BYTE *)self - offsetof(MockMft, sd_vtbl));
+    return mock_mft_release(m);
+}
+static HRESULT WINAPI mock_mft_sd_shutdown(void *self)
+{
+    MockMft *m = (MockMft *)((BYTE *)self - offsetof(MockMft, sd_vtbl));
+    if (m->shutdowns) InterlockedIncrement(m->shutdowns);
+    return S_OK;
+}
+static HRESULT WINAPI mock_mft_sd_status(void *self, DWORD *st) { (void)self; if (st) *st = 1; return S_OK; }
+
+static const void *mock_mft_vtbl_slots[3] = { (void *)mock_mft_qi, (void *)mock_mft_addref, (void *)mock_mft_release };
+static const MockMftShutdownVtbl mock_mft_sd_vtbl = {
+    mock_mft_sd_qi, mock_mft_sd_addref, mock_mft_sd_release, mock_mft_sd_shutdown, mock_mft_sd_status
+};
+
+typedef struct MockMftFactory {
+    IClassFactoryVtbl *lpVtbl;
+    LONG refs;
+    LONG shutdowns;
+    LONG destroyed;
+} MockMftFactory;
+
+static HRESULT WINAPI mock_cf_qi(IClassFactory *self, REFIID riid, void **out)
+{
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IClassFactory)) {
+        *out = self; IClassFactory_AddRef(self); return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI mock_cf_addref(IClassFactory *self) { return (ULONG)InterlockedIncrement(&((MockMftFactory *)self)->refs); }
+static ULONG WINAPI mock_cf_release(IClassFactory *self) { return (ULONG)InterlockedDecrement(&((MockMftFactory *)self)->refs); }
+static HRESULT WINAPI mock_cf_create(IClassFactory *self, IUnknown *outer, REFIID riid, void **out)
+{
+    MockMftFactory *f = (MockMftFactory *)self;
+    if (outer) return CLASS_E_NOAGGREGATION;
+    MockMft *m = (MockMft *)calloc(1, sizeof *m);
+    if (!m) return E_OUTOFMEMORY;
+    m->lpVtbl = mock_mft_vtbl_slots;
+    m->sd_vtbl = &mock_mft_sd_vtbl;
+    m->refs = 1;
+    m->shutdowns = &f->shutdowns;
+    m->destroyed = &f->destroyed;
+    HRESULT hr = mock_mft_qi(m, riid, out);
+    mock_mft_release(m);
+    return hr;
+}
+static HRESULT WINAPI mock_cf_lock(IClassFactory *self, BOOL lock) { (void)self; (void)lock; return S_OK; }
+static IClassFactoryVtbl mock_cf_vtbl = { mock_cf_qi, mock_cf_addref, mock_cf_release, mock_cf_create, mock_cf_lock };
+
+static void test_mfplat_parity(void)
+{
+    HMODULE hmfp = GetModuleHandleW(L"mfplat.dll");
+    HMODULE hevr = LoadLibraryW(L"evr.dll");
+    CHECK(hmfp != NULL && hevr != NULL);
+    if (!hmfp || !hevr) { if (hevr) FreeLibrary(hevr); return; }
+
+    /* 1. CreatePropertyStore */
+    {
+        HRESULT (WINAPI *pCreatePropertyStore)(IPropertyStore **) = (void *)GetProcAddress(hmfp, "CreatePropertyStore");
+        CHECK(pCreatePropertyStore != NULL);
+        if (pCreatePropertyStore) {
+            IPropertyStore *ps1 = NULL, *ps2 = NULL;
+            CHECK(pCreatePropertyStore(NULL) == E_INVALIDARG);
+            CHECK(pCreatePropertyStore(&ps1) == S_OK && ps1);
+            CHECK(pCreatePropertyStore(&ps2) == S_OK && ps2 && ps2 != ps1);
+            DWORD count = 99;
+            CHECK(IPropertyStore_GetCount(ps1, &count) == S_OK && count == 0);
+            PROPERTYKEY pk = { test_key, 7 }, got_pk = { 0 };
+            PROPVARIANT pv, got;
+            PropVariantInit(&pv); PropVariantInit(&got);
+            pv.vt = VT_UI4; pv.ulVal = 0x12345678;
+            CHECK(IPropertyStore_SetValue(ps1, &pk, &pv) == S_OK);
+            CHECK(IPropertyStore_GetCount(ps1, &count) == S_OK && count == 1);
+            CHECK(IPropertyStore_GetAt(ps1, 0, &got_pk) == S_OK && IsEqualGUID(&got_pk.fmtid, &test_key) && got_pk.pid == 7);
+            CHECK(IPropertyStore_GetValue(ps1, &pk, &got) == S_OK && got.vt == VT_UI4 && got.ulVal == 0x12345678);
+            PropVariantClear(&got);
+            CHECK(IPropertyStore_Release(ps2) == 0);
+            CHECK(IPropertyStore_Release(ps1) == 0);
+        }
+    }
+
+    /* 2. MFCreateMFByteStreamOnStreamEx */
+    {
+        HRESULT (WINAPI *pOnStreamEx)(IUnknown *, IMFByteStream **) = (void *)GetProcAddress(hmfp, "MFCreateMFByteStreamOnStreamEx");
+        CHECK(pOnStreamEx != NULL);
+        if (pOnStreamEx) {
+            IMFByteStream *bs = (IMFByteStream *)1;
+            CHECK(pOnStreamEx(NULL, &bs) == E_INVALIDARG && !bs);
+            IStream *st = NULL;
+            CHECK(CreateStreamOnHGlobal(NULL, TRUE, &st) == S_OK && st);
+            CHECK(pOnStreamEx((IUnknown *)st, NULL) == E_POINTER);
+            /* Non-IStream IUnknown rejected with E_NOINTERFACE */
+            IMFAttributes *attr = NULL;
+            CHECK(MFCreateAttributes(&attr, 1) == S_OK && attr);
+            bs = (IMFByteStream *)1;
+            CHECK(pOnStreamEx((IUnknown *)attr, &bs) == E_NOINTERFACE && !bs);
+            IMFAttributes_Release(attr);
+            /* Real IStream succeeds and reads/seeks properly */
+            ULONG wr = 0, rd = 0;
+            CHECK(IStream_Write(st, "hello world", 11, &wr) == S_OK && wr == 11);
+            CHECK(pOnStreamEx((IUnknown *)st, &bs) == S_OK && bs);
+            QWORD len = 0, pos = 99;
+            BYTE buf[16] = { 0 };
+            BOOL eos = TRUE;
+            CHECK(IMFByteStream_GetLength(bs, &len) == S_OK && len == 11);
+            CHECK(IMFByteStream_Read(bs, buf, 5, &rd) == S_OK && rd == 5 && !memcmp(buf, "hello", 5));
+            CHECK(IMFByteStream_IsEndOfStream(bs, &eos) == S_OK && !eos);
+            CHECK(IMFByteStream_Seek(bs, msoCurrent, 1, 0, &pos) == S_OK && pos == 6);
+            CHECK(IMFByteStream_Read(bs, buf, 5, &rd) == S_OK && rd == 5 && !memcmp(buf, "world", 5));
+            CHECK(IMFByteStream_IsEndOfStream(bs, &eos) == S_OK && eos);
+            CHECK(IMFByteStream_Release(bs) == 0);
+            CHECK(IStream_Release(st) == 0);
+        }
+    }
+
+    /* 3. MFCreateMFByteStreamWrapper */
+    {
+        HRESULT (WINAPI *pWrapper)(IMFByteStream *, IMFByteStream **) = (void *)GetProcAddress(hmfp, "MFCreateMFByteStreamWrapper");
+        HRESULT (WINAPI *pOnStream)(IStream *, IMFByteStream **) = (void *)GetProcAddress(hmfp, "MFCreateMFByteStreamOnStream");
+        CHECK(pWrapper != NULL && pOnStream != NULL);
+        if (pWrapper && pOnStream) {
+            IMFByteStream *bs = NULL, *w = (IMFByteStream *)1;
+            CHECK(pWrapper(NULL, &w) == E_INVALIDARG && !w);
+            IStream *st = NULL;
+            CHECK(CreateStreamOnHGlobal(NULL, TRUE, &st) == S_OK && st);
+            ULONG wr = 0, rd = 0;
+            CHECK(IStream_Write(st, "0123456789abcdef", 16, &wr) == S_OK && wr == 16);
+            CHECK(pOnStream(st, &bs) == S_OK && bs);
+            CHECK(pWrapper(bs, NULL) == E_POINTER);
+            CHECK(pWrapper(bs, &w) == S_OK && w && w != bs);
+
+            DWORD caps = 0; QWORD len = 0, pos = 0; BYTE buf[16] = { 0 }; BOOL eos = TRUE;
+            CHECK(IMFByteStream_GetCapabilities(w, &caps) == S_OK && (caps & (MFBYTESTREAM_IS_READABLE | MFBYTESTREAM_IS_SEEKABLE)));
+            CHECK(IMFByteStream_GetLength(w, &len) == S_OK && len == 16);
+            CHECK(IMFByteStream_Seek(w, msoBegin, 4, 0, &pos) == S_OK && pos == 4);
+            CHECK(IMFByteStream_GetCurrentPosition(w, &pos) == S_OK && pos == 4);
+            CHECK(IMFByteStream_Read(w, buf, 4, &rd) == S_OK && rd == 4 && !memcmp(buf, "4567", 4));
+
+            /* Async BeginRead / EndRead through wrapper */
+            WrapReadCb cb = { &wrap_cb_vtbl, 1, CreateEventW(NULL, FALSE, FALSE, NULL), NULL };
+            CHECK(IMFByteStream_BeginRead(w, buf, 4, (IMFAsyncCallback *)&cb, NULL) == S_OK);
+            CHECK(WaitForSingleObject(cb.ev, 5000) == WAIT_OBJECT_0 && cb.res);
+            rd = 0;
+            CHECK(IMFByteStream_EndRead(w, cb.res, &rd) == S_OK && rd == 4 && !memcmp(buf, "89ab", 4));
+            IMFAsyncResult_Release(cb.res);
+            CloseHandle(cb.ev);
+
+            /* Write, Flush, SetCurrentPosition, SetLength */
+            CHECK(IMFByteStream_Write(w, (const BYTE *)"XY", 2, &wr) == S_OK && wr == 2);
+            CHECK(IMFByteStream_Flush(w) == S_OK);
+            CHECK(IMFByteStream_SetCurrentPosition(w, 12) == S_OK);
+            CHECK(IMFByteStream_Read(w, buf, 2, &rd) == S_OK && rd == 2 && !memcmp(buf, "XY", 2));
+            CHECK(IMFByteStream_SetLength(w, 14) == S_OK);
+            CHECK(IMFByteStream_GetLength(w, &len) == S_OK && len == 14);
+            CHECK(IMFByteStream_IsEndOfStream(w, &eos) == S_OK && eos);
+
+            /* IMFAttributes forwarded through wrapper with proper COM identity */
+            IMFAttributes *wa = NULL, *ba = NULL;
+            IUnknown *u1 = NULL, *u2 = NULL;
+            CHECK(IMFByteStream_QueryInterface(w, &IID_IMFAttributes, (void **)&wa) == S_OK && wa);
+            CHECK(IMFAttributes_QueryInterface(wa, &IID_IUnknown, (void **)&u1) == S_OK);
+            CHECK(IMFByteStream_QueryInterface(w, &IID_IUnknown, (void **)&u2) == S_OK && u1 == u2);
+            IUnknown_Release(u1); IUnknown_Release(u2);
+            CHECK(IMFAttributes_SetUINT32(wa, &test_key, 99) == S_OK);
+            CHECK(IMFByteStream_QueryInterface(bs, &IID_IMFAttributes, (void **)&ba) == S_OK && ba);
+            UINT32 av = 0;
+            CHECK(IMFAttributes_GetUINT32(ba, &test_key, &av) == S_OK && av == 99);
+            IMFAttributes_Release(ba); IMFAttributes_Release(wa);
+
+            /* Close() closes ONLY wrapper, leaves underlying stream open and seekable */
+            CHECK(IMFByteStream_Close(w) == S_OK);
+            CHECK(IMFByteStream_GetCapabilities(w, &caps) == MF_E_INVALIDREQUEST);
+            CHECK(IMFByteStream_GetLength(w, &len) == MF_E_INVALIDREQUEST);
+            CHECK(IMFByteStream_SetLength(w, 10) == MF_E_INVALIDREQUEST);
+            CHECK(IMFByteStream_GetCurrentPosition(w, &pos) == MF_E_INVALIDREQUEST);
+            CHECK(IMFByteStream_SetCurrentPosition(w, 0) == MF_E_INVALIDREQUEST);
+            CHECK(IMFByteStream_IsEndOfStream(w, &eos) == MF_E_INVALIDREQUEST);
+            CHECK(IMFByteStream_Read(w, buf, 4, &rd) == MF_E_INVALIDREQUEST);
+            CHECK(IMFByteStream_Write(w, (const BYTE *)"ab", 2, &wr) == MF_E_INVALIDREQUEST);
+            CHECK(IMFByteStream_Seek(w, msoBegin, 0, 0, &pos) == MF_E_INVALIDREQUEST);
+            CHECK(IMFByteStream_Flush(w) == MF_E_INVALIDREQUEST);
+
+            CHECK(IMFByteStream_Seek(bs, msoBegin, 0, 0, &pos) == S_OK && pos == 0);
+            CHECK(IMFByteStream_Read(bs, buf, 4, &rd) == S_OK && rd == 4 && !memcmp(buf, "0123", 4));
+
+            CHECK(IMFByteStream_Release(w) == 0);
+            CHECK(IMFByteStream_Release(bs) == 0);
+            CHECK(IStream_Release(st) == 0);
+        }
+    }
+
+    /* 4. MFCreateMediaTypeFromRepresentation */
+    {
+        HRESULT (WINAPI *pFromRepr)(GUID, LPVOID, IMFMediaType **) = (void *)GetProcAddress(hmfp, "MFCreateMediaTypeFromRepresentation");
+        CHECK(pFromRepr != NULL);
+        if (pFromRepr) {
+            IMFMediaType *mt = (IMFMediaType *)1;
+            AM_MEDIA_TYPE amt = { 0 };
+            CHECK(pFromRepr(null_guid, &amt, &mt) == MF_E_UNSUPPORTED_REPRESENTATION && !mt);
+            mt = (IMFMediaType *)1;
+            CHECK(pFromRepr(AM_MEDIA_TYPE_REPRESENTATION, NULL, &mt) == E_INVALIDARG && !mt);
+            CHECK(pFromRepr(AM_MEDIA_TYPE_REPRESENTATION, &amt, NULL) == E_INVALIDARG);
+
+            /* AM_MEDIA_TYPE_REPRESENTATION (video) */
+            VIDEOINFOHEADER vih = { 0 };
+            vih.bmiHeader.biSize = sizeof vih.bmiHeader;
+            vih.bmiHeader.biWidth = 32; vih.bmiHeader.biHeight = 16; vih.bmiHeader.biBitCount = 24;
+            amt.majortype = MEDIATYPE_Video; amt.subtype = MEDIASUBTYPE_RGB24; amt.formattype = FORMAT_VideoInfo;
+            amt.cbFormat = sizeof vih; amt.pbFormat = (BYTE *)&vih;
+            CHECK(pFromRepr(AM_MEDIA_TYPE_REPRESENTATION, &amt, &mt) == S_OK && mt);
+            GUID g; UINT64 fs = 0; UINT32 rate = 0, ch = 0;
+            CHECK(IMFMediaType_GetGUID(mt, &MF_MT_MAJOR_TYPE, &g) == S_OK && IsEqualGUID(&g, &MFMediaType_Video));
+            CHECK(IMFMediaType_GetGUID(mt, &MF_MT_SUBTYPE, &g) == S_OK && IsEqualGUID(&g, &MFVideoFormat_RGB24));
+            CHECK(IMFMediaType_GetUINT64(mt, &MF_MT_FRAME_SIZE, &fs) == S_OK && fs == ((UINT64)32 << 32 | 16));
+            CHECK(IMFMediaType_Release(mt) == 0);
+
+            /* FORMAT_VideoInfo directly (RGB32 + FourCC NV12) */
+            vih.bmiHeader.biWidth = 64; vih.bmiHeader.biHeight = 32; vih.bmiHeader.biBitCount = 32;
+            CHECK(pFromRepr(FORMAT_VideoInfo, &vih, &mt) == S_OK && mt);
+            CHECK(IMFMediaType_GetGUID(mt, &MF_MT_SUBTYPE, &g) == S_OK && IsEqualGUID(&g, &MFVideoFormat_RGB32));
+            CHECK(IMFMediaType_GetUINT64(mt, &MF_MT_FRAME_SIZE, &fs) == S_OK && fs == ((UINT64)64 << 32 | 32));
+            CHECK(IMFMediaType_Release(mt) == 0);
+
+            vih.bmiHeader.biCompression = MAKEFOURCC('N','V','1','2'); vih.bmiHeader.biBitCount = 12;
+            CHECK(pFromRepr(FORMAT_VideoInfo, &vih, &mt) == S_OK && mt);
+            CHECK(IMFMediaType_GetGUID(mt, &MF_MT_SUBTYPE, &g) == S_OK && IsEqualGUID(&g, &MFVideoFormat_NV12));
+            CHECK(IMFMediaType_Release(mt) == 0);
+
+            /* FORMAT_VideoInfo2 directly */
+            VIDEOINFOHEADER2 vih2 = { 0 };
+            vih2.bmiHeader.biSize = sizeof vih2.bmiHeader;
+            vih2.bmiHeader.biWidth = 80; vih2.bmiHeader.biHeight = 60; vih2.bmiHeader.biBitCount = 24;
+            CHECK(pFromRepr(FORMAT_VideoInfo2, &vih2, &mt) == S_OK && mt);
+            CHECK(IMFMediaType_GetGUID(mt, &MF_MT_SUBTYPE, &g) == S_OK && IsEqualGUID(&g, &MFVideoFormat_RGB24));
+            CHECK(IMFMediaType_GetUINT64(mt, &MF_MT_FRAME_SIZE, &fs) == S_OK && fs == ((UINT64)80 << 32 | 60));
+            CHECK(IMFMediaType_Release(mt) == 0);
+
+            /* FORMAT_WaveFormatEx directly (including unaligned buffer) */
+            WAVEFORMATEX wfx = { WAVE_FORMAT_PCM, 2, 44100, 176400, 4, 16, 0 };
+            BYTE unaligned_wfx[sizeof(WAVEFORMATEX) + 3];
+            memcpy(unaligned_wfx + 1, &wfx, sizeof wfx);
+            CHECK(pFromRepr(FORMAT_WaveFormatEx, unaligned_wfx + 1, &mt) == S_OK && mt);
+            CHECK(IMFMediaType_GetGUID(mt, &MF_MT_MAJOR_TYPE, &g) == S_OK && IsEqualGUID(&g, &MFMediaType_Audio));
+            CHECK(IMFMediaType_GetGUID(mt, &MF_MT_SUBTYPE, &g) == S_OK && IsEqualGUID(&g, &MFAudioFormat_PCM));
+            CHECK(IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate) == S_OK && rate == 44100);
+            CHECK(IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_NUM_CHANNELS, &ch) == S_OK && ch == 2);
+            CHECK(IMFMediaType_Release(mt) == 0);
+        }
+    }
+
+    /* 5. MFCreateTransformActivate */
+    {
+        HRESULT (WINAPI *pCreateAct)(IMFActivate **) = (void *)GetProcAddress(hmfp, "MFCreateTransformActivate");
+        CHECK(pCreateAct != NULL);
+        if (pCreateAct) {
+            IMFActivate *act = NULL;
+            CHECK(pCreateAct(NULL) == E_POINTER);
+            CHECK(pCreateAct(&act) == S_OK && act);
+            UINT32 n = 99;
+            CHECK(IMFActivate_GetCount(act, &n) == S_OK && n == 0);
+            IMFTransform *t1 = (IMFTransform *)1, *t2 = NULL;
+            CHECK(IMFActivate_ActivateObject(act, &IID_IMFTransform, (void **)&t1) == MF_E_ATTRIBUTENOTFOUND && !t1);
+            CHECK(IMFActivate_ActivateObject(act, &IID_IMFTransform, NULL) == E_POINTER);
+            /* Unknown CLSID fails cleanly */
+            CHECK(IMFActivate_SetGUID(act, &MFT_TRANSFORM_CLSID_Attribute, &test_key) == S_OK);
+            t1 = (IMFTransform *)1;
+            CHECK(FAILED(IMFActivate_ActivateObject(act, &IID_IMFTransform, (void **)&t1)) && !t1);
+            /* Registered COM class activates, caches, calls IMFShutdown on ShutdownObject, and skips it on DetachObject */
+            MockMftFactory cf = { &mock_cf_vtbl, 1, 0, 0 };
+            DWORD cookie = 0;
+            CoInitializeEx(NULL, COINIT_MULTITHREADED);
+            CHECK(CoRegisterClassObject(&CLSID_MockActivateMFT_t, (IUnknown *)&cf, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &cookie) == S_OK);
+            CHECK(IMFActivate_SetGUID(act, &MFT_TRANSFORM_CLSID_Attribute, &CLSID_MockActivateMFT_t) == S_OK);
+            CHECK(IMFActivate_ActivateObject(act, &IID_IMFTransform, (void **)&t1) == S_OK && t1);
+            CHECK(IMFActivate_ActivateObject(act, &IID_IMFTransform, (void **)&t2) == S_OK && t2 == t1);
+            if (t2) IMFTransform_Release(t2);
+            CHECK(IMFActivate_ShutdownObject(act) == S_OK && cf.shutdowns == 1);
+            if (t1) CHECK(IMFTransform_Release(t1) == 0);
+            CHECK(cf.destroyed == 1);
+            /* Re-activate creates fresh instance; DetachObject releases activate's ref without Shutdown */
+            t1 = NULL;
+            CHECK(IMFActivate_ActivateObject(act, &IID_IMFTransform, (void **)&t1) == S_OK && t1);
+            CHECK(IMFActivate_DetachObject(act) == S_OK && cf.shutdowns == 1);
+            if (t1) CHECK(IMFTransform_Release(t1) == 0);
+            CHECK(cf.destroyed == 2);
+            CoRevokeClassObject(cookie);
+            /* Also test builtin MFT CLSID activation when FFmpeg is present */
+            CHECK(IMFActivate_SetGUID(act, &MFT_TRANSFORM_CLSID_Attribute, &CLSID_CColorConvertDMO_t) == S_OK);
+            t1 = NULL;
+            if (IMFActivate_ActivateObject(act, &IID_IMFTransform, (void **)&t1) == S_OK && t1) {
+                CHECK(IMFActivate_ShutdownObject(act) == S_OK);
+                CHECK(IMFTransform_Release(t1) == 0);
+            }
+            CHECK(IMFActivate_Release(act) == 0);
+        }
+    }
+
+    /* 6. MFGetPluginControl */
+    {
+        HRESULT (WINAPI *pGetPC)(IMFPluginControl **) = (void *)GetProcAddress(hmfp, "MFGetPluginControl");
+        CHECK(pGetPC != NULL);
+        if (pGetPC) {
+            IMFPluginControl *pc1 = NULL, *pc2 = NULL;
+            CHECK(pGetPC(NULL) == E_POINTER);
+            CHECK(pGetPC(&pc1) == S_OK && pc1);
+            CHECK(pGetPC(&pc2) == S_OK && pc2);
+
+            CLSID clsid = { 0 }; WCHAR *sel = NULL;
+            /* Misuse / invalid args */
+            CHECK(IMFPluginControl_GetPreferredClsid(pc1, MF_Plugin_Type_MFT, L".xyz", NULL) == E_POINTER);
+            CHECK(IMFPluginControl_GetPreferredClsid(pc1, 99, L".xyz", &clsid) == E_INVALIDARG);
+            CHECK(IMFPluginControl_SetPreferredClsid(pc1, 99, L".xyz", &test_key) == E_INVALIDARG);
+            CHECK(IMFPluginControl_SetPreferredClsid(pc1, MF_Plugin_Type_MFT, L"", &test_key) == E_INVALIDARG);
+            CHECK(IMFPluginControl_IsDisabled(pc1, 99, &test_key) == E_INVALIDARG);
+            CHECK(IMFPluginControl_SetDisabled(pc1, 99, &test_key, TRUE) == E_INVALIDARG);
+
+            /* Preferred CLSID roundtrip + process-wide visibility + case-insensitivity + removal */
+            CHECK(IMFPluginControl_GetPreferredClsid(pc1, MF_Plugin_Type_MediaSource, L".xyz", &clsid) == MF_E_NOT_FOUND);
+            CHECK(IMFPluginControl_SetPreferredClsid(pc1, MF_Plugin_Type_MediaSource, L".xyz", &test_key) == S_OK);
+            CHECK(IMFPluginControl_GetPreferredClsid(pc2, MF_Plugin_Type_MediaSource, L".XYZ", &clsid) == S_OK && IsEqualGUID(&clsid, &test_key));
+            CHECK(IMFPluginControl_GetPreferredClsidByIndex(pc2, MF_Plugin_Type_MediaSource, 0, &sel, &clsid) == S_OK && sel && !wcscmp(sel, L".xyz") && IsEqualGUID(&clsid, &test_key));
+            CoTaskMemFree(sel); sel = NULL;
+            CHECK(IMFPluginControl_GetPreferredClsidByIndex(pc2, MF_Plugin_Type_MediaSource, 1, &sel, &clsid) == HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS) && !sel);
+            CHECK(IMFPluginControl_SetPreferredClsid(pc1, MF_Plugin_Type_MediaSource, L".XYZ", &test_key2) == S_OK);
+            CHECK(IMFPluginControl_GetPreferredClsid(pc2, MF_Plugin_Type_MediaSource, L".xyz", &clsid) == S_OK && IsEqualGUID(&clsid, &test_key2));
+            CHECK(IMFPluginControl_SetPreferredClsid(pc1, MF_Plugin_Type_MediaSource, L".xyz", NULL) == S_OK);
+            CHECK(IMFPluginControl_GetPreferredClsid(pc1, MF_Plugin_Type_MediaSource, L".xyz", &clsid) == MF_E_NOT_FOUND);
+
+            /* Disabled CLSID roundtrip + MFTEnumEx filtering */
+            CHECK(IMFPluginControl_IsDisabled(pc1, MF_Plugin_Type_MFT, &CLSID_CColorConvertDMO_t) == MF_E_NOT_FOUND);
+            CHECK(IMFPluginControl_SetDisabled(pc1, MF_Plugin_Type_MFT, &CLSID_CColorConvertDMO_t, TRUE) == S_OK);
+            CHECK(IMFPluginControl_IsDisabled(pc2, MF_Plugin_Type_MFT, &CLSID_CColorConvertDMO_t) == S_OK);
+            CHECK(IMFPluginControl_GetDisabledByIndex(pc2, MF_Plugin_Type_MFT, 0, &clsid) == S_OK && IsEqualGUID(&clsid, &CLSID_CColorConvertDMO_t));
+            CHECK(IMFPluginControl_GetDisabledByIndex(pc2, MF_Plugin_Type_MFT, 1, &clsid) == HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS));
+            IMFActivate **acts = NULL; UINT32 cnt = 0;
+            BOOL found_cc = FALSE;
+            CHECK(MFTEnumEx(MFT_CATEGORY_VIDEO_EFFECT, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, NULL, NULL, &acts, &cnt) == S_OK);
+            for (UINT32 i = 0; i < cnt; i++) {
+                GUID g = { 0 };
+                if (IMFActivate_GetGUID(acts[i], &MFT_TRANSFORM_CLSID_Attribute, &g) == S_OK && IsEqualGUID(&g, &CLSID_CColorConvertDMO_t)) found_cc = TRUE;
+                IMFActivate_Release(acts[i]);
+            }
+            if (acts) CoTaskMemFree(acts);
+            CHECK(!found_cc);
+            /* Re-enable and verify restored */
+            CHECK(IMFPluginControl_SetDisabled(pc1, MF_Plugin_Type_MFT, &CLSID_CColorConvertDMO_t, FALSE) == S_OK);
+            CHECK(IMFPluginControl_IsDisabled(pc1, MF_Plugin_Type_MFT, &CLSID_CColorConvertDMO_t) == MF_E_NOT_FOUND);
+            acts = NULL; cnt = 0; found_cc = FALSE;
+            CHECK(MFTEnumEx(MFT_CATEGORY_VIDEO_EFFECT, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, NULL, NULL, &acts, &cnt) == S_OK);
+            for (UINT32 i = 0; i < cnt; i++) {
+                GUID g = { 0 };
+                if (IMFActivate_GetGUID(acts[i], &MFT_TRANSFORM_CLSID_Attribute, &g) == S_OK && IsEqualGUID(&g, &CLSID_CColorConvertDMO_t)) found_cc = TRUE;
+                IMFActivate_Release(acts[i]);
+            }
+            if (acts) CoTaskMemFree(acts);
+            CHECK(found_cc);
+
+            CHECK(IMFPluginControl_Release(pc2) == 0);
+            CHECK(IMFPluginControl_Release(pc1) == 0);
+        }
+    }
+
+    /* 7. MFCreateDXSurfaceBuffer (both mfplat.dll and evr.dll) */
+    {
+        HRESULT (WINAPI *pDxBufMf)(REFIID, IUnknown *, BOOL, IMFMediaBuffer **) = (void *)GetProcAddress(hmfp, "MFCreateDXSurfaceBuffer");
+        HRESULT (WINAPI *pDxBufEvr)(REFIID, IUnknown *, BOOL, IMFMediaBuffer **) = (void *)GetProcAddress(hevr, "MFCreateDXSurfaceBuffer");
+        CHECK(pDxBufMf != NULL && pDxBufEvr != NULL);
+        if (pDxBufMf && pDxBufEvr) {
+            MockD3DSurf surf;
+            memset(&surf, 0, sizeof surf);
+            surf.lpVtbl = &mock_d3dsurf_vtbl;
+            surf.refs = 1;
+            surf.desc.Format = D3DFMT_A8R8G8B8;
+            surf.desc.Width = 4;
+            surf.desc.Height = 3;
+            surf.pitch = 32;   /* 16 bytes pixel data + 16 bytes row padding */
+            memset(surf.pixels + 0 * 32, 0x11, 16);
+            memset(surf.pixels + 1 * 32, 0x22, 16);
+            memset(surf.pixels + 2 * 32, 0x33, 16);
+
+            IMFMediaBuffer *buf = (IMFMediaBuffer *)1;
+            CHECK(pDxBufMf(&IID_IDirect3DSurface9_t, (IUnknown *)&surf, FALSE, NULL) == E_POINTER);
+            CHECK(pDxBufMf(NULL, (IUnknown *)&surf, FALSE, &buf) == E_INVALIDARG && !buf);
+            buf = (IMFMediaBuffer *)1;
+            CHECK(pDxBufMf(&IID_IDirect3DSurface9_t, NULL, FALSE, &buf) == E_INVALIDARG && !buf);
+            buf = (IMFMediaBuffer *)1;
+            CHECK(pDxBufMf(&IID_IUnknown, (IUnknown *)&surf, FALSE, &buf) == E_INVALIDARG && !buf);
+            IMFAttributes *not_surf = NULL;
+            CHECK(MFCreateAttributes(&not_surf, 1) == S_OK);
+            buf = (IMFMediaBuffer *)1;
+            CHECK(pDxBufMf(&IID_IDirect3DSurface9_t, (IUnknown *)not_surf, FALSE, &buf) == E_NOINTERFACE && !buf);
+            IMFAttributes_Release(not_surf);
+
+            /* Top-down via mfplat */
+            CHECK(pDxBufMf(&IID_IDirect3DSurface9_t, (IUnknown *)&surf, FALSE, &buf) == S_OK && buf && surf.refs == 2);
+            DWORD maxl = 0, curl = 99;
+            CHECK(IMFMediaBuffer_GetMaxLength(buf, &maxl) == S_OK && maxl == 48);
+            CHECK(IMFMediaBuffer_GetCurrentLength(buf, &curl) == S_OK && curl == 0);
+            CHECK(IMFMediaBuffer_SetCurrentLength(buf, 96) == S_OK);
+            CHECK(IMFMediaBuffer_GetCurrentLength(buf, &curl) == S_OK && curl == 96);
+
+            /* IMFGetService(MR_BUFFER_SERVICE) returns the underlying surface */
+            IMFGetService *gs = NULL; void *got_surf = NULL;
+            CHECK(IMFMediaBuffer_QueryInterface(buf, &IID_IMFGetService, (void **)&gs) == S_OK && gs);
+            CHECK(IMFGetService_GetService(gs, &MR_BUFFER_SERVICE_t, &IID_IDirect3DSurface9_t, &got_surf) == S_OK && got_surf == &surf);
+            mock_d3dsurf_release(got_surf);
+            got_surf = (void *)1;
+            CHECK(IMFGetService_GetService(gs, &test_key, &IID_IDirect3DSurface9_t, &got_surf) == MF_E_UNSUPPORTED_SERVICE && !got_surf);
+            IMFGetService_Release(gs);
+
+            /* 1D Lock fails if surface is already locked externally */
+            D3DLOCKED_RECT ext_rect = { 0 };
+            CHECK(mock_d3dsurf_lockrect(&surf, &ext_rect, NULL, 0) == S_OK);
+            BYTE *p = NULL; DWORD lmax = 0, lcur = 0;
+            CHECK(IMFMediaBuffer_Lock(buf, &p, &lmax, &lcur) == (HRESULT)0x8876086C);
+            CHECK(mock_d3dsurf_unlockrect(&surf) == S_OK);
+
+            /* 1D Lock copies top-down, leaves surface unlocked while locked, Unlock writes back */
+            CHECK(IMFMediaBuffer_Lock(buf, &p, &lmax, &lcur) == S_OK && p && lmax == 48 && lcur == 48 && !surf.locked);
+            CHECK(p[0] == 0x11 && p[16] == 0x22 && p[32] == 0x33);
+            p[16] = 0x77;
+            CHECK(IMFMediaBuffer_Unlock(buf) == S_OK && surf.pixels[1 * 32] == 0x77 && !surf.locked);
+            CHECK(IMFMediaBuffer_Unlock(buf) == HRESULT_FROM_WIN32(ERROR_WAS_UNLOCKED));
+
+            /* IMF2DBuffer / IMF2DBuffer2 */
+            IMF2DBuffer2 *b2d = NULL;
+            CHECK(IMFMediaBuffer_QueryInterface(buf, &IID_IMF2DBuffer2, (void **)&b2d) == S_OK && b2d);
+            BOOL contig = TRUE; DWORD clen = 0; LONG pitch = 0; BYTE *scan0 = NULL, *bstart = NULL; DWORD blen = 0;
+            CHECK(IMF2DBuffer2_IsContiguousFormat(b2d, &contig) == S_OK && !contig);
+            CHECK(IMF2DBuffer2_GetContiguousLength(b2d, &clen) == S_OK && clen == 48);
+            CHECK(IMF2DBuffer2_GetScanline0AndPitch(b2d, &scan0, &pitch) == HRESULT_FROM_WIN32(ERROR_WAS_UNLOCKED));
+            CHECK(IMF2DBuffer2_Lock2D(b2d, &scan0, &pitch) == S_OK && scan0 == surf.pixels && pitch == 32 && surf.locked);
+            CHECK(IMFMediaBuffer_Lock(buf, &p, NULL, NULL) == MF_E_INVALIDREQUEST);
+            scan0 = NULL; pitch = 0;
+            CHECK(IMF2DBuffer2_GetScanline0AndPitch(b2d, &scan0, &pitch) == S_OK && scan0 == surf.pixels && pitch == 32);
+            CHECK(IMF2DBuffer2_Unlock2D(b2d) == S_OK && !surf.locked);
+            CHECK(IMF2DBuffer2_Unlock2D(b2d) == HRESULT_FROM_WIN32(ERROR_WAS_UNLOCKED));
+            CHECK(IMF2DBuffer2_Lock2DSize(b2d, MF2DBuffer_LockFlags_Read, &scan0, &pitch, &bstart, &blen) == S_OK && bstart == surf.pixels && blen == 96);
+            CHECK(IMF2DBuffer2_Unlock2D(b2d) == S_OK);
+
+            /* ContiguousCopyFrom / ContiguousCopyTo + Copy2DTo */
+            BYTE src48[48], dst48[48] = { 0 };
+            for (int i = 0; i < 48; i++) src48[i] = (BYTE)(0x40 + i);
+            CHECK(IMF2DBuffer2_ContiguousCopyFrom(b2d, src48, 47) == E_INVALIDARG);
+            CHECK(IMF2DBuffer2_ContiguousCopyFrom(b2d, src48, 48) == S_OK);
+            CHECK(IMF2DBuffer2_ContiguousCopyTo(b2d, dst48, 47) == E_INVALIDARG);
+            CHECK(IMF2DBuffer2_ContiguousCopyTo(b2d, dst48, 48) == S_OK && !memcmp(src48, dst48, 48));
+
+            IMFMediaBuffer *mb2 = NULL; IMF2DBuffer2 *dst2d = NULL;
+            CHECK(MFCreate2DMediaBuffer(4, 3, D3DFMT_A8R8G8B8, FALSE, &mb2) == S_OK && mb2);
+            CHECK(IMFMediaBuffer_QueryInterface(mb2, &IID_IMF2DBuffer2, (void **)&dst2d) == S_OK && dst2d);
+            CHECK(IMF2DBuffer2_Copy2DTo(b2d, dst2d) == S_OK);
+            memset(dst48, 0, sizeof dst48);
+            CHECK(IMF2DBuffer2_ContiguousCopyTo(dst2d, dst48, 48) == S_OK && !memcmp(src48, dst48, 48));
+            IMF2DBuffer2_Release(dst2d); IMFMediaBuffer_Release(mb2);
+            IMF2DBuffer2_Release(b2d);
+            CHECK(IMFMediaBuffer_Release(buf) == 0 && surf.refs == 1);
+
+            /* Bottom-up linear via evr.dll export */
+            memset(surf.pixels + 0 * 32, 0x11, 16);
+            memset(surf.pixels + 1 * 32, 0x22, 16);
+            memset(surf.pixels + 2 * 32, 0x33, 16);
+            CHECK(pDxBufEvr(&IID_IDirect3DSurface9_t, (IUnknown *)&surf, TRUE, &buf) == S_OK && buf && surf.refs == 2);
+            CHECK(IMFMediaBuffer_Lock(buf, &p, &lmax, &lcur) == S_OK && p && lmax == 48);
+            CHECK(p[0] == 0x33 && p[16] == 0x22 && p[32] == 0x11);
+            p[0] = 0xAA;
+            CHECK(IMFMediaBuffer_Unlock(buf) == S_OK && surf.pixels[2 * 32] == 0xAA);
+            CHECK(IMFMediaBuffer_Release(buf) == 0 && surf.refs == 1 && !surf.locked);
+        }
+    }
+
+    FreeLibrary(hevr);
+}
+
 int main(int argc, char **argv)
 {
     IMFSourceReader *r = (IMFSourceReader *)1;
@@ -2603,6 +3255,7 @@ int main(int argc, char **argv)
     test_byte_streams();
     test_attr_serialize_and_wrapper();
     test_rtwq_mmcss_and_helpers();
+    test_mfplat_parity();
     if (argc > 1 && !strcmp(argv[1], "media")) { test_reader(); test_reader_strict_stream(); }
     CHECK(MFShutdown() == S_OK);
     if (!fails) printf(argc > 1 ? "MFPLAT MEDIA OK\n" : "MFPLAT OK\n");
