@@ -87,6 +87,8 @@ static HRESULT (WINAPI *pCreateAssemblyCache)(IAssemblyCache **, DWORD);
 static HRESULT (WINAPI *pCreateAssemblyEnum)(IAssemblyEnum **, IUnknown *, IAssemblyName *, DWORD, LPVOID);
 static HRESULT (WINAPI *pCreateInstallReferenceEnum)(IInstallReferenceEnum **, IAssemblyName *, DWORD, LPVOID);
 static HRESULT (WINAPI *pCreateApplicationContext)(IAssemblyName *, void **);
+static HRESULT (WINAPI *pCompareAssemblyIdentity)(LPCWSTR, BOOL, LPCWSTR, BOOL, BOOL *, AssemblyComparisonResult *);
+static HRESULT (WINAPI *pGetAssemblyIdentityFromFile)(LPCWSTR, REFIID, IUnknown **);
 
 static BOOL mkdir_recursive_w(const WCHAR *path)
 {
@@ -124,117 +126,204 @@ static BOOL write_dummy_file_w(const WCHAR *path, DWORD size)
     return TRUE;
 }
 
+typedef struct ClrAsmSpec {
+    const char *asm_name;
+    const char *culture;       /* NULL or "" for neutral */
+    WORD ver[4];
+    const char *clr_ver;       /* e.g. "v2.0.50727" or "v4.0.30319" */
+    WORD rt_maj;
+    WORD rt_min;
+    BOOL is_pe64;
+    BOOL signed_pk;
+    const char *external_file; /* optional File table (0x26) entry */
+    BOOL use_uncompressed;     /* #- stream with FieldPtr(0x03), ENCMap(0x1F), heap_sizes | 0x40 */
+    BOOL add_bss_section;      /* prepend zero-SizeOfRawData .bss section */
+    DWORD pad_extra_bytes;     /* optional trailing padding to test file size changes */
+} ClrAsmSpec;
+
+/* Build a configurable PE32/PE32+ CLR assembly DLL for InstallAssembly & parser regression tests. */
+static BOOL write_custom_clr_assembly(const WCHAR *path, const ClrAsmSpec *spec)
+{
+    DWORD total_sz = 4096 + spec->pad_extra_bytes;
+    BYTE *img = (BYTE *)calloc(1, total_sz);
+    if (!img) return FALSE;
+
+    /* DOS header */
+    img[0] = 'M'; img[1] = 'Z';
+    *(DWORD *)(img + 60) = 0x80;
+
+    /* NT headers at 0x80 */
+    BYTE *nt = img + 0x80;
+    nt[0] = 'P'; nt[1] = 'E'; nt[2] = 0; nt[3] = 0;
+    WORD opt_sz = spec->is_pe64 ? 0xF0 : 0xE0;
+    WORD nsec = spec->add_bss_section ? 2 : 1;
+    *(WORD *)(nt + 4)  = spec->is_pe64 ? 0x8664 : 0x014c;
+    *(WORD *)(nt + 6)  = nsec;
+    *(WORD *)(nt + 20) = opt_sz;
+    *(WORD *)(nt + 22) = spec->is_pe64 ? 0x2022 : 0x2102;
+
+    BYTE *opt = nt + 24;
+    *(WORD *)(opt + 0) = spec->is_pe64 ? 0x020b : 0x010b;
+    *(DWORD *)(opt + 32) = 0x1000;
+    *(DWORD *)(opt + 36) = 0x200;
+    *(DWORD *)(opt + 56) = 0x4000;
+    *(DWORD *)(opt + 60) = 0x200;
+    DWORD dd_off = spec->is_pe64 ? 112 : 96;
+    DWORD num_rva_off = spec->is_pe64 ? 108 : 92;
+    *(DWORD *)(opt + num_rva_off) = 16;
+
+    DWORD text_va = spec->add_bss_section ? 0x2000 : 0x1000;
+    /* DataDirectory[14] = CLR header at text_va */
+    *(DWORD *)(opt + dd_off + 14 * 8)     = text_va;
+    *(DWORD *)(opt + dd_off + 14 * 8 + 4) = 72;
+
+    BYTE *sec = opt + opt_sz;
+    if (spec->add_bss_section) {
+        /* Unbacked .bss section at RVA 0x1000 (SizeOfRawData=0, PointerToRawData=0) */
+        memcpy(sec, ".bss\0\0\0\0", 8);
+        *(DWORD *)(sec + 8)  = 0x1000;
+        *(DWORD *)(sec + 12) = 0x1000;
+        *(DWORD *)(sec + 16) = 0;
+        *(DWORD *)(sec + 20) = 0;
+        sec += 40;
+    }
+    memcpy(sec, ".text\0\0\0", 8);
+    *(DWORD *)(sec + 8)  = 0xC00;
+    *(DWORD *)(sec + 12) = text_va;
+    *(DWORD *)(sec + 16) = 0xC00;
+    *(DWORD *)(sec + 20) = 0x200;
+
+    /* CLR header at file offset 0x200 (RVA text_va) */
+    BYTE *clr = img + 0x200;
+    *(DWORD *)(clr + 0)  = 72;
+    *(WORD *)(clr + 4)   = spec->rt_maj;
+    *(WORD *)(clr + 6)   = spec->rt_min;
+    *(DWORD *)(clr + 8)  = text_va + 0x50; /* MetaData RVA */
+    *(DWORD *)(clr + 12) = 0x800;          /* MetaData Size */
+    *(DWORD *)(clr + 16) = spec->is_pe64 ? 0 : 1; /* ILONLY for MSIL PE32 */
+
+    /* BSJB Metadata root at file offset 0x250 */
+    BYTE *md = img + 0x250;
+    *(DWORD *)(md + 0)  = 0x424A5342u;
+    *(WORD *)(md + 4)   = 1;
+    *(WORD *)(md + 6)   = 1;
+    const char *cver = spec->clr_ver ? spec->clr_ver : "v2.0.50727";
+    DWORD vlen = (DWORD)((strlen(cver) + 1 + 3) & ~3u);
+    *(DWORD *)(md + 12) = vlen;
+    memcpy(md + 16, cver, strlen(cver));
+    *(WORD *)(md + 16 + vlen)     = 0;
+    *(WORD *)(md + 16 + vlen + 2) = 3;
+
+    BYTE *sh = md + 16 + vlen + 4;
+    const char *tbl_name = spec->use_uncompressed ? "#-" : "#~";
+    *(DWORD *)(sh + 0) = 0x100; *(DWORD *)(sh + 4) = 0x200;
+    memcpy(sh + 8, tbl_name, 3);
+    sh += 12;
+    *(DWORD *)(sh + 0) = 0x300; *(DWORD *)(sh + 4) = 0x200;
+    memcpy(sh + 8, "#Strings", 9);
+    sh += 20;
+    *(DWORD *)(sh + 0) = 0x500; *(DWORD *)(sh + 4) = 0x100;
+    memcpy(sh + 8, "#Blob", 6);
+
+    /* Strings heap at md + 0x300 */
+    BYTE *strs = md + 0x300;
+    DWORD s_cur = 1;
+    WORD name_idx = (WORD)s_cur;
+    size_t nlen = strlen(spec->asm_name);
+    memcpy(strs + s_cur, spec->asm_name, nlen + 1);
+    s_cur += (DWORD)(nlen + 1);
+
+    WORD cult_idx = 0;
+    if (spec->culture && spec->culture[0]) {
+        cult_idx = (WORD)s_cur;
+        size_t clen = strlen(spec->culture);
+        memcpy(strs + s_cur, spec->culture, clen + 1);
+        s_cur += (DWORD)(clen + 1);
+    }
+
+    WORD ext_idx = 0;
+    if (spec->external_file && spec->external_file[0]) {
+        ext_idx = (WORD)s_cur;
+        size_t elen = strlen(spec->external_file);
+        memcpy(strs + s_cur, spec->external_file, elen + 1);
+        s_cur += (DWORD)(elen + 1);
+    }
+
+    /* Blob heap at md + 0x500 */
+    BYTE *blob = md + 0x500;
+    WORD pk_idx = 0;
+    if (spec->signed_pk) {
+        pk_idx = 1;
+        blob[1] = 16;
+        for (int i = 0; i < 16; i++) blob[2 + i] = (BYTE)(i + 1);
+    }
+
+    /* #~ or #- stream at md + 0x100 */
+    BYTE *tbl = md + 0x100;
+    *(BYTE *)(tbl + 4) = 2;
+    *(BYTE *)(tbl + 5) = 0;
+    *(BYTE *)(tbl + 6) = spec->use_uncompressed ? 0x40 : 0x00;
+
+    uint64_t mask = (1ULL << 0x20);
+    if (spec->external_file && spec->external_file[0]) mask |= (1ULL << 0x26);
+    if (spec->use_uncompressed) mask |= (1ULL << 0x03) | (1ULL << 0x1F); /* FieldPtr & ENCMap */
+    memcpy(tbl + 8, &mask, 8);
+
+    BYTE *p = tbl + 24;
+    if (spec->use_uncompressed) {
+        *(DWORD *)p = 1; p += 4; /* FieldPtr rows = 1 */
+        *(DWORD *)p = 1; p += 4; /* ENCMap rows = 1 */
+    }
+    *(DWORD *)p = 1; p += 4;     /* Assembly rows = 1 */
+    if (spec->external_file && spec->external_file[0]) {
+        *(DWORD *)p = 1; p += 4; /* File rows = 1 */
+    }
+    if (spec->use_uncompressed) {
+        *(DWORD *)p = 0x12345678u; p += 4; /* 4-byte ExtraData (heap_sizes & 0x40) */
+        *(WORD *)p = 1; p += 2;            /* FieldPtr row (2 bytes) */
+        *(DWORD *)p = 0x02000001u; p += 4; /* ENCMap row (4 bytes) */
+    }
+
+    /* Assembly row (22 bytes) */
+    *(DWORD *)(p + 0)  = 0x8004;
+    *(WORD *)(p + 4)   = spec->ver[0];
+    *(WORD *)(p + 6)   = spec->ver[1];
+    *(WORD *)(p + 8)   = spec->ver[2];
+    *(WORD *)(p + 10)  = spec->ver[3];
+    *(DWORD *)(p + 12) = 0;
+    *(WORD *)(p + 16)  = pk_idx;
+    *(WORD *)(p + 18)  = name_idx;
+    *(WORD *)(p + 20)  = cult_idx;
+    p += 22;
+
+    if (spec->external_file && spec->external_file[0]) {
+        /* File row (8 bytes: Flags(4) + Name(2) + HashValue(2)) */
+        *(DWORD *)(p + 0) = 0;
+        *(WORD *)(p + 4)  = ext_idx;
+        *(WORD *)(p + 6)  = 0;
+    }
+
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) { free(img); return FALSE; }
+    DWORD written = 0;
+    BOOL ok = WriteFile(h, img, total_sz, &written, NULL) && written == total_sz;
+    CloseHandle(h);
+    free(img);
+    return ok;
+}
+
 /* Build a minimal valid PE32/MSIL strong-named assembly DLL for InstallAssembly tests.
  * Assembly name: "TitaniaInstAsm", Version=3.4.5.6, Culture="", PublicKey = 16 bytes (0x01..0x10). */
 static BOOL write_minimal_clr_assembly(const WCHAR *path)
 {
-    BYTE img[2048];
-    memset(img, 0, sizeof img);
-
-    /* DOS header */
-    img[0] = 'M'; img[1] = 'Z';
-    *(DWORD *)(img + 60) = 0x80; /* e_lfanew */
-
-    /* NT headers (PE32) at 0x80 */
-    BYTE *nt = img + 0x80;
-    nt[0] = 'P'; nt[1] = 'E'; nt[2] = 0; nt[3] = 0;
-    *(WORD *)(nt + 4) = 0x014c; /* IMAGE_FILE_MACHINE_I386 */
-    *(WORD *)(nt + 6) = 1;      /* NumberOfSections */
-    *(WORD *)(nt + 20) = 0xE0;  /* SizeOfOptionalHeader */
-    *(WORD *)(nt + 22) = 0x2102;/* DLL | EXECUTABLE | 32BIT */
-
-    /* Optional header at 0x98 */
-    BYTE *opt = nt + 24;
-    *(WORD *)(opt + 0) = 0x010b;  /* PE32 */
-    *(DWORD *)(opt + 32) = 0x1000;/* SectionAlignment */
-    *(DWORD *)(opt + 36) = 0x200; /* FileAlignment */
-    *(DWORD *)(opt + 56) = 0x2000;/* SizeOfImage */
-    *(DWORD *)(opt + 60) = 0x200; /* SizeOfHeaders */
-    *(DWORD *)(opt + 92) = 16;    /* NumberOfRvaAndSizes */
-    /* DataDirectory[14] = COM descriptor (CLR header) at RVA 0x1000, size 72 */
-    *(DWORD *)(opt + 96 + 14 * 8)     = 0x1000;
-    *(DWORD *)(opt + 96 + 14 * 8 + 4) = 72;
-
-    /* Section header ".text" at 0x178 */
-    BYTE *sec = opt + 0xE0;
-    memcpy(sec, ".text\0\0\0", 8);
-    *(DWORD *)(sec + 8)  = 0x600;  /* VirtualSize */
-    *(DWORD *)(sec + 12) = 0x1000; /* VirtualAddress */
-    *(DWORD *)(sec + 16) = 0x600;  /* SizeOfRawData */
-    *(DWORD *)(sec + 20) = 0x200;  /* PointerToRawData */
-
-    /* CLR header (IMAGE_COR20_HEADER) at file offset 0x200 (RVA 0x1000) */
-    BYTE *clr = img + 0x200;
-    *(DWORD *)(clr + 0)  = 72;     /* cb */
-    *(WORD *)(clr + 4)   = 2;      /* MajorRuntimeVersion */
-    *(WORD *)(clr + 6)   = 5;      /* MinorRuntimeVersion (.NET 2.0+) */
-    *(DWORD *)(clr + 8)  = 0x1050; /* MetaData.VirtualAddress */
-    *(DWORD *)(clr + 12) = 0x200;  /* MetaData.Size */
-    *(DWORD *)(clr + 16) = 1;      /* COMIMAGE_FLAGS_ILONLY (MSIL) */
-
-    /* Metadata root (BSJB) at file offset 0x250 (RVA 0x1050) */
-    BYTE *md = img + 0x250;
-    *(DWORD *)(md + 0)  = 0x424A5342u; /* BSJB */
-    *(WORD *)(md + 4)   = 1;           /* MajorVersion */
-    *(WORD *)(md + 6)   = 1;           /* MinorVersion */
-    *(DWORD *)(md + 12) = 12;          /* VersionLength */
-    memcpy(md + 16, "v2.0.50727\0\0", 12);
-    *(WORD *)(md + 28)  = 0;           /* Flags */
-    *(WORD *)(md + 30)  = 3;           /* Streams: #~, #Strings, #Blob */
-
-    /* Stream headers starting at md + 32 */
-    BYTE *sh = md + 32;
-    /* #~ at md + 0x80, size 0x60 */
-    *(DWORD *)(sh + 0) = 0x80; *(DWORD *)(sh + 4) = 0x60;
-    memcpy(sh + 8, "#~\0\0", 4);
-    sh += 12;
-    /* #Strings at md + 0xE0, size 0x40 */
-    *(DWORD *)(sh + 0) = 0xE0; *(DWORD *)(sh + 4) = 0x40;
-    memcpy(sh + 8, "#Strings\0\0\0\0", 12);
-    sh += 20;
-    /* #Blob at md + 0x120, size 0x40 */
-    *(DWORD *)(sh + 0) = 0x120; *(DWORD *)(sh + 4) = 0x40;
-    memcpy(sh + 8, "#Blob\0\0\0", 8);
-
-    /* #~ stream at md + 0x80 */
-    BYTE *tbl = md + 0x80;
-    *(BYTE *)(tbl + 4) = 2;  /* MajorVersion */
-    *(BYTE *)(tbl + 5) = 0;  /* MinorVersion */
-    *(BYTE *)(tbl + 6) = 0;  /* HeapOffsetSizes: 2-byte indices */
-    /* MaskValid: bit 0x20 (Assembly table only) */
-    *(DWORD *)(tbl + 8)  = 0;
-    *(DWORD *)(tbl + 12) = 1u; /* bit 32 = 0x20 */
-    /* Row count for table 0x20 = 1 */
-    *(DWORD *)(tbl + 24) = 1;
-    /* Assembly row at tbl + 28 (22 bytes with 2-byte indices) */
-    BYTE *arow = tbl + 28;
-    *(DWORD *)(arow + 0)  = 0x8004; /* HashAlgId = SHA1 */
-    *(WORD *)(arow + 4)   = 3;      /* MajorVersion */
-    *(WORD *)(arow + 6)   = 4;      /* MinorVersion */
-    *(WORD *)(arow + 8)   = 5;      /* BuildNumber */
-    *(WORD *)(arow + 10)  = 6;      /* RevisionNumber */
-    *(DWORD *)(arow + 12) = 0;      /* Flags */
-    *(WORD *)(arow + 16)  = 1;      /* PublicKey blob index = 1 */
-    *(WORD *)(arow + 18)  = 1;      /* Name string index = 1 */
-    *(WORD *)(arow + 20)  = 0;      /* Culture string index = 0 (neutral) */
-
-    /* #Strings heap at md + 0xE0 */
-    BYTE *strs = md + 0xE0;
-    strs[0] = 0;
-    strcpy((char *)(strs + 1), "TitaniaInstAsm");
-
-    /* #Blob heap at md + 0x120 */
-    BYTE *blob = md + 0x120;
-    blob[0] = 0;
-    blob[1] = 16; /* compressed length = 16 bytes */
-    for (int i = 0; i < 16; i++) blob[2 + i] = (BYTE)(i + 1);
-
-    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return FALSE;
-    DWORD written = 0;
-    BOOL ok = WriteFile(h, img, sizeof img, &written, NULL) && written == sizeof img;
-    CloseHandle(h);
-    return ok;
+    ClrAsmSpec s;
+    memset(&s, 0, sizeof s);
+    s.asm_name = "TitaniaInstAsm";
+    s.ver[0] = 3; s.ver[1] = 4; s.ver[2] = 5; s.ver[3] = 6;
+    s.clr_ver = "v2.0.50727";
+    s.rt_maj = 2; s.rt_min = 5;
+    s.signed_pk = TRUE;
+    return write_custom_clr_assembly(path, &s);
 }
 
 static void test_core_and_get_cache_path(void)
@@ -346,6 +435,9 @@ static void test_assembly_name(void)
     CHECK(n == (IAssemblyName *)(uintptr_t)0xdeadbeef);
     CHECK(pCreateAssemblyNameObject(&n, L"", CANOF_PARSE_DISPLAY_NAME, NULL) == E_INVALIDARG);
     CHECK(n == (IAssemblyName *)(uintptr_t)0xdeadbeef);
+    /* L2: empty non-NULL string rejected even when dwFlags == 0 */
+    CHECK(pCreateAssemblyNameObject(&n, L"", 0, NULL) == E_INVALIDARG);
+    CHECK(n == (IAssemblyName *)(uintptr_t)0xdeadbeef);
 
     /* Malformed display names */
     static const WCHAR *const bad_names[] = {
@@ -360,6 +452,10 @@ static void test_assembly_name(void)
         L"foo, processorArchitecture=bogus",
         L"foo, Version=\"1.0.0.0",
         L"foo, Retargetable=Maybe",
+        L"foo/bar",
+        L"foo\\bar",
+        L"C:foo",
+        L"foo=bar",
     };
     for (size_t i = 0; i < sizeof(bad_names) / sizeof(bad_names[0]); i++) {
         n = (IAssemblyName *)(uintptr_t)0xdeadbeef;
@@ -432,8 +528,10 @@ static void test_assembly_name(void)
     CHECK(IAssemblyName_GetProperty(n, ASM_NAME_PUBLIC_KEY_TOKEN, tok, &cb) == S_OK && cb == 8);
     CHECK(memcmp(tok, exp_tok, 8) == 0);
 
+    /* H3: ASM_NAME_NULL_PUBLIC_KEY / ASM_NAME_NULL_PUBLIC_KEY_TOKEN return S_FALSE when a real key/token is set */
     cb = 0;
-    CHECK(IAssemblyName_GetProperty(n, ASM_NAME_NULL_PUBLIC_KEY_TOKEN, NULL, &cb) == S_OK);
+    CHECK(IAssemblyName_GetProperty(n, ASM_NAME_NULL_PUBLIC_KEY_TOKEN, NULL, &cb) == S_FALSE);
+    CHECK(IAssemblyName_GetProperty(n, ASM_NAME_NULL_PUBLIC_KEY, NULL, &cb) == S_FALSE);
     CHECK(IAssemblyName_GetProperty(n, ASM_NAME_NULL_CUSTOM, NULL, &cb) == S_FALSE);
 
     BYTE cust[4] = { 0 };
@@ -455,6 +553,10 @@ static void test_assembly_name(void)
 
     cch = MAX_PATH;
     CHECK(IAssemblyName_GetDisplayName(n, buf, &cch, ASM_DISPLAYF_FULL) == S_OK);
+    CHECK(wcscmp(buf, L"MyAsm, Version=1.2.3.4, Culture=en-US, PublicKeyToken=0123456789abcdef, Retargetable=Yes, processorArchitecture=AMD64") == 0);
+    /* L1: GetDisplayName(..., 0) returns canonical display name (strips BadProp=42 and normalizes) */
+    cch = MAX_PATH;
+    CHECK(IAssemblyName_GetDisplayName(n, buf, &cch, 0) == S_OK);
     CHECK(wcscmp(buf, L"MyAsm, Version=1.2.3.4, Culture=en-US, PublicKeyToken=0123456789abcdef, Retargetable=Yes, processorArchitecture=AMD64") == 0);
 
     /* Reserved -> E_NOTIMPL */
@@ -483,16 +585,49 @@ static void test_assembly_name(void)
     cch = MAX_PATH;
     CHECK(IAssemblyName_GetDisplayName(n2, buf, &cch, ASM_DISPLAYF_FULL) == S_OK);
     CHECK(wcscmp(buf, L"myasm, Version=1.2, Culture=neutral") == 0);
+    cch = MAX_PATH;
+    CHECK(IAssemblyName_GetDisplayName(n2, buf, &cch, 0) == S_OK);
+    CHECK(wcscmp(buf, L"myasm, Version=1.2, Culture=neutral") == 0);
     cb = sizeof buf;
     CHECK(IAssemblyName_GetProperty(n2, ASM_NAME_CULTURE, buf, &cb) == S_OK && cb == 2 && buf[0] == 0);
 
-    /* IsEqual: culture mismatch (en-US vs neutral), partial match */
+    /* IsEqual: culture mismatch (en-US vs neutral), partial match, L2 asymmetric wildcarding */
     CHECK(IAssemblyName_IsEqual(n, n2, ASM_CMPF_IL_ALL) == S_FALSE);
     CHECK(IAssemblyName_IsEqual(n, n2, ASM_CMPF_NAME | ASM_CMPF_MAJOR_VERSION | ASM_CMPF_MINOR_VERSION) == S_OK);
     CHECK(IAssemblyName_IsEqual(n, NULL, ASM_CMPF_IL_ALL) == S_FALSE);
 
     CHECK(pCreateAssemblyNameObject(&n3, L"MyAsm", CANOF_PARSE_DISPLAY_NAME, NULL) == S_OK);
     CHECK(IAssemblyName_IsEqual(n3, n, ASM_CMPF_IL_ALL) == S_OK);
+    /* L2: full->IsEqual(partial, VERSION/IL_ALL) must be S_FALSE */
+    CHECK(IAssemblyName_IsEqual(n, n3, ASM_CMPF_VERSION) == S_FALSE);
+    CHECK(IAssemblyName_IsEqual(n, n3, ASM_CMPF_IL_ALL) == S_FALSE);
+
+    /* H3: PublicKeyToken=null & PublicKey=null round-trip via display name and SetProperty */
+    IAssemblyName *nnull = NULL;
+    CHECK(pCreateAssemblyNameObject(&nnull, L"NullTokAsm, PublicKeyToken=null, PublicKey=null",
+                                    CANOF_PARSE_DISPLAY_NAME, NULL) == S_OK && nnull != NULL);
+    cb = 0;
+    CHECK(IAssemblyName_GetProperty(nnull, ASM_NAME_NULL_PUBLIC_KEY_TOKEN, NULL, &cb) == S_OK);
+    CHECK(IAssemblyName_GetProperty(nnull, ASM_NAME_NULL_PUBLIC_KEY, NULL, &cb) == S_OK);
+    cb = sizeof tok;
+    CHECK(IAssemblyName_GetProperty(nnull, ASM_NAME_PUBLIC_KEY_TOKEN, tok, &cb) == S_OK && cb == 0);
+    CHECK(IAssemblyName_SetProperty(nnull, ASM_NAME_PUBLIC_KEY_TOKEN, (void *)exp_tok, 8) == S_OK);
+    cb = 0;
+    CHECK(IAssemblyName_GetProperty(nnull, ASM_NAME_NULL_PUBLIC_KEY_TOKEN, NULL, &cb) == S_FALSE);
+    CHECK(IAssemblyName_SetProperty(nnull, ASM_NAME_NULL_PUBLIC_KEY_TOKEN, NULL, 0) == S_OK);
+    CHECK(IAssemblyName_GetProperty(nnull, ASM_NAME_NULL_PUBLIC_KEY_TOKEN, NULL, &cb) == S_OK);
+    IAssemblyName_Release(nnull);
+
+    /* L5: trimmed bare name & single-quoted simple name */
+    IAssemblyName *ntrim = NULL;
+    CHECK(pCreateAssemblyNameObject(&ntrim, L"  TrimAsm  ", CANOF_PARSE_DISPLAY_NAME, NULL) == S_OK && ntrim != NULL);
+    cch = MAX_PATH;
+    CHECK(IAssemblyName_GetName(ntrim, &cch, buf) == S_OK && wcscmp(buf, L"TrimAsm") == 0);
+    IAssemblyName_Release(ntrim);
+    CHECK(pCreateAssemblyNameObject(&ntrim, L"'SingleQuoted'", CANOF_PARSE_DISPLAY_NAME, NULL) == S_OK && ntrim != NULL);
+    cch = MAX_PATH;
+    CHECK(IAssemblyName_GetName(ntrim, &cch, buf) == S_OK && wcscmp(buf, L"SingleQuoted") == 0);
+    IAssemblyName_Release(ntrim);
 
     IAssemblyName_Release(n3);
     IAssemblyName_Release(n2);
@@ -630,6 +765,9 @@ static void test_cache_and_enum(void)
     CHECK(pCreateAssemblyEnum(&en, NULL, NULL, 0, NULL) == E_INVALIDARG && en == (IAssemblyEnum *)(uintptr_t)0xdeadbeef);
     CHECK(pCreateAssemblyEnum(&en, NULL, NULL, ASM_CACHE_ROOT, NULL) == E_INVALIDARG &&
           en == (IAssemblyEnum *)(uintptr_t)0xdeadbeef);
+    /* L4: combined cache flags rejected */
+    CHECK(pCreateAssemblyEnum(&en, NULL, NULL, ASM_CACHE_GAC | ASM_CACHE_ZAP, NULL) == E_INVALIDARG &&
+          en == (IAssemblyEnum *)(uintptr_t)0xdeadbeef);
 
     /* CreateAssemblyEnum: full GAC scan */
     en = NULL;
@@ -650,13 +788,20 @@ static void test_cache_and_enum(void)
     }
     CHECK(found_a == 2 && found_v4 == 1 && found_exe == 1);
 
-    /* Reset & Clone */
+    /* M5: returned IAssemblyName items are finalized & isolated across Reset() / Clone() */
     CHECK(IAssemblyEnum_Reset(en) == S_OK);
-    CHECK(IAssemblyEnum_GetNextAssembly(en, NULL, &cur, 0) == S_OK);
-    IAssemblyName_Release(cur);
+    IAssemblyName *first1 = NULL, *first2 = NULL;
+    CHECK(IAssemblyEnum_GetNextAssembly(en, NULL, &first1, 0) == S_OK && first1 != NULL);
+    WORD bad_maj = 99;
+    CHECK(IAssemblyName_SetProperty(first1, ASM_NAME_MAJOR_VERSION, &bad_maj, sizeof bad_maj) == E_UNEXPECTED);
     IAssemblyEnum *en_clone = NULL;
     CHECK(IAssemblyEnum_Clone(en, NULL) == E_INVALIDARG);
     CHECK(IAssemblyEnum_Clone(en, &en_clone) == S_OK && en_clone != NULL);
+    CHECK(IAssemblyEnum_Reset(en) == S_OK);
+    CHECK(IAssemblyEnum_GetNextAssembly(en, NULL, &first2, 0) == S_OK && first2 != NULL && first2 != first1);
+    CHECK(IAssemblyName_IsEqual(first1, first2, ASM_CMPF_IL_ALL) == S_OK);
+    IAssemblyName_Release(first1);
+    IAssemblyName_Release(first2);
     int rem_orig = 0, rem_clone = 0;
     while (IAssemblyEnum_GetNextAssembly(en, NULL, &cur, 0) == S_OK) { rem_orig++; IAssemblyName_Release(cur); }
     while (IAssemblyEnum_GetNextAssembly(en_clone, NULL, &cur, 0) == S_OK) { rem_clone++; IAssemblyName_Release(cur); }
@@ -731,7 +876,7 @@ static void test_cache_and_enum(void)
     CHECK(IAssemblyCache_QueryAssemblyInfo(cache, QUERYASMINFO_FLAG_GETSIZE,
           L"TitaniaInstAsm, Version=3.4.5.6", &info) == S_OK);
     CHECK(info.dwAssemblyFlags == ASSEMBLYINFO_FLAG_INSTALLED);
-    CHECK(info.uliAssemblySizeInKB.QuadPart == 2);
+    CHECK(info.uliAssemblySizeInKB.QuadPart == 4);
     CHECK(wcsstr(pbuf, L"\\assembly\\GAC_MSIL\\TitaniaInstAsm\\3.4.5.6__") != NULL);
 
     /* CreateInstallReferenceEnum */
@@ -788,6 +933,20 @@ static void test_cache_and_enum(void)
     CHECK(ctx->lpVtbl->Get(ctx, L"appbase", pbuf, &got_cb, 0) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
     CHECK(got_cb == ab_bytes);
     CHECK(ctx->lpVtbl->Get(ctx, L"appbase", pbuf, &got_cb, 0) == S_OK && wcscmp(pbuf, app_base) == 0);
+    /* L3: missing key returns HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
+    got_cb = sizeof pbuf;
+    CHECK(ctx->lpVtbl->Get(ctx, L"NO_SUCH_KEY", pbuf, &got_cb, 0) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
+    CHECK(got_cb == 0);
+    /* GetDynamicDirectory + SetContextNameObject */
+    DWORD dyn_cch = MAX_PATH;
+    CHECK(ctx->lpVtbl->GetDynamicDirectory(ctx, pbuf, &dyn_cch) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+    const WCHAR *dyn_base = L"C:\\DynBase";
+    CHECK(ctx->lpVtbl->Set(ctx, L"DYNAMIC_BASE", (void *)dyn_base, (DWORD)((wcslen(dyn_base) + 1) * sizeof(WCHAR)), 0) == S_OK);
+    dyn_cch = MAX_PATH;
+    CHECK(ctx->lpVtbl->GetDynamicDirectory(ctx, pbuf, &dyn_cch) == S_OK && wcscmp(pbuf, dyn_base) == 0);
+    CHECK(ctx->lpVtbl->SetContextNameObject(ctx, NULL) == S_OK);
+    got_ctx_name = (IAssemblyName *)(uintptr_t)0xdeadbeef;
+    CHECK(ctx->lpVtbl->GetContextNameObject(ctx, &got_ctx_name) == S_OK && got_ctx_name == NULL);
     DWORD app_cch = MAX_PATH;
     CHECK(ctx->lpVtbl->GetAppCacheDirectory(ctx, pbuf, &app_cch) == S_OK && wcsstr(pbuf, L"\\assembly\\dl3") != NULL);
     CHECK(ctx->lpVtbl->PrefetchAppConfigFile(ctx) == S_OK);
@@ -802,7 +961,395 @@ static void test_cache_and_enum(void)
     IAssemblyCache_Release(cache);
 }
 
-int main(void)
+static int run_child_check_refs(void)
+{
+    IAssemblyCache *cache = NULL;
+    CHECK(pCreateAssemblyCache(&cache, 0) == S_OK && cache != NULL);
+    if (!cache) return 1;
+
+    /* M6: verify child process sees Ref A on TitaniaSxs 1.0.0.0 registered by parent */
+    IAssemblyName *n1 = NULL;
+    CHECK(pCreateAssemblyNameObject(&n1, L"TitaniaSxs, Version=1.0.0.0", CANOF_PARSE_DISPLAY_NAME, NULL) == S_OK);
+    IInstallReferenceEnum *re = NULL;
+    CHECK(pCreateInstallReferenceEnum(&re, n1, 0, NULL) == S_OK && re != NULL);
+    IInstallReferenceEnumFull *ref_full = (IInstallReferenceEnumFull *)re;
+    IInstallReferenceItemFull *item = NULL;
+    CHECK(ref_full->lpVtbl->GetNextInstallReferenceItem(ref_full, &item, 0, NULL) == S_OK && item != NULL);
+    LPFUSION_INSTALL_REFERENCE got = NULL;
+    CHECK(item->lpVtbl->GetReference(item, &got, 0, NULL) == S_OK && got != NULL);
+    CHECK(got->szIdentifier && wcscmp(got->szIdentifier, L"SxsRefA") == 0);
+    item->lpVtbl->Release(item);
+    CHECK(ref_full->lpVtbl->GetNextInstallReferenceItem(ref_full, &item, 0, NULL) ==
+          HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS));
+    IInstallReferenceEnum_Release(re);
+    IAssemblyName_Release(n1);
+
+    /* H2 + M6: child calling UninstallAssembly(..., NULL, &disp) must refuse deletion */
+    ULONG disp = 0;
+    CHECK(IAssemblyCache_UninstallAssembly(cache, 0, L"TitaniaSxs, Version=1.0.0.0", NULL, &disp) == S_FALSE);
+    CHECK(disp == IASSEMBLYCACHE_UNINSTALL_DISPOSITION_HAS_INSTALL_REFERENCES);
+
+    /* H2 + M6: child calling UninstallAssembly with wrong ref must return REFERENCE_NOT_FOUND */
+    FUSION_INSTALL_REFERENCE wrong = { 0 };
+    wrong.cbSize = sizeof wrong;
+    wrong.guidScheme = FUSION_REFCOUNT_OPAQUE_STRING_GUID_test;
+    wrong.szIdentifier = L"ChildWrongRef";
+    disp = 0;
+    CHECK(IAssemblyCache_UninstallAssembly(cache, 0, L"TitaniaSxs, Version=2.0.0.0", &wrong, &disp) == S_FALSE);
+    CHECK(disp == IASSEMBLYCACHE_UNINSTALL_DISPOSITION_REFERENCE_NOT_FOUND);
+
+    IAssemblyCache_Release(cache);
+    return fail ? 1 : 0;
+}
+
+static void test_review_regressions(void)
+{
+    WCHAR windir[MAX_PATH] = { 0 }, tmpdir[MAX_PATH] = { 0 };
+    CHECK(GetWindowsDirectoryW(windir, MAX_PATH) > 0);
+    CHECK(GetTempPathW(MAX_PATH, tmpdir) > 0);
+
+    IAssemblyCache *cache = NULL;
+    CHECK(pCreateAssemblyCache(&cache, 0) == S_OK && cache != NULL);
+
+    /* L4: unknown dwFlags rejected by QueryAssemblyInfo, UninstallAssembly, InstallAssembly */
+    ASSEMBLY_INFO info;
+    WCHAR pbuf[MAX_PATH];
+    memset(&info, 0, sizeof info);
+    info.cbAssemblyInfo = sizeof info;
+    info.pszCurrentAssemblyPathBuf = pbuf;
+    info.cchBuf = MAX_PATH;
+    CHECK(IAssemblyCache_QueryAssemblyInfo(cache, 0x100, L"TitaniaTestA", &info) == E_INVALIDARG);
+    ULONG disp = 0;
+    CHECK(IAssemblyCache_UninstallAssembly(cache, 1, L"TitaniaTestA", NULL, &disp) == E_INVALIDARG);
+    CHECK(IAssemblyCache_InstallAssembly(cache, 0x10, L"C:\\no_such.dll", NULL) == E_INVALIDARG);
+
+    /* H1: path traversal rejection in meta.name, meta.culture, and meta.external_files */
+    WCHAR mal_dll[MAX_PATH];
+    swprintf(mal_dll, MAX_PATH, L"%lsTitaniaMal.dll", tmpdir);
+    ClrAsmSpec spec;
+
+    static const char *const bad_asm_names[] = { "..\\..\\evil", "foo/bar", "..", ".", "bad:name" };
+    for (size_t i = 0; i < sizeof(bad_asm_names) / sizeof(bad_asm_names[0]); i++) {
+        memset(&spec, 0, sizeof spec);
+        spec.asm_name = bad_asm_names[i];
+        spec.ver[0] = 1; spec.clr_ver = "v2.0.50727"; spec.rt_maj = 2; spec.rt_min = 5; spec.signed_pk = TRUE;
+        CHECK(write_custom_clr_assembly(mal_dll, &spec));
+        CHECK(IAssemblyCache_InstallAssembly(cache, 0, mal_dll, NULL) == FUSION_E_INVALID_NAME);
+    }
+
+    static const char *const bad_cultures[] = { "..\\evil", "en/US", "en_US" };
+    for (size_t i = 0; i < sizeof(bad_cultures) / sizeof(bad_cultures[0]); i++) {
+        memset(&spec, 0, sizeof spec);
+        spec.asm_name = "TitaniaBadCult";
+        spec.culture = bad_cultures[i];
+        spec.ver[0] = 1; spec.clr_ver = "v2.0.50727"; spec.rt_maj = 2; spec.rt_min = 5; spec.signed_pk = TRUE;
+        CHECK(write_custom_clr_assembly(mal_dll, &spec));
+        CHECK(IAssemblyCache_InstallAssembly(cache, 0, mal_dll, NULL) == FUSION_E_INVALID_NAME);
+    }
+
+    static const char *const bad_ext_files[] = { "../../../../../../tmp/titania_escape", "sub\\mod.dll", "C:evil.dll", ".." };
+    for (size_t i = 0; i < sizeof(bad_ext_files) / sizeof(bad_ext_files[0]); i++) {
+        memset(&spec, 0, sizeof spec);
+        spec.asm_name = "TitaniaBadExt";
+        spec.external_file = bad_ext_files[i];
+        spec.ver[0] = 1; spec.clr_ver = "v2.0.50727"; spec.rt_maj = 2; spec.rt_min = 5; spec.signed_pk = TRUE;
+        CHECK(write_custom_clr_assembly(mal_dll, &spec));
+        CHECK(IAssemblyCache_InstallAssembly(cache, 0, mal_dll, NULL) == FUSION_E_INVALID_NAME);
+    }
+    DeleteFileW(mal_dll);
+
+    /* H2: FUSION_INSTALL_REFERENCE validation (dwFlags, scheme GUID, NULL/empty identifier) */
+    WCHAR sxs1_dll[MAX_PATH], sxs2_dll[MAX_PATH];
+    swprintf(sxs1_dll, MAX_PATH, L"%lsTitaniaSxs1.dll", tmpdir);
+    swprintf(sxs2_dll, MAX_PATH, L"%lsTitaniaSxs2.dll", tmpdir);
+    memset(&spec, 0, sizeof spec);
+    spec.asm_name = "TitaniaSxs";
+    spec.ver[0] = 1; spec.ver[1] = 0; spec.ver[2] = 0; spec.ver[3] = 0;
+    spec.clr_ver = "v2.0.50727"; spec.rt_maj = 2; spec.rt_min = 5; spec.signed_pk = TRUE;
+    CHECK(write_custom_clr_assembly(sxs1_dll, &spec));
+    spec.ver[0] = 2;
+    CHECK(write_custom_clr_assembly(sxs2_dll, &spec));
+
+    FUSION_INSTALL_REFERENCE bad_ref;
+    memset(&bad_ref, 0, sizeof bad_ref);
+    bad_ref.cbSize = sizeof bad_ref;
+    bad_ref.dwFlags = 1;
+    bad_ref.guidScheme = FUSION_REFCOUNT_OPAQUE_STRING_GUID_test;
+    bad_ref.szIdentifier = L"BadFlags";
+    CHECK(IAssemblyCache_InstallAssembly(cache, 0, sxs1_dll, &bad_ref) == E_INVALIDARG);
+
+    bad_ref.dwFlags = 0;
+    bad_ref.guidScheme = IID_DummyBogus;
+    CHECK(IAssemblyCache_InstallAssembly(cache, 0, sxs1_dll, &bad_ref) == E_INVALIDARG);
+
+    bad_ref.guidScheme = FUSION_REFCOUNT_OPAQUE_STRING_GUID_test;
+    bad_ref.szIdentifier = NULL;
+    CHECK(IAssemblyCache_InstallAssembly(cache, 0, sxs1_dll, &bad_ref) == E_INVALIDARG);
+    bad_ref.szIdentifier = L"";
+    CHECK(IAssemblyCache_InstallAssembly(cache, 0, sxs1_dll, &bad_ref) == E_INVALIDARG);
+
+    /* H2 + M6: side-by-side multi-version install references + cross-process persistence */
+    FUSION_INSTALL_REFERENCE refA = { 0 }, refB = { 0 };
+    refA.cbSize = sizeof refA;
+    refA.guidScheme = FUSION_REFCOUNT_OPAQUE_STRING_GUID_test;
+    refA.szIdentifier = L"SxsRefA";
+    refA.szNonCannonicalData = L"Version 1 Ref";
+    refB.cbSize = sizeof refB;
+    refB.guidScheme = FUSION_REFCOUNT_OPAQUE_STRING_GUID_test;
+    refB.szIdentifier = L"SxsRefB";
+    refB.szNonCannonicalData = L"Version 2 Ref";
+
+    CHECK(IAssemblyCache_InstallAssembly(cache, IASSEMBLYCACHE_INSTALL_FLAG_FORCE_REFRESH, sxs1_dll, &refA) == S_OK);
+    CHECK(IAssemblyCache_InstallAssembly(cache, IASSEMBLYCACHE_INSTALL_FLAG_FORCE_REFRESH, sxs2_dll, &refB) == S_OK);
+    DeleteFileW(sxs1_dll);
+    DeleteFileW(sxs2_dll);
+
+    /* Spawn child process to verify cross-process reference visibility & uninstall protection (M6 + H2) */
+    WCHAR exe_path[MAX_PATH] = { 0 };
+    CHECK(GetModuleFileNameW(NULL, exe_path, MAX_PATH) > 0);
+    WCHAR cmdline[MAX_PATH + 64];
+    swprintf(cmdline, MAX_PATH + 64, L"\"%ls\" --child-check-refs", exe_path);
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    memset(&pi, 0, sizeof pi);
+    si.cb = sizeof si;
+    CHECK(CreateProcessW(exe_path, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    if (pi.hProcess) {
+        CHECK(WaitForSingleObject(pi.hProcess, 15000) == WAIT_OBJECT_0);
+        DWORD exit_code = 1;
+        CHECK(GetExitCodeProcess(pi.hProcess, &exit_code) && exit_code == 0);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+
+    /* H2: Uninstall v1.0.0.0 with Ref A succeeds without colliding with v2.0.0.0's Ref B */
+    disp = 0;
+    CHECK(IAssemblyCache_UninstallAssembly(cache, 0, L"TitaniaSxs, Version=1.0.0.0", &refA, &disp) == S_OK);
+    CHECK(disp == IASSEMBLYCACHE_UNINSTALL_DISPOSITION_UNINSTALLED);
+    CHECK(IAssemblyCache_QueryAssemblyInfo(cache, 0, L"TitaniaSxs, Version=1.0.0.0", NULL) ==
+          HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+    CHECK(IAssemblyCache_QueryAssemblyInfo(cache, 0, L"TitaniaSxs, Version=2.0.0.0", NULL) == S_OK);
+
+    /* H2: NULL ref refuses to uninstall v2.0.0.0 while Ref B is active */
+    disp = 0;
+    CHECK(IAssemblyCache_UninstallAssembly(cache, 0, L"TitaniaSxs, Version=2.0.0.0", NULL, &disp) == S_FALSE);
+    CHECK(disp == IASSEMBLYCACHE_UNINSTALL_DISPOSITION_HAS_INSTALL_REFERENCES);
+    CHECK(IAssemblyCache_QueryAssemblyInfo(cache, 0, L"TitaniaSxs, Version=2.0.0.0", NULL) == S_OK);
+
+    disp = 0;
+    CHECK(IAssemblyCache_UninstallAssembly(cache, 0, L"TitaniaSxs, Version=2.0.0.0", &refB, &disp) == S_OK);
+    CHECK(disp == IASSEMBLYCACHE_UNINSTALL_DISPOSITION_UNINSTALLED);
+
+    /* H2: Unreferenced assembly + wrong pRefData -> REFERENCE_NOT_FOUND and NOT deleted! */
+    WCHAR unref_dll[MAX_PATH];
+    swprintf(unref_dll, MAX_PATH, L"%lsTitaniaUnref.dll", tmpdir);
+    memset(&spec, 0, sizeof spec);
+    spec.asm_name = "TitaniaUnref";
+    spec.ver[0] = 1; spec.ver[1] = 2; spec.clr_ver = "v2.0.50727"; spec.rt_maj = 2; spec.rt_min = 5; spec.signed_pk = TRUE;
+    CHECK(write_custom_clr_assembly(unref_dll, &spec));
+    CHECK(IAssemblyCache_InstallAssembly(cache, IASSEMBLYCACHE_INSTALL_FLAG_FORCE_REFRESH, unref_dll, NULL) == S_OK);
+    DeleteFileW(unref_dll);
+
+    disp = 0;
+    CHECK(IAssemblyCache_UninstallAssembly(cache, 0, L"TitaniaUnref", &refA, &disp) == S_FALSE);
+    CHECK(disp == IASSEMBLYCACHE_UNINSTALL_DISPOSITION_REFERENCE_NOT_FOUND);
+    CHECK(IAssemblyCache_QueryAssemblyInfo(cache, 0, L"TitaniaUnref", NULL) == S_OK);
+    disp = 0;
+    CHECK(IAssemblyCache_UninstallAssembly(cache, 0, L"TitaniaUnref", NULL, &disp) == S_OK);
+    CHECK(disp == IASSEMBLYCACHE_UNINSTALL_DISPOSITION_UNINSTALLED);
+
+    /* M1: QueryAssemblyInfo prefers highest version & process-matching arch; UninstallAssembly removes all partial matches */
+    WCHAR r1[MAX_PATH], r2[MAX_PATH], r3[MAX_PATH], r4[MAX_PATH];
+    WCHAR rf1[MAX_PATH], rf2[MAX_PATH], rf3[MAX_PATH], rf4[MAX_PATH];
+    swprintf(r1, MAX_PATH, L"%ls\\assembly\\GAC_MSIL\\TitaniaRank\\1.0.0.0__1122334455667788", windir);
+    swprintf(rf1, MAX_PATH, L"%ls\\TitaniaRank.dll", r1);
+    swprintf(r2, MAX_PATH, L"%ls\\assembly\\GAC_MSIL\\TitaniaRank\\3.0.0.0__1122334455667788", windir);
+    swprintf(rf2, MAX_PATH, L"%ls\\TitaniaRank.dll", r2);
+    swprintf(r3, MAX_PATH, L"%ls\\assembly\\GAC_64\\TitaniaRank\\3.0.0.0__1122334455667788", windir);
+    swprintf(rf3, MAX_PATH, L"%ls\\TitaniaRank.dll", r3);
+    swprintf(r4, MAX_PATH, L"%ls\\assembly\\GAC_32\\TitaniaRank\\3.0.0.0__1122334455667788", windir);
+    swprintf(rf4, MAX_PATH, L"%ls\\TitaniaRank.dll", r4);
+    CHECK(mkdir_recursive_w(r1) && write_dummy_file_w(rf1, 1024));
+    CHECK(mkdir_recursive_w(r2) && write_dummy_file_w(rf2, 1024));
+    CHECK(mkdir_recursive_w(r3) && write_dummy_file_w(rf3, 1024));
+    CHECK(mkdir_recursive_w(r4) && write_dummy_file_w(rf4, 1024));
+
+    memset(&info, 0, sizeof info);
+    info.cbAssemblyInfo = sizeof info; info.pszCurrentAssemblyPathBuf = pbuf; info.cchBuf = MAX_PATH;
+    CHECK(IAssemblyCache_QueryAssemblyInfo(cache, 0, L"TitaniaRank", &info) == S_OK);
+    if (sizeof(void *) == 8) CHECK(_wcsicmp(pbuf, rf3) == 0);
+    else CHECK(_wcsicmp(pbuf, rf4) == 0);
+
+    memset(&info, 0, sizeof info);
+    info.cbAssemblyInfo = sizeof info; info.pszCurrentAssemblyPathBuf = pbuf; info.cchBuf = MAX_PATH;
+    CHECK(IAssemblyCache_QueryAssemblyInfo(cache, 0, L"TitaniaRank, processorArchitecture=MSIL", &info) == S_OK);
+    CHECK(_wcsicmp(pbuf, rf2) == 0);
+
+    disp = 0;
+    CHECK(IAssemblyCache_UninstallAssembly(cache, 0, L"TitaniaRank", NULL, &disp) == S_OK);
+    CHECK(disp == IASSEMBLYCACHE_UNINSTALL_DISPOSITION_UNINSTALLED);
+    CHECK(IAssemblyCache_QueryAssemblyInfo(cache, 0, L"TitaniaRank", NULL) ==
+          HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+
+    /* M2: unsigned assembly rejection, renamed input file, dwFlags == 0 no-overwrite vs FORCE_REFRESH,
+     * self-reinstall (src == dst), and rollback on missing external file */
+    WCHAR unsig_dll[MAX_PATH];
+    swprintf(unsig_dll, MAX_PATH, L"%lsTitaniaUnsigned.dll", tmpdir);
+    memset(&spec, 0, sizeof spec);
+    spec.asm_name = "TitaniaUnsigned";
+    spec.ver[0] = 1; spec.clr_ver = "v2.0.50727"; spec.rt_maj = 2; spec.rt_min = 5; spec.signed_pk = FALSE;
+    CHECK(write_custom_clr_assembly(unsig_dll, &spec));
+    CHECK(IAssemblyCache_InstallAssembly(cache, 0, unsig_dll, NULL) == FUSION_E_PRIVATE_ASM_DISALLOWED);
+    DeleteFileW(unsig_dll);
+
+    /* Renamed input: staged_input.dll -> installed as TitaniaRenamed.dll */
+    WCHAR staged_dll[MAX_PATH];
+    swprintf(staged_dll, MAX_PATH, L"%lsstaged_input.dll", tmpdir);
+    memset(&spec, 0, sizeof spec);
+    spec.asm_name = "TitaniaRenamed";
+    spec.ver[0] = 2; spec.ver[1] = 1; spec.clr_ver = "v2.0.50727"; spec.rt_maj = 2; spec.rt_min = 5; spec.signed_pk = TRUE;
+    CHECK(write_custom_clr_assembly(staged_dll, &spec));
+    CHECK(IAssemblyCache_InstallAssembly(cache, 0, staged_dll, NULL) == S_OK);
+
+    memset(&info, 0, sizeof info);
+    info.cbAssemblyInfo = sizeof info; info.pszCurrentAssemblyPathBuf = pbuf; info.cchBuf = MAX_PATH;
+    CHECK(IAssemblyCache_QueryAssemblyInfo(cache, QUERYASMINFO_FLAG_GETSIZE, L"TitaniaRenamed", &info) == S_OK);
+    CHECK(info.uliAssemblySizeInKB.QuadPart == 4);
+    CHECK(wcsstr(pbuf, L"\\TitaniaRenamed.dll") != NULL);
+
+    /* dwFlags == 0 must NOT overwrite existing installed file with larger version */
+    spec.pad_extra_bytes = 4096;
+    CHECK(write_custom_clr_assembly(staged_dll, &spec));
+    CHECK(IAssemblyCache_InstallAssembly(cache, 0, staged_dll, NULL) == S_OK);
+    memset(&info, 0, sizeof info);
+    info.cbAssemblyInfo = sizeof info; info.pszCurrentAssemblyPathBuf = pbuf; info.cchBuf = MAX_PATH;
+    CHECK(IAssemblyCache_QueryAssemblyInfo(cache, QUERYASMINFO_FLAG_GETSIZE, L"TitaniaRenamed", &info) == S_OK);
+    CHECK(info.uliAssemblySizeInKB.QuadPart == 4);
+
+    /* FORCE_REFRESH DOES overwrite */
+    CHECK(IAssemblyCache_InstallAssembly(cache, IASSEMBLYCACHE_INSTALL_FLAG_FORCE_REFRESH, staged_dll, NULL) == S_OK);
+    DeleteFileW(staged_dll);
+    memset(&info, 0, sizeof info);
+    info.cbAssemblyInfo = sizeof info; info.pszCurrentAssemblyPathBuf = pbuf; info.cchBuf = MAX_PATH;
+    CHECK(IAssemblyCache_QueryAssemblyInfo(cache, QUERYASMINFO_FLAG_GETSIZE, L"TitaniaRenamed", &info) == S_OK);
+    CHECK(info.uliAssemblySizeInKB.QuadPart == 8);
+
+    /* Self-reinstall (src == dst): must NOT truncate the installed DLL */
+    CHECK(IAssemblyCache_InstallAssembly(cache, IASSEMBLYCACHE_INSTALL_FLAG_FORCE_REFRESH, pbuf, NULL) == S_OK);
+    HANDLE hchk = CreateFileW(pbuf, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(hchk != INVALID_HANDLE_VALUE);
+    if (hchk != INVALID_HANDLE_VALUE) {
+        CHECK(GetFileSize(hchk, NULL) == 8192);
+        CloseHandle(hchk);
+    }
+    CHECK(IAssemblyCache_UninstallAssembly(cache, 0, L"TitaniaRenamed", NULL, &disp) == S_OK);
+
+    /* Rollback on missing external file */
+    WCHAR rb_dll[MAX_PATH], ext_mod[MAX_PATH];
+    swprintf(rb_dll, MAX_PATH, L"%lsTitaniaRollback.dll", tmpdir);
+    swprintf(ext_mod, MAX_PATH, L"%lshelper_mod.netmodule", tmpdir);
+    DeleteFileW(ext_mod);
+    memset(&spec, 0, sizeof spec);
+    spec.asm_name = "TitaniaRollback";
+    spec.external_file = "helper_mod.netmodule";
+    spec.ver[0] = 1; spec.clr_ver = "v2.0.50727"; spec.rt_maj = 2; spec.rt_min = 5; spec.signed_pk = TRUE;
+    CHECK(write_custom_clr_assembly(rb_dll, &spec));
+    CHECK(IAssemblyCache_InstallAssembly(cache, 0, rb_dll, NULL) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+    CHECK(IAssemblyCache_QueryAssemblyInfo(cache, 0, L"TitaniaRollback", NULL) ==
+          HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+
+    /* Now create the external file -> install succeeds and both files are accounted for */
+    CHECK(write_dummy_file_w(ext_mod, 2048));
+    CHECK(IAssemblyCache_InstallAssembly(cache, 0, rb_dll, NULL) == S_OK);
+    DeleteFileW(rb_dll);
+    DeleteFileW(ext_mod);
+    memset(&info, 0, sizeof info);
+    info.cbAssemblyInfo = sizeof info; info.pszCurrentAssemblyPathBuf = pbuf; info.cchBuf = MAX_PATH;
+    CHECK(IAssemblyCache_QueryAssemblyInfo(cache, QUERYASMINFO_FLAG_GETSIZE, L"TitaniaRollback", &info) == S_OK);
+    CHECK(info.uliAssemblySizeInKB.QuadPart == 6); /* 4 KB DLL + 2 KB netmodule */
+    CHECK(IAssemblyCache_UninstallAssembly(cache, 0, L"TitaniaRollback", NULL, &disp) == S_OK);
+
+    /* M3: #- uncompressed metadata (FieldPtr + ENCMap + heap_sizes & 0x40) + .bss section */
+    WCHAR uncomp_dll[MAX_PATH];
+    swprintf(uncomp_dll, MAX_PATH, L"%lsTitaniaUncomp.dll", tmpdir);
+    memset(&spec, 0, sizeof spec);
+    spec.asm_name = "TitaniaUncomp";
+    spec.ver[0] = 5; spec.ver[1] = 6; spec.ver[2] = 7; spec.ver[3] = 8;
+    spec.clr_ver = "v2.0.50727"; spec.rt_maj = 2; spec.rt_min = 5; spec.signed_pk = TRUE;
+    spec.use_uncompressed = TRUE;
+    spec.add_bss_section = TRUE;
+    CHECK(write_custom_clr_assembly(uncomp_dll, &spec));
+    CHECK(IAssemblyCache_InstallAssembly(cache, IASSEMBLYCACHE_INSTALL_FLAG_FORCE_REFRESH, uncomp_dll, NULL) == S_OK);
+    CHECK(IAssemblyCache_QueryAssemblyInfo(cache, 0, L"TitaniaUncomp, Version=5.6.7.8", NULL) == S_OK);
+
+    /* L5: GetAssemblyIdentityFromFile on the #-/.bss assembly */
+    IUnknown *id_unk = NULL;
+    CHECK(pGetAssemblyIdentityFromFile(uncomp_dll, &IID_DummyBogus, &id_unk) == E_NOINTERFACE && id_unk == NULL);
+    CHECK(pGetAssemblyIdentityFromFile(uncomp_dll, &IID_IAssemblyName, &id_unk) == S_OK && id_unk != NULL);
+    if (id_unk) {
+        IAssemblyName *id_name = (IAssemblyName *)id_unk;
+        DWORD nc = MAX_PATH, hi = 0, lo = 0;
+        CHECK(IAssemblyName_GetName(id_name, &nc, pbuf) == S_OK && wcscmp(pbuf, L"TitaniaUncomp") == 0);
+        CHECK(IAssemblyName_GetVersion(id_name, &hi, &lo) == S_OK && hi == 0x00050006 && lo == 0x00070008);
+        WORD w = 1;
+        CHECK(IAssemblyName_SetProperty(id_name, ASM_NAME_MAJOR_VERSION, &w, sizeof w) == E_UNEXPECTED);
+        IAssemblyName_Release(id_name);
+    }
+    DeleteFileW(uncomp_dll);
+    CHECK(IAssemblyCache_UninstallAssembly(cache, 0, L"TitaniaUncomp", NULL, &disp) == S_OK);
+
+    /* M3: .NET 4.x PE32+ (AMD64) with rt 2.0 must route to Microsoft.NET\assembly\GAC_64 (not unscanned GAC) */
+    WCHAR v4_dll[MAX_PATH];
+    swprintf(v4_dll, MAX_PATH, L"%lsTitaniaV4Pe64.dll", tmpdir);
+    memset(&spec, 0, sizeof spec);
+    spec.asm_name = "TitaniaV4Pe64";
+    spec.ver[0] = 4; spec.ver[1] = 8; spec.ver[2] = 0; spec.ver[3] = 0;
+    spec.clr_ver = "v4.0.30319"; spec.rt_maj = 2; spec.rt_min = 0;
+    spec.is_pe64 = TRUE; spec.signed_pk = TRUE;
+    CHECK(write_custom_clr_assembly(v4_dll, &spec));
+    CHECK(IAssemblyCache_InstallAssembly(cache, IASSEMBLYCACHE_INSTALL_FLAG_FORCE_REFRESH, v4_dll, NULL) == S_OK);
+    DeleteFileW(v4_dll);
+    memset(&info, 0, sizeof info);
+    info.cbAssemblyInfo = sizeof info; info.pszCurrentAssemblyPathBuf = pbuf; info.cchBuf = MAX_PATH;
+    CHECK(IAssemblyCache_QueryAssemblyInfo(cache, 0, L"TitaniaV4Pe64, Version=4.8.0.0", &info) == S_OK);
+    CHECK(wcsstr(pbuf, L"\\Microsoft.NET\\assembly\\GAC_64\\TitaniaV4Pe64\\v4.0_4.8.0.0__") != NULL);
+    CHECK(IAssemblyCache_UninstallAssembly(cache, 0, L"TitaniaV4Pe64", NULL, &disp) == S_OK);
+
+    /* L5: CompareAssemblyIdentity */
+    BOOL eq = FALSE;
+    AssemblyComparisonResult acr = ACR_Unknown;
+    CHECK(pCompareAssemblyIdentity(NULL, FALSE, L"Foo", FALSE, &eq, &acr) == E_INVALIDARG);
+    CHECK(pCompareAssemblyIdentity(
+        L"Foo, Version=1.0.0.0, Culture=neutral, PublicKeyToken=0123456789abcdef", FALSE,
+        L"foo, Version=1.0.0.0, Culture=neutral, PublicKeyToken=0123456789ABCDEF", FALSE,
+        &eq, &acr) == S_OK && eq == TRUE && acr == ACR_EquivalentFullMatch);
+    CHECK(pCompareAssemblyIdentity(
+        L"Foo, Version=1.0.0.0, Culture=neutral, PublicKeyToken=0123456789abcdef", FALSE,
+        L"Foo, Version=2.0.0.0, Culture=neutral, PublicKeyToken=0123456789abcdef", FALSE,
+        &eq, &acr) == S_OK && eq == FALSE && acr == ACR_NonEquivalentVersion);
+    CHECK(pCompareAssemblyIdentity(
+        L"Foo, Version=1.0.0.0, Culture=neutral, PublicKeyToken=0123456789abcdef", TRUE,
+        L"Foo, Version=2.0.0.0, Culture=neutral, PublicKeyToken=0123456789abcdef", FALSE,
+        &eq, &acr) == S_OK && eq == TRUE && acr == ACR_EquivalentUnified);
+    CHECK(pCompareAssemblyIdentity(
+        L"Foo, Version=1.0.0.0", FALSE,
+        L"Bar, Version=1.0.0.0", FALSE,
+        &eq, &acr) == S_OK && eq == FALSE && acr == ACR_NonEquivalent);
+
+    /* M4: GetCachePath(ASM_CACHE_ZAP) while mscoree.dll is loaded (refcounted GetModuleHandleExA) */
+    HMODULE hmscoree = LoadLibraryA("mscoree.dll");
+    if (hmscoree) {
+        DWORD zcch = MAX_PATH;
+        CHECK(pGetCachePath(ASM_CACHE_ZAP, pbuf, &zcch) == S_OK);
+        CHECK(wcsstr(pbuf, L"\\assembly\\NativeImages_") != NULL);
+        FreeLibrary(hmscoree);
+    }
+
+    IAssemblyCache_Release(cache);
+}
+
+int main(int argc, char **argv)
 {
     HMODULE hfusion = LoadLibraryA("fusion.dll");
     CHECK(hfusion != NULL);
@@ -817,15 +1364,25 @@ int main(void)
     pCreateAssemblyEnum        = (void *)GetProcAddress(hfusion, "CreateAssemblyEnum");
     pCreateInstallReferenceEnum= (void *)GetProcAddress(hfusion, "CreateInstallReferenceEnum");
     pCreateApplicationContext  = (void *)GetProcAddress(hfusion, "CreateApplicationContext");
+    pCompareAssemblyIdentity   = (void *)GetProcAddress(hfusion, "CompareAssemblyIdentity");
+    pGetAssemblyIdentityFromFile = (void *)GetProcAddress(hfusion, "GetAssemblyIdentityFromFile");
 
     CHECK(pInitializeFusion && pClearDownloadCache && pCopyPDBs && pGetCachePath &&
           pCreateAssemblyNameObject && pCreateAssemblyCache && pCreateAssemblyEnum &&
-          pCreateInstallReferenceEnum && pCreateApplicationContext);
+          pCreateInstallReferenceEnum && pCreateApplicationContext &&
+          pCompareAssemblyIdentity && pGetAssemblyIdentityFromFile);
     if (fail) return 1;
+
+    if (argc > 1 && strcmp(argv[1], "--child-check-refs") == 0) {
+        int rc = run_child_check_refs();
+        FreeLibrary(hfusion);
+        return rc;
+    }
 
     test_core_and_get_cache_path();
     test_assembly_name();
     test_cache_and_enum();
+    test_review_regressions();
 
     FreeLibrary(hfusion);
     if (fail) {
