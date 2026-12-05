@@ -369,8 +369,8 @@ static WINAPI BOOL tt_SetSecurityDescriptorGroup(SD_ *sd, void *grp, BOOL def) {
 static WINAPI BOOL tt_SetSecurityDescriptorSacl(SD_ *sd, BOOL present, void *sacl, BOOL def) { if (!sd_settable(sd)) return FALSE; sd->Sacl = present ? sacl : NULL; sd->Control = (WORD)((sd->Control & ~0x30u) | (present ? 0x10 : 0) | (def ? 0x20 : 0)); return TRUE; }
 WINAPI BOOL tt_sec::tt_InitializeAcl(ACL_ *acl, DWORD len, DWORD rev)
 {
-    if (!acl || len < sizeof(ACL_) || (rev != 2 && rev != 4)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    acl->AclRevision = (BYTE)rev; acl->Sbz1 = 0; acl->AclSize = (WORD)len; acl->AceCount = 0; acl->Sbz2 = 0;
+    if (!acl || len < sizeof(ACL_) || len > 0xFFFF || (rev != 2 && rev != 4)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    acl->AclRevision = (BYTE)rev; acl->Sbz1 = 0; acl->AclSize = (WORD)(len & ~3u); acl->AceCount = 0; acl->Sbz2 = 0;
     return TRUE;
 }
 BYTE *tt_sec::acl_end(ACL_ *acl) { BYTE *p = (BYTE *)(acl + 1); for (WORD i = 0; i < acl->AceCount; i++) p += *(WORD *)(p + 2); return p; }
@@ -430,27 +430,36 @@ static WINAPI BOOL tt_DeleteAce(ACL_ *acl, DWORD i)
  * revision is raised to the one given. */
 static WINAPI BOOL tt_AddAce(ACL_ *acl, DWORD rev, DWORD start, void *list, DWORD list_len)
 {
-    if (!acl || acl->AclRevision < 2 || acl->AclRevision > 4 || rev > 4 || !list) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    BYTE *l = (BYTE *)list, *p = l;
-    WORD n = 0;
-    while (p < l + list_len) {
-        if (p + 4 > l + list_len || *(WORD *)(p + 2) < 4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!acl || acl->AclRevision < 2 || acl->AclRevision > 4 || acl->AclSize < sizeof(ACL_) || rev > 4 || !list) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    BYTE *l = (BYTE *)list, *p = l, *lend = l + list_len;
+    DWORD add = 0;
+    while (p < lend) {
+        if ((size_t)(lend - p) < 4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        WORD sz; memcpy(&sz, p + 2, 2);
+        if (sz < 4 || (size_t)sz > (size_t)(lend - p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         BYTE type = p[0];
         if ((type >= 5 && type <= 8 && rev < 4) || (type == 4 && rev < 3)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        p += *(WORD *)(p + 2); n++;
+        p += sz;
+        if (++add > 0xFFFFu - acl->AceCount) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     }
-    if (p != l + list_len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    BYTE *end = acl_end(acl);
+    if (p != lend) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    BYTE *end = (BYTE *)(acl + 1), *limit = (BYTE *)acl + acl->AclSize, *at = nullptr;
+    for (DWORD i = 0; i < acl->AceCount; i++) {
+        if (i == start) at = end;
+        if ((size_t)(limit - end) < 4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        WORD sz; memcpy(&sz, end + 2, 2);
+        if (sz < 4 || (size_t)sz > (size_t)(limit - end)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        end += sz;
+    }
+    if (!at) at = end;
     if ((size_t)(end - (BYTE *)acl) + list_len > acl->AclSize) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    BYTE *at = (BYTE *)(acl + 1);
-    for (DWORD i = 0; i < start && i < acl->AceCount; i++) at += *(WORD *)(at + 2);
     memmove(at + list_len, at, (size_t)(end - at));
     memcpy(at, list, list_len);
-    acl->AceCount = (WORD)(acl->AceCount + n);
+    acl->AceCount = (WORD)(acl->AceCount + add);
     if (acl->AclRevision < rev) acl->AclRevision = (BYTE)rev;
     return TRUE;
 }
-static WINAPI BOOL tt_IsValidAcl(const ACL_ *acl) { return acl && (acl->AclRevision == 2 || acl->AclRevision == 4); }
+static WINAPI BOOL tt_IsValidAcl(const ACL_ *acl) { return acl && acl_ok(acl); }
 /* the security of a registry key as Windows reports it for HKLM\SOFTWARE (user == false): owned by Administrators,
  * group SYSTEM, a DACL with SYSTEM and Administrators full control and Users read access; installers check these
  * (MicrosoftEdgeUpdate.exe rolled its install back when the key's owner was the user and its DACL NULL). In the
@@ -512,7 +521,7 @@ bool tt_sec::acl_ok(const ACL_ *acl)
     const BYTE *p = (const BYTE *)(acl + 1), *end = (const BYTE *)acl + acl->AclSize;
     for (WORD i = 0; i < acl->AceCount; i++) {
         if (end - p < 8) return false;
-        WORD l = *(const WORD *)(p + 2);
+        WORD l; memcpy(&l, p + 2, 2);
         if (l < 8 || (l & 3) || l > end - p) return false;
         BYTE type = p[0];
         bool object = (type >= 5 && type <= 8) || type == 0xB || type == 0xC || type == 0xF || type == 0x10;

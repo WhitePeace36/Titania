@@ -89,7 +89,7 @@ struct store {
     std::vector<sibling> sibs;
     HANDLE hkey = nullptr;                 /* SK_REG */
     std::string path; HANDLE hfile = nullptr; bool commit = false, dirty = false; int file_fmt = 0;   /* SK_FILE: 0 serialized, 1 PKCS#7 */
-    bool readonly = false, loading = false, permanent = false;
+    bool readonly = false, permanent = false;
     DWORD access = 0;                      /* CERT_ACCESS_STATE_PROP_ID bits for its contexts */
     std::vector<prop> props;               /* CertSetStoreProperty */
 };
@@ -317,7 +317,6 @@ void reg_delete_ctx(store *s, context *c);
 void file_save(store *s);
 void persist_change(store *s, context *c, bool removed)
 {
-    if (s->loading) return;
     if (s->kind == SK_REG) { if (removed) reg_delete_ctx(s, c); else reg_write_ctx(s, c); trust_changed(); }
     else if (s->kind == SK_FILE) { s->dirty = true; trust_changed(); }
 }
@@ -332,13 +331,13 @@ store *add_target(store *s)
 }
 constexpr DWORD ADD_NEW = 1, ADD_USE_EXISTING = 2, ADD_REPLACE = 3, ADD_ALWAYS = 4, ADD_REPLACE_INHERIT = 5, ADD_NEWER = 6, ADD_NEWER_INHERIT = 7;
 /* add data (with these properties) to s under the disposition; *out gets the stored context (referenced) */
-BOOL store_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWORD disp, context **out)
+BOOL store_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWORD disp, context **out, bool loading = false)
 {
     if (out) *out = nullptr;
     if (disp < ADD_NEW || disp > ADD_NEWER_INHERIT) return fail(E_INVALIDARG_);
     store *s = add_target(s0);
     if (!s) return fail(E_ACCESSDENIED_);
-    if (s->readonly && !s->loading) return fail(E_ACCESSDENIED_);
+    if (s->readonly && !loading) return fail(E_ACCESSDENIED_);
     context probe; probe.d = d; probe.magic = 0;
     context *existing = nullptr;
     {
@@ -350,7 +349,7 @@ BOOL store_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWORD d
         switch (disp) {
         case ADD_NEW: ctx_release(existing); return fail(E_EXISTS);
         case ADD_USE_EXISTING:
-            if (src_props) { copy_missing_props(existing->p, src_props); persist_change(s, existing, false); }
+            if (src_props) { copy_missing_props(existing->p, src_props); if (!loading) persist_change(s, existing, false); }
             if (out) *out = existing; else ctx_release(existing);
             return TRUE;
         case ADD_NEWER: case ADD_NEWER_INHERIT:
@@ -382,9 +381,9 @@ BOOL store_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWORD d
         c->in_store = true; c->seq = s->next_seq++;
         s->items.push_back(c);
     }
-    if (existing && disp != ADD_ALWAYS) persist_change(s, existing, true);
+    if (!loading && existing && disp != ADD_ALWAYS) persist_change(s, existing, true);
     if (existing) ctx_release(existing);
-    persist_change(s, c, false);
+    if (!loading) persist_change(s, c, false);
     if (out) *out = ctx_addref(c);
     return TRUE;
 }
@@ -526,9 +525,7 @@ void add_loaded(store *s, cdata *d, std::vector<prop> &props)
 {
     cprops *p = new cprops(); p->list = props;
     context *out = nullptr;
-    s->loading = true;
-    store_add(s, d, p, nullptr, ADD_ALWAYS, &out);
-    s->loading = false;
+    store_add(s, d, p, nullptr, ADD_ALWAYS, &out, true);
     props_release(p); data_release(d);
     ctx_release(out);
 }
@@ -673,14 +670,7 @@ bool read_unix(const std::string &path, std::vector<BYTE> &out)
 }
 bool write_unix(const std::string &path, const std::vector<BYTE> &d)
 {
-    std::string tmp = path + ".tt-tmp";
-    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) return false;
-    size_t o = 0;
-    while (o < d.size()) { ssize_t r = write(fd, d.data() + o, d.size() - o); if (r <= 0) break; o += (size_t)r; }
-    close(fd);
-    if (o != d.size()) { unlink(tmp.c_str()); return false; }
-    return rename(tmp.c_str(), path.c_str()) == 0;
+    return write_file_atomic(path, d.data(), d.size(), 0644);
 }
 typedef BOOL (WINAPI *rw_t)(HANDLE, void *, DWORD, DWORD *, void *);
 typedef DWORD (WINAPI *seek_t)(HANDLE, LONG, LONG *, DWORD);
@@ -726,9 +716,7 @@ store *host_root_store()
         std::vector<BYTE> f;
         if (!read_unix(path, f) || f.empty()) continue;
         int fmt; DWORD err;
-        s->loading = true;
         load_any(s, f, &fmt, &err);
-        s->loading = false;
         break;
     }
     /* Microsoft's own roots, which every Windows has there and no Linux CA bundle does: chains of
@@ -738,9 +726,7 @@ store *host_root_store()
     for (const char *pem : MS_WINDOWS_ROOTS) {
         std::vector<BYTE> f(pem, pem + strlen(pem));
         int fmt; DWORD err;
-        s->loading = true;
         load_any(s, f, &fmt, &err);
-        s->loading = false;
     }
     host_roots = s;
     return s;
@@ -966,9 +952,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
         const BLOB *b = (const BLOB *)para;
         if (!b) { *err = E_INVALIDARG_; return nullptr; }
         store *s = new store(); s->flags = flags;
-        s->loading = true;
         bool ok = id == 5 ? load_pkcs7(s, b->pbData, b->cbData, err) : load_serialized(s, b->pbData, b->cbData, err);
-        s->loading = false;
         if (!ok) { if (id == 6) *err = ERROR_INVALID_DATA; store_release(s); return nullptr; }
         s->readonly = flags & OPEN_READONLY;
         return s;
@@ -979,7 +963,6 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
         store *s = new store(); s->flags = flags;
         DWORD n = 0, sz = 4;
         if (!api<param_t>("crypt32", "CryptMsgGetParam")((void *)para, 11 /* CMSG_CERT_COUNT_PARAM */, 0, &n, &sz)) { *err = tt_get_last_error(); store_release(s); return nullptr; }
-        s->loading = true;
         for (DWORD i = 0; i < n; i++) {
             DWORD l = 0;
             if (!api<param_t>("crypt32", "CryptMsgGetParam")((void *)para, 12, i, nullptr, &l)) continue;
@@ -998,7 +981,6 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
                 DWORD e; std::vector<prop> none;
                 if (cdata *cd = data_from_der(CT_CRL, c.data(), l, &e)) add_loaded(s, cd, none);
             }
-        s->loading = false;
         return s;
     }
     case 3: case 7: case 8: {   /* File (HANDLE), FILENAME_A, FILENAME_W */
@@ -1026,10 +1008,8 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
             size_t dot = win.rfind('.');
             if (dot != std::string::npos && (!strcasecmp(win.c_str() + dot, ".p7c") || !strcasecmp(win.c_str() + dot, ".spc") || !strcasecmp(win.c_str() + dot, ".p7b"))) s->file_fmt = 1;
         }
-        s->loading = true;
         int fmt = s->file_fmt;
         bool ok = load_any(s, f, &fmt, err);
-        s->loading = false;
         if (!ok) { store_release(s); if (*err == E_NO_MATCH) *err = E_FILE_ERROR; return nullptr; }
         if (!f.empty()) s->file_fmt = fmt;
         s->access = s->readonly ? 0 : 1;
@@ -1400,7 +1380,7 @@ bool persists_read_only(context *c)
         store *s = x->st;
         if (!s || s == world()) continue;
         if (s->kind == SK_COLLECTION && (s->readonly || (s->flags & OPEN_READONLY))) return true;
-        if (!x->link && x->in_store && s->readonly && !s->loading && (s->kind == SK_REG || s->kind == SK_FILE)) return true;
+        if (!x->link && x->in_store && s->readonly && (s->kind == SK_REG || s->kind == SK_FILE)) return true;
     }
     return false;
 }

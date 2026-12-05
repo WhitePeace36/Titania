@@ -27,7 +27,7 @@ struct ac_out { DWORD granted; NTSTATUS_S status; int nused; DWORD used[2]; };
 static bool ace_type_applies(const BYTE *ace, const GUID *const *types, int ntypes, const BYTE **sid)
 {
     BYTE t = ace[0];
-    if (t == 5 || t == 6) {   /* ACCESS_ALLOWED/DENIED_OBJECT_ACE: mask, flags, [ObjectType], [InheritedObjectType], SID */
+    if (t == 5 || t == 6 || t == 0xC) {   /* ACCESS_ALLOWED/DENIED_OBJECT_ACE, ACCESS_DENIED_CALLBACK_OBJECT_ACE */
         DWORD of; memcpy(&of, ace + 8, 4);
         const BYTE *p = ace + 12;
         bool match = true;
@@ -39,8 +39,46 @@ static bool ace_type_applies(const BYTE *ace, const GUID *const *types, int ntyp
     *sid = ace + 8;
     return true;
 }
+/* consistent snapshot of mutable token state taken once under tk->lock for access_check */
+struct token_snap {
+    DWORD kind = 0;
+    uint32_t deny_only = 0;
+    DWORD il = 0;
+    bool priv_sec = false, priv_take_own = false;
+    sid_buf user;
+    int ngroups = 0;
+    group_def groups[MAX_GROUPS];
+    std::vector<sid_buf> restrict_sids;
+};
+static token_snap snap_token(const token *tk)
+{
+    token_snap s;
+    s.user = user_sid();
+    tt::ScopedLock l(const_cast<token *>(tk)->lock);
+    s.kind = tk->kind;
+    s.deny_only = tk->deny_only;
+    s.il = token_il(tk);
+    for (int i = 0; i < tk->nprivs; i++) {
+        if (tk->p[i].luid == 8 && (tk->p[i].attrs & 2)) s.priv_sec = true;
+        else if (tk->p[i].luid == 9 && (tk->p[i].attrs & 2)) s.priv_take_own = true;
+    }
+    s.ngroups = token_groups(tk, s.groups);
+    if (tk->nrestrict) s.restrict_sids = tk->restrict_sids;
+    return s;
+}
+static bool snap_has_sid(const token_snap &s, const void *sid, bool deny)
+{
+    if (s.kind & IMP_ANONYMOUS) {
+        sid_buf an = make_sid(5, { 7 }), wd = make_sid(1, { 0 });
+        return sid_eq(sid, an.b) || sid_eq(sid, wd.b);
+    }
+    if (sid_eq(sid, s.user.b)) return deny || !(s.deny_only & 0x80000000u);
+    for (int i = 0; i < s.ngroups; i++)
+        if (sid_eq(sid, s.groups[i].sid.b) && ((s.groups[i].attrs & 0x4 /* ENABLED */) || (deny && (s.groups[i].attrs & 0x10)))) return true;
+    return false;
+}
 /* one pass over the DACL; restricted: match the restricting SIDs instead of the user and groups */
-static DWORD dacl_pass(const ACL_ *acl, const token *tk, bool is_owner, bool restricted, const void *self, DWORD want, bool max,
+static DWORD dacl_pass(const ACL_ *acl, const token_snap &tk, bool is_owner, bool restricted, const void *self, DWORD want, bool max,
                        const GENERIC_MAPPING_ *map, const GUID *const *types, int ntypes, DWORD granted, bool *denied_out)
 {
     sid_buf ownr = make_sid(3, { 4 }) /* OWNER RIGHTS */, ps = make_sid(5, { 10 }) /* PRINCIPAL SELF */;
@@ -49,25 +87,34 @@ static DWORD dacl_pass(const ACL_ *acl, const token *tk, bool is_owner, bool res
     auto matches = [&](const BYTE *sid, bool deny) {
         if (sid_eq(sid, ownr.b)) return is_owner;
         if (self && sid_eq(sid, ps.b)) sid = (const BYTE *)self;
-        if (!restricted) return token_has_sid(tk, sid, deny);
-        for (int i = 0; i < tk->nrestrict; i++) if (sid_eq(sid, tk->restrict_sids[i].b)) return true;
+        if (!restricted) return snap_has_sid(tk, sid, deny);
+        for (const auto &rs : tk.restrict_sids) if (sid_eq(sid, rs.b)) return true;
         return false;
     };
-    for (WORD i = 0; i < acl->AceCount; i++, p += *(const WORD *)(p + 2)) {
-        if (p[1] & 0x08 /* INHERIT_ONLY_ACE */) continue;
-        BYTE t = p[0];
-        if (t != 0 && t != 1 && t != 5 && t != 6) continue;   /* audit, alarm, label, callback ACEs grant nothing */
-        const BYTE *sid;
-        if (!ace_type_applies(p, types, ntypes, &sid) || !matches(sid, t == 1 || t == 6)) continue;
-        DWORD m = map_generic(*(const DWORD *)(p + 4), map);
-        if (t == 1 || t == 6) {
-            if (!max && (m & remaining)) { *denied_out = true; return granted; }
-            denied |= m & ~granted;
-        } else {
-            granted |= m & ~denied;
-            remaining &= ~m;
-            if (!max && !remaining) break;
+    for (WORD i = 0; i < acl->AceCount; i++) {
+        WORD sz; memcpy(&sz, p + 2, 2);
+        if (!(p[1] & 0x08 /* INHERIT_ONLY_ACE */)) {
+            BYTE t = p[0];
+            /* conditional DENY ACEs (0xA/0xC) fail closed (deny); conditional ALLOW ACEs (0x9/0xB) grant nothing */
+            bool is_deny = t == 1 || t == 6 || t == 0xA || t == 0xC;
+            bool is_allow = t == 0 || t == 5;
+            if (is_deny || is_allow) {
+                const BYTE *sid;
+                if (ace_type_applies(p, types, ntypes, &sid) && matches(sid, is_deny)) {
+                    DWORD raw_m; memcpy(&raw_m, p + 4, 4);
+                    DWORD m = map_generic(raw_m, map);
+                    if (is_deny) {
+                        if (!max && (m & remaining)) { *denied_out = true; return granted; }
+                        denied |= m & ~granted;
+                    } else {
+                        granted |= m & ~denied;
+                        remaining &= ~m;
+                        if (!max && !remaining) break;
+                    }
+                }
+            }
         }
+        p += sz;
     }
     *denied_out = !max && remaining;
     return granted;
@@ -76,35 +123,39 @@ static void access_check(const SD_ *sd, const token *tk, DWORD desired, const GE
                          const GUID *const *types, int ntypes, ac_out &r)
 {
     r = { 0, 0, 0, { 0, 0 } };
+    token_snap snap = snap_token(tk);
     bool max = desired & 0x02000000;
     DWORD want = desired & ~0x02000000u, granted = 0;
     void *owner, *group, *sacl, *dacl; sd_parts(sd, &owner, &group, &sacl, &dacl);
     if (!(sd->Control & 0x10)) sacl = NULL;
-    auto priv = [&](DWORD luid) { return token_priv_enabled(const_cast<token *>(tk), luid); };
     if (want & 0x01000000 /* ACCESS_SYSTEM_SECURITY */) {
-        if (!priv(8)) { r.status = ST_PRIVILEGE_NOT_HELD_; return; }
+        if (!snap.priv_sec) { r.status = ST_PRIVILEGE_NOT_HELD_; return; }
         granted |= 0x01000000; r.used[r.nused++] = 8;
     }
-    if ((want & 0x00080000 /* WRITE_OWNER */) && priv(9 /* SeTakeOwnershipPrivilege */)) { granted |= 0x00080000; r.used[r.nused++] = 9; }
-    bool is_owner = owner && token_has_sid(tk, owner, false);
+    if ((want & 0x00080000 /* WRITE_OWNER */) && snap.priv_take_own) { granted |= 0x00080000; r.used[r.nused++] = 9; }
+    bool is_owner = owner && snap_has_sid(snap, owner, false);
     const ACL_ *acl = (sd->Control & 0x4) ? (const ACL_ *)dacl : NULL;
     if (!acl) granted |= max ? map->GenericAll | want : want;   /* no DACL: no restriction */
     else {
+        if (!acl_ok(acl)) { r.status = ST_ACCESS_DENIED_; r.nused = 0; return; }
         /* implicit owner rights, unless an OWNER RIGHTS ACE (S-1-3-4) applies; for the restricted pass
          * the owner must be one of the restricting SIDs */
         sid_buf ownr = make_sid(3, { 4 });
         bool has_ownr = false;
         const BYTE *p = (const BYTE *)(acl + 1);
-        for (WORD i = 0; i < acl->AceCount; i++, p += *(const WORD *)(p + 2))
-            if (!(p[1] & 0x08) && (p[0] == 0 || p[0] == 1) && sid_eq(p + 8, ownr.b)) has_ownr = true;
+        for (WORD i = 0; i < acl->AceCount; i++) {
+            WORD sz; memcpy(&sz, p + 2, 2);
+            if (!(p[1] & 0x08) && (p[0] == 0 || p[0] == 1 || p[0] == 0xA) && sid_eq(p + 8, ownr.b)) has_ownr = true;
+            p += sz;
+        }
         DWORD implicit = has_ownr ? 0 : 0x00060000 /* READ_CONTROL | WRITE_DAC */;
         bool denied = false;
-        DWORD g1 = dacl_pass(acl, tk, is_owner, false, self, want, max, map, types, ntypes, granted | (is_owner ? implicit : 0), &denied);
+        DWORD g1 = dacl_pass(acl, snap, is_owner, false, self, want, max, map, types, ntypes, granted | (is_owner ? implicit : 0), &denied);
         if (denied) { r.status = ST_ACCESS_DENIED_; return; }
-        if (tk->nrestrict) {
+        if (!snap.restrict_sids.empty()) {
             bool r_owner = false;
-            for (int i = 0; i < tk->nrestrict && owner; i++) if (sid_eq(owner, tk->restrict_sids[i].b)) r_owner = true;
-            DWORD g2 = dacl_pass(acl, tk, r_owner, true, self, want, max, map, types, ntypes, granted | (r_owner ? implicit : 0), &denied);
+            for (size_t i = 0; i < snap.restrict_sids.size() && owner; i++) if (sid_eq(owner, snap.restrict_sids[i].b)) r_owner = true;
+            DWORD g2 = dacl_pass(acl, snap, r_owner, true, self, want, max, map, types, ntypes, granted | (r_owner ? implicit : 0), &denied);
             if (denied) { r.status = ST_ACCESS_DENIED_; return; }
             g1 &= g2;
         }
@@ -114,12 +165,16 @@ static void access_check(const SD_ *sd, const token *tk, DWORD desired, const GE
      * (no label: medium, no write-up) */
     DWORD label = 8192, policy = 1;
     if (const ACL_ *s = (const ACL_ *)sacl) {
+        if (!acl_ok(s)) { r.status = ST_ACCESS_DENIED_; r.nused = 0; return; }
         const BYTE *p = (const BYTE *)(s + 1);
-        for (WORD i = 0; i < s->AceCount; i++, p += *(const WORD *)(p + 2))
-            if (p[0] == 0x11 && !(p[1] & 0x08) && ((const BYTE *)p)[9] >= 1) { memcpy(&policy, p + 4, 4); memcpy(&label, p + 8 + 8 + 4 * (p[9] - 1), 4); break; }
+        for (WORD i = 0; i < s->AceCount; i++) {
+            WORD sz; memcpy(&sz, p + 2, 2);
+            if (p[0] == 0x11 && !(p[1] & 0x08) && p[9] >= 1) { memcpy(&policy, p + 4, 4); memcpy(&label, p + 8 + 8 + 4 * (p[9] - 1), 4); break; }
+            p += sz;
+        }
     }
-    DWORD level = token_il(tk);   /* (review 162 M1: a level SetTokenInformation set counts; it was elevated or not) */
-    if (tk->kind & IMP_ANONYMOUS) level = 0;
+    DWORD level = snap.il;   /* (review 162 M1: a level SetTokenInformation set counts; it was elevated or not) */
+    if (snap.kind & IMP_ANONYMOUS) level = 0;
     if (label > level) {
         granted &= ~tt_mic_denied(policy, map->GenericRead, map->GenericWrite, map->GenericExecute);
     }
@@ -130,8 +185,11 @@ static void access_check(const SD_ *sd, const token *tk, DWORD desired, const GE
 static bool sd_has_owner_group(const SD_ *sd)
 {
     if (!sd || sd->Revision != 1) return false;
-    void *o, *g; sd_parts(sd, &o, &g, NULL, NULL);
-    return sid_valid(o) && sid_valid(g);
+    void *o, *g, *s, *d; sd_parts(sd, &o, &g, &s, &d);
+    if (!sid_valid(o) || !sid_valid(g)) return false;
+    if ((sd->Control & 0x4) && d && !acl_ok((const ACL_ *)d)) return false;
+    if ((sd->Control & 0x10) && s && !acl_ok((const ACL_ *)s)) return false;
+    return true;
 }
 /* the checks before the evaluation; 0 or the NTSTATUS. *tk gets the token (+ a reference). */
 static NTSTATUS_S access_check_args(const SD_ *sd, HANDLE token_h, DWORD desired, const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen, token **tk)

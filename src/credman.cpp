@@ -247,28 +247,54 @@ bool file_save(const std::string &path, const std::vector<cred_rec> &recs)
     std::string out(32 + plain.size(), '\0');
     memcpy(out.data(), "TTCR", 4);
     unsigned char *nonce = (unsigned char *)out.data() + 4, *tag = nonce + 12, *ct = tag + 16;
-    if (getrandom(nonce, 12, 0) != 12) return false;
+    if (getrandom(nonce, 12, 0) != 12) { OPENSSL_cleanse(key, sizeof key); OPENSSL_cleanse(plain.data(), plain.size()); return false; }
     EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new(); int l = 0;
     int ok = EVP_EncryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, nonce) && EVP_EncryptUpdate(c, NULL, &l, (const unsigned char *)out.data(), 4) &&
              EVP_EncryptUpdate(c, ct, &l, (const unsigned char *)plain.data(), (int)plain.size()) && EVP_EncryptFinal_ex(c, ct + l, &l) &&
              EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_GET_TAG, 16, tag);
     EVP_CIPHER_CTX_free(c);
-    memset(key, 0, sizeof key);
+    OPENSSL_cleanse(key, sizeof key);
     OPENSSL_cleanse(plain.data(), plain.size());
     if (!ok) return false;
-    std::string tmp = path + ".tmp." + std::to_string(getpid());
-    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    std::string tmp;
+    int fd = -1;
+    for (int tries = 0; tries < 16; tries++) {
+        uint64_t rnd = 0;
+        if (getrandom(&rnd, sizeof rnd, 0) != (ssize_t)sizeof rnd) return false;
+        char sfx[32]; snprintf(sfx, sizeof sfx, ".tmp.%016llx", (unsigned long long)rnd);
+        tmp = path + sfx;
+        fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) return false;
+    }
     if (fd < 0) return false;
-    bool w = write(fd, out.data(), out.size()) == (ssize_t)out.size();
+    size_t done = 0;
+    bool w = true;
+    while (done < out.size()) {
+        ssize_t r = write(fd, out.data() + done, out.size() - done);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) { w = false; break; }
+        done += (size_t)r;
+    }
     w = fsync(fd) == 0 && w;
-    close(fd);
+    if (close(fd) != 0) w = false;
     if (!w || rename(tmp.c_str(), path.c_str())) { unlink(tmp.c_str()); return false; }
     return true;
 }
 /* whole-file read-modify-write under an flock on "<file>.lock" (other Titania processes) */
 struct file_lock {
     int fd;
-    explicit file_lock(const std::string &path) { fd = open((path + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600); if (fd >= 0) flock(fd, LOCK_EX); }
+    int err = 0;
+    bool locked = false;
+    explicit file_lock(const std::string &path)
+    {
+        fd = open((path + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (fd < 0) { err = errno; return; }
+        int r;
+        do r = flock(fd, LOCK_EX); while (r < 0 && errno == EINTR);
+        if (r == 0) locked = true;
+        else err = errno;
+    }
     ~file_lock() { if (fd >= 0) close(fd); }
 };
 
@@ -293,7 +319,7 @@ std::string session_file()
     for (unsigned char ch : prefix_root()) { h ^= ch; h *= 1099511628211ull; }
     unsigned char key[32];
     if (tt_dpapi_key(key)) for (unsigned char ch : key) { h ^= ch; h *= 1099511628211ull; }
-    memset(key, 0, sizeof key);
+    OPENSSL_cleanse(key, sizeof key);
     char name[64]; snprintf(name, sizeof name, "/titania-credentials-%016llx", (unsigned long long)h);
     return dir + name;
 }
@@ -452,13 +478,18 @@ bool store_list(const std::string *key, std::vector<cred_rec> *out, DWORD *err)
 bool file_remove(const std::string &path, const std::string &key, bool *found)
 {
     file_lock fl(path);
+    if (!fl.locked) return fl.fd < 0 && fl.err == ENOENT;
     std::vector<cred_rec> v;
     if (!file_load(path, &v)) return false;
     size_t n = v.size();
-    for (size_t i = v.size(); i-- > 0;) if (key_of(v[i].type, v[i].target) == key) v.erase(v.begin() + (long)i);
-    if (v.size() == n) return true;
-    *found = true;
-    return file_save(path, v);
+    for (size_t i = v.size(); i-- > 0;) if (key_of(v[i].type, v[i].target) == key) { OPENSSL_cleanse(v[i].blob.data(), v[i].blob.size()); v.erase(v.begin() + (long)i); }
+    bool ok = true;
+    if (v.size() != n) {
+        *found = true;
+        ok = file_save(path, v);
+    }
+    for (cred_rec &x : v) OPENSSL_cleanse(x.blob.data(), x.blob.size());
+    return ok;
 }
 bool store_delete(const std::string &key, bool *found, DWORD *err)
 {
@@ -468,25 +499,55 @@ bool store_delete(const std::string &key, bool *found, DWORD *err)
     if (b == BK_SECRET) {
         std::vector<cred_rec> q;
         if (!ss_list(&key, &q)) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; }
-        if (!q.empty()) { if (!ss_delete(key)) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; } *found = true; }
+        bool had = !q.empty();
+        for (cred_rec &x : q) OPENSSL_cleanse(x.blob.data(), x.blob.size());
+        if (had) { if (!ss_delete(key)) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; } *found = true; }
     }
     if (!file_remove(session_file(), key, found) || !file_remove(persistent_file(), key, found)) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; }
     return true;
 }
 bool store_put(const cred_rec &r, DWORD *err)
 {
+    int b = choose_backend();
+    if (b == BK_UNKNOWN) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; }
     std::string key = key_of(r.type, r.target);
-    bool found;
-    if (!store_delete(key, &found, err)) return false;
     bool ok;
-    if (r.persist == CRED_PERSIST_SESSION || backend == BK_FILE) {
-        std::string path = r.persist == CRED_PERSIST_SESSION ? session_file() : persistent_file();
-        file_lock fl(path);
-        std::vector<cred_rec> v;
-        ok = file_load(path, &v);   /* (an unreadable store that stays in place is never overwritten) */
-        v.push_back(r);
-        ok = ok && file_save(path, v);
-    } else ok = ss_store(r);
+    if (r.persist == CRED_PERSIST_SESSION || b == BK_FILE) {
+        std::string dst = r.persist == CRED_PERSIST_SESSION ? session_file() : persistent_file();
+        std::string other = r.persist == CRED_PERSIST_SESSION ? persistent_file() : session_file();
+        /* replace+save atomically under one lock so a crash or concurrent reader never sees the credential vanish */
+        {
+            file_lock fl(dst);
+            std::vector<cred_rec> v;
+            ok = fl.locked && file_load(dst, &v);   /* (an unreadable store that stays in place is never overwritten) */
+            if (ok) {
+                for (size_t i = v.size(); i-- > 0;)
+                    if (key_of(v[i].type, v[i].target) == key) { OPENSSL_cleanse(v[i].blob.data(), v[i].blob.size()); v.erase(v.begin() + (long)i); }
+                v.push_back(r);
+                ok = file_save(dst, v);
+            }
+            for (cred_rec &x : v) OPENSSL_cleanse(x.blob.data(), x.blob.size());
+        }
+        if (ok) {
+            bool found = false;
+            if (!file_remove(other, key, &found)) ok = false;
+            if (ok && b == BK_SECRET) {
+                std::vector<cred_rec> q;
+                if (!ss_list(&key, &q)) ok = false;
+                else {
+                    bool had = !q.empty();
+                    for (cred_rec &x : q) OPENSSL_cleanse(x.blob.data(), x.blob.size());
+                    if (had && !ss_delete(key)) ok = false;
+                }
+            }
+        }
+    } else {
+        ok = ss_delete(key) && ss_store(r);
+        if (ok) {
+            bool found = false;
+            if (!file_remove(session_file(), key, &found) || !file_remove(persistent_file(), key, &found)) ok = false;
+        }
+    }
     if (!ok) *err = ERROR_NO_SUCH_LOGON_SESSION_;
     return ok;
 }
