@@ -22,10 +22,10 @@ struct IRtwqPlatformEvents_ : tt::IUnknown {
     virtual HRESULT WINAPI ShutdownComplete() = 0;
 };
 
-/* Windows SDK: RTWQPERIODICCALLBACK is WINAPI (stdcall on i386), whereas MFPERIODICCALLBACK
- * in mfapi.h has no calling convention attribute (cdecl on i386). The engine supports both. */
+/* Windows SDK: RTWQPERIODICCALLBACK is WINAPI (stdcall on i386), whereas MFPERIODICCALLBACK in
+ * mfapi.h omits CALLBACK under /Gd (cdecl on i386). The engine invokes periodic callbacks through
+ * an ESP-preserving trampoline on i386 so both conventions work via either entry point. */
 typedef void (WINAPI *RTWQPERIODICCALLBACK_)(tt::IUnknown *ctx);
-typedef void (CDECL *MFPERIODICCALLBACK_)(tt::IUnknown *ctx);
 
 bool tt_rtwq_started(void);
 HRESULT tt_rtwq_startup(void);
@@ -51,7 +51,6 @@ HRESULT tt_rtwq_schedule_work_item_cb(IMFAsyncCallback_ *cb, tt::IUnknown *state
 HRESULT tt_rtwq_put_waiting_work_item(HANDLE event, LONG priority, IMFAsyncResult_ *result, ULONGLONG *key);
 HRESULT tt_rtwq_cancel_work_item(ULONGLONG key);
 HRESULT tt_rtwq_add_periodic_callback(RTWQPERIODICCALLBACK_ cb, tt::IUnknown *ctx, DWORD *key);
-HRESULT tt_rtwq_add_periodic_callback_cdecl(MFPERIODICCALLBACK_ cb, tt::IUnknown *ctx, DWORD *key);
 HRESULT tt_rtwq_remove_periodic_callback(DWORD key);
 
 HRESULT tt_rtwq_join_work_queue(DWORD queue, HANDLE hFile, HANDLE *cookie);

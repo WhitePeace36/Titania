@@ -362,7 +362,7 @@ static WINAPI HRESULT tt_MFScheduleWorkItemEx(IMFAsyncResult_ *result, LONGLONG 
 static WINAPI HRESULT tt_MFScheduleWorkItem(IMFAsyncCallback_ *cb, tt::IUnknown *state, LONGLONG timeout, ULONGLONG *key) { return tt_rtwq_schedule_work_item_cb(cb, state, timeout, key); }
 static WINAPI HRESULT tt_MFPutWaitingWorkItem(HANDLE event, LONG priority, IMFAsyncResult_ *result, ULONGLONG *key) { return tt_rtwq_put_waiting_work_item(event, priority, result, key); }
 static WINAPI HRESULT tt_MFCancelWorkItem(ULONGLONG key) { return tt_rtwq_cancel_work_item(key); }
-static WINAPI HRESULT tt_MFAddPeriodicCallback(MFPERIODICCALLBACK_ cb, tt::IUnknown *ctx, DWORD *key) { return tt_rtwq_add_periodic_callback_cdecl(cb, ctx, key); }
+static WINAPI HRESULT tt_MFAddPeriodicCallback(RTWQPERIODICCALLBACK_ cb, tt::IUnknown *ctx, DWORD *key) { return tt_rtwq_add_periodic_callback(cb, ctx, key); }
 static WINAPI HRESULT tt_MFRemovePeriodicCallback(DWORD key) { return tt_rtwq_remove_periodic_callback(key); }
 static WINAPI HRESULT tt_MFGetTimerPeriodicity(DWORD *period) { if (!period) return E_POINTER; *period = 10; return S_OK; }
 
@@ -375,25 +375,27 @@ static WINAPI HRESULT tt_MFCreatePathFromURL(const WCHAR *url, WCHAR **ret_path)
     static const pcfu_t pcfu = (pcfu_t)tt_builtin_lookup("shlwapi", "PathCreateFromUrlW");
     static const alloc_t co_alloc = (alloc_t)tt_builtin_lookup("ole32", "CoTaskMemAlloc");
     if (!pcfu || !co_alloc) return E_FAIL;
-    DWORD len = 0;
     WCHAR stack_buf[512];
-    len = (DWORD)(sizeof stack_buf / sizeof stack_buf[0]);
+    DWORD len = (DWORD)(sizeof stack_buf / sizeof stack_buf[0]);
     HRESULT hr = pcfu(url, stack_buf, &len, 0);
     if (hr == E_POINTER && len > 0) {
-        std::vector<WCHAR> big(len + 1);
-        DWORD cap = len + 1;
+        if (len > 0x7FFFFFFEu / sizeof(WCHAR)) return E_OUTOFMEMORY;
+        std::vector<WCHAR> big(len);
+        DWORD cap = len;
         hr = pcfu(url, big.data(), &cap, 0);
         if (hr < 0) return hr;
-        WCHAR *out = (WCHAR *)co_alloc((cap + 1) * sizeof(WCHAR));
+        if (cap >= len) return E_FAIL;
+        WCHAR *out = (WCHAR *)co_alloc(((size_t)cap + 1) * sizeof(WCHAR));
         if (!out) return E_OUTOFMEMORY;
-        memcpy(out, big.data(), (cap + 1) * sizeof(WCHAR));
+        memcpy(out, big.data(), ((size_t)cap + 1) * sizeof(WCHAR));
         *ret_path = out;
         return S_OK;
     }
     if (hr < 0) return hr;
-    WCHAR *out = (WCHAR *)co_alloc((len + 1) * sizeof(WCHAR));
+    if (len >= sizeof stack_buf / sizeof stack_buf[0]) return E_FAIL;
+    WCHAR *out = (WCHAR *)co_alloc(((size_t)len + 1) * sizeof(WCHAR));
     if (!out) return E_OUTOFMEMORY;
-    memcpy(out, stack_buf, (len + 1) * sizeof(WCHAR));
+    memcpy(out, stack_buf, ((size_t)len + 1) * sizeof(WCHAR));
     *ret_path = out;
     return S_OK;
 }

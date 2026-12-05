@@ -675,9 +675,9 @@ static WINAPI HRESULT tt_MFCreateAudioMediaType(const WAVEFORMATEX_hdr *wfx, IMF
 
 namespace {
 struct RECT_ { LONG left, top, right, bottom; };
-struct VIDEOINFOHEADER_ { RECT_ src, dst; DWORD bitrate, error_rate; LONGLONG avg_time; BITMAPINFOHEADER_ bmi; };
+struct VIDEOINFOHEADER_ { RECT_ src, dst; DWORD bitrate, error_rate; alignas(8) LONGLONG avg_time; BITMAPINFOHEADER_ bmi; };
 struct VIDEOINFOHEADER2_ {
-    RECT_ src, dst; DWORD bitrate, error_rate; LONGLONG avg_time;
+    RECT_ src, dst; DWORD bitrate, error_rate; alignas(8) LONGLONG avg_time;
     DWORD interlace_flags, copy_protect_flags, aspect_x, aspect_y, control_flags, reserved2;
     BITMAPINFOHEADER_ bmi;
 };
@@ -795,16 +795,20 @@ static WINAPI HRESULT tt_MFCreateVideoMediaTypeFromVideoInfoHeader(const VIDEOIN
     return S_OK;
 }
 
-/* the pixel aspect ratio of a picture aspect ratio (VIDEOINFOHEADER2) at a frame size, reduced; 1:1 when unknown */
-static void par_of(DWORD ax, DWORD ay, DWORD w, DWORD h, DWORD *px, DWORD *py)
+static void reduce_ratio64(uint64_t x, uint64_t y, DWORD *ox, DWORD *oy)
 {
-    uint64_t x = (uint64_t)ax * h, y = (uint64_t)ay * w;
-    if (!x || !y) { *px = *py = 1; return; }
+    if (!x || !y) { *ox = *oy = 1; return; }
     uint64_t a = x, b = y;
     while (b) { uint64_t t = a % b; a = b; b = t; }
     x /= a; y /= a;
     while (x > 0xFFFFFFFFu || y > 0xFFFFFFFFu) { x >>= 1; y >>= 1; }
-    *px = x ? (DWORD)x : 1; *py = y ? (DWORD)y : 1;
+    *ox = x ? (DWORD)x : 1; *oy = y ? (DWORD)y : 1;
+}
+
+/* the pixel aspect ratio of a picture aspect ratio (VIDEOINFOHEADER2) at a frame size, reduced; 1:1 when unknown */
+static void par_of(DWORD ax, DWORD ay, DWORD w, DWORD h, DWORD *px, DWORD *py)
+{
+    reduce_ratio64((uint64_t)ax * h, (uint64_t)ay * w, px, py);
 }
 
 /* KS_VIDEOINFOHEADER2 has VIDEOINFOHEADER2's layout */
@@ -909,6 +913,7 @@ static WINAPI DWORD tt_MFGetUncompressedVideoFormat(const MFVIDEOFORMAT_ *f) { r
 /* ================================================================== DirectShow media types */
 
 namespace {
+TT_GUID(FORMAT_None_, 0x0f6417d6, 0xc318, 0x11d0, 0xa4, 0x3f, 0x00, 0xa0, 0xc9, 0x22, 0x31, 0x96);
 TT_GUID(FORMAT_VideoInfo_, 0x05589f80, 0xc356, 0x11ce, 0xbf, 0x01, 0x00, 0xaa, 0x00, 0x55, 0x59, 0x5a);
 TT_GUID(FORMAT_VideoInfo2_, 0xf72a76a0, 0xeb0a, 0x11d0, 0xac, 0xe4, 0x00, 0x00, 0xc0, 0xcc, 0x16, 0xba);
 TT_GUID(FORMAT_MPEGVideo_, 0x05589f82, 0xc356, 0x11ce, 0xbf, 0x01, 0x00, 0xaa, 0x00, 0x55, 0x59, 0x5a);
@@ -935,6 +940,7 @@ struct MPEG1VIDEOINFO_ { VIDEOINFOHEADER_ hdr; DWORD start_time_code, cb_sequenc
 struct MPEG2VIDEOINFO_ { VIDEOINFOHEADER2_ hdr; DWORD start_time_code, cb_sequence_header, profile, level, flags; DWORD sequence_header[1]; };
 constexpr UINT MPEG1_HEADER = offsetof(MPEG1VIDEOINFO_, sequence_header), MPEG2_HEADER = offsetof(MPEG2VIDEOINFO_, sequence_header);
 static_assert(MPEG1_HEADER == 96 && MPEG2_HEADER == 132, "MPEG1VIDEOINFO/MPEG2VIDEOINFO layouts");
+static_assert(sizeof(MPEG1VIDEOINFO_) == 104 && sizeof(MPEG2VIDEOINFO_) == 136, "MPEG1VIDEOINFO/MPEG2VIDEOINFO sizes");
 }   /* namespace */
 
 /* the sequence header must lie inside the structure the caller sized */
@@ -1018,6 +1024,11 @@ static void fill_vih_common(RECT_ *src, RECT_ *dst, DWORD *bitrate, DWORD *err_r
     bmi->biSize = sizeof(BITMAPINFOHEADER_);
     bmi->biWidth = (LONG)fs.num;
     bmi->biHeight = (LONG)fs.den;
+    if (vf && !vf->yuv) {
+        UINT stride = 0;
+        if (t->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride) >= 0 && (INT)stride > 0)
+            bmi->biHeight = (LONG)(0u - fs.den);   /* positive stride = top-down RGB DIB */
+    }
     bmi->biPlanes = 1;
     bmi->biBitCount = vf ? vf->bpp : 0;
     if (vf && !vf->yuv) {
@@ -1065,10 +1076,12 @@ static HRESULT init_am_video(AM_MEDIA_TYPE_ *am, IMFMediaType_ *t)
         total = sizeof(VIDEOINFOHEADER2_) + (uint64_t)extra;
     } else if (am->formattype == FORMAT_MPEGVideo_) {
         t->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER, &extra);
-        total = MPEG1_HEADER + (uint64_t)(extra ? extra : 1);
+        uint64_t need = MPEG1_HEADER + (uint64_t)extra;
+        total = need > sizeof(MPEG1VIDEOINFO_) ? need : sizeof(MPEG1VIDEOINFO_);
     } else if (am->formattype == FORMAT_MPEG2Video_) {
         t->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER, &extra);
-        total = MPEG2_HEADER + (uint64_t)(extra ? extra : 4);
+        uint64_t need = MPEG2_HEADER + (uint64_t)extra;
+        total = need > sizeof(MPEG2VIDEOINFO_) ? need : sizeof(MPEG2VIDEOINFO_);
     } else {
         am->formattype = null_guid;
         return S_OK;
@@ -1079,6 +1092,20 @@ static HRESULT init_am_video(AM_MEDIA_TYPE_ *am, IMFMediaType_ *t)
     memset(buf, 0, (size_t)total);
     am->format = buf;
     am->cb_format = (ULONG)total;
+
+    auto fill_vih2_extra = [&](VIDEOINFOHEADER2_ *v2) {
+        MFRatio_ fs = {}, par = { 1, 1 };
+        get_ratio(t, MF_MT_FRAME_SIZE, &fs);
+        get_ratio(t, MF_MT_PIXEL_ASPECT_RATIO, &par);
+        if (!par.num || !par.den) { par.num = 1; par.den = 1; }
+        if (fs.num && fs.den)
+            reduce_ratio64((uint64_t)fs.num * par.num, (uint64_t)fs.den * par.den, &v2->aspect_x, &v2->aspect_y);
+        else
+            reduce_ratio64(par.num, par.den, &v2->aspect_x, &v2->aspect_y);
+        UINT il = get_u32(t, MF_MT_INTERLACE_MODE);
+        if (il == INTERLACE_MIXED) v2->interlace_flags = AMINTERLACE_IsInterlaced | AMINTERLACE_DisplayModeBobOrWeave;
+        else if (il && il != INTERLACE_PROGRESSIVE) v2->interlace_flags = AMINTERLACE_IsInterlaced;
+    };
 
     if (am->formattype == FORMAT_VideoInfo_) {
         VIDEOINFOHEADER_ *v = (VIDEOINFOHEADER_ *)buf;
@@ -1091,15 +1118,7 @@ static HRESULT init_am_video(AM_MEDIA_TYPE_ *am, IMFMediaType_ *t)
     } else if (am->formattype == FORMAT_VideoInfo2_) {
         VIDEOINFOHEADER2_ *v2 = (VIDEOINFOHEADER2_ *)buf;
         fill_vih_common(&v2->src, &v2->dst, &v2->bitrate, &v2->error_rate, &v2->avg_time, &v2->bmi, am->subtype, t);
-        MFRatio_ fs = {}, par = { 1, 1 };
-        get_ratio(t, MF_MT_FRAME_SIZE, &fs);
-        get_ratio(t, MF_MT_PIXEL_ASPECT_RATIO, &par);
-        if (!par.num || !par.den) { par.num = 1; par.den = 1; }
-        v2->aspect_x = fs.num ? (DWORD)((uint64_t)fs.num * par.num) : par.num;
-        v2->aspect_y = fs.den ? (DWORD)((uint64_t)fs.den * par.den) : par.den;
-        UINT il = get_u32(t, MF_MT_INTERLACE_MODE);
-        if (il == INTERLACE_MIXED) v2->interlace_flags = AMINTERLACE_IsInterlaced | AMINTERLACE_DisplayModeBobOrWeave;
-        else if (il && il != INTERLACE_PROGRESSIVE) v2->interlace_flags = AMINTERLACE_IsInterlaced;
+        fill_vih2_extra(v2);
         if (extra) {
             HRESULT hr = t->GetBlob(MF_MT_USER_DATA, buf + sizeof(VIDEOINFOHEADER2_), extra, nullptr);
             if (hr < 0) return hr;
@@ -1117,6 +1136,7 @@ static HRESULT init_am_video(AM_MEDIA_TYPE_ *am, IMFMediaType_ *t)
     } else if (am->formattype == FORMAT_MPEG2Video_) {
         MPEG2VIDEOINFO_ *m2 = (MPEG2VIDEOINFO_ *)buf;
         fill_vih_common(&m2->hdr.src, &m2->hdr.dst, &m2->hdr.bitrate, &m2->hdr.error_rate, &m2->hdr.avg_time, &m2->hdr.bmi, am->subtype, t);
+        fill_vih2_extra(&m2->hdr);
         m2->start_time_code = get_u32(t, MF_MT_MPEG_START_TIME_CODE_);
         m2->profile = get_u32(t, MF_MT_MPEG2_PROFILE);
         m2->level = get_u32(t, MF_MT_MPEG2_LEVEL);
@@ -1189,7 +1209,7 @@ static WINAPI HRESULT tt_MFValidateMediaTypeSize(GUID format_type, BYTE *block, 
 {
     static const GUID null_guid = {};
     if (size && !block) return E_INVALIDARG;
-    if (format_type == null_guid) return size == 0 ? S_OK : MF_E_INVALIDMEDIATYPE;
+    if (format_type == null_guid || format_type == FORMAT_None_) return size == 0 ? S_OK : MF_E_INVALIDMEDIATYPE;
     if (!block) return MF_E_INVALIDMEDIATYPE;
 
     if (format_type == FORMAT_WaveFormatEx) {
@@ -1230,9 +1250,11 @@ static WINAPI HRESULT tt_MFValidateMediaTypeSize(GUID format_type, BYTE *block, 
     }
     if (format_type == FORMAT_MFVideoFormat_) {
         if (size < sizeof(MFVIDEOFORMAT_)) return MF_E_INVALIDMEDIATYPE;
-        DWORD fsz = 0;
+        DWORD fsz = 0, pal = 0;
         memcpy(&fsz, block, 4);
+        memcpy(&pal, block + offsetof(MFVIDEOFORMAT_, surface.palette_entries), 4);
         if (fsz < sizeof(MFVIDEOFORMAT_) || fsz > size) return MF_E_INVALIDMEDIATYPE;
+        if (PALETTE_OFFSET + ((uint64_t)pal + 1) * 4 > fsz) return MF_E_INVALIDMEDIATYPE;
         return S_OK;
     }
     if (format_type == FORMAT_DvInfo_) {

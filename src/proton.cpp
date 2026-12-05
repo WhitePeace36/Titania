@@ -5,7 +5,7 @@
  *   - DXVK (d3d8/9/10core/11, dxgi), VKD3D-Proton (d3d12, d3d12core), dxvk-nvapi (nvapi, nvofapi),
  *     d7vk (ddraw) are taken from <proton>/files/lib/wine/<component>/<arch>-windows;
  *   - Proton's Wine PE DLLs (<proton>/files/lib/wine/<arch>-windows, lib/vkd3d) back the vetted
- *     fallback list of loader.cpp (gdiplus before the builtin, mlang, rtworkq, libvkd3d*: OS components, never a redistributable's DLL); never wined3d;
+ *     fallback list of loader.cpp (gdiplus before the builtin, mlang, libvkd3d*: OS components, never a redistributable's DLL); never wined3d;
  *   - its metric-compatible Windows fonts (arial.ttf, times.ttf, ...) are linked into C:\windows\Fonts.
  * Search order for Proton: TITANIA_PROTON (a Proton directory), then Steam's compatibilitytools.d and
  * steamapps/common/Proton* (the most recently updated one wins). TITANIA_PROTON=0 disables the

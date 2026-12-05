@@ -978,11 +978,16 @@ public:
     HRESULT WINAPI GetParameters(DWORD *flags, DWORD *queue) override { (void)flags; (void)queue; return E_NOTIMPL; }
     HRESULT WINAPI Invoke(IMFAsyncResult_ *r) override
     {
-        tt::ScopedLock l(m_);
-        if (r) r->AddRef();
-        res_ = r;
-        done_ = true;
-        pthread_cond_broadcast(&c_);
+        IMFAsyncResult_ *prev = nullptr;
+        {
+            tt::ScopedLock l(m_);
+            if (r) r->AddRef();
+            prev = res_;
+            res_ = r;
+            done_ = true;
+            pthread_cond_broadcast(&c_);
+        }
+        if (prev) prev->Release();
         return S_OK;
     }
     IMFAsyncResult_ *wait()
@@ -1074,19 +1079,30 @@ HRESULT try_local_bytestream_handlers(IMFByteStream_ *bs, const WCHAR *url, DWOR
         }
     }
 
+    QWORD start_pos = 0;
+    bool have_pos = bs->GetCurrentPosition(&start_pos) >= 0;
+    bool tried = false;
     HRESULT hr = MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
     for (IMFActivate_ *act : matches) {
         if (hr < 0) {
+            if (tried && have_pos) bs->SetCurrentPosition(start_pos);
             IMFByteStreamHandler_ *h = nullptr;
             if (act->ActivateObject(IID_IMFByteStreamHandler, (void **)&h) >= 0 && h) {
+                tried = true;
                 SyncResolveCallback *cb = new SyncResolveCallback;
                 tt::IUnknown *cancel = nullptr;
                 HRESULT bhr = h->BeginCreateObject(bs, url, flags, props, &cancel, cb, nullptr);
                 if (bhr >= 0) {
                     IMFAsyncResult_ *res = cb->wait();
                     if (res) {
-                        hr = h->EndCreateObject(res, type, out);
+                        DWORD otype = OBJ_INVALID;
+                        tt::IUnknown *obj = nullptr;
+                        hr = h->EndCreateObject(res, &otype, &obj);
                         res->Release();
+                        if (hr >= 0) {
+                            *type = otype;
+                            *out = obj;
+                        }
                     }
                 }
                 if (cancel) cancel->Release();

@@ -113,8 +113,12 @@ void invoke_result(void *p)
 /* ================================================================== platform state & events */
 
 pthread_mutex_t platform_lock_m = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t platform_cv = PTHREAD_COND_INITIALIZER;
 int startup_count = 0;
 int platform_lock_count = 0;
+bool platform_starting_up = false;
+bool platform_shutting_down = false;
+__thread int in_platform_transition = 0;
 std::vector<IRtwqPlatformEvents_ *> platform_events;
 
 bool platform_active(void)
@@ -170,7 +174,8 @@ const GUID IID_TT_MmcssOp = { 0x6b2e91a4, 0x3c7d, 0x4f12, { 0x8e, 0x55, 0x19, 0x
 class MmcssOp final : public tt::Com<MmcssOp, tt::IUnknown> {
 public:
     DWORD task_id;
-    MmcssOp(DWORD tid) : task_id(tid) {}
+    bool is_register;
+    MmcssOp(DWORD tid, bool reg) : task_id(tid), is_register(reg) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (out && iid == IID_TT_MmcssOp) { *out = this; AddRef(); return S_OK; }
@@ -198,7 +203,7 @@ struct UserQueue {
     bool long_running = false;
     /* shared work queue identity & MMCSS metadata (protected by queues_lock) */
     bool is_shared = false;
-    WCHAR shared_class[MMCSS_CLASS_MAX] = {};
+    std::vector<WCHAR> shared_class;
     LONG shared_priority = 0;
     MmcssInfo mmcss;
 };
@@ -487,7 +492,6 @@ struct TimedItem {
     IMFAsyncResult_ *r;      /* one-shot items */
     void *tp;                /* PTP_TIMER or PTP_WAIT (nullable for wait with hEvent == NULL) */
     void *cb;                /* periodic callback pointer */
-    bool cb_stdcall;         /* true: RTWQPERIODICCALLBACK (WINAPI); false: MFPERIODICCALLBACK (cdecl) */
     tt::IUnknown *ctx;
     int refs;                /* periodic items: list + running callbacks (under timed_lock) */
 };
@@ -571,6 +575,23 @@ void fire_item(TimedItem *it, bool wait)
 WINAPI void timer_cb(void *, void *ctx, void *) { fire_item((TimedItem *)ctx, false); }
 WINAPI void wait_cb(void *, void *ctx, void *, DWORD) { fire_item((TimedItem *)ctx, true); }
 
+/* On i386, periodic callbacks may be __stdcall (CALLBACK, matching MSDN/Windows/Wine) or __cdecl
+ * (MinGW/Windows SDK mfapi.h under /Gd). Save and restore %esp across the call so both work cleanly. */
+[[gnu::noinline]] void invoke_periodic_callback(void *cb, tt::IUnknown *ctx)
+{
+#if defined(__i386__)
+    struct { void *fn; tt::IUnknown *ctx; } a = { cb, ctx };
+    __asm__ volatile("movl %%esp, %%esi\n\t"
+                     "andl $-16, %%esp\n\tsubl $12, %%esp\n\t"
+                     "pushl 4(%0)\n\t"
+                     "call *(%0)\n\t"
+                     "movl %%esi, %%esp"
+                     :: "D"(&a) : "eax", "ecx", "edx", "esi", "memory", "cc");
+#else
+    ((RTWQPERIODICCALLBACK_)cb)(ctx);
+#endif
+}
+
 WINAPI void periodic_cb(void *, void *ctx, void *)
 {
     DWORD k = (DWORD)(uintptr_t)ctx;
@@ -583,8 +604,7 @@ WINAPI void periodic_cb(void *, void *ctx, void *)
     if (!it) return;
     TimedItem *outer = periodic_running;
     periodic_running = it;
-    if (it->cb_stdcall) ((RTWQPERIODICCALLBACK_)it->cb)(it->ctx);
-    else ((MFPERIODICCALLBACK_)it->cb)(it->ctx);
+    invoke_periodic_callback(it->cb, it->ctx);
     periodic_running = outer;
     release_periodic(it);
 }
@@ -689,18 +709,35 @@ bool tt_rtwq_started(void) { return platform_active(); }
 HRESULT tt_rtwq_startup(void)
 {
     std::vector<IRtwqPlatformEvents_ *> listeners;
+    bool set_starting = false;
     {
         tt::ScopedLock l(platform_lock_m);
+        if (!in_platform_transition) {
+            while (platform_shutting_down) pthread_cond_wait(&platform_cv, &platform_lock_m);
+        }
         int prev = startup_count++;
         if (prev == 0) {
             platform_lock_count++;
+            if (!platform_starting_up) {
+                platform_starting_up = true;
+                set_starting = true;
+            }
             listeners = platform_events;
             for (auto *ev : listeners) ev->AddRef();
         }
     }
-    for (auto *ev : listeners) {
-        ev->InitializationComplete();
-        ev->Release();
+    if (!listeners.empty() || set_starting) {
+        in_platform_transition++;
+        for (auto *ev : listeners) {
+            ev->InitializationComplete();
+            ev->Release();
+        }
+        in_platform_transition--;
+        if (set_starting) {
+            tt::ScopedLock l(platform_lock_m);
+            platform_starting_up = false;
+            pthread_cond_broadcast(&platform_cv);
+        }
     }
     return S_OK;
 }
@@ -708,27 +745,45 @@ HRESULT tt_rtwq_startup(void)
 HRESULT tt_rtwq_shutdown(void)
 {
     std::vector<IRtwqPlatformEvents_ *> listeners;
+    bool set_shutting = false;
     {
         tt::ScopedLock l(platform_lock_m);
+        if (!in_platform_transition) {
+            while (platform_shutting_down || (platform_starting_up && startup_count == 1))
+                pthread_cond_wait(&platform_cv, &platform_lock_m);
+        }
         if (startup_count <= 0) return S_OK;
         if (--startup_count > 0) return S_OK;
+        platform_lock_count--;
+        if (!platform_shutting_down) {
+            platform_shutting_down = true;
+            set_shutting = true;
+        }
         listeners = platform_events;
         for (auto *ev : listeners) ev->AddRef();
     }
+    in_platform_transition++;
     for (auto *ev : listeners) ev->ShutdownStart();
-    cancel_all_timed_items();
-    {
-        tt::ScopedLock l(queues_lock);
-        platform_mmcss = {};
-        for (int i = 0; i < 8; i++) sys_mmcss[i] = {};
-    }
+    bool still_down = false;
     {
         tt::ScopedLock l(platform_lock_m);
-        platform_lock_count--;
+        still_down = (startup_count == 0);
+    }
+    if (still_down) {
+        cancel_all_timed_items();
+        tt::ScopedLock l(queues_lock);
+        platform_mmcss = {};
+        for (int i = 0; i < 8; i++) { sys_mmcss[i] = {}; sys_long_running[i] = false; }
     }
     for (auto *ev : listeners) {
         ev->ShutdownComplete();
         ev->Release();
+    }
+    in_platform_transition--;
+    if (set_shutting) {
+        tt::ScopedLock l(platform_lock_m);
+        platform_shutting_down = false;
+        pthread_cond_broadcast(&platform_cv);
     }
     return S_OK;
 }
@@ -892,7 +947,8 @@ HRESULT tt_rtwq_lock_shared_work_queue(const WCHAR *usageclass, LONG priority, D
     tt::ScopedLock l(queues_lock);
     for (UserQueue *q : user_queues) {
         if (!q->is_shared) continue;
-        if (q->shared_priority == priority && wcs_ieq(q->shared_class, usageclass)) {
+        const WCHAR *qcls = q->shared_class.empty() ? nullptr : q->shared_class.data();
+        if (q->shared_priority == priority && wcs_ieq(qcls, usageclass)) {
             q->locks++;
             if (*usageclass && taskid) *taskid = q->mmcss.task_id;
             *queue = q->id;
@@ -902,7 +958,8 @@ HRESULT tt_rtwq_lock_shared_work_queue(const WCHAR *usageclass, LONG priority, D
     UserQueue *q = new UserQueue;
     q->type = WQ_MULTITHREADED;
     q->is_shared = true;
-    copy_wstr_trunc(q->shared_class, MMCSS_CLASS_MAX, usageclass);
+    size_t ulen = tt_wcslen(usageclass);
+    q->shared_class.assign(usageclass, usageclass + ulen + 1);
     q->shared_priority = priority;
     if (*usageclass) {
         copy_wstr_trunc(q->mmcss.cls, MMCSS_CLASS_MAX, usageclass);
@@ -921,7 +978,7 @@ HRESULT tt_rtwq_schedule_work_item(IMFAsyncResult_ *result, LONGLONG timeout, UL
 {
     if (!result) return E_INVALIDARG;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
-    TimedItem *it = new TimedItem{ KEY_SCHEDULED | alloc_timed_seq(), result, nullptr, nullptr, false, nullptr, 1 };
+    TimedItem *it = new TimedItem{ KEY_SCHEDULED | alloc_timed_seq(), result, nullptr, nullptr, nullptr, 1 };
     result->AddRef();
     it->tp = tp().create_timer((void *)timer_cb, it, nullptr);
     if (!it->tp) { free_item(it); return E_OUTOFMEMORY; }
@@ -961,7 +1018,7 @@ HRESULT tt_rtwq_put_waiting_work_item(HANDLE event, LONG priority, IMFAsyncResul
     (void)priority;
     if (!result) return E_INVALIDARG;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
-    TimedItem *it = new TimedItem{ KEY_WAITING | alloc_timed_seq(), result, nullptr, nullptr, false, nullptr, 1 };
+    TimedItem *it = new TimedItem{ KEY_WAITING | alloc_timed_seq(), result, nullptr, nullptr, nullptr, 1 };
     result->AddRef();
     if (event) {
         it->tp = tp().create_wait((void *)wait_cb, it, nullptr);
@@ -988,12 +1045,12 @@ HRESULT tt_rtwq_cancel_work_item(ULONGLONG key)
     return cancel_item([](const TimedItem *it, ULONGLONG k) { return it->key == k && !(k & KEY_PERIODIC); }, key);
 }
 
-static HRESULT add_periodic_impl(void *cb, bool stdcall_cb, tt::IUnknown *ctx, DWORD *key)
+HRESULT tt_rtwq_add_periodic_callback(RTWQPERIODICCALLBACK_ cb, tt::IUnknown *ctx, DWORD *key)
 {
     if (!cb) return E_INVALIDARG;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
     DWORD seq = alloc_timed_seq();
-    TimedItem *it = new TimedItem{ KEY_PERIODIC | seq, nullptr, nullptr, cb, stdcall_cb, ctx, 1 };
+    TimedItem *it = new TimedItem{ KEY_PERIODIC | seq, nullptr, nullptr, (void *)cb, ctx, 1 };
     if (ctx) ctx->AddRef();
     it->tp = tp().create_timer((void *)periodic_cb, (void *)(uintptr_t)seq, nullptr);
     if (!it->tp) { free_item(it); return E_OUTOFMEMORY; }
@@ -1013,16 +1070,6 @@ static HRESULT add_periodic_impl(void *cb, bool stdcall_cb, tt::IUnknown *ctx, D
     return S_OK;
 }
 
-HRESULT tt_rtwq_add_periodic_callback(RTWQPERIODICCALLBACK_ cb, tt::IUnknown *ctx, DWORD *key)
-{
-    return add_periodic_impl((void *)cb, true, ctx, key);
-}
-
-HRESULT tt_rtwq_add_periodic_callback_cdecl(MFPERIODICCALLBACK_ cb, tt::IUnknown *ctx, DWORD *key)
-{
-    return add_periodic_impl((void *)cb, false, ctx, key);
-}
-
 HRESULT tt_rtwq_remove_periodic_callback(DWORD key)
 {
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
@@ -1038,9 +1085,10 @@ HRESULT tt_rtwq_join_work_queue(DWORD queue, HANDLE hFile, HANDLE *cookie)
     HANDLE tok = nullptr;
     {
         tt::ScopedLock l(aux_lock);
-        DWORD seq = next_join_seq++;
-        if (!seq) seq = next_join_seq++;
-        tok = (HANDLE)(uintptr_t)(0x4A570000u ^ seq);
+        do {
+            DWORD seq = next_join_seq++;
+            tok = (HANDLE)(uintptr_t)(0x4A570000u ^ seq);
+        } while (!tok || tok == (HANDLE)(intptr_t)-1);
         join_entries.push_back({ tok, queue, hFile });
     }
     *cookie = tok;
@@ -1086,7 +1134,7 @@ HRESULT tt_rtwq_get_work_queue_mmcss_class(DWORD queue, WCHAR *mmcss_class, DWOR
     }
     if (*length < needed) {
         *length = needed;
-        return E_NOT_SUFFICIENT_BUFFER;   /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
+        return RTWQ_E_BUFFERTOOSMALL;   /* == MF_E_BUFFERTOOSMALL (0xC00D36B1) */
     }
     memcpy(mmcss_class, tmp, needed * sizeof(WCHAR));
     *length = needed;
@@ -1120,7 +1168,7 @@ HRESULT tt_rtwq_begin_register_work_queue_with_mmcss(DWORD queue, const WCHAR *m
 {
     if (!mmcss_class || !cb) return E_INVALIDARG;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
-    DWORD tid = taskid;
+    DWORD tid = *mmcss_class ? taskid : 0;
     {
         tt::ScopedLock l(queues_lock);
         MmcssInfo *info = queue_mmcss_locked(queue, false);
@@ -1128,10 +1176,10 @@ HRESULT tt_rtwq_begin_register_work_queue_with_mmcss(DWORD queue, const WCHAR *m
         if (*mmcss_class && !tid) tid = alloc_mmcss_task_id();
         copy_wstr_trunc(info->cls, MMCSS_CLASS_MAX, mmcss_class);
         info->task_id = tid;
-        info->priority = priority;
+        info->priority = *mmcss_class ? priority : 0;
         info->registered = *mmcss_class != 0;
     }
-    MmcssOp *op = new MmcssOp(tid);
+    MmcssOp *op = new MmcssOp(tid, true);
     AsyncResult *r = new AsyncResult(op, cb, state);
     op->Release();
     r->SetStatus(S_OK);
@@ -1149,6 +1197,7 @@ HRESULT tt_rtwq_end_register_work_queue_with_mmcss(IMFAsyncResult_ *result, DWOR
     HRESULT hr = obj->QueryInterface(IID_TT_MmcssOp, (void **)&op);
     obj->Release();
     if (hr < 0 || !op) return E_INVALIDARG;
+    if (!op->is_register) { op->Release(); return E_INVALIDARG; }
     if (taskid) *taskid = op->task_id;
     op->Release();
     return result->GetStatus();
@@ -1164,7 +1213,7 @@ HRESULT tt_rtwq_begin_unregister_work_queue_with_mmcss(DWORD queue, IMFAsyncCall
         if (!info) return RTWQ_E_INVALID_WORKQUEUE;
         *info = {};
     }
-    MmcssOp *op = new MmcssOp(0);
+    MmcssOp *op = new MmcssOp(0, false);
     AsyncResult *r = new AsyncResult(op, cb, state);
     op->Release();
     r->SetStatus(S_OK);
@@ -1181,6 +1230,7 @@ HRESULT tt_rtwq_end_unregister_work_queue_with_mmcss(IMFAsyncResult_ *result)
     HRESULT hr = obj->QueryInterface(IID_TT_MmcssOp, (void **)&op);
     obj->Release();
     if (hr < 0 || !op) return E_INVALIDARG;
+    if (op->is_register) { op->Release(); return E_INVALIDARG; }
     op->Release();
     return result->GetStatus();
 }
@@ -1189,18 +1239,19 @@ HRESULT tt_rtwq_register_platform_with_mmcss(const WCHAR *mmcss_class, DWORD *ta
 {
     if (!mmcss_class || !taskid) return E_INVALIDARG;
     if (!platform_active()) return RTWQ_E_SHUTDOWN;
-    DWORD tid = *taskid;
+    DWORD tid = *mmcss_class ? *taskid : 0;
     if (*mmcss_class && !tid) tid = alloc_mmcss_task_id();
+    LONG prio = *mmcss_class ? priority : 0;
     {
         tt::ScopedLock l(queues_lock);
         copy_wstr_trunc(platform_mmcss.cls, MMCSS_CLASS_MAX, mmcss_class);
         platform_mmcss.task_id = tid;
-        platform_mmcss.priority = priority;
+        platform_mmcss.priority = prio;
         platform_mmcss.registered = *mmcss_class != 0;
         for (int i = 1; i <= 7; i++) {
             copy_wstr_trunc(sys_mmcss[i].cls, MMCSS_CLASS_MAX, mmcss_class);
             sys_mmcss[i].task_id = tid;
-            sys_mmcss[i].priority = priority;
+            sys_mmcss[i].priority = prio;
             sys_mmcss[i].registered = *mmcss_class != 0;
         }
     }
@@ -1226,9 +1277,10 @@ HRESULT tt_rtwq_set_deadline(DWORD queue_id, LONGLONG deadline, LONGLONG predead
     HANDLE h = nullptr;
     {
         tt::ScopedLock l(aux_lock);
-        DWORD seq = next_deadline_seq++;
-        if (!seq) seq = next_deadline_seq++;
-        h = (HANDLE)(uintptr_t)(0x444C0000u ^ seq);
+        do {
+            DWORD seq = next_deadline_seq++;
+            h = (HANDLE)(uintptr_t)(0x444C0000u ^ seq);
+        } while (!h || h == (HANDLE)(intptr_t)-1);
         deadline_entries.push_back({ h, queue_id, deadline, predeadline });
     }
     *request = h;
