@@ -133,33 +133,36 @@ bool font_families(const BYTE *p, size_t n, std::vector<std::u16string> &out)
     std::vector<size_t> faces;
     if (n >= 12 && !memcmp(p, "ttcf", 4)) {
         uint32_t cnt = be32(p + 8);
-        for (uint32_t i = 0; i < cnt && 12 + 4 * (size_t)i + 4 <= n; i++) faces.push_back(be32(p + 12 + 4 * i));
+        size_t max_faces = std::min<size_t>(cnt, (n - 12) / 4);
+        for (size_t i = 0; i < max_faces; i++) faces.push_back(be32(p + 12 + 4 * i));
     } else faces.push_back(0);
     bool any = false;
     for (size_t off : faces) {
-        if (off + 12 > n) continue;
+        if (off > n || n - off < 12) continue;
         uint32_t tag = be32(p + off);
         if (tag != 0x00010000 && tag != 0x4f54544f /* OTTO */ && tag != 0x74727565 /* true */) continue;
         uint16_t nt = be16(p + off + 4);
-        for (uint16_t t = 0; t < nt && off + 12 + 16 * (size_t)(t + 1) <= n; t++) {
+        size_t max_nt = std::min<size_t>(nt, (n - off - 12) / 16);
+        for (size_t t = 0; t < max_nt; t++) {
             const BYTE *e = p + off + 12 + 16 * t;
             if (memcmp(e, "name", 4)) continue;
             size_t no = be32(e + 8), nl = be32(e + 12);
-            if (no + 6 > n || no + nl > n) break;
+            if (no > n || nl > n - no || nl < 6) break;
             const BYTE *nm = p + no;
             uint16_t count = be16(nm + 2), so = be16(nm + 4);
             std::u16string best;
             int rank = -1;
-            for (uint16_t i = 0; i < count && 6 + 12 * (size_t)(i + 1) <= nl; i++) {
+            size_t max_rec = std::min<size_t>(count, (nl - 6) / 12);
+            for (size_t i = 0; i < max_rec; i++) {
                 const BYTE *r = nm + 6 + 12 * i;
                 uint16_t plat = be16(r), enc = be16(r + 2), lang = be16(r + 4), id = be16(r + 6), len = be16(r + 8), o = be16(r + 10);
-                if (id != 1 || no + so + o + (size_t)len > n) continue;
-                const BYTE *s = nm + so + o;
+                if (id != 1 || (uint64_t)so + o + len > nl) continue;
+                const BYTE *s = nm + (size_t)so + o;
                 int rk = plat == 3 && (enc == 1 || enc == 0) ? (lang == 0x409 ? 3 : 2) : plat == 1 && enc == 0 ? 1 : -1;
                 if (rk <= rank) continue;
                 std::u16string v;
-                if (plat == 3) for (uint16_t k = 0; k + 1 < len; k += 2) v += (char16_t)be16(s + k);
-                else for (uint16_t k = 0; k < len; k++) v += (char16_t)s[k];
+                if (plat == 3) for (size_t k = 0; k + 1 < len; k += 2) v += (char16_t)be16(s + k);
+                else for (size_t k = 0; k < len; k++) v += (char16_t)s[k];
                 best = v; rank = rk;
             }
             if (!best.empty()) { out.push_back(best); any = true; }
@@ -469,9 +472,10 @@ static WINAPI GpStatus tt_GdipMeasureCharacterRanges(GpGraphics *g, const WCHAR 
     REAL y0 = lh > 0 ? ly + (fmt->line_align == 1 ? (lh - total) / 2 : fmt->line_align == 2 ? lh - total : 0)
                      : ly - (fmt->line_align == 1 ? total / 2 : fmt->line_align == 2 ? total : 0);
     for (size_t r = 0; r < fmt->ranges.size(); r++) {
-        INT first = fmt->ranges[r].first, len = fmt->ranges[r].second;
-        if (len < 0) { first += len; len = -len; }
-        if (first < 0 || first + len > n) return InvalidParameter;   /* Windows: a range past the string */
+        int64_t f = fmt->ranges[r].first, l = fmt->ranges[r].second;
+        if (l < 0) { f += l; l = -l; }
+        if (f < 0 || f > (int64_t)n || l > (int64_t)n - f) return InvalidParameter;   /* Windows: a range past the string */
+        INT first = (INT)f, len = (INT)l;
         RTree t = rn_empty();
         for (size_t li = 0; li < lines.size() && len > 0; li++) {
             const Line &L = lines[li];

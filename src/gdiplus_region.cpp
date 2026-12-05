@@ -358,16 +358,31 @@ RTree transform_leaf(const RTree &t, const GpMatrix &m)
 
 RTree gp::rn_transform(const RTree &t, const GpMatrix &m)
 {
-    std::vector<const RNode *> spine;   /* the left spine, iteratively (see rasterise) */
-    const RTree *leaf = &t;
-    for (; (*leaf)->kind == RN_COMBINE; leaf = &(*leaf)->a) spine.push_back(leaf->get());
-    RTree acc = transform_leaf(*leaf, m);
-    for (size_t i = spine.size(); i-- > 0;) {
-        RNode n;
-        n.kind = RN_COMBINE; n.op = spine[i]->op; n.size = spine[i]->size; n.a = std::move(acc); n.b = rn_transform(spine[i]->b, m);
-        acc = mk(std::move(n));
+    struct Frame { const RNode *node; RTree left; bool right_started; };
+    std::vector<Frame> st;
+    const RTree *cur = &t;
+    for (;;) {
+        while ((*cur)->kind == RN_COMBINE) {
+            st.push_back({ cur->get(), nullptr, false });
+            cur = &(*cur)->a;
+        }
+        RTree res = transform_leaf(*cur, m);
+        for (;;) {
+            if (st.empty()) return res;
+            Frame &f = st.back();
+            if (!f.right_started) {
+                f.left = std::move(res);
+                f.right_started = true;
+                cur = &f.node->b;
+                break;
+            }
+            RNode n;
+            n.kind = RN_COMBINE; n.op = f.node->op; n.size = f.node->size;
+            n.a = std::move(f.left); n.b = std::move(res);
+            res = mk(std::move(n));
+            st.pop_back();
+        }
     }
-    return acc;
 }
 
 namespace {
@@ -412,22 +427,50 @@ bool combine_bounds(int op, bool ha, const GpRectF &a, bool hb, const GpRectF &b
     }
     }
 }
-/* float bounds; false: empty. The left spine iteratively (see rasterise). */
+/* float bounds; false: empty. Fully iterative post-order walk so deep trees cannot overflow the stack. */
 bool rn_bounds(const RTree &t, GpRectF *r)
 {
-    std::vector<const RNode *> spine;
-    const RNode *n = t.get();
-    for (; n->kind == RN_COMBINE; n = n->a.get()) spine.push_back(n);
-    GpRectF acc{};
-    bool has = leaf_bounds(n, &acc);
-    for (size_t i = spine.size(); i-- > 0;) {
-        GpRectF b{}, c{};
-        bool hb = spine[i]->op == CombineModeExclude ? false : rn_bounds(spine[i]->b, &b);
-        has = combine_bounds(spine[i]->op, has, acc, hb, b, &c);
-        acc = c;
+    struct Frame { int op; const RNode *right; GpRectF left; bool has_left; bool right_started; };
+    std::vector<Frame> st;
+    const RNode *cur = t.get();
+    for (;;) {
+        while (cur->kind == RN_COMBINE) {
+            st.push_back({ cur->op, cur->b.get(), {}, false, false });
+            cur = cur->a.get();
+        }
+        GpRectF res{};
+        bool has = leaf_bounds(cur, &res);
+        for (;;) {
+            if (st.empty()) {
+                if (has) *r = res;
+                return has;
+            }
+            Frame &f = st.back();
+            if (!f.right_started) {
+                f.left = res;
+                f.has_left = has;
+                f.right_started = true;
+                if (f.op == CombineModeExclude) {
+                    res = f.left;
+                    has = f.has_left;
+                    st.pop_back();
+                    continue;
+                }
+                if (f.op == CombineModeIntersect && !f.has_left) {
+                    res = {};
+                    has = false;
+                    st.pop_back();
+                    continue;
+                }
+                cur = f.right;
+                break;
+            }
+            GpRectF combined{};
+            has = combine_bounds(f.op, f.has_left, f.left, has, res, &combined);
+            res = combined;
+            st.pop_back();
+        }
     }
-    if (has) *r = acc;
-    return has;
 }
 /* true when t under m covers no pixel of win. The emptiness checks only need the first covered row: rasterise the
  * (transformed) bounds in growing row chunks and stop at the first non-empty one, instead of every row of a

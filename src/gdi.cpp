@@ -200,6 +200,7 @@ static WINAPI HGDIOBJ tt_CreatePatternBrush(HGDIOBJ hb)
     gdi_guard g;
     gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(hb, G_BITMAP));
     if (!b) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+    if (b->w <= 0 || b->h <= 0 || (uint64_t)b->w * (uint64_t)b->h > (64u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     gdi_brush *br = new_brush(3, 0, 0);
     br->pw = b->w; br->ph = b->h; br->mono = b->bpp == 1 && !b->dib;
     br->pattern.resize((size_t)b->w * b->h);
@@ -278,13 +279,15 @@ typedef void (WINAPI *LINEDDAPROC_)(int, int, LPARAM);
 static WINAPI BOOL tt_LineDDA(int x1, int y1, int x2, int y2, LINEDDAPROC_ cb, LPARAM lp)
 {
     if (!cb) return FALSE;
-    int dx = abs(x2 - x1), dy = abs(y2 - y1), sx = x1 < x2 ? 1 : -1, sy = y1 < y2 ? 1 : -1;
+    long long dx = x2 >= x1 ? (long long)x2 - x1 : (long long)x1 - x2;
+    long long dy = y2 >= y1 ? (long long)y2 - y1 : (long long)y1 - y2;
+    int sx = x1 < x2 ? 1 : -1, sy = y1 < y2 ? 1 : -1;
     if (dx >= dy) {
-        int err = 2 * dy - dx;
-        for (int i = 0; i < dx; i++) { cb(x1, y1, lp); if (err > 0 || (err == 0 && sx > 0)) { y1 += sy; err -= 2 * dx; } err += 2 * dy; x1 += sx; }
+        long long err = 2 * dy - dx;
+        for (long long i = 0; i < dx; i++) { cb(x1, y1, lp); if (err > 0 || (err == 0 && sx > 0)) { y1 += sy; err -= 2 * dx; } err += 2 * dy; x1 += sx; }
     } else {
-        int err = 2 * dx - dy;
-        for (int i = 0; i < dy; i++) { cb(x1, y1, lp); if (err > 0 || (err == 0 && sy > 0)) { x1 += sx; err -= 2 * dy; } err += 2 * dx; y1 += sy; }
+        long long err = 2 * dx - dy;
+        for (long long i = 0; i < dy; i++) { cb(x1, y1, lp); if (err > 0 || (err == 0 && sy > 0)) { x1 += sx; err -= 2 * dy; } err += 2 * dx; y1 += sy; }
     }
     return TRUE;
 }
@@ -526,11 +529,15 @@ static WINAPI HGDIOBJ tt_CreateBitmap(int w, int h, UINT planes, UINT bpp, const
     if (bits) {
         long src_stride = (long)(((long long)w * bpp + 15) / 16) * 2;   /* DDB rows are WORD aligned */
         if ((int)bpp == b) for (int y = 0; y < h; y++) memcpy(bm->top + (long)y * bm->pitch, (const uint8_t *)bits + (long)y * src_stride, (size_t)(src_stride < bm->stride ? src_stride : (long)bm->stride));
-        else {   /* 16/24 bpp source: convert */
+        else {   /* 16/24 bpp source: convert row-by-row (O(w) memory, no w*h overflow or OOM abort) */
+            uint32_t *row = (size_t)w <= SIZE_MAX / sizeof(uint32_t) ? (uint32_t *)malloc((size_t)w * sizeof(uint32_t)) : nullptr;
+            if (!row) { delete bm; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
             gdi_bitmap tmp; tmp.w = w; tmp.h = h; tmp.bpp = (int)bpp; tmp.top = (uint8_t *)bits; tmp.pitch = src_stride;
-            std::vector<uint32_t> px((size_t)w * h);
-            bitmap_to32(&tmp, 0, 0, w, h, px.data(), w);
-            bitmap_from32(bm, 0, 0, w, h, px.data(), w);
+            for (int y = 0; y < h; y++) {
+                bitmap_to32(&tmp, 0, y, w, 1, row, w);
+                bitmap_from32(bm, 0, y, w, 1, row, w);
+            }
+            free(row);
             tmp.top = nullptr;
         }
     }
@@ -735,16 +742,28 @@ static WINAPI HGDIOBJ tt_CreateDIBitmap(HDC hdc, const BIH *bih, DWORD init, con
         else return nullptr;
     }
     if ((init & 4 /* CBM_INIT */) && bits && bi) {
-        gdi_guard g;
-        gdi_bitmap view;
-        gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(hb, G_BITMAP));
-        if (b && b != default_bitmap && dib_view(bi, usage, gdi_get_dc(hdc), bits, &view)) {
-            int cw = std::min(view.w, b->w), ch = std::min(view.h, b->h);
-            std::vector<uint32_t> px((size_t)cw * ch);
-            bitmap_to32(&view, 0, 0, cw, ch, px.data(), cw);
-            bitmap_from32(b, 0, 0, cw, ch, px.data(), cw);
+        bool oom = false;
+        {
+            gdi_guard g;
+            gdi_bitmap view;
+            gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(hb, G_BITMAP));
+            if (b && b != default_bitmap && dib_view(bi, usage, gdi_get_dc(hdc), bits, &view)) {
+                int cw = std::min(view.w, b->w), ch = std::min(view.h, b->h);
+                if (cw > 0 && ch > 0) {
+                    uint32_t *row = (size_t)cw <= SIZE_MAX / sizeof(uint32_t) ? (uint32_t *)malloc((size_t)cw * sizeof(uint32_t)) : nullptr;
+                    if (!row) oom = true;
+                    else {
+                        for (int y = 0; y < ch; y++) {
+                            bitmap_to32(&view, 0, y, cw, 1, row, cw);
+                            bitmap_from32(b, 0, y, cw, 1, row, cw);
+                        }
+                        free(row);
+                    }
+                }
+            }
+            view.top = nullptr;
         }
-        view.top = nullptr;
+        if (oom) { tt_DeleteObject(hb); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     }
     return hb;
 }
@@ -879,6 +898,7 @@ WINAPI HGDIOBJ tt_gdi::tt_CreateDIBPatternBrushPt(const void *packed, UINT usage
     gdi_guard g;
     dib_info d;
     if (usage > 1 || !dib_parse((const BIH *)packed, usage, nullptr, false, &d)) return nullptr;
+    if (d.w <= 0 || d.h == 0 || (uint64_t)d.w * (uint64_t)(d.h < 0 ? -(int64_t)d.h : (int64_t)d.h) > (64u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     gdi_bitmap view; dib_to_view(d, (const uint8_t *)packed + d.info_size, &view);
     gdi_brush *br = new_brush(5, 0, 0);
     br->pw = view.w; br->ph = view.h;

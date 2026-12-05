@@ -505,8 +505,19 @@ static WINAPI BOOL tt_RoundRect(HDC h, int l, int t, int r, int b, int ew, int e
     if (!dc) return FALSE;
     if (dc->mf) { tt_mf_roundrect(dc, l, t, r, b, ew, eh); return TRUE; }
     normalize(dc, &l, &t, &r, &b, recording(dc));
-    double rx = std::min(abs(ew), r - l) / 2.0, ry = std::min(abs(eh), b - t) / 2.0;
-    if (rx < 1 || ry < 1) return tt_Rectangle(h, l, t, r + 1, b + 1);
+    int64_t aew = ew < 0 ? -(int64_t)ew : (int64_t)ew;
+    int64_t aeh = eh < 0 ? -(int64_t)eh : (int64_t)eh;
+    double rx = (double)std::min<int64_t>(aew, (int64_t)r - l) / 2.0;
+    double ry = (double)std::min<int64_t>(aeh, (int64_t)b - t) / 2.0;
+    if (rx < 1 || ry < 1) {
+        if (recording(dc)) return emit(dc, { rect_figure(dc, l, t, r, b) }, true);
+        figure f = rect_figure(dc, l, t, r, b);
+        painter pt(dc);
+        if (!pt.ok) return TRUE;
+        fill(dc, pt, { f }, false);
+        stroke(dc, pt, { f });
+        return TRUE;
+    }
     figure f; f.closed = true;
     /* four quarter ellipses, counter-clockwise from the top right */
     ellipse_points(dc, r - 2 * rx, t, r, t + 2 * ry, 0, M_PI / 2, f.x, f.y);
@@ -523,16 +534,17 @@ static BOOL arc_shape(HDC h, int l, int t, int r, int b, int xs, int ys, int xe,
     if (dc->mf && kind < 3) { tt_mf_arc(dc, kind == 0 ? MF_ARC : kind == 1 ? MF_CHORD : MF_PIE, l, t, r, b, xs, ys, xe, ye); return TRUE; }
     if (l > r) std::swap(l, r);
     if (t > b) std::swap(t, b);
-    if (!recording(dc)) { r--; b--; }
-    double a0 = radial_angle(l, t, r, b, xs, ys), a1 = radial_angle(l, t, r, b, xe, ye);
+    double dl = l, dt = t, dr = r, db = b;
+    if (!recording(dc)) { dr -= 1; db -= 1; }
+    double a0 = radial_angle(dl, dt, dr, db, xs, ys), a1 = radial_angle(dl, dt, dr, db, xe, ye);
     double sw = sweep_of(dc, a0, a1);
     figure f;
     if (kind == 3) { double x, y; dev(dc, dc->s.cur_x, dc->s.cur_y, &x, &y); f.x.push_back(x); f.y.push_back(y); }
-    ellipse_points(dc, l, t, r, b, a0, sw, f.x, f.y);
-    if (kind == 2) { double x, y; dev(dc, (l + r) / 2.0, (t + b) / 2.0, &x, &y); f.x.push_back(x); f.y.push_back(y); }
+    ellipse_points(dc, dl, dt, dr, db, a0, sw, f.x, f.y);
+    if (kind == 2) { double x, y; dev(dc, (dl + dr) / 2.0, (dt + db) / 2.0, &x, &y); f.x.push_back(x); f.y.push_back(y); }
     f.closed = kind == 1 || kind == 2;
     if (kind == 3) {
-        double cx = (l + r) / 2.0, cy = (t + b) / 2.0, rx = (r - l) / 2.0, ry = (b - t) / 2.0, ae = a0 + sw;
+        double cx = (dl + dr) / 2.0, cy = (dt + db) / 2.0, rx = (dr - dl) / 2.0, ry = (db - dt) / 2.0, ae = a0 + sw;
         dc->s.cur_x = cx + rx * cos(ae); dc->s.cur_y = cy - ry * sin(ae);
     }
     return emit(dc, { f }, kind == 1 || kind == 2);
