@@ -1744,8 +1744,171 @@ static WINAPI HRESULT tt_MFRequireProtectedEnvironment(IMFPresentationDescriptor
     return S_FALSE;
 }
 
+/* ---- device source enumeration (MFEnumDeviceSources / MFCreateDeviceSource) */
+
+struct IMMDevice_mf;
+struct IMMDeviceCollection_mf;
+struct IPropertyStore_mf : tt::IUnknown {
+    virtual HRESULT WINAPI GetCount(DWORD *n) = 0;
+    virtual HRESULT WINAPI GetAt(DWORD i, PROPERTYKEY *key) = 0;
+    virtual HRESULT WINAPI GetValue(const PROPERTYKEY &key, PROPVARIANT *v) = 0;
+    virtual HRESULT WINAPI SetValue(const PROPERTYKEY &key, const PROPVARIANT &v) = 0;
+    virtual HRESULT WINAPI Commit() = 0;
+};
+struct IMMDevice_mf : tt::IUnknown {
+    virtual HRESULT WINAPI Activate(const GUID &iid, DWORD ctx, PROPVARIANT *params, void **out) = 0;
+    virtual HRESULT WINAPI OpenPropertyStore(DWORD access, IPropertyStore_mf **out) = 0;
+    virtual HRESULT WINAPI GetId(LPWSTR *id) = 0;
+    virtual HRESULT WINAPI GetState(DWORD *state) = 0;
+};
+struct IMMDeviceCollection_mf : tt::IUnknown {
+    virtual HRESULT WINAPI GetCount(UINT *n) = 0;
+    virtual HRESULT WINAPI Item(UINT i, IMMDevice_mf **out) = 0;
+};
+struct IMMDeviceEnumerator_mf : tt::IUnknown {
+    virtual HRESULT WINAPI EnumAudioEndpoints(int flow, DWORD mask, IMMDeviceCollection_mf **out) = 0;
+    virtual HRESULT WINAPI GetDefaultAudioEndpoint(int flow, int role, IMMDevice_mf **out) = 0;
+    virtual HRESULT WINAPI GetDevice(LPCWSTR id, IMMDevice_mf **out) = 0;
+    virtual HRESULT WINAPI RegisterEndpointNotificationCallback(tt::IUnknown *cb) = 0;
+    virtual HRESULT WINAPI UnregisterEndpointNotificationCallback(tt::IUnknown *cb) = 0;
+};
+struct IClassFactory_mf : tt::IUnknown {
+    virtual HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI LockServer(BOOL lock) = 0;
+};
+
+namespace {
+TT_GUID(CLSID_MMDeviceEnumerator_mf, 0xBCDE0395, 0xE52F, 0x467C, 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E);
+TT_GUID(IID_IMMDeviceEnumerator_mf, 0xA95664D2, 0x9614, 0x4F35, 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6);
+TT_GUID(FMTID_Device_mf, 0xA45C254E, 0xDF1C, 0x4EFD, 0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0);
+TT_GUID(MF_DEVSOURCE_ATTR_FRIENDLY_NAME, 0x60D0E559, 0x52F8, 0x4FA2, 0xBB, 0xCE, 0xAC, 0xDB, 0x34, 0xA8, 0xEC, 0x01);
+TT_GUID(MF_DEVSOURCE_ATTR_SOURCE_TYPE, 0xC60AC5FE, 0x252A, 0x478F, 0xA0, 0xEF, 0xBC, 0x8F, 0xA5, 0xF7, 0xCA, 0xD3);
+TT_GUID(MF_DEVSOURCE_ATTR_AUDCAP_GUID, 0x14DD9A1C, 0x7CFF, 0x41BE, 0xB1, 0xB9, 0xBA, 0x1A, 0xC6, 0xEC, 0xB5, 0x71);
+TT_GUID(MF_DEVSOURCE_ATTR_VIDCAP_GUID, 0x8AC3587A, 0x4AE7, 0x42D8, 0x99, 0xE0, 0x0A, 0x60, 0x13, 0xEE, 0xF9, 0x0F);
+TT_GUID(MF_DEVSOURCE_ATTR_AUDCAP_ENDPOINT_ID, 0x30DA9258, 0xFEB9, 0x47A7, 0xA4, 0x53, 0x76, 0x3A, 0x7A, 0x8E, 0x1C, 0x5F);
+TT_GUID(MF_DEVSOURCE_ATTR_AUDCAP_ROLE, 0xBC9D118E, 0x8C67, 0x4A18, 0x85, 0xD4, 0x12, 0xD3, 0x00, 0x40, 0x05, 0x52);
+TT_GUID(MF_DEVSOURCE_ATTR_AUDCAP_SYMLINK, 0x98D24B5E, 0x5930, 0x4614, 0xB5, 0xA1, 0xF6, 0x00, 0xF9, 0x35, 0x5A, 0x78);
+
+class DeviceSourceActivate final : public Attributes<DeviceSourceActivate, IMFActivate_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IMFActivate, &IID_IMFAttributes });
+    }
+    HRESULT WINAPI ActivateObject(const GUID &iid, void **out) override
+    {
+        (void)iid;
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI ShutdownObject() override { return S_OK; }
+    HRESULT WINAPI DetachObject() override { return S_OK; }
+};
+}   /* namespace */
+
+static WINAPI HRESULT tt_MFCreateDeviceSource(IMFAttributes_ *attrs, IMFMediaSource_ **source)
+{
+    if (!attrs || !source) return E_INVALIDARG;
+    *source = nullptr;
+    GUID type = {};
+    HRESULT hr = attrs->GetGUID(MF_DEVSOURCE_ATTR_SOURCE_TYPE, &type);
+    if (hr < 0) return hr;
+    if (!guid_eq(type, MF_DEVSOURCE_ATTR_AUDCAP_GUID) && !guid_eq(type, MF_DEVSOURCE_ATTR_VIDCAP_GUID))
+        return E_INVALIDARG;
+    return E_NOTFOUND;
+}
+
+static WINAPI HRESULT tt_MFEnumDeviceSources(IMFAttributes_ *attrs, IMFActivate_ ***sources, UINT *count)
+{
+    if (!attrs || !sources || !count) return E_INVALIDARG;
+    GUID type = {};
+    HRESULT hr = attrs->GetGUID(MF_DEVSOURCE_ATTR_SOURCE_TYPE, &type);
+    if (hr < 0) return hr;
+
+    if (guid_eq(type, MF_DEVSOURCE_ATTR_VIDCAP_GUID)) {
+        *sources = nullptr;
+        *count = 0;
+        return S_OK;
+    }
+    if (!guid_eq(type, MF_DEVSOURCE_ATTR_AUDCAP_GUID)) return E_INVALIDARG;
+
+    /* Enumerate active capture endpoints via mmdevapi so MF matches WASAPI 1:1. */
+    typedef HRESULT (WINAPI *gco_t)(const GUID *, const GUID *, void **);
+    typedef void (WINAPI *cotaskfree_t)(void *);
+    static const gco_t mm_gco = (gco_t)tt_builtin_lookup("mmdevapi", "DllGetClassObject");
+    static const cotaskfree_t co_free_fn = (cotaskfree_t)tt_builtin_lookup("ole32", "CoTaskMemFree");
+
+    *sources = nullptr;
+    *count = 0;
+    if (!mm_gco) return S_OK;
+
+    IClassFactory_mf *cf = nullptr;
+    hr = mm_gco(&CLSID_MMDeviceEnumerator_mf, &IID_IClassFactory, (void **)&cf);
+    if (hr < 0 || !cf) return S_OK;
+    IMMDeviceEnumerator_mf *devenum = nullptr;
+    hr = cf->CreateInstance(nullptr, IID_IMMDeviceEnumerator_mf, (void **)&devenum);
+    cf->Release();
+    if (hr < 0 || !devenum) return S_OK;
+
+    UINT role = 0;
+    bool has_role = attrs->GetUINT32(MF_DEVSOURCE_ATTR_AUDCAP_ROLE, &role) >= 0;
+    std::vector<IMMDevice_mf *> devs;
+    if (has_role) {
+        IMMDevice_mf *d = nullptr;
+        if (devenum->GetDefaultAudioEndpoint(1 /* eCapture */, (int)role, &d) >= 0 && d) devs.push_back(d);
+    } else {
+        IMMDeviceCollection_mf *col = nullptr;
+        if (devenum->EnumAudioEndpoints(1 /* eCapture */, 1 /* DEVICE_STATE_ACTIVE */, &col) >= 0 && col) {
+            UINT n = 0;
+            col->GetCount(&n);
+            for (UINT i = 0; i < n; i++) {
+                IMMDevice_mf *d = nullptr;
+                if (col->Item(i, &d) >= 0 && d) devs.push_back(d);
+            }
+            col->Release();
+        }
+    }
+    devenum->Release();
+
+    if (devs.empty()) return S_OK;
+    IMFActivate_ **arr = (IMFActivate_ **)co_alloc(devs.size() * sizeof(IMFActivate_ *));
+    if (!arr) { for (auto *d : devs) d->Release(); return E_OUTOFMEMORY; }
+
+    UINT out_n = 0;
+    const PROPERTYKEY pkey_friendly = { FMTID_Device_mf, 14 };
+    for (IMMDevice_mf *d : devs) {
+        DeviceSourceActivate *act = new DeviceSourceActivate();
+        act->SetGUID(MF_DEVSOURCE_ATTR_SOURCE_TYPE, MF_DEVSOURCE_ATTR_AUDCAP_GUID);
+        if (has_role) act->SetUINT32(MF_DEVSOURCE_ATTR_AUDCAP_ROLE, role);
+        WCHAR *id = nullptr;
+        if (d->GetId(&id) >= 0 && id) {
+            act->SetString(MF_DEVSOURCE_ATTR_AUDCAP_ENDPOINT_ID, id);
+            std::u16string sym = u"\\\\?\\SWD#MMDEVAPI#";
+            sym.append((const char16_t *)id, tt_wcslen(id));
+            sym.append(u"#{2eef81be-33fa-4800-9670-1cd474972c3f}");
+            act->SetString(MF_DEVSOURCE_ATTR_AUDCAP_SYMLINK, (const WCHAR *)sym.c_str());
+            co_free_fn(id);
+        }
+        IPropertyStore_mf *ps = nullptr;
+        if (d->OpenPropertyStore(0 /* STGM_READ */, &ps) >= 0 && ps) {
+            PROPVARIANT pv = {};
+            if (ps->GetValue(pkey_friendly, &pv) >= 0) {
+                if (pv.vt == VT_LPWSTR && pv.pwszVal) act->SetString(MF_DEVSOURCE_ATTR_FRIENDLY_NAME, pv.pwszVal);
+                prop_clear(&pv);
+            }
+            ps->Release();
+        }
+        d->Release();
+        arr[out_n++] = act;
+    }
+    *sources = arr;
+    *count = out_n;
+    return S_OK;
+}
+
 TT_EXPORTS("mf", mf_session,
     TT_X(MFCreateTopology), TT_X(MFCreateTopologyNode), TT_X(MFCreateTopoLoader), TT_X(MFGetTopoNodeCurrentType),
     TT_X(MFCreatePresentationClock), TT_X(MFCreateMediaSession), TT_X(MFGetService), TT_X(MFShutdownObject),
-    TT_X(MFRequireProtectedEnvironment))
+    TT_X(MFRequireProtectedEnvironment), TT_X(MFEnumDeviceSources), TT_X(MFCreateDeviceSource))
 TT_EXPORTS("mfplat", mfplat_clock, TT_X(MFCreateSystemTimeSource), TT_X(MFGetSystemTime))

@@ -8,6 +8,7 @@
  * queues serialise their items on it (see "work queues allocated by the application").
  */
 #include "mf.h"
+#include "istream.h"
 #include <pthread.h>
 #include <math.h>
 #include <deque>
@@ -1241,6 +1242,267 @@ static WINAPI HRESULT tt_MFCreateLegacyMediaBufferOnMFMediaBuffer(IMFSample_ *sa
     return S_OK;
 }
 
+namespace {
+/* IMFMediaBuffer slice over [offset, offset + len) of an existing IMFMediaBuffer */
+class BufferWrapper final : public tt::Com<BufferWrapper, IMFMediaBuffer_> {
+    IMFMediaBuffer_ *inner_;
+    DWORD offset_, max_, cur_;
+public:
+    BufferWrapper(IMFMediaBuffer_ *b, DWORD off, DWORD len) : inner_(b), offset_(off), max_(len), cur_(len) { b->AddRef(); }
+    ~BufferWrapper() { inner_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaBuffer }); }
+    HRESULT WINAPI Lock(BYTE **data, DWORD *max, DWORD *cur) override
+    {
+        if (!data) return E_POINTER;
+        BYTE *base = nullptr;
+        DWORD imax = 0, icur = 0;
+        HRESULT hr = inner_->Lock(&base, &imax, &icur);
+        if (hr < 0) return hr;
+        if (offset_ > imax || max_ > imax - offset_) { inner_->Unlock(); return E_INVALIDARG; }
+        *data = base + offset_;
+        if (max) *max = max_;
+        if (cur) *cur = cur_;
+        return S_OK;
+    }
+    HRESULT WINAPI Unlock() override { return inner_->Unlock(); }
+    HRESULT WINAPI GetCurrentLength(DWORD *len) override { if (!len) return E_POINTER; *len = cur_; return S_OK; }
+    HRESULT WINAPI SetCurrentLength(DWORD len) override { if (len > max_) return E_INVALIDARG; cur_ = len; return S_OK; }
+    HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!len) return E_POINTER; *len = max_; return S_OK; }
+};
+
+constexpr uint32_t MF_ATTR_STREAM_MAGIC = 0x41464D54u;   /* "TMFA" */
+constexpr DWORD MF_ATTR_SER_UNKNOWN_BYREF = 1u;
+constexpr uint32_t MF_ATTR_SER_MAX_ITEMS = 65536u;
+constexpr uint32_t MF_ATTR_SER_MAX_BYTES = 64u * 1024u * 1024u;
+
+HRESULT stm_write_all(IStream_ *s, const void *buf, ULONG cb)
+{
+    const BYTE *p = (const BYTE *)buf;
+    while (cb > 0) {
+        ULONG wr = 0;
+        HRESULT hr = s->Write(p, cb, &wr);
+        if (hr < 0) return hr;
+        if (!wr) return E_FAIL;
+        p += wr; cb -= wr;
+    }
+    return S_OK;
+}
+HRESULT stm_read_all(IStream_ *s, void *buf, ULONG cb)
+{
+    BYTE *p = (BYTE *)buf;
+    while (cb > 0) {
+        ULONG rd = 0;
+        HRESULT hr = s->Read(p, cb, &rd);
+        if (hr < 0) return hr;
+        if (!rd) return E_FAIL;
+        p += rd; cb -= rd;
+    }
+    return S_OK;
+}
+}   /* namespace */
+
+static WINAPI HRESULT tt_MFCreateMediaBufferWrapper(IMFMediaBuffer_ *buf, DWORD offset, DWORD len, IMFMediaBuffer_ **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!buf) return E_POINTER;
+    DWORD max = 0;
+    HRESULT hr = buf->GetMaxLength(&max);
+    if (hr < 0) return hr;
+    if (offset > max || len > max - offset) return E_INVALIDARG;
+    *out = new BufferWrapper(buf, offset, len);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MFSerializeAttributesToStream(IMFAttributes_ *attr, DWORD options, IStream_ *stm)
+{
+    if (!attr || !stm) return E_POINTER;
+    if (options & ~MF_ATTR_SER_UNKNOWN_BYREF) return E_INVALIDARG;
+    typedef HRESULT (WINAPI *pvc_t)(PROPVARIANT *);
+    static const pvc_t pv_clear = (pvc_t)tt_builtin_lookup("ole32", "PropVariantClear");
+
+    HRESULT hr = attr->LockStore();
+    if (hr < 0) return hr;
+    UINT total = 0;
+    hr = attr->GetCount(&total);
+    if (hr < 0) { attr->UnlockStore(); return hr; }
+
+    struct SerItem { GUID key; uint32_t vt; std::vector<BYTE> data; };
+    std::vector<SerItem> items;
+    items.reserve(total);
+    for (UINT i = 0; i < total && hr >= 0; i++) {
+        GUID key = {};
+        PROPVARIANT pv = {};
+        hr = attr->GetItemByIndex(i, &key, &pv);
+        if (hr < 0) break;
+        SerItem it;
+        it.key = key;
+        it.vt = pv.vt;
+        bool keep = true;
+        switch (pv.vt) {
+        case VT_UI4:
+            it.data.resize(4);
+            memcpy(it.data.data(), &pv.ulVal, 4);
+            break;
+        case VT_UI8:
+            it.data.resize(8);
+            memcpy(it.data.data(), &pv.uhVal, 8);
+            break;
+        case VT_R8:
+            it.data.resize(8);
+            memcpy(it.data.data(), &pv.dblVal, 8);
+            break;
+        case VT_CLSID:
+            if (!pv.puuid) { keep = false; break; }
+            it.data.resize(16);
+            memcpy(it.data.data(), pv.puuid, 16);
+            break;
+        case VT_LPWSTR: {
+            const WCHAR *ws = pv.pwszVal ? pv.pwszVal : (const WCHAR *)u"";
+            uint32_t cb = (uint32_t)((tt_wcslen(ws) + 1) * sizeof(WCHAR));
+            it.data.resize(4 + cb);
+            memcpy(it.data.data(), &cb, 4);
+            memcpy(it.data.data() + 4, ws, cb);
+            break;
+        }
+        case VT_VECTOR | VT_UI1: {
+            uint32_t cb = pv.blob.cbSize;
+            it.data.resize(4 + cb);
+            memcpy(it.data.data(), &cb, 4);
+            if (cb && pv.blob.pBlobData) memcpy(it.data.data() + 4, pv.blob.pBlobData, cb);
+            break;
+        }
+        case VT_UNKNOWN:
+            if ((options & MF_ATTR_SER_UNKNOWN_BYREF) && pv.punkVal) {
+                ((tt::IUnknown *)pv.punkVal)->AddRef();
+                uint64_t ptr_val = (uint64_t)(uintptr_t)pv.punkVal;
+                it.data.resize(8);
+                memcpy(it.data.data(), &ptr_val, 8);
+            } else {
+                keep = false;
+            }
+            break;
+        default:
+            keep = false;
+            break;
+        }
+        pv_clear(&pv);
+        if (keep) items.push_back(std::move(it));
+    }
+    attr->UnlockStore();
+    if (hr < 0) {
+        for (const auto &it : items) if (it.vt == VT_UNKNOWN && it.data.size() == 8) {
+            uint64_t ptr_val = 0; memcpy(&ptr_val, it.data.data(), 8);
+            if (ptr_val) ((tt::IUnknown *)(uintptr_t)ptr_val)->Release();
+        }
+        return hr;
+    }
+
+    uint32_t hdr[2] = { MF_ATTR_STREAM_MAGIC, (uint32_t)items.size() };
+    hr = stm_write_all(stm, hdr, sizeof hdr);
+    for (size_t i = 0; i < items.size() && hr >= 0; i++) {
+        const auto &it = items[i];
+        hr = stm_write_all(stm, &it.key, sizeof(GUID));
+        if (hr >= 0) hr = stm_write_all(stm, &it.vt, sizeof(it.vt));
+        if (hr >= 0 && !it.data.empty()) hr = stm_write_all(stm, it.data.data(), (ULONG)it.data.size());
+    }
+    if (hr < 0) {
+        for (const auto &it : items) if (it.vt == VT_UNKNOWN && it.data.size() == 8) {
+            uint64_t ptr_val = 0; memcpy(&ptr_val, it.data.data(), 8);
+            if (ptr_val) ((tt::IUnknown *)(uintptr_t)ptr_val)->Release();
+        }
+    }
+    return hr;
+}
+
+static WINAPI HRESULT tt_MFDeserializeAttributesFromStream(IMFAttributes_ *attr, DWORD options, IStream_ *stm)
+{
+    if (!attr || !stm) return E_POINTER;
+    if (options & ~MF_ATTR_SER_UNKNOWN_BYREF) return E_INVALIDARG;
+
+    uint32_t hdr[2] = {};
+    HRESULT hr = stm_read_all(stm, hdr, sizeof hdr);
+    if (hr < 0) return hr;
+    if (hdr[0] != MF_ATTR_STREAM_MAGIC || hdr[1] > MF_ATTR_SER_MAX_ITEMS) return E_FAIL;
+
+    hr = attr->LockStore();
+    if (hr < 0) return hr;
+    attr->DeleteAllItems();
+    for (uint32_t i = 0; i < hdr[1] && hr >= 0; i++) {
+        GUID key = {};
+        uint32_t vt = 0;
+        hr = stm_read_all(stm, &key, sizeof key);
+        if (hr < 0) break;
+        hr = stm_read_all(stm, &vt, sizeof vt);
+        if (hr < 0) break;
+        switch (vt) {
+        case VT_UI4: {
+            UINT v = 0;
+            hr = stm_read_all(stm, &v, 4);
+            if (hr >= 0) hr = attr->SetUINT32(key, v);
+            break;
+        }
+        case VT_UI8: {
+            ULONGLONG v = 0;
+            hr = stm_read_all(stm, &v, 8);
+            if (hr >= 0) hr = attr->SetUINT64(key, v);
+            break;
+        }
+        case VT_R8: {
+            double v = 0;
+            hr = stm_read_all(stm, &v, 8);
+            if (hr >= 0) hr = attr->SetDouble(key, v);
+            break;
+        }
+        case VT_CLSID: {
+            GUID g = {};
+            hr = stm_read_all(stm, &g, 16);
+            if (hr >= 0) hr = attr->SetGUID(key, g);
+            break;
+        }
+        case VT_LPWSTR: {
+            uint32_t cb = 0;
+            hr = stm_read_all(stm, &cb, 4);
+            if (hr < 0) break;
+            if (cb < 2 || (cb & 1) || cb > MF_ATTR_SER_MAX_BYTES) { hr = E_FAIL; break; }
+            std::vector<WCHAR> ws(cb / 2);
+            hr = stm_read_all(stm, ws.data(), cb);
+            if (hr >= 0) {
+                ws.back() = 0;
+                hr = attr->SetString(key, ws.data());
+            }
+            break;
+        }
+        case VT_VECTOR | VT_UI1: {
+            uint32_t cb = 0;
+            hr = stm_read_all(stm, &cb, 4);
+            if (hr < 0) break;
+            if (cb > MF_ATTR_SER_MAX_BYTES) { hr = E_FAIL; break; }
+            std::vector<BYTE> b(cb);
+            if (cb) hr = stm_read_all(stm, b.data(), cb);
+            if (hr >= 0) hr = attr->SetBlob(key, cb ? b.data() : (const BYTE *)"", cb);
+            break;
+        }
+        case VT_UNKNOWN: {
+            uint64_t ptr_val = 0;
+            hr = stm_read_all(stm, &ptr_val, 8);
+            if (hr < 0) break;
+            tt::IUnknown *u = (tt::IUnknown *)(uintptr_t)ptr_val;
+            if (u) {
+                if (options & MF_ATTR_SER_UNKNOWN_BYREF) hr = attr->SetUnknown(key, u);
+                u->Release();
+            }
+            break;
+        }
+        default:
+            hr = E_FAIL;
+            break;
+        }
+    }
+    attr->UnlockStore();
+    return hr;
+}
+
 /* ================================================================== propsys: PropVariantTo* */
 
 static HRESULT pv_to_i64(const PROPVARIANT *p, LONGLONG *out, bool *unsigned_big)
@@ -1358,7 +1620,8 @@ TT_EXPORTS("mfplat", mfplat,
     TT_X(MFUnlockWorkQueue), TT_X(MFLockWorkQueue), TT_X(MFPutWorkItemEx2), TT_X(MFScheduleWorkItem), TT_X(MFScheduleWorkItemEx),
     TT_X(MFPutWaitingWorkItem), TT_X(MFCancelWorkItem), TT_X(MFAddPeriodicCallback), TT_X(MFRemovePeriodicCallback), TT_X(MFGetTimerPeriodicity), TT_X(MFCreateMediaEvent), TT_X(MFCreateEventQueue),
     TT_X(MFInitMediaTypeFromWaveFormatEx), TT_X(MFCreateWaveFormatExFromMFMediaType), TT_X(MFTRegister), TT_X(MFTUnregister),
-    TT_X(MFCreateLegacyMediaBufferOnMFMediaBuffer), TT_X(MFCreateCollection))
+    TT_X(MFCreateLegacyMediaBufferOnMFMediaBuffer), TT_X(MFCreateMediaBufferWrapper),
+    TT_X(MFSerializeAttributesToStream), TT_X(MFDeserializeAttributesFromStream), TT_X(MFCreateCollection))
 TT_EXPORTS("propsys", propsys_convert,
     TT_X(PropVariantToInt64), TT_X(PropVariantToUInt64), TT_X(PropVariantToInt32), TT_X(PropVariantToUInt32), TT_X(PropVariantToDouble),
     TT_X(PropVariantToBoolean))

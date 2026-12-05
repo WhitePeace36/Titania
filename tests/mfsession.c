@@ -1778,6 +1778,53 @@ static void test_video_renderer(void)
     DestroyWindow(hwnd);
 }
 
+static void test_device_sources(void)
+{
+    IMFAttributes *attrs = NULL;
+    IMFActivate **sources = (IMFActivate **)(uintptr_t)0xdeadbeef;
+    UINT32 count = 0xdeadbeef;
+    CHECK(MFCreateAttributes(&attrs, 2) == S_OK && attrs);
+
+    /* NULL misuse */
+    CHECK(MFEnumDeviceSources(NULL, &sources, &count) == E_INVALIDARG);
+    CHECK(MFEnumDeviceSources(attrs, NULL, &count) == E_INVALIDARG);
+    CHECK(MFEnumDeviceSources(attrs, &sources, NULL) == E_INVALIDARG);
+
+    /* Missing MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE leaves outputs untouched */
+    CHECK(MFEnumDeviceSources(attrs, &sources, &count) == MF_E_ATTRIBUTENOTFOUND);
+    CHECK(count == 0xdeadbeef && sources == (IMFActivate **)(uintptr_t)0xdeadbeef);
+
+    /* Unknown source type rejected */
+    CHECK(IMFAttributes_SetGUID(attrs, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE) == S_OK);
+    CHECK(MFEnumDeviceSources(attrs, &sources, &count) == E_INVALIDARG);
+
+    /* Video capture: succeeds cleanly with 0 devices */
+    CHECK(IMFAttributes_SetGUID(attrs, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID) == S_OK);
+    CHECK(MFEnumDeviceSources(attrs, &sources, &count) == S_OK && count == 0 && sources == NULL);
+
+    /* Audio capture: succeeds and populates standard attributes on any returned activates */
+    CHECK(IMFAttributes_SetGUID(attrs, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_GUID) == S_OK);
+    CHECK(MFEnumDeviceSources(attrs, &sources, &count) == S_OK);
+    for (UINT32 i = 0; i < count; i++) {
+        GUID g = { 0 };
+        WCHAR buf[256] = { 0 };
+        CHECK(IMFActivate_GetGUID(sources[i], &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &g) == S_OK &&
+              IsEqualGUID(&g, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_GUID));
+        CHECK(IMFActivate_GetString(sources[i], &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_ENDPOINT_ID, buf, 256, NULL) == S_OK && buf[0]);
+        CHECK(IMFActivate_GetString(sources[i], &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_SYMBOLIC_LINK, buf, 256, NULL) == S_OK && buf[0]);
+        CHECK(IMFActivate_GetString(sources[i], &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, buf, 256, NULL) == S_OK && buf[0]);
+        IMFActivate_Release(sources[i]);
+    }
+    if (sources) CoTaskMemFree(sources);
+
+    /* MFCreateDeviceSource */
+    IMFMediaSource *ms = (IMFMediaSource *)1;
+    CHECK(MFCreateDeviceSource(NULL, &ms) == E_INVALIDARG);
+    CHECK(MFCreateDeviceSource(attrs, NULL) == E_INVALIDARG);
+    CHECK(FAILED(MFCreateDeviceSource(attrs, &ms)) && ms == NULL);
+    IMFAttributes_Release(attrs);
+}
+
 int main(int argc, char **argv)
 {
     BOOL media = argc > 1 && !strcmp(argv[1], "media");
@@ -1797,6 +1844,7 @@ int main(int argc, char **argv)
     test_mft_enum();
     test_session_basic();
     test_sinks_basic();
+    test_device_sources();
     if (media) {
         test_resolver_files();
         test_media_source();

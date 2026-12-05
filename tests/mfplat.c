@@ -1655,6 +1655,110 @@ static void test_byte_streams(void)
     CloseHandle(created);
 }
 
+static void test_attr_serialize_and_wrapper(void)
+{
+    /* MFSerializeAttributesToStream + MFDeserializeAttributesFromStream */
+    IMFAttributes *src = NULL, *dst = NULL, *sub = NULL;
+    IStream *stm = NULL;
+    CHECK(MFCreateAttributes(&src, 6) == S_OK && src);
+    CHECK(MFCreateAttributes(&dst, 2) == S_OK && dst);
+    CHECK(MFCreateAttributes(&sub, 1) == S_OK && sub);
+    CHECK(CreateStreamOnHGlobal(NULL, TRUE, &stm) == S_OK && stm);
+
+    static const GUID k1 = { 0x10101010, 1, 2, { 3, 4, 5, 6, 7, 8, 9, 10 } };
+    static const GUID k2 = { 0x20202020, 1, 2, { 3, 4, 5, 6, 7, 8, 9, 10 } };
+    static const GUID k3 = { 0x30303030, 1, 2, { 3, 4, 5, 6, 7, 8, 9, 10 } };
+    static const GUID k4 = { 0x40404040, 1, 2, { 3, 4, 5, 6, 7, 8, 9, 10 } };
+    static const GUID k5 = { 0x50505050, 1, 2, { 3, 4, 5, 6, 7, 8, 9, 10 } };
+    static const GUID k6 = { 0x60606060, 1, 2, { 3, 4, 5, 6, 7, 8, 9, 10 } };
+    static const GUID k7 = { 0x70707070, 1, 2, { 3, 4, 5, 6, 7, 8, 9, 10 } };
+    const BYTE blob[5] = { 10, 20, 30, 40, 50 };
+
+    CHECK(IMFAttributes_SetUINT32(src, &k1, 0x12345678) == S_OK);
+    CHECK(IMFAttributes_SetUINT64(src, &k2, 0x1122334455667788ULL) == S_OK);
+    CHECK(IMFAttributes_SetDouble(src, &k3, 3.25) == S_OK);
+    CHECK(IMFAttributes_SetGUID(src, &k4, &k1) == S_OK);
+    CHECK(IMFAttributes_SetString(src, &k5, L"hello-mf") == S_OK);
+    CHECK(IMFAttributes_SetBlob(src, &k6, blob, sizeof blob) == S_OK);
+    CHECK(IMFAttributes_SetUnknown(src, &k7, (IUnknown *)sub) == S_OK);
+
+    /* NULL / invalid options */
+    CHECK(MFSerializeAttributesToStream(NULL, 0, stm) == E_POINTER);
+    CHECK(MFSerializeAttributesToStream(src, 0, NULL) == E_POINTER);
+    CHECK(MFSerializeAttributesToStream(src, 0x80, stm) == E_INVALIDARG);
+    CHECK(MFDeserializeAttributesFromStream(NULL, 0, stm) == E_POINTER);
+    CHECK(MFDeserializeAttributesFromStream(dst, 0x80, stm) == E_INVALIDARG);
+
+    /* Without UNKNOWN_BYREF: skips VT_UNKNOWN */
+    CHECK(MFSerializeAttributesToStream(src, 0, stm) == S_OK);
+    LARGE_INTEGER zero = { 0 };
+    CHECK(IStream_Seek(stm, zero, STREAM_SEEK_SET, NULL) == S_OK);
+    CHECK(IMFAttributes_SetUINT32(dst, &k7, 99) == S_OK);   /* must be cleared on deserialize */
+    CHECK(MFDeserializeAttributesFromStream(dst, 0, stm) == S_OK);
+    UINT32 u32 = 0, cnt = 0; UINT64 u64 = 0; double dv = 0; GUID gv = { 0 }; WCHAR ws[32] = { 0 }; BYTE ob[5] = { 0 };
+    CHECK(IMFAttributes_GetCount(dst, &cnt) == S_OK && cnt == 6);
+    CHECK(IMFAttributes_GetUINT32(dst, &k1, &u32) == S_OK && u32 == 0x12345678);
+    CHECK(IMFAttributes_GetUINT64(dst, &k2, &u64) == S_OK && u64 == 0x1122334455667788ULL);
+    CHECK(IMFAttributes_GetDouble(dst, &k3, &dv) == S_OK && dv == 3.25);
+    CHECK(IMFAttributes_GetGUID(dst, &k4, &gv) == S_OK && IsEqualGUID(&gv, &k1));
+    CHECK(IMFAttributes_GetString(dst, &k5, ws, 32, NULL) == S_OK && !wcscmp(ws, L"hello-mf"));
+    CHECK(IMFAttributes_GetBlob(dst, &k6, ob, sizeof ob, NULL) == S_OK && !memcmp(ob, blob, sizeof blob));
+    IUnknown *unk = NULL;
+    CHECK(IMFAttributes_GetUnknown(dst, &k7, &IID_IUnknown, (void **)&unk) == MF_E_ATTRIBUTENOTFOUND);
+
+    /* With MF_ATTRIBUTE_SERIALIZE_UNKNOWN_BYREF: round-trips IUnknown */
+    CHECK(IStream_Seek(stm, zero, STREAM_SEEK_SET, NULL) == S_OK);
+    CHECK(MFSerializeAttributesToStream(src, MF_ATTRIBUTE_SERIALIZE_UNKNOWN_BYREF, stm) == S_OK);
+    CHECK(IStream_Seek(stm, zero, STREAM_SEEK_SET, NULL) == S_OK);
+    CHECK(MFDeserializeAttributesFromStream(dst, MF_ATTRIBUTE_SERIALIZE_UNKNOWN_BYREF, stm) == S_OK);
+    CHECK(IMFAttributes_GetCount(dst, &cnt) == S_OK && cnt == 7);
+    CHECK(IMFAttributes_GetUnknown(dst, &k7, &IID_IMFAttributes, (void **)&unk) == S_OK && unk == (IUnknown *)sub);
+    if (unk) IUnknown_Release(unk);
+
+    /* Corrupt stream fails */
+    IStream *bad = NULL;
+    CHECK(CreateStreamOnHGlobal(NULL, TRUE, &bad) == S_OK && bad);
+    DWORD junk[2] = { 0xDEADBEEF, 1 }; ULONG wr = 0;
+    CHECK(IStream_Write(bad, junk, sizeof junk, &wr) == S_OK);
+    CHECK(IStream_Seek(bad, zero, STREAM_SEEK_SET, NULL) == S_OK);
+    CHECK(FAILED(MFDeserializeAttributesFromStream(dst, 0, bad)));
+    IStream_Release(bad);
+
+    IStream_Release(stm);
+    IMFAttributes_Release(sub);
+    IMFAttributes_Release(dst);
+    IMFAttributes_Release(src);
+
+    /* MFCreateMediaBufferWrapper */
+    IMFMediaBuffer *base = NULL, *wrap = NULL;
+    CHECK(MFCreateMemoryBuffer(64, &base) == S_OK && base);
+    BYTE *p = NULL; DWORD mx = 0, cur = 0;
+    CHECK(IMFMediaBuffer_Lock(base, &p, &mx, &cur) == S_OK && mx == 64);
+    for (int i = 0; i < 64; i++) p[i] = (BYTE)(i + 1);
+    CHECK(IMFMediaBuffer_Unlock(base) == S_OK);
+    CHECK(IMFMediaBuffer_SetCurrentLength(base, 64) == S_OK);
+
+    CHECK(MFCreateMediaBufferWrapper(NULL, 0, 10, &wrap) == E_POINTER && !wrap);
+    CHECK(MFCreateMediaBufferWrapper(base, 0, 10, NULL) == E_POINTER);
+    CHECK(MFCreateMediaBufferWrapper(base, 60, 10, &wrap) == E_INVALIDARG && !wrap);
+    CHECK(MFCreateMediaBufferWrapper(base, 0xFFFFFFF0u, 32, &wrap) == E_INVALIDARG && !wrap);
+
+    CHECK(MFCreateMediaBufferWrapper(base, 16, 20, &wrap) == S_OK && wrap);
+    CHECK(IMFMediaBuffer_GetMaxLength(wrap, &mx) == S_OK && mx == 20);
+    CHECK(IMFMediaBuffer_GetCurrentLength(wrap, &cur) == S_OK && cur == 20);
+    CHECK(IMFMediaBuffer_SetCurrentLength(wrap, 21) == E_INVALIDARG);
+    CHECK(IMFMediaBuffer_SetCurrentLength(wrap, 12) == S_OK);
+    BYTE *wp = NULL;
+    CHECK(IMFMediaBuffer_Lock(wrap, &wp, &mx, &cur) == S_OK && mx == 20 && cur == 12);
+    CHECK(wp[0] == 17 && wp[11] == 28);
+    wp[0] = 0xAA;
+    CHECK(IMFMediaBuffer_Unlock(wrap) == S_OK);
+    CHECK(IMFMediaBuffer_Lock(base, &p, NULL, NULL) == S_OK && p[16] == 0xAA);
+    CHECK(IMFMediaBuffer_Unlock(base) == S_OK);
+    IMFMediaBuffer_Release(wrap);
+    IMFMediaBuffer_Release(base);
+}
+
 int main(int argc, char **argv)
 {
     IMFSourceReader *r = (IMFSourceReader *)1;
@@ -1672,6 +1776,7 @@ int main(int argc, char **argv)
     test_am_formats();
     test_work_items();
     test_byte_streams();
+    test_attr_serialize_and_wrapper();
     if (argc > 1 && !strcmp(argv[1], "media")) { test_reader(); test_reader_strict_stream(); }
     CHECK(MFShutdown() == S_OK);
     if (!fails) printf(argc > 1 ? "MFPLAT MEDIA OK\n" : "MFPLAT OK\n");
