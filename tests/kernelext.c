@@ -5381,6 +5381,37 @@ static void test_core_299(void)
     void *r = VirtualAlloc(NULL, 4096, MEM_RESERVE, PAGE_NOACCESS);
     CHECK(r && pOffer(r, 4096, 4) == ERROR_INVALID_PARAMETER);                           /* reserved only */
     VirtualFree(r, 0, MEM_RELEASE);
+    /* host / HeapAlloc / untracked memory path in tt_vm_reuse (drops mem_lock around query_maps/host_guard_scan) */
+    {
+        BYTE *hp = HeapAlloc(GetProcessHeap(), 0, 4 * 4096);
+        CHECK(hp != NULL);
+        if (hp) {
+            BYTE *ha = (BYTE *)(((ULONG_PTR)hp + 4095) & ~(ULONG_PTR)4095);
+            DWORD oldp = 0;
+            ha[0] = 0x5A; ha[4096] = 0xA5;
+            CHECK(pOffer(ha, 2 * 4096, 4) == ERROR_SUCCESS);
+            CHECK(pReclaim(ha, 2 * 4096) == ERROR_SUCCESS && ha[0] == 0x5A && ha[4096] == 0xA5);
+            CHECK(pDiscard(ha, 2 * 4096) == ERROR_SUCCESS);
+            ha[0] = 0x33;
+            CHECK(VirtualProtect(ha, 4096, PAGE_READONLY, &oldp));
+            CHECK(pOffer(ha, 4096, 4) == ERROR_INVALID_PARAMETER);
+            CHECK(pReclaim(ha, 2 * 4096) == ERROR_INVALID_PARAMETER);
+            CHECK(pDiscard(ha, 4096) == ERROR_INVALID_PARAMETER && ha[0] == 0x33);
+            CHECK(VirtualProtect(ha, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
+            CHECK(pOffer(ha, 4096, 4) == ERROR_INVALID_PARAMETER);
+            CHECK(pReclaim(ha, 2 * 4096) == ERROR_INVALID_PARAMETER);
+            CHECK(pDiscard(ha, 2 * 4096) == ERROR_INVALID_PARAMETER);
+            CHECK(VirtualProtect(ha, 4096, PAGE_READWRITE, &oldp));
+            CHECK(pOffer(ha, 4096, 4) == ERROR_SUCCESS);
+            HeapFree(GetProcessHeap(), 0, hp);
+        }
+        void *k32 = GetModuleHandleA("kernel32.dll");
+        if (k32 && ((ULONG_PTR)k32 & 4095) == 0) {
+            CHECK(pOffer(k32, 4096, 4) == ERROR_INVALID_PARAMETER);
+            CHECK(pReclaim(k32, 4096) == ERROR_INVALID_PARAMETER);
+            CHECK(pDiscard(k32, 4096) == ERROR_INVALID_PARAMETER);
+        }
+    }
 
     /* the recovery callback: kept until unregistered; S_FALSE when unregistered */
     APPLICATION_RECOVERY_CALLBACK cb = NULL; PVOID prm = NULL; DWORD ping = 0, fl = 9;

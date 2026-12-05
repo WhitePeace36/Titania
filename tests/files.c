@@ -1103,6 +1103,24 @@ static int test_file_ids(void)
         if (hd2 != INVALID_HANDLE_VALUE) CloseHandle(hd2);
         RCHECK(GetFileAttributesW(cdel) == INVALID_FILE_ATTRIBUTES);
         CloseHandle(hc);
+        /* Low 3: OpenFileById when hint's own hard link was unlinked while a second hard link survives */
+        {
+            WCHAR hla[MAX_PATH], hlb[MAX_PATH];
+            swprintf(hla, MAX_PATH, L"%ls\\hl_a.bin", cdir);
+            swprintf(hlb, MAX_PATH, L"%ls\\hl_b.bin", cdir);
+            HANDLE ha = CreateFileW(hla, GENERIC_READ | GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+            BY_HANDLE_FILE_INFORMATION bih;
+            RCHECK(ha != INVALID_HANDLE_VALUE && WriteFile(ha, "hl2", 3, &n, NULL) && GetFileInformationByHandle(ha, &bih));
+            RCHECK(CreateHardLinkW(hlb, hla, NULL));
+            RCHECK(DeleteFileW(hla));
+            LONGLONG idh = (LONGLONG)bih.nFileIndexHigh << 32 | bih.nFileIndexLow;
+            HANDLE hb = open_by_id(ha, FileIdType, &idh, 8, GENERIC_READ, 7, 0);
+            char hbuf[8] = { 0 };
+            RCHECK(hb != INVALID_HANDLE_VALUE && ReadFile(hb, hbuf, 8, &n, NULL) && n == 3 && !memcmp(hbuf, "hl2", 3));
+            if (hb != INVALID_HANDLE_VALUE) CloseHandle(hb);
+            if (ha != INVALID_HANDLE_VALUE) CloseHandle(ha);
+            DeleteFileW(hlb);
+        }
         DeleteFileW(cdel); DeleteFileW(cf); RemoveDirectoryW(csub); RemoveDirectoryW(cdir);
     }
 

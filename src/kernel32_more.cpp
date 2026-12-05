@@ -652,7 +652,11 @@ void find_inode(const std::string &start_dir, const std::string &limit_root, dev
             closedir(dir);
         }
 
-        if (out->size() >= max || cur == "/" || (have_limit && wave_root_ok && wave_root_ino == limit_ino)) break;
+        if (have_limit && !wave_root_ok) {
+            struct stat cst;
+            if (!stat(cur.c_str(), &cst) && cst.st_dev == dev) { wave_root_ino = cst.st_ino; wave_root_ok = true; }
+        }
+        if (out->size() >= max || cur == "/" || (have_limit && (cur == limit_root || (wave_root_ok && wave_root_ino == limit_ino)))) break;
         std::string par = parent_dir(cur);
         struct stat pst;
         if (par == cur || stat(par.c_str(), &pst) || pst.st_dev != dev) break;
@@ -706,8 +710,14 @@ static WINAPI HANDLE tt_OpenFileById(HANDLE hint, const void *id, DWORD acc, DWO
     if (type == 1 /* ObjectIdType */) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return INVALID_HANDLE_VALUE; }
     if ((type == 2 && hi) || !lo || (ino_t)lo != lo) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return INVALID_HANDLE_VALUE; }
     std::vector<std::string> found;
-    if (hs.st_ino == (ino_t)lo && hs.st_nlink > 0 && !hp.empty()) found.push_back(hp);
-    else if (!hp.empty()) {
+    if (hs.st_ino == (ino_t)lo && hs.st_nlink > 0 && !hp.empty()) {
+        struct stat ps;
+        if (!lstat(hp.c_str(), &ps) &&
+            ((ps.st_dev == hs.st_dev && ps.st_ino == hs.st_ino) ||
+             (S_ISLNK(ps.st_mode) && !stat(hp.c_str(), &ps) && ps.st_dev == hs.st_dev && ps.st_ino == hs.st_ino)))
+            found.push_back(hp);
+    }
+    if (found.empty() && !hp.empty()) {
         std::string start_dir = S_ISDIR(hs.st_mode) ? hp : parent_dir(hp);
         std::string limit = fixed_root.empty() ? volume_root(start_dir.c_str(), hs.st_dev) : fixed_root;
         find_inode(start_dir, limit, hs.st_dev, (ino_t)lo, 1, &found);

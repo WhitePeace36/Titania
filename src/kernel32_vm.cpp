@@ -1473,7 +1473,10 @@ static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION 
 }
 /* OfferVirtualMemory / ReclaimVirtualMemory / DiscardVirtualMemory: validate the entire page-aligned
  * committed private range (writable without PAGE_GUARD when need_rw) and optionally madvise(MADV_DONTNEED)
- * atomically under mem_lock so concurrent VirtualProtect/VirtualFree cannot race with madvise. */
+ * under mem_lock so concurrent VirtualProtect/VirtualFree cannot race with madvise. The VirtualAlloc
+ * (regions[]) fast path stays single-pass under mem_lock; any host-memory page drops mem_lock around
+ * query_maps() / host_guard_scan() (which take tt_threads_lock / open /proc/self/maps and must never
+ * run inside tt_nosuspend) and re-checks regions[] / vm_pool / hguard under mem_lock before madvise. */
 DWORD tt_vm_reuse(void *addr, SIZE_T size, bool need_rw, bool discard)
 {
     uintptr_t a = (uintptr_t)addr, end = a + size;
@@ -1486,6 +1489,8 @@ DWORD tt_vm_reuse(void *addr, SIZE_T size, bool need_rw, bool discard)
         return b == 0x04 /* PAGE_READWRITE */ || b == 0x40 /* PAGE_EXECUTE_READWRITE */;
     };
     mem_lock_enter();
+    bool used_host = false;
+    uintptr_t first_host = end;
     for (uintptr_t cur = a; cur < end; ) {
         int i = region_find((const void *)cur);
         i = rview_sync_at((const void *)cur, i);
@@ -1504,12 +1509,14 @@ DWORD tt_vm_reuse(void *addr, SIZE_T size, bool need_rw, bool discard)
             mem_lock_leave();
             return ERROR_INVALID_PARAMETER;
         }
+        /* Host memory (HeapAlloc/malloc/stack/.so): drop mem_lock (tt_nosuspend) around
+         * query_maps() and host_guard_scan(), matching tt_virtual_query/tt_virtual_protect. */
+        used_host = true;
+        if (first_host > cur) first_host = cur;
+        mem_lock_leave();
         MEMORY_BASIC_INFORMATION mbi;
         memset(&mbi, 0, sizeof mbi);
-        if (!query_maps((const void *)cur, &mbi)) {
-            mem_lock_leave();
-            return ERROR_INVALID_PARAMETER;
-        }
+        if (!query_maps((const void *)cur, &mbi)) return ERROR_INVALID_PARAMETER;
         if (vm_npool) {
             uintptr_t b = (uintptr_t)mbi.BaseAddress, e = b + mbi.RegionSize;
             int lo = 0, hi = vm_npool;
@@ -1520,23 +1527,51 @@ DWORD tt_vm_reuse(void *addr, SIZE_T size, bool need_rw, bool discard)
         }
         query_from_page((const void *)cur, &mbi);
         if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE) host_guard_scan(&mbi);
-        if (__atomic_load_n(&vm_guards, __ATOMIC_RELAXED)) {
-            uintptr_t b = (uintptr_t)mbi.BaseAddress, e = b + mbi.RegionSize;
-            if (int k = hguard_find(b); k >= 0) {
-                if (hguard[k].hi < e) e = hguard[k].hi;
-                mbi.State = MEM_COMMIT; mbi.Protect = hguard[k].prot | 0x100; mbi.RegionSize = e - b;
-            } else for (int j = 0; j < nhguard; j++) if (hguard[j].lo > b && hguard[j].lo < e) { e = hguard[j].lo; mbi.RegionSize = e - b; }
-        }
-        if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE || !prot_ok(mbi.Protect) || mbi.RegionSize == 0) {
-            mem_lock_leave();
+        if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE || !prot_ok(mbi.Protect) || mbi.RegionSize == 0)
             return ERROR_INVALID_PARAMETER;
-        }
-        uintptr_t next = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+        uintptr_t b = (uintptr_t)mbi.BaseAddress;
+        uintptr_t next = (b >= end || mbi.RegionSize >= end - b) ? end : b + mbi.RegionSize;
+        if (next <= cur) return ERROR_INVALID_PARAMETER;
+        mem_lock_enter();
         int lo = 0, hi = nregions;
         while (lo < hi) { int m = (lo + hi) / 2; if ((uintptr_t)regions[m].base <= cur) lo = m + 1; else hi = m; }
         if (lo < nregions && (uintptr_t)regions[lo].base < next) next = (uintptr_t)regions[lo].base;
         if (next <= cur) { mem_lock_leave(); return ERROR_INVALID_PARAMETER; }
         cur = next;
+    }
+    if (used_host) {
+        /* Re-validate in-memory VM tables over [a, end) under this continuous mem_lock hold
+         * before madvise so concurrent VirtualProtect/VirtualFree/hguard changes cannot race. */
+        if (__atomic_load_n(&vm_guards, __ATOMIC_RELAXED)) {
+            for (int j = 0; j < nhguard; j++) {
+                if (hguard[j].lo < end && hguard[j].hi > a && !prot_ok(hguard[j].prot | 0x100)) {
+                    mem_lock_leave();
+                    return ERROR_INVALID_PARAMETER;
+                }
+            }
+        }
+        for (uintptr_t c = a; c < end; ) {
+            int i = region_find((const void *)c);
+            i = rview_sync_at((const void *)c, i);
+            if (i >= 0) {
+                region *r = &regions[i];
+                if (r->state != MEM_COMMIT || r->type != MEM_PRIVATE || !prot_ok(r->prot)) {
+                    mem_lock_leave();
+                    return ERROR_INVALID_PARAMETER;
+                }
+                uintptr_t next = (uintptr_t)(r->base + r->size);
+                if (next <= c) { mem_lock_leave(); return ERROR_INVALID_PARAMETER; }
+                c = next;
+                continue;
+            }
+            if (c < first_host) { mem_lock_leave(); return ERROR_INVALID_PARAMETER; }
+            uintptr_t next = end;
+            int lo = 0, hi = nregions;
+            while (lo < hi) { int m = (lo + hi) / 2; if ((uintptr_t)regions[m].base <= c) lo = m + 1; else hi = m; }
+            if (lo < nregions && (uintptr_t)regions[lo].base < next) next = (uintptr_t)regions[lo].base;
+            if (vm_touches_pool(c, next) || next <= c) { mem_lock_leave(); return ERROR_INVALID_PARAMETER; }
+            c = next;
+        }
     }
     DWORD err = 0;
     if (discard && madvise(addr, size, MADV_DONTNEED) != 0) {

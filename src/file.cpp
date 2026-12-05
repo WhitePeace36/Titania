@@ -267,8 +267,12 @@ static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DW
 HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWORD share, const void *sa, DWORD flags)
 {
     if (!up || !*up) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    if (sa && *(void *const *)((const BYTE *)sa + sizeof(void *))) {
-        if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
+    if (sa) {
+        void *sd = NULL;
+        memcpy(&sd, (const BYTE *)sa + sizeof(void *), sizeof sd);
+        if (sd) {
+            if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
+        }
     }
     DWORD rights = tt_file_access(acc) & ~0x100000u;
     if (acc & 0x02000000 /* MAXIMUM_ALLOWED */) rights |= 0x1F01FF;
@@ -302,7 +306,7 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
             o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
             tt_set_last_error(0);
             HANDLE h = tt_handle_alloc(o);
-            if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+            if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
             if (sa && tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
             return h;
         }
@@ -327,7 +331,7 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
         o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
         tt_set_last_error(0);
         HANDLE h = tt_handle_alloc(o);
-        if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+        if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
         if (sa && tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
         return h;
     }
@@ -356,7 +360,7 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
     o->u.file.append = (acc & FILE_APPEND_DATA) && !(acc & (GENERIC_WRITE | 2));
     tt_set_last_error(0);
     HANDLE h = tt_handle_alloc(o);
-    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     if (sa && tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
     return h;
 }
