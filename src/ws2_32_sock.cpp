@@ -51,6 +51,7 @@ static void sock_teardown(tt_object *o)
     for (sock_op *op : s->wq) c.push_back(op);
     for (sock_op *op : s->notes) c.push_back(op);
     s->rq.clear(); s->wq.clear(); s->notes.clear();
+    cancel_accepted_locked(s, nullptr, nullptr, c);
     int fd = o->u.file.fd;
     if (s->armed) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, fd, &e); s->armed = 0; defer_release(o); }
     tt_object *ev = s->ev; s->ev = nullptr; s->mask = 0; s->hwnd = nullptr;
@@ -197,7 +198,8 @@ WINAPI int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
 static WINAPI int tt_sendto(SOCKET h, const char *b, int len, int flags, const void *a, int alen)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
-    sockaddr_storage ss; socklen_t n = a ? addr_in(a, alen, &ss) : 0;
+    sockaddr_storage ss; socklen_t n = 0;
+    if (a && alen) { n = addr_in(a, alen, &ss); if (!n) return fault(); }
     iovec v = { (void *)b, (size_t)(len > 0 ? len : 0) };
     ssize_t k = do_sendmsg(r, &v, 1, n ? (sockaddr *)&ss : nullptr, n, flags);
     return k < 0 ? fail() : (int)k;
@@ -867,7 +869,8 @@ static bool bufs_ok(const WSABUF *b, DWORD n)
 static WINAPI int tt_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, const void *to, int tolen, WSAOV *ov, void *cb)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
-    sockaddr_storage ss; socklen_t tl = to ? addr_in(to, tolen, &ss) : 0;
+    sockaddr_storage ss; socklen_t tl = 0;
+    if (to && tolen) { tl = addr_in(to, tolen, &ss); if (!tl) return fault(); }
     if (ov) {
         if (!bufs_ok(bufs, n)) return SOCKET_ERROR;
         sock_op *op = new_op(r.o.get(), ov, cb);
@@ -919,8 +922,10 @@ static WINAPI int tt_WSARecv(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, DWOR
  * MSG_MCAST in dwFlags (bug: Control.len was always 0) */
 WINAPI int tt_ws2::tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, void *cb)
 {
-    if (!m) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!m || !user_writable(m, sizeof *m)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     sref r; if (!r.get(h)) return SOCKET_ERROR;
+    if (m->name && (m->namelen < 0 || !from_ok(r.s, m->name, &m->namelen))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (m->Control.len && (!m->Control.buf || !user_writable(m->Control.buf, m->Control.len))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     int hf = host_rflags((int)m->dwFlags) & ~MSG_WAITALL;
     if (ov) {
         if (!bufs_ok(m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;   /* bug: unchecked, unlike WSARecvFrom */
@@ -949,11 +954,12 @@ WINAPI int tt_ws2::tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, 
  * IPV6_TCLASS, UDP_SEND_MSG_SIZE segmentation) */
 WINAPI int tt_ws2::tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent, WSAOV *ov, void *cb)
 {
-    if (!m) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!m || !user_readable(m, sizeof *m)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     std::vector<char> ctl;
     if (m->Control.buf && m->Control.len && !ctl_from_win(m, ctl)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-    sockaddr_storage ss; socklen_t tl = m->name ? addr_in(m->name, m->namelen, &ss) : 0;
+    sockaddr_storage ss; socklen_t tl = 0;
+    if (m->name && m->namelen) { tl = addr_in(m->name, m->namelen, &ss); if (!tl) return fault(); }
     if (ov) {
         if (!bufs_ok(m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;   /* bug: unchecked, unlike WSASendTo */
         sock_op *op = new_op(r.o.get(), ov, cb);

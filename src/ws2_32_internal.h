@@ -117,7 +117,7 @@ struct sock_op {
     int flags = 0;
     void *from = nullptr; int *fromlen = nullptr;      /* WSARecvFrom */
     sockaddr_storage to; socklen_t tolen = 0;          /* WSASendTo */
-    tt_object *acc = nullptr; char *abuf = nullptr; DWORD rlen = 0, llen = 0, rmlen = 0; bool accepted = false;   /* AcceptEx */
+    tt_object *acc = nullptr; char *abuf = nullptr; DWORD rlen = 0, llen = 0, rmlen = 0; bool accepted = false, tracked = false;   /* AcceptEx */
     WSAMSG_ *msg = nullptr; std::vector<char> ctl;   /* WSARecvMsg: Windows control buffer out; WSASendMsg: host control data */
     std::vector<xmit_seg> segs; size_t seg = 0; uint64_t seg_done = 0; DWORD xflags = 0;   /* OP_XMIT */
     ~sock_op() { for (xmit_seg &x : segs) if (x.fd >= 0) close(x.fd); }
@@ -154,6 +154,7 @@ struct tt_sock {
     tt_object *ev = nullptr; LONG mask = 0, enabled = 0x3FF, recorded = 0; int errs[10] = {};
     HWND hwnd = nullptr; UINT wmsg = 0; ULONG_PTR wparam = 0;   /* WSAAsyncSelect: window, message, the SOCKET it names (then ev is null; mask/enabled/errs are shared) */
     std::deque<sock_op *> rq, wq;
+    std::vector<sock_op *> accepted_ops;       /* AcceptEx ops moved to as->rq: kept cancellable via CancelIo/closesocket(ls) */
     std::deque<sock_op *> notes; bool note_armed = false;   /* SIO_ADDRESS_LIST_CHANGE waiting for IP Helper's next address change */
     time_t connected_at = 0;
     uint64_t serial = 0;                       /* never the same for two sockets (qwave: a reused SOCKET value is another socket) */
@@ -210,6 +211,7 @@ WINAPI void apc_tramp(ULONG_PTR p);
 int attempt_xmit(tt_sock *s, sock_op *op, DWORD *st);
 extern __thread FARPROC blocking_hook;
 void close_retired_locked(tt_sock *s);
+void cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std::vector<sock_op *> &out);
 bool ctl_from_win(const WSAMSG_ *w, std::vector<char> &out);
 ULONG ctl_to_win(const tt_sock *s, msghdr *m, WSAMSG_ *w);
 void defer_release(tt_object *o);

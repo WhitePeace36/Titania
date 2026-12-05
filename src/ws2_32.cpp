@@ -109,10 +109,12 @@ int tt_ws2::family_to_win(int f) { return f == AF_INET6 ? WS_AF_INET6 : f; }
 socklen_t tt_ws2::addr_in(const void *wa, int len, sockaddr_storage *out)
 {
     memset(out, 0, sizeof *out);
-    if (!wa || len <= 0) return 0;
+    if (!wa || len < 2 || !user_readable(wa, (size_t)len)) return 0;
     size_t n = (size_t)len < sizeof *out ? (size_t)len : sizeof *out;
     memcpy(out, wa, n);
-    out->ss_family = (sa_family_t)family_from_win(((const uint16_t *)wa)[0]);
+    uint16_t fam = 0;
+    memcpy(&fam, wa, sizeof fam);
+    out->ss_family = (sa_family_t)family_from_win(fam);
     if (out->ss_family == AF_INET6 && n < sizeof(sockaddr_in6)) n = sizeof(sockaddr_in6);   /* Windows' old 24-byte sockaddr_in6 */
     return (socklen_t)n;
 }
@@ -125,10 +127,10 @@ bool tt_ws2::addr_buf_ok(void *wa, int *wlen, int family)
 }
 void tt_ws2::addr_out(const sockaddr_storage *a, socklen_t alen, void *wa, int *wlen)
 {
-    if (!wa || !wlen) return;
+    if (!wa || !wlen || *wlen < 0) return;
     size_t n = alen < (socklen_t)*wlen ? alen : (size_t)*wlen;
     memcpy(wa, a, n);
-    if (n >= 2) ((uint16_t *)wa)[0] = (uint16_t)family_to_win(a->ss_family);
+    if (n >= 2) { uint16_t fam = (uint16_t)family_to_win(a->ss_family); memcpy(wa, &fam, sizeof fam); }
     *wlen = (int)alen;
 }
 
@@ -683,7 +685,16 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         getsockname(nfd, (sockaddr *)&local, &ll);
         tt_sock *as = op->acc->u.file.sock;
         pthread_mutex_lock(&as->m);
+        if (as->closed || as->state != ST_FRESH) {
+            DWORD err = as->closed ? S_CANCELLED : 0xC000000Du;   /* WSA_OPERATION_ABORTED / WSAEINVAL */
+            pthread_mutex_unlock(&as->m);
+            close(nfd);
+            *st = err;
+            return 1;
+        }
         int old = op->acc->u.file.fd;
+        abort_waiters_locked(as);
+        if (as->armed) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, old, &e); as->armed = 0; defer_release(as->o); }
         __atomic_store_n(&op->acc->u.file.fd, nfd, __ATOMIC_SEQ_CST);   /* the accept socket was never connected: it takes over the new connection */
         retire_fd_locked(as, old);
         as->state = ST_CONNECTED; as->connected_at = time(nullptr);
@@ -698,6 +709,9 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         if (r >= 0) { op->done = (size_t)r; *st = 0; return 1; }
         if (errno != EAGAIN) { *st = errno_status(errno); return 1; }
         pthread_mutex_lock(&as->m);
+        if (as->closed) { pthread_mutex_unlock(&as->m); *st = S_CANCELLED; return 1; }
+        op->tracked = true;
+        s->accepted_ops.push_back(op);
         as->rq.push_back(op);
         update_interest(as);
         pthread_mutex_unlock(&as->m);
@@ -809,6 +823,14 @@ void tt_ws2::discard(sock_op *op)
 /* any thread (also the reactor): no TEB access */
 void tt_ws2::finish(sock_op *op, DWORD status, bool sync)
 {
+    if (op->tracked && op->owner && op->owner->u.file.sock) {
+        tt_sock *ls = op->owner->u.file.sock;
+        pthread_mutex_lock(&ls->m);
+        for (auto it = ls->accepted_ops.begin(); it != ls->accepted_ops.end(); ++it)
+            if (*it == op) { ls->accepted_ops.erase(it); break; }
+        pthread_mutex_unlock(&ls->m);
+        op->tracked = false;
+    }
     DWORD bytes = (DWORD)op->done;
     if (op->cb && op->thread) {
         op->ov->InternalHigh = bytes;
@@ -874,6 +896,30 @@ int tt_ws2::submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes)
     set_wsa(WSA_IO_PENDING);
     return SOCKET_ERROR;
 }
+/* ls->m held: cancel AcceptEx ops that moved onto their accept socket's rq (lock order: ls->m -> as->m) */
+void tt_ws2::cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std::vector<sock_op *> &out)
+{
+    for (auto it = ls->accepted_ops.begin(); it != ls->accepted_ops.end(); ) {
+        sock_op *op = *it;
+        if ((ov && op->ov != ov) || (only && op->issuer != only->serial)) { ++it; continue; }
+        tt_sock *as = op->acc ? op->acc->u.file.sock : nullptr;
+        bool found = false;
+        if (as) {
+            pthread_mutex_lock(&as->m);
+            for (auto ait = as->rq.begin(); ait != as->rq.end(); ++ait) {
+                if (*ait == op) {
+                    as->rq.erase(ait);
+                    update_interest(as);
+                    found = true;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&as->m);
+        }
+        it = ls->accepted_ops.erase(it);
+        if (found) out.push_back(op);
+    }
+}
 bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only)
 {
     tt_sock *s = o->u.file.sock;
@@ -883,6 +929,7 @@ bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only)
     for (std::deque<sock_op *> *q : { &s->rq, &s->wq, &s->notes })
         for (auto it = q->begin(); it != q->end(); )
             if ((!ov || (*it)->ov == ov) && (!only || (*it)->issuer == only->serial)) { c.push_back(*it); it = q->erase(it); } else ++it;
+    cancel_accepted_locked(s, ov, only, c);
     if (!c.empty()) update_interest(s);
     pthread_mutex_unlock(&s->m);
     for (sock_op *op : c) finish(op, S_CANCELLED, false);

@@ -17,7 +17,13 @@ static WINAPI BOOL tt_AcceptEx(SOCKET ls, SOCKET as, void *buf, DWORD rlen, DWOR
     sref l, a;
     if (!l.get(ls) || !a.get(as)) return FALSE;
     if (!ov || !buf) { set_wsa(WSAEFAULT); return FALSE; }
+    if (bytes && !user_writable(bytes, sizeof *bytes)) { set_wsa(WSAEFAULT); return FALSE; }
     if (l.s->state != ST_LISTENING || a.s->state != ST_FRESH || llen < 16 + 4 || rmlen < 16 + 4) { set_wsa(WSAEINVAL); return FALSE; }
+    uint64_t total = (uint64_t)rlen + (uint64_t)llen + (uint64_t)rmlen;
+    if (total > UINT32_MAX || total > (uint64_t)SIZE_MAX || (uintptr_t)buf + (size_t)total < (uintptr_t)buf ||
+        (rlen && !user_writable(buf, rlen)) || !user_writable((char *)buf + rlen, (size_t)llen + (size_t)rmlen)) {
+        set_wsa(WSAEFAULT); return FALSE;
+    }
     sock_op *op = new_op(l.o.get(), ov, nullptr);
     op->kind = OP_ACCEPT;
     op->acc = a.o.release(); op->abuf = (char *)buf; op->rlen = rlen; op->llen = llen; op->rmlen = rmlen;
@@ -335,25 +341,34 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         return done((DWORD)rows.size());
     }
     case 0xC8000019: {   /* SIO_ADDRESS_LIST_SORT: reachable destinations first, otherwise in the given order */
-        if (!in || inl < sizeof(INT) || !out) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-        INT n = *(const INT *)in;
+        if (!in || !out || inl < sizeof(void *) || outl < sizeof(void *) ||
+            !user_readable(in, sizeof(void *))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        INT n = 0; memcpy(&n, in, sizeof n);
+        if (n < 0 || (size_t)n > (inl - sizeof(void *)) / sizeof(WS_SOCKET_ADDRESS) ||
+            (size_t)n > (outl - sizeof(void *)) / sizeof(WS_SOCKET_ADDRESS)) {
+            set_wsa(WSAEFAULT); return SOCKET_ERROR;
+        }
         size_t need = sizeof(void *) + (size_t)n * sizeof(WS_SOCKET_ADDRESS);
-        if (n < 0 || inl < need || outl < need) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        if (!user_readable(in, need) || !user_writable(out, need)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         const WS_SOCKET_ADDRESS *src = (const WS_SOCKET_ADDRESS *)((const char *)in + sizeof(void *));
         std::vector<std::pair<int, WS_SOCKET_ADDRESS>> v;
         for (INT i = 0; i < n; i++) {
-            sockaddr_storage d; socklen_t dl = addr_in(src[i].lpSockaddr, src[i].iSockaddrLength, &d);
-            if (d.ss_family == AF_INET && !((sockaddr_in *)&d)->sin_port) ((sockaddr_in *)&d)->sin_port = htons(9);
-            if (d.ss_family == AF_INET6 && !((sockaddr_in6 *)&d)->sin6_port) ((sockaddr_in6 *)&d)->sin6_port = htons(9);
-            int u = socket(d.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-            bool ok = u >= 0 && !connect(u, (sockaddr *)&d, dl);
-            if (u >= 0) close(u);
-            v.push_back({ ok ? 0 : 1, src[i] });
+            WS_SOCKET_ADDRESS sa; memcpy(&sa, &src[i], sizeof sa);
+            sockaddr_storage d; socklen_t dl = addr_in(sa.lpSockaddr, sa.iSockaddrLength, &d);
+            bool ok = false;
+            if (dl) {
+                if (d.ss_family == AF_INET && !((sockaddr_in *)&d)->sin_port) ((sockaddr_in *)&d)->sin_port = htons(9);
+                if (d.ss_family == AF_INET6 && !((sockaddr_in6 *)&d)->sin6_port) ((sockaddr_in6 *)&d)->sin6_port = htons(9);
+                int u = socket(d.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+                ok = u >= 0 && !connect(u, (sockaddr *)&d, dl);
+                if (u >= 0) close(u);
+            }
+            v.push_back({ ok ? 0 : 1, sa });
         }
         std::stable_sort(v.begin(), v.end(), [](const std::pair<int, WS_SOCKET_ADDRESS> &a, const std::pair<int, WS_SOCKET_ADDRESS> &b) { return a.first < b.first; });
-        *(INT *)out = n;
+        memcpy(out, &n, sizeof n);
         WS_SOCKET_ADDRESS *dst = (WS_SOCKET_ADDRESS *)((char *)out + sizeof(void *));
-        for (INT i = 0; i < n; i++) dst[i] = v[(size_t)i].second;
+        for (INT i = 0; i < n; i++) memcpy(&dst[i], &v[(size_t)i].second, sizeof(WS_SOCKET_ADDRESS));
         return done((DWORD)need);
     }
     case 0xD8000027: {   /* SIO_TCP_INFO: TCP_INFO_v0/v1 from the kernel's tcp_info */

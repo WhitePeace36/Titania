@@ -148,28 +148,36 @@ int tt_ws2::host_getaddrinfo(const char *node, const char *service, const addrin
         return own_addresses(service, hints, res);
     return getaddrinfo(node, service, hints, res);
 }
-static WINAPI int tt_getaddrinfo(const char *node, const char *service, const ws_addrinfo *hints, ws_addrinfo **out)
+/* TEB-free core: safe on gai_lookup's native pthread (never calls set_wsa / tt_teb). */
+static int getaddrinfo_core(const char *node, const char *service, const ws_addrinfo *hints, ws_addrinfo **out)
 {
-    if (not_started()) return WSANOTINITIALISED;
+    *out = nullptr;
+    if (!__atomic_load_n(&wsa_started, __ATOMIC_RELAXED)) return WSANOTINITIALISED;
     addrinfo h = {}, *res = nullptr;
     if (hints) { h.ai_flags = ai_flags_from_win(hints->ai_flags); h.ai_family = family_from_win(hints->ai_family); h.ai_socktype = hints->ai_socktype; h.ai_protocol = hints->ai_protocol; }
-    *out = nullptr;
     int r = host_getaddrinfo(node, service, hints ? &h : nullptr, &res);
-    if (r) { int e = eai_to_wsa(r); set_wsa(e); return e; }
+    if (r) return eai_to_wsa(r);
     *out = convert_ai(res);
     freeaddrinfo(res);
     return 0;
 }
-static WINAPI void tt_freeaddrinfo(ws_addrinfo *a) { while (a) { ws_addrinfo *n = a->ai_next; free(a); a = n; } }
-
-static WINAPI int tt_GetAddrInfoW(LPCWSTR node, LPCWSTR service, const ws_addrinfow *hints, ws_addrinfow **out)
+static WINAPI int tt_getaddrinfo(const char *node, const char *service, const ws_addrinfo *hints, ws_addrinfo **out)
 {
     if (not_started()) return WSANOTINITIALISED;
+    int r = getaddrinfo_core(node, service, hints, out);
+    if (r) set_wsa(r);
+    return r;
+}
+static WINAPI void tt_freeaddrinfo(ws_addrinfo *a) { while (a) { ws_addrinfo *n = a->ai_next; free(a); a = n; } }
+
+static int getaddrinfow_core(LPCWSTR node, LPCWSTR service, const ws_addrinfow *hints, ws_addrinfow **out)
+{
+    *out = nullptr;
+    if (!__atomic_load_n(&wsa_started, __ATOMIC_RELAXED)) return WSANOTINITIALISED;
     tt::U8 n(node), s(service);
     ws_addrinfo h = {}, *res = nullptr;
     if (hints) { h.ai_flags = hints->ai_flags; h.ai_family = hints->ai_family; h.ai_socktype = hints->ai_socktype; h.ai_protocol = hints->ai_protocol; }
-    int r = tt_getaddrinfo(n.c_str(), s.c_str(), hints ? &h : nullptr, &res);
-    *out = nullptr;
+    int r = getaddrinfo_core(n.c_str(), s.c_str(), hints ? &h : nullptr, &res);
     if (r) return r;
     ws_addrinfow *head = nullptr, **tail = &head;
     for (ws_addrinfo *a = res; a; a = a->ai_next) {
@@ -186,6 +194,13 @@ static WINAPI int tt_GetAddrInfoW(LPCWSTR node, LPCWSTR service, const ws_addrin
     tt_freeaddrinfo(res);
     *out = head;
     return 0;
+}
+static WINAPI int tt_GetAddrInfoW(LPCWSTR node, LPCWSTR service, const ws_addrinfow *hints, ws_addrinfow **out)
+{
+    if (not_started()) return WSANOTINITIALISED;
+    int r = getaddrinfow_core(node, service, hints, out);
+    if (r) set_wsa(r);
+    return r;
 }
 static WINAPI void tt_FreeAddrInfoW(ws_addrinfow *a) { while (a) { ws_addrinfow *n = a->ai_next; free(a); a = n; } }
 
@@ -619,7 +634,7 @@ static int gai_ex(const WCHAR *name, const WCHAR *service, const ws_addrinfoexw 
     ws_addrinfow h = {}, *res = nullptr;
     if (hints) { h.ai_flags = hints->ai_flags; h.ai_family = hints->ai_family; h.ai_socktype = hints->ai_socktype; h.ai_protocol = hints->ai_protocol; }
     *out = nullptr;
-    int r = tt_GetAddrInfoW(name, service, hints ? &h : nullptr, &res);
+    int r = getaddrinfow_core(name, service, hints ? &h : nullptr, &res);
     if (r) return r;
     ws_addrinfoexw *head = nullptr, **tail = &head;
     for (ws_addrinfow *a = res; a; a = a->ai_next) {
