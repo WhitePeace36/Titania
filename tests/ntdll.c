@@ -5039,6 +5039,364 @@ static void test_topic340_parity(void)
     }
 }
 
+static DWORD WINAPI topic350_wait_worker(void *arg)
+{
+    WaitForSingleObject((HANDLE)arg, 10000);
+    return 0;
+}
+static void CALLBACK topic350_dummy_apc(ULONG_PTR arg) { (void)arg; }
+
+static void test_topic350_parity(void)
+{
+    NTF(NTSTATUS, NtWaitForSingleObject, HANDLE, BOOLEAN, const LARGE_INTEGER *);
+    NTF(NTSTATUS, NtWaitForMultipleObjects, ULONG, const HANDLE *, int, BOOLEAN, const LARGE_INTEGER *);
+    NTF(NTSTATUS, NtDelayExecution, BOOLEAN, const LARGE_INTEGER *);
+    NTF(NTSTATUS, NtSignalAndWaitForSingleObject, HANDLE, HANDLE, BOOLEAN, const LARGE_INTEGER *);
+    NTF(NTSTATUS, NtCreateKeyedEvent, HANDLE *, ACCESS_MASK, OA *, ULONG);
+    NTF(NTSTATUS, NtWaitForKeyedEvent, HANDLE, void *, BOOLEAN, const LARGE_INTEGER *);
+    NTF(NTSTATUS, NtReleaseKeyedEvent, HANDLE, void *, BOOLEAN, const LARGE_INTEGER *);
+    NTF(NTSTATUS, NtAlertThreadByThreadId, HANDLE);
+    NTF(NTSTATUS, NtWaitForAlertByThreadId, void *, const LARGE_INTEGER *);
+    NTF(NTSTATUS, NtCreateTimer, HANDLE *, ACCESS_MASK, OA *, int);
+    NTF(NTSTATUS, NtSetTimer, HANDLE, const LARGE_INTEGER *, void *, void *, BOOLEAN, LONG, BOOLEAN *);
+    NTF(NTSTATUS, NtQueryTimer, HANDLE, int, void *, ULONG, ULONG *);
+    NTF(NTSTATUS, NtOpenThread, HANDLE *, ACCESS_MASK, OA *, void *);
+    NTF(NTSTATUS, NtSuspendThread, HANDLE, ULONG *);
+    NTF(NTSTATUS, NtResumeThread, HANDLE, ULONG *);
+    NTF(NTSTATUS, NtQueueApcThread, HANDLE, void *, ULONG_PTR, ULONG_PTR, ULONG_PTR);
+    NTF(NTSTATUS, NtQueryObject, HANDLE, int, void *, ULONG, ULONG *);
+    NTF(NTSTATUS, NtQuerySystemInformation, int, void *, ULONG, ULONG *);
+    NTF(NTSTATUS, NtQueryInformationThread, HANDLE, int, void *, ULONG, ULONG *);
+    NTF(NTSTATUS, NtOpenFile, HANDLE *, ACCESS_MASK, OA *, IOSB *, ULONG, ULONG);
+    NTF(NTSTATUS, NtQueryAttributesFile, OA *, void *);
+    CHECK(pNtWaitForSingleObject && pNtWaitForMultipleObjects && pNtDelayExecution &&
+          pNtSignalAndWaitForSingleObject && pNtCreateKeyedEvent && pNtWaitForKeyedEvent &&
+          pNtReleaseKeyedEvent && pNtAlertThreadByThreadId && pNtWaitForAlertByThreadId &&
+          pNtCreateTimer && pNtSetTimer && pNtQueryTimer && pNtOpenThread && pNtSuspendThread &&
+          pNtResumeThread && pNtQueueApcThread && pNtQueryObject && pNtQuerySystemInformation &&
+          pNtQueryInformationThread && pNtOpenFile && pNtQueryAttributesFile);
+    if (!pNtWaitForSingleObject || !pNtWaitForMultipleObjects || !pNtDelayExecution ||
+        !pNtSignalAndWaitForSingleObject || !pNtCreateKeyedEvent || !pNtWaitForKeyedEvent ||
+        !pNtReleaseKeyedEvent || !pNtAlertThreadByThreadId || !pNtWaitForAlertByThreadId ||
+        !pNtCreateTimer || !pNtSetTimer || !pNtQueryTimer || !pNtOpenThread || !pNtSuspendThread ||
+        !pNtResumeThread || !pNtQueueApcThread || !pNtQueryObject || !pNtQuerySystemInformation ||
+        !pNtQueryInformationThread || !pNtOpenFile || !pNtQueryAttributesFile) return;
+
+    const NTSTATUS ST_AV = (NTSTATUS)0xC0000005;
+    const NTSTATUS ST_GUARD = (NTSTATUS)0x80000001;
+    const LARGE_INTEGER *bad_neg10000 = (const LARGE_INTEGER *)(INT_PTR)-10000;
+    const LARGE_INTEGER *bad_low = (const LARGE_INTEGER *)(ULONG_PTR)0x1000;
+    LARGE_INTEGER zero = { { 0 } };
+
+    /* ---- Part 1: Fault-safe NT wait/timeout probing ---- */
+    BYTE *pages = (BYTE *)VirtualAlloc(NULL, 0x3000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(pages != NULL);
+    if (pages) {
+        DWORD oldp = 0;
+        memset(pages, 0, 0x3000);
+        CHECK(VirtualProtect(pages + 0x1000, 0x1000, PAGE_NOACCESS, &oldp));
+        const LARGE_INTEGER *noacc = (const LARGE_INTEGER *)(pages + 0x1000);
+        const LARGE_INTEGER *straddle = (const LARGE_INTEGER *)(pages + 0x0FFC); /* 4 bytes RW, 4 bytes PAGE_NOACCESS */
+        LARGE_INTEGER *guard_p = (LARGE_INTEGER *)(pages + 0x2000);
+
+        /* 1a. NtWaitForSingleObject */
+        HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        CHECK(ev != NULL);
+        SetLastError(0x13572468u);
+        CHECK(pNtWaitForSingleObject((HANDLE)(LONG_PTR)-1, FALSE, bad_neg10000) == ST_AV);
+        CHECK(GetLastError() == 0x13572468u);
+        CHECK(pNtWaitForSingleObject(ev, FALSE, bad_low) == ST_AV);
+        CHECK(pNtWaitForSingleObject(ev, FALSE, noacc) == ST_AV);
+        CHECK(pNtWaitForSingleObject(ev, FALSE, straddle) == ST_AV);
+#ifdef _WIN64
+        CHECK(pNtWaitForSingleObject(ev, FALSE, (const LARGE_INTEGER *)(ULONG_PTR)0x0000800000000000ULL) == ST_AV);
+        CHECK(pNtWaitForSingleObject(ev, FALSE, (const LARGE_INTEGER *)(ULONG_PTR)0xffffffffff600000ULL) == ST_AV);
+#endif
+        CHECK(GetLastError() == 0x13572468u);
+        guard_p->QuadPart = 0;
+        CHECK(VirtualProtect(guard_p, 0x1000, PAGE_READWRITE | PAGE_GUARD, &oldp));
+        CHECK(pNtWaitForSingleObject(ev, FALSE, guard_p) == ST_GUARD);
+        CHECK(pNtWaitForSingleObject(ev, FALSE, guard_p) == 0x102 /* STATUS_TIMEOUT */);
+        CHECK(GetLastError() == 0x13572468u);
+
+        /* 1b. NtWaitForMultipleObjects */
+        HANDLE hs[2] = { ev, ev };
+        CHECK(pNtWaitForMultipleObjects(0, hs, 1, FALSE, &zero) == (NTSTATUS)0xC00000EF);
+        CHECK(pNtWaitForMultipleObjects(65, hs, 1, FALSE, &zero) == (NTSTATUS)0xC00000EF);
+        CHECK(pNtWaitForMultipleObjects(1, hs, 2, FALSE, &zero) == (NTSTATUS)0xC00000F1);
+        CHECK(pNtWaitForMultipleObjects(1, hs, -1, FALSE, &zero) == (NTSTATUS)0xC00000F1);
+        CHECK(pNtWaitForMultipleObjects(1, hs, 1, FALSE, bad_neg10000) == ST_AV);
+        CHECK(pNtWaitForMultipleObjects(1, hs, 1, FALSE, noacc) == ST_AV);
+        CHECK(pNtWaitForMultipleObjects(1, NULL, 1, FALSE, &zero) == ST_AV);
+        CHECK(pNtWaitForMultipleObjects(1, (const HANDLE *)(ULONG_PTR)0x1000, 1, FALSE, &zero) == ST_AV);
+        CHECK(pNtWaitForMultipleObjects(1, (const HANDLE *)(INT_PTR)-10000, 1, FALSE, &zero) == ST_AV);
+        CHECK(pNtWaitForMultipleObjects(1, (const HANDLE *)(pages + 0x1000), 1, FALSE, &zero) == ST_AV);
+        HANDLE *hstrad = (HANDLE *)(pages + 0x1000 - sizeof(HANDLE));
+        hstrad[0] = ev;
+        CHECK(pNtWaitForMultipleObjects(2, hstrad, 1, FALSE, &zero) == ST_AV);
+        ((HANDLE *)guard_p)[0] = ev;
+        CHECK(VirtualProtect(guard_p, 0x1000, PAGE_READWRITE | PAGE_GUARD, &oldp));
+        CHECK(pNtWaitForMultipleObjects(1, (const HANDLE *)guard_p, 1, FALSE, &zero) == ST_GUARD);
+        CHECK(pNtWaitForMultipleObjects(1, (const HANDLE *)guard_p, 1, FALSE, &zero) == 0x102);
+        CHECK(GetLastError() == 0x13572468u);
+
+        /* 1c. NtDelayExecution */
+        CHECK(pNtDelayExecution(FALSE, NULL) == ST_AV);
+        CHECK(pNtDelayExecution(TRUE, NULL) == ST_AV);
+        CHECK(pNtDelayExecution(FALSE, bad_neg10000) == ST_AV);
+        CHECK(pNtDelayExecution(TRUE, bad_neg10000) == ST_AV);
+        CHECK(pNtDelayExecution(FALSE, noacc) == ST_AV);
+        guard_p->QuadPart = 0;
+        CHECK(VirtualProtect(guard_p, 0x1000, PAGE_READWRITE | PAGE_GUARD, &oldp));
+        CHECK(pNtDelayExecution(FALSE, guard_p) == ST_GUARD);
+        CHECK(pNtDelayExecution(FALSE, guard_p) == 0);
+
+        /* 1d. NtSignalAndWaitForSingleObject: bad timeout must NOT signal sig */
+        HANDLE e1 = CreateEventW(NULL, TRUE, FALSE, NULL);
+        HANDLE e2 = CreateEventW(NULL, TRUE, TRUE, NULL);
+        SetLastError(0x24681357u);
+        CHECK(pNtSignalAndWaitForSingleObject(e1, e2, FALSE, bad_neg10000) == ST_AV);
+        CHECK(GetLastError() == 0x24681357u);
+        CHECK(WaitForSingleObject(e1, 0) == WAIT_TIMEOUT);
+        CHECK(pNtSignalAndWaitForSingleObject(e1, e2, FALSE, noacc) == ST_AV);
+        CHECK(WaitForSingleObject(e1, 0) == WAIT_TIMEOUT);
+        CloseHandle(e1); CloseHandle(e2);
+
+        /* 1e. Keyed events */
+        HANDLE ke = NULL;
+        CHECK(pNtCreateKeyedEvent(&ke, 0xF0003, NULL, 0) == 0 && ke != NULL);
+        CHECK(pNtWaitForKeyedEvent(NULL, (void *)0x10, FALSE, bad_neg10000) == ST_AV);
+        CHECK(pNtReleaseKeyedEvent(NULL, (void *)0x10, FALSE, bad_neg10000) == ST_AV);
+        if (ke) {
+            CHECK(pNtWaitForKeyedEvent(ke, (void *)0x10, FALSE, noacc) == ST_AV);
+            CHECK(pNtReleaseKeyedEvent(ke, (void *)0x10, FALSE, noacc) == ST_AV);
+            CloseHandle(ke);
+        }
+
+        /* 1f. NtWaitForAlertByThreadId: bad timeout must NOT consume pending alert */
+        CHECK(pNtAlertThreadByThreadId((HANDLE)(ULONG_PTR)GetCurrentThreadId()) == 0);
+        CHECK(pNtWaitForAlertByThreadId(NULL, bad_neg10000) == ST_AV);
+        CHECK(pNtWaitForAlertByThreadId(NULL, noacc) == ST_AV);
+        CHECK(pNtWaitForAlertByThreadId(NULL, &zero) == 0x101 /* STATUS_ALERTED */);
+
+        /* 1g. NtSetTimer: bad DueTime or unwritable PreviousState must NOT arm timer */
+        HANDLE tm = NULL;
+        CHECK(pNtCreateTimer(&tm, TIMER_ALL_ACCESS, NULL, 0) == 0 && tm != NULL);
+        if (tm) {
+            LARGE_INTEGER soon; soon.QuadPart = -100000; /* 10 ms */
+            CHECK(pNtSetTimer(tm, NULL, NULL, NULL, FALSE, 0, NULL) == ST_AV);
+            CHECK(pNtSetTimer(tm, bad_neg10000, NULL, NULL, FALSE, 0, NULL) == ST_AV);
+            CHECK(pNtSetTimer(tm, noacc, NULL, NULL, FALSE, 0, NULL) == ST_AV);
+            CHECK(pNtSetTimer(tm, &soon, NULL, NULL, FALSE, 0, (BOOLEAN *)(pages + 0x1000)) == ST_AV);
+            CHECK(pNtSetTimer(tm, &soon, NULL, NULL, FALSE, 0, (BOOLEAN *)(ULONG_PTR)0x100) == ST_AV);
+            struct { LARGE_INTEGER rem; BOOLEAN state; } tbi;
+            memset(&tbi, 0xCC, sizeof tbi);
+            CHECK(pNtQueryTimer(tm, 0, &tbi, 16, NULL) == 0 && tbi.rem.QuadPart == 0 && tbi.state == FALSE);
+            CloseHandle(tm);
+        }
+
+        CloseHandle(ev);
+        VirtualFree(pages, 0, MEM_RELEASE);
+    }
+
+    /* ---- Part 2: Thread access rights, NtSuspendThread, SystemProcessInformation, GLOBALROOT ---- */
+    {
+        typedef struct { HANDLE UniqueProcess, UniqueThread; } CID_;
+        ULONG obi[14];
+        DWORD mytid = GetCurrentThreadId();
+        CID_ self_cid = { (HANDLE)(ULONG_PTR)GetCurrentProcessId(), (HANDLE)(ULONG_PTR)mytid };
+        CONTEXT ctx; memset(&ctx, 0, sizeof ctx); ctx.ContextFlags = CONTEXT_CONTROL;
+        ULONG prev = 0xDEADBEEFu;
+
+        /* 2a. OpenThread(THREAD_QUERY_INFORMATION) on self */
+        HANDLE hq = OpenThread(THREAD_QUERY_INFORMATION, FALSE, mytid);
+        CHECK(hq != NULL);
+        if (hq) {
+            memset(obi, 0, sizeof obi);
+            CHECK(pNtQueryObject(hq, 0, obi, sizeof obi, NULL) == 0 && obi[1] == (THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION));
+            SetLastError(0); CHECK(SuspendThread(hq) == (DWORD)-1 && GetLastError() == ERROR_ACCESS_DENIED);
+            CHECK(pNtSuspendThread(hq, &prev) == ST_ACCESS_DENIED);
+            SetLastError(0); CHECK(ResumeThread(hq) == (DWORD)-1 && GetLastError() == ERROR_ACCESS_DENIED);
+            CHECK(pNtResumeThread(hq, &prev) == ST_ACCESS_DENIED);
+            SetLastError(0); CHECK(!GetThreadContext(hq, &ctx) && GetLastError() == ERROR_ACCESS_DENIED);
+            SetLastError(0); CHECK(!SetThreadContext(hq, &ctx) && GetLastError() == ERROR_ACCESS_DENIED);
+            SetLastError(0); CHECK(!TerminateThread(hq, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+            SetLastError(0); CHECK(QueueUserAPC(topic350_dummy_apc, hq, 0) == 0 && GetLastError() == ERROR_ACCESS_DENIED);
+            CHECK(pNtQueueApcThread(hq, (void *)topic350_dummy_apc, 0, 0, 0) == ST_ACCESS_DENIED);
+            CloseHandle(hq);
+        }
+
+        /* 2b. NtOpenThread with THREAD_QUERY_INFORMATION + OBJ_INHERIT, plus pointer validation */
+        HANDLE hnt = NULL;
+        OA oa = { sizeof oa, NULL, NULL, 2 /* OBJ_INHERIT */, NULL, NULL };
+        CHECK(pNtOpenThread(&hnt, THREAD_QUERY_INFORMATION, &oa, &self_cid) == 0 && hnt != NULL);
+        if (hnt) {
+            DWORD hflags = 0;
+            CHECK(GetHandleInformation(hnt, &hflags) && (hflags & HANDLE_FLAG_INHERIT) != 0);
+            memset(obi, 0, sizeof obi);
+            CHECK(pNtQueryObject(hnt, 0, obi, sizeof obi, NULL) == 0 && obi[1] == (THREAD_QUERY_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION));
+            CHECK(pNtSuspendThread(hnt, &prev) == ST_ACCESS_DENIED);
+            CloseHandle(hnt);
+        }
+        CHECK(pNtOpenThread((HANDLE *)(ULONG_PTR)0x100, THREAD_QUERY_INFORMATION, NULL, &self_cid) == ST_AV);
+        CHECK(pNtOpenThread(&hnt, THREAD_QUERY_INFORMATION, NULL, (void *)(ULONG_PTR)0x100) == ST_AV);
+        CHECK(pNtOpenThread(&hnt, THREAD_QUERY_INFORMATION, (OA *)(ULONG_PTR)0x100, &self_cid) == ST_AV);
+
+        /* 2c. OpenThread(0) & OpenThread(..., TRUE) inherit flag */
+        HANDLE h0 = OpenThread(0, FALSE, mytid);
+        CHECK(h0 != NULL);
+        if (h0) {
+            memset(obi, 0xFF, sizeof obi);
+            CHECK(pNtQueryObject(h0, 0, obi, sizeof obi, NULL) == 0 && obi[1] == 0);
+            SetLastError(0); CHECK(SuspendThread(h0) == (DWORD)-1 && GetLastError() == ERROR_ACCESS_DENIED);
+            CHECK(pNtSuspendThread(h0, &prev) == ST_ACCESS_DENIED);
+            SetLastError(0); CHECK(!GetThreadContext(h0, &ctx) && GetLastError() == ERROR_ACCESS_DENIED);
+            SetLastError(0); CHECK(!TerminateThread(h0, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+            CloseHandle(h0);
+        }
+        HANDLE hinh = OpenThread(THREAD_QUERY_INFORMATION, TRUE, mytid);
+        CHECK(hinh != NULL);
+        if (hinh) {
+            DWORD hflags = 0;
+            CHECK(GetHandleInformation(hinh, &hflags) && (hflags & HANDLE_FLAG_INHERIT) != 0);
+            CloseHandle(hinh);
+        }
+
+        /* 2d. NtSuspendThread bad prev pointer on GetCurrentThread() must NOT self-suspend */
+        CHECK(pNtSuspendThread(GetCurrentThread(), (ULONG *)(ULONG_PTR)0x100) == ST_AV);
+        CHECK(pNtSuspendThread(NULL, &prev) == ST_INVALID_HANDLE);
+        HANDLE ev2 = CreateEventW(NULL, TRUE, FALSE, NULL);
+        CHECK(pNtSuspendThread(ev2, &prev) == ST_TYPE_MISMATCH);
+
+        /* 2e. Worker thread: THREAD_RESUME vs THREAD_SUSPEND_RESUME, unaligned prev, and SystemProcessInformation ThreadState */
+        DWORD wtid = 0;
+        HANDLE w = CreateThread(NULL, 0, topic350_wait_worker, ev2, 0, &wtid);
+        CHECK(w != NULL && wtid != 0);
+        if (w) {
+            Sleep(20);
+            HANDLE hres = OpenThread(0x1000 /* THREAD_RESUME */, FALSE, wtid);
+            CHECK(hres != NULL);
+            if (hres) {
+                CHECK(ResumeThread(hres) == 0);
+                SetLastError(0); CHECK(SuspendThread(hres) == (DWORD)-1 && GetLastError() == ERROR_ACCESS_DENIED);
+                CHECK(pNtSuspendThread(hres, &prev) == ST_ACCESS_DENIED);
+                CloseHandle(hres);
+            }
+            HANDLE hsr = OpenThread(THREAD_SUSPEND_RESUME, FALSE, wtid);
+            CHECK(hsr != NULL);
+            if (hsr) {
+                BYTE unaligned_buf[8]; memset(unaligned_buf, 0xAA, sizeof unaligned_buf);
+                ULONG *unaligned_prev = (ULONG *)(unaligned_buf + 1);
+                CHECK(pNtSuspendThread(hsr, unaligned_prev) == 0);
+                ULONG got_prev = 99; memcpy(&got_prev, unaligned_prev, sizeof got_prev);
+                CHECK(got_prev == 0);
+                CHECK(ResumeThread(hsr) == 1);
+                SetLastError(0); CHECK(!GetThreadContext(hsr, &ctx) && GetLastError() == ERROR_ACCESS_DENIED);
+                SetLastError(0); CHECK(!TerminateThread(hsr, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+                CloseHandle(hsr);
+            }
+
+            /* 2f. SystemProcessInformation (5) ThreadState & NtQueryInformationThread(9) */
+            typedef struct {
+                LONGLONG KernelTime, UserTime, CreateTime;
+                ULONG WaitTime;
+                void *StartAddress;
+                HANDLE UniqueProcess, UniqueThread;
+                LONG Priority, BasePriority;
+                ULONG ContextSwitches, ThreadState, WaitReason, Reserved;
+            } STI350_;
+            typedef struct {
+                ULONG NextEntryOffset, NumberOfThreads;
+                LONGLONG WorkingSetPrivateSize;
+                ULONG HardFaultCount, NumberOfThreadsHighWatermark;
+                ULONGLONG CycleTime;
+                LONGLONG CreateTime, UserTime, KernelTime;
+                USTR ImageName;
+                LONG BasePriority;
+                HANDLE UniqueProcessId, InheritedFromUniqueProcessId;
+                ULONG HandleCount, SessionId;
+                ULONG_PTR UniqueProcessKey;
+                SIZE_T VmCounters[12];
+                ULONGLONG IoCounters[6];
+            } SPI350_;
+            ULONG need = 0, got = 0;
+            CHECK(pNtQuerySystemInformation(5, NULL, 0, &need) == ST_INFO_LENGTH_MISMATCH && need > 0);
+            BYTE *sbuf = (BYTE *)calloc(1, need + 4096);
+            CHECK(sbuf != NULL);
+            if (sbuf) {
+                CHECK(pNtQuerySystemInformation(5, sbuf, need + 4096, &got) == 0);
+                DWORD mypid = GetCurrentProcessId();
+                int saw_self_running = 0, saw_worker_waiting = 0;
+                void *spi_self_start = NULL;
+                for (const BYTE *p = sbuf; ; ) {
+                    const SPI350_ *sp = (const SPI350_ *)p;
+                    if ((DWORD)(ULONG_PTR)sp->UniqueProcessId == mypid) {
+                        const STI350_ *ts = (const STI350_ *)(p + sizeof(SPI350_));
+                        for (ULONG j = 0; j < sp->NumberOfThreads; j++) {
+                            DWORD tid = (DWORD)(ULONG_PTR)ts[j].UniqueThread;
+                            if (tid == mytid) {
+                                CHECK(ts[j].ThreadState == 2 && ts[j].WaitReason == 0);
+                                saw_self_running = (ts[j].ThreadState == 2);
+                                spi_self_start = ts[j].StartAddress;
+                            } else if (tid == wtid) {
+                                CHECK(ts[j].ThreadState == 5);
+                                saw_worker_waiting = (ts[j].ThreadState == 5);
+                            }
+                        }
+                        break;
+                    }
+                    if (!sp->NextEntryOffset) break;
+                    p += sp->NextEntryOffset;
+                }
+                CHECK(saw_self_running && saw_worker_waiting && spi_self_start != NULL);
+                void *qit_start = NULL;
+                CHECK(pNtQueryInformationThread(GetCurrentThread(), 9, &qit_start, sizeof qit_start, NULL) == 0 &&
+                      qit_start != NULL && qit_start == spi_self_start);
+                free(sbuf);
+            }
+
+            SetEvent(ev2);
+            WaitForSingleObject(w, 5000);
+            CloseHandle(w);
+        }
+        CloseHandle(ev2);
+    }
+
+    /* ---- Part 3: NT-layer GLOBALROOT, \Device\HarddiskVolume1, \SystemRoot ---- */
+    {
+        const WCHAR *ok_paths[] = {
+            L"\\SystemRoot\\System32\\ntdll.dll",
+            L"\\??\\GLOBALROOT\\SystemRoot\\System32\\ntdll.dll",
+            L"\\DosDevices\\GLOBALROOT\\SystemRoot\\System32\\ntdll.dll",
+            L"\\GLOBAL??\\GLOBALROOT\\SystemRoot\\System32\\ntdll.dll",
+            L"\\Device\\HarddiskVolume1\\Windows\\System32\\ntdll.dll",
+            L"\\??\\GLOBALROOT\\Device\\HarddiskVolume1\\Windows\\System32\\ntdll.dll",
+            L"\\DosDevices\\GLOBALROOT\\Device\\HarddiskVolume1\\Windows\\System32\\ntdll.dll",
+            L"\\GLOBAL??\\GLOBALROOT\\Device\\HarddiskVolume1\\Windows\\System32\\ntdll.dll",
+        };
+        BYTE fbi[40];
+        for (size_t i = 0; i < sizeof ok_paths / sizeof ok_paths[0]; i++) {
+            USTR u; us(&u, ok_paths[i]);
+            OA oa = { sizeof oa, NULL, &u, 0x40 /* OBJ_CASE_INSENSITIVE */, NULL, NULL };
+            memset(fbi, 0, sizeof fbi);
+            CHECK(pNtQueryAttributesFile(&oa, fbi) == 0);
+            HANDLE fh = NULL; IOSB io = { { 0 }, 0 };
+            CHECK(pNtOpenFile(&fh, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &io, FILE_SHARE_READ | FILE_SHARE_WRITE, 0x20) == 0 && fh != NULL);
+            if (fh) CloseHandle(fh);
+        }
+        const WCHAR *bad_devs[] = { L"\\Device\\Afd", L"\\??\\GLOBALROOT\\Device\\Afd" };
+        for (size_t i = 0; i < sizeof bad_devs / sizeof bad_devs[0]; i++) {
+            USTR u; us(&u, bad_devs[i]);
+            OA oa = { sizeof oa, NULL, &u, 0x40, NULL, NULL };
+            CHECK(pNtQueryAttributesFile(&oa, fbi) == ST_PATH_NOT_FOUND);
+        }
+        HANDLE wf = CreateFileW(L"\\\\?\\GLOBALROOT\\SystemRoot\\System32\\ntdll.dll",
+                                GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(wf != INVALID_HANDLE_VALUE);
+        if (wf != INVALID_HANDLE_VALUE) CloseHandle(wf);
+    }
+}
+
 int main(int argc, char **argv)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -5513,6 +5871,7 @@ int main(int argc, char **argv)
     test_known_dlls();
     test_object_types_info();
     test_topic340_parity();
+    test_topic350_parity();
 
     if (!fails) printf("NTDLL OK\n");
     return fails;

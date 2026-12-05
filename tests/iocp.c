@@ -310,6 +310,33 @@ static void test_nt_remove(void)
         CHECK(dt >= 80);   /* waited for post_later's packet */
         WaitForSingleObject(th, 5000); CloseHandle(th);
     }
+    /* Fault-safe probing of timeout & output pointers BEFORE dequeuing packets */
+    {
+        const LARGE_INTEGER *bad_to = (const LARGE_INTEGER *)(INT_PTR)-10000;
+        BYTE *ro = (BYTE *)VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
+        CHECK(ro != NULL);
+        PostQueuedCompletionStatus(p, 91, 92, (OVERLAPPED *)0x93);
+        CHECK(pNtRemoveIoCompletion(p, &key, &ctx, &io, (LARGE_INTEGER *)bad_to) == (LONG)0xC0000005);
+        CHECK(pNtRemoveIoCompletion(p, (ULONG_PTR *)(ULONG_PTR)0x100, &ctx, &io, &zero) == (LONG)0xC0000005);
+        if (ro) {
+            CHECK(pNtRemoveIoCompletion(p, (ULONG_PTR *)ro, &ctx, &io, &zero) == (LONG)0xC0000005);
+            CHECK(pNtRemoveIoCompletion(p, &key, (void **)ro, &io, &zero) == (LONG)0xC0000005);
+            CHECK(pNtRemoveIoCompletion(p, &key, &ctx, (IO_STATUS_BLOCK *)ro, &zero) == (LONG)0xC0000005);
+        }
+        CHECK(pNtRemoveIoCompletion(p, &key, &ctx, &io, &zero) == 0 && key == 92 && ctx == (void *)0x93 && io.Information == 91);
+
+        PostQueuedCompletionStatus(p, 94, 95, (OVERLAPPED *)0x96);
+        CHECK(pNtRemoveIoCompletionEx(p, fi, 4, &n, (LARGE_INTEGER *)bad_to, FALSE) == (LONG)0xC0000005);
+        CHECK(pNtRemoveIoCompletionEx(p, NULL, 4, &n, &zero, FALSE) == (LONG)0xC0000005);
+        CHECK(pNtRemoveIoCompletionEx(p, fi, 4, NULL, &zero, FALSE) == (LONG)0xC0000005);
+        if (ro) {
+            CHECK(pNtRemoveIoCompletionEx(p, (FIOCI *)ro, 1, &n, &zero, FALSE) == (LONG)0xC0000005);
+            CHECK(pNtRemoveIoCompletionEx(p, fi, 1, (ULONG *)ro, &zero, FALSE) == (LONG)0xC0000005);
+            VirtualFree(ro, 0, MEM_RELEASE);
+        }
+        n = 0;
+        CHECK(pNtRemoveIoCompletionEx(p, fi, 4, &n, &zero, FALSE) == 0 && n == 1 && fi[0].CompletionKey == 95 && fi[0].IoStatusBlock.Information == 94);
+    }
     CloseHandle(p);
 }
 
@@ -638,8 +665,16 @@ static void test_cancel_sync(void)
     Sleep(50);
     SetLastError(0xdeadbeef);
     CHECK(!CancelSynchronousIo(t) && GetLastError() == ERROR_NOT_FOUND);
-    /* (a handle without THREAD_TERMINATE fails with ERROR_ACCESS_DENIED; not testable here: OpenThread does not record
-       the rights of this process's thread handles yet) */
+    /* a handle without THREAD_TERMINATE fails with ERROR_ACCESS_DENIED */
+    {
+        HANDLE hq = OpenThread(THREAD_QUERY_INFORMATION, FALSE, GetThreadId(t));
+        CHECK(hq != NULL);
+        if (hq) {
+            SetLastError(0xdeadbeef);
+            CHECK(!CancelSynchronousIo(hq) && GetLastError() == ERROR_ACCESS_DENIED);
+            CloseHandle(hq);
+        }
+    }
     SetEvent(ev); sio_finish(t); CHECK(c.ok);
     CloseHandle(ev);
     /* an ended thread: nothing pending */

@@ -1375,6 +1375,20 @@ static void test_stub_in_image(void)
         CHECKX(mbi.Protect, PAGE_EXECUTE_READ);
         FreeLibrary(w32);
     }
+    /* Direct raw syscall: invalid Timeout pointer returns STATUS_ACCESS_VIOLATION instead of crashing (ARC Raiders Run 4) */
+    {
+        typedef NTSTATUS (WINAPI *f2)(BOOLEAN, const void *);
+        f3 raw_wait = (f3)raw_stub(40, N_WAIT_SINGLE);
+        f2 raw_delay = (f2)raw_stub(41, 0x34 /* NtDelayExecution */);
+        SetLastError(0x13572468u);
+        CHECKX(raw_wait((HANDLE)(LONG_PTR)-1, FALSE, (void *)(INT_PTR)-10000), (NTSTATUS)0xC0000005);
+        CHECKX(GetLastError(), 0x13572468u);
+        CHECKX(raw_wait((HANDLE)(LONG_PTR)-1, FALSE, (void *)(ULONG_PTR)0xffffffffff600000ULL), (NTSTATUS)0xC0000005);
+        CHECKX(raw_delay(FALSE, NULL), (NTSTATUS)0xC0000005);
+        CHECKX(raw_delay(FALSE, (void *)(INT_PTR)-10000), (NTSTATUS)0xC0000005);
+        CHECKX(raw_delay(TRUE, (void *)(INT_PTR)-10000), (NTSTATUS)0xC0000005);
+        CHECKX(GetLastError(), 0x13572468u);
+    }
 }
 #endif
 
