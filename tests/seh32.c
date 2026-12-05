@@ -647,6 +647,430 @@ static DWORD WINAPI veh32_churn_thread(void *arg)
     return 0;
 }
 
+/* ---- Topic 345: NtContinue/ZwContinue/RtlRestoreContext/KiUserExceptionDispatcher,
+ *      Dr0-Dr7 & FloatSave SEH edits, and i386 PEB.LoaderLock ---- */
+static volatile ULONG_PTR t345_apc_ran, t345_apc_arg;
+static void CALLBACK t345_apc_cb(ULONG_PTR p) { t345_apc_ran++; t345_apc_arg = p; }
+
+typedef NTSTATUS (WINAPI *nt_continue_t)(CONTEXT *, BOOLEAN);
+typedef void (__cdecl *rtl_restore_ctx_t)(CONTEXT *, EXCEPTION_RECORD *);
+
+static NTSTATUS call_ntcontinue_syscall(CONTEXT *ctx, BOOLEAN alert)
+{
+    /* Direct WOW64 syscall 0x43 (NtContinue): fs:[0xC0] expects [esp]=stub_ret, [esp+4]=caller_ret, [esp+8..]=args. */
+    NTSTATUS st = 0;
+    __asm__ volatile(
+        "pushl %2\n\t"
+        "pushl %1\n\t"
+        "pushl $0\n\t"
+        "movl $0x43, %%eax\n\t"
+        "call *%%fs:0xC0\n\t"
+        "addl $12, %%esp\n\t"
+        : "=a"(st)
+        : "r"(ctx), "r"((DWORD)alert)
+        : "ecx", "edx", "memory", "cc");
+    return st;
+}
+
+/* Pure-asm landing pads for NtContinue / ZwContinue / RtlRestoreContext so GCC register allocation never interferes. */
+static __attribute__((used)) volatile DWORD t345_got_regs[8];   /* eax, ebx, ecx, edx, esi, edi, eflags, esp */
+static __attribute__((used)) volatile DWORD t345_saved_sp;
+static __attribute__((used)) volatile WORD  t345_orig_cw, t345_got_cw;
+static __attribute__((used)) volatile double t345_got_st0;
+static __attribute__((used)) DWORD t345_got_xmm0[4], t345_in_xmm0[4];
+extern void t345_cont_land(void);
+extern void t345_fp_land(void);
+extern void t345_invoke_continue(void *fn, CONTEXT *ctx, int mode);
+__asm__(
+    ".text\n"
+    ".globl _t345_cont_land\n"
+    "_t345_cont_land:\n"
+    "    movl %eax, _t345_got_regs+0\n"
+    "    movl %ebx, _t345_got_regs+4\n"
+    "    movl %ecx, _t345_got_regs+8\n"
+    "    movl %edx, _t345_got_regs+12\n"
+    "    movl %esi, _t345_got_regs+16\n"
+    "    movl %edi, _t345_got_regs+20\n"
+    "    pushfl\n"
+    "    popl _t345_got_regs+24\n"
+    "    movl %esp, _t345_got_regs+28\n"
+    "    movl _t345_saved_sp, %esp\n"
+    "    popl %ebp\n"
+    "    popl %edi\n"
+    "    popl %esi\n"
+    "    popl %ebx\n"
+    "    ret\n"
+    ".globl _t345_fp_land\n"
+    "_t345_fp_land:\n"
+    "    fnstcw _t345_got_cw\n"
+    "    fstpl _t345_got_st0\n"
+    "    movups %xmm0, _t345_got_xmm0\n"
+    "    fldcw _t345_orig_cw\n"
+    "    movl _t345_saved_sp, %esp\n"
+    "    popl %ebp\n"
+    "    popl %edi\n"
+    "    popl %esi\n"
+    "    popl %ebx\n"
+    "    ret\n"
+    ".globl _t345_invoke_continue\n"
+    "_t345_invoke_continue:\n"
+    "    pushl %ebx\n"
+    "    pushl %esi\n"
+    "    pushl %edi\n"
+    "    pushl %ebp\n"
+    "    movl %esp, _t345_saved_sp\n"
+    "    movl 20(%esp), %eax\n"        /* fn */
+    "    movl 24(%esp), %ecx\n"        /* ctx */
+    "    movl 28(%esp), %edx\n"        /* mode: 0=Zw(F), 1=Nt(T), 2=syscall(F), 3=RtlRestore, 4=load xmm0 + Nt(F) */
+    "    cmpl $4, %edx\n"
+    "    jne 1f\n"
+    "    movups _t345_in_xmm0, %xmm0\n"
+    "    xorl %edx, %edx\n"
+    "1:\n"
+    "    cmpl $2, %edx\n"
+    "    je 2f\n"
+    "    cmpl $3, %edx\n"
+    "    je 3f\n"
+    "    pushl %edx\n"                 /* alert (0 or 1) */
+    "    pushl %ecx\n"                 /* ctx */
+    "    call *%eax\n"
+    "    jmp 9f\n"
+    "2:\n"
+    "    pushl $0\n"                   /* alert = FALSE */
+    "    pushl %ecx\n"                 /* ctx */
+    "    pushl $0\n"                   /* fake caller return address */
+    "    movl $0x43, %eax\n"           /* NtContinue syscall */
+    "    call *%fs:0xC0\n"
+    "    addl $12, %esp\n"
+    "    jmp 9f\n"
+    "3:\n"
+    "    pushl $0\n"                   /* rec = NULL */
+    "    pushl %ecx\n"                 /* ctx */
+    "    call *%eax\n"
+    "    addl $8, %esp\n"
+    "9:\n"
+    "    movl _t345_saved_sp, %esp\n"
+    "    popl %ebp\n"
+    "    popl %edi\n"
+    "    popl %esi\n"
+    "    popl %ebx\n"
+    "    ret\n");
+
+static volatile DWORD t345_dr_watch;
+static volatile DWORD t345_dr_flags_seen;
+static volatile int t345_dr_step_hits;
+static volatile DWORD t345_dr_dr6_seen;
+static EXCEPTION_DISPOSITION __cdecl t345_dr_set_handler(EXCEPTION_RECORD *rec, void *fr, CONTEXT *ctx, void *disp)
+{
+    (void)rec; (void)fr; (void)disp;
+    t345_dr_flags_seen = ctx->ContextFlags;
+    /* Deliberately do NOT OR CONTEXT_DEBUG_REGISTERS into ctx->ContextFlags: Windows already sets it! */
+    ctx->Dr0 = (DWORD)(ULONG_PTR)&t345_dr_watch;
+    ctx->Dr7 = 0x000D0001u;   /* L0=1, R/W0=01 (write), LEN0=11 (4 bytes) */
+    ctx->Eip += 10;           /* skip av_write (10 bytes) */
+    return ExceptionContinueExecution;
+}
+static EXCEPTION_DISPOSITION __cdecl t345_dr_trap_handler(EXCEPTION_RECORD *rec, void *fr, CONTEXT *ctx, void *disp)
+{
+    (void)fr; (void)disp;
+    if (rec->ExceptionCode == STATUS_SINGLE_STEP) {
+        t345_dr_step_hits++;
+        t345_dr_dr6_seen = ctx->Dr6;
+        ctx->Dr0 = 0; ctx->Dr7 = 0;
+        return ExceptionContinueExecution;
+    }
+    return ExceptionContinueSearch;
+}
+
+static volatile DWORD t345_fp_flags_seen;
+static volatile WORD t345_fp_new_cw;
+static EXCEPTION_DISPOSITION __cdecl t345_fp_edit_handler(EXCEPTION_RECORD *rec, void *fr, CONTEXT *ctx, void *disp)
+{
+    (void)rec; (void)fr; (void)disp;
+    t345_fp_flags_seen = ctx->ContextFlags;
+    /* Edit ONLY legacy FloatSave (ControlWord rounding mode -> round-down 0x0400, ST(0) -> 42.0L),
+     * leaving ExtendedRegisters and ContextFlags completely untouched! */
+    WORD cw = (WORD)ctx->FloatSave.ControlWord;
+    cw = (WORD)((cw & ~0x0C00u) | 0x0400u);
+    t345_fp_new_cw = cw;
+    ctx->FloatSave.ControlWord = (ctx->FloatSave.ControlWord & 0xFFFF0000u) | cw;
+    long double v42 = 42.0L;
+    memcpy(ctx->FloatSave.RegisterArea, &v42, 10);
+    ctx->Eip += 10;           /* skip av_write (10 bytes) */
+    return ExceptionContinueExecution;
+}
+
+static volatile DWORD t345_kued_hits;
+static volatile DWORD t345_kued_code;
+static __attribute__((used)) void *t345_kued_tramp;
+static void __attribute__((used)) t345_kued_record(EXCEPTION_RECORD *rec, CONTEXT *ctx)
+{
+    if (rec && ctx) {
+        t345_kued_hits++;
+        t345_kued_code = rec->ExceptionCode;
+    }
+}
+extern void t345_kued_hook(void);
+__asm__(
+    ".text\n"
+    ".globl _t345_kued_hook\n"
+    "_t345_kued_hook:\n"
+    "    pushal\n"
+    "    pushfl\n"
+    "    movl 36(%esp), %eax\n"        /* [orig esp + 0] = EXCEPTION_RECORD * */
+    "    movl 40(%esp), %ecx\n"        /* [orig esp + 4] = CONTEXT * */
+    "    pushl %ecx\n"
+    "    pushl %eax\n"
+    "    call _t345_kued_record\n"
+    "    addl $8, %esp\n"
+    "    popfl\n"
+    "    popal\n"
+    "    jmp *_t345_kued_tramp\n");
+
+static volatile DWORD t345_bp_code;
+static void *volatile t345_bp_addr;
+static EXCEPTION_DISPOSITION __cdecl t345_bp_handler(EXCEPTION_RECORD *rec, void *fr, CONTEXT *ctx, void *disp)
+{
+    (void)fr; (void)disp;
+    if (rec->ExceptionCode == STATUS_BREAKPOINT) {
+        t345_bp_code = rec->ExceptionCode;
+        t345_bp_addr = rec->ExceptionAddress;
+        ctx->Eip += 1;   /* past int3 to ret */
+        return ExceptionContinueExecution;
+    }
+    return ExceptionContinueSearch;
+}
+
+static void topic345_tests(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    CHECK(nt != NULL && k32 != NULL);
+    nt_continue_t pNtContinue = (nt_continue_t)GetProcAddress(nt, "NtContinue");
+    nt_continue_t pZwContinue = (nt_continue_t)GetProcAddress(nt, "ZwContinue");
+    rtl_restore_ctx_t pRtlRestore = (rtl_restore_ctx_t)GetProcAddress(nt, "RtlRestoreContext");
+    rtl_restore_ctx_t pK32Restore = (rtl_restore_ctx_t)GetProcAddress(k32, "RtlRestoreContext");
+    BYTE *pKued = (BYTE *)GetProcAddress(nt, "KiUserExceptionDispatcher");
+    BYTE *pDbgBp = (BYTE *)GetProcAddress(nt, "DbgBreakPoint");
+    BYTE *pDbgUserBp = (BYTE *)GetProcAddress(nt, "DbgUserBreakPoint");
+    CHECK(pNtContinue != NULL && pZwContinue == pNtContinue);
+    CHECK(pRtlRestore != NULL && pK32Restore != NULL);
+    CHECK(pKued != NULL && pDbgBp != NULL && pDbgUserBp != NULL);
+
+    /* All 4 SEH exports + Dbg*BreakPoint lie inside ntdll's MEM_IMAGE PAGE_EXECUTE_READ image */
+    IMAGE_NT_HEADERS *nth = (IMAGE_NT_HEADERS *)((BYTE *)nt + ((IMAGE_DOS_HEADER *)nt)->e_lfanew);
+    void *nt_syms[] = { (void *)pNtContinue, (void *)pRtlRestore, (void *)pKued, (void *)pDbgBp, (void *)pDbgUserBp };
+    for (unsigned k = 0; k < sizeof nt_syms / sizeof nt_syms[0]; k++) {
+        MEMORY_BASIC_INFORMATION mbi;
+        CHECK(nt_syms[k] && (BYTE *)nt_syms[k] >= (BYTE *)nt && (BYTE *)nt_syms[k] < (BYTE *)nt + nth->OptionalHeader.SizeOfImage);
+        CHECK(VirtualQuery(nt_syms[k], &mbi, sizeof mbi) == sizeof mbi && mbi.Type == MEM_IMAGE && mbi.AllocationBase == nt && mbi.Protect == PAGE_EXECUTE_READ);
+    }
+    /* DbgBreakPoint / DbgUserBreakPoint are real in-image int3; ret stubs */
+    CHECK(pDbgBp[0] == 0xCC && pDbgBp[1] == 0xC3);
+    CHECK(pDbgUserBp[0] == 0xCC && pDbgUserBp[1] == 0xC3);
+    {
+        struct frame f;
+        NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+        t345_bp_code = 0; t345_bp_addr = NULL;
+        f.rec.Handler = (PEXCEPTION_ROUTINE)t345_bp_handler; f.info = NULL;
+        f.rec.Next = tib->ExceptionList; tib->ExceptionList = &f.rec;
+        ((void (WINAPI *)(void))pDbgBp)();
+        tib->ExceptionList = f.rec.Next;
+        CHECK(t345_bp_code == STATUS_BREAKPOINT && t345_bp_addr == (void *)pDbgBp);
+    }
+
+    /* NtContinue / ZwContinue invalid pointers -> STATUS_ACCESS_VIOLATION (API + direct WOW64 syscall 0x43) */
+    CHECK(pNtContinue(NULL, FALSE) == (NTSTATUS)0xC0000005);
+    CHECK(pNtContinue((CONTEXT *)(ULONG_PTR)0x100, FALSE) == (NTSTATUS)0xC0000005);
+    CHECK(pZwContinue(NULL, TRUE) == (NTSTATUS)0xC0000005);
+    CHECK(call_ntcontinue_syscall(NULL, FALSE) == (NTSTATUS)0xC0000005);
+
+    /* NtContinue(TRUE) + queued APC, ZwContinue(FALSE), direct syscall 0x43, RtlRestoreContext */
+    {
+        static BYTE alt_stack[4096];
+        DWORD target_esp = (DWORD)(((ULONG_PTR)alt_stack + sizeof alt_stack - 64u) & ~15u);
+        for (int mode = 0; mode < 4; mode++) {
+            CONTEXT ctx;
+            memset(&ctx, 0, sizeof ctx);
+            memset((void *)t345_got_regs, 0, sizeof t345_got_regs);
+            ctx.ContextFlags = CONTEXT_FULL;
+            RtlCaptureContext(&ctx);
+            ctx.Eip = (DWORD)(ULONG_PTR)t345_cont_land;
+            ctx.Esp = target_esp;
+            ctx.Eax = 0x11110001u + (DWORD)mode;
+            ctx.Ebx = 0x22220002u + (DWORD)mode;
+            ctx.Ecx = 0x33330003u + (DWORD)mode;
+            ctx.Edx = 0x44440004u + (DWORD)mode;
+            ctx.Esi = 0x55550005u + (DWORD)mode;
+            ctx.Edi = 0x66660006u + (DWORD)mode;
+            ctx.EFlags = (ctx.EFlags & ~0x00004CD5u) | 0x00000041u;   /* CF=1, ZF=1, DF=0, NT=0 */
+            if (mode == 1) {
+                t345_apc_ran = 0; t345_apc_arg = 0;
+                CHECK(QueueUserAPC(t345_apc_cb, GetCurrentThread(), 0xCAFE345u) != 0);
+            }
+            void *fn = mode == 0 ? (void *)pZwContinue : mode == 1 ? (void *)pNtContinue : mode == 3 ? (void *)pRtlRestore : NULL;
+            t345_invoke_continue(fn, &ctx, mode);
+            CHECK(t345_got_regs[0] == 0x11110001u + (DWORD)mode);
+            CHECK(t345_got_regs[1] == 0x22220002u + (DWORD)mode);
+            CHECK(t345_got_regs[2] == 0x33330003u + (DWORD)mode);
+            CHECK(t345_got_regs[3] == 0x44440004u + (DWORD)mode);
+            CHECK(t345_got_regs[4] == 0x55550005u + (DWORD)mode);
+            CHECK(t345_got_regs[5] == 0x66660006u + (DWORD)mode);
+            CHECK((t345_got_regs[6] & 0x0441u) == 0x0041u);
+            CHECK(t345_got_regs[7] == target_esp);
+            if (mode == 1) CHECK(t345_apc_ran == 1 && t345_apc_arg == 0xCAFE345u);
+        }
+    }
+
+    /* Inline-hook KiUserExceptionDispatcher (5-byte jmp rel32 over 14-byte hook-safe prologue) */
+    {
+        CHECK(pKued[0] == 0x8B && pKued[1] == 0xFF && pKued[14] == 0xFF && pKued[15] == 0x25);
+        BYTE *tr = (BYTE *)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        CHECK(tr != NULL);
+        if (tr) {
+            BYTE saved[6];
+            memcpy(saved, pKued, 6);
+            memcpy(tr, saved, 6);
+            tr[6] = 0xE9;
+            DWORD back = (DWORD)((pKued + 6) - (tr + 11));
+            memcpy(tr + 7, &back, 4);
+            FlushInstructionCache(GetCurrentProcess(), tr, 16);
+            t345_kued_tramp = tr;
+            t345_kued_hits = 0; t345_kued_code = 0;
+            DWORD oldp = 0, tmp = 0;
+            CHECK(VirtualProtect(pKued, 6, PAGE_EXECUTE_READWRITE, &oldp));
+            pKued[0] = 0xE9;
+            DWORD rel = (DWORD)((BYTE *)(void *)t345_kued_hook - (pKued + 5));
+            memcpy(pKued + 1, &rel, 4);
+            pKued[5] = 0x90;
+            FlushInstructionCache(GetCurrentProcess(), pKued, 6);
+            struct info hi;
+            run(av_write, sizeof av_write, &hi, 10);
+            memcpy(pKued, saved, 6);
+            FlushInstructionCache(GetCurrentProcess(), pKued, 6);
+            CHECK(VirtualProtect(pKued, 6, oldp, &tmp));
+            CHECK(hi.count == 1 && hi.code == STATUS_ACCESS_VIOLATION);
+            CHECK(t345_kued_hits == 1 && t345_kued_code == STATUS_ACCESS_VIOLATION);
+            VirtualFree(tr, 0, MEM_RELEASE);
+        }
+    }
+
+    /* SEH handler modifying Dr0/Dr7 without manually setting CONTEXT_DEBUG_REGISTERS */
+    {
+        struct frame f;
+        NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+        t345_dr_flags_seen = 0; t345_dr_watch = 0;
+        memcpy(code_mem, av_write, sizeof av_write);
+        FlushInstructionCache(GetCurrentProcess(), code_mem, sizeof av_write);
+        f.rec.Handler = (PEXCEPTION_ROUTINE)t345_dr_set_handler; f.info = NULL;
+        f.rec.Next = tib->ExceptionList; tib->ExceptionList = &f.rec;
+        ((void (*)(void))code_mem)();
+        tib->ExceptionList = f.rec.Next;
+        CHECK((t345_dr_flags_seen & CONTEXT_DEBUG_REGISTERS) == CONTEXT_DEBUG_REGISTERS);
+
+        CONTEXT dc;
+        memset(&dc, 0, sizeof dc);
+        dc.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        CHECK(GetThreadContext(GetCurrentThread(), &dc));
+        CHECK(dc.Dr0 == (DWORD)(ULONG_PTR)&t345_dr_watch && (dc.Dr7 & 0x000F0003u) == 0x000D0001u);
+
+        /* Trigger write watchpoint (if kernel permits perf_event hardware breakpoints, catch STATUS_SINGLE_STEP) */
+        struct frame tf;
+        t345_dr_step_hits = 0; t345_dr_dr6_seen = 0;
+        tf.rec.Handler = (PEXCEPTION_ROUTINE)t345_dr_trap_handler; tf.info = NULL;
+        tf.rec.Next = tib->ExceptionList; tib->ExceptionList = &tf.rec;
+        t345_dr_watch = 0x12345678u;
+        tib->ExceptionList = tf.rec.Next;
+        if (t345_dr_step_hits) CHECK(t345_dr_step_hits == 1 && (t345_dr_dr6_seen & 1u));
+
+        /* Clear debug registers */
+        dc.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        dc.Dr0 = dc.Dr1 = dc.Dr2 = dc.Dr3 = dc.Dr6 = dc.Dr7 = 0;
+        CHECK(SetThreadContext(GetCurrentThread(), &dc));
+    }
+
+    /* SEH handler modifying legacy FloatSave (ControlWord + ST(0)) without touching ExtendedRegisters */
+    {
+        WORD orig_cw = 0, got_cw = 0;
+        double init_v = 1.5, got_v = 0.0;
+        struct frame f;
+        NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+        t345_fp_flags_seen = 0; t345_fp_new_cw = 0;
+        memcpy(code_mem, av_write, sizeof av_write);
+        FlushInstructionCache(GetCurrentProcess(), code_mem, sizeof av_write);
+        f.rec.Handler = (PEXCEPTION_ROUTINE)t345_fp_edit_handler; f.info = NULL;
+        f.rec.Next = tib->ExceptionList; tib->ExceptionList = &f.rec;
+        __asm__ volatile(
+            "fnstcw %0\n\t"
+            "fldl %3\n\t"
+            "call *%4\n\t"
+            "fnstcw %1\n\t"
+            "fstpl %2\n\t"
+            "fldcw %0\n\t"
+            : "=m"(orig_cw), "=m"(got_cw), "=m"(got_v)
+            : "m"(init_v), "r"(code_mem)
+            : "eax", "ecx", "edx", "st", "memory", "cc");
+        tib->ExceptionList = f.rec.Next;
+        CHECK((t345_fp_flags_seen & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT);
+        CHECK((t345_fp_flags_seen & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS);
+        CHECK(got_cw == t345_fp_new_cw && (got_cw & 0x0C00u) == 0x0400u);
+        CHECK(got_v == 42.0);
+    }
+
+    /* NtContinue with CONTEXT_FLOATING_POINT only (no CONTEXT_EXTENDED_REGISTERS) restores FloatSave
+     * without clobbering XMM0! */
+    {
+        static BYTE fp_stack[4096];
+        DWORD xmm_in[4] = { 0x11223344u, 0x55667788u, 0x99AABBCCu, 0xDDEEFF00u };
+        CONTEXT ctx;
+        memset(&ctx, 0, sizeof ctx);
+        ctx.ContextFlags = CONTEXT_FULL;
+        RtlCaptureContext(&ctx);
+        __asm__ volatile("fnstcw %0" : "=m"(t345_orig_cw));
+        double seven = 7.0;
+        __asm__ volatile(
+            "fldl %1\n\t"
+            "fnsave %0\n\t"
+            "fwait\n\t"
+            "fldcw %2\n\t"
+            : "=m"(ctx.FloatSave)
+            : "m"(seven), "m"(t345_orig_cw)
+            : "st", "memory");
+        WORD want_cw = (WORD)((t345_orig_cw & ~0x0C00u) | 0x0800u);
+        ctx.FloatSave.ControlWord = (ctx.FloatSave.ControlWord & 0xFFFF0000u) | want_cw;
+        ctx.ContextFlags = CONTEXT_FULL | CONTEXT_FLOATING_POINT;   /* explicitly NO CONTEXT_EXTENDED_REGISTERS */
+        ctx.Eip = (DWORD)(ULONG_PTR)t345_fp_land;
+        ctx.Esp = (DWORD)(((ULONG_PTR)fp_stack + sizeof fp_stack - 64u) & ~15u);
+        t345_got_cw = 0; t345_got_st0 = 0.0; memset(t345_got_xmm0, 0, sizeof t345_got_xmm0);
+        memcpy(t345_in_xmm0, xmm_in, sizeof xmm_in);
+        __asm__ volatile("" : : : "memory");
+        t345_invoke_continue((void *)pNtContinue, &ctx, 4);
+        CHECK(t345_got_cw == want_cw && t345_got_st0 == 7.0);
+        CHECK(!memcmp(xmm_in, t345_got_xmm0, sizeof xmm_in));
+    }
+
+    /* i386 PEB->LoaderLock at offset 0x0A0 points to a valid RTL_CRITICAL_SECTION */
+    {
+        BYTE *peb = (BYTE *)((void **)NtCurrentTeb())[0x30 / 4];
+        CHECK(peb != NULL);
+        RTL_CRITICAL_SECTION *ll = peb ? *(RTL_CRITICAL_SECTION **)(peb + 0x0A0) : NULL;
+        CHECK(ll != NULL);
+        if (ll) {
+            CHECK(ll->LockCount == -1 && ll->RecursionCount == 0 && ll->OwningThread == NULL);
+            NTSTATUS (WINAPI *pLock)(ULONG, ULONG *, ULONG_PTR *) = (void *)GetProcAddress(nt, "LdrLockLoaderLock");
+            NTSTATUS (WINAPI *pUnlock)(ULONG, ULONG_PTR) = (void *)GetProcAddress(nt, "LdrUnlockLoaderLock");
+            CHECK(pLock && pUnlock);
+            if (pLock && pUnlock) {
+                ULONG disp = 0; ULONG_PTR cookie = 0;
+                CHECK(pLock(0, &disp, &cookie) == 0 && disp == 1 && cookie != 0);
+                CHECK(ll->OwningThread == (HANDLE)(ULONG_PTR)GetCurrentThreadId() && ll->RecursionCount == 1 && ll->LockCount == -2);
+                CHECK(pUnlock(0, cookie) == 0);
+                CHECK(ll->OwningThread == NULL && ll->RecursionCount == 0 && ll->LockCount == -1);
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "guardreject")) {
@@ -727,6 +1151,7 @@ int main(int argc, char **argv)
 
     guard_tests();
     diag_tests();
+    topic345_tests();
 
     /* fs:[0] SEH frame catching STATUS_ACCESS_VIOLATION / STATUS_GUARD_PAGE_VIOLATION from ntdll!MD5* */
     {

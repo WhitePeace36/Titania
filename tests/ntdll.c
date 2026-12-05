@@ -4364,7 +4364,7 @@ static void test_known_dlls(void)
         SIZE_T sret = 0;
         CHECK(pNtQuerySection(sec, 0, &sbi, sizeof sbi, &sret) == 0 && sbi.Attrs == 0x1000000 /* SEC_IMAGE */ && sbi.Size.QuadPart >= 0x1000);
         if (i == 4) {
-            /* Topic 340: \KnownDlls\user32.dll must carry full PE sections matching in-memory user32.dll */
+            /* Topic 340 + 345: \KnownDlls\user32.dll must carry full PE sections matching in-memory user32.dll */
             HMODULE u32 = GetModuleHandleA("user32.dll");
             if (!u32) u32 = LoadLibraryA("user32.dll");
             void *uview = NULL; SIZE_T uvsz = 0;
@@ -4376,18 +4376,47 @@ static void test_known_dlls(void)
                 CHECK(vnt->FileHeader.NumberOfSections >= 2 && vnt->FileHeader.NumberOfSections == mnt->FileHeader.NumberOfSections);
                 CHECK(vnt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress != 0);
                 CHECK(vnt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress != 0);
-#ifdef _WIN64
-                /* Byte-for-byte .text parity between \KnownDlls\user32.dll and live user32.dll */
                 const IMAGE_SECTION_HEADER *vs = IMAGE_FIRST_SECTION(vnt);
                 int checked_text = 0;
                 for (WORD si = 0; si < vnt->FileHeader.NumberOfSections; si++) {
                     if (!memcmp(vs[si].Name, ".text", 5)) {
-                        CHECK(vs[si].SizeOfRawData >= 0x1000 && !memcmp(vb + vs[si].VirtualAddress, mb + vs[si].VirtualAddress, vs[si].SizeOfRawData));
+                        DWORD va = vs[si].VirtualAddress, sz = vs[si].SizeOfRawData;
+                        CHECK(sz >= 0x1000 && va + sz <= uvsz);
+#ifdef _WIN64
+                        CHECK(!memcmp(vb + va, mb + va, sz));
+#else
+                        /* i386: apply .reloc delta (mb - vb) to a copy of view .text -> byte-for-byte parity */
+                        BYTE *copy = (BYTE *)malloc(sz);
+                        CHECK(copy != NULL);
+                        if (copy) {
+                            memcpy(copy, vb + va, sz);
+                            const IMAGE_DATA_DIRECTORY *rd = &vnt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+                            CHECK(rd->VirtualAddress && rd->Size >= 8);
+                            DWORD delta = (DWORD)((ULONG_PTR)mb - (ULONG_PTR)vb);
+                            for (DWORD at = 0; at + 8 <= rd->Size; ) {
+                                DWORD pg = 0, bsz = 0;
+                                memcpy(&pg, vb + rd->VirtualAddress + at, 4);
+                                memcpy(&bsz, vb + rd->VirtualAddress + at + 4, 4);
+                                if (bsz < 8 || bsz > rd->Size - at) break;
+                                for (DWORD k = 8; k + 2 <= bsz; k += 2) {
+                                    WORD e = 0; memcpy(&e, vb + rd->VirtualAddress + at + k, 2);
+                                    if ((e >> 12) == 3) {
+                                        DWORD rva = pg + (e & 0xFFFu);
+                                        if (rva >= va && rva + 4 <= va + sz) {
+                                            DWORD v = 0; memcpy(&v, copy + (rva - va), 4); v += delta; memcpy(copy + (rva - va), &v, 4);
+                                        }
+                                    }
+                                }
+                                at += bsz;
+                            }
+                            CHECK(!memcmp(copy, mb + va, sz));
+                            free(copy);
+                        }
+#endif
                         checked_text = 1;
                     }
                 }
                 CHECK(checked_text == 1);
-#endif
                 pNtUnmapViewOfSection(GetCurrentProcess(), uview);
             }
         }
@@ -4414,40 +4443,82 @@ static void test_known_dlls(void)
             DWORD sig = 0;
             memcpy(&sig, b + dos->e_lfanew, 4);
             CHECK(sig == 0x00004550);
-#ifdef _WIN64
-            if (i == 0) {
-                /* Verify \KnownDlls\ntdll.dll mapped export directory matches loaded ntdll.dll */
+            if (i == 0 || (sizeof(void *) == 4 && i == 6)) {
+                /* Verify \KnownDlls\ntdll.dll (and \KnownDlls32\ntdll.dll on i386) export directory matches loaded ntdll.dll */
                 HMODULE loaded = GetModuleHandleA("ntdll.dll");
                 const IMAGE_NT_HEADERS *lnth = (const IMAGE_NT_HEADERS *)((const unsigned char *)loaded + ((const IMAGE_DOS_HEADER *)loaded)->e_lfanew);
                 const IMAGE_NT_HEADERS *mnth = (const IMAGE_NT_HEADERS *)(b + dos->e_lfanew);
                 DWORD l_ed_rva = lnth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
                 DWORD m_ed_rva = mnth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
                 CHECK(l_ed_rva != 0 && m_ed_rva == l_ed_rva);
+                DWORD rtl_rva = 0;
                 if (m_ed_rva) {
                     const IMAGE_EXPORT_DIRECTORY *led = (const IMAGE_EXPORT_DIRECTORY *)((const unsigned char *)loaded + l_ed_rva);
                     const IMAGE_EXPORT_DIRECTORY *med = (const IMAGE_EXPORT_DIRECTORY *)(b + m_ed_rva);
-                    CHECK(med->NumberOfNames > 0 && med->NumberOfNames == led->NumberOfNames);
+                    CHECK(med->NumberOfNames > 0 && med->NumberOfNames == led->NumberOfNames && med->NumberOfFunctions == med->NumberOfNames);
                     const DWORD *mnames = (const DWORD *)(b + med->AddressOfNames);
-                    int found_ntclose = 0;
-                    for (DWORD k = 0; k < med->NumberOfNames; k++)
-                        if (!strcmp((const char *)(b + mnames[k]), "NtClose")) { found_ntclose = 1; break; }
-                    CHECK(found_ntclose);
+                    const DWORD *mfuncs = (const DWORD *)(b + med->AddressOfFunctions);
+                    const WORD *mords = (const WORD *)(b + med->AddressOfNameOrdinals);
+                    int found_ntclose = 0, found_ntcont = 0, found_kued = 0, bad_rva = 0;
+                    for (DWORD k = 0; k < med->NumberOfNames; k++) {
+                        const char *nm = (const char *)(b + mnames[k]);
+                        DWORD frva = mfuncs[mords[k]];
+                        if (!frva || frva >= mnth->OptionalHeader.SizeOfImage) bad_rva++;
+                        if (!strcmp(nm, "NtClose")) found_ntclose = 1;
+                        if (!strcmp(nm, "NtContinue")) found_ntcont = 1;
+                        if (!strcmp(nm, "KiUserExceptionDispatcher")) found_kued = 1;
+                        if (!strcmp(nm, "RtlNtStatusToDosError")) rtl_rva = frva;
+                    }
+                    CHECK(found_ntclose && found_ntcont && found_kued && !bad_rva);
                 }
-                /* H2: verify mapped \KnownDlls\ntdll.dll .text matches loaded in-memory ntdll.dll byte-for-byte */
+                /* Calling a thunk directly through the mapped \KnownDlls(32)\ntdll.dll view must work */
+                if (rtl_rva) {
+                    ULONG (WINAPI *pErr)(NTSTATUS) = (ULONG (WINAPI *)(NTSTATUS))(b + rtl_rva);
+                    CHECK(pErr((NTSTATUS)0xC0000005) == ERROR_NOACCESS);
+                }
+                /* Verify mapped \KnownDlls\ntdll.dll .text matches loaded in-memory ntdll.dll byte-for-byte */
                 const IMAGE_SECTION_HEADER *sec_hdr = IMAGE_FIRST_SECTION(mnth);
                 int checked_text = 0;
                 for (WORD si = 0; si < mnth->FileHeader.NumberOfSections; si++) {
                     if (!memcmp(sec_hdr[si].Name, ".text", 6)) {
                         DWORD va = sec_hdr[si].VirtualAddress, sz = sec_hdr[si].Misc.VirtualSize;
                         CHECK(va && sz >= 0x1000 && va + sz <= vsz);
+#ifdef _WIN64
                         CHECK(!memcmp((const unsigned char *)loaded + va, b + va, sz));
+#else
+                        BYTE *copy = (BYTE *)malloc(sz);
+                        CHECK(copy != NULL);
+                        if (copy) {
+                            memcpy(copy, b + va, sz);
+                            const IMAGE_DATA_DIRECTORY *rd = &mnth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+                            CHECK(rd->VirtualAddress && rd->Size >= 8);
+                            DWORD delta = (DWORD)((ULONG_PTR)loaded - (ULONG_PTR)b);
+                            for (DWORD at = 0; at + 8 <= rd->Size; ) {
+                                DWORD pg = 0, bsz = 0;
+                                memcpy(&pg, b + rd->VirtualAddress + at, 4);
+                                memcpy(&bsz, b + rd->VirtualAddress + at + 4, 4);
+                                if (bsz < 8 || bsz > rd->Size - at) break;
+                                for (DWORD k = 8; k + 2 <= bsz; k += 2) {
+                                    WORD e = 0; memcpy(&e, b + rd->VirtualAddress + at + k, 2);
+                                    if ((e >> 12) == 3) {
+                                        DWORD rva = pg + (e & 0xFFFu);
+                                        if (rva >= va && rva + 4 <= va + sz) {
+                                            DWORD v = 0; memcpy(&v, copy + (rva - va), 4); v += delta; memcpy(copy + (rva - va), &v, 4);
+                                        }
+                                    }
+                                }
+                                at += bsz;
+                            }
+                            CHECK(!memcmp(copy, (const unsigned char *)loaded + va, sz));
+                            free(copy);
+                        }
+#endif
                         checked_text = 1;
                         break;
                     }
                 }
                 CHECK(checked_text);
             }
-#endif
             CHECK(pNtUnmapViewOfSection(GetCurrentProcess(), base) == 0);
         }
         CloseHandle(sec);
@@ -4561,6 +4632,54 @@ static void test_known_dlls(void)
         CHECK((st == 0 || st == 0x40000003) && base != NULL);
         if (base) pNtUnmapViewOfSection(GetCurrentProcess(), base);
         CloseHandle(sec_ro);
+    }
+
+    /* 7. On-disk base DLLs (system32 on x64, SysWOW64 on i386): valid non-empty PE EAT + in-image RVAs */
+    {
+        char sysdir[MAX_PATH] = "";
+#ifdef _WIN64
+        UINT slen = GetSystemDirectoryA(sysdir, MAX_PATH);
+#else
+        UINT slen = GetSystemWow64DirectoryA(sysdir, MAX_PATH);
+#endif
+        CHECK(slen > 0);
+        static const char *const disk_dlls[] = { "ntdll.dll", "kernel32.dll", "kernelbase.dll", "user32.dll", "win32u.dll" };
+        for (size_t di = 0; di < sizeof disk_dlls / sizeof disk_dlls[0]; di++) {
+            char fpath[MAX_PATH + 32];
+            snprintf(fpath, sizeof fpath, "%s\\%s", sysdir, disk_dlls[di]);
+            HANDLE hf = CreateFileA(fpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+            CHECK(hf != INVALID_HANDLE_VALUE);
+            if (hf == INVALID_HANDLE_VALUE) continue;
+            DWORD fsz = GetFileSize(hf, NULL);
+            CHECK(fsz >= 0x200000);
+            BYTE *buf = fsz ? (BYTE *)malloc(fsz) : NULL;
+            DWORD got = 0;
+            CHECK(buf && ReadFile(hf, buf, fsz, &got, NULL) && got == fsz);
+            CloseHandle(hf);
+            if (buf && got == fsz) {
+                const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)buf;
+                CHECK(dos->e_magic == 0x5A4D && (DWORD)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS) <= fsz);
+                const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(buf + dos->e_lfanew);
+                CHECK(nt->Signature == 0x4550);
+                const IMAGE_DATA_DIRECTORY *edd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+                CHECK(edd->VirtualAddress && edd->VirtualAddress + sizeof(IMAGE_EXPORT_DIRECTORY) <= fsz);
+                const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(buf + edd->VirtualAddress);
+                CHECK(ed->NumberOfNames > 0 && ed->NumberOfFunctions == ed->NumberOfNames);
+                const DWORD *funcs = (const DWORD *)(buf + ed->AddressOfFunctions);
+                const WORD *ords = (const WORD *)(buf + ed->AddressOfNameOrdinals);
+                DWORD bad_rva = 0;
+                for (DWORD k = 0; k < ed->NumberOfNames; k++) {
+                    DWORD frva = funcs[ords[k]];
+                    if (!frva || frva >= nt->OptionalHeader.SizeOfImage) bad_rva++;
+                }
+                CHECK(bad_rva == 0);
+#ifndef _WIN64
+                const IMAGE_DATA_DIRECTORY *rdd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+                CHECK(rdd->VirtualAddress && rdd->Size >= 8 && rdd->VirtualAddress + rdd->Size <= fsz);
+#endif
+            }
+            free(buf);
+        }
     }
 
     if (dir32) CloseHandle(dir32);

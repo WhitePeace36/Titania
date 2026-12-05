@@ -1332,24 +1332,29 @@ static void test_env(void)
  * 64-bit image cannot reach the functions with an RVA, so there it leads to a thunk inside the image that jumps to it. */
 static void *export_target(void *p)
 {
+    if (!p) return NULL;
 #ifdef _WIN64
     /* On x86-64 every base-DLL export resolves to in-image code (syscall stub, k32/nt body,
      * 14-byte hook-safe prologue + FF 25 disp32 thunk, or CC C3 Dbg*BreakPoint): GetProcAddress
      * and the PE EAT return the exact same in-image address. */
     static const BYTE stub[4] = { 0x4C, 0x8B, 0xD1, 0xB8 };   /* mov r10, rcx; mov eax, n */
-    if (!p) return NULL;
     if (!memcmp(p, stub, 4) || ((BYTE *)p)[0] == 0xB8) return p;   /* syscall stub */
     if (!memcmp(p, "\x4C\x8B\x04\x24", 4)) return p;               /* kernel32!GetProcAddress body */
     if (!memcmp(p, "\xCC\xC3", 2)) return p;                       /* ntdll!DbgBreakPoint / DbgUserBreakPoint */
     if (!memcmp(p, "\x48\x8B\xC9\x48\x8B\xD2", 6) && ((BYTE *)p)[14] == 0xFF && ((BYTE *)p)[15] == 0x25) return p;
     return NULL;
 #else
-    return p;
+    /* On i386 every base-DLL code export resolves to in-image code (14-byte Win32 hotpatch/hook-safe
+     * prologue + FF 25 abs32 thunk, or CC C3 Dbg*BreakPoint), and Wow64Transition lives in .data. */
+    if (!memcmp(p, "\xCC\xC3", 2)) return p;
+    if (!memcmp(p, "\x8B\xFF\x8B\xC0\x8B\xC9", 6) && ((BYTE *)p)[14] == 0xFF && ((BYTE *)p)[15] == 0x25) return p;
+    /* In-image .data export (e.g. Wow64Transition) */
+    MEMORY_BASIC_INFORMATION mbi;
+    if (VirtualQuery(p, &mbi, sizeof mbi) == sizeof mbi && mbi.Type == MEM_IMAGE && mbi.Protect == PAGE_READONLY) return p;
+    return NULL;
 #endif
 }
-#ifdef _WIN64
 static DWORD WINAPI hook_target(void) { return 0x216; }
-#endif
 static void *export_by_walk(HMODULE m, const char *name, DWORD *in_dir)
 {
     BYTE *b = (BYTE *)m;
@@ -1564,33 +1569,24 @@ static void test_builtin_export_dir(void)
         DWORD in_dir = 1;
         void *p = m ? export_by_walk(m, want[i].name, &in_dir) : NULL;
         CHECK(p && !in_dir && export_target(p) == (void *)GetProcAddress(m, want[i].name));
-#ifdef _WIN64
         /* the thunk is code of the image: inside it, executable, outside the export data directory */
         IMAGE_NT_HEADERS *nh = (IMAGE_NT_HEADERS *)((BYTE *)m + ((IMAGE_DOS_HEADER *)m)->e_lfanew);
         MEMORY_BASIC_INFORMATION ti;
         CHECK(p && (BYTE *)p > (BYTE *)m && (BYTE *)p + 16 <= (BYTE *)m + nh->OptionalHeader.SizeOfImage);
         CHECK(p && VirtualQuery(p, &ti, sizeof ti) == sizeof ti && ti.State == MEM_COMMIT && ti.Protect == PAGE_EXECUTE_READ);
-#endif
-        /* review 88 M2: the entry is image memory of its module (it was a private allocation of its own) and lies in
-         * a section of the header (on x86-64 an executable one) */
-#ifdef _WIN64
+        /* review 88 M2: the entry is image memory of its module and lies in an executable .text section */
         MEMORY_BASIC_INFORMATION mi;
         CHECK(p && VirtualQuery(p, &mi, sizeof mi) == sizeof mi && mi.Type == MEM_IMAGE && mi.AllocationBase == (void *)m);
         HMODULE owner = NULL;
         CHECK(p && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (const char *)p, &owner) && owner == m);
-#endif
         IMAGE_NT_HEADERS *sh = (IMAGE_NT_HEADERS *)((BYTE *)m + ((IMAGE_DOS_HEADER *)m)->e_lfanew);
         IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(sh), *in = NULL;
         DWORD rva = p ? (DWORD)((BYTE *)p - (BYTE *)m) : 0;
         for (WORD si = 0; si < sh->FileHeader.NumberOfSections; si++)
             if (rva >= sec[si].VirtualAddress && rva < sec[si].VirtualAddress + sec[si].Misc.VirtualSize) in = &sec[si];
         CHECK(sh->OptionalHeader.SectionAlignment == 0x1000 && sh->OptionalHeader.SizeOfHeaders == 0x1000);
-#ifdef _WIN64
         CHECK(in && (in->Characteristics & IMAGE_SCN_MEM_EXECUTE) && !memcmp(in->Name, ".text", 6));
         CHECK(sh->OptionalHeader.BaseOfCode == in->VirtualAddress && sh->OptionalHeader.SizeOfCode == in->Misc.VirtualSize);
-#else
-        CHECK(!in);   /* 32-bit: the RVA wraps around to the function in the Linux binary, outside the image */
-#endif
     }
     {   /* M2: the directory, the header and an untouched builtin's header are image memory of the module too */
         BYTE *kb = (BYTE *)GetModuleHandleA("kernel32.dll");
@@ -1611,11 +1607,8 @@ static void test_builtin_export_dir(void)
         HMODULE (WINAPI *gmh)(const char *) = (HMODULE (WINAPI *)(const char *))export_by_walk(GetModuleHandleA("kernel32.dll"), "GetModuleHandleA", &d);
         CHECK(pid && pid() == GetCurrentProcessId());
         CHECK(gmh && gmh("ntdll.dll") == GetModuleHandleA("ntdll.dll") && !gmh("nosuchmodule.dll") && GetLastError() == ERROR_MOD_NOT_FOUND);
-#ifdef _WIN64
-        /* review 216 M1: a hook that writes a 14-byte absolute jump (jmp [rip+0] + address: PolyHook's abs mode, MinHook's
-         * fallback, overlays) at the export before GetCurrentProcessId in name order stays inside that export's entry:
-         * GetCurrentProcessId, called through its directory entry, still works (8-byte thunks: its first bytes became the
-         * high half of the hook's address) */
+        /* review 216 M1 + Topic 345: a hook patched over the export before GetCurrentProcessId stays inside that
+         * export's 32-byte slot: GetCurrentProcessId still works and the hook runs on both x64 and i386 */
         BYTE *kb = (BYTE *)GetModuleHandleA("kernel32.dll");
         IMAGE_NT_HEADERS *kh2 = (IMAGE_NT_HEADERS *)(kb + ((IMAGE_DOS_HEADER *)kb)->e_lfanew);
         IMAGE_EXPORT_DIRECTORY *ked = (IMAGE_EXPORT_DIRECTORY *)(kb + kh2->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress);
@@ -1630,19 +1623,27 @@ static void test_builtin_export_dir(void)
             memcpy(saved, prev, 16); memcpy(keep_next, next, 16);
             DWORD old = 0;
             CHECK(VirtualProtect(prev, 14, PAGE_EXECUTE_READWRITE, &old));
+#ifdef _WIN64
             BYTE hook[14] = { 0xFF, 0x25, 0, 0, 0, 0 };
             void *to = (void *)hook_target;
             memcpy(hook + 6, &to, 8);
             memcpy(prev, hook, 14);
+#else
+            BYTE hook[6] = { 0x68, 0, 0, 0, 0, 0xC3 };   /* push imm32; ret */
+            DWORD to = (DWORD)(ULONG_PTR)hook_target;
+            memcpy(hook + 1, &to, 4);
+            memcpy(prev, hook, 6);
+#endif
+            FlushInstructionCache(GetCurrentProcess(), prev, 16);
             CHECK(!memcmp(next, keep_next, 16));
             CHECK(pid && pid() == GetCurrentProcessId());
             CHECK(((DWORD (WINAPI *)(void))prev)() == 0x216);   /* the hook itself runs */
             memcpy(prev, saved, 16);
+            FlushInstructionCache(GetCurrentProcess(), prev, 16);
             DWORD tmp;
             CHECK(VirtualProtect(prev, 14, old, &tmp) && tmp == PAGE_EXECUTE_READWRITE);
             CHECK(export_target(prev) == (void *)GetProcAddress((HMODULE)kb, (char *)kb + kn[at - 1]));
         }
-#endif
         /* the helpers Proton's components look up by name are not names of Windows' DLLs: the directories do not
          * list them (review 88 M1), and GetProcAddress resolves the wine_* / __wine_* ones only for Wine's and
          * Proton's modules, the translation layers and anti-cheat processes (DECISIONS 46): this program gets NULL
@@ -1799,8 +1800,8 @@ static void test_builtin_export_dir(void)
         export_dir_matches_getprocaddress(u32);
         void *mbw = export_by_walk(u32, "MessageBoxW", &in_dir);
         CHECK(mbw != NULL && !in_dir && export_target(mbw) == (void *)GetProcAddress(u32, "MessageBoxW"));
-#ifdef _WIN64
-        /* Verify all 5 base DLLs return MEM_IMAGE PAGE_EXECUTE_READ in-image addresses from GetProcAddress */
+        /* Verify all 5 base DLLs return MEM_IMAGE PAGE_EXECUTE_READ in-image addresses from GetProcAddress,
+         * and EVERY exported RVA lies strictly inside [0, SizeOfImage) and inside .text / .rdata / .data */
         static const struct { const char *dll, *sym; } base_syms[] = {
             { "ntdll.dll", "RtlNtStatusToDosError" },
             { "kernel32.dll", "GetTickCount" },
@@ -1815,12 +1816,34 @@ static void test_builtin_export_dir(void)
             MEMORY_BASIC_INFORMATION mbi;
             CHECK(bm && fn && VirtualQuery(fn, &mbi, sizeof mbi) == sizeof mbi);
             if (bm && fn) {
-                IMAGE_NT_HEADERS *bh = (IMAGE_NT_HEADERS *)((BYTE *)bm + ((IMAGE_DOS_HEADER *)bm)->e_lfanew);
-                CHECK((BYTE *)fn >= (BYTE *)bm && (BYTE *)fn < (BYTE *)bm + bh->OptionalHeader.SizeOfImage);
+                BYTE *mb = (BYTE *)bm;
+                IMAGE_NT_HEADERS *bh = (IMAGE_NT_HEADERS *)(mb + ((IMAGE_DOS_HEADER *)mb)->e_lfanew);
+                CHECK((BYTE *)fn >= mb && (BYTE *)fn < mb + bh->OptionalHeader.SizeOfImage);
                 CHECK(mbi.Type == MEM_IMAGE && mbi.AllocationBase == bm && mbi.Protect == PAGE_EXECUTE_READ);
+                IMAGE_DATA_DIRECTORY *edd = &bh->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+                IMAGE_EXPORT_DIRECTORY *eed = (IMAGE_EXPORT_DIRECTORY *)(mb + edd->VirtualAddress);
+                IMAGE_SECTION_HEADER *esec = IMAGE_FIRST_SECTION(bh);
+                DWORD t_lo = 0, t_hi = 0, d_lo = 0, d_hi = 0;
+                for (WORD si = 0; si < bh->FileHeader.NumberOfSections; si++) {
+                    if (!memcmp(esec[si].Name, ".text", 6)) { t_lo = esec[si].VirtualAddress; t_hi = t_lo + esec[si].Misc.VirtualSize; }
+                    if (!memcmp(esec[si].Name, ".data", 6)) { d_lo = esec[si].VirtualAddress; d_hi = d_lo + esec[si].Misc.VirtualSize; }
+                }
+                CHECK(t_lo && t_hi > t_lo && eed->NumberOfNames > 0 && eed->NumberOfFunctions == eed->NumberOfNames);
+                const DWORD *ef = (const DWORD *)(mb + eed->AddressOfFunctions);
+                const DWORD *en = (const DWORD *)(mb + eed->AddressOfNames);
+                const WORD *eo = (const WORD *)(mb + eed->AddressOfNameOrdinals);
+                DWORD bad_rva = 0;
+                for (DWORD k = 0; k < eed->NumberOfNames; k++) {
+                    DWORD r = ef[eo[k]];
+                    const char *nm = (const char *)(mb + en[k]);
+                    int in_text = r >= t_lo && r < t_hi;
+                    int in_fwd = r >= edd->VirtualAddress && r < edd->VirtualAddress + edd->Size;
+                    int in_data = !strcmp(nm, "Wow64Transition") && r >= d_lo && r + sizeof(void *) <= d_hi;
+                    if (!r || r >= bh->OptionalHeader.SizeOfImage || (!in_text && !in_fwd && !in_data)) bad_rva++;
+                }
+                CHECK(bad_rva == 0);
             }
         }
-#endif
     }
     HMODULE adv = GetModuleHandleA("advapi32.dll");
     if (!adv) adv = LoadLibraryA("advapi32.dll");
