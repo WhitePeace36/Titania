@@ -103,15 +103,19 @@ bool decode_png(const BYTE *data, size_t size, icon_obj *o)
     for (size_t i = 0; i < o->argb.size(); i++) o->and_mask[i] = (o->argb[i] >> 24) == 0;
     return true;
 }
+/* ICO/CUR/ANI resources and files pack headers, palettes, pixels, and chunks at 2-byte alignment */
+inline WORD rd16(const void *p) { WORD v; memcpy(&v, p, sizeof v); return v; }
+inline DWORD rd32(const void *p) { DWORD v; memcpy(&v, p, sizeof v); return v; }
+inline LONG rd32s(const void *p) { LONG v; memcpy(&v, p, sizeof v); return v; }
 /* an icon image: BITMAPINFOHEADER with the height doubled (XOR then AND), BI_RGB, 1/4/8/16/24/32 bpp */
 bool decode_dib(const BYTE *data, size_t size, icon_obj *o)
 {
     if (size < 40) return false;
-    DWORD hsz = *(const DWORD *)data;
+    DWORD hsz = rd32(data);
     if (hsz < 40 || hsz > size) return false;
-    LONG w = *(const LONG *)(data + 4), h2 = *(const LONG *)(data + 8);
-    WORD bpp = *(const WORD *)(data + 14);
-    DWORD comp = *(const DWORD *)(data + 16), used = *(const DWORD *)(data + 32);
+    LONG w = rd32s(data + 4), h2 = rd32s(data + 8);
+    WORD bpp = rd16(data + 14);
+    DWORD comp = rd32(data + 16), used = rd32(data + 32);
     if (w <= 0 || w > 1024 || h2 <= 0 || h2 > 2048 || (comp != 0 && comp != 3)) return false;
     if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return false;
     int h = h2 / 2;
@@ -135,12 +139,12 @@ bool decode_dib(const BYTE *data, size_t size, icon_obj *o)
         const BYTE *row = xorb + xstride * (size_t)(h - 1 - y), *arow = andb + astride * (size_t)(h - 1 - y);
         for (int x = 0; x < w; x++) {
             uint32_t px = 0;
-            if (bpp == 32) { px = *(const uint32_t *)(row + 4 * x); any_alpha |= (px >> 24) != 0; }
+            if (bpp == 32) { px = rd32(row + 4 * x); any_alpha |= (px >> 24) != 0; }
             else if (bpp == 24) px = (uint32_t)row[3 * x] | ((uint32_t)row[3 * x + 1] << 8) | ((uint32_t)row[3 * x + 2] << 16);
-            else if (bpp == 16) { WORD v = *(const WORD *)(row + 2 * x); px = ((uint32_t)((v >> 10) & 31) * 255 / 31) << 16 | ((uint32_t)((v >> 5) & 31) * 255 / 31) << 8 | (uint32_t)(v & 31) * 255 / 31; }
+            else if (bpp == 16) { WORD v = rd16(row + 2 * x); px = ((uint32_t)((v >> 10) & 31) * 255 / 31) << 16 | ((uint32_t)((v >> 5) & 31) * 255 / 31) << 8 | (uint32_t)(v & 31) * 255 / 31; }
             else {
                 unsigned idx = bpp == 8 ? row[x] : bpp == 4 ? (row[x / 2] >> (x % 2 ? 0 : 4)) & 15 : (row[x / 8] >> (7 - x % 8)) & 1;
-                if (idx < ncol) px = *(const uint32_t *)(pal + 4 * idx) & 0xFFFFFF;
+                if (idx < ncol) px = rd32(pal + 4 * idx) & 0xFFFFFF;
             }
             o->argb[(size_t)y * w + x] = px;
             o->and_mask[(size_t)y * w + x] = have_and ? (arow[x / 8] >> (7 - x % 8)) & 1 : 0;
@@ -220,7 +224,7 @@ static HICON from_resource_bits(const BYTE *bits, DWORD size, BOOL icon, int cx,
     icon_obj *o = new icon_obj();
     o->is_icon = icon;
     const BYTE *img = bits; size_t isz = size;
-    if (!icon) { o->hx = ((const WORD *)bits)[0]; o->hy = ((const WORD *)bits)[1]; img += 4; isz -= 4; }
+    if (!icon) { o->hx = rd16(bits); o->hy = rd16(bits + 2); img += 4; isz -= 4; }
     if (!decode_image(img, isz, o)) { delete o; tt_set_last_error(ERROR_INVALID_DATA_); return nullptr; }
     if (icon) { o->hx = o->w / 2; o->hy = o->h / 2; }
     if (flags & LR_DEFAULTSIZE) { if (!cx) cx = metric(icon ? 11 : 13); if (!cy) cy = metric(icon ? 12 : 14); }
@@ -279,17 +283,17 @@ bool ani_parse(const BYTE *d, size_t n, ani_info *a)
 {
     if (n < 12 || memcmp(d, "RIFF", 4) || memcmp(d + 8, "ACON", 4)) return false;
     for (uint64_t p = 12; p + 8 <= n;) {
-        DWORD len = *(const DWORD *)(d + p + 4);
+        DWORD len = rd32(d + p + 4);
         uint64_t body = p + 8, end = body + len < n ? body + len : n;
         if (!memcmp(d + p, "anih", 4) && len >= 36) {
             if (end - body < 36) return false;   /* cut short */
-            a->steps = (int)*(const DWORD *)(d + body + 8); a->disp = (int)*(const DWORD *)(d + body + 28);
+            a->steps = (int)rd32(d + body + 8); a->disp = (int)rd32(d + body + 28);
         }
-        else if (!memcmp(d + p, "rate", 4)) for (uint64_t q = body; q + 4 <= end; q += 4) a->rate.push_back((int)*(const DWORD *)(d + q));
-        else if (!memcmp(d + p, "seq ", 4)) for (uint64_t q = body; q + 4 <= end; q += 4) a->seq.push_back((int)*(const DWORD *)(d + q));
+        else if (!memcmp(d + p, "rate", 4)) for (uint64_t q = body; q + 4 <= end; q += 4) a->rate.push_back((int)rd32(d + q));
+        else if (!memcmp(d + p, "seq ", 4)) for (uint64_t q = body; q + 4 <= end; q += 4) a->seq.push_back((int)rd32(d + q));
         else if (!memcmp(d + p, "LIST", 4) && len >= 4 && end - body >= 4 && !memcmp(d + body, "fram", 4)) {
             for (uint64_t q = body + 4; q + 8 <= end;) {
-                DWORD l2 = *(const DWORD *)(d + q + 4);
+                DWORD l2 = rd32(d + q + 4);
                 if (!memcmp(d + q, "icon", 4) && q + 8 + l2 <= end) a->frames.push_back({ d + q + 8, (size_t)l2 });
                 q += 8 + (uint64_t)l2 + (l2 & 1);
             }
@@ -501,7 +505,7 @@ static HICON mono_icon(bool is_icon, int hx, int hy, int w, int h, const BYTE *a
         o->and_mask[i] = (and_bits[astride * y + x / 8] >> (7 - x % 8)) & 1;
         uint32_t px;
         if (xor_bpp == 1) { bool xr = (xor_bits[xstride * y + x / 8] >> (7 - x % 8)) & 1; o->xor_mono[i] = xr; px = xr ? 0xFFFFFF : 0; }
-        else if (xor_bpp == 32) { px = ((const uint32_t *)(xor_bits + xstride * y))[x]; any_alpha |= (px >> 24) != 0; }
+        else if (xor_bpp == 32) { px = rd32(xor_bits + xstride * y + 4 * x); any_alpha |= (px >> 24) != 0; }
         else { const BYTE *p = xor_bits + xstride * y + 3 * x; px = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16); }
         o->argb[i] = px;
     }

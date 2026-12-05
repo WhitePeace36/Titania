@@ -341,11 +341,15 @@ static HANDLE dib_to_bitmap(const BYTE *bi, size_t avail)
     typedef HDC (WINAPI *getdc_t)(HWND);
     typedef int (WINAPI *reldc_t)(HWND, HDC);
     if (avail < 12) return NULL;
-    DWORD hsz = *(const DWORD *)bi;
+    /* .bmp files place BITMAPINFOHEADER right after the 14-byte BITMAPFILEHEADER (2-byte aligned) */
+    DWORD hsz = 0, comp = 0, used = 0;
+    WORD bpp = 0;
+    memcpy(&hsz, bi, 4);
     if (hsz == 12) return NULL;   /* BITMAPCOREHEADER: OS/2 bitmaps are not supported */
     if (hsz < 40 || hsz > avail) return NULL;
-    WORD bpp = *(const WORD *)(bi + 14);
-    DWORD comp = *(const DWORD *)(bi + 16), used = *(const DWORD *)(bi + 32);
+    memcpy(&bpp, bi + 14, 2);
+    memcpy(&comp, bi + 16, 4);
+    memcpy(&used, bi + 32, 4);
     DWORD colors = used ? used : (bpp <= 8 ? 1u << bpp : 0);
     size_t off = hsz + (comp == 3 /* BI_BITFIELDS */ && hsz == 40 ? 12 : 0) + colors * 4;
     if (off > avail) return NULL;

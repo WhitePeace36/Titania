@@ -840,6 +840,23 @@ static void test_robust_r2(void)
     }
     BITMAPINFOHEADER bih = { sizeof bih, 0x7FFFFFF, 0x7FFFFFF, 1, 32 };
     CHECK(!CreateDIBitmap(NULL, &bih, 0, NULL, NULL, DIB_RGB_COLORS));
+    /* 2-byte-aligned BITMAPINFOHEADER (as right after a 14-byte BITMAPFILEHEADER) */
+    {
+        BYTE raw[14 + sizeof(BITMAPINFOHEADER) + 16];
+        memset(raw, 0, sizeof raw);
+        BITMAPINFOHEADER small_bih = { sizeof small_bih, 2, 2, 1, 32 };
+        DWORD px[4] = { 0x112233, 0x445566, 0x778899, 0xaabbcc };
+        memcpy(raw + 14, &small_bih, sizeof small_bih);
+        HBITMAP ub = CreateDIBitmap(dc, (const BITMAPINFOHEADER *)(raw + 14), CBM_INIT, px, (const BITMAPINFO *)(raw + 14), DIB_RGB_COLORS);
+        CHECK(ub != NULL);
+        if (ub) {
+            memset(raw + 14, 0, sizeof small_bih);
+            DWORD bsz = sizeof(BITMAPINFOHEADER);
+            memcpy(raw + 14, &bsz, 4);
+            CHECK(GetDIBits(dc, ub, 0, 0, NULL, (BITMAPINFO *)(raw + 14), DIB_RGB_COLORS) == 2);
+            DeleteObject(ub);
+        }
+    }
     /* F2: SetDIBits sized its row buffer by biWidth (0x7FFFFFFF at 1 bpp aborted on i386, 8 GB on x64) */
     HBITMAP mono = CreateBitmap(8, 8, 1, 1, NULL);
     struct { BITMAPINFOHEADER h; RGBQUAD c[2]; } bi1 = { { sizeof bi1.h, 0x7FFFFFFF, 1, 1, 1 }, { { 0 }, { 255, 255, 255, 0 } } };
