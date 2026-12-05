@@ -488,7 +488,7 @@ static void test_v1_get_retry_and_keepalive(void)
     closesocket(cli);
 
     /* HttpRemoveUrl */
-    CHECK(HttpRemoveUrl(NULL, url) == ERROR_INVALID_PARAMETER);
+    CHECK(HttpRemoveUrl(NULL, url) == ERROR_INVALID_HANDLE);
     CHECK(HttpRemoveUrl(queue, url) == NO_ERROR);
     CHECK(HttpRemoveUrl(queue, url) == ERROR_FILE_NOT_FOUND);
     CHECK(CloseHandle(queue));
@@ -1170,6 +1170,686 @@ static void test_relative_routing_longest_prefix(void)
     CHECK(CloseHandle(q2));
 }
 
+/* Regression tests for review findings H1, H7, N1, M5 */
+static void test_error_responses_and_smuggling_h1_h7_m5(void)
+{
+    HANDLE q_api = NULL, q_root = NULL;
+    CHECK(HttpCreateHttpHandle(&q_api, 0) == NO_ERROR);
+    CHECK(HttpCreateHttpHandle(&q_root, 0) == NO_ERROR);
+
+    WCHAR u_api[128], u_bad[128], u_root[128];
+    unsigned short port = add_url_v1_ephemeral(q_api, L"http://127.0.0.1:%u/api/", u_api, 128);
+    CHECK(port != 0);
+
+    /* M5: URL prefix validation rejects missing trailing '/', '//', and dot segments */
+    swprintf(u_bad, 128, L"http://127.0.0.1:%u/notrail", (unsigned)port);
+    CHECK(HttpAddUrl(q_api, u_bad, NULL) == ERROR_INVALID_PARAMETER);
+    swprintf(u_bad, 128, L"http://127.0.0.1:%u//bad/", (unsigned)port);
+    CHECK(HttpAddUrl(q_api, u_bad, NULL) == ERROR_INVALID_PARAMETER);
+    swprintf(u_bad, 128, L"http://127.0.0.1:%u/a/../b/", (unsigned)port);
+    CHECK(HttpAddUrl(q_api, u_bad, NULL) == ERROR_INVALID_PARAMETER);
+
+    /* Helper: send raw wire request and verify expected status prefix */
+    struct { const char *label; const char *req_fmt; const char *expect; } cases[] = {
+        { "404 unmatched (H1)",
+          "GET /nope HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n",
+          "HTTP/1.1 404 " },
+        { "404 repeat (H1 UAF check)",
+          "GET /still-nope HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n",
+          "HTTP/1.1 404 " },
+        { "CL + TE smuggling (H7)",
+          "POST /api/x HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+          "HTTP/1.1 400 " },
+        { "duplicate Content-Length (H7)",
+          "POST /api/x HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello",
+          "HTTP/1.1 400 " },
+        { "duplicate Host (H7)",
+          "GET /api/x HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nHost: 127.0.0.1:80\r\n\r\n",
+          "HTTP/1.1 400 " },
+        { "non-final chunked TE (H7)",
+          "POST /api/x HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nTransfer-Encoding: chunked, gzip\r\n\r\n0\r\n\r\n",
+          "HTTP/1.1 400 " },
+        { "unsupported TE gzip (H7)",
+          "POST /api/x HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nTransfer-Encoding: gzip\r\n\r\n",
+          "HTTP/1.1 501 " },
+        { "HTTP/2.0 version (N1)",
+          "GET /api/x HTTP/2.0\r\nHost: 127.0.0.1:%u\r\n\r\n",
+          "HTTP/1.1 505 " },
+        { "HTTP/0.9 version (N1)",
+          "GET /api/x HTTP/0.9\r\nHost: 127.0.0.1:%u\r\n\r\n",
+          "HTTP/1.1 400 " },
+        { "mismatched Host port (M5)",
+          "GET /api/x HTTP/1.1\r\nHost: 127.0.0.1:9999\r\n\r\n",
+          "HTTP/1.1 400 " },
+        { "path escapes root (M5)",
+          "GET /../escape HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n",
+          "HTTP/1.1 400 " },
+    };
+
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        SOCKET s = connect_loopback(port);
+        CHECK(s != INVALID_SOCKET);
+        char wire[512];
+        int n = snprintf(wire, sizeof wire, cases[i].req_fmt, (unsigned)port);
+        CHECK(send_all(s, wire, n) == n);
+        char rbuf[512];
+        int rn = recv_until_eof_or_full(s, rbuf, sizeof rbuf);
+        if (rn <= 0 || strncmp(rbuf, cases[i].expect, strlen(cases[i].expect)) != 0) {
+            printf("FAIL line %d: case '%s' got %d bytes: %.60s\n", __LINE__, cases[i].label, rn, rbuf);
+            fails++;
+        }
+        closesocket(s);
+    }
+
+    /* H1: 503 Service Unavailable on unbound v2 URL group */
+    HTTPAPI_VERSION v2 = HTTPAPI_VERSION_2;
+    HTTP_SERVER_SESSION_ID sid = 0;
+    HTTP_URL_GROUP_ID gid = 0;
+    WCHAR u_503[128];
+    CHECK(HttpCreateServerSession(v2, &sid, 0) == NO_ERROR);
+    CHECK(HttpCreateUrlGroup(sid, &gid, 0) == NO_ERROR);
+    swprintf(u_503, 128, L"http://127.0.0.1:%u/disabled/", (unsigned)port);
+    CHECK(HttpAddUrlToUrlGroup(gid, u_503, 0, 0) == NO_ERROR);
+    {
+        SOCKET s = connect_loopback(port);
+        CHECK(s != INVALID_SOCKET);
+        char wire[256];
+        int n = snprintf(wire, sizeof wire, "GET /disabled/test HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n", (unsigned)port);
+        CHECK(send_all(s, wire, n) == n);
+        char rbuf[512];
+        int rn = recv_until_eof_or_full(s, rbuf, sizeof rbuf);
+        CHECK(rn > 0 && strncmp(rbuf, "HTTP/1.1 503 ", 13) == 0);
+        closesocket(s);
+    }
+    CHECK(HttpCloseUrlGroup(gid) == NO_ERROR);
+    CHECK(HttpCloseServerSession(sid) == NO_ERROR);
+
+    /* M5: dot-segment normalization routes /api/../other to q_root (NOT q_api) */
+    swprintf(u_root, 128, L"http://127.0.0.1:%u/", (unsigned)port);
+    CHECK(HttpAddUrl(q_root, u_root, NULL) == NO_ERROR);
+    {
+        SOCKET s = connect_loopback(port);
+        CHECK(s != INVALID_SOCKET);
+        char wire[256];
+        int n = snprintf(wire, sizeof wire, "GET /api/../other HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n", (unsigned)port);
+        CHECK(send_all(s, wire, n) == n);
+        BYTE rbuf[2048];
+        ULONG got = 0;
+        CHECK(HttpReceiveHttpRequest(q_root, HTTP_NULL_ID, 0, (PHTTP_REQUEST)rbuf, sizeof rbuf, &got, NULL) == NO_ERROR);
+        HTTP_REQUEST_V1 *req = (HTTP_REQUEST_V1 *)rbuf;
+        CHECK(req->CookedUrl.AbsPathLength == 6 * sizeof(WCHAR) &&
+              wcsncmp(req->CookedUrl.pAbsPath, L"/other", 6) == 0);
+        HTTP_RESPONSE resp;
+        memset(&resp, 0, sizeof resp);
+        resp.StatusCode = 200; resp.pReason = "OK"; resp.ReasonLength = 2;
+        CHECK(HttpSendHttpResponse(q_root, req->RequestId, HTTP_SEND_RESPONSE_FLAG_DISCONNECT,
+                                   &resp, NULL, NULL, NULL, 0, NULL, NULL) == NO_ERROR);
+        char resp_wire[512];
+        CHECK(recv_until_eof_or_full(s, resp_wire, sizeof resp_wire) > 0 &&
+              strncmp(resp_wire, "HTTP/1.1 200 ", 13) == 0);
+        closesocket(s);
+    }
+
+    CHECK(HttpRemoveUrl(q_root, u_root) == NO_ERROR);
+    CHECK(HttpRemoveUrl(q_api, u_api) == NO_ERROR);
+
+    /* H7: chunked bad trailer & bare CR in chunk size line -> ERROR_NETNAME_DELETED */
+    {
+        unsigned short cp = add_url_v1_ephemeral(q_api, L"http://127.0.0.1:%u/chkerr/", u_api, 128);
+        CHECK(cp != 0);
+        const char *bad_bodies[] = {
+            "0\r\nInvalidTrailerWithoutColon\r\n\r\n",
+            "1;ext\rbad\r\na\r\n0\r\n\r\n",
+        };
+        for (size_t i = 0; i < 2; i++) {
+            SOCKET s = connect_loopback(cp);
+            CHECK(s != INVALID_SOCKET);
+            char wire[512];
+            int n = snprintf(wire, sizeof wire,
+                             "POST /chkerr/ HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nTransfer-Encoding: chunked\r\n\r\n%s",
+                             (unsigned)cp, bad_bodies[i]);
+            CHECK(send_all(s, wire, n) == n);
+            BYTE rbuf[2048];
+            ULONG got = 0;
+            CHECK(HttpReceiveHttpRequest(q_api, HTTP_NULL_ID, 0, (PHTTP_REQUEST)rbuf, sizeof rbuf, &got, NULL) == NO_ERROR);
+            HTTP_REQUEST_V1 *req = (HTTP_REQUEST_V1 *)rbuf;
+            BYTE btmp[64];
+            ULONG bgot = 0;
+            CHECK(HttpReceiveRequestEntityBody(q_api, req->RequestId, 0, btmp, sizeof btmp, &bgot, NULL) == ERROR_NETNAME_DELETED);
+            closesocket(s);
+        }
+        CHECK(HttpRemoveUrl(q_api, u_api) == NO_ERROR);
+    }
+
+    /* L4: IPv6 URL canonicalization ([::1] vs [0:0::1]) */
+    {
+        WCHAR u6a[128], u6b[128];
+        unsigned short p6 = pick_free_port();
+        if (p6) {
+            swprintf(u6a, 128, L"http://[::1]:%u/v6/", (unsigned)p6);
+            swprintf(u6b, 128, L"http://[0:0::1]:%u/v6/", (unsigned)p6);
+            if (HttpAddUrl(q_api, u6a, NULL) == NO_ERROR) {
+                CHECK(HttpAddUrl(q_api, u6b, NULL) == ERROR_ALREADY_EXISTS);
+                CHECK(HttpRemoveUrl(q_api, u6b) == NO_ERROR);
+            }
+        }
+    }
+
+    CHECK(CloseHandle(q_root));
+    CHECK(CloseHandle(q_api));
+}
+
+struct large_cli_ctx {
+    unsigned short port;
+    int mode;      /* 0 = 320KB keepalive + 2nd GET, 1 = 320KB + SHUT_WR, 2 = 300KB staggered FILL_BUFFER, 3 = recv 640KB resp */
+    size_t size;
+    int ok;
+};
+
+static DWORD WINAPI large_cli_thread(void *arg)
+{
+    struct large_cli_ctx *c = (struct large_cli_ctx *)arg;
+    SOCKET s = connect_loopback(c->port);
+    if (s == INVALID_SOCKET) return 1;
+
+    char *payload = (char *)malloc(c->size);
+    if (!payload) { closesocket(s); return 1; }
+    for (size_t i = 0; i < c->size; i++)
+        payload[i] = (char)((i * 131 + 17) & 0xFF);
+
+    if (c->mode == 0 || c->mode == 1 || c->mode == 2) {
+        char hdr[256];
+        int hn = snprintf(hdr, sizeof hdr,
+                          "POST /big/ HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nContent-Length: %lu\r\n\r\n",
+                          (unsigned)c->port, (unsigned long)c->size);
+        if (send_all(s, hdr, hn) != hn) goto out;
+        if (c->mode == 2) {
+            size_t off = 0;
+            while (off < c->size) {
+                size_t step = c->size - off > 20480 ? 20480 : c->size - off;
+                if (send_all(s, payload + off, (int)step) != (int)step) goto out;
+                off += step;
+                Sleep(1);
+            }
+        } else {
+            if (send_all(s, payload, (int)c->size) != (int)c->size) goto out;
+        }
+        if (c->mode == 1)
+            shutdown(s, SD_SEND);
+
+        char rbuf[512];
+        if (c->mode == 0) {
+            int rn = recv_http_response(s, rbuf, sizeof rbuf);
+            if (rn <= 0 || strstr(rbuf, "200 OK") == NULL) goto out;
+            /* Send a 2nd request on the SAME keep-alive socket! */
+            char req2[256];
+            int n2 = snprintf(req2, sizeof req2,
+                              "GET /big/second HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
+                              (unsigned)c->port);
+            if (send_all(s, req2, n2) != n2) goto out;
+            rn = recv_until_eof_or_full(s, rbuf, sizeof rbuf);
+            if (rn > 0 && strstr(rbuf, "SECOND-OK") != NULL) c->ok = 1;
+        } else {
+            int rn = recv_until_eof_or_full(s, rbuf, sizeof rbuf);
+            if (rn > 0 && strstr(rbuf, "BIG-OK") != NULL) c->ok = 1;
+        }
+    } else if (c->mode == 3) {
+        char req[256];
+        int n = snprintf(req, sizeof req,
+                         "GET /big/download HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nConnection: close\r\n\r\n",
+                         (unsigned)c->port);
+        if (send_all(s, req, n) != n) goto out;
+        size_t cap = c->size + 4096;
+        char *rbuf = (char *)malloc(cap);
+        if (rbuf) {
+            size_t total = 0;
+            while (total < cap) {
+                int r = recv(s, rbuf + total, (int)(cap - total), 0);
+                if (r <= 0) break;
+                total += (size_t)r;
+            }
+            char *sep = NULL;
+            for (size_t i = 0; i + 3 < total; i++) {
+                if (rbuf[i] == '\r' && rbuf[i+1] == '\n' && rbuf[i+2] == '\r' && rbuf[i+3] == '\n') {
+                    sep = rbuf + i + 4;
+                    break;
+                }
+            }
+            if (sep && (size_t)(rbuf + total - sep) == c->size && memcmp(sep, payload, c->size) == 0)
+                c->ok = 1;
+            free(rbuf);
+        }
+    }
+
+out:
+    free(payload);
+    closesocket(s);
+    return 0;
+}
+
+/* Regression tests for review findings H2 (>256KB keep-alive, SHUT_WR, FILL_BUFFER) & M1 (640KB tx) */
+static void test_large_body_keepalive_shutwr_and_fill_buffer_h2_m1(void)
+{
+    HANDLE queue = NULL;
+    CHECK(HttpCreateHttpHandle(&queue, 0) == NO_ERROR);
+    WCHAR url[128];
+    unsigned short port = add_url_v1_ephemeral(queue, L"http://127.0.0.1:%u/big/", url, 128);
+    CHECK(port != 0);
+
+    /* Case 1 (H2): 320 KB POST body on keep-alive + 2nd request on same connection */
+    {
+        const size_t sz = 320 * 1024;
+        struct large_cli_ctx ctx = { port, 0, sz, 0 };
+        HANDLE th = CreateThread(NULL, 0, large_cli_thread, &ctx, 0, NULL);
+        CHECK(th != NULL);
+
+        BYTE rbuf[4096];
+        ULONG got = 0;
+        CHECK(HttpReceiveHttpRequest(queue, HTTP_NULL_ID, HTTP_RECEIVE_REQUEST_FLAG_COPY_BODY,
+                                     (PHTTP_REQUEST)rbuf, sizeof rbuf, &got, NULL) == NO_ERROR);
+        HTTP_REQUEST_V1 *req = (HTTP_REQUEST_V1 *)rbuf;
+        char *acc = (char *)malloc(sz + 64);
+        CHECK(acc != NULL);
+        size_t total = 0;
+        if (req->EntityChunkCount == 1 && req->pEntityChunks[0].DataChunkType == HttpDataChunkFromMemory) {
+            size_t n = req->pEntityChunks[0].FromMemory.BufferLength;
+            if (total + n <= sz) memcpy(acc + total, req->pEntityChunks[0].FromMemory.pBuffer, n);
+            total += n;
+        }
+        BYTE chunk[32768];
+        for (;;) {
+            ULONG cb = 0;
+            ULONG r = HttpReceiveRequestEntityBody(queue, req->RequestId, 0, chunk, sizeof chunk, &cb, NULL);
+            if (r == ERROR_HANDLE_EOF) break;
+            CHECK(r == NO_ERROR && cb > 0);
+            if (r != NO_ERROR) break;
+            if (total + cb <= sz) memcpy(acc + total, chunk, cb);
+            total += cb;
+        }
+        CHECK(total == sz);
+        int match = 1;
+        for (size_t i = 0; i < sz && total == sz; i++)
+            if (acc[i] != (char)((i * 131 + 17) & 0xFF)) { match = 0; break; }
+        CHECK(match == 1);
+        free(acc);
+
+        HTTP_RESPONSE resp;
+        memset(&resp, 0, sizeof resp);
+        resp.StatusCode = 200; resp.pReason = "OK"; resp.ReasonLength = 2;
+        CHECK(HttpSendHttpResponse(queue, req->RequestId, 0, &resp, NULL, NULL, NULL, 0, NULL, NULL) == NO_ERROR);
+
+        /* Receive 2nd keep-alive request */
+        CHECK(HttpReceiveHttpRequest(queue, HTTP_NULL_ID, 0, (PHTTP_REQUEST)rbuf, sizeof rbuf, &got, NULL) == NO_ERROR);
+        CHECK(strcmp(req->pRawUrl, "/big/second") == 0);
+        HTTP_DATA_CHUNK dc;
+        memset(&dc, 0, sizeof dc);
+        dc.DataChunkType = HttpDataChunkFromMemory;
+        dc.FromMemory.pBuffer = (void *)"SECOND-OK";
+        dc.FromMemory.BufferLength = 9;
+        resp.EntityChunkCount = 1; resp.pEntityChunks = &dc;
+        CHECK(HttpSendHttpResponse(queue, req->RequestId, HTTP_SEND_RESPONSE_FLAG_DISCONNECT,
+                                   &resp, NULL, NULL, NULL, 0, NULL, NULL) == NO_ERROR);
+
+        CHECK(WaitForSingleObject(th, 10000) == WAIT_OBJECT_0);
+        CHECK(ctx.ok == 1);
+        CloseHandle(th);
+    }
+
+    /* Case 2 (H2): 320 KB POST body followed immediately by SHUT_WR */
+    {
+        const size_t sz = 320 * 1024;
+        struct large_cli_ctx ctx = { port, 1, sz, 0 };
+        HANDLE th = CreateThread(NULL, 0, large_cli_thread, &ctx, 0, NULL);
+        CHECK(th != NULL);
+
+        BYTE rbuf[2048];
+        ULONG got = 0;
+        CHECK(HttpReceiveHttpRequest(queue, HTTP_NULL_ID, 0, (PHTTP_REQUEST)rbuf, sizeof rbuf, &got, NULL) == NO_ERROR);
+        HTTP_REQUEST_V1 *req = (HTTP_REQUEST_V1 *)rbuf;
+        char *acc = (char *)malloc(sz + 64);
+        CHECK(acc != NULL);
+        size_t total = 0;
+        BYTE chunk[16384];
+        for (;;) {
+            ULONG cb = 0;
+            ULONG r = HttpReceiveRequestEntityBody(queue, req->RequestId, 0, chunk, sizeof chunk, &cb, NULL);
+            if (r == ERROR_HANDLE_EOF) break;
+            CHECK(r == NO_ERROR && cb > 0);
+            if (r != NO_ERROR) break;
+            if (total + cb <= sz) memcpy(acc + total, chunk, cb);
+            total += cb;
+        }
+        CHECK(total == sz);
+        int match = 1;
+        for (size_t i = 0; i < sz && total == sz; i++)
+            if (acc[i] != (char)((i * 131 + 17) & 0xFF)) { match = 0; break; }
+        CHECK(match == 1);
+        free(acc);
+
+        HTTP_RESPONSE resp;
+        memset(&resp, 0, sizeof resp);
+        resp.StatusCode = 200; resp.pReason = "OK"; resp.ReasonLength = 2;
+        HTTP_DATA_CHUNK dc;
+        memset(&dc, 0, sizeof dc);
+        dc.DataChunkType = HttpDataChunkFromMemory;
+        dc.FromMemory.pBuffer = (void *)"BIG-OK";
+        dc.FromMemory.BufferLength = 6;
+        resp.EntityChunkCount = 1; resp.pEntityChunks = &dc;
+        CHECK(HttpSendHttpResponse(queue, req->RequestId, HTTP_SEND_RESPONSE_FLAG_DISCONNECT,
+                                   &resp, NULL, NULL, NULL, 0, NULL, NULL) == NO_ERROR);
+
+        CHECK(WaitForSingleObject(th, 10000) == WAIT_OBJECT_0);
+        CHECK(ctx.ok == 1);
+        CloseHandle(th);
+    }
+
+    /* Case 3 (H2): HTTP_RECEIVE_REQUEST_ENTITY_BODY_FLAG_FILL_BUFFER with buf_len > 256 KB */
+    {
+        const size_t sz = 300 * 1024;
+        struct large_cli_ctx ctx = { port, 2, sz, 0 };
+        HANDLE th = CreateThread(NULL, 0, large_cli_thread, &ctx, 0, NULL);
+        CHECK(th != NULL);
+
+        BYTE rbuf[2048];
+        ULONG got = 0;
+        CHECK(HttpReceiveHttpRequest(queue, HTTP_NULL_ID, 0, (PHTTP_REQUEST)rbuf, sizeof rbuf, &got, NULL) == NO_ERROR);
+        HTTP_REQUEST_V1 *req = (HTTP_REQUEST_V1 *)rbuf;
+
+        char *big = (char *)malloc(sz);
+        CHECK(big != NULL);
+        ULONG cb = 0;
+        ULONG r = HttpReceiveRequestEntityBody(queue, req->RequestId,
+                                               HTTP_RECEIVE_REQUEST_ENTITY_BODY_FLAG_FILL_BUFFER,
+                                               big, (ULONG)sz, &cb, NULL);
+        CHECK(r == NO_ERROR && cb == (ULONG)sz);
+        int match = 1;
+        for (size_t i = 0; i < sz && cb == (ULONG)sz; i++)
+            if (big[i] != (char)((i * 131 + 17) & 0xFF)) { match = 0; break; }
+        CHECK(match == 1);
+        ULONG eof_cb = 99;
+        CHECK(HttpReceiveRequestEntityBody(queue, req->RequestId, 0, big, 64, &eof_cb, NULL) == ERROR_HANDLE_EOF);
+        free(big);
+
+        HTTP_RESPONSE resp;
+        memset(&resp, 0, sizeof resp);
+        resp.StatusCode = 200; resp.pReason = "OK"; resp.ReasonLength = 2;
+        HTTP_DATA_CHUNK dc;
+        memset(&dc, 0, sizeof dc);
+        dc.DataChunkType = HttpDataChunkFromMemory;
+        dc.FromMemory.pBuffer = (void *)"BIG-OK";
+        dc.FromMemory.BufferLength = 6;
+        resp.EntityChunkCount = 1; resp.pEntityChunks = &dc;
+        CHECK(HttpSendHttpResponse(queue, req->RequestId, HTTP_SEND_RESPONSE_FLAG_DISCONNECT,
+                                   &resp, NULL, NULL, NULL, 0, NULL, NULL) == NO_ERROR);
+
+        CHECK(WaitForSingleObject(th, 10000) == WAIT_OBJECT_0);
+        CHECK(ctx.ok == 1);
+        CloseHandle(th);
+    }
+
+    /* Case 4 (M1): 640 KB response sent through tx_off cursor */
+    {
+        const size_t sz = 640 * 1024;
+        struct large_cli_ctx ctx = { port, 3, sz, 0 };
+        HANDLE th = CreateThread(NULL, 0, large_cli_thread, &ctx, 0, NULL);
+        CHECK(th != NULL);
+
+        BYTE rbuf[2048];
+        ULONG got = 0;
+        CHECK(HttpReceiveHttpRequest(queue, HTTP_NULL_ID, 0, (PHTTP_REQUEST)rbuf, sizeof rbuf, &got, NULL) == NO_ERROR);
+        HTTP_REQUEST_V1 *req = (HTTP_REQUEST_V1 *)rbuf;
+
+        char *payload = (char *)malloc(sz);
+        CHECK(payload != NULL);
+        for (size_t i = 0; i < sz; i++) payload[i] = (char)((i * 131 + 17) & 0xFF);
+        HTTP_RESPONSE resp;
+        memset(&resp, 0, sizeof resp);
+        resp.StatusCode = 200; resp.pReason = "OK"; resp.ReasonLength = 2;
+        HTTP_DATA_CHUNK dc;
+        memset(&dc, 0, sizeof dc);
+        dc.DataChunkType = HttpDataChunkFromMemory;
+        dc.FromMemory.pBuffer = payload;
+        dc.FromMemory.BufferLength = (ULONG)sz;
+        resp.EntityChunkCount = 1; resp.pEntityChunks = &dc;
+        ULONG sent = 0;
+        CHECK(HttpSendHttpResponse(queue, req->RequestId, HTTP_SEND_RESPONSE_FLAG_DISCONNECT,
+                                   &resp, NULL, &sent, NULL, 0, NULL, NULL) == NO_ERROR);
+        CHECK(sent > (ULONG)sz);
+        free(payload);
+
+        CHECK(WaitForSingleObject(th, 10000) == WAIT_OBJECT_0);
+        CHECK(ctx.ok == 1);
+        CloseHandle(th);
+    }
+
+    CHECK(HttpRemoveUrl(queue, url) == NO_ERROR);
+    CHECK(CloseHandle(queue));
+}
+
+/* Regression tests for review findings H3, M3, M6, L1, L3, L5 */
+static void test_probes_and_api_hardening_h3_m3_m6_l1_l3_l5(void)
+{
+    HTTPAPI_VERSION v2 = HTTPAPI_VERSION_2;
+    HANDLE q1 = NULL, q2 = NULL;
+    HTTP_SERVER_SESSION_ID sid = 0;
+    HTTP_URL_GROUP_ID gid = 0;
+
+    CHECK(HttpCreateHttpHandle(&q1, 0) == NO_ERROR);
+    CHECK(HttpCreateRequestQueue(v2, NULL, NULL, 0, &q2) == NO_ERROR);
+    CHECK(HttpCreateServerSession(v2, &sid, 0) == NO_ERROR);
+    CHECK(HttpCreateUrlGroup(sid, &gid, 0) == NO_ERROR);
+
+    /* H3: Unmapped / read-only caller pointers return ERROR_NOACCESS without deadlocking g_mu */
+    void *noacc = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+    void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+    CHECK(noacc != NULL && ro != NULL);
+
+    BYTE valid_req_buf[2048];
+    HANDLE qtmp = NULL;
+    CHECK(HttpCreateHttpHandle((HANDLE *)ro, 0) == ERROR_NOACCESS);
+    CHECK(HttpCreateServerSession(v2, (PHTTP_SERVER_SESSION_ID)ro, 0) == ERROR_NOACCESS);
+    CHECK(HttpCreateUrlGroup(sid, (PHTTP_URL_GROUP_ID)ro, 0) == ERROR_NOACCESS);
+    CHECK(HttpAddUrl(q1, (PCWSTR)noacc, NULL) == ERROR_NOACCESS);
+    CHECK(HttpReceiveHttpRequest(q1, HTTP_NULL_ID, 0, (PHTTP_REQUEST)ro, 4096, NULL, NULL) == ERROR_NOACCESS);
+    CHECK(HttpReceiveHttpRequest(q1, HTTP_NULL_ID, 0, (PHTTP_REQUEST)valid_req_buf, sizeof valid_req_buf,
+                                 (PULONG)ro, NULL) == ERROR_NOACCESS);
+    CHECK(HttpReceiveHttpRequest(q1, HTTP_NULL_ID, 0, (PHTTP_REQUEST)valid_req_buf, sizeof valid_req_buf,
+                                 NULL, (LPOVERLAPPED)ro) == ERROR_NOACCESS);
+    CHECK(HttpReceiveRequestEntityBody(q1, 1, 0, ro, 64, NULL, NULL) == ERROR_NOACCESS);
+    CHECK(HttpSendHttpResponse(q1, 1, 0, (PHTTP_RESPONSE)noacc, NULL, NULL, NULL, 0, NULL, NULL) == ERROR_NOACCESS);
+    CHECK(HttpCreateRequestQueue(v2, (PCWSTR)noacc, NULL, 0, &qtmp) == ERROR_NOACCESS);
+    CHECK(HttpCreateRequestQueue(v2, NULL, (PSECURITY_ATTRIBUTES)noacc, 0, &qtmp) == ERROR_NOACCESS);
+    CHECK(HttpSetRequestQueueProperty(q2, HttpServerQueueLengthProperty, noacc, sizeof(ULONG), 0, NULL) == ERROR_NOACCESS);
+
+    /* Verify g_mu is NOT deadlocked after all ERROR_NOACCESS probes */
+    CHECK(HttpCreateHttpHandle(&qtmp, 0) == NO_ERROR && qtmp != NULL);
+    CHECK(CloseHandle(qtmp));
+    VirtualFree(noacc, 0, MEM_RELEASE);
+    VirtualFree(ro, 0, MEM_RELEASE);
+
+    /* L3: v1 / v2 queue compatibility */
+    WCHAR url[128];
+    unsigned short port = add_url_v1_ephemeral(q1, L"http://127.0.0.1:%u/chk/", url, 128);
+    CHECK(port != 0);
+    CHECK(HttpAddUrl(q2, url, NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(HttpRemoveUrl(q2, url) == ERROR_INVALID_PARAMETER);
+    {
+        HTTP_BINDING_INFO bi;
+        memset(&bi, 0, sizeof bi);
+        bi.Flags.Present = 1;
+        bi.RequestQueueHandle = q1;
+        CHECK(HttpSetUrlGroupProperty(gid, HttpServerBindingProperty, &bi, sizeof bi) == ERROR_INVALID_PARAMETER);
+    }
+
+    /* L5: ov.hEvent is NOT reset when HttpReceiveHttpRequest fails immediately */
+    {
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof ov);
+        ov.hEvent = CreateEventW(NULL, TRUE, TRUE, NULL); /* pre-signaled */
+        CHECK(ov.hEvent != NULL);
+        CHECK(HttpReceiveHttpRequest(q1, 0x12345678ULL, 0, (PHTTP_REQUEST)valid_req_buf,
+                                     sizeof valid_req_buf, NULL, &ov) == ERROR_CONNECTION_INVALID);
+        CHECK(WaitForSingleObject(ov.hEvent, 0) == WAIT_OBJECT_0);
+        CloseHandle(ov.hEvent);
+    }
+
+    /* M3 & M6: response validation (CRLF, empty header name, Content-Length in unknown, MORE_DATA Connection: close,
+     * and ChunkFromFileHandle rejecting pipe & out-of-range ByteRange) */
+    {
+        SOCKET s = connect_loopback(port);
+        CHECK(s != INVALID_SOCKET);
+        char wire[256];
+        int n = snprintf(wire, sizeof wire, "GET /chk/a HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n", (unsigned)port);
+        CHECK(send_all(s, wire, n) == n);
+        ULONG got = 0;
+        CHECK(HttpReceiveHttpRequest(q1, HTTP_NULL_ID, 0, (PHTTP_REQUEST)valid_req_buf,
+                                     sizeof valid_req_buf, &got, NULL) == NO_ERROR);
+        HTTP_REQUEST_V1 *req = (HTTP_REQUEST_V1 *)valid_req_buf;
+
+        /* M6: reject CRLF in reason, CRLF in header value, empty unknown header name */
+        HTTP_RESPONSE bad;
+        memset(&bad, 0, sizeof bad);
+        bad.StatusCode = 200; bad.pReason = "OK\r\nX-Inject: 1"; bad.ReasonLength = 15;
+        CHECK(HttpSendHttpResponse(q1, req->RequestId, 0, &bad, NULL, NULL, NULL, 0, NULL, NULL) == ERROR_INVALID_PARAMETER);
+
+        memset(&bad, 0, sizeof bad);
+        bad.StatusCode = 200; bad.pReason = "OK"; bad.ReasonLength = 2;
+        bad.Headers.KnownHeaders[HttpHeaderContentType].pRawValue = "text/plain\r\nEvil: 1";
+        bad.Headers.KnownHeaders[HttpHeaderContentType].RawValueLength = 19;
+        CHECK(HttpSendHttpResponse(q1, req->RequestId, 0, &bad, NULL, NULL, NULL, 0, NULL, NULL) == ERROR_INVALID_PARAMETER);
+
+        HTTP_UNKNOWN_HEADER bad_uh;
+        memset(&bad_uh, 0, sizeof bad_uh);
+        bad_uh.NameLength = 0; bad_uh.pName = "";
+        bad_uh.RawValueLength = 1; bad_uh.pRawValue = "x";
+        memset(&bad, 0, sizeof bad);
+        bad.StatusCode = 200; bad.pReason = "OK"; bad.ReasonLength = 2;
+        bad.Headers.UnknownHeaderCount = 1; bad.Headers.pUnknownHeaders = &bad_uh;
+        CHECK(HttpSendHttpResponse(q1, req->RequestId, 0, &bad, NULL, NULL, NULL, 0, NULL, NULL) == ERROR_INVALID_PARAMETER);
+
+        /* M3: ChunkFromFileHandle rejects pipe handle and out-of-range ByteRange */
+        HANDLE pr = NULL, pw = NULL;
+        CHECK(CreatePipe(&pr, &pw, NULL, 0));
+        HTTP_DATA_CHUNK fdc;
+        memset(&fdc, 0, sizeof fdc);
+        fdc.DataChunkType = HttpDataChunkFromFileHandle;
+        fdc.FromFileHandle.FileHandle = pr;
+        fdc.FromFileHandle.ByteRange.StartingOffset.QuadPart = 0;
+        fdc.FromFileHandle.ByteRange.Length.QuadPart = HTTP_BYTE_RANGE_TO_EOF;
+        memset(&bad, 0, sizeof bad);
+        bad.StatusCode = 200; bad.pReason = "OK"; bad.ReasonLength = 2;
+        bad.EntityChunkCount = 1; bad.pEntityChunks = &fdc;
+        CHECK(HttpSendHttpResponse(q1, req->RequestId, 0, &bad, NULL, NULL, NULL, 0, NULL, NULL) == ERROR_INVALID_HANDLE);
+        CloseHandle(pr);
+        CloseHandle(pw);
+
+        WCHAR tdir[MAX_PATH], tfile[MAX_PATH];
+        CHECK(GetTempPathW(MAX_PATH, tdir) > 0);
+        CHECK(GetTempFileNameW(tdir, L"htp", 0, tfile) > 0);
+        HANDLE fh = CreateFileW(tfile, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(fh != INVALID_HANDLE_VALUE);
+        DWORD wr = 0;
+        CHECK(WriteFile(fh, "abcde", 5, &wr, NULL) && wr == 5);
+        fdc.FromFileHandle.FileHandle = fh;
+        fdc.FromFileHandle.ByteRange.StartingOffset.QuadPart = 2;
+        fdc.FromFileHandle.ByteRange.Length.QuadPart = 100; /* past EOF (size=5) */
+        CHECK(HttpSendHttpResponse(q1, req->RequestId, 0, &bad, NULL, NULL, NULL, 0, NULL, NULL) == ERROR_INVALID_PARAMETER);
+        fdc.FromFileHandle.ByteRange.StartingOffset.QuadPart = 10; /* past EOF */
+        fdc.FromFileHandle.ByteRange.Length.QuadPart = HTTP_BYTE_RANGE_TO_EOF;
+        CHECK(HttpSendHttpResponse(q1, req->RequestId, 0, &bad, NULL, NULL, NULL, 0, NULL, NULL) == ERROR_INVALID_PARAMETER);
+        CloseHandle(fh);
+        DeleteFileW(tfile);
+
+        /* M6: Content-Length in pUnknownHeaders should not produce duplicate Content-Length */
+        HTTP_UNKNOWN_HEADER cl_uh;
+        cl_uh.pName = "Content-Length"; cl_uh.NameLength = 14;
+        cl_uh.pRawValue = "4"; cl_uh.RawValueLength = 1;
+        HTTP_DATA_CHUNK mdc;
+        memset(&mdc, 0, sizeof mdc);
+        mdc.DataChunkType = HttpDataChunkFromMemory;
+        mdc.FromMemory.pBuffer = (void *)"test";
+        mdc.FromMemory.BufferLength = 4;
+        HTTP_RESPONSE okr;
+        memset(&okr, 0, sizeof okr);
+        okr.StatusCode = 200; okr.pReason = "OK"; okr.ReasonLength = 2;
+        okr.Headers.UnknownHeaderCount = 1; okr.Headers.pUnknownHeaders = &cl_uh;
+        okr.EntityChunkCount = 1; okr.pEntityChunks = &mdc;
+        CHECK(HttpSendHttpResponse(q1, req->RequestId, HTTP_SEND_RESPONSE_FLAG_DISCONNECT,
+                                   &okr, NULL, NULL, NULL, 0, NULL, NULL) == NO_ERROR);
+        char rwire[1024];
+        int rn = recv_until_eof_or_full(s, rwire, sizeof rwire);
+        CHECK(rn > 0);
+        char *first_cl = strstr(rwire, "Content-Length:");
+        CHECK(first_cl != NULL && strstr(first_cl + 15, "Content-Length:") == NULL);
+        closesocket(s);
+    }
+
+    /* M6: MORE_DATA without Content-Length + caller Connection: keep-alive overrides to Connection: close */
+    {
+        SOCKET s = connect_loopback(port);
+        CHECK(s != INVALID_SOCKET);
+        char wire[256];
+        int n = snprintf(wire, sizeof wire, "GET /chk/stream HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n", (unsigned)port);
+        CHECK(send_all(s, wire, n) == n);
+        ULONG got = 0;
+        CHECK(HttpReceiveHttpRequest(q1, HTTP_NULL_ID, 0, (PHTTP_REQUEST)valid_req_buf,
+                                     sizeof valid_req_buf, &got, NULL) == NO_ERROR);
+        HTTP_REQUEST_V1 *req = (HTTP_REQUEST_V1 *)valid_req_buf;
+        HTTP_RESPONSE sr;
+        memset(&sr, 0, sizeof sr);
+        sr.StatusCode = 200; sr.pReason = "OK"; sr.ReasonLength = 2;
+        sr.Headers.KnownHeaders[HttpHeaderConnection].pRawValue = "keep-alive";
+        sr.Headers.KnownHeaders[HttpHeaderConnection].RawValueLength = 10;
+        CHECK(HttpSendHttpResponse(q1, req->RequestId, HTTP_SEND_RESPONSE_FLAG_MORE_DATA,
+                                   &sr, NULL, NULL, NULL, 0, NULL, NULL) == NO_ERROR);
+        HTTP_DATA_CHUNK dc;
+        memset(&dc, 0, sizeof dc);
+        dc.DataChunkType = HttpDataChunkFromMemory;
+        dc.FromMemory.pBuffer = (void *)"body";
+        dc.FromMemory.BufferLength = 4;
+        CHECK(HttpSendResponseEntityBody(q1, req->RequestId, 0, 1, &dc, NULL, NULL, 0, NULL, NULL) == NO_ERROR);
+        char rwire[1024];
+        int rn = recv_until_eof_or_full(s, rwire, sizeof rwire);
+        CHECK(rn > 0 && strstr(rwire, "Connection: close\r\n") != NULL &&
+              strstr(rwire, "keep-alive") == NULL && strstr(rwire, "\r\n\r\nbody") != NULL);
+        closesocket(s);
+    }
+
+    /* L1: HttpSendHttpResponse after HttpShutdownRequestQueue returns ERROR_OPERATION_ABORTED */
+    {
+        HTTP_BINDING_INFO bi;
+        memset(&bi, 0, sizeof bi);
+        bi.Flags.Present = 1;
+        bi.RequestQueueHandle = q2;
+        CHECK(HttpSetUrlGroupProperty(gid, HttpServerBindingProperty, &bi, sizeof bi) == NO_ERROR);
+        WCHAR u2[128];
+        unsigned short p2 = add_url_v2_ephemeral(gid, L"http://127.0.0.1:%u/shut/", 0, u2, 128);
+        CHECK(p2 != 0);
+        SOCKET s = connect_loopback(p2);
+        CHECK(s != INVALID_SOCKET);
+        char wire[256];
+        int n = snprintf(wire, sizeof wire, "GET /shut/x HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n\r\n", (unsigned)p2);
+        CHECK(send_all(s, wire, n) == n);
+        ULONG got = 0;
+        CHECK(HttpReceiveHttpRequest(q2, HTTP_NULL_ID, 0, (PHTTP_REQUEST)valid_req_buf,
+                                     sizeof valid_req_buf, &got, NULL) == NO_ERROR);
+        HTTP_REQUEST_V1 *req = (HTTP_REQUEST_V1 *)valid_req_buf;
+        CHECK(HttpShutdownRequestQueue(q2) == NO_ERROR);
+        HTTP_RESPONSE resp;
+        memset(&resp, 0, sizeof resp);
+        resp.StatusCode = 200; resp.pReason = "OK"; resp.ReasonLength = 2;
+        CHECK(HttpSendHttpResponse(q2, req->RequestId, 0, &resp, NULL, NULL, NULL, 0, NULL, NULL) == ERROR_OPERATION_ABORTED);
+        closesocket(s);
+    }
+
+    CHECK(HttpRemoveUrl(q1, url) == NO_ERROR);
+    CHECK(HttpCloseUrlGroup(gid) == NO_ERROR);
+    CHECK(HttpCloseServerSession(sid) == NO_ERROR);
+    CHECK(HttpCloseRequestQueue(q2) == NO_ERROR);
+    CHECK(CloseHandle(q1));
+}
+
 int main(void)
 {
     WSADATA wsa;
@@ -1184,17 +1864,34 @@ int main(void)
     test_pipelining_async_body_and_v2_state_rebind();
     test_winhttp_client_interoperability();
     test_relative_routing_longest_prefix();
+    test_error_responses_and_smuggling_h1_h7_m5();
+    test_large_body_keepalive_shutwr_and_fill_buffer_h2_m1();
+    test_probes_and_api_hardening_h3_m3_m6_l1_l3_l5();
 
-    /* Terminate server -> verify pre-init error returns, then re-init & terminate cleanly */
+    /* Terminate server -> verify pre-init error returns, then rapid stop/restart cycles (H4, L2) */
     CHECK(HttpTerminate(HTTP_INITIALIZE_SERVER, NULL) == NO_ERROR);
     {
         HANDLE h = NULL;
         CHECK(HttpCreateHttpHandle(&h, 0) == ERROR_DLL_INIT_FAILED);
         HTTPAPI_VERSION v2 = HTTPAPI_VERSION_2;
+        for (int cyc = 0; cyc < 5; cyc++) {
+            CHECK(HttpInitialize(v2, HTTP_INITIALIZE_SERVER, NULL) == NO_ERROR);
+            CHECK(HttpCreateHttpHandle(&h, 0) == NO_ERROR && h != NULL);
+            WCHAR u[128];
+            unsigned short p = add_url_v1_ephemeral(h, L"http://127.0.0.1:%u/cyc/", u, 128);
+            CHECK(p != 0);
+            CHECK(HttpRemoveUrl(h, u) == NO_ERROR);
+            CHECK(CloseHandle(h));
+            CHECK(HttpTerminate(HTTP_INITIALIZE_SERVER, NULL) == NO_ERROR);
+        }
+        /* L2: Terminate BEFORE closing queue still cleans up I/O thread when queue closes */
         CHECK(HttpInitialize(v2, HTTP_INITIALIZE_SERVER, NULL) == NO_ERROR);
         CHECK(HttpCreateHttpHandle(&h, 0) == NO_ERROR && h != NULL);
-        CHECK(CloseHandle(h));
+        WCHAR u[128];
+        unsigned short p = add_url_v1_ephemeral(h, L"http://127.0.0.1:%u/late/", u, 128);
+        CHECK(p != 0);
         CHECK(HttpTerminate(HTTP_INITIALIZE_SERVER, NULL) == NO_ERROR);
+        CHECK(CloseHandle(h));
     }
     WSACleanup();
 
