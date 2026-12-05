@@ -487,6 +487,7 @@ static void test_created(void)
     DEBUG_EVENT ev, de;
     int n = 0, dlls = 0, ods = 0, bps = 0, steps = 0, e1 = 0, e2_first = 0, e2_second = 0, replayed = 0;
     BOOL kernel32 = FALSE, created = FALSE, exited = FALSE, thread_ok = FALSE;
+    void *child_ntdll = NULL;
     DWORD worker = 0;
     void *bp_addr = NULL;
     BOOL use_ex = TRUE;
@@ -531,7 +532,10 @@ static void test_created(void)
             LOAD_DLL_DEBUG_INFO *l = &ev.u.LoadDll;
             WCHAR name[MAX_PATH];
             CHECK(l->lpBaseOfDll != NULL);
-            if (image_name(pi.hProcess, l->lpImageName, name, MAX_PATH) && ends_with(name, L"kernel32.dll")) kernel32 = TRUE;
+            if (image_name(pi.hProcess, l->lpImageName, name, MAX_PATH)) {
+                if (ends_with(name, L"kernel32.dll")) kernel32 = TRUE;
+                if (ends_with(name, L"ntdll.dll")) child_ntdll = l->lpBaseOfDll;
+            }
             if (l->hFile) CloseHandle(l->hFile);
             if (dlls++ == 0) {   /* DBG_REPLY_LATER: the same event again */
                 de = ev;
@@ -548,6 +552,14 @@ static void test_created(void)
             if (r->ExceptionCode == EXCEPTION_BREAKPOINT && bps == 0) {   /* the initial breakpoint, after the static imports */
                 bps++;
                 CHECK(ev.u.Exception.dwFirstChance && ev.dwThreadId == pi.dwThreadId && dlls > 0 && kernel32);
+#ifdef _WIN64
+                /* M1: initial breakpoint ExceptionAddress must match ntdll!DbgBreakPoint inside the child's ntdll.dll */
+                HMODULE pnt = GetModuleHandleA("ntdll.dll");
+                ULONG_PTR bp_rva = (ULONG_PTR)GetProcAddress(pnt, "DbgBreakPoint") - (ULONG_PTR)pnt;
+                BYTE op = 0;
+                CHECK(child_ntdll != NULL && (ULONG_PTR)r->ExceptionAddress - (ULONG_PTR)child_ntdll == bp_rva);
+                CHECK(read_mem(pi.hProcess, r->ExceptionAddress, &op, 1) && op == 0xCC);
+#endif
             } else if (r->ExceptionCode == EXCEPTION_BREAKPOINT) {   /* reg_probe's int3 */
                 bps++;
                 bp_addr = r->ExceptionAddress;
@@ -653,6 +665,7 @@ static void test_attach(void)
     int n = 0, dlls = 0;
     BOOL cp = FALSE, bp = FALSE, done = FALSE;
     DWORD breakin = 0;
+    void *att_ntdll = NULL, *breakin_start = NULL;
     while (!done && n++ < 400 && WaitForDebugEvent(&ev, 10000)) {
         switch (ev.dwDebugEventCode) {
         case CREATE_PROCESS_DEBUG_EVENT:
@@ -661,10 +674,30 @@ static void test_attach(void)
             if (ev.u.CreateProcessInfo.hFile) CloseHandle(ev.u.CreateProcessInfo.hFile);
             cp = TRUE;
             break;
-        case LOAD_DLL_DEBUG_EVENT: dlls++; if (ev.u.LoadDll.hFile) CloseHandle(ev.u.LoadDll.hFile); break;
-        case CREATE_THREAD_DEBUG_EVENT: breakin = ev.dwThreadId; break;   /* (the last one is the break-in thread) */
+        case LOAD_DLL_DEBUG_EVENT: {
+            WCHAR lname[MAX_PATH];
+            if (image_name(pi.hProcess, ev.u.LoadDll.lpImageName, lname, MAX_PATH) && ends_with(lname, L"ntdll.dll"))
+                att_ntdll = ev.u.LoadDll.lpBaseOfDll;
+            dlls++;
+            if (ev.u.LoadDll.hFile) CloseHandle(ev.u.LoadDll.hFile);
+            break;
+        }
+        case CREATE_THREAD_DEBUG_EVENT:
+            breakin = ev.dwThreadId;
+            breakin_start = (void *)(ULONG_PTR)ev.u.CreateThread.lpStartAddress;
+            break;   /* (the last one is the break-in thread) */
         case EXCEPTION_DEBUG_EVENT:
             CHECK(ev.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_BREAKPOINT && ev.dwThreadId == breakin);
+#ifdef _WIN64
+            /* M1: attach break-in thread starts at ntdll!DbgUiRemoteBreakin and breaks at ntdll!DbgBreakPoint */
+            if (att_ntdll) {
+                HMODULE pnt = GetModuleHandleA("ntdll.dll");
+                ULONG_PTR rb_rva = (ULONG_PTR)GetProcAddress(pnt, "DbgUiRemoteBreakin") - (ULONG_PTR)pnt;
+                ULONG_PTR bp_rva = (ULONG_PTR)GetProcAddress(pnt, "DbgBreakPoint") - (ULONG_PTR)pnt;
+                CHECK((ULONG_PTR)breakin_start - (ULONG_PTR)att_ntdll == rb_rva);
+                CHECK((ULONG_PTR)ev.u.Exception.ExceptionRecord.ExceptionAddress - (ULONG_PTR)att_ntdll == bp_rva);
+            }
+#endif
             bp = TRUE;
             break;
         case EXIT_THREAD_DEBUG_EVENT: if (bp && ev.dwThreadId == breakin) done = TRUE; break;
@@ -1655,7 +1688,9 @@ static void test_dbgui(void)
         CHECK(pStop(pi.hProcess) == (NTSTATUS)0xC0000353 /* STATUS_PORT_NOT_SET */);
         SetEvent(go);
         DWORD code = 0;
-        CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 2);
+        /* child_attach returns seen | (!IsDebuggerPresent() ? 2 : 0); without a Sleep before pStop,
+         * seen may be 0 or 1 depending on whether the 5ms poll fired before detach, while bit 1 must be set */
+        CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && (code == 2 || code == 3));
         CloseHandle(ready); CloseHandle(go); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
     }
 

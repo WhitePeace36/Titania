@@ -718,9 +718,13 @@ static void test_ldr(void)
         if (pRtlFindMessage) {
             static const DWORD res_codes[] = { 0xC0000089u, 0xC000008Au, 0xC000008Bu, 0xC000008Cu, 0xC0000109u, 0xC0000204u };
             HMODULE nt = GetModuleHandleA("ntdll.dll");
+            const BYTE *nt_base = (const BYTE *)nt;
+            DWORD nt_img_sz = ((const IMAGE_NT_HEADERS *)(nt_base + ((const IMAGE_DOS_HEADER *)nt_base)->e_lfanew))->OptionalHeader.SizeOfImage;
             for (unsigned i = 0; i < sizeof res_codes / sizeof res_codes[0]; i++) {
                 const MRE_ *mre = NULL;
                 CHECK(pRtlFindMessage(nt, 11, 0x0409, res_codes[i], &mre) == 0 && mre && mre->Length > 4 && (mre->Flags & 1) && mre->Text[0] != 0);
+                /* N2: returned MESSAGE_RESOURCE_ENTRY lies inside ntdll's in-image .rsrc section */
+                CHECK((const BYTE *)mre >= nt_base && (const BYTE *)mre < nt_base + nt_img_sz);
             }
         }
         /* ntdll!RtlWow64GetProcessMachines parity (x64 & i386) */

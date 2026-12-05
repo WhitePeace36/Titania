@@ -4472,11 +4472,15 @@ static void test_globalroot_paths(void)
             CloseHandle(rf);
         }
     }
-    /* \\?\GLOBALROOT\??\C:\... form */
+    /* \\?\GLOBALROOT\??\C:\... and \\?\GLOBALROOT\GLOBAL??\C:\... forms */
     swprintf(full, 512, L"\\\\?\\GLOBALROOT\\?\?\\%s", path);
     HANDLE rf2 = CreateFileW(full, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     CHECK(rf2 != INVALID_HANDLE_VALUE);
     if (rf2 != INVALID_HANDLE_VALUE) CloseHandle(rf2);
+    swprintf(full, 512, L"\\\\?\\GLOBALROOT\\GLOBAL?\?\\%s", path);
+    HANDLE rf3 = CreateFileW(full, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(rf3 != INVALID_HANDLE_VALUE);
+    if (rf3 != INVALID_HANDLE_VALUE) CloseHandle(rf3);
     /* Non-existent HarddiskVolume99 fails cleanly */
     HANDLE bad = CreateFileW(L"\\\\?\\GLOBALROOT\\Device\\HarddiskVolume99\\no_such_file.txt",
                              GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
