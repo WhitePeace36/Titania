@@ -1068,24 +1068,52 @@ static WINAPI LONG tt_OleLockRunning(tt::IUnknown *obj, BOOL lock, BOOL last)
     return hr;
 }
 /* CoGetObject: the class monikers "new:{clsid}" and "Elevation:Administrator!new:{clsid}" (the process
- * is elevated already) create the object; other display names have no moniker here */
+ * is elevated already) create the object; other display names go through MkParseDisplayName + BindToObject. */
 static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID &iid, void **out)
 {
-    (void)bind_opts;
     if (!out) return E_POINTER;
     *out = NULL;
     if (!name) return E_INVALIDARG;
     std::u16string n((const char16_t *)name);
     auto starts = [&](const char16_t *p) { size_t l = std::char_traits<char16_t>::length(p); if (n.size() < l) return false; for (size_t i = 0; i < l; i++) if (towlower(n[i]) != towlower(p[i])) return false; return true; };
-    if (starts(u"Elevation:")) { size_t bang = n.find(u'!'); if (bang == std::u16string::npos) return (LONG)0x800401E4 /* MK_E_SYNTAX */; n = n.substr(bang + 1); }
-    if (!starts(u"new:")) return (LONG)0x800401E4;
-    std::u16string g = n.substr(4);
-    if (!g.empty() && g[0] != u'{') g = u"{" + g + u"}";
-    GUID clsid;
-    if (tt_CLSIDFromString((const WCHAR *)g.c_str(), &clsid) < 0) return (LONG)0x800401E4;
-    typedef LONG (WINAPI *cci_t)(const GUID &, void *, DWORD, const GUID &, void **);
-    static cci_t cci = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
-    return cci(clsid, NULL, 0x17 /* CLSCTX_ALL */, iid, out);
+    if (starts(u"Elevation:")) {
+        size_t bang = n.find(u'!');
+        if (bang == std::u16string::npos) return (LONG)0x800401E4 /* MK_E_SYNTAX */;
+        n = n.substr(bang + 1);
+    }
+    if (starts(u"new:")) {
+        std::u16string g = n.substr(4);
+        if (!g.empty() && g[0] != u'{') g = u"{" + g + u"}";
+        GUID clsid;
+        if (tt_CLSIDFromString((const WCHAR *)g.c_str(), &clsid) < 0) return (LONG)0x800401E4;
+        typedef LONG (WINAPI *cci_t)(const GUID &, void *, DWORD, const GUID &, void **);
+        static cci_t cci = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
+        return cci(clsid, NULL, 0x17 /* CLSCTX_ALL */, iid, out);
+    }
+    typedef HRESULT (WINAPI *cbc_t)(DWORD, void **);
+    typedef HRESULT (WINAPI *mpdn_t)(void *, const WCHAR *, ULONG *, void **);
+    typedef HRESULT (WINAPI *bm_t)(void *, DWORD, const GUID *, void **);
+    auto cbc = (cbc_t)tt_builtin_lookup("ole32", "CreateBindCtx");
+    auto mpdn = (mpdn_t)tt_builtin_lookup("ole32", "MkParseDisplayName");
+    auto bm = (bm_t)tt_builtin_lookup("ole32", "BindMoniker");
+    if (!cbc || !mpdn || !bm) return (LONG)0x800401E4;
+    void *bc = nullptr, *mk = nullptr;
+    HRESULT hr = cbc(0, &bc);
+    if (hr < 0) return hr;
+    if (bind_opts) {
+        /* IBindCtx::SetBindOptions is slot 6 (after IUnknown 0-2, RegisterObjectBound 3, RevokeObjectBound 4, ReleaseBoundObjects 5) */
+        struct bc_v { void *m[13]; };
+        typedef HRESULT (WINAPI *sbo_t)(void *, void *);
+        ((sbo_t)(*(bc_v **)bc)->m[6])(bc, bind_opts);
+    }
+    ULONG eaten = 0;
+    hr = mpdn(bc, name, &eaten, &mk);
+    if (hr >= 0 && mk) {
+        hr = bm(mk, 0, &iid, out);
+        ((tt::IUnknown *)mk)->Release();
+    }
+    ((tt::IUnknown *)bc)->Release();
+    return hr;
 }
 
 TT_EXPORTS("ole32", ole32,

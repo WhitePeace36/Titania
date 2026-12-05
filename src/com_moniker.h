@@ -76,4 +76,8 @@ struct IBindCtx : tt::IUnknown {
     virtual HRESULT WINAPI EnumObjectParam(IEnumString **out) = 0;
     virtual HRESULT WINAPI RevokeObjectParam(WCHAR *key) = 0;
 };
+TT_GUID(IID_IParseDisplayName, 0x0000011a, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+struct IParseDisplayName : tt::IUnknown {
+    virtual HRESULT WINAPI ParseDisplayName(IBindCtx *bc, WCHAR *name, ULONG *eaten, IMoniker **out) = 0;
+};
 }

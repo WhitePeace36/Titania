@@ -28,6 +28,7 @@ namespace {
 TT_GUID(CLSID_FileMoniker, 0x00000303, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_ItemMoniker, 0x00000304, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_AntiMoniker, 0x00000305, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(CLSID_PointerMoniker, 0x00000306, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_CompositeMoniker, 0x00000309, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IMoniker, 0x0000000f, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IPersist, 0x0000010c, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
@@ -45,7 +46,7 @@ constexpr HRESULT MK_E_CONNECTMANUALLY = (HRESULT)0x800401E0, MK_E_EXCEEDEDDEADL
     MK_E_CANTOPENFILE = (HRESULT)0x800401EA, MK_E_NOINVERSE = (HRESULT)0x800401EC, MK_E_NOSTORAGE = (HRESULT)0x800401ED,
     MK_E_NOPREFIX = (HRESULT)0x800401EE, MK_E_NEEDGENERIC = (HRESULT)0x800401E2, MK_S_HIM = (HRESULT)0x000401E5,
     MK_S_US = (HRESULT)0x000401E6, MK_S_ME = (HRESULT)0x000401E4, STG_E_READFAULT_ = (HRESULT)0x8003001E;
-enum { MKSYS_NONE = 0, MKSYS_GENERICCOMPOSITE = 1, MKSYS_FILEMONIKER = 2, MKSYS_ANTIMONIKER = 3, MKSYS_ITEMMONIKER = 4 };
+enum { MKSYS_NONE = 0, MKSYS_GENERICCOMPOSITE = 1, MKSYS_FILEMONIKER = 2, MKSYS_ANTIMONIKER = 3, MKSYS_ITEMMONIKER = 4, MKSYS_POINTERMONIKER = 5 };
 
 /* interfaces of program objects this file calls */
 }
@@ -855,6 +856,82 @@ static WINAPI HRESULT tt_CreateAntiMoniker(IMoniker **out)
     return anti_create(1, out);
 }
 
+class PointerMoniker final : public tt::Com<PointerMoniker, IMoniker> {
+    tt::IUnknown *obj_ = nullptr;
+public:
+    explicit PointerMoniker(tt::IUnknown *o) : obj_(o) { if (obj_) obj_->AddRef(); }
+    ~PointerMoniker() { if (obj_) obj_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMoniker, &IID_IPersistStream, &IID_IPersist }); }
+    HRESULT WINAPI GetClassID(GUID *id) override { if (!id) return E_POINTER; *id = CLSID_PointerMoniker; return S_OK; }
+    HRESULT WINAPI IsDirty() override { return S_FALSE; }
+    HRESULT WINAPI Load(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Save(void *, BOOL) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetSizeMax(ULONGLONG *) override { return E_NOTIMPL; }
+    HRESULT WINAPI BindToObject(IBindCtx *, IMoniker *, const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!obj_) return (HRESULT)0x8000FFFF;   /* E_UNEXPECTED */
+        return obj_->QueryInterface(iid, out);
+    }
+    HRESULT WINAPI BindToStorage(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override { return BindToObject(bc, left, iid, out); }
+    HRESULT WINAPI Reduce(IBindCtx *, DWORD, IMoniker **, IMoniker **out) override
+    {
+        if (!out) return E_POINTER;
+        AddRef(); *out = this; return MK_S_REDUCED_TO_SELF;
+    }
+    HRESULT WINAPI ComposeWith(IMoniker *right, BOOL only_if_not_generic, IMoniker **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!right) return E_INVALIDARG;
+        if (only_if_not_generic) return MK_E_NEEDGENERIC;
+        return make_composite(this, right, out);
+    }
+    HRESULT WINAPI Enum(BOOL, IEnumMoniker **out) override { if (!out) return E_POINTER; *out = nullptr; return S_OK; }
+    HRESULT WINAPI IsEqual(IMoniker *other) override
+    {
+        if (!other) return E_INVALIDARG;
+        if (other == this) return S_OK;
+        DWORD sys = 0;
+        if (other->IsSystemMoniker(&sys) != S_OK || sys != MKSYS_POINTERMONIKER) return S_FALSE;
+        return static_cast<PointerMoniker *>(other)->obj_ == obj_ ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Hash(DWORD *out) override { if (!out) return E_POINTER; *out = (DWORD)(uintptr_t)obj_; return S_OK; }
+    HRESULT WINAPI IsRunning(IBindCtx *, IMoniker *, IMoniker *) override { return obj_ ? S_OK : S_FALSE; }
+    HRESULT WINAPI GetTimeOfLastChange(IBindCtx *, IMoniker *, void *) override { return MK_E_UNAVAILABLE; }
+    HRESULT WINAPI Inverse(IMoniker **out) override { if (!out) return E_POINTER; return anti_create(1, out); }
+    HRESULT WINAPI CommonPrefixWith(IMoniker *other, IMoniker **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (IsEqual(other) == S_OK) { AddRef(); *out = this; return MK_S_US; }
+        return MK_E_NOPREFIX;
+    }
+    HRESULT WINAPI RelativePathTo(IMoniker *, IMoniker **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetDisplayName(IBindCtx *, IMoniker *, WCHAR **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI ParseDisplayName(IBindCtx *bc, IMoniker *, WCHAR *name, ULONG *eaten, IMoniker **out) override
+    {
+        if (!out || !eaten) return E_POINTER;
+        *out = nullptr; *eaten = 0;
+        if (!obj_) return (HRESULT)0x8000FFFF;
+        IParseDisplayName *pdn = nullptr;
+        HRESULT hr = obj_->QueryInterface(IID_IParseDisplayName, (void **)&pdn);
+        if (hr < 0 || !pdn) return hr < 0 ? hr : E_NOINTERFACE;
+        hr = pdn->ParseDisplayName(bc, name, eaten, out);
+        pdn->Release();
+        return hr;
+    }
+    HRESULT WINAPI IsSystemMoniker(DWORD *out) override { if (!out) return E_POINTER; *out = MKSYS_POINTERMONIKER; return S_OK; }
+};
+
+static WINAPI HRESULT tt_CreatePointerMoniker(tt::IUnknown *obj, IMoniker **out)
+{
+    if (!out) return E_POINTER;
+    *out = new PointerMoniker(obj);
+    return S_OK;
+}
+
 static WINAPI HRESULT tt_CreateGenericComposite(IMoniker *first, IMoniker *rest, IMoniker **out)
 {
     if (!out) return E_INVALIDARG;
@@ -914,7 +991,8 @@ static WINAPI HRESULT tt_GetClassFile(const WCHAR *path, GUID *clsid)
     return api<cfs_t>("ole32", "CLSIDFromString")(cls, clsid) >= 0 ? S_OK : MK_E_INVALIDEXTENSION;
 }
 
-/* MkParseDisplayName: a file path, then "!item" parts. The path is the longest prefix up to a '!' */
+/* MkParseDisplayName: ProgID-prefixed monikers ("winmgmts:...", etc.) via CLSIDFromProgID + IParseDisplayName,
+ * otherwise a file path with optional "!item" parts. */
 static WINAPI HRESULT tt_MkParseDisplayName(IBindCtx *bc, const WCHAR *name, ULONG *eaten, IMoniker **out)
 {
     if (!out || !eaten) return E_INVALIDARG;
@@ -922,6 +1000,36 @@ static WINAPI HRESULT tt_MkParseDisplayName(IBindCtx *bc, const WCHAR *name, ULO
     if (!bc || !name) return E_INVALIDARG;
     ustr s = wz(name);
     if (s.empty()) return MK_E_SYNTAX;
+    /* ProgID prefix: at least 2 characters of [A-Za-z0-9._-] followed by ':' (excludes drive letters like "C:\...") */
+    size_t colon = s.find(u':');
+    if (colon >= 2 && colon != ustr::npos) {
+        bool progid_ok = true;
+        for (size_t i = 0; i < colon; i++) {
+            char16_t c = s[i];
+            if (!((c >= u'a' && c <= u'z') || (c >= u'A' && c <= u'Z') || (c >= u'0' && c <= u'9') || c == u'.' || c == u'_' || c == u'-')) {
+                progid_ok = false; break;
+            }
+        }
+        if (progid_ok) {
+            ustr prefix = s.substr(0, colon);
+            GUID clsid = {};
+            typedef HRESULT (WINAPI *cfp_t)(const WCHAR *, GUID *);
+            if (api<cfp_t>("ole32", "CLSIDFromProgID")((const WCHAR *)prefix.c_str(), &clsid) == S_OK) {
+                IParseDisplayName *pdn = nullptr;
+                typedef HRESULT (WINAPI *cgco_t)(const GUID &, DWORD, void *, const GUID &, void **);
+                typedef HRESULT (WINAPI *cci_t)(const GUID &, void *, DWORD, const GUID &, void **);
+                HRESULT hr = api<cgco_t>("ole32", "CoGetClassObject")(clsid, 0x17, nullptr, IID_IParseDisplayName, (void **)&pdn);
+                if (hr < 0 || !pdn)
+                    hr = api<cci_t>("ole32", "CoCreateInstance")(clsid, nullptr, 0x17, IID_IParseDisplayName, (void **)&pdn);
+                if (hr >= 0 && pdn) {
+                    hr = pdn->ParseDisplayName(bc, (WCHAR *)name, eaten, out);
+                    pdn->Release();
+                    return hr;
+                }
+            }
+            return MK_E_SYNTAX;
+        }
+    }
     size_t k = s.find(u'!');
     ustr path = s.substr(0, k);
     if (path.empty()) return MK_E_SYNTAX;
@@ -947,4 +1055,4 @@ static WINAPI HRESULT tt_MkParseDisplayName(IBindCtx *bc, const WCHAR *name, ULO
 }
 
 TT_EXPORTS("ole32", ole32_moniker, TT_X(CreateFileMoniker), TT_X(CreateItemMoniker), TT_X(CreateAntiMoniker),
-           TT_X(CreateGenericComposite), TT_X(BindMoniker), TT_X(GetClassFile), TT_X(MkParseDisplayName))
+           TT_X(CreatePointerMoniker), TT_X(CreateGenericComposite), TT_X(BindMoniker), TT_X(GetClassFile), TT_X(MkParseDisplayName))
