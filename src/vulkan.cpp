@@ -46,28 +46,116 @@ static std::vector<VkInstance> *live_instances(void)
     static auto *v = new std::vector<VkInstance>();
     return v;
 }
-/* Per-device/ICD dispatch fallback for device commands without an instance loader trampoline
- * (heterogeneous multi-GPU ICDs where vkGetDeviceProcAddr returns ICD-specific direct pointers). */
+/* Direct single-ICD device dispatch with automatic multi-ICD downgrade.
+ * In single-ICD processes (the 99.9% case, including multiple VkDevices on the same ICD),
+ * *real holds the direct ICD pointer returned by vkGetDeviceProcAddr (bypassing libvulkan.so.1's
+ * loader trampoline). If a second device belongs to a different ICD or resolves a different
+ * pointer for the same command, *real cleanly downgrades to the loader trampoline (when one
+ * exists) or to the generated cold SysV dispatcher tt_vk_disp_<name> (which reads a lock-free
+ * 2-slot seqlock cache ahead of vk_lock). */
+enum { DEV_INIT = 0, DEV_DIRECT = 1, DEV_MULTI_TRAMP = 2, DEV_MULTI_DISP = 3 };
 struct dev_fn_entry { void *key; int idx; void *fn; };
+struct dev_disp_cache { uint32_t seq; void *key[2]; void *fn[2]; };
 static std::vector<dev_fn_entry> *dev_fns(void)
 {
     static auto *v = new std::vector<dev_fn_entry>();
     return v;
 }
-static bool dev_multi[TT_VK_NFUNCS];
+static uint8_t dev_state[TT_VK_NFUNCS];
+static void *dev_direct_fn[TT_VK_NFUNCS];
+static dev_disp_cache dev_cache[TT_VK_NFUNCS];
+static void *first_icd_probe;
+static bool multi_icd_process;
+static int live_devices;
+
+/* caller holds vk_lock */
+static void dev_cache_set(int idx, void *key, void *fn)
+{
+    if (!key || !fn) return;
+    dev_disp_cache *c = &dev_cache[idx];
+    int slot;
+    if (c->key[0] == key) slot = 0;
+    else if (c->key[1] == key) slot = 1;
+    else if (!c->key[0]) slot = 0;
+    else slot = 1;
+    uint32_t s = __atomic_load_n(&c->seq, __ATOMIC_RELAXED);
+    __atomic_exchange_n(&c->seq, s + 1, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&c->key[slot], key, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->fn[slot], fn, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->seq, s + 2, __ATOMIC_RELEASE);
+}
+/* caller holds vk_lock */
+static void *find_loader_trampoline(const char *name)
+{
+    auto *v = live_instances();
+    for (auto it = v->rbegin(); it != v->rend(); ++it) {
+        void *t = (void *)host_gipa(*it, name);
+        if (t) return t;
+    }
+    return NULL;
+}
+/* caller holds vk_lock */
+static void dev_downgrade_locked(int idx)
+{
+    const tt_vk_func *f = &tt_vk_funcs[idx];
+    void *tramp = find_loader_trampoline(f->name);
+    if (tramp) {
+        dev_state[idx] = DEV_MULTI_TRAMP;
+        __atomic_store_n(f->real, tramp, __ATOMIC_RELEASE);
+    } else {
+        dev_state[idx] = DEV_MULTI_DISP;
+        __atomic_store_n(f->real, f->disp, __ATOMIC_RELEASE);
+    }
+}
 static void *tt_vk_dev_dispatch(void *handle, int idx)
 {
     void *key = handle ? *(void **)handle : NULL;
+    if (key) {
+        dev_disp_cache *c = &dev_cache[idx];
+        uint32_t s1 = __atomic_load_n(&c->seq, __ATOMIC_ACQUIRE);
+        if (__builtin_expect((s1 & 1) == 0, 1)) {
+            void *k0 = __atomic_load_n(&c->key[0], __ATOMIC_RELAXED);
+            void *f0 = __atomic_load_n(&c->fn[0], __ATOMIC_RELAXED);
+            void *k1 = __atomic_load_n(&c->key[1], __ATOMIC_RELAXED);
+            void *f1 = __atomic_load_n(&c->fn[1], __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__builtin_expect(__atomic_load_n(&c->seq, __ATOMIC_RELAXED) == s1, 1)) {
+                if (k0 == key && f0) return f0;
+                if (k1 == key && f1) return f1;
+            }
+        }
+    }
     tt::ScopedLock l(vk_lock);
     auto *v = dev_fns();
     void *fallback = NULL;
     for (auto it = v->rbegin(); it != v->rend(); ++it) {
         if (it->idx != idx) continue;
-        if (it->key == key) return it->fn;
+        if (it->key == key) {
+            dev_cache_set(idx, key, it->fn);
+            return it->fn;
+        }
         if (!fallback) fallback = it->fn;
     }
+    if (fallback) return fallback;
     void *r = __atomic_load_n(tt_vk_funcs[idx].real, __ATOMIC_ACQUIRE);
-    return r ? r : fallback;
+    return (r && r != tt_vk_funcs[idx].disp) ? r : NULL;
+}
+static void dev_dispatch_register(VkDevice dev)
+{
+    if (!dev) return;
+    PFN_vkGetDeviceProcAddr real_gdpa = __atomic_load_n(&tt_real_vkGetDeviceProcAddr, __ATOMIC_ACQUIRE);
+    void *probe = real_gdpa ? (void *)real_gdpa(dev, "vkDestroyDevice") : NULL;
+    tt::ScopedLock l(vk_lock);
+    live_devices++;
+    if (!first_icd_probe) {
+        first_icd_probe = probe;
+        return;
+    }
+    if (!probe || probe == first_icd_probe || multi_icd_process) return;
+    /* Second ICD detected: downgrade all currently pinned single-ICD pointers before returning dev */
+    multi_icd_process = true;
+    for (int i = 0; i < TT_VK_NFUNCS; i++)
+        if (dev_state[i] == DEV_DIRECT) dev_downgrade_locked(i);
 }
 static void dev_dispatch_forget(VkDevice dev)
 {
@@ -76,6 +164,51 @@ static void dev_dispatch_forget(VkDevice dev)
     tt::ScopedLock l(vk_lock);
     auto *v = dev_fns();
     v->erase(std::remove_if(v->begin(), v->end(), [key](const dev_fn_entry &e) { return e.key == key; }), v->end());
+    for (int i = 0; i < TT_VK_NFUNCS; i++) {
+        dev_disp_cache *c = &dev_cache[i];
+        if (c->key[0] == key || c->key[1] == key) {
+            uint32_t s = __atomic_load_n(&c->seq, __ATOMIC_RELAXED);
+            __atomic_exchange_n(&c->seq, s + 1, __ATOMIC_ACQ_REL);
+            if (c->key[0] == key) { __atomic_store_n(&c->key[0], (void *)NULL, __ATOMIC_RELAXED); __atomic_store_n(&c->fn[0], (void *)NULL, __ATOMIC_RELAXED); }
+            if (c->key[1] == key) { __atomic_store_n(&c->key[1], (void *)NULL, __ATOMIC_RELAXED); __atomic_store_n(&c->fn[1], (void *)NULL, __ATOMIC_RELAXED); }
+            __atomic_store_n(&c->seq, s + 2, __ATOMIC_RELEASE);
+        }
+    }
+    if (live_devices > 0 && --live_devices == 0) {
+        first_icd_probe = NULL;
+        multi_icd_process = false;
+        for (int i = 0; i < TT_VK_NFUNCS; i++) {
+            if (dev_state[i] == DEV_INIT) continue;
+            dev_state[i] = DEV_INIT;
+            dev_direct_fn[i] = NULL;
+            if (any_instance && tt_vk_funcs[i].level != 0) {
+                void *tramp = (void *)host_gipa(any_instance, tt_vk_funcs[i].name);
+                if (tramp) __atomic_store_n(tt_vk_funcs[i].real, tramp, __ATOMIC_RELEASE);
+            }
+        }
+    }
+}
+/* caller holds vk_lock; called when the last VkInstance has been destroyed (loader may unload ICDs) */
+static void dev_dispatch_reset_all_locked(void)
+{
+    dev_fns()->clear();
+    for (int i = 0; i < TT_VK_NFUNCS; i++) {
+        dev_state[i] = DEV_INIT;
+        dev_direct_fn[i] = NULL;
+        dev_disp_cache *c = &dev_cache[i];
+        if (c->key[0] || c->key[1]) {
+            uint32_t s = __atomic_load_n(&c->seq, __ATOMIC_RELAXED);
+            __atomic_exchange_n(&c->seq, s + 1, __ATOMIC_ACQ_REL);
+            __atomic_store_n(&c->key[0], (void *)NULL, __ATOMIC_RELAXED);
+            __atomic_store_n(&c->fn[0], (void *)NULL, __ATOMIC_RELAXED);
+            __atomic_store_n(&c->key[1], (void *)NULL, __ATOMIC_RELAXED);
+            __atomic_store_n(&c->fn[1], (void *)NULL, __ATOMIC_RELAXED);
+            __atomic_store_n(&c->seq, s + 2, __ATOMIC_RELEASE);
+        }
+    }
+    first_icd_probe = NULL;
+    multi_icd_process = false;
+    live_devices = 0;
 }
 
 static bool vk_load(void)
@@ -658,7 +791,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkEnumerateDeviceExtensionProperties(Vk
 static void resolve_instance_functions(VkInstance inst)
 {
     for (int i = 0; i < TT_VK_NFUNCS; i++) {
-        if (tt_vk_funcs[i].level == 0 || dev_multi[i]) continue;
+        if (tt_vk_funcs[i].level == 0 || dev_state[i] != DEV_INIT) continue;
         void *f = (void *)host_gipa(inst, tt_vk_funcs[i].name);
         if (f) __atomic_store_n(tt_vk_funcs[i].real, f, __ATOMIC_RELEASE);   /* loader trampolines: valid for every device */
     }
@@ -834,6 +967,7 @@ static VKT_WINAPI void tt_vk_special_vkDestroyInstance(VkInstance i, const VkAll
             if ((*rv)[k].inst == i) { to_free.push_back((*rv)[k].w); rv->erase(rv->begin() + (long)k); }
             else k++;
         }
+        if (live_instances()->empty()) dev_dispatch_reset_all_locked();
     }
     for (cb_wrap *w : to_free) free(w);
 }
@@ -857,11 +991,15 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDevice(VkPhysicalDevice pd, con
         r = tt_real_vkCreateDevice(pd, &c, NULL, out);
         exts.assign(ci->ppEnabledExtensionNames, ci->ppEnabledExtensionNames + ci->enabledExtensionCount);
     }
-    if (r == VK_SUCCESS) remote_device_created(*out, pd, exts);
+    if (r == VK_SUCCESS) {
+        remote_device_created(*out, pd, exts);
+        dev_dispatch_register(*out);
+    }
 #else
     VkDeviceCreateInfo c = *ci;
     c.enabledLayerCount = 0; c.ppEnabledLayerNames = NULL;
     VkResult r = tt_real_vkCreateDevice(pd, &c, NULL, out);
+    if (r == VK_SUCCESS) dev_dispatch_register(*out);
 #endif
     if (__builtin_expect(tt_debug, 0)) vk_log_exts("vkCreateDevice", r, NULL, ci->ppEnabledExtensionNames, ci->enabledExtensionCount);
     return r;
@@ -2235,7 +2373,7 @@ static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetInstanceProcAddr(VkInsta
         auto *v = live_instances();
         int idx = (int)(f - tt_vk_funcs);
         host = (void *)host_gipa(inst, name);
-        if (host && !dev_multi[idx] && std::find(v->begin(), v->end(), inst) != v->end())
+        if (host && dev_state[idx] == DEV_INIT && std::find(v->begin(), v->end(), inst) != v->end())
             __atomic_store_n(f->real, host, __ATOMIC_RELEASE);
     }
     if (!host) return NULL;
@@ -2253,17 +2391,13 @@ static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetDeviceProcAddr(VkDevice 
     if (!real_gdpa) return NULL;
     void *host = (void *)real_gdpa(dev, name);   /* respects enabled extensions */
     if (!host) return NULL;
-    /* Prefer a loader trampoline from a live instance so multiple devices on different ICDs
-     * dispatch through their own device tables. When no loader trampoline exists (ICD-only / vendor
-     * extension), record (icd_dispatch_key, idx) -> host and switch to per-ICD dispatch (setting
-     * *f->real = NULL) if two devices resolve different direct ICD pointers. */
+    /* In single-ICD processes, store the direct ICD pointer (host) into *f->real to bypass
+     * libvulkan.so.1's loader trampoline. If multiple ICDs exist or two devices resolve different
+     * pointers for the same command, downgrade to a loader trampoline (when available) or to the
+     * cold SysV dispatcher f->disp (backed by dev_cache + dev_fns). */
     {
         tt::ScopedLock l(vk_lock);
         int idx = (int)(f - tt_vk_funcs);
-        void *tramp = NULL;
-        auto *v = live_instances();
-        for (auto it = v->rbegin(); it != v->rend() && !tramp; ++it)
-            tramp = (void *)host_gipa(*it, name);
         if (f->has_dev_dispatch) {
             void *key = *(void **)dev;
             auto *df = dev_fns();
@@ -2272,19 +2406,21 @@ static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetDeviceProcAddr(VkDevice 
                 if (e.key == key && e.idx == idx) { e.fn = host; updated = true; break; }
             }
             if (!updated) df->push_back({ key, idx, host });
-            if (tramp && !dev_multi[idx]) {
-                __atomic_store_n(f->real, tramp, __ATOMIC_RELEASE);
-            } else {
-                void *cur = __atomic_load_n(f->real, __ATOMIC_RELAXED);
-                if (dev_multi[idx] || (cur && cur != host)) {
-                    dev_multi[idx] = true;
-                    __atomic_store_n(f->real, (void *)NULL, __ATOMIC_RELEASE);
-                } else {
+            dev_cache_set(idx, key, host);
+            if (dev_state[idx] == DEV_INIT) {
+                if (!multi_icd_process) {
+                    dev_direct_fn[idx] = host;
+                    dev_state[idx] = DEV_DIRECT;
                     __atomic_store_n(f->real, host, __ATOMIC_RELEASE);
+                } else {
+                    dev_downgrade_locked(idx);
                 }
+            } else if (dev_state[idx] == DEV_DIRECT) {
+                if (host != dev_direct_fn[idx]) dev_downgrade_locked(idx);
             }
         } else {
-            /* SPECIAL commands call tt_real_* directly without tt_vk_dev_dispatch; never NULL *f->real */
+            /* SPECIAL commands call tt_real_* directly without tt_vk_dev_dispatch; never use f->disp or NULL */
+            void *tramp = find_loader_trampoline(name);
             __atomic_store_n(f->real, tramp ? tramp : host, __ATOMIC_RELEASE);
         }
     }

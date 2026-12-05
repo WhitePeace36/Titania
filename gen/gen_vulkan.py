@@ -67,17 +67,18 @@ def main():
         rv = "" if ret == "void" else "return "
         first_type = args[0][0].split()[0] if args else ""
         if level == 2 and first_type in DEV_HANDLES:
-            o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl}) {{ PFN_{name} _fn = __atomic_load_n(&tt_real_{name}, __ATOMIC_ACQUIRE); if (__builtin_expect(!_fn, 0)) _fn = (PFN_{name})tt_vk_dev_dispatch((void *){args[0][1]}, {idx}); {rv}_fn({call}); }}")
-        else:
-            o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl}) {{ {rv}__atomic_load_n(&tt_real_{name}, __ATOMIC_ACQUIRE)({call}); }}")
+            call_raw = ", ".join(a[1] for a in args)
+            o.append(f"static __attribute__((cold)) {ret} tt_vk_disp_{name}({decl}) {{ {rv}((PFN_{name})tt_vk_dev_dispatch((void *){args[0][1]}, {idx}))({call_raw}); }}")
+        o.append(f"static VKT_WINAPI {ret} tt_vk_{name}({decl}) {{ {rv}__atomic_load_n(&tt_real_{name}, __ATOMIC_ACQUIRE)({call}); }}")
     o.append("")
-    o.append("typedef struct { const char *name; void *thunk; void **real; int level; uint8_t has_dev_dispatch; } tt_vk_func;")
+    o.append("typedef struct { const char *name; void *thunk; void **real; void *disp; int level; uint8_t has_dev_dispatch; } tt_vk_func;")
     o.append("static const tt_vk_func tt_vk_funcs[] = {")
     for ret, name, args, level in cmds:
         thunk = ("tt_vk_special_" if name in SPECIAL else "tt_vk_") + name
         first_type = args[0][0].split()[0] if args else ""
         has_dd = 1 if (level == 2 and name not in SPECIAL and first_type in DEV_HANDLES) else 0
-        o.append(f'    {{ "{name}", (void *){thunk}, (void **)&tt_real_{name}, {level}, {has_dd} }},')
+        disp = f"(void *)tt_vk_disp_{name}" if has_dd else "NULL"
+        o.append(f'    {{ "{name}", (void *){thunk}, (void **)&tt_real_{name}, {disp}, {level}, {has_dd} }},')
     o.append("};")
     o.append(f"#define TT_VK_NFUNCS {len(cmds)}")
     open(sys.argv[2], "w").write("\n".join(o) + "\n")
