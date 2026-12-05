@@ -11,13 +11,16 @@
  */
 #include "oleauto.h"
 #include "istream.h"
+#include "ndr.h"
+#include <vector>
 
 namespace {
 constexpr DWORD WDT_INPROC_CALL = 0x48746457, WDT_REMOTE_CALL = 0x52746457, WDT_INPROC64_CALL = 0x50746457;
 constexpr DWORD MSHCTX_DIFFERENTMACHINE = 2, MSHCTX_INPROC = 3;
 constexpr DWORD RPC_S_INVALID_TAG = 1733, RPC_S_INVALID_BOUND = 1734, RPC_X_BAD_STUB_DATA = 1783, RPC_X_NO_MEMORY = 1764 + 0,
-                RPC_S_CANNOT_SUPPORT = 1764;
+                RPC_S_CANNOT_SUPPORT = 1764, RPC_X_NULL_REF_POINTER = 1780;
 constexpr DWORD DV_E_CLIPFORMAT_ = 0x8004006A;
+constexpr int MAX_WIRE_DEPTH = 64;
 
 void raise(DWORD code)
 {
@@ -28,7 +31,57 @@ DWORD ctx_of(const ULONG *flags) { return *flags & 0xFFFF; }
 ULONG align_len(ULONG n, ULONG a) { return (n + a) & ~a; }
 unsigned char *align_ptr(unsigned char *p, ULONG a) { return (unsigned char *)(((ULONG_PTR)p + a) & ~(ULONG_PTR)a); }
 template <class T> void put(unsigned char *&p, T v) { memcpy(p, &v, sizeof v); p += sizeof v; }
-template <class T> T get(unsigned char *&p) { T v; memcpy(&v, p, sizeof v); p += sizeof v; return v; }
+/* non-zero 32-bit NDR referent ID for any non-NULL pointer (even 4 GiB-aligned 64-bit pointers) */
+DWORD ref_id(const void *p)
+{
+    if (!p) return 0;
+    DWORD lo = (DWORD)(ULONG_PTR)p;
+    return lo ? lo : 1u;
+}
+/* bounds-checked wire cursor enforcing BufferEnd from USER_MARSHAL_CB when available */
+struct Wire {
+    unsigned char *p;
+    unsigned char *end;
+    int depth = 0;
+    bool failed = false;
+    bool fail(DWORD code) { failed = true; raise(code); return false; }
+    bool align(ULONG a)
+    {
+        uintptr_t cur = (uintptr_t)p;
+        uintptr_t next = (cur + a) & ~(uintptr_t)a;
+        if (next < cur || (end && (unsigned char *)next > end)) return fail(RPC_X_BAD_STUB_DATA);
+        p = (unsigned char *)next;
+        return true;
+    }
+    bool need(size_t n)
+    {
+        if (end) {
+            if (p > end || (size_t)(end - p) < n) return fail(RPC_X_BAD_STUB_DATA);
+        } else if ((uintptr_t)p + n < (uintptr_t)p) {
+            return fail(RPC_X_BAD_STUB_DATA);
+        }
+        return true;
+    }
+    template <class T> bool get(T &v)
+    {
+        if (!need(sizeof v)) return false;
+        memcpy(&v, p, sizeof v);
+        p += sizeof v;
+        return true;
+    }
+};
+unsigned char *buffer_end_of(const ULONG *flags, unsigned char *buf)
+{
+    if (!flags || !buf) return nullptr;
+    if (!tt_mem_readable(flags, sizeof(USER_MARSHAL_CB_))) return nullptr;
+    USER_MARSHAL_CB_ cb;
+    memcpy(&cb, flags, sizeof cb);
+    if (cb.Signature != 0x55535243u || !cb.pStubMsg || !tt_mem_readable(cb.pStubMsg, sizeof(MIDL_STUB_MESSAGE_))) return nullptr;
+    unsigned char *bs = cb.pStubMsg->BufferStart, *be = cb.pStubMsg->BufferEnd;
+    if (!be || (bs && (be < bs || buf < bs))) return nullptr;
+    return be;
+}
+Wire make_wire(const ULONG *flags, unsigned char *buf) { return Wire{ buf, buffer_end_of(flags, buf), 0, false }; }
 }   /* namespace */
 
 /* ================================================================== interface pointers */
@@ -60,23 +113,32 @@ extern "C" WINAPI unsigned char *tt_WdtpInterfacePointer_UserMarshal(ULONG *flag
     st->Release();
     return buf + size;
 }
-extern "C" WINAPI unsigned char *tt_WdtpInterfacePointer_UserUnmarshal(ULONG *flags, unsigned char *buf, tt::IUnknown **unk, const GUID &iid)
+static void wdtp_unmarshal_w(ULONG *flags, Wire &w, tt::IUnknown **unk, const GUID &iid)
 {
     (void)flags;
-    buf = align_ptr(buf, 3);
-    DWORD size = get<DWORD>(buf);
-    if (get<DWORD>(buf) != size) { raise(RPC_X_BAD_STUB_DATA); return buf; }
+    if (!w.align(3)) return;
+    DWORD size = 0, size2 = 0;
+    if (!w.get(size) || !w.get(size2)) return;
+    if (size2 != size) { w.fail(RPC_X_BAD_STUB_DATA); return; }
+    if (!w.need(size)) return;
     IStream_ *st = tt_create_memory_stream();
+    if (!st) { w.fail(RPC_X_NO_MEMORY); return; }
     ULONG put_n = 0;
-    st->Write(buf, size, &put_n);
+    st->Write(w.p, size, &put_n);
     st->Seek(0, 0, nullptr);
     tt::IUnknown *old = *unk, *got = nullptr;
     HRESULT hr = api<unmarshal_t>("ole32", "CoUnmarshalInterface")(st, iid, (void **)&got);
     st->Release();
-    if (hr < 0) { raise((DWORD)hr); return buf + size; }
+    w.p += size;
+    if (hr < 0) { w.fail((DWORD)hr); return; }
     *unk = got;
     if (old) old->Release();
-    return buf + size;
+}
+extern "C" WINAPI unsigned char *tt_WdtpInterfacePointer_UserUnmarshal(ULONG *flags, unsigned char *buf, tt::IUnknown **unk, const GUID &iid)
+{
+    Wire w = make_wire(flags, buf);
+    wdtp_unmarshal_w(flags, w, unk, iid);
+    return w.p;
 }
 extern "C" WINAPI void tt_WdtpInterfacePointer_UserFree(tt::IUnknown *unk) { if (unk) unk->Release(); }
 
@@ -102,15 +164,33 @@ extern "C" WINAPI unsigned char *tt_BSTR_UserMarshal(ULONG *flags, unsigned char
     if (chars) memcpy(buf, *s, chars * 2);           /* an odd byte count ends in the BSTR's terminator */
     return buf + chars * 2;
 }
+static void bstr_unmarshal_w(Wire &w, BSTR *s)
+{
+    if (!w.align(3)) return;
+    DWORD chars = 0, bytes = 0, chars2 = 0;
+    if (!w.get(chars) || !w.get(bytes) || !w.get(chars2)) return;
+    uint64_t wire_bytes = (uint64_t)chars * 2;
+    if (chars != chars2 || wire_bytes > 0xFFFFFFFEull || wire_bytes > SIZE_MAX || (bytes != 0xFFFFFFFFu && (uint64_t)bytes > wire_bytes)) {
+        w.fail(RPC_X_BAD_STUB_DATA);
+        return;
+    }
+    if (!w.need((size_t)wire_bytes)) return;
+    if (bytes == 0xFFFFFFFFu) {
+        tt_SysFreeString(*s);
+        *s = nullptr;
+    } else {
+        BSTR nb = api<bstr_bytelen_t>("oleaut32", "SysAllocStringByteLen")((const char *)w.p, bytes);
+        if (!nb) { w.fail(RPC_X_NO_MEMORY); return; }
+        tt_SysFreeString(*s);
+        *s = nb;
+    }
+    w.p += (size_t)wire_bytes;
+}
 extern "C" WINAPI unsigned char *tt_BSTR_UserUnmarshal(ULONG *flags, unsigned char *buf, BSTR *s)
 {
-    (void)flags;
-    buf = align_ptr(buf, 3);
-    DWORD chars = get<DWORD>(buf), bytes = get<DWORD>(buf), chars2 = get<DWORD>(buf);
-    if (chars != chars2 || (bytes != 0xFFFFFFFF && bytes > chars * 2)) { raise(RPC_X_BAD_STUB_DATA); return buf; }
-    tt_SysFreeString(*s);
-    *s = bytes == 0xFFFFFFFF ? nullptr : api<bstr_bytelen_t>("oleaut32", "SysAllocStringByteLen")((const char *)buf, bytes);
-    return buf + chars * 2;
+    Wire w = make_wire(flags, buf);
+    bstr_unmarshal_w(w, s);
+    return w.p;
 }
 extern "C" WINAPI void tt_BSTR_UserFree(ULONG *flags, BSTR *s)
 {
@@ -131,11 +211,17 @@ typedef HRESULT (WINAPI *allocdesc_t)(UINT, SAFEARRAY **);
 typedef HRESULT (WINAPI *sa_t)(SAFEARRAY *);
 typedef HRESULT (WINAPI *setiid_t)(SAFEARRAY *, const GUID &);
 
-ULONG cell_count(const SAFEARRAY *sa)
+bool cell_count_checked(const SAFEARRAY *sa, ULONG *out)
 {
-    ULONG n = 1;
-    for (USHORT i = 0; i < sa->cDims; i++) { if (!sa->rgsabound[i].cElements) return 0; n *= sa->rgsabound[i].cElements; }
-    return n;
+    if (!sa || !sa->cDims) { *out = 0; return true; }
+    uint64_t n = 1;
+    for (USHORT i = 0; i < sa->cDims; i++) {
+        ULONG c = sa->rgsabound[i].cElements;
+        if (!c) { *out = 0; return true; }
+        if (__builtin_mul_overflow(n, (uint64_t)c, &n) || n > 0xFFFFFFFFull) return false;
+    }
+    *out = (ULONG)n;
+    return true;
 }
 SfType sf_type(SAFEARRAY *sa, VARTYPE *vt_out)
 {
@@ -186,11 +272,12 @@ DWORD elem_mem_size(DWORD wire, SfType t)
 const GUID IID_IDispatch_ = { 0x00020400, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
 }   /* namespace */
 
-extern "C" WINAPI ULONG tt_VARIANT_UserSize(ULONG *flags, ULONG start, VARIANT *v);
-extern "C" WINAPI unsigned char *tt_VARIANT_UserMarshal(ULONG *flags, unsigned char *buf, VARIANT *v);
-extern "C" WINAPI unsigned char *tt_VARIANT_UserUnmarshal(ULONG *flags, unsigned char *buf, VARIANT *v);
+static ULONG variant_size_d(ULONG *flags, ULONG start, VARIANT *v, int depth);
+static unsigned char *variant_marshal_d(ULONG *flags, unsigned char *buf, VARIANT *v, int depth);
+static void variant_unmarshal_w(ULONG *flags, Wire &w, VARIANT *v);
+static void variant_free_d(ULONG *flags, VARIANT *v, int depth);
 
-/* an interface pointer in a VARIANT or an array: the pointer's low 32 bits (a referent ID; 0 for null), then the MInterfacePointer */
+/* an interface pointer in a VARIANT or an array: a non-zero 32-bit referent ID (0 for null), then the MInterfacePointer */
 static ULONG iface_size(ULONG *flags, ULONG start, const GUID &iid, tt::IUnknown *unk)
 {
     ULONG n = unk ? tt_WdtpInterfacePointer_UserSize(flags, *flags, 0, unk, iid) : 0;
@@ -198,24 +285,28 @@ static ULONG iface_size(ULONG *flags, ULONG start, const GUID &iid, tt::IUnknown
 }
 static unsigned char *iface_marshal(ULONG *flags, unsigned char *buf, const GUID &iid, tt::IUnknown *unk)
 {
-    put<DWORD>(buf, (DWORD)(ULONG_PTR)unk);
+    put<DWORD>(buf, ref_id(unk));
     return unk ? tt_WdtpInterfacePointer_UserMarshal(flags, *flags, buf, unk, iid) : buf;
 }
-static unsigned char *iface_unmarshal(ULONG *flags, unsigned char *buf, const GUID &iid, tt::IUnknown **unk)
+static void iface_unmarshal_w(ULONG *flags, Wire &w, const GUID &iid, tt::IUnknown **unk)
 {
-    if (!get<DWORD>(buf)) { if (*unk) (*unk)->Release(); *unk = nullptr; return buf; }
-    return tt_WdtpInterfacePointer_UserUnmarshal(flags, buf, unk, iid);
+    DWORD id = 0;
+    if (!w.get(id)) return;
+    if (!id) { if (*unk) (*unk)->Release(); *unk = nullptr; return; }
+    wdtp_unmarshal_w(flags, w, unk, iid);
 }
 
-extern "C" WINAPI ULONG tt_LPSAFEARRAY_UserSize(ULONG *flags, ULONG start, SAFEARRAY **psa)
+static ULONG safearray_size_d(ULONG *flags, ULONG start, SAFEARRAY **psa, int depth)
 {
+    if (depth >= MAX_WIRE_DEPTH) { raise(RPC_X_BAD_STUB_DATA); return start; }
     ULONG size = align_len(start, 3) + 4;   /* the pointer's referent ID */
     SAFEARRAY *sa = *psa;
     if (!sa) return size;
     VARTYPE vt;
     SfType t = sf_type(sa, &vt);
     if (t == SF_ERROR || t == SF_RECORD) { raise(t == SF_RECORD ? RPC_S_CANNOT_SUPPORT : (DWORD)DISP_E_BADVARTYPE); return size; }
-    ULONG cells = cell_count(sa);
+    ULONG cells = 0;
+    if (!cell_count_checked(sa, &cells)) { raise(RPC_S_INVALID_BOUND); return size; }
     size += 4 + 2 * 2 + 2 * 4;   /* cDims, then cDims, fFeatures, cbElements, cLocks|vt */
     size += 4 + 4 + 4;           /* union switch, element count, data referent ID */
     if (t == SF_HAVEIID) size += sizeof(GUID);
@@ -228,14 +319,24 @@ extern "C" WINAPI ULONG tt_LPSAFEARRAY_UserSize(ULONG *flags, ULONG start, SAFEA
         for (ULONG i = 0; i < cells; i++) size = iface_size(flags, size, iid, ((tt::IUnknown **)sa->pvData)[i]);
         break;
     }
-    case SF_VARIANT: for (ULONG i = 0; i < cells; i++) size = tt_VARIANT_UserSize(flags, size, (VARIANT *)sa->pvData + i); break;
+    case SF_VARIANT: for (ULONG i = 0; i < cells; i++) size = variant_size_d(flags, size, (VARIANT *)sa->pvData + i, depth + 1); break;
     case SF_I8: size = align_len(size, 7); [[fallthrough]];
-    default: size += cells * sa->cbElements; break;
+    default: {
+        uint64_t b = (uint64_t)cells * sa->cbElements;
+        if (b > 0xFFFFFFFFull - size) { raise(RPC_S_INVALID_BOUND); return size; }
+        size += (ULONG)b;
+        break;
+    }
     }
     return size;
 }
-extern "C" WINAPI unsigned char *tt_LPSAFEARRAY_UserMarshal(ULONG *flags, unsigned char *buf, SAFEARRAY **psa)
+extern "C" WINAPI ULONG tt_LPSAFEARRAY_UserSize(ULONG *flags, ULONG start, SAFEARRAY **psa)
 {
+    return safearray_size_d(flags, start, psa, 0);
+}
+static unsigned char *safearray_marshal_d(ULONG *flags, unsigned char *buf, SAFEARRAY **psa, int depth)
+{
+    if (depth >= MAX_WIRE_DEPTH) { raise(RPC_X_BAD_STUB_DATA); return buf; }
     buf = align_ptr(buf, 3);
     SAFEARRAY *sa = *psa;
     put<DWORD>(buf, sa ? 1 : 0);
@@ -243,14 +344,15 @@ extern "C" WINAPI unsigned char *tt_LPSAFEARRAY_UserMarshal(ULONG *flags, unsign
     VARTYPE vt;
     SfType t = sf_type(sa, &vt);
     if (t == SF_ERROR || t == SF_RECORD) { raise(t == SF_RECORD ? RPC_S_CANNOT_SUPPORT : (DWORD)DISP_E_BADVARTYPE); return buf; }
-    ULONG cells = cell_count(sa);
+    ULONG cells = 0;
+    if (!cell_count_checked(sa, &cells)) { raise(RPC_S_INVALID_BOUND); return buf; }
     GUID iid = t == SF_DISPATCH ? IID_IDispatch_ : IID_IUnknown;
     if (t == SF_HAVEIID) api<getiid_t>("oleaut32", "SafeArrayGetIID")(sa, &iid);
     put<DWORD>(buf, sa->cDims);
     put<USHORT>(buf, sa->cDims);
     put<USHORT>(buf, sa->fFeatures);
     put<DWORD>(buf, elem_wire_size(sa, t));
-    bool have_vt = !(sa->fFeatures & FADF_HAVEIID) && api<getvt_t>("oleaut32", "SafeArrayGetVartype")(sa, &vt) >= 0;
+    bool have_vt = api<getvt_t>("oleaut32", "SafeArrayGetVartype")(sa, &vt) >= 0;
     put<DWORD>(buf, (USHORT)sa->cLocks | (DWORD)(have_vt ? vt : 0) << 16);
     put<DWORD>(buf, t);
     put<DWORD>(buf, cells);
@@ -264,67 +366,136 @@ extern "C" WINAPI unsigned char *tt_LPSAFEARRAY_UserMarshal(ULONG *flags, unsign
     case SF_UNKNOWN: case SF_DISPATCH: case SF_HAVEIID:
         for (ULONG i = 0; i < cells; i++) buf = iface_marshal(flags, buf, iid, ((tt::IUnknown **)sa->pvData)[i]);
         break;
-    case SF_VARIANT: for (ULONG i = 0; i < cells; i++) buf = tt_VARIANT_UserMarshal(flags, buf, (VARIANT *)sa->pvData + i); break;
+    case SF_VARIANT: for (ULONG i = 0; i < cells; i++) buf = variant_marshal_d(flags, buf, (VARIANT *)sa->pvData + i, depth + 1); break;
     case SF_I8: buf = align_ptr(buf, 7); [[fallthrough]];
     default: memcpy(buf, sa->pvData, (size_t)cells * sa->cbElements); buf += (size_t)cells * sa->cbElements; break;
     }
     return buf;
 }
-extern "C" WINAPI unsigned char *tt_LPSAFEARRAY_UserUnmarshal(ULONG *flags, unsigned char *buf, SAFEARRAY **psa)
+extern "C" WINAPI unsigned char *tt_LPSAFEARRAY_UserMarshal(ULONG *flags, unsigned char *buf, SAFEARRAY **psa)
+{
+    return safearray_marshal_d(flags, buf, psa, 0);
+}
+static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa)
 {
     constexpr USHORT AUTOSET = FADF_HAVEIID | FADF_RECORD | FADF_HAVEVARTYPE | FADF_BSTR | FADF_UNKNOWN | FADF_DISPATCH | FADF_VARIANT | 0x2000 /* FADF_CREATEVECTOR */;
-    buf = align_ptr(buf, 3);
-    if (!get<DWORD>(buf)) {
+    constexpr USHORT NO_COPY = AUTOSET | FADF_STATIC | FADF_EMBEDDED | FADF_AUTO;
+    if (w.depth >= MAX_WIRE_DEPTH) { w.fail(RPC_X_BAD_STUB_DATA); return; }
+    if (!w.align(3)) return;
+    DWORD refid = 0;
+    if (!w.get(refid)) return;
+    if (!refid) {
         api<sa_t>("oleaut32", "SafeArrayDestroy")(*psa);
         *psa = nullptr;
-        return buf;
+        return;
     }
-    DWORD dims = get<DWORD>(buf);
-    USHORT wdims = get<USHORT>(buf), features = get<USHORT>(buf);
-    DWORD wire_elem = get<DWORD>(buf), locks = get<DWORD>(buf);
-    SfType t = (SfType)get<DWORD>(buf);
-    DWORD cells = get<DWORD>(buf), data_ptr = get<DWORD>(buf);
-    if (dims != wdims || !dims || dims > 64) { raise(RPC_S_INVALID_BOUND); return buf; }
+    DWORD dims = 0, wire_elem = 0, locks = 0, t_raw = 0, cells = 0, data_ptr = 0;
+    USHORT wdims = 0, features = 0;
+    if (!w.get(dims) || !w.get(wdims) || !w.get(features) || !w.get(wire_elem) || !w.get(locks) ||
+        !w.get(t_raw) || !w.get(cells) || !w.get(data_ptr)) return;
+    SfType t = (SfType)t_raw;
+    if (dims != wdims || !dims || dims > 64) { w.fail(RPC_S_INVALID_BOUND); return; }
     if (t != SF_I1 && t != SF_I2 && t != SF_I4 && t != SF_I8 && t != SF_BSTR && t != SF_UNKNOWN && t != SF_DISPATCH && t != SF_VARIANT && t != SF_HAVEIID) {
-        raise(RPC_S_INVALID_TAG);
-        return buf;
+        w.fail(RPC_S_INVALID_TAG);
+        return;
     }
     GUID iid = t == SF_DISPATCH ? IID_IDispatch_ : IID_IUnknown;
-    if (t == SF_HAVEIID) iid = get<GUID>(buf);
+    if (t == SF_HAVEIID && !w.get(iid)) return;
     SAFEARRAYBOUND bounds[64];
-    for (DWORD i = 0; i < dims; i++) bounds[dims - 1 - i] = get<SAFEARRAYBOUND>(buf);   /* back to storage order */
+    uint64_t expected = 1;
+    for (DWORD i = 0; i < dims; i++) {
+        SAFEARRAYBOUND b;
+        if (!w.get(b)) return;
+        bounds[dims - 1 - i] = b;   /* back to storage order */
+        if (!b.cElements) expected = 0;
+        else if (expected && (__builtin_mul_overflow(expected, (uint64_t)b.cElements, &expected) || expected > 0xFFFFFFFFull)) {
+            w.fail(RPC_S_INVALID_BOUND);
+            return;
+        }
+    }
+    DWORD conf = 0;
+    if (!w.get(conf)) return;
+    if (conf != cells || expected != cells) { w.fail(RPC_S_INVALID_BOUND); return; }
+    if (data_ptr) {
+        if (t == SF_I1 || t == SF_I2 || t == SF_I4 || t == SF_I8) {
+            DWORD expect_el = t == SF_I1 ? 1u : t == SF_I2 ? 2u : t == SF_I4 ? 4u : 8u;
+            uint64_t need_bytes = 0;
+            if (wire_elem != expect_el || __builtin_mul_overflow((uint64_t)cells, (uint64_t)wire_elem, &need_bytes) ||
+                need_bytes > 0xFFFFFFFFull || need_bytes > SIZE_MAX) {
+                w.fail(RPC_X_BAD_STUB_DATA);
+                return;
+            }
+            if (w.end) {
+                unsigned char *p0 = t == SF_I8 ? (unsigned char *)(((uintptr_t)w.p + 7) & ~(uintptr_t)7) : w.p;
+                if (p0 < w.p || p0 > w.end || (uint64_t)(w.end - p0) < need_bytes) { w.fail(RPC_X_BAD_STUB_DATA); return; }
+            }
+        } else if (w.end) {
+            uint64_t min_el = t == SF_VARIANT ? VARIANT_WIRE_HEADER : t == SF_BSTR ? 12u : 4u;
+            uint64_t min_bytes = 0;
+            if (__builtin_mul_overflow((uint64_t)cells, min_el, &min_bytes) || min_bytes > (uint64_t)(w.end - w.p)) {
+                w.fail(RPC_X_BAD_STUB_DATA);
+                return;
+            }
+        }
+    }
     VARTYPE vt = (VARTYPE)(locks >> 16);
+    if (!vt) {
+        if (t == SF_HAVEIID) vt = (features & FADF_DISPATCH) ? VT_DISPATCH : VT_UNKNOWN;
+        else if (t == SF_UNKNOWN) vt = VT_UNKNOWN;
+        else if (t == SF_DISPATCH) vt = VT_DISPATCH;
+        else if (t == SF_BSTR) vt = VT_BSTR;
+        else if (t == SF_VARIANT) vt = VT_VARIANT;
+    }
     api<sa_t>("oleaut32", "SafeArrayDestroy")(*psa);
+    *psa = nullptr;
     SAFEARRAY *sa = nullptr;
     if (vt) {
         SAFEARRAYBOUND natural[64];   /* SafeArrayCreateEx takes the first dimension first */
         for (DWORD i = 0; i < dims; i++) natural[i] = bounds[dims - 1 - i];
-        sa = api<createex_t>("oleaut32", "SafeArrayCreateEx")(vt, dims, natural, nullptr);
+        sa = api<createex_t>("oleaut32", "SafeArrayCreateEx")(vt, dims, natural, t == SF_HAVEIID ? (void *)&iid : nullptr);
     } else if (api<allocdesc_t>("oleaut32", "SafeArrayAllocDescriptor")(dims, &sa) >= 0) {
         memcpy(sa->rgsabound, bounds, sizeof(SAFEARRAYBOUND) * dims);
         sa->cbElements = elem_mem_size(wire_elem, t);
         if (api<sa_t>("oleaut32", "SafeArrayAllocData")(sa) < 0) { api<sa_t>("oleaut32", "SafeArrayDestroyDescriptor")(sa); sa = nullptr; }
     }
+    if (!sa) { w.fail(RPC_X_NO_MEMORY); return; }
+    sa->fFeatures = (USHORT)((sa->fFeatures & AUTOSET) | (features & ~NO_COPY));   /* preserve type/IID flags; never mark heap data as static */
+    if (t == SF_HAVEIID) {
+        sa->fFeatures |= FADF_HAVEIID;
+        api<setiid_t>("oleaut32", "SafeArraySetIID")(sa, iid);
+    }
+    ULONG actual_cells = 0;
+    if (!cell_count_checked(sa, &actual_cells) || actual_cells != cells) {
+        api<sa_t>("oleaut32", "SafeArrayDestroy")(sa);
+        w.fail(RPC_S_INVALID_BOUND);
+        return;
+    }
     *psa = sa;
-    if (!sa) { raise(RPC_X_NO_MEMORY); return buf; }
-    sa->fFeatures = (USHORT)((sa->fFeatures & AUTOSET) | (features & ~AUTOSET));   /* only flags that describe the data */
-    if (t == SF_HAVEIID) api<setiid_t>("oleaut32", "SafeArraySetIID")(sa, iid);
-    if (get<DWORD>(buf) != cells || cell_count(sa) != cells) { raise(RPC_S_INVALID_BOUND); return buf; }
-    if (!data_ptr) return buf;
+    if (!data_ptr) return;
+    w.depth++;
     switch (t) {
-    case SF_BSTR: for (DWORD i = 0; i < cells; i++) buf = tt_BSTR_UserUnmarshal(flags, buf, (BSTR *)sa->pvData + i); break;
+    case SF_BSTR: for (DWORD i = 0; i < cells && !w.failed; i++) bstr_unmarshal_w(w, (BSTR *)sa->pvData + i); break;
     case SF_UNKNOWN: case SF_DISPATCH: case SF_HAVEIID:
-        for (DWORD i = 0; i < cells; i++) buf = iface_unmarshal(flags, buf, iid, (tt::IUnknown **)sa->pvData + i);
+        for (DWORD i = 0; i < cells && !w.failed; i++) iface_unmarshal_w(flags, w, iid, (tt::IUnknown **)sa->pvData + i);
         break;
-    case SF_VARIANT: for (DWORD i = 0; i < cells; i++) buf = tt_VARIANT_UserUnmarshal(flags, buf, (VARIANT *)sa->pvData + i); break;
-    case SF_I8: buf = align_ptr(buf, 7); [[fallthrough]];
-    default:
-        if (wire_elem != sa->cbElements) { raise(RPC_X_BAD_STUB_DATA); return buf; }
-        memcpy(sa->pvData, buf, (size_t)cells * sa->cbElements);
-        buf += (size_t)cells * sa->cbElements;
+    case SF_VARIANT: for (DWORD i = 0; i < cells && !w.failed; i++) variant_unmarshal_w(flags, w, (VARIANT *)sa->pvData + i); break;
+    case SF_I8: if (!w.align(7)) break; [[fallthrough]];
+    default: {
+        uint64_t total = (uint64_t)cells * sa->cbElements;
+        if (wire_elem != sa->cbElements || total > SIZE_MAX) { w.fail(RPC_X_BAD_STUB_DATA); break; }
+        if (!w.need((size_t)total)) break;
+        if (total) memcpy(sa->pvData, w.p, (size_t)total);
+        w.p += (size_t)total;
         break;
     }
-    return buf;
+    }
+    w.depth--;
+}
+extern "C" WINAPI unsigned char *tt_LPSAFEARRAY_UserUnmarshal(ULONG *flags, unsigned char *buf, SAFEARRAY **psa)
+{
+    Wire w = make_wire(flags, buf);
+    safearray_unmarshal_w(flags, w, psa);
+    return w.p;
 }
 extern "C" WINAPI void tt_LPSAFEARRAY_UserFree(ULONG *flags, SAFEARRAY **psa)
 {
@@ -373,19 +544,22 @@ bool vt_supported(VARTYPE vt)
 }
 }   /* namespace */
 
-extern "C" WINAPI ULONG tt_VARIANT_UserSize(ULONG *flags, ULONG start, VARIANT *v)
+static ULONG variant_size_d(ULONG *flags, ULONG start, VARIANT *v, int depth)
 {
+    if (depth >= MAX_WIRE_DEPTH) { raise(RPC_X_BAD_STUB_DATA); return start; }
+    if (!v) { raise(RPC_X_NULL_REF_POINTER); return start; }
     VARTYPE vt = v->vt;
     if (!vt_supported(vt)) { raise(vt == VT_RECORD || (vt & VT_TYPEMASK) == VT_RECORD ? RPC_S_CANNOT_SUPPORT : (DWORD)DISP_E_BADVARTYPE); return start; }
+    if ((vt & VT_BYREF) && !v->byref) { raise(RPC_X_NULL_REF_POINTER); return start; }
     ULONG size = align_len(start, 7) + VARIANT_WIRE_HEADER;
     if (vt & VT_BYREF) size += 4;
     size = align_len(size, type_align(vt));
     size += vt == (VT_VARIANT | VT_BYREF) ? 4 : type_size(vt);
-    if (vt & VT_ARRAY) return tt_LPSAFEARRAY_UserSize(flags, size, vt & VT_BYREF ? (SAFEARRAY **)v->byref : &v->parray);
+    if (vt & VT_ARRAY) return safearray_size_d(flags, size, vt & VT_BYREF ? (SAFEARRAY **)v->byref : &v->parray, depth + 1);
     switch (vt) {
     case VT_BSTR: return tt_BSTR_UserSize(flags, size, &v->bstrVal);
     case VT_BSTR | VT_BYREF: return tt_BSTR_UserSize(flags, size, v->pbstrVal);
-    case VT_VARIANT | VT_BYREF: return tt_VARIANT_UserSize(flags, size, v->pvarVal);
+    case VT_VARIANT | VT_BYREF: return variant_size_d(flags, size, v->pvarVal, depth + 1);
     case VT_UNKNOWN: return iface_size(flags, size, IID_IUnknown, v->punkVal);
     case VT_UNKNOWN | VT_BYREF: return iface_size(flags, size, IID_IUnknown, *(tt::IUnknown **)v->byref);
     case VT_DISPATCH: return iface_size(flags, size, IID_IDispatch_, (tt::IUnknown *)v->pdispVal);
@@ -393,11 +567,18 @@ extern "C" WINAPI ULONG tt_VARIANT_UserSize(ULONG *flags, ULONG start, VARIANT *
     default: return size;
     }
 }
-extern "C" WINAPI unsigned char *tt_VARIANT_UserMarshal(ULONG *flags, unsigned char *buf, VARIANT *v)
+extern "C" WINAPI ULONG tt_VARIANT_UserSize(ULONG *flags, ULONG start, VARIANT *v)
 {
+    return variant_size_d(flags, start, v, 0);
+}
+static unsigned char *variant_marshal_d(ULONG *flags, unsigned char *buf, VARIANT *v, int depth)
+{
+    if (depth >= MAX_WIRE_DEPTH) { raise(RPC_X_BAD_STUB_DATA); return buf; }
+    if (!v) { raise(RPC_X_NULL_REF_POINTER); return buf; }
     VARTYPE vt = v->vt;
     buf = align_ptr(buf, 7);
     if (!vt_supported(vt)) { raise((vt & VT_TYPEMASK) == VT_RECORD ? RPC_S_CANNOT_SUPPORT : (DWORD)DISP_E_BADVARTYPE); return buf; }
+    if ((vt & VT_BYREF) && !v->byref) { raise(RPC_X_NULL_REF_POINTER); return buf; }
     unsigned char *start = buf;
     put<DWORD>(buf, 0);   /* clSize: in 8-byte units, filled in at the end */
     put<DWORD>(buf, 0);
@@ -417,11 +598,11 @@ extern "C" WINAPI unsigned char *tt_VARIANT_UserMarshal(ULONG *flags, unsigned c
         else memcpy(buf, &v->ullVal, size);
         buf += size;
     }
-    if (vt & VT_ARRAY) buf = tt_LPSAFEARRAY_UserMarshal(flags, buf, vt & VT_BYREF ? (SAFEARRAY **)v->byref : &v->parray);
+    if (vt & VT_ARRAY) buf = safearray_marshal_d(flags, buf, vt & VT_BYREF ? (SAFEARRAY **)v->byref : &v->parray, depth + 1);
     else switch (vt) {
     case VT_BSTR: buf = tt_BSTR_UserMarshal(flags, buf, &v->bstrVal); break;
     case VT_BSTR | VT_BYREF: buf = tt_BSTR_UserMarshal(flags, buf, v->pbstrVal); break;
-    case VT_VARIANT | VT_BYREF: buf = tt_VARIANT_UserMarshal(flags, buf, v->pvarVal); break;
+    case VT_VARIANT | VT_BYREF: buf = variant_marshal_d(flags, buf, v->pvarVal, depth + 1); break;
     case VT_UNKNOWN: buf = iface_marshal(flags, buf, IID_IUnknown, v->punkVal); break;
     case VT_UNKNOWN | VT_BYREF: buf = iface_marshal(flags, buf, IID_IUnknown, *(tt::IUnknown **)v->byref); break;
     case VT_DISPATCH: buf = iface_marshal(flags, buf, IID_IDispatch_, (tt::IUnknown *)v->pdispVal); break;
@@ -431,50 +612,68 @@ extern "C" WINAPI unsigned char *tt_VARIANT_UserMarshal(ULONG *flags, unsigned c
     memcpy(start, &cl, 4);
     return buf;
 }
-extern "C" WINAPI unsigned char *tt_VARIANT_UserUnmarshal(ULONG *flags, unsigned char *buf, VARIANT *v)
+extern "C" WINAPI unsigned char *tt_VARIANT_UserMarshal(ULONG *flags, unsigned char *buf, VARIANT *v)
 {
-    buf = align_ptr(buf, 7);
-    unsigned char *p = buf + 8;
-    VARTYPE vt = get<USHORT>(p);
-    USHORT r1 = get<USHORT>(p), r2 = get<USHORT>(p), r3 = get<USHORT>(p);
-    DWORD arm = get<DWORD>(p);
-    if (!vt_supported(vt) || arm != (vt & VT_ARRAY ? (DWORD)(vt & ~VT_TYPEMASK) : vt)) { raise(RPC_S_INVALID_TAG); return p; }
+    return variant_marshal_d(flags, buf, v, 0);
+}
+static void variant_unmarshal_w(ULONG *flags, Wire &w, VARIANT *v)
+{
+    if (w.depth >= MAX_WIRE_DEPTH) { w.fail(RPC_X_BAD_STUB_DATA); return; }
+    if (!w.align(7)) return;
+    DWORD cl_size = 0, rpc_res = 0, arm = 0;
+    VARTYPE vt = 0;
+    USHORT r1 = 0, r2 = 0, r3 = 0;
+    if (!w.get(cl_size) || !w.get(rpc_res) || !w.get(vt) || !w.get(r1) || !w.get(r2) || !w.get(r3) || !w.get(arm)) return;
+    if (!vt_supported(vt) || arm != (vt & VT_ARRAY ? (DWORD)(vt & ~VT_TYPEMASK) : vt)) { w.fail(RPC_S_INVALID_TAG); return; }
     ULONG size = type_size(vt);
-    p = align_ptr(p, type_align(vt));
+    if (!w.align(type_align(vt))) return;
     if (vt & VT_BYREF) {
-        p += 4;
-        ULONG mem = (vt & VT_ARRAY) || (vt & VT_TYPEMASK) == VT_UNKNOWN || (vt & VT_TYPEMASK) == VT_DISPATCH || (vt & VT_TYPEMASK) == VT_BSTR
-                    ? sizeof(void *) : size;
+        DWORD byref_sz = 0;
+        if (!w.get(byref_sz)) return;
+        VARTYPE base = vt & VT_TYPEMASK;
+        ULONG wire_sz = base == VT_VARIANT ? 4 : size;
+        if (!w.need(wire_sz)) return;
+        ULONG mem = (vt & VT_ARRAY) || base == VT_UNKNOWN || base == VT_DISPATCH || base == VT_BSTR ? sizeof(void *) : size;
         if (v->vt != vt) {
             tt_VariantClear(v);
             v->byref = tt_heap_alloc(mem, true);
         } else if (!v->byref) v->byref = tt_heap_alloc(mem, true);
-        VARTYPE base = vt & VT_TYPEMASK;
-        if (!(vt & VT_ARRAY) && base != VT_BSTR && base != VT_VARIANT && base != VT_UNKNOWN && base != VT_DISPATCH) memcpy(v->byref, p, size);
-        p += base == VT_VARIANT ? 4 : size;
+        if (!v->byref) { w.fail(RPC_X_NO_MEMORY); return; }
+        if (!(vt & VT_ARRAY) && base != VT_BSTR && base != VT_VARIANT && base != VT_UNKNOWN && base != VT_DISPATCH) memcpy(v->byref, w.p, size);
+        w.p += wire_sz;
     } else {
+        if (!w.need(size)) return;
         tt_VariantClear(v);
-        if ((vt & VT_TYPEMASK) == VT_DECIMAL) memcpy(v, p, size);
-        else if (!(vt & VT_ARRAY) && vt != VT_BSTR && vt != VT_UNKNOWN && vt != VT_DISPATCH) memcpy(&v->ullVal, p, size);
+        if ((vt & VT_TYPEMASK) == VT_DECIMAL) memcpy(v, w.p, size);
+        else if (!(vt & VT_ARRAY) && vt != VT_BSTR && vt != VT_UNKNOWN && vt != VT_DISPATCH) memcpy(&v->ullVal, w.p, size);
         else v->ullVal = 0;   /* pointers are unmarshalled below, from null */
-        p += size;
+        w.p += size;
     }
     v->vt = vt;
-    v->wReserved1 = r1; v->wReserved2 = r2; v->wReserved3 = r3;
-    if (vt & VT_ARRAY) return tt_LPSAFEARRAY_UserUnmarshal(flags, p, vt & VT_BYREF ? (SAFEARRAY **)v->byref : &v->parray);
-    switch (vt) {
-    case VT_BSTR: return tt_BSTR_UserUnmarshal(flags, p, &v->bstrVal);
-    case VT_BSTR | VT_BYREF: return tt_BSTR_UserUnmarshal(flags, p, v->pbstrVal);
-    case VT_VARIANT | VT_BYREF: return tt_VARIANT_UserUnmarshal(flags, p, v->pvarVal);
-    case VT_UNKNOWN: return iface_unmarshal(flags, p, IID_IUnknown, &v->punkVal);
-    case VT_UNKNOWN | VT_BYREF: return iface_unmarshal(flags, p, IID_IUnknown, (tt::IUnknown **)v->byref);
-    case VT_DISPATCH: return iface_unmarshal(flags, p, IID_IDispatch_, (tt::IUnknown **)&v->pdispVal);
-    case VT_DISPATCH | VT_BYREF: return iface_unmarshal(flags, p, IID_IDispatch_, (tt::IUnknown **)v->byref);
-    default: return p;
+    if (vt != VT_DECIMAL) { v->wReserved1 = r1; v->wReserved2 = r2; v->wReserved3 = r3; }   /* DECIMAL overlays wReserved1..3 with scale/sign/Hi32 */
+    w.depth++;
+    if (vt & VT_ARRAY) safearray_unmarshal_w(flags, w, vt & VT_BYREF ? (SAFEARRAY **)v->byref : &v->parray);
+    else switch (vt) {
+    case VT_BSTR: bstr_unmarshal_w(w, &v->bstrVal); break;
+    case VT_BSTR | VT_BYREF: bstr_unmarshal_w(w, v->pbstrVal); break;
+    case VT_VARIANT | VT_BYREF: variant_unmarshal_w(flags, w, v->pvarVal); break;
+    case VT_UNKNOWN: iface_unmarshal_w(flags, w, IID_IUnknown, &v->punkVal); break;
+    case VT_UNKNOWN | VT_BYREF: iface_unmarshal_w(flags, w, IID_IUnknown, (tt::IUnknown **)v->byref); break;
+    case VT_DISPATCH: iface_unmarshal_w(flags, w, IID_IDispatch_, (tt::IUnknown **)&v->pdispVal); break;
+    case VT_DISPATCH | VT_BYREF: iface_unmarshal_w(flags, w, IID_IDispatch_, (tt::IUnknown **)v->byref); break;
+    default: break;
     }
+    w.depth--;
 }
-extern "C" WINAPI void tt_VARIANT_UserFree(ULONG *flags, VARIANT *v)
+extern "C" WINAPI unsigned char *tt_VARIANT_UserUnmarshal(ULONG *flags, unsigned char *buf, VARIANT *v)
 {
+    Wire w = make_wire(flags, buf);
+    variant_unmarshal_w(flags, w, v);
+    return w.p;
+}
+static void variant_free_d(ULONG *flags, VARIANT *v, int depth)
+{
+    if (!v || depth >= MAX_WIRE_DEPTH) return;
     VARTYPE vt = v->vt;
     void *ref = vt & VT_BYREF ? v->byref : nullptr;
     tt_VariantClear(v);   /* clears values; by-reference contents are the unmarshaller's to free */
@@ -482,10 +681,14 @@ extern "C" WINAPI void tt_VARIANT_UserFree(ULONG *flags, VARIANT *v)
     if (vt & VT_ARRAY) tt_LPSAFEARRAY_UserFree(flags, (SAFEARRAY **)ref);
     else switch (vt) {
     case VT_BSTR | VT_BYREF: tt_BSTR_UserFree(flags, (BSTR *)ref); break;
-    case VT_VARIANT | VT_BYREF: tt_VARIANT_UserFree(flags, (VARIANT *)ref); break;
+    case VT_VARIANT | VT_BYREF: variant_free_d(flags, (VARIANT *)ref, depth + 1); break;
     case VT_UNKNOWN | VT_BYREF: case VT_DISPATCH | VT_BYREF: if (*(tt::IUnknown **)ref) (*(tt::IUnknown **)ref)->Release(); break;
     }
     tt_heap_free(ref);
+}
+extern "C" WINAPI void tt_VARIANT_UserFree(ULONG *flags, VARIANT *v)
+{
+    variant_free_d(flags, v, 0);
 }
 
 /* ================================================================== handles (ole32) */
@@ -505,11 +708,14 @@ static unsigned char *handle_marshal(ULONG *flags, unsigned char *buf, HANDLE *h
 }
 static unsigned char *handle_unmarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
-    (void)flags;
-    buf = align_ptr(buf, 3);
-    if (get<DWORD>(buf) != WDT_INPROC_CALL) { raise(RPC_X_BAD_STUB_DATA); return buf; }
-    *h = (HANDLE)(LONG_PTR)get<LONG>(buf);   /* user and GDI handles are 32-bit, sign-extended */
-    return buf;
+    Wire w = make_wire(flags, buf);
+    if (!w.align(3)) return w.p;
+    DWORD ctx = 0; LONG hv = 0;
+    if (!w.get(ctx)) return w.p;
+    if (ctx != WDT_INPROC_CALL) { w.fail(RPC_X_BAD_STUB_DATA); return w.p; }
+    if (!w.get(hv)) return w.p;
+    *h = (HANDLE)(LONG_PTR)hv;   /* user and GDI handles are 32-bit, sign-extended */
+    return w.p;
 }
 #define HANDLE_MARSHAL(T)                                                                                                         \
     extern "C" WINAPI ULONG tt_##T##_UserSize(ULONG *f, ULONG s, HANDLE *h) { (void)h; return handle_size(f, s); }               \
@@ -558,18 +764,29 @@ extern "C" WINAPI unsigned char *tt_CLIPFORMAT_UserMarshal(ULONG *flags, unsigne
 }
 extern "C" WINAPI unsigned char *tt_CLIPFORMAT_UserUnmarshal(ULONG *flags, unsigned char *buf, WORD *cf)
 {
-    (void)flags;
-    buf = align_ptr(buf, 3);
-    DWORD context = get<DWORD>(buf);
-    if (context == WDT_INPROC_CALL) { *cf = (WORD)get<DWORD>(buf); return buf; }
-    if (context != WDT_REMOTE_CALL) { raise(RPC_S_INVALID_TAG); return buf; }
-    if (!get<DWORD>(buf)) { raise(RPC_S_INVALID_BOUND); return buf; }
-    DWORD len = get<DWORD>(buf);
-    if (get<DWORD>(buf) != 0 || get<DWORD>(buf) != len || !len || ((WCHAR *)buf)[len - 1]) { raise(RPC_S_INVALID_BOUND); return buf; }
-    UINT f = api<cfreg_t>("user32", "RegisterClipboardFormatW")((const WCHAR *)buf);
-    if (!f) { raise(DV_E_CLIPFORMAT_); return buf + len * 2; }
+    Wire w = make_wire(flags, buf);
+    if (!w.align(3)) return w.p;
+    DWORD context = 0;
+    if (!w.get(context)) return w.p;
+    if (context == WDT_INPROC_CALL) { DWORD v = 0; if (w.get(v)) *cf = (WORD)v; return w.p; }
+    if (context != WDT_REMOTE_CALL) { w.fail(RPC_S_INVALID_TAG); return w.p; }
+    DWORD refid = 0, len = 0, off = 0, act = 0;
+    if (!w.get(refid)) return w.p;
+    if (!refid) { w.fail(RPC_S_INVALID_BOUND); return w.p; }
+    if (!w.get(len) || !w.get(off) || !w.get(act)) return w.p;
+    if (off != 0 || act != len || !len || len > 0x10000u) { w.fail(RPC_S_INVALID_BOUND); return w.p; }
+    size_t nbytes = (size_t)len * 2;
+    if (!w.need(nbytes)) return w.p;
+    WCHAR last = 0;
+    memcpy(&last, w.p + nbytes - 2, 2);
+    if (last != 0) { w.fail(RPC_S_INVALID_BOUND); return w.p; }
+    std::vector<WCHAR> name(len);
+    memcpy(name.data(), w.p, nbytes);
+    w.p += nbytes;
+    UINT f = api<cfreg_t>("user32", "RegisterClipboardFormatW")(name.data());
+    if (!f) { w.fail(DV_E_CLIPFORMAT_); return w.p; }
     *cf = (WORD)f;
-    return buf + len * 2;
+    return w.p;
 }
 extern "C" WINAPI void tt_CLIPFORMAT_UserFree(ULONG *flags, WORD *cf) { (void)flags; (void)cf; }
 
@@ -596,11 +813,12 @@ extern "C" WINAPI unsigned char *tt_HGLOBAL_UserMarshal(ULONG *flags, unsigned c
         return buf;
     }
     put<DWORD>(buf, WDT_REMOTE_CALL);
-    put<DWORD>(buf, (DWORD)(ULONG_PTR)*h);
+    DWORD rid = ref_id(*h);
+    put<DWORD>(buf, rid);
     if (!*h) return buf;
     DWORD n = (DWORD)api<gsize_t>("kernel32", "GlobalSize")(*h);
     put<DWORD>(buf, n);
-    put<DWORD>(buf, (DWORD)(ULONG_PTR)*h);
+    put<DWORD>(buf, rid);
     put<DWORD>(buf, n);
     void *mem = api<glock_t>("kernel32", "GlobalLock")(*h);
     if (n && mem) memcpy(buf, mem, n);
@@ -609,20 +827,27 @@ extern "C" WINAPI unsigned char *tt_HGLOBAL_UserMarshal(ULONG *flags, unsigned c
 }
 extern "C" WINAPI unsigned char *tt_HGLOBAL_UserUnmarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
-    (void)flags;
-    buf = align_ptr(buf, 3);
-    DWORD context = get<DWORD>(buf);
-    if (context == (sizeof(HANDLE) == 8 ? WDT_INPROC64_CALL : WDT_INPROC_CALL)) { *h = get<HANDLE>(buf); return buf; }
-    if (context != WDT_REMOTE_CALL) { raise(RPC_S_INVALID_TAG); return buf; }
-    DWORD handle = get<DWORD>(buf);
-    if (!handle) { *h = nullptr; return buf; }
-    DWORD n = get<DWORD>(buf);
-    if (get<DWORD>(buf) != handle || get<DWORD>(buf) != n) { raise(RPC_X_BAD_STUB_DATA); return buf; }
-    *h = api<galloc_t>("kernel32", "GlobalAlloc")(0x2 /* GMEM_MOVEABLE */, n);
-    void *mem = api<glock_t>("kernel32", "GlobalLock")(*h);
-    if (n && mem) memcpy(mem, buf, n);
-    api<gunlock_t>("kernel32", "GlobalUnlock")(*h);
-    return buf + n;
+    Wire w = make_wire(flags, buf);
+    if (!w.align(3)) return w.p;
+    DWORD context = 0;
+    if (!w.get(context)) return w.p;
+    if (context == (sizeof(HANDLE) == 8 ? WDT_INPROC64_CALL : WDT_INPROC_CALL)) { HANDLE hv = nullptr; if (w.get(hv)) *h = hv; return w.p; }
+    if (context != WDT_REMOTE_CALL) { w.fail(RPC_S_INVALID_TAG); return w.p; }
+    DWORD handle = 0;
+    if (!w.get(handle)) return w.p;
+    if (!handle) { *h = nullptr; return w.p; }
+    DWORD n = 0, handle2 = 0, n2 = 0;
+    if (!w.get(n) || !w.get(handle2) || !w.get(n2)) return w.p;
+    if (handle2 != handle || n2 != n) { w.fail(RPC_X_BAD_STUB_DATA); return w.p; }
+    if (!w.need(n)) return w.p;
+    HANDLE nh = api<galloc_t>("kernel32", "GlobalAlloc")(0x2 /* GMEM_MOVEABLE */, n);
+    if (!nh) { w.fail(RPC_X_NO_MEMORY); return w.p; }
+    void *mem = api<glock_t>("kernel32", "GlobalLock")(nh);
+    if (n && mem) memcpy(mem, w.p, n);
+    api<gunlock_t>("kernel32", "GlobalUnlock")(nh);
+    *h = nh;
+    w.p += n;
+    return w.p;
 }
 extern "C" WINAPI void tt_HGLOBAL_UserFree(ULONG *flags, HANDLE *h)
 {
@@ -648,7 +873,7 @@ extern "C" WINAPI unsigned char *tt_HBITMAP_UserMarshal(ULONG *flags, unsigned c
     buf = align_ptr(buf, 3);
     bool inproc = ctx_of(flags) == MSHCTX_INPROC;
     put<DWORD>(buf, inproc ? WDT_INPROC_CALL : WDT_REMOTE_CALL);
-    put<DWORD>(buf, (DWORD)(ULONG_PTR)*h);
+    put<DWORD>(buf, inproc ? (DWORD)(LONG)(LONG_PTR)*h : ref_id(*h));
     if (inproc || !*h) return buf;
     LONG n = api<getbits_t>("gdi32", "GetBitmapBits")(*h, 0, nullptr);
     BITMAP_ bm = {};
@@ -661,19 +886,33 @@ extern "C" WINAPI unsigned char *tt_HBITMAP_UserMarshal(ULONG *flags, unsigned c
 }
 extern "C" WINAPI unsigned char *tt_HBITMAP_UserUnmarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
-    (void)flags;
-    buf = align_ptr(buf, 3);
-    DWORD context = get<DWORD>(buf);
-    if (context == WDT_INPROC_CALL) { *h = (HANDLE)(LONG_PTR)get<LONG>(buf); return buf; }
-    if (context != WDT_REMOTE_CALL) { raise(RPC_S_INVALID_TAG); return buf; }
-    if (!get<DWORD>(buf)) { *h = nullptr; return buf; }
-    DWORD n = get<DWORD>(buf);
+    Wire w = make_wire(flags, buf);
+    if (!w.align(3)) return w.p;
+    DWORD context = 0;
+    if (!w.get(context)) return w.p;
+    if (context == WDT_INPROC_CALL) { LONG hv = 0; if (w.get(hv)) *h = (HANDLE)(LONG_PTR)hv; return w.p; }
+    if (context != WDT_REMOTE_CALL) { w.fail(RPC_S_INVALID_TAG); return w.p; }
+    DWORD rid = 0;
+    if (!w.get(rid)) return w.p;
+    if (!rid) { *h = nullptr; return w.p; }
+    DWORD n = 0;
+    if (!w.get(n) || !w.need(BITMAP_HEADER)) return w.p;
     BITMAP_ bm = {};
-    memcpy(&bm, buf, BITMAP_HEADER);
-    buf += BITMAP_HEADER;
-    bm.bmBits = buf;
+    memcpy(&bm, w.p, BITMAP_HEADER);
+    w.p += BITMAP_HEADER;
+    if (!w.need(n)) return w.p;
+    uint64_t row_bytes = 0, need_bits = 0;
+    if (bm.bmWidth < 0 || bm.bmHeight < 0 || bm.bmWidthBytes < 0 || !bm.bmPlanes ||
+        __builtin_mul_overflow((uint64_t)bm.bmHeight, (uint64_t)bm.bmWidthBytes, &row_bytes) ||
+        __builtin_mul_overflow(row_bytes, (uint64_t)bm.bmPlanes, &need_bits) ||
+        (uint64_t)n < need_bits) {
+        w.fail(RPC_X_BAD_STUB_DATA);
+        return w.p;
+    }
+    bm.bmBits = w.p;
     *h = api<createbmi_t>("gdi32", "CreateBitmapIndirect")(&bm);
-    return buf + n;
+    w.p += n;
+    return w.p;
 }
 extern "C" WINAPI void tt_HBITMAP_UserFree(ULONG *flags, HANDLE *h)
 {
@@ -695,7 +934,7 @@ extern "C" WINAPI unsigned char *tt_HPALETTE_UserMarshal(ULONG *flags, unsigned 
     buf = align_ptr(buf, 3);
     bool inproc = ctx_of(flags) == MSHCTX_INPROC;
     put<DWORD>(buf, inproc ? WDT_INPROC_CALL : WDT_REMOTE_CALL);
-    put<DWORD>(buf, (DWORD)(ULONG_PTR)*h);   /* the handle, or the LOGPALETTE's referent ID */
+    put<DWORD>(buf, inproc ? (DWORD)(LONG)(LONG_PTR)*h : ref_id(*h));   /* the handle, or the LOGPALETTE's referent ID */
     if (inproc || !*h) return buf;
     UINT n = api<palentries_t>("gdi32", "GetPaletteEntries")(*h, 0, 0, nullptr);
     put<DWORD>(buf, n);
@@ -706,17 +945,26 @@ extern "C" WINAPI unsigned char *tt_HPALETTE_UserMarshal(ULONG *flags, unsigned 
 }
 extern "C" WINAPI unsigned char *tt_HPALETTE_UserUnmarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
-    (void)flags;
-    buf = align_ptr(buf, 3);
-    DWORD context = get<DWORD>(buf);
-    if (context == WDT_INPROC_CALL) { *h = (HANDLE)(LONG_PTR)get<LONG>(buf); return buf; }
-    if (context != WDT_REMOTE_CALL) { raise(RPC_S_INVALID_TAG); return buf; }
-    if (!get<DWORD>(buf)) { *h = nullptr; return buf; }
-    DWORD n = get<DWORD>(buf);
-    unsigned char *pal = buf;   /* palVersion, palNumEntries, entries: a LOGPALETTE */
-    if (((WORD *)pal)[1] != n) { raise(RPC_X_BAD_STUB_DATA); return buf; }
-    *h = api<createpal_t>("gdi32", "CreatePalette")(pal);
-    return buf + 4 + 4 * n;
+    Wire w = make_wire(flags, buf);
+    if (!w.align(3)) return w.p;
+    DWORD context = 0;
+    if (!w.get(context)) return w.p;
+    if (context == WDT_INPROC_CALL) { LONG hv = 0; if (w.get(hv)) *h = (HANDLE)(LONG_PTR)hv; return w.p; }
+    if (context != WDT_REMOTE_CALL) { w.fail(RPC_S_INVALID_TAG); return w.p; }
+    DWORD rid = 0;
+    if (!w.get(rid)) return w.p;
+    if (!rid) { *h = nullptr; return w.p; }
+    DWORD n = 0;
+    if (!w.get(n)) return w.p;
+    if (n > 0xFFFFu) { w.fail(RPC_X_BAD_STUB_DATA); return w.p; }
+    size_t pal_bytes = 4 + (size_t)n * 4;
+    if (!w.need(pal_bytes)) return w.p;
+    WORD pal_num = 0;
+    memcpy(&pal_num, w.p + 2, 2);
+    if (pal_num != n) { w.fail(RPC_X_BAD_STUB_DATA); return w.p; }
+    *h = api<createpal_t>("gdi32", "CreatePalette")(w.p);
+    w.p += pal_bytes;
+    return w.p;
 }
 extern "C" WINAPI void tt_HPALETTE_UserFree(ULONG *flags, HANDLE *h)
 {

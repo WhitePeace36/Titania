@@ -411,7 +411,10 @@ static WINAPI void tt_CoUninitialize(void)
     if (--com_init) return;
     if (o) o->flags &= ~(OLETLS_APARTMENTTHREADED | OLETLS_MULTITHREADED | OLETLS_DISABLE_OLE1DDE);   /* the block stays, as on Windows */
     if (com_apt == APT_MTA) { if (!__atomic_sub_fetch(&mta_users, 1, __ATOMIC_ACQ_REL)) tt_com_revoke_apartment(0); }
-    else tt_com_revoke_apartment((long)syscall(SYS_gettid));
+    else {
+        tt_com_revoke_apartment((long)syscall(SYS_gettid));
+        if (com_apt == APT_MAINSTA) __atomic_store_n(&main_sta_taken, false, __ATOMIC_RELEASE);
+    }
     com_apt = -1;
 }
 /* CoIncrementMTAUsage keeps the MTA alive for threads that never call CoInitializeEx */
@@ -493,11 +496,11 @@ struct ComContext final : IComThreadingInfo_ {
     static GUID &logical_id() { static thread_local GUID g; return g; }
 };
 ComContext mta_context;
-thread_local ComContext *sta_context;
+thread_local ComContext sta_context;
 ComContext *current_context(void)
 {
     bool implicit; int a = current_apartment(&implicit);
-    if (a == APT_STA || a == APT_MAINSTA) { if (!sta_context) sta_context = new ComContext(); return sta_context; }
+    if (a == APT_STA || a == APT_MAINSTA) return &sta_context;
     return &mta_context;   /* the MTA (also the implicit one) */
 }
 }

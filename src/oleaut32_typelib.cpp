@@ -1223,8 +1223,8 @@ HRESULT WINAPI TypeCompImpl::Bind(WCHAR *name, ULONG h, WORD flags, ITypeInfo **
     if (name_seen) return TYPE_E_TYPEMISMATCH;   /* the name, not with that invoke kind */
     BaseCall bc;
     if (bc.ok && ti->kind == TKIND_INTERFACE && !ti->t->impls.empty()) {   /* inherited */
-        HREFTYPE h; ITypeInfo *b = nullptr; ITypeComp *c = nullptr;
-        if (ti->GetRefTypeOfImplType(0, &h) >= 0 && ti->GetRefTypeInfo(h, &b) >= 0) {
+        HREFTYPE href; ITypeInfo *b = nullptr; ITypeComp *c = nullptr;
+        if (ti->GetRefTypeOfImplType(0, &href) >= 0 && ti->GetRefTypeInfo(href, &b) >= 0) {
             HRESULT hr = b->GetTypeComp(&c);
             b->Release();
             if (hr >= 0) { hr = c->Bind(name, h, flags, ti_out, kind, bp); c->Release(); return hr; }
@@ -1427,11 +1427,14 @@ HRESULT coerce(ITypeInfo *owner, const TYPEDESC &td, VARIANT *sv, Slot &s, VARTY
                 return S_OK;
             }
             if (sv->vt == (VT_BYREF | want) || (r.iface && (sv->vt == (VT_BYREF | VT_UNKNOWN) || sv->vt == (VT_BYREF | VT_DISPATCH)))) { s.v.byref = sv->byref; return S_OK; }
-            if (sv->vt == (VT_BYREF | VT_VARIANT) && sv->pvarVal && sv->pvarVal->vt == want) { s.v.byref = &sv->pvarVal->llVal; return S_OK; }
+            if (sv->vt == (VT_BYREF | VT_VARIANT) && sv->pvarVal && sv->pvarVal->vt == want) {
+                s.v.byref = want == VT_DECIMAL ? (void *)&sv->pvarVal->decVal : (void *)&sv->pvarVal->llVal;
+                return S_OK;
+            }
             if ((want & VT_ARRAY) && sv->vt == want) { s.v.byref = &sv->parray; return S_OK; }   /* SAFEARRAY(T) * from an array */
             if (want == VT_RECORD || want == VT_CARRAY || want == VT_PTR || want == VT_USERDEFINED) return DISP_E_TYPEMISMATCH;
             if ((hr = change(&s.tmp, sv, want == VT_LPWSTR ? (VARTYPE)VT_BSTR : want)) < 0) return hr;   /* by value: a copy (not written back) */
-            s.v.byref = &s.tmp.llVal;
+            s.v.byref = want == VT_DECIMAL ? (void *)&s.tmp.decVal : (void *)&s.tmp.llVal;
             return S_OK;
         }
     } else if ((hr = resolve(owner, td, r)) < 0) return hr;

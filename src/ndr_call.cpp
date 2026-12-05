@@ -119,8 +119,10 @@ void ctx_param(Eng &e, Call &c, const Param &p, uint8_t *slot)
             tt_rpc_cctx_marshal(*var, wire);
             e.align(4); e.put(wire, 20);
         } else {
+            if (!var) { e.fail(RPC_X_NULL_REF_POINTER); return; }
             e.align(4);
             if (!e.get(wire, 20)) return;
+            if (!(p.attr & P_IN)) *var = nullptr;   /* [out]-only: slot may hold uninitialized stack garbage */
             DWORD st = tt_rpc_cctx_unmarshal(var, c.binding, wire);
             if (st) e.fail(st);
         }
@@ -137,8 +139,8 @@ void ctx_param(Eng &e, Call &c, const Param &p, uint8_t *slot)
             s = tt_rpc_sctx_unmarshal(wire, true, &st);
         } else s = tt_rpc_sctx_unmarshal(nullptr, false, &st);
         if (!s) { e.fail(st ? st : RPC_X_SS_CONTEXT_MISMATCH); return; }
+        c.sctx[i] = s;   /* record before validation so cleanup releases unregistered SCtx on error */
         if (!s->userContext && (p.attr & P_IN) && !(p.attr & P_OUT) && (flags & CTX_CANNOT_BE_NULL)) { e.fail(RPC_X_SS_IN_NULL_CONTEXT); return; }
-        c.sctx[i] = s;
         if ((p.attr & P_SIMPLEREF) || (flags & CTX_VIA_PTR)) *(void **)slot = &s->userContext;
         else *(void **)slot = s->userContext;
         return;
@@ -647,7 +649,12 @@ DWORD server_call(MIDL_STUB_DESC_ const *desc, const uint8_t *types, const uint8
     if (!st) {
         unsigned nslots = TT_64 ? pr.stack / 8 : (pr.ret >= 0 ? pr.p[pr.ret].off : pr.stack) / 4;
         if (TT_64 && nslots < 4) nslots = 4;
-        ret = tt_orpc_invoke(fn, c.frame, nslots);
+        struct InvokeArg { void *fn; uint8_t *frame; unsigned nslots; uint64_t ret; } ia = { fn, c.frame, nslots, 0 };
+        DWORD code = 0;
+        if (tt_seh_guard([](void *arg) { InvokeArg *a = (InvokeArg *)arg; a->ret = tt_orpc_invoke(a->fn, a->frame, a->nslots); }, &ia, nullptr, nullptr, &code))
+            ret = ia.ret;
+        else
+            st = code ? code : RPC_S_CALL_FAILED;
     }
     /* the reply */
     if (!st) {
@@ -924,7 +931,10 @@ DWORD ndr::dispatch(RPC_MESSAGE_ *msg, RPC_DISPATCH_FUNCTION_ fn)
     void *t = through_thunk((void *)fn);
     if (!fn || t == tt_cached_builtin(&mine, "rpcrt4", "NdrServerCall2") || (TT_64 && t == tt_cached_builtin(&all, "rpcrt4", "NdrServerCallAll")))
         return stub_call(nullptr, nullptr, msg);
-    fn(msg);
+    struct DispArg { RPC_DISPATCH_FUNCTION_ fn; RPC_MESSAGE_ *msg; } da = { fn, msg };
+    DWORD code = 0;
+    if (!tt_seh_guard([](void *arg) { DispArg *a = (DispArg *)arg; a->fn(a->msg); }, &da, nullptr, nullptr, &code))
+        return code ? code : RPC_S_CALL_FAILED;
     return 0;
 }
 

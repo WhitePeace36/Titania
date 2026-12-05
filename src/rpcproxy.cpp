@@ -127,21 +127,26 @@ WINAPI HRESULT tt_CStdStubBuffer_Invoke(IRpcStubBuffer_ *This, RPCOLEMESSAGE_ *m
     if (!msg) return E_INVALIDARG;
     const CInterfaceStubHeader_ *h = stub_header((CStdStubBuffer_ *)This);
     if (msg->ProcNum >= h->DispatchTableCount) return HR_PROCNUM_OUT_OF_RANGE;
-    static void *interp, *fwd;
+    static void *interp, *interp3, *fwd;
     stub_fn fn = h->pDispatchTable ? h->pDispatchTable[msg->ProcNum] : nullptr;
-    /* a base method of a delegating stub without a base stub (the base has no MIDL proxy/stub DLL, IDispatch say: its
-     * calls come through the base interface itself) */
-    if (fn && ndr::through_thunk((void *)fn) == tt_cached_builtin(&fwd, "rpcrt4", "NdrStubForwardingFunction") && !delegating(This)->base_stub)
-        return HR_PROCNUM_OUT_OF_RANGE;
-    if (!fn || ndr::through_thunk((void *)fn) == tt_cached_builtin(&interp, "rpcrt4", "NdrStubCall2")) {
+    void *target = fn ? ndr::through_thunk((void *)fn) : nullptr;
+    /* a base method of a delegating stub: forward directly without raising across C++ frames */
+    if (fn && target == tt_cached_builtin(&fwd, "rpcrt4", "NdrStubForwardingFunction")) {
+        IRpcStubBuffer_ *base = delegating(This)->base_stub;
+        return base ? base->lpVtbl->Invoke(base, msg, channel) : HR_PROCNUM_OUT_OF_RANGE;
+    }
+    if (!fn || target == tt_cached_builtin(&interp, "rpcrt4", "NdrStubCall2") ||
+        (TT_64 && target == tt_cached_builtin(&interp3, "rpcrt4", "NdrStubCall3"))) {
         /* interpreted (/Oicf): the engine returns its status instead of raising it */
         DWORD st = ndr::stub_call(This, channel, msg);
         if (!st) return S_OK;
         return (LONG)st < 0 ? (HRESULT)st : (HRESULT)(0x80070000u | (st & 0xFFFF));
     }
-    DWORD phase = 0;   /* STUB_UNMARSHAL */
-    /* exceptions a compiled stub raises reach the caller: builtins cannot catch SEH exceptions */
-    fn(This, channel, msg, &phase);
+    struct StubArg { stub_fn fn; IRpcStubBuffer_ *This; IRpcChannelBuffer_ *channel; RPCOLEMESSAGE_ *msg; DWORD phase; };
+    StubArg sa = { fn, This, channel, msg, 0 };
+    DWORD code = 0;
+    if (!tt_seh_guard([](void *arg) { StubArg *a = (StubArg *)arg; a->fn(a->This, a->channel, a->msg, &a->phase); }, &sa, nullptr, nullptr, &code))
+        return (LONG)code < 0 ? (HRESULT)code : (HRESULT)(0x80070000u | (code & 0xFFFF));
     return S_OK;
 }
 WINAPI IRpcStubBuffer_ *tt_CStdStubBuffer_IsIIDSupported(IRpcStubBuffer_ *This, const GUID &iid)
@@ -263,20 +268,16 @@ WINAPI void stubless_unsupported(void)
 {
     ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_builtin_lookup("kernel32", "RaiseException"))(RPC_S_CANNOT_SUPPORT, 0, 0, nullptr);
 }
-/* the proxy vtable a stubless interface uses: a copy of the DLL's (with its stubless info and IID before it)
- * whose -1 entries are the engine's thunks; one per interface for the process */
-pthread_mutex_t vt_lock = PTHREAD_MUTEX_INITIALIZER;
-void **stubless_vtable(void **vt, ULONG count, bool has_info, bool delegated)
+/* the proxy vtable a stubless interface uses: allocated per StdProxy (not globally cached, so unloading
+ * and reloading a proxy DLL never leaves stale pointers in a process-wide table) */
+void **stubless_vtable(void **vt, ULONG count, bool has_info, bool delegated, void ***owned_out)
 {
+    *owned_out = nullptr;
     void **methods = vt + 1;
     bool stubless = false;
     for (ULONG i = 3; i < count; i++) if (methods[i] == (void *)(LONG_PTR)-1 || !methods[i]) stubless = true;
     if (!stubless) return methods;
     if (count > 1024) return nullptr;
-    tt::ScopedLock l(vt_lock);
-    static std::unordered_map<void **, void **> *copies = new std::unordered_map<void **, void **>;
-    auto it = copies->find(vt);
-    if (it != copies->end()) return it->second;
     void **c = (void **)calloc(count + 2, sizeof(void *));
     if (!c) return nullptr;
     c[0] = has_info ? vt[-1] : nullptr;   /* MIDL_STUBLESS_PROXY_INFO */
@@ -285,10 +286,10 @@ void **stubless_vtable(void **vt, ULONG count, bool has_info, bool delegated)
         void *f = methods[i];
         if (i >= 3 && f == (void *)(LONG_PTR)-1) f = has_info && vt[-1] ? tt_ndr_thunk(i) : (void *)stubless_unsupported;   /* no format: nothing to interpret */
         if (i >= 3 && !f) f = delegated ? tt_ndr_fwd_thunk(i) : (void *)stubless_unsupported;   /* a base method: to the base's proxy */
-        if (!f) return nullptr;
+        if (!f) { free(c); return nullptr; }
         c[2 + i] = f;
     }
-    (*copies)[vt] = c + 2;
+    *owned_out = c;
     return c + 2;
 }
 struct IRpcProxyBufferVtbl_ {
@@ -310,6 +311,7 @@ struct StdProxy {
     tt::IUnknown *base_object;            /* what the base methods' slots forward to (tt_ndr_fwd_thunks) */
     const GUID *lazy_base;                /* a base without a MIDL factory: base_object is the outer's (Connect) */
     bool base_weak;                       /* base_object is the outer unknown's, not referenced (it owns this proxy) */
+    void **owned_vtbl;                    /* heap copy from stubless_vtable, freed on proxy_release */
 };
 static_assert(offsetof(StdProxy, base_object) - offsetof(StdProxy, PVtbl) == (TT_64 ? 56 : 28), "tt_ndr_fwd_entry");
 StdProxy *proxy_of_itf(void *itf) { return (StdProxy *)((char *)itf - offsetof(StdProxy, PVtbl)); }
@@ -333,6 +335,7 @@ WINAPI ULONG proxy_release(void *This)
         if (p->base_object && !p->base_weak) p->base_object->Release();
         if (p->base_proxy) ((IRpcProxyBufferVtbl_ *)*(void **)p->base_proxy)->Release(p->base_proxy);
         p->factory->lpVtbl->Release(p->factory);
+        free(p->owned_vtbl);
         free(p);
     }
     return (ULONG)r;
@@ -447,11 +450,14 @@ static WINAPI HRESULT psf_create_proxy(IPSFactoryBuffer_ *This, tt::IUnknown *ou
     if (*piid != iid) return RPC_E_UNEXPECTED_;
     ULONG count = info->pStubVtblList[index]->header.DispatchTableCount;
     bool delegated = info->pDelegatedIIDs && info->pDelegatedIIDs[index];
-    methods = stubless_vtable(vt, count, info->TableVersion > 1, delegated);
+    void **owned_vtbl = nullptr;
+    methods = stubless_vtable(vt, count, info->TableVersion > 1, delegated, &owned_vtbl);
     if (!methods) return E_OUTOFMEMORY;
     StdProxy *p = (StdProxy *)calloc(1, sizeof *p);
+    if (!p) { free(owned_vtbl); return E_OUTOFMEMORY; }
     p->lpVtbl = &proxy_vtbl;
     p->PVtbl = methods;
+    p->owned_vtbl = owned_vtbl;
     p->refs = 1;
     p->piid = piid;
     p->outer = outer ? outer : (tt::IUnknown *)p;

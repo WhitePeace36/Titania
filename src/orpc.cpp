@@ -542,10 +542,11 @@ DWORD WINAPI dispatcher_thread(void *p)
 {
     ConnArg a = *(ConnArg *)p;
     delete (ConnArg *)p;
-    fn<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 0 /* COINIT_MULTITHREADED */);
+    HRESULT hr = fn<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 0 /* COINIT_MULTITHREADED */);
     Conn c; c.fd = a.fd;
     serve(c, a.pid);
     close(a.fd);
+    if (hr >= 0) fn<void (WINAPI *)(void)>("ole32", "CoUninitialize")();
     return 0;
 }
 DWORD WINAPI listener_thread(void *)

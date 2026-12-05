@@ -195,7 +195,7 @@ static void put_sa(Wr &w, SA *sa, const Ctx &c)
     for (int d = 0; d < sa->cDims; d++) {   /* natural order: rgsabound holds the last dimension first */
         const SABOUND &b = sa->rgsabound[sa->cDims - 1 - d];
         w.v<uint32_t>(b.cElements); w.v<int32_t>(b.lLbound);
-        n *= b.cElements;
+        if (__builtin_mul_overflow(n, (uint64_t)b.cElements, &n)) { if (w.err >= 0) w.err = BAD_STUB_DATA; return; }
     }
     const uint8_t *p = (const uint8_t *)sa->pvData;
     if (!p) n = 0;
@@ -214,13 +214,20 @@ static SA *get_sa(Rd &r, const Ctx &c, USHORT want)
     if (!et || !dims || dims > 64 || (want && vt_type(want) != et)) { r.err = BAD_STUB_DATA; return nullptr; }
     SABOUND b[64];
     uint64_t n = 1;
-    for (int d = 0; d < dims; d++) { b[d].cElements = r.v<uint32_t>(); b[d].lLbound = r.v<int32_t>(); n *= b[d].cElements; }
+    for (int d = 0; d < dims; d++) {
+        b[d].cElements = r.v<uint32_t>();
+        b[d].lLbound = r.v<int32_t>();
+        if (__builtin_mul_overflow(n, (uint64_t)b[d].cElements, &n)) { r.err = BAD_STUB_DATA; return nullptr; }
+    }
     if (r.err || n > (uint64_t)(r.e - r.p) * 8 + 1 || n > (1u << 28)) { r.err = BAD_STUB_DATA; return nullptr; }
     SA *sa = (SA *)A().sacreate(vt, dims, b);
     if (!sa) { r.err = E_OUTOFMEMORY; return nullptr; }
     uint8_t *p = (uint8_t *)sa->pvData;
-    if (et->kind == K_FLAT || (et->kind >= K_I1 && et->kind <= K_R8)) r.get(p, (size_t)n * sa->cbElements);
-    else for (uint64_t i = 0; i < n && !r.err; i++) get(r, et, p + i * sa->cbElements, c);
+    if (et->kind == K_FLAT || (et->kind >= K_I1 && et->kind <= K_R8)) {
+        uint64_t bytes = 0;
+        if (__builtin_mul_overflow(n, (uint64_t)sa->cbElements, &bytes) || bytes > SIZE_MAX) { r.err = BAD_STUB_DATA; return sa; }
+        r.get(p, (size_t)bytes);
+    } else for (uint64_t i = 0; i < n && !r.err; i++) get(r, et, p + i * sa->cbElements, c);
     return sa;
 }
 

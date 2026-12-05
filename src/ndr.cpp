@@ -514,6 +514,7 @@ void Eng::run_deferred(std::vector<Deferred> &list)
         Deferred d = list[i];
         cur_struct = d.sbase;
         if (d.kind == FC_IP) iface_data(d.slot, d.target, d.sbase);
+        else if (d.kind == FC_USER_MARSHAL) user_marshal_data(d.slot, d.target);
         else if (mode == M_UNMARSHAL) unmarshal_pointee(d.slot, d.target, d.attr, d.kind, d.id);
         else pointee(d.slot, d.target, d.attr);
     }
@@ -630,7 +631,28 @@ void Eng::iface_data(uint8_t *slot, const uint8_t *f, uint8_t *sbase)
 
 /* ------------------------------------------------------------------ user marshal */
 
-void Eng::user_marshal(uint8_t *mem, const uint8_t *f)
+namespace {
+struct UmCall {
+    const USER_MARSHAL_ROUTINE_QUADRUPLE_ *q;
+    USER_MARSHAL_CB_ *cb;
+    ULONG start;
+    uint8_t *buf;
+    uint8_t *mem;
+    ULONG out_size;
+    uint8_t *out_buf;
+    int kind;   /* 0 size, 1 marshal, 2 unmarshal, 3 free */
+};
+void um_call_tramp(void *arg)
+{
+    UmCall *u = (UmCall *)arg;
+    if (u->kind == 0) u->out_size = u->q->size(&u->cb->Flags, u->start, u->mem);
+    else if (u->kind == 1) u->out_buf = u->q->marshal(&u->cb->Flags, u->buf, u->mem);
+    else if (u->kind == 2) u->out_buf = u->q->unmarshal(&u->cb->Flags, u->buf, u->mem);
+    else if (u->q->free) u->q->free(&u->cb->Flags, u->mem);
+}
+}   /* namespace */
+
+void Eng::user_marshal_data(uint8_t *mem, const uint8_t *f)
 {
     if (err) return;
     uint8_t flags = f[1];
@@ -644,35 +666,92 @@ void Eng::user_marshal(uint8_t *mem, const uint8_t *f)
     cb.Signature = 0x55535243;   /* 'USRC' */
     cb.pFormat = f;
     cb.pTypeFormat = rel(f + 8);
-    bool ptr = (flags & 0xC0) != 0;   /* USER_MARSHAL_UNIQUE/REF: the wire type is a pointer (an id first) */
     uint32_t al = (flags & 0x0F) + 1u;
-    if (mode == M_FREE) { cb.CBType = 3; if (q.free) q.free(&cb.Flags, mem); return; }
+    align(al);
+    if (err) return;
+    DWORD code = 0;
     if (mode == M_MARSHAL) {
-        if (ptr) { align(4); uint32_t id = 0x20000 + 4 * ++unique_ids; put(&id, 4); }
-        align(al);
-        if (err) return;
         if (dry) {
-            ULONG start = (ULONG)(uintptr_t)m->Buffer, end = q.size(&cb.Flags, start, mem);
-            if (end < start) { fail(RPC_S_INTERNAL_ERROR); return; }
-            m->Buffer = (uint8_t *)(uintptr_t)end;
+            ULONG start = (ULONG)(uintptr_t)m->Buffer;
+            UmCall uc = { &q, &cb, start, nullptr, mem, 0, nullptr, 0 };
+            if (!tt_seh_guard(um_call_tramp, &uc, nullptr, nullptr, &code)) { fail(code ? code : RPC_X_BAD_STUB_DATA); return; }
+            if (uc.out_size < start) { fail(RPC_S_INTERNAL_ERROR); return; }
+            m->Buffer = (uint8_t *)(uintptr_t)uc.out_size;
             return;
         }
         cb.CBType = 1;
-        uint8_t *end = q.marshal(&cb.Flags, m->Buffer, mem);
-        if (!end || end < m->Buffer || end > m->BufferEnd) { fail(RPC_S_INTERNAL_ERROR); return; }
-        m->Buffer = end;
+        UmCall uc = { &q, &cb, 0, m->Buffer, mem, 0, nullptr, 1 };
+        if (!tt_seh_guard(um_call_tramp, &uc, nullptr, nullptr, &code)) { fail(code ? code : RPC_X_BAD_STUB_DATA); return; }
+        if (!uc.out_buf || uc.out_buf < m->Buffer || uc.out_buf > m->BufferEnd) { fail(RPC_S_INTERNAL_ERROR); return; }
+        m->Buffer = uc.out_buf;
         return;
     }
-    if (ptr) { uint32_t id; align(4); get(&id, 4); if (!err && !id) { fail(RPC_X_NULL_REF_POINTER); return; } }
-    align(al);
-    if (err) return;
     if (must_alloc) memset(mem, 0, msize);
     cb.CBType = 2;
     uint8_t *start = m->Buffer;
-    uint8_t *end = q.unmarshal(&cb.Flags, m->Buffer, mem);
-    if (!end || end < start || end > m->BufferEnd) { fail(RPC_X_BAD_STUB_DATA); return; }
-    m->Buffer = end;
+    UmCall uc = { &q, &cb, 0, m->Buffer, mem, 0, nullptr, 2 };
+    if (!tt_seh_guard(um_call_tramp, &uc, nullptr, nullptr, &code)) { fail(code ? code : RPC_X_BAD_STUB_DATA); return; }
+    if (!uc.out_buf || uc.out_buf < start || uc.out_buf > m->BufferEnd) { fail(RPC_X_BAD_STUB_DATA); return; }
+    m->Buffer = uc.out_buf;
     if (log) log->push_back({ LOG_USER, mem, nullptr, nullptr, f });
+}
+
+void Eng::user_marshal(uint8_t *mem, const uint8_t *f)
+{
+    if (err) return;
+    uint8_t flags = f[1];
+    uint16_t idx = u16(f + 2), msize = u16(f + 4);
+    const MIDL_STUB_DESC_ *d = m->StubDesc;
+    if (!d || !d->aUserMarshalQuadruple) { fail(RPC_S_INTERNAL_ERROR); return; }
+    const USER_MARSHAL_ROUTINE_QUADRUPLE_ &q = d->aUserMarshalQuadruple[idx];
+    if (mode == M_FREE) {
+        if (!q.free) return;
+        USER_MARSHAL_CB_ cb = {};
+        cb.Flags = (0x10u << 16) | (m->dwDestContext & 0xFFFF);
+        cb.pStubMsg = m;
+        cb.Signature = 0x55535243;
+        cb.CBType = 3;
+        cb.pFormat = f;
+        cb.pTypeFormat = rel(f + 8);
+        DWORD code = 0;
+        UmCall uc = { &q, &cb, 0, nullptr, mem, 0, nullptr, 3 };
+        tt_seh_guard(um_call_tramp, &uc, nullptr, nullptr, &code);
+        return;
+    }
+    bool unique = (flags & 0x80) != 0;   /* USER_MARSHAL_UNIQUE: nullable unique pointer on the wire */
+    bool ptr = (flags & 0xC0) != 0;      /* USER_MARSHAL_UNIQUE/REF: referent ID precedes pointee */
+    if (mode == M_MARSHAL) {
+        if (ptr) { align(4); uint32_t id = 0x20000 + 4 * ++unique_ids; put(&id, 4); }
+        if (err) return;
+        if (ptr && defer) { defer->push_back({ f, mem, 0, FC_USER_MARSHAL, 0, cur_struct }); return; }
+        user_marshal_data(mem, f);
+        return;
+    }
+    if (ptr) {
+        uint32_t id = 0;
+        align(4);
+        get(&id, 4);
+        if (err) return;
+        if (!id) {
+            if (!unique) { fail(RPC_X_NULL_REF_POINTER); return; }
+            if (!must_alloc && q.free) {
+                USER_MARSHAL_CB_ cb = {};
+                cb.Flags = (0x10u << 16) | (m->dwDestContext & 0xFFFF);
+                cb.pStubMsg = m;
+                cb.Signature = 0x55535243;
+                cb.CBType = 3;
+                cb.pFormat = f;
+                cb.pTypeFormat = rel(f + 8);
+                DWORD code = 0;
+                UmCall uc = { &q, &cb, 0, nullptr, mem, 0, nullptr, 3 };
+                tt_seh_guard(um_call_tramp, &uc, nullptr, nullptr, &code);
+            }
+            memset(mem, 0, msize);
+            return;
+        }
+        if (defer) { defer->push_back({ f, mem, 0, FC_USER_MARSHAL, id, cur_struct }); return; }
+    }
+    user_marshal_data(mem, f);
 }
 
 /* ------------------------------------------------------------------ strings */

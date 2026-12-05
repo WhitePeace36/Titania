@@ -97,6 +97,7 @@ struct Eng {
     void iface(uint8_t *slot, const uint8_t *f, bool top);
     void iface_data(uint8_t *slot, const uint8_t *f, uint8_t *sbase);
     void user_marshal(uint8_t *mem, const uint8_t *f);
+    void user_marshal_data(uint8_t *mem, const uint8_t *f);
     void cstring(uint8_t *mem, const uint8_t *f, uint8_t *sbase, bool hoisted, uint32_t mx);
     void fstring(uint8_t *mem, const uint8_t *f);
     void pointer_layout(const uint8_t *pp, uint8_t *mem, uint8_t *wire, uint32_t count, const uint8_t *old = nullptr);
