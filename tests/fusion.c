@@ -1316,7 +1316,7 @@ static void test_review_regressions(void)
     CHECK(wcsstr(pbuf, L"\\Microsoft.NET\\assembly\\GAC_64\\TitaniaV4Pe64\\v4.0_4.8.0.0__") != NULL);
     CHECK(IAssemblyCache_UninstallAssembly(cache, 0, L"TitaniaV4Pe64", NULL, &disp) == S_OK);
 
-    /* L5: CompareAssemblyIdentity */
+    /* L5 / R2: CompareAssemblyIdentity (directional unification & optional pResult) */
     BOOL eq = FALSE;
     AssemblyComparisonResult acr = ACR_Unknown;
     CHECK(pCompareAssemblyIdentity(NULL, FALSE, L"Foo", FALSE, &eq, &acr) == E_INVALIDARG);
@@ -1328,10 +1328,37 @@ static void test_review_regressions(void)
         L"Foo, Version=1.0.0.0, Culture=neutral, PublicKeyToken=0123456789abcdef", FALSE,
         L"Foo, Version=2.0.0.0, Culture=neutral, PublicKeyToken=0123456789abcdef", FALSE,
         &eq, &acr) == S_OK && eq == FALSE && acr == ACR_NonEquivalentVersion);
+    /* fUnified1 unifies versions <= ver1: 1.0 (unified) vs 2.0 -> NOT equivalent */
     CHECK(pCompareAssemblyIdentity(
         L"Foo, Version=1.0.0.0, Culture=neutral, PublicKeyToken=0123456789abcdef", TRUE,
         L"Foo, Version=2.0.0.0, Culture=neutral, PublicKeyToken=0123456789abcdef", FALSE,
+        &eq, &acr) == S_OK && eq == FALSE && acr == ACR_NonEquivalentVersion);
+    /* 2.0 (unified) vs 1.0 -> equivalent unified */
+    CHECK(pCompareAssemblyIdentity(
+        L"Foo, Version=2.0.0.0, Culture=neutral, PublicKeyToken=0123456789abcdef", TRUE,
+        L"Foo, Version=1.0.0.0, Culture=neutral, PublicKeyToken=0123456789abcdef", FALSE,
         &eq, &acr) == S_OK && eq == TRUE && acr == ACR_EquivalentUnified);
+    /* fUnified2 unifies versions <= ver2: 1.0 vs 2.0 (unified) -> equivalent unified */
+    CHECK(pCompareAssemblyIdentity(
+        L"Foo, Version=1.0.0.0, Culture=neutral, PublicKeyToken=0123456789abcdef", FALSE,
+        L"Foo, Version=2.0.0.0, Culture=neutral, PublicKeyToken=0123456789abcdef", TRUE,
+        &eq, &acr) == S_OK && eq == TRUE && acr == ACR_EquivalentUnified);
+    /* 2.0 vs 1.0 (unified) -> NOT equivalent */
+    CHECK(pCompareAssemblyIdentity(
+        L"Foo, Version=2.0.0.0, Culture=neutral, PublicKeyToken=0123456789abcdef", FALSE,
+        L"Foo, Version=1.0.0.0, Culture=neutral, PublicKeyToken=0123456789abcdef", TRUE,
+        &eq, &acr) == S_OK && eq == FALSE && acr == ACR_NonEquivalentVersion);
+    /* Optional pResult == NULL is valid on Windows */
+    eq = FALSE;
+    CHECK(pCompareAssemblyIdentity(
+        L"Foo, Version=2.0.0.0, Culture=neutral, PublicKeyToken=0123456789abcdef", TRUE,
+        L"Foo, Version=1.0.0.0, Culture=neutral, PublicKeyToken=0123456789abcdef", FALSE,
+        &eq, NULL) == S_OK && eq == TRUE);
+    eq = TRUE;
+    CHECK(pCompareAssemblyIdentity(
+        L"Foo, Version=1.0.0.0, Culture=neutral, PublicKeyToken=0123456789abcdef", TRUE,
+        L"Foo, Version=2.0.0.0, Culture=neutral, PublicKeyToken=0123456789abcdef", FALSE,
+        &eq, NULL) == S_OK && eq == FALSE);
     CHECK(pCompareAssemblyIdentity(
         L"Foo, Version=1.0.0.0", FALSE,
         L"Bar, Version=1.0.0.0", FALSE,

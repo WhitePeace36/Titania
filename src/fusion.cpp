@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <atomic>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 /* ------------------------------------------------------------------ ABI structs & constants */
@@ -483,7 +484,7 @@ static bool write_all_fd(int fd, const uint8_t *src, size_t len)
 /* Case-insensitive single-directory lookup confined to dir_fd. */
 static bool find_entry_ci(int dir_fd, const std::string &want, std::string &actual)
 {
-    int dup_fd = dup(dir_fd);
+    int dup_fd = fcntl(dir_fd, F_DUPFD_CLOEXEC, 0);
     if (dup_fd < 0) return false;
     DIR *d = fdopendir(dup_fd);
     if (!d) { close(dup_fd); return false; }
@@ -772,12 +773,14 @@ static std::u16string make_asm_ref_subkey(const AsmIdentity &id)
     return sha1_hex_u16(utf8.data(), utf8.size());
 }
 
-static std::u16string make_ref_val_name(const StoredInstallRef &ref)
+static std::u16string make_ref_subkey_name(const StoredInstallRef &ref)
 {
     std::string buf(sizeof(GUID), '\0');
     memcpy(buf.data(), &ref.scheme, sizeof(GUID));
     buf += u16_to_utf8(ascii_lower_u16(ref.identifier));
-    return std::u16string(u"r_") + sha1_hex_u16(buf.data(), buf.size());
+    std::u16string h = sha1_hex_u16(buf.data(), buf.size());
+    if (h.empty()) return {};
+    return std::u16string(u"r_") + h;
 }
 
 /* Registry persistence under HKLM\SOFTWARE\Microsoft\Fusion\References (64-bit view shared
@@ -788,8 +791,6 @@ struct FusionRegApi {
     typedef LONG (WINAPI *set_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
     typedef LONG (WINAPI *query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *enum_key_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
-    typedef LONG (WINAPI *enum_val_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
-    typedef LONG (WINAPI *del_val_t)(HANDLE, const WCHAR *);
     typedef LONG (WINAPI *del_key_ex_t)(HANDLE, const WCHAR *, DWORD, DWORD);
     typedef LONG (WINAPI *close_t)(HANDLE);
 
@@ -798,12 +799,10 @@ struct FusionRegApi {
     set_t        set        = (set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
     query_t      query      = (query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
     enum_key_t   enum_key   = (enum_key_t)tt_builtin_lookup("advapi32", "RegEnumKeyExW");
-    enum_val_t   enum_val   = (enum_val_t)tt_builtin_lookup("advapi32", "RegEnumValueW");
-    del_val_t    del_val    = (del_val_t)tt_builtin_lookup("advapi32", "RegDeleteValueW");
     del_key_ex_t del_key_ex = (del_key_ex_t)tt_builtin_lookup("advapi32", "RegDeleteKeyExW");
     close_t      close      = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
 
-    bool ok() const { return create && open && set && query && enum_key && enum_val && del_val && del_key_ex && close; }
+    bool ok() const { return create && open && set && query && enum_key && del_key_ex && close; }
 };
 
 static inline HANDLE fusion_hklm() { return (HANDLE)(uintptr_t)0x80000002u; }
@@ -876,63 +875,98 @@ static bool reg_add_install_ref_locked(const AsmIdentity &id, const StoredInstal
     FusionRegApi reg;
     if (!reg.ok()) return false;
 
-    std::u16string subkey = std::u16string(FUSION_REFS_ROOT) + u"\\" + make_asm_ref_subkey(id);
-    HANDLE hkey = nullptr;
-    if (reg.create(FUSION_HKLM, (const WCHAR *)subkey.c_str(), 0, nullptr, 0,
-                   FUSION_KEY_ALL, nullptr, &hkey, nullptr) != 0)
-        return false;
-
-    std::u16string id_str = format_asm_identity_key(id);
-    DWORD id_bytes = (DWORD)((id_str.size() + 1) * sizeof(char16_t));
-    reg.set(hkey, (const WCHAR *)u"_id", 0, 1 /* REG_SZ */, (const BYTE *)id_str.c_str(), id_bytes);
+    std::u16string leaf = make_asm_ref_subkey(id);
+    if (leaf.empty()) return false;
+    std::u16string rkey = make_ref_subkey_name(ref);
+    if (rkey.empty()) return false;
 
     ByteBuf blob;
-    bool ok = false;
-    if (serialize_install_ref(ref, blob)) {
-        std::u16string vname = make_ref_val_name(ref);
-        ok = (reg.set(hkey, (const WCHAR *)vname.c_str(), 0, 3 /* REG_BINARY */,
-                      blob.data(), (DWORD)blob.size()) == 0);
+    if (!serialize_install_ref(ref, blob)) return false;
+
+    /* Store each install ref as a child subkey <root>\<leaf>\r_<sha1>. Creating the child
+     * subkey first pins <leaf> so a concurrent process's non-recursive RegDeleteKeyExW(hroot, leaf)
+     * fails atomically with ERROR_ACCESS_DENIED instead of wiping this reference. */
+    std::u16string leaf_path = std::u16string(FUSION_REFS_ROOT) + u"\\" + leaf;
+    std::u16string ref_path = leaf_path + u"\\" + rkey;
+    HANDLE href = nullptr;
+    if (reg.create(FUSION_HKLM, (const WCHAR *)ref_path.c_str(), 0, nullptr, 0,
+                   FUSION_KEY_ALL, nullptr, &href, nullptr) != 0)
+        return false;
+
+    bool ok = (reg.set(href, (const WCHAR *)u"data", 0, 3 /* REG_BINARY */,
+                       blob.data(), (DWORD)blob.size()) == 0);
+    reg.close(href);
+
+    if (ok) {
+        HANDLE hleaf = nullptr;
+        if (reg.open(FUSION_HKLM, (const WCHAR *)leaf_path.c_str(), 0, FUSION_KEY_ALL, &hleaf) == 0) {
+            std::u16string id_str = format_asm_identity_key(id);
+            DWORD id_bytes = (DWORD)((id_str.size() + 1) * sizeof(char16_t));
+            ok = (reg.set(hleaf, (const WCHAR *)u"_id", 0, 1 /* REG_SZ */,
+                          (const BYTE *)id_str.c_str(), id_bytes) == 0);
+            reg.close(hleaf);
+        } else {
+            ok = false;
+        }
     }
-    reg.close(hkey);
+
+    if (!ok) {
+        HANDLE hleaf = nullptr;
+        if (reg.open(FUSION_HKLM, (const WCHAR *)leaf_path.c_str(), 0, FUSION_KEY_ALL, &hleaf) == 0) {
+            reg.del_key_ex(hleaf, (const WCHAR *)rkey.c_str(), FUSION_KEY_WOW64, 0);
+            reg.close(hleaf);
+        }
+        HANDLE hroot = nullptr;
+        if (reg.open(FUSION_HKLM, (const WCHAR *)FUSION_REFS_ROOT, 0, FUSION_KEY_ALL, &hroot) == 0) {
+            reg.del_key_ex(hroot, (const WCHAR *)leaf.c_str(), FUSION_KEY_WOW64, 0);
+            reg.close(hroot);
+        }
+    }
     return ok;
 }
 
 static void reg_load_refs_from_hkey(const FusionRegApi &reg, HANDLE hkey, std::vector<StoredInstallRef> &out)
 {
     for (DWORD i = 0; ; i++) {
-        WCHAR vname[128] = {};
-        DWORD vlen = 128;
-        DWORD vtype = 0;
-        DWORD dlen = 0;
-        LONG r = reg.enum_val(hkey, i, vname, &vlen, nullptr, &vtype, nullptr, &dlen);
+        WCHAR kname[128] = {};
+        DWORD klen = 128;
+        LONG r = reg.enum_key(hkey, i, kname, &klen, nullptr, nullptr, nullptr, nullptr);
         if (r == 259 /* ERROR_NO_MORE_ITEMS */) break;
-        if (r != 0 && r != 234 /* ERROR_MORE_DATA */) break;
-        if (vtype != 3 /* REG_BINARY */ || vlen < 2 || vname[0] != u'r' || vname[1] != u'_')
+        if (r == 234 /* ERROR_MORE_DATA */) continue;
+        if (r != 0) break;
+        if (klen < 2 || kname[0] != u'r' || kname[1] != u'_')
             continue;
-        if (dlen < sizeof(RefBlobHeader) || dlen > 256 * 1024u) continue;
-        ByteBuf buf;
-        if (!buf.alloc(dlen)) continue;
-        vlen = 128;
-        DWORD got_len = dlen;
-        if (reg.enum_val(hkey, i, vname, &vlen, nullptr, &vtype, buf.data(), &got_len) == 0 &&
-            vtype == 3) {
-            StoredInstallRef ref;
-            if (deserialize_install_ref(buf.data(), got_len, ref))
-                out.push_back(std::move(ref));
+
+        HANDLE href = nullptr;
+        if (reg.open(hkey, kname, 0, FUSION_KEY_READ, &href) != 0) continue;
+
+        DWORD vtype = 0, dlen = 0;
+        if (reg.query(href, (const WCHAR *)u"data", nullptr, &vtype, nullptr, &dlen) == 0 &&
+            vtype == 3 /* REG_BINARY */ && dlen >= sizeof(RefBlobHeader) && dlen <= 256 * 1024u) {
+            ByteBuf buf;
+            DWORD got_len = dlen;
+            if (buf.alloc(dlen) &&
+                reg.query(href, (const WCHAR *)u"data", nullptr, &vtype, buf.data(), &got_len) == 0 &&
+                vtype == 3) {
+                StoredInstallRef ref;
+                if (deserialize_install_ref(buf.data(), got_len, ref))
+                    out.push_back(std::move(ref));
+            }
         }
+        reg.close(href);
     }
 }
 
 static bool reg_hkey_has_any_refs(const FusionRegApi &reg, HANDLE hkey)
 {
     for (DWORD i = 0; ; i++) {
-        WCHAR vname[128] = {};
-        DWORD vlen = 128;
-        DWORD vtype = 0;
-        LONG r = reg.enum_val(hkey, i, vname, &vlen, nullptr, &vtype, nullptr, nullptr);
+        WCHAR kname[128] = {};
+        DWORD klen = 128;
+        LONG r = reg.enum_key(hkey, i, kname, &klen, nullptr, nullptr, nullptr, nullptr);
         if (r == 259 /* ERROR_NO_MORE_ITEMS */) break;
-        if (r != 0 && r != 234 /* ERROR_MORE_DATA */) break;
-        if (vtype == 3 /* REG_BINARY */ && vlen >= 2 && vname[0] == u'r' && vname[1] == u'_')
+        if (r == 234 /* ERROR_MORE_DATA */) continue;
+        if (r != 0) break;
+        if (klen >= 2 && kname[0] == u'r' && kname[1] == u'_')
             return true;
     }
     return false;
@@ -944,7 +978,9 @@ static bool reg_has_any_install_refs_locked(const AsmIdentity &id)
     FusionRegApi reg;
     if (!reg.ok()) return false;
 
-    std::u16string subkey = std::u16string(FUSION_REFS_ROOT) + u"\\" + make_asm_ref_subkey(id);
+    std::u16string leaf = make_asm_ref_subkey(id);
+    if (leaf.empty()) return false;
+    std::u16string subkey = std::u16string(FUSION_REFS_ROOT) + u"\\" + leaf;
     HANDLE hkey = nullptr;
     if (reg.open(FUSION_HKLM, (const WCHAR *)subkey.c_str(), 0, FUSION_KEY_READ, &hkey) != 0)
         return false;
@@ -964,19 +1000,23 @@ static void reg_remove_install_ref_locked(const AsmIdentity &id, const StoredIns
     if (!reg.ok()) return;
 
     std::u16string leaf = make_asm_ref_subkey(id);
+    if (leaf.empty()) return;
+    std::u16string rkey = make_ref_subkey_name(ref);
+    if (rkey.empty()) return;
     std::u16string subkey = std::u16string(FUSION_REFS_ROOT) + u"\\" + leaf;
     HANDLE hkey = nullptr;
     if (reg.open(FUSION_HKLM, (const WCHAR *)subkey.c_str(), 0, FUSION_KEY_ALL, &hkey) != 0)
         return;
 
-    std::u16string vname = make_ref_val_name(ref);
-    if (reg.del_val(hkey, (const WCHAR *)vname.c_str()) == 0)
+    if (reg.del_key_ex(hkey, (const WCHAR *)rkey.c_str(), FUSION_KEY_WOW64, 0) == 0)
         erased = true;
 
     any_left = reg_hkey_has_any_refs(reg, hkey);
     reg.close(hkey);
 
     if (!any_left) {
+        /* Non-recursive RegDeleteKeyExW fails atomically with ERROR_ACCESS_DENIED if a
+         * concurrent process created a new r_* child subkey in the meantime. */
         HANDLE hroot = nullptr;
         if (reg.open(FUSION_HKLM, (const WCHAR *)FUSION_REFS_ROOT, 0, FUSION_KEY_ALL, &hroot) == 0) {
             reg.del_key_ex(hroot, (const WCHAR *)leaf.c_str(), FUSION_KEY_WOW64, 0);
@@ -992,8 +1032,10 @@ static void reg_delete_empty_subkey_locked(const AsmIdentity &id)
     if (!reg.ok()) return;
 
     std::u16string leaf = make_asm_ref_subkey(id);
+    if (leaf.empty()) return;
     HANDLE hroot = nullptr;
     if (reg.open(FUSION_HKLM, (const WCHAR *)FUSION_REFS_ROOT, 0, FUSION_KEY_ALL, &hroot) == 0) {
+        /* Safe cross-process: fails with ERROR_ACCESS_DENIED if any r_* child subkey exists. */
         reg.del_key_ex(hroot, (const WCHAR *)leaf.c_str(), FUSION_KEY_WOW64, 0);
         reg.close(hroot);
     }
@@ -2166,7 +2208,9 @@ static void reg_query_refs_matching_locked(const AssemblyNameImpl::Snapshot &flt
         id.culture = flt.culture;
         memcpy(id.pubkey_token, flt.pubkey_token, 8);
         id.pekind = flt.pekind;
-        std::u16string subkey = std::u16string(FUSION_REFS_ROOT) + u"\\" + make_asm_ref_subkey(id);
+        std::u16string leaf = make_asm_ref_subkey(id);
+        if (leaf.empty()) return;
+        std::u16string subkey = std::u16string(FUSION_REFS_ROOT) + u"\\" + leaf;
         HANDLE hkey = nullptr;
         if (reg.open(FUSION_HKLM, (const WCHAR *)subkey.c_str(), 0, FUSION_KEY_READ, &hkey) == 0) {
             reg_load_refs_from_hkey(reg, hkey, out);
@@ -2184,7 +2228,8 @@ static void reg_query_refs_matching_locked(const AssemblyNameImpl::Snapshot &flt
         DWORD klen = 128;
         LONG r = reg.enum_key(hroot, i, kname, &klen, nullptr, nullptr, nullptr, nullptr);
         if (r == 259 /* ERROR_NO_MORE_ITEMS */) break;
-        if (r != 0) continue;
+        if (r == 234 /* ERROR_MORE_DATA */) continue;
+        if (r != 0) break;
 
         HANDLE hsub = nullptr;
         if (reg.open(hroot, kname, 0, FUSION_KEY_READ, &hsub) != 0) continue;
@@ -3384,13 +3429,15 @@ public:
                 return E_FAIL;
             }
             if (dwFlags == 0) {
-                if (has_ref) reg_add_install_ref_locked(asm_id, ref);
+                HRESULT ref_hr = S_OK;
+                if (has_ref && !reg_add_install_ref_locked(asm_id, ref))
+                    ref_hr = E_FAIL;
                 close(ver_dir_fd);
                 close(asm_dir_fd);
                 close(gac_root_fd);
                 close(main_src_fd);
                 pthread_mutex_unlock(&g_fusion_lock);
-                return S_OK;
+                return ref_hr;
             }
         }
 
@@ -3445,7 +3492,16 @@ public:
             if (src_dir_fd < 0) {
                 fail_hr = HR_FILE_NOT_FOUND;
             } else {
+                auto lower_ascii = [](const std::string &s) {
+                    std::string r = s;
+                    for (char &c : r) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+                    return r;
+                };
+                std::unordered_set<std::string> seen_targets;
+                seen_targets.insert(lower_ascii(main_target));
                 for (size_t i = 0; hr_ok(fail_hr) && i < meta.external_files.size(); i++) {
+                    if (!seen_targets.insert(lower_ascii(meta.external_files[i])).second)
+                        continue;
                     std::string actual_ext;
                     if (!find_entry_ci(src_dir_fd, meta.external_files[i], actual_ext)) {
                         fail_hr = HR_FILE_NOT_FOUND;
@@ -3502,8 +3558,15 @@ public:
             return fail_hr;
         }
 
-        if (has_ref)
-            reg_add_install_ref_locked(asm_id, ref);
+        if (has_ref && !reg_add_install_ref_locked(asm_id, ref)) {
+            if (created_ver_dir) {
+                for (size_t i = 0; i < staged.size(); i++)
+                    unlinkat(ver_dir_fd, staged[i].final_name.c_str(), 0);
+            }
+            cleanup_dirs();
+            pthread_mutex_unlock(&g_fusion_lock);
+            return E_FAIL;
+        }
 
         close(ver_dir_fd);
         close(asm_dir_fd);
@@ -3643,9 +3706,12 @@ static WINAPI HRESULT tt_CompareAssemblyIdentity(const WCHAR *pwzAssemblyIdentit
     TT_TRACE("fusion: CompareAssemblyIdentity(%p, %d, %p, %d, %p, %p)\n",
              pwzAssemblyIdentity1, fUnified1, pwzAssemblyIdentity2, fUnified2, pfEquivalent, pResult);
     if (!pfEquivalent || !tt_mem_writable(pfEquivalent, sizeof(BOOL))) return E_INVALIDARG;
-    if (!pResult || !tt_mem_writable(pResult, sizeof(DWORD))) return E_INVALIDARG;
+    if (pResult && !tt_mem_writable(pResult, sizeof(DWORD))) return E_INVALIDARG;
+    auto set_result = [&](DWORD r) {
+        if (pResult) wr_u32(pResult, r);
+    };
     wr_u32(pfEquivalent, 0);
-    wr_u32(pResult, ACR_Unknown_);
+    set_result(ACR_Unknown_);
 
     std::u16string s1, s2;
     if (!pwzAssemblyIdentity1 || !read_wstr_safe(pwzAssemblyIdentity1, s1) || s1.empty()) return E_INVALIDARG;
@@ -3662,15 +3728,15 @@ static WINAPI HRESULT tt_CompareAssemblyIdentity(const WCHAR *pwzAssemblyIdentit
     bool partial = !(full1 && full2);
 
     if (u16_icmp(a1.name_, a2.name_) != 0) {
-        wr_u32(pResult, ACR_NonEquivalent_);
+        set_result(ACR_NonEquivalent_);
         return S_OK;
     }
     if (a1.has_culture_ && a2.has_culture_ && u16_icmp(a1.culture_, a2.culture_) != 0) {
-        wr_u32(pResult, ACR_NonEquivalent_);
+        set_result(ACR_NonEquivalent_);
         return S_OK;
     }
     if (a1.pekind_ != peNone_ && a2.pekind_ != peNone_ && a1.pekind_ != a2.pekind_) {
-        wr_u32(pResult, ACR_NonEquivalent_);
+        set_result(ACR_NonEquivalent_);
         return S_OK;
     }
 
@@ -3678,39 +3744,40 @@ static WINAPI HRESULT tt_CompareAssemblyIdentity(const WCHAR *pwzAssemblyIdentit
     bool strong2 = a2.has_pubkey_token_;
     if (strong1 && strong2) {
         if (memcmp(a1.pubkey_token_, a2.pubkey_token_, 8) != 0) {
-            wr_u32(pResult, ACR_NonEquivalent_);
+            set_result(ACR_NonEquivalent_);
             return S_OK;
         }
     } else if ((strong1 && a2.null_pubkey_token_) || (strong2 && a1.null_pubkey_token_) ||
                (!partial && strong1 != strong2)) {
-        wr_u32(pResult, ACR_NonEquivalent_);
+        set_result(ACR_NonEquivalent_);
         return S_OK;
     }
 
     bool weak = !strong1 && !strong2;
     if (weak) {
         wr_u32(pfEquivalent, 1);
-        wr_u32(pResult, partial ? ACR_EquivalentPartialWeakNamed_ : ACR_EquivalentWeakNamed_);
+        set_result(partial ? ACR_EquivalentPartialWeakNamed_ : ACR_EquivalentWeakNamed_);
         return S_OK;
     }
 
-    bool ver_match = true;
+    int ver_cmp = 0;
     for (int i = 0; i < 4; i++) {
         uint8_t bit = (uint8_t)(1u << i);
         if ((a1.ver_mask_ & bit) && (a2.ver_mask_ & bit) && a1.version_[i] != a2.version_[i]) {
-            ver_match = false;
+            ver_cmp = (a1.version_[i] < a2.version_[i]) ? -1 : 1;
             break;
         }
     }
-    if (ver_match) {
+    if (ver_cmp == 0) {
         wr_u32(pfEquivalent, 1);
-        wr_u32(pResult, partial ? ACR_EquivalentPartialMatch_ : ACR_EquivalentFullMatch_);
-    } else if (fUnified1 || fUnified2) {
+        set_result(partial ? ACR_EquivalentPartialMatch_ : ACR_EquivalentFullMatch_);
+    } else if ((ver_cmp > 0 && fUnified1) || (ver_cmp < 0 && fUnified2)) {
+        /* fUnified1 unifies versions <= ver1; fUnified2 unifies versions <= ver2. */
         wr_u32(pfEquivalent, 1);
-        wr_u32(pResult, partial ? ACR_EquivalentPartialUnified_ : ACR_EquivalentUnified_);
+        set_result(partial ? ACR_EquivalentPartialUnified_ : ACR_EquivalentUnified_);
     } else {
         wr_u32(pfEquivalent, 0);
-        wr_u32(pResult, partial ? ACR_NonEquivalentPartialVersion_ : ACR_NonEquivalentVersion_);
+        set_result(partial ? ACR_NonEquivalentPartialVersion_ : ACR_NonEquivalentVersion_);
     }
     return S_OK;
 }
