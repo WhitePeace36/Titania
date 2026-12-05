@@ -129,7 +129,7 @@ bool decode_png(const BYTE *data, size_t size, icon_obj *o)
     img.version = PNG_IMAGE_VERSION;
     if (!png_image_begin_read_from_memory(&img, data, size)) return false;
     img.format = PNG_FORMAT_BGRA;                            /* little-endian 0xAARRGGBB */
-    if (img.width > 1024 || img.height > 1024) { png_image_free(&img); return false; }
+    if (!img.width || !img.height || img.width > 1024 || img.height > 1024) { png_image_free(&img); return false; }
     o->w = (int)img.width; o->h = (int)img.height;
     o->argb.assign((size_t)o->w * o->h, 0);
     if (!png_image_finish_read(&img, nullptr, o->argb.data(), 0, nullptr)) { png_image_free(&img); return false; }
@@ -266,16 +266,16 @@ bool decode_image(const BYTE *data, size_t size, icon_obj *o)
 /* bilinear-free nearest scaling (icons are scaled rarely, and nearest keeps pixel art crisp) */
 void scale_icon(icon_obj *o, int w, int h)
 {
-    if (w <= 0 || h <= 0 || (w == o->w && h == o->h) || !o->w || !o->h) return;
+    if (w <= 0 || h <= 0 || w > 1024 || h > 1024 || (w == o->w && h == o->h) || !o->w || !o->h) return;
     std::vector<uint32_t> a((size_t)w * h); std::vector<uint8_t> m((size_t)w * h), x;
     if (!o->xor_mono.empty()) x.resize((size_t)w * h);
     for (int y = 0; y < h; y++)
         for (int xx = 0; xx < w; xx++) {
-            size_t s = (size_t)(y * o->h / h) * o->w + (size_t)(xx * o->w / w), d = (size_t)y * w + xx;
+            size_t s = (size_t)((int64_t)y * o->h / h) * (size_t)o->w + (size_t)((int64_t)xx * o->w / w), d = (size_t)y * (size_t)w + (size_t)xx;
             a[d] = o->argb[s]; m[d] = o->and_mask[s];
             if (!x.empty()) x[d] = o->xor_mono[s];
         }
-    o->hx = o->hx * w / o->w; o->hy = o->hy * h / o->h;
+    o->hx = (int)((int64_t)o->hx * w / o->w); o->hy = (int)((int64_t)o->hy * h / o->h);
     o->w = w; o->h = h;
     o->argb.swap(a); o->and_mask.swap(m); o->xor_mono.swap(x);
 }
@@ -283,14 +283,15 @@ void scale_icon(icon_obj *o, int w, int h)
 /* the best entry: closest size (larger wins ties), then the deepest colour up to 32 bpp */
 template <class E> int pick_entry(const E *e, int n, int cx, int cy, bool cursor, bool mono)
 {
-    int best = -1; long best_score = 0;
+    int best = -1; int64_t best_score = 0;
     for (int i = 0; i < n; i++) {
         int w, h, bpp;
         if constexpr (sizeof(E) == sizeof(grpcursorentry)) { w = e[i].w; h = e[i].h / 2; bpp = e[i].bpp; }
         else { w = e[i].w ? e[i].w : 256; h = e[i].h ? e[i].h : 256; bpp = e[i].bpp ? e[i].bpp : (e[i].colors == 2 ? 1 : e[i].colors == 16 ? 4 : 8); }
         (void)cursor;
-        long dist = labs((long)w - cx) + labs((long)h - cy);
-        long score = dist * 1000 + (w < cx ? 500 : 0) + (mono ? (bpp == 1 ? 0 : 100) : (32 - (bpp > 32 ? 32 : bpp)));
+        int64_t dw = (int64_t)w - (int64_t)cx, dh = (int64_t)h - (int64_t)cy;
+        int64_t dist = (dw < 0 ? -dw : dw) + (dh < 0 ? -dh : dh);
+        int64_t score = dist * 1000 + (w < cx ? 500 : 0) + (mono ? (bpp == 1 ? 0 : 100) : (32 - (bpp > 32 ? 32 : bpp)));
         if (best < 0 || score < best_score) { best = i; best_score = score; }
     }
     return best;
@@ -413,7 +414,10 @@ bool ani_parse(const BYTE *d, size_t n, ani_info *a)
         else if (!memcmp(d + p, "LIST", 4) && len >= 4 && end - body >= 4 && !memcmp(d + body, "fram", 4)) {
             for (uint64_t q = body + 4; q + 8 <= end;) {
                 DWORD l2 = rd32(d + q + 4);
-                if (!memcmp(d + q, "icon", 4) && q + 8 + (uint64_t)l2 <= end) a->frames.push_back({ d + q + 8, (size_t)l2 });
+                if (!memcmp(d + q, "icon", 4) && q + 8 + (uint64_t)l2 <= end) {
+                    if (a->frames.size() >= 1024) return false;
+                    a->frames.push_back({ d + q + 8, (size_t)l2 });
+                }
                 q += 8 + (uint64_t)l2 + (l2 & 1);
             }
         }
@@ -421,7 +425,7 @@ bool ani_parse(const BYTE *d, size_t n, ani_info *a)
     }
     return !a->frames.empty();
 }
-HICON from_file_data(const BYTE *d, size_t n, bool icon, int cx, int cy, UINT flags);
+HICON from_ico_data(const BYTE *d, size_t n, bool icon, int cx, int cy, UINT flags);
 /* a frame's temporary handle: the object goes, its copy stays in the animation */
 void drop_temp(HICON h)
 {
@@ -442,7 +446,8 @@ HICON from_ani(const ani_info &a, bool icon, int cx, int cy, UINT flags)
     icon_obj *o = new icon_obj();
     for (auto &f : a.frames) {
         if (a.flags & 1 /* AF_ICON */) {
-            HICON h = from_file_data(f.first, f.second, icon, cx, cy, flags);
+            /* AF_ICON frames are embedded .ico/.cur images only (never recursive RIFF ACON animations). */
+            HICON h = from_ico_data(f.first, f.second, icon, cx, cy, flags);
             {
                 icon_ref fo = get_icon(h);
                 if (!fo) { delete o; return nullptr; }
@@ -467,14 +472,18 @@ HICON from_ani(const ani_info &a, bool icon, int cx, int cy, UINT flags)
      * many steps as there is data for (bug: anih's 0x7FFFFFFF steps allocated 2^31 entries) */
     int most = (int)(a.seq.size() > a.frames.size() ? a.seq.size() : a.frames.size());
     if (a.rate.size() > (size_t)most) most = (int)a.rate.size();
+    if (most > 4096) most = 4096;
     if (steps > most) steps = most;
     for (int i = 0; i < steps; i++) {
         int f = i < (int)a.seq.size() ? a.seq[(size_t)i] : i;
         if (f < 0 || f >= (int)o->frames.size()) f = 0;
         int j = i < (int)a.rate.size() ? a.rate[(size_t)i] : a.disp;
+        int jiffies = j > 0 ? j : 1;
+        int64_t ms = (int64_t)jiffies * 1000 / 60;
+        if (ms > 60000) ms = 60000;
         o->seq.push_back(f);
-        o->rate_ms.push_back((j > 0 ? j : 1) * 1000 / 60);
-        o->rate_jiffies.push_back(j > 0 ? j : 1);
+        o->rate_ms.push_back((int)ms);
+        o->rate_jiffies.push_back(jiffies);
     }
     icon_obj &first = o->frames[(size_t)o->seq[0]];
     o->w = first.w; o->h = first.h; o->hx = first.hx; o->hy = first.hy; o->is_icon = first.is_icon;
@@ -487,11 +496,9 @@ HICON from_ani_data(const BYTE *d, size_t n, bool icon, int cx, int cy, UINT fla
     if (!ani_parse(d, n, &ani)) { tt_set_last_error(ERROR_INVALID_DATA_); return nullptr; }
     return from_ani(ani, icon, cx, cy, flags);
 }
-/* an .ico/.cur file image: pick an entry, decode it */
-HICON from_file_data(const BYTE *d, size_t n, bool icon, int cx, int cy, UINT flags)
+/* an .ico/.cur file image (non-animated): pick an entry, decode it */
+HICON from_ico_data(const BYTE *d, size_t n, bool icon, int cx, int cy, UINT flags)
 {
-    ani_info ani;
-    if (ani_parse(d, n, &ani)) return from_ani(ani, icon, cx, cy, flags);
     if (n < sizeof(icondir)) { tt_set_last_error(ERROR_INVALID_DATA_); return nullptr; }
     const icondir *dir = (const icondir *)d;
     if (dir->reserved || (dir->type != 1 && dir->type != 2) || !dir->count || sizeof(icondir) + dir->count * sizeof(icondirentry) > n) {
@@ -508,6 +515,13 @@ HICON from_file_data(const BYTE *d, size_t n, bool icon, int cx, int cy, UINT fl
     else { o->hx = o->w / 2; o->hy = o->h / 2; }
     if (cx || cy || (flags & LR_DEFAULTSIZE)) scale_icon(o, cx ? cx : wcx, cy ? cy : wcy);
     return add_icon(o);
+}
+/* an .ico/.cur/.ani file image: try RIFF ACON once, else decode .ico/.cur */
+HICON from_file_data(const BYTE *d, size_t n, bool icon, int cx, int cy, UINT flags)
+{
+    ani_info ani;
+    if (ani_parse(d, n, &ani)) return from_ani(ani, icon, cx, cy, flags);
+    return from_ico_data(d, n, icon, cx, cy, flags);
 }
 } // namespace
 
@@ -626,7 +640,7 @@ static WINAPI HICON tt_CreateIconIndirect(ICONINFO_ *ii)
     o->is_icon = ii->fIcon;
     int w = mw, h = ii->hbmColor ? mh : mh / 2;
     if (ii->hbmColor) { w = cw; h = ch; }
-    if (w <= 0 || h <= 0) {
+    if (mw <= 0 || mh <= 0 || mw > 1024 || mh > 2048 || w <= 0 || h <= 0 || w > 1024 || h > 1024) {
         delete o;
         if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconIndirect", nullptr, ii->fIcon != 0, w, h, (int)ii->xHotspot, (int)ii->yHotspot, "bad-dim");
         tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr;
@@ -783,11 +797,12 @@ namespace {
 /* a 32-bit DIB section with the given pixels (top-down) */
 HBITMAP make_dib(int w, int h, const uint32_t *px, void **bits_out)
 {
+    if (w <= 0 || h <= 0 || w > 1024 || h > 1024) { if (bits_out) *bits_out = nullptr; return nullptr; }
     typedef HBITMAP (WINAPI *cds_t)(HDC, const void *, UINT, void **, HANDLE, DWORD);
     BMI_ bi = {}; bi.biSize = 40; bi.biWidth = w; bi.biHeight = -h; bi.biPlanes = 1; bi.biBitCount = 32;
     void *bits = nullptr;
     HBITMAP b = api<cds_t>("gdi32", "CreateDIBSection")(nullptr, &bi, 0, &bits, nullptr, 0);
-    if (b && bits && px) memcpy(bits, px, (size_t)w * h * 4);
+    if (b && bits && px) memcpy(bits, px, (size_t)w * (size_t)h * 4);
     if (bits_out) *bits_out = bits;
     return b;
 }
@@ -868,11 +883,14 @@ static WINAPI BOOL tt_DrawIconEx(HDC dc, int x, int y, HICON h, int cx, int cy, 
         return FALSE;
     }
     if (!dc) { tt_set_last_error(6 /* ERROR_INVALID_HANDLE */); return FALSE; }
+    if (cx < 0 || cy < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     if (!cx) cx = (flags & DI_DEFAULTSIZE) ? metric(o->is_icon ? 11 : 13) : o->w;
     if (!cy) cy = (flags & DI_DEFAULTSIZE) ? metric(o->is_icon ? 12 : 14) : o->h;
+    if (cx <= 0 || cy <= 0 || cx > 1024 || cy > 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     if (!(flags & DI_NORMAL)) return FALSE;
     icon_obj s = *o;
     scale_icon(&s, cx, cy);
+    cx = s.w; cy = s.h;
     typedef HDC (WINAPI *ccdc_t)(HDC);
     typedef HGDIOBJ (WINAPI *sel_t)(HDC, HGDIOBJ);
     typedef BOOL (WINAPI *blt_t)(HDC, int, int, int, int, HDC, int, int, DWORD);
