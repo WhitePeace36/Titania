@@ -158,7 +158,8 @@ static WINAPI NTSTATUS tt_NtOpenThread(HANDLE *out, DWORD access, const OA *oa, 
 }
 static WINAPI NTSTATUS tt_NtSuspendThread(HANDLE h, ULONG *prev)
 {
-    if (prev && !tt_mem_writable(prev, sizeof(ULONG))) return ST_ACCESS_VIOLATION;
+    NTSTATUS pst = 0;
+    if (prev && !tt_probe_write_range(prev, sizeof(ULONG), &pst)) return pst;
     tt::Ref r;
     if (NTSTATUS st = thread_ref(h, r)) return st;
     if (!tt_process_access_ok(h, 0x2 /* THREAD_SUSPEND_RESUME */)) {

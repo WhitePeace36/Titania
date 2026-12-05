@@ -940,13 +940,14 @@ static WINAPI LONG tt_NtSetIoCompletion(HANDLE h, ULONG_PTR key, void *ctx, LONG
 }
 static WINAPI LONG tt_NtRemoveIoCompletion(HANDLE h, ULONG_PTR *key, void **ctx, IOSB_ *io, LONGLONG *timeout)
 {
-    if ((key && !tt_mem_writable(key, sizeof *key)) ||
-        (ctx && !tt_mem_writable(ctx, sizeof *ctx)) ||
-        (io && !tt_mem_writable(io, sizeof *io)))
-        return (LONG)0xC0000005;
+    NTSTATUS st = 0;
+    if ((key && !tt_probe_write_range(key, sizeof *key, &st)) ||
+        (ctx && !tt_probe_write_range(ctx, sizeof *ctx, &st)) ||
+        (io && !tt_probe_write_range(io, sizeof *io, &st)))
+        return (LONG)st;
     DWORD ms = INFINITE;
     if (timeout) {
-        int64_t tv = 0; NTSTATUS st = 0;
+        int64_t tv = 0;
         if (!tt_probe_read_i64(timeout, &tv, &st)) return (LONG)st;
         ms = tt_nt_timeout_val_ms(tv);
     }
@@ -965,13 +966,14 @@ struct FIOCI_ { ULONG_PTR CompletionKey; ULONG_PTR CompletionValue; IOSB_ IoStat
 static WINAPI LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULONG count, ULONG *written, LONGLONG *timeout, BOOLEAN alertable)
 {
     if (!count) return (LONG)0xC000000D;
-    if (!info || !written || (size_t)count > (~(size_t)0) / sizeof(FIOCI_) ||
-        !tt_mem_writable(info, (size_t)count * sizeof(FIOCI_)) ||
-        !tt_mem_writable(written, sizeof *written))
-        return (LONG)0xC0000005;
+    NTSTATUS st = 0;
+    if (!info || !written || (size_t)count > (~(size_t)0) / sizeof(FIOCI_)) return (LONG)0xC0000005;
+    if (!tt_probe_write_range(info, (size_t)count * sizeof(FIOCI_), &st) ||
+        !tt_probe_write_range(written, sizeof *written, &st))
+        return (LONG)st;
     DWORD ms = INFINITE;
     if (timeout) {
-        int64_t tv = 0; NTSTATUS st = 0;
+        int64_t tv = 0;
         if (!tt_probe_read_i64(timeout, &tv, &st)) return (LONG)st;
         ms = tt_nt_timeout_val_ms(tv);
     }

@@ -1151,6 +1151,59 @@ static int clr_exe_main(const uint8_t *base, size_t size, uint32_t cor_rva)
     return cor_exe_main();
 }
 
+#ifdef __x86_64__
+/* TITANIA_DEBUG>=1: capture guest thread stacks when killed externally with SIGTERM (e.g. Steam Stop).
+ * Installed only after tt_seh_init() registers SIG_STACKDUMP so SIGTERM can never trigger default SIG_STACKDUMP.
+ * The signal handler uses SA_ONSTACK and only flips an atomic flag + futex wake (100% async-signal-safe);
+ * SA_RESETHAND ensures a second SIGTERM terminates immediately with default disposition. */
+static void sigterm_debug_init(void)
+{
+    if (tt_debug < 1) return;
+    static uint32_t sigterm_seen;
+    struct sigaction prev_term = {};
+    if (sigaction(SIGTERM, NULL, &prev_term) || prev_term.sa_handler != SIG_DFL) return;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    long min_stk = sysconf(_SC_THREAD_STACK_MIN);
+    size_t stk_sz = (min_stk > 0 && (size_t)min_stk > (128u << 10)) ? (size_t)min_stk : (128u << 10);
+    pthread_attr_setstacksize(&attr, stk_sz);
+    pthread_t sth;
+    int rc = pthread_create(&sth, &attr, [](void *) -> void * {
+        while (!__atomic_load_n(&sigterm_seen, __ATOMIC_ACQUIRE))
+            tt_futex_wait(&sigterm_seen, 0, NULL);
+        extern void tt_dump_thread_stacks(void);
+        tt_log("SIGTERM: thread stacks\n");
+        tt_dump_thread_stacks();
+        struct timespec ts = { 0, 200000000 };   /* let SIG_STACKDUMP handlers flush to stderr */
+        nanosleep(&ts, NULL);
+        struct sigaction dfl = {};
+        dfl.sa_handler = SIG_DFL;
+        sigemptyset(&dfl.sa_mask);
+        sigaction(SIGTERM, &dfl, NULL);
+        sigset_t unb; sigemptyset(&unb); sigaddset(&unb, SIGTERM);
+        sigprocmask(SIG_UNBLOCK, &unb, NULL);
+        raise(SIGTERM);
+        _exit(128 + SIGTERM);
+    }, NULL);
+    pthread_attr_destroy(&attr);
+    if (!rc) {
+        struct sigaction sa = {};
+        sa.sa_handler = [](int) {
+            int e = errno;
+            if (!__atomic_exchange_n(&sigterm_seen, 1, __ATOMIC_ACQ_REL))
+                tt_futex_wake(&sigterm_seen, 1);
+            errno = e;
+        };
+        sa.sa_flags = SA_RESTART | SA_RESETHAND | SA_ONSTACK;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGTERM, &sa, NULL);
+    }
+}
+#else
+static void sigterm_debug_init(void) {}
+#endif
+
 static void *win_main_thread(void *p)
 {
     (void)p;
@@ -1162,6 +1215,7 @@ static void *win_main_thread(void *p)
     process_params_fill();   /* before the parent learns our PEB (tt_load_exe publishes it): ProcessParameters complete then */
     tt_spawn_main_started(t->tid, t->teb);   /* CreateProcess in the parent waits for the id */
     tt_seh_init();
+    sigterm_debug_init();
     /* about 2 ms in a small prefix, 4-6 ms with a 2 MB system.reg, nearly all of it the registry's load, which a
      * program that touches the registry pays anyway (review 77-78 F7: hello.exe +2.0 / +5.7 ms, a registry
      * user +0.5 / +0.4 ms) */
@@ -1692,46 +1746,6 @@ int main(int argc, char **argv)
             tt_log("TITANIA_ABORT_AFTER: aborting\n");
             signal(SIGABRT, SIG_DFL); abort();
         }, NULL);
-    }
-    /* TITANIA_DEBUG>=1: capture guest thread stacks when killed externally with SIGTERM (e.g. Steam Stop).
-     * The signal handler itself only flips an atomic flag and wakes a dedicated watcher thread via futex
-     * (100% async-signal-safe; no mutex/malloc/logging in the handler), and SA_RESETHAND ensures a second
-     * SIGTERM terminates immediately with default disposition. */
-    if (tt_debug >= 1) {
-        static uint32_t sigterm_seen;
-        struct sigaction prev_term = {};
-        if (!sigaction(SIGTERM, NULL, &prev_term) && prev_term.sa_handler == SIG_DFL) {
-            pthread_t sth;
-            if (!pthread_create(&sth, NULL, [](void *) -> void * {
-                while (!__atomic_load_n(&sigterm_seen, __ATOMIC_ACQUIRE))
-                    tt_futex_wait(&sigterm_seen, 0, NULL);
-                extern void tt_dump_thread_stacks(void);
-                tt_log("SIGTERM: thread stacks\n");
-                tt_dump_thread_stacks();
-                struct timespec ts = { 0, 200000000 };   /* let SIG_STACKDUMP handlers flush to stderr */
-                nanosleep(&ts, NULL);
-                struct sigaction dfl = {};
-                dfl.sa_handler = SIG_DFL;
-                sigemptyset(&dfl.sa_mask);
-                sigaction(SIGTERM, &dfl, NULL);
-                sigset_t unb; sigemptyset(&unb); sigaddset(&unb, SIGTERM);
-                sigprocmask(SIG_UNBLOCK, &unb, NULL);
-                raise(SIGTERM);
-                _exit(128 + SIGTERM);
-            }, NULL)) {
-                pthread_detach(sth);
-                struct sigaction sa = {};
-                sa.sa_handler = [](int) {
-                    int e = errno;
-                    if (!__atomic_exchange_n(&sigterm_seen, 1, __ATOMIC_ACQ_REL))
-                        tt_futex_wake(&sigterm_seen, 1);
-                    errno = e;
-                };
-                sa.sa_flags = SA_RESTART | SA_RESETHAND;
-                sigemptyset(&sa.sa_mask);
-                sigaction(SIGTERM, &sa, NULL);
-            }
-        }
     }
     /* other processes of this user may read our memory (ReadProcessMemory: crash reporters,
      * debuggers, anti-cheat-free tools), as same-user processes can on Windows; under Yama

@@ -113,7 +113,7 @@ NTSTATUS_ nt_to_win32(const OBJECT_ATTRIBUTES_ *oa, std::u16string &out)
     }
     /* NT object namespace resolution: \??\, \DosDevices\, \GLOBAL??\ (including the \GLOBAL??\GLOBALROOT -> \
      * symlink), \SystemRoot -> C:\windows, and \Device\HarddiskVolumeN -> <drive>:\... */
-    bool had_nt_prefix = false;
+    bool had_nt_prefix = false, resolved = false;
     for (int depth = 0; depth < 8; depth++) {
         bool stripped_dos = false;
         if (istarts(n, "\\??\\")) { n = n.substr(4); stripped_dos = true; }
@@ -125,11 +125,13 @@ NTSTATUS_ nt_to_win32(const OBJECT_ATTRIBUTES_ *oa, std::u16string &out)
                 n = n.substr(10);   /* keep the leading '\' so the loop resolves the NT-root target */
                 continue;
             }
+            resolved = true;
             break;
         }
         if (istarts(n, "\\SystemRoot") && (n.size() == 11 || n[11] == u'\\')) {
             n = u"C:\\windows" + n.substr(11);
             had_nt_prefix = true;
+            resolved = true;
             break;
         }
         if (istarts(n, "\\Device\\HarddiskVolume")) {
@@ -155,6 +157,7 @@ NTSTATUS_ nt_to_win32(const OBJECT_ATTRIBUTES_ *oa, std::u16string &out)
                         }
                         n = std::u16string(1, (char16_t)letter) + u":" + n.substr(end);
                         had_nt_prefix = true;
+                        resolved = true;
                         break;
                     }
                 }
@@ -162,8 +165,10 @@ NTSTATUS_ nt_to_win32(const OBJECT_ATTRIBUTES_ *oa, std::u16string &out)
             return ST_OBJECT_PATH_NOT_FOUND;
         }
         if (istarts(n, "\\Device\\")) return ST_OBJECT_PATH_NOT_FOUND;   /* device objects (\Device\Afd ...) are not files here */
+        resolved = true;
         break;
     }
+    if (!resolved) return ST_OBJECT_PATH_NOT_FOUND;
     if (istarts(n, "UNC\\")) n = u"\\\\" + n.substr(4);
     /* "\??\PhysicalDrive0", "\??\C:": the devices themselves, as "\\.\PhysicalDrive0" (diskdev.cpp) */
     else if (had_nt_prefix && (istarts(n, "PhysicalDrive") || (n.size() == 2 && n[1] == u':'))) n = u"\\\\.\\" + n;
@@ -1465,7 +1470,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf
         if (!need(sizeof(void *))) return ST_INFO_LENGTH_MISMATCH;
         void *sa = (void *)t->start;
         if (!sa) sa = (tt_main_module && tt_main_module->entry) ? tt_main_module->entry : tt_ntdll_rtl_user_thread_start();
-        *(void **)b = sa;
+        memcpy(b, &sa, sizeof sa);
         return ST_SUCCESS;
     }   /* ThreadQuerySetWin32StartAddress */
     case 17: { if (!need(1)) return ST_INFO_LENGTH_MISMATCH; b[0] = t->dbg_hidden; return ST_SUCCESS; }           /* ThreadHideFromDebugger */
@@ -1872,7 +1877,8 @@ static __attribute__((noinline)) DWORD timeout_abs_ms(int64_t v)
 }
 static inline DWORD timeout_val_ms(int64_t v)
 {
-    if (v >= 0) return timeout_abs_ms(v);
+    if (v == 0) return 0;
+    if (v > 0) return timeout_abs_ms(v);
     uint64_t d = 0 - (uint64_t)v;   /* unsigned: INT64_MIN ("forever") has no positive counterpart */
     /* bug: the millisecond count was cut to 32 bits, so a very long timeout became some short one */
     uint64_t ms = (d + 9999) / 10000;

@@ -1082,7 +1082,7 @@ static WINAPI NTSTATUS tt_NtSetTimer(HANDLE h, const LONGLONG *due, void *apc, v
 {
     int64_t due_val = 0; NTSTATUS st = 0;
     if (!tt_probe_read_i64(due, &due_val, &st)) return st;
-    if (prev && !tt_mem_writable(prev, sizeof(BOOLEAN))) return ST_ACCESS_VIOLATION;
+    if (prev && !tt_probe_write_range(prev, sizeof(BOOLEAN), &st)) return st;
     KeepLastError keep;
     tt::Ref r; st = typed(h, TT_OBJ_TIMER, r);
     if (st) return st;
