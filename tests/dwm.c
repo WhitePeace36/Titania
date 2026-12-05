@@ -231,20 +231,24 @@ static void test_open_hdc(void)
 
     HDC s = GetDC(NULL);
     memset(&o, 0, sizeof o); o.hDc = s;
-    CHECK(p_open_hdc(&o) == 0 && o.hAdapter == adapter && o.VidPnSourceId == source0 && o.AdapterLuid.LowPart == 0x54540001);
+    CHECK(p_open_hdc(&o) == 0 && o.hAdapter != 0 && o.hAdapter != adapter && o.VidPnSourceId == source0 && o.AdapterLuid.LowPart == 0x54540001);
+    CHECK(p_close(&o.hAdapter) == 0);
     ReleaseDC(NULL, s);
     HDC m = CreateCompatibleDC(NULL);
     memset(&o, 0, sizeof o); o.hDc = m;
-    CHECK(p_open_hdc(&o) == 0 && o.hAdapter == adapter && o.VidPnSourceId == source0);
+    CHECK(p_open_hdc(&o) == 0 && o.hAdapter != 0 && o.hAdapter != adapter && o.VidPnSourceId == source0);
+    CHECK(p_close(&o.hAdapter) == 0);
     DeleteDC(m);
     HDC d1 = CreateDCA("\\\\.\\DISPLAY1", NULL, NULL, NULL);
     memset(&o, 0, sizeof o); o.hDc = d1;
-    CHECK(d1 && p_open_hdc(&o) == 0 && o.VidPnSourceId == 0);
+    CHECK(d1 && p_open_hdc(&o) == 0 && o.hAdapter != 0 && o.VidPnSourceId == 0);
+    CHECK(p_close(&o.hAdapter) == 0);
     DeleteDC(d1);
     HWND w = CreateWindowA("static", "t", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
     HDC wd = GetDC(w);
     memset(&o, 0, sizeof o); o.hDc = wd;
-    CHECK(p_open_hdc(&o) == 0 && o.hAdapter == adapter && o.VidPnSourceId < (UINT)GetSystemMetrics(SM_CMONITORS));
+    CHECK(p_open_hdc(&o) == 0 && o.hAdapter != 0 && o.hAdapter != adapter && o.VidPnSourceId < (UINT)GetSystemMetrics(SM_CMONITORS));
+    CHECK(p_close(&o.hAdapter) == 0);
     ReleaseDC(w, wd);
     DestroyWindow(w);
 }

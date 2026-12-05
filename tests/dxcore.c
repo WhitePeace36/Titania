@@ -18,8 +18,10 @@ static int fails;
 
 #define ST_SUCCESS              ((LONG)0x00000000)
 #define ST_NOT_IMPLEMENTED      ((LONG)0xC0000002)
+#define ST_ACCESS_VIOLATION     ((LONG)0xC0000005)
 #define ST_INVALID_HANDLE       ((LONG)0xC0000008)
 #define ST_INVALID_PARAMETER    ((LONG)0xC000000D)
+#define ST_ACCESS_DENIED        ((LONG)0xC0000022)
 #define ST_BUFFER_TOO_SMALL     ((LONG)0xC0000023)
 #define ST_NOT_FOUND            ((LONG)0xC0000225)
 #define ST_OCCLUDED             ((LONG)0xC01E0006)
@@ -96,9 +98,11 @@ typedef struct { ULONG NumAdapters; KMT_ADAPTERINFO Adapters[16]; } KMT_ENUMADAP
 typedef struct { ULONG NumAdapters; KMT_ADAPTERINFO *pAdapters; } KMT_ENUMADAPTERS2;
 typedef struct { LUID AdapterLuid; UINT hAdapter; } KMT_OPENADAPTERFROMLUID;
 typedef struct { const WCHAR *pDeviceName; UINT hAdapter; LUID AdapterLuid; } KMT_OPENADAPTERFROMDEVICENAME;
+typedef struct { WCHAR DeviceName[32]; UINT hAdapter; LUID AdapterLuid; UINT VidPnSourceId; } KMT_OPENADAPTERFROMGDIDISPLAYNAME;
 typedef struct { UINT hAdapter; UINT Type; void *pPrivateDriverData; UINT PrivateDriverDataSize; } KMT_QUERYADAPTERINFO;
 typedef struct { UINT Version; WCHAR UmdFileName[MAX_PATH]; } KMT_UMDFILENAMEINFO;
-typedef struct { WCHAR UMOpenglICDFileName[MAX_PATH]; UINT Version; } KMT_OPENGLINFO;
+typedef struct { WCHAR UMOpenglICDFileName[MAX_PATH]; UINT Version; UINT Flags; } KMT_OPENGLINFO;
+typedef struct { UINT hAdapter; UINT VidPnSourceId; } KMT_CHECKVIDPNEXCLUSIVEOWNERSHIP;
 typedef struct { ULONGLONG DedicatedVideoMemorySize, DedicatedSystemMemorySize, SharedSystemMemorySize; } KMT_SEGMENTSIZEINFO;
 typedef struct { UINT BusNumber, DeviceNumber, FunctionNumber; } KMT_ADAPTERADDRESS;
 typedef struct { WCHAR AdapterString[MAX_PATH], BiosString[MAX_PATH], DacType[MAX_PATH], ChipType[MAX_PATH]; } KMT_ADAPTERREGISTRYINFO;
@@ -179,6 +183,19 @@ static void WINAPI dummy_notif_cb(uint32_t type, void *obj, void *ctx)
     (void)type; (void)obj; (void)ctx;
 }
 
+/* Fake non-DXCore COM object that falsely claims to implement any interface (M5 regression test) */
+typedef struct FakeComObj FakeComObj;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(FakeComObj *, const GUID *, void **);
+    ULONG   (WINAPI *AddRef)(FakeComObj *);
+    ULONG   (WINAPI *Release)(FakeComObj *);
+} FakeComVtbl;
+struct FakeComObj { const FakeComVtbl *lpVtbl; };
+static HRESULT WINAPI fake_qi(FakeComObj *self, const GUID *iid, void **out) { (void)iid; if (out) *out = self; return S_OK; }
+static ULONG WINAPI fake_addref(FakeComObj *self) { (void)self; return 2; }
+static ULONG WINAPI fake_release(FakeComObj *self) { (void)self; return 1; }
+static const FakeComVtbl fake_com_vtbl = { fake_qi, fake_addref, fake_release };
+
 static void test_d3dkmt(int multi, LUID *out_luid0, ULONGLONG *out_vram0, ULONGLONG *out_shared0, ULONGLONG *out_drvver0)
 {
     HMODULE g = LoadLibraryA("gdi32.dll");
@@ -190,6 +207,7 @@ static void test_d3dkmt(int multi, LUID *out_luid0, ULONGLONG *out_vram0, ULONGL
     kmt_fn pEnum2 = (kmt_fn)GetProcAddress(g, "D3DKMTEnumAdapters2");
     kmt_fn pOpenLuid = (kmt_fn)GetProcAddress(g, "D3DKMTOpenAdapterFromLuid");
     kmt_fn pOpenDev = (kmt_fn)GetProcAddress(g, "D3DKMTOpenAdapterFromDeviceName");
+    kmt_fn pOpenGdi = (kmt_fn)GetProcAddress(g, "D3DKMTOpenAdapterFromGdiDisplayName");
     kmt_fn pClose = (kmt_fn)GetProcAddress(g, "D3DKMTCloseAdapter");
     kmt_fn pQAI = (kmt_fn)GetProcAddress(g, "D3DKMTQueryAdapterInfo");
     kmt_fn pQVMI = (kmt_fn)GetProcAddress(g, "D3DKMTQueryVideoMemoryInfo");
@@ -199,8 +217,9 @@ static void test_d3dkmt(int multi, LUID *out_luid0, ULONGLONG *out_vram0, ULONGL
     kmt_fn pSetLimit = (kmt_fn)GetProcAddress(g, "D3DKMTSetQueuedLimit");
     kmt_fn pStats = (kmt_fn)GetProcAddress(g, "D3DKMTQueryStatistics");
     kmt_fn pSetOwner = (kmt_fn)GetProcAddress(g, "D3DKMTSetVidPnSourceOwner");
-    CHECK(pEnum && pEnum2 && pOpenLuid && pOpenDev && pClose && pQAI && pQVMI && pOccl && pCreateDev && pDestroyDev && pSetLimit && pStats && pSetOwner);
-    if (!pEnum || !pEnum2 || !pOpenLuid || !pOpenDev || !pClose || !pQAI || !pQVMI || !pOccl || !pCreateDev || !pDestroyDev || !pSetLimit || !pStats || !pSetOwner) return;
+    kmt_fn pCheckOwn = (kmt_fn)GetProcAddress(g, "D3DKMTCheckVidPnExclusiveOwnership");
+    CHECK(pEnum && pEnum2 && pOpenLuid && pOpenDev && pOpenGdi && pClose && pQAI && pQVMI && pOccl && pCreateDev && pDestroyDev && pSetLimit && pStats && pSetOwner && pCheckOwn);
+    if (!pEnum || !pEnum2 || !pOpenLuid || !pOpenDev || !pOpenGdi || !pClose || !pQAI || !pQVMI || !pOccl || !pCreateDev || !pDestroyDev || !pSetLimit || !pStats || !pSetOwner || !pCheckOwn) return;
 
     /* win32u NtGdiDdDDI* forwarders must resolve and work */
     kmt_fn pNtEnum = (kmt_fn)GetProcAddress(w32u, "NtGdiDdDDIEnumAdapters");
@@ -234,7 +253,7 @@ static void test_d3dkmt(int multi, LUID *out_luid0, ULONGLONG *out_vram0, ULONGL
     ea2.NumAdapters = 0;
     CHECK(pEnum2(&ea2) == ST_BUFFER_TOO_SMALL && ea2.NumAdapters == ea.NumAdapters);
     CHECK(pEnum2(&ea2) == ST_SUCCESS && ea2.NumAdapters == ea.NumAdapters);
-    CHECK(infos[0].hAdapter == ea.Adapters[0].hAdapter);
+    CHECK(infos[0].hAdapter != 0 && infos[0].hAdapter != ea.Adapters[0].hAdapter);
     CHECK(infos[0].AdapterLuid.LowPart == ea.Adapters[0].AdapterLuid.LowPart && infos[0].AdapterLuid.HighPart == 0);
     if (pNtEnum2) {
         KMT_ENUMADAPTERS2 ntea2 = { 0, NULL };
@@ -242,15 +261,24 @@ static void test_d3dkmt(int multi, LUID *out_luid0, ULONGLONG *out_vram0, ULONGL
     }
     *out_luid0 = infos[0].AdapterLuid;
 
-    /* D3DKMTOpenAdapterFromLuid */
+    /* D3DKMTOpenAdapterFromLuid (M1: each open allocates a distinct handle) */
     CHECK(pOpenLuid(NULL) == ST_INVALID_PARAMETER);
     KMT_OPENADAPTERFROMLUID ol = { { 0xdeadbeef, 0x1234 }, 0 };
     CHECK(pOpenLuid(&ol) == ST_NOT_FOUND);
     ol.AdapterLuid = infos[0].AdapterLuid;
-    CHECK(pOpenLuid(&ol) == ST_SUCCESS && ol.hAdapter == infos[0].hAdapter);
+    CHECK(pOpenLuid(&ol) == ST_SUCCESS && ol.hAdapter != 0 && ol.hAdapter != infos[0].hAdapter);
     UINT hAd = ol.hAdapter;
 
-    /* D3DKMTOpenAdapterFromDeviceName */
+    /* L5: case-insensitive D3DKMTOpenAdapterFromGdiDisplayName */
+    {
+        KMT_OPENADAPTERFROMGDIDISPLAYNAME og;
+        memset(&og, 0, sizeof og);
+        wcscpy(og.DeviceName, L"\\\\.\\display1");
+        CHECK(pOpenGdi(&og) == ST_SUCCESS && og.hAdapter != 0 && og.AdapterLuid.LowPart == 0x54540001u);
+        CHECK(pClose(&og.hAdapter) == ST_SUCCESS);
+    }
+
+    /* D3DKMTOpenAdapterFromDeviceName (M3 delimiter check + M1 handle cleanup) */
     CHECK(pOpenDev(NULL) == ST_INVALID_PARAMETER);
     KMT_OPENADAPTERFROMDEVICENAME od = { NULL, 0, { 0, 0 } };
     CHECK(pOpenDev(&od) == ST_INVALID_PARAMETER);
@@ -264,21 +292,30 @@ static void test_d3dkmt(int multi, LUID *out_luid0, ULONGLONG *out_vram0, ULONGL
     CHECK(pOpenDev(&od) == ST_INVALID_PARAMETER);
 
     od.pDeviceName = L"\\\\.\\DISPLAY1";
-    CHECK(pOpenDev(&od) == ST_SUCCESS && od.hAdapter == hAd && od.AdapterLuid.LowPart == 0x54540001u);
+    CHECK(pOpenDev(&od) == ST_SUCCESS && od.hAdapter != 0 && od.AdapterLuid.LowPart == 0x54540001u);
+    CHECK(pClose(&od.hAdapter) == ST_SUCCESS);
     od.pDeviceName = L"\\??\\DISPLAY#TTA1234#5&1234&0&UID1#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
-    CHECK(pOpenDev(&od) == ST_SUCCESS && od.hAdapter == hAd && od.AdapterLuid.LowPart == 0x54540001u);
+    CHECK(pOpenDev(&od) == ST_SUCCESS && od.hAdapter != 0 && od.AdapterLuid.LowPart == 0x54540001u);
+    CHECK(pClose(&od.hAdapter) == ST_SUCCESS);
     if (!multi) {
+        od.pDeviceName = L"\\\\?\\PCI#VEN_1234&DEV_1111BOGUS#3&0&0&10#{1ca05180-a699-450a-9a0c-de4fbe3ddd89}";
+        CHECK(pOpenDev(&od) == ST_INVALID_PARAMETER);
         od.pDeviceName = L"\\\\?\\PCI#VEN_1234&DEV_1111&SUBSYS_11001AF4&REV_02#3&0&0&10#{1ca05180-a699-450a-9a0c-de4fbe3ddd89}";
-        CHECK(pOpenDev(&od) == ST_SUCCESS && od.hAdapter == hAd && od.AdapterLuid.LowPart == 0x54540001u);
+        CHECK(pOpenDev(&od) == ST_SUCCESS && od.hAdapter != 0 && od.AdapterLuid.LowPart == 0x54540001u);
+        CHECK(pClose(&od.hAdapter) == ST_SUCCESS);
         /* Match real DisplayConfigGetDeviceInfo adapter path */
         DISPLAYCONFIG_ADAPTER_NAME an = { { DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, sizeof an, { 0x54540001, 0 }, ~0u } };
         if (DisplayConfigGetDeviceInfo(&an.header) == ERROR_SUCCESS && an.adapterDevicePath[0]) {
             od.pDeviceName = an.adapterDevicePath;
-            CHECK(pOpenDev(&od) == ST_SUCCESS && od.hAdapter == hAd);
+            CHECK(pOpenDev(&od) == ST_SUCCESS && od.hAdapter != 0 && od.AdapterLuid.LowPart == 0x54540001u);
+            CHECK(pClose(&od.hAdapter) == ST_SUCCESS);
         }
     } else {
+        od.pDeviceName = L"\\\\?\\PCI#VEN_1002&DEV_744CBOGUS";
+        CHECK(pOpenDev(&od) == ST_INVALID_PARAMETER);
         od.pDeviceName = L"\\\\?\\PCI#VEN_1002&DEV_744C#3&0&0&10#{1ca05180-a699-450a-9a0c-de4fbe3ddd89}";
-        CHECK(pOpenDev(&od) == ST_SUCCESS && od.hAdapter == infos[1].hAdapter && od.AdapterLuid.LowPart == 0x54540002u);
+        CHECK(pOpenDev(&od) == ST_SUCCESS && od.hAdapter != 0 && od.AdapterLuid.LowPart == 0x54540002u);
+        CHECK(pClose(&od.hAdapter) == ST_SUCCESS);
     }
 
     /* D3DKMTQueryAdapterInfo */
@@ -311,7 +348,13 @@ static void test_d3dkmt(int multi, LUID *out_luid0, ULONGLONG *out_vram0, ULONGL
     UINT atype = 0;
     qai.pPrivateDriverData = &atype; qai.PrivateDriverDataSize = sizeof atype;
     CHECK(pQAI(&qai) == ST_SUCCESS && (atype & 1u) && (atype & 2u) && !(atype & 4u) && (atype & (1u << 8)));
-    if (multi) CHECK((atype & (1u << 5)) != 0); /* adapter 0 is Intel iGPU */
+    CHECK((atype & (1u << 4)) == 0); /* L3: single dGPU or iGPU is never HybridDiscrete */
+    if (multi) {
+        CHECK((atype & (1u << 5)) != 0); /* adapter 0 is Intel iGPU */
+        UINT atype1 = 0;
+        KMT_QUERYADAPTERINFO qai1 = { infos[1].hAdapter, 15, &atype1, sizeof atype1 };
+        CHECK(pQAI(&qai1) == ST_SUCCESS && (atype1 & (1u << 4)) != 0); /* L3: AMD dGPU paired with Intel iGPU is HybridDiscrete */
+    }
 
     qai.Type = 30; /* PHYSICALADAPTERCOUNT */
     UINT pcount = 0;
@@ -358,10 +401,14 @@ static void test_d3dkmt(int multi, LUID *out_luid0, ULONGLONG *out_vram0, ULONGL
     umd.Version = 99;
     CHECK(pQAI(&qai) == ST_INVALID_PARAMETER);
 
-    qai.Type = 2; /* UMOPENGLINFO */
-    KMT_OPENGLINFO ogl = { { 0 }, 0 };
-    qai.pPrivateDriverData = &ogl; qai.PrivateDriverDataSize = sizeof ogl;
-    CHECK(pQAI(&qai) == ST_SUCCESS && !wcscmp(ogl.UMOpenglICDFileName, L"opengl32.dll") && ogl.Version == 5);
+    qai.Type = 2; /* UMOPENGLINFO (H2: 528 bytes including trailing ULONG Flags) */
+    KMT_OPENGLINFO ogl;
+    memset(&ogl, 0xCC, sizeof ogl);
+    CHECK(sizeof ogl == 528);
+    qai.pPrivateDriverData = &ogl; qai.PrivateDriverDataSize = 524;
+    CHECK(pQAI(&qai) == ST_INVALID_PARAMETER);
+    qai.PrivateDriverDataSize = sizeof ogl;
+    CHECK(pQAI(&qai) == ST_SUCCESS && !wcscmp(ogl.UMOpenglICDFileName, L"opengl32.dll") && ogl.Version == 5 && ogl.Flags == 0);
 
     qai.Type = 8; /* ADAPTERREGISTRYINFO */
     KMT_ADAPTERREGISTRYINFO *reg = (KMT_ADAPTERREGISTRYINFO *)calloc(1, sizeof *reg);
@@ -392,6 +439,23 @@ static void test_d3dkmt(int multi, LUID *out_luid0, ULONGLONG *out_vram0, ULONGL
     CHECK(pQVMI(&vmi) == ST_INVALID_PARAMETER);
     vmi.PhysicalAdapterIndex = 0; vmi.hProcess = (HANDLE)(ULONG_PTR)0xdeadbeef;
     CHECK(pQVMI(&vmi) == ST_INVALID_HANDLE);
+    /* M7: PROCESS_QUERY_LIMITED_INFORMATION allowed; SYNCHRONIZE-only denied */
+    {
+        HANDLE hLim = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+        HANDLE hSyn = OpenProcess(SYNCHRONIZE, FALSE, GetCurrentProcessId());
+        CHECK(hLim != NULL && hSyn != NULL);
+        if (hLim) {
+            vmi.hProcess = hLim;
+            CHECK(pQVMI(&vmi) == ST_SUCCESS && vmi.Budget == seg.DedicatedVideoMemorySize);
+            CloseHandle(hLim);
+        }
+        if (hSyn) {
+            vmi.hProcess = hSyn;
+            CHECK(pQVMI(&vmi) == ST_ACCESS_DENIED);
+            CloseHandle(hSyn);
+        }
+        vmi.hProcess = NULL;
+    }
 
     /* D3DKMTCreateDevice + D3DKMTSetQueuedLimit + D3DKMTCheckOcclusion + D3DKMTDestroyDevice */
     KMT_CREATEDEVICE cdev = { { 0 } };
@@ -442,14 +506,74 @@ static void test_d3dkmt(int multi, LUID *out_luid0, ULONGLONG *out_vram0, ULONGL
         CHECK(pOccl(&occ) == ST_SUCCESS);
         /* Exclusive VidPn ownership occludes the window */
         UINT ty = 2 /* EXCLUSIVE */, src = 0;
+        UINT dup_ty[2] = { 1, 2 }, dup_src[2] = { 0, 0 };
+        KMT_SETVIDPNSOURCEOWNER bad_zero = { cdev.hDevice, &ty, &src, 0 };
+        KMT_SETVIDPNSOURCEOWNER bad_dup = { cdev.hDevice, dup_ty, dup_src, 2 };
+        CHECK(pSetOwner(&bad_zero) == ST_INVALID_PARAMETER); /* M2: count == 0 with non-NULL pointers */
+        CHECK(pSetOwner(&bad_dup) == ST_INVALID_PARAMETER);  /* M2: duplicate VidPnSourceId */
         KMT_SETVIDPNSOURCEOWNER own = { cdev.hDevice, &ty, &src, 1 };
         CHECK(pSetOwner(&own) == ST_SUCCESS);
         CHECK(pOccl(&occ) == ST_OCCLUDED);
+        /* M2: secondary adapter isolation in multi-GPU mode */
+        if (multi) {
+            KMT_CHECKVIDPNEXCLUSIVEOWNERSHIP chk0 = { hAd, 0 }, chk1 = { infos[1].hAdapter, 0 };
+            CHECK(pCheckOwn(&chk0) == ST_OCCLUDED);
+            CHECK(pCheckOwn(&chk1) == ST_SUCCESS);
+            KMT_CREATEDEVICE cdev1 = { { 0 } };
+            cdev1.hAdapter = infos[1].hAdapter;
+            CHECK(pCreateDev(&cdev1) == ST_SUCCESS && cdev1.hDevice != 0);
+            KMT_SETVIDPNSOURCEOWNER bad_src1 = { cdev1.hDevice, &ty, &src, 1 };
+            CHECK(pSetOwner(&bad_src1) == ST_INVALID_PARAMETER); /* adapter 1 has NumOfSources == 0 */
+            CHECK(pDestroyDev(&cdev1.hDevice) == ST_SUCCESS);
+        }
         KMT_SETVIDPNSOURCEOWNER rel = { cdev.hDevice, NULL, NULL, 0 };
         CHECK(pSetOwner(&rel) == ST_SUCCESS);
         CHECK(pOccl(&occ) == ST_SUCCESS);
         DestroyWindow(hwnd);
         CHECK(pOccl(&occ) == ST_INVALID_PARAMETER);
+    }
+
+    /* H1: fault safety on unmapped and read-only caller pointers (must not crash or deadlock kmt_lock) */
+    {
+        char *ro = (char *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        void *badp = (void *)(ULONG_PTR)0x1000;
+        CHECK(ro != NULL);
+        if (ro) {
+            KMT_SETQUEUEDLIMIT ro_ql = { cdev.hDevice, 2 /* GET */, 0, 0 };
+            KMT_QUERYSTATISTICS ro_qs;
+            memset(&ro_qs, 0, sizeof ro_qs);
+            ro_qs.Type = 0;
+            ro_qs.AdapterLuid = infos[0].AdapterLuid;
+            memcpy(ro, &ro_ql, sizeof ro_ql);
+            memcpy(ro + 256, &ro_qs, sizeof ro_qs);
+            DWORD oldp = 0;
+            CHECK(VirtualProtect(ro, 4096, PAGE_READONLY, &oldp));
+
+            CHECK(pEnum(ro) == ST_ACCESS_VIOLATION);
+            CHECK(pEnum(badp) == ST_ACCESS_VIOLATION);
+            KMT_ENUMADAPTERS2 ea2_bad = { 4, (KMT_ADAPTERINFO *)ro };
+            CHECK(pEnum2(&ea2_bad) == ST_ACCESS_VIOLATION);
+            ea2_bad.NumAdapters = 4; ea2_bad.pAdapters = (KMT_ADAPTERINFO *)badp;
+            CHECK(pEnum2(&ea2_bad) == ST_ACCESS_VIOLATION);
+            KMT_QUERYADAPTERINFO qai_bad = { hAd, 13, ro, sizeof(UINT) };
+            CHECK(pQAI(&qai_bad) == ST_ACCESS_VIOLATION);
+            KMT_OPENADAPTERFROMDEVICENAME od_bad = { (const WCHAR *)badp, 0, { 0, 0 } };
+            CHECK(pOpenDev(&od_bad) == ST_ACCESS_VIOLATION);
+            CHECK(pCreateDev(ro) == ST_ACCESS_VIOLATION);
+            CHECK(pSetLimit(ro) == ST_ACCESS_VIOLATION);
+            CHECK(pSetLimit(badp) == ST_ACCESS_VIOLATION);
+            UINT src0 = 0;
+            KMT_SETVIDPNSOURCEOWNER own_bad = { cdev.hDevice, (const UINT *)badp, &src0, 1 };
+            CHECK(pSetOwner(&own_bad) == ST_ACCESS_VIOLATION);
+            KMT_SETVIDPNSOURCEOWNER own_big = { cdev.hDevice, &src0, &src0, 0x40000001u };
+            CHECK(pSetOwner(&own_big) == ST_INVALID_PARAMETER);
+            CHECK(pStats(ro + 256) == ST_ACCESS_VIOLATION);
+            CHECK(pStats(badp) == ST_ACCESS_VIOLATION);
+            /* Verify kmt_lock is still healthy after fault probes */
+            ql.Type = 2; ql.QueuedPresentLimit = 0;
+            CHECK(pSetLimit(&ql) == ST_SUCCESS && ql.QueuedPresentLimit == 3u);
+            VirtualFree(ro, 0, MEM_RELEASE);
+        }
     }
 
     CHECK(pDestroyDev(&cdev.hDevice) == ST_SUCCESS);
@@ -494,6 +618,22 @@ static void test_d3dkmt(int multi, LUID *out_luid0, ULONGLONG *out_vram0, ULONGL
     CHECK(pStats(&qs) == ST_SUCCESS && qs.QueryResult.ProcessInformation.NodeCount == 1);
     qs.hProcess = (HANDLE)(ULONG_PTR)0xdeadbeef;
     CHECK(pStats(&qs) == ST_INVALID_HANDLE);
+    /* M7: D3DKMTQueryStatistics enforces PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION */
+    {
+        HANDLE hLim = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+        HANDLE hSyn = OpenProcess(SYNCHRONIZE, FALSE, GetCurrentProcessId());
+        if (hLim) {
+            qs.hProcess = hLim;
+            CHECK(pStats(&qs) == ST_SUCCESS && qs.QueryResult.ProcessInformation.NodeCount == 1);
+            CloseHandle(hLim);
+        }
+        if (hSyn) {
+            qs.hProcess = hSyn;
+            CHECK(pStats(&qs) == ST_ACCESS_DENIED);
+            CloseHandle(hSyn);
+        }
+        qs.hProcess = NULL;
+    }
 
     memset(&qs, 0, sizeof qs);
     qs.Type = 4; /* PROCESS_SEGMENT */
@@ -508,12 +648,26 @@ static void test_d3dkmt(int multi, LUID *out_luid0, ULONGLONG *out_vram0, ULONGL
     qs.Type = 99;
     CHECK(pStats(&qs) == ST_INVALID_PARAMETER);
 
-    /* D3DKMTCloseAdapter */
+    /* D3DKMTCloseAdapter (M1: real handle table — double-close & closed/never-opened handles rejected) */
     CHECK(pClose(NULL) == ST_INVALID_PARAMETER);
-    UINT bad = 0;
+    UINT bad = 0, never_opened = 0x40000001u;
     CHECK(pClose(&bad) == ST_INVALID_PARAMETER);
-    for (ULONG i = 0; i < ea.NumAdapters; i++)
+    CHECK(pClose(&never_opened) == ST_INVALID_PARAMETER);
+    qai.hAdapter = never_opened; qai.Type = 13; qai.pPrivateDriverData = &uval; qai.PrivateDriverDataSize = sizeof uval;
+    CHECK(pQAI(&qai) == ST_INVALID_PARAMETER);
+
+    CHECK(pClose(&hAd) == ST_SUCCESS);
+    CHECK(pClose(&hAd) == ST_INVALID_PARAMETER); /* double close */
+    qai.hAdapter = hAd;
+    CHECK(pQAI(&qai) == ST_INVALID_PARAMETER); /* closed handle rejected */
+    memset(&cdev, 0, sizeof cdev);
+    cdev.hAdapter = hAd;
+    CHECK(pCreateDev(&cdev) == ST_INVALID_PARAMETER); /* closed handle rejected */
+
+    for (ULONG i = 0; i < ea.NumAdapters; i++) {
         CHECK(pClose(&ea.Adapters[i].hAdapter) == ST_SUCCESS);
+        CHECK(pClose(&infos[i].hAdapter) == ST_SUCCESS);
+    }
 
 #ifdef __i386__
     {
@@ -570,6 +724,9 @@ static void test_dxcore(int multi, LUID kmt_luid0, ULONGLONG kmt_vram0, ULONGLON
     CHECK(fac->lpVtbl->CreateAdapterList(fac, 0, &ATTR_D3D12_GRAPHICS, &IID_IDXCoreAdapterList, (void **)&list) == E_INVALIDARG);
     CHECK(fac->lpVtbl->CreateAdapterList(fac, 1, NULL, &IID_IDXCoreAdapterList, (void **)&list) == E_INVALIDARG);
     CHECK(fac->lpVtbl->CreateAdapterList(fac, 1, &ATTR_D3D12_GRAPHICS, &IID_IDXCoreAdapterFactory, (void **)&list) == E_NOINTERFACE);
+    /* M6: overflowing/unreadable attribute arrays rejected cleanly */
+    CHECK(fac->lpVtbl->CreateAdapterList(fac, 0x10000001u, &ATTR_D3D12_GRAPHICS, &IID_IDXCoreAdapterList, (void **)&list) == E_INVALIDARG && list == NULL);
+    CHECK(fac->lpVtbl->CreateAdapterList(fac, 1, (const GUID *)(ULONG_PTR)0x1000, &IID_IDXCoreAdapterList, (void **)&list) == E_INVALIDARG && list == NULL);
 
     /* Unknown filter attribute produces an empty list */
     CHECK(fac->lpVtbl->CreateAdapterList(fac, 1, &ATTR_UNKNOWN_BOGUS, &IID_IDXCoreAdapterList, (void **)&list) == S_OK && list != NULL);
@@ -604,6 +761,9 @@ static void test_dxcore(int multi, LUID kmt_luid0, ULONGLONG kmt_vram0, ULONGLON
     CHECK(list->lpVtbl->Sort(list, 0, NULL) == E_INVALIDARG);
     CHECK(list->lpVtbl->Sort(list, 1, NULL) == E_INVALIDARG);
     CHECK(list->lpVtbl->Sort(list, 1, &bad_pref) == E_INVALIDARG);
+    /* M6: overflowing/unreadable preferences array rejected cleanly */
+    CHECK(list->lpVtbl->Sort(list, 0x40000001u, &pref_hp) == E_INVALIDARG);
+    CHECK(list->lpVtbl->Sort(list, 1, (const uint32_t *)(ULONG_PTR)0x1000) == E_INVALIDARG);
     CHECK(list->lpVtbl->Sort(list, 1, &pref_hw) == S_OK);
 
     /* GetAdapter error & identity */
@@ -725,27 +885,43 @@ static void test_dxcore(int multi, LUID kmt_luid0, ULONGLONG kmt_vram0, ULONGLON
     CHECK(ad->lpVtbl->GetFactory(ad, &IID_IDXCoreAdapterFactory, (void **)&afac) == S_OK && afac == fac);
     afac->lpVtbl->Release(afac);
 
-    /* GetAdapterByLuid */
+    /* GetAdapterByLuid + M4 COM pointer identity & shared reservation */
     IDXCoreAdapter *by_luid = (IDXCoreAdapter *)(ULONG_PTR)0xdeadbeef;
     LUID bad_luid = { 0xdead, 0xbeef };
     CHECK(fac->lpVtbl->GetAdapterByLuid(fac, &luid, &IID_IDXCoreAdapter, NULL) == E_POINTER);
     CHECK(fac->lpVtbl->GetAdapterByLuid(fac, &bad_luid, &IID_IDXCoreAdapter, (void **)&by_luid) == E_INVALIDARG && by_luid == NULL);
     CHECK(fac->lpVtbl->GetAdapterByLuid(fac, &luid, &IID_IDXCoreAdapterList, (void **)&by_luid) == E_NOINTERFACE && by_luid == NULL);
-    CHECK(fac->lpVtbl->GetAdapterByLuid(fac, &luid, &IID_IDXCoreAdapter, (void **)&by_luid) == S_OK && by_luid != NULL);
+    CHECK(fac->lpVtbl->GetAdapterByLuid(fac, &luid, &IID_IDXCoreAdapter, (void **)&by_luid) == S_OK && by_luid == ad);
     LUID luid2 = { 0, 0 };
     CHECK(by_luid->lpVtbl->GetProperty(by_luid, 0, sizeof luid2, &luid2) == S_OK &&
           luid2.LowPart == luid.LowPart && luid2.HighPart == luid.HighPart);
+    grp.segmentGroup = 0;
+    CHECK(by_luid->lpVtbl->QueryState(by_luid, 1, sizeof grp, &grp, sizeof bud, &bud) == S_OK && bud.currentReservation == want_res);
     by_luid->lpVtbl->Release(by_luid);
+    /* Second adapter list also yields the identical COM adapter instance */
+    {
+        IDXCoreAdapterList *list3 = NULL;
+        IDXCoreAdapter *ad3 = NULL;
+        CHECK(fac->lpVtbl->CreateAdapterList(fac, 1, &ATTR_D3D12_GRAPHICS, &IID_IDXCoreAdapterList, (void **)&list3) == S_OK && list3 != NULL);
+        if (list3) {
+            CHECK(list3->lpVtbl->GetAdapter(list3, 0, &IID_IDXCoreAdapter, (void **)&ad3) == S_OK && ad3 == ad);
+            if (ad3) ad3->lpVtbl->Release(ad3);
+            CHECK(list3->lpVtbl->Release(list3) == 0);
+        }
+    }
 
-    /* Event notifications */
+    /* Event notifications (M5: strict DXCore ownership, Windows error codes, auto-detach on release) */
     for (uint32_t t = 0; t <= 3; t++) CHECK(fac->lpVtbl->IsNotificationTypeSupported(fac, t) == TRUE);
     CHECK(fac->lpVtbl->IsNotificationTypeSupported(fac, 4) == FALSE);
 
     uint32_t c1 = 0, c2 = 0;
+    FakeComObj fake_obj = { &fake_com_vtbl };
     CHECK(fac->lpVtbl->RegisterEventNotification(fac, list, 0, dummy_notif_cb, NULL, NULL) == E_POINTER);
     CHECK(fac->lpVtbl->RegisterEventNotification(fac, NULL, 0, dummy_notif_cb, NULL, &c1) == E_INVALIDARG);
-    CHECK(fac->lpVtbl->RegisterEventNotification(fac, list, 0, NULL, NULL, &c1) == E_INVALIDARG);
-    CHECK(fac->lpVtbl->RegisterEventNotification(fac, list, 99, dummy_notif_cb, NULL, &c1) == HR_DXGI_UNSUPPORTED);
+    CHECK(fac->lpVtbl->RegisterEventNotification(fac, list, 0, NULL, NULL, &c1) == E_POINTER);
+    CHECK(fac->lpVtbl->RegisterEventNotification(fac, list, 99, dummy_notif_cb, NULL, &c1) == HR_DXGI_INVALID_CALL);
+    CHECK(fac->lpVtbl->RegisterEventNotification(fac, &fake_obj, 0, dummy_notif_cb, NULL, &c1) == E_INVALIDARG);
+    CHECK(fac->lpVtbl->RegisterEventNotification(fac, &fake_obj, 2, dummy_notif_cb, NULL, &c1) == E_INVALIDARG);
     CHECK(fac->lpVtbl->RegisterEventNotification(fac, ad, 0 /* ListStale on Adapter */, dummy_notif_cb, NULL, &c1) == E_INVALIDARG);
     CHECK(fac->lpVtbl->RegisterEventNotification(fac, list, 2 /* Budget on List */, dummy_notif_cb, NULL, &c1) == E_INVALIDARG);
 
@@ -755,6 +931,18 @@ static void test_dxcore(int multi, LUID kmt_luid0, ULONGLONG kmt_vram0, ULONGLON
     CHECK(fac->lpVtbl->UnregisterEventNotification(fac, c1) == S_OK);
     CHECK(fac->lpVtbl->UnregisterEventNotification(fac, c1) == E_INVALIDARG); /* double unregister */
     CHECK(fac->lpVtbl->UnregisterEventNotification(fac, c2) == S_OK);
+
+    /* Releasing a registered list detaches its notification cookie cleanly (no dangling entry) */
+    {
+        IDXCoreAdapterList *tmp_list = NULL;
+        uint32_t c_tmp = 0;
+        CHECK(fac->lpVtbl->CreateAdapterList(fac, 1, &ATTR_D3D12_GRAPHICS, &IID_IDXCoreAdapterList, (void **)&tmp_list) == S_OK && tmp_list != NULL);
+        if (tmp_list) {
+            CHECK(fac->lpVtbl->RegisterEventNotification(fac, tmp_list, 0, dummy_notif_cb, NULL, &c_tmp) == S_OK && c_tmp != 0);
+            CHECK(tmp_list->lpVtbl->Release(tmp_list) == 0);
+            CHECK(fac->lpVtbl->UnregisterEventNotification(fac, c_tmp) == E_INVALIDARG);
+        }
+    }
 
     /* Multi-adapter Sort: HighPerformance puts discrete AMD 8GiB first; MinimumPower puts Intel iGPU first */
     if (multi) {
@@ -767,6 +955,27 @@ static void test_dxcore(int multi, LUID kmt_luid0, ULONGLONG kmt_vram0, ULONGLON
         CHECK(s1->lpVtbl->GetProperty(s1, 3, sizeof id1, &id1) == S_OK && id1.vendorID == 0x8086);
         ULONGLONG vram_dgpu = 0;
         CHECK(s0->lpVtbl->GetProperty(s0, 7, sizeof vram_dgpu, &vram_dgpu) == S_OK && vram_dgpu == (8ULL << 30));
+        /* L4: QueryState(AdapterMemoryBudget) refreshes live mem_info_vram_used from sysfs */
+        {
+            DXCoreMemGroup g0 = { 0, 0 };
+            DXCoreMemBudget b0 = { 0 };
+            CHECK(s0->lpVtbl->QueryState(s0, 1, sizeof g0, &g0, sizeof b0, &b0) == S_OK && b0.currentUsage == 67108864ULL);
+            char drm_root[512] = "";
+            if (GetEnvironmentVariableA("TITANIA_DRM_ROOT", drm_root, sizeof drm_root) > 0) {
+                char path[768];
+                snprintf(path, sizeof path, "Z:%s/devices/pci0000:00/0000:03:00.0/mem_info_vram_used", drm_root);
+                for (char *p = path; *p; p++) if (*p == '/') *p = '\\';
+                HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                CHECK(f != INVALID_HANDLE_VALUE);
+                if (f != INVALID_HANDLE_VALUE) {
+                    const char *val = "134217728\n";
+                    DWORD wr = 0;
+                    WriteFile(f, val, (DWORD)strlen(val), &wr, NULL);
+                    CloseHandle(f);
+                    CHECK(s0->lpVtbl->QueryState(s0, 1, sizeof g0, &g0, sizeof b0, &b0) == S_OK && b0.currentUsage == 134217728ULL);
+                }
+            }
+        }
         s0->lpVtbl->Release(s0); s1->lpVtbl->Release(s1);
 
         CHECK(list->lpVtbl->Sort(list, 1, &pref_mp) == S_OK);
