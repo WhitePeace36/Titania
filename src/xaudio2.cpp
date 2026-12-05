@@ -287,6 +287,14 @@ void Engine::free_voice(Voice *v)
     delete v;
 }
 
+void Engine::drain_doomed()
+{
+    if (doomed.empty()) return;
+    std::vector<Voice *> d;
+    d.swap(doomed);
+    for (Voice *v : d) free_voice(v);
+}
+
 /* XAPO effect chain: in place when the effect allows it and keeps the channel count. Process runs
  * without the lock (application XAPOs may wait for the application); fx_busy keeps the chain itself
  * (and the voice) until the whole chain is done. Stops after the final Release. */
@@ -313,20 +321,45 @@ void Engine::apply_fx(Voice *v, std::vector<float> *&buf, UINT32 frames, UINT32 
     clear_busy(&fx_busy);
 }
 
-void Engine::mix_to_sends(Voice *v, float *buf, UINT32 frames, UINT32 ch)
+static void apply_gain_unlocked(float *p, UINT32 n, UINT32 c, float vol, const float *chvol)
 {
-    for (Send &s : v->sends) {
-        Voice *d = s.dst;
+    float g[XAUDIO2_MAX_AUDIO_CHANNELS];
+    bool unity = true;
+    for (UINT32 k = 0; k < c; k++) { g[k] = vol * chvol[k]; if (g[k] != 1.0f) unity = false; }
+    if (unity) return;
+    if (c == 1) { float g0 = g[0]; for (UINT32 i = 0; i < n; i++) p[i] *= g0; }
+    else if (c == 2) { float g0 = g[0], g1 = g[1]; for (UINT32 i = 0; i < n; i++) { p[(size_t)i * 2] *= g0; p[(size_t)i * 2 + 1] *= g1; } }
+    else for (UINT32 i = 0; i < n; i++, p += c) for (UINT32 k = 0; k < c; k++) p[k] *= g[k];
+}
+
+void Engine::snapshot_sends(Voice *v)
+{
+    snap_sends.clear();
+    snap_mat.clear();
+    for (size_t i = 0; i < v->sends.size(); i++) {
+        const Send &s = v->sends[i];
+        size_t off = snap_mat.size();
+        snap_mat.insert(snap_mat.end(), s.m.begin(), s.m.end());
+        snap_sends.push_back({ s.dst, s.flags, s.filt, off, s.m.size(), i });
+    }
+}
+
+void Engine::mix_to_sends_unlocked(Voice *v, float *buf, UINT32 frames, UINT32 ch)
+{
+    for (const SendSnap &sn : snap_sends) {
+        Voice *d = sn.dst;
         const float *src = buf;
-        if (s.flags & XAUDIO2_SEND_USEFILTER) {
+        if (sn.flags & XAUDIO2_SEND_USEFILTER) {
             v->tmp.assign(buf, buf + (size_t)frames * ch);
-            run_filter(s.filt, s.fstate, v->tmp.data(), frames, ch);
+            run_filter(sn.filt, v->sends[sn.send_idx].fstate, v->tmp.data(), frames, ch);
             src = v->tmp.data();
         }
         UINT32 dch = d->in_ch, n = frames;
         if ((size_t)n * dch > d->in.size()) n = (UINT32)(d->in.size() / dch);
+        if (sn.m_len < (size_t)dch * ch) continue;
+        const float *mat = &snap_mat[sn.m_off];
         for (UINT32 dc = 0; dc < dch; dc++) {
-            const float *row = &s.m[(size_t)dc * ch];
+            const float *row = &mat[(size_t)dc * ch];
             bool any = false;
             for (UINT32 sc = 0; sc < ch; sc++) any = any || row[sc] != 0.0f;
             if (!any) continue;
@@ -358,21 +391,21 @@ UINT32 buffer_frames(const SrcFormat &f, UINT32 bytes, const XAUDIO2_BUFFER_WMA 
 
 /* frames [s, s + n) of a compressed buffer into dst, decoding packets as needed; returns the frames
  * there are (fewer when the data ends first). A jump backwards (a loop, PlayBegin) or another buffer
- * restarts the decoder at the packet the table says holds frame s. */
-UINT32 fetch_compressed(Voice *v, QBuf &qb, UINT32 s, UINT32 n, float *dst, bool *err)
+ * restarts the decoder at the packet the table says holds frame s. Runs unlocked (dsp_busy == v). */
+static UINT32 fetch_compressed(Voice *v, const SrcFormat &f, const BYTE *audio_data, UINT32 audio_bytes,
+                               const UINT32 *dpds, size_t dpds_n, UINT32 s, UINT32 n, float *dst, bool *err)
 {
-    const SrcFormat &f = v->fmt;
-    const UINT32 ch = f.ch, pkt = packet_bytes(f), npkt = qb.b.AudioBytes / pkt;
+    const UINT32 ch = f.ch, pkt = packet_bytes(f), npkt = audio_bytes / pkt;
     auto cached = [&]() { return (UINT64)(v->cache.size() / ch); };
-    if (v->cdata != qb.b.pAudioData || s < v->cbase) {
+    if (v->cdata != audio_data || s < v->cbase) {
         tt_xa_codec_flush(v->codec);
         UINT32 k = 0;
-        if (!qb.dpds.empty()) while (k + 1 < npkt && k < qb.dpds.size() && qb.dpds[k] / (2 * ch) <= s) k++;
+        if (dpds_n) while (k + 1 < npkt && k < dpds_n && dpds[k] / (2 * ch) <= s) k++;
         v->next_pkt = k;
-        v->cbase = k && k <= qb.dpds.size() ? qb.dpds[k - 1] / (2 * ch) : 0;
+        v->cbase = k && k <= dpds_n ? dpds[k - 1] / (2 * ch) : 0;
         v->cache.clear();
         v->ceof = false;
-        v->cdata = qb.b.pAudioData;
+        v->cdata = audio_data;
     }
     while (!v->ceof && s + (UINT64)n > v->cbase + cached()) {
         if (s > v->cbase) {   /* drop what has been consumed */
@@ -382,7 +415,7 @@ UINT32 fetch_compressed(Voice *v, QBuf &qb, UINT32 s, UINT32 n, float *dst, bool
         }
         int r;
         if (v->next_pkt >= npkt) { tt_xa_codec_decode(v->codec, nullptr, 0, &v->cache); v->ceof = true; break; }   /* drain the decoder */
-        r = tt_xa_codec_decode(v->codec, qb.b.pAudioData + (size_t)v->next_pkt * pkt, pkt, &v->cache);
+        r = tt_xa_codec_decode(v->codec, audio_data + (size_t)v->next_pkt * pkt, pkt, &v->cache);
         v->next_pkt++;
         if (r < 0) {
             TT_FIXME("xaudio2: undecodable packet in a compressed buffer\n");
@@ -397,7 +430,37 @@ UINT32 fetch_compressed(Voice *v, QBuf &qb, UINT32 s, UINT32 n, float *dst, bool
     return got;
 }
 
-/* decodes queued data into the resampler FIFO until it holds `need` frames; makes the buffer callbacks */
+static void decode_pcm_adpcm(Voice *v, const SrcFormat &f, const BYTE *data, UINT32 pos, UINT32 n, float *dst)
+{
+    UINT32 ch = f.ch;
+    switch (f.tag == 2 ? 0 : f.tag == 3 ? 32 + 1 : f.bits) {
+    case 8: for (UINT32 i = 0; i < n * ch; i++) dst[i] = (data[(size_t)pos * ch + i] - 128) / 128.0f; break;
+    case 16: { const int16_t *s = (const int16_t *)data + (size_t)pos * ch; for (UINT32 i = 0; i < n * ch; i++) dst[i] = s[i] / 32768.0f; break; }
+    case 24: {
+        const BYTE *s = data + (size_t)pos * ch * 3;
+        for (UINT32 i = 0; i < n * ch; i++) dst[i] = (int32_t)((uint32_t)s[i * 3] << 8 | (uint32_t)s[i * 3 + 1] << 16 | (uint32_t)s[i * 3 + 2] << 24) / 2147483648.0f;
+        break;
+    }
+    case 32: { const int32_t *s = (const int32_t *)data + (size_t)pos * ch; for (UINT32 i = 0; i < n * ch; i++) dst[i] = s[i] / 2147483648.0f; break; }
+    case 33: memcpy(dst, (const float *)data + (size_t)pos * ch, (size_t)n * ch * sizeof(float)); break;
+    case 0:   /* MS ADPCM, a block at a time */
+        for (UINT32 i = 0; i < n;) {
+            UINT32 s = pos + i, blk = s / f.spb, off = s % f.spb, k = f.spb - off;
+            if (k > n - i) k = n - i;
+            if (v->cached_block != (int)blk || v->cached_data != data) {
+                v->blockbuf.resize((size_t)f.spb * ch);
+                adpcm_decode(f, data + (size_t)blk * f.block, v->blockbuf.data());
+                v->cached_block = (int)blk; v->cached_data = data;
+            }
+            memcpy(dst + (size_t)i * ch, &v->blockbuf[(size_t)off * ch], (size_t)k * ch * sizeof(float));
+            i += k;
+        }
+        break;
+    }
+}
+
+/* decodes queued data into the resampler FIFO until it holds `need` frames; makes the buffer callbacks.
+ * Each decode chunk runs unlocked under dsp_busy == v, committing qb.pos under lock before clearing dsp_busy. */
 bool Engine::decode(Voice *v, UINT32 need)
 {
     while (v->rs.frames < need && !v->q.empty() && !v->dead && !quit) {
@@ -415,49 +478,40 @@ bool Engine::decode(Voice *v, UINT32 need)
         if (qb.pos < end) {
             UINT32 n = need - v->rs.frames;
             if (n > end - qb.pos) n = end - qb.pos;
-            float *dst = v->rs.push_space(n);
-            const SrcFormat &f = v->fmt;
+            const SrcFormat f = v->fmt;
             const BYTE *data = qb.b.pAudioData;
-            UINT32 ch = f.ch;
-            if (compressed(f)) {
-                bool err = false;
-                UINT32 got = fetch_compressed(v, qb, qb.pos, n, dst, &err);
-                if (got < n) {   /* the data ends before the region: that is the end of the buffer */
-                    v->rs.frames -= n - got;
-                    v->rs.fifo.resize((size_t)v->rs.frames * ch);
-                    qb.total = qb.play_end = qb.pos + got;
-                    if (qb.loop_end > qb.total) qb.loop_end = qb.total;
-                    if (qb.loop_begin >= qb.loop_end) qb.loop_begin = 0;
-                }
-                qb.pos += got;
-                if (err) voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnVoiceError(ctx, (HRESULT)0x88960002 /* XAUDIO2_E_XMA_DECODER_ERROR */); });
-                continue;
-            }
-            switch (f.tag == 2 ? 0 : f.tag == 3 ? 32 + 1 : f.bits) {
-            case 8: for (UINT32 i = 0; i < n * ch; i++) dst[i] = (data[(size_t)qb.pos * ch + i] - 128) / 128.0f; break;
-            case 16: { const int16_t *s = (const int16_t *)data + (size_t)qb.pos * ch; for (UINT32 i = 0; i < n * ch; i++) dst[i] = s[i] / 32768.0f; break; }
-            case 24: {
-                const BYTE *s = data + (size_t)qb.pos * ch * 3;
-                for (UINT32 i = 0; i < n * ch; i++) dst[i] = (int32_t)((uint32_t)s[i * 3] << 8 | (uint32_t)s[i * 3 + 1] << 16 | (uint32_t)s[i * 3 + 2] << 24) / 2147483648.0f;
-                break;
-            }
-            case 32: { const int32_t *s = (const int32_t *)data + (size_t)qb.pos * ch; for (UINT32 i = 0; i < n * ch; i++) dst[i] = s[i] / 2147483648.0f; break; }
-            case 33: memcpy(dst, (const float *)data + (size_t)qb.pos * ch, (size_t)n * ch * sizeof(float)); break;
-            case 0:   /* MS ADPCM, a block at a time */
-                for (UINT32 i = 0; i < n;) {
-                    UINT32 s = qb.pos + i, blk = s / f.spb, off = s % f.spb, k = f.spb - off;
-                    if (k > n - i) k = n - i;
-                    if (v->cached_block != (int)blk || v->cached_data != data) {
-                        v->blockbuf.resize((size_t)f.spb * ch);
-                        adpcm_decode(f, data + (size_t)blk * f.block, v->blockbuf.data());
-                        v->cached_block = (int)blk; v->cached_data = data;
+            UINT32 audio_bytes = qb.b.AudioBytes;
+            UINT32 pos = qb.pos;
+            const UINT32 *dpds = qb.dpds.data();
+            size_t dpds_n = qb.dpds.size();
+            bool is_comp = compressed(f);
+            bool err = false;
+            UINT32 got = n;
+            set_busy(&dsp_busy, v);
+            callout([&]() {
+                float *dst = v->rs.push_space(n);
+                if (is_comp) {
+                    got = fetch_compressed(v, f, data, audio_bytes, dpds, dpds_n, pos, n, dst, &err);
+                    if (got < n) {
+                        v->rs.frames -= n - got;
+                        v->rs.fifo.resize((size_t)v->rs.frames * f.ch);
                     }
-                    memcpy(dst + (size_t)i * ch, &v->blockbuf[(size_t)off * ch], (size_t)k * ch * sizeof(float));
-                    i += k;
+                } else {
+                    decode_pcm_adpcm(v, f, data, pos, n, dst);
                 }
-                break;
+            });
+            if (!v->dead && !v->q.empty()) {
+                QBuf &qb2 = v->q.front();
+                if (is_comp && got < n) {
+                    qb2.total = qb2.play_end = qb2.pos + got;
+                    if (qb2.loop_end > qb2.total) qb2.loop_end = qb2.total;
+                    if (qb2.loop_begin >= qb2.loop_end) qb2.loop_begin = 0;
+                }
+                qb2.pos += got;
             }
-            qb.pos += n;
+            clear_busy(&dsp_busy);
+            if (v->dead || quit) return false;
+            if (err) voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnVoiceError(ctx, (HRESULT)0x88960002 /* XAUDIO2_E_XMA_DECODER_ERROR */); });
             continue;
         }
         if (looping) {   /* end of the loop region */
@@ -504,88 +558,195 @@ void Engine::process_source(Voice *v)
         voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnBufferEnd(ctx); });
     }
     v->flushed.clear();
-    if (!v->started || quit) return;   /* also destroyed from the callback */
+    if (!v->started || v->dead || quit) return;   /* also destroyed from the callback */
     UINT32 orate = out_rate(v), n = pass_frames(orate, pass), ch = v->in_ch;
     double step = (double)v->in_rate * v->ratio / orate;
     UINT32 need = v->rs.need(n, step);
     if (v->cb) {
         UINT32 req = bytes_required(v, need);
         voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnVoiceProcessingPassStart(req); });
+        if (v->dead || quit) return;
+        if (!v->started) { voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnVoiceProcessingPassEnd(); }); return; }   /* stopped meanwhile */
+        orate = out_rate(v); n = pass_frames(orate, pass);
+        step = (double)v->in_rate * v->ratio / orate;
+        need = v->rs.need(n, step);
     }
-    if (v->dead || quit) return;
-    if (!v->started) { voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnVoiceProcessingPassEnd(); }); return; }   /* stopped meanwhile */
     v->rs.unpad();
-    bool more = decode(v, need);
-    if (v->dead || quit) return;   /* destroyed from a buffer callback: its buffers may be gone */
-    v->a.assign((size_t)n * ch, 0.0f);
-    UINT32 used = 0;
-    if ((!more || v->q.empty()) && v->rs.frames < need) {   /* starved or the stream ends: play out what is there, then silence */
-        if (v->rs.unplayed()) v->rs.pad_to(need);
-        else need = 0;   /* nothing to play: skip the work */
-    }
-    if (need) v->rs.run(v->a.data(), n, step, &used);
-    v->played += used;
-    if (!more) {   /* end of stream: its last frames played above; SamplesPlayed starts over */
-        v->rs.reset(ch);
-        v->played = 0;
-    }
-    std::vector<float> *buf = &v->a;
-    UINT32 c = ch;
-    if (v->flags & XAUDIO2_VOICE_USEFILTER) run_filter(v->filt, v->fstate, buf->data(), n, c);
-    apply_fx(v, buf, n, &c);
-    if (v->dead || quit) return;   /* destroyed by another thread while its effects ran */
-    {
-        float g[XAUDIO2_MAX_AUDIO_CHANNELS];
-        bool unity = true;
-        for (UINT32 k = 0; k < c; k++) { g[k] = v->vol * v->chvol[k]; if (g[k] != 1.0f) unity = false; }
-        if (!unity) {
-            float *p = buf->data();
-            if (c == 1) { float g0 = g[0]; for (UINT32 i = 0; i < n; i++) p[i] *= g0; }
-            else if (c == 2) { float g0 = g[0], g1 = g[1]; for (UINT32 i = 0; i < n; i++) { p[(size_t)i * 2] *= g0; p[(size_t)i * 2 + 1] *= g1; } }
-            else for (UINT32 i = 0; i < n; i++, p += c) for (UINT32 k = 0; k < c; k++) p[k] *= g[k];
+
+    /* Fast path (99% of active voice passes): single already-started uncompressed buffer covers `need`,
+     * no XAPO effects -> combine decode + resample + filter + gain + mix into ONE unlocked DSP call! */
+    if (!v->q.empty() && v->q.front().started && !compressed(v->fmt) && v->fx.empty()) {
+        QBuf &qb = v->q.front();
+        bool looping = qb.b.LoopCount && !qb.exit_loop && (qb.b.LoopCount == XAUDIO2_LOOP_INFINITE || qb.loops < qb.b.LoopCount);
+        UINT32 end = looping ? qb.loop_end : qb.play_end;
+        UINT32 dec_n = v->rs.frames < need ? need - v->rs.frames : 0;
+        if (dec_n <= (end > qb.pos ? end - qb.pos : 0)) {
+            const SrcFormat f = v->fmt;
+            const BYTE *data = qb.b.pAudioData;
+            UINT32 pos = qb.pos;
+            float vol = v->vol, chvol[XAUDIO2_MAX_AUDIO_CHANNELS];
+            memcpy(chvol, v->chvol, ch * sizeof(float));
+            bool use_filt = (v->flags & XAUDIO2_VOICE_USEFILTER) != 0;
+            XAUDIO2_FILTER_PARAMETERS filt = v->filt;
+            snapshot_sends(v);
+            UINT32 used = 0;
+            set_busy(&dsp_busy, v);
+            callout([&]() {
+                if (dec_n) {
+                    float *dst = v->rs.push_space(dec_n);
+                    decode_pcm_adpcm(v, f, data, pos, dec_n, dst);
+                }
+                v->a.assign((size_t)n * ch, 0.0f);
+                if (need) v->rs.run(v->a.data(), n, step, &used);
+                if (use_filt) run_filter(filt, v->fstate, v->a.data(), n, ch);
+                apply_gain_unlocked(v->a.data(), n, ch, vol, chvol);
+                mix_to_sends_unlocked(v, v->a.data(), n, ch);
+            });
+            if (!v->dead) {
+                if (dec_n && !v->q.empty()) v->q.front().pos += dec_n;
+                v->played += used;
+            }
+            clear_busy(&dsp_busy);
+            if (!v->dead && !quit) voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnVoiceProcessingPassEnd(); });
+            return;
         }
     }
-    mix_to_sends(v, buf->data(), n, c);
-    voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnVoiceProcessingPassEnd(); });
+
+    bool more = decode(v, need);
+    if (v->dead || quit) return;   /* destroyed from a buffer callback: its buffers may be gone */
+    bool pad_needed = (!more || v->q.empty()) && v->rs.frames < need;
+    UINT32 run_need = need;
+    if (pad_needed && !v->rs.unplayed()) run_need = 0;
+    bool use_filt = (v->flags & XAUDIO2_VOICE_USEFILTER) != 0;
+    XAUDIO2_FILTER_PARAMETERS filt = v->filt;
+    UINT32 used = 0;
+    if (v->fx.empty()) {
+        float vol = v->vol, chvol[XAUDIO2_MAX_AUDIO_CHANNELS];
+        memcpy(chvol, v->chvol, ch * sizeof(float));
+        snapshot_sends(v);
+        set_busy(&dsp_busy, v);
+        callout([&]() {
+            if (pad_needed && run_need) v->rs.pad_to(run_need);
+            v->a.assign((size_t)n * ch, 0.0f);
+            if (run_need) v->rs.run(v->a.data(), n, step, &used);
+            if (!more) v->rs.reset(ch);
+            if (use_filt) run_filter(filt, v->fstate, v->a.data(), n, ch);
+            apply_gain_unlocked(v->a.data(), n, ch, vol, chvol);
+            mix_to_sends_unlocked(v, v->a.data(), n, ch);
+        });
+        if (!v->dead) v->played = more ? v->played + used : 0;
+        clear_busy(&dsp_busy);
+        if (!v->dead && !quit) voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnVoiceProcessingPassEnd(); });
+        return;
+    }
+
+    /* Voice has XAPO effects: unlock resample+filter -> run XAPO (unlocked) -> unlock gain+mix */
+    set_busy(&dsp_busy, v);
+    callout([&]() {
+        if (pad_needed && run_need) v->rs.pad_to(run_need);
+        v->a.assign((size_t)n * ch, 0.0f);
+        if (run_need) v->rs.run(v->a.data(), n, step, &used);
+        if (!more) v->rs.reset(ch);
+        if (use_filt) run_filter(filt, v->fstate, v->a.data(), n, ch);
+    });
+    if (!v->dead) v->played = more ? v->played + used : 0;
+    clear_busy(&dsp_busy);
+    if (v->dead || quit) return;
+    std::vector<float> *buf = &v->a;
+    UINT32 c = ch;
+    apply_fx(v, buf, n, &c);
+    if (v->dead || quit) return;   /* destroyed by another thread while its effects ran */
+    float vol = v->vol, chvol[XAUDIO2_MAX_AUDIO_CHANNELS];
+    memcpy(chvol, v->chvol, c * sizeof(float));
+    snapshot_sends(v);
+    set_busy(&dsp_busy, v);
+    callout([&]() {
+        apply_gain_unlocked(buf->data(), n, c, vol, chvol);
+        mix_to_sends_unlocked(v, buf->data(), n, c);
+    });
+    clear_busy(&dsp_busy);
+    if (!v->dead && !quit) voice_cb(v, [&](IXAudio2VoiceCallback *cb) { cb->OnVoiceProcessingPassEnd(); });
 }
 
-/* submix and mastering voices: their mixed input -> filter -> effects -> volume -> rate conversion -> sends */
-std::vector<float> *Engine::process_mix(Voice *v)
+/* submix and mastering voices: their mixed input -> filter -> effects -> volume -> rate conversion -> sends/clamp */
+void Engine::process_mix(Voice *v, float *master_out, UINT32 master_frames)
 {
     UINT32 n = pass_frames(v->in_rate, pass), c = v->in_ch;
     std::vector<float> *buf = &v->in;
-    if (v->kind == SUBMIX && (v->flags & XAUDIO2_VOICE_USEFILTER)) run_filter(v->filt, v->fstate, buf->data(), n, c);
-    apply_fx(v, buf, n, &c);
-    if (v->dead || quit) return nullptr;   /* destroyed by another thread while its effects ran */
-    {
-        float g[XAUDIO2_MAX_AUDIO_CHANNELS];
-        bool unity = true;
-        for (UINT32 k = 0; k < c; k++) { g[k] = v->vol * v->chvol[k]; if (g[k] != 1.0f) unity = false; }
-        if (!unity) {
-            float *p = buf->data();
-            if (c == 1) { float g0 = g[0]; for (UINT32 i = 0; i < n; i++) p[i] *= g0; }
-            else if (c == 2) { float g0 = g[0], g1 = g[1]; for (UINT32 i = 0; i < n; i++) { p[(size_t)i * 2] *= g0; p[(size_t)i * 2 + 1] *= g1; } }
-            else for (UINT32 i = 0; i < n; i++, p += c) for (UINT32 k = 0; k < c; k++) p[k] *= g[k];
-        }
+    bool use_filt = v->kind == SUBMIX && (v->flags & XAUDIO2_VOICE_USEFILTER);
+    if (v->fx.empty()) {
+        XAUDIO2_FILTER_PARAMETERS filt = v->filt;
+        float vol = v->vol, chvol[XAUDIO2_MAX_AUDIO_CHANNELS];
+        memcpy(chvol, v->chvol, c * sizeof(float));
+        UINT32 orate = v->kind == SUBMIX ? out_rate(v) : v->in_rate;
+        UINT32 on = v->kind == SUBMIX && orate != v->in_rate ? pass_frames(orate, pass) : n;
+        UINT32 m_och = v->kind == MASTER ? (v->out_ch ? v->out_ch : v->in_ch) : c;
+        if (v->kind == SUBMIX) snapshot_sends(v);
+        set_busy(&dsp_busy, v);
+        callout([&]() {
+            if (use_filt) run_filter(filt, v->fstate, buf->data(), n, c);
+            apply_gain_unlocked(buf->data(), n, c, vol, chvol);
+            if (v->kind == MASTER) {
+                for (UINT32 i = 0; i < master_frames; i++)
+                    for (UINT32 k = 0; k < v->in_ch; k++) {
+                        float s = k < m_och && (size_t)i * m_och + k < buf->size() ? (*buf)[(size_t)i * m_och + k] : 0.0f;
+                        master_out[(size_t)i * v->in_ch + k] = s > 1.0f ? 1.0f : s < -1.0f ? -1.0f : s;
+                    }
+            } else if (orate == v->in_rate) {
+                mix_to_sends_unlocked(v, buf->data(), n, c);
+            } else {
+                if (v->rs.ch != c) v->rs.reset(c);
+                v->rs.push(buf->data(), n);
+                v->mix_buf.assign((size_t)on * c, 0.0f);
+                v->rs.run(v->mix_buf.data(), on, (double)v->in_rate / orate, nullptr);
+                mix_to_sends_unlocked(v, v->mix_buf.data(), on, c);
+            }
+        });
+        clear_busy(&dsp_busy);
+        return;
     }
-    if (v->kind == MASTER) return buf;
-    UINT32 orate = out_rate(v);
-    if (orate == v->in_rate) { mix_to_sends(v, buf->data(), n, c); return buf; }
-    if (v->rs.ch != c) v->rs.reset(c);
-    v->rs.push(buf->data(), n);
-    UINT32 on = pass_frames(orate, pass);
-    v->mix_buf.assign((size_t)on * c, 0.0f);
-    v->rs.run(v->mix_buf.data(), on, (double)v->in_rate / orate, nullptr);
-    mix_to_sends(v, v->mix_buf.data(), on, c);
-    return buf;
+    if (use_filt) {
+        XAUDIO2_FILTER_PARAMETERS filt = v->filt;
+        set_busy(&dsp_busy, v);
+        callout([&]() { run_filter(filt, v->fstate, buf->data(), n, c); });
+        clear_busy(&dsp_busy);
+        if (v->dead || quit) return;
+    }
+    apply_fx(v, buf, n, &c);
+    if (v->dead || quit) return;   /* destroyed by another thread while its effects ran */
+    float vol = v->vol, chvol[XAUDIO2_MAX_AUDIO_CHANNELS];
+    memcpy(chvol, v->chvol, c * sizeof(float));
+    UINT32 orate = v->kind == SUBMIX ? out_rate(v) : v->in_rate;
+    UINT32 on = v->kind == SUBMIX && orate != v->in_rate ? pass_frames(orate, pass) : n;
+    UINT32 m_och = v->kind == MASTER ? (v->out_ch ? v->out_ch : v->in_ch) : c;
+    if (v->kind == SUBMIX) snapshot_sends(v);
+    set_busy(&dsp_busy, v);
+    callout([&]() {
+        apply_gain_unlocked(buf->data(), n, c, vol, chvol);
+        if (v->kind == MASTER) {
+            for (UINT32 i = 0; i < master_frames; i++)
+                for (UINT32 k = 0; k < v->in_ch; k++) {
+                    float s = k < m_och && (size_t)i * m_och + k < buf->size() ? (*buf)[(size_t)i * m_och + k] : 0.0f;
+                    master_out[(size_t)i * v->in_ch + k] = s > 1.0f ? 1.0f : s < -1.0f ? -1.0f : s;
+                }
+        } else if (orate == v->in_rate) {
+            mix_to_sends_unlocked(v, buf->data(), n, c);
+        } else {
+            if (v->rs.ch != c) v->rs.reset(c);
+            v->rs.push(buf->data(), n);
+            v->mix_buf.assign((size_t)on * c, 0.0f);
+            v->rs.run(v->mix_buf.data(), on, (double)v->in_rate / orate, nullptr);
+            mix_to_sends_unlocked(v, v->mix_buf.data(), on, c);
+        }
+    });
+    clear_busy(&dsp_busy);
 }
 
 /* callbacks may create and destroy voices (destroyed ones stay allocated until the end: Engine::destroy),
  * register and unregister engine callbacks, or release the engine (quit); other threads may do the same
- * whenever application code runs (the lock is dropped there): everything is re-checked after it */
+ * whenever application code or unlocked DSP runs (the lock is dropped there): everything is re-checked after it */
 void Engine::process_pass(float *out, UINT32 frames)
 {
-    in_pass = true;
     Voice *m = master;   /* a mastering voice made by a callback starts with the next pass (no input, no device buffer) */
     /* engine callbacks: from a copy, one unregistered during the pass is neither skipped nor called afterwards */
     auto engine_cbs = [this](bool start) {
@@ -600,30 +761,19 @@ void Engine::process_pass(float *out, UINT32 frames)
     };
     engine_cbs(true);
     order.assign(voices.begin(), voices.end());   /* voices created by callbacks start with the next pass */
-    for (Voice *v : order) if (v->kind != SOURCE && !v->dead) v->in.assign((size_t)pass_frames(v->in_rate, pass) * v->in_ch, 0.0f);
+    callout([&]() {
+        for (Voice *v : order) if (v->kind != SOURCE) v->in.assign((size_t)pass_frames(v->in_rate, pass) * v->in_ch, 0.0f);
+    });
     for (Voice *v : order) if (v->kind == SOURCE && !v->dead && !quit) process_source(v);
     if (!quit) {   /* after the final Release no effect (XAPO) and no callback runs */
         subs.clear();
         for (Voice *v : order) if (v->kind == SUBMIX && !v->dead) subs.push_back(v);
         for (size_t i = 1; i < subs.size(); i++)   /* stable sort by processing stage */
             for (size_t j = i; j > 0 && subs[j - 1]->stage > subs[j]->stage; j--) std::swap(subs[j - 1], subs[j]);
-        for (Voice *v : subs) if (!v->dead && !quit) process_mix(v);
-        std::vector<float> *mbuf = nullptr;
-        if (m && master == m && !m->dead && !quit) mbuf = process_mix(m);
-        if (mbuf && m && master == m && !m->dead && !quit) {   /* not destroyed while its effects ran */
-            UINT32 c = m->out_ch ? m->out_ch : m->in_ch;
-            /* the device takes in_ch channels; effects changing the count are mapped by position */
-            for (UINT32 i = 0; i < frames; i++)
-                for (UINT32 k = 0; k < m->in_ch; k++) {
-                    float s = k < c && (size_t)i * c + k < mbuf->size() ? (*mbuf)[(size_t)i * c + k] : 0.0f;
-                    out[(size_t)i * m->in_ch + k] = s > 1.0f ? 1.0f : s < -1.0f ? -1.0f : s;
-                }
-        }
+        for (Voice *v : subs) if (!v->dead && !quit) process_mix(v, nullptr, 0);
+        if (m && master == m && !m->dead && !quit) process_mix(m, out, frames);
         engine_cbs(false);
     }
-    in_pass = false;
-    for (Voice *v : doomed) free_voice(v);
-    doomed.clear();
     pass++;
 }
 
@@ -631,6 +781,7 @@ void Engine::process_pass(float *out, UINT32 frames)
  * application recreates the mastering voice (or the engine). Until then nothing is processed. */
 void Engine::device_lost()
 {
+    if (!master) return;
     master->lost = true;
     tt_log("xaudio2: the audio device was invalidated; OnCriticalError\n");
     pass_cbs.assign(cbs.begin(), cbs.end());   /* callbacks (and other threads meanwhile) may unregister */
@@ -658,22 +809,42 @@ void Engine::run()
         EngineHold l(lock);
         if (quit) return;
         if (!running || !master || !master->client || master->lost) continue;
+        in_pass = true;
+        Voice *m = master;
+        IAudioClient_ *client = m->client;
+        IAudioRenderClient_ *render = m->render;
         UINT32 pad = 0;
-        HRESULT hr = master->client->GetCurrentPadding(&pad);
-        if (hr != S_OK) { if (hr == AUDCLNT_E_DEVICE_INVALIDATED_) device_lost(); continue; }
+        HRESULT hr = S_OK;
+        set_busy(&dsp_busy, m);
+        callout([&]() { hr = client->GetCurrentPadding(&pad); });
+        clear_busy(&dsp_busy);
+        if (quit || master != m || m->dead) { in_pass = false; drain_doomed(); if (quit) return; continue; }
+        if (hr != S_OK) { if (hr == AUDCLNT_E_DEVICE_INVALIDATED_) device_lost(); in_pass = false; drain_doomed(); continue; }
         if (pad == 0 && pass) glitches++;
         for (;;) {
-            UINT32 frames = pass_frames(master->in_rate, pass);
-            if (master->bufsize - pad < frames) break;
+            if (quit || !running || master != m || m->dead || m->lost) break;
+            UINT32 frames = pass_frames(m->in_rate, pass);
+            if (m->bufsize - pad < frames) break;
             BYTE *p = nullptr;
-            hr = master->render->GetBuffer(frames, &p);
-            if (hr != S_OK) { if (hr == AUDCLNT_E_DEVICE_INVALIDATED_) device_lost(); break; }
-            Voice *m = master;
+            set_busy(&dsp_busy, m);
+            callout([&]() { hr = render->GetBuffer(frames, &p); });
+            clear_busy(&dsp_busy);
+            if (hr != S_OK) { if (hr == AUDCLNT_E_DEVICE_INVALIDATED_ && master == m && !m->dead) device_lost(); break; }
+            if (quit || master != m || m->dead) {
+                set_busy(&dsp_busy, m);
+                callout([&]() { render->ReleaseBuffer(0, 0); });
+                clear_busy(&dsp_busy);
+                break;
+            }
             process_pass((float *)p, frames);
-            if (master != m || quit) break;   /* destroyed or replaced, or the engine released, from a callback */
-            master->render->ReleaseBuffer(frames, 0);
+            if (master != m || m->dead || quit) break;   /* destroyed or replaced, or the engine released, from a callback */
+            set_busy(&dsp_busy, m);
+            callout([&]() { render->ReleaseBuffer(frames, 0); });
+            clear_busy(&dsp_busy);
             pad += frames;
         }
+        in_pass = false;
+        drain_doomed();
     }
 }
 

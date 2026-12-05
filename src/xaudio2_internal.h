@@ -5,7 +5,6 @@
 #include "mmcss.h"
 #include <algorithm>
 #include <deque>
-#include <functional>
 #include <math.h>
 #include <string>
 #include <vector>
@@ -361,11 +360,35 @@ struct Voice {
     Voice() { for (float &v : chvol) v = 1.0f; }
 };
 /* an operation kept for CommitChanges: the voices it touches (destroying either drops it) */
+enum PendingOp : uint8_t {
+    OP_FX_PARAMS, OP_FILTER, OP_OUT_FILTER, OP_VOL, OP_CHVOL, OP_MATRIX,
+    OP_FX_ENABLE, OP_START, OP_STOP, OP_EXIT_LOOP, OP_RATIO
+};
 struct Pending {
-    UINT32 opset;
-    Voice *v, *d;
-    bool dropped;
-    std::function<void()> f;
+    UINT32 opset = 0;
+    Voice *v = nullptr, *d = nullptr;
+    bool dropped = false;
+    PendingOp op = OP_START;
+    UINT32 idx = 0;    /* effect index, or float count for OP_CHVOL / OP_MATRIX */
+    UINT32 size = 0;   /* byte count for OP_FX_PARAMS */
+    bool flag = false;
+    float fval = 0.0f;
+    XAUDIO2_FILTER_PARAMETERS filt = {};
+    /* inline storage covers up to 8x8 output matrices (64 floats) and <=256 B effect params with 0 heap allocs */
+    union {
+        float fbuf[XAUDIO2_MAX_AUDIO_CHANNELS];
+        BYTE bbuf[XAUDIO2_MAX_AUDIO_CHANNELS * sizeof(float)];
+    };
+    std::vector<float> fbig;
+    std::vector<BYTE> bbig;
+};
+/* engine-thread snapshot of a voice's sends for unlocked DSP mixing */
+struct SendSnap {
+    Voice *dst;
+    UINT32 flags;
+    XAUDIO2_FILTER_PARAMETERS filt;
+    size_t m_off, m_len;
+    size_t send_idx;   /* index into v->sends for fstate (pinned while dsp_busy == v) */
 };
 /* the recursive engine lock and its owner's recursion depth (changed only by the owner, under the lock):
  * wait_idle can only drop a lock held once */
@@ -395,20 +418,25 @@ public:
      * (reused buffers: no allocation per pass once they have grown) */
     std::vector<Voice *> order, subs, doomed;
     std::vector<IXAudio2EngineCallback *> pass_cbs;   /* the engine callbacks of this pass (callbacks may unregister) */
+    std::vector<Pending> commit_due;   /* reused by non-recursive CommitChanges */
+    std::vector<SendSnap> snap_sends;  /* reused by unlocked mix_to_sends */
+    std::vector<float> snap_mat;       /* reused flattened send matrices */
     bool running = true, quit = false, in_pass = false;
     bool self_delete = false;   /* the final Release came from a callback: the engine thread frees the engine */
     UINT64 pass = 0;
     UINT32 glitches = 0;
     HANDLE thread = nullptr, wake = nullptr, dev_event = nullptr;
     DWORD thread_id = 0;
-    /* Application code (voice and engine callbacks, XAPO Process) runs on the engine thread WITHOUT
-     * the lock, so API calls from other threads never wait for it (bug: a callback waiting for an app
-     * mutex whose owner called SubmitSourceBuffer/SetVolume/GetState froze the game). Set under the
-     * lock by the engine thread: cb_busy = the voice or engine callback being called, fx_busy = the
-     * voice whose effect chain runs. DestroyVoice, UnregisterForCallbacks and effect chain changes from
-     * other threads wait (wait_idle) until it is no longer theirs; everything else just takes the lock. */
+    /* Application code (voice and engine callbacks, XAPO Process) and voice DSP math (decode, resample,
+     * filter, mix, WASAPI render calls) run on the engine thread WITHOUT the lock, so API calls from
+     * other threads never stall on a 10 ms DSP pass or callback. Set under the lock by the engine
+     * thread: cb_busy = the voice or engine callback being called, fx_busy = the voice whose effect
+     * chain runs, dsp_busy = the voice whose unlocked DSP/WASAPI work is in flight. DestroyVoice,
+     * UnregisterForCallbacks, effect chain / send / flush / sample-rate changes from other threads
+     * wait (wait_idle) until it is no longer theirs; hot per-frame parameter updates just take the lock. */
     const void *cb_busy = nullptr;
     const void *fx_busy = nullptr;
+    const void *dsp_busy = nullptr;
     int busy_waiters = 0;   /* under lock */
     pthread_mutex_t busy_mx = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t busy_cv = PTHREAD_COND_INITIALIZER;
@@ -460,23 +488,67 @@ public:
         pthread_mutex_destroy(&lock.m);
     }
 
-    /* runs f now, or keeps it for CommitChanges(opset) */
-    /* f touches voice v (and the send to d): destroying either drops it */
-    template <class F> void defer(UINT32 opset, Voice *v, Voice *d, F f)
+    /* runs a deferred Pending operation under lock */
+    void run_pending(Pending &p)
     {
-        if (opset == XAUDIO2_COMMIT_NOW) f();
-        else pending.push_back(Pending{ opset, v, d, false, std::function<void()>(f) });
+        Voice *v = p.v;
+        switch (p.op) {
+        case OP_FX_PARAMS:
+            if (p.idx < v->fx.size() && v->fx[p.idx].params) {
+                const BYTE *data = p.size <= sizeof p.bbuf ? p.bbuf : p.bbig.data();
+                v->fx[p.idx].params->SetParameters(data, p.size);
+            }
+            break;
+        case OP_FILTER: v->filt = p.filt; break;
+        case OP_OUT_FILTER:
+            for (Send &x : v->sends) if (x.dst == p.d) x.filt = p.filt;
+            break;
+        case OP_VOL: v->vol = p.fval; break;
+        case OP_CHVOL:
+            if (p.idx <= XAUDIO2_MAX_AUDIO_CHANNELS) memcpy(v->chvol, p.fbuf, p.idx * sizeof(float));
+            break;
+        case OP_MATRIX: {
+            const float *src = p.idx <= XAUDIO2_MAX_AUDIO_CHANNELS ? p.fbuf : p.fbig.data();
+            for (Send &x : v->sends) if (x.dst == p.d && x.m.size() == p.idx) memcpy(x.m.data(), src, (size_t)p.idx * sizeof(float));
+            break;
+        }
+        case OP_FX_ENABLE:
+            if (p.idx < v->fx.size()) v->fx[p.idx].enabled = p.flag;
+            break;
+        case OP_START: v->started = true; break;
+        case OP_STOP: v->started = false; break;
+        case OP_EXIT_LOOP:
+            if (!v->q.empty()) v->q.front().exit_loop = true;
+            break;
+        case OP_RATIO: v->ratio = p.fval; break;
+        }
+    }
+    Pending &push_pending(UINT32 opset, Voice *v, Voice *d, PendingOp op)
+    {
+        pending.emplace_back();
+        Pending &p = pending.back();
+        p.opset = opset; p.v = v; p.d = d; p.op = op;
+        return p;
     }
     HRESULT commit(UINT32 opset)
     {
         EngineHold l(lock);
-        std::vector<Pending> due, keep;
-        for (Pending &p : pending) (opset == 0 /* XAUDIO2_COMMIT_ALL */ || p.opset == opset ? due : keep).push_back(std::move(p));
-        pending.swap(keep);
+        if (pending.empty()) return S_OK;
+        std::vector<Pending> local_due;
+        std::vector<Pending> &due = committing ? local_due : commit_due;
+        due.clear();
+        size_t keep = 0;
+        for (size_t i = 0; i < pending.size(); i++) {
+            if (opset == 0 /* XAUDIO2_COMMIT_ALL */ || pending[i].opset == opset) due.push_back(std::move(pending[i]));
+            else { if (keep != i) pending[keep] = std::move(pending[i]); keep++; }
+        }
+        pending.resize(keep);
+        if (due.empty()) return S_OK;
         CommitScope scope = { &due, committing };   /* an effect's SetParameters may call back in */
         committing = &scope;
-        for (Pending &p : due) if (!p.dropped) p.f();
+        for (Pending &p : due) if (!p.dropped) run_pending(p);
         committing = scope.prev;
+        due.clear();
         return S_OK;
     }
 
@@ -521,13 +593,14 @@ public:
         clear_busy(&cb_busy);
     }
     /* any thread but the engine's: returns (locked) once the engine thread
-     * runs no callback (cbs) / effect (fx) of obj; from the engine thread itself (obj's own callback)
-     * it cannot wait and returns at once */
-    void wait_idle(const void *obj, bool cbs, bool fx)
+     * runs no callback (cbs) / effect (fx) / unlocked DSP (dsp) of obj; from the engine thread itself
+     * (obj's own callback) it cannot wait and returns at once */
+    void wait_idle(const void *obj, bool cbs, bool fx, bool dsp = false)
     {
         auto busy = [&]() {
             return (cbs && __atomic_load_n(&cb_busy, __ATOMIC_ACQUIRE) == obj) ||
-                   (fx && __atomic_load_n(&fx_busy, __ATOMIC_ACQUIRE) == obj);
+                   (fx && __atomic_load_n(&fx_busy, __ATOMIC_ACQUIRE) == obj) ||
+                   (dsp && __atomic_load_n(&dsp_busy, __ATOMIC_ACQUIRE) == obj);
         };
         if (!obj || !busy() || on_engine_thread()) return;
         if (lock.depth > 1) {
@@ -551,13 +624,15 @@ public:
     }
     void destroy(Voice *v, bool force);
     void free_voice(Voice *v);
+    void drain_doomed();
     void device_lost();
 
     void run();
     void process_pass(float *out, UINT32 frames);
     void process_source(Voice *v);
-    std::vector<float> *process_mix(Voice *v);
-    void mix_to_sends(Voice *v, float *buf, UINT32 frames, UINT32 ch);
+    void process_mix(Voice *v, float *master_out, UINT32 master_frames);
+    void snapshot_sends(Voice *v);
+    void mix_to_sends_unlocked(Voice *v, float *buf, UINT32 frames, UINT32 ch);
     void apply_fx(Voice *v, std::vector<float> *&buf, UINT32 frames, UINT32 *ch);
     UINT32 out_rate(Voice *v) { return v->sends.empty() ? (v->kind == MASTER ? v->in_rate : v->in_rate) : v->sends[0].dst->in_rate; }
     bool decode(Voice *v, UINT32 need);

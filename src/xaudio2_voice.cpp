@@ -128,13 +128,13 @@ public:
     HRESULT WINAPI SetOutputVoices(const XAUDIO2_VOICE_SENDS *sends) override
     {
         EngineHold l(e()->lock);
-        if (!v_->fx.empty()) e()->wait_idle(v_, false, true);   /* a new output rate locks the effects again */
+        e()->wait_idle(v_, false, !v_->fx.empty(), true);   /* sends/fx_rate may change while unlocked DSP or effects run */
         return set_sends(e(), v_, sends);
     }
     HRESULT WINAPI SetEffectChain(const XAUDIO2_EFFECT_CHAIN *chain) override
     {
         EngineHold l(e()->lock);
-        e()->wait_idle(v_, false, true);   /* the engine thread may be running the old chain */
+        e()->wait_idle(v_, false, true, true);   /* the engine thread may be running the old chain or unlocked DSP */
         HRESULT hr = set_chain(v_, chain, v_->kind == SOURCE ? e()->out_rate(v_) : v_->in_rate);
         if (hr == S_OK) for (Send &s : v_->sends) {   /* the output channel count may have changed */
             if (s.m.size() != (size_t)v_->out_ch * s.dst->in_ch) {
@@ -155,9 +155,14 @@ public:
     {
         EngineHold l(e()->lock);
         if (i >= v_->fx.size() || !v_->fx[i].params) return XAUDIO2_E_INVALID_CALL;
-        std::vector<BYTE> copy((const BYTE *)p, (const BYTE *)p + size);
-        Voice *v = v_;
-        e()->defer(opset, v, nullptr, [v, i, copy]() { if (i < v->fx.size() && v->fx[i].params) v->fx[i].params->SetParameters(copy.data(), (UINT32)copy.size()); });
+        if (opset == XAUDIO2_COMMIT_NOW) {
+            v_->fx[i].params->SetParameters(p, size);
+            return S_OK;
+        }
+        Pending &pd = e()->push_pending(opset, v_, nullptr, OP_FX_PARAMS);
+        pd.idx = i; pd.size = size;
+        if (size <= sizeof pd.bbuf) { if (size) memcpy(pd.bbuf, p, size); }
+        else pd.bbig.assign((const BYTE *)p, (const BYTE *)p + size);
         return S_OK;
     }
     HRESULT WINAPI GetEffectParameters(UINT32 i, void *p, UINT32 size) override
@@ -171,9 +176,9 @@ public:
     {
         EngineHold l(e()->lock);
         if (v_->kind == MASTER || !(v_->flags & XAUDIO2_VOICE_USEFILTER) || !filter_ok(p)) return XAUDIO2_E_INVALID_CALL;
-        XAUDIO2_FILTER_PARAMETERS f = *p;
-        Voice *v = v_;
-        e()->defer(opset, v, nullptr, [v, f]() { v->filt = f; });
+        if (opset == XAUDIO2_COMMIT_NOW) { v_->filt = *p; return S_OK; }
+        Pending &pd = e()->push_pending(opset, v_, nullptr, OP_FILTER);
+        pd.filt = *p;
         return S_OK;
     }
     void WINAPI GetFilterParameters(XAUDIO2_FILTER_PARAMETERS *p) override { EngineHold l(e()->lock); if (p) *p = v_->filt; }
@@ -182,9 +187,9 @@ public:
         EngineHold l(e()->lock);
         Send *s = find_send(dst);
         if (!s || !(s->flags & XAUDIO2_SEND_USEFILTER) || !filter_ok(p)) return XAUDIO2_E_INVALID_CALL;
-        XAUDIO2_FILTER_PARAMETERS f = *p;
-        Voice *v = v_, *d = s->dst;
-        e()->defer(opset, v, d, [v, d, f]() { for (Send &x : v->sends) if (x.dst == d) x.filt = f; });
+        if (opset == XAUDIO2_COMMIT_NOW) { s->filt = *p; return S_OK; }
+        Pending &pd = e()->push_pending(opset, v_, s->dst, OP_OUT_FILTER);
+        pd.filt = *p;
         return S_OK;
     }
     void WINAPI GetOutputFilterParameters(IXAudio2Voice *dst, XAUDIO2_FILTER_PARAMETERS *p) override
@@ -197,8 +202,9 @@ public:
     {
         if (!(fabsf(vol) <= XAUDIO2_MAX_VOLUME_LEVEL)) return XAUDIO2_E_INVALID_CALL;
         EngineHold l(e()->lock);
-        Voice *v = v_;
-        e()->defer(opset, v, nullptr, [v, vol]() { v->vol = vol; });
+        if (opset == XAUDIO2_COMMIT_NOW) { v_->vol = vol; return S_OK; }
+        Pending &pd = e()->push_pending(opset, v_, nullptr, OP_VOL);
+        pd.fval = vol;
         return S_OK;
     }
     void WINAPI GetVolume(float *vol) override { EngineHold l(e()->lock); if (vol) *vol = v_->vol; }
@@ -206,12 +212,12 @@ public:
     {
         EngineHold l(e()->lock);
         UINT32 ch = v_->out_ch ? v_->out_ch : v_->in_ch;
-        if (n != ch || !vols) return XAUDIO2_E_INVALID_CALL;
-        if (!vols || n > XAUDIO2_MAX_AUDIO_CHANNELS) return XAUDIO2_E_INVALID_CALL;
+        if (n != ch || !vols || n > XAUDIO2_MAX_AUDIO_CHANNELS) return XAUDIO2_E_INVALID_CALL;
         for (UINT32 i = 0; i < n; i++) if (!(fabsf(vols[i]) <= XAUDIO2_MAX_VOLUME_LEVEL)) return XAUDIO2_E_INVALID_CALL;
-        std::vector<float> c(vols, vols + n);
-        Voice *v = v_;
-        e()->defer(opset, v, nullptr, [v, c]() { memcpy(v->chvol, c.data(), c.size() * sizeof(float)); });
+        if (opset == XAUDIO2_COMMIT_NOW) { memcpy(v_->chvol, vols, n * sizeof(float)); return S_OK; }
+        Pending &pd = e()->push_pending(opset, v_, nullptr, OP_CHVOL);
+        pd.idx = n;
+        memcpy(pd.fbuf, vols, n * sizeof(float));
         return S_OK;
     }
     void WINAPI GetChannelVolumes(UINT32 n, float *vols) override
@@ -225,10 +231,16 @@ public:
         Send *s = find_send(dst);
         UINT32 och = v_->out_ch ? v_->out_ch : v_->in_ch;
         if (!s || !m || sch != och || dch != s->dst->in_ch) return XAUDIO2_E_INVALID_CALL;
-        for (UINT32 i = 0; i < sch * dch; i++) if (!(fabsf(m[i]) <= XAUDIO2_MAX_VOLUME_LEVEL)) return XAUDIO2_E_INVALID_CALL;
-        std::vector<float> mm(m, m + sch * dch);
-        Voice *v = v_, *d = s->dst;
-        e()->defer(opset, v, d, [v, d, mm]() { for (Send &x : v->sends) if (x.dst == d && x.m.size() == mm.size()) x.m = mm; });
+        UINT32 cnt = sch * dch;
+        for (UINT32 i = 0; i < cnt; i++) if (!(fabsf(m[i]) <= XAUDIO2_MAX_VOLUME_LEVEL)) return XAUDIO2_E_INVALID_CALL;
+        if (opset == XAUDIO2_COMMIT_NOW) {
+            if (s->m.size() == cnt) memcpy(s->m.data(), m, (size_t)cnt * sizeof(float));
+            return S_OK;
+        }
+        Pending &pd = e()->push_pending(opset, v_, s->dst, OP_MATRIX);
+        pd.idx = cnt;
+        if (cnt <= XAUDIO2_MAX_AUDIO_CHANNELS) memcpy(pd.fbuf, m, (size_t)cnt * sizeof(float));
+        else pd.fbig.assign(m, m + cnt);
         return S_OK;
     }
     void WINAPI GetOutputMatrix(IXAudio2Voice *dst, UINT32 sch, UINT32 dch, float *m) override
@@ -244,17 +256,18 @@ public:
         if (!en->find(this)) return;
         Voice *v = v_;
         en->destroy(v, false);   /* frees this object too, unless the voice must stay */
-        /* synchronous: no callback or effect of it still runs on the engine thread when this returns
-         * (v is only compared: it may be freed already) */
-        if (std::find(en->voices.begin(), en->voices.end(), v) == en->voices.end()) en->wait_idle(v, true, true);
+        /* synchronous: no callback, effect, or unlocked DSP of it still runs on the engine thread when
+         * this returns (v is only compared: it may be freed already) */
+        if (std::find(en->voices.begin(), en->voices.end(), v) == en->voices.end()) en->wait_idle(v, true, true, true);
     }
 protected:
     HRESULT enable(UINT32 i, bool on, UINT32 opset)
     {
         EngineHold l(e()->lock);
         if (i >= v_->fx.size()) return XAUDIO2_E_INVALID_CALL;
-        Voice *v = v_;
-        e()->defer(opset, v, nullptr, [v, i, on]() { if (i < v->fx.size()) v->fx[i].enabled = on; });
+        if (opset == XAUDIO2_COMMIT_NOW) { v_->fx[i].enabled = on; return S_OK; }
+        Pending &pd = e()->push_pending(opset, v_, nullptr, OP_FX_ENABLE);
+        pd.idx = i; pd.flag = on;
         return S_OK;
     }
     /* dst NULL: the only output */
@@ -284,16 +297,16 @@ public:
     {
         if (flags) return XAUDIO2_E_INVALID_CALL;
         EngineHold l(e()->lock);
-        Voice *v = v_;
-        e()->defer(opset, v, nullptr, [v]() { v->started = true; });
+        if (opset == XAUDIO2_COMMIT_NOW) { v_->started = true; return S_OK; }
+        e()->push_pending(opset, v_, nullptr, OP_START);
         return S_OK;
     }
     HRESULT WINAPI Stop(UINT32 flags, UINT32 opset) override
     {
         if (flags & ~XAUDIO2_PLAY_TAILS) return XAUDIO2_E_INVALID_CALL;
         EngineHold l(e()->lock);
-        Voice *v = v_;
-        e()->defer(opset, v, nullptr, [v]() { v->started = false; });
+        if (opset == XAUDIO2_COMMIT_NOW) { v_->started = false; return S_OK; }
+        e()->push_pending(opset, v_, nullptr, OP_STOP);
         return S_OK;
     }
     HRESULT WINAPI SubmitSourceBuffer(const XAUDIO2_BUFFER *b, const XAUDIO2_BUFFER_WMA *wma) override
@@ -331,6 +344,7 @@ public:
     HRESULT WINAPI FlushSourceBuffers() override
     {
         EngineHold l(e()->lock);
+        e()->wait_idle(v_, false, false, true);   /* do not mutate q/rs while unlocked decode/resample runs */
         size_t keep = v_->started && !v_->q.empty() && v_->q.front().started ? 1 : 0;   /* a running voice keeps the buffer it plays */
         size_t old = v_->flushed.size();   /* entries already reported (a flush from OnBufferEnd) keep their place */
         while (v_->q.size() > keep) { void *ctx = v_->q.back().b.pContext; v_->flushed.push_back(ctx); v_->q.pop_back(); }
@@ -347,8 +361,8 @@ public:
     HRESULT WINAPI ExitLoop(UINT32 opset) override
     {
         EngineHold l(e()->lock);
-        Voice *v = v_;
-        e()->defer(opset, v, nullptr, [v]() { if (!v->q.empty()) v->q.front().exit_loop = true; });
+        if (opset == XAUDIO2_COMMIT_NOW) { if (!v_->q.empty()) v_->q.front().exit_loop = true; return S_OK; }
+        e()->push_pending(opset, v_, nullptr, OP_EXIT_LOOP);
         return S_OK;
     }
     HRESULT WINAPI SetFrequencyRatio(float r, UINT32 opset) override
@@ -357,8 +371,9 @@ public:
         if (v_->flags & XAUDIO2_VOICE_NOPITCH) return XAUDIO2_E_INVALID_CALL;
         if (!(r >= XAUDIO2_MIN_FREQ_RATIO)) r = XAUDIO2_MIN_FREQ_RATIO;
         if (r > v_->max_ratio) r = v_->max_ratio;
-        Voice *v = v_;
-        e()->defer(opset, v, nullptr, [v, r]() { v->ratio = r; });
+        if (opset == XAUDIO2_COMMIT_NOW) { v_->ratio = r; return S_OK; }
+        Pending &pd = e()->push_pending(opset, v_, nullptr, OP_RATIO);
+        pd.fval = r;
         return S_OK;
     }
     void WINAPI GetFrequencyRatio(float *r) override { EngineHold l(e()->lock); if (r) *r = v_->ratio; }
@@ -366,7 +381,8 @@ public:
     {
         EngineHold l(e()->lock);
         if (rate < XAUDIO2_MIN_SAMPLE_RATE || rate > XAUDIO2_MAX_SAMPLE_RATE) return XAUDIO2_E_INVALID_CALL;
-        if (!v_->q.empty()) return XAUDIO2_E_INVALID_CALL;   /* only with no buffers queued */
+        e()->wait_idle(v_, false, false, true);
+        if (v_->dead || !v_->q.empty()) return XAUDIO2_E_INVALID_CALL;   /* only with no buffers queued */
         v_->in_rate = v_->fmt.rate = rate;
         return S_OK;
     }
