@@ -152,7 +152,24 @@ WCHAR *tt_process_image_path(DWORD pid)
         WCHAR *w = (WCHAR *)malloc(n); memcpy(w, tt_main_module->win_path, n);
         return w;
     }
+    if (!pid) return nullptr;
     tt_procinfo pi;
-    if (!tt_procinfo_of(pid, pi)) return nullptr;
-    return tt_u2w(pi.image.c_str(), -1);
+    if (tt_procinfo_of(pid, pi)) return tt_u2w(pi.image.c_str(), -1);
+    /* non-Titania live Linux process (e.g., Steam/reaper parent): fall back to /proc/<pid>/exe -> Z:\...;
+     * never leak Titania's own host binary if a Titania process has no valid prefix proclist entry */
+    char proc_exe[64], target[4096];
+    snprintf(proc_exe, sizeof proc_exe, "/proc/%u/exe", (unsigned)pid);
+    ssize_t n = readlink(proc_exe, target, sizeof target - 1);
+    if (n <= 0) return nullptr;
+    target[n] = '\0';
+    if (n > 10 && !strcmp(target + n - 10, " (deleted)")) target[n - 10] = '\0';
+    struct stat self_st, tgt_st;
+    if (stat("/proc/self/exe", &self_st) == 0 && stat(target, &tgt_st) == 0 &&
+        self_st.st_dev == tgt_st.st_dev && self_st.st_ino == tgt_st.st_ino)
+        return nullptr;
+    char *win = tt_unix_to_win(target);
+    if (!win) return nullptr;
+    WCHAR *w = tt_u2w(win, -1);
+    free(win);
+    return w;
 }

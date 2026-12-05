@@ -23,10 +23,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 extern bool tt_mem_readable(const void *p, size_t n);
 extern bool tt_mem_writable(void *p, size_t n);
+extern bool tt_fd_path(int fd, std::string *out);
 
 NTSTATUS tt_nt_object_name(const void *oa, std::u16string &out, bool need_name);
 bool tt_nt_known_dll_resolve(const void *oa_p, std::string &dll_out, bool &wow64_out, bool &inherit_out, NTSTATUS *status_out);
@@ -294,6 +296,114 @@ NTSTATUS view_access(ULONG prot, ULONG sec, DWORD *access)
     }
     return ST_SUCCESS;
 }
+struct known_sec_meta { dev_t dev; ino_t ino; std::u16string win_path; };
+struct image_view_meta { void *base; size_t size; std::u16string win_path; dev_t dev; ino_t ino; bool has_file; };
+pthread_mutex_t image_view_meta_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<tt_object *, known_sec_meta> *known_secs_map;
+std::vector<image_view_meta> *image_views_meta;
+
+std::u16string known_dll_win_path(const std::string &dll, bool wow64)
+{
+    std::string s = std::string((TT_64 && !wow64) ? "C:\\windows\\system32\\" : "C:\\windows\\SysWOW64\\") + dll;
+    return std::u16string(s.begin(), s.end());
+}
+bool win_path_stat(const std::u16string &wp, dev_t *dev, ino_t *ino)
+{
+    if (wp.empty()) return false;
+    char *u8 = tt_w2u((const WCHAR *)wp.c_str(), (int)wp.size());
+    if (!u8) return false;
+    char *up = tt_win_to_unix(u8);
+    free(u8);
+    if (!up) return false;
+    struct stat st;
+    bool ok = stat(up, &st) == 0;
+    free(up);
+    if (ok) { *dev = st.st_dev; *ino = st.st_ino; }
+    return ok;
+}
+bool eq_u16_ci(const std::u16string &a, const std::u16string &b)
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++) {
+        char16_t ca = a[i], cb = b[i];
+        if (ca >= u'A' && ca <= u'Z') ca = (char16_t)(ca + 32);
+        if (cb >= u'A' && cb <= u'Z') cb = (char16_t)(cb + 32);
+        if (ca != cb) return false;
+    }
+    return true;
+}
+void forget_known_sec(tt_object *obj)
+{
+    tt::ScopedLock lk(image_view_meta_lock);
+    if (known_secs_map) known_secs_map->erase(obj);
+}
+void remember_known_sec(tt_object *obj, const std::string &dll, bool wow64)
+{
+    if (!obj || obj->u.mapping.fd < 0) return;
+    struct stat st;
+    if (fstat(obj->u.mapping.fd, &st) != 0) return;
+    std::u16string wp = known_dll_win_path(dll, wow64);
+    tt::ScopedLock lk(image_view_meta_lock);
+    if (!known_secs_map) known_secs_map = new std::unordered_map<tt_object *, known_sec_meta>();
+    (*known_secs_map)[obj] = { st.st_dev, st.st_ino, std::move(wp) };
+}
+void record_image_view_meta(tt_object *sec_obj, void *base, size_t size)
+{
+    if (!sec_obj || !base || !size) return;
+    struct stat fst;
+    bool fst_ok = sec_obj->u.mapping.fd >= 0 && fstat(sec_obj->u.mapping.fd, &fst) == 0;
+    std::u16string wp;
+    bool from_known = false;
+    if (fst_ok) {
+        tt::ScopedLock lk(image_view_meta_lock);
+        if (known_secs_map) {
+            auto it = known_secs_map->find(sec_obj);
+            if (it != known_secs_map->end() && it->second.dev == fst.st_dev && it->second.ino == fst.st_ino) {
+                wp = it->second.win_path;
+                from_known = true;
+            }
+        }
+    }
+    dev_t dev = 0; ino_t ino = 0; bool has_file = false;
+    if (from_known) {
+        has_file = win_path_stat(wp, &dev, &ino);
+    } else if (sec_obj->u.mapping.fd >= 0) {
+        std::string upath;
+        if (tt_fd_path(sec_obj->u.mapping.fd, &upath) && strncmp(upath.c_str(), "/memfd:", 7) != 0 &&
+            strncmp(upath.c_str(), "/dev/", 5) != 0) {
+            char *w = tt_unix_to_win(upath.c_str());
+            if (w) {
+                WCHAR *ws = tt_u2w(w, -1);
+                if (ws) { wp.assign((const char16_t *)ws); free(ws); }
+                free(w);
+            }
+            if (fst_ok) { dev = fst.st_dev; ino = fst.st_ino; has_file = true; }
+        }
+    }
+    if (wp.empty() && !has_file) return;
+    uintptr_t lo = (uintptr_t)base, hi = lo + size;
+    tt::ScopedLock lk(image_view_meta_lock);
+    if (!image_views_meta) image_views_meta = new std::vector<image_view_meta>();
+    for (size_t i = 0; i < image_views_meta->size();) {
+        const auto &e = (*image_views_meta)[i];
+        uintptr_t elo = (uintptr_t)e.base, ehi = elo + e.size;
+        if (elo < hi && lo < ehi) image_views_meta->erase(image_views_meta->begin() + i);
+        else i++;
+    }
+    image_views_meta->push_back({ base, size, std::move(wp), dev, ino, has_file });
+}
+void forget_image_view_meta(void *base)
+{
+    tt::ScopedLock lk(image_view_meta_lock);
+    if (!image_views_meta) return;
+    for (size_t i = 0; i < image_views_meta->size(); i++) {
+        if ((*image_views_meta)[i].base == base) {
+            image_views_meta->erase(image_views_meta->begin() + i);
+            return;
+        }
+    }
+}
+
 NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE_T *size, ULONG alloc_type, ULONG prot)
 {
     if (!base || !size) return ST_ACCESS_VIOLATION;
@@ -324,7 +434,9 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
     void *p = mv(sec, access, (DWORD)(offset >> 32), (DWORD)offset, n, *base);
     if (!p) { DWORD e = tt_get_last_error(); return e == 193 /* ERROR_BAD_EXE_FORMAT */ ? ST_INVALID_IMAGE_FORMAT : from_error(e); }
     if ((alloc_type & SEC_NO_CHANGE) || (o->u.mapping.prot & SEC_NO_CHANGE)) tt_memory_mark_no_change(p);
-    *base = p; *size = (o->u.mapping.prot & SEC_IMAGE) ? page_up(total) : page_up(n);
+    SIZE_T mapped_sz = (o->u.mapping.prot & SEC_IMAGE) ? page_up(total) : page_up(n);
+    if (o->u.mapping.prot & SEC_IMAGE) record_image_view_meta(o.get(), p, mapped_sz);
+    *base = p; *size = mapped_sz;
     if (o->u.mapping.prot & SEC_IMAGE) {   /* an image view away from its preferred base: STATUS_IMAGE_NOT_AT_BASE */
         const uint8_t *b = (const uint8_t *)p;
         uint32_t pe; memcpy(&pe, b + 0x3C, 4);
@@ -342,7 +454,9 @@ NTSTATUS unmap_view(HANDLE process, void *addr)
     if (!addr || !query(addr, &m) || (m.Type != MEM_MAPPED_ && m.Type != MEM_IMAGE_)) return ST_NOT_MAPPED_VIEW;   /* SEC_IMAGE views too */
     API(uv, "kernel32", UnmapViewOfFile, BOOL (WINAPI *UnmapViewOfFile_t)(const void *));
     KeepLastError keep;
-    return uv(m.AllocationBase) ? ST_SUCCESS : ST_NOT_MAPPED_VIEW;
+    if (!uv(m.AllocationBase)) return ST_NOT_MAPPED_VIEW;
+    forget_image_view_meta(m.AllocationBase);
+    return ST_SUCCESS;
 }
 /* the file a mapped address shows in /proc/self/maps, as stat() identifies it (false: not file-backed, or
  * the path no longer names that inode). stat() on both sides: btrfs reports the superblock's device in
@@ -365,12 +479,38 @@ bool mapped_file_of(const void *addr, dev_t *dev, ino_t *ino)
     fclose(f);
     return ok;
 }
-bool image_file_of(tt_module *m, dev_t *dev, ino_t *ino)
+struct mod_snap { bool found = false; void *base = nullptr; std::string unix_path; std::u16string win_path; };
+struct image_id { dev_t dev = 0; ino_t ino = 0; bool has_file = false; std::u16string win_path; };
+bool resolve_image_id(const void *addr, const MBI &mbi, const mod_snap &ms, image_id *id)
 {
-    struct stat st;
-    if (!m || !m->unix_path || stat(m->unix_path, &st)) return false;
-    *dev = st.st_dev; *ino = st.st_ino;
-    return true;
+    if (ms.found) {
+        id->win_path = ms.win_path;
+        if (!ms.unix_path.empty()) {
+            struct stat st;
+            if (!stat(ms.unix_path.c_str(), &st)) { id->dev = st.st_dev; id->ino = st.st_ino; id->has_file = true; }
+        } else if (!ms.win_path.empty()) {
+            id->has_file = win_path_stat(ms.win_path, &id->dev, &id->ino);
+        }
+        return id->has_file || !id->win_path.empty();
+    }
+    bool found = false;
+    {
+        tt::ScopedLock lk(image_view_meta_lock);
+        if (image_views_meta) {
+            for (const auto &e : *image_views_meta) {
+                if (e.base == mbi.AllocationBase && (uintptr_t)addr >= (uintptr_t)e.base &&
+                    (uintptr_t)addr < (uintptr_t)e.base + e.size) {
+                    id->win_path = e.win_path;
+                    id->dev = e.dev; id->ino = e.ino; id->has_file = e.has_file;
+                    found = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (found && !id->has_file && !id->win_path.empty())
+        id->has_file = win_path_stat(id->win_path, &id->dev, &id->ino);
+    return found && (id->has_file || !id->win_path.empty());
 }
 
 } // namespace
@@ -405,7 +545,10 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
             return pread(f->u.file.fd, mz, 2, 0) == 2 && mz[0] == 'M' && mz[1] == 'Z' ? ST_INVALID_IMAGE_FORMAT : ST_INVALID_IMAGE_NOT_MZ;
         }
         tt_handle_set_access(h, tt_section_access(access));
-        if (attrs & SEC_NO_CHANGE) if (tt::Ref mo = tt::handle(h, TT_OBJ_MAPPING)) mo->u.mapping.prot |= SEC_NO_CHANGE;
+        if (tt::Ref mo = tt::handle(h, TT_OBJ_MAPPING)) {
+            forget_known_sec(mo.get());
+            if (attrs & SEC_NO_CHANGE) mo->u.mapping.prot |= SEC_NO_CHANGE;
+        }
         *out = h;
         return ST_SUCCESS;
     }
@@ -542,6 +685,7 @@ static NTSTATUS open_known_dll_section(HANDLE *out, DWORD access, bool inherit, 
         h = tt_section_from_pe_fd(fd, granted, inherit);
         if (!h) return ST_NO_MEMORY;
     }
+    if (tt::Ref mo = tt::handle(h, TT_OBJ_MAPPING)) remember_known_sec(mo.get(), dll, wow64);
     memcpy(out, &h, sizeof h);
     return ST_SUCCESS;
 }
@@ -641,6 +785,39 @@ static WINAPI NTSTATUS tt_NtUnmapViewOfSectionEx(HANDLE process, void *addr, ULO
     if (__builtin_expect(tt_debug, 0) && st < 0) TT_TRACE("NtUnmapViewOfSectionEx(proc %p, addr %p, flags %#x) = %#x\n", process, addr, (unsigned)flags, (unsigned)st);
     return st;
 }
+/* Lookup canonical Windows path for a mapped SEC_IMAGE view (e.g. \KnownDlls\* or NtCreateSection(SEC_IMAGE)),
+ * verifying the region is still a live MEM_IMAGE view at the recorded AllocationBase (handles direct UnmapViewOfFile). */
+bool tt_image_view_win_path(const void *addr, std::u16string *out)
+{
+    void *ebase = nullptr;
+    std::u16string wp;
+    {
+        tt::ScopedLock lk(image_view_meta_lock);
+        if (!image_views_meta) return false;
+        for (const auto &e : *image_views_meta) {
+            if ((uintptr_t)addr >= (uintptr_t)e.base && (uintptr_t)addr < (uintptr_t)e.base + e.size) {
+                ebase = e.base; wp = e.win_path;
+                break;
+            }
+        }
+    }
+    if (!ebase || wp.empty()) return false;
+    MBI m;
+    if (query(addr, &m) && m.State != MEM_FREE_ && m.Type == MEM_IMAGE_ && m.AllocationBase == ebase) {
+        if (out) *out = std::move(wp);
+        return true;
+    }
+    tt::ScopedLock lk(image_view_meta_lock);
+    if (image_views_meta) {
+        for (size_t i = 0; i < image_views_meta->size(); i++) {
+            if ((*image_views_meta)[i].base == ebase && (*image_views_meta)[i].win_path == wp) {
+                image_views_meta->erase(image_views_meta->begin() + i);
+                break;
+            }
+        }
+    }
+    return false;
+}
 /* Windows (kernel32 virtual.c tests): no allocation at an address -> STATUS_INVALID_ADDRESS, private memory
  * -> STATUS_CONFLICTING_ADDRESSES; a data view matches only itself (another view, even of the same
  * section, does not); an image matches images of the same file and data views of its file, but a data
@@ -650,16 +827,36 @@ static WINAPI NTSTATUS tt_NtAreMappedFilesTheSame(const void *a, const void *b)
     MBI m1, m2;
     if (!query(a, &m1) || !query(b, &m2) || m1.State == MEM_FREE_ || m2.State == MEM_FREE_) return ST_INVALID_ADDRESS;
     /* builtin DLLs' small fake images count as images too */
-    tt_module *ma = tt_find_module_by_addr(a), *mb = tt_find_module_by_addr(b);
-    if (ma) { m1.Type = MEM_IMAGE_; m1.AllocationBase = ma->base; }
-    if (mb) { m2.Type = MEM_IMAGE_; m2.AllocationBase = mb->base; }
+    mod_snap sa, sb;
+    {
+        tt::ModListRead rd;
+        if (tt_module *ma = tt_find_module_by_addr(a)) {
+            sa.found = true; sa.base = ma->base;
+            if (ma->unix_path) sa.unix_path = ma->unix_path;
+            if (ma->win_path) sa.win_path.assign((const char16_t *)ma->win_path);
+        }
+        if (tt_module *mb = tt_find_module_by_addr(b)) {
+            sb.found = true; sb.base = mb->base;
+            if (mb->unix_path) sb.unix_path = mb->unix_path;
+            if (mb->win_path) sb.win_path.assign((const char16_t *)mb->win_path);
+        }
+    }
+    if (sa.found) { m1.Type = MEM_IMAGE_; m1.AllocationBase = sa.base; }
+    if (sb.found) { m2.Type = MEM_IMAGE_; m2.AllocationBase = sb.base; }
     if ((m1.Type != MEM_MAPPED_ && m1.Type != MEM_IMAGE_) || (m2.Type != MEM_MAPPED_ && m2.Type != MEM_IMAGE_)) return ST_CONFLICTING_ADDRESSES;
     if (m1.AllocationBase == m2.AllocationBase) return ST_SUCCESS;   /* the same view or image */
     if (m1.Type == MEM_MAPPED_) return ST_NOT_SAME_DEVICE;
-    dev_t d1, d2; ino_t i1, i2;
-    if (!image_file_of(ma, &d1, &i1)) return ST_NOT_SAME_DEVICE;
-    bool f2 = m2.Type == MEM_IMAGE_ ? image_file_of(mb, &d2, &i2) : mapped_file_of(b, &d2, &i2);
-    return f2 && d1 == d2 && i1 == i2 ? ST_SUCCESS : ST_NOT_SAME_DEVICE;
+    image_id id1;
+    if (!resolve_image_id(a, m1, sa, &id1)) return ST_NOT_SAME_DEVICE;
+    if (m2.Type == MEM_IMAGE_) {
+        image_id id2;
+        if (!resolve_image_id(b, m2, sb, &id2)) return ST_NOT_SAME_DEVICE;
+        if (id1.has_file && id2.has_file && id1.dev == id2.dev && id1.ino == id2.ino) return ST_SUCCESS;
+        if (!id1.win_path.empty() && !id2.win_path.empty() && eq_u16_ci(id1.win_path, id2.win_path)) return ST_SUCCESS;
+        return ST_NOT_SAME_DEVICE;
+    }
+    dev_t d2; ino_t i2;
+    return id1.has_file && mapped_file_of(b, &d2, &i2) && id1.dev == d2 && id1.ino == i2 ? ST_SUCCESS : ST_NOT_SAME_DEVICE;
 }
 
 /* ================================================================== virtual memory */

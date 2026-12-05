@@ -2741,14 +2741,22 @@ static WINAPI BOOL tt_PrefetchVirtualMemory(HANDLE p, ULONG_PTR n, WIN32_MEMORY_
     }
     return TRUE;
 }
-/* the NT path of the file mapped at an address: loaded modules first, then /proc/self/maps */
+/* the NT path of the file mapped at an address: loaded modules first (including builtins via win_path),
+ * then SEC_IMAGE views (e.g. \KnownDlls\*), then /proc/self/maps */
 static WINAPI DWORD tt_K32GetMappedFileNameW(HANDLE p, void *addr, WCHAR *buf, DWORD size)
 {
     (void)p;
+    extern bool tt_image_view_win_path(const void *addr, std::u16string *out);   /* ntdll_vm.cpp */
     std::string unix_path;
-    tt_module *m = tt_find_module_by_addr(addr);
-    if (m && m->unix_path) unix_path = m->unix_path;
-    else {
+    std::u16string win_path;
+    {
+        tt::ModListRead rd;
+        if (tt_module *m = tt_find_module_by_addr(addr)) {
+            if (m->unix_path) unix_path = m->unix_path;
+            else if (m->win_path) win_path.assign((const char16_t *)m->win_path);
+        }
+    }
+    if (unix_path.empty() && win_path.empty() && !tt_image_view_win_path(addr, &win_path)) {
         FILE *f = fopen("/proc/self/maps", "r");
         char line[4096];
         while (f && fgets(line, sizeof line, f)) {
@@ -2756,16 +2764,27 @@ static WINAPI DWORD tt_K32GetMappedFileNameW(HANDLE p, void *addr, WCHAR *buf, D
             if (sscanf(line, "%lx-%lx %*s %*s %*s %*s %4095[^\n]", &lo, &hi, path) >= 2 && (uintptr_t)addr >= lo && (uintptr_t)addr < hi) { if (path[0] == '/') unix_path = path; break; }
         }
         if (f) fclose(f);
+        if (!strncmp(unix_path.c_str(), "/memfd:", 7) || !strncmp(unix_path.c_str(), "/dev/", 5)) unix_path.clear();   /* a mapping backed by the paging file (bug: named "\\memfd:titania-mapping (deleted)") */
     }
-    if (!strncmp(unix_path.c_str(), "/memfd:", 7) || !strncmp(unix_path.c_str(), "/dev/", 5)) unix_path.clear();   /* a mapping backed by the paging file (bug: named "\\memfd:titania-mapping (deleted)") */
-    if (unix_path.empty()) return set_error_ret(1006 /* ERROR_FILE_INVALID */, 0);
-    char *w = tt_unix_to_win(unix_path.c_str());
-    std::string nt = w[0] && w[1] == ':' ? tt_fp::nt_volume(w[0]) + (w + 2) : std::string(w);   /* bug: HarddiskVolume1 for every drive */
-    free(w);
-    WCHAR *ws = tt_u2w(nt.c_str(), -1); DWORD len = (DWORD)tt_wcslen(ws);
-    if (!buf || !size) { free(ws); return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0); }
+    std::u16string nt;
+    if (!win_path.empty()) {
+        nt = tt_fp::nt_path(win_path);
+    } else if (!unix_path.empty()) {
+        char *w = tt_unix_to_win(unix_path.c_str());
+        if (!w) return set_error_ret(1006 /* ERROR_FILE_INVALID */, 0);
+        std::string nts = w[0] && w[1] == ':' ? tt_fp::nt_volume(w[0]) + (w + 2) : std::string(w);   /* bug: HarddiskVolume1 for every drive */
+        free(w);
+        WCHAR *ws = tt_u2w(nts.c_str(), -1);
+        if (!ws) return set_error_ret(1006 /* ERROR_FILE_INVALID */, 0);
+        nt.assign((const char16_t *)ws);
+        free(ws);
+    } else {
+        return set_error_ret(1006 /* ERROR_FILE_INVALID */, 0);
+    }
+    DWORD len = (DWORD)nt.size();
+    if (!buf || !size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0);
     DWORD n = len < size ? len : size - 1;
-    memcpy(buf, ws, n * 2); buf[n] = 0; free(ws);
+    memcpy(buf, nt.c_str(), n * 2); buf[n] = 0;
     if (n < len) tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
     return n;
 }
