@@ -3922,6 +3922,997 @@ static void test_gamingtcui(void)
     FreeLibrary(mod);
 }
 
+/* ---- Topic 428: fwpuclnt.dll expanded API tests ---- */
+typedef struct { UINT32 size; UINT8 *data; } T428_BYTE_BLOB;
+typedef struct { UINT32 addr; UINT32 mask; } T428_V4_ADDR_MASK;
+typedef struct {
+    UINT32 type;
+    union {
+        UINT8 uint8;
+        UINT16 uint16;
+        UINT32 uint32;
+        UINT64 *uint64;
+        void *ptr;
+        T428_BYTE_BLOB *byteBlob;
+        WCHAR *unicodeString;
+        T428_V4_ADDR_MASK *v4AddrMask;
+    };
+} T428_VALUE0;
+typedef struct { WCHAR *name; WCHAR *description; } T428_DISPLAY_DATA0;
+typedef struct { GUID fieldKey; UINT32 matchType; T428_VALUE0 conditionValue; } T428_FILTER_COND0;
+typedef struct { UINT32 type; GUID calloutKey; } T428_ACTION0;
+typedef struct {
+    GUID sessionKey;
+    T428_DISPLAY_DATA0 displayData;
+    UINT32 flags;
+    UINT32 txnWaitTimeoutInMSec;
+    DWORD processId;
+    void *sid;
+    WCHAR *username;
+    BOOL kernelMode;
+} T428_SESSION0;
+typedef struct {
+    GUID providerKey;
+    T428_DISPLAY_DATA0 displayData;
+    UINT32 flags;
+    T428_BYTE_BLOB providerData;
+    WCHAR *serviceName;
+} T428_PROVIDER0;
+typedef struct {
+    GUID subLayerKey;
+    T428_DISPLAY_DATA0 displayData;
+    UINT16 flags;
+    GUID *providerKey;
+    T428_BYTE_BLOB providerData;
+    UINT16 weight;
+} T428_SUBLAYER0;
+typedef struct {
+    GUID calloutKey;
+    T428_DISPLAY_DATA0 displayData;
+    UINT32 flags;
+    GUID *providerKey;
+    T428_BYTE_BLOB providerData;
+    GUID applicableLayer;
+    UINT32 calloutId;
+} T428_CALLOUT0;
+typedef struct {
+    GUID filterKey;
+    T428_DISPLAY_DATA0 displayData;
+    UINT32 flags;
+    GUID *providerKey;
+    T428_BYTE_BLOB providerData;
+    GUID layerKey;
+    GUID subLayerKey;
+    T428_VALUE0 weight;
+    UINT32 numFilterConditions;
+    T428_FILTER_COND0 *filterCondition;
+    T428_ACTION0 action;
+    union { UINT64 rawContext; GUID providerContextKey; };
+    GUID *reserved;
+    UINT64 filterId;
+    T428_VALUE0 effectiveWeight;
+} T428_FILTER0;
+typedef struct { UINT32 numKeyMods; GUID *keyModKeys; } T428_KEYING_POLICY0;
+typedef struct { UINT32 type; T428_VALUE0 value; } T428_CLASSIFY_OPTION0;
+typedef struct { UINT32 numOptions; T428_CLASSIFY_OPTION0 *options; } T428_CLASSIFY_OPTIONS0;
+typedef struct { UINT32 lifetimeSeconds, lifetimeKilobytes, lifetimePackets; } T428_SA_LIFETIME0;
+typedef struct { UINT32 idleTimeoutSeconds, idleTimeoutSecondsFailOver; } T428_SA_IDLE_TIMEOUT0;
+typedef struct { UINT32 authType, authConfig; } T428_AUTH_TRANSFORM_ID0;
+typedef struct { UINT32 cipherType, cipherConfig; } T428_CIPHER_TRANSFORM_ID0;
+typedef struct { T428_AUTH_TRANSFORM_ID0 authTransformId; GUID *cryptoModuleId; } T428_AUTH_TRANSFORM0;
+typedef struct { T428_CIPHER_TRANSFORM_ID0 cipherTransformId; GUID *cryptoModuleId; } T428_CIPHER_TRANSFORM0;
+typedef struct { T428_AUTH_TRANSFORM0 authTransform; T428_CIPHER_TRANSFORM0 cipherTransform; } T428_AUTH_AND_CIPHER_TRANSFORM0;
+typedef struct {
+    UINT32 ipsecTransformType;
+    union {
+        T428_AUTH_TRANSFORM0 *ahTransform;
+        T428_CIPHER_TRANSFORM0 *espCipherTransform;
+        T428_AUTH_AND_CIPHER_TRANSFORM0 *espAuthAndCipherTransform;
+    };
+} T428_SA_TRANSFORM0;
+typedef struct {
+    T428_SA_LIFETIME0 lifetime;
+    UINT32 numSaTransforms;
+    T428_SA_TRANSFORM0 *saTransforms;
+    UINT32 pfsGroup;
+} T428_IPSEC_PROPOSAL0;
+typedef struct {
+    UINT32 ipVersion;
+    union { UINT32 localV4Address; UINT8 localV6Address[16]; };
+    union { UINT32 remoteV4Address; UINT8 remoteV6Address[16]; };
+} T428_TUNNEL_ENDPOINTS0;
+typedef struct {
+    UINT32 flags;
+    UINT32 numIpsecProposals;
+    T428_IPSEC_PROPOSAL0 *ipsecProposals;
+    T428_TUNNEL_ENDPOINTS0 tunnelEndpoints;
+    T428_SA_IDLE_TIMEOUT0 saIdleTimeout;
+    void *emPolicy;
+} T428_TUNNEL_POLICY0;
+typedef struct {
+    UINT32 cipherAlgo, cipherKeyLen, cipherRounds;
+    UINT32 integrityAlgo;
+    UINT32 maxLifetimeSeconds;
+    UINT32 dhGroup;
+    UINT32 quickModeLimit;
+} T428_IKE_PROPOSAL0;
+typedef struct {
+    UINT32 softExpirationTime;
+    UINT32 numAuthenticationMethods;
+    void *authenticationMethods;
+    UINT32 initiatorImpersonationType;
+    UINT32 numIkeProposals;
+    T428_IKE_PROPOSAL0 *ikeProposals;
+    UINT32 flags;
+    UINT32 maxDynamicFilters;
+} T428_IKE_POLICY0;
+typedef struct {
+    GUID providerContextKey;
+    T428_DISPLAY_DATA0 displayData;
+    UINT32 flags;
+    GUID *providerKey;
+    T428_BYTE_BLOB providerData;
+    UINT32 type;
+    union {
+        T428_KEYING_POLICY0 *keyingPolicy;
+        T428_TUNNEL_POLICY0 *ikeQmTunnelPolicy;
+        T428_IKE_POLICY0 *ikeMmPolicy;
+        T428_BYTE_BLOB *dataBuffer;
+        T428_CLASSIFY_OPTIONS0 *classifyOptions;
+    };
+    UINT64 providerContextId;
+} T428_PROVIDER_CONTEXT0;
+typedef struct { GUID *providerKey; UINT32 providerContextType; } T428_PC_ENUM_TEMPLATE0;
+typedef struct { GUID *providerKey; GUID layerKey; } T428_CALLOUT_ENUM_TEMPLATE0;
+typedef struct { GUID *providerKey; } T428_SUBLAYER_ENUM_TEMPLATE0;
+typedef struct { UINT64 reserved; } T428_PROVIDER_ENUM_TEMPLATE0;
+typedef struct {
+    GUID *providerKey;
+    GUID layerKey;
+    UINT32 enumType;
+    UINT32 flags;
+    void *providerContextTemplate;
+    UINT32 numFilterConditions;
+    T428_FILTER_COND0 *filterCondition;
+    UINT32 actionMask;
+    GUID *calloutKey;
+} T428_FILTER_ENUM_TEMPLATE0;
+typedef struct { void *enumTemplate; UINT32 flags; GUID sessionKey; } T428_SUBSCRIPTION0;
+typedef struct { UINT32 changeType; GUID calloutKey; UINT32 calloutId; } T428_CALLOUT_CHANGE0;
+typedef struct { UINT32 changeType; GUID filterKey; UINT64 filterId; } T428_FILTER_CHANGE0;
+typedef struct { UINT32 changeType; GUID providerKey; } T428_PROVIDER_CHANGE0;
+typedef struct { UINT32 changeType; GUID providerContextKey; UINT64 providerContextId; } T428_PC_CHANGE0;
+typedef struct { UINT32 changeType; GUID subLayerKey; } T428_SUBLAYER_CHANGE0;
+typedef struct {
+    FILETIME startTime;
+    FILETIME endTime;
+    UINT32 numFilterConditions;
+    T428_FILTER_COND0 *filterCondition;
+} T428_NET_EVENT_ENUM_TEMPLATE0;
+typedef struct {
+    UINT32 activeSas, pendingSaNegotiations, totalSasAdded, totalSasDeleted, successfulRekeys, activeTunnels, offloadedSas;
+    UINT32 espDrops[5];
+    UINT32 ahDrops[4];
+    UINT32 aggDrops[9];
+    UINT64 inboundTraffic[6];
+    UINT64 outboundTraffic[6];
+} T428_IPSEC_STATS0;
+typedef struct {
+    UINT32 ipVersion;
+    union { UINT32 localV4Address; UINT8 localV6Address[16]; };
+    union { UINT32 remoteV4Address; UINT8 remoteV6Address[16]; };
+    UINT32 trafficType;
+    union { UINT64 ipsecFilterId; UINT64 tunnelPolicyId; };
+    UINT16 remotePort;
+} T428_IPSEC_TRAFFIC0;
+typedef struct { T428_AUTH_TRANSFORM0 authTransform; T428_BYTE_BLOB authKey; } T428_SA_AUTH_INFO0;
+typedef struct { T428_CIPHER_TRANSFORM0 cipherTransform; T428_BYTE_BLOB cipherKey; } T428_SA_CIPHER_INFO0;
+typedef struct { T428_SA_CIPHER_INFO0 saCipherInformation; T428_SA_AUTH_INFO0 saAuthInformation; } T428_SA_AUTH_AND_CIPHER_INFO0;
+typedef struct {
+    UINT32 spi;
+    UINT32 saTransformType;
+    union {
+        T428_SA_AUTH_INFO0 *ahInformation;
+        T428_SA_CIPHER_INFO0 *espCipherInformation;
+        T428_SA_AUTH_AND_CIPHER_INFO0 *espAuthAndCipherInformation;
+    };
+} T428_IPSEC_SA0;
+typedef struct { UINT32 type, principal, mode; UINT64 token; } T428_IPSEC_TOKEN0;
+typedef struct {
+    WCHAR *mmTargetName;
+    WCHAR *emTargetName;
+    UINT32 numTokens;
+    T428_IPSEC_TOKEN0 *tokens;
+    UINT64 explicitCredentials;
+    UINT64 logonId;
+} T428_IPSEC_ID0;
+typedef struct { GUID keyModuleKey; T428_BYTE_BLOB stateBlob; } T428_KEYMODULE_STATE0;
+typedef struct {
+    UINT32 flags;
+    T428_SA_LIFETIME0 lifetime;
+    UINT32 idleTimeoutSeconds;
+    UINT32 ndAllowClearTimeoutSeconds;
+    T428_IPSEC_ID0 *ipsecId;
+    UINT32 napContext;
+    UINT32 qmSaId;
+    UINT32 numSAs;
+    T428_IPSEC_SA0 *saList;
+    T428_KEYMODULE_STATE0 *keyModuleState;
+    UINT32 ipVersion;
+    UINT32 peerV4PrivateAddress;
+    UINT64 mmSaId;
+    UINT32 pfsGroup;
+} T428_IPSEC_SA_BUNDLE0;
+typedef struct {
+    UINT32 ipVersion;
+    UINT32 saDirection;
+    T428_IPSEC_TRAFFIC0 traffic;
+    T428_IPSEC_SA_BUNDLE0 saBundle;
+    void *udpEncapsulation;
+    void *transportFilter;
+} T428_IPSEC_SA_DETAILS0;
+typedef struct {
+    UINT64 saContextId;
+    T428_IPSEC_SA_DETAILS0 *inboundSa;
+    T428_IPSEC_SA_DETAILS0 *outboundSa;
+} T428_IPSEC_SA_CONTEXT0;
+typedef struct { T428_VALUE0 localSubNet; T428_VALUE0 remoteSubNet; } T428_SA_CTX_ENUM_TEMPLATE0;
+
+typedef struct {
+    int adds;
+    int deletes;
+    GUID last_key;
+    UINT64 last_id;
+    /* For re-entrant callback verification */
+    HANDLE eng;
+    HANDLE self_sub;
+    DWORD (WINAPI *pUnsub)(HANDLE, HANDLE);
+    DWORD (WINAPI *pGetById)(HANDLE, UINT64, T428_FILTER0 **);
+    void  (WINAPI *pFree)(void **);
+    int reentrant_ok;
+} T428_SubCtx;
+
+static void CALLBACK t428_provider_cb(void *ctx, const T428_PROVIDER_CHANGE0 *ch)
+{
+    T428_SubCtx *c = (T428_SubCtx *)ctx;
+    if (ch->changeType == 1) c->adds++;
+    else if (ch->changeType == 2) c->deletes++;
+    c->last_key = ch->providerKey;
+}
+static void CALLBACK t428_sublayer_cb(void *ctx, const T428_SUBLAYER_CHANGE0 *ch)
+{
+    T428_SubCtx *c = (T428_SubCtx *)ctx;
+    if (ch->changeType == 1) c->adds++;
+    else if (ch->changeType == 2) c->deletes++;
+    c->last_key = ch->subLayerKey;
+}
+static void CALLBACK t428_callout_cb(void *ctx, const T428_CALLOUT_CHANGE0 *ch)
+{
+    T428_SubCtx *c = (T428_SubCtx *)ctx;
+    if (ch->changeType == 1) c->adds++;
+    else if (ch->changeType == 2) c->deletes++;
+    c->last_key = ch->calloutKey;
+    c->last_id = ch->calloutId;
+}
+static void CALLBACK t428_pc_cb(void *ctx, const T428_PC_CHANGE0 *ch)
+{
+    T428_SubCtx *c = (T428_SubCtx *)ctx;
+    if (ch->changeType == 1) c->adds++;
+    else if (ch->changeType == 2) c->deletes++;
+    c->last_key = ch->providerContextKey;
+    c->last_id = ch->providerContextId;
+}
+static void CALLBACK t428_filter_cb(void *ctx, const T428_FILTER_CHANGE0 *ch)
+{
+    T428_SubCtx *c = (T428_SubCtx *)ctx;
+    if (ch->changeType == 1) c->adds++;
+    else if (ch->changeType == 2) c->deletes++;
+    c->last_key = ch->filterKey;
+    c->last_id = ch->filterId;
+    /* Re-entrantly query engine and self-unsubscribe outside lock if requested */
+    if (c->pGetById && ch->changeType == 1) {
+        T428_FILTER0 *f = NULL;
+        if (c->pGetById(c->eng, ch->filterId, &f) == 0 && f) {
+            c->reentrant_ok++;
+            c->pFree((void **)&f);
+        }
+    }
+    if (c->pUnsub && c->self_sub) {
+        HANDLE h = c->self_sub;
+        c->self_sub = NULL;
+        if (c->pUnsub(c->eng, h) == 0) c->reentrant_ok += 10;
+    }
+}
+
+static void test_fwpuclnt_428(void)
+{
+    HMODULE mod = LoadLibraryA("fwpuclnt.dll");
+    CHECK(mod != NULL, "LoadLibraryA(fwpuclnt.dll)");
+    if (!mod) return;
+
+#define F428_LOAD_TYPED(name, t) t p_##name = (t)GetProcAddress(mod, #name); CHECK(p_##name != NULL, "GetProcAddress(" #name ")")
+#define F428_LOAD(name, ret, args) typedef ret (WINAPI *t428_##name##_t) args; t428_##name##_t p_##name = (t428_##name##_t)GetProcAddress(mod, #name); CHECK(p_##name != NULL, "GetProcAddress(" #name ")")
+    F428_LOAD(FwpmEngineOpen0, DWORD, (const WCHAR *, UINT32, void *, const T428_SESSION0 *, HANDLE *));
+    F428_LOAD(FwpmEngineClose0, DWORD, (HANDLE));
+    F428_LOAD(FwpmFreeMemory0, void, (void **));
+    F428_LOAD(FwpmTransactionBegin0, DWORD, (HANDLE, UINT32));
+    F428_LOAD(FwpmTransactionCommit0, DWORD, (HANDLE));
+    F428_LOAD(FwpmTransactionAbort0, DWORD, (HANDLE));
+    F428_LOAD(FwpmProviderAdd0, DWORD, (HANDLE, const T428_PROVIDER0 *, void *));
+    F428_LOAD(FwpmProviderDeleteByKey0, DWORD, (HANDLE, const GUID *));
+    F428_LOAD(FwpmSubLayerAdd0, DWORD, (HANDLE, const T428_SUBLAYER0 *, void *));
+    F428_LOAD(FwpmSubLayerDeleteByKey0, DWORD, (HANDLE, const GUID *));
+    F428_LOAD(FwpmCalloutAdd0, DWORD, (HANDLE, const T428_CALLOUT0 *, void *, UINT32 *));
+    F428_LOAD(FwpmCalloutDeleteByKey0, DWORD, (HANDLE, const GUID *));
+    F428_LOAD(FwpmFilterAdd0, DWORD, (HANDLE, const T428_FILTER0 *, void *, UINT64 *));
+    F428_LOAD(FwpmFilterGetById0, DWORD, (HANDLE, UINT64, T428_FILTER0 **));
+    F428_LOAD(FwpmFilterDeleteById0, DWORD, (HANDLE, UINT64));
+    F428_LOAD(FwpmFilterDeleteByKey0, DWORD, (HANDLE, const GUID *));
+
+    F428_LOAD(FwpmEngineGetOption0, DWORD, (HANDLE, UINT32, T428_VALUE0 **));
+    F428_LOAD(FwpmEngineSetOption0, DWORD, (HANDLE, UINT32, const T428_VALUE0 *));
+
+    typedef DWORD (WINAPI *get_sec_t)(HANDLE, SECURITY_INFORMATION, PSID *, PSID *, PACL *, PACL *, PSECURITY_DESCRIPTOR *);
+    typedef DWORD (WINAPI *set_sec_t)(HANDLE, SECURITY_INFORMATION, const SID *, const SID *, const ACL *, const ACL *);
+    typedef DWORD (WINAPI *get_sec_key_t)(HANDLE, const GUID *, SECURITY_INFORMATION, PSID *, PSID *, PACL *, PACL *, PSECURITY_DESCRIPTOR *);
+    typedef DWORD (WINAPI *set_sec_key_t)(HANDLE, const GUID *, SECURITY_INFORMATION, const SID *, const SID *, const ACL *, const ACL *);
+    F428_LOAD_TYPED(FwpmEngineGetSecurityInfo0, get_sec_t);
+    F428_LOAD_TYPED(FwpmEngineSetSecurityInfo0, set_sec_t);
+    F428_LOAD_TYPED(FwpmNetEventsGetSecurityInfo0, get_sec_t);
+    F428_LOAD_TYPED(FwpmNetEventsSetSecurityInfo0, set_sec_t);
+    F428_LOAD_TYPED(FwpmCalloutGetSecurityInfoByKey0, get_sec_key_t);
+    F428_LOAD_TYPED(FwpmCalloutSetSecurityInfoByKey0, set_sec_key_t);
+    F428_LOAD_TYPED(FwpmFilterGetSecurityInfoByKey0, get_sec_key_t);
+    F428_LOAD_TYPED(FwpmFilterSetSecurityInfoByKey0, set_sec_key_t);
+    F428_LOAD_TYPED(FwpmLayerGetSecurityInfoByKey0, get_sec_key_t);
+    F428_LOAD_TYPED(FwpmLayerSetSecurityInfoByKey0, set_sec_key_t);
+    F428_LOAD_TYPED(FwpmProviderGetSecurityInfoByKey0, get_sec_key_t);
+    F428_LOAD_TYPED(FwpmProviderSetSecurityInfoByKey0, set_sec_key_t);
+    F428_LOAD_TYPED(FwpmProviderContextGetSecurityInfoByKey0, get_sec_key_t);
+    F428_LOAD_TYPED(FwpmProviderContextSetSecurityInfoByKey0, set_sec_key_t);
+    F428_LOAD_TYPED(FwpmSubLayerGetSecurityInfoByKey0, get_sec_key_t);
+    F428_LOAD_TYPED(FwpmSubLayerSetSecurityInfoByKey0, set_sec_key_t);
+
+    typedef DWORD (WINAPI *sub_t)(HANDLE, const T428_SUBSCRIPTION0 *, void *, void *, HANDLE *);
+    typedef DWORD (WINAPI *unsub_t)(HANDLE, HANDLE);
+    typedef DWORD (WINAPI *subget_t)(HANDLE, T428_SUBSCRIPTION0 ***, UINT32 *);
+    F428_LOAD_TYPED(FwpmCalloutSubscribeChanges0, sub_t);
+    F428_LOAD_TYPED(FwpmCalloutUnsubscribeChanges0, unsub_t);
+    F428_LOAD_TYPED(FwpmCalloutSubscriptionsGet0, subget_t);
+    F428_LOAD_TYPED(FwpmFilterSubscribeChanges0, sub_t);
+    F428_LOAD_TYPED(FwpmFilterUnsubscribeChanges0, unsub_t);
+    F428_LOAD_TYPED(FwpmFilterSubscriptionsGet0, subget_t);
+    F428_LOAD_TYPED(FwpmProviderSubscribeChanges0, sub_t);
+    F428_LOAD_TYPED(FwpmProviderUnsubscribeChanges0, unsub_t);
+    F428_LOAD_TYPED(FwpmProviderSubscriptionsGet0, subget_t);
+    F428_LOAD_TYPED(FwpmProviderContextSubscribeChanges0, sub_t);
+    F428_LOAD_TYPED(FwpmProviderContextUnsubscribeChanges0, unsub_t);
+    F428_LOAD_TYPED(FwpmProviderContextSubscriptionsGet0, subget_t);
+    F428_LOAD_TYPED(FwpmSubLayerSubscribeChanges0, sub_t);
+    F428_LOAD_TYPED(FwpmSubLayerUnsubscribeChanges0, unsub_t);
+    F428_LOAD_TYPED(FwpmSubLayerSubscriptionsGet0, subget_t);
+
+    F428_LOAD(FwpmProviderContextAdd0, DWORD, (HANDLE, const T428_PROVIDER_CONTEXT0 *, void *, UINT64 *));
+    F428_LOAD(FwpmProviderContextDeleteById0, DWORD, (HANDLE, UINT64));
+    F428_LOAD(FwpmProviderContextDeleteByKey0, DWORD, (HANDLE, const GUID *));
+    F428_LOAD(FwpmProviderContextGetById0, DWORD, (HANDLE, UINT64, T428_PROVIDER_CONTEXT0 **));
+    F428_LOAD(FwpmProviderContextGetByKey0, DWORD, (HANDLE, const GUID *, T428_PROVIDER_CONTEXT0 **));
+    F428_LOAD(FwpmProviderContextCreateEnumHandle0, DWORD, (HANDLE, const T428_PC_ENUM_TEMPLATE0 *, HANDLE *));
+    F428_LOAD(FwpmProviderContextEnum0, DWORD, (HANDLE, HANDLE, UINT32, T428_PROVIDER_CONTEXT0 ***, UINT32 *));
+    F428_LOAD(FwpmProviderContextDestroyEnumHandle0, DWORD, (HANDLE, HANDLE));
+
+    F428_LOAD(FwpmNetEventCreateEnumHandle0, DWORD, (HANDLE, const T428_NET_EVENT_ENUM_TEMPLATE0 *, HANDLE *));
+    F428_LOAD(FwpmNetEventEnum0, DWORD, (HANDLE, HANDLE, UINT32, void ***, UINT32 *));
+    F428_LOAD(FwpmNetEventDestroyEnumHandle0, DWORD, (HANDLE, HANDLE));
+
+    F428_LOAD(FwpmIPsecTunnelAdd0, DWORD, (HANDLE, UINT32, const T428_PROVIDER_CONTEXT0 *, const T428_PROVIDER_CONTEXT0 *, UINT32, const T428_FILTER_COND0 *, void *));
+    F428_LOAD(FwpmIPsecTunnelDeleteByKey0, DWORD, (HANDLE, const GUID *));
+    F428_LOAD(FwpsOpenToken0, DWORD, (HANDLE, LUID, DWORD, HANDLE *));
+    F428_LOAD(IPsecGetStatistics0, DWORD, (HANDLE, T428_IPSEC_STATS0 *));
+    F428_LOAD(IPsecSaContextCreate0, DWORD, (HANDLE, const T428_IPSEC_TRAFFIC0 *, UINT64 *, UINT64 *));
+    F428_LOAD(IPsecSaContextAddInbound0, DWORD, (HANDLE, UINT64, const T428_IPSEC_SA_BUNDLE0 *));
+    F428_LOAD(IPsecSaContextAddOutbound0, DWORD, (HANDLE, UINT64, const T428_IPSEC_SA_BUNDLE0 *));
+    F428_LOAD(IPsecSaContextDeleteById0, DWORD, (HANDLE, UINT64));
+    F428_LOAD(IPsecSaContextCreateEnumHandle0, DWORD, (HANDLE, const T428_SA_CTX_ENUM_TEMPLATE0 *, HANDLE *));
+    F428_LOAD(IPsecSaContextEnum0, DWORD, (HANDLE, HANDLE, UINT32, T428_IPSEC_SA_CONTEXT0 ***, UINT32 *));
+    F428_LOAD(IPsecSaContextDestroyEnumHandle0, DWORD, (HANDLE, HANDLE));
+#undef F428_LOAD
+#undef F428_LOAD_TYPED
+
+    HANDLE eng = NULL;
+    CHECK(p_FwpmEngineOpen0(NULL, 10, NULL, NULL, &eng) == 0 && eng != NULL, "FwpmEngineOpen0");
+    if (!eng) { FreeLibrary(mod); return; }
+
+    /* ---- 1. Engine Options ---- */
+    T428_VALUE0 *optVal = NULL;
+    CHECK(p_FwpmEngineGetOption0(eng, 0, NULL) == 0x8032001Cu, "GetOption NULL -> FWP_E_NULL_POINTER");
+    CHECK(p_FwpmEngineGetOption0(eng, 99, &optVal) == 0x80320035u, "GetOption invalid -> FWP_E_INVALID_PARAMETER");
+    CHECK(p_FwpmEngineGetOption0(eng, 0, &optVal) == 0 && optVal && optVal->type == 3 && optVal->uint32 == 0,
+          "GetOption default COLLECT_NET_EVENTS == 0");
+    p_FwpmFreeMemory0((void **)&optVal);
+    CHECK(optVal == NULL, "FwpmFreeMemory0 cleared optVal");
+
+    T428_VALUE0 setV;
+    memset(&setV, 0, sizeof setV);
+    setV.type = 1; /* FWP_UINT8 -> mismatch */
+    setV.uint8 = 1;
+    CHECK(p_FwpmEngineSetOption0(eng, 0, NULL) == 0x8032001Cu, "SetOption NULL -> FWP_E_NULL_POINTER");
+    CHECK(p_FwpmEngineSetOption0(eng, 0, &setV) == 0x80320027u, "SetOption wrong type -> FWP_E_TYPE_MISMATCH");
+    setV.type = 3; setV.uint32 = 2;
+    CHECK(p_FwpmEngineSetOption0(eng, 0, &setV) == 0x80320035u, "SetOption COLLECT_NET_EVENTS=2 -> INVALID_PARAMETER");
+    setV.uint32 = 1;
+    CHECK(p_FwpmEngineSetOption0(eng, 0, &setV) == 0, "SetOption COLLECT_NET_EVENTS=1");
+    setV.uint32 = 3;
+    CHECK(p_FwpmEngineSetOption0(eng, 1, &setV) == 0, "SetOption NET_EVENT_MATCH_ANY_KEYWORDS=3");
+    setV.uint32 = 5000;
+    CHECK(p_FwpmEngineSetOption0(eng, 5, &setV) == 0, "SetOption TXN_WATCHDOG_TIMEOUT=5000");
+
+    CHECK(p_FwpmEngineGetOption0(eng, 0, &optVal) == 0 && optVal && optVal->type == 3 && optVal->uint32 == 1, "GetOption 0 == 1");
+    p_FwpmFreeMemory0((void **)&optVal);
+    CHECK(p_FwpmEngineGetOption0(eng, 1, &optVal) == 0 && optVal && optVal->uint32 == 3, "GetOption 1 == 3");
+    p_FwpmFreeMemory0((void **)&optVal);
+    CHECK(p_FwpmEngineGetOption0(eng, 5, &optVal) == 0 && optVal && optVal->uint32 == 5000, "GetOption 5 == 5000");
+    p_FwpmFreeMemory0((void **)&optVal);
+
+    /* Inside txn SetOption must fail with FWP_E_TXN_IN_PROGRESS */
+    CHECK(p_FwpmTransactionBegin0(eng, 0) == 0, "TxnBegin for SetOption check");
+    setV.uint32 = 0;
+    CHECK(p_FwpmEngineSetOption0(eng, 0, &setV) == 0x8032000Eu, "SetOption in txn -> FWP_E_TXN_IN_PROGRESS");
+    CHECK(p_FwpmTransactionAbort0(eng) == 0, "TxnAbort");
+
+    /* ---- 2. Security Descriptors (Engine, NetEvents, Layer, Provider, SubLayer, Callout, Filter, ProviderContext) ---- */
+    PSID sidO = NULL, sidG = NULL;
+    PACL dacl = NULL, sacl = NULL;
+    PSECURITY_DESCRIPTOR pSD = NULL;
+    CHECK(p_FwpmEngineGetSecurityInfo0(eng, OWNER_SECURITY_INFORMATION, &sidO, NULL, NULL, NULL, NULL) == 0x8032001Cu,
+          "EngineGetSecurityInfo NULL ppSD -> FWP_E_NULL_POINTER");
+    CHECK(p_FwpmEngineGetSecurityInfo0(eng, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+          &sidO, &sidG, &dacl, &sacl, &pSD) == 0 && pSD != NULL, "EngineGetSecurityInfo default");
+    if (pSD) {
+        DWORD sdLen = GetSecurityDescriptorLength(pSD);
+        const BYTE *base = (const BYTE *)pSD;
+        CHECK(IsValidSecurityDescriptor(pSD), "Engine SD is valid");
+        CHECK(sidO != NULL && IsValidSid(sidO) && (const BYTE *)sidO >= base && (const BYTE *)sidO < base + sdLen,
+              "Engine sidOwner inside single SD block");
+        CHECK(sidG != NULL && IsValidSid(sidG) && (const BYTE *)sidG >= base && (const BYTE *)sidG < base + sdLen,
+              "Engine sidGroup inside single SD block");
+        CHECK(dacl != NULL && IsValidAcl(dacl) && (const BYTE *)dacl >= base && (const BYTE *)dacl < base + sdLen,
+              "Engine dacl inside single SD block");
+        CHECK(sacl == NULL, "Engine unrequested sacl is NULL");
+        p_FwpmFreeMemory0(&pSD);
+        CHECK(pSD == NULL, "FwpmFreeMemory0 freed Engine SD");
+    }
+
+    /* Build custom Everyone SID (S-1-1-0) and custom 1-ACE DACL */
+    BYTE everyoneSid[12] = { 1, 1, 0,0,0,0,0,1, 0,0,0,0 };
+    BYTE customDacl[28] = {
+        2, 0, 28, 0, 1, 0, 0, 0,
+        0, 0, 20, 0, 0xFF, 0x0F, 0x1F, 0x00,
+        1, 1, 0,0,0,0,0,1, 0,0,0,0
+    };
+    CHECK(p_FwpmEngineSetSecurityInfo0(eng, 0, NULL, NULL, NULL, NULL) == 0x80320035u, "EngineSetSecurityInfo 0 -> INVALID_PARAM");
+    CHECK(p_FwpmEngineSetSecurityInfo0(eng, OWNER_SECURITY_INFORMATION, (const SID *)everyoneSid, NULL, NULL, NULL) == 0,
+          "EngineSetSecurityInfo Owner=Everyone");
+    CHECK(p_FwpmEngineSetSecurityInfo0(eng, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+          NULL, NULL, (const ACL *)customDacl, NULL) == 0, "EngineSetSecurityInfo Protected DACL");
+    CHECK(p_FwpmEngineGetSecurityInfo0(eng, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+          &sidO, NULL, &dacl, NULL, &pSD) == 0 && pSD != NULL, "EngineGetSecurityInfo after Set");
+    if (pSD) {
+        WORD ctrl = 0; DWORD rev = 0;
+        CHECK(sidO && EqualSid(sidO, everyoneSid), "Engine owner updated to Everyone");
+        CHECK(GetSecurityDescriptorControl(pSD, &ctrl, &rev) && (ctrl & SE_DACL_PROTECTED), "Engine DACL protected flag preserved");
+        p_FwpmFreeMemory0(&pSD);
+    }
+
+    /* NetEvents security info */
+    CHECK(p_FwpmNetEventsSetSecurityInfo0(eng, OWNER_SECURITY_INFORMATION, (const SID *)everyoneSid, NULL, NULL, NULL) == 0,
+          "NetEventsSetSecurityInfo");
+    CHECK(p_FwpmNetEventsGetSecurityInfo0(eng, OWNER_SECURITY_INFORMATION, &sidO, NULL, NULL, NULL, &pSD) == 0 &&
+          pSD && sidO && EqualSid(sidO, everyoneSid), "NetEventsGetSecurityInfo round-trip");
+    p_FwpmFreeMemory0(&pSD);
+
+    /* Layer security info */
+    const GUID kLayerOutV4 = { 0x1e5c9fae, 0x8a84, 0x4135, { 0xa3, 0x31, 0x95, 0x0b, 0x54, 0x22, 0x9e, 0xcd } };
+    const GUID kBogusGuid  = { 0xdeadbeef, 0x1234, 0x5678, { 0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33, 0x44 } };
+    CHECK(p_FwpmLayerGetSecurityInfoByKey0(eng, &kBogusGuid, OWNER_SECURITY_INFORMATION, &sidO, NULL, NULL, NULL, &pSD) == 0x80320004u,
+          "LayerGetSecurityInfo missing -> FWP_E_LAYER_NOT_FOUND");
+    CHECK(p_FwpmLayerSetSecurityInfoByKey0(eng, &kLayerOutV4, OWNER_SECURITY_INFORMATION, (const SID *)everyoneSid, NULL, NULL, NULL) == 0,
+          "LayerSetSecurityInfoByKey0");
+    CHECK(p_FwpmLayerGetSecurityInfoByKey0(eng, &kLayerOutV4, OWNER_SECURITY_INFORMATION, &sidO, NULL, NULL, NULL, &pSD) == 0 &&
+          pSD && sidO && EqualSid(sidO, everyoneSid), "LayerGetSecurityInfoByKey0 round-trip");
+    p_FwpmFreeMemory0(&pSD);
+
+    /* ---- 3. Subscriptions + Provider/SubLayer/Callout/ProviderContext/Filter CRUD + SDs ---- */
+    const GUID kProvKey    = { 0x42800001, 0x1111, 0x4222, { 0x83, 0x33, 0x44, 0x44, 0x55, 0x55, 0x66, 0x01 } };
+    const GUID kSubKey     = { 0x42800002, 0x1111, 0x4222, { 0x83, 0x33, 0x44, 0x44, 0x55, 0x55, 0x66, 0x02 } };
+    const GUID kCalloutKey = { 0x42800003, 0x1111, 0x4222, { 0x83, 0x33, 0x44, 0x44, 0x55, 0x55, 0x66, 0x03 } };
+    const GUID kPcKey1     = { 0x42800004, 0x1111, 0x4222, { 0x83, 0x33, 0x44, 0x44, 0x55, 0x55, 0x66, 0x04 } };
+    const GUID kPcKey2     = { 0x42800005, 0x1111, 0x4222, { 0x83, 0x33, 0x44, 0x44, 0x55, 0x55, 0x66, 0x05 } };
+    const GUID kPcKey3     = { 0x42800006, 0x1111, 0x4222, { 0x83, 0x33, 0x44, 0x44, 0x55, 0x55, 0x66, 0x06 } };
+    const GUID kFilterKey  = { 0x42800007, 0x1111, 0x4222, { 0x83, 0x33, 0x44, 0x44, 0x55, 0x55, 0x66, 0x07 } };
+
+    T428_SubCtx provCb = {0}, slCb = {0}, coCb = {0}, pcCb = {0}, filtCb = {0}, filtReentCb = {0};
+    HANDLE hSubProv = NULL, hSubSl = NULL, hSubCo = NULL, hSubPc = NULL, hSubFilt = NULL, hSubReent = NULL;
+    T428_SUBSCRIPTION0 subDesc;
+    memset(&subDesc, 0, sizeof subDesc);
+    subDesc.flags = 3; /* NOTIFY_ON_ADD | NOTIFY_ON_DELETE */
+
+    CHECK(p_FwpmProviderSubscribeChanges0(eng, NULL, (void *)t428_provider_cb, &provCb, &hSubProv) == 0x8032001Cu,
+          "Subscribe NULL sub -> FWP_E_NULL_POINTER");
+    CHECK(p_FwpmProviderSubscribeChanges0(eng, &subDesc, NULL, &provCb, &hSubProv) == 0x8032001Cu,
+          "Subscribe NULL cb -> FWP_E_NULL_POINTER");
+    subDesc.flags = 0x80;
+    CHECK(p_FwpmProviderSubscribeChanges0(eng, &subDesc, (void *)t428_provider_cb, &provCb, &hSubProv) == 0x8032001Eu,
+          "Subscribe bad flags -> FWP_E_INVALID_FLAGS");
+    subDesc.flags = 3;
+
+    CHECK(p_FwpmProviderSubscribeChanges0(eng, &subDesc, (void *)t428_provider_cb, &provCb, &hSubProv) == 0 && hSubProv,
+          "ProviderSubscribeChanges0");
+
+    T428_SUBLAYER_ENUM_TEMPLATE0 slTmpl = { (GUID *)&kProvKey };
+    subDesc.enumTemplate = &slTmpl;
+    CHECK(p_FwpmSubLayerSubscribeChanges0(eng, &subDesc, (void *)t428_sublayer_cb, &slCb, &hSubSl) == 0 && hSubSl,
+          "SubLayerSubscribeChanges0 (filtered by providerKey)");
+
+    T428_CALLOUT_ENUM_TEMPLATE0 coTmpl = { (GUID *)&kProvKey, kLayerOutV4 };
+    subDesc.enumTemplate = &coTmpl;
+    CHECK(p_FwpmCalloutSubscribeChanges0(eng, &subDesc, (void *)t428_callout_cb, &coCb, &hSubCo) == 0 && hSubCo,
+          "CalloutSubscribeChanges0 (filtered by provider+layer)");
+
+    T428_PC_ENUM_TEMPLATE0 pcTmpl = { (GUID *)&kProvKey, 8 /* FWPM_GENERAL_CONTEXT */ };
+    subDesc.enumTemplate = &pcTmpl;
+    CHECK(p_FwpmProviderContextSubscribeChanges0(eng, &subDesc, (void *)t428_pc_cb, &pcCb, &hSubPc) == 0 && hSubPc,
+          "ProviderContextSubscribeChanges0 (filtered by provider+GENERAL)");
+
+    T428_FILTER_ENUM_TEMPLATE0 filtTmpl;
+    memset(&filtTmpl, 0, sizeof filtTmpl);
+    filtTmpl.providerKey = (GUID *)&kProvKey;
+    filtTmpl.layerKey = kLayerOutV4;
+    subDesc.enumTemplate = &filtTmpl;
+    CHECK(p_FwpmFilterSubscribeChanges0(eng, &subDesc, (void *)t428_filter_cb, &filtCb, &hSubFilt) == 0 && hSubFilt,
+          "FilterSubscribeChanges0");
+
+    /* Re-entrant self-unsubscribing filter subscription */
+    subDesc.enumTemplate = NULL;
+    subDesc.flags = 1; /* NOTIFY_ON_ADD only */
+    filtReentCb.eng = eng;
+    filtReentCb.pUnsub = p_FwpmFilterUnsubscribeChanges0;
+    filtReentCb.pGetById = p_FwpmFilterGetById0;
+    filtReentCb.pFree = p_FwpmFreeMemory0;
+    CHECK(p_FwpmFilterSubscribeChanges0(eng, &subDesc, (void *)t428_filter_cb, &filtReentCb, &hSubReent) == 0 && hSubReent,
+          "FilterSubscribeChanges0 re-entrant");
+    filtReentCb.self_sub = hSubReent;
+
+    /* SubscriptionsGet0 checks */
+    T428_SUBSCRIPTION0 **subs = NULL;
+    UINT32 nsubs = 0;
+    CHECK(p_FwpmProviderSubscriptionsGet0(eng, &subs, &nsubs) == 0 && nsubs == 1 && subs != NULL, "ProviderSubscriptionsGet0 == 1");
+    p_FwpmFreeMemory0((void **)&subs);
+    CHECK(p_FwpmSubLayerSubscriptionsGet0(eng, &subs, &nsubs) == 0 && nsubs == 1 && subs && subs[0]->enumTemplate != NULL, "SubLayerSubscriptionsGet0 == 1");
+    p_FwpmFreeMemory0((void **)&subs);
+    CHECK(p_FwpmCalloutSubscriptionsGet0(eng, &subs, &nsubs) == 0 && nsubs == 1, "CalloutSubscriptionsGet0 == 1");
+    p_FwpmFreeMemory0((void **)&subs);
+    CHECK(p_FwpmProviderContextSubscriptionsGet0(eng, &subs, &nsubs) == 0 && nsubs == 1, "ProviderContextSubscriptionsGet0 == 1");
+    p_FwpmFreeMemory0((void **)&subs);
+    CHECK(p_FwpmFilterSubscriptionsGet0(eng, &subs, &nsubs) == 0 && nsubs == 2, "FilterSubscriptionsGet0 == 2");
+    p_FwpmFreeMemory0((void **)&subs);
+
+    /* Add Provider, SubLayer, Callout -> callbacks must fire */
+    T428_PROVIDER0 prov;
+    memset(&prov, 0, sizeof prov);
+    prov.providerKey = kProvKey;
+    prov.displayData.name = (WCHAR *)L"Prov428";
+    CHECK(p_FwpmProviderAdd0(eng, &prov, NULL) == 0, "ProviderAdd0");
+    CHECK(provCb.adds == 1 && memcmp(&provCb.last_key, &kProvKey, sizeof(GUID)) == 0, "Provider ADD callback fired");
+    CHECK(p_FwpmProviderSetSecurityInfoByKey0(eng, &kProvKey, OWNER_SECURITY_INFORMATION, (const SID *)everyoneSid, NULL, NULL, NULL) == 0,
+          "ProviderSetSecurityInfoByKey0");
+    CHECK(p_FwpmProviderGetSecurityInfoByKey0(eng, &kProvKey, OWNER_SECURITY_INFORMATION, &sidO, NULL, NULL, NULL, &pSD) == 0 &&
+          pSD && sidO && EqualSid(sidO, everyoneSid), "ProviderGetSecurityInfoByKey0");
+    p_FwpmFreeMemory0(&pSD);
+
+    T428_SUBLAYER0 sl;
+    memset(&sl, 0, sizeof sl);
+    sl.subLayerKey = kSubKey;
+    sl.displayData.name = (WCHAR *)L"Sub428";
+    sl.providerKey = (GUID *)&kProvKey;
+    CHECK(p_FwpmSubLayerAdd0(eng, &sl, NULL) == 0, "SubLayerAdd0");
+    CHECK(slCb.adds == 1 && memcmp(&slCb.last_key, &kSubKey, sizeof(GUID)) == 0, "SubLayer ADD callback fired");
+    CHECK(p_FwpmSubLayerSetSecurityInfoByKey0(eng, &kSubKey, OWNER_SECURITY_INFORMATION, (const SID *)everyoneSid, NULL, NULL, NULL) == 0,
+          "SubLayerSetSecurityInfoByKey0");
+    CHECK(p_FwpmSubLayerGetSecurityInfoByKey0(eng, &kSubKey, OWNER_SECURITY_INFORMATION, &sidO, NULL, NULL, NULL, &pSD) == 0 &&
+          pSD && sidO && EqualSid(sidO, everyoneSid), "SubLayerGetSecurityInfoByKey0");
+    p_FwpmFreeMemory0(&pSD);
+
+    T428_CALLOUT0 co;
+    memset(&co, 0, sizeof co);
+    co.calloutKey = kCalloutKey;
+    co.displayData.name = (WCHAR *)L"Callout428";
+    co.providerKey = (GUID *)&kProvKey;
+    co.applicableLayer = kLayerOutV4;
+    UINT32 coId = 0;
+    CHECK(p_FwpmCalloutAdd0(eng, &co, NULL, &coId) == 0 && coId > 0, "CalloutAdd0");
+    CHECK(coCb.adds == 1 && coCb.last_id == coId, "Callout ADD callback fired");
+    CHECK(p_FwpmCalloutSetSecurityInfoByKey0(eng, &kCalloutKey, OWNER_SECURITY_INFORMATION, (const SID *)everyoneSid, NULL, NULL, NULL) == 0,
+          "CalloutSetSecurityInfoByKey0");
+    CHECK(p_FwpmCalloutGetSecurityInfoByKey0(eng, &kCalloutKey, OWNER_SECURITY_INFORMATION, &sidO, NULL, NULL, NULL, &pSD) == 0 &&
+          pSD && sidO && EqualSid(sidO, everyoneSid), "CalloutGetSecurityInfoByKey0");
+    p_FwpmFreeMemory0(&pSD);
+
+    /* ---- 4. Provider Contexts CRUD + Enum + SD + Subscriptions ---- */
+    T428_PROVIDER_CONTEXT0 pc;
+    memset(&pc, 0, sizeof pc);
+    pc.providerContextKey = kPcKey1;
+    pc.displayData.name = (WCHAR *)L"PC-General";
+    pc.displayData.description = (WCHAR *)L"General payload";
+    pc.providerKey = (GUID *)&kProvKey;
+    pc.type = 11; /* FWPM_DOSP_CONTEXT unsupported */
+    UINT64 pcId1 = 0, pcId2 = 0, pcId3 = 0;
+    CHECK(p_FwpmProviderContextAdd0(eng, NULL, NULL, &pcId1) == 0x8032001Cu, "PCAdd NULL -> FWP_E_NULL_POINTER");
+    CHECK(p_FwpmProviderContextAdd0(eng, &pc, NULL, &pcId1) == 0x80320035u, "PCAdd unsupported DOSP -> INVALID_PARAM");
+
+    BYTE pcBytes[4] = { 0xDE, 0xAD, 0xBE, 0xEF };
+    T428_BYTE_BLOB pcBlob = { 4, pcBytes };
+    pc.type = 8; /* FWPM_GENERAL_CONTEXT */
+    pc.dataBuffer = &pcBlob;
+    CHECK(p_FwpmProviderContextAdd0(eng, &pc, NULL, &pcId1) == 0 && pcId1 > 0, "PCAdd GENERAL");
+    CHECK(pcCb.adds == 1 && pcCb.last_id == pcId1, "PC ADD callback fired for GENERAL");
+    CHECK(p_FwpmProviderContextAdd0(eng, &pc, NULL, &pcId1) == 0x80320009u, "PCAdd duplicate -> ALREADY_EXISTS");
+
+    /* Add KEYING context (does NOT match GENERAL-filtered pcCb!) */
+    GUID modGuid = { 0x11223344, 0x5566, 0x7788, { 1,2,3,4,5,6,7,8 } };
+    T428_KEYING_POLICY0 kp = { 1, &modGuid };
+    memset(&pc, 0, sizeof pc);
+    pc.providerContextKey = kPcKey2;
+    pc.displayData.name = (WCHAR *)L"PC-Keying";
+    pc.providerKey = (GUID *)&kProvKey;
+    pc.type = 0; /* FWPM_IPSEC_KEYING_CONTEXT */
+    pc.keyingPolicy = &kp;
+    CHECK(p_FwpmProviderContextAdd0(eng, &pc, NULL, &pcId2) == 0 && pcId2 > pcId1, "PCAdd KEYING");
+    CHECK(pcCb.adds == 1, "PC KEYING did NOT trigger GENERAL-filtered subscription");
+
+    /* Add CLASSIFY_OPTIONS context */
+    T428_CLASSIFY_OPTION0 copt;
+    memset(&copt, 0, sizeof copt);
+    copt.type = 2; copt.value.type = 3; copt.value.uint32 = 42;
+    T428_CLASSIFY_OPTIONS0 copts = { 1, &copt };
+    memset(&pc, 0, sizeof pc);
+    pc.providerContextKey = kPcKey3;
+    pc.displayData.name = (WCHAR *)L"PC-ClassifyOpts";
+    pc.type = 7; /* FWPM_CLASSIFY_OPTIONS_CONTEXT */
+    pc.classifyOptions = &copts;
+    CHECK(p_FwpmProviderContextAdd0(eng, &pc, NULL, &pcId3) == 0 && pcId3 > pcId2, "PCAdd CLASSIFY_OPTIONS");
+
+    /* GetById & GetByKey round-trip */
+    T428_PROVIDER_CONTEXT0 *pcOut = NULL;
+    CHECK(p_FwpmProviderContextGetById0(eng, pcId1, &pcOut) == 0 && pcOut != NULL, "PCGetById0");
+    if (pcOut) {
+        CHECK(pcOut->type == 8 && pcOut->dataBuffer && pcOut->dataBuffer->size == 4 &&
+              memcmp(pcOut->dataBuffer->data, pcBytes, 4) == 0, "PC GENERAL dataBuffer round-trip");
+        p_FwpmFreeMemory0((void **)&pcOut);
+    }
+    CHECK(p_FwpmProviderContextGetByKey0(eng, &kPcKey2, &pcOut) == 0 && pcOut != NULL, "PCGetByKey0 KEYING");
+    if (pcOut) {
+        CHECK(pcOut->type == 0 && pcOut->keyingPolicy && pcOut->keyingPolicy->numKeyMods == 1 &&
+              memcmp(&pcOut->keyingPolicy->keyModKeys[0], &modGuid, sizeof(GUID)) == 0, "PC KEYING round-trip");
+        p_FwpmFreeMemory0((void **)&pcOut);
+    }
+    CHECK(p_FwpmProviderContextGetByKey0(eng, &kPcKey3, &pcOut) == 0 && pcOut != NULL, "PCGetByKey0 CLASSIFY_OPTIONS");
+    if (pcOut) {
+        CHECK(pcOut->type == 7 && pcOut->classifyOptions && pcOut->classifyOptions->numOptions == 1 &&
+              pcOut->classifyOptions->options[0].value.uint32 == 42, "PC CLASSIFY_OPTIONS round-trip");
+        p_FwpmFreeMemory0((void **)&pcOut);
+    }
+
+    /* ProviderContext SecurityInfo + Txn rollback */
+    CHECK(p_FwpmTransactionBegin0(eng, 0) == 0, "TxnBegin for PC SD rollback");
+    CHECK(p_FwpmProviderContextSetSecurityInfoByKey0(eng, &kPcKey1, OWNER_SECURITY_INFORMATION, (const SID *)everyoneSid, NULL, NULL, NULL) == 0,
+          "PCSetSecurityInfoByKey0 in txn");
+    CHECK(p_FwpmTransactionAbort0(eng) == 0, "TxnAbort PC SD");
+    CHECK(p_FwpmProviderContextGetSecurityInfoByKey0(eng, &kPcKey1, OWNER_SECURITY_INFORMATION, &sidO, NULL, NULL, NULL, &pSD) == 0 &&
+          pSD && sidO && !EqualSid(sidO, everyoneSid), "PC SD rolled back on TxnAbort");
+    p_FwpmFreeMemory0(&pSD);
+    CHECK(p_FwpmProviderContextSetSecurityInfoByKey0(eng, &kPcKey1, OWNER_SECURITY_INFORMATION, (const SID *)everyoneSid, NULL, NULL, NULL) == 0,
+          "PCSetSecurityInfoByKey0 committed");
+    CHECK(p_FwpmProviderContextGetSecurityInfoByKey0(eng, &kPcKey1, OWNER_SECURITY_INFORMATION, &sidO, NULL, NULL, NULL, &pSD) == 0 &&
+          pSD && sidO && EqualSid(sidO, everyoneSid), "PCGetSecurityInfoByKey0 after set");
+    p_FwpmFreeMemory0(&pSD);
+
+    /* ProviderContext Enum paging (1 at a time) + filtered enum */
+    HANDLE hPcEnum = NULL;
+    CHECK(p_FwpmProviderContextCreateEnumHandle0(eng, NULL, &hPcEnum) == 0 && hPcEnum, "PCCreateEnumHandle0 NULL");
+    if (hPcEnum) {
+        UINT32 total = 0, got = 0;
+        T428_PROVIDER_CONTEXT0 **batch = NULL;
+        while (p_FwpmProviderContextEnum0(eng, hPcEnum, 1, &batch, &got) == 0 && got > 0) {
+            total += got;
+            p_FwpmFreeMemory0((void **)&batch);
+        }
+        CHECK(total == 3, "PCEnum paged 1-by-1 got 3 (got=%u)", total);
+        CHECK(p_FwpmProviderContextDestroyEnumHandle0(eng, hPcEnum) == 0, "PCDestroyEnumHandle0");
+        CHECK(p_FwpmProviderContextDestroyEnumHandle0(eng, hPcEnum) == 0x8032001Du, "PCDestroyEnumHandle0 double -> INVALID_ENUMERATOR");
+    }
+    T428_PC_ENUM_TEMPLATE0 pcEnumT = { (GUID *)&kProvKey, 8 };
+    CHECK(p_FwpmProviderContextCreateEnumHandle0(eng, &pcEnumT, &hPcEnum) == 0 && hPcEnum, "PCCreateEnumHandle0 filtered");
+    if (hPcEnum) {
+        T428_PROVIDER_CONTEXT0 **batch = NULL; UINT32 got = 0;
+        CHECK(p_FwpmProviderContextEnum0(eng, hPcEnum, 10, &batch, &got) == 0 && got == 1 && batch &&
+              memcmp(&batch[0]->providerContextKey, &kPcKey1, sizeof(GUID)) == 0, "PCEnum filtered got only kPcKey1");
+        p_FwpmFreeMemory0((void **)&batch);
+        p_FwpmProviderContextDestroyEnumHandle0(eng, hPcEnum);
+    }
+
+    /* Filter referencing kPcKey1 + re-entrant filter callback + Filter SecurityInfo */
+    T428_FILTER0 flt;
+    memset(&flt, 0, sizeof flt);
+    flt.filterKey = kFilterKey;
+    flt.displayData.name = (WCHAR *)L"Filter428";
+    flt.flags = 0x10; /* FWPM_FILTER_FLAG_HAS_PROVIDER_CONTEXT */
+    flt.providerKey = (GUID *)&kProvKey;
+    flt.layerKey = kLayerOutV4;
+    flt.subLayerKey = kSubKey;
+    flt.action.type = 0x1002; /* FWP_ACTION_PERMIT */
+    flt.providerContextKey = kPcKey1;
+    UINT64 fltId = 0;
+    CHECK(p_FwpmFilterAdd0(eng, &flt, NULL, &fltId) == 0 && fltId > 0, "FilterAdd0 referencing kPcKey1");
+    CHECK(filtCb.adds == 1 && filtCb.last_id == fltId, "Filter ADD callback fired");
+    CHECK(filtReentCb.adds == 1 && filtReentCb.reentrant_ok == 11,
+          "Re-entrant FilterGetById + self-Unsubscribe inside callback succeeded without deadlock (ok=%d)", filtReentCb.reentrant_ok);
+    CHECK(p_FwpmFilterUnsubscribeChanges0(eng, hSubReent) == 0x80320008u, "Self-unsubscribed handle now FWP_E_NOT_FOUND");
+    CHECK(p_FwpmFilterSetSecurityInfoByKey0(eng, &kFilterKey, OWNER_SECURITY_INFORMATION, (const SID *)everyoneSid, NULL, NULL, NULL) == 0,
+          "FilterSetSecurityInfoByKey0");
+    CHECK(p_FwpmFilterGetSecurityInfoByKey0(eng, &kFilterKey, OWNER_SECURITY_INFORMATION, &sidO, NULL, NULL, NULL, &pSD) == 0 &&
+          pSD && sidO && EqualSid(sidO, everyoneSid), "FilterGetSecurityInfoByKey0");
+    p_FwpmFreeMemory0(&pSD);
+
+    /* IN_USE checks */
+    CHECK(p_FwpmProviderContextDeleteByKey0(eng, &kPcKey1) == 0x8032000Au, "PCDeleteByKey0 while filter references -> IN_USE");
+    CHECK(p_FwpmProviderContextDeleteById0(eng, pcId1) == 0x8032000Au, "PCDeleteById0 while filter references -> IN_USE");
+    CHECK(p_FwpmProviderDeleteByKey0(eng, &kProvKey) == 0x8032000Au, "ProviderDeleteByKey0 while PC references -> IN_USE");
+
+    /* Delete Filter, PCs, Callout, SubLayer, Provider and verify DELETE callbacks */
+    CHECK(p_FwpmFilterDeleteById0(eng, fltId) == 0, "FilterDeleteById0");
+    CHECK(filtCb.deletes == 1, "Filter DELETE callback fired");
+    CHECK(p_FwpmProviderContextDeleteById0(eng, pcId1) == 0, "PCDeleteById0(pcId1)");
+    CHECK(pcCb.deletes == 1, "PC DELETE callback fired");
+    CHECK(p_FwpmProviderContextDeleteByKey0(eng, &kPcKey2) == 0, "PCDeleteByKey0(kPcKey2)");
+    CHECK(p_FwpmProviderContextDeleteByKey0(eng, &kPcKey3) == 0, "PCDeleteByKey0(kPcKey3)");
+    CHECK(p_FwpmCalloutDeleteByKey0(eng, &kCalloutKey) == 0 && coCb.deletes == 1, "CalloutDeleteByKey0 + callback");
+    CHECK(p_FwpmSubLayerDeleteByKey0(eng, &kSubKey) == 0 && slCb.deletes == 1, "SubLayerDeleteByKey0 + callback");
+    CHECK(p_FwpmProviderDeleteByKey0(eng, &kProvKey) == 0 && provCb.deletes == 1, "ProviderDeleteByKey0 + callback");
+
+    /* Transaction commit vs abort notifications */
+    CHECK(p_FwpmTransactionBegin0(eng, 0) == 0, "TxnBegin abort-notif test");
+    CHECK(p_FwpmProviderAdd0(eng, &prov, NULL) == 0 && provCb.adds == 1, "No callback before commit");
+    CHECK(p_FwpmTransactionAbort0(eng) == 0 && provCb.adds == 1, "No callback after abort");
+    CHECK(p_FwpmTransactionBegin0(eng, 0) == 0, "TxnBegin commit-notif test");
+    CHECK(p_FwpmProviderAdd0(eng, &prov, NULL) == 0 && provCb.adds == 1, "Still no callback before commit");
+    CHECK(p_FwpmTransactionCommit0(eng) == 0 && provCb.adds == 2, "Callback fired upon TxnCommit");
+    CHECK(p_FwpmProviderDeleteByKey0(eng, &kProvKey) == 0 && provCb.deletes == 2, "Cleanup committed provider");
+
+    /* Unsubscribe all */
+    CHECK(p_FwpmProviderUnsubscribeChanges0(eng, hSubProv) == 0, "ProviderUnsubscribeChanges0");
+    CHECK(p_FwpmProviderUnsubscribeChanges0(eng, hSubProv) == 0x80320008u, "Double unsubscribe -> FWP_E_NOT_FOUND");
+    CHECK(p_FwpmSubLayerUnsubscribeChanges0(eng, hSubSl) == 0, "SubLayerUnsubscribeChanges0");
+    CHECK(p_FwpmCalloutUnsubscribeChanges0(eng, hSubCo) == 0, "CalloutUnsubscribeChanges0");
+    CHECK(p_FwpmProviderContextUnsubscribeChanges0(eng, hSubPc) == 0, "PCUnsubscribeChanges0");
+    CHECK(p_FwpmFilterUnsubscribeChanges0(eng, hSubFilt) == 0, "FilterUnsubscribeChanges0");
+
+    /* Engine close drops subscriptions owned by that engine */
+    HANDLE eng2 = NULL;
+    T428_SESSION0 dynSess;
+    memset(&dynSess, 0, sizeof dynSess);
+    dynSess.flags = 1; /* FWPM_SESSION_FLAG_DYNAMIC */
+    CHECK(p_FwpmEngineOpen0(NULL, 10, NULL, &dynSess, &eng2) == 0 && eng2, "Open dynamic session eng2");
+    T428_SubCtx eng2Cb = {0};
+    HANDLE hSub2 = NULL;
+    memset(&subDesc, 0, sizeof subDesc);
+    CHECK(p_FwpmProviderSubscribeChanges0(eng2, &subDesc, (void *)t428_provider_cb, &eng2Cb, &hSub2) == 0 && hSub2, "Subscribe on eng2");
+    CHECK(p_FwpmEngineClose0(eng2) == 0, "Close eng2 drops its subscriptions");
+    CHECK(p_FwpmProviderAdd0(eng, &prov, NULL) == 0 && eng2Cb.adds == 0, "Closed eng2 sub did not fire");
+    CHECK(p_FwpmProviderDeleteByKey0(eng, &kProvKey) == 0, "Cleanup provider");
+
+    /* ---- 5. NetEvent Enum ---- */
+    HANDLE hNe = NULL;
+    T428_NET_EVENT_ENUM_TEMPLATE0 neTmpl;
+    memset(&neTmpl, 0, sizeof neTmpl);
+    neTmpl.numFilterConditions = 1;
+    CHECK(p_FwpmNetEventCreateEnumHandle0(eng, &neTmpl, &hNe) == 0x8032001Cu, "NetEventCreateEnum bad conds -> NULL_POINTER");
+    neTmpl.numFilterConditions = 0;
+    CHECK(p_FwpmNetEventCreateEnumHandle0(eng, &neTmpl, &hNe) == 0 && hNe, "NetEventCreateEnumHandle0");
+    if (hNe) {
+        void **neEntries = (void **)(uintptr_t)1;
+        UINT32 neGot = 99;
+        CHECK(p_FwpmNetEventEnum0(eng, hNe, 10, &neEntries, &neGot) == 0 && neEntries == NULL && neGot == 0, "NetEventEnum0 empty");
+        CHECK(p_FwpmNetEventDestroyEnumHandle0(eng, hNe) == 0, "NetEventDestroyEnumHandle0");
+        CHECK(p_FwpmNetEventDestroyEnumHandle0(eng, hNe) == 0x8032001Du, "NetEventDestroyEnumHandle0 double -> INVALID_ENUMERATOR");
+    }
+
+    /* ---- 6. IPsec Tunnel Add / Delete + Statistics ---- */
+    const GUID kTunKey = { 0x42800010, 0x1111, 0x4222, { 0x83, 0x33, 0x44, 0x44, 0x55, 0x55, 0x66, 0x10 } };
+    const GUID kMmKey  = { 0x42800011, 0x1111, 0x4222, { 0x83, 0x33, 0x44, 0x44, 0x55, 0x55, 0x66, 0x11 } };
+    T428_TUNNEL_POLICY0 tunPol;
+    memset(&tunPol, 0, sizeof tunPol);
+    tunPol.tunnelEndpoints.ipVersion = 0; /* V4 */
+    tunPol.tunnelEndpoints.localV4Address = 0x0A000001u;
+    tunPol.tunnelEndpoints.remoteV4Address = 0x0A000002u;
+    T428_PROVIDER_CONTEXT0 tunPc;
+    memset(&tunPc, 0, sizeof tunPc);
+    tunPc.providerContextKey = kTunKey;
+    tunPc.displayData.name = (WCHAR *)L"Tunnel428";
+    tunPc.type = 2; /* FWPM_IPSEC_IKE_QM_TUNNEL_CONTEXT */
+    tunPc.ikeQmTunnelPolicy = &tunPol;
+
+    T428_IKE_POLICY0 mmPol;
+    memset(&mmPol, 0, sizeof mmPol);
+    mmPol.softExpirationTime = 3600;
+    T428_PROVIDER_CONTEXT0 mmPc;
+    memset(&mmPc, 0, sizeof mmPc);
+    mmPc.providerContextKey = kMmKey;
+    mmPc.displayData.name = (WCHAR *)L"MM428";
+    mmPc.type = 5; /* FWPM_IPSEC_IKE_MM_CONTEXT */
+    mmPc.ikeMmPolicy = &mmPol;
+
+    CHECK(p_FwpmIPsecTunnelAdd0(eng, 0x80, &mmPc, &tunPc, 0, NULL, NULL) == 0x8032001Eu, "TunnelAdd bad flags -> INVALID_FLAGS");
+    CHECK(p_FwpmIPsecTunnelAdd0(eng, 1, &mmPc, &tunPc, 0, NULL, NULL) == 0, "FwpmIPsecTunnelAdd0");
+    CHECK(p_FwpmProviderContextGetByKey0(eng, &kTunKey, &pcOut) == 0 && pcOut && pcOut->type == 2 &&
+          pcOut->ikeQmTunnelPolicy && pcOut->ikeQmTunnelPolicy->tunnelEndpoints.remoteV4Address == 0x0A000002u,
+          "Tunnel stored as provider context");
+    p_FwpmFreeMemory0((void **)&pcOut);
+
+    T428_IPSEC_STATS0 stats;
+    memset(&stats, 0xCC, sizeof stats);
+    CHECK(p_IPsecGetStatistics0(eng, NULL) == 0x8032001Cu, "IPsecGetStatistics0 NULL -> NULL_POINTER");
+    CHECK(p_IPsecGetStatistics0(eng, &stats) == 0 && stats.activeTunnels == 1, "IPsecGetStatistics0 activeTunnels == 1");
+    CHECK(p_FwpmIPsecTunnelDeleteByKey0(eng, &kTunKey) == 0, "FwpmIPsecTunnelDeleteByKey0");
+    CHECK(p_FwpmIPsecTunnelDeleteByKey0(eng, &kTunKey) == 0x80320006u, "TunnelDelete double -> PROVIDER_CONTEXT_NOT_FOUND");
+    CHECK(p_IPsecGetStatistics0(eng, &stats) == 0 && stats.activeTunnels == 0, "IPsecGetStatistics0 activeTunnels == 0 after delete");
+
+    /* ---- 7. FwpsOpenToken0 ---- */
+    LUID zeroLuid = { 0, 0 };
+    LUID badLuid = { 0xCAFEBABEu, 0x1234 };
+    HANDLE hTok = NULL;
+    CHECK(p_FwpsOpenToken0(eng, zeroLuid, TOKEN_QUERY, NULL) == 0x8032001Cu, "FwpsOpenToken0 NULL out -> NULL_POINTER");
+    CHECK(p_FwpsOpenToken0(eng, zeroLuid, TOKEN_QUERY, &hTok) == 0x80320008u, "FwpsOpenToken0 zero LUID -> NOT_FOUND");
+    CHECK(p_FwpsOpenToken0(eng, badLuid, TOKEN_QUERY, &hTok) == 0x80320008u, "FwpsOpenToken0 unknown LUID -> NOT_FOUND");
+    HANDLE ptok = NULL;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &ptok)) {
+        TOKEN_STATISTICS ts;
+        DWORD tsLen = 0;
+        memset(&ts, 0, sizeof ts);
+        if (GetTokenInformation(ptok, TokenStatistics, &ts, sizeof ts, &tsLen)) {
+            CHECK(p_FwpsOpenToken0(eng, ts.ModifiedId, TOKEN_QUERY, &hTok) == 0 && hTok != NULL,
+                  "FwpsOpenToken0 opens current process token by ModifiedId");
+            if (hTok) {
+                TOKEN_STATISTICS ts2;
+                DWORD ts2Len = 0;
+                CHECK(GetTokenInformation(hTok, TokenStatistics, &ts2, sizeof ts2, &ts2Len) &&
+                      ts2.ModifiedId.LowPart == ts.ModifiedId.LowPart &&
+                      ts2.ModifiedId.HighPart == ts.ModifiedId.HighPart,
+                      "FwpsOpenToken0 returned token matches ModifiedId");
+                CloseHandle(hTok);
+            }
+        }
+        CloseHandle(ptok);
+    }
+
+    /* ---- 8. IPsec SA Contexts CRUD + Enum + Statistics ---- */
+    T428_IPSEC_TRAFFIC0 tr1, tr2;
+    memset(&tr1, 0, sizeof tr1);
+    tr1.ipVersion = 0; /* V4 */
+    tr1.localV4Address = 0xC0A80101u;
+    tr1.remoteV4Address = 0xC0A80102u;
+    tr1.trafficType = 0; /* TRANSPORT */
+    tr1.remotePort = 4500;
+    tr2 = tr1;
+    tr2.remoteV4Address = 0xC0A80202u;
+
+    UINT64 saId1 = 0, saId2 = 0, inFid1 = 0;
+    CHECK(p_IPsecSaContextCreate0(eng, NULL, &inFid1, &saId1) == 0x8032001Cu, "SaContextCreate NULL traffic -> NULL_POINTER");
+    CHECK(p_IPsecSaContextCreate0(eng, &tr1, &inFid1, NULL) == 0x8032001Cu, "SaContextCreate NULL id -> NULL_POINTER");
+    CHECK(p_IPsecSaContextCreate0(eng, &tr1, &inFid1, &saId1) == 0 && saId1 > 0 && inFid1 > 0, "IPsecSaContextCreate0 #1");
+    CHECK(p_IPsecSaContextCreate0(eng, &tr2, NULL, &saId2) == 0 && saId2 > saId1, "IPsecSaContextCreate0 #2");
+
+    /* Dynamic session cannot create SA context */
+    HANDLE engDyn = NULL;
+    CHECK(p_FwpmEngineOpen0(NULL, 10, NULL, &dynSess, &engDyn) == 0 && engDyn, "Open dyn session for SA test");
+    UINT64 tmpSa = 0;
+    CHECK(p_IPsecSaContextCreate0(engDyn, &tr1, NULL, &tmpSa) == 0x8032000Bu, "SaContextCreate in dyn session -> DYNAMIC_SESSION_IN_PROGRESS");
+    p_FwpmEngineClose0(engDyn);
+
+    BYTE keyData[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+    T428_SA_AUTH_AND_CIPHER_INFO0 aci;
+    memset(&aci, 0, sizeof aci);
+    aci.saCipherInformation.cipherTransform.cipherTransformId.cipherType = 3; /* AES_128 */
+    aci.saCipherInformation.cipherKey.size = 16;
+    aci.saCipherInformation.cipherKey.data = keyData;
+    aci.saAuthInformation.authTransform.authTransformId.authType = 2; /* SHA_256 */
+    aci.saAuthInformation.authKey.size = 16;
+    aci.saAuthInformation.authKey.data = keyData;
+
+    T428_IPSEC_SA0 saIn, saOut;
+    memset(&saIn, 0, sizeof saIn);
+    saIn.spi = 0x11223344u;
+    saIn.saTransformType = 4; /* IPSEC_TRANSFORM_ESP_AUTH_AND_CIPHER */
+    saIn.espAuthAndCipherInformation = &aci;
+    saOut = saIn;
+    saOut.spi = 0x55667788u;
+
+    T428_IPSEC_ID0 ipId;
+    memset(&ipId, 0, sizeof ipId);
+    ipId.mmTargetName = (WCHAR *)L"peer.local";
+
+    T428_IPSEC_SA_BUNDLE0 bun;
+    memset(&bun, 0, sizeof bun);
+    bun.lifetime.lifetimeSeconds = 3600;
+    bun.ipsecId = &ipId;
+    bun.numSAs = 1;
+    bun.saList = &saIn;
+    bun.ipVersion = 0; /* V4 */
+
+    CHECK(p_IPsecSaContextAddInbound0(eng, saId1, NULL) == 0x8032001Cu, "AddInbound NULL -> NULL_POINTER");
+    CHECK(p_IPsecSaContextAddInbound0(eng, 999999ULL, &bun) == 0x80320008u, "AddInbound missing id -> NOT_FOUND");
+    bun.ipVersion = 1; /* V6 mismatch */
+    CHECK(p_IPsecSaContextAddInbound0(eng, saId1, &bun) == 0x8032001Au, "AddInbound V6 on V4 -> TRAFFIC_MISMATCH");
+    bun.ipVersion = 0;
+    CHECK(p_IPsecSaContextAddInbound0(eng, saId1, &bun) == 0, "IPsecSaContextAddInbound0");
+    CHECK(p_IPsecSaContextAddInbound0(eng, saId1, &bun) == 0x8032001Bu, "AddInbound duplicate -> INCOMPATIBLE_SA_STATE");
+    bun.saList = &saOut;
+    CHECK(p_IPsecSaContextAddOutbound0(eng, saId1, &bun) == 0, "IPsecSaContextAddOutbound0");
+
+    CHECK(p_IPsecGetStatistics0(eng, &stats) == 0 && stats.activeSas == 2 && stats.totalSasAdded >= 2,
+          "IPsecGetStatistics0 activeSas==2 totalSasAdded>=2 (active=%u added=%u)", stats.activeSas, stats.totalSasAdded);
+
+    /* Enumerate SA contexts (paged 1-by-1 and filtered by remoteSubNet) */
+    HANDLE hSaEnum = NULL;
+    CHECK(p_IPsecSaContextCreateEnumHandle0(eng, NULL, &hSaEnum) == 0 && hSaEnum, "IPsecSaContextCreateEnumHandle0 NULL");
+    if (hSaEnum) {
+        UINT32 total = 0, got = 0;
+        T428_IPSEC_SA_CONTEXT0 **batch = NULL;
+        while (p_IPsecSaContextEnum0(eng, hSaEnum, 1, &batch, &got) == 0 && got > 0) {
+            total += got;
+            if (batch[0]->saContextId == saId1) {
+                CHECK(batch[0]->inboundSa && batch[0]->inboundSa->saDirection == 1 &&
+                      batch[0]->inboundSa->traffic.localV4Address == 0xC0A80102u &&
+                      batch[0]->inboundSa->saBundle.numSAs == 1 &&
+                      batch[0]->inboundSa->saBundle.saList[0].spi == 0x11223344u &&
+                      batch[0]->inboundSa->saBundle.ipsecId &&
+                      wcscmp(batch[0]->inboundSa->saBundle.ipsecId->mmTargetName, L"peer.local") == 0,
+                      "SA Context #1 inboundSa deep round-trip");
+                CHECK(batch[0]->outboundSa && batch[0]->outboundSa->saDirection == 0 &&
+                      batch[0]->outboundSa->traffic.remoteV4Address == 0xC0A80102u &&
+                      batch[0]->outboundSa->saBundle.saList[0].spi == 0x55667788u,
+                      "SA Context #1 outboundSa deep round-trip");
+            }
+            p_FwpmFreeMemory0((void **)&batch);
+        }
+        CHECK(total == 2, "IPsecSaContextEnum0 paged got 2 (got=%u)", total);
+        CHECK(p_IPsecSaContextDestroyEnumHandle0(eng, hSaEnum) == 0, "IPsecSaContextDestroyEnumHandle0");
+    }
+
+    T428_V4_ADDR_MASK remMask = { 0xC0A80100u, 0xFFFFFF00u };
+    T428_SA_CTX_ENUM_TEMPLATE0 saTmpl;
+    memset(&saTmpl, 0, sizeof saTmpl);
+    saTmpl.remoteSubNet.type = 0x100; /* FWP_V4_ADDR_MASK */
+    saTmpl.remoteSubNet.v4AddrMask = &remMask;
+    CHECK(p_IPsecSaContextCreateEnumHandle0(eng, &saTmpl, &hSaEnum) == 0 && hSaEnum, "IPsecSaContextCreateEnumHandle0 subnet");
+    if (hSaEnum) {
+        T428_IPSEC_SA_CONTEXT0 **batch = NULL; UINT32 got = 0;
+        CHECK(p_IPsecSaContextEnum0(eng, hSaEnum, 10, &batch, &got) == 0 && got == 1 && batch &&
+              batch[0]->saContextId == saId1, "IPsecSaContextEnum0 subnet filter matched only saId1");
+        p_FwpmFreeMemory0((void **)&batch);
+        p_IPsecSaContextDestroyEnumHandle0(eng, hSaEnum);
+    }
+
+    CHECK(p_IPsecSaContextDeleteById0(eng, saId1) == 0, "IPsecSaContextDeleteById0 #1");
+    CHECK(p_IPsecSaContextDeleteById0(eng, saId1) == 0x80320008u, "IPsecSaContextDeleteById0 double -> NOT_FOUND");
+    CHECK(p_IPsecSaContextDeleteById0(eng, saId2) == 0, "IPsecSaContextDeleteById0 #2");
+    CHECK(p_IPsecGetStatistics0(eng, &stats) == 0 && stats.activeSas == 0 && stats.totalSasDeleted >= 2,
+          "IPsecGetStatistics0 activeSas==0 totalSasDeleted>=2");
+
+    CHECK(p_FwpmEngineClose0(eng) == 0, "FwpmEngineClose0");
+    FreeLibrary(mod);
+}
+
 int main(void)
 {
     WCHAR tmp_base[MAX_PATH], tmp_dir[MAX_PATH], self_exe[MAX_PATH];
@@ -3943,6 +4934,7 @@ int main(void)
     test_csp_review_regressions();
     test_cryptsp_sysfn_428();
     test_gamingtcui();
+    test_fwpuclnt_428();
 
     RemoveDirectoryW(tmp_dir);
     printf(fails ? "WINTRUST_CRYPTNET FAILED (%d/%d)\n" : "WINTRUST_CRYPTNET OK (%d checks)\n", fails ? fails : checks, checks);

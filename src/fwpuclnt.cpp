@@ -15,8 +15,11 @@
 #include <string.h>
 #include <sys/random.h>
 #include <algorithm>
+#include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -31,38 +34,146 @@ using INT64  = int64_t;
 namespace {
 
 /* ---- WFP error codes (winerror.h) ---- */
-constexpr DWORD FWP_E_CALLOUT_NOT_FOUND_      = 0x80320001u;
-constexpr DWORD FWP_E_FILTER_NOT_FOUND_       = 0x80320003u;
-constexpr DWORD FWP_E_LAYER_NOT_FOUND_        = 0x80320004u;
-constexpr DWORD FWP_E_PROVIDER_NOT_FOUND_     = 0x80320005u;
-constexpr DWORD FWP_E_SUBLAYER_NOT_FOUND_     = 0x80320007u;
-constexpr DWORD FWP_E_NOT_FOUND_              = 0x80320008u;
-constexpr DWORD FWP_E_ALREADY_EXISTS_         = 0x80320009u;
-constexpr DWORD FWP_E_IN_USE_                 = 0x8032000Au;
-constexpr DWORD FWP_E_NO_TXN_IN_PROGRESS_     = 0x8032000Du;
-constexpr DWORD FWP_E_TXN_IN_PROGRESS_        = 0x8032000Eu;
-constexpr DWORD FWP_E_INCOMPATIBLE_TXN_       = 0x80320011u;
-constexpr DWORD FWP_E_LIFETIME_MISMATCH_      = 0x80320016u;
-constexpr DWORD FWP_E_BUILTIN_OBJECT_         = 0x80320017u;
-constexpr DWORD FWP_E_NULL_POINTER_           = 0x8032001Cu;
-constexpr DWORD FWP_E_INVALID_ENUMERATOR_     = 0x8032001Du;
-constexpr DWORD FWP_E_INVALID_FLAGS_          = 0x8032001Eu;
-constexpr DWORD FWP_E_NULL_DISPLAY_NAME_      = 0x80320023u;
-constexpr DWORD FWP_E_INVALID_ACTION_TYPE_    = 0x80320024u;
-constexpr DWORD FWP_E_INVALID_WEIGHT_         = 0x80320025u;
-constexpr DWORD FWP_E_INVALID_PARAMETER_      = 0x80320035u;
-constexpr DWORD RPC_S_SERVER_UNAVAILABLE_     = 1722u;
+constexpr DWORD FWP_E_CALLOUT_NOT_FOUND_          = 0x80320001u;
+constexpr DWORD FWP_E_FILTER_NOT_FOUND_           = 0x80320003u;
+constexpr DWORD FWP_E_LAYER_NOT_FOUND_            = 0x80320004u;
+constexpr DWORD FWP_E_PROVIDER_NOT_FOUND_         = 0x80320005u;
+constexpr DWORD FWP_E_PROVIDER_CONTEXT_NOT_FOUND_ = 0x80320006u;
+constexpr DWORD FWP_E_SUBLAYER_NOT_FOUND_         = 0x80320007u;
+constexpr DWORD FWP_E_NOT_FOUND_                  = 0x80320008u;
+constexpr DWORD FWP_E_ALREADY_EXISTS_             = 0x80320009u;
+constexpr DWORD FWP_E_IN_USE_                     = 0x8032000Au;
+constexpr DWORD FWP_E_DYNAMIC_SESSION_IN_PROGRESS_= 0x8032000Bu;
+constexpr DWORD FWP_E_NO_TXN_IN_PROGRESS_         = 0x8032000Du;
+constexpr DWORD FWP_E_TXN_IN_PROGRESS_            = 0x8032000Eu;
+constexpr DWORD FWP_E_INCOMPATIBLE_TXN_           = 0x80320011u;
+constexpr DWORD FWP_E_LIFETIME_MISMATCH_          = 0x80320016u;
+constexpr DWORD FWP_E_BUILTIN_OBJECT_             = 0x80320017u;
+constexpr DWORD FWP_E_TRAFFIC_MISMATCH_           = 0x8032001Au;
+constexpr DWORD FWP_E_INCOMPATIBLE_SA_STATE_      = 0x8032001Bu;
+constexpr DWORD FWP_E_NULL_POINTER_               = 0x8032001Cu;
+constexpr DWORD FWP_E_INVALID_ENUMERATOR_         = 0x8032001Du;
+constexpr DWORD FWP_E_INVALID_FLAGS_              = 0x8032001Eu;
+constexpr DWORD FWP_E_NULL_DISPLAY_NAME_          = 0x80320023u;
+constexpr DWORD FWP_E_INVALID_ACTION_TYPE_        = 0x80320024u;
+constexpr DWORD FWP_E_INVALID_WEIGHT_             = 0x80320025u;
+constexpr DWORD FWP_E_TYPE_MISMATCH_              = 0x80320027u;
+constexpr DWORD FWP_E_INCOMPATIBLE_AUTH_METHOD_   = 0x80320030u;
+constexpr DWORD FWP_E_EM_NOT_SUPPORTED_           = 0x80320032u;
+constexpr DWORD FWP_E_PROVIDER_CONTEXT_MISMATCH_  = 0x80320034u;
+constexpr DWORD FWP_E_INVALID_PARAMETER_          = 0x80320035u;
+constexpr DWORD ERROR_ACCESS_DENIED_              = 5u;
+constexpr DWORD ERROR_INVALID_ACL_                = 1336u;
+constexpr DWORD ERROR_INVALID_SID_                = 1337u;
+constexpr DWORD ERROR_INVALID_SECURITY_DESCR_     = 1338u;
+constexpr DWORD RPC_S_SERVER_UNAVAILABLE_         = 1722u;
 
 /* ---- WFP flags & constants ---- */
-constexpr UINT32 FWPM_SESSION_FLAG_DYNAMIC_      = 0x00000001u;
-constexpr UINT32 FWPM_TXN_READ_ONLY_             = 0x00000001u;
-constexpr UINT16 FWPM_SUBLAYER_FLAG_PERSISTENT_  = 0x0001u;
-constexpr UINT32 FWPM_PROVIDER_FLAG_PERSISTENT_  = 0x00000001u;
-constexpr UINT32 FWPM_CALLOUT_FLAG_PERSISTENT_   = 0x00010000u;
-constexpr UINT32 FWPM_FILTER_FLAG_PERSISTENT_    = 0x00000001u;
-constexpr UINT32 FWPM_FILTER_FLAG_DISABLED_      = 0x00000020u;
-constexpr UINT32 FWPM_LAYER_FLAG_KERNEL_         = 0x00000001u;
-constexpr UINT32 FWPM_LAYER_FLAG_BUILTIN_        = 0x00000002u;
+constexpr UINT32 FWPM_SESSION_FLAG_DYNAMIC_             = 0x00000001u;
+constexpr UINT32 FWPM_TXN_READ_ONLY_                    = 0x00000001u;
+constexpr UINT16 FWPM_SUBLAYER_FLAG_PERSISTENT_         = 0x0001u;
+constexpr UINT32 FWPM_PROVIDER_FLAG_PERSISTENT_         = 0x00000001u;
+constexpr UINT32 FWPM_PROVIDER_CONTEXT_FLAG_PERSISTENT_ = 0x00000001u;
+constexpr UINT32 FWPM_PROVIDER_CONTEXT_FLAG_DOWNLEVEL_  = 0x00000002u;
+constexpr UINT32 FWPM_CALLOUT_FLAG_PERSISTENT_          = 0x00010000u;
+constexpr UINT32 FWPM_FILTER_FLAG_PERSISTENT_           = 0x00000001u;
+constexpr UINT32 FWPM_FILTER_FLAG_HAS_PROVIDER_CONTEXT_ = 0x00000010u;
+constexpr UINT32 FWPM_FILTER_FLAG_DISABLED_             = 0x00000020u;
+constexpr UINT32 FWPM_LAYER_FLAG_KERNEL_                = 0x00000001u;
+constexpr UINT32 FWPM_LAYER_FLAG_BUILTIN_               = 0x00000002u;
+
+constexpr UINT32 FWPM_SUBSCRIPTION_FLAG_NOTIFY_ON_ADD_    = 0x00000001u;
+constexpr UINT32 FWPM_SUBSCRIPTION_FLAG_NOTIFY_ON_DELETE_ = 0x00000002u;
+
+constexpr UINT32 FWPM_TUNNEL_FLAG_POINT_TO_POINT_               = 0x00000001u;
+constexpr UINT32 FWPM_TUNNEL_FLAG_ENABLE_VIRTUAL_IF_TUNNELING_  = 0x00000002u;
+constexpr UINT32 FWPM_TUNNEL_FLAG_RESERVED0_                    = 0x00000004u;
+
+constexpr UINT32 SEC_OWNER_INFO_            = 0x00000001u;
+constexpr UINT32 SEC_GROUP_INFO_            = 0x00000002u;
+constexpr UINT32 SEC_DACL_INFO_             = 0x00000004u;
+constexpr UINT32 SEC_SACL_INFO_             = 0x00000008u;
+constexpr UINT32 SEC_LABEL_INFO_            = 0x00000010u;
+constexpr UINT32 SEC_UNPROTECTED_SACL_INFO_ = 0x10000000u;
+constexpr UINT32 SEC_UNPROTECTED_DACL_INFO_ = 0x20000000u;
+constexpr UINT32 SEC_PROTECTED_SACL_INFO_   = 0x40000000u;
+constexpr UINT32 SEC_PROTECTED_DACL_INFO_   = 0x80000000u;
+
+constexpr UINT16 SE_DACL_PRESENT_   = 0x0004u;
+constexpr UINT16 SE_SACL_PRESENT_   = 0x0010u;
+constexpr UINT16 SE_DACL_PROTECTED_ = 0x1000u;
+constexpr UINT16 SE_SACL_PROTECTED_ = 0x2000u;
+constexpr UINT16 SE_SELF_RELATIVE_  = 0x8000u;
+
+enum FWPM_ENGINE_OPTION_ : UINT32 {
+    FWPM_ENGINE_COLLECT_NET_EVENTS_           = 0,
+    FWPM_ENGINE_NET_EVENT_MATCH_ANY_KEYWORDS_ = 1,
+    FWPM_ENGINE_NAME_CACHE_                   = 2,
+    FWPM_ENGINE_MONITOR_IPSEC_CONNECTIONS_    = 3,
+    FWPM_ENGINE_PACKET_QUEUING_               = 4,
+    FWPM_ENGINE_TXN_WATCHDOG_TIMEOUT_IN_MSEC_ = 5,
+    FWPM_ENGINE_OPTION_MAX_                   = 6,
+};
+
+enum FWPM_CHANGE_TYPE_ : UINT32 {
+    FWPM_CHANGE_ADD_    = 1,
+    FWPM_CHANGE_DELETE_ = 2,
+};
+
+enum FWPM_PROVIDER_CONTEXT_TYPE_ : UINT32 {
+    FWPM_IPSEC_KEYING_CONTEXT_              = 0,
+    FWPM_IPSEC_IKE_QM_TRANSPORT_CONTEXT_    = 1,
+    FWPM_IPSEC_IKE_QM_TUNNEL_CONTEXT_       = 2,
+    FWPM_IPSEC_AUTHIP_QM_TRANSPORT_CONTEXT_ = 3,
+    FWPM_IPSEC_AUTHIP_QM_TUNNEL_CONTEXT_    = 4,
+    FWPM_IPSEC_IKE_MM_CONTEXT_              = 5,
+    FWPM_IPSEC_AUTHIP_MM_CONTEXT_           = 6,
+    FWPM_CLASSIFY_OPTIONS_CONTEXT_          = 7,
+    FWPM_GENERAL_CONTEXT_                   = 8,
+    FWPM_IPSEC_IKEV2_QM_TUNNEL_CONTEXT_     = 9,
+    FWPM_IPSEC_IKEV2_MM_CONTEXT_            = 10,
+    FWPM_DOSP_CONTEXT_                      = 11,
+    FWPM_PROVIDER_CONTEXT_TYPE_MAX_         = 12,
+};
+
+enum FWP_IP_VERSION_ : UINT32 {
+    FWP_IP_VERSION_V4_   = 0,
+    FWP_IP_VERSION_V6_   = 1,
+    FWP_IP_VERSION_NONE_ = 2,
+    FWP_IP_VERSION_MAX_  = 3,
+};
+
+enum FWP_DIRECTION_ : UINT32 {
+    FWP_DIRECTION_OUTBOUND_ = 0,
+    FWP_DIRECTION_INBOUND_  = 1,
+    FWP_DIRECTION_MAX_      = 2,
+};
+
+enum IPSEC_TRAFFIC_TYPE_ : UINT32 {
+    IPSEC_TRAFFIC_TYPE_TRANSPORT_ = 0,
+    IPSEC_TRAFFIC_TYPE_TUNNEL_    = 1,
+    IPSEC_TRAFFIC_TYPE_MAX_       = 2,
+};
+
+enum IPSEC_TRANSFORM_TYPE_ : UINT32 {
+    IPSEC_TRANSFORM_AH_                  = 1,
+    IPSEC_TRANSFORM_ESP_AUTH_            = 2,
+    IPSEC_TRANSFORM_ESP_CIPHER_          = 3,
+    IPSEC_TRANSFORM_ESP_AUTH_AND_CIPHER_ = 4,
+    IPSEC_TRANSFORM_ESP_AUTH_FW_         = 5,
+    IPSEC_TRANSFORM_TYPE_MAX_            = 6,
+};
+
+enum IPSEC_PFS_GROUP_ : UINT32 {
+    IPSEC_PFS_NONE_    = 0,
+    IPSEC_PFS_1_       = 1,
+    IPSEC_PFS_2_       = 2,
+    IPSEC_PFS_2048_    = 3,
+    IPSEC_PFS_ECP_256_ = 4,
+    IPSEC_PFS_ECP_384_ = 5,
+    IPSEC_PFS_MM_      = 6,
+    IPSEC_PFS_MAX_     = 7,
+};
 
 constexpr UINT32 FWP_FILTER_ENUM_FLAG_SORTED_           = 0x00000002u;
 constexpr UINT32 FWP_FILTER_ENUM_FLAG_INCLUDE_DISABLED_ = 0x00000010u;
@@ -355,6 +466,568 @@ struct FWPM_SESSION_ENUM_TEMPLATE0_W { alignas(8) UINT64 reserved; };
 static_assert(sizeof(FWPM_SESSION_ENUM_TEMPLATE0_W) == 8);
 static_assert(alignof(FWPM_SESSION_ENUM_TEMPLATE0_W) == 8);
 
+struct LUID_W {
+    DWORD LowPart;
+    INT32 HighPart;
+};
+static_assert(sizeof(LUID_W) == 8);
+
+struct SD_RELATIVE_W {
+    UINT8  Revision;
+    UINT8  Sbz1;
+    UINT16 Control;
+    UINT32 Owner;
+    UINT32 Group;
+    UINT32 Sacl;
+    UINT32 Dacl;
+};
+static_assert(sizeof(SD_RELATIVE_W) == 20);
+
+struct SD_ABSOLUTE_W {
+    UINT8  Revision;
+    UINT8  Sbz1;
+    UINT16 Control;
+    void  *Owner;
+    void  *Group;
+    void  *Sacl;
+    void  *Dacl;
+};
+static_assert(sizeof(SD_ABSOLUTE_W) == (TT_64 ? 40 : 20));
+
+struct ACL_HDR_W {
+    UINT8  AclRevision;
+    UINT8  Sbz1;
+    UINT16 AclSize;
+    UINT16 AceCount;
+    UINT16 Sbz2;
+};
+static_assert(sizeof(ACL_HDR_W) == 8);
+
+/* ---- Provider Context, IPsec Policy, Subscription, NetEvent & SA Context ABI structs ---- */
+struct FWPM_CLASSIFY_OPTION0_W {
+    UINT32 type;
+    FWP_VALUE0_W value;
+};
+static_assert(sizeof(FWPM_CLASSIFY_OPTION0_W) == (TT_64 ? 24 : 12));
+static_assert(offsetof(FWPM_CLASSIFY_OPTION0_W, value) == (TT_64 ? 8 : 4));
+
+struct FWPM_CLASSIFY_OPTIONS0_W {
+    UINT32 numOptions;
+    FWPM_CLASSIFY_OPTION0_W *options;
+};
+static_assert(sizeof(FWPM_CLASSIFY_OPTIONS0_W) == (TT_64 ? 16 : 8));
+
+struct IPSEC_KEYING_POLICY0_W {
+    UINT32 numKeyMods;
+    GUID *keyModKeys;
+};
+static_assert(sizeof(IPSEC_KEYING_POLICY0_W) == (TT_64 ? 16 : 8));
+static_assert(offsetof(IPSEC_KEYING_POLICY0_W, keyModKeys) == (TT_64 ? 8 : 4));
+
+struct IPSEC_SA_LIFETIME0_W {
+    UINT32 lifetimeSeconds;
+    UINT32 lifetimeKilobytes;
+    UINT32 lifetimePackets;
+};
+static_assert(sizeof(IPSEC_SA_LIFETIME0_W) == 12);
+
+struct IPSEC_SA_IDLE_TIMEOUT0_W {
+    UINT32 idleTimeoutSeconds;
+    UINT32 idleTimeoutSecondsFailOver;
+};
+static_assert(sizeof(IPSEC_SA_IDLE_TIMEOUT0_W) == 8);
+
+struct IPSEC_AUTH_TRANSFORM_ID0_W {
+    UINT32 authType;
+    UINT32 authConfig;
+};
+static_assert(sizeof(IPSEC_AUTH_TRANSFORM_ID0_W) == 8);
+
+struct IPSEC_CIPHER_TRANSFORM_ID0_W {
+    UINT32 cipherType;
+    UINT32 cipherConfig;
+};
+static_assert(sizeof(IPSEC_CIPHER_TRANSFORM_ID0_W) == 8);
+
+struct IPSEC_AUTH_TRANSFORM0_W {
+    IPSEC_AUTH_TRANSFORM_ID0_W authTransformId;
+    GUID *cryptoModuleId;
+};
+static_assert(sizeof(IPSEC_AUTH_TRANSFORM0_W) == (TT_64 ? 16 : 12));
+static_assert(offsetof(IPSEC_AUTH_TRANSFORM0_W, cryptoModuleId) == 8);
+
+struct IPSEC_CIPHER_TRANSFORM0_W {
+    IPSEC_CIPHER_TRANSFORM_ID0_W cipherTransformId;
+    GUID *cryptoModuleId;
+};
+static_assert(sizeof(IPSEC_CIPHER_TRANSFORM0_W) == (TT_64 ? 16 : 12));
+static_assert(offsetof(IPSEC_CIPHER_TRANSFORM0_W, cryptoModuleId) == 8);
+
+struct IPSEC_AUTH_AND_CIPHER_TRANSFORM0_W {
+    IPSEC_AUTH_TRANSFORM0_W authTransform;
+    IPSEC_CIPHER_TRANSFORM0_W cipherTransform;
+};
+static_assert(sizeof(IPSEC_AUTH_AND_CIPHER_TRANSFORM0_W) == (TT_64 ? 32 : 24));
+static_assert(offsetof(IPSEC_AUTH_AND_CIPHER_TRANSFORM0_W, cipherTransform) == (TT_64 ? 16 : 12));
+
+struct IPSEC_SA_TRANSFORM0_W {
+    UINT32 ipsecTransformType;
+    union {
+        IPSEC_AUTH_TRANSFORM0_W *ahTransform;
+        IPSEC_AUTH_TRANSFORM0_W *espAuthTransform;
+        IPSEC_CIPHER_TRANSFORM0_W *espCipherTransform;
+        IPSEC_AUTH_AND_CIPHER_TRANSFORM0_W *espAuthAndCipherTransform;
+        IPSEC_AUTH_TRANSFORM0_W *espAuthFwTransform;
+    };
+};
+static_assert(sizeof(IPSEC_SA_TRANSFORM0_W) == (TT_64 ? 16 : 8));
+static_assert(offsetof(IPSEC_SA_TRANSFORM0_W, ahTransform) == (TT_64 ? 8 : 4));
+
+struct IPSEC_PROPOSAL0_W {
+    IPSEC_SA_LIFETIME0_W lifetime;
+    UINT32 numSaTransforms;
+    IPSEC_SA_TRANSFORM0_W *saTransforms;
+    UINT32 pfsGroup;
+};
+static_assert(sizeof(IPSEC_PROPOSAL0_W) == (TT_64 ? 32 : 24));
+static_assert(offsetof(IPSEC_PROPOSAL0_W, numSaTransforms) == 12);
+static_assert(offsetof(IPSEC_PROPOSAL0_W, saTransforms) == 16);
+static_assert(offsetof(IPSEC_PROPOSAL0_W, pfsGroup) == (TT_64 ? 24 : 20));
+
+struct IPSEC_TUNNEL_ENDPOINTS0_W {
+    UINT32 ipVersion;
+    union {
+        UINT32 localV4Address;
+        UINT8 localV6Address[16];
+    };
+    union {
+        UINT32 remoteV4Address;
+        UINT8 remoteV6Address[16];
+    };
+};
+static_assert(sizeof(IPSEC_TUNNEL_ENDPOINTS0_W) == 36);
+static_assert(offsetof(IPSEC_TUNNEL_ENDPOINTS0_W, localV4Address) == 4);
+static_assert(offsetof(IPSEC_TUNNEL_ENDPOINTS0_W, remoteV4Address) == 20);
+
+struct IPSEC_TRANSPORT_POLICY0_W {
+    UINT32 numIpsecProposals;
+    IPSEC_PROPOSAL0_W *ipsecProposals;
+    UINT32 flags;
+    UINT32 ndAllowClearTimeoutSeconds;
+    IPSEC_SA_IDLE_TIMEOUT0_W saIdleTimeout;
+    void *emPolicy;
+};
+static_assert(sizeof(IPSEC_TRANSPORT_POLICY0_W) == (TT_64 ? 40 : 28));
+static_assert(offsetof(IPSEC_TRANSPORT_POLICY0_W, ipsecProposals) == (TT_64 ? 8 : 4));
+static_assert(offsetof(IPSEC_TRANSPORT_POLICY0_W, flags) == (TT_64 ? 16 : 8));
+static_assert(offsetof(IPSEC_TRANSPORT_POLICY0_W, saIdleTimeout) == (TT_64 ? 24 : 16));
+static_assert(offsetof(IPSEC_TRANSPORT_POLICY0_W, emPolicy) == (TT_64 ? 32 : 24));
+
+struct IPSEC_TUNNEL_POLICY0_W {
+    UINT32 flags;
+    UINT32 numIpsecProposals;
+    IPSEC_PROPOSAL0_W *ipsecProposals;
+    IPSEC_TUNNEL_ENDPOINTS0_W tunnelEndpoints;
+    IPSEC_SA_IDLE_TIMEOUT0_W saIdleTimeout;
+    void *emPolicy;
+};
+static_assert(sizeof(IPSEC_TUNNEL_POLICY0_W) == (TT_64 ? 72 : 60));
+static_assert(offsetof(IPSEC_TUNNEL_POLICY0_W, numIpsecProposals) == 4);
+static_assert(offsetof(IPSEC_TUNNEL_POLICY0_W, ipsecProposals) == 8);
+static_assert(offsetof(IPSEC_TUNNEL_POLICY0_W, tunnelEndpoints) == (TT_64 ? 16 : 12));
+static_assert(offsetof(IPSEC_TUNNEL_POLICY0_W, saIdleTimeout) == (TT_64 ? 52 : 48));
+static_assert(offsetof(IPSEC_TUNNEL_POLICY0_W, emPolicy) == (TT_64 ? 64 : 56));
+
+struct IKEEXT_CIPHER_ALGORITHM0_W {
+    UINT32 algoIdentifier;
+    UINT32 keyLen;
+    UINT32 rounds;
+};
+struct IKEEXT_INTEGRITY_ALGORITHM0_W {
+    UINT32 algoIdentifier;
+};
+struct IKEEXT_PROPOSAL0_W {
+    IKEEXT_CIPHER_ALGORITHM0_W cipherAlgorithm;
+    IKEEXT_INTEGRITY_ALGORITHM0_W integrityAlgorithm;
+    UINT32 maxLifetimeSeconds;
+    UINT32 dhGroup;
+    UINT32 quickModeLimit;
+};
+static_assert(sizeof(IKEEXT_PROPOSAL0_W) == 28);
+
+struct IKEEXT_POLICY0_W {
+    UINT32 softExpirationTime;
+    UINT32 numAuthenticationMethods;
+    void *authenticationMethods;
+    UINT32 initiatorImpersonationType;
+    UINT32 numIkeProposals;
+    IKEEXT_PROPOSAL0_W *ikeProposals;
+    UINT32 flags;
+    UINT32 maxDynamicFilters;
+};
+static_assert(sizeof(IKEEXT_POLICY0_W) == (TT_64 ? 40 : 32));
+static_assert(offsetof(IKEEXT_POLICY0_W, authenticationMethods) == 8);
+static_assert(offsetof(IKEEXT_POLICY0_W, initiatorImpersonationType) == (TT_64 ? 16 : 12));
+static_assert(offsetof(IKEEXT_POLICY0_W, numIkeProposals) == (TT_64 ? 20 : 16));
+static_assert(offsetof(IKEEXT_POLICY0_W, ikeProposals) == (TT_64 ? 24 : 20));
+static_assert(offsetof(IKEEXT_POLICY0_W, flags) == (TT_64 ? 32 : 24));
+static_assert(offsetof(IKEEXT_POLICY0_W, maxDynamicFilters) == (TT_64 ? 36 : 28));
+
+struct FWPM_PROVIDER_CONTEXT0_W {
+    GUID providerContextKey;
+    FWPM_DISPLAY_DATA0_W displayData;
+    UINT32 flags;
+    GUID *providerKey;
+    FWP_BYTE_BLOB_W providerData;
+    UINT32 type;
+    union {
+        IPSEC_KEYING_POLICY0_W *keyingPolicy;
+        IPSEC_TRANSPORT_POLICY0_W *ikeQmTransportPolicy;
+        IPSEC_TUNNEL_POLICY0_W *ikeQmTunnelPolicy;
+        IPSEC_TRANSPORT_POLICY0_W *authipQmTransportPolicy;
+        IPSEC_TUNNEL_POLICY0_W *authipQmTunnelPolicy;
+        IKEEXT_POLICY0_W *ikeMmPolicy;
+        IKEEXT_POLICY0_W *authIpMmPolicy;
+        FWP_BYTE_BLOB_W *dataBuffer;
+        FWPM_CLASSIFY_OPTIONS0_W *classifyOptions;
+    };
+    alignas(8) UINT64 providerContextId;
+};
+static_assert(sizeof(FWPM_PROVIDER_CONTEXT0_W) == (TT_64 ? 88 : 56));
+static_assert(offsetof(FWPM_PROVIDER_CONTEXT0_W, displayData) == 16);
+static_assert(offsetof(FWPM_PROVIDER_CONTEXT0_W, flags) == (TT_64 ? 32 : 24));
+static_assert(offsetof(FWPM_PROVIDER_CONTEXT0_W, providerKey) == (TT_64 ? 40 : 28));
+static_assert(offsetof(FWPM_PROVIDER_CONTEXT0_W, providerData) == (TT_64 ? 48 : 32));
+static_assert(offsetof(FWPM_PROVIDER_CONTEXT0_W, type) == (TT_64 ? 64 : 40));
+static_assert(offsetof(FWPM_PROVIDER_CONTEXT0_W, dataBuffer) == (TT_64 ? 72 : 44));
+static_assert(offsetof(FWPM_PROVIDER_CONTEXT0_W, providerContextId) == (TT_64 ? 80 : 48));
+
+struct FWPM_PROVIDER_CONTEXT_ENUM_TEMPLATE0_W {
+    GUID *providerKey;
+    UINT32 providerContextType;
+};
+static_assert(sizeof(FWPM_PROVIDER_CONTEXT_ENUM_TEMPLATE0_W) == (TT_64 ? 16 : 8));
+static_assert(offsetof(FWPM_PROVIDER_CONTEXT_ENUM_TEMPLATE0_W, providerContextType) == (TT_64 ? 8 : 4));
+
+/* ---- Subscription & Change ABI structs ---- */
+struct FWPM_CALLOUT_SUBSCRIPTION0_W {
+    FWPM_CALLOUT_ENUM_TEMPLATE0_W *enumTemplate;
+    UINT32 flags;
+    GUID sessionKey;
+};
+static_assert(sizeof(FWPM_CALLOUT_SUBSCRIPTION0_W) == (TT_64 ? 32 : 24));
+static_assert(offsetof(FWPM_CALLOUT_SUBSCRIPTION0_W, flags) == (TT_64 ? 8 : 4));
+static_assert(offsetof(FWPM_CALLOUT_SUBSCRIPTION0_W, sessionKey) == (TT_64 ? 12 : 8));
+
+struct FWPM_CALLOUT_CHANGE0_W {
+    UINT32 changeType;
+    GUID calloutKey;
+    UINT32 calloutId;
+};
+static_assert(sizeof(FWPM_CALLOUT_CHANGE0_W) == 24);
+static_assert(offsetof(FWPM_CALLOUT_CHANGE0_W, calloutKey) == 4);
+static_assert(offsetof(FWPM_CALLOUT_CHANGE0_W, calloutId) == 20);
+
+struct FWPM_FILTER_SUBSCRIPTION0_W {
+    FWPM_FILTER_ENUM_TEMPLATE0_W *enumTemplate;
+    UINT32 flags;
+    GUID sessionKey;
+};
+static_assert(sizeof(FWPM_FILTER_SUBSCRIPTION0_W) == (TT_64 ? 32 : 24));
+static_assert(offsetof(FWPM_FILTER_SUBSCRIPTION0_W, flags) == (TT_64 ? 8 : 4));
+static_assert(offsetof(FWPM_FILTER_SUBSCRIPTION0_W, sessionKey) == (TT_64 ? 12 : 8));
+
+struct FWPM_FILTER_CHANGE0_W {
+    UINT32 changeType;
+    GUID filterKey;
+    alignas(8) UINT64 filterId;
+};
+static_assert(sizeof(FWPM_FILTER_CHANGE0_W) == 32);
+static_assert(offsetof(FWPM_FILTER_CHANGE0_W, filterKey) == 4);
+static_assert(offsetof(FWPM_FILTER_CHANGE0_W, filterId) == 24);
+
+struct FWPM_PROVIDER_SUBSCRIPTION0_W {
+    FWPM_PROVIDER_ENUM_TEMPLATE0_W *enumTemplate;
+    UINT32 flags;
+    GUID sessionKey;
+};
+static_assert(sizeof(FWPM_PROVIDER_SUBSCRIPTION0_W) == (TT_64 ? 32 : 24));
+static_assert(offsetof(FWPM_PROVIDER_SUBSCRIPTION0_W, flags) == (TT_64 ? 8 : 4));
+static_assert(offsetof(FWPM_PROVIDER_SUBSCRIPTION0_W, sessionKey) == (TT_64 ? 12 : 8));
+
+struct FWPM_PROVIDER_CHANGE0_W {
+    UINT32 changeType;
+    GUID providerKey;
+};
+static_assert(sizeof(FWPM_PROVIDER_CHANGE0_W) == 20);
+static_assert(offsetof(FWPM_PROVIDER_CHANGE0_W, providerKey) == 4);
+
+struct FWPM_PROVIDER_CONTEXT_SUBSCRIPTION0_W {
+    FWPM_PROVIDER_CONTEXT_ENUM_TEMPLATE0_W *enumTemplate;
+    UINT32 flags;
+    GUID sessionKey;
+};
+static_assert(sizeof(FWPM_PROVIDER_CONTEXT_SUBSCRIPTION0_W) == (TT_64 ? 32 : 24));
+static_assert(offsetof(FWPM_PROVIDER_CONTEXT_SUBSCRIPTION0_W, flags) == (TT_64 ? 8 : 4));
+static_assert(offsetof(FWPM_PROVIDER_CONTEXT_SUBSCRIPTION0_W, sessionKey) == (TT_64 ? 12 : 8));
+
+struct FWPM_PROVIDER_CONTEXT_CHANGE0_W {
+    UINT32 changeType;
+    GUID providerContextKey;
+    alignas(8) UINT64 providerContextId;
+};
+static_assert(sizeof(FWPM_PROVIDER_CONTEXT_CHANGE0_W) == 32);
+static_assert(offsetof(FWPM_PROVIDER_CONTEXT_CHANGE0_W, providerContextKey) == 4);
+static_assert(offsetof(FWPM_PROVIDER_CONTEXT_CHANGE0_W, providerContextId) == 24);
+
+struct FWPM_SUBLAYER_SUBSCRIPTION0_W {
+    FWPM_SUBLAYER_ENUM_TEMPLATE0_W *enumTemplate;
+    UINT32 flags;
+    GUID sessionKey;
+};
+static_assert(sizeof(FWPM_SUBLAYER_SUBSCRIPTION0_W) == (TT_64 ? 32 : 24));
+static_assert(offsetof(FWPM_SUBLAYER_SUBSCRIPTION0_W, flags) == (TT_64 ? 8 : 4));
+static_assert(offsetof(FWPM_SUBLAYER_SUBSCRIPTION0_W, sessionKey) == (TT_64 ? 12 : 8));
+
+struct FWPM_SUBLAYER_CHANGE0_W {
+    UINT32 changeType;
+    GUID subLayerKey;
+};
+static_assert(sizeof(FWPM_SUBLAYER_CHANGE0_W) == 20);
+static_assert(offsetof(FWPM_SUBLAYER_CHANGE0_W, subLayerKey) == 4);
+
+typedef void (WINAPI *FWPM_CALLOUT_CHANGE_CALLBACK0_W)(void *context, const FWPM_CALLOUT_CHANGE0_W *change);
+typedef void (WINAPI *FWPM_FILTER_CHANGE_CALLBACK0_W)(void *context, const FWPM_FILTER_CHANGE0_W *change);
+typedef void (WINAPI *FWPM_PROVIDER_CHANGE_CALLBACK0_W)(void *context, const FWPM_PROVIDER_CHANGE0_W *change);
+typedef void (WINAPI *FWPM_PROVIDER_CONTEXT_CHANGE_CALLBACK0_W)(void *context, const FWPM_PROVIDER_CONTEXT_CHANGE0_W *change);
+typedef void (WINAPI *FWPM_SUBLAYER_CHANGE_CALLBACK0_W)(void *context, const FWPM_SUBLAYER_CHANGE0_W *change);
+
+/* ---- NetEvent & IPsec Statistics / SA Context ABI structs ---- */
+struct FILETIME_W {
+    DWORD dwLowDateTime;
+    DWORD dwHighDateTime;
+};
+struct FWPM_NET_EVENT_ENUM_TEMPLATE0_W {
+    FILETIME_W startTime;
+    FILETIME_W endTime;
+    UINT32 numFilterConditions;
+    FWPM_FILTER_CONDITION0_W *filterCondition;
+};
+static_assert(sizeof(FWPM_NET_EVENT_ENUM_TEMPLATE0_W) == (TT_64 ? 32 : 24));
+static_assert(offsetof(FWPM_NET_EVENT_ENUM_TEMPLATE0_W, endTime) == 8);
+static_assert(offsetof(FWPM_NET_EVENT_ENUM_TEMPLATE0_W, numFilterConditions) == 16);
+static_assert(offsetof(FWPM_NET_EVENT_ENUM_TEMPLATE0_W, filterCondition) == (TT_64 ? 24 : 20));
+
+struct IPSEC_AGGREGATE_SA_STATISTICS0_W {
+    UINT32 activeSas;
+    UINT32 pendingSaNegotiations;
+    UINT32 totalSasAdded;
+    UINT32 totalSasDeleted;
+    UINT32 successfulRekeys;
+    UINT32 activeTunnels;
+    UINT32 offloadedSas;
+};
+struct IPSEC_ESP_DROP_PACKET_STATISTICS0_W {
+    UINT32 invalidSpisOnInbound;
+    UINT32 decryptionFailuresOnInbound;
+    UINT32 authenticationFailuresOnInbound;
+    UINT32 replayCheckFailuresOnInbound;
+    UINT32 saNotInitializedOnInbound;
+};
+struct IPSEC_AH_DROP_PACKET_STATISTICS0_W {
+    UINT32 invalidSpisOnInbound;
+    UINT32 authenticationFailuresOnInbound;
+    UINT32 replayCheckFailuresOnInbound;
+    UINT32 saNotInitializedOnInbound;
+};
+struct IPSEC_AGGREGATE_DROP_PACKET_STATISTICS0_W {
+    UINT32 invalidSpisOnInbound;
+    UINT32 decryptionFailuresOnInbound;
+    UINT32 authenticationFailuresOnInbound;
+    UINT32 udpEspValidationFailuresOnInbound;
+    UINT32 replayCheckFailuresOnInbound;
+    UINT32 invalidClearTextInbound;
+    UINT32 saNotInitializedOnInbound;
+    UINT32 receiveOverIncorrectSaInbound;
+    UINT32 secureReceivesNotMatchingFilters;
+};
+struct IPSEC_TRAFFIC_STATISTICS0_W {
+    alignas(8) UINT64 encryptedByteCount;
+    alignas(8) UINT64 authenticatedAHByteCount;
+    alignas(8) UINT64 authenticatedESPByteCount;
+    alignas(8) UINT64 transportByteCount;
+    alignas(8) UINT64 tunnelByteCount;
+    alignas(8) UINT64 offloadByteCount;
+};
+struct IPSEC_STATISTICS0_W {
+    IPSEC_AGGREGATE_SA_STATISTICS0_W aggregateSaStatistics;
+    IPSEC_ESP_DROP_PACKET_STATISTICS0_W espDropPacketStatistics;
+    IPSEC_AH_DROP_PACKET_STATISTICS0_W ahDropPacketStatistics;
+    IPSEC_AGGREGATE_DROP_PACKET_STATISTICS0_W aggregateDropPacketStatistics;
+    IPSEC_TRAFFIC_STATISTICS0_W inboundTrafficStatistics;
+    IPSEC_TRAFFIC_STATISTICS0_W outboundTrafficStatistics;
+};
+static_assert(sizeof(IPSEC_STATISTICS0_W) == 200);
+static_assert(offsetof(IPSEC_STATISTICS0_W, espDropPacketStatistics) == 28);
+static_assert(offsetof(IPSEC_STATISTICS0_W, ahDropPacketStatistics) == 48);
+static_assert(offsetof(IPSEC_STATISTICS0_W, aggregateDropPacketStatistics) == 64);
+static_assert(offsetof(IPSEC_STATISTICS0_W, inboundTrafficStatistics) == 104);
+static_assert(offsetof(IPSEC_STATISTICS0_W, outboundTrafficStatistics) == 152);
+
+struct IPSEC_TRAFFIC0_W {
+    UINT32 ipVersion;
+    union {
+        UINT32 localV4Address;
+        UINT8 localV6Address[16];
+    };
+    union {
+        UINT32 remoteV4Address;
+        UINT8 remoteV6Address[16];
+    };
+    UINT32 trafficType;
+    union {
+        alignas(8) UINT64 ipsecFilterId;
+        alignas(8) UINT64 tunnelPolicyId;
+    };
+    UINT16 remotePort;
+};
+static_assert(sizeof(IPSEC_TRAFFIC0_W) == 56);
+static_assert(offsetof(IPSEC_TRAFFIC0_W, localV4Address) == 4);
+static_assert(offsetof(IPSEC_TRAFFIC0_W, remoteV4Address) == 20);
+static_assert(offsetof(IPSEC_TRAFFIC0_W, trafficType) == 36);
+static_assert(offsetof(IPSEC_TRAFFIC0_W, ipsecFilterId) == 40);
+static_assert(offsetof(IPSEC_TRAFFIC0_W, remotePort) == 48);
+
+struct IPSEC_V4_UDP_ENCAPSULATION0_W {
+    UINT16 localUdpEncapPort;
+    UINT16 remoteUdpEncapPort;
+};
+static_assert(sizeof(IPSEC_V4_UDP_ENCAPSULATION0_W) == 4);
+
+struct IPSEC_SA_AUTH_INFORMATION0_W {
+    IPSEC_AUTH_TRANSFORM0_W authTransform;
+    FWP_BYTE_BLOB_W authKey;
+};
+static_assert(sizeof(IPSEC_SA_AUTH_INFORMATION0_W) == (TT_64 ? 32 : 20));
+static_assert(offsetof(IPSEC_SA_AUTH_INFORMATION0_W, authKey) == (TT_64 ? 16 : 12));
+
+struct IPSEC_SA_CIPHER_INFORMATION0_W {
+    IPSEC_CIPHER_TRANSFORM0_W cipherTransform;
+    FWP_BYTE_BLOB_W cipherKey;
+};
+static_assert(sizeof(IPSEC_SA_CIPHER_INFORMATION0_W) == (TT_64 ? 32 : 20));
+static_assert(offsetof(IPSEC_SA_CIPHER_INFORMATION0_W, cipherKey) == (TT_64 ? 16 : 12));
+
+struct IPSEC_SA_AUTH_AND_CIPHER_INFORMATION0_W {
+    IPSEC_SA_CIPHER_INFORMATION0_W saCipherInformation;
+    IPSEC_SA_AUTH_INFORMATION0_W saAuthInformation;
+};
+static_assert(sizeof(IPSEC_SA_AUTH_AND_CIPHER_INFORMATION0_W) == (TT_64 ? 64 : 40));
+static_assert(offsetof(IPSEC_SA_AUTH_AND_CIPHER_INFORMATION0_W, saAuthInformation) == (TT_64 ? 32 : 20));
+
+struct IPSEC_SA0_W {
+    UINT32 spi;
+    UINT32 saTransformType;
+    union {
+        IPSEC_SA_AUTH_INFORMATION0_W *ahInformation;
+        IPSEC_SA_AUTH_INFORMATION0_W *espAuthInformation;
+        IPSEC_SA_CIPHER_INFORMATION0_W *espCipherInformation;
+        IPSEC_SA_AUTH_AND_CIPHER_INFORMATION0_W *espAuthAndCipherInformation;
+        IPSEC_SA_AUTH_INFORMATION0_W *espAuthFwInformation;
+    };
+};
+static_assert(sizeof(IPSEC_SA0_W) == (TT_64 ? 16 : 12));
+static_assert(offsetof(IPSEC_SA0_W, saTransformType) == 4);
+static_assert(offsetof(IPSEC_SA0_W, ahInformation) == 8);
+
+struct IPSEC_TOKEN0_W {
+    UINT32 type;
+    UINT32 principal;
+    UINT32 mode;
+    alignas(8) UINT64 token;
+};
+static_assert(sizeof(IPSEC_TOKEN0_W) == 24);
+static_assert(offsetof(IPSEC_TOKEN0_W, token) == 16);
+
+struct IPSEC_ID0_W {
+    WCHAR *mmTargetName;
+    WCHAR *emTargetName;
+    UINT32 numTokens;
+    IPSEC_TOKEN0_W *tokens;
+    alignas(8) UINT64 explicitCredentials;
+    alignas(8) UINT64 logonId;
+};
+static_assert(sizeof(IPSEC_ID0_W) == (TT_64 ? 48 : 32));
+static_assert(offsetof(IPSEC_ID0_W, numTokens) == (TT_64 ? 16 : 8));
+static_assert(offsetof(IPSEC_ID0_W, tokens) == (TT_64 ? 24 : 12));
+static_assert(offsetof(IPSEC_ID0_W, explicitCredentials) == (TT_64 ? 32 : 16));
+static_assert(offsetof(IPSEC_ID0_W, logonId) == (TT_64 ? 40 : 24));
+
+struct IPSEC_KEYMODULE_STATE0_W {
+    GUID keyModuleKey;
+    FWP_BYTE_BLOB_W stateBlob;
+};
+static_assert(sizeof(IPSEC_KEYMODULE_STATE0_W) == (TT_64 ? 32 : 24));
+static_assert(offsetof(IPSEC_KEYMODULE_STATE0_W, stateBlob) == 16);
+
+struct IPSEC_SA_BUNDLE0_W {
+    UINT32 flags;
+    IPSEC_SA_LIFETIME0_W lifetime;
+    UINT32 idleTimeoutSeconds;
+    UINT32 ndAllowClearTimeoutSeconds;
+    IPSEC_ID0_W *ipsecId;
+    UINT32 napContext;
+    UINT32 qmSaId;
+    UINT32 numSAs;
+    IPSEC_SA0_W *saList;
+    IPSEC_KEYMODULE_STATE0_W *keyModuleState;
+    UINT32 ipVersion;
+    UINT32 peerV4PrivateAddress;
+    alignas(8) UINT64 mmSaId;
+    UINT32 pfsGroup;
+};
+static_assert(sizeof(IPSEC_SA_BUNDLE0_W) == (TT_64 ? 88 : 72));
+static_assert(offsetof(IPSEC_SA_BUNDLE0_W, lifetime) == 4);
+static_assert(offsetof(IPSEC_SA_BUNDLE0_W, ipsecId) == 24);
+static_assert(offsetof(IPSEC_SA_BUNDLE0_W, numSAs) == (TT_64 ? 40 : 36));
+static_assert(offsetof(IPSEC_SA_BUNDLE0_W, saList) == (TT_64 ? 48 : 40));
+static_assert(offsetof(IPSEC_SA_BUNDLE0_W, keyModuleState) == (TT_64 ? 56 : 44));
+static_assert(offsetof(IPSEC_SA_BUNDLE0_W, ipVersion) == (TT_64 ? 64 : 48));
+static_assert(offsetof(IPSEC_SA_BUNDLE0_W, peerV4PrivateAddress) == (TT_64 ? 68 : 52));
+static_assert(offsetof(IPSEC_SA_BUNDLE0_W, mmSaId) == (TT_64 ? 72 : 56));
+static_assert(offsetof(IPSEC_SA_BUNDLE0_W, pfsGroup) == (TT_64 ? 80 : 64));
+
+struct IPSEC_SA_DETAILS0_W {
+    UINT32 ipVersion;
+    UINT32 saDirection;
+    IPSEC_TRAFFIC0_W traffic;
+    IPSEC_SA_BUNDLE0_W saBundle;
+    IPSEC_V4_UDP_ENCAPSULATION0_W *udpEncapsulation;
+    FWPM_FILTER0_W *transportFilter;
+};
+static_assert(sizeof(IPSEC_SA_DETAILS0_W) == (TT_64 ? 168 : 144));
+static_assert(offsetof(IPSEC_SA_DETAILS0_W, saDirection) == 4);
+static_assert(offsetof(IPSEC_SA_DETAILS0_W, traffic) == 8);
+static_assert(offsetof(IPSEC_SA_DETAILS0_W, saBundle) == 64);
+static_assert(offsetof(IPSEC_SA_DETAILS0_W, udpEncapsulation) == (TT_64 ? 152 : 136));
+static_assert(offsetof(IPSEC_SA_DETAILS0_W, transportFilter) == (TT_64 ? 160 : 140));
+
+struct IPSEC_SA_CONTEXT0_W {
+    alignas(8) UINT64 saContextId;
+    IPSEC_SA_DETAILS0_W *inboundSa;
+    IPSEC_SA_DETAILS0_W *outboundSa;
+};
+static_assert(sizeof(IPSEC_SA_CONTEXT0_W) == (TT_64 ? 24 : 16));
+static_assert(offsetof(IPSEC_SA_CONTEXT0_W, inboundSa) == 8);
+static_assert(offsetof(IPSEC_SA_CONTEXT0_W, outboundSa) == (TT_64 ? 16 : 12));
+
+struct IPSEC_SA_CONTEXT_ENUM_TEMPLATE0_W {
+    FWP_CONDITION_VALUE0_W localSubNet;
+    FWP_CONDITION_VALUE0_W remoteSubNet;
+};
+static_assert(sizeof(IPSEC_SA_CONTEXT_ENUM_TEMPLATE0_W) == (TT_64 ? 32 : 16));
+static_assert(offsetof(IPSEC_SA_CONTEXT_ENUM_TEMPLATE0_W, remoteSubNet) == (TT_64 ? 16 : 8));
+
 /* ---- Built-in WFP GUIDs ---- */
 constexpr GUID ZERO_GUID = {};
 TT_GUID(FWPM_SUBLAYER_UNIVERSAL_GUID,          0xeebecc03, 0xced4, 0x4380, 0x81, 0x9a, 0x27, 0x34, 0x39, 0x7b, 0x2b, 0x74);
@@ -477,6 +1150,332 @@ struct ArenaWriter {
     }
 };
 
+constexpr size_t MAX_OBJECT_PAYLOAD = 16u * 1024 * 1024;
+constexpr size_t MAX_WFP_STRING_CHARS = 65536u;
+
+/* ---- Guest pointer probing helpers ---- */
+template <class T>
+DWORD probe_read_struct(const T *p, T &out)
+{
+    if (!p) return FWP_E_NULL_POINTER_;
+    if (!tt_mem_readable(p, sizeof(T))) return FWP_E_INVALID_PARAMETER_;
+    memcpy(&out, p, sizeof(T));
+    return 0;
+}
+
+template <class T>
+DWORD probe_write_out(T *p)
+{
+    if (!p) return FWP_E_NULL_POINTER_;
+    if (!tt_mem_writable(p, sizeof(T))) return FWP_E_INVALID_PARAMETER_;
+    return 0;
+}
+
+DWORD probe_read_bytes(const UINT8 *p, UINT32 sz, std::vector<uint8_t> &out)
+{
+    out.clear();
+    if (sz == 0) return 0;
+    if (!p) return FWP_E_NULL_POINTER_;
+    if (sz > MAX_OBJECT_PAYLOAD) return FWP_E_INVALID_PARAMETER_;
+    if (!tt_mem_readable(p, sz)) return FWP_E_INVALID_PARAMETER_;
+    out.assign(p, p + sz);
+    return 0;
+}
+
+bool probe_read_wstr(const WCHAR *p, std::u16string &out, DWORD &err)
+{
+    out.clear();
+    if (!p) { err = FWP_E_NULL_POINTER_; return false; }
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(p, MAX_WFP_STRING_CHARS, &len) || len >= MAX_WFP_STRING_CHARS) {
+        err = FWP_E_INVALID_PARAMETER_;
+        return false;
+    }
+    out.assign((const char16_t *)p, len);
+    return true;
+}
+
+/* ---- Self-relative Security Descriptor storage & helpers ---- */
+struct SecurityDescRec {
+    std::vector<uint8_t> owner;
+    std::vector<uint8_t> group;
+    bool dacl_present = false;
+    bool dacl_protected = false;
+    std::vector<uint8_t> dacl;
+    bool sacl_present = false;
+    bool sacl_protected = false;
+    std::vector<uint8_t> sacl;
+};
+
+SecurityDescRec default_security_desc()
+{
+    /* S-1-5-32-544 (BUILTIN\Administrators): Revision=1, SubAuthCount=2, Auth={0,0,0,0,0,5}, 32, 544 */
+    static const uint8_t kAdminSid[16] = {
+        1, 2, 0, 0, 0, 0, 0, 5,
+        32, 0, 0, 0, 0x20, 0x02, 0, 0
+    };
+    /* Valid 1-ACE DACL granting GENERIC_ALL (0x10000000) to BUILTIN\Administrators:
+     * ACL header (8) + ACCESS_ALLOWED_ACE header (4) + Mask (4) + AdminSid (16) = 32 bytes */
+    static const uint8_t kAdminDacl[32] = {
+        2, 0, 32, 0, 1, 0, 0, 0,          /* ACL: rev=2, size=32, aceCount=1 */
+        0, 0, 24, 0,                       /* ACE: type=ACCESS_ALLOWED(0), flags=0, size=24 */
+        0x00, 0x00, 0x00, 0x10,            /* Mask: GENERIC_ALL */
+        1, 2, 0, 0, 0, 0, 0, 5,
+        32, 0, 0, 0, 0x20, 0x02, 0, 0      /* SID: S-1-5-32-544 */
+    };
+    SecurityDescRec r;
+    r.owner.assign(kAdminSid, kAdminSid + sizeof kAdminSid);
+    r.group.assign(kAdminSid, kAdminSid + sizeof kAdminSid);
+    r.dacl_present = true;
+    r.dacl.assign(kAdminDacl, kAdminDacl + sizeof kAdminDacl);
+    return r;
+}
+
+DWORD read_sid_in(const void *p, std::vector<uint8_t> &out)
+{
+    if (!p) return ERROR_INVALID_SID_;
+    if (!tt_mem_readable(p, 8)) return ERROR_INVALID_SID_;
+    uint8_t hdr[8];
+    memcpy(hdr, p, 8);
+    if (hdr[0] != 1 || hdr[1] > 15) return ERROR_INVALID_SID_;
+    size_t sz = 8u + (size_t)hdr[1] * 4u;
+    if (!tt_mem_readable(p, sz)) return ERROR_INVALID_SID_;
+    out.assign((const uint8_t *)p, (const uint8_t *)p + sz);
+    return 0;
+}
+
+DWORD read_acl_in(const void *p, std::vector<uint8_t> &out)
+{
+    if (!p) return ERROR_INVALID_ACL_;
+    ACL_HDR_W hdr = {};
+    if (!tt_mem_readable(p, sizeof hdr)) return ERROR_INVALID_ACL_;
+    memcpy(&hdr, p, sizeof hdr);
+    if ((hdr.AclRevision < 2 || hdr.AclRevision > 4) || hdr.AclSize < sizeof hdr || (hdr.AclSize & 3u) != 0)
+        return ERROR_INVALID_ACL_;
+    if (!tt_mem_readable(p, hdr.AclSize)) return ERROR_INVALID_ACL_;
+    const uint8_t *raw = (const uint8_t *)p;
+    size_t off = sizeof hdr;
+    for (UINT16 i = 0; i < hdr.AceCount; i++) {
+        if (off + 4 > hdr.AclSize) return ERROR_INVALID_ACL_;
+        UINT16 ace_sz = 0;
+        memcpy(&ace_sz, raw + off + 2, 2);
+        if (ace_sz < 4 || off + ace_sz > hdr.AclSize) return ERROR_INVALID_ACL_;
+        off += ace_sz;
+    }
+    out.assign(raw, raw + hdr.AclSize);
+    return 0;
+}
+
+DWORD read_sd_in(const void *p, SecurityDescRec &out)
+{
+    if (!p) { out = default_security_desc(); return 0; }
+    if (!tt_mem_readable(p, sizeof(SD_RELATIVE_W))) return ERROR_INVALID_SECURITY_DESCR_;
+    SD_RELATIVE_W rel = {};
+    memcpy(&rel, p, sizeof rel);
+    if (rel.Revision != 1) return ERROR_INVALID_SECURITY_DESCR_;
+    out = SecurityDescRec{};
+    if (rel.Control & SE_SELF_RELATIVE_) {
+        const uint8_t *base = (const uint8_t *)p;
+        auto rel_ptr = [&](UINT32 off) -> const uint8_t * {
+            if (off < sizeof(SD_RELATIVE_W) || off > MAX_OBJECT_PAYLOAD) return nullptr;
+            if ((uintptr_t)base > UINTPTR_MAX - off) return nullptr;
+            return base + off;
+        };
+        if (rel.Owner) {
+            const uint8_t *op = rel_ptr(rel.Owner);
+            if (!op || read_sid_in(op, out.owner)) return ERROR_INVALID_SECURITY_DESCR_;
+        }
+        if (rel.Group) {
+            const uint8_t *gp = rel_ptr(rel.Group);
+            if (!gp || read_sid_in(gp, out.group)) return ERROR_INVALID_SECURITY_DESCR_;
+        }
+        if (rel.Control & SE_DACL_PRESENT_) {
+            out.dacl_present = true;
+            out.dacl_protected = (rel.Control & SE_DACL_PROTECTED_) != 0;
+            if (rel.Dacl) {
+                const uint8_t *dp = rel_ptr(rel.Dacl);
+                if (!dp || read_acl_in(dp, out.dacl)) return ERROR_INVALID_SECURITY_DESCR_;
+            }
+        }
+        if (rel.Control & SE_SACL_PRESENT_) {
+            out.sacl_present = true;
+            out.sacl_protected = (rel.Control & SE_SACL_PROTECTED_) != 0;
+            if (rel.Sacl) {
+                const uint8_t *sp = rel_ptr(rel.Sacl);
+                if (!sp || read_acl_in(sp, out.sacl)) return ERROR_INVALID_SECURITY_DESCR_;
+            }
+        }
+    } else {
+        if (!tt_mem_readable(p, sizeof(SD_ABSOLUTE_W))) return ERROR_INVALID_SECURITY_DESCR_;
+        SD_ABSOLUTE_W abs = {};
+        memcpy(&abs, p, sizeof abs);
+        if (abs.Owner && read_sid_in(abs.Owner, out.owner)) return ERROR_INVALID_SECURITY_DESCR_;
+        if (abs.Group && read_sid_in(abs.Group, out.group)) return ERROR_INVALID_SECURITY_DESCR_;
+        if (abs.Control & SE_DACL_PRESENT_) {
+            out.dacl_present = true;
+            out.dacl_protected = (abs.Control & SE_DACL_PROTECTED_) != 0;
+            if (abs.Dacl && read_acl_in(abs.Dacl, out.dacl)) return ERROR_INVALID_SECURITY_DESCR_;
+        }
+        if (abs.Control & SE_SACL_PRESENT_) {
+            out.sacl_present = true;
+            out.sacl_protected = (abs.Control & SE_SACL_PROTECTED_) != 0;
+            if (abs.Sacl && read_acl_in(abs.Sacl, out.sacl)) return ERROR_INVALID_SECURITY_DESCR_;
+        }
+    }
+    return 0;
+}
+
+struct SecurityInfoPatch {
+    UINT32 mask = 0;
+    std::vector<uint8_t> owner;
+    std::vector<uint8_t> group;
+    bool has_dacl = false;
+    std::vector<uint8_t> dacl;
+    bool has_sacl = false;
+    std::vector<uint8_t> sacl;
+};
+
+DWORD parse_security_info_patch(UINT32 securityInfo, const void *sidOwner, const void *sidGroup,
+                                const void *dacl, const void *sacl, SecurityInfoPatch &patch)
+{
+    constexpr UINT32 kKnown = SEC_OWNER_INFO_ | SEC_GROUP_INFO_ | SEC_DACL_INFO_ | SEC_SACL_INFO_ |
+                              SEC_LABEL_INFO_ | SEC_UNPROTECTED_SACL_INFO_ | SEC_UNPROTECTED_DACL_INFO_ |
+                              SEC_PROTECTED_SACL_INFO_ | SEC_PROTECTED_DACL_INFO_;
+    if (securityInfo == 0 || (securityInfo & ~kKnown)) return FWP_E_INVALID_PARAMETER_;
+    if ((securityInfo & SEC_PROTECTED_DACL_INFO_) && (securityInfo & SEC_UNPROTECTED_DACL_INFO_))
+        return FWP_E_INVALID_PARAMETER_;
+    if ((securityInfo & SEC_PROTECTED_SACL_INFO_) && (securityInfo & SEC_UNPROTECTED_SACL_INFO_))
+        return FWP_E_INVALID_PARAMETER_;
+    patch = SecurityInfoPatch{};
+    patch.mask = securityInfo;
+    if (securityInfo & SEC_OWNER_INFO_) {
+        if (DWORD err = read_sid_in(sidOwner, patch.owner)) return err;
+    }
+    if (securityInfo & SEC_GROUP_INFO_) {
+        if (DWORD err = read_sid_in(sidGroup, patch.group)) return err;
+    }
+    if (securityInfo & SEC_DACL_INFO_) {
+        patch.has_dacl = true;
+        if (dacl) {
+            if (DWORD err = read_acl_in(dacl, patch.dacl)) return err;
+        }
+    }
+    if (securityInfo & (SEC_SACL_INFO_ | SEC_LABEL_INFO_)) {
+        patch.has_sacl = true;
+        if (sacl) {
+            if (DWORD err = read_acl_in(sacl, patch.sacl)) return err;
+        }
+    }
+    return 0;
+}
+
+void apply_security_info_patch(SecurityDescRec &dst, const SecurityInfoPatch &p)
+{
+    if (p.mask & SEC_OWNER_INFO_) dst.owner = p.owner;
+    if (p.mask & SEC_GROUP_INFO_) dst.group = p.group;
+    if (p.mask & SEC_DACL_INFO_) {
+        dst.dacl_present = true;
+        dst.dacl = p.dacl;
+        if (p.mask & SEC_PROTECTED_DACL_INFO_) dst.dacl_protected = true;
+        else if (p.mask & SEC_UNPROTECTED_DACL_INFO_) dst.dacl_protected = false;
+    }
+    if (p.mask & (SEC_SACL_INFO_ | SEC_LABEL_INFO_)) {
+        dst.sacl_present = true;
+        dst.sacl = p.sacl;
+        if (p.mask & SEC_PROTECTED_SACL_INFO_) dst.sacl_protected = true;
+        else if (p.mask & SEC_UNPROTECTED_SACL_INFO_) dst.sacl_protected = false;
+    }
+}
+
+struct SecurityInfoOut {
+    void *sd = nullptr;
+    void *owner = nullptr;
+    void *group = nullptr;
+    void *dacl = nullptr;
+    void *sacl = nullptr;
+};
+
+DWORD marshal_security_info(const SecurityDescRec &src, UINT32 securityInfo, SecurityInfoOut &out)
+{
+    out = SecurityInfoOut{};
+    bool want_owner = (securityInfo & SEC_OWNER_INFO_) && !src.owner.empty();
+    bool want_group = (securityInfo & SEC_GROUP_INFO_) && !src.group.empty();
+    bool want_dacl_hdr = (securityInfo & SEC_DACL_INFO_) != 0 && src.dacl_present;
+    bool want_dacl_bytes = want_dacl_hdr && !src.dacl.empty();
+    bool want_sacl_hdr = (securityInfo & (SEC_SACL_INFO_ | SEC_LABEL_INFO_)) != 0 && src.sacl_present;
+    bool want_sacl_bytes = want_sacl_hdr && !src.sacl.empty();
+
+    ArenaWriter measure;
+    measure.alloc(sizeof(SD_RELATIVE_W), 4);
+    if (want_owner) measure.alloc(src.owner.size(), 4);
+    if (want_group) measure.alloc(src.group.size(), 4);
+    if (want_sacl_bytes) measure.alloc(src.sacl.size(), 4);
+    if (want_dacl_bytes) measure.alloc(src.dacl.size(), 4);
+    if (measure.overflow || measure.pos > UINT32_MAX) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
+
+    void *mem = fwp_alloc(measure.pos);
+    if (!mem) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
+    uint8_t *base = (uint8_t *)mem;
+    ArenaWriter w{ base, 0, measure.pos };
+    SD_RELATIVE_W *hdr = (SD_RELATIVE_W *)w.alloc(sizeof(SD_RELATIVE_W), 4);
+    if (!hdr) { fwp_free(mem); return 8; }
+    hdr->Revision = 1;
+    hdr->Sbz1 = 0;
+    hdr->Control = SE_SELF_RELATIVE_;
+    if (want_owner) {
+        uint8_t *p = (uint8_t *)w.alloc(src.owner.size(), 4);
+        if (p) { memcpy(p, src.owner.data(), src.owner.size()); hdr->Owner = (UINT32)(p - base); out.owner = p; }
+    }
+    if (want_group) {
+        uint8_t *p = (uint8_t *)w.alloc(src.group.size(), 4);
+        if (p) { memcpy(p, src.group.data(), src.group.size()); hdr->Group = (UINT32)(p - base); out.group = p; }
+    }
+    if (want_sacl_hdr) {
+        hdr->Control |= SE_SACL_PRESENT_;
+        if (src.sacl_protected) hdr->Control |= SE_SACL_PROTECTED_;
+        if (want_sacl_bytes) {
+            uint8_t *p = (uint8_t *)w.alloc(src.sacl.size(), 4);
+            if (p) { memcpy(p, src.sacl.data(), src.sacl.size()); hdr->Sacl = (UINT32)(p - base); out.sacl = p; }
+        }
+    }
+    if (want_dacl_hdr) {
+        hdr->Control |= SE_DACL_PRESENT_;
+        if (src.dacl_protected) hdr->Control |= SE_DACL_PROTECTED_;
+        if (want_dacl_bytes) {
+            uint8_t *p = (uint8_t *)w.alloc(src.dacl.size(), 4);
+            if (p) { memcpy(p, src.dacl.data(), src.dacl.size()); hdr->Dacl = (UINT32)(p - base); out.dacl = p; }
+        }
+    }
+    if (w.overflow) { fwp_free(mem); return 8; }
+    out.sd = mem;
+    return 0;
+}
+
+DWORD validate_security_get_ptrs(void **sidOwner, void **sidGroup, void **dacl, void **sacl, void **ppSD)
+{
+    if (DWORD e = probe_write_out(ppSD)) return e;
+    if (sidOwner && !tt_mem_writable(sidOwner, sizeof(void *))) return FWP_E_INVALID_PARAMETER_;
+    if (sidGroup && !tt_mem_writable(sidGroup, sizeof(void *))) return FWP_E_INVALID_PARAMETER_;
+    if (dacl && !tt_mem_writable(dacl, sizeof(void *))) return FWP_E_INVALID_PARAMETER_;
+    if (sacl && !tt_mem_writable(sacl, sizeof(void *))) return FWP_E_INVALID_PARAMETER_;
+    *ppSD = nullptr;
+    if (sidOwner) *sidOwner = nullptr;
+    if (sidGroup) *sidGroup = nullptr;
+    if (dacl) *dacl = nullptr;
+    if (sacl) *sacl = nullptr;
+    return 0;
+}
+
+void write_security_get_out(const SecurityInfoOut &res, void **sidOwner, void **sidGroup,
+                            void **dacl, void **sacl, void **ppSD)
+{
+    *ppSD = res.sd;
+    if (sidOwner) *sidOwner = res.owner;
+    if (sidGroup) *sidGroup = res.group;
+    if (dacl) *dacl = res.dacl;
+    if (sacl) *sacl = res.sacl;
+}
+
 /* ---- Deep-copied internal WFP value & object records ---- */
 struct ValueRec {
     UINT32 type = FWP_EMPTY_;
@@ -506,37 +1505,34 @@ bool copy_simple_value_in(const FWP_VALUE0_W &src, ValueRec &dst, DWORD &err)
     case FWP_INT64_:
     case FWP_DOUBLE_:
         if (!src.uint64) { err = FWP_E_NULL_POINTER_; return false; }
+        if (!tt_mem_readable(src.uint64, 8)) { err = FWP_E_INVALID_PARAMETER_; return false; }
         memcpy(&dst.scalar, src.uint64, 8);
         return true;
     case FWP_BYTE_ARRAY6_TYPE_:
         if (!src.byteArray6) { err = FWP_E_NULL_POINTER_; return false; }
+        if (!tt_mem_readable(src.byteArray6, 6)) { err = FWP_E_INVALID_PARAMETER_; return false; }
         dst.bytes.assign(src.byteArray6->byteArray6, src.byteArray6->byteArray6 + 6);
         return true;
     case FWP_BYTE_ARRAY16_TYPE_:
         if (!src.byteArray16) { err = FWP_E_NULL_POINTER_; return false; }
+        if (!tt_mem_readable(src.byteArray16, 16)) { err = FWP_E_INVALID_PARAMETER_; return false; }
         dst.bytes.assign(src.byteArray16->byteArray16, src.byteArray16->byteArray16 + 16);
         return true;
     case FWP_BYTE_BLOB_TYPE_:
     case FWP_SECURITY_DESCRIPTOR_TYPE_:
     case FWP_TOKEN_ACCESS_INFO_TYPE_: {
-        const FWP_BYTE_BLOB_W *bl = src.byteBlob;
-        if (!bl) { err = FWP_E_NULL_POINTER_; return false; }
-        if (bl->size > 0 && !bl->data) { err = FWP_E_NULL_POINTER_; return false; }
-        if (bl->size > 16 * 1024 * 1024) { err = FWP_E_INVALID_PARAMETER_; return false; }
-        if (bl->size > 0) dst.bytes.assign(bl->data, bl->data + bl->size);
+        FWP_BYTE_BLOB_W bl = {};
+        if ((err = probe_read_struct(src.byteBlob, bl)) != 0) return false;
+        if ((err = probe_read_bytes(bl.data, bl.size, dst.bytes)) != 0) return false;
         return true;
     }
     case FWP_UNICODE_STRING_TYPE_:
-        if (!src.unicodeString) { err = FWP_E_NULL_POINTER_; return false; }
+        if (!probe_read_wstr(src.unicodeString, dst.str, err)) return false;
         dst.has_str = true;
-        dst.str.assign((const char16_t *)src.unicodeString, tt_wcslen(src.unicodeString));
         return true;
     case FWP_SID_: {
         if (!src.sid) { err = FWP_E_NULL_POINTER_; return false; }
-        const uint8_t *s = (const uint8_t *)src.sid;
-        if (s[0] != 1 || s[1] > 15) { err = FWP_E_INVALID_PARAMETER_; return false; }
-        size_t sz = 8 + (size_t)s[1] * 4;
-        dst.bytes.assign(s, s + sz);
+        if (read_sid_in(src.sid, dst.bytes)) { err = FWP_E_INVALID_PARAMETER_; return false; }
         return true;
     }
     default:
@@ -548,27 +1544,30 @@ bool copy_simple_value_in(const FWP_VALUE0_W &src, ValueRec &dst, DWORD &err)
 bool copy_cond_value_in(const FWP_CONDITION_VALUE0_W &src, ValueRec &dst, DWORD &err)
 {
     if (src.type == FWP_V4_ADDR_MASK_) {
-        if (!src.v4AddrMask) { err = FWP_E_NULL_POINTER_; return false; }
+        FWP_V4_ADDR_AND_MASK_W v4 = {};
+        if ((err = probe_read_struct(src.v4AddrMask, v4)) != 0) return false;
         dst = ValueRec{};
         dst.type = FWP_V4_ADDR_MASK_;
-        dst.bytes.resize(sizeof(FWP_V4_ADDR_AND_MASK_W));
-        memcpy(dst.bytes.data(), src.v4AddrMask, sizeof(FWP_V4_ADDR_AND_MASK_W));
+        dst.bytes.resize(sizeof v4);
+        memcpy(dst.bytes.data(), &v4, sizeof v4);
         return true;
     }
     if (src.type == FWP_V6_ADDR_MASK_) {
-        if (!src.v6AddrMask) { err = FWP_E_NULL_POINTER_; return false; }
-        if (src.v6AddrMask->prefixLength > 128) { err = FWP_E_INVALID_PARAMETER_; return false; }
+        FWP_V6_ADDR_AND_MASK_W v6 = {};
+        if ((err = probe_read_struct(src.v6AddrMask, v6)) != 0) return false;
+        if (v6.prefixLength > 128) { err = FWP_E_INVALID_PARAMETER_; return false; }
         dst = ValueRec{};
         dst.type = FWP_V6_ADDR_MASK_;
-        dst.bytes.resize(sizeof(FWP_V6_ADDR_AND_MASK_W));
-        memcpy(dst.bytes.data(), src.v6AddrMask, sizeof(FWP_V6_ADDR_AND_MASK_W));
+        dst.bytes.resize(sizeof v6);
+        memcpy(dst.bytes.data(), &v6, sizeof v6);
         return true;
     }
     if (src.type == FWP_RANGE_TYPE_) {
-        if (!src.rangeValue) { err = FWP_E_NULL_POINTER_; return false; }
+        FWP_RANGE0_W r = {};
+        if ((err = probe_read_struct(src.rangeValue, r)) != 0) return false;
         ValueRec lo, hi;
-        if (!copy_simple_value_in(src.rangeValue->valueLow, lo, err)) return false;
-        if (!copy_simple_value_in(src.rangeValue->valueHigh, hi, err)) return false;
+        if (!copy_simple_value_in(r.valueLow, lo, err)) return false;
+        if (!copy_simple_value_in(r.valueHigh, hi, err)) return false;
         /* both ends of an FWP_RANGE0 have one (non-empty) type */
         if (lo.type != hi.type || lo.type == FWP_EMPTY_) { err = FWP_E_INVALID_PARAMETER_; return false; }
         dst = ValueRec{};
@@ -679,6 +1678,7 @@ struct ProviderRec {
     std::u16string name, desc, service_name;
     UINT32 flags = 0;
     std::vector<uint8_t> provider_data;
+    SecurityDescRec sd = default_security_desc();
     HANDLE owner_session = nullptr; /* non-null if added in dynamic session */
 };
 
@@ -692,6 +1692,7 @@ struct SubLayerRec {
     std::vector<uint8_t> provider_data;
     UINT16 weight = 0;
     bool builtin = false;
+    SecurityDescRec sd = default_security_desc();
     HANDLE owner_session = nullptr;
 };
 
@@ -705,6 +1706,7 @@ struct CalloutRec {
     std::vector<uint8_t> provider_data;
     GUID applicable_layer = {};
     UINT32 callout_id = 0;
+    SecurityDescRec sd = default_security_desc();
     HANDLE owner_session = nullptr;
 };
 
@@ -725,6 +1727,7 @@ struct FilterRec {
     GUID provider_context_key = {}; /* also holds rawContext in low 8 bytes */
     UINT64 filter_id = 0;
     UINT64 effective_weight = 0;
+    SecurityDescRec sd = default_security_desc();
     HANDLE owner_session = nullptr;
 };
 
@@ -734,6 +1737,193 @@ struct LayerRec {
     UINT32 flags = FWPM_LAYER_FLAG_KERNEL_ | FWPM_LAYER_FLAG_BUILTIN_;
     GUID default_sublayer = FWPM_SUBLAYER_UNIVERSAL_GUID;
     UINT16 layer_id = 0;
+    SecurityDescRec sd = default_security_desc();
+};
+
+/* ---- Provider Context, IPsec Tunnel & SA Context internal records ---- */
+struct ClassifyOptionRec {
+    UINT32 type = 0;
+    ValueRec value;
+};
+
+struct IpsecTransformRec {
+    UINT32 type = 0;
+    IPSEC_AUTH_TRANSFORM_ID0_W auth_id = {};
+    bool has_auth_mod = false;
+    GUID auth_mod = {};
+    IPSEC_CIPHER_TRANSFORM_ID0_W cipher_id = {};
+    bool has_cipher_mod = false;
+    GUID cipher_mod = {};
+};
+
+struct IpsecProposalRec {
+    IPSEC_SA_LIFETIME0_W lifetime = {};
+    std::vector<IpsecTransformRec> transforms;
+    UINT32 pfs_group = 0;
+};
+
+struct IpsecTransportPolicyRec {
+    std::vector<IpsecProposalRec> proposals;
+    UINT32 flags = 0;
+    UINT32 nd_allow_clear_timeout = 0;
+    IPSEC_SA_IDLE_TIMEOUT0_W idle_timeout = {};
+};
+
+struct IpsecTunnelPolicyRec {
+    UINT32 flags = 0;
+    std::vector<IpsecProposalRec> proposals;
+    IPSEC_TUNNEL_ENDPOINTS0_W endpoints = {};
+    IPSEC_SA_IDLE_TIMEOUT0_W idle_timeout = {};
+};
+
+struct IkePolicyRec {
+    UINT32 soft_expiration_time = 0;
+    UINT32 initiator_impersonation_type = 0;
+    std::vector<IKEEXT_PROPOSAL0_W> proposals;
+    UINT32 flags = 0;
+    UINT32 max_dynamic_filters = 0;
+};
+
+struct ProviderContextRec {
+    GUID key = {};
+    bool has_name = false, has_desc = false;
+    std::u16string name, desc;
+    UINT32 flags = 0;
+    bool has_provider = false;
+    GUID provider_key = {};
+    std::vector<uint8_t> provider_data;
+    UINT32 type = FWPM_GENERAL_CONTEXT_;
+    bool has_payload = false;
+    std::vector<uint8_t> data_buffer;             /* FWPM_GENERAL_CONTEXT */
+    std::vector<GUID> keying_mods;                /* FWPM_IPSEC_KEYING_CONTEXT */
+    std::vector<ClassifyOptionRec> classify_opts; /* FWPM_CLASSIFY_OPTIONS_CONTEXT */
+    IpsecTransportPolicyRec transport_policy;     /* *_QM_TRANSPORT_CONTEXT */
+    IpsecTunnelPolicyRec tunnel_policy;           /* *_QM_TUNNEL_CONTEXT */
+    IkePolicyRec ike_policy;                      /* *_MM_CONTEXT */
+    UINT64 provider_context_id = 0;
+    SecurityDescRec sd = default_security_desc();
+    HANDLE owner_session = nullptr;
+};
+
+struct IpsecTunnelRec {
+    GUID tunnel_key = {};
+    bool has_mm_policy = false;
+    GUID mm_policy_key = {};
+    std::vector<GUID> filter_keys;
+    UINT32 flags = 0;
+    HANDLE owner_session = nullptr;
+};
+
+struct SaItemRec {
+    UINT32 spi = 0;
+    UINT32 transform_type = 0;
+    bool has_info = false;
+    IPSEC_AUTH_TRANSFORM_ID0_W auth_id = {};
+    bool has_auth_mod = false;
+    GUID auth_mod = {};
+    std::vector<uint8_t> auth_key;
+    IPSEC_CIPHER_TRANSFORM_ID0_W cipher_id = {};
+    bool has_cipher_mod = false;
+    GUID cipher_mod = {};
+    std::vector<uint8_t> cipher_key;
+};
+
+struct SaIdRec {
+    bool has_mm_target = false, has_em_target = false;
+    std::u16string mm_target, em_target;
+    std::vector<IPSEC_TOKEN0_W> tokens;
+    UINT64 explicit_credentials = 0;
+    UINT64 logon_id = 0;
+};
+
+struct SaBundleRec {
+    UINT32 flags = 0;
+    IPSEC_SA_LIFETIME0_W lifetime = {};
+    UINT32 idle_timeout_seconds = 0;
+    UINT32 nd_allow_clear_timeout_seconds = 0;
+    bool has_ipsec_id = false;
+    SaIdRec ipsec_id;
+    UINT32 nap_context = 0;
+    UINT32 qm_sa_id = 0;
+    std::vector<SaItemRec> sas;
+    bool has_key_module_state = false;
+    GUID key_module_key = {};
+    std::vector<uint8_t> key_module_blob;
+    UINT32 ip_version = FWP_IP_VERSION_V4_;
+    UINT32 peer_v4_private_addr = 0;
+    UINT64 mm_sa_id = 0;
+    UINT32 pfs_group = 0;
+};
+
+struct SaContextRec {
+    UINT64 sa_context_id = 0;
+    IPSEC_TRAFFIC0_W outbound_traffic = {};
+    UINT64 inbound_filter_id = 0;
+    bool has_inbound = false;
+    SaBundleRec inbound_bundle;
+    bool has_outbound = false;
+    SaBundleRec outbound_bundle;
+};
+
+/* ---- Change Subscriptions ---- */
+enum SubKind {
+    SUB_CALLOUT,
+    SUB_FILTER,
+    SUB_PROVIDER,
+    SUB_PROVIDER_CONTEXT,
+    SUB_SUBLAYER,
+};
+
+struct SubTemplateRec {
+    bool has_template = false;
+    bool has_provider = false;
+    GUID provider_key = {};
+    bool has_layer = false;
+    GUID layer_key = {};
+    UINT32 filter_enum_type = 0;
+    UINT32 filter_flags = 0;
+    UINT32 action_mask = 0;
+    bool has_callout = false;
+    GUID callout_key = {};
+    std::vector<ConditionRec> filter_conditions;
+    bool has_pc_template = false;
+    bool pc_tmpl_has_provider = false;
+    GUID pc_tmpl_provider_key = {};
+    UINT32 pc_tmpl_type = FWPM_PROVIDER_CONTEXT_TYPE_MAX_;
+    UINT32 pc_type = FWPM_PROVIDER_CONTEXT_TYPE_MAX_;
+};
+
+struct SubscriptionRec {
+    HANDLE handle = nullptr;
+    HANDLE engine = nullptr;
+    GUID session_key = {};
+    SubKind kind = SUB_FILTER;
+    UINT32 flags = 0;
+    SubTemplateRec tmpl;
+    void *callback = nullptr;
+    void *context = nullptr;
+    bool unsubscribed = false;
+    std::vector<std::thread::id> active_tids;
+};
+
+struct PendingChange {
+    SubKind kind = SUB_FILTER;
+    UINT32 change_type = FWPM_CHANGE_ADD_;
+    GUID key = {};
+    UINT32 id32 = 0;
+    UINT64 id64 = 0;
+    bool has_provider = false;
+    GUID provider_key = {};
+    GUID layer_key = {};
+    UINT32 action_type = 0;
+    GUID action_guid = {};
+    UINT32 filter_flags = 0;
+    UINT32 pc_type = FWPM_PROVIDER_CONTEXT_TYPE_MAX_;
+};
+
+struct DispatchedNotif {
+    std::shared_ptr<SubscriptionRec> sub;
+    PendingChange ch;
 };
 
 struct SessionRec {
@@ -753,6 +1943,8 @@ struct DbSnapshot {
     std::vector<SubLayerRec> sublayers;
     std::vector<CalloutRec> callouts;
     std::vector<FilterRec> filters;
+    std::vector<ProviderContextRec> provider_contexts;
+    std::vector<IpsecTunnelRec> ipsec_tunnels;
 };
 
 enum EnumKind {
@@ -762,6 +1954,9 @@ enum EnumKind {
     ENUM_LAYER,
     ENUM_CALLOUT,
     ENUM_SESSION,
+    ENUM_PROVIDER_CONTEXT,
+    ENUM_NET_EVENT,
+    ENUM_IPSEC_SA_CONTEXT,
 };
 
 struct EnumRec {
@@ -774,23 +1969,102 @@ struct EnumRec {
     std::vector<LayerRec> layers;
     std::vector<CalloutRec> callouts;
     std::vector<SessionRec> sessions;
+    std::vector<ProviderContextRec> provider_contexts;
+    std::vector<SaContextRec> sa_contexts;
 };
+
+bool matches_subscription(const SubscriptionRec &sub, const PendingChange &ch)
+{
+    if (sub.unsubscribed || sub.kind != ch.kind) return false;
+    if (sub.flags != 0) {
+        if (ch.change_type == FWPM_CHANGE_ADD_ && !(sub.flags & FWPM_SUBSCRIPTION_FLAG_NOTIFY_ON_ADD_)) return false;
+        if (ch.change_type == FWPM_CHANGE_DELETE_ && !(sub.flags & FWPM_SUBSCRIPTION_FLAG_NOTIFY_ON_DELETE_)) return false;
+    }
+    if (!sub.tmpl.has_template) return true;
+    switch (sub.kind) {
+    case SUB_PROVIDER:
+        return true;
+    case SUB_SUBLAYER:
+        if (sub.tmpl.has_provider && (!ch.has_provider || !(ch.provider_key == sub.tmpl.provider_key))) return false;
+        return true;
+    case SUB_CALLOUT:
+        if (sub.tmpl.has_provider && (!ch.has_provider || !(ch.provider_key == sub.tmpl.provider_key))) return false;
+        if (sub.tmpl.has_layer && !(ch.layer_key == sub.tmpl.layer_key)) return false;
+        return true;
+    case SUB_PROVIDER_CONTEXT:
+        if (sub.tmpl.has_provider && (!ch.has_provider || !(ch.provider_key == sub.tmpl.provider_key))) return false;
+        if (sub.tmpl.pc_type < FWPM_PROVIDER_CONTEXT_TYPE_MAX_ && ch.pc_type != sub.tmpl.pc_type) return false;
+        return true;
+    case SUB_FILTER:
+        if ((ch.filter_flags & FWPM_FILTER_FLAG_DISABLED_) && !(sub.tmpl.filter_flags & FWP_FILTER_ENUM_FLAG_INCLUDE_DISABLED_))
+            return false;
+        if (sub.tmpl.has_provider && (!ch.has_provider || !(ch.provider_key == sub.tmpl.provider_key))) return false;
+        if (sub.tmpl.has_layer && !(ch.layer_key == sub.tmpl.layer_key)) return false;
+        if (sub.tmpl.action_mask && !(ch.action_type & sub.tmpl.action_mask)) return false;
+        if (sub.tmpl.has_callout && (!(ch.action_type & FWP_ACTION_FLAG_CALLOUT_) || !(ch.action_guid == sub.tmpl.callout_key)))
+            return false;
+        return true;
+    }
+    return false;
+}
+
+PendingChange make_provider_change(UINT32 type, const ProviderRec &r)
+{
+    PendingChange c; c.kind = SUB_PROVIDER; c.change_type = type; c.key = r.key;
+    return c;
+}
+PendingChange make_sublayer_change(UINT32 type, const SubLayerRec &r)
+{
+    PendingChange c; c.kind = SUB_SUBLAYER; c.change_type = type; c.key = r.key;
+    c.has_provider = r.has_provider; c.provider_key = r.provider_key;
+    return c;
+}
+PendingChange make_callout_change(UINT32 type, const CalloutRec &r)
+{
+    PendingChange c; c.kind = SUB_CALLOUT; c.change_type = type; c.key = r.key; c.id32 = r.callout_id;
+    c.has_provider = r.has_provider; c.provider_key = r.provider_key; c.layer_key = r.applicable_layer;
+    return c;
+}
+PendingChange make_filter_change(UINT32 type, const FilterRec &r)
+{
+    PendingChange c; c.kind = SUB_FILTER; c.change_type = type; c.key = r.key; c.id64 = r.filter_id;
+    c.has_provider = r.has_provider; c.provider_key = r.provider_key; c.layer_key = r.layer_key;
+    c.action_type = r.action_type; c.action_guid = r.action_guid; c.filter_flags = r.flags;
+    return c;
+}
+PendingChange make_pc_change(UINT32 type, const ProviderContextRec &r)
+{
+    PendingChange c; c.kind = SUB_PROVIDER_CONTEXT; c.change_type = type; c.key = r.key; c.id64 = r.provider_context_id;
+    c.has_provider = r.has_provider; c.provider_key = r.provider_key; c.pc_type = r.type;
+    return c;
+}
 
 struct FwpEngine {
     std::mutex lock;
+    std::condition_variable sub_cv;
     uintptr_t next_handle = 0x10000;
     uint64_t next_filter_id = 1;
     UINT32 next_callout_id = 1;
+    uint64_t next_provider_context_id = 1;
+    uint64_t next_sa_context_id = 1;
     uint64_t guid_seq = 1;
+    UINT32 engine_options[FWPM_ENGINE_OPTION_MAX_] = {};
+    SecurityDescRec engine_sd = default_security_desc();
+    SecurityDescRec net_events_sd = default_security_desc();
     std::unordered_map<HANDLE, SessionRec> sessions;
     /* Committed state lives in `db`. The one write transaction (`active_write_txn`) works on `txn_staging`, a copy
      * taken at FwpmTransactionBegin0: other sessions keep reading the committed `db` (no dirty reads), Commit
      * moves the staging copy into `db`, Abort simply drops it (`db` is never rolled back to a stale copy). */
     DbSnapshot txn_staging;
+    std::vector<PendingChange> txn_pending_changes;
     HANDLE active_write_txn = nullptr;
     std::unordered_map<HANDLE, EnumRec> enums;
+    std::unordered_map<HANDLE, std::shared_ptr<SubscriptionRec>> subs;
     DbSnapshot db;
     std::vector<LayerRec> layers;
+    std::vector<SaContextRec> sa_contexts;
+    UINT32 total_sas_added = 0;
+    UINT32 total_sas_deleted = 0;
 
     FwpEngine()
     {
@@ -851,6 +2125,24 @@ struct FwpEngine {
     const DbSnapshot &read_db_locked(HANDLE h) const { return (active_write_txn && active_write_txn == h) ? txn_staging : db; }
     /* where session h's writes go (check_writable_locked has excluded other sessions' transactions) */
     DbSnapshot &write_db_locked(HANDLE h) { return (active_write_txn && active_write_txn == h) ? txn_staging : db; }
+
+    void collect_notifs_locked(const PendingChange &ch, std::vector<DispatchedNotif> &out)
+    {
+        auto self = std::this_thread::get_id();
+        for (const auto &kv : subs) {
+            const auto &sub = kv.second;
+            if (matches_subscription(*sub, ch)) {
+                sub->active_tids.push_back(self);
+                out.push_back(DispatchedNotif{ sub, ch });
+            }
+        }
+    }
+
+    void record_change_locked(HANDLE h, const PendingChange &ch, std::vector<DispatchedNotif> &out)
+    {
+        if (active_write_txn && active_write_txn == h) txn_pending_changes.push_back(ch);
+        else collect_notifs_locked(ch, out);
+    }
 };
 
 /* Dynamic-session objects die with their session (FwpmEngineClose0), so an object owned by another lifetime
@@ -1178,7 +2470,889 @@ size_t value_payload(const ValueRec &v)
     for (const auto &e : v.range) n += value_payload(e);
     return n;
 }
-constexpr size_t MAX_OBJECT_PAYLOAD = 16u * 1024 * 1024;
+
+const ProviderContextRec *find_provider_context(const DbSnapshot &db, const GUID &k)
+{
+    for (const auto &pc : db.provider_contexts) if (pc.key == k) return &pc;
+    return nullptr;
+}
+
+/* ---- Provider Context deep-copy & arena marshalling ---- */
+DWORD copy_ipsec_proposals_in(UINT32 count, const IPSEC_PROPOSAL0_W *src, std::vector<IpsecProposalRec> &out)
+{
+    out.clear();
+    if (count == 0) return 0;
+    if (!src) return FWP_E_NULL_POINTER_;
+    if (count > 256) return FWP_E_INVALID_PARAMETER_;
+    size_t arr_bytes = 0;
+    if (__builtin_mul_overflow((size_t)count, sizeof(IPSEC_PROPOSAL0_W), &arr_bytes)) return FWP_E_INVALID_PARAMETER_;
+    if (!tt_mem_readable(src, arr_bytes)) return FWP_E_INVALID_PARAMETER_;
+    out.reserve(count);
+    for (UINT32 i = 0; i < count; i++) {
+        IPSEC_PROPOSAL0_W p = {};
+        memcpy(&p, src + i, sizeof p);
+        if (p.pfsGroup >= IPSEC_PFS_MAX_) return FWP_E_INVALID_PARAMETER_;
+        if (p.numSaTransforms > 0 && !p.saTransforms) return FWP_E_NULL_POINTER_;
+        if (p.numSaTransforms > 16) return FWP_E_INVALID_PARAMETER_;
+        IpsecProposalRec pr;
+        pr.lifetime = p.lifetime;
+        pr.pfs_group = p.pfsGroup;
+        if (p.numSaTransforms > 0) {
+            size_t tbytes = 0;
+            if (__builtin_mul_overflow((size_t)p.numSaTransforms, sizeof(IPSEC_SA_TRANSFORM0_W), &tbytes))
+                return FWP_E_INVALID_PARAMETER_;
+            if (!tt_mem_readable(p.saTransforms, tbytes)) return FWP_E_INVALID_PARAMETER_;
+            pr.transforms.reserve(p.numSaTransforms);
+            for (UINT32 j = 0; j < p.numSaTransforms; j++) {
+                IPSEC_SA_TRANSFORM0_W t = {};
+                memcpy(&t, p.saTransforms + j, sizeof t);
+                IpsecTransformRec tr;
+                tr.type = t.ipsecTransformType;
+                switch (t.ipsecTransformType) {
+                case IPSEC_TRANSFORM_AH_:
+                case IPSEC_TRANSFORM_ESP_AUTH_:
+                case IPSEC_TRANSFORM_ESP_AUTH_FW_: {
+                    IPSEC_AUTH_TRANSFORM0_W a = {};
+                    if (DWORD e = probe_read_struct(t.ahTransform, a)) return e;
+                    tr.auth_id = a.authTransformId;
+                    if (a.cryptoModuleId) {
+                        if (DWORD e = probe_read_struct(a.cryptoModuleId, tr.auth_mod)) return e;
+                        tr.has_auth_mod = true;
+                    }
+                    break;
+                }
+                case IPSEC_TRANSFORM_ESP_CIPHER_: {
+                    IPSEC_CIPHER_TRANSFORM0_W c = {};
+                    if (DWORD e = probe_read_struct(t.espCipherTransform, c)) return e;
+                    tr.cipher_id = c.cipherTransformId;
+                    if (c.cryptoModuleId) {
+                        if (DWORD e = probe_read_struct(c.cryptoModuleId, tr.cipher_mod)) return e;
+                        tr.has_cipher_mod = true;
+                    }
+                    break;
+                }
+                case IPSEC_TRANSFORM_ESP_AUTH_AND_CIPHER_: {
+                    IPSEC_AUTH_AND_CIPHER_TRANSFORM0_W ac = {};
+                    if (DWORD e = probe_read_struct(t.espAuthAndCipherTransform, ac)) return e;
+                    tr.auth_id = ac.authTransform.authTransformId;
+                    if (ac.authTransform.cryptoModuleId) {
+                        if (DWORD e = probe_read_struct(ac.authTransform.cryptoModuleId, tr.auth_mod)) return e;
+                        tr.has_auth_mod = true;
+                    }
+                    tr.cipher_id = ac.cipherTransform.cipherTransformId;
+                    if (ac.cipherTransform.cryptoModuleId) {
+                        if (DWORD e = probe_read_struct(ac.cipherTransform.cryptoModuleId, tr.cipher_mod)) return e;
+                        tr.has_cipher_mod = true;
+                    }
+                    break;
+                }
+                default:
+                    return FWP_E_INVALID_PARAMETER_;
+                }
+                pr.transforms.push_back(std::move(tr));
+            }
+        }
+        out.push_back(std::move(pr));
+    }
+    return 0;
+}
+
+IPSEC_PROPOSAL0_W *write_ipsec_proposals(ArenaWriter &aw, const std::vector<IpsecProposalRec> &props)
+{
+    if (props.empty()) return nullptr;
+    IPSEC_PROPOSAL0_W *arr = aw.alloc_arr<IPSEC_PROPOSAL0_W>(props.size());
+    for (size_t i = 0; i < props.size(); i++) {
+        const auto &pr = props[i];
+        IPSEC_SA_TRANSFORM0_W *tarr = pr.transforms.empty() ? nullptr : aw.alloc_arr<IPSEC_SA_TRANSFORM0_W>(pr.transforms.size());
+        for (size_t j = 0; j < pr.transforms.size(); j++) {
+            const auto &tr = pr.transforms[j];
+            if (tarr) { memset(&tarr[j], 0, sizeof tarr[j]); tarr[j].ipsecTransformType = tr.type; }
+            switch (tr.type) {
+            case IPSEC_TRANSFORM_AH_:
+            case IPSEC_TRANSFORM_ESP_AUTH_:
+            case IPSEC_TRANSFORM_ESP_AUTH_FW_: {
+                IPSEC_AUTH_TRANSFORM0_W *a = (IPSEC_AUTH_TRANSFORM0_W *)aw.alloc(sizeof *a, 8);
+                GUID *cm = aw.put_guid(tr.has_auth_mod, tr.auth_mod);
+                if (a) { a->authTransformId = tr.auth_id; a->cryptoModuleId = cm; }
+                if (tarr) tarr[j].ahTransform = a;
+                break;
+            }
+            case IPSEC_TRANSFORM_ESP_CIPHER_: {
+                IPSEC_CIPHER_TRANSFORM0_W *c = (IPSEC_CIPHER_TRANSFORM0_W *)aw.alloc(sizeof *c, 8);
+                GUID *cm = aw.put_guid(tr.has_cipher_mod, tr.cipher_mod);
+                if (c) { c->cipherTransformId = tr.cipher_id; c->cryptoModuleId = cm; }
+                if (tarr) tarr[j].espCipherTransform = c;
+                break;
+            }
+            case IPSEC_TRANSFORM_ESP_AUTH_AND_CIPHER_: {
+                IPSEC_AUTH_AND_CIPHER_TRANSFORM0_W *ac = (IPSEC_AUTH_AND_CIPHER_TRANSFORM0_W *)aw.alloc(sizeof *ac, 8);
+                GUID *am = aw.put_guid(tr.has_auth_mod, tr.auth_mod);
+                GUID *cm = aw.put_guid(tr.has_cipher_mod, tr.cipher_mod);
+                if (ac) {
+                    ac->authTransform.authTransformId = tr.auth_id;
+                    ac->authTransform.cryptoModuleId = am;
+                    ac->cipherTransform.cipherTransformId = tr.cipher_id;
+                    ac->cipherTransform.cryptoModuleId = cm;
+                }
+                if (tarr) tarr[j].espAuthAndCipherTransform = ac;
+                break;
+            }
+            default: break;
+            }
+        }
+        if (arr) {
+            arr[i].lifetime = pr.lifetime;
+            arr[i].numSaTransforms = (UINT32)pr.transforms.size();
+            arr[i].saTransforms = tarr;
+            arr[i].pfsGroup = pr.pfs_group;
+        }
+    }
+    return arr;
+}
+
+DWORD copy_provider_context_in(const FWPM_PROVIDER_CONTEXT0_W *src_ptr, const void *sd_ptr, ProviderContextRec &rec)
+{
+    FWPM_PROVIDER_CONTEXT0_W pc = {};
+    if (DWORD e = probe_read_struct(src_ptr, pc)) return e;
+    if (pc.flags & ~(FWPM_PROVIDER_CONTEXT_FLAG_PERSISTENT_ | FWPM_PROVIDER_CONTEXT_FLAG_DOWNLEVEL_))
+        return FWP_E_INVALID_FLAGS_;
+
+    rec = ProviderContextRec{};
+    DWORD err = 0;
+    if (!pc.displayData.name) return FWP_E_NULL_DISPLAY_NAME_;
+    if (!probe_read_wstr(pc.displayData.name, rec.name, err)) return err;
+    if (rec.name.empty()) return FWP_E_NULL_DISPLAY_NAME_;
+    rec.has_name = true;
+    if (pc.displayData.description) {
+        if (!probe_read_wstr(pc.displayData.description, rec.desc, err)) return err;
+        rec.has_desc = true;
+    }
+    rec.key = pc.providerContextKey;
+    rec.flags = pc.flags;
+    if (pc.providerKey) {
+        if (DWORD e = probe_read_struct(pc.providerKey, rec.provider_key)) return e;
+        rec.has_provider = true;
+    }
+    if (DWORD e = probe_read_bytes(pc.providerData.data, pc.providerData.size, rec.provider_data)) return e;
+    if (DWORD e = read_sd_in(sd_ptr, rec.sd)) return e;
+    rec.type = pc.type;
+
+    switch (pc.type) {
+    case FWPM_GENERAL_CONTEXT_:
+        if (pc.dataBuffer) {
+            FWP_BYTE_BLOB_W bl = {};
+            if (DWORD e = probe_read_struct(pc.dataBuffer, bl)) return e;
+            if (DWORD e = probe_read_bytes(bl.data, bl.size, rec.data_buffer)) return e;
+            rec.has_payload = true;
+        }
+        return 0;
+    case FWPM_IPSEC_KEYING_CONTEXT_: {
+        IPSEC_KEYING_POLICY0_W kp = {};
+        if (DWORD e = probe_read_struct(pc.keyingPolicy, kp)) return e;
+        if (kp.numKeyMods > 0 && !kp.keyModKeys) return FWP_E_NULL_POINTER_;
+        if (kp.numKeyMods > 1024) return FWP_E_INVALID_PARAMETER_;
+        if (kp.numKeyMods > 0) {
+            size_t gbytes = 0;
+            if (__builtin_mul_overflow((size_t)kp.numKeyMods, sizeof(GUID), &gbytes)) return FWP_E_INVALID_PARAMETER_;
+            if (!tt_mem_readable(kp.keyModKeys, gbytes)) return FWP_E_INVALID_PARAMETER_;
+            rec.keying_mods.resize(kp.numKeyMods);
+            memcpy(rec.keying_mods.data(), kp.keyModKeys, gbytes);
+        }
+        rec.has_payload = true;
+        return 0;
+    }
+    case FWPM_CLASSIFY_OPTIONS_CONTEXT_: {
+        FWPM_CLASSIFY_OPTIONS0_W co = {};
+        if (DWORD e = probe_read_struct(pc.classifyOptions, co)) return e;
+        if (co.numOptions > 0 && !co.options) return FWP_E_NULL_POINTER_;
+        if (co.numOptions > 1024) return FWP_E_INVALID_PARAMETER_;
+        size_t payload = rec.provider_data.size();
+        if (co.numOptions > 0) {
+            size_t obytes = 0;
+            if (__builtin_mul_overflow((size_t)co.numOptions, sizeof(FWPM_CLASSIFY_OPTION0_W), &obytes))
+                return FWP_E_INVALID_PARAMETER_;
+            if (!tt_mem_readable(co.options, obytes)) return FWP_E_INVALID_PARAMETER_;
+            rec.classify_opts.reserve(co.numOptions);
+            for (UINT32 i = 0; i < co.numOptions; i++) {
+                FWPM_CLASSIFY_OPTION0_W opt = {};
+                memcpy(&opt, co.options + i, sizeof opt);
+                ClassifyOptionRec cr;
+                cr.type = opt.type;
+                if (!copy_simple_value_in(opt.value, cr.value, err)) return err;
+                payload += value_payload(cr.value);
+                if (payload > MAX_OBJECT_PAYLOAD) return FWP_E_INVALID_PARAMETER_;
+                rec.classify_opts.push_back(std::move(cr));
+            }
+        }
+        rec.has_payload = true;
+        return 0;
+    }
+    case FWPM_IPSEC_IKE_QM_TRANSPORT_CONTEXT_:
+    case FWPM_IPSEC_AUTHIP_QM_TRANSPORT_CONTEXT_: {
+        IPSEC_TRANSPORT_POLICY0_W tp = {};
+        if (DWORD e = probe_read_struct(pc.ikeQmTransportPolicy, tp)) return e;
+        if (tp.emPolicy) return FWP_E_EM_NOT_SUPPORTED_;
+        if (DWORD e = copy_ipsec_proposals_in(tp.numIpsecProposals, tp.ipsecProposals, rec.transport_policy.proposals))
+            return e;
+        rec.transport_policy.flags = tp.flags;
+        rec.transport_policy.nd_allow_clear_timeout = tp.ndAllowClearTimeoutSeconds;
+        rec.transport_policy.idle_timeout = tp.saIdleTimeout;
+        rec.has_payload = true;
+        return 0;
+    }
+    case FWPM_IPSEC_IKE_QM_TUNNEL_CONTEXT_:
+    case FWPM_IPSEC_AUTHIP_QM_TUNNEL_CONTEXT_:
+    case FWPM_IPSEC_IKEV2_QM_TUNNEL_CONTEXT_: {
+        IPSEC_TUNNEL_POLICY0_W tp = {};
+        if (DWORD e = probe_read_struct(pc.ikeQmTunnelPolicy, tp)) return e;
+        if (tp.emPolicy) return FWP_E_EM_NOT_SUPPORTED_;
+        if (tp.tunnelEndpoints.ipVersion != FWP_IP_VERSION_V4_ && tp.tunnelEndpoints.ipVersion != FWP_IP_VERSION_V6_)
+            return FWP_E_INVALID_PARAMETER_;
+        if (DWORD e = copy_ipsec_proposals_in(tp.numIpsecProposals, tp.ipsecProposals, rec.tunnel_policy.proposals))
+            return e;
+        rec.tunnel_policy.flags = tp.flags;
+        rec.tunnel_policy.endpoints = tp.tunnelEndpoints;
+        rec.tunnel_policy.idle_timeout = tp.saIdleTimeout;
+        rec.has_payload = true;
+        return 0;
+    }
+    case FWPM_IPSEC_IKE_MM_CONTEXT_:
+    case FWPM_IPSEC_AUTHIP_MM_CONTEXT_:
+    case FWPM_IPSEC_IKEV2_MM_CONTEXT_: {
+        IKEEXT_POLICY0_W mp = {};
+        if (DWORD e = probe_read_struct(pc.ikeMmPolicy, mp)) return e;
+        if (mp.numAuthenticationMethods > 0) {
+            if (!mp.authenticationMethods) return FWP_E_NULL_POINTER_;
+            return FWP_E_INCOMPATIBLE_AUTH_METHOD_;
+        }
+        if (mp.numIkeProposals > 0 && !mp.ikeProposals) return FWP_E_NULL_POINTER_;
+        if (mp.numIkeProposals > 256) return FWP_E_INVALID_PARAMETER_;
+        if (mp.numIkeProposals > 0) {
+            size_t pbytes = 0;
+            if (__builtin_mul_overflow((size_t)mp.numIkeProposals, sizeof(IKEEXT_PROPOSAL0_W), &pbytes))
+                return FWP_E_INVALID_PARAMETER_;
+            if (!tt_mem_readable(mp.ikeProposals, pbytes)) return FWP_E_INVALID_PARAMETER_;
+            rec.ike_policy.proposals.resize(mp.numIkeProposals);
+            memcpy(rec.ike_policy.proposals.data(), mp.ikeProposals, pbytes);
+        }
+        rec.ike_policy.soft_expiration_time = mp.softExpirationTime;
+        rec.ike_policy.initiator_impersonation_type = mp.initiatorImpersonationType;
+        rec.ike_policy.flags = mp.flags;
+        rec.ike_policy.max_dynamic_filters = mp.maxDynamicFilters;
+        rec.has_payload = true;
+        return 0;
+    }
+    default:
+        return FWP_E_INVALID_PARAMETER_;
+    }
+}
+
+void write_provider_context(ArenaWriter &aw, const ProviderContextRec &r, FWPM_PROVIDER_CONTEXT0_W *out)
+{
+    if (out) {
+        memset(out, 0, sizeof *out);
+        out->providerContextKey = r.key;
+        out->flags = r.flags;
+        out->type = r.type;
+        out->providerContextId = r.provider_context_id;
+    }
+    WCHAR *nm = aw.put_str(r.has_name, r.name);
+    WCHAR *ds = aw.put_str(r.has_desc, r.desc);
+    GUID *pk  = aw.put_guid(r.has_provider, r.provider_key);
+    UINT8 *pd = aw.put_bytes(r.provider_data);
+    if (out) {
+        out->displayData.name = nm;
+        out->displayData.description = ds;
+        out->providerKey = pk;
+        out->providerData.size = (UINT32)r.provider_data.size();
+        out->providerData.data = pd;
+    }
+    if (!r.has_payload) return;
+    switch (r.type) {
+    case FWPM_GENERAL_CONTEXT_: {
+        FWP_BYTE_BLOB_W *bl = (FWP_BYTE_BLOB_W *)aw.alloc(sizeof *bl, 8);
+        UINT8 *d = aw.put_bytes(r.data_buffer);
+        if (bl) { bl->size = (UINT32)r.data_buffer.size(); bl->data = d; }
+        if (out) out->dataBuffer = bl;
+        break;
+    }
+    case FWPM_IPSEC_KEYING_CONTEXT_: {
+        IPSEC_KEYING_POLICY0_W *kp = (IPSEC_KEYING_POLICY0_W *)aw.alloc(sizeof *kp, 8);
+        GUID *mods = r.keying_mods.empty() ? nullptr : aw.alloc_arr<GUID>(r.keying_mods.size());
+        if (mods && !r.keying_mods.empty()) memcpy(mods, r.keying_mods.data(), r.keying_mods.size() * sizeof(GUID));
+        if (kp) { kp->numKeyMods = (UINT32)r.keying_mods.size(); kp->keyModKeys = mods; }
+        if (out) out->keyingPolicy = kp;
+        break;
+    }
+    case FWPM_CLASSIFY_OPTIONS_CONTEXT_: {
+        FWPM_CLASSIFY_OPTIONS0_W *co = (FWPM_CLASSIFY_OPTIONS0_W *)aw.alloc(sizeof *co, 8);
+        FWPM_CLASSIFY_OPTION0_W *arr = r.classify_opts.empty() ? nullptr : aw.alloc_arr<FWPM_CLASSIFY_OPTION0_W>(r.classify_opts.size());
+        for (size_t i = 0; i < r.classify_opts.size(); i++) {
+            if (arr) arr[i].type = r.classify_opts[i].type;
+            write_simple_value(aw, r.classify_opts[i].value, arr ? &arr[i].value : nullptr);
+        }
+        if (co) { co->numOptions = (UINT32)r.classify_opts.size(); co->options = arr; }
+        if (out) out->classifyOptions = co;
+        break;
+    }
+    case FWPM_IPSEC_IKE_QM_TRANSPORT_CONTEXT_:
+    case FWPM_IPSEC_AUTHIP_QM_TRANSPORT_CONTEXT_: {
+        IPSEC_TRANSPORT_POLICY0_W *tp = (IPSEC_TRANSPORT_POLICY0_W *)aw.alloc(sizeof *tp, 8);
+        IPSEC_PROPOSAL0_W *props = write_ipsec_proposals(aw, r.transport_policy.proposals);
+        if (tp) {
+            memset(tp, 0, sizeof *tp);
+            tp->numIpsecProposals = (UINT32)r.transport_policy.proposals.size();
+            tp->ipsecProposals = props;
+            tp->flags = r.transport_policy.flags;
+            tp->ndAllowClearTimeoutSeconds = r.transport_policy.nd_allow_clear_timeout;
+            tp->saIdleTimeout = r.transport_policy.idle_timeout;
+        }
+        if (out) out->ikeQmTransportPolicy = tp;
+        break;
+    }
+    case FWPM_IPSEC_IKE_QM_TUNNEL_CONTEXT_:
+    case FWPM_IPSEC_AUTHIP_QM_TUNNEL_CONTEXT_:
+    case FWPM_IPSEC_IKEV2_QM_TUNNEL_CONTEXT_: {
+        IPSEC_TUNNEL_POLICY0_W *tp = (IPSEC_TUNNEL_POLICY0_W *)aw.alloc(sizeof *tp, 8);
+        IPSEC_PROPOSAL0_W *props = write_ipsec_proposals(aw, r.tunnel_policy.proposals);
+        if (tp) {
+            memset(tp, 0, sizeof *tp);
+            tp->flags = r.tunnel_policy.flags;
+            tp->numIpsecProposals = (UINT32)r.tunnel_policy.proposals.size();
+            tp->ipsecProposals = props;
+            tp->tunnelEndpoints = r.tunnel_policy.endpoints;
+            tp->saIdleTimeout = r.tunnel_policy.idle_timeout;
+        }
+        if (out) out->ikeQmTunnelPolicy = tp;
+        break;
+    }
+    case FWPM_IPSEC_IKE_MM_CONTEXT_:
+    case FWPM_IPSEC_AUTHIP_MM_CONTEXT_:
+    case FWPM_IPSEC_IKEV2_MM_CONTEXT_: {
+        IKEEXT_POLICY0_W *mp = (IKEEXT_POLICY0_W *)aw.alloc(sizeof *mp, 8);
+        IKEEXT_PROPOSAL0_W *props = r.ike_policy.proposals.empty() ? nullptr : aw.alloc_arr<IKEEXT_PROPOSAL0_W>(r.ike_policy.proposals.size());
+        if (props && !r.ike_policy.proposals.empty())
+            memcpy(props, r.ike_policy.proposals.data(), r.ike_policy.proposals.size() * sizeof(IKEEXT_PROPOSAL0_W));
+        if (mp) {
+            memset(mp, 0, sizeof *mp);
+            mp->softExpirationTime = r.ike_policy.soft_expiration_time;
+            mp->initiatorImpersonationType = r.ike_policy.initiator_impersonation_type;
+            mp->numIkeProposals = (UINT32)r.ike_policy.proposals.size();
+            mp->ikeProposals = props;
+            mp->flags = r.ike_policy.flags;
+            mp->maxDynamicFilters = r.ike_policy.max_dynamic_filters;
+        }
+        if (out) out->ikeMmPolicy = mp;
+        break;
+    }
+    default: break;
+    }
+}
+
+/* ---- IPsec SA Bundle / SA Context deep-copy & marshalling ---- */
+DWORD copy_sa_bundle_in(const IPSEC_SA_BUNDLE0_W *src_ptr, SaBundleRec &rec)
+{
+    IPSEC_SA_BUNDLE0_W b = {};
+    if (DWORD e = probe_read_struct(src_ptr, b)) return e;
+    if (b.ipVersion != FWP_IP_VERSION_V4_ && b.ipVersion != FWP_IP_VERSION_V6_) return FWP_E_INVALID_PARAMETER_;
+    if (b.pfsGroup >= IPSEC_PFS_MAX_) return FWP_E_INVALID_PARAMETER_;
+    if (b.numSAs > 0 && !b.saList) return FWP_E_NULL_POINTER_;
+    if (b.numSAs > 64) return FWP_E_INVALID_PARAMETER_;
+
+    rec = SaBundleRec{};
+    rec.flags = b.flags;
+    rec.lifetime = b.lifetime;
+    rec.idle_timeout_seconds = b.idleTimeoutSeconds;
+    rec.nd_allow_clear_timeout_seconds = b.ndAllowClearTimeoutSeconds;
+    rec.nap_context = b.napContext;
+    rec.qm_sa_id = b.qmSaId;
+    rec.ip_version = b.ipVersion;
+    rec.peer_v4_private_addr = b.peerV4PrivateAddress;
+    rec.mm_sa_id = b.mmSaId;
+    rec.pfs_group = b.pfsGroup;
+
+    if (b.ipsecId) {
+        IPSEC_ID0_W id = {};
+        if (DWORD e = probe_read_struct(b.ipsecId, id)) return e;
+        DWORD err = 0;
+        if (id.mmTargetName) {
+            if (!probe_read_wstr(id.mmTargetName, rec.ipsec_id.mm_target, err)) return err;
+            rec.ipsec_id.has_mm_target = true;
+        }
+        if (id.emTargetName) {
+            if (!probe_read_wstr(id.emTargetName, rec.ipsec_id.em_target, err)) return err;
+            rec.ipsec_id.has_em_target = true;
+        }
+        if (id.numTokens > 0 && !id.tokens) return FWP_E_NULL_POINTER_;
+        if (id.numTokens > 64) return FWP_E_INVALID_PARAMETER_;
+        if (id.numTokens > 0) {
+            size_t tbytes = 0;
+            if (__builtin_mul_overflow((size_t)id.numTokens, sizeof(IPSEC_TOKEN0_W), &tbytes))
+                return FWP_E_INVALID_PARAMETER_;
+            if (!tt_mem_readable(id.tokens, tbytes)) return FWP_E_INVALID_PARAMETER_;
+            rec.ipsec_id.tokens.resize(id.numTokens);
+            memcpy(rec.ipsec_id.tokens.data(), id.tokens, tbytes);
+        }
+        rec.ipsec_id.explicit_credentials = id.explicitCredentials;
+        rec.ipsec_id.logon_id = id.logonId;
+        rec.has_ipsec_id = true;
+    }
+
+    if (b.keyModuleState) {
+        IPSEC_KEYMODULE_STATE0_W kms = {};
+        if (DWORD e = probe_read_struct(b.keyModuleState, kms)) return e;
+        if (DWORD e = probe_read_bytes(kms.stateBlob.data, kms.stateBlob.size, rec.key_module_blob)) return e;
+        rec.key_module_key = kms.keyModuleKey;
+        rec.has_key_module_state = true;
+    }
+
+    if (b.numSAs > 0) {
+        size_t sbytes = 0;
+        if (__builtin_mul_overflow((size_t)b.numSAs, sizeof(IPSEC_SA0_W), &sbytes)) return FWP_E_INVALID_PARAMETER_;
+        if (!tt_mem_readable(b.saList, sbytes)) return FWP_E_INVALID_PARAMETER_;
+        rec.sas.reserve(b.numSAs);
+        for (UINT32 i = 0; i < b.numSAs; i++) {
+            IPSEC_SA0_W sa = {};
+            memcpy(&sa, b.saList + i, sizeof sa);
+            SaItemRec item;
+            item.spi = sa.spi;
+            item.transform_type = sa.saTransformType;
+            switch (sa.saTransformType) {
+            case IPSEC_TRANSFORM_AH_:
+            case IPSEC_TRANSFORM_ESP_AUTH_:
+            case IPSEC_TRANSFORM_ESP_AUTH_FW_:
+                if (sa.ahInformation) {
+                    IPSEC_SA_AUTH_INFORMATION0_W ai = {};
+                    if (DWORD e = probe_read_struct(sa.ahInformation, ai)) return e;
+                    item.auth_id = ai.authTransform.authTransformId;
+                    if (ai.authTransform.cryptoModuleId) {
+                        if (DWORD e = probe_read_struct(ai.authTransform.cryptoModuleId, item.auth_mod)) return e;
+                        item.has_auth_mod = true;
+                    }
+                    if (DWORD e = probe_read_bytes(ai.authKey.data, ai.authKey.size, item.auth_key)) return e;
+                    item.has_info = true;
+                }
+                break;
+            case IPSEC_TRANSFORM_ESP_CIPHER_:
+                if (sa.espCipherInformation) {
+                    IPSEC_SA_CIPHER_INFORMATION0_W ci = {};
+                    if (DWORD e = probe_read_struct(sa.espCipherInformation, ci)) return e;
+                    item.cipher_id = ci.cipherTransform.cipherTransformId;
+                    if (ci.cipherTransform.cryptoModuleId) {
+                        if (DWORD e = probe_read_struct(ci.cipherTransform.cryptoModuleId, item.cipher_mod)) return e;
+                        item.has_cipher_mod = true;
+                    }
+                    if (DWORD e = probe_read_bytes(ci.cipherKey.data, ci.cipherKey.size, item.cipher_key)) return e;
+                    item.has_info = true;
+                }
+                break;
+            case IPSEC_TRANSFORM_ESP_AUTH_AND_CIPHER_:
+                if (sa.espAuthAndCipherInformation) {
+                    IPSEC_SA_AUTH_AND_CIPHER_INFORMATION0_W aci = {};
+                    if (DWORD e = probe_read_struct(sa.espAuthAndCipherInformation, aci)) return e;
+                    item.cipher_id = aci.saCipherInformation.cipherTransform.cipherTransformId;
+                    if (aci.saCipherInformation.cipherTransform.cryptoModuleId) {
+                        if (DWORD e = probe_read_struct(aci.saCipherInformation.cipherTransform.cryptoModuleId, item.cipher_mod)) return e;
+                        item.has_cipher_mod = true;
+                    }
+                    if (DWORD e = probe_read_bytes(aci.saCipherInformation.cipherKey.data, aci.saCipherInformation.cipherKey.size, item.cipher_key))
+                        return e;
+                    item.auth_id = aci.saAuthInformation.authTransform.authTransformId;
+                    if (aci.saAuthInformation.authTransform.cryptoModuleId) {
+                        if (DWORD e = probe_read_struct(aci.saAuthInformation.authTransform.cryptoModuleId, item.auth_mod)) return e;
+                        item.has_auth_mod = true;
+                    }
+                    if (DWORD e = probe_read_bytes(aci.saAuthInformation.authKey.data, aci.saAuthInformation.authKey.size, item.auth_key))
+                        return e;
+                    item.has_info = true;
+                }
+                break;
+            default:
+                return FWP_E_INVALID_PARAMETER_;
+            }
+            rec.sas.push_back(std::move(item));
+        }
+    }
+    return 0;
+}
+
+void write_sa_bundle(ArenaWriter &aw, const SaBundleRec &r, IPSEC_SA_BUNDLE0_W *out)
+{
+    if (out) {
+        memset(out, 0, sizeof *out);
+        out->flags = r.flags;
+        out->lifetime = r.lifetime;
+        out->idleTimeoutSeconds = r.idle_timeout_seconds;
+        out->ndAllowClearTimeoutSeconds = r.nd_allow_clear_timeout_seconds;
+        out->napContext = r.nap_context;
+        out->qmSaId = r.qm_sa_id;
+        out->numSAs = (UINT32)r.sas.size();
+        out->ipVersion = r.ip_version;
+        out->peerV4PrivateAddress = r.peer_v4_private_addr;
+        out->mmSaId = r.mm_sa_id;
+        out->pfsGroup = r.pfs_group;
+    }
+    if (r.has_ipsec_id) {
+        IPSEC_ID0_W *id = (IPSEC_ID0_W *)aw.alloc(sizeof *id, 8);
+        WCHAR *mm = aw.put_str(r.ipsec_id.has_mm_target, r.ipsec_id.mm_target);
+        WCHAR *em = aw.put_str(r.ipsec_id.has_em_target, r.ipsec_id.em_target);
+        IPSEC_TOKEN0_W *toks = r.ipsec_id.tokens.empty() ? nullptr : aw.alloc_arr<IPSEC_TOKEN0_W>(r.ipsec_id.tokens.size());
+        if (toks && !r.ipsec_id.tokens.empty())
+            memcpy(toks, r.ipsec_id.tokens.data(), r.ipsec_id.tokens.size() * sizeof(IPSEC_TOKEN0_W));
+        if (id) {
+            id->mmTargetName = mm;
+            id->emTargetName = em;
+            id->numTokens = (UINT32)r.ipsec_id.tokens.size();
+            id->tokens = toks;
+            id->explicitCredentials = r.ipsec_id.explicit_credentials;
+            id->logonId = r.ipsec_id.logon_id;
+        }
+        if (out) out->ipsecId = id;
+    }
+    if (r.has_key_module_state) {
+        IPSEC_KEYMODULE_STATE0_W *kms = (IPSEC_KEYMODULE_STATE0_W *)aw.alloc(sizeof *kms, 8);
+        UINT8 *sb = aw.put_bytes(r.key_module_blob);
+        if (kms) {
+            kms->keyModuleKey = r.key_module_key;
+            kms->stateBlob.size = (UINT32)r.key_module_blob.size();
+            kms->stateBlob.data = sb;
+        }
+        if (out) out->keyModuleState = kms;
+    }
+    if (!r.sas.empty()) {
+        IPSEC_SA0_W *arr = aw.alloc_arr<IPSEC_SA0_W>(r.sas.size());
+        for (size_t i = 0; i < r.sas.size(); i++) {
+            const auto &it = r.sas[i];
+            if (arr) { memset(&arr[i], 0, sizeof arr[i]); arr[i].spi = it.spi; arr[i].saTransformType = it.transform_type; }
+            if (!it.has_info) continue;
+            switch (it.transform_type) {
+            case IPSEC_TRANSFORM_AH_:
+            case IPSEC_TRANSFORM_ESP_AUTH_:
+            case IPSEC_TRANSFORM_ESP_AUTH_FW_: {
+                IPSEC_SA_AUTH_INFORMATION0_W *ai = (IPSEC_SA_AUTH_INFORMATION0_W *)aw.alloc(sizeof *ai, 8);
+                GUID *am = aw.put_guid(it.has_auth_mod, it.auth_mod);
+                UINT8 *ak = aw.put_bytes(it.auth_key);
+                if (ai) {
+                    ai->authTransform.authTransformId = it.auth_id;
+                    ai->authTransform.cryptoModuleId = am;
+                    ai->authKey.size = (UINT32)it.auth_key.size();
+                    ai->authKey.data = ak;
+                }
+                if (arr) arr[i].ahInformation = ai;
+                break;
+            }
+            case IPSEC_TRANSFORM_ESP_CIPHER_: {
+                IPSEC_SA_CIPHER_INFORMATION0_W *ci = (IPSEC_SA_CIPHER_INFORMATION0_W *)aw.alloc(sizeof *ci, 8);
+                GUID *cm = aw.put_guid(it.has_cipher_mod, it.cipher_mod);
+                UINT8 *ck = aw.put_bytes(it.cipher_key);
+                if (ci) {
+                    ci->cipherTransform.cipherTransformId = it.cipher_id;
+                    ci->cipherTransform.cryptoModuleId = cm;
+                    ci->cipherKey.size = (UINT32)it.cipher_key.size();
+                    ci->cipherKey.data = ck;
+                }
+                if (arr) arr[i].espCipherInformation = ci;
+                break;
+            }
+            case IPSEC_TRANSFORM_ESP_AUTH_AND_CIPHER_: {
+                IPSEC_SA_AUTH_AND_CIPHER_INFORMATION0_W *aci = (IPSEC_SA_AUTH_AND_CIPHER_INFORMATION0_W *)aw.alloc(sizeof *aci, 8);
+                GUID *cm = aw.put_guid(it.has_cipher_mod, it.cipher_mod);
+                UINT8 *ck = aw.put_bytes(it.cipher_key);
+                GUID *am = aw.put_guid(it.has_auth_mod, it.auth_mod);
+                UINT8 *ak = aw.put_bytes(it.auth_key);
+                if (aci) {
+                    aci->saCipherInformation.cipherTransform.cipherTransformId = it.cipher_id;
+                    aci->saCipherInformation.cipherTransform.cryptoModuleId = cm;
+                    aci->saCipherInformation.cipherKey.size = (UINT32)it.cipher_key.size();
+                    aci->saCipherInformation.cipherKey.data = ck;
+                    aci->saAuthInformation.authTransform.authTransformId = it.auth_id;
+                    aci->saAuthInformation.authTransform.cryptoModuleId = am;
+                    aci->saAuthInformation.authKey.size = (UINT32)it.auth_key.size();
+                    aci->saAuthInformation.authKey.data = ak;
+                }
+                if (arr) arr[i].espAuthAndCipherInformation = aci;
+                break;
+            }
+            default: break;
+            }
+        }
+        if (out) out->saList = arr;
+    }
+}
+
+void write_sa_context(ArenaWriter &aw, const SaContextRec &r, IPSEC_SA_CONTEXT0_W *out)
+{
+    if (out) { memset(out, 0, sizeof *out); out->saContextId = r.sa_context_id; }
+    if (r.has_inbound) {
+        IPSEC_SA_DETAILS0_W *d = (IPSEC_SA_DETAILS0_W *)aw.alloc(sizeof *d, 8);
+        if (d) {
+            memset(d, 0, sizeof *d);
+            d->ipVersion = r.outbound_traffic.ipVersion;
+            d->saDirection = FWP_DIRECTION_INBOUND_;
+            d->traffic = r.outbound_traffic;
+            /* Inbound traffic mirrors local/remote endpoints */
+            memcpy(d->traffic.localV6Address, r.outbound_traffic.remoteV6Address, 16);
+            memcpy(d->traffic.remoteV6Address, r.outbound_traffic.localV6Address, 16);
+        }
+        write_sa_bundle(aw, r.inbound_bundle, d ? &d->saBundle : nullptr);
+        if (out) out->inboundSa = d;
+    }
+    if (r.has_outbound) {
+        IPSEC_SA_DETAILS0_W *d = (IPSEC_SA_DETAILS0_W *)aw.alloc(sizeof *d, 8);
+        if (d) {
+            memset(d, 0, sizeof *d);
+            d->ipVersion = r.outbound_traffic.ipVersion;
+            d->saDirection = FWP_DIRECTION_OUTBOUND_;
+            d->traffic = r.outbound_traffic;
+        }
+        write_sa_bundle(aw, r.outbound_bundle, d ? &d->saBundle : nullptr);
+        if (out) out->outboundSa = d;
+    }
+}
+
+bool sa_addr_matches_subnet(UINT32 ipVersion, UINT32 v4, const UINT8 v6[16], const ValueRec &sub)
+{
+    if (sub.type == FWP_EMPTY_) return true;
+    if (sub.type == FWP_UINT32_) return ipVersion == FWP_IP_VERSION_V4_ && v4 == (UINT32)sub.scalar;
+    if (sub.type == FWP_V4_ADDR_MASK_ && sub.bytes.size() == sizeof(FWP_V4_ADDR_AND_MASK_W)) {
+        if (ipVersion != FWP_IP_VERSION_V4_) return false;
+        FWP_V4_ADDR_AND_MASK_W m = {};
+        memcpy(&m, sub.bytes.data(), sizeof m);
+        return (v4 & m.mask) == (m.addr & m.mask);
+    }
+    if (sub.type == FWP_BYTE_ARRAY16_TYPE_ && sub.bytes.size() == 16)
+        return ipVersion == FWP_IP_VERSION_V6_ && memcmp(v6, sub.bytes.data(), 16) == 0;
+    if (sub.type == FWP_V6_ADDR_MASK_ && sub.bytes.size() == sizeof(FWP_V6_ADDR_AND_MASK_W)) {
+        if (ipVersion != FWP_IP_VERSION_V6_) return false;
+        FWP_V6_ADDR_AND_MASK_W m = {};
+        memcpy(&m, sub.bytes.data(), sizeof m);
+        UINT8 full = m.prefixLength / 8;
+        UINT8 rem = m.prefixLength % 8;
+        if (full > 0 && memcmp(v6, m.addr, full) != 0) return false;
+        if (rem > 0) {
+            UINT8 mask = (UINT8)(0xFFu << (8 - rem));
+            if ((v6[full] & mask) != (m.addr[full] & mask)) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+/* ---- Subscription callback dispatch, drain, and marshalling ---- */
+void dispatch_notifs(std::vector<DispatchedNotif> &notifs)
+{
+    if (notifs.empty()) return;
+    FwpEngine &eng = engine();
+    auto self = std::this_thread::get_id();
+    for (auto &n : notifs) {
+        bool run = false;
+        {
+            std::lock_guard<std::mutex> g(eng.lock);
+            run = !n.sub->unsubscribed;
+        }
+        if (run && n.sub->callback) {
+            switch (n.ch.kind) {
+            case SUB_CALLOUT: {
+                FWPM_CALLOUT_CHANGE0_W c = { n.ch.change_type, n.ch.key, n.ch.id32 };
+                ((FWPM_CALLOUT_CHANGE_CALLBACK0_W)n.sub->callback)(n.sub->context, &c);
+                break;
+            }
+            case SUB_FILTER: {
+                FWPM_FILTER_CHANGE0_W c = { n.ch.change_type, n.ch.key, n.ch.id64 };
+                ((FWPM_FILTER_CHANGE_CALLBACK0_W)n.sub->callback)(n.sub->context, &c);
+                break;
+            }
+            case SUB_PROVIDER: {
+                FWPM_PROVIDER_CHANGE0_W c = { n.ch.change_type, n.ch.key };
+                ((FWPM_PROVIDER_CHANGE_CALLBACK0_W)n.sub->callback)(n.sub->context, &c);
+                break;
+            }
+            case SUB_PROVIDER_CONTEXT: {
+                FWPM_PROVIDER_CONTEXT_CHANGE0_W c = { n.ch.change_type, n.ch.key, n.ch.id64 };
+                ((FWPM_PROVIDER_CONTEXT_CHANGE_CALLBACK0_W)n.sub->callback)(n.sub->context, &c);
+                break;
+            }
+            case SUB_SUBLAYER: {
+                FWPM_SUBLAYER_CHANGE0_W c = { n.ch.change_type, n.ch.key };
+                ((FWPM_SUBLAYER_CHANGE_CALLBACK0_W)n.sub->callback)(n.sub->context, &c);
+                break;
+            }
+            }
+        }
+        {
+            std::lock_guard<std::mutex> g(eng.lock);
+            auto &tids = n.sub->active_tids;
+            for (auto it = tids.begin(); it != tids.end(); ++it) {
+                if (*it == self) { tids.erase(it); break; }
+            }
+            if (tids.empty() || n.sub->unsubscribed) eng.sub_cv.notify_all();
+        }
+    }
+}
+
+void drain_sub_locked(std::unique_lock<std::mutex> &lk, FwpEngine &eng, const std::shared_ptr<SubscriptionRec> &sub)
+{
+    auto self = std::this_thread::get_id();
+    eng.sub_cv.wait(lk, [&] {
+        for (const auto &tid : sub->active_tids)
+            if (tid != self) return false;
+        return true;
+    });
+}
+
+void write_callout_sub(ArenaWriter &aw, const SubscriptionRec &r, FWPM_CALLOUT_SUBSCRIPTION0_W *out)
+{
+    if (out) { memset(out, 0, sizeof *out); out->flags = r.flags; out->sessionKey = r.session_key; }
+    if (r.tmpl.has_template) {
+        FWPM_CALLOUT_ENUM_TEMPLATE0_W *t = (FWPM_CALLOUT_ENUM_TEMPLATE0_W *)aw.alloc(sizeof *t, 8);
+        GUID *pk = aw.put_guid(r.tmpl.has_provider, r.tmpl.provider_key);
+        if (t) { memset(t, 0, sizeof *t); t->providerKey = pk; if (r.tmpl.has_layer) t->layerKey = r.tmpl.layer_key; }
+        if (out) out->enumTemplate = t;
+    }
+}
+
+void write_provider_sub(ArenaWriter &aw, const SubscriptionRec &r, FWPM_PROVIDER_SUBSCRIPTION0_W *out)
+{
+    if (out) { memset(out, 0, sizeof *out); out->flags = r.flags; out->sessionKey = r.session_key; }
+    if (r.tmpl.has_template) {
+        FWPM_PROVIDER_ENUM_TEMPLATE0_W *t = (FWPM_PROVIDER_ENUM_TEMPLATE0_W *)aw.alloc(sizeof *t, 8);
+        if (t) t->reserved = 0;
+        if (out) out->enumTemplate = t;
+    }
+}
+
+void write_sublayer_sub(ArenaWriter &aw, const SubscriptionRec &r, FWPM_SUBLAYER_SUBSCRIPTION0_W *out)
+{
+    if (out) { memset(out, 0, sizeof *out); out->flags = r.flags; out->sessionKey = r.session_key; }
+    if (r.tmpl.has_template) {
+        FWPM_SUBLAYER_ENUM_TEMPLATE0_W *t = (FWPM_SUBLAYER_ENUM_TEMPLATE0_W *)aw.alloc(sizeof *t, 8);
+        GUID *pk = aw.put_guid(r.tmpl.has_provider, r.tmpl.provider_key);
+        if (t) t->providerKey = pk;
+        if (out) out->enumTemplate = t;
+    }
+}
+
+void write_pc_sub(ArenaWriter &aw, const SubscriptionRec &r, FWPM_PROVIDER_CONTEXT_SUBSCRIPTION0_W *out)
+{
+    if (out) { memset(out, 0, sizeof *out); out->flags = r.flags; out->sessionKey = r.session_key; }
+    if (r.tmpl.has_template) {
+        FWPM_PROVIDER_CONTEXT_ENUM_TEMPLATE0_W *t = (FWPM_PROVIDER_CONTEXT_ENUM_TEMPLATE0_W *)aw.alloc(sizeof *t, 8);
+        GUID *pk = aw.put_guid(r.tmpl.has_provider, r.tmpl.provider_key);
+        if (t) { t->providerKey = pk; t->providerContextType = r.tmpl.pc_type; }
+        if (out) out->enumTemplate = t;
+    }
+}
+
+void write_filter_sub(ArenaWriter &aw, const SubscriptionRec &r, FWPM_FILTER_SUBSCRIPTION0_W *out)
+{
+    if (out) { memset(out, 0, sizeof *out); out->flags = r.flags; out->sessionKey = r.session_key; }
+    if (r.tmpl.has_template) {
+        FWPM_FILTER_ENUM_TEMPLATE0_W *t = (FWPM_FILTER_ENUM_TEMPLATE0_W *)aw.alloc(sizeof *t, 8);
+        GUID *pk = aw.put_guid(r.tmpl.has_provider, r.tmpl.provider_key);
+        GUID *ck = aw.put_guid(r.tmpl.has_callout, r.tmpl.callout_key);
+        FWPM_PROVIDER_CONTEXT_ENUM_TEMPLATE0_W *pct = nullptr;
+        if (r.tmpl.has_pc_template) {
+            pct = (FWPM_PROVIDER_CONTEXT_ENUM_TEMPLATE0_W *)aw.alloc(sizeof *pct, 8);
+            GUID *pcpk = aw.put_guid(r.tmpl.pc_tmpl_has_provider, r.tmpl.pc_tmpl_provider_key);
+            if (pct) { pct->providerKey = pcpk; pct->providerContextType = r.tmpl.pc_tmpl_type; }
+        }
+        FWPM_FILTER_CONDITION0_W *conds = r.tmpl.filter_conditions.empty() ? nullptr :
+            aw.alloc_arr<FWPM_FILTER_CONDITION0_W>(r.tmpl.filter_conditions.size());
+        for (size_t i = 0; i < r.tmpl.filter_conditions.size(); i++) {
+            if (conds) {
+                conds[i].fieldKey = r.tmpl.filter_conditions[i].field_key;
+                conds[i].matchType = r.tmpl.filter_conditions[i].match_type;
+            }
+            write_cond_value(aw, r.tmpl.filter_conditions[i].value, conds ? &conds[i].conditionValue : nullptr);
+        }
+        if (t) {
+            memset(t, 0, sizeof *t);
+            t->providerKey = pk;
+            if (r.tmpl.has_layer) t->layerKey = r.tmpl.layer_key;
+            t->enumType = r.tmpl.filter_enum_type;
+            t->flags = r.tmpl.filter_flags;
+            t->providerContextTemplate = pct;
+            t->numFilterConditions = (UINT32)r.tmpl.filter_conditions.size();
+            t->filterCondition = conds;
+            t->actionMask = r.tmpl.action_mask;
+            t->calloutKey = ck;
+        }
+        if (out) out->enumTemplate = t;
+    }
+}
+
+DWORD generic_subscribe(HANDLE engineHandle, SubKind kind, UINT32 flags, SubTemplateRec &&tmpl,
+                        void *callback, void *context, HANDLE *changeHandle)
+{
+    if (DWORD e = probe_write_out(changeHandle)) return e;
+    *changeHandle = nullptr;
+    if (!callback) return FWP_E_NULL_POINTER_;
+    if (flags & ~(FWPM_SUBSCRIPTION_FLAG_NOTIFY_ON_ADD_ | FWPM_SUBSCRIPTION_FLAG_NOTIFY_ON_DELETE_))
+        return FWP_E_INVALID_FLAGS_;
+
+    HANDLE h = nullptr;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        SessionRec *s = eng.find_session_locked(engineHandle);
+        if (!s) return FWP_E_INVALID_PARAMETER_;
+        auto sub = std::make_shared<SubscriptionRec>();
+        h = eng.alloc_handle_locked();
+        sub->handle = h;
+        sub->engine = engineHandle;
+        sub->session_key = s->key;
+        sub->kind = kind;
+        sub->flags = flags;
+        sub->tmpl = std::move(tmpl);
+        sub->callback = callback;
+        sub->context = context;
+        eng.subs.emplace(h, std::move(sub));
+    }
+    *changeHandle = h;
+    return 0;
+}
+
+DWORD generic_unsubscribe(HANDLE engineHandle, HANDLE changeHandle, SubKind expected_kind)
+{
+    if (!changeHandle) return FWP_E_NULL_POINTER_;
+    FwpEngine &eng = engine();
+    std::unique_lock<std::mutex> lk(eng.lock);
+    if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+    auto it = eng.subs.find(changeHandle);
+    if (it == eng.subs.end() || it->second->engine != engineHandle || it->second->kind != expected_kind)
+        return FWP_E_NOT_FOUND_;
+    std::shared_ptr<SubscriptionRec> sub = it->second;
+    sub->unsubscribed = true;
+    eng.subs.erase(it);
+    drain_sub_locked(lk, eng, sub);
+    return 0;
+}
+
+template <class OutSub, class Writer>
+DWORD generic_subscriptions_get(HANDLE engineHandle, SubKind kind, OutSub ***entries, UINT32 *numEntries, Writer &&writer)
+{
+    if (DWORD e = probe_write_out(entries)) return e;
+    if (DWORD e = probe_write_out(numEntries)) return e;
+    *entries = nullptr;
+    *numEntries = 0;
+
+    std::vector<SubscriptionRec> snap;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        for (const auto &kv : eng.subs) {
+            if (!kv.second->unsubscribed && kv.second->kind == kind)
+                snap.push_back(*kv.second);
+        }
+    }
+    if (snap.empty()) return 0;
+    OutSub **arr = nullptr;
+    if (DWORD err = marshal_enum_batch(snap, 0, snap.size(), &arr, writer)) return err;
+    *entries = arr;
+    *numEntries = (UINT32)snap.size();
+    return 0;
+}
 
 } // namespace
 
@@ -1239,44 +3413,74 @@ static WINAPI DWORD tt_FwpmEngineClose0(HANDLE engineHandle)
 {
     if (!engineHandle) return FWP_E_INVALID_PARAMETER_;
     DbSnapshot dropped;   /* an uncommitted transaction's objects, freed after the lock is released */
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    auto sit = eng.sessions.find(engineHandle);
-    if (sit == eng.sessions.end()) return FWP_E_INVALID_PARAMETER_;
+    std::vector<DispatchedNotif> notifs;
+    {
+        FwpEngine &eng = engine();
+        std::unique_lock<std::mutex> lk(eng.lock);
+        auto sit = eng.sessions.find(engineHandle);
+        if (sit == eng.sessions.end()) return FWP_E_INVALID_PARAMETER_;
+        bool is_dynamic = (sit->second.flags & FWPM_SESSION_FLAG_DYNAMIC_) != 0;
 
-    /* An uncommitted write transaction of this session is aborted: its staging copy is dropped */
-    if (eng.active_write_txn == engineHandle) {
-        dropped = std::move(eng.txn_staging);
-        eng.txn_staging = DbSnapshot{};
-        eng.active_write_txn = nullptr;
+        /* An uncommitted write transaction of this session is aborted: its staging copy is dropped */
+        if (eng.active_write_txn == engineHandle) {
+            dropped = std::move(eng.txn_staging);
+            eng.txn_staging = DbSnapshot{};
+            eng.txn_pending_changes.clear();
+            eng.active_write_txn = nullptr;
+        }
+
+        /* Destroy any open enumerators owned by this session */
+        for (auto eit = eng.enums.begin(); eit != eng.enums.end(); ) {
+            if (eit->second.engine == engineHandle) eit = eng.enums.erase(eit);
+            else ++eit;
+        }
+
+        /* Remove and drain any subscriptions owned by this session */
+        std::vector<std::shared_ptr<SubscriptionRec>> closing_subs;
+        for (auto sbit = eng.subs.begin(); sbit != eng.subs.end(); ) {
+            if (sbit->second->engine == engineHandle) {
+                sbit->second->unsubscribed = true;
+                closing_subs.push_back(sbit->second);
+                sbit = eng.subs.erase(sbit);
+            } else {
+                ++sbit;
+            }
+        }
+        eng.sessions.erase(sit);
+
+        /* Drain closing subscriptions BEFORE collecting dynamic-session delete notifications so this thread
+         * holds no active_tids on another subscription while waiting (prevents AB-BA deadlock). */
+        for (const auto &sub : closing_subs) drain_sub_locked(lk, eng, sub);
+
+        /* Dynamic session cleanup: remove tunnels -> filters -> callouts -> provider contexts -> sublayers -> providers */
+        if (is_dynamic) {
+            auto collect_and_erase = [&](DbSnapshot &db, bool notify) {
+                auto erase_tunnels = [&](auto &vec) {
+                    vec.erase(std::remove_if(vec.begin(), vec.end(),
+                              [engineHandle](const auto &x) { return x.owner_session == engineHandle; }),
+                              vec.end());
+                };
+                erase_tunnels(db.ipsec_tunnels);
+                auto erase_with_notif = [&](auto &vec, auto mk_change) {
+                    auto it = std::remove_if(vec.begin(), vec.end(),
+                        [&](const auto &x) {
+                            if (x.owner_session != engineHandle) return false;
+                            if (notify) eng.collect_notifs_locked(mk_change(FWPM_CHANGE_DELETE_, x), notifs);
+                            return true;
+                        });
+                    vec.erase(it, vec.end());
+                };
+                erase_with_notif(db.filters, make_filter_change);
+                erase_with_notif(db.callouts, make_callout_change);
+                erase_with_notif(db.provider_contexts, make_pc_change);
+                erase_with_notif(db.sublayers, make_sublayer_change);
+                erase_with_notif(db.providers, make_provider_change);
+            };
+            collect_and_erase(eng.db, true);
+            if (eng.active_write_txn) collect_and_erase(eng.txn_staging, false);
+        }
     }
-
-    /* Destroy any open enumerators owned by this session */
-    for (auto eit = eng.enums.begin(); eit != eng.enums.end(); ) {
-        if (eit->second.engine == engineHandle) eit = eng.enums.erase(eit);
-        else ++eit;
-    }
-
-    /* Dynamic session cleanup: remove filters -> callouts -> sublayers -> providers, from the committed state and
-     * from another session's open write transaction (else its Commit would bring them back). Nothing outside
-     * this session can reference them (lifetime_ok at Add). */
-    if (sit->second.flags & FWPM_SESSION_FLAG_DYNAMIC_) {
-        auto erase_owned = [engineHandle](auto &vec) {
-            vec.erase(std::remove_if(vec.begin(), vec.end(),
-                      [engineHandle](const auto &x) { return x.owner_session == engineHandle; }),
-                      vec.end());
-        };
-        auto erase_all = [&](DbSnapshot &db) {
-            erase_owned(db.filters);
-            erase_owned(db.callouts);
-            erase_owned(db.sublayers);
-            erase_owned(db.providers);
-        };
-        erase_all(eng.db);
-        if (eng.active_write_txn) erase_all(eng.txn_staging);
-    }
-
-    eng.sessions.erase(sit);
+    dispatch_notifs(notifs);
     return 0;
 }
 
@@ -1293,6 +3497,7 @@ static WINAPI DWORD tt_FwpmTransactionBegin0(HANDLE engineHandle, UINT32 flags)
     s->txn_read_only = (flags & FWPM_TXN_READ_ONLY_) != 0;
     if (!s->txn_read_only) {
         eng.txn_staging = eng.db;
+        eng.txn_pending_changes.clear();
         eng.active_write_txn = engineHandle;
     }
     return 0;
@@ -1301,19 +3506,25 @@ static WINAPI DWORD tt_FwpmTransactionBegin0(HANDLE engineHandle, UINT32 flags)
 static WINAPI DWORD tt_FwpmTransactionCommit0(HANDLE engineHandle)
 {
     DbSnapshot old;   /* the replaced committed state, freed after the lock is released */
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    SessionRec *s = eng.find_session_locked(engineHandle);
-    if (!s) return FWP_E_INVALID_PARAMETER_;
-    if (!s->in_txn) return FWP_E_NO_TXN_IN_PROGRESS_;
-    s->in_txn = false;
-    s->txn_read_only = false;
-    if (eng.active_write_txn == engineHandle) {
-        old = std::move(eng.db);
-        eng.db = std::move(eng.txn_staging);
-        eng.txn_staging = DbSnapshot{};
-        eng.active_write_txn = nullptr;
+    std::vector<DispatchedNotif> notifs;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        SessionRec *s = eng.find_session_locked(engineHandle);
+        if (!s) return FWP_E_INVALID_PARAMETER_;
+        if (!s->in_txn) return FWP_E_NO_TXN_IN_PROGRESS_;
+        s->in_txn = false;
+        s->txn_read_only = false;
+        if (eng.active_write_txn == engineHandle) {
+            old = std::move(eng.db);
+            eng.db = std::move(eng.txn_staging);
+            eng.txn_staging = DbSnapshot{};
+            eng.active_write_txn = nullptr;
+            for (const auto &ch : eng.txn_pending_changes) eng.collect_notifs_locked(ch, notifs);
+            eng.txn_pending_changes.clear();
+        }
     }
+    dispatch_notifs(notifs);
     return 0;
 }
 
@@ -1328,6 +3539,7 @@ static WINAPI DWORD tt_FwpmTransactionAbort0(HANDLE engineHandle)
     if (eng.active_write_txn == engineHandle) {
         dropped = std::move(eng.txn_staging);
         eng.txn_staging = DbSnapshot{};
+        eng.txn_pending_changes.clear();
         eng.active_write_txn = nullptr;
     }
     s->in_txn = false;
@@ -1338,13 +3550,13 @@ static WINAPI DWORD tt_FwpmTransactionAbort0(HANDLE engineHandle)
 /* ---- Providers ---- */
 static WINAPI DWORD tt_FwpmProviderAdd0(HANDLE engineHandle, const FWPM_PROVIDER0_W *provider, void *sd)
 {
-    (void)sd;
     if (!provider) return FWP_E_NULL_POINTER_;
     if (!provider->displayData.name || !provider->displayData.name[0]) return FWP_E_NULL_DISPLAY_NAME_;
     if (provider->providerData.size > 0 && !provider->providerData.data) return FWP_E_NULL_POINTER_;
     if (provider->providerData.size > MAX_OBJECT_PAYLOAD) return FWP_E_INVALID_PARAMETER_;
 
     ProviderRec rec;
+    if (DWORD err = read_sd_in(sd, rec.sd)) return err;
     rec.key = provider->providerKey;
     rec.has_name = true;
     rec.name.assign((const char16_t *)provider->displayData.name, tt_wcslen(provider->displayData.name));
@@ -1360,17 +3572,23 @@ static WINAPI DWORD tt_FwpmProviderAdd0(HANDLE engineHandle, const FWPM_PROVIDER
         rec.service_name.assign((const char16_t *)provider->serviceName, tt_wcslen(provider->serviceName));
     }
 
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    SessionRec *s = nullptr;
-    if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
-    if ((s->flags & FWPM_SESSION_FLAG_DYNAMIC_) && (rec.flags & FWPM_PROVIDER_FLAG_PERSISTENT_))
-        return FWP_E_LIFETIME_MISMATCH_;
-    DbSnapshot &db = eng.write_db_locked(engineHandle);
-    if (is_zero_guid(rec.key)) rec.key = gen_guid(eng.guid_seq++);
-    if (find_provider(db, rec.key)) return FWP_E_ALREADY_EXISTS_;
-    if (s->flags & FWPM_SESSION_FLAG_DYNAMIC_) rec.owner_session = engineHandle;
-    db.providers.push_back(std::move(rec));
+    std::vector<DispatchedNotif> notifs;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        SessionRec *s = nullptr;
+        if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
+        if ((s->flags & FWPM_SESSION_FLAG_DYNAMIC_) && (rec.flags & FWPM_PROVIDER_FLAG_PERSISTENT_))
+            return FWP_E_LIFETIME_MISMATCH_;
+        DbSnapshot &db = eng.write_db_locked(engineHandle);
+        if (is_zero_guid(rec.key)) rec.key = gen_guid(eng.guid_seq++);
+        if (find_provider(db, rec.key)) return FWP_E_ALREADY_EXISTS_;
+        if (s->flags & FWPM_SESSION_FLAG_DYNAMIC_) rec.owner_session = engineHandle;
+        PendingChange ch = make_provider_change(FWPM_CHANGE_ADD_, rec);
+        db.providers.push_back(std::move(rec));
+        eng.record_change_locked(engineHandle, ch, notifs);
+    }
+    dispatch_notifs(notifs);
     return 0;
 }
 
@@ -1378,18 +3596,31 @@ static WINAPI DWORD tt_FwpmProviderDeleteByKey0(HANDLE engineHandle, const GUID 
 {
     if (!key) return FWP_E_NULL_POINTER_;
     GUID k; memcpy(&k, key, sizeof k);
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    SessionRec *s = nullptr;
-    if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
-    DbSnapshot &db = eng.write_db_locked(engineHandle);
-    for (const auto &sl : db.sublayers) if (sl.has_provider && sl.provider_key == k) return FWP_E_IN_USE_;
-    for (const auto &f : db.filters) if (f.has_provider && f.provider_key == k) return FWP_E_IN_USE_;
-    for (const auto &c : db.callouts) if (c.has_provider && c.provider_key == k) return FWP_E_IN_USE_;
-    for (auto it = db.providers.begin(); it != db.providers.end(); ++it) {
-        if (it->key == k) { db.providers.erase(it); return 0; }
+    std::vector<DispatchedNotif> notifs;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        SessionRec *s = nullptr;
+        if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
+        DbSnapshot &db = eng.write_db_locked(engineHandle);
+        for (const auto &sl : db.sublayers) if (sl.has_provider && sl.provider_key == k) return FWP_E_IN_USE_;
+        for (const auto &f : db.filters) if (f.has_provider && f.provider_key == k) return FWP_E_IN_USE_;
+        for (const auto &c : db.callouts) if (c.has_provider && c.provider_key == k) return FWP_E_IN_USE_;
+        for (const auto &pc : db.provider_contexts) if (pc.has_provider && pc.provider_key == k) return FWP_E_IN_USE_;
+        bool found = false;
+        for (auto it = db.providers.begin(); it != db.providers.end(); ++it) {
+            if (it->key == k) {
+                PendingChange ch = make_provider_change(FWPM_CHANGE_DELETE_, *it);
+                db.providers.erase(it);
+                eng.record_change_locked(engineHandle, ch, notifs);
+                found = true;
+                break;
+            }
+        }
+        if (!found) return FWP_E_PROVIDER_NOT_FOUND_;
     }
-    return FWP_E_PROVIDER_NOT_FOUND_;
+    dispatch_notifs(notifs);
+    return 0;
 }
 
 static WINAPI DWORD tt_FwpmProviderGetByKey0(HANDLE engineHandle, const GUID *key, FWPM_PROVIDER0_W **provider)
@@ -1436,13 +3667,13 @@ static WINAPI DWORD tt_FwpmProviderDestroyEnumHandle0(HANDLE engineHandle, HANDL
 /* ---- SubLayers ---- */
 static WINAPI DWORD tt_FwpmSubLayerAdd0(HANDLE engineHandle, const FWPM_SUBLAYER0_W *subLayer, void *sd)
 {
-    (void)sd;
     if (!subLayer) return FWP_E_NULL_POINTER_;
     if (!subLayer->displayData.name || !subLayer->displayData.name[0]) return FWP_E_NULL_DISPLAY_NAME_;
     if (subLayer->providerData.size > 0 && !subLayer->providerData.data) return FWP_E_NULL_POINTER_;
     if (subLayer->providerData.size > MAX_OBJECT_PAYLOAD) return FWP_E_INVALID_PARAMETER_;
 
     SubLayerRec rec;
+    if (DWORD err = read_sd_in(sd, rec.sd)) return err;
     rec.key = subLayer->subLayerKey;
     rec.has_name = true;
     rec.name.assign((const char16_t *)subLayer->displayData.name, tt_wcslen(subLayer->displayData.name));
@@ -1456,22 +3687,28 @@ static WINAPI DWORD tt_FwpmSubLayerAdd0(HANDLE engineHandle, const FWPM_SUBLAYER
         rec.provider_data.assign(subLayer->providerData.data, subLayer->providerData.data + subLayer->providerData.size);
     rec.weight = subLayer->weight;
 
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    SessionRec *s = nullptr;
-    if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
-    if ((s->flags & FWPM_SESSION_FLAG_DYNAMIC_) && (rec.flags & FWPM_SUBLAYER_FLAG_PERSISTENT_))
-        return FWP_E_LIFETIME_MISMATCH_;
-    if (s->flags & FWPM_SESSION_FLAG_DYNAMIC_) rec.owner_session = engineHandle;
-    DbSnapshot &db = eng.write_db_locked(engineHandle);
-    if (rec.has_provider) {
-        const ProviderRec *p = find_provider(db, rec.provider_key);
-        if (!p) return FWP_E_PROVIDER_NOT_FOUND_;
-        if (!lifetime_ok(p->owner_session, rec.owner_session)) return FWP_E_LIFETIME_MISMATCH_;
+    std::vector<DispatchedNotif> notifs;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        SessionRec *s = nullptr;
+        if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
+        if ((s->flags & FWPM_SESSION_FLAG_DYNAMIC_) && (rec.flags & FWPM_SUBLAYER_FLAG_PERSISTENT_))
+            return FWP_E_LIFETIME_MISMATCH_;
+        if (s->flags & FWPM_SESSION_FLAG_DYNAMIC_) rec.owner_session = engineHandle;
+        DbSnapshot &db = eng.write_db_locked(engineHandle);
+        if (rec.has_provider) {
+            const ProviderRec *p = find_provider(db, rec.provider_key);
+            if (!p) return FWP_E_PROVIDER_NOT_FOUND_;
+            if (!lifetime_ok(p->owner_session, rec.owner_session)) return FWP_E_LIFETIME_MISMATCH_;
+        }
+        if (is_zero_guid(rec.key)) rec.key = gen_guid(eng.guid_seq++);
+        for (const auto &sl : db.sublayers) if (sl.key == rec.key) return FWP_E_ALREADY_EXISTS_;
+        PendingChange ch = make_sublayer_change(FWPM_CHANGE_ADD_, rec);
+        db.sublayers.push_back(std::move(rec));
+        eng.record_change_locked(engineHandle, ch, notifs);
     }
-    if (is_zero_guid(rec.key)) rec.key = gen_guid(eng.guid_seq++);
-    for (const auto &sl : db.sublayers) if (sl.key == rec.key) return FWP_E_ALREADY_EXISTS_;
-    db.sublayers.push_back(std::move(rec));
+    dispatch_notifs(notifs);
     return 0;
 }
 
@@ -1479,21 +3716,30 @@ static WINAPI DWORD tt_FwpmSubLayerDeleteByKey0(HANDLE engineHandle, const GUID 
 {
     if (!key) return FWP_E_NULL_POINTER_;
     GUID k; memcpy(&k, key, sizeof k);
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    SessionRec *s = nullptr;
-    if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
-    DbSnapshot &db = eng.write_db_locked(engineHandle);
-    for (auto it = db.sublayers.begin(); it != db.sublayers.end(); ++it) {
-        if (it->key == k) {
-            /* a built-in sublayer is never deletable, whether or not filters use it */
-            if (it->builtin) return FWP_E_BUILTIN_OBJECT_;
-            for (const auto &f : db.filters) if (f.sublayer_key == k) return FWP_E_IN_USE_;
-            db.sublayers.erase(it);
-            return 0;
+    std::vector<DispatchedNotif> notifs;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        SessionRec *s = nullptr;
+        if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
+        DbSnapshot &db = eng.write_db_locked(engineHandle);
+        bool found = false;
+        for (auto it = db.sublayers.begin(); it != db.sublayers.end(); ++it) {
+            if (it->key == k) {
+                /* a built-in sublayer is never deletable, whether or not filters use it */
+                if (it->builtin) return FWP_E_BUILTIN_OBJECT_;
+                for (const auto &f : db.filters) if (f.sublayer_key == k) return FWP_E_IN_USE_;
+                PendingChange ch = make_sublayer_change(FWPM_CHANGE_DELETE_, *it);
+                db.sublayers.erase(it);
+                eng.record_change_locked(engineHandle, ch, notifs);
+                found = true;
+                break;
+            }
         }
+        if (!found) return FWP_E_SUBLAYER_NOT_FOUND_;
     }
-    return FWP_E_SUBLAYER_NOT_FOUND_;
+    dispatch_notifs(notifs);
+    return 0;
 }
 
 static WINAPI DWORD tt_FwpmSubLayerGetByKey0(HANDLE engineHandle, const GUID *key, FWPM_SUBLAYER0_W **subLayer)
@@ -1546,7 +3792,6 @@ static WINAPI DWORD tt_FwpmSubLayerDestroyEnumHandle0(HANDLE engineHandle, HANDL
 /* ---- Callouts ---- */
 static WINAPI DWORD tt_FwpmCalloutAdd0(HANDLE engineHandle, const FWPM_CALLOUT0_W *callout, void *sd, UINT32 *id)
 {
-    (void)sd;
     if (!callout) return FWP_E_NULL_POINTER_;
     if (!callout->displayData.name || !callout->displayData.name[0]) return FWP_E_NULL_DISPLAY_NAME_;
     if (is_zero_guid(callout->applicableLayer)) return FWP_E_LAYER_NOT_FOUND_;
@@ -1554,6 +3799,7 @@ static WINAPI DWORD tt_FwpmCalloutAdd0(HANDLE engineHandle, const FWPM_CALLOUT0_
     if (callout->providerData.size > MAX_OBJECT_PAYLOAD) return FWP_E_INVALID_PARAMETER_;
 
     CalloutRec rec;
+    if (DWORD err = read_sd_in(sd, rec.sd)) return err;
     rec.key = callout->calloutKey;
     rec.has_name = true;
     rec.name.assign((const char16_t *)callout->displayData.name, tt_wcslen(callout->displayData.name));
@@ -1568,6 +3814,7 @@ static WINAPI DWORD tt_FwpmCalloutAdd0(HANDLE engineHandle, const FWPM_CALLOUT0_
     rec.applicable_layer = callout->applicableLayer;
 
     UINT32 assigned;
+    std::vector<DispatchedNotif> notifs;
     {
         FwpEngine &eng = engine();
         std::lock_guard<std::mutex> g(eng.lock);
@@ -1586,45 +3833,69 @@ static WINAPI DWORD tt_FwpmCalloutAdd0(HANDLE engineHandle, const FWPM_CALLOUT0_
         for (const auto &c : db.callouts) if (c.key == rec.key) return FWP_E_ALREADY_EXISTS_;
         rec.callout_id = eng.next_callout_id++;
         assigned = rec.callout_id;
+        PendingChange ch = make_callout_change(FWPM_CHANGE_ADD_, rec);
         db.callouts.push_back(std::move(rec));
+        eng.record_change_locked(engineHandle, ch, notifs);
     }
     if (id) memcpy(id, &assigned, sizeof assigned);
+    dispatch_notifs(notifs);
     return 0;
 }
 
 static WINAPI DWORD tt_FwpmCalloutDeleteById0(HANDLE engineHandle, UINT32 id)
 {
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    SessionRec *s = nullptr;
-    if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
-    DbSnapshot &db = eng.write_db_locked(engineHandle);
-    for (auto it = db.callouts.begin(); it != db.callouts.end(); ++it) {
-        if (it->callout_id == id) {
-            for (const auto &f : db.filters)
-                if ((f.action_type & FWP_ACTION_FLAG_CALLOUT_) && f.action_guid == it->key) return FWP_E_IN_USE_;
-            db.callouts.erase(it);
-            return 0;
+    std::vector<DispatchedNotif> notifs;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        SessionRec *s = nullptr;
+        if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
+        DbSnapshot &db = eng.write_db_locked(engineHandle);
+        bool found = false;
+        for (auto it = db.callouts.begin(); it != db.callouts.end(); ++it) {
+            if (it->callout_id == id) {
+                for (const auto &f : db.filters)
+                    if ((f.action_type & FWP_ACTION_FLAG_CALLOUT_) && f.action_guid == it->key) return FWP_E_IN_USE_;
+                PendingChange ch = make_callout_change(FWPM_CHANGE_DELETE_, *it);
+                db.callouts.erase(it);
+                eng.record_change_locked(engineHandle, ch, notifs);
+                found = true;
+                break;
+            }
         }
+        if (!found) return FWP_E_CALLOUT_NOT_FOUND_;
     }
-    return FWP_E_CALLOUT_NOT_FOUND_;
+    dispatch_notifs(notifs);
+    return 0;
 }
 
 static WINAPI DWORD tt_FwpmCalloutDeleteByKey0(HANDLE engineHandle, const GUID *key)
 {
     if (!key) return FWP_E_NULL_POINTER_;
     GUID k; memcpy(&k, key, sizeof k);
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    SessionRec *s = nullptr;
-    if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
-    DbSnapshot &db = eng.write_db_locked(engineHandle);
-    for (const auto &f : db.filters)
-        if ((f.action_type & FWP_ACTION_FLAG_CALLOUT_) && f.action_guid == k) return FWP_E_IN_USE_;
-    for (auto it = db.callouts.begin(); it != db.callouts.end(); ++it) {
-        if (it->key == k) { db.callouts.erase(it); return 0; }
+    std::vector<DispatchedNotif> notifs;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        SessionRec *s = nullptr;
+        if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
+        DbSnapshot &db = eng.write_db_locked(engineHandle);
+        for (const auto &f : db.filters)
+            if ((f.action_type & FWP_ACTION_FLAG_CALLOUT_) && f.action_guid == k) return FWP_E_IN_USE_;
+        bool found = false;
+        for (auto it = db.callouts.begin(); it != db.callouts.end(); ++it) {
+            if (it->key == k) {
+                PendingChange ch = make_callout_change(FWPM_CHANGE_DELETE_, *it);
+                db.callouts.erase(it);
+                eng.record_change_locked(engineHandle, ch, notifs);
+                found = true;
+                break;
+            }
+        }
+        if (!found) return FWP_E_CALLOUT_NOT_FOUND_;
     }
-    return FWP_E_CALLOUT_NOT_FOUND_;
+    dispatch_notifs(notifs);
+    return 0;
 }
 
 static WINAPI DWORD tt_FwpmCalloutGetById0(HANDLE engineHandle, UINT32 id, FWPM_CALLOUT0_W **callout)
@@ -1691,7 +3962,6 @@ static WINAPI DWORD tt_FwpmCalloutDestroyEnumHandle0(HANDLE engineHandle, HANDLE
 /* ---- Filters ---- */
 static WINAPI DWORD tt_FwpmFilterAdd0(HANDLE engineHandle, const FWPM_FILTER0_W *filter, void *sd, UINT64 *id)
 {
-    (void)sd;
     if (!filter) return FWP_E_NULL_POINTER_;
     if (!filter->displayData.name || !filter->displayData.name[0]) return FWP_E_NULL_DISPLAY_NAME_;
     if (is_zero_guid(filter->layerKey)) return FWP_E_LAYER_NOT_FOUND_;
@@ -1704,6 +3974,7 @@ static WINAPI DWORD tt_FwpmFilterAdd0(HANDLE engineHandle, const FWPM_FILTER0_W 
     if (filter->providerData.size > MAX_OBJECT_PAYLOAD) return FWP_E_INVALID_PARAMETER_;
 
     FilterRec rec;
+    if (DWORD sd_err = read_sd_in(sd, rec.sd)) return sd_err;
     rec.key = filter->filterKey;
     rec.has_name = true;
     rec.name.assign((const char16_t *)filter->displayData.name, tt_wcslen(filter->displayData.name));
@@ -1759,6 +4030,7 @@ static WINAPI DWORD tt_FwpmFilterAdd0(HANDLE engineHandle, const FWPM_FILTER0_W 
     }
 
     UINT64 assigned;
+    std::vector<DispatchedNotif> notifs;
     {
         FwpEngine &eng = engine();
         std::lock_guard<std::mutex> g(eng.lock);
@@ -1779,6 +4051,11 @@ static WINAPI DWORD tt_FwpmFilterAdd0(HANDLE engineHandle, const FWPM_FILTER0_W 
             if (!sl) return FWP_E_SUBLAYER_NOT_FOUND_;
             if (!lifetime_ok(sl->owner_session, rec.owner_session)) return FWP_E_LIFETIME_MISMATCH_;
         }
+        if (rec.flags & FWPM_FILTER_FLAG_HAS_PROVIDER_CONTEXT_) {
+            const ProviderContextRec *pc = find_provider_context(db, rec.provider_context_key);
+            if (!pc) return FWP_E_PROVIDER_CONTEXT_NOT_FOUND_;
+            if (!lifetime_ok(pc->owner_session, rec.owner_session)) return FWP_E_LIFETIME_MISMATCH_;
+        }
         if (rec.action_type & FWP_ACTION_FLAG_CALLOUT_) {
             for (const auto &c : db.callouts)
                 if (c.key == rec.action_guid && !lifetime_ok(c.owner_session, rec.owner_session)) return FWP_E_LIFETIME_MISMATCH_;
@@ -1787,38 +4064,65 @@ static WINAPI DWORD tt_FwpmFilterAdd0(HANDLE engineHandle, const FWPM_FILTER0_W 
         for (const auto &f : db.filters) if (f.key == rec.key) return FWP_E_ALREADY_EXISTS_;
         rec.filter_id = eng.next_filter_id++;
         assigned = rec.filter_id;
+        PendingChange ch = make_filter_change(FWPM_CHANGE_ADD_, rec);
         db.filters.push_back(std::move(rec));
+        eng.record_change_locked(engineHandle, ch, notifs);
     }
     if (id) memcpy(id, &assigned, sizeof assigned);
+    dispatch_notifs(notifs);
     return 0;
 }
 
 static WINAPI DWORD tt_FwpmFilterDeleteById0(HANDLE engineHandle, UINT64 id)
 {
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    SessionRec *s = nullptr;
-    if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
-    DbSnapshot &db = eng.write_db_locked(engineHandle);
-    for (auto it = db.filters.begin(); it != db.filters.end(); ++it) {
-        if (it->filter_id == id) { db.filters.erase(it); return 0; }
+    std::vector<DispatchedNotif> notifs;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        SessionRec *s = nullptr;
+        if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
+        DbSnapshot &db = eng.write_db_locked(engineHandle);
+        bool found = false;
+        for (auto it = db.filters.begin(); it != db.filters.end(); ++it) {
+            if (it->filter_id == id) {
+                PendingChange ch = make_filter_change(FWPM_CHANGE_DELETE_, *it);
+                db.filters.erase(it);
+                eng.record_change_locked(engineHandle, ch, notifs);
+                found = true;
+                break;
+            }
+        }
+        if (!found) return FWP_E_FILTER_NOT_FOUND_;
     }
-    return FWP_E_FILTER_NOT_FOUND_;
+    dispatch_notifs(notifs);
+    return 0;
 }
 
 static WINAPI DWORD tt_FwpmFilterDeleteByKey0(HANDLE engineHandle, const GUID *key)
 {
     if (!key) return FWP_E_NULL_POINTER_;
     GUID k; memcpy(&k, key, sizeof k);
-    FwpEngine &eng = engine();
-    std::lock_guard<std::mutex> g(eng.lock);
-    SessionRec *s = nullptr;
-    if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
-    DbSnapshot &db = eng.write_db_locked(engineHandle);
-    for (auto it = db.filters.begin(); it != db.filters.end(); ++it) {
-        if (it->key == k) { db.filters.erase(it); return 0; }
+    std::vector<DispatchedNotif> notifs;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        SessionRec *s = nullptr;
+        if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
+        DbSnapshot &db = eng.write_db_locked(engineHandle);
+        bool found = false;
+        for (auto it = db.filters.begin(); it != db.filters.end(); ++it) {
+            if (it->key == k) {
+                PendingChange ch = make_filter_change(FWPM_CHANGE_DELETE_, *it);
+                db.filters.erase(it);
+                eng.record_change_locked(engineHandle, ch, notifs);
+                found = true;
+                break;
+            }
+        }
+        if (!found) return FWP_E_FILTER_NOT_FOUND_;
     }
-    return FWP_E_FILTER_NOT_FOUND_;
+    dispatch_notifs(notifs);
+    return 0;
 }
 
 static WINAPI DWORD tt_FwpmFilterGetById0(HANDLE engineHandle, UINT64 id, FWPM_FILTER0_W **filter)
@@ -2081,12 +4385,1193 @@ static WINAPI DWORD tt_FwpmGetAppIdFromFileName0(const WCHAR *fileName, FWP_BYTE
     return 0;
 }
 
+/* ---- Engine Options ---- */
+static WINAPI DWORD tt_FwpmEngineGetOption0(HANDLE engineHandle, UINT32 option, FWP_VALUE0_W **value)
+{
+    if (DWORD e = probe_write_out(value)) return e;
+    *value = nullptr;
+    if (option >= FWPM_ENGINE_OPTION_MAX_) return FWP_E_INVALID_PARAMETER_;
+
+    UINT32 cur = 0;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        cur = eng.engine_options[option];
+    }
+    FWP_VALUE0_W *out = (FWP_VALUE0_W *)fwp_alloc(sizeof(FWP_VALUE0_W));
+    if (!out) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
+    out->type = FWP_UINT32_;
+    out->uint32 = cur;
+    *value = out;
+    return 0;
+}
+
+static WINAPI DWORD tt_FwpmEngineSetOption0(HANDLE engineHandle, UINT32 option, const FWP_VALUE0_W *newValue)
+{
+    FWP_VALUE0_W v = {};
+    if (DWORD e = probe_read_struct(newValue, v)) return e;
+    if (option >= FWPM_ENGINE_OPTION_MAX_) return FWP_E_INVALID_PARAMETER_;
+    if (v.type != FWP_UINT32_) return FWP_E_TYPE_MISMATCH_;
+    switch (option) {
+    case FWPM_ENGINE_COLLECT_NET_EVENTS_:
+    case FWPM_ENGINE_NAME_CACHE_:
+    case FWPM_ENGINE_MONITOR_IPSEC_CONNECTIONS_:
+        if (v.uint32 > 1u) return FWP_E_INVALID_PARAMETER_;
+        break;
+    case FWPM_ENGINE_PACKET_QUEUING_:
+        if (v.uint32 > 3u) return FWP_E_INVALID_PARAMETER_;
+        break;
+    case FWPM_ENGINE_NET_EVENT_MATCH_ANY_KEYWORDS_:
+        if (v.uint32 & ~0x1Fu) return FWP_E_INVALID_PARAMETER_;
+        break;
+    case FWPM_ENGINE_TXN_WATCHDOG_TIMEOUT_IN_MSEC_:
+        break;
+    default:
+        return FWP_E_INVALID_PARAMETER_;
+    }
+
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    SessionRec *s = eng.find_session_locked(engineHandle);
+    if (!s) return FWP_E_INVALID_PARAMETER_;
+    if (s->in_txn || eng.active_write_txn) return FWP_E_TXN_IN_PROGRESS_;
+    eng.engine_options[option] = v.uint32;
+    return 0;
+}
+
+/* ---- Security Descriptors (Engine, NetEvents, Callout, Filter, Layer, Provider, ProviderContext, SubLayer) ---- */
+static WINAPI DWORD tt_FwpmEngineGetSecurityInfo0(HANDLE engineHandle, UINT32 securityInfo,
+                                                  void **sidOwner, void **sidGroup, void **dacl, void **sacl, void **ppSD)
+{
+    if (DWORD e = validate_security_get_ptrs(sidOwner, sidGroup, dacl, sacl, ppSD)) return e;
+    SecurityDescRec snap;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        snap = eng.engine_sd;
+    }
+    SecurityInfoOut res;
+    if (DWORD e = marshal_security_info(snap, securityInfo, res)) return e;
+    write_security_get_out(res, sidOwner, sidGroup, dacl, sacl, ppSD);
+    return 0;
+}
+
+static WINAPI DWORD tt_FwpmEngineSetSecurityInfo0(HANDLE engineHandle, UINT32 securityInfo,
+                                                  const void *sidOwner, const void *sidGroup, const void *dacl, const void *sacl)
+{
+    SecurityInfoPatch patch;
+    if (DWORD e = parse_security_info_patch(securityInfo, sidOwner, sidGroup, dacl, sacl, patch)) return e;
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    SessionRec *s = eng.find_session_locked(engineHandle);
+    if (!s) return FWP_E_INVALID_PARAMETER_;
+    if (s->in_txn || eng.active_write_txn) return FWP_E_TXN_IN_PROGRESS_;
+    apply_security_info_patch(eng.engine_sd, patch);
+    return 0;
+}
+
+static WINAPI DWORD tt_FwpmNetEventsGetSecurityInfo0(HANDLE engineHandle, UINT32 securityInfo,
+                                                     void **sidOwner, void **sidGroup, void **dacl, void **sacl, void **ppSD)
+{
+    if (DWORD e = validate_security_get_ptrs(sidOwner, sidGroup, dacl, sacl, ppSD)) return e;
+    SecurityDescRec snap;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        snap = eng.net_events_sd;
+    }
+    SecurityInfoOut res;
+    if (DWORD e = marshal_security_info(snap, securityInfo, res)) return e;
+    write_security_get_out(res, sidOwner, sidGroup, dacl, sacl, ppSD);
+    return 0;
+}
+
+static WINAPI DWORD tt_FwpmNetEventsSetSecurityInfo0(HANDLE engineHandle, UINT32 securityInfo,
+                                                     const void *sidOwner, const void *sidGroup, const void *dacl, const void *sacl)
+{
+    SecurityInfoPatch patch;
+    if (DWORD e = parse_security_info_patch(securityInfo, sidOwner, sidGroup, dacl, sacl, patch)) return e;
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    SessionRec *s = eng.find_session_locked(engineHandle);
+    if (!s) return FWP_E_INVALID_PARAMETER_;
+    if (s->in_txn || eng.active_write_txn) return FWP_E_TXN_IN_PROGRESS_;
+    apply_security_info_patch(eng.net_events_sd, patch);
+    return 0;
+}
+
+static WINAPI DWORD tt_FwpmCalloutGetSecurityInfoByKey0(HANDLE engineHandle, const GUID *key, UINT32 securityInfo,
+                                                        void **sidOwner, void **sidGroup, void **dacl, void **sacl, void **ppSD)
+{
+    if (DWORD e = validate_security_get_ptrs(sidOwner, sidGroup, dacl, sacl, ppSD)) return e;
+    GUID k = {};
+    if (DWORD e = probe_read_struct(key, k)) return e;
+    SecurityDescRec snap;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        const DbSnapshot &db = eng.read_db_locked(engineHandle);
+        bool found = false;
+        for (const auto &c : db.callouts) if (c.key == k) { snap = c.sd; found = true; break; }
+        if (!found) return FWP_E_CALLOUT_NOT_FOUND_;
+    }
+    SecurityInfoOut res;
+    if (DWORD e = marshal_security_info(snap, securityInfo, res)) return e;
+    write_security_get_out(res, sidOwner, sidGroup, dacl, sacl, ppSD);
+    return 0;
+}
+
+static WINAPI DWORD tt_FwpmCalloutSetSecurityInfoByKey0(HANDLE engineHandle, const GUID *key, UINT32 securityInfo,
+                                                        const void *sidOwner, const void *sidGroup, const void *dacl, const void *sacl)
+{
+    GUID k = {};
+    if (DWORD e = probe_read_struct(key, k)) return e;
+    SecurityInfoPatch patch;
+    if (DWORD e = parse_security_info_patch(securityInfo, sidOwner, sidGroup, dacl, sacl, patch)) return e;
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    SessionRec *s = nullptr;
+    if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
+    DbSnapshot &db = eng.write_db_locked(engineHandle);
+    for (auto &c : db.callouts) if (c.key == k) { apply_security_info_patch(c.sd, patch); return 0; }
+    return FWP_E_CALLOUT_NOT_FOUND_;
+}
+
+static WINAPI DWORD tt_FwpmFilterGetSecurityInfoByKey0(HANDLE engineHandle, const GUID *key, UINT32 securityInfo,
+                                                       void **sidOwner, void **sidGroup, void **dacl, void **sacl, void **ppSD)
+{
+    if (DWORD e = validate_security_get_ptrs(sidOwner, sidGroup, dacl, sacl, ppSD)) return e;
+    GUID k = {};
+    if (DWORD e = probe_read_struct(key, k)) return e;
+    SecurityDescRec snap;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        const DbSnapshot &db = eng.read_db_locked(engineHandle);
+        bool found = false;
+        for (const auto &f : db.filters) if (f.key == k) { snap = f.sd; found = true; break; }
+        if (!found) return FWP_E_FILTER_NOT_FOUND_;
+    }
+    SecurityInfoOut res;
+    if (DWORD e = marshal_security_info(snap, securityInfo, res)) return e;
+    write_security_get_out(res, sidOwner, sidGroup, dacl, sacl, ppSD);
+    return 0;
+}
+
+static WINAPI DWORD tt_FwpmFilterSetSecurityInfoByKey0(HANDLE engineHandle, const GUID *key, UINT32 securityInfo,
+                                                       const void *sidOwner, const void *sidGroup, const void *dacl, const void *sacl)
+{
+    GUID k = {};
+    if (DWORD e = probe_read_struct(key, k)) return e;
+    SecurityInfoPatch patch;
+    if (DWORD e = parse_security_info_patch(securityInfo, sidOwner, sidGroup, dacl, sacl, patch)) return e;
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    SessionRec *s = nullptr;
+    if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
+    DbSnapshot &db = eng.write_db_locked(engineHandle);
+    for (auto &f : db.filters) if (f.key == k) { apply_security_info_patch(f.sd, patch); return 0; }
+    return FWP_E_FILTER_NOT_FOUND_;
+}
+
+static WINAPI DWORD tt_FwpmLayerGetSecurityInfoByKey0(HANDLE engineHandle, const GUID *key, UINT32 securityInfo,
+                                                      void **sidOwner, void **sidGroup, void **dacl, void **sacl, void **ppSD)
+{
+    if (DWORD e = validate_security_get_ptrs(sidOwner, sidGroup, dacl, sacl, ppSD)) return e;
+    GUID k = {};
+    if (DWORD e = probe_read_struct(key, k)) return e;
+    SecurityDescRec snap;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        bool found = false;
+        for (const auto &l : eng.layers) if (l.key == k) { snap = l.sd; found = true; break; }
+        if (!found) return FWP_E_LAYER_NOT_FOUND_;
+    }
+    SecurityInfoOut res;
+    if (DWORD e = marshal_security_info(snap, securityInfo, res)) return e;
+    write_security_get_out(res, sidOwner, sidGroup, dacl, sacl, ppSD);
+    return 0;
+}
+
+static WINAPI DWORD tt_FwpmLayerSetSecurityInfoByKey0(HANDLE engineHandle, const GUID *key, UINT32 securityInfo,
+                                                      const void *sidOwner, const void *sidGroup, const void *dacl, const void *sacl)
+{
+    GUID k = {};
+    if (DWORD e = probe_read_struct(key, k)) return e;
+    SecurityInfoPatch patch;
+    if (DWORD e = parse_security_info_patch(securityInfo, sidOwner, sidGroup, dacl, sacl, patch)) return e;
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    SessionRec *s = nullptr;
+    if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
+    for (auto &l : eng.layers) if (l.key == k) { apply_security_info_patch(l.sd, patch); return 0; }
+    return FWP_E_LAYER_NOT_FOUND_;
+}
+
+static WINAPI DWORD tt_FwpmProviderGetSecurityInfoByKey0(HANDLE engineHandle, const GUID *key, UINT32 securityInfo,
+                                                         void **sidOwner, void **sidGroup, void **dacl, void **sacl, void **ppSD)
+{
+    if (DWORD e = validate_security_get_ptrs(sidOwner, sidGroup, dacl, sacl, ppSD)) return e;
+    GUID k = {};
+    if (DWORD e = probe_read_struct(key, k)) return e;
+    SecurityDescRec snap;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        const DbSnapshot &db = eng.read_db_locked(engineHandle);
+        bool found = false;
+        for (const auto &p : db.providers) if (p.key == k) { snap = p.sd; found = true; break; }
+        if (!found) return FWP_E_PROVIDER_NOT_FOUND_;
+    }
+    SecurityInfoOut res;
+    if (DWORD e = marshal_security_info(snap, securityInfo, res)) return e;
+    write_security_get_out(res, sidOwner, sidGroup, dacl, sacl, ppSD);
+    return 0;
+}
+
+static WINAPI DWORD tt_FwpmProviderSetSecurityInfoByKey0(HANDLE engineHandle, const GUID *key, UINT32 securityInfo,
+                                                         const void *sidOwner, const void *sidGroup, const void *dacl, const void *sacl)
+{
+    GUID k = {};
+    if (DWORD e = probe_read_struct(key, k)) return e;
+    SecurityInfoPatch patch;
+    if (DWORD e = parse_security_info_patch(securityInfo, sidOwner, sidGroup, dacl, sacl, patch)) return e;
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    SessionRec *s = nullptr;
+    if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
+    DbSnapshot &db = eng.write_db_locked(engineHandle);
+    for (auto &p : db.providers) if (p.key == k) { apply_security_info_patch(p.sd, patch); return 0; }
+    return FWP_E_PROVIDER_NOT_FOUND_;
+}
+
+static WINAPI DWORD tt_FwpmProviderContextGetSecurityInfoByKey0(HANDLE engineHandle, const GUID *key, UINT32 securityInfo,
+                                                                void **sidOwner, void **sidGroup, void **dacl, void **sacl, void **ppSD)
+{
+    if (DWORD e = validate_security_get_ptrs(sidOwner, sidGroup, dacl, sacl, ppSD)) return e;
+    GUID k = {};
+    if (DWORD e = probe_read_struct(key, k)) return e;
+    SecurityDescRec snap;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        const DbSnapshot &db = eng.read_db_locked(engineHandle);
+        bool found = false;
+        for (const auto &pc : db.provider_contexts) if (pc.key == k) { snap = pc.sd; found = true; break; }
+        if (!found) return FWP_E_PROVIDER_CONTEXT_NOT_FOUND_;
+    }
+    SecurityInfoOut res;
+    if (DWORD e = marshal_security_info(snap, securityInfo, res)) return e;
+    write_security_get_out(res, sidOwner, sidGroup, dacl, sacl, ppSD);
+    return 0;
+}
+
+static WINAPI DWORD tt_FwpmProviderContextSetSecurityInfoByKey0(HANDLE engineHandle, const GUID *key, UINT32 securityInfo,
+                                                                const void *sidOwner, const void *sidGroup, const void *dacl, const void *sacl)
+{
+    GUID k = {};
+    if (DWORD e = probe_read_struct(key, k)) return e;
+    SecurityInfoPatch patch;
+    if (DWORD e = parse_security_info_patch(securityInfo, sidOwner, sidGroup, dacl, sacl, patch)) return e;
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    SessionRec *s = nullptr;
+    if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
+    DbSnapshot &db = eng.write_db_locked(engineHandle);
+    for (auto &pc : db.provider_contexts) if (pc.key == k) { apply_security_info_patch(pc.sd, patch); return 0; }
+    return FWP_E_PROVIDER_CONTEXT_NOT_FOUND_;
+}
+
+static WINAPI DWORD tt_FwpmSubLayerGetSecurityInfoByKey0(HANDLE engineHandle, const GUID *key, UINT32 securityInfo,
+                                                         void **sidOwner, void **sidGroup, void **dacl, void **sacl, void **ppSD)
+{
+    if (DWORD e = validate_security_get_ptrs(sidOwner, sidGroup, dacl, sacl, ppSD)) return e;
+    GUID k = {};
+    if (DWORD e = probe_read_struct(key, k)) return e;
+    SecurityDescRec snap;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        const DbSnapshot &db = eng.read_db_locked(engineHandle);
+        bool found = false;
+        for (const auto &sl : db.sublayers) if (sl.key == k) { snap = sl.sd; found = true; break; }
+        if (!found) return FWP_E_SUBLAYER_NOT_FOUND_;
+    }
+    SecurityInfoOut res;
+    if (DWORD e = marshal_security_info(snap, securityInfo, res)) return e;
+    write_security_get_out(res, sidOwner, sidGroup, dacl, sacl, ppSD);
+    return 0;
+}
+
+static WINAPI DWORD tt_FwpmSubLayerSetSecurityInfoByKey0(HANDLE engineHandle, const GUID *key, UINT32 securityInfo,
+                                                         const void *sidOwner, const void *sidGroup, const void *dacl, const void *sacl)
+{
+    GUID k = {};
+    if (DWORD e = probe_read_struct(key, k)) return e;
+    SecurityInfoPatch patch;
+    if (DWORD e = parse_security_info_patch(securityInfo, sidOwner, sidGroup, dacl, sacl, patch)) return e;
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    SessionRec *s = nullptr;
+    if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
+    DbSnapshot &db = eng.write_db_locked(engineHandle);
+    for (auto &sl : db.sublayers) if (sl.key == k) { apply_security_info_patch(sl.sd, patch); return 0; }
+    return FWP_E_SUBLAYER_NOT_FOUND_;
+}
+
+/* ---- Provider Contexts ---- */
+static WINAPI DWORD tt_FwpmProviderContextAdd0(HANDLE engineHandle, const FWPM_PROVIDER_CONTEXT0_W *providerContext,
+                                               void *sd, UINT64 *id)
+{
+    if (id && !tt_mem_writable(id, sizeof(UINT64))) return FWP_E_INVALID_PARAMETER_;
+    ProviderContextRec rec;
+    if (DWORD err = copy_provider_context_in(providerContext, sd, rec)) return err;
+
+    UINT64 assigned = 0;
+    std::vector<DispatchedNotif> notifs;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        SessionRec *s = nullptr;
+        if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
+        if ((s->flags & FWPM_SESSION_FLAG_DYNAMIC_) && (rec.flags & FWPM_PROVIDER_CONTEXT_FLAG_PERSISTENT_))
+            return FWP_E_LIFETIME_MISMATCH_;
+        if (s->flags & FWPM_SESSION_FLAG_DYNAMIC_) rec.owner_session = engineHandle;
+        DbSnapshot &db = eng.write_db_locked(engineHandle);
+        if (rec.has_provider) {
+            const ProviderRec *p = find_provider(db, rec.provider_key);
+            if (!p) return FWP_E_PROVIDER_NOT_FOUND_;
+            if (!lifetime_ok(p->owner_session, rec.owner_session)) return FWP_E_LIFETIME_MISMATCH_;
+        }
+        if (is_zero_guid(rec.key)) rec.key = gen_guid(eng.guid_seq++);
+        if (find_provider_context(db, rec.key)) return FWP_E_ALREADY_EXISTS_;
+        rec.provider_context_id = eng.next_provider_context_id++;
+        assigned = rec.provider_context_id;
+        PendingChange ch = make_pc_change(FWPM_CHANGE_ADD_, rec);
+        db.provider_contexts.push_back(std::move(rec));
+        eng.record_change_locked(engineHandle, ch, notifs);
+    }
+    if (id) memcpy(id, &assigned, sizeof assigned);
+    dispatch_notifs(notifs);
+    return 0;
+}
+
+static WINAPI DWORD tt_FwpmProviderContextDeleteById0(HANDLE engineHandle, UINT64 id)
+{
+    std::vector<DispatchedNotif> notifs;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        SessionRec *s = nullptr;
+        if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
+        DbSnapshot &db = eng.write_db_locked(engineHandle);
+        bool found = false;
+        for (auto it = db.provider_contexts.begin(); it != db.provider_contexts.end(); ++it) {
+            if (it->provider_context_id == id) {
+                for (const auto &t : db.ipsec_tunnels)
+                    if (t.tunnel_key == it->key || (t.has_mm_policy && t.mm_policy_key == it->key))
+                        return FWP_E_IN_USE_;
+                for (const auto &f : db.filters)
+                    if ((f.flags & FWPM_FILTER_FLAG_HAS_PROVIDER_CONTEXT_) && f.provider_context_key == it->key)
+                        return FWP_E_IN_USE_;
+                PendingChange ch = make_pc_change(FWPM_CHANGE_DELETE_, *it);
+                db.provider_contexts.erase(it);
+                eng.record_change_locked(engineHandle, ch, notifs);
+                found = true;
+                break;
+            }
+        }
+        if (!found) return FWP_E_PROVIDER_CONTEXT_NOT_FOUND_;
+    }
+    dispatch_notifs(notifs);
+    return 0;
+}
+
+static WINAPI DWORD tt_FwpmProviderContextDeleteByKey0(HANDLE engineHandle, const GUID *key)
+{
+    GUID k = {};
+    if (DWORD e = probe_read_struct(key, k)) return e;
+    std::vector<DispatchedNotif> notifs;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        SessionRec *s = nullptr;
+        if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
+        DbSnapshot &db = eng.write_db_locked(engineHandle);
+        for (const auto &t : db.ipsec_tunnels)
+            if (t.tunnel_key == k || (t.has_mm_policy && t.mm_policy_key == k))
+                return FWP_E_IN_USE_;
+        for (const auto &f : db.filters)
+            if ((f.flags & FWPM_FILTER_FLAG_HAS_PROVIDER_CONTEXT_) && f.provider_context_key == k)
+                return FWP_E_IN_USE_;
+        bool found = false;
+        for (auto it = db.provider_contexts.begin(); it != db.provider_contexts.end(); ++it) {
+            if (it->key == k) {
+                PendingChange ch = make_pc_change(FWPM_CHANGE_DELETE_, *it);
+                db.provider_contexts.erase(it);
+                eng.record_change_locked(engineHandle, ch, notifs);
+                found = true;
+                break;
+            }
+        }
+        if (!found) return FWP_E_PROVIDER_CONTEXT_NOT_FOUND_;
+    }
+    dispatch_notifs(notifs);
+    return 0;
+}
+
+static WINAPI DWORD tt_FwpmProviderContextGetById0(HANDLE engineHandle, UINT64 id, FWPM_PROVIDER_CONTEXT0_W **providerContext)
+{
+    if (DWORD e = probe_write_out(providerContext)) return e;
+    *providerContext = nullptr;
+    return get_object(engineHandle, providerContext, [&](FwpEngine &, const DbSnapshot &db, FWPM_PROVIDER_CONTEXT0_W **res) -> DWORD {
+        for (const auto &pc : db.provider_contexts)
+            if (pc.provider_context_id == id) return marshal_single(pc, res, write_provider_context);
+        return FWP_E_PROVIDER_CONTEXT_NOT_FOUND_;
+    });
+}
+
+static WINAPI DWORD tt_FwpmProviderContextGetByKey0(HANDLE engineHandle, const GUID *key, FWPM_PROVIDER_CONTEXT0_W **providerContext)
+{
+    if (DWORD e = probe_write_out(providerContext)) return e;
+    *providerContext = nullptr;
+    GUID k = {};
+    if (DWORD e = probe_read_struct(key, k)) return e;
+    return get_object(engineHandle, providerContext, [&](FwpEngine &, const DbSnapshot &db, FWPM_PROVIDER_CONTEXT0_W **res) -> DWORD {
+        for (const auto &pc : db.provider_contexts)
+            if (pc.key == k) return marshal_single(pc, res, write_provider_context);
+        return FWP_E_PROVIDER_CONTEXT_NOT_FOUND_;
+    });
+}
+
+static WINAPI DWORD tt_FwpmProviderContextCreateEnumHandle0(HANDLE engineHandle,
+                                                            const FWPM_PROVIDER_CONTEXT_ENUM_TEMPLATE0_W *tmpl,
+                                                            HANDLE *enumHandle)
+{
+    if (DWORD e = probe_write_out(enumHandle)) return e;
+    *enumHandle = nullptr;
+    bool filt_prov = false;
+    GUID prov = ZERO_GUID;
+    UINT32 want_type = FWPM_PROVIDER_CONTEXT_TYPE_MAX_;
+    if (tmpl) {
+        FWPM_PROVIDER_CONTEXT_ENUM_TEMPLATE0_W t = {};
+        if (DWORD e = probe_read_struct(tmpl, t)) return e;
+        if (t.providerContextType > FWPM_PROVIDER_CONTEXT_TYPE_MAX_) return FWP_E_INVALID_PARAMETER_;
+        want_type = t.providerContextType;
+        if (t.providerKey) {
+            if (DWORD e = probe_read_struct(t.providerKey, prov)) return e;
+            filt_prov = true;
+        }
+    }
+    return create_enum(engineHandle, ENUM_PROVIDER_CONTEXT, enumHandle, [&](FwpEngine &, const DbSnapshot &db, EnumRec &er) {
+        for (const auto &pc : db.provider_contexts) {
+            if (filt_prov && (!pc.has_provider || !(pc.provider_key == prov))) continue;
+            if (want_type < FWPM_PROVIDER_CONTEXT_TYPE_MAX_ && pc.type != want_type) continue;
+            er.provider_contexts.push_back(pc);
+        }
+    });
+}
+
+static WINAPI DWORD tt_FwpmProviderContextEnum0(HANDLE engineHandle, HANDLE enumHandle, UINT32 numEntriesRequested,
+                                                FWPM_PROVIDER_CONTEXT0_W ***entries, UINT32 *numEntriesReturned)
+{
+    if (DWORD e = probe_write_out(entries)) return e;
+    if (DWORD e = probe_write_out(numEntriesReturned)) return e;
+    return generic_enum_next(engineHandle, enumHandle, ENUM_PROVIDER_CONTEXT, numEntriesRequested,
+        (void ***)entries, numEntriesReturned,
+        [](EnumRec &er, UINT32 req, void ***out, UINT32 *got) -> DWORD {
+            size_t rem = er.provider_contexts.size() - er.pos;
+            size_t n = std::min<size_t>(req, rem);
+            if (!n) return 0;
+            DWORD err = marshal_enum_batch(er.provider_contexts, er.pos, n, (FWPM_PROVIDER_CONTEXT0_W ***)out, write_provider_context);
+            if (!err) { er.pos += n; *got = (UINT32)n; }
+            return err;
+        });
+}
+
+static WINAPI DWORD tt_FwpmProviderContextDestroyEnumHandle0(HANDLE engineHandle, HANDLE enumHandle)
+{
+    return generic_enum_destroy(engineHandle, enumHandle, ENUM_PROVIDER_CONTEXT);
+}
+
+/* ---- Change Subscriptions ---- */
+static WINAPI DWORD tt_FwpmCalloutSubscribeChanges0(HANDLE engineHandle, const FWPM_CALLOUT_SUBSCRIPTION0_W *subscription,
+                                                    FWPM_CALLOUT_CHANGE_CALLBACK0_W callback, void *context, HANDLE *changeHandle)
+{
+    FWPM_CALLOUT_SUBSCRIPTION0_W s = {};
+    if (DWORD e = probe_read_struct(subscription, s)) return e;
+    SubTemplateRec tmpl;
+    if (s.enumTemplate) {
+        FWPM_CALLOUT_ENUM_TEMPLATE0_W t = {};
+        if (DWORD e = probe_read_struct(s.enumTemplate, t)) return e;
+        tmpl.has_template = true;
+        if (t.providerKey) {
+            if (DWORD e = probe_read_struct(t.providerKey, tmpl.provider_key)) return e;
+            tmpl.has_provider = true;
+        }
+        if (!is_zero_guid(t.layerKey)) { tmpl.has_layer = true; tmpl.layer_key = t.layerKey; }
+    }
+    return generic_subscribe(engineHandle, SUB_CALLOUT, s.flags, std::move(tmpl), (void *)callback, context, changeHandle);
+}
+
+static WINAPI DWORD tt_FwpmCalloutUnsubscribeChanges0(HANDLE engineHandle, HANDLE changeHandle)
+{
+    return generic_unsubscribe(engineHandle, changeHandle, SUB_CALLOUT);
+}
+
+static WINAPI DWORD tt_FwpmCalloutSubscriptionsGet0(HANDLE engineHandle, FWPM_CALLOUT_SUBSCRIPTION0_W ***entries, UINT32 *numEntries)
+{
+    return generic_subscriptions_get(engineHandle, SUB_CALLOUT, entries, numEntries, write_callout_sub);
+}
+
+static WINAPI DWORD tt_FwpmFilterSubscribeChanges0(HANDLE engineHandle, const FWPM_FILTER_SUBSCRIPTION0_W *subscription,
+                                                   FWPM_FILTER_CHANGE_CALLBACK0_W callback, void *context, HANDLE *changeHandle)
+{
+    FWPM_FILTER_SUBSCRIPTION0_W s = {};
+    if (DWORD e = probe_read_struct(subscription, s)) return e;
+    SubTemplateRec tmpl;
+    if (s.enumTemplate) {
+        FWPM_FILTER_ENUM_TEMPLATE0_W t = {};
+        if (DWORD e = probe_read_struct(s.enumTemplate, t)) return e;
+        if (t.enumType >= 2u) return FWP_E_INVALID_PARAMETER_;
+        if (t.numFilterConditions > 0 && !t.filterCondition) return FWP_E_NULL_POINTER_;
+        if (t.numFilterConditions > 65536) return FWP_E_INVALID_PARAMETER_;
+        tmpl.has_template = true;
+        tmpl.filter_enum_type = t.enumType;
+        tmpl.filter_flags = t.flags;
+        tmpl.action_mask = t.actionMask;
+        if (t.providerKey) {
+            if (DWORD e = probe_read_struct(t.providerKey, tmpl.provider_key)) return e;
+            tmpl.has_provider = true;
+        }
+        if (!is_zero_guid(t.layerKey)) { tmpl.has_layer = true; tmpl.layer_key = t.layerKey; }
+        if (t.calloutKey) {
+            if (DWORD e = probe_read_struct(t.calloutKey, tmpl.callout_key)) return e;
+            tmpl.has_callout = true;
+        }
+        if (t.providerContextTemplate) {
+            FWPM_PROVIDER_CONTEXT_ENUM_TEMPLATE0_W pct = {};
+            if (DWORD e = probe_read_struct((const FWPM_PROVIDER_CONTEXT_ENUM_TEMPLATE0_W *)t.providerContextTemplate, pct))
+                return e;
+            if (pct.providerContextType > FWPM_PROVIDER_CONTEXT_TYPE_MAX_) return FWP_E_INVALID_PARAMETER_;
+            tmpl.has_pc_template = true;
+            tmpl.pc_tmpl_type = pct.providerContextType;
+            if (pct.providerKey) {
+                if (DWORD e = probe_read_struct(pct.providerKey, tmpl.pc_tmpl_provider_key)) return e;
+                tmpl.pc_tmpl_has_provider = true;
+            }
+        }
+        if (t.numFilterConditions > 0) {
+            size_t cbytes = 0;
+            if (__builtin_mul_overflow((size_t)t.numFilterConditions, sizeof(FWPM_FILTER_CONDITION0_W), &cbytes))
+                return FWP_E_INVALID_PARAMETER_;
+            if (!tt_mem_readable(t.filterCondition, cbytes)) return FWP_E_INVALID_PARAMETER_;
+            size_t payload = 0;
+            tmpl.filter_conditions.reserve(t.numFilterConditions);
+            for (UINT32 i = 0; i < t.numFilterConditions; i++) {
+                FWPM_FILTER_CONDITION0_W fc = {};
+                memcpy(&fc, t.filterCondition + i, sizeof fc);
+                if (fc.matchType >= 13u) return FWP_E_INVALID_PARAMETER_;
+                ConditionRec cr;
+                cr.field_key = fc.fieldKey;
+                cr.match_type = fc.matchType;
+                DWORD err = 0;
+                if (!copy_cond_value_in(fc.conditionValue, cr.value, err)) return err;
+                payload += value_payload(cr.value);
+                if (payload > MAX_OBJECT_PAYLOAD) return FWP_E_INVALID_PARAMETER_;
+                tmpl.filter_conditions.push_back(std::move(cr));
+            }
+        }
+    }
+    return generic_subscribe(engineHandle, SUB_FILTER, s.flags, std::move(tmpl), (void *)callback, context, changeHandle);
+}
+
+static WINAPI DWORD tt_FwpmFilterUnsubscribeChanges0(HANDLE engineHandle, HANDLE changeHandle)
+{
+    return generic_unsubscribe(engineHandle, changeHandle, SUB_FILTER);
+}
+
+static WINAPI DWORD tt_FwpmFilterSubscriptionsGet0(HANDLE engineHandle, FWPM_FILTER_SUBSCRIPTION0_W ***entries, UINT32 *numEntries)
+{
+    return generic_subscriptions_get(engineHandle, SUB_FILTER, entries, numEntries, write_filter_sub);
+}
+
+static WINAPI DWORD tt_FwpmProviderSubscribeChanges0(HANDLE engineHandle, const FWPM_PROVIDER_SUBSCRIPTION0_W *subscription,
+                                                     FWPM_PROVIDER_CHANGE_CALLBACK0_W callback, void *context, HANDLE *changeHandle)
+{
+    FWPM_PROVIDER_SUBSCRIPTION0_W s = {};
+    if (DWORD e = probe_read_struct(subscription, s)) return e;
+    SubTemplateRec tmpl;
+    if (s.enumTemplate) {
+        FWPM_PROVIDER_ENUM_TEMPLATE0_W t = {};
+        if (DWORD e = probe_read_struct(s.enumTemplate, t)) return e;
+        tmpl.has_template = true;
+    }
+    return generic_subscribe(engineHandle, SUB_PROVIDER, s.flags, std::move(tmpl), (void *)callback, context, changeHandle);
+}
+
+static WINAPI DWORD tt_FwpmProviderUnsubscribeChanges0(HANDLE engineHandle, HANDLE changeHandle)
+{
+    return generic_unsubscribe(engineHandle, changeHandle, SUB_PROVIDER);
+}
+
+static WINAPI DWORD tt_FwpmProviderSubscriptionsGet0(HANDLE engineHandle, FWPM_PROVIDER_SUBSCRIPTION0_W ***entries, UINT32 *numEntries)
+{
+    return generic_subscriptions_get(engineHandle, SUB_PROVIDER, entries, numEntries, write_provider_sub);
+}
+
+static WINAPI DWORD tt_FwpmProviderContextSubscribeChanges0(HANDLE engineHandle,
+                                                            const FWPM_PROVIDER_CONTEXT_SUBSCRIPTION0_W *subscription,
+                                                            FWPM_PROVIDER_CONTEXT_CHANGE_CALLBACK0_W callback,
+                                                            void *context, HANDLE *changeHandle)
+{
+    FWPM_PROVIDER_CONTEXT_SUBSCRIPTION0_W s = {};
+    if (DWORD e = probe_read_struct(subscription, s)) return e;
+    SubTemplateRec tmpl;
+    if (s.enumTemplate) {
+        FWPM_PROVIDER_CONTEXT_ENUM_TEMPLATE0_W t = {};
+        if (DWORD e = probe_read_struct(s.enumTemplate, t)) return e;
+        if (t.providerContextType > FWPM_PROVIDER_CONTEXT_TYPE_MAX_) return FWP_E_INVALID_PARAMETER_;
+        tmpl.has_template = true;
+        tmpl.pc_type = t.providerContextType;
+        if (t.providerKey) {
+            if (DWORD e = probe_read_struct(t.providerKey, tmpl.provider_key)) return e;
+            tmpl.has_provider = true;
+        }
+    }
+    return generic_subscribe(engineHandle, SUB_PROVIDER_CONTEXT, s.flags, std::move(tmpl), (void *)callback, context, changeHandle);
+}
+
+static WINAPI DWORD tt_FwpmProviderContextUnsubscribeChanges0(HANDLE engineHandle, HANDLE changeHandle)
+{
+    return generic_unsubscribe(engineHandle, changeHandle, SUB_PROVIDER_CONTEXT);
+}
+
+static WINAPI DWORD tt_FwpmProviderContextSubscriptionsGet0(HANDLE engineHandle,
+                                                            FWPM_PROVIDER_CONTEXT_SUBSCRIPTION0_W ***entries,
+                                                            UINT32 *numEntries)
+{
+    return generic_subscriptions_get(engineHandle, SUB_PROVIDER_CONTEXT, entries, numEntries, write_pc_sub);
+}
+
+static WINAPI DWORD tt_FwpmSubLayerSubscribeChanges0(HANDLE engineHandle, const FWPM_SUBLAYER_SUBSCRIPTION0_W *subscription,
+                                                     FWPM_SUBLAYER_CHANGE_CALLBACK0_W callback, void *context, HANDLE *changeHandle)
+{
+    FWPM_SUBLAYER_SUBSCRIPTION0_W s = {};
+    if (DWORD e = probe_read_struct(subscription, s)) return e;
+    SubTemplateRec tmpl;
+    if (s.enumTemplate) {
+        FWPM_SUBLAYER_ENUM_TEMPLATE0_W t = {};
+        if (DWORD e = probe_read_struct(s.enumTemplate, t)) return e;
+        tmpl.has_template = true;
+        if (t.providerKey) {
+            if (DWORD e = probe_read_struct(t.providerKey, tmpl.provider_key)) return e;
+            tmpl.has_provider = true;
+        }
+    }
+    return generic_subscribe(engineHandle, SUB_SUBLAYER, s.flags, std::move(tmpl), (void *)callback, context, changeHandle);
+}
+
+static WINAPI DWORD tt_FwpmSubLayerUnsubscribeChanges0(HANDLE engineHandle, HANDLE changeHandle)
+{
+    return generic_unsubscribe(engineHandle, changeHandle, SUB_SUBLAYER);
+}
+
+static WINAPI DWORD tt_FwpmSubLayerSubscriptionsGet0(HANDLE engineHandle, FWPM_SUBLAYER_SUBSCRIPTION0_W ***entries, UINT32 *numEntries)
+{
+    return generic_subscriptions_get(engineHandle, SUB_SUBLAYER, entries, numEntries, write_sublayer_sub);
+}
+
+/* ---- NetEvent Enumeration ---- */
+static WINAPI DWORD tt_FwpmNetEventCreateEnumHandle0(HANDLE engineHandle, const FWPM_NET_EVENT_ENUM_TEMPLATE0_W *tmpl, HANDLE *enumHandle)
+{
+    if (DWORD e = probe_write_out(enumHandle)) return e;
+    *enumHandle = nullptr;
+    if (tmpl) {
+        FWPM_NET_EVENT_ENUM_TEMPLATE0_W t = {};
+        if (DWORD e = probe_read_struct(tmpl, t)) return e;
+        if (t.numFilterConditions > 0 && !t.filterCondition) return FWP_E_NULL_POINTER_;
+        if (t.numFilterConditions > 65536) return FWP_E_INVALID_PARAMETER_;
+        if (t.numFilterConditions > 0) {
+            size_t cbytes = 0;
+            if (__builtin_mul_overflow((size_t)t.numFilterConditions, sizeof(FWPM_FILTER_CONDITION0_W), &cbytes))
+                return FWP_E_INVALID_PARAMETER_;
+            if (!tt_mem_readable(t.filterCondition, cbytes)) return FWP_E_INVALID_PARAMETER_;
+            for (UINT32 i = 0; i < t.numFilterConditions; i++) {
+                FWPM_FILTER_CONDITION0_W fc = {};
+                memcpy(&fc, t.filterCondition + i, sizeof fc);
+                if (fc.matchType >= 13u) return FWP_E_INVALID_PARAMETER_;
+                ValueRec dummy;
+                DWORD err = 0;
+                if (!copy_cond_value_in(fc.conditionValue, dummy, err)) return err;
+            }
+        }
+    }
+    return create_enum(engineHandle, ENUM_NET_EVENT, enumHandle, [](FwpEngine &, const DbSnapshot &, EnumRec &) {
+        /* Empty in-process net event log */
+    });
+}
+
+static WINAPI DWORD tt_FwpmNetEventEnum0(HANDLE engineHandle, HANDLE enumHandle, UINT32 numEntriesRequested,
+                                         void ***entries, UINT32 *numEntriesReturned)
+{
+    if (DWORD e = probe_write_out(entries)) return e;
+    if (DWORD e = probe_write_out(numEntriesReturned)) return e;
+    return generic_enum_next(engineHandle, enumHandle, ENUM_NET_EVENT, numEntriesRequested, entries, numEntriesReturned,
+        [](EnumRec &, UINT32, void ***, UINT32 *) -> DWORD {
+            return 0;
+        });
+}
+
+static WINAPI DWORD tt_FwpmNetEventDestroyEnumHandle0(HANDLE engineHandle, HANDLE enumHandle)
+{
+    return generic_enum_destroy(engineHandle, enumHandle, ENUM_NET_EVENT);
+}
+
+/* ---- IPsec Tunnels ---- */
+static WINAPI DWORD tt_FwpmIPsecTunnelAdd0(HANDLE engineHandle, UINT32 flags,
+                                           const FWPM_PROVIDER_CONTEXT0_W *mainModePolicy,
+                                           const FWPM_PROVIDER_CONTEXT0_W *tunnelPolicy,
+                                           UINT32 numFilterConditions,
+                                           const FWPM_FILTER_CONDITION0_W *filterConditions,
+                                           void *sd)
+{
+    if (flags & ~(FWPM_TUNNEL_FLAG_POINT_TO_POINT_ | FWPM_TUNNEL_FLAG_ENABLE_VIRTUAL_IF_TUNNELING_ | FWPM_TUNNEL_FLAG_RESERVED0_))
+        return FWP_E_INVALID_FLAGS_;
+    if (numFilterConditions > 0 && !filterConditions) return FWP_E_NULL_POINTER_;
+    if (numFilterConditions > 65536) return FWP_E_INVALID_PARAMETER_;
+
+    ProviderContextRec tunnel_pc;
+    if (DWORD err = copy_provider_context_in(tunnelPolicy, sd, tunnel_pc)) return err;
+    if (tunnel_pc.type != FWPM_IPSEC_IKE_QM_TUNNEL_CONTEXT_ &&
+        tunnel_pc.type != FWPM_IPSEC_AUTHIP_QM_TUNNEL_CONTEXT_ &&
+        tunnel_pc.type != FWPM_IPSEC_IKEV2_QM_TUNNEL_CONTEXT_)
+        return FWP_E_PROVIDER_CONTEXT_MISMATCH_;
+
+    bool has_mm = (mainModePolicy != nullptr);
+    ProviderContextRec mm_pc;
+    if (has_mm) {
+        if (DWORD err = copy_provider_context_in(mainModePolicy, sd, mm_pc)) return err;
+        if (mm_pc.type != FWPM_IPSEC_IKE_MM_CONTEXT_ &&
+            mm_pc.type != FWPM_IPSEC_AUTHIP_MM_CONTEXT_ &&
+            mm_pc.type != FWPM_IPSEC_IKEV2_MM_CONTEXT_)
+            return FWP_E_PROVIDER_CONTEXT_MISMATCH_;
+    }
+
+    std::vector<ConditionRec> conds;
+    if (numFilterConditions > 0) {
+        size_t cbytes = 0;
+        if (__builtin_mul_overflow((size_t)numFilterConditions, sizeof(FWPM_FILTER_CONDITION0_W), &cbytes))
+            return FWP_E_INVALID_PARAMETER_;
+        if (!tt_mem_readable(filterConditions, cbytes)) return FWP_E_INVALID_PARAMETER_;
+        size_t payload = 0;
+        conds.reserve(numFilterConditions);
+        for (UINT32 i = 0; i < numFilterConditions; i++) {
+            FWPM_FILTER_CONDITION0_W fc = {};
+            memcpy(&fc, filterConditions + i, sizeof fc);
+            if (fc.matchType >= 13u) return FWP_E_INVALID_PARAMETER_;
+            ConditionRec cr;
+            cr.field_key = fc.fieldKey;
+            cr.match_type = fc.matchType;
+            DWORD err = 0;
+            if (!copy_cond_value_in(fc.conditionValue, cr.value, err)) return err;
+            payload += value_payload(cr.value);
+            if (payload > MAX_OBJECT_PAYLOAD) return FWP_E_INVALID_PARAMETER_;
+            conds.push_back(std::move(cr));
+        }
+    }
+
+    std::vector<DispatchedNotif> notifs;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        SessionRec *s = nullptr;
+        if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
+        bool is_dyn = (s->flags & FWPM_SESSION_FLAG_DYNAMIC_) != 0;
+        if (is_dyn && (tunnel_pc.flags & FWPM_PROVIDER_CONTEXT_FLAG_PERSISTENT_)) return FWP_E_LIFETIME_MISMATCH_;
+        if (is_dyn && has_mm && (mm_pc.flags & FWPM_PROVIDER_CONTEXT_FLAG_PERSISTENT_)) return FWP_E_LIFETIME_MISMATCH_;
+        HANDLE owner = is_dyn ? engineHandle : nullptr;
+        tunnel_pc.owner_session = owner;
+        if (has_mm) mm_pc.owner_session = owner;
+
+        DbSnapshot &db = eng.write_db_locked(engineHandle);
+        if (tunnel_pc.has_provider) {
+            const ProviderRec *p = find_provider(db, tunnel_pc.provider_key);
+            if (!p) return FWP_E_PROVIDER_NOT_FOUND_;
+            if (!lifetime_ok(p->owner_session, owner)) return FWP_E_LIFETIME_MISMATCH_;
+        }
+        if (has_mm && mm_pc.has_provider) {
+            const ProviderRec *p = find_provider(db, mm_pc.provider_key);
+            if (!p) return FWP_E_PROVIDER_NOT_FOUND_;
+            if (!lifetime_ok(p->owner_session, owner)) return FWP_E_LIFETIME_MISMATCH_;
+        }
+        if (is_zero_guid(tunnel_pc.key)) tunnel_pc.key = gen_guid(eng.guid_seq++);
+        if (find_provider_context(db, tunnel_pc.key)) return FWP_E_ALREADY_EXISTS_;
+        for (const auto &t : db.ipsec_tunnels) if (t.tunnel_key == tunnel_pc.key) return FWP_E_ALREADY_EXISTS_;
+        if (has_mm) {
+            if (is_zero_guid(mm_pc.key)) mm_pc.key = gen_guid(eng.guid_seq++);
+            if (mm_pc.key == tunnel_pc.key || find_provider_context(db, mm_pc.key)) return FWP_E_ALREADY_EXISTS_;
+        }
+
+        /* Create associated tunnel filter referencing tunnel_pc */
+        FilterRec tf;
+        tf.key = gen_guid(eng.guid_seq++);
+        tf.has_name = true;
+        tf.name = tunnel_pc.name;
+        tf.has_desc = tunnel_pc.has_desc;
+        tf.desc = tunnel_pc.desc;
+        tf.flags = FWPM_FILTER_FLAG_HAS_PROVIDER_CONTEXT_ |
+                   ((tunnel_pc.flags & FWPM_PROVIDER_CONTEXT_FLAG_PERSISTENT_) ? FWPM_FILTER_FLAG_PERSISTENT_ : 0u);
+        tf.has_provider = tunnel_pc.has_provider;
+        tf.provider_key = tunnel_pc.provider_key;
+        tf.layer_key = (tunnel_pc.tunnel_policy.endpoints.ipVersion == FWP_IP_VERSION_V6_)
+                       ? FWPM_LAYER_OUTBOUND_TRANSPORT_V6_GUID : FWPM_LAYER_OUTBOUND_IPPACKET_V4_GUID;
+        tf.sublayer_key = FWPM_SUBLAYER_UNIVERSAL_GUID;
+        tf.weight.type = FWP_EMPTY_;
+        tf.effective_weight = 0x0800000000000000ULL;
+        tf.conditions = std::move(conds);
+        tf.action_type = FWP_ACTION_PERMIT_;
+        tf.provider_context_key = tunnel_pc.key;
+        tf.filter_id = eng.next_filter_id++;
+        tf.sd = tunnel_pc.sd;
+        tf.owner_session = owner;
+
+        IpsecTunnelRec trec;
+        trec.tunnel_key = tunnel_pc.key;
+        trec.flags = flags;
+        trec.owner_session = owner;
+        trec.filter_keys.push_back(tf.key);
+
+        if (has_mm) {
+            mm_pc.provider_context_id = eng.next_provider_context_id++;
+            trec.has_mm_policy = true;
+            trec.mm_policy_key = mm_pc.key;
+            PendingChange ch_mm = make_pc_change(FWPM_CHANGE_ADD_, mm_pc);
+            db.provider_contexts.push_back(std::move(mm_pc));
+            eng.record_change_locked(engineHandle, ch_mm, notifs);
+        }
+        tunnel_pc.provider_context_id = eng.next_provider_context_id++;
+        PendingChange ch_tp = make_pc_change(FWPM_CHANGE_ADD_, tunnel_pc);
+        db.provider_contexts.push_back(std::move(tunnel_pc));
+        eng.record_change_locked(engineHandle, ch_tp, notifs);
+
+        PendingChange ch_f = make_filter_change(FWPM_CHANGE_ADD_, tf);
+        db.filters.push_back(std::move(tf));
+        eng.record_change_locked(engineHandle, ch_f, notifs);
+
+        db.ipsec_tunnels.push_back(std::move(trec));
+    }
+    dispatch_notifs(notifs);
+    return 0;
+}
+
+static WINAPI DWORD tt_FwpmIPsecTunnelDeleteByKey0(HANDLE engineHandle, const GUID *key)
+{
+    GUID k = {};
+    if (DWORD e = probe_read_struct(key, k)) return e;
+    std::vector<DispatchedNotif> notifs;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        SessionRec *s = nullptr;
+        if (DWORD werr = eng.check_writable_locked(engineHandle, &s)) return werr;
+        DbSnapshot &db = eng.write_db_locked(engineHandle);
+        auto tit = db.ipsec_tunnels.end();
+        for (auto it = db.ipsec_tunnels.begin(); it != db.ipsec_tunnels.end(); ++it) {
+            if (it->tunnel_key == k) { tit = it; break; }
+        }
+        if (tit == db.ipsec_tunnels.end()) return FWP_E_PROVIDER_CONTEXT_NOT_FOUND_;
+
+        /* Ensure no external filter outside this tunnel's own filters still references its provider contexts */
+        auto is_own_filter = [&](const GUID &fk) {
+            for (const auto &own : tit->filter_keys) if (own == fk) return true;
+            return false;
+        };
+        for (const auto &f : db.filters) {
+            if (!(f.flags & FWPM_FILTER_FLAG_HAS_PROVIDER_CONTEXT_) || is_own_filter(f.key)) continue;
+            if (f.provider_context_key == tit->tunnel_key ||
+                (tit->has_mm_policy && f.provider_context_key == tit->mm_policy_key))
+                return FWP_E_IN_USE_;
+        }
+
+        IpsecTunnelRec removed = std::move(*tit);
+        db.ipsec_tunnels.erase(tit);
+
+        for (const auto &fk : removed.filter_keys) {
+            for (auto fit = db.filters.begin(); fit != db.filters.end(); ++fit) {
+                if (fit->key == fk) {
+                    PendingChange ch = make_filter_change(FWPM_CHANGE_DELETE_, *fit);
+                    db.filters.erase(fit);
+                    eng.record_change_locked(engineHandle, ch, notifs);
+                    break;
+                }
+            }
+        }
+        auto erase_pc = [&](const GUID &pk) {
+            for (auto pit = db.provider_contexts.begin(); pit != db.provider_contexts.end(); ++pit) {
+                if (pit->key == pk) {
+                    PendingChange ch = make_pc_change(FWPM_CHANGE_DELETE_, *pit);
+                    db.provider_contexts.erase(pit);
+                    eng.record_change_locked(engineHandle, ch, notifs);
+                    break;
+                }
+            }
+        };
+        erase_pc(removed.tunnel_key);
+        if (removed.has_mm_policy) erase_pc(removed.mm_policy_key);
+    }
+    dispatch_notifs(notifs);
+    return 0;
+}
+
+/* ---- FwpsOpenToken0 ---- */
+static WINAPI DWORD tt_FwpsOpenToken0(HANDLE engineHandle, LUID_W modifiedId, DWORD desiredAccess, HANDLE *accessToken)
+{
+    if (DWORD e = probe_write_out(accessToken)) return e;
+    *accessToken = nullptr;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+    }
+    if (modifiedId.LowPart == 0 && modifiedId.HighPart == 0) return FWP_E_NOT_FOUND_;
+    if (desiredAccess == 0) return ERROR_ACCESS_DENIED_;
+
+    typedef BOOL (WINAPI *ott_t)(HANDLE, DWORD, BOOL, HANDLE *);
+    typedef BOOL (WINAPI *opt_t)(HANDLE, DWORD, HANDLE *);
+    typedef BOOL (WINAPI *gti_t)(HANDLE, DWORD, void *, DWORD, DWORD *);
+    typedef BOOL (WINAPI *ch_t)(HANDLE);
+    typedef DWORD (WINAPI *gle_t)(void);
+    auto pOpenThreadToken  = kapi<ott_t>("advapi32", "OpenThreadToken");
+    auto pOpenProcessToken = kapi<opt_t>("advapi32", "OpenProcessToken");
+    auto pGetTokenInfo     = kapi<gti_t>("advapi32", "GetTokenInformation");
+    auto pCloseHandle      = kapi<ch_t>("kernel32", "CloseHandle");
+    auto pGetLastError     = kapi<gle_t>("kernel32", "GetLastError");
+    if (!pOpenProcessToken || !pGetTokenInfo || !pCloseHandle) return FWP_E_NOT_FOUND_;
+
+    auto check_and_open = [&](bool thread_tok) -> DWORD {
+        HANDLE qtok = nullptr;
+        BOOL ok = thread_tok
+            ? (pOpenThreadToken && pOpenThreadToken((HANDLE)(intptr_t)-2, 0x0008 /* TOKEN_QUERY */, TRUE, &qtok))
+            : pOpenProcessToken((HANDLE)(intptr_t)-1, 0x0008 /* TOKEN_QUERY */, &qtok);
+        if (!ok || !qtok) return FWP_E_NOT_FOUND_;
+        uint8_t stats[64] = {};
+        DWORD ret_len = 0;
+        BOOL got = pGetTokenInfo(qtok, 10 /* TokenStatistics */, stats, sizeof stats, &ret_len);
+        pCloseHandle(qtok);
+        if (!got || ret_len < 56) return FWP_E_NOT_FOUND_;
+        LUID_W tok_mod = {};
+        memcpy(&tok_mod, stats + 48, sizeof tok_mod);
+        if (tok_mod.LowPart != modifiedId.LowPart || tok_mod.HighPart != modifiedId.HighPart)
+            return FWP_E_NOT_FOUND_;
+        HANDLE out_tok = nullptr;
+        ok = thread_tok
+            ? pOpenThreadToken((HANDLE)(intptr_t)-2, desiredAccess, TRUE, &out_tok)
+            : pOpenProcessToken((HANDLE)(intptr_t)-1, desiredAccess, &out_tok);
+        if (!ok || !out_tok) return pGetLastError ? pGetLastError() : ERROR_ACCESS_DENIED_;
+        *accessToken = out_tok;
+        return 0;
+    };
+
+    DWORD r = check_and_open(true);
+    if (r == FWP_E_NOT_FOUND_) r = check_and_open(false);
+    return r;
+}
+
+/* ---- IPsec Statistics & SA Contexts ---- */
+static WINAPI DWORD tt_IPsecGetStatistics0(HANDLE engineHandle, IPSEC_STATISTICS0_W *ipsecStatistics)
+{
+    if (DWORD e = probe_write_out(ipsecStatistics)) return e;
+    IPSEC_STATISTICS0_W st = {};
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
+        UINT32 active_sas = 0;
+        for (const auto &ctx : eng.sa_contexts) {
+            if (ctx.has_inbound) active_sas += ctx.inbound_bundle.sas.empty() ? 1u : (UINT32)ctx.inbound_bundle.sas.size();
+            if (ctx.has_outbound) active_sas += ctx.outbound_bundle.sas.empty() ? 1u : (UINT32)ctx.outbound_bundle.sas.size();
+        }
+        st.aggregateSaStatistics.activeSas = active_sas;
+        st.aggregateSaStatistics.totalSasAdded = eng.total_sas_added;
+        st.aggregateSaStatistics.totalSasDeleted = eng.total_sas_deleted;
+        st.aggregateSaStatistics.activeTunnels = (UINT32)eng.read_db_locked(engineHandle).ipsec_tunnels.size();
+    }
+    memcpy(ipsecStatistics, &st, sizeof st);
+    return 0;
+}
+
+static WINAPI DWORD tt_IPsecSaContextCreate0(HANDLE engineHandle, const IPSEC_TRAFFIC0_W *outboundTraffic,
+                                             UINT64 *inboundFilterId, UINT64 *id)
+{
+    IPSEC_TRAFFIC0_W tr = {};
+    if (DWORD e = probe_read_struct(outboundTraffic, tr)) return e;
+    if (DWORD e = probe_write_out(id)) return e;
+    if (inboundFilterId && !tt_mem_writable(inboundFilterId, sizeof(UINT64))) return FWP_E_INVALID_PARAMETER_;
+    if (tr.ipVersion != FWP_IP_VERSION_V4_ && tr.ipVersion != FWP_IP_VERSION_V6_) return FWP_E_INVALID_PARAMETER_;
+    if (tr.trafficType >= IPSEC_TRAFFIC_TYPE_MAX_) return FWP_E_INVALID_PARAMETER_;
+
+    UINT64 assigned_id = 0;
+    UINT64 assigned_fid = 0;
+    {
+        FwpEngine &eng = engine();
+        std::lock_guard<std::mutex> g(eng.lock);
+        SessionRec *s = eng.find_session_locked(engineHandle);
+        if (!s) return FWP_E_INVALID_PARAMETER_;
+        if (s->in_txn) return FWP_E_TXN_IN_PROGRESS_;
+        if (s->flags & FWPM_SESSION_FLAG_DYNAMIC_) return FWP_E_DYNAMIC_SESSION_IN_PROGRESS_;
+        SaContextRec rec;
+        rec.sa_context_id = eng.next_sa_context_id++;
+        rec.outbound_traffic = tr;
+        rec.inbound_filter_id = eng.next_filter_id++;
+        assigned_id = rec.sa_context_id;
+        assigned_fid = rec.inbound_filter_id;
+        eng.sa_contexts.push_back(std::move(rec));
+    }
+    memcpy(id, &assigned_id, sizeof assigned_id);
+    if (inboundFilterId) memcpy(inboundFilterId, &assigned_fid, sizeof assigned_fid);
+    return 0;
+}
+
+static WINAPI DWORD tt_IPsecSaContextAddInbound0(HANDLE engineHandle, UINT64 id, const IPSEC_SA_BUNDLE0_W *inboundBundle)
+{
+    SaBundleRec bundle;
+    if (DWORD e = copy_sa_bundle_in(inboundBundle, bundle)) return e;
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    SessionRec *s = eng.find_session_locked(engineHandle);
+    if (!s) return FWP_E_INVALID_PARAMETER_;
+    if (s->in_txn) return FWP_E_TXN_IN_PROGRESS_;
+    for (auto &ctx : eng.sa_contexts) {
+        if (ctx.sa_context_id == id) {
+            if (ctx.outbound_traffic.ipVersion != bundle.ip_version) return FWP_E_TRAFFIC_MISMATCH_;
+            if (ctx.has_inbound) return FWP_E_INCOMPATIBLE_SA_STATE_;
+            UINT32 cnt = bundle.sas.empty() ? 1u : (UINT32)bundle.sas.size();
+            ctx.inbound_bundle = std::move(bundle);
+            ctx.has_inbound = true;
+            eng.total_sas_added += cnt;
+            return 0;
+        }
+    }
+    return FWP_E_NOT_FOUND_;
+}
+
+static WINAPI DWORD tt_IPsecSaContextAddOutbound0(HANDLE engineHandle, UINT64 id, const IPSEC_SA_BUNDLE0_W *outboundBundle)
+{
+    SaBundleRec bundle;
+    if (DWORD e = copy_sa_bundle_in(outboundBundle, bundle)) return e;
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    SessionRec *s = eng.find_session_locked(engineHandle);
+    if (!s) return FWP_E_INVALID_PARAMETER_;
+    if (s->in_txn) return FWP_E_TXN_IN_PROGRESS_;
+    for (auto &ctx : eng.sa_contexts) {
+        if (ctx.sa_context_id == id) {
+            if (ctx.outbound_traffic.ipVersion != bundle.ip_version) return FWP_E_TRAFFIC_MISMATCH_;
+            if (ctx.has_outbound) return FWP_E_INCOMPATIBLE_SA_STATE_;
+            UINT32 cnt = bundle.sas.empty() ? 1u : (UINT32)bundle.sas.size();
+            ctx.outbound_bundle = std::move(bundle);
+            ctx.has_outbound = true;
+            eng.total_sas_added += cnt;
+            return 0;
+        }
+    }
+    return FWP_E_NOT_FOUND_;
+}
+
+static WINAPI DWORD tt_IPsecSaContextDeleteById0(HANDLE engineHandle, UINT64 id)
+{
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    SessionRec *s = eng.find_session_locked(engineHandle);
+    if (!s) return FWP_E_INVALID_PARAMETER_;
+    if (s->in_txn) return FWP_E_TXN_IN_PROGRESS_;
+    for (auto it = eng.sa_contexts.begin(); it != eng.sa_contexts.end(); ++it) {
+        if (it->sa_context_id == id) {
+            UINT32 cnt = 0;
+            if (it->has_inbound) cnt += it->inbound_bundle.sas.empty() ? 1u : (UINT32)it->inbound_bundle.sas.size();
+            if (it->has_outbound) cnt += it->outbound_bundle.sas.empty() ? 1u : (UINT32)it->outbound_bundle.sas.size();
+            eng.total_sas_deleted += cnt;
+            eng.sa_contexts.erase(it);
+            return 0;
+        }
+    }
+    return FWP_E_NOT_FOUND_;
+}
+
+static WINAPI DWORD tt_IPsecSaContextCreateEnumHandle0(HANDLE engineHandle,
+                                                      const IPSEC_SA_CONTEXT_ENUM_TEMPLATE0_W *tmpl,
+                                                      HANDLE *enumHandle)
+{
+    if (DWORD e = probe_write_out(enumHandle)) return e;
+    *enumHandle = nullptr;
+    ValueRec local_sub, remote_sub;
+    if (tmpl) {
+        IPSEC_SA_CONTEXT_ENUM_TEMPLATE0_W t = {};
+        if (DWORD e = probe_read_struct(tmpl, t)) return e;
+        DWORD err = 0;
+        if (!copy_cond_value_in(t.localSubNet, local_sub, err)) return err;
+        if (!copy_cond_value_in(t.remoteSubNet, remote_sub, err)) return err;
+        auto valid_sub = [](UINT32 tp) {
+            return tp == FWP_EMPTY_ || tp == FWP_UINT32_ || tp == FWP_V4_ADDR_MASK_ ||
+                   tp == FWP_BYTE_ARRAY16_TYPE_ || tp == FWP_V6_ADDR_MASK_;
+        };
+        if (!valid_sub(local_sub.type) || !valid_sub(remote_sub.type)) return FWP_E_INVALID_PARAMETER_;
+    }
+    return create_enum(engineHandle, ENUM_IPSEC_SA_CONTEXT, enumHandle, [&](FwpEngine &eng, const DbSnapshot &, EnumRec &er) {
+        for (const auto &ctx : eng.sa_contexts) {
+            const auto &tr = ctx.outbound_traffic;
+            if (!sa_addr_matches_subnet(tr.ipVersion, tr.localV4Address, tr.localV6Address, local_sub)) continue;
+            if (!sa_addr_matches_subnet(tr.ipVersion, tr.remoteV4Address, tr.remoteV6Address, remote_sub)) continue;
+            er.sa_contexts.push_back(ctx);
+        }
+    });
+}
+
+static WINAPI DWORD tt_IPsecSaContextEnum0(HANDLE engineHandle, HANDLE enumHandle, UINT32 numEntriesRequested,
+                                           IPSEC_SA_CONTEXT0_W ***entries, UINT32 *numEntriesReturned)
+{
+    if (DWORD e = probe_write_out(entries)) return e;
+    if (DWORD e = probe_write_out(numEntriesReturned)) return e;
+    return generic_enum_next(engineHandle, enumHandle, ENUM_IPSEC_SA_CONTEXT, numEntriesRequested,
+        (void ***)entries, numEntriesReturned,
+        [](EnumRec &er, UINT32 req, void ***out, UINT32 *got) -> DWORD {
+            size_t rem = er.sa_contexts.size() - er.pos;
+            size_t n = std::min<size_t>(req, rem);
+            if (!n) return 0;
+            DWORD err = marshal_enum_batch(er.sa_contexts, er.pos, n, (IPSEC_SA_CONTEXT0_W ***)out, write_sa_context);
+            if (!err) { er.pos += n; *got = (UINT32)n; }
+            return err;
+        });
+}
+
+static WINAPI DWORD tt_IPsecSaContextDestroyEnumHandle0(HANDLE engineHandle, HANDLE enumHandle)
+{
+    return generic_enum_destroy(engineHandle, enumHandle, ENUM_IPSEC_SA_CONTEXT);
+}
+
 } // extern "C"
 
 TT_EXPORTS("fwpuclnt", fwpuclnt,
     TT_X(FwpmEngineOpen0),
     TT_X(FwpmEngineClose0),
     TT_X(FwpmFreeMemory0),
+    TT_X(FwpmEngineGetOption0),
+    TT_X(FwpmEngineSetOption0),
+    TT_X(FwpmEngineGetSecurityInfo0),
+    TT_X(FwpmEngineSetSecurityInfo0),
+    TT_X(FwpmNetEventsGetSecurityInfo0),
+    TT_X(FwpmNetEventsSetSecurityInfo0),
     TT_X(FwpmTransactionBegin0),
     TT_X(FwpmTransactionCommit0),
     TT_X(FwpmTransactionAbort0),
@@ -2096,6 +5581,11 @@ TT_EXPORTS("fwpuclnt", fwpuclnt,
     TT_X(FwpmSubLayerCreateEnumHandle0),
     TT_X(FwpmSubLayerEnum0),
     TT_X(FwpmSubLayerDestroyEnumHandle0),
+    TT_X(FwpmSubLayerGetSecurityInfoByKey0),
+    TT_X(FwpmSubLayerSetSecurityInfoByKey0),
+    TT_X(FwpmSubLayerSubscribeChanges0),
+    TT_X(FwpmSubLayerUnsubscribeChanges0),
+    TT_X(FwpmSubLayerSubscriptionsGet0),
     TT_X(FwpmFilterAdd0),
     TT_X(FwpmFilterDeleteById0),
     TT_X(FwpmFilterDeleteByKey0),
@@ -2104,17 +5594,42 @@ TT_EXPORTS("fwpuclnt", fwpuclnt,
     TT_X(FwpmFilterCreateEnumHandle0),
     TT_X(FwpmFilterEnum0),
     TT_X(FwpmFilterDestroyEnumHandle0),
+    TT_X(FwpmFilterGetSecurityInfoByKey0),
+    TT_X(FwpmFilterSetSecurityInfoByKey0),
+    TT_X(FwpmFilterSubscribeChanges0),
+    TT_X(FwpmFilterUnsubscribeChanges0),
+    TT_X(FwpmFilterSubscriptionsGet0),
     TT_X(FwpmProviderAdd0),
     TT_X(FwpmProviderDeleteByKey0),
     TT_X(FwpmProviderGetByKey0),
     TT_X(FwpmProviderCreateEnumHandle0),
     TT_X(FwpmProviderEnum0),
     TT_X(FwpmProviderDestroyEnumHandle0),
+    TT_X(FwpmProviderGetSecurityInfoByKey0),
+    TT_X(FwpmProviderSetSecurityInfoByKey0),
+    TT_X(FwpmProviderSubscribeChanges0),
+    TT_X(FwpmProviderUnsubscribeChanges0),
+    TT_X(FwpmProviderSubscriptionsGet0),
+    TT_X(FwpmProviderContextAdd0),
+    TT_X(FwpmProviderContextDeleteById0),
+    TT_X(FwpmProviderContextDeleteByKey0),
+    TT_X(FwpmProviderContextGetById0),
+    TT_X(FwpmProviderContextGetByKey0),
+    TT_X(FwpmProviderContextCreateEnumHandle0),
+    TT_X(FwpmProviderContextEnum0),
+    TT_X(FwpmProviderContextDestroyEnumHandle0),
+    TT_X(FwpmProviderContextGetSecurityInfoByKey0),
+    TT_X(FwpmProviderContextSetSecurityInfoByKey0),
+    TT_X(FwpmProviderContextSubscribeChanges0),
+    TT_X(FwpmProviderContextUnsubscribeChanges0),
+    TT_X(FwpmProviderContextSubscriptionsGet0),
     TT_X(FwpmLayerGetByKey0),
     TT_X(FwpmLayerGetById0),
     TT_X(FwpmLayerCreateEnumHandle0),
     TT_X(FwpmLayerEnum0),
     TT_X(FwpmLayerDestroyEnumHandle0),
+    TT_X(FwpmLayerGetSecurityInfoByKey0),
+    TT_X(FwpmLayerSetSecurityInfoByKey0),
     TT_X(FwpmCalloutAdd0),
     TT_X(FwpmCalloutDeleteById0),
     TT_X(FwpmCalloutDeleteByKey0),
@@ -2123,7 +5638,26 @@ TT_EXPORTS("fwpuclnt", fwpuclnt,
     TT_X(FwpmCalloutCreateEnumHandle0),
     TT_X(FwpmCalloutEnum0),
     TT_X(FwpmCalloutDestroyEnumHandle0),
+    TT_X(FwpmCalloutGetSecurityInfoByKey0),
+    TT_X(FwpmCalloutSetSecurityInfoByKey0),
+    TT_X(FwpmCalloutSubscribeChanges0),
+    TT_X(FwpmCalloutUnsubscribeChanges0),
+    TT_X(FwpmCalloutSubscriptionsGet0),
     TT_X(FwpmSessionCreateEnumHandle0),
     TT_X(FwpmSessionEnum0),
     TT_X(FwpmSessionDestroyEnumHandle0),
+    TT_X(FwpmNetEventCreateEnumHandle0),
+    TT_X(FwpmNetEventEnum0),
+    TT_X(FwpmNetEventDestroyEnumHandle0),
+    TT_X(FwpmIPsecTunnelAdd0),
+    TT_X(FwpmIPsecTunnelDeleteByKey0),
+    TT_X(FwpsOpenToken0),
+    TT_X(IPsecGetStatistics0),
+    TT_X(IPsecSaContextCreate0),
+    TT_X(IPsecSaContextAddInbound0),
+    TT_X(IPsecSaContextAddOutbound0),
+    TT_X(IPsecSaContextDeleteById0),
+    TT_X(IPsecSaContextCreateEnumHandle0),
+    TT_X(IPsecSaContextEnum0),
+    TT_X(IPsecSaContextDestroyEnumHandle0),
     TT_X(FwpmGetAppIdFromFileName0))
