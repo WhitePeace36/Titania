@@ -11,9 +11,18 @@
  */
 #include "http.h"
 #include <algorithm>
+#include <arpa/inet.h>
 #include <atomic>
+#include <deque>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <map>
+#include <net/if.h>
+#include <netdb.h>
+#include <openssl/evp.h>
+#include <poll.h>
+#include <set>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <type_traits>
 #include <unistd.h>
@@ -23,22 +32,65 @@
 #define INTERNET_CONNECTION_OFFLINE    0x20
 #define INTERNET_CONNECTION_CONFIGURED 0x40
 #define ERR(n) (12000 + (n))
+#define ERROR_INTERNET_OUT_OF_HANDLES  ERR(1)
+#define ERROR_INTERNET_TIMEOUT         ERR(2)
+#define ERROR_INTERNET_EXTENDED_ERROR  ERR(3)
 #define ERROR_INTERNET_INTERNAL_ERROR  ERR(4)
-#define ERROR_INTERNET_CANNOT_CONNECT  ERR(29)
+#define ERROR_INTERNET_INVALID_URL     ERR(5)
+#define ERROR_INTERNET_UNRECOGNIZED_SCHEME ERR(6)
+#define ERROR_INTERNET_NAME_NOT_RESOLVED ERR(7)
 #define ERROR_INTERNET_INVALID_OPTION  ERR(9)
 #define ERROR_INTERNET_INCORRECT_HANDLE_TYPE ERR(18)
 #define ERROR_INTERNET_INCORRECT_HANDLE_STATE ERR(19)
-#define ERROR_INTERNET_UNRECOGNIZED_SCHEME ERR(6)
-#define ERROR_INTERNET_INVALID_URL ERR(5)
-#define ERROR_HTTP_HEADER_NOT_FOUND ERR(150)
+#define ERROR_INTERNET_CANNOT_CONNECT  ERR(29)
+#define ERROR_INTERNET_LOGIN_FAILURE   ERR(15)
+#define ERROR_INTERNET_INVALID_OPERATION ERR(16)
+#define ERROR_WRITE_FAULT              29
+#define ERROR_FTP_TRANSFER_IN_PROGRESS ERR(110)
+#define ERROR_FTP_DROPPED              ERR(111)
+#define ERROR_GOPHER_PROTOCOL_ERROR    ERR(130)
+#define ERROR_GOPHER_NOT_FILE          ERR(131)
+#define ERROR_GOPHER_DATA_ERROR        ERR(132)
+#define ERROR_GOPHER_END_OF_DATA       ERR(133)
+#define ERROR_GOPHER_INVALID_LOCATOR   ERR(134)
+#define ERROR_GOPHER_INCORRECT_LOCATOR_TYPE ERR(135)
+#define ERROR_GOPHER_NOT_GOPHER_PLUS   ERR(136)
+#define ERROR_GOPHER_ATTRIBUTE_NOT_FOUND ERR(137)
+#define ERROR_GOPHER_UNKNOWN_LOCATOR   ERR(138)
+#define ERROR_HTTP_HEADER_NOT_FOUND    ERR(150)
 #define ERROR_HTTP_INVALID_QUERY_REQUEST ERR(154)
 #define ERROR_HTTP_HEADER_ALREADY_EXISTS ERR(155)
 #define ERROR_IO_PENDING 997
 #define ERROR_INSUFFICIENT_BUFFER 122
 #define ERROR_NO_MORE_ITEMS 259
+#define ERROR_ALREADY_EXISTS 183
+#define ERROR_NOT_CONNECTED 2250
 
 /* ---- connectivity ---- */
-/* a default route (IPv4 destination 0, or IPv6 ::/0) in the host's routing tables */
+/* Check real network interface reachability: non-loopback IFF_UP interface with an IP address
+ * (getifaddrs) or a default route (IPv4 0.0.0.0/0 or IPv6 ::/0) in the host's routing tables. */
+static bool host_has_live_interface(void)
+{
+    struct ifaddrs *ifas = nullptr;
+    if (getifaddrs(&ifas) != 0 || !ifas) return false;
+    bool ok = false;
+    for (struct ifaddrs *ifa = ifas; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr) continue;
+        if (!(ifa->ifa_flags & IFF_UP)) continue;
+        if (ifa->ifa_flags & IFF_LOOPBACK) continue;
+        int fam = ifa->ifa_addr->sa_family;
+        if (fam == AF_INET) {
+            const auto *sin = (const struct sockaddr_in *)ifa->ifa_addr;
+            if (sin->sin_addr.s_addr != 0 && (ntohl(sin->sin_addr.s_addr) >> 24) != 127) { ok = true; break; }
+        } else if (fam == AF_INET6) {
+            const auto *sin6 = (const struct sockaddr_in6 *)ifa->ifa_addr;
+            if (!IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr) && !IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr) &&
+                !IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) { ok = true; break; }
+        }
+    }
+    freeifaddrs(ifas);
+    return ok;
+}
 static bool host_online(void)
 {
     char line[256];
@@ -58,29 +110,48 @@ static bool host_online(void)
             if (sscanf(line, "%32s %x %*s %*s %*s %*s %*s %*s %*s %63s", dst, &plen, ifc) == 3 && plen == 0 && strcmp(ifc, "lo")) { ok = true; break; }
         }
         fclose(f);
-        return ok;
+        if (ok) return true;
     }
-    return false;
+    return host_has_live_interface();
 }
 static WINAPI BOOL tt_InternetGetConnectedState(DWORD *flags, DWORD reserved)
 {
     (void)reserved;
     bool on = host_online();
-    if (flags) *flags = INTERNET_CONNECTION_CONFIGURED | (on ? INTERNET_CONNECTION_LAN : INTERNET_CONNECTION_OFFLINE);
+    if (flags) {
+        if (!tt_mem_writable(flags, sizeof *flags)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        *flags = INTERNET_CONNECTION_CONFIGURED | (on ? INTERNET_CONNECTION_LAN : INTERNET_CONNECTION_OFFLINE);
+    }
     if (!on) tt_set_last_error(ERROR_INTERNET_CANNOT_CONNECT);
     return on;
 }
 static WINAPI BOOL tt_InternetGetConnectedStateExW(DWORD *flags, WCHAR *name, DWORD n, DWORD reserved)
 {
-    if (name && n) { const char *s = "LAN Connection"; DWORD i = 0; for (; s[i] && i + 1 < n; i++) name[i] = (WCHAR)s[i]; name[i] = 0; }
+    if (name && n) {
+        if (!tt_mem_writable(name, n * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        const char *s = "LAN Connection"; DWORD i = 0;
+        for (; s[i] && i + 1 < n; i++) name[i] = (WCHAR)s[i];
+        name[i] = 0;
+    }
     return tt_InternetGetConnectedState(flags, reserved);
 }
 static WINAPI BOOL tt_InternetGetConnectedStateExA(DWORD *flags, char *name, DWORD n, DWORD reserved)
 {
-    if (name && n) snprintf(name, n, "LAN Connection");
+    if (name && n) {
+        if (!tt_mem_writable(name, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        snprintf(name, n, "LAN Connection");
+    }
     return tt_InternetGetConnectedState(flags, reserved);
 }
-static WINAPI DWORD tt_InternetAttemptConnect(DWORD reserved) { (void)reserved; return host_online() ? 0 : ERROR_INTERNET_CANNOT_CONNECT; }
+static WINAPI BOOL tt_InternetGetConnectedStateEx(DWORD *flags, char *name, DWORD n, DWORD reserved)
+{
+    return tt_InternetGetConnectedStateExA(flags, name, n, reserved);
+}
+static WINAPI DWORD tt_InternetAttemptConnect(DWORD reserved)
+{
+    if (reserved != 0) return ERROR_INVALID_PARAMETER;
+    return host_online() ? 0 : ERROR_INTERNET_CANNOT_CONNECT;
+}
 static WINAPI BOOL tt_InternetCheckConnectionW(const WCHAR *url, DWORD flags, DWORD reserved) { (void)url; (void)flags; return tt_InternetGetConnectedState(nullptr, reserved); }
 static WINAPI BOOL tt_InternetCheckConnectionA(const char *url, DWORD flags, DWORD reserved) { (void)url; (void)flags; return tt_InternetGetConnectedState(nullptr, reserved); }
 
@@ -89,10 +160,55 @@ namespace {
 typedef void (WINAPI *status_cb)(void *h, DWORD_PTR ctx, DWORD status, void *info, DWORD len);
 struct async_result { DWORD_PTR dwResult; DWORD dwError; };
 constexpr uint32_t MAGIC = 0x494E4554;
-enum { K_SESSION = 1, K_CONNECT = 2, K_REQUEST = 3 };
+enum { K_SESSION = 1, K_CONNECT = 2, K_REQUEST = 3, K_FTP_FILE = 4, K_FTP_FIND = 5, K_GOPHER_FILE = 6, K_GOPHER_FIND = 7 };
+
+struct WinFT { DWORD dwLowDateTime, dwHighDateTime; };
+struct FtpFindItem {
+    DWORD attrs = 0x80; /* FILE_ATTRIBUTE_NORMAL */
+    uint64_t size = 0;
+    WinFT mtime = { 0, 0 };
+    std::string name;
+};
+struct GopherFindItem {
+    std::string display;
+    DWORD gopher_type = 0;
+    uint64_t size = 0;
+    WinFT mtime = { 0, 0 };
+    std::string locator;
+};
+
+struct LastRespState {
+    DWORD err = 0;
+    std::string text;
+};
+pthread_mutex_t g_last_resp_mu = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<uint64_t, LastRespState> *g_last_resp_map = nullptr;
+void set_last_resp(DWORD err, const std::string &text)
+{
+    uint64_t tid = (uint64_t)(uintptr_t)pthread_self();
+    pthread_mutex_lock(&g_last_resp_mu);
+    if (!g_last_resp_map) g_last_resp_map = new std::unordered_map<uint64_t, LastRespState>();
+    if (g_last_resp_map->size() > 256 && g_last_resp_map->find(tid) == g_last_resp_map->end())
+        g_last_resp_map->clear();
+    (*g_last_resp_map)[tid] = { err, text };
+    pthread_mutex_unlock(&g_last_resp_mu);
+}
+LastRespState get_last_resp()
+{
+    uint64_t tid = (uint64_t)(uintptr_t)pthread_self();
+    LastRespState r;
+    pthread_mutex_lock(&g_last_resp_mu);
+    if (g_last_resp_map) {
+        auto it = g_last_resp_map->find(tid);
+        if (it != g_last_resp_map->end()) r = it->second;
+    }
+    pthread_mutex_unlock(&g_last_resp_mu);
+    return r;
+}
 
 struct inet;
 void unref(inet *h);
+void ftp_close_data_locked(inet *file_h);
 struct inet {
     uint32_t magic = MAGIC; int kind = 0;
     void *self = nullptr;
@@ -109,7 +225,22 @@ struct inet {
     tt_http_req *req = nullptr;
     tt_http_worker *worker = nullptr;
     std::atomic<int> busy{0};
+    /* FTP / Gopher state */
+    int ftp_ctrl = -1;
+    std::string ftp_buf;
+    std::string ftp_cwd = "/";
+    int data_fd = -1;
+    bool data_write = false;
+    bool data_eof = false;
+    uint64_t ftp_file_size = 0;
+    bool ftp_size_known = false;
+    std::vector<FtpFindItem> ftp_items;
+    std::vector<GopherFindItem> gopher_items;
+    size_t find_pos = 0;
+    std::atomic<int> req_locks{0};
     ~inet() {
+        if (data_fd >= 0) { close(data_fd); data_fd = -1; }
+        if (ftp_ctrl >= 0) { close(ftp_ctrl); ftp_ctrl = -1; }
         if (req) delete req;
         if (worker) delete worker;
         if (parent) unref(parent);
@@ -308,6 +439,242 @@ BOOL run(inet *h, std::function<DWORD()> op, std::function<DWORD_PTR()> result =
     tt_set_last_error(ERROR_IO_PENDING);
     return FALSE;
 }
+
+/* ---- POSIX TCP + RFC 959 FTP / RFC 1436 Gopher engine ---- */
+int tcp_connect_host(const std::string &host, WORD port, long timeout_ms)
+{
+    if (host.empty() || port == 0) return -1;
+    struct addrinfo hints = {};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    char portbuf[16];
+    snprintf(portbuf, sizeof portbuf, "%u", (unsigned)port);
+    struct addrinfo *res = nullptr;
+    if (getaddrinfo(host.c_str(), portbuf, &hints, &res) != 0 || !res) {
+        tt_set_last_error(ERROR_INTERNET_NAME_NOT_RESOLVED);
+        return -1;
+    }
+    int ms = (timeout_ms > 0 && timeout_ms < 300000) ? (int)timeout_ms : 15000;
+    int fd = -1;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        int s = socket(ai->ai_family, ai->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, ai->ai_protocol);
+        if (s < 0) continue;
+        int rc = connect(s, ai->ai_addr, ai->ai_addrlen);
+        if (rc == 0) {
+            fd = s;
+            break;
+        }
+        if (errno == EINPROGRESS) {
+            struct pollfd pfd = { s, POLLOUT, 0 };
+            int pr;
+            do { pr = poll(&pfd, 1, ms); } while (pr < 0 && errno == EINTR);
+            int so_err = 0;
+            socklen_t slen = sizeof so_err;
+            if (pr > 0 && getsockopt(s, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
+                fd = s;
+                break;
+            }
+        }
+        close(s);
+    }
+    freeaddrinfo(res);
+    if (fd < 0) {
+        tt_set_last_error(ERROR_INTERNET_CANNOT_CONNECT);
+        return -1;
+    }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0 && (fl & O_NONBLOCK)) fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    struct timeval tv;
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    return fd;
+}
+
+bool tcp_send_all(int fd, const void *data, size_t len)
+{
+    const char *p = (const char *)data;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t w = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        sent += (size_t)w;
+    }
+    return true;
+}
+
+bool ftp_read_line(inet *ch, std::string &line)
+{
+    line.clear();
+    if (ch->ftp_ctrl < 0) return false;
+    for (;;) {
+        size_t nl = ch->ftp_buf.find('\n');
+        if (nl != std::string::npos) {
+            line.assign(ch->ftp_buf.data(), nl + 1);
+            ch->ftp_buf.erase(0, nl + 1);
+            return true;
+        }
+        if (ch->ftp_buf.size() > 65536) return false;
+        char tmp[1024];
+        ssize_t r;
+        do { r = recv(ch->ftp_ctrl, tmp, sizeof tmp, 0); } while (r < 0 && errno == EINTR);
+        if (r <= 0) return false;
+        ch->ftp_buf.append(tmp, (size_t)r);
+    }
+}
+
+/* Read a complete (possibly multiline) RFC 959 FTP response. Returns 3-digit code or -1. */
+int ftp_read_reply(inet *ch, std::string &full)
+{
+    full.clear();
+    std::string line;
+    if (!ftp_read_line(ch, line)) return -1;
+    full += line;
+    if (line.size() < 3 || !isdigit((unsigned char)line[0]) || !isdigit((unsigned char)line[1]) || !isdigit((unsigned char)line[2]))
+        return -1;
+    int code = (line[0] - '0') * 100 + (line[1] - '0') * 10 + (line[2] - '0');
+    if (line.size() >= 4 && line[3] == '-') {
+        char prefix[5];
+        snprintf(prefix, sizeof prefix, "%03d ", code);
+        while (ftp_read_line(ch, line)) {
+            full += line;
+            if (line.size() >= 4 && !memcmp(line.data(), prefix, 4)) break;
+            if (full.size() > 131072) break;
+        }
+    }
+    set_last_resp(0, full);
+    return code;
+}
+
+int ftp_send_cmd(inet *ch, const std::string &cmd, std::string &reply)
+{
+    reply.clear();
+    if (ch->ftp_ctrl < 0) { tt_set_last_error(ERROR_FTP_DROPPED); return -1; }
+    /* Strip embedded CR/LF to prevent SMTP/FTP command injection */
+    std::string clean;
+    clean.reserve(cmd.size() + 2);
+    for (char c : cmd) if (c != '\r' && c != '\n') clean.push_back(c);
+    clean += "\r\n";
+    if (!tcp_send_all(ch->ftp_ctrl, clean.data(), clean.size())) {
+        tt_set_last_error(ERROR_FTP_DROPPED);
+        return -1;
+    }
+    int code = ftp_read_reply(ch, reply);
+    if (code < 0) tt_set_last_error(ERROR_FTP_DROPPED);
+    return code;
+}
+
+int ftp_open_pasv(inet *ch)
+{
+    std::string reply;
+    int code = ftp_send_cmd(ch, "PASV", reply);
+    if (code == 227) {
+        size_t lp = reply.find('(');
+        size_t rp = (lp != std::string::npos) ? reply.find(')', lp + 1) : std::string::npos;
+        if (lp != std::string::npos && rp != std::string::npos) {
+            unsigned h1 = 0, h2 = 0, h3 = 0, h4 = 0, p1 = 0, p2 = 0;
+            if (sscanf(reply.c_str() + lp + 1, "%u,%u,%u,%u,%u,%u", &h1, &h2, &h3, &h4, &p1, &p2) == 6 &&
+                h1 <= 255 && h2 <= 255 && h3 <= 255 && h4 <= 255 && p1 <= 255 && p2 <= 255) {
+                char ip[32];
+                snprintf(ip, sizeof ip, "%u.%u.%u.%u", h1, h2, h3, h4);
+                WORD dport = (WORD)((p1 << 8) | p2);
+                /* If server advertises 0.0.0.0, use control host */
+                std::string dhost = (h1 == 0 && h2 == 0 && h3 == 0 && h4 == 0) ? ch->host : std::string(ip);
+                return tcp_connect_host(dhost, dport, ch->connect_ms);
+            }
+        }
+    }
+    /* Fallback: EPSV */
+    code = ftp_send_cmd(ch, "EPSV", reply);
+    if (code == 229) {
+        size_t lp = reply.find("|||");
+        if (lp != std::string::npos) {
+            unsigned dport = (unsigned)strtoul(reply.c_str() + lp + 3, nullptr, 10);
+            if (dport > 0 && dport <= 65535)
+                return tcp_connect_host(ch->host, (WORD)dport, ch->connect_ms);
+        }
+    }
+    set_last_resp(ERROR_INTERNET_EXTENDED_ERROR, reply);
+    tt_set_last_error(ERROR_INTERNET_EXTENDED_ERROR);
+    return -1;
+}
+
+void ftp_close_data_locked(inet *file_h)
+{
+    if (!file_h || file_h->data_fd < 0) return;
+    close(file_h->data_fd);
+    file_h->data_fd = -1;
+    if (file_h->kind == K_FTP_FILE && file_h->parent && file_h->parent->kind == K_CONNECT && file_h->parent->ftp_ctrl >= 0) {
+        std::string rep;
+        pthread_mutex_lock(&file_h->parent->mu);
+        ftp_read_reply(file_h->parent, rep);
+        pthread_mutex_unlock(&file_h->parent->mu);
+    }
+}
+
+void ftp_parse_list_line(const std::string &raw, std::vector<FtpFindItem> &out)
+{
+    std::string line = raw;
+    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+    if (line.empty()) return;
+    if (line.rfind("total ", 0) == 0) return;
+    FtpFindItem item;
+    /* Unix ls -l format: drwxr-xr-x 1 user group 1234 Jan 01 12:00 name */
+    if (line.size() >= 10 && (line[0] == '-' || line[0] == 'd' || line[0] == 'l') &&
+        (line[1] == 'r' || line[1] == '-')) {
+        item.attrs = (line[0] == 'd') ? 0x10u /* FILE_ATTRIBUTE_DIRECTORY */ : 0x80u /* FILE_ATTRIBUTE_NORMAL */;
+        size_t pos = 0;
+        std::vector<std::string> tok;
+        while (pos < line.size() && tok.size() < 8) {
+            while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) pos++;
+            if (pos >= line.size()) break;
+            size_t e = pos;
+            while (e < line.size() && line[e] != ' ' && line[e] != '\t') e++;
+            tok.push_back(line.substr(pos, e - pos));
+            pos = e;
+        }
+        while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) pos++;
+        if (tok.size() == 8 && pos < line.size()) {
+            item.size = strtoull(tok[4].c_str(), nullptr, 10);
+            item.name = line.substr(pos);
+            if (line[0] == 'l') {
+                size_t ar = item.name.find(" -> ");
+                if (ar != std::string::npos) item.name.resize(ar);
+            }
+            if (!item.name.empty() && item.name != "." && item.name != "..") out.push_back(std::move(item));
+            return;
+        }
+    }
+    /* DOS format: MM-DD-YY HH:MMAM <DIR>|size name */
+    {
+        size_t pos = 0;
+        std::vector<std::string> tok;
+        while (pos < line.size() && tok.size() < 3) {
+            while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) pos++;
+            if (pos >= line.size()) break;
+            size_t e = pos;
+            while (e < line.size() && line[e] != ' ' && line[e] != '\t') e++;
+            tok.push_back(line.substr(pos, e - pos));
+            pos = e;
+        }
+        while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) pos++;
+        if (tok.size() == 3 && pos < line.size() && tok[0].find('-') != std::string::npos) {
+            if (!strcasecmp(tok[2].c_str(), "<DIR>")) item.attrs = 0x10u;
+            else { item.attrs = 0x80u; item.size = strtoull(tok[2].c_str(), nullptr, 10); }
+            item.name = line.substr(pos);
+            if (!item.name.empty() && item.name != "." && item.name != "..") out.push_back(std::move(item));
+            return;
+        }
+    }
+    /* Fallback: plain filename line (e.g. NLST) */
+    item.name = line;
+    if (!item.name.empty() && item.name != "." && item.name != "..") out.push_back(std::move(item));
+}
 } // namespace
 
 static void *open_session(const std::string &agent, DWORD access, const std::string &proxy, const std::string &bypass, DWORD flags)
@@ -326,10 +693,47 @@ static void *inet_connect(void *s, const std::string &host, WORD port, const std
 {
     href sh = get(s, K_SESSION);
     if (!sh) return nullptr;
-    if (service != 3 /* INTERNET_SERVICE_HTTP */) { TT_FIXME("InternetConnect: service %u (FTP/Gopher) not implemented\n", service); tt_set_last_error(ERROR_INTERNET_INVALID_OPTION); return nullptr; }
+    if (service != 1 /* FTP */ && service != 2 /* GOPHER */ && service != 3 /* HTTP */) {
+        tt_set_last_error(ERROR_INTERNET_INVALID_OPTION);
+        return nullptr;
+    }
     if (host.empty()) { tt_set_last_error(ERROR_INTERNET_INVALID_URL); return nullptr; }
     href h = create(K_CONNECT, sh.get(), ctx);
     h->host = host; h->port = port; h->user = user; h->pass = pass; h->service = service; h->flags = flags;
+    if (service == 1 /* INTERNET_SERVICE_FTP */) {
+        WORD p = port ? port : 21;
+        h->port = p;
+        int fd = tcp_connect_host(host, p, h->connect_ms);
+        if (fd < 0) return nullptr;
+        h->ftp_ctrl = fd;
+        std::string rep;
+        int code = ftp_read_reply(h.get(), rep);
+        if (code < 200 || code >= 300) {
+            set_last_resp(ERROR_INTERNET_EXTENDED_ERROR, rep);
+            tt_set_last_error(ERROR_INTERNET_CANNOT_CONNECT);
+            return nullptr;
+        }
+        std::string u = user.empty() ? "anonymous" : user;
+        std::string pw = pass.empty() ? "anonymous@" : pass;
+        code = ftp_send_cmd(h.get(), "USER " + u, rep);
+        if (code == 331 || code == 332) {
+            code = ftp_send_cmd(h.get(), "PASS " + pw, rep);
+        }
+        if (code < 200 || code >= 300) {
+            set_last_resp(ERROR_INTERNET_LOGIN_FAILURE, rep);
+            tt_set_last_error(ERROR_INTERNET_LOGIN_FAILURE);
+            return nullptr;
+        }
+        /* Query initial PWD (best effort) */
+        if (ftp_send_cmd(h.get(), "PWD", rep) == 257) {
+            size_t q1 = rep.find('"');
+            size_t q2 = (q1 != std::string::npos) ? rep.find('"', q1 + 1) : std::string::npos;
+            if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1)
+                h->ftp_cwd = rep.substr(q1 + 1, q2 - q1 - 1);
+        }
+    } else if (service == 2 /* INTERNET_SERVICE_GOPHER */) {
+        if (!h->port) h->port = 70;
+    }
     void *ret = publish(h.get());
     created(h.get());
     return ret;
@@ -413,11 +817,28 @@ static WINAPI BOOL tt_HttpSendRequestExW(HANDLE r, inet_buffers<WCHAR> *in, void
 static WINAPI BOOL tt_HttpSendRequestExA(HANDLE r, inet_buffers<char> *in, void *out, DWORD f, DWORD_PTR c) { (void)out; (void)f; (void)c; return send_ex(r, in); }
 static WINAPI BOOL tt_InternetWriteFile(HANDLE r, const void *buf, DWORD n, DWORD *written)
 {
-    href h = get(r, K_REQUEST);
+    if (!written || !tt_mem_writable(written, sizeof *written)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (n && (!buf || !tt_mem_readable(buf, n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *written = 0;
+    href h = get(r);
     if (!h) return FALSE;
+    if (h->kind == K_FTP_FILE) {
+        pthread_mutex_lock(&h->mu);
+        if (h->data_fd < 0 || !h->data_write) {
+            pthread_mutex_unlock(&h->mu);
+            tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE);
+            return FALSE;
+        }
+        bool ok = !n || tcp_send_all(h->data_fd, buf, n);
+        pthread_mutex_unlock(&h->mu);
+        if (!ok) { tt_set_last_error(ERROR_FTP_DROPPED); return FALSE; }
+        *written = n;
+        return TRUE;
+    }
+    if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
     if (!h->req || !h->req->started) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE); return FALSE; }
     tt_http_write(h->req, buf, n);
-    if (written) *written = n;
+    *written = n;
     return TRUE;
 }
 static BOOL end_request(void *r)
@@ -435,10 +856,40 @@ static WINAPI BOOL tt_HttpEndRequestA(HANDLE r, void *out, DWORD f, DWORD_PTR c)
 static bool ready(inet *h) { if (!h->req || !h->req->started) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE); return false; } return true; }
 static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
 {
-    href h = get(r, K_REQUEST);
-    if (!h || !ready(h.get())) return FALSE;
-    if (!got) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!got || !tt_mem_writable(got, sizeof *got)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (n && (!buf || !tt_mem_writable(buf, n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *got = 0;
+    href h = get(r);
+    if (!h) return FALSE;
+    if (h->kind == K_FTP_FILE || h->kind == K_GOPHER_FILE) {
+        pthread_mutex_lock(&h->mu);
+        if (h->data_write) {
+            pthread_mutex_unlock(&h->mu);
+            tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE);
+            return FALSE;
+        }
+        if (h->data_eof || h->data_fd < 0 || n == 0) {
+            pthread_mutex_unlock(&h->mu);
+            return TRUE;
+        }
+        ssize_t k;
+        do { k = recv(h->data_fd, buf, n, 0); } while (k < 0 && errno == EINTR);
+        if (k < 0) {
+            pthread_mutex_unlock(&h->mu);
+            tt_set_last_error(h->kind == K_FTP_FILE ? ERROR_FTP_DROPPED : ERROR_GOPHER_DATA_ERROR);
+            return FALSE;
+        }
+        if (k == 0) {
+            h->data_eof = true;
+            ftp_close_data_locked(h.get());
+        } else {
+            *got = (DWORD)k;
+        }
+        pthread_mutex_unlock(&h->mu);
+        return TRUE;
+    }
+    if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
+    if (!ready(h.get())) return FALSE;
     if (h->async && n && tt_http_avail(h->req, false)) { long k = tt_http_read(h->req, buf, n, false); *got = k > 0 ? (DWORD)k : 0; return TRUE; }
     inet *hp = h.get();
     return run(hp, [hp, buf, n, got] {
@@ -450,9 +901,17 @@ static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
 }
 static BOOL read_ex(void *r, inet_buffers<char> *b, DWORD flags)
 {
-    href h = get(r, K_REQUEST);
-    if (!h || !ready(h.get())) return FALSE;
-    if (!b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!b || !tt_mem_writable(b, sizeof *b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    href h = get(r);
+    if (!h) return FALSE;
+    if (h->kind == K_FTP_FILE || h->kind == K_GOPHER_FILE) {
+        DWORD got = 0;
+        BOOL ok = tt_InternetReadFile(r, b->lpvBuffer, b->dwBufferLength, &got);
+        if (ok) b->dwBufferLength = got;
+        return ok;
+    }
+    if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
+    if (!ready(h.get())) return FALSE;
     DWORD n = b->dwBufferLength;
     if ((flags & 8 /* IRF_NO_WAIT */) || (h->async && tt_http_avail(h->req, false))) {
         size_t k = tt_http_avail(h->req, false);
@@ -473,8 +932,31 @@ static WINAPI BOOL tt_InternetReadFileExW(HANDLE r, inet_buffers<char> *b, DWORD
 static WINAPI BOOL tt_InternetQueryDataAvailable(HANDLE r, DWORD *avail, DWORD flags, DWORD_PTR ctx)
 {
     (void)flags; (void)ctx;
-    href h = get(r, K_REQUEST);
-    if (!h || !ready(h.get())) return FALSE;
+    if (avail && !tt_mem_writable(avail, sizeof *avail)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    href h = get(r);
+    if (!h) return FALSE;
+    if (h->kind == K_FTP_FILE || h->kind == K_GOPHER_FILE) {
+        pthread_mutex_lock(&h->mu);
+        if (h->data_eof || h->data_fd < 0) {
+            if (avail) *avail = 0;
+            pthread_mutex_unlock(&h->mu);
+            return TRUE;
+        }
+        char peek[1024];
+        ssize_t k;
+        do { k = recv(h->data_fd, peek, sizeof peek, MSG_PEEK); } while (k < 0 && errno == EINTR);
+        if (k <= 0) {
+            if (k == 0) { h->data_eof = true; ftp_close_data_locked(h.get()); }
+            if (avail) *avail = 0;
+            pthread_mutex_unlock(&h->mu);
+            return k == 0 ? TRUE : FALSE;
+        }
+        if (avail) *avail = (DWORD)k;
+        pthread_mutex_unlock(&h->mu);
+        return TRUE;
+    }
+    if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
+    if (!ready(h.get())) return FALSE;
     size_t k = tt_http_avail(h->req, false);
     if (k || tt_http_is_done(h->req)) { if (avail) *avail = (DWORD)(k > 0xFFFFFFFFu ? 0xFFFFFFFFu : k); return TRUE; }
     if (!h->async) { k = tt_http_avail(h->req, true); if (avail) *avail = (DWORD)k; return TRUE; }
@@ -603,7 +1085,16 @@ template <class C> static BOOL query_option(void *hh, DWORD opt, void *buf, DWOR
     href h = get(hh);
     if (!h) return FALSE;
     switch (opt) {
-    case 9: return dword(h->kind == K_SESSION ? 1 : h->kind == K_CONNECT ? 4 : 13);   /* HANDLE_TYPE: INTERNET, CONNECT_HTTP, HTTP_REQUEST */
+    case 9: {
+        DWORD ht = 13; /* INTERNET_HANDLE_TYPE_HTTP_REQUEST */
+        if (h->kind == K_SESSION) ht = 1;
+        else if (h->kind == K_CONNECT) ht = (h->service == 1) ? 2 : (h->service == 2) ? 3 : 4;
+        else if (h->kind == K_FTP_FIND) ht = 5;
+        else if (h->kind == K_FTP_FILE) ht = 7;
+        else if (h->kind == K_GOPHER_FIND) ht = 9;
+        else if (h->kind == K_GOPHER_FILE) ht = 11;
+        return dword(ht);
+    }
     case 2: return dword((DWORD)h->connect_ms);
     case 5: case 6: return dword((DWORD)h->recv_ms);
     case 23: return dword(0);   /* REQUEST_FLAGS */
@@ -658,6 +1149,13 @@ static WINAPI BOOL tt_InternetCloseHandle(HANDLE hh)
     if (!h) return FALSE;
     if (h->req) tt_http_cancel(h->req);
     pthread_mutex_lock(&h->mu);
+    if (h->data_fd >= 0) ftp_close_data_locked(h);
+    if (h->ftp_ctrl >= 0) {
+        const char q[] = "QUIT\r\n";
+        (void)send(h->ftp_ctrl, q, sizeof q - 1, MSG_NOSIGNAL | MSG_DONTWAIT);
+        close(h->ftp_ctrl);
+        h->ftp_ctrl = -1;
+    }
     h->closing_worker = true;
     tt_http_worker *w = h->worker;
     h->worker = nullptr;
@@ -845,8 +1343,34 @@ static WINAPI BOOL tt_InternetGetCookieExW(const WCHAR *u, const WCHAR *n, WCHAR
 static WINAPI BOOL tt_InternetGetCookieExA(const char *u, const char *n, char *d, DWORD *len, DWORD f, void *r) { (void)f; (void)r; return get_cookie(a8(u), a8(n), d, len); }
 
 /* ---- small things ---- */
-static WINAPI BOOL tt_InternetGetLastResponseInfoW(DWORD *err, WCHAR *buf, DWORD *len) { if (err) *err = 0; if (buf && len && *len) buf[0] = 0; if (len) *len = 0; return TRUE; }
-static WINAPI BOOL tt_InternetGetLastResponseInfoA(DWORD *err, char *buf, DWORD *len) { if (err) *err = 0; if (buf && len && *len) buf[0] = 0; if (len) *len = 0; return TRUE; }
+template <class C> static BOOL get_last_resp_impl(DWORD *err, C *buf, DWORD *len)
+{
+    if (!len || !tt_mem_writable(len, sizeof *len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (err && !tt_mem_writable(err, sizeof *err)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    LastRespState r = get_last_resp();
+    if (err) *err = r.err;
+    if constexpr (std::is_same_v<C, char>) {
+        std::string a = ua8(r.text);
+        size_t need = a.size() + 1;
+        if (!buf || *len < need) { *len = (DWORD)need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!tt_mem_writable(buf, need)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!a.empty()) memcpy(buf, a.data(), a.size());
+        buf[a.size()] = 0;
+        *len = (DWORD)a.size();
+        return TRUE;
+    } else {
+        std::vector<WCHAR> w = utf8_to_w(r.text);
+        size_t need = w.size() + 1;
+        if (!buf || *len < need) { *len = (DWORD)need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!tt_mem_writable(buf, need * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!w.empty()) memcpy(buf, w.data(), w.size() * sizeof(WCHAR));
+        buf[w.size()] = 0;
+        *len = (DWORD)w.size();
+        return TRUE;
+    }
+}
+static WINAPI BOOL tt_InternetGetLastResponseInfoW(DWORD *err, WCHAR *buf, DWORD *len) { return get_last_resp_impl<WCHAR>(err, buf, len); }
+static WINAPI BOOL tt_InternetGetLastResponseInfoA(DWORD *err, char *buf, DWORD *len) { return get_last_resp_impl<char>(err, buf, len); }
 /* InternetErrorDlg: the dialog for an error of a request. Certificate errors and the redirect/POST security
  * warnings ask the user (a message box); a "yes" with FLAGS_ERROR_UI_FLAGS_CHANGE_OPTIONS lets the request ignore
  * that certificate problem when it is resent. FLAGS_ERROR_UI_FLAGS_NO_UI answers without asking, as Windows does.
@@ -907,9 +1431,11 @@ static WINAPI DWORD tt_InternetErrorDlg(HANDLE w, HANDLE r, DWORD e, DWORD f, vo
 }
 static WINAPI BOOL tt_InternetTimeFromSystemTimeA(const tt_systemtime *st, DWORD rfc, char *out, DWORD n)
 { (void)rfc; char b[64]; if (!st || !out || n < 30) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } tt_http_format_date(st, b); snprintf(out, n, "%s", b); return TRUE; }
+static WINAPI BOOL tt_InternetTimeFromSystemTime(const tt_systemtime *st, DWORD rfc, char *out, DWORD n) { return tt_InternetTimeFromSystemTimeA(st, rfc, out, n); }
 static WINAPI BOOL tt_InternetTimeFromSystemTimeW(const tt_systemtime *st, DWORD rfc, WCHAR *out, DWORD n)
 { (void)rfc; char b[64]; if (!st || !out || n < 60) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } tt_http_format_date(st, b); size_t i = 0; for (; b[i] && (i + 1) * 2 < n; i++) out[i] = (WCHAR)b[i]; out[i] = 0; return TRUE; }
 static WINAPI BOOL tt_InternetTimeToSystemTimeA(const char *s, tt_systemtime *st, DWORD r) { (void)r; if (!s || !st || !tt_http_parse_date(s, st)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return TRUE; }
+static WINAPI BOOL tt_InternetTimeToSystemTime(const char *s, tt_systemtime *st, DWORD r) { return tt_InternetTimeToSystemTimeA(s, st, r); }
 static WINAPI BOOL tt_InternetTimeToSystemTimeW(const WCHAR *s, tt_systemtime *st, DWORD r) { (void)r; return tt_InternetTimeToSystemTimeA(u8(s).c_str(), st, 0); }
 static WINAPI BOOL tt_InternetCanonicalizeUrlA(const char *in, char *out, DWORD *len, DWORD f)
 {
@@ -930,6 +1456,1411 @@ static WINAPI BOOL tt_InternetCanonicalizeUrlW(const WCHAR *in, WCHAR *out, DWOR
     out[wl] = 0;
     *len = (DWORD)wl;
     return TRUE;
+}
+
+/* ---- Auth, URL combine, Per-Site Cookies, Dial, Privacy & Request Locks ---- */
+static WINAPI BOOL tt_CreateMD5SSOHash(WCHAR *challenge, WCHAR *realm, WCHAR *target, BYTE *hex_hash)
+{
+    if (!challenge || !hex_hash || !tt_mem_writable(hex_hash, 33)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    size_t clen = 0;
+    if (!tt_safe_wcsnlen(challenge, 32768, &clen)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::string input = u8(challenge, (int)clen);
+    if (target) {
+        size_t tlen = 0;
+        if (!tt_safe_wcsnlen(target, 4096, &tlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        input += u8(target, (int)tlen);
+    } else if (realm) {
+        size_t rlen = 0;
+        if (!tt_safe_wcsnlen(realm, 4096, &rlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        input += u8(realm, (int)rlen);
+    }
+    unsigned char digest[16] = {};
+    unsigned int dlen = 0;
+    if (!EVP_Digest(input.data(), input.size(), digest, &dlen, EVP_md5(), nullptr) || dlen != 16) {
+        tt_set_last_error(ERROR_INTERNET_INTERNAL_ERROR);
+        return FALSE;
+    }
+    static const char hx[] = "0123456789abcdef";
+    for (int i = 0; i < 16; i++) {
+        hex_hash[i * 2] = (BYTE)hx[(digest[i] >> 4) & 0xF];
+        hex_hash[i * 2 + 1] = (BYTE)hx[digest[i] & 0xF];
+    }
+    hex_hash[32] = 0;
+    return TRUE;
+}
+
+static std::string win_or_host_env(const char *name)
+{
+    if (char *v = tt_env_get(name)) {
+        std::string r = v;
+        free(v);
+        if (!r.empty()) return r;
+    }
+    const char *e = getenv(name);
+    return (e && *e) ? std::string(e) : std::string();
+}
+
+static WINAPI BOOL tt_DetectAutoProxyUrl(char *url_out, DWORD url_len, DWORD detect_flags)
+{
+    (void)detect_flags;
+    if (!url_out || url_len == 0 || !tt_mem_writable(url_out, url_len)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::string env = win_or_host_env("TITANIA_WPAD_URL");
+    if (env.empty()) env = win_or_host_env("WPAD_URL");
+    if (env.empty()) env = win_or_host_env("AUTO_PROXY_URL");
+    if (env.empty()) {
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    size_t n = env.size();
+    if (n + 1 > url_len) {
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    memcpy(url_out, env.c_str(), n + 1);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_InternetInitializeAutoProxyDll(DWORD reserved)
+{
+    if (reserved != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_InternetCombineUrlW(const WCHAR *base, const WCHAR *rel, WCHAR *out, DWORD *len, DWORD flags)
+{
+    if (!base || !rel || !len || !tt_mem_writable(len, sizeof *len)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    typedef LONG (WINAPI *url_combine_w_t)(const WCHAR *, const WCHAR *, WCHAR *, DWORD *, DWORD);
+    auto fn = (url_combine_w_t)tt_builtin_lookup("shlwapi", "UrlCombineW");
+    if (!fn) { tt_set_last_error(ERROR_INTERNET_INTERNAL_ERROR); return FALSE; }
+    LONG hr = fn(base, rel, out, len, flags ^ 0x20000000u /* ICU_NO_ENCODE */);
+    if (hr == (LONG)0x80004003u /* E_POINTER */) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (hr != 0) { tt_set_last_error(ERROR_INTERNET_INVALID_URL); return FALSE; }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_InternetCombineUrlA(const char *base, const char *rel, char *out, DWORD *len, DWORD flags)
+{
+    if (!base || !rel || !len || !tt_mem_writable(len, sizeof *len)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    typedef LONG (WINAPI *url_combine_a_t)(const char *, const char *, char *, DWORD *, DWORD);
+    auto fn = (url_combine_a_t)tt_builtin_lookup("shlwapi", "UrlCombineA");
+    if (!fn) { tt_set_last_error(ERROR_INTERNET_INTERNAL_ERROR); return FALSE; }
+    LONG hr = fn(base, rel, out, len, flags ^ 0x20000000u /* ICU_NO_ENCODE */);
+    if (hr == (LONG)0x80004003u /* E_POINTER */) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (hr != 0) { tt_set_last_error(ERROR_INTERNET_INVALID_URL); return FALSE; }
+    return TRUE;
+}
+
+namespace {
+pthread_mutex_t g_persite_mu = PTHREAD_MUTEX_INITIALIZER;
+std::map<std::string, DWORD> *g_persite_cookies = nullptr;
+
+std::string norm_site_host(const std::string &in)
+{
+    std::string s = in;
+    while (!s.empty() && isspace((unsigned char)s.front())) s.erase(s.begin());
+    while (!s.empty() && isspace((unsigned char)s.back())) s.pop_back();
+    for (char &c : s) c = (char)tolower((unsigned char)c);
+    return s;
+}
+
+pthread_mutex_t g_dial_mu = PTHREAD_MUTEX_INITIALIZER;
+std::map<std::string, DWORD> *g_dial_states = nullptr;
+std::set<DWORD_PTR> *g_dial_conns = nullptr;
+DWORD_PTR g_dial_next = 0x100;
+
+pthread_mutex_t g_reqlock_mu = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<uintptr_t, inet *> *g_req_locks = nullptr;
+uintptr_t g_reqlock_next = 0x50000;
+
+pthread_mutex_t g_priv_mu = PTHREAD_MUTEX_INITIALIZER;
+struct PrivacyPref { DWORD tmpl = 0; std::string custom; };
+std::map<uint64_t, PrivacyPref> *g_priv_prefs = nullptr;
+} // namespace
+
+static WINAPI BOOL tt_InternetClearAllPerSiteCookieDecisions(void)
+{
+    pthread_mutex_lock(&g_persite_mu);
+    if (g_persite_cookies) g_persite_cookies->clear();
+    pthread_mutex_unlock(&g_persite_mu);
+    return TRUE;
+}
+
+static BOOL set_persite_decision(const std::string &host, DWORD decision)
+{
+    std::string k = norm_site_host(host);
+    if (k.empty() || decision > 5u /* COOKIE_STATE_MAX */) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    pthread_mutex_lock(&g_persite_mu);
+    if (!g_persite_cookies) g_persite_cookies = new std::map<std::string, DWORD>();
+    if (decision == 0 /* COOKIE_STATE_UNKNOWN */) g_persite_cookies->erase(k);
+    else (*g_persite_cookies)[k] = decision;
+    pthread_mutex_unlock(&g_persite_mu);
+    return TRUE;
+}
+static WINAPI BOOL tt_InternetSetPerSiteCookieDecisionA(const char *host, DWORD decision)
+{
+    size_t n = 0;
+    if (!host || !tt_safe_strnlen(host, 1, 2048, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return set_persite_decision(a8(host, (int)n), decision);
+}
+static WINAPI BOOL tt_InternetSetPerSiteCookieDecisionW(const WCHAR *host, DWORD decision)
+{
+    size_t n = 0;
+    if (!host || !tt_safe_wcsnlen(host, 2048, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return set_persite_decision(u8(host, (int)n), decision);
+}
+
+static BOOL get_persite_decision(const std::string &host, ULONG *res)
+{
+    std::string k = norm_site_host(host);
+    if (k.empty() || !res || !tt_mem_writable(res, sizeof *res)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    DWORD val = 0 /* COOKIE_STATE_UNKNOWN */;
+    bool found = false;
+    pthread_mutex_lock(&g_persite_mu);
+    if (g_persite_cookies) {
+        auto it = g_persite_cookies->find(k);
+        if (it != g_persite_cookies->end()) { val = it->second; found = true; }
+    }
+    pthread_mutex_unlock(&g_persite_mu);
+    *res = val;
+    if (!found) { tt_set_last_error(ERROR_NO_MORE_ITEMS); return FALSE; }
+    return TRUE;
+}
+static WINAPI BOOL tt_InternetGetPerSiteCookieDecisionA(const char *host, ULONG *res)
+{
+    size_t n = 0;
+    if (!host || !tt_safe_strnlen(host, 1, 2048, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return get_persite_decision(a8(host, (int)n), res);
+}
+static WINAPI BOOL tt_InternetGetPerSiteCookieDecisionW(const WCHAR *host, ULONG *res)
+{
+    size_t n = 0;
+    if (!host || !tt_safe_wcsnlen(host, 2048, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return get_persite_decision(u8(host, (int)n), res);
+}
+
+template <class C> static BOOL enum_persite_decision(C *site_out, ULONG *size_inout, ULONG *decision_out, ULONG idx)
+{
+    if (!size_inout || !tt_mem_writable(size_inout, sizeof *size_inout) ||
+        !decision_out || !tt_mem_writable(decision_out, sizeof *decision_out)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::string name;
+    DWORD dec = 0;
+    bool found = false;
+    pthread_mutex_lock(&g_persite_mu);
+    if (g_persite_cookies && idx < g_persite_cookies->size()) {
+        auto it = g_persite_cookies->begin();
+        std::advance(it, idx);
+        name = it->first;
+        dec = it->second;
+        found = true;
+    }
+    pthread_mutex_unlock(&g_persite_mu);
+    if (!found) { tt_set_last_error(ERROR_NO_MORE_ITEMS); return FALSE; }
+    *decision_out = dec;
+    if constexpr (std::is_same_v<C, char>) {
+        std::string a = ua8(name);
+        size_t need = a.size() + 1;
+        if (!site_out || *size_inout < need) { *size_inout = (ULONG)need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!tt_mem_writable(site_out, need)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        memcpy(site_out, a.c_str(), need);
+        *size_inout = (ULONG)need;
+        return TRUE;
+    } else {
+        std::vector<WCHAR> w = utf8_to_w(name);
+        size_t need = w.size() + 1;
+        if (!site_out || *size_inout < need) { *size_inout = (ULONG)need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!tt_mem_writable(site_out, need * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!w.empty()) memcpy(site_out, w.data(), w.size() * sizeof(WCHAR));
+        site_out[w.size()] = 0;
+        *size_inout = (ULONG)need;
+        return TRUE;
+    }
+}
+static WINAPI BOOL tt_InternetEnumPerSiteCookieDecisionA(char *site, ULONG *sz, ULONG *dec, ULONG idx) { return enum_persite_decision<char>(site, sz, dec, idx); }
+static WINAPI BOOL tt_InternetEnumPerSiteCookieDecisionW(WCHAR *site, ULONG *sz, ULONG *dec, ULONG idx) { return enum_persite_decision<WCHAR>(site, sz, dec, idx); }
+
+static DWORD confirm_zone_crossing(const std::string &prev, const std::string &next, BOOL post)
+{
+    (void)post;
+    if (prev.empty() || next.empty()) return ERROR_INVALID_PARAMETER;
+    return 0; /* ERROR_SUCCESS */
+}
+static WINAPI DWORD tt_InternetConfirmZoneCrossingA(HANDLE hwnd, char *prev, char *next, BOOL post)
+{
+    (void)hwnd;
+    size_t n1 = 0, n2 = 0;
+    if (!prev || !next || !tt_safe_strnlen(prev, 1, 8192, &n1) || !tt_safe_strnlen(next, 1, 8192, &n2)) return ERROR_INVALID_PARAMETER;
+    return confirm_zone_crossing(a8(prev, (int)n1), a8(next, (int)n2), post);
+}
+static WINAPI DWORD tt_InternetConfirmZoneCrossing(HANDLE hwnd, char *prev, char *next, BOOL post) { return tt_InternetConfirmZoneCrossingA(hwnd, prev, next, post); }
+static WINAPI DWORD tt_InternetConfirmZoneCrossingW(HANDLE hwnd, WCHAR *prev, WCHAR *next, BOOL post)
+{
+    (void)hwnd;
+    size_t n1 = 0, n2 = 0;
+    if (!prev || !next || !tt_safe_wcsnlen(prev, 8192, &n1) || !tt_safe_wcsnlen(next, 8192, &n2)) return ERROR_INVALID_PARAMETER;
+    return confirm_zone_crossing(u8(prev, (int)n1), u8(next, (int)n2), post);
+}
+
+static WINAPI BOOL tt_InternetAutodial(DWORD flags, HANDLE hwnd)
+{
+    (void)flags; (void)hwnd;
+    if (host_online()) return TRUE;
+    tt_set_last_error(ERROR_INTERNET_CANNOT_CONNECT);
+    return FALSE;
+}
+static WINAPI BOOL tt_InternetAutodialHangup(DWORD reserved)
+{
+    if (reserved != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return TRUE;
+}
+static DWORD internet_dial_impl(HANDLE hwnd, const std::string &conn, DWORD flags, DWORD_PTR *out_conn, DWORD reserved)
+{
+    (void)hwnd; (void)conn; (void)flags;
+    if (reserved != 0 || !out_conn || !tt_mem_writable(out_conn, sizeof *out_conn)) return ERROR_INVALID_PARAMETER;
+    if (!host_online()) { *out_conn = 0; return ERROR_INTERNET_CANNOT_CONNECT; }
+    pthread_mutex_lock(&g_dial_mu);
+    if (!g_dial_conns) g_dial_conns = new std::set<DWORD_PTR>();
+    DWORD_PTR id = ++g_dial_next;
+    g_dial_conns->insert(id);
+    pthread_mutex_unlock(&g_dial_mu);
+    *out_conn = id;
+    return 0;
+}
+static WINAPI DWORD tt_InternetDialA(HANDLE hwnd, char *conn, DWORD flags, DWORD_PTR *out_conn, DWORD reserved)
+{
+    return internet_dial_impl(hwnd, conn ? a8(conn) : "", flags, out_conn, reserved);
+}
+static WINAPI DWORD tt_InternetDial(HANDLE hwnd, char *conn, DWORD flags, DWORD_PTR *out_conn, DWORD reserved)
+{
+    return tt_InternetDialA(hwnd, conn, flags, out_conn, reserved);
+}
+static WINAPI DWORD tt_InternetDialW(HANDLE hwnd, WCHAR *conn, DWORD flags, DWORD_PTR *out_conn, DWORD reserved)
+{
+    return internet_dial_impl(hwnd, conn ? u8(conn) : "", flags, out_conn, reserved);
+}
+static WINAPI DWORD tt_InternetHangUp(DWORD_PTR conn, DWORD reserved)
+{
+    if (reserved != 0 || conn == 0) return ERROR_INVALID_PARAMETER;
+    pthread_mutex_lock(&g_dial_mu);
+    bool had = g_dial_conns && g_dial_conns->erase(conn) > 0;
+    pthread_mutex_unlock(&g_dial_mu);
+    return had ? 0u : (DWORD)ERROR_INVALID_PARAMETER;
+}
+static BOOL set_dial_state_impl(const std::string &name, DWORD state, DWORD reserved)
+{
+    if (name.empty() || reserved != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&g_dial_mu);
+    if (!g_dial_states) g_dial_states = new std::map<std::string, DWORD>();
+    (*g_dial_states)[name] = state;
+    pthread_mutex_unlock(&g_dial_mu);
+    return TRUE;
+}
+static WINAPI BOOL tt_InternetSetDialStateA(const char *conn, DWORD state, DWORD reserved)
+{
+    size_t n = 0;
+    if (!conn || !tt_safe_strnlen(conn, 1, 512, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return set_dial_state_impl(a8(conn, (int)n), state, reserved);
+}
+static WINAPI BOOL tt_InternetSetDialState(const char *conn, DWORD state, DWORD reserved) { return tt_InternetSetDialStateA(conn, state, reserved); }
+static WINAPI BOOL tt_InternetSetDialStateW(const WCHAR *conn, DWORD state, DWORD reserved)
+{
+    size_t n = 0;
+    if (!conn || !tt_safe_wcsnlen(conn, 512, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return set_dial_state_impl(u8(conn, (int)n), state, reserved);
+}
+static WINAPI BOOL tt_InternetGoOnlineA(char *url, HANDLE hwnd, DWORD flags)
+{
+    (void)url; (void)hwnd; (void)flags;
+    if (host_online()) return TRUE;
+    tt_set_last_error(ERROR_INTERNET_CANNOT_CONNECT);
+    return FALSE;
+}
+static WINAPI BOOL tt_InternetGoOnline(char *url, HANDLE hwnd, DWORD flags) { return tt_InternetGoOnlineA(url, hwnd, flags); }
+static WINAPI BOOL tt_InternetGoOnlineW(WCHAR *url, HANDLE hwnd, DWORD flags) { (void)url; return tt_InternetGoOnlineA(nullptr, hwnd, flags); }
+
+static WINAPI BOOL tt_InternetLockRequestFile(HANDLE hreq, HANDLE *out_lock)
+{
+    if (!out_lock || !tt_mem_writable(out_lock, sizeof *out_lock)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    href h = get(hreq);
+    if (!h) return FALSE;
+    if (h->kind != K_REQUEST && h->kind != K_FTP_FILE && h->kind != K_GOPHER_FILE) {
+        tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
+        return FALSE;
+    }
+    h->req_locks.fetch_add(1, std::memory_order_relaxed);
+    ref(h.get());
+    pthread_mutex_lock(&g_reqlock_mu);
+    if (!g_req_locks) g_req_locks = new std::unordered_map<uintptr_t, inet *>();
+    uintptr_t lid = ++g_reqlock_next;
+    (*g_req_locks)[lid] = h.get();
+    pthread_mutex_unlock(&g_reqlock_mu);
+    *out_lock = (HANDLE)lid;
+    return TRUE;
+}
+static WINAPI BOOL tt_InternetUnlockRequestFile(HANDLE lock_h)
+{
+    inet *h = nullptr;
+    pthread_mutex_lock(&g_reqlock_mu);
+    if (g_req_locks) {
+        auto it = g_req_locks->find((uintptr_t)lock_h);
+        if (it != g_req_locks->end()) {
+            h = it->second;
+            g_req_locks->erase(it);
+        }
+    }
+    pthread_mutex_unlock(&g_reqlock_mu);
+    if (!h) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    h->req_locks.fetch_sub(1, std::memory_order_relaxed);
+    unref(h);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_InternetShowSecurityInfoByURLA(char *url, HANDLE hwnd)
+{
+    (void)hwnd;
+    size_t n = 0;
+    if (!url || !tt_safe_strnlen(url, 1, 8192, &n) || n == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return TRUE;
+}
+static WINAPI BOOL tt_InternetShowSecurityInfoByURL(char *url, HANDLE hwnd) { return tt_InternetShowSecurityInfoByURLA(url, hwnd); }
+static WINAPI BOOL tt_InternetShowSecurityInfoByURLW(WCHAR *url, HANDLE hwnd)
+{
+    (void)hwnd;
+    size_t n = 0;
+    if (!url || !tt_safe_wcsnlen(url, 8192, &n) || n == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return TRUE;
+}
+
+static BOOL get_sec_info_by_url(const std::string &url, void **cert_chain, DWORD *sec_flags)
+{
+    if (url.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (cert_chain) {
+        if (!tt_mem_writable(cert_chain, sizeof *cert_chain)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        *cert_chain = nullptr;
+    }
+    if (sec_flags) {
+        if (!tt_mem_writable(sec_flags, sizeof *sec_flags)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        bool https = url.size() >= 8 && !strncasecmp(url.c_str(), "https://", 8);
+        *sec_flags = https ? (1u /* SECURITY_FLAG_SECURE */ | 0x20000000u /* STRENGTH_STRONG */) : 0u;
+    }
+    return TRUE;
+}
+static WINAPI BOOL tt_InternetGetSecurityInfoByURLA(char *url, void **cert_chain, DWORD *sec_flags)
+{
+    size_t n = 0;
+    if (!url || !tt_safe_strnlen(url, 1, 8192, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return get_sec_info_by_url(a8(url, (int)n), cert_chain, sec_flags);
+}
+static WINAPI BOOL tt_InternetGetSecurityInfoByURL(char *url, void **cert_chain, DWORD *sec_flags) { return tt_InternetGetSecurityInfoByURLA(url, cert_chain, sec_flags); }
+static WINAPI BOOL tt_InternetGetSecurityInfoByURLW(const WCHAR *url, void **cert_chain, DWORD *sec_flags)
+{
+    size_t n = 0;
+    if (!url || !tt_safe_wcsnlen(url, 8192, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return get_sec_info_by_url(u8(url, (int)n), cert_chain, sec_flags);
+}
+
+static WINAPI BOOL tt_IsHostInProxyBypassList(int scheme, const char *host, DWORD host_len)
+{
+    (void)scheme;
+    if (!host) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    size_t n = 0;
+    if (host_len) {
+        if (!tt_mem_readable(host, host_len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        n = host_len;
+    } else if (!tt_safe_strnlen(host, 1, 2048, &n)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::string h(host, n);
+    for (char &c : h) c = (char)tolower((unsigned char)c);
+    if (h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]") return TRUE;
+    std::string np_s = win_or_host_env("no_proxy");
+    if (np_s.empty()) np_s = win_or_host_env("NO_PROXY");
+    if (np_s.empty()) return FALSE;
+    const char *p = np_s.c_str();
+    while (*p) {
+        while (*p == ',' || *p == ';' || *p == ' ') p++;
+        const char *e = p;
+        while (*e && *e != ',' && *e != ';' && *e != ' ') e++;
+        if (e > p) {
+            std::string entry(p, (size_t)(e - p));
+            for (char &c : entry) c = (char)tolower((unsigned char)c);
+            if (entry == "*" || entry == h) return TRUE;
+            if (entry[0] == '.' && h.size() >= entry.size() && h.compare(h.size() - entry.size(), entry.size(), entry) == 0) return TRUE;
+            if (entry[0] != '.' && h.size() > entry.size() && h[h.size() - entry.size() - 1] == '.' &&
+                h.compare(h.size() - entry.size(), entry.size(), entry) == 0) return TRUE;
+        }
+        p = e;
+    }
+    return FALSE;
+}
+
+static WINAPI DWORD tt_PrivacySetZonePreferenceW(DWORD zone, DWORD type, DWORD tmpl, const WCHAR *pref)
+{
+    uint64_t key = ((uint64_t)zone << 32) | (uint64_t)type;
+    std::string custom;
+    if (pref) {
+        size_t n = 0;
+        if (!tt_safe_wcsnlen(pref, 4096, &n)) return ERROR_INVALID_PARAMETER;
+        custom = u8(pref, (int)n);
+    }
+    pthread_mutex_lock(&g_priv_mu);
+    if (!g_priv_prefs) g_priv_prefs = new std::map<uint64_t, PrivacyPref>();
+    (*g_priv_prefs)[key] = { tmpl, std::move(custom) };
+    pthread_mutex_unlock(&g_priv_mu);
+    return 0;
+}
+
+static WINAPI DWORD tt_PrivacyGetZonePreferenceW(DWORD zone, DWORD type, DWORD *tmpl, WCHAR *buf, DWORD *buflen)
+{
+    if (tmpl && !tt_mem_writable(tmpl, sizeof *tmpl)) return ERROR_INVALID_PARAMETER;
+    if (buflen && !tt_mem_writable(buflen, sizeof *buflen)) return ERROR_INVALID_PARAMETER;
+    uint64_t key = ((uint64_t)zone << 32) | (uint64_t)type;
+    PrivacyPref p;
+    p.tmpl = 2 /* PRIVACY_TEMPLATE_MEDIUM */;
+    pthread_mutex_lock(&g_priv_mu);
+    if (g_priv_prefs) {
+        auto it = g_priv_prefs->find(key);
+        if (it != g_priv_prefs->end()) p = it->second;
+    }
+    pthread_mutex_unlock(&g_priv_mu);
+    if (tmpl) *tmpl = p.tmpl;
+    if (buflen) {
+        std::vector<WCHAR> w = utf8_to_w(p.custom);
+        size_t need = w.size() + 1;
+        if (!buf || *buflen < need) { *buflen = (DWORD)need; return ERROR_MORE_DATA; }
+        if (!tt_mem_writable(buf, need * sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
+        if (!w.empty()) memcpy(buf, w.data(), w.size() * sizeof(WCHAR));
+        buf[w.size()] = 0;
+        *buflen = (DWORD)need;
+    }
+    return 0;
+}
+
+static WINAPI BOOL tt_ResumeSuspendedDownload(HANDLE hreq, DWORD err)
+{
+    (void)err;
+    href h = get(hreq, K_REQUEST);
+    if (!h) return FALSE;
+    return TRUE;
+}
+static WINAPI BOOL tt_InternetQueryFortezzaStatus(DWORD *status, DWORD_PTR reserved)
+{
+    (void)reserved;
+    if (status) {
+        if (!tt_mem_writable(status, sizeof *status)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        *status = 0;
+    }
+    return TRUE;
+}
+static WINAPI DWORD tt_ShowClientAuthCerts(HANDLE parent) { (void)parent; return 0; }
+static WINAPI BOOL tt_ShowX509EncodedCertificate(HANDLE parent, const BYTE *cert, DWORD len)
+{
+    (void)parent;
+    if (!cert || !len || !tt_mem_readable(cert, len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return TRUE;
+}
+static WINAPI DWORD tt_ParseX509EncodedCertificateForListBoxEntry(const BYTE *cert, DWORD len, char *out, DWORD *out_len)
+{
+    if (!cert || !len || !out_len || !tt_mem_readable(cert, len) || !tt_mem_writable(out_len, sizeof *out_len))
+        return ERROR_INVALID_PARAMETER;
+    const char *label = "X.509 Certificate";
+    DWORD need = (DWORD)strlen(label) + 1;
+    if (!out || *out_len < need) { *out_len = need; return ERROR_INSUFFICIENT_BUFFER; }
+    if (!tt_mem_writable(out, need)) return ERROR_INVALID_PARAMETER;
+    memcpy(out, label, need);
+    *out_len = need - 1;
+    return 0;
+}
+static WINAPI DWORD tt_DeleteIE3Cache(HANDLE hwnd, HANDLE hinst, char *cmd, int show) { (void)hwnd; (void)hinst; (void)cmd; (void)show; return 0; }
+static WINAPI DWORD tt_RunOnceUrlCache(HANDLE hwnd, HANDLE hinst, char *cmd, int show) { (void)hwnd; (void)hinst; (void)cmd; (void)show; return 0; }
+static WINAPI DWORD tt_RegisterUrlCacheNotification(HANDLE hwnd, UINT msg, DWORD gid, DWORD filter, DWORD reserved, DWORD reserved2)
+{
+    (void)hwnd; (void)msg; (void)gid; (void)filter; (void)reserved; (void)reserved2;
+    return 0;
+}
+
+/* ---- FTP APIs (RFC 959 over POSIX TCP sockets) ---- */
+namespace {
+struct Win32FindDataA {
+    DWORD dwFileAttributes;
+    WinFT ftCreationTime, ftLastAccessTime, ftLastWriteTime;
+    DWORD nFileSizeHigh, nFileSizeLow, dwReserved0, dwReserved1;
+    char cFileName[MAX_PATH];
+    char cAlternateFileName[14];
+};
+struct Win32FindDataW {
+    DWORD dwFileAttributes;
+    WinFT ftCreationTime, ftLastAccessTime, ftLastWriteTime;
+    DWORD nFileSizeHigh, nFileSizeLow, dwReserved0, dwReserved1;
+    WCHAR cFileName[MAX_PATH];
+    WCHAR cAlternateFileName[14];
+};
+static_assert(sizeof(Win32FindDataA) == 320, "WIN32_FIND_DATAA");
+static_assert(sizeof(Win32FindDataW) == 592, "WIN32_FIND_DATAW");
+
+constexpr size_t GOPHER_DISP_MAX = 128;
+constexpr size_t GOPHER_LOC_MAX  = 653;
+struct GopherFindDataA {
+    char DisplayString[GOPHER_DISP_MAX + 1];
+    DWORD GopherType;
+    DWORD SizeLow;
+    DWORD SizeHigh;
+    WinFT LastModificationTime;
+    char Locator[GOPHER_LOC_MAX + 1];
+};
+struct GopherFindDataW {
+    WCHAR DisplayString[GOPHER_DISP_MAX + 1];
+    DWORD GopherType;
+    DWORD SizeLow;
+    DWORD SizeHigh;
+    WinFT LastModificationTime;
+    WCHAR Locator[GOPHER_LOC_MAX + 1];
+};
+
+template <class C> void fill_ftp_find(const FtpFindItem &it, void *dst)
+{
+    if constexpr (std::is_same_v<C, char>) {
+        auto *fd = (Win32FindDataA *)dst;
+        memset(fd, 0, sizeof *fd);
+        fd->dwFileAttributes = it.attrs;
+        fd->ftLastWriteTime = it.mtime;
+        fd->nFileSizeLow = (DWORD)(it.size & 0xFFFFFFFFu);
+        fd->nFileSizeHigh = (DWORD)(it.size >> 32);
+        std::string a = ua8(it.name);
+        size_t n = std::min(a.size(), (size_t)MAX_PATH - 1);
+        if (n) memcpy(fd->cFileName, a.data(), n);
+        fd->cFileName[n] = 0;
+    } else {
+        auto *fd = (Win32FindDataW *)dst;
+        memset(fd, 0, sizeof *fd);
+        fd->dwFileAttributes = it.attrs;
+        fd->ftLastWriteTime = it.mtime;
+        fd->nFileSizeLow = (DWORD)(it.size & 0xFFFFFFFFu);
+        fd->nFileSizeHigh = (DWORD)(it.size >> 32);
+        std::vector<WCHAR> w = utf8_to_w(it.name);
+        size_t n = std::min(w.size(), (size_t)MAX_PATH - 1);
+        if (n) memcpy(fd->cFileName, w.data(), n * sizeof(WCHAR));
+        fd->cFileName[n] = 0;
+    }
+}
+
+template <class C> void fill_gopher_find(const GopherFindItem &it, void *dst)
+{
+    if constexpr (std::is_same_v<C, char>) {
+        auto *gd = (GopherFindDataA *)dst;
+        memset(gd, 0, sizeof *gd);
+        std::string d = ua8(it.display), l = ua8(it.locator);
+        size_t dn = std::min(d.size(), GOPHER_DISP_MAX);
+        if (dn) memcpy(gd->DisplayString, d.data(), dn);
+        gd->GopherType = it.gopher_type;
+        gd->SizeLow = (DWORD)(it.size & 0xFFFFFFFFu);
+        gd->SizeHigh = (DWORD)(it.size >> 32);
+        gd->LastModificationTime = it.mtime;
+        size_t ln = std::min(l.size(), GOPHER_LOC_MAX);
+        if (ln) memcpy(gd->Locator, l.data(), ln);
+    } else {
+        auto *gd = (GopherFindDataW *)dst;
+        memset(gd, 0, sizeof *gd);
+        std::vector<WCHAR> dw = utf8_to_w(it.display), lw = utf8_to_w(it.locator);
+        size_t dn = std::min(dw.size(), GOPHER_DISP_MAX);
+        if (dn) memcpy(gd->DisplayString, dw.data(), dn * sizeof(WCHAR));
+        gd->GopherType = it.gopher_type;
+        gd->SizeLow = (DWORD)(it.size & 0xFFFFFFFFu);
+        gd->SizeHigh = (DWORD)(it.size >> 32);
+        gd->LastModificationTime = it.mtime;
+        size_t ln = std::min(lw.size(), GOPHER_LOC_MAX);
+        if (ln) memcpy(gd->Locator, lw.data(), ln * sizeof(WCHAR));
+    }
+}
+
+href get_ftp_connect(HANDLE c)
+{
+    href ch = get(c, K_CONNECT);
+    if (!ch) return {};
+    if (ch->service != 1 /* INTERNET_SERVICE_FTP */) {
+        tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
+        return {};
+    }
+    return ch;
+}
+
+bool ftp_set_type(inet *ch, DWORD flags)
+{
+    bool ascii = (flags & 0x3u) == 1u; /* FTP_TRANSFER_TYPE_ASCII = 1, BINARY = 2 */
+    std::string rep;
+    int code = ftp_send_cmd(ch, ascii ? "TYPE A" : "TYPE I", rep);
+    return code >= 200 && code < 300;
+}
+
+BOOL ftp_simple_cmd(HANDLE c, const std::string &cmd)
+{
+    href ch = get_ftp_connect(c);
+    if (!ch) return FALSE;
+    pthread_mutex_lock(&ch->mu);
+    std::string rep;
+    int code = ftp_send_cmd(ch.get(), cmd, rep);
+    pthread_mutex_unlock(&ch->mu);
+    if (code >= 200 && code < 300) return TRUE;
+    if (code >= 0) { set_last_resp(ERROR_INTERNET_EXTENDED_ERROR, rep); tt_set_last_error(ERROR_INTERNET_EXTENDED_ERROR); }
+    return FALSE;
+}
+
+BOOL ftp_command_impl(HANDLE c, BOOL expect_resp, DWORD flags, const std::string &cmd, DWORD_PTR ctx, HANDLE *out_h)
+{
+    if (cmd.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (out_h) {
+        if (!tt_mem_writable(out_h, sizeof *out_h)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        *out_h = nullptr;
+    }
+    href ch = get_ftp_connect(c);
+    if (!ch) return FALSE;
+    pthread_mutex_lock(&ch->mu);
+    int data_fd = -1;
+    if (expect_resp) {
+        ftp_set_type(ch.get(), flags);
+        data_fd = ftp_open_pasv(ch.get());
+        if (data_fd < 0) { pthread_mutex_unlock(&ch->mu); return FALSE; }
+    }
+    std::string rep;
+    int code = ftp_send_cmd(ch.get(), cmd, rep);
+    pthread_mutex_unlock(&ch->mu);
+    if (expect_resp) {
+        if (code >= 100 && code < 300) {
+            href fh = create(K_FTP_FILE, ch.get(), ctx);
+            fh->data_fd = data_fd;
+            fh->data_write = false;
+            void *ret = publish(fh.get());
+            created(fh.get());
+            if (out_h) *out_h = ret;
+            else tt_InternetCloseHandle(ret);
+            return TRUE;
+        }
+        close(data_fd);
+        if (code >= 0) { set_last_resp(ERROR_INTERNET_EXTENDED_ERROR, rep); tt_set_last_error(ERROR_INTERNET_EXTENDED_ERROR); }
+        return FALSE;
+    }
+    if (code >= 200 && code < 300) return TRUE;
+    if (code >= 0) { set_last_resp(ERROR_INTERNET_EXTENDED_ERROR, rep); tt_set_last_error(ERROR_INTERNET_EXTENDED_ERROR); }
+    return FALSE;
+}
+
+template <class C> BOOL ftp_get_cwd_impl(HANDLE c, C *buf, DWORD *len)
+{
+    if (!len || !tt_mem_writable(len, sizeof *len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    href ch = get_ftp_connect(c);
+    if (!ch) return FALSE;
+    pthread_mutex_lock(&ch->mu);
+    std::string rep;
+    int code = ftp_send_cmd(ch.get(), "PWD", rep);
+    std::string cwd = ch->ftp_cwd;
+    if (code == 257) {
+        size_t q1 = rep.find('"');
+        size_t q2 = (q1 != std::string::npos) ? rep.find('"', q1 + 1) : std::string::npos;
+        if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1) {
+            cwd = rep.substr(q1 + 1, q2 - q1 - 1);
+            ch->ftp_cwd = cwd;
+        }
+    }
+    pthread_mutex_unlock(&ch->mu);
+    if (code != 257) {
+        if (code >= 0) { set_last_resp(ERROR_INTERNET_EXTENDED_ERROR, rep); tt_set_last_error(ERROR_INTERNET_EXTENDED_ERROR); }
+        return FALSE;
+    }
+    if constexpr (std::is_same_v<C, char>) {
+        std::string a = ua8(cwd);
+        size_t need = a.size() + 1;
+        if (!buf || *len < need) { *len = (DWORD)need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!tt_mem_writable(buf, need)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        memcpy(buf, a.c_str(), need);
+        *len = (DWORD)a.size();
+        return TRUE;
+    } else {
+        std::vector<WCHAR> w = utf8_to_w(cwd);
+        size_t need = w.size() + 1;
+        if (!buf || *len < need) { *len = (DWORD)need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!tt_mem_writable(buf, need * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!w.empty()) memcpy(buf, w.data(), w.size() * sizeof(WCHAR));
+        buf[w.size()] = 0;
+        *len = (DWORD)w.size();
+        return TRUE;
+    }
+}
+
+HANDLE ftp_open_file_impl(HANDLE c, const std::string &remote, DWORD access, DWORD flags, DWORD_PTR ctx)
+{
+    if (remote.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    bool is_read = (access & 0x80000000u /* GENERIC_READ */) != 0;
+    bool is_write = (access & 0x40000000u /* GENERIC_WRITE */) != 0;
+    if (is_read == is_write) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    href ch = get_ftp_connect(c);
+    if (!ch) return nullptr;
+    pthread_mutex_lock(&ch->mu);
+    ftp_set_type(ch.get(), flags);
+    uint64_t fsz = 0;
+    bool has_sz = false;
+    std::string rep;
+    if (is_read) {
+        if (ftp_send_cmd(ch.get(), "SIZE " + remote, rep) == 213 && rep.size() > 4) {
+            fsz = strtoull(rep.c_str() + 4, nullptr, 10);
+            has_sz = true;
+        }
+    }
+    int dfd = ftp_open_pasv(ch.get());
+    if (dfd < 0) { pthread_mutex_unlock(&ch->mu); return nullptr; }
+    int code = ftp_send_cmd(ch.get(), (is_read ? "RETR " : "STOR ") + remote, rep);
+    pthread_mutex_unlock(&ch->mu);
+    if (code < 100 || code >= 300) {
+        close(dfd);
+        if (code >= 0) { set_last_resp(ERROR_INTERNET_EXTENDED_ERROR, rep); tt_set_last_error(ERROR_INTERNET_EXTENDED_ERROR); }
+        return nullptr;
+    }
+    href fh = create(K_FTP_FILE, ch.get(), ctx);
+    fh->data_fd = dfd;
+    fh->data_write = is_write;
+    fh->ftp_file_size = fsz;
+    fh->ftp_size_known = has_sz;
+    void *ret = publish(fh.get());
+    created(fh.get());
+    return ret;
+}
+
+template <class C> HANDLE ftp_find_first_impl(HANDLE c, const std::string &search, void *find_data, DWORD flags, DWORD_PTR ctx)
+{
+    (void)flags;
+    size_t fdsz = std::is_same_v<C, char> ? sizeof(Win32FindDataA) : sizeof(Win32FindDataW);
+    if (!find_data || !tt_mem_writable(find_data, fdsz)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    href ch = get_ftp_connect(c);
+    if (!ch) return nullptr;
+    pthread_mutex_lock(&ch->mu);
+    ftp_set_type(ch.get(), 1 /* ASCII */);
+    int dfd = ftp_open_pasv(ch.get());
+    if (dfd < 0) { pthread_mutex_unlock(&ch->mu); return nullptr; }
+    std::string cmd = search.empty() ? "LIST" : ("LIST " + search);
+    std::string rep;
+    int code = ftp_send_cmd(ch.get(), cmd, rep);
+    if (code < 100 || code >= 300) {
+        close(dfd);
+        pthread_mutex_unlock(&ch->mu);
+        if (code >= 0) { set_last_resp(ERROR_INTERNET_EXTENDED_ERROR, rep); tt_set_last_error(ERROR_INTERNET_EXTENDED_ERROR); }
+        return nullptr;
+    }
+    std::string listing;
+    char tmp[4096];
+    for (;;) {
+        ssize_t r;
+        do { r = recv(dfd, tmp, sizeof tmp, 0); } while (r < 0 && errno == EINTR);
+        if (r <= 0) break;
+        if (listing.size() + (size_t)r > 8 * 1024 * 1024) break;
+        listing.append(tmp, (size_t)r);
+    }
+    close(dfd);
+    ftp_read_reply(ch.get(), rep);
+    pthread_mutex_unlock(&ch->mu);
+
+    std::vector<FtpFindItem> items;
+    size_t pos = 0;
+    while (pos < listing.size()) {
+        size_t nl = listing.find('\n', pos);
+        size_t end = (nl == std::string::npos) ? listing.size() : nl;
+        ftp_parse_list_line(listing.substr(pos, end - pos), items);
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    if (items.empty()) {
+        tt_set_last_error(ERROR_NO_MORE_ITEMS);
+        return nullptr;
+    }
+    fill_ftp_find<C>(items[0], find_data);
+    href fh = create(K_FTP_FIND, ch.get(), ctx);
+    fh->ftp_items = std::move(items);
+    fh->find_pos = 1;
+    void *ret = publish(fh.get());
+    created(fh.get());
+    return ret;
+}
+
+BOOL ftp_get_file_impl(HANDLE c, const std::string &remote, const std::string &local_win, BOOL fail_if_exists, DWORD flags, DWORD_PTR ctx)
+{
+    if (remote.empty() || local_win.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    char *u = tt_win_to_unix(local_win.c_str());
+    if (!u) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    std::string local_unix = u;
+    free(u);
+
+    int oflags = O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | (fail_if_exists ? O_EXCL : O_TRUNC);
+    int lfd = open(local_unix.c_str(), oflags, 0644);
+    if (lfd < 0) {
+        tt_set_last_error(errno == EEXIST ? ERROR_FILE_EXISTS : ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    HANDLE fh = ftp_open_file_impl(c, remote, 0x80000000u /* GENERIC_READ */, flags, ctx);
+    if (!fh) {
+        DWORD err = tt_get_last_error();
+        close(lfd);
+        unlink(local_unix.c_str());
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    char buf[16384];
+    DWORD got = 0;
+    bool ok = true;
+    while (tt_InternetReadFile(fh, buf, sizeof buf, &got) && got > 0) {
+        size_t off = 0;
+        while (off < got) {
+            ssize_t w = write(lfd, buf + off, got - off);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                ok = false;
+                break;
+            }
+            off += (size_t)w;
+        }
+        if (!ok) break;
+    }
+    tt_InternetCloseHandle(fh);
+    close(lfd);
+    if (!ok) {
+        unlink(local_unix.c_str());
+        tt_set_last_error(ERROR_WRITE_FAULT);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+BOOL ftp_put_file_impl(HANDLE c, const std::string &local_win, const std::string &remote, DWORD flags, DWORD_PTR ctx)
+{
+    if (remote.empty() || local_win.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    char *u = tt_win_to_unix(local_win.c_str());
+    if (!u) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+    std::string local_unix = u;
+    free(u);
+
+    int lfd = open(local_unix.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (lfd < 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+    HANDLE fh = ftp_open_file_impl(c, remote, 0x40000000u /* GENERIC_WRITE */, flags, ctx);
+    if (!fh) {
+        DWORD err = tt_get_last_error();
+        close(lfd);
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    char buf[16384];
+    bool ok = true;
+    for (;;) {
+        ssize_t r;
+        do { r = read(lfd, buf, sizeof buf); } while (r < 0 && errno == EINTR);
+        if (r < 0) { ok = false; break; }
+        if (r == 0) break;
+        DWORD wr = 0;
+        if (!tt_InternetWriteFile(fh, buf, (DWORD)r, &wr) || wr != (DWORD)r) { ok = false; break; }
+    }
+    close(lfd);
+    tt_InternetCloseHandle(fh);
+    return ok ? TRUE : FALSE;
+}
+} // namespace
+
+static WINAPI BOOL tt_FtpCommandA(HANDLE c, BOOL expect_resp, DWORD flags, const char *cmd, DWORD_PTR ctx, HANDLE *out_h)
+{
+    size_t n = 0;
+    if (!cmd || !tt_safe_strnlen(cmd, 1, 8192, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return ftp_command_impl(c, expect_resp, flags, a8(cmd, (int)n), ctx, out_h);
+}
+static WINAPI BOOL tt_FtpCommandW(HANDLE c, BOOL expect_resp, DWORD flags, const WCHAR *cmd, DWORD_PTR ctx, HANDLE *out_h)
+{
+    size_t n = 0;
+    if (!cmd || !tt_safe_wcsnlen(cmd, 8192, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return ftp_command_impl(c, expect_resp, flags, u8(cmd, (int)n), ctx, out_h);
+}
+static WINAPI BOOL tt_FtpCreateDirectoryA(HANDLE c, const char *dir)
+{
+    size_t n = 0;
+    if (!dir || !tt_safe_strnlen(dir, 1, 4096, &n) || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return ftp_simple_cmd(c, "MKD " + a8(dir, (int)n));
+}
+static WINAPI BOOL tt_FtpCreateDirectoryW(HANDLE c, const WCHAR *dir)
+{
+    size_t n = 0;
+    if (!dir || !tt_safe_wcsnlen(dir, 4096, &n) || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return ftp_simple_cmd(c, "MKD " + u8(dir, (int)n));
+}
+static WINAPI BOOL tt_FtpRemoveDirectoryA(HANDLE c, const char *dir)
+{
+    size_t n = 0;
+    if (!dir || !tt_safe_strnlen(dir, 1, 4096, &n) || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return ftp_simple_cmd(c, "RMD " + a8(dir, (int)n));
+}
+static WINAPI BOOL tt_FtpRemoveDirectoryW(HANDLE c, const WCHAR *dir)
+{
+    size_t n = 0;
+    if (!dir || !tt_safe_wcsnlen(dir, 4096, &n) || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return ftp_simple_cmd(c, "RMD " + u8(dir, (int)n));
+}
+static WINAPI BOOL tt_FtpDeleteFileA(HANDLE c, const char *file)
+{
+    size_t n = 0;
+    if (!file || !tt_safe_strnlen(file, 1, 4096, &n) || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return ftp_simple_cmd(c, "DELE " + a8(file, (int)n));
+}
+static WINAPI BOOL tt_FtpDeleteFileW(HANDLE c, const WCHAR *file)
+{
+    size_t n = 0;
+    if (!file || !tt_safe_wcsnlen(file, 4096, &n) || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return ftp_simple_cmd(c, "DELE " + u8(file, (int)n));
+}
+static WINAPI BOOL tt_FtpSetCurrentDirectoryA(HANDLE c, const char *dir)
+{
+    size_t n = 0;
+    if (!dir || !tt_safe_strnlen(dir, 1, 4096, &n) || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::string d = a8(dir, (int)n);
+    if (!ftp_simple_cmd(c, "CWD " + d)) return FALSE;
+    href ch = get_ftp_connect(c);
+    if (ch) { pthread_mutex_lock(&ch->mu); ch->ftp_cwd = d; pthread_mutex_unlock(&ch->mu); }
+    return TRUE;
+}
+static WINAPI BOOL tt_FtpSetCurrentDirectoryW(HANDLE c, const WCHAR *dir)
+{
+    size_t n = 0;
+    if (!dir || !tt_safe_wcsnlen(dir, 4096, &n) || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::string d = u8(dir, (int)n);
+    if (!ftp_simple_cmd(c, "CWD " + d)) return FALSE;
+    href ch = get_ftp_connect(c);
+    if (ch) { pthread_mutex_lock(&ch->mu); ch->ftp_cwd = d; pthread_mutex_unlock(&ch->mu); }
+    return TRUE;
+}
+static WINAPI BOOL tt_FtpGetCurrentDirectoryA(HANDLE c, char *buf, DWORD *len) { return ftp_get_cwd_impl<char>(c, buf, len); }
+static WINAPI BOOL tt_FtpGetCurrentDirectoryW(HANDLE c, WCHAR *buf, DWORD *len) { return ftp_get_cwd_impl<WCHAR>(c, buf, len); }
+static BOOL ftp_rename_impl(HANDLE c, const std::string &oldn, const std::string &newn)
+{
+    if (oldn.empty() || newn.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    href ch = get_ftp_connect(c);
+    if (!ch) return FALSE;
+    pthread_mutex_lock(&ch->mu);
+    std::string rep;
+    int code = ftp_send_cmd(ch.get(), "RNFR " + oldn, rep);
+    if (code >= 300 && code < 400) code = ftp_send_cmd(ch.get(), "RNTO " + newn, rep);
+    else code = -2;
+    pthread_mutex_unlock(&ch->mu);
+    if (code >= 200 && code < 300) return TRUE;
+    if (code != -1) { set_last_resp(ERROR_INTERNET_EXTENDED_ERROR, rep); tt_set_last_error(ERROR_INTERNET_EXTENDED_ERROR); }
+    return FALSE;
+}
+static WINAPI BOOL tt_FtpRenameFileA(HANDLE c, const char *oldn, const char *newn)
+{
+    size_t n1 = 0, n2 = 0;
+    if (!oldn || !newn || !tt_safe_strnlen(oldn, 1, 4096, &n1) || !tt_safe_strnlen(newn, 1, 4096, &n2)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return ftp_rename_impl(c, a8(oldn, (int)n1), a8(newn, (int)n2));
+}
+static WINAPI BOOL tt_FtpRenameFileW(HANDLE c, const WCHAR *oldn, const WCHAR *newn)
+{
+    size_t n1 = 0, n2 = 0;
+    if (!oldn || !newn || !tt_safe_wcsnlen(oldn, 4096, &n1) || !tt_safe_wcsnlen(newn, 4096, &n2)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return ftp_rename_impl(c, u8(oldn, (int)n1), u8(newn, (int)n2));
+}
+static WINAPI HANDLE tt_FtpOpenFileA(HANDLE c, const char *file, DWORD access, DWORD flags, DWORD_PTR ctx)
+{
+    size_t n = 0;
+    if (!file || !tt_safe_strnlen(file, 1, 4096, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    return ftp_open_file_impl(c, a8(file, (int)n), access, flags, ctx);
+}
+static WINAPI HANDLE tt_FtpOpenFileW(HANDLE c, const WCHAR *file, DWORD access, DWORD flags, DWORD_PTR ctx)
+{
+    size_t n = 0;
+    if (!file || !tt_safe_wcsnlen(file, 4096, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    return ftp_open_file_impl(c, u8(file, (int)n), access, flags, ctx);
+}
+static WINAPI DWORD tt_FtpGetFileSize(HANDLE fh, DWORD *high)
+{
+    if (high && !tt_mem_writable(high, sizeof *high)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (DWORD)-1; }
+    href h = get(fh, K_FTP_FILE);
+    if (!h) return (DWORD)-1;
+    if (!h->ftp_size_known) { tt_set_last_error(ERROR_INTERNET_INVALID_OPERATION); return (DWORD)-1; }
+    if (high) *high = (DWORD)(h->ftp_file_size >> 32);
+    return (DWORD)(h->ftp_file_size & 0xFFFFFFFFu);
+}
+static WINAPI HANDLE tt_FtpFindFirstFileA(HANDLE c, const char *search, void *fd, DWORD flags, DWORD_PTR ctx)
+{
+    std::string s;
+    if (search) {
+        size_t n = 0;
+        if (!tt_safe_strnlen(search, 1, 4096, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+        s = a8(search, (int)n);
+    }
+    return ftp_find_first_impl<char>(c, s, fd, flags, ctx);
+}
+static WINAPI HANDLE tt_FtpFindFirstFileW(HANDLE c, const WCHAR *search, void *fd, DWORD flags, DWORD_PTR ctx)
+{
+    std::string s;
+    if (search) {
+        size_t n = 0;
+        if (!tt_safe_wcsnlen(search, 4096, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+        s = u8(search, (int)n);
+    }
+    return ftp_find_first_impl<WCHAR>(c, s, fd, flags, ctx);
+}
+static WINAPI BOOL tt_FtpGetFileA(HANDLE c, const char *remote, const char *local, BOOL fail_exist, DWORD attrs, DWORD flags, DWORD_PTR ctx)
+{
+    (void)attrs;
+    size_t n1 = 0, n2 = 0;
+    if (!remote || !local || !tt_safe_strnlen(remote, 1, 4096, &n1) || !tt_safe_strnlen(local, 1, 4096, &n2)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return ftp_get_file_impl(c, a8(remote, (int)n1), a8(local, (int)n2), fail_exist, flags, ctx);
+}
+static WINAPI BOOL tt_FtpGetFileW(HANDLE c, const WCHAR *remote, const WCHAR *local, BOOL fail_exist, DWORD attrs, DWORD flags, DWORD_PTR ctx)
+{
+    (void)attrs;
+    size_t n1 = 0, n2 = 0;
+    if (!remote || !local || !tt_safe_wcsnlen(remote, 4096, &n1) || !tt_safe_wcsnlen(local, 4096, &n2)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return ftp_get_file_impl(c, u8(remote, (int)n1), u8(local, (int)n2), fail_exist, flags, ctx);
+}
+static WINAPI BOOL tt_FtpPutFileA(HANDLE c, const char *local, const char *remote, DWORD flags, DWORD_PTR ctx)
+{
+    size_t n1 = 0, n2 = 0;
+    if (!local || !remote || !tt_safe_strnlen(local, 1, 4096, &n1) || !tt_safe_strnlen(remote, 1, 4096, &n2)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return ftp_put_file_impl(c, a8(local, (int)n1), a8(remote, (int)n2), flags, ctx);
+}
+static WINAPI BOOL tt_FtpPutFileW(HANDLE c, const WCHAR *local, const WCHAR *remote, DWORD flags, DWORD_PTR ctx)
+{
+    size_t n1 = 0, n2 = 0;
+    if (!local || !remote || !tt_safe_wcsnlen(local, 4096, &n1) || !tt_safe_wcsnlen(remote, 4096, &n2)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return ftp_put_file_impl(c, u8(local, (int)n1), u8(remote, (int)n2), flags, ctx);
+}
+
+template <class C> static BOOL internet_find_next_impl(HANDLE hfind, void *find_data)
+{
+    href h = get(hfind);
+    if (!h) return FALSE;
+    if (h->kind == K_FTP_FIND) {
+        size_t sz = std::is_same_v<C, char> ? sizeof(Win32FindDataA) : sizeof(Win32FindDataW);
+        if (!find_data || !tt_mem_writable(find_data, sz)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        pthread_mutex_lock(&h->mu);
+        if (h->find_pos >= h->ftp_items.size()) {
+            pthread_mutex_unlock(&h->mu);
+            tt_set_last_error(ERROR_NO_MORE_ITEMS);
+            return FALSE;
+        }
+        FtpFindItem item = h->ftp_items[h->find_pos++];
+        pthread_mutex_unlock(&h->mu);
+        fill_ftp_find<C>(item, find_data);
+        return TRUE;
+    }
+    if (h->kind == K_GOPHER_FIND) {
+        size_t sz = std::is_same_v<C, char> ? sizeof(GopherFindDataA) : sizeof(GopherFindDataW);
+        if (!find_data || !tt_mem_writable(find_data, sz)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        pthread_mutex_lock(&h->mu);
+        if (h->find_pos >= h->gopher_items.size()) {
+            pthread_mutex_unlock(&h->mu);
+            tt_set_last_error(ERROR_NO_MORE_ITEMS);
+            return FALSE;
+        }
+        GopherFindItem item = h->gopher_items[h->find_pos++];
+        pthread_mutex_unlock(&h->mu);
+        fill_gopher_find<C>(item, find_data);
+        return TRUE;
+    }
+    tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
+    return FALSE;
+}
+static WINAPI BOOL tt_InternetFindNextFileA(HANDLE h, void *fd) { return internet_find_next_impl<char>(h, fd); }
+static WINAPI BOOL tt_InternetFindNextFileW(HANDLE h, void *fd) { return internet_find_next_impl<WCHAR>(h, fd); }
+
+/* ---- Gopher APIs (RFC 1436 locator builder/parser + TCP client) ---- */
+namespace {
+struct GopherTypeMap { DWORD flag; char ch; };
+const GopherTypeMap kGopherMap[] = {
+    { 0x00000001u, '0' }, /* TEXT_FILE */
+    { 0x00000002u, '1' }, /* DIRECTORY */
+    { 0x00000004u, '2' }, /* CSO */
+    { 0x00000008u, '3' }, /* ERROR */
+    { 0x00000010u, '4' }, /* MAC_BINHEX */
+    { 0x00000020u, '5' }, /* DOS_ARCHIVE */
+    { 0x00000040u, '6' }, /* UNIX_UUENCODED */
+    { 0x00000080u, '7' }, /* INDEX_SERVER */
+    { 0x00000100u, '8' }, /* TELNET */
+    { 0x00000200u, '9' }, /* BINARY */
+    { 0x00000400u, '+' }, /* REDUNDANT */
+    { 0x00000800u, 'T' }, /* TN3270 */
+    { 0x00001000u, 'g' }, /* GIF */
+    { 0x00002000u, 'I' }, /* IMAGE */
+    { 0x00004000u, ':' }, /* BITMAP */
+    { 0x00008000u, ';' }, /* MOVIE */
+    { 0x00010000u, '<' }, /* SOUND */
+    { 0x00020000u, 'h' }, /* HTML */
+    { 0x00040000u, 'P' }, /* PDF */
+    { 0x00080000u, 'c' }, /* CALENDAR */
+    { 0x00100000u, 'i' }, /* INLINE */
+};
+
+char gopher_flag_to_char(DWORD gtype)
+{
+    for (const auto &m : kGopherMap) if (gtype & m.flag) return m.ch;
+    return '0';
+}
+
+DWORD gopher_char_to_flag(char ch)
+{
+    if (ch == 's') return 0x00010000u; /* SOUND alias */
+    for (const auto &m : kGopherMap) if (m.ch == ch) return m.flag;
+    return 0x20000000u; /* GOPHER_TYPE_UNKNOWN */
+}
+
+bool parse_gopher_locator(const std::string &loc, char &type_ch, std::string &disp, std::string &sel, std::string &host, WORD &port, DWORD &flags)
+{
+    if (loc.size() < 4) return false;
+    type_ch = loc[0];
+    size_t t1 = loc.find('\t', 1);
+    if (t1 == std::string::npos) return false;
+    size_t t2 = loc.find('\t', t1 + 1);
+    if (t2 == std::string::npos) return false;
+    size_t t3 = loc.find('\t', t2 + 1);
+    if (t3 == std::string::npos) return false;
+    size_t t4 = loc.find('\t', t3 + 1);
+    disp = loc.substr(1, t1 - 1);
+    sel = loc.substr(t1 + 1, t2 - t1 - 1);
+    host = loc.substr(t2 + 1, t3 - t2 - 1);
+    std::string port_s = (t4 == std::string::npos) ? loc.substr(t3 + 1) : loc.substr(t3 + 1, t4 - t3 - 1);
+    while (!port_s.empty() && (port_s.back() == '\r' || port_s.back() == '\n')) port_s.pop_back();
+    if (host.empty() || port_s.empty()) return false;
+    char *ep = nullptr;
+    unsigned long pv = strtoul(port_s.c_str(), &ep, 10);
+    if (!ep || *ep != 0 || pv > 65535) return false;
+    port = (WORD)(pv ? pv : 70);
+    flags = gopher_char_to_flag(type_ch);
+    if (t4 != std::string::npos && t4 + 1 < loc.size()) {
+        if (loc[t4 + 1] == '+') flags |= 0x80000000u; /* GOPHER_TYPE_GOPHER_PLUS */
+        else if (loc[t4 + 1] == '?') flags |= 0xC0000000u; /* GOPHER_TYPE_ASK | GOPHER_PLUS */
+    }
+    return true;
+}
+
+template <class C> BOOL gopher_create_locator_impl(const std::string &host, WORD port, const std::string &disp,
+                                                  const std::string &sel, DWORD gtype, C *out, DWORD *buflen)
+{
+    if (host.empty() || !buflen || !tt_mem_writable(buflen, sizeof *buflen)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    WORD p = port ? port : 70;
+    char tc = gopher_flag_to_char(gtype);
+    std::string loc;
+    loc.push_back(tc);
+    loc += disp;
+    loc.push_back('\t');
+    loc += sel;
+    loc.push_back('\t');
+    loc += host;
+    loc.push_back('\t');
+    loc += std::to_string(p);
+    if (gtype & 0x40000000u /* ASK */) loc += "\t?";
+    else if (gtype & 0x80000000u /* GOPHER_PLUS */) loc += "\t+";
+
+    if constexpr (std::is_same_v<C, char>) {
+        std::string a = ua8(loc);
+        size_t need = a.size() + 1;
+        if (!out || *buflen < need) { *buflen = (DWORD)need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!tt_mem_writable(out, need)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        memcpy(out, a.c_str(), need);
+        *buflen = (DWORD)a.size();
+        return TRUE;
+    } else {
+        std::vector<WCHAR> w = utf8_to_w(loc);
+        size_t need = w.size() + 1;
+        if (!out || *buflen < need) { *buflen = (DWORD)need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!tt_mem_writable(out, need * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!w.empty()) memcpy(out, w.data(), w.size() * sizeof(WCHAR));
+        out[w.size()] = 0;
+        *buflen = (DWORD)w.size();
+        return TRUE;
+    }
+}
+
+BOOL gopher_get_locator_type_impl(const std::string &loc, DWORD *out_type)
+{
+    if (loc.empty() || !out_type || !tt_mem_writable(out_type, sizeof *out_type)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    char tc = 0; std::string disp, sel, host; WORD port = 0; DWORD flags = 0;
+    if (!parse_gopher_locator(loc, tc, disp, sel, host, port, flags)) {
+        tt_set_last_error(ERROR_GOPHER_INVALID_LOCATOR);
+        return FALSE;
+    }
+    *out_type = flags;
+    return TRUE;
+}
+
+template <class C> HANDLE gopher_find_first_impl(HANDLE c, const std::string &locator, const std::string &search, void *find_data, DWORD flags, DWORD_PTR ctx)
+{
+    (void)flags;
+    size_t sz = std::is_same_v<C, char> ? sizeof(GopherFindDataA) : sizeof(GopherFindDataW);
+    if (!find_data || !tt_mem_writable(find_data, sz)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    href ch = get(c, K_CONNECT);
+    if (!ch) return nullptr;
+    if (ch->service != 2 /* INTERNET_SERVICE_GOPHER */) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return nullptr; }
+    std::string host = ch->host, sel;
+    WORD port = ch->port ? ch->port : 70;
+    if (!locator.empty()) {
+        char tc = 0; std::string disp, lh; WORD lp = 0; DWORD lf = 0;
+        if (!parse_gopher_locator(locator, tc, disp, sel, lh, lp, lf)) {
+            tt_set_last_error(ERROR_GOPHER_INVALID_LOCATOR);
+            return nullptr;
+        }
+        host = lh; port = lp;
+    }
+    int fd = tcp_connect_host(host, port, ch->connect_ms);
+    if (fd < 0) return nullptr;
+    std::string req = sel;
+    if (!search.empty()) { req.push_back('\t'); req += search; }
+    req += "\r\n";
+    if (!tcp_send_all(fd, req.data(), req.size())) { close(fd); tt_set_last_error(ERROR_GOPHER_PROTOCOL_ERROR); return nullptr; }
+    std::string resp;
+    char tmp[4096];
+    for (;;) {
+        ssize_t r;
+        do { r = recv(fd, tmp, sizeof tmp, 0); } while (r < 0 && errno == EINTR);
+        if (r <= 0) break;
+        if (resp.size() + (size_t)r > 8 * 1024 * 1024) break;
+        resp.append(tmp, (size_t)r);
+    }
+    close(fd);
+    std::vector<GopherFindItem> items;
+    size_t pos = 0;
+    while (pos < resp.size()) {
+        size_t nl = resp.find('\n', pos);
+        size_t end = (nl == std::string::npos) ? resp.size() : nl;
+        std::string line = resp.substr(pos, end - pos);
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        if (line == ".") break;
+        char tc = 0; std::string disp, lsel, lh; WORD lp = 0; DWORD lf = 0;
+        if (parse_gopher_locator(line, tc, disp, lsel, lh, lp, lf)) {
+            GopherFindItem it;
+            it.display = disp;
+            it.gopher_type = lf;
+            it.locator = line;
+            items.push_back(std::move(it));
+        }
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    if (items.empty()) { tt_set_last_error(ERROR_NO_MORE_ITEMS); return nullptr; }
+    fill_gopher_find<C>(items[0], find_data);
+    href fh = create(K_GOPHER_FIND, ch.get(), ctx);
+    fh->gopher_items = std::move(items);
+    fh->find_pos = 1;
+    void *ret = publish(fh.get());
+    created(fh.get());
+    return ret;
+}
+
+HANDLE gopher_open_file_impl(HANDLE c, const std::string &locator, const std::string &view, DWORD flags, DWORD_PTR ctx)
+{
+    (void)flags;
+    if (locator.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    href ch = get(c, K_CONNECT);
+    if (!ch) return nullptr;
+    if (ch->service != 2 /* INTERNET_SERVICE_GOPHER */) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return nullptr; }
+    char tc = 0; std::string disp, sel, host; WORD port = 0; DWORD lf = 0;
+    if (!parse_gopher_locator(locator, tc, disp, sel, host, port, lf)) {
+        tt_set_last_error(ERROR_GOPHER_INVALID_LOCATOR);
+        return nullptr;
+    }
+    int fd = tcp_connect_host(host, port, ch->connect_ms);
+    if (fd < 0) return nullptr;
+    std::string req = sel;
+    if (!view.empty()) { req += "\t+"; req += view; }
+    req += "\r\n";
+    if (!tcp_send_all(fd, req.data(), req.size())) { close(fd); tt_set_last_error(ERROR_GOPHER_PROTOCOL_ERROR); return nullptr; }
+    href fh = create(K_GOPHER_FILE, ch.get(), ctx);
+    fh->data_fd = fd;
+    fh->data_write = false;
+    void *ret = publish(fh.get());
+    created(fh.get());
+    return ret;
+}
+} // namespace
+
+static WINAPI BOOL tt_GopherCreateLocatorA(const char *host, WORD port, const char *disp, const char *sel, DWORD gtype, char *out, DWORD *buflen)
+{
+    size_t nh = 0;
+    if (!host || !tt_safe_strnlen(host, 1, 2048, &nh)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return gopher_create_locator_impl<char>(a8(host, (int)nh), port, disp ? a8(disp) : "", sel ? a8(sel) : "", gtype, out, buflen);
+}
+static WINAPI BOOL tt_GopherCreateLocatorW(const WCHAR *host, WORD port, const WCHAR *disp, const WCHAR *sel, DWORD gtype, WCHAR *out, DWORD *buflen)
+{
+    size_t nh = 0;
+    if (!host || !tt_safe_wcsnlen(host, 2048, &nh)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return gopher_create_locator_impl<WCHAR>(u8(host, (int)nh), port, disp ? u8(disp) : "", sel ? u8(sel) : "", gtype, out, buflen);
+}
+static WINAPI BOOL tt_GopherGetLocatorTypeA(const char *loc, DWORD *out_type)
+{
+    size_t n = 0;
+    if (!loc || !tt_safe_strnlen(loc, 1, 4096, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return gopher_get_locator_type_impl(a8(loc, (int)n), out_type);
+}
+static WINAPI BOOL tt_GopherGetLocatorTypeW(const WCHAR *loc, DWORD *out_type)
+{
+    size_t n = 0;
+    if (!loc || !tt_safe_wcsnlen(loc, 4096, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return gopher_get_locator_type_impl(u8(loc, (int)n), out_type);
+}
+static WINAPI HANDLE tt_GopherFindFirstFileA(HANDLE c, const char *loc, const char *search, void *fd, DWORD flags, DWORD_PTR ctx)
+{
+    return gopher_find_first_impl<char>(c, loc ? a8(loc) : "", search ? a8(search) : "", fd, flags, ctx);
+}
+static WINAPI HANDLE tt_GopherFindFirstFileW(HANDLE c, const WCHAR *loc, const WCHAR *search, void *fd, DWORD flags, DWORD_PTR ctx)
+{
+    return gopher_find_first_impl<WCHAR>(c, loc ? u8(loc) : "", search ? u8(search) : "", fd, flags, ctx);
+}
+static WINAPI HANDLE tt_GopherOpenFileA(HANDLE c, const char *loc, const char *view, DWORD flags, DWORD_PTR ctx)
+{
+    return gopher_open_file_impl(c, loc ? a8(loc) : "", view ? a8(view) : "", flags, ctx);
+}
+static WINAPI HANDLE tt_GopherOpenFileW(HANDLE c, const WCHAR *loc, const WCHAR *view, DWORD flags, DWORD_PTR ctx)
+{
+    return gopher_open_file_impl(c, loc ? u8(loc) : "", view ? u8(view) : "", flags, ctx);
+}
+static WINAPI BOOL tt_GopherGetAttributeA(HANDLE c, const char *loc, const char *attr, BYTE *buf, DWORD buflen, DWORD *ret_chars, void *enumerator, DWORD_PTR ctx)
+{
+    (void)attr; (void)buf; (void)buflen; (void)enumerator; (void)ctx;
+    if (ret_chars && !tt_mem_writable(ret_chars, sizeof *ret_chars)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    href ch = get(c, K_CONNECT);
+    if (!ch) return FALSE;
+    if (ch->service != 2) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
+    if (!loc || !*loc) { tt_set_last_error(ERROR_GOPHER_INVALID_LOCATOR); return FALSE; }
+    DWORD lt = 0;
+    if (!gopher_get_locator_type_impl(a8(loc), &lt)) return FALSE;
+    if (!(lt & 0x80000000u)) { tt_set_last_error(ERROR_GOPHER_NOT_GOPHER_PLUS); return FALSE; }
+    if (ret_chars) *ret_chars = 0;
+    tt_set_last_error(ERROR_GOPHER_ATTRIBUTE_NOT_FOUND);
+    return FALSE;
+}
+static WINAPI BOOL tt_GopherGetAttributeW(HANDLE c, const WCHAR *loc, const WCHAR *attr, BYTE *buf, DWORD buflen, DWORD *ret_chars, void *enumerator, DWORD_PTR ctx)
+{
+    std::string ls = loc ? u8(loc) : "", as = attr ? u8(attr) : "";
+    return tt_GopherGetAttributeA(c, loc ? ls.c_str() : nullptr, attr ? as.c_str() : nullptr, buf, buflen, ret_chars, enumerator, ctx);
 }
 /* ---- disk-backed URL cache (%LOCALAPPDATA%\Microsoft\Windows\INetCache) ---- */
 namespace {
@@ -984,6 +2915,62 @@ static_assert(offsetof(CacheEntryInfo<char>, dwReserved) == (TT_64 ? 104 : 76), 
 ULONGLONG ft_to_u64(CacheFT ft) { return ((ULONGLONG)ft.dwHighDateTime << 32) | (ULONGLONG)ft.dwLowDateTime; }
 CacheFT u64_to_ft(ULONGLONG v) { return { (DWORD)(v & 0xFFFFFFFFu), (DWORD)(v >> 32) }; }
 
+typedef int64_t CacheGroupId;
+
+template <class C> struct CacheGroupInfo {
+    DWORD dwGroupSize;
+    DWORD dwGroupFlags;
+    DWORD dwGroupType;
+    DWORD dwDiskUsage;
+    DWORD dwDiskQuota;
+    DWORD dwOwnerStorage[4];
+    C szGroupName[120];
+};
+static_assert(sizeof(CacheGroupInfo<char>) == 156, "INTERNET_CACHE_GROUP_INFOA");
+static_assert(sizeof(CacheGroupInfo<WCHAR>) == 276, "INTERNET_CACHE_GROUP_INFOW");
+
+template <class C> struct CacheConfigInfo {
+    DWORD dwStructSize;
+    DWORD dwContainer;
+    DWORD dwQuota;
+    DWORD dwReserved4;
+    BOOL fPerUser;
+    DWORD dwSyncMode;
+    DWORD dwNumCachePaths;
+    C CachePath[MAX_PATH];
+    DWORD dwCacheSize;
+    DWORD dwNormalUsage;
+    DWORD dwExemptUsage;
+};
+static_assert(sizeof(CacheConfigInfo<char>) == 300, "INTERNET_CACHE_CONFIG_INFOA");
+static_assert(sizeof(CacheConfigInfo<WCHAR>) == 560, "INTERNET_CACHE_CONFIG_INFOW");
+
+template <class C> struct CacheContainerInfo {
+    DWORD dwCacheVersion;
+    C *lpszName;
+    C *lpszCachePrefix;
+    C *lpszVolumeLabel;
+    C *lpszVolumeTitle;
+};
+
+struct CacheGroup {
+    CacheGroupId id = 0;
+    DWORD flags = 0;
+    DWORD type = 0;
+    DWORD disk_quota = 0;
+    DWORD owner_storage[4] = {};
+    std::string name;
+};
+
+struct CacheContainer {
+    std::string name;
+    std::string prefix;
+    std::string path_win;
+    DWORD kb_limit = 256 * 1024;
+    DWORD type = 0;
+    DWORD options = 0;
+};
+
 struct CacheEntry {
     ULONGLONG id = 0;
     ULONGLONG file_size = 0;
@@ -1002,6 +2989,7 @@ struct CacheEntry {
     DWORD exempt_delta = 0;
     DWORD lock_count = 0;
     bool owned_file = false;
+    std::set<CacheGroupId> groups;
 };
 
 struct CacheStream {
@@ -1015,6 +3003,16 @@ struct CacheEnum {
     size_t pos = 0;
 };
 
+struct CacheGroupEnum {
+    std::vector<CacheGroupId> ids;
+    size_t pos = 0;
+};
+
+struct CacheContainerEnum {
+    std::vector<CacheContainer> items;
+    size_t pos = 0;
+};
+
 pthread_mutex_t g_cache_mu = PTHREAD_MUTEX_INITIALIZER;
 bool g_cache_loaded = false;
 std::string g_cache_dir_win;
@@ -1023,7 +3021,15 @@ std::map<std::string, CacheEntry> *g_cache_entries = nullptr;
 std::vector<CacheEntry> *g_cache_retired = nullptr;
 std::unordered_map<uintptr_t, CacheStream *> *g_cache_streams = nullptr;
 std::unordered_map<uintptr_t, CacheEnum *> *g_cache_enums = nullptr;
+std::map<CacheGroupId, CacheGroup> *g_cache_groups = nullptr;
+std::unordered_map<uintptr_t, CacheGroupEnum *> *g_cache_group_enums = nullptr;
+std::map<std::string, CacheContainer> *g_cache_containers = nullptr;
+std::unordered_map<uintptr_t, CacheContainerEnum *> *g_cache_container_enums = nullptr;
+DWORD g_cache_quota_kb = 256 * 1024;
+DWORD g_cache_sync_mode = 4; /* WININET_SYNC_MODE_AUTOMATIC */
+DWORD g_cache_header_data[32] = {};
 ULONGLONG g_cache_entry_seq = 1;
+CacheGroupId g_cache_group_seq = 0x1000000000000001ll;
 uintptr_t g_cache_stream_next = 0x30000;
 uintptr_t g_cache_enum_next = 0x40000;
 DWORD g_cache_file_seq = 0;
@@ -1254,6 +3260,10 @@ void ensure_cache_init_locked()
     if (!g_cache_retired) g_cache_retired = new std::vector<CacheEntry>();
     if (!g_cache_streams) g_cache_streams = new std::unordered_map<uintptr_t, CacheStream *>();
     if (!g_cache_enums) g_cache_enums = new std::unordered_map<uintptr_t, CacheEnum *>();
+    if (!g_cache_groups) g_cache_groups = new std::map<CacheGroupId, CacheGroup>();
+    if (!g_cache_group_enums) g_cache_group_enums = new std::unordered_map<uintptr_t, CacheGroupEnum *>();
+    if (!g_cache_containers) g_cache_containers = new std::map<std::string, CacheContainer>();
+    if (!g_cache_container_enums) g_cache_container_enums = new std::unordered_map<uintptr_t, CacheContainerEnum *>();
 
     if (g_cache_loaded) return;
     g_cache_loaded = true;
@@ -2004,21 +4014,624 @@ static WINAPI BOOL tt_FindCloseUrlCache(HANDLE h)
     pthread_mutex_lock(&g_cache_mu);
     ensure_cache_init_locked();
     auto it = g_cache_enums->find((uintptr_t)h);
-    if (it == g_cache_enums->end()) {
+    if (it != g_cache_enums->end()) {
+        CacheEnum *en = it->second;
+        g_cache_enums->erase(it);
+        delete en;
         pthread_mutex_unlock(&g_cache_mu);
-        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return TRUE;
+    }
+    auto git = g_cache_group_enums->find((uintptr_t)h);
+    if (git != g_cache_group_enums->end()) {
+        CacheGroupEnum *en = git->second;
+        g_cache_group_enums->erase(git);
+        delete en;
+        pthread_mutex_unlock(&g_cache_mu);
+        return TRUE;
+    }
+    auto cit = g_cache_container_enums->find((uintptr_t)h);
+    if (cit != g_cache_container_enums->end()) {
+        CacheContainerEnum *en = cit->second;
+        g_cache_container_enums->erase(cit);
+        delete en;
+        pthread_mutex_unlock(&g_cache_mu);
+        return TRUE;
+    }
+    pthread_mutex_unlock(&g_cache_mu);
+    tt_set_last_error(ERROR_INVALID_HANDLE);
+    return FALSE;
+}
+
+/* ---- URL Cache Groups, Containers, Config & Ex Enum ---- */
+static WINAPI CacheGroupId tt_CreateUrlCacheGroup(DWORD flags, void *reserved)
+{
+    if (reserved != nullptr) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    CacheGroup g;
+    g.id = g_cache_group_seq++;
+    if (flags & 0x10u /* CACHEGROUP_FLAG_GIDONLY */) g.flags = flags;
+    else g.flags = flags;
+    g.type = 0x1u /* CACHEGROUP_TYPE_INVALID or default */;
+    g.disk_quota = g_cache_quota_kb;
+    (*g_cache_groups)[g.id] = g;
+    pthread_mutex_unlock(&g_cache_mu);
+    return g.id;
+}
+
+static WINAPI BOOL tt_DeleteUrlCacheGroup(CacheGroupId gid, DWORD flags, void *reserved)
+{
+    if (gid == 0 || reserved != nullptr) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    auto git = g_cache_groups->find(gid);
+    if (git == g_cache_groups->end()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return FALSE;
     }
-    CacheEnum *en = it->second;
-    g_cache_enums->erase(it);
-    delete en;
+    g_cache_groups->erase(git);
+    bool flush_entries = (flags & 0x00000002u /* CACHEGROUP_FLAG_FLUSHURL_ONDELETE */) != 0;
+    std::vector<std::string> to_delete;
+    for (auto &kv : *g_cache_entries) {
+        if (kv.second.groups.erase(gid) > 0 && flush_entries)
+            to_delete.push_back(kv.first);
+    }
+    for (const std::string &u : to_delete) {
+        auto it = g_cache_entries->find(u);
+        if (it != g_cache_entries->end()) {
+            CacheEntry e = std::move(it->second);
+            g_cache_entries->erase(it);
+            if (e.lock_count > 0) g_cache_retired->push_back(std::move(e));
+            else if (e.owned_file) safe_unlink_cache_file(e.local_file_unix);
+        }
+    }
+    if (!to_delete.empty()) save_index_locked();
     pthread_mutex_unlock(&g_cache_mu);
     return TRUE;
 }
 
+static WINAPI HANDLE tt_FindFirstUrlCacheGroup(DWORD flags, DWORD filter, void *search_cond, DWORD search_cond_sz, CacheGroupId *out_gid, void *reserved)
+{
+    (void)flags; (void)filter; (void)search_cond; (void)search_cond_sz;
+    if (!out_gid || reserved != nullptr || !tt_mem_writable(out_gid, sizeof *out_gid)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    if (g_cache_groups->empty()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_NO_MORE_ITEMS);
+        return nullptr;
+    }
+    auto *en = new CacheGroupEnum;
+    for (const auto &kv : *g_cache_groups) en->ids.push_back(kv.first);
+    *out_gid = en->ids[0];
+    en->pos = 1;
+    uintptr_t hid = ++g_cache_enum_next;
+    (*g_cache_group_enums)[hid] = en;
+    pthread_mutex_unlock(&g_cache_mu);
+    return (HANDLE)hid;
+}
+
+static WINAPI BOOL tt_FindNextUrlCacheGroup(HANDLE h, CacheGroupId *out_gid, void *reserved)
+{
+    if (!out_gid || reserved != nullptr || !tt_mem_writable(out_gid, sizeof *out_gid)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    auto it = g_cache_group_enums->find((uintptr_t)h);
+    if (it == g_cache_group_enums->end()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    CacheGroupEnum *en = it->second;
+    while (en->pos < en->ids.size()) {
+        CacheGroupId id = en->ids[en->pos++];
+        if (g_cache_groups->find(id) != g_cache_groups->end()) {
+            *out_gid = id;
+            pthread_mutex_unlock(&g_cache_mu);
+            return TRUE;
+        }
+    }
+    pthread_mutex_unlock(&g_cache_mu);
+    tt_set_last_error(ERROR_NO_MORE_ITEMS);
+    return FALSE;
+}
+
+template <class C> static BOOL get_group_attr_impl(CacheGroupId gid, DWORD flags, DWORD attrs, CacheGroupInfo<C> *info, DWORD *cb, void *reserved)
+{
+    (void)flags; (void)attrs;
+    if (gid == 0 || !cb || reserved != nullptr || !tt_mem_writable(cb, sizeof *cb)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!info || *cb < sizeof(CacheGroupInfo<C>)) {
+        *cb = (DWORD)sizeof(CacheGroupInfo<C>);
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (!tt_mem_writable(info, sizeof(CacheGroupInfo<C>))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    auto it = g_cache_groups->find(gid);
+    if (it == g_cache_groups->end()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    const CacheGroup &g = it->second;
+    ULONGLONG usage_bytes = 0;
+    for (const auto &kv : *g_cache_entries) {
+        if (kv.second.groups.count(gid)) usage_bytes += kv.second.file_size;
+    }
+    memset(info, 0, sizeof *info);
+    info->dwGroupSize = (DWORD)sizeof *info;
+    info->dwGroupFlags = g.flags;
+    info->dwGroupType = g.type;
+    info->dwDiskUsage = (DWORD)((usage_bytes + 1023ull) / 1024ull);
+    info->dwDiskQuota = g.disk_quota;
+    memcpy(info->dwOwnerStorage, g.owner_storage, sizeof info->dwOwnerStorage);
+    if constexpr (std::is_same_v<C, char>) {
+        std::string a = ua8(g.name);
+        size_t n = std::min(a.size(), (size_t)119);
+        if (n) memcpy(info->szGroupName, a.data(), n);
+        info->szGroupName[n] = 0;
+    } else {
+        std::vector<WCHAR> w = utf8_to_w(g.name);
+        size_t n = std::min(w.size(), (size_t)119);
+        if (n) memcpy(info->szGroupName, w.data(), n * sizeof(WCHAR));
+        info->szGroupName[n] = 0;
+    }
+    *cb = (DWORD)sizeof *info;
+    pthread_mutex_unlock(&g_cache_mu);
+    return TRUE;
+}
+static WINAPI BOOL tt_GetUrlCacheGroupAttributeA(CacheGroupId gid, DWORD f, DWORD a, CacheGroupInfo<char> *i, DWORD *cb, void *r) { return get_group_attr_impl<char>(gid, f, a, i, cb, r); }
+static WINAPI BOOL tt_GetUrlCacheGroupAttributeW(CacheGroupId gid, DWORD f, DWORD a, CacheGroupInfo<WCHAR> *i, DWORD *cb, void *r) { return get_group_attr_impl<WCHAR>(gid, f, a, i, cb, r); }
+
+template <class C> static BOOL set_group_attr_impl(CacheGroupId gid, DWORD flags, DWORD attrs, CacheGroupInfo<C> *info, void *reserved)
+{
+    (void)flags;
+    if (gid == 0 || !info || reserved != nullptr || !tt_mem_readable(info, sizeof(CacheGroupInfo<C>))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    auto it = g_cache_groups->find(gid);
+    if (it == g_cache_groups->end()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    CacheGroup &g = it->second;
+    if (attrs & 0x00000002u /* FLAG */) g.flags = info->dwGroupFlags;
+    if (attrs & 0x00000004u /* TYPE */) g.type = info->dwGroupType;
+    if (attrs & 0x00000008u /* QUOTA */) g.disk_quota = info->dwDiskQuota;
+    if (attrs & 0x00000020u /* STORAGE */) memcpy(g.owner_storage, info->dwOwnerStorage, sizeof g.owner_storage);
+    if (attrs & 0x00000010u /* GROUPNAME */) {
+        if constexpr (std::is_same_v<C, char>) {
+            size_t n = strnlen(info->szGroupName, 120);
+            g.name = a8(info->szGroupName, (int)n);
+        } else {
+            size_t n = 0;
+            while (n < 120 && info->szGroupName[n]) n++;
+            g.name = u8(info->szGroupName, (int)n);
+        }
+    }
+    pthread_mutex_unlock(&g_cache_mu);
+    return TRUE;
+}
+static WINAPI BOOL tt_SetUrlCacheGroupAttributeA(CacheGroupId gid, DWORD f, DWORD a, CacheGroupInfo<char> *i, void *r) { return set_group_attr_impl<char>(gid, f, a, i, r); }
+static WINAPI BOOL tt_SetUrlCacheGroupAttributeW(CacheGroupId gid, DWORD f, DWORD a, CacheGroupInfo<WCHAR> *i, void *r) { return set_group_attr_impl<WCHAR>(gid, f, a, i, r); }
+
+static BOOL set_entry_group_impl(const std::string &url, DWORD flags, CacheGroupId gid, void *reserved)
+{
+    if (url.empty() || gid == 0 || reserved != nullptr) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    auto eit = g_cache_entries->find(url);
+    if (eit == g_cache_entries->end()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    if (flags == 1u /* INTERNET_CACHE_GROUP_REMOVE */) {
+        eit->second.groups.erase(gid);
+    } else {
+        if (g_cache_groups->find(gid) == g_cache_groups->end()) {
+            pthread_mutex_unlock(&g_cache_mu);
+            tt_set_last_error(ERROR_FILE_NOT_FOUND);
+            return FALSE;
+        }
+        eit->second.groups.insert(gid);
+    }
+    pthread_mutex_unlock(&g_cache_mu);
+    return TRUE;
+}
+static WINAPI BOOL tt_SetUrlCacheEntryGroupA(const char *url, DWORD f, CacheGroupId gid, BYTE *ga, DWORD cga, void *r)
+{
+    (void)ga; (void)cga;
+    size_t n = 0;
+    if (!url || !tt_safe_strnlen(url, 1, 8192, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return set_entry_group_impl(a8(url, (int)n), f, gid, r);
+}
+static WINAPI BOOL tt_SetUrlCacheEntryGroup(const char *url, DWORD f, CacheGroupId gid, BYTE *ga, DWORD cga, void *r)
+{
+    return tt_SetUrlCacheEntryGroupA(url, f, gid, ga, cga, r);
+}
+static WINAPI BOOL tt_SetUrlCacheEntryGroupW(const WCHAR *url, DWORD f, CacheGroupId gid, BYTE *ga, DWORD cga, void *r)
+{
+    (void)ga; (void)cga;
+    size_t n = 0;
+    if (!url || !tt_safe_wcsnlen(url, 8192, &n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return set_entry_group_impl(u8(url, (int)n), f, gid, r);
+}
+
+template <class C> static HANDLE cache_find_first_ex(const std::string &pattern, DWORD flags, DWORD filter, CacheGroupId gid,
+                                                     void *info, DWORD *cb, void *ga, DWORD *cga, void *reserved)
+{
+    (void)flags;
+    if (!cb || ga != nullptr || cga != nullptr || reserved != nullptr || !tt_mem_writable(cb, sizeof *cb)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    std::vector<std::string> matched;
+    for (const auto &kv : *g_cache_entries) {
+        const CacheEntry &e = kv.second;
+        if (!match_search_pattern(e, pattern)) continue;
+        if (filter && (e.entry_type & filter) == 0) continue;
+        if (gid != 0 && !e.groups.count(gid)) continue;
+        matched.push_back(kv.first);
+    }
+    if (matched.empty()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_NO_MORE_ITEMS);
+        return nullptr;
+    }
+    auto it = g_cache_entries->find(matched[0]);
+    if (it == g_cache_entries->end()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_NO_MORE_ITEMS);
+        return nullptr;
+    }
+    if (!pack_entry_info<C>(it->second, info, cb)) {
+        pthread_mutex_unlock(&g_cache_mu);
+        return nullptr;
+    }
+    auto *en = new CacheEnum;
+    en->urls = std::move(matched);
+    en->pos = 1;
+    uintptr_t hid = ++g_cache_enum_next;
+    (*g_cache_enums)[hid] = en;
+    pthread_mutex_unlock(&g_cache_mu);
+    return (HANDLE)hid;
+}
+static WINAPI HANDLE tt_FindFirstUrlCacheEntryExA(const char *pat, DWORD f, DWORD flt, CacheGroupId gid, void *info, DWORD *cb, void *ga, DWORD *cga, void *r)
+{
+    return cache_find_first_ex<char>(pat ? a8(pat) : "", f, flt, gid, info, cb, ga, cga, r);
+}
+static WINAPI HANDLE tt_FindFirstUrlCacheEntryExW(const WCHAR *pat, DWORD f, DWORD flt, CacheGroupId gid, void *info, DWORD *cb, void *ga, DWORD *cga, void *r)
+{
+    return cache_find_first_ex<WCHAR>(pat ? u8(pat) : "", f, flt, gid, info, cb, ga, cga, r);
+}
+static WINAPI BOOL tt_FindNextUrlCacheEntryExA(HANDLE h, void *info, DWORD *cb, void *ga, DWORD *cga, void *r)
+{
+    if (ga || cga || r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return cache_find_next<char>(h, info, cb);
+}
+static WINAPI BOOL tt_FindNextUrlCacheEntryExW(HANDLE h, void *info, DWORD *cb, void *ga, DWORD *cga, void *r)
+{
+    if (ga || cga || r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return cache_find_next<WCHAR>(h, info, cb);
+}
+
+static BOOL create_container_impl(const std::string &name, const std::string &prefix, const std::string &path_win, DWORD kb_limit, DWORD type, DWORD opts)
+{
+    if (name.empty() || prefix.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    if (g_cache_containers->find(name) != g_cache_containers->end()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_ALREADY_EXISTS);
+        return FALSE;
+    }
+    CacheContainer cc;
+    cc.name = name;
+    cc.prefix = prefix;
+    cc.path_win = path_win.empty() ? (g_cache_dir_win + "\\" + sanitize_token(name, 32)) : path_win;
+    cc.kb_limit = kb_limit ? kb_limit : g_cache_quota_kb;
+    cc.type = type;
+    cc.options = opts;
+    if (char *u = tt_win_to_unix(cc.path_win.c_str())) {
+        ensure_dir_p(u);
+        free(u);
+    }
+    (*g_cache_containers)[name] = std::move(cc);
+    pthread_mutex_unlock(&g_cache_mu);
+    return TRUE;
+}
+static WINAPI BOOL tt_CreateUrlCacheContainerA(const char *name, const char *prefix, const char *path, DWORD kb, DWORD type, DWORD opts, void *buf, DWORD *cb)
+{
+    (void)buf; (void)cb;
+    if (!name || !prefix) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return create_container_impl(a8(name), a8(prefix), path ? a8(path) : "", kb, type, opts);
+}
+static WINAPI BOOL tt_CreateUrlCacheContainerW(const WCHAR *name, const WCHAR *prefix, const WCHAR *path, DWORD kb, DWORD type, DWORD opts, void *buf, DWORD *cb)
+{
+    (void)buf; (void)cb;
+    if (!name || !prefix) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return create_container_impl(u8(name), u8(prefix), path ? u8(path) : "", kb, type, opts);
+}
+
+static BOOL delete_container_impl(const std::string &name, DWORD opts)
+{
+    (void)opts;
+    if (name.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    auto it = g_cache_containers->find(name);
+    if (it == g_cache_containers->end()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    g_cache_containers->erase(it);
+    pthread_mutex_unlock(&g_cache_mu);
+    return TRUE;
+}
+static WINAPI BOOL tt_DeleteUrlCacheContainerA(const char *name, DWORD opts)
+{
+    if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return delete_container_impl(a8(name), opts);
+}
+static WINAPI BOOL tt_DeleteUrlCacheContainerW(const WCHAR *name, DWORD opts)
+{
+    if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return delete_container_impl(u8(name), opts);
+}
+
+template <class C> static BOOL pack_container_info(const CacheContainer &cc, void *buf, DWORD *cb)
+{
+    if (!cb || !tt_mem_writable(cb, sizeof *cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::vector<C> v_name = encode_str<C>(cc.name);
+    std::vector<C> v_pre = encode_str<C>(cc.prefix);
+    size_t need = sizeof(CacheContainerInfo<C>) + (v_name.size() + 1) * sizeof(C) + (v_pre.size() + 1) * sizeof(C);
+    if (!buf || *cb < need) { *cb = (DWORD)need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(buf, need)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    BYTE *base = (BYTE *)buf;
+    memset(base, 0, sizeof(CacheContainerInfo<C>));
+    auto *info = (CacheContainerInfo<C> *)base;
+    info->dwCacheVersion = 1;
+    size_t off = sizeof(CacheContainerInfo<C>);
+    auto put = [&](const std::vector<C> &v) -> C * {
+        C *dst = (C *)(base + off);
+        if (!v.empty()) memcpy(dst, v.data(), v.size() * sizeof(C));
+        dst[v.size()] = 0;
+        off += (v.size() + 1) * sizeof(C);
+        return dst;
+    };
+    info->lpszName = put(v_name);
+    info->lpszCachePrefix = put(v_pre);
+    *cb = (DWORD)need;
+    return TRUE;
+}
+
+template <class C> static HANDLE find_first_container_impl(DWORD *modified, void *info, DWORD *cb, DWORD opts)
+{
+    (void)opts;
+    if (!cb || !tt_mem_writable(cb, sizeof *cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (modified) {
+        if (!tt_mem_writable(modified, sizeof *modified)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+        *modified = 0;
+    }
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    if (g_cache_containers->empty()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_NO_MORE_ITEMS);
+        return nullptr;
+    }
+    std::vector<CacheContainer> items;
+    for (const auto &kv : *g_cache_containers) items.push_back(kv.second);
+    if (!pack_container_info<C>(items[0], info, cb)) {
+        pthread_mutex_unlock(&g_cache_mu);
+        return nullptr;
+    }
+    auto *en = new CacheContainerEnum;
+    en->items = std::move(items);
+    en->pos = 1;
+    uintptr_t hid = ++g_cache_enum_next;
+    (*g_cache_container_enums)[hid] = en;
+    pthread_mutex_unlock(&g_cache_mu);
+    return (HANDLE)hid;
+}
+template <class C> static BOOL find_next_container_impl(HANDLE h, void *info, DWORD *cb)
+{
+    if (!cb || !tt_mem_writable(cb, sizeof *cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    auto it = g_cache_container_enums->find((uintptr_t)h);
+    if (it == g_cache_container_enums->end()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    CacheContainerEnum *en = it->second;
+    if (en->pos >= en->items.size()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_NO_MORE_ITEMS);
+        return FALSE;
+    }
+    if (!pack_container_info<C>(en->items[en->pos], info, cb)) {
+        pthread_mutex_unlock(&g_cache_mu);
+        return FALSE;
+    }
+    en->pos++;
+    pthread_mutex_unlock(&g_cache_mu);
+    return TRUE;
+}
+static WINAPI HANDLE tt_FindFirstUrlCacheContainerA(DWORD *m, void *i, DWORD *cb, DWORD o) { return find_first_container_impl<char>(m, i, cb, o); }
+static WINAPI HANDLE tt_FindFirstUrlCacheContainerW(DWORD *m, void *i, DWORD *cb, DWORD o) { return find_first_container_impl<WCHAR>(m, i, cb, o); }
+static WINAPI BOOL tt_FindNextUrlCacheContainerA(HANDLE h, void *i, DWORD *cb) { return find_next_container_impl<char>(h, i, cb); }
+static WINAPI BOOL tt_FindNextUrlCacheContainerW(HANDLE h, void *i, DWORD *cb) { return find_next_container_impl<WCHAR>(h, i, cb); }
+
+template <class C> static BOOL get_config_info_impl(CacheConfigInfo<C> *info, DWORD *cb, DWORD fc)
+{
+    (void)fc;
+    if (!info || !tt_mem_writable(info, sizeof *info)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (cb && !tt_mem_writable(cb, sizeof *cb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    ULONGLONG total_bytes = 0, exempt_bytes = 0;
+    for (const auto &kv : *g_cache_entries) {
+        total_bytes += kv.second.file_size;
+        if (kv.second.exempt_delta) exempt_bytes += kv.second.file_size;
+    }
+    memset(info, 0, sizeof *info);
+    info->dwStructSize = (DWORD)sizeof *info;
+    info->dwContainer = 0;
+    info->dwQuota = g_cache_quota_kb;
+    info->fPerUser = TRUE;
+    info->dwSyncMode = g_cache_sync_mode;
+    info->dwNumCachePaths = 1;
+    info->dwCacheSize = (DWORD)((total_bytes + 1023ull) / 1024ull);
+    info->dwNormalUsage = info->dwCacheSize;
+    info->dwExemptUsage = (DWORD)((exempt_bytes + 1023ull) / 1024ull);
+    std::string p = g_cache_dir_win + "\\Content";
+    if constexpr (std::is_same_v<C, char>) {
+        std::string a = ua8(p);
+        size_t n = std::min(a.size(), (size_t)MAX_PATH - 1);
+        if (n) memcpy(info->CachePath, a.data(), n);
+        info->CachePath[n] = 0;
+    } else {
+        std::vector<WCHAR> w = utf8_to_w(p);
+        size_t n = std::min(w.size(), (size_t)MAX_PATH - 1);
+        if (n) memcpy(info->CachePath, w.data(), n * sizeof(WCHAR));
+        info->CachePath[n] = 0;
+    }
+    if (cb) *cb = (DWORD)sizeof *info;
+    pthread_mutex_unlock(&g_cache_mu);
+    return TRUE;
+}
+static WINAPI BOOL tt_GetUrlCacheConfigInfoA(CacheConfigInfo<char> *i, DWORD *cb, DWORD fc) { return get_config_info_impl<char>(i, cb, fc); }
+static WINAPI BOOL tt_GetUrlCacheConfigInfoW(CacheConfigInfo<WCHAR> *i, DWORD *cb, DWORD fc) { return get_config_info_impl<WCHAR>(i, cb, fc); }
+
+template <class C> static BOOL set_config_info_impl(CacheConfigInfo<C> *info, DWORD fc)
+{
+    if (!info || !tt_mem_readable(info, sizeof *info)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    if (fc & 0x00000800u /* CACHE_CONFIG_QUOTA_FC */) g_cache_quota_kb = info->dwQuota;
+    if (fc & 0x00000080u /* CACHE_CONFIG_SYNC_MODE_FC */) g_cache_sync_mode = info->dwSyncMode;
+    pthread_mutex_unlock(&g_cache_mu);
+    return TRUE;
+}
+static WINAPI BOOL tt_SetUrlCacheConfigInfoA(CacheConfigInfo<char> *i, DWORD fc) { return set_config_info_impl<char>(i, fc); }
+static WINAPI BOOL tt_SetUrlCacheConfigInfoW(CacheConfigInfo<WCHAR> *i, DWORD fc) { return set_config_info_impl<WCHAR>(i, fc); }
+
+static BOOL free_cache_space_impl(const std::string &path, DWORD pct_or_kb, DWORD filter)
+{
+    (void)path; (void)filter;
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    if (pct_or_kb == 100u) {
+        /* 100% = flush all unlocked entries */
+        std::vector<std::string> del;
+        for (const auto &kv : *g_cache_entries) {
+            if (kv.second.lock_count == 0) del.push_back(kv.first);
+        }
+        for (const std::string &u : del) {
+            auto it = g_cache_entries->find(u);
+            if (it != g_cache_entries->end()) {
+                if (it->second.owned_file) safe_unlink_cache_file(it->second.local_file_unix);
+                g_cache_entries->erase(it);
+            }
+        }
+        if (!del.empty()) save_index_locked();
+    } else if (pct_or_kb > 0) {
+        /* Evict oldest unlocked entries until pct_or_kb% (if <=100) of total size is freed */
+        std::vector<std::pair<uint64_t, std::string>> order;
+        ULONGLONG total = 0;
+        for (const auto &kv : *g_cache_entries) {
+            total += kv.second.file_size;
+            if (kv.second.lock_count == 0) order.push_back({ kv.second.last_access, kv.first });
+        }
+        std::sort(order.begin(), order.end());
+        ULONGLONG target = (pct_or_kb <= 100u) ? (total * pct_or_kb / 100u) : ((ULONGLONG)pct_or_kb * 1024ull);
+        ULONGLONG freed = 0;
+        bool changed = false;
+        for (const auto &p : order) {
+            if (freed >= target) break;
+            auto it = g_cache_entries->find(p.second);
+            if (it != g_cache_entries->end()) {
+                freed += it->second.file_size;
+                if (it->second.owned_file) safe_unlink_cache_file(it->second.local_file_unix);
+                g_cache_entries->erase(it);
+                changed = true;
+            }
+        }
+        if (changed) save_index_locked();
+    }
+    pthread_mutex_unlock(&g_cache_mu);
+    return TRUE;
+}
+static WINAPI BOOL tt_FreeUrlCacheSpaceA(const char *path, DWORD sz, DWORD flt) { return free_cache_space_impl(path ? a8(path) : "", sz, flt); }
+static WINAPI BOOL tt_FreeUrlCacheSpaceW(const WCHAR *path, DWORD sz, DWORD flt) { return free_cache_space_impl(path ? u8(path) : "", sz, flt); }
+
+static BOOL is_entry_expired_impl(const std::string &url, DWORD flags, CacheFT *ft)
+{
+    (void)flags;
+    if (url.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return TRUE; }
+    if (ft && !tt_mem_writable(ft, sizeof *ft)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return TRUE; }
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    auto it = g_cache_entries->find(url);
+    if (it == g_cache_entries->end()) {
+        pthread_mutex_unlock(&g_cache_mu);
+        if (ft) *ft = { 0, 0 };
+        return TRUE;
+    }
+    if (ft) *ft = u64_to_ft(it->second.last_modified);
+    ULONGLONG exp = it->second.expire_time;
+    ULONGLONG now = tt_kuser_system_time();
+    pthread_mutex_unlock(&g_cache_mu);
+    return (exp != 0 && exp <= now) ? TRUE : FALSE;
+}
+static WINAPI BOOL tt_IsUrlCacheEntryExpiredA(const char *url, DWORD f, CacheFT *ft) { return is_entry_expired_impl(url ? a8(url) : "", f, ft); }
+static WINAPI BOOL tt_IsUrlCacheEntryExpiredW(const WCHAR *url, DWORD f, CacheFT *ft) { return is_entry_expired_impl(url ? u8(url) : "", f, ft); }
+
+static WINAPI BOOL tt_IncrementUrlCacheHeaderData(DWORD idx, DWORD *out)
+{
+    if (idx >= 32 || !out || !tt_mem_writable(out, sizeof *out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&g_cache_mu);
+    *out = ++g_cache_header_data[idx];
+    pthread_mutex_unlock(&g_cache_mu);
+    return TRUE;
+}
+static WINAPI BOOL tt_LoadUrlCacheContent(void)
+{
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    pthread_mutex_unlock(&g_cache_mu);
+    return TRUE;
+}
+static WINAPI BOOL tt_DeleteWpadCacheForNetworks(DWORD flags) { (void)flags; return TRUE; }
+
 TT_EXPORTS("wininet", wininet,
-    TT_X(InternetGetConnectedState), TT_X(InternetGetConnectedStateExW), TT_X(InternetGetConnectedStateExA), TT_X(InternetAttemptConnect),
-    TT_X(InternetCheckConnectionW), TT_X(InternetCheckConnectionA), TT_X(InternetQueryOptionW), TT_X(InternetQueryOptionA),
+    TT_X(InternetGetConnectedState), TT_X(InternetGetConnectedStateEx), TT_X(InternetGetConnectedStateExW), TT_X(InternetGetConnectedStateExA),
+    TT_X(InternetAttemptConnect), TT_X(InternetCheckConnectionW), TT_X(InternetCheckConnectionA),
+    TT_X(InternetQueryOptionW), TT_X(InternetQueryOptionA),
     TT_X(InternetSetOptionW), TT_X(InternetSetOptionA), TT_X(InternetSetOptionExW), TT_X(InternetSetOptionExA),
     TT_X(InternetOpenW), TT_X(InternetOpenA), TT_X(InternetOpenUrlW), TT_X(InternetOpenUrlA), TT_X(InternetConnectW), TT_X(InternetConnectA),
     TT_X(HttpOpenRequestW), TT_X(HttpOpenRequestA), TT_X(HttpAddRequestHeadersW), TT_X(HttpAddRequestHeadersA),
@@ -2030,8 +4643,44 @@ TT_EXPORTS("wininet", wininet,
     TT_X(InternetSetCookieW), TT_X(InternetSetCookieA), TT_X(InternetSetCookieExW), TT_X(InternetSetCookieExA),
     TT_X(InternetGetCookieW), TT_X(InternetGetCookieA), TT_X(InternetGetCookieExW), TT_X(InternetGetCookieExA),
     TT_X(InternetGetLastResponseInfoW), TT_X(InternetGetLastResponseInfoA), TT_X(InternetErrorDlg),
-    TT_X(InternetTimeFromSystemTimeA), TT_X(InternetTimeFromSystemTimeW), TT_X(InternetTimeToSystemTimeA), TT_X(InternetTimeToSystemTimeW),
+    TT_X(InternetTimeFromSystemTime), TT_X(InternetTimeFromSystemTimeA), TT_X(InternetTimeFromSystemTimeW),
+    TT_X(InternetTimeToSystemTime), TT_X(InternetTimeToSystemTimeA), TT_X(InternetTimeToSystemTimeW),
     TT_X(InternetCanonicalizeUrlA), TT_X(InternetCanonicalizeUrlW),
+    TT_X(InternetCombineUrlA), TT_X(InternetCombineUrlW),
+    TT_X(CreateMD5SSOHash), TT_X(DetectAutoProxyUrl), TT_X(InternetInitializeAutoProxyDll),
+    TT_X(InternetClearAllPerSiteCookieDecisions),
+    TT_X(InternetGetPerSiteCookieDecisionA), TT_X(InternetGetPerSiteCookieDecisionW),
+    TT_X(InternetSetPerSiteCookieDecisionA), TT_X(InternetSetPerSiteCookieDecisionW),
+    TT_X(InternetEnumPerSiteCookieDecisionA), TT_X(InternetEnumPerSiteCookieDecisionW),
+    TT_X(InternetConfirmZoneCrossing), TT_X(InternetConfirmZoneCrossingA), TT_X(InternetConfirmZoneCrossingW),
+    TT_X(InternetAutodial), TT_X(InternetAutodialHangup),
+    TT_X(InternetDial), TT_X(InternetDialA), TT_X(InternetDialW), TT_X(InternetHangUp),
+    TT_X(InternetSetDialState), TT_X(InternetSetDialStateA), TT_X(InternetSetDialStateW),
+    TT_X(InternetGoOnline), TT_X(InternetGoOnlineA), TT_X(InternetGoOnlineW),
+    TT_X(InternetLockRequestFile), TT_X(InternetUnlockRequestFile),
+    TT_X(InternetShowSecurityInfoByURL), TT_X(InternetShowSecurityInfoByURLA), TT_X(InternetShowSecurityInfoByURLW),
+    TT_X(InternetGetSecurityInfoByURL), TT_X(InternetGetSecurityInfoByURLA), TT_X(InternetGetSecurityInfoByURLW),
+    TT_X(IsHostInProxyBypassList), TT_X(PrivacyGetZonePreferenceW), TT_X(PrivacySetZonePreferenceW),
+    TT_X(ResumeSuspendedDownload), TT_X(InternetQueryFortezzaStatus),
+    TT_X(ShowClientAuthCerts), TT_X(ShowX509EncodedCertificate), TT_X(ParseX509EncodedCertificateForListBoxEntry),
+    TT_X(DeleteIE3Cache), TT_X(RunOnceUrlCache), TT_X(RegisterUrlCacheNotification),
+    TT_X(FtpCommandA), TT_X(FtpCommandW),
+    TT_X(FtpCreateDirectoryA), TT_X(FtpCreateDirectoryW),
+    TT_X(FtpDeleteFileA), TT_X(FtpDeleteFileW),
+    TT_X(FtpFindFirstFileA), TT_X(FtpFindFirstFileW),
+    TT_X(FtpGetCurrentDirectoryA), TT_X(FtpGetCurrentDirectoryW),
+    TT_X(FtpGetFileA), TT_X(FtpGetFileW), TT_X(FtpGetFileSize),
+    TT_X(FtpOpenFileA), TT_X(FtpOpenFileW),
+    TT_X(FtpPutFileA), TT_X(FtpPutFileW),
+    TT_X(FtpRemoveDirectoryA), TT_X(FtpRemoveDirectoryW),
+    TT_X(FtpRenameFileA), TT_X(FtpRenameFileW),
+    TT_X(FtpSetCurrentDirectoryA), TT_X(FtpSetCurrentDirectoryW),
+    TT_X(InternetFindNextFileA), TT_X(InternetFindNextFileW),
+    TT_X(GopherCreateLocatorA), TT_X(GopherCreateLocatorW),
+    TT_X(GopherGetLocatorTypeA), TT_X(GopherGetLocatorTypeW),
+    TT_X(GopherFindFirstFileA), TT_X(GopherFindFirstFileW),
+    TT_X(GopherOpenFileA), TT_X(GopherOpenFileW),
+    TT_X(GopherGetAttributeA), TT_X(GopherGetAttributeW),
     TT_X(CreateUrlCacheEntryW), TT_X(CreateUrlCacheEntryA),
     TT_X(CommitUrlCacheEntryW), TT_X(CommitUrlCacheEntryA),
     TT_X(GetUrlCacheEntryInfoExW), TT_X(GetUrlCacheEntryInfoExA), TT_X(GetUrlCacheEntryInfoW), TT_X(GetUrlCacheEntryInfoA),
@@ -2043,4 +4692,21 @@ TT_EXPORTS("wininet", wininet,
     TT_X(DeleteUrlCacheEntryW), TT_X(DeleteUrlCacheEntryA), TT_X(DeleteUrlCacheEntry),
     TT_X(FindFirstUrlCacheEntryW), TT_X(FindFirstUrlCacheEntryA),
     TT_X(FindNextUrlCacheEntryW), TT_X(FindNextUrlCacheEntryA),
-    TT_X(FindCloseUrlCache))
+    TT_X(FindFirstUrlCacheEntryExW), TT_X(FindFirstUrlCacheEntryExA),
+    TT_X(FindNextUrlCacheEntryExW), TT_X(FindNextUrlCacheEntryExA),
+    TT_X(FindCloseUrlCache),
+    TT_X(CreateUrlCacheGroup), TT_X(DeleteUrlCacheGroup),
+    TT_X(FindFirstUrlCacheGroup), TT_X(FindNextUrlCacheGroup),
+    TT_X(GetUrlCacheGroupAttributeW), TT_X(GetUrlCacheGroupAttributeA),
+    TT_X(SetUrlCacheGroupAttributeW), TT_X(SetUrlCacheGroupAttributeA),
+    TT_X(SetUrlCacheEntryGroup), TT_X(SetUrlCacheEntryGroupW), TT_X(SetUrlCacheEntryGroupA),
+    TT_X(CreateUrlCacheContainerW), TT_X(CreateUrlCacheContainerA),
+    TT_X(DeleteUrlCacheContainerW), TT_X(DeleteUrlCacheContainerA),
+    TT_X(FindFirstUrlCacheContainerW), TT_X(FindFirstUrlCacheContainerA),
+    TT_X(FindNextUrlCacheContainerW), TT_X(FindNextUrlCacheContainerA),
+    TT_X(GetUrlCacheConfigInfoW), TT_X(GetUrlCacheConfigInfoA),
+    TT_X(SetUrlCacheConfigInfoW), TT_X(SetUrlCacheConfigInfoA),
+    TT_X(FreeUrlCacheSpaceW), TT_X(FreeUrlCacheSpaceA),
+    TT_X(IsUrlCacheEntryExpiredW), TT_X(IsUrlCacheEntryExpiredA),
+    TT_X(IncrementUrlCacheHeaderData), TT_X(LoadUrlCacheContent),
+    TT_X(DeleteWpadCacheForNetworks))

@@ -211,3 +211,5 @@ src/imagehlp.cpp        ^(security|dbghelp|rtl|Authenticode|export_parity|builti
 src/wldap32.cpp         ^(wldap32|dllpath|export_parity|builtin)\b
 src/netapi32.cpp        ^(netapi32|export_parity|rtl|builtinprog)\b
 src/mpr.cpp             ^(netapi32|export_parity|rtl|builtinprog)\b
+src/jsproxy.cpp         ^(WinINet|export_parity|builtin)\b
+src/hhctrl.cpp          ^(WinINet|export_parity|builtin)\b
