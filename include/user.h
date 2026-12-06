@@ -86,6 +86,9 @@ typedef struct tt_window {
     uint8_t lw_state, lw_alpha, lw_flags, ulw_alpha, ulw_flags;
     bool ulw_pixel_alpha, ulw_drawing;   /* ulw_drawing: UpdateLayeredWindow's own blit into the window DC */
     bool frame_dirty;                    /* SetWindowLong changed client rect before next SetWindowPos delivered WM_SIZE */
+    bool cfg_maximized;                  /* last maximized state confirmed by a compositor configure */
+    bool has_normal_rect;                /* normal_rect holds the saved floating rect */
+    RECT normal_rect;
     uint32_t lw_key, ulw_key;
     pixman_region32_t *wrgn;
     uint8_t touch;             /* RegisterTouchWindow: 0x80 | its TWF_* flags, 0 when not registered (user32_ext.cpp) */

@@ -311,12 +311,11 @@ void tt_user32::handle_internal(MSG *m)
     /* a configure queued for the toplevel surface a window had before it became a child (SetParent):
      * stale (bug: a full-screen popup's late configure gave the child the monitor's size) */
     if (!w || tt_is_child(w)) return;
-    win_state *st = win_state_of(w);
     int cw = (int)(m->wParam & 0xFFFF), ch = (int)((m->wParam >> 16) & 0xFFFF);
     int flags = (int)(m->lParam & 0xF);   /* fullscreen 1, maximized 2, the compositor's size 4 */
     uint32_t settled = (uint32_t)((ULONG_PTR)m->lParam >> 4) & 0x0FFFFFFF;   /* the fullscreen request answered when it came */
     bool fs = flags & 1, mx = flags & 2, sized = flags & 4;
-    bool was_cfg_max = st ? st->cfg_maximized : w->maximized;
+    bool was_cfg_max = w->cfg_maximized;
     bool was_max = w->maximized;
     /* a floating window that stays floating: the configure only echoes the size Titania gave the backend when it
      * was sent; applied later it undoes a newer SetWindowPos (bug: DirectDraw's restored window became 640x480 again) */
@@ -336,25 +335,25 @@ void tt_user32::handle_internal(MSG *m)
         /* the floating state confirmed: its size is only the echo of the size Titania had given the backend when the
          * compositor answered, possibly the fullscreen mode's (bug: the restored window became 640x480 again) */
         if (confirms && !fs && !mx) {
-            if (st) st->cfg_maximized = false;
+            w->cfg_maximized = false;
             w->maximized = false;
             w->style &= ~WS_MAXIMIZE;
             return;
         }
     }
-    if (!was_cfg_max && mx && !was_max && !w->fullscreen && !w->minimized && st) {
-        st->normal_rect = w->rect;
-        st->has_normal_rect = true;
+    if (!was_cfg_max && mx && !was_max && !w->fullscreen && !w->minimized) {
+        w->normal_rect = w->rect;
+        w->has_normal_rect = true;
     }
-    if (st) st->cfg_maximized = mx;
+    w->cfg_maximized = mx;
     w->maximized = mx;
     if (mx && !w->minimized) w->style |= WS_MAXIMIZE;
     else if (!mx) w->style &= ~WS_MAXIMIZE;
     bool max_changed = (mx != was_cfg_max) || (mx != was_max);
     /* Leaving maximized into floating without a compositor-dictated size (0x0 floating configure or
      * non-resizable window): restore the saved floating rect and sync the backend's app_size back to it. */
-    if (!fs && !mx && was_cfg_max && !sized && st && st->has_normal_rect) {
-        w->rect = st->normal_rect;
+    if (!fs && !mx && was_cfg_max && !sized && w->has_normal_rect) {
+        w->rect = w->normal_rect;
         update_client(w, true);
         if (w->visible && w->wl) sync_backend(w);
         send_size_move(w);
@@ -371,7 +370,7 @@ void tt_user32::handle_internal(MSG *m)
         if (fs) { RECT mr = monitor_rect(w->fs_monitor); w->rect.left = mr.left; w->rect.top = mr.top; }
         w->rect.right = w->rect.left + cw + ins.left + ins.right;
         w->rect.bottom = w->rect.top + ch + ins.top + ins.bottom;
-        if (!fs && !mx && !w->fullscreen && st) { st->normal_rect = w->rect; st->has_normal_rect = true; }
+        if (!fs && !mx && !w->fullscreen) { w->normal_rect = w->rect; w->has_normal_rect = true; }
         update_client(w, true);
         send_size_move(w);
         window_event(EVENT_OBJECT_LOCATIONCHANGE_, w);

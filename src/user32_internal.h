@@ -419,12 +419,6 @@ void wev_run(tt_sent *s);
 void window_event(DWORD ev, tt_window *w);
 HWND window_from_point(POINT pt);
 extern tt_window *windows[MAX_WINDOWS];
-struct win_state {
-    bool cfg_maximized;     /* last maximized state confirmed by a compositor configure */
-    bool has_normal_rect;   /* normal_rect holds the saved floating rect */
-    RECT normal_rect;
-};
-extern win_state win_states[MAX_WINDOWS];
 void win_link(tt_window *w);
 extern pthread_mutex_t win_lock;
 void win_unlink(tt_window *w);
@@ -486,11 +480,6 @@ struct queue_ref {
 };
 static inline struct tt_msgq *my_queue(void) { return queue_of(tt_ensure_thread()); }
 static inline int hwnd_index(HWND h) { return tt_xwin_index(h); }
-static inline win_state *win_state_of(const tt_window *w)
-{
-    int i = w ? hwnd_index(w->hwnd) : -1;
-    return (i >= 0 && i < MAX_WINDOWS) ? &win_states[i] : nullptr;
-}
 /* tt_window_get: inline in the user32 group (PeekMessage, hit-testing and paint call it per window); user32.cpp
  * keeps the out-of-line copy for every other file */
 static inline tt_window *window_get_inline(HWND h)

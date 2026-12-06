@@ -213,7 +213,6 @@ bool tt_user32::queue_input(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bo
 /* ------------------------------------------------------------------ window table */
 
 tt_window *tt_user32::windows[MAX_WINDOWS];
-win_state tt_user32::win_states[MAX_WINDOWS];
 pthread_mutex_t tt_user32::win_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 static tt_class *classes;
 static ATOM next_atom = 0xC000;
