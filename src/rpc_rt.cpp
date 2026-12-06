@@ -316,8 +316,12 @@ void serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
         t_call = &call;
         if (itf->callback) {
             /* the interface's security callback: anything but RPC_S_OK refuses the call */
-            DWORD r = ((DWORD (WINAPI *)(const void *, void *))itf->callback)(itf->spec, &call.binding);
-            if (r) st = RPC_S_ACCESS_DENIED;
+            struct CbArg { DWORD (WINAPI *fn)(const void *, void *); const void *spec; void *binding; DWORD r; };
+            CbArg ca = { (DWORD (WINAPI *)(const void *, void *))itf->callback, itf->spec, &call.binding, 0 };
+            DWORD code = 0;
+            if (!tt_seh_guard([](void *arg) { CbArg *a = (CbArg *)arg; a->r = a->fn(a->spec, a->binding); }, &ca, nullptr, nullptr, &code))
+                st = code ? code : RPC_S_ACCESS_DENIED;
+            else if (ca.r) st = RPC_S_ACCESS_DENIED;
         }
         if (!st) st = ndr::dispatch(&msg, itf->spec->DispatchTable->DispatchTable[h.procnum]);
         if (call.impersonating) revert_thread();   /* a routine that did not revert: the thread is the server again */
@@ -341,7 +345,12 @@ void assoc_end(Assoc *a)
     for (auto &k : a->ctxs) list.push_back(k.second);
     a->ctxs.clear();
     for (SCtx *s : list) {
-        if (s->rundown && s->h.userContext) s->rundown(s->h.userContext);
+        if (s->rundown && s->h.userContext) {
+            struct RdArg { void (WINAPI *fn)(void *); void *ctx; };
+            RdArg ra = { s->rundown, s->h.userContext };
+            DWORD code = 0;
+            tt_seh_guard([](void *arg) { RdArg *a = (RdArg *)arg; a->fn(a->ctx); }, &ra, nullptr, nullptr, &code);
+        }
         delete s;
     }
     delete a;
@@ -562,6 +571,7 @@ DWORD tt_rpc_send_receive(void *handle, RPC_MESSAGE_ *msg, DWORD *fault)
     if (!local_address(addr)) { if (fd >= 0) close(fd); return RPC_S_SERVER_UNAVAILABLE; }
     if (fd < 0) fd = connect_endpoint(protseq, endpoint, assoc);
     if (fd < 0) return RPC_S_SERVER_UNAVAILABLE;
+    if (msg->BufferLength > MAX_MSG - (uint32_t)sizeof(ReqHdr)) { if (fd >= 0) close(fd); return RPC_S_OUT_OF_MEMORY; }
     ReqHdr h = {};
     h.len = (uint32_t)sizeof h + msg->BufferLength;
     h.type = T_CALL;
@@ -1033,8 +1043,13 @@ static WINAPI LONG tt_RpcEpUnregister(const RPC_INTERFACE_ *spec, BindingVector 
     for (ULONG i = 0; i < v->Count; i++) {
         Binding *b = binding_of(v->BindingH[i]);
         if (!b) return RPC_S_INVALID_BINDING;
+        std::string protseq;
+        {
+            tt::ScopedLock l(b->lock);
+            protseq = b->protseq;
+        }
         DWORD st;
-        Protseq ps = protseq_of(b->protseq, &st);
+        Protseq ps = protseq_of(protseq, &st);
         if (ps == PS_NONE) continue;
         std::string path = dir + "/" + ep_prefix(spec->InterfaceId.guid, spec->InterfaceId.ver.major, ps) + std::to_string(getpid());
         if (!unlink(path.c_str())) any = true;
@@ -1127,7 +1142,8 @@ static WINAPI void *tt_NDRCContextBinding(void *ctx)
 static WINAPI LONG tt_I_RpcGetBuffer(RPC_MESSAGE_ *msg)
 {
     if (!msg) return RPC_S_INVALID_ARG;
-    msg->Buffer = tt_heap_alloc(msg->BufferLength + 8, true);
+    if (msg->BufferLength > 0x7FFFFFF0u) return RPC_S_OUT_OF_MEMORY;
+    msg->Buffer = tt_heap_alloc((size_t)msg->BufferLength + 8, true);
     return msg->Buffer ? 0 : RPC_S_OUT_OF_MEMORY;
 }
 static WINAPI LONG tt_I_RpcFreeBuffer(RPC_MESSAGE_ *msg)

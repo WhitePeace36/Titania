@@ -124,7 +124,7 @@ WINAPI void tt_CStdStubBuffer_Disconnect(IRpcStubBuffer_ *This)
 WINAPI void tt_NdrStubForwardingFunction(IRpcStubBuffer_ *This, IRpcChannelBuffer_ *channel, void *msg, DWORD *phase);
 WINAPI HRESULT tt_CStdStubBuffer_Invoke(IRpcStubBuffer_ *This, RPCOLEMESSAGE_ *msg, IRpcChannelBuffer_ *channel)
 {
-    if (!msg) return E_INVALIDARG;
+    if (!This || !msg) return E_INVALIDARG;
     const CInterfaceStubHeader_ *h = stub_header((CStdStubBuffer_ *)This);
     if (msg->ProcNum >= h->DispatchTableCount) return HR_PROCNUM_OUT_OF_RANGE;
     static void *interp, *interp3, *fwd;
@@ -133,7 +133,13 @@ WINAPI HRESULT tt_CStdStubBuffer_Invoke(IRpcStubBuffer_ *This, RPCOLEMESSAGE_ *m
     /* a base method of a delegating stub: forward directly without raising across C++ frames */
     if (fn && target == tt_cached_builtin(&fwd, "rpcrt4", "NdrStubForwardingFunction")) {
         IRpcStubBuffer_ *base = delegating(This)->base_stub;
-        return base ? base->lpVtbl->Invoke(base, msg, channel) : HR_PROCNUM_OUT_OF_RANGE;
+        if (!base) return HR_PROCNUM_OUT_OF_RANGE;
+        struct FwdArg { IRpcStubBuffer_ *base; RPCOLEMESSAGE_ *msg; IRpcChannelBuffer_ *channel; HRESULT hr; };
+        FwdArg fa = { base, msg, channel, S_OK };
+        DWORD code = 0;
+        if (!tt_seh_guard([](void *arg) { FwdArg *a = (FwdArg *)arg; a->hr = a->base->lpVtbl->Invoke(a->base, a->msg, a->channel); }, &fa, nullptr, nullptr, &code))
+            return (LONG)code < 0 ? (HRESULT)code : (HRESULT)(0x80070000u | (code & 0xFFFF));
+        return fa.hr;
     }
     if (!fn || target == tt_cached_builtin(&interp, "rpcrt4", "NdrStubCall2") ||
         (TT_64 && target == tt_cached_builtin(&interp3, "rpcrt4", "NdrStubCall3"))) {
@@ -422,12 +428,16 @@ static WINAPI HRESULT psf_create_stub(IPSFactoryBuffer_ *This, const GUID &iid, 
     CStdStubBuffer_ *s;
     if (info->pDelegatedIIDs && info->pDelegatedIIDs[index]) {
         DelegatingStub *d = (DelegatingStub *)calloc(1, sizeof *d);
+        if (!d) { if (obj) obj->Release(); return E_OUTOFMEMORY; }
         /* a base without a MIDL proxy/stub DLL (IDispatch of a dual interface: PSDispatch): no base stub, the client's
          * delegated proxy calls the base interface itself (review 153 H5) */
         HRESULT hr = create_registered_stub(*info->pDelegatedIIDs[index], obj, &d->base_stub);
         if (hr < 0) { TT_TRACE("rpcproxy: no stub for the base {%08x-...} (%08x): its methods go through it\n", info->pDelegatedIIDs[index]->d1, (unsigned)hr); d->base_stub = nullptr; }
         s = &d->stub;
-    } else s = (CStdStubBuffer_ *)calloc(1, sizeof *s);
+    } else {
+        s = (CStdStubBuffer_ *)calloc(1, sizeof *s);
+        if (!s) { if (obj) obj->Release(); return E_OUTOFMEMORY; }
+    }
     s->lpVtbl = &vt->Vtbl;
     s->RefCount = 1;
     s->pvServerObject = obj;

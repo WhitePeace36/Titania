@@ -296,8 +296,9 @@ void alloc_out(Eng &e, Call &c, Param &p)
                 es = fc == FC_BOGUS_ARRAY ? e.elem_memsize(t + 4 + 2 * e.corr_len()) : u16(t + 2);
             }
             if (e.err) return;
-            if (cnt * es > (256u << 20)) { e.fail(RPC_S_OUT_OF_MEMORY); return; }
-            n = (size_t)(cnt * es);
+            uint64_t bytes = 0;
+            if (__builtin_mul_overflow(cnt, (uint64_t)es, &bytes) || bytes > (256u << 20)) { e.fail(RPC_S_OUT_OF_MEMORY); return; }
+            n = (size_t)bytes;
         } else n = e.memsize(t);
     } else if (*t >= FC_RP && *t <= FC_FP) {
         const uint8_t *target = (t[1] & FC_SIMPLE_POINTER) ? t + 2 : t + 2 + (int16_t)u16(t + 2);
@@ -314,6 +315,10 @@ void alloc_out(Eng &e, Call &c, Param &p)
 /* ---------------------------------------------------------------- the client */
 
 struct Binding { void *h = nullptr; void *gen_obj = nullptr; const GENERIC_BINDING_ROUTINE_PAIR_ *gen = nullptr; };
+struct GenBindCall { void *(WINAPI *bind)(void *); void *obj; void *out; };
+struct GenUnbindCall { void (WINAPI *unbind)(void *, void *); void *obj; void *h; };
+void gen_bind_tramp(void *arg) { GenBindCall *a = (GenBindCall *)arg; a->out = a->bind(a->obj); }
+void gen_unbind_tramp(void *arg) { GenUnbindCall *a = (GenUnbindCall *)arg; a->unbind(a->obj, a->h); }
 DWORD client_binding(Call &c, Binding &b)
 {
     const Proc &pr = c.pr;
@@ -332,7 +337,10 @@ DWORD client_binding(Call &c, Binding &b)
             const GENERIC_BINDING_ROUTINE_PAIR_ *g = c.desc.aGenericBindingRoutinePairs ? &c.desc.aGenericBindingRoutinePairs[h[4]] : nullptr;
             if (!g || !g->bind) return RPC_S_INTERNAL_ERROR;
             b.gen = g; b.gen_obj = obj;
-            b.h = g->bind(obj);
+            GenBindCall bc = { g->bind, obj, nullptr };
+            DWORD code = 0;
+            if (!tt_seh_guard(gen_bind_tramp, &bc, nullptr, nullptr, &code)) { b.gen = nullptr; return code ? code : RPC_S_INVALID_BINDING; }
+            b.h = bc.out;
             break;
         }
         case FC_BIND_CONTEXT: {
@@ -367,7 +375,10 @@ DWORD client_binding(Call &c, Binding &b)
     case FC_BIND_GENERIC: {
         const GENERIC_BINDING_INFO_ *g = (const GENERIC_BINDING_INFO_ *)c.desc.implicit_handle;
         if (!g || !g->bind) return RPC_S_INTERNAL_ERROR;
-        b.h = g->bind(g->pObj);
+        GenBindCall bc = { g->bind, g->pObj, nullptr };
+        DWORD code = 0;
+        if (!tt_seh_guard(gen_bind_tramp, &bc, nullptr, nullptr, &code)) return code ? code : RPC_S_INVALID_BINDING;
+        b.h = bc.out;
         break;
     }
     default: return RPC_S_CANNOT_SUPPORT;   /* FC_CALLBACK_HANDLE */
@@ -554,10 +565,17 @@ ClientResult client_call(const MIDL_STUB_DESC_ *desc, const uint8_t *types, cons
         if (object) chan->FreeBuffer(&c.msg); else tt_heap_free(c.msg.Buffer);
     }
     if (st) clear_outs(c);
-    if (b.gen && b.gen->unbind) b.gen->unbind(b.gen_obj, b.h);
-    else if (pr.handle_type == FC_BIND_GENERIC) {
+    if (b.gen && b.gen->unbind) {
+        GenUnbindCall uc = { b.gen->unbind, b.gen_obj, b.h };
+        DWORD code = 0;
+        if (!tt_seh_guard(gen_unbind_tramp, &uc, nullptr, nullptr, &code) && !st) st = code ? code : RPC_S_CALL_FAILED;
+    } else if (pr.handle_type == FC_BIND_GENERIC && b.h) {
         const GENERIC_BINDING_INFO_ *g = (const GENERIC_BINDING_INFO_ *)desc->implicit_handle;
-        if (g && g->unbind) g->unbind(g->pObj, b.h);
+        if (g && g->unbind) {
+            GenUnbindCall uc = { g->unbind, g->pObj, b.h };
+            DWORD code = 0;
+            if (!tt_seh_guard(gen_unbind_tramp, &uc, nullptr, nullptr, &code) && !st) st = code ? code : RPC_S_CALL_FAILED;
+        }
     }
     if (chan) chan->Release();
     res.status = st;
@@ -771,7 +789,7 @@ using namespace ndr;
 
 /* ---------------------------------------------------------------- exports */
 
-static void raise_status(DWORD st)
+static __attribute__((noinline)) void raise_status(DWORD st)
 {
     static void *re;
     ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_cached_builtin(&re, "kernel32", "RaiseException"))(st, 0, 0, nullptr);
@@ -781,6 +799,7 @@ static HRESULT proxy_error(DWORD st) { return (LONG)st < 0 ? (HRESULT)st : (HRES
 
 static __attribute__((noinline)) uint64_t client_entry(const MIDL_STUB_DESC_ *desc, const uint8_t *types, const uint8_t *f, uint8_t *frame, bool varargs)
 {
+    if (!desc || !f) { raise_status(RPC_S_INTERNAL_ERROR); return 0; }
     ClientResult r = client_call(desc, types, f, frame, varargs);
     if (r.status) {
         if (f[1] & OI_OBJECT) return (uint64_t)(int64_t)proxy_error(r.status);
@@ -794,7 +813,7 @@ static WINAPI uint64_t tt_NdrClientCall2(const MIDL_STUB_DESC_ *desc, const uint
     __builtin_ms_va_list ap;
     __builtin_ms_va_start(ap, f);
     uint8_t *frame = (uint8_t *)ap;   /* the arguments, spilled to their home slots */
-    uint64_t r = client_entry(desc, desc->pFormatTypes, f, frame, true);
+    uint64_t r = client_entry(desc, desc ? desc->pFormatTypes : nullptr, f, frame, true);
     __builtin_ms_va_end(ap);
     return r;
 }
@@ -819,7 +838,7 @@ static __attribute__((cdecl)) uint32_t tt_NdrClientCall2(const MIDL_STUB_DESC_ *
     __builtin_va_start(ap, f);
     uint8_t *frame = __builtin_va_arg(ap, uint8_t *);
     __builtin_va_end(ap);
-    return (uint32_t)client_entry(desc, desc->pFormatTypes, f, frame, false);
+    return (uint32_t)client_entry(desc, desc ? desc->pFormatTypes : nullptr, f, frame, false);
 }
 #endif
 

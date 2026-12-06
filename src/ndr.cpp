@@ -49,6 +49,33 @@ static inline const uint8_t *rel(const uint8_t *p) { return p + s16(p); }
 
 /* ------------------------------------------------------------------ buffer */
 
+namespace {
+struct AllocCall { void *(WINAPI *fn)(size_t); size_t n; void *out; };
+struct FreeCall { void (WINAPI *fn)(void *); void *p; };
+struct ExprCall { void (WINAPI *fn)(MIDL_STUB_MESSAGE_ *); MIDL_STUB_MESSAGE_ *m; };
+struct UmCall {
+    const USER_MARSHAL_ROUTINE_QUADRUPLE_ *q;
+    USER_MARSHAL_CB_ *cb;
+    ULONG start;
+    uint8_t *buf;
+    uint8_t *mem;
+    ULONG out_size;
+    uint8_t *out_buf;
+    int kind;   /* 0 size, 1 marshal, 2 unmarshal, 3 free */
+};
+void alloc_tramp(void *arg) { AllocCall *a = (AllocCall *)arg; a->out = a->fn(a->n); }
+void free_tramp(void *arg) { FreeCall *f = (FreeCall *)arg; f->fn(f->p); }
+void expr_tramp(void *arg) { ExprCall *e = (ExprCall *)arg; e->fn(e->m); }
+void um_call_tramp(void *arg)
+{
+    UmCall *u = (UmCall *)arg;
+    if (u->kind == 0) u->out_size = u->q->size(&u->cb->Flags, u->start, u->mem);
+    else if (u->kind == 1) u->out_buf = u->q->marshal(&u->cb->Flags, u->buf, u->mem);
+    else if (u->kind == 2) u->out_buf = u->q->unmarshal(&u->cb->Flags, u->buf, u->mem);
+    else if (u->q->free) u->q->free(&u->cb->Flags, u->mem);
+}
+}   /* namespace */
+
 void Eng::fail(DWORD s, int line, const char *file) { if (!err) { err = s; TT_TRACE("ndr: proc %u (%s, %s) failed with %lu at %s:%d\n", m->RpcMsg ? m->RpcMsg->ProcNum : 0u, m->IsClient ? "client" : "server", mode == M_MARSHAL ? "marshal" : mode == M_UNMARSHAL ? "unmarshal" : "free", (unsigned long)s, file, line); } }
 void Eng::align(uint32_t n)
 {
@@ -71,7 +98,7 @@ void Eng::put(const void *p, uint64_t n)
 {
     if (err) return;
     if (!dry) {
-        if ((uint64_t)(m->BufferEnd - m->Buffer) < n) { fail(RPC_S_INTERNAL_ERROR); return; }
+        if (m->Buffer > m->BufferEnd || (uint64_t)(m->BufferEnd - m->Buffer) < n) { fail(RPC_S_INTERNAL_ERROR); return; }
         if (n) memcpy(m->Buffer, p, (size_t)n);
         m->Buffer += (size_t)n;
     } else {
@@ -82,7 +109,7 @@ void Eng::put(const void *p, uint64_t n)
 bool Eng::get(void *p, size_t n)
 {
     if (err) { memset(p, 0, n); return false; }
-    if ((size_t)(m->BufferEnd - m->Buffer) < n) { memset(p, 0, n); fail(RPC_X_BAD_STUB_DATA); return false; }
+    if (left() < n) { memset(p, 0, n); fail(RPC_X_BAD_STUB_DATA); return false; }
     memcpy(p, m->Buffer, n);
     m->Buffer += n;
     return true;
@@ -92,7 +119,13 @@ void *Eng::alloc(size_t n)
 {
     if (err) return nullptr;
     if (n > (256u << 20)) { fail(RPC_S_OUT_OF_MEMORY); return nullptr; }
-    void *p = m->pfnAllocate ? m->pfnAllocate(n ? n : 1) : tt_heap_alloc(n ? n : 1, false);
+    void *p = nullptr;
+    if (m->pfnAllocate) {
+        AllocCall ac = { m->pfnAllocate, n ? n : 1, nullptr };
+        DWORD code = 0;
+        if (!tt_seh_guard(alloc_tramp, &ac, nullptr, nullptr, &code)) { fail(code ? code : RPC_S_OUT_OF_MEMORY); return nullptr; }
+        p = ac.out;
+    } else p = tt_heap_alloc(n ? n : 1, false);
     if (!p) { fail(RPC_S_OUT_OF_MEMORY); return nullptr; }
     memset(p, 0, n);
     if (log) log->push_back({ LOG_MEM, p, nullptr, nullptr, nullptr });
@@ -101,7 +134,11 @@ void *Eng::alloc(size_t n)
 void Eng::release(void *p)
 {
     if (!p) return;
-    if (m->pfnFree) m->pfnFree(p); else tt_heap_free(p);
+    if (m->pfnFree) {
+        FreeCall fc = { m->pfnFree, p };
+        DWORD code = 0;
+        tt_seh_guard(free_tramp, &fc, nullptr, nullptr, &code);
+    } else tt_heap_free(p);
 }
 /* the allocation just made went into slot (which held old) */
 void Eng::note_slot(void **slot, void *old)
@@ -130,7 +167,11 @@ void Eng::rollback(void)
             USER_MARSHAL_CB_ cb = {};
             cb.Flags = (0x10u << 16) | (m->dwDestContext & 0xFFFF);
             cb.pStubMsg = m; cb.Signature = 0x55535243; cb.pFormat = l.f; cb.pTypeFormat = rel(l.f + 8); cb.CBType = 3;
-            if (q.free) q.free(&cb.Flags, l.p);
+            if (q.free) {
+                DWORD code = 0;
+                UmCall uc = { &q, &cb, 0, nullptr, (uint8_t *)l.p, 0, nullptr, 3 };
+                tt_seh_guard(um_call_tramp, &uc, nullptr, nullptr, &code);
+            }
             memset(l.p, 0, u16(l.f + 4));
             break;
         }
@@ -219,14 +260,17 @@ uint64_t Eng::eval(const uint8_t *d, uint8_t *cbase, uint8_t *sbase, bool *none,
     if (!b) { if (known) *known = false; return 0; }
     int64_t v;
     if (op == FC_CALLBACK) {
-        if (!m->StubDesc || !m->StubDesc->apfnExprEval) { fail(RPC_S_INTERNAL_ERROR); return 0; }
+        if (!m->StubDesc || !m->StubDesc->apfnExprEval || !m->StubDesc->apfnExprEval[(uint16_t)off]) { fail(RPC_S_INTERNAL_ERROR); return 0; }
         uint8_t *top = m->StackTop;
         ULONG_PTR mc = m->MaxCount;
         m->StackTop = b;
-        m->StubDesc->apfnExprEval[(uint16_t)off](m);
+        ExprCall ec = { m->StubDesc->apfnExprEval[(uint16_t)off], m };
+        DWORD code = 0;
+        bool ok = tt_seh_guard(expr_tramp, &ec, nullptr, nullptr, &code);
         v = (int64_t)m->MaxCount;
         m->StackTop = top;
         m->MaxCount = mc;
+        if (!ok) { fail(code ? code : RPC_X_BAD_STUB_DATA); return 0; }
     } else {
         uint8_t *p = b + off;
         if (op == FC_DEREFERENCE) {
@@ -309,8 +353,9 @@ uint32_t Eng::elem_memsize(const uint8_t *el)
 /* the conformance at the (aligned) read position, not consumed */
 bool Eng::peek_count(uint32_t *n)
 {
-    uintptr_t a = ((uintptr_t)m->Buffer + 3) & ~(uintptr_t)3;
-    if (a + 4 > (uintptr_t)m->BufferEnd) { fail(RPC_X_BAD_STUB_DATA); return false; }
+    uintptr_t cur = (uintptr_t)m->Buffer;
+    uintptr_t a = (cur + 3) & ~(uintptr_t)3;
+    if (a < cur || a > (uintptr_t)m->BufferEnd || (uintptr_t)m->BufferEnd - a < 4) { fail(RPC_X_BAD_STUB_DATA); return false; }
     memcpy(n, (void *)a, 4);
     return true;
 }
@@ -318,7 +363,8 @@ bool Eng::peek_count(uint32_t *n)
 bool Eng::count_fits(uint64_t n, uint32_t wire)
 {
     if (mode != M_UNMARSHAL) return true;
-    if (n * (wire ? wire : 1) > left()) { fail(RPC_X_BAD_STUB_DATA); return false; }
+    uint64_t prod = 0;
+    if (__builtin_mul_overflow(n, (uint64_t)(wire ? wire : 1), &prod) || prod > left()) { fail(RPC_X_BAD_STUB_DATA); return false; }
     return true;
 }
 /* the memory a referent needs: conformant ones from the count that comes first on the wire */
@@ -595,7 +641,7 @@ void Eng::iface_data(uint8_t *slot, const uint8_t *f, uint8_t *sbase)
             align(4);
             if (!err) {
                 uint64_t need = 8ull + (uint64_t)n;
-                if ((uint64_t)(uintptr_t)m->Buffer + need > 0x7FFFFFFFu) { fail(RPC_S_OUT_OF_MEMORY); return; }
+                if (need > 0x7FFFFFFFu || (uint64_t)(uintptr_t)m->Buffer > 0x7FFFFFFFu - need) { fail(RPC_S_OUT_OF_MEMORY); return; }
                 m->Buffer = (uint8_t *)((uintptr_t)m->Buffer + (size_t)need);
             }
             return;
@@ -610,7 +656,7 @@ void Eng::iface_data(uint8_t *slot, const uint8_t *f, uint8_t *sbase)
         if (hr < 0) { st->Release(); fail((DWORD)hr); return; }
         uint32_t n = (uint32_t)end;
         align(4); put(&n, 4); put(&n, 4);
-        if (!err && (size_t)(m->BufferEnd - m->Buffer) < n) fail(RPC_S_INTERNAL_ERROR);
+        if (!err && left() < n) fail(RPC_S_INTERNAL_ERROR);
         if (!err) {
             st->Seek(0, 0, nullptr);
             ULONG got = 0;
@@ -643,27 +689,6 @@ void Eng::iface_data(uint8_t *slot, const uint8_t *f, uint8_t *sbase)
 
 /* ------------------------------------------------------------------ user marshal */
 
-namespace {
-struct UmCall {
-    const USER_MARSHAL_ROUTINE_QUADRUPLE_ *q;
-    USER_MARSHAL_CB_ *cb;
-    ULONG start;
-    uint8_t *buf;
-    uint8_t *mem;
-    ULONG out_size;
-    uint8_t *out_buf;
-    int kind;   /* 0 size, 1 marshal, 2 unmarshal, 3 free */
-};
-void um_call_tramp(void *arg)
-{
-    UmCall *u = (UmCall *)arg;
-    if (u->kind == 0) u->out_size = u->q->size(&u->cb->Flags, u->start, u->mem);
-    else if (u->kind == 1) u->out_buf = u->q->marshal(&u->cb->Flags, u->buf, u->mem);
-    else if (u->kind == 2) u->out_buf = u->q->unmarshal(&u->cb->Flags, u->buf, u->mem);
-    else if (u->q->free) u->q->free(&u->cb->Flags, u->mem);
-}
-}   /* namespace */
-
 void Eng::user_marshal_data(uint8_t *mem, const uint8_t *f)
 {
     if (err) return;
@@ -684,6 +709,7 @@ void Eng::user_marshal_data(uint8_t *mem, const uint8_t *f)
     DWORD code = 0;
     if (mode == M_MARSHAL) {
         if (dry) {
+            if (!q.size) { fail(RPC_S_INTERNAL_ERROR); return; }
             ULONG start = (ULONG)(uintptr_t)m->Buffer;
             UmCall uc = { &q, &cb, start, nullptr, mem, 0, nullptr, 0 };
             if (!tt_seh_guard(um_call_tramp, &uc, nullptr, nullptr, &code)) { fail(code ? code : RPC_X_BAD_STUB_DATA); return; }
@@ -691,6 +717,7 @@ void Eng::user_marshal_data(uint8_t *mem, const uint8_t *f)
             m->Buffer = (uint8_t *)(uintptr_t)uc.out_size;
             return;
         }
+        if (!q.marshal) { fail(RPC_S_INTERNAL_ERROR); return; }
         cb.CBType = 1;
         UmCall uc = { &q, &cb, 0, m->Buffer, mem, 0, nullptr, 1 };
         if (!tt_seh_guard(um_call_tramp, &uc, nullptr, nullptr, &code)) { fail(code ? code : RPC_X_BAD_STUB_DATA); return; }
@@ -698,6 +725,7 @@ void Eng::user_marshal_data(uint8_t *mem, const uint8_t *f)
         m->Buffer = uc.out_buf;
         return;
     }
+    if (!q.unmarshal) { fail(RPC_S_INTERNAL_ERROR); return; }
     if (must_alloc) memset(mem, 0, msize);
     /* register LOG_USER before unmarshal so Eng::rollback frees partial allocations on mid-stream fault */
     if (log) log->push_back({ LOG_USER, mem, nullptr, nullptr, f });
@@ -797,7 +825,7 @@ void Eng::cstring(uint8_t *mem, const uint8_t *f, uint8_t *sbase, bool hoisted, 
         align(4);
         if (!hoisted) put(&m32, 4);
         put(&off, 4); put(&act, 4);
-        put(mem, (size_t)act * cs);
+        put(mem, (uint64_t)act * cs);
         return;
     }
     uint32_t off, act;
@@ -831,7 +859,7 @@ void Eng::fstring(uint8_t *mem, const uint8_t *f)
         if (len == size) { fail(RPC_X_INVALID_BOUND); return; }
         len++;
         uint32_t off = 0;
-        align(4); put(&off, 4); put(&len, 4); put(mem, (size_t)len * cs);
+        align(4); put(&off, 4); put(&len, 4); put(mem, (uint64_t)len * cs);
         return;
     }
     uint32_t off, act;
@@ -900,7 +928,7 @@ void Eng::free_layout(const uint8_t *pp, uint8_t *mem, uint32_t count)
         else if (*p == FC_VARIABLE_REPEAT) { iters = count; inc = u16(p + 2); start = u16(p + 4); npointers = u16(p + 6); entries = p + 8; p = entries + 8 * npointers; }
         else return;
         for (uint32_t i = 0; i < iters; i++)
-            for (uint32_t k = 0; k < npointers; k++) pointer_member(mem + start + i * inc + u16(entries + 8 * k), entries + 8 * k + 4, mem);
+            for (uint32_t k = 0; k < npointers; k++) pointer_member(mem + start + (size_t)i * inc + u16(entries + 8 * k), entries + 8 * k + 4, mem);
     }
 }
 
@@ -1114,7 +1142,7 @@ void Eng::array(uint8_t *mem, const uint8_t *f, uint8_t *sbase, bool hoisted, ui
             if (var) { put(&off, 4); put(&act, 4); }
             align(al);
             uint8_t *w = m->Buffer;
-            put(mem, (size_t)act * esize);
+            put(mem, (uint64_t)act * esize);
             if (!err && haspp) pointer_layout(pp, mem, w, act);
             break;
         }
