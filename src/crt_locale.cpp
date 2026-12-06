@@ -169,6 +169,7 @@ struct cat_spec { const tt_nls_locale *loc = nullptr; UINT cp = 65001; std::stri
 
 pthread_mutex_t intern_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<crt_locinfo *> interned;
+std::atomic<bool> crt_lconv_unsigned{false};
 crt_locinfo *intern(const cat_spec *spec)   /* spec[1..5] */
 {
     std::string key;
@@ -233,14 +234,15 @@ crt_locinfo *intern(const cat_spec *spec)   /* spec[1..5] */
     both(ml ? grouping(tt_nls_str(ml, 0x18)) : "", &c.mon_grouping, nullptr, mcp);
     both(ml ? u8(tt_nls_str(ml, 0x50)) : "", &c.positive_sign, &c.W_positive_sign, mcp);
     both(ml ? u8(tt_nls_str(ml, 0x51)) : "", &c.negative_sign, &c.W_negative_sign, mcp);
-    c.int_frac_digits = ml ? (char)info_int(ml, 0x1A) : CHAR_MAX;
-    c.frac_digits = ml ? (char)info_int(ml, 0x19) : CHAR_MAX;
-    c.p_cs_precedes = ml ? (char)info_int(ml, 0x54) : CHAR_MAX;
-    c.p_sep_by_space = ml ? (char)info_int(ml, 0x55) : CHAR_MAX;
-    c.n_cs_precedes = ml ? (char)info_int(ml, 0x56) : CHAR_MAX;
-    c.n_sep_by_space = ml ? (char)info_int(ml, 0x57) : CHAR_MAX;
-    c.p_sign_posn = ml ? (char)info_int(ml, 0x52) : CHAR_MAX;
-    c.n_sign_posn = ml ? (char)info_int(ml, 0x53) : CHAR_MAX;
+    char def_val = crt_lconv_unsigned.load(std::memory_order_acquire) ? (char)UCHAR_MAX : CHAR_MAX;
+    c.int_frac_digits = ml ? (char)info_int(ml, 0x1A) : def_val;
+    c.frac_digits = ml ? (char)info_int(ml, 0x19) : def_val;
+    c.p_cs_precedes = ml ? (char)info_int(ml, 0x54) : def_val;
+    c.p_sep_by_space = ml ? (char)info_int(ml, 0x55) : def_val;
+    c.n_cs_precedes = ml ? (char)info_int(ml, 0x56) : def_val;
+    c.n_sep_by_space = ml ? (char)info_int(ml, 0x57) : def_val;
+    c.p_sign_posn = ml ? (char)info_int(ml, 0x52) : def_val;
+    c.n_sign_posn = ml ? (char)info_int(ml, 0x53) : def_val;
     li->lconv = &li->lc;
     li->lc_time_curr = time_block(time_strings(li->cat[CRT_LC_TIME]), malloc);
     interned.push_back(li);
@@ -359,17 +361,31 @@ static CDECL char *tt_setlocale(int cat, const char *s)
 }
 void crt_lconv_init_unsigned(void)
 {
-    crt_lconv &c = c_locale()->lc;
+    c_locale();
     tt::ScopedLock l(intern_lock);
-    c.int_frac_digits = (char)UCHAR_MAX;
-    c.frac_digits = (char)UCHAR_MAX;
-    c.p_cs_precedes = (char)UCHAR_MAX;
-    c.p_sep_by_space = (char)UCHAR_MAX;
-    c.n_cs_precedes = (char)UCHAR_MAX;
-    c.n_sep_by_space = (char)UCHAR_MAX;
-    c.p_sign_posn = (char)UCHAR_MAX;
-    c.n_sign_posn = (char)UCHAR_MAX;
+    crt_lconv_unsigned.store(true, std::memory_order_release);
+    for (crt_locinfo *li : interned) {
+        if (li->cat[CRT_LC_MONETARY]) continue;
+        crt_lconv &c = li->lc;
+        __atomic_store_n(&c.int_frac_digits, (char)UCHAR_MAX, __ATOMIC_RELEASE);
+        __atomic_store_n(&c.frac_digits, (char)UCHAR_MAX, __ATOMIC_RELEASE);
+        __atomic_store_n(&c.p_cs_precedes, (char)UCHAR_MAX, __ATOMIC_RELEASE);
+        __atomic_store_n(&c.p_sep_by_space, (char)UCHAR_MAX, __ATOMIC_RELEASE);
+        __atomic_store_n(&c.n_cs_precedes, (char)UCHAR_MAX, __ATOMIC_RELEASE);
+        __atomic_store_n(&c.n_sep_by_space, (char)UCHAR_MAX, __ATOMIC_RELEASE);
+        __atomic_store_n(&c.p_sign_posn, (char)UCHAR_MAX, __ATOMIC_RELEASE);
+        __atomic_store_n(&c.n_sign_posn, (char)UCHAR_MAX, __ATOMIC_RELEASE);
+    }
 }
+void tt_crt_locale_startup(void)
+{
+    if (!global_locinfo.load(std::memory_order_acquire)) {
+        unsigned cp = c_locale_cp();
+        __atomic_store_n(&crt_lc_codepage, cp, __ATOMIC_RELEASE);
+        __atomic_store_n(&crt_lc_collate_cp, (int)cp, __ATOMIC_RELEASE);
+    }
+}
+__attribute__((constructor)) static void crt_locale_init_globals(void) { tt_crt_locale_startup(); }
 static CDECL unsigned int tt____setlc_active_func(void) { return __atomic_load_n(&crt_setlc_active, __ATOMIC_ACQUIRE); }
 static CDECL unsigned int *tt____unguarded_readlc_active_add_func(void) { return &crt_unguarded_readlc_active; }
 static CDECL WCHAR *tt__wsetlocale(int cat, const WCHAR *s)

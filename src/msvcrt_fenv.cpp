@@ -389,9 +389,15 @@ static CDECL int tt__fpieee_flt(ULONG code, fpieee_exc_ptrs *ep, fpieee_handler_
     case 0xC0000093u: bit = 0x02; break; /* STATUS_FLOAT_UNDERFLOW */
     default: return 0; /* EXCEPTION_CONTINUE_SEARCH */
     }
-    if (!ep || !ep->ExceptionRecord || !handler) return 0;
-    if (ep->ExceptionRecord->NumberParameters >= 1 && ep->ExceptionRecord->ExceptionInformation[0]) {
-        return handler((fpieee_record *)ep->ExceptionRecord->ExceptionInformation[0]);
+    if (!ep || !handler || !tt_mem_readable(ep, sizeof(fpieee_exc_ptrs))) return 0;
+    fpieee_exc_ptrs ptrs;
+    memcpy(&ptrs, ep, sizeof ptrs);
+    if (!ptrs.ExceptionRecord || !tt_mem_readable(ptrs.ExceptionRecord, sizeof(fpieee_exc_rec))) return 0;
+    fpieee_exc_rec er;
+    memcpy(&er, ptrs.ExceptionRecord, sizeof er);
+    if (er.NumberParameters >= 1 && er.ExceptionInformation[0] >= 0x10000u &&
+        tt_mem_readable((void *)er.ExceptionInformation[0], sizeof(fpieee_record))) {
+        return handler((fpieee_record *)er.ExceptionInformation[0]);
     }
     fpieee_record rec = {};
     unsigned cw = tt__control87(0, 0);

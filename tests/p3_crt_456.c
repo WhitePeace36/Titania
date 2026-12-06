@@ -11,6 +11,7 @@
 #include <math.h>
 #include <errno.h>
 #include <locale.h>
+#include <limits.h>
 
 static int g_fails = 0;
 
@@ -209,6 +210,18 @@ int main(int argc, char **argv)
     CHECK(set_ip != NULL && p_errno != NULL, "basic CRT helpers");
     set_ip((void *)test_ip_handler);
 
+    /* M6 startup check: __lc_codepage must match ___lc_codepage_func() before any locale init */
+    {
+        unsigned int *p_lc_cp0 = GPA(hMsvc, "__lc_codepage", unsigned int *);
+        unsigned int (__cdecl *p_lc_cp_fn0)(void) = GPA(hUcrt, "___lc_codepage_func", unsigned int (__cdecl *)(void));
+        CHECK(p_lc_cp0 && p_lc_cp_fn0, "early __lc_codepage exports");
+        if (p_lc_cp0 && p_lc_cp_fn0) {
+            unsigned int early_cp = *p_lc_cp0;
+            unsigned int func_cp = p_lc_cp_fn0();
+            CHECK(early_cp == func_cp, "M6 early *__lc_codepage (%u) == ___lc_codepage_func() (%u)", early_cp, func_cp);
+        }
+    }
+
     /* ================================================================ 1. Replaced Stubs */
     /* 1a. __setusermatherr */
     {
@@ -223,23 +236,32 @@ int main(int argc, char **argv)
 
         p_setmatherr(test_matherr_cb);
         g_matherr_calls = 0; g_matherr_override = 1;
+        *p_errno() = 7; /* M1: non-zero user matherr must leave errno untouched */
         double r1 = p_log(-1.0);
-        CHECK(r1 == 42.5 && g_matherr_calls == 1 && g_matherr_last_type == 1 && strcmp(g_matherr_last_name, "log") == 0,
-              "matherr log(-1): r=%g calls=%d type=%d name=%s", r1, g_matherr_calls, g_matherr_last_type, g_matherr_last_name);
+        CHECK(r1 == 42.5 && g_matherr_calls == 1 && g_matherr_last_type == 1 && strcmp(g_matherr_last_name, "log") == 0 && *p_errno() == 7,
+              "matherr log(-1): r=%g calls=%d type=%d name=%s errno=%d", r1, g_matherr_calls, g_matherr_last_type, g_matherr_last_name, *p_errno());
         double r2 = p_sqrt(-4.0);
-        CHECK(r2 == 42.5 && g_matherr_calls == 2 && g_matherr_last_type == 1 && g_matherr_last_arg1 == -4.0,
-              "matherr sqrt(-4): r=%g calls=%d type=%d", r2, g_matherr_calls, g_matherr_last_type);
+        CHECK(r2 == 42.5 && g_matherr_calls == 2 && g_matherr_last_type == 1 && g_matherr_last_arg1 == -4.0 && *p_errno() == 7,
+              "matherr sqrt(-4): r=%g calls=%d type=%d errno=%d", r2, g_matherr_calls, g_matherr_last_type, *p_errno());
         double r3 = p_o_log(0.0);
-        CHECK(r3 == 42.5 && g_matherr_calls == 3 && g_matherr_last_type == 2,
+        CHECK(r3 == 42.5 && g_matherr_calls == 3 && g_matherr_last_type == 2 && *p_errno() == 7,
               "matherr _o_log(0): r=%g calls=%d type=%d", r3, g_matherr_calls, g_matherr_last_type);
         double r4 = p_exp(1000.0);
-        CHECK(r4 == 42.5 && g_matherr_calls == 4 && g_matherr_last_type == 3,
+        CHECK(r4 == 42.5 && g_matherr_calls == 4 && g_matherr_last_type == 3 && *p_errno() == 7,
               "matherr exp(1000): r=%g calls=%d type=%d", r4, g_matherr_calls, g_matherr_last_type);
 
+        /* M1: _UNDERFLOW sets errno = ERANGE when handler returns 0 */
+        typedef double (__cdecl *ldexp_t)(double, int);
+        ldexp_t p_ldexp = GPA(hUcrt, "ldexp", ldexp_t);
+        CHECK(p_ldexp != NULL, "ldexp export");
         g_matherr_override = 0;
         *p_errno() = 0;
         double r5 = p_sqrt(-9.0);
         CHECK(isnan(r5) && *p_errno() == EDOM, "matherr return 0 sets EDOM (got %d)", *p_errno());
+        *p_errno() = 0;
+        double r6 = p_ldexp(1.0, -2000);
+        CHECK(r6 == 0.0 && g_matherr_last_type == 4 && *p_errno() == ERANGE,
+              "M1 ldexp underflow: r=%g type=%d errno=%d", r6, g_matherr_last_type, *p_errno());
         p_setmatherr(NULL);
     }
 
@@ -282,7 +304,11 @@ int main(int argc, char **argv)
         if (loc932) {
             CHECK(p_ilb_l(0x81, loc932) != 0 && p_ilb_l(0x9F, loc932) != 0 && p_o_ilb_l(0xE0, loc932) != 0 && p_o_ilb_l(0xFC, loc932) != 0,
                   "CP932 lead bytes");
-            CHECK(p_ilb_l(0x41, loc932) == 0 && p_ilb_l(0xA0, loc932) == 0 && p_ilb_l(-1, loc932) == 0,
+            /* H1: signed char negative values (-127..-2) must be recognized; EOF (-1) must return 0 */
+            signed char sc_lead1 = (signed char)0x81, sc_lead2 = (signed char)0xE0;
+            CHECK(p_ilb_l((int)sc_lead1, loc932) != 0 && p_o_ilb_l((int)sc_lead2, loc932) != 0,
+                  "H1 signed char CP932 lead bytes");
+            CHECK(p_ilb_l(0x41, loc932) == 0 && p_ilb_l(0xA0, loc932) == 0 && p_ilb_l(-1, loc932) == 0 && p_ilb_l(-200, loc932) == 0,
                   "CP932 non-lead bytes");
             p_floc(loc932);
         }
@@ -297,12 +323,14 @@ int main(int argc, char **argv)
         }
         CHECK(p_ilb(0x81) == 0 && p_o_ilb(0x81) == 0, "C locale has no lead bytes");
         if (p_sloc(LC_CTYPE, "Japanese_Japan.932")) {
-            CHECK(p_ilb(0x81) != 0 && p_o_ilb(0xE0) != 0 && p_ilb(0x7F) == 0, "active CP932 isleadbyte");
+            signed char sc81 = (signed char)0x81;
+            CHECK(p_ilb(0x81) != 0 && p_ilb((int)sc81) != 0 && p_o_ilb(0xE0) != 0 && p_ilb(0x7F) == 0 && p_ilb(-1) == 0,
+                  "active CP932 isleadbyte");
             p_sloc(LC_CTYPE, "C");
         }
     }
 
-    /* 1d. _register_thread_local_exe_atexit_callback (exit & quick_exit) */
+    /* 1d. _register_thread_local_exe_atexit_callback (exit runs it; quick_exit does NOT per L5/C++11) */
     {
         char out[4096] = {0};
         int rc1 = run_child_capture("child_atexit", out, sizeof out);
@@ -310,8 +338,8 @@ int main(int argc, char **argv)
               "child_atexit rc=%d out='%s'", rc1, out);
         memset(out, 0, sizeof out);
         int rc2 = run_child_capture("child_quick_exit", out, sizeof out);
-        CHECK(rc2 == 0 && strstr(out, "TLS_ATEXIT_RAN reason=0") != NULL,
-              "child_quick_exit rc=%d out='%s'", rc2, out);
+        CHECK(rc2 == 0 && strstr(out, "TLS_ATEXIT_RAN") == NULL,
+              "L5 child_quick_exit must not run TLS atexit cb: rc=%d out='%s'", rc2, out);
     }
 
     /* 1e. _seh_filter_exe / _o__seh_filter_exe / _seh_filter_dll / _o__seh_filter_dll */
@@ -360,6 +388,11 @@ int main(int argc, char **argv)
         CHECK(p_exe(EXCEPTION_FLT_DIVIDE_BY_ZERO, &ep) == -1, "SIGFPE dispatch");
         CHECK(g_sig_calls == 1 && g_sig_last == 8 && g_sig_fpe_sub == 0x83 && g_sig_fpecode_seen == 0x83,
               "SIGFPE subcode=0x%x fpecode=0x%x", g_sig_fpe_sub, g_sig_fpecode_seen);
+
+        /* H6: CXX_EXCEPTION (0xE06D7363) returns EXCEPTION_EXECUTE_HANDLER (1) in both exe & dll */
+        er.ExceptionCode = 0xE06D7363u;
+        CHECK(p_dll(0xE06D7363u, &ep) == 1 && p_o_dll(0xE06D7363u, &ep) == 1 && p_exe(0xE06D7363u, &ep) == 1,
+              "H6 _seh_filter_dll/exe CXX_EXCEPTION -> 1");
 
         /* Unmapped code */
         er.ExceptionCode = 0x12345678u;
@@ -433,6 +466,16 @@ int main(int argc, char **argv)
         CHECK(p_fpieee(EXCEPTION_FLT_OVERFLOW, &ep, test_fpieee_handler) == 1 && g_fpieee_calls == 1 && g_fpieee_cause == 0x04 && rec.result.fp64 == 99.0,
               "_fpieee_flt software record dispatch");
         CHECK(p_fpieee(EXCEPTION_ACCESS_VIOLATION, &ep, test_fpieee_handler) == 0, "_fpieee_flt ignores non-FP");
+        /* H7: unprobed pointers & small-int hardware ExceptionInformation[0] must not crash */
+        CHECK(p_fpieee(EXCEPTION_FLT_OVERFLOW, (EXCEPTION_POINTERS *)(uintptr_t)0x1234, test_fpieee_handler) == 0,
+              "H7 _fpieee_flt bad ep -> 0");
+        EXCEPTION_POINTERS bad_ep = { (EXCEPTION_RECORD *)(uintptr_t)0x1234, &ctx };
+        CHECK(p_fpieee(EXCEPTION_FLT_OVERFLOW, &bad_ep, test_fpieee_handler) == 0,
+              "H7 _fpieee_flt bad ExceptionRecord -> 0");
+        er.ExceptionInformation[0] = 7; /* small integer subcode, NOT a pointer */
+        g_fpieee_calls = 0; g_fpieee_cause = 0;
+        CHECK(p_fpieee(EXCEPTION_FLT_OVERFLOW, &ep, test_fpieee_handler) == 1 && g_fpieee_calls == 1 && g_fpieee_cause == 0x04,
+              "H7 _fpieee_flt small-int ExceptionInformation[0] falls back safely");
 
         /* __intrinsic_abnormal_termination */
         typedef int (__cdecl *abn_t)(void);
@@ -464,6 +507,12 @@ int main(int argc, char **argv)
               "_ecvt_s(0.00456): '%s' dp=%d sg=%d", eb, dp, sg);
         CHECK(p_ecvt_s(eb, 4, 123.45, 5, &dp, &sg) == ERANGE, "_ecvt_s small buf -> ERANGE");
         CHECK(p_ecvt_s(NULL, 10, 1.0, 2, &dp, &sg) == EINVAL, "_ecvt_s NULL -> EINVAL");
+        /* M5: _ecvt_s bufsz==0 -> EINVAL, bufsz==1 with ndigits<=0 valid, no double rounding on 4.6 */
+        CHECK(p_ecvt_s(eb, 0, 1.0, 0, &dp, &sg) == EINVAL, "M5 _ecvt_s bufsz=0 -> EINVAL");
+        CHECK(p_ecvt_s(eb, 1, 4.6, 0, &dp, &sg) == 0 && eb[0] == 0 && dp == 1,
+              "M5 _ecvt_s(4.6, 0, bufsz=1): dp=%d", dp);
+        CHECK(p_ecvt_s(eb, 1, 5.2, 0, &dp, &sg) == 0 && eb[0] == 0 && dp == 2,
+              "M5 _ecvt_s(5.2, 0, bufsz=1): dp=%d", dp);
 
         char *fs = p_fcvt(12.345, 2, &dp, &sg);
         CHECK(fs && strcmp(fs, "1235") == 0 && dp == 2 && sg == 0, "_fcvt(12.345, 2): '%s' dp=%d", fs ? fs : "", dp);
@@ -471,11 +520,22 @@ int main(int argc, char **argv)
         CHECK(p_fcvt_s(fb, sizeof fb, -0.025, 3, &dp, &sg) == 0 && strcmp(fb, "25") == 0 && dp == -1 && sg == 1,
               "_fcvt_s(-0.025, 3): '%s' dp=%d sg=%d", fb, dp, sg);
         CHECK(p_fcvt_s(fb, 2, 123.45, 2, &dp, &sg) == ERANGE && fb[0] == 0, "_fcvt_s ERANGE");
+        /* H4: _fcvt INT_MIN no UB/crash, no double rounding on 44.6/-1, carry on 60.0/-2 */
+        fs = p_fcvt(1.0, INT_MIN, &dp, &sg);
+        CHECK(fs && fs[0] == 0 && dp == 0, "H4 _fcvt(1.0, INT_MIN): '%s' dp=%d", fs ? fs : "", dp);
+        fs = p_fcvt(44.6, -1, &dp, &sg);
+        CHECK(fs && strcmp(fs, "4") == 0 && dp == 2, "H4 _fcvt(44.6, -1): '%s' dp=%d", fs ? fs : "", dp);
+        fs = p_fcvt(60.0, -2, &dp, &sg);
+        CHECK(fs && strcmp(fs, "1") == 0 && dp == 3, "H4 _fcvt(60.0, -2): '%s' dp=%d", fs ? fs : "", dp);
+        CHECK(p_fcvt_s(fb, 1, 60.0, -2, &dp, &sg) == ERANGE, "H4 _fcvt_s(60.0, -2, bufsz=1) -> ERANGE");
 
         char gb[32];
         CHECK(p_gcvt(3.14159, 4, gb) == gb && strcmp(gb, "3.142") == 0, "_gcvt: '%s'", gb);
         CHECK(p_gcvt_s(gb, sizeof gb, -42.5, 4) == 0 && strcmp(gb, "-42.5") == 0, "_gcvt_s: '%s'", gb);
-        CHECK(p_gcvt_s(gb, 3, 12345.0, 5) == ERANGE, "_gcvt_s ERANGE");
+        /* M5: _gcvt_s digits<0 or digits>=size -> EINVAL; formatted overflow -> ERANGE */
+        CHECK(p_gcvt_s(gb, sizeof gb, 1.0, -1) == EINVAL, "M5 _gcvt_s digits<0 -> EINVAL");
+        CHECK(p_gcvt_s(gb, 3, 12345.0, 5) == EINVAL, "M5 _gcvt_s digits>=size -> EINVAL");
+        CHECK(p_gcvt_s(gb, 4, 12345.0, 2) == ERANGE, "M5 _gcvt_s formatted len>=size -> ERANGE");
 
         /* __STRINGTOLD and $I10_OUTPUT */
         typedef int (__cdecl *strtold_t)(ms_ldouble *, char **, const char *, int);
@@ -493,6 +553,22 @@ int main(int argc, char **argv)
         int ir = p_i10(ld, 5, 0, &d10);
         CHECK(ir == 1 && d10.sign == '-' && d10.pos == 3 && strcmp(d10.str, "12345") == 0,
               "$I10_OUTPUT rc=%d sign='%c' pos=%d str='%s'", ir, d10.sign, d10.pos, d10.str);
+        /* H5: $I10_OUTPUT flag=1 fixed-point for values < 0.1 and rounding boundary 0.6 */
+        p_strtold(&ld, &ep, "0.05", 0);
+        memset(&d10, 0, sizeof d10);
+        ir = p_i10(ld, 2, 1, &d10);
+        CHECK(ir == 1 && d10.pos == -1 && strcmp(d10.str, "5") == 0,
+              "H5 $I10_OUTPUT(0.05, 2, 1): pos=%d str='%s'", d10.pos, d10.str);
+        p_strtold(&ld, &ep, "0.055", 0);
+        memset(&d10, 0, sizeof d10);
+        ir = p_i10(ld, 3, 1, &d10);
+        CHECK(ir == 1 && d10.pos == -1 && strcmp(d10.str, "55") == 0,
+              "H5 $I10_OUTPUT(0.055, 3, 1): pos=%d str='%s'", d10.pos, d10.str);
+        p_strtold(&ld, &ep, "0.6", 0);
+        memset(&d10, 0, sizeof d10);
+        ir = p_i10(ld, 0, 1, &d10);
+        CHECK(ir == 1 && d10.pos == 1 && strcmp(d10.str, "1") == 0,
+              "H5 $I10_OUTPUT(0.6, 0, 1): pos=%d str='%s'", d10.pos, d10.str);
         int sr_empty = p_strtold(&ld, &ep, "abc", 0);
         CHECK(sr_empty == 4, "__STRINGTOLD no digits -> 4 (got %d)", sr_empty);
     }
@@ -516,6 +592,20 @@ int main(int argc, char **argv)
         CHECK(p_pwctype_fn() == p_wctype + 1, "__pwctype_func == _wctype + 1");
         CHECK((p_ctype['A' + 1] & 1) != 0 && (p_ctype['0' + 1] & 4) != 0, "_ctype bits");
         CHECK(p_init_lconv() == 0, "__initialize_lconv_for_unsigned_char");
+        /* M6: unsigned lconv persists to newly interned locales with "C" LC_MONETARY */
+        {
+            typedef char *(__cdecl *sloc_t)(int, const char *);
+            typedef struct lconv *(__cdecl *lconv_t)(void);
+            sloc_t p_sloc2 = GPA(hUcrt, "setlocale", sloc_t);
+            lconv_t p_lconv = GPA(hUcrt, "localeconv", lconv_t);
+            if (p_sloc2 && p_lconv && p_sloc2(LC_CTYPE, "en-US")) {
+                struct lconv *lc = p_lconv();
+                CHECK(lc && (unsigned char)lc->frac_digits == 255 && (unsigned char)lc->int_frac_digits == 255,
+                      "M6 unsigned lconv persists across new interned locale (frac_digits=%u)",
+                      lc ? (unsigned char)lc->frac_digits : 0);
+                p_sloc2(LC_ALL, "C");
+            }
+        }
 
         typedef int (__cdecl *ct_l_t)(int, void *);
         typedef int (__cdecl *wct_l_t)(wchar_t, void *);
@@ -529,21 +619,25 @@ int main(int argc, char **argv)
         wcsym_t p_iswcsymf = GPA(hUcrt, "__iswcsymf", wcsym_t);
         wctrans_t_fn p_wctrans = GPA(hUcrt, "wctrans", wctrans_t_fn);
         towctrans_t_fn p_towctrans = GPA(hUcrt, "towctrans", towctrans_t_fn);
-        CHECK(p_isblank_l(' ', NULL) && p_isblank_l('\t', NULL) && !p_isblank_l('a', NULL), "_isblank_l");
-        CHECK(p_ispunct_l('!', NULL) && !p_ispunct_l('A', NULL), "_ispunct_l");
+        CHECK(p_isblank_l(' ', NULL) && p_isblank_l('\t', NULL) && !p_isblank_l('a', NULL) && !p_isblank_l(-200, NULL) && !p_isblank_l(1000, NULL),
+              "_isblank_l (incl. L3 bounds)");
+        CHECK(p_ispunct_l('!', NULL) && !p_ispunct_l('A', NULL) && !p_ispunct_l(-200, NULL) && !p_ispunct_l(1000, NULL),
+              "_ispunct_l (incl. L3 bounds)");
         CHECK(p_iswblank_l(L' ', NULL) && !p_iswblank_l(L'x', NULL), "_iswblank_l");
         CHECK(p_iswcsym(L'_') && p_iswcsym(L'9') && !p_iswcsym(L'-'), "__iswcsym");
-        CHECK(p_iswcsymf(L'_') && p_iswcsymf(L'A') && !p_iswcsymf(L'9'), "__iswcsymf");
+        CHECK(p_iswcsymf(L'_') && p_iswcsymf(L'A') && p_iswcsymf(0x00E9 /* L'é' */) && !p_iswcsymf(L'9'),
+              "__iswcsymf (incl. M2 Unicode letter)");
         unsigned short t_up = p_wctrans("toupper"), t_lo = p_wctrans("tolower");
         CHECK(t_up != 0 && t_lo != 0 && p_wctrans("bogus") == 0, "wctrans");
         CHECK(p_towctrans(L'a', t_up) == L'A' && p_towctrans(L'Z', t_lo) == L'z', "towctrans");
 
-        /* __crtGetStringTypeW */
+        /* __crtGetStringTypeW (M3: present in msvcrt, absent in ucrtbase) */
         typedef BOOL (__cdecl *gst_t)(DWORD, DWORD, const wchar_t *, int, WORD *);
         gst_t p_gst = GPA(hMsvc, "__crtGetStringTypeW", gst_t);
         WORD ct_out[2] = {0, 0};
         CHECK(p_gst && p_gst(0, CT_CTYPE1, L"A5", 2, ct_out) && (ct_out[0] & C1_UPPER) && (ct_out[1] & C1_DIGIT),
               "__crtGetStringTypeW");
+        CHECK(GetProcAddress(hUcrt, "__crtGetStringTypeW") == NULL, "M3 __crtGetStringTypeW hidden from ucrtbase");
 
         /* doserrno, terminate, _strerror, __wcserror, _aexit_rtn, _seterrormode */
         typedef int (__cdecl *gdos_t)(unsigned long *);
@@ -630,6 +724,14 @@ int main(int argc, char **argv)
         int wlen = 0; char mb[8] = {0};
         CHECK(p_wctomb_s(&wlen, mb, sizeof mb, L'Z') == 0 && wlen == 1 && mb[0] == 'Z', "wctomb_s");
         CHECK(p_wctomb_s_l(&wlen, mb, sizeof mb, L'A', NULL) == 0 && wlen == 1 && mb[0] == 'A', "_wctomb_s_l");
+        /* H2: wctomb_s(NULL, size > 0) -> EINVAL; (NULL, 0) -> 0 */
+        wlen = 99;
+        CHECK(p_wctomb_s(&wlen, NULL, 4, L'A') == EINVAL && wlen == -1, "H2 wctomb_s(NULL, 4) -> EINVAL");
+        wlen = 99;
+        CHECK(p_wctomb_s_l(&wlen, NULL, 4, L'A', NULL) == EINVAL && wlen == -1, "H2 _wctomb_s_l(NULL, 4) -> EINVAL");
+        wlen = 99;
+        CHECK(p_wctomb_s(&wlen, NULL, 0, L'A') == 0 && wlen == 0, "H2 wctomb_s(NULL, 0) -> 0");
+
         const char *msrc = "hello";
         wchar_t wdst[16];
         size_t conv = 0;
@@ -639,6 +741,31 @@ int main(int argc, char **argv)
         char ndst[16];
         CHECK(p_wcsrtombs_s(&conv, ndst, 16, &wsrc, 15, NULL) == 0 && conv == 6 && wsrc == NULL && strcmp(ndst, "world") == 0,
               "wcsrtombs_s");
+        /* H3: exact-fit _TRUNCATE -> 0 with *src==NULL; multi-byte / surrogate boundary -> ERANGE */
+        {
+            const char *exact_m = "abc";
+            CHECK(p_mbsrtowcs_s(&conv, wdst, 4, &exact_m, (size_t)-1, NULL) == 0 && conv == 4 && exact_m == NULL && wcscmp(wdst, L"abc") == 0,
+                  "H3 mbsrtowcs_s exact-fit _TRUNCATE");
+            const wchar_t *exact_w = L"abc";
+            CHECK(p_wcsrtombs_s(&conv, ndst, 4, &exact_w, (size_t)-1, NULL) == 0 && conv == 4 && exact_w == NULL && strcmp(ndst, "abc") == 0,
+                  "H3 wcsrtombs_s exact-fit _TRUNCATE");
+
+            typedef char *(__cdecl *sloc_t)(int, const char *);
+            sloc_t p_sloc3 = GPA(hUcrt, "setlocale", sloc_t);
+            if (p_sloc3 && p_sloc3(LC_CTYPE, ".UTF8")) {
+                const wchar_t wmb[] = { L'a', 0x4E2D, 0 }; /* 1 + 3 UTF-8 bytes */
+                const wchar_t *wp = wmb;
+                ndst[0] = 'X';
+                CHECK(p_wcsrtombs_s(&conv, ndst, 3, &wp, 10, NULL) == ERANGE && wp == wmb && ndst[0] == 0 && conv == 0,
+                      "H3 wcsrtombs_s multi-byte boundary -> ERANGE");
+                const char u8_emoji[] = "a\xF0\x9F\x98\x80"; /* 1 + 2 UTF-16 WCHARs */
+                const char *mp = u8_emoji;
+                wdst[0] = L'X';
+                CHECK(p_mbsrtowcs_s(&conv, wdst, 2, &mp, 10, NULL) == ERANGE && mp == u8_emoji && wdst[0] == 0 && conv == 0,
+                      "H3 mbsrtowcs_s surrogate boundary -> ERANGE");
+                p_sloc3(LC_CTYPE, "C");
+            }
+        }
 
         SetEnvironmentVariableW(L"P456_TEST_VAR", L"Val456");
         wchar_t *envv = NULL; size_t envc = 0;
@@ -661,7 +788,7 @@ int main(int argc, char **argv)
         typedef unsigned (__cdecl *gdf_t)(unsigned, ms_diskfree_t *);
         typedef intptr_t (__cdecl *ldll_t)(const char *);
         typedef int (__cdecl *udll_t)(intptr_t);
-        typedef void *(__cdecl *gdpa_t)(intptr_t, const char *, int);
+        typedef void *(__cdecl *gdpa_t)(intptr_t, const char *, intptr_t);
         typedef int (__cdecl *hwalk_t)(ms_heapinfo *);
         typedef int (__cdecl *hadd_t)(void *, size_t);
         typedef size_t (__cdecl *gsbh_t)(void);
@@ -686,13 +813,24 @@ int main(int argc, char **argv)
         CHECK(p_chdrv(99) == -1 && *p_errno() == EACCES, "_chdrive(99) -> -1/EACCES");
         char cwdbuf[MAX_PATH];
         CHECK(p_gdcwd(0, cwdbuf, sizeof cwdbuf) == cwdbuf && cwdbuf[0] != 0, "_getdcwd(0)");
+        /* M4: invalid drive -> EACCES; bad buf/size -> EINVAL */
+        *p_errno() = 0;
+        CHECK(p_gdcwd(17, cwdbuf, sizeof cwdbuf) == NULL && *p_errno() == EACCES, "M4 _getdcwd(17) -> NULL/EACCES");
+        *p_errno() = 0;
+        CHECK(p_gdcwd(0, cwdbuf, 0) == NULL && *p_errno() == EINVAL, "M4 _getdcwd(buf, 0) -> NULL/EINVAL");
+        *p_errno() = 0;
+        CHECK(p_gdcwd(0, NULL, -1) == NULL && *p_errno() == EINVAL, "M4 _getdcwd(NULL, -1) -> NULL/EINVAL");
         ms_diskfree_t df = {0, 0, 0, 0};
         CHECK(p_gdf(0, &df) == 0 && df.bytes_per_sector > 0 && df.total_clusters > 0, "_getdiskfree(0)");
-        CHECK(p_gdf(99, &df) == ERROR_INVALID_PARAMETER, "_getdiskfree(99)");
+        *p_errno() = 0;
+        CHECK(p_gdf(99, &df) == ERROR_INVALID_PARAMETER && *p_errno() == EINVAL, "L4 _getdiskfree(99) -> 87/EINVAL");
 
         intptr_t k32 = p_ldll("kernel32.dll");
         CHECK(k32 != 0 && p_gdpa(k32, "GetTickCount", -1) != NULL && p_gdpa(k32, "GetTickCount", 5) == NULL,
               "_loaddll/_getdllprocaddr");
+#ifdef __x86_64__
+        CHECK(p_gdpa(k32, NULL, (intptr_t)0x100000001LL) == NULL, "L1 _getdllprocaddr 64-bit out-of-range ordinal -> NULL");
+#endif
         CHECK(p_udll(k32) == 0, "_unloaddll");
 
         ms_heapinfo hi = { NULL, 0, 0 };

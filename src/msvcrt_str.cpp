@@ -92,15 +92,16 @@ CDECL int tt_crt::tt_isupper(int c) { return isupper(c); }
 CDECL int tt_crt::tt_islower(int c) { return islower(c); }
 CDECL int tt_crt::tt_isxdigit(int c) { return isxdigit(c); }
 static CDECL int tt_ispunct(int c) { return ispunct(c); }
-static CDECL int tt__ispunct_l(int c, void *loc) { (void)loc; return ispunct(c); }
+static CDECL int tt__ispunct_l(int c, void *loc) { (void)loc; if (c == -1 || c < -128 || c > 255) return 0; return ispunct((unsigned char)c); }
 CDECL int tt_crt::tt_isprint(int c) { return isprint(c); }
 CDECL int tt_crt::tt_isgraph(int c) { return isgraph(c); }
 CDECL int tt_crt::tt_iscntrl(int c) { return iscntrl(c); }
 static CDECL int tt_isblank(int c) { return isblank(c); }
-static CDECL int tt__isblank_l(int c, void *loc) { (void)loc; return isblank(c); }
+static CDECL int tt__isblank_l(int c, void *loc) { (void)loc; if (c == -1 || c < -128 || c > 255) return 0; return isblank((unsigned char)c); }
 static CDECL int tt__iswblank_l(WCHAR c, void *loc) { (void)loc; return c == ' ' || c == '\t'; }
+static CDECL int tt_iswalpha(WCHAR c);
 static CDECL int tt___iswcsym(WCHAR c) { return tt_iswalnum(c) || c == '_'; }
-static CDECL int tt___iswcsymf(WCHAR c) { return iswalpha(c) || c == '_'; }
+static CDECL int tt___iswcsymf(WCHAR c) { return tt_iswalpha(c) || c == '_'; }
 static CDECL unsigned short tt_wctrans(const char *prop)
 {
     if (!prop) return 0;
@@ -832,9 +833,12 @@ static CDECL int tt_wctob(WCHAR c) { char b[4]; return crt_wc_char(crt_ctype_cp(
 
 static CDECL int tt__wctomb_s_l(int *ret, char *dst, size_t size, WCHAR wc, void *loc)
 {
-    if (!dst && size > 0) { if (ret) *ret = 0; return 0; }
     if (ret) *ret = -1;
-    if (size > INT_MAX) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    if ((!dst && size > 0) || size > INT_MAX) {
+        tt_crt_invalid_parameter();
+        errno = EINVAL;
+        return EINVAL;
+    }
     if (!dst) { if (ret) *ret = 0; return 0; }
     unsigned cp = crt_ctype_cp(loc);
     char b[4];
@@ -871,12 +875,23 @@ static CDECL int tt_mbsrtowcs_s(size_t *ret, WCHAR *dst, size_t size, const char
         if (ret) *ret = n + 1;
         return 0;
     }
-    if (n < size) {
+    if (**src == 0 && n < size) {
+        wr16(dst + n, 0);
+        *src = nullptr;
+        if (ret) *ret = n + 1;
+        return 0;
+    }
+    if (trunc) {
         wr16(dst + n, 0);
         if (ret) *ret = n + 1;
-        return trunc ? 80 /* STRUNCATE */ : 0;
+        return 80 /* STRUNCATE */;
     }
-    /* filled all `size` slots with no room for NUL */
+    if (count < size) {
+        wr16(dst + n, 0);
+        if (ret) *ret = n + 1;
+        return 0;
+    }
+    /* destination buffer too small (filled size slots or next multi-WCHAR character didn't fit) */
     *src = orig;
     wr16(dst, 0);
     if (ret) *ret = 0;
@@ -908,10 +923,21 @@ static CDECL int tt_wcsrtombs_s(size_t *ret, char *dst, size_t size, const WCHAR
         if (ret) *ret = n + 1;
         return 0;
     }
-    if (n < size) {
+    if (rd16(*src) == 0 && n < size) {
+        dst[n] = 0;
+        *src = nullptr;
+        if (ret) *ret = n + 1;
+        return 0;
+    }
+    if (trunc) {
         dst[n] = 0;
         if (ret) *ret = n + 1;
-        return trunc ? 80 /* STRUNCATE */ : 0;
+        return 80 /* STRUNCATE */;
+    }
+    if (count < size) {
+        dst[n] = 0;
+        if (ret) *ret = n + 1;
+        return 0;
     }
     *src = orig;
     dst[0] = 0;

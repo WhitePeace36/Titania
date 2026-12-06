@@ -21,18 +21,12 @@ constexpr size_t EFCVT_TLS_CAP = 1024;
 
 int ecvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, int *sign)
 {
-    if (!buf || !decpt || !sign) {
+    if (!buf || !decpt || !sign || bufsz == 0) {
         tt_crt_invalid_parameter();
         errno = EINVAL;
         return EINVAL;
     }
-    if (bufsz < 2) {
-        if (bufsz) buf[0] = 0;
-        tt_crt_invalid_parameter();
-        errno = ERANGE;
-        return ERANGE;
-    }
-    /* Windows _ecvt_s requires ndigits < (int)bufsz (and leaves room for NUL); cap precision safely */
+    /* Windows _ecvt_s requires ndigits < (int)bufsz (leaves room for NUL; bufsz == 1 is valid when ndigits <= 0) */
     int want = ndigits < 0 ? 0 : ndigits;
     if ((size_t)want >= bufsz) {
         buf[0] = 0;
@@ -44,7 +38,7 @@ int ecvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, i
     if (isnan(number)) {
         const char *s = "1#QNAN";
         size_t l = strlen(s);
-        if (l >= bufsz) { buf[0] = 0; errno = ERANGE; return ERANGE; }
+        if (l >= bufsz) { buf[0] = 0; tt_crt_invalid_parameter(); errno = ERANGE; return ERANGE; }
         memcpy(buf, s, l + 1);
         *decpt = 1;
         return 0;
@@ -52,15 +46,32 @@ int ecvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, i
     if (isinf(number)) {
         const char *s = "1#INF";
         size_t l = strlen(s);
-        if (l >= bufsz) { buf[0] = 0; errno = ERANGE; return ERANGE; }
+        if (l >= bufsz) { buf[0] = 0; tt_crt_invalid_parameter(); errno = ERANGE; return ERANGE; }
         memcpy(buf, s, l + 1);
         *decpt = 1;
         return 0;
     }
     double mag = fabs(number);
-    int prec = want < 1 ? 1 : want;
+    if (mag == 0.0) {
+        *decpt = 0;
+        if (want > 0) memset(buf, '0', (size_t)want);
+        buf[want] = 0;
+        return 0;
+    }
+    if (want == 0) {
+        /* Format at full double precision to avoid double-rounding when deciding whether leading digit >= 5 */
+        char ebuf[64];
+        int len = snprintf(ebuf, sizeof ebuf, "%.16e", mag);
+        if (len <= 0) { buf[0] = 0; errno = EINVAL; return EINVAL; }
+        const char *ep = strchr(ebuf, 'e');
+        if (!ep) ep = strchr(ebuf, 'E');
+        int exp_val = ep ? atoi(ep + 1) : 0;
+        *decpt = exp_val + 1 + (ebuf[0] >= '5' ? 1 : 0);
+        buf[0] = 0;
+        return 0;
+    }
     /* limit internal snprintf precision to avoid absurd allocations while preserving exact requested digits */
-    int fmt_prec = prec > 350 ? 350 : prec;
+    int fmt_prec = want > 350 ? 350 : want;
     std::string tmp((size_t)fmt_prec + 32, '\0');
     int len = snprintf(tmp.data(), tmp.size(), "%.*e", fmt_prec - 1, mag);
     if (len < 0) { buf[0] = 0; errno = EINVAL; return EINVAL; }
@@ -77,25 +88,21 @@ int ecvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, i
     }
     while ((int)digits.size() < want) digits.push_back('0');
 
-    if (mag == 0.0) {
-        *decpt = 0;
-        if (want == 0) {
-            buf[0] = 0;
-            return 0;
-        }
-        memset(buf, '0', (size_t)want);
-        buf[want] = 0;
-        return 0;
-    }
     *decpt = exp_val + 1;
-    if (want == 0) {
-        if (!digits.empty() && digits[0] >= '5') (*decpt)++;
-        buf[0] = 0;
-        return 0;
-    }
     memcpy(buf, digits.data(), (size_t)want);
     buf[want] = 0;
     return 0;
+}
+
+/* Check whether a positive value formatted as "%.Ne" has mantissa > 5.0 (strictly > 0.5 * 10^(e+1)) */
+bool sci_rounds_up_half(const char *ebuf, const char *ep)
+{
+    if (ebuf[0] > '5') return true;
+    if (ebuf[0] < '5') return false;
+    for (const char *p = ebuf + 1; p < ep; p++) {
+        if (*p >= '1' && *p <= '9') return true;
+    }
+    return false;
 }
 
 int fcvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, int *sign, bool secure)
@@ -110,14 +117,82 @@ int fcvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, i
     if (isnan(number) || isinf(number)) {
         const char *s = isnan(number) ? "1#QNAN" : "1#INF";
         size_t l = strlen(s);
-        if (l >= bufsz) { buf[0] = 0; errno = ERANGE; return ERANGE; }
+        if (l >= bufsz) { buf[0] = 0; tt_crt_invalid_parameter(); errno = ERANGE; return ERANGE; }
         memcpy(buf, s, l + 1);
         *decpt = 1;
         return 0;
     }
     double mag = fabs(number);
-    int frac = ndigits < 0 ? 0 : ndigits;
-    if (frac > 350) frac = 350;
+    if (ndigits < 0) {
+        /* Round directly at 10^(-ndigits) without intermediate integer rounding or signed overflow on -INT_MIN */
+        if (mag == 0.0) {
+            *decpt = 0;
+            buf[0] = 0;
+            return 0;
+        }
+        uint64_t cut = (uint64_t)(-(int64_t)ndigits);
+        char ebuf[64];
+        int elen = snprintf(ebuf, sizeof ebuf, "%.17e", mag);
+        if (elen <= 0) { buf[0] = 0; errno = EINVAL; return EINVAL; }
+        const char *ep = strchr(ebuf, 'e');
+        if (!ep) ep = strchr(ebuf, 'E');
+        int e = ep ? atoi(ep + 1) : 0;
+        int64_t int_digits = (int64_t)e + 1;
+        if (int_digits < (int64_t)cut) {
+            *decpt = 0;
+            buf[0] = 0;
+            return 0;
+        }
+        if (int_digits == (int64_t)cut) {
+            if (!sci_rounds_up_half(ebuf, ep ? ep : ebuf + elen)) {
+                *decpt = 0;
+                buf[0] = 0;
+                return 0;
+            }
+            if (bufsz < 2) {
+                buf[0] = 0;
+                if (secure) { tt_crt_invalid_parameter(); errno = ERANGE; return ERANGE; }
+                *decpt = (int)(cut + 1);
+                return 0;
+            }
+            buf[0] = '1';
+            buf[1] = 0;
+            *decpt = (int)(cut + 1);
+            return 0;
+        }
+        int keep = (int)(int_digits - (int64_t)cut);
+        std::string stmp((size_t)keep + 32, '\0');
+        int slen = snprintf(stmp.data(), stmp.size(), "%.*e", keep - 1, mag);
+        if (slen <= 0) { buf[0] = 0; errno = EINVAL; return EINVAL; }
+        stmp.resize((size_t)slen);
+        size_t sepos = stmp.find('e');
+        if (sepos == std::string::npos) sepos = stmp.find('E');
+        int new_e = (sepos != std::string::npos) ? atoi(stmp.c_str() + sepos + 1) : e;
+        std::string out;
+        out.reserve((size_t)keep + 2);
+        for (size_t i = 0; i < (sepos == std::string::npos ? stmp.size() : sepos); i++) {
+            if (stmp[i] >= '0' && stmp[i] <= '9') out.push_back(stmp[i]);
+        }
+        int want_digits = (new_e + 1) - (int)cut;
+        while ((int)out.size() < want_digits) out.push_back('0');
+        if (out.size() >= bufsz) {
+            if (secure) {
+                buf[0] = 0;
+                tt_crt_invalid_parameter();
+                errno = ERANGE;
+                return ERANGE;
+            }
+            memcpy(buf, out.data(), bufsz - 1);
+            buf[bufsz - 1] = 0;
+            *decpt = new_e + 1;
+            return 0;
+        }
+        memcpy(buf, out.data(), out.size() + 1);
+        *decpt = new_e + 1;
+        return 0;
+    }
+
+    int frac = ndigits > 350 ? 350 : ndigits;
     int need = snprintf(nullptr, 0, "%.*f", frac, mag);
     if (need < 0) { buf[0] = 0; errno = EINVAL; return EINVAL; }
     std::string tmp((size_t)need + 1, '\0');
@@ -127,45 +202,6 @@ int fcvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, i
     size_t dot = tmp.find('.');
     std::string int_part = (dot == std::string::npos) ? tmp : tmp.substr(0, dot);
     std::string frac_part = (dot == std::string::npos) ? std::string() : tmp.substr(dot + 1);
-
-    if (ndigits < 0) {
-        /* round at -ndigits digits left of the decimal point */
-        int cut = -ndigits;
-        if (cut >= (int)int_part.size()) {
-            /* check rounding of top digit when cut == size */
-            bool round_up = (cut == (int)int_part.size() && !int_part.empty() && int_part[0] >= '5');
-            if (round_up) {
-                *decpt = cut + 1;
-                buf[0] = 0;
-            } else {
-                *decpt = 0;
-                buf[0] = 0;
-            }
-            return 0;
-        }
-        size_t keep = int_part.size() - (size_t)cut;
-        bool round_up = int_part[keep] >= '5';
-        std::string kept = int_part.substr(0, keep);
-        int dp = (int)int_part.size();
-        if (round_up) {
-            int carry = 1;
-            for (size_t i = kept.size(); i-- > 0 && carry;) {
-                int d = (kept[i] - '0') + carry;
-                kept[i] = (char)('0' + (d % 10));
-                carry = d / 10;
-            }
-            if (carry) { kept.insert(kept.begin(), '1'); dp++; }
-        }
-        if (kept.size() >= bufsz) {
-            buf[0] = 0;
-            tt_crt_invalid_parameter();
-            errno = ERANGE;
-            return ERANGE;
-        }
-        memcpy(buf, kept.data(), kept.size() + 1);
-        *decpt = dp;
-        return 0;
-    }
 
     /* Strip leading zeros in integer part */
     size_t nz = 0;
@@ -241,8 +277,8 @@ static CDECL int tt__gcvt_s(char *buf, size_t size, double number, int digits)
     if (digits < 0 || (size_t)digits >= size) {
         buf[0] = 0;
         tt_crt_invalid_parameter();
-        errno = ERANGE;
-        return ERANGE;
+        errno = EINVAL;
+        return EINVAL;
     }
     int fmt_digits = digits > 350 ? 350 : digits;
     int len = snprintf(nullptr, 0, "%.*g", fmt_digits, number);
@@ -310,17 +346,46 @@ static CDECL int tt_I10_OUTPUT(ms_ldouble ld80, int prec, int flag, ms_i10_outpu
         data->sign = ' ';
     }
 
-    int64_t p64 = prec;
-    if (flag & 1) {
-        int e = (ld > 0.0L) ? (1 + (int)floorl(log10l(ld))) : 0;
-        p64 += e;
-        if (e < 0) p64--;
+    if (ld == 0.0L) {
+        data->pos = 0;
+        data->len = 1;
+        strcpy(data->str, "0");
+        return 1;
     }
+
+    char ebuf[64];
+    int elen = snprintf(ebuf, sizeof ebuf, "%.21Le", ld);
+    if (elen <= 0) {
+        data->pos = 0;
+        data->len = 1;
+        strcpy(data->str, "0");
+        return 1;
+    }
+    const char *eep = strchr(ebuf, 'e');
+    if (!eep) eep = strchr(ebuf, 'E');
+    int e0 = eep ? atoi(eep + 1) : 0;
+
+    int64_t p64 = prec;
+    if (flag & 1) p64 += (int64_t)e0 + 1;
     p64--;
-    if (p64 + 1 > 21) prec = 20;
-    else if (p64 < 0) {
-        ld = 0.0L;
-        prec = 0;
+    if (p64 + 1 > 21) {
+        prec = 20;
+    } else if (p64 == -1) {
+        if (sci_rounds_up_half(ebuf, eep ? eep : ebuf + elen)) {
+            data->pos = (short)(e0 + 2);
+            data->len = 1;
+            strcpy(data->str, "1");
+        } else {
+            data->pos = 0;
+            data->len = 1;
+            strcpy(data->str, "0");
+        }
+        return 1;
+    } else if (p64 < -1) {
+        data->pos = 0;
+        data->len = 1;
+        strcpy(data->str, "0");
+        return 1;
     } else {
         prec = (int)p64;
     }
@@ -368,14 +433,14 @@ static CDECL int tt__unloaddll(intptr_t dll)
     crt_dosmaperr(err);
     return (int)err;
 }
-static CDECL void *tt__getdllprocaddr(intptr_t dll, const char *name, int ordinal)
+static CDECL void *tt__getdllprocaddr(intptr_t dll, const char *name, intptr_t ordinal)
 {
     auto gpa = k32<void *(WINAPI *)(HMODULE, const char *)>("GetProcAddress");
     if (name) {
         if (ordinal != -1) return nullptr;
         return gpa((HMODULE)dll, name);
     }
-    if ((ordinal & ~0xFFFF) != 0) return nullptr;
+    if (ordinal < 0 || ordinal > 0xFFFF) return nullptr;
     return gpa((HMODULE)dll, (const char *)(uintptr_t)(unsigned short)ordinal);
 }
 
@@ -426,12 +491,17 @@ static CDECL int tt__heapwalk(ms_heapinfo *next)
 }
 static CDECL int tt__heapset(unsigned value)
 {
+    (void)value;
+    HANDLE heap = k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")();
+    auto hl = k32<BOOL (WINAPI *)(HANDLE)>("HeapLock");
+    auto hu = k32<BOOL (WINAPI *)(HANDLE)>("HeapUnlock");
+    if (hl && !hl(heap)) return -1 /* _HEAPBADBEGIN */;
     ms_heapinfo hi = {};
     int r;
     while ((r = tt__heapwalk(&hi)) == -2 /* _HEAPOK */) {
-        if (hi._useflag == 0 /* _FREEENTRY */ && hi._pentry && hi._size)
-            memset(hi._pentry, (int)value, hi._size);
+        /* Validate walked heap entries under HeapLock; never overwrite intrusive free-list metadata */
     }
+    if (hu) hu(heap);
     return r == -5 /* _HEAPEND */ ? -2 /* _HEAPOK */ : r;
 }
 static CDECL int tt__heapadd(void *mem, size_t size)

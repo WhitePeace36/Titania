@@ -179,15 +179,19 @@ struct ms_math_exception { int type; char *name; double arg1, arg2, retval; };
 static_assert(offsetof(ms_math_exception, arg1) == (TT_64 ? 16 : 8));
 typedef int (CDECL *matherr_fn)(ms_math_exception *);
 static matherr_fn crt_matherr_func;
-static double crt_math_error(int type, const char *name, double arg1, double arg2, double retval)
+static double crt_math_error(int type, const char *name, double arg1, double arg2, double retval, int saved_errno)
 {
     ms_math_exception ex = { type, (char *)name, arg1, arg2, retval };
     matherr_fn fn = __atomic_load_n(&crt_matherr_func, __ATOMIC_ACQUIRE);
-    if (fn && fn(&ex)) return ex.retval;
+    if (fn && fn(&ex)) {
+        errno = saved_errno;
+        return ex.retval;
+    }
     switch (type) {
     case 1: /* _DOMAIN */ errno = EDOM; break;
     case 2: /* _SING */
-    case 3: /* _OVERFLOW */ errno = ERANGE; break;
+    case 3: /* _OVERFLOW */
+    case 4: /* _UNDERFLOW */ errno = ERANGE; break;
     default: break;
     }
     return ex.retval;
@@ -371,7 +375,6 @@ static CDECL void __attribute__((noreturn)) tt_exit(int c) { run_exit_fns(); { e
 static CDECL void __attribute__((noreturn)) tt__exit(int c) { tt_exit_process(c); }
 static CDECL void __attribute__((noreturn)) tt_quick_exit(int c)
 {
-    run_tls_atexit_cb();
     for (;;) {
         pthread_mutex_lock(&exit_lock);
         vfn f = n_quick_exit_fns ? quick_exit_fns[--n_quick_exit_fns] : nullptr;
@@ -448,10 +451,19 @@ static CDECL void *tt_signal(int sig, void *h)
     if (sig < 0 || sig >= 32 || h == (void *)-1) { errno = EINVAL; return (void *)-1; }
     return __atomic_exchange_n(&sig_handlers[sig], h, __ATOMIC_ACQ_REL);
 }
+static void *claim_sig_handler(int sig)
+{
+    void *h = __atomic_load_n(&sig_handlers[sig], __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (!h || h == (void *)1) return h;
+        if (__atomic_compare_exchange_n(&sig_handlers[sig], &h, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return h;
+    }
+}
 static CDECL int tt_raise(int sig)
 {
     if (sig < 0 || sig >= 32) { errno = EINVAL; return -1; }
-    void *h = __atomic_load_n(&sig_handlers[sig], __ATOMIC_ACQUIRE);
+    void *h = claim_sig_handler(sig);
     if (h == (void *)1) return 0; /* SIG_IGN */
     if (!h) { /* SIG_DFL */
         if (sig == 22 /* SIGABRT */ || sig == 2 /* SIGINT */ || sig == 15 /* SIGTERM */ ||
@@ -459,7 +471,6 @@ static CDECL int tt_raise(int sig)
             tt_exit_process(3);
         return 0;
     }
-    __atomic_store_n(&sig_handlers[sig], nullptr, __ATOMIC_RELEASE);
     if (sig == 8 /* SIGFPE */) {
         int old_fpe = crt_fpecode;
         void *old_ep = crt_xcpt_info_ptr;
@@ -501,6 +512,8 @@ static CDECL int tt__seh_filter_exe(unsigned code, void *ep)
         memcpy(&exc_code, ptrs.ExceptionRecord, sizeof(DWORD));
     int sig = 0;
     switch (exc_code) {
+    case 0xE06D7363u: /* CXX_EXCEPTION */
+        return 1; /* EXCEPTION_EXECUTE_HANDLER */
     case 0xC0000005u: /* EXCEPTION_ACCESS_VIOLATION */
         sig = 11; /* SIGSEGV */
         break;
@@ -516,12 +529,9 @@ static CDECL int tt__seh_filter_exe(unsigned code, void *ep)
     default:
         return 0; /* EXCEPTION_CONTINUE_SEARCH */
     }
-    void *h = __atomic_load_n(&sig_handlers[sig], __ATOMIC_ACQUIRE);
+    void *h = claim_sig_handler(sig);
     if (!h) return 0; /* SIG_DFL -> EXCEPTION_CONTINUE_SEARCH */
     if (h == (void *)1) return -1; /* SIG_IGN -> EXCEPTION_CONTINUE_EXECUTION */
-    __atomic_compare_exchange_n(&sig_handlers[sig], &h, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-    if (!h) return 0;
-    if (h == (void *)1) return -1;
     void *old_ep = crt_xcpt_info_ptr;
     crt_xcpt_info_ptr = ep;
     if (sig == 8) {
@@ -725,7 +735,29 @@ static CDECL int tt__wgetenv_s(size_t *req, WCHAR *buf, size_t n, const WCHAR *n
     memcpy(buf, v, l * sizeof(WCHAR));
     return 0;
 }
-static CDECL WCHAR *tt__wgetdcwd(int drive, WCHAR *b, int n) { (void)drive; return tt__wgetcwd(b, n); }
+static CDECL WCHAR *tt__wgetdcwd(int drive, WCHAR *b, int n)
+{
+    if (drive < 0 || drive > 26) { tt_crt_invalid_parameter(); errno = EACCES; return NULL; }
+    if ((b && n <= 0) || (!b && n < 0)) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
+    if (drive == 0) return tt__wgetcwd(b, n);
+    DWORD drives = k32f<DWORD (WINAPI *)(void)>("GetLogicalDrives")();
+    if (!(drives & (1u << (drive - 1)))) { errno = EACCES; return NULL; }
+    WCHAR spec[4] = { (WCHAR)('A' + drive - 1), ':', '.', 0 };
+    typedef DWORD (WINAPI *gfpn_t)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
+    gfpn_t gfpn = k32f<gfpn_t>("GetFullPathNameW");
+    DWORD need = gfpn ? gfpn(spec, 0, NULL, NULL) : 0;
+    if (!need) { errno = EACCES; return NULL; }
+    if (!b) {
+        DWORD cap = (DWORD)n > need ? (DWORD)n : need;
+        b = (WCHAR *)tt_heap_alloc((size_t)cap * sizeof(WCHAR), false);
+        if (!b) { errno = ENOMEM; return NULL; }
+        gfpn(spec, cap, b, NULL);
+        return b;
+    }
+    if ((DWORD)n < need) { errno = ERANGE; return NULL; }
+    gfpn(spec, (DWORD)n, b, NULL);
+    return b;
+}
 static int wcstombs_s_l(size_t *conv, char *d, size_t dn, const WCHAR *s, size_t n, void *loc)
 {
     if (!s) { if (conv) *conv = 0; return d && dn ? (d[0] = 0, EINVAL) : EINVAL; }
@@ -825,22 +857,24 @@ static CDECL int tt__timespec64_get(ms_timespec64 *ts, int base)
 
 /* ------------------------------------------------------------------ math (ms_abi wrappers) */
 
-static double math_check1(const char *name, double x, double r)
+static double math_check1(const char *name, double x, double r, int saved)
 {
-    if (isnan(r) && !isnan(x)) return crt_math_error(1 /* _DOMAIN */, name, x, 0.0, r);
-    if (isinf(r) && isfinite(x)) return crt_math_error(x == 0.0 ? 2 /* _SING */ : 3 /* _OVERFLOW */, name, x, 0.0, r);
+    if (isnan(r) && !isnan(x)) return crt_math_error(1 /* _DOMAIN */, name, x, 0.0, r, saved);
+    if (isinf(r) && isfinite(x)) return crt_math_error(x == 0.0 ? 2 /* _SING */ : 3 /* _OVERFLOW */, name, x, 0.0, r, saved);
+    if (r == 0.0 && isfinite(x) && errno == ERANGE && saved != ERANGE) return crt_math_error(4 /* _UNDERFLOW */, name, x, 0.0, r, saved);
     return r;
 }
-static double math_check2(const char *name, double x, double y, double r)
+static double math_check2(const char *name, double x, double y, double r, int saved)
 {
-    if (isnan(r) && !isnan(x) && !isnan(y)) return crt_math_error(1 /* _DOMAIN */, name, x, y, r);
-    if (isinf(r) && isfinite(x) && isfinite(y)) return crt_math_error(x == 0.0 ? 2 /* _SING */ : 3 /* _OVERFLOW */, name, x, y, r);
+    if (isnan(r) && !isnan(x) && !isnan(y)) return crt_math_error(1 /* _DOMAIN */, name, x, y, r, saved);
+    if (isinf(r) && isfinite(x) && isfinite(y)) return crt_math_error(x == 0.0 ? 2 /* _SING */ : 3 /* _OVERFLOW */, name, x, y, r, saved);
+    if (r == 0.0 && isfinite(x) && isfinite(y) && errno == ERANGE && saved != ERANGE) return crt_math_error(4 /* _UNDERFLOW */, name, x, y, r, saved);
     return r;
 }
-#define M1(n) static CDECL double tt_m_##n(double x) { return math_check1(#n, x, n(x)); }
-#define M2(n) static CDECL double tt_m_##n(double x, double y) { return math_check2(#n, x, y, n(x, y)); }
-#define M1F(n) static CDECL float tt_m_##n(float x) { return (float)math_check1(#n, (double)x, (double)n(x)); }
-#define M2F(n) static CDECL float tt_m_##n(float x, float y) { return (float)math_check2(#n, (double)x, (double)y, (double)n(x, y)); }
+#define M1(n) static CDECL double tt_m_##n(double x) { int s = errno; double r = n(x); return math_check1(#n, x, r, s); }
+#define M2(n) static CDECL double tt_m_##n(double x, double y) { int s = errno; double r = n(x, y); return math_check2(#n, x, y, r, s); }
+#define M1F(n) static CDECL float tt_m_##n(float x) { int s = errno; float r = n(x); return (float)math_check1(#n, (double)x, (double)r, s); }
+#define M2F(n) static CDECL float tt_m_##n(float x, float y) { int s = errno; float r = n(x, y); return (float)math_check2(#n, (double)x, (double)y, (double)r, s); }
 M1(sin) M1(cos) M1(tan) M1(asin) M1(acos) M1(atan) M1(sinh) M1(cosh) M1(tanh) M1(asinh) M1(acosh) M1(atanh)
 M1(exp) M1(exp2) M1(expm1) M1(log) M1(log10) M1(log2) M1(log1p) M1(sqrt) M1(cbrt) M1(floor) M1(ceil) M1(round) M1(trunc)
 M1(fabs) M1(rint) M1(nearbyint) M1(erf) M1(erfc) M1(tgamma) M1(lgamma) M1(logb)
@@ -850,9 +884,10 @@ M1F(sqrtf) M1F(floorf) M1F(ceilf) M1F(roundf) M1F(truncf) M1F(fabsf) M1F(sinhf) 
 M2F(powf) M2F(atan2f) M2F(fmodf) M2F(hypotf) M2F(fminf) M2F(fmaxf) M2F(copysignf)
 static CDECL double tt_ldexp(double x, int e)
 {
+    int saved = errno;
     double r = ldexp(x, e);
-    if (isfinite(x) && !isfinite(r)) return crt_math_error(3 /* _OVERFLOW */, "ldexp", x, (double)e, r);
-    if (x != 0.0 && isfinite(x) && r == 0.0) return crt_math_error(4 /* _UNDERFLOW */, "ldexp", x, (double)e, r);
+    if (isfinite(x) && !isfinite(r)) return crt_math_error(3 /* _OVERFLOW */, "ldexp", x, (double)e, r, saved);
+    if (x != 0.0 && isfinite(x) && r == 0.0) return crt_math_error(4 /* _UNDERFLOW */, "ldexp", x, (double)e, r, saved);
     return r;
 }
 static CDECL double tt_frexp(double x, int *e) { return frexp(x, e); }
@@ -860,9 +895,10 @@ static CDECL double tt_modf(double x, double *i) { return modf(x, i); }
 static CDECL float tt_modff(float x, float *i) { return modff(x, i); }
 static CDECL float tt_ldexpf(float x, int e)
 {
+    int saved = errno;
     float r = ldexpf(x, e);
-    if (isfinite(x) && !isfinite(r)) return (float)crt_math_error(3 /* _OVERFLOW */, "ldexpf", (double)x, (double)e, (double)r);
-    if (x != 0.0f && isfinite(x) && r == 0.0f) return (float)crt_math_error(4 /* _UNDERFLOW */, "ldexpf", (double)x, (double)e, (double)r);
+    if (isfinite(x) && !isfinite(r)) return (float)crt_math_error(3 /* _OVERFLOW */, "ldexpf", (double)x, (double)e, (double)r, saved);
+    if (x != 0.0f && isfinite(x) && r == 0.0f) return (float)crt_math_error(4 /* _UNDERFLOW */, "ldexpf", (double)x, (double)e, (double)r, saved);
     return r;
 }
 static CDECL float tt_frexpf(float x, int *e) { return frexpf(x, e); }
@@ -1145,13 +1181,22 @@ TT_EXPORTS("msvcrt", crt, TT_X(_set_new_handler), TT_X(_query_new_handler),
 /* sharing flags (_SH_DENYRW ...) have no POSIX equivalent; Windows apps use them on their own files */
 static CDECL WCHAR *tt__wgetcwd(WCHAR *b, int n)
 {
+    if ((b && n <= 0) || (!b && n < 0)) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
     char *a = u8_getcwd(NULL, 0);
     if (!a) return NULL;
     WCHAR *w = tt_u2w(a, -1); free(a);
-    if (!b) return w;                                        /* caller frees (malloc) */
-    size_t l = tt_wcslen(w);
-    if ((int)l + 1 > n) { free(w); errno = ERANGE; return NULL; }
-    memcpy(b, w, (l + 1) * 2); free(w);
+    if (!w) { errno = ENOMEM; return NULL; }
+    size_t need = tt_wcslen(w) + 1;
+    if (!b) {
+        size_t cap = (size_t)n > need ? (size_t)n : need;
+        b = (WCHAR *)tt_heap_alloc(cap * sizeof(WCHAR), false);
+        if (!b) { free(w); errno = ENOMEM; return NULL; }
+        memcpy(b, w, need * sizeof(WCHAR));
+        free(w);
+        return b;
+    }
+    if ((size_t)n < need) { free(w); errno = ERANGE; return NULL; }
+    memcpy(b, w, need * sizeof(WCHAR)); free(w);
     return b;
 }
 static CDECL int tt__wchdir(const WCHAR *p) { char *a = tt_w2u(p, -1); int r = u8_chdir(a); free(a); return r; }
@@ -1445,4 +1490,4 @@ TT_EXPORTS("msvcrt", crt_nls, TT_X(__crtCompareStringA), TT_X(__crtCompareString
     TT_X(__crtGetLocaleInfoW), TT_X(__crtGetStringTypeW))
 /* the UCRT has none of them */
 TT_EXPORTS("ucrtbase", crt_nls_ucrt, { "__crtCompareStringA", nullptr }, { "__crtLCMapStringA", nullptr }, { "__crtCompareStringW", nullptr },
-    { "__crtLCMapStringW", nullptr }, { "__crtGetLocaleInfoW", nullptr })
+    { "__crtLCMapStringW", nullptr }, { "__crtGetLocaleInfoW", nullptr }, { "__crtGetStringTypeW", nullptr })

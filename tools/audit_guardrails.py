@@ -215,6 +215,7 @@ EXPORT_TOMBSTONE_ALLOWLIST: Set[Tuple[str, str, str]] = {
     ("src/msvcrt.cpp", "ucrtbase", "__crtCompareStringW"),
     ("src/msvcrt.cpp", "ucrtbase", "__crtLCMapStringW"),
     ("src/msvcrt.cpp", "ucrtbase", "__crtGetLocaleInfoW"),
+    ("src/msvcrt.cpp", "ucrtbase", "__crtGetStringTypeW"),
 }
 
 

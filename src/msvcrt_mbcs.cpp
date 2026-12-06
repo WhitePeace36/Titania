@@ -82,7 +82,12 @@ BOOL valid_cp(UINT cp) { static BOOL (WINAPI *f)(UINT); if (!f) f = (BOOL (WINAP
  * tt_crt_mbcs_startup, before any program code reads _mbctype */
 __attribute__((constructor)) void mb_startup(void) { build_table(65001); }
 }
-void tt_crt_mbcs_startup(void) { build_table(acp()); }
+void tt_crt_mbcs_startup(void)
+{
+    build_table(acp());
+    extern void tt_crt_locale_startup(void);
+    tt_crt_locale_startup();
+}
 
 /* a lead byte of a double-byte code page (mbrlen in such a locale, src/msvcrt_str.cpp) */
 extern "C" bool tt_crt_cp_lead(unsigned cp, unsigned char c)
@@ -120,10 +125,11 @@ static CDECL int tt__ismbblead_l(unsigned c, void *) { return tt__ismbblead(c); 
 static CDECL int tt__ismbbtrail_l(unsigned c, void *) { return tt__ismbbtrail(c); }
 static CDECL int tt__ismbbkana(unsigned c) { return mb_cp == 932 && (ctype(c) & (M_MS | M_MP)) ? 1 : 0; }
 static CDECL int tt__ismbbkana_l(unsigned c, void *) { return tt__ismbbkana(c); }
-/* isleadbyte follows the locale's LC_CTYPE code page (DBCS lead byte -> _LEADBYTE = 0x8000) */
+/* isleadbyte follows the locale's LC_CTYPE code page (DBCS lead byte -> _LEADBYTE = 0x8000);
+ * accept signed char values (-128..255) except EOF (-1), matching Windows UCRT/Wine */
 static CDECL int tt__isleadbyte_l(int c, void *loc)
 {
-    if (c < 0 || c > 255) return 0;
+    if (c == -1 || c < -128 || c > 255) return 0;
     unsigned cp = crt_ctype_cp(loc);
     return tt_crt_cp_lead(cp, (unsigned char)c) ? 0x8000 : 0;
 }

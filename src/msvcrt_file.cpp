@@ -105,31 +105,31 @@ static CDECL int tt__chdrive(int drive)
 static CDECL char *tt__getdcwd(int drive, char *buf, int size)
 {
     if (drive < 0 || drive > 26) { tt_crt_invalid_parameter(); errno = EACCES; return NULL; }
+    if ((buf && size <= 0) || (!buf && size < 0)) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
     typedef WCHAR *(CDECL *wgetdcwd_t)(int, WCHAR *, int);
     static wgetdcwd_t wg = (wgetdcwd_t)tt_builtin_lookup("msvcrt", "_wgetdcwd");
     WCHAR *w = wg ? wg(drive, NULL, 0) : NULL;
     if (!w) return NULL;
     int need = tt_utf16_to_acp(w, -1, NULL, 0);
-    if (need <= 0) { free(w); errno = ENOENT; return NULL; }
+    if (need <= 0) { tt_heap_free(w); errno = ENOENT; return NULL; }
     if (!buf) {
         int cap = size > need ? size : need;
         buf = (char *)tt_heap_alloc((size_t)cap, false);
-        if (!buf) { free(w); errno = ENOMEM; return NULL; }
+        if (!buf) { tt_heap_free(w); errno = ENOMEM; return NULL; }
         size = cap;
     } else if (size < need) {
-        free(w);
+        tt_heap_free(w);
         errno = ERANGE;
         return NULL;
     }
     tt_utf16_to_acp(w, -1, buf, size);
-    free(w);
+    tt_heap_free(w);
     return buf;
 }
 struct ms_diskfree_t { unsigned total_clusters, avail_clusters, sectors_per_cluster, bytes_per_sector; };
 static CDECL unsigned tt__getdiskfree(unsigned disk, ms_diskfree_t *d)
 {
-    if (!d) { tt_crt_invalid_parameter(); errno = EINVAL; return 87 /* ERROR_INVALID_PARAMETER */; }
-    if (disk > 26) return 87 /* ERROR_INVALID_PARAMETER */;
+    if (!d || disk > 26) { tt_crt_invalid_parameter(); errno = EINVAL; return 87 /* ERROR_INVALID_PARAMETER */; }
     WCHAR root[4] = { (WCHAR)('@' + disk), ':', '\\', 0 };
     DWORD spc = 0, bps = 0, free_c = 0, total_c = 0;
     typedef BOOL (WINAPI *gdfs_t)(const WCHAR *, DWORD *, DWORD *, DWORD *, DWORD *);
