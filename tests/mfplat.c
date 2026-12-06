@@ -12,9 +12,12 @@
 #include <stddef.h>
 #include <string.h>
 #include <stdlib.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <mfapi.h>
 #include <mfidl.h>
+#include <wmcontainer.h>
 #include <mfreadwrite.h>
 #include <mferror.h>
 #include <mmreg.h>
@@ -3963,6 +3966,1474 @@ static void test_audio_mft_fifo_edges(void)
     if (SUCCEEDED(co_hr)) CoUninitialize();
 }
 
+/* ------------------------------------------------------------------ Topic 429: src/mf_ext.cpp, src/mf_ext_asf.cpp
+ * (the rest of mfplat.dll and mf.dll: serialization, PropVariant/format/platform/sockaddr helpers, transcode,
+ * ASF content info/profile/splitter/multiplexer/indexer/selector/sinks, aggregate source, credentials, proxies,
+ * PMP). Every entry point is looked up by name: MinGW's import libraries lack most of them. */
+#define FN429(mod, name) ((void *)GetProcAddress(mod, #name))
+#define E_INVALIDDATA_429 HRESULT_FROM_WIN32(ERROR_INVALID_DATA)
+static HRESULT mk_coll429(IMFCollection **out)
+{
+    HRESULT (WINAPI *fn)(IMFCollection **) = FN429(GetModuleHandleA("mfplat.dll"), MFCreateCollection);
+    return fn ? fn(out) : E_FAIL;
+}
+static HRESULT bs_on_stm429(IStream *stm, IMFByteStream **out)
+{
+    HRESULT (WINAPI *fn)(IStream *, IMFByteStream **) = FN429(GetModuleHandleA("mfplat.dll"), MFCreateMFByteStreamOnStream);
+    return fn ? fn(stm, out) : E_FAIL;
+}
+
+
+/* interfaces MinGW only forward-declares (Windows SDK mfidl.h order) */
+typedef struct ITranscodeProfile429 ITranscodeProfile429;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(ITranscodeProfile429 *, REFIID, void **);
+    ULONG (WINAPI *AddRef)(ITranscodeProfile429 *);
+    ULONG (WINAPI *Release)(ITranscodeProfile429 *);
+    HRESULT (WINAPI *SetAudioAttributes)(ITranscodeProfile429 *, IMFAttributes *);
+    HRESULT (WINAPI *GetAudioAttributes)(ITranscodeProfile429 *, IMFAttributes **);
+    HRESULT (WINAPI *SetVideoAttributes)(ITranscodeProfile429 *, IMFAttributes *);
+    HRESULT (WINAPI *GetVideoAttributes)(ITranscodeProfile429 *, IMFAttributes **);
+    HRESULT (WINAPI *SetContainerAttributes)(ITranscodeProfile429 *, IMFAttributes *);
+    HRESULT (WINAPI *GetContainerAttributes)(ITranscodeProfile429 *, IMFAttributes **);
+} ITranscodeProfile429Vtbl;
+struct ITranscodeProfile429 { const ITranscodeProfile429Vtbl *lpVtbl; };
+typedef struct { DWORD dwVideoStreamID; IMFMediaType *pVideoMediaType; DWORD dwAudioStreamID; IMFMediaType *pAudioMediaType; } SINK_INFO429;
+typedef struct ISinkInfo429 ISinkInfo429;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(ISinkInfo429 *, REFIID, void **);
+    ULONG (WINAPI *AddRef)(ISinkInfo429 *);
+    ULONG (WINAPI *Release)(ISinkInfo429 *);
+    HRESULT (WINAPI *SetOutputFile)(ISinkInfo429 *, LPCWSTR);
+    HRESULT (WINAPI *SetOutputByteStream)(ISinkInfo429 *, IMFActivate *);
+    HRESULT (WINAPI *SetProfile)(ISinkInfo429 *, ITranscodeProfile429 *);
+    HRESULT (WINAPI *GetSinkInfo)(ISinkInfo429 *, SINK_INFO429 *);
+} ISinkInfo429Vtbl;
+struct ISinkInfo429 { const ISinkInfo429Vtbl *lpVtbl; };
+typedef struct INetCred429 INetCred429;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(INetCred429 *, REFIID, void **);
+    ULONG (WINAPI *AddRef)(INetCred429 *);
+    ULONG (WINAPI *Release)(INetCred429 *);
+    HRESULT (WINAPI *SetUser)(INetCred429 *, BYTE *, DWORD, BOOL);
+    HRESULT (WINAPI *SetPassword)(INetCred429 *, BYTE *, DWORD, BOOL);
+    HRESULT (WINAPI *GetUser)(INetCred429 *, BYTE *, DWORD *, BOOL);
+    HRESULT (WINAPI *GetPassword)(INetCred429 *, BYTE *, DWORD *, BOOL);
+    HRESULT (WINAPI *LoggedOnUser)(INetCred429 *, BOOL *);
+} INetCred429Vtbl;
+struct INetCred429 { const INetCred429Vtbl *lpVtbl; };
+typedef struct ICredCache429 ICredCache429;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(ICredCache429 *, REFIID, void **);
+    ULONG (WINAPI *AddRef)(ICredCache429 *);
+    ULONG (WINAPI *Release)(ICredCache429 *);
+    HRESULT (WINAPI *GetCredential)(ICredCache429 *, LPCWSTR, LPCWSTR, DWORD, INetCred429 **, DWORD *);
+    HRESULT (WINAPI *SetGood)(ICredCache429 *, INetCred429 *, BOOL);
+    HRESULT (WINAPI *SetUserOptions)(ICredCache429 *, INetCred429 *, DWORD);
+} ICredCache429Vtbl;
+struct ICredCache429 { const ICredCache429Vtbl *lpVtbl; };
+typedef struct IProxy429 IProxy429;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(IProxy429 *, REFIID, void **);
+    ULONG (WINAPI *AddRef)(IProxy429 *);
+    ULONG (WINAPI *Release)(IProxy429 *);
+    HRESULT (WINAPI *FindFirstProxy)(IProxy429 *, LPCWSTR, LPCWSTR, BOOL);
+    HRESULT (WINAPI *FindNextProxy)(IProxy429 *);
+    HRESULT (WINAPI *RegisterProxyResult)(IProxy429 *, HRESULT);
+    HRESULT (WINAPI *GetCurrentProxy)(IProxy429 *, LPWSTR, DWORD *);
+    HRESULT (WINAPI *Clone)(IProxy429 *, IProxy429 **);
+} IProxy429Vtbl;
+struct IProxy429 { const IProxy429Vtbl *lpVtbl; };
+typedef struct IPmp429 IPmp429;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(IPmp429 *, REFIID, void **);
+    ULONG (WINAPI *AddRef)(IPmp429 *);
+    ULONG (WINAPI *Release)(IPmp429 *);
+    HRESULT (WINAPI *LockProcess)(IPmp429 *);
+    HRESULT (WINAPI *UnlockProcess)(IPmp429 *);
+    HRESULT (WINAPI *CreateObjectByCLSID)(IPmp429 *, REFCLSID, REFIID, void **);
+} IPmp429Vtbl;
+struct IPmp429 { const IPmp429Vtbl *lpVtbl; };
+static const GUID IID_SinkInfo429 = { 0x8cffcd2e, 0x5a03, 0x4a3a, { 0xaf, 0xf7, 0xed, 0xcd, 0x10, 0x7c, 0x62, 0x0e } };
+static const GUID IID_Profile429 = { 0x4adfdba3, 0x7ab0, 0x4953, { 0xa6, 0x2b, 0x46, 0x1e, 0x7f, 0xf3, 0xda, 0x1e } };
+static const GUID ContainerType_key429 = { 0x150ff23f, 0x4abc, 0x478b, { 0xac, 0x4f, 0xe1, 0x91, 0x6f, 0xba, 0x1c, 0xca } };
+static const GUID Container_ASF429 = { 0x430f6f6e, 0xb6bf, 0x4fc1, { 0xa0, 0xbd, 0x9e, 0xe4, 0x6e, 0xee, 0x2a, 0xfb } };
+static const GUID Container_MPEG4_429 = { 0xdc6cd05d, 0xb9d0, 0x40ef, { 0xbd, 0x35, 0xfa, 0x62, 0x2c, 0x1a, 0xb2, 0x8a } };
+static const GUID AsfHeader429 = { 0x75b22630, 0x668e, 0x11cf, { 0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c } };
+static const GUID PdPackets429 = { 0x3de649b7, 0xd76d, 0x4e66, { 0x9e, 0xc9, 0x78, 0x12, 0x0f, 0xb4, 0xc7, 0xe3 } };
+static const GUID PdMaxPacket429 = { 0x3de649bd, 0xd76d, 0x4e66, { 0x9e, 0xc9, 0x78, 0x12, 0x0f, 0xb4, 0xc7, 0xe3 } };
+static const GUID ExtId429 = { 0x399595ec, 0x8667, 0x4e2d, { 0x8f, 0xdb, 0x98, 0x81, 0x4c, 0xe7, 0x6c, 0x1e } };
+
+/* a small IMFMediaSource with one stream (aggregate source and transcode topology tests) */
+typedef struct { IMFMediaSource iface; LONG ref; IMFMediaEventQueue *q; LONG starts, stops; GUID major; DWORD id; } FakeSrc429;
+static HRESULT WINAPI fs429_qi(IMFMediaSource *s, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IMFMediaEventGenerator) || IsEqualIID(iid, &IID_IMFMediaSource)) {
+        *out = s; IMFMediaSource_AddRef(s); return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI fs429_addref(IMFMediaSource *s) { return InterlockedIncrement(&((FakeSrc429 *)s)->ref); }
+static ULONG WINAPI fs429_release(IMFMediaSource *s)
+{
+    FakeSrc429 *f = (FakeSrc429 *)s;
+    LONG r = InterlockedDecrement(&f->ref);
+    if (!r) { IMFMediaEventQueue_Release(f->q); free(f); }
+    return r;
+}
+static HRESULT WINAPI fs429_getevent(IMFMediaSource *s, DWORD flags, IMFMediaEvent **ev) { return IMFMediaEventQueue_GetEvent(((FakeSrc429 *)s)->q, flags, ev); }
+static HRESULT WINAPI fs429_begin(IMFMediaSource *s, IMFAsyncCallback *cb, IUnknown *st) { return IMFMediaEventQueue_BeginGetEvent(((FakeSrc429 *)s)->q, cb, st); }
+static HRESULT WINAPI fs429_end(IMFMediaSource *s, IMFAsyncResult *r, IMFMediaEvent **ev) { return IMFMediaEventQueue_EndGetEvent(((FakeSrc429 *)s)->q, r, ev); }
+static HRESULT WINAPI fs429_queue(IMFMediaSource *s, MediaEventType t, REFGUID ext, HRESULT hr, const PROPVARIANT *v)
+{ return IMFMediaEventQueue_QueueEventParamVar(((FakeSrc429 *)s)->q, t, ext, hr, v); }
+static HRESULT WINAPI fs429_caps(IMFMediaSource *s, DWORD *caps) { (void)s; *caps = MFMEDIASOURCE_CAN_SEEK | MFMEDIASOURCE_CAN_PAUSE; return S_OK; }
+static HRESULT WINAPI fs429_pd(IMFMediaSource *s, IMFPresentationDescriptor **pd)
+{
+    FakeSrc429 *f = (FakeSrc429 *)s;
+    IMFMediaType *mt = NULL; IMFStreamDescriptor *sd = NULL; IMFMediaTypeHandler *h = NULL;
+    HRESULT hr = MFCreateMediaType(&mt);
+    IMFMediaType_SetGUID(mt, &MF_MT_MAJOR_TYPE, &f->major);
+    IMFMediaType_SetGUID(mt, &MF_MT_SUBTYPE, IsEqualGUID(&f->major, &MFMediaType_Audio) ? &MFAudioFormat_PCM : &MFVideoFormat_RGB32);
+    if (SUCCEEDED(hr)) hr = MFCreateStreamDescriptor(f->id, 1, &mt, &sd);
+    if (SUCCEEDED(hr)) hr = IMFStreamDescriptor_GetMediaTypeHandler(sd, &h);
+    if (SUCCEEDED(hr)) hr = IMFMediaTypeHandler_SetCurrentMediaType(h, mt);
+    if (SUCCEEDED(hr)) hr = MFCreatePresentationDescriptor(1, &sd, pd);
+    if (SUCCEEDED(hr)) IMFPresentationDescriptor_SelectStream(*pd, 0);
+    if (h) IMFMediaTypeHandler_Release(h);
+    if (sd) IMFStreamDescriptor_Release(sd);
+    if (mt) IMFMediaType_Release(mt);
+    return hr;
+}
+static HRESULT WINAPI fs429_start(IMFMediaSource *s, IMFPresentationDescriptor *pd, const GUID *fmt, const PROPVARIANT *pos)
+{
+    (void)pd; (void)fmt; (void)pos;
+    InterlockedIncrement(&((FakeSrc429 *)s)->starts);
+    return IMFMediaEventQueue_QueueEventParamVar(((FakeSrc429 *)s)->q, MESourceStarted, &null_guid, S_OK, NULL);
+}
+static HRESULT WINAPI fs429_stop(IMFMediaSource *s)
+{
+    InterlockedIncrement(&((FakeSrc429 *)s)->stops);
+    return IMFMediaEventQueue_QueueEventParamVar(((FakeSrc429 *)s)->q, MESourceStopped, &null_guid, S_OK, NULL);
+}
+static HRESULT WINAPI fs429_pause(IMFMediaSource *s) { return IMFMediaEventQueue_QueueEventParamVar(((FakeSrc429 *)s)->q, MESourcePaused, &null_guid, S_OK, NULL); }
+static HRESULT WINAPI fs429_shutdown(IMFMediaSource *s) { return IMFMediaEventQueue_Shutdown(((FakeSrc429 *)s)->q); }
+static IMFMediaSourceVtbl fs429_vtbl = { fs429_qi, fs429_addref, fs429_release, fs429_getevent, fs429_begin, fs429_end, fs429_queue,
+                                         fs429_caps, fs429_pd, fs429_start, fs429_stop, fs429_pause, fs429_shutdown };
+static IMFMediaSource *fake_source429(const GUID *major, DWORD id)
+{
+    FakeSrc429 *f = calloc(1, sizeof *f);
+    f->iface.lpVtbl = &fs429_vtbl; f->ref = 1; f->major = *major; f->id = id;
+    MFCreateEventQueue(&f->q);
+    return &f->iface;
+}
+
+/* an async callback recording the status of what it was invoked for */
+typedef struct { IMFAsyncCallback iface; LONG ref; HANDLE done; HRESULT status; IMFAsyncResult *result; } Cb429;
+static HRESULT WINAPI cb429_qi(IMFAsyncCallback *c, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IMFAsyncCallback)) { *out = c; IMFAsyncCallback_AddRef(c); return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI cb429_addref(IMFAsyncCallback *c) { return InterlockedIncrement(&((Cb429 *)c)->ref); }
+static ULONG WINAPI cb429_release(IMFAsyncCallback *c) { return InterlockedDecrement(&((Cb429 *)c)->ref); }
+static HRESULT WINAPI cb429_params(IMFAsyncCallback *c, DWORD *f, DWORD *q) { (void)c; (void)f; (void)q; return E_NOTIMPL; }
+static HRESULT WINAPI cb429_invoke(IMFAsyncCallback *c, IMFAsyncResult *r)
+{
+    Cb429 *cb = (Cb429 *)c;
+    cb->status = IMFAsyncResult_GetStatus(r);
+    IMFAsyncResult_AddRef(r);
+    cb->result = r;
+    SetEvent(cb->done);
+    return S_OK;
+}
+static IMFAsyncCallbackVtbl cb429_vtbl = { cb429_qi, cb429_addref, cb429_release, cb429_params, cb429_invoke };
+
+static IMFSample *sample429(DWORD len, BYTE seed, LONGLONG t, BOOL key)
+{
+    IMFSample *s = NULL; IMFMediaBuffer *b = NULL; BYTE *p = NULL;
+    MFCreateSample(&s);
+    MFCreateMemoryBuffer(len ? len : 1, &b);
+    IMFMediaBuffer_Lock(b, &p, NULL, NULL);
+    for (DWORD i = 0; i < len; i++) p[i] = (BYTE)(i * 7 + seed);
+    IMFMediaBuffer_Unlock(b);
+    IMFMediaBuffer_SetCurrentLength(b, len);
+    IMFSample_AddBuffer(s, b);
+    IMFMediaBuffer_Release(b);
+    IMFSample_SetSampleTime(s, t);
+    IMFSample_SetSampleDuration(s, 400000);
+    if (key) IMFSample_SetUINT32(s, &MFSampleExtension_CleanPoint, 1);
+    return s;
+}
+/* TRUE when the sample holds sample429(len, seed)'s bytes */
+static BOOL sample_is429(IMFSample *s, DWORD len, BYTE seed)
+{
+    IMFMediaBuffer *b = NULL; BYTE *p = NULL; DWORD cur = 0; BOOL ok = FALSE;
+    if (FAILED(IMFSample_ConvertToContiguousBuffer(s, &b))) return FALSE;
+    if (SUCCEEDED(IMFMediaBuffer_Lock(b, &p, NULL, &cur))) {
+        ok = cur == len;
+        for (DWORD i = 0; ok && i < len; i++) ok = p[i] == (BYTE)(i * 7 + seed);
+        IMFMediaBuffer_Unlock(b);
+    }
+    IMFMediaBuffer_Release(b);
+    return ok;
+}
+static IMFMediaType *audio_type429(void)
+{
+    IMFMediaType *t = NULL;
+    MFCreateMediaType(&t);
+    IMFMediaType_SetGUID(t, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+    IMFMediaType_SetGUID(t, &MF_MT_SUBTYPE, &MFAudioFormat_PCM);
+    IMFMediaType_SetUINT32(t, &MF_MT_AUDIO_NUM_CHANNELS, 2);
+    IMFMediaType_SetUINT32(t, &MF_MT_AUDIO_SAMPLES_PER_SECOND, 44100);
+    IMFMediaType_SetUINT32(t, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+    IMFMediaType_SetUINT32(t, &MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
+    IMFMediaType_SetUINT32(t, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 176400);
+    return t;
+}
+static IMFMediaType *video_type429(void)
+{
+    static const BYTE codec[5] = { 1, 2, 3, 4, 5 };
+    IMFMediaType *t = NULL;
+    MFCreateMediaType(&t);
+    IMFMediaType_SetGUID(t, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+    IMFMediaType_SetGUID(t, &MF_MT_SUBTYPE, &MFVideoFormat_WMV3);
+    IMFMediaType_SetUINT64(t, &MF_MT_FRAME_SIZE, ((UINT64)64 << 32) | 48);
+    IMFMediaType_SetBlob(t, &MF_MT_USER_DATA, codec, sizeof codec);
+    return t;
+}
+static IStream *mem_stream429(const void *data, ULONG n)
+{
+    IStream *s = NULL;
+    if (FAILED(CreateStreamOnHGlobal(NULL, TRUE, &s))) return NULL;
+    if (n) IStream_Write(s, data, n, NULL);
+    LARGE_INTEGER zero = { 0 };
+    IStream_Seek(s, zero, STREAM_SEEK_SET, NULL);
+    return s;
+}
+/* the whole content of a stream */
+static BYTE *stream_bytes429(IStream *s, ULONG *n)
+{
+    STATSTG st = { 0 };
+    LARGE_INTEGER zero = { 0 };
+    *n = 0;
+    if (FAILED(IStream_Stat(s, &st, STATFLAG_NONAME))) return NULL;
+    BYTE *p = malloc((size_t)st.cbSize.QuadPart + 1);
+    IStream_Seek(s, zero, STREAM_SEEK_SET, NULL);
+    IStream_Read(s, p, (ULONG)st.cbSize.QuadPart, n);
+    return p;
+}
+
+static void test_mfext_serialize429(HMODULE mfplat)
+{
+    HRESULT (WINAPI *ser_pd)(IMFPresentationDescriptor *, DWORD *, BYTE **) = FN429(mfplat, MFSerializePresentationDescriptor);
+    HRESULT (WINAPI *deser_pd)(DWORD, BYTE *, IMFPresentationDescriptor **) = FN429(mfplat, MFDeserializePresentationDescriptor);
+    HRESULT (WINAPI *ser_mt)(IMFMediaType *, IStream *) = FN429(mfplat, MFSerializeMediaTypeToStream);
+    HRESULT (WINAPI *deser_mt)(IStream *, IMFMediaType **) = FN429(mfplat, MFDeserializeMediaTypeFromStream);
+    HRESULT (WINAPI *ser_ev)(IMFMediaEvent *, DWORD *, BYTE **) = FN429(mfplat, MFSerializeEvent);
+    HRESULT (WINAPI *deser_ev)(DWORD, const BYTE *, IMFMediaEvent **) = FN429(mfplat, MFDeserializeEvent);
+    HRESULT (WINAPI *pv_to)(const PROPVARIANT *, IStream *) = FN429(mfplat, PropVariantToStream);
+    HRESULT (WINAPI *pv_from)(IStream *, PROPVARIANT *) = FN429(mfplat, PropVariantFromStream);
+    HRESULT (WINAPI *copy_pv)(PROPVARIANT *, const PROPVARIANT *, DWORD) = FN429(mfplat, CopyPropVariant);
+    HRESULT (WINAPI *create_pv)(VARTYPE, DWORD, const BYTE *, PROPVARIANT *) = FN429(mfplat, CreatePropVariant);
+    HRESULT (WINAPI *destroy_pv)(PROPVARIANT *) = FN429(mfplat, DestroyPropVariant);
+    CHECK(ser_pd && deser_pd && ser_mt && deser_mt && ser_ev && deser_ev && pv_to && pv_from && copy_pv && create_pv && destroy_pv);
+    if (!ser_pd || !deser_pd || !ser_mt || !deser_mt || !ser_ev || !deser_ev || !pv_to || !pv_from || !copy_pv || !create_pv || !destroy_pv) return;
+
+    /* presentation descriptor: attributes, streams, selection, media types and the current type */
+    IMFMediaType *types[2] = { audio_type429(), video_type429() };
+    IMFStreamDescriptor *sds[2] = { NULL, NULL };
+    IMFPresentationDescriptor *pd = NULL, *pd2 = NULL;
+    CHECK(MFCreateStreamDescriptor(7, 1, &types[0], &sds[0]) == S_OK);
+    CHECK(MFCreateStreamDescriptor(9, 2, types, &sds[1]) == S_OK);
+    IMFMediaTypeHandler *h = NULL;
+    CHECK(IMFStreamDescriptor_GetMediaTypeHandler(sds[1], &h) == S_OK && IMFMediaTypeHandler_SetCurrentMediaType(h, types[1]) == S_OK);
+    IMFMediaTypeHandler_Release(h);
+    IMFStreamDescriptor_SetUINT32(sds[1], &test_key, 42);
+    CHECK(MFCreatePresentationDescriptor(2, sds, &pd) == S_OK);
+    IMFPresentationDescriptor_SetString(pd, &test_key2, L"pd attr");
+    IMFPresentationDescriptor_SelectStream(pd, 0);
+    IMFPresentationDescriptor_DeselectStream(pd, 1);
+    DWORD cb = 0; BYTE *blob = NULL;
+    CHECK(ser_pd(NULL, &cb, &blob) == E_POINTER);
+    CHECK(ser_pd(pd, &cb, &blob) == S_OK && cb > 16 && blob);
+    CHECK(deser_pd(cb, blob, &pd2) == S_OK && pd2);
+    if (pd2) {
+        DWORD n = 0, id = 0; BOOL sel = TRUE; UINT32 u = 0; WCHAR s[16] = { 0 };
+        IMFStreamDescriptor *sd = NULL;
+        IMFMediaType *cur = NULL;
+        CHECK(IMFPresentationDescriptor_GetStreamDescriptorCount(pd2, &n) == S_OK && n == 2);
+        CHECK(IMFPresentationDescriptor_GetString(pd2, &test_key2, s, 16, NULL) == S_OK && !wcscmp(s, L"pd attr"));
+        CHECK(IMFPresentationDescriptor_GetStreamDescriptorByIndex(pd2, 1, &sel, &sd) == S_OK && !sel);
+        if (sd) {
+            CHECK(IMFStreamDescriptor_GetStreamIdentifier(sd, &id) == S_OK && id == 9);
+            CHECK(IMFStreamDescriptor_GetUINT32(sd, &test_key, &u) == S_OK && u == 42);
+            CHECK(IMFStreamDescriptor_GetMediaTypeHandler(sd, &h) == S_OK);
+            CHECK(IMFMediaTypeHandler_GetMediaTypeCount(h, &n) == S_OK && n == 2);
+            CHECK(IMFMediaTypeHandler_GetCurrentMediaType(h, &cur) == S_OK);
+            if (cur) {
+                UINT64 fs = 0; GUID sub;
+                CHECK(IMFMediaType_GetUINT64(cur, &MF_MT_FRAME_SIZE, &fs) == S_OK && fs == (((UINT64)64 << 32) | 48));
+                CHECK(IMFMediaType_GetGUID(cur, &MF_MT_SUBTYPE, &sub) == S_OK && IsEqualGUID(&sub, &MFVideoFormat_WMV3));
+                IMFMediaType_Release(cur);
+            }
+            IMFMediaTypeHandler_Release(h);
+            IMFStreamDescriptor_Release(sd);
+        }
+        CHECK(IMFPresentationDescriptor_GetStreamDescriptorByIndex(pd2, 0, &sel, &sd) == S_OK && sel);
+        if (sd) IMFStreamDescriptor_Release(sd);
+        IMFPresentationDescriptor_Release(pd2);
+    }
+    pd2 = (IMFPresentationDescriptor *)1;
+    CHECK(FAILED(deser_pd(cb - 1, blob, &pd2)) && !pd2);   /* truncated */
+    blob[0] ^= 0xFF;
+    CHECK(FAILED(deser_pd(cb, blob, &pd2)) && !pd2);       /* bad magic */
+    CHECK(deser_pd(cb, NULL, &pd2) == E_POINTER);
+    CoTaskMemFree(blob);
+
+    /* media type through an IStream */
+    IStream *stm = mem_stream429(NULL, 0);
+    IMFMediaType *mt2 = NULL;
+    LARGE_INTEGER zero = { 0 };
+    CHECK(ser_mt(types[1], stm) == S_OK);
+    IStream_Seek(stm, zero, STREAM_SEEK_SET, NULL);
+    CHECK(deser_mt(stm, &mt2) == S_OK && mt2);
+    if (mt2) {
+        DWORD flags = 0;
+        CHECK(IMFMediaType_IsEqual(types[1], mt2, &flags) == S_OK);
+        IMFMediaType_Release(mt2);
+    }
+    CHECK(FAILED(deser_mt(stm, &mt2)));   /* at the end of the stream */
+    CHECK(ser_mt(NULL, stm) == E_POINTER);
+    IStream_Release(stm);
+
+    /* events: an I8 value (a PROPVARIANT record) and an attribute value (VT_LPWSTR) */
+    IMFMediaEvent *ev = NULL, *ev2 = NULL;
+    PROPVARIANT v; PropVariantInit(&v);
+    v.vt = VT_I8; v.hVal.QuadPart = 1234567890123LL;
+    CHECK(MFCreateMediaEvent(MEStreamStarted, &test_key, E_ABORT, &v, &ev) == S_OK);
+    IMFMediaEvent_SetUINT32(ev, &test_key2, 77);
+    CHECK(ser_ev(ev, &cb, &blob) == S_OK && cb && blob);
+    CHECK(deser_ev(cb, blob, &ev2) == S_OK && ev2);
+    if (ev2) {
+        MediaEventType t = 0; GUID ext; HRESULT st = S_OK; UINT32 u = 0;
+        PROPVARIANT got; PropVariantInit(&got);
+        CHECK(IMFMediaEvent_GetType(ev2, &t) == S_OK && t == MEStreamStarted);
+        CHECK(IMFMediaEvent_GetExtendedType(ev2, &ext) == S_OK && IsEqualGUID(&ext, &test_key));
+        CHECK(IMFMediaEvent_GetStatus(ev2, &st) == S_OK && st == E_ABORT);
+        CHECK(IMFMediaEvent_GetValue(ev2, &got) == S_OK && got.vt == VT_I8 && got.hVal.QuadPart == 1234567890123LL);
+        CHECK(IMFMediaEvent_GetUINT32(ev2, &test_key2, &u) == S_OK && u == 77);
+        PropVariantClear(&got);
+        IMFMediaEvent_Release(ev2);
+    }
+    CHECK(deser_ev(8, blob, &ev2) == E_INVALIDDATA_429);
+    CoTaskMemFree(blob);
+    IMFMediaEvent_Release(ev);
+    v.vt = VT_LPWSTR; v.pwszVal = (LPWSTR)L"value";
+    CHECK(MFCreateMediaEvent(MEError, &null_guid, S_OK, &v, &ev) == S_OK);
+    CHECK(ser_ev(ev, &cb, &blob) == S_OK && deser_ev(cb, blob, &ev2) == S_OK);
+    if (ev2) {
+        PROPVARIANT got; PropVariantInit(&got);
+        CHECK(IMFMediaEvent_GetValue(ev2, &got) == S_OK && got.vt == VT_LPWSTR && !wcscmp(got.pwszVal, L"value"));
+        PropVariantClear(&got);
+        IMFMediaEvent_Release(ev2);
+    }
+    CoTaskMemFree(blob);
+    IMFMediaEvent_Release(ev);
+
+    /* PROPVARIANT records: string, vector, blob, CLSID, nested variant vector; truncation; unsupported types */
+    PROPVARIANT in[5], out;
+    for (int i = 0; i < 5; i++) PropVariantInit(&in[i]);
+    in[0].vt = VT_LPWSTR; in[0].pwszVal = (LPWSTR)L"hello";
+    static ULONG elems[3] = { 1, 2, 0xFFFFFFFF };
+    in[1].vt = VT_VECTOR | VT_UI4; in[1].caul.cElems = 3; in[1].caul.pElems = elems;
+    static BYTE bl[4] = { 9, 8, 7, 6 };
+    in[2].vt = VT_BLOB; in[2].blob.cbSize = 4; in[2].blob.pBlobData = bl;
+    in[3].vt = VT_CLSID; in[3].puuid = (CLSID *)&test_key;
+    PROPVARIANT inner[2];
+    PropVariantInit(&inner[0]); PropVariantInit(&inner[1]);
+    inner[0].vt = VT_R8; inner[0].dblVal = 2.5;
+    inner[1].vt = VT_LPSTR; inner[1].pszVal = (LPSTR)"ansi";
+    in[4].vt = VT_VECTOR | VT_VARIANT; in[4].capropvar.cElems = 2; in[4].capropvar.pElems = inner;
+    stm = mem_stream429(NULL, 0);
+    for (int i = 0; i < 5; i++) CHECK(pv_to(&in[i], stm) == S_OK);
+    IStream_Seek(stm, zero, STREAM_SEEK_SET, NULL);
+    PropVariantInit(&out);
+    CHECK(pv_from(stm, &out) == S_OK && out.vt == VT_LPWSTR && !wcscmp(out.pwszVal, L"hello")); PropVariantClear(&out);
+    CHECK(pv_from(stm, &out) == S_OK && out.vt == (VT_VECTOR | VT_UI4) && out.caul.cElems == 3 && out.caul.pElems[2] == 0xFFFFFFFF); PropVariantClear(&out);
+    CHECK(pv_from(stm, &out) == S_OK && out.vt == VT_BLOB && out.blob.cbSize == 4 && out.blob.pBlobData[3] == 6); PropVariantClear(&out);
+    CHECK(pv_from(stm, &out) == S_OK && out.vt == VT_CLSID && IsEqualGUID(out.puuid, &test_key)); PropVariantClear(&out);
+    CHECK(pv_from(stm, &out) == S_OK && out.vt == (VT_VECTOR | VT_VARIANT) && out.capropvar.cElems == 2 &&
+          out.capropvar.pElems[0].vt == VT_R8 && out.capropvar.pElems[0].dblVal == 2.5 &&
+          out.capropvar.pElems[1].vt == VT_LPSTR && !strcmp(out.capropvar.pElems[1].pszVal, "ansi"));
+    PropVariantClear(&out);
+    CHECK(FAILED(pv_from(stm, &out)) && out.vt == VT_EMPTY);   /* the end */
+    IStream_Release(stm);
+    {   /* a record cut inside its string */
+        BYTE rec[] = { VT_LPWSTR, 0, 0, 0, 10, 0, 0, 0, 'a', 0 };
+        stm = mem_stream429(rec, sizeof rec);
+        CHECK(FAILED(pv_from(stm, &out)) && out.vt == VT_EMPTY);
+        IStream_Release(stm);
+    }
+    v.vt = VT_UNKNOWN; v.punkVal = NULL;
+    stm = mem_stream429(NULL, 0);
+    CHECK(pv_to(&v, stm) == DISP_E_BADVARTYPE);
+    CHECK(pv_to(NULL, stm) == E_POINTER);
+    IStream_Release(stm);
+
+    /* odd-length binary BSTR round-trip through PropVariantToStream / PropVariantFromStream */
+    {
+        PROPVARIANT bv, bv2;
+        PropVariantInit(&bv); PropVariantInit(&bv2);
+        bv.vt = VT_BSTR; bv.bstrVal = SysAllocStringByteLen("abc", 3);
+        stm = mem_stream429(NULL, 0);
+        CHECK(pv_to(&bv, stm) == S_OK);
+        IStream_Seek(stm, zero, STREAM_SEEK_SET, NULL);
+        CHECK(pv_from(stm, &bv2) == S_OK && bv2.vt == VT_BSTR && SysStringByteLen(bv2.bstrVal) == 3 && !memcmp(bv2.bstrVal, "abc", 3));
+        PropVariantClear(&bv2);
+        PropVariantClear(&bv);
+        IStream_Release(stm);
+    }
+
+    /* CopyPropVariant@12 / CreatePropVariant@16 / DestroyPropVariant@4 */
+    PROPVARIANT made;
+    PropVariantInit(&made);
+    PropVariantInit(&out);
+    CHECK(copy_pv(&out, &in[0], 0) == S_OK && out.vt == VT_LPWSTR && out.pwszVal != in[0].pwszVal && !wcscmp(out.pwszVal, L"hello"));
+    PropVariantClear(&out);
+    CHECK(copy_pv(NULL, &in[0], 0) == E_POINTER);
+    ULONG u32v = 0x12345678;
+    CHECK(create_pv(VT_UI4, sizeof u32v, (const BYTE *)&u32v, &made) == S_OK && made.vt == VT_UI4 && made.ulVal == 0x12345678);
+    CHECK(destroy_pv(&made) == S_OK && made.vt == VT_EMPTY);
+    CHECK(create_pv(VT_LPWSTR, 10, (const BYTE *)L"hello", &made) == S_OK && made.vt == VT_LPWSTR && !wcscmp(made.pwszVal, L"hello"));
+    CHECK(destroy_pv(&made) == S_OK && made.vt == VT_EMPTY);
+    CHECK(create_pv(VT_EMPTY, 0, NULL, &made) == S_OK && made.vt == VT_EMPTY);
+    CHECK(create_pv(VT_EMPTY, 0, NULL, NULL) == E_POINTER && destroy_pv(NULL) == E_POINTER);
+
+    for (int i = 0; i < 2; i++) { IMFStreamDescriptor_Release(sds[i]); IMFMediaType_Release(types[i]); }
+    IMFPresentationDescriptor_Release(pd);
+}
+
+static void test_mfext_helpers429(HMODULE mfplat)
+{
+    DWORD (WINAPI *format_tag)(const WAVEFORMATEX *) = FN429(mfplat, FormatTagFromWfx);
+    HRESULT (WINAPI *validate)(const WAVEFORMATEX *) = FN429(mfplat, ValidateWaveFormat);
+    DWORD (WINAPI *d3d_from)(const GUID *) = FN429(mfplat, GetD3DFormatFromMFSubtype);
+    HRESULT (WINAPI *am_from)(DWORD, GUID *) = FN429(mfplat, GetAMSubtypeFromD3DFormat);
+    HRESULT (WINAPI *append)(IMFCollection *, IMFCollection *) = FN429(mfplat, MFAppendCollection);
+    HRESULT (WINAPI *url_from)(LPCWSTR, LPWSTR *) = FN429(mfplat, MFCreateURLFromPath);
+    HRESULT (WINAPI *rnd)(BYTE *, DWORD) = FN429(mfplat, MFGetRandomNumber);
+    HRESULT (WINAPI *mkguid)(GUID *) = FN429(mfplat, MFCreateGuid);
+    DWORD (WINAPI *version)(void) = FN429(mfplat, MFGetPlatformVersion);
+    DWORD (WINAPI *platform)(void) = FN429(mfplat, MFGetPlatform);
+    BOOL (WINAPI *little)(void) = FN429(mfplat, MFPlatformLittleEndian);
+    BOOL (WINAPI *big)(void) = FN429(mfplat, MFPlatformBigEndian);
+    HRESULT (WINAPI *memstream)(const BYTE *, DWORD, DWORD, IStream **) = FN429(mfplat, MFCreateMemoryStream);
+    HRESULT (WINAPI *merit)(IUnknown *, UINT32, const BYTE *, DWORD *) = FN429(mfplat, MFGetMFTMerit);
+    HRESULT (WINAPI *cfg_dword)(LPCWSTR, LPCWSTR, DWORD *) = FN429(mfplat, MFGetConfigurationDWORD);
+    HANDLE (WINAPI *ioport)(void) = FN429(mfplat, MFGetIoPortHandle);
+    HRESULT (WINAPI *joinport)(HANDLE) = FN429(mfplat, MFJoinIoPort);
+    HRESULT (WINAPI *uclock)(IMFClock **) = FN429(mfplat, MFCreateSystemUnderlyingClock);
+    HRESULT (WINAPI *protect)(IMFStreamDescriptor *, BOOL) = FN429(mfplat, MFStreamDescriptorProtectMediaType);
+    HRESULT (WINAPI *record)(HRESULT) = FN429(mfplat, MFRecordError);
+    CHECK(format_tag && validate && d3d_from && am_from && append && url_from && rnd && mkguid && version && platform && little && big &&
+          memstream && merit && cfg_dword && ioport && joinport && uclock && protect && record);
+    if (!format_tag || !validate || !d3d_from || !am_from || !append || !url_from || !rnd || !mkguid || !version || !platform ||
+        !little || !big || !memstream || !merit || !cfg_dword || !ioport || !joinport || !uclock || !protect || !record) return;
+
+    /* wave formats */
+    WAVEFORMATEXTENSIBLE x = { { WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0 }, { 16 }, 3, { 0 } };
+    CHECK(format_tag(&x.Format) == WAVE_FORMAT_PCM && format_tag(NULL) == 0);
+    CHECK(validate(&x.Format) == S_OK && validate(NULL) == E_POINTER);
+    x.Format.nBlockAlign = 3;
+    CHECK(validate(&x.Format) == MF_E_INVALIDMEDIATYPE);
+    x.Format.nBlockAlign = 4;
+    x.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE; x.Format.cbSize = 22;
+    x.Format.wBitsPerSample = 32; x.Format.nBlockAlign = 8; x.Format.nAvgBytesPerSec = 384000; x.Samples.wValidBitsPerSample = 32;
+    x.SubFormat = MFAudioFormat_Float;
+    CHECK(format_tag(&x.Format) == WAVE_FORMAT_IEEE_FLOAT);
+    CHECK(validate(&x.Format) == S_OK);
+    x.Format.cbSize = 4;
+    CHECK(validate(&x.Format) == E_INVALIDARG);
+    x.Format.cbSize = 22;
+    x.Samples.wValidBitsPerSample = 33;
+    CHECK(validate(&x.Format) == MF_E_INVALIDMEDIATYPE);
+
+    /* D3DFORMAT <-> subtypes */
+    GUID g;
+    CHECK(d3d_from(&MFVideoFormat_NV12) == MAKEFOURCC('N', 'V', '1', '2'));
+    CHECK(d3d_from(&MFVideoFormat_RGB32) == D3DFMT_X8R8G8B8);
+    CHECK(d3d_from(&MEDIASUBTYPE_RGB24) == D3DFMT_R8G8B8);
+    CHECK(d3d_from(&test_key) == 0 && d3d_from(NULL) == 0);
+    CHECK(am_from(D3DFMT_X8R8G8B8, &g) == S_OK && IsEqualGUID(&g, &MEDIASUBTYPE_RGB32));
+    CHECK(am_from(D3DFMT_A8R8G8B8, &g) == S_OK && IsEqualGUID(&g, &MEDIASUBTYPE_ARGB32));
+    CHECK(am_from(MAKEFOURCC('N', 'V', '1', '2'), &g) == S_OK && IsEqualGUID(&g, &MFVideoFormat_NV12));
+    CHECK(am_from(D3DFMT_L8, &g) == MF_E_INVALIDMEDIATYPE && am_from(22, NULL) == E_POINTER);
+
+    /* collections */
+    IMFCollection *a = NULL, *b = NULL;
+    IMFAttributes *e1 = NULL, *e2 = NULL;
+    DWORD n = 0;
+    mk_coll429(&a); mk_coll429(&b);
+    MFCreateAttributes(&e1, 0); MFCreateAttributes(&e2, 0);
+    IMFCollection_AddElement(a, (IUnknown *)e1);
+    IMFCollection_AddElement(b, (IUnknown *)e2);
+    IMFCollection_AddElement(b, (IUnknown *)e1);
+    CHECK(append(a, b) == S_OK && IMFCollection_GetElementCount(a, &n) == S_OK && n == 3);
+    IUnknown *el = NULL;
+    CHECK(IMFCollection_GetElement(a, 1, &el) == S_OK && el == (IUnknown *)e2);
+    if (el) IUnknown_Release(el);
+    CHECK(append(a, a) == S_OK && IMFCollection_GetElementCount(a, &n) == S_OK && n == 6);
+    CHECK(append(NULL, b) == E_POINTER);
+    IMFCollection_Release(a); IMFCollection_Release(b);
+    IMFAttributes_Release(e1); IMFAttributes_Release(e2);
+
+    /* URLs */
+    WCHAR *url = NULL, *path = NULL;
+    CHECK(url_from(L"C:\\a b\\c.mp4", &url) == S_OK && url && !wcsncmp(url, L"file:///C:/a%20b/c.mp4", 22));
+    if (url) {
+        CHECK(MFCreatePathFromURL(url, &path) == S_OK && path && !wcscmp(path, L"C:\\a b\\c.mp4"));
+        CoTaskMemFree(path);
+        CoTaskMemFree(url);
+    }
+    CHECK(url_from(NULL, &url) == E_POINTER);
+
+    /* random numbers and GUIDs */
+    BYTE r1[32] = { 0 }, r2[32] = { 0 }, zeros[32] = { 0 };
+    CHECK(rnd(r1, sizeof r1) == S_OK && rnd(r2, sizeof r2) == S_OK && memcmp(r1, zeros, 32) && memcmp(r1, r2, 32));
+    CHECK(rnd(NULL, 4) == E_POINTER && rnd(NULL, 0) == S_OK);
+    GUID g1, g2;
+    CHECK(mkguid(&g1) == S_OK && mkguid(&g2) == S_OK && !IsEqualGUID(&g1, &g2) && (g1.Data3 >> 12) == 4 && (g1.Data4[0] & 0xC0) == 0x80);
+    CHECK(mkguid(NULL) == E_POINTER);
+
+    /* platform */
+    CHECK(version() == MF_VERSION && platform() == MF_SDK_VERSION && little() && !big());
+
+    /* memory stream */
+    IStream *stm = NULL;
+    BYTE got[8] = { 0 }; ULONG rd = 0;
+    CHECK(memstream((const BYTE *)"abcd", 4, 0, &stm) == S_OK && stm);
+    if (stm) { CHECK(IStream_Read(stm, got, 8, &rd) == S_OK && rd == 4 && !memcmp(got, "abcd", 4)); IStream_Release(stm); }
+    CHECK(memstream(NULL, 4, 0, &stm) == E_INVALIDARG && memstream(NULL, 0, 0, NULL) == E_POINTER);
+
+    /* MFT merit, configuration, the I/O port, the underlying clock, protection, error records */
+    DWORD m = 1;
+    CHECK(merit(NULL, 0, NULL, &m) == E_POINTER);
+    IMFAttributes *notmft = NULL;
+    MFCreateAttributes(&notmft, 0);
+    CHECK(merit((IUnknown *)notmft, 0, NULL, &m) == S_OK && m == 0);
+    IMFAttributes_Release(notmft);
+    DWORD cv = 0;
+    CHECK(FAILED(cfg_dword(NULL, L"TitaniaNoSuchConfigValue429", &cv)) && cfg_dword(NULL, NULL, &cv) == E_POINTER);
+    CHECK(ioport() != NULL && ioport() == ioport());
+    CHECK(joinport(NULL) == E_INVALIDARG);
+    IMFClock *clk = NULL;
+    DWORD caps = 0;
+    CHECK(uclock(&clk) == S_OK && clk && IMFClock_GetClockCharacteristics(clk, &caps) == S_OK);
+    if (clk) IMFClock_Release(clk);
+    IMFMediaType *mt = audio_type429();
+    IMFStreamDescriptor *sd = NULL;
+    UINT32 prot = 0;
+    CHECK(MFCreateStreamDescriptor(1, 1, &mt, &sd) == S_OK);
+    CHECK(protect(sd, TRUE) == S_OK && IMFStreamDescriptor_GetUINT32(sd, &MF_SD_PROTECTED, &prot) == S_OK && prot == 1);
+    CHECK(protect(sd, FALSE) == S_OK && IMFStreamDescriptor_GetUINT32(sd, &MF_SD_PROTECTED, &prot) == S_OK && prot == 0);
+    CHECK(protect(NULL, TRUE) == E_POINTER);
+    IMFStreamDescriptor_Release(sd);
+    IMFMediaType_Release(mt);
+    CHECK(record(E_ABORT) == E_ABORT);
+    /* extra platform & config helpers */
+    HRESULT (WINAPI *cfg_str)(LPCWSTR, LPCWSTR, LPWSTR, DWORD *) = FN429(mfplat, MFGetConfigurationString);
+    HRESULT (WINAPI *cfg_pol)(LPCWSTR, LPCWSTR, BYTE *, DWORD *) = FN429(mfplat, MFGetConfigurationPolicy);
+    HRESULT (WINAPI *cfg_store)(LPCWSTR, LPCWSTR, DWORD, IPropertyStore **) = FN429(mfplat, MFGetConfigurationStore);
+    BOOL (WINAPI *feat)(DWORD) = FN429(mfplat, MFIsFeatureEnabled);
+    BOOL (WINAPI *qthr)(DWORD) = FN429(mfplat, MFIsQueueThread);
+    HRESULT (WINAPI *blk)(void) = FN429(mfplat, MFBlockThread);
+    HRESULT (WINAPI *unblk)(void) = FN429(mfplat, MFUnblockThread);
+    HRESULT (WINAPI *privq)(DWORD *) = FN429(mfplat, MFGetPrivateWorkqueues);
+    HRESULT (WINAPI *tr_err)(HRESULT, const char *, DWORD, const char *, DWORD) = FN429(mfplat, MFTraceError);
+    void (WINAPI *tr_enter)(const char *, const void *, DWORD, DWORD) = FN429(mfplat, MFTraceFuncEnter);
+    CHECK(cfg_str && cfg_pol && cfg_store && feat && qthr && blk && unblk && privq && tr_err && tr_enter);
+    if (cfg_str && cfg_pol && cfg_store && feat && qthr && blk && unblk && privq && tr_err && tr_enter) {
+        WCHAR sb[16]; DWORD sc = 16, pcv = sizeof cv;
+        CHECK(FAILED(cfg_str(NULL, L"TitaniaNoSuchConfigStr429", sb, &sc)));
+        CHECK(FAILED(cfg_pol(NULL, L"TitaniaNoSuchPolicy429", (BYTE *)&cv, &pcv)));
+        IPropertyStore *ps = NULL;
+        CHECK(cfg_store(NULL, NULL, 0, &ps) == S_OK && ps);
+        if (ps) IPropertyStore_Release(ps);
+        CHECK(!feat(1) && !qthr(0) && blk() == S_OK && unblk() == S_OK);
+        DWORD pq = 99;
+        CHECK(privq(&pq) == S_OK && pq == 0 && privq(NULL) == E_POINTER);
+        CHECK(tr_err(E_FAIL, "mfplat.c", 1, "test_mfext_helpers429", 0) == E_FAIL);
+        tr_enter("test_mfext_helpers429", NULL, 0, 0);
+    }
+
+}
+
+static void test_mfext_net429(HMODULE mfplat, HMODULE mf)
+{
+    HRESULT (WINAPI *from_name)(LPCWSTR, void *, DWORD *) = FN429(mfplat, MFGetSockaddrFromNumericName);
+    HRESULT (WINAPI *to_name)(const void *, DWORD, LPWSTR, DWORD *, DWORD) = FN429(mfplat, MFGetNumericNameFromSockaddr);
+    BOOL (WINAPI *compare)(const void *, const void *) = FN429(mfplat, MFCompareSockaddrAddresses);
+    HRESULT (WINAPI *any)(USHORT, void *) = FN429(mfplat, MFSetSockaddrAny);
+    HRESULT (WINAPI *cred_cache)(ICredCache429 **) = FN429(mf, MFCreateCredentialCache);
+    HRESULT (WINAPI *proxy)(LPCWSTR, IPropertyStore *, IProxy429 **) = FN429(mf, MFCreateProxyLocator);
+    CHECK(from_name && to_name && compare && any && cred_cache && proxy);
+    if (!from_name || !to_name || !compare || !any || !cred_cache || !proxy) return;
+
+    SOCKADDR_STORAGE s1, s2, s3;
+    DWORD len = sizeof s1;
+    WCHAR name[64];
+    DWORD cch = 64;
+    CHECK(from_name(L"192.168.1.5:8080", &s1, &len) == S_OK && len == sizeof(SOCKADDR_IN) && s1.ss_family == AF_INET &&
+          ((SOCKADDR_IN *)&s1)->sin_port == htons(8080));
+    CHECK(to_name(&s1, len, name, &cch, 0) == S_OK && !wcscmp(name, L"192.168.1.5") && cch == 12);
+    cch = 3;
+    CHECK(to_name(&s1, len, name, &cch, 0) == E_NOT_SUFFICIENT_BUFFER && cch == 12);
+    len = sizeof s2;
+    CHECK(from_name(L"192.168.1.5:9", &s2, &len) == S_OK && compare(&s1, &s2));   /* ports do not matter */
+    len = sizeof s3;
+    CHECK(from_name(L"[::1]:554", &s3, &len) == S_OK && len == sizeof(SOCKADDR_IN6) && s3.ss_family == AF_INET6 &&
+          ((SOCKADDR_IN6 *)&s3)->sin6_port == htons(554));
+    cch = 64;
+    CHECK(to_name(&s3, len, name, &cch, 0) == S_OK && !wcscmp(name, L"::1"));
+    CHECK(!compare(&s1, &s3));
+    len = 8;
+    CHECK(from_name(L"10.0.0.1", &s2, &len) == E_NOT_SUFFICIENT_BUFFER && len == sizeof(SOCKADDR_IN));
+    len = sizeof s2;
+    CHECK(from_name(L"not.numeric", &s2, &len) == E_INVALIDARG && from_name(NULL, &s2, &len) == E_POINTER);
+    memset(&s2, 0xCC, sizeof s2);
+    CHECK(any(AF_INET6, &s2) == S_OK && s2.ss_family == AF_INET6 && IN6_IS_ADDR_UNSPECIFIED(&((SOCKADDR_IN6 *)&s2)->sin6_addr));
+    CHECK(any(AF_IPX, &s2) == E_INVALIDARG);
+
+    /* the credential cache */
+    ICredCache429 *cache = NULL;
+    INetCred429 *c1 = NULL, *c2 = NULL;
+    DWORD req = 0, cb = 0;
+    BYTE buf[16];
+    CHECK(cred_cache(&cache) == S_OK && cache);
+    if (cache) {
+        CHECK(cache->lpVtbl->GetCredential(cache, L"http://Host/a", L"realm", 0, &c1, &req) == S_OK && c1 && req == 1);   /* REQUIRE_PROMPT */
+        CHECK(c1->lpVtbl->SetUser(c1, (BYTE *)"user", 4, FALSE) == S_OK && c1->lpVtbl->SetPassword(c1, (BYTE *)"pw", 2, FALSE) == S_OK);
+        CHECK(cache->lpVtbl->GetCredential(cache, L"HTTP://host/A", L"REALM", 0, &c2, &req) == S_OK && c2 == c1 && req == 0);
+        CHECK(c2->lpVtbl->GetUser(c2, NULL, &cb, FALSE) == S_OK && cb == 4);
+        cb = 2;
+        CHECK(c2->lpVtbl->GetUser(c2, buf, &cb, FALSE) == E_NOT_SUFFICIENT_BUFFER && cb == 4);
+        cb = sizeof buf;
+        CHECK(c2->lpVtbl->GetPassword(c2, buf, &cb, FALSE) == S_OK && cb == 2 && !memcmp(buf, "pw", 2));
+        c2->lpVtbl->Release(c2);
+        CHECK(cache->lpVtbl->SetUserOptions(cache, c1, 1 /* SAVE */) == S_OK && cache->lpVtbl->SetGood(cache, c1, FALSE) == S_OK);
+        CHECK(cache->lpVtbl->GetCredential(cache, L"http://host/a", L"realm", 0, &c2, &req) == S_OK && req == 3);   /* PROMPT | SAVE_SELECTED */
+        c2->lpVtbl->Release(c2);
+        BOOL logged = FALSE;
+        CHECK(cache->lpVtbl->GetCredential(cache, L"http://other/", NULL, 4 /* LOGGED_ON_USER */, &c2, &req) == S_OK && req == 0 &&
+              c2->lpVtbl->LoggedOnUser(c2, &logged) == S_OK && logged);
+        c2->lpVtbl->Release(c2);
+        CHECK(cache->lpVtbl->SetGood(cache, NULL, TRUE) == E_POINTER);
+        c1->lpVtbl->Release(c1);
+        cache->lpVtbl->Release(cache);
+    }
+
+    /* the proxy locator: at least the direct connection */
+    IProxy429 *loc = NULL, *clone = NULL;
+    CHECK(proxy(L"HTTP", NULL, &loc) == S_OK && loc);
+    if (loc) {
+        cch = 0;
+        CHECK(loc->lpVtbl->GetCurrentProxy(loc, NULL, &cch) == MF_E_INVALIDREQUEST);
+        CHECK(loc->lpVtbl->FindFirstProxy(loc, L"host", L"http://host/", FALSE) == S_OK);
+        CHECK(loc->lpVtbl->GetCurrentProxy(loc, NULL, &cch) == E_NOT_SUFFICIENT_BUFFER && cch >= 1);
+        HRESULT hr = S_OK;
+        int steps = 0;
+        while (hr == S_OK && steps < 8) { hr = loc->lpVtbl->FindNextProxy(loc); steps++; }
+        CHECK(hr == HRESULT_FROM_WIN32(ERROR_NO_MORE_ITEMS));
+        cch = 64;
+        CHECK(loc->lpVtbl->GetCurrentProxy(loc, name, &cch) == S_OK && cch == 1 && !name[0]);   /* last: direct */
+        CHECK(loc->lpVtbl->RegisterProxyResult(loc, S_OK) == S_OK && loc->lpVtbl->Clone(loc, &clone) == S_OK && clone);
+        if (clone) clone->lpVtbl->Release(clone);
+        loc->lpVtbl->Release(loc);
+    }
+    CHECK(proxy(NULL, NULL, &loc) == E_POINTER);
+    /* sockets, adapters, async host lookup */
+    HRESULT (WINAPI *mk_sock)(int, int, int, SOCKET *) = FN429(mfplat, MFCreateSocket);
+    HRESULT (WINAPI *mk_lstn)(int, USHORT, SOCKET *) = FN429(mfplat, MFCreateSocketListener);
+    HRESULT (WINAPI *mk_udp)(const void *, DWORD, DWORD, DWORD, DWORD, SOCKET *, SOCKET *, USHORT *, USHORT *) = FN429(mfplat, MFCreateUdpSockets);
+    HRESULT (WINAPI *get_adap)(ULONG, void **) = FN429(mfplat, MFGetAdaptersAddresses);
+    HRESULT (WINAPI *free_adap)(void *) = FN429(mfplat, MFFreeAdaptersAddresses);
+    HRESULT (WINAPI *beg_host)(LPCWSTR, IMFAsyncCallback *, IUnknown *) = FN429(mfplat, MFBeginGetHostByName);
+    HRESULT (WINAPI *end_host)(IMFAsyncResult *, void *, DWORD *) = FN429(mfplat, MFEndGetHostByName);
+    CHECK(mk_sock && mk_lstn && mk_udp && get_adap && free_adap && beg_host && end_host);
+    if (mk_sock && mk_lstn && mk_udp && get_adap && free_adap && beg_host && end_host) {
+        SOCKET s = INVALID_SOCKET, s_rtp = INVALID_SOCKET, s_rtcp = INVALID_SOCKET;
+        USHORT rp = 0, cp = 0;
+        CHECK(mk_sock(AF_INET, SOCK_STREAM, IPPROTO_TCP, &s) == S_OK && s != INVALID_SOCKET);
+        if (s != INVALID_SOCKET) closesocket(s);
+        CHECK(mk_sock(AF_IPX, SOCK_STREAM, 0, &s) == E_INVALIDARG);
+        CHECK(mk_lstn(AF_INET, 0, &s) == S_OK && s != INVALID_SOCKET);
+        if (s != INVALID_SOCKET) closesocket(s);
+        CHECK(mk_udp(NULL, 0, 0, 0, 0, &s_rtp, &s_rtcp, &rp, &cp) == S_OK && s_rtp != INVALID_SOCKET && s_rtcp != INVALID_SOCKET &&
+              (rp & 1) == 0 && cp == rp + 1);
+        if (s_rtp != INVALID_SOCKET) closesocket(s_rtp);
+        if (s_rtcp != INVALID_SOCKET) closesocket(s_rtcp);
+        void *al = NULL;
+        CHECK(get_adap(AF_UNSPEC, &al) == S_OK);
+        CHECK(free_adap(al) == S_OK);
+        Cb429 hcb = { { &cb429_vtbl }, 1, CreateEventW(NULL, TRUE, FALSE, NULL), E_FAIL, NULL };
+        CHECK(beg_host(L"127.0.0.1", &hcb.iface, NULL) == S_OK);
+        CHECK(WaitForSingleObject(hcb.done, 5000) == WAIT_OBJECT_0 && hcb.status == S_OK && hcb.result);
+        if (hcb.result) {
+            SOCKADDR_STORAGE hs; DWORD hlen = sizeof hs;
+            CHECK(end_host(hcb.result, &hs, &hlen) == S_OK && hs.ss_family == AF_INET);
+            IMFAsyncResult_Release(hcb.result);
+        }
+        CloseHandle(hcb.done);
+    }
+
+}
+
+static void test_mfext_propstore429(HMODULE mf)
+{
+    HRESULT (WINAPI *copy_store)(IPropertyStore *, IPropertyStore *, DWORD) = FN429(mf, CopyPropertyStore);
+    HRESULT (WINAPI *merge_store)(IPropertyStore *, IPropertyStore *, DWORD) = FN429(mf, MergePropertyStore);
+    HRESULT (WINAPI *append)(PROPVARIANT *, const PROPVARIANT *) = FN429(mf, AppendPropVariant);
+    HRESULT (WINAPI *extract)(const PROPVARIANT *, ULONG, PROPVARIANT *) = FN429(mf, ExtractPropVariant);
+    HRESULT (WINAPI *convert)(PROPVARIANT *, VARTYPE) = FN429(mf, ConvertPropVariant);
+    HRESULT (WINAPI *mk_offset)(DWORD, LONGLONG, PROPVARIANT *) = FN429(mf, MFCreateSequencerSegmentOffset);
+    HRESULT (WINAPI *read_offset)(const PROPVARIANT *, DWORD *, LONGLONG *) = FN429(mf, MFReadSequencerSegmentOffset);
+    CHECK(copy_store && merge_store && append && extract && convert && read_offset);
+    if (!copy_store || !merge_store || !append || !extract || !convert || !read_offset) return;
+
+    static const PROPERTYKEY ka = { { 0x1234, 0, 0, { 1 } }, 2 }, kb = { { 0x1234, 0, 0, { 1 } }, 3 };
+    IPropertyStore *src = NULL, *dst = NULL;
+    PROPVARIANT v, got;
+    PropVariantInit(&v); PropVariantInit(&got);
+    CHECK(PSCreateMemoryPropertyStore(&IID_IPropertyStore, (void **)&src) == S_OK);
+    CHECK(PSCreateMemoryPropertyStore(&IID_IPropertyStore, (void **)&dst) == S_OK);
+    v.vt = VT_UI4; v.ulVal = 1; IPropertyStore_SetValue(src, &ka, &v);
+    v.vt = VT_LPWSTR; v.pwszVal = (LPWSTR)L"x"; IPropertyStore_SetValue(src, &kb, &v);
+    v.vt = VT_UI4; v.ulVal = 9; IPropertyStore_SetValue(dst, &ka, &v);
+    CHECK(merge_store(src, dst, 0) == S_OK);
+    CHECK(IPropertyStore_GetValue(dst, &ka, &got) == S_OK && got.vt == VT_UI4 && got.ulVal == 9); PropVariantClear(&got);
+    CHECK(IPropertyStore_GetValue(dst, &kb, &got) == S_OK && got.vt == VT_LPWSTR && !wcscmp(got.pwszVal, L"x")); PropVariantClear(&got);
+    CHECK(copy_store(src, dst, 0) == S_OK);
+    CHECK(IPropertyStore_GetValue(dst, &ka, &got) == S_OK && got.ulVal == 1); PropVariantClear(&got);
+    CHECK(copy_store(NULL, dst, 0) == E_POINTER);
+    IPropertyStore_Release(src); IPropertyStore_Release(dst);
+
+    /* Append/Extract/Convert */
+    PROPVARIANT vec;
+    PropVariantInit(&vec);
+    v.vt = VT_UI4; v.ulVal = 5;
+    CHECK(append(&vec, &v) == S_OK && vec.vt == (VT_VECTOR | VT_VARIANT) && vec.capropvar.cElems == 1);
+    v.vt = VT_LPWSTR; v.pwszVal = (LPWSTR)L"two";
+    CHECK(append(&vec, &v) == S_OK && vec.capropvar.cElems == 2);
+    CHECK(extract(&vec, 1, &got) == S_OK && got.vt == VT_LPWSTR && !wcscmp(got.pwszVal, L"two")); PropVariantClear(&got);
+    CHECK(extract(&vec, 2, &got) == E_INVALIDARG);
+    PropVariantClear(&vec);
+    static ULONG u4[2] = { 10, 20 };
+    PROPVARIANT typed;
+    PropVariantInit(&typed);
+    v.vt = VT_VECTOR | VT_UI4; v.caul.cElems = 2; v.caul.pElems = u4;
+    CHECK(PropVariantCopy(&typed, &v) == S_OK);
+    v.vt = VT_UI4; v.ulVal = 30;
+    CHECK(append(&typed, &v) == S_OK && typed.caul.cElems == 3 && typed.caul.pElems[2] == 30);
+    v.vt = VT_R8; v.dblVal = 1;
+    CHECK(append(&typed, &v) == DISP_E_TYPEMISMATCH);
+    CHECK(extract(&typed, 0, &got) == S_OK && got.vt == VT_UI4 && got.ulVal == 10);
+    PropVariantClear(&typed);
+    v.vt = VT_UI4; v.ulVal = 7;
+    CHECK(convert(&v, VT_LPWSTR) == S_OK && v.vt == VT_LPWSTR && !wcscmp(v.pwszVal, L"7")); PropVariantClear(&v);
+    CHECK(append(NULL, &v) == E_POINTER);
+
+    /* sequencer segment offsets */
+    PROPVARIANT seg;
+    DWORD id = 0; LONGLONG off = 0;
+    PropVariantInit(&seg);
+    CHECK(mk_offset && mk_offset(5, 123456, &seg) == S_OK);
+    CHECK(read_offset(&seg, &id, &off) == S_OK && id == 5 && off == 123456);
+    PropVariantClear(&seg);
+    v.vt = VT_UI4;
+    CHECK(read_offset(&v, &id, &off) == E_INVALIDARG && read_offset(NULL, &id, &off) == E_POINTER);
+}
+
+static void test_mfext_transcode429(HMODULE mf)
+{
+    HRESULT (WINAPI *mk_profile)(ITranscodeProfile429 **) = FN429(mf, MFCreateTranscodeProfile);
+    HRESULT (WINAPI *mk_sink_act)(IMFActivate **) = FN429(mf, MFCreateTranscodeSinkActivate);
+    HRESULT (WINAPI *mk_topo)(IMFMediaSource *, LPCWSTR, ITranscodeProfile429 *, IMFTopology **) = FN429(mf, MFCreateTranscodeTopology);
+    HRESULT (WINAPI *wma_act)(IMFMediaType *, IPropertyStore *, IMFActivate **) = FN429(mf, MFCreateWMAEncoderActivate);
+    HRESULT (WINAPI *dev_act)(IMFAttributes *, IMFActivate **) = FN429(mf, MFCreateDeviceSourceActivate);
+    HRESULT (WINAPI *pmp_session)(DWORD, IMFAttributes *, IMFMediaSession **, IMFActivate **) = FN429(mf, MFCreatePMPMediaSession);
+    HRESULT (WINAPI *pmp_server)(DWORD, IPmp429 **) = FN429(mf, MFCreatePMPServer);
+    CHECK(mk_profile && mk_sink_act && mk_topo && wma_act && dev_act && pmp_session && pmp_server);
+    if (!mk_profile || !mk_sink_act || !mk_topo || !wma_act || !dev_act || !pmp_session || !pmp_server) return;
+
+    ITranscodeProfile429 *prof = NULL;
+    IMFAttributes *audio = NULL, *video = NULL, *cont = NULL, *got = NULL;
+    UINT32 u = 0;
+    GUID g;
+    CHECK(mk_profile(&prof) == S_OK && prof);
+    if (!prof) return;
+    MFCreateAttributes(&audio, 0); MFCreateAttributes(&video, 0); MFCreateAttributes(&cont, 0);
+    IMFAttributes_SetGUID(audio, &MF_MT_SUBTYPE, &MFAudioFormat_PCM);
+    IMFAttributes_SetUINT32(audio, &MF_MT_AUDIO_NUM_CHANNELS, 2);
+    IMFAttributes_SetUINT32(audio, &MF_MT_AUDIO_SAMPLES_PER_SECOND, 44100);
+    IMFAttributes_SetUINT32(audio, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+    IMFAttributes_SetUINT32(audio, &MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
+    IMFAttributes_SetUINT32(audio, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 176400);
+    IMFAttributes_SetGUID(video, &MF_MT_SUBTYPE, &MFVideoFormat_WMV3);
+    IMFAttributes_SetUINT64(video, &MF_MT_FRAME_SIZE, ((UINT64)64 << 32) | 48);
+    IMFAttributes_SetGUID(cont, &ContainerType_key429, &Container_ASF429);
+    CHECK(prof->lpVtbl->GetAudioAttributes(prof, &got) == S_OK && !got);
+    CHECK(prof->lpVtbl->SetAudioAttributes(prof, audio) == S_OK && prof->lpVtbl->SetVideoAttributes(prof, video) == S_OK &&
+          prof->lpVtbl->SetContainerAttributes(prof, cont) == S_OK);
+    IMFAttributes_SetUINT32(audio, &MF_MT_AUDIO_NUM_CHANNELS, 6);   /* the profile took a snapshot */
+    CHECK(prof->lpVtbl->GetAudioAttributes(prof, &got) == S_OK && got && got != audio);
+    if (got) {
+        CHECK(IMFAttributes_GetUINT32(got, &MF_MT_AUDIO_NUM_CHANNELS, &u) == S_OK && u == 2);
+        IMFAttributes_SetUINT32(got, &MF_MT_AUDIO_NUM_CHANNELS, 1);
+        IMFAttributes_Release(got);
+    }
+    CHECK(prof->lpVtbl->GetAudioAttributes(prof, &got) == S_OK && IMFAttributes_GetUINT32(got, &MF_MT_AUDIO_NUM_CHANNELS, &u) == S_OK && u == 2);
+    if (got) IMFAttributes_Release(got);
+    CHECK(prof->lpVtbl->GetContainerAttributes(prof, &got) == S_OK && IMFAttributes_GetGUID(got, &ContainerType_key429, &g) == S_OK &&
+          IsEqualGUID(&g, &Container_ASF429));
+    if (got) IMFAttributes_Release(got);
+    void *unk = NULL;
+    CHECK(prof->lpVtbl->QueryInterface(prof, &IID_Profile429, &unk) == S_OK && unk == prof);
+    if (unk) prof->lpVtbl->Release(prof);
+
+    /* the transcode sink activate: sink info, then the ASF sink on a file */
+    IMFActivate *act = NULL;
+    ISinkInfo429 *info = NULL;
+    CHECK(mk_sink_act(&act) == S_OK && act);
+    CHECK(IMFActivate_QueryInterface(act, &IID_SinkInfo429, (void **)&info) == S_OK && info);
+    if (info) {
+        SINK_INFO429 si;
+        IMFMediaSink *sink = NULL;
+        CHECK(info->lpVtbl->GetSinkInfo(info, &si) == MF_E_TRANSCODE_INVALID_PROFILE);
+        CHECK(info->lpVtbl->SetProfile(info, prof) == S_OK);
+        CHECK(info->lpVtbl->GetSinkInfo(info, &si) == S_OK && si.dwVideoStreamID == 1 && si.dwAudioStreamID == 2 &&
+              si.pVideoMediaType && si.pAudioMediaType);
+        if (si.pVideoMediaType) {
+            CHECK(IMFMediaType_GetGUID(si.pVideoMediaType, &MF_MT_MAJOR_TYPE, &g) == S_OK && IsEqualGUID(&g, &MFMediaType_Video));
+            IMFMediaType_Release(si.pVideoMediaType);
+        }
+        if (si.pAudioMediaType) IMFMediaType_Release(si.pAudioMediaType);
+        CHECK(IMFActivate_ActivateObject(act, &IID_IMFMediaSink, (void **)&sink) == MF_E_NOT_INITIALIZED);
+        CHECK(info->lpVtbl->SetOutputFile(info, L"mfext429_transcode.asf") == S_OK);
+        CHECK(IMFActivate_ActivateObject(act, &IID_IMFMediaSink, (void **)&sink) == S_OK && sink);
+        if (sink) {
+            DWORD n = 0;
+            IMFStreamSink *ss = NULL;
+            CHECK(IMFMediaSink_GetStreamSinkCount(sink, &n) == S_OK && n == 2);
+            CHECK(IMFMediaSink_GetStreamSinkById(sink, 2, &ss) == S_OK && ss);
+            if (ss) IMFStreamSink_Release(ss);
+            IMFMediaSink_Release(sink);
+        }
+        CHECK(IMFActivate_ShutdownObject(act) == S_OK);
+        info->lpVtbl->Release(info);
+    }
+    if (act) IMFActivate_Release(act);
+    DeleteFileW(L"mfext429_transcode.asf");
+
+    /* the transcode topology over a two-stream source made of fake sources (aggregate) */
+    HRESULT (WINAPI *mk_agg)(IMFCollection *, IMFMediaSource **) = FN429(mf, MFCreateAggregateSource);
+    IMFCollection *coll = NULL;
+    IMFMediaSource *fa = fake_source429(&MFMediaType_Audio, 1), *fv = fake_source429(&MFMediaType_Video, 2), *agg = NULL;
+    mk_coll429(&coll);
+    CHECK(mk_agg && mk_agg(coll, &agg) == E_INVALIDARG && !agg);   /* empty */
+    IMFCollection_AddElement(coll, (IUnknown *)audio);
+    CHECK(mk_agg(coll, &agg) == E_INVALIDARG);                      /* not a source */
+    IMFCollection_RemoveAllElements(coll);
+    IMFCollection_AddElement(coll, (IUnknown *)fa);
+    IMFCollection_AddElement(coll, (IUnknown *)fv);
+    CHECK(mk_agg(coll, &agg) == S_OK && agg);
+    if (agg) {
+        IMFPresentationDescriptor *pd = NULL;
+        DWORD n = 0, caps = 0;
+        CHECK(IMFMediaSource_GetCharacteristics(agg, &caps) == S_OK && caps == (MFMEDIASOURCE_CAN_SEEK | MFMEDIASOURCE_CAN_PAUSE));
+        CHECK(IMFMediaSource_CreatePresentationDescriptor(agg, &pd) == S_OK && pd);
+        if (pd) {
+            CHECK(IMFPresentationDescriptor_GetStreamDescriptorCount(pd, &n) == S_OK && n == 2);
+            PROPVARIANT pos; PropVariantInit(&pos);
+            CHECK(IMFMediaSource_Start(agg, pd, NULL, &pos) == S_OK);
+            CHECK(((FakeSrc429 *)fa)->starts == 1 && ((FakeSrc429 *)fv)->starts == 1);
+            /* both members report MESourceStarted: the aggregate reports it once */
+            int started = 0;
+            for (int i = 0; i < 200; i++) {
+                IMFMediaEvent *ev = NULL;
+                if (IMFMediaSource_GetEvent(agg, MF_EVENT_FLAG_NO_WAIT, &ev) == S_OK) {
+                    MediaEventType t = 0;
+                    IMFMediaEvent_GetType(ev, &t);
+                    if (t == MESourceStarted) started++;
+                    IMFMediaEvent_Release(ev);
+                    continue;
+                }
+                if (started && i > 20) break;
+                Sleep(10);
+            }
+            CHECK(started == 1);
+            CHECK(IMFMediaSource_Stop(agg) == S_OK && ((FakeSrc429 *)fa)->stops == 1);
+            IMFPresentationDescriptor_DeselectStream(pd, 0);
+            IMFPresentationDescriptor_DeselectStream(pd, 1);
+            CHECK(IMFMediaSource_Start(agg, pd, NULL, &pos) == E_INVALIDARG);   /* nothing selected */
+            IMFPresentationDescriptor_Release(pd);
+        }
+        /* MFCreateTranscodeTopology: a source and an output node per profile stream */
+        IMFTopology *topo = NULL;
+        WORD nodes = 0;
+        CHECK(mk_topo(agg, L"mfext429_topo.asf", prof, &topo) == S_OK && topo);
+        if (topo) {
+            CHECK(IMFTopology_GetNodeCount(topo, &nodes) == S_OK && nodes == 4);
+            IMFCollection *outs = NULL;
+            CHECK(IMFTopology_GetOutputNodeCollection(topo, &outs) == S_OK && IMFCollection_GetElementCount(outs, &n) == S_OK && n == 2);
+            if (outs) IMFCollection_Release(outs);
+            IMFTopology_Release(topo);
+        }
+        CHECK(mk_topo(agg, NULL, prof, &topo) == E_INVALIDARG && mk_topo(agg, L"x", prof, NULL) == E_POINTER);
+        CHECK(IMFMediaSource_Shutdown(agg) == S_OK && IMFMediaSource_Shutdown(agg) == MF_E_SHUTDOWN);
+        CHECK(IMFMediaSource_GetCharacteristics(agg, &caps) == MF_E_SHUTDOWN);
+        IMFMediaSource_Release(agg);
+    }
+    DeleteFileW(L"mfext429_topo.asf");
+    IMFCollection_Release(coll);
+    IMFMediaSource_Release(fa);
+    IMFMediaSource_Release(fv);
+
+    /* a container without a stream type the source has: no matching streams */
+    IMFAttributes_SetGUID(cont, &ContainerType_key429, &Container_MPEG4_429);
+    prof->lpVtbl->SetContainerAttributes(prof, cont);
+    prof->lpVtbl->SetVideoAttributes(prof, NULL);
+    IMFMediaSource *only_video = fake_source429(&MFMediaType_Video, 3);
+    IMFTopology *topo = (IMFTopology *)1;
+    CHECK(mk_topo(only_video, L"mfext429_none.mp4", prof, &topo) == MF_E_TRANSCODE_PROFILE_NO_MATCHING_STREAMS && !topo);
+    IMFMediaSource_Release(only_video);
+    prof->lpVtbl->Release(prof);
+    IMFAttributes_Release(audio); IMFAttributes_Release(video); IMFAttributes_Release(cont);
+
+    /* encoder and device source activates */
+    IMFMediaType *vt = video_type429(), *at = NULL;
+    CHECK(wma_act(vt, NULL, &act) == MF_E_INVALIDMEDIATYPE && wma_act(NULL, NULL, &act) == E_INVALIDARG);
+    MFCreateMediaType(&at);
+    IMFMediaType_SetGUID(at, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+    IMFMediaType_SetGUID(at, &MF_MT_SUBTYPE, &MFAudioFormat_WMAudioV8);
+    CHECK(wma_act(at, NULL, &act) == S_OK && act);
+    if (act) IMFActivate_Release(act);
+    IMFMediaType_Release(at); IMFMediaType_Release(vt);
+    IMFAttributes *da = NULL;
+    MFCreateAttributes(&da, 1);
+    IMFAttributes_SetGUID(da, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_GUID);
+    CHECK(dev_act(NULL, &act) == E_INVALIDARG);
+    CHECK(dev_act(da, &act) == S_OK && act && IMFActivate_GetGUID(act, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, &g) == S_OK &&
+          IsEqualGUID(&g, &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_GUID));
+    if (act) IMFActivate_Release(act);
+    IMFAttributes_Release(da);
+
+    /* PMP */
+    IMFMediaSession *session = NULL;
+    IMFActivate *enabler = (IMFActivate *)1;
+    CHECK(pmp_session(0, NULL, &session, &enabler) == S_OK && session && !enabler);
+    if (session) { IMFMediaSession_Shutdown(session); IMFMediaSession_Release(session); }
+    IPmp429 *srv = NULL;
+    CHECK(pmp_server(0, &srv) == S_OK && srv);
+
+    HRESULT (WINAPI *wmv_act)(IMFMediaType *, IPropertyStore *, IMFActivate **) = FN429(mf, MFCreateWMVEncoderActivate);
+    HRESULT (WINAPI *pmp_host)(DWORD, IUnknown **, IMFActivate **) = FN429(mf, MFCreatePMPHost);
+    CHECK(wmv_act && pmp_host);
+    if (wmv_act) {
+        IMFMediaType *vt2 = video_type429();
+        IMFActivate *va = NULL;
+        CHECK(wmv_act(vt2, NULL, &va) == S_OK && va);
+        if (va) IMFActivate_Release(va);
+        IMFMediaType_Release(vt2);
+    }
+    if (pmp_host) {
+        IUnknown *ph = NULL;
+        IMFActivate *pe = (IMFActivate *)1;
+        CHECK(pmp_host(0, &ph, &pe) == S_OK && ph && !pe);
+        if (ph) IUnknown_Release(ph);
+    }
+    if (srv) {
+        CHECK(srv->lpVtbl->LockProcess(srv) == S_OK && srv->lpVtbl->UnlockProcess(srv) == S_OK);
+        CHECK(srv->lpVtbl->UnlockProcess(srv) == E_UNEXPECTED);
+        srv->lpVtbl->Release(srv);
+    }
+}
+
+static void test_mfext_asf429(HMODULE mf)
+{
+    HRESULT (WINAPI *mk_ci)(IMFASFContentInfo **) = FN429(mf, MFCreateASFContentInfo);
+    HRESULT (WINAPI *mk_prof)(IMFASFProfile **) = FN429(mf, MFCreateASFProfile);
+    HRESULT (WINAPI *prof_from_pd)(IMFPresentationDescriptor *, IMFASFProfile **) = FN429(mf, MFCreateASFProfileFromPresentationDescriptor);
+    HRESULT (WINAPI *pd_from_prof)(IMFASFProfile *, IMFPresentationDescriptor **) = FN429(mf, MFCreatePresentationDescriptorFromASFProfile);
+    HRESULT (WINAPI *mk_split)(IMFASFSplitter **) = FN429(mf, MFCreateASFSplitter);
+    HRESULT (WINAPI *mk_mux)(IMFASFMultiplexer **) = FN429(mf, MFCreateASFMultiplexer);
+    HRESULT (WINAPI *mk_idx)(IMFASFIndexer **) = FN429(mf, MFCreateASFIndexer);
+    HRESULT (WINAPI *mk_idx_bs)(IMFByteStream *, QWORD, IMFByteStream **) = FN429(mf, MFCreateASFIndexerByteStream);
+    HRESULT (WINAPI *mk_sel)(IMFASFProfile *, IMFASFStreamSelector **) = FN429(mf, MFCreateASFStreamSelector);
+    HRESULT (WINAPI *mk_sink)(IMFByteStream *, IMFMediaSink **) = FN429(mf, MFCreateASFMediaSink);
+    HRESULT (WINAPI *mk_sink_act)(LPCWSTR, IMFASFContentInfo *, IMFActivate **) = FN429(mf, MFCreateASFMediaSinkActivate);
+    CHECK(mk_ci && mk_prof && prof_from_pd && pd_from_prof && mk_split && mk_mux && mk_idx && mk_idx_bs && mk_sel && mk_sink && mk_sink_act);
+    if (!mk_ci || !mk_prof || !prof_from_pd || !pd_from_prof || !mk_split || !mk_mux || !mk_idx || !mk_idx_bs || !mk_sel || !mk_sink || !mk_sink_act)
+        return;
+
+    /* a profile: video stream 1 (WMV3 with codec data and a payload extension), audio stream 2 (PCM) */
+    IMFASFProfile *prof = NULL, *prof2 = NULL;
+    IMFASFStreamConfig *sc = NULL, *sc2 = NULL;
+    IMFMediaType *vt = video_type429(), *at = audio_type429(), *mt = NULL;
+    DWORD n = 0;
+    WORD num = 0, wn = 0;
+    GUID g;
+    CHECK(mk_prof(&prof) == S_OK && prof);
+    if (!prof) return;
+    CHECK(IMFASFProfile_CreateStream(prof, at, &sc) == S_OK && sc);
+    CHECK(IMFASFStreamConfig_SetStreamNumber(sc, 0) == MF_E_INVALIDSTREAMNUMBER && IMFASFStreamConfig_SetStreamNumber(sc, 128) == MF_E_INVALIDSTREAMNUMBER);
+    CHECK(IMFASFStreamConfig_SetStreamNumber(sc, 2) == S_OK && IMFASFStreamConfig_GetStreamNumber(sc) == 2);
+    CHECK(IMFASFStreamConfig_GetStreamType(sc, &g) == S_OK && IsEqualGUID(&g, &MFMediaType_Audio));
+    CHECK(IMFASFProfile_SetStream(prof, sc) == S_OK);
+    IMFASFStreamConfig_Release(sc);
+    CHECK(IMFASFProfile_CreateStream(prof, vt, &sc) == S_OK);
+    IMFASFStreamConfig_SetStreamNumber(sc, 1);
+    BYTE info[3] = { 4, 5, 6 };
+    CHECK(IMFASFStreamConfig_AddPayloadExtension(sc, ExtId429, 4, info, 3) == S_OK);
+    CHECK(IMFASFStreamConfig_GetPayloadExtensionCount(sc, &wn) == S_OK && wn == 1);
+    CHECK(IMFASFStreamConfig_Clone(sc, &sc2) == S_OK && sc2 && IMFASFStreamConfig_GetStreamNumber(sc2) == 1);
+    if (sc2) {
+        DWORD cb = 0; WORD ds = 0; BYTE ib[8];
+        CHECK(IMFASFStreamConfig_GetPayloadExtension(sc2, 0, &g, &ds, NULL, &cb) == S_OK && cb == 3 && ds == 4 && IsEqualGUID(&g, &ExtId429));
+        cb = 1;
+        CHECK(IMFASFStreamConfig_GetPayloadExtension(sc2, 0, &g, &ds, ib, &cb) == MF_E_BUFFERTOOSMALL && cb == 3);
+        CHECK(IMFASFStreamConfig_GetPayloadExtension(sc2, 1, &g, &ds, NULL, &cb) == MF_E_INVALIDINDEX);
+        IMFASFStreamConfig_Release(sc2);
+    }
+    CHECK(IMFASFProfile_SetStream(prof, sc) == S_OK);
+    IMFASFStreamConfig_Release(sc);
+    CHECK(IMFASFProfile_GetStreamCount(prof, &n) == S_OK && n == 2);
+    CHECK(IMFASFProfile_GetStreamByNumber(prof, 2, &sc) == S_OK && sc);
+    if (sc) IMFASFStreamConfig_Release(sc);
+    CHECK(IMFASFProfile_GetStreamByNumber(prof, 5, &sc) == MF_E_INVALIDSTREAMNUMBER && IMFASFProfile_RemoveStream(prof, 5) == MF_E_INVALIDSTREAMNUMBER);
+    CHECK(IMFASFProfile_GetStream(prof, 2, &num, &sc) == MF_E_INVALIDINDEX);
+    IMFASFMutualExclusion *mx = NULL;
+    DWORD rec = 0;
+    CHECK(IMFASFProfile_CreateMutualExclusion(prof, &mx) == S_OK && IMFASFMutualExclusion_AddRecord(mx, &rec) == S_OK && rec == 0);
+    CHECK(IMFASFMutualExclusion_AddStreamForRecord(mx, 0, 1) == S_OK && IMFASFProfile_AddMutualExclusion(prof, mx) == S_OK);
+    CHECK(IMFASFProfile_GetMutualExclusionCount(prof, &n) == S_OK && n == 1);
+    IMFASFMutualExclusion_Release(mx);
+    CHECK(IMFASFProfile_Clone(prof, &prof2) == S_OK && prof2 && IMFASFProfile_GetStreamCount(prof2, &n) == S_OK && n == 2);
+    if (prof2) IMFASFProfile_Release(prof2);
+
+    /* the content info: header generation, size query, parsing back */
+    IMFASFContentInfo *ci = NULL, *ci2 = NULL;
+    IMFMediaBuffer *hb = NULL;
+    DWORD hsize = 0;
+    QWORD qsize = 0;
+    CHECK(mk_ci(&ci) == S_OK && ci);
+    CHECK(IMFASFContentInfo_GenerateHeader(ci, NULL, &hsize) == MF_E_NOT_INITIALIZED);
+    CHECK(IMFASFContentInfo_SetProfile(ci, prof) == S_OK);
+    CHECK(IMFASFContentInfo_GenerateHeader(ci, NULL, &hsize) == S_OK && hsize > 200);
+    MFCreateMemoryBuffer(16, &hb);
+    CHECK(IMFASFContentInfo_GenerateHeader(ci, hb, &hsize) == MF_E_BUFFERTOOSMALL);
+    IMFMediaBuffer_Release(hb);
+    MFCreateMemoryBuffer(hsize, &hb);
+    CHECK(IMFASFContentInfo_GenerateHeader(ci, hb, &hsize) == S_OK);
+    BYTE *hp = NULL; DWORD hcur = 0;
+    IMFMediaBuffer_Lock(hb, &hp, NULL, &hcur);
+    CHECK(hcur == hsize && !memcmp(hp, &AsfHeader429, 16));
+    IMFMediaBuffer_Unlock(hb);
+    CHECK(IMFASFContentInfo_GetHeaderSize(ci, hb, &qsize) == S_OK && qsize == hsize);   /* + the Data Object header */
+    CHECK(mk_ci(&ci2) == S_OK);
+    CHECK(IMFASFContentInfo_ParseHeader(ci2, hb, 0) == S_OK);
+    CHECK(IMFASFContentInfo_ParseHeader(ci2, hb, 4) == E_INVALIDARG);
+    IMFMediaBuffer_Release(hb);
+    CHECK(IMFASFContentInfo_GetProfile(ci2, &prof2) == S_OK && prof2);
+    if (prof2) {
+        CHECK(IMFASFProfile_GetStreamCount(prof2, &n) == S_OK && n == 2);
+        CHECK(IMFASFProfile_GetStreamByNumber(prof2, 1, &sc) == S_OK && sc);
+        if (sc) {
+            BYTE cd[8]; UINT32 cdn = 0; UINT64 fs = 0;
+            CHECK(IMFASFStreamConfig_GetPayloadExtensionCount(sc, &wn) == S_OK && wn == 1);
+            CHECK(IMFASFStreamConfig_GetMediaType(sc, &mt) == S_OK && mt);
+            if (mt) {
+                CHECK(IMFMediaType_GetGUID(mt, &MF_MT_SUBTYPE, &g) == S_OK && IsEqualGUID(&g, &MFVideoFormat_WMV3));
+                CHECK(IMFMediaType_GetUINT64(mt, &MF_MT_FRAME_SIZE, &fs) == S_OK && fs == (((UINT64)64 << 32) | 48));
+                CHECK(IMFMediaType_GetBlob(mt, &MF_MT_USER_DATA, cd, sizeof cd, &cdn) == S_OK && cdn == 5 && cd[4] == 5);
+                IMFMediaType_Release(mt);
+            }
+            IMFASFStreamConfig_Release(sc);
+        }
+        CHECK(IMFASFProfile_GetStreamByNumber(prof2, 2, &sc) == S_OK && sc);
+        if (sc) {
+            UINT32 ch = 0, rate = 0;
+            CHECK(IMFASFStreamConfig_GetMediaType(sc, &mt) == S_OK && mt &&
+                  IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_NUM_CHANNELS, &ch) == S_OK && ch == 2 &&
+                  IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate) == S_OK && rate == 44100);
+            if (mt) IMFMediaType_Release(mt);
+            IMFASFStreamConfig_Release(sc);
+        }
+        IMFASFProfile_Release(prof2);
+    }
+    {   /* a header that claims more than the buffer holds; not an ASF header; truncated/mismatched Data Object */
+        BYTE bad[64] = { 0 };
+        IMFMediaBuffer *bb = NULL;
+        MFCreateMemoryBuffer(sizeof bad, &bb);
+        memcpy(bad, &AsfHeader429, 16);
+        bad[16] = 0x00; bad[17] = 0x10;   /* 4096 bytes */
+        BYTE *p = NULL;
+        IMFMediaBuffer_Lock(bb, &p, NULL, NULL); memcpy(p, bad, sizeof bad); IMFMediaBuffer_Unlock(bb);
+        IMFMediaBuffer_SetCurrentLength(bb, sizeof bad);
+        CHECK(IMFASFContentInfo_ParseHeader(ci2, bb, 0) == MF_E_ASF_PARSINGINCOMPLETE);
+        IMFMediaBuffer_Lock(bb, &p, NULL, NULL); p[0] ^= 1; IMFMediaBuffer_Unlock(bb);
+        CHECK(IMFASFContentInfo_GetHeaderSize(ci2, bb, &qsize) == MF_E_ASF_INVALIDDATA);
+        IMFMediaBuffer_Release(bb);
+        /* truncated inside the 50-byte Data Object header and mismatched Data Object GUID */
+        IMFMediaBuffer *hb2 = NULL;
+        MFCreateMemoryBuffer(hsize, &hb2);
+        DWORD hs2 = hsize;
+        CHECK(IMFASFContentInfo_GenerateHeader(ci, hb2, &hs2) == S_OK && hs2 == hsize);
+        IMFMediaBuffer_SetCurrentLength(hb2, hsize - 10);
+        CHECK(IMFASFContentInfo_ParseHeader(ci2, hb2, 0) == MF_E_ASF_PARSINGINCOMPLETE);
+        IMFMediaBuffer_SetCurrentLength(hb2, hsize);
+        IMFMediaBuffer_Lock(hb2, &p, NULL, NULL); p[hsize - 50] ^= 0xFF; IMFMediaBuffer_Unlock(hb2);
+        CHECK(IMFASFContentInfo_ParseHeader(ci2, hb2, 0) == MF_E_ASF_INVALIDDATA);
+        IMFMediaBuffer_Release(hb2);
+    }
+    IMFASFContentInfo_Release(ci2);
+
+    /* presentation descriptors <-> profiles */
+    IMFPresentationDescriptor *pd = NULL;
+    CHECK(IMFASFContentInfo_GeneratePresentationDescriptor(ci, &pd) == S_OK && pd);
+    if (pd) {
+        UINT32 maxp = 0;
+        IMFStreamDescriptor *sd = NULL; BOOL sel; DWORD id = 0;
+        CHECK(IMFPresentationDescriptor_GetStreamDescriptorCount(pd, &n) == S_OK && n == 2);
+        CHECK(IMFPresentationDescriptor_GetUINT32(pd, &PdMaxPacket429, &maxp) == S_OK && maxp >= 64);
+        CHECK(IMFPresentationDescriptor_GetStreamDescriptorByIndex(pd, 0, &sel, &sd) == S_OK && sel &&
+              IMFStreamDescriptor_GetStreamIdentifier(sd, &id) == S_OK && id == 2);
+        if (sd) IMFStreamDescriptor_Release(sd);
+        CHECK(prof_from_pd(pd, &prof2) == S_OK && prof2 && IMFASFProfile_GetStreamCount(prof2, &n) == S_OK && n == 2 &&
+              IMFASFProfile_GetStreamByNumber(prof2, 1, &sc) == S_OK);
+        if (sc) IMFASFStreamConfig_Release(sc);
+        if (prof2) IMFASFProfile_Release(prof2);
+        IMFPresentationDescriptor_Release(pd);
+    }
+    CHECK(pd_from_prof(prof, &pd) == S_OK && pd && IMFPresentationDescriptor_GetStreamDescriptorCount(pd, &n) == S_OK && n == 2);
+    if (pd) IMFPresentationDescriptor_Release(pd);
+    CHECK(pd_from_prof(NULL, &pd) == E_INVALIDARG && prof_from_pd(NULL, &prof2) == E_INVALIDARG);
+
+    /* the stream selector */
+    IMFASFStreamSelector *sel = NULL;
+    CHECK(mk_sel(prof, &sel) == S_OK && sel);
+    if (sel) {
+        DWORD out = 0;
+        WORD nums[4] = { 0 };
+        ASF_SELECTION_STATUS st;
+        CHECK(IMFASFStreamSelector_GetStreamCount(sel, &n) == S_OK && n == 2 && IMFASFStreamSelector_GetOutputCount(sel, &n) == S_OK && n == 2);
+        CHECK(IMFASFStreamSelector_GetOutputFromStream(sel, 1, &out) == S_OK && IMFASFStreamSelector_GetOutputStreamNumbers(sel, out, nums) == S_OK && nums[0] == 1);
+        CHECK(IMFASFStreamSelector_GetOutputFromStream(sel, 9, &out) == MF_E_INVALIDSTREAMNUMBER);
+        CHECK(IMFASFStreamSelector_SetOutputOverride(sel, 0, ASF_STATUS_CLEANPOINTSONLY) == S_OK &&
+              IMFASFStreamSelector_GetOutputOverride(sel, 0, &st) == S_OK && st == ASF_STATUS_CLEANPOINTSONLY);
+        CHECK(IMFASFStreamSelector_GetBandwidthStepCount(sel, &n) == S_OK && n == 1);
+        IMFASFStreamSelector_Release(sel);
+    }
+
+    /* variable-length (0xFFFF) payload extension in MuxCore with non-empty sample blob */
+    {
+        IMFASFProfile *vp = NULL; IMFASFStreamConfig *vsc = NULL; IMFASFContentInfo *vci = NULL; IMFASFMultiplexer *vmux = NULL;
+        CHECK(mk_prof(&vp) == S_OK && IMFASFProfile_CreateStream(vp, vt, &vsc) == S_OK);
+        IMFASFStreamConfig_SetStreamNumber(vsc, 1);
+        CHECK(IMFASFStreamConfig_AddPayloadExtension(vsc, ExtId429, 0xFFFF, NULL, 0) == S_OK);
+        CHECK(IMFASFProfile_SetStream(vp, vsc) == S_OK);
+        CHECK(mk_ci(&vci) == S_OK && IMFASFContentInfo_SetProfile(vci, vp) == S_OK);
+        CHECK(mk_mux(&vmux) == S_OK && IMFASFMultiplexer_Initialize(vmux, vci) == S_OK);
+        IMFSample *vs = sample429(128, 3, 0, TRUE);
+        BYTE vext[5] = { 10, 20, 30, 40, 50 };
+        IMFSample_SetBlob(vs, &ExtId429, vext, sizeof vext);
+        CHECK(IMFASFMultiplexer_ProcessSample(vmux, 1, vs, 0) == S_OK);
+        CHECK(IMFASFMultiplexer_Flush(vmux) == S_OK);
+        DWORD vst = 0; IMFSample *vpkt = NULL;
+        CHECK(IMFASFMultiplexer_GetNextPacket(vmux, &vst, &vpkt) == S_OK && vpkt);
+        if (vpkt) IMFSample_Release(vpkt);
+        IMFSample_Release(vs); IMFASFMultiplexer_Release(vmux); IMFASFContentInfo_Release(vci);
+        IMFASFStreamConfig_Release(vsc); IMFASFProfile_Release(vp);
+    }
+
+    /* multiplex: a 1000-byte key frame on stream 1 and a 20000-byte audio sample on stream 2 */
+    IMFASFMultiplexer *mux = NULL;
+    IMFSample *s1 = sample429(1000, 1, 0, TRUE), *s2 = sample429(20000, 2, 0, FALSE), *pkt = NULL;
+    BYTE *all = NULL; size_t all_len = 0;
+    DWORD npackets = 0, status = 0, psize = 0;
+    CHECK(mk_mux(&mux) == S_OK && mux);
+    CHECK(IMFASFMultiplexer_ProcessSample(mux, 1, s1, 0) == MF_E_NOT_INITIALIZED);
+    CHECK(IMFASFMultiplexer_Initialize(mux, ci) == S_OK);
+    CHECK(IMFASFMultiplexer_ProcessSample(mux, 3, s1, 0) == MF_E_INVALIDSTREAMNUMBER);
+    CHECK(IMFASFMultiplexer_ProcessSample(mux, 1, s1, 0) == S_OK && IMFASFMultiplexer_ProcessSample(mux, 2, s2, 0) == S_OK);
+    CHECK(IMFASFMultiplexer_Flush(mux) == S_OK);
+    do {
+        pkt = NULL;
+        CHECK(IMFASFMultiplexer_GetNextPacket(mux, &status, &pkt) == S_OK);
+        if (!pkt) break;
+        IMFMediaBuffer *pb = NULL; BYTE *pp = NULL; DWORD pl = 0;
+        IMFSample_ConvertToContiguousBuffer(pkt, &pb);
+        IMFMediaBuffer_Lock(pb, &pp, NULL, &pl);
+        if (!psize) psize = pl;
+        CHECK(pl == psize && pp[0] == 0x82);
+        all = realloc(all, all_len + pl);
+        memcpy(all + all_len, pp, pl);
+        all_len += pl;
+        IMFMediaBuffer_Unlock(pb);
+        IMFMediaBuffer_Release(pb);
+        IMFSample_Release(pkt);
+        npackets++;
+    } while (status & ASF_STATUSFLAGS_INCOMPLETE);
+    CHECK(npackets >= 5 && psize >= 64 && psize * 4 < 21000 + 20 * 50);
+    CHECK(IMFASFMultiplexer_End(mux, ci) == S_OK);
+    ASF_MUX_STATISTICS ms = { 0 };
+    CHECK(IMFASFMultiplexer_GetStatistics(mux, 1, &ms) == S_OK && ms.cFramesWritten == 1);
+    IMFASFMultiplexer_Release(mux);
+    CHECK(IMFASFContentInfo_GeneratePresentationDescriptor(ci, &pd) == S_OK);
+    if (pd) {
+        UINT64 packets = 0;
+        CHECK(IMFPresentationDescriptor_GetUINT64(pd, &PdPackets429, &packets) == S_OK && packets == npackets);
+        IMFPresentationDescriptor_Release(pd);
+    }
+
+    /* split them back */
+    IMFASFSplitter *split = NULL;
+    IMFMediaBuffer *db = NULL;
+    IMFSample *out = NULL;
+    CHECK(mk_split(&split) == S_OK && split);
+    CHECK(IMFASFSplitter_Initialize(split, ci) == S_OK);
+    MFCreateMemoryBuffer((DWORD)all_len, &db);
+    BYTE *dp = NULL;
+    IMFMediaBuffer_Lock(db, &dp, NULL, NULL); memcpy(dp, all, all_len); IMFMediaBuffer_Unlock(db);
+    IMFMediaBuffer_SetCurrentLength(db, (DWORD)all_len);
+    CHECK(IMFASFSplitter_ParseData(split, db, 0, psize + 7) == S_OK);   /* a packet and a bit: the rest waits */
+    CHECK(IMFASFSplitter_ParseData(split, db, psize + 7, (DWORD)all_len - psize - 7) == S_OK);
+    CHECK(IMFASFSplitter_GetNextSample(split, &status, &wn, &out) == S_OK && out && wn == 1 && (status & ASF_STATUSFLAGS_INCOMPLETE));
+    if (out) {
+        LONGLONG t = -1; UINT32 clean = 0;
+        CHECK(sample_is429(out, 1000, 1) && IMFSample_GetSampleTime(out, &t) == S_OK && t == 0);
+        CHECK(IMFSample_GetUINT32(out, &MFSampleExtension_CleanPoint, &clean) == S_OK && clean);
+        IMFSample_Release(out);
+    }
+    CHECK(IMFASFSplitter_GetNextSample(split, &status, &wn, &out) == S_OK && out && wn == 2 && !status && sample_is429(out, 20000, 2));
+    if (out) IMFSample_Release(out);
+    CHECK(IMFASFSplitter_GetNextSample(split, &status, &wn, &out) == S_OK && !out && !status);
+    WORD selw[1] = { 2 }, gotw[4]; WORD cnt = 0;
+    CHECK(IMFASFSplitter_SelectStreams(split, selw, 1) == S_OK && IMFASFSplitter_GetSelectedStreams(split, NULL, &cnt) == S_OK && cnt == 1);
+    cnt = 4;
+    CHECK(IMFASFSplitter_GetSelectedStreams(split, gotw, &cnt) == S_OK && cnt == 1 && gotw[0] == 2);
+    selw[0] = 9;
+    CHECK(IMFASFSplitter_SelectStreams(split, selw, 1) == MF_E_INVALIDSTREAMNUMBER);
+    CHECK(IMFASFSplitter_Flush(split) == S_OK && IMFASFSplitter_ParseData(split, db, 0, 0) == S_OK);
+    CHECK(IMFASFSplitter_GetNextSample(split, &status, &wn, &out) == S_OK && out && wn == 2);   /* only the selected stream */
+    if (out) IMFSample_Release(out);
+    CHECK(IMFASFSplitter_ParseData(split, db, (DWORD)all_len + 1, 0) == E_INVALIDARG);
+    IMFASFSplitter_Release(split);
+
+    /* index: generate from the packets, commit, read back through a byte stream */
+    IMFASFIndexer *idx = NULL, *idx2 = NULL;
+    ASF_INDEX_DESCRIPTOR desc;
+    ASF_INDEX_IDENTIFIER ident;
+    BOOL indexed = TRUE;
+    QWORD space = 0, ipos = 0;
+    memset(&desc, 0, sizeof desc);
+    desc.Identifier.wStreamNumber = 1; desc.dwInterval = 1000;
+    ident = desc.Identifier;
+    CHECK(sizeof(ASF_INDEX_DESCRIPTOR) == 92);
+    CHECK(mk_idx(&idx) == S_OK && IMFASFIndexer_Initialize(idx, ci) == S_OK);
+    CHECK(IMFASFIndexer_SetFlags(idx, MFASF_INDEXER_WRITE_NEW_INDEX) == MF_E_INVALIDREQUEST);
+    CHECK(IMFASFIndexer_GetIndexStatus(idx, &ident, &indexed, NULL, NULL) == S_OK && !indexed);
+    CHECK(IMFASFIndexer_SetIndexStatus(idx, (BYTE *)&desc, sizeof desc, TRUE) == S_OK);
+    for (DWORD i = 0; i < npackets; i++) {
+        IMFSample *ps = NULL;
+        IMFMediaBuffer *pb = NULL; BYTE *pp = NULL;
+        MFCreateMemoryBuffer(psize, &pb);
+        IMFMediaBuffer_Lock(pb, &pp, NULL, NULL); memcpy(pp, all + (size_t)i * psize, psize); IMFMediaBuffer_Unlock(pb);
+        IMFMediaBuffer_SetCurrentLength(pb, psize);
+        MFCreateSample(&ps); IMFSample_AddBuffer(ps, pb);
+        CHECK(IMFASFIndexer_GenerateIndexEntries(idx, ps) == S_OK);
+        IMFSample_Release(ps); IMFMediaBuffer_Release(pb);
+    }
+    CHECK(IMFASFIndexer_CommitIndex(idx, ci) == S_OK && IMFASFIndexer_GetIndexWriteSpace(idx, &space) == S_OK && space == 56 + 6);
+    CHECK(IMFASFIndexer_GetIndexPosition(idx, ci, &ipos) == S_OK && ipos == hsize + (QWORD)npackets * psize);
+    IMFMediaBuffer *ib = NULL;
+    MFCreateMemoryBuffer((DWORD)space, &ib);
+    CHECK(IMFASFIndexer_GetCompletedIndex(idx, ib, 0) == S_OK);
+    BYTE *ip = NULL; DWORD il = 0;
+    IMFMediaBuffer_Lock(ib, &ip, NULL, &il);
+    IStream *istm = mem_stream429(ip, il);
+    IMFMediaBuffer_Unlock(ib);
+    IMFMediaBuffer_Release(ib);
+    IMFASFIndexer_Release(idx);
+    IMFByteStream *ibs = NULL;
+    CHECK(bs_on_stm429(istm, &ibs) == S_OK);
+    CHECK(mk_idx(&idx2) == S_OK && IMFASFIndexer_Initialize(idx2, ci) == S_OK);
+    CHECK(IMFASFIndexer_SetIndexByteStreams(idx2, &ibs, 1) == S_OK);
+    CHECK(IMFASFIndexer_GetIndexStatus(idx2, &ident, &indexed, NULL, NULL) == S_OK && indexed);
+    DWORD dcb = 4;
+    CHECK(IMFASFIndexer_GetIndexStatus(idx2, &ident, &indexed, (BYTE *)&desc, &dcb) == MF_E_BUFFERTOOSMALL && dcb == sizeof desc);
+    PROPVARIANT tv; PropVariantInit(&tv);
+    QWORD off = 1; LONGLONG approx = 1; DWORD payload = 1;
+    tv.vt = VT_I8; tv.hVal.QuadPart = 0;
+    CHECK(IMFASFIndexer_GetSeekPositionForValue(idx2, &tv, &ident, &off, &approx, &payload) == S_OK && off == 0 && approx == 0);
+    tv.hVal.QuadPart = 100000000;   /* 10 s: past the 40 ms of content */
+    CHECK(IMFASFIndexer_GetSeekPositionForValue(idx2, &tv, &ident, &off, &approx, &payload) == MF_E_ASF_OUTOFRANGE);
+    ident.wStreamNumber = 2;
+    CHECK(IMFASFIndexer_GetSeekPositionForValue(idx2, &tv, &ident, &off, &approx, &payload) == MF_E_ASF_NOINDEX);
+    IMFASFIndexer_Release(idx2);
+
+    /* the indexer byte stream: a read-only view from an offset on */
+    IMFByteStream *view = NULL;
+    QWORD vlen = 0;
+    CHECK(mk_idx_bs(ibs, 56, &view) == S_OK && view);
+    if (view) {
+        BYTE vb[16]; ULONG vr = 0;
+        CHECK(IMFByteStream_GetLength(view, &vlen) == S_OK && vlen == space - 56);
+        CHECK(IMFByteStream_Read(view, vb, sizeof vb, &vr) == S_OK && vr == 6);
+        CHECK(IMFByteStream_Write(view, vb, 1, &vr) == E_ACCESSDENIED);
+        IMFByteStream_Release(view);
+    }
+    IMFByteStream_Release(ibs);
+    IStream_Release(istm);
+    free(all);
+    IMFMediaBuffer_Release(db);
+
+    /* the ASF media sink on a memory byte stream: samples in, finalized file out */
+    IStream *fstm = mem_stream429(NULL, 0);
+    IMFByteStream *fbs = NULL;
+    IMFMediaSink *sink = NULL;
+    CHECK(bs_on_stm429(fstm, &fbs) == S_OK);
+    CHECK(mk_sink(fbs, &sink) == S_OK && sink);
+    if (sink) {
+        IMFASFContentInfo *sci = NULL;
+        IMFStreamSink *ss = NULL;
+        IMFFinalizableMediaSink *fin = NULL;
+        DWORD caps = 0;
+        CHECK(IMFMediaSink_GetStreamSinkCount(sink, &n) == S_OK && n == 0);   /* no profile yet */
+        CHECK(IMFMediaSink_QueryInterface(sink, &IID_IMFASFContentInfo, (void **)&sci) == S_OK && sci);
+        if (sci) {
+            /* COM identity & symmetry on the ContentInfo tear-off */
+            IUnknown *u1 = NULL, *u2 = NULL;
+            IMFMediaSink *sink2 = NULL;
+            CHECK(IMFMediaSink_QueryInterface(sink, &IID_IUnknown, (void **)&u1) == S_OK &&
+                  IMFASFContentInfo_QueryInterface(sci, &IID_IUnknown, (void **)&u2) == S_OK && u1 == u2);
+            CHECK(IMFASFContentInfo_QueryInterface(sci, &IID_IMFMediaSink, (void **)&sink2) == S_OK && sink2 == sink);
+            if (sink2) IMFMediaSink_Release(sink2);
+            if (u1) IUnknown_Release(u1);
+            if (u2) IUnknown_Release(u2);
+            CHECK(IMFASFContentInfo_SetProfile(sci, prof) == S_OK);
+            IMFASFContentInfo_Release(sci);
+        }
+        CHECK(IMFMediaSink_GetCharacteristics(sink, &caps) == S_OK && caps == (MEDIASINK_FIXED_STREAMS | MEDIASINK_RATELESS));
+        CHECK(IMFMediaSink_GetStreamSinkCount(sink, &n) == S_OK && n == 2);
+        CHECK(IMFMediaSink_AddStreamSink(sink, 5, NULL, &ss) == MF_E_STREAMSINKS_FIXED);
+        CHECK(IMFMediaSink_GetStreamSinkById(sink, 1, &ss) == S_OK && ss);
+        if (ss) {
+            IMFMediaTypeHandler *th = NULL;
+            CHECK(IMFStreamSink_GetMediaTypeHandler(ss, &th) == S_OK && IMFMediaTypeHandler_IsMediaTypeSupported(th, vt, NULL) == S_OK &&
+                  IMFMediaTypeHandler_IsMediaTypeSupported(th, at, NULL) == MF_E_INVALIDMEDIATYPE);
+            if (th) IMFMediaTypeHandler_Release(th);
+            CHECK(IMFStreamSink_ProcessSample(ss, s1) == S_OK);
+            IMFStreamSink_Release(ss);
+        }
+        CHECK(IMFMediaSink_GetStreamSinkById(sink, 2, &ss) == S_OK && ss);
+        if (ss) { CHECK(IMFStreamSink_ProcessSample(ss, s2) == S_OK); IMFStreamSink_Release(ss); }
+        CHECK(IMFMediaSink_QueryInterface(sink, &IID_IMFFinalizableMediaSink, (void **)&fin) == S_OK && fin);
+        if (fin) {
+            Cb429 cb = { { &cb429_vtbl }, 1, CreateEventW(NULL, TRUE, FALSE, NULL), E_FAIL, NULL };
+            CHECK(IMFFinalizableMediaSink_BeginFinalize(fin, &cb.iface, NULL) == S_OK);
+            CHECK(WaitForSingleObject(cb.done, 5000) == WAIT_OBJECT_0 && cb.status == S_OK);
+            if (cb.result) { CHECK(IMFFinalizableMediaSink_EndFinalize(fin, cb.result) == S_OK); IMFAsyncResult_Release(cb.result); }
+            CHECK(IMFFinalizableMediaSink_BeginFinalize(fin, &cb.iface, NULL) == MF_E_INVALIDREQUEST);
+            CloseHandle(cb.done);
+            IMFFinalizableMediaSink_Release(fin);
+        }
+        CHECK(IMFMediaSink_Shutdown(sink) == S_OK && IMFMediaSink_Shutdown(sink) == MF_E_SHUTDOWN);
+        CHECK(IMFMediaSink_GetStreamSinkCount(sink, &n) == MF_E_SHUTDOWN);
+        IMFMediaSink_Release(sink);
+    }
+    ULONG flen = 0;
+    BYTE *file = stream_bytes429(fstm, &flen);
+    CHECK(file && flen > hsize && !memcmp(file, &AsfHeader429, 16));
+    if (file && flen > 64) {   /* the finalized header describes every packet written */
+        IMFMediaBuffer *fb = NULL;
+        IMFASFContentInfo *fci = NULL;
+        MFCreateMemoryBuffer(flen, &fb);
+        BYTE *p = NULL;
+        IMFMediaBuffer_Lock(fb, &p, NULL, NULL); memcpy(p, file, flen); IMFMediaBuffer_Unlock(fb);
+        IMFMediaBuffer_SetCurrentLength(fb, flen);
+        CHECK(IMFASFContentInfo_GetHeaderSize(ci, fb, &qsize) == S_OK && qsize < flen);
+        CHECK(mk_ci(&fci) == S_OK && IMFASFContentInfo_ParseHeader(fci, fb, 0) == S_OK);
+        CHECK(IMFASFContentInfo_GeneratePresentationDescriptor(fci, &pd) == S_OK);
+        if (pd) {
+            UINT64 packets = 0; UINT32 maxp = 0;
+            CHECK(IMFPresentationDescriptor_GetUINT64(pd, &PdPackets429, &packets) == S_OK && packets &&
+                  IMFPresentationDescriptor_GetUINT32(pd, &PdMaxPacket429, &maxp) == S_OK && qsize + packets * maxp == flen);
+            IMFPresentationDescriptor_Release(pd);
+        }
+        if (fci) IMFASFContentInfo_Release(fci);
+        IMFMediaBuffer_Release(fb);
+    }
+    free(file);
+    IMFByteStream_Release(fbs);
+    IStream_Release(fstm);
+
+    /* the sink activate on a file */
+    IMFActivate *act = NULL;
+    CHECK(mk_sink_act(L"mfext429_sink.asf", ci, &act) == S_OK && act);
+    if (act) {
+        CHECK(IMFActivate_ActivateObject(act, &IID_IMFMediaSink, (void **)&sink) == S_OK && sink);
+        if (sink) { CHECK(IMFMediaSink_GetStreamSinkCount(sink, &n) == S_OK && n == 2); IMFMediaSink_Release(sink); }
+        CHECK(IMFActivate_ShutdownObject(act) == S_OK);
+        IMFActivate_Release(act);
+    }
+    DeleteFileW(L"mfext429_sink.asf");
+    CHECK(mk_sink_act(NULL, ci, &act) == E_INVALIDARG);
+    HRESULT (WINAPI *mk_ssink)(IMFByteStream *, IMFMediaSink **) = FN429(mf, MFCreateASFStreamingMediaSink);
+    HRESULT (WINAPI *mk_ssink_act)(IMFActivate *, IMFASFContentInfo *, IMFActivate **) = FN429(mf, MFCreateASFStreamingMediaSinkActivate);
+    CHECK(mk_ssink && mk_ssink_act);
+    if (mk_ssink) {
+        IStream *sstm = mem_stream429(NULL, 0);
+        IMFByteStream *sbs = NULL;
+        IMFMediaSink *ssink = NULL;
+        CHECK(bs_on_stm429(sstm, &sbs) == S_OK);
+        CHECK(mk_ssink(sbs, &ssink) == S_OK && ssink);
+        if (ssink) { IMFMediaSink_Shutdown(ssink); IMFMediaSink_Release(ssink); }
+        IMFByteStream_Release(sbs);
+        IStream_Release(sstm);
+    }
+    IMFASFStreamPrioritization *prio = NULL, *prio2 = NULL;
+    CHECK(IMFASFProfile_CreateStreamPrioritization(prof, &prio) == S_OK && prio);
+    if (prio) {
+        WORD pn = 0, pf = 0; DWORD pc = 0;
+        CHECK(IMFASFStreamPrioritization_AddStream(prio, 1, 1) == S_OK && IMFASFStreamPrioritization_AddStream(prio, 2, 0) == S_OK);
+        CHECK(IMFASFProfile_AddStreamPrioritization(prof, prio) == S_OK);
+        CHECK(IMFASFProfile_GetStreamPrioritization(prof, &prio2) == S_OK && prio2 &&
+              IMFASFStreamPrioritization_GetStreamCount(prio2, &pc) == S_OK && pc == 2 &&
+              IMFASFStreamPrioritization_GetStream(prio2, 0, &pn, &pf) == S_OK && pn == 1 && pf == 1);
+        if (prio2) IMFASFStreamPrioritization_Release(prio2);
+        IMFASFStreamPrioritization_Release(prio);
+    }
+
+
+    IMFSample_Release(s1); IMFSample_Release(s2);
+    IMFASFContentInfo_Release(ci);
+    IMFASFProfile_Release(prof);
+    IMFMediaType_Release(vt); IMFMediaType_Release(at);
+}
+
+static void test_mf_ext_429(void)
+{
+    HMODULE mfplat = GetModuleHandleA("mfplat.dll"), mf = LoadLibraryA("mf.dll");
+    CHECK(mfplat && mf);
+    if (!mfplat || !mf) return;
+    test_mfext_serialize429(mfplat);
+    test_mfext_helpers429(mfplat);
+    test_mfext_net429(mfplat, mf);
+    test_mfext_propstore429(mf);
+    test_mfext_transcode429(mf);
+    test_mfext_asf429(mf);
+}
+
 int main(int argc, char **argv)
 {
     IMFSourceReader *r = (IMFSourceReader *)1;
@@ -3985,6 +5456,7 @@ int main(int argc, char **argv)
     test_mfplat_parity();
     test_sample_copy_to_buffer_safety();
     test_dxgi_buffer_staging_fastpath();
+    test_mf_ext_429();
     if (argc > 1 && !strcmp(argv[1], "media")) { test_reader(); test_reader_strict_stream(); test_reader_unread_stream(); test_audio_mft_fifo_edges(); }
     CHECK(MFShutdown() == S_OK);
     if (!fails) printf(argc > 1 ? "MFPLAT MEDIA OK\n" : "MFPLAT OK\n");

@@ -117,6 +117,7 @@ src/mfav.cpp            ^(mf|ffmpeg libraries|xaudio2|mci|dshow)
 src/mf_d3d.h            ^mf
 src/mfdxgi.cpp          ^mf(engine|plat|session)
 src/mfformat.cpp        ^mf
+src/mf_ext*             ^(mfplat|mfsession|export_parity)\b
 src/mfplay.cpp          ^(mfengine|export_parity)\b
 src/rtworkq.*           ^(rtworkq|mf|evr|dshow|dxva|export_parity)
 src/ffmpeg_libs.h       ^(mf|ffmpeg libraries|xaudio2|mci)
