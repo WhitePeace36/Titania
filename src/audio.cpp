@@ -561,7 +561,11 @@ public:
     ~AudioClient()
     {
         if (thread_started_) {
-            pthread_mutex_lock(&lock_); quit_ = true; pthread_cond_signal(&cond_); pthread_mutex_unlock(&lock_);
+            pthread_mutex_lock(&lock_);
+            quit_ = true;
+            pthread_cond_signal(&cond_);
+            if (stream_) stream_->wake();
+            pthread_mutex_unlock(&lock_);
             pthread_join(thread_, nullptr);
         }
         if (session_) set_session_running(false, true);
@@ -662,6 +666,7 @@ public:
         {
             tt::ScopedLock l(lock_);
             if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
+            if (gone()) return AUDCLNT_E_DEVICE_INVALIDATED;
             if (started_) return AUDCLNT_E_NOT_STOPPED;
             if (event_mode_ && !event_) return AUDCLNT_E_EVENTHANDLE_NOT_SET;
             started_ = true;
@@ -669,28 +674,34 @@ public:
             was_started_ = true;
             cork(false);
             pthread_cond_signal(&cond_);
+            if (stream_) stream_->wake();
         }
         set_session_running(true);
         return S_OK;
     }
     HRESULT WINAPI Stop() override
     {
+        bool was_running = false, inv = false;
         {
             tt::ScopedLock l(lock_);
             if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
-            if (!started_) return S_FALSE;
+            inv = gone();
+            was_running = started_;
+            if (!inv && !started_) return S_FALSE;
             started_ = false;
-            if (stream_ && stream_->quantum_frames())
+            if (!inv && stream_ && stream_->quantum_frames())
                 TT_TRACE("audio: server quantum %u frames for a period of %u frames\n", stream_->quantum_frames(), period_frames_);
-            cork(true);
+            if (!inv) cork(true);
+            if (stream_) stream_->wake();
         }
-        set_session_running(false);
-        return S_OK;
+        if (was_running) set_session_running(false);
+        return inv ? AUDCLNT_E_DEVICE_INVALIDATED : S_OK;
     }
     HRESULT WINAPI Reset() override
     {
         tt::ScopedLock l(lock_);
         if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
+        if (gone()) return AUDCLNT_E_DEVICE_INVALIDATED;
         if (started_) return AUDCLNT_E_NOT_STOPPED;
         if (getbuf_pending_) return AUDCLNT_E_BUFFER_OPERATION_PENDING;
         held_ = 0; consumed_ = 0; last_pos_ = 0; read_pos_ = 0; captured_ = 0; carry_n_ = 0; discont_ = false; pkt_valid_ = false;
@@ -740,6 +751,7 @@ public:
     HRESULT WINAPI GetSharedModeEnginePeriod(const WAVEFORMATEX *wf, UINT32 *def, UINT32 *fund, UINT32 *min, UINT32 *max) override
     {
         if (!wf || !def || !fund || !min || !max) return E_POINTER;
+        if (HRESULT hr = validate_format(wf)) return hr;
         /* any multiple of 1 ms between 3 ms and 10 ms; the period thread runs at whatever is asked */
         UINT32 ms = wf->nSamplesPerSec / 1000;
         *fund = ms; *min = 3 * ms; *max = *def = (UINT32)((UINT64)wf->nSamplesPerSec * DEF_PERIOD / 10000000);
@@ -782,6 +794,7 @@ public:
     HRESULT release_buffer(UINT32 n, DWORD flags)
     {
         tt::ScopedLock l(lock_);
+        if (gone()) { getbuf_pending_ = false; return AUDCLNT_E_DEVICE_INVALIDATED; }
         if (!getbuf_pending_) return n ? AUDCLNT_E_OUT_OF_ORDER : S_OK;
         if (n > getbuf_frames_) return AUDCLNT_E_INVALID_SIZE;   /* bug: dropped the buffer; Windows keeps it for the next release */
         getbuf_pending_ = false;
@@ -790,7 +803,7 @@ public:
         if (getbuf_ptr_ == staging_.data()) {
             UINT32 first = bufsize_ - wpos_ < n ? bufsize_ - wpos_ : n;
             memcpy(ring_.data() + (size_t)wpos_ * fmt_.block, staging_.data(), (size_t)first * fmt_.block);
-            memcpy(ring_.data(), staging_.data() + (size_t)first * fmt_.block, (size_t)(n - first) * fmt_.block);
+            if (n > first) memcpy(ring_.data(), staging_.data() + (size_t)first * fmt_.block, (size_t)(n - first) * fmt_.block);
         }
         wpos_ = (wpos_ + n) % bufsize_;
         held_ += n;
@@ -803,6 +816,7 @@ public:
         if (data) *data = nullptr;
         if (!data || !frames || !flags) return E_POINTER;
         tt::ScopedLock l(lock_);
+        if (gone()) { *frames = 0; return AUDCLNT_E_DEVICE_INVALIDATED; }
         if (getbuf_pending_) return AUDCLNT_E_OUT_OF_ORDER;   /* outputs other than data stay untouched, like Windows */
         *frames = 0;
         if (held_ < period_frames_) return AUDCLNT_S_BUFFER_EMPTY;
@@ -830,6 +844,7 @@ public:
     HRESULT cap_release_buffer(UINT32 n)
     {
         tt::ScopedLock l(lock_);
+        if (gone()) { getbuf_pending_ = false; return AUDCLNT_E_DEVICE_INVALIDATED; }
         if (!getbuf_pending_) return n ? AUDCLNT_E_OUT_OF_ORDER : S_OK;
         if (n && n != getbuf_frames_) return AUDCLNT_E_INVALID_SIZE;   /* a packet is released whole or not at all */
         getbuf_pending_ = false;
@@ -844,14 +859,16 @@ public:
         if (!n) return E_POINTER;
         tt::ScopedLock l(lock_);
         if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
+        if (gone()) { *n = 0; return AUDCLNT_E_DEVICE_INVALIDATED; }
         *n = held_ >= period_frames_ ? period_frames_ : 0;
         return S_OK;
     }
 
     UINT64 frequency() const { return shared_ ? (UINT64)fmt_.rate * fmt_.block : fmt_.rate; }
-    void position(UINT64 *pos, UINT64 *qpc, bool frames)
+    HRESULT position(UINT64 *pos, UINT64 *qpc, bool frames)
     {
         tt::ScopedLock l(lock_);
+        if (gone()) return AUDCLNT_E_DEVICE_INVALIDATED;
         UINT64 now = tt_qpc_100ns(), p;   /* the position's QPC time (bug: CLOCK_MONOTONIC, behind QPC after a host suspend) */
         if (capture_) p = captured_;
         else {
@@ -873,6 +890,7 @@ public:
         last_pos_ = p;
         if (pos) *pos = shared_ && !frames ? p * fmt_.block : p;
         if (qpc) *qpc = now;   /* QueryPerformanceCounter runs at 10 MHz */
+        return S_OK;
     }
     unsigned channels() const { return fmt_.channels; }
     bool started() { tt::ScopedLock l(lock_); return started_; }
@@ -890,9 +908,11 @@ private:
         if (flags & ~AUDCLNT_FLAGS_KNOWN) return E_INVALIDARG;
         if (mode != AUDCLNT_SHAREMODE_SHARED && (flags & 0x80000000u /* AUTOCONVERTPCM */)) return E_INVALIDARG;
         if (HRESULT hr = validate_format(wf)) return hr;   /* bug: malformed formats were accepted */
+        if (be.impl) be.impl->ensure_connected();
         tt::ScopedLock l(lock_);
         if (initialized_) return AUDCLNT_E_ALREADY_INITIALIZED;
         if (__atomic_load_n(&dev_->state, __ATOMIC_ACQUIRE) != DEVICE_STATE_ACTIVE) return AUDCLNT_E_DEVICE_INVALIDATED;
+        if (be.impl && !dev_->name.empty() && be.impl->is_disconnected()) return AUDCLNT_E_DEVICE_INVALIDATED;
         loopback_ = flags & AUDCLNT_STREAMFLAGS_LOOPBACK;
         if (loopback_ && (dev_->flow != eRender || mode != AUDCLNT_SHAREMODE_SHARED)) return AUDCLNT_E_WRONG_ENDPOINT_TYPE;
         capture_ = loopback_ || dev_->flow == eCapture;
@@ -925,12 +945,15 @@ private:
         bufsize_ = (UINT32)((dur * rate + 9999999) / 10000000);
         if (bufsize_ < period_frames_) bufsize_ = period_frames_;
         ring_.assign((size_t)bufsize_ * fmt_.block, 0);
+        if (be.impl && !dev_->name.empty()) {
+            open_stream();
+            if (!stream_ && be.impl->is_disconnected()) return AUDCLNT_E_DEVICE_INVALIDATED;
+        }
         session_ = session_get(dev_, session && !(*session == GUID_NULL_) ? session : nullptr);
         {
             tt::ScopedLock sl(sess_lock);
             session_->clients.push_back(this);
         }
-        if (be.impl && !dev_->name.empty()) open_stream();
         {   /* GetStreamLatency: fixed for the stream's life, like Windows */
             UINT64 frames = capture_ ? period_frames_ : stream_ ? stream_->buffered_frames(period_frames_) : 3 * period_frames_;
             latency_ = (REFERENCE_TIME)((frames + device_latency_frames()) * 10000000 / fmt_.rate);
@@ -1071,7 +1094,7 @@ private:
         }
     }
     /* one engine period */
-    void tick()
+    void tick(bool do_signal)
     {
         const bool meter = meter_active();
         if (capture_) {
@@ -1098,7 +1121,7 @@ private:
             if (event_mode_ && event_ && held_ >= period_frames_) signal_event();
             return;
         }
-        if (ratio_ != 1.0) { tick_resampled(); return; }
+        if (ratio_ != 1.0) { tick_resampled(do_signal); return; }
         UINT32 n = period_frames_;
         if (stream_) {
             n = stream_->writable();   /* the server's demand paces us to the device clock */
@@ -1109,7 +1132,7 @@ private:
                 UINT32 rpos = (wpos_ + bufsize_ - held_) % bufsize_;
                 UINT32 first = bufsize_ - rpos < n ? bufsize_ - rpos : n;
                 memcpy(dst, ring_.data() + (size_t)rpos * fmt_.block, (size_t)first * fmt_.block);
-                memcpy(dst + (size_t)first * fmt_.block, ring_.data(), (size_t)(n - first) * fmt_.block);
+                if (n > first) memcpy(dst + (size_t)first * fmt_.block, ring_.data(), (size_t)(n - first) * fmt_.block);
                 apply_volume(dst, n);
                 out_write(dst, n);
                 written_ += n;
@@ -1127,7 +1150,7 @@ private:
                     staging2_.resize((size_t)n * fmt_.block);
                     UINT32 rpos = (wpos_ + bufsize_ - held_) % bufsize_, first = bufsize_ - rpos < n ? bufsize_ - rpos : n;
                     memcpy(staging2_.data(), ring_.data() + (size_t)rpos * fmt_.block, (size_t)first * fmt_.block);
-                    memcpy(staging2_.data() + (size_t)first * fmt_.block, ring_.data(), (size_t)(n - first) * fmt_.block);
+                    if (n > first) memcpy(staging2_.data() + (size_t)first * fmt_.block, ring_.data(), (size_t)(n - first) * fmt_.block);
                     apply_volume(staging2_.data(), n);
                     measure_peaks(staging2_.data(), n, pk);
                 }
@@ -1136,7 +1159,7 @@ private:
         }
         held_ -= n;
         consumed_ += n;
-        if (event_mode_ && event_) signal_event();
+        if (do_signal && event_mode_ && event_) signal_event();
     }
     /* one sample as float, and back (the stream's format) */
     float sample_get(const BYTE *f, unsigned c) const
@@ -1167,7 +1190,7 @@ private:
     }
     /* a render period with IAudioClockAdjustment's rate: the application's frames are consumed at
      * ratio_ per output frame, linearly interpolated, so the device plays them faster or slower */
-    void tick_resampled()
+    void tick_resampled(bool do_signal)
     {
         UINT32 want = stream_ ? stream_->writable() : period_frames_, n = 0;
         if (held_ >= 2) {   /* output frame i reads input frames floor(phase + i * ratio) and the next one */
@@ -1227,7 +1250,7 @@ private:
             consumed_ += adv;
         }
         if ((n || !stream_) && meter) store_peaks(pk);
-        if (event_mode_ && event_) signal_event();
+        if (do_signal && event_mode_ && event_) signal_event();
     }
 public:
     HRESULT set_sample_rate(float rate)
@@ -1351,33 +1374,149 @@ private:
     UINT64 peak_at_ = 0;
     void signal_event() { tt_event_set(event_); }   /* the stream thread is native: plain futex code */
 
+    static struct timespec ts_add_ns(struct timespec base, int64_t delta_ns)
+    {
+        int64_t ns = (int64_t)base.tv_nsec + delta_ns;
+        base.tv_sec += (time_t)(ns / 1000000000LL);
+        base.tv_nsec = (long)(ns % 1000000000LL);
+        if (base.tv_nsec < 0) { base.tv_nsec += 1000000000L; base.tv_sec--; }
+        return base;
+    }
+    static int64_t ts_diff_ns(const struct timespec &a, const struct timespec &b)
+    {
+        return ((int64_t)a.tv_sec - (int64_t)b.tv_sec) * 1000000000LL + ((int64_t)a.tv_nsec - (int64_t)b.tv_nsec);
+    }
+
     void run()
     {
         tt_mmcss_scope mmcss("Pro Audio");   /* the engine's period thread, like audiodg's on Windows */
         int64_t period_ns = (int64_t)period_ * 100;
         struct timespec next;
         clock_gettime(CLOCK_MONOTONIC, &next);   /* Start() may come before this thread first runs: never sleep on an unset deadline */
+        uint32_t rt_seq = 0;
+        uint64_t last_rt_frames = stream_ ? stream_->rt_frames() : 0;
+        uint64_t ev_accum = 0;
+        unsigned sub_left = 0;
+        int64_t sub_step_ns = period_ns;
         pthread_mutex_lock(&lock_);
         while (!quit_) {
+            if (gone()) {
+                if (event_mode_ && event_) signal_event();
+                break;
+            }
             if (!started_) {
                 /* an event-driven stream that ran once keeps signalling its event every period while
                  * stopped (also after Reset), like the Windows engine (bug: the event went quiet) */
                 if (!(was_started_ && event_mode_ && event_)) {
                     pthread_cond_wait(&cond_, &lock_);
                     clock_gettime(CLOCK_MONOTONIC, &next);
+                    last_rt_frames = stream_ ? stream_->rt_frames() : 0;
+                    ev_accum = 0;
+                    sub_left = 0;
                     continue;
                 }
                 signal_event();
-            } else tick();
-            int64_t ns = (int64_t)next.tv_nsec + period_ns;
-            next.tv_sec += (time_t)(ns / 1000000000LL);
-            next.tv_nsec = (long)(ns % 1000000000LL);
+                next = ts_add_ns(next, period_ns);
+                struct timespec now;
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                if (ts_diff_ns(now, next) > 4 * period_ns) next = now;
+                pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &next);
+                if (started_) {
+                    clock_gettime(CLOCK_MONOTONIC, &next);
+                    last_rt_frames = stream_ ? stream_->rt_frames() : 0;
+                    ev_accum = 0;
+                    sub_left = 0;
+                }
+                continue;
+            }
+            if (!stream_) {
+                /* Null endpoint (headless/bwrap/TITANIA_AUDIO=null): monotonic period cadence */
+                tick(true);
+                next = ts_add_ns(next, period_ns);
+                struct timespec now;
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                if (ts_diff_ns(now, next) > 4 * period_ns) next = now;   /* fell far behind */
+                pthread_mutex_unlock(&lock_);
+                clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr);
+                pthread_mutex_lock(&lock_);
+                continue;
+            }
+
+            /* PipeWire-backed stream: wake directly from PwStream::process() RT callback via futex,
+             * with a bounded monotonic fallback deadline for startup/stalled streams and sub-period
+             * pacing when PipeWire's graph quantum is larger than the WASAPI period. */
+            uint32_t wseq = stream_->wake_seq();
+            struct timespec wait_dl = next;
+            pthread_mutex_unlock(&lock_);
+            int w = stream_->wait_event(rt_seq, wseq, &wait_dl);
+            pthread_mutex_lock(&lock_);
+            if (quit_) break;
+            if (gone()) {
+                if (event_mode_ && event_) signal_event();
+                break;
+            }
+            if (!started_) {
+                clock_gettime(CLOCK_MONOTONIC, &next);
+                ev_accum = 0;
+                sub_left = 0;
+                continue;
+            }
             struct timespec now;
             clock_gettime(CLOCK_MONOTONIC, &now);
-            if (((int64_t)now.tv_sec - (int64_t)next.tv_sec) * 1000000000LL + ((int64_t)now.tv_nsec - (int64_t)next.tv_nsec) > 4 * period_ns) next = now;   /* fell far behind */
-            pthread_mutex_unlock(&lock_);
-            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr);
-            pthread_mutex_lock(&lock_);
+            if (w == 1) {
+                /* Woken directly by PipeWire RT process() callback */
+                uint64_t rf = stream_->rt_frames();
+                uint64_t df = rf - last_rt_frames;
+                last_rt_frames = rf;
+                uint32_t q = stream_->quantum_frames();
+                bool do_sig = true;
+                if (!capture_ && q && q < period_frames_) {
+                    /* PipeWire quantum is smaller than WASAPI period: pump immediately, pace event to period */
+                    ev_accum += df ? df : q;
+                    if (ev_accum >= period_frames_) {
+                        ev_accum %= period_frames_;
+                        do_sig = true;
+                    } else {
+                        do_sig = false;
+                    }
+                    sub_left = 0;
+                    next = ts_add_ns(now, 2 * period_ns);
+                } else {
+                    ev_accum = 0;
+                    uint32_t eff_q = q ? q : period_frames_;
+                    int64_t q_ns = (int64_t)eff_q * 1000000000LL / (int64_t)fmt_.rate;
+                    unsigned k = period_frames_ ? (eff_q + period_frames_ / 2) / period_frames_ : 1;
+                    if (k < 1) k = 1;
+                    if (k > 1) {
+                        sub_left = k - 1;
+                        sub_step_ns = q_ns / (int64_t)k;
+                        next = ts_add_ns(now, sub_step_ns);
+                    } else {
+                        sub_left = 0;
+                        int64_t fb = 2 * (q_ns > period_ns ? q_ns : period_ns);
+                        next = ts_add_ns(now, fb);
+                    }
+                }
+                tick(do_sig);
+            } else if (w == 0) {
+                /* Monotonic deadline expired: intermediate sub-period tick or startup/stall fallback */
+                tick(true);
+                if (sub_left > 0) {
+                    sub_left--;
+                    if (sub_left > 0) {
+                        next = ts_add_ns(next, sub_step_ns);
+                        if (ts_diff_ns(now, next) > 4 * period_ns) next = ts_add_ns(now, sub_step_ns);
+                    } else {
+                        uint32_t q = stream_->quantum_frames();
+                        int64_t q_ns = q ? (int64_t)q * 1000000000LL / (int64_t)fmt_.rate : period_ns;
+                        int64_t fb = 2 * (q_ns > period_ns ? q_ns : period_ns);
+                        next = ts_add_ns(now, fb);
+                    }
+                } else {
+                    next = ts_add_ns(now, period_ns);
+                }
+            }
+            /* w == -1: control wake (e.g. Start/Stop/Reset); loop immediately re-checks state */
         }
         pthread_mutex_unlock(&lock_);
     }
@@ -1390,12 +1529,16 @@ private:
     /* TITANIA_TEST_AUDIO_STALL=start_ms:len_ms: the null endpoint consumes nothing from start_ms to
      * start_ms + len_ms after the stream's creation (tests of what runs above a stalled server) */
     uint64_t created_ = tt_monotonic_100ns();
-    /* the endpoint was removed (a stream on the default device that follows it never is); sticky as on
-     * Windows: the client stays invalidated when the same endpoint comes back (Device objects are reused) */
+    /* the endpoint was removed or the backend stream died (sticky as on Windows: the client stays
+     * invalidated even when the same endpoint comes back, since Device objects are reused) */
     mutable bool invalidated_ = false;
     bool gone() const
     {
         if (__atomic_load_n(&invalidated_, __ATOMIC_RELAXED)) return true;
+        if (stream_ && stream_->is_invalidated()) {
+            __atomic_store_n(&invalidated_, true, __ATOMIC_RELAXED);
+            return true;
+        }
         if (follow_default_ || __atomic_load_n(&dev_->state, __ATOMIC_ACQUIRE) == DEVICE_STATE_ACTIVE) return false;
         __atomic_store_n(&invalidated_, true, __ATOMIC_RELAXED);
         return true;
@@ -1516,7 +1659,7 @@ public:
         if (out && iid == IID_IAudioClock2) { AddRef(); *out = this; return S_OK; }
         return clock_->QueryInterface(iid, out);
     }
-    HRESULT WINAPI GetDevicePosition(UINT64 *pos, UINT64 *qpc) override { if (!pos) return E_POINTER; c_->position(pos, qpc, true); return S_OK; }
+    HRESULT WINAPI GetDevicePosition(UINT64 *pos, UINT64 *qpc) override { if (!pos) return E_POINTER; return c_->position(pos, qpc, true); }
 };
 
 class Clock final : public Service<Clock, IAudioClock> {
@@ -1528,7 +1671,7 @@ public:
         return qi(iid, out, { &IID_IAudioClock });
     }
     HRESULT WINAPI GetFrequency(UINT64 *f) override { if (!f) return E_POINTER; *f = c_->frequency(); return S_OK; }
-    HRESULT WINAPI GetPosition(UINT64 *pos, UINT64 *qpc) override { if (!pos) return E_POINTER; c_->position(pos, qpc, false); return S_OK; }
+    HRESULT WINAPI GetPosition(UINT64 *pos, UINT64 *qpc) override { if (!pos) return E_POINTER; return c_->position(pos, qpc, false); }
     HRESULT WINAPI GetCharacteristics(DWORD *c) override { if (!c) return E_POINTER; *c = 1; /* AUDIOCLOCK_CHARACTERISTIC_FIXED_FREQ */ return S_OK; }
 };
 
@@ -2341,6 +2484,7 @@ public:
         if (!out) return E_POINTER;
         *out = nullptr;
         if (flow < eRender || flow > eAll || !mask || (mask & ~DEVICE_STATEMASK_ALL)) return E_INVALIDARG;
+        if (be.impl) be.impl->ensure_connected();
         std::vector<Device *> l;
         {
             tt::ScopedLock lk(be.lock);
@@ -2356,6 +2500,7 @@ public:
         if (!out) return E_POINTER;
         *out = nullptr;
         if (flow == eAll || flow < eRender || flow > eAll || role < 0 || role > 2) return E_INVALIDARG;
+        if (be.impl) be.impl->ensure_connected();
         Device *d;
         { tt::ScopedLock lk(be.lock); d = be.def[flow]; }
         if (!d) return E_NOTFOUND;
@@ -2366,6 +2511,7 @@ public:
     {
         if (!id || !out) return E_POINTER;
         *out = nullptr;
+        if (be.impl) be.impl->ensure_connected();
         tt::U8 s(id);
         tt::ScopedLock lk(be.lock);
         for (int f = 0; f < 2; f++)

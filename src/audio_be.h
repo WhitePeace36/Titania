@@ -10,6 +10,7 @@
 #pragma once
 #include "titania.h"
 #include <string>
+#include <time.h>
 
 namespace tt_audio_be {
 
@@ -41,6 +42,14 @@ struct Stream {
     virtual uint64_t latency_frames() = 0;                      /* the device side's latency */
     virtual uint32_t quantum_frames() { return 0; }             /* the server's processing period, when it has one */
     virtual uint32_t buffered_frames(uint32_t period) { return 3 * period; }   /* render: what is kept queued ahead of the device */
+    virtual bool is_invalidated() const { return false; }       /* true after server disconnect or fatal stream error */
+    virtual uint32_t wake_seq() const { return 0; }             /* sequence snapshot taken before releasing AudioClient lock */
+    /* Wait until a server RT callback fires (returns 1), abs_mono expires (returns 0),
+     * or wake()/invalidation interrupts the wait (returns -1). */
+    virtual int wait_event(uint32_t &last_rt_seq, uint32_t expected_wseq, const struct timespec *abs_mono)
+    { (void)last_rt_seq; (void)expected_wseq; (void)abs_mono; return 0; }
+    virtual void wake() {}                                      /* unblock a waiter in wait_event() */
+    virtual uint64_t rt_frames() const { return 0; }            /* cumulative frames processed by server RT callback */
 };
 
 struct Backend {
@@ -48,6 +57,8 @@ struct Backend {
     const char *fail = nullptr;   /* why init failed (for the one log line), nullptr: no server reachable */
     virtual ~Backend() {}
     virtual bool init() = 0;   /* connect and report the devices through the hooks; false: no server */
+    virtual bool ensure_connected() { return true; }            /* lazy bounded reconnect after server restart */
+    virtual bool is_disconnected() const { return false; }      /* true while the server connection is dead */
     virtual Stream *open(const std::string &device, int flow, bool follow_default, bool loopback, const StreamFormat &f,
                          uint32_t period_frames, const char *app) = 0;
     virtual void set_volume(const std::string &device, int flow, const Volume &v) = 0;
