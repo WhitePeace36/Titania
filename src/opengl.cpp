@@ -441,7 +441,7 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
         s->swap_ctx = h_eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, a);
         if (prev_api != EGL_OPENGL_API && prev_api != EGL_NONE) h_eglBindAPI(prev_api);
     }
-    EGLContext sctx = s->swap_ctx;
+    EGLContext sctx = s->dead ? EGL_NO_CONTEXT : s->swap_ctx;
     bool need_iv = s->wayland && !s->interval_applied;
     pthread_mutex_unlock(&gl_lock);
 
@@ -461,7 +461,7 @@ static BOOL egl_swap_surface(glsurf *s, EGLSurface surf, HWND hw)
                 static unsigned nerr;
                 gl_log_capped(&nerr, "eglSwapBuffers(%p, unbound) failed: %#x", hw, h_eglGetError());
             }
-            if (cur_ctx && cur_draw && cur_read) {
+            if (cur_ctx) {
                 pthread_mutex_lock(&gl_lock);
                 EGLSurface pds = egl_surf(cur_draw), prs = egl_surf(cur_read);
                 EGLContext pctx = cur_ctx->ctx;

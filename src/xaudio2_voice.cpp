@@ -128,7 +128,7 @@ public:
     HRESULT WINAPI SetOutputVoices(const XAUDIO2_VOICE_SENDS *sends) override
     {
         EngineHold l(e()->lock);
-        e()->wait_idle(v_, false, !v_->fx.empty(), true);   /* sends/fx_rate may change while unlocked DSP or effects run */
+        e()->wait_idle(v_, false, true, true);   /* wait unconditionally on fx_busy too: SetEffectChain may attach FX while waiting on dsp_busy (review 359 M1) */
         return set_sends(e(), v_, sends);
     }
     HRESULT WINAPI SetEffectChain(const XAUDIO2_EFFECT_CHAIN *chain) override

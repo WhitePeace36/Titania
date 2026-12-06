@@ -213,11 +213,13 @@ extern __thread FARPROC blocking_hook;
 void close_retired_locked(tt_sock *s);
 void cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std::vector<sock_op *> &out);
 bool ctl_from_win(const WSAMSG_ *w, std::vector<char> &out);
+bool ctl_from_win_buf(const WSAMSG_ *w, char *stk, size_t stk_cap, std::vector<char> &heap, const char **data_out, size_t *len_out);
 ULONG ctl_to_win(const tt_sock *s, msghdr *m, WSAMSG_ *w);
 void defer_release(tt_object *o);
 void discard(sock_op *op);
 ssize_t do_recvmsg(sref &r, msghdr *m, int flags, bool alertable = true);
 ssize_t do_sendmsg(sref &r, const iovec *iov, int niov, const sockaddr *to, socklen_t tl, int flags, const std::vector<char> *ctl = nullptr, bool alertable = true);
+ssize_t do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockaddr *to, socklen_t tl, int flags, const char *ctl, size_t ctl_len, bool alertable = true);
 int eai_to_wsa(int e);
 int errno_to_wsa(int e);
 int fail();
@@ -251,9 +253,15 @@ void signal_event(tt_object *ev);
 SOCKET sock_handle(int fd, int family, int type, int proto, bool inherit, tt_sock **out = nullptr);
 extern __thread tt_thread *sock_me;
 void sockwake_prepare();
+const sigset_t *sockwake_open_mask();
 extern __thread pid_t sockwake_tid;
 int status_wsa(DWORD st);
 int submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes);
+int submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWORD n, int flags,
+                   const sockaddr_storage *to, socklen_t tolen, const char *ctl, size_t ctl_len,
+                   WSAOV *ov, void *cb, DWORD *bytes);
+int submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWORD n, int flags,
+                   void *from, int *fromlen, WSAMSG_ *msg, WSAOV *ov, void *cb, DWORD *bytes);
 udp_errs udp_errq_take(int fd, int match);
 void udp_note(tt_sock *s, int cls);
 bool udp_poll_err(tt_sock *s, int fd);

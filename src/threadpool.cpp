@@ -779,6 +779,10 @@ static void close_wait(item_owner *o)
 {
     if (tp_current == o) { close_async(o); return; }
     wait_idle(o, false);
+    /* Synchronize with any slow-path worker in owner_done() that dropped outstanding to 0 under o->lock
+     * right before wait_idle() took its lockless fast path (review 359 H1). */
+    pthread_mutex_lock(&o->lock);
+    pthread_mutex_unlock(&o->lock);
     o->destroy(o);
 }
 
@@ -1144,6 +1148,10 @@ static void io_skip_started(item_owner *o)
         if (!s) break;
         if (__atomic_compare_exchange_n(&o->state, &cur, cur & ~ST_S_MASK, true, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
             o->skipped += s;
+            uint64_t after = cur & ~ST_S_MASK;
+            /* Wake concurrent WaitForThreadpoolIoCallbacks(io, FALSE) waiters when started drops to 0 (review 359 H2) */
+            if ((!st_outstanding(after) || (after & ST_DROP)) && o->idle_waiters > 0)
+                pthread_cond_broadcast(&o->idle);
             break;
         }
     }

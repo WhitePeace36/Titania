@@ -478,7 +478,7 @@ bool Engine::decode(Voice *v, UINT32 need)
         if (qb.pos < end) {
             UINT32 n = need - v->rs.frames;
             if (n > end - qb.pos) n = end - qb.pos;
-            const SrcFormat f = v->fmt;
+            const SrcFormat &f = v->fmt;   /* pinned immutable while dsp_busy == v (review 359 L1: avoid copying extra) */
             const BYTE *data = qb.b.pAudioData;
             UINT32 audio_bytes = qb.b.AudioBytes;
             UINT32 pos = qb.pos;
@@ -581,7 +581,7 @@ void Engine::process_source(Voice *v)
         UINT32 end = looping ? qb.loop_end : qb.play_end;
         UINT32 dec_n = v->rs.frames < need ? need - v->rs.frames : 0;
         if (dec_n <= (end > qb.pos ? end - qb.pos : 0)) {
-            const SrcFormat f = v->fmt;
+            const SrcFormat &f = v->fmt;   /* pinned immutable while dsp_busy == v (review 359 L1: avoid copying extra) */
             const BYTE *data = qb.b.pAudioData;
             UINT32 pos = qb.pos;
             float vol = v->vol, chvol[XAUDIO2_MAX_AUDIO_CHANNELS];
@@ -761,9 +761,7 @@ void Engine::process_pass(float *out, UINT32 frames)
     };
     engine_cbs(true);
     order.assign(voices.begin(), voices.end());   /* voices created by callbacks start with the next pass */
-    callout([&]() {
-        for (Voice *v : order) if (v->kind != SOURCE) v->in.assign((size_t)pass_frames(v->in_rate, pass) * v->in_ch, 0.0f);
-    });
+    for (Voice *v : order) if (v->kind != SOURCE && !v->dead) v->in.assign((size_t)pass_frames(v->in_rate, pass) * v->in_ch, 0.0f);
     for (Voice *v : order) if (v->kind == SOURCE && !v->dead && !quit) process_source(v);
     if (!quit) {   /* after the final Release no effect (XAPO) and no callback runs */
         subs.clear();
