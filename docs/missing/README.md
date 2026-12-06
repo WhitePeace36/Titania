@@ -1,6 +1,6 @@
 # What Titania still lacks for Windows parity
 
-Generated on Titania 564023a0 against Windows' export lists (Wine's spec files, commented entries included), the COM/WinRT classes Wine registers, and the COM interfaces of Microsoft's headers for the APIs in the P1/P2 files. A function counts as implemented when the loader finds it and its body does real work; stubs that ignore their arguments and return a fixed value are listed as work.
+Generated on Titania ae61d9b3 against Windows' export lists (Wine's spec files, commented entries included), the COM/WinRT classes Wine registers, and the COM interfaces of Microsoft's headers for the APIs in the P1/P2 files. A function counts as implemented when the loader finds it and its body does real work; stubs that ignore their arguments and return a fixed value are listed as work.
 
 ## Priorities
 
@@ -23,26 +23,26 @@ Generated on Titania 564023a0 against Windows' export lists (Wine's spec files, 
 
 | File | Functions missing | Stubs | Interfaces | Classes | Other tasks |
 |---|---:|---:|---:|---:|---:|
-| [P1 Gaming: graphics](p1-1-graphics.md) | 293 | 2 | 0 | 1 | 2 |
-| [P1 Gaming: audio](p1-2-audio.md) | 18 | 16 | 0 | 48 | 0 |
+| [P1 Gaming: graphics](p1-1-graphics.md) | 174 | 1 | 0 | 1 | 2 |
+| [P1 Gaming: audio](p1-2-audio.md) | 3 | 16 | 0 | 48 | 0 |
 | [P1 Gaming: input devices](p1-3-input.md) | 135 | 22 | 0 | 0 | 0 |
-| [P1 Gaming: video playback and cutscenes](p1-4-video.md) | 175 | 0 | 64 | 60 | 1 |
-| [P1 Gaming: networking and multiplayer](p1-5-network.md) | 624 | 20 | 0 | 13 | 0 |
-| [P1 Gaming: anti-cheat, DRM and system calls](p1-6-anticheat-drm.md) | 994 | 2 | 0 | 0 | 6 |
+| [P1 Gaming: video playback and cutscenes](p1-4-video.md) | 84 | 2 | 64 | 60 | 1 |
+| [P1 Gaming: networking and multiplayer](p1-5-network.md) | 425 | 0 | 0 | 2 | 0 |
+| [P1 Gaming: anti-cheat, DRM and system calls](p1-6-anticheat-drm.md) | 606 | 13 | 0 | 0 | 6 |
 | [P1 Gaming: .NET, XNA and managed games](p1-7-dotnet.md) | 124 | 1 | 0 | 0 | 3 |
-| [P1 Gaming: core functions games call, and stubs that report success](p1-8-game-core.md) | 2 | 24 | 0 | 0 | 18 |
-| [P2 Launchers: UI, 2D rendering, accessibility and shell objects](p2-1-launcher-ui.md) | 501 | 7 | 369 | 64 | 1 |
-| [P2 Launchers: embedded browser, XML and WinRT](p2-2-launcher-web.md) | 524 | 3 | 82 | 172 | 0 |
-| [P2 Launchers: installers, updaters, services and crash reporting](p2-3-install-update.md) | 829 | 4 | 0 | 4 | 0 |
-| [P2 Launchers: sign-in, credentials and network security](p2-4-accounts-security.md) | 1159 | 7 | 0 | 6 | 0 |
-| [P3 Core Windows: kernel32, kernelbase, ntdll and system information](p3-1-kernel.md) | 2802 | 13 | 0 | 1 | 0 |
+| [P1 Gaming: core functions games call, and stubs that report success](p1-8-game-core.md) | 2 | 17 | 0 | 0 | 18 |
+| [P2 Launchers: UI, 2D rendering, accessibility and shell objects](p2-1-launcher-ui.md) | 392 | 0 | 369 | 60 | 1 |
+| [P2 Launchers: embedded browser, XML and WinRT](p2-2-launcher-web.md) | 472 | 0 | 79 | 165 | 0 |
+| [P2 Launchers: installers, updaters, services and crash reporting](p2-3-install-update.md) | 442 | 6 | 0 | 4 | 0 |
+| [P2 Launchers: sign-in, credentials and network security](p2-4-accounts-security.md) | 1012 | 0 | 0 | 6 | 0 |
+| [P3 Core Windows: kernel32, kernelbase, ntdll and system information](p3-1-kernel.md) | 2608 | 13 | 0 | 1 | 0 |
 | [P3 Core Windows: user32, gdi32 and common controls](p3-2-win32-ui.md) | 1481 | 2 | 0 | 0 | 0 |
-| [P3 Core Windows: COM, OLE, automation and RPC](p3-3-com.md) | 1238 | 14 | 0 | 26 | 0 |
-| [P3 Core Windows: shell and path functions](p3-4-shell.md) | 590 | 0 | 0 | 1 | 0 |
-| [P3 Core Windows: security, registry and crypto (advapi32, crypt32, bcrypt)](p3-5-security.md) | 525 | 1 | 0 | 0 | 0 |
+| [P3 Core Windows: COM, OLE, automation and RPC](p3-3-com.md) | 1238 | 14 | 0 | 25 | 0 |
+| [P3 Core Windows: shell and path functions](p3-4-shell.md) | 285 | 0 | 0 | 1 | 0 |
+| [P3 Core Windows: security, registry and crypto (advapi32, crypt32, bcrypt)](p3-5-security.md) | 484 | 1 | 0 | 0 | 0 |
 | [P3 Core Windows: C runtime of the OS (ucrtbase, msvcrt)](p3-6-crt.md) | 3148 | 28 | 0 | 0 | 0 |
 | [P4 Everything else](p4-other.md) | 5211 | 2 | 0 | 68 | 0 |
-| **Total** | 20373 | 168 | 515 | 464 | 31 |
+| **Total** | 18326 | 138 | 512 | 441 | 31 |
 
 ## Reading an item
 
