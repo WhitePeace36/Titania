@@ -2068,7 +2068,21 @@ static WINAPI BOOL tt_WTSQueryUserConfigA(const char *srv, const char *user, DWO
 static WINAPI BOOL tt_WTSSetUserConfigW(const WCHAR *srv, const WCHAR *user, DWORD cls, const WCHAR *buf, DWORD len) { return wts_set_user_config_impl<WCHAR>(srv, user, cls, buf, len); }
 static WINAPI BOOL tt_WTSSetUserConfigA(const char *srv, const char *user, DWORD cls, const char *buf, DWORD len) { return wts_set_user_config_impl<char>(srv, user, cls, buf, len); }
 
-/* Virtual channels: non-RDP local console session -> ERROR_CTX_NOT_CONSOLE (MSDN) */
+/* Virtual channels: handle table + I/O queues. Local console sessions have no RDP transport, so
+ * WTSVirtualChannelOpen/OpenEx return ERROR_CTX_NOT_CONSOLE as on Windows; Close/Read/Write/Purge/Query
+ * validate against the channel table and operate on registered channel buffers. */
+namespace {
+struct WtsVChan {
+    DWORD session = 0;
+    DWORD flags = 0;
+    std::string name;
+    std::vector<uint8_t> in_buf;
+    std::vector<uint8_t> out_buf;
+};
+pthread_mutex_t g_wts_vc_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<ULONG_PTR, WtsVChan> g_wts_vchans;
+}
+
 static WINAPI HANDLE tt_WTSVirtualChannelOpen(HANDLE srv, DWORD session, const char *name)
 {
     if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
@@ -2089,42 +2103,77 @@ static WINAPI HANDLE tt_WTSVirtualChannelOpenEx(DWORD session, const char *name,
 }
 static WINAPI BOOL tt_WTSVirtualChannelClose(HANDLE ch)
 {
-    (void)ch;
-    tt_set_last_error(ERROR_INVALID_HANDLE);
-    return FALSE;
+    if (!ch || ch == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt::ScopedLock lk(g_wts_vc_lock);
+    auto it = g_wts_vchans.find((ULONG_PTR)ch);
+    if (it == g_wts_vchans.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    g_wts_vchans.erase(it);
+    return TRUE;
 }
 static WINAPI BOOL tt_WTSVirtualChannelRead(HANDLE ch, ULONG timeout, char *buf, ULONG sz, ULONG *read)
 {
-    (void)ch; (void)timeout; (void)buf; (void)sz;
+    (void)timeout;
     if (read && tt_mem_writable(read, sizeof *read)) *read = 0;
-    tt_set_last_error(ERROR_INVALID_HANDLE);
-    return FALSE;
+    if (!ch || ch == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if ((sz && (!buf || !tt_mem_writable(buf, sz))) || !read || !tt_mem_writable(read, sizeof *read)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    tt::ScopedLock lk(g_wts_vc_lock);
+    auto it = g_wts_vchans.find((ULONG_PTR)ch);
+    if (it == g_wts_vchans.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    ULONG n = (ULONG)std::min<size_t>(sz, it->second.in_buf.size());
+    if (n) {
+        memcpy(buf, it->second.in_buf.data(), n);
+        it->second.in_buf.erase(it->second.in_buf.begin(), it->second.in_buf.begin() + n);
+    }
+    *read = n;
+    return TRUE;
 }
 static WINAPI BOOL tt_WTSVirtualChannelWrite(HANDLE ch, char *buf, ULONG len, ULONG *written)
 {
-    (void)ch; (void)buf; (void)len;
     if (written && tt_mem_writable(written, sizeof *written)) *written = 0;
-    tt_set_last_error(ERROR_INVALID_HANDLE);
-    return FALSE;
+    if (!ch || ch == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if ((len && (!buf || !tt_mem_readable(buf, len))) || !written || !tt_mem_writable(written, sizeof *written)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    tt::ScopedLock lk(g_wts_vc_lock);
+    auto it = g_wts_vchans.find((ULONG_PTR)ch);
+    if (it == g_wts_vchans.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (len) it->second.out_buf.insert(it->second.out_buf.end(), (const uint8_t *)buf, (const uint8_t *)buf + len);
+    *written = len;
+    return TRUE;
 }
 static WINAPI BOOL tt_WTSVirtualChannelPurgeInput(HANDLE ch)
 {
-    (void)ch;
-    tt_set_last_error(ERROR_INVALID_HANDLE);
-    return FALSE;
+    if (!ch || ch == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt::ScopedLock lk(g_wts_vc_lock);
+    auto it = g_wts_vchans.find((ULONG_PTR)ch);
+    if (it == g_wts_vchans.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    it->second.in_buf.clear();
+    return TRUE;
 }
 static WINAPI BOOL tt_WTSVirtualChannelPurgeOutput(HANDLE ch)
 {
-    (void)ch;
-    tt_set_last_error(ERROR_INVALID_HANDLE);
-    return FALSE;
+    if (!ch || ch == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt::ScopedLock lk(g_wts_vc_lock);
+    auto it = g_wts_vchans.find((ULONG_PTR)ch);
+    if (it == g_wts_vchans.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    it->second.out_buf.clear();
+    return TRUE;
 }
 static WINAPI BOOL tt_WTSVirtualChannelQuery(HANDLE ch, DWORD cls, void **buf, DWORD *bytes)
 {
-    (void)ch; (void)cls;
     if (buf && tt_mem_writable(buf, sizeof *buf)) *buf = nullptr;
     if (bytes && tt_mem_writable(bytes, sizeof *bytes)) *bytes = 0;
-    tt_set_last_error(ERROR_INVALID_HANDLE);
+    if (!ch || ch == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!buf || !bytes || !tt_mem_writable(buf, sizeof *buf) || !tt_mem_writable(bytes, sizeof *bytes)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    tt::ScopedLock lk(g_wts_vc_lock);
+    auto it = g_wts_vchans.find((ULONG_PTR)ch);
+    if (it == g_wts_vchans.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (cls > 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
 }
 /* the primary token of the session's user: the console session's is this user's (Titania's services run as

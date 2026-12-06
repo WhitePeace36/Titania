@@ -2125,12 +2125,64 @@ static LONG WINAPI tt_SCardWriteCacheW(SCARDCONTEXT_ hContext, GUID *CardIdentif
     return write_cache_impl(hContext, CardIdentifier, FreshnessCounter, name, Data, DataLen);
 }
 
+struct SP_DEVINFO_DATA_SC_ {
+    DWORD     cbSize;
+    GUID      ClassGuid;
+    DWORD     DevInst;
+    ULONG_PTR Reserved;
+};
+static_assert(sizeof(SP_DEVINFO_DATA_SC_) == (sizeof(void *) == 8 ? 32 : 28), "SP_DEVINFO_DATA ABI");
+
 static DWORD WINAPI tt_ClassInstall32(DWORD InstallFunction, void *DeviceInfoSet, void *DeviceInfoData)
 {
-    (void)InstallFunction;
-    (void)DeviceInfoSet;
-    (void)DeviceInfoData;
-    return 0xE000020Eu; /* ERROR_DI_DO_DEFAULT */
+    constexpr DWORD ERR_DI_DO_DEFAULT_         = 0xE000020Eu;
+    constexpr DWORD ERR_INVALID_USER_BUFFER_   = 1784u;
+    constexpr DWORD DIF_SELECTDEVICE_          = 0x00000001u;
+    constexpr DWORD DIF_INSTALLDEVICE_         = 0x00000002u;
+    constexpr DWORD DIF_REMOVE_                = 0x00000005u;
+    constexpr DWORD DIF_INSTALLCLASSDRIVERS_   = 0x0000000Au;
+    constexpr DWORD DIF_DESTROYPRIVATEDATA_    = 0x00000010u;
+    constexpr DWORD DIF_PROPERTYCHANGE_        = 0x00000012u;
+    constexpr DWORD DIF_ADDPROPERTYPAGE_ADV_   = 0x00000013u;
+    constexpr DWORD DIF_SELECTBESTCOMPATDRV_   = 0x00000017u;
+    constexpr DWORD DIF_ALLOW_INSTALL_         = 0x00000018u;
+    constexpr DWORD DIF_REGISTERDEVICE_        = 0x00000019u;
+    constexpr DWORD DIF_NEWDEVICEWIZARD_FIN_   = 0x0000001Au;
+    constexpr DWORD DIF_INSTALLDEVICEFILES_    = 0x0000001Bu;
+    constexpr DWORD DIF_REGISTER_COINSTALLERS_ = 0x0000001Du;
+    constexpr DWORD DIF_INSTALLINTERFACES_     = 0x0000001Eu;
+
+    if (!DeviceInfoSet || DeviceInfoSet == INVALID_HANDLE_VALUE)
+        return ERROR_INVALID_HANDLE;
+    if (InstallFunction == 0)
+        return ERROR_INVALID_PARAMETER;
+    if (DeviceInfoData) {
+        if (!tt_mem_readable(DeviceInfoData, sizeof(SP_DEVINFO_DATA_SC_)))
+            return ERR_INVALID_USER_BUFFER_;
+        SP_DEVINFO_DATA_SC_ did{};
+        memcpy(&did, DeviceInfoData, sizeof(did));
+        if (did.cbSize != sizeof(SP_DEVINFO_DATA_SC_))
+            return ERROR_INVALID_PARAMETER;
+    }
+    switch (InstallFunction) {
+    case DIF_SELECTDEVICE_:
+    case DIF_INSTALLDEVICE_:
+    case DIF_REMOVE_:
+    case DIF_INSTALLCLASSDRIVERS_:
+    case DIF_DESTROYPRIVATEDATA_:
+    case DIF_PROPERTYCHANGE_:
+    case DIF_ADDPROPERTYPAGE_ADV_:
+    case DIF_SELECTBESTCOMPATDRV_:
+    case DIF_ALLOW_INSTALL_:
+    case DIF_REGISTERDEVICE_:
+    case DIF_NEWDEVICEWIZARD_FIN_:
+    case DIF_INSTALLDEVICEFILES_:
+    case DIF_REGISTER_COINSTALLERS_:
+    case DIF_INSTALLINTERFACES_:
+        return ERR_DI_DO_DEFAULT_;
+    default:
+        return ERR_DI_DO_DEFAULT_;
+    }
 }
 
 TT_EXPORTS("winscard", winscard,

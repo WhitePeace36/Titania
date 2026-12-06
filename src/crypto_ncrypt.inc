@@ -1303,3 +1303,274 @@ static WINAPI LONG tt_NCryptTranslateHandle(ULONG_PTR *prov, ULONG_PTR *key, ULO
     else nc_close((ULONG_PTR)p);
     return 0;
 }
+
+/* ---- CNG Configuration Functions (bcrypt / ncrypt) ---- */
+namespace {
+struct CRYPT_CONTEXT_FUNCTIONS_ {
+    ULONG  cFunctions;
+    WCHAR **rgpszFunctions;
+};
+struct CRYPT_IMAGE_REG_ {
+    WCHAR *pszImage;
+    ULONG  cInterfaces;
+    void **rgpInterfaces;
+};
+struct CRYPT_PROVIDER_REG_ {
+    ULONG            cAliases;
+    WCHAR          **rgpszAliases;
+    CRYPT_IMAGE_REG_ *pUM;
+    CRYPT_IMAGE_REG_ *pKM;
+};
+struct CngCfgKey {
+    ULONG table;
+    std::string ctx;
+    ULONG iface;
+    bool operator==(const CngCfgKey &o) const { return table == o.table && iface == o.iface && ctx == o.ctx; }
+};
+struct CngCfgKeyHash {
+    size_t operator()(const CngCfgKey &k) const {
+        return std::hash<std::string>()(k.ctx) ^ (size_t(k.table) * 1315423911u) ^ (size_t(k.iface) * 2654435761u);
+    }
+};
+struct CngCfgState {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    bool initialized = false;
+    std::unordered_map<CngCfgKey, std::vector<std::string>, CngCfgKeyHash> ctx_funcs;
+    std::unordered_map<std::string, std::vector<std::string>> func_provs;
+    std::unordered_map<std::string, std::vector<std::string>> providers;
+};
+CngCfgState &cng_cfg() { static CngCfgState s; return s; }
+
+std::string cng_upper(const std::string &s)
+{
+    std::string r = s;
+    for (char &c : r) if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+    return r;
+}
+
+bool cng_read_wstr(const WCHAR *w, std::string &out, size_t max_chars = 512)
+{
+    if (!w) return false;
+    size_t n = 0;
+    if (!tt_safe_wcsnlen(w, max_chars, &n) || n == 0 || n >= max_chars) return false;
+    out = cr::w2u(w);
+    return !out.empty();
+}
+
+void cng_cfg_init_locked(CngCfgState &st)
+{
+    if (st.initialized) return;
+    st.initialized = true;
+    constexpr ULONG CRYPT_LOCAL_ = 1u;
+    constexpr ULONG BCRYPT_CIPHER_IF_ = 1u, BCRYPT_HASH_IF_ = 2u, BCRYPT_ASYM_IF_ = 3u,
+                    BCRYPT_SECRET_IF_ = 4u, BCRYPT_SIGN_IF_ = 5u, BCRYPT_RNG_IF_ = 6u,
+                    NCRYPT_KSP_IF_ = 0x00010001u, NCRYPT_SCHANNEL_IF_ = 0x00010002u;
+    st.providers["MICROSOFT PRIMITIVE PROVIDER"] = {};
+    st.providers["MICROSOFT SOFTWARE KEY STORAGE PROVIDER"] = {};
+    st.ctx_funcs[{ CRYPT_LOCAL_, "DEFAULT", BCRYPT_CIPHER_IF_ }] = { "AES", "3DES", "DES", "RC4", "RC2" };
+    st.ctx_funcs[{ CRYPT_LOCAL_, "DEFAULT", BCRYPT_HASH_IF_ }]   = { "SHA256", "SHA384", "SHA512", "SHA1", "MD5" };
+    st.ctx_funcs[{ CRYPT_LOCAL_, "DEFAULT", BCRYPT_ASYM_IF_ }]   = { "RSA" };
+    st.ctx_funcs[{ CRYPT_LOCAL_, "DEFAULT", BCRYPT_SECRET_IF_ }] = { "ECDH_P256", "ECDH_P384", "ECDH_P521", "DH" };
+    st.ctx_funcs[{ CRYPT_LOCAL_, "DEFAULT", BCRYPT_SIGN_IF_ }]   = { "RSA", "ECDSA_P256", "ECDSA_P384", "ECDSA_P521", "DSA" };
+    st.ctx_funcs[{ CRYPT_LOCAL_, "DEFAULT", BCRYPT_RNG_IF_ }]    = { "RNG" };
+    st.ctx_funcs[{ CRYPT_LOCAL_, "DEFAULT", NCRYPT_KSP_IF_ }]    = { "RSA", "ECDSA_P256", "ECDSA_P384", "ECDH_P256", "ECDH_P384" };
+    st.ctx_funcs[{ CRYPT_LOCAL_, "SSL", NCRYPT_SCHANNEL_IF_ }]   = {
+        "TLS_AES_256_GCM_SHA384", "TLS_AES_128_GCM_SHA256",
+        "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384", "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+        "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+        "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384", "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256",
+        "TLS_RSA_WITH_AES_256_GCM_SHA384", "TLS_RSA_WITH_AES_128_GCM_SHA256"
+    };
+}
+
+std::string cng_fp_key(ULONG table, const std::string &ctx_u, ULONG iface, const std::string &fn_u)
+{
+    char hdr[48];
+    snprintf(hdr, sizeof(hdr), "%u:%u:", (unsigned)table, (unsigned)iface);
+    return std::string(hdr) + ctx_u + "|" + fn_u;
+}
+}
+
+static WINAPI NTSTATUS_ tt_BCryptAddContextFunction(ULONG table, const WCHAR *ctx, ULONG iface, const WCHAR *func, ULONG pos)
+{
+    constexpr ULONG CRYPT_LOCAL_ = 1u, CRYPT_DOMAIN_ = 2u;
+    constexpr ULONG CRYPT_PRIORITY_TOP_ = 0u, CRYPT_PRIORITY_BOTTOM_ = 0xFFFFFFFFu;
+    if (table != CRYPT_LOCAL_ && table != CRYPT_DOMAIN_) return ST_INVALID_PARAMETER;
+    if (pos != CRYPT_PRIORITY_TOP_ && pos != CRYPT_PRIORITY_BOTTOM_) return ST_INVALID_PARAMETER;
+    std::string ctx_s, func_s;
+    if (!cng_read_wstr(ctx, ctx_s) || !cng_read_wstr(func, func_s)) return ST_INVALID_PARAMETER;
+    auto &st = cng_cfg();
+    tt::ScopedLock lk(st.lock);
+    cng_cfg_init_locked(st);
+    auto &vec = st.ctx_funcs[{ table, cng_upper(ctx_s), iface }];
+    std::string fu = cng_upper(func_s);
+    for (auto it = vec.begin(); it != vec.end(); ++it) {
+        if (cng_upper(*it) == fu) { vec.erase(it); break; }
+    }
+    if (pos == CRYPT_PRIORITY_TOP_) vec.insert(vec.begin(), func_s);
+    else vec.push_back(func_s);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS_ tt_BCryptRemoveContextFunction(ULONG table, const WCHAR *ctx, ULONG iface, const WCHAR *func)
+{
+    constexpr ULONG CRYPT_LOCAL_ = 1u, CRYPT_DOMAIN_ = 2u;
+    constexpr NTSTATUS_ ST_NOT_FOUND_ = (NTSTATUS_)0xC0000225u;
+    if (table != CRYPT_LOCAL_ && table != CRYPT_DOMAIN_) return ST_INVALID_PARAMETER;
+    std::string ctx_s, func_s;
+    if (!cng_read_wstr(ctx, ctx_s) || !cng_read_wstr(func, func_s)) return ST_INVALID_PARAMETER;
+    auto &st = cng_cfg();
+    tt::ScopedLock lk(st.lock);
+    cng_cfg_init_locked(st);
+    auto it = st.ctx_funcs.find({ table, cng_upper(ctx_s), iface });
+    if (it == st.ctx_funcs.end()) return ST_NOT_FOUND_;
+    std::string fu = cng_upper(func_s);
+    for (auto vit = it->second.begin(); vit != it->second.end(); ++vit) {
+        if (cng_upper(*vit) == fu) {
+            it->second.erase(vit);
+            return ST_OK;
+        }
+    }
+    return ST_NOT_FOUND_;
+}
+
+static WINAPI NTSTATUS_ tt_BCryptAddContextFunctionProvider(ULONG table, const WCHAR *ctx, ULONG iface, const WCHAR *func,
+                                                            const WCHAR *provider, ULONG pos)
+{
+    constexpr ULONG CRYPT_LOCAL_ = 1u, CRYPT_DOMAIN_ = 2u;
+    constexpr ULONG CRYPT_PRIORITY_TOP_ = 0u, CRYPT_PRIORITY_BOTTOM_ = 0xFFFFFFFFu;
+    if (table != CRYPT_LOCAL_ && table != CRYPT_DOMAIN_) return ST_INVALID_PARAMETER;
+    if (pos != CRYPT_PRIORITY_TOP_ && pos != CRYPT_PRIORITY_BOTTOM_) return ST_INVALID_PARAMETER;
+    std::string ctx_s, func_s, prov_s;
+    if (!cng_read_wstr(ctx, ctx_s) || !cng_read_wstr(func, func_s) || !cng_read_wstr(provider, prov_s))
+        return ST_INVALID_PARAMETER;
+    auto &st = cng_cfg();
+    tt::ScopedLock lk(st.lock);
+    cng_cfg_init_locked(st);
+    auto &vec = st.func_provs[cng_fp_key(table, cng_upper(ctx_s), iface, cng_upper(func_s))];
+    std::string pu = cng_upper(prov_s);
+    for (auto it = vec.begin(); it != vec.end(); ++it) {
+        if (cng_upper(*it) == pu) { vec.erase(it); break; }
+    }
+    if (pos == CRYPT_PRIORITY_TOP_) vec.insert(vec.begin(), prov_s);
+    else vec.push_back(prov_s);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS_ tt_BCryptRemoveContextFunctionProvider(ULONG table, const WCHAR *ctx, ULONG iface, const WCHAR *func,
+                                                               const WCHAR *provider)
+{
+    constexpr ULONG CRYPT_LOCAL_ = 1u, CRYPT_DOMAIN_ = 2u;
+    constexpr NTSTATUS_ ST_NOT_FOUND_ = (NTSTATUS_)0xC0000225u;
+    if (table != CRYPT_LOCAL_ && table != CRYPT_DOMAIN_) return ST_INVALID_PARAMETER;
+    std::string ctx_s, func_s, prov_s;
+    if (!cng_read_wstr(ctx, ctx_s) || !cng_read_wstr(func, func_s) || !cng_read_wstr(provider, prov_s))
+        return ST_INVALID_PARAMETER;
+    auto &st = cng_cfg();
+    tt::ScopedLock lk(st.lock);
+    cng_cfg_init_locked(st);
+    auto it = st.func_provs.find(cng_fp_key(table, cng_upper(ctx_s), iface, cng_upper(func_s)));
+    if (it == st.func_provs.end()) return ST_NOT_FOUND_;
+    std::string pu = cng_upper(prov_s);
+    for (auto vit = it->second.begin(); vit != it->second.end(); ++vit) {
+        if (cng_upper(*vit) == pu) {
+            it->second.erase(vit);
+            return ST_OK;
+        }
+    }
+    return ST_NOT_FOUND_;
+}
+
+static WINAPI NTSTATUS_ tt_BCryptEnumContextFunctions(ULONG table, const WCHAR *ctx, ULONG iface, ULONG *buflen,
+                                                      CRYPT_CONTEXT_FUNCTIONS_ **buffer)
+{
+    constexpr ULONG CRYPT_LOCAL_ = 1u, CRYPT_DOMAIN_ = 2u;
+    constexpr NTSTATUS_ ST_NOT_FOUND_ = (NTSTATUS_)0xC0000225u;
+    if (table != CRYPT_LOCAL_ && table != CRYPT_DOMAIN_) return ST_INVALID_PARAMETER;
+    if (!buflen || !buffer || !tt_mem_writable(buflen, sizeof(*buflen)) || !tt_mem_writable(buffer, sizeof(*buffer)))
+        return ST_INVALID_PARAMETER;
+    std::string ctx_s;
+    if (!cng_read_wstr(ctx, ctx_s)) return ST_INVALID_PARAMETER;
+    std::vector<std::vector<WCHAR>> names;
+    {
+        auto &st = cng_cfg();
+        tt::ScopedLock lk(st.lock);
+        cng_cfg_init_locked(st);
+        auto it = st.ctx_funcs.find({ table, cng_upper(ctx_s), iface });
+        if (it == st.ctx_funcs.end()) return ST_NOT_FOUND_;
+        names.reserve(it->second.size());
+        for (const auto &fn : it->second) names.push_back(cr::u2w(fn));
+    }
+    size_t ptr_bytes = 0, total = 0;
+    if (!tt::checked_mul(names.size(), sizeof(WCHAR *), &ptr_bytes) ||
+        !tt::checked_add(sizeof(CRYPT_CONTEXT_FUNCTIONS_), ptr_bytes, &total))
+        return ST_NO_MEMORY;
+    for (const auto &w : names) {
+        size_t wb = 0;
+        if (!tt::checked_mul(w.size(), sizeof(WCHAR), &wb) || !tt::checked_add(total, wb, &total))
+            return ST_NO_MEMORY;
+    }
+    if (total > 0x7FFFFFFFu) return ST_NO_MEMORY;
+    CRYPT_CONTEXT_FUNCTIONS_ *dst = *buffer;
+    if (dst) {
+        if (*buflen < (ULONG)total) { *buflen = (ULONG)total; return ST_BUFFER_TOO_SMALL; }
+        if (!tt_mem_writable(dst, total)) return ST_INVALID_PARAMETER;
+    } else {
+        dst = (CRYPT_CONTEXT_FUNCTIONS_ *)calloc(1, total);
+        if (!dst) return ST_NO_MEMORY;
+    }
+    dst->cFunctions = (ULONG)names.size();
+    WCHAR **ptrs = names.empty() ? nullptr : (WCHAR **)((BYTE *)dst + sizeof(CRYPT_CONTEXT_FUNCTIONS_));
+    dst->rgpszFunctions = ptrs;
+    WCHAR *strp = (WCHAR *)((BYTE *)dst + sizeof(CRYPT_CONTEXT_FUNCTIONS_) + ptr_bytes);
+    for (size_t i = 0; i < names.size(); i++) {
+        ptrs[i] = strp;
+        memcpy(strp, names[i].data(), names[i].size() * sizeof(WCHAR));
+        strp += names[i].size();
+    }
+    *buflen = (ULONG)total;
+    *buffer = dst;
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS_ tt_BCryptRegisterProvider(const WCHAR *provider, ULONG flags, CRYPT_PROVIDER_REG_ *reg)
+{
+    constexpr ULONG CRYPT_OVERWRITE_ = 1u;
+    constexpr NTSTATUS_ ST_OBJECT_NAME_COLLISION_ = (NTSTATUS_)0xC0000035u;
+    if (flags & ~CRYPT_OVERWRITE_) return ST_INVALID_PARAMETER;
+    std::string prov_s;
+    if (!cng_read_wstr(provider, prov_s) || !reg || !tt_mem_readable(reg, sizeof(*reg)))
+        return ST_INVALID_PARAMETER;
+    std::vector<std::string> aliases;
+    if (reg->cAliases > 0) {
+        if (reg->cAliases > 256 || !reg->rgpszAliases || !tt_mem_readable(reg->rgpszAliases, reg->cAliases * sizeof(WCHAR *)))
+            return ST_INVALID_PARAMETER;
+        for (ULONG i = 0; i < reg->cAliases; i++) {
+            std::string a;
+            if (!cng_read_wstr(reg->rgpszAliases[i], a)) return ST_INVALID_PARAMETER;
+            aliases.push_back(std::move(a));
+        }
+    }
+    auto &st = cng_cfg();
+    tt::ScopedLock lk(st.lock);
+    cng_cfg_init_locked(st);
+    std::string key = cng_upper(prov_s);
+    if (!(flags & CRYPT_OVERWRITE_) && st.providers.find(key) != st.providers.end())
+        return ST_OBJECT_NAME_COLLISION_;
+    st.providers[key] = std::move(aliases);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS_ tt_BCryptUnregisterProvider(const WCHAR *provider)
+{
+    constexpr NTSTATUS_ ST_NOT_FOUND_ = (NTSTATUS_)0xC0000225u;
+    std::string prov_s;
+    if (!cng_read_wstr(provider, prov_s)) return ST_INVALID_PARAMETER;
+    auto &st = cng_cfg();
+    tt::ScopedLock lk(st.lock);
+    cng_cfg_init_locked(st);
+    auto it = st.providers.find(cng_upper(prov_s));
+    if (it == st.providers.end()) return ST_NOT_FOUND_;
+    st.providers.erase(it);
+    return ST_OK;
+}

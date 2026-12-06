@@ -38,6 +38,7 @@
 #include <deque>
 #include <memory>
 #include <set>
+#include <unordered_map>
 
 /* RC2, RC4, single DES, DESX and MD4 live in OpenSSL's legacy provider: loaded on first need into a private
  * library context, so the rest of the process keeps OpenSSL's default algorithm set */
@@ -1876,14 +1877,20 @@ TT_EXPORTS("bcrypt", bcrypt_cng,
     TT_X(BCryptDeriveKeyPBKDF2), TT_X(BCryptGetFipsAlgorithmMode), TT_X(BCryptGenerateKeyPair), TT_X(BCryptFinalizeKeyPair),
     TT_X(BCryptImportKeyPair), TT_X(BCryptExportKey), TT_X(BCryptImportKey), TT_X(BCryptSecretAgreement), TT_X(BCryptDestroySecret),
     TT_X(BCryptDeriveKey), TT_X(BCryptSignHash), TT_X(BCryptVerifySignature), TT_X(BCryptGenRandom),
-    TT_X(BCryptDuplicateKey), TT_X(BCryptKeyDerivation), TT_X(BCryptDeriveKeyCapi), TT_X(BCryptEnumAlgorithms), TT_X(BCryptFreeBuffer))
+    TT_X(BCryptDuplicateKey), TT_X(BCryptKeyDerivation), TT_X(BCryptDeriveKeyCapi), TT_X(BCryptEnumAlgorithms), TT_X(BCryptFreeBuffer),
+    TT_X(BCryptAddContextFunction), TT_X(BCryptRemoveContextFunction), TT_X(BCryptAddContextFunctionProvider),
+    TT_X(BCryptRemoveContextFunctionProvider), TT_X(BCryptEnumContextFunctions),
+    TT_X(BCryptRegisterProvider), TT_X(BCryptUnregisterProvider))
 TT_EXPORTS("ncrypt", ncrypt,
     TT_X(NCryptOpenStorageProvider), TT_X(NCryptFreeObject), TT_X(NCryptIsKeyHandle), TT_X(NCryptFreeBuffer), TT_X(NCryptIsAlgSupported),
     TT_X(NCryptCreatePersistedKey), TT_X(NCryptFinalizeKey), TT_X(NCryptOpenKey), TT_X(NCryptDeleteKey), TT_X(NCryptGetProperty), TT_X(NCryptSetProperty),
     TT_X(NCryptImportKey), TT_X(NCryptExportKey), TT_X(NCryptSignHash), TT_X(NCryptVerifySignature), TT_X(NCryptEncrypt), TT_X(NCryptDecrypt),
     TT_X(NCryptCreateClaim), TT_X(NCryptEnumAlgorithms), TT_X(NCryptEnumKeys), TT_X(NCryptTranslateHandle),
     TT_X(NCryptSecretAgreement), TT_X(NCryptDeriveKey), TT_X(NCryptKeyDerivation), TT_X(NCryptVerifyClaim), TT_X(NCryptNotifyChangeKey),
-    TT_X(NCryptEnumStorageProviders))
+    TT_X(NCryptEnumStorageProviders),
+    TT_X(BCryptAddContextFunction), TT_X(BCryptRemoveContextFunction), TT_X(BCryptAddContextFunctionProvider),
+    TT_X(BCryptRemoveContextFunctionProvider), TT_X(BCryptEnumContextFunctions),
+    TT_X(BCryptRegisterProvider), TT_X(BCryptUnregisterProvider))
 TT_EXPORTS("advapi32", capi,
     TT_X(CryptAcquireContextW), TT_X(CryptAcquireContextA), TT_X(CryptReleaseContext), TT_X(CryptContextAddRef),
     TT_X(CryptGenRandom), TT_X(CryptGetProvParam), TT_X(CryptEnumProvidersW), TT_X(CryptEnumProvidersA),

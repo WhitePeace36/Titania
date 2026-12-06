@@ -1,0 +1,1179 @@
+/*
+ * cryptui.dll: Certificate & Trust UI / Wizards (CryptUIWizImport, CryptUIWizExport,
+ * CryptUIWizDigitalSign, CryptUIDlgView*, CryptUIDlgSelect*, CryptUIDlgCertMgr).
+ * Non-interactive wizard flags (CRYPTUI_WIZ_NO_UI) execute full real store/DER/PEM/PKCS#7/PFX/CMS
+ * operations through Titania's crypt32 subsystem; interactive UI calls validate parameters,
+ * invoke caller callbacks where applicable, and cancel cleanly without hanging in headless mode.
+ */
+#include "titania.h"
+#include "crypt_int.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <strings.h>
+#include <vector>
+
+namespace {
+
+constexpr DWORD ERR_CANCELLED_                = 1223u;
+constexpr DWORD E_INVALIDARG_U32_             = 0x80070057u;
+constexpr DWORD X509_ASN_ENCODING_            = 0x00000001u;
+constexpr DWORD PKCS_7_ASN_ENCODING_          = 0x00010000u;
+constexpr DWORD CERT_ADD_REPLACE_EXISTING_    = 3u;
+constexpr DWORD CERT_STORE_CERTIFICATE_CTX_   = 1u;
+constexpr DWORD CERT_STORE_CRL_CTX_           = 2u;
+constexpr DWORD CERT_STORE_CTL_CTX_           = 3u;
+constexpr DWORD CERT_STORE_SAVE_AS_STORE_     = 1u;
+constexpr DWORD CERT_STORE_SAVE_AS_PKCS7_     = 2u;
+constexpr DWORD CERT_STORE_SAVE_TO_MEMORY_    = 2u;
+constexpr DWORD CERT_SYS_STORE_CURRENT_USER_  = 0x00010000u;
+constexpr DWORD CERT_SYS_STORE_LOCAL_MACHINE_ = 0x00020000u;
+constexpr DWORD CRYPT_STRING_BASE64HEADER_    = 0x00000000u;
+constexpr DWORD CRYPT_STRING_NOCR_            = 0x80000000u;
+constexpr DWORD EXPORT_PRIVATE_KEYS_          = 0x00000004u;
+
+constexpr DWORD CRYPTUI_WIZ_NO_UI_            = 0x00000001u;
+constexpr DWORD CRYPTUI_WIZ_IMPORT_FILE_      = 1u;
+constexpr DWORD CRYPTUI_WIZ_IMPORT_CERT_      = 2u;
+constexpr DWORD CRYPTUI_WIZ_IMPORT_CTL_       = 3u;
+constexpr DWORD CRYPTUI_WIZ_IMPORT_CRL_       = 4u;
+constexpr DWORD CRYPTUI_WIZ_IMPORT_STORE_     = 5u;
+constexpr DWORD CRYPTUI_WIZ_IMPORT_TO_LM_     = 0x00100000u;
+
+constexpr DWORD CRYPTUI_WIZ_EXPORT_CERT_      = 1u;
+constexpr DWORD CRYPTUI_WIZ_EXPORT_CTL_       = 2u;
+constexpr DWORD CRYPTUI_WIZ_EXPORT_CRL_       = 3u;
+constexpr DWORD CRYPTUI_WIZ_EXPORT_STORE_     = 4u;
+constexpr DWORD CRYPTUI_WIZ_EXPORT_STORE_CERTS_ = 5u;
+
+constexpr DWORD CRYPTUI_WIZ_EXPORT_FMT_DER_   = 1u;
+constexpr DWORD CRYPTUI_WIZ_EXPORT_FMT_PFX_   = 2u;
+constexpr DWORD CRYPTUI_WIZ_EXPORT_FMT_PKCS7_ = 3u;
+constexpr DWORD CRYPTUI_WIZ_EXPORT_FMT_B64_   = 4u;
+constexpr DWORD CRYPTUI_WIZ_EXPORT_FMT_SER_   = 5u;
+
+constexpr DWORD CRYPTUI_WIZ_DS_FILE_          = 1u;
+constexpr DWORD CRYPTUI_WIZ_DS_BLOB_          = 2u;
+constexpr DWORD CRYPTUI_WIZ_DS_CERT_          = 1u;
+constexpr DWORD CRYPTUI_WIZ_DS_STORE_         = 2u;
+constexpr DWORD CRYPTUI_WIZ_DS_PVK_           = 3u;
+
+#pragma pack(push, 8)
+struct CRYPTUI_CERT_MGR_STRUCT_ {
+    DWORD        dwSize;
+    HWND         hwndParent;
+    DWORD        dwFlags;
+    const WCHAR *pwszTitle;
+    const char  *pszInitUsageOID;
+};
+
+struct CRYPTUI_VIEWCERTIFICATE_STRUCTA_ {
+    DWORD         dwSize;
+    HWND          hwndParent;
+    DWORD         dwFlags;
+    const char   *szTitle;
+    const cr::CERT_CONTEXT *pCertContext;
+    const char  **rgszPurposes;
+    DWORD         cPurposes;
+    void         *pCryptProviderData;
+    BOOL          fpCryptProviderDataTrustedUsage;
+    DWORD         idxSigner;
+    DWORD         idxCert;
+    BOOL          fCounterSigner;
+    DWORD         idxCounterSigner;
+    DWORD         cStores;
+    void        **rghStores;
+    DWORD         cPropSheetPages;
+    const void   *rgPropSheetPages;
+    DWORD         nStartPage;
+};
+
+struct CRYPTUI_VIEWCERTIFICATE_STRUCTW_ {
+    DWORD         dwSize;
+    HWND          hwndParent;
+    DWORD         dwFlags;
+    const WCHAR  *szTitle;
+    const cr::CERT_CONTEXT *pCertContext;
+    const char  **rgszPurposes;
+    DWORD         cPurposes;
+    void         *pCryptProviderData;
+    BOOL          fpCryptProviderDataTrustedUsage;
+    DWORD         idxSigner;
+    DWORD         idxCert;
+    BOOL          fCounterSigner;
+    DWORD         idxCounterSigner;
+    DWORD         cStores;
+    void        **rghStores;
+    DWORD         cPropSheetPages;
+    const void   *rgPropSheetPages;
+    DWORD         nStartPage;
+};
+
+using PFNCFILTERPROC_      = BOOL (WINAPI *)(const cr::CERT_CONTEXT *, BOOL *, void *);
+using PFNCCERTDISPLAYPROC_ = BOOL (WINAPI *)(const cr::CERT_CONTEXT *, HWND, void *);
+using PFN_SELSTORE_CB_     = BOOL (WINAPI *)(void *, HWND, void *);
+
+struct CRYPTUI_SELECTCERTIFICATE_STRUCTA_ {
+    DWORD                dwSize;
+    HWND                 hwndParent;
+    DWORD                dwFlags;
+    const char          *szTitle;
+    DWORD                dwDontUseColumn;
+    const char          *szDisplayString;
+    PFNCFILTERPROC_      pFilterCallback;
+    PFNCCERTDISPLAYPROC_ pDisplayCallback;
+    void                *pvCallbackData;
+    DWORD                cDisplayStores;
+    void               **rghDisplayStores;
+    DWORD                cStores;
+    void               **rghStores;
+    DWORD                cPropSheetPages;
+    const void          *rgPropSheetPages;
+    void                *hSelectedCertStore;
+};
+
+struct CRYPTUI_SELECTCERTIFICATE_STRUCTW_ {
+    DWORD                dwSize;
+    HWND                 hwndParent;
+    DWORD                dwFlags;
+    const WCHAR         *szTitle;
+    DWORD                dwDontUseColumn;
+    const WCHAR         *szDisplayString;
+    PFNCFILTERPROC_      pFilterCallback;
+    PFNCCERTDISPLAYPROC_ pDisplayCallback;
+    void                *pvCallbackData;
+    DWORD                cDisplayStores;
+    void               **rghDisplayStores;
+    DWORD                cStores;
+    void               **rghStores;
+    DWORD                cPropSheetPages;
+    const void          *rgPropSheetPages;
+    void                *hSelectedCertStore;
+};
+
+struct CRYPTUI_SELECTSTORE_INFO_A_ {
+    DWORD           dwSize;
+    HWND            parent;
+    DWORD           dwFlags;
+    char           *pszTitle;
+    char           *pszText;
+    void           *pEnumData;
+    PFN_SELSTORE_CB_ pfnSelectedStoreCallback;
+    void           *pvArg;
+};
+
+struct CRYPTUI_SELECTSTORE_INFO_W_ {
+    DWORD           dwSize;
+    HWND            parent;
+    DWORD           dwFlags;
+    WCHAR          *pwszTitle;
+    WCHAR          *pwszText;
+    void           *pEnumData;
+    PFN_SELSTORE_CB_ pfnSelectedStoreCallback;
+    void           *pvArg;
+};
+
+struct CRYPTUI_VIEWSIGNERINFO_STRUCTA_ {
+    DWORD       dwSize;
+    HWND        hwndParent;
+    DWORD       dwFlags;
+    const char *szTitle;
+    void       *pSignerInfo;
+    void       *hMsg;
+    const char *pszOID;
+    ULONG_PTR   dwReserved;
+    DWORD       cStores;
+    void      **rghStores;
+    DWORD       cPropSheetPages;
+    const void *rgPropSheetPages;
+};
+
+struct CRYPTUI_VIEWSIGNERINFO_STRUCTW_ {
+    DWORD        dwSize;
+    HWND         hwndParent;
+    DWORD        dwFlags;
+    const WCHAR *szTitle;
+    void        *pSignerInfo;
+    void        *hMsg;
+    const char  *pszOID;
+    ULONG_PTR    dwReserved;
+    DWORD        cStores;
+    void       **rghStores;
+    DWORD        cPropSheetPages;
+    const void  *rgPropSheetPages;
+};
+
+struct CRYPTUI_WIZ_IMPORT_SRC_INFO_ {
+    DWORD        dwSize;
+    DWORD        dwSubjectChoice;
+    union {
+        const WCHAR            *pwszFileName;
+        const cr::CERT_CONTEXT *pCertContext;
+        const cr::CTL_CONTEXT  *pCTLContext;
+        const cr::CRL_CONTEXT  *pCRLContext;
+        void                   *hCertStore;
+    };
+    DWORD        dwFlags;
+    const WCHAR *pwszPassword;
+};
+
+struct CRYPTUI_WIZ_EXPORT_INFO_ {
+    DWORD        dwSize;
+    const WCHAR *pwszExportFileName;
+    DWORD        dwSubjectChoice;
+    union {
+        const cr::CERT_CONTEXT *pCertContext;
+        const cr::CTL_CONTEXT  *pCTLContext;
+        const cr::CRL_CONTEXT  *pCRLContext;
+        void                   *hCertStore;
+    };
+    DWORD        cStores;
+    void       **rghStores;
+};
+
+struct CRYPTUI_WIZ_EXPORT_CERTCONTEXT_INFO_ {
+    DWORD        dwSize;
+    DWORD        dwExportFormat;
+    BOOL         fExportChain;
+    BOOL         fExportPrivateKeys;
+    const WCHAR *pwszPassword;
+    BOOL         fStrongEncryption;
+};
+
+struct CRYPTUI_WIZ_DIGITAL_SIGN_BLOB_INFO_ {
+    DWORD        dwSize;
+    void        *pGuidSubject;
+    DWORD        cbBlob;
+    BYTE        *pbBlob;
+    const WCHAR *pwszDisplayName;
+};
+
+struct CRYPTUI_WIZ_DIGITAL_SIGN_STORE_INFO_ {
+    DWORD           dwSize;
+    DWORD           cCertStore;
+    void          **rghCertStore;
+    PFNCFILTERPROC_ pFilterCallback;
+    void           *pvCallbackData;
+};
+
+struct CRYPTUI_WIZ_DIGITAL_SIGN_EXTENDED_INFO_ {
+    DWORD        dwSize;
+    DWORD        dwAttrFlags;
+    const WCHAR *pwszDescription;
+    const WCHAR *pwszMoreInfoLocation;
+    const char  *pszHashAlg;
+    const WCHAR *pwszSigningCertDisplayString;
+    void        *hAdditionalCertStore;
+    void        *psAuthenticated;
+    void        *psUnauthenticated;
+};
+
+struct CRYPTUI_WIZ_DIGITAL_SIGN_INFO_ {
+    DWORD        dwSize;
+    DWORD        dwSubjectChoice;
+    union {
+        const WCHAR                               *pwszFileName;
+        const CRYPTUI_WIZ_DIGITAL_SIGN_BLOB_INFO_ *pSignBlobInfo;
+    };
+    DWORD        dwSigningCertChoice;
+    union {
+        const cr::CERT_CONTEXT                     *pSigningCertContext;
+        const CRYPTUI_WIZ_DIGITAL_SIGN_STORE_INFO_ *pSigningCertStore;
+        const void                                 *pSigningCertPvkInfo;
+    };
+    const WCHAR                                   *pwszTimestampURL;
+    DWORD                                          dwAdditionalCertChoice;
+    const CRYPTUI_WIZ_DIGITAL_SIGN_EXTENDED_INFO_ *pSignExtInfo;
+};
+
+struct CRYPTUI_WIZ_DIGITAL_SIGN_CONTEXT_ {
+    DWORD cbSize;
+    DWORD cbBlob;
+    BYTE *pbBlob;
+};
+
+struct CRYPT_SIGN_MESSAGE_PARA_MINI_ {
+    DWORD                   cbSize;
+    DWORD                   dwMsgEncodingType;
+    const cr::CERT_CONTEXT *pSigningCert;
+    cr::ALGID               HashAlgorithm;
+    void                   *pvHashAuxInfo;
+    DWORD                   cMsgCert;
+    const cr::CERT_CONTEXT **rgpMsgCert;
+    DWORD                   cMsgCrl;
+    const cr::CRL_CONTEXT **rgpMsgCrl;
+    DWORD                   cAuthAttr;
+    cr::ATTR               *rgAuthAttr;
+    DWORD                   cUnauthAttr;
+    cr::ATTR               *rgUnauthAttr;
+    DWORD                   dwFlags;
+    DWORD                   dwInnerContentType;
+};
+#pragma pack(pop)
+
+/* ---- Dynamic lookup helpers for crypt32 ---- */
+template <typename Fn>
+static Fn c32_fn(const char *name)
+{
+    return (Fn)tt_builtin_lookup("crypt32", name);
+}
+
+static bool read_wstr_utf8(const WCHAR *w, std::string &out, size_t max_chars = 4096)
+{
+    out.clear();
+    if (!w) return false;
+    size_t n = 0;
+    if (!tt_safe_wcsnlen(w, max_chars, &n) || n == 0) return false;
+    out = cr::w2u(w);
+    return !out.empty();
+}
+
+static bool read_host_file(const WCHAR *win_path, std::vector<BYTE> &out)
+{
+    out.clear();
+    std::string u8;
+    if (!read_wstr_utf8(win_path, u8)) return false;
+    char *up = tt_win_to_unix(u8.c_str());
+    if (!up) return false;
+    FILE *f = fopen(up, "rb");
+    free(up);
+    if (!f) return false;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
+    long sz = ftell(f);
+    if (sz < 0 || sz > 64 * 1024 * 1024) { fclose(f); return false; }
+    rewind(f);
+    out.resize((size_t)sz);
+    size_t rd = sz ? fread(out.data(), 1, (size_t)sz, f) : 0;
+    fclose(f);
+    return rd == (size_t)sz;
+}
+
+static bool write_host_file(const WCHAR *win_path, const BYTE *data, size_t len)
+{
+    std::string u8;
+    if (!read_wstr_utf8(win_path, u8)) return false;
+    char *up = tt_win_to_unix(u8.c_str());
+    if (!up) return false;
+    FILE *f = fopen(up, "wb");
+    free(up);
+    if (!f) return false;
+    size_t wr = len ? fwrite(data, 1, len, f) : 0;
+    bool ok = (wr == len) && (fflush(f) == 0);
+    fclose(f);
+    return ok;
+}
+
+static bool copy_store_contents(void *src_store, void *dst_store)
+{
+    using enum_cert_t = const cr::CERT_CONTEXT *(WINAPI *)(void *, const cr::CERT_CONTEXT *);
+    using enum_crl_t  = const cr::CRL_CONTEXT *(WINAPI *)(void *, const cr::CRL_CONTEXT *);
+    using enum_ctl_t  = const cr::CTL_CONTEXT *(WINAPI *)(void *, const cr::CTL_CONTEXT *);
+    using add_cert_t  = BOOL (WINAPI *)(void *, const cr::CERT_CONTEXT *, DWORD, const cr::CERT_CONTEXT **);
+    using add_crl_t   = BOOL (WINAPI *)(void *, const cr::CRL_CONTEXT *, DWORD, const cr::CRL_CONTEXT **);
+    using add_ctl_t   = BOOL (WINAPI *)(void *, const cr::CTL_CONTEXT *, DWORD, const cr::CTL_CONTEXT **);
+
+    auto pEnumCert = c32_fn<enum_cert_t>("CertEnumCertificatesInStore");
+    auto pEnumCrl  = c32_fn<enum_crl_t>("CertEnumCRLsInStore");
+    auto pEnumCtl  = c32_fn<enum_ctl_t>("CertEnumCTLsInStore");
+    auto pAddCert  = c32_fn<add_cert_t>("CertAddCertificateContextToStore");
+    auto pAddCrl   = c32_fn<add_crl_t>("CertAddCRLContextToStore");
+    auto pAddCtl   = c32_fn<add_ctl_t>("CertAddCTLContextToStore");
+    if (!pEnumCert || !pAddCert) return false;
+
+    const cr::CERT_CONTEXT *cert = nullptr;
+    while ((cert = pEnumCert(src_store, cert)) != nullptr) {
+        if (!pAddCert(dst_store, cert, CERT_ADD_REPLACE_EXISTING_, nullptr)) return false;
+    }
+    if (pEnumCrl && pAddCrl) {
+        const cr::CRL_CONTEXT *crl = nullptr;
+        while ((crl = pEnumCrl(src_store, crl)) != nullptr) {
+            if (!pAddCrl(dst_store, crl, CERT_ADD_REPLACE_EXISTING_, nullptr)) return false;
+        }
+    }
+    if (pEnumCtl && pAddCtl) {
+        const cr::CTL_CONTEXT *ctl = nullptr;
+        while ((ctl = pEnumCtl(src_store, ctl)) != nullptr) {
+            if (!pAddCtl(dst_store, ctl, CERT_ADD_REPLACE_EXISTING_, nullptr)) return false;
+        }
+    }
+    return true;
+}
+
+} // anonymous namespace
+
+static WINAPI BOOL tt_CryptUIDlgCertMgr(const CRYPTUI_CERT_MGR_STRUCT_ *info)
+{
+    if (!info || !tt_mem_readable(info, sizeof(*info))) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return FALSE;
+    }
+    CRYPTUI_CERT_MGR_STRUCT_ s{};
+    memcpy(&s, info, sizeof(s));
+    if (s.dwSize != sizeof(CRYPTUI_CERT_MGR_STRUCT_)) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return FALSE;
+    }
+    if (s.pwszTitle) {
+        size_t n = 0;
+        if (!tt_safe_wcsnlen(s.pwszTitle, 1024, &n)) {
+            tt_set_last_error(E_INVALIDARG_U32_);
+            return FALSE;
+        }
+    }
+    tt_set_last_error(ERR_CANCELLED_);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_CryptUIDlgViewCertificateW(const CRYPTUI_VIEWCERTIFICATE_STRUCTW_ *info, BOOL *pfPropertiesChanged)
+{
+    if (pfPropertiesChanged) {
+        if (!tt_mem_writable(pfPropertiesChanged, sizeof(*pfPropertiesChanged))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        *pfPropertiesChanged = FALSE;
+    }
+    if (!info || !tt_mem_readable(info, sizeof(*info))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    CRYPTUI_VIEWCERTIFICATE_STRUCTW_ s{};
+    memcpy(&s, info, sizeof(s));
+    if (s.dwSize != sizeof(CRYPTUI_VIEWCERTIFICATE_STRUCTW_) || !s.pCertContext ||
+        !tt_mem_readable(s.pCertContext, sizeof(cr::CERT_CONTEXT))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (s.cStores > 256 || (s.cStores && (!s.rghStores || !tt_mem_readable(s.rghStores, s.cStores * sizeof(void *))))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(ERR_CANCELLED_);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_CryptUIDlgViewCertificateA(const CRYPTUI_VIEWCERTIFICATE_STRUCTA_ *info, BOOL *pfPropertiesChanged)
+{
+    if (pfPropertiesChanged) {
+        if (!tt_mem_writable(pfPropertiesChanged, sizeof(*pfPropertiesChanged))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        *pfPropertiesChanged = FALSE;
+    }
+    if (!info || !tt_mem_readable(info, sizeof(*info))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    CRYPTUI_VIEWCERTIFICATE_STRUCTA_ sa{};
+    memcpy(&sa, info, sizeof(sa));
+    if (sa.dwSize != sizeof(CRYPTUI_VIEWCERTIFICATE_STRUCTA_)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    CRYPTUI_VIEWCERTIFICATE_STRUCTW_ sw{};
+    sw.dwSize = sizeof(sw);
+    sw.hwndParent = sa.hwndParent;
+    sw.dwFlags = sa.dwFlags;
+    sw.pCertContext = sa.pCertContext;
+    sw.rgszPurposes = sa.rgszPurposes;
+    sw.cPurposes = sa.cPurposes;
+    sw.pCryptProviderData = sa.pCryptProviderData;
+    sw.fpCryptProviderDataTrustedUsage = sa.fpCryptProviderDataTrustedUsage;
+    sw.idxSigner = sa.idxSigner;
+    sw.idxCert = sa.idxCert;
+    sw.fCounterSigner = sa.fCounterSigner;
+    sw.idxCounterSigner = sa.idxCounterSigner;
+    sw.cStores = sa.cStores;
+    sw.rghStores = sa.rghStores;
+    sw.nStartPage = sa.nStartPage;
+    return tt_CryptUIDlgViewCertificateW(&sw, pfPropertiesChanged);
+}
+
+static WINAPI BOOL tt_CryptUIDlgViewContext(DWORD dwContextType, void *pvContext, HWND hwnd,
+                                            const WCHAR *pwszTitle, DWORD dwFlags, void *pvReserved)
+{
+    (void)pvReserved;
+    if (!pvContext) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return FALSE;
+    }
+    switch (dwContextType) {
+    case CERT_STORE_CERTIFICATE_CTX_: {
+        CRYPTUI_VIEWCERTIFICATE_STRUCTW_ vi{};
+        vi.dwSize = sizeof(vi);
+        vi.hwndParent = hwnd;
+        vi.dwFlags = dwFlags;
+        vi.szTitle = pwszTitle;
+        vi.pCertContext = (const cr::CERT_CONTEXT *)pvContext;
+        return tt_CryptUIDlgViewCertificateW(&vi, nullptr);
+    }
+    case CERT_STORE_CRL_CTX_:
+        if (!tt_mem_readable(pvContext, sizeof(cr::CRL_CONTEXT))) {
+            tt_set_last_error(E_INVALIDARG_U32_);
+            return FALSE;
+        }
+        tt_set_last_error(ERR_CANCELLED_);
+        return FALSE;
+    case CERT_STORE_CTL_CTX_:
+        if (!tt_mem_readable(pvContext, sizeof(cr::CTL_CONTEXT))) {
+            tt_set_last_error(E_INVALIDARG_U32_);
+            return FALSE;
+        }
+        tt_set_last_error(ERR_CANCELLED_);
+        return FALSE;
+    default:
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return FALSE;
+    }
+}
+
+static WINAPI const cr::CERT_CONTEXT *tt_CryptUIDlgSelectCertificateW(const CRYPTUI_SELECTCERTIFICATE_STRUCTW_ *pcsc)
+{
+    constexpr size_t min_sz = sizeof(CRYPTUI_SELECTCERTIFICATE_STRUCTW_) - sizeof(void *);
+    if (!pcsc || !tt_mem_readable(pcsc, min_sz)) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return nullptr;
+    }
+    DWORD sz = 0;
+    memcpy(&sz, pcsc, sizeof(sz));
+    if (sz != sizeof(CRYPTUI_SELECTCERTIFICATE_STRUCTW_) && sz != min_sz) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return nullptr;
+    }
+    if (!tt_mem_readable(pcsc, sz)) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return nullptr;
+    }
+    CRYPTUI_SELECTCERTIFICATE_STRUCTW_ s{};
+    memcpy(&s, pcsc, sz);
+    if (s.cDisplayStores > 256 || (s.cDisplayStores && (!s.rghDisplayStores ||
+        !tt_mem_readable(s.rghDisplayStores, s.cDisplayStores * sizeof(void *))))) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return nullptr;
+    }
+    /* Enumerate and exercise caller filter callback (no locks held) */
+    if (s.pFilterCallback && s.cDisplayStores) {
+        using enum_cert_t = const cr::CERT_CONTEXT *(WINAPI *)(void *, const cr::CERT_CONTEXT *);
+        auto pEnum = c32_fn<enum_cert_t>("CertEnumCertificatesInStore");
+        if (pEnum) {
+            for (DWORD i = 0; i < s.cDisplayStores; i++) {
+                if (!s.rghDisplayStores[i]) continue;
+                const cr::CERT_CONTEXT *c = nullptr;
+                while ((c = pEnum(s.rghDisplayStores[i], c)) != nullptr) {
+                    BOOL init_sel = FALSE;
+                    s.pFilterCallback(c, &init_sel, s.pvCallbackData);
+                }
+            }
+        }
+    }
+    tt_set_last_error(ERR_CANCELLED_);
+    return nullptr;
+}
+
+static WINAPI const cr::CERT_CONTEXT *tt_CryptUIDlgSelectCertificateA(const CRYPTUI_SELECTCERTIFICATE_STRUCTA_ *pcsc)
+{
+    constexpr size_t min_sz = sizeof(CRYPTUI_SELECTCERTIFICATE_STRUCTA_) - sizeof(void *);
+    if (!pcsc || !tt_mem_readable(pcsc, min_sz)) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return nullptr;
+    }
+    DWORD sz = 0;
+    memcpy(&sz, pcsc, sizeof(sz));
+    if (sz != sizeof(CRYPTUI_SELECTCERTIFICATE_STRUCTA_) && sz != min_sz) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return nullptr;
+    }
+    if (!tt_mem_readable(pcsc, sz)) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return nullptr;
+    }
+    CRYPTUI_SELECTCERTIFICATE_STRUCTA_ sa{};
+    memcpy(&sa, pcsc, sz);
+    CRYPTUI_SELECTCERTIFICATE_STRUCTW_ sw{};
+    sw.dwSize = sizeof(sw);
+    sw.hwndParent = sa.hwndParent;
+    sw.dwFlags = sa.dwFlags;
+    sw.dwDontUseColumn = sa.dwDontUseColumn;
+    sw.pFilterCallback = sa.pFilterCallback;
+    sw.pDisplayCallback = sa.pDisplayCallback;
+    sw.pvCallbackData = sa.pvCallbackData;
+    sw.cDisplayStores = sa.cDisplayStores;
+    sw.rghDisplayStores = sa.rghDisplayStores;
+    sw.cStores = sa.cStores;
+    sw.rghStores = sa.rghStores;
+    sw.hSelectedCertStore = sa.hSelectedCertStore;
+    return tt_CryptUIDlgSelectCertificateW(&sw);
+}
+
+static WINAPI const cr::CERT_CONTEXT *tt_CryptUIDlgSelectCertificateFromStore(
+    void *hCertStore, HWND hwnd, const WCHAR *pwszTitle, const WCHAR *pwszDisplayString,
+    DWORD dwDontUseColumn, DWORD dwFlags, void *pvReserved)
+{
+    (void)pvReserved;
+    if (!hCertStore) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return nullptr;
+    }
+    CRYPTUI_SELECTCERTIFICATE_STRUCTW_ sc{};
+    sc.dwSize = sizeof(sc);
+    sc.hwndParent = hwnd;
+    sc.dwFlags = dwFlags;
+    sc.szTitle = pwszTitle;
+    sc.szDisplayString = pwszDisplayString;
+    sc.dwDontUseColumn = dwDontUseColumn;
+    sc.cDisplayStores = 1;
+    sc.rghDisplayStores = &hCertStore;
+    return tt_CryptUIDlgSelectCertificateW(&sc);
+}
+
+static WINAPI void *tt_CryptUIDlgSelectStoreW(CRYPTUI_SELECTSTORE_INFO_W_ *info)
+{
+    if (!info || !tt_mem_readable(info, sizeof(*info))) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return nullptr;
+    }
+    CRYPTUI_SELECTSTORE_INFO_W_ s{};
+    memcpy(&s, info, sizeof(s));
+    if (s.dwSize != sizeof(CRYPTUI_SELECTSTORE_INFO_W_)) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return nullptr;
+    }
+    tt_set_last_error(ERR_CANCELLED_);
+    return nullptr;
+}
+
+static WINAPI void *tt_CryptUIDlgSelectStoreA(CRYPTUI_SELECTSTORE_INFO_A_ *info)
+{
+    if (!info || !tt_mem_readable(info, sizeof(*info))) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return nullptr;
+    }
+    CRYPTUI_SELECTSTORE_INFO_A_ s{};
+    memcpy(&s, info, sizeof(s));
+    if (s.dwSize != sizeof(CRYPTUI_SELECTSTORE_INFO_A_)) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return nullptr;
+    }
+    tt_set_last_error(ERR_CANCELLED_);
+    return nullptr;
+}
+
+static WINAPI BOOL tt_CryptUIDlgViewSignerInfoW(CRYPTUI_VIEWSIGNERINFO_STRUCTW_ *pcvsi)
+{
+    if (!pcvsi || !tt_mem_readable(pcvsi, sizeof(*pcvsi))) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return FALSE;
+    }
+    CRYPTUI_VIEWSIGNERINFO_STRUCTW_ s{};
+    memcpy(&s, pcvsi, sizeof(s));
+    if (s.dwSize != sizeof(CRYPTUI_VIEWSIGNERINFO_STRUCTW_) || !s.pSignerInfo) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return FALSE;
+    }
+    tt_set_last_error(ERR_CANCELLED_);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_CryptUIDlgViewSignerInfoA(CRYPTUI_VIEWSIGNERINFO_STRUCTA_ *pcvsi)
+{
+    if (!pcvsi || !tt_mem_readable(pcvsi, sizeof(*pcvsi))) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return FALSE;
+    }
+    CRYPTUI_VIEWSIGNERINFO_STRUCTA_ s{};
+    memcpy(&s, pcvsi, sizeof(s));
+    if (s.dwSize != sizeof(CRYPTUI_VIEWSIGNERINFO_STRUCTA_) || !s.pSignerInfo) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return FALSE;
+    }
+    tt_set_last_error(ERR_CANCELLED_);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_CryptUIWizImport(DWORD dwFlags, HWND hwndParent, const WCHAR *pwszWizardTitle,
+                                       const CRYPTUI_WIZ_IMPORT_SRC_INFO_ *pImportSrc, void *hDestCertStore)
+{
+    (void)hwndParent; (void)pwszWizardTitle;
+    if (pImportSrc) {
+        if (!tt_mem_readable(pImportSrc, sizeof(*pImportSrc)) ||
+            pImportSrc->dwSize != sizeof(CRYPTUI_WIZ_IMPORT_SRC_INFO_)) {
+            tt_set_last_error(E_INVALIDARG_U32_);
+            return FALSE;
+        }
+    }
+    if (!(dwFlags & CRYPTUI_WIZ_NO_UI_)) {
+        tt_set_last_error(ERR_CANCELLED_);
+        return FALSE;
+    }
+    if (!pImportSrc) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return FALSE;
+    }
+    CRYPTUI_WIZ_IMPORT_SRC_INFO_ src{};
+    memcpy(&src, pImportSrc, sizeof(src));
+
+    using open_store_t  = void *(WINAPI *)(const char *, DWORD, ULONG_PTR, DWORD, const void *);
+    using close_store_t = BOOL (WINAPI *)(void *, DWORD);
+    using add_cert_t    = BOOL (WINAPI *)(void *, const cr::CERT_CONTEXT *, DWORD, const cr::CERT_CONTEXT **);
+    using add_crl_t     = BOOL (WINAPI *)(void *, const cr::CRL_CONTEXT *, DWORD, const cr::CRL_CONTEXT **);
+    using add_ctl_t     = BOOL (WINAPI *)(void *, const cr::CTL_CONTEXT *, DWORD, const cr::CTL_CONTEXT **);
+    using pfx_is_t      = BOOL (WINAPI *)(cr::BLOB *);
+    using pfx_imp_t     = void *(WINAPI *)(cr::BLOB *, const WCHAR *, DWORD);
+    using query_obj_t   = BOOL (WINAPI *)(DWORD, const void *, DWORD, DWORD, DWORD, DWORD *, DWORD *, DWORD *, void **, void **, const void **);
+    using free_cert_t   = BOOL (WINAPI *)(const cr::CERT_CONTEXT *);
+    using free_crl_t    = BOOL (WINAPI *)(const cr::CRL_CONTEXT *);
+    using free_ctl_t    = BOOL (WINAPI *)(const cr::CTL_CONTEXT *);
+
+    auto pOpenStore  = c32_fn<open_store_t>("CertOpenStore");
+    auto pCloseStore = c32_fn<close_store_t>("CertCloseStore");
+    auto pAddCert    = c32_fn<add_cert_t>("CertAddCertificateContextToStore");
+    auto pAddCrl     = c32_fn<add_crl_t>("CertAddCRLContextToStore");
+    auto pAddCtl     = c32_fn<add_ctl_t>("CertAddCTLContextToStore");
+    if (!pOpenStore || !pCloseStore || !pAddCert) {
+        tt_set_last_error(ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+
+    void *dest = hDestCertStore;
+    bool owned_dest = false;
+    if (!dest) {
+        static const WCHAR my_w[] = { 'M', 'Y', 0 };
+        DWORD loc = (dwFlags & CRYPTUI_WIZ_IMPORT_TO_LM_) ? CERT_SYS_STORE_LOCAL_MACHINE_ : CERT_SYS_STORE_CURRENT_USER_;
+        dest = pOpenStore((const char *)10, 0, 0, loc, my_w);
+        if (!dest) return FALSE;
+        owned_dest = true;
+    }
+
+    BOOL ok = FALSE;
+    switch (src.dwSubjectChoice) {
+    case CRYPTUI_WIZ_IMPORT_CERT_:
+        if (!src.pCertContext || !tt_mem_readable(src.pCertContext, sizeof(cr::CERT_CONTEXT))) {
+            tt_set_last_error(E_INVALIDARG_U32_);
+        } else {
+            ok = pAddCert(dest, src.pCertContext, CERT_ADD_REPLACE_EXISTING_, nullptr);
+        }
+        break;
+    case CRYPTUI_WIZ_IMPORT_CRL_:
+        if (!src.pCRLContext || !tt_mem_readable(src.pCRLContext, sizeof(cr::CRL_CONTEXT)) || !pAddCrl) {
+            tt_set_last_error(E_INVALIDARG_U32_);
+        } else {
+            ok = pAddCrl(dest, src.pCRLContext, CERT_ADD_REPLACE_EXISTING_, nullptr);
+        }
+        break;
+    case CRYPTUI_WIZ_IMPORT_CTL_:
+        if (!src.pCTLContext || !tt_mem_readable(src.pCTLContext, sizeof(cr::CTL_CONTEXT)) || !pAddCtl) {
+            tt_set_last_error(E_INVALIDARG_U32_);
+        } else {
+            ok = pAddCtl(dest, src.pCTLContext, CERT_ADD_REPLACE_EXISTING_, nullptr);
+        }
+        break;
+    case CRYPTUI_WIZ_IMPORT_STORE_:
+        if (!src.hCertStore) {
+            tt_set_last_error(E_INVALIDARG_U32_);
+        } else {
+            ok = copy_store_contents(src.hCertStore, dest) ? TRUE : FALSE;
+        }
+        break;
+    case CRYPTUI_WIZ_IMPORT_FILE_: {
+        if (!src.pwszFileName) { tt_set_last_error(E_INVALIDARG_U32_); break; }
+        std::vector<BYTE> data;
+        if (!read_host_file(src.pwszFileName, data) || data.empty()) {
+            tt_set_last_error(ERROR_FILE_NOT_FOUND);
+            break;
+        }
+        cr::BLOB blob{ (DWORD)data.size(), data.data() };
+        auto pPfxIs = c32_fn<pfx_is_t>("PFXIsPFXBlob");
+        auto pPfxImp = c32_fn<pfx_imp_t>("PFXImportCertStore");
+        if (pPfxIs && pPfxImp && pPfxIs(&blob)) {
+            void *pfx_store = pPfxImp(&blob, src.pwszPassword, src.dwFlags);
+            if (pfx_store) {
+                ok = copy_store_contents(pfx_store, dest) ? TRUE : FALSE;
+                pCloseStore(pfx_store, 0);
+            }
+        } else {
+            auto pQuery = c32_fn<query_obj_t>("CryptQueryObject");
+            if (pQuery) {
+                DWORD ct = 0;
+                void *qstore = nullptr;
+                const void *qctx = nullptr;
+                constexpr DWORD CERT_QUERY_OBJ_BLOB_ = 2u;
+                constexpr DWORD CERT_QUERY_CONTENT_ALL_ = 0x3FFFu;
+                constexpr DWORD CERT_QUERY_FORMAT_ALL_  = 0x000Eu;
+                if (pQuery(CERT_QUERY_OBJ_BLOB_, &blob, CERT_QUERY_CONTENT_ALL_, CERT_QUERY_FORMAT_ALL_,
+                           0, nullptr, &ct, nullptr, &qstore, nullptr, &qctx)) {
+                    if (qstore) {
+                        ok = copy_store_contents(qstore, dest) ? TRUE : FALSE;
+                        pCloseStore(qstore, 0);
+                    }
+                    if (qctx) {
+                        if (ct == 1 /* CERT */) {
+                            ok = pAddCert(dest, (const cr::CERT_CONTEXT *)qctx, CERT_ADD_REPLACE_EXISTING_, nullptr);
+                            if (auto pF = c32_fn<free_cert_t>("CertFreeCertificateContext"))
+                                pF((const cr::CERT_CONTEXT *)qctx);
+                        } else if (ct == 3 /* CRL */) {
+                            ok = pAddCrl && pAddCrl(dest, (const cr::CRL_CONTEXT *)qctx, CERT_ADD_REPLACE_EXISTING_, nullptr);
+                            if (auto pF = c32_fn<free_crl_t>("CertFreeCRLContext"))
+                                pF((const cr::CRL_CONTEXT *)qctx);
+                        } else if (ct == 2 /* CTL */) {
+                            ok = pAddCtl && pAddCtl(dest, (const cr::CTL_CONTEXT *)qctx, CERT_ADD_REPLACE_EXISTING_, nullptr);
+                            if (auto pF = c32_fn<free_ctl_t>("CertFreeCTLContext"))
+                                pF((const cr::CTL_CONTEXT *)qctx);
+                        }
+                    }
+                }
+            }
+        }
+        if (!data.empty()) explicit_bzero(data.data(), data.size());
+        break;
+    }
+    default:
+        tt_set_last_error(E_INVALIDARG_U32_);
+        break;
+    }
+
+    if (owned_dest) pCloseStore(dest, 0);
+    return ok;
+}
+
+static WINAPI BOOL tt_CryptUIWizExport(DWORD dwFlags, HWND hwndParent, const WCHAR *pwszWizardTitle,
+                                       const CRYPTUI_WIZ_EXPORT_INFO_ *pExportInfo, void *pvoid)
+{
+    (void)hwndParent; (void)pwszWizardTitle;
+    if (!pExportInfo || !tt_mem_readable(pExportInfo, sizeof(*pExportInfo))) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return FALSE;
+    }
+    CRYPTUI_WIZ_EXPORT_INFO_ info{};
+    memcpy(&info, pExportInfo, sizeof(info));
+    if (info.dwSize != sizeof(CRYPTUI_WIZ_EXPORT_INFO_)) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return FALSE;
+    }
+    if (!(dwFlags & CRYPTUI_WIZ_NO_UI_)) {
+        tt_set_last_error(ERR_CANCELLED_);
+        return FALSE;
+    }
+    if (!info.pwszExportFileName) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return FALSE;
+    }
+
+    using open_store_t  = void *(WINAPI *)(const char *, DWORD, ULONG_PTR, DWORD, const void *);
+    using close_store_t = BOOL (WINAPI *)(void *, DWORD);
+    using save_store_t  = BOOL (WINAPI *)(void *, DWORD, DWORD, DWORD, void *, DWORD);
+    using add_cert_t    = BOOL (WINAPI *)(void *, const cr::CERT_CONTEXT *, DWORD, const cr::CERT_CONTEXT **);
+    using bin_to_str_t  = BOOL (WINAPI *)(const BYTE *, DWORD, DWORD, char *, DWORD *);
+    using pfx_exp_t     = BOOL (WINAPI *)(void *, cr::BLOB *, const WCHAR *, void *, DWORD);
+
+    auto pOpenStore  = c32_fn<open_store_t>("CertOpenStore");
+    auto pCloseStore = c32_fn<close_store_t>("CertCloseStore");
+    auto pSaveStore  = c32_fn<save_store_t>("CertSaveStore");
+    auto pAddCert    = c32_fn<add_cert_t>("CertAddCertificateContextToStore");
+
+    auto save_store_blob = [&](void *store, DWORD save_as) -> BOOL {
+        if (!pSaveStore || !store) { tt_set_last_error(E_INVALIDARG_U32_); return FALSE; }
+        cr::BLOB out{ 0, nullptr };
+        if (!pSaveStore(store, X509_ASN_ENCODING_ | PKCS_7_ASN_ENCODING_, save_as,
+                        CERT_STORE_SAVE_TO_MEMORY_, &out, 0) || out.cbData == 0)
+            return FALSE;
+        std::vector<BYTE> buf(out.cbData);
+        out.pbData = buf.data();
+        if (!pSaveStore(store, X509_ASN_ENCODING_ | PKCS_7_ASN_ENCODING_, save_as,
+                        CERT_STORE_SAVE_TO_MEMORY_, &out, 0))
+            return FALSE;
+        return write_host_file(info.pwszExportFileName, buf.data(), out.cbData) ? TRUE : FALSE;
+    };
+
+    switch (info.dwSubjectChoice) {
+    case CRYPTUI_WIZ_EXPORT_CERT_: {
+        if (!info.pCertContext || !tt_mem_readable(info.pCertContext, sizeof(cr::CERT_CONTEXT))) {
+            tt_set_last_error(E_INVALIDARG_U32_);
+            return FALSE;
+        }
+        DWORD fmt = CRYPTUI_WIZ_EXPORT_FMT_DER_;
+        CRYPTUI_WIZ_EXPORT_CERTCONTEXT_INFO_ cci{};
+        if (pvoid) {
+            if (!tt_mem_readable(pvoid, sizeof(cci))) { tt_set_last_error(E_INVALIDARG_U32_); return FALSE; }
+            memcpy(&cci, pvoid, sizeof(cci));
+            if (cci.dwSize != sizeof(cci)) { tt_set_last_error(E_INVALIDARG_U32_); return FALSE; }
+            fmt = cci.dwExportFormat;
+        }
+        const cr::CERT_CONTEXT *cc = info.pCertContext;
+        if (fmt == CRYPTUI_WIZ_EXPORT_FMT_DER_) {
+            if (!cc->pbCertEncoded || !cc->cbCertEncoded || !tt_mem_readable(cc->pbCertEncoded, cc->cbCertEncoded)) {
+                tt_set_last_error(E_INVALIDARG_U32_);
+                return FALSE;
+            }
+            return write_host_file(info.pwszExportFileName, cc->pbCertEncoded, cc->cbCertEncoded) ? TRUE : FALSE;
+        }
+        if (fmt == CRYPTUI_WIZ_EXPORT_FMT_B64_) {
+            auto pB2S = c32_fn<bin_to_str_t>("CryptBinaryToStringA");
+            if (!pB2S || !cc->pbCertEncoded || !cc->cbCertEncoded || !tt_mem_readable(cc->pbCertEncoded, cc->cbCertEncoded)) {
+                tt_set_last_error(E_INVALIDARG_U32_);
+                return FALSE;
+            }
+            DWORD cch = 0;
+            if (!pB2S(cc->pbCertEncoded, cc->cbCertEncoded, CRYPT_STRING_BASE64HEADER_ | CRYPT_STRING_NOCR_, nullptr, &cch) || !cch)
+                return FALSE;
+            std::vector<char> pem(cch);
+            if (!pB2S(cc->pbCertEncoded, cc->cbCertEncoded, CRYPT_STRING_BASE64HEADER_ | CRYPT_STRING_NOCR_, pem.data(), &cch))
+                return FALSE;
+            size_t slen = strnlen(pem.data(), cch);
+            return write_host_file(info.pwszExportFileName, (const BYTE *)pem.data(), slen) ? TRUE : FALSE;
+        }
+        if (!pOpenStore || !pCloseStore || !pAddCert) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+        void *tmp = pOpenStore((const char *)2 /* CERT_STORE_PROV_MEMORY */, 0, 0, 0, nullptr);
+        if (!tmp) return FALSE;
+        BOOL ok = pAddCert(tmp, cc, CERT_ADD_REPLACE_EXISTING_, nullptr);
+        if (ok) {
+            if (fmt == CRYPTUI_WIZ_EXPORT_FMT_PKCS7_) {
+                ok = save_store_blob(tmp, CERT_STORE_SAVE_AS_PKCS7_);
+            } else if (fmt == CRYPTUI_WIZ_EXPORT_FMT_SER_) {
+                ok = save_store_blob(tmp, CERT_STORE_SAVE_AS_STORE_);
+            } else if (fmt == CRYPTUI_WIZ_EXPORT_FMT_PFX_) {
+                auto pPfxExp = c32_fn<pfx_exp_t>("PFXExportCertStoreEx");
+                if (!pPfxExp) { tt_set_last_error(ERROR_NOT_SUPPORTED); ok = FALSE; }
+                else {
+                    cr::BLOB pfx{ 0, nullptr };
+                    DWORD pf = cci.fExportPrivateKeys ? EXPORT_PRIVATE_KEYS_ : 0u;
+                    ok = pPfxExp(tmp, &pfx, cci.pwszPassword, nullptr, pf) && pfx.cbData > 0;
+                    if (ok) {
+                        std::vector<BYTE> buf(pfx.cbData);
+                        pfx.pbData = buf.data();
+                        ok = pPfxExp(tmp, &pfx, cci.pwszPassword, nullptr, pf) &&
+                             write_host_file(info.pwszExportFileName, buf.data(), pfx.cbData);
+                        explicit_bzero(buf.data(), buf.size());
+                    }
+                }
+            } else {
+                tt_set_last_error(E_INVALIDARG_U32_);
+                ok = FALSE;
+            }
+        }
+        pCloseStore(tmp, 0);
+        return ok;
+    }
+    case CRYPTUI_WIZ_EXPORT_CRL_:
+        if (!info.pCRLContext || !tt_mem_readable(info.pCRLContext, sizeof(cr::CRL_CONTEXT)) ||
+            !info.pCRLContext->pbCrlEncoded || !info.pCRLContext->cbCrlEncoded ||
+            !tt_mem_readable(info.pCRLContext->pbCrlEncoded, info.pCRLContext->cbCrlEncoded)) {
+            tt_set_last_error(E_INVALIDARG_U32_);
+            return FALSE;
+        }
+        return write_host_file(info.pwszExportFileName, info.pCRLContext->pbCrlEncoded, info.pCRLContext->cbCrlEncoded) ? TRUE : FALSE;
+    case CRYPTUI_WIZ_EXPORT_CTL_:
+        if (!info.pCTLContext || !tt_mem_readable(info.pCTLContext, sizeof(cr::CTL_CONTEXT)) ||
+            !info.pCTLContext->pbCtlEncoded || !info.pCTLContext->cbCtlEncoded ||
+            !tt_mem_readable(info.pCTLContext->pbCtlEncoded, info.pCTLContext->cbCtlEncoded)) {
+            tt_set_last_error(E_INVALIDARG_U32_);
+            return FALSE;
+        }
+        return write_host_file(info.pwszExportFileName, info.pCTLContext->pbCtlEncoded, info.pCTLContext->cbCtlEncoded) ? TRUE : FALSE;
+    case CRYPTUI_WIZ_EXPORT_STORE_:
+        return save_store_blob(info.hCertStore, CERT_STORE_SAVE_AS_STORE_);
+    case CRYPTUI_WIZ_EXPORT_STORE_CERTS_:
+        return save_store_blob(info.hCertStore, CERT_STORE_SAVE_AS_PKCS7_);
+    default:
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return FALSE;
+    }
+}
+
+static WINAPI BOOL tt_CryptUIWizFreeDigitalSignContext(CRYPTUI_WIZ_DIGITAL_SIGN_CONTEXT_ *pSignContext)
+{
+    if (!pSignContext) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return FALSE;
+    }
+    if (!tt_mem_readable(pSignContext, sizeof(*pSignContext))) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return FALSE;
+    }
+    free(pSignContext->pbBlob);
+    free(pSignContext);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, const WCHAR *pwszWizardTitle,
+                                            const CRYPTUI_WIZ_DIGITAL_SIGN_INFO_ *pDigitalSignInfo,
+                                            CRYPTUI_WIZ_DIGITAL_SIGN_CONTEXT_ **ppSignContext)
+{
+    (void)hwndParent; (void)pwszWizardTitle;
+    if (ppSignContext) {
+        if (!tt_mem_writable(ppSignContext, sizeof(*ppSignContext))) {
+            tt_set_last_error(E_INVALIDARG_U32_);
+            return FALSE;
+        }
+        *ppSignContext = nullptr;
+    }
+    if (!pDigitalSignInfo || !tt_mem_readable(pDigitalSignInfo, sizeof(*pDigitalSignInfo))) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return FALSE;
+    }
+    CRYPTUI_WIZ_DIGITAL_SIGN_INFO_ info{};
+    memcpy(&info, pDigitalSignInfo, sizeof(info));
+    if (info.dwSize != sizeof(CRYPTUI_WIZ_DIGITAL_SIGN_INFO_)) {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return FALSE;
+    }
+    if (!(dwFlags & CRYPTUI_WIZ_NO_UI_)) {
+        tt_set_last_error(ERR_CANCELLED_);
+        return FALSE;
+    }
+
+    /* Resolve subject bytes (file or blob) */
+    std::vector<BYTE> subject_data;
+    if (info.dwSubjectChoice == CRYPTUI_WIZ_DS_BLOB_) {
+        if (!info.pSignBlobInfo || !tt_mem_readable(info.pSignBlobInfo, sizeof(*info.pSignBlobInfo))) {
+            tt_set_last_error(E_INVALIDARG_U32_);
+            return FALSE;
+        }
+        CRYPTUI_WIZ_DIGITAL_SIGN_BLOB_INFO_ bi{};
+        memcpy(&bi, info.pSignBlobInfo, sizeof(bi));
+        if (bi.dwSize != sizeof(bi) || !bi.cbBlob || !bi.pbBlob || !tt_mem_readable(bi.pbBlob, bi.cbBlob)) {
+            tt_set_last_error(E_INVALIDARG_U32_);
+            return FALSE;
+        }
+        subject_data.assign(bi.pbBlob, bi.pbBlob + bi.cbBlob);
+    } else if (info.dwSubjectChoice == CRYPTUI_WIZ_DS_FILE_) {
+        if (!info.pwszFileName || !read_host_file(info.pwszFileName, subject_data)) {
+            tt_set_last_error(ERROR_FILE_NOT_FOUND);
+            return FALSE;
+        }
+    } else {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return FALSE;
+    }
+
+    /* Resolve signing cert */
+    const cr::CERT_CONTEXT *signer = nullptr;
+    bool owned_signer = false;
+    using dup_cert_t  = const cr::CERT_CONTEXT *(WINAPI *)(const cr::CERT_CONTEXT *);
+    using free_cert_t = BOOL (WINAPI *)(const cr::CERT_CONTEXT *);
+    using enum_cert_t = const cr::CERT_CONTEXT *(WINAPI *)(void *, const cr::CERT_CONTEXT *);
+
+    if (info.dwSigningCertChoice == CRYPTUI_WIZ_DS_CERT_) {
+        if (!info.pSigningCertContext || !tt_mem_readable(info.pSigningCertContext, sizeof(cr::CERT_CONTEXT))) {
+            tt_set_last_error(E_INVALIDARG_U32_);
+            return FALSE;
+        }
+        signer = info.pSigningCertContext;
+    } else if (info.dwSigningCertChoice == CRYPTUI_WIZ_DS_STORE_) {
+        if (!info.pSigningCertStore || !tt_mem_readable(info.pSigningCertStore, sizeof(*info.pSigningCertStore))) {
+            tt_set_last_error(E_INVALIDARG_U32_);
+            return FALSE;
+        }
+        CRYPTUI_WIZ_DIGITAL_SIGN_STORE_INFO_ si{};
+        memcpy(&si, info.pSigningCertStore, sizeof(si));
+        if (si.dwSize != sizeof(si) || !si.cCertStore || si.cCertStore > 256 ||
+            !si.rghCertStore || !tt_mem_readable(si.rghCertStore, si.cCertStore * sizeof(void *))) {
+            tt_set_last_error(E_INVALIDARG_U32_);
+            return FALSE;
+        }
+        auto pEnum = c32_fn<enum_cert_t>("CertEnumCertificatesInStore");
+        auto pDup  = c32_fn<dup_cert_t>("CertDuplicateCertificateContext");
+        auto pFree = c32_fn<free_cert_t>("CertFreeCertificateContext");
+        if (pEnum && pDup) {
+            for (DWORD i = 0; i < si.cCertStore && !signer; i++) {
+                if (!si.rghCertStore[i]) continue;
+                const cr::CERT_CONTEXT *c = nullptr;
+                while ((c = pEnum(si.rghCertStore[i], c)) != nullptr) {
+                    BOOL init_sel = FALSE;
+                    if (!si.pFilterCallback || si.pFilterCallback(c, &init_sel, si.pvCallbackData)) {
+                        signer = pDup(c);
+                        owned_signer = true;
+                        if (pFree) pFree(c);
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        tt_set_last_error(E_INVALIDARG_U32_);
+        return FALSE;
+    }
+
+    if (!signer) {
+        tt_set_last_error(cr::E_NOT_FOUND);
+        return FALSE;
+    }
+
+    const char *hash_oid = "2.16.840.1.101.3.4.2.1"; /* SHA-256 */
+    if (info.pSignExtInfo && tt_mem_readable(info.pSignExtInfo, sizeof(*info.pSignExtInfo))) {
+        CRYPTUI_WIZ_DIGITAL_SIGN_EXTENDED_INFO_ ei{};
+        memcpy(&ei, info.pSignExtInfo, sizeof(ei));
+        if (ei.dwSize == sizeof(ei) && ei.pszHashAlg) {
+            size_t n = 0;
+            if (tt_safe_strnlen(ei.pszHashAlg, 1, 128, &n) && n > 0) hash_oid = ei.pszHashAlg;
+        }
+    }
+
+    using sign_msg_t = BOOL (WINAPI *)(CRYPT_SIGN_MESSAGE_PARA_MINI_ *, BOOL, DWORD, const BYTE **, DWORD *, BYTE *, DWORD *);
+    auto pSignMsg = c32_fn<sign_msg_t>("CryptSignMessage");
+    BOOL ok = FALSE;
+    if (pSignMsg) {
+        CRYPT_SIGN_MESSAGE_PARA_MINI_ para{};
+        para.cbSize = sizeof(para);
+        para.dwMsgEncodingType = X509_ASN_ENCODING_ | PKCS_7_ASN_ENCODING_;
+        para.pSigningCert = signer;
+        para.HashAlgorithm.pszObjId = (char *)hash_oid;
+        para.cMsgCert = 1;
+        para.rgpMsgCert = &signer;
+
+        const BYTE *arr[1] = { subject_data.empty() ? (const BYTE *)"" : subject_data.data() };
+        DWORD lens[1] = { (DWORD)subject_data.size() };
+        DWORD sig_len = 0;
+        if (pSignMsg(&para, TRUE, 1, arr, lens, nullptr, &sig_len) && sig_len > 0) {
+            BYTE *sig = (BYTE *)malloc(sig_len);
+            if (!sig) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            } else if (pSignMsg(&para, TRUE, 1, arr, lens, sig, &sig_len)) {
+                if (ppSignContext) {
+                    auto *ctx = (CRYPTUI_WIZ_DIGITAL_SIGN_CONTEXT_ *)calloc(1, sizeof(CRYPTUI_WIZ_DIGITAL_SIGN_CONTEXT_));
+                    if (!ctx) {
+                        free(sig);
+                        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    } else {
+                        ctx->cbSize = sizeof(*ctx);
+                        ctx->cbBlob = sig_len;
+                        ctx->pbBlob = sig;
+                        *ppSignContext = ctx;
+                        ok = TRUE;
+                    }
+                } else {
+                    free(sig);
+                    ok = TRUE;
+                }
+            } else {
+                free(sig);
+            }
+        }
+    } else {
+        tt_set_last_error(ERROR_NOT_SUPPORTED);
+    }
+
+    if (owned_signer) {
+        if (auto pFree = c32_fn<free_cert_t>("CertFreeCertificateContext")) pFree(signer);
+    }
+    return ok;
+}
+
+TT_EXPORTS("cryptui", cryptui,
+    TT_X(CryptUIDlgCertMgr),
+    TT_X(CryptUIDlgViewCertificateW),
+    TT_X(CryptUIDlgViewCertificateA),
+    TT_X(CryptUIDlgViewContext),
+    TT_X(CryptUIDlgSelectCertificateW),
+    TT_X(CryptUIDlgSelectCertificateA),
+    TT_X(CryptUIDlgSelectCertificateFromStore),
+    TT_X(CryptUIDlgSelectStoreW),
+    TT_X(CryptUIDlgSelectStoreA),
+    TT_X(CryptUIDlgViewSignerInfoA),
+    TT_X(CryptUIDlgViewSignerInfoW),
+    TT_X(CryptUIWizImport),
+    TT_X(CryptUIWizExport),
+    TT_X(CryptUIWizDigitalSign),
+    TT_X(CryptUIWizFreeDigitalSignContext)
+)

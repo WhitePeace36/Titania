@@ -1,25 +1,13 @@
 /*
  * DLLs whose features Titania does not offer, present so the programs importing them load and
  * take their fallback paths: every function reports failure the way its API does when the
- * feature is unavailable (no credential UI, no certificate dialogs, no ESE databases).
+ * feature is unavailable (no ESE databases).
  */
 #include "titania.h"
 #include "com.h"
 
-#define E_NOTIMPL_ ((HRESULT)0x80004001)
-#define ERROR_CANCELLED_ 1223
-#define ERROR_NOT_SUPPORTED_ 50
 #define JET_errFeatureNotAvailable (-1001)
 
-/* credui */
-static WINAPI DWORD tt_CredUIPromptForWindowsCredentialsW(void *ui, DWORD err, ULONG *pkg, void *in, ULONG inlen, void **out, ULONG *outlen, BOOL *save, DWORD flags)
-{ (void)ui; (void)err; (void)pkg; (void)in; (void)inlen; (void)flags; if (out) *out = nullptr; if (outlen) *outlen = 0; if (save) *save = FALSE; return ERROR_CANCELLED_; }
-static WINAPI DWORD tt_CredUIPromptForCredentialsW(void *ui, const WCHAR *t, void *r, DWORD e, WCHAR *u, ULONG ul, WCHAR *p, ULONG pl, BOOL *s, DWORD f)
-{ (void)ui; (void)t; (void)r; (void)e; (void)u; (void)ul; (void)p; (void)pl; (void)f; if (s) *s = FALSE; return ERROR_CANCELLED_; }
-/* cryptui */
-static WINAPI BOOL tt_CryptUIDlgCertMgr(void *info) { (void)info; tt_set_last_error(ERROR_CANCELLED_); return FALSE; }
-static WINAPI BOOL tt_CryptUIDlgViewCertificateW(void *info, BOOL *changed) { (void)info; if (changed) *changed = FALSE; tt_set_last_error(ERROR_CANCELLED_); return FALSE; }
-static WINAPI BOOL tt_CryptUIDlgViewContext(DWORD t, const void *c, HWND w, const WCHAR *title, DWORD f, void *r) { (void)t; (void)c; (void)w; (void)title; (void)f; (void)r; tt_set_last_error(ERROR_CANCELLED_); return FALSE; }
 /* esent: no Extensible Storage Engine databases */
 static WINAPI LONG tt_JetCreateInstanceW(void *inst, const WCHAR *name) { (void)inst; (void)name; return JET_errFeatureNotAvailable; }
 static WINAPI LONG tt_JetSetSystemParameterW(void *inst, ULONG_PTR s, ULONG p, ULONG_PTR l, const WCHAR *v) { (void)inst; (void)s; (void)p; (void)l; (void)v; return JET_errFeatureNotAvailable; }
@@ -35,7 +23,5 @@ static WINAPI LONG tt_JetRetrieveColumn(ULONG_PTR s, ULONG_PTR t, ULONG c, void 
 static WINAPI LONG tt_JetGetTableColumnInfoW(ULONG_PTR s, ULONG_PTR t, const WCHAR *c, void *r, ULONG n, ULONG l) { (void)s; (void)t; (void)c; (void)r; (void)n; (void)l; return JET_errFeatureNotAvailable; }
 
 TT_EXPORTS("kernel32", optional_dlls,
-    TT_X(CredUIPromptForWindowsCredentialsW), TT_X(CredUIPromptForCredentialsW), TT_X(CryptUIDlgCertMgr), TT_X(CryptUIDlgViewCertificateW),
-    TT_X(CryptUIDlgViewContext),
     TT_X(JetCreateInstanceW), TT_X(JetSetSystemParameterW), TT_X(JetInit), TT_X(JetTerm), TT_X(JetBeginSessionW), TT_X(JetAttachDatabase2W),
     TT_X(JetOpenDatabaseW), TT_X(JetOpenTableW), TT_X(JetCloseTable), TT_X(JetMove), TT_X(JetRetrieveColumn), TT_X(JetGetTableColumnInfoW))

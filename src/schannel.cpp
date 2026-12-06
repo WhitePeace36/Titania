@@ -1919,3 +1919,100 @@ TT_EXPORTS("kernel32", schannel,
     TT_X(SspiEncodeStringsAsAuthIdentity), TT_X(SspiEncodeAuthIdentityAsStrings),
     TT_X(SspiFreeAuthIdentity), TT_X(SspiLocalFree), TT_X(SspiZeroAuthIdentity),
     TT_X(SspiMarshalAuthIdentity), TT_X(SspiUnmarshalAuthIdentity), TT_X(SspiPrepareForCredWrite))
+
+/* ---- Schannel LSA & User-Mode SSP entry points (schannel.dll only) ---- */
+namespace {
+constexpr ULONG SCH_SECPKG_IF_V1_ = 0x00010000u;
+constexpr ULONG SCH_SECPKG_IF_V8_ = 0x00800000u;
+constexpr NTSTATUS SCH_ST_OK_     = 0;
+constexpr NTSTATUS SCH_ST_INVAL_  = (NTSTATUS)0xC000000Du;
+
+struct SCH_SECPKG_LSA_TABLE_  { void *fn[38]; };
+struct SCH_SECPKG_USER_TABLE_ { void *fn[14]; };
+
+static WCHAR g_sch_unified_w[] = {
+    'M','i','c','r','o','s','o','f','t',' ','U','n','i','f','i','e','d',' ',
+    'S','e','c','u','r','i','t','y',' ','P','r','o','t','o','c','o','l',' ',
+    'P','r','o','v','i','d','e','r',0
+};
+static WCHAR g_sch_name_w[]    = { 'S','c','h','a','n','n','e','l',0 };
+static WCHAR g_sch_comment_w[] = { 'S','c','h','a','n','n','e','l',' ','S','e','c','u','r','i','t','y',' ','P','a','c','k','a','g','e',0 };
+
+static WINAPI NTSTATUS sch_SpInitialize(ULONG_PTR pkg_id, void *params, void *lsa_fns)
+{ (void)pkg_id; (void)params; (void)lsa_fns; return SCH_ST_OK_; }
+static WINAPI NTSTATUS sch_SpShutdown(void) { return SCH_ST_OK_; }
+static WINAPI NTSTATUS sch_SpGetInfoUnified(SecPkgInfoW *info)
+{
+    if (!info || !tt_mem_writable(info, sizeof(*info))) return SCH_ST_INVAL_;
+    info->fCapabilities = 0x107B3u;
+    info->wVersion = 1;
+    info->wRPCID = 14;
+    info->cbMaxToken = 0x6000;
+    info->Name = g_sch_unified_w;
+    info->Comment = g_sch_comment_w;
+    return SCH_ST_OK_;
+}
+static WINAPI NTSTATUS sch_SpGetInfoSchannel(SecPkgInfoW *info)
+{
+    if (!info || !tt_mem_writable(info, sizeof(*info))) return SCH_ST_INVAL_;
+    info->fCapabilities = 0x107B3u;
+    info->wVersion = 1;
+    info->wRPCID = 14;
+    info->cbMaxToken = 0x6000;
+    info->Name = g_sch_name_w;
+    info->Comment = g_sch_comment_w;
+    return SCH_ST_OK_;
+}
+static WINAPI NTSTATUS sch_SpInstanceInit(ULONG version, void *dll_fns, void **user_fns)
+{
+    (void)version; (void)dll_fns;
+    if (user_fns && tt_mem_writable(user_fns, sizeof(*user_fns))) *user_fns = nullptr;
+    return SCH_ST_OK_;
+}
+
+static SCH_SECPKG_LSA_TABLE_ g_sch_lsa_tables[2] = {
+    { { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        (void *)sch_SpInitialize, (void *)sch_SpShutdown, (void *)sch_SpGetInfoUnified } },
+    { { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        (void *)sch_SpInitialize, (void *)sch_SpShutdown, (void *)sch_SpGetInfoSchannel } },
+};
+static SCH_SECPKG_USER_TABLE_ g_sch_user_tables[2] = {
+    { { (void *)sch_SpInstanceInit } },
+    { { (void *)sch_SpInstanceInit } },
+};
+}
+
+static WINAPI NTSTATUS tt_SpLsaModeInitialize(ULONG lsa_version, ULONG *package_version,
+                                              SCH_SECPKG_LSA_TABLE_ **tables, ULONG *table_count)
+{
+    if (!package_version || !tables || !table_count ||
+        !tt_mem_writable(package_version, sizeof(*package_version)) ||
+        !tt_mem_writable(tables, sizeof(*tables)) ||
+        !tt_mem_writable(table_count, sizeof(*table_count)))
+        return SCH_ST_INVAL_;
+    if (lsa_version < SCH_SECPKG_IF_V1_) return SCH_ST_INVAL_;
+    *package_version = SCH_SECPKG_IF_V8_;
+    *tables = g_sch_lsa_tables;
+    *table_count = 2;
+    return SCH_ST_OK_;
+}
+
+static WINAPI NTSTATUS tt_SpUserModeInitialize(ULONG lsa_version, ULONG *package_version,
+                                               SCH_SECPKG_USER_TABLE_ **tables, ULONG *table_count)
+{
+    if (!package_version || !tables || !table_count ||
+        !tt_mem_writable(package_version, sizeof(*package_version)) ||
+        !tt_mem_writable(tables, sizeof(*tables)) ||
+        !tt_mem_writable(table_count, sizeof(*table_count)))
+        return SCH_ST_INVAL_;
+    if (lsa_version != SCH_SECPKG_IF_V1_) return SCH_ST_INVAL_;
+    *package_version = SCH_SECPKG_IF_V1_;
+    *tables = g_sch_user_tables;
+    *table_count = 2;
+    return SCH_ST_OK_;
+}
+
+TT_EXPORTS("schannel", schannel_lsa,
+    TT_X(SpLsaModeInitialize),
+    TT_X(SpUserModeInitialize)
+)

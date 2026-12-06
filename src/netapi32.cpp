@@ -4275,12 +4275,46 @@ static WINAPI DWORD tt_NetpGetComputerName(LPWSTR *buffer)
 static WINAPI DWORD tt_NetpNetBiosStatusToApiStatus(DWORD nb_status)
 {
     switch (nb_status) {
-    case NRC_GOODRET_: return NERR_Success_;
-    case NRC_BUFLEN_:  return ERROR_INSUFFICIENT_BUFFER;
-    case NRC_ILLCMD_:  return ERROR_INVALID_FUNCTION;
-    case NRC_NORES_:   return ERROR_NOT_ENOUGH_MEMORY;
-    case NRC_BADDR_:   return ERROR_NOACCESS;
-    default:           return ERROR_INVALID_PARAMETER;
+    case 0x00: return NERR_Success_;                  /* NRC_GOODRET */
+    case 0x01: return ERROR_INSUFFICIENT_BUFFER;      /* NRC_BUFLEN (122) */
+    case 0x03: return ERROR_INVALID_FUNCTION;         /* NRC_ILLCMD (1) */
+    case 0x05: return 121u;                           /* NRC_CMDTMO -> ERROR_SEM_TIMEOUT */
+    case 0x06: return ERROR_MORE_DATA;                /* NRC_INCOMP (234) */
+    case 0x07: return ERROR_NOACCESS;                 /* NRC_BADDR (998) */
+    case 0x08: return ERROR_INVALID_HANDLE;           /* NRC_SNUMOUT (6) */
+    case 0x09: return ERROR_NOT_ENOUGH_MEMORY;        /* NRC_NORES (8) */
+    case 0x0A: return 240u;                           /* NRC_SCLOSED -> ERROR_VC_DISCONNECTED */
+    case 0x0B: return 995u;                           /* NRC_CMDCAN -> ERROR_OPERATION_ABORTED */
+    case 0x0D: return 52u;                            /* NRC_DUPNAME -> ERROR_DUP_NAME */
+    case 0x0E: return 68u;                            /* NRC_NAMTFUL -> ERROR_TOO_MANY_NAMES */
+    case 0x0F: return 57u;                            /* NRC_ACTSES -> ERROR_ADAP_HDW_ERR */
+    case 0x11: return 69u;                            /* NRC_LOCTFUL -> ERROR_TOO_MANY_SESS */
+    case 0x12: return 51u;                            /* NRC_REMTFUL -> ERROR_REM_NOT_LIST */
+    case 0x13: return ERROR_INVALID_PARAMETER;        /* NRC_ILLNN (87) */
+    case 0x14: return 53u;                            /* NRC_NOCALL -> ERROR_BAD_NETPATH */
+    case 0x15: return ERROR_INVALID_PARAMETER;        /* NRC_NOWILD (87) */
+    case 0x16: return 52u;                            /* NRC_INUSE -> ERROR_DUP_NAME */
+    case 0x17: return ERROR_INVALID_NAME;             /* NRC_NAMERR (123) */
+    case 0x18: return 64u;                            /* NRC_SABORT -> ERROR_NETNAME_DELETED */
+    case 0x19: return 52u;                            /* NRC_NAMCONF -> ERROR_DUP_NAME */
+    case 0x21: return 170u;                           /* NRC_IFBUSY -> ERROR_BUSY */
+    case 0x22: return 56u;                            /* NRC_TOOMANY -> ERROR_TOO_MANY_CMDS */
+    case 0x23: return ERROR_INVALID_PARAMETER;        /* NRC_BRIDGE (87) */
+    case 0x24: return 995u;                           /* NRC_CANOCCR -> ERROR_OPERATION_ABORTED */
+    case 0x26: return ERROR_INVALID_PARAMETER;        /* NRC_CANCEL (87) */
+    case 0x30: return 52u;                            /* NRC_DUPENV -> ERROR_DUP_NAME */
+    case 0x34: return 21u;                            /* NRC_ENVNOTDEF -> ERROR_NOT_READY */
+    case 0x35: return ERROR_NOT_ENOUGH_MEMORY;        /* NRC_OSRESNOTAV (8) */
+    case 0x36: return 68u;                            /* NRC_MAXAPPS -> ERROR_TOO_MANY_NAMES */
+    case 0x37: return 1450u;                          /* NRC_NOSAPS -> ERROR_NO_SYSTEM_RESOURCES */
+    case 0x38: return ERROR_NOT_ENOUGH_MEMORY;        /* NRC_NORESOURCES (8) */
+    case 0x39: return 487u;                           /* NRC_INVADDRESS -> ERROR_INVALID_ADDRESS */
+    case 0x3B: return ERROR_INVALID_PARAMETER;        /* NRC_INVDDID (87) */
+    case 0x3C: return 167u;                           /* NRC_LOCKFAIL -> ERROR_LOCK_FAILED */
+    case 0x3F: return 110u;                           /* NRC_OPENERR -> ERROR_OPEN_FAILED */
+    case 0x40: return 31u;                            /* NRC_SYSTEM -> ERROR_GEN_FAILURE */
+    case 0xFF: return ERROR_IO_PENDING;               /* NRC_PENDING (997) */
+    default:   return 59u;                            /* ERROR_UNEXP_NET_ERR */
     }
 }
 
@@ -4389,4 +4423,16 @@ TT_EXPORTS("wkscli", wkscli_api,
     TT_X(NetWkstaUserEnum),
     TT_X(NetWkstaUserGetInfo),
     TT_X(NetWkstaTransportEnum)
+)
+
+TT_EXPORTS("srvcli", srvcli_api,
+    TT_X(NetFileEnum),
+    TT_X(NetRemoteTOD),
+    TT_X(NetServerDiskEnum),
+    TT_X(NetServerGetInfo),
+    TT_X(NetSessionEnum),
+    TT_X(NetShareAdd),
+    TT_X(NetShareDel),
+    TT_X(NetShareEnum),
+    TT_X(NetShareGetInfo)
 )
