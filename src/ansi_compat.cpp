@@ -18,7 +18,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
@@ -326,7 +325,6 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoA(LPCSTR path, DWORD attrs, SHFILEINFOA_
 }
 /* SHAddToRecentDocs: manages .lnk entries in the prefix's Recent folder safely (O_NOFOLLOW) */
 static pthread_mutex_t recent_docs_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_set<std::string> recent_docs_tracked;
 
 static std::string recent_docs_dir_unix(bool create)
 {
@@ -386,7 +384,6 @@ static WINAPI void tt_SHAddToRecentDocs(UINT flags, const void *pv)
                 }
             }
         }
-        recent_docs_tracked.clear();
         pthread_mutex_unlock(&recent_docs_lock);
         return;
     }
@@ -456,8 +453,7 @@ static WINAPI void tt_SHAddToRecentDocs(UINT flags, const void *pv)
                 off += (size_t)wr;
             }
             close(fd);
-            if (ok) recent_docs_tracked.insert(lnk_name);
-            else unlinkat(dfd, lnk_name.c_str(), 0);
+            if (!ok) unlinkat(dfd, lnk_name.c_str(), 0);
         }
         close(dfd);
     }

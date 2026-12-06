@@ -908,7 +908,7 @@ enum : int {
     WGL_LOSE_CONTEXT_ON_RESET_ARB = 0x8252,
 };
 
-static glctx *create_ctx(void *share_h, std::vector<EGLint> attrs, EGLenum api, DWORD *err_out)
+static glctx *create_ctx(void *share_h, std::vector<EGLint> attrs, EGLenum api, int fmt, DWORD *err_out)
 {
     pthread_mutex_lock(&gl_lock);
     glctx *share = nullptr;
@@ -934,14 +934,13 @@ static glctx *create_ctx(void *share_h, std::vector<EGLint> attrs, EGLenum api, 
         return nullptr;
     }
     glctx *c = new glctx();
-    c->magic = CTX_MAGIC; c->ctx = e; c->attrs = std::move(attrs); c->api = api; c->share = share;
+    c->magic = CTX_MAGIC; c->ctx = e; c->attrs = std::move(attrs); c->api = api; c->fmt = fmt; c->share = share;
     contexts[c] = c;
     pthread_mutex_unlock(&gl_lock);
     return c;
 }
 static WINAPI void *tt_wglCreateContextAttribsARB(HDC dc, void *share_h, const int *a)
 {
-    (void)dc;
     if (!gl_ready()) { tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT); return nullptr; }
     int major = 1, minor = 0, flags = 0, profile = WGL_CONTEXT_CORE_PROFILE_BIT_ARB, reset = 0, no_error = 0;
     for (const int *p = a; p && p[0]; p += 2) {
@@ -969,18 +968,18 @@ static WINAPI void *tt_wglCreateContextAttribsARB(HDC dc, void *share_h, const i
     if (no_error && has_no_error) attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_NO_ERROR_KHR, EGL_TRUE });
     attrs.push_back(EGL_NONE);
     DWORD err = ERROR_INVALID_VERSION_ARB;
-    glctx *c = create_ctx(share_h, attrs, api, &err);
+    int fmt = dc ? tt_wglGetPixelFormat(dc) : 0;
+    glctx *c = create_ctx(share_h, attrs, api, fmt, &err);
     if (!c) { tt_set_last_error(err); return nullptr; }
-    c->fmt = dc ? tt_wglGetPixelFormat(dc) : 0;
     return c;
 }
 static WINAPI void *tt_wglCreateContext(HDC dc)
 {
     if (!gl_ready()) { tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT); return nullptr; }
     /* the newest compatibility-profile version, like a Windows ICD */
-    glctx *c = create_ctx(nullptr, { EGL_NONE }, EGL_OPENGL_API, nullptr);
+    int fmt = dc ? tt_wglGetPixelFormat(dc) : 0;
+    glctx *c = create_ctx(nullptr, { EGL_NONE }, EGL_OPENGL_API, fmt, nullptr);
     if (!c) { tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT); return nullptr; }
-    c->fmt = dc ? tt_wglGetPixelFormat(dc) : 0;
     return c;
 }
 static WINAPI void *tt_wglCreateLayerContext(HDC dc, int layer)

@@ -320,8 +320,13 @@ static void reap_retired(void)
     pthread_mutex_unlock(&retired_lock);
     while (gone) { struct retired_q *r = gone; gone = r->next; free_queue(r->q); free(r); }
 }
+static DWORD tt_block_input_owner_tid = 0;
 void tt_user_thread_exit(tt_thread *t)
 {
+    if (t && t->tid) {
+        DWORD owner = (DWORD)t->tid;
+        __atomic_compare_exchange_n(&tt_block_input_owner_tid, &owner, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    }
     free(rib_buf); rib_buf = nullptr; rib_cap = 0;
     tt_xm_thread_exit();   /* its connections to other processes */
     wehooks_thread_exit(t);   /* its WinEvent hooks */
@@ -720,7 +725,6 @@ static WINAPI void tt_mouse_event(DWORD f, DWORD x, DWORD y, DWORD d, ULONG_PTR 
     INPUT_ i = {}; i.type = 0; i.mi.dx = (LONG)x; i.mi.dy = (LONG)y; i.mi.mouseData = d; i.mi.dwFlags = f; i.mi.dwExtraInfo = e;
     tt_SendInput(1, &i, sizeof i);
 }
-static DWORD tt_block_input_owner_tid = 0;
 static WINAPI BOOL tt_BlockInput(BOOL b)
 {
     DWORD tid = tt_thread_has_teb() ? (DWORD)tt_current()->tid : 1u;

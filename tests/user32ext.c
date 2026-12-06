@@ -2324,6 +2324,7 @@ static int dde422_connect_cnt, dde422_confirm_cnt, dde422_disconnect_cnt;
 static int dde422_register_cnt, dde422_unregister_cnt;
 static int dde422_advreq_cnt, dde422_advdata_cnt, dde422_advstop_cnt;
 static char dde422_poked[64], dde422_executed[64], dde422_adv_got[64];
+static HCONVLIST dde422_kill_list_on_connect;
 
 static HDDEDATA CALLBACK dde422_server_cb(UINT wType, UINT wFmt, HCONV hConv, HSZ hsz1, HSZ hsz2,
                                           HDDEDATA hData, ULONG_PTR dwData1, ULONG_PTR dwData2)
@@ -2331,6 +2332,12 @@ static HDDEDATA CALLBACK dde422_server_cb(UINT wType, UINT wFmt, HCONV hConv, HS
     (void)hConv; (void)dwData1; (void)dwData2;
     switch (wType) {
     case XTYP_CONNECT:
+        if (dde422_kill_list_on_connect) {
+            HCONVLIST kl = dde422_kill_list_on_connect;
+            dde422_kill_list_on_connect = NULL;
+            DdeDisconnectList(kl);
+            return (HDDEDATA)TRUE;
+        }
         if (DdeCmpStringHandles(hsz2, dde422_hsz_svc) == 0 && DdeCmpStringHandles(hsz1, dde422_hsz_topic) == 0) {
             dde422_connect_cnt++;
             return (HDDEDATA)TRUE;
@@ -2380,16 +2387,52 @@ static HDDEDATA CALLBACK dde422_server_cb(UINT wType, UINT wFmt, HCONV hConv, HS
     }
 }
 
+static int dde422_xact_cnt;
+static HDDEDATA dde422_xact_data;
+static ULONG_PTR dde422_xact_id, dde422_xact_flags;
+static DWORD dde422_h2_c1_inst, dde422_h2_c2_inst;
+static int dde422_h2_c2_unreg_cnt, dde422_h2_c2_reg_cnt;
+static int dde422_h2_disable_on_disc, dde422_h2_uninit_on_reg;
+
+static HDDEDATA CALLBACK dde422_h2_c1_cb(UINT wType, UINT wFmt, HCONV hConv, HSZ hsz1, HSZ hsz2,
+                                         HDDEDATA hData, ULONG_PTR dwData1, ULONG_PTR dwData2)
+{
+    (void)wFmt; (void)hConv; (void)hsz1; (void)hsz2; (void)hData; (void)dwData1; (void)dwData2;
+    if (wType == XTYP_DISCONNECT && dde422_h2_disable_on_disc && dde422_h2_c2_inst) {
+        DdeEnableCallback(dde422_h2_c2_inst, NULL, EC_DISABLE);
+    }
+    if (wType == XTYP_REGISTER && dde422_h2_uninit_on_reg && dde422_h2_c2_inst) {
+        DdeUninitialize(dde422_h2_c2_inst);
+        dde422_h2_c2_inst = 0;
+    }
+    return NULL;
+}
+
+static HDDEDATA CALLBACK dde422_h2_c2_cb(UINT wType, UINT wFmt, HCONV hConv, HSZ hsz1, HSZ hsz2,
+                                         HDDEDATA hData, ULONG_PTR dwData1, ULONG_PTR dwData2)
+{
+    (void)wFmt; (void)hConv; (void)hsz1; (void)hsz2; (void)hData; (void)dwData1; (void)dwData2;
+    if (wType == XTYP_UNREGISTER) dde422_h2_c2_unreg_cnt++;
+    if (wType == XTYP_REGISTER) dde422_h2_c2_reg_cnt++;
+    return NULL;
+}
+
 static HDDEDATA CALLBACK dde422_client_cb(UINT wType, UINT wFmt, HCONV hConv, HSZ hsz1, HSZ hsz2,
                                           HDDEDATA hData, ULONG_PTR dwData1, ULONG_PTR dwData2)
 {
-    (void)wFmt; (void)hConv; (void)hsz1; (void)hsz2; (void)dwData1; (void)dwData2;
+    (void)wFmt; (void)hConv; (void)hsz1; (void)hsz2;
     switch (wType) {
     case XTYP_REGISTER:
         dde422_register_cnt++;
         return NULL;
     case XTYP_UNREGISTER:
         dde422_unregister_cnt++;
+        return NULL;
+    case XTYP_XACT_COMPLETE:
+        dde422_xact_cnt++;
+        dde422_xact_data = hData;
+        dde422_xact_id = dwData1;
+        dde422_xact_flags = dwData2;
         return NULL;
     case XTYP_ADVDATA:
         dde422_advdata_cnt++;
@@ -2417,9 +2460,20 @@ static DWORD WINAPI bi422_other_thread(void *p)
     return 0;
 }
 
+static volatile LONG bi422_exit_blocked;
+static DWORD WINAPI bi422_block_and_exit_thread(void *p)
+{
+    (void)p;
+    bi422_exit_blocked = BlockInput(TRUE) ? 1 : 0;
+    /* Intentionally exit while still holding BlockInput(TRUE) */
+    return 0;
+}
+
+static HWND mdi422_active_child;
 static int mdi422_sysclose_cnt, mdi422_next_cnt, mdi422_prev_cnt;
 static LRESULT CALLBACK mdi422_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
+    if (m == WM_MDIGETACTIVE) return (LRESULT)mdi422_active_child;
     if (m == WM_SYSCOMMAND && w == SC_CLOSE) { mdi422_sysclose_cnt++; return 0; }
     if (m == WM_MDINEXT) { if (l) mdi422_prev_cnt++; else mdi422_next_cnt++; return 0; }
     return DefWindowProcW(h, m, w, l);
@@ -2537,13 +2591,59 @@ static void test_topic_422_dde_and_stubs(void)
     CHECK(DdeClientTransaction(NULL, 0, hConv, dde422_hsz_item, CF_TEXT, XTYP_ADVSTOP, 5000, &xres) != NULL);
     CHECK(dde422_advstop_cnt == 1);
 
-    /* DdeConnectList / DdeQueryNextServer / DdeDisconnectList */
+    /* H1 regression: TIMEOUT_ASYNC XTYP_XACT_COMPLETE receives (HDDEDATA)TRUE for POKE/EXECUTE/ADVSTART/ADVSTOP */
+    {
+        DWORD txid = 0;
+        dde422_xact_cnt = 0; dde422_xact_data = NULL; dde422_xact_id = 0; dde422_xact_flags = 0;
+        CHECK(DdeClientTransaction((LPBYTE)"ASYNC-POKE", 11, hConv, dde422_hsz_item, CF_TEXT, XTYP_POKE, TIMEOUT_ASYNC, &txid) != NULL);
+        CHECK(dde422_xact_cnt == 1 && dde422_xact_data == (HDDEDATA)TRUE && dde422_xact_id == txid && (dde422_xact_flags & DDE_FACK));
+        CHECK(strcmp(dde422_poked, "ASYNC-POKE") == 0);
+
+        txid = 0; dde422_xact_cnt = 0; dde422_xact_data = NULL;
+        CHECK(DdeClientTransaction((LPBYTE)"[AsyncExec]", 12, hConv, NULL, 0, XTYP_EXECUTE, TIMEOUT_ASYNC, &txid) != NULL);
+        CHECK(dde422_xact_cnt == 1 && dde422_xact_data == (HDDEDATA)TRUE && dde422_xact_id == txid && (dde422_xact_flags & DDE_FACK));
+
+        txid = 0; dde422_xact_cnt = 0; dde422_xact_data = NULL;
+        CHECK(DdeClientTransaction(NULL, 0, hConv, dde422_hsz_item, CF_TEXT, XTYP_ADVSTART, TIMEOUT_ASYNC, &txid) != NULL);
+        CHECK(dde422_xact_cnt == 1 && dde422_xact_data == (HDDEDATA)TRUE && dde422_xact_id == txid && (dde422_xact_flags & DDE_FACK));
+
+        txid = 0; dde422_xact_cnt = 0; dde422_xact_data = NULL;
+        CHECK(DdeClientTransaction(NULL, 0, hConv, dde422_hsz_item, CF_TEXT, XTYP_ADVSTOP, TIMEOUT_ASYNC, &txid) != NULL);
+        CHECK(dde422_xact_cnt == 1 && dde422_xact_data == (HDDEDATA)TRUE && dde422_xact_id == txid && (dde422_xact_flags & DDE_FACK));
+    }
+
+    /* M2 regression: EC_ENABLEONE must NOT be consumed when DdeClientTransaction fails on invalid HDDEDATA */
+    {
+        CHECK(DdeEnableCallback(dde422_srv_inst, NULL, EC_ENABLEONE));
+        xres = 0;
+        CHECK(DdeClientTransaction((LPBYTE)(ULONG_PTR)0xBAD422u, 0xFFFFFFFFu, hConv, dde422_hsz_item, CF_TEXT, XTYP_POKE, 5000, &xres) == NULL);
+        CHECK(DdeGetLastError(dde422_cli_inst) == DMLERR_INVALIDPARAMETER);
+        /* One-shot allowance must still be intact for the valid POKE right after */
+        xres = 0;
+        CHECK(DdeClientTransaction((LPBYTE)"ONE-SHOT", 9, hConv, dde422_hsz_item, CF_TEXT, XTYP_POKE, 5000, &xres) != NULL);
+        CHECK((xres & DDE_FACK) && strcmp(dde422_poked, "ONE-SHOT") == 0);
+        /* Now that EC_ENABLEONE was actually consumed, a second POKE must fail with DMLERR_BUSY */
+        CHECK(DdeClientTransaction((LPBYTE)"BLOCKED", 8, hConv, dde422_hsz_item, CF_TEXT, XTYP_POKE, 5000, &xres) == NULL);
+        CHECK(DdeGetLastError(dde422_cli_inst) == DMLERR_BUSY);
+        CHECK(DdeEnableCallback(dde422_srv_inst, NULL, EC_ENABLEALL));
+    }
+
+    /* DdeConnectList / DdeQueryNextServer / DdeDisconnectList + M1 regressions (dedup & reentrant DdeDisconnectList) */
     HCONVLIST hList = DdeConnectList(dde422_cli_inst, hsz_svc_lower, dde422_hsz_topic, NULL, NULL);
     CHECK(hList != NULL);
     if (hList) {
         HCONV c1 = DdeQueryNextServer(hList, NULL);
         CHECK(c1 != NULL && DdeQueryNextServer(hList, c1) == NULL);
-        CHECK(DdeDisconnectList(hList));
+        /* Passing non-NULL hList again preserves c1 without duplicating it */
+        HCONVLIST hList2 = DdeConnectList(dde422_cli_inst, hsz_svc_lower, dde422_hsz_topic, hList, NULL);
+        CHECK(hList2 == hList);
+        HCONV c1_again = DdeQueryNextServer(hList, NULL);
+        CHECK(c1_again == c1 && DdeQueryNextServer(hList, c1_again) == NULL);
+        /* Reentrant DdeDisconnectList inside XTYP_CONNECT must not leak or return dangling list */
+        CHECK(DdeDisconnect(c1));
+        dde422_kill_list_on_connect = hList;
+        CHECK(DdeConnectList(dde422_cli_inst, hsz_svc_lower, dde422_hsz_topic, hList, NULL) == NULL);
+        CHECK(dde422_kill_list_on_connect == NULL);
     }
 
     /* DdeEnableCallback / DdeImpersonateClient / DdeAbandonTransaction */
@@ -2568,6 +2668,42 @@ static void test_topic_422_dde_and_stubs(void)
     CHECK(DdeUninitialize(dde422_cli_inst));
     CHECK(DdeUninitialize(dde422_srv_inst));
 
+    /* H2 regression: reentrant DdeEnableCallback(EC_DISABLE) during XTYP_DISCONNECT & DdeUninitialize during XTYP_REGISTER */
+    {
+        DWORD s_inst = 0;
+        dde422_h2_c1_inst = 0; dde422_h2_c2_inst = 0;
+        dde422_h2_c2_unreg_cnt = 0; dde422_h2_c2_reg_cnt = 0;
+        dde422_h2_disable_on_disc = 1; dde422_h2_uninit_on_reg = 0;
+        CHECK(DdeInitializeW(&s_inst, dde422_server_cb, APPCLASS_STANDARD, 0) == DMLERR_NO_ERROR);
+        CHECK(DdeInitializeW(&dde422_h2_c1_inst, dde422_h2_c1_cb, APPCLASS_STANDARD | APPCMD_CLIENTONLY, 0) == DMLERR_NO_ERROR);
+        CHECK(DdeInitializeW(&dde422_h2_c2_inst, dde422_h2_c2_cb, APPCLASS_STANDARD | APPCMD_CLIENTONLY, 0) == DMLERR_NO_ERROR);
+        dde422_hsz_svc = DdeCreateStringHandleW(s_inst, L"H2Svc422", CP_WINUNICODE);
+        dde422_hsz_topic = DdeCreateStringHandleW(s_inst, L"H2Topic", CP_WINUNICODE);
+        CHECK(DdeNameService(s_inst, dde422_hsz_svc, NULL, DNS_REGISTER) != NULL);
+        HCONV hc = DdeConnect(dde422_h2_c1_inst, dde422_hsz_svc, dde422_hsz_topic, NULL);
+        CHECK(hc != NULL);
+        /* Uninitializing s_inst fires XTYP_DISCONNECT on c1, which disables c2 -> c2 must NOT get XTYP_UNREGISTER */
+        CHECK(DdeUninitialize(s_inst));
+        CHECK(dde422_h2_c2_unreg_cnt == 0);
+        CHECK(DdeUninitialize(dde422_h2_c1_inst));
+        CHECK(DdeUninitialize(dde422_h2_c2_inst));
+
+        /* Second half of H2: reentrant DdeUninitialize of another instance during XTYP_REGISTER */
+        s_inst = 0; dde422_h2_c1_inst = 0; dde422_h2_c2_inst = 0;
+        dde422_h2_c2_reg_cnt = 0; dde422_h2_disable_on_disc = 0; dde422_h2_uninit_on_reg = 1;
+        CHECK(DdeInitializeW(&s_inst, dde422_server_cb, APPCLASS_STANDARD, 0) == DMLERR_NO_ERROR);
+        CHECK(DdeInitializeW(&dde422_h2_c1_inst, dde422_h2_c1_cb, APPCLASS_STANDARD | APPCMD_CLIENTONLY, 0) == DMLERR_NO_ERROR);
+        CHECK(DdeInitializeW(&dde422_h2_c2_inst, dde422_h2_c2_cb, APPCLASS_STANDARD | APPCMD_CLIENTONLY, 0) == DMLERR_NO_ERROR);
+        HSZ svc2 = DdeCreateStringHandleW(s_inst, L"H2SvcReg422", CP_WINUNICODE);
+        CHECK(DdeNameService(s_inst, svc2, NULL, DNS_REGISTER) != NULL);
+        /* c1 has lower id than c2 so c1 always runs first and uninitializes c2 -> c2 must NOT get XTYP_REGISTER */
+        CHECK(dde422_h2_c2_inst == 0 && dde422_h2_c2_reg_cnt == 0);
+        if (dde422_h2_c2_inst) CHECK(DdeUninitialize(dde422_h2_c2_inst));
+        CHECK(DdeUninitialize(dde422_h2_c1_inst));
+        CHECK(DdeUninitialize(s_inst));
+        dde422_h2_uninit_on_reg = 0;
+    }
+
     /* 2. SwapMouseButton + GetSystemMetrics(SM_SWAPBUTTON) */
     {
         BOOL orig = SwapMouseButton(TRUE);
@@ -2589,6 +2725,15 @@ static void test_topic_422_dde_and_stubs(void)
         CHECK(bi422_unblock_ok == 0 && bi422_unblock_err == ERROR_ACCESS_DENIED);
         CHECK(bi422_reblock_ok == 0 && bi422_reblock_err == ERROR_ACCESS_DENIED);
         CHECK(BlockInput(FALSE) == TRUE);
+        CHECK(BlockInput(FALSE) == TRUE);
+
+        /* M3 regression: exiting thread holding BlockInput(TRUE) releases block via tt_user_thread_exit */
+        bi422_exit_blocked = 0;
+        HANDLE th2 = CreateThread(NULL, 0, bi422_block_and_exit_thread, NULL, 0, NULL);
+        CHECK(th2 != NULL && WaitForSingleObject(th2, 5000) == WAIT_OBJECT_0);
+        if (th2) CloseHandle(th2);
+        CHECK(bi422_exit_blocked == 1);
+        CHECK(BlockInput(TRUE) == TRUE);
         CHECK(BlockInput(FALSE) == TRUE);
     }
 
@@ -2612,7 +2757,8 @@ static void test_topic_422_dde_and_stubs(void)
         wc.lpszClassName = L"TTMdi422Client";
         RegisterClassW(&wc);
         HWND mc = CreateWindowExW(0, L"TTMdi422Client", L"mdi", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
-        CHECK(mc != NULL);
+        HWND mc_child = CreateWindowExW(0, L"TTMdi422Client", L"child", WS_CHILD, 0, 0, 50, 50, mc, NULL, NULL, NULL);
+        CHECK(mc != NULL && mc_child != NULL);
 
         MSG m = { 0 };
         SetLastError(0);
@@ -2620,13 +2766,17 @@ static void test_topic_422_dde_and_stubs(void)
         SetLastError(0);
         CHECK(!TranslateMDISysAccel(mc, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
 
-        /* Hold Ctrl via SendInput, test Ctrl+F4, Ctrl+F6, Ctrl+Shift+Tab, then release */
+        /* Hold Ctrl via SendInput, test no-active-child, Ctrl+F4, Ctrl+Shift+F4, Ctrl+F6, Ctrl+Shift+Tab, then release */
         INPUT k = { 0 };
         k.type = INPUT_KEYBOARD; k.ki.wVk = VK_CONTROL;
         SendInput(1, &k, sizeof k);
 
+        mdi422_active_child = NULL;
         mdi422_sysclose_cnt = mdi422_next_cnt = mdi422_prev_cnt = 0;
         m.hwnd = mc; m.message = WM_KEYDOWN; m.wParam = VK_F4;
+        CHECK(!TranslateMDISysAccel(mc, &m) && mdi422_sysclose_cnt == 0);
+
+        mdi422_active_child = mc_child;
         CHECK(TranslateMDISysAccel(mc, &m) && mdi422_sysclose_cnt == 1);
         m.wParam = VK_F6;
         CHECK(TranslateMDISysAccel(mc, &m) && mdi422_next_cnt == 1);
@@ -2634,6 +2784,8 @@ static void test_topic_422_dde_and_stubs(void)
         INPUT ks = { 0 };
         ks.type = INPUT_KEYBOARD; ks.ki.wVk = VK_SHIFT;
         SendInput(1, &ks, sizeof ks);
+        m.wParam = VK_F4;
+        CHECK(!TranslateMDISysAccel(mc, &m) && mdi422_sysclose_cnt == 1);
         m.wParam = VK_TAB;
         CHECK(TranslateMDISysAccel(mc, &m) && mdi422_prev_cnt == 1);
 
@@ -2642,6 +2794,7 @@ static void test_topic_422_dde_and_stubs(void)
 
         m.wParam = VK_F4;
         CHECK(!TranslateMDISysAccel(mc, &m));
+        DestroyWindow(mc_child);
         DestroyWindow(mc);
     }
 

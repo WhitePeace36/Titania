@@ -669,8 +669,10 @@ static WINAPI BOOL tt_TranslateMDISysAccel(HWND h, void *msg)
     U32(LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), SendMessageW);
     if (!SendMessageW_) return FALSE;
     if (m.wParam == 0x73 /* VK_F4 */) {
+        if (GetKeyState_(0x10 /* VK_SHIFT */) < 0) return FALSE;
         HWND active = (HWND)(ULONG_PTR)SendMessageW_(h, 0x0229 /* WM_MDIGETACTIVE */, 0, 0);
-        SendMessageW_(active ? active : h, 0x0112 /* WM_SYSCOMMAND */, 0xF060 /* SC_CLOSE */, 0);
+        if (!active) return FALSE;
+        SendMessageW_(active, 0x0112 /* WM_SYSCOMMAND */, 0xF060 /* SC_CLOSE */, 0);
         return TRUE;
     }
     if (m.wParam == 0x75 /* VK_F6 */ || m.wParam == 0x09 /* VK_TAB */) {

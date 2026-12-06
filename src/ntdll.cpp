@@ -4198,6 +4198,13 @@ static WINAPI BOOL tt_RegisterGPNotification(HANDLE ev, BOOL machine)
     }
     tt_object_release(o);
     pthread_mutex_lock(&gp_notify_lock);
+    if (gp_notify_list.size() > 64) {
+        for (auto it = gp_notify_list.begin(); it != gp_notify_list.end(); ) {
+            tt_object *live = tt_handle_get(it->ev, TT_OBJ_EVENT);
+            if (!live) { it = gp_notify_list.erase(it); }
+            else { tt_object_release(live); ++it; }
+        }
+    }
     bool found = false;
     for (auto &e : gp_notify_list) {
         if (e.ev == ev) { e.machine = (machine != FALSE); found = true; break; }

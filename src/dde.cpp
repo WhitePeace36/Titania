@@ -180,8 +180,8 @@ struct DdeString {
     uint32_t internal_refs = 0;
     std::unordered_map<DWORD, uint32_t> inst_refs;
 
-    uint32_t total_refs() const {
-        uint32_t n = internal_refs;
+    uint64_t total_refs() const {
+        uint64_t n = internal_refs;
         for (const auto &kv : inst_refs) n += kv.second;
         return n;
     }
@@ -305,7 +305,9 @@ static DdeString *find_hsz_locked(HANDLE h)
 
 static void hsz_add_internal_ref_locked(HANDLE h)
 {
-    if (DdeString *s = find_hsz_locked(h)) s->internal_refs++;
+    if (DdeString *s = find_hsz_locked(h)) {
+        if (s->internal_refs < UINT32_MAX) s->internal_refs++;
+    }
 }
 
 static void hsz_release_internal_ref_locked(HANDLE h)
@@ -326,7 +328,8 @@ static HANDLE hsz_intern_locked(DWORD inst_id, const std::u16string &text)
     if (it != strings_by_lower.end()) {
         auto sit = strings_by_handle.find(it->second);
         if (sit != strings_by_handle.end()) {
-            sit->second->inst_refs[inst_id]++;
+            uint32_t &rc = sit->second->inst_refs[inst_id];
+            if (rc < UINT32_MAX) rc++;
             return sit->second->handle;
         }
         strings_by_lower.erase(it);
@@ -465,7 +468,7 @@ static bool read_conv_context(const CONVCONTEXT_ *pCC, bool unicode, CONVCONTEXT
 }
 
 struct PendingNotify {
-    PFNCALLBACK_ cb = nullptr;
+    DWORD target_inst = 0;
     UINT type = 0;
     UINT fmt = 0;
     HANDLE conv = nullptr;
@@ -479,8 +482,30 @@ struct PendingNotify {
 static void dispatch_notifications_unlocked(const std::vector<PendingNotify> &list)
 {
     for (const auto &n : list) {
-        if (n.cb) n.cb(n.type, n.fmt, n.conv, n.hsz1, n.hsz2, n.data, n.d1, n.d2);
+        PFNCALLBACK_ cb = nullptr;
+        pthread_mutex_lock(&dde_lock);
+        DdeInstance *target = find_inst_locked(n.target_inst);
+        if (target && target->cb) {
+            bool skip = (n.type == XTYP_REGISTER_ && (target->af_cmd & CBF_SKIP_REGISTRATIONS_)) ||
+                        (n.type == XTYP_UNREGISTER_ && (target->af_cmd & CBF_SKIP_UNREGISTRATIONS_));
+            if (!skip && inst_cb_allowed_locked(target, nullptr)) cb = target->cb;
+        }
+        pthread_mutex_unlock(&dde_lock);
+        if (cb) cb(n.type, n.fmt, n.conv, n.hsz1, n.hsz2, n.data, n.d1, n.d2);
     }
+}
+
+static bool list_has_active_conv_locked(DdeConvList *cl, DWORD server_inst_id, HANDLE hszService, HANDLE hszTopic)
+{
+    if (!cl) return false;
+    for (HANDLE h : cl->convs) {
+        DdeConv *c = find_conv_locked(h);
+        if (!c || !(c->status & ST_CONNECTED_) || (c->status & ST_TERMINATED_)) continue;
+        if (c->partner_inst_id == server_inst_id && c->hsz_service_req == hszService && c->hsz_topic == hszTopic) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* Connect a single pair (client_inst -> server_inst) on (hszService, hszTopic).
@@ -530,7 +555,8 @@ static HANDLE establish_single_conv(DWORD client_inst_id, DWORD server_inst_id, 
     pthread_mutex_lock(&dde_lock);
     cli = find_inst_locked(client_inst_id);
     srv = find_inst_locked(server_inst_id);
-    if (!cli || !srv) {
+    DdeConvList *cl = hConvList ? find_list_locked(hConvList) : nullptr;
+    if (!cli || !srv || (hConvList && (!cl || cl->inst_id != client_inst_id || list_has_active_conv_locked(cl, server_inst_id, hszService, hszTopic)))) {
         hsz_release_internal_ref_locked(hszService);
         hsz_release_internal_ref_locked(hszTopic);
         pthread_mutex_unlock(&dde_lock);
@@ -591,9 +617,7 @@ static HANDLE establish_single_conv(DWORD client_inst_id, DWORD server_inst_id, 
     convs[(uintptr_t)hSrv] = std::move(c_srv);
 
     /* Register in HCONVLIST before XTYP_CONNECT_CONFIRM_ so reentrant DdeDisconnect removes it cleanly */
-    if (hConvList) {
-        if (DdeConvList *cl = find_list_locked(hConvList)) cl->convs.push_back(hCli);
-    }
+    if (cl) cl->convs.push_back(hCli);
 
     if (!(srv->af_cmd & CBF_SKIP_CONNECT_CONFIRMS_) && inst_cb_allowed_locked(srv, ps)) {
         confirm_cb = srv->cb;
@@ -605,10 +629,11 @@ static HANDLE establish_single_conv(DWORD client_inst_id, DWORD server_inst_id, 
     }
 
     pthread_mutex_lock(&dde_lock);
+    bool still_alive = (find_conv_locked(hCli) != nullptr);
     hsz_release_internal_ref_locked(hszService);
     hsz_release_internal_ref_locked(hszTopic);
     pthread_mutex_unlock(&dde_lock);
-    return hCli;
+    return still_alive ? hCli : nullptr;
 }
 
 static std::vector<DWORD> collect_candidate_servers_locked(DWORD client_inst_id, HANDLE hszService)
@@ -638,8 +663,9 @@ static std::vector<DWORD> collect_candidate_servers_locked(DWORD client_inst_id,
 
 static BOOL disconnect_conv_impl(HANDLE hConv)
 {
-    PendingNotify note = {};
-    bool have_note = false;
+    PFNCALLBACK_ disc_cb = nullptr;
+    HANDLE disc_conv = nullptr;
+    ULONG_PTR disc_d2 = 0;
 
     pthread_mutex_lock(&dde_lock);
     DdeConv *c = find_conv_locked(hConv);
@@ -668,11 +694,9 @@ static BOOL disconnect_conv_impl(HANDLE hConv)
         if (was_connected) {
             DdeInstance *pin = find_inst_locked(partner_inst);
             if (pin && pin->cb && !(pin->af_cmd & CBF_SKIP_DISCONNECTS_) && inst_cb_allowed_locked(pin, p)) {
-                note.cb = pin->cb;
-                note.type = XTYP_DISCONNECT_;
-                note.conv = partner_h;
-                note.d2 = is_self ? 1u : 0u;
-                have_note = true;
+                disc_cb = pin->cb;
+                disc_conv = partner_h;
+                disc_d2 = is_self ? 1u : 0u;
             }
         }
     }
@@ -681,8 +705,8 @@ static BOOL disconnect_conv_impl(HANDLE hConv)
     convs.erase((uintptr_t)hConv);
     pthread_mutex_unlock(&dde_lock);
 
-    if (have_note && note.cb) {
-        note.cb(note.type, 0, note.conv, nullptr, nullptr, nullptr, 0, note.d2);
+    if (disc_cb) {
+        disc_cb(XTYP_DISCONNECT_, 0, disc_conv, nullptr, nullptr, nullptr, 0, disc_d2);
     }
     return TRUE;
 }
@@ -769,17 +793,16 @@ static WINAPI BOOL tt_DdeUninitialize(DWORD idInst)
         if (kv.second && kv.second->inst_id == idInst) to_disconnect.push_back(kv.second->handle);
     }
 
-    /* Collect service unregistration notifications for other instances */
+    /* Collect service unregistration notifications for other instances (validated per-target on dispatch) */
     for (HANDLE svc : in->services) {
         for (const auto &kv : instances) {
             DdeInstance *other = kv.second.get();
             if (!other || other->uninitializing || other->id == idInst || !other->cb) continue;
             if (other->af_cmd & CBF_SKIP_UNREGISTRATIONS_) continue;
-            if (!inst_cb_allowed_locked(other, nullptr)) continue;
             hsz_add_internal_ref_locked(svc);
             held_hszs.push_back(svc);
             PendingNotify n;
-            n.cb = other->cb;
+            n.target_inst = other->id;
             n.type = XTYP_UNREGISTER_;
             n.hsz1 = svc;
             n.hsz2 = svc;
@@ -787,6 +810,9 @@ static WINAPI BOOL tt_DdeUninitialize(DWORD idInst)
         }
         hsz_release_internal_ref_locked(svc);
     }
+    std::sort(unreg_notes.begin(), unreg_notes.end(), [](const PendingNotify &a, const PendingNotify &b) {
+        return a.target_inst < b.target_inst;
+    });
     in->services.clear();
 
     /* Free conversation lists owned by this instance */
@@ -974,7 +1000,8 @@ static WINAPI BOOL tt_DdeKeepStringHandle(DWORD idInst, HANDLE hsz)
         pthread_mutex_unlock(&dde_lock);
         return FALSE;
     }
-    s->inst_refs[idInst]++;
+    uint32_t &rc = s->inst_refs[idInst];
+    if (rc < UINT32_MAX) rc++;
     pthread_mutex_unlock(&dde_lock);
     return TRUE;
 }
@@ -1288,15 +1315,16 @@ static WINAPI HANDLE tt_DdeNameService(DWORD idInst, HANDLE hsz1, HANDLE hsz2, U
         return nullptr;
     }
 
+    if ((afCmd & DNS_REGISTER_) && (!hsz1 || !find_hsz_locked(hsz1))) {
+        in->last_error = DMLERR_INVALIDPARAMETER_;
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+
     if (afCmd & DNS_FILTERON_) in->filter_on = true;
     if (afCmd & DNS_FILTEROFF_) in->filter_on = false;
 
     if (afCmd & DNS_REGISTER_) {
-        if (!hsz1 || !find_hsz_locked(hsz1)) {
-            in->last_error = DMLERR_INVALIDPARAMETER_;
-            pthread_mutex_unlock(&dde_lock);
-            return nullptr;
-        }
         if (!inst_has_service_locked(in, hsz1)) {
             hsz_add_internal_ref_locked(hsz1);
             in->services.push_back(hsz1);
@@ -1304,11 +1332,10 @@ static WINAPI HANDLE tt_DdeNameService(DWORD idInst, HANDLE hsz1, HANDLE hsz2, U
                 DdeInstance *other = kv.second.get();
                 if (!other || other->uninitializing || other->id == idInst || !other->cb) continue;
                 if (other->af_cmd & CBF_SKIP_REGISTRATIONS_) continue;
-                if (!inst_cb_allowed_locked(other, nullptr)) continue;
                 hsz_add_internal_ref_locked(hsz1);
                 held_hszs.push_back(hsz1);
                 PendingNotify n;
-                n.cb = other->cb;
+                n.target_inst = other->id;
                 n.type = XTYP_REGISTER_;
                 n.hsz1 = hsz1;
                 n.hsz2 = hsz1;
@@ -1334,11 +1361,10 @@ static WINAPI HANDLE tt_DdeNameService(DWORD idInst, HANDLE hsz1, HANDLE hsz2, U
                 DdeInstance *other = kv.second.get();
                 if (!other || other->uninitializing || other->id == idInst || !other->cb) continue;
                 if (other->af_cmd & CBF_SKIP_UNREGISTRATIONS_) continue;
-                if (!inst_cb_allowed_locked(other, nullptr)) continue;
                 hsz_add_internal_ref_locked(svc);
                 held_hszs.push_back(svc);
                 PendingNotify n;
-                n.cb = other->cb;
+                n.target_inst = other->id;
                 n.type = XTYP_UNREGISTER_;
                 n.hsz1 = svc;
                 n.hsz2 = svc;
@@ -1347,6 +1373,9 @@ static WINAPI HANDLE tt_DdeNameService(DWORD idInst, HANDLE hsz1, HANDLE hsz2, U
             hsz_release_internal_ref_locked(svc);
         }
     }
+    std::sort(notes.begin(), notes.end(), [](const PendingNotify &a, const PendingNotify &b) {
+        return a.target_inst < b.target_inst;
+    });
     pthread_mutex_unlock(&dde_lock);
 
     dispatch_notifications_unlocked(notes);
@@ -1410,7 +1439,6 @@ static WINAPI HANDLE tt_DdeConnectList(DWORD idInst, HANDLE hszService, HANDLE h
 {
     bool unicode = true;
     std::vector<DWORD> candidates;
-    std::vector<HANDLE> old_convs;
 
     pthread_mutex_lock(&dde_lock);
     DdeInstance *in = find_inst_locked(idInst);
@@ -1431,7 +1459,19 @@ static WINAPI HANDLE tt_DdeConnectList(DWORD idInst, HANDLE hszService, HANDLE h
             pthread_mutex_unlock(&dde_lock);
             return nullptr;
         }
-        old_convs = old_cl->convs;
+        /* Prune terminated/dead conversations from existing list before adding new ones */
+        for (auto it = old_cl->convs.begin(); it != old_cl->convs.end(); ) {
+            DdeConv *oc = find_conv_locked(*it);
+            if (!oc || !(oc->status & ST_CONNECTED_) || (oc->status & ST_TERMINATED_)) {
+                if (oc) {
+                    conv_release_refs_locked(oc);
+                    convs.erase((uintptr_t)*it);
+                }
+                it = old_cl->convs.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
     candidates = collect_candidate_servers_locked(idInst, hszService);
     hsz_add_internal_ref_locked(hszService);
@@ -1470,6 +1510,15 @@ static WINAPI HANDLE tt_DdeConnectList(DWORD idInst, HANDLE hszService, HANDLE h
     }
 
     for (DWORD srv_id : candidates) {
+        pthread_mutex_lock(&dde_lock);
+        DdeConvList *cur_cl = find_list_locked(list_h);
+        bool list_dead = (!cur_cl || cur_cl->inst_id != idInst);
+        bool already_in_list = (!list_dead && hszService && hszTopic &&
+                                list_has_active_conv_locked(cur_cl, srv_id, hszService, hszTopic));
+        pthread_mutex_unlock(&dde_lock);
+        if (list_dead) break;
+        if (already_in_list) continue;
+
         if (!hszService || !hszTopic) {
             /* Wildcard connect: ask server via XTYP_WILDCONNECT */
             PFNCALLBACK_ srv_cb = nullptr;
@@ -1684,13 +1733,8 @@ static WINAPI HANDLE tt_DdeClientTransaction(BYTE *pData, DWORD cbData, HANDLE h
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
-    if (!inst_cb_allowed_locked(srv, sc)) {
-        cli->last_error = DMLERR_BUSY_;
-        pthread_mutex_unlock(&dde_lock);
-        return nullptr;
-    }
-
-    /* Prepare input data handle for POKE / EXECUTE */
+    /* Prepare input data handle for POKE / EXECUTE before consuming EC_ENABLEONE_ / ST_BLOCKNEXT_ */
+    bool allocated_in_data = false;
     if (base_type == XTYP_POKE_ || base_type == XTYP_EXECUTE_) {
         if (cbData == 0xFFFFFFFFu) {
             HANDLE provided = (HANDLE)pData;
@@ -1711,7 +1755,15 @@ static WINAPI HANDLE tt_DdeClientTransaction(BYTE *pData, DWORD cbData, HANDLE h
                 return nullptr;
             }
             free_in_data = true;
+            allocated_in_data = true;
         }
+    }
+
+    if (!inst_cb_allowed_locked(srv, sc)) {
+        if (allocated_in_data && hInData) data_handles.erase((uintptr_t)hInData);
+        cli->last_error = DMLERR_BUSY_;
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
     }
 
     srv_inst_id = srv->id;
@@ -1852,7 +1904,7 @@ static WINAPI HANDLE tt_DdeClientTransaction(BYTE *pData, DWORD cbData, HANDLE h
 
     if (is_async) {
         if (pdwResult) memcpy(pdwResult, &async_tx_id, sizeof async_tx_id);
-        HANDLE xact_data = (base_type == XTYP_REQUEST_) ? result_handle : nullptr;
+        HANDLE xact_data = result_handle;
         if (result_handle && cli_cb) {
             cli_cb(XTYP_XACT_COMPLETE_, wFmt, hConv, hTopic, hszItem, xact_data, (ULONG_PTR)async_tx_id, (ULONG_PTR)out_flags);
         }
