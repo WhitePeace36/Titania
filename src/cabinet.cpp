@@ -6,6 +6,12 @@
  * DIAMONDAPI is cdecl, for the exports and the callbacks.
  */
 #include "cab.h"
+#include <zlib.h>
+#include <algorithm>
+#include <climits>
+#include <cstring>
+#include <memory>
+#include <unordered_map>
 
 namespace {
 
@@ -166,6 +172,1280 @@ static WINAPI LONG tt_DllGetVersion_cabinet(DLLVERSIONINFO_ *v)
     return 0;
 }
 
+/* ------------------------------------------------------------------ Windows Compression API (compressapi.h) */
+
+namespace {
+
+constexpr DWORD COMP_ERR_INVALID_HANDLE     = 6;
+constexpr DWORD COMP_ERR_NOT_ENOUGH_MEMORY  = 8;
+constexpr DWORD COMP_ERR_NOT_SUPPORTED      = 50;
+constexpr DWORD COMP_ERR_INVALID_PARAMETER  = 87;
+constexpr DWORD COMP_ERR_INSUFFICIENT_BUF   = 122;
+constexpr DWORD COMP_ERR_BAD_BUFFER         = 605;
+
+constexpr DWORD COMP_ALG_INVALID     = 0;
+constexpr DWORD COMP_ALG_NULL        = 1;
+constexpr DWORD COMP_ALG_MSZIP       = 2;
+constexpr DWORD COMP_ALG_XPRESS      = 3;
+constexpr DWORD COMP_ALG_XPRESS_HUFF = 4;
+constexpr DWORD COMP_ALG_LZMS        = 5;
+constexpr DWORD COMP_RAW_FLAG        = (1u << 29);
+
+constexpr int COMP_INFO_INVALID    = 0;
+constexpr int COMP_INFO_BLOCK_SIZE = 1;
+constexpr int COMP_INFO_LEVEL      = 2;
+
+constexpr size_t COMP_MAX_IO_SIZE = 256u * 1024u * 1024u;
+constexpr uint32_t MSZIP_BLOCK_SIZE = 32768u;
+constexpr uint32_t XPRESS_DEFAULT_BLOCK_SIZE = 65536u;
+constexpr size_t COMP_BUFMODE_HDR_SIZE = 24;
+constexpr uint8_t COMP_BUFMODE_MAGIC[4] = { 0x0A, 0x51, 0xE5, 0xC0 };
+
+typedef void *(CDECL *PFN_COMPRESS_ALLOCATE_)(void *UserContext, SIZE_T Size);
+typedef void (CDECL *PFN_COMPRESS_FREE_)(void *UserContext, void *Memory);
+
+struct COMPRESS_ALLOCATION_ROUTINES_ {
+    PFN_COMPRESS_ALLOCATE_ Allocate;
+    PFN_COMPRESS_FREE_     Free;
+    void                  *UserContext;
+};
+static_assert(sizeof(COMPRESS_ALLOCATION_ROUTINES_) == (TT_64 ? 24 : 12), "COMPRESS_ALLOCATION_ROUTINES ABI size");
+
+inline void wr_le16(std::vector<uint8_t> &out, uint16_t v)
+{
+    out.push_back((uint8_t)(v & 0xFF));
+    out.push_back((uint8_t)((v >> 8) & 0xFF));
+}
+inline void wr_le32(std::vector<uint8_t> &out, uint32_t v)
+{
+    out.push_back((uint8_t)(v & 0xFF));
+    out.push_back((uint8_t)((v >> 8) & 0xFF));
+    out.push_back((uint8_t)((v >> 16) & 0xFF));
+    out.push_back((uint8_t)((v >> 24) & 0xFF));
+}
+inline void wr_le64(std::vector<uint8_t> &out, uint64_t v)
+{
+    wr_le32(out, (uint32_t)(v & 0xFFFFFFFFu));
+    wr_le32(out, (uint32_t)(v >> 32));
+}
+inline void patch_le16(std::vector<uint8_t> &out, size_t off, uint16_t v)
+{
+    uint8_t *p = out.data() + off;
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+}
+inline void patch_le32(std::vector<uint8_t> &out, size_t off, uint32_t v)
+{
+    uint8_t *p = out.data() + off;
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+    p[2] = (uint8_t)((v >> 16) & 0xFF);
+    p[3] = (uint8_t)((v >> 24) & 0xFF);
+}
+inline uint16_t rd_le16(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+inline uint32_t rd_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+inline uint64_t rd_le64(const uint8_t *p)
+{
+    return (uint64_t)rd_le32(p) | ((uint64_t)rd_le32(p + 4) << 32);
+}
+
+/* ---- MSZIP raw codec: sequential 'CK' + RFC 1951 raw deflate 32 KiB chunks ---- */
+
+bool mszip_compress_raw(const uint8_t *in, size_t in_size, uint32_t level, std::vector<uint8_t> &out)
+{
+    out.clear();
+    int zlevel = level ? 9 : 6;
+    if (in_size == 0) {
+        /* Valid empty MSZIP block: 'CK' + final empty raw deflate block */
+        out.push_back('C');
+        out.push_back('K');
+        out.push_back(0x03);
+        out.push_back(0x00);
+        return true;
+    }
+    size_t pos = 0;
+    while (pos < in_size) {
+        size_t chunk = std::min<size_t>(in_size - pos, MSZIP_BLOCK_SIZE);
+        z_stream zs = {};
+        if (deflateInit2(&zs, zlevel, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK)
+            return false;
+        uLong bound = deflateBound(&zs, (uLong)chunk) + 16;
+        size_t base = out.size();
+        out.resize(base + 2 + bound);
+        uint8_t *dst = out.data() + base;
+        dst[0] = 'C';
+        dst[1] = 'K';
+        zs.next_in = (Bytef *)(in + pos);
+        zs.avail_in = (uInt)chunk;
+        zs.next_out = dst + 2;
+        zs.avail_out = (uInt)bound;
+        int r = deflate(&zs, Z_FINISH);
+        size_t produced = (size_t)(zs.next_out - (dst + 2));
+        deflateEnd(&zs);
+        if (r != Z_STREAM_END) return false;
+        out.resize(base + 2 + produced);
+        pos += chunk;
+    }
+    return true;
+}
+
+bool mszip_decompress_raw(const uint8_t *in, size_t in_size, size_t max_out, std::vector<uint8_t> &out, DWORD *err)
+{
+    out.clear();
+    if (in_size == 0) { *err = COMP_ERR_BAD_BUFFER; return false; }
+    std::vector<uint8_t> block(MSZIP_BLOCK_SIZE + 1);
+    size_t pos = 0;
+    while (pos < in_size) {
+        if (in_size - pos < 2 || in[pos] != 'C' || in[pos + 1] != 'K') {
+            *err = COMP_ERR_BAD_BUFFER;
+            return false;
+        }
+        pos += 2;
+        if (pos >= in_size) { *err = COMP_ERR_BAD_BUFFER; return false; }
+        z_stream zs = {};
+        if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) { *err = COMP_ERR_NOT_ENOUGH_MEMORY; return false; }
+        size_t avail = std::min<size_t>(in_size - pos, (size_t)UINT_MAX);
+        zs.next_in = (Bytef *)(in + pos);
+        zs.avail_in = (uInt)avail;
+        zs.next_out = block.data();
+        zs.avail_out = (uInt)block.size();
+        int r = inflate(&zs, Z_FINISH);
+        size_t consumed = (size_t)(zs.next_in - (in + pos));
+        size_t produced = block.size() - zs.avail_out;
+        inflateEnd(&zs);
+        if (r != Z_STREAM_END || consumed == 0 || produced > MSZIP_BLOCK_SIZE) {
+            *err = COMP_ERR_BAD_BUFFER;
+            return false;
+        }
+        if (produced > max_out - out.size()) {
+            *err = COMP_ERR_NOT_ENOUGH_MEMORY;
+            return false;
+        }
+        if (produced) {
+            size_t old_sz = out.size();
+            out.resize(old_sz + produced);
+            memcpy(out.data() + old_sz, block.data(), produced);
+        }
+        pos += consumed;
+    }
+    return true;
+}
+
+/* ---- XPRESS Plain LZ77 ([MS-XCA] 2.3 / 2.4) ---- */
+
+inline uint32_t lz77_hash3(const uint8_t *p)
+{
+    uint32_t v = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+    return (v * 2654435761u) >> 19; /* 13-bit hash -> 8192 buckets */
+}
+
+bool xpress_compress_raw(const uint8_t *in, size_t in_size, uint32_t level, std::vector<uint8_t> &out)
+{
+    out.clear();
+    if (in_size == 0) {
+        wr_le32(out, 0);
+        return true;
+    }
+    constexpr size_t HASH_SIZE = 8192;
+    constexpr size_t MAX_DIST = 8192;
+    std::vector<int32_t> head(HASH_SIZE, -1);
+    std::vector<int32_t> prev;
+    int max_chain = level ? 16 : 4;
+    if (in_size > 0) prev.assign(in_size, -1);
+
+    uint32_t flags = 0;
+    int flag_count = 0;
+    size_t flag_pos = 0;
+
+    bool has_nibble = false;
+    size_t nibble_pos = 0;
+
+    auto push_flag = [&](uint32_t bit) {
+        if (flag_count == 0) {
+            flag_pos = out.size();
+            wr_le32(out, 0);
+        }
+        flags = (flags << 1) | (bit & 1u);
+        flag_count++;
+        if (flag_count == 32) {
+            patch_le32(out, flag_pos, flags);
+            flags = 0;
+            flag_count = 0;
+        }
+    };
+
+    size_t pos = 0;
+    while (pos < in_size) {
+        size_t best_len = 0;
+        size_t best_dist = 0;
+        if (in_size - pos >= 3) {
+            uint32_t h = lz77_hash3(in + pos);
+            int32_t cand = head[h];
+            prev[pos] = cand;
+            head[h] = (int32_t)pos;
+            int steps = 0;
+            while (cand >= 0 && steps < max_chain) {
+                size_t dist = pos - (size_t)cand;
+                if (dist == 0 || dist > MAX_DIST) break;
+                const uint8_t *a = in + cand;
+                const uint8_t *b = in + pos;
+                size_t max_l = std::min<size_t>(in_size - pos, 65535u + 3u);
+                if (a[0] == b[0] && a[1] == b[1] && a[2] == b[2]) {
+                    size_t l = 3;
+                    while (l < max_l && a[l] == b[l]) l++;
+                    if (l > best_len) {
+                        best_len = l;
+                        best_dist = dist;
+                        if (best_len >= 279) break;
+                    }
+                }
+                cand = prev[(size_t)cand];
+                steps++;
+            }
+        }
+
+        if (best_len >= 3) {
+            push_flag(1);
+            size_t len_m3 = best_len - 3;
+            uint16_t low_len = (len_m3 < 7) ? (uint16_t)len_m3 : 7u;
+            uint16_t match_word = (uint16_t)(((best_dist - 1) << 3) | low_len);
+            wr_le16(out, match_word);
+            if (len_m3 >= 7) {
+                size_t rem = len_m3 - 7;
+                uint8_t nib = (rem < 15) ? (uint8_t)rem : 15u;
+                if (!has_nibble) {
+                    nibble_pos = out.size();
+                    out.push_back(nib);
+                    has_nibble = true;
+                } else {
+                    out[nibble_pos] |= (uint8_t)(nib << 4);
+                    has_nibble = false;
+                }
+                if (rem >= 15) {
+                    size_t rem2 = rem - 15;
+                    if (rem2 < 255) {
+                        out.push_back((uint8_t)rem2);
+                    } else if (len_m3 <= 65535u) {
+                        out.push_back(255);
+                        wr_le16(out, (uint16_t)len_m3);
+                    } else {
+                        out.push_back(255);
+                        wr_le16(out, 0);
+                        wr_le32(out, (uint32_t)len_m3);
+                    }
+                }
+            }
+            /* Insert skipped positions into hash table for better ratio */
+            for (size_t k = 1; k < best_len; k++) {
+                size_t p2 = pos + k;
+                if (in_size - p2 >= 3) {
+                    uint32_t h2 = lz77_hash3(in + p2);
+                    prev[p2] = head[h2];
+                    head[h2] = (int32_t)p2;
+                }
+            }
+            pos += best_len;
+        } else {
+            push_flag(0);
+            out.push_back(in[pos]);
+            pos++;
+        }
+    }
+
+    if (flag_count > 0) {
+        flags <<= (32 - flag_count);
+        patch_le32(out, flag_pos, flags);
+    }
+    return true;
+}
+
+bool xpress_decompress_raw(const uint8_t *in, size_t in_size, size_t max_out, std::vector<uint8_t> &out, DWORD *err)
+{
+    out.clear();
+    if (in_size == 0) { *err = COMP_ERR_BAD_BUFFER; return false; }
+    size_t pos = 0;
+    uint32_t flags = 0;
+    int flag_bits = 0;
+    bool has_nibble = false;
+    uint8_t saved_nibble = 0;
+
+    while (true) {
+        if (flag_bits == 0) {
+            if (pos == in_size) break;
+            if (in_size - pos < 4) { *err = COMP_ERR_BAD_BUFFER; return false; }
+            flags = rd_le32(in + pos);
+            pos += 4;
+            flag_bits = 32;
+        }
+        uint32_t bit = (flags >> 31) & 1u;
+        flags <<= 1;
+        flag_bits--;
+        if (bit == 0) {
+            if (pos == in_size) {
+                /* Remaining padding bits in final indicator word must all be 0 */
+                if (flags != 0) { *err = COMP_ERR_BAD_BUFFER; return false; }
+                break;
+            }
+            if (out.size() >= max_out) { *err = COMP_ERR_NOT_ENOUGH_MEMORY; return false; }
+            out.push_back(in[pos++]);
+        } else {
+            if (in_size - pos < 2) { *err = COMP_ERR_BAD_BUFFER; return false; }
+            uint16_t mw = rd_le16(in + pos);
+            pos += 2;
+            size_t dist = (size_t)(mw >> 3) + 1;
+            size_t len = (size_t)(mw & 7u);
+            if (len == 7) {
+                uint8_t nib;
+                if (!has_nibble) {
+                    if (pos >= in_size) { *err = COMP_ERR_BAD_BUFFER; return false; }
+                    uint8_t b = in[pos++];
+                    nib = b & 0x0Fu;
+                    saved_nibble = (uint8_t)(b >> 4);
+                    has_nibble = true;
+                } else {
+                    nib = saved_nibble;
+                    has_nibble = false;
+                }
+                len = (size_t)nib;
+                if (len == 15) {
+                    if (pos >= in_size) { *err = COMP_ERR_BAD_BUFFER; return false; }
+                    uint8_t b2 = in[pos++];
+                    if (b2 == 255) {
+                        if (in_size - pos < 2) { *err = COMP_ERR_BAD_BUFFER; return false; }
+                        uint32_t ext = rd_le16(in + pos);
+                        pos += 2;
+                        if (ext == 0) {
+                            if (in_size - pos < 4) { *err = COMP_ERR_BAD_BUFFER; return false; }
+                            ext = rd_le32(in + pos);
+                            pos += 4;
+                        }
+                        if (ext < 22) { *err = COMP_ERR_BAD_BUFFER; return false; }
+                        len = (size_t)ext;
+                    } else {
+                        len = (size_t)b2 + 22;
+                    }
+                } else {
+                    len += 7;
+                }
+            }
+            if (max_out < 3 || len > max_out - 3) { *err = COMP_ERR_BAD_BUFFER; return false; }
+            len += 3;
+            if (dist == 0 || dist > out.size()) { *err = COMP_ERR_BAD_BUFFER; return false; }
+            if (len > max_out - out.size()) { *err = COMP_ERR_NOT_ENOUGH_MEMORY; return false; }
+            size_t old_sz = out.size();
+            out.resize(old_sz + len);
+            uint8_t *base = out.data();
+            for (size_t k = 0; k < len; k++)
+                base[old_sz + k] = base[old_sz + k - dist];
+        }
+    }
+    return true;
+}
+
+/* ---- XPRESS Huffman ([MS-XCA] 2.1 / 2.2) ---- */
+
+constexpr size_t XHUFF_CHUNK_SIZE = 65536;
+constexpr size_t XHUFF_NUM_SYMS   = 512;
+constexpr int    XHUFF_MAX_BITS   = 15;
+
+bool build_huffman_lengths(const uint32_t freq[XHUFF_NUM_SYMS], uint8_t lens[XHUFF_NUM_SYMS])
+{
+    memset(lens, 0, XHUFF_NUM_SYMS);
+    struct Node {
+        uint64_t weight;
+        int left, right, sym;
+    };
+    std::vector<Node> nodes;
+    nodes.reserve(XHUFF_NUM_SYMS * 2);
+    std::vector<int> active;
+    active.reserve(XHUFF_NUM_SYMS);
+
+    for (int s = 0; s < (int)XHUFF_NUM_SYMS; s++) {
+        if (freq[s] > 0) {
+            int idx = (int)nodes.size();
+            nodes.push_back({ freq[s], -1, -1, s });
+            active.push_back(idx);
+        }
+    }
+    /* Ensure at least 2 symbols so every code has length >= 1 and Kraft sum == 32768 */
+    if (active.empty()) {
+        lens[256] = 1;
+        lens[0] = 1;
+        return true;
+    }
+    if (active.size() == 1) {
+        int s0 = nodes[active[0]].sym;
+        int s1 = (s0 == 0) ? 1 : 0;
+        lens[s0] = 1;
+        lens[s1] = 1;
+        return true;
+    }
+
+    while (active.size() > 1) {
+        /* Pick two smallest-weight nodes */
+        size_t i1 = 0;
+        for (size_t i = 1; i < active.size(); i++)
+            if (nodes[active[i]].weight < nodes[active[i1]].weight) i1 = i;
+        int n1 = active[i1];
+        active[i1] = active.back();
+        active.pop_back();
+
+        size_t i2 = 0;
+        for (size_t i = 1; i < active.size(); i++)
+            if (nodes[active[i]].weight < nodes[active[i2]].weight) i2 = i;
+        int n2 = active[i2];
+        active[i2] = active.back();
+        active.pop_back();
+
+        int parent = (int)nodes.size();
+        nodes.push_back({ nodes[n1].weight + nodes[n2].weight, n1, n2, -1 });
+        active.push_back(parent);
+    }
+
+    /* Compute depths iteratively */
+    std::vector<std::pair<int, int>> stack;
+    stack.push_back({ active[0], 0 });
+    while (!stack.empty()) {
+        auto [idx, depth] = stack.back();
+        stack.pop_back();
+        const Node &nd = nodes[idx];
+        if (nd.sym >= 0) {
+            lens[nd.sym] = (uint8_t)std::min(depth, XHUFF_MAX_BITS);
+        } else {
+            stack.push_back({ nd.left, depth + 1 });
+            stack.push_back({ nd.right, depth + 1 });
+        }
+    }
+
+    /* Enforce exact Kraft sum == 32768 after clamping to 15 bits */
+    uint32_t kraft = 0;
+    for (size_t s = 0; s < XHUFF_NUM_SYMS; s++)
+        if (lens[s] > 0) kraft += (1u << (XHUFF_MAX_BITS - lens[s]));
+
+    while (kraft > (1u << XHUFF_MAX_BITS)) {
+        /* Increase length of a symbol with lens[s] < 15 (deepest / lowest freq first) */
+        int best = -1;
+        for (int s = 0; s < (int)XHUFF_NUM_SYMS; s++) {
+            if (lens[s] > 0 && lens[s] < XHUFF_MAX_BITS) {
+                if (best < 0 || lens[s] > lens[best] || (lens[s] == lens[best] && freq[s] < freq[best]))
+                    best = s;
+            }
+        }
+        if (best < 0) return false;
+        kraft -= (1u << (XHUFF_MAX_BITS - lens[best]));
+        lens[best]++;
+        kraft += (1u << (XHUFF_MAX_BITS - lens[best]));
+    }
+    while (kraft < (1u << XHUFF_MAX_BITS)) {
+        uint32_t deficit = (1u << XHUFF_MAX_BITS) - kraft;
+        int best = -1;
+        for (int s = 0; s < (int)XHUFF_NUM_SYMS; s++) {
+            if (lens[s] > 1) {
+                uint32_t gain = (1u << (XHUFF_MAX_BITS - lens[s]));
+                if (gain <= deficit) {
+                    if (best < 0 || freq[s] > freq[best]) best = s;
+                }
+            }
+        }
+        if (best < 0) return false;
+        kraft += (1u << (XHUFF_MAX_BITS - lens[best]));
+        lens[best]--;
+    }
+    return kraft == (1u << XHUFF_MAX_BITS);
+}
+
+void build_canonical_codes(const uint8_t lens[XHUFF_NUM_SYMS], uint16_t codes[XHUFF_NUM_SYMS])
+{
+    memset(codes, 0, sizeof(uint16_t) * XHUFF_NUM_SYMS);
+    uint32_t count[XHUFF_MAX_BITS + 1] = {};
+    for (size_t s = 0; s < XHUFF_NUM_SYMS; s++)
+        if (lens[s] > 0 && lens[s] <= XHUFF_MAX_BITS) count[lens[s]]++;
+    uint32_t next_code[XHUFF_MAX_BITS + 1] = {};
+    uint32_t code = 0;
+    for (int bits = 1; bits <= XHUFF_MAX_BITS; bits++) {
+        code = (code + count[bits - 1]) << 1;
+        next_code[bits] = code;
+    }
+    for (size_t s = 0; s < XHUFF_NUM_SYMS; s++) {
+        if (lens[s] > 0) codes[s] = (uint16_t)next_code[lens[s]]++;
+    }
+}
+
+bool xhuff_compress_chunk(const uint8_t *in, size_t chunk_len, uint32_t level, std::vector<uint8_t> &out)
+{
+    struct Token {
+        uint16_t sym;
+        uint16_t dist_extra;
+        uint8_t  dist_bits;
+        uint32_t len_m3;
+    };
+    std::vector<Token> tokens;
+    tokens.reserve(chunk_len + 1);
+    uint32_t freq[XHUFF_NUM_SYMS] = {};
+
+    if (chunk_len > 0) {
+        constexpr size_t HASH_SIZE = 8192;
+        std::vector<int32_t> head(HASH_SIZE, -1);
+        std::vector<int32_t> prev(chunk_len, -1);
+        int max_chain = level ? 16 : 4;
+
+        size_t pos = 0;
+        while (pos < chunk_len) {
+            size_t best_len = 0;
+            size_t best_dist = 0;
+            if (chunk_len - pos >= 3) {
+                uint32_t h = lz77_hash3(in + pos);
+                int32_t cand = head[h];
+                prev[pos] = cand;
+                head[h] = (int32_t)pos;
+                int steps = 0;
+                while (cand >= 0 && steps < max_chain) {
+                    size_t dist = pos - (size_t)cand;
+                    if (dist == 0 || dist > 65535u) break;
+                    const uint8_t *a = in + cand;
+                    const uint8_t *b = in + pos;
+                    size_t max_l = std::min<size_t>(chunk_len - pos, 65535u);
+                    if (a[0] == b[0] && a[1] == b[1] && a[2] == b[2]) {
+                        size_t l = 3;
+                        while (l < max_l && a[l] == b[l]) l++;
+                        /* Reserve symbol 256 (dist=1, len=3) exclusively for EOF */
+                        if (!(dist == 1 && l == 3) && l > best_len) {
+                            best_len = l;
+                            best_dist = dist;
+                            if (best_len >= 272) break;
+                        }
+                    }
+                    cand = prev[(size_t)cand];
+                    steps++;
+                }
+            }
+            if (best_len >= 3) {
+                uint8_t dbits = 0;
+                size_t d = best_dist;
+                while (d > 1) { d >>= 1; dbits++; }
+                uint16_t dextra = (uint16_t)(best_dist - ((size_t)1u << dbits));
+                uint32_t lm3 = (uint32_t)(best_len - 3);
+                uint16_t lnib = (lm3 < 15) ? (uint16_t)lm3 : 15u;
+                uint16_t sym = (uint16_t)(256u + ((uint16_t)dbits << 4) + lnib);
+                tokens.push_back({ sym, dextra, dbits, lm3 });
+                freq[sym]++;
+                for (size_t k = 1; k < best_len; k++) {
+                    size_t p2 = pos + k;
+                    if (chunk_len - p2 >= 3) {
+                        uint32_t h2 = lz77_hash3(in + p2);
+                        prev[p2] = head[h2];
+                        head[h2] = (int32_t)p2;
+                    }
+                }
+                pos += best_len;
+            } else {
+                uint16_t sym = in[pos];
+                tokens.push_back({ sym, 0, 0, 0 });
+                freq[sym]++;
+                pos++;
+            }
+        }
+    }
+    /* End-of-chunk / EOF symbol 256 */
+    tokens.push_back({ 256, 0, 0, 0 });
+    freq[256]++;
+
+    uint8_t lens[XHUFF_NUM_SYMS];
+    uint16_t codes[XHUFF_NUM_SYMS];
+    if (!build_huffman_lengths(freq, lens)) return false;
+    build_canonical_codes(lens, codes);
+
+    /* Emit 256-byte code length table */
+    for (size_t i = 0; i < 256; i++)
+        out.push_back((uint8_t)((lens[2 * i] & 0x0Fu) | ((lens[2 * i + 1] & 0x0Fu) << 4)));
+
+    /* Reserve two 16-bit prefetch words (invariant: bits_d + bits_e == 16) */
+    size_t pos0 = out.size();
+    wr_le16(out, 0);
+    size_t pos1 = out.size();
+    wr_le16(out, 0);
+    uint64_t bitbuf = 0;
+    int bits = 0;
+
+    auto emit_bits = [&](uint32_t val, int n) {
+        if (n <= 0) return;
+        bitbuf = (bitbuf << n) | (uint64_t)(val & ((1u << n) - 1u));
+        bits += n;
+        if (bits >= 16) {
+            uint16_t w = (uint16_t)(bitbuf >> (bits - 16));
+            bits -= 16;
+            bitbuf &= (1ull << bits) - 1ull;
+            patch_le16(out, pos0, w);
+            pos0 = pos1;
+            pos1 = out.size();
+            wr_le16(out, 0);
+        }
+    };
+
+    for (const Token &t : tokens) {
+        emit_bits(codes[t.sym], lens[t.sym]);
+        if (t.sym > 256) {
+            uint32_t lnib = (t.sym - 256) & 0x0Fu;
+            if (lnib == 15) {
+                uint32_t rem = t.len_m3 - 15;
+                if (rem < 255) {
+                    out.push_back((uint8_t)rem);
+                } else if (t.len_m3 <= 65535u) {
+                    out.push_back(255);
+                    wr_le16(out, (uint16_t)t.len_m3);
+                } else {
+                    out.push_back(255);
+                    wr_le16(out, 0);
+                    wr_le32(out, t.len_m3);
+                }
+            }
+            if (t.dist_bits > 0) emit_bits(t.dist_extra, t.dist_bits);
+        }
+    }
+
+    /* Flush remaining bits into pos0 (pos1 stays 0) */
+    uint16_t tail = bits > 0 ? (uint16_t)(bitbuf << (16 - bits)) : 0;
+    patch_le16(out, pos0, tail);
+    patch_le16(out, pos1, 0);
+    return true;
+}
+
+bool xhuff_compress_raw(const uint8_t *in, size_t in_size, uint32_t level, std::vector<uint8_t> &out)
+{
+    out.clear();
+    if (in_size == 0)
+        return xhuff_compress_chunk(nullptr, 0, level, out);
+    size_t pos = 0;
+    while (pos < in_size) {
+        size_t chunk = std::min<size_t>(in_size - pos, XHUFF_CHUNK_SIZE);
+        if (!xhuff_compress_chunk(in + pos, chunk, level, out)) return false;
+        pos += chunk;
+    }
+    return true;
+}
+
+bool xhuff_decompress_raw(const uint8_t *in, size_t in_size, size_t max_out, std::vector<uint8_t> &out, DWORD *err)
+{
+    out.clear();
+    if (in_size < 260) { *err = COMP_ERR_BAD_BUFFER; return false; }
+
+    std::vector<uint16_t> lut(1u << XHUFF_MAX_BITS);
+    size_t pos = 0;
+
+    while (pos < in_size) {
+        if (in_size - pos < 260) { *err = COMP_ERR_BAD_BUFFER; return false; }
+        uint8_t lens[XHUFF_NUM_SYMS];
+        uint32_t kraft = 0;
+        for (size_t i = 0; i < 256; i++) {
+            uint8_t b = in[pos + i];
+            lens[2 * i]     = b & 0x0Fu;
+            lens[2 * i + 1] = (uint8_t)(b >> 4);
+            if (lens[2 * i])     kraft += (1u << (XHUFF_MAX_BITS - lens[2 * i]));
+            if (lens[2 * i + 1]) kraft += (1u << (XHUFF_MAX_BITS - lens[2 * i + 1]));
+        }
+        pos += 256;
+        if (kraft != (1u << XHUFF_MAX_BITS)) { *err = COMP_ERR_BAD_BUFFER; return false; }
+
+        uint16_t codes[XHUFF_NUM_SYMS];
+        build_canonical_codes(lens, codes);
+        for (size_t s = 0; s < XHUFF_NUM_SYMS; s++) {
+            if (lens[s] == 0) continue;
+            uint32_t span = 1u << (XHUFF_MAX_BITS - lens[s]);
+            uint32_t base_idx = (uint32_t)codes[s] << (XHUFF_MAX_BITS - lens[s]);
+            if (base_idx + span > lut.size()) { *err = COMP_ERR_BAD_BUFFER; return false; }
+            for (uint32_t j = 0; j < span; j++)
+                lut[base_idx + j] = (uint16_t)s;
+        }
+
+        uint16_t w0 = rd_le16(in + pos); pos += 2;
+        uint16_t w1 = rd_le16(in + pos); pos += 2;
+        uint32_t bitbuf = ((uint32_t)w0 << 16) | (uint32_t)w1;
+        int bits = 16;
+
+        auto consume_bits = [&](int n, uint32_t *val) -> bool {
+            if (n == 0) { if (val) *val = 0; return true; }
+            if (val) *val = bitbuf >> (32 - n);
+            bitbuf <<= n;
+            bits -= n;
+            if (bits <= 0) {
+                if (in_size - pos < 2) return false;
+                uint16_t w = rd_le16(in + pos);
+                pos += 2;
+                bitbuf |= (uint32_t)w << (-bits);
+                bits += 16;
+            }
+            return true;
+        };
+
+        size_t chunk_start = out.size();
+        bool saw_eof = false;
+        while (true) {
+            uint16_t sym = lut[bitbuf >> (32 - XHUFF_MAX_BITS)];
+            int clen = lens[sym];
+            if (clen == 0 || clen > XHUFF_MAX_BITS) { *err = COMP_ERR_BAD_BUFFER; return false; }
+            if (!consume_bits(clen, nullptr)) { *err = COMP_ERR_BAD_BUFFER; return false; }
+
+            if (sym < 256) {
+                if (out.size() >= max_out || out.size() - chunk_start >= XHUFF_CHUNK_SIZE) {
+                    *err = (out.size() >= max_out) ? COMP_ERR_NOT_ENOUGH_MEMORY : COMP_ERR_BAD_BUFFER;
+                    return false;
+                }
+                out.push_back((uint8_t)sym);
+            } else if (sym == 256) {
+                saw_eof = true;
+                break;
+            } else {
+                uint32_t sym_idx = (uint32_t)(sym - 256);
+                int dbits = (int)(sym_idx >> 4);
+                size_t len_m3 = (size_t)(sym_idx & 0x0Fu);
+                if (len_m3 == 15) {
+                    if (pos >= in_size) { *err = COMP_ERR_BAD_BUFFER; return false; }
+                    uint8_t b = in[pos++];
+                    if (b == 255) {
+                        if (in_size - pos < 2) { *err = COMP_ERR_BAD_BUFFER; return false; }
+                        uint32_t ext = rd_le16(in + pos);
+                        pos += 2;
+                        if (ext == 0) {
+                            if (in_size - pos < 4) { *err = COMP_ERR_BAD_BUFFER; return false; }
+                            ext = rd_le32(in + pos);
+                            pos += 4;
+                        }
+                        if (ext < 15) { *err = COMP_ERR_BAD_BUFFER; return false; }
+                        len_m3 = (size_t)ext;
+                    } else {
+                        len_m3 = (size_t)b + 15;
+                    }
+                }
+                uint32_t dextra = 0;
+                if (!consume_bits(dbits, &dextra)) { *err = COMP_ERR_BAD_BUFFER; return false; }
+                size_t dist = ((size_t)1u << dbits) + (size_t)dextra;
+                if (max_out < 3 || len_m3 > max_out - 3) { *err = COMP_ERR_BAD_BUFFER; return false; }
+                size_t len = len_m3 + 3;
+                if (dist == 0 || dist > out.size() - chunk_start) { *err = COMP_ERR_BAD_BUFFER; return false; }
+                if (len > max_out - out.size()) { *err = COMP_ERR_NOT_ENOUGH_MEMORY; return false; }
+                if (len > XHUFF_CHUNK_SIZE - (out.size() - chunk_start)) { *err = COMP_ERR_BAD_BUFFER; return false; }
+                size_t old_sz = out.size();
+                out.resize(old_sz + len);
+                uint8_t *base = out.data();
+                for (size_t k = 0; k < len; k++)
+                    base[old_sz + k] = base[old_sz + k - dist];
+            }
+        }
+        if (!saw_eof) { *err = COMP_ERR_BAD_BUFFER; return false; }
+        /* Non-final chunk must be a full 64 KiB chunk */
+        if (pos < in_size && out.size() - chunk_start != XHUFF_CHUNK_SIZE) {
+            *err = COMP_ERR_BAD_BUFFER;
+            return false;
+        }
+    }
+    return true;
+}
+
+/* ---- Raw / Buffer Mode dispatch + Handle Table ---- */
+
+bool compress_raw_algo(DWORD algo, const uint8_t *in, size_t in_size, uint32_t level, std::vector<uint8_t> &out)
+{
+    switch (algo) {
+    case COMP_ALG_MSZIP:       return mszip_compress_raw(in, in_size, level, out);
+    case COMP_ALG_XPRESS:      return xpress_compress_raw(in, in_size, level, out);
+    case COMP_ALG_XPRESS_HUFF: return xhuff_compress_raw(in, in_size, level, out);
+    default:                   return false;
+    }
+}
+
+bool decompress_raw_algo(DWORD algo, const uint8_t *in, size_t in_size, size_t max_out, std::vector<uint8_t> &out, DWORD *err)
+{
+    switch (algo) {
+    case COMP_ALG_MSZIP:       return mszip_decompress_raw(in, in_size, max_out, out, err);
+    case COMP_ALG_XPRESS:      return xpress_decompress_raw(in, in_size, max_out, out, err);
+    case COMP_ALG_XPRESS_HUFF: return xhuff_decompress_raw(in, in_size, max_out, out, err);
+    default:                   *err = COMP_ERR_NOT_SUPPORTED; return false;
+    }
+}
+
+bool compress_buffer_mode(DWORD algo, uint32_t block_size, uint32_t level, const uint8_t *in, size_t in_size, std::vector<uint8_t> &out)
+{
+    out.clear();
+    uint32_t eff_bs = block_size ? block_size : (algo == COMP_ALG_MSZIP ? MSZIP_BLOCK_SIZE : XPRESS_DEFAULT_BLOCK_SIZE);
+    uint32_t nblocks = in_size ? (uint32_t)((in_size + eff_bs - 1) / eff_bs) : 0;
+
+    out.insert(out.end(), COMP_BUFMODE_MAGIC, COMP_BUFMODE_MAGIC + 4);
+    out.push_back((uint8_t)COMP_BUFMODE_HDR_SIZE);
+    out.push_back(1);
+    out.push_back((uint8_t)algo);
+    out.push_back(0);
+    wr_le64(out, (uint64_t)in_size);
+    wr_le32(out, eff_bs);
+    wr_le32(out, nblocks);
+
+    std::vector<uint8_t> blk;
+    size_t pos = 0;
+    for (uint32_t b = 0; b < nblocks; b++) {
+        size_t chunk = std::min<size_t>(in_size - pos, eff_bs);
+        if (!compress_raw_algo(algo, in + pos, chunk, level, blk)) return false;
+        if (blk.size() > UINT32_MAX) return false;
+        wr_le32(out, (uint32_t)chunk);
+        wr_le32(out, (uint32_t)blk.size());
+        if (!blk.empty()) {
+            size_t base = out.size();
+            out.resize(base + blk.size());
+            memcpy(out.data() + base, blk.data(), blk.size());
+        }
+        pos += chunk;
+    }
+    return true;
+}
+
+bool decompress_buffer_mode(DWORD algo, const uint8_t *in, size_t in_size, size_t max_out, std::vector<uint8_t> &out, DWORD *err)
+{
+    out.clear();
+    if (in_size < COMP_BUFMODE_HDR_SIZE ||
+        memcmp(in, COMP_BUFMODE_MAGIC, 4) != 0 ||
+        in[4] != COMP_BUFMODE_HDR_SIZE || in[5] != 1 || in[6] != (uint8_t)algo || in[7] != 0) {
+        *err = COMP_ERR_BAD_BUFFER;
+        return false;
+    }
+    uint64_t total_uncomp = rd_le64(in + 8);
+    uint32_t block_size   = rd_le32(in + 16);
+    uint32_t nblocks      = rd_le32(in + 20);
+
+    if (total_uncomp > (uint64_t)max_out) {
+        *err = COMP_ERR_NOT_ENOUGH_MEMORY;
+        return false;
+    }
+    if (total_uncomp == 0) {
+        if (nblocks != 0 || in_size != COMP_BUFMODE_HDR_SIZE) {
+            *err = COMP_ERR_BAD_BUFFER;
+            return false;
+        }
+        return true;
+    }
+    if (block_size == 0 || nblocks == 0 || (uint64_t)nblocks > total_uncomp) {
+        *err = COMP_ERR_BAD_BUFFER;
+        return false;
+    }
+
+    size_t pos = COMP_BUFMODE_HDR_SIZE;
+    out.reserve((size_t)total_uncomp);
+    std::vector<uint8_t> blk;
+    for (uint32_t b = 0; b < nblocks; b++) {
+        if (in_size - pos < 8) { *err = COMP_ERR_BAD_BUFFER; return false; }
+        uint32_t ulen = rd_le32(in + pos);
+        uint32_t clen = rd_le32(in + pos + 4);
+        pos += 8;
+        if (ulen == 0 || ulen > block_size || clen == 0 || (size_t)clen > in_size - pos) {
+            *err = COMP_ERR_BAD_BUFFER;
+            return false;
+        }
+        if ((uint64_t)ulen > total_uncomp - (uint64_t)out.size()) {
+            *err = COMP_ERR_BAD_BUFFER;
+            return false;
+        }
+        DWORD sub_err = COMP_ERR_BAD_BUFFER;
+        if (!decompress_raw_algo(algo, in + pos, clen, ulen, blk, &sub_err) || blk.size() != ulen) {
+            *err = (sub_err == COMP_ERR_NOT_ENOUGH_MEMORY) ? COMP_ERR_NOT_ENOUGH_MEMORY : COMP_ERR_BAD_BUFFER;
+            return false;
+        }
+        size_t old_sz = out.size();
+        out.resize(old_sz + ulen);
+        memcpy(out.data() + old_sz, blk.data(), ulen);
+        pos += clen;
+    }
+    if (pos != in_size || (uint64_t)out.size() != total_uncomp) {
+        *err = COMP_ERR_BAD_BUFFER;
+        return false;
+    }
+    return true;
+}
+
+struct CompObj {
+    bool is_compressor = false;
+    DWORD algo = 0;
+    bool raw = false;
+    pthread_mutex_t cfg_lock = PTHREAD_MUTEX_INITIALIZER;
+    uint32_t block_size = 0;
+    uint32_t level = 0;
+    PFN_COMPRESS_ALLOCATE_ alloc_fn = nullptr;
+    PFN_COMPRESS_FREE_     free_fn  = nullptr;
+    void                  *alloc_ctx = nullptr;
+    void                  *scratch = nullptr; /* owned via alloc_fn/free_fn, freed strictly unlocked */
+
+    ~CompObj() {
+        if (scratch && free_fn) {
+            free_fn(alloc_ctx, scratch);
+            scratch = nullptr;
+        }
+        pthread_mutex_destroy(&cfg_lock);
+    }
+};
+
+struct CustomScratchGuard {
+    PFN_COMPRESS_FREE_ free_fn = nullptr;
+    void *ctx = nullptr;
+    void *ptr = nullptr;
+    ~CustomScratchGuard() {
+        if (ptr && free_fn) free_fn(ctx, ptr);
+    }
+};
+
+pthread_mutex_t comp_table_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<uintptr_t, std::shared_ptr<CompObj>> comp_table;
+uint64_t comp_next_id = 1;
+
+std::shared_ptr<CompObj> lookup_comp_obj(void *h, bool want_compressor)
+{
+    if (!h) return nullptr;
+    pthread_mutex_lock(&comp_table_lock);
+    auto it = comp_table.find((uintptr_t)h);
+    std::shared_ptr<CompObj> obj;
+    if (it != comp_table.end() && it->second->is_compressor == want_compressor)
+        obj = it->second;
+    pthread_mutex_unlock(&comp_table_lock);
+    return obj;
+}
+
+BOOL create_comp_obj(DWORD algorithm, COMPRESS_ALLOCATION_ROUTINES_ *routines, void **out_handle, bool is_compressor)
+{
+    if (!out_handle) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
+    *out_handle = nullptr;
+
+    if (algorithm & ~(0xFFu | COMP_RAW_FLAG)) {
+        tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    bool raw = (algorithm & COMP_RAW_FLAG) != 0;
+    DWORD base_algo = algorithm & 0xFFu;
+    if (base_algo == COMP_ALG_INVALID || base_algo > COMP_ALG_LZMS) {
+        tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (base_algo == COMP_ALG_NULL || base_algo == COMP_ALG_LZMS) {
+        tt_set_last_error(COMP_ERR_NOT_SUPPORTED);
+        return FALSE;
+    }
+
+    PFN_COMPRESS_ALLOCATE_ afn = nullptr;
+    PFN_COMPRESS_FREE_ ffn = nullptr;
+    void *actx = nullptr;
+    if (routines) {
+        if (!routines->Allocate || !routines->Free) {
+            tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        afn = routines->Allocate;
+        ffn = routines->Free;
+        actx = routines->UserContext;
+    }
+
+    /* Invoke custom guest allocator strictly UNLOCKED */
+    void *scratch = nullptr;
+    if (afn) {
+        scratch = afn(actx, 4096);
+        if (!scratch) {
+            tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+    }
+
+    auto obj = std::make_shared<CompObj>();
+    obj->is_compressor = is_compressor;
+    obj->algo = base_algo;
+    obj->raw = raw;
+    obj->block_size = (base_algo == COMP_ALG_MSZIP) ? MSZIP_BLOCK_SIZE : XPRESS_DEFAULT_BLOCK_SIZE;
+    obj->level = 0;
+    obj->alloc_fn = afn;
+    obj->free_fn = ffn;
+    obj->alloc_ctx = actx;
+    obj->scratch = scratch;
+
+    pthread_mutex_lock(&comp_table_lock);
+    uintptr_t hval = 0;
+    for (;;) {
+        uint64_t id = comp_next_id++;
+        if (id == 0) id = comp_next_id++;
+        uintptr_t cand = (uintptr_t)((id << 4) | (is_compressor ? 0xCu : 0xDu));
+        if (cand != 0 && comp_table.find(cand) == comp_table.end()) {
+            hval = cand;
+            comp_table.emplace(hval, std::move(obj));
+            break;
+        }
+    }
+    pthread_mutex_unlock(&comp_table_lock);
+
+    *out_handle = (void *)hval;
+    return TRUE;
+}
+
+BOOL close_comp_obj(void *h, bool is_compressor)
+{
+    if (!h) { tt_set_last_error(COMP_ERR_INVALID_HANDLE); return FALSE; }
+    std::shared_ptr<CompObj> doomed;
+    pthread_mutex_lock(&comp_table_lock);
+    auto it = comp_table.find((uintptr_t)h);
+    if (it != comp_table.end() && it->second->is_compressor == is_compressor) {
+        doomed = std::move(it->second);
+        comp_table.erase(it);
+    }
+    pthread_mutex_unlock(&comp_table_lock);
+    if (!doomed) { tt_set_last_error(COMP_ERR_INVALID_HANDLE); return FALSE; }
+    /* doomed drops here strictly UNLOCKED -> guest Free callback runs unlocked */
+    doomed.reset();
+    return TRUE;
+}
+
+} // namespace
+
+static WINAPI BOOL tt_CreateCompressor(DWORD Algorithm, COMPRESS_ALLOCATION_ROUTINES_ *AllocationRoutines, void **CompressorHandle)
+{
+    return create_comp_obj(Algorithm, AllocationRoutines, CompressorHandle, true);
+}
+
+static WINAPI BOOL tt_SetCompressorInformation(void *CompressorHandle, int CompressInformationClass, const void *CompressInformation, SIZE_T CompressInformationSize)
+{
+    auto obj = lookup_comp_obj(CompressorHandle, true);
+    if (!obj) { tt_set_last_error(COMP_ERR_INVALID_HANDLE); return FALSE; }
+    if (!CompressInformation || CompressInformationSize != sizeof(DWORD)) {
+        tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    DWORD val = 0;
+    memcpy(&val, CompressInformation, sizeof(DWORD));
+    switch (CompressInformationClass) {
+    case COMP_INFO_BLOCK_SIZE:
+        if (obj->raw) { tt_set_last_error(COMP_ERR_NOT_SUPPORTED); return FALSE; }
+        if (obj->algo == COMP_ALG_MSZIP) {
+            if (val != MSZIP_BLOCK_SIZE) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
+        } else {
+            if (val < 4096 || val > (16u * 1024u * 1024u)) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
+        }
+        pthread_mutex_lock(&obj->cfg_lock);
+        obj->block_size = val;
+        pthread_mutex_unlock(&obj->cfg_lock);
+        return TRUE;
+    case COMP_INFO_LEVEL:
+        if (val > 1) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
+        pthread_mutex_lock(&obj->cfg_lock);
+        obj->level = val;
+        pthread_mutex_unlock(&obj->cfg_lock);
+        return TRUE;
+    default:
+        tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+}
+
+static WINAPI BOOL tt_QueryCompressorInformation(void *CompressorHandle, int CompressInformationClass, void *CompressInformation, SIZE_T CompressInformationSize)
+{
+    auto obj = lookup_comp_obj(CompressorHandle, true);
+    if (!obj) { tt_set_last_error(COMP_ERR_INVALID_HANDLE); return FALSE; }
+    if (!CompressInformation || CompressInformationSize != sizeof(DWORD)) {
+        tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    DWORD val = 0;
+    switch (CompressInformationClass) {
+    case COMP_INFO_BLOCK_SIZE:
+        pthread_mutex_lock(&obj->cfg_lock);
+        val = obj->block_size;
+        pthread_mutex_unlock(&obj->cfg_lock);
+        memcpy(CompressInformation, &val, sizeof(DWORD));
+        return TRUE;
+    case COMP_INFO_LEVEL:
+        pthread_mutex_lock(&obj->cfg_lock);
+        val = obj->level;
+        pthread_mutex_unlock(&obj->cfg_lock);
+        memcpy(CompressInformation, &val, sizeof(DWORD));
+        return TRUE;
+    default:
+        tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+}
+
+static WINAPI BOOL tt_Compress(void *CompressorHandle, const void *UncompressedData, SIZE_T UncompressedDataSize,
+                               void *CompressedBuffer, SIZE_T CompressedBufferSize, SIZE_T *CompressedDataSize)
+{
+    auto obj = lookup_comp_obj(CompressorHandle, true);
+    if (!obj) { tt_set_last_error(COMP_ERR_INVALID_HANDLE); return FALSE; }
+    if (!CompressedDataSize) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
+    if (UncompressedDataSize > 0 && !UncompressedData) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
+    if (CompressedBufferSize > 0 && !CompressedBuffer) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
+    if (UncompressedDataSize > COMP_MAX_IO_SIZE) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
+
+    /* Optional guest working-buffer allocation strictly UNLOCKED */
+    CustomScratchGuard work;
+    if (obj->alloc_fn) {
+        work.free_fn = obj->free_fn;
+        work.ctx = obj->alloc_ctx;
+        work.ptr = obj->alloc_fn(obj->alloc_ctx, 1024);
+        if (!work.ptr) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
+    }
+
+    pthread_mutex_lock(&obj->cfg_lock);
+    uint32_t block_size = obj->block_size;
+    uint32_t level = obj->level;
+    pthread_mutex_unlock(&obj->cfg_lock);
+
+    std::vector<uint8_t> out;
+    bool ok = obj->raw
+        ? compress_raw_algo(obj->algo, (const uint8_t *)UncompressedData, (size_t)UncompressedDataSize, level, out)
+        : compress_buffer_mode(obj->algo, block_size, level, (const uint8_t *)UncompressedData, (size_t)UncompressedDataSize, out);
+    if (!ok) {
+        tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+
+    *CompressedDataSize = (SIZE_T)out.size();
+    if (!CompressedBuffer || CompressedBufferSize < (SIZE_T)out.size()) {
+        tt_set_last_error(COMP_ERR_INSUFFICIENT_BUF);
+        return FALSE;
+    }
+    if (!out.empty()) memcpy(CompressedBuffer, out.data(), out.size());
+    return TRUE;
+}
+
+static WINAPI BOOL tt_ResetCompressor(void *CompressorHandle)
+{
+    auto obj = lookup_comp_obj(CompressorHandle, true);
+    if (!obj) { tt_set_last_error(COMP_ERR_INVALID_HANDLE); return FALSE; }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_CloseCompressor(void *CompressorHandle)
+{
+    return close_comp_obj(CompressorHandle, true);
+}
+
+static WINAPI BOOL tt_CreateDecompressor(DWORD Algorithm, COMPRESS_ALLOCATION_ROUTINES_ *AllocationRoutines, void **DecompressorHandle)
+{
+    return create_comp_obj(Algorithm, AllocationRoutines, DecompressorHandle, false);
+}
+
+static WINAPI BOOL tt_SetDecompressorInformation(void *DecompressorHandle, int CompressInformationClass, const void *CompressInformation, SIZE_T CompressInformationSize)
+{
+    auto obj = lookup_comp_obj(DecompressorHandle, false);
+    if (!obj) { tt_set_last_error(COMP_ERR_INVALID_HANDLE); return FALSE; }
+    if (!CompressInformation || CompressInformationSize != sizeof(DWORD)) {
+        tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    DWORD val = 0;
+    memcpy(&val, CompressInformation, sizeof(DWORD));
+    switch (CompressInformationClass) {
+    case COMP_INFO_BLOCK_SIZE:
+        if (obj->raw) { tt_set_last_error(COMP_ERR_NOT_SUPPORTED); return FALSE; }
+        if (obj->algo == COMP_ALG_MSZIP) {
+            if (val != MSZIP_BLOCK_SIZE) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
+        } else {
+            if (val < 4096 || val > (16u * 1024u * 1024u)) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
+        }
+        pthread_mutex_lock(&obj->cfg_lock);
+        obj->block_size = val;
+        pthread_mutex_unlock(&obj->cfg_lock);
+        return TRUE;
+    case COMP_INFO_LEVEL:
+        tt_set_last_error(COMP_ERR_NOT_SUPPORTED);
+        return FALSE;
+    default:
+        tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+}
+
+static WINAPI BOOL tt_QueryDecompressorInformation(void *DecompressorHandle, int CompressInformationClass, void *CompressInformation, SIZE_T CompressInformationSize)
+{
+    auto obj = lookup_comp_obj(DecompressorHandle, false);
+    if (!obj) { tt_set_last_error(COMP_ERR_INVALID_HANDLE); return FALSE; }
+    if (!CompressInformation || CompressInformationSize != sizeof(DWORD)) {
+        tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    switch (CompressInformationClass) {
+    case COMP_INFO_BLOCK_SIZE: {
+        pthread_mutex_lock(&obj->cfg_lock);
+        DWORD val = obj->block_size;
+        pthread_mutex_unlock(&obj->cfg_lock);
+        memcpy(CompressInformation, &val, sizeof(DWORD));
+        return TRUE;
+    }
+    case COMP_INFO_LEVEL:
+        tt_set_last_error(COMP_ERR_NOT_SUPPORTED);
+        return FALSE;
+    default:
+        tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+}
+
+static WINAPI BOOL tt_Decompress(void *DecompressorHandle, const void *CompressedData, SIZE_T CompressedDataSize,
+                                 void *UncompressedBuffer, SIZE_T UncompressedBufferSize, SIZE_T *UncompressedDataSize)
+{
+    auto obj = lookup_comp_obj(DecompressorHandle, false);
+    if (!obj) { tt_set_last_error(COMP_ERR_INVALID_HANDLE); return FALSE; }
+    if (!UncompressedDataSize) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
+    if (CompressedDataSize > 0 && !CompressedData) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
+    if (UncompressedBufferSize > 0 && !UncompressedBuffer) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
+    if (CompressedDataSize == 0) { tt_set_last_error(COMP_ERR_BAD_BUFFER); return FALSE; }
+    if (CompressedDataSize > COMP_MAX_IO_SIZE) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
+
+    /* Optional guest working-buffer allocation strictly UNLOCKED */
+    CustomScratchGuard work;
+    if (obj->alloc_fn) {
+        work.free_fn = obj->free_fn;
+        work.ctx = obj->alloc_ctx;
+        work.ptr = obj->alloc_fn(obj->alloc_ctx, 1024);
+        if (!work.ptr) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
+    }
+
+    std::vector<uint8_t> out;
+    DWORD err = COMP_ERR_BAD_BUFFER;
+    bool ok = obj->raw
+        ? decompress_raw_algo(obj->algo, (const uint8_t *)CompressedData, (size_t)CompressedDataSize, COMP_MAX_IO_SIZE, out, &err)
+        : decompress_buffer_mode(obj->algo, (const uint8_t *)CompressedData, (size_t)CompressedDataSize, COMP_MAX_IO_SIZE, out, &err);
+    if (!ok) {
+        tt_set_last_error(err);
+        return FALSE;
+    }
+
+    *UncompressedDataSize = (SIZE_T)out.size();
+    if (!UncompressedBuffer || UncompressedBufferSize < (SIZE_T)out.size()) {
+        tt_set_last_error(COMP_ERR_INSUFFICIENT_BUF);
+        return FALSE;
+    }
+    if (!out.empty()) memcpy(UncompressedBuffer, out.data(), out.size());
+    return TRUE;
+}
+
+static WINAPI BOOL tt_ResetDecompressor(void *DecompressorHandle)
+{
+    auto obj = lookup_comp_obj(DecompressorHandle, false);
+    if (!obj) { tt_set_last_error(COMP_ERR_INVALID_HANDLE); return FALSE; }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_CloseDecompressor(void *DecompressorHandle)
+{
+    return close_comp_obj(DecompressorHandle, false);
+}
+
 TT_EXPORTS("cabinet", cabinet,
     TT_X(FDICreate), TT_X(FDIDestroy), TT_X(FDIIsCabinet), TT_X(FDICopy), TT_X(FDITruncateCabinet),
-    { "DllGetVersion", (void *)tt_DllGetVersion_cabinet })
+    { "DllGetVersion", (void *)tt_DllGetVersion_cabinet },
+    TT_X(CreateCompressor),
+    TT_X(SetCompressorInformation),   { "#31", (void *)tt_SetCompressorInformation },
+    TT_X(QueryCompressorInformation), { "#32", (void *)tt_QueryCompressorInformation },
+    TT_X(Compress),
+    TT_X(ResetCompressor),            { "#34", (void *)tt_ResetCompressor },
+    TT_X(CloseCompressor),
+    TT_X(CreateDecompressor),
+    TT_X(SetDecompressorInformation),   { "#41", (void *)tt_SetDecompressorInformation },
+    TT_X(QueryDecompressorInformation), { "#42", (void *)tt_QueryDecompressorInformation },
+    TT_X(Decompress),
+    TT_X(ResetDecompressor),            { "#44", (void *)tt_ResetDecompressor },
+    TT_X(CloseDecompressor))
