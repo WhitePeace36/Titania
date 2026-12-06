@@ -852,6 +852,9 @@ static void test_audit_m5_shell_misc(void)
 static int shcn_count;
 static LONG shcn_last_ev;
 static void *shcn_last_item1, *shcn_last_item2;
+static int shcn_flat_hits, shcn_rec_hits, shcn_other_hits, shcn_bad_hits;
+static WCHAR shcn_flat_path[MAX_PATH], shcn_rec_path[MAX_PATH];
+static int shcn_burst_seen, shcn_burst_bad;
 static LRESULT CALLBACK shcn_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (m == WM_APP + 77) {
@@ -864,6 +867,31 @@ static LRESULT CALLBACK shcn_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         } else {
             shcn_last_item1 = shcn_last_item2 = NULL;
         }
+        return 0;
+    }
+    if (m == WM_APP + 78 || m == WM_APP + 79 || m == WM_APP + 80 || m == WM_APP + 81) {
+        WCHAR p[MAX_PATH] = { 0 };
+        if (w) {
+            LPCITEMIDLIST *items = (LPCITEMIDLIST *)w;
+            if (items[0]) SHGetPathFromIDListW(items[0], p);
+        }
+        if (m == WM_APP + 78) { shcn_flat_hits++; wcscpy(shcn_flat_path, p); }
+        else if (m == WM_APP + 79) { shcn_rec_hits++; wcscpy(shcn_rec_path, p); }
+        else if (m == WM_APP + 80) { shcn_other_hits++; }
+        else if (m == WM_APP + 81) { shcn_bad_hits++; }
+        return 0;
+    }
+    if (m == WM_APP + 82) {
+        WCHAR p[MAX_PATH] = { 0 };
+        if (w) {
+            LPCITEMIDLIST *items = (LPCITEMIDLIST *)w;
+            if (items[0] && SHGetPathFromIDListW(items[0], p)) {
+                WCHAR expect[64];
+                swprintf(expect, 64, L"burst_%04d.tmp", shcn_burst_seen);
+                if (!wcsstr(p, expect)) shcn_burst_bad++;
+            } else shcn_burst_bad++;
+        } else shcn_burst_bad++;
+        shcn_burst_seen++;
         return 0;
     }
     return DefWindowProcW(h, m, w, l);
@@ -910,6 +938,86 @@ static void test_shell_notify_propstore_appbar(void)
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST | SHCNF_FLUSH, NULL, NULL);
     CHECK(shcn_count == 2);
     CHECK(SHChangeNotifyDeregister(id2));
+
+    /* H2 regression: real TTP1 folder PIDL matching (flat vs recursive, case-insensitive, deleted SHCNF_PATHW) */
+    {
+        WCHAR tmp[MAX_PATH], wdir[MAX_PATH], wsub[MAX_PATH], odir[MAX_PATH];
+        WCHAR fchild[MAX_PATH], fdeep[MAX_PATH], fgone[MAX_PATH], fcase[MAX_PATH];
+        GetTempPathW(MAX_PATH, tmp);
+        swprintf(wdir, MAX_PATH, L"%stt_shcn_watch_%lu", tmp, (unsigned long)GetCurrentProcessId());
+        swprintf(wsub, MAX_PATH, L"%s\\sub", wdir);
+        swprintf(odir, MAX_PATH, L"%stt_shcn_other_%lu", tmp, (unsigned long)GetCurrentProcessId());
+        CreateDirectoryW(wdir, NULL);
+        CreateDirectoryW(wsub, NULL);
+        CreateDirectoryW(odir, NULL);
+        swprintf(fchild, MAX_PATH, L"%s\\child.txt", wdir);
+        swprintf(fcase, MAX_PATH, L"%s\\CHILD.TXT", wdir);
+        swprintf(fdeep, MAX_PATH, L"%s\\deep.txt", wsub);
+        swprintf(fgone, MAX_PATH, L"%s\\deleted_never_existed.txt", wdir);
+        HANDLE hf = CreateFileW(fchild, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+
+        PIDLIST_ABSOLUTE pw = ILCreateFromPathW(wdir);
+        PIDLIST_ABSOLUTE po = ILCreateFromPathW(odir);
+        CHECK(pw != NULL && po != NULL);
+        if (pw && po) {
+            BYTE bad_pidl[2] = { 1, 0 }; /* malformed cb=1 (<2): must NOT become wildcard */
+            SHChangeNotifyEntry ew_flat = { pw, FALSE };
+            SHChangeNotifyEntry ew_rec = { pw, TRUE };
+            SHChangeNotifyEntry ew_other = { po, TRUE };
+            SHChangeNotifyEntry ew_bad = { (LPCITEMIDLIST)bad_pidl, TRUE };
+            ULONG r_flat = SHChangeNotifyRegister(hw1, SHCNRF_ShellLevel, SHCNE_CREATE | SHCNE_DELETE, WM_APP + 78, 1, &ew_flat);
+            ULONG r_rec = SHChangeNotifyRegister(hw1, SHCNRF_ShellLevel, SHCNE_CREATE | SHCNE_DELETE, WM_APP + 79, 1, &ew_rec);
+            ULONG r_other = SHChangeNotifyRegister(hw1, SHCNRF_ShellLevel, SHCNE_CREATE | SHCNE_DELETE, WM_APP + 80, 1, &ew_other);
+            ULONG r_bad = SHChangeNotifyRegister(hw1, SHCNRF_ShellLevel, SHCNE_CREATE | SHCNE_DELETE, WM_APP + 81, 1, &ew_bad);
+            CHECK(r_flat && r_rec && r_other && r_bad);
+
+            shcn_flat_hits = shcn_rec_hits = shcn_other_hits = shcn_bad_hits = 0;
+            shcn_flat_path[0] = shcn_rec_path[0] = 0;
+            /* direct child (case-different): matches both flat & recursive, not other or malformed */
+            SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW | SHCNF_FLUSH, fcase, NULL);
+            CHECK(shcn_flat_hits == 1 && shcn_rec_hits == 1 && shcn_other_hits == 0 && shcn_bad_hits == 0);
+            CHECK(!_wcsicmp(shcn_flat_path, fchild) && !_wcsicmp(shcn_rec_path, fchild));
+
+            /* grandchild: matches recursive ONLY */
+            SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW | SHCNF_FLUSH, fdeep, NULL);
+            CHECK(shcn_flat_hits == 1 && shcn_rec_hits == 2 && shcn_other_hits == 0 && shcn_bad_hits == 0);
+            CHECK(!_wcsicmp(shcn_rec_path, fdeep));
+
+            /* non-existent / deleted path: still builds PIDL and matches watch_dir, never broadcasts to other_dir */
+            SHChangeNotify(SHCNE_DELETE, SHCNF_PATHW | SHCNF_FLUSH, fgone, NULL);
+            CHECK(shcn_flat_hits == 2 && shcn_rec_hits == 3 && shcn_other_hits == 0 && shcn_bad_hits == 0);
+            CHECK(!_wcsicmp(shcn_flat_path, fgone));
+
+            SHChangeNotifyDeregister(r_flat);
+            SHChangeNotifyDeregister(r_rec);
+            SHChangeNotifyDeregister(r_other);
+            SHChangeNotifyDeregister(r_bad);
+        }
+        if (pw) ILFree(pw);
+        if (po) ILFree(po);
+
+        /* H3 regression: >256 (350) queued async notifications before pumping must not UAF/overwrite earlier slots */
+        {
+            SHChangeNotifyEntry ew = { NULL, TRUE };
+            ULONG r_burst = SHChangeNotifyRegister(hw1, SHCNRF_ShellLevel, SHCNE_UPDATEITEM, WM_APP + 82, 1, &ew);
+            CHECK(r_burst != 0);
+            shcn_burst_seen = 0; shcn_burst_bad = 0;
+            for (int i = 0; i < 350; i++) {
+                WCHAR bp[MAX_PATH];
+                swprintf(bp, MAX_PATH, L"%s\\burst_%04d.tmp", wdir, i);
+                SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, bp, NULL);
+            }
+            while (PeekMessageW(&msg, hw1, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+            CHECK(shcn_burst_seen == 350 && shcn_burst_bad == 0);
+            SHChangeNotifyDeregister(r_burst);
+        }
+
+        DeleteFileW(fchild);
+        RemoveDirectoryW(wsub);
+        RemoveDirectoryW(wdir);
+        RemoveDirectoryW(odir);
+    }
 
     /* SHGetPropertyStoreForWindow: per-HWND IPropertyStore storing PKEY_AppUserModel_ID */
     typedef HRESULT (WINAPI *shgpsfw_t)(HWND, REFIID, void **);
@@ -964,7 +1072,10 @@ static void test_shell_notify_propstore_appbar(void)
     CHECK(abd.uEdge == ABE_BOTTOM && abd.rc.left == 0 && abd.rc.right > 0 && abd.rc.top >= 0 && abd.rc.bottom > abd.rc.top);
     abd.hWnd = hw1;
     CHECK(SHAppBarMessage(ABM_NEW, &abd) != 0);
+    /* L2 regression: off-screen rect clamps without inversion */
+    abd.rc.left = -500; abd.rc.right = -100; abd.rc.top = 99999; abd.rc.bottom = 100500;
     CHECK(SHAppBarMessage(ABM_QUERYPOS, &abd) != 0);
+    CHECK(abd.rc.left >= 0 && abd.rc.left <= abd.rc.right && abd.rc.top >= 0 && abd.rc.top <= abd.rc.bottom);
     CHECK(SHAppBarMessage(ABM_SETPOS, &abd) != 0);
     CHECK(SHAppBarMessage(ABM_REMOVE, &abd) != 0);
 

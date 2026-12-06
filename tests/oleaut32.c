@@ -222,6 +222,61 @@ static void test_stdole2(void)
     CHECK(RegQueryValueW(HKEY_CLASSES_ROOT, L"Interface\\{7BF80981-BF32-101A-8BBB-00AA00300CAB}\\TypeLib", v, &n) == 0 && !wcscmp(v, L"{00020430-0000-0000-C000-000000000046}"));
 }
 
+/* Topic 384 review H1: custom guest IErrorInfo lifecycle on CoUninitialize, normal thread exit, and TerminateThread */
+typedef struct {
+    const IErrorInfoVtbl *lpVtbl;
+    volatile LONG refs;
+    volatile LONG release_calls;
+} GuestErrorInfo;
+static HRESULT WINAPI gei_qi(IErrorInfo *self, REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IErrorInfo)) {
+        InterlockedIncrement(&((GuestErrorInfo *)self)->refs);
+        *out = self;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI gei_addref(IErrorInfo *self) { return (ULONG)InterlockedIncrement(&((GuestErrorInfo *)self)->refs); }
+static ULONG WINAPI gei_release(IErrorInfo *self)
+{
+    GuestErrorInfo *g = (GuestErrorInfo *)self;
+    InterlockedIncrement(&g->release_calls);
+    return (ULONG)InterlockedDecrement(&g->refs);
+}
+static HRESULT WINAPI gei_get_guid(IErrorInfo *s, GUID *g) { (void)s; if (!g) return E_POINTER; memset(g, 0, sizeof *g); return S_OK; }
+static HRESULT WINAPI gei_get_str(IErrorInfo *s, BSTR *b) { (void)s; if (!b) return E_POINTER; *b = NULL; return S_OK; }
+static HRESULT WINAPI gei_get_ctx(IErrorInfo *s, DWORD *c) { (void)s; if (!c) return E_POINTER; *c = 0; return S_OK; }
+static const IErrorInfoVtbl gei_vtbl = { gei_qi, gei_addref, gei_release, gei_get_guid, gei_get_str, gei_get_str, gei_get_str, gei_get_ctx };
+
+typedef struct { GuestErrorInfo *gei; HANDLE ready; int mode; int fails; } gei_arg;
+static DWORD WINAPI gei_thread(void *p)
+{
+    gei_arg *a = (gei_arg *)p;
+    if (a->mode == 0) {
+        /* CoUninitialize releases ErrorInfo when com_init hits 0 */
+        if (CoInitializeEx(NULL, COINIT_MULTITHREADED) != S_OK) a->fails++;
+        if (SetErrorInfo(0, (IErrorInfo *)a->gei) != S_OK) a->fails++;
+        if (a->gei->refs != 2) a->fails++;
+        CoUninitialize();
+        if (a->gei->refs != 1) a->fails++;
+        IErrorInfo *got = (IErrorInfo *)0x1;
+        if (GetErrorInfo(0, &got) != S_FALSE || got != NULL) a->fails++;
+    } else if (a->mode == 1) {
+        /* normal thread exit releases ErrorInfo before thread handle signals */
+        if (SetErrorInfo(0, (IErrorInfo *)a->gei) != S_OK) a->fails++;
+        if (a->gei->refs != 2) a->fails++;
+    } else {
+        /* TerminateThread (START_KILLED) must NOT invoke guest Release() */
+        SetErrorInfo(0, (IErrorInfo *)a->gei);
+        SetEvent(a->ready);
+        Sleep(60000);
+    }
+    return 0;
+}
+
 /* Topic 384: CreateErrorInfo / ICreateErrorInfo / IErrorInfo / ISupportErrorInfo + per-thread SetErrorInfo / GetErrorInfo */
 static DWORD WINAPI errinfo_worker(void *arg)
 {
@@ -334,6 +389,36 @@ static void test_error_info(void)
             ICreateErrorInfo_Release(cei2);
         }
         IErrorInfo_Release(got);
+    }
+
+    /* H1 regressions: CoUninitialize, normal thread exit, and TerminateThread with guest IErrorInfo */
+    {
+        GuestErrorInfo g1 = { &gei_vtbl, 1, 0 };
+        gei_arg a1 = { &g1, NULL, 0, 0 };
+        HANDLE t1 = CreateThread(NULL, 0, gei_thread, &a1, 0, NULL);
+        CHECK(t1 && WaitForSingleObject(t1, 5000) == WAIT_OBJECT_0);
+        if (t1) CloseHandle(t1);
+        CHECK(a1.fails == 0 && g1.refs == 1 && g1.release_calls == 1);
+
+        GuestErrorInfo g2 = { &gei_vtbl, 1, 0 };
+        gei_arg a2 = { &g2, NULL, 1, 0 };
+        HANDLE t2 = CreateThread(NULL, 0, gei_thread, &a2, 0, NULL);
+        CHECK(t2 && WaitForSingleObject(t2, 5000) == WAIT_OBJECT_0);
+        if (t2) CloseHandle(t2);
+        CHECK(a2.fails == 0 && g2.refs == 1 && g2.release_calls == 1);
+
+        GuestErrorInfo g3 = { &gei_vtbl, 1, 0 };
+        HANDLE ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+        gei_arg a3 = { &g3, ready, 2, 0 };
+        HANDLE t3 = CreateThread(NULL, 0, gei_thread, &a3, 0, NULL);
+        CHECK(t3 && ready && WaitForSingleObject(ready, 5000) == WAIT_OBJECT_0);
+        if (t3) {
+            CHECK(TerminateThread(t3, 0));
+            CHECK(WaitForSingleObject(t3, 5000) == WAIT_OBJECT_0);
+            CloseHandle(t3);
+        }
+        if (ready) CloseHandle(ready);
+        CHECK(g3.release_calls == 0); /* killed thread must never run guest Release() */
     }
 }
 

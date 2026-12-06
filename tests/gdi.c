@@ -1370,7 +1370,10 @@ static void test_uxtheme(void)
                 CHECK(hc != NULL);
                 if (hc) {
                     clear(px, 64 * 64, 0);
+                    MoveToEx(hdib_dc, 7, 11, NULL);
                     CHECK(pDrawBg(hc, hdib_dc, 1, 1, &br, NULL) == S_OK);
+                    POINT cp = { 0, 0 };
+                    CHECK(GetCurrentPositionEx(hdib_dc, &cp) && cp.x == 7 && cp.y == 11); /* L1: DC pos preserved */
                     CHECK(pCloseTheme(hc) == S_OK);
                 }
             }
@@ -1433,6 +1436,30 @@ static void test_uxtheme(void)
                 CHECK(PX(px, 64, 5, 5) != 0);
                 CHECK(pStopAnims(parent) == S_OK);
                 CHECK(pRenderAnim(parent, hdib_dc) == FALSE);
+            }
+            /* M3 regression: BPAS_NONE completes immediately even when dwDuration > 0, and NULL `from` is safe */
+            ap.style = 0 /* BPAS_NONE */; ap.dur = 500;
+            clear(px, 64 * 64, 0);
+            ha = pBeginAnim(parent, hdib_dc, &ar, 2, NULL, &ap, NULL, &tdc);
+            CHECK(ha != NULL && tdc != NULL);
+            if (ha) {
+                HBRUSH yb = CreateSolidBrush(RGB(255, 255, 0));
+                FillRect(tdc, &ar, yb);
+                DeleteObject(yb);
+                CHECK(pEndAnim(ha, TRUE) == S_OK);
+                CHECK(PX(px, 64, 5, 5) == 0xFFFF00);
+                CHECK(pRenderAnim(parent, hdib_dc) == FALSE);
+            }
+            /* M1 regression: destroying a window mid-animation cleans up safely */
+            HWND anim_w = CreateWindowExW(0, L"UxParent", L"a", WS_OVERLAPPEDWINDOW, 0, 0, 40, 40, NULL, NULL, NULL, NULL);
+            CHECK(anim_w != NULL);
+            if (anim_w) {
+                ap.style = 1 /* BPAS_LINEAR */; ap.dur = 500;
+                ha = pBeginAnim(anim_w, hdib_dc, &ar, 2, NULL, &ap, &fdc, &tdc);
+                CHECK(ha != NULL);
+                if (ha) CHECK(pEndAnim(ha, TRUE) == S_OK);
+                DestroyWindow(anim_w);
+                CHECK(pRenderAnim(anim_w, hdib_dc) == FALSE);
             }
             /* CloseThemeData clears GetWindowTheme and rejects double-close */
             CHECK(pCloseTheme(hbtn) == S_OK && pGetWT(parent) == NULL && pCloseTheme(hbtn) == E_HANDLE);
