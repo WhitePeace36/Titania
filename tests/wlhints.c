@@ -1182,9 +1182,11 @@ static void test_proto_reshow(void)
     ReleaseDC(vpg, vdc);
     DestroyWindow(vpg);
     pump_for(100);
-    /* BDO Run 8 P1: WS_CHILD | WS_BORDER GL subsurface protocol lifecycle under WAYLAND_DEBUG/wlproto.py */
+    /* BDO Run 8 P1 + Review 370 M2: WS_CHILD | WS_BORDER GL subsurface protocol lifecycle under
+     * WAYLAND_DEBUG/wlproto.py, including idle move (SWP_NOREDRAW), hide/show, and SetParent */
     {
         HWND cp = CreateWindowExW(0, L"WlHints", L"glchildtop", WS_POPUP | WS_VISIBLE, 0, 0, 200, 160, NULL, NULL, GetModuleHandleW(NULL), NULL);
+        HWND cp2 = CreateWindowExW(0, L"WlHints", L"glchildtop2", WS_POPUP | WS_VISIBLE, 220, 0, 200, 160, NULL, NULL, GetModuleHandleW(NULL), NULL);
         HWND cc = CreateWindowExW(0, L"WlHints", L"", WS_CHILD | WS_VISIBLE | WS_BORDER, 0, 0, 200, 160, cp, NULL, GetModuleHandleW(NULL), NULL);
         pump_for(300);
         HDC cdc = GetDC(cc);
@@ -1197,8 +1199,13 @@ static void test_proto_reshow(void)
             wglMakeCurrent(NULL, NULL);
             SwapBuffers(cdc);
             pump_for(100);
-            MoveWindow(cc, 20, 30, 120, 90, TRUE);
+            /* Idle child GL sync (no SwapBuffers, SWP_NOREDRAW): move -> hide -> show -> SetParent */
+            SetWindowPos(cc, NULL, 20, 30, 120, 90, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
             pump_for(50);
+            ShowWindow(cc, SW_HIDE); pump_for(50);
+            ShowWindow(cc, SW_SHOW); pump_for(50);
+            CHECK(SetParent(cc, cp2) == cp);
+            pump_for(100);
             wglMakeCurrent(cdc, crc);
             glClear(GL_COLOR_BUFFER_BIT); SwapBuffers(cdc);
             ShowWindow(cc, SW_HIDE); pump_for(50);
@@ -1207,9 +1214,11 @@ static void test_proto_reshow(void)
             glClear(GL_COLOR_BUFFER_BIT); SwapBuffers(cdc);
             pump_for(100);
             expect("glchildtop mapped=1 content_src=0");
+            expect("glchildtop2 mapped=1 content_src=0");
             wglMakeCurrent(NULL, NULL); wglDeleteContext(crc);
         } else if (crc) wglDeleteContext(crc);
         ReleaseDC(cc, cdc);
+        DestroyWindow(cp2);
         DestroyWindow(cp);
         pump_for(100);
     }

@@ -576,6 +576,21 @@ int main(int argc, char **argv)
         CHECK(pixel_is(97, 77, 255, 255, 0));
         CHECK(SwapBuffers(dc1)); pump();
 
+        /* Review 370 M2: idle child GL window (no SwapBuffers, SWP_NOREDRAW) must sync immediately
+         * on SetWindowPos, ShowWindow(SW_HIDE/SW_SHOW), and SetParent across toplevels. */
+        CHECK(wglMakeCurrent(NULL, NULL));
+        CHECK(SetWindowPos(c1, NULL, 30, 40, 100, 80, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW));
+        pump();
+        ShowWindow(c1, SW_HIDE);
+        pump();
+        ShowWindow(c1, SW_SHOW);
+        pump();
+        CHECK(SetParent(c1, p1) == p2);
+        pump();
+        CHECK(wglMakeCurrent(dc1, rc1));
+        glClearColor(1.0f, 0.0f, 1.0f, 1.0f); glClear(GL_COLOR_BUFFER_BIT);
+        CHECK(SwapBuffers(dc1)); pump();
+
         CHECK(wglMakeCurrent(NULL, NULL));
         CHECK(wglDeleteContext(rc2));
         CHECK(wglDeleteContext(rc1));
