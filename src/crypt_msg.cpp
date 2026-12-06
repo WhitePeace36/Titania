@@ -1067,7 +1067,8 @@ void verdict_remember(const unsigned char key[32])
     verdicts->push_back(v);
 }
 /* WinVerifyTrust on one file (a PE image, a Windows Installer package or a cabinet): 0 or a TRUST_E_* code */
-long verify_pe(const std::vector<unsigned char> &f, const std::string &name, bool root_store = true, DWORD chain_flags = 0)
+long verify_pe(const std::vector<unsigned char> &f, const std::string &name, bool root_store = true, DWORD chain_flags = 0,
+               std::vector<unsigned char> *verified_signer_der = nullptr)
 {
     std::vector<unsigned char> sig;
     if (!file_signature(f, &sig)) return 0x800B0100;   /* TRUST_E_NOSIGNATURE */
@@ -1081,6 +1082,12 @@ long verify_pe(const std::vector<unsigned char> &f, const std::string &name, boo
     else if (!file_image_hash(f, md, have) || have != want) r = 0x80096010;   /* the file was changed after signing */
     X509 *signer = nullptr;
     if (!r) r = verify_signer(m->p7, content, whole, &signer);
+    if (signer && verified_signer_der) {
+        unsigned char *der = nullptr;
+        int dl = i2d_X509(signer, &der);
+        if (dl > 0) verified_signer_der->assign(der, der + dl);
+        OPENSSL_free(der);
+    }
     /* the chain against the Root store, for every format as on Windows (DECISION 18 for packages and
      * cabinets, topic 101 for PE images): a chain that ends in a self-signed certificate the Root store
      * does not hold is CERT_E_UNTRUSTEDROOT, one that reaches no root (an issuer left out of the
@@ -1340,8 +1347,11 @@ void wvt_free(wvt_state *s)
     tt::kill_magic(s->magic);
     delete s;
 }
-/* Build provider data from PKCS#7 SignedData bytes (embedded signature or catalog file) */
-wvt_state *wvt_make_from_sig(const std::vector<unsigned char> &sig, void *data, const GUID *action, DWORD subj_choice)
+/* Build provider data from PKCS#7 SignedData bytes (embedded signature or catalog file).
+ * When OpenSSL already verified the signer, pass its DER so pasCertChain is built from the
+ * exact verified signer rather than re-selecting a signer through a second parser. */
+wvt_state *wvt_make_from_sig(const std::vector<unsigned char> &sig, void *data, const GUID *action, DWORD subj_choice,
+                             const std::vector<unsigned char> *verified_signer_der = nullptr)
 {
     wvt_state *s = new wvt_state();
     memset(&s->pd, 0, sizeof s->pd);
@@ -1377,9 +1387,14 @@ wvt_state *wvt_make_from_sig(const std::vector<unsigned char> &sig, void *data, 
                 sgnr->cbStruct = sizeof *sgnr;
                 sgnr->psSigner = si;
                 sgnr->sftVerifyAsOf = s->pd.sftSystemTime;
-                CERT_INFO ci; memset(&ci, 0, sizeof ci); ci.Issuer = si->Issuer; ci.SerialNumber = si->SerialNumber;
-                typedef const CERT_CONTEXT *(WINAPI *subj_t)(void *, DWORD, CERT_INFO *);
-                const CERT_CONTEXT *signer = store ? ((subj_t)tt_builtin_lookup("crypt32", "CertGetSubjectCertificateFromStore"))(store, 0x10001, &ci) : nullptr;
+                const CERT_CONTEXT *signer = nullptr;
+                if (verified_signer_der && !verified_signer_der->empty())
+                    signer = cert_create(verified_signer_der->data(), verified_signer_der->size());
+                if (!signer && store) {
+                    CERT_INFO ci; memset(&ci, 0, sizeof ci); ci.Issuer = si->Issuer; ci.SerialNumber = si->SerialNumber;
+                    typedef const CERT_CONTEXT *(WINAPI *subj_t)(void *, DWORD, CERT_INFO *);
+                    signer = ((subj_t)tt_builtin_lookup("crypt32", "CertGetSubjectCertificateFromStore"))(store, 0x10001, &ci);
+                }
                 if (signer) {
                     typedef BOOL (WINAPI *chain_t)(void *, const CERT_CONTEXT *, const FT *, void *, const void *, DWORD, void *, const void **);
                     struct { DWORD cbSize; struct { DWORD dwType; USAGE Usage; } RequestedUsage; } para; memset(&para, 0, sizeof para); para.cbSize = sizeof para;
@@ -1426,11 +1441,12 @@ wvt_state *wvt_make_from_sig(const std::vector<unsigned char> &sig, void *data, 
     wvt_states->push_back(s);
     return s;
 }
-wvt_state *wvt_make(const std::vector<unsigned char> &f, void *data, const GUID *action)
+wvt_state *wvt_make(const std::vector<unsigned char> &f, void *data, const GUID *action,
+                    const std::vector<unsigned char> *verified_signer_der = nullptr)
 {
     std::vector<unsigned char> sig;
     file_signature(f, &sig);
-    return wvt_make_from_sig(sig, data, action, 1);
+    return wvt_make_from_sig(sig, data, action, 1, verified_signer_der);
 }
 }
 static LONG win_verify_trust(const GUID *action, void *data);
@@ -1505,6 +1521,7 @@ static LONG win_verify_trust(const GUID *action, void *data)
         }
 
         long r = 0;
+        std::vector<unsigned char> verified_signer_der;
         if (!catalog_match_member(cat, ci->pcwszMemberTag, calc_hash, calc_hash_len, member_ptr)) {
             r = 0x80096010; /* TRUST_E_BAD_DIGEST */
         } else {
@@ -1516,6 +1533,12 @@ static LONG win_verify_trust(const GUID *action, void *data)
                 X509 *signer = nullptr;
                 if (!signed_content(m->p7, content, &whole)) r = 0x80096010;
                 else r = verify_signer(m->p7, content, whole, &signer);
+                if (signer) {
+                    unsigned char *der = nullptr;
+                    int dl = i2d_X509(signer, &der);
+                    if (dl > 0) verified_signer_der.assign(der, der + dl);
+                    OPENSSL_free(der);
+                }
                 if (!r) {
                     DWORD cf = ((d->dwProvFlags & 0x1000) ? 0x4u : 0u) |
                                (d->fdwRevocationChecks == 1 /* WTD_REVOKE_WHOLECHAIN */ ? 0x40000000u : 0u);
@@ -1526,7 +1549,7 @@ static LONG win_verify_trust(const GUID *action, void *data)
             }
         }
         if (d->dwStateAction == 1 /* WTD_STATEACTION_VERIFY */) {
-            wvt_state *s = wvt_make_from_sig(cat, d, action, 2);
+            wvt_state *s = wvt_make_from_sig(cat, d, action, 2, &verified_signer_der);
             s->pd.dwFinalError = (DWORD)r;
             d->hWVTStateData = s;
         }
@@ -1541,9 +1564,11 @@ static LONG win_verify_trust(const GUID *action, void *data)
     /* WTD_CACHE_ONLY_URL_RETRIEVAL -> CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL; WTD_REVOKE_WHOLECHAIN -> revocation check */
     DWORD cf = ((d->dwProvFlags & 0x1000) ? 0x4u : 0u) |
                (d->fdwRevocationChecks == 1 /* WTD_REVOKE_WHOLECHAIN */ ? 0x40000000u : 0u);
-    long r = verify_pe(f, fi->pcwszFilePath ? wstr8(fi->pcwszFilePath) : std::string("(handle)"), true, cf);
+    std::vector<unsigned char> verified_signer_der;
+    long r = verify_pe(f, fi->pcwszFilePath ? wstr8(fi->pcwszFilePath) : std::string("(handle)"), true, cf,
+                       d->dwStateAction == 1 ? &verified_signer_der : nullptr);
     if (d->dwStateAction == 1 /* WTD_STATEACTION_VERIFY */) {
-        wvt_state *s = wvt_make(f, d, action);
+        wvt_state *s = wvt_make(f, d, action, &verified_signer_der);
         s->pd.dwFinalError = (DWORD)r;
         d->hWVTStateData = s;
     }

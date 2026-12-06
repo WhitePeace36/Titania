@@ -30,6 +30,24 @@ enum_cert_t enum_certs()
 }
 bool get_prop(const CERT_CONTEXT *c, DWORD id, std::vector<BYTE> &v) { return cert_get_prop(c, id, v); }
 bool blob_eq(const BLOB &a, const BLOB &b) { return a.cbData == b.cbData && (!a.cbData || !memcmp(a.pbData, b.pbData, a.cbData)); }
+/* Canonical X.509 Name comparison (RFC 5280 via OpenSSL X509_NAME_cmp), with byte-exact fast path.
+ * Ensures CertCompareCertificateName / CertGetSubjectCertificateFromStore match OpenSSL's PKCS#7
+ * signer resolution even across PrintableString/UTF8String, case, or whitespace differences. */
+bool name_eq(const BLOB &a, const BLOB &b)
+{
+    if (blob_eq(a, b)) return true;
+    if (!a.cbData || !b.cbData || !a.pbData || !b.pbData || a.cbData > 0x100000 || b.cbData > 0x100000) return false;
+    const unsigned char *pa = a.pbData, *pb = b.pbData;
+    X509_NAME *na = d2i_X509_NAME(nullptr, &pa, (long)a.cbData);
+    if (!na) return false;
+    if ((size_t)(pa - a.pbData) != a.cbData) { X509_NAME_free(na); return false; }
+    X509_NAME *nb = d2i_X509_NAME(nullptr, &pb, (long)b.cbData);
+    if (!nb) { X509_NAME_free(na); return false; }
+    bool eq = (size_t)(pb - b.pbData) == b.cbData && X509_NAME_cmp(na, nb) == 0;
+    X509_NAME_free(na);
+    X509_NAME_free(nb);
+    return eq;
+}
 const EXT *find_ext(const CERT_INFO *ci, const char *oid)
 {
     for (DWORD i = 0; i < ci->cExtension; i++) if (ci->rgExtension[i].pszObjId && !strcmp(ci->rgExtension[i].pszObjId, oid)) return &ci->rgExtension[i];
@@ -51,9 +69,9 @@ static WINAPI BOOL tt_CertCompareIntegerBlob(const BLOB *a, const BLOB *b) { ret
 static WINAPI BOOL tt_CertCompareCertificate(DWORD enc, const CERT_INFO *a, const CERT_INFO *b)
 {
     (void)enc;
-    return a && b && blob_eq(a->Issuer, b->Issuer) && int_eq(a->SerialNumber, b->SerialNumber);
+    return a && b && name_eq(a->Issuer, b->Issuer) && int_eq(a->SerialNumber, b->SerialNumber);
 }
-static WINAPI BOOL tt_CertCompareCertificateName(DWORD enc, const BLOB *a, const BLOB *b) { (void)enc; return a && b && blob_eq(*a, *b); }
+static WINAPI BOOL tt_CertCompareCertificateName(DWORD enc, const BLOB *a, const BLOB *b) { (void)enc; return a && b && name_eq(*a, *b); }
 static WINAPI BOOL tt_CertComparePublicKeyInfo(DWORD enc, const SPKI *a, const SPKI *b)
 {
     (void)enc;
@@ -663,7 +681,7 @@ bool hex_blob(const WCHAR *s, std::vector<BYTE> &out)
 }
 bool issuer_matches(const CERT_CONTEXT *subject, const CERT_CONTEXT *cand)
 {
-    if (!blob_eq(subject->pCertInfo->Issuer, cand->pCertInfo->Subject)) return false;
+    if (!name_eq(subject->pCertInfo->Issuer, cand->pCertInfo->Subject)) return false;
     const EXT *e = find_ext(subject->pCertInfo, "2.5.29.35");
     DWORD err;
     if (AKI2 *a = decode_ext<AKI2>(e, 31, &err)) {
@@ -697,7 +715,7 @@ bool match_cert(const CERT_CONTEXT *c, DWORD enc, DWORD fflags, DWORD type, cons
         std::vector<BYTE> want;
         return para && hex_blob((const WCHAR *)para, want) && get_prop(c, 3, v) && v == want;
     }
-    case 2: { const BLOB *b = (const BLOB *)para; return b && blob_eq(*b, name); }
+    case 2: { const BLOB *b = (const BLOB *)para; return b && name_eq(*b, name); }
     case 3: return para && tt_CertIsRDNAttrsInCertificateName(1, fflags, &name, (const RDN *)para);
     case 5: return para && get_prop(c, *(const DWORD *)para, v);
     case 6: return para && tt_CertComparePublicKeyInfo(1, &ci->SubjectPublicKeyInfo, (const SPKI *)para);
@@ -714,13 +732,13 @@ bool match_cert(const CERT_CONTEXT *c, DWORD enc, DWORD fflags, DWORD type, cons
     case 9: { DWORD spec; DWORD l = 4; typedef BOOL (WINAPI *gp_t)(const CERT_CONTEXT *, DWORD, void *, DWORD *);
               return para && api<gp_t>("crypt32", "CertGetCertificateContextProperty")(c, 6, &spec, &l) && spec == *(const DWORD *)para; }
     case 10: return match_eku(c, fflags, (const USAGE *)para);
-    case 11: { const CERT_INFO *w = (const CERT_INFO *)para; return w && blob_eq(w->Issuer, ci->Issuer) && int_eq(w->SerialNumber, ci->SerialNumber); }
+    case 11: { const CERT_INFO *w = (const CERT_INFO *)para; return w && name_eq(w->Issuer, ci->Issuer) && int_eq(w->SerialNumber, ci->SerialNumber); }
     case 12: { const CERT_CONTEXT *s = (const CERT_CONTEXT *)para; return s && issuer_matches(s, c); }
     case 13: { const CERT_CONTEXT *o = (const CERT_CONTEXT *)para; return o && o->cbCertEncoded == c->cbCertEncoded && !memcmp(o->pbCertEncoded, c->pbCertEncoded, c->cbCertEncoded); }
     case 16: {   /* CERT_ID */
         const CERT_ID *id = (const CERT_ID *)para;
         if (!id) return false;
-        if (id->dwIdChoice == 1) return blob_eq(id->IssuerSerialNumber.Issuer, ci->Issuer) && int_eq(id->IssuerSerialNumber.SerialNumber, ci->SerialNumber);
+        if (id->dwIdChoice == 1) return name_eq(id->IssuerSerialNumber.Issuer, ci->Issuer) && int_eq(id->IssuerSerialNumber.SerialNumber, ci->SerialNumber);
         if (id->dwIdChoice == 2) return get_prop(c, 20, v) && v.size() == id->KeyId.cbData && !memcmp(v.data(), id->KeyId.pbData, v.size());
         if (id->dwIdChoice == 3) return get_prop(c, 3, v) && v.size() == id->HashId.cbData && !memcmp(v.data(), id->HashId.pbData, v.size());
         return false;
@@ -764,7 +782,7 @@ static BOOL verify_subject(const CERT_CONTEXT *subject, const CERT_CONTEXT *issu
         bool any = false, revoked = false;
         if (issuer && issuer->hCertStore)
             for (const CRL_CONTEXT *crl : store_crls(issuer->hCertStore)) {
-                if (blob_eq(crl->pCrlInfo->Issuer, issuer->pCertInfo->Subject)) {
+                if (name_eq(crl->pCrlInfo->Issuer, issuer->pCertInfo->Subject)) {
                     any = true;
                     for (DWORD i = 0; i < crl->pCrlInfo->cCRLEntry; i++) if (int_eq(crl->pCrlInfo->rgCRLEntry[i].SerialNumber, subject->pCertInfo->SerialNumber)) revoked = true;
                 }
@@ -785,7 +803,7 @@ static WINAPI const CERT_CONTEXT *tt_CertGetIssuerCertificateFromStore(void *s, 
 {
     if (!subject || !flags || (*flags & ~0x30007u)) { if (prev) cert_free(prev); return (const CERT_CONTEXT *)(intptr_t)fail(E_INVALIDARG_); }
     if (!s) { if (prev) cert_free(prev); return (const CERT_CONTEXT *)(intptr_t)fail(E_NOT_FOUND); }
-    if (blob_eq(subject->pCertInfo->Subject, subject->pCertInfo->Issuer) && !prev) {
+    if (name_eq(subject->pCertInfo->Subject, subject->pCertInfo->Issuer) && !prev) {
         /* self-signed: no issuer to find */
         DWORD err;
         if (verify_signed_blob(subject->pbCertEncoded, subject->cbCertEncoded, &subject->pCertInfo->SubjectPublicKeyInfo, &err))
@@ -815,7 +833,7 @@ static WINAPI const CRL_CONTEXT *tt_CertFindCRLInStore(void *s, DWORD enc, DWORD
         case 0: m = true; break;
         case 1: {   /* CRL_FIND_ISSUED_BY */
             const CERT_CONTEXT *iss = (const CERT_CONTEXT *)para;
-            m = !iss || blob_eq(ci->Issuer, iss->pCertInfo->Subject);
+            m = !iss || name_eq(ci->Issuer, iss->pCertInfo->Subject);
             if (m && iss && (fflags & 2 /* SIGNATURE */)) { DWORD e; m = verify_signed_blob(c->pbCrlEncoded, c->cbCrlEncoded, &iss->pCertInfo->SubjectPublicKeyInfo, &e); }
             if (m && (fflags & 4 /* DELTA */)) m = crl_is_delta(ci);
             if (m && (fflags & 8 /* BASE */)) m = !crl_is_delta(ci);
@@ -823,7 +841,7 @@ static WINAPI const CRL_CONTEXT *tt_CertFindCRLInStore(void *s, DWORD enc, DWORD
         }
         case 2: { const CRL_CONTEXT *o = (const CRL_CONTEXT *)para; m = o && o->cbCrlEncoded == c->cbCrlEncoded && !memcmp(o->pbCrlEncoded, c->pbCrlEncoded, c->cbCrlEncoded); break; }
         case 3: { const CRL_FIND_ISSUED_FOR_PARA_ *p = (const CRL_FIND_ISSUED_FOR_PARA_ *)para;
-                  m = p && p->pIssuerCert && blob_eq(ci->Issuer, p->pIssuerCert->pCertInfo->Subject); break; }
+                  m = p && p->pIssuerCert && name_eq(ci->Issuer, p->pIssuerCert->pCertInfo->Subject); break; }
         }
         if (m) return c;
     }

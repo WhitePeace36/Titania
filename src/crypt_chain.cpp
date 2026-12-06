@@ -111,6 +111,15 @@ engine *get_engine(void *h, bool use_machine, DWORD *err)
 }
 
 bool blob_eq(const BLOB &a, const BLOB &b) { return a.cbData == b.cbData && (!a.cbData || !memcmp(a.pbData, b.pbData, a.cbData)); }
+bool name_eq(const BLOB &a, const BLOB &b)
+{
+    if (blob_eq(a, b)) return true;
+    typedef BOOL (WINAPI *cmp_name_t)(DWORD, const BLOB *, const BLOB *);
+    static cmp_name_t cmp = nullptr;
+    cmp_name_t f = __atomic_load_n(&cmp, __ATOMIC_ACQUIRE);
+    if (!f) { f = api<cmp_name_t>("crypt32", "CertCompareCertificateName"); __atomic_store_n(&cmp, f, __ATOMIC_RELEASE); }
+    return f && f(1 /* X509_ASN_ENCODING */, &a, &b) != FALSE;
+}
 const EXT *find_ext(const CERT_INFO *ci, const char *oid)
 {
     for (DWORD i = 0; i < ci->cExtension; i++) if (ci->rgExtension[i].pszObjId && !strcmp(ci->rgExtension[i].pszObjId, oid)) return &ci->rgExtension[i];
@@ -134,7 +143,7 @@ std::vector<BYTE> key_id(const CERT_CONTEXT *c) { std::vector<BYTE> v; cert_get_
 /* how a candidate issuer matches the subject's authority key identifier: I_EXACT, I_KEY or I_NAME (0: no match) */
 DWORD issuer_match(const CERT_CONTEXT *subject, const CERT_CONTEXT *cand)
 {
-    if (!blob_eq(subject->pCertInfo->Issuer, cand->pCertInfo->Subject)) return 0;
+    if (!name_eq(subject->pCertInfo->Issuer, cand->pCertInfo->Subject)) return 0;
     AKI2 *a = decode_ext<AKI2>(find_ext(subject->pCertInfo, "2.5.29.35"), 31);
     if (!a) {
         AKI *a1 = decode_ext<AKI>(find_ext(subject->pCertInfo, "2.5.29.1"), 9);
@@ -145,7 +154,7 @@ DWORD issuer_match(const CERT_CONTEXT *subject, const CERT_CONTEXT *cand)
          * its own (bug: it was compared first, so "Microsoft Code Signing PCA" never found its issuer
          * "Microsoft Root Authority" and those chains stayed partial). */
         DWORD r = I_NAME;
-        if (a1->CertSerialNumber.cbData) r = int_eq(a1->CertSerialNumber, cand->pCertInfo->SerialNumber) && blob_eq(a1->CertIssuer, cand->pCertInfo->Issuer) ? (DWORD)I_EXACT : 0u;
+        if (a1->CertSerialNumber.cbData) r = int_eq(a1->CertSerialNumber, cand->pCertInfo->SerialNumber) && name_eq(a1->CertIssuer, cand->pCertInfo->Issuer) ? (DWORD)I_EXACT : 0u;
         else if (a1->KeyId.cbData) { std::vector<BYTE> k = key_id(cand); r = k.size() == a1->KeyId.cbData && !memcmp(k.data(), a1->KeyId.pbData, k.size()) ? (DWORD)I_KEY : 0u; }
         tt_heap_free(a1);
         return r;
@@ -156,7 +165,7 @@ DWORD issuer_match(const CERT_CONTEXT *subject, const CERT_CONTEXT *cand)
     tt_heap_free(a);
     return r;
 }
-bool self_issued(const CERT_CONTEXT *c) { return blob_eq(c->pCertInfo->Subject, c->pCertInfo->Issuer); }
+bool self_issued(const CERT_CONTEXT *c) { return name_eq(c->pCertInfo->Subject, c->pCertInfo->Issuer); }
 /* the info status of a self-signed certificate (0 when it is not self-signed) */
 DWORD self_signed_status(const CERT_CONTEXT *c)
 {
@@ -586,7 +595,7 @@ rev_result check_revocation(const CERT_CONTEXT *c, const CERT_CONTEXT *issuer, c
         for (const CRL_CONTEXT *crl : store_crls(s)) {
             const CRL_INFO *ci = crl->pCrlInfo;
             DWORD err;
-            if (!r.checked && blob_eq(ci->Issuer, issuer->pCertInfo->Subject) &&
+            if (!r.checked && name_eq(ci->Issuer, issuer->pCertInfo->Subject) &&
                 verify_signed_blob(crl->pbCrlEncoded, crl->cbCrlEncoded, &issuer->pCertInfo->SubjectPublicKeyInfo, &err)) {
                 bool fresh = !ft64(ci->NextUpdate) || when <= ft64(ci->NextUpdate);
                 if (fresh) found_crl = true;
@@ -1228,7 +1237,7 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
                 for (DWORD j = 0; j < ch->rgpChain[i]->cElement && !ok; j++)
                     for (DWORD k = 0; k < fbi.cIssuer && !ok; k++) {
                         const CERT_CONTEXT *el = ch->rgpChain[i]->rgpElement[j]->pCertContext;
-                        if (blob_eq(el->pCertInfo->Issuer, fbi.rgIssuer[k])) { ok = true; ci = i; ei = j; }
+                        if (name_eq(el->pCertInfo->Issuer, fbi.rgIssuer[k])) { ok = true; ci = i; ei = j; }
                     }
             if (!ok && (flags & 1 /* COMPARE_KEY_FLAG */)) ok = false;
         }
