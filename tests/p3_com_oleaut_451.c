@@ -22,10 +22,11 @@ static int g_fail = 0;
     } \
 } while (0)
 
-/* Minimal IDispatch returning a fixed VARIANT for DISPID_VALUE */
+/* Minimal IDispatch returning a fixed VARIANT for DISPID_VALUE (counts invocations for M2) */
 typedef struct TestDisp {
     IDispatchVtbl *lpVtbl;
     LONG refs;
+    LONG invoke_count;
     VARIANT val;
 } TestDisp;
 
@@ -49,20 +50,154 @@ static HRESULT STDMETHODCALLTYPE td_Invoke(IDispatch *This, DISPID id, REFIID r,
 {
     (void)r; (void)l; (void)f; (void)dp; (void)ei; (void)ae;
     if (id != DISPID_VALUE || !res) return DISP_E_MEMBERNOTFOUND;
+    ((TestDisp *)This)->invoke_count++;
     return VariantCopy(res, &((TestDisp *)This)->val);
 }
 static IDispatchVtbl g_td_vtbl = { td_QI, td_AddRef, td_Release, td_GTIC, td_GTI, td_GIDON, td_Invoke };
 
-/* Minimal object for CreateDispTypeInfo::Invoke test */
+/* Custom guest-implemented IFont for C1 devirtualization regression test */
+typedef struct GuestFont {
+    IFontVtbl *lpVtbl;
+    LONG refs;
+    LONG calls;
+} GuestFont;
+static HRESULT STDMETHODCALLTYPE gf_QI(IFont *This, REFIID riid, void **ppv)
+{
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IFont)) {
+        This->lpVtbl->AddRef(This); *ppv = This; return S_OK;
+    }
+    *ppv = NULL; return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE gf_AddRef(IFont *This) { return (ULONG)InterlockedIncrement(&((GuestFont *)This)->refs); }
+static ULONG STDMETHODCALLTYPE gf_Release(IFont *This) { return (ULONG)InterlockedDecrement(&((GuestFont *)This)->refs); }
+static HRESULT STDMETHODCALLTYPE gf_get_Name(IFont *This, BSTR *p) { ((GuestFont *)This)->calls++; *p = SysAllocString(L"Arial"); return S_OK; }
+static HRESULT STDMETHODCALLTYPE gf_put_Name(IFont *This, BSTR n) { (void)This; (void)n; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gf_get_Size(IFont *This, CY *p) { ((GuestFont *)This)->calls++; p->int64 = 120000; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gf_put_Size(IFont *This, CY s) { (void)This; (void)s; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gf_get_Bold(IFont *This, BOOL *p) { ((GuestFont *)This)->calls++; *p = TRUE; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gf_put_Bold(IFont *This, BOOL b) { (void)This; (void)b; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gf_get_Italic(IFont *This, BOOL *p) { ((GuestFont *)This)->calls++; *p = TRUE; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gf_put_Italic(IFont *This, BOOL b) { (void)This; (void)b; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gf_get_Underline(IFont *This, BOOL *p) { ((GuestFont *)This)->calls++; *p = FALSE; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gf_put_Underline(IFont *This, BOOL b) { (void)This; (void)b; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gf_get_Strikethrough(IFont *This, BOOL *p) { ((GuestFont *)This)->calls++; *p = FALSE; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gf_put_Strikethrough(IFont *This, BOOL b) { (void)This; (void)b; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gf_get_Weight(IFont *This, SHORT *p) { ((GuestFont *)This)->calls++; *p = 700; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gf_put_Weight(IFont *This, SHORT w) { (void)This; (void)w; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gf_get_Charset(IFont *This, SHORT *p) { ((GuestFont *)This)->calls++; *p = 1; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gf_put_Charset(IFont *This, SHORT c) { (void)This; (void)c; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gf_get_hFont(IFont *This, HFONT *p) { (void)This; *p = NULL; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE gf_Clone(IFont *This, IFont **p) { (void)This; *p = NULL; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE gf_IsEqual(IFont *This, IFont *o) { (void)This; (void)o; return S_FALSE; }
+static HRESULT STDMETHODCALLTYPE gf_SetRatio(IFont *This, LONG a, LONG b) { (void)This; (void)a; (void)b; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gf_QueryTextMetrics(IFont *This, TEXTMETRICOLE *t) { (void)This; (void)t; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE gf_AddRefHfont(IFont *This, HFONT h) { (void)This; (void)h; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gf_ReleaseHfont(IFont *This, HFONT h) { (void)This; (void)h; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gf_SetHdc(IFont *This, HDC h) { (void)This; (void)h; return S_OK; }
+static IFontVtbl g_gf_vtbl = {
+    gf_QI, gf_AddRef, gf_Release,
+    gf_get_Name, gf_put_Name, gf_get_Size, gf_put_Size, gf_get_Bold, gf_put_Bold,
+    gf_get_Italic, gf_put_Italic, gf_get_Underline, gf_put_Underline,
+    gf_get_Strikethrough, gf_put_Strikethrough, gf_get_Weight, gf_put_Weight,
+    gf_get_Charset, gf_put_Charset, gf_get_hFont, gf_Clone, gf_IsEqual,
+    gf_SetRatio, gf_QueryTextMetrics, gf_AddRefHfont, gf_ReleaseHfont, gf_SetHdc
+};
+
+/* Custom guest-implemented IPicture+IDispatch for C1 OleSavePictureFile regression test */
+typedef struct GuestPic {
+    IPictureVtbl *lpVtbl;
+    LONG refs;
+    LONG save_calls;
+} GuestPic;
+static HRESULT STDMETHODCALLTYPE gp_QI(IPicture *This, REFIID riid, void **ppv)
+{
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IPicture) || IsEqualIID(riid, &IID_IDispatch)) {
+        This->lpVtbl->AddRef(This); *ppv = This; return S_OK;
+    }
+    *ppv = NULL; return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE gp_AddRef(IPicture *This) { return (ULONG)InterlockedIncrement(&((GuestPic *)This)->refs); }
+static ULONG STDMETHODCALLTYPE gp_Release(IPicture *This) { return (ULONG)InterlockedDecrement(&((GuestPic *)This)->refs); }
+static HRESULT STDMETHODCALLTYPE gp_get_Handle(IPicture *This, OLE_HANDLE *p) { (void)This; *p = 0; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gp_get_hPal(IPicture *This, OLE_HANDLE *p) { (void)This; *p = 0; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gp_get_Type(IPicture *This, SHORT *p) { (void)This; *p = PICTYPE_NONE; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gp_get_Width(IPicture *This, OLE_XSIZE_HIMETRIC *p) { (void)This; *p = 0; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gp_get_Height(IPicture *This, OLE_YSIZE_HIMETRIC *p) { (void)This; *p = 0; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gp_Render(IPicture *This, HDC hdc, LONG x, LONG y, LONG cx, LONG cy, OLE_XPOS_HIMETRIC xs, OLE_YPOS_HIMETRIC ys, OLE_XSIZE_HIMETRIC cxs, OLE_YSIZE_HIMETRIC cys, LPCRECT prc) { (void)This;(void)hdc;(void)x;(void)y;(void)cx;(void)cy;(void)xs;(void)ys;(void)cxs;(void)cys;(void)prc; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gp_set_hPal(IPicture *This, OLE_HANDLE h) { (void)This;(void)h; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gp_get_CurDC(IPicture *This, HDC *p) { (void)This; *p = NULL; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gp_SelectPicture(IPicture *This, HDC hdc, HDC *phdc, OLE_HANDLE *ph) { (void)This;(void)hdc;(void)phdc;(void)ph; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE gp_get_KeepOriginalFormat(IPicture *This, BOOL *p) { (void)This; *p = FALSE; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gp_put_KeepOriginalFormat(IPicture *This, BOOL b) { (void)This;(void)b; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gp_PictureChanged(IPicture *This) { (void)This; return S_OK; }
+static HRESULT STDMETHODCALLTYPE gp_SaveAsFile(IPicture *This, LPSTREAM pStream, BOOL fSaveMemCopy, LONG *pCbSize)
+{
+    (void)fSaveMemCopy;
+    ((GuestPic *)This)->save_calls++;
+    const char payload[] = "GUESTPIC451";
+    ULONG written = 0;
+    HRESULT hr = IStream_Write(pStream, payload, (ULONG)(sizeof(payload) - 1), &written);
+    if (pCbSize) *pCbSize = (LONG)written;
+    return hr;
+}
+static HRESULT STDMETHODCALLTYPE gp_get_Attributes(IPicture *This, DWORD *p) { (void)This; *p = 0; return S_OK; }
+static IPictureVtbl g_gp_vtbl = {
+    gp_QI, gp_AddRef, gp_Release,
+    gp_get_Handle, gp_get_hPal, gp_get_Type, gp_get_Width, gp_get_Height, gp_Render,
+    gp_set_hPal, gp_get_CurDC, gp_SelectPicture, gp_get_KeepOriginalFormat,
+    gp_put_KeepOriginalFormat, gp_PictureChanged, gp_SaveAsFile, gp_get_Attributes
+};
+
+/* Hostile IStream::Read returning got > cb for H1 regression test */
+typedef struct BadStream {
+    IStreamVtbl *lpVtbl;
+    LONG refs;
+} BadStream;
+static HRESULT STDMETHODCALLTYPE bs_QI(IStream *This, REFIID riid, void **ppv)
+{
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IStream) || IsEqualIID(riid, &IID_ISequentialStream)) {
+        This->lpVtbl->AddRef(This); *ppv = This; return S_OK;
+    }
+    *ppv = NULL; return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE bs_AddRef(IStream *This) { return (ULONG)InterlockedIncrement(&((BadStream *)This)->refs); }
+static ULONG STDMETHODCALLTYPE bs_Release(IStream *This) { return (ULONG)InterlockedDecrement(&((BadStream *)This)->refs); }
+static HRESULT STDMETHODCALLTYPE bs_Read(IStream *This, void *pv, ULONG cb, ULONG *pcbRead)
+{
+    (void)This; (void)pv;
+    if (pcbRead) *pcbRead = cb + 4096; /* hostile over-report */
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE bs_Write(IStream *This, const void *pv, ULONG cb, ULONG *pcbW) { (void)This;(void)pv;(void)cb;(void)pcbW; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE bs_Seek(IStream *This, LARGE_INTEGER d, DWORD o, ULARGE_INTEGER *n) { (void)This;(void)d;(void)o;(void)n; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE bs_SetSize(IStream *This, ULARGE_INTEGER s) { (void)This;(void)s; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE bs_CopyTo(IStream *This, IStream *s, ULARGE_INTEGER c, ULARGE_INTEGER *r, ULARGE_INTEGER *w) { (void)This;(void)s;(void)c;(void)r;(void)w; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE bs_Commit(IStream *This, DWORD f) { (void)This;(void)f; return S_OK; }
+static HRESULT STDMETHODCALLTYPE bs_Revert(IStream *This) { (void)This; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE bs_LockRegion(IStream *This, ULARGE_INTEGER o, ULARGE_INTEGER c, DWORD t) { (void)This;(void)o;(void)c;(void)t; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE bs_UnlockRegion(IStream *This, ULARGE_INTEGER o, ULARGE_INTEGER c, DWORD t) { (void)This;(void)o;(void)c;(void)t; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE bs_Stat(IStream *This, STATSTG *p, DWORD f) { (void)This;(void)p;(void)f; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE bs_Clone(IStream *This, IStream **p) { (void)This;*p=NULL; return E_NOTIMPL; }
+static IStreamVtbl g_bs_vtbl = {
+    bs_QI, bs_AddRef, bs_Release, bs_Read, bs_Write, bs_Seek, bs_SetSize, bs_CopyTo,
+    bs_Commit, bs_Revert, bs_LockRegion, bs_UnlockRegion, bs_Stat, bs_Clone
+};
+
+/* Minimal object for CreateDispTypeInfo::Invoke test (includes VT_VARIANT param for H4) */
 typedef struct CalcObj {
     struct CalcVtbl *lpVtbl;
     LONG bias;
 } CalcObj;
 typedef struct CalcVtbl {
     LONG (STDMETHODCALLTYPE *AddBias)(CalcObj *This, LONG a, LONG b);
+    LONG (STDMETHODCALLTYPE *VarEcho)(CalcObj *This, VARIANT v);
 } CalcVtbl;
 static LONG STDMETHODCALLTYPE calc_AddBias(CalcObj *This, LONG a, LONG b) { return This->bias + a + b; }
-static CalcVtbl g_calc_vtbl = { calc_AddBias };
+static LONG STDMETHODCALLTYPE calc_VarEcho(CalcObj *This, VARIANT v) { (void)This; return (v.vt == VT_I4) ? (v.lVal * 2) : -1; }
+static CalcVtbl g_calc_vtbl = { calc_AddBias, calc_VarEcho };
 
 static void test_var_conversions(void)
 {
@@ -499,26 +634,33 @@ static void test_ole_font_picture_typelib(void)
 
 static void test_com_satellites(void)
 {
-    /* 1. olecli32 */
+    /* 1. olecli32 (C2: 64-bit LONG_PTR handles; H8: safe rejection of unregistered objects) */
     HMODULE h_olecli = LoadLibraryA("olecli32.dll");
     CHECK(h_olecli != NULL, "LoadLibrary olecli32");
     if (h_olecli) {
-        typedef LONG (WINAPI *reg_t)(const char *, const char *, LONG, LONG *);
-        typedef LONG (WINAPI *ren_t)(LONG, const char *);
-        typedef LONG (WINAPI *op_t)(LONG);
+        typedef LONG (WINAPI *reg_t)(const char *, const char *, LONG, LONG_PTR *);
+        typedef LONG (WINAPI *ren_t)(LONG_PTR, const char *);
+        typedef LONG (WINAPI *op_t)(LONG_PTR);
         typedef BOOL (WINAPI *meta_t)(HDC);
+        typedef LONG (WINAPI *qt_t)(void *, LONG *);
+        typedef LONG (WINAPI *shn_t)(void *, const char *, const char *);
         reg_t reg = (reg_t)GetProcAddress(h_olecli, "OleRegisterClientDoc");
         ren_t ren = (ren_t)GetProcAddress(h_olecli, "OleRenameClientDoc");
         op_t  sav = (op_t)GetProcAddress(h_olecli, "OleSavedClientDoc");
         op_t  rev = (op_t)GetProcAddress(h_olecli, "OleRevokeClientDoc");
         meta_t meta = (meta_t)GetProcAddress(h_olecli, "OleIsDcMeta");
-        CHECK(reg && ren && sav && rev && meta, "olecli32 exports");
-        LONG lh = 0;
-        CHECK(reg && reg("TestClass", "Doc1", 0, &lh) == 0 && lh != 0, "OleRegisterClientDoc");
+        qt_t qt = (qt_t)GetProcAddress(h_olecli, "OleQueryType");
+        shn_t shn = (shn_t)GetProcAddress(h_olecli, "OleSetHostNames");
+        CHECK(reg && ren && sav && rev && meta && qt && shn, "olecli32 exports");
+        LONG_PTR lh = (LONG_PTR)(intptr_t)0xDEADBEEF12345678LL;
+        CHECK(reg && reg("TestClass", "Doc1", 0, &lh) == 0 && lh > 0 && lh < 0x10000000, "OleRegisterClientDoc 64-bit handle");
         CHECK(ren && ren(lh, "Doc2") == 0, "OleRenameClientDoc");
         CHECK(sav && sav(lh) == 0, "OleSavedClientDoc");
         CHECK(rev && rev(lh) == 0, "OleRevokeClientDoc");
         CHECK(rev && rev(lh) != 0, "OleRevokeClientDoc twice fails");
+        LONG otype = 0;
+        CHECK(qt && qt((void *)(uintptr_t)0x1234, &otype) == 23 /* OLE_ERROR_OBJECT */, "OleQueryType rejects bogus ptr");
+        CHECK(shn && shn((void *)(uintptr_t)0x1234, "A", "B") == 23 /* OLE_ERROR_OBJECT */, "OleSetHostNames rejects bogus ptr");
         HDC dc = CreateCompatibleDC(NULL);
         CHECK(meta && meta(dc) == FALSE, "OleIsDcMeta memdc == FALSE");
         DeleteDC(dc);
@@ -552,15 +694,15 @@ static void test_com_satellites(void)
         FreeLibrary(h_coml2);
     }
 
-    /* 3. olesvr32 */
+    /* 3. olesvr32 (C2: 64-bit LONG_PTR handles) */
     HMODULE h_olesvr = LoadLibraryA("olesvr32.dll");
     CHECK(h_olesvr != NULL, "LoadLibrary olesvr32");
     if (h_olesvr) {
-        typedef LONG (WINAPI *rs_t)(const char *, void *, LONG *, HINSTANCE, LONG);
-        typedef LONG (WINAPI *rsd_t)(LONG, const char *, void *, LONG *);
-        typedef LONG (WINAPI *op_t)(LONG);
-        typedef LONG (WINAPI *unb_t)(LONG, BOOL *);
-        typedef LONG (WINAPI *ren_t)(LONG, const char *);
+        typedef LONG (WINAPI *rs_t)(const char *, void *, LONG_PTR *, HINSTANCE, LONG);
+        typedef LONG (WINAPI *rsd_t)(LONG_PTR, const char *, void *, LONG_PTR *);
+        typedef LONG (WINAPI *op_t)(LONG_PTR);
+        typedef LONG (WINAPI *unb_t)(LONG_PTR, BOOL *);
+        typedef LONG (WINAPI *ren_t)(LONG_PTR, const char *);
         rs_t rs = (rs_t)GetProcAddress(h_olesvr, "OleRegisterServer");
         rsd_t rsd = (rsd_t)GetProcAddress(h_olesvr, "OleRegisterServerDoc");
         op_t blk = (op_t)GetProcAddress(h_olesvr, "OleBlockServer");
@@ -569,13 +711,14 @@ static void test_com_satellites(void)
         op_t revd = (op_t)GetProcAddress(h_olesvr, "OleRevokeServerDoc");
         op_t revs = (op_t)GetProcAddress(h_olesvr, "OleRevokeServer");
         CHECK(rs && rsd && blk && unb && ren && revd && revs, "olesvr32 exports");
-        LONG ls = 0, ld = 0;
+        LONG_PTR ls = (LONG_PTR)(intptr_t)0xDEADBEEF11111111LL;
+        LONG_PTR ld = (LONG_PTR)(intptr_t)0xDEADBEEF22222222LL;
         int dummy_srv = 1, dummy_doc = 2;
         BOOL more = TRUE;
-        CHECK(rs && rs("SrvCls", &dummy_srv, &ls, NULL, 0) == 0 && ls != 0, "OleRegisterServer");
+        CHECK(rs && rs("SrvCls", &dummy_srv, &ls, NULL, 0) == 0 && ls > 0 && ls < 0x10000000, "OleRegisterServer 64-bit handle");
         CHECK(blk && blk(ls) == 0, "OleBlockServer");
         CHECK(unb && unb(ls, &more) == 0 && more == FALSE, "OleUnblockServer");
-        CHECK(rsd && rsd(ls, "DocA", &dummy_doc, &ld) == 0 && ld != 0, "OleRegisterServerDoc");
+        CHECK(rsd && rsd(ls, "DocA", &dummy_doc, &ld) == 0 && ld > 0 && ld < 0x10000000, "OleRegisterServerDoc 64-bit handle");
         CHECK(ren && ren(ld, "DocB") == 0, "OleRenameServerDoc");
         CHECK(revd && revd(ld) == 0, "OleRevokeServerDoc");
         CHECK(revs && revs(ls) == 0, "OleRevokeServer");
@@ -649,17 +792,22 @@ static void test_com_satellites(void)
             }
             wds(hs);
 
-            /* Invalid generic syntax must fail */
-            const WCHAR *bad = L"Bad.Type<Int32>";
-            wcs(bad, (UINT32)wcslen(bad), &hs);
-            CHECK(ro_ptn(hs, &nparts, &parts) == (HRESULT)0x80000018, "RoParseTypeName rejects invalid");
-            wds(hs);
+            /* Invalid generic syntax must fail (including L6 edge cases) */
+            const WCHAR *bad_cases[] = { L"Bad.Type<Int32>", L"A..B", L"A.`1<Int32>", L".Leading", L"Trailing." };
+            for (size_t bi = 0; bi < sizeof(bad_cases) / sizeof(bad_cases[0]); bi++) {
+                wcs(bad_cases[bi], (UINT32)wcslen(bad_cases[bi]), &hs);
+                CHECK(ro_ptn(hs, &nparts, &parts) == (HRESULT)0x80000018, "RoParseTypeName rejects invalid[%zu]", bi);
+                wds(hs);
+            }
 
-            /* RoResolveNamespace */
+            /* RoResolveNamespace (H7 unpaired out-ptrs rejected) */
             const WCHAR *ns = L"Windows.Foundation";
             wcs(ns, (UINT32)wcslen(ns), &hs);
             DWORD nsubs = 0;
             void **subs = NULL;
+            CHECK(ro_rns && ro_rns(hs, NULL, 0, NULL, &nsubs, NULL, NULL, NULL) == E_INVALIDARG, "RoResolveNamespace unpaired files");
+            CHECK(ro_rns && ro_rns(hs, NULL, 0, NULL, NULL, &subs, NULL, NULL) == E_INVALIDARG, "RoResolveNamespace unpaired files2");
+            CHECK(ro_rns && ro_rns(hs, NULL, 0, NULL, NULL, NULL, &nsubs, NULL) == E_INVALIDARG, "RoResolveNamespace unpaired subs");
             CHECK(ro_rns && ro_rns(hs, NULL, 0, NULL, NULL, NULL, &nsubs, &subs) == S_OK && nsubs >= 2 && subs != NULL, "RoResolveNamespace");
             if (subs) {
                 for (DWORD i = 0; i < nsubs; i++) wds(subs[i]);
@@ -671,13 +819,28 @@ static void test_com_satellites(void)
     if (h_wintypes) FreeLibrary(h_wintypes);
     if (h_combase) FreeLibrary(h_combase);
 
-    /* 7. xolehlp (CDECL!) */
+    /* 7. xolehlp (CDECL! + M6 transaction state/retaining codes) */
     HMODULE h_xolehlp = LoadLibraryA("xolehlp.dll");
     CHECK(h_xolehlp != NULL, "LoadLibrary xolehlp");
     if (h_xolehlp) {
         typedef HRESULT (__cdecl *dtc_t)(const char *, const char *, REFIID, DWORD, WORD, void *, void **);
         typedef HRESULT (__cdecl *dtcexa_t)(const char *, const char *, REFIID, DWORD, void *, void **);
         typedef HRESULT (__cdecl *dtcexw_t)(const WCHAR *, const WCHAR *, REFIID, DWORD, void *, void **);
+        typedef struct ITxVtbl {
+            HRESULT (STDMETHODCALLTYPE *QI)(void *, REFIID, void **);
+            ULONG (STDMETHODCALLTYPE *AddRef)(void *);
+            ULONG (STDMETHODCALLTYPE *Release)(void *);
+            HRESULT (STDMETHODCALLTYPE *Commit)(void *, BOOL, DWORD, DWORD);
+            HRESULT (STDMETHODCALLTYPE *Abort)(void *, void *, BOOL, BOOL);
+            HRESULT (STDMETHODCALLTYPE *GetTransactionInfo)(void *, void *);
+        } ITxVtbl;
+        typedef struct ITxDispVtbl {
+            HRESULT (STDMETHODCALLTYPE *QI)(void *, REFIID, void **);
+            ULONG (STDMETHODCALLTYPE *AddRef)(void *);
+            ULONG (STDMETHODCALLTYPE *Release)(void *);
+            HRESULT (STDMETHODCALLTYPE *GetOptionsObject)(void *, void **);
+            HRESULT (STDMETHODCALLTYPE *BeginTransaction)(void *, IUnknown *, LONG, ULONG, void *, void **);
+        } ITxDispVtbl;
         dtc_t dtc = (dtc_t)GetProcAddress(h_xolehlp, "DtcGetTransactionManager");
         dtcexa_t dtca = (dtcexa_t)GetProcAddress(h_xolehlp, "DtcGetTransactionManagerExA");
         dtcexw_t dtcw = (dtcexw_t)GetProcAddress(h_xolehlp, "DtcGetTransactionManagerExW");
@@ -685,7 +848,19 @@ static void test_com_satellites(void)
         static const GUID IID_ITxDisp = { 0x3A6AD9E1, 0x23B9, 0x11CF, { 0xAD,0x60,0x00,0xAA,0x00,0xA7,0x4C,0xCD } };
         IUnknown *disp = NULL;
         CHECK(dtc && dtc(NULL, NULL, &IID_ITxDisp, 0, 0, NULL, (void **)&disp) == S_OK && disp != NULL, "DtcGetTransactionManager");
-        if (disp) IUnknown_Release(disp);
+        if (disp) {
+            ITxDispVtbl *dv = *(ITxDispVtbl **)disp;
+            void *tx = NULL;
+            CHECK(dv->BeginTransaction(disp, NULL, 0x1000, 0, NULL, &tx) == S_OK && tx != NULL, "DTC BeginTransaction");
+            if (tx) {
+                ITxVtbl *tv = *(ITxVtbl **)tx;
+                CHECK(tv->Commit(tx, TRUE, 0, 0) == (HRESULT)0x8004D00F, "DTC Commit(fRetaining=TRUE) == XACT_E_NOTSUPPORTED");
+                CHECK(tv->Commit(tx, FALSE, 0, 0) == S_OK, "DTC Commit(FALSE)");
+                CHECK(tv->Commit(tx, FALSE, 0, 0) == (HRESULT)0x8004D00E, "DTC double Commit == XACT_E_NOTRANSACTION");
+                tv->Release(tx);
+            }
+            IUnknown_Release(disp);
+        }
         disp = NULL;
         CHECK(dtca && dtca(NULL, NULL, &IID_ITxDisp, 0, NULL, (void **)&disp) == S_OK && disp != NULL, "DtcGetTransactionManagerExA");
         if (disp) IUnknown_Release(disp);
@@ -723,18 +898,326 @@ static void test_com_satellites(void)
         FreeLibrary(h_mtx);
     }
 
-    /* 10. rometadata */
+    /* 10. rometadata (C3 full 62-method IMetaDataImport vtable, H1 size cap, H3 uninit [out] VARIANT) */
     HMODULE h_romd = LoadLibraryA("rometadata.dll");
     CHECK(h_romd != NULL, "LoadLibrary rometadata");
     if (h_romd) {
         typedef HRESULT (WINAPI *mdgd_t)(REFCLSID, REFIID, void **);
+        typedef struct IMDDExVtbl {
+            HRESULT (STDMETHODCALLTYPE *QI)(void *, REFIID, void **);
+            ULONG (STDMETHODCALLTYPE *AddRef)(void *);
+            ULONG (STDMETHODCALLTYPE *Release)(void *);
+            HRESULT (STDMETHODCALLTYPE *DefineScope)(void *, REFCLSID, DWORD, REFIID, IUnknown **);
+            HRESULT (STDMETHODCALLTYPE *OpenScope)(void *, const WCHAR *, DWORD, REFIID, IUnknown **);
+            HRESULT (STDMETHODCALLTYPE *OpenScopeOnMemory)(void *, const void *, ULONG, DWORD, REFIID, IUnknown **);
+            HRESULT (STDMETHODCALLTYPE *SetOption)(void *, REFGUID, const VARIANT *);
+            HRESULT (STDMETHODCALLTYPE *GetOption)(void *, REFGUID, VARIANT *);
+        } IMDDExVtbl;
         mdgd_t mdgd = (mdgd_t)GetProcAddress(h_romd, "MetaDataGetDispenser");
         static const GUID CLSID_CMD = { 0xE5CB7A31, 0x7512, 0x11D2, { 0x89,0xCE,0x00,0x80,0xC7,0x92,0xE5,0xD8 } };
         static const GUID IID_MDDEx = { 0x31BCFCE2, 0xDAFB, 0x11D2, { 0x9F,0x81,0x00,0xC0,0x4F,0x79,0xA0,0xA3 } };
+        static const GUID IID_MDImp = { 0x7DAC8207, 0xD3AE, 0x4C75, { 0x9B,0x67,0x92,0x80,0x1A,0x49,0x7D,0x44 } };
+        static const GUID OPT_KEY   = { 0x45101111, 0x2222, 0x3333, { 1,2,3,4,5,6,7,8 } };
         IUnknown *disp = NULL;
         CHECK(mdgd && mdgd(&CLSID_CMD, &IID_MDDEx, (void **)&disp) == S_OK && disp != NULL, "rometadata!MetaDataGetDispenser");
-        if (disp) IUnknown_Release(disp);
+        if (disp) {
+            IMDDExVtbl *dv = *(IMDDExVtbl **)disp;
+            /* H3: GetOption on garbage-filled [out] VARIANT */
+            VARIANT vin; VariantInit(&vin); vin.vt = VT_I4; vin.lVal = 451;
+            CHECK(dv->SetOption(disp, &OPT_KEY, &vin) == S_OK, "RoMD SetOption");
+            VARIANT vout;
+            memset(&vout, 0xCC, sizeof(vout));
+            CHECK(dv->GetOption(disp, &OPT_KEY, &vout) == S_OK && vout.vt == VT_I4 && vout.lVal == 451, "RoMD GetOption uninit [out]");
+
+            /* H1: OpenScopeOnMemory rejects huge cbData cleanly */
+            IUnknown *imp = NULL;
+            BYTE tiny[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+            CHECK(dv->OpenScopeOnMemory(disp, tiny, 0x10000000u, 0, &IID_MDImp, &imp) == (HRESULT)0x80131107 && imp == NULL, "RoMD OpenScopeOnMemory huge cap");
+
+            /* C3: DefineScope -> call IMetaDataImport slots 9, 10, 11, 61, 64 */
+            CHECK(dv->DefineScope(disp, &CLSID_CMD, 0, &IID_MDImp, &imp) == S_OK && imp != NULL, "RoMD DefineScope");
+            if (imp) {
+                void **vtbl = *(void ***)imp;
+                typedef HRESULT (STDMETHODCALLTYPE *find_td_t)(void *, const WCHAR *, uint32_t, uint32_t *);
+                typedef HRESULT (STDMETHODCALLTYPE *get_scope_t)(void *, WCHAR *, ULONG, ULONG *, GUID *);
+                typedef HRESULT (STDMETHODCALLTYPE *get_mod_t)(void *, uint32_t *);
+                typedef BOOL    (STDMETHODCALLTYPE *is_valid_t)(void *, uint32_t);
+                typedef HRESULT (STDMETHODCALLTYPE *is_global_t)(void *, uint32_t, int *);
+                uint32_t td = 99, mod = 0;
+                WCHAR sname[64] = { 0 };
+                ULONG slen = 0;
+                GUID mvid = { 0 };
+                int glob = -1;
+                CHECK(((find_td_t)vtbl[9])(imp, L"Missing", 0, &td) == (HRESULT)0x80131130 && td == 0, "IMetaDataImport[9] FindTypeDefByName");
+                CHECK(((get_scope_t)vtbl[10])(imp, sname, 64, &slen, &mvid) == S_OK && slen > 1 && sname[0] != 0, "IMetaDataImport[10] GetScopeProps");
+                CHECK(((get_mod_t)vtbl[11])(imp, &mod) == S_OK && mod == 0x00000001u, "IMetaDataImport[11] GetModuleFromScope");
+                CHECK(((is_valid_t)vtbl[61])(imp, 0x00000001u) == TRUE, "IMetaDataImport[61] IsValidToken(mod)==TRUE");
+                CHECK(((is_valid_t)vtbl[61])(imp, 0x02009999u) == FALSE, "IMetaDataImport[61] IsValidToken(bad)==FALSE");
+                CHECK(((is_global_t)vtbl[64])(imp, 0x00000001u, &glob) == S_OK && glob == 0, "IMetaDataImport[64] IsGlobal");
+                IUnknown_Release(imp);
+            }
+            IUnknown_Release(disp);
+        }
         FreeLibrary(h_romd);
+    }
+}
+
+static void test_round2_regressions(void)
+{
+    /* C4: VarParseNumFromStr / Var*FromStr leading fractional zeros */
+    {
+        NUMPARSE np;
+        BYTE digs[64];
+        memset(&np, 0, sizeof(np));
+        np.cDig = 64;
+        np.dwInFlags = NUMPRS_STD;
+        CHECK(VarParseNumFromStr(L"0.05", 0x409, 0, &np, digs) == S_OK &&
+              np.cDig == 1 && digs[0] == 5 && np.nPwr10 == -2,
+              "C4 VarParseNumFromStr(0.05) cDig=%d d0=%u pwr=%d", np.cDig, digs[0], np.nPwr10);
+        float r4 = 0;
+        double r8 = 0;
+        SHORT i2 = -1;
+        CHECK(VarR4FromStr(L"0.05", 0x409, 0, &r4) == S_OK && fabsf(r4 - 0.05f) < 1e-6f, "C4 VarR4FromStr(0.05) = %f", r4);
+        CHECK(VarR8FromStr(L"0.00025", 0x409, 0, &r8) == S_OK && fabs(r8 - 0.00025) < 1e-9, "C4 VarR8FromStr(0.00025) = %.8f", r8);
+        CHECK(VarI2FromStr(L"0.09", 0x409, 0, &i2) == S_OK && i2 == 0, "C4 VarI2FromStr(0.09) = %d", (int)i2);
+    }
+
+    /* H6: VarNumFromParseNum bounds & negative hex into CY/DECIMAL */
+    {
+        NUMPARSE np;
+        BYTE digs[8] = { 1, 0 };
+        VARIANT r;
+        VariantInit(&r);
+        memset(&np, 0, sizeof(np));
+        np.cDig = 2;
+        np.nBaseShift = 99;
+        CHECK(VarNumFromParseNum(&np, digs, VTBIT_I4, &r) == E_INVALIDARG, "H6 invalid nBaseShift=99");
+        np.nBaseShift = 0;
+        digs[0] = 15;
+        CHECK(VarNumFromParseNum(&np, digs, VTBIT_I4, &r) == E_INVALIDARG, "H6 invalid decimal digit 15");
+        np.nBaseShift = 4;
+        np.dwOutFlags = NUMPRS_NEG | NUMPRS_HEX_OCT;
+        digs[0] = 1; digs[1] = 0;
+        CHECK(VarNumFromParseNum(&np, digs, VTBIT_CY, &r) == S_OK && r.vt == VT_CY && r.cyVal.int64 == -160000LL, "H6 neg hex -> CY");
+        CHECK(VarNumFromParseNum(&np, digs, VTBIT_DECIMAL, &r) == S_OK && r.vt == VT_DECIMAL &&
+              r.decVal.sign == DECIMAL_NEG && r.decVal.Lo64 == 16, "H6 neg hex -> DECIMAL");
+    }
+
+    /* M2, M3, L3, L4: VarAdd single DISPID_VALUE invoke, VT_UI8 > INT64_MAX, VarCyCmpR8 exactness, VarR8Pow, VarCat BOOL */
+    {
+        TestDisp td;
+        memset(&td, 0, sizeof(td));
+        td.lpVtbl = &g_td_vtbl;
+        td.refs = 1;
+        VariantInit(&td.val);
+        td.val.vt = VT_BSTR;
+        td.val.bstrVal = SysAllocString(L"Foo");
+        VARIANT lhs, rhs, res;
+        VariantInit(&lhs); VariantInit(&rhs); VariantInit(&res);
+        lhs.vt = VT_DISPATCH; lhs.pdispVal = (IDispatch *)&td;
+        rhs.vt = VT_BSTR; rhs.bstrVal = SysAllocString(L"Bar");
+        CHECK(VarAdd(&lhs, &rhs, &res) == S_OK && res.vt == VT_BSTR && wcscmp(res.bstrVal, L"FooBar") == 0 && td.invoke_count == 1,
+              "M2 VarAdd invokes DISPID_VALUE once (got %ld)", (long)td.invoke_count);
+        VariantClear(&res);
+        VariantClear(&rhs);
+        VariantClear(&td.val);
+
+        VARIANT u1, u2;
+        VariantInit(&u1); VariantInit(&u2);
+        u1.vt = VT_UI8; u1.ullVal = 0x8000000000000000ULL;
+        u2.vt = VT_UI8; u2.ullVal = 5ULL;
+        CHECK(VarAdd(&u1, &u2, &res) == S_OK && res.vt == VT_UI8 && res.ullVal == 0x8000000000000005ULL, "M3 VarAdd VT_UI8 > INT64_MAX");
+        CY cymax = { .int64 = 0x7FFFFFFFFFFFFFFFLL };
+        CHECK(VarCyCmpR8(cymax, 922337203685477.625) == VARCMP_LT, "M3 VarCyCmpR8 CY_MAX < 922337203685477.625");
+
+        double p = 0;
+        CHECK(VarR8Pow(-2.0, 0.5, &p) == E_INVALIDARG, "L3 VarR8Pow domain error == E_INVALIDARG");
+        CHECK(VarR8Pow(0.0, -1.0, &p) == DISP_E_DIVBYZERO, "L3 VarR8Pow(0,-1) == DISP_E_DIVBYZERO");
+        CHECK(VarR4CmpR8((float)NAN, 1.0) != VARCMP_EQ, "L3 VarR4CmpR8 NaN != EQ");
+
+        VARIANT vb, vs;
+        VariantInit(&vb); VariantInit(&vs);
+        vb.vt = VT_BOOL; vb.boolVal = VARIANT_TRUE;
+        vs.vt = VT_BSTR; vs.bstrVal = SysAllocString(L"!");
+        CHECK(VarCat(&vb, &vs, &res) == S_OK && res.vt == VT_BSTR && wcscmp(res.bstrVal, L"True!") == 0,
+              "L4 VarCat VT_BOOL = %ls", (res.vt == VT_BSTR && res.bstrVal) ? res.bstrVal : L"(null)");
+        VariantClear(&res);
+        VariantClear(&vs);
+    }
+
+    /* H2, M5, L5: VarFormat* large numbers, VT_NULL, iNumDig>99, quoted specifiers, VAR_TIMEVALUEONLY */
+    {
+        VARIANT v;
+        BSTR out = NULL;
+        VariantInit(&v);
+        v.vt = VT_R8; v.dblVal = 1e300;
+        CHECK(VarFormatNumber(&v, 2, -1, 0, 0, 0, &out) == S_OK && out && wcslen(out) > 300 && wcsstr(out, L"inf") == NULL,
+              "H2 VarFormatNumber(1e300) len=%zu", out ? wcslen(out) : 0);
+        SysFreeString(out); out = NULL;
+
+        v.vt = VT_NULL;
+        CHECK(VarFormatNumber(&v, 2, -1, 0, 0, 0, &out) == S_OK && out && out[0] == 0, "M5 VarFormatNumber(VT_NULL)");
+        SysFreeString(out); out = NULL;
+
+        v.vt = VT_I4; v.lVal = 42;
+        CHECK(VarFormatNumber(&v, 100, -1, 0, 0, 0, &out) == E_INVALIDARG, "M5 VarFormatNumber iNumDig=100");
+        v.vt = VT_R8; v.dblVal = 1.5;
+        CHECK(VarFormat(&v, L"0.000000000000000000000000000000", 0, 0, 0, &out) == S_OK && out &&
+              wcsstr(out, L"nan") == NULL && wcsstr(out, L"inf") == NULL, "H2 VarFormat 30 frac digits");
+        SysFreeString(out); out = NULL;
+
+        UDATE ud;
+        memset(&ud, 0, sizeof(ud));
+        ud.st.wYear = 2024; ud.st.wMonth = 5; ud.st.wDay = 1;
+        DATE dt = 0;
+        VarDateFromUdate(&ud, 0, &dt);
+        v.vt = VT_DATE; v.date = dt;
+        CHECK(VarFormat(&v, L"\"0\" yyyy", 0, 0, 0, &out) == S_OK && out && wcscmp(out, L"0 2024") == 0,
+              "M5 VarFormat quoted spec = %ls", out ? out : L"(null)");
+        SysFreeString(out); out = NULL;
+
+        /* L5: VAR_TIMEVALUEONLY ignores invalid year */
+        memset(&ud, 0, sizeof(ud));
+        ud.st.wYear = 60000; ud.st.wHour = 6; ud.st.wMinute = 0; ud.st.wSecond = 0;
+        CHECK(VarDateFromUdateEx(&ud, 0x409, VAR_TIMEVALUEONLY, &dt) == S_OK && fabs(dt - 0.25) < 1e-9, "L5 VAR_TIMEVALUEONLY");
+    }
+
+    /* C1, H9, H10, L1, L2, M7: Guest IFont/IPicture (no devirt), cbSizeofstruct, HFONT refcount, OleIconToCursor */
+    {
+        FONTDESC fd;
+        memset(&fd, 0, sizeof(fd));
+        fd.cbSizeofstruct = 4;
+        IFont *badf = NULL;
+        CHECK(OleCreateFontIndirect(&fd, &IID_IFont, (void **)&badf) == E_INVALIDARG, "H9 OleCreateFontIndirect small cbSize");
+
+        fd.cbSizeofstruct = sizeof(fd);
+        fd.lpstrName = L"Arial";
+        fd.cySize.int64 = 120000;
+        fd.sWeight = 700;
+        fd.fItalic = TRUE;
+        fd.sCharset = 1;
+        IFont *font = NULL;
+        CHECK(OleCreateFontIndirect(&fd, &IID_IFont, (void **)&font) == S_OK && font != NULL, "C1 OleCreateFontIndirect");
+        if (font) {
+            GuestFont gf = { &g_gf_vtbl, 1, 0 };
+            CHECK(IFont_IsEqual(font, (IFont *)&gf) == S_OK && gf.calls >= 7, "C1 IFont::IsEqual calls guest vtable (calls=%ld)", (long)gf.calls);
+
+            /* H10: AddRefHfont keeps HFONT alive across put_Name */
+            HFONT hf = NULL;
+            CHECK(IFont_get_hFont(font, &hf) == S_OK && hf != NULL, "H10 get_hFont");
+            if (hf) {
+                CHECK(IFont_AddRefHfont(font, hf) == S_OK, "H10 AddRefHfont");
+                BSTR nn = SysAllocString(L"Courier New");
+                CHECK(IFont_put_Name(font, nn) == S_OK, "H10 put_Name");
+                SysFreeString(nn);
+                LOGFONTW lf;
+                memset(&lf, 0, sizeof(lf));
+                CHECK(GetObjectW(hf, sizeof(lf), &lf) > 0, "H10 HFONT still alive while refcounted");
+                CHECK(IFont_ReleaseHfont(font, hf) == S_OK, "H10 ReleaseHfont");
+            }
+            IFont_Release(font);
+        }
+
+        /* C1: Guest IPicture passed to OleSavePictureFile */
+        GuestPic gp = { &g_gp_vtbl, 1, 0 };
+        WCHAR tmpdir[MAX_PATH], gpath[MAX_PATH];
+        GetTempPathW(MAX_PATH, tmpdir);
+        wsprintfW(gpath, L"%sp3_451_guestpic.bin", tmpdir);
+        BSTR bpath = SysAllocString(gpath);
+        CHECK(OleSavePictureFile((IDispatch *)&gp, bpath) == S_OK && gp.save_calls == 1,
+              "C1 OleSavePictureFile invokes guest SaveAsFile (calls=%ld)", (long)gp.save_calls);
+        DeleteFileW(gpath);
+        SysFreeString(bpath);
+
+        /* H9 & L2: OleCreatePictureIndirect size validation & PICTYPE_NONE handle == 0 */
+        struct { UINT cbSizeofstruct; UINT picType; } min_pd = { 8, PICTYPE_NONE };
+        IPicture *npic = NULL;
+        min_pd.cbSizeofstruct = 4;
+        CHECK(OleCreatePictureIndirect((PICTDESC *)&min_pd, &IID_IPicture, FALSE, (void **)&npic) == E_INVALIDARG, "H9 small PICTDESC");
+        min_pd.cbSizeofstruct = 8;
+        CHECK(OleCreatePictureIndirect((PICTDESC *)&min_pd, &IID_IPicture, FALSE, (void **)&npic) == S_OK && npic != NULL, "H9 8-byte PICTYPE_NONE");
+        if (npic) {
+            OLE_HANDLE h = (OLE_HANDLE)0x1234;
+            CHECK(IPicture_get_Handle(npic, &h) == S_OK && h == 0, "L2 PICTYPE_NONE handle == 0");
+            IPicture_Release(npic);
+        }
+
+        /* M7: OleIconToCursor returns NULL on invalid HICON */
+        CHECK(OleIconToCursor(NULL, (HICON)(uintptr_t)0x1234) == NULL, "M7 OleIconToCursor invalid returns NULL");
+    }
+
+    /* C5 & H1: Malformed BMPs & hostile IStream::Read rejected cleanly */
+    {
+        uint8_t bad1[64];
+        memset(bad1, 0, sizeof(bad1));
+        bad1[0] = 'B'; bad1[1] = 'M';
+        *(uint32_t *)(bad1 + 14) = 0xFFFFFFF8u; /* 32-bit wraparound biSize */
+        HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, sizeof(bad1));
+        memcpy(GlobalLock(hg), bad1, sizeof(bad1)); GlobalUnlock(hg);
+        IStream *s = NULL; IPicture *p = NULL;
+        CreateStreamOnHGlobal(hg, TRUE, &s);
+        CHECK(OleLoadPicture(s, sizeof(bad1), FALSE, &IID_IPicture, (void **)&p) != S_OK && p == NULL, "C5 bad biSize wrap");
+        IStream_Release(s);
+
+        uint8_t bad2[64];
+        memset(bad2, 0, sizeof(bad2));
+        bad2[0] = 'B'; bad2[1] = 'M';
+        *(uint32_t *)(bad2 + 10) = 54;
+        *(uint32_t *)(bad2 + 14) = 40;
+        *(int32_t  *)(bad2 + 18) = 2;
+        *(int32_t  *)(bad2 + 22) = (int32_t)0x80000000u; /* INT32_MIN height */
+        *(uint16_t *)(bad2 + 26) = 1;
+        *(uint16_t *)(bad2 + 28) = 24;
+        hg = GlobalAlloc(GMEM_MOVEABLE, sizeof(bad2));
+        memcpy(GlobalLock(hg), bad2, sizeof(bad2)); GlobalUnlock(hg);
+        CreateStreamOnHGlobal(hg, TRUE, &s);
+        CHECK(OleLoadPicture(s, sizeof(bad2), FALSE, &IID_IPicture, (void **)&p) != S_OK && p == NULL, "C5 INT32_MIN height");
+        IStream_Release(s);
+
+        BadStream bs = { &g_bs_vtbl, 1 };
+        CHECK(OleLoadPictureEx((IStream *)&bs, 100, FALSE, &IID_IPicture, 0, 0, 0, (void **)&p) != S_OK && p == NULL, "H1 hostile IStream::Read");
+    }
+
+    /* H3 & H4: DispTypeInfoImpl::Invoke uninit [out] VARIANT + VT_VARIANT param + NULL rgvarg */
+    {
+        PARAMDATA pdata[1] = { { L"v", VT_VARIANT } };
+        METHODDATA mdata[1] = { { L"VarEcho", pdata, 200, 1, CC_STDCALL, 1, DISPATCH_METHOD, VT_I4 } };
+        INTERFACEDATA idata = { mdata, 1 };
+        ITypeInfo *dti = NULL;
+        CHECK(CreateDispTypeInfo(&idata, 0x409, &dti) == S_OK && dti != NULL, "H4 CreateDispTypeInfo VT_VARIANT");
+        if (dti) {
+            CalcObj obj = { &g_calc_vtbl, 0 };
+            DISPPARAMS bad_dp = { NULL, NULL, 1, 0 };
+            VARIANT res;
+            memset(&res, 0xCC, sizeof(res));
+            CHECK(ITypeInfo_Invoke(dti, &obj, 200, DISPATCH_METHOD, &bad_dp, &res, NULL, NULL) == E_INVALIDARG, "H4 NULL rgvarg");
+
+            VARIANT arg; VariantInit(&arg); arg.vt = VT_I4; arg.lVal = 21;
+            DISPPARAMS dp = { &arg, NULL, 1, 0 };
+            memset(&res, 0xCC, sizeof(res)); /* uninitialized [out] VARIANT! */
+            CHECK(ITypeInfo_Invoke(dti, &obj, 200, DISPATCH_METHOD, &dp, &res, NULL, NULL) == S_OK &&
+                  res.vt == VT_I4 && res.lVal == 42, "H3+H4 uninit [out] + VT_VARIANT param = %ld", (long)res.lVal);
+            ITypeInfo_Release(dti);
+        }
+    }
+
+    /* H5: Empty CreateTypeLib2 -> LoadTypeLib round-trip */
+    {
+        WCHAR tmpdir[MAX_PATH], etlb[MAX_PATH];
+        GetTempPathW(MAX_PATH, tmpdir);
+        wsprintfW(etlb, L"%sp3_451_empty.tlb", tmpdir);
+        ICreateTypeLib2 *ctl = NULL;
+        CHECK(CreateTypeLib2(SYS_WIN32, etlb, &ctl) == S_OK && ctl != NULL, "H5 empty CreateTypeLib2");
+        if (ctl) {
+            ICreateTypeLib2_SetName(ctl, L"EmptyLib451");
+            CHECK(ICreateTypeLib2_SaveAllChanges(ctl) == S_OK, "H5 empty SaveAllChanges");
+            ICreateTypeLib2_Release(ctl);
+            ITypeLib *loaded = NULL;
+            CHECK(LoadTypeLib(etlb, &loaded) == S_OK && loaded != NULL && ITypeLib_GetTypeInfoCount(loaded) == 0,
+                  "H5 empty LoadTypeLib roundtrip");
+            if (loaded) ITypeLib_Release(loaded);
+            DeleteFileW(etlb);
+        }
     }
 }
 
@@ -747,6 +1230,7 @@ int main(void)
     test_udate_and_format();
     test_ole_font_picture_typelib();
     test_com_satellites();
+    test_round2_regressions();
     CoUninitialize();
 
     if (g_fail) {

@@ -700,7 +700,8 @@ static WINAPI HRESULT tt_VarParseNumFromStr(const WCHAR *strIn, LCID lcid, ULONG
                         if (!seen_dec) pwr10++;
                     }
                 } else if (seen_dec) {
-                    /* Leading fractional zero before any nonzero digit */
+                    /* Leading fractional zero before any nonzero digit still shifts decimal place */
+                    pwr10--;
                 }
                 p++;
             } else if ((inFlags & NUMPRS_DECIMAL) && !seen_dec && *p == dec_ch) {
@@ -806,50 +807,77 @@ static WINAPI HRESULT tt_VarParseNumFromStr(const WCHAR *strIn, LCID lcid, ULONG
 static WINAPI HRESULT tt_VarNumFromParseNum(NUMPARSE *pnumprs, BYTE *rgbDig, ULONG dwVtBits, VARIANT *pvar)
 {
     if (!pnumprs || !rgbDig || !pvar) return E_INVALIDARG;
-    if (pnumprs->cDig <= 0) return E_INVALIDARG;
+    if (pnumprs->cDig <= 0 || pnumprs->cDig > 4096) return E_INVALIDARG;
     if (!dwVtBits) return E_INVALIDARG;
 
     bool neg = (pnumprs->dwOutFlags & NUMPRS_NEG) != 0;
     int ndig = pnumprs->cDig;
 
-    /* Hex / octal path: assemble unsigned 64-bit integer directly */
-    if (pnumprs->nBaseShift != 0) {
-        int shift = pnumprs->nBaseShift;
+    /* Validate nBaseShift and digit bounds (H6) */
+    int shift = pnumprs->nBaseShift;
+    if (shift != 0 && (shift < 1 || shift > 4)) return E_INVALIDARG;
+    BYTE max_digit = shift ? (BYTE)((1u << shift) - 1u) : 9u;
+    for (int i = 0; i < ndig; i++) {
+        if (rgbDig[i] > max_digit) return E_INVALIDARG;
+    }
+
+    /* Hex / octal / binary path: assemble unsigned 64-bit integer directly */
+    if (shift != 0) {
         uint64_t val = 0;
         for (int i = 0; i < ndig; i++) {
             if (val > (UINT64_MAX >> shift)) return DISP_E_OVERFLOW;
             val = (val << shift) | rgbDig[i];
         }
+        bool is_neg_eff = neg && val != 0;
         tt_VariantInit(pvar);
-        if ((dwVtBits & VTBIT_I2) && val <= 0xFFFFu) {
-            pvar->vt = VT_I2; pvar->iVal = (SHORT)(USHORT)val; return S_OK;
+        if ((dwVtBits & VTBIT_I2) && ((!is_neg_eff && val <= 0xFFFFu) || (is_neg_eff && val <= 32768u))) {
+            pvar->vt = VT_I2; pvar->iVal = is_neg_eff ? (SHORT)(-(int32_t)val) : (SHORT)(USHORT)val; return S_OK;
         }
-        if ((dwVtBits & VTBIT_UI2) && val <= 0xFFFFu) {
+        if ((dwVtBits & VTBIT_UI2) && !is_neg_eff && val <= 0xFFFFu) {
             pvar->vt = VT_UI2; pvar->uiVal = (USHORT)val; return S_OK;
         }
-        if ((dwVtBits & VTBIT_I4) && val <= 0xFFFFFFFFu) {
-            pvar->vt = VT_I4; pvar->lVal = (LONG)(ULONG)val; return S_OK;
+        if ((dwVtBits & VTBIT_I4) && ((!is_neg_eff && val <= 0xFFFFFFFFu) || (is_neg_eff && val <= 0x80000000ull))) {
+            pvar->vt = VT_I4; pvar->lVal = is_neg_eff ? (LONG)(-(int64_t)val) : (LONG)(ULONG)val; return S_OK;
         }
-        if ((dwVtBits & VTBIT_UI4) && val <= 0xFFFFFFFFu) {
+        if ((dwVtBits & VTBIT_UI4) && !is_neg_eff && val <= 0xFFFFFFFFu) {
             pvar->vt = VT_UI4; pvar->ulVal = (ULONG)val; return S_OK;
         }
-        if (dwVtBits & VTBIT_I8) {
-            pvar->vt = VT_I8; pvar->llVal = (LONGLONG)val; return S_OK;
+        if ((dwVtBits & VTBIT_I8) && (!is_neg_eff || val <= (uint64_t)INT64_MAX + 1u)) {
+            pvar->vt = VT_I8; pvar->llVal = is_neg_eff ? (LONGLONG)(0ull - val) : (LONGLONG)val; return S_OK;
         }
-        if (dwVtBits & VTBIT_UI8) {
+        if ((dwVtBits & VTBIT_UI8) && !is_neg_eff) {
             pvar->vt = VT_UI8; pvar->ullVal = val; return S_OK;
         }
-        if ((dwVtBits & VTBIT_UI1) && val <= 0xFFu) {
+        if ((dwVtBits & VTBIT_UI1) && !is_neg_eff && val <= 0xFFu) {
             pvar->vt = VT_UI1; pvar->bVal = (BYTE)val; return S_OK;
         }
-        if ((dwVtBits & VTBIT_I1) && val <= 0xFFu) {
-            pvar->vt = VT_I1; pvar->cVal = (char)(BYTE)val; return S_OK;
+        if ((dwVtBits & VTBIT_I1) && ((!is_neg_eff && val <= 0xFFu) || (is_neg_eff && val <= 128u))) {
+            pvar->vt = VT_I1; pvar->cVal = is_neg_eff ? (char)(-(int)val) : (char)(BYTE)val; return S_OK;
+        }
+        if (dwVtBits & VTBIT_CY) {
+            uint64_t lim = is_neg_eff ? (((uint64_t)INT64_MAX + 1u) / (uint64_t)CY_SCALE)
+                                      : ((uint64_t)INT64_MAX / (uint64_t)CY_SCALE);
+            if (val <= lim) {
+                uint64_t scaled = val * (uint64_t)CY_SCALE;
+                pvar->vt = VT_CY;
+                pvar->cyVal.int64 = is_neg_eff ? (LONGLONG)(0ull - scaled) : (LONGLONG)scaled;
+                return S_OK;
+            }
+        }
+        if (dwVtBits & VTBIT_DECIMAL) {
+            pvar->decVal.wReserved = 0;
+            pvar->decVal.scale = 0;
+            pvar->decVal.sign = is_neg_eff ? 0x80 : 0;
+            pvar->decVal.Hi32 = 0;
+            pvar->decVal.Lo64 = val;
+            pvar->vt = VT_DECIMAL;
+            return S_OK;
         }
         if (dwVtBits & VTBIT_R8) {
-            pvar->vt = VT_R8; pvar->dblVal = (double)val; return S_OK;
+            pvar->vt = VT_R8; pvar->dblVal = is_neg_eff ? -(double)val : (double)val; return S_OK;
         }
         if (dwVtBits & VTBIT_R4) {
-            pvar->vt = VT_R4; pvar->fltVal = (float)val; return S_OK;
+            pvar->vt = VT_R4; pvar->fltVal = is_neg_eff ? -(float)val : (float)val; return S_OK;
         }
         return DISP_E_OVERFLOW;
     }
@@ -1229,9 +1257,10 @@ static WINAPI HRESULT tt_VarDecDiv(const DECIMAL_ *pdecLeft, const DECIMAL_ *pde
     while (!rem.zero() && sc < 28) {
         u192 q10 = q;
         if (q10.mul_u32(10) != 0 || !q10.fits96()) break;
-        if (rem.mul_u32(10) != 0) break;
+        u192 rem10 = rem;
+        if (rem10.mul_u32(10) != 0) break;
         u192 dq, nrem;
-        div_step(rem, den, dq, nrem);
+        div_step(rem10, den, dq, nrem);
         if (q10.add(dq) != 0 || !q10.fits96()) break;
         q = q10;
         rem = nrem;
@@ -1414,12 +1443,13 @@ static WINAPI HRESULT tt_VarCyCmp(CY_ cyLeft, CY_ cyRight)
 static WINAPI HRESULT tt_VarCyCmpR8(CY_ cyLeft, DOUBLE dblRight)
 {
     if (isnan(dblRight)) return VARCMP_LT;
-    if (dblRight < CY_MIN_D) return VARCMP_GT;
-    if (dblRight > CY_MAX_D) return VARCMP_LT;
-    double l = (double)cyLeft.int64 / 10000.0;
-    if (l < dblRight) return VARCMP_LT;
-    if (l > dblRight) return VARCMP_GT;
-    return VARCMP_EQ;
+    if (isinf(dblRight)) return dblRight > 0 ? VARCMP_LT : VARCMP_GT;
+    /* Exact comparison via DECIMAL (avoids 10-bit precision loss and IEEE-754 CY_MAX_D rounding) */
+    DECIMAL_ dl = {};
+    dl.scale = 4;
+    dl.sign = (cyLeft.int64 < 0) ? 0x80 : 0;
+    dl.Lo64 = (cyLeft.int64 < 0) ? (0ull - (uint64_t)cyLeft.int64) : (uint64_t)cyLeft.int64;
+    return tt_VarDecCmpR8(&dl, dblRight);
 }
 
 /* ================================================================== VarR4CmpR8 / VarR8Pow / VarR8Round (3 exports) */
@@ -1427,6 +1457,10 @@ static WINAPI HRESULT tt_VarCyCmpR8(CY_ cyLeft, DOUBLE dblRight)
 static WINAPI HRESULT tt_VarR4CmpR8(float fltLeft, double dblRight)
 {
     double l = (double)fltLeft;
+    bool ln = isnan(l), rn = isnan(dblRight);
+    if (ln && rn) return VARCMP_EQ;
+    if (ln) return VARCMP_LT;
+    if (rn) return VARCMP_GT;
     if (l < dblRight) return VARCMP_LT;
     if (l > dblRight) return VARCMP_GT;
     return VARCMP_EQ;
@@ -1435,7 +1469,11 @@ static WINAPI HRESULT tt_VarR4CmpR8(float fltLeft, double dblRight)
 static WINAPI HRESULT tt_VarR8Pow(double dblLeft, double dblRight, double *pdblResult)
 {
     if (!pdblResult) return E_INVALIDARG;
+    if (isnan(dblLeft) || isnan(dblRight)) return E_INVALIDARG;
+    if (dblLeft < 0.0 && trunc(dblRight) != dblRight) return E_INVALIDARG;
+    if (dblLeft == 0.0 && dblRight < 0.0) return DISP_E_DIVBYZERO;
     double r = pow(dblLeft, dblRight);
+    if (isnan(r)) return E_INVALIDARG;
     if (!isfinite(r)) return DISP_E_OVERFLOW;
     *pdblResult = r;
     return S_OK;
@@ -1835,10 +1873,10 @@ bool vt_is_numeric_like(VARTYPE vt)
     }
 }
 
-HRESULT var_to_r8(const VARIANT *v, double *out)
+HRESULT var_to_r8(const VARIANT *v, double *out, LCID lcid = 0x409)
 {
     VARIANT tmp; tt_VariantInit(&tmp);
-    HRESULT hr = tt_VariantChangeTypeEx(&tmp, v, 0x409, 0, VT_R8);
+    HRESULT hr = tt_VariantChangeTypeEx(&tmp, v, lcid, 0, VT_R8);
     if (hr >= 0) *out = tmp.dblVal;
     return hr;
 }
@@ -1871,7 +1909,11 @@ HRESULT var_to_cy(const VARIANT *v, CY_ *out)
 
 HRESULT var_commit(VARIANT *dst, VARIANT &res)
 {
-    tt_VariantClear(dst);
+    HRESULT hr = tt_VariantClear(dst);
+    if (hr < 0) {
+        tt_VariantClear(&res);
+        return hr;
+    }
     *dst = res;
     return S_OK;
 }
@@ -1936,13 +1978,15 @@ static WINAPI HRESULT tt_VarCat(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
     BSTR bl = nullptr, br = nullptr;
     if (l.vt != VT_NULL && l.vt != VT_EMPTY) {
         VARIANT tmp; tt_VariantInit(&tmp);
-        hr = tt_VariantChangeTypeEx(&tmp, &l, 0x409, 0, VT_BSTR);
+        USHORT fl = (l.vt == VT_BOOL) ? VARIANT_ALPHABOOL : 0;
+        hr = tt_VariantChangeTypeEx(&tmp, &l, 0x409, fl, VT_BSTR);
         if (hr < 0) { tt_VariantClear(&l); tt_VariantClear(&r); return hr; }
         bl = tmp.bstrVal;
     }
     if (r.vt != VT_NULL && r.vt != VT_EMPTY) {
         VARIANT tmp; tt_VariantInit(&tmp);
-        hr = tt_VariantChangeTypeEx(&tmp, &r, 0x409, 0, VT_BSTR);
+        USHORT fl = (r.vt == VT_BOOL) ? VARIANT_ALPHABOOL : 0;
+        hr = tt_VariantChangeTypeEx(&tmp, &r, 0x409, fl, VT_BSTR);
         if (hr < 0) { tt_SysFreeString(bl); tt_VariantClear(&l); tt_VariantClear(&r); return hr; }
         br = tmp.bstrVal;
     }
@@ -1972,12 +2016,18 @@ static WINAPI HRESULT tt_VarAdd(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
         tt_VariantClear(&l); tt_VariantClear(&r);
         return var_commit(pvarResult, res);
     }
-    /* Two strings concatenate in VarAdd; string + EMPTY returns string */
+    /* Two strings concatenate in VarAdd; string + EMPTY returns string (reuse already-resolved l/r!) */
     if ((l.vt == VT_BSTR && r.vt == VT_BSTR) ||
         (l.vt == VT_BSTR && r.vt == VT_EMPTY) ||
         (l.vt == VT_EMPTY && r.vt == VT_BSTR)) {
+        auto vbc = oa_api<HRESULT (WINAPI *)(BSTR, BSTR, BSTR *)>("oleaut32", "VarBstrCat");
+        BSTR out_bstr = nullptr;
+        hr = vbc ? vbc(l.vt == VT_BSTR ? l.bstrVal : nullptr, r.vt == VT_BSTR ? r.bstrVal : nullptr, &out_bstr) : E_FAIL;
         tt_VariantClear(&l); tt_VariantClear(&r);
-        return tt_VarCat(pvarLeft, pvarRight, pvarResult);
+        if (hr < 0) return hr;
+        res.vt = VT_BSTR;
+        res.bstrVal = out_bstr;
+        return var_commit(pvarResult, res);
     }
     if (l.vt == VT_EMPTY && r.vt == VT_EMPTY) {
         res.vt = VT_I2; res.iVal = 0;
@@ -2031,15 +2081,35 @@ static WINAPI HRESULT tt_VarAdd(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
             else { res.vt = VT_R8; res.dblVal = s; }
         }
     } else {
-        int64_t il = 0, ir = 0, sum = 0;
-        hr = var_to_i8(&l, &il);
-        if (hr >= 0) hr = var_to_i8(&r, &ir);
-        if (hr >= 0) {
-            if (__builtin_add_overflow(il, ir, &sum)) {
-                double s = (double)il + (double)ir;
-                res.vt = VT_R8; res.dblVal = s;
-            } else {
-                hr = store_int_arith(sum, pt, &res);
+        /* If either operand is VT_UI8 > INT64_MAX, avoid var_to_i8 overflow (M3) */
+        if ((l.vt == VT_UI8 && l.ullVal > (ULONGLONG)INT64_MAX) ||
+            (r.vt == VT_UI8 && r.ullVal > (ULONGLONG)INT64_MAX)) {
+            double dl = 0.0, dr = 0.0;
+            hr = var_to_r8(&l, &dl);
+            if (hr >= 0) hr = var_to_r8(&r, &dr);
+            if (hr >= 0) {
+                if (l.vt == VT_UI8 && r.vt == VT_UI8) {
+                    ULONGLONG usum = 0;
+                    if (!__builtin_add_overflow(l.ullVal, r.ullVal, &usum)) {
+                        res.vt = VT_UI8; res.ullVal = usum;
+                    } else {
+                        res.vt = VT_R8; res.dblVal = dl + dr;
+                    }
+                } else {
+                    res.vt = VT_R8; res.dblVal = dl + dr;
+                }
+            }
+        } else {
+            int64_t il = 0, ir = 0, sum = 0;
+            hr = var_to_i8(&l, &il);
+            if (hr >= 0) hr = var_to_i8(&r, &ir);
+            if (hr >= 0) {
+                if (__builtin_add_overflow(il, ir, &sum)) {
+                    double s = (double)il + (double)ir;
+                    res.vt = VT_R8; res.dblVal = s;
+                } else {
+                    hr = store_int_arith(sum, pt, &res);
+                }
             }
         }
     }
@@ -2114,14 +2184,28 @@ static WINAPI HRESULT tt_VarSub(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
             else { res.vt = VT_R8; res.dblVal = s; }
         }
     } else {
-        int64_t il = 0, ir = 0, diff = 0;
-        hr = var_to_i8(&l, &il);
-        if (hr >= 0) hr = var_to_i8(&r, &ir);
-        if (hr >= 0) {
-            if (__builtin_sub_overflow(il, ir, &diff)) {
-                res.vt = VT_R8; res.dblVal = (double)il - (double)ir;
-            } else {
-                hr = store_int_arith(diff, pt, &res);
+        if ((l.vt == VT_UI8 && l.ullVal > (ULONGLONG)INT64_MAX) ||
+            (r.vt == VT_UI8 && r.ullVal > (ULONGLONG)INT64_MAX)) {
+            double dl = 0.0, dr = 0.0;
+            hr = var_to_r8(&l, &dl);
+            if (hr >= 0) hr = var_to_r8(&r, &dr);
+            if (hr >= 0) {
+                if (l.vt == VT_UI8 && r.vt == VT_UI8 && l.ullVal >= r.ullVal) {
+                    res.vt = VT_UI8; res.ullVal = l.ullVal - r.ullVal;
+                } else {
+                    res.vt = VT_R8; res.dblVal = dl - dr;
+                }
+            }
+        } else {
+            int64_t il = 0, ir = 0, diff = 0;
+            hr = var_to_i8(&l, &il);
+            if (hr >= 0) hr = var_to_i8(&r, &ir);
+            if (hr >= 0) {
+                if (__builtin_sub_overflow(il, ir, &diff)) {
+                    res.vt = VT_R8; res.dblVal = (double)il - (double)ir;
+                } else {
+                    hr = store_int_arith(diff, pt, &res);
+                }
             }
         }
     }
@@ -2186,14 +2270,33 @@ static WINAPI HRESULT tt_VarMul(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
             else { res.vt = VT_R8; res.dblVal = p; }
         }
     } else {
-        int64_t il = 0, ir = 0, prod = 0;
-        hr = var_to_i8(&l, &il);
-        if (hr >= 0) hr = var_to_i8(&r, &ir);
-        if (hr >= 0) {
-            if (__builtin_mul_overflow(il, ir, &prod)) {
-                res.vt = VT_R8; res.dblVal = (double)il * (double)ir;
-            } else {
-                hr = store_int_arith(prod, pt, &res);
+        if ((l.vt == VT_UI8 && l.ullVal > (ULONGLONG)INT64_MAX) ||
+            (r.vt == VT_UI8 && r.ullVal > (ULONGLONG)INT64_MAX)) {
+            double dl = 0.0, dr = 0.0;
+            hr = var_to_r8(&l, &dl);
+            if (hr >= 0) hr = var_to_r8(&r, &dr);
+            if (hr >= 0) {
+                if (l.vt == VT_UI8 && r.vt == VT_UI8) {
+                    ULONGLONG uprod = 0;
+                    if (!__builtin_mul_overflow(l.ullVal, r.ullVal, &uprod)) {
+                        res.vt = VT_UI8; res.ullVal = uprod;
+                    } else {
+                        res.vt = VT_R8; res.dblVal = dl * dr;
+                    }
+                } else {
+                    res.vt = VT_R8; res.dblVal = dl * dr;
+                }
+            }
+        } else {
+            int64_t il = 0, ir = 0, prod = 0;
+            hr = var_to_i8(&l, &il);
+            if (hr >= 0) hr = var_to_i8(&r, &ir);
+            if (hr >= 0) {
+                if (__builtin_mul_overflow(il, ir, &prod)) {
+                    res.vt = VT_R8; res.dblVal = (double)il * (double)ir;
+                } else {
+                    hr = store_int_arith(prod, pt, &res);
+                }
             }
         }
     }
@@ -2739,9 +2842,9 @@ static WINAPI HRESULT tt_VarCmp(VARIANT *pvarLeft, VARIANT *pvarRight, LCID lcid
         BSTR empty = nullptr;
         res = vbcmp ? vbcmp(l.vt == VT_BSTR ? l.bstrVal : empty, r.vt == VT_BSTR ? r.bstrVal : empty, lcid, dwFlags) : VARCMP_EQ;
     } else if (l.vt == VT_BSTR || r.vt == VT_BSTR) {
-        /* Try numeric comparison first if the string parses as a number; otherwise strings > numbers */
+        /* Try numeric comparison first using caller's lcid; otherwise strings > numbers */
         double dl = 0.0, dr = 0.0;
-        if (var_to_r8(&l, &dl) == S_OK && var_to_r8(&r, &dr) == S_OK) {
+        if (var_to_r8(&l, &dl, lcid) == S_OK && var_to_r8(&r, &dr, lcid) == S_OK) {
             res = dl < dr ? VARCMP_LT : (dl > dr ? VARCMP_GT : VARCMP_EQ);
         } else {
             res = (l.vt == VT_BSTR) ? VARCMP_GT : VARCMP_LT;
@@ -2753,13 +2856,27 @@ static WINAPI HRESULT tt_VarCmp(VARIANT *pvarLeft, VARIANT *pvarRight, LCID lcid
         res = tt_VarCyCmp(l.cyVal, r.cyVal);
     } else if (l.vt == VT_UI8 && r.vt == VT_UI8) {
         res = l.ullVal < r.ullVal ? VARCMP_LT : (l.ullVal > r.ullVal ? VARCMP_GT : VARCMP_EQ);
-    } else if (vt_is_int_type(l.vt) && vt_is_int_type(r.vt) && l.vt != VT_UI8 && r.vt != VT_UI8) {
-        int64_t il = 0, ir = 0;
-        if (var_to_i8(&l, &il) == S_OK && var_to_i8(&r, &ir) == S_OK)
-            res = il < ir ? VARCMP_LT : (il > ir ? VARCMP_GT : VARCMP_EQ);
+    } else if (vt_is_int_type(l.vt) && vt_is_int_type(r.vt)) {
+        if (l.vt == VT_UI8) {
+            int64_t ir = 0;
+            if (var_to_i8(&r, &ir) == S_OK) {
+                if (ir < 0) res = VARCMP_GT;
+                else res = l.ullVal < (uint64_t)ir ? VARCMP_LT : (l.ullVal > (uint64_t)ir ? VARCMP_GT : VARCMP_EQ);
+            }
+        } else if (r.vt == VT_UI8) {
+            int64_t il = 0;
+            if (var_to_i8(&l, &il) == S_OK) {
+                if (il < 0) res = VARCMP_LT;
+                else res = (uint64_t)il < r.ullVal ? VARCMP_LT : ((uint64_t)il > r.ullVal ? VARCMP_GT : VARCMP_EQ);
+            }
+        } else {
+            int64_t il = 0, ir = 0;
+            if (var_to_i8(&l, &il) == S_OK && var_to_i8(&r, &ir) == S_OK)
+                res = il < ir ? VARCMP_LT : (il > ir ? VARCMP_GT : VARCMP_EQ);
+        }
     } else if (vt_is_numeric_like(l.vt) && vt_is_numeric_like(r.vt)) {
         double dl = 0.0, dr = 0.0;
-        if (var_to_r8(&l, &dl) == S_OK && var_to_r8(&r, &dr) == S_OK)
+        if (var_to_r8(&l, &dl, lcid) == S_OK && var_to_r8(&r, &dr, lcid) == S_OK)
             res = dl < dr ? VARCMP_LT : (dl > dr ? VARCMP_GT : VARCMP_EQ);
     }
 
@@ -2798,7 +2915,18 @@ static WINAPI HRESULT tt_BstrFromVector(SAFEARRAY *psa, BSTR *pbstr)
         if (vt != VT_UI1 && vt != VT_I1) return E_INVALIDARG;
     }
     ULONG count = psa->rgsabound[0].cElements;
-    BSTR b = tt_SysAllocStringByteLen((const char *)psa->pvData, count);
+    auto saad = oa_api<HRESULT (WINAPI *)(SAFEARRAY *, void **)>("oleaut32", "SafeArrayAccessData");
+    auto sauad = oa_api<HRESULT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayUnaccessData");
+    if (!saad || !sauad) return E_FAIL;
+    void *data = nullptr;
+    HRESULT hr = saad(psa, &data);
+    if (hr < 0) return hr;
+    if (count > 0 && !data) {
+        sauad(psa);
+        return E_INVALIDARG;
+    }
+    BSTR b = tt_SysAllocStringByteLen((const char *)data, count);
+    sauad(psa);
     if (!b) return E_OUTOFMEMORY;
     *pbstr = b;
     return S_OK;
