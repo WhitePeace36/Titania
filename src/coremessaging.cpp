@@ -132,12 +132,15 @@ constexpr int32_t DQPRIO_HIGH_ = 10;
 constexpr int32_t ASYNC_STARTED_ = 0;
 constexpr int32_t ASYNC_COMPLETED_ = 1;
 
+constexpr HRESULT E_ILLEGAL_METHOD_CALL_ = (HRESULT)0x8000000E;
 constexpr HRESULT E_ILLEGAL_DELEGATE_ASSIGNMENT_ = (HRESULT)0x80000018;
+constexpr HRESULT CLASS_E_CLASSNOTAVAILABLE_CM_ = (HRESULT)0x80040111;
 constexpr HRESULT HRESULT_ALREADY_EXISTS_ = (HRESULT)0x800700B7;
 
 constexpr UINT WM_DQ_WAKE_ = 0x0400 + 0x51;       /* WM_USER + 0x51 */
 constexpr UINT WM_DQ_SHUTDOWN_ = 0x0400 + 0x52;   /* WM_USER + 0x52 */
 constexpr UINT WM_DQ_TIMER_CTL_ = 0x0400 + 0x53;  /* WM_USER + 0x53 */
+constexpr UINT WM_DQ_DESTROY_ = 0x0400 + 0x54;    /* WM_USER + 0x54 */
 constexpr UINT WM_TIMER_ = 0x0113;
 constexpr UINT WM_NCDESTROY_ = 0x0082;
 
@@ -346,8 +349,10 @@ public:
         }
         pthread_mutex_unlock(&lock_);
         if (to_invoke) {
+            AddRef();
             to_invoke->handler->Invoke(this, ASYNC_COMPLETED_);
             to_invoke->release();
+            Release();
         }
         return S_OK;
     }
@@ -365,7 +370,13 @@ public:
         *handler = h;
         return S_OK;
     }
-    HRESULT WINAPI GetResults() override { return S_OK; }
+    HRESULT WINAPI GetResults() override
+    {
+        pthread_mutex_lock(&lock_);
+        int32_t st = status_;
+        pthread_mutex_unlock(&lock_);
+        return st == ASYNC_COMPLETED_ ? S_OK : E_ILLEGAL_METHOD_CALL_;
+    }
 
     HRESULT info_get_id(UINT32 *id) { if (!id) return E_POINTER; *id = id_; return S_OK; }
     HRESULT info_get_status(int32_t *st)
@@ -390,8 +401,10 @@ public:
         }
         pthread_mutex_unlock(&lock_);
         if (to_invoke) {
+            AddRef();
             to_invoke->handler->Invoke(this, ASYNC_COMPLETED_);
             to_invoke->release();
+            Release();
         }
     }
 };
@@ -456,9 +469,10 @@ public:
         int64_t d = interval_100ns_;
         pthread_mutex_unlock(&lock_);
         if (d <= 0) return 1;
-        int64_t ms = (d + 9999) / 10000;
+        uint64_t ud = (uint64_t)d;
+        uint64_t ms = (ud / 10000ull) + ((ud % 10000ull) ? 1ull : 0ull);
         if (ms < 1) ms = 1;
-        if (ms > 0x7FFFFFFF) ms = 0x7FFFFFFF;
+        if (ms > 0x7FFFFFFFull) ms = 0x7FFFFFFFull;
         return (UINT)ms;
     }
 
@@ -583,13 +597,14 @@ public:
 /* ---- DispatcherQueue */
 
 class DispatcherQueueImpl final : public IDispatcherQueue_CM {
+    enum class QState { Running, ShutdownRequested, ShutdownStarting, ShuttingDown, ShutDown };
     LONG refs_ = 1;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     DWORD owner_tid_ = 0;
     HWND msg_hwnd_ = nullptr;
     bool dedicated_ = false;
-    bool shutting_down_ = false;
-    bool shut_down_ = false;
+    QState state_ = QState::Running;
+    int draining_ = 0;
     std::deque<IDispatcherQueueHandler_ *> q_high_;
     std::deque<IDispatcherQueueHandler_ *> q_normal_;
     std::deque<IDispatcherQueueHandler_ *> q_low_;
@@ -614,8 +629,9 @@ class DispatcherQueueImpl final : public IDispatcherQueue_CM {
         }
         pthread_mutex_unlock(&g_dq_table_lock);
 
-        if (msg_hwnd_ && owner_tid_ && cm_current_tid() == owner_tid_) {
-            cm_destroy_window(msg_hwnd_);
+        if (msg_hwnd_) {
+            if (owner_tid_ && cm_current_tid() == owner_tid_) cm_destroy_window(msg_hwnd_);
+            else cm_post_message(msg_hwnd_, WM_DQ_DESTROY_, 0, 0);
             msg_hwnd_ = nullptr;
         }
         for (auto *h : q_high_) if (h) h->Release();
@@ -676,7 +692,7 @@ public:
         pthread_mutex_unlock(&lock_);
     }
 
-    void control_timer(UINT_PTR timer_id, UINT ms, bool start)
+    bool control_timer(UINT_PTR timer_id, UINT ms, bool start)
     {
         HWND h = nullptr;
         DWORD tid = 0;
@@ -684,15 +700,16 @@ public:
         pthread_mutex_lock(&lock_);
         h = msg_hwnd_;
         tid = owner_tid_;
-        active = !shut_down_ && !shutting_down_;
+        active = (state_ == QState::Running || state_ == QState::ShutdownRequested || state_ == QState::ShutdownStarting);
         pthread_mutex_unlock(&lock_);
-        if (!h || (start && !active)) return;
+        if (!h || (start && !active)) return false;
         if (cm_current_tid() == tid) {
             if (start) cm_set_timer(h, timer_id, ms);
             else cm_kill_timer(h, timer_id);
         } else {
             cm_post_message(h, WM_DQ_TIMER_CTL_, (WPARAM)timer_id, (LPARAM)(start ? (LONG_PTR)ms : -1));
         }
+        return true;
     }
 
     void handle_timer_ctl(UINT_PTR timer_id, LPARAM lp)
@@ -722,6 +739,11 @@ public:
 
     void drain_work_items(size_t max_items = 0)
     {
+        AddRef();
+        pthread_mutex_lock(&lock_);
+        draining_++;
+        pthread_mutex_unlock(&lock_);
+
         size_t done = 0;
         for (;;) {
             if (max_items && done >= max_items) {
@@ -742,21 +764,34 @@ public:
             cb->Release();
             done++;
         }
+
+        pthread_mutex_lock(&lock_);
+        draining_--;
+        pthread_mutex_unlock(&lock_);
+        Release();
     }
 
     void perform_shutdown_on_thread()
     {
-        /* 1. Drain any already-enqueued items before stopping (strictly unlocked). */
-        drain_work_items();
+        /* Keep `this` alive across all guest ShutdownStarting / ShutdownCompleted callbacks (H1). */
+        AddRef();
 
-        /* 2. Fire ShutdownStarting handlers (strictly unlocked). */
+        /* Re-entrancy guard (H2): only one caller transitions into ShutdownStarting -> ShutDown. */
         std::vector<HandlerNode *> starting;
         pthread_mutex_lock(&lock_);
-        if (shut_down_) {
+        if (state_ >= QState::ShutdownStarting) {
             pthread_mutex_unlock(&lock_);
+            Release();
             return;
         }
-        shutting_down_ = true;
+        state_ = QState::ShutdownStarting;
+        pthread_mutex_unlock(&lock_);
+
+        /* 1. Drain any already-enqueued items before ShutdownStarting (strictly unlocked). */
+        drain_work_items();
+
+        /* 2. Fire ShutdownStarting handlers (TryEnqueue stays accepted per Windows semantics, M1). */
+        pthread_mutex_lock(&lock_);
         for (auto *n : on_starting_) {
             if (n) { n->addref(); starting.push_back(n); }
         }
@@ -771,18 +806,17 @@ public:
             args->Release();
         }
 
-        /* Drain anything enqueued during ShutdownStarting */
+        /* Drain anything enqueued during ShutdownStarting (M1). */
         drain_work_items();
 
-        /* 3. Stop all active timers and tear down message window. */
+        /* 3. Stop accepting new work items, stop active timers, and tear down message window. */
         std::vector<DispatcherQueueTimerImpl *> active_timers;
         std::vector<HandlerNode *> completed;
-        std::vector<ShutdownAsyncAction *> actions;
         HWND hwnd_to_destroy = nullptr;
         DWORD tid_to_remove = 0;
         bool is_dedicated = false;
         pthread_mutex_lock(&lock_);
-        shut_down_ = true;
+        state_ = QState::ShuttingDown;
         hwnd_to_destroy = msg_hwnd_;
         msg_hwnd_ = nullptr;
         tid_to_remove = owner_tid_;
@@ -791,8 +825,10 @@ public:
         for (auto *n : on_completed_) {
             if (n) { n->addref(); completed.push_back(n); }
         }
-        actions.swap(shutdown_actions_);
         pthread_mutex_unlock(&lock_);
+
+        /* Drain any item that raced in just before state_ flipped to ShuttingDown. */
+        drain_work_items();
 
         for (auto *t : active_timers) {
             if (hwnd_to_destroy) cm_kill_timer(hwnd_to_destroy, t->timer_id());
@@ -801,26 +837,39 @@ public:
         }
 
         pthread_mutex_lock(&g_dq_table_lock);
-        for (auto it = g_hwnd_queues.begin(); it != g_hwnd_queues.end(); ++it) {
-            if (it->second == this) { g_hwnd_queues.erase(it); break; }
+        for (auto it = g_hwnd_queues.begin(); it != g_hwnd_queues.end();) {
+            if (it->second == this) it = g_hwnd_queues.erase(it);
+            else ++it;
         }
-        for (auto it = g_tid_queues.begin(); it != g_tid_queues.end(); ++it) {
-            if (it->second == this && it->first == tid_to_remove) { g_tid_queues.erase(it); break; }
+        for (auto it = g_tid_queues.begin(); it != g_tid_queues.end();) {
+            if (it->second == this && it->first == tid_to_remove) it = g_tid_queues.erase(it);
+            else ++it;
         }
         pthread_mutex_unlock(&g_dq_table_lock);
 
-        if (hwnd_to_destroy) cm_destroy_window(hwnd_to_destroy);
+        if (hwnd_to_destroy) {
+            if (tid_to_remove && cm_current_tid() == tid_to_remove) cm_destroy_window(hwnd_to_destroy);
+            else cm_post_message(hwnd_to_destroy, WM_DQ_DESTROY_, 0, 0);
+        }
 
-        /* 4. Fire ShutdownCompleted handlers & complete pending ShutdownQueueAsync actions (strictly unlocked). */
+        /* 4. Fire ShutdownCompleted handlers & complete all pending ShutdownQueueAsync actions (unlocked). */
         for (auto *n : completed) {
             n->handler->Invoke(this, nullptr);
             n->release();
         }
+
+        std::vector<ShutdownAsyncAction *> actions;
+        pthread_mutex_lock(&lock_);
+        state_ = QState::ShutDown;
+        actions.swap(shutdown_actions_);
+        pthread_mutex_unlock(&lock_);
+
         for (auto *a : actions) {
             a->mark_completed();
             a->Release();
         }
         if (is_dedicated) cm_post_quit(0);
+        Release();
     }
 
     HRESULT request_shutdown(IAsyncAction_CM **out_action)
@@ -829,7 +878,7 @@ public:
         ShutdownAsyncAction *act = nullptr;
 
         pthread_mutex_lock(&lock_);
-        if (shut_down_) {
+        if (state_ == QState::ShutDown) {
             pthread_mutex_unlock(&lock_);
             if (out_action) {
                 act = new ShutdownAsyncAction(true);
@@ -837,25 +886,32 @@ public:
             }
             return S_OK;
         }
-        shutting_down_ = true;
-        bool has_pending = !q_high_.empty() || !q_normal_.empty() || !q_low_.empty();
-        HWND h = msg_hwnd_;
-        DWORD tid = owner_tid_;
-        bool is_dedicated = dedicated_;
         if (out_action) {
             act = new ShutdownAsyncAction(false);
             act->AddRef();   /* queue holds one ref, caller gets the other */
             shutdown_actions_.push_back(act);
             *out_action = act;
         }
+        if (state_ >= QState::ShutdownStarting) {
+            /* Already executing shutdown on dispatcher thread: outer shutdown will complete `act` (H2). */
+            pthread_mutex_unlock(&lock_);
+            return S_OK;
+        }
+        bool first_request = (state_ == QState::Running);
+        state_ = QState::ShutdownRequested;
+        bool has_pending = !q_high_.empty() || !q_normal_.empty() || !q_low_.empty();
+        bool in_drain = draining_ > 0;
+        HWND h = msg_hwnd_;
+        DWORD tid = owner_tid_;
+        bool is_dedicated = dedicated_;
         pthread_mutex_unlock(&lock_);
 
-        if (!is_dedicated && cm_current_tid() == tid && !has_pending) {
-            /* Current-thread queue with empty work queue: shut down synchronously on this thread */
+        if (!is_dedicated && cm_current_tid() == tid && !has_pending && !in_drain) {
+            /* Current-thread queue with empty work queue outside Invoke(): shut down synchronously */
             perform_shutdown_on_thread();
-        } else if (h) {
+        } else if (h && first_request) {
             cm_post_message(h, WM_DQ_SHUTDOWN_, 0, 0);
-        } else if (act) {
+        } else if (!h && cm_current_tid() == tid) {
             perform_shutdown_on_thread();
         }
         return S_OK;
@@ -937,7 +993,7 @@ public:
         HWND h = nullptr;
         bool ok = false;
         pthread_mutex_lock(&lock_);
-        if (!shut_down_ && !shutting_down_ && msg_hwnd_) {
+        if (state_ <= QState::ShutdownStarting && msg_hwnd_) {
             if (priority >= DQPRIO_HIGH_) q_high_.push_back(callback);
             else if (priority <= DQPRIO_LOW_) q_low_.push_back(callback);
             else q_normal_.push_back(callback);
@@ -1032,6 +1088,7 @@ DispatcherQueueTimerImpl::DispatcherQueueTimerImpl(DispatcherQueueImpl *q, UINT_
 DispatcherQueueTimerImpl::~DispatcherQueueTimerImpl()
 {
     if (queue_) {
+        queue_->control_timer(timer_id_, 0, false);
         queue_->unregister_timer(this);
         queue_->Release();
     }
@@ -1042,10 +1099,10 @@ DispatcherQueueTimerImpl::~DispatcherQueueTimerImpl()
 HRESULT WINAPI DispatcherQueueTimerImpl::Start()
 {
     UINT ms = interval_ms();
+    if (!queue_ || !queue_->control_timer(timer_id_, ms, true)) return S_OK;
     pthread_mutex_lock(&lock_);
     running_ = true;
     pthread_mutex_unlock(&lock_);
-    if (queue_) queue_->control_timer(timer_id_, ms, true);
     return S_OK;
 }
 
@@ -1097,6 +1154,10 @@ void DispatcherQueueTimerImpl::fire_on_dispatcher_thread()
 
 LRESULT WINAPI dq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (msg == WM_DQ_DESTROY_) {
+        cm_destroy_window(hwnd);
+        return 0;
+    }
     if (msg == WM_DQ_WAKE_ || msg == WM_DQ_SHUTDOWN_ || msg == WM_DQ_TIMER_CTL_ || msg == WM_TIMER_) {
         DispatcherQueueImpl *q = nullptr;
         pthread_mutex_lock(&g_dq_table_lock);
@@ -1110,6 +1171,11 @@ LRESULT WINAPI dq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             else if (msg == WM_DQ_TIMER_CTL_) q->handle_timer_ctl((UINT_PTR)wp, lp);
             else if (msg == WM_TIMER_) q->handle_wm_timer((UINT_PTR)wp);
             q->Release();
+            return 0;
+        }
+        if (msg == WM_DQ_SHUTDOWN_) {
+            /* Queue already destroyed cross-thread (H3): destroy orphaned message window on owning thread. */
+            cm_destroy_window(hwnd);
             return 0;
         }
     }
@@ -1531,7 +1597,43 @@ static WINAPI HRESULT tt_CreateDispatcherQueueController(DispatcherQueueOptions_
     return create_dq_controller_impl(options, dispatcherQueueController);
 }
 
+static WINAPI HRESULT tt_cm_DllCanUnloadNow() { return S_FALSE; }
+
+static WINAPI HRESULT tt_cm_DllGetActivationFactory(HSTRING activatableClassId, tt::IActivationFactory **factory)
+{
+    if (!factory) return E_POINTER;
+    *factory = nullptr;
+    uint32_t len = 0;
+    const WCHAR *buf = tt_hstring_buffer(activatableClassId, &len);
+    if (!buf || !len) return E_INVALIDARG;
+    static const char16_t k_dq[] = u"Windows.System.DispatcherQueue";
+    static const char16_t k_dqc[] = u"Windows.System.DispatcherQueueController";
+    if (len == (sizeof(k_dq) / sizeof(char16_t) - 1) && !memcmp(buf, k_dq, len * sizeof(WCHAR)))
+        return dq_factory(IID_IActivationFactory, (void **)factory);
+    if (len == (sizeof(k_dqc) / sizeof(char16_t) - 1) && !memcmp(buf, k_dqc, len * sizeof(WCHAR)))
+        return dqc_factory(IID_IActivationFactory, (void **)factory);
+    return CLASS_E_CLASSNOTAVAILABLE_CM_;
+}
+
 /* ================================================================== twinapi.appcore.dll exports */
+
+static WINAPI HRESULT tt_ta_DllCanUnloadNow() { return S_FALSE; }
+
+static WINAPI HRESULT tt_ta_DllGetActivationFactory(HSTRING activatableClassId, tt::IActivationFactory **factory)
+{
+    (void)activatableClassId;
+    if (!factory) return E_POINTER;
+    *factory = nullptr;
+    return CLASS_E_CLASSNOTAVAILABLE_CM_;
+}
+
+static WINAPI HRESULT tt_ta_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    if (!ppv) return E_POINTER;
+    *ppv = nullptr;
+    if (!rclsid || !riid) return E_INVALIDARG;
+    return CLASS_E_CLASSNOTAVAILABLE_CM_;
+}
 
 static WINAPI ULONG tt_RegisterAppStateChangeNotification(void *routine, void *context, void **registration)
 {
@@ -1588,10 +1690,15 @@ static WINAPI void tt_UnregisterAppConstrainedChangeNotification(void *registrat
 }
 
 TT_EXPORTS("coremessaging", coremessaging,
-    TT_X(CreateDispatcherQueueController))
+    TT_X(CreateDispatcherQueueController),
+    { "DllCanUnloadNow", (void *)tt_cm_DllCanUnloadNow },
+    { "DllGetActivationFactory", (void *)tt_cm_DllGetActivationFactory })
 
 TT_EXPORTS("twinapi.appcore", twinapi_appcore,
     TT_X(RegisterAppStateChangeNotification),
     TT_X(UnregisterAppStateChangeNotification),
     TT_X(RegisterAppConstrainedChangeNotification),
-    TT_X(UnregisterAppConstrainedChangeNotification))
+    TT_X(UnregisterAppConstrainedChangeNotification),
+    { "DllCanUnloadNow", (void *)tt_ta_DllCanUnloadNow },
+    { "DllGetActivationFactory", (void *)tt_ta_DllGetActivationFactory },
+    { "DllGetClassObject", (void *)tt_ta_DllGetClassObject })

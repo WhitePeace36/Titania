@@ -2995,9 +2995,17 @@ struct IOleWindow_acc : tt::IUnknown {
     virtual HRESULT WINAPI ContextSensitiveHelp(BOOL fEnterMode) = 0;
 };
 
+struct IEnumVARIANT_acc : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG celt, AccVar_ *rgVar, ULONG *pCeltFetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG celt) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumVARIANT_acc **ppEnum) = 0;
+};
+
 namespace {
 
 TT_GUID(IID_IDispatch_acc, 0x00020400, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IEnumVARIANT_acc, 0x00020404, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IAccessible_acc, 0x618736E0, 0x3C3D, 0x11CF, 0x81, 0x0C, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
 TT_GUID(IID_IOleWindow_acc, 0x00000114, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 
@@ -3370,6 +3378,22 @@ public:
         *pxLeft = *pyTop = *pcxWidth = *pcyHeight = 0;
         if (!is_self(varID)) return E_INVALIDARG_;
         if (!tt_window_get(hwnd_)) return E_FAIL;
+        if (objid_ == OBJID_CLIENT_) {
+            typedef BOOL (WINAPI *gcr_t)(HWND, RECT *);
+            typedef BOOL (WINAPI *cts_t)(HWND, POINT *);
+            static void *s1_, *s2_;
+            auto pGcr = (gcr_t)tt_cached_builtin(&s1_, "user32", "GetClientRect");
+            auto pCts = (cts_t)tt_cached_builtin(&s2_, "user32", "ClientToScreen");
+            RECT rc = {};
+            if (!pGcr || !pCts || !pGcr(hwnd_, &rc)) return E_FAIL;
+            POINT tl = { rc.left, rc.top };
+            if (!pCts(hwnd_, &tl)) return E_FAIL;
+            *pxLeft = tl.x;
+            *pyTop = tl.y;
+            *pcxWidth = rc.right - rc.left;
+            *pcyHeight = rc.bottom - rc.top;
+            return S_OK;
+        }
         typedef BOOL (WINAPI *gwr_t)(HWND, RECT *);
         static void *slot_;
         auto pGwr = (gwr_t)tt_cached_builtin(&slot_, "user32", "GetWindowRect");
@@ -3505,7 +3529,8 @@ static WINAPI HRESULT tt_ObjectFromLresult(LRESULT lResult, const GUID *riid, WP
     if (!ppvObject) return E_INVALIDARG_;
     *ppvObject = nullptr;
     if (!riid) return E_INVALIDARG_;
-    if (lResult <= 0) return E_FAIL;
+    if (lResult < 0) return (HRESULT)lResult;
+    if (lResult == 0) return E_FAIL;
 
     tt::IUnknown *obj = nullptr;
     pthread_mutex_lock(&acc_lres_lock);
@@ -3563,10 +3588,10 @@ static WINAPI HRESULT tt_AccessibleObjectFromWindow(HWND hwnd, DWORD dwId, const
 
 static WINAPI HRESULT tt_AccessibleObjectFromEvent(HWND hwnd, DWORD dwId, DWORD dwChildId, IAccessible_acc **ppacc, AccVar_ *pvarChild)
 {
-    if (!ppacc) return E_INVALIDARG_;
+    if (!ppacc || !pvarChild) return E_INVALIDARG_;
     *ppacc = nullptr;
     AccVar_ empty = {};
-    if (pvarChild) memcpy(pvarChild, &empty, sizeof empty);
+    memcpy(pvarChild, &empty, sizeof empty);
 
     IAccessible_acc *acc = nullptr;
     HRESULT hr = tt_AccessibleObjectFromWindow(hwnd, dwId, &IID_IAccessible_acc, (void **)&acc);
@@ -3574,10 +3599,8 @@ static WINAPI HRESULT tt_AccessibleObjectFromEvent(HWND hwnd, DWORD dwId, DWORD 
 
     if (dwChildId == (DWORD)CHILDID_SELF_) {
         *ppacc = acc;
-        if (pvarChild) {
-            AccVar_ v = {}; v.vt = VT_I4; v.lVal = CHILDID_SELF_;
-            memcpy(pvarChild, &v, sizeof v);
-        }
+        AccVar_ v = {}; v.vt = VT_I4; v.lVal = CHILDID_SELF_;
+        memcpy(pvarChild, &v, sizeof v);
         return S_OK;
     }
 
@@ -3593,17 +3616,13 @@ static WINAPI HRESULT tt_AccessibleObjectFromEvent(HWND hwnd, DWORD dwId, DWORD 
         acc->Release();
         if (hr < 0 || !child_acc) return hr < 0 ? hr : E_NOINTERFACE;
         *ppacc = child_acc;
-        if (pvarChild) {
-            AccVar_ v = {}; v.vt = VT_I4; v.lVal = CHILDID_SELF_;
-            memcpy(pvarChild, &v, sizeof v);
-        }
+        AccVar_ v = {}; v.vt = VT_I4; v.lVal = CHILDID_SELF_;
+        memcpy(pvarChild, &v, sizeof v);
         return S_OK;
     }
     *ppacc = acc;
-    if (pvarChild) {
-        AccVar_ v = {}; v.vt = VT_I4; v.lVal = (LONG)dwChildId;
-        memcpy(pvarChild, &v, sizeof v);
-    }
+    AccVar_ v = {}; v.vt = VT_I4; v.lVal = (LONG)dwChildId;
+    memcpy(pvarChild, &v, sizeof v);
     return S_OK;
 }
 
@@ -3664,14 +3683,34 @@ static WINAPI HRESULT tt_AccessibleObjectFromPoint(POINT ptScreen, IAccessible_a
 
 static WINAPI HRESULT tt_AccessibleChildren(IAccessible_acc *paccContainer, LONG iChildStart, LONG cChildren, AccVar_ *rgvarChildren, LONG *pcObtained)
 {
-    if (!paccContainer || !rgvarChildren || !pcObtained || iChildStart < 0 || cChildren < 0) return E_INVALIDARG_;
+    if (!paccContainer || !pcObtained || (!rgvarChildren && cChildren > 0) || iChildStart < 0 || cChildren < 0)
+        return E_INVALIDARG_;
     *pcObtained = 0;
+    if (cChildren == 0) return S_OK;
     AccVar_ empty = {};
     for (LONG i = 0; i < cChildren; i++) memcpy(&rgvarChildren[i], &empty, sizeof empty);
+
+    /* Prefer IEnumVARIANT when the IAccessible container exposes it (Chromium/WinForms/MSAA). */
+    IEnumVARIANT_acc *ev = nullptr;
+    if (paccContainer->QueryInterface(IID_IEnumVARIANT_acc, (void **)&ev) == S_OK && ev) {
+        HRESULT hr = ev->Reset();
+        if (hr >= 0 && iChildStart > 0) hr = ev->Skip((ULONG)iChildStart);
+        if (hr == S_OK) {
+            ULONG fetched = 0;
+            hr = ev->Next((ULONG)cChildren, rgvarChildren, &fetched);
+            ev->Release();
+            if (hr < 0) return hr;
+            *pcObtained = (LONG)fetched;
+            return ((LONG)fetched == cChildren) ? S_OK : S_FALSE;
+        }
+        ev->Release();
+        return hr < 0 ? hr : S_FALSE;
+    }
+
     LONG total = 0;
     HRESULT hr = paccContainer->get_accChildCount(&total);
     if (hr < 0) return hr;
-    if (total <= iChildStart || cChildren == 0) return S_FALSE;
+    if (total <= iChildStart) return S_FALSE;
     LONG n = (total - iChildStart < cChildren) ? (total - iChildStart) : cChildren;
     for (LONG i = 0; i < n; i++) {
         AccVar_ id = {}; id.vt = VT_I4; id.lVal = iChildStart + i + 1;
