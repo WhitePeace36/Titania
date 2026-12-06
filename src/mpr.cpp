@@ -187,13 +187,23 @@ static std::u16string u8_to_u16(const std::string &s)
     return r;
 }
 
-static std::string u16_to_u8(const std::u16string &s)
+static std::u16string acp_to_u16(const std::string &s)
 {
     if (s.empty()) return {};
-    char *u = tt_w2u(reinterpret_cast<LPCWSTR>(s.c_str()), (int)s.size());
-    if (!u) return {};
-    std::string r(u);
-    free(u);
+    WCHAR *w = tt_acp2w(s.c_str(), (int)s.size());
+    if (!w) return {};
+    std::u16string r(reinterpret_cast<const char16_t *>(w));
+    free(w);
+    return r;
+}
+
+static std::string u16_to_acp(const std::u16string &s)
+{
+    if (s.empty()) return {};
+    char *a = tt_w2acp(reinterpret_cast<LPCWSTR>(s.c_str()), (int)s.size());
+    if (!a) return {};
+    std::string r(a);
+    free(a);
     return r;
 }
 
@@ -236,11 +246,25 @@ static bool read_guest_astr(LPCSTR p, std::string &out, size_t max_chars = 32768
     return true;
 }
 
+static bool probe_guest_wstr(LPCWSTR p, size_t max_chars = 32768)
+{
+    if (!p) return true;
+    size_t len = 0;
+    return tt_safe_wcsnlen(p, max_chars + 1, &len) && len <= max_chars;
+}
+
+static bool probe_guest_astr(LPCSTR p, size_t max_chars = 32768)
+{
+    if (!p) return true;
+    size_t len = 0;
+    return tt_safe_strnlen(p, 1, max_chars + 1, &len) && len <= max_chars;
+}
+
 static bool read_guest_astr_as_u16(LPCSTR p, std::u16string &out, size_t max_chars = 32768)
 {
     std::string a;
     if (!read_guest_astr(p, a, max_chars)) return false;
-    out = u8_to_u16(a);
+    out = acp_to_u16(a);
     return true;
 }
 
@@ -256,8 +280,8 @@ static bool is_valid_drive_name(const std::u16string &s)
 {
     if (s.size() == 2 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':')
         return true;
-    /* LPT1..LPT9 or COM1..COM9 */
-    if (s.size() >= 4 && s.size() <= 5 && s.back() == ':') {
+    /* LPT1..LPT9 or COM1..COM9 (optional trailing ':') */
+    if (s.size() == 4 || (s.size() == 5 && s[4] == ':')) {
         std::u16string u = upper_u16(s);
         if ((u.compare(0, 3, u"LPT") == 0 || u.compare(0, 3, u"COM") == 0) &&
             u[3] >= '1' && u[3] <= '9')
@@ -292,7 +316,7 @@ static DWORD write_out_wstr(const std::u16string &val, LPWSTR buf, LPDWORD cch)
 static DWORD write_out_astr(const std::u16string &val_u16, LPSTR buf, LPDWORD cch)
 {
     if (!cch || !tt_mem_writable(cch, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
-    std::string val = u16_to_u8(val_u16);
+    std::string val = u16_to_acp(val_u16);
     DWORD need = (DWORD)(val.size() + 1);
     if (*cch < need) {
         *cch = need;
@@ -393,7 +417,7 @@ static uintptr_t cur_tid_key() { return (uintptr_t)pthread_self(); }
 static DWORD add_connection_core(const std::u16string &local_in, const std::u16string &remote_in,
     const std::u16string &comment_in, const std::u16string &provider_in,
     const std::u16string &username_in, DWORD res_type, DWORD flags,
-    std::u16string *assigned_access, DWORD *result_flags)
+    bool out_is_wide, void *accessName, LPDWORD bufSize, LPDWORD result_out)
 {
     if (remote_in.empty()) return wnet_ret(WN_BAD_NETNAME_);
     if (res_type != RESOURCETYPE_ANY_ && res_type != RESOURCETYPE_DISK_ && res_type != RESOURCETYPE_PRINT_)
@@ -408,10 +432,11 @@ static DWORD add_connection_core(const std::u16string &local_in, const std::u16s
     auto &st = mpr_state();
     std::lock_guard<std::mutex> lk(st.mu);
 
+    DWORD rflags = 0;
     if (local.empty() && (flags & CONNECT_REDIRECT_)) {
         local = st.pick_free_drive_locked();
         if (local.empty()) return wnet_ret(WN_ALREADY_CONNECTED_);
-        if (result_flags) *result_flags = CONNECT_LOCALDRIVE_;
+        rflags = CONNECT_LOCALDRIVE_;
     }
 
     if (!local.empty()) {
@@ -422,6 +447,15 @@ static DWORD add_connection_core(const std::u16string &local_in, const std::u16s
         }
     }
 
+    /* Validate and populate caller's accessName buffer BEFORE committing the connection. */
+    if (accessName) {
+        const std::u16string &assigned = local.empty() ? remote_in : local;
+        DWORD werr = out_is_wide
+            ? write_out_wstr(assigned, (LPWSTR)accessName, bufSize)
+            : write_out_astr(assigned, (LPSTR)accessName, bufSize);
+        if (werr != WN_NO_ERROR_) return werr;
+    }
+
     WNetConn c;
     c.local_name  = local;
     c.remote_name = remote_in;
@@ -430,8 +464,8 @@ static DWORD add_connection_core(const std::u16string &local_in, const std::u16s
     c.username    = username_in.empty() ? u8_to_u16(tt_user_name()) : username_in;
     c.type        = (res_type == RESOURCETYPE_ANY_) ? RESOURCETYPE_DISK_ : res_type;
     c.persistent  = (flags & CONNECT_UPDATE_PROFILE_) != 0;
-    if (assigned_access) *assigned_access = local.empty() ? remote_in : local;
     st.conns.push_back(std::move(c));
+    if (result_out) *result_out = rflags;
     return WN_NO_ERROR_;
 }
 
@@ -483,54 +517,48 @@ static DWORD resolve_universal_core(const std::u16string &path, std::u16string &
  * 1. Connection Management APIs
  * ============================================================================ */
 
-static DWORD cancel_connection_core(const std::u16string &name);
-
 static WINAPI DWORD tt_WNetAddConnectionW(LPCWSTR remote, LPCWSTR password, LPCWSTR local)
 {
-    (void)password;
     if (!remote) return wnet_ret(WN_BAD_POINTER_);
-    std::u16string rem, loc, pwd;
+    std::u16string rem, loc;
     if (!read_guest_wstr(remote, rem, 4096) || !read_guest_wstr(local, loc, 64) ||
-        !read_guest_wstr(password, pwd, 512)) return wnet_ret(WN_BAD_POINTER_);
-    return add_connection_core(loc, rem, {}, {}, {}, RESOURCETYPE_DISK_, 0, nullptr, nullptr);
+        !probe_guest_wstr(password, 512)) return wnet_ret(WN_BAD_POINTER_);
+    return add_connection_core(loc, rem, {}, {}, {}, RESOURCETYPE_DISK_, 0, true, nullptr, nullptr, nullptr);
 }
 
 static WINAPI DWORD tt_WNetAddConnectionA(LPCSTR remote, LPCSTR password, LPCSTR local)
 {
-    (void)password;
     if (!remote) return wnet_ret(WN_BAD_POINTER_);
-    std::u16string rem, loc, pwd;
+    std::u16string rem, loc;
     if (!read_guest_astr_as_u16(remote, rem, 4096) || !read_guest_astr_as_u16(local, loc, 64) ||
-        !read_guest_astr_as_u16(password, pwd, 512)) return wnet_ret(WN_BAD_POINTER_);
-    return add_connection_core(loc, rem, {}, {}, {}, RESOURCETYPE_DISK_, 0, nullptr, nullptr);
+        !probe_guest_astr(password, 512)) return wnet_ret(WN_BAD_POINTER_);
+    return add_connection_core(loc, rem, {}, {}, {}, RESOURCETYPE_DISK_, 0, false, nullptr, nullptr, nullptr);
 }
 
 static WINAPI DWORD tt_WNetAddConnection2W(NETRESOURCEW_ *res, LPCWSTR password, LPCWSTR username, DWORD flags)
 {
-    (void)password;
     if (!res || !tt_mem_readable(res, sizeof(NETRESOURCEW_))) return wnet_ret(WN_BAD_POINTER_);
-    std::u16string loc, rem, cmt, prv, usr, pwd;
+    std::u16string loc, rem, cmt, prv, usr;
     if (!read_guest_wstr(res->lpLocalName, loc, 64) ||
         !read_guest_wstr(res->lpRemoteName, rem, 4096) ||
         !read_guest_wstr(res->lpComment, cmt, 1024) ||
         !read_guest_wstr(res->lpProvider, prv, 256) ||
         !read_guest_wstr(username, usr, 256) ||
-        !read_guest_wstr(password, pwd, 512)) return wnet_ret(WN_BAD_POINTER_);
-    return add_connection_core(loc, rem, cmt, prv, usr, res->dwType, flags, nullptr, nullptr);
+        !probe_guest_wstr(password, 512)) return wnet_ret(WN_BAD_POINTER_);
+    return add_connection_core(loc, rem, cmt, prv, usr, res->dwType, flags, true, nullptr, nullptr, nullptr);
 }
 
 static WINAPI DWORD tt_WNetAddConnection2A(NETRESOURCEA_ *res, LPCSTR password, LPCSTR username, DWORD flags)
 {
-    (void)password;
     if (!res || !tt_mem_readable(res, sizeof(NETRESOURCEA_))) return wnet_ret(WN_BAD_POINTER_);
-    std::u16string loc, rem, cmt, prv, usr, pwd;
+    std::u16string loc, rem, cmt, prv, usr;
     if (!read_guest_astr_as_u16(res->lpLocalName, loc, 64) ||
         !read_guest_astr_as_u16(res->lpRemoteName, rem, 4096) ||
         !read_guest_astr_as_u16(res->lpComment, cmt, 1024) ||
         !read_guest_astr_as_u16(res->lpProvider, prv, 256) ||
         !read_guest_astr_as_u16(username, usr, 256) ||
-        !read_guest_astr_as_u16(password, pwd, 512)) return wnet_ret(WN_BAD_POINTER_);
-    return add_connection_core(loc, rem, cmt, prv, usr, res->dwType, flags, nullptr, nullptr);
+        !probe_guest_astr(password, 512)) return wnet_ret(WN_BAD_POINTER_);
+    return add_connection_core(loc, rem, cmt, prv, usr, res->dwType, flags, false, nullptr, nullptr, nullptr);
 }
 
 static WINAPI DWORD tt_WNetAddConnection3W(HWND hwnd, NETRESOURCEW_ *res, LPCWSTR password, LPCWSTR username, DWORD flags)
@@ -548,63 +576,41 @@ static WINAPI DWORD tt_WNetAddConnection3A(HWND hwnd, NETRESOURCEA_ *res, LPCSTR
 static WINAPI DWORD tt_WNetUseConnectionW(HWND hwnd, NETRESOURCEW_ *res, LPCWSTR password,
     LPCWSTR userid, DWORD flags, LPWSTR accessName, LPDWORD bufSize, LPDWORD result)
 {
-    (void)hwnd; (void)password;
+    (void)hwnd;
     if (!res || !tt_mem_readable(res, sizeof(NETRESOURCEW_))) return wnet_ret(WN_BAD_POINTER_);
+    if (accessName && !bufSize) return wnet_ret(WN_BAD_POINTER_);
     if (result && !tt_mem_writable(result, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
     if (bufSize && !tt_mem_writable(bufSize, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
 
-    std::u16string loc, rem, cmt, prv, usr, pwd;
+    std::u16string loc, rem, cmt, prv, usr;
     if (!read_guest_wstr(res->lpLocalName, loc, 64) ||
         !read_guest_wstr(res->lpRemoteName, rem, 4096) ||
         !read_guest_wstr(res->lpComment, cmt, 1024) ||
         !read_guest_wstr(res->lpProvider, prv, 256) ||
         !read_guest_wstr(userid, usr, 256) ||
-        !read_guest_wstr(password, pwd, 512)) return wnet_ret(WN_BAD_POINTER_);
+        !probe_guest_wstr(password, 512)) return wnet_ret(WN_BAD_POINTER_);
 
-    std::u16string assigned;
-    DWORD rflags = 0;
-    DWORD err = add_connection_core(loc, rem, cmt, prv, usr, res->dwType, flags, &assigned, &rflags);
-    if (err != WN_NO_ERROR_) return err;
-    if (accessName && bufSize) {
-        DWORD werr = write_out_wstr(assigned, accessName, bufSize);
-        if (werr != WN_NO_ERROR_) {
-            cancel_connection_core(assigned);
-            return werr;
-        }
-    }
-    if (result) *result = rflags;
-    return WN_NO_ERROR_;
+    return add_connection_core(loc, rem, cmt, prv, usr, res->dwType, flags, true, accessName, bufSize, result);
 }
 
 static WINAPI DWORD tt_WNetUseConnectionA(HWND hwnd, NETRESOURCEA_ *res, LPCSTR password,
     LPCSTR userid, DWORD flags, LPSTR accessName, LPDWORD bufSize, LPDWORD result)
 {
-    (void)hwnd; (void)password;
+    (void)hwnd;
     if (!res || !tt_mem_readable(res, sizeof(NETRESOURCEA_))) return wnet_ret(WN_BAD_POINTER_);
+    if (accessName && !bufSize) return wnet_ret(WN_BAD_POINTER_);
     if (result && !tt_mem_writable(result, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
     if (bufSize && !tt_mem_writable(bufSize, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
 
-    std::u16string loc, rem, cmt, prv, usr, pwd;
+    std::u16string loc, rem, cmt, prv, usr;
     if (!read_guest_astr_as_u16(res->lpLocalName, loc, 64) ||
         !read_guest_astr_as_u16(res->lpRemoteName, rem, 4096) ||
         !read_guest_astr_as_u16(res->lpComment, cmt, 1024) ||
         !read_guest_astr_as_u16(res->lpProvider, prv, 256) ||
         !read_guest_astr_as_u16(userid, usr, 256) ||
-        !read_guest_astr_as_u16(password, pwd, 512)) return wnet_ret(WN_BAD_POINTER_);
+        !probe_guest_astr(password, 512)) return wnet_ret(WN_BAD_POINTER_);
 
-    std::u16string assigned;
-    DWORD rflags = 0;
-    DWORD err = add_connection_core(loc, rem, cmt, prv, usr, res->dwType, flags, &assigned, &rflags);
-    if (err != WN_NO_ERROR_) return err;
-    if (accessName && bufSize) {
-        DWORD werr = write_out_astr(assigned, accessName, bufSize);
-        if (werr != WN_NO_ERROR_) {
-            cancel_connection_core(assigned);
-            return werr;
-        }
-    }
-    if (result) *result = rflags;
-    return WN_NO_ERROR_;
+    return add_connection_core(loc, rem, cmt, prv, usr, res->dwType, flags, false, accessName, bufSize, result);
 }
 
 static DWORD cancel_connection_core(const std::u16string &name)
@@ -820,9 +826,9 @@ static WINAPI DWORD tt_WNetGetUniversalNameA(LPCSTR localPath, DWORD infoLevel, 
     DWORD r = resolve_universal_core(path, univ16, conn16, rem16);
     if (r != WN_NO_ERROR_) return wnet_ret(r);
 
-    std::string univ = u16_to_u8(univ16);
-    std::string conn = u16_to_u8(conn16);
-    std::string rem  = u16_to_u8(rem16);
+    std::string univ = u16_to_acp(univ16);
+    std::string conn = u16_to_acp(conn16);
+    std::string rem  = u16_to_acp(rem16);
     size_t hdr = (infoLevel == UNIVERSAL_NAME_INFO_LEVEL_) ? sizeof(UNIVERSAL_NAME_INFOA_) : sizeof(REMOTE_NAME_INFOA_);
     size_t b_univ = univ.size() + 1;
     size_t b_conn = (infoLevel == REMOTE_NAME_INFO_LEVEL_) ? (conn.size() + 1) : 0;
@@ -1122,8 +1128,8 @@ static WINAPI DWORD tt_WNetEnumResourceA(HANDLE hEnum, LPDWORD lpcCount, LPVOID 
     for (size_t i = 0; i < max_take; i++) {
         const auto &e = es.items[es.cursor + i];
         AnsiItem ai{ e.scope, e.type, e.display_type, e.usage,
-                     u16_to_u8(e.local_name), u16_to_u8(e.remote_name),
-                     u16_to_u8(e.comment), u16_to_u8(e.provider) };
+                     u16_to_acp(e.local_name), u16_to_acp(e.remote_name),
+                     u16_to_acp(e.comment), u16_to_acp(e.provider) };
         size_t sbytes = 0;
         if (!ai.local.empty())    sbytes += ai.local.size() + 1;
         if (!ai.remote.empty())   sbytes += ai.remote.size() + 1;
@@ -1191,9 +1197,10 @@ static DWORD compute_resource_info(const std::u16string &remote, const std::u16s
     if (remote.empty()) return WN_BAD_NETNAME_;
     res_prov = prov_in.empty() ? default_provider_u16() : prov_in;
     if (remote.size() >= 2 && remote[0] == '\\' && remote[1] == '\\') {
+        if (remote.size() == 2) return WN_BAD_NETNAME_;
         size_t s1 = remote.find(u'\\', 2);
-        if (s1 == std::u16string::npos || s1 == 2) {
-            if (remote.size() == 2) return WN_BAD_NETNAME_;
+        if (s1 == 2) return WN_BAD_NETNAME_; /* \\\foo */
+        if (s1 == std::u16string::npos) {
             disp_out   = RESOURCEDISPLAYTYPE_SERVER_;
             usage_out  = RESOURCEUSAGE_CONTAINER_;
             type_out   = RESOURCETYPE_ANY_;
@@ -1201,7 +1208,9 @@ static DWORD compute_resource_info(const std::u16string &remote, const std::u16s
             sys_part.clear();
             return WN_NO_ERROR_;
         }
+        if (s1 + 1 == remote.size()) return WN_BAD_NETNAME_; /* \\srv\ */
         size_t s2 = remote.find(u'\\', s1 + 1);
+        if (s2 == s1 + 1) return WN_BAD_NETNAME_; /* \\srv\\foo */
         disp_out  = RESOURCEDISPLAYTYPE_SHARE_;
         usage_out = RESOURCEUSAGE_CONNECTABLE_;
         type_out  = RESOURCETYPE_DISK_;
@@ -1300,9 +1309,9 @@ static WINAPI DWORD tt_WNetGetResourceInformationA(NETRESOURCEA_ *res, LPVOID bu
     DWORD r = compute_resource_info(rem, prv, disp, usage, type, out_rem16, out_prv16, out_sys16);
     if (r != WN_NO_ERROR_) return wnet_ret(r);
 
-    std::string out_rem = u16_to_u8(out_rem16);
-    std::string out_prv = u16_to_u8(out_prv16);
-    std::string out_sys = u16_to_u8(out_sys16);
+    std::string out_rem = u16_to_acp(out_rem16);
+    std::string out_prv = u16_to_acp(out_prv16);
+    std::string out_sys = u16_to_acp(out_sys16);
     size_t b_rem = out_rem.size() + 1;
     size_t b_prv = out_prv.size() + 1;
     size_t b_sys = out_sys.empty() ? 0 : (out_sys.size() + 1);
@@ -1435,8 +1444,8 @@ static WINAPI DWORD tt_WNetGetResourceParentA(NETRESOURCEA_ *res, LPVOID buf, LP
     std::u16string prem16, pprv16;
     compute_parent_info(rem, prv, disp, usage, prem16, pprv16);
 
-    std::string prem = u16_to_u8(prem16);
-    std::string pprv = u16_to_u8(pprv16);
+    std::string prem = u16_to_acp(prem16);
+    std::string pprv = u16_to_acp(pprv16);
     size_t b_rem = prem.empty() ? 0 : (prem.size() + 1);
     size_t b_prv = pprv.size() + 1;
     size_t need  = 0;
@@ -1590,13 +1599,13 @@ static WINAPI DWORD tt_WNetGetLastErrorA(LPDWORD lpError, LPSTR lpErrorBuf, DWOR
     }
     *lpError = ex.code;
     if (nErrorBufSize > 0) {
-        std::string t = u16_to_u8(ex.text);
+        std::string t = u16_to_acp(ex.text);
         size_t n = std::min(t.size(), (size_t)(nErrorBufSize - 1));
         if (n) memcpy(lpErrorBuf, t.data(), n);
         lpErrorBuf[n] = 0;
     }
     if (nNameBufSize > 0) {
-        std::string p = u16_to_u8(ex.provider);
+        std::string p = u16_to_acp(ex.provider);
         size_t n = std::min(p.size(), (size_t)(nNameBufSize - 1));
         if (n) memcpy(lpNameBuf, p.data(), n);
         lpNameBuf[n] = 0;
@@ -1612,42 +1621,42 @@ static WINAPI DWORD tt_WNetConnectionDialog(HWND hwnd, DWORD type)
 {
     (void)hwnd;
     if (type != RESOURCETYPE_DISK_ && type != RESOURCETYPE_PRINT_) return wnet_ret(WN_BAD_VALUE_);
-    return wnet_ret(WN_CANCEL_);
+    return 0xFFFFFFFFu;
 }
 
 static WINAPI DWORD tt_WNetConnectionDialog1W(CONNECTDLGSTRUCTW_ *dlg)
 {
     if (!dlg || !tt_mem_readable(dlg, sizeof(CONNECTDLGSTRUCTW_))) return wnet_ret(WN_BAD_POINTER_);
     if (dlg->cbStructure < sizeof(CONNECTDLGSTRUCTW_)) return wnet_ret(WN_BAD_VALUE_);
-    return wnet_ret(WN_CANCEL_);
+    return 0xFFFFFFFFu;
 }
 
 static WINAPI DWORD tt_WNetConnectionDialog1A(CONNECTDLGSTRUCTA_ *dlg)
 {
     if (!dlg || !tt_mem_readable(dlg, sizeof(CONNECTDLGSTRUCTA_))) return wnet_ret(WN_BAD_POINTER_);
     if (dlg->cbStructure < sizeof(CONNECTDLGSTRUCTA_)) return wnet_ret(WN_BAD_VALUE_);
-    return wnet_ret(WN_CANCEL_);
+    return 0xFFFFFFFFu;
 }
 
 static WINAPI DWORD tt_WNetDisconnectDialog(HWND hwnd, DWORD type)
 {
     (void)hwnd;
     if (type != RESOURCETYPE_DISK_ && type != RESOURCETYPE_PRINT_) return wnet_ret(WN_BAD_VALUE_);
-    return wnet_ret(WN_CANCEL_);
+    return 0xFFFFFFFFu;
 }
 
 static WINAPI DWORD tt_WNetDisconnectDialog1W(DISCDLGSTRUCTW_ *dlg)
 {
     if (!dlg || !tt_mem_readable(dlg, sizeof(DISCDLGSTRUCTW_))) return wnet_ret(WN_BAD_POINTER_);
     if (dlg->cbStructure < sizeof(DISCDLGSTRUCTW_)) return wnet_ret(WN_BAD_VALUE_);
-    return wnet_ret(WN_CANCEL_);
+    return 0xFFFFFFFFu;
 }
 
 static WINAPI DWORD tt_WNetDisconnectDialog1A(DISCDLGSTRUCTA_ *dlg)
 {
     if (!dlg || !tt_mem_readable(dlg, sizeof(DISCDLGSTRUCTA_))) return wnet_ret(WN_BAD_POINTER_);
     if (dlg->cbStructure < sizeof(DISCDLGSTRUCTA_)) return wnet_ret(WN_BAD_VALUE_);
-    return wnet_ret(WN_CANCEL_);
+    return 0xFFFFFFFFu;
 }
 
 /* ============================================================================
