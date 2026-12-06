@@ -1237,7 +1237,28 @@ static WINAPI HRESULT tt_CoRevokeInitializeSpy(uint64_t cookie)
     spy->Release();
     return 0;
 }
-static WINAPI HRESULT tt_CoAllowSetForegroundWindow(tt::IUnknown *unk, void *r) { (void)unk; (void)r; return 0; }
+struct IForegroundTransfer_ : tt::IUnknown {
+    virtual HRESULT WINAPI AllowForegroundTransfer(void *reserved) = 0;
+};
+static const GUID IID_IForegroundTransfer_ = { 0x00000145, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+static WINAPI HRESULT tt_CoAllowSetForegroundWindow(tt::IUnknown *unk, void *r)
+{
+    if (!unk || r != nullptr) return E_INVALIDARG_;
+    IForegroundTransfer_ *ft = nullptr;
+    HRESULT hr = unk->QueryInterface(IID_IForegroundTransfer_, (void **)&ft);
+    if (hr >= 0 && ft) {
+        hr = ft->AllowForegroundTransfer(r);
+        ft->Release();
+        return hr;
+    }
+    tt::IUnknown *u = nullptr;
+    hr = unk->QueryInterface(IID_IUnknown_s, (void **)&u);
+    if (hr >= 0 && u) {
+        u->Release();
+        return 0;
+    }
+    return hr < 0 ? hr : E_INVALIDARG_;
+}
 /* RoGetAgileReference: Titania's objects are agile, the reference just holds the object */
 namespace {
 TT_GUID(IID_IAgileReference_, 0xC03F6A43, 0x65A4, 0x9818, 0x98, 0x7E, 0xE0, 0xB8, 0x10, 0xD2, 0xA6, 0xF2);

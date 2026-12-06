@@ -1485,12 +1485,139 @@ static void test_malloc_and_spy(void)
     }
 }
 
+/* ---- Topic 393: CoRegisterMessageFilter & CoAllowSetForegroundWindow ---- */
+typedef struct {
+    IUnknown iface;
+    LONG refs;
+} test_msg_filter;
+
+static HRESULT WINAPI mf_qi(IUnknown *u, REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IMessageFilter)) {
+        *out = u;
+        IUnknown_AddRef(u);
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI mf_addref(IUnknown *u) { return InterlockedIncrement(&((test_msg_filter *)u)->refs); }
+static ULONG WINAPI mf_release(IUnknown *u) { return InterlockedDecrement(&((test_msg_filter *)u)->refs); }
+static const IUnknownVtbl mf_vt = { mf_qi, mf_addref, mf_release };
+
+static const GUID IID_IForegroundTransfer_t = { 0x00000145, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
+    ULONG (WINAPI *AddRef)(void *);
+    ULONG (WINAPI *Release)(void *);
+    HRESULT (WINAPI *AllowForegroundTransfer)(void *, void *);
+} ft_vtbl;
+typedef struct {
+    const ft_vtbl *vt;
+    LONG refs;
+    int calls;
+    void *last_reserved;
+    HRESULT ret_hr;
+} test_fg_transfer;
+
+static HRESULT WINAPI ft_qi(void *p, REFIID iid, void **out)
+{
+    test_fg_transfer *t = (test_fg_transfer *)p;
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IForegroundTransfer_t)) {
+        *out = t;
+        InterlockedIncrement(&t->refs);
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI ft_addref(void *p) { return InterlockedIncrement(&((test_fg_transfer *)p)->refs); }
+static ULONG WINAPI ft_release(void *p) { return InterlockedDecrement(&((test_fg_transfer *)p)->refs); }
+static HRESULT WINAPI ft_allow(void *p, void *res)
+{
+    test_fg_transfer *t = (test_fg_transfer *)p;
+    t->calls++;
+    t->last_reserved = res;
+    return t->ret_hr;
+}
+static const ft_vtbl ft_vt = { ft_qi, ft_addref, ft_release, ft_allow };
+
+static void test_msg_filter_and_foreground(void)
+{
+    test_msg_filter mf1 = { { (IUnknownVtbl *)&mf_vt }, 1 };
+    test_msg_filter mf2 = { { (IUnknownVtbl *)&mf_vt }, 1 };
+    IMessageFilter *sentinel = (IMessageFilter *)(ULONG_PTR)0xdeadbeef;
+    IMessageFilter *prev = sentinel;
+
+    /* Before COM init: CO_E_NOTINITIALIZED, prev untouched */
+    CHECK_HR(CoRegisterMessageFilter((IMessageFilter *)&mf1, &prev), CO_E_NOTINITIALIZED);
+    CHECK(prev == sentinel && mf1.refs == 1);
+
+    /* MTA: CO_E_NOT_SUPPORTED, prev untouched */
+    CHECK_HR(CoInitializeEx(NULL, COINIT_MULTITHREADED), S_OK);
+    prev = sentinel;
+    CHECK_HR(CoRegisterMessageFilter((IMessageFilter *)&mf1, &prev), CO_E_NOT_SUPPORTED);
+    CHECK(prev == sentinel && mf1.refs == 1);
+    CoUninitialize();
+
+    /* STA: register, swap, self-reregister, clear, nested CoInitialize, CoUninitialize release */
+    CHECK_HR(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED), S_OK);
+    prev = sentinel;
+    CHECK_HR(CoRegisterMessageFilter(NULL, &prev), S_OK);
+    CHECK(prev == NULL);
+
+    prev = sentinel;
+    CHECK_HR(CoRegisterMessageFilter((IMessageFilter *)&mf1, &prev), S_OK);
+    CHECK(prev == NULL && mf1.refs == 2);
+
+    /* Swap mf1 -> mf2, transferring mf1's ref to prev */
+    prev = sentinel;
+    CHECK_HR(CoRegisterMessageFilter((IMessageFilter *)&mf2, &prev), S_OK);
+    CHECK(prev == (IMessageFilter *)&mf1 && mf1.refs == 2 && mf2.refs == 2);
+    IUnknown_Release((IUnknown *)prev);
+    CHECK(mf1.refs == 1);
+
+    /* Self re-register with NULL prev: AddRef before Release keeps ref at 2 */
+    CHECK_HR(CoRegisterMessageFilter((IMessageFilter *)&mf2, NULL), S_OK);
+    CHECK(mf2.refs == 2);
+
+    /* Clear with NULL prev: releases mf2 */
+    CHECK_HR(CoRegisterMessageFilter(NULL, NULL), S_OK);
+    CHECK(mf2.refs == 1);
+
+    /* Nested CoInitializeEx(STA) + CoUninitialize must keep registered filter until final CoUninitialize */
+    CHECK_HR(CoRegisterMessageFilter((IMessageFilter *)&mf1, NULL), S_OK);
+    CHECK(mf1.refs == 2);
+    CHECK_HR(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED), S_FALSE);
+    CoUninitialize();
+    CHECK(mf1.refs == 2);
+    CoUninitialize();
+    CHECK(mf1.refs == 1);
+
+    /* CoAllowSetForegroundWindow: argument validation, plain IUnknown, and IForegroundTransfer */
+    CHECK_HR(CoAllowSetForegroundWindow(NULL, NULL), E_INVALIDARG);
+    CHECK_HR(CoAllowSetForegroundWindow(&mf1.iface, (void *)(ULONG_PTR)1), E_INVALIDARG);
+    CHECK(mf1.refs == 1);
+    CHECK_HR(CoAllowSetForegroundWindow(&mf1.iface, NULL), S_OK);
+    CHECK(mf1.refs == 1);
+
+    test_fg_transfer ft = { &ft_vt, 1, 0, (void *)(ULONG_PTR)0x1234, S_OK };
+    CHECK_HR(CoAllowSetForegroundWindow((IUnknown *)&ft, NULL), S_OK);
+    CHECK(ft.calls == 1 && ft.last_reserved == NULL && ft.refs == 1);
+    ft.ret_hr = E_ACCESSDENIED;
+    CHECK_HR(CoAllowSetForegroundWindow((IUnknown *)&ft, NULL), E_ACCESSDENIED);
+    CHECK(ft.calls == 2 && ft.refs == 1);
+}
+
 int main(void)
 {
     DWORD c;
     /* no apartment and no MTA yet */
     CHECK_HR(CoRegisterClassObject(&CLSID_Mine, (IUnknown *)&my_factory, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &c), CO_E_NOTINITIALIZED);
     CHECK_HR(CoRevokeClassObject(1), CO_E_NOTINITIALIZED);
+    test_msg_filter_and_foreground();
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     test_ole_tls();
     test_inproc_servers();

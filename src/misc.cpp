@@ -357,6 +357,7 @@ TT_EXPORTS("shell32", shell32,
 enum { APT_STA = 0, APT_MTA = 1, APT_MAINSTA = 3 };
 static __thread int com_init;
 static __thread int com_apt = -1;
+static __thread tt::IUnknown *com_msg_filter;
 static int mta_users;           /* threads initialised into the MTA (implicit MTA for the others) */
 static bool main_sta_taken;
 /* The TEB's ReservedForOle points to ole32's per-thread SOleTlsData, made at the thread's first CoInitializeEx and
@@ -415,6 +416,7 @@ static WINAPI void tt_CoUninitialize(void)
     if (o && o->com_inits) o->com_inits--;
     if (--com_init) return;
     { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
+    if (tt::IUnknown *mf = com_msg_filter) { com_msg_filter = nullptr; mf->Release(); }
     if (o) o->flags &= ~(OLETLS_APARTMENTTHREADED | OLETLS_MULTITHREADED | OLETLS_DISABLE_OLE1DDE);   /* the block stays, as on Windows */
     if (com_apt == APT_MTA) { if (!__atomic_sub_fetch(&mta_users, 1, __ATOMIC_ACQ_REL)) tt_com_revoke_apartment(0); }
     else {
@@ -693,7 +695,19 @@ static WINAPI LONG tt_CLSIDFromString(LPCWSTR s, GUID *g)
 
 static WINAPI LONG tt_CoInitializeSecurity(void *a, LONG b, void *c, void *d, DWORD e, DWORD f, void *g, DWORD h, void *i) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; return S_OK; }
 static WINAPI LONG tt_CoSetProxyBlanket(void *a, DWORD b, DWORD c, void *d, DWORD e, DWORD f, void *g, DWORD h) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; return S_OK; }
-static WINAPI LONG tt_CoRegisterMessageFilter(void *a, void **b) { (void)a; if (b) *b = NULL; return S_OK; }
+static WINAPI LONG tt_CoRegisterMessageFilter(tt::IUnknown *filter, tt::IUnknown **prev)
+{
+    bool implicit = false;
+    int apt = current_apartment(&implicit);
+    if (apt < 0) return (LONG)0x800401F0;          /* CO_E_NOTINITIALIZED */
+    if (apt == APT_MTA) return (LONG)0x80004021;   /* CO_E_NOT_SUPPORTED */
+    if (filter) filter->AddRef();
+    tt::IUnknown *old = com_msg_filter;
+    com_msg_filter = filter;
+    if (prev) *prev = old;
+    else if (old) old->Release();
+    return S_OK;
+}
 /* COM server security. A thread that runs an incoming cross-process call (src/orpc.cpp sets
  * tt_com_call_client) has a call context: IServerSecurity (client and server are the same user here, so
  * impersonating the client changes nothing and only the state is kept) and ICallingProcessInfo (a handle
