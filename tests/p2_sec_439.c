@@ -281,7 +281,9 @@ static void test_credui(void)
 static int g_cert_filter_hits = 0;
 static BOOL WINAPI test_cert_filter(PCCERT_CONTEXT cert, BOOL *initSel, void *arg)
 {
-    (void)cert; (void)initSel; (void)arg;
+    (void)cert; (void)initSel;
+    /* L3 regression: mutating caller store array during callback must not affect enumeration */
+    if (arg) *(HCERTSTORE *)arg = NULL;
     g_cert_filter_hits++;
     return TRUE;
 }
@@ -455,16 +457,39 @@ static void test_cryptui(void)
     dsi.pSigningCertContext = cert;
     T_CRYPTUI_DS_CTX *sctx = NULL;
     CHECK(pDs(1, NULL, NULL, &dsi, &sctx) && sctx && sctx->cbBlob > 0 && sctx->pbBlob);
-    if (sctx) CHECK(pFds(sctx));
+    if (sctx) {
+        CHECK(pFds(sctx));
+        /* H3 regression: double-free and stack-constructed fake context rejected with E_INVALIDARG */
+        SetLastError(0);
+        CHECK(!pFds(sctx) && GetLastError() == (DWORD)E_INVALIDARG);
+    }
+    T_CRYPTUI_DS_CTX fakeCtx = { sizeof(fakeCtx), 4, payload };
+    SetLastError(0);
+    CHECK(!pFds(&fakeCtx) && GetLastError() == (DWORD)E_INVALIDARG);
 
-    /* SelectCertificateW invokes filter callback and cancels cleanly */
+    /* M4 regression: oversized cbBlob rejected cleanly */
+    T_CRYPTUI_DS_BLOB bigBlob = { sizeof(bigBlob), NULL, 128u * 1024u * 1024u, payload, L"big" };
+    dsi.pSignBlobInfo = &bigBlob;
+    SetLastError(0);
+    CHECK(!pDs(1, NULL, NULL, &dsi, &sctx) && GetLastError() == (DWORD)E_INVALIDARG);
+
+    /* H2 regression: unmapped pwszPassword in PFX export rejected cleanly */
+    ei.pwszExportFileName = derPath;
+    eci.dwExportFormat = 2; /* PFX */
+    eci.pwszPassword = (LPCWSTR)(ULONG_PTR)0x1234;
+    SetLastError(0);
+    CHECK(!pExp(1, NULL, NULL, &ei, &eci) && GetLastError() == (DWORD)E_INVALIDARG);
+
+    /* SelectCertificateW invokes filter callback, tolerates array mutation (L3), and cancels cleanly */
     g_cert_filter_hits = 0;
+    HCERTSTORE dispArr[1] = { store1 };
     T_CRYPTUI_SEL_CERT_W scw;
     memset(&scw, 0, sizeof(scw));
     scw.dwSize = sizeof(scw);
     scw.pFilterCallback = (void *)test_cert_filter;
+    scw.pvCallbackData = &dispArr[0];
     scw.cDisplayStores = 1;
-    scw.rghDisplayStores = &store1;
+    scw.rghDisplayStores = dispArr;
     SetLastError(0);
     CHECK(pSelW(&scw) == NULL && GetLastError() == ERROR_CANCELLED && g_cert_filter_hits == 1);
 
@@ -507,6 +532,20 @@ typedef struct {
     DWORD dwObjectTypeNameCount;
 } T_AUTHZ_EVSRC;
 
+static BOOL WINAPI fail_dyn_groups_cb(HANDLE ctx, void *args, void **sa, DWORD *cnt, void **rsa, DWORD *rcnt)
+{
+    (void)ctx; (void)args; (void)sa; (void)cnt; (void)rsa; (void)rcnt;
+    SetLastError(ERROR_ACCESS_DENIED);
+    return FALSE;
+}
+
+static BOOL WINAPI fail_dyn_acc_cb(HANDLE ctx, void *ace, void *args, BOOL *applicable)
+{
+    (void)ctx; (void)ace; (void)args; (void)applicable;
+    SetLastError(ERROR_NOT_READY);
+    return FALSE;
+}
+
 static void test_authz(void)
 {
     HMODULE m = LoadLibraryA("authz.dll");
@@ -519,6 +558,7 @@ static void test_authz(void)
     typedef BOOL (WINAPI *init_sid_t)(DWORD, PSID, HANDLE, LARGE_INTEGER *, LUID, void *, HANDLE *);
     typedef BOOL (WINAPI *init_tok_t)(DWORD, HANDLE, HANDLE, LARGE_INTEGER *, LUID, void *, HANDLE *);
     typedef BOOL (WINAPI *free_ctx_t)(HANDLE);
+    typedef BOOL (WINAPI *free_hdl_t)(HANDLE);
     typedef BOOL (WINAPI *acc_chk_t)(DWORD, HANDLE, T_AUTHZ_REQ *, HANDLE, PSECURITY_DESCRIPTOR, PSECURITY_DESCRIPTOR *, DWORD, T_AUTHZ_REP *, HANDLE *);
 
     init_rm_t  pInitRm  = (init_rm_t)(void *)GetProcAddress(m, "AuthzInitializeResourceManager");
@@ -527,9 +567,10 @@ static void test_authz(void)
     init_sid_t pInitSid = (init_sid_t)(void *)GetProcAddress(m, "AuthzInitializeContextFromSid");
     init_tok_t pInitTok = (init_tok_t)(void *)GetProcAddress(m, "AuthzInitializeContextFromToken");
     free_ctx_t pFreeCtx = (free_ctx_t)(void *)GetProcAddress(m, "AuthzFreeContext");
+    free_hdl_t pFreeHdl = (free_hdl_t)(void *)GetProcAddress(m, "AuthzFreeHandle");
     acc_chk_t  pAccChk  = (acc_chk_t)(void *)GetProcAddress(m, "AuthzAccessCheck");
-    CHECK(pInitRm && pFreeRm && pInstEs && pInitSid && pInitTok && pFreeCtx && pAccChk);
-    if (!pInitRm || !pFreeRm || !pInstEs || !pInitSid || !pInitTok || !pFreeCtx || !pAccChk) return;
+    CHECK(pInitRm && pFreeRm && pInstEs && pInitSid && pInitTok && pFreeCtx && pFreeHdl && pAccChk);
+    if (!pInitRm || !pFreeRm || !pInstEs || !pInitSid || !pInitTok || !pFreeCtx || !pFreeHdl || !pAccChk) return;
 
     HANDLE rm = NULL;
     CHECK(pInitRm(1 /* AUTHZ_RM_FLAG_NO_AUDIT */, NULL, NULL, NULL, L"TestRM439", &rm) && rm);
@@ -573,14 +614,80 @@ static void test_authz(void)
     granted = 0; err = 99;
     CHECK(pAccChk(0, ctxSid, &req, NULL, sd, NULL, 0, &rep, NULL) && err == 0 && granted == 0x0001);
 
-    /* Context from current process token + NULL DACL */
+    /* Context from current process token + NULL DACL + AuthzFreeHandle (M5) */
     HANDLE hTok = NULL;
     CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hTok) && hTok);
     HANDLE ctxTok = NULL;
     CHECK(pInitTok(0, hTok, rm, NULL, luid, NULL, &ctxTok) && ctxTok);
     CHECK(SetSecurityDescriptorDacl(sd, TRUE, NULL, FALSE));
     req.DesiredAccess = 0x000F;
-    CHECK(pAccChk(0, ctxTok, &req, NULL, sd, NULL, 0, &rep, NULL) && err == 0 && granted == 0x000F);
+    HANDLE resHdl = NULL;
+    CHECK(pAccChk(0, ctxTok, &req, NULL, sd, NULL, 0, &rep, &resHdl) && err == 0 && granted == 0x000F && resHdl);
+    CHECK(pFreeHdl(resHdl));
+    CHECK(!pFreeHdl(resHdl));
+
+    /* H1 regression: crafted truncated ACE (AceSize=12 claiming 15 subauthorities) must not crash */
+    {
+        BYTE badAclBuf[64];
+        memset(badAclBuf, 0, sizeof(badAclBuf));
+        ACL *badAcl = (ACL *)badAclBuf;
+        badAcl->AclRevision = ACL_REVISION;
+        badAcl->AclSize = sizeof(badAclBuf);
+        badAcl->AceCount = 1;
+        BYTE *ace = badAclBuf + sizeof(ACL);
+        ace[0] = 0; /* ACCESS_ALLOWED_ACE_TYPE */
+        ace[1] = 0;
+        *(WORD *)(ace + 2) = 12; /* AceSize=12, only 4 bytes at SidStart */
+        *(DWORD *)(ace + 4) = 0x0001;
+        ace[8] = 1;  /* SID rev 1 */
+        ace[9] = 15; /* claims 68 bytes > AceSize */
+        CHECK(SetSecurityDescriptorDacl(sd, TRUE, badAcl, FALSE));
+        req.DesiredAccess = 0x0001;
+        granted = 99; err = 0;
+        SetLastError(0);
+        BOOL okBad = pAccChk(0, ctxSid, &req, NULL, sd, NULL, 0, &rep, NULL);
+        CHECK((!okBad && GetLastError() == ERROR_INVALID_PARAMETER) || (okBad && err == ERROR_ACCESS_DENIED && granted == 0));
+
+        /* Also test callback ACE (type 9) with AceSize=16 and SubAuthorityCount=15 (direct H1 bounds check) */
+        ace[0] = 9; /* ACCESS_ALLOWED_CALLBACK_ACE_TYPE */
+        *(WORD *)(ace + 2) = 16; /* AceSize=16, claims 8+60=68 > 16 */
+        CHECK(SetSecurityDescriptorDacl(sd, TRUE, badAcl, FALSE));
+        granted = 99; err = 0;
+        okBad = pAccChk(0, ctxSid, &req, NULL, sd, NULL, 0, &rep, NULL);
+        CHECK((!okBad && GetLastError() == ERROR_INVALID_PARAMETER) || (okBad && err == ERROR_ACCESS_DENIED && granted == 0));
+    }
+
+    /* M3 regression: failing compute_dyn_groups fails context init; failing access_checker aborts AuthzAccessCheck */
+    {
+        HANDLE rmFail = NULL, ctxFail = NULL;
+        CHECK(pInitRm(1, (void *)fail_dyn_acc_cb, (void *)fail_dyn_groups_cb, NULL, L"FailRM", &rmFail) && rmFail);
+        SetLastError(0);
+        CHECK(!pInitSid(0, testSid, rmFail, NULL, luid, NULL, &ctxFail) && ctxFail == NULL && GetLastError() == ERROR_ACCESS_DENIED);
+        CHECK(pFreeRm(rmFail));
+
+        HANDLE rmCb = NULL, ctxCb = NULL;
+        CHECK(pInitRm(1, (void *)fail_dyn_acc_cb, NULL, NULL, L"CbRM", &rmCb) && rmCb);
+        CHECK(pInitSid(0, testSid, rmCb, NULL, luid, NULL, &ctxCb) && ctxCb);
+        BYTE cbAclBuf[128];
+        memset(cbAclBuf, 0, sizeof(cbAclBuf));
+        ACL *cbAcl = (ACL *)cbAclBuf;
+        cbAcl->AclRevision = ACL_REVISION;
+        cbAcl->AclSize = sizeof(cbAclBuf);
+        cbAcl->AceCount = 1;
+        DWORD sidLen = GetLengthSid(testSid);
+        BYTE *cace = cbAclBuf + sizeof(ACL);
+        cace[0] = 9; /* ACCESS_ALLOWED_CALLBACK_ACE_TYPE */
+        cace[1] = 0;
+        *(WORD *)(cace + 2) = (WORD)(8 + sidLen);
+        *(DWORD *)(cace + 4) = 0x0001;
+        memcpy(cace + 8, testSid, sidLen);
+        CHECK(SetSecurityDescriptorDacl(sd, TRUE, cbAcl, FALSE));
+        req.DesiredAccess = 0x0001;
+        SetLastError(0);
+        CHECK(!pAccChk(0, ctxCb, &req, NULL, sd, NULL, 0, &rep, NULL) && GetLastError() == ERROR_NOT_READY);
+        CHECK(pFreeCtx(ctxCb));
+        CHECK(pFreeRm(rmCb));
+    }
 
     CHECK(pFreeCtx(ctxTok));
     CHECK(pFreeCtx(ctxSid));
@@ -667,6 +774,10 @@ static void test_ntdsapi(void)
         CHECK(!strcmp(arr[0], "MSSQLSvc/n1:1433/db.local"));
         CHECK(!strcmp(arr[1], "MSSQLSvc/n2:1434/db.local"));
         pFreeSpn(cSpn, arr);
+        /* M5 regression: double-free and untracked pointer must be ignored safely */
+        pFreeSpn(cSpn, arr);
+        char *fakeSpn[1] = { (char *)"fake" };
+        pFreeSpn(1, fakeSpn);
     }
 
     CHECK(pRegW(99, L"HTTP", NULL) == ERROR_INVALID_PARAMETER);
@@ -679,7 +790,10 @@ static void test_ntdsapi(void)
     if (resW) {
         CHECK(resW->rItems[0].status == 0 && resW->rItems[0].pName && !wcscmp(resW->rItems[0].pName, L"corp.local/Users/Alice"));
         pFrW(resW);
+        pFrW(resW); /* M5 regression: double-free safe */
     }
+    T_DS_RES_W fakeResW = { 0, NULL };
+    pFrW(&fakeResW); /* M5 regression: untracked pointer safe */
     LPCSTR namesA[1] = { "CORP\\bob" };
     T_DS_RES_A *resA = NULL;
     CHECK(pCrkA(NULL, 1, 2 /* NT4 */, 8 /* UPN */, 1, namesA, &resA) == 0 && resA && resA->cItems == 1);
@@ -725,10 +839,15 @@ static void test_ncrypt_cfg(void)
     if (cf) pFree(cf);
 
     CHECK(pAdd(1, L"SSL", 0x00010002, L"TLS_TEST_CIPHER_439", 0 /* TOP */) == 0);
+    /* L2 regression: explicit 0-based priority index */
+    CHECK(pAdd(1, L"SSL", 0x00010002, L"TLS_TEST_CIPHER_IDX1", 1) == 0);
     cf = NULL; blen = 0;
-    CHECK(pEnum(1, L"SSL", 0x00010002, &blen, &cf) == 0 && cf && cf->cFunctions > 0 && !wcscmp(cf->rgpszFunctions[0], L"TLS_TEST_CIPHER_439"));
+    CHECK(pEnum(1, L"SSL", 0x00010002, &blen, &cf) == 0 && cf && cf->cFunctions >= 2 &&
+          !wcscmp(cf->rgpszFunctions[0], L"TLS_TEST_CIPHER_439") &&
+          !wcscmp(cf->rgpszFunctions[1], L"TLS_TEST_CIPHER_IDX1"));
     if (cf) pFree(cf);
 
+    CHECK(pRem(1, L"SSL", 0x00010002, L"TLS_TEST_CIPHER_IDX1") == 0);
     CHECK(pRem(1, L"SSL", 0x00010002, L"TLS_TEST_CIPHER_439") == 0);
     CHECK(pRem(1, L"SSL", 0x00010002, L"TLS_TEST_CIPHER_439") == (LONG)0xC0000225); /* STATUS_NOT_FOUND */
 
@@ -829,6 +948,8 @@ static void test_misc_security_dlls(void)
         if (!pLsa || !pUsr) continue;
         ULONG pver = 0, cnt = 0;
         T_LSA_TBL *lt = NULL;
+        /* L1 regression: SpLsaModeInitialize accepts LsaVersion=0 as on Windows/Wine */
+        CHECK(pLsa(0, &pver, &lt, &cnt) == 0 && cnt == pkgs[i].expect_cnt && lt && lt[0].fn[10]);
         CHECK(pLsa(0x10000, &pver, &lt, &cnt) == 0 && cnt == pkgs[i].expect_cnt && lt && lt[0].fn[10]);
         if (lt && lt[0].fn[10]) {
             T_SECPKG_INFO_W info;

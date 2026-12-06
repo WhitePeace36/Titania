@@ -1985,12 +1985,12 @@ static SCH_SECPKG_USER_TABLE_ g_sch_user_tables[2] = {
 static WINAPI NTSTATUS tt_SpLsaModeInitialize(ULONG lsa_version, ULONG *package_version,
                                               SCH_SECPKG_LSA_TABLE_ **tables, ULONG *table_count)
 {
+    (void)lsa_version;
     if (!package_version || !tables || !table_count ||
         !tt_mem_writable(package_version, sizeof(*package_version)) ||
         !tt_mem_writable(tables, sizeof(*tables)) ||
         !tt_mem_writable(table_count, sizeof(*table_count)))
         return SCH_ST_INVAL_;
-    if (lsa_version < SCH_SECPKG_IF_V1_) return SCH_ST_INVAL_;
     *package_version = SCH_SECPKG_IF_V8_;
     *tables = g_sch_lsa_tables;
     *table_count = 2;

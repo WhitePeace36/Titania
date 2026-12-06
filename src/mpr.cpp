@@ -1783,7 +1783,7 @@ static bool read_guest_astr_raw(LPCSTR p, std::string &out, size_t max_chars)
     out.clear();
     if (!p) return true;
     size_t n = 0;
-    if (!tt_safe_strnlen(p, 1, max_chars, &n)) return false;
+    if (!tt_safe_strnlen(p, 1, max_chars, &n) || n >= max_chars) return false;
     out.assign(p, n);
     return true;
 }

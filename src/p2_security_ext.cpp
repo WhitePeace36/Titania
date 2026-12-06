@@ -15,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -25,7 +26,7 @@ static bool read_wstr_u16(const WCHAR *p, std::u16string &out, size_t max_chars 
     out.clear();
     if (!p) return true;
     size_t n = 0;
-    if (!tt_safe_wcsnlen(p, max_chars, &n)) return false;
+    if (!tt_safe_wcsnlen(p, max_chars, &n) || n >= max_chars) return false;
     out.assign((const char16_t *)p, n);
     return true;
 }
@@ -35,7 +36,7 @@ static bool read_astr_std(const char *p, std::string &out, size_t max_chars = 40
     out.clear();
     if (!p) return true;
     size_t n = 0;
-    if (!tt_safe_strnlen(p, 1, max_chars, &n)) return false;
+    if (!tt_safe_strnlen(p, 1, max_chars, &n) || n >= max_chars) return false;
     out.assign(p, n);
     return true;
 }
@@ -196,16 +197,25 @@ struct AuthzState {
 
 AuthzState &authz_state() { static AuthzState s; return s; }
 
+static bool probe_guest_sid_len(const void *sid, size_t *out_len)
+{
+    if (!sid || !tt_mem_readable(sid, 8)) return false;
+    BYTE hdr[2] = {};
+    memcpy(hdr, sid, 2);
+    if (hdr[0] != 1u || hdr[1] > 15u) return false;
+    size_t len = 8u + 4u * (size_t)hdr[1];
+    if (!tt_mem_readable(sid, len)) return false;
+    if (out_len) *out_len = len;
+    return true;
+}
+
 static bool copy_sid_bytes(void *sid, std::vector<BYTE> &out)
 {
+    size_t len = 0;
+    if (!probe_guest_sid_len(sid, &len)) return false;
     using is_valid_sid_t = BOOL (WINAPI *)(void *);
-    using get_len_sid_t  = DWORD (WINAPI *)(void *);
     auto pValid = (is_valid_sid_t)tt_builtin_lookup("advapi32", "IsValidSid");
-    auto pLen   = (get_len_sid_t)tt_builtin_lookup("advapi32", "GetLengthSid");
-    if (!sid || !pValid || !pLen) return false;
-    if (!tt_mem_readable(sid, 8) || !pValid(sid)) return false;
-    DWORD len = pLen(sid);
-    if (len < 8 || len > 68 || !tt_mem_readable(sid, len)) return false;
+    if (!pValid || !pValid(sid)) return false;
     out.assign((const BYTE *)sid, (const BYTE *)sid + len);
     return true;
 }
@@ -228,12 +238,12 @@ static void add_well_known_groups(std::vector<AuthzSidEntry> &groups)
     groups.push_back({ std::vector<BYTE>(auth_users_sid, auth_users_sid + sizeof(auth_users_sid)), SE_GROUP_ENABLED_ });
 }
 
-static void populate_dynamic_groups(HANDLE hctx, AuthzClientCtx &ctx, PFN_AUTHZ_COMPUTE_DYNAMIC_GROUPS_ cb, void *dyn_arg)
+static bool populate_dynamic_groups(HANDLE hctx, AuthzClientCtx &ctx, PFN_AUTHZ_COMPUTE_DYNAMIC_GROUPS_ cb, void *dyn_arg)
 {
-    if (!cb) return;
+    if (!cb) return true;
     SID_AND_ATTRIBUTES_A_ *sa = nullptr, *rsa = nullptr;
     DWORD cnt = 0, rcnt = 0;
-    if (!cb(hctx, dyn_arg, &sa, &cnt, &rsa, &rcnt)) return;
+    if (!cb(hctx, dyn_arg, &sa, &cnt, &rsa, &rcnt)) return false;
     if (sa && cnt > 0 && cnt <= 256 && tt_mem_readable(sa, cnt * sizeof(SID_AND_ATTRIBUTES_A_))) {
         for (DWORD i = 0; i < cnt; i++) {
             std::vector<BYTE> b;
@@ -244,6 +254,7 @@ static void populate_dynamic_groups(HANDLE hctx, AuthzClientCtx &ctx, PFN_AUTHZ_
     }
     ctx.dyn_groups_ptr = sa;
     ctx.dyn_restricted_ptr = rsa;
+    return true;
 }
 
 static bool ctx_matches_sid(const AuthzClientCtx &ctx, void *ace_sid, bool for_deny)
@@ -377,7 +388,7 @@ static WINAPI BOOL tt_AuthzInitializeContextFromSid(DWORD flags, void *sid, HAND
         h = (HANDLE)(st.next_id++);
     }
     /* Run dynamic group callback outside lock */
-    populate_dynamic_groups(h, ctx, compute_cb, dynamic_group);
+    if (!populate_dynamic_groups(h, ctx, compute_cb, dynamic_group)) return FALSE;
     {
         auto &st = authz_state();
         std::lock_guard<std::mutex> lk(st.mu);
@@ -414,12 +425,16 @@ static WINAPI BOOL tt_AuthzInitializeContextFromToken(DWORD flags, HANDLE token_
 
     DWORD need = 0;
     pGTI(token_handle, 1 /* TokenUser */, nullptr, 0, &need);
-    if (!need || need > 4096) {
+    if (need < sizeof(SID_AND_ATTRIBUTES_A_) || need > 4096) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
     std::vector<BYTE> ubuf(need);
     if (!pGTI(token_handle, 1 /* TokenUser */, ubuf.data(), need, &need)) {
+        return FALSE;
+    }
+    if (need < sizeof(SID_AND_ATTRIBUTES_A_)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
     SID_AND_ATTRIBUTES_A_ tu{};
@@ -435,7 +450,9 @@ static WINAPI BOOL tt_AuthzInitializeContextFromToken(DWORD flags, HANDLE token_
     pGTI(token_handle, 2 /* TokenGroups */, nullptr, 0, &gneed);
     if (gneed >= sizeof(DWORD) && gneed <= 65536) {
         std::vector<BYTE> gbuf(gneed);
-        if (pGTI(token_handle, 2 /* TokenGroups */, gbuf.data(), gneed, &gneed)) {
+        DWORD ggot = 0;
+        if (pGTI(token_handle, 2 /* TokenGroups */, gbuf.data(), gneed, &ggot) && ggot >= sizeof(DWORD)) {
+            if (ggot < gbuf.size()) gbuf.resize(ggot);
             DWORD gcnt = 0;
             memcpy(&gcnt, gbuf.data(), sizeof(gcnt));
             size_t hdr_off = sizeof(void *); /* natural alignment of SID_AND_ATTRIBUTES array after DWORD GroupCount */
@@ -466,7 +483,7 @@ static WINAPI BOOL tt_AuthzInitializeContextFromToken(DWORD flags, HANDLE token_
         compute_cb = it->second.compute_groups_cb;
         h = (HANDLE)(st.next_id++);
     }
-    populate_dynamic_groups(h, ctx, compute_cb, dynamic_group);
+    if (!populate_dynamic_groups(h, ctx, compute_cb, dynamic_group)) return FALSE;
     {
         auto &st = authz_state();
         std::lock_guard<std::mutex> lk(st.mu);
@@ -593,10 +610,14 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
                     continue;
                 ACCESS_ACE_A_ ace{};
                 memcpy(&ace, ace_ptr, sizeof(ace));
-                if (ace.Header.AceSize < sizeof(ACCESS_ACE_A_) || !tt_mem_readable(ace_ptr, ace.Header.AceSize))
+                constexpr size_t sid_off = offsetof(ACCESS_ACE_A_, SidStart);
+                if (ace.Header.AceSize < sid_off + 8u || !tt_mem_readable(ace_ptr, ace.Header.AceSize))
                     continue;
                 if (ace.Header.AceFlags & INHERIT_ONLY_ACE_) continue;
-                BYTE *ace_sid = (BYTE *)ace_ptr + offsetof(ACCESS_ACE_A_, SidStart);
+                BYTE *ace_sid = (BYTE *)ace_ptr + sid_off;
+                if (ace_sid[0] != 1u || ace_sid[1] > 15u) continue;
+                size_t sid_bytes = 8u + 4u * (size_t)ace_sid[1];
+                if (sid_off + sid_bytes > ace.Header.AceSize) continue;
                 bool is_deny = (ace.Header.AceType == ACCESS_DENIED_ACE_TYPE_ ||
                                 ace.Header.AceType == ACCESS_DENIED_CALLBACK_ACE_TYPE_);
                 bool is_allow = (ace.Header.AceType == ACCESS_ALLOWED_ACE_TYPE_ ||
@@ -608,8 +629,9 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
                     ace.Header.AceType == ACCESS_DENIED_CALLBACK_ACE_TYPE_) {
                     if (!ctx_copy.access_check_cb) continue;
                     BOOL applicable = FALSE;
-                    if (!ctx_copy.access_check_cb(client_context, ace_ptr, req.OptionalArguments, &applicable) || !applicable)
-                        continue;
+                    if (!ctx_copy.access_check_cb(client_context, ace_ptr, req.OptionalArguments, &applicable))
+                        return FALSE;
+                    if (!applicable) continue;
                 }
 
                 DWORD m = map_generic_default(ace.Mask);
@@ -621,7 +643,8 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
         if (pGetOwner) {
             void *owner_sid = nullptr;
             BOOL owner_def = FALSE;
-            if (pGetOwner(security, &owner_sid, &owner_def) && owner_sid && ctx_matches_sid(ctx_copy, owner_sid, false)) {
+            if (pGetOwner(security, &owner_sid, &owner_def) && probe_guest_sid_len(owner_sid, nullptr) &&
+                ctx_matches_sid(ctx_copy, owner_sid, false)) {
                 allowed_acc |= ((READ_CONTROL_MASK_ | WRITE_DAC_MASK_) & ~denied_acc);
             }
         }
@@ -645,10 +668,25 @@ static WINAPI BOOL tt_AuthzAccessCheck(DWORD flags, HANDLE client_context, AUTHZ
     if (access_check_result) {
         auto &st = authz_state();
         std::lock_guard<std::mutex> lk(st.mu);
+        if (st.results.size() >= 4096) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         HANDLE hr = (HANDLE)(st.next_id++);
         st.results[hr] = granted;
         *access_check_result = hr;
     }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_AuthzFreeHandle(HANDLE handle)
+{
+    if (!handle) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    auto &st = authz_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    auto it = st.results.find(handle);
+    if (it == st.results.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    st.results.erase(it);
     return TRUE;
 }
 
@@ -695,6 +733,13 @@ struct DS_NAME_RESULTW_ {
     DWORD                  cItems;
     DS_NAME_RESULT_ITEMW_ *rItems;
 };
+
+struct DsAllocState {
+    std::mutex mu;
+    std::unordered_set<void *> spn_allocs;
+    std::unordered_set<void *> res_allocs;
+};
+DsAllocState &ds_alloc_state() { static DsAllocState s; return s; }
 
 static bool is_ip_literal_u16(const std::u16string &s)
 {
@@ -923,6 +968,11 @@ static WINAPI DWORD tt_DsGetSpnA(DWORD svc_type, const char *svc_class, const ch
         memcpy(p, spns[i].c_str(), spns[i].size() + 1);
         p += spns[i].size() + 1;
     }
+    {
+        auto &ds = ds_alloc_state();
+        std::lock_guard<std::mutex> lk(ds.mu);
+        ds.spn_allocs.insert(arr);
+    }
     *pcSpn = (DWORD)spns.size();
     *ppszSpn = arr;
     return ERROR_SUCCESS;
@@ -931,7 +981,14 @@ static WINAPI DWORD tt_DsGetSpnA(DWORD svc_type, const char *svc_class, const ch
 static WINAPI void tt_DsFreeSpnArrayA(DWORD cSpn, char **rpszSpn)
 {
     (void)cSpn;
-    free(rpszSpn);
+    if (!rpszSpn) return;
+    bool owned = false;
+    {
+        auto &ds = ds_alloc_state();
+        std::lock_guard<std::mutex> lk(ds.mu);
+        owned = ds.spn_allocs.erase(rpszSpn) > 0;
+    }
+    if (owned) free(rpszSpn);
 }
 
 static WINAPI DWORD tt_DsServerRegisterSpnW(DWORD operation, const WCHAR *svc_class, const WCHAR *user_dn)
@@ -1069,6 +1126,11 @@ static WINAPI DWORD tt_DsCrackNamesW(HANDLE hDS, DWORD flags, DWORD offered, DWO
             sp += items[i].name.size() + 1;
         }
     }
+    {
+        auto &ds = ds_alloc_state();
+        std::lock_guard<std::mutex> lk(ds.mu);
+        ds.res_allocs.insert(res);
+    }
     *ppResult = res;
     return ERROR_SUCCESS;
 }
@@ -1124,12 +1186,29 @@ static WINAPI DWORD tt_DsCrackNamesA(HANDLE hDS, DWORD flags, DWORD offered, DWO
             sp += items[i].name.size() + 1;
         }
     }
+    {
+        auto &ds = ds_alloc_state();
+        std::lock_guard<std::mutex> lk(ds.mu);
+        ds.res_allocs.insert(res);
+    }
     *ppResult = res;
     return ERROR_SUCCESS;
 }
 
-static WINAPI void tt_DsFreeNameResultW(DS_NAME_RESULTW_ *pResult) { free(pResult); }
-static WINAPI void tt_DsFreeNameResultA(DS_NAME_RESULTA_ *pResult) { free(pResult); }
+static void ds_free_name_result_ptr(void *p)
+{
+    if (!p) return;
+    bool owned = false;
+    {
+        auto &ds = ds_alloc_state();
+        std::lock_guard<std::mutex> lk(ds.mu);
+        owned = ds.res_allocs.erase(p) > 0;
+    }
+    if (owned) free(p);
+}
+
+static WINAPI void tt_DsFreeNameResultW(DS_NAME_RESULTW_ *pResult) { ds_free_name_result_ptr(pResult); }
+static WINAPI void tt_DsFreeNameResultA(DS_NAME_RESULTA_ *pResult) { ds_free_name_result_ptr(pResult); }
 
 /* ============================================================================
  * 3. davclnt.dll
@@ -1178,33 +1257,38 @@ struct SERVICE_STATUS_SC_ {
     DWORD dwWaitHint;
 };
 
-struct SCardSvrCtx {
+struct SCardSvrState {
+    std::mutex mu;
     HANDLE svc_handle = nullptr;
     HANDLE stop_event = nullptr;
+    bool active = false;
 };
+SCardSvrState &scardsvr_state() { static SCardSvrState s; return s; }
 
 static WINAPI DWORD scardsvr_ctrl_handler(DWORD ctrl, DWORD event_type, void *event_data, void *context)
 {
-    (void)event_type; (void)event_data;
-    auto *ctx = (SCardSvrCtx *)context;
-    if (!ctx) return ERROR_INVALID_PARAMETER;
+    (void)event_type; (void)event_data; (void)context;
     using set_status_t = BOOL (WINAPI *)(HANDLE, SERVICE_STATUS_SC_ *);
     using set_event_t  = BOOL (WINAPI *)(HANDLE);
     auto pSetStatus = (set_status_t)tt_builtin_lookup("advapi32", "SetServiceStatus");
     auto pSetEvent  = (set_event_t)tt_builtin_lookup("kernel32", "SetEvent");
+
+    auto &st = scardsvr_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (!st.active) return ERROR_SUCCESS;
 
     SERVICE_STATUS_SC_ ss{};
     ss.dwServiceType = 0x20 /* SERVICE_WIN32_SHARE_PROCESS */;
     if (ctrl == 1 /* SERVICE_CONTROL_STOP */ || ctrl == 5 /* SERVICE_CONTROL_SHUTDOWN */) {
         ss.dwCurrentState = 3 /* SERVICE_STOP_PENDING */;
         ss.dwControlsAccepted = 0;
-        if (pSetStatus && ctx->svc_handle) pSetStatus(ctx->svc_handle, &ss);
-        if (pSetEvent && ctx->stop_event) pSetEvent(ctx->stop_event);
+        if (pSetStatus && st.svc_handle) pSetStatus(st.svc_handle, &ss);
+        if (pSetEvent && st.stop_event) pSetEvent(st.stop_event);
         return ERROR_SUCCESS;
     }
     ss.dwCurrentState = 4 /* SERVICE_RUNNING */;
     ss.dwControlsAccepted = 1 | 4 /* STOP | SHUTDOWN */;
-    if (pSetStatus && ctx->svc_handle) pSetStatus(ctx->svc_handle, &ss);
+    if (pSetStatus && st.svc_handle) pSetStatus(st.svc_handle, &ss);
     return ERROR_SUCCESS;
 }
 
@@ -1224,15 +1308,34 @@ static WINAPI void tt_CalaisMain(DWORD argc, WCHAR **argv)
     auto pClose    = (close_t)tt_builtin_lookup("kernel32", "CloseHandle");
     if (!pCreateEv || !pRegCtrl || !pSetSt || !pWait || !pClose) return;
 
-    SCardSvrCtx ctx;
-    ctx.stop_event = pCreateEv(nullptr, TRUE, FALSE, nullptr);
-    if (!ctx.stop_event) return;
+    HANDLE ev = pCreateEv(nullptr, TRUE, FALSE, nullptr);
+    if (!ev) return;
+
+    auto &st = scardsvr_state();
+    {
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (st.active) { pClose(ev); return; }
+        st.stop_event = ev;
+        st.svc_handle = nullptr;
+        st.active = true;
+    }
 
     static const WCHAR svc_name[] = { 'S','C','a','r','d','S','v','r',0 };
-    ctx.svc_handle = pRegCtrl(svc_name, (void *)scardsvr_ctrl_handler, &ctx);
-    if (!ctx.svc_handle) {
-        pClose(ctx.stop_event);
+    HANDLE svc = pRegCtrl(svc_name, (void *)scardsvr_ctrl_handler, nullptr);
+    if (!svc) {
+        {
+            std::lock_guard<std::mutex> lk(st.mu);
+            st.active = false;
+            st.stop_event = nullptr;
+            st.svc_handle = nullptr;
+        }
+        pClose(ev);
         return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.svc_handle = svc;
     }
 
     SERVICE_STATUS_SC_ ss{};
@@ -1240,15 +1343,22 @@ static WINAPI void tt_CalaisMain(DWORD argc, WCHAR **argv)
     ss.dwCurrentState = 4 /* SERVICE_RUNNING */;
     ss.dwControlsAccepted = 1 | 4;
     ss.dwWaitHint = 10000;
-    pSetSt(ctx.svc_handle, &ss);
+    pSetSt(svc, &ss);
 
-    pWait(ctx.stop_event, 0xFFFFFFFFu);
+    pWait(ev, 0xFFFFFFFFu);
+
+    {
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.active = false;
+        st.stop_event = nullptr;
+        st.svc_handle = nullptr;
+    }
 
     ss.dwCurrentState = 1 /* SERVICE_STOPPED */;
     ss.dwControlsAccepted = 0;
     ss.dwWaitHint = 0;
-    pSetSt(ctx.svc_handle, &ss);
-    pClose(ctx.stop_event);
+    pSetSt(svc, &ss);
+    pClose(ev);
 }
 
 /* ============================================================================
@@ -1325,12 +1435,12 @@ static SECPKG_USER_FUNCTION_TABLE_ g_krb_user_table = { {
 static WINAPI NTSTATUS tt_krb_SpLsaModeInitialize(ULONG lsa_version, ULONG *package_version,
                                                   SECPKG_FUNCTION_TABLE_ **table, ULONG *table_count)
 {
+    (void)lsa_version;
     if (!package_version || !table || !table_count ||
         !tt_mem_writable(package_version, sizeof(*package_version)) ||
         !tt_mem_writable(table, sizeof(*table)) ||
         !tt_mem_writable(table_count, sizeof(*table_count)))
         return STATUS_INVALID_PARAM_;
-    if (lsa_version < SECPKG_INTERFACE_VERSION_) return STATUS_INVALID_PARAM_;
     *package_version = SECPKG_INTERFACE_VERSION_;
     *table = &g_krb_lsa_table;
     *table_count = 1;
@@ -1401,12 +1511,12 @@ static SECPKG_USER_FUNCTION_TABLE_ g_ntlm_user_table = { {
 static WINAPI NTSTATUS tt_ntlm_SpLsaModeInitialize(ULONG lsa_version, ULONG *package_version,
                                                    SECPKG_FUNCTION_TABLE_ **table, ULONG *table_count)
 {
+    (void)lsa_version;
     if (!package_version || !table || !table_count ||
         !tt_mem_writable(package_version, sizeof(*package_version)) ||
         !tt_mem_writable(table, sizeof(*table)) ||
         !tt_mem_writable(table_count, sizeof(*table_count)))
         return STATUS_INVALID_PARAM_;
-    if (lsa_version < SECPKG_INTERFACE_VERSION_) return STATUS_INVALID_PARAM_;
     *package_version = SECPKG_INTERFACE_VERSION_;
     *table = &g_ntlm_lsa_table;
     *table_count = 1;
@@ -1437,7 +1547,8 @@ TT_EXPORTS("authz", authz_api,
     TT_X(AuthzInitializeContextFromSid),
     TT_X(AuthzInitializeContextFromToken),
     TT_X(AuthzFreeContext),
-    TT_X(AuthzAccessCheck)
+    TT_X(AuthzAccessCheck),
+    TT_X(AuthzFreeHandle)
 )
 
 TT_EXPORTS("ntdsapi", ntdsapi_api,

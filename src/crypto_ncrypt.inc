@@ -1353,7 +1353,10 @@ bool cng_read_wstr(const WCHAR *w, std::string &out, size_t max_chars = 512)
     if (!w) return false;
     size_t n = 0;
     if (!tt_safe_wcsnlen(w, max_chars, &n) || n == 0 || n >= max_chars) return false;
-    out = cr::w2u(w);
+    std::vector<WCHAR> tmp(n + 1);
+    memcpy(tmp.data(), w, n * sizeof(WCHAR));
+    tmp[n] = 0;
+    out = cr::w2u(tmp.data());
     return !out.empty();
 }
 
@@ -1394,9 +1397,8 @@ std::string cng_fp_key(ULONG table, const std::string &ctx_u, ULONG iface, const
 static WINAPI NTSTATUS_ tt_BCryptAddContextFunction(ULONG table, const WCHAR *ctx, ULONG iface, const WCHAR *func, ULONG pos)
 {
     constexpr ULONG CRYPT_LOCAL_ = 1u, CRYPT_DOMAIN_ = 2u;
-    constexpr ULONG CRYPT_PRIORITY_TOP_ = 0u, CRYPT_PRIORITY_BOTTOM_ = 0xFFFFFFFFu;
+    constexpr ULONG CRYPT_PRIORITY_BOTTOM_ = 0xFFFFFFFFu;
     if (table != CRYPT_LOCAL_ && table != CRYPT_DOMAIN_) return ST_INVALID_PARAMETER;
-    if (pos != CRYPT_PRIORITY_TOP_ && pos != CRYPT_PRIORITY_BOTTOM_) return ST_INVALID_PARAMETER;
     std::string ctx_s, func_s;
     if (!cng_read_wstr(ctx, ctx_s) || !cng_read_wstr(func, func_s)) return ST_INVALID_PARAMETER;
     auto &st = cng_cfg();
@@ -1407,8 +1409,8 @@ static WINAPI NTSTATUS_ tt_BCryptAddContextFunction(ULONG table, const WCHAR *ct
     for (auto it = vec.begin(); it != vec.end(); ++it) {
         if (cng_upper(*it) == fu) { vec.erase(it); break; }
     }
-    if (pos == CRYPT_PRIORITY_TOP_) vec.insert(vec.begin(), func_s);
-    else vec.push_back(func_s);
+    if (pos == CRYPT_PRIORITY_BOTTOM_) vec.push_back(func_s);
+    else vec.insert(vec.begin() + (ptrdiff_t)std::min<size_t>(pos, vec.size()), func_s);
     return ST_OK;
 }
 
@@ -1438,9 +1440,8 @@ static WINAPI NTSTATUS_ tt_BCryptAddContextFunctionProvider(ULONG table, const W
                                                             const WCHAR *provider, ULONG pos)
 {
     constexpr ULONG CRYPT_LOCAL_ = 1u, CRYPT_DOMAIN_ = 2u;
-    constexpr ULONG CRYPT_PRIORITY_TOP_ = 0u, CRYPT_PRIORITY_BOTTOM_ = 0xFFFFFFFFu;
+    constexpr ULONG CRYPT_PRIORITY_BOTTOM_ = 0xFFFFFFFFu;
     if (table != CRYPT_LOCAL_ && table != CRYPT_DOMAIN_) return ST_INVALID_PARAMETER;
-    if (pos != CRYPT_PRIORITY_TOP_ && pos != CRYPT_PRIORITY_BOTTOM_) return ST_INVALID_PARAMETER;
     std::string ctx_s, func_s, prov_s;
     if (!cng_read_wstr(ctx, ctx_s) || !cng_read_wstr(func, func_s) || !cng_read_wstr(provider, prov_s))
         return ST_INVALID_PARAMETER;
@@ -1452,8 +1453,8 @@ static WINAPI NTSTATUS_ tt_BCryptAddContextFunctionProvider(ULONG table, const W
     for (auto it = vec.begin(); it != vec.end(); ++it) {
         if (cng_upper(*it) == pu) { vec.erase(it); break; }
     }
-    if (pos == CRYPT_PRIORITY_TOP_) vec.insert(vec.begin(), prov_s);
-    else vec.push_back(prov_s);
+    if (pos == CRYPT_PRIORITY_BOTTOM_) vec.push_back(prov_s);
+    else vec.insert(vec.begin() + (ptrdiff_t)std::min<size_t>(pos, vec.size()), prov_s);
     return ST_OK;
 }
 

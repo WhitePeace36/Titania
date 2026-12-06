@@ -2096,7 +2096,7 @@ static WINAPI HANDLE tt_WTSVirtualChannelOpenEx(DWORD session, const char *name,
 {
     (void)flags;
     size_t n = 0;
-    if (!name || !tt_safe_strnlen(name, 1, 256, &n) || n == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!name || !tt_safe_strnlen(name, 1, 256, &n) || n == 0 || n >= 256) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (!wts_is_valid_session(session)) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return nullptr; }
     tt_set_last_error(ERR_CTX_NOT_CONSOLE_);
     return nullptr;

@@ -10,8 +10,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <strings.h>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -324,10 +326,31 @@ static bool read_wstr_utf8(const WCHAR *w, std::string &out, size_t max_chars = 
     out.clear();
     if (!w) return false;
     size_t n = 0;
-    if (!tt_safe_wcsnlen(w, max_chars, &n) || n == 0) return false;
-    out = cr::w2u(w);
+    if (!tt_safe_wcsnlen(w, max_chars, &n) || n == 0 || n >= max_chars) return false;
+    std::vector<WCHAR> tmp(n + 1);
+    memcpy(tmp.data(), w, n * sizeof(WCHAR));
+    tmp[n] = 0;
+    out = cr::w2u(tmp.data());
     return !out.empty();
 }
+
+static bool copy_opt_guest_pw(const WCHAR *pw, std::vector<WCHAR> &out)
+{
+    out.clear();
+    if (!pw) return true;
+    size_t n = 0;
+    if (!tt_safe_wcsnlen(pw, 1024, &n) || n >= 1024) return false;
+    out.resize(n + 1);
+    if (n) memcpy(out.data(), pw, n * sizeof(WCHAR));
+    out[n] = 0;
+    return true;
+}
+
+struct SignCtxTracker {
+    std::mutex mu;
+    std::unordered_map<CRYPTUI_WIZ_DIGITAL_SIGN_CONTEXT_ *, BYTE *> live;
+};
+static SignCtxTracker &sign_ctx_tracker() { static SignCtxTracker s; return s; }
 
 static bool read_host_file(const WCHAR *win_path, std::vector<BYTE> &out)
 {
@@ -372,6 +395,9 @@ static bool copy_store_contents(void *src_store, void *dst_store)
     using add_cert_t  = BOOL (WINAPI *)(void *, const cr::CERT_CONTEXT *, DWORD, const cr::CERT_CONTEXT **);
     using add_crl_t   = BOOL (WINAPI *)(void *, const cr::CRL_CONTEXT *, DWORD, const cr::CRL_CONTEXT **);
     using add_ctl_t   = BOOL (WINAPI *)(void *, const cr::CTL_CONTEXT *, DWORD, const cr::CTL_CONTEXT **);
+    using free_cert_t = BOOL (WINAPI *)(const cr::CERT_CONTEXT *);
+    using free_crl_t  = BOOL (WINAPI *)(const cr::CRL_CONTEXT *);
+    using free_ctl_t  = BOOL (WINAPI *)(const cr::CTL_CONTEXT *);
 
     auto pEnumCert = c32_fn<enum_cert_t>("CertEnumCertificatesInStore");
     auto pEnumCrl  = c32_fn<enum_crl_t>("CertEnumCRLsInStore");
@@ -379,22 +405,34 @@ static bool copy_store_contents(void *src_store, void *dst_store)
     auto pAddCert  = c32_fn<add_cert_t>("CertAddCertificateContextToStore");
     auto pAddCrl   = c32_fn<add_crl_t>("CertAddCRLContextToStore");
     auto pAddCtl   = c32_fn<add_ctl_t>("CertAddCTLContextToStore");
+    auto pFreeCert = c32_fn<free_cert_t>("CertFreeCertificateContext");
+    auto pFreeCrl  = c32_fn<free_crl_t>("CertFreeCRLContext");
+    auto pFreeCtl  = c32_fn<free_ctl_t>("CertFreeCTLContext");
     if (!pEnumCert || !pAddCert) return false;
 
     const cr::CERT_CONTEXT *cert = nullptr;
     while ((cert = pEnumCert(src_store, cert)) != nullptr) {
-        if (!pAddCert(dst_store, cert, CERT_ADD_REPLACE_EXISTING_, nullptr)) return false;
+        if (!pAddCert(dst_store, cert, CERT_ADD_REPLACE_EXISTING_, nullptr)) {
+            if (pFreeCert) pFreeCert(cert);
+            return false;
+        }
     }
     if (pEnumCrl && pAddCrl) {
         const cr::CRL_CONTEXT *crl = nullptr;
         while ((crl = pEnumCrl(src_store, crl)) != nullptr) {
-            if (!pAddCrl(dst_store, crl, CERT_ADD_REPLACE_EXISTING_, nullptr)) return false;
+            if (!pAddCrl(dst_store, crl, CERT_ADD_REPLACE_EXISTING_, nullptr)) {
+                if (pFreeCrl) pFreeCrl(crl);
+                return false;
+            }
         }
     }
     if (pEnumCtl && pAddCtl) {
         const cr::CTL_CONTEXT *ctl = nullptr;
         while ((ctl = pEnumCtl(src_store, ctl)) != nullptr) {
-            if (!pAddCtl(dst_store, ctl, CERT_ADD_REPLACE_EXISTING_, nullptr)) return false;
+            if (!pAddCtl(dst_store, ctl, CERT_ADD_REPLACE_EXISTING_, nullptr)) {
+                if (pFreeCtl) pFreeCtl(ctl);
+                return false;
+            }
         }
     }
     return true;
@@ -416,7 +454,14 @@ static WINAPI BOOL tt_CryptUIDlgCertMgr(const CRYPTUI_CERT_MGR_STRUCT_ *info)
     }
     if (s.pwszTitle) {
         size_t n = 0;
-        if (!tt_safe_wcsnlen(s.pwszTitle, 1024, &n)) {
+        if (!tt_safe_wcsnlen(s.pwszTitle, 1024, &n) || n >= 1024) {
+            tt_set_last_error(E_INVALIDARG_U32_);
+            return FALSE;
+        }
+    }
+    if (s.pszInitUsageOID) {
+        size_t n = 0;
+        if (!tt_safe_strnlen(s.pszInitUsageOID, 1, 256, &n) || n >= 256) {
             tt_set_last_error(E_INVALIDARG_U32_);
             return FALSE;
         }
@@ -553,15 +598,16 @@ static WINAPI const cr::CERT_CONTEXT *tt_CryptUIDlgSelectCertificateW(const CRYP
         tt_set_last_error(E_INVALIDARG_U32_);
         return nullptr;
     }
-    /* Enumerate and exercise caller filter callback (no locks held) */
+    /* Snapshot display store handles before invoking guest filter callback (L3) */
     if (s.pFilterCallback && s.cDisplayStores) {
+        std::vector<void *> stores(s.rghDisplayStores, s.rghDisplayStores + s.cDisplayStores);
         using enum_cert_t = const cr::CERT_CONTEXT *(WINAPI *)(void *, const cr::CERT_CONTEXT *);
         auto pEnum = c32_fn<enum_cert_t>("CertEnumCertificatesInStore");
         if (pEnum) {
-            for (DWORD i = 0; i < s.cDisplayStores; i++) {
-                if (!s.rghDisplayStores[i]) continue;
+            for (void *st : stores) {
+                if (!st) continue;
                 const cr::CERT_CONTEXT *c = nullptr;
-                while ((c = pEnum(s.rghDisplayStores[i], c)) != nullptr) {
+                while ((c = pEnum(st, c)) != nullptr) {
                     BOOL init_sel = FALSE;
                     s.pFilterCallback(c, &init_sel, s.pvCallbackData);
                 }
@@ -787,11 +833,17 @@ static WINAPI BOOL tt_CryptUIWizImport(DWORD dwFlags, HWND hwndParent, const WCH
         auto pPfxIs = c32_fn<pfx_is_t>("PFXIsPFXBlob");
         auto pPfxImp = c32_fn<pfx_imp_t>("PFXImportCertStore");
         if (pPfxIs && pPfxImp && pPfxIs(&blob)) {
-            void *pfx_store = pPfxImp(&blob, src.pwszPassword, src.dwFlags);
-            if (pfx_store) {
-                ok = copy_store_contents(pfx_store, dest) ? TRUE : FALSE;
-                pCloseStore(pfx_store, 0);
+            std::vector<WCHAR> pw_copy;
+            if (!copy_opt_guest_pw(src.pwszPassword, pw_copy)) {
+                tt_set_last_error(E_INVALIDARG_U32_);
+            } else {
+                void *pfx_store = pPfxImp(&blob, src.pwszPassword ? pw_copy.data() : nullptr, src.dwFlags);
+                if (pfx_store) {
+                    ok = copy_store_contents(pfx_store, dest) ? TRUE : FALSE;
+                    pCloseStore(pfx_store, 0);
+                }
             }
+            if (!pw_copy.empty()) explicit_bzero(pw_copy.data(), pw_copy.size() * sizeof(WCHAR));
         } else {
             auto pQuery = c32_fn<query_obj_t>("CryptQueryObject");
             if (pQuery) {
@@ -934,19 +986,23 @@ static WINAPI BOOL tt_CryptUIWizExport(DWORD dwFlags, HWND hwndParent, const WCH
                 ok = save_store_blob(tmp, CERT_STORE_SAVE_AS_STORE_);
             } else if (fmt == CRYPTUI_WIZ_EXPORT_FMT_PFX_) {
                 auto pPfxExp = c32_fn<pfx_exp_t>("PFXExportCertStoreEx");
+                std::vector<WCHAR> pw_copy;
                 if (!pPfxExp) { tt_set_last_error(ERROR_NOT_SUPPORTED); ok = FALSE; }
+                else if (!copy_opt_guest_pw(cci.pwszPassword, pw_copy)) { tt_set_last_error(E_INVALIDARG_U32_); ok = FALSE; }
                 else {
+                    const WCHAR *pw_ptr = cci.pwszPassword ? pw_copy.data() : nullptr;
                     cr::BLOB pfx{ 0, nullptr };
                     DWORD pf = cci.fExportPrivateKeys ? EXPORT_PRIVATE_KEYS_ : 0u;
-                    ok = pPfxExp(tmp, &pfx, cci.pwszPassword, nullptr, pf) && pfx.cbData > 0;
+                    ok = pPfxExp(tmp, &pfx, pw_ptr, nullptr, pf) && pfx.cbData > 0;
                     if (ok) {
                         std::vector<BYTE> buf(pfx.cbData);
                         pfx.pbData = buf.data();
-                        ok = pPfxExp(tmp, &pfx, cci.pwszPassword, nullptr, pf) &&
+                        ok = pPfxExp(tmp, &pfx, pw_ptr, nullptr, pf) &&
                              write_host_file(info.pwszExportFileName, buf.data(), pfx.cbData);
                         explicit_bzero(buf.data(), buf.size());
                     }
                 }
+                if (!pw_copy.empty()) explicit_bzero(pw_copy.data(), pw_copy.size() * sizeof(WCHAR));
             } else {
                 tt_set_last_error(E_INVALIDARG_U32_);
                 ok = FALSE;
@@ -987,11 +1043,19 @@ static WINAPI BOOL tt_CryptUIWizFreeDigitalSignContext(CRYPTUI_WIZ_DIGITAL_SIGN_
         tt_set_last_error(E_INVALIDARG_U32_);
         return FALSE;
     }
-    if (!tt_mem_readable(pSignContext, sizeof(*pSignContext))) {
-        tt_set_last_error(E_INVALIDARG_U32_);
-        return FALSE;
+    BYTE *orig_blob = nullptr;
+    {
+        auto &tr = sign_ctx_tracker();
+        std::lock_guard<std::mutex> lk(tr.mu);
+        auto it = tr.live.find(pSignContext);
+        if (it == tr.live.end()) {
+            tt_set_last_error(E_INVALIDARG_U32_);
+            return FALSE;
+        }
+        orig_blob = it->second;
+        tr.live.erase(it);
     }
-    free(pSignContext->pbBlob);
+    free(orig_blob);
     free(pSignContext);
     return TRUE;
 }
@@ -1032,7 +1096,9 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
         }
         CRYPTUI_WIZ_DIGITAL_SIGN_BLOB_INFO_ bi{};
         memcpy(&bi, info.pSignBlobInfo, sizeof(bi));
-        if (bi.dwSize != sizeof(bi) || !bi.cbBlob || !bi.pbBlob || !tt_mem_readable(bi.pbBlob, bi.cbBlob)) {
+        constexpr DWORD MAX_SIGN_BLOB_BYTES_ = 64u * 1024u * 1024u;
+        if (bi.dwSize != sizeof(bi) || !bi.cbBlob || bi.cbBlob > MAX_SIGN_BLOB_BYTES_ ||
+            !bi.pbBlob || !tt_mem_readable(bi.pbBlob, bi.cbBlob)) {
             tt_set_last_error(E_INVALIDARG_U32_);
             return FALSE;
         }
@@ -1076,10 +1142,12 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
         auto pDup  = c32_fn<dup_cert_t>("CertDuplicateCertificateContext");
         auto pFree = c32_fn<free_cert_t>("CertFreeCertificateContext");
         if (pEnum && pDup) {
-            for (DWORD i = 0; i < si.cCertStore && !signer; i++) {
-                if (!si.rghCertStore[i]) continue;
+            std::vector<void *> stores(si.rghCertStore, si.rghCertStore + si.cCertStore);
+            for (void *st : stores) {
+                if (signer) break;
+                if (!st) continue;
                 const cr::CERT_CONTEXT *c = nullptr;
-                while ((c = pEnum(si.rghCertStore[i], c)) != nullptr) {
+                while ((c = pEnum(st, c)) != nullptr) {
                     BOOL init_sel = FALSE;
                     if (!si.pFilterCallback || si.pFilterCallback(c, &init_sel, si.pvCallbackData)) {
                         signer = pDup(c);
@@ -1100,15 +1168,17 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
         return FALSE;
     }
 
-    const char *hash_oid = "2.16.840.1.101.3.4.2.1"; /* SHA-256 */
+    std::string hash_oid_buf = "2.16.840.1.101.3.4.2.1"; /* SHA-256 */
     if (info.pSignExtInfo && tt_mem_readable(info.pSignExtInfo, sizeof(*info.pSignExtInfo))) {
         CRYPTUI_WIZ_DIGITAL_SIGN_EXTENDED_INFO_ ei{};
         memcpy(&ei, info.pSignExtInfo, sizeof(ei));
         if (ei.dwSize == sizeof(ei) && ei.pszHashAlg) {
             size_t n = 0;
-            if (tt_safe_strnlen(ei.pszHashAlg, 1, 128, &n) && n > 0) hash_oid = ei.pszHashAlg;
+            if (tt_safe_strnlen(ei.pszHashAlg, 1, 128, &n) && n > 0 && n < 128)
+                hash_oid_buf.assign(ei.pszHashAlg, n);
         }
     }
+    const char *hash_oid = hash_oid_buf.c_str();
 
     using sign_msg_t = BOOL (WINAPI *)(CRYPT_SIGN_MESSAGE_PARA_MINI_ *, BOOL, DWORD, const BYTE **, DWORD *, BYTE *, DWORD *);
     auto pSignMsg = c32_fn<sign_msg_t>("CryptSignMessage");
@@ -1139,6 +1209,11 @@ static WINAPI BOOL tt_CryptUIWizDigitalSign(DWORD dwFlags, HWND hwndParent, cons
                         ctx->cbSize = sizeof(*ctx);
                         ctx->cbBlob = sig_len;
                         ctx->pbBlob = sig;
+                        {
+                            auto &tr = sign_ctx_tracker();
+                            std::lock_guard<std::mutex> lk(tr.mu);
+                            tr.live[ctx] = sig;
+                        }
                         *ppSignContext = ctx;
                         ok = TRUE;
                     }

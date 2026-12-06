@@ -115,7 +115,7 @@ static bool read_guest_wstr(const WCHAR *p, std::u16string &out, size_t max_char
     out.clear();
     if (!p) return true;
     size_t n = 0;
-    if (!tt_safe_wcsnlen(p, max_chars, &n)) return false;
+    if (!tt_safe_wcsnlen(p, max_chars, &n) || n >= max_chars) return false;
     out.assign((const char16_t *)p, n);
     return true;
 }
@@ -125,20 +125,24 @@ static bool read_guest_astr_u16(const char *p, std::u16string &out, size_t max_c
     out.clear();
     if (!p) return true;
     size_t n = 0;
-    if (!tt_safe_strnlen(p, 1, max_chars, &n)) return false;
+    if (!tt_safe_strnlen(p, 1, max_chars, &n) || n >= max_chars) return false;
     if (n == 0) return true;
     std::string s(p, n);
-    WCHAR stack_buf[256];
+    WCHAR stack_buf[256] = {};
     std::vector<WCHAR> heap_buf;
     int need = tt_acp_to_utf16(s.c_str(), (int)s.size(), nullptr, 0);
-    if (need <= 0) return true;
-    WCHAR *dst = stack_buf;
-    if ((size_t)need > 256) {
-        heap_buf.resize((size_t)need);
-        dst = heap_buf.data();
+    if (need > 0) {
+        WCHAR *dst = stack_buf;
+        if ((size_t)need > 256) {
+            heap_buf.resize((size_t)need);
+            dst = heap_buf.data();
+        }
+        int got = tt_acp_to_utf16(s.c_str(), (int)s.size(), dst, need);
+        if (got > 0) out.assign((const char16_t *)dst, (size_t)got);
     }
-    int got = tt_acp_to_utf16(s.c_str(), (int)s.size(), dst, need);
-    if (got > 0) out.assign((const char16_t *)dst, (size_t)got);
+    explicit_bzero(&s[0], s.size());
+    explicit_bzero(stack_buf, sizeof(stack_buf));
+    if (!heap_buf.empty()) explicit_bzero(heap_buf.data(), heap_buf.size() * sizeof(WCHAR));
     return true;
 }
 
