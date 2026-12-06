@@ -112,7 +112,13 @@ static HRESULT WINAPI obj_uni(INdrObj2 *This, LONG k, nu_t *u, LONG *r)
     *r = k == 1 ? u->l : k == 2 ? (LONG)u->d : k == 3 ? (LONG)wcslen(u->s) : -1;
     return S_OK;
 }
-static HRESULT WINAPI obj_more(INdrObj2 *This, LONG a, LONG *b) { impl(This)->calls++; *b = a * 3; return S_OK; }
+static HRESULT WINAPI obj_more(INdrObj2 *This, LONG a, LONG *b)
+{
+    impl(This)->calls++;
+    if (a == 0x5E40001) RaiseException(RPC_S_CALL_FAILED, 0, 0, NULL);
+    *b = a * 3;
+    return S_OK;
+}
 static HRESULT WINAPI obj_inc(INdrObj2 *This, LONG *v, hyper h, double d, hyper *r) { impl(This)->calls++; *v += 1; *r = h + (hyper)d; return S_OK; }
 static HRESULT WINAPI obj_bcnf(INdrObj2 *This, bc_t *b, LONG *r)
 {
@@ -143,6 +149,7 @@ static HRESULT WINAPI dual_ids(INdrDual *This, REFIID riid, LPOLESTR *names, UIN
 static HRESULT WINAPI dual_invoke(INdrDual *This, DISPID id, REFIID riid, LCID lcid, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *argerr)
 {
     dimpl(This)->calls++;
+    if (id == 999) RaiseException(RPC_S_CALL_FAILED, 0, 0, NULL);
     if (id != 7) return DISP_E_MEMBERNOTFOUND;
     if (!dp || dp->cArgs != 1) return DISP_E_BADPARAMCOUNT;
     if (V_VT(&dp->rgvarg[0]) != VT_I4) return DISP_E_TYPEMISMATCH;
@@ -470,6 +477,12 @@ static void object_calls(INdrObj2 *p, BOOL remote)
 
     CHECK_EQ(INdrObj2_More(p, 14, &r), S_OK);   /* a method of the derived interface */
     CHECK_EQ(r, 42);
+    /* SEH containment (Topic 401): server-side RaiseException caught cleanly by stub/ORPC without leaking or hanging */
+    r = 99;
+    CHECK_EQ(INdrObj2_More(p, 0x5E40001, &r), HRESULT_FROM_WIN32(RPC_S_CALL_FAILED));
+    CHECK_EQ(r, 0);
+    CHECK_EQ(INdrObj2_More(p, 7, &r), S_OK);
+    CHECK_EQ(r, 21);
     /* bug (comlocal): an [in,out] reference to a base type had no memory in the stub: RPC_X_NULL_REF_POINTER */
     LONG v = 41;
     hyper hr64 = 0;
@@ -1051,6 +1064,11 @@ int main(int argc, char **argv)
             CHECK_EQ(INdrDual_Invoke(dual, 7, &IID_NULL, 0, DISPATCH_METHOD, &dps, &res, NULL, NULL), S_OK);
             CHECK_EQ(V_VT(&res), VT_I4); CHECK_EQ(V_I4(&res), 100);
             CHECK_EQ(INdrDual_Invoke(dual, 8, &IID_NULL, 0, DISPATCH_METHOD, &dps, &res, NULL, NULL), DISP_E_MEMBERNOTFOUND);
+            /* SEH containment (Topic 401): ORPC exec_call catches server RaiseException and keeps server healthy */
+            CHECK_EQ(INdrDual_Invoke(dual, 999, &IID_NULL, 0, DISPATCH_METHOD, &dps, &res, NULL, NULL), HRESULT_FROM_WIN32(RPC_S_CALL_FAILED));
+            VariantInit(&res);
+            CHECK_EQ(INdrDual_Invoke(dual, 7, &IID_NULL, 0, DISPATCH_METHOD, &dps, &res, NULL, NULL), S_OK);
+            CHECK_EQ(V_VT(&res), VT_I4); CHECK_EQ(V_I4(&res), 100);
             INdrDual_Release(dual);
         }
         INdrObj2_Release(p);

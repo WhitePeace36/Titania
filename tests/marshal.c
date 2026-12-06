@@ -918,6 +918,216 @@ static void test_usrmarshal_audit(void)
     }
 }
 
+/* Regression tests for Topic 401:
+ *  - RPC/NDR RaiseException boundary containment (usrmarshal + NDRCContextBinding)
+ *  - Reentrant IStream / COM AddRef / Release inside marshal.cpp (no table_lock deadlock) */
+typedef struct {
+    IUnknown iface;
+    LONG refs;
+    LONG reenter_on_addref;
+    LONG reenter_on_release;
+    LONG worker_ok;
+    IUnknown *peer;
+} reent_obj;
+
+static DWORD WINAPI marshal_worker(void *arg)
+{
+    IUnknown *u = (IUnknown *)arg;
+    IStream *st = NULL;
+    if (CreateStreamOnHGlobal(NULL, TRUE, &st) != S_OK) return 1;
+    HRESULT hr = CoMarshalInterface(st, &IID_IUnknown, u, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL);
+    if (hr != S_OK) { IStream_Release(st); return 2; }
+    rewind_stream(st);
+    IUnknown *out = NULL;
+    hr = CoUnmarshalInterface(st, &IID_IUnknown, (void **)&out);
+    IStream_Release(st);
+    if (hr != S_OK || !out) return 3;
+    IUnknown_Release(out);
+    return 0;
+}
+
+static HRESULT WINAPI ro_qi(IUnknown *This, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_ITest)) { IUnknown_AddRef(This); *out = This; return S_OK; }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI ro_addref(IUnknown *This)
+{
+    reent_obj *o = (reent_obj *)This;
+    LONG r = InterlockedIncrement(&o->refs);
+    if (InterlockedExchange(&o->reenter_on_addref, 0)) {
+        /* Run CoMarshalInterface/CoUnmarshalInterface on ANOTHER thread while inside AddRef() */
+        HANDLE th = CreateThread(NULL, 0, marshal_worker, o->peer, 0, NULL);
+        if (th) {
+            DWORD w = WaitForSingleObject(th, 5000);
+            DWORD ec = 99;
+            if (w == WAIT_OBJECT_0) GetExitCodeThread(th, &ec);
+            CloseHandle(th);
+            if (w == WAIT_OBJECT_0 && ec == 0) InterlockedIncrement(&o->worker_ok);
+        }
+    }
+    return (ULONG)r;
+}
+static ULONG WINAPI ro_release(IUnknown *This)
+{
+    reent_obj *o = (reent_obj *)This;
+    LONG r = InterlockedDecrement(&o->refs);
+    if (InterlockedExchange(&o->reenter_on_release, 0)) {
+        HANDLE th = CreateThread(NULL, 0, marshal_worker, o->peer, 0, NULL);
+        if (th) {
+            DWORD w = WaitForSingleObject(th, 5000);
+            DWORD ec = 99;
+            if (w == WAIT_OBJECT_0) GetExitCodeThread(th, &ec);
+            CloseHandle(th);
+            if (w == WAIT_OBJECT_0 && ec == 0) InterlockedIncrement(&o->worker_ok);
+        }
+    }
+    return (ULONG)r;
+}
+static IUnknownVtbl ro_vtbl = { ro_qi, ro_addref, ro_release };
+
+typedef struct {
+    IStream iface;
+    BYTE data[512];
+    ULONG size, pos;
+    LONG reenter_read, reenter_write;
+    LONG worker_ok;
+    IUnknown *peer;
+} reent_stream;
+
+static HRESULT WINAPI rs_qi(IStream *s, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IStream) || IsEqualIID(iid, &IID_ISequentialStream)) { *out = s; return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI rs_addref(IStream *s) { (void)s; return 2; }
+static ULONG WINAPI rs_release(IStream *s) { (void)s; return 1; }
+static HRESULT WINAPI rs_read(IStream *s, void *p, ULONG n, ULONG *got)
+{
+    reent_stream *a = (reent_stream *)s;
+    if (InterlockedExchange(&a->reenter_read, 0)) {
+        HANDLE th = CreateThread(NULL, 0, marshal_worker, a->peer, 0, NULL);
+        if (th) {
+            DWORD w = WaitForSingleObject(th, 5000);
+            DWORD ec = 99;
+            if (w == WAIT_OBJECT_0) GetExitCodeThread(th, &ec);
+            CloseHandle(th);
+            if (w == WAIT_OBJECT_0 && ec == 0) InterlockedIncrement(&a->worker_ok);
+        }
+    }
+    ULONG k = a->pos < a->size ? a->size - a->pos : 0;
+    if (k > n) k = n;
+    memcpy(p, a->data + a->pos, k); a->pos += k;
+    if (got) *got = k;
+    return k == n ? S_OK : S_FALSE;
+}
+static HRESULT WINAPI rs_write(IStream *s, const void *p, ULONG n, ULONG *put)
+{
+    reent_stream *a = (reent_stream *)s;
+    if (InterlockedExchange(&a->reenter_write, 0)) {
+        HANDLE th = CreateThread(NULL, 0, marshal_worker, a->peer, 0, NULL);
+        if (th) {
+            DWORD w = WaitForSingleObject(th, 5000);
+            DWORD ec = 99;
+            if (w == WAIT_OBJECT_0) GetExitCodeThread(th, &ec);
+            CloseHandle(th);
+            if (w == WAIT_OBJECT_0 && ec == 0) InterlockedIncrement(&a->worker_ok);
+        }
+    }
+    if (a->pos + n > sizeof a->data) return STG_E_MEDIUMFULL;
+    memcpy(a->data + a->pos, p, n); a->pos += n;
+    if (a->pos > a->size) a->size = a->pos;
+    if (put) *put = n;
+    return S_OK;
+}
+static HRESULT WINAPI rs_seek(IStream *s, LARGE_INTEGER off, DWORD origin, ULARGE_INTEGER *np)
+{
+    reent_stream *a = (reent_stream *)s;
+    LONGLONG base = origin == STREAM_SEEK_SET ? 0 : origin == STREAM_SEEK_CUR ? (LONGLONG)a->pos : (LONGLONG)a->size;
+    if (base + off.QuadPart < 0) return STG_E_INVALIDFUNCTION;
+    a->pos = (ULONG)(base + off.QuadPart);
+    if (np) np->QuadPart = a->pos;
+    return S_OK;
+}
+static IStreamVtbl rs_vtbl = { rs_qi, rs_addref, rs_release, rs_read, rs_write, rs_seek, (void *)as_notimpl, (void *)as_notimpl, (void *)as_notimpl,
+                               (void *)as_notimpl, (void *)as_notimpl, (void *)as_notimpl, (void *)as_notimpl, (void *)as_notimpl };
+
+static void test_seh_and_reentrant_locks(void)
+{
+    /* 1. NDRCContextBinding on NULL/invalid context raises RPC_X_SS_CONTEXT_MISMATCH at C boundary */
+    void *(WINAPI *cctx_bind)(void *) = (void *(WINAPI *)(void *))GetProcAddress(LoadLibraryW(L"rpcrt4.dll"), "NDRCContextBinding");
+    CHECK(cctx_bind != NULL);
+    if (cctx_bind) {
+        EXPECT_RAISE(RPC_X_SS_CONTEXT_MISMATCH, (void)cctx_bind(NULL));
+        EXPECT_RAISE(RPC_X_SS_CONTEXT_MISMATCH, (void)cctx_bind((void *)(ULONG_PTR)0x12345));
+    }
+
+    /* 2. usrmarshal deferred raise: remote CLIPFORMAT invalid name & ULONG size overflow */
+    {
+        unsigned char wire[128];
+        DWORD *w = (DWORD *)wire;
+        MIDL_STUB_MESSAGE sm;
+        USER_MARSHAL_CB cb;
+        memset(&sm, 0, sizeof sm);
+        memset(&cb, 0, sizeof cb);
+        sm.BufferStart = wire; sm.BufferEnd = wire + sizeof wire;
+        cb.Flags = flags_remote; cb.pStubMsg = &sm; cb.Signature = 0x55535243;
+        CLIPFORMAT cf = 0;
+        /* remote CLIPFORMAT missing NUL terminator */
+        memset(wire, 0, sizeof wire);
+        w[0] = WDT_REMOTE_CALL; w[1] = 1; w[2] = 4; w[3] = 0; w[4] = 4;
+        WCHAR nonul[4] = { 'A', 'B', 'C', 'D' };
+        memcpy(wire + 20, nonul, sizeof nonul);
+        EXPECT_RAISE(RPC_S_INVALID_BOUND, CLIPFORMAT_UserUnmarshal(&cb.Flags, wire, &cf));
+
+        /* ULONG size overflow caught cleanly at boundary */
+        BSTR b = SysAllocString(L"hello");
+        EXPECT_RAISE(RPC_S_INVALID_BOUND, BSTR_UserSize(&flags_inproc, 0xFFFFFFFCu, &b));
+        SysFreeString(b);
+    }
+
+    /* 3. Reentrant COM AddRef / Release / IStream::Read / IStream::Write inside marshal.cpp (no deadlock) */
+    {
+        ITest peer = { &test_vtbl, 1, 77, NULL };
+        reent_obj ro = { { &ro_vtbl }, 1, 0, 0, 0, (IUnknown *)&peer };
+        reent_stream rs;
+        memset(&rs, 0, sizeof rs);
+        rs.iface.lpVtbl = &rs_vtbl;
+        rs.peer = (IUnknown *)&peer;
+        rs.reenter_write = 1;
+        rs.reenter_read = 1;
+
+        CHECK(CoMarshalInterface(&rs.iface, &IID_IUnknown, &ro.iface, MSHCTX_INPROC, NULL, MSHLFLAGS_TABLESTRONG) == S_OK);
+        CHECK(rs.worker_ok == 1);
+
+        /* Unmarshal TABLESTRONG triggers unlocked AddRef() on ro */
+        ro.reenter_on_addref = 1;
+        rewind_stream(&rs.iface);
+        IUnknown *u = NULL;
+        CHECK(CoUnmarshalInterface(&rs.iface, &IID_IUnknown, (void **)&u) == S_OK && u == &ro.iface);
+        CHECK(rs.worker_ok == 2);
+        CHECK(ro.worker_ok == 1);
+        IUnknown_Release(u);
+
+        /* CoReleaseMarshalData triggers unlocked Release() on ro */
+        ro.reenter_on_release = 1;
+        rewind_stream(&rs.iface);
+        CHECK(CoReleaseMarshalData(&rs.iface) == S_OK);
+        CHECK(ro.worker_ok == 2);
+        CHECK(ro.refs == 1);
+
+        /* CoDisconnectObject on TABLESTRONG triggers unlocked Release() on ro */
+        memset(&rs, 0, sizeof rs);
+        rs.iface.lpVtbl = &rs_vtbl;
+        CHECK(CoMarshalInterface(&rs.iface, &IID_IUnknown, &ro.iface, MSHCTX_INPROC, NULL, MSHLFLAGS_TABLESTRONG) == S_OK);
+        ro.reenter_on_release = 1;
+        CHECK(CoDisconnectObject(&ro.iface, 0) == S_OK);
+        CHECK(ro.worker_ok == 3);
+        CHECK(ro.refs == 1);
+    }
+}
+
 int main(void)
 {
     AddVectoredExceptionHandler(1, veh);
@@ -931,6 +1141,7 @@ int main(void)
     test_wdtp();
     test_proxy_dll();
     test_usrmarshal_audit();
+    test_seh_and_reentrant_locks();
     CoUninitialize();
     if (!fails) printf("MARSHAL OK\n");
     return fails;

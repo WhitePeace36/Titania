@@ -1389,6 +1389,231 @@ static void test_detached_and_adopt(void)
     }
 }
 
+/* Regression tests for Topic 401:
+ *  - DOMDocument::load(IStream) / save(IStream) / XSLT transform(IStream) release msx_lock before invoking guest IStream
+ *  - XMLHTTP send(IStream) / put_onreadystatechange release mu before invoking guest IStream / sink->Release */
+static DWORD WINAPI msxml_reent_doc_worker(void *arg)
+{
+    (void)arg;
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    IXMLDOMDocument2 *d = new_doc(&CLSID_DOMDocument60);
+    DWORD rc = 1;
+    if (d) {
+        BSTR xml = SysAllocString(L"<probe v=\"ok\"/>");
+        VARIANT_BOOL ok = VARIANT_FALSE;
+        if (IXMLDOMDocument2_loadXML(d, xml, &ok) == S_OK && ok == VARIANT_TRUE) {
+            BSTR out = NULL;
+            if (IXMLDOMDocument2_get_xml(d, &out) == S_OK && out && wcsstr(out, L"probe")) rc = 0;
+            SysFreeString(out);
+        }
+        SysFreeString(xml);
+        IXMLDOMDocument2_Release(d);
+    }
+    CoUninitialize();
+    return rc;
+}
+
+typedef struct {
+    IStream iface;
+    LONG refs;
+    const char *src;
+    size_t len, pos;
+    char dst[4096];
+    size_t dlen;
+    int fail_read;
+    LONG reenter_read, reenter_write;
+    LONG worker_ok;
+    DWORD (WINAPI *worker_fn)(void *);
+    void *worker_arg;
+} reent_msx_stream;
+
+static HRESULT WINAPI rms_qi(IStream *s, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IStream) || IsEqualIID(iid, &IID_ISequentialStream)) {
+        IStream_AddRef(s); *out = s; return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI rms_addref(IStream *s) { return (ULONG)InterlockedIncrement(&((reent_msx_stream *)s)->refs); }
+static ULONG WINAPI rms_release(IStream *s) { return (ULONG)InterlockedDecrement(&((reent_msx_stream *)s)->refs); }
+static void rms_run_worker(reent_msx_stream *a)
+{
+    HANDLE th = CreateThread(NULL, 0, a->worker_fn, a->worker_arg, 0, NULL);
+    if (th) {
+        DWORD w = WaitForSingleObject(th, 5000);
+        DWORD ec = 99;
+        if (w == WAIT_OBJECT_0) GetExitCodeThread(th, &ec);
+        CloseHandle(th);
+        if (w == WAIT_OBJECT_0 && ec == 0) InterlockedIncrement(&a->worker_ok);
+    }
+}
+static HRESULT WINAPI rms_read(IStream *s, void *p, ULONG n, ULONG *got)
+{
+    reent_msx_stream *a = (reent_msx_stream *)s;
+    if (InterlockedExchange(&a->reenter_read, 0)) rms_run_worker(a);
+    if (a->fail_read) { if (got) *got = 0; return E_ABORT; }
+    size_t k = a->pos < a->len ? a->len - a->pos : 0;
+    if (k > n) k = n;
+    if (k) memcpy(p, a->src + a->pos, k);
+    a->pos += k;
+    if (got) *got = (ULONG)k;
+    return k == n ? S_OK : S_FALSE;
+}
+static HRESULT WINAPI rms_write(IStream *s, const void *p, ULONG n, ULONG *put)
+{
+    reent_msx_stream *a = (reent_msx_stream *)s;
+    if (InterlockedExchange(&a->reenter_write, 0)) rms_run_worker(a);
+    size_t k = a->dlen < sizeof a->dst ? sizeof a->dst - a->dlen : 0;
+    if (k > n) k = n;
+    if (k) { memcpy(a->dst + a->dlen, p, k); a->dlen += k; }
+    if (put) *put = n;
+    return S_OK;
+}
+static HRESULT WINAPI rms_seek(IStream *s, LARGE_INTEGER off, DWORD origin, ULARGE_INTEGER *np)
+{
+    reent_msx_stream *a = (reent_msx_stream *)s;
+    LONGLONG base = origin == STREAM_SEEK_SET ? 0 : origin == STREAM_SEEK_CUR ? (LONGLONG)a->pos : (LONGLONG)a->len;
+    if (base + off.QuadPart < 0) return STG_E_INVALIDFUNCTION;
+    a->pos = (size_t)(base + off.QuadPart);
+    if (np) np->QuadPart = a->pos;
+    return S_OK;
+}
+static HRESULT WINAPI rms_notimpl(IStream *s) { (void)s; return E_NOTIMPL; }
+static IStreamVtbl rms_vtbl = { rms_qi, rms_addref, rms_release, rms_read, rms_write, rms_seek,
+    (void *)rms_notimpl, (void *)rms_notimpl, (void *)rms_notimpl, (void *)rms_notimpl,
+    (void *)rms_notimpl, (void *)rms_notimpl, (void *)rms_notimpl, (void *)rms_notimpl };
+
+static DWORD WINAPI xhr_reent_worker(void *arg)
+{
+    IXMLHTTPRequest *req = (IXMLHTTPRequest *)arg;
+    LONG st = -1;
+    return (IXMLHTTPRequest_get_readyState(req, &st) == S_OK && st >= 0) ? 0 : 1;
+}
+
+typedef struct {
+    IDispatch iface;
+    LONG refs;
+    IXMLHTTPRequest *req;
+    LONG reenter_on_release;
+    LONG worker_ok;
+} reent_sink;
+static HRESULT WINAPI rsink_qi(IDispatch *d, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IDispatch)) { IDispatch_AddRef(d); *out = d; return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI rsink_addref(IDispatch *d) { return (ULONG)InterlockedIncrement(&((reent_sink *)d)->refs); }
+static ULONG WINAPI rsink_release(IDispatch *d)
+{
+    reent_sink *s = (reent_sink *)d;
+    LONG r = InterlockedDecrement(&s->refs);
+    if (InterlockedExchange(&s->reenter_on_release, 0)) {
+        HANDLE th = CreateThread(NULL, 0, xhr_reent_worker, s->req, 0, NULL);
+        if (th) {
+            DWORD w = WaitForSingleObject(th, 5000);
+            DWORD ec = 99;
+            if (w == WAIT_OBJECT_0) GetExitCodeThread(th, &ec);
+            CloseHandle(th);
+            if (w == WAIT_OBJECT_0 && ec == 0) InterlockedIncrement(&s->worker_ok);
+        }
+    }
+    return (ULONG)r;
+}
+static HRESULT WINAPI rsink_gtic(IDispatch *d, UINT *n) { (void)d; if (n) *n = 0; return S_OK; }
+static HRESULT WINAPI rsink_gti(IDispatch *d, UINT i, LCID l, ITypeInfo **t) { (void)d; (void)i; (void)l; if (t) *t = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI rsink_ids(IDispatch *d, REFIID r, LPOLESTR *n, UINT c, LCID l, DISPID *id) { (void)d; (void)r; (void)n; (void)c; (void)l; (void)id; return DISP_E_UNKNOWNNAME; }
+static HRESULT WINAPI rsink_inv(IDispatch *d, DISPID id, REFIID r, LCID l, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *e, UINT *ae)
+{
+    (void)d; (void)id; (void)r; (void)l; (void)f; (void)p; (void)res; (void)e; (void)ae;
+    return S_OK;
+}
+static IDispatchVtbl rsink_vtbl = { rsink_qi, rsink_addref, rsink_release, rsink_gtic, rsink_gti, rsink_ids, rsink_inv };
+
+static void test_reentrant_locks(void)
+{
+    /* 1. DOMDocument::load(IStream) + DOMDocument::save(IStream) must not hold msx_lock across IStream calls */
+    {
+        static const char xml[] = "<?xml version=\"1.0\"?><root><item>42</item></root>";
+        IXMLDOMDocument2 *d = new_doc(&CLSID_DOMDocument60);
+        CHECK(d != NULL);
+        if (d) {
+            reent_msx_stream st;
+            memset(&st, 0, sizeof st);
+            st.iface.lpVtbl = &rms_vtbl;
+            st.refs = 1;
+            st.src = xml; st.len = sizeof xml - 1;
+            st.reenter_read = 1;
+            st.worker_fn = msxml_reent_doc_worker;
+            VARIANT v; VariantInit(&v); v.vt = VT_UNKNOWN; v.punkVal = (IUnknown *)&st.iface;
+            VARIANT_BOOL ok = VARIANT_FALSE;
+            CHECK(IXMLDOMDocument2_load(d, v, &ok) == S_OK && ok == VARIANT_TRUE);
+            CHECK(st.worker_ok == 1);
+            CHECK(st.refs == 1);
+
+            st.dlen = 0;
+            st.reenter_write = 1;
+            CHECK(IXMLDOMDocument2_save(d, v) == S_OK);
+            CHECK(st.worker_ok == 2);
+            CHECK(st.dlen > 0);
+            CHECK(st.refs == 1);
+
+            /* 2. XSLT transformNodeToObject(IStream) must not hold msx_lock across IStream::Write */
+            IXMLDOMDocument2 *xsl = new_doc(&CLSID_DOMDocument60);
+            if (xsl) {
+                BSTR sx = SysAllocString(L"<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:template match='/'><out><xsl:value-of select='/root/item'/></out></xsl:template></xsl:stylesheet>");
+                VARIANT_BOOL xok = VARIANT_FALSE;
+                CHECK(IXMLDOMDocument2_loadXML(xsl, sx, &xok) == S_OK && xok == VARIANT_TRUE);
+                SysFreeString(sx);
+                st.dlen = 0;
+                st.reenter_write = 1;
+                HRESULT thr = IXMLDOMDocument2_transformNodeToObject(d, (IXMLDOMNode *)xsl, v);
+                if (thr != E_NOTIMPL) {
+                    CHECK(thr == S_OK);
+                    CHECK(st.worker_ok == 3);
+                    CHECK(st.dlen > 0);
+                }
+                CHECK(st.refs == 1);
+                IXMLDOMDocument2_Release(xsl);
+            }
+            IXMLDOMDocument2_Release(d);
+        }
+    }
+
+    /* 3. XMLHTTP put_onreadystatechange(sink->Release) and send(IStream->Read) must not hold mu */
+    {
+        IXMLHTTPRequest *req = NULL;
+        CHECK(CoCreateInstance(&CLSID_XMLHTTP60, NULL, CLSCTX_INPROC_SERVER, &IID_IXMLHTTPRequest, (void **)&req) == S_OK && req);
+        if (req) {
+            reent_sink sk = { { &rsink_vtbl }, 1, req, 0, 0 };
+            CHECK(IXMLHTTPRequest_put_onreadystatechange(req, &sk.iface) == S_OK);
+            sk.reenter_on_release = 1;
+            CHECK(IXMLHTTPRequest_put_onreadystatechange(req, NULL) == S_OK);
+            CHECK(sk.worker_ok == 1);
+            CHECK(sk.refs == 1);
+
+            BSTR m = SysAllocString(L"POST"), u = SysAllocString(L"http://127.0.0.1:1/reent");
+            VARIANT vf, ve; VariantInit(&vf); vf.vt = VT_BOOL; vf.boolVal = VARIANT_FALSE; VariantInit(&ve);
+            CHECK(IXMLHTTPRequest_open(req, m, u, vf, ve, ve) == S_OK);
+            reent_msx_stream st;
+            memset(&st, 0, sizeof st);
+            st.iface.lpVtbl = &rms_vtbl;
+            st.refs = 1;
+            st.src = "payload"; st.len = 7;
+            st.reenter_read = 1;
+            st.worker_fn = xhr_reent_worker;
+            st.worker_arg = req;
+            VARIANT bv; VariantInit(&bv); bv.vt = VT_UNKNOWN; bv.punkVal = (IUnknown *)&st.iface;
+            /* Read() spawns worker calling get_readyState() on req, then fails with E_ABORT (no network needed) */
+            st.fail_read = 1;
+            (void)IXMLHTTPRequest_send(req, bv);
+            CHECK(st.worker_ok == 1);
+            CHECK(st.refs == 1);
+            SysFreeString(m); SysFreeString(u);
+            IXMLHTTPRequest_Release(req);
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     CoInitialize(NULL);
@@ -1551,6 +1776,7 @@ int main(int argc, char **argv)
     test_threads();
     test_deep();
     test_detached_and_adopt();
+    test_reentrant_locks();
     if (argc > 1) { test_xmlhttp(argv[1]); test_xmlhttp_async(argv[1]); test_response_xml(argv[1]); }
     else printf("  (no HTTP server port: XMLHTTP checks skipped)\n");
     if (argc > 2) test_xmlhttp_tls(argv[2]); else printf("  (no TLS server port: certificate flag checks skipped)\n");
