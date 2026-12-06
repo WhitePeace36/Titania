@@ -68,6 +68,8 @@ struct whandle {
     status_cb cb = nullptr; DWORD mask = 0; DWORD_PTR ctx = 0;
     long connect_ms = 60000, recv_ms = 30000; DWORD sec_flags = 0, decompress = 0, redirect_policy = 1, disabled = 0;
     std::string agent, proxy, bypass; DWORD access = 0;   /* session */
+    bool auto_proxy = false;
+    uint32_t autoproxy_gen = 0;
     tt_http_share *share = nullptr;
     std::string host; WORD port = 0;                      /* connect */
     std::string verb, url; bool secure = false;           /* request */
@@ -201,12 +203,17 @@ void fail_async(whandle *h, DWORD api, DWORD err)
     notify(h, 0x200000 /* REQUEST_ERROR */, &r, sizeof r);
 }
 /* proxy for a request: "" = environment, "-" = none */
-std::string proxy_for(whandle *s, bool secure)
+std::string proxy_for(whandle *s, bool secure, std::string *noproxy_out = nullptr)
 {
     if (!s) return "";
-    if (s->access == 1 /* NO_PROXY */) return "-";
-    if (s->access != 3 /* NAMED_PROXY */ || s->proxy.empty()) return "";
-    std::string list = s->proxy, pick;
+    pthread_mutex_lock(&s->mu);
+    DWORD access = s->access;
+    std::string list = s->proxy;
+    if (noproxy_out) *noproxy_out = (access == 3) ? s->bypass : "";
+    pthread_mutex_unlock(&s->mu);
+    if (access == 1 /* NO_PROXY */) return "-";
+    if (access != 3 /* NAMED_PROXY */ || list.empty()) return "";
+    std::string pick;
     size_t a = 0;
     while (a <= list.size()) {   /* "host:port" or "http=host:port;https=host:port" */
         size_t e = list.find_first_of("; ", a); if (e == std::string::npos) e = list.size();
@@ -388,6 +395,57 @@ static WINAPI void tt_WinHttpFreeProxyResult(PROXY_RESULT *result)
     lf(result->pEntries);
     result->cEntries = 0; result->pEntries = nullptr;
 }
+static std::atomic<uint32_t> g_autoproxy_gen{ 0 };
+static WINAPI DWORD tt_WinHttpResetAutoProxy(void *session, DWORD flags)
+{
+    constexpr DWORD RESET_STATE                  = 0x00000001u;
+    constexpr DWORD RESET_SWPAD_CURRENT_NETWORK  = 0x00000002u;
+    constexpr DWORD RESET_SWPAD_ALL              = 0x00000004u;
+    constexpr DWORD RESET_SCRIPT_CACHE           = 0x00000008u;
+    constexpr DWORD RESET_ALL                    = 0x0000FFFFu;
+    constexpr DWORD RESET_NOTIFY_NETWORK_CHANGED = 0x00010000u;
+    constexpr DWORD RESET_OUT_OF_PROC            = 0x00020000u;
+    constexpr DWORD RESET_DISCARD_RESOLVERS      = 0x00040000u;
+    constexpr DWORD RESET_NOTIFY_NETWORK_ALIVE   = 0x00080000u;
+    constexpr DWORD KNOWN_LOW  = RESET_STATE | RESET_SWPAD_CURRENT_NETWORK | RESET_SWPAD_ALL | RESET_SCRIPT_CACHE;
+    constexpr DWORD KNOWN_HIGH = RESET_NOTIFY_NETWORK_CHANGED | RESET_OUT_OF_PROC | RESET_DISCARD_RESOLVERS | RESET_NOTIFY_NETWORK_ALIVE;
+
+    href w = get(session);
+    if (!w) return ERROR_INVALID_HANDLE;
+    if (w->kind != K_SESSION) return ERROR_WINHTTP_INCORRECT_HANDLE_TYPE;
+    if (!flags) return ERROR_INVALID_PARAMETER;
+    DWORD low = flags & 0x0000FFFFu;
+    DWORD high = flags & 0xFFFF0000u;
+    if ((high & ~KNOWN_HIGH) != 0) return ERROR_INVALID_PARAMETER;
+    if (low != RESET_ALL && (low & ~KNOWN_LOW) != 0) return ERROR_INVALID_PARAMETER;
+
+    g_autoproxy_gen.fetch_add(1, std::memory_order_acq_rel);
+    bool refresh_default = false;
+    pthread_mutex_lock(&w->mu);
+    w->autoproxy_gen++;
+    refresh_default = w->auto_proxy;
+    pthread_mutex_unlock(&w->mu);
+
+    if (refresh_default) {
+        stored_proxy st = read_default_proxy();
+        std::string new_bypass = st.bypass;
+        for (char &c : new_bypass) if (c == ';' || c == ' ') c = ',';
+        pthread_mutex_lock(&w->mu);
+        if (w->auto_proxy) {
+            if (st.found) {
+                w->access = st.direct ? 1 : 3;
+                w->proxy = st.direct ? "" : st.proxy;
+                w->bypass = new_bypass;
+            } else {
+                w->access = 0;
+                w->proxy.clear();
+                w->bypass.clear();
+            }
+        }
+        pthread_mutex_unlock(&w->mu);
+    }
+    return ERROR_SUCCESS;
+}
 static WINAPI BOOL tt_WinHttpCheckPlatform(void) { return TRUE; }
 
 /* ---- sessions, connections, requests ---- */
@@ -395,7 +453,8 @@ static WINAPI void *tt_WinHttpOpen(const WCHAR *agent, DWORD access, const WCHAR
 {
     href h = create(K_SESSION, nullptr);
     h->agent = u8(agent); h->access = access; h->proxy = u8(proxy); h->bypass = u8(bypass);
-    if (access == 0 /* DEFAULT_PROXY */) {   /* the configuration WinHttpSetDefaultProxyConfiguration stored, else the environment's */
+    h->auto_proxy = (access == 0 /* DEFAULT_PROXY */ || access == 4 /* AUTOMATIC_PROXY */);
+    if (h->auto_proxy) {   /* the configuration WinHttpSetDefaultProxyConfiguration stored, else the environment's */
         stored_proxy st = read_default_proxy();
         if (st.found) { h->access = st.direct ? 1 : 3; h->proxy = st.direct ? "" : st.proxy; h->bypass = st.bypass; }
     }
@@ -459,8 +518,7 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
     whandle *s = session_of(h);
     r->method = h->verb; r->url = h->url; r->headers = h->headers;
     r->agent = s ? s->agent : "";
-    r->proxy = proxy_for(s, h->secure);
-    r->noproxy = s && s->access == 3 ? s->bypass : "";
+    r->proxy = proxy_for(s, h->secure, &r->noproxy);
     r->user = h->user; r->pass = h->pass;
     r->follow = h->redirect_policy != 0 && !(h->disabled & 2);
     r->https_to_http = h->redirect_policy == 2;
@@ -823,7 +881,20 @@ static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len
     case 114:   /* UPGRADE_TO_WEB_SOCKET: request handles only, no value */
         if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE); return FALSE; }
         h->ws_upgrade = true; break;
-    case 38: if (buf) { PROXY_INFO *p = (PROXY_INFO *)buf; whandle *s = session_of(h.get()); if (s) { s->access = p->dwAccessType; s->proxy = u8(p->lpszProxy); s->bypass = u8(p->lpszProxyBypass); } } break;
+    case 38: if (buf) {
+        PROXY_INFO *p = (PROXY_INFO *)buf;
+        whandle *s = session_of(h.get());
+        if (s) {
+            std::string px = u8(p->lpszProxy), bp = u8(p->lpszProxyBypass);
+            for (char &c : bp) if (c == ';' || c == ' ') c = ',';
+            pthread_mutex_lock(&s->mu);
+            s->access = p->dwAccessType;
+            s->auto_proxy = (p->dwAccessType == 0 || p->dwAccessType == 4);
+            s->proxy = std::move(px);
+            s->bypass = std::move(bp);
+            pthread_mutex_unlock(&s->mu);
+        }
+    } break;
     default: TT_TRACE("WinHttpSetOption(%p, %u, %u bytes): ignored\n", hh, opt, len); break;   /* protocol versions, connection limits, TLS protocols, ...: libcurl's defaults */
     }
     return TRUE;
@@ -1301,7 +1372,7 @@ TT_EXPORTS("winhttp", winhttp,
     TT_X(WinHttpGetIEProxyConfigForCurrentUser), TT_X(WinHttpGetDefaultProxyConfiguration), TT_X(WinHttpSetDefaultProxyConfiguration),
     TT_X(WinHttpDetectAutoProxyConfigUrl), TT_X(WinHttpOpen), TT_X(WinHttpCloseHandle), TT_X(WinHttpSetTimeouts),
     TT_X(WinHttpSetStatusCallback), TT_X(WinHttpGetProxyForUrl), TT_X(WinHttpCreateProxyResolver), TT_X(WinHttpGetProxyForUrlEx),
-    TT_X(WinHttpGetProxyResult), TT_X(WinHttpFreeProxyResult), TT_X(WinHttpCheckPlatform), TT_X(WinHttpConnect),
+    TT_X(WinHttpGetProxyResult), TT_X(WinHttpFreeProxyResult), TT_X(WinHttpResetAutoProxy), TT_X(WinHttpCheckPlatform), TT_X(WinHttpConnect),
     TT_X(WinHttpOpenRequest), TT_X(WinHttpAddRequestHeaders), TT_X(WinHttpSendRequest), TT_X(WinHttpWriteData),
     TT_X(WinHttpReceiveResponse), TT_X(WinHttpQueryDataAvailable), TT_X(WinHttpReadData), TT_X(WinHttpQueryHeaders),
     TT_X(WinHttpQueryAuthSchemes), TT_X(WinHttpSetCredentials), TT_X(WinHttpQueryOption), TT_X(WinHttpSetOption),
