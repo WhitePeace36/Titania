@@ -333,6 +333,60 @@ static HRESULT WINAPI tt_CreateHrtfApo(const HrtfApoInit *init, IXAPO **out)
     return S_OK;
 }
 
-TT_EXPORTS("hrtfapo", hrtfapo, TT_X(CreateHrtfApo))
+static HRESULT WINAPI tt_CreateHrtfApoWithDatasetType(const HrtfApoInit *init, UINT32 datasetType, IXAPO **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (datasetType > 2) return E_INVALIDARG;
+    return tt_CreateHrtfApo(init, out);
+}
+
+static UINT32 WINAPI tt_GetHrtfEngineMinFrameCount(void)
+{
+    return 1024;
+}
+
+static BOOL WINAPI tt_IsHrtfApoAvailable(void)
+{
+    return TRUE;
+}
+
+struct IClassFactory_ : tt::IUnknown {
+    virtual HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI LockServer(BOOL lock) = 0;
+};
+
+class HrtfEngineFactory final : public tt::Com<HrtfEngineFactory, IClassFactory_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IClassFactory }); }
+    HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (outer) return (HRESULT)0x80040110;   /* CLASS_E_NOAGGREGATION */
+        IXAPO *apo = nullptr;
+        HRESULT hr = tt_CreateHrtfApo(nullptr, &apo);
+        if (hr != S_OK) return hr;
+        hr = apo->QueryInterface(iid, out);
+        apo->Release();
+        return hr;
+    }
+    HRESULT WINAPI LockServer(BOOL) override { return S_OK; }
+};
+
+static HRESULT WINAPI tt_CreateHrtfEngineFactory(const GUID *riid, void **factory)
+{
+    if (!factory) return E_POINTER;
+    *factory = nullptr;
+    if (!riid) return E_POINTER;
+    HrtfEngineFactory *f = new HrtfEngineFactory();
+    HRESULT hr = f->QueryInterface(*riid, factory);
+    f->Release();
+    return hr;
+}
+
+TT_EXPORTS("hrtfapo", hrtfapo,
+    TT_X(CreateHrtfApo), TT_X(CreateHrtfApoWithDatasetType),
+    TT_X(CreateHrtfEngineFactory), TT_X(GetHrtfEngineMinFrameCount), TT_X(IsHrtfApoAvailable))
 
 } /* namespace tt_xa2 */

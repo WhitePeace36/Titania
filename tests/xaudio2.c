@@ -1308,6 +1308,61 @@ static void test_hrtfapo(HMODULE dll, create_t xcreate)
     if (par) par->lpVtbl->Release(par);
     if (x) IXAPO_Release(x);
 
+    /* hrtfapo: remaining exports (CreateHrtfApoWithDatasetType, GetHrtfEngineMinFrameCount, IsHrtfApoAvailable, CreateHrtfEngineFactory) */
+    {
+        typedef HRESULT (WINAPI *hrtf_ds_t)(const HRTF_INIT *, UINT32, IXAPO **);
+        typedef UINT32 (WINAPI *hrtf_min_t)(void);
+        typedef BOOL (WINAPI *hrtf_avail_t)(void);
+        typedef HRESULT (WINAPI *hrtf_fac_t)(REFIID, void **);
+        hrtf_ds_t pCreateDS = (hrtf_ds_t)GetProcAddress(dll, "CreateHrtfApoWithDatasetType");
+        hrtf_min_t pMinFrames = (hrtf_min_t)GetProcAddress(dll, "GetHrtfEngineMinFrameCount");
+        hrtf_avail_t pAvail = (hrtf_avail_t)GetProcAddress(dll, "IsHrtfApoAvailable");
+        hrtf_fac_t pFac = (hrtf_fac_t)GetProcAddress(dll, "CreateHrtfEngineFactory");
+        CHECK(pCreateDS && pMinFrames && pAvail && pFac);
+        if (pAvail) CHECK(pAvail() == TRUE);
+        if (pMinFrames) CHECK(pMinFrames() == 1024);
+        if (pCreateDS) {
+            IXAPO *dsx = (IXAPO *)1;
+            CHECK(pCreateDS(NULL, 0, NULL) == E_POINTER);
+            CHECK(pCreateDS(NULL, 3, &dsx) == E_INVALIDARG && dsx == NULL);
+            dsx = (IXAPO *)1;
+            CHECK(pCreateDS(NULL, 0xFFFFFFFFu, &dsx) == E_INVALIDARG && dsx == NULL);
+            for (UINT32 dt = 0; dt <= 2; dt++) {
+                dsx = NULL;
+                CHECK(pCreateDS(NULL, dt, &dsx) == S_OK && dsx != NULL);
+                if (dsx) {
+                    IHrtfParams *dp = NULL;
+                    CHECK(IXAPO_QueryInterface(dsx, &IID_IXAPOHrtfParameters_, (void **)&dp) == S_OK && dp != NULL);
+                    if (dp) dp->lpVtbl->Release(dp);
+                    IXAPO_Release(dsx);
+                }
+            }
+            HRTF_DECAY bad_dd = { 0, 99.0f, -96.0f, 1.0f, FLT_MAX };
+            HRTF_INIT bad_init = { &bad_dd, NULL };
+            dsx = (IXAPO *)1;
+            CHECK(pCreateDS(&bad_init, 1, &dsx) == E_INVALIDARG && dsx == NULL);
+        }
+        if (pFac) {
+            void *fp = (void *)1;
+            CHECK(pFac(&IID_IClassFactory, NULL) == E_POINTER);
+            CHECK(pFac(NULL, &fp) == E_POINTER && fp == NULL);
+            fp = (void *)1;
+            CHECK(pFac(&IID_IXAPO, &fp) == E_NOINTERFACE && fp == NULL);
+            IClassFactory *cf = NULL;
+            CHECK(pFac(&IID_IClassFactory, (void **)&cf) == S_OK && cf != NULL);
+            if (cf) {
+                IXAPO *fx = NULL;
+                CHECK(cf->lpVtbl->CreateInstance(cf, NULL, &IID_IXAPO, NULL) == E_POINTER);
+                CHECK(cf->lpVtbl->CreateInstance(cf, (IUnknown *)cf, &IID_IXAPO, (void **)&fx) == CLASS_E_NOAGGREGATION && fx == NULL);
+                CHECK(cf->lpVtbl->CreateInstance(cf, NULL, &IID_IXAPO, (void **)&fx) == S_OK && fx != NULL);
+                if (fx) IXAPO_Release(fx);
+                CHECK(cf->lpVtbl->LockServer(cf, TRUE) == S_OK);
+                CHECK(cf->lpVtbl->LockServer(cf, FALSE) == S_OK);
+                cf->lpVtbl->Release(cf);
+            }
+        }
+    }
+
     /* end to end: a mono source voice through the HRTF (OutputChannels 2) into a stereo mastering voice */
     IXAudio2 *xa = NULL;
     CHECK(xcreate && xcreate(&xa, 0, XAUDIO2_DEFAULT_PROCESSOR) == S_OK && xa);
