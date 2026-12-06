@@ -1,5 +1,6 @@
 /* WinHTTP requests (sync and async callbacks), headers, options, cookies, URL helpers against
  * tests/http_server.py; the TLS options against its --tls instance.  usage: winhttp.exe PORT [TLSPORT] */
+#include <winsock2.h>
 #include <windows.h>
 #include <schannel.h>
 #include <winhttp.h>
@@ -689,6 +690,96 @@ static void proxy_tests(void)
     CHECK(!WinHttpDetectAutoProxyConfigUrl(WINHTTP_AUTO_DETECT_TYPE_DNS_A, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "WPAD NULL");
 }
 
+/* Review 385 H1: minimal TLS 1.2 probe server sending ONLY [leaf] (omitting root CA on the wire
+ * per RFC 8446 §4.4.2) followed by a 0-byte ServerKeyExchange. OpenSSL validates [leaf] during
+ * tls_process_server_certificate before reading SKE: rejecting [leaf] sends a cert alert (42/46/48),
+ * whereas accepting [leaf] advances to SKE and sends decode_error (50). */
+struct leaf_only_srv {
+    SOCKET ls;
+    const BYTE *leaf_der;
+    DWORD leaf_len;
+    int alerts[4];
+    int count;
+};
+static int send_all_sock(SOCKET s, const void *p, int n)
+{
+    for (int k = 0; k < n; ) { int r = send(s, (const char *)p + k, n - k, 0); if (r <= 0) return 0; k += r; }
+    return 1;
+}
+static int recv_exact_sock(SOCKET s, BYTE *p, int n)
+{
+    for (int k = 0; k < n; ) { int r = recv(s, (char *)p + k, n - k, 0); if (r <= 0) return 0; k += r; }
+    return 1;
+}
+static DWORD WINAPI leaf_only_thread(void *arg)
+{
+    struct leaf_only_srv *st = (struct leaf_only_srv *)arg;
+    for (int i = 0; i < st->count; i++) {
+        st->alerts[i] = -1;
+        SOCKET c = accept(st->ls, NULL, NULL);
+        if (c == INVALID_SOCKET) break;
+        DWORD tv = 5000;
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof tv);
+        BYTE hdr[5];
+        if (recv_exact_sock(c, hdr, 5)) {
+            int clen = ((int)hdr[3] << 8) | hdr[4];
+            if (clen > 0 && clen <= 16384) {
+                BYTE *ch = (BYTE *)malloc((size_t)clen);
+                if (ch && recv_exact_sock(c, ch, clen)) {
+                    /* ServerHello (TLS 1.2 0x0303, ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 0xc02b + RFC 5746 renegotiation_info) */
+                    BYTE sh[4 + 45];
+                    memset(sh, 0, sizeof sh);
+                    sh[0] = 2; sh[3] = 45;
+                    sh[4] = 0x03; sh[5] = 0x03;
+                    for (int k = 0; k < 32; k++) sh[6 + k] = (BYTE)(0x11 + k + i);
+                    sh[38] = 0;                    /* session_id len */
+                    sh[39] = 0xc0; sh[40] = 0x2b;  /* TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 */
+                    sh[41] = 0;                    /* compression null */
+                    sh[42] = 0x00; sh[43] = 0x05;  /* extensions length = 5 */
+                    sh[44] = 0xff; sh[45] = 0x01;  /* renegotiation_info */
+                    sh[46] = 0x00; sh[47] = 0x01;  /* ext data len = 1 */
+                    sh[48] = 0x00;                 /* renegotiated_connection len = 0 */
+                    /* Certificate handshake message containing ONLY [leaf] (no root CA on wire!) */
+                    DWORD c1 = st->leaf_len;
+                    DWORD clist = 3 + c1;
+                    DWORD cbody = 3 + clist;
+                    /* 4-byte truncated ServerKeyExchange to trigger decode_error (50) iff cert accepted */
+                    BYTE ske[4] = { 0x0c, 0x00, 0x00, 0x00 };
+                    DWORD total = (DWORD)sizeof sh + 4 + cbody + (DWORD)sizeof ske;
+                    BYTE *rec = (BYTE *)malloc(5 + total);
+                    if (rec) {
+                        rec[0] = 0x16; rec[1] = 0x03; rec[2] = 0x03;
+                        rec[3] = (BYTE)(total >> 8); rec[4] = (BYTE)(total & 0xFF);
+                        BYTE *q = rec + 5;
+                        memcpy(q, sh, sizeof sh); q += sizeof sh;
+                        *q++ = 0x0b; *q++ = (BYTE)(cbody >> 16); *q++ = (BYTE)(cbody >> 8); *q++ = (BYTE)cbody;
+                        *q++ = (BYTE)(clist >> 16); *q++ = (BYTE)(clist >> 8); *q++ = (BYTE)clist;
+                        *q++ = (BYTE)(c1 >> 16); *q++ = (BYTE)(c1 >> 8); *q++ = (BYTE)c1;
+                        memcpy(q, st->leaf_der, c1); q += c1;
+                        memcpy(q, ske, sizeof ske);
+                        if (send_all_sock(c, rec, (int)(5 + total))) {
+                            BYTE rh[5];
+                            if (recv_exact_sock(c, rh, 5)) {
+                                int rlen = ((int)rh[3] << 8) | rh[4];
+                                if (rh[0] == 0x15 && rlen >= 2 && rlen <= 64) {
+                                    BYTE ab[64];
+                                    if (recv_exact_sock(c, ab, rlen)) st->alerts[i] = ab[1];
+                                } else {
+                                    st->alerts[i] = 0x100 | rh[0];
+                                }
+                            }
+                        }
+                        free(rec);
+                    }
+                }
+                free(ch);
+            }
+        }
+        closesocket(c);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) { printf("usage: winhttp PORT\n"); return 2; }
@@ -771,13 +862,42 @@ int main(int argc, char **argv)
                 CHECK(hRoot && hDis, "winhttp open Root/Disallowed");
                 PCCERT_CONTEXT added_ca = NULL, added_dis = NULL;
                 if (hRoot && hDis) {
-                    /* 1. Add custom CA to Root -> strict HTTPS request on SAME session succeeds! */
+                    /* 1. Review 385 M1: set a session cookie on plain HTTP before Root mutation,
+                     * then verify cookie survives CURLSH rotation and keep-alive works afterward. */
+                    {
+                        HINTERNET cp = WinHttpConnect(s, L"127.0.0.1", port, 0);
+                        HINTERNET rc = get(cp, L"GET", L"/setcookie");
+                        CHECK(rc && WinHttpSendRequest(rc, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(rc, NULL), "m1 setcookie before rotation");
+                        WinHttpCloseHandle(rc);
+                        WinHttpCloseHandle(cp);
+                    }
+                    /* 1b. Add custom CA to Root -> strict HTTPS request on SAME session succeeds! */
                     CHECK(CertAddCertificateContextToStore(hRoot, ca, CERT_STORE_ADD_REPLACE_EXISTING, &added_ca) && added_ca, "winhttp add CA to Root");
+                    /* Non-trust store (MY) mutation must not break TLS trust or session cookies. */
+                    {
+                        HCERTSTORE hMy = CertOpenSystemStoreW(0, L"MY");
+                        if (hMy) {
+                            PCCERT_CONTEXT my_added = NULL;
+                            if (CertAddCertificateContextToStore(hMy, leaf, CERT_STORE_ADD_REPLACE_EXISTING, &my_added) && my_added)
+                                CertDeleteCertificateFromStore(my_added);
+                            CertCloseStore(hMy, 0);
+                        }
+                    }
                     for (int k = 0; k < 2; k++) {
                         HINTERNET rk = WinHttpOpenRequest(c, L"GET", L"/hello", NULL, NULL, NULL, WINHTTP_FLAG_SECURE);
                         CHECK(rk && WinHttpSendRequest(rk, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(rk, NULL) && status_of(rk) == 200,
                               "winhttp strict TLS after Root add (%d)", k);
                         WinHttpCloseHandle(rk);
+                    }
+                    /* Verify session cookie survived CURLSH rotation across the Root store mutation. */
+                    {
+                        char cbuf[256];
+                        HINTERNET cp = WinHttpConnect(s, L"127.0.0.1", port, 0);
+                        HINTERNET rc = get(cp, L"GET", L"/getcookie");
+                        CHECK(rc && WinHttpSendRequest(rc, NULL, 0, NULL, 0, 0, 0) && WinHttpReceiveResponse(rc, NULL), "m1 getcookie after rotation");
+                        CHECK(read_body(rc, cbuf, sizeof cbuf) && strstr(cbuf, "tc=42"), "m1 cookie lost across CURLSH rotation '%s'", cbuf);
+                        WinHttpCloseHandle(rc);
+                        WinHttpCloseHandle(cp);
                     }
                     /* 2. Add CA to Disallowed -> strict request on SAME session immediately fails! */
                     CHECK(CertAddCertificateContextToStore(hDis, ca, CERT_STORE_ADD_REPLACE_EXISTING, &added_dis) && added_dis, "winhttp add CA to Disallowed");
@@ -827,6 +947,58 @@ int main(int argc, char **argv)
                         CHECK(!WinHttpSendRequest(rfail, NULL, 0, NULL, 0, 0, 0) && GetLastError() == ERROR_WINHTTP_SECURE_FAILURE,
                               "winhttp strict TLS must reject after Root CA removed (err %lu)", GetLastError());
                         WinHttpCloseHandle(rfail);
+                    }
+                    /* 7. Review 385 H1: Leaf-only wire chain ([leaf] WITHOUT [ca] on wire).
+                     * SECURITY_FLAG_IGNORE_UNKNOWN_CA accepts [leaf] when ca is merely unknown,
+                     * but MUST STILL REJECT [leaf] when ca is in Windows Disallowed! */
+                    {
+                        WSADATA wsa;
+                        if (!WSAStartup(MAKEWORD(2, 2), &wsa)) {
+                            SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                            struct sockaddr_in sa = { 0 };
+                            int salen = sizeof sa;
+                            sa.sin_family = AF_INET; sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                            if (ls != INVALID_SOCKET && !bind(ls, (struct sockaddr *)&sa, sizeof sa) &&
+                                !listen(ls, 4) && !getsockname(ls, (struct sockaddr *)&sa, &salen)) {
+                                INTERNET_PORT lport = ntohs(sa.sin_port);
+                                struct leaf_only_srv srv = { ls, leaf->pbCertEncoded, leaf->cbCertEncoded, { -1, -1, -1, -1 }, 4 };
+                                HANDLE th = CreateThread(NULL, 0, leaf_only_thread, &srv, 0, NULL);
+                                HINTERNET lc = WinHttpConnect(s, L"127.0.0.1", lport, 0);
+                                DWORD f_ca = SECURITY_FLAG_IGNORE_UNKNOWN_CA;
+                                /* 7a. Unknown omitted CA + IGNORE_UNKNOWN_CA -> cert accepted, reaches SKE -> alert 50 (decode_error) */
+                                HINTERNET lr0 = WinHttpOpenRequest(lc, L"GET", L"/", NULL, NULL, NULL, WINHTTP_FLAG_SECURE);
+                                WinHttpSetOption(lr0, WINHTTP_OPTION_SECURITY_FLAGS, &f_ca, sizeof f_ca);
+                                WinHttpSendRequest(lr0, NULL, 0, NULL, 0, 0, 0);
+                                WinHttpCloseHandle(lr0);
+                                /* 7b. Omitted CA in Disallowed + IGNORE_UNKNOWN_CA -> MUST reject cert BEFORE SKE (alert != 50)! */
+                                CHECK(CertAddCertificateContextToStore(hDis, ca, CERT_STORE_ADD_REPLACE_EXISTING, &added_dis) && added_dis, "h1 add omitted CA to Disallowed");
+                                HINTERNET lr1 = WinHttpOpenRequest(lc, L"GET", L"/", NULL, NULL, NULL, WINHTTP_FLAG_SECURE);
+                                WinHttpSetOption(lr1, WINHTTP_OPTION_SECURITY_FLAGS, &f_ca, sizeof f_ca);
+                                WinHttpSendRequest(lr1, NULL, 0, NULL, 0, 0, 0);
+                                WinHttpCloseHandle(lr1);
+                                CHECK(CertDeleteCertificateFromStore(added_dis), "h1 delete omitted CA from Disallowed");
+                                added_dis = NULL;
+                                /* 7c. Omitted CA in Root + strict (sec_flags == 0) -> cert accepted, reaches SKE -> alert 50 */
+                                CHECK(CertAddCertificateContextToStore(hRoot, ca, CERT_STORE_ADD_REPLACE_EXISTING, &added_ca) && added_ca, "h1 add omitted CA to Root");
+                                HINTERNET lr2 = WinHttpOpenRequest(lc, L"GET", L"/", NULL, NULL, NULL, WINHTTP_FLAG_SECURE);
+                                WinHttpSendRequest(lr2, NULL, 0, NULL, 0, 0, 0);
+                                WinHttpCloseHandle(lr2);
+                                CHECK(CertDeleteCertificateFromStore(added_ca), "h1 delete omitted CA from Root");
+                                added_ca = NULL;
+                                /* 7d. Omitted CA unknown + strict (sec_flags == 0) -> cert rejected BEFORE SKE (alert != 50) */
+                                HINTERNET lr3 = WinHttpOpenRequest(lc, L"GET", L"/", NULL, NULL, NULL, WINHTTP_FLAG_SECURE);
+                                WinHttpSendRequest(lr3, NULL, 0, NULL, 0, 0, 0);
+                                WinHttpCloseHandle(lr3);
+                                WinHttpCloseHandle(lc);
+                                if (th) { WaitForSingleObject(th, 10000); CloseHandle(th); }
+                                CHECK(srv.alerts[0] == 50, "h1 unknown omitted CA + IGNORE_UNKNOWN_CA should pass cert check (alert %d)", srv.alerts[0]);
+                                CHECK(srv.alerts[1] == 42 || srv.alerts[1] == 46 || srv.alerts[1] == 48, "h1 Disallowed omitted CA + IGNORE_UNKNOWN_CA must reject cert (alert %d)", srv.alerts[1]);
+                                CHECK(srv.alerts[2] == 50, "h1 trusted Root omitted CA + strict should pass cert check (alert %d)", srv.alerts[2]);
+                                CHECK(srv.alerts[3] == 42 || srv.alerts[3] == 46 || srv.alerts[3] == 48, "h1 untrusted omitted CA + strict must reject cert (alert %d)", srv.alerts[3]);
+                            }
+                            if (ls != INVALID_SOCKET) closesocket(ls);
+                            WSACleanup();
+                        }
                     }
                 }
                 if (added_dis) CertDeleteCertificateFromStore(added_dis);

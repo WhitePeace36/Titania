@@ -4496,6 +4496,22 @@ static void test_canonical_name_matching(void)
     CHECK(CertCompareCertificateName(X509_ASN_ENCODING, &b_print, &b_utf8));
     CHECK(CertCompareCertificateName(X509_ASN_ENCODING, &b_utf8, &b_print));
     CHECK(!CertCompareCertificateName(X509_ASN_ENCODING, &b_print, &b_other));
+    /* Review 385 L1: NULL pbData with non-zero cbData, malformed DER, and trailing garbage bytes */
+    {
+        CERT_NAME_BLOB b_null = { 4, NULL };
+        CHECK(!CertCompareCertificateName(X509_ASN_ENCODING, &b_null, &b_null));
+        static const BYTE bad1[] = { 0x30, 0xFF, 0x01 };
+        static const BYTE bad2[] = { 0x30, 0xFF, 0x02 };
+        CERT_NAME_BLOB b_bad1 = { sizeof bad1, (BYTE *)bad1 };
+        CERT_NAME_BLOB b_bad2 = { sizeof bad2, (BYTE *)bad2 };
+        CHECK(!CertCompareCertificateName(X509_ASN_ENCODING, &b_bad1, &b_bad2));
+        BYTE trail[sizeof dn_print + 1];
+        memcpy(trail, dn_print, sizeof dn_print);
+        trail[sizeof dn_print] = 0x00;
+        CERT_NAME_BLOB b_trail = { sizeof trail, trail };
+        CHECK(!CertCompareCertificateName(X509_ASN_ENCODING, &b_trail, &b_utf8));
+        CHECK(!CertCompareCertificateName(X509_ASN_ENCODING, &b_utf8, &b_trail));
+    }
 
     /* Mutate a copy of leaf->pCertInfo->Issuer (flip ASCII case + PrintableString<->UTF8String tag)
      * and verify CertCompareCertificate and CertGetSubjectCertificateFromStore still match leaf. */
