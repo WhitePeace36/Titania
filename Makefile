@@ -260,7 +260,7 @@ $(BUILD)/wic.o $(BUILD)/wic_codecs.o $(BUILD)/wic_convert.o $(BUILD)/wic_formats
 # generate protocol headers first without forcing unrelated objects to rebuild. A missing .d
 # rebuilds the object once, so objects built before dependency tracking cannot stay stale.
 $(BUILD)/%.o: src/%.cpp $(BUILD)/%.d | $(BUILD) $(PROTO_H)
-	$(CXX) $(CXXFLAGS) -MMD -MP -MF $(BUILD)/$*.d -c -o $@ $<
+	$(CXX) $(CXXFLAGS) -MMD -MP -MF $(BUILD)/$*.d.tmp -c -o $@ $< && mv -f $(BUILD)/$*.d.tmp $(BUILD)/$*.d
 $(BUILD)/%.d: ;
 .PRECIOUS: $(BUILD)/%.d
 -include $(wildcard $(BUILD)/*.d)
@@ -309,10 +309,11 @@ $(BUILD)/opengl.o: $(BUILD)/gl_thunks.inc
 
 # protocol XML comes from wayland-protocols, or third_party/protocols for the optional KDE one
 proto_xml = $(firstword $(wildcard $(WLPROTO)/*/*/$(1).xml third_party/protocols/$(1).xml))
+$(BUILD)/proto/kde-output-order-v1-client-protocol.h $(BUILD)/proto/kde-output-order-v1-protocol.c: third_party/protocols/kde-output-order-v1.xml
 $(BUILD)/proto/%-client-protocol.h: | $(BUILD)/proto
-	$(WLSCAN) client-header $(call proto_xml,$*) $@
+	$(WLSCAN) client-header $(call proto_xml,$*) $@.tmp && mv -f $@.tmp $@
 $(BUILD)/proto/%-protocol.c: | $(BUILD)/proto
-	$(WLSCAN) private-code $(call proto_xml,$*) $@
+	$(WLSCAN) private-code $(call proto_xml,$*) $@.tmp && mv -f $@.tmp $@
 $(BUILD)/proto/%-protocol.o: $(BUILD)/proto/%-protocol.c
 	$(CC) -O2 $(ARCHFLAGS) -c -o $@ $<
 
