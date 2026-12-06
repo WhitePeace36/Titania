@@ -589,18 +589,30 @@ static NTSTATUS lock_status(DWORD e, NTSTATUS conflict)
     default: return (NTSTATUS)0xC0000001;                 /* STATUS_UNSUCCESSFUL */
     }
 }
+static inline bool lock_pseudo_handle(HANDLE h)
+{
+    LONG_PTR v = (LONG_PTR)h;
+    return v == -1 || v == -2 || v == -4 || v == -5 || v == -6;
+}
 static NTSTATUS nt_lock_handle(HANDLE h)
 {
-    if (tt::handle(h, TT_OBJ_FILE)) return 0;
-    return tt::handle(h, 0) ? (NTSTATUS)0xC0000024 /* STATUS_OBJECT_TYPE_MISMATCH */ : (NTSTATUS)0xC0000008 /* STATUS_INVALID_HANDLE */;
+    if (lock_pseudo_handle(h)) return (NTSTATUS)0xC0000024;   /* STATUS_OBJECT_TYPE_MISMATCH */
+    tt::Ref o = tt::handle(h, 0);
+    if (!o) return (NTSTATUS)0xC0000008;                       /* STATUS_INVALID_HANDLE */
+    return o->type == TT_OBJ_FILE ? 0 : (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
 }
 static WINAPI NTSTATUS tt_NtLockFile(HANDLE h, HANDLE ev, void *apc, void *ctx, IO_STATUS_BLOCK_ *io, const LARGE_INTEGER_ *off,
                                      const LARGE_INTEGER_ *len, ULONG key, BOOLEAN fail_now, BOOLEAN excl)
 {
     if (NTSTATUS st = nt_lock_handle(h)) return st;
-    if (!io || !off || !len) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
+    NTSTATUS pst = 0;
+    int64_t off_val = 0, len_val = 0;
+    if (!tt_probe_write_range(io, sizeof *io, &pst)) return pst;
+    if (!tt_probe_read_i64((const LONGLONG *)off, &off_val, &pst)) return pst;
+    if (!tt_probe_read_i64((const LONGLONG *)len, &len_val, &pst)) return pst;
     if (apc) { tt::Ref f = tt::handle(h, TT_OBJ_FILE); if (f && f->port) return (NTSTATUS)0xC000000D; }   /* an APC and a port: STATUS_INVALID_PARAMETER */
     if (ev) {
+        if (lock_pseudo_handle(ev)) return (NTSTATUS)0xC0000024;
         tt::Ref e = tt::handle(ev, 0);
         if (!e) return (NTSTATUS)0xC0000008;
         if (e->type != TT_OBJ_EVENT) return (NTSTATUS)0xC0000024;
@@ -608,7 +620,7 @@ static WINAPI NTSTATUS tt_NtLockFile(HANDLE h, HANDLE ev, void *apc, void *ctx, 
     }
     DWORD saved = tt_get_last_error();
     lk_nt nt = { io, ev, apc, ctx };
-    BOOL ok = lock_range(h, (uint64_t)off->QuadPart, (uint64_t)len->QuadPart, excl, !fail_now, nullptr, &nt, key);
+    BOOL ok = lock_range(h, (uint64_t)off_val, (uint64_t)len_val, excl, !fail_now, nullptr, &nt, key);
     NTSTATUS st = ok ? 0 : lock_status(tt_get_last_error(), (NTSTATUS)0xC0000055 /* STATUS_LOCK_NOT_GRANTED */);
     tt_set_last_error(saved);
     return st;
@@ -616,12 +628,16 @@ static WINAPI NTSTATUS tt_NtLockFile(HANDLE h, HANDLE ev, void *apc, void *ctx, 
 static WINAPI NTSTATUS tt_NtUnlockFile(HANDLE h, IO_STATUS_BLOCK_ *io, const LARGE_INTEGER_ *off, const LARGE_INTEGER_ *len, ULONG key)
 {
     if (NTSTATUS st = nt_lock_handle(h)) return st;
-    if (!io || !off || !len) return (NTSTATUS)0xC0000005;
+    NTSTATUS pst = 0;
+    int64_t off_val = 0, len_val = 0;
+    if (!tt_probe_write_range(io, sizeof *io, &pst)) return pst;
+    if (!tt_probe_read_i64((const LONGLONG *)off, &off_val, &pst)) return pst;
+    if (!tt_probe_read_i64((const LONGLONG *)len, &len_val, &pst)) return pst;
     DWORD saved = tt_get_last_error();
-    BOOL ok = unlock_range(h, (uint64_t)off->QuadPart, (uint64_t)len->QuadPart, key);
+    BOOL ok = unlock_range(h, (uint64_t)off_val, (uint64_t)len_val, key);
     NTSTATUS st = ok ? 0 : lock_status(tt_get_last_error(), (NTSTATUS)0xC0000054);
     tt_set_last_error(saved);
-    if (ok) { io->Information = 0; io->Status = 0; }
+    if (ok) { IO_STATUS_BLOCK_ out = { 0, 0 }; memcpy(io, &out, sizeof out); }
     return st;
 }
 TT_EXPORTS("ntdll", file_nt_lock, TT_X(NtLockFile), TT_X(NtUnlockFile),
