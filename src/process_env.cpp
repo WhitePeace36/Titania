@@ -1,5 +1,6 @@
 /* process_env.cpp: Windows<->Unix path mapping, the prefix, the environment and its APIs, the command line (split from process.cpp) */
 #include "process_internal.h"
+#include <list>
 #include <unordered_map>
 #include <sys/file.h>
 
@@ -27,6 +28,170 @@ DWORD tt_errno_to_win(int e)
     }
 }
 
+/* Bounded per-directory case-folding LRU cache for resolve_ci(), keyed by (st_dev, st_ino)
+ * and validated by (st_mtim, st_ctim, st_nlink, st_size). Snapshots whose ctime is too recent
+ * (within coarse kernel clock / 1-second FS granularity) are scanned without caching so newly
+ * created, deleted, or renamed entries are always seen immediately. */
+namespace {
+struct CiDirKey {
+    dev_t dev;
+    ino_t ino;
+    bool operator==(const CiDirKey &o) const { return dev == o.dev && ino == o.ino; }
+};
+struct CiDirKeyHash {
+    size_t operator()(const CiDirKey &k) const
+    {
+        uint64_t h = (uint64_t)k.ino ^ ((uint64_t)k.dev * 0x9E3779B97F4A7C15ULL);
+        h ^= h >> 30; h *= 0xBF58476D1CE4E5B9ULL;
+        h ^= h >> 27; h *= 0x94D049BB133111EBULL;
+        return (size_t)(h ^ (h >> 31));
+    }
+};
+struct CiDirEntry {
+    CiDirKey key;
+    struct timespec mtim, ctim;
+    nlink_t nlink;
+    off_t size;
+    std::unordered_map<std::string, std::string> names;   /* ASCII-lowercase -> on-disk d_name */
+};
+struct CiDirCache {
+    static constexpr size_t MAX_DIRS = 128;
+    static constexpr size_t MAX_DIR_ENTRIES = 16384;
+    static constexpr size_t MAX_TOTAL_ENTRIES = 65536;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    std::list<CiDirEntry> lru;
+    std::unordered_map<CiDirKey, std::list<CiDirEntry>::iterator, CiDirKeyHash> map;
+    size_t total_entries = 0;
+};
+CiDirCache &ci_cache()
+{
+    static CiDirCache *c = new CiDirCache;   /* intentional leak: safe during process teardown */
+    return *c;
+}
+std::string ascii_lower(const char *s, size_t n)
+{
+    std::string out(n, '\0');
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        out[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : (char)c;
+    }
+    return out;
+}
+bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_comp[NAME_MAX + 1],
+                   const struct stat *pre_st, bool *dir_exists)
+{
+    struct stat dst;
+    if (pre_st) dst = *pre_st;
+    else if (stat(dir_path, &dst) != 0) { if (dir_exists) *dir_exists = false; return false; }
+    if (!S_ISDIR(dst.st_mode)) { if (dir_exists) *dir_exists = false; return false; }
+    if (dir_exists) *dir_exists = true;
+
+    std::string low = ascii_lower(comp, cl);
+    CiDirKey key{ dst.st_dev, dst.st_ino };
+    CiDirCache &c = ci_cache();
+    {
+        tt::ScopedLock l(c.mu);
+        auto it = c.map.find(key);
+        if (it != c.map.end()) {
+            CiDirEntry &e = *it->second;
+            if (e.mtim.tv_sec == dst.st_mtim.tv_sec && e.mtim.tv_nsec == dst.st_mtim.tv_nsec &&
+                e.ctim.tv_sec == dst.st_ctim.tv_sec && e.ctim.tv_nsec == dst.st_ctim.tv_nsec &&
+                e.nlink == dst.st_nlink && e.size == dst.st_size) {
+                c.lru.splice(c.lru.begin(), c.lru, it->second);
+                auto ni = e.names.find(low);
+                if (ni == e.names.end()) return false;
+                size_t rl = ni->second.size();
+                if (rl > NAME_MAX) rl = NAME_MAX;
+                memcpy(out_comp, ni->second.data(), rl);
+                out_comp[rl] = '\0';
+                return true;
+            }
+            c.total_entries -= e.names.size();
+            c.lru.erase(it->second);
+            c.map.erase(it);
+        }
+    }
+
+    struct timespec now_ts;
+    clock_gettime(CLOCK_REALTIME, &now_ts);
+    DIR *d = opendir(dir_path);
+    if (!d) return false;
+    struct stat fdst;
+    bool have_fstat = (fstat(dirfd(d), &fdst) == 0 && S_ISDIR(fdst.st_mode));
+    auto ts_ns = [](const struct timespec &t) -> int64_t {
+        return (int64_t)t.tv_sec * 1000000000LL + (int64_t)t.tv_nsec;
+    };
+    bool cacheable = false;
+    if (have_fstat) {
+        int64_t now_ns = ts_ns(now_ts);
+        int64_t ctim_ns = ts_ns(fdst.st_ctim);
+        int64_t margin_ns = (fdst.st_ctim.tv_nsec == 0) ? 2000000000LL : 50000000LL;
+        cacheable = (now_ns >= ctim_ns && (now_ns - ctim_ns) >= margin_ns);
+    }
+
+    bool matched = false;
+    std::unordered_map<std::string, std::string> names;
+    struct dirent *de;
+    if (!cacheable) {
+        while ((de = readdir(d))) {
+            if (!strcasecmp(de->d_name, comp)) {
+                snprintf(out_comp, NAME_MAX + 1, "%s", de->d_name);
+                matched = true;
+                break;
+            }
+        }
+        closedir(d);
+        return matched;
+    }
+
+    while ((de = readdir(d))) {
+        const char *dn = de->d_name;
+        if (dn[0] == '.' && (dn[1] == '\0' || (dn[1] == '.' && dn[2] == '\0'))) continue;
+        size_t dl = strlen(dn);
+        if (!matched && dl == cl && !strcasecmp(dn, comp)) {
+            size_t rl = dl <= NAME_MAX ? dl : NAME_MAX;
+            memcpy(out_comp, dn, rl);
+            out_comp[rl] = '\0';
+            matched = true;
+        }
+        if (cacheable) {
+            if (names.size() >= CiDirCache::MAX_DIR_ENTRIES) {
+                names.clear();
+                cacheable = false;
+                if (matched) break;
+            } else {
+                names.emplace(ascii_lower(dn, dl), std::string(dn, dl));
+            }
+        } else if (matched) {
+            break;
+        }
+    }
+    closedir(d);
+
+    if (cacheable) {
+        CiDirKey fkey{ fdst.st_dev, fdst.st_ino };
+        size_t add = names.size();
+        tt::ScopedLock l(c.mu);
+        auto it = c.map.find(fkey);
+        if (it != c.map.end()) {
+            c.total_entries -= it->second->names.size();
+            c.lru.erase(it->second);
+            c.map.erase(it);
+        }
+        while (!c.lru.empty() && (c.lru.size() >= CiDirCache::MAX_DIRS || c.total_entries + add > CiDirCache::MAX_TOTAL_ENTRIES)) {
+            auto &back = c.lru.back();
+            c.total_entries -= back.names.size();
+            c.map.erase(back.key);
+            c.lru.pop_back();
+        }
+        c.lru.push_front({ fkey, fdst.st_mtim, fdst.st_ctim, fdst.st_nlink, fdst.st_size, std::move(names) });
+        c.map[fkey] = c.lru.begin();
+        c.total_entries += add;
+    }
+    return matched;
+}
+} // namespace
+
 /* Resolve a unix path case-insensitively, component by component. Only does directory
  * scans when the exact-case lookup fails (fast path = one lstat). Casefolded file systems
  * (ext4/f2fs +F) make the slow path unnecessary. */
@@ -34,7 +199,46 @@ static char *resolve_ci(const char *path, size_t keep = 0)
 {
     struct stat st;
     if (lstat(path, &st) == 0) return strdup(path);
-    char *out = ((char*)malloc(strlen(path) + 2));
+    size_t plen = strlen(path);
+    /* Fast path: if only the final component is mismatched or missing, stat() the parent
+     * directory once and resolve the leaf via the LRU cache instead of lstat()ing every ancestor. */
+    const char *last_slash = strrchr(path, '/');
+    if (last_slash && last_slash[1] != '\0') {
+        size_t dir_len = (size_t)(last_slash - path);
+        const char *leaf = last_slash + 1;
+        size_t leaf_len = plen - dir_len - 1;
+        bool clean_prefix = (dir_len >= keep) && (leaf_len <= NAME_MAX);
+        if (clean_prefix) {
+            for (size_t i = keep ? keep - 1 : 0; i + 1 < dir_len; i++) {
+                if (path[i] == '/' && path[i + 1] == '/') { clean_prefix = false; break; }
+            }
+        }
+        if (clean_prefix) {
+            char dir_stack[PATH_MAX];
+            size_t dpath_len = dir_len ? dir_len : 1;
+            char *dir_buf = dpath_len < sizeof dir_stack ? dir_stack : (char *)malloc(dpath_len + 1);
+            if (dir_buf) {
+                if (dir_len) { memcpy(dir_buf, path, dir_len); dir_buf[dir_len] = '\0'; }
+                else { dir_buf[0] = '/'; dir_buf[1] = '\0'; }
+                struct stat dst;
+                if (stat(dir_buf, &dst) == 0 && S_ISDIR(dst.st_mode)) {
+                    char matched[NAME_MAX + 1];
+                    bool hit = ci_lookup_dir(dir_buf, leaf, leaf_len, matched, &dst, nullptr);
+                    if (dir_buf != dir_stack) free(dir_buf);
+                    if (!hit) return strdup(path);
+                    size_t mlen = strlen(matched);
+                    char *out = (char *)malloc(dir_len + 1 + mlen + 1);
+                    if (dir_len) memcpy(out, path, dir_len);
+                    out[dir_len] = '/';
+                    memcpy(out + dir_len + 1, matched, mlen + 1);
+                    return out;
+                }
+                if (dir_buf != dir_stack) free(dir_buf);
+            }
+        }
+    }
+
+    char *out = ((char*)malloc(plen + 2));
     size_t ol = 0;
     const char *p = path;
     if (keep) {   /* the first keep bytes (a base such as the prefix) as they are, only what follows is matched */
@@ -43,24 +247,31 @@ static char *resolve_ci(const char *path, size_t keep = 0)
         while (*p == '/') p++;
     } else if (*p == '/') { out[ol++] = '/'; p++; }
     out[ol] = 0;
+    bool parent_exists = true;
+    char cand_stack[PATH_MAX];
     while (*p) {
         const char *e = strchr(p, '/');
         size_t cl = e ? (size_t)(e - p) : strlen(p);
         char comp[NAME_MAX + 1];
         if (cl > NAME_MAX) cl = NAME_MAX;
         memcpy(comp, p, cl); comp[cl] = 0;
-        char *cand = ((char*)malloc(ol + cl + 2));
-        memcpy(cand, out, ol); memcpy(cand + ol, comp, cl + 1);
-        if (lstat(cand, &st) != 0) {
-            DIR *d = opendir(ol ? out : ".");
-            if (d) {
-                struct dirent *de;
-                while ((de = readdir(d))) if (!strcasecmp(de->d_name, comp)) { snprintf(comp, sizeof comp, "%s", de->d_name); break; }
-                closedir(d);
+        if (parent_exists) {
+            size_t need = ol + cl + 1;
+            char *cand = need <= sizeof cand_stack ? cand_stack : (char *)malloc(need);
+            memcpy(cand, out, ol); memcpy(cand + ol, comp, cl + 1);
+            if (lstat(cand, &st) != 0) {
+                char matched[NAME_MAX + 1];
+                bool dir_ok = true;
+                if (ci_lookup_dir(ol ? out : ".", comp, cl, matched, nullptr, &dir_ok)) {
+                    memcpy(comp, matched, strlen(matched) + 1);
+                } else {
+                    parent_exists = false;
+                }
             }
+            if (cand != cand_stack) free(cand);
         }
-        free(cand);
-        memcpy(out + ol, comp, strlen(comp) + 1); ol += strlen(comp);
+        size_t rlen = strlen(comp);
+        memcpy(out + ol, comp, rlen + 1); ol += rlen;
         p += cl;
         if (*p == '/') { out[ol++] = '/'; out[ol] = 0; while (*p == '/') p++; }
     }
@@ -246,6 +457,7 @@ char *tt_win_to_unix(const char *win)
         }
     }
     char *res;
+    size_t keep = 0;
     if (s[0] && s[1] == ':') {
         char drive = (char)tolower((unsigned char)s[0]);
         char *rest = s + 2;
@@ -261,6 +473,8 @@ char *tt_win_to_unix(const char *win)
             else snprintf(base, sizeof base, "%s/%s", tt_prefix, link);
             res = ((char*)malloc(strlen(base) + strlen(rest) + 2));
             sprintf(res, "%s/%s", base, rest);
+            keep = strlen(tt_prefix);
+            while (keep > 1 && tt_prefix[keep - 1] == '/') keep--;
         }
         free(redir);
     } else if (s[0] == '/' && strncmp(s, tt_prefix, strlen(tt_prefix)) && access(s, F_OK) != 0 &&
@@ -273,6 +487,8 @@ char *tt_win_to_unix(const char *win)
         res = (char *)malloc(n);
         snprintf(res, n, "%s/drive_c/%s", tt_prefix, r);   /* sprintf: a false -Wformat-overflow on i386 */
         free(redir);
+        keep = strlen(tt_prefix);
+        while (keep > 1 && tt_prefix[keep - 1] == '/') keep--;
     } else {
         /* relative to the current directory. A 32-bit process: one the current directory's Windows
          * string completes into C:\windows\... is resolved as that full path (redirection applies,
@@ -297,7 +513,7 @@ char *tt_win_to_unix(const char *win)
     free(tmp);
     size_t l = strlen(res);
     while (l > 1 && res[l - 1] == '/') res[--l] = 0;
-    char *r = resolve_ci(res);
+    char *r = resolve_ci(res, keep <= l ? keep : 0);
     free(res);
     return r;
 }
