@@ -58,7 +58,12 @@ enum : UINT { SPFILENOTIFY_STARTQUEUE = 1, SPFILENOTIFY_ENDQUEUE, SPFILENOTIFY_S
               SPFILENOTIFY_ENDRENAME, SPFILENOTIFY_RENAMEERROR, SPFILENOTIFY_STARTCOPY, SPFILENOTIFY_ENDCOPY,
               SPFILENOTIFY_COPYERROR, SPFILENOTIFY_NEEDMEDIA, SPFILENOTIFY_QUEUESCAN, SPFILENOTIFY_CABINETINFO,
               SPFILENOTIFY_FILEINCABINET, SPFILENOTIFY_NEEDNEWCABINET, SPFILENOTIFY_FILEEXTRACTED,
-              SPFILENOTIFY_STARTREGISTRATION = 0x19, SPFILENOTIFY_ENDREGISTRATION = 0x20 };
+              SPFILENOTIFY_QUEUESCAN_EX = 0x18,
+              SPFILENOTIFY_STARTREGISTRATION = 0x19, SPFILENOTIFY_ENDREGISTRATION = 0x20,
+              SPFILENOTIFY_QUEUESCAN_SIGNERINFO = 0x40 };
+enum : DWORD { SPQ_SCAN_FILE_PRESENCE = 0x01, SPQ_SCAN_FILE_VALIDITY = 0x02, SPQ_SCAN_USE_CALLBACK = 0x04,
+               SPQ_SCAN_USE_CALLBACKEX = 0x08, SPQ_SCAN_INFORM_USER = 0x10, SPQ_SCAN_PRUNE_COPY_QUEUE = 0x20,
+               SPQ_SCAN_USE_CALLBACK_SIGNERINFO = 0x40, SPQ_SCAN_PRUNE_DELREN = 0x80 };
 enum : UINT { FILEOP_COPY = 0, FILEOP_RENAME = 1, FILEOP_DELETE = 2 };
 enum : UINT { FILEOP_ABORT = 0, FILEOP_DOIT = 1, FILEOP_SKIP = 2, FILEOP_NEWPATH = 4 };
 enum : UINT { SPINST_LOGCONFIG = 1, SPINST_INIFILES = 2, SPINST_REGISTRY = 4, SPINST_INI2REG = 8, SPINST_FILES = 0x10,
@@ -1224,6 +1229,11 @@ struct Op { DWORD style = 0; ustr src_path, src_file, dst_path, dst_file; Media 
 struct Queue {
     uint32_t magic = 0x51465354;   /* "TSFQ" */
     std::atomic<DWORD> flags{0};
+    bool has_alt_platform = false;
+    DWORD alt_platform = 0, alt_major = 0, alt_minor = 0;
+    WORD alt_arch = 0, alt_flags = 0;
+    DWORD alt_first_major = 0, alt_first_minor = 0;
+    ustr alt_catalog;
     std::vector<Op> copies, deletes, renames;
     std::vector<Media *> media;
     ~Queue() { for (Media *m : media) delete m; }
@@ -1672,7 +1682,8 @@ WINAPI UINT wtoa_cb(void *arg, UINT n, UINT_PTR p1, UINT_PTR p2)
     switch (n) {
     case SPFILENOTIFY_STARTDELETE: case SPFILENOTIFY_ENDDELETE: case SPFILENOTIFY_DELETEERROR:
     case SPFILENOTIFY_STARTRENAME: case SPFILENOTIFY_ENDRENAME: case SPFILENOTIFY_RENAMEERROR:
-    case SPFILENOTIFY_STARTCOPY: case SPFILENOTIFY_ENDCOPY: case SPFILENOTIFY_COPYERROR: case SPFILENOTIFY_FILEEXTRACTED: {
+    case SPFILENOTIFY_STARTCOPY: case SPFILENOTIFY_ENDCOPY: case SPFILENOTIFY_COPYERROR:
+    case SPFILENOTIFY_FILEEXTRACTED: case SPFILENOTIFY_QUEUESCAN_EX: {
         const FILEPATHS_W *pw = (const FILEPATHS_W *)p1;
         std::string s = pw->Source ? u16_to_ansi(wz(pw->Source)) : "", t = pw->Target ? u16_to_ansi(wz(pw->Target)) : "";
         FILEPATHS_A pa = { pw->Target ? t.c_str() : nullptr, pw->Source ? s.c_str() : nullptr, pw->Win32Error, pw->Flags };
@@ -1680,6 +1691,10 @@ WINAPI UINT wtoa_cb(void *arg, UINT n, UINT_PTR p1, UINT_PTR p2)
         UINT r = w->cb(w->ctx, n, (UINT_PTR)&pa, n == SPFILENOTIFY_COPYERROR ? (UINT_PTR)np : p2);
         if (n == SPFILENOTIFY_COPYERROR && p2) { ustr x = from_a(np); if (x.size() < MAX_PATH_) memcpy((WCHAR *)p2, x.c_str(), (x.size() + 1) * 2); }
         return r;
+    }
+    case SPFILENOTIFY_QUEUESCAN: {
+        std::string t = p1 ? u16_to_ansi(wz((const WCHAR *)p1)) : "";
+        return w->cb(w->ctx, n, p1 ? (UINT_PTR)t.c_str() : 0, p2);
     }
     case SPFILENOTIFY_NEEDMEDIA: {
         const SOURCE_MEDIA_W *mw = (const SOURCE_MEDIA_W *)p1;
@@ -4651,6 +4666,1385 @@ WINAPI UINT tt_SetupPromptForDiskA(HANDLE hwnd, const char *title, const char *d
     return DPROMPT_SUCCESS;
 }
 
+/* ------------------------------------------------------------------ remaining setupapi exports (P2-3) */
+
+#ifdef __x86_64__
+#pragma pack(push, 8)
+#else
+#pragma pack(push, 1)
+#endif
+struct SP_FILE_COPY_PARAMS_A_ {
+    DWORD cbSize;
+    void *QueueHandle;
+    const char *SourceRootPath;
+    const char *SourcePath;
+    const char *SourceFilename;
+    const char *SourceDescription;
+    const char *SourceTagfile;
+    const char *TargetDirectory;
+    const char *TargetFilename;
+    DWORD CopyStyle;
+    void *LayoutInf;
+    const char *SecurityDescriptor;
+};
+struct SP_FILE_COPY_PARAMS_W_ {
+    DWORD cbSize;
+    void *QueueHandle;
+    const WCHAR *SourceRootPath;
+    const WCHAR *SourcePath;
+    const WCHAR *SourceFilename;
+    const WCHAR *SourceDescription;
+    const WCHAR *SourceTagfile;
+    const WCHAR *TargetDirectory;
+    const WCHAR *TargetFilename;
+    DWORD CopyStyle;
+    void *LayoutInf;
+    const WCHAR *SecurityDescriptor;
+};
+#pragma pack(pop)
+
+#ifdef __x86_64__
+static_assert(sizeof(SP_FILE_COPY_PARAMS_A_) == 96, "SP_FILE_COPY_PARAMS_A x64 size");
+static_assert(sizeof(SP_FILE_COPY_PARAMS_W_) == 96, "SP_FILE_COPY_PARAMS_W x64 size");
+#else
+static_assert(sizeof(SP_FILE_COPY_PARAMS_A_) == 48, "SP_FILE_COPY_PARAMS_A i386 size");
+static_assert(sizeof(SP_FILE_COPY_PARAMS_W_) == 48, "SP_FILE_COPY_PARAMS_W i386 size");
+#endif
+static_assert(sizeof(SP_ALTPLATFORM_INFO_V1_) == 20, "SP_ALTPLATFORM_INFO_V1 size");
+static_assert(sizeof(SP_ALTPLATFORM_INFO_V2_) == 28, "SP_ALTPLATFORM_INFO_V2 size");
+
+struct WIN32_FIND_DATAW_ {
+    DWORD dwFileAttributes;
+    DWORD ftCreationTimeLo, ftCreationTimeHi;
+    DWORD ftLastAccessTimeLo, ftLastAccessTimeHi;
+    DWORD ftLastWriteTimeLo, ftLastWriteTimeHi;
+    DWORD nFileSizeHigh, nFileSizeLow, dwReserved0, dwReserved1;
+    WCHAR cFileName[MAX_PATH_];
+    WCHAR cAlternateFileName[14];
+};
+static_assert(sizeof(WIN32_FIND_DATAW_) == 592, "WIN32_FIND_DATAW size");
+
+struct LUID_ { DWORD LowPart; LONG HighPart; };
+struct LUID_AND_ATTRIBUTES_ { LUID_ Luid; DWORD Attributes; };
+struct TOKEN_PRIVILEGES_1_ { DWORD PrivilegeCount; LUID_AND_ATTRIBUTES_ Privileges[1]; };
+struct TOKEN_OWNER_ { void *Owner; };
+struct SYSTEM_INFO_ {
+    WORD wProcessorArchitecture, wReserved;
+    DWORD dwPageSize;
+    void *lpMinimumApplicationAddress, *lpMaximumApplicationAddress;
+    uintptr_t dwActiveProcessorMask;
+    DWORD dwNumberOfProcessors, dwProcessorType, dwAllocationGranularity;
+    WORD wProcessorLevel, wProcessorRevision;
+};
+
+/* ---- heap & string helpers (MyMalloc/MyRealloc/MyFree, DuplicateString, MultiByte/Unicode, Capture*) ---- */
+
+WINAPI void *tt_MyMalloc(DWORD size)
+{
+    HANDLE h = k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")();
+    return k32<void *(WINAPI *)(HANDLE, DWORD, SIZE_T)>("HeapAlloc")(h, 0, size);
+}
+WINAPI void *tt_MyRealloc(void *ptr, DWORD size)
+{
+    HANDLE h = k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")();
+    if (!ptr) return k32<void *(WINAPI *)(HANDLE, DWORD, SIZE_T)>("HeapAlloc")(h, 0, size);
+    return k32<void *(WINAPI *)(HANDLE, DWORD, void *, SIZE_T)>("HeapReAlloc")(h, 0, ptr, size);
+}
+WINAPI void tt_MyFree(void *ptr)
+{
+    if (!ptr) return;
+    HANDLE h = k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")();
+    k32<BOOL (WINAPI *)(HANDLE, DWORD, void *)>("HeapFree")(h, 0, ptr);
+}
+
+WINAPI WCHAR *tt_DuplicateString(const WCHAR *src)
+{
+    size_t len = 0;
+    if (!src || !tt_safe_wcsnlen(src, MAX_SETUP_STR, &len)) { set_error(ERR_INVALID_PARAMETER); return nullptr; }
+    size_t bytes = 0;
+    if (!tt::checked_add(len, (size_t)1, &bytes) || !tt::checked_mul(bytes, sizeof(WCHAR), &bytes) || bytes > 0x7fffffffU) {
+        set_error(ERR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    WCHAR *dst = (WCHAR *)tt_MyMalloc((DWORD)bytes);
+    if (!dst) { set_error(ERR_NOT_ENOUGH_MEMORY); return nullptr; }
+    memcpy(dst, src, len * sizeof(WCHAR));
+    dst[len] = 0;
+    return dst;
+}
+
+WINAPI WCHAR *tt_MultiByteToUnicode(const char *src, UINT cp)
+{
+    size_t alen = 0;
+    if (!src || !tt_safe_strnlen(src, 1, MAX_SETUP_STR, &alen)) { set_error(ERR_INVALID_PARAMETER); return nullptr; }
+    auto mb2wc = k32<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("MultiByteToWideChar");
+    int need = mb2wc(cp, 0, src, (int)alen + 1, nullptr, 0);
+    if (need <= 0) return nullptr;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &bytes) || bytes > 0x7fffffffU) {
+        set_error(ERR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    WCHAR *dst = (WCHAR *)tt_MyMalloc((DWORD)bytes);
+    if (!dst) { set_error(ERR_NOT_ENOUGH_MEMORY); return nullptr; }
+    if (!mb2wc(cp, 0, src, (int)alen + 1, dst, need)) { tt_MyFree(dst); return nullptr; }
+    return dst;
+}
+
+WINAPI char *tt_UnicodeToMultiByte(const WCHAR *src, UINT cp)
+{
+    size_t wlen = 0;
+    if (!src || !tt_safe_wcsnlen(src, MAX_SETUP_STR, &wlen)) { set_error(ERR_INVALID_PARAMETER); return nullptr; }
+    auto wc2mb = k32<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("WideCharToMultiByte");
+    int need = wc2mb(cp, 0, src, (int)wlen + 1, nullptr, 0, nullptr, nullptr);
+    if (need <= 0) return nullptr;
+    char *dst = (char *)tt_MyMalloc((DWORD)need);
+    if (!dst) { set_error(ERR_NOT_ENOUGH_MEMORY); return nullptr; }
+    if (!wc2mb(cp, 0, src, (int)wlen + 1, dst, need, nullptr, nullptr)) { tt_MyFree(dst); return nullptr; }
+    return dst;
+}
+
+WINAPI DWORD tt_CaptureStringArg(const WCHAR *src, WCHAR **dst)
+{
+    if (!dst || !tt_mem_writable(dst, sizeof(WCHAR *))) return ERR_INVALID_PARAMETER;
+    *dst = nullptr;
+    size_t len = 0;
+    if (!src || !tt_safe_wcsnlen(src, MAX_SETUP_STR, &len)) return ERR_INVALID_PARAMETER;
+    WCHAR *copy = tt_DuplicateString(src);
+    if (!copy) return ERR_NOT_ENOUGH_MEMORY;
+    *dst = copy;
+    return 0;
+}
+
+WINAPI DWORD tt_CaptureAndConvertAnsiArg(const char *src, WCHAR **dst)
+{
+    if (!dst || !tt_mem_writable(dst, sizeof(WCHAR *))) return ERR_INVALID_PARAMETER;
+    *dst = nullptr;
+    size_t len = 0;
+    if (!src || !tt_safe_strnlen(src, 1, MAX_SETUP_STR, &len)) return ERR_INVALID_PARAMETER;
+    WCHAR *copy = tt_MultiByteToUnicode(src, 0 /* CP_ACP */);
+    if (!copy) return last_error() ? last_error() : ERR_NOT_ENOUGH_MEMORY;
+    *dst = copy;
+    return 0;
+}
+
+/* ---- SetupQueueCopyIndirect, SetupScanFileQueue, SetupSetFileQueueAlternatePlatform, SetupRenameError, pSetup*Queue/GlobalFlags ---- */
+
+WINAPI BOOL tt_SetupQueueCopyIndirectW(SP_FILE_COPY_PARAMS_W_ *params)
+{
+    if (!params || !tt_mem_readable(params, sizeof(*params))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (params->cbSize != sizeof(*params)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (!params->SourceFilename) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    ustr root, path, file, desc, tag, dst_dir, dst_file, sddl;
+    if (params->SourceRootPath && !probe_wstr_in(params->SourceRootPath, root)) return FALSE;
+    if (params->SourcePath && !probe_wstr_in(params->SourcePath, path)) return FALSE;
+    if (!probe_wstr_in(params->SourceFilename, file)) return FALSE;
+    if (params->SourceDescription && !probe_wstr_in(params->SourceDescription, desc)) return FALSE;
+    if (params->SourceTagfile && !probe_wstr_in(params->SourceTagfile, tag)) return FALSE;
+    if (params->TargetDirectory && !probe_wstr_in(params->TargetDirectory, dst_dir)) return FALSE;
+    if (params->TargetFilename && !probe_wstr_in(params->TargetFilename, dst_file)) return FALSE;
+    if (params->SecurityDescriptor && !probe_wstr_in(params->SecurityDescriptor, sddl)) return FALSE;
+    if (params->LayoutInf) {
+        Inf *linf = inf_of(params->LayoutInf);
+        if (!linf) { set_error(ERR_INVALID_HANDLE); return FALSE; }
+        SourceInfo si = source_info(linf, file);
+        if (si.found) {
+            if (path.empty()) path = si.subdir;
+            if (desc.empty()) desc = si.desc;
+            if (tag.empty()) tag = si.tag;
+            if (!si.path.empty()) root = root.empty() ? si.path : join(root, si.path);
+        }
+    }
+    return queue_copy(params->QueueHandle, root, path, file, desc, tag, dst_dir, dst_file, params->CopyStyle);
+}
+
+WINAPI BOOL tt_SetupQueueCopyIndirectA(SP_FILE_COPY_PARAMS_A_ *params)
+{
+    if (!params || !tt_mem_readable(params, sizeof(*params))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (params->cbSize != sizeof(*params)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (!params->SourceFilename) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    ustr root, path, file, desc, tag, dst_dir, dst_file, sddl;
+    if (params->SourceRootPath && !probe_astr_in(params->SourceRootPath, root)) return FALSE;
+    if (params->SourcePath && !probe_astr_in(params->SourcePath, path)) return FALSE;
+    if (!probe_astr_in(params->SourceFilename, file)) return FALSE;
+    if (params->SourceDescription && !probe_astr_in(params->SourceDescription, desc)) return FALSE;
+    if (params->SourceTagfile && !probe_astr_in(params->SourceTagfile, tag)) return FALSE;
+    if (params->TargetDirectory && !probe_astr_in(params->TargetDirectory, dst_dir)) return FALSE;
+    if (params->TargetFilename && !probe_astr_in(params->TargetFilename, dst_file)) return FALSE;
+    if (params->SecurityDescriptor && !probe_astr_in(params->SecurityDescriptor, sddl)) return FALSE;
+    SP_FILE_COPY_PARAMS_W_ pw = {};
+    pw.cbSize = sizeof(pw);
+    pw.QueueHandle = params->QueueHandle;
+    pw.SourceRootPath = params->SourceRootPath ? wc(root) : nullptr;
+    pw.SourcePath = params->SourcePath ? wc(path) : nullptr;
+    pw.SourceFilename = wc(file);
+    pw.SourceDescription = params->SourceDescription ? wc(desc) : nullptr;
+    pw.SourceTagfile = params->SourceTagfile ? wc(tag) : nullptr;
+    pw.TargetDirectory = params->TargetDirectory ? wc(dst_dir) : nullptr;
+    pw.TargetFilename = params->TargetFilename ? wc(dst_file) : nullptr;
+    pw.CopyStyle = params->CopyStyle;
+    pw.LayoutInf = params->LayoutInf;
+    pw.SecurityDescriptor = params->SecurityDescriptor ? wc(sddl) : nullptr;
+    return tt_SetupQueueCopyIndirectW(&pw);
+}
+
+WINAPI BOOL tt_SetupScanFileQueueW(void *handle, DWORD flags, HANDLE hwnd, file_cb cb, void *ctx, DWORD *result)
+{
+    (void)hwnd;
+    if (!result || !tt_mem_writable(result, sizeof(DWORD))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    *result = 0;
+    bool use_cb = (flags & (SPQ_SCAN_USE_CALLBACK | SPQ_SCAN_USE_CALLBACKEX | SPQ_SCAN_USE_CALLBACK_SIGNERINFO)) != 0;
+    if (use_cb && !cb) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    /* Snapshot copy ops under queues_lock so no lock is held while invoking guest callbacks. */
+    struct SnapOp { ustr src, dst; };
+    std::vector<SnapOp> snap;
+    {
+        std::lock_guard<std::mutex> l(queues_lock);
+        if (!queues.count((Queue *)handle)) { set_error(ERR_INVALID_HANDLE); return FALSE; }
+        Queue *q = (Queue *)handle;
+        snap.reserve(q->copies.size());
+        for (const Op &op : q->copies) snap.push_back({ op_source(op), op_target(op) });
+    }
+    if (snap.empty()) {
+        if (flags & (SPQ_SCAN_FILE_PRESENCE | SPQ_SCAN_FILE_VALIDITY)) *result = 1;
+        set_error(0);
+        return TRUE;
+    }
+    size_t present = 0;
+    std::vector<bool> prune(snap.size(), false);
+    for (size_t i = 0; i < snap.size(); i++) {
+        bool there = exists(snap[i].dst);
+        if (there) present++;
+        if (flags & SPQ_SCAN_USE_CALLBACK) {
+            UINT r = cb(ctx, SPFILENOTIFY_QUEUESCAN, (UINT_PTR)wc(snap[i].dst), 0);
+            if (r != 0) { *result = r; set_error(r); return FALSE; }
+        } else if (flags & SPQ_SCAN_USE_CALLBACKEX) {
+            FILEPATHS_W fp = { wc(snap[i].dst), wc(snap[i].src), 0, 0 };
+            UINT r = cb(ctx, SPFILENOTIFY_QUEUESCAN_EX, (UINT_PTR)&fp, 0);
+            if (r != 0) { *result = r; set_error(r); return FALSE; }
+        }
+        if ((flags & SPQ_SCAN_PRUNE_COPY_QUEUE) && there) prune[i] = true;
+    }
+    if (flags & SPQ_SCAN_PRUNE_COPY_QUEUE) {
+        std::lock_guard<std::mutex> l(queues_lock);
+        if (queues.count((Queue *)handle)) {
+            Queue *q = (Queue *)handle;
+            if (q->copies.size() == prune.size()) {
+                std::vector<Op> kept;
+                kept.reserve(q->copies.size());
+                for (size_t i = 0; i < q->copies.size(); i++) {
+                    if (!prune[i]) kept.push_back(std::move(q->copies[i]));
+                }
+                q->copies = std::move(kept);
+            }
+        }
+    }
+    if (flags & (SPQ_SCAN_FILE_PRESENCE | SPQ_SCAN_FILE_VALIDITY)) {
+        if (present == snap.size()) *result = 1;
+        else if (present > 0) *result = 2;
+        else *result = 0;
+    } else {
+        *result = 0;
+    }
+    set_error(0);
+    return TRUE;
+}
+
+WINAPI BOOL tt_SetupScanFileQueueA(void *handle, DWORD flags, HANDLE hwnd, file_cb cb, void *ctx, DWORD *result)
+{
+    WtoA w = { cb, ctx };
+    return tt_SetupScanFileQueueW(handle, flags, hwnd, cb ? wtoa_cb : nullptr, &w, result);
+}
+
+WINAPI BOOL tt_SetupSetFileQueueAlternatePlatformW(void *handle, SP_ALTPLATFORM_INFO_V2_ *plat, const WCHAR *catalog)
+{
+    ustr cat;
+    if (catalog && !probe_wstr_in(catalog, cat)) return FALSE;
+    if (!plat && catalog) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    SP_ALTPLATFORM_INFO_V2_ copy = {};
+    bool has_plat = false;
+    if (plat) {
+        DWORD sz = 0;
+        if (!tt_mem_readable(plat, sizeof(DWORD))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+        memcpy(&sz, plat, sizeof(DWORD));
+        if (sz != sizeof(SP_ALTPLATFORM_INFO_V1_) && sz != sizeof(SP_ALTPLATFORM_INFO_V2_)) {
+            set_error(ERR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        if (!tt_mem_readable(plat, sz)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+        memcpy(&copy, plat, sz);
+        if (copy.Platform != 1 /* VER_PLATFORM_WIN32_WINDOWS */ && copy.Platform != 2 /* VER_PLATFORM_WIN32_NT */) {
+            set_error(ERR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        has_plat = true;
+    }
+    std::lock_guard<std::mutex> l(queues_lock);
+    if (!queues.count((Queue *)handle)) { set_error(ERR_INVALID_HANDLE); return FALSE; }
+    Queue *q = (Queue *)handle;
+    q->has_alt_platform = has_plat;
+    q->alt_platform = copy.Platform;
+    q->alt_major = copy.MajorVersion;
+    q->alt_minor = copy.MinorVersion;
+    q->alt_arch = copy.ProcessorArchitecture;
+    q->alt_flags = copy.Flags;
+    q->alt_first_major = copy.FirstValidatedMajorVersion;
+    q->alt_first_minor = copy.FirstValidatedMinorVersion;
+    q->alt_catalog = cat;
+    set_error(0);
+    return TRUE;
+}
+
+WINAPI BOOL tt_SetupSetFileQueueAlternatePlatformA(void *handle, SP_ALTPLATFORM_INFO_V2_ *plat, const char *catalog)
+{
+    ustr cat;
+    if (catalog && !probe_astr_in(catalog, cat)) return FALSE;
+    return tt_SetupSetFileQueueAlternatePlatformW(handle, plat, catalog ? wc(cat) : nullptr);
+}
+
+WINAPI UINT tt_SetupRenameErrorW(HANDLE hwnd, const WCHAR *title, const WCHAR *src, const WCHAR *dst, UINT win32_err, DWORD style)
+{
+    (void)hwnd; (void)title; (void)src; (void)dst;
+    if ((win32_err == ERR_FILE_NOT_FOUND || win32_err == ERR_PATH_NOT_FOUND) && !(style & IDF_NOSKIP))
+        return DPROMPT_SKIPFILE;
+    return DPROMPT_CANCEL;
+}
+
+WINAPI UINT tt_SetupRenameErrorA(HANDLE hwnd, const char *title, const char *src, const char *dst, UINT win32_err, DWORD style)
+{
+    (void)hwnd; (void)title; (void)src; (void)dst;
+    if ((win32_err == ERR_FILE_NOT_FOUND || win32_err == ERR_PATH_NOT_FOUND) && !(style & IDF_NOSKIP))
+        return DPROMPT_SKIPFILE;
+    return DPROMPT_CANCEL;
+}
+
+std::atomic<DWORD> g_setup_global_flags{0};
+WINAPI DWORD tt_pSetupGetGlobalFlags(void) { return g_setup_global_flags.load(std::memory_order_acquire); }
+WINAPI void tt_pSetupSetGlobalFlags(DWORD flags) { g_setup_global_flags.store(flags, std::memory_order_release); }
+
+WINAPI DWORD tt_pSetupGetQueueFlags(void *h)
+{
+    std::lock_guard<std::mutex> l(queues_lock);
+    if (!queues.count((Queue *)h)) { set_error(ERR_INVALID_HANDLE); return 0; }
+    return ((Queue *)h)->flags.load(std::memory_order_acquire);
+}
+
+WINAPI BOOL tt_pSetupSetQueueFlags(void *h, DWORD flags)
+{
+    std::lock_guard<std::mutex> l(queues_lock);
+    if (!queues.count((Queue *)h)) { set_error(ERR_INVALID_HANDLE); return FALSE; }
+    ((Queue *)h)->flags.store(flags, std::memory_order_release);
+    return TRUE;
+}
+
+WINAPI const WCHAR *tt_pSetupGetField(INFCONTEXT *ctx, DWORD index)
+{
+    if (!ctx || !tt_mem_readable(ctx, sizeof(*ctx))) { set_error(ERR_INVALID_PARAMETER); return nullptr; }
+    Inf *f = ctx_file(ctx);
+    if (!f) { set_error(ERR_INVALID_PARAMETER); return nullptr; }
+    const ustr *fld = f->field(ctx->Section, ctx->Line, index);
+    if (!fld) { set_error(ERR_INVALID_PARAMETER); return nullptr; }
+    return wc(*fld);
+}
+
+/* ---- SetupStringTable (real Windows flat-buffer hash-table layout with 509 buckets) ---- */
+
+constexpr uint32_t ST_BUCKETS = 509;
+constexpr uint32_t ST_DEFAULT_ALLOC = 4096;
+constexpr uint32_t ST_MAX_EXTRA = 64u << 20;
+constexpr uint32_t ST_HEADER_BYTES = ST_BUCKETS * sizeof(uint32_t);
+constexpr DWORD ST_CASE_SENSITIVE = 0x00000001;
+constexpr DWORD ST_NEW_EXTRADATA = 0x00000002;
+
+struct SetupStringTable {
+    char     *data;
+    uint32_t  nextoffset;
+    uint32_t  allocated;
+    uintptr_t unk[2];
+    uint32_t  max_extra_size;
+    DWORD     lcid;
+};
+std::mutex g_st_lock;
+std::set<SetupStringTable *> g_st_tables;
+
+uint32_t st_align16(uint32_t n) { return (n + 15u) & ~15u; }
+uint32_t st_hash(const WCHAR *s, bool case_sens)
+{
+    uint32_t h = 0;
+    for (; *s; s++) {
+        uint16_t ch = (uint16_t)*s;
+        if (!case_sens && ch < 128 && ch >= 'A' && ch <= 'Z') ch = (uint16_t)(ch + ('a' - 'A'));
+        h += ch;
+        if (ch & ~0xffu) h |= 1u;
+    }
+    return h % ST_BUCKETS;
+}
+bool st_ieq_w(const WCHAR *a, const WCHAR *b)
+{
+    for (;; a++, b++) {
+        uint16_t x = (uint16_t)*a, y = (uint16_t)*b;
+        if (x < 128 && x >= 'A' && x <= 'Z') x = (uint16_t)(x + ('a' - 'A'));
+        if (y < 128 && y >= 'A' && y <= 'Z') y = (uint16_t)(y + ('a' - 'A'));
+        if (x != y) return false;
+        if (!x) return true;
+    }
+}
+bool st_eq_w(const WCHAR *a, const WCHAR *b)
+{
+    for (;; a++, b++) {
+        if (*a != *b) return false;
+        if (!*a) return true;
+    }
+}
+bool st_valid_id(const SetupStringTable *t, uint32_t id, size_t *wlen_out = nullptr)
+{
+    if (!t || !t->data || id < ST_HEADER_BYTES || id >= t->nextoffset) return false;
+    uint32_t str_off = id + sizeof(uint32_t);
+    if (str_off >= t->nextoffset) return false;
+    size_t max_wchars = (t->nextoffset - str_off) / sizeof(WCHAR);
+    const WCHAR *p = (const WCHAR *)(t->data + str_off);
+    size_t len = 0;
+    while (len < max_wchars && p[len] != 0) len++;
+    if (len >= max_wchars) return false;
+    size_t extra_end = (size_t)str_off + (len + 1) * sizeof(WCHAR) + t->max_extra_size;
+    if (extra_end > t->nextoffset) return false;
+    if (wlen_out) *wlen_out = len;
+    return true;
+}
+
+WINAPI void *tt_StringTableInitializeEx(DWORD max_extra, DWORD reserved)
+{
+    (void)reserved;
+    if (max_extra > ST_MAX_EXTRA) { set_error(ERR_NOT_ENOUGH_MEMORY); return nullptr; }
+    SetupStringTable *t = (SetupStringTable *)tt_MyMalloc((DWORD)sizeof(*t));
+    if (!t) return nullptr;
+    uint32_t init_alloc = st_align16(ST_HEADER_BYTES + ST_DEFAULT_ALLOC);
+    t->data = (char *)tt_MyMalloc(init_alloc);
+    if (!t->data) { tt_MyFree(t); return nullptr; }
+    t->allocated = init_alloc;
+    t->nextoffset = ST_HEADER_BYTES;
+    t->unk[0] = 0;
+    t->unk[1] = 0;
+    t->max_extra_size = max_extra;
+    t->lcid = k32<DWORD (WINAPI *)(void)>("GetThreadLocale")();
+    memset(t->data, 0xff, ST_HEADER_BYTES);
+    memset(t->data + ST_HEADER_BYTES, 0, init_alloc - ST_HEADER_BYTES);
+    std::lock_guard<std::mutex> l(g_st_lock);
+    g_st_tables.insert(t);
+    return t;
+}
+
+WINAPI void *tt_StringTableInitialize(void) { return tt_StringTableInitializeEx(0, 0); }
+
+WINAPI void tt_StringTableDestroy(void *h)
+{
+    SetupStringTable *t = (SetupStringTable *)h;
+    if (!t) return;
+    {
+        std::lock_guard<std::mutex> l(g_st_lock);
+        if (!g_st_tables.erase(t)) return;
+    }
+    tt_MyFree(t->data);
+    tt_MyFree(t);
+}
+
+WINAPI void *tt_StringTableDuplicate(void *h)
+{
+    SetupStringTable *src = (SetupStringTable *)h;
+    if (!src) return nullptr;
+    std::lock_guard<std::mutex> l(g_st_lock);
+    if (!g_st_tables.count(src)) return nullptr;
+    SetupStringTable *dst = (SetupStringTable *)tt_MyMalloc((DWORD)sizeof(*dst));
+    if (!dst) return nullptr;
+    *dst = *src;
+    dst->data = (char *)tt_MyMalloc(src->allocated);
+    if (!dst->data) { tt_MyFree(dst); return nullptr; }
+    memcpy(dst->data, src->data, src->allocated);
+    g_st_tables.insert(dst);
+    return dst;
+}
+
+DWORD st_lookup_locked(SetupStringTable *t, const WCHAR *str, DWORD flags, void *extra, DWORD extra_size)
+{
+    bool cs = (flags & ST_CASE_SENSITIVE) != 0;
+    uint32_t bucket = st_hash(str, cs);
+    uint32_t off = 0;
+    memcpy(&off, t->data + bucket * sizeof(uint32_t), sizeof(uint32_t));
+    size_t steps = 0;
+    while (off != 0xffffffffu) {
+        if (++steps > 1000000u) return (DWORD)-1;
+        size_t wlen = 0;
+        if (!st_valid_id(t, off, &wlen)) return (DWORD)-1;
+        const WCHAR *entry_str = (const WCHAR *)(t->data + off + sizeof(uint32_t));
+        if (cs ? st_eq_w(entry_str, str) : st_ieq_w(entry_str, str)) {
+            if (extra && extra_size) {
+                uint32_t to_copy = extra_size < t->max_extra_size ? extra_size : t->max_extra_size;
+                if (to_copy) {
+                    const char *ep = t->data + off + sizeof(uint32_t) + (wlen + 1) * sizeof(WCHAR);
+                    memcpy(extra, ep, to_copy);
+                }
+            }
+            return off;
+        }
+        uint32_t next_off = 0xffffffffu;
+        memcpy(&next_off, t->data + off, sizeof(uint32_t));
+        off = next_off;
+    }
+    return (DWORD)-1;
+}
+
+WINAPI DWORD tt_StringTableLookUpStringEx(void *h, const WCHAR *str, DWORD flags, void *extra, DWORD extra_size)
+{
+    if (!h || !str) return (DWORD)-1;
+    size_t slen = 0;
+    if (!tt_safe_wcsnlen(str, MAX_SETUP_STR, &slen)) return (DWORD)-1;
+    if (extra && extra_size && !tt_mem_writable(extra, extra_size)) return (DWORD)-1;
+    std::lock_guard<std::mutex> l(g_st_lock);
+    SetupStringTable *t = (SetupStringTable *)h;
+    if (!g_st_tables.count(t)) return (DWORD)-1;
+    return st_lookup_locked(t, str, flags, extra, extra_size);
+}
+
+WINAPI DWORD tt_StringTableLookUpString(void *h, const WCHAR *str, DWORD flags)
+{
+    return tt_StringTableLookUpStringEx(h, str, flags, nullptr, 0);
+}
+
+WINAPI DWORD tt_StringTableAddStringEx(void *h, const WCHAR *str, DWORD flags, const void *extra, DWORD extra_size)
+{
+    if (!h || !str) return (DWORD)-1;
+    size_t slen = 0;
+    if (!tt_safe_wcsnlen(str, MAX_SETUP_STR, &slen)) return (DWORD)-1;
+    if (extra && extra_size && !tt_mem_readable(extra, extra_size)) return (DWORD)-1;
+    std::lock_guard<std::mutex> l(g_st_lock);
+    SetupStringTable *t = (SetupStringTable *)h;
+    if (!g_st_tables.count(t)) return (DWORD)-1;
+    if (extra && extra_size > t->max_extra_size) return (DWORD)-1;
+
+    DWORD existing = st_lookup_locked(t, str, flags, nullptr, 0);
+    if (existing != (DWORD)-1) {
+        if ((flags & ST_NEW_EXTRADATA) && extra && extra_size <= t->max_extra_size) {
+            size_t wlen = 0;
+            if (st_valid_id(t, existing, &wlen)) {
+                char *ep = t->data + existing + sizeof(uint32_t) + (wlen + 1) * sizeof(WCHAR);
+                memset(ep, 0, t->max_extra_size);
+                if (extra_size) memcpy(ep, extra, extra_size);
+            }
+        }
+        return existing;
+    }
+
+    size_t rec_len = 0, str_bytes = 0, needed = 0;
+    if (!tt::checked_add(slen, (size_t)1, &str_bytes) ||
+        !tt::checked_mul(str_bytes, sizeof(WCHAR), &str_bytes) ||
+        !tt::checked_add((size_t)sizeof(uint32_t), str_bytes, &rec_len) ||
+        !tt::checked_add(rec_len, (size_t)t->max_extra_size, &rec_len) ||
+        !tt::checked_add((size_t)t->nextoffset, rec_len, &needed) ||
+        needed > 0x7fffffffU) {
+        set_error(ERR_NOT_ENOUGH_MEMORY);
+        return (DWORD)-1;
+    }
+
+    if (needed > t->allocated) {
+        size_t new_alloc = t->allocated;
+        while (new_alloc < needed) {
+            if (!tt::checked_mul(new_alloc, (size_t)2, &new_alloc) || new_alloc > 0x7fffffffU) {
+                new_alloc = st_align16((uint32_t)needed);
+                break;
+            }
+        }
+        if (new_alloc < needed || new_alloc > 0x7fffffffU) { set_error(ERR_NOT_ENOUGH_MEMORY); return (DWORD)-1; }
+        char *grown = (char *)tt_MyRealloc(t->data, (DWORD)new_alloc);
+        if (!grown) { set_error(ERR_NOT_ENOUGH_MEMORY); return (DWORD)-1; }
+        memset(grown + t->allocated, 0, new_alloc - t->allocated);
+        t->data = grown;
+        t->allocated = (uint32_t)new_alloc;
+    }
+
+    bool cs = (flags & ST_CASE_SENSITIVE) != 0;
+    uint32_t id = t->nextoffset;
+    uint32_t bucket = st_hash(str, cs);
+    uint32_t head = 0xffffffffu;
+    memcpy(&head, t->data + bucket * sizeof(uint32_t), sizeof(uint32_t));
+    if (head == 0xffffffffu) {
+        memcpy(t->data + bucket * sizeof(uint32_t), &id, sizeof(uint32_t));
+    } else {
+        uint32_t cur = head;
+        size_t steps = 0;
+        while (true) {
+            if (++steps > 1000000u || !st_valid_id(t, cur)) return (DWORD)-1;
+            uint32_t nxt = 0xffffffffu;
+            memcpy(&nxt, t->data + cur, sizeof(uint32_t));
+            if (nxt == 0xffffffffu) {
+                memcpy(t->data + cur, &id, sizeof(uint32_t));
+                break;
+            }
+            cur = nxt;
+        }
+    }
+
+    uint32_t sentinel = 0xffffffffu;
+    memcpy(t->data + id, &sentinel, sizeof(uint32_t));
+    WCHAR *dst_w = (WCHAR *)(t->data + id + sizeof(uint32_t));
+    for (size_t i = 0; i < slen; i++) {
+        uint16_t ch = (uint16_t)str[i];
+        if (!cs && ch < 128 && ch >= 'A' && ch <= 'Z') ch = (uint16_t)(ch + ('a' - 'A'));
+        dst_w[i] = (WCHAR)ch;
+    }
+    dst_w[slen] = 0;
+    char *ep = t->data + id + sizeof(uint32_t) + str_bytes;
+    if (t->max_extra_size) memset(ep, 0, t->max_extra_size);
+    if (extra && extra_size) memcpy(ep, extra, extra_size);
+    t->nextoffset = (uint32_t)needed;
+    return id;
+}
+
+WINAPI DWORD tt_StringTableAddString(void *h, const WCHAR *str, DWORD flags)
+{
+    return tt_StringTableAddStringEx(h, str, flags, nullptr, 0);
+}
+
+WINAPI BOOL tt_StringTableGetExtraData(void *h, DWORD id, void *extra, DWORD extra_size)
+{
+    if (!h || (extra_size && (!extra || !tt_mem_writable(extra, extra_size)))) return FALSE;
+    std::lock_guard<std::mutex> l(g_st_lock);
+    SetupStringTable *t = (SetupStringTable *)h;
+    if (!g_st_tables.count(t)) return FALSE;
+    size_t wlen = 0;
+    if (!st_valid_id(t, id, &wlen)) return FALSE;
+    if (extra_size < t->max_extra_size) return FALSE;
+    if (t->max_extra_size && extra) {
+        const char *ep = t->data + id + sizeof(uint32_t) + (wlen + 1) * sizeof(WCHAR);
+        memcpy(extra, ep, t->max_extra_size);
+    }
+    return TRUE;
+}
+
+WINAPI BOOL tt_StringTableSetExtraData(void *h, DWORD id, const void *extra, DWORD extra_size)
+{
+    if (!h || (extra_size && (!extra || !tt_mem_readable(extra, extra_size)))) return FALSE;
+    std::lock_guard<std::mutex> l(g_st_lock);
+    SetupStringTable *t = (SetupStringTable *)h;
+    if (!g_st_tables.count(t)) return FALSE;
+    size_t wlen = 0;
+    if (!st_valid_id(t, id, &wlen)) return FALSE;
+    if (extra_size > t->max_extra_size) return FALSE;
+    char *ep = t->data + id + sizeof(uint32_t) + (wlen + 1) * sizeof(WCHAR);
+    if (t->max_extra_size) memset(ep, 0, t->max_extra_size);
+    if (extra && extra_size) memcpy(ep, extra, extra_size);
+    return TRUE;
+}
+
+WINAPI WCHAR *tt_StringTableStringFromId(void *h, DWORD id)
+{
+    static WCHAR empty_str[1] = { 0 };
+    if (!h) return nullptr;
+    std::lock_guard<std::mutex> l(g_st_lock);
+    SetupStringTable *t = (SetupStringTable *)h;
+    if (!g_st_tables.count(t)) return nullptr;
+    if (!st_valid_id(t, id)) return empty_str;
+    return (WCHAR *)(t->data + id + sizeof(uint32_t));
+}
+
+WINAPI BOOL tt_StringTableStringFromIdEx(void *h, DWORD id, WCHAR *buf, DWORD *buflen)
+{
+    if (!buflen || !tt_mem_writable(buflen, sizeof(DWORD))) return FALSE;
+    DWORD cap = *buflen;
+    if (!h) { *buflen = 0; return FALSE; }
+    std::lock_guard<std::mutex> l(g_st_lock);
+    SetupStringTable *t = (SetupStringTable *)h;
+    if (!g_st_tables.count(t)) { *buflen = 0; return FALSE; }
+    size_t wlen = 0;
+    if (!st_valid_id(t, id, &wlen)) { *buflen = 0; return FALSE; }
+    size_t need_bytes = (wlen + 1) * sizeof(WCHAR);
+    *buflen = (DWORD)need_bytes;
+    if (!buf || cap < need_bytes) return FALSE;
+    if (!tt_mem_writable(buf, need_bytes)) return FALSE;
+    memcpy(buf, t->data + id + sizeof(uint32_t), need_bytes);
+    return TRUE;
+}
+
+WINAPI void tt_StringTableTrim(void *h)
+{
+    if (!h) return;
+    std::lock_guard<std::mutex> l(g_st_lock);
+    SetupStringTable *t = (SetupStringTable *)h;
+    if (!g_st_tables.count(t)) return;
+    uint32_t target = st_align16(t->nextoffset);
+    if (target < t->allocated && target >= ST_HEADER_BYTES) {
+        char *shrunk = (char *)tt_MyRealloc(t->data, target);
+        if (shrunk) {
+            t->data = shrunk;
+            t->allocated = target;
+        }
+    }
+}
+
+/* ---- misc OS/file/security/registry/privilege/catalog helpers ---- */
+
+WINAPI void tt_AssertFail(const char *file, UINT line, const char *msg)
+{
+    ustr f, m;
+    if (file) probe_astr_in(file, f, 512);
+    if (msg) probe_astr_in(msg, m, 1024);
+    tt_log("setupapi: AssertFail(%s:%u): %s\n", u8(f).c_str(), line, u8(m).c_str());
+}
+
+WINAPI BOOL tt_DelayedMove(const WCHAR *src, const WCHAR *dst)
+{
+    ustr s, d;
+    if (!src || !probe_wstr_in(src, s)) return FALSE;
+    if (dst && !probe_wstr_in(dst, d)) return FALSE;
+    return k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("MoveFileExW")(
+        wc(s), dst ? wc(d) : nullptr, 0x00000005 /* MOVEFILE_REPLACE_EXISTING | MOVEFILE_DELAY_UNTIL_REBOOT */);
+}
+
+WINAPI BOOL tt_FileExists(const WCHAR *path, WIN32_FIND_DATAW_ *out_data)
+{
+    ustr p;
+    if (!path || !probe_wstr_in(path, p)) return FALSE;
+    if (out_data && !tt_mem_writable(out_data, sizeof(*out_data))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    WIN32_FIND_DATAW_ fd = {};
+    UINT old_mode = k32<UINT (WINAPI *)(UINT)>("SetErrorMode")(1 /* SEM_FAILCRITICALERRORS */);
+    HANDLE h = k32<HANDLE (WINAPI *)(const WCHAR *, void *)>("FindFirstFileW")(wc(p), &fd);
+    if (h == (HANDLE)-1) {
+        DWORD e = last_error();
+        k32<UINT (WINAPI *)(UINT)>("SetErrorMode")(old_mode);
+        set_error(e);
+        return FALSE;
+    }
+    k32<BOOL (WINAPI *)(HANDLE)>("FindClose")(h);
+    k32<UINT (WINAPI *)(UINT)>("SetErrorMode")(old_mode);
+    if (out_data) *out_data = fd;
+    return TRUE;
+}
+
+WINAPI DWORD tt_OpenAndMapFileForRead(const WCHAR *path, DWORD *size_out, HANDLE *file_out, HANDLE *map_out, void **buf_out)
+{
+    ustr p;
+    if (!path || !probe_wstr_in(path, p)) return ERR_INVALID_PARAMETER;
+    if (!size_out || !tt_mem_writable(size_out, sizeof(DWORD)) ||
+        !file_out || !tt_mem_writable(file_out, sizeof(HANDLE)) ||
+        !map_out || !tt_mem_writable(map_out, sizeof(HANDLE)) ||
+        !buf_out || !tt_mem_writable(buf_out, sizeof(void *)))
+        return ERR_INVALID_PARAMETER;
+    *size_out = 0; *file_out = (HANDLE)-1; *map_out = nullptr; *buf_out = nullptr;
+
+    HANDLE hf = k32<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("CreateFileW")(
+        wc(p), 0x80000000U /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
+    if (hf == (HANDLE)-1) return last_error();
+
+    DWORD sz = k32<DWORD (WINAPI *)(HANDLE, DWORD *)>("GetFileSize")(hf, nullptr);
+    if (sz == 0xffffffffu) {
+        DWORD e = last_error();
+        k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(hf);
+        return e;
+    }
+    HANDLE hm = k32<HANDLE (WINAPI *)(HANDLE, void *, DWORD, DWORD, DWORD, const WCHAR *)>("CreateFileMappingW")(
+        hf, nullptr, 0x02 /* PAGE_READONLY */, 0, sz, nullptr);
+    if (!hm) {
+        DWORD e = last_error();
+        k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(hf);
+        return e;
+    }
+    void *buf = k32<void *(WINAPI *)(HANDLE, DWORD, DWORD, DWORD, SIZE_T)>("MapViewOfFile")(hm, 0x04 /* FILE_MAP_READ */, 0, 0, sz);
+    if (!buf) {
+        DWORD e = last_error();
+        k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(hm);
+        k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(hf);
+        return e;
+    }
+    *size_out = sz;
+    *file_out = hf;
+    *map_out = hm;
+    *buf_out = buf;
+    return 0;
+}
+
+WINAPI BOOL tt_UnmapAndCloseFile(HANDLE hfile, HANDLE hmap, void *buf)
+{
+    BOOL ok = TRUE;
+    if (buf && !k32<BOOL (WINAPI *)(const void *)>("UnmapViewOfFile")(buf)) ok = FALSE;
+    if (hmap && !k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(hmap)) ok = FALSE;
+    if (hfile && hfile != (HANDLE)-1 && !k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(hfile)) ok = FALSE;
+    return ok;
+}
+
+WINAPI BOOL tt_IsUserAdmin(void)
+{
+    /* S-1-5-32-544 (BUILTIN\Administrators) */
+    struct { BYTE rev, count, auth[6]; DWORD sub[2]; } sid = { 1, 2, { 0, 0, 0, 0, 0, 5 }, { 32, 544 } };
+    BOOL member = FALSE;
+    if (!adv<BOOL (WINAPI *)(HANDLE, const void *, BOOL *)>("CheckTokenMembership")(nullptr, &sid, &member)) return FALSE;
+    return member;
+}
+
+WINAPI BOOL tt_DoesUserHavePrivilege(const WCHAR *priv_name)
+{
+    ustr pn;
+    if (!priv_name || !probe_wstr_in(priv_name, pn)) return FALSE;
+    LUID_ luid = {};
+    if (!adv<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, LUID_ *)>("LookupPrivilegeValueW")(nullptr, wc(pn), &luid)) return FALSE;
+    HANDLE tok = nullptr;
+    if (!adv<BOOL (WINAPI *)(HANDLE, DWORD, HANDLE *)>("OpenProcessToken")(
+            k32<HANDLE (WINAPI *)(void)>("GetCurrentProcess")(), 0x0008 /* TOKEN_QUERY */, &tok))
+        return FALSE;
+    DWORD needed = 0;
+    adv<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD, DWORD *)>("GetTokenInformation")(tok, 3 /* TokenPrivileges */, nullptr, 0, &needed);
+    if (!needed || needed > (16u << 20)) { k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(tok); return FALSE; }
+    std::vector<BYTE> buf(needed);
+    BOOL got = adv<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD, DWORD *)>("GetTokenInformation")(tok, 3, buf.data(), needed, &needed);
+    k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(tok);
+    if (!got || needed < sizeof(DWORD)) return FALSE;
+    DWORD count = 0;
+    memcpy(&count, buf.data(), sizeof(DWORD));
+    size_t entry_off = sizeof(DWORD);
+    for (DWORD i = 0; i < count; i++) {
+        size_t end = 0;
+        if (!tt::checked_add(entry_off, sizeof(LUID_AND_ATTRIBUTES_), &end) || end > needed) break;
+        LUID_AND_ATTRIBUTES_ la = {};
+        memcpy(&la, buf.data() + entry_off, sizeof(la));
+        if (la.Luid.LowPart == luid.LowPart && la.Luid.HighPart == luid.HighPart) return TRUE;
+        entry_off = end;
+    }
+    return FALSE;
+}
+
+WINAPI BOOL tt_EnablePrivilege(const WCHAR *priv_name, BOOL enable)
+{
+    ustr pn;
+    if (!priv_name || !probe_wstr_in(priv_name, pn)) return FALSE;
+    HANDLE tok = nullptr;
+    if (!adv<BOOL (WINAPI *)(HANDLE, DWORD, HANDLE *)>("OpenProcessToken")(
+            k32<HANDLE (WINAPI *)(void)>("GetCurrentProcess")(), 0x0028 /* TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY */, &tok))
+        return FALSE;
+    TOKEN_PRIVILEGES_1_ tp = {};
+    tp.PrivilegeCount = 1;
+    tp.Privileges[0].Attributes = enable ? 2 /* SE_PRIVILEGE_ENABLED */ : 0;
+    if (!adv<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, LUID_ *)>("LookupPrivilegeValueW")(nullptr, wc(pn), &tp.Privileges[0].Luid)) {
+        k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(tok);
+        return FALSE;
+    }
+    BOOL ok = adv<BOOL (WINAPI *)(HANDLE, BOOL, void *, DWORD, void *, DWORD *)>("AdjustTokenPrivileges")(tok, FALSE, &tp, 0, nullptr, nullptr);
+    DWORD e = last_error();
+    k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(tok);
+    if (!ok || e != 0) { if (e) set_error(e); return FALSE; }
+    return TRUE;
+}
+
+WINAPI LONG tt_QueryRegistryValue(HKEY hkey, const WCHAR *val_name, BYTE **data_out, DWORD *type_out, DWORD *size_out)
+{
+    ustr vn;
+    if (val_name && !probe_wstr_in(val_name, vn)) return (LONG)ERR_INVALID_PARAMETER;
+    if (!data_out || !tt_mem_writable(data_out, sizeof(BYTE *)) ||
+        !size_out || !tt_mem_writable(size_out, sizeof(DWORD)))
+        return (LONG)ERR_INVALID_PARAMETER;
+    if (type_out && !tt_mem_writable(type_out, sizeof(DWORD))) return (LONG)ERR_INVALID_PARAMETER;
+    *data_out = nullptr;
+    *size_out = 0;
+    auto reg_query = adv<LONG (WINAPI *)(HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("RegQueryValueExW");
+    DWORD sz = 0;
+    LONG rc = reg_query(hkey, val_name ? wc(vn) : nullptr, nullptr, type_out, nullptr, &sz);
+    if (rc != 0) return rc;
+    BYTE *buf = (BYTE *)tt_MyMalloc(sz ? sz : 1);
+    if (!buf) return (LONG)ERR_NOT_ENOUGH_MEMORY;
+    rc = reg_query(hkey, val_name ? wc(vn) : nullptr, nullptr, type_out, buf, &sz);
+    if (rc != 0) { tt_MyFree(buf); return rc; }
+    *data_out = buf;
+    *size_out = sz;
+    return 0;
+}
+
+WINAPI BOOL tt_RegistryDelnode(HKEY hkey, const WCHAR *subkey)
+{
+    ustr sk;
+    if (!hkey || !subkey || !probe_wstr_in(subkey, sk) || sk.empty()) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    LONG rc = adv<LONG (WINAPI *)(HKEY, const WCHAR *)>("RegDeleteTreeW")(hkey, wc(sk));
+    if (rc != 0) { set_error((DWORD)rc); return FALSE; }
+    set_error(0);
+    return TRUE;
+}
+
+WINAPI DWORD tt_RetreiveFileSecurity(const WCHAR *path, void **sd_out)
+{
+    ustr p;
+    if (!path || !probe_wstr_in(path, p)) return ERR_INVALID_PARAMETER;
+    if (!sd_out || !tt_mem_writable(sd_out, sizeof(void *))) return ERR_INVALID_PARAMETER;
+    *sd_out = nullptr;
+    constexpr DWORD SI = 7; /* OWNER | GROUP | DACL */
+    auto get_sec = adv<BOOL (WINAPI *)(const WCHAR *, DWORD, void *, DWORD, DWORD *)>("GetFileSecurityW");
+    DWORD needed = 256;
+    void *sd = tt_MyMalloc(needed);
+    if (!sd) return ERR_NOT_ENOUGH_MEMORY;
+    if (get_sec(wc(p), SI, sd, needed, &needed)) { *sd_out = sd; return 0; }
+    DWORD e = last_error();
+    if (e != ERR_INSUFFICIENT_BUFFER) { tt_MyFree(sd); return e; }
+    void *sd2 = tt_MyRealloc(sd, needed);
+    if (!sd2) { tt_MyFree(sd); return ERR_NOT_ENOUGH_MEMORY; }
+    sd = sd2;
+    if (get_sec(wc(p), SI, sd, needed, &needed)) { *sd_out = sd; return 0; }
+    e = last_error();
+    tt_MyFree(sd);
+    return e;
+}
+
+WINAPI DWORD tt_StampFileSecurity(const WCHAR *path, void *sd)
+{
+    ustr p;
+    if (!path || !probe_wstr_in(path, p) || !sd) return ERR_INVALID_PARAMETER;
+    constexpr DWORD SI = 7; /* OWNER | GROUP | DACL */
+    if (!adv<BOOL (WINAPI *)(const WCHAR *, DWORD, void *)>("SetFileSecurityW")(wc(p), SI, sd))
+        return last_error();
+    return 0;
+}
+
+WINAPI DWORD tt_TakeOwnershipOfFile(const WCHAR *path)
+{
+    ustr p;
+    if (!path || !probe_wstr_in(path, p)) return ERR_INVALID_PARAMETER;
+    HANDLE tok = nullptr;
+    if (!adv<BOOL (WINAPI *)(HANDLE, DWORD, HANDLE *)>("OpenProcessToken")(
+            k32<HANDLE (WINAPI *)(void)>("GetCurrentProcess")(), 0x0008 /* TOKEN_QUERY */, &tok))
+        return last_error();
+    DWORD needed = 0;
+    adv<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD, DWORD *)>("GetTokenInformation")(tok, 4 /* TokenOwner */, nullptr, 0, &needed);
+    if (!needed || needed > (1u << 20)) { DWORD e = last_error(); k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(tok); return e ? e : ERR_INVALID_DATA; }
+    std::vector<BYTE> buf(needed);
+    if (!adv<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD, DWORD *)>("GetTokenInformation")(tok, 4, buf.data(), needed, &needed)) {
+        DWORD e = last_error();
+        k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(tok);
+        return e;
+    }
+    k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(tok);
+    if (needed < sizeof(TOKEN_OWNER_)) return ERR_INVALID_DATA;
+    TOKEN_OWNER_ owner = {};
+    memcpy(&owner, buf.data(), sizeof(owner));
+    BYTE sd[64] = {};
+    if (!adv<BOOL (WINAPI *)(void *, DWORD)>("InitializeSecurityDescriptor")(sd, 1) ||
+        !adv<BOOL (WINAPI *)(void *, void *, BOOL)>("SetSecurityDescriptorOwner")(sd, owner.Owner, FALSE) ||
+        !adv<BOOL (WINAPI *)(const WCHAR *, DWORD, void *)>("SetFileSecurityW")(wc(p), 1 /* OWNER_SECURITY_INFORMATION */, sd))
+        return last_error();
+    return 0;
+}
+
+DWORD install_catalog_impl(const ustr &cat_in, const ustr *base_in, ustr &full_out)
+{
+    ustr src = full_path(cat_in);
+    if (!exists(src)) return ERR_FILE_NOT_FOUND;
+    ustr name = (base_in && !base_in->empty()) ? base_of(*base_in) : base_of(src);
+    if (name.empty()) return ERR_INVALID_PARAMETER;
+    ustr cr = system_dir() + u"\\catroot\\{F750E6C3-38EE-11D1-85E5-00C04FC295EE}";
+    if (!make_dirs(cr)) return last_error() ? last_error() : ERR_PATH_NOT_FOUND;
+    ustr dst = cr + u"\\" + name;
+    if (!k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(src), wc(dst), FALSE))
+        return last_error();
+    full_out = dst;
+    return 0;
+}
+
+WINAPI DWORD tt_pSetupInstallCatalog(const WCHAR *cat, const WCHAR *base, WCHAR *full_out)
+{
+    ustr c, b, full;
+    if (!cat || !probe_wstr_in(cat, c) || c.empty()) return ERR_INVALID_PARAMETER;
+    if (base && !probe_wstr_in(base, b)) return ERR_INVALID_PARAMETER;
+    if (full_out && !tt_mem_writable(full_out, MAX_PATH_ * sizeof(WCHAR))) return ERR_INVALID_PARAMETER;
+    DWORD rc = install_catalog_impl(c, base ? &b : nullptr, full);
+    if (rc == 0 && full_out) {
+        size_t n = std::min(full.size(), (size_t)(MAX_PATH_ - 1));
+        memcpy(full_out, full.c_str(), n * sizeof(WCHAR));
+        full_out[n] = 0;
+    }
+    return rc;
+}
+
+WINAPI DWORD tt_InstallCatalog(const char *cat, const char *base, char *full_out)
+{
+    ustr c, b, full;
+    if (!cat || !probe_astr_in(cat, c) || c.empty()) return ERR_INVALID_PARAMETER;
+    if (base && !probe_astr_in(base, b)) return ERR_INVALID_PARAMETER;
+    if (full_out && !tt_mem_writable(full_out, MAX_PATH_)) return ERR_INVALID_PARAMETER;
+    DWORD rc = install_catalog_impl(c, base ? &b : nullptr, full);
+    if (rc == 0 && full_out) {
+        std::string a = u16_to_ansi(full);
+        size_t n = std::min(a.size(), (size_t)(MAX_PATH_ - 1));
+        memcpy(full_out, a.c_str(), n);
+        full_out[n] = 0;
+    }
+    return rc;
+}
+
+/* ---- SetupUninstallOEMInf & DriverStore{Add,Find,Delete}DriverPackage ---- */
+
+uint32_t fnv1a_32(const std::string &s)
+{
+    uint32_t h = 2166136261u;
+    for (unsigned char c : s) { h ^= c; h *= 16777619u; }
+    return h;
+}
+
+ustr hex8_u16(uint32_t v)
+{
+    static const char16_t hex[] = u"0123456789abcdef";
+    ustr r(8, u'0');
+    for (int i = 7; i >= 0; i--) { r[i] = hex[v & 0xfu]; v >>= 4; }
+    return r;
+}
+
+void remove_tree_under_repo(const ustr &dir)
+{
+    ustr repo = fold(system_dir() + u"\\DriverStore\\FileRepository\\");
+    if (fold(dir).rfind(repo, 0) != 0) return; /* safety guard: only inside DriverStore\FileRepository */
+    char *ud = tt_win_to_unix(u8(dir).c_str());
+    if (!ud) return;
+    if (DIR *d = opendir(ud)) {
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            ustr child = dir + u"\\" + ansi_to_u16(de->d_name);
+            char *uc = tt_win_to_unix(u8(child).c_str());
+            struct stat st;
+            if (uc && !lstat(uc, &st)) {
+                if (S_ISDIR(st.st_mode)) remove_tree_under_repo(child);
+                else unlink(uc);
+            }
+            free(uc);
+        }
+        closedir(d);
+    }
+    rmdir(ud);
+    free(ud);
+}
+
+ustr driver_store_pkg_dir(const ustr &inf_name, WORD arch, const std::string &data)
+{
+    ustr base = fold(base_of(inf_name));
+    const char16_t *arch_s = (arch == 9) ? u"amd64" : (arch == 0) ? u"x86" : u"any";
+    return system_dir() + u"\\DriverStore\\FileRepository\\" + base + u"_" + arch_s + u"_" + hex8_u16(fnv1a_32(data));
+}
+
+bool driver_store_find_pkg(const ustr &inf_path_in, WORD arch, ustr &staged_inf_out, ustr &pkg_dir_out, DWORD &err_out)
+{
+    ustr src = full_path(inf_path_in);
+    std::string data;
+    if (!read_file(src, data, err_out)) return false;
+    /* Validate it parses as a real INF */
+    void *h = open_inf(src, INF_STYLE_WIN4 | INF_STYLE_OLDNT, nullptr);
+    if (h == (void *)-1) { err_out = last_error() ? last_error() : ERR_BAD_FORMAT; return false; }
+    tt_SetupCloseInfFile(h);
+
+    /* If caller passed a path already inside DriverStore\FileRepository, check directly. */
+    ustr repo_prefix = fold(system_dir() + u"\\DriverStore\\FileRepository\\");
+    if (fold(src).rfind(repo_prefix, 0) == 0 && exists(src)) {
+        staged_inf_out = src;
+        pkg_dir_out = dir_of(src);
+        err_out = 0;
+        return true;
+    }
+
+    ustr base = fold(base_of(src));
+    ustr pdir = driver_store_pkg_dir(base, arch, data);
+    ustr cand = pdir + u"\\" + base;
+    if (exists(cand)) {
+        staged_inf_out = cand;
+        pkg_dir_out = pdir;
+        err_out = 0;
+        return true;
+    }
+
+    /* Fallback scan of FileRepository for matching INF content (e.g. if staged under another arch/oem name). */
+    ustr repo = system_dir() + u"\\DriverStore\\FileRepository";
+    char *urepo = tt_win_to_unix(u8(repo).c_str());
+    if (urepo) {
+        if (DIR *d = opendir(urepo)) {
+            struct dirent *de;
+            while ((de = readdir(d))) {
+                if (de->d_name[0] == '.') continue;
+                ustr sub = repo + u"\\" + ansi_to_u16(de->d_name);
+                ustr try_inf = sub + u"\\" + base;
+                std::string other;
+                DWORD dummy = 0;
+                if (exists(try_inf) && read_file(try_inf, other, dummy) && other == data) {
+                    staged_inf_out = try_inf;
+                    pkg_dir_out = sub;
+                    closedir(d);
+                    free(urepo);
+                    err_out = 0;
+                    return true;
+                }
+            }
+            closedir(d);
+        }
+        free(urepo);
+    }
+    err_out = ERR_NOT_FOUND;
+    return false;
+}
+
+WINAPI BOOL tt_SetupUninstallOEMInfW(const WCHAR *inf_file, DWORD flags, void *reserved)
+{
+    (void)flags; (void)reserved;
+    ustr name;
+    if (!inf_file || !probe_wstr_in(inf_file, name) || name.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (name.find(u"..") != ustr::npos || name.find(u'\\') != ustr::npos || name.find(u'/') != ustr::npos) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    ustr infdir = windows_dir() + u"\\inf";
+    ustr target = infdir + u"\\" + name;
+    if (!exists(target)) { set_error(ERR_FILE_NOT_FOUND); return FALSE; }
+
+    /* Remove matching DriverStore package if present */
+    std::string data;
+    DWORD err = 0;
+    if (read_file(target, data, err)) {
+        ustr repo = system_dir() + u"\\DriverStore\\FileRepository";
+        char *urepo = tt_win_to_unix(u8(repo).c_str());
+        if (urepo) {
+            std::vector<ustr> to_rm;
+            if (DIR *d = opendir(urepo)) {
+                struct dirent *de;
+                while ((de = readdir(d))) {
+                    if (de->d_name[0] == '.') continue;
+                    ustr sub = repo + u"\\" + ansi_to_u16(de->d_name);
+                    char *usub = tt_win_to_unix(u8(sub).c_str());
+                    if (usub) {
+                        if (DIR *sd = opendir(usub)) {
+                            struct dirent *sde;
+                            while ((sde = readdir(sd))) {
+                                std::string fn(sde->d_name);
+                                if (fn.size() > 4 && !strcasecmp(fn.c_str() + fn.size() - 4, ".inf")) {
+                                    std::string other;
+                                    DWORD dummy = 0;
+                                    if (read_file(sub + u"\\" + ansi_to_u16(sde->d_name), other, dummy) && other == data) {
+                                        to_rm.push_back(sub);
+                                        break;
+                                    }
+                                }
+                            }
+                            closedir(sd);
+                        }
+                        free(usub);
+                    }
+                }
+                closedir(d);
+            }
+            free(urepo);
+            for (const ustr &d_rm : to_rm) remove_tree_under_repo(d_rm);
+        }
+    }
+
+    /* Delete companion .pnf and catalog if present */
+    if (name.size() > 4 && ieq(name.substr(name.size() - 4), u".inf")) {
+        ustr stem = name.substr(0, name.size() - 4);
+        ustr pnf = infdir + u"\\" + stem + u".pnf";
+        if (exists(pnf)) guarded_delete(pnf);
+        ustr cat = system_dir() + u"\\catroot\\{F750E6C3-38EE-11D1-85E5-00C04FC295EE}\\" + stem + u".cat";
+        if (exists(cat)) guarded_delete(cat);
+    }
+    if (!guarded_delete(target)) return FALSE;
+    set_error(0);
+    return TRUE;
+}
+
+WINAPI BOOL tt_SetupUninstallOEMInfA(const char *inf_file, DWORD flags, void *reserved)
+{
+    ustr name;
+    if (!inf_file || !probe_astr_in(inf_file, name)) return FALSE;
+    return tt_SetupUninstallOEMInfW(wc(name), flags, reserved);
+}
+
+constexpr LONG HR_E_INVALIDARG = (LONG)0x80070057;
+constexpr LONG HR_FROM_W32(DWORD e) { return e == 0 ? 0 : (LONG)(0x80070000U | (e & 0xffffU)); }
+
+WORD current_sys_arch()
+{
+    SYSTEM_INFO_ si = {};
+    k32<void (WINAPI *)(SYSTEM_INFO_ *)>("GetSystemInfo")(&si);
+    return si.wProcessorArchitecture;
+}
+
+WINAPI LONG tt_DriverStoreFindDriverPackageW(const WCHAR *inf_path, void *unk1, void *unk2, WORD arch,
+                                             void *unk4, WCHAR *ret_path, DWORD *ret_len)
+{
+    (void)unk1; (void)unk2; (void)unk4;
+    ustr path;
+    if (!inf_path || !probe_wstr_in(inf_path, path) || path.empty()) return HR_E_INVALIDARG;
+    if (!ret_len || !tt_mem_writable(ret_len, sizeof(DWORD))) return HR_E_INVALIDARG;
+    DWORD cap = *ret_len;
+    size_t cap_bytes = 0;
+    if (cap < MAX_PATH_ || !ret_path || !tt::checked_mul((size_t)cap, sizeof(WCHAR), &cap_bytes) ||
+        !tt_mem_writable(ret_path, cap_bytes))
+        return HR_E_INVALIDARG;
+    if (arch != current_sys_arch()) return HR_E_INVALIDARG;
+
+    ustr staged, pdir;
+    DWORD err = 0;
+    if (!driver_store_find_pkg(path, arch, staged, pdir, err)) {
+        if (err == ERR_NOT_FOUND) {
+            ret_path[0] = 0;
+            *ret_len = 1;
+        }
+        return HR_FROM_W32(err);
+    }
+    DWORD need = (DWORD)staged.size() + 1;
+    *ret_len = need;
+    if (need > cap) return HR_FROM_W32(ERR_INSUFFICIENT_BUFFER);
+    memcpy(ret_path, staged.c_str(), (size_t)need * sizeof(WCHAR));
+    return 0;
+}
+
+WINAPI LONG tt_DriverStoreFindDriverPackageA(const char *inf_path, void *unk1, void *unk2, WORD arch,
+                                             void *unk4, char *ret_path, DWORD *ret_len)
+{
+    ustr path;
+    if (!inf_path || !probe_astr_in(inf_path, path) || path.empty()) return HR_E_INVALIDARG;
+    if (!ret_len || !tt_mem_writable(ret_len, sizeof(DWORD))) return HR_E_INVALIDARG;
+    DWORD cap = *ret_len;
+    if (cap < MAX_PATH_ || !ret_path || !tt_mem_writable(ret_path, cap)) return HR_E_INVALIDARG;
+    WCHAR wbuf[MAX_PATH_ * 2] = {};
+    DWORD wlen = MAX_PATH_ * 2;
+    LONG hr = tt_DriverStoreFindDriverPackageW(wc(path), unk1, unk2, arch, unk4, wbuf, &wlen);
+    if (hr != 0) {
+        ret_path[0] = 0;
+        *ret_len = 1;
+        return hr;
+    }
+    std::string a = u16_to_ansi(wz(wbuf));
+    DWORD need = (DWORD)a.size() + 1;
+    *ret_len = need;
+    if (need > cap) return HR_FROM_W32(ERR_INSUFFICIENT_BUFFER);
+    memcpy(ret_path, a.c_str(), need);
+    return 0;
+}
+
+WINAPI LONG tt_DriverStoreAddDriverPackageW(const WCHAR *inf_path, void *unk1, void *unk2, WORD arch,
+                                            WCHAR *ret_path, DWORD *ret_len)
+{
+    (void)unk1; (void)unk2;
+    ustr path;
+    if (!inf_path || !probe_wstr_in(inf_path, path) || path.empty()) return HR_E_INVALIDARG;
+    if (!ret_len || !tt_mem_writable(ret_len, sizeof(DWORD))) return HR_E_INVALIDARG;
+    DWORD cap = *ret_len;
+    size_t cap_bytes = 0;
+    if (cap < MAX_PATH_ || !ret_path || !tt::checked_mul((size_t)cap, sizeof(WCHAR), &cap_bytes) ||
+        !tt_mem_writable(ret_path, cap_bytes))
+        return HR_E_INVALIDARG;
+    if (arch != current_sys_arch()) return HR_E_INVALIDARG;
+
+    ustr src = full_path(path);
+    std::string data;
+    DWORD err = 0;
+    if (!read_file(src, data, err)) return HR_FROM_W32(err);
+    void *h = open_inf(src, INF_STYLE_WIN4 | INF_STYLE_OLDNT, nullptr);
+    if (h == (void *)-1) return HR_FROM_W32(last_error() ? last_error() : ERR_BAD_FORMAT);
+
+    ustr base = fold(base_of(src));
+    ustr pdir = driver_store_pkg_dir(base, arch, data);
+    ustr dst = pdir + u"\\" + base;
+    if (!exists(dst)) {
+        if (!make_dirs(pdir)) {
+            DWORD e = last_error();
+            tt_SetupCloseInfFile(h);
+            return HR_FROM_W32(e ? e : ERR_PATH_NOT_FOUND);
+        }
+        if (!k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(src), wc(dst), FALSE)) {
+            DWORD e = last_error();
+            tt_SetupCloseInfFile(h);
+            return HR_FROM_W32(e);
+        }
+        /* Copy companion catalog if named in [Version] CatalogFile */
+        INFCONTEXT c;
+        ustr key = u"CatalogFile";
+        WCHAR b[MAX_PATH_] = {};
+        if (find_first(h, u"Version", &key, &c) && tt_SetupGetStringFieldW(&c, 1, b, MAX_PATH_, nullptr) && *b) {
+            ustr cat_src = join(dir_of(src), wz(b));
+            if (exists(cat_src))
+                k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(cat_src), wc(pdir + u"\\" + base_of(wz(b))), FALSE);
+        }
+    }
+    tt_SetupCloseInfFile(h);
+
+    DWORD need = (DWORD)dst.size() + 1;
+    *ret_len = need;
+    if (need > cap) return HR_FROM_W32(ERR_INSUFFICIENT_BUFFER);
+    memcpy(ret_path, dst.c_str(), (size_t)need * sizeof(WCHAR));
+    return 0;
+}
+
+WINAPI LONG tt_DriverStoreAddDriverPackageA(const char *inf_path, void *unk1, void *unk2, WORD arch,
+                                            char *ret_path, DWORD *ret_len)
+{
+    ustr path;
+    if (!inf_path || !probe_astr_in(inf_path, path) || path.empty()) return HR_E_INVALIDARG;
+    if (!ret_len || !tt_mem_writable(ret_len, sizeof(DWORD))) return HR_E_INVALIDARG;
+    DWORD cap = *ret_len;
+    if (cap < MAX_PATH_ || !ret_path || !tt_mem_writable(ret_path, cap)) return HR_E_INVALIDARG;
+    WCHAR wbuf[MAX_PATH_ * 2] = {};
+    DWORD wlen = MAX_PATH_ * 2;
+    LONG hr = tt_DriverStoreAddDriverPackageW(wc(path), unk1, unk2, arch, wbuf, &wlen);
+    if (hr != 0) return hr;
+    std::string a = u16_to_ansi(wz(wbuf));
+    DWORD need = (DWORD)a.size() + 1;
+    *ret_len = need;
+    if (need > cap) return HR_FROM_W32(ERR_INSUFFICIENT_BUFFER);
+    memcpy(ret_path, a.c_str(), need);
+    return 0;
+}
+
+WINAPI LONG tt_DriverStoreDeleteDriverPackageW(const WCHAR *inf_path, void *unk1, void *unk2)
+{
+    (void)unk1; (void)unk2;
+    ustr path;
+    if (!inf_path || !probe_wstr_in(inf_path, path) || path.empty()) return HR_E_INVALIDARG;
+    ustr staged, pdir;
+    DWORD err = 0;
+    if (!driver_store_find_pkg(path, current_sys_arch(), staged, pdir, err)) {
+        return HR_FROM_W32(err == ERR_NOT_FOUND ? ERR_FILE_NOT_FOUND : err);
+    }
+    remove_tree_under_repo(pdir);
+    return 0;
+}
+
+WINAPI LONG tt_DriverStoreDeleteDriverPackageA(const char *inf_path, void *unk1, void *unk2)
+{
+    ustr path;
+    if (!inf_path || !probe_astr_in(inf_path, path) || path.empty()) return HR_E_INVALIDARG;
+    return tt_DriverStoreDeleteDriverPackageW(wc(path), unk1, unk2);
+}
+
+/* ---- updspapi.dll: UpdSpSetDynamicStringA + 73 setupapi forwarders ---- */
+
+WINAPI DWORD tt_UpdSpSetDynamicStringA(void *hinf, const char *key, const char *val)
+{
+    Inf *f = inf_of(hinf);
+    if (!f) { set_error(ERR_INVALID_HANDLE); return 0; }
+    ustr k, v;
+    if (!key || !probe_astr_in(key, k) || k.empty()) { set_error(ERR_INVALID_PARAMETER); return 0; }
+    if (val && !probe_astr_in(val, v)) return 0;
+    std::lock_guard<std::mutex> l(infs_lock);
+    if (!infs.count(f)) { set_error(ERR_INVALID_HANDLE); return 0; }
+    if (f->strings < 0) f->strings = f->add_section(u"Strings");
+    Section &sec = f->sections[f->strings];
+    ustr fk = fold(k);
+    auto it = f->string_index.find(fk);
+    if (it != f->string_index.end() && it->second < sec.lines.size()) {
+        sec.lines[it->second].fields.assign(1, v);
+    } else {
+        size_t idx = sec.lines.size();
+        Line ln;
+        ln.has_key = true;
+        ln.key = k;
+        ln.fields.push_back(v);
+        sec.lines.push_back(std::move(ln));
+        f->string_index.emplace(fk, idx);
+    }
+    set_error(0);
+    return 1;
+}
+
 } // namespace
 
 TT_EXPORTS("setupapi", setupapi_inf,
@@ -4667,7 +6061,8 @@ TT_EXPORTS("setupapi", setupapi_inf,
     TT_X(SetupQueueDefaultCopyA), TT_X(SetupQueueDeleteW), TT_X(SetupQueueDeleteA), TT_X(SetupQueueRenameW), TT_X(SetupQueueRenameA),
     TT_X(SetupQueueCopySectionW), TT_X(SetupQueueCopySectionA), TT_X(SetupQueueDeleteSectionW), TT_X(SetupQueueDeleteSectionA),
     TT_X(SetupQueueRenameSectionW), TT_X(SetupQueueRenameSectionA), TT_X(SetupGetFileQueueCount),
-    TT_X(SetupCommitFileQueueW), TT_X(SetupCommitFileQueueA), TT_X(SetupInitDefaultQueueCallback), TT_X(SetupInitDefaultQueueCallbackEx),
+    TT_X(SetupCommitFileQueueW), TT_X(SetupCommitFileQueueA), { "SetupCommitFileQueue", (void *)tt_SetupCommitFileQueueW },
+    TT_X(SetupInitDefaultQueueCallback), TT_X(SetupInitDefaultQueueCallbackEx),
     TT_X(SetupTermDefaultQueueCallback), TT_X(SetupDefaultQueueCallbackW), TT_X(SetupDefaultQueueCallbackA),
     TT_X(SetupInstallFilesFromInfSectionW), TT_X(SetupInstallFilesFromInfSectionA), TT_X(SetupInstallFromInfSectionW), TT_X(SetupInstallFromInfSectionA),
     TT_X(SetupIterateCabinetW), TT_X(SetupIterateCabinetA), TT_X(SetupDecompressOrCopyFileW), TT_X(SetupDecompressOrCopyFileA), TT_X(SetupCopyOEMInfW), TT_X(SetupCopyOEMInfA),
@@ -4706,11 +6101,125 @@ TT_EXPORTS("setupapi", setupapi_inf,
     TT_X(SetupInstallFileA), TT_X(SetupInstallFileW),
     TT_X(SetupInstallFileExA), TT_X(SetupInstallFileExW),
     TT_X(SetupInstallServicesFromInfSectionA), TT_X(SetupInstallServicesFromInfSectionW),
-    TT_X(InstallHinfSectionA), TT_X(InstallHinfSectionW),
+    TT_X(InstallHinfSectionA), TT_X(InstallHinfSectionW), { "InstallHinfSection", (void *)tt_InstallHinfSectionA },
     TT_X(SetupOpenMasterInf),
     TT_X(SetupGetNonInteractiveMode), TT_X(SetupSetNonInteractiveMode),
     TT_X(SetupGetFileQueueFlags), TT_X(SetupSetFileQueueFlags),
     TT_X(SetupPromptReboot),
     TT_X(SetupCopyErrorA), TT_X(SetupCopyErrorW),
     TT_X(SetupDeleteErrorA), TT_X(SetupDeleteErrorW),
-    TT_X(SetupPromptForDiskA), TT_X(SetupPromptForDiskW))
+    TT_X(SetupPromptForDiskA), TT_X(SetupPromptForDiskW),
+    /* P2-3 remaining 73 REAL-Wine setupapi exports */
+    TT_X(SetupQueueCopyIndirectA), TT_X(SetupQueueCopyIndirectW),
+    TT_X(SetupRenameErrorA), TT_X(SetupRenameErrorW),
+    TT_X(SetupScanFileQueueA), TT_X(SetupScanFileQueueW),
+    TT_X(SetupSetFileQueueAlternatePlatformA), TT_X(SetupSetFileQueueAlternatePlatformW),
+    TT_X(SetupUninstallOEMInfA), TT_X(SetupUninstallOEMInfW),
+    TT_X(AssertFail),
+    TT_X(CaptureAndConvertAnsiArg), TT_X(CaptureStringArg),
+    TT_X(DelayedMove),
+    TT_X(DoesUserHavePrivilege), TT_X(EnablePrivilege),
+    TT_X(DriverStoreAddDriverPackageA), TT_X(DriverStoreAddDriverPackageW),
+    TT_X(DriverStoreDeleteDriverPackageA), TT_X(DriverStoreDeleteDriverPackageW),
+    TT_X(DriverStoreFindDriverPackageA), TT_X(DriverStoreFindDriverPackageW),
+    TT_X(DuplicateString),
+    TT_X(FileExists),
+    TT_X(InstallCatalog), TT_X(pSetupInstallCatalog),
+    TT_X(IsUserAdmin), { "pSetupIsUserAdmin", (void *)tt_IsUserAdmin },
+    TT_X(MultiByteToUnicode), TT_X(UnicodeToMultiByte),
+    TT_X(MyFree), { "pSetupFree", (void *)tt_MyFree },
+    TT_X(MyMalloc), { "pSetupMalloc", (void *)tt_MyMalloc },
+    TT_X(MyRealloc), { "pSetupRealloc", (void *)tt_MyRealloc },
+    TT_X(OpenAndMapFileForRead), TT_X(UnmapAndCloseFile),
+    TT_X(QueryRegistryValue), TT_X(RegistryDelnode),
+    TT_X(RetreiveFileSecurity), TT_X(StampFileSecurity), TT_X(TakeOwnershipOfFile),
+    TT_X(pSetupGetField),
+    TT_X(pSetupGetGlobalFlags), TT_X(pSetupSetGlobalFlags),
+    TT_X(pSetupGetQueueFlags), TT_X(pSetupSetQueueFlags),
+    TT_X(StringTableAddString), { "pSetupStringTableAddString", (void *)tt_StringTableAddString },
+    TT_X(StringTableAddStringEx), { "pSetupStringTableAddStringEx", (void *)tt_StringTableAddStringEx },
+    TT_X(StringTableDestroy), { "pSetupStringTableDestroy", (void *)tt_StringTableDestroy },
+    TT_X(StringTableDuplicate), { "pSetupStringTableDuplicate", (void *)tt_StringTableDuplicate },
+    TT_X(StringTableGetExtraData), { "pSetupStringTableGetExtraData", (void *)tt_StringTableGetExtraData },
+    TT_X(StringTableInitialize), { "pSetupStringTableInitialize", (void *)tt_StringTableInitialize },
+    TT_X(StringTableInitializeEx), { "pSetupStringTableInitializeEx", (void *)tt_StringTableInitializeEx },
+    TT_X(StringTableLookUpString), { "pSetupStringTableLookUpString", (void *)tt_StringTableLookUpString },
+    TT_X(StringTableLookUpStringEx), { "pSetupStringTableLookUpStringEx", (void *)tt_StringTableLookUpStringEx },
+    TT_X(StringTableSetExtraData), { "pSetupStringTableSetExtraData", (void *)tt_StringTableSetExtraData },
+    TT_X(StringTableStringFromId), TT_X(StringTableStringFromIdEx), TT_X(StringTableTrim))
+
+TT_EXPORTS("updspapi", updspapi,
+    { "UpdSpCloseFileQueue", (void *)tt_SetupCloseFileQueue },
+    { "UpdSpCloseInfFile", (void *)tt_SetupCloseInfFile },
+    { "UpdSpCommitFileQueueA", (void *)tt_SetupCommitFileQueueA },
+    { "UpdSpCommitFileQueueW", (void *)tt_SetupCommitFileQueueW },
+    { "UpdSpCopyErrorA", (void *)tt_SetupCopyErrorA },
+    { "UpdSpCopyErrorW", (void *)tt_SetupCopyErrorW },
+    { "UpdSpDecompressOrCopyFileA", (void *)tt_SetupDecompressOrCopyFileA },
+    { "UpdSpDecompressOrCopyFileW", (void *)tt_SetupDecompressOrCopyFileW },
+    { "UpdSpDefaultQueueCallbackA", (void *)tt_SetupDefaultQueueCallbackA },
+    { "UpdSpDefaultQueueCallbackW", (void *)tt_SetupDefaultQueueCallbackW },
+    { "UpdSpDeleteErrorA", (void *)tt_SetupDeleteErrorA },
+    { "UpdSpDeleteErrorW", (void *)tt_SetupDeleteErrorW },
+    { "UpdSpEnumInfSectionsA", (void *)tt_SetupEnumInfSectionsA },
+    { "UpdSpEnumInfSectionsW", (void *)tt_SetupEnumInfSectionsW },
+    { "UpdSpFindFirstLineA", (void *)tt_SetupFindFirstLineA },
+    { "UpdSpFindFirstLineW", (void *)tt_SetupFindFirstLineW },
+    { "UpdSpFindNextLine", (void *)tt_SetupFindNextLine },
+    { "UpdSpFindNextMatchLineA", (void *)tt_SetupFindNextMatchLineA },
+    { "UpdSpFindNextMatchLineW", (void *)tt_SetupFindNextMatchLineW },
+    { "UpdSpGetBinaryField", (void *)tt_SetupGetBinaryField },
+    { "UpdSpGetFieldCount", (void *)tt_SetupGetFieldCount },
+    { "UpdSpGetIntField", (void *)tt_SetupGetIntField },
+    { "UpdSpGetLineByIndexA", (void *)tt_SetupGetLineByIndexA },
+    { "UpdSpGetLineByIndexW", (void *)tt_SetupGetLineByIndexW },
+    { "UpdSpGetLineCountA", (void *)tt_SetupGetLineCountA },
+    { "UpdSpGetLineCountW", (void *)tt_SetupGetLineCountW },
+    { "UpdSpGetLineTextA", (void *)tt_SetupGetLineTextA },
+    { "UpdSpGetLineTextW", (void *)tt_SetupGetLineTextW },
+    { "UpdSpGetMultiSzFieldA", (void *)tt_SetupGetMultiSzFieldA },
+    { "UpdSpGetMultiSzFieldW", (void *)tt_SetupGetMultiSzFieldW },
+    { "UpdSpGetSourceFileLocationA", (void *)tt_SetupGetSourceFileLocationA },
+    { "UpdSpGetSourceFileLocationW", (void *)tt_SetupGetSourceFileLocationW },
+    { "UpdSpGetSourceInfoA", (void *)tt_SetupGetSourceInfoA },
+    { "UpdSpGetSourceInfoW", (void *)tt_SetupGetSourceInfoW },
+    { "UpdSpGetStringFieldA", (void *)tt_SetupGetStringFieldA },
+    { "UpdSpGetStringFieldW", (void *)tt_SetupGetStringFieldW },
+    { "UpdSpGetTargetPathA", (void *)tt_SetupGetTargetPathA },
+    { "UpdSpGetTargetPathW", (void *)tt_SetupGetTargetPathW },
+    { "UpdSpInitDefaultQueueCallback", (void *)tt_SetupInitDefaultQueueCallback },
+    { "UpdSpInitDefaultQueueCallbackEx", (void *)tt_SetupInitDefaultQueueCallbackEx },
+    { "UpdSpInstallFilesFromInfSectionA", (void *)tt_SetupInstallFilesFromInfSectionA },
+    { "UpdSpInstallFilesFromInfSectionW", (void *)tt_SetupInstallFilesFromInfSectionW },
+    { "UpdSpInstallFromInfSectionA", (void *)tt_SetupInstallFromInfSectionA },
+    { "UpdSpInstallFromInfSectionW", (void *)tt_SetupInstallFromInfSectionW },
+    { "UpdSpIterateCabinetA", (void *)tt_SetupIterateCabinetA },
+    { "UpdSpIterateCabinetW", (void *)tt_SetupIterateCabinetW },
+    { "UpdSpOpenAppendInfFileA", (void *)tt_SetupOpenAppendInfFileA },
+    { "UpdSpOpenAppendInfFileW", (void *)tt_SetupOpenAppendInfFileW },
+    { "UpdSpOpenFileQueue", (void *)tt_SetupOpenFileQueue },
+    { "UpdSpOpenInfFileA", (void *)tt_SetupOpenInfFileA },
+    { "UpdSpOpenInfFileW", (void *)tt_SetupOpenInfFileW },
+    { "UpdSpPromptForDiskA", (void *)tt_SetupPromptForDiskA },
+    { "UpdSpPromptForDiskW", (void *)tt_SetupPromptForDiskW },
+    { "UpdSpQueueCopyA", (void *)tt_SetupQueueCopyA },
+    { "UpdSpQueueCopySectionA", (void *)tt_SetupQueueCopySectionA },
+    { "UpdSpQueueCopySectionW", (void *)tt_SetupQueueCopySectionW },
+    { "UpdSpQueueCopyW", (void *)tt_SetupQueueCopyW },
+    { "UpdSpQueueDeleteA", (void *)tt_SetupQueueDeleteA },
+    { "UpdSpQueueDeleteSectionA", (void *)tt_SetupQueueDeleteSectionA },
+    { "UpdSpQueueDeleteSectionW", (void *)tt_SetupQueueDeleteSectionW },
+    { "UpdSpQueueDeleteW", (void *)tt_SetupQueueDeleteW },
+    { "UpdSpScanFileQueueA", (void *)tt_SetupScanFileQueueA },
+    { "UpdSpScanFileQueueW", (void *)tt_SetupScanFileQueueW },
+    { "UpdSpSetDirectoryIdA", (void *)tt_SetupSetDirectoryIdA },
+    { "UpdSpSetDirectoryIdW", (void *)tt_SetupSetDirectoryIdW },
+    TT_X(UpdSpSetDynamicStringA),
+    { "UpdSpStringTableAddString", (void *)tt_StringTableAddString },
+    { "UpdSpStringTableAddStringEx", (void *)tt_StringTableAddStringEx },
+    { "UpdSpStringTableDestroy", (void *)tt_StringTableDestroy },
+    { "UpdSpStringTableInitialize", (void *)tt_StringTableInitialize },
+    { "UpdSpStringTableInitializeEx", (void *)tt_StringTableInitializeEx },
+    { "UpdSpStringTableLookUpString", (void *)tt_StringTableLookUpString },
+    { "UpdSpStringTableLookUpStringEx", (void *)tt_StringTableLookUpStringEx },
+    { "UpdSpTermDefaultQueueCallback", (void *)tt_SetupTermDefaultQueueCallback })

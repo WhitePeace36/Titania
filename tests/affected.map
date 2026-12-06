@@ -258,3 +258,6 @@ src/credui.cpp          ^(p2_sec_439|credman|export_parity|builtin)\b
 src/cryptui.cpp         ^(p2_sec_439|crypt32|export_parity|builtin)\b
 src/p2_security_ext.cpp ^(p2_sec_439|security|export_parity|builtin)\b
 tests/p2_sec_439.c      ^p2_sec_439\b
+src/advpack.cpp         ^(setupapi|p2_inst_440|export_parity|builtin)\b
+src/difxapi.cpp         ^(p2_inst_440|setupapi|export_parity|builtin)\b
+tests/p2_inst_440.c     ^p2_inst_440\b

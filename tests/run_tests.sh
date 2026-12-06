@@ -1730,6 +1730,7 @@ run "p1_closure_434 (p1-2 audio drivers/ACM/MCI/midimap/msacm32.drv/dmusic32, p1
 run "p2_ui_435 (windowscodecs 100 IWIC*_Proxy, windowscodecsext, shdocvw, DCompositionCreateSurfaceHandle, DwmEnableMMCSS, msctf TF_*)" "P2_UI_435 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p2_ui_435.exe
 run "p2_web_436 (xmllite reader/writer round-trip, hlink COM/APIs, urlmon streams/downloads/stubs, iertutil, ieframe, mshtml/npmshtml, bcp47langs, scrrun)" "P2_WEB_436 OK" env TITANIA_STRICT=1 ../titania p2_web_436.exe
 run "p2_sec_439 (wldap32 61 aliases, mpr, credui, cryptui, authz, ntdsapi, ncrypt, srvcli, davclnt, scardsvr, kerberos, msv1_0, schannel, wtsapi32, winscard)" "P2_SEC_439 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p2_sec_439.exe
+run "p2_inst_440 (setupapi 73 remaining exports, updspapi 74 exports, advpack 81 exports + NeedReboot, sfc/sfc_os SfcIsKeyProtected/SRSetRestorePoint, difxapi 12 exports)" "P2_INST_440 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p2_inst_440.exe
 par_group msi
 #@ wixl
 if want wixl; then
