@@ -3056,6 +3056,426 @@ static void test_cryptxml(void)
     FreeLibrary(cxml);
 }
 
+/* ================================================================== Topic 405: rsaenh.dll / rsabase.dll CSP & gamingtcui.dll */
+
+typedef struct _VTABLE_PROV_STRUC_A_T {
+    DWORD Version;
+    void *FuncVerifyImage;
+    void *FuncReturnhWnd;
+    DWORD dwProvType;
+    BYTE *pbContextInfo;
+    DWORD cbContextInfo;
+    const char *pszProvName;
+} VTABLE_PROV_STRUC_A_T;
+
+typedef struct _VTABLE_PROV_STRUC_W_T {
+    DWORD Version;
+    void *FuncVerifyImage;
+    void *FuncReturnhWnd;
+    DWORD dwProvType;
+    BYTE *pbContextInfo;
+    DWORD cbContextInfo;
+    const WCHAR *pszProvName;
+} VTABLE_PROV_STRUC_W_T;
+
+static void check_eat_exact(HMODULE mod, const char *dll_label, const char *const *want, int nwant)
+{
+    const BYTE *base = (const BYTE *)mod;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    CHECK(dos->e_magic == IMAGE_DOS_SIGNATURE, "%s PE DOS magic", dll_label);
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    CHECK(nt->Signature == IMAGE_NT_SIGNATURE, "%s PE NT signature", dll_label);
+    const IMAGE_DATA_DIRECTORY *exp_dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    CHECK(exp_dd->VirtualAddress != 0 && exp_dd->Size >= sizeof(IMAGE_EXPORT_DIRECTORY),
+          "%s PE export directory present", dll_label);
+    if (!exp_dd->VirtualAddress) return;
+
+    const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(base + exp_dd->VirtualAddress);
+    const DWORD *names = (const DWORD *)(base + ed->AddressOfNames);
+    const WORD  *ords  = (const WORD  *)(base + ed->AddressOfNameOrdinals);
+    const DWORD *funcs = (const DWORD *)(base + ed->AddressOfFunctions);
+    CHECK((int)ed->NumberOfNames == nwant, "%s EAT has %d named exports (got %lu)",
+          dll_label, nwant, (unsigned long)ed->NumberOfNames);
+    for (int i = 0; i < nwant; i++) {
+        int found = 0;
+        FARPROC eat_fn = NULL;
+        for (DWORD j = 0; j < ed->NumberOfNames; j++) {
+            const char *nm = (const char *)(base + names[j]);
+            if (strcmp(nm, want[i]) == 0) {
+                found = 1;
+                eat_fn = (FARPROC)(base + funcs[ords[j]]);
+                break;
+            }
+        }
+        FARPROC gpa_fn = GetProcAddress(mod, want[i]);
+        CHECK(found && gpa_fn != NULL && eat_fn == gpa_fn,
+              "%s EAT & GetProcAddress match for %s", dll_label, want[i]);
+    }
+    CHECK(GetProcAddress(mod, "CreateFileW") == NULL, "%s isolated from kernel32 group", dll_label);
+}
+
+static void test_csp_dll(const char *dll_name, DWORD default_prov_type)
+{
+    static const char *const want_csp[] = {
+        "CPAcquireContext", "CPAcquireContextW", "CPCreateHash", "CPDecrypt", "CPDeriveKey",
+        "CPDestroyHash", "CPDestroyKey", "CPDuplicateHash", "CPDuplicateKey", "CPEncrypt",
+        "CPExportKey", "CPGenKey", "CPGenRandom", "CPGetHashParam", "CPGetKeyParam",
+        "CPGetProvParam", "CPGetUserKey", "CPHashData", "CPHashSessionKey", "CPImportKey",
+        "CPReleaseContext", "CPSetHashParam", "CPSetKeyParam", "CPSetProvParam",
+        "CPSignHash", "CPVerifySignature", "DllRegisterServer", "DllUnregisterServer",
+    };
+    HMODULE mod = LoadLibraryA(dll_name);
+    CHECK(mod != NULL, "%s LoadLibraryA", dll_name);
+    if (!mod) return;
+
+    check_eat_exact(mod, dll_name, want_csp, (int)(sizeof want_csp / sizeof want_csp[0]));
+
+    typedef BOOL (WINAPI *pCPAcquireContext_t)(HCRYPTPROV *, const char *, DWORD, const VTABLE_PROV_STRUC_A_T *);
+    typedef BOOL (WINAPI *pCPAcquireContextW_t)(HCRYPTPROV *, const WCHAR *, DWORD, const VTABLE_PROV_STRUC_W_T *);
+    typedef BOOL (WINAPI *pCPReleaseContext_t)(HCRYPTPROV, DWORD);
+    typedef BOOL (WINAPI *pCPGetProvParam_t)(HCRYPTPROV, DWORD, BYTE *, DWORD *, DWORD);
+    typedef BOOL (WINAPI *pCPSetProvParam_t)(HCRYPTPROV, DWORD, const BYTE *, DWORD);
+    typedef BOOL (WINAPI *pCPGenRandom_t)(HCRYPTPROV, DWORD, BYTE *);
+    typedef BOOL (WINAPI *pCPGenKey_t)(HCRYPTPROV, ALG_ID, DWORD, HCRYPTKEY *);
+    typedef BOOL (WINAPI *pCPDeriveKey_t)(HCRYPTPROV, ALG_ID, HCRYPTHASH, DWORD, HCRYPTKEY *);
+    typedef BOOL (WINAPI *pCPDestroyKey_t)(HCRYPTPROV, HCRYPTKEY);
+    typedef BOOL (WINAPI *pCPDuplicateKey_t)(HCRYPTPROV, HCRYPTKEY, DWORD *, DWORD, HCRYPTKEY *);
+    typedef BOOL (WINAPI *pCPExportKey_t)(HCRYPTPROV, HCRYPTKEY, HCRYPTKEY, DWORD, DWORD, BYTE *, DWORD *);
+    typedef BOOL (WINAPI *pCPImportKey_t)(HCRYPTPROV, const BYTE *, DWORD, HCRYPTKEY, DWORD, HCRYPTKEY *);
+    typedef BOOL (WINAPI *pCPGetUserKey_t)(HCRYPTPROV, DWORD, HCRYPTKEY *);
+    typedef BOOL (WINAPI *pCPGetKeyParam_t)(HCRYPTPROV, HCRYPTKEY, DWORD, BYTE *, DWORD *, DWORD);
+    typedef BOOL (WINAPI *pCPSetKeyParam_t)(HCRYPTPROV, HCRYPTKEY, DWORD, const BYTE *, DWORD);
+    typedef BOOL (WINAPI *pCPEncrypt_t)(HCRYPTPROV, HCRYPTKEY, HCRYPTHASH, BOOL, DWORD, BYTE *, DWORD *, DWORD);
+    typedef BOOL (WINAPI *pCPDecrypt_t)(HCRYPTPROV, HCRYPTKEY, HCRYPTHASH, BOOL, DWORD, BYTE *, DWORD *);
+    typedef BOOL (WINAPI *pCPCreateHash_t)(HCRYPTPROV, ALG_ID, HCRYPTKEY, DWORD, HCRYPTHASH *);
+    typedef BOOL (WINAPI *pCPDestroyHash_t)(HCRYPTPROV, HCRYPTHASH);
+    typedef BOOL (WINAPI *pCPDuplicateHash_t)(HCRYPTPROV, HCRYPTHASH, DWORD *, DWORD, HCRYPTHASH *);
+    typedef BOOL (WINAPI *pCPHashData_t)(HCRYPTPROV, HCRYPTHASH, const BYTE *, DWORD, DWORD);
+    typedef BOOL (WINAPI *pCPHashSessionKey_t)(HCRYPTPROV, HCRYPTHASH, HCRYPTKEY, DWORD);
+    typedef BOOL (WINAPI *pCPGetHashParam_t)(HCRYPTPROV, HCRYPTHASH, DWORD, BYTE *, DWORD *, DWORD);
+    typedef BOOL (WINAPI *pCPSetHashParam_t)(HCRYPTPROV, HCRYPTHASH, DWORD, const BYTE *, DWORD);
+    typedef BOOL (WINAPI *pCPSignHash_t)(HCRYPTPROV, HCRYPTHASH, DWORD, LPCWSTR, DWORD, BYTE *, DWORD *);
+    typedef BOOL (WINAPI *pCPVerifySignature_t)(HCRYPTPROV, HCRYPTHASH, const BYTE *, DWORD, HCRYPTKEY, LPCWSTR, DWORD);
+    typedef HRESULT (WINAPI *pDllReg_t)(void);
+
+    pCPAcquireContext_t pAcquire = (pCPAcquireContext_t)GetProcAddress(mod, "CPAcquireContext");
+    pCPAcquireContextW_t pAcquireW = (pCPAcquireContextW_t)GetProcAddress(mod, "CPAcquireContextW");
+    pCPReleaseContext_t pRelease = (pCPReleaseContext_t)GetProcAddress(mod, "CPReleaseContext");
+    pCPGetProvParam_t pGetProvParam = (pCPGetProvParam_t)GetProcAddress(mod, "CPGetProvParam");
+    pCPSetProvParam_t pSetProvParam = (pCPSetProvParam_t)GetProcAddress(mod, "CPSetProvParam");
+    pCPGenRandom_t pGenRandom = (pCPGenRandom_t)GetProcAddress(mod, "CPGenRandom");
+    pCPGenKey_t pGenKey = (pCPGenKey_t)GetProcAddress(mod, "CPGenKey");
+    pCPDeriveKey_t pDeriveKey = (pCPDeriveKey_t)GetProcAddress(mod, "CPDeriveKey");
+    pCPDestroyKey_t pDestroyKey = (pCPDestroyKey_t)GetProcAddress(mod, "CPDestroyKey");
+    pCPDuplicateKey_t pDupKey = (pCPDuplicateKey_t)GetProcAddress(mod, "CPDuplicateKey");
+    pCPExportKey_t pExportKey = (pCPExportKey_t)GetProcAddress(mod, "CPExportKey");
+    pCPImportKey_t pImportKey = (pCPImportKey_t)GetProcAddress(mod, "CPImportKey");
+    pCPGetUserKey_t pGetUserKey = (pCPGetUserKey_t)GetProcAddress(mod, "CPGetUserKey");
+    pCPGetKeyParam_t pGetKeyParam = (pCPGetKeyParam_t)GetProcAddress(mod, "CPGetKeyParam");
+    pCPSetKeyParam_t pSetKeyParam = (pCPSetKeyParam_t)GetProcAddress(mod, "CPSetKeyParam");
+    pCPEncrypt_t pEncrypt = (pCPEncrypt_t)GetProcAddress(mod, "CPEncrypt");
+    pCPDecrypt_t pDecrypt = (pCPDecrypt_t)GetProcAddress(mod, "CPDecrypt");
+    pCPCreateHash_t pCreateHash = (pCPCreateHash_t)GetProcAddress(mod, "CPCreateHash");
+    pCPDestroyHash_t pDestroyHash = (pCPDestroyHash_t)GetProcAddress(mod, "CPDestroyHash");
+    pCPDuplicateHash_t pDupHash = (pCPDuplicateHash_t)GetProcAddress(mod, "CPDuplicateHash");
+    pCPHashData_t pHashData = (pCPHashData_t)GetProcAddress(mod, "CPHashData");
+    pCPHashSessionKey_t pHashSessionKey = (pCPHashSessionKey_t)GetProcAddress(mod, "CPHashSessionKey");
+    pCPGetHashParam_t pGetHashParam = (pCPGetHashParam_t)GetProcAddress(mod, "CPGetHashParam");
+    pCPSetHashParam_t pSetHashParam = (pCPSetHashParam_t)GetProcAddress(mod, "CPSetHashParam");
+    pCPSignHash_t pSignHash = (pCPSignHash_t)GetProcAddress(mod, "CPSignHash");
+    pCPVerifySignature_t pVerifySig = (pCPVerifySignature_t)GetProcAddress(mod, "CPVerifySignature");
+    pDllReg_t pReg = (pDllReg_t)GetProcAddress(mod, "DllRegisterServer");
+    pDllReg_t pUnreg = (pDllReg_t)GetProcAddress(mod, "DllUnregisterServer");
+
+    CHECK(pReg && pReg() == S_OK && pUnreg && pUnreg() == S_OK, "%s DllRegisterServer/DllUnregisterServer", dll_name);
+
+    /* 1. CPAcquireContext default & VTableProvStruc handling (NULL, v1 truncated, v3, W) */
+    HCRYPTPROV hProv = 0, hProv2 = 0, hProvW = 0, hProvV1 = 0;
+    CHECK(!pAcquire(NULL, NULL, CRYPT_VERIFYCONTEXT, NULL) && GetLastError() == ERROR_INVALID_PARAMETER,
+          "%s CPAcquireContext(NULL phProv) rejected", dll_name);
+    CHECK(!pAcquire(&hProv, "nonempty", CRYPT_VERIFYCONTEXT, NULL) && GetLastError() == (DWORD)NTE_BAD_FLAGS,
+          "%s CPAcquireContext(VERIFYCONTEXT + container) rejected", dll_name);
+
+    CHECK(pAcquire(&hProv, NULL, CRYPT_VERIFYCONTEXT, NULL) && hProv != 0, "%s CPAcquireContext(NULL vtable)", dll_name);
+    DWORD pt = 0, ptl = sizeof pt;
+    CHECK(pGetProvParam(hProv, PP_PROVTYPE, (BYTE *)&pt, &ptl, 0) && pt == default_prov_type,
+          "%s default PP_PROVTYPE=%lu (got %lu)", dll_name, (unsigned long)default_prov_type, (unsigned long)pt);
+
+    DWORD v1_only = 1;
+    CHECK(pAcquire(&hProvV1, NULL, CRYPT_VERIFYCONTEXT, (const VTABLE_PROV_STRUC_A_T *)&v1_only) && hProvV1 != 0,
+          "%s CPAcquireContext(v1 4-byte vtable) safe", dll_name);
+    if (hProvV1) CHECK(pRelease(hProvV1, 0), "%s CPReleaseContext(v1)", dll_name);
+
+    VTABLE_PROV_STRUC_A_T vt3;
+    memset(&vt3, 0, sizeof vt3);
+    vt3.Version = 3;
+    vt3.dwProvType = PROV_RSA_AES;
+    vt3.pszProvName = MS_ENH_RSA_AES_PROV_A;
+    CHECK(pAcquire(&hProv2, NULL, CRYPT_VERIFYCONTEXT, &vt3) && hProv2 != 0, "%s CPAcquireContext(v3 AES)", dll_name);
+    pt = 0; ptl = sizeof pt;
+    CHECK(pGetProvParam(hProv2, PP_PROVTYPE, (BYTE *)&pt, &ptl, 0) && pt == PROV_RSA_AES,
+          "%s v3 PP_PROVTYPE==PROV_RSA_AES", dll_name);
+
+    VTABLE_PROV_STRUC_W_T vt3w;
+    memset(&vt3w, 0, sizeof vt3w);
+    vt3w.Version = 3;
+    vt3w.dwProvType = PROV_RSA_FULL;
+    vt3w.pszProvName = MS_STRONG_PROV_W;
+    CHECK(pAcquireW(&hProvW, NULL, CRYPT_VERIFYCONTEXT, &vt3w) && hProvW != 0, "%s CPAcquireContextW(v3 Strong)", dll_name);
+    if (hProvW) {
+        pt = 0; ptl = sizeof pt;
+        CHECK(pGetProvParam(hProvW, PP_PROVTYPE, (BYTE *)&pt, &ptl, 0) && pt == PROV_RSA_FULL,
+              "%s CPAcquireContextW PP_PROVTYPE==PROV_RSA_FULL", dll_name);
+        CHECK(pRelease(hProvW, 0), "%s CPReleaseContext(W)", dll_name);
+    }
+
+    /* 2. CPSetProvParam & CPGenRandom */
+    HWND dummy_hwnd = NULL;
+    CHECK(pSetProvParam(hProv, PP_CLIENT_HWND, (const BYTE *)&dummy_hwnd, 0), "%s CPSetProvParam(PP_CLIENT_HWND)", dll_name);
+    BYTE rnd[32] = { 0 }, zeros[32] = { 0 };
+    CHECK(pGenRandom(hProv, sizeof rnd, rnd) && memcmp(rnd, zeros, sizeof rnd) != 0, "%s CPGenRandom", dll_name);
+    CHECK(!pGenRandom(0, sizeof rnd, rnd) && GetLastError() == (DWORD)NTE_BAD_UID, "%s CPGenRandom bad hProv", dll_name);
+
+    /* 3. CPGenKey(AT_SIGNATURE) + CPGetUserKey + CPExportKey + CPImportKey + CPCreateHash + CPHashData + CPSignHash + CPVerifySignature */
+    HCRYPTKEY hSigKey = 0, hUserKey = 0, hPubKey = 0, hPubKey2 = 0;
+    CHECK(pGenKey(hProv, AT_SIGNATURE, (1024u << 16) | CRYPT_EXPORTABLE, &hSigKey) && hSigKey != 0,
+          "%s CPGenKey(AT_SIGNATURE 1024)", dll_name);
+    CHECK(pGetUserKey(hProv, AT_SIGNATURE, &hUserKey) && hUserKey != 0, "%s CPGetUserKey(AT_SIGNATURE)", dll_name);
+    BYTE pub_blob[512]; DWORD pub_len = sizeof pub_blob;
+    CHECK(pExportKey(hProv, hSigKey, 0, PUBLICKEYBLOB, 0, pub_blob, &pub_len) && pub_len > 20,
+          "%s CPExportKey(PUBLICKEYBLOB)", dll_name);
+    CHECK(pImportKey(hProv, pub_blob, pub_len, 0, 0, &hPubKey) && hPubKey != 0,
+          "%s CPImportKey(PUBLICKEYBLOB)", dll_name);
+    CHECK(pImportKey(hProv2, pub_blob, pub_len, 0, 0, &hPubKey2) && hPubKey2 != 0,
+          "%s CPImportKey(PUBLICKEYBLOB on hProv2)", dll_name);
+
+    HCRYPTHASH hHash = 0, hHashDup = 0, hManual = 0;
+    const BYTE msg[] = "Titania CSP Topic 405 message";
+    CHECK(pCreateHash(hProv, CALG_SHA_256, 0, 0, &hHash) && hHash != 0, "%s CPCreateHash(SHA256)", dll_name);
+    CHECK(pHashData(hProv, hHash, msg, (DWORD)(sizeof msg - 1), 0), "%s CPHashData", dll_name);
+    CHECK(pDupHash(hProv, hHash, NULL, 0, &hHashDup) && hHashDup != 0, "%s CPDuplicateHash", dll_name);
+    BYTE digest[32] = { 0 }; DWORD dlen = sizeof digest;
+    CHECK(pGetHashParam(hProv, hHashDup, HP_HASHVAL, digest, &dlen, 0) && dlen == 32, "%s CPGetHashParam(HP_HASHVAL)", dll_name);
+    CHECK(pCreateHash(hProv, CALG_SHA_256, 0, 0, &hManual) && pSetHashParam(hProv, hManual, HP_HASHVAL, digest, 0),
+          "%s CPSetHashParam(HP_HASHVAL)", dll_name);
+
+    BYTE sig[256] = { 0 }; DWORD sig_len = sizeof sig;
+    CHECK(pSignHash(hProv, hHash, AT_SIGNATURE, L"wide-desc", 0, sig, &sig_len) && sig_len == 128,
+          "%s CPSignHash(SHA256, 1024-bit)", dll_name);
+    CHECK(pVerifySig(hProv, hHash, sig, sig_len, hPubKey, L"wide-desc", 0),
+          "%s CPVerifySignature valid", dll_name);
+    CHECK(pVerifySig(hProv, hManual, sig, sig_len, hPubKey, NULL, 0),
+          "%s CPVerifySignature via HP_HASHVAL", dll_name);
+    sig[0] ^= 0x01;
+    CHECK(!pVerifySig(hProv, hHash, sig, sig_len, hPubKey, L"wide-desc", 0) && GetLastError() == (DWORD)NTE_BAD_SIGNATURE,
+          "%s CPVerifySignature rejects tampered sig", dll_name);
+    sig[0] ^= 0x01;
+
+    /* 4. CPDeriveKey + CPDuplicateKey + CPGetKeyParam/CPSetKeyParam + CPEncrypt + CPDecrypt + CPHashSessionKey */
+    HCRYPTKEY hAes = 0, hAesDup = 0, hAes2 = 0;
+    CHECK(pDeriveKey(hProv, CALG_AES_128, hHashDup, CRYPT_EXPORTABLE, &hAes) && hAes != 0,
+          "%s CPDeriveKey(CALG_AES_128)", dll_name);
+    CHECK(pDupKey(hProv, hAes, NULL, 0, &hAesDup) && hAesDup != 0, "%s CPDuplicateKey", dll_name);
+    DWORD kalg = 0, kalgl = sizeof kalg;
+    CHECK(pGetKeyParam(hProv, hAes, KP_ALGID, (BYTE *)&kalg, &kalgl, 0) && kalg == CALG_AES_128,
+          "%s CPGetKeyParam(KP_ALGID)", dll_name);
+    BYTE iv[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+    CHECK(pSetKeyParam(hProv, hAes, KP_IV, iv, 0) && pSetKeyParam(hProv, hAesDup, KP_IV, iv, 0),
+          "%s CPSetKeyParam(KP_IV)", dll_name);
+    BYTE pt_buf[64] = "Hello CSP AES-128-CBC roundtrip!";
+    const DWORD pt_len = (DWORD)strlen((const char *)pt_buf);
+    BYTE io_buf[64];
+    memcpy(io_buf, pt_buf, pt_len);
+    DWORD io_len = pt_len;
+    CHECK(pEncrypt(hProv, hAes, 0, TRUE, 0, io_buf, &io_len, sizeof io_buf) && io_len > pt_len &&
+          memcmp(io_buf, pt_buf, pt_len) != 0, "%s CPEncrypt", dll_name);
+    CHECK(pDecrypt(hProv, hAesDup, 0, TRUE, 0, io_buf, &io_len) && io_len == pt_len &&
+          memcmp(io_buf, pt_buf, pt_len) == 0, "%s CPDecrypt roundtrip", dll_name);
+
+    HCRYPTHASH hSkHash = 0;
+    BYTE sk_dig[32] = { 0 }; DWORD sk_dlen = sizeof sk_dig;
+    CHECK(pCreateHash(hProv, CALG_SHA_256, 0, 0, &hSkHash) && pHashSessionKey(hProv, hSkHash, hAes, 0) &&
+          pGetHashParam(hProv, hSkHash, HP_HASHVAL, sk_dig, &sk_dlen, 0) && sk_dlen == 32,
+          "%s CPHashSessionKey", dll_name);
+
+    /* 5. Provider/handle mismatch rejection across all CP* calls */
+    CHECK(pGenKey(hProv2, CALG_AES_128, 0, &hAes2) && hAes2 != 0, "%s CPGenKey(AES on hProv2)", dll_name);
+    CHECK(!pDestroyKey(hProv2, hAes) && GetLastError() == (DWORD)NTE_BAD_KEY, "%s CPDestroyKey mismatch rejected", dll_name);
+    CHECK(!pDestroyHash(hProv2, hHash) && GetLastError() == (DWORD)NTE_BAD_HASH, "%s CPDestroyHash mismatch rejected", dll_name);
+    CHECK(!pGetKeyParam(hProv2, hAes, KP_ALGID, (BYTE *)&kalg, &kalgl, 0) && GetLastError() == (DWORD)NTE_BAD_KEY,
+          "%s CPGetKeyParam mismatch rejected", dll_name);
+    CHECK(!pSetKeyParam(hProv2, hAes, KP_IV, iv, 0) && GetLastError() == (DWORD)NTE_BAD_KEY,
+          "%s CPSetKeyParam mismatch rejected", dll_name);
+    DWORD hsz = 0, hszl = sizeof hsz;
+    CHECK(!pGetHashParam(hProv2, hHash, HP_HASHSIZE, (BYTE *)&hsz, &hszl, 0) && GetLastError() == (DWORD)NTE_BAD_HASH,
+          "%s CPGetHashParam mismatch rejected", dll_name);
+    CHECK(!pHashData(hProv2, hHash, msg, 4, 0) && GetLastError() == (DWORD)NTE_BAD_HASH,
+          "%s CPHashData mismatch rejected", dll_name);
+    CHECK(!pHashSessionKey(hProv, hSkHash, hAes2, 0) && GetLastError() == (DWORD)NTE_BAD_KEY,
+          "%s CPHashSessionKey key mismatch rejected", dll_name);
+    DWORD tmp_len = pt_len;
+    CHECK(!pEncrypt(hProv2, hAes, 0, TRUE, 0, io_buf, &tmp_len, sizeof io_buf) && GetLastError() == (DWORD)NTE_BAD_KEY,
+          "%s CPEncrypt mismatch rejected", dll_name);
+    CHECK(!pDecrypt(hProv2, hAes, 0, TRUE, 0, io_buf, &tmp_len) && GetLastError() == (DWORD)NTE_BAD_KEY,
+          "%s CPDecrypt mismatch rejected", dll_name);
+    CHECK(!pVerifySig(hProv2, hHash, sig, sig_len, hPubKey, NULL, 0) && GetLastError() == (DWORD)NTE_BAD_HASH,
+          "%s CPVerifySignature hash mismatch rejected", dll_name);
+    CHECK(!pVerifySig(hProv, hHash, sig, sig_len, hPubKey2, NULL, 0) && GetLastError() == (DWORD)NTE_BAD_KEY,
+          "%s CPVerifySignature key mismatch rejected", dll_name);
+    HCRYPTKEY hTmp = 0; HCRYPTHASH hTmpH = 0;
+    CHECK(!pDupKey(hProv2, hAes, NULL, 0, &hTmp) && GetLastError() == (DWORD)NTE_BAD_KEY,
+          "%s CPDuplicateKey mismatch rejected", dll_name);
+    CHECK(!pDupHash(hProv2, hHash, NULL, 0, &hTmpH) && GetLastError() == (DWORD)NTE_BAD_HASH,
+          "%s CPDuplicateHash mismatch rejected", dll_name);
+    DWORD elen = sizeof pub_blob;
+    CHECK(!pExportKey(hProv2, hAes, 0, PLAINTEXTKEYBLOB, 0, pub_blob, &elen) && GetLastError() == (DWORD)NTE_BAD_KEY,
+          "%s CPExportKey mismatch rejected", dll_name);
+    CHECK(!pDeriveKey(hProv2, CALG_AES_128, hHashDup, 0, &hTmp) && GetLastError() == (DWORD)NTE_BAD_HASH,
+          "%s CPDeriveKey mismatch rejected", dll_name);
+
+    /* 6. Cleanup on owning providers (confirming rejected mismatch calls left handles intact) */
+    CHECK(pDestroyHash(hProv, hSkHash), "%s CPDestroyHash(hSkHash)", dll_name);
+    CHECK(pDestroyHash(hProv, hManual), "%s CPDestroyHash(hManual)", dll_name);
+    CHECK(pDestroyHash(hProv, hHashDup), "%s CPDestroyHash(hHashDup)", dll_name);
+    CHECK(pDestroyHash(hProv, hHash), "%s CPDestroyHash(hHash)", dll_name);
+    CHECK(pDestroyKey(hProv, hAesDup), "%s CPDestroyKey(hAesDup)", dll_name);
+    CHECK(pDestroyKey(hProv, hAes), "%s CPDestroyKey(hAes)", dll_name);
+    CHECK(pDestroyKey(hProv, hPubKey), "%s CPDestroyKey(hPubKey)", dll_name);
+    CHECK(pDestroyKey(hProv, hUserKey), "%s CPDestroyKey(hUserKey)", dll_name);
+    CHECK(pDestroyKey(hProv, hSigKey), "%s CPDestroyKey(hSigKey)", dll_name);
+    CHECK(pDestroyKey(hProv2, hAes2), "%s CPDestroyKey(hAes2)", dll_name);
+    CHECK(pDestroyKey(hProv2, hPubKey2), "%s CPDestroyKey(hPubKey2)", dll_name);
+    CHECK(pRelease(hProv, 0) && pRelease(hProv2, 0), "%s CPReleaseContext", dll_name);
+    CHECK(!pRelease(hProv, 0) && GetLastError() == (DWORD)NTE_BAD_UID, "%s double CPReleaseContext rejected", dll_name);
+
+    FreeLibrary(mod);
+}
+
+typedef struct HSTRING__ *HSTRING_T;
+typedef void (WINAPI *GameUICompletionRoutine_T)(HRESULT returnCode, void *context);
+typedef void (WINAPI *PlayerPickerUICompletionRoutine_T)(HRESULT returnCode, void *context,
+                                                         const HSTRING_T *selectedXuids, size_t selectedXuidsCount);
+
+typedef struct {
+    int picker_calls;
+    HRESULT picker_hr;
+    size_t picker_count;
+    const HSTRING_T *picker_xuids;
+    int profile_calls;
+    HRESULT profile_hr;
+    HRESULT (WINAPI *show_profile)(HSTRING_T, GameUICompletionRoutine_T, void *);
+    int chain_remaining;
+} GamingUiTestCtx;
+
+static void WINAPI test_picker_cb(HRESULT hr, void *ctx, const HSTRING_T *xuids, size_t count)
+{
+    GamingUiTestCtx *c = (GamingUiTestCtx *)ctx;
+    c->picker_calls++;
+    c->picker_hr = hr;
+    c->picker_xuids = xuids;
+    c->picker_count = count;
+}
+
+static void WINAPI test_profile_cb(HRESULT hr, void *ctx)
+{
+    GamingUiTestCtx *c = (GamingUiTestCtx *)ctx;
+    c->profile_calls++;
+    c->profile_hr = hr;
+    if (c->chain_remaining > 0 && c->show_profile) {
+        c->chain_remaining--;
+        c->show_profile(NULL, test_profile_cb, c);
+    }
+}
+
+static void test_gamingtcui(void)
+{
+    static const char *const want_gtui[] = {
+        "CheckGamingPrivilegeSilently",
+        "ProcessPendingGameUI",
+        "ShowPlayerPickerUI",
+        "ShowProfileCardUI",
+    };
+    HMODULE mod = LoadLibraryA("gamingtcui.dll");
+    CHECK(mod != NULL, "gamingtcui.dll LoadLibraryA");
+    if (!mod) return;
+
+    check_eat_exact(mod, "gamingtcui.dll", want_gtui, 4);
+
+    typedef HRESULT (WINAPI *pProcessPendingGameUI_t)(BOOL);
+    typedef HRESULT (WINAPI *pShowPlayerPickerUI_t)(HSTRING_T, const HSTRING_T *, size_t, const HSTRING_T *, size_t,
+                                                    size_t, size_t, PlayerPickerUICompletionRoutine_T, void *);
+    typedef HRESULT (WINAPI *pShowProfileCardUI_t)(HSTRING_T, GameUICompletionRoutine_T, void *);
+    typedef HRESULT (WINAPI *pCheckGamingPrivilegeSilently_t)(UINT32, HSTRING_T, HSTRING_T, BOOL *);
+    typedef HRESULT (WINAPI *pWinCreateStr_t)(const WCHAR *, UINT32, HSTRING_T *);
+    typedef HRESULT (WINAPI *pWinDelStr_t)(HSTRING_T);
+
+    pProcessPendingGameUI_t pProcess = (pProcessPendingGameUI_t)GetProcAddress(mod, "ProcessPendingGameUI");
+    pShowPlayerPickerUI_t pPicker = (pShowPlayerPickerUI_t)GetProcAddress(mod, "ShowPlayerPickerUI");
+    pShowProfileCardUI_t pProfile = (pShowProfileCardUI_t)GetProcAddress(mod, "ShowProfileCardUI");
+    pCheckGamingPrivilegeSilently_t pCheckPriv = (pCheckGamingPrivilegeSilently_t)GetProcAddress(mod, "CheckGamingPrivilegeSilently");
+
+    HMODULE combase = LoadLibraryA("combase.dll");
+    pWinCreateStr_t pCreateStr = combase ? (pWinCreateStr_t)GetProcAddress(combase, "WindowsCreateString") : NULL;
+    pWinDelStr_t pDelStr = combase ? (pWinDelStr_t)GetProcAddress(combase, "WindowsDeleteString") : NULL;
+    CHECK(pCreateStr && pDelStr, "combase WindowsCreateString/WindowsDeleteString");
+
+    HSTRING_T hPrompt = NULL, hXuid1 = NULL, hXuid2 = NULL, hScope = NULL, hPolicy = NULL;
+    if (pCreateStr) {
+        pCreateStr(L"Pick players", 12, &hPrompt);
+        pCreateStr(L"2533274790395904", 16, &hXuid1);
+        pCreateStr(L"2533274790395905", 16, &hXuid2);
+        pCreateStr(L"Multiplayer", 11, &hScope);
+        pCreateStr(L"Default", 7, &hPolicy);
+    }
+
+    CHECK(pProcess(FALSE) == S_OK && pProcess(TRUE) == S_OK, "ProcessPendingGameUI empty queue S_OK");
+
+    /* ShowPlayerPickerUI invalid argument checks */
+    HSTRING_T xuids[2] = { hXuid1, hXuid2 };
+    GamingUiTestCtx ctx;
+    memset(&ctx, 0, sizeof ctx);
+    CHECK(pPicker(hPrompt, xuids, 2, NULL, 0, 3, 2, test_picker_cb, &ctx) == E_INVALIDARG,
+          "ShowPlayerPickerUI min>max rejected");
+    CHECK(pPicker(hPrompt, NULL, 2, NULL, 0, 0, 2, test_picker_cb, &ctx) == E_INVALIDARG,
+          "ShowPlayerPickerUI NULL xuids with count>0 rejected");
+    CHECK(pPicker(hPrompt, xuids, 2, NULL, 1, 0, 2, test_picker_cb, &ctx) == E_INVALIDARG,
+          "ShowPlayerPickerUI NULL preselectedXuids with count>0 rejected");
+    CHECK(pPicker(hPrompt, xuids, 1, NULL, 0, 2, 2, test_picker_cb, &ctx) == E_INVALIDARG,
+          "ShowPlayerPickerUI min>xuidCount rejected");
+    CHECK(ctx.picker_calls == 0, "invalid ShowPlayerPickerUI queued no callback");
+
+    /* Valid ShowPlayerPickerUI (NULL callback and real callback + ProcessPendingGameUI) */
+    CHECK(pPicker(hPrompt, xuids, 2, &hXuid1, 1, 0, 2, NULL, NULL) == S_OK,
+          "ShowPlayerPickerUI NULL completionRoutine S_OK");
+    CHECK(pPicker(hPrompt, xuids, 2, &hXuid1, 1, 0, 2, test_picker_cb, &ctx) == S_OK,
+          "ShowPlayerPickerUI valid S_OK");
+    CHECK(pProcess(TRUE) == S_OK, "ProcessPendingGameUI(TRUE) after picker S_OK");
+    CHECK(ctx.picker_calls == 1 && ctx.picker_hr == S_OK && ctx.picker_count == 0 && ctx.picker_xuids == NULL,
+          "ShowPlayerPickerUI callback invoked cleanly (calls=%d hr=%#lx count=%zu)",
+          ctx.picker_calls, (unsigned long)ctx.picker_hr, ctx.picker_count);
+
+    /* ShowProfileCardUI + re-entrant chaining inside ProcessPendingGameUI(TRUE) */
+    ctx.show_profile = pProfile;
+    ctx.chain_remaining = 1;
+    CHECK(pProfile(hXuid1, test_profile_cb, &ctx) == S_OK, "ShowProfileCardUI valid S_OK");
+    CHECK(pProcess(TRUE) == S_OK, "ProcessPendingGameUI(TRUE) after profile S_OK");
+    CHECK(ctx.profile_calls == 2 && ctx.profile_hr == S_OK,
+          "ShowProfileCardUI + re-entrant completion ran unlocked (calls=%d)", ctx.profile_calls);
+
+    /* CheckGamingPrivilegeSilently */
+    CHECK(pCheckPriv(254, hScope, hPolicy, NULL) == E_POINTER,
+          "CheckGamingPrivilegeSilently NULL hasPrivilege -> E_POINTER");
+    BOOL granted = TRUE;
+    CHECK(pCheckPriv(254, hScope, hPolicy, &granted) == S_OK && granted == FALSE,
+          "CheckGamingPrivilegeSilently returns S_OK and FALSE (no Xbox Live session)");
+
+    if (pDelStr) {
+        pDelStr(hPrompt); pDelStr(hXuid1); pDelStr(hXuid2); pDelStr(hScope); pDelStr(hPolicy);
+    }
+    if (combase) FreeLibrary(combase);
+    FreeLibrary(mod);
+}
+
 int main(void)
 {
     WCHAR tmp_base[MAX_PATH], tmp_dir[MAX_PATH], self_exe[MAX_PATH];
@@ -3072,6 +3492,9 @@ int main(void)
     test_cryptsp_capi();
     test_cdf(tmp_dir);
     test_cryptxml();
+    test_csp_dll("rsaenh.dll", PROV_RSA_AES);
+    test_csp_dll("rsabase.dll", PROV_RSA_FULL);
+    test_gamingtcui();
 
     RemoveDirectoryW(tmp_dir);
     printf(fails ? "WINTRUST_CRYPTNET FAILED (%d/%d)\n" : "WINTRUST_CRYPTNET OK (%d checks)\n", fails ? fails : checks, checks);
