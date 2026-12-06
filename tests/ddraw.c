@@ -48,6 +48,20 @@ static BOOL WINAPI enum_ex_cb(GUID *g, LPSTR desc, LPSTR name, LPVOID ctx, HMONI
     ok(!g && desc && name && !mon && ctx == (void *)0x5678, "DirectDrawEnumerateExA callback");
     return TRUE;
 }
+static int enum_w_calls, enum_w_prim, enum_w_sec, enum_w_stop_after;
+static BOOL WINAPI enum_ex_w_cb(GUID *g, LPWSTR desc, LPWSTR name, LPVOID ctx, HMONITOR mon)
+{
+    enum_w_calls++;
+    ok(desc && desc[0] && name && name[0] && ctx == (void *)0x9abc, "DirectDrawEnumerateExW callback");
+    if (!g) {
+        enum_w_prim++;
+        ok(!mon && !wcscmp(name, L"display"), "DirectDrawEnumerateExW primary");
+    } else {
+        enum_w_sec++;
+        ok(mon != NULL && !wcsncmp(name, L"\\\\.\\DISPLAY", 11), "DirectDrawEnumerateExW secondary");
+    }
+    return enum_w_stop_after && enum_w_calls >= enum_w_stop_after ? FALSE : TRUE;
+}
 
 static void test_create(void)
 {
@@ -60,13 +74,23 @@ static void test_create(void)
     ok(enum_calls == 1, "DirectDrawEnumerateExA: %d calls", enum_calls);
     hr_is(DirectDrawEnumerateExA(enum_ex_cb, NULL, 0x80), DDERR_INVALIDPARAMS);
     hr_is(DirectDrawEnumerateExA(NULL, NULL, 0), DDERR_INVALIDPARAMS);
-    /* the W versions never worked on Windows: a callback is checked (W only), then DDERR_UNSUPPORTED */
+    /* DirectDrawEnumerateW checks callback first, then returns DDERR_UNSUPPORTED */
     hr_is(DirectDrawEnumerateW(NULL, NULL), DDERR_INVALIDPARAMS);
     enum_calls = 0;
     hr_is(DirectDrawEnumerateW((LPDDENUMCALLBACKW)enum_cb, NULL), DDERR_UNSUPPORTED);
-    hr_is(DirectDrawEnumerateExW(NULL, NULL, 0), DDERR_UNSUPPORTED);
-    hr_is(DirectDrawEnumerateExW((LPDDENUMCALLBACKEXW)enum_ex_cb, NULL, 0xdeadbeef), DDERR_UNSUPPORTED);
-    ok(enum_calls == 0, "W enumeration called back %d times", enum_calls);
+    ok(enum_calls == 0, "DirectDrawEnumerateW called back %d times", enum_calls);
+    /* DirectDrawEnumerateExW: full UTF-16 display-adapter enumeration */
+    hr_is(DirectDrawEnumerateExW(NULL, NULL, 0), DDERR_INVALIDPARAMS);
+    hr_is(DirectDrawEnumerateExW(enum_ex_w_cb, (void *)0x9abc, 0x80), DDERR_INVALIDPARAMS);
+    enum_w_calls = enum_w_prim = enum_w_sec = enum_w_stop_after = 0;
+    hr_is(DirectDrawEnumerateExW(enum_ex_w_cb, (void *)0x9abc, 0), DD_OK);
+    ok(enum_w_calls == 1 && enum_w_prim == 1 && enum_w_sec == 0, "DirectDrawEnumerateExW(0): %d/%d/%d", enum_w_calls, enum_w_prim, enum_w_sec);
+    enum_w_calls = enum_w_prim = enum_w_sec = enum_w_stop_after = 0;
+    hr_is(DirectDrawEnumerateExW(enum_ex_w_cb, (void *)0x9abc, DDENUM_ATTACHEDSECONDARYDEVICES), DD_OK);
+    ok(enum_w_calls >= 2 && enum_w_prim == 1 && enum_w_sec >= 1, "DirectDrawEnumerateExW(SECONDARY): %d/%d/%d", enum_w_calls, enum_w_prim, enum_w_sec);
+    enum_w_calls = enum_w_prim = enum_w_sec = 0; enum_w_stop_after = 1;
+    hr_is(DirectDrawEnumerateExW(enum_ex_w_cb, (void *)0x9abc, DDENUM_ATTACHEDSECONDARYDEVICES), DD_OK);
+    ok(enum_w_calls == 1, "DirectDrawEnumerateExW early stop: %d", enum_w_calls);
 
     IDirectDraw *dd = (IDirectDraw *)0xdead;
     GUID bogus = { 1, 2, 3, { 4 } };

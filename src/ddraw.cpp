@@ -2843,14 +2843,14 @@ HRESULT WINAPI tt_DirectDrawCreateClipper(DWORD flags, void **out, void *outer)
     return DD_OK;
 }
 static char dd_desc_a[] = "Primary Display Driver", dd_name_a[] = "display";
+static const char16_t dd_desc_w[] = u"Primary Display Driver", dd_name_w[] = u"display";
 HRESULT WINAPI tt_DirectDrawEnumerateA(ENUMDDA cb, void *ctx)
 {
     if (!cb) return DDERR_INVALIDPARAMS;
     cb(nullptr, dd_desc_a, dd_name_a, ctx);
     return DD_OK;
 }
-/* Windows never implemented the W versions: DirectDrawEnumerateW checks its callback first,
- * DirectDrawEnumerateExW fails whatever it gets (Wine's tests on Windows) */
+/* DirectDrawEnumerateW is not implemented on Windows: checks callback first, then returns DDERR_UNSUPPORTED. */
 HRESULT WINAPI tt_DirectDrawEnumerateW(ENUMDDW cb, void *ctx)
 {
     (void)ctx;
@@ -2863,10 +2863,42 @@ HRESULT WINAPI tt_DirectDrawEnumerateExA(ENUMDDEXA cb, void *ctx, DWORD flags)
     cb(nullptr, dd_desc_a, dd_name_a, ctx, nullptr);
     return DD_OK;
 }
+static BOOL WINAPI ddraw_collect_monitors(HMONITOR hm, HDC, RECT *, LPARAM lp)
+{
+    auto *mons = reinterpret_cast<std::vector<HMONITOR> *>(lp);
+    if (mons->size() < 16) mons->push_back(hm);
+    return TRUE;
+}
 HRESULT WINAPI tt_DirectDrawEnumerateExW(ENUMDDEXW cb, void *ctx, DWORD flags)
 {
-    (void)cb; (void)ctx; (void)flags;
-    return DDERR_UNSUPPORTED;
+    if (!cb || (flags & ~enum_ex_flags)) return DDERR_INVALIDPARAMS;
+    WCHAR prim_desc[64], prim_name[16];
+    memcpy(prim_desc, dd_desc_w, sizeof dd_desc_w);
+    memcpy(prim_name, dd_name_w, sizeof dd_name_w);
+    BOOL cont = cb(nullptr, prim_desc, prim_name, ctx, nullptr);
+    if (cont && (flags & DDENUM_ATTACHEDSECONDARYDEVICES)) {
+        tt_display_adapter a = {};
+        tt_display_adapter_info(&a);
+        std::vector<HMONITOR> mons;
+        using enum_mon_fn = BOOL (WINAPI *)(HDC, const RECT *, BOOL (WINAPI *)(HMONITOR, HDC, RECT *, LPARAM), LPARAM);
+        if (auto em = (enum_mon_fn)tt_builtin_lookup("user32", "EnumDisplayMonitors"))
+            em(nullptr, nullptr, ddraw_collect_monitors, (LPARAM)&mons);
+        if (mons.empty()) mons.push_back((HMONITOR)(uintptr_t)0x6D000);
+        for (size_t i = 0; i < mons.size(); i++) {
+            GUID g = { 0xD7B71E3E, 0x4340, 0x11CF,
+                { 0xA0, 0x5B, 0x5E, 0x84, (BYTE)(a.ven >> 8), (BYTE)a.ven, (BYTE)(a.dev >> 8), (BYTE)((a.dev + i) & 0xFF) } };
+            WCHAR desc_w[128] = {}, name_w[32] = {};
+            const char *desc_src = a.name[0] ? a.name : dd_desc_a;
+            tt_utf8_to_utf16(desc_src, -1, desc_w, 127);
+            desc_w[127] = 0;
+            char dev_a[32];
+            snprintf(dev_a, sizeof dev_a, "\\\\.\\DISPLAY%u", (unsigned)(i + 1));
+            tt_utf8_to_utf16(dev_a, -1, name_w, 31);
+            name_w[31] = 0;
+            if (!cb(&g, desc_w, name_w, ctx, mons[i])) break;
+        }
+    }
+    return DD_OK;
 }
 /* the class objects for CLSID_DirectDraw(7) (an uninitialised object: Initialize first) and the clipper */
 namespace {

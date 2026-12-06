@@ -710,6 +710,8 @@ static LRESULT translate(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool to_uni
     }
     return call(m, wp, lp);
 }
+BOOL tt_user_get_beep(void);
+
 /* Windows' stacking order: topmost top-level windows above the others, then the z-order key */
 static inline bool z_above(const tt_window *a, const tt_window *b)
 {

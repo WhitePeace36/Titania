@@ -1809,6 +1809,94 @@ static void hhctrl_tests(void)
     FreeLibrary(hhh);
 }
 
+static void test_topic_432_stubs(void)
+{
+    HMODULE hwi = GetModuleHandleA("wininet.dll");
+    DWORD (WINAPI *pShowCerts)(HWND) = (DWORD (WINAPI *)(HWND))GetProcAddress(hwi, "ShowClientAuthCerts");
+    DWORD (WINAPI *pDelIE3)(HWND, HINSTANCE, LPSTR, int) = (DWORD (WINAPI *)(HWND, HINSTANCE, LPSTR, int))GetProcAddress(hwi, "DeleteIE3Cache");
+    DWORD (WINAPI *pRunOnce)(HWND, HINSTANCE, LPSTR, int) = (DWORD (WINAPI *)(HWND, HINSTANCE, LPSTR, int))GetProcAddress(hwi, "RunOnceUrlCache");
+    DWORD (WINAPI *pRegNotif)(HWND, UINT, DWORD, DWORD, DWORD, DWORD) = (DWORD (WINAPI *)(HWND, UINT, DWORD, DWORD, DWORD, DWORD))GetProcAddress(hwi, "RegisterUrlCacheNotification");
+    BOOL  (WINAPI *pDelWpad)(DWORD) = (BOOL (WINAPI *)(DWORD))GetProcAddress(hwi, "DeleteWpadCacheForNetworks");
+    CHECK(pShowCerts && pDelIE3 && pRunOnce && pRegNotif && pDelWpad, "wininet 5 exports present");
+    if (!pShowCerts || !pDelWpad) return;
+
+    CHECK(pShowCerts(NULL) == 0, "ShowClientAuthCerts(NULL)");
+    CHECK(pShowCerts((HWND)(ULONG_PTR)0xdeadbeef) == ERROR_INVALID_WINDOW_HANDLE, "ShowClientAuthCerts(bad hwnd)");
+
+    CHECK(pRegNotif(NULL, 0, 0, 0, 1, 0) == ERROR_INVALID_PARAMETER, "RegisterUrlCacheNotification reserved!=0");
+    CHECK(pRegNotif((HWND)(ULONG_PTR)0xdeadbeef, WM_APP + 1, 0, 1, 0, 0) == ERROR_INVALID_WINDOW_HANDLE, "RegisterUrlCacheNotification bad hwnd");
+
+    HWND hw = CreateWindowA("STATIC", "inet432", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    CHECK(hw != NULL, "cache notif hwnd");
+    if (hw) {
+        CHECK(pRegNotif(hw, 0, 0, 1, 0, 0) == ERROR_INVALID_PARAMETER, "RegisterUrlCacheNotification msg=0");
+        CHECK(pRegNotif(hw, WM_APP + 7, 0, 0xFFFFFFFFu, 0, 0) == 0, "RegisterUrlCacheNotification register");
+    }
+
+    SetLastError(0);
+    CHECK(!pDelWpad(0) && GetLastError() == ERROR_INVALID_PARAMETER, "DeleteWpadCacheForNetworks(0)");
+    SetLastError(0);
+    CHECK(!pDelWpad(0x80) && GetLastError() == ERROR_INVALID_PARAMETER, "DeleteWpadCacheForNetworks(0x80)");
+
+    char f1[MAX_PATH] = { 0 }, f2[MAX_PATH] = { 0 };
+    FILETIME ft0 = { 0, 0 };
+    if (CreateUrlCacheEntryA("http://wpad/wpad.dat", 4, "dat", f1, 0))
+        CommitUrlCacheEntryA("http://wpad/wpad.dat", f1, ft0, ft0, NORMAL_CACHE_ENTRY, NULL, 0, "dat", NULL);
+    if (CreateUrlCacheEntryA("http://keep432.invalid/item", 4, "txt", f2, 0))
+        CommitUrlCacheEntryA("http://keep432.invalid/item", f2, ft0, ft0, NORMAL_CACHE_ENTRY, NULL, 0, "txt", NULL);
+
+    CHECK(pDelWpad(1), "DeleteWpadCacheForNetworks(1)");
+    DWORD info_sz = 0;
+    CHECK(!GetUrlCacheEntryInfoA("http://wpad/wpad.dat", NULL, &info_sz) && GetLastError() == ERROR_FILE_NOT_FOUND, "wpad entry deleted");
+    info_sz = 0;
+    CHECK(!GetUrlCacheEntryInfoA("http://keep432.invalid/item", NULL, &info_sz) && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "non-wpad entry kept");
+
+    if (hw) {
+        MSG msg;
+        BOOL got_notif = PeekMessageW(&msg, hw, WM_APP + 7, WM_APP + 7, PM_REMOVE);
+        CHECK(got_notif, "RegisterUrlCacheNotification received post");
+        CHECK(pRegNotif(hw, WM_APP + 7, 0, 0, 0, 0) == 0, "RegisterUrlCacheNotification unregister");
+        DestroyWindow(hw);
+    }
+
+    CHECK(pDelIE3(NULL, NULL, NULL, 0) == 0, "DeleteIE3Cache");
+    info_sz = 0;
+    CHECK(!GetUrlCacheEntryInfoA("http://keep432.invalid/item", NULL, &info_sz) && GetLastError() == ERROR_FILE_NOT_FOUND, "DeleteIE3Cache purged normal entry");
+    CHECK(pRunOnce(NULL, NULL, NULL, 0) == 0, "RunOnceUrlCache");
+
+    HMODULE hmsw = LoadLibraryA("mswsock.dll");
+    CHECK(hmsw != NULL, "LoadLibrary mswsock");
+    if (hmsw) {
+        DWORD (WINAPI *pMig)(DWORD *, DWORD, DWORD) = (DWORD (WINAPI *)(DWORD *, DWORD, DWORD))GetProcAddress(hmsw, "MigrateWinsockConfiguration");
+        void  (WINAPI *pSvc)(DWORD, LPWSTR *) = (void (WINAPI *)(DWORD, LPWSTR *))GetProcAddress(hmsw, "ServiceMain");
+        CHECK(pMig && pSvc, "mswsock exports present");
+        if (pMig) {
+            DWORD ctx = 0x12345678u;
+            CHECK(pMig(&ctx, 0, 0) == 0 && ctx == 0, "MigrateWinsockConfiguration valid ptr");
+            CHECK(pMig(NULL, 0, 0) == 0, "MigrateWinsockConfiguration NULL 0,0");
+            CHECK(pMig(NULL, 1, 0) == ERROR_INVALID_PARAMETER, "MigrateWinsockConfiguration NULL r1!=0");
+        }
+        if (pSvc) {
+            LPWSTR argv[1] = { (LPWSTR)L"WsdService" };
+            pSvc(0, NULL);
+            pSvc(1, argv);
+        }
+        FreeLibrary(hmsw);
+    }
+    HMODULE hdhcp = LoadLibraryA("dhcpcsvc.dll");
+    CHECK(hdhcp != NULL, "LoadLibrary dhcpcsvc");
+    if (hdhcp) {
+        void (WINAPI *pSvc)(DWORD, LPWSTR *) = (void (WINAPI *)(DWORD, LPWSTR *))GetProcAddress(hdhcp, "ServiceMain");
+        CHECK(pSvc != NULL, "dhcpcsvc ServiceMain present");
+        if (pSvc) {
+            LPWSTR argv[1] = { (LPWSTR)L"Dhcp" };
+            pSvc(0, NULL);
+            pSvc(1, argv);
+        }
+        FreeLibrary(hdhcp);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) { printf("usage: wininet PORT\n"); return 2; }
@@ -1827,6 +1915,7 @@ int main(int argc, char **argv)
     gopher_tests(s);
     jsproxy_tests();
     hhctrl_tests();
+    test_topic_432_stubs();
     InternetCloseHandle(s);
     async_tests();
     crack_tests();

@@ -27,7 +27,7 @@ static __attribute__((noinline)) void raise(DWORD code)
     ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_builtin_lookup("kernel32", "RaiseException"))(code, 0, 0, nullptr);
 }
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
-DWORD ctx_of(const ULONG *flags) { return flags ? (*flags & 0xFFFF) : 0; }
+DWORD ctx_of(const ULONG *flags) { return (flags && tt_mem_readable(flags, sizeof(ULONG))) ? (*flags & 0xFFFF) : 0; }
 ULONG align_len_checked(ULONG n, ULONG a, DWORD *err)
 {
     if (*err) return n;
@@ -838,11 +838,14 @@ typedef int (WINAPI *cfname_t)(UINT, WCHAR *, int);
 typedef UINT (WINAPI *cfreg_t)(const WCHAR *);
 extern "C" WINAPI ULONG tt_CLIPFORMAT_UserSize(ULONG *flags, ULONG start, WORD *cf)
 {
+    if (!cf || !tt_mem_readable(cf, sizeof(WORD))) { raise(RPC_X_NULL_REF_POINTER); return start; }
+    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return start; }
     DWORD err = 0;
     ULONG size = add_len_checked(align_len_checked(start, 3, &err), 8, &err);
-    if (!err && *cf >= 0xC000 && ctx_of(flags) == MSHCTX_DIFFERENTMACHINE) {
+    WORD fmt = *cf;
+    if (!err && fmt >= 0xC000 && ctx_of(flags) == MSHCTX_DIFFERENTMACHINE) {
         WCHAR name[256];
-        int n = api<cfname_t>("user32", "GetClipboardFormatNameW")(*cf, name, 255);
+        int n = api<cfname_t>("user32", "GetClipboardFormatNameW")(fmt, name, 255);
         if (!n) err = DV_E_CLIPFORMAT_;
         else size = add_len_checked(size, 12ull + (uint64_t)(n + 1) * 2ull, &err);
     }
@@ -851,21 +854,27 @@ extern "C" WINAPI ULONG tt_CLIPFORMAT_UserSize(ULONG *flags, ULONG start, WORD *
 }
 extern "C" WINAPI unsigned char *tt_CLIPFORMAT_UserMarshal(ULONG *flags, unsigned char *buf, WORD *cf)
 {
+    if (!cf || !tt_mem_readable(cf, sizeof(WORD)) || !buf) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
     buf = align_ptr(buf, 3);
-    if (*cf >= 0xC000 && ctx_of(flags) == MSHCTX_DIFFERENTMACHINE) {
+    WORD fmt = *cf;
+    if (fmt >= 0xC000 && ctx_of(flags) == MSHCTX_DIFFERENTMACHINE) {
         WCHAR name[256];
-        int n = api<cfname_t>("user32", "GetClipboardFormatNameW")(*cf, name, 255);
+        int n = api<cfname_t>("user32", "GetClipboardFormatNameW")(fmt, name, 255);
         if (!n) { raise(DV_E_CLIPFORMAT_); return buf; }
+        size_t need = 20u + (size_t)(n + 1) * 2u;
+        if (!tt_mem_writable(buf, need)) { raise(RPC_X_BAD_STUB_DATA); return buf; }
         put<DWORD>(buf, WDT_REMOTE_CALL);
-        put<DWORD>(buf, *cf);   /* the name's referent ID */
+        put<DWORD>(buf, fmt);   /* the name's referent ID */
         put<DWORD>(buf, (DWORD)n + 1);
         put<DWORD>(buf, 0);
         put<DWORD>(buf, (DWORD)n + 1);
         memcpy(buf, name, (size_t)(n + 1) * 2);
         return buf + (n + 1) * 2;
     }
+    if (!tt_mem_writable(buf, 8)) { raise(RPC_X_BAD_STUB_DATA); return buf; }
     put<DWORD>(buf, WDT_INPROC_CALL);
-    put<DWORD>(buf, *cf);
+    put<DWORD>(buf, fmt);
     return buf;
 }
 static void clipformat_unmarshal_w(Wire &w, WORD *cf)
@@ -897,12 +906,26 @@ static void clipformat_unmarshal_w(Wire &w, WORD *cf)
 }
 extern "C" WINAPI unsigned char *tt_CLIPFORMAT_UserUnmarshal(ULONG *flags, unsigned char *buf, WORD *cf)
 {
+    if (!cf || !tt_mem_writable(cf, sizeof(WORD))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
     Wire w = make_wire(flags, buf);
     clipformat_unmarshal_w(w, cf);
     if (w.err) raise(w.err);
     return w.p;
 }
-extern "C" WINAPI void tt_CLIPFORMAT_UserFree(ULONG *flags, WORD *cf) { (void)flags; (void)cf; }
+extern "C" WINAPI void tt_CLIPFORMAT_UserFree(ULONG *flags, WORD *cf)
+{
+    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return; }
+    if (!cf) return;
+    if (!tt_mem_readable(cf, sizeof(WORD))) { raise(RPC_X_NULL_REF_POINTER); return; }
+    /* Clipboard formats (both predefined and registered via RegisterClipboardFormatW) are
+     * session-owned 16-bit atoms with no user-side allocation to release. */
+    WORD fmt = 0;
+    memcpy(&fmt, cf, sizeof fmt);
+    DWORD ctx = ctx_of(flags);
+    (void)fmt;
+    (void)ctx;
+}
 
 /* ---- HGLOBAL: the handle in-process, the contents otherwise ---- */
 typedef SIZE_T (WINAPI *gsize_t)(HANDLE);

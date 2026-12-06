@@ -128,6 +128,7 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp
         return 0;
     }
     case WM_CLOSE: tt_DestroyWindow(h); return 0;
+    case 0x0011 /* WM_QUERYENDSESSION */: return TRUE;
     case WM_PAINT: {   /* validate (and erase) like BeginPaint/EndPaint */
         struct { HDC hdc; BOOL fErase; RECT rc; BOOL r1, r2; BYTE res[32]; } ps;
         typedef HDC (WINAPI *bp_t)(HWND, void *); typedef BOOL (WINAPI *ep_t)(HWND, const void *);

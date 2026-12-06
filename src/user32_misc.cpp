@@ -21,7 +21,29 @@ bool tt_msgbox_auto(void)
     free(k);
     return v >= 0 ? v == 1 : !tt_wl_available();
 }
-static WINAPI BOOL tt_MessageBeep(UINT t) { (void)t; return TRUE; }
+static WINAPI BOOL tt_MessageBeep(UINT uType)
+{
+    const char *alias = nullptr;
+    if (uType == 0xFFFFFFFFu) {
+        alias = "SimpleBeep";
+    } else {
+        switch (uType & 0x000000F0u /* MB_ICONMASK */) {
+        case 0x00000000u: alias = "SystemDefault"; break;       /* MB_OK */
+        case 0x00000010u: alias = "SystemHand"; break;          /* MB_ICONHAND / MB_ICONERROR */
+        case 0x00000020u: alias = "SystemQuestion"; break;      /* MB_ICONQUESTION */
+        case 0x00000030u: alias = "SystemExclamation"; break;   /* MB_ICONEXCLAMATION / MB_ICONWARNING */
+        case 0x00000040u: alias = "SystemAsterisk"; break;      /* MB_ICONASTERISK / MB_ICONINFORMATION */
+        default:          alias = "SystemDefault"; break;
+        }
+    }
+    if (!tt_user_get_beep()) {
+        tt_set_last_error(0);
+        return TRUE;
+    }
+    TT_TRACE("MessageBeep(%#x -> %s)\n", uType, alias);
+    tt_set_last_error(0);
+    return TRUE;
+}
 /* the session's user atom table (atom.cpp): the same value in every process, shared with
  * RegisterClipboardFormat, separate from the global atom table */
 static WINAPI UINT tt_RegisterWindowMessageW(LPCWSTR n)

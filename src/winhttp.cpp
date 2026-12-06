@@ -58,6 +58,13 @@ enum { K_SESSION = 1, K_CONNECT = 2, K_REQUEST = 3, K_RESOLVER = 4, K_SOCKET = 5
 
 struct whandle;
 void unref(whandle *h);
+struct resolved_proxy_entry {
+    bool is_proxy = false, is_bypass = false;
+    int scheme = 0;
+    std::string host;
+    WORD port = 0;
+};
+
 struct whandle {
     uint32_t magic = MAGIC; int kind = 0;
     void *self = nullptr;
@@ -67,10 +74,15 @@ struct whandle {
     bool async = false, closed = false, closing_worker = false;
     status_cb cb = nullptr; DWORD mask = 0; DWORD_PTR ctx = 0;
     long connect_ms = 60000, recv_ms = 30000; DWORD sec_flags = 0, decompress = 0, redirect_policy = 1, disabled = 0;
+    DWORD secure_protocols = 0x0800u | 0x2000u;           /* TLS 1.2 | TLS 1.3 default */
     std::string agent, proxy, bypass; DWORD access = 0;   /* session */
     bool auto_proxy = false;
     uint32_t autoproxy_gen = 0;
     tt_http_share *share = nullptr;
+    bool proxy_resolved = false;                          /* resolver */
+    DWORD proxy_resolve_err = 0;
+    DWORD proxy_affinity = 0;
+    std::vector<resolved_proxy_entry> proxy_entries;
     std::string host; WORD port = 0;                      /* connect */
     std::string verb, url; bool secure = false;           /* request */
     std::string user, pass;
@@ -148,6 +160,7 @@ href create(int kind, whandle *parent)
         h->async = parent->async; h->cb = parent->cb; h->mask = parent->mask; h->ctx = parent->ctx;
         h->connect_ms = parent->connect_ms; h->recv_ms = parent->recv_ms; h->sec_flags = parent->sec_flags;
         h->decompress = parent->decompress; h->redirect_policy = parent->redirect_policy; h->disabled = parent->disabled;
+        h->secure_protocols = parent->secure_protocols;
     }
     return href(ref(h));   /* caller ref keeps h alive while publishing and firing HANDLE_CREATED */
 }
@@ -327,6 +340,7 @@ static WINAPI BOOL tt_WinHttpGetDefaultProxyConfiguration(PROXY_INFO *p)
     p->lpszProxyBypass = list.empty() || b.empty() ? nullptr : wdup(b);
     return TRUE;
 }
+static void sync_default_proxy_settings(DWORD flags, const std::string &proxy, const std::string &bypass);
 static WINAPI BOOL tt_WinHttpSetDefaultProxyConfiguration(PROXY_INFO *p)
 {
     if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -341,6 +355,7 @@ static WINAPI BOOL tt_WinHttpSetDefaultProxyConfiguration(PROXY_INFO *p)
     } else if (p->dwAccessType != 1 /* NO_PROXY */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     LONG err = 0;
     if (!write_default_proxy(flags, proxy, bypass, &err)) { tt_set_last_error((DWORD)err); return FALSE; }
+    sync_default_proxy_settings(flags, proxy, bypass);
     return TRUE;
 }
 /* WPAD: shortcut: neither the DHCP option 252 nor a wpad.<domain> lookup is tried; upgrade when a game's network needs PAC */
@@ -366,34 +381,483 @@ static WINAPI DWORD tt_WinHttpCreateProxyResolver(void *session, void **out)
     *out = publish(h.get());
     return 0;
 }
-static WINAPI DWORD tt_WinHttpGetProxyForUrlEx(void *resolver, const WCHAR *url, void *opts, DWORD_PTR ctx)
-{
-    (void)url; (void)opts; (void)ctx;
-    href w = get(resolver);
-    if (!w || w->kind != K_RESOLVER) return ERROR_WINHTTP_INCORRECT_HANDLE_TYPE;
-    return ERROR_WINHTTP_AUTODETECTION_FAILED;   /* synchronously: no PAC script to evaluate */
-}
 struct PROXY_RESULT_ENTRY { BOOL fProxy, fBypass; int ProxyScheme; WCHAR *pwszProxy; WORD ProxyPort; };
 struct PROXY_RESULT { DWORD cEntries; PROXY_RESULT_ENTRY *pEntries; };
-/* the result of a completed WinHttpGetProxyForUrlEx; it fails before completing (no PAC script), so a resolver
- * never holds one: the state Windows reports before the completion */
+struct PROXY_RESULT_EX {
+    DWORD cEntries;
+    PROXY_RESULT_ENTRY *pEntries;
+    HANDLE hProxyDetectionHandle;
+    DWORD dwProxyInterfaceAffinity;
+};
+struct PROXY_NETWORKING_KEY { BYTE pbBuffer[128]; };
+struct PROXY_SETTINGS_FT { DWORD dwLowDateTime, dwHighDateTime; };
+struct PROXY_SETTINGS {
+    DWORD dwStructSize;
+    DWORD dwFlags;
+    DWORD dwCurrentSettingsVersion;
+    WCHAR *pwszConnectionName;
+    WCHAR *pwszProxy;
+    WCHAR *pwszProxyBypass;
+    WCHAR *pwszAutoconfigUrl;
+    WCHAR *pwszAutoconfigSecondaryUrl;
+    DWORD dwAutoDiscoveryFlags;
+    WCHAR *pwszLastKnownGoodAutoConfigUrl;
+    DWORD dwAutoconfigReloadDelayMins;
+    PROXY_SETTINGS_FT ftLastKnownDetectTime;
+    DWORD dwDetectedInterfaceIpCount;
+    DWORD *pdwDetectedInterfaceIp;
+    DWORD cNetworkKeys;
+    PROXY_NETWORKING_KEY *pNetworkKeys;
+};
+struct AUTOPROXY_OPTIONS {
+    DWORD dwFlags;
+    DWORD dwAutoDetectFlags;
+    const WCHAR *lpszAutoConfigUrl;
+    void *lpvReserved;
+    DWORD dwReserved;
+    BOOL fAutoLogonIfChallenged;
+};
+static_assert(sizeof(PROXY_RESULT_ENTRY) == (TT_64 ? 32 : 20), "WINHTTP_PROXY_RESULT_ENTRY ABI");
+static_assert(sizeof(PROXY_RESULT) == (TT_64 ? 16 : 8), "WINHTTP_PROXY_RESULT ABI");
+static_assert(sizeof(PROXY_RESULT_EX) == (TT_64 ? 32 : 16), "WINHTTP_PROXY_RESULT_EX ABI");
+static_assert(sizeof(PROXY_SETTINGS) == (TT_64 ? 112 : 68), "WINHTTP_PROXY_SETTINGS ABI");
+static_assert(sizeof(AUTOPROXY_OPTIONS) == (TT_64 ? 32 : 24), "WINHTTP_AUTOPROXY_OPTIONS ABI");
+
+namespace {
+struct saved_proxy_settings {
+    DWORD flags = 1 /* PROXY_TYPE_DIRECT */;
+    DWORD version = 1;
+    std::string conn_name, proxy, bypass, pac_url, pac_url2, lkg_pac_url;
+    DWORD autodiscover_flags = 0, reload_delay_mins = 0;
+    PROXY_SETTINGS_FT last_detect = {};
+    std::vector<DWORD> detected_ips;
+    std::vector<PROXY_NETWORKING_KEY> net_keys;
+};
+pthread_mutex_t g_proxy_settings_mu = PTHREAD_MUTEX_INITIALIZER;
+DWORD g_proxy_settings_version = 1;
+std::unordered_map<std::string, saved_proxy_settings> *g_proxy_settings_map = nullptr;
+} // namespace
+
+static void sync_default_proxy_settings(DWORD flags, const std::string &proxy, const std::string &bypass)
+{
+    pthread_mutex_lock(&g_proxy_settings_mu);
+    if (g_proxy_settings_map) {
+        auto &st = (*g_proxy_settings_map)[""];
+        st.flags = flags;
+        st.proxy = proxy;
+        st.bypass = bypass;
+        st.version = ++g_proxy_settings_version;
+    } else {
+        ++g_proxy_settings_version;
+    }
+    pthread_mutex_unlock(&g_proxy_settings_mu);
+}
+
+namespace {
+
+bool safe_wstr_u8(const WCHAR *w, std::string &out, size_t max_chars = 4096)
+{
+    if (!w) { out.clear(); return true; }
+    size_t n = 0;
+    if (!tt_safe_wcsnlen(w, max_chars, &n) || n >= max_chars) return false;
+    out = u8(w, (int)n);
+    return true;
+}
+
+bool host_matches_bypass(const std::string &host, const std::string &bypass_list)
+{
+    if (bypass_list.empty() || host.empty()) return false;
+    auto lower = [](std::string s) { for (char &c : s) if (c >= 'A' && c <= 'Z') c += 32; return s; };
+    std::string lh = lower(host);
+    size_t a = 0;
+    while (a <= bypass_list.size()) {
+        size_t e = bypass_list.find_first_of(";,", a);
+        if (e == std::string::npos) e = bypass_list.size();
+        std::string tok = bypass_list.substr(a, e - a);
+        while (!tok.empty() && tok.front() == ' ') tok.erase(tok.begin());
+        while (!tok.empty() && tok.back() == ' ') tok.pop_back();
+        tok = lower(tok);
+        if (tok == "<local>" && lh.find('.') == std::string::npos) return true;
+        if (tok == "*" || tok == lh) return true;
+        if (!tok.empty() && tok[0] == '*' && lh.size() >= tok.size() - 1 &&
+            lh.compare(lh.size() - (tok.size() - 1), tok.size() - 1, tok.c_str() + 1) == 0) return true;
+        if (!tok.empty() && tok[0] == '.' && lh.size() >= tok.size() &&
+            lh.compare(lh.size() - tok.size(), tok.size(), tok) == 0) return true;
+        if (e == bypass_list.size()) break;
+        a = e + 1;
+    }
+    return false;
+}
+
+bool parse_proxy_spec(const std::string &list, bool secure, std::string &out_host, WORD &out_port, int &out_scheme)
+{
+    if (list.empty()) return false;
+    std::string pick;
+    size_t a = 0;
+    while (a <= list.size()) {
+        size_t e = list.find_first_of("; ", a);
+        if (e == std::string::npos) e = list.size();
+        std::string item = list.substr(a, e - a);
+        if (!item.empty()) {
+            size_t eq = item.find('=');
+            if (eq == std::string::npos) { if (pick.empty()) pick = item; }
+            else if (item.compare(0, eq, secure ? "https" : "http") == 0) pick = item.substr(eq + 1);
+        }
+        if (e == list.size()) break;
+        a = e + 1;
+    }
+    if (pick.empty()) return false;
+    out_scheme = 1; /* INTERNET_SCHEME_HTTP */
+    size_t sp = pick.find("://");
+    if (sp != std::string::npos) {
+        if (pick.compare(0, sp, "https") == 0) out_scheme = 2;
+        pick = pick.substr(sp + 3);
+    }
+    size_t sl = pick.find('/');
+    if (sl != std::string::npos) pick.resize(sl);
+    out_port = (out_scheme == 2) ? 443 : 80;
+    size_t col = pick.rfind(':');
+    if (col != std::string::npos && pick.find(']') == std::string::npos) {
+        unsigned long pv = strtoul(pick.c_str() + col + 1, nullptr, 10);
+        if (pv > 0 && pv <= 65535) out_port = (WORD)pv;
+        pick.resize(col);
+    }
+    if (pick.empty()) return false;
+    out_host = std::move(pick);
+    return true;
+}
+
+std::vector<resolved_proxy_entry> resolve_entries_for_url(whandle *resolver, const std::string &url_u8)
+{
+    bool secure = (url_u8.size() >= 8 && strncasecmp(url_u8.c_str(), "https://", 8) == 0);
+    std::string target_host;
+    size_t sp = url_u8.find("://");
+    if (sp != std::string::npos) {
+        size_t hs = sp + 3;
+        size_t he = url_u8.find_first_of(":/?#", hs);
+        target_host = url_u8.substr(hs, he == std::string::npos ? std::string::npos : he - hs);
+    }
+    std::string plist, bypass;
+    bool explicit_direct = false;
+    whandle *s = session_of(resolver);
+    if (s) {
+        pthread_mutex_lock(&s->mu);
+        if (s->access == 1 /* NO_PROXY */) explicit_direct = true;
+        else if (s->access == 3 /* NAMED_PROXY */) { plist = s->proxy; bypass = s->bypass; }
+        pthread_mutex_unlock(&s->mu);
+    }
+    if (!explicit_direct && plist.empty()) {
+        pthread_mutex_lock(&g_proxy_settings_mu);
+        if (g_proxy_settings_map) {
+            auto it = g_proxy_settings_map->find("");
+            if (it != g_proxy_settings_map->end()) {
+                if (it->second.flags & 2 /* PROXY_TYPE_PROXY */) {
+                    plist = it->second.proxy;
+                    bypass = it->second.bypass;
+                } else if (it->second.flags & 1 /* PROXY_TYPE_DIRECT */) {
+                    explicit_direct = true;
+                }
+            }
+        }
+        pthread_mutex_unlock(&g_proxy_settings_mu);
+    }
+    if (!explicit_direct && plist.empty()) {
+        stored_proxy st = read_default_proxy();
+        if (st.found && !st.direct) { plist = st.proxy; bypass = st.bypass; }
+        else if (!st.found) { plist = env_proxy_list(); bypass = env_bypass(); }
+    }
+    std::vector<resolved_proxy_entry> out;
+    std::string ph; WORD pp = 80; int ps = 1;
+    if (!plist.empty() && !host_matches_bypass(target_host, bypass) && parse_proxy_spec(plist, secure, ph, pp, ps)) {
+        out.push_back({ true, false, ps, ph, pp });
+    } else {
+        out.push_back({ false, host_matches_bypass(target_host, bypass), 0, "", 0 });
+    }
+    return out;
+}
+
+DWORD start_proxy_resolve(void *resolver, const WCHAR *url, AUTOPROXY_OPTIONS *opts,
+                          DWORD sel_len, const BYTE *sel, DWORD_PTR ctx)
+{
+    href w = get(resolver);
+    if (!w) return ERROR_INVALID_HANDLE;
+    if (w->kind != K_RESOLVER) return ERROR_WINHTTP_INCORRECT_HANDLE_TYPE;
+    if (!url || !opts || !tt_mem_readable(opts, sizeof *opts)) return ERROR_INVALID_PARAMETER;
+    if (sel_len && (!sel || !tt_mem_readable(sel, sel_len))) return ERROR_INVALID_PARAMETER;
+    std::string url_u8;
+    if (!safe_wstr_u8(url, url_u8, 8192) || url_u8.empty()) return ERROR_INVALID_PARAMETER;
+    if (url_u8.find("://") == std::string::npos) return ERROR_WINHTTP(5) /* UNRECOGNIZED_SCHEME / INVALID_URL */;
+    AUTOPROXY_OPTIONS ov = *opts;
+    if ((ov.dwFlags & 0x2u /* WINHTTP_AUTOPROXY_CONFIG_URL */)) {
+        std::string pac;
+        if (!ov.lpszAutoConfigUrl || !safe_wstr_u8(ov.lpszAutoConfigUrl, pac, 4096) || pac.empty())
+            return ERROR_INVALID_PARAMETER;
+    }
+    whandle *raw = w.get();
+    ref(raw);
+    bool posted = post_job(raw, [raw, url_u8, ctx]() {
+        if (!__atomic_load_n(&raw->closed, __ATOMIC_ACQUIRE)) {
+            auto entries = resolve_entries_for_url(raw, url_u8);
+            status_cb cb = nullptr;
+            DWORD mask = 0;
+            void *self = raw->self;
+            pthread_mutex_lock(&raw->mu);
+            raw->proxy_entries = std::move(entries);
+            raw->proxy_resolve_err = 0;
+            raw->proxy_resolved = true;
+            cb = raw->cb;
+            mask = raw->mask;
+            pthread_mutex_unlock(&raw->mu);
+            if (cb && (mask & 0x01000000u /* WINHTTP_CALLBACK_STATUS_GETPROXYFORURL_COMPLETE */))
+                cb(self, ctx, 0x01000000u, nullptr, 0);
+        }
+        unref(raw);
+    });
+    if (!posted) { unref(raw); return ERROR_WINHTTP_INCORRECT_HANDLE_STATE; }
+    return 997 /* ERROR_IO_PENDING */;
+}
+
+DWORD fill_proxy_entries(whandle *w, DWORD *out_count, PROXY_RESULT_ENTRY **out_entries)
+{
+    std::vector<resolved_proxy_entry> snap;
+    pthread_mutex_lock(&w->mu);
+    if (!w->proxy_resolved) { pthread_mutex_unlock(&w->mu); return ERROR_WINHTTP_INCORRECT_HANDLE_STATE; }
+    if (w->proxy_resolve_err) { DWORD e = w->proxy_resolve_err; pthread_mutex_unlock(&w->mu); return e; }
+    snap = w->proxy_entries;
+    pthread_mutex_unlock(&w->mu);
+
+    *out_count = 0;
+    *out_entries = nullptr;
+    if (snap.empty()) return 0;
+    auto *arr = (PROXY_RESULT_ENTRY *)tt_local_alloc(snap.size() * sizeof(PROXY_RESULT_ENTRY), true);
+    if (!arr) return ERROR_NOT_ENOUGH_MEMORY;
+    for (size_t i = 0; i < snap.size(); i++) {
+        arr[i].fProxy = snap[i].is_proxy ? TRUE : FALSE;
+        arr[i].fBypass = snap[i].is_bypass ? TRUE : FALSE;
+        arr[i].ProxyScheme = snap[i].scheme;
+        arr[i].pwszProxy = snap[i].host.empty() ? nullptr : wdup(snap[i].host);
+        arr[i].ProxyPort = snap[i].port;
+    }
+    *out_count = (DWORD)snap.size();
+    *out_entries = arr;
+    return 0;
+}
+} // namespace
+
+static WINAPI DWORD tt_WinHttpGetProxyForUrlEx(void *resolver, const WCHAR *url, AUTOPROXY_OPTIONS *opts, DWORD_PTR ctx)
+{
+    return start_proxy_resolve(resolver, url, opts, 0, nullptr, ctx);
+}
+static WINAPI DWORD tt_WinHttpGetProxyForUrlEx2(void *resolver, const WCHAR *url, AUTOPROXY_OPTIONS *opts,
+                                                DWORD sel_len, BYTE *sel, DWORD_PTR ctx)
+{
+    return start_proxy_resolve(resolver, url, opts, sel_len, sel, ctx);
+}
 static WINAPI DWORD tt_WinHttpGetProxyResult(void *resolver, PROXY_RESULT *result)
 {
     href w = get(resolver);
     if (!w) return 6;   /* ERROR_INVALID_HANDLE */
     if (w->kind != K_RESOLVER) return ERROR_WINHTTP_INCORRECT_HANDLE_TYPE;
-    if (!result) return ERROR_INVALID_PARAMETER;
-    return ERROR_WINHTTP_INCORRECT_HANDLE_STATE;
+    if (!result || !tt_mem_writable(result, sizeof *result)) return ERROR_INVALID_PARAMETER;
+    return fill_proxy_entries(w.get(), &result->cEntries, &result->pEntries);
+}
+static WINAPI DWORD tt_WinHttpGetProxyResultEx(void *resolver, PROXY_RESULT_EX *result)
+{
+    href w = get(resolver);
+    if (!w) return 6;   /* ERROR_INVALID_HANDLE */
+    if (w->kind != K_RESOLVER) return ERROR_WINHTTP_INCORRECT_HANDLE_TYPE;
+    if (!result || !tt_mem_writable(result, sizeof *result)) return ERROR_INVALID_PARAMETER;
+    result->hProxyDetectionHandle = nullptr;
+    result->dwProxyInterfaceAffinity = 0;
+    DWORD err = fill_proxy_entries(w.get(), &result->cEntries, &result->pEntries);
+    if (!err) {
+        pthread_mutex_lock(&w->mu);
+        result->dwProxyInterfaceAffinity = w->proxy_affinity;
+        pthread_mutex_unlock(&w->mu);
+    }
+    return err;
 }
 static WINAPI void tt_WinHttpFreeProxyResult(PROXY_RESULT *result)
 {
-    if (!result) return;
+    if (!result || !tt_mem_writable(result, sizeof *result)) return;
     typedef void *(WINAPI *local_free_t)(void *);
     local_free_t lf = (local_free_t)tt_builtin_lookup("kernel32", "LocalFree");   /* wdup's allocator */
     if (!lf) return;
     for (DWORD i = 0; result->pEntries && i < result->cEntries; i++) lf(result->pEntries[i].pwszProxy);
     lf(result->pEntries);
     result->cEntries = 0; result->pEntries = nullptr;
+}
+static WINAPI void tt_WinHttpFreeProxyResultEx(PROXY_RESULT_EX *result)
+{
+    if (!result || !tt_mem_writable(result, sizeof *result)) return;
+    typedef void *(WINAPI *local_free_t)(void *);
+    local_free_t lf = (local_free_t)tt_builtin_lookup("kernel32", "LocalFree");
+    if (!lf) return;
+    for (DWORD i = 0; result->pEntries && i < result->cEntries; i++) lf(result->pEntries[i].pwszProxy);
+    lf(result->pEntries);
+    result->cEntries = 0;
+    result->pEntries = nullptr;
+    result->hProxyDetectionHandle = nullptr;
+    result->dwProxyInterfaceAffinity = 0;
+}
+static WINAPI DWORD tt_WinHttpGetProxySettingsVersion(void *session, DWORD *version)
+{
+    href s = get(session);
+    if (!s) return ERROR_INVALID_HANDLE;
+    if (s->kind != K_SESSION) return ERROR_WINHTTP_INCORRECT_HANDLE_TYPE;
+    if (!version || !tt_mem_writable(version, sizeof *version)) return ERROR_INVALID_PARAMETER;
+    pthread_mutex_lock(&g_proxy_settings_mu);
+    *version = g_proxy_settings_version;
+    pthread_mutex_unlock(&g_proxy_settings_mu);
+    return 0;
+}
+static WINAPI void tt_WinHttpFreeProxySettings(PROXY_SETTINGS *settings)
+{
+    if (!settings || !tt_mem_writable(settings, sizeof *settings)) return;
+    typedef void *(WINAPI *local_free_t)(void *);
+    local_free_t lf = (local_free_t)tt_builtin_lookup("kernel32", "LocalFree");
+    if (lf) {
+        if (settings->pwszConnectionName) lf(settings->pwszConnectionName);
+        if (settings->pwszProxy) lf(settings->pwszProxy);
+        if (settings->pwszProxyBypass) lf(settings->pwszProxyBypass);
+        if (settings->pwszAutoconfigUrl) lf(settings->pwszAutoconfigUrl);
+        if (settings->pwszAutoconfigSecondaryUrl) lf(settings->pwszAutoconfigSecondaryUrl);
+        if (settings->pwszLastKnownGoodAutoConfigUrl) lf(settings->pwszLastKnownGoodAutoConfigUrl);
+        if (settings->pdwDetectedInterfaceIp) lf(settings->pdwDetectedInterfaceIp);
+        if (settings->pNetworkKeys) lf(settings->pNetworkKeys);
+    }
+    memset(settings, 0, sizeof *settings);
+}
+static WINAPI DWORD tt_WinHttpReadProxySettings(void *session, const WCHAR *connection, BOOL use_defaults,
+                                                 BOOL set_autodiscover, DWORD *version, BOOL *defaults_returned,
+                                                 PROXY_SETTINGS *settings)
+{
+    href s = get(session);
+    if (!s) return ERROR_INVALID_HANDLE;
+    if (s->kind != K_SESSION) return ERROR_WINHTTP_INCORRECT_HANDLE_TYPE;
+    if (!settings || !tt_mem_writable(settings, sizeof *settings)) return ERROR_INVALID_PARAMETER;
+    if (version && !tt_mem_writable(version, sizeof *version)) return ERROR_INVALID_PARAMETER;
+    if (defaults_returned && !tt_mem_writable(defaults_returned, sizeof *defaults_returned)) return ERROR_INVALID_PARAMETER;
+    std::string conn_key;
+    if (!safe_wstr_u8(connection, conn_key, 260)) return ERROR_INVALID_PARAMETER;
+
+    saved_proxy_settings snap;
+    bool found = false;
+    DWORD cur_ver = 1;
+    pthread_mutex_lock(&g_proxy_settings_mu);
+    cur_ver = g_proxy_settings_version;
+    if (!use_defaults && g_proxy_settings_map) {
+        auto it = g_proxy_settings_map->find(conn_key);
+        if (it != g_proxy_settings_map->end()) { snap = it->second; found = true; }
+    }
+    pthread_mutex_unlock(&g_proxy_settings_mu);
+
+    bool is_default = !found;
+    if (!found) {
+        snap.conn_name = conn_key;
+        snap.version = cur_ver;
+        if (!use_defaults && conn_key.empty()) {
+            stored_proxy st = read_default_proxy();
+            if (st.found) {
+                snap.flags = st.direct ? 1u : (1u | 2u);
+                snap.proxy = st.proxy;
+                snap.bypass = st.bypass;
+                is_default = false;
+            } else {
+                std::string el = env_proxy_list(), eb = env_bypass();
+                snap.flags = el.empty() ? 1u : (1u | 2u);
+                snap.proxy = el;
+                snap.bypass = eb;
+            }
+        } else {
+            snap.flags = 1u /* PROXY_TYPE_DIRECT */;
+        }
+        if (set_autodiscover) snap.flags |= 8u /* PROXY_TYPE_AUTO_DETECT */;
+    }
+
+    memset(settings, 0, sizeof *settings);
+    settings->dwStructSize = sizeof *settings;
+    settings->dwFlags = snap.flags;
+    settings->dwCurrentSettingsVersion = cur_ver;
+    if (!snap.conn_name.empty()) settings->pwszConnectionName = wdup(snap.conn_name);
+    if (!snap.proxy.empty()) settings->pwszProxy = wdup(snap.proxy);
+    if (!snap.bypass.empty()) settings->pwszProxyBypass = wdup(snap.bypass);
+    if (!snap.pac_url.empty()) settings->pwszAutoconfigUrl = wdup(snap.pac_url);
+    if (!snap.pac_url2.empty()) settings->pwszAutoconfigSecondaryUrl = wdup(snap.pac_url2);
+    settings->dwAutoDiscoveryFlags = snap.autodiscover_flags;
+    if (!snap.lkg_pac_url.empty()) settings->pwszLastKnownGoodAutoConfigUrl = wdup(snap.lkg_pac_url);
+    settings->dwAutoconfigReloadDelayMins = snap.reload_delay_mins;
+    settings->ftLastKnownDetectTime = snap.last_detect;
+    if (!snap.detected_ips.empty()) {
+        auto *ips = (DWORD *)tt_local_alloc(snap.detected_ips.size() * sizeof(DWORD), false);
+        if (ips) {
+            memcpy(ips, snap.detected_ips.data(), snap.detected_ips.size() * sizeof(DWORD));
+            settings->dwDetectedInterfaceIpCount = (DWORD)snap.detected_ips.size();
+            settings->pdwDetectedInterfaceIp = ips;
+        }
+    }
+    if (!snap.net_keys.empty()) {
+        auto *keys = (PROXY_NETWORKING_KEY *)tt_local_alloc(snap.net_keys.size() * sizeof(PROXY_NETWORKING_KEY), false);
+        if (keys) {
+            memcpy(keys, snap.net_keys.data(), snap.net_keys.size() * sizeof(PROXY_NETWORKING_KEY));
+            settings->cNetworkKeys = (DWORD)snap.net_keys.size();
+            settings->pNetworkKeys = keys;
+        }
+    }
+    if (version) *version = cur_ver;
+    if (defaults_returned) *defaults_returned = is_default ? TRUE : FALSE;
+    return 0;
+}
+static WINAPI DWORD tt_WinHttpWriteProxySettings(void *session, BOOL force, PROXY_SETTINGS *settings)
+{
+    href s = get(session);
+    if (!s) return ERROR_INVALID_HANDLE;
+    if (s->kind != K_SESSION) return ERROR_WINHTTP_INCORRECT_HANDLE_TYPE;
+    if (!settings || !tt_mem_readable(settings, sizeof *settings) || settings->dwStructSize != sizeof *settings)
+        return ERROR_INVALID_PARAMETER;
+    PROXY_SETTINGS sv = *settings;
+    if (sv.dwFlags & ~0x0Fu) return ERROR_INVALID_PARAMETER;
+    if (sv.dwDetectedInterfaceIpCount > 256 || sv.cNetworkKeys > 64) return ERROR_INVALID_PARAMETER;
+    if (sv.dwDetectedInterfaceIpCount && (!sv.pdwDetectedInterfaceIp || !tt_mem_readable(sv.pdwDetectedInterfaceIp, (size_t)sv.dwDetectedInterfaceIpCount * sizeof(DWORD))))
+        return ERROR_INVALID_PARAMETER;
+    if (sv.cNetworkKeys && (!sv.pNetworkKeys || !tt_mem_readable(sv.pNetworkKeys, (size_t)sv.cNetworkKeys * sizeof(PROXY_NETWORKING_KEY))))
+        return ERROR_INVALID_PARAMETER;
+
+    saved_proxy_settings st;
+    st.flags = sv.dwFlags ? sv.dwFlags : 1u;
+    if (!safe_wstr_u8(sv.pwszConnectionName, st.conn_name, 260) ||
+        !safe_wstr_u8(sv.pwszProxy, st.proxy, 4096) ||
+        !safe_wstr_u8(sv.pwszProxyBypass, st.bypass, 4096) ||
+        !safe_wstr_u8(sv.pwszAutoconfigUrl, st.pac_url, 2048) ||
+        !safe_wstr_u8(sv.pwszAutoconfigSecondaryUrl, st.pac_url2, 2048) ||
+        !safe_wstr_u8(sv.pwszLastKnownGoodAutoConfigUrl, st.lkg_pac_url, 2048))
+        return ERROR_INVALID_PARAMETER;
+    if ((st.flags & 2u) && st.proxy.empty()) return ERROR_INVALID_PARAMETER;
+    if (sv.pwszProxy && !valid_list(sv.pwszProxy)) return ERROR_INVALID_PARAMETER;
+    if (sv.pwszProxyBypass && !valid_list(sv.pwszProxyBypass)) return ERROR_INVALID_PARAMETER;
+    st.autodiscover_flags = sv.dwAutoDiscoveryFlags;
+    st.reload_delay_mins = sv.dwAutoconfigReloadDelayMins;
+    st.last_detect = sv.ftLastKnownDetectTime;
+    if (sv.dwDetectedInterfaceIpCount)
+        st.detected_ips.assign(sv.pdwDetectedInterfaceIp, sv.pdwDetectedInterfaceIp + sv.dwDetectedInterfaceIpCount);
+    if (sv.cNetworkKeys)
+        st.net_keys.assign(sv.pNetworkKeys, sv.pNetworkKeys + sv.cNetworkKeys);
+
+    pthread_mutex_lock(&g_proxy_settings_mu);
+    if (!force && sv.dwCurrentSettingsVersion != 0 && sv.dwCurrentSettingsVersion != g_proxy_settings_version) {
+        pthread_mutex_unlock(&g_proxy_settings_mu);
+        return 13 /* ERROR_INVALID_DATA */;
+    }
+    if (!g_proxy_settings_map) g_proxy_settings_map = new std::unordered_map<std::string, saved_proxy_settings>();
+    st.version = ++g_proxy_settings_version;
+    (*g_proxy_settings_map)[st.conn_name] = st;
+    pthread_mutex_unlock(&g_proxy_settings_mu);
+
+    if (st.conn_name.empty()) {
+        LONG err = 0;
+        write_default_proxy(st.flags & 3u, st.proxy, st.bypass, &err);
+    }
+    return 0;
 }
 static std::atomic<uint32_t> g_autoproxy_gen{ 0 };
 static WINAPI DWORD tt_WinHttpResetAutoProxy(void *session, DWORD flags)
@@ -850,6 +1314,7 @@ static WINAPI BOOL tt_WinHttpQueryOption(void *hh, DWORD opt, void *buf, DWORD *
              *(DWORD_PTR *)buf = h->ctx; *len = sizeof(DWORD_PTR); return TRUE;
     case 34: return put_wstring(h->kind == K_REQUEST ? (h->req && h->req->started ? tt_http_effective_url(h->req) : h->url) : "", buf, len);
     case 41: { whandle *s = session_of(h.get()); return put_wstring(s ? s->agent : "", buf, len); }
+    case 84: return dword(h->secure_protocols);   /* WINHTTP_OPTION_SECURE_PROTOCOLS */
     case 88: return dword(h->redirect_policy);
     case 118: return dword(h->decompress);
     case 73: return dword(16);   /* MAX_CONNS_PER_SERVER */
@@ -865,12 +1330,21 @@ static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len
 {
     href h = get(hh);
     if (!h) return FALSE;
-    DWORD v = buf && len >= 4 ? *(DWORD *)buf : 0;
+    DWORD v = 0;
+    if (buf && len >= 4 && tt_mem_readable(buf, 4)) memcpy(&v, buf, 4);
     switch (opt) {
     case 3: h->connect_ms = v; break;
     case 6: case 7: h->recv_ms = v; break;
     case 31: h->sec_flags = v; break;
     case 45: if (buf && len >= sizeof(DWORD_PTR)) h->ctx = *(DWORD_PTR *)buf; else if (buf) h->ctx = v; break;
+    case 84: { /* WINHTTP_OPTION_SECURE_PROTOCOLS: SSL2/3 + TLS 1.0/1.1/1.2/1.3 (0x2000) or 0 (OS default) */
+        constexpr DWORD SECURE_PROTO_VALID = 0x0008u | 0x0020u | 0x0080u | 0x0200u | 0x0800u | 0x2000u;
+        if (!buf || len != sizeof(DWORD) || !tt_mem_readable(buf, sizeof(DWORD)) || (v & ~SECURE_PROTO_VALID)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        h->secure_protocols = v ? v : (0x0800u | 0x2000u);
+    } break;
     case 88: h->redirect_policy = v; break;
     case 118: h->decompress = v; break;
     case 63: h->disabled |= v; break;    /* DISABLE_FEATURE */
@@ -1373,7 +1847,10 @@ TT_EXPORTS("winhttp", winhttp,
     TT_X(WinHttpGetIEProxyConfigForCurrentUser), TT_X(WinHttpGetDefaultProxyConfiguration), TT_X(WinHttpSetDefaultProxyConfiguration),
     TT_X(WinHttpDetectAutoProxyConfigUrl), TT_X(WinHttpOpen), TT_X(WinHttpCloseHandle), TT_X(WinHttpSetTimeouts),
     TT_X(WinHttpSetStatusCallback), TT_X(WinHttpGetProxyForUrl), TT_X(WinHttpCreateProxyResolver), TT_X(WinHttpGetProxyForUrlEx),
-    TT_X(WinHttpGetProxyResult), TT_X(WinHttpFreeProxyResult), TT_X(WinHttpResetAutoProxy), TT_X(WinHttpCheckPlatform), TT_X(WinHttpConnect),
+    TT_X(WinHttpGetProxyForUrlEx2), TT_X(WinHttpGetProxyResult), TT_X(WinHttpGetProxyResultEx),
+    TT_X(WinHttpFreeProxyResult), TT_X(WinHttpFreeProxyResultEx), TT_X(WinHttpFreeProxySettings),
+    TT_X(WinHttpGetProxySettingsVersion), TT_X(WinHttpReadProxySettings), TT_X(WinHttpWriteProxySettings),
+    TT_X(WinHttpResetAutoProxy), TT_X(WinHttpCheckPlatform), TT_X(WinHttpConnect),
     TT_X(WinHttpOpenRequest), TT_X(WinHttpAddRequestHeaders), TT_X(WinHttpSendRequest), TT_X(WinHttpWriteData),
     TT_X(WinHttpReceiveResponse), TT_X(WinHttpQueryDataAvailable), TT_X(WinHttpReadData), TT_X(WinHttpQueryHeaders),
     TT_X(WinHttpQueryAuthSchemes), TT_X(WinHttpSetCredentials), TT_X(WinHttpQueryOption), TT_X(WinHttpSetOption),

@@ -57,7 +57,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "uiautomationcore", "uiautomationcore" }, { "ninput", "ninput" }, { "oleacc", "user32" }, { "coremessaging", "coremessaging" }, { "twinapi.appcore", "twinapi.appcore" }, { "setupapi", "user32" }, { "advpack", "user32" }, { "sfc", "user32" }, { "sfc_os", "user32" }, { "newdev", "newdev" }, { "dbghelp", "user32" }, { "imagehlp", "user32" }, { "wer", "wer" }, { "msi", "user32" }, { "cabinet", "kernel32" }, { "rstrtmgr", "rstrtmgr" },
     /* RichEdit (src/richedit.cpp): loading one registers its window classes */
     { "riched20", "user32" }, { "riched32", "user32" }, { "msftedit", "user32" },
-    { "opengl32", "user32" }, { "glu32", "user32" }, { "d3d10", "user32" }, { "d3d10_1", "user32" },
+    { "opengl32", "user32" }, { "glu32", "user32" }, { "d3d10", "user32" }, { "d3d10_1", "user32" }, { "d3drm", "d3drm" },
     /* media and input */
     { "winmm", "user32" }, { "mmdevapi", "user32" }, { "audioses", "user32" }, { "avrt", "user32" }, { "ksuser", "user32" }, { "httpapi", "user32" }, { "msacm32", "user32" }, { "dsound", "user32" }, { "quartz", "user32" }, { "qedit", "user32" }, { "msdmo", "msdmo" }, { "msvfw32", "msvfw32" }, { "avifil32", "avifil32" }, { "avicap32", "avicap32" }, { "hid", "user32" }, { "winusb", "user32" }, { "xinput1_1", "user32" },
     { "xinput1_2", "user32" }, { "xinput1_3", "user32" }, { "xinput1_4", "user32" }, { "xinput9_1_0", "user32" },

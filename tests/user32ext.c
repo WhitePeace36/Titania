@@ -2940,6 +2940,121 @@ static void test_topic_422_dde_and_stubs(void)
     }
 }
 
+static int g_ewx_query_cnt, g_ewx_end_cnt;
+static WPARAM g_ewx_end_wp;
+static LPARAM g_ewx_end_lp;
+static BOOL g_ewx_allow = TRUE;
+static LRESULT CALLBACK ewx_wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_QUERYENDSESSION) { g_ewx_query_cnt++; return g_ewx_allow; }
+    if (m == WM_ENDSESSION) { g_ewx_end_cnt++; g_ewx_end_wp = wp; g_ewx_end_lp = lp; return 0; }
+    return DefWindowProcW(h, m, wp, lp);
+}
+static void test_topic_432_p18_stubs(void)
+{
+    /* 1. ExitWindowsEx: flag validation + WM_QUERYENDSESSION / WM_ENDSESSION broadcast */
+    SetLastError(0);
+    CHECK(!ExitWindowsEx(0x80000000u, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    WNDCLASSW wc = { 0 };
+    wc.lpfnWndProc = ewx_wndproc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"TtEwxTest432";
+    RegisterClassW(&wc);
+    HWND hw = CreateWindowW(L"TtEwxTest432", L"ewx", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, wc.hInstance, NULL);
+    CHECK(hw != NULL);
+    if (hw) {
+        g_ewx_query_cnt = g_ewx_end_cnt = 0; g_ewx_allow = FALSE;
+        SetLastError(0);
+        CHECK(!ExitWindowsEx(EWX_LOGOFF, 0) && GetLastError() == ERROR_CANCELLED);
+        CHECK(g_ewx_query_cnt == 1 && g_ewx_end_cnt == 1 && g_ewx_end_wp == FALSE && (g_ewx_end_lp & ENDSESSION_LOGOFF));
+
+        g_ewx_query_cnt = g_ewx_end_cnt = 0; g_ewx_allow = TRUE;
+        CHECK(ExitWindowsEx(EWX_LOGOFF, 0));
+        CHECK(g_ewx_query_cnt == 1 && g_ewx_end_cnt == 1 && g_ewx_end_wp == TRUE && (g_ewx_end_lp & ENDSESSION_LOGOFF));
+
+        g_ewx_query_cnt = g_ewx_end_cnt = 0; g_ewx_allow = FALSE;
+        CHECK(ExitWindowsEx(EWX_LOGOFF | EWX_FORCE, 0));
+        CHECK(g_ewx_query_cnt == 0 && g_ewx_end_cnt == 1 && g_ewx_end_wp == TRUE);
+
+        DestroyWindow(hw);
+    }
+
+    /* H4 regression: default DefWindowProcW top-level window returns TRUE on WM_QUERYENDSESSION */
+    {
+        HWND defw = CreateWindowW(L"STATIC", L"defewx", WS_OVERLAPPEDWINDOW, 0, 0, 50, 50, NULL, NULL, wc.hInstance, NULL);
+        CHECK(defw != NULL);
+        if (defw) {
+            CHECK(ExitWindowsEx(EWX_LOGOFF, 0));
+            DestroyWindow(defw);
+        }
+    }
+
+    /* 2. MessageBeep + SPI_GETBEEP / SPI_SETBEEP */
+    BOOL orig_beep = TRUE, got_beep = FALSE;
+    CHECK(SystemParametersInfoW(SPI_GETBEEP, 0, &orig_beep, 0));
+    CHECK(MessageBeep(0xFFFFFFFFu));
+    CHECK(MessageBeep(MB_OK));
+    CHECK(MessageBeep(MB_ICONHAND));
+    CHECK(MessageBeep(MB_ICONQUESTION));
+    CHECK(MessageBeep(MB_ICONEXCLAMATION));
+    CHECK(MessageBeep(MB_ICONASTERISK));
+    CHECK(MessageBeep(MB_YESNO | MB_ICONQUESTION));
+    CHECK(MessageBeep(0x1234u));
+    CHECK(SystemParametersInfoW(SPI_SETBEEP, FALSE, NULL, 0));
+    CHECK(SystemParametersInfoW(SPI_GETBEEP, 0, &got_beep, 0) && got_beep == FALSE);
+    CHECK(MessageBeep(MB_OK));
+    CHECK(SystemParametersInfoW(SPI_SETBEEP, (UINT)orig_beep, NULL, 0));
+
+    /* 3. GdiInitializeLanguagePack */
+    DWORD (WINAPI *pLpk)(DWORD) = (DWORD (WINAPI *)(DWORD))GetProcAddress(GetModuleHandleA("gdi32.dll"), "GdiInitializeLanguagePack");
+    CHECK(pLpk != NULL);
+    if (pLpk) {
+        CHECK(pLpk(0) != 0 && pLpk(0) != 0);
+        SetLastError(0);
+        CHECK(pLpk(0x80000000u) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
+
+    /* 4. ImmDisableTextFrameService + ImmIsIME */
+    HMODULE himm = LoadLibraryA("imm32.dll");
+    CHECK(himm != NULL);
+    if (himm) {
+        BOOL (WINAPI *pTfs)(DWORD) = (BOOL (WINAPI *)(DWORD))GetProcAddress(himm, "ImmDisableTextFrameService");
+        BOOL (WINAPI *pIsIme)(HKL) = (BOOL (WINAPI *)(HKL))GetProcAddress(himm, "ImmIsIME");
+        CHECK(pTfs && pTfs(0) && pTfs(GetCurrentThreadId()) && pTfs((DWORD)-1));
+        CHECK(pIsIme != NULL);
+        if (pIsIme) {
+            CHECK(!pIsIme(NULL));
+            CHECK(!pIsIme((HKL)(ULONG_PTR)0x04090409u));
+            CHECK(pIsIme((HKL)(ULONG_PTR)0xE0010411u));
+            CHECK(pIsIme((HKL)(ULONG_PTR)0xE0200804u));
+        }
+        FreeLibrary(himm);
+    }
+
+    /* 5. CLIPFORMAT_UserFree (ole32 + combase) */
+    const char *cf_dlls[2] = { "ole32.dll", "combase.dll" };
+    for (int i = 0; i < 2; i++) {
+        HMODULE hm = LoadLibraryA(cf_dlls[i]);
+        CHECK(hm != NULL);
+        if (hm) {
+            void (WINAPI *pFree)(ULONG *, CLIPFORMAT *) = (void (WINAPI *)(ULONG *, CLIPFORMAT *))GetProcAddress(hm, "CLIPFORMAT_UserFree");
+            ULONG (WINAPI *pSize)(ULONG *, ULONG, CLIPFORMAT *) = (ULONG (WINAPI *)(ULONG *, ULONG, CLIPFORMAT *))GetProcAddress(hm, "CLIPFORMAT_UserSize");
+            CHECK(pFree != NULL && pSize != NULL);
+            if (pFree && pSize) {
+                ULONG fl = 3 /* MSHCTX_INPROC */;
+                CLIPFORMAT cf = CF_TEXT;
+                CHECK(pSize(&fl, 0, &cf) >= 8);
+                pFree(&fl, &cf);
+                pFree(&fl, NULL);
+                pFree(NULL, &cf);
+                pFree(NULL, NULL);
+            }
+            FreeLibrary(hm);
+        }
+    }
+}
+
 int main(void)
 {
     if (strstr(GetCommandLineA(), " lastinput-child")) {   /* how long since the last input, at the first call */
@@ -3406,6 +3521,7 @@ int main(void)
     test_topic_390_user32();
     test_topic_402_input();
     test_topic_422_dde_and_stubs();
+    test_topic_432_p18_stubs();
     if (!fails) printf("USER32EXT OK\n");
     return fails;
 }

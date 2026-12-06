@@ -683,8 +683,67 @@ static WINAPI BOOL tt_TranslateMDISysAccel(HWND h, void *msg)
     }
     return FALSE;
 }
-/* OEM conversion: ASCII is identical in CP437/850; other bytes are passed through */
-static WINAPI BOOL tt_ExitWindowsEx(UINT f, DWORD r) { (void)f; (void)r; tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */); return FALSE; }
+/* ExitWindowsEx: validate flags and broadcast WM_QUERYENDSESSION / WM_ENDSESSION to top-level windows
+ * of this process, stopping if a window vetoes when EWX_FORCE is not set. Never reboot/logout the host. */
+static WINAPI BOOL exit_windows_collect(HWND h, LPARAM lp)
+{
+    auto *list = reinterpret_cast<std::vector<HWND> *>(lp);
+    if (tt_window_get(h)) list->push_back(h);
+    return TRUE;
+}
+static WINAPI BOOL tt_ExitWindowsEx(UINT flags, DWORD reason)
+{
+    (void)reason;
+    static constexpr UINT EWX_VALID_MASK =
+        0x00000001u /* EWX_SHUTDOWN */ | 0x00000002u /* EWX_REBOOT */ | 0x00000004u /* EWX_FORCE */ |
+        0x00000008u /* EWX_POWEROFF */ | 0x00000010u /* EWX_FORCEIFHUNG */ | 0x00000020u /* EWX_QUICKRESOLVE */ |
+        0x00000040u /* EWX_RESTARTAPPS */ | 0x00400000u /* EWX_HYBRID_SHUTDOWN */ |
+        0x01000000u /* EWX_BOOTOPTIONS */ | 0x04000000u /* EWX_ARSO */;
+    if (flags & ~EWX_VALID_MASK) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    U32(BOOL (WINAPI *)(BOOL (WINAPI *)(HWND, LPARAM), LPARAM), EnumWindows);
+    U32(LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM, UINT, UINT, DWORD_PTR *), SendMessageTimeoutW);
+    std::vector<HWND> tops;
+    if (EnumWindows_) EnumWindows_(exit_windows_collect, (LPARAM)&tops);
+
+    bool force = (flags & 0x04u /* EWX_FORCE */) != 0;
+    bool is_logoff = (flags & (0x01u | 0x02u | 0x08u)) == 0;
+    LPARAM end_lp = (is_logoff ? (LPARAM)0x80000000u /* ENDSESSION_LOGOFF */ : 0) |
+                    (force ? (LPARAM)0x40000000u /* ENDSESSION_CRITICAL */ : 0);
+
+    if (!force && SendMessageTimeoutW_) {
+        std::vector<HWND> queried;
+        for (HWND h : tops) {
+            if (!tt_window_get(h)) continue;
+            DWORD_PTR res = 1;
+            LRESULT ok = SendMessageTimeoutW_(h, 0x0011 /* WM_QUERYENDSESSION */, 0, end_lp,
+                                              0x0002 /* SMTO_ABORTIFHUNG */, 5000, &res);
+            queried.push_back(h);
+            if (!ok || res == 0) {
+                for (HWND qh : queried) {
+                    if (!tt_window_get(qh)) continue;
+                    DWORD_PTR dummy = 0;
+                    SendMessageTimeoutW_(qh, 0x0016 /* WM_ENDSESSION */, FALSE, end_lp,
+                                         0x0002 /* SMTO_ABORTIFHUNG */, 5000, &dummy);
+                }
+                tt_set_last_error(1223 /* ERROR_CANCELLED */);
+                return FALSE;
+            }
+        }
+    }
+    if (SendMessageTimeoutW_) {
+        for (HWND h : tops) {
+            if (!tt_window_get(h)) continue;
+            DWORD_PTR dummy = 0;
+            SendMessageTimeoutW_(h, 0x0016 /* WM_ENDSESSION */, TRUE, end_lp,
+                                 0x0002 /* SMTO_ABORTIFHUNG */, 5000, &dummy);
+        }
+    }
+    tt_set_last_error(0);
+    return TRUE;
+}
 
 /* dialog base units of the system font (8x16 at 96 DPI, as Windows with Segoe UI/MS Shell Dlg) */
 static WINAPI LONG tt_GetDialogBaseUnits(void) { return MAKELONG(8, 16); }

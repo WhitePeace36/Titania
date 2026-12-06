@@ -63,6 +63,9 @@ std::unordered_set<imc *> live_imcs;     /* created IMCs not yet destroyed */
 std::unordered_map<HWND, imc *> assoc;   /* windows with another context; nullptr: no IME */
 std::vector<DWORD> disabled_threads;     /* ImmDisableIME */
 bool disabled_process;
+std::unordered_set<DWORD> tsf_disabled_threads; /* ImmDisableTextFrameService */
+bool tsf_disabled_process;
+std::unordered_set<DWORD> registered_ime_hkls;  /* explicitly registered IME HKLs */
 std::unordered_map<DWORD, HWND> ime_windows;   /* ImmGetDefaultIMEWnd per thread */
 
 struct imc_ref {
@@ -331,11 +334,25 @@ static WINAPI BOOL tt_ImmDisableIME(DWORD tid)
     else disabled_threads.push_back(tid ? tid : current_tid());
     return TRUE;
 }
-/* ImmDisableTextFrameService: turns off the Text Services Framework (Cicero) for a thread (0: this one, -1: the process).
- * Titania's IME is the compositor's text-input protocol, never TSF, so there is nothing to tear down: TRUE, as
- * Windows answers once TSF is off. */
-static WINAPI BOOL tt_ImmDisableTextFrameService(DWORD tid) { (void)tid; return TRUE; }
-static WINAPI BOOL tt_ImmIsIME(void *hkl) { (void)hkl; return tt_wl_text_input_available(); }
+/* ImmDisableTextFrameService: records Text Services Framework (Cicero) disable state per-thread
+ * (0: current thread, specific TID) or process-wide (-1). */
+static WINAPI BOOL tt_ImmDisableTextFrameService(DWORD tid)
+{
+    tt::ScopedLock l(imm_lock);
+    if (tid == (DWORD)-1) tsf_disabled_process = true;
+    else tsf_disabled_threads.insert(tid ? tid : current_tid());
+    return TRUE;
+}
+/* ImmIsIME: on Windows an IME keyboard layout has high word in 0xE000..0xEFFF (e.g. 0xE0010411),
+ * or matches a registered IME HKL. Standard non-IME keyboard layouts (0x04090409, etc.) return FALSE. */
+static WINAPI BOOL tt_ImmIsIME(void *hkl)
+{
+    if (!hkl) return FALSE;
+    DWORD kl = (DWORD)(uintptr_t)hkl;
+    if (((kl >> 16) & 0xF000u) == 0xE000u) return TRUE;
+    tt::ScopedLock l(imm_lock);
+    return registered_ime_hkls.count(kl) ? TRUE : FALSE;
+}
 static WINAPI BOOL tt_ImmGetOpenStatus(void *himc) { imc_ref c = ctx_of(himc); if (!c) return FALSE; tt::ScopedLock l(imm_lock); return c->open; }
 static WINAPI BOOL tt_ImmSetOpenStatus(void *himc, BOOL open)
 {

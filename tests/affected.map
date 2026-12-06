@@ -182,6 +182,7 @@ src/d3dkmt.cpp          ^(dxcore|display|dwm|vkinfo|d3d)
 src/dxcore.cpp          ^(dxcore|export_parity)
 src/nonclient.cpp       ^(nonclient|window|dialog|combobox|comctl32|repaint|popup menu|dpi)
 src/ddraw.cpp           ^ddraw|DirectDraw|^d7vk
+src/d3drm.cpp           ^d3drm|^export_parity
 src/pace.cpp            ^pace|^gdiwl|GDI pixels|layered|^repaint|^windows shown|^dwm
 src/fingerprint.*       ^(fingerprint|compat|ntdll|registry|security|files|rtl|iphlpapi|kernelext)
 src/diskdev.cpp         ^(fingerprint|files|ntdll)

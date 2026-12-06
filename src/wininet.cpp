@@ -2123,7 +2123,35 @@ static WINAPI BOOL tt_InternetQueryFortezzaStatus(DWORD *status, DWORD_PTR reser
     }
     return TRUE;
 }
-static WINAPI DWORD tt_ShowClientAuthCerts(HANDLE parent) { (void)parent; return 0; }
+static WINAPI DWORD tt_ShowClientAuthCerts(HANDLE parent)
+{
+    if (parent) {
+        using is_win_t = BOOL (WINAPI *)(HANDLE);
+        auto is_win = (is_win_t)tt_builtin_lookup("user32", "IsWindow");
+        if (is_win && !is_win(parent)) {
+            tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+            return 1400;
+        }
+    }
+    using open_store_t = void *(WINAPI *)(ULONG_PTR, const WCHAR *);
+    using enum_cert_t = const void *(WINAPI *)(void *, const void *);
+    using close_store_t = BOOL (WINAPI *)(void *, DWORD);
+    auto open_store = (open_store_t)tt_builtin_lookup("crypt32", "CertOpenSystemStoreW");
+    auto enum_cert = (enum_cert_t)tt_builtin_lookup("crypt32", "CertEnumCertificatesInStore");
+    auto close_store = (close_store_t)tt_builtin_lookup("crypt32", "CertCloseStore");
+    if (open_store && enum_cert && close_store) {
+        static const char16_t my_store[] = u"MY";
+        if (void *store = open_store(0, (const WCHAR *)my_store)) {
+            const void *cert = nullptr;
+            while ((cert = enum_cert(store, cert)) != nullptr) {
+                /* Enumerate client-auth candidates in MY store; headless runtime selects default. */
+            }
+            close_store(store, 0);
+        }
+    }
+    tt_set_last_error(0);
+    return 0;
+}
 static WINAPI BOOL tt_ShowX509EncodedCertificate(HANDLE parent, const BYTE *cert, DWORD len)
 {
     (void)parent;
@@ -2140,13 +2168,6 @@ static WINAPI DWORD tt_ParseX509EncodedCertificateForListBoxEntry(const BYTE *ce
     if (!tt_mem_writable(out, need)) return ERROR_INVALID_PARAMETER;
     memcpy(out, label, need);
     *out_len = need - 1;
-    return 0;
-}
-static WINAPI DWORD tt_DeleteIE3Cache(HANDLE hwnd, HANDLE hinst, char *cmd, int show) { (void)hwnd; (void)hinst; (void)cmd; (void)show; return 0; }
-static WINAPI DWORD tt_RunOnceUrlCache(HANDLE hwnd, HANDLE hinst, char *cmd, int show) { (void)hwnd; (void)hinst; (void)cmd; (void)show; return 0; }
-static WINAPI DWORD tt_RegisterUrlCacheNotification(HANDLE hwnd, UINT msg, DWORD gid, DWORD filter, DWORD reserved, DWORD reserved2)
-{
-    (void)hwnd; (void)msg; (void)gid; (void)filter; (void)reserved; (void)reserved2;
     return 0;
 }
 
@@ -4982,7 +5003,147 @@ static WINAPI BOOL tt_LoadUrlCacheContent(void)
     pthread_mutex_unlock(&g_cache_mu);
     return TRUE;
 }
-static WINAPI BOOL tt_DeleteWpadCacheForNetworks(DWORD flags) { (void)flags; return TRUE; }
+namespace {
+struct UrlCacheNotif {
+    HANDLE hwnd;
+    UINT msg;
+    DWORD gid;
+    DWORD filter;
+};
+std::vector<UrlCacheNotif> *g_cache_notifs = nullptr;
+std::atomic<DWORD> g_wpad_cache_gen{ 0 };
+
+void notify_url_cache_listeners(DWORD event_mask, WPARAM wp = 0, LPARAM lp = 0)
+{
+    std::vector<std::pair<HANDLE, UINT>> targets;
+    pthread_mutex_lock(&g_cache_mu);
+    if (g_cache_notifs) {
+        for (const auto &n : *g_cache_notifs) {
+            if (n.hwnd && (n.filter & event_mask)) targets.push_back({ n.hwnd, n.msg });
+        }
+    }
+    pthread_mutex_unlock(&g_cache_mu);
+    if (targets.empty()) return;
+    using post_msg_t = BOOL (WINAPI *)(HANDLE, UINT, WPARAM, LPARAM);
+    auto post_msg = (post_msg_t)tt_builtin_lookup("user32", "PostMessageW");
+    if (!post_msg) return;
+    for (const auto &t : targets) post_msg(t.first, t.second, wp, lp);
+}
+} // namespace
+
+static WINAPI DWORD tt_RegisterUrlCacheNotification(HANDLE hwnd, UINT msg, DWORD gid, DWORD filter,
+                                                    DWORD reserved, DWORD reserved2)
+{
+    if (reserved != 0 || reserved2 != 0) return ERROR_INVALID_PARAMETER;
+    if (hwnd && !msg) return ERROR_INVALID_PARAMETER;
+    if (hwnd) {
+        using is_win_t = BOOL (WINAPI *)(HANDLE);
+        auto is_win = (is_win_t)tt_builtin_lookup("user32", "IsWindow");
+        if (is_win && !is_win(hwnd)) return 1400 /* ERROR_INVALID_WINDOW_HANDLE */;
+    }
+    pthread_mutex_lock(&g_cache_mu);
+    if (!g_cache_notifs) g_cache_notifs = new std::vector<UrlCacheNotif>();
+    if (!hwnd || !filter) {
+        g_cache_notifs->erase(
+            std::remove_if(g_cache_notifs->begin(), g_cache_notifs->end(),
+                           [&](const UrlCacheNotif &n) { return !hwnd || (n.hwnd == hwnd && (!msg || n.msg == msg)); }),
+            g_cache_notifs->end());
+    } else {
+        bool updated = false;
+        for (auto &n : *g_cache_notifs) {
+            if (n.hwnd == hwnd && n.msg == msg) { n.gid = gid; n.filter = filter; updated = true; break; }
+        }
+        if (!updated) g_cache_notifs->push_back({ hwnd, msg, gid, filter });
+    }
+    pthread_mutex_unlock(&g_cache_mu);
+    return 0;
+}
+
+static WINAPI DWORD tt_DeleteIE3Cache(HANDLE hwnd, HANDLE hinst, char *cmd, int show)
+{
+    (void)hwnd; (void)hinst; (void)show;
+    size_t clen = 0;
+    if (cmd && (!tt_safe_strnlen(cmd, 1, 4096, &clen) || clen >= 4096)) return ERROR_INVALID_PARAMETER;
+    std::vector<std::string> unlink_paths;
+    bool removed_any = false;
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    if (g_cache_entries) {
+        for (auto it = g_cache_entries->begin(); it != g_cache_entries->end(); ) {
+            const CacheEntry &e = it->second;
+            if (e.lock_count == 0 && (e.entry_type & UC_NORMAL_ENTRY) && !(e.entry_type & 0x00000004u /* STICKY_CACHE_ENTRY */)) {
+                if (e.owned_file && !e.local_file_unix.empty()) unlink_paths.push_back(e.local_file_unix);
+                it = g_cache_entries->erase(it);
+                removed_any = true;
+            } else {
+                ++it;
+            }
+        }
+        if (removed_any) save_index_locked();
+    }
+    pthread_mutex_unlock(&g_cache_mu);
+    for (const auto &p : unlink_paths) unlink(p.c_str());
+    if (removed_any) notify_url_cache_listeners(0xFFFFFFFFu);
+    return 0;
+}
+
+static WINAPI DWORD tt_RunOnceUrlCache(HANDLE hwnd, HANDLE hinst, char *cmd, int show)
+{
+    (void)hwnd; (void)hinst; (void)show;
+    size_t clen = 0;
+    if (cmd && (!tt_safe_strnlen(cmd, 1, 4096, &clen) || clen >= 4096)) return ERROR_INVALID_PARAMETER;
+    std::vector<std::string> unlink_paths;
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    if (g_cache_retired) {
+        for (auto it = g_cache_retired->begin(); it != g_cache_retired->end(); ) {
+            if (it->lock_count == 0) {
+                if (it->owned_file && !it->local_file_unix.empty()) unlink_paths.push_back(it->local_file_unix);
+                it = g_cache_retired->erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    save_index_locked();
+    pthread_mutex_unlock(&g_cache_mu);
+    for (const auto &p : unlink_paths) unlink(p.c_str());
+    return 0;
+}
+
+static WINAPI BOOL tt_DeleteWpadCacheForNetworks(DWORD flags)
+{
+    /* Bit 0: current network (1), bit 1: all networks (2), both (3). Reject 0 or unknown bits. */
+    if (!flags || (flags & ~0x3u)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::vector<std::string> unlink_paths;
+    bool removed_any = false;
+    pthread_mutex_lock(&g_cache_mu);
+    ensure_cache_init_locked();
+    if (g_cache_entries) {
+        for (auto it = g_cache_entries->begin(); it != g_cache_entries->end(); ) {
+            std::string low = it->first;
+            for (char &ch : low) if (ch >= 'A' && ch <= 'Z') ch += 32;
+            if (it->second.lock_count == 0 && (low.find("wpad.dat") != std::string::npos || low.find("://wpad") != std::string::npos)) {
+                if (it->second.owned_file && !it->second.local_file_unix.empty())
+                    unlink_paths.push_back(it->second.local_file_unix);
+                it = g_cache_entries->erase(it);
+                removed_any = true;
+            } else {
+                ++it;
+            }
+        }
+        if (removed_any) save_index_locked();
+    }
+    pthread_mutex_unlock(&g_cache_mu);
+    for (const auto &p : unlink_paths) unlink(p.c_str());
+    g_wpad_cache_gen.fetch_add(1, std::memory_order_relaxed);
+    if (removed_any) notify_url_cache_listeners(0xFFFFFFFFu);
+    tt_set_last_error(0);
+    return TRUE;
+}
 
 TT_EXPORTS("wininet", wininet,
     TT_X(InternetGetConnectedState), TT_X(InternetGetConnectedStateEx), TT_X(InternetGetConnectedStateExW), TT_X(InternetGetConnectedStateExA),

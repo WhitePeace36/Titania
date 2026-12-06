@@ -1,0 +1,4215 @@
+/*
+ * d3drm.dll: Direct3D Retained Mode (DirectX 3-6) math helpers and COM scene graph
+ * (IDirect3DRM/2/3, frames, meshes, mesh builders, faces, lights, materials, textures,
+ * devices, viewports, wraps, animations, and typed object arrays).
+ */
+#include "titania.h"
+#include "com.h"
+#include <math.h>
+#include <pthread.h>
+#include <atomic>
+#include <algorithm>
+#include <string>
+#include <vector>
+
+namespace d3drm_impl {
+
+/* ------------------------------------------------------------------ types & constants */
+
+using D3DVALUE = float;
+using D3DCOLOR = DWORD;
+using D3DRMGROUPINDEX = LONG;
+using D3DRMRENDERQUALITY = DWORD;
+using D3DRMMAPPING = DWORD;
+using D3DRMANIMATIONOPTIONS = DWORD;
+using D3DRMLOADOPTIONS = DWORD;
+using D3DRMSAVEOPTIONS = DWORD;
+using D3DCOLORMODEL = DWORD;
+
+struct D3DVECTOR_ { D3DVALUE x, y, z; };
+struct D3DRMVECTOR4D_ { D3DVALUE x, y, z, w; };
+struct D3DRMQUATERNION_ { D3DVALUE s; D3DVECTOR_ v; };
+using D3DRMMATRIX4D_ = D3DVALUE[4][4];
+struct D3DRMRAY_ { D3DVECTOR_ dvDir, dvPos; };
+struct D3DRMBOX_ { D3DVECTOR_ min, max; };
+struct D3DRMVERTEX_ { D3DVECTOR_ position, normal; D3DVALUE tu, tv; D3DCOLOR color; };
+struct D3DCOLORVALUE_ { D3DVALUE r, g, b, a; };
+
+struct D3DRMPALETTEENTRY_ { BYTE red, green, blue, flags; };
+struct D3DRMIMAGE_ {
+    int width, height, aspectx, aspecty, depth, rgb, bytes_per_line;
+    void *buffer1, *buffer2;
+    ULONG red_mask, green_mask, blue_mask, alpha_mask;
+    int palette_size;
+    D3DRMPALETTEENTRY_ *palette;
+};
+struct D3DRMANIMATIONKEY_ {
+    DWORD dwSize, dwKeyType;
+    D3DVALUE dvTime;
+    DWORD dwID;
+    union { D3DRMQUATERNION_ dqRotateKey; D3DVECTOR_ dvScaleKey; D3DVECTOR_ dvPositionKey; };
+};
+struct D3DRMMATERIALOVERRIDE_ {
+    DWORD dwSize, dwFlags;
+    D3DCOLORVALUE_ dcDiffuse, dcAmbient, dcEmissive, dcSpecular;
+    D3DVALUE dvPower;
+    tt::IUnknown *lpD3DRMTex;
+};
+
+static_assert(sizeof(D3DVECTOR_) == 12, "D3DVECTOR ABI");
+static_assert(sizeof(D3DRMVECTOR4D_) == 16, "D3DRMVECTOR4D ABI");
+static_assert(sizeof(D3DRMQUATERNION_) == 16, "D3DRMQUATERNION ABI");
+static_assert(sizeof(D3DRMMATRIX4D_) == 64, "D3DRMMATRIX4D ABI");
+static_assert(sizeof(D3DRMBOX_) == 24, "D3DRMBOX ABI");
+static_assert(sizeof(D3DRMRAY_) == 24, "D3DRMRAY ABI");
+static_assert(sizeof(D3DRMVERTEX_) == 36, "D3DRMVERTEX ABI");
+static_assert(sizeof(D3DRMANIMATIONKEY_) == 32, "D3DRMANIMATIONKEY ABI");
+
+static constexpr HRESULT D3DRM_OK_                     = 0;
+static constexpr HRESULT CLASS_E_CLASSNOTAVAILABLE_    = (HRESULT)0x80040111u;
+static constexpr HRESULT D3DRMERR_BADOBJECT_           = (HRESULT)(0x88760000u | 781u);
+static constexpr HRESULT D3DRMERR_BADTYPE_             = (HRESULT)(0x88760000u | 782u);
+static constexpr HRESULT D3DRMERR_NOTFOUND_            = (HRESULT)(0x88760000u | 785u);
+static constexpr HRESULT D3DRMERR_BADVALUE_            = (HRESULT)(0x88760000u | 790u);
+static constexpr HRESULT D3DRMERR_BOXNOTSET_           = (HRESULT)(0x88760000u | 804u);
+static constexpr HRESULT D3DRMERR_CLIENTNOTREGISTERED_ = (HRESULT)(0x88760000u | 806u);
+static constexpr HRESULT D3DRMERR_NOSUCHKEY_           = (HRESULT)(0x88760000u | 808u);
+
+static constexpr DWORD D3DRMRENDER_GOURAUD_ = 1u + 8u + 128u;
+static constexpr DWORD D3DRMANIMATION_ROTATEKEY_ = 1u;
+static constexpr DWORD D3DRMANIMATION_SCALEKEY_ = 2u;
+static constexpr DWORD D3DRMANIMATION_POSITIONKEY_ = 3u;
+
+using D3DRMOBJECTCALLBACK_ = void (CDECL *)(void *obj, void *arg);
+using D3DRMFRAMEMOVECALLBACK_ = void (CDECL *)(void *frame, void *ctx, D3DVALUE delta);
+using D3DRMUPDATECALLBACK_ = void (CDECL *)(void *device, void *ctx, int count, void *rects);
+using D3DRMUSERVISUALCALLBACK_ = int (CDECL *)(void *visual, void *ctx, DWORD reason, void *dev, void *vp);
+
+/* GUIDs */
+static constexpr GUID CLSID_CDirect3DRM_             = { 0x4516ec41, 0x8f20, 0x11d0, { 0x9b, 0x6d, 0x00, 0x00, 0xc0, 0x78, 0x1b, 0xc3 } };
+static constexpr GUID CLSID_CDirect3DRMDevice_       = { 0x4fa3568e, 0x623f, 0x11cf, { 0xac, 0x4a, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID CLSID_CDirect3DRMViewport_     = { 0x4fa3568f, 0x623f, 0x11cf, { 0xac, 0x4a, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID CLSID_CDirect3DRMFrame_        = { 0x4fa35690, 0x623f, 0x11cf, { 0xac, 0x4a, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID CLSID_CDirect3DRMMesh_         = { 0x4fa35691, 0x623f, 0x11cf, { 0xac, 0x4a, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID CLSID_CDirect3DRMMeshBuilder_  = { 0x4fa35692, 0x623f, 0x11cf, { 0xac, 0x4a, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID CLSID_CDirect3DRMFace_         = { 0x4fa35693, 0x623f, 0x11cf, { 0xac, 0x4a, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID CLSID_CDirect3DRMLight_        = { 0x4fa35694, 0x623f, 0x11cf, { 0xac, 0x4a, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID CLSID_CDirect3DRMTexture_      = { 0x4fa35695, 0x623f, 0x11cf, { 0xac, 0x4a, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID CLSID_CDirect3DRMWrap_         = { 0x4fa35696, 0x623f, 0x11cf, { 0xac, 0x4a, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID CLSID_CDirect3DRMMaterial_     = { 0x4fa35697, 0x623f, 0x11cf, { 0xac, 0x4a, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID CLSID_CDirect3DRMAnimation_    = { 0x4fa35698, 0x623f, 0x11cf, { 0xac, 0x4a, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID CLSID_CDirect3DRMAnimationSet_ = { 0x4fa35699, 0x623f, 0x11cf, { 0xac, 0x4a, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID CLSID_CDirect3DRMUserVisual_   = { 0x4fa3569a, 0x623f, 0x11cf, { 0xac, 0x4a, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+
+static constexpr GUID IID_IUnknown_                  = { 0x00000000, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+static constexpr GUID IID_IClassFactory_             = { 0x00000001, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+static constexpr GUID IID_IDirect3DRM_               = { 0x2bc49361, 0x8327, 0x11cf, { 0xac, 0x4a, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID IID_IDirect3DRM2_              = { 0x4516ecc8, 0x8f20, 0x11d0, { 0x9b, 0x6d, 0x00, 0x00, 0xc0, 0x78, 0x1b, 0xc3 } };
+static constexpr GUID IID_IDirect3DRM3_              = { 0x4516ec83, 0x8f20, 0x11d0, { 0x9b, 0x6d, 0x00, 0x00, 0xc0, 0x78, 0x1b, 0xc3 } };
+static constexpr GUID IID_IDirect3DRMObject_         = { 0xeb16cb00, 0xd271, 0x11ce, { 0xac, 0x48, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID IID_IDirect3DRMVisual_         = { 0xeb16cb04, 0xd271, 0x11ce, { 0xac, 0x48, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID IID_IDirect3DRMDevice_         = { 0xe9e19280, 0x6e05, 0x11cf, { 0xac, 0x4a, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID IID_IDirect3DRMDevice2_        = { 0x4516ec78, 0x8f20, 0x11d0, { 0x9b, 0x6d, 0x00, 0x00, 0xc0, 0x78, 0x1b, 0xc3 } };
+static constexpr GUID IID_IDirect3DRMDevice3_        = { 0x549f498b, 0xbfeb, 0x11d1, { 0x8e, 0xd8, 0x00, 0xa0, 0xc9, 0x67, 0xa4, 0x82 } };
+static constexpr GUID IID_IDirect3DRMWinDevice_      = { 0xc5016cc0, 0xd273, 0x11ce, { 0xac, 0x48, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID IID_IDirect3DRMViewport_       = { 0xeb16cb02, 0xd271, 0x11ce, { 0xac, 0x48, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID IID_IDirect3DRMViewport2_      = { 0x4a1b1be6, 0xbfed, 0x11d1, { 0x8e, 0xd8, 0x00, 0xa0, 0xc9, 0x67, 0xa4, 0x82 } };
+static constexpr GUID IID_IDirect3DRMFrame_          = { 0xeb16cb03, 0xd271, 0x11ce, { 0xac, 0x48, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID IID_IDirect3DRMFrame2_         = { 0xc3dfbd60, 0x3988, 0x11d0, { 0x9e, 0xc2, 0x00, 0x00, 0xc0, 0x29, 0x1a, 0xc3 } };
+static constexpr GUID IID_IDirect3DRMFrame3_         = { 0xff6b7f70, 0xa40e, 0x11d1, { 0x91, 0xf9, 0x00, 0x00, 0xf8, 0x75, 0x8e, 0x66 } };
+static constexpr GUID IID_IDirect3DRMMesh_           = { 0xa3a80d01, 0x6e12, 0x11cf, { 0xac, 0x4a, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID IID_IDirect3DRMMeshBuilder_    = { 0xa3a80d02, 0x6e12, 0x11cf, { 0xac, 0x4a, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID IID_IDirect3DRMMeshBuilder2_   = { 0x4516ec77, 0x8f20, 0x11d0, { 0x9b, 0x6d, 0x00, 0x00, 0xc0, 0x78, 0x1b, 0xc3 } };
+static constexpr GUID IID_IDirect3DRMMeshBuilder3_   = { 0x4516ec82, 0x8f20, 0x11d0, { 0x9b, 0x6d, 0x00, 0x00, 0xc0, 0x78, 0x1b, 0xc3 } };
+static constexpr GUID IID_IDirect3DRMFace_           = { 0xeb16cb07, 0xd271, 0x11ce, { 0xac, 0x48, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID IID_IDirect3DRMFace2_          = { 0x4516ec81, 0x8f20, 0x11d0, { 0x9b, 0x6d, 0x00, 0x00, 0xc0, 0x78, 0x1b, 0xc3 } };
+static constexpr GUID IID_IDirect3DRMLight_          = { 0xeb16cb08, 0xd271, 0x11ce, { 0xac, 0x48, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID IID_IDirect3DRMTexture_        = { 0xeb16cb09, 0xd271, 0x11ce, { 0xac, 0x48, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID IID_IDirect3DRMTexture2_       = { 0x120f30c0, 0x1629, 0x11d0, { 0x94, 0x1c, 0x00, 0x80, 0xc8, 0x0c, 0xfa, 0x7b } };
+static constexpr GUID IID_IDirect3DRMTexture3_       = { 0xff6b7f73, 0xa40e, 0x11d1, { 0x91, 0xf9, 0x00, 0x00, 0xf8, 0x75, 0x8e, 0x66 } };
+static constexpr GUID IID_IDirect3DRMWrap_           = { 0xeb16cb0a, 0xd271, 0x11ce, { 0xac, 0x48, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID IID_IDirect3DRMMaterial_       = { 0xeb16cb0b, 0xd271, 0x11ce, { 0xac, 0x48, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID IID_IDirect3DRMMaterial2_      = { 0xff6b7f75, 0xa40e, 0x11d1, { 0x91, 0xf9, 0x00, 0x00, 0xf8, 0x75, 0x8e, 0x66 } };
+static constexpr GUID IID_IDirect3DRMAnimation_      = { 0xeb16cb0d, 0xd271, 0x11ce, { 0xac, 0x48, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID IID_IDirect3DRMAnimation2_     = { 0xff6b7f77, 0xa40e, 0x11d1, { 0x91, 0xf9, 0x00, 0x00, 0xf8, 0x75, 0x8e, 0x66 } };
+static constexpr GUID IID_IDirect3DRMAnimationSet_   = { 0xeb16cb0e, 0xd271, 0x11ce, { 0xac, 0x48, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID IID_IDirect3DRMAnimationSet2_  = { 0xff6b7f79, 0xa40e, 0x11d1, { 0x91, 0xf9, 0x00, 0x00, 0xf8, 0x75, 0x8e, 0x66 } };
+static constexpr GUID IID_IDirect3DRMUserVisual_     = { 0x59163de0, 0x6d43, 0x11cf, { 0xac, 0x4a, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID IID_IDirect3DRMDeviceArray_    = { 0xeb16cb10, 0xd271, 0x11ce, { 0xac, 0x48, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID IID_IDirect3DRMViewportArray_  = { 0xeb16cb11, 0xd271, 0x11ce, { 0xac, 0x48, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID IID_IDirect3DRMFrameArray_     = { 0xeb16cb12, 0xd271, 0x11ce, { 0xac, 0x48, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID IID_IDirect3DRMVisualArray_    = { 0xeb16cb13, 0xd271, 0x11ce, { 0xac, 0x48, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID IID_IDirect3DRMLightArray_     = { 0xeb16cb14, 0xd271, 0x11ce, { 0xac, 0x48, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID IID_IDirect3DRMFaceArray_      = { 0xeb16cb17, 0xd271, 0x11ce, { 0xac, 0x48, 0x00, 0x00, 0xc0, 0x38, 0x25, 0xa1 } };
+static constexpr GUID IID_IDirect3DRMAnimationArray_ = { 0xd5f1cae0, 0x4bd7, 0x11d1, { 0xb9, 0x74, 0x00, 0x60, 0x08, 0x3e, 0x45, 0xf3 } };
+
+static bool guid_eq(const GUID &a, const GUID &b) { return memcmp(&a, &b, sizeof(GUID)) == 0; }
+
+static std::atomic<LONG> g_dll_objects{0};
+static std::atomic<LONG> g_server_locks{0};
+static pthread_mutex_t g_d3drm_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static bool probe_read_guid(const GUID *g) { return g && tt_mem_readable(g, sizeof(GUID)); }
+static bool probe_out_ptr(void **out) { return out && tt_mem_writable(out, sizeof(void *)); }
+static bool probe_array_r(const void *p, size_t cnt, size_t elem_sz)
+{
+    if (!cnt) return true;
+    size_t bytes = 0;
+    if (!p || __builtin_mul_overflow(cnt, elem_sz, &bytes)) return false;
+    return tt_mem_readable(p, bytes);
+}
+static bool probe_array_w(void *p, size_t cnt, size_t elem_sz)
+{
+    if (!cnt) return true;
+    size_t bytes = 0;
+    if (!p || __builtin_mul_overflow(cnt, elem_sz, &bytes)) return false;
+    return tt_mem_writable(p, bytes);
+}
+
+static BYTE color_byte(D3DVALUE c)
+{
+    if (!(c > 0.0f)) return 0u;
+    if (c >= 1.0f) return 0xffu;
+    return (BYTE)floorf(c * 255.0f);
+}
+
+static D3DCOLOR make_rgba(D3DVALUE r, D3DVALUE g, D3DVALUE b, D3DVALUE a)
+{
+    return ((D3DCOLOR)color_byte(a) << 24) | ((D3DCOLOR)color_byte(r) << 16) |
+           ((D3DCOLOR)color_byte(g) << 8) | (D3DCOLOR)color_byte(b);
+}
+
+static void mat_identity(D3DRMMATRIX4D_ m)
+{
+    memset(m, 0, sizeof(D3DRMMATRIX4D_));
+    m[0][0] = m[1][1] = m[2][2] = m[3][3] = 1.0f;
+}
+
+static void mat_mul(D3DRMMATRIX4D_ out, const D3DRMMATRIX4D_ a, const D3DRMMATRIX4D_ b)
+{
+    D3DRMMATRIX4D_ t;
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++)
+            t[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j] + a[i][3] * b[3][j];
+    memcpy(out, t, sizeof t);
+}
+
+static void mat_combine(D3DRMMATRIX4D_ cur, DWORD combine, const D3DRMMATRIX4D_ m)
+{
+    if (combine == 0 /* D3DRMCOMBINE_REPLACE */) memcpy(cur, m, sizeof(D3DRMMATRIX4D_));
+    else if (combine == 1 /* D3DRMCOMBINE_BEFORE */) mat_mul(cur, m, cur);
+    else mat_mul(cur, cur, m);
+}
+
+static bool mat_invert(D3DRMMATRIX4D_ inv, const D3DRMMATRIX4D_ m)
+{
+    double a[4][8];
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            a[i][j] = m[i][j];
+            a[i][j + 4] = (i == j) ? 1.0 : 0.0;
+        }
+    }
+    for (int col = 0; col < 4; col++) {
+        int piv = col;
+        double best = fabs(a[col][col]);
+        for (int r = col + 1; r < 4; r++) {
+            double v = fabs(a[r][col]);
+            if (v > best) { best = v; piv = r; }
+        }
+        if (best < 1e-12) return false;
+        if (piv != col)
+            for (int j = 0; j < 8; j++) std::swap(a[col][j], a[piv][j]);
+        double d = a[col][col];
+        for (int j = 0; j < 8; j++) a[col][j] /= d;
+        for (int r = 0; r < 4; r++) {
+            if (r == col) continue;
+            double f = a[r][col];
+            for (int j = 0; j < 8; j++) a[r][j] -= f * a[col][j];
+        }
+    }
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++)
+            inv[i][j] = (float)a[i][j + 4];
+    return true;
+}
+
+static D3DVECTOR_ vec_transform(const D3DRMMATRIX4D_ m, const D3DVECTOR_ &s)
+{
+    D3DVECTOR_ d;
+    float w = s.x * m[0][3] + s.y * m[1][3] + s.z * m[2][3] + m[3][3];
+    d.x = s.x * m[0][0] + s.y * m[1][0] + s.z * m[2][0] + m[3][0];
+    d.y = s.x * m[0][1] + s.y * m[1][1] + s.z * m[2][1] + m[3][1];
+    d.z = s.x * m[0][2] + s.y * m[1][2] + s.z * m[2][2] + m[3][2];
+    if (w != 0.0f && w != 1.0f) { d.x /= w; d.y /= w; d.z /= w; }
+    return d;
+}
+
+/* ------------------------------------------------------------------ shared object base */
+
+struct DestroyCb { D3DRMOBJECTCALLBACK_ cb; void *ctx; };
+
+struct ObjState {
+    std::atomic<LONG> ref{1};
+    DWORD appdata = 0;
+    const char *classname;
+    std::string name;
+    std::vector<DestroyCb> destroy_cbs;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+
+    explicit ObjState(const char *cls) : classname(cls) { g_dll_objects.fetch_add(1, std::memory_order_relaxed); }
+    ~ObjState() { pthread_mutex_destroy(&mu); g_dll_objects.fetch_sub(1, std::memory_order_relaxed); }
+
+    bool try_addref()
+    {
+        LONG cur = ref.load(std::memory_order_acquire);
+        while (cur > 0) {
+            if (ref.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel, std::memory_order_acquire))
+                return true;
+        }
+        return false;
+    }
+
+    HRESULT add_destroy_cb(D3DRMOBJECTCALLBACK_ cb, void *ctx)
+    {
+        if (!cb) return D3DRMERR_BADVALUE_;
+        tt::ScopedLock l(mu);
+        destroy_cbs.insert(destroy_cbs.begin(), { cb, ctx });
+        return D3DRM_OK_;
+    }
+    HRESULT del_destroy_cb(D3DRMOBJECTCALLBACK_ cb, void *ctx)
+    {
+        if (!cb) return D3DRMERR_BADVALUE_;
+        tt::ScopedLock l(mu);
+        for (auto it = destroy_cbs.begin(); it != destroy_cbs.end(); ++it) {
+            if (it->cb == cb && it->ctx == ctx) { destroy_cbs.erase(it); break; }
+        }
+        return D3DRM_OK_;
+    }
+    void fire_destroy_cbs(void *iface)
+    {
+        std::vector<DestroyCb> cbs;
+        { tt::ScopedLock l(mu); cbs.swap(destroy_cbs); }
+        for (auto &c : cbs) c.cb(iface, c.ctx);
+    }
+    HRESULT set_name(const char *s)
+    {
+        if (!s) { tt::ScopedLock l(mu); name.clear(); return D3DRM_OK_; }
+        size_t n = 0;
+        if (!tt_safe_strnlen(s, 1, 4096, &n) || n >= 4096) return E_INVALIDARG;
+        tt::ScopedLock l(mu);
+        name.assign(s, n);
+        return D3DRM_OK_;
+    }
+    HRESULT get_name(DWORD *sz, char *out)
+    {
+        if (!sz || !tt_mem_writable(sz, sizeof(DWORD))) return E_INVALIDARG;
+        tt::ScopedLock l(mu);
+        DWORD req = name.empty() ? 0u : (DWORD)(name.size() + 1);
+        if (out) {
+            if (*sz < req) return E_INVALIDARG;
+            if (req && !tt_mem_writable(out, req)) return E_INVALIDARG;
+            if (req) memcpy(out, name.c_str(), req);
+            else if (*sz && tt_mem_writable(out, 1)) *out = 0;
+        }
+        *sz = req;
+        return D3DRM_OK_;
+    }
+    HRESULT get_class_name(DWORD *sz, char *out)
+    {
+        if (!sz || !tt_mem_writable(sz, sizeof(DWORD))) return E_INVALIDARG;
+        DWORD req = (DWORD)(strlen(classname) + 1);
+        if (out) {
+            if (*sz < req || !tt_mem_writable(out, req)) return E_INVALIDARG;
+            memcpy(out, classname, req);
+        }
+        *sz = req;
+        return D3DRM_OK_;
+    }
+};
+
+/* ------------------------------------------------------------------ COM interfaces */
+
+struct ID3DRMObject : tt::IUnknown {
+    virtual HRESULT WINAPI Clone(tt::IUnknown *outer, const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI AddDestroyCallback(D3DRMOBJECTCALLBACK_ cb, void *ctx) = 0;
+    virtual HRESULT WINAPI DeleteDestroyCallback(D3DRMOBJECTCALLBACK_ cb, void *ctx) = 0;
+    virtual HRESULT WINAPI SetAppData(DWORD data) = 0;
+    virtual DWORD WINAPI GetAppData() = 0;
+    virtual HRESULT WINAPI SetName(const char *name) = 0;
+    virtual HRESULT WINAPI GetName(DWORD *size, char *name) = 0;
+    virtual HRESULT WINAPI GetClassName(DWORD *size, char *name) = 0;
+};
+
+struct ID3DRMArray : tt::IUnknown {
+    virtual DWORD WINAPI GetSize() = 0;
+    virtual HRESULT WINAPI GetElement(DWORD index, void **out) = 0;
+};
+
+class D3DRMArray final : public ID3DRMArray {
+    std::atomic<LONG> ref_{1};
+    GUID iid_;
+    std::vector<tt::IUnknown *> items_;
+public:
+    D3DRMArray(const GUID &iid, std::vector<tt::IUnknown *> items) : iid_(iid), items_(std::move(items))
+    {
+        g_dll_objects.fetch_add(1, std::memory_order_relaxed);
+    }
+    ~D3DRMArray()
+    {
+        for (auto *p : items_) if (p) p->Release();
+        g_dll_objects.fetch_sub(1, std::memory_order_relaxed);
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!probe_out_ptr(out)) return E_POINTER;
+        *out = nullptr;
+        if (!probe_read_guid(&iid)) return E_INVALIDARG;
+        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, iid_)) { AddRef(); *out = this; return D3DRM_OK_; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG WINAPI Release() override
+    {
+        LONG r = ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+    DWORD WINAPI GetSize() override { return (DWORD)items_.size(); }
+    HRESULT WINAPI GetElement(DWORD index, void **out) override
+    {
+        if (!probe_out_ptr(out)) return E_INVALIDARG;
+        *out = nullptr;
+        if (index >= items_.size()) return D3DRMERR_BADVALUE_;
+        if (items_[index]) items_[index]->AddRef();
+        *out = items_[index];
+        return D3DRM_OK_;
+    }
+};
+
+/* Helper macro for ID3DRMObject methods forwarding to ObjState */
+#define D3DRM_OBJ_METHODS(ST, OWNER_IFACE) \
+    HRESULT WINAPI AddDestroyCallback(D3DRMOBJECTCALLBACK_ cb, void *ctx) override { return (ST).add_destroy_cb(cb, ctx); } \
+    HRESULT WINAPI DeleteDestroyCallback(D3DRMOBJECTCALLBACK_ cb, void *ctx) override { return (ST).del_destroy_cb(cb, ctx); } \
+    HRESULT WINAPI SetAppData(DWORD data) override { tt::ScopedLock l((ST).mu); (ST).appdata = data; return D3DRM_OK_; } \
+    DWORD WINAPI GetAppData() override { tt::ScopedLock l((ST).mu); return (ST).appdata; } \
+    HRESULT WINAPI SetName(const char *n) override { return (ST).set_name(n); } \
+    HRESULT WINAPI GetName(DWORD *sz, char *n) override { return (ST).get_name(sz, n); } \
+    HRESULT WINAPI GetClassName(DWORD *sz, char *n) override { return (ST).get_class_name(sz, n); }
+
+/* ------------------------------------------------------------------ Material */
+
+struct ID3DRMMaterial2 : ID3DRMObject {
+    virtual HRESULT WINAPI SetPower(D3DVALUE power) = 0;
+    virtual HRESULT WINAPI SetSpecular(D3DVALUE r, D3DVALUE g, D3DVALUE b) = 0;
+    virtual HRESULT WINAPI SetEmissive(D3DVALUE r, D3DVALUE g, D3DVALUE b) = 0;
+    virtual D3DVALUE WINAPI GetPower() = 0;
+    virtual HRESULT WINAPI GetSpecular(D3DVALUE *r, D3DVALUE *g, D3DVALUE *b) = 0;
+    virtual HRESULT WINAPI GetEmissive(D3DVALUE *r, D3DVALUE *g, D3DVALUE *b) = 0;
+    virtual HRESULT WINAPI GetAmbient(D3DVALUE *r, D3DVALUE *g, D3DVALUE *b) = 0;
+    virtual HRESULT WINAPI SetAmbient(D3DVALUE r, D3DVALUE g, D3DVALUE b) = 0;
+};
+
+class D3DRMMaterial final : public ID3DRMMaterial2 {
+    ObjState st_{"Material"};
+    D3DVALUE power_ = 0.0f;
+    D3DVALUE sr_ = 1.0f, sg_ = 1.0f, sb_ = 1.0f;
+    D3DVALUE er_ = 0.0f, eg_ = 0.0f, eb_ = 0.0f;
+    D3DVALUE ar_ = 0.0f, ag_ = 0.0f, ab_ = 0.0f;
+public:
+    explicit D3DRMMaterial(D3DVALUE p = 0.0f) : power_(p) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!probe_out_ptr(out)) return E_POINTER;
+        *out = nullptr;
+        if (!probe_read_guid(&iid)) return E_INVALIDARG;
+        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRMObject_) ||
+            guid_eq(iid, IID_IDirect3DRMMaterial_) || guid_eq(iid, IID_IDirect3DRMMaterial2_)) {
+            AddRef(); *out = this; return D3DRM_OK_;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)st_.ref.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG WINAPI Release() override
+    {
+        LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) { st_.fire_destroy_cbs(this); delete this; }
+        return (ULONG)r;
+    }
+    HRESULT WINAPI Clone(tt::IUnknown *outer, const GUID &iid, void **out) override
+    {
+        if (outer) return CLASS_E_NOAGGREGATION;
+        if (!probe_out_ptr(out)) return E_POINTER;
+        auto *m = new D3DRMMaterial(0.0f);
+        { tt::ScopedLock l(st_.mu); m->power_ = power_; m->sr_ = sr_; m->sg_ = sg_; m->sb_ = sb_; m->er_ = er_; m->eg_ = eg_; m->eb_ = eb_; m->ar_ = ar_; m->ag_ = ag_; m->ab_ = ab_; }
+        HRESULT hr = m->QueryInterface(iid, out);
+        m->Release();
+        return hr;
+    }
+    D3DRM_OBJ_METHODS(st_, this)
+    HRESULT WINAPI SetPower(D3DVALUE p) override { tt::ScopedLock l(st_.mu); power_ = p; return D3DRM_OK_; }
+    HRESULT WINAPI SetSpecular(D3DVALUE r, D3DVALUE g, D3DVALUE b) override { tt::ScopedLock l(st_.mu); sr_ = r; sg_ = g; sb_ = b; return D3DRM_OK_; }
+    HRESULT WINAPI SetEmissive(D3DVALUE r, D3DVALUE g, D3DVALUE b) override { tt::ScopedLock l(st_.mu); er_ = r; eg_ = g; eb_ = b; return D3DRM_OK_; }
+    D3DVALUE WINAPI GetPower() override { tt::ScopedLock l(st_.mu); return power_; }
+    HRESULT WINAPI GetSpecular(D3DVALUE *r, D3DVALUE *g, D3DVALUE *b) override
+    {
+        if (!r || !g || !b || !tt_mem_writable(r, 4) || !tt_mem_writable(g, 4) || !tt_mem_writable(b, 4)) return E_INVALIDARG;
+        tt::ScopedLock l(st_.mu); *r = sr_; *g = sg_; *b = sb_; return D3DRM_OK_;
+    }
+    HRESULT WINAPI GetEmissive(D3DVALUE *r, D3DVALUE *g, D3DVALUE *b) override
+    {
+        if (!r || !g || !b || !tt_mem_writable(r, 4) || !tt_mem_writable(g, 4) || !tt_mem_writable(b, 4)) return E_INVALIDARG;
+        tt::ScopedLock l(st_.mu); *r = er_; *g = eg_; *b = eb_; return D3DRM_OK_;
+    }
+    HRESULT WINAPI GetAmbient(D3DVALUE *r, D3DVALUE *g, D3DVALUE *b) override
+    {
+        if (!r || !g || !b || !tt_mem_writable(r, 4) || !tt_mem_writable(g, 4) || !tt_mem_writable(b, 4)) return E_INVALIDARG;
+        tt::ScopedLock l(st_.mu); *r = ar_; *g = ag_; *b = ab_; return D3DRM_OK_;
+    }
+    HRESULT WINAPI SetAmbient(D3DVALUE r, D3DVALUE g, D3DVALUE b) override { tt::ScopedLock l(st_.mu); ar_ = r; ag_ = g; ab_ = b; return D3DRM_OK_; }
+};
+
+/* ------------------------------------------------------------------ Light */
+
+struct ID3DRMLight : ID3DRMObject {
+    virtual HRESULT WINAPI SetType(DWORD type) = 0;
+    virtual HRESULT WINAPI SetColor(D3DCOLOR color) = 0;
+    virtual HRESULT WINAPI SetColorRGB(D3DVALUE r, D3DVALUE g, D3DVALUE b) = 0;
+    virtual HRESULT WINAPI SetRange(D3DVALUE range) = 0;
+    virtual HRESULT WINAPI SetUmbra(D3DVALUE umbra) = 0;
+    virtual HRESULT WINAPI SetPenumbra(D3DVALUE penumbra) = 0;
+    virtual HRESULT WINAPI SetConstantAttenuation(D3DVALUE v) = 0;
+    virtual HRESULT WINAPI SetLinearAttenuation(D3DVALUE v) = 0;
+    virtual HRESULT WINAPI SetQuadraticAttenuation(D3DVALUE v) = 0;
+    virtual D3DVALUE WINAPI GetRange() = 0;
+    virtual D3DVALUE WINAPI GetUmbra() = 0;
+    virtual D3DVALUE WINAPI GetPenumbra() = 0;
+    virtual D3DVALUE WINAPI GetConstantAttenuation() = 0;
+    virtual D3DVALUE WINAPI GetLinearAttenuation() = 0;
+    virtual D3DVALUE WINAPI GetQuadraticAttenuation() = 0;
+    virtual D3DCOLOR WINAPI GetColor() = 0;
+    virtual DWORD WINAPI GetType() = 0;
+    virtual HRESULT WINAPI SetEnableFrame(tt::IUnknown *frame) = 0;
+    virtual HRESULT WINAPI GetEnableFrame(tt::IUnknown **frame) = 0;
+};
+
+class D3DRMLight final : public ID3DRMLight {
+    ObjState st_{"Light"};
+    DWORD type_ = 0;
+    D3DCOLOR color_ = 0xffffffffu;
+    D3DVALUE range_ = 256.0f, umbra_ = 0.4f, penumbra_ = 0.5f;
+    D3DVALUE catt_ = 1.0f, latt_ = 0.0f, qatt_ = 0.0f;
+    tt::IUnknown *enable_frame_ = nullptr;
+public:
+    D3DRMLight(DWORD t = 0, D3DCOLOR c = 0xffffffffu) : type_(t), color_(c) {}
+    ~D3DRMLight() { if (enable_frame_) enable_frame_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!probe_out_ptr(out)) return E_POINTER;
+        *out = nullptr;
+        if (!probe_read_guid(&iid)) return E_INVALIDARG;
+        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRMObject_) || guid_eq(iid, IID_IDirect3DRMLight_)) {
+            AddRef(); *out = this; return D3DRM_OK_;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)st_.ref.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG WINAPI Release() override
+    {
+        LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) { st_.fire_destroy_cbs(this); delete this; }
+        return (ULONG)r;
+    }
+    HRESULT WINAPI Clone(tt::IUnknown *outer, const GUID &iid, void **out) override
+    {
+        if (outer) return CLASS_E_NOAGGREGATION;
+        if (!probe_out_ptr(out)) return E_POINTER;
+        auto *lt = new D3DRMLight(0, 0xffffffffu);
+        { tt::ScopedLock l(st_.mu); lt->type_ = type_; lt->color_ = color_; lt->range_ = range_; lt->umbra_ = umbra_; lt->penumbra_ = penumbra_; lt->catt_ = catt_; lt->latt_ = latt_; lt->qatt_ = qatt_; }
+        HRESULT hr = lt->QueryInterface(iid, out);
+        lt->Release();
+        return hr;
+    }
+    D3DRM_OBJ_METHODS(st_, this)
+    HRESULT WINAPI SetType(DWORD t) override { if (t > 4) return D3DRMERR_BADVALUE_; tt::ScopedLock l(st_.mu); type_ = t; return D3DRM_OK_; }
+    HRESULT WINAPI SetColor(D3DCOLOR c) override { tt::ScopedLock l(st_.mu); color_ = c; return D3DRM_OK_; }
+    HRESULT WINAPI SetColorRGB(D3DVALUE r, D3DVALUE g, D3DVALUE b) override { tt::ScopedLock l(st_.mu); color_ = make_rgba(r, g, b, 1.0f); return D3DRM_OK_; }
+    HRESULT WINAPI SetRange(D3DVALUE v) override { tt::ScopedLock l(st_.mu); range_ = v; return D3DRM_OK_; }
+    HRESULT WINAPI SetUmbra(D3DVALUE v) override { tt::ScopedLock l(st_.mu); umbra_ = v; return D3DRM_OK_; }
+    HRESULT WINAPI SetPenumbra(D3DVALUE v) override { tt::ScopedLock l(st_.mu); penumbra_ = v; return D3DRM_OK_; }
+    HRESULT WINAPI SetConstantAttenuation(D3DVALUE v) override { tt::ScopedLock l(st_.mu); catt_ = v; return D3DRM_OK_; }
+    HRESULT WINAPI SetLinearAttenuation(D3DVALUE v) override { tt::ScopedLock l(st_.mu); latt_ = v; return D3DRM_OK_; }
+    HRESULT WINAPI SetQuadraticAttenuation(D3DVALUE v) override { tt::ScopedLock l(st_.mu); qatt_ = v; return D3DRM_OK_; }
+    D3DVALUE WINAPI GetRange() override { tt::ScopedLock l(st_.mu); return range_; }
+    D3DVALUE WINAPI GetUmbra() override { tt::ScopedLock l(st_.mu); return umbra_; }
+    D3DVALUE WINAPI GetPenumbra() override { tt::ScopedLock l(st_.mu); return penumbra_; }
+    D3DVALUE WINAPI GetConstantAttenuation() override { tt::ScopedLock l(st_.mu); return catt_; }
+    D3DVALUE WINAPI GetLinearAttenuation() override { tt::ScopedLock l(st_.mu); return latt_; }
+    D3DVALUE WINAPI GetQuadraticAttenuation() override { tt::ScopedLock l(st_.mu); return qatt_; }
+    D3DCOLOR WINAPI GetColor() override { tt::ScopedLock l(st_.mu); return color_; }
+    DWORD WINAPI GetType() override { tt::ScopedLock l(st_.mu); return type_; }
+    HRESULT WINAPI SetEnableFrame(tt::IUnknown *f) override
+    {
+        tt::IUnknown *old = nullptr;
+        if (f) f->AddRef();
+        { tt::ScopedLock l(st_.mu); old = enable_frame_; enable_frame_ = f; }
+        if (old) old->Release();
+        return D3DRM_OK_;
+    }
+    HRESULT WINAPI GetEnableFrame(tt::IUnknown **out) override
+    {
+        if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+        tt::ScopedLock l(st_.mu);
+        if (enable_frame_) enable_frame_->AddRef();
+        *out = enable_frame_;
+        return D3DRM_OK_;
+    }
+};
+
+/* ------------------------------------------------------------------ Texture */
+
+struct ID3DRMTexture2 : ID3DRMObject {
+    virtual HRESULT WINAPI InitFromFile(const char *fn) = 0;
+    virtual HRESULT WINAPI InitFromSurface(tt::IUnknown *surf) = 0;
+    virtual HRESULT WINAPI InitFromResource(HANDLE res) = 0;
+    virtual HRESULT WINAPI Changed(BOOL pixels, BOOL palette) = 0;
+    virtual HRESULT WINAPI SetColors(DWORD c) = 0;
+    virtual HRESULT WINAPI SetShades(DWORD s) = 0;
+    virtual HRESULT WINAPI SetDecalSize(D3DVALUE w, D3DVALUE h) = 0;
+    virtual HRESULT WINAPI SetDecalOrigin(LONG x, LONG y) = 0;
+    virtual HRESULT WINAPI SetDecalScale(DWORD s) = 0;
+    virtual HRESULT WINAPI SetDecalTransparency(BOOL t) = 0;
+    virtual HRESULT WINAPI SetDecalTransparentColor(D3DCOLOR c) = 0;
+    virtual HRESULT WINAPI GetDecalSize(D3DVALUE *w, D3DVALUE *h) = 0;
+    virtual HRESULT WINAPI GetDecalOrigin(LONG *x, LONG *y) = 0;
+    virtual D3DRMIMAGE_ *WINAPI GetImage() = 0;
+    virtual DWORD WINAPI GetShades() = 0;
+    virtual DWORD WINAPI GetColors() = 0;
+    virtual DWORD WINAPI GetDecalScale() = 0;
+    virtual BOOL WINAPI GetDecalTransparency() = 0;
+    virtual D3DCOLOR WINAPI GetDecalTransparentColor() = 0;
+    virtual HRESULT WINAPI InitFromImage(D3DRMIMAGE_ *img) = 0;
+    virtual HRESULT WINAPI InitFromResource2(HANDLE mod, const char *name, const char *type) = 0;
+    virtual HRESULT WINAPI GenerateMIPMap(DWORD flags) = 0;
+};
+
+struct ID3DRMTexture3 : ID3DRMObject {
+    virtual HRESULT WINAPI InitFromFile(const char *fn) = 0;
+    virtual HRESULT WINAPI InitFromSurface(tt::IUnknown *surf) = 0;
+    virtual HRESULT WINAPI InitFromResource(HANDLE res) = 0;
+    virtual HRESULT WINAPI Changed(DWORD flags, DWORD rect_count, void *rects) = 0;
+    virtual HRESULT WINAPI SetColors(DWORD c) = 0;
+    virtual HRESULT WINAPI SetShades(DWORD s) = 0;
+    virtual HRESULT WINAPI SetDecalSize(D3DVALUE w, D3DVALUE h) = 0;
+    virtual HRESULT WINAPI SetDecalOrigin(LONG x, LONG y) = 0;
+    virtual HRESULT WINAPI SetDecalScale(DWORD s) = 0;
+    virtual HRESULT WINAPI SetDecalTransparency(BOOL t) = 0;
+    virtual HRESULT WINAPI SetDecalTransparentColor(D3DCOLOR c) = 0;
+    virtual HRESULT WINAPI GetDecalSize(D3DVALUE *w, D3DVALUE *h) = 0;
+    virtual HRESULT WINAPI GetDecalOrigin(LONG *x, LONG *y) = 0;
+    virtual D3DRMIMAGE_ *WINAPI GetImage() = 0;
+    virtual DWORD WINAPI GetShades() = 0;
+    virtual DWORD WINAPI GetColors() = 0;
+    virtual DWORD WINAPI GetDecalScale() = 0;
+    virtual BOOL WINAPI GetDecalTransparency() = 0;
+    virtual D3DCOLOR WINAPI GetDecalTransparentColor() = 0;
+    virtual HRESULT WINAPI InitFromImage(D3DRMIMAGE_ *img) = 0;
+    virtual HRESULT WINAPI InitFromResource2(HANDLE mod, const char *name, const char *type) = 0;
+    virtual HRESULT WINAPI GenerateMIPMap(DWORD flags) = 0;
+    virtual HRESULT WINAPI GetSurface(DWORD flags, tt::IUnknown **surf) = 0;
+    virtual HRESULT WINAPI SetCacheOptions(LONG imp, DWORD flags) = 0;
+    virtual HRESULT WINAPI GetCacheOptions(LONG *imp, DWORD *flags) = 0;
+    virtual HRESULT WINAPI SetDownsampleCallback(void *cb, void *ctx) = 0;
+    virtual HRESULT WINAPI SetValidationCallback(void *cb, void *ctx) = 0;
+};
+
+class D3DRMTexture final {
+public:
+    ObjState st_{"Texture"};
+    D3DRMIMAGE_ *image_ = nullptr;
+    tt::IUnknown *surface_ = nullptr;
+    DWORD colors_ = 8, shades_ = 16, decal_scale_ = 0;
+    D3DVALUE decal_w_ = 1.0f, decal_h_ = 1.0f;
+    LONG decal_x_ = 0, decal_y_ = 0;
+    BOOL decal_trans_ = FALSE;
+    D3DCOLOR decal_tcolor_ = 0;
+    LONG cache_imp_ = 0;
+    DWORD cache_flags_ = 0;
+
+    struct I2 final : ID3DRMTexture2 {
+        D3DRMTexture *t;
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return t->qi(iid, out); }
+        ULONG WINAPI AddRef() override { return t->addref(); }
+        ULONG WINAPI Release() override { return t->release(); }
+        HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override { return t->clone(o, iid, out); }
+        D3DRM_OBJ_METHODS(t->st_, this)
+        HRESULT WINAPI InitFromFile(const char *fn) override { size_t n = 0; return (fn && tt_safe_strnlen(fn, 1, 1024, &n) && n < 1024) ? D3DRM_OK_ : D3DRMERR_BADVALUE_; }
+        HRESULT WINAPI InitFromSurface(tt::IUnknown *s) override { return t->init_surface(s); }
+        HRESULT WINAPI InitFromResource(HANDLE r) override { return r ? D3DRM_OK_ : D3DRMERR_BADVALUE_; }
+        HRESULT WINAPI Changed(BOOL, BOOL) override { return D3DRM_OK_; }
+        HRESULT WINAPI SetColors(DWORD c) override { tt::ScopedLock l(t->st_.mu); t->colors_ = c; return D3DRM_OK_; }
+        HRESULT WINAPI SetShades(DWORD s) override { tt::ScopedLock l(t->st_.mu); t->shades_ = s; return D3DRM_OK_; }
+        HRESULT WINAPI SetDecalSize(D3DVALUE w, D3DVALUE h) override { tt::ScopedLock l(t->st_.mu); t->decal_w_ = w; t->decal_h_ = h; return D3DRM_OK_; }
+        HRESULT WINAPI SetDecalOrigin(LONG x, LONG y) override { tt::ScopedLock l(t->st_.mu); t->decal_x_ = x; t->decal_y_ = y; return D3DRM_OK_; }
+        HRESULT WINAPI SetDecalScale(DWORD s) override { tt::ScopedLock l(t->st_.mu); t->decal_scale_ = s; return D3DRM_OK_; }
+        HRESULT WINAPI SetDecalTransparency(BOOL v) override { tt::ScopedLock l(t->st_.mu); t->decal_trans_ = v ? TRUE : FALSE; return D3DRM_OK_; }
+        HRESULT WINAPI SetDecalTransparentColor(D3DCOLOR c) override { tt::ScopedLock l(t->st_.mu); t->decal_tcolor_ = c; return D3DRM_OK_; }
+        HRESULT WINAPI GetDecalSize(D3DVALUE *w, D3DVALUE *h) override
+        {
+            if ((w && !tt_mem_writable(w, 4)) || (h && !tt_mem_writable(h, 4))) return E_INVALIDARG;
+            tt::ScopedLock l(t->st_.mu); if (w) *w = t->decal_w_; if (h) *h = t->decal_h_; return D3DRM_OK_;
+        }
+        HRESULT WINAPI GetDecalOrigin(LONG *x, LONG *y) override
+        {
+            if ((x && !tt_mem_writable(x, 4)) || (y && !tt_mem_writable(y, 4))) return E_INVALIDARG;
+            tt::ScopedLock l(t->st_.mu); if (x) *x = t->decal_x_; if (y) *y = t->decal_y_; return D3DRM_OK_;
+        }
+        D3DRMIMAGE_ *WINAPI GetImage() override { tt::ScopedLock l(t->st_.mu); return t->image_; }
+        DWORD WINAPI GetShades() override { tt::ScopedLock l(t->st_.mu); return t->shades_; }
+        DWORD WINAPI GetColors() override { tt::ScopedLock l(t->st_.mu); return t->colors_; }
+        DWORD WINAPI GetDecalScale() override { tt::ScopedLock l(t->st_.mu); return t->decal_scale_; }
+        BOOL WINAPI GetDecalTransparency() override { tt::ScopedLock l(t->st_.mu); return t->decal_trans_; }
+        D3DCOLOR WINAPI GetDecalTransparentColor() override { tt::ScopedLock l(t->st_.mu); return t->decal_tcolor_; }
+        HRESULT WINAPI InitFromImage(D3DRMIMAGE_ *img) override { return t->init_image(img); }
+        HRESULT WINAPI InitFromResource2(HANDLE m, const char *n, const char *ty) override { (void)m; (void)n; (void)ty; return D3DRM_OK_; }
+        HRESULT WINAPI GenerateMIPMap(DWORD) override { return D3DRM_OK_; }
+    } i2;
+
+    struct I3 final : ID3DRMTexture3 {
+        D3DRMTexture *t;
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return t->qi(iid, out); }
+        ULONG WINAPI AddRef() override { return t->addref(); }
+        ULONG WINAPI Release() override { return t->release(); }
+        HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override { return t->clone(o, iid, out); }
+        D3DRM_OBJ_METHODS(t->st_, this)
+        HRESULT WINAPI InitFromFile(const char *fn) override { return t->i2.InitFromFile(fn); }
+        HRESULT WINAPI InitFromSurface(tt::IUnknown *s) override { return t->init_surface(s); }
+        HRESULT WINAPI InitFromResource(HANDLE r) override { return t->i2.InitFromResource(r); }
+        HRESULT WINAPI Changed(DWORD, DWORD, void *) override { return D3DRM_OK_; }
+        HRESULT WINAPI SetColors(DWORD c) override { return t->i2.SetColors(c); }
+        HRESULT WINAPI SetShades(DWORD s) override { return t->i2.SetShades(s); }
+        HRESULT WINAPI SetDecalSize(D3DVALUE w, D3DVALUE h) override { return t->i2.SetDecalSize(w, h); }
+        HRESULT WINAPI SetDecalOrigin(LONG x, LONG y) override { return t->i2.SetDecalOrigin(x, y); }
+        HRESULT WINAPI SetDecalScale(DWORD s) override { return t->i2.SetDecalScale(s); }
+        HRESULT WINAPI SetDecalTransparency(BOOL v) override { return t->i2.SetDecalTransparency(v); }
+        HRESULT WINAPI SetDecalTransparentColor(D3DCOLOR c) override { return t->i2.SetDecalTransparentColor(c); }
+        HRESULT WINAPI GetDecalSize(D3DVALUE *w, D3DVALUE *h) override { return t->i2.GetDecalSize(w, h); }
+        HRESULT WINAPI GetDecalOrigin(LONG *x, LONG *y) override { return t->i2.GetDecalOrigin(x, y); }
+        D3DRMIMAGE_ *WINAPI GetImage() override { return t->i2.GetImage(); }
+        DWORD WINAPI GetShades() override { return t->i2.GetShades(); }
+        DWORD WINAPI GetColors() override { return t->i2.GetColors(); }
+        DWORD WINAPI GetDecalScale() override { return t->i2.GetDecalScale(); }
+        BOOL WINAPI GetDecalTransparency() override { return t->i2.GetDecalTransparency(); }
+        D3DCOLOR WINAPI GetDecalTransparentColor() override { return t->i2.GetDecalTransparentColor(); }
+        HRESULT WINAPI InitFromImage(D3DRMIMAGE_ *img) override { return t->init_image(img); }
+        HRESULT WINAPI InitFromResource2(HANDLE m, const char *n, const char *ty) override { return t->i2.InitFromResource2(m, n, ty); }
+        HRESULT WINAPI GenerateMIPMap(DWORD f) override { return t->i2.GenerateMIPMap(f); }
+        HRESULT WINAPI GetSurface(DWORD, tt::IUnknown **out) override
+        {
+            if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+            tt::ScopedLock l(t->st_.mu);
+            if (!t->surface_) { *out = nullptr; return D3DRMERR_NOTFOUND_; }
+            t->surface_->AddRef(); *out = t->surface_; return D3DRM_OK_;
+        }
+        HRESULT WINAPI SetCacheOptions(LONG imp, DWORD fl) override { tt::ScopedLock l(t->st_.mu); t->cache_imp_ = imp; t->cache_flags_ = fl; return D3DRM_OK_; }
+        HRESULT WINAPI GetCacheOptions(LONG *imp, DWORD *fl) override
+        {
+            if ((imp && !tt_mem_writable(imp, 4)) || (fl && !tt_mem_writable(fl, 4))) return E_INVALIDARG;
+            tt::ScopedLock l(t->st_.mu); if (imp) *imp = t->cache_imp_; if (fl) *fl = t->cache_flags_; return D3DRM_OK_;
+        }
+        HRESULT WINAPI SetDownsampleCallback(void *, void *) override { return D3DRM_OK_; }
+        HRESULT WINAPI SetValidationCallback(void *, void *) override { return D3DRM_OK_; }
+    } i3;
+
+    D3DRMTexture() { i2.t = this; i3.t = this; }
+    ~D3DRMTexture() { if (surface_) surface_->Release(); }
+    ULONG addref() { return (ULONG)st_.ref.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG release()
+    {
+        LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) { st_.fire_destroy_cbs(&i2); delete this; }
+        return (ULONG)r;
+    }
+    HRESULT qi(const GUID &iid, void **out)
+    {
+        if (!probe_out_ptr(out)) return E_POINTER;
+        *out = nullptr;
+        if (!probe_read_guid(&iid)) return E_INVALIDARG;
+        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRMObject_) ||
+            guid_eq(iid, IID_IDirect3DRMVisual_) || guid_eq(iid, IID_IDirect3DRMTexture_) ||
+            guid_eq(iid, IID_IDirect3DRMTexture2_)) {
+            addref(); *out = &i2; return D3DRM_OK_;
+        }
+        if (guid_eq(iid, IID_IDirect3DRMTexture3_)) { addref(); *out = &i3; return D3DRM_OK_; }
+        return E_NOINTERFACE;
+    }
+    HRESULT init_image(D3DRMIMAGE_ *img)
+    {
+        if (!img || !tt_mem_readable(img, sizeof(D3DRMIMAGE_))) return D3DRMERR_BADVALUE_;
+        if (img->width <= 0 || img->height <= 0 || (img->depth != 8 && img->depth != 16 && img->depth != 24 && img->depth != 32))
+            return D3DRMERR_BADVALUE_;
+        tt::ScopedLock l(st_.mu);
+        image_ = img;
+        return D3DRM_OK_;
+    }
+    HRESULT init_surface(tt::IUnknown *s)
+    {
+        if (!s) return D3DRMERR_BADVALUE_;
+        s->AddRef();
+        tt::IUnknown *old = nullptr;
+        { tt::ScopedLock l(st_.mu); old = surface_; surface_ = s; }
+        if (old) old->Release();
+        return D3DRM_OK_;
+    }
+    HRESULT clone(tt::IUnknown *outer, const GUID &iid, void **out)
+    {
+        if (outer) return CLASS_E_NOAGGREGATION;
+        if (!probe_out_ptr(out)) return E_POINTER;
+        auto *c = new D3DRMTexture();
+        { tt::ScopedLock l(st_.mu); c->image_ = image_; c->colors_ = colors_; c->shades_ = shades_; c->decal_w_ = decal_w_; c->decal_h_ = decal_h_; }
+        HRESULT hr = c->qi(iid, out);
+        c->release();
+        return hr;
+    }
+};
+
+/* ------------------------------------------------------------------ Face */
+
+struct ID3DRMFace2 : ID3DRMObject {
+    virtual HRESULT WINAPI AddVertex(D3DVALUE x, D3DVALUE y, D3DVALUE z) = 0;
+    virtual HRESULT WINAPI AddVertexAndNormalIndexed(DWORD v, DWORD n) = 0;
+    virtual HRESULT WINAPI SetColorRGB(D3DVALUE r, D3DVALUE g, D3DVALUE b) = 0;
+    virtual HRESULT WINAPI SetColor(D3DCOLOR c) = 0;
+    virtual HRESULT WINAPI SetTexture(tt::IUnknown *tex) = 0;
+    virtual HRESULT WINAPI SetTextureCoordinates(DWORD v, D3DVALUE tu, D3DVALUE tv) = 0;
+    virtual HRESULT WINAPI SetMaterial(tt::IUnknown *mat) = 0;
+    virtual HRESULT WINAPI SetTextureTopology(BOOL wu, BOOL wv) = 0;
+    virtual HRESULT WINAPI GetVertex(DWORD idx, D3DVECTOR_ *v, D3DVECTOR_ *n) = 0;
+    virtual HRESULT WINAPI GetVertices(DWORD *count, D3DVECTOR_ *v, D3DVECTOR_ *n) = 0;
+    virtual HRESULT WINAPI GetTextureCoordinates(DWORD v, D3DVALUE *tu, D3DVALUE *tv) = 0;
+    virtual HRESULT WINAPI GetTextureTopology(BOOL *wu, BOOL *wv) = 0;
+    virtual HRESULT WINAPI GetNormal(D3DVECTOR_ *n) = 0;
+    virtual HRESULT WINAPI GetTexture(tt::IUnknown **tex) = 0;
+    virtual HRESULT WINAPI GetMaterial(tt::IUnknown **mat) = 0;
+    virtual int WINAPI GetVertexCount() = 0;
+    virtual int WINAPI GetVertexIndex(DWORD which) = 0;
+    virtual int WINAPI GetTextureCoordinateIndex(DWORD which) = 0;
+    virtual D3DCOLOR WINAPI GetColor() = 0;
+};
+
+class D3DRMFace final : public ID3DRMFace2 {
+    ObjState st_{"Face"};
+    std::vector<D3DVECTOR_> verts_;
+    std::vector<D3DVECTOR_> norms_;
+    std::vector<std::pair<D3DVALUE, D3DVALUE>> uvs_;
+    D3DCOLOR color_ = 0xffffffffu;
+    BOOL wrap_u_ = FALSE, wrap_v_ = FALSE;
+    tt::IUnknown *tex_ = nullptr, *mat_ = nullptr;
+public:
+    ~D3DRMFace() { if (tex_) tex_->Release(); if (mat_) mat_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!probe_out_ptr(out)) return E_POINTER;
+        *out = nullptr;
+        if (!probe_read_guid(&iid)) return E_INVALIDARG;
+        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRMObject_) ||
+            guid_eq(iid, IID_IDirect3DRMFace_) || guid_eq(iid, IID_IDirect3DRMFace2_)) {
+            AddRef(); *out = this; return D3DRM_OK_;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)st_.ref.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG WINAPI Release() override
+    {
+        LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) { st_.fire_destroy_cbs(this); delete this; }
+        return (ULONG)r;
+    }
+    HRESULT WINAPI Clone(tt::IUnknown *outer, const GUID &iid, void **out) override
+    {
+        if (outer) return CLASS_E_NOAGGREGATION;
+        if (!probe_out_ptr(out)) return E_POINTER;
+        auto *f = new D3DRMFace();
+        { tt::ScopedLock l(st_.mu); f->verts_ = verts_; f->norms_ = norms_; f->uvs_ = uvs_; f->color_ = color_; }
+        HRESULT hr = f->QueryInterface(iid, out);
+        f->Release();
+        return hr;
+    }
+    D3DRM_OBJ_METHODS(st_, this)
+    HRESULT WINAPI AddVertex(D3DVALUE x, D3DVALUE y, D3DVALUE z) override
+    {
+        tt::ScopedLock l(st_.mu);
+        verts_.push_back({ x, y, z });
+        norms_.push_back({ 0.0f, 0.0f, 0.0f });
+        uvs_.push_back({ 0.0f, 0.0f });
+        return D3DRM_OK_;
+    }
+    HRESULT WINAPI AddVertexAndNormalIndexed(DWORD, DWORD) override { return D3DRM_OK_; }
+    HRESULT WINAPI SetColorRGB(D3DVALUE r, D3DVALUE g, D3DVALUE b) override { tt::ScopedLock l(st_.mu); color_ = make_rgba(r, g, b, 1.0f); return D3DRM_OK_; }
+    HRESULT WINAPI SetColor(D3DCOLOR c) override { tt::ScopedLock l(st_.mu); color_ = c; return D3DRM_OK_; }
+    HRESULT WINAPI SetTexture(tt::IUnknown *t) override
+    {
+        if (t) t->AddRef();
+        tt::IUnknown *old = nullptr;
+        { tt::ScopedLock l(st_.mu); old = tex_; tex_ = t; }
+        if (old) old->Release();
+        return D3DRM_OK_;
+    }
+    HRESULT WINAPI SetTextureCoordinates(DWORD v, D3DVALUE tu, D3DVALUE tv) override
+    {
+        tt::ScopedLock l(st_.mu);
+        if (v >= uvs_.size()) return D3DRMERR_BADVALUE_;
+        uvs_[v] = { tu, tv };
+        return D3DRM_OK_;
+    }
+    HRESULT WINAPI SetMaterial(tt::IUnknown *m) override
+    {
+        if (m) m->AddRef();
+        tt::IUnknown *old = nullptr;
+        { tt::ScopedLock l(st_.mu); old = mat_; mat_ = m; }
+        if (old) old->Release();
+        return D3DRM_OK_;
+    }
+    HRESULT WINAPI SetTextureTopology(BOOL wu, BOOL wv) override { tt::ScopedLock l(st_.mu); wrap_u_ = wu ? TRUE : FALSE; wrap_v_ = wv ? TRUE : FALSE; return D3DRM_OK_; }
+    HRESULT WINAPI GetVertex(DWORD idx, D3DVECTOR_ *v, D3DVECTOR_ *n) override
+    {
+        tt::ScopedLock l(st_.mu);
+        if (idx >= verts_.size()) return D3DRMERR_BADVALUE_;
+        if (v) { if (!tt_mem_writable(v, sizeof *v)) return E_INVALIDARG; *v = verts_[idx]; }
+        if (n) { if (!tt_mem_writable(n, sizeof *n)) return E_INVALIDARG; *n = norms_[idx]; }
+        return D3DRM_OK_;
+    }
+    HRESULT WINAPI GetVertices(DWORD *cnt, D3DVECTOR_ *v, D3DVECTOR_ *n) override
+    {
+        if (!cnt || !tt_mem_writable(cnt, 4)) return E_INVALIDARG;
+        tt::ScopedLock l(st_.mu);
+        DWORD k = (DWORD)verts_.size();
+        if (v || n) {
+            if (*cnt < k) { *cnt = k; return D3DRMERR_BADVALUE_; }
+            if (v && k) { if (!probe_array_w(v, k, sizeof(D3DVECTOR_))) return E_INVALIDARG; memcpy(v, verts_.data(), (size_t)k * sizeof(D3DVECTOR_)); }
+            if (n && k) { if (!probe_array_w(n, k, sizeof(D3DVECTOR_))) return E_INVALIDARG; memcpy(n, norms_.data(), (size_t)k * sizeof(D3DVECTOR_)); }
+        }
+        *cnt = k;
+        return D3DRM_OK_;
+    }
+    HRESULT WINAPI GetTextureCoordinates(DWORD v, D3DVALUE *tu, D3DVALUE *tv) override
+    {
+        tt::ScopedLock l(st_.mu);
+        if (v >= uvs_.size()) return D3DRMERR_BADVALUE_;
+        if (tu) { if (!tt_mem_writable(tu, 4)) return E_INVALIDARG; *tu = uvs_[v].first; }
+        if (tv) { if (!tt_mem_writable(tv, 4)) return E_INVALIDARG; *tv = uvs_[v].second; }
+        return D3DRM_OK_;
+    }
+    HRESULT WINAPI GetTextureTopology(BOOL *wu, BOOL *wv) override
+    {
+        if ((wu && !tt_mem_writable(wu, 4)) || (wv && !tt_mem_writable(wv, 4))) return E_INVALIDARG;
+        tt::ScopedLock l(st_.mu); if (wu) *wu = wrap_u_; if (wv) *wv = wrap_v_; return D3DRM_OK_;
+    }
+    HRESULT WINAPI GetNormal(D3DVECTOR_ *n) override
+    {
+        if (!n || !tt_mem_writable(n, sizeof *n)) return E_INVALIDARG;
+        tt::ScopedLock l(st_.mu);
+        if (verts_.size() >= 3) {
+            D3DVECTOR_ a = { verts_[1].x - verts_[0].x, verts_[1].y - verts_[0].y, verts_[1].z - verts_[0].z };
+            D3DVECTOR_ b = { verts_[2].x - verts_[0].x, verts_[2].y - verts_[0].y, verts_[2].z - verts_[0].z };
+            D3DVECTOR_ c = { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x };
+            float len = sqrtf(c.x * c.x + c.y * c.y + c.z * c.z);
+            if (len > 0.0f) { c.x /= len; c.y /= len; c.z /= len; *n = c; return D3DRM_OK_; }
+        }
+        *n = { 0.0f, 0.0f, 1.0f };
+        return D3DRM_OK_;
+    }
+    HRESULT WINAPI GetTexture(tt::IUnknown **out) override
+    {
+        if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+        tt::ScopedLock l(st_.mu); if (tex_) tex_->AddRef(); *out = tex_; return D3DRM_OK_;
+    }
+    HRESULT WINAPI GetMaterial(tt::IUnknown **out) override
+    {
+        if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+        tt::ScopedLock l(st_.mu); if (mat_) mat_->AddRef(); *out = mat_; return D3DRM_OK_;
+    }
+    int WINAPI GetVertexCount() override { tt::ScopedLock l(st_.mu); return (int)verts_.size(); }
+    int WINAPI GetVertexIndex(DWORD w) override { tt::ScopedLock l(st_.mu); return w < verts_.size() ? (int)w : -1; }
+    int WINAPI GetTextureCoordinateIndex(DWORD w) override { tt::ScopedLock l(st_.mu); return w < uvs_.size() ? (int)w : -1; }
+    D3DCOLOR WINAPI GetColor() override { tt::ScopedLock l(st_.mu); return color_; }
+};
+
+/* ------------------------------------------------------------------ Mesh */
+
+struct ID3DRMMesh : ID3DRMObject {
+    virtual HRESULT WINAPI Scale(D3DVALUE sx, D3DVALUE sy, D3DVALUE sz) = 0;
+    virtual HRESULT WINAPI Translate(D3DVALUE tx, D3DVALUE ty, D3DVALUE tz) = 0;
+    virtual HRESULT WINAPI GetBox(D3DRMBOX_ *box) = 0;
+    virtual HRESULT WINAPI AddGroup(unsigned vCount, unsigned fCount, unsigned vPerFace, unsigned *fData, D3DRMGROUPINDEX *returnId) = 0;
+    virtual HRESULT WINAPI SetVertices(D3DRMGROUPINDEX id, unsigned index, unsigned count, D3DRMVERTEX_ *values) = 0;
+    virtual HRESULT WINAPI SetGroupColor(D3DRMGROUPINDEX id, D3DCOLOR value) = 0;
+    virtual HRESULT WINAPI SetGroupColorRGB(D3DRMGROUPINDEX id, D3DVALUE r, D3DVALUE g, D3DVALUE b) = 0;
+    virtual HRESULT WINAPI SetGroupMapping(D3DRMGROUPINDEX id, D3DRMMAPPING value) = 0;
+    virtual HRESULT WINAPI SetGroupQuality(D3DRMGROUPINDEX id, D3DRMRENDERQUALITY value) = 0;
+    virtual HRESULT WINAPI SetGroupMaterial(D3DRMGROUPINDEX id, tt::IUnknown *mat) = 0;
+    virtual HRESULT WINAPI SetGroupTexture(D3DRMGROUPINDEX id, tt::IUnknown *tex) = 0;
+    virtual unsigned WINAPI GetGroupCount() = 0;
+    virtual HRESULT WINAPI GetGroup(D3DRMGROUPINDEX id, unsigned *vCount, unsigned *fCount, unsigned *vPerFace, DWORD *fDataSize, unsigned *fData) = 0;
+    virtual HRESULT WINAPI GetVertices(D3DRMGROUPINDEX id, DWORD index, DWORD count, D3DRMVERTEX_ *out) = 0;
+    virtual D3DCOLOR WINAPI GetGroupColor(D3DRMGROUPINDEX id) = 0;
+    virtual D3DRMMAPPING WINAPI GetGroupMapping(D3DRMGROUPINDEX id) = 0;
+    virtual D3DRMRENDERQUALITY WINAPI GetGroupQuality(D3DRMGROUPINDEX id) = 0;
+    virtual HRESULT WINAPI GetGroupMaterial(D3DRMGROUPINDEX id, tt::IUnknown **mat) = 0;
+    virtual HRESULT WINAPI GetGroupTexture(D3DRMGROUPINDEX id, tt::IUnknown **tex) = 0;
+};
+
+class D3DRMMesh final : public ID3DRMMesh {
+    struct Group {
+        std::vector<D3DRMVERTEX_> verts;
+        std::vector<unsigned> face_data;
+        unsigned fcount = 0, vpf = 0;
+        D3DCOLOR color = 0xffffffffu;
+        D3DRMMAPPING mapping = 0;
+        D3DRMRENDERQUALITY quality = D3DRMRENDER_GOURAUD_;
+        tt::IUnknown *mat = nullptr, *tex = nullptr;
+    };
+    ObjState st_{"Mesh"};
+    std::vector<Group> groups_;
+public:
+    ~D3DRMMesh()
+    {
+        for (auto &g : groups_) { if (g.mat) g.mat->Release(); if (g.tex) g.tex->Release(); }
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!probe_out_ptr(out)) return E_POINTER;
+        *out = nullptr;
+        if (!probe_read_guid(&iid)) return E_INVALIDARG;
+        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRMObject_) ||
+            guid_eq(iid, IID_IDirect3DRMVisual_) || guid_eq(iid, IID_IDirect3DRMMesh_)) {
+            AddRef(); *out = this; return D3DRM_OK_;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)st_.ref.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG WINAPI Release() override
+    {
+        LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) { st_.fire_destroy_cbs(this); delete this; }
+        return (ULONG)r;
+    }
+    HRESULT WINAPI Clone(tt::IUnknown *outer, const GUID &iid, void **out) override
+    {
+        if (outer) return CLASS_E_NOAGGREGATION;
+        if (!probe_out_ptr(out)) return E_POINTER;
+        auto *m = new D3DRMMesh();
+        {
+            tt::ScopedLock l(st_.mu);
+            m->groups_ = groups_;
+            for (auto &g : m->groups_) { if (g.mat) g.mat->AddRef(); if (g.tex) g.tex->AddRef(); }
+        }
+        HRESULT hr = m->QueryInterface(iid, out);
+        m->Release();
+        return hr;
+    }
+    D3DRM_OBJ_METHODS(st_, this)
+    HRESULT WINAPI Scale(D3DVALUE sx, D3DVALUE sy, D3DVALUE sz) override
+    {
+        tt::ScopedLock l(st_.mu);
+        for (auto &g : groups_) for (auto &v : g.verts) { v.position.x *= sx; v.position.y *= sy; v.position.z *= sz; }
+        return D3DRM_OK_;
+    }
+    HRESULT WINAPI Translate(D3DVALUE tx, D3DVALUE ty, D3DVALUE tz) override
+    {
+        tt::ScopedLock l(st_.mu);
+        for (auto &g : groups_) for (auto &v : g.verts) { v.position.x += tx; v.position.y += ty; v.position.z += tz; }
+        return D3DRM_OK_;
+    }
+    HRESULT WINAPI GetBox(D3DRMBOX_ *box) override
+    {
+        if (!box || !tt_mem_writable(box, sizeof *box)) return E_INVALIDARG;
+        tt::ScopedLock l(st_.mu);
+        bool any = false;
+        D3DRMBOX_ b = {};
+        for (auto &g : groups_) {
+            for (auto &v : g.verts) {
+                if (!any) { b.min = b.max = v.position; any = true; }
+                else {
+                    b.min.x = std::min(b.min.x, v.position.x); b.min.y = std::min(b.min.y, v.position.y); b.min.z = std::min(b.min.z, v.position.z);
+                    b.max.x = std::max(b.max.x, v.position.x); b.max.y = std::max(b.max.y, v.position.y); b.max.z = std::max(b.max.z, v.position.z);
+                }
+            }
+        }
+        *box = b;
+        return D3DRM_OK_;
+    }
+    HRESULT WINAPI AddGroup(unsigned vc, unsigned fc, unsigned vpf, unsigned *fdata, D3DRMGROUPINDEX *ret) override
+    {
+        if (!ret || !tt_mem_writable(ret, sizeof *ret)) return E_INVALIDARG;
+        if (vc > 0x1000000u || fc > 0x1000000u) return E_OUTOFMEMORY;
+        std::vector<unsigned> fd;
+        if (fc && fdata) {
+            if (vpf) {
+                uint64_t total = (uint64_t)fc * vpf;
+                if (total > 0x1000000u) return E_OUTOFMEMORY;
+                if (!probe_array_r(fdata, (size_t)total, sizeof(unsigned))) return E_INVALIDARG;
+                fd.assign(fdata, fdata + total);
+            } else {
+                size_t idx = 0;
+                for (unsigned f = 0; f < fc; f++) {
+                    if (!tt_mem_readable(fdata + idx, sizeof(unsigned))) return E_INVALIDARG;
+                    unsigned n = fdata[idx];
+                    if (n > 0x100000u || idx + 1 + n > 0x1000000u) return D3DRMERR_BADVALUE_;
+                    if (!probe_array_r(fdata + idx, (size_t)(1 + n), sizeof(unsigned))) return E_INVALIDARG;
+                    fd.insert(fd.end(), fdata + idx, fdata + idx + 1 + n);
+                    idx += 1 + n;
+                }
+            }
+        }
+        Group g;
+        g.verts.resize(vc);
+        memset(g.verts.data(), 0, vc * sizeof(D3DRMVERTEX_));
+        g.face_data = std::move(fd);
+        g.fcount = fc;
+        g.vpf = vpf;
+        tt::ScopedLock l(st_.mu);
+        *ret = (D3DRMGROUPINDEX)groups_.size();
+        groups_.push_back(std::move(g));
+        return D3DRM_OK_;
+    }
+    HRESULT WINAPI SetVertices(D3DRMGROUPINDEX id, unsigned idx, unsigned cnt, D3DRMVERTEX_ *vals) override
+    {
+        if (cnt && !probe_array_r(vals, cnt, sizeof(D3DRMVERTEX_))) return E_INVALIDARG;
+        tt::ScopedLock l(st_.mu);
+        if (id < 0 || (size_t)id >= groups_.size()) return D3DRMERR_BADVALUE_;
+        auto &v = groups_[(size_t)id].verts;
+        if ((uint64_t)idx + cnt > v.size()) return D3DRMERR_BADVALUE_;
+        if (cnt) memcpy(v.data() + idx, vals, (size_t)cnt * sizeof(D3DRMVERTEX_));
+        return D3DRM_OK_;
+    }
+    HRESULT WINAPI SetGroupColor(D3DRMGROUPINDEX id, D3DCOLOR c) override
+    {
+        tt::ScopedLock l(st_.mu);
+        if (id == -1) { for (auto &g : groups_) g.color = c; return D3DRM_OK_; }
+        if (id < 0 || (size_t)id >= groups_.size()) return D3DRMERR_BADVALUE_;
+        groups_[(size_t)id].color = c; return D3DRM_OK_;
+    }
+    HRESULT WINAPI SetGroupColorRGB(D3DRMGROUPINDEX id, D3DVALUE r, D3DVALUE g, D3DVALUE b) override { return SetGroupColor(id, make_rgba(r, g, b, 1.0f)); }
+    HRESULT WINAPI SetGroupMapping(D3DRMGROUPINDEX id, D3DRMMAPPING m) override
+    {
+        tt::ScopedLock l(st_.mu);
+        if (id == -1) { for (auto &g : groups_) g.mapping = m; return D3DRM_OK_; }
+        if (id < 0 || (size_t)id >= groups_.size()) return D3DRMERR_BADVALUE_;
+        groups_[(size_t)id].mapping = m; return D3DRM_OK_;
+    }
+    HRESULT WINAPI SetGroupQuality(D3DRMGROUPINDEX id, D3DRMRENDERQUALITY q) override
+    {
+        tt::ScopedLock l(st_.mu);
+        if (id == -1) { for (auto &g : groups_) g.quality = q; return D3DRM_OK_; }
+        if (id < 0 || (size_t)id >= groups_.size()) return D3DRMERR_BADVALUE_;
+        groups_[(size_t)id].quality = q; return D3DRM_OK_;
+    }
+    HRESULT WINAPI SetGroupMaterial(D3DRMGROUPINDEX id, tt::IUnknown *m) override
+    {
+        std::vector<tt::IUnknown *> olds;
+        {
+            tt::ScopedLock l(st_.mu);
+            if (id == -1) {
+                for (auto &g : groups_) { if (m) m->AddRef(); if (g.mat) olds.push_back(g.mat); g.mat = m; }
+            } else {
+                if (id < 0 || (size_t)id >= groups_.size()) return D3DRMERR_BADVALUE_;
+                if (m) m->AddRef();
+                if (groups_[(size_t)id].mat) olds.push_back(groups_[(size_t)id].mat);
+                groups_[(size_t)id].mat = m;
+            }
+        }
+        for (auto *o : olds) o->Release();
+        return D3DRM_OK_;
+    }
+    HRESULT WINAPI SetGroupTexture(D3DRMGROUPINDEX id, tt::IUnknown *t) override
+    {
+        std::vector<tt::IUnknown *> olds;
+        {
+            tt::ScopedLock l(st_.mu);
+            if (id == -1) {
+                for (auto &g : groups_) { if (t) t->AddRef(); if (g.tex) olds.push_back(g.tex); g.tex = t; }
+            } else {
+                if (id < 0 || (size_t)id >= groups_.size()) return D3DRMERR_BADVALUE_;
+                if (t) t->AddRef();
+                if (groups_[(size_t)id].tex) olds.push_back(groups_[(size_t)id].tex);
+                groups_[(size_t)id].tex = t;
+            }
+        }
+        for (auto *o : olds) o->Release();
+        return D3DRM_OK_;
+    }
+    unsigned WINAPI GetGroupCount() override { tt::ScopedLock l(st_.mu); return (unsigned)groups_.size(); }
+    HRESULT WINAPI GetGroup(D3DRMGROUPINDEX id, unsigned *vc, unsigned *fc, unsigned *vpf, DWORD *fdsz, unsigned *fdata) override
+    {
+        tt::ScopedLock l(st_.mu);
+        if (id < 0 || (size_t)id >= groups_.size()) return D3DRMERR_BADVALUE_;
+        auto &g = groups_[(size_t)id];
+        if (vc) { if (!tt_mem_writable(vc, 4)) return E_INVALIDARG; *vc = (unsigned)g.verts.size(); }
+        if (fc) { if (!tt_mem_writable(fc, 4)) return E_INVALIDARG; *fc = g.fcount; }
+        if (vpf) { if (!tt_mem_writable(vpf, 4)) return E_INVALIDARG; *vpf = g.vpf; }
+        if (fdsz) {
+            if (!tt_mem_writable(fdsz, 4)) return E_INVALIDARG;
+            DWORD need = (DWORD)g.face_data.size();
+            if (fdata) {
+                if (*fdsz < need) { *fdsz = need; return D3DRMERR_BADVALUE_; }
+                if (need && !probe_array_w(fdata, need, sizeof(unsigned))) return E_INVALIDARG;
+                if (need) memcpy(fdata, g.face_data.data(), (size_t)need * sizeof(unsigned));
+            }
+            *fdsz = need;
+        }
+        return D3DRM_OK_;
+    }
+    HRESULT WINAPI GetVertices(D3DRMGROUPINDEX id, DWORD idx, DWORD cnt, D3DRMVERTEX_ *out) override
+    {
+        if (cnt && !probe_array_w(out, cnt, sizeof(D3DRMVERTEX_))) return E_INVALIDARG;
+        tt::ScopedLock l(st_.mu);
+        if (id < 0 || (size_t)id >= groups_.size()) return D3DRMERR_BADVALUE_;
+        auto &v = groups_[(size_t)id].verts;
+        if ((uint64_t)idx + cnt > v.size()) return D3DRMERR_BADVALUE_;
+        if (cnt) memcpy(out, v.data() + idx, (size_t)cnt * sizeof(D3DRMVERTEX_));
+        return D3DRM_OK_;
+    }
+    D3DCOLOR WINAPI GetGroupColor(D3DRMGROUPINDEX id) override { tt::ScopedLock l(st_.mu); return (id >= 0 && (size_t)id < groups_.size()) ? groups_[(size_t)id].color : 0; }
+    D3DRMMAPPING WINAPI GetGroupMapping(D3DRMGROUPINDEX id) override { tt::ScopedLock l(st_.mu); return (id >= 0 && (size_t)id < groups_.size()) ? groups_[(size_t)id].mapping : 0; }
+    D3DRMRENDERQUALITY WINAPI GetGroupQuality(D3DRMGROUPINDEX id) override { tt::ScopedLock l(st_.mu); return (id >= 0 && (size_t)id < groups_.size()) ? groups_[(size_t)id].quality : 0; }
+    HRESULT WINAPI GetGroupMaterial(D3DRMGROUPINDEX id, tt::IUnknown **out) override
+    {
+        if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+        tt::ScopedLock l(st_.mu);
+        if (id < 0 || (size_t)id >= groups_.size()) return D3DRMERR_BADVALUE_;
+        if (groups_[(size_t)id].mat) groups_[(size_t)id].mat->AddRef();
+        *out = groups_[(size_t)id].mat;
+        return D3DRM_OK_;
+    }
+    HRESULT WINAPI GetGroupTexture(D3DRMGROUPINDEX id, tt::IUnknown **out) override
+    {
+        if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+        tt::ScopedLock l(st_.mu);
+        if (id < 0 || (size_t)id >= groups_.size()) return D3DRMERR_BADVALUE_;
+        if (groups_[(size_t)id].tex) groups_[(size_t)id].tex->AddRef();
+        *out = groups_[(size_t)id].tex;
+        return D3DRM_OK_;
+    }
+};
+
+/* ------------------------------------------------------------------ MeshBuilder */
+
+struct ID3DRMMeshBuilder2 : ID3DRMObject {
+    virtual HRESULT WINAPI Load(void *, void *, D3DRMLOADOPTIONS, void *, void *) = 0;
+    virtual HRESULT WINAPI Save(const char *, DWORD, D3DRMSAVEOPTIONS) = 0;
+    virtual HRESULT WINAPI Scale(D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI Translate(D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetColorSource(DWORD) = 0;
+    virtual HRESULT WINAPI GetBox(D3DRMBOX_ *) = 0;
+    virtual HRESULT WINAPI GenerateNormals() = 0;
+    virtual DWORD WINAPI GetColorSource() = 0;
+    virtual HRESULT WINAPI AddMesh(ID3DRMMesh *) = 0;
+    virtual HRESULT WINAPI AddMeshBuilder(ID3DRMMeshBuilder2 *) = 0;
+    virtual HRESULT WINAPI AddFrame(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI AddFace(ID3DRMFace2 *) = 0;
+    virtual HRESULT WINAPI AddFaces(DWORD, D3DVECTOR_ *, DWORD, D3DVECTOR_ *, DWORD *, ID3DRMArray **) = 0;
+    virtual HRESULT WINAPI ReserveSpace(DWORD, DWORD, DWORD) = 0;
+    virtual HRESULT WINAPI SetColorRGB(D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetColor(D3DCOLOR) = 0;
+    virtual HRESULT WINAPI SetTexture(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI SetMaterial(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI SetTextureTopology(BOOL, BOOL) = 0;
+    virtual HRESULT WINAPI SetQuality(D3DRMRENDERQUALITY) = 0;
+    virtual HRESULT WINAPI SetPerspective(BOOL) = 0;
+    virtual HRESULT WINAPI SetVertex(DWORD, D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetNormal(DWORD, D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetTextureCoordinates(DWORD, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetVertexColor(DWORD, D3DCOLOR) = 0;
+    virtual HRESULT WINAPI SetVertexColorRGB(DWORD, D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI GetFaces(ID3DRMArray **) = 0;
+    virtual HRESULT WINAPI GetVertices(DWORD *, D3DVECTOR_ *, DWORD *, D3DVECTOR_ *, DWORD *, DWORD *) = 0;
+    virtual HRESULT WINAPI GetTextureCoordinates(DWORD, D3DVALUE *, D3DVALUE *) = 0;
+    virtual int WINAPI AddVertex(D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual int WINAPI AddNormal(D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI CreateFace(ID3DRMFace2 **) = 0;
+    virtual D3DRMRENDERQUALITY WINAPI GetQuality() = 0;
+    virtual BOOL WINAPI GetPerspective() = 0;
+    virtual int WINAPI GetFaceCount() = 0;
+    virtual int WINAPI GetVertexCount() = 0;
+    virtual D3DCOLOR WINAPI GetVertexColor(DWORD) = 0;
+    virtual HRESULT WINAPI CreateMesh(ID3DRMMesh **) = 0;
+    virtual HRESULT WINAPI GenerateNormals2(D3DVALUE, DWORD) = 0;
+    virtual HRESULT WINAPI GetFace(DWORD, ID3DRMFace2 **) = 0;
+};
+
+struct ID3DRMMeshBuilder3 : ID3DRMObject {
+    virtual HRESULT WINAPI Load(void *, void *, D3DRMLOADOPTIONS, void *, void *) = 0;
+    virtual HRESULT WINAPI Save(const char *, DWORD, D3DRMSAVEOPTIONS) = 0;
+    virtual HRESULT WINAPI Scale(D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI Translate(D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetColorSource(DWORD) = 0;
+    virtual HRESULT WINAPI GetBox(D3DRMBOX_ *) = 0;
+    virtual HRESULT WINAPI GenerateNormals(D3DVALUE, DWORD) = 0;
+    virtual DWORD WINAPI GetColorSource() = 0;
+    virtual HRESULT WINAPI AddMesh(ID3DRMMesh *) = 0;
+    virtual HRESULT WINAPI AddMeshBuilder(ID3DRMMeshBuilder3 *, DWORD) = 0;
+    virtual HRESULT WINAPI AddFrame(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI AddFace(ID3DRMFace2 *) = 0;
+    virtual HRESULT WINAPI AddFaces(DWORD, D3DVECTOR_ *, DWORD, D3DVECTOR_ *, DWORD *, ID3DRMArray **) = 0;
+    virtual HRESULT WINAPI ReserveSpace(DWORD, DWORD, DWORD) = 0;
+    virtual HRESULT WINAPI SetColorRGB(D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetColor(D3DCOLOR) = 0;
+    virtual HRESULT WINAPI SetTexture(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI SetMaterial(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI SetTextureTopology(BOOL, BOOL) = 0;
+    virtual HRESULT WINAPI SetQuality(D3DRMRENDERQUALITY) = 0;
+    virtual HRESULT WINAPI SetPerspective(BOOL) = 0;
+    virtual HRESULT WINAPI SetVertex(DWORD, D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetNormal(DWORD, D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetTextureCoordinates(DWORD, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetVertexColor(DWORD, D3DCOLOR) = 0;
+    virtual HRESULT WINAPI SetVertexColorRGB(DWORD, D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI GetFaces(ID3DRMArray **) = 0;
+    virtual HRESULT WINAPI GetGeometry(DWORD *, D3DVECTOR_ *, DWORD *, D3DVECTOR_ *, DWORD *, DWORD *) = 0;
+    virtual HRESULT WINAPI GetTextureCoordinates(DWORD, D3DVALUE *, D3DVALUE *) = 0;
+    virtual int WINAPI AddVertex(D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual int WINAPI AddNormal(D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI CreateFace(ID3DRMFace2 **) = 0;
+    virtual D3DRMRENDERQUALITY WINAPI GetQuality() = 0;
+    virtual BOOL WINAPI GetPerspective() = 0;
+    virtual int WINAPI GetFaceCount() = 0;
+    virtual int WINAPI GetVertexCount() = 0;
+    virtual D3DCOLOR WINAPI GetVertexColor(DWORD) = 0;
+    virtual HRESULT WINAPI CreateMesh(ID3DRMMesh **) = 0;
+    virtual HRESULT WINAPI GetFace(DWORD, ID3DRMFace2 **) = 0;
+    virtual HRESULT WINAPI GetVertex(DWORD, D3DVECTOR_ *) = 0;
+    virtual HRESULT WINAPI GetNormal(DWORD, D3DVECTOR_ *) = 0;
+    virtual HRESULT WINAPI DeleteVertices(DWORD, DWORD) = 0;
+    virtual HRESULT WINAPI DeleteNormals(DWORD, DWORD) = 0;
+    virtual HRESULT WINAPI DeleteFace(ID3DRMFace2 *) = 0;
+    virtual HRESULT WINAPI Empty(DWORD) = 0;
+    virtual HRESULT WINAPI Optimize(DWORD) = 0;
+    virtual HRESULT WINAPI AddFacesIndexed(DWORD, DWORD *, DWORD *, DWORD *) = 0;
+    virtual HRESULT WINAPI CreateSubMesh(tt::IUnknown **) = 0;
+    virtual HRESULT WINAPI GetParentMesh(DWORD, tt::IUnknown **) = 0;
+    virtual HRESULT WINAPI GetSubMeshes(DWORD *, tt::IUnknown **) = 0;
+    virtual HRESULT WINAPI DeleteSubMesh(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI Enable(DWORD) = 0;
+    virtual HRESULT WINAPI GetEnable(DWORD *) = 0;
+    virtual HRESULT WINAPI AddTriangles(DWORD, DWORD, DWORD, void *) = 0;
+    virtual HRESULT WINAPI SetVertices(DWORD, DWORD, D3DVECTOR_ *) = 0;
+    virtual HRESULT WINAPI GetVertices(DWORD, DWORD *, D3DVECTOR_ *) = 0;
+    virtual HRESULT WINAPI SetNormals(DWORD, DWORD, D3DVECTOR_ *) = 0;
+    virtual HRESULT WINAPI GetNormals(DWORD, DWORD *, D3DVECTOR_ *) = 0;
+    virtual int WINAPI GetNormalCount() = 0;
+};
+
+class D3DRMMeshBuilder final {
+public:
+    ObjState st_{"MeshBuilder"};
+    std::vector<D3DVECTOR_> verts_, norms_;
+    std::vector<std::pair<D3DVALUE, D3DVALUE>> uvs_;
+    std::vector<D3DCOLOR> vcolors_;
+    std::vector<DWORD> face_data_;
+    std::vector<ID3DRMFace2 *> faces_;
+    DWORD color_source_ = 0;
+    D3DCOLOR color_ = 0xffffffffu;
+    D3DRMRENDERQUALITY quality_ = D3DRMRENDER_GOURAUD_;
+    BOOL perspective_ = FALSE;
+    DWORD enabled_ = 1;
+    tt::IUnknown *tex_ = nullptr, *mat_ = nullptr;
+
+    ~D3DRMMeshBuilder()
+    {
+        for (auto *f : faces_) if (f) f->Release();
+        if (tex_) tex_->Release();
+        if (mat_) mat_->Release();
+    }
+    ULONG addref() { return (ULONG)st_.ref.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG release()
+    {
+        LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) { st_.fire_destroy_cbs(&i2); delete this; }
+        return (ULONG)r;
+    }
+    HRESULT qi(const GUID &iid, void **out)
+    {
+        if (!probe_out_ptr(out)) return E_POINTER;
+        *out = nullptr;
+        if (!probe_read_guid(&iid)) return E_INVALIDARG;
+        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRMObject_) ||
+            guid_eq(iid, IID_IDirect3DRMVisual_) || guid_eq(iid, IID_IDirect3DRMMeshBuilder_) ||
+            guid_eq(iid, IID_IDirect3DRMMeshBuilder2_)) {
+            addref(); *out = &i2; return D3DRM_OK_;
+        }
+        if (guid_eq(iid, IID_IDirect3DRMMeshBuilder3_)) { addref(); *out = &i3; return D3DRM_OK_; }
+        return E_NOINTERFACE;
+    }
+    HRESULT scale_impl(D3DVALUE sx, D3DVALUE sy, D3DVALUE sz)
+    {
+        tt::ScopedLock l(st_.mu);
+        for (auto &v : verts_) { v.x *= sx; v.y *= sy; v.z *= sz; }
+        return D3DRM_OK_;
+    }
+    HRESULT translate_impl(D3DVALUE tx, D3DVALUE ty, D3DVALUE tz)
+    {
+        tt::ScopedLock l(st_.mu);
+        for (auto &v : verts_) { v.x += tx; v.y += ty; v.z += tz; }
+        return D3DRM_OK_;
+    }
+    HRESULT get_box_impl(D3DRMBOX_ *box)
+    {
+        if (!box || !tt_mem_writable(box, sizeof *box)) return E_INVALIDARG;
+        tt::ScopedLock l(st_.mu);
+        if (verts_.empty()) { *box = {}; return D3DRM_OK_; }
+        D3DRMBOX_ b = { verts_[0], verts_[0] };
+        for (const auto &v : verts_) {
+            b.min.x = std::min(b.min.x, v.x); b.min.y = std::min(b.min.y, v.y); b.min.z = std::min(b.min.z, v.z);
+            b.max.x = std::max(b.max.x, v.x); b.max.y = std::max(b.max.y, v.y); b.max.z = std::max(b.max.z, v.z);
+        }
+        *box = b;
+        return D3DRM_OK_;
+    }
+    HRESULT add_faces_impl(DWORD vc, D3DVECTOR_ *v, DWORD nc, D3DVECTOR_ *n, DWORD *fdata, ID3DRMArray **arr)
+    {
+        if (vc > 0x1000000u || nc > 0x1000000u) return E_OUTOFMEMORY;
+        if (arr && !probe_out_ptr((void **)arr)) return E_INVALIDARG;
+        if (vc && !probe_array_r(v, vc, sizeof(D3DVECTOR_))) return E_INVALIDARG;
+        if (nc && !probe_array_r(n, nc, sizeof(D3DVECTOR_))) return E_INVALIDARG;
+        if (!fdata || !tt_mem_readable(fdata, sizeof(DWORD))) return E_INVALIDARG;
+        std::vector<DWORD> parsed;
+        size_t pos = 0;
+        std::vector<tt::IUnknown *> created_faces;
+        auto cleanup_faces = [&]() {
+            for (auto *f : created_faces) f->Release();
+            created_faces.clear();
+        };
+        while (true) {
+            if (!tt_mem_readable(fdata + pos, sizeof(DWORD))) { cleanup_faces(); return E_INVALIDARG; }
+            DWORD nverts = fdata[pos];
+            if (nverts == 0) { parsed.push_back(0); break; }
+            if (nverts > 0x10000u || pos + 1 + (size_t)nverts * 2 > 0x1000000u) { cleanup_faces(); return D3DRMERR_BADVALUE_; }
+            size_t need = 1 + (size_t)nverts * (nc ? 2u : 1u);
+            if (!probe_array_r(fdata + pos, need, sizeof(DWORD))) { cleanup_faces(); return E_INVALIDARG; }
+            auto *face = new D3DRMFace();
+            for (DWORD i = 0; i < nverts; i++) {
+                DWORD vi = fdata[pos + 1 + (nc ? i * 2 : i)];
+                if (vi < vc) face->AddVertex(v[vi].x, v[vi].y, v[vi].z);
+            }
+            created_faces.push_back(face);
+            parsed.insert(parsed.end(), fdata + pos, fdata + pos + need);
+            pos += need;
+        }
+        {
+            tt::ScopedLock l(st_.mu);
+            verts_.insert(verts_.end(), v, v + vc);
+            uvs_.resize(verts_.size(), { 0.0f, 0.0f });
+            vcolors_.resize(verts_.size(), color_);
+            norms_.insert(norms_.end(), n, n + nc);
+            face_data_.insert(face_data_.end(), parsed.begin(), parsed.end());
+            for (auto *f : created_faces) { f->AddRef(); faces_.push_back(static_cast<ID3DRMFace2 *>(f)); }
+        }
+        if (arr) {
+            *arr = new D3DRMArray(IID_IDirect3DRMFaceArray_, std::move(created_faces));
+        } else {
+            cleanup_faces();
+        }
+        return D3DRM_OK_;
+    }
+    HRESULT get_geom_impl(DWORD *vc, D3DVECTOR_ *v, DWORD *nc, D3DVECTOR_ *n, DWORD *fdsz, DWORD *fd)
+    {
+        tt::ScopedLock l(st_.mu);
+        if (vc) {
+            if (!tt_mem_writable(vc, 4)) return E_INVALIDARG;
+            if (v) {
+                if (*vc < verts_.size()) { *vc = (DWORD)verts_.size(); return D3DRMERR_BADVALUE_; }
+                if (!verts_.empty()) {
+                    if (!tt_mem_writable(v, verts_.size() * sizeof(D3DVECTOR_))) return E_INVALIDARG;
+                    memcpy(v, verts_.data(), verts_.size() * sizeof(D3DVECTOR_));
+                }
+            }
+            *vc = (DWORD)verts_.size();
+        }
+        if (nc) {
+            if (!tt_mem_writable(nc, 4)) return E_INVALIDARG;
+            if (n) {
+                if (*nc < norms_.size()) { *nc = (DWORD)norms_.size(); return D3DRMERR_BADVALUE_; }
+                if (!norms_.empty()) {
+                    if (!tt_mem_writable(n, norms_.size() * sizeof(D3DVECTOR_))) return E_INVALIDARG;
+                    memcpy(n, norms_.data(), norms_.size() * sizeof(D3DVECTOR_));
+                }
+            }
+            *nc = (DWORD)norms_.size();
+        }
+        if (fdsz) {
+            if (!tt_mem_writable(fdsz, 4)) return E_INVALIDARG;
+            if (fd) {
+                if (*fdsz < face_data_.size()) { *fdsz = (DWORD)face_data_.size(); return D3DRMERR_BADVALUE_; }
+                if (!face_data_.empty()) {
+                    if (!tt_mem_writable(fd, face_data_.size() * sizeof(DWORD))) return E_INVALIDARG;
+                    memcpy(fd, face_data_.data(), face_data_.size() * sizeof(DWORD));
+                }
+            }
+            *fdsz = (DWORD)face_data_.size();
+        }
+        return D3DRM_OK_;
+    }
+    HRESULT create_mesh_impl(ID3DRMMesh **out)
+    {
+        if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+        auto *m = new D3DRMMesh();
+        {
+            tt::ScopedLock l(st_.mu);
+            if (!verts_.empty()) {
+                D3DRMGROUPINDEX gid = 0;
+                m->AddGroup((unsigned)verts_.size(), 0, 0, nullptr, &gid);
+                std::vector<D3DRMVERTEX_> mv(verts_.size());
+                for (size_t i = 0; i < verts_.size(); i++) {
+                    mv[i].position = verts_[i];
+                    mv[i].normal = i < norms_.size() ? norms_[i] : D3DVECTOR_{ 0.0f, 0.0f, 1.0f };
+                    mv[i].tu = i < uvs_.size() ? uvs_[i].first : 0.0f;
+                    mv[i].tv = i < uvs_.size() ? uvs_[i].second : 0.0f;
+                    mv[i].color = i < vcolors_.size() ? vcolors_[i] : color_;
+                }
+                m->SetVertices(gid, 0, (unsigned)mv.size(), mv.data());
+                m->SetGroupColor(gid, color_);
+                m->SetGroupQuality(gid, quality_);
+                if (mat_) m->SetGroupMaterial(gid, mat_);
+                if (tex_) m->SetGroupTexture(gid, tex_);
+            }
+        }
+        *out = m;
+        return D3DRM_OK_;
+    }
+
+    struct I2 final : ID3DRMMeshBuilder2 {
+        D3DRMMeshBuilder *b;
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return b->qi(iid, out); }
+        ULONG WINAPI AddRef() override { return b->addref(); }
+        ULONG WINAPI Release() override { return b->release(); }
+        HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override
+        {
+            if (o) return CLASS_E_NOAGGREGATION;
+            if (!probe_out_ptr(out)) return E_POINTER;
+            auto *c = new D3DRMMeshBuilder();
+            { tt::ScopedLock l(b->st_.mu); c->verts_ = b->verts_; c->norms_ = b->norms_; c->uvs_ = b->uvs_; c->vcolors_ = b->vcolors_; c->face_data_ = b->face_data_; c->color_ = b->color_; c->quality_ = b->quality_; }
+            HRESULT hr = c->qi(iid, out); c->release(); return hr;
+        }
+        D3DRM_OBJ_METHODS(b->st_, this)
+        HRESULT WINAPI Load(void *, void *, D3DRMLOADOPTIONS, void *, void *) override { return E_NOTIMPL; }
+        HRESULT WINAPI Save(const char *, DWORD, D3DRMSAVEOPTIONS) override { return E_NOTIMPL; }
+        HRESULT WINAPI Scale(D3DVALUE x, D3DVALUE y, D3DVALUE z) override { return b->scale_impl(x, y, z); }
+        HRESULT WINAPI Translate(D3DVALUE x, D3DVALUE y, D3DVALUE z) override { return b->translate_impl(x, y, z); }
+        HRESULT WINAPI SetColorSource(DWORD s) override { tt::ScopedLock l(b->st_.mu); b->color_source_ = s; return D3DRM_OK_; }
+        HRESULT WINAPI GetBox(D3DRMBOX_ *box) override { return b->get_box_impl(box); }
+        HRESULT WINAPI GenerateNormals() override { return D3DRM_OK_; }
+        DWORD WINAPI GetColorSource() override { tt::ScopedLock l(b->st_.mu); return b->color_source_; }
+        HRESULT WINAPI AddMesh(ID3DRMMesh *m) override { return m ? D3DRM_OK_ : D3DRMERR_BADVALUE_; }
+        HRESULT WINAPI AddMeshBuilder(ID3DRMMeshBuilder2 *m) override { return m ? D3DRM_OK_ : D3DRMERR_BADVALUE_; }
+        HRESULT WINAPI AddFrame(tt::IUnknown *f) override { return f ? D3DRM_OK_ : D3DRMERR_BADVALUE_; }
+        HRESULT WINAPI AddFace(ID3DRMFace2 *f) override
+        {
+            if (!f) return D3DRMERR_BADVALUE_;
+            f->AddRef();
+            tt::ScopedLock l(b->st_.mu);
+            b->faces_.push_back(f);
+            return D3DRM_OK_;
+        }
+        HRESULT WINAPI AddFaces(DWORD vc, D3DVECTOR_ *v, DWORD nc, D3DVECTOR_ *n, DWORD *fd, ID3DRMArray **arr) override { return b->add_faces_impl(vc, v, nc, n, fd, arr); }
+        HRESULT WINAPI ReserveSpace(DWORD vc, DWORD nc, DWORD fc) override
+        {
+            if (vc > 0x1000000u || nc > 0x1000000u || fc > 0x1000000u) return E_OUTOFMEMORY;
+            tt::ScopedLock l(b->st_.mu); b->verts_.reserve(vc); b->norms_.reserve(nc); b->faces_.reserve(fc); return D3DRM_OK_;
+        }
+        HRESULT WINAPI SetColorRGB(D3DVALUE r, D3DVALUE g, D3DVALUE bl) override { tt::ScopedLock l(b->st_.mu); b->color_ = make_rgba(r, g, bl, 1.0f); return D3DRM_OK_; }
+        HRESULT WINAPI SetColor(D3DCOLOR c) override { tt::ScopedLock l(b->st_.mu); b->color_ = c; return D3DRM_OK_; }
+        HRESULT WINAPI SetTexture(tt::IUnknown *t) override { if (t) t->AddRef(); tt::IUnknown *o; { tt::ScopedLock l(b->st_.mu); o = b->tex_; b->tex_ = t; } if (o) o->Release(); return D3DRM_OK_; }
+        HRESULT WINAPI SetMaterial(tt::IUnknown *m) override { if (m) m->AddRef(); tt::IUnknown *o; { tt::ScopedLock l(b->st_.mu); o = b->mat_; b->mat_ = m; } if (o) o->Release(); return D3DRM_OK_; }
+        HRESULT WINAPI SetTextureTopology(BOOL, BOOL) override { return D3DRM_OK_; }
+        HRESULT WINAPI SetQuality(D3DRMRENDERQUALITY q) override { tt::ScopedLock l(b->st_.mu); b->quality_ = q; return D3DRM_OK_; }
+        HRESULT WINAPI SetPerspective(BOOL p) override { tt::ScopedLock l(b->st_.mu); b->perspective_ = p ? TRUE : FALSE; return D3DRM_OK_; }
+        HRESULT WINAPI SetVertex(DWORD idx, D3DVALUE x, D3DVALUE y, D3DVALUE z) override { tt::ScopedLock l(b->st_.mu); if (idx >= b->verts_.size()) return D3DRMERR_BADVALUE_; b->verts_[idx] = { x, y, z }; return D3DRM_OK_; }
+        HRESULT WINAPI SetNormal(DWORD idx, D3DVALUE x, D3DVALUE y, D3DVALUE z) override { tt::ScopedLock l(b->st_.mu); if (idx >= b->norms_.size()) return D3DRMERR_BADVALUE_; b->norms_[idx] = { x, y, z }; return D3DRM_OK_; }
+        HRESULT WINAPI SetTextureCoordinates(DWORD idx, D3DVALUE tu, D3DVALUE tv) override { tt::ScopedLock l(b->st_.mu); if (idx >= b->uvs_.size()) return D3DRMERR_BADVALUE_; b->uvs_[idx] = { tu, tv }; return D3DRM_OK_; }
+        HRESULT WINAPI SetVertexColor(DWORD idx, D3DCOLOR c) override { tt::ScopedLock l(b->st_.mu); if (idx >= b->vcolors_.size()) return D3DRMERR_BADVALUE_; b->vcolors_[idx] = c; return D3DRM_OK_; }
+        HRESULT WINAPI SetVertexColorRGB(DWORD idx, D3DVALUE r, D3DVALUE g, D3DVALUE bl) override { return SetVertexColor(idx, make_rgba(r, g, bl, 1.0f)); }
+        HRESULT WINAPI GetFaces(ID3DRMArray **out) override
+        {
+            if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+            std::vector<tt::IUnknown *> items;
+            { tt::ScopedLock l(b->st_.mu); for (auto *f : b->faces_) { f->AddRef(); items.push_back(f); } }
+            *out = new D3DRMArray(IID_IDirect3DRMFaceArray_, std::move(items));
+            return D3DRM_OK_;
+        }
+        HRESULT WINAPI GetVertices(DWORD *vc, D3DVECTOR_ *v, DWORD *nc, D3DVECTOR_ *n, DWORD *fdsz, DWORD *fd) override { return b->get_geom_impl(vc, v, nc, n, fdsz, fd); }
+        HRESULT WINAPI GetTextureCoordinates(DWORD idx, D3DVALUE *tu, D3DVALUE *tv) override
+        {
+            tt::ScopedLock l(b->st_.mu);
+            if (idx >= b->uvs_.size()) return D3DRMERR_BADVALUE_;
+            if (tu) { if (!tt_mem_writable(tu, 4)) return E_INVALIDARG; *tu = b->uvs_[idx].first; }
+            if (tv) { if (!tt_mem_writable(tv, 4)) return E_INVALIDARG; *tv = b->uvs_[idx].second; }
+            return D3DRM_OK_;
+        }
+        int WINAPI AddVertex(D3DVALUE x, D3DVALUE y, D3DVALUE z) override
+        {
+            tt::ScopedLock l(b->st_.mu);
+            int idx = (int)b->verts_.size();
+            b->verts_.push_back({ x, y, z }); b->uvs_.push_back({ 0.0f, 0.0f }); b->vcolors_.push_back(b->color_);
+            return idx;
+        }
+        int WINAPI AddNormal(D3DVALUE x, D3DVALUE y, D3DVALUE z) override
+        {
+            tt::ScopedLock l(b->st_.mu);
+            int idx = (int)b->norms_.size(); b->norms_.push_back({ x, y, z }); return idx;
+        }
+        HRESULT WINAPI CreateFace(ID3DRMFace2 **out) override
+        {
+            if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+            auto *f = new D3DRMFace();
+            { tt::ScopedLock l(b->st_.mu); f->AddRef(); b->faces_.push_back(f); }
+            *out = f;
+            return D3DRM_OK_;
+        }
+        D3DRMRENDERQUALITY WINAPI GetQuality() override { tt::ScopedLock l(b->st_.mu); return b->quality_; }
+        BOOL WINAPI GetPerspective() override { tt::ScopedLock l(b->st_.mu); return b->perspective_; }
+        int WINAPI GetFaceCount() override { tt::ScopedLock l(b->st_.mu); return (int)b->faces_.size(); }
+        int WINAPI GetVertexCount() override { tt::ScopedLock l(b->st_.mu); return (int)b->verts_.size(); }
+        D3DCOLOR WINAPI GetVertexColor(DWORD idx) override { tt::ScopedLock l(b->st_.mu); return idx < b->vcolors_.size() ? b->vcolors_[idx] : 0; }
+        HRESULT WINAPI CreateMesh(ID3DRMMesh **out) override { return b->create_mesh_impl(out); }
+        HRESULT WINAPI GenerateNormals2(D3DVALUE, DWORD) override { return D3DRM_OK_; }
+        HRESULT WINAPI GetFace(DWORD idx, ID3DRMFace2 **out) override
+        {
+            if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+            tt::ScopedLock l(b->st_.mu);
+            if (idx >= b->faces_.size()) { *out = nullptr; return D3DRMERR_BADVALUE_; }
+            b->faces_[idx]->AddRef(); *out = b->faces_[idx]; return D3DRM_OK_;
+        }
+    } i2;
+
+    struct I3 final : ID3DRMMeshBuilder3 {
+        D3DRMMeshBuilder *b;
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return b->qi(iid, out); }
+        ULONG WINAPI AddRef() override { return b->addref(); }
+        ULONG WINAPI Release() override { return b->release(); }
+        HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override { return b->i2.Clone(o, iid, out); }
+        D3DRM_OBJ_METHODS(b->st_, this)
+        HRESULT WINAPI Load(void *a, void *c, D3DRMLOADOPTIONS d, void *e, void *f) override { return b->i2.Load(a, c, d, e, f); }
+        HRESULT WINAPI Save(const char *a, DWORD c, D3DRMSAVEOPTIONS d) override { return b->i2.Save(a, c, d); }
+        HRESULT WINAPI Scale(D3DVALUE x, D3DVALUE y, D3DVALUE z) override { return b->scale_impl(x, y, z); }
+        HRESULT WINAPI Translate(D3DVALUE x, D3DVALUE y, D3DVALUE z) override { return b->translate_impl(x, y, z); }
+        HRESULT WINAPI SetColorSource(DWORD s) override { return b->i2.SetColorSource(s); }
+        HRESULT WINAPI GetBox(D3DRMBOX_ *box) override { return b->get_box_impl(box); }
+        HRESULT WINAPI GenerateNormals(D3DVALUE, DWORD) override { return D3DRM_OK_; }
+        DWORD WINAPI GetColorSource() override { return b->i2.GetColorSource(); }
+        HRESULT WINAPI AddMesh(ID3DRMMesh *m) override { return b->i2.AddMesh(m); }
+        HRESULT WINAPI AddMeshBuilder(ID3DRMMeshBuilder3 *m, DWORD) override { return m ? D3DRM_OK_ : D3DRMERR_BADVALUE_; }
+        HRESULT WINAPI AddFrame(tt::IUnknown *f) override { return b->i2.AddFrame(f); }
+        HRESULT WINAPI AddFace(ID3DRMFace2 *f) override { return b->i2.AddFace(f); }
+        HRESULT WINAPI AddFaces(DWORD vc, D3DVECTOR_ *v, DWORD nc, D3DVECTOR_ *n, DWORD *fd, ID3DRMArray **arr) override { return b->add_faces_impl(vc, v, nc, n, fd, arr); }
+        HRESULT WINAPI ReserveSpace(DWORD vc, DWORD nc, DWORD fc) override { return b->i2.ReserveSpace(vc, nc, fc); }
+        HRESULT WINAPI SetColorRGB(D3DVALUE r, D3DVALUE g, D3DVALUE bl) override { return b->i2.SetColorRGB(r, g, bl); }
+        HRESULT WINAPI SetColor(D3DCOLOR c) override { return b->i2.SetColor(c); }
+        HRESULT WINAPI SetTexture(tt::IUnknown *t) override { return b->i2.SetTexture(t); }
+        HRESULT WINAPI SetMaterial(tt::IUnknown *m) override { return b->i2.SetMaterial(m); }
+        HRESULT WINAPI SetTextureTopology(BOOL wu, BOOL wv) override { return b->i2.SetTextureTopology(wu, wv); }
+        HRESULT WINAPI SetQuality(D3DRMRENDERQUALITY q) override { return b->i2.SetQuality(q); }
+        HRESULT WINAPI SetPerspective(BOOL p) override { return b->i2.SetPerspective(p); }
+        HRESULT WINAPI SetVertex(DWORD idx, D3DVALUE x, D3DVALUE y, D3DVALUE z) override { return b->i2.SetVertex(idx, x, y, z); }
+        HRESULT WINAPI SetNormal(DWORD idx, D3DVALUE x, D3DVALUE y, D3DVALUE z) override { return b->i2.SetNormal(idx, x, y, z); }
+        HRESULT WINAPI SetTextureCoordinates(DWORD idx, D3DVALUE tu, D3DVALUE tv) override { return b->i2.SetTextureCoordinates(idx, tu, tv); }
+        HRESULT WINAPI SetVertexColor(DWORD idx, D3DCOLOR c) override { return b->i2.SetVertexColor(idx, c); }
+        HRESULT WINAPI SetVertexColorRGB(DWORD idx, D3DVALUE r, D3DVALUE g, D3DVALUE bl) override { return b->i2.SetVertexColorRGB(idx, r, g, bl); }
+        HRESULT WINAPI GetFaces(ID3DRMArray **arr) override { return b->i2.GetFaces(arr); }
+        HRESULT WINAPI GetGeometry(DWORD *vc, D3DVECTOR_ *v, DWORD *nc, D3DVECTOR_ *n, DWORD *fdsz, DWORD *fd) override { return b->get_geom_impl(vc, v, nc, n, fdsz, fd); }
+        HRESULT WINAPI GetTextureCoordinates(DWORD idx, D3DVALUE *tu, D3DVALUE *tv) override { return b->i2.GetTextureCoordinates(idx, tu, tv); }
+        int WINAPI AddVertex(D3DVALUE x, D3DVALUE y, D3DVALUE z) override { return b->i2.AddVertex(x, y, z); }
+        int WINAPI AddNormal(D3DVALUE x, D3DVALUE y, D3DVALUE z) override { return b->i2.AddNormal(x, y, z); }
+        HRESULT WINAPI CreateFace(ID3DRMFace2 **out) override { return b->i2.CreateFace(out); }
+        D3DRMRENDERQUALITY WINAPI GetQuality() override { return b->i2.GetQuality(); }
+        BOOL WINAPI GetPerspective() override { return b->i2.GetPerspective(); }
+        int WINAPI GetFaceCount() override { return b->i2.GetFaceCount(); }
+        int WINAPI GetVertexCount() override { return b->i2.GetVertexCount(); }
+        D3DCOLOR WINAPI GetVertexColor(DWORD idx) override { return b->i2.GetVertexColor(idx); }
+        HRESULT WINAPI CreateMesh(ID3DRMMesh **out) override { return b->create_mesh_impl(out); }
+        HRESULT WINAPI GetFace(DWORD idx, ID3DRMFace2 **out) override { return b->i2.GetFace(idx, out); }
+        HRESULT WINAPI GetVertex(DWORD idx, D3DVECTOR_ *v) override
+        {
+            if (!v || !tt_mem_writable(v, sizeof *v)) return E_INVALIDARG;
+            tt::ScopedLock l(b->st_.mu);
+            if (idx >= b->verts_.size()) return D3DRMERR_BADVALUE_;
+            *v = b->verts_[idx]; return D3DRM_OK_;
+        }
+        HRESULT WINAPI GetNormal(DWORD idx, D3DVECTOR_ *n) override
+        {
+            if (!n || !tt_mem_writable(n, sizeof *n)) return E_INVALIDARG;
+            tt::ScopedLock l(b->st_.mu);
+            if (idx >= b->norms_.size()) return D3DRMERR_BADVALUE_;
+            *n = b->norms_[idx]; return D3DRM_OK_;
+        }
+        HRESULT WINAPI DeleteVertices(DWORD first, DWORD cnt) override
+        {
+            tt::ScopedLock l(b->st_.mu);
+            if ((uint64_t)first + cnt > b->verts_.size()) return D3DRMERR_BADVALUE_;
+            b->verts_.erase(b->verts_.begin() + first, b->verts_.begin() + first + cnt);
+            b->uvs_.erase(b->uvs_.begin() + first, b->uvs_.begin() + first + cnt);
+            b->vcolors_.erase(b->vcolors_.begin() + first, b->vcolors_.begin() + first + cnt);
+            return D3DRM_OK_;
+        }
+        HRESULT WINAPI DeleteNormals(DWORD first, DWORD cnt) override
+        {
+            tt::ScopedLock l(b->st_.mu);
+            if ((uint64_t)first + cnt > b->norms_.size()) return D3DRMERR_BADVALUE_;
+            b->norms_.erase(b->norms_.begin() + first, b->norms_.begin() + first + cnt);
+            return D3DRM_OK_;
+        }
+        HRESULT WINAPI DeleteFace(ID3DRMFace2 *f) override
+        {
+            if (!f) return D3DRMERR_BADVALUE_;
+            ID3DRMFace2 *drop = nullptr;
+            {
+                tt::ScopedLock l(b->st_.mu);
+                for (auto it = b->faces_.begin(); it != b->faces_.end(); ++it) {
+                    if (*it == f) { drop = *it; b->faces_.erase(it); break; }
+                }
+            }
+            if (!drop) return D3DRMERR_NOTFOUND_;
+            drop->Release();
+            return D3DRM_OK_;
+        }
+        HRESULT WINAPI Empty(DWORD) override
+        {
+            std::vector<ID3DRMFace2 *> drop;
+            {
+                tt::ScopedLock l(b->st_.mu);
+                b->verts_.clear(); b->norms_.clear(); b->uvs_.clear(); b->vcolors_.clear(); b->face_data_.clear();
+                drop.swap(b->faces_);
+            }
+            for (auto *f : drop) f->Release();
+            return D3DRM_OK_;
+        }
+        HRESULT WINAPI Optimize(DWORD) override { return D3DRM_OK_; }
+        HRESULT WINAPI AddFacesIndexed(DWORD, DWORD *, DWORD *, DWORD *) override { return E_NOTIMPL; }
+        HRESULT WINAPI CreateSubMesh(tt::IUnknown **out) override
+        {
+            if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+            auto *sm = new D3DRMMeshBuilder();
+            *out = &sm->i3;
+            return D3DRM_OK_;
+        }
+        HRESULT WINAPI GetParentMesh(DWORD, tt::IUnknown **out) override
+        {
+            if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+            *out = nullptr; return D3DRM_OK_;
+        }
+        HRESULT WINAPI GetSubMeshes(DWORD *cnt, tt::IUnknown **) override
+        {
+            if (!cnt || !tt_mem_writable(cnt, 4)) return E_INVALIDARG;
+            *cnt = 0; return D3DRM_OK_;
+        }
+        HRESULT WINAPI DeleteSubMesh(tt::IUnknown *) override { return D3DRMERR_NOTFOUND_; }
+        HRESULT WINAPI Enable(DWORD v) override { tt::ScopedLock l(b->st_.mu); b->enabled_ = v; return D3DRM_OK_; }
+        HRESULT WINAPI GetEnable(DWORD *v) override { if (!v || !tt_mem_writable(v, 4)) return E_INVALIDARG; tt::ScopedLock l(b->st_.mu); *v = b->enabled_; return D3DRM_OK_; }
+        HRESULT WINAPI AddTriangles(DWORD, DWORD, DWORD, void *) override { return E_NOTIMPL; }
+        HRESULT WINAPI SetVertices(DWORD start, DWORD cnt, D3DVECTOR_ *v) override
+        {
+            if ((uint64_t)start + cnt > 0x1000000u) return E_OUTOFMEMORY;
+            if (cnt && !probe_array_r(v, cnt, sizeof(D3DVECTOR_))) return E_INVALIDARG;
+            tt::ScopedLock l(b->st_.mu);
+            if (start + cnt > b->verts_.size()) {
+                b->verts_.resize(start + cnt);
+                b->uvs_.resize(start + cnt, { 0.0f, 0.0f });
+                b->vcolors_.resize(start + cnt, b->color_);
+            }
+            if (cnt) memcpy(b->verts_.data() + start, v, (size_t)cnt * sizeof(D3DVECTOR_));
+            return D3DRM_OK_;
+        }
+        HRESULT WINAPI GetVertices(DWORD start, DWORD *cnt, D3DVECTOR_ *v) override
+        {
+            if (!cnt || !tt_mem_writable(cnt, 4)) return E_INVALIDARG;
+            tt::ScopedLock l(b->st_.mu);
+            if (start > b->verts_.size()) return D3DRMERR_BADVALUE_;
+            DWORD avail = (DWORD)(b->verts_.size() - start);
+            if (v) {
+                DWORD n = std::min(avail, *cnt);
+                if (n) {
+                    if (!probe_array_w(v, n, sizeof(D3DVECTOR_))) return E_INVALIDARG;
+                    memcpy(v, b->verts_.data() + start, (size_t)n * sizeof(D3DVECTOR_));
+                }
+                *cnt = n;
+            } else {
+                *cnt = avail;
+            }
+            return D3DRM_OK_;
+        }
+        HRESULT WINAPI SetNormals(DWORD start, DWORD cnt, D3DVECTOR_ *n) override
+        {
+            if ((uint64_t)start + cnt > 0x1000000u) return E_OUTOFMEMORY;
+            if (cnt && !probe_array_r(n, cnt, sizeof(D3DVECTOR_))) return E_INVALIDARG;
+            tt::ScopedLock l(b->st_.mu);
+            if (start + cnt > b->norms_.size()) b->norms_.resize(start + cnt);
+            if (cnt) memcpy(b->norms_.data() + start, n, (size_t)cnt * sizeof(D3DVECTOR_));
+            return D3DRM_OK_;
+        }
+        HRESULT WINAPI GetNormals(DWORD start, DWORD *cnt, D3DVECTOR_ *n) override
+        {
+            if (!cnt || !tt_mem_writable(cnt, 4)) return E_INVALIDARG;
+            tt::ScopedLock l(b->st_.mu);
+            if (start > b->norms_.size()) return D3DRMERR_BADVALUE_;
+            DWORD avail = (DWORD)(b->norms_.size() - start);
+            if (n) {
+                DWORD k = std::min(avail, *cnt);
+                if (k) {
+                    if (!probe_array_w(n, k, sizeof(D3DVECTOR_))) return E_INVALIDARG;
+                    memcpy(n, b->norms_.data() + start, (size_t)k * sizeof(D3DVECTOR_));
+                }
+                *cnt = k;
+            } else {
+                *cnt = avail;
+            }
+            return D3DRM_OK_;
+        }
+        int WINAPI GetNormalCount() override { tt::ScopedLock l(b->st_.mu); return (int)b->norms_.size(); }
+    } i3;
+
+    D3DRMMeshBuilder() { i2.b = this; i3.b = this; }
+};
+
+/* ------------------------------------------------------------------ Frame */
+
+struct ID3DRMFrame2 : ID3DRMObject {
+    virtual HRESULT WINAPI AddChild(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI AddLight(ID3DRMLight *) = 0;
+    virtual HRESULT WINAPI AddMoveCallback(D3DRMFRAMEMOVECALLBACK_, void *) = 0;
+    virtual HRESULT WINAPI AddTransform(DWORD, D3DRMMATRIX4D_) = 0;
+    virtual HRESULT WINAPI AddTranslation(DWORD, D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI AddScale(DWORD, D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI AddRotation(DWORD, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI AddVisual(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI GetChildren(ID3DRMArray **) = 0;
+    virtual D3DCOLOR WINAPI GetColor() = 0;
+    virtual HRESULT WINAPI GetLights(ID3DRMArray **) = 0;
+    virtual DWORD WINAPI GetMaterialMode() = 0;
+    virtual HRESULT WINAPI GetParent(tt::IUnknown **) = 0;
+    virtual HRESULT WINAPI GetPosition(tt::IUnknown *, D3DVECTOR_ *) = 0;
+    virtual HRESULT WINAPI GetRotation(tt::IUnknown *, D3DVECTOR_ *, D3DVALUE *) = 0;
+    virtual HRESULT WINAPI GetScene(tt::IUnknown **) = 0;
+    virtual DWORD WINAPI GetSortMode() = 0;
+    virtual HRESULT WINAPI GetTexture(tt::IUnknown **) = 0;
+    virtual HRESULT WINAPI GetTransform(D3DRMMATRIX4D_) = 0;
+    virtual HRESULT WINAPI GetVelocity(tt::IUnknown *, D3DVECTOR_ *, BOOL) = 0;
+    virtual HRESULT WINAPI GetOrientation(tt::IUnknown *, D3DVECTOR_ *, D3DVECTOR_ *) = 0;
+    virtual HRESULT WINAPI GetVisuals(ID3DRMArray **) = 0;
+    virtual HRESULT WINAPI GetTextureTopology(BOOL *, BOOL *) = 0;
+    virtual HRESULT WINAPI InverseTransform(D3DVECTOR_ *, D3DVECTOR_ *) = 0;
+    virtual HRESULT WINAPI Load(void *, void *, D3DRMLOADOPTIONS, void *, void *) = 0;
+    virtual HRESULT WINAPI LookAt(tt::IUnknown *, tt::IUnknown *, DWORD) = 0;
+    virtual HRESULT WINAPI Move(D3DVALUE) = 0;
+    virtual HRESULT WINAPI DeleteChild(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI DeleteLight(ID3DRMLight *) = 0;
+    virtual HRESULT WINAPI DeleteMoveCallback(D3DRMFRAMEMOVECALLBACK_, void *) = 0;
+    virtual HRESULT WINAPI DeleteVisual(tt::IUnknown *) = 0;
+    virtual D3DCOLOR WINAPI GetSceneBackground() = 0;
+    virtual HRESULT WINAPI GetSceneBackgroundDepth(tt::IUnknown **) = 0;
+    virtual D3DCOLOR WINAPI GetSceneFogColor() = 0;
+    virtual BOOL WINAPI GetSceneFogEnable() = 0;
+    virtual DWORD WINAPI GetSceneFogMode() = 0;
+    virtual HRESULT WINAPI GetSceneFogParams(D3DVALUE *, D3DVALUE *, D3DVALUE *) = 0;
+    virtual HRESULT WINAPI SetSceneBackground(D3DCOLOR) = 0;
+    virtual HRESULT WINAPI SetSceneBackgroundRGB(D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetSceneBackgroundDepth(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI SetSceneBackgroundImage(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI SetSceneFogEnable(BOOL) = 0;
+    virtual HRESULT WINAPI SetSceneFogColor(D3DCOLOR) = 0;
+    virtual HRESULT WINAPI SetSceneFogMode(DWORD) = 0;
+    virtual HRESULT WINAPI SetSceneFogParams(D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetColor(D3DCOLOR) = 0;
+    virtual HRESULT WINAPI SetColorRGB(D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual DWORD WINAPI GetZbufferMode() = 0;
+    virtual HRESULT WINAPI SetMaterialMode(DWORD) = 0;
+    virtual HRESULT WINAPI SetOrientation(tt::IUnknown *, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetPosition(tt::IUnknown *, D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetRotation(tt::IUnknown *, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetSortMode(DWORD) = 0;
+    virtual HRESULT WINAPI SetTexture(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI SetTextureTopology(BOOL, BOOL) = 0;
+    virtual HRESULT WINAPI SetVelocity(tt::IUnknown *, D3DVALUE, D3DVALUE, D3DVALUE, BOOL) = 0;
+    virtual HRESULT WINAPI SetZbufferMode(DWORD) = 0;
+    virtual HRESULT WINAPI Transform(D3DVECTOR_ *, D3DVECTOR_ *) = 0;
+    virtual HRESULT WINAPI AddMoveCallback2(D3DRMFRAMEMOVECALLBACK_, void *, DWORD) = 0;
+    virtual HRESULT WINAPI GetBox(D3DRMBOX_ *) = 0;
+    virtual BOOL WINAPI GetBoxEnable() = 0;
+    virtual HRESULT WINAPI GetAxes(D3DVECTOR_ *, D3DVECTOR_ *) = 0;
+    virtual HRESULT WINAPI GetMaterial(tt::IUnknown **) = 0;
+    virtual BOOL WINAPI GetInheritAxes() = 0;
+    virtual HRESULT WINAPI GetHierarchyBox(D3DRMBOX_ *) = 0;
+    virtual HRESULT WINAPI SetBox(D3DRMBOX_ *) = 0;
+    virtual HRESULT WINAPI SetBoxEnable(BOOL) = 0;
+    virtual HRESULT WINAPI SetAxes(D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetInheritAxes(BOOL) = 0;
+    virtual HRESULT WINAPI SetMaterial(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI SetQuaternion(tt::IUnknown *, D3DRMQUATERNION_ *) = 0;
+    virtual HRESULT WINAPI RayPick(tt::IUnknown *, D3DRMRAY_ *, DWORD, ID3DRMArray **) = 0;
+    virtual HRESULT WINAPI Save(const char *, DWORD, D3DRMSAVEOPTIONS) = 0;
+};
+
+struct ID3DRMFrame3 : ID3DRMObject {
+    virtual HRESULT WINAPI AddChild(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI AddLight(ID3DRMLight *) = 0;
+    virtual HRESULT WINAPI AddMoveCallback(D3DRMFRAMEMOVECALLBACK_, void *, DWORD) = 0;
+    virtual HRESULT WINAPI AddTransform(DWORD, D3DRMMATRIX4D_) = 0;
+    virtual HRESULT WINAPI AddTranslation(DWORD, D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI AddScale(DWORD, D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI AddRotation(DWORD, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI AddVisual(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI GetChildren(ID3DRMArray **) = 0;
+    virtual D3DCOLOR WINAPI GetColor() = 0;
+    virtual HRESULT WINAPI GetLights(ID3DRMArray **) = 0;
+    virtual DWORD WINAPI GetMaterialMode() = 0;
+    virtual HRESULT WINAPI GetParent(tt::IUnknown **) = 0;
+    virtual HRESULT WINAPI GetPosition(tt::IUnknown *, D3DVECTOR_ *) = 0;
+    virtual HRESULT WINAPI GetRotation(tt::IUnknown *, D3DVECTOR_ *, D3DVALUE *) = 0;
+    virtual HRESULT WINAPI GetScene(tt::IUnknown **) = 0;
+    virtual DWORD WINAPI GetSortMode() = 0;
+    virtual HRESULT WINAPI GetTexture(tt::IUnknown **) = 0;
+    virtual HRESULT WINAPI GetTransform(tt::IUnknown *, D3DRMMATRIX4D_) = 0;
+    virtual HRESULT WINAPI GetVelocity(tt::IUnknown *, D3DVECTOR_ *, BOOL) = 0;
+    virtual HRESULT WINAPI GetOrientation(tt::IUnknown *, D3DVECTOR_ *, D3DVECTOR_ *) = 0;
+    virtual HRESULT WINAPI GetVisuals(DWORD *, tt::IUnknown **) = 0;
+    virtual HRESULT WINAPI InverseTransform(D3DVECTOR_ *, D3DVECTOR_ *) = 0;
+    virtual HRESULT WINAPI Load(void *, void *, D3DRMLOADOPTIONS, void *, void *) = 0;
+    virtual HRESULT WINAPI LookAt(tt::IUnknown *, tt::IUnknown *, DWORD) = 0;
+    virtual HRESULT WINAPI Move(D3DVALUE) = 0;
+    virtual HRESULT WINAPI DeleteChild(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI DeleteLight(ID3DRMLight *) = 0;
+    virtual HRESULT WINAPI DeleteMoveCallback(D3DRMFRAMEMOVECALLBACK_, void *) = 0;
+    virtual HRESULT WINAPI DeleteVisual(tt::IUnknown *) = 0;
+    virtual D3DCOLOR WINAPI GetSceneBackground() = 0;
+    virtual HRESULT WINAPI GetSceneBackgroundDepth(tt::IUnknown **) = 0;
+    virtual D3DCOLOR WINAPI GetSceneFogColor() = 0;
+    virtual BOOL WINAPI GetSceneFogEnable() = 0;
+    virtual DWORD WINAPI GetSceneFogMode() = 0;
+    virtual HRESULT WINAPI GetSceneFogParams(D3DVALUE *, D3DVALUE *, D3DVALUE *) = 0;
+    virtual HRESULT WINAPI SetSceneBackground(D3DCOLOR) = 0;
+    virtual HRESULT WINAPI SetSceneBackgroundRGB(D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetSceneBackgroundDepth(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI SetSceneBackgroundImage(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI SetSceneFogEnable(BOOL) = 0;
+    virtual HRESULT WINAPI SetSceneFogColor(D3DCOLOR) = 0;
+    virtual HRESULT WINAPI SetSceneFogMode(DWORD) = 0;
+    virtual HRESULT WINAPI SetSceneFogParams(D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetColor(D3DCOLOR) = 0;
+    virtual HRESULT WINAPI SetColorRGB(D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual DWORD WINAPI GetZbufferMode() = 0;
+    virtual HRESULT WINAPI SetMaterialMode(DWORD) = 0;
+    virtual HRESULT WINAPI SetOrientation(tt::IUnknown *, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetPosition(tt::IUnknown *, D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetRotation(tt::IUnknown *, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetSortMode(DWORD) = 0;
+    virtual HRESULT WINAPI SetTexture(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI SetVelocity(tt::IUnknown *, D3DVALUE, D3DVALUE, D3DVALUE, BOOL) = 0;
+    virtual HRESULT WINAPI SetZbufferMode(DWORD) = 0;
+    virtual HRESULT WINAPI Transform(D3DVECTOR_ *, D3DVECTOR_ *) = 0;
+    virtual HRESULT WINAPI GetBox(D3DRMBOX_ *) = 0;
+    virtual BOOL WINAPI GetBoxEnable() = 0;
+    virtual HRESULT WINAPI GetAxes(D3DVECTOR_ *, D3DVECTOR_ *) = 0;
+    virtual HRESULT WINAPI GetMaterial(tt::IUnknown **) = 0;
+    virtual BOOL WINAPI GetInheritAxes() = 0;
+    virtual HRESULT WINAPI GetHierarchyBox(D3DRMBOX_ *) = 0;
+    virtual HRESULT WINAPI SetBox(D3DRMBOX_ *) = 0;
+    virtual HRESULT WINAPI SetBoxEnable(BOOL) = 0;
+    virtual HRESULT WINAPI SetAxes(D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetInheritAxes(BOOL) = 0;
+    virtual HRESULT WINAPI SetMaterial(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI SetQuaternion(tt::IUnknown *, D3DRMQUATERNION_ *) = 0;
+    virtual HRESULT WINAPI RayPick(tt::IUnknown *, D3DRMRAY_ *, DWORD, ID3DRMArray **) = 0;
+    virtual HRESULT WINAPI Save(const char *, DWORD, D3DRMSAVEOPTIONS) = 0;
+    virtual HRESULT WINAPI TransformVectors(tt::IUnknown *, DWORD, D3DVECTOR_ *, D3DVECTOR_ *) = 0;
+    virtual HRESULT WINAPI InverseTransformVectors(tt::IUnknown *, DWORD, D3DVECTOR_ *, D3DVECTOR_ *) = 0;
+    virtual HRESULT WINAPI SetTraversalOptions(DWORD) = 0;
+    virtual HRESULT WINAPI GetTraversalOptions(DWORD *) = 0;
+    virtual HRESULT WINAPI SetSceneFogMethod(DWORD) = 0;
+    virtual HRESULT WINAPI GetSceneFogMethod(DWORD *) = 0;
+    virtual HRESULT WINAPI SetMaterialOverride(D3DRMMATERIALOVERRIDE_ *) = 0;
+    virtual HRESULT WINAPI GetMaterialOverride(D3DRMMATERIALOVERRIDE_ *) = 0;
+};
+
+struct MoveCb { D3DRMFRAMEMOVECALLBACK_ cb; void *ctx; DWORD flags; bool v3; };
+
+class D3DRMFrame final {
+public:
+    ObjState st_{"Frame"};
+    D3DRMFrame *parent_ = nullptr;
+    std::vector<D3DRMFrame *> children_;
+    std::vector<tt::IUnknown *> visuals_;
+    std::vector<ID3DRMLight *> lights_;
+    std::vector<MoveCb> move_cbs_;
+    D3DRMMATRIX4D_ xform_;
+    D3DCOLOR color_ = 0xffffffffu, bg_color_ = 0xff000000u, fog_color_ = 0xffffffffu;
+    BOOL fog_enable_ = FALSE;
+    DWORD fog_mode_ = 0, fog_method_ = 1;
+    D3DVALUE fog_start_ = 0.0f, fog_end_ = 1.0f, fog_density_ = 1.0f;
+    DWORD mat_mode_ = 0, sort_mode_ = 0, zbuf_mode_ = 0, traversal_opts_ = 3 /* RENDER | PICK */;
+    BOOL wrap_u_ = FALSE, wrap_v_ = FALSE, box_enable_ = FALSE, box_set_ = FALSE, inherit_axes_ = TRUE;
+    D3DRMBOX_ box_ = {};
+    D3DVECTOR_ vel_ = { 0, 0, 0 }, rot_axis_ = { 0, 0, 1 }, axis_dir_ = { 0, 0, 1 }, axis_up_ = { 0, 1, 0 };
+    D3DVALUE rot_theta_ = 0.0f;
+    tt::IUnknown *tex_ = nullptr, *mat_ = nullptr, *bg_depth_ = nullptr, *bg_img_ = nullptr;
+    D3DRMMATERIALOVERRIDE_ mat_override_ = {};
+
+    static D3DRMFrame *from_unknown_locked(tt::IUnknown *u);
+    static D3DRMFrame *from_unknown(tt::IUnknown *u);
+    static void track_frame(D3DRMFrame *f);
+    static void untrack_frame(D3DRMFrame *f);
+
+    D3DRMFrame() { mat_identity(xform_); i2.f = this; i3.f = this; track_frame(this); }
+    ~D3DRMFrame()
+    {
+        for (auto *v : visuals_) if (v) v->Release();
+        for (auto *l : lights_) if (l) l->Release();
+        if (tex_) tex_->Release();
+        if (mat_) mat_->Release();
+        if (bg_depth_) bg_depth_->Release();
+        if (bg_img_) bg_img_->Release();
+        if (mat_override_.lpD3DRMTex) mat_override_.lpD3DRMTex->Release();
+    }
+    ULONG addref() { return (ULONG)st_.ref.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG release()
+    {
+        LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) {
+            std::vector<D3DRMFrame *> drop_kids;
+            {
+                tt::ScopedLock l(g_d3drm_lock);
+                untrack_frame(this);
+                drop_kids.swap(children_);
+                for (auto *c : drop_kids) c->parent_ = nullptr;
+            }
+            st_.fire_destroy_cbs(&i2);
+            for (auto *c : drop_kids) c->release();
+            delete this;
+        }
+        return (ULONG)r;
+    }
+    HRESULT qi(const GUID &iid, void **out)
+    {
+        if (!probe_out_ptr(out)) return E_POINTER;
+        *out = nullptr;
+        if (!probe_read_guid(&iid)) return E_INVALIDARG;
+        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRMObject_) ||
+            guid_eq(iid, IID_IDirect3DRMVisual_) || guid_eq(iid, IID_IDirect3DRMFrame_) ||
+            guid_eq(iid, IID_IDirect3DRMFrame2_)) {
+            addref(); *out = &i2; return D3DRM_OK_;
+        }
+        if (guid_eq(iid, IID_IDirect3DRMFrame3_)) { addref(); *out = &i3; return D3DRM_OK_; }
+        return E_NOINTERFACE;
+    }
+    HRESULT add_child(tt::IUnknown *child_u)
+    {
+        tt::ScopedLock l(g_d3drm_lock);
+        if (st_.ref.load(std::memory_order_acquire) <= 0) return D3DRMERR_BADVALUE_;
+        D3DRMFrame *c = from_unknown_locked(child_u);
+        if (!c || c == this) return D3DRMERR_BADVALUE_;
+        if (c->parent_ == this) return D3DRM_OK_;
+        /* Prevent cycles in the scene graph (this being a descendant of c). */
+        for (D3DRMFrame *p = parent_; p; p = p->parent_)
+            if (p == c) return D3DRMERR_BADVALUE_;
+        if (c->parent_) {
+            auto &v = c->parent_->children_;
+            v.erase(std::remove(v.begin(), v.end(), c), v.end());
+            /* Transfer the old parent's ref directly to this parent (no refcount drop under lock). */
+        } else {
+            if (!c->st_.try_addref()) return D3DRMERR_BADVALUE_;
+        }
+        c->parent_ = this;
+        children_.push_back(c);
+        return D3DRM_OK_;
+    }
+    HRESULT del_child(tt::IUnknown *child_u)
+    {
+        D3DRMFrame *c = nullptr;
+        {
+            tt::ScopedLock l(g_d3drm_lock);
+            D3DRMFrame *cand = from_unknown_locked(child_u);
+            if (!cand) return D3DRMERR_BADVALUE_;
+            auto it = std::find(children_.begin(), children_.end(), cand);
+            if (it != children_.end()) {
+                children_.erase(it);
+                cand->parent_ = nullptr;
+                c = cand;
+            }
+        }
+        if (!c) return D3DRMERR_NOTFOUND_;
+        c->release();
+        return D3DRM_OK_;
+    }
+    HRESULT add_light(ID3DRMLight *lt)
+    {
+        if (!lt) return D3DRMERR_BADVALUE_;
+        tt::ScopedLock l(st_.mu);
+        if (std::find(lights_.begin(), lights_.end(), lt) == lights_.end()) {
+            lt->AddRef(); lights_.push_back(lt);
+        }
+        return D3DRM_OK_;
+    }
+    HRESULT del_light(ID3DRMLight *lt)
+    {
+        if (!lt) return D3DRMERR_BADVALUE_;
+        bool found = false;
+        {
+            tt::ScopedLock l(st_.mu);
+            auto it = std::find(lights_.begin(), lights_.end(), lt);
+            if (it != lights_.end()) { lights_.erase(it); found = true; }
+        }
+        if (!found) return D3DRMERR_NOTFOUND_;
+        lt->Release();
+        return D3DRM_OK_;
+    }
+    HRESULT add_visual(tt::IUnknown *vis)
+    {
+        if (!vis) return D3DRMERR_BADVALUE_;
+        tt::ScopedLock l(st_.mu);
+        if (std::find(visuals_.begin(), visuals_.end(), vis) == visuals_.end()) {
+            vis->AddRef(); visuals_.push_back(vis);
+        }
+        return D3DRM_OK_;
+    }
+    HRESULT del_visual(tt::IUnknown *vis)
+    {
+        if (!vis) return D3DRMERR_BADVALUE_;
+        bool found = false;
+        {
+            tt::ScopedLock l(st_.mu);
+            auto it = std::find(visuals_.begin(), visuals_.end(), vis);
+            if (it != visuals_.end()) { visuals_.erase(it); found = true; }
+        }
+        if (!found) return D3DRMERR_NOTFOUND_;
+        vis->Release();
+        return D3DRM_OK_;
+    }
+    HRESULT add_xform(DWORD combine, const D3DRMMATRIX4D_ m)
+    {
+        if (!m || !tt_mem_readable(m, sizeof(D3DRMMATRIX4D_)) || combine > 2) return D3DRMERR_BADVALUE_;
+        D3DRMMATRIX4D_ tmp;
+        memcpy(tmp, m, sizeof tmp);
+        tt::ScopedLock l(st_.mu);
+        mat_combine(xform_, combine, tmp);
+        return D3DRM_OK_;
+    }
+    HRESULT add_translation(DWORD combine, D3DVALUE x, D3DVALUE y, D3DVALUE z)
+    {
+        if (combine > 2) return D3DRMERR_BADVALUE_;
+        D3DRMMATRIX4D_ m; mat_identity(m);
+        m[3][0] = x; m[3][1] = y; m[3][2] = z;
+        tt::ScopedLock l(st_.mu); mat_combine(xform_, combine, m); return D3DRM_OK_;
+    }
+    HRESULT add_scale(DWORD combine, D3DVALUE sx, D3DVALUE sy, D3DVALUE sz)
+    {
+        if (combine > 2) return D3DRMERR_BADVALUE_;
+        D3DRMMATRIX4D_ m; mat_identity(m);
+        m[0][0] = sx; m[1][1] = sy; m[2][2] = sz;
+        tt::ScopedLock l(st_.mu); mat_combine(xform_, combine, m); return D3DRM_OK_;
+    }
+    HRESULT add_rotation(DWORD combine, D3DVALUE ax, D3DVALUE ay, D3DVALUE az, D3DVALUE theta)
+    {
+        if (combine > 2) return D3DRMERR_BADVALUE_;
+        float len = sqrtf(ax * ax + ay * ay + az * az);
+        if (len > 0.0f) { ax /= len; ay /= len; az /= len; }
+        else { ax = 1.0f; ay = 0.0f; az = 0.0f; }
+        float s = sinf(theta * 0.5f), w = cosf(theta * 0.5f);
+        float x = ax * s, y = ay * s, z = az * s;
+        D3DRMMATRIX4D_ m; mat_identity(m);
+        m[0][0] = 1.0f - 2.0f * (y * y + z * z); m[0][1] = 2.0f * (x * y - z * w); m[0][2] = 2.0f * (x * z + y * w);
+        m[1][0] = 2.0f * (x * y + z * w); m[1][1] = 1.0f - 2.0f * (x * x + z * z); m[1][2] = 2.0f * (y * z - x * w);
+        m[2][0] = 2.0f * (x * z - y * w); m[2][1] = 2.0f * (y * z + x * w); m[2][2] = 1.0f - 2.0f * (x * x + y * y);
+        tt::ScopedLock l(st_.mu); mat_combine(xform_, combine, m); return D3DRM_OK_;
+    }
+    HRESULT get_children(ID3DRMArray **out)
+    {
+        if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+        std::vector<tt::IUnknown *> items;
+        {
+            tt::ScopedLock l(g_d3drm_lock);
+            for (auto *c : children_) {
+                if (c->st_.try_addref()) items.push_back(&c->i2);
+            }
+        }
+        *out = new D3DRMArray(IID_IDirect3DRMFrameArray_, std::move(items));
+        return D3DRM_OK_;
+    }
+    HRESULT get_lights(ID3DRMArray **out)
+    {
+        if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+        std::vector<tt::IUnknown *> items;
+        { tt::ScopedLock l(st_.mu); for (auto *lt : lights_) { lt->AddRef(); items.push_back(lt); } }
+        *out = new D3DRMArray(IID_IDirect3DRMLightArray_, std::move(items));
+        return D3DRM_OK_;
+    }
+    HRESULT get_parent(tt::IUnknown **out, bool v3)
+    {
+        if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+        tt::ScopedLock l(g_d3drm_lock);
+        if (!parent_ || !parent_->st_.try_addref()) { *out = nullptr; return D3DRM_OK_; }
+        *out = v3 ? static_cast<tt::IUnknown *>(&parent_->i3) : static_cast<tt::IUnknown *>(&parent_->i2);
+        return D3DRM_OK_;
+    }
+    HRESULT get_scene(tt::IUnknown **out, bool v3)
+    {
+        if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+        tt::ScopedLock l(g_d3drm_lock);
+        D3DRMFrame *cur = this;
+        while (cur->parent_) cur = cur->parent_;
+        if (!cur->st_.try_addref()) { *out = nullptr; return D3DRMERR_BADOBJECT_; }
+        *out = v3 ? static_cast<tt::IUnknown *>(&cur->i3) : static_cast<tt::IUnknown *>(&cur->i2);
+        return D3DRM_OK_;
+    }
+    HRESULT move_impl(D3DVALUE delta)
+    {
+        addref();
+        std::vector<MoveCb> cbs;
+        std::vector<D3DRMFrame *> kids;
+        {
+            tt::ScopedLock l(st_.mu);
+            xform_[3][0] += vel_.x * delta;
+            xform_[3][1] += vel_.y * delta;
+            xform_[3][2] += vel_.z * delta;
+            cbs = move_cbs_;
+        }
+        for (auto &c : cbs) c.cb(c.v3 ? (void *)&i3 : (void *)&i2, c.ctx, delta);
+        {
+            tt::ScopedLock l(g_d3drm_lock);
+            for (auto *k : children_) {
+                if (k->st_.try_addref()) kids.push_back(k);
+            }
+        }
+        for (auto *k : kids) { k->move_impl(delta); k->release(); }
+        release();
+        return D3DRM_OK_;
+    }
+
+    struct I2 final : ID3DRMFrame2 {
+        D3DRMFrame *f;
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return f->qi(iid, out); }
+        ULONG WINAPI AddRef() override { return f->addref(); }
+        ULONG WINAPI Release() override { return f->release(); }
+        HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override
+        {
+            if (o) return CLASS_E_NOAGGREGATION;
+            if (!probe_out_ptr(out)) return E_POINTER;
+            auto *c = new D3DRMFrame();
+            { tt::ScopedLock l(f->st_.mu); memcpy(c->xform_, f->xform_, sizeof f->xform_); c->color_ = f->color_; c->bg_color_ = f->bg_color_; }
+            HRESULT hr = c->qi(iid, out); c->release(); return hr;
+        }
+        D3DRM_OBJ_METHODS(f->st_, this)
+        HRESULT WINAPI AddChild(tt::IUnknown *c) override { return f->add_child(c); }
+        HRESULT WINAPI AddLight(ID3DRMLight *lt) override { return f->add_light(lt); }
+        HRESULT WINAPI AddMoveCallback(D3DRMFRAMEMOVECALLBACK_ cb, void *ctx) override { return AddMoveCallback2(cb, ctx, 0); }
+        HRESULT WINAPI AddTransform(DWORD c, D3DRMMATRIX4D_ m) override { return f->add_xform(c, m); }
+        HRESULT WINAPI AddTranslation(DWORD c, D3DVALUE x, D3DVALUE y, D3DVALUE z) override { return f->add_translation(c, x, y, z); }
+        HRESULT WINAPI AddScale(DWORD c, D3DVALUE sx, D3DVALUE sy, D3DVALUE sz) override { return f->add_scale(c, sx, sy, sz); }
+        HRESULT WINAPI AddRotation(DWORD c, D3DVALUE ax, D3DVALUE ay, D3DVALUE az, D3DVALUE th) override { return f->add_rotation(c, ax, ay, az, th); }
+        HRESULT WINAPI AddVisual(tt::IUnknown *v) override { return f->add_visual(v); }
+        HRESULT WINAPI GetChildren(ID3DRMArray **out) override { return f->get_children(out); }
+        D3DCOLOR WINAPI GetColor() override { tt::ScopedLock l(f->st_.mu); return f->color_; }
+        HRESULT WINAPI GetLights(ID3DRMArray **out) override { return f->get_lights(out); }
+        DWORD WINAPI GetMaterialMode() override { tt::ScopedLock l(f->st_.mu); return f->mat_mode_; }
+        HRESULT WINAPI GetParent(tt::IUnknown **out) override { return f->get_parent(out, false); }
+        HRESULT WINAPI GetPosition(tt::IUnknown *, D3DVECTOR_ *p) override
+        {
+            if (!p || !tt_mem_writable(p, sizeof *p)) return E_INVALIDARG;
+            tt::ScopedLock l(f->st_.mu); p->x = f->xform_[3][0]; p->y = f->xform_[3][1]; p->z = f->xform_[3][2]; return D3DRM_OK_;
+        }
+        HRESULT WINAPI GetRotation(tt::IUnknown *, D3DVECTOR_ *ax, D3DVALUE *th) override
+        {
+            if (!ax || !th || !tt_mem_writable(ax, sizeof *ax) || !tt_mem_writable(th, 4)) return E_INVALIDARG;
+            tt::ScopedLock l(f->st_.mu); *ax = f->rot_axis_; *th = f->rot_theta_; return D3DRM_OK_;
+        }
+        HRESULT WINAPI GetScene(tt::IUnknown **out) override { return f->get_scene(out, false); }
+        DWORD WINAPI GetSortMode() override { tt::ScopedLock l(f->st_.mu); return f->sort_mode_; }
+        HRESULT WINAPI GetTexture(tt::IUnknown **out) override
+        {
+            if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+            tt::ScopedLock l(f->st_.mu); if (f->tex_) f->tex_->AddRef(); *out = f->tex_; return D3DRM_OK_;
+        }
+        HRESULT WINAPI GetTransform(D3DRMMATRIX4D_ m) override
+        {
+            if (!m || !tt_mem_writable(m, sizeof(D3DRMMATRIX4D_))) return E_INVALIDARG;
+            tt::ScopedLock l(f->st_.mu); memcpy(m, f->xform_, sizeof(D3DRMMATRIX4D_)); return D3DRM_OK_;
+        }
+        HRESULT WINAPI GetVelocity(tt::IUnknown *, D3DVECTOR_ *v, BOOL) override
+        {
+            if (!v || !tt_mem_writable(v, sizeof *v)) return E_INVALIDARG;
+            tt::ScopedLock l(f->st_.mu); *v = f->vel_; return D3DRM_OK_;
+        }
+        HRESULT WINAPI GetOrientation(tt::IUnknown *, D3DVECTOR_ *dir, D3DVECTOR_ *up) override
+        {
+            if ((dir && !tt_mem_writable(dir, sizeof *dir)) || (up && !tt_mem_writable(up, sizeof *up))) return E_INVALIDARG;
+            tt::ScopedLock l(f->st_.mu);
+            if (dir) *dir = { f->xform_[2][0], f->xform_[2][1], f->xform_[2][2] };
+            if (up) *up = { f->xform_[1][0], f->xform_[1][1], f->xform_[1][2] };
+            return D3DRM_OK_;
+        }
+        HRESULT WINAPI GetVisuals(ID3DRMArray **out) override
+        {
+            if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+            std::vector<tt::IUnknown *> items;
+            { tt::ScopedLock l(f->st_.mu); for (auto *v : f->visuals_) { v->AddRef(); items.push_back(v); } }
+            *out = new D3DRMArray(IID_IDirect3DRMVisualArray_, std::move(items));
+            return D3DRM_OK_;
+        }
+        HRESULT WINAPI GetTextureTopology(BOOL *wu, BOOL *wv) override
+        {
+            if ((wu && !tt_mem_writable(wu, 4)) || (wv && !tt_mem_writable(wv, 4))) return E_INVALIDARG;
+            tt::ScopedLock l(f->st_.mu); if (wu) *wu = f->wrap_u_; if (wv) *wv = f->wrap_v_; return D3DRM_OK_;
+        }
+        HRESULT WINAPI InverseTransform(D3DVECTOR_ *d, D3DVECTOR_ *s) override
+        {
+            if (!d || !s || !tt_mem_writable(d, sizeof *d) || !tt_mem_readable(s, sizeof *s)) return E_INVALIDARG;
+            D3DRMMATRIX4D_ cur, inv;
+            { tt::ScopedLock l(f->st_.mu); memcpy(cur, f->xform_, sizeof cur); }
+            if (!mat_invert(inv, cur)) return D3DRMERR_BADVALUE_;
+            D3DVECTOR_ sv = *s;
+            *d = vec_transform(inv, sv);
+            return D3DRM_OK_;
+        }
+        HRESULT WINAPI Load(void *, void *, D3DRMLOADOPTIONS, void *, void *) override { return E_NOTIMPL; }
+        HRESULT WINAPI LookAt(tt::IUnknown *, tt::IUnknown *, DWORD) override { return D3DRM_OK_; }
+        HRESULT WINAPI Move(D3DVALUE d) override { return f->move_impl(d); }
+        HRESULT WINAPI DeleteChild(tt::IUnknown *c) override { return f->del_child(c); }
+        HRESULT WINAPI DeleteLight(ID3DRMLight *lt) override { return f->del_light(lt); }
+        HRESULT WINAPI DeleteMoveCallback(D3DRMFRAMEMOVECALLBACK_ cb, void *ctx) override
+        {
+            if (!cb) return D3DRMERR_BADVALUE_;
+            tt::ScopedLock l(f->st_.mu);
+            for (auto it = f->move_cbs_.begin(); it != f->move_cbs_.end(); ++it)
+                if (it->cb == cb && it->ctx == ctx) { f->move_cbs_.erase(it); return D3DRM_OK_; }
+            return D3DRMERR_NOTFOUND_;
+        }
+        HRESULT WINAPI DeleteVisual(tt::IUnknown *v) override { return f->del_visual(v); }
+        D3DCOLOR WINAPI GetSceneBackground() override { tt::ScopedLock l(f->st_.mu); return f->bg_color_; }
+        HRESULT WINAPI GetSceneBackgroundDepth(tt::IUnknown **out) override
+        {
+            if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+            tt::ScopedLock l(f->st_.mu); if (f->bg_depth_) f->bg_depth_->AddRef(); *out = f->bg_depth_; return D3DRM_OK_;
+        }
+        D3DCOLOR WINAPI GetSceneFogColor() override { tt::ScopedLock l(f->st_.mu); return f->fog_color_; }
+        BOOL WINAPI GetSceneFogEnable() override { tt::ScopedLock l(f->st_.mu); return f->fog_enable_; }
+        DWORD WINAPI GetSceneFogMode() override { tt::ScopedLock l(f->st_.mu); return f->fog_mode_; }
+        HRESULT WINAPI GetSceneFogParams(D3DVALUE *s, D3DVALUE *e, D3DVALUE *d) override
+        {
+            if ((s && !tt_mem_writable(s, 4)) || (e && !tt_mem_writable(e, 4)) || (d && !tt_mem_writable(d, 4))) return E_INVALIDARG;
+            tt::ScopedLock l(f->st_.mu); if (s) *s = f->fog_start_; if (e) *e = f->fog_end_; if (d) *d = f->fog_density_; return D3DRM_OK_;
+        }
+        HRESULT WINAPI SetSceneBackground(D3DCOLOR c) override { tt::ScopedLock l(f->st_.mu); f->bg_color_ = c; return D3DRM_OK_; }
+        HRESULT WINAPI SetSceneBackgroundRGB(D3DVALUE r, D3DVALUE g, D3DVALUE b) override { tt::ScopedLock l(f->st_.mu); f->bg_color_ = make_rgba(r, g, b, 1.0f); return D3DRM_OK_; }
+        HRESULT WINAPI SetSceneBackgroundDepth(tt::IUnknown *s) override { if (s) s->AddRef(); tt::IUnknown *o; { tt::ScopedLock l(f->st_.mu); o = f->bg_depth_; f->bg_depth_ = s; } if (o) o->Release(); return D3DRM_OK_; }
+        HRESULT WINAPI SetSceneBackgroundImage(tt::IUnknown *t) override { if (t) t->AddRef(); tt::IUnknown *o; { tt::ScopedLock l(f->st_.mu); o = f->bg_img_; f->bg_img_ = t; } if (o) o->Release(); return D3DRM_OK_; }
+        HRESULT WINAPI SetSceneFogEnable(BOOL e) override { tt::ScopedLock l(f->st_.mu); f->fog_enable_ = e ? TRUE : FALSE; return D3DRM_OK_; }
+        HRESULT WINAPI SetSceneFogColor(D3DCOLOR c) override { tt::ScopedLock l(f->st_.mu); f->fog_color_ = c; return D3DRM_OK_; }
+        HRESULT WINAPI SetSceneFogMode(DWORD m) override { tt::ScopedLock l(f->st_.mu); f->fog_mode_ = m; return D3DRM_OK_; }
+        HRESULT WINAPI SetSceneFogParams(D3DVALUE s, D3DVALUE e, D3DVALUE d) override { tt::ScopedLock l(f->st_.mu); f->fog_start_ = s; f->fog_end_ = e; f->fog_density_ = d; return D3DRM_OK_; }
+        HRESULT WINAPI SetColor(D3DCOLOR c) override { tt::ScopedLock l(f->st_.mu); f->color_ = c; return D3DRM_OK_; }
+        HRESULT WINAPI SetColorRGB(D3DVALUE r, D3DVALUE g, D3DVALUE b) override { tt::ScopedLock l(f->st_.mu); f->color_ = make_rgba(r, g, b, 1.0f); return D3DRM_OK_; }
+        DWORD WINAPI GetZbufferMode() override { tt::ScopedLock l(f->st_.mu); return f->zbuf_mode_; }
+        HRESULT WINAPI SetMaterialMode(DWORD m) override { tt::ScopedLock l(f->st_.mu); f->mat_mode_ = m; return D3DRM_OK_; }
+        HRESULT WINAPI SetOrientation(tt::IUnknown *, D3DVALUE dx, D3DVALUE dy, D3DVALUE dz, D3DVALUE ux, D3DVALUE uy, D3DVALUE uz) override
+        {
+            float dl = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (!(dl > 0.0f)) return D3DRMERR_BADVALUE_;
+            dx /= dl; dy /= dl; dz /= dl;
+            float rx = uy * dz - uz * dy, ry = uz * dx - ux * dz, rz = ux * dy - uy * dx;
+            float rl = sqrtf(rx * rx + ry * ry + rz * rz);
+            if (!(rl > 0.0f)) return D3DRMERR_BADVALUE_;
+            rx /= rl; ry /= rl; rz /= rl;
+            float nx = dy * rz - dz * ry, ny = dz * rx - dx * rz, nz = dx * ry - dy * rx;
+            tt::ScopedLock l(f->st_.mu);
+            f->xform_[0][0] = rx; f->xform_[0][1] = ry; f->xform_[0][2] = rz;
+            f->xform_[1][0] = nx; f->xform_[1][1] = ny; f->xform_[1][2] = nz;
+            f->xform_[2][0] = dx; f->xform_[2][1] = dy; f->xform_[2][2] = dz;
+            return D3DRM_OK_;
+        }
+        HRESULT WINAPI SetPosition(tt::IUnknown *, D3DVALUE x, D3DVALUE y, D3DVALUE z) override { tt::ScopedLock l(f->st_.mu); f->xform_[3][0] = x; f->xform_[3][1] = y; f->xform_[3][2] = z; return D3DRM_OK_; }
+        HRESULT WINAPI SetRotation(tt::IUnknown *, D3DVALUE ax, D3DVALUE ay, D3DVALUE az, D3DVALUE th) override { tt::ScopedLock l(f->st_.mu); f->rot_axis_ = { ax, ay, az }; f->rot_theta_ = th; return D3DRM_OK_; }
+        HRESULT WINAPI SetSortMode(DWORD m) override { tt::ScopedLock l(f->st_.mu); f->sort_mode_ = m; return D3DRM_OK_; }
+        HRESULT WINAPI SetTexture(tt::IUnknown *t) override { if (t) t->AddRef(); tt::IUnknown *o; { tt::ScopedLock l(f->st_.mu); o = f->tex_; f->tex_ = t; } if (o) o->Release(); return D3DRM_OK_; }
+        HRESULT WINAPI SetTextureTopology(BOOL wu, BOOL wv) override { tt::ScopedLock l(f->st_.mu); f->wrap_u_ = wu ? TRUE : FALSE; f->wrap_v_ = wv ? TRUE : FALSE; return D3DRM_OK_; }
+        HRESULT WINAPI SetVelocity(tt::IUnknown *, D3DVALUE x, D3DVALUE y, D3DVALUE z, BOOL) override { tt::ScopedLock l(f->st_.mu); f->vel_ = { x, y, z }; return D3DRM_OK_; }
+        HRESULT WINAPI SetZbufferMode(DWORD m) override { tt::ScopedLock l(f->st_.mu); f->zbuf_mode_ = m; return D3DRM_OK_; }
+        HRESULT WINAPI Transform(D3DVECTOR_ *d, D3DVECTOR_ *s) override
+        {
+            if (!d || !s || !tt_mem_writable(d, sizeof *d) || !tt_mem_readable(s, sizeof *s)) return E_INVALIDARG;
+            D3DRMMATRIX4D_ cur;
+            { tt::ScopedLock l(f->st_.mu); memcpy(cur, f->xform_, sizeof cur); }
+            D3DVECTOR_ sv = *s;
+            *d = vec_transform(cur, sv);
+            return D3DRM_OK_;
+        }
+        HRESULT WINAPI AddMoveCallback2(D3DRMFRAMEMOVECALLBACK_ cb, void *ctx, DWORD flags) override
+        {
+            if (!cb) return D3DRMERR_BADVALUE_;
+            tt::ScopedLock l(f->st_.mu); f->move_cbs_.push_back({ cb, ctx, flags, false }); return D3DRM_OK_;
+        }
+        HRESULT WINAPI GetBox(D3DRMBOX_ *box) override
+        {
+            if (!box || !tt_mem_writable(box, sizeof *box)) return E_INVALIDARG;
+            tt::ScopedLock l(f->st_.mu);
+            if (!f->box_set_) return D3DRMERR_BOXNOTSET_;
+            *box = f->box_; return D3DRM_OK_;
+        }
+        BOOL WINAPI GetBoxEnable() override { tt::ScopedLock l(f->st_.mu); return f->box_enable_; }
+        HRESULT WINAPI GetAxes(D3DVECTOR_ *dir, D3DVECTOR_ *up) override
+        {
+            if ((dir && !tt_mem_writable(dir, sizeof *dir)) || (up && !tt_mem_writable(up, sizeof *up))) return E_INVALIDARG;
+            tt::ScopedLock l(f->st_.mu); if (dir) *dir = f->axis_dir_; if (up) *up = f->axis_up_; return D3DRM_OK_;
+        }
+        HRESULT WINAPI GetMaterial(tt::IUnknown **out) override
+        {
+            if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+            tt::ScopedLock l(f->st_.mu); if (f->mat_) f->mat_->AddRef(); *out = f->mat_; return D3DRM_OK_;
+        }
+        BOOL WINAPI GetInheritAxes() override { tt::ScopedLock l(f->st_.mu); return f->inherit_axes_; }
+        HRESULT WINAPI GetHierarchyBox(D3DRMBOX_ *box) override { return GetBox(box); }
+        HRESULT WINAPI SetBox(D3DRMBOX_ *box) override
+        {
+            if (!box || !tt_mem_readable(box, sizeof *box)) return E_INVALIDARG;
+            tt::ScopedLock l(f->st_.mu); f->box_ = *box; f->box_set_ = TRUE; return D3DRM_OK_;
+        }
+        HRESULT WINAPI SetBoxEnable(BOOL e) override { tt::ScopedLock l(f->st_.mu); f->box_enable_ = e ? TRUE : FALSE; return D3DRM_OK_; }
+        HRESULT WINAPI SetAxes(D3DVALUE dx, D3DVALUE dy, D3DVALUE dz, D3DVALUE ux, D3DVALUE uy, D3DVALUE uz) override
+        {
+            tt::ScopedLock l(f->st_.mu); f->axis_dir_ = { dx, dy, dz }; f->axis_up_ = { ux, uy, uz }; return D3DRM_OK_;
+        }
+        HRESULT WINAPI SetInheritAxes(BOOL v) override { tt::ScopedLock l(f->st_.mu); f->inherit_axes_ = v ? TRUE : FALSE; return D3DRM_OK_; }
+        HRESULT WINAPI SetMaterial(tt::IUnknown *m) override { if (m) m->AddRef(); tt::IUnknown *o; { tt::ScopedLock l(f->st_.mu); o = f->mat_; f->mat_ = m; } if (o) o->Release(); return D3DRM_OK_; }
+        HRESULT WINAPI SetQuaternion(tt::IUnknown *, D3DRMQUATERNION_ *q) override
+        {
+            if (!q || !tt_mem_readable(q, sizeof *q)) return E_INVALIDARG;
+            D3DRMQUATERNION_ qv = *q;
+            float w = qv.s, x = qv.v.x, y = qv.v.y, z = qv.v.z;
+            tt::ScopedLock l(f->st_.mu);
+            f->xform_[0][0] = 1.0f - 2.0f * (y * y + z * z); f->xform_[0][1] = 2.0f * (x * y - z * w); f->xform_[0][2] = 2.0f * (x * z + y * w);
+            f->xform_[1][0] = 2.0f * (x * y + z * w); f->xform_[1][1] = 1.0f - 2.0f * (x * x + z * z); f->xform_[1][2] = 2.0f * (y * z - x * w);
+            f->xform_[2][0] = 2.0f * (x * z - y * w); f->xform_[2][1] = 2.0f * (y * z + x * w); f->xform_[2][2] = 1.0f - 2.0f * (x * x + y * y);
+            return D3DRM_OK_;
+        }
+        HRESULT WINAPI RayPick(tt::IUnknown *, D3DRMRAY_ *, DWORD, ID3DRMArray **out) override { if (out && probe_out_ptr((void **)out)) *out = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI Save(const char *, DWORD, D3DRMSAVEOPTIONS) override { return E_NOTIMPL; }
+    } i2;
+
+    struct I3 final : ID3DRMFrame3 {
+        D3DRMFrame *f;
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return f->qi(iid, out); }
+        ULONG WINAPI AddRef() override { return f->addref(); }
+        ULONG WINAPI Release() override { return f->release(); }
+        HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override { return f->i2.Clone(o, iid, out); }
+        D3DRM_OBJ_METHODS(f->st_, this)
+        HRESULT WINAPI AddChild(tt::IUnknown *c) override { return f->add_child(c); }
+        HRESULT WINAPI AddLight(ID3DRMLight *lt) override { return f->add_light(lt); }
+        HRESULT WINAPI AddMoveCallback(D3DRMFRAMEMOVECALLBACK_ cb, void *ctx, DWORD fl) override
+        {
+            if (!cb) return D3DRMERR_BADVALUE_;
+            tt::ScopedLock l(f->st_.mu); f->move_cbs_.push_back({ cb, ctx, fl, true }); return D3DRM_OK_;
+        }
+        HRESULT WINAPI AddTransform(DWORD c, D3DRMMATRIX4D_ m) override { return f->add_xform(c, m); }
+        HRESULT WINAPI AddTranslation(DWORD c, D3DVALUE x, D3DVALUE y, D3DVALUE z) override { return f->add_translation(c, x, y, z); }
+        HRESULT WINAPI AddScale(DWORD c, D3DVALUE sx, D3DVALUE sy, D3DVALUE sz) override { return f->add_scale(c, sx, sy, sz); }
+        HRESULT WINAPI AddRotation(DWORD c, D3DVALUE ax, D3DVALUE ay, D3DVALUE az, D3DVALUE th) override { return f->add_rotation(c, ax, ay, az, th); }
+        HRESULT WINAPI AddVisual(tt::IUnknown *v) override { return f->add_visual(v); }
+        HRESULT WINAPI GetChildren(ID3DRMArray **out) override { return f->get_children(out); }
+        D3DCOLOR WINAPI GetColor() override { return f->i2.GetColor(); }
+        HRESULT WINAPI GetLights(ID3DRMArray **out) override { return f->get_lights(out); }
+        DWORD WINAPI GetMaterialMode() override { return f->i2.GetMaterialMode(); }
+        HRESULT WINAPI GetParent(tt::IUnknown **out) override { return f->get_parent(out, true); }
+        HRESULT WINAPI GetPosition(tt::IUnknown *r, D3DVECTOR_ *p) override { return f->i2.GetPosition(r, p); }
+        HRESULT WINAPI GetRotation(tt::IUnknown *r, D3DVECTOR_ *ax, D3DVALUE *th) override { return f->i2.GetRotation(r, ax, th); }
+        HRESULT WINAPI GetScene(tt::IUnknown **out) override { return f->get_scene(out, true); }
+        DWORD WINAPI GetSortMode() override { return f->i2.GetSortMode(); }
+        HRESULT WINAPI GetTexture(tt::IUnknown **out) override { return f->i2.GetTexture(out); }
+        HRESULT WINAPI GetTransform(tt::IUnknown *, D3DRMMATRIX4D_ m) override { return f->i2.GetTransform(m); }
+        HRESULT WINAPI GetVelocity(tt::IUnknown *r, D3DVECTOR_ *v, BOOL wr) override { return f->i2.GetVelocity(r, v, wr); }
+        HRESULT WINAPI GetOrientation(tt::IUnknown *r, D3DVECTOR_ *d, D3DVECTOR_ *u) override { return f->i2.GetOrientation(r, d, u); }
+        HRESULT WINAPI GetVisuals(DWORD *cnt, tt::IUnknown **vis) override
+        {
+            if (!cnt || !tt_mem_writable(cnt, 4)) return E_INVALIDARG;
+            tt::ScopedLock l(f->st_.mu);
+            DWORD k = (DWORD)f->visuals_.size();
+            if (vis) {
+                if (*cnt < k) { *cnt = k; return D3DRMERR_BADVALUE_; }
+                if (k && !probe_array_w(vis, k, sizeof(void *))) return E_INVALIDARG;
+                for (DWORD i = 0; i < k; i++) { f->visuals_[i]->AddRef(); vis[i] = f->visuals_[i]; }
+            }
+            *cnt = k;
+            return D3DRM_OK_;
+        }
+        HRESULT WINAPI InverseTransform(D3DVECTOR_ *d, D3DVECTOR_ *s) override { return f->i2.InverseTransform(d, s); }
+        HRESULT WINAPI Load(void *a, void *b, D3DRMLOADOPTIONS c, void *d, void *e) override { return f->i2.Load(a, b, c, d, e); }
+        HRESULT WINAPI LookAt(tt::IUnknown *t, tt::IUnknown *r, DWORD c) override { return f->i2.LookAt(t, r, c); }
+        HRESULT WINAPI Move(D3DVALUE d) override { return f->move_impl(d); }
+        HRESULT WINAPI DeleteChild(tt::IUnknown *c) override { return f->del_child(c); }
+        HRESULT WINAPI DeleteLight(ID3DRMLight *lt) override { return f->del_light(lt); }
+        HRESULT WINAPI DeleteMoveCallback(D3DRMFRAMEMOVECALLBACK_ cb, void *ctx) override { return f->i2.DeleteMoveCallback(cb, ctx); }
+        HRESULT WINAPI DeleteVisual(tt::IUnknown *v) override { return f->del_visual(v); }
+        D3DCOLOR WINAPI GetSceneBackground() override { return f->i2.GetSceneBackground(); }
+        HRESULT WINAPI GetSceneBackgroundDepth(tt::IUnknown **out) override { return f->i2.GetSceneBackgroundDepth(out); }
+        D3DCOLOR WINAPI GetSceneFogColor() override { return f->i2.GetSceneFogColor(); }
+        BOOL WINAPI GetSceneFogEnable() override { return f->i2.GetSceneFogEnable(); }
+        DWORD WINAPI GetSceneFogMode() override { return f->i2.GetSceneFogMode(); }
+        HRESULT WINAPI GetSceneFogParams(D3DVALUE *s, D3DVALUE *e, D3DVALUE *d) override { return f->i2.GetSceneFogParams(s, e, d); }
+        HRESULT WINAPI SetSceneBackground(D3DCOLOR c) override { return f->i2.SetSceneBackground(c); }
+        HRESULT WINAPI SetSceneBackgroundRGB(D3DVALUE r, D3DVALUE g, D3DVALUE b) override { return f->i2.SetSceneBackgroundRGB(r, g, b); }
+        HRESULT WINAPI SetSceneBackgroundDepth(tt::IUnknown *s) override { return f->i2.SetSceneBackgroundDepth(s); }
+        HRESULT WINAPI SetSceneBackgroundImage(tt::IUnknown *t) override { return f->i2.SetSceneBackgroundImage(t); }
+        HRESULT WINAPI SetSceneFogEnable(BOOL e) override { return f->i2.SetSceneFogEnable(e); }
+        HRESULT WINAPI SetSceneFogColor(D3DCOLOR c) override { return f->i2.SetSceneFogColor(c); }
+        HRESULT WINAPI SetSceneFogMode(DWORD m) override { return f->i2.SetSceneFogMode(m); }
+        HRESULT WINAPI SetSceneFogParams(D3DVALUE s, D3DVALUE e, D3DVALUE d) override { return f->i2.SetSceneFogParams(s, e, d); }
+        HRESULT WINAPI SetColor(D3DCOLOR c) override { return f->i2.SetColor(c); }
+        HRESULT WINAPI SetColorRGB(D3DVALUE r, D3DVALUE g, D3DVALUE b) override { return f->i2.SetColorRGB(r, g, b); }
+        DWORD WINAPI GetZbufferMode() override { return f->i2.GetZbufferMode(); }
+        HRESULT WINAPI SetMaterialMode(DWORD m) override { return f->i2.SetMaterialMode(m); }
+        HRESULT WINAPI SetOrientation(tt::IUnknown *r, D3DVALUE a, D3DVALUE b, D3DVALUE c, D3DVALUE d, D3DVALUE e, D3DVALUE g) override { return f->i2.SetOrientation(r, a, b, c, d, e, g); }
+        HRESULT WINAPI SetPosition(tt::IUnknown *r, D3DVALUE x, D3DVALUE y, D3DVALUE z) override { return f->i2.SetPosition(r, x, y, z); }
+        HRESULT WINAPI SetRotation(tt::IUnknown *r, D3DVALUE x, D3DVALUE y, D3DVALUE z, D3DVALUE th) override { return f->i2.SetRotation(r, x, y, z, th); }
+        HRESULT WINAPI SetSortMode(DWORD m) override { return f->i2.SetSortMode(m); }
+        HRESULT WINAPI SetTexture(tt::IUnknown *t) override { return f->i2.SetTexture(t); }
+        HRESULT WINAPI SetVelocity(tt::IUnknown *r, D3DVALUE x, D3DVALUE y, D3DVALUE z, BOOL wr) override { return f->i2.SetVelocity(r, x, y, z, wr); }
+        HRESULT WINAPI SetZbufferMode(DWORD m) override { return f->i2.SetZbufferMode(m); }
+        HRESULT WINAPI Transform(D3DVECTOR_ *d, D3DVECTOR_ *s) override { return f->i2.Transform(d, s); }
+        HRESULT WINAPI GetBox(D3DRMBOX_ *b) override { return f->i2.GetBox(b); }
+        BOOL WINAPI GetBoxEnable() override { return f->i2.GetBoxEnable(); }
+        HRESULT WINAPI GetAxes(D3DVECTOR_ *d, D3DVECTOR_ *u) override { return f->i2.GetAxes(d, u); }
+        HRESULT WINAPI GetMaterial(tt::IUnknown **m) override { return f->i2.GetMaterial(m); }
+        BOOL WINAPI GetInheritAxes() override { return f->i2.GetInheritAxes(); }
+        HRESULT WINAPI GetHierarchyBox(D3DRMBOX_ *b) override { return f->i2.GetHierarchyBox(b); }
+        HRESULT WINAPI SetBox(D3DRMBOX_ *b) override { return f->i2.SetBox(b); }
+        HRESULT WINAPI SetBoxEnable(BOOL e) override { return f->i2.SetBoxEnable(e); }
+        HRESULT WINAPI SetAxes(D3DVALUE a, D3DVALUE b, D3DVALUE c, D3DVALUE d, D3DVALUE e, D3DVALUE g) override { return f->i2.SetAxes(a, b, c, d, e, g); }
+        HRESULT WINAPI SetInheritAxes(BOOL v) override { return f->i2.SetInheritAxes(v); }
+        HRESULT WINAPI SetMaterial(tt::IUnknown *m) override { return f->i2.SetMaterial(m); }
+        HRESULT WINAPI SetQuaternion(tt::IUnknown *r, D3DRMQUATERNION_ *q) override { return f->i2.SetQuaternion(r, q); }
+        HRESULT WINAPI RayPick(tt::IUnknown *r, D3DRMRAY_ *ray, DWORD fl, ID3DRMArray **out) override { return f->i2.RayPick(r, ray, fl, out); }
+        HRESULT WINAPI Save(const char *fn, DWORD fmt, D3DRMSAVEOPTIONS fl) override { return f->i2.Save(fn, fmt, fl); }
+        HRESULT WINAPI TransformVectors(tt::IUnknown *, DWORD cnt, D3DVECTOR_ *dst, D3DVECTOR_ *src) override
+        {
+            if (cnt && (!probe_array_w(dst, cnt, sizeof(D3DVECTOR_)) || !probe_array_r(src, cnt, sizeof(D3DVECTOR_))))
+                return E_INVALIDARG;
+            D3DRMMATRIX4D_ cur;
+            { tt::ScopedLock l(f->st_.mu); memcpy(cur, f->xform_, sizeof cur); }
+            for (DWORD i = 0; i < cnt; i++) { D3DVECTOR_ sv = src[i]; dst[i] = vec_transform(cur, sv); }
+            return D3DRM_OK_;
+        }
+        HRESULT WINAPI InverseTransformVectors(tt::IUnknown *, DWORD cnt, D3DVECTOR_ *dst, D3DVECTOR_ *src) override
+        {
+            if (cnt && (!probe_array_w(dst, cnt, sizeof(D3DVECTOR_)) || !probe_array_r(src, cnt, sizeof(D3DVECTOR_))))
+                return E_INVALIDARG;
+            D3DRMMATRIX4D_ cur, inv;
+            { tt::ScopedLock l(f->st_.mu); memcpy(cur, f->xform_, sizeof cur); }
+            if (!mat_invert(inv, cur)) return D3DRMERR_BADVALUE_;
+            for (DWORD i = 0; i < cnt; i++) { D3DVECTOR_ sv = src[i]; dst[i] = vec_transform(inv, sv); }
+            return D3DRM_OK_;
+        }
+        HRESULT WINAPI SetTraversalOptions(DWORD fl) override { if (fl & ~3u) return D3DRMERR_BADVALUE_; tt::ScopedLock l(f->st_.mu); f->traversal_opts_ = fl; return D3DRM_OK_; }
+        HRESULT WINAPI GetTraversalOptions(DWORD *fl) override { if (!fl || !tt_mem_writable(fl, 4)) return E_INVALIDARG; tt::ScopedLock l(f->st_.mu); *fl = f->traversal_opts_; return D3DRM_OK_; }
+        HRESULT WINAPI SetSceneFogMethod(DWORD m) override { tt::ScopedLock l(f->st_.mu); f->fog_method_ = m; return D3DRM_OK_; }
+        HRESULT WINAPI GetSceneFogMethod(DWORD *m) override { if (!m || !tt_mem_writable(m, 4)) return E_INVALIDARG; tt::ScopedLock l(f->st_.mu); *m = f->fog_method_; return D3DRM_OK_; }
+        HRESULT WINAPI SetMaterialOverride(D3DRMMATERIALOVERRIDE_ *ov) override
+        {
+            if (!ov || !tt_mem_readable(ov, sizeof *ov) || ov->dwSize != sizeof *ov) return E_INVALIDARG;
+            D3DRMMATERIALOVERRIDE_ copy = *ov;
+            if (copy.lpD3DRMTex) copy.lpD3DRMTex->AddRef();
+            tt::IUnknown *old_tex = nullptr;
+            {
+                tt::ScopedLock l(f->st_.mu);
+                old_tex = f->mat_override_.lpD3DRMTex;
+                f->mat_override_ = copy;
+            }
+            if (old_tex) old_tex->Release();
+            return D3DRM_OK_;
+        }
+        HRESULT WINAPI GetMaterialOverride(D3DRMMATERIALOVERRIDE_ *ov) override
+        {
+            if (!ov || !tt_mem_writable(ov, sizeof *ov)) return E_INVALIDARG;
+            D3DRMMATERIALOVERRIDE_ copy;
+            {
+                tt::ScopedLock l(f->st_.mu);
+                copy = f->mat_override_;
+                if (copy.lpD3DRMTex) copy.lpD3DRMTex->AddRef();
+            }
+            copy.dwSize = sizeof copy;
+            *ov = copy;
+            return D3DRM_OK_;
+        }
+    } i3;
+};
+
+static std::vector<D3DRMFrame *> g_live_frames;
+void D3DRMFrame::track_frame(D3DRMFrame *f) { tt::ScopedLock l(g_d3drm_lock); g_live_frames.push_back(f); }
+void D3DRMFrame::untrack_frame(D3DRMFrame *f)
+{
+    /* Caller holds g_d3drm_lock. */
+    g_live_frames.erase(std::remove(g_live_frames.begin(), g_live_frames.end(), f), g_live_frames.end());
+}
+D3DRMFrame *D3DRMFrame::from_unknown_locked(tt::IUnknown *u)
+{
+    /* Caller holds g_d3drm_lock. */
+    if (!u) return nullptr;
+    for (auto *f : g_live_frames) {
+        if (((void *)u == (void *)&f->i2 || (void *)u == (void *)&f->i3) &&
+            f->st_.ref.load(std::memory_order_acquire) > 0)
+            return f;
+    }
+    return nullptr;
+}
+D3DRMFrame *D3DRMFrame::from_unknown(tt::IUnknown *u)
+{
+    if (!u) return nullptr;
+    tt::ScopedLock l(g_d3drm_lock);
+    D3DRMFrame *f = from_unknown_locked(u);
+    if (f && f->st_.try_addref()) return f;
+    return nullptr;
+}
+
+/* ------------------------------------------------------------------ Device & Viewport */
+
+struct ID3DRMDevice3 : ID3DRMObject {
+    virtual HRESULT WINAPI Init(ULONG w, ULONG h) = 0;
+    virtual HRESULT WINAPI InitFromD3D(tt::IUnknown *, tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI InitFromClipper(tt::IUnknown *, GUID *, int, int) = 0;
+    virtual HRESULT WINAPI Update() = 0;
+    virtual HRESULT WINAPI AddUpdateCallback(D3DRMUPDATECALLBACK_, void *) = 0;
+    virtual HRESULT WINAPI DeleteUpdateCallback(D3DRMUPDATECALLBACK_, void *) = 0;
+    virtual HRESULT WINAPI SetBufferCount(DWORD) = 0;
+    virtual DWORD WINAPI GetBufferCount() = 0;
+    virtual HRESULT WINAPI SetDither(BOOL) = 0;
+    virtual HRESULT WINAPI SetShades(DWORD) = 0;
+    virtual HRESULT WINAPI SetQuality(D3DRMRENDERQUALITY) = 0;
+    virtual HRESULT WINAPI SetTextureQuality(DWORD) = 0;
+    virtual HRESULT WINAPI GetViewports(ID3DRMArray **) = 0;
+    virtual BOOL WINAPI GetDither() = 0;
+    virtual DWORD WINAPI GetShades() = 0;
+    virtual DWORD WINAPI GetHeight() = 0;
+    virtual DWORD WINAPI GetWidth() = 0;
+    virtual DWORD WINAPI GetTrianglesDrawn() = 0;
+    virtual DWORD WINAPI GetWireframeOptions() = 0;
+    virtual D3DRMRENDERQUALITY WINAPI GetQuality() = 0;
+    virtual D3DCOLORMODEL WINAPI GetColorModel() = 0;
+    virtual DWORD WINAPI GetTextureQuality() = 0;
+    virtual HRESULT WINAPI GetDirect3DDevice(tt::IUnknown **) = 0;
+    virtual HRESULT WINAPI InitFromD3D2(tt::IUnknown *, tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI InitFromSurface(GUID *, tt::IUnknown *, tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI SetRenderMode(DWORD) = 0;
+    virtual DWORD WINAPI GetRenderMode() = 0;
+    virtual HRESULT WINAPI GetDirect3DDevice2(tt::IUnknown **) = 0;
+    virtual HRESULT WINAPI FindPreferredTextureFormat(DWORD, DWORD, void *) = 0;
+    virtual HRESULT WINAPI RenderStateChange(DWORD, DWORD, DWORD) = 0;
+    virtual HRESULT WINAPI LightStateChange(DWORD, DWORD, DWORD) = 0;
+    virtual HRESULT WINAPI GetStateChangeOptions(DWORD, DWORD, DWORD *) = 0;
+    virtual HRESULT WINAPI SetStateChangeOptions(DWORD, DWORD, DWORD) = 0;
+};
+
+struct ID3DRMWinDevice : ID3DRMObject {
+    virtual HRESULT WINAPI HandlePaint(HDC hdc) = 0;
+    virtual HRESULT WINAPI HandleActivate(WORD wparam) = 0;
+};
+
+class D3DRMViewport;
+
+class D3DRMDevice final {
+public:
+    ObjState st_{"Device"};
+    DWORD width_ = 0, height_ = 0, buf_count_ = 2, shades_ = 32;
+    BOOL dither_ = TRUE;
+    D3DRMRENDERQUALITY quality_ = D3DRMRENDER_GOURAUD_;
+    DWORD tex_quality_ = 0, render_mode_ = 0;
+    std::vector<D3DRMViewport *> viewports_; /* weak pointers guarded by g_d3drm_lock */
+
+    static D3DRMDevice *from_unknown_locked(tt::IUnknown *u);
+    static void track_device(D3DRMDevice *d);
+    static void untrack_device(D3DRMDevice *d);
+    HRESULT get_viewports_impl(ID3DRMArray **out);
+    void detach_viewports_locked();
+
+    struct I3 final : ID3DRMDevice3 {
+        D3DRMDevice *d;
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return d->qi(iid, out); }
+        ULONG WINAPI AddRef() override { return d->addref(); }
+        ULONG WINAPI Release() override { return d->release(); }
+        HRESULT WINAPI Clone(tt::IUnknown *, const GUID &, void **) override { return E_NOTIMPL; }
+        D3DRM_OBJ_METHODS(d->st_, this)
+        HRESULT WINAPI Init(ULONG w, ULONG h) override { if (!w || !h) return D3DRMERR_BADVALUE_; tt::ScopedLock l(d->st_.mu); d->width_ = w; d->height_ = h; return D3DRM_OK_; }
+        HRESULT WINAPI InitFromD3D(tt::IUnknown *a, tt::IUnknown *b) override { return (a && b) ? D3DRM_OK_ : D3DRMERR_BADVALUE_; }
+        HRESULT WINAPI InitFromClipper(tt::IUnknown *, GUID *, int w, int h) override { if (w <= 0 || h <= 0) return D3DRMERR_BADVALUE_; tt::ScopedLock l(d->st_.mu); d->width_ = (DWORD)w; d->height_ = (DWORD)h; return D3DRM_OK_; }
+        HRESULT WINAPI Update() override { return D3DRM_OK_; }
+        HRESULT WINAPI AddUpdateCallback(D3DRMUPDATECALLBACK_ cb, void *) override { return cb ? D3DRM_OK_ : D3DRMERR_BADVALUE_; }
+        HRESULT WINAPI DeleteUpdateCallback(D3DRMUPDATECALLBACK_ cb, void *) override { return cb ? D3DRM_OK_ : D3DRMERR_BADVALUE_; }
+        HRESULT WINAPI SetBufferCount(DWORD c) override { if (c == 0) return D3DRMERR_BADVALUE_; tt::ScopedLock l(d->st_.mu); d->buf_count_ = c; return D3DRM_OK_; }
+        DWORD WINAPI GetBufferCount() override { tt::ScopedLock l(d->st_.mu); return d->buf_count_; }
+        HRESULT WINAPI SetDither(BOOL v) override { tt::ScopedLock l(d->st_.mu); d->dither_ = v ? TRUE : FALSE; return D3DRM_OK_; }
+        HRESULT WINAPI SetShades(DWORD s) override { tt::ScopedLock l(d->st_.mu); d->shades_ = s; return D3DRM_OK_; }
+        HRESULT WINAPI SetQuality(D3DRMRENDERQUALITY q) override { tt::ScopedLock l(d->st_.mu); d->quality_ = q; return D3DRM_OK_; }
+        HRESULT WINAPI SetTextureQuality(DWORD q) override { tt::ScopedLock l(d->st_.mu); d->tex_quality_ = q; return D3DRM_OK_; }
+        HRESULT WINAPI GetViewports(ID3DRMArray **out) override { return d->get_viewports_impl(out); }
+        BOOL WINAPI GetDither() override { tt::ScopedLock l(d->st_.mu); return d->dither_; }
+        DWORD WINAPI GetShades() override { tt::ScopedLock l(d->st_.mu); return d->shades_; }
+        DWORD WINAPI GetHeight() override { tt::ScopedLock l(d->st_.mu); return d->height_; }
+        DWORD WINAPI GetWidth() override { tt::ScopedLock l(d->st_.mu); return d->width_; }
+        DWORD WINAPI GetTrianglesDrawn() override { return 0; }
+        DWORD WINAPI GetWireframeOptions() override { return 0; }
+        D3DRMRENDERQUALITY WINAPI GetQuality() override { tt::ScopedLock l(d->st_.mu); return d->quality_; }
+        D3DCOLORMODEL WINAPI GetColorModel() override { return 2 /* D3DCOLOR_RGB */; }
+        DWORD WINAPI GetTextureQuality() override { tt::ScopedLock l(d->st_.mu); return d->tex_quality_; }
+        HRESULT WINAPI GetDirect3DDevice(tt::IUnknown **out) override { if (!probe_out_ptr((void **)out)) return E_INVALIDARG; *out = nullptr; return E_NOINTERFACE; }
+        HRESULT WINAPI InitFromD3D2(tt::IUnknown *a, tt::IUnknown *b) override { return (a && b) ? D3DRM_OK_ : D3DRMERR_BADVALUE_; }
+        HRESULT WINAPI InitFromSurface(GUID *, tt::IUnknown *dd, tt::IUnknown *surf) override { return (dd && surf) ? D3DRM_OK_ : D3DRMERR_BADVALUE_; }
+        HRESULT WINAPI SetRenderMode(DWORD m) override { tt::ScopedLock l(d->st_.mu); d->render_mode_ = m; return D3DRM_OK_; }
+        DWORD WINAPI GetRenderMode() override { tt::ScopedLock l(d->st_.mu); return d->render_mode_; }
+        HRESULT WINAPI GetDirect3DDevice2(tt::IUnknown **out) override { if (!probe_out_ptr((void **)out)) return E_INVALIDARG; *out = nullptr; return E_NOINTERFACE; }
+        HRESULT WINAPI FindPreferredTextureFormat(DWORD, DWORD, void *) override { return E_NOTIMPL; }
+        HRESULT WINAPI RenderStateChange(DWORD, DWORD, DWORD) override { return D3DRM_OK_; }
+        HRESULT WINAPI LightStateChange(DWORD, DWORD, DWORD) override { return D3DRM_OK_; }
+        HRESULT WINAPI GetStateChangeOptions(DWORD, DWORD, DWORD *fl) override { if (!fl || !tt_mem_writable(fl, 4)) return E_INVALIDARG; *fl = 0; return D3DRM_OK_; }
+        HRESULT WINAPI SetStateChangeOptions(DWORD, DWORD, DWORD) override { return D3DRM_OK_; }
+    } i3;
+
+    struct IWin final : ID3DRMWinDevice {
+        D3DRMDevice *d;
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return d->qi(iid, out); }
+        ULONG WINAPI AddRef() override { return d->addref(); }
+        ULONG WINAPI Release() override { return d->release(); }
+        HRESULT WINAPI Clone(tt::IUnknown *, const GUID &, void **) override { return E_NOTIMPL; }
+        D3DRM_OBJ_METHODS(d->st_, this)
+        HRESULT WINAPI HandlePaint(HDC) override { return D3DRM_OK_; }
+        HRESULT WINAPI HandleActivate(WORD) override { return D3DRM_OK_; }
+    } iwin;
+
+    D3DRMDevice() { i3.d = this; iwin.d = this; track_device(this); }
+    ~D3DRMDevice() = default;
+    ULONG addref() { return (ULONG)st_.ref.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG release()
+    {
+        LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) {
+            {
+                tt::ScopedLock l(g_d3drm_lock);
+                untrack_device(this);
+                detach_viewports_locked();
+            }
+            st_.fire_destroy_cbs(&i3);
+            delete this;
+        }
+        return (ULONG)r;
+    }
+    HRESULT qi(const GUID &iid, void **out)
+    {
+        if (!probe_out_ptr(out)) return E_POINTER;
+        *out = nullptr;
+        if (!probe_read_guid(&iid)) return E_INVALIDARG;
+        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRMObject_) ||
+            guid_eq(iid, IID_IDirect3DRMDevice_) || guid_eq(iid, IID_IDirect3DRMDevice2_) ||
+            guid_eq(iid, IID_IDirect3DRMDevice3_)) {
+            addref(); *out = &i3; return D3DRM_OK_;
+        }
+        if (guid_eq(iid, IID_IDirect3DRMWinDevice_)) { addref(); *out = &iwin; return D3DRM_OK_; }
+        return E_NOINTERFACE;
+    }
+};
+
+struct ID3DRMViewport : ID3DRMObject {
+    virtual HRESULT WINAPI Init(tt::IUnknown *, tt::IUnknown *, DWORD, DWORD, DWORD, DWORD) = 0;
+    virtual HRESULT WINAPI Clear() = 0;
+    virtual HRESULT WINAPI Render(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI SetFront(D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetBack(D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetField(D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetUniformScaling(BOOL) = 0;
+    virtual HRESULT WINAPI SetCamera(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI SetProjection(DWORD) = 0;
+    virtual HRESULT WINAPI Transform(D3DRMVECTOR4D_ *, D3DVECTOR_ *) = 0;
+    virtual HRESULT WINAPI InverseTransform(D3DVECTOR_ *, D3DRMVECTOR4D_ *) = 0;
+    virtual HRESULT WINAPI Configure(LONG, LONG, DWORD, DWORD) = 0;
+    virtual HRESULT WINAPI ForceUpdate(DWORD, DWORD, DWORD, DWORD) = 0;
+    virtual HRESULT WINAPI SetPlane(D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI GetCamera(tt::IUnknown **) = 0;
+    virtual HRESULT WINAPI GetDevice(tt::IUnknown **) = 0;
+    virtual HRESULT WINAPI GetPlane(D3DVALUE *, D3DVALUE *, D3DVALUE *, D3DVALUE *) = 0;
+    virtual HRESULT WINAPI Pick(LONG, LONG, ID3DRMArray **) = 0;
+    virtual BOOL WINAPI GetUniformScaling() = 0;
+    virtual LONG WINAPI GetX() = 0;
+    virtual LONG WINAPI GetY() = 0;
+    virtual DWORD WINAPI GetWidth() = 0;
+    virtual DWORD WINAPI GetHeight() = 0;
+    virtual D3DVALUE WINAPI GetField() = 0;
+    virtual D3DVALUE WINAPI GetBack() = 0;
+    virtual D3DVALUE WINAPI GetFront() = 0;
+    virtual DWORD WINAPI GetProjection() = 0;
+    virtual HRESULT WINAPI GetDirect3DViewport(tt::IUnknown **) = 0;
+};
+
+struct ID3DRMViewport2 : ID3DRMObject {
+    virtual HRESULT WINAPI Init(tt::IUnknown *, tt::IUnknown *, DWORD, DWORD, DWORD, DWORD) = 0;
+    virtual HRESULT WINAPI Clear(DWORD flags) = 0;
+    virtual HRESULT WINAPI Render(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI SetFront(D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetBack(D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetField(D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetUniformScaling(BOOL) = 0;
+    virtual HRESULT WINAPI SetCamera(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI SetProjection(DWORD) = 0;
+    virtual HRESULT WINAPI Transform(D3DRMVECTOR4D_ *, D3DVECTOR_ *) = 0;
+    virtual HRESULT WINAPI InverseTransform(D3DVECTOR_ *, D3DRMVECTOR4D_ *) = 0;
+    virtual HRESULT WINAPI Configure(LONG, LONG, DWORD, DWORD) = 0;
+    virtual HRESULT WINAPI ForceUpdate(DWORD, DWORD, DWORD, DWORD) = 0;
+    virtual HRESULT WINAPI SetPlane(D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI GetCamera(tt::IUnknown **) = 0;
+    virtual HRESULT WINAPI GetDevice(tt::IUnknown **) = 0;
+    virtual HRESULT WINAPI GetPlane(D3DVALUE *, D3DVALUE *, D3DVALUE *, D3DVALUE *) = 0;
+    virtual HRESULT WINAPI Pick(LONG, LONG, ID3DRMArray **) = 0;
+    virtual BOOL WINAPI GetUniformScaling() = 0;
+    virtual LONG WINAPI GetX() = 0;
+    virtual LONG WINAPI GetY() = 0;
+    virtual DWORD WINAPI GetWidth() = 0;
+    virtual DWORD WINAPI GetHeight() = 0;
+    virtual D3DVALUE WINAPI GetField() = 0;
+    virtual D3DVALUE WINAPI GetBack() = 0;
+    virtual D3DVALUE WINAPI GetFront() = 0;
+    virtual DWORD WINAPI GetProjection() = 0;
+    virtual HRESULT WINAPI GetDirect3DViewport(tt::IUnknown **) = 0;
+    virtual HRESULT WINAPI TransformVectors(DWORD, D3DRMVECTOR4D_ *, D3DVECTOR_ *) = 0;
+    virtual HRESULT WINAPI InverseTransformVectors(DWORD, D3DVECTOR_ *, D3DRMVECTOR4D_ *) = 0;
+};
+
+class D3DRMViewport final {
+public:
+    ObjState st_{"Viewport"};
+    tt::IUnknown *device_ = nullptr, *camera_ = nullptr;
+    D3DRMDevice *dev_obj_ = nullptr; /* weak pointer guarded by g_d3drm_lock */
+    LONG x_ = 0, y_ = 0;
+    DWORD w_ = 0, h_ = 0;
+    D3DVALUE front_ = 1.0f, back_ = 100.0f, left_ = -0.5f, right_ = 0.5f, bottom_ = -0.5f, top_ = 0.5f;
+    BOOL uniform_ = TRUE;
+    DWORD proj_ = 0;
+
+    HRESULT init_impl(tt::IUnknown *dev, tt::IUnknown *cam, DWORD x, DWORD y, DWORD w, DWORD h)
+    {
+        if (!dev || !cam || !w || !h) return D3DRMERR_BADVALUE_;
+        dev->AddRef(); cam->AddRef();
+        tt::IUnknown *od = nullptr, *oc = nullptr;
+        { tt::ScopedLock l(st_.mu); od = device_; oc = camera_; device_ = dev; camera_ = cam; x_ = (LONG)x; y_ = (LONG)y; w_ = w; h_ = h; }
+        {
+            tt::ScopedLock l(g_d3drm_lock);
+            if (dev_obj_) {
+                auto &v = dev_obj_->viewports_;
+                v.erase(std::remove(v.begin(), v.end(), this), v.end());
+                dev_obj_ = nullptr;
+            }
+            if (st_.ref.load(std::memory_order_acquire) > 0) {
+                D3DRMDevice *d = D3DRMDevice::from_unknown_locked(dev);
+                if (d) {
+                    dev_obj_ = d;
+                    d->viewports_.push_back(this);
+                }
+            }
+        }
+        if (od) od->Release();
+        if (oc) oc->Release();
+        return D3DRM_OK_;
+    }
+
+    struct I1 final : ID3DRMViewport {
+        D3DRMViewport *v;
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return v->qi(iid, out); }
+        ULONG WINAPI AddRef() override { return v->addref(); }
+        ULONG WINAPI Release() override { return v->release(); }
+        HRESULT WINAPI Clone(tt::IUnknown *, const GUID &, void **) override { return E_NOTIMPL; }
+        D3DRM_OBJ_METHODS(v->st_, this)
+        HRESULT WINAPI Init(tt::IUnknown *d, tt::IUnknown *c, DWORD x, DWORD y, DWORD w, DWORD h) override { return v->init_impl(d, c, x, y, w, h); }
+        HRESULT WINAPI Clear() override { return D3DRM_OK_; }
+        HRESULT WINAPI Render(tt::IUnknown *f) override { return f ? D3DRM_OK_ : D3DRMERR_BADVALUE_; }
+        HRESULT WINAPI SetFront(D3DVALUE val) override { if (!(val > 0.0f)) return D3DRMERR_BADVALUE_; tt::ScopedLock l(v->st_.mu); v->front_ = val; return D3DRM_OK_; }
+        HRESULT WINAPI SetBack(D3DVALUE val) override { if (!(val > 0.0f)) return D3DRMERR_BADVALUE_; tt::ScopedLock l(v->st_.mu); v->back_ = val; return D3DRM_OK_; }
+        HRESULT WINAPI SetField(D3DVALUE val) override { if (!(val > 0.0f)) return D3DRMERR_BADVALUE_; tt::ScopedLock l(v->st_.mu); v->left_ = -val; v->right_ = val; v->bottom_ = -val; v->top_ = val; return D3DRM_OK_; }
+        HRESULT WINAPI SetUniformScaling(BOOL u) override { tt::ScopedLock l(v->st_.mu); v->uniform_ = u ? TRUE : FALSE; return D3DRM_OK_; }
+        HRESULT WINAPI SetCamera(tt::IUnknown *c) override { if (!c) return D3DRMERR_BADVALUE_; c->AddRef(); tt::IUnknown *o; { tt::ScopedLock l(v->st_.mu); o = v->camera_; v->camera_ = c; } if (o) o->Release(); return D3DRM_OK_; }
+        HRESULT WINAPI SetProjection(DWORD p) override { if (p > 3) return D3DRMERR_BADVALUE_; tt::ScopedLock l(v->st_.mu); v->proj_ = p; return D3DRM_OK_; }
+        HRESULT WINAPI Transform(D3DRMVECTOR4D_ *d, D3DVECTOR_ *s) override
+        {
+            if (!d || !s || !tt_mem_writable(d, sizeof *d) || !tt_mem_readable(s, sizeof *s)) return E_INVALIDARG;
+            D3DVECTOR_ sv = *s;
+            *d = { sv.x, sv.y, sv.z, 1.0f };
+            return D3DRM_OK_;
+        }
+        HRESULT WINAPI InverseTransform(D3DVECTOR_ *d, D3DRMVECTOR4D_ *s) override
+        {
+            if (!d || !s || !tt_mem_writable(d, sizeof *d) || !tt_mem_readable(s, sizeof *s)) return E_INVALIDARG;
+            D3DRMVECTOR4D_ sv = *s;
+            float w = sv.w != 0.0f ? sv.w : 1.0f;
+            *d = { sv.x / w, sv.y / w, sv.z / w };
+            return D3DRM_OK_;
+        }
+        HRESULT WINAPI Configure(LONG x, LONG y, DWORD w, DWORD h) override { if (!w || !h) return D3DRMERR_BADVALUE_; tt::ScopedLock l(v->st_.mu); v->x_ = x; v->y_ = y; v->w_ = w; v->h_ = h; return D3DRM_OK_; }
+        HRESULT WINAPI ForceUpdate(DWORD, DWORD, DWORD, DWORD) override { return D3DRM_OK_; }
+        HRESULT WINAPI SetPlane(D3DVALUE lf, D3DVALUE rt, D3DVALUE bt, D3DVALUE tp) override { tt::ScopedLock l(v->st_.mu); v->left_ = lf; v->right_ = rt; v->bottom_ = bt; v->top_ = tp; return D3DRM_OK_; }
+        HRESULT WINAPI GetCamera(tt::IUnknown **out) override { if (!probe_out_ptr((void **)out)) return E_INVALIDARG; tt::ScopedLock l(v->st_.mu); if (v->camera_) v->camera_->AddRef(); *out = v->camera_; return D3DRM_OK_; }
+        HRESULT WINAPI GetDevice(tt::IUnknown **out) override { if (!probe_out_ptr((void **)out)) return E_INVALIDARG; tt::ScopedLock l(v->st_.mu); if (v->device_) v->device_->AddRef(); *out = v->device_; return D3DRM_OK_; }
+        HRESULT WINAPI GetPlane(D3DVALUE *lf, D3DVALUE *rt, D3DVALUE *bt, D3DVALUE *tp) override
+        {
+            if ((lf && !tt_mem_writable(lf, 4)) || (rt && !tt_mem_writable(rt, 4)) || (bt && !tt_mem_writable(bt, 4)) || (tp && !tt_mem_writable(tp, 4))) return E_INVALIDARG;
+            tt::ScopedLock l(v->st_.mu); if (lf) *lf = v->left_; if (rt) *rt = v->right_; if (bt) *bt = v->bottom_; if (tp) *tp = v->top_; return D3DRM_OK_;
+        }
+        HRESULT WINAPI Pick(LONG, LONG, ID3DRMArray **out) override { if (out && probe_out_ptr((void **)out)) *out = nullptr; return E_NOTIMPL; }
+        BOOL WINAPI GetUniformScaling() override { tt::ScopedLock l(v->st_.mu); return v->uniform_; }
+        LONG WINAPI GetX() override { tt::ScopedLock l(v->st_.mu); return v->x_; }
+        LONG WINAPI GetY() override { tt::ScopedLock l(v->st_.mu); return v->y_; }
+        DWORD WINAPI GetWidth() override { tt::ScopedLock l(v->st_.mu); return v->w_; }
+        DWORD WINAPI GetHeight() override { tt::ScopedLock l(v->st_.mu); return v->h_; }
+        D3DVALUE WINAPI GetField() override { tt::ScopedLock l(v->st_.mu); return (v->right_ - v->left_) * 0.5f; }
+        D3DVALUE WINAPI GetBack() override { tt::ScopedLock l(v->st_.mu); return v->back_; }
+        D3DVALUE WINAPI GetFront() override { tt::ScopedLock l(v->st_.mu); return v->front_; }
+        DWORD WINAPI GetProjection() override { tt::ScopedLock l(v->st_.mu); return v->proj_; }
+        HRESULT WINAPI GetDirect3DViewport(tt::IUnknown **out) override { if (!probe_out_ptr((void **)out)) return E_INVALIDARG; *out = nullptr; return E_NOINTERFACE; }
+    } i1;
+
+    struct I2 final : ID3DRMViewport2 {
+        D3DRMViewport *v;
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return v->qi(iid, out); }
+        ULONG WINAPI AddRef() override { return v->addref(); }
+        ULONG WINAPI Release() override { return v->release(); }
+        HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override { return v->i1.Clone(o, iid, out); }
+        D3DRM_OBJ_METHODS(v->st_, this)
+        HRESULT WINAPI Init(tt::IUnknown *d, tt::IUnknown *c, DWORD x, DWORD y, DWORD w, DWORD h) override { return v->init_impl(d, c, x, y, w, h); }
+        HRESULT WINAPI Clear(DWORD) override { return D3DRM_OK_; }
+        HRESULT WINAPI Render(tt::IUnknown *f) override { return v->i1.Render(f); }
+        HRESULT WINAPI SetFront(D3DVALUE val) override { return v->i1.SetFront(val); }
+        HRESULT WINAPI SetBack(D3DVALUE val) override { return v->i1.SetBack(val); }
+        HRESULT WINAPI SetField(D3DVALUE val) override { return v->i1.SetField(val); }
+        HRESULT WINAPI SetUniformScaling(BOOL u) override { return v->i1.SetUniformScaling(u); }
+        HRESULT WINAPI SetCamera(tt::IUnknown *c) override { return v->i1.SetCamera(c); }
+        HRESULT WINAPI SetProjection(DWORD p) override { return v->i1.SetProjection(p); }
+        HRESULT WINAPI Transform(D3DRMVECTOR4D_ *d, D3DVECTOR_ *s) override { return v->i1.Transform(d, s); }
+        HRESULT WINAPI InverseTransform(D3DVECTOR_ *d, D3DRMVECTOR4D_ *s) override { return v->i1.InverseTransform(d, s); }
+        HRESULT WINAPI Configure(LONG x, LONG y, DWORD w, DWORD h) override { return v->i1.Configure(x, y, w, h); }
+        HRESULT WINAPI ForceUpdate(DWORD a, DWORD b, DWORD c, DWORD d) override { return v->i1.ForceUpdate(a, b, c, d); }
+        HRESULT WINAPI SetPlane(D3DVALUE a, D3DVALUE b, D3DVALUE c, D3DVALUE d) override { return v->i1.SetPlane(a, b, c, d); }
+        HRESULT WINAPI GetCamera(tt::IUnknown **out) override { return v->i1.GetCamera(out); }
+        HRESULT WINAPI GetDevice(tt::IUnknown **out) override { return v->i1.GetDevice(out); }
+        HRESULT WINAPI GetPlane(D3DVALUE *a, D3DVALUE *b, D3DVALUE *c, D3DVALUE *d) override { return v->i1.GetPlane(a, b, c, d); }
+        HRESULT WINAPI Pick(LONG x, LONG y, ID3DRMArray **out) override { return v->i1.Pick(x, y, out); }
+        BOOL WINAPI GetUniformScaling() override { return v->i1.GetUniformScaling(); }
+        LONG WINAPI GetX() override { return v->i1.GetX(); }
+        LONG WINAPI GetY() override { return v->i1.GetY(); }
+        DWORD WINAPI GetWidth() override { return v->i1.GetWidth(); }
+        DWORD WINAPI GetHeight() override { return v->i1.GetHeight(); }
+        D3DVALUE WINAPI GetField() override { return v->i1.GetField(); }
+        D3DVALUE WINAPI GetBack() override { return v->i1.GetBack(); }
+        D3DVALUE WINAPI GetFront() override { return v->i1.GetFront(); }
+        DWORD WINAPI GetProjection() override { return v->i1.GetProjection(); }
+        HRESULT WINAPI GetDirect3DViewport(tt::IUnknown **out) override { return v->i1.GetDirect3DViewport(out); }
+        HRESULT WINAPI TransformVectors(DWORD cnt, D3DRMVECTOR4D_ *dst, D3DVECTOR_ *src) override
+        {
+            if (cnt && (!probe_array_w(dst, cnt, sizeof(D3DRMVECTOR4D_)) || !probe_array_r(src, cnt, sizeof(D3DVECTOR_))))
+                return E_INVALIDARG;
+            for (DWORD i = 0; i < cnt; i++) dst[i] = { src[i].x, src[i].y, src[i].z, 1.0f };
+            return D3DRM_OK_;
+        }
+        HRESULT WINAPI InverseTransformVectors(DWORD cnt, D3DVECTOR_ *dst, D3DRMVECTOR4D_ *src) override
+        {
+            if (cnt && (!probe_array_w(dst, cnt, sizeof(D3DVECTOR_)) || !probe_array_r(src, cnt, sizeof(D3DRMVECTOR4D_))))
+                return E_INVALIDARG;
+            for (DWORD i = 0; i < cnt; i++) {
+                float w = src[i].w != 0.0f ? src[i].w : 1.0f;
+                dst[i] = { src[i].x / w, src[i].y / w, src[i].z / w };
+            }
+            return D3DRM_OK_;
+        }
+    } i2;
+
+    D3DRMViewport() { i1.v = this; i2.v = this; }
+    ~D3DRMViewport() { if (device_) device_->Release(); if (camera_) camera_->Release(); }
+    ULONG addref() { return (ULONG)st_.ref.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG release()
+    {
+        LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) {
+            {
+                tt::ScopedLock l(g_d3drm_lock);
+                if (dev_obj_) {
+                    auto &v = dev_obj_->viewports_;
+                    v.erase(std::remove(v.begin(), v.end(), this), v.end());
+                    dev_obj_ = nullptr;
+                }
+            }
+            st_.fire_destroy_cbs(&i1);
+            delete this;
+        }
+        return (ULONG)r;
+    }
+    HRESULT qi(const GUID &iid, void **out)
+    {
+        if (!probe_out_ptr(out)) return E_POINTER;
+        *out = nullptr;
+        if (!probe_read_guid(&iid)) return E_INVALIDARG;
+        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRMObject_) || guid_eq(iid, IID_IDirect3DRMViewport_)) {
+            addref(); *out = &i1; return D3DRM_OK_;
+        }
+        if (guid_eq(iid, IID_IDirect3DRMViewport2_)) { addref(); *out = &i2; return D3DRM_OK_; }
+        return E_NOINTERFACE;
+    }
+};
+
+static std::vector<D3DRMDevice *> g_live_devices;
+void D3DRMDevice::track_device(D3DRMDevice *d) { tt::ScopedLock l(g_d3drm_lock); g_live_devices.push_back(d); }
+void D3DRMDevice::untrack_device(D3DRMDevice *d)
+{
+    /* Caller holds g_d3drm_lock. */
+    g_live_devices.erase(std::remove(g_live_devices.begin(), g_live_devices.end(), d), g_live_devices.end());
+}
+D3DRMDevice *D3DRMDevice::from_unknown_locked(tt::IUnknown *u)
+{
+    /* Caller holds g_d3drm_lock. */
+    if (!u) return nullptr;
+    for (auto *d : g_live_devices) {
+        if (((void *)u == (void *)&d->i3 || (void *)u == (void *)&d->iwin) &&
+            d->st_.ref.load(std::memory_order_acquire) > 0)
+            return d;
+    }
+    return nullptr;
+}
+void D3DRMDevice::detach_viewports_locked()
+{
+    /* Caller holds g_d3drm_lock. */
+    for (auto *vp : viewports_) {
+        if (vp->dev_obj_ == this) vp->dev_obj_ = nullptr;
+    }
+    viewports_.clear();
+}
+HRESULT D3DRMDevice::get_viewports_impl(ID3DRMArray **out)
+{
+    if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+    std::vector<tt::IUnknown *> items;
+    {
+        tt::ScopedLock l(g_d3drm_lock);
+        for (auto *vp : viewports_) {
+            if (vp->st_.try_addref()) items.push_back(&vp->i1);
+        }
+    }
+    *out = new D3DRMArray(IID_IDirect3DRMViewportArray_, std::move(items));
+    return D3DRM_OK_;
+}
+
+/* ------------------------------------------------------------------ Wrap, Animation, AnimationSet, UserVisual */
+
+struct ID3DRMWrap : ID3DRMObject {
+    virtual HRESULT WINAPI Init(DWORD, tt::IUnknown *, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI Apply(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI ApplyRelative(tt::IUnknown *, tt::IUnknown *) = 0;
+};
+
+class D3DRMWrap final : public ID3DRMWrap {
+    ObjState st_{"Wrap"};
+    DWORD type_ = 0;
+    D3DVALUE ox_ = 0, oy_ = 0, oz_ = 0, dx_ = 0, dy_ = 0, dz_ = 1, ux_ = 0, uy_ = 1, uz_ = 0, ou_ = 0, ov_ = 0, su_ = 1, sv_ = 1;
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!probe_out_ptr(out)) return E_POINTER;
+        *out = nullptr;
+        if (!probe_read_guid(&iid)) return E_INVALIDARG;
+        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRMObject_) || guid_eq(iid, IID_IDirect3DRMWrap_)) {
+            AddRef(); *out = this; return D3DRM_OK_;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)st_.ref.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG WINAPI Release() override
+    {
+        LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) { st_.fire_destroy_cbs(this); delete this; }
+        return (ULONG)r;
+    }
+    HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override
+    {
+        if (o) return CLASS_E_NOAGGREGATION;
+        if (!probe_out_ptr(out)) return E_POINTER;
+        auto *w = new D3DRMWrap();
+        HRESULT hr = w->QueryInterface(iid, out); w->Release(); return hr;
+    }
+    D3DRM_OBJ_METHODS(st_, this)
+    HRESULT WINAPI Init(DWORD type, tt::IUnknown *, D3DVALUE ox, D3DVALUE oy, D3DVALUE oz,
+                        D3DVALUE dx, D3DVALUE dy, D3DVALUE dz, D3DVALUE ux, D3DVALUE uy, D3DVALUE uz,
+                        D3DVALUE ou, D3DVALUE ov, D3DVALUE su, D3DVALUE sv) override
+    {
+        if (type > 5) return D3DRMERR_BADVALUE_;
+        tt::ScopedLock l(st_.mu);
+        type_ = type; ox_ = ox; oy_ = oy; oz_ = oz; dx_ = dx; dy_ = dy; dz_ = dz;
+        ux_ = ux; uy_ = uy; uz_ = uz; ou_ = ou; ov_ = ov; su_ = su; sv_ = sv;
+        return D3DRM_OK_;
+    }
+    HRESULT WINAPI Apply(tt::IUnknown *obj) override { return obj ? D3DRM_OK_ : D3DRMERR_BADVALUE_; }
+    HRESULT WINAPI ApplyRelative(tt::IUnknown *, tt::IUnknown *obj) override { return obj ? D3DRM_OK_ : D3DRMERR_BADVALUE_; }
+};
+
+struct ID3DRMAnimation2 : ID3DRMObject {
+    virtual HRESULT WINAPI SetOptions(D3DRMANIMATIONOPTIONS) = 0;
+    virtual HRESULT WINAPI AddRotateKey(D3DVALUE, D3DRMQUATERNION_ *) = 0;
+    virtual HRESULT WINAPI AddPositionKey(D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI AddScaleKey(D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE) = 0;
+    virtual HRESULT WINAPI DeleteKey(D3DVALUE) = 0;
+    virtual HRESULT WINAPI SetFrame(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI SetTime(D3DVALUE) = 0;
+    virtual D3DRMANIMATIONOPTIONS WINAPI GetOptions() = 0;
+    virtual HRESULT WINAPI GetFrame(tt::IUnknown **) = 0;
+    virtual HRESULT WINAPI DeleteKeyByID(DWORD) = 0;
+    virtual HRESULT WINAPI AddKey(D3DRMANIMATIONKEY_ *) = 0;
+    virtual HRESULT WINAPI ModifyKey(D3DRMANIMATIONKEY_ *) = 0;
+    virtual HRESULT WINAPI GetKeys(D3DVALUE, D3DVALUE, DWORD *, D3DRMANIMATIONKEY_ *) = 0;
+};
+
+class D3DRMAnimation final : public ID3DRMAnimation2 {
+    ObjState st_{"Animation"};
+    D3DRMANIMATIONOPTIONS opts_ = 0;
+    tt::IUnknown *frame_ = nullptr;
+    DWORD next_id_ = 1;
+    std::vector<D3DRMANIMATIONKEY_> keys_;
+public:
+    ~D3DRMAnimation() { if (frame_) frame_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!probe_out_ptr(out)) return E_POINTER;
+        *out = nullptr;
+        if (!probe_read_guid(&iid)) return E_INVALIDARG;
+        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRMObject_) ||
+            guid_eq(iid, IID_IDirect3DRMAnimation_) || guid_eq(iid, IID_IDirect3DRMAnimation2_)) {
+            AddRef(); *out = this; return D3DRM_OK_;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)st_.ref.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG WINAPI Release() override
+    {
+        LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) { st_.fire_destroy_cbs(this); delete this; }
+        return (ULONG)r;
+    }
+    HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override
+    {
+        if (o) return CLASS_E_NOAGGREGATION;
+        if (!probe_out_ptr(out)) return E_POINTER;
+        auto *a = new D3DRMAnimation();
+        { tt::ScopedLock l(st_.mu); a->opts_ = opts_; a->keys_ = keys_; }
+        HRESULT hr = a->QueryInterface(iid, out); a->Release(); return hr;
+    }
+    D3DRM_OBJ_METHODS(st_, this)
+    HRESULT WINAPI SetOptions(D3DRMANIMATIONOPTIONS o) override { tt::ScopedLock l(st_.mu); opts_ = o; return D3DRM_OK_; }
+    HRESULT WINAPI AddRotateKey(D3DVALUE t, D3DRMQUATERNION_ *q) override
+    {
+        if (!q || !tt_mem_readable(q, sizeof *q)) return E_INVALIDARG;
+        D3DRMANIMATIONKEY_ k = {}; k.dwSize = sizeof k; k.dwKeyType = D3DRMANIMATION_ROTATEKEY_; k.dvTime = t; k.dqRotateKey = *q;
+        tt::ScopedLock l(st_.mu); k.dwID = next_id_++; keys_.push_back(k); return D3DRM_OK_;
+    }
+    HRESULT WINAPI AddPositionKey(D3DVALUE t, D3DVALUE x, D3DVALUE y, D3DVALUE z) override
+    {
+        D3DRMANIMATIONKEY_ k = {}; k.dwSize = sizeof k; k.dwKeyType = D3DRMANIMATION_POSITIONKEY_; k.dvTime = t; k.dvPositionKey = { x, y, z };
+        tt::ScopedLock l(st_.mu); k.dwID = next_id_++; keys_.push_back(k); return D3DRM_OK_;
+    }
+    HRESULT WINAPI AddScaleKey(D3DVALUE t, D3DVALUE x, D3DVALUE y, D3DVALUE z) override
+    {
+        D3DRMANIMATIONKEY_ k = {}; k.dwSize = sizeof k; k.dwKeyType = D3DRMANIMATION_SCALEKEY_; k.dvTime = t; k.dvScaleKey = { x, y, z };
+        tt::ScopedLock l(st_.mu); k.dwID = next_id_++; keys_.push_back(k); return D3DRM_OK_;
+    }
+    HRESULT WINAPI DeleteKey(D3DVALUE t) override
+    {
+        tt::ScopedLock l(st_.mu);
+        size_t before = keys_.size();
+        keys_.erase(std::remove_if(keys_.begin(), keys_.end(), [&](const D3DRMANIMATIONKEY_ &k) { return k.dvTime == t; }), keys_.end());
+        return keys_.size() < before ? D3DRM_OK_ : D3DRMERR_NOSUCHKEY_;
+    }
+    HRESULT WINAPI SetFrame(tt::IUnknown *f) override
+    {
+        if (f) f->AddRef();
+        tt::IUnknown *old;
+        { tt::ScopedLock l(st_.mu); old = frame_; frame_ = f; }
+        if (old) old->Release();
+        return D3DRM_OK_;
+    }
+    HRESULT WINAPI SetTime(D3DVALUE) override { return D3DRM_OK_; }
+    D3DRMANIMATIONOPTIONS WINAPI GetOptions() override { tt::ScopedLock l(st_.mu); return opts_; }
+    HRESULT WINAPI GetFrame(tt::IUnknown **out) override
+    {
+        if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+        tt::ScopedLock l(st_.mu); if (frame_) frame_->AddRef(); *out = frame_; return D3DRM_OK_;
+    }
+    HRESULT WINAPI DeleteKeyByID(DWORD id) override
+    {
+        tt::ScopedLock l(st_.mu);
+        for (auto it = keys_.begin(); it != keys_.end(); ++it)
+            if (it->dwID == id) { keys_.erase(it); return D3DRM_OK_; }
+        return D3DRMERR_NOSUCHKEY_;
+    }
+    HRESULT WINAPI AddKey(D3DRMANIMATIONKEY_ *k) override
+    {
+        if (!k || !tt_mem_readable(k, sizeof *k) || k->dwSize != sizeof *k) return D3DRMERR_BADVALUE_;
+        D3DRMANIMATIONKEY_ kv = *k;
+        tt::ScopedLock l(st_.mu);
+        if (!kv.dwID) kv.dwID = next_id_++;
+        keys_.push_back(kv);
+        return D3DRM_OK_;
+    }
+    HRESULT WINAPI ModifyKey(D3DRMANIMATIONKEY_ *k) override
+    {
+        if (!k || !tt_mem_readable(k, sizeof *k) || k->dwSize != sizeof *k) return D3DRMERR_BADVALUE_;
+        D3DRMANIMATIONKEY_ kv = *k;
+        tt::ScopedLock l(st_.mu);
+        for (auto &e : keys_) if (e.dwID == kv.dwID) { e = kv; return D3DRM_OK_; }
+        return D3DRMERR_NOSUCHKEY_;
+    }
+    HRESULT WINAPI GetKeys(D3DVALUE tmin, D3DVALUE tmax, DWORD *cnt, D3DRMANIMATIONKEY_ *out) override
+    {
+        if (!cnt || !tt_mem_writable(cnt, 4)) return E_INVALIDARG;
+        tt::ScopedLock l(st_.mu);
+        std::vector<D3DRMANIMATIONKEY_> hit;
+        for (const auto &k : keys_) if (k.dvTime >= tmin && k.dvTime <= tmax) hit.push_back(k);
+        if (out) {
+            DWORD n = std::min((DWORD)hit.size(), *cnt);
+            if (n) {
+                if (!probe_array_w(out, n, sizeof(D3DRMANIMATIONKEY_))) return E_INVALIDARG;
+                memcpy(out, hit.data(), (size_t)n * sizeof(D3DRMANIMATIONKEY_));
+            }
+            *cnt = n;
+        } else {
+            *cnt = (DWORD)hit.size();
+        }
+        return D3DRM_OK_;
+    }
+};
+
+struct ID3DRMAnimationSet2 : ID3DRMObject {
+    virtual HRESULT WINAPI AddAnimation(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI Load(void *, void *, D3DRMLOADOPTIONS, void *, void *, tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI DeleteAnimation(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI SetTime(D3DVALUE) = 0;
+    virtual HRESULT WINAPI GetAnimations(ID3DRMArray **) = 0;
+};
+
+class D3DRMAnimationSet final : public ID3DRMAnimationSet2 {
+    ObjState st_{"AnimationSet"};
+    std::vector<tt::IUnknown *> anims_;
+public:
+    ~D3DRMAnimationSet() { for (auto *a : anims_) if (a) a->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!probe_out_ptr(out)) return E_POINTER;
+        *out = nullptr;
+        if (!probe_read_guid(&iid)) return E_INVALIDARG;
+        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRMObject_) ||
+            guid_eq(iid, IID_IDirect3DRMAnimationSet_) || guid_eq(iid, IID_IDirect3DRMAnimationSet2_)) {
+            AddRef(); *out = this; return D3DRM_OK_;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)st_.ref.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG WINAPI Release() override
+    {
+        LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) { st_.fire_destroy_cbs(this); delete this; }
+        return (ULONG)r;
+    }
+    HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override
+    {
+        if (o) return CLASS_E_NOAGGREGATION;
+        if (!probe_out_ptr(out)) return E_POINTER;
+        auto *s = new D3DRMAnimationSet();
+        HRESULT hr = s->QueryInterface(iid, out); s->Release(); return hr;
+    }
+    D3DRM_OBJ_METHODS(st_, this)
+    HRESULT WINAPI AddAnimation(tt::IUnknown *a) override
+    {
+        if (!a) return D3DRMERR_BADVALUE_;
+        tt::ScopedLock l(st_.mu);
+        if (std::find(anims_.begin(), anims_.end(), a) == anims_.end()) { a->AddRef(); anims_.push_back(a); }
+        return D3DRM_OK_;
+    }
+    HRESULT WINAPI Load(void *, void *, D3DRMLOADOPTIONS, void *, void *, tt::IUnknown *) override { return E_NOTIMPL; }
+    HRESULT WINAPI DeleteAnimation(tt::IUnknown *a) override
+    {
+        if (!a) return D3DRMERR_BADVALUE_;
+        bool found = false;
+        {
+            tt::ScopedLock l(st_.mu);
+            auto it = std::find(anims_.begin(), anims_.end(), a);
+            if (it != anims_.end()) { anims_.erase(it); found = true; }
+        }
+        if (!found) return D3DRMERR_NOTFOUND_;
+        a->Release();
+        return D3DRM_OK_;
+    }
+    HRESULT WINAPI SetTime(D3DVALUE) override { return D3DRM_OK_; }
+    HRESULT WINAPI GetAnimations(ID3DRMArray **out) override
+    {
+        if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+        std::vector<tt::IUnknown *> items;
+        { tt::ScopedLock l(st_.mu); for (auto *a : anims_) { a->AddRef(); items.push_back(a); } }
+        *out = new D3DRMArray(IID_IDirect3DRMAnimationArray_, std::move(items));
+        return D3DRM_OK_;
+    }
+};
+
+struct ID3DRMUserVisual : ID3DRMObject {
+    virtual HRESULT WINAPI Init(D3DRMUSERVISUALCALLBACK_, void *) = 0;
+};
+
+class D3DRMUserVisual final : public ID3DRMUserVisual {
+    ObjState st_{"UserVisual"};
+    D3DRMUSERVISUALCALLBACK_ cb_ = nullptr;
+    void *ctx_ = nullptr;
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!probe_out_ptr(out)) return E_POINTER;
+        *out = nullptr;
+        if (!probe_read_guid(&iid)) return E_INVALIDARG;
+        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRMObject_) ||
+            guid_eq(iid, IID_IDirect3DRMVisual_) || guid_eq(iid, IID_IDirect3DRMUserVisual_)) {
+            AddRef(); *out = this; return D3DRM_OK_;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)st_.ref.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG WINAPI Release() override
+    {
+        LONG r = st_.ref.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) { st_.fire_destroy_cbs(this); delete this; }
+        return (ULONG)r;
+    }
+    HRESULT WINAPI Clone(tt::IUnknown *o, const GUID &iid, void **out) override
+    {
+        if (o) return CLASS_E_NOAGGREGATION;
+        if (!probe_out_ptr(out)) return E_POINTER;
+        auto *u = new D3DRMUserVisual();
+        { tt::ScopedLock l(st_.mu); u->cb_ = cb_; u->ctx_ = ctx_; }
+        HRESULT hr = u->QueryInterface(iid, out); u->Release(); return hr;
+    }
+    D3DRM_OBJ_METHODS(st_, this)
+    HRESULT WINAPI Init(D3DRMUSERVISUALCALLBACK_ cb, void *ctx) override
+    {
+        if (!cb) return D3DRMERR_BADVALUE_;
+        tt::ScopedLock l(st_.mu); cb_ = cb; ctx_ = ctx; return D3DRM_OK_;
+    }
+};
+
+/* ------------------------------------------------------------------ Root IDirect3DRM / 2 / 3 */
+
+struct ID3DRM1 : tt::IUnknown {
+    virtual HRESULT WINAPI CreateObject(const GUID &, tt::IUnknown *, const GUID &, void **) = 0;
+    virtual HRESULT WINAPI CreateFrame(tt::IUnknown *, void **) = 0;
+    virtual HRESULT WINAPI CreateMesh(void **) = 0;
+    virtual HRESULT WINAPI CreateMeshBuilder(void **) = 0;
+    virtual HRESULT WINAPI CreateFace(void **) = 0;
+    virtual HRESULT WINAPI CreateAnimation(void **) = 0;
+    virtual HRESULT WINAPI CreateAnimationSet(void **) = 0;
+    virtual HRESULT WINAPI CreateTexture(D3DRMIMAGE_ *, void **) = 0;
+    virtual HRESULT WINAPI CreateLight(DWORD, D3DCOLOR, void **) = 0;
+    virtual HRESULT WINAPI CreateLightRGB(DWORD, D3DVALUE, D3DVALUE, D3DVALUE, void **) = 0;
+    virtual HRESULT WINAPI CreateMaterial(D3DVALUE, void **) = 0;
+    virtual HRESULT WINAPI CreateDevice(DWORD, DWORD, void **) = 0;
+    virtual HRESULT WINAPI CreateDeviceFromSurface(GUID *, tt::IUnknown *, tt::IUnknown *, void **) = 0;
+    virtual HRESULT WINAPI CreateDeviceFromD3D(tt::IUnknown *, tt::IUnknown *, void **) = 0;
+    virtual HRESULT WINAPI CreateDeviceFromClipper(tt::IUnknown *, GUID *, int, int, void **) = 0;
+    virtual HRESULT WINAPI CreateTextureFromSurface(tt::IUnknown *, void **) = 0;
+    virtual HRESULT WINAPI CreateShadow(tt::IUnknown *, ID3DRMLight *, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, void **) = 0;
+    virtual HRESULT WINAPI CreateViewport(tt::IUnknown *, tt::IUnknown *, DWORD, DWORD, DWORD, DWORD, void **) = 0;
+    virtual HRESULT WINAPI CreateWrap(DWORD, tt::IUnknown *, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, void **) = 0;
+    virtual HRESULT WINAPI CreateUserVisual(D3DRMUSERVISUALCALLBACK_, void *, void **) = 0;
+    virtual HRESULT WINAPI LoadTexture(const char *, void **) = 0;
+    virtual HRESULT WINAPI LoadTextureFromResource(HANDLE, void **) = 0;
+    virtual HRESULT WINAPI SetSearchPath(const char *) = 0;
+    virtual HRESULT WINAPI AddSearchPath(const char *) = 0;
+    virtual HRESULT WINAPI GetSearchPath(DWORD *, char *) = 0;
+    virtual HRESULT WINAPI SetDefaultTextureColors(DWORD) = 0;
+    virtual HRESULT WINAPI SetDefaultTextureShades(DWORD) = 0;
+    virtual HRESULT WINAPI GetDevices(ID3DRMArray **) = 0;
+    virtual HRESULT WINAPI GetNamedObject(const char *, void **) = 0;
+    virtual HRESULT WINAPI EnumerateObjects(D3DRMOBJECTCALLBACK_, void *) = 0;
+    virtual HRESULT WINAPI Load(void *, void *, GUID **, DWORD, D3DRMLOADOPTIONS, void *, void *, void *, void *, tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI Tick(D3DVALUE) = 0;
+};
+
+struct ID3DRM2 : tt::IUnknown {
+    virtual HRESULT WINAPI CreateObject(const GUID &, tt::IUnknown *, const GUID &, void **) = 0;
+    virtual HRESULT WINAPI CreateFrame(tt::IUnknown *, void **) = 0;
+    virtual HRESULT WINAPI CreateMesh(void **) = 0;
+    virtual HRESULT WINAPI CreateMeshBuilder(void **) = 0;
+    virtual HRESULT WINAPI CreateFace(void **) = 0;
+    virtual HRESULT WINAPI CreateAnimation(void **) = 0;
+    virtual HRESULT WINAPI CreateAnimationSet(void **) = 0;
+    virtual HRESULT WINAPI CreateTexture(D3DRMIMAGE_ *, void **) = 0;
+    virtual HRESULT WINAPI CreateLight(DWORD, D3DCOLOR, void **) = 0;
+    virtual HRESULT WINAPI CreateLightRGB(DWORD, D3DVALUE, D3DVALUE, D3DVALUE, void **) = 0;
+    virtual HRESULT WINAPI CreateMaterial(D3DVALUE, void **) = 0;
+    virtual HRESULT WINAPI CreateDevice(DWORD, DWORD, void **) = 0;
+    virtual HRESULT WINAPI CreateDeviceFromSurface(GUID *, tt::IUnknown *, tt::IUnknown *, void **) = 0;
+    virtual HRESULT WINAPI CreateDeviceFromD3D(tt::IUnknown *, tt::IUnknown *, void **) = 0;
+    virtual HRESULT WINAPI CreateDeviceFromClipper(tt::IUnknown *, GUID *, int, int, void **) = 0;
+    virtual HRESULT WINAPI CreateTextureFromSurface(tt::IUnknown *, void **) = 0;
+    virtual HRESULT WINAPI CreateShadow(tt::IUnknown *, ID3DRMLight *, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, void **) = 0;
+    virtual HRESULT WINAPI CreateViewport(tt::IUnknown *, tt::IUnknown *, DWORD, DWORD, DWORD, DWORD, void **) = 0;
+    virtual HRESULT WINAPI CreateWrap(DWORD, tt::IUnknown *, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, void **) = 0;
+    virtual HRESULT WINAPI CreateUserVisual(D3DRMUSERVISUALCALLBACK_, void *, void **) = 0;
+    virtual HRESULT WINAPI LoadTexture(const char *, void **) = 0;
+    virtual HRESULT WINAPI LoadTextureFromResource(HANDLE, const char *, const char *, void **) = 0;
+    virtual HRESULT WINAPI SetSearchPath(const char *) = 0;
+    virtual HRESULT WINAPI AddSearchPath(const char *) = 0;
+    virtual HRESULT WINAPI GetSearchPath(DWORD *, char *) = 0;
+    virtual HRESULT WINAPI SetDefaultTextureColors(DWORD) = 0;
+    virtual HRESULT WINAPI SetDefaultTextureShades(DWORD) = 0;
+    virtual HRESULT WINAPI GetDevices(ID3DRMArray **) = 0;
+    virtual HRESULT WINAPI GetNamedObject(const char *, void **) = 0;
+    virtual HRESULT WINAPI EnumerateObjects(D3DRMOBJECTCALLBACK_, void *) = 0;
+    virtual HRESULT WINAPI Load(void *, void *, GUID **, DWORD, D3DRMLOADOPTIONS, void *, void *, void *, void *, tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI Tick(D3DVALUE) = 0;
+    virtual HRESULT WINAPI CreateProgressiveMesh(void **) = 0;
+};
+
+struct ID3DRM3 : tt::IUnknown {
+    virtual HRESULT WINAPI CreateObject(const GUID &, tt::IUnknown *, const GUID &, void **) = 0;
+    virtual HRESULT WINAPI CreateFrame(tt::IUnknown *, void **) = 0;
+    virtual HRESULT WINAPI CreateMesh(void **) = 0;
+    virtual HRESULT WINAPI CreateMeshBuilder(void **) = 0;
+    virtual HRESULT WINAPI CreateFace(void **) = 0;
+    virtual HRESULT WINAPI CreateAnimation(void **) = 0;
+    virtual HRESULT WINAPI CreateAnimationSet(void **) = 0;
+    virtual HRESULT WINAPI CreateTexture(D3DRMIMAGE_ *, void **) = 0;
+    virtual HRESULT WINAPI CreateLight(DWORD, D3DCOLOR, void **) = 0;
+    virtual HRESULT WINAPI CreateLightRGB(DWORD, D3DVALUE, D3DVALUE, D3DVALUE, void **) = 0;
+    virtual HRESULT WINAPI CreateMaterial(D3DVALUE, void **) = 0;
+    virtual HRESULT WINAPI CreateDevice(DWORD, DWORD, void **) = 0;
+    virtual HRESULT WINAPI CreateDeviceFromSurface(GUID *, tt::IUnknown *, tt::IUnknown *, DWORD, void **) = 0;
+    virtual HRESULT WINAPI CreateDeviceFromD3D(tt::IUnknown *, tt::IUnknown *, void **) = 0;
+    virtual HRESULT WINAPI CreateDeviceFromClipper(tt::IUnknown *, GUID *, int, int, void **) = 0;
+    virtual HRESULT WINAPI CreateTextureFromSurface(tt::IUnknown *, void **) = 0;
+    virtual HRESULT WINAPI CreateShadow(tt::IUnknown *, ID3DRMLight *, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, void **) = 0;
+    virtual HRESULT WINAPI CreateViewport(tt::IUnknown *, tt::IUnknown *, DWORD, DWORD, DWORD, DWORD, void **) = 0;
+    virtual HRESULT WINAPI CreateWrap(DWORD, tt::IUnknown *, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, void **) = 0;
+    virtual HRESULT WINAPI CreateUserVisual(D3DRMUSERVISUALCALLBACK_, void *, void **) = 0;
+    virtual HRESULT WINAPI LoadTexture(const char *, void **) = 0;
+    virtual HRESULT WINAPI LoadTextureFromResource(HANDLE, const char *, const char *, void **) = 0;
+    virtual HRESULT WINAPI SetSearchPath(const char *) = 0;
+    virtual HRESULT WINAPI AddSearchPath(const char *) = 0;
+    virtual HRESULT WINAPI GetSearchPath(DWORD *, char *) = 0;
+    virtual HRESULT WINAPI SetDefaultTextureColors(DWORD) = 0;
+    virtual HRESULT WINAPI SetDefaultTextureShades(DWORD) = 0;
+    virtual HRESULT WINAPI GetDevices(ID3DRMArray **) = 0;
+    virtual HRESULT WINAPI GetNamedObject(const char *, void **) = 0;
+    virtual HRESULT WINAPI EnumerateObjects(D3DRMOBJECTCALLBACK_, void *) = 0;
+    virtual HRESULT WINAPI Load(void *, void *, GUID **, DWORD, D3DRMLOADOPTIONS, void *, void *, void *, void *, tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI Tick(D3DVALUE) = 0;
+    virtual HRESULT WINAPI CreateProgressiveMesh(void **) = 0;
+    virtual HRESULT WINAPI RegisterClient(const GUID &, DWORD *) = 0;
+    virtual HRESULT WINAPI UnregisterClient(const GUID &) = 0;
+    virtual HRESULT WINAPI CreateClippedVisual(tt::IUnknown *, void **) = 0;
+    virtual HRESULT WINAPI SetOptions(DWORD) = 0;
+    virtual HRESULT WINAPI GetOptions(DWORD *) = 0;
+};
+
+class Direct3DRM final {
+public:
+    std::atomic<LONG> ref_{1};
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::string search_path_;
+    DWORD def_tex_colors_ = 8, def_tex_shades_ = 16;
+    DWORD options_ = 1 /* D3DRMOPTIONS_LEFTHANDED */;
+    DWORD next_client_id_ = 1;
+    std::vector<std::pair<GUID, DWORD>> clients_;
+    std::vector<D3DRMDevice *> devices_;
+
+    Direct3DRM() { i1.r = this; i2.r = this; i3.r = this; g_dll_objects.fetch_add(1, std::memory_order_relaxed); }
+    ~Direct3DRM()
+    {
+        for (auto *d : devices_) d->release();
+        pthread_mutex_destroy(&mu_);
+        g_dll_objects.fetch_sub(1, std::memory_order_relaxed);
+    }
+    ULONG addref() { return (ULONG)ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG release()
+    {
+        LONG r = ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+    HRESULT qi(const GUID &iid, void **out)
+    {
+        if (!probe_out_ptr(out)) return E_POINTER;
+        *out = nullptr;
+        if (!probe_read_guid(&iid)) return E_INVALIDARG;
+        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IDirect3DRM_)) { addref(); *out = &i1; return D3DRM_OK_; }
+        if (guid_eq(iid, IID_IDirect3DRM2_)) { addref(); *out = &i2; return D3DRM_OK_; }
+        if (guid_eq(iid, IID_IDirect3DRM3_)) { addref(); *out = &i3; return D3DRM_OK_; }
+        return E_NOINTERFACE;
+    }
+
+    D3DRMFrame *new_frame(tt::IUnknown *parent)
+    {
+        auto *f = new D3DRMFrame();
+        if (parent) {
+            D3DRMFrame *pf = D3DRMFrame::from_unknown(parent);
+            if (pf) {
+                pf->add_child(&f->i2);
+                pf->release();
+            }
+        }
+        return f;
+    }
+
+    HRESULT create_object(const GUID &clsid, tt::IUnknown *outer, const GUID &iid, void **out)
+    {
+        if (!probe_out_ptr(out)) return E_POINTER;
+        *out = nullptr;
+        if (!probe_read_guid(&clsid) || !probe_read_guid(&iid)) return E_INVALIDARG;
+        if (outer) return CLASS_E_NOAGGREGATION;
+        if (guid_eq(clsid, CLSID_CDirect3DRMDevice_)) {
+            auto *o = new D3DRMDevice();
+            HRESULT hr = o->qi(iid, out);
+            o->release();
+            return hr;
+        }
+        if (guid_eq(clsid, CLSID_CDirect3DRMViewport_)) {
+            auto *o = new D3DRMViewport();
+            HRESULT hr = o->qi(iid, out);
+            o->release();
+            return hr;
+        }
+        if (guid_eq(clsid, CLSID_CDirect3DRMFrame_)) {
+            auto *o = new_frame(nullptr);
+            HRESULT hr = o->qi(iid, out);
+            o->release();
+            return hr;
+        }
+        if (guid_eq(clsid, CLSID_CDirect3DRMMesh_)) {
+            auto *o = new D3DRMMesh();
+            HRESULT hr = o->QueryInterface(iid, out);
+            o->Release();
+            return hr;
+        }
+        if (guid_eq(clsid, CLSID_CDirect3DRMMeshBuilder_)) {
+            auto *o = new D3DRMMeshBuilder();
+            HRESULT hr = o->qi(iid, out);
+            o->release();
+            return hr;
+        }
+        if (guid_eq(clsid, CLSID_CDirect3DRMFace_)) {
+            auto *o = new D3DRMFace();
+            HRESULT hr = o->QueryInterface(iid, out);
+            o->Release();
+            return hr;
+        }
+        if (guid_eq(clsid, CLSID_CDirect3DRMLight_)) {
+            auto *o = new D3DRMLight();
+            HRESULT hr = o->QueryInterface(iid, out);
+            o->Release();
+            return hr;
+        }
+        if (guid_eq(clsid, CLSID_CDirect3DRMTexture_)) {
+            auto *o = new D3DRMTexture();
+            HRESULT hr = o->qi(iid, out);
+            o->release();
+            return hr;
+        }
+        if (guid_eq(clsid, CLSID_CDirect3DRMWrap_)) {
+            auto *o = new D3DRMWrap();
+            HRESULT hr = o->QueryInterface(iid, out);
+            o->Release();
+            return hr;
+        }
+        if (guid_eq(clsid, CLSID_CDirect3DRMMaterial_)) {
+            auto *o = new D3DRMMaterial();
+            HRESULT hr = o->QueryInterface(iid, out);
+            o->Release();
+            return hr;
+        }
+        if (guid_eq(clsid, CLSID_CDirect3DRMAnimation_)) {
+            auto *o = new D3DRMAnimation();
+            HRESULT hr = o->QueryInterface(iid, out);
+            o->Release();
+            return hr;
+        }
+        if (guid_eq(clsid, CLSID_CDirect3DRMAnimationSet_)) {
+            auto *o = new D3DRMAnimationSet();
+            HRESULT hr = o->QueryInterface(iid, out);
+            o->Release();
+            return hr;
+        }
+        if (guid_eq(clsid, CLSID_CDirect3DRMUserVisual_)) {
+            auto *o = new D3DRMUserVisual();
+            HRESULT hr = o->QueryInterface(iid, out);
+            o->Release();
+            return hr;
+        }
+        return D3DRMERR_BADOBJECT_;
+    }
+
+    HRESULT create_frame(tt::IUnknown *parent, void **out, bool v3)
+    {
+        if (!probe_out_ptr(out)) return E_INVALIDARG;
+        *out = nullptr;
+        auto *f = new_frame(parent);
+        *out = v3 ? (void *)&f->i3 : (void *)&f->i2;
+        return D3DRM_OK_;
+    }
+    HRESULT create_mesh(void **out)
+    {
+        if (!probe_out_ptr(out)) return E_INVALIDARG;
+        *out = new D3DRMMesh();
+        return D3DRM_OK_;
+    }
+    HRESULT create_mesh_builder(void **out, bool v3)
+    {
+        if (!probe_out_ptr(out)) return E_INVALIDARG;
+        auto *b = new D3DRMMeshBuilder();
+        *out = v3 ? (void *)&b->i3 : (void *)&b->i2;
+        return D3DRM_OK_;
+    }
+    HRESULT create_face(void **out)
+    {
+        if (!probe_out_ptr(out)) return E_INVALIDARG;
+        *out = new D3DRMFace();
+        return D3DRM_OK_;
+    }
+    HRESULT create_animation(void **out)
+    {
+        if (!probe_out_ptr(out)) return E_INVALIDARG;
+        *out = new D3DRMAnimation();
+        return D3DRM_OK_;
+    }
+    HRESULT create_animation_set(void **out)
+    {
+        if (!probe_out_ptr(out)) return E_INVALIDARG;
+        *out = new D3DRMAnimationSet();
+        return D3DRM_OK_;
+    }
+    HRESULT create_texture(D3DRMIMAGE_ *img, void **out, bool v3)
+    {
+        if (!probe_out_ptr(out)) return E_INVALIDARG;
+        *out = nullptr;
+        auto *t = new D3DRMTexture();
+        HRESULT hr = t->init_image(img);
+        if (hr != D3DRM_OK_) { t->release(); return hr; }
+        *out = v3 ? (void *)&t->i3 : (void *)&t->i2;
+        return D3DRM_OK_;
+    }
+    HRESULT create_texture_from_surface(tt::IUnknown *surf, void **out, bool v3)
+    {
+        if (!probe_out_ptr(out)) return E_INVALIDARG;
+        *out = nullptr;
+        auto *t = new D3DRMTexture();
+        HRESULT hr = t->init_surface(surf);
+        if (hr != D3DRM_OK_) { t->release(); return hr; }
+        *out = v3 ? (void *)&t->i3 : (void *)&t->i2;
+        return D3DRM_OK_;
+    }
+    HRESULT create_light(DWORD type, D3DCOLOR color, void **out)
+    {
+        if (!probe_out_ptr(out) || type > 4) return D3DRMERR_BADVALUE_;
+        *out = new D3DRMLight(type, color);
+        return D3DRM_OK_;
+    }
+    HRESULT create_material(D3DVALUE power, void **out)
+    {
+        if (!probe_out_ptr(out)) return E_INVALIDARG;
+        *out = new D3DRMMaterial(power);
+        return D3DRM_OK_;
+    }
+    HRESULT create_device(DWORD w, DWORD h, void **out)
+    {
+        if (!probe_out_ptr(out)) return E_INVALIDARG;
+        *out = nullptr;
+        auto *d = new D3DRMDevice();
+        HRESULT hr = d->i3.Init(w, h);
+        if (hr != D3DRM_OK_) { d->release(); return hr; }
+        { tt::ScopedLock l(mu_); d->addref(); devices_.push_back(d); }
+        *out = &d->i3;
+        return D3DRM_OK_;
+    }
+    HRESULT create_viewport(tt::IUnknown *dev, tt::IUnknown *cam, DWORD x, DWORD y, DWORD w, DWORD h, void **out, bool v2)
+    {
+        if (!probe_out_ptr(out)) return E_INVALIDARG;
+        *out = nullptr;
+        auto *vp = new D3DRMViewport();
+        HRESULT hr = vp->init_impl(dev, cam, x, y, w, h);
+        if (hr != D3DRM_OK_) { vp->release(); return hr; }
+        *out = v2 ? (void *)&vp->i2 : (void *)&vp->i1;
+        return D3DRM_OK_;
+    }
+    HRESULT create_wrap(DWORD type, tt::IUnknown *ref, D3DVALUE ox, D3DVALUE oy, D3DVALUE oz,
+                        D3DVALUE dx, D3DVALUE dy, D3DVALUE dz, D3DVALUE ux, D3DVALUE uy, D3DVALUE uz,
+                        D3DVALUE ou, D3DVALUE ov, D3DVALUE su, D3DVALUE sv, void **out)
+    {
+        if (!probe_out_ptr(out)) return E_INVALIDARG;
+        *out = nullptr;
+        auto *w = new D3DRMWrap();
+        HRESULT hr = w->Init(type, ref, ox, oy, oz, dx, dy, dz, ux, uy, uz, ou, ov, su, sv);
+        if (hr != D3DRM_OK_) { w->Release(); return hr; }
+        *out = w;
+        return D3DRM_OK_;
+    }
+    HRESULT create_user_visual(D3DRMUSERVISUALCALLBACK_ cb, void *ctx, void **out)
+    {
+        if (!probe_out_ptr(out)) return E_INVALIDARG;
+        *out = nullptr;
+        auto *u = new D3DRMUserVisual();
+        HRESULT hr = u->Init(cb, ctx);
+        if (hr != D3DRM_OK_) { u->Release(); return hr; }
+        *out = u;
+        return D3DRM_OK_;
+    }
+    HRESULT set_search_path(const char *p)
+    {
+        if (!p) { tt::ScopedLock l(mu_); search_path_.clear(); return D3DRM_OK_; }
+        size_t n = 0;
+        if (!tt_safe_strnlen(p, 1, 4096, &n) || n >= 4096) return E_INVALIDARG;
+        tt::ScopedLock l(mu_); search_path_.assign(p, n); return D3DRM_OK_;
+    }
+    HRESULT add_search_path(const char *p)
+    {
+        if (!p) return D3DRMERR_BADVALUE_;
+        size_t n = 0;
+        if (!tt_safe_strnlen(p, 1, 4096, &n) || n >= 4096) return E_INVALIDARG;
+        tt::ScopedLock l(mu_);
+        if (!search_path_.empty()) search_path_.push_back(';');
+        search_path_.append(p, n);
+        return D3DRM_OK_;
+    }
+    HRESULT get_search_path(DWORD *sz, char *out)
+    {
+        if (!sz || !tt_mem_writable(sz, 4)) return E_INVALIDARG;
+        tt::ScopedLock l(mu_);
+        DWORD req = (DWORD)(search_path_.size() + 1);
+        if (out) {
+            if (*sz < req || !tt_mem_writable(out, req)) return E_INVALIDARG;
+            memcpy(out, search_path_.c_str(), req);
+        }
+        *sz = req;
+        return D3DRM_OK_;
+    }
+    HRESULT get_devices(ID3DRMArray **out)
+    {
+        if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+        std::vector<tt::IUnknown *> items;
+        { tt::ScopedLock l(mu_); for (auto *d : devices_) { d->addref(); items.push_back(&d->i3); } }
+        *out = new D3DRMArray(IID_IDirect3DRMDeviceArray_, std::move(items));
+        return D3DRM_OK_;
+    }
+    HRESULT register_client(const GUID &guid, DWORD *id)
+    {
+        if (!probe_read_guid(&guid) || !id || !tt_mem_writable(id, 4)) return E_INVALIDARG;
+        tt::ScopedLock l(mu_);
+        for (auto &c : clients_) if (guid_eq(c.first, guid)) { *id = c.second; return D3DRM_OK_; }
+        DWORD cid = next_client_id_++;
+        clients_.push_back({ guid, cid });
+        *id = cid;
+        return D3DRM_OK_;
+    }
+    HRESULT unregister_client(const GUID &guid)
+    {
+        if (!probe_read_guid(&guid)) return E_INVALIDARG;
+        tt::ScopedLock l(mu_);
+        for (auto it = clients_.begin(); it != clients_.end(); ++it)
+            if (guid_eq(it->first, guid)) { clients_.erase(it); return D3DRM_OK_; }
+        return D3DRMERR_CLIENTNOTREGISTERED_;
+    }
+
+    struct I1 final : ID3DRM1 {
+        Direct3DRM *r;
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return r->qi(iid, out); }
+        ULONG WINAPI AddRef() override { return r->addref(); }
+        ULONG WINAPI Release() override { return r->release(); }
+        HRESULT WINAPI CreateObject(const GUID &c, tt::IUnknown *o, const GUID &i, void **out) override { return r->create_object(c, o, i, out); }
+        HRESULT WINAPI CreateFrame(tt::IUnknown *p, void **out) override { return r->create_frame(p, out, false); }
+        HRESULT WINAPI CreateMesh(void **out) override { return r->create_mesh(out); }
+        HRESULT WINAPI CreateMeshBuilder(void **out) override { return r->create_mesh_builder(out, false); }
+        HRESULT WINAPI CreateFace(void **out) override { return r->create_face(out); }
+        HRESULT WINAPI CreateAnimation(void **out) override { return r->create_animation(out); }
+        HRESULT WINAPI CreateAnimationSet(void **out) override { return r->create_animation_set(out); }
+        HRESULT WINAPI CreateTexture(D3DRMIMAGE_ *img, void **out) override { return r->create_texture(img, out, false); }
+        HRESULT WINAPI CreateLight(DWORD t, D3DCOLOR c, void **out) override { return r->create_light(t, c, out); }
+        HRESULT WINAPI CreateLightRGB(DWORD t, D3DVALUE rr, D3DVALUE gg, D3DVALUE bb, void **out) override { return r->create_light(t, make_rgba(rr, gg, bb, 1.0f), out); }
+        HRESULT WINAPI CreateMaterial(D3DVALUE p, void **out) override { return r->create_material(p, out); }
+        HRESULT WINAPI CreateDevice(DWORD w, DWORD h, void **out) override { return r->create_device(w, h, out); }
+        HRESULT WINAPI CreateDeviceFromSurface(GUID *g, tt::IUnknown *dd, tt::IUnknown *s, void **out) override
+        {
+            if (!probe_out_ptr(out)) return E_INVALIDARG;
+            *out = nullptr;
+            auto *d = new D3DRMDevice();
+            HRESULT hr = d->i3.InitFromSurface(g, dd, s);
+            if (hr != D3DRM_OK_) { d->release(); return hr; }
+            { tt::ScopedLock l(r->mu_); d->addref(); r->devices_.push_back(d); }
+            *out = &d->i3; return D3DRM_OK_;
+        }
+        HRESULT WINAPI CreateDeviceFromD3D(tt::IUnknown *d3d, tt::IUnknown *dev, void **out) override
+        {
+            if (!probe_out_ptr(out)) return E_INVALIDARG;
+            *out = nullptr;
+            auto *d = new D3DRMDevice();
+            HRESULT hr = d->i3.InitFromD3D(d3d, dev);
+            if (hr != D3DRM_OK_) { d->release(); return hr; }
+            { tt::ScopedLock l(r->mu_); d->addref(); r->devices_.push_back(d); }
+            *out = &d->i3; return D3DRM_OK_;
+        }
+        HRESULT WINAPI CreateDeviceFromClipper(tt::IUnknown *clip, GUID *g, int w, int h, void **out) override
+        {
+            if (!probe_out_ptr(out)) return E_INVALIDARG;
+            *out = nullptr;
+            auto *d = new D3DRMDevice();
+            HRESULT hr = d->i3.InitFromClipper(clip, g, w, h);
+            if (hr != D3DRM_OK_) { d->release(); return hr; }
+            { tt::ScopedLock l(r->mu_); d->addref(); r->devices_.push_back(d); }
+            *out = &d->i3; return D3DRM_OK_;
+        }
+        HRESULT WINAPI CreateTextureFromSurface(tt::IUnknown *s, void **out) override { return r->create_texture_from_surface(s, out, false); }
+        HRESULT WINAPI CreateShadow(tt::IUnknown *, ID3DRMLight *, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, D3DVALUE, void **out) override { if (out && probe_out_ptr(out)) *out = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI CreateViewport(tt::IUnknown *dev, tt::IUnknown *cam, DWORD x, DWORD y, DWORD w, DWORD h, void **out) override { return r->create_viewport(dev, cam, x, y, w, h, out, false); }
+        HRESULT WINAPI CreateWrap(DWORD t, tt::IUnknown *ref, D3DVALUE a, D3DVALUE b, D3DVALUE c, D3DVALUE d, D3DVALUE e, D3DVALUE f, D3DVALUE g, D3DVALUE h, D3DVALUE i, D3DVALUE j, D3DVALUE k, D3DVALUE l, D3DVALUE m, void **out) override { return r->create_wrap(t, ref, a, b, c, d, e, f, g, h, i, j, k, l, m, out); }
+        HRESULT WINAPI CreateUserVisual(D3DRMUSERVISUALCALLBACK_ cb, void *ctx, void **out) override { return r->create_user_visual(cb, ctx, out); }
+        HRESULT WINAPI LoadTexture(const char *, void **out) override { if (out && probe_out_ptr(out)) *out = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI LoadTextureFromResource(HANDLE, void **out) override { if (out && probe_out_ptr(out)) *out = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI SetSearchPath(const char *p) override { return r->set_search_path(p); }
+        HRESULT WINAPI AddSearchPath(const char *p) override { return r->add_search_path(p); }
+        HRESULT WINAPI GetSearchPath(DWORD *sz, char *p) override { return r->get_search_path(sz, p); }
+        HRESULT WINAPI SetDefaultTextureColors(DWORD c) override { tt::ScopedLock l(r->mu_); r->def_tex_colors_ = c; return D3DRM_OK_; }
+        HRESULT WINAPI SetDefaultTextureShades(DWORD s) override { tt::ScopedLock l(r->mu_); r->def_tex_shades_ = s; return D3DRM_OK_; }
+        HRESULT WINAPI GetDevices(ID3DRMArray **out) override { return r->get_devices(out); }
+        HRESULT WINAPI GetNamedObject(const char *, void **out) override { if (out && probe_out_ptr(out)) *out = nullptr; return D3DRMERR_NOTFOUND_; }
+        HRESULT WINAPI EnumerateObjects(D3DRMOBJECTCALLBACK_ cb, void *) override { return cb ? D3DRM_OK_ : D3DRMERR_BADVALUE_; }
+        HRESULT WINAPI Load(void *, void *, GUID **, DWORD, D3DRMLOADOPTIONS, void *, void *, void *, void *, tt::IUnknown *) override { return E_NOTIMPL; }
+        HRESULT WINAPI Tick(D3DVALUE) override { return D3DRM_OK_; }
+    } i1;
+
+    struct I2 final : ID3DRM2 {
+        Direct3DRM *r;
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return r->qi(iid, out); }
+        ULONG WINAPI AddRef() override { return r->addref(); }
+        ULONG WINAPI Release() override { return r->release(); }
+        HRESULT WINAPI CreateObject(const GUID &c, tt::IUnknown *o, const GUID &i, void **out) override { return r->create_object(c, o, i, out); }
+        HRESULT WINAPI CreateFrame(tt::IUnknown *p, void **out) override { return r->create_frame(p, out, false); }
+        HRESULT WINAPI CreateMesh(void **out) override { return r->create_mesh(out); }
+        HRESULT WINAPI CreateMeshBuilder(void **out) override { return r->create_mesh_builder(out, false); }
+        HRESULT WINAPI CreateFace(void **out) override { return r->create_face(out); }
+        HRESULT WINAPI CreateAnimation(void **out) override { return r->create_animation(out); }
+        HRESULT WINAPI CreateAnimationSet(void **out) override { return r->create_animation_set(out); }
+        HRESULT WINAPI CreateTexture(D3DRMIMAGE_ *img, void **out) override { return r->create_texture(img, out, false); }
+        HRESULT WINAPI CreateLight(DWORD t, D3DCOLOR c, void **out) override { return r->create_light(t, c, out); }
+        HRESULT WINAPI CreateLightRGB(DWORD t, D3DVALUE rr, D3DVALUE gg, D3DVALUE bb, void **out) override { return r->create_light(t, make_rgba(rr, gg, bb, 1.0f), out); }
+        HRESULT WINAPI CreateMaterial(D3DVALUE p, void **out) override { return r->create_material(p, out); }
+        HRESULT WINAPI CreateDevice(DWORD w, DWORD h, void **out) override { return r->create_device(w, h, out); }
+        HRESULT WINAPI CreateDeviceFromSurface(GUID *g, tt::IUnknown *dd, tt::IUnknown *s, void **out) override { return r->i1.CreateDeviceFromSurface(g, dd, s, out); }
+        HRESULT WINAPI CreateDeviceFromD3D(tt::IUnknown *d3d, tt::IUnknown *dev, void **out) override { return r->i1.CreateDeviceFromD3D(d3d, dev, out); }
+        HRESULT WINAPI CreateDeviceFromClipper(tt::IUnknown *clip, GUID *g, int w, int h, void **out) override { return r->i1.CreateDeviceFromClipper(clip, g, w, h, out); }
+        HRESULT WINAPI CreateTextureFromSurface(tt::IUnknown *s, void **out) override { return r->create_texture_from_surface(s, out, false); }
+        HRESULT WINAPI CreateShadow(tt::IUnknown *a, ID3DRMLight *b, D3DVALUE c, D3DVALUE d, D3DVALUE e, D3DVALUE f, D3DVALUE g, D3DVALUE h, void **out) override { return r->i1.CreateShadow(a, b, c, d, e, f, g, h, out); }
+        HRESULT WINAPI CreateViewport(tt::IUnknown *dev, tt::IUnknown *cam, DWORD x, DWORD y, DWORD w, DWORD h, void **out) override { return r->create_viewport(dev, cam, x, y, w, h, out, false); }
+        HRESULT WINAPI CreateWrap(DWORD t, tt::IUnknown *ref, D3DVALUE a, D3DVALUE b, D3DVALUE c, D3DVALUE d, D3DVALUE e, D3DVALUE f, D3DVALUE g, D3DVALUE h, D3DVALUE i, D3DVALUE j, D3DVALUE k, D3DVALUE l, D3DVALUE m, void **out) override { return r->create_wrap(t, ref, a, b, c, d, e, f, g, h, i, j, k, l, m, out); }
+        HRESULT WINAPI CreateUserVisual(D3DRMUSERVISUALCALLBACK_ cb, void *ctx, void **out) override { return r->create_user_visual(cb, ctx, out); }
+        HRESULT WINAPI LoadTexture(const char *fn, void **out) override { return r->i1.LoadTexture(fn, out); }
+        HRESULT WINAPI LoadTextureFromResource(HANDLE, const char *, const char *, void **out) override { if (out && probe_out_ptr(out)) *out = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI SetSearchPath(const char *p) override { return r->set_search_path(p); }
+        HRESULT WINAPI AddSearchPath(const char *p) override { return r->add_search_path(p); }
+        HRESULT WINAPI GetSearchPath(DWORD *sz, char *p) override { return r->get_search_path(sz, p); }
+        HRESULT WINAPI SetDefaultTextureColors(DWORD c) override { return r->i1.SetDefaultTextureColors(c); }
+        HRESULT WINAPI SetDefaultTextureShades(DWORD s) override { return r->i1.SetDefaultTextureShades(s); }
+        HRESULT WINAPI GetDevices(ID3DRMArray **out) override { return r->get_devices(out); }
+        HRESULT WINAPI GetNamedObject(const char *n, void **out) override { return r->i1.GetNamedObject(n, out); }
+        HRESULT WINAPI EnumerateObjects(D3DRMOBJECTCALLBACK_ cb, void *ctx) override { return r->i1.EnumerateObjects(cb, ctx); }
+        HRESULT WINAPI Load(void *a, void *b, GUID **c, DWORD d, D3DRMLOADOPTIONS e, void *f, void *g, void *h, void *i, tt::IUnknown *j) override { return r->i1.Load(a, b, c, d, e, f, g, h, i, j); }
+        HRESULT WINAPI Tick(D3DVALUE v) override { return r->i1.Tick(v); }
+        HRESULT WINAPI CreateProgressiveMesh(void **out) override { if (out && probe_out_ptr(out)) *out = nullptr; return E_NOTIMPL; }
+    } i2;
+
+    struct I3 final : ID3DRM3 {
+        Direct3DRM *r;
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return r->qi(iid, out); }
+        ULONG WINAPI AddRef() override { return r->addref(); }
+        ULONG WINAPI Release() override { return r->release(); }
+        HRESULT WINAPI CreateObject(const GUID &c, tt::IUnknown *o, const GUID &i, void **out) override { return r->create_object(c, o, i, out); }
+        HRESULT WINAPI CreateFrame(tt::IUnknown *p, void **out) override { return r->create_frame(p, out, true); }
+        HRESULT WINAPI CreateMesh(void **out) override { return r->create_mesh(out); }
+        HRESULT WINAPI CreateMeshBuilder(void **out) override { return r->create_mesh_builder(out, true); }
+        HRESULT WINAPI CreateFace(void **out) override { return r->create_face(out); }
+        HRESULT WINAPI CreateAnimation(void **out) override { return r->create_animation(out); }
+        HRESULT WINAPI CreateAnimationSet(void **out) override { return r->create_animation_set(out); }
+        HRESULT WINAPI CreateTexture(D3DRMIMAGE_ *img, void **out) override { return r->create_texture(img, out, true); }
+        HRESULT WINAPI CreateLight(DWORD t, D3DCOLOR c, void **out) override { return r->create_light(t, c, out); }
+        HRESULT WINAPI CreateLightRGB(DWORD t, D3DVALUE rr, D3DVALUE gg, D3DVALUE bb, void **out) override { return r->create_light(t, make_rgba(rr, gg, bb, 1.0f), out); }
+        HRESULT WINAPI CreateMaterial(D3DVALUE p, void **out) override { return r->create_material(p, out); }
+        HRESULT WINAPI CreateDevice(DWORD w, DWORD h, void **out) override { return r->create_device(w, h, out); }
+        HRESULT WINAPI CreateDeviceFromSurface(GUID *g, tt::IUnknown *dd, tt::IUnknown *s, DWORD, void **out) override { return r->i1.CreateDeviceFromSurface(g, dd, s, out); }
+        HRESULT WINAPI CreateDeviceFromD3D(tt::IUnknown *d3d, tt::IUnknown *dev, void **out) override { return r->i1.CreateDeviceFromD3D(d3d, dev, out); }
+        HRESULT WINAPI CreateDeviceFromClipper(tt::IUnknown *clip, GUID *g, int w, int h, void **out) override { return r->i1.CreateDeviceFromClipper(clip, g, w, h, out); }
+        HRESULT WINAPI CreateTextureFromSurface(tt::IUnknown *s, void **out) override { return r->create_texture_from_surface(s, out, true); }
+        HRESULT WINAPI CreateShadow(tt::IUnknown *a, ID3DRMLight *b, D3DVALUE c, D3DVALUE d, D3DVALUE e, D3DVALUE f, D3DVALUE g, D3DVALUE h, void **out) override { return r->i1.CreateShadow(a, b, c, d, e, f, g, h, out); }
+        HRESULT WINAPI CreateViewport(tt::IUnknown *dev, tt::IUnknown *cam, DWORD x, DWORD y, DWORD w, DWORD h, void **out) override { return r->create_viewport(dev, cam, x, y, w, h, out, true); }
+        HRESULT WINAPI CreateWrap(DWORD t, tt::IUnknown *ref, D3DVALUE a, D3DVALUE b, D3DVALUE c, D3DVALUE d, D3DVALUE e, D3DVALUE f, D3DVALUE g, D3DVALUE h, D3DVALUE i, D3DVALUE j, D3DVALUE k, D3DVALUE l, D3DVALUE m, void **out) override { return r->create_wrap(t, ref, a, b, c, d, e, f, g, h, i, j, k, l, m, out); }
+        HRESULT WINAPI CreateUserVisual(D3DRMUSERVISUALCALLBACK_ cb, void *ctx, void **out) override { return r->create_user_visual(cb, ctx, out); }
+        HRESULT WINAPI LoadTexture(const char *fn, void **out) override { return r->i1.LoadTexture(fn, out); }
+        HRESULT WINAPI LoadTextureFromResource(HANDLE m, const char *n, const char *t, void **out) override { return r->i2.LoadTextureFromResource(m, n, t, out); }
+        HRESULT WINAPI SetSearchPath(const char *p) override { return r->set_search_path(p); }
+        HRESULT WINAPI AddSearchPath(const char *p) override { return r->add_search_path(p); }
+        HRESULT WINAPI GetSearchPath(DWORD *sz, char *p) override { return r->get_search_path(sz, p); }
+        HRESULT WINAPI SetDefaultTextureColors(DWORD c) override { return r->i1.SetDefaultTextureColors(c); }
+        HRESULT WINAPI SetDefaultTextureShades(DWORD s) override { return r->i1.SetDefaultTextureShades(s); }
+        HRESULT WINAPI GetDevices(ID3DRMArray **out) override { return r->get_devices(out); }
+        HRESULT WINAPI GetNamedObject(const char *n, void **out) override { return r->i1.GetNamedObject(n, out); }
+        HRESULT WINAPI EnumerateObjects(D3DRMOBJECTCALLBACK_ cb, void *ctx) override { return r->i1.EnumerateObjects(cb, ctx); }
+        HRESULT WINAPI Load(void *a, void *b, GUID **c, DWORD d, D3DRMLOADOPTIONS e, void *f, void *g, void *h, void *i, tt::IUnknown *j) override { return r->i1.Load(a, b, c, d, e, f, g, h, i, j); }
+        HRESULT WINAPI Tick(D3DVALUE v) override { return r->i1.Tick(v); }
+        HRESULT WINAPI CreateProgressiveMesh(void **out) override { return r->i2.CreateProgressiveMesh(out); }
+        HRESULT WINAPI RegisterClient(const GUID &g, DWORD *id) override { return r->register_client(g, id); }
+        HRESULT WINAPI UnregisterClient(const GUID &g) override { return r->unregister_client(g); }
+        HRESULT WINAPI CreateClippedVisual(tt::IUnknown *, void **out) override { if (out && probe_out_ptr(out)) *out = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI SetOptions(DWORD fl) override { tt::ScopedLock l(r->mu_); r->options_ = fl; return D3DRM_OK_; }
+        HRESULT WINAPI GetOptions(DWORD *fl) override { if (!fl || !tt_mem_writable(fl, 4)) return E_INVALIDARG; tt::ScopedLock l(r->mu_); *fl = r->options_; return D3DRM_OK_; }
+    } i3;
+};
+
+struct IClassFactory_ : tt::IUnknown {
+    virtual HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI LockServer(BOOL lock) = 0;
+};
+
+class D3DRMClassFactory final : public IClassFactory_ {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!probe_out_ptr(out)) return E_POINTER;
+        *out = nullptr;
+        if (!probe_read_guid(&iid)) return E_INVALIDARG;
+        if (guid_eq(iid, IID_IUnknown_) || guid_eq(iid, IID_IClassFactory_)) { *out = this; return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return 2; }
+    ULONG WINAPI Release() override { return 1; }
+    HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
+    {
+        if (!probe_out_ptr(out)) return E_POINTER;
+        *out = nullptr;
+        if (!probe_read_guid(&iid)) return E_INVALIDARG;
+        if (outer) return CLASS_E_NOAGGREGATION;
+        auto *rm = new Direct3DRM();
+        HRESULT hr = rm->qi(iid, out);
+        rm->release();
+        return hr;
+    }
+    HRESULT WINAPI LockServer(BOOL lock) override
+    {
+        if (lock) {
+            g_server_locks.fetch_add(1, std::memory_order_acq_rel);
+        } else {
+            LONG cur = g_server_locks.load(std::memory_order_acquire);
+            while (cur > 0 && !g_server_locks.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+        }
+        return S_OK;
+    }
+};
+
+static D3DRMClassFactory g_cf;
+static std::atomic<uint64_t> g_prng_state{0x9E3779B97F4A7C15ULL};
+
+static uint32_t next_rand32()
+{
+    uint64_t s = g_prng_state.load(std::memory_order_relaxed);
+    for (;;) {
+        uint64_t n = s;
+        n ^= n >> 12;
+        n ^= n << 25;
+        n ^= n >> 27;
+        if (g_prng_state.compare_exchange_weak(s, n, std::memory_order_relaxed))
+            return (uint32_t)((n * 0x2545F4914F6CDD1DULL) >> 32);
+    }
+}
+
+} // namespace d3drm_impl
+
+using namespace d3drm_impl;
+
+/* ------------------------------------------------------------------ exports: color/vector/quaternion/matrix math */
+
+static D3DCOLOR WINAPI tt_D3DRMCreateColorRGBA(D3DVALUE r, D3DVALUE g, D3DVALUE b, D3DVALUE a)
+{
+    return make_rgba(r, g, b, a);
+}
+
+static D3DCOLOR WINAPI tt_D3DRMCreateColorRGB(D3DVALUE r, D3DVALUE g, D3DVALUE b)
+{
+    return make_rgba(r, g, b, 1.0f);
+}
+
+static D3DVALUE WINAPI tt_D3DRMColorGetAlpha(D3DCOLOR c) { return (D3DVALUE)((c >> 24) & 0xffu) / 255.0f; }
+static D3DVALUE WINAPI tt_D3DRMColorGetRed(D3DCOLOR c)   { return (D3DVALUE)((c >> 16) & 0xffu) / 255.0f; }
+static D3DVALUE WINAPI tt_D3DRMColorGetGreen(D3DCOLOR c) { return (D3DVALUE)((c >> 8) & 0xffu) / 255.0f; }
+static D3DVALUE WINAPI tt_D3DRMColorGetBlue(D3DCOLOR c)  { return (D3DVALUE)(c & 0xffu) / 255.0f; }
+
+static D3DVECTOR_ *WINAPI tt_D3DRMVectorAdd(D3DVECTOR_ *ret, D3DVECTOR_ *x, D3DVECTOR_ *y)
+{
+    if (!ret || !x || !y || !tt_mem_writable(ret, sizeof *ret) || !tt_mem_readable(x, sizeof *x) || !tt_mem_readable(y, sizeof *y))
+        return nullptr;
+    D3DVECTOR_ a = *x, b = *y;
+    ret->x = a.x + b.x;
+    ret->y = a.y + b.y;
+    ret->z = a.z + b.z;
+    return ret;
+}
+
+static D3DVECTOR_ *WINAPI tt_D3DRMVectorSubtract(D3DVECTOR_ *ret, D3DVECTOR_ *x, D3DVECTOR_ *y)
+{
+    if (!ret || !x || !y || !tt_mem_writable(ret, sizeof *ret) || !tt_mem_readable(x, sizeof *x) || !tt_mem_readable(y, sizeof *y))
+        return nullptr;
+    D3DVECTOR_ a = *x, b = *y;
+    ret->x = a.x - b.x;
+    ret->y = a.y - b.y;
+    ret->z = a.z - b.z;
+    return ret;
+}
+
+static D3DVECTOR_ *WINAPI tt_D3DRMVectorCrossProduct(D3DVECTOR_ *ret, D3DVECTOR_ *x, D3DVECTOR_ *y)
+{
+    if (!ret || !x || !y || !tt_mem_writable(ret, sizeof *ret) || !tt_mem_readable(x, sizeof *x) || !tt_mem_readable(y, sizeof *y))
+        return nullptr;
+    D3DVECTOR_ a = *x, b = *y;
+    D3DVECTOR_ t = {
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x,
+    };
+    *ret = t;
+    return ret;
+}
+
+static D3DVALUE WINAPI tt_D3DRMVectorDotProduct(D3DVECTOR_ *x, D3DVECTOR_ *y)
+{
+    if (!x || !y || !tt_mem_readable(x, sizeof *x) || !tt_mem_readable(y, sizeof *y))
+        return 0.0f;
+    D3DVECTOR_ a = *x, b = *y;
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+static D3DVALUE WINAPI tt_D3DRMVectorModulus(D3DVECTOR_ *x)
+{
+    if (!x || !tt_mem_readable(x, sizeof *x))
+        return 0.0f;
+    D3DVECTOR_ a = *x;
+    return (D3DVALUE)sqrt((double)a.x * a.x + (double)a.y * a.y + (double)a.z * a.z);
+}
+
+static D3DVECTOR_ *WINAPI tt_D3DRMVectorScale(D3DVECTOR_ *ret, D3DVECTOR_ *x, D3DVALUE factor)
+{
+    if (!ret || !x || !tt_mem_writable(ret, sizeof *ret) || !tt_mem_readable(x, sizeof *x))
+        return nullptr;
+    D3DVECTOR_ a = *x;
+    ret->x = factor * a.x;
+    ret->y = factor * a.y;
+    ret->z = factor * a.z;
+    return ret;
+}
+
+static D3DVECTOR_ *WINAPI tt_D3DRMVectorNormalize(D3DVECTOR_ *x)
+{
+    if (!x || !tt_mem_writable(x, sizeof *x))
+        return nullptr;
+    D3DVECTOR_ a = *x;
+    double mod = sqrt((double)a.x * a.x + (double)a.y * a.y + (double)a.z * a.z);
+    if (mod != 0.0) {
+        double inv = 1.0 / mod;
+        x->x = (D3DVALUE)(a.x * inv);
+        x->y = (D3DVALUE)(a.y * inv);
+        x->z = (D3DVALUE)(a.z * inv);
+    } else {
+        /* Windows D3DRM normalizes the zero vector to (1, 0, 0). */
+        x->x = 1.0f;
+        x->y = 0.0f;
+        x->z = 0.0f;
+    }
+    return x;
+}
+
+static D3DVECTOR_ *WINAPI tt_D3DRMVectorRandom(D3DVECTOR_ *ret)
+{
+    if (!ret || !tt_mem_writable(ret, sizeof *ret))
+        return nullptr;
+    D3DVECTOR_ v;
+    v.x = (D3DVALUE)(next_rand32() & 0x7fffu);
+    v.y = (D3DVALUE)(next_rand32() & 0x7fffu);
+    v.z = (D3DVALUE)(next_rand32() & 0x7fffu);
+    *ret = v;
+    return tt_D3DRMVectorNormalize(ret);
+}
+
+static D3DVECTOR_ *WINAPI tt_D3DRMVectorReflect(D3DVECTOR_ *ret, D3DVECTOR_ *ray, D3DVECTOR_ *normal)
+{
+    if (!ret || !ray || !normal || !tt_mem_writable(ret, sizeof *ret) ||
+        !tt_mem_readable(ray, sizeof *ray) || !tt_mem_readable(normal, sizeof *normal))
+        return nullptr;
+    D3DVECTOR_ r = *ray, n = *normal;
+    double k = 2.0 * ((double)r.x * n.x + (double)r.y * n.y + (double)r.z * n.z);
+    D3DVECTOR_ t = {
+        (D3DVALUE)(k * n.x - r.x),
+        (D3DVALUE)(k * n.y - r.y),
+        (D3DVALUE)(k * n.z - r.z),
+    };
+    *ret = t;
+    return ret;
+}
+
+static D3DRMQUATERNION_ *WINAPI tt_D3DRMQuaternionMultiply(D3DRMQUATERNION_ *ret, D3DRMQUATERNION_ *x, D3DRMQUATERNION_ *y)
+{
+    if (!ret || !x || !y || !tt_mem_writable(ret, sizeof *ret) ||
+        !tt_mem_readable(x, sizeof *x) || !tt_mem_readable(y, sizeof *y))
+        return nullptr;
+    D3DRMQUATERNION_ a = *x, b = *y;
+    D3DRMQUATERNION_ t;
+    t.s = a.s * b.s - (a.v.x * b.v.x + a.v.y * b.v.y + a.v.z * b.v.z);
+    t.v.x = a.s * b.v.x + b.s * a.v.x + (a.v.y * b.v.z - a.v.z * b.v.y);
+    t.v.y = a.s * b.v.y + b.s * a.v.y + (a.v.z * b.v.x - a.v.x * b.v.z);
+    t.v.z = a.s * b.v.z + b.s * a.v.z + (a.v.x * b.v.y - a.v.y * b.v.x);
+    *ret = t;
+    return ret;
+}
+
+static void WINAPI tt_D3DRMMatrixFromQuaternion(D3DRMMATRIX4D_ m, D3DRMQUATERNION_ *q)
+{
+    if (!m || !q || !tt_mem_writable(m, sizeof(D3DRMMATRIX4D_)) || !tt_mem_readable(q, sizeof *q))
+        return;
+    D3DRMQUATERNION_ qv = *q;
+    double w = qv.s, x = qv.v.x, y = qv.v.y, z = qv.v.z;
+    D3DRMMATRIX4D_ out;
+    out[0][0] = (D3DVALUE)(1.0 - 2.0 * (y * y + z * z));
+    out[0][1] = (D3DVALUE)(2.0 * (x * y - z * w));
+    out[0][2] = (D3DVALUE)(2.0 * (x * z + y * w));
+    out[0][3] = 0.0f;
+    out[1][0] = (D3DVALUE)(2.0 * (x * y + z * w));
+    out[1][1] = (D3DVALUE)(1.0 - 2.0 * (x * x + z * z));
+    out[1][2] = (D3DVALUE)(2.0 * (y * z - x * w));
+    out[1][3] = 0.0f;
+    out[2][0] = (D3DVALUE)(2.0 * (x * z - y * w));
+    out[2][1] = (D3DVALUE)(2.0 * (y * z + x * w));
+    out[2][2] = (D3DVALUE)(1.0 - 2.0 * (x * x + y * y));
+    out[2][3] = 0.0f;
+    out[3][0] = 0.0f;
+    out[3][1] = 0.0f;
+    out[3][2] = 0.0f;
+    out[3][3] = 1.0f;
+    memcpy(m, out, sizeof out);
+}
+
+static D3DRMQUATERNION_ *WINAPI tt_D3DRMQuaternionFromRotation(D3DRMQUATERNION_ *ret, D3DVECTOR_ *axis, D3DVALUE theta)
+{
+    if (!ret || !axis || !tt_mem_writable(ret, sizeof *ret) || !tt_mem_readable(axis, sizeof *axis))
+        return nullptr;
+    D3DVECTOR_ a = *axis;
+    double mod = sqrt((double)a.x * a.x + (double)a.y * a.y + (double)a.z * a.z);
+    if (mod != 0.0) { a.x = (D3DVALUE)(a.x / mod); a.y = (D3DVALUE)(a.y / mod); a.z = (D3DVALUE)(a.z / mod); }
+    else { a.x = 1.0f; a.y = 0.0f; a.z = 0.0f; }
+    double half = (double)theta * 0.5;
+    double s = sin(half);
+    D3DRMQUATERNION_ t;
+    t.s = (D3DVALUE)cos(half);
+    t.v.x = (D3DVALUE)(a.x * s);
+    t.v.y = (D3DVALUE)(a.y * s);
+    t.v.z = (D3DVALUE)(a.z * s);
+    *ret = t;
+    return ret;
+}
+
+static D3DRMQUATERNION_ *WINAPI tt_D3DRMQuaternionSlerp(D3DRMQUATERNION_ *ret, D3DRMQUATERNION_ *x, D3DRMQUATERNION_ *y, D3DVALUE alpha)
+{
+    if (!ret || !x || !y || !tt_mem_writable(ret, sizeof *ret) ||
+        !tt_mem_readable(x, sizeof *x) || !tt_mem_readable(y, sizeof *y))
+        return nullptr;
+    D3DRMQUATERNION_ a = *x, b = *y;
+    double dot = (double)a.s * b.s + (double)a.v.x * b.v.x + (double)a.v.y * b.v.y + (double)a.v.z * b.v.z;
+    double sign = 1.0;
+    if (dot < 0.0) {
+        sign = -1.0;
+        dot = -dot;
+    }
+    double w1 = 1.0 - (double)alpha;
+    double w2 = (double)alpha;
+    if (1.0 - dot > 0.001) {
+        double theta = acos(dot);
+        double sin_t = sin(theta);
+        if (sin_t != 0.0) {
+            w1 = sin(theta * w1) / sin_t;
+            w2 = sin(theta * (double)alpha) / sin_t;
+        }
+    }
+    w2 *= sign;
+    D3DRMQUATERNION_ t;
+    t.s   = (D3DVALUE)(w1 * a.s   + w2 * b.s);
+    t.v.x = (D3DVALUE)(w1 * a.v.x + w2 * b.v.x);
+    t.v.y = (D3DVALUE)(w1 * a.v.y + w2 * b.v.y);
+    t.v.z = (D3DVALUE)(w1 * a.v.z + w2 * b.v.z);
+    *ret = t;
+    return ret;
+}
+
+static D3DVECTOR_ *WINAPI tt_D3DRMVectorRotate(D3DVECTOR_ *ret, D3DVECTOR_ *x, D3DVECTOR_ *axis, D3DVALUE theta)
+{
+    if (!ret || !x || !axis || !tt_mem_writable(ret, sizeof *ret) ||
+        !tt_mem_readable(x, sizeof *x) || !tt_mem_readable(axis, sizeof *axis))
+        return nullptr;
+    D3DVECTOR_ v = *x, a = *axis;
+    double mod = sqrt((double)a.x * a.x + (double)a.y * a.y + (double)a.z * a.z);
+    if (mod != 0.0) { a.x = (D3DVALUE)(a.x / mod); a.y = (D3DVALUE)(a.y / mod); a.z = (D3DVALUE)(a.z / mod); }
+    else { a.x = 1.0f; a.y = 0.0f; a.z = 0.0f; }
+    double half = (double)theta * 0.5;
+    D3DVALUE c = (D3DVALUE)cos(half), s = (D3DVALUE)sin(half);
+    D3DRMQUATERNION_ q1 = { c, { a.x * s, a.y * s, a.z * s } };
+    D3DRMQUATERNION_ q2 = { c, { -a.x * s, -a.y * s, -a.z * s } };
+    D3DRMQUATERNION_ q3 = { 0.0f, v };
+    tt_D3DRMQuaternionMultiply(&q1, &q1, &q3);
+    tt_D3DRMQuaternionMultiply(&q1, &q1, &q2);
+    /* Windows D3DRM normalizes the rotated vector. */
+    *ret = q1.v;
+    return tt_D3DRMVectorNormalize(ret);
+}
+
+/* ------------------------------------------------------------------ exports: COM entry points */
+
+static HRESULT WINAPI tt_Direct3DRMCreate(void **out)
+{
+    if (!probe_out_ptr(out)) return E_INVALIDARG;
+    auto *rm = new Direct3DRM();
+    *out = &rm->i1;
+    return S_OK;
+}
+
+static HRESULT WINAPI tt_DllCanUnloadNow(void)
+{
+    return (g_dll_objects.load(std::memory_order_acquire) == 0 &&
+            g_server_locks.load(std::memory_order_acquire) == 0) ? S_OK : S_FALSE;
+}
+
+static HRESULT WINAPI tt_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    if (!probe_out_ptr(ppv)) return E_INVALIDARG;
+    *ppv = nullptr;
+    if (!probe_read_guid(rclsid) || !probe_read_guid(riid)) return E_INVALIDARG;
+    if (guid_eq(*rclsid, CLSID_CDirect3DRM_)) return g_cf.QueryInterface(*riid, ppv);
+    return CLASS_E_CLASSNOTAVAILABLE_;
+}
+
+TT_EXPORTS("d3drm", d3drm,
+    TT_X(D3DRMColorGetAlpha),
+    TT_X(D3DRMColorGetBlue),
+    TT_X(D3DRMColorGetGreen),
+    TT_X(D3DRMColorGetRed),
+    TT_X(D3DRMCreateColorRGB),
+    TT_X(D3DRMCreateColorRGBA),
+    TT_X(D3DRMMatrixFromQuaternion),
+    TT_X(D3DRMQuaternionFromRotation),
+    TT_X(D3DRMQuaternionMultiply),
+    TT_X(D3DRMQuaternionSlerp),
+    TT_X(D3DRMVectorAdd),
+    TT_X(D3DRMVectorCrossProduct),
+    TT_X(D3DRMVectorDotProduct),
+    TT_X(D3DRMVectorModulus),
+    TT_X(D3DRMVectorNormalize),
+    TT_X(D3DRMVectorRandom),
+    TT_X(D3DRMVectorReflect),
+    TT_X(D3DRMVectorRotate),
+    TT_X(D3DRMVectorScale),
+    TT_X(D3DRMVectorSubtract),
+    TT_X(Direct3DRMCreate),
+    TT_X(DllCanUnloadNow),
+    TT_X(DllGetClassObject))

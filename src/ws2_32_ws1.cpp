@@ -1077,12 +1077,46 @@ static int enum_protocols(const int *protos, void *buf, DWORD *len, bool wide)
 static WINAPI int tt_EnumProtocolsA(int *protos, void *buf, DWORD *len) { return enum_protocols(protos, buf, len, false); }
 static WINAPI int tt_EnumProtocolsW(int *protos, void *buf, DWORD *len) { return enum_protocols(protos, buf, len, true); }
 
-/* mswsock's service side: the Winsock Direct (SAN) path service that svchost hosts, and the NT4-upgrade
- * migration of the Winsock configuration. No SAN provider is installed and the catalogue is built in,
- * so there is nothing to migrate, start or stop; ServiceMain returns at once, as a service DLL does
- * when its service is not configured. */
-static WINAPI DWORD tt_MigrateWinsockConfiguration(DWORD a, DWORD b, DWORD c) { (void)a; (void)b; (void)c; return 0; }
-static WINAPI void tt_ServiceMain(DWORD argc, WCHAR **argv) { (void)argc; (void)argv; }
+/* mswsock's service side: Winsock configuration migration and the Winsock Direct (SAN) svchost ServiceMain. */
+static WINAPI DWORD tt_MigrateWinsockConfiguration(DWORD *context, DWORD reserved1, DWORD reserved2)
+{
+    if (context) {
+        if (!tt_mem_writable(context, sizeof *context)) return ERROR_INVALID_PARAMETER;
+        *context = 0;
+    } else if (reserved1 != 0 || reserved2 != 0) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    return 0;
+}
+static WINAPI DWORD mswsock_svc_ctrl(DWORD ctrl, DWORD, void *, void *)
+{
+    return (ctrl == 1 /* SERVICE_CONTROL_STOP */ || ctrl == 4 /* SERVICE_CONTROL_INTERROGATE */ || ctrl == 5 /* SERVICE_CONTROL_SHUTDOWN */) ? 0 : 120 /* ERROR_CALL_NOT_IMPLEMENTED */;
+}
+static WINAPI void tt_ServiceMain(DWORD argc, WCHAR **argv)
+{
+    static const char16_t def_name[] = u"WsdService";
+    const WCHAR *svc_name = (const WCHAR *)def_name;
+    if (argc > 0) {
+        if (!argv || !tt_mem_readable(argv, sizeof(WCHAR *))) return;
+        const WCHAR *a0 = argv[0];
+        size_t n = 0;
+        if (!a0 || !tt_safe_wcsnlen(a0, 256, &n) || n >= 256) return;
+        svc_name = a0;
+    }
+    using reg_ctrl_t = void *(WINAPI *)(const WCHAR *, DWORD (WINAPI *)(DWORD, DWORD, void *, void *), void *);
+    using set_stat_t = BOOL (WINAPI *)(void *, const DWORD *);
+    auto reg_ctrl = (reg_ctrl_t)tt_builtin_lookup("advapi32", "RegisterServiceCtrlHandlerExW");
+    auto set_stat = (set_stat_t)tt_builtin_lookup("advapi32", "SetServiceStatus");
+    if (!reg_ctrl || !set_stat) return;
+    void *h = reg_ctrl(svc_name, mswsock_svc_ctrl, nullptr);
+    if (!h) return;
+    DWORD st[7] = { 0x20 /* SERVICE_WIN32_SHARE_PROCESS */, 2 /* SERVICE_START_PENDING */, 0, 0, 0, 1, 1000 };
+    set_stat(h, st);
+    st[1] = 4 /* SERVICE_RUNNING */; st[2] = 1 /* SERVICE_ACCEPT_STOP */; st[5] = 0; st[6] = 0;
+    set_stat(h, st);
+    st[1] = 1 /* SERVICE_STOPPED */; st[2] = 0;
+    set_stat(h, st);
+}
 static WINAPI int tt_StartWsdpService(void) { return 0; }
 static WINAPI void tt_StopWsdpService(void) {}
 static void *svchost_globals;   /* SVCHOST_GLOBAL_DATA, kept for the service */

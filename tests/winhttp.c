@@ -1432,6 +1432,162 @@ static void websocket_dll_tests(void)
     FreeLibrary(mod);
 }
 
+static HANDLE g_proxy_ev;
+static DWORD_PTR g_proxy_ctx_got;
+static void CALLBACK proxy_res_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID info, DWORD len)
+{
+    (void)h; (void)info; (void)len;
+    if (status == WINHTTP_CALLBACK_STATUS_GETPROXYFORURL_COMPLETE) {
+        g_proxy_ctx_got = ctx;
+        if (g_proxy_ev) SetEvent(g_proxy_ev);
+    }
+}
+
+static void test_topic_432_winhttp_proxy_and_tls13(void)
+{
+    typedef DWORD (WINAPI *fn_get_ver)(HINTERNET, DWORD *);
+    typedef DWORD (WINAPI *fn_read_ps)(HINTERNET, PCWSTR, BOOL, BOOL, DWORD *, BOOL *, WINHTTP_PROXY_SETTINGS *);
+    typedef DWORD (WINAPI *fn_write_ps)(HINTERNET, BOOL, WINHTTP_PROXY_SETTINGS *);
+    typedef void  (WINAPI *fn_free_ps)(WINHTTP_PROXY_SETTINGS *);
+    typedef DWORD (WINAPI *fn_get_ex2)(HINTERNET, PCWSTR, WINHTTP_AUTOPROXY_OPTIONS *, DWORD, BYTE *, DWORD_PTR);
+    typedef DWORD (WINAPI *fn_get_res_ex)(HINTERNET, WINHTTP_PROXY_RESULT_EX *);
+    typedef void  (WINAPI *fn_free_res_ex)(WINHTTP_PROXY_RESULT_EX *);
+
+    HMODULE hwh = GetModuleHandleA("winhttp.dll");
+    fn_get_ver pGetVer = (fn_get_ver)GetProcAddress(hwh, "WinHttpGetProxySettingsVersion");
+    fn_read_ps pReadPS = (fn_read_ps)GetProcAddress(hwh, "WinHttpReadProxySettings");
+    fn_write_ps pWritePS = (fn_write_ps)GetProcAddress(hwh, "WinHttpWriteProxySettings");
+    fn_free_ps pFreePS = (fn_free_ps)GetProcAddress(hwh, "WinHttpFreeProxySettings");
+    fn_get_ex2 pGetEx2 = (fn_get_ex2)GetProcAddress(hwh, "WinHttpGetProxyForUrlEx2");
+    fn_get_res_ex pGetResEx = (fn_get_res_ex)GetProcAddress(hwh, "WinHttpGetProxyResultEx");
+    fn_free_res_ex pFreeResEx = (fn_free_res_ex)GetProcAddress(hwh, "WinHttpFreeProxyResultEx");
+    CHECK(pGetVer && pReadPS && pWritePS && pFreePS && pGetEx2 && pGetResEx && pFreeResEx, "all 7 winhttp proxy exports present");
+    if (!pGetVer || !pFreeResEx) return;
+
+    HINTERNET s = WinHttpOpen(L"TitaniaProxy432/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, WINHTTP_FLAG_ASYNC);
+    CHECK(s != NULL, "432 open async session");
+
+    /* TLS 1.3 option parity */
+    DWORD proto = 0, plen = sizeof proto;
+    CHECK(WinHttpQueryOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &proto, &plen) && (proto & WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3), "default includes TLS 1.3");
+    DWORD tls13 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+    CHECK(WinHttpSetOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &tls13, sizeof tls13), "set TLS 1.2|1.3");
+    proto = 0; plen = sizeof proto;
+    CHECK(WinHttpQueryOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &proto, &plen) && proto == tls13, "query TLS 1.2|1.3");
+    DWORD all_tls = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_1 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+    CHECK(WinHttpSetOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &all_tls, sizeof all_tls), "set TLS 1.0..1.3");
+    DWORD bad_proto = 0x40000u;
+    SetLastError(0);
+    CHECK(!WinHttpSetOption(s, WINHTTP_OPTION_SECURE_PROTOCOLS, &bad_proto, sizeof bad_proto) && GetLastError() == ERROR_INVALID_PARAMETER, "reject invalid secure proto");
+
+    /* ProxySettingsVersion / Read / Write / Free */
+    DWORD v0 = 0, v1 = 0, v2 = 0;
+    CHECK(pGetVer(NULL, &v0) == ERROR_INVALID_HANDLE, "ver NULL handle");
+    CHECK(pGetVer(s, NULL) == ERROR_INVALID_PARAMETER, "ver NULL out");
+    CHECK(pGetVer(s, &v0) == ERROR_SUCCESS && v0 >= 1, "ver initial");
+
+    WINHTTP_PROXY_SETTINGS ps;
+    memset(&ps, 0, sizeof ps);
+    ps.dwStructSize = sizeof ps;
+    ps.dwFlags = 1 /* PROXY_TYPE_DIRECT */ | 2 /* PROXY_TYPE_PROXY */;
+    ps.dwCurrentSettingsVersion = v0;
+    ps.pwszConnectionName = (PWSTR)L"TestConn432";
+    ps.pwszProxy = (PWSTR)L"http=127.0.0.1:8888;https=127.0.0.1:8889";
+    ps.pwszProxyBypass = (PWSTR)L"localhost;*.local";
+    CHECK(pWritePS(s, FALSE, &ps) == ERROR_SUCCESS, "write named proxy settings");
+    CHECK(pGetVer(s, &v1) == ERROR_SUCCESS && v1 > v0, "version incremented");
+
+    ps.dwCurrentSettingsVersion = v0;
+    CHECK(pWritePS(s, FALSE, &ps) != ERROR_SUCCESS, "stale version rejected");
+    CHECK(pWritePS(s, TRUE, &ps) == ERROR_SUCCESS, "force write succeeds");
+    CHECK(pGetVer(s, &v2) == ERROR_SUCCESS && v2 > v1, "version bumped again");
+
+    WINHTTP_PROXY_SETTINGS rps;
+    memset(&rps, 0, sizeof rps);
+    DWORD rv = 0; BOOL def_ret = TRUE;
+    CHECK(pReadPS(s, L"TestConn432", FALSE, FALSE, &rv, &def_ret, &rps) == ERROR_SUCCESS &&
+          rv == v2 && !def_ret && rps.dwStructSize == sizeof rps &&
+          rps.pwszProxy && wcscmp(rps.pwszProxy, L"http=127.0.0.1:8888;https=127.0.0.1:8889") == 0 &&
+          rps.pwszProxyBypass && wcscmp(rps.pwszProxyBypass, L"localhost;*.local") == 0, "read named proxy settings");
+    pFreePS(&rps);
+    CHECK(!rps.pwszProxy && !rps.pwszConnectionName && !rps.dwStructSize, "free proxy settings zeroes struct");
+    pFreePS(NULL);
+
+    CHECK(pReadPS(s, L"TestConn432", TRUE, TRUE, &rv, &def_ret, &rps) == ERROR_SUCCESS &&
+          def_ret && (rps.dwFlags & 8u /* PROXY_TYPE_AUTO_DETECT */), "read defaults + autodiscover");
+    pFreePS(&rps);
+
+    /* WinHttpGetProxyForUrlEx2 + WinHttpGetProxyResultEx + WinHttpFreeProxyResultEx */
+    HINTERNET s2 = WinHttpOpen(L"TitaniaProxy432/2.0", WINHTTP_ACCESS_TYPE_NAMED_PROXY, L"http=127.0.0.1:8080", L"bypass.test", WINHTTP_FLAG_ASYNC);
+    CHECK(s2 != NULL, "open named-proxy session");
+    WinHttpSetStatusCallback(s2, proxy_res_cb, WINHTTP_CALLBACK_FLAG_ALL_NOTIFICATIONS, 0);
+    HINTERNET res = NULL;
+    CHECK(WinHttpCreateProxyResolver(s2, &res) == ERROR_SUCCESS && res, "create resolver");
+    WINHTTP_PROXY_RESULT_EX prex;
+    memset(&prex, 0, sizeof prex);
+    CHECK(pGetResEx(res, &prex) == ERROR_WINHTTP_INCORRECT_HANDLE_STATE, "ResultEx before resolve");
+
+    g_proxy_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_proxy_ctx_got = 0;
+    WINHTTP_AUTOPROXY_OPTIONS opts;
+    memset(&opts, 0, sizeof opts);
+    opts.dwFlags = WINHTTP_AUTOPROXY_AUTO_DETECT;
+    opts.dwAutoDetectFlags = WINHTTP_AUTO_DETECT_TYPE_DHCP | WINHTTP_AUTO_DETECT_TYPE_DNS_A;
+    CHECK(pGetEx2(res, L"http://example.org/path", &opts, 0, NULL, (DWORD_PTR)0x4321) == ERROR_IO_PENDING, "GetProxyForUrlEx2 pending");
+    CHECK(WaitForSingleObject(g_proxy_ev, 5000) == WAIT_OBJECT_0 && g_proxy_ctx_got == (DWORD_PTR)0x4321, "GetProxyForUrlEx2 callback fired");
+    CHECK(pGetResEx(res, &prex) == ERROR_SUCCESS && prex.cEntries == 1 && prex.pEntries &&
+          prex.pEntries[0].fProxy && prex.pEntries[0].ProxyPort == 8080 &&
+          prex.pEntries[0].pwszProxy && wcscmp(prex.pEntries[0].pwszProxy, L"127.0.0.1") == 0, "GetProxyResultEx returned 127.0.0.1:8080");
+    pFreeResEx(&prex);
+    CHECK(!prex.cEntries && !prex.pEntries && !prex.hProxyDetectionHandle, "FreeProxyResultEx");
+    pFreeResEx(NULL);
+
+    ResetEvent(g_proxy_ev);
+    g_proxy_ctx_got = 0;
+    CHECK(pGetEx2(res, L"http://bypass.test/x", &opts, 0, NULL, (DWORD_PTR)0x4322) == ERROR_IO_PENDING, "GetProxyForUrlEx2 bypass pending");
+    CHECK(WaitForSingleObject(g_proxy_ev, 5000) == WAIT_OBJECT_0 && g_proxy_ctx_got == (DWORD_PTR)0x4322, "bypass callback");
+    WINHTTP_PROXY_RESULT pr = { 0 };
+    CHECK(WinHttpGetProxyResult(res, &pr) == ERROR_SUCCESS && pr.cEntries == 1 && pr.pEntries &&
+          !pr.pEntries[0].fProxy && pr.pEntries[0].fBypass, "GetProxyResult bypassed");
+    WinHttpFreeProxyResult(&pr);
+
+    /* M7 regression: WINHTTP_ACCESS_TYPE_NO_PROXY session stays direct even if default proxy settings exist */
+    {
+        WINHTTP_PROXY_SETTINGS dps;
+        memset(&dps, 0, sizeof dps);
+        dps.dwStructSize = sizeof dps;
+        dps.dwFlags = 2 /* PROXY_TYPE_PROXY */;
+        dps.pwszProxy = (PWSTR)L"127.0.0.1:9999";
+        CHECK(pWritePS(s, TRUE, &dps) == ERROR_SUCCESS, "write default proxy for M7 check");
+
+        WinHttpSetStatusCallback(s, proxy_res_cb, WINHTTP_CALLBACK_FLAG_ALL_NOTIFICATIONS, 0);
+        HINTERNET res_np = NULL;
+        CHECK(WinHttpCreateProxyResolver(s, &res_np) == ERROR_SUCCESS && res_np, "create NO_PROXY resolver");
+        if (res_np) {
+            ResetEvent(g_proxy_ev);
+            g_proxy_ctx_got = 0;
+            CHECK(pGetEx2(res_np, L"http://example.org/direct", &opts, 0, NULL, (DWORD_PTR)0x4323) == ERROR_IO_PENDING, "NO_PROXY GetProxyForUrlEx2 pending");
+            CHECK(WaitForSingleObject(g_proxy_ev, 5000) == WAIT_OBJECT_0 && g_proxy_ctx_got == (DWORD_PTR)0x4323, "NO_PROXY callback");
+            WINHTTP_PROXY_RESULT_EX np_res;
+            memset(&np_res, 0, sizeof np_res);
+            CHECK(pGetResEx(res_np, &np_res) == ERROR_SUCCESS && np_res.cEntries == 1 && np_res.pEntries &&
+                  !np_res.pEntries[0].fProxy, "NO_PROXY session must resolve direct (fProxy=0)");
+            pFreeResEx(&np_res);
+            WinHttpCloseHandle(res_np);
+        }
+
+        /* Restore clean default direct settings */
+        dps.dwFlags = 1 /* PROXY_TYPE_DIRECT */;
+        dps.pwszProxy = NULL;
+        CHECK(pWritePS(s, TRUE, &dps) == ERROR_SUCCESS, "restore default direct settings");
+    }
+
+    CloseHandle(g_proxy_ev); g_proxy_ev = NULL;
+    WinHttpCloseHandle(res);
+    WinHttpCloseHandle(s2);
+    WinHttpCloseHandle(s);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) { printf("usage: winhttp PORT\n"); return 2; }
@@ -1666,6 +1822,7 @@ int main(int argc, char **argv)
             WinHttpCloseHandle(s);
         }
     } else printf("winhttp: no TLS server, TLS option tests skipped\n");
+    test_topic_432_winhttp_proxy_and_tls13();
     if (!fails) printf("WINHTTP OK\n");
     return fails != 0;
 }

@@ -792,9 +792,20 @@ static WINAPI DWORD tt_GdiSetBatchLimit(DWORD n)
     if (gdi_batch_limit == 1) tt_GdiFlush();
     return prev;
 }
-/* GdiInitializeLanguagePack: Windows loads LPK (complex-script layout) here; Chromium calls it before its sandbox
- * lockdown. Titania's text layout is always present: success (non-zero), any argument */
-static WINAPI DWORD tt_GdiInitializeLanguagePack(DWORD arg) { (void)arg; return TRUE; }
+/* GdiInitializeLanguagePack: Windows loads LPK (complex-script layout) once per process here; Chromium calls
+ * it with 0 before sandbox lockdown. Track initialization state atomically and validate reserved flags. */
+static DWORD gdi_lpk_state = 0;
+static WINAPI DWORD tt_GdiInitializeLanguagePack(DWORD flags)
+{
+    if (flags & ~0xFFu) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    DWORD expected = 0;
+    DWORD desired = 1u | (flags << 1);
+    __atomic_compare_exchange_n(&gdi_lpk_state, &expected, desired, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    return (__atomic_load_n(&gdi_lpk_state, __ATOMIC_ACQUIRE) & 1u) ? TRUE : FALSE;
+}
 
 TT_EXPORTS("gdi32", gdi32_core_region, TT_X(CreateRectRgn), TT_X(CreateRectRgnIndirect), TT_X(CreateEllipticRgn), TT_X(CreateEllipticRgnIndirect),
     TT_X(CreateRoundRectRgn), TT_X(CreatePolyPolygonRgn), TT_X(CreatePolygonRgn), TT_X(CombineRgn), TT_X(SetRectRgn), TT_X(OffsetRgn),

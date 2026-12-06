@@ -1225,6 +1225,14 @@ static DWORD access_togglekeys = 0x3E, access_stickykeys = 0x1FE;
 static DWORD access_mousekeys[6] = { 0x3E, 80, 3000, 0, 0, 0 };        /* dwFlags, iMaxSpeed, iTimeToMaxSpeed, iCtrlSpeed, reserved */
 static DWORD access_timeout[2] = { 2 /* ATF_ONOFFFEEDBACK */, 300000 };
 static DWORD access_highcontrast = 0x7E;                               /* HCF_AVAILABLE | hot key flags, not on */
+static BOOL access_beep = TRUE;                                        /* SPI_GETBEEP / SPI_SETBEEP */
+BOOL tt_user_get_beep(void)
+{
+    pthread_mutex_lock(&access_lock);
+    BOOL v = access_beep;
+    pthread_mutex_unlock(&access_lock);
+    return v;
+}
 static BOOL access_struct(UINT a, void *p)
 {
     struct slot { UINT get, set; DWORD *v; size_t n; };
@@ -1266,6 +1274,13 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
     UINT sz;
     if (!spi_check_size(a, b, p, ansi, &sz)) return FALSE;
     switch (a) {
+    case 0x01: /* SPI_GETBEEP */
+        if (!p || !tt_mem_writable(p, sizeof(BOOL))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        pthread_mutex_lock(&access_lock); *(BOOL *)p = access_beep; pthread_mutex_unlock(&access_lock);
+        return TRUE;
+    case 0x02: /* SPI_SETBEEP */
+        pthread_mutex_lock(&access_lock); access_beep = b ? TRUE : FALSE; pthread_mutex_unlock(&access_lock);
+        return TRUE;
     case 0x30: /* SPI_GETWORKAREA */ *(RECT *)p = monitor_rect(0); return TRUE;
     case 0x0A: /* SPI_GETKEYBOARDSPEED */ *(UINT *)p = 31; return TRUE;
     case 0x16: /* SPI_GETKEYBOARDDELAY */ *(UINT *)p = 1; return TRUE;
