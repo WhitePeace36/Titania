@@ -262,7 +262,11 @@ static const char *base_dll_name(const char *lname)
 }
 static bool is_base_dll(const char *lname) { return base_dll_name(lname) != nullptr; }
 static bool is_apiset_name(const char *lname) { return !strncmp(lname, "api-ms-win-", 11) || !strncmp(lname, "ext-ms-win-", 11); }
-static bool lname_has_ext(const char *lname) { size_t l = strlen(lname); return l > 4 && !strcmp(lname + l - 4, ".drv"); }
+static bool lname_has_ext(const char *lname)
+{
+    size_t l = strlen(lname);
+    return l > 4 && (!strcmp(lname + l - 4, ".drv") || !strcmp(lname + l - 4, ".acm") || !strcmp(lname + l - 4, ".ocx"));
+}
 #ifdef __x86_64__
 /* the DLLs whose Nt exports are system call stubs (syscall.cpp): TT_STUBS_*, -1 for the others */
 static int stub_set(const char *lname) { return !strcmp(lname, "ntdll") ? TT_STUBS_NTDLL : !strcmp(lname, "win32u") ? TT_STUBS_WIN32U : -1; }
@@ -1701,7 +1705,8 @@ int tt_builtin_image_view_fill(uint8_t *base, size_t size)
     size_t dl = dll ? strlen(dll) : 0;
     if (dl > 4 && dl - 4 < sizeof lname && !strcasecmp(dll + dl - 4, ".dll"))
         for (size_t i = 0; i < dl - 4; i++) lname[i] = (char)tolower((unsigned char)dll[i]);
-    else if (dl > 4 && dl < sizeof lname && !strcasecmp(dll + dl - 4, ".drv"))
+    else if (dl > 4 && dl < sizeof lname &&
+             (!strcasecmp(dll + dl - 4, ".drv") || !strcasecmp(dll + dl - 4, ".acm") || !strcasecmp(dll + dl - 4, ".ocx")))
         for (size_t i = 0; i < dl; i++) lname[i] = (char)tolower((unsigned char)dll[i]);
     if (!lname[0]) return 0;
     if (!strcmp(lname, "win32u")) tt_win32u_init();
@@ -1819,7 +1824,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
 {
     if (!strcmp(lname_noext, "win32u")) tt_win32u_init();
     tt_module *m = ((tt_module*)calloc(1, sizeof *m));
-    snprintf(m->name, sizeof m->name, "%s.dll", lname_noext);
+    snprintf(m->name, sizeof m->name, "%s%s", lname_noext, lname_has_ext(lname_noext) ? "" : ".dll");
     m->builtin = true;
     m->builtin_group = builtin_group(lname_noext);
     bool dir_slot = lazy_dir_count < (int)LAZY_DIR_MAX && strlen(lname_noext) < sizeof(lazy_dir::lname);

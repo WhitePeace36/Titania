@@ -233,3 +233,7 @@ src/webservices_xml.cpp ^(webservices|export_parity|builtin)\b
 src/webservices_channel.cpp ^(webservices|export_parity|builtin)\b
 src/webservices_internal.h ^(webservices|export_parity|builtin)\b
 tests/webservices.c     ^webservices\b
+src/mm_drivers.cpp      ^(p1_closure_434|msacm|winmm|midi|mci|export_parity|builtin)\b
+src/vfw_codecs.cpp      ^(p1_closure_434|wmvcore|export_parity|builtin)\b
+src/dplay.cpp           ^(p1_closure_434|export_parity|builtin)\b
+tests/p1_closure_434.c  ^p1_closure_434\b

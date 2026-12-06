@@ -1724,6 +1724,7 @@ run "wmi (wbemprox COM interfaces + async queries + refresher, wmiutils IWbemPat
 run "fusion (GetCachePath, ClearDownloadCache, InitializeFusion, CreateAssemblyNameObject/IAssemblyName, CreateAssemblyCache/IAssemblyCache, CreateAssemblyEnum/IAssemblyEnum, CreateInstallReferenceEnum, CreateApplicationContext)" "FUSION OK" env TITANIA_STRICT=1 ../titania fusion.exe
 run "netapi32 (netapi32.dll + netutils/wkscli + mpr.dll: NetApiBuffer, Wksta/Server/TOD/Disks/Shares/Uses/Users/Groups/LocalGroups/Schedule/WebDAV/NetBIOS/DC, WNet/Multinet)" "NETAPI32 OK" env TITANIA_STRICT=1 ../titania netapi32.exe
 run "msctf_scard (msctf.dll TSF COM/exports/InputScope, winscard.dll PC/SC DB/PCI/GetStatusChange/Cancel/Cache, avicap32.dll VFW capture window/V4L2)" "MSCTF_SCARD OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania msctf_scard.exe
+run "p1_closure_434 (p1-2 audio drivers/ACM/MCI/midimap/msacm32.drv/dmusic32, p1-4 VFW codecs/MCI/wmvcore/avicap32, p1-5 DirectPlay/DirectPlay8/NATHelp/Voice/dpwsockx)" "P1_CLOSURE_434 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_AUDIO=null TITANIA_STRICT=1 ../titania p1_closure_434.exe
 par_group msi
 #@ wixl
 if want wixl; then

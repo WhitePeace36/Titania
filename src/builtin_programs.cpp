@@ -87,6 +87,9 @@ const char *const image_dlls[] = {
     "mfmediaengine", "mfplay", "mfsrcsnk", "rtworkq", "winspool.drv", "dwrite", "d2d1", "dcomp", "windowscodecs", "uiautomationcore", "ninput", "oleacc", "coremessaging", "twinapi.appcore", "setupapi",
     "advpack", "sfc", "newdev", "dbghelp", "imagehlp", "wer", "msi", "cabinet", "rstrtmgr", "riched20", "riched32", "msftedit", "opengl32", "glu32", "d3d10",
     "d3d10_1", "d3drm", "winmm", "mmdevapi", "audioses", "avrt", "ksuser", "httpapi", "msacm32", "dsound", "quartz", "qedit", "msdmo", "msvfw32", "avifil32", "avicap32", "hid", "winusb",
+    "dmusic32", "midimap", "msacm32.drv", "imaadp32.acm", "msadp32.acm", "msg711.acm", "msgsm32.acm", "l3codeca.acm",
+    "mcicda", "mciseq", "mciwave", "iccvid", "ir50_32", "iyuv_32", "msrle32", "msvidc32", "mciavi32", "mciqtz32",
+    "dplay", "dplayx", "dpnet", "dpnaddr", "dpnlobby", "dpnhpast", "dpnhupnp", "dpvoice", "dpwsockx",
     "xinput1_4", "xinput9_1_0", "gamingtcui", "ws2_32", "wsock32", "mswsock", "iphlpapi", "nsi", "icmp", "sensapi", "qwave", "winhttp", "wininet", "urlmon", "websocket", "jsproxy", "hhctrl.ocx",
     "rpcrt4", "xmllite", "msxml3", "msxml6", "activeds", "lz32", "icu", "icuuc", "icuin", "normaliz", "vulkan-1", "opencl",
 };

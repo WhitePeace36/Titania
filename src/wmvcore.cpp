@@ -2152,9 +2152,13 @@ static WINAPI HRESULT tt_WMCreateWriterNetworkSink(void **out) { if (!out) retur
 static WINAPI HRESULT tt_WMCreateWriterPushSink(void **out) { if (!out) return E_INVALIDARG; *out = nullptr; return E_NOTIMPL; }
 static WINAPI HRESULT tt_WMCreateBackupRestorer(tt::IUnknown *cb, void **out)
 {
-    if (!cb || !out) return E_INVALIDARG;
+    if (!cb || !out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
     *out = nullptr;
     return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_WMCreateBackupRestorerPrivate(tt::IUnknown *cb, void **out)
+{
+    return tt_WMCreateBackupRestorer(cb, out);
 }
 /* no DRM: nothing is protected */
 static WINAPI HRESULT tt_WMIsContentProtected(const WCHAR *path, BOOL *prot)
@@ -2200,5 +2204,5 @@ TT_EXPORTS("wmvcore", wmvcore,
     TT_X(WMCreateSyncReader), TT_X(WMCreateSyncReaderPriv), TT_X(WMCreateReader), TT_X(WMCreateReaderPriv),
     TT_X(WMCreateProfileManager), TT_X(WMCreateEditor), TT_X(WMCreateWriter), TT_X(WMCreateWriterPriv),
     TT_X(WMCreateIndexer), TT_X(WMCreateWriterFileSink), TT_X(WMCreateWriterNetworkSink), TT_X(WMCreateWriterPushSink),
-    TT_X(WMCreateBackupRestorer), TT_X(WMIsContentProtected), TT_X(WMCheckURLExtension), TT_X(WMCheckURLScheme),
+    TT_X(WMCreateBackupRestorer), TT_X(WMCreateBackupRestorerPrivate), TT_X(WMIsContentProtected), TT_X(WMCheckURLExtension), TT_X(WMCheckURLScheme),
     TT_X(WMIsAvailableOffline))

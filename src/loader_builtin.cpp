@@ -60,6 +60,13 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "opengl32", "user32" }, { "glu32", "user32" }, { "d3d10", "user32" }, { "d3d10_1", "user32" }, { "d3drm", "d3drm" },
     /* media and input */
     { "winmm", "user32" }, { "mmdevapi", "user32" }, { "audioses", "user32" }, { "avrt", "user32" }, { "ksuser", "user32" }, { "httpapi", "user32" }, { "msacm32", "user32" }, { "dsound", "user32" }, { "quartz", "user32" }, { "qedit", "user32" }, { "msdmo", "msdmo" }, { "msvfw32", "msvfw32" }, { "avifil32", "avifil32" }, { "avicap32", "avicap32" }, { "hid", "user32" }, { "winusb", "user32" }, { "xinput1_1", "user32" },
+    /* audio/video multimedia drivers (src/mm_drivers.cpp, src/vfw_codecs.cpp) */
+    { "dmusic32", "dmusic32" }, { "midimap", "midimap" }, { "msacm32.drv", "msacm32.drv" },
+    { "imaadp32.acm", "imaadp32.acm" }, { "msadp32.acm", "msadp32.acm" }, { "msg711.acm", "msg711.acm" },
+    { "msgsm32.acm", "msgsm32.acm" }, { "l3codeca.acm", "l3codeca.acm" },
+    { "mcicda", "mcicda" }, { "mciseq", "mciseq" }, { "mciwave", "mciwave" },
+    { "iccvid", "iccvid" }, { "ir50_32", "ir50_32" }, { "iyuv_32", "iyuv_32" },
+    { "msrle32", "msrle32" }, { "msvidc32", "msvidc32" }, { "mciavi32", "mciavi32" }, { "mciqtz32", "mciqtz32" },
     { "xinput1_2", "user32" }, { "xinput1_3", "user32" }, { "xinput1_4", "user32" }, { "xinput9_1_0", "user32" },
     { "gamingtcui", "gamingtcui" },
     /* network and web */
@@ -69,6 +76,10 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "wlanapi", "wlanapi" }, { "windows.networking", "windows.networking" },
     { "windows.networking.connectivity", "windows.networking.connectivity" }, { "windows.networking.hostname", "windows.networking.hostname" },
     { "hnetcfg", "hnetcfg" }, { "fwpuclnt", "fwpuclnt" }, { "websocket", "websocket" }, { "webservices", "webservices" },
+    /* DirectPlay (src/dplay.cpp) */
+    { "dplay", "dplay" }, { "dplayx", "dplayx" }, { "dpnet", "dpnet" }, { "dpnaddr", "dpnaddr" },
+    { "dpnlobby", "dpnlobby" }, { "dpnhpast", "dpnhpast" }, { "dpnhupnp", "dpnhupnp" },
+    { "dpvoice", "dpvoice" }, { "dpwsockx", "dpwsockx" },
     /* XML & WMI */
     { "xmllite", "user32" }, { "msxml3", "user32" }, { "msxml6", "user32" }, { "taskschd", "user32" },
     { "wbemprox", "user32" }, { "wmiutils", "user32" }, { "wbemdisp", "user32" },
