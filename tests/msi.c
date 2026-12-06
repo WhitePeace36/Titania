@@ -4428,14 +4428,37 @@ static void test_loadperf(void)
     MultiByteToWideChar(CP_ACP, 0, bad_bak, -1, bad_bak_w, MAX_PATH);
     CHECKR(pResW(bad_bak_w, NULL), ERROR_BAD_FORMAT);
 
-    /* InstallPerfDllA dry parse (LOADPERF_FLAGS_CREATE_MOF_ONLY=4) + real install + unload */
+    /* InstallPerfDllA dry parse (LOADPERF_FLAGS_CREATE_MOF_ONLY=4) + real install + /Q switch + unload */
     CHECKR(pInstA(NULL, ini_p, 4), ERROR_SUCCESS);
-    CHECKR(pInstA(NULL, ini_p, 0), ERROR_SUCCESS);
+    char qcmd[MAX_PATH + 32];
+    snprintf(qcmd, sizeof qcmd, "lodctr /Q \"%s\"", ini_p);
+    CHECKR(pLoadA(qcmd, TRUE), ERROR_SUCCESS);
     CHECKR(pUnloadW(L"unlodctr TitaniaPerfSvc420", TRUE), ERROR_SUCCESS);
 
-    /* UpdatePerfNameFilesA */
+    /* Round 2 regression (H2/M1): reject symbolfile path traversal and registry-key injection */
+    {
+        char trav_ini[MAX_PATH], bad_drv_ini[MAX_PATH], bad_lang_ini[MAX_PATH];
+        path(trav_ini, "lp_trav.ini");
+        path(bad_drv_ini, "lp_baddrv.ini");
+        path(bad_lang_ini, "lp_badlang.ini");
+        put_text(trav_ini,
+            "[info]\r\ndrivername=TravSvc420\r\nsymbolfile=..\\..\\..\\..\\etc\\passwd\r\n"
+            "[languages]\r\n009=English\r\n[text]\r\nOBJ_009_NAME=X\r\n");
+        put_text(bad_drv_ini,
+            "[info]\r\ndrivername=Bad\\InjectedKey\r\n[languages]\r\n009=English\r\n[text]\r\nOBJ_009_NAME=X\r\n");
+        put_text(bad_lang_ini,
+            "[info]\r\ndrivername=GoodSvc420\r\n[languages]\r\n009\\Evil=Bad\r\n[text]\r\nOBJ_009_NAME=X\r\n");
+        CHECKR(pInstA(NULL, trav_ini, 0), ERROR_BAD_FORMAT);
+        CHECKR(pInstA(NULL, bad_drv_ini, 0), ERROR_BAD_FORMAT);
+        CHECKR(pInstA(NULL, bad_lang_ini, 0), ERROR_BAD_FORMAT);
+        CHECKR(pTrustW(NULL, L"Bad\\Svc"), ERROR_INVALID_PARAMETER);
+        CHECKR(pUnloadW(L"unlodctr Bad\\Svc", TRUE), ERROR_INVALID_PARAMETER);
+    }
+
+    /* UpdatePerfNameFilesA: both files, optional NULL hlp_path (M1), and missing file */
     char lang_buf[16] = "009";
     CHECKR(pUpdA(ctr_p, hlp_p, lang_buf, 0), ERROR_SUCCESS);
+    CHECKR(pUpdA(ctr_p, NULL, lang_buf, 0), ERROR_SUCCESS);
     CHECKR(pUpdA("C:\\missing_ctr_420.dat", hlp_p, lang_buf, 0), ERROR_FILE_NOT_FOUND);
 
     FreeLibrary(h);
@@ -4493,8 +4516,13 @@ static void test_newdev(void)
     MultiByteToWideChar(CP_ACP, 0, inf_p, -1, inf_w, MAX_PATH);
 
     BOOL reboot = TRUE;
-    CHECK(!pDiInstA(NULL, NULL, 0, &reboot));
+    /* Empty path -> ERROR_INVALID_PARAMETER; optional NULL path searches driver store -> ERROR_NO_SUCH_DEVINST (L2) */
+    CHECK(!pDiInstA(NULL, "", 0, &reboot));
     CHECKR(GetLastError(), ERROR_INVALID_PARAMETER);
+    CHECK(reboot == FALSE);
+    reboot = TRUE;
+    CHECK(!pDiInstA(NULL, NULL, 0, &reboot));
+    CHECKR(GetLastError(), 0xE000020Bu /* ERROR_NO_SUCH_DEVINST */);
     CHECK(reboot == FALSE);
 
     CHECK(!pDiInstW(NULL, L"C:\\does_not_exist_420.inf", 0, &reboot));
@@ -4538,6 +4566,9 @@ static void test_newdev(void)
 
     devinfo.cbSize = sizeof devinfo;
     CHECK(!pDiInstDev(NULL, (HANDLE)0x1234, &devinfo, NULL, 1 /* DIIDFLAG_SHOWSEARCHUI */, &reboot));
+    CHECKR(GetLastError(), 0xE000020Bu);
+    /* DIIDFLAG_INSTALLCOPYINFDRIVERS (0x8) accepted (L1) */
+    CHECK(!pDiInstDev(NULL, (HANDLE)0x1234, &devinfo, NULL, 8, &reboot));
     CHECKR(GetLastError(), 0xE000020Bu);
 
     CHECK(!pDiRb((HANDLE)0x1234, &devinfo, NULL, 1 /* ROLLBACK_FLAG_NO_UI */, &reboot));
@@ -4619,6 +4650,50 @@ static void test_msi_p2_3_apis(const char *pkg)
         CHECKR(MsiRecordReadStream(r, 1, bbuf, &bl), 0);
         CHECK(bl == 13 && !memcmp(bbuf, "BIN\x01\x02PAYLOAD!", 13));
         MsiCloseHandle(r); MsiViewClose(v); MsiCloseHandle(v);
+    }
+
+    /* Round 2 regression (H1): s0/S0 LONGCHAR (Property.Value) IDT export+import round-trip */
+    {
+        CHECKR(sql(db1, "CREATE TABLE `Property` (`Property` CHAR(72) NOT NULL, `Value` LONGCHAR NOT NULL PRIMARY KEY `Property`)"), 0);
+        CHECKR(sql(db1, "INSERT INTO `Property` (`Property`, `Value`) VALUES ('Greeting', 'Hello from LONGCHAR s0')"), 0);
+        CHECKR(sql(db1, "CREATE TABLE `Notes` (`Id` CHAR(32) NOT NULL, `Body` LONGCHAR PRIMARY KEY `Id`)"), 0);
+        CHECKR(sql(db1, "INSERT INTO `Notes` (`Id`, `Body`) VALUES ('n1', 'Nullable LONGCHAR S0')"), 0);
+        CHECKR(MsiDatabaseExportW(db1, L"Property", idt_dir_w, L"Property.idt"), 0);
+        CHECKR(MsiDatabaseExportW(db1, L"Notes", idt_dir_w, L"Notes.idt"), 0);
+        CHECKR(MsiDatabaseImportW(db2, idt_dir_w, L"Property.idt"), 0);
+        CHECKR(MsiDatabaseImportW(db2, idt_dir_w, L"Notes.idt"), 0);
+        char out[128] = {};
+        CHECK(fetch_all(db2, "SELECT `Value` FROM `Property` WHERE `Property` = 'Greeting'", out, sizeof out) == 1);
+        CHECK(strstr(out, "Hello from LONGCHAR s0") != NULL);
+        CHECK(fetch_all(db2, "SELECT `Body` FROM `Notes` WHERE `Id` = 'n1'", out, sizeof out) == 1);
+        CHECK(strstr(out, "Nullable LONGCHAR S0") != NULL);
+    }
+
+    /* Round 2 regression (C1/L4): IDT path-traversal, virtual-table, duplicate-col & duplicate-PK rejection */
+    {
+        CHECKR(MsiDatabaseExportW(db1, L"Items", idt_dir_w, L"..\\escape.idt"), ERROR_FUNCTION_FAILED);
+        CHECKR(MsiDatabaseImportW(db2, idt_dir_w, L"..\\escape.idt"), ERROR_FUNCTION_FAILED);
+
+        char bad_idt[MAX_PATH];
+        snprintf(bad_idt, sizeof bad_idt, "%s\\bad_tname.idt", idt_dir);
+        put_text(bad_idt, "K\ts32\r\n..\\Evil\tK\r\na\r\n");
+        CHECKR(MsiDatabaseImportA(db2, idt_dir, "bad_tname.idt"), ERROR_FUNCTION_FAILED);
+
+        snprintf(bad_idt, sizeof bad_idt, "%s\\bad_virt.idt", idt_dir);
+        put_text(bad_idt, "Name\r\ns64\r\n_Tables\tName\r\nFoo\r\n");
+        CHECKR(MsiDatabaseImportA(db2, idt_dir, "bad_virt.idt"), ERROR_FUNCTION_FAILED);
+
+        snprintf(bad_idt, sizeof bad_idt, "%s\\bad_bin.idt", idt_dir);
+        put_text(bad_idt, "Name\tData\r\ns64\tv0\r\nBinEvil\tName\r\nk1\t..\\..\\..\\..\\etc\\passwd\r\n");
+        CHECKR(MsiDatabaseImportA(db2, idt_dir, "bad_bin.idt"), ERROR_FUNCTION_FAILED);
+
+        snprintf(bad_idt, sizeof bad_idt, "%s\\dup_col.idt", idt_dir);
+        put_text(bad_idt, "K\tK\r\ns32\ts32\r\nDupCol\tK\r\na\tb\r\n");
+        CHECKR(MsiDatabaseImportA(db2, idt_dir, "dup_col.idt"), ERROR_FUNCTION_FAILED);
+
+        snprintf(bad_idt, sizeof bad_idt, "%s\\dup_pk.idt", idt_dir);
+        put_text(bad_idt, "K\tV\r\ns32\ts32\r\nDupPk\tK\r\na\t1\r\na\t2\r\n");
+        CHECKR(MsiDatabaseImportA(db2, idt_dir, "dup_pk.idt"), ERROR_FUNCTION_FAILED);
     }
 
     /* 2. MsiDatabaseMergeW (clean merge + conflict table) */
@@ -4771,10 +4846,21 @@ static void test_msi_p2_3_apis(const char *pkg)
             CloseHandle(ev1);
             CloseHandle(ev2);
             MsiCloseHandle(htx);
+
+            /* Round 2 regression (H4): closing caller's owner event before MsiJoinTransaction stays safe */
+            htx = 0; ev1 = NULL; ev2 = NULL;
+            CHECKR(pBegW(L"Tx420Closed", 0, &htx, &ev1), 0);
+            CHECK(htx != 0 && ev1 != NULL);
+            CloseHandle(ev1);
+            CHECKR(pJoin(htx, 0, &ev2), 0);
+            CHECK(ev2 != NULL);
+            CHECKR(pEnd(1), 0);
+            CloseHandle(ev2);
+            MsiCloseHandle(htx);
         }
     }
 
-    /* 7. MsiGetFileSignatureInformationW/A */
+    /* 7. MsiGetFileSignatureInformationW/A (H3: MSI_INVALID_HASH_IS_FATAL & failure *pp_cert == NULL) */
     {
         typedef HRESULT (WINAPI *sig_w_t)(LPCWSTR, DWORD, const void **, LPBYTE, LPDWORD);
         typedef HRESULT (WINAPI *sig_a_t)(LPCSTR, DWORD, const void **, LPBYTE, LPDWORD);
@@ -4786,9 +4872,15 @@ static void test_msi_p2_3_apis(const char *pkg)
             CHECK(pSigW(NULL, 0, &cert, NULL, NULL) == (HRESULT)0x80070057u);
             CHECK(pSigW(L"C:\\no_such_signed_420.msi", 0, &cert, NULL, NULL) == (HRESULT)0x80070002u);
             CHECK(cert == NULL);
+            cert = (const void *)1;
             HRESULT hr = pSigA(pkg, 0, &cert, NULL, NULL);
             CHECK(hr == (HRESULT)0x800B0100u /* TRUST_E_NOSIGNATURE */);
             CHECK(cert == NULL);
+            cert = (const void *)1;
+            hr = pSigA(pkg, 1 /* MSI_INVALID_HASH_IS_FATAL */, &cert, NULL, NULL);
+            CHECK(hr == (HRESULT)0x800B0100u);
+            CHECK(cert == NULL);
+            CHECK(pSigA(pkg, 2 /* invalid flag */, &cert, NULL, NULL) == (HRESULT)0x80070057u);
         }
     }
 
@@ -4818,7 +4910,7 @@ static void test_msi_p2_3_apis(const char *pkg)
 
         /* Install product so registration/enum/usage/user-info APIs see live product */
         MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
-        CHECKR(MsiInstallProductA(pkg, "REGOWNER=Alice REGCOMPANY=TitaniaCorp"), 0);
+        CHECKR(MsiInstallProductA(pkg, "USERNAME=Alice COMPANYNAME=TitaniaCorp"), 0);
 
         char cbuf[39] = {};
         int found_comp = 0;
@@ -4866,6 +4958,16 @@ static void test_msi_p2_3_apis(const char *pkg)
         if (pGetCPathExA) {
             CHECK(pGetCPathExA(PRODUCT, COMP_MAIN, NULL, MSIINSTALLCONTEXT_ALL, cpath, &cplen) == INSTALLSTATE_LOCAL);
             CHECK(cpath[0] != '\0');
+            /* Round 2 (M2): buf != NULL && len == NULL -> INSTALLSTATE_INVALIDARG */
+            CHECK(pGetCPathExA(PRODUCT, COMP_MAIN, NULL, MSIINSTALLCONTEXT_ALL, cpath, NULL) == INSTALLSTATE_INVALIDARG);
+        }
+        if (pEnumCompExA) {
+            char sid_only[32] = {};
+            CHECKR(pEnumCompExA(NULL, MSIINSTALLCONTEXT_ALL, 0, cbuf, NULL, sid_only, NULL), ERROR_INVALID_PARAMETER);
+        }
+        if (pEnumCliExA) {
+            char sid_only[32] = {};
+            CHECKR(pEnumCliExA(COMP_MAIN, NULL, MSIINSTALLCONTEXT_ALL, 0, clbuf, NULL, sid_only, NULL), ERROR_INVALID_PARAMETER);
         }
 
         /* Feature usage tracking via MsiUseFeature + MsiGetFeatureUsage */
@@ -4880,6 +4982,15 @@ static void test_msi_p2_3_apis(const char *pkg)
         char ubuf[64] = {}, obuf[64] = {}, sbuf2[64] = {};
         DWORD ul = sizeof ubuf, ol = sizeof obuf, sl2 = sizeof sbuf2;
         CHECK(MsiGetUserInfoA(PRODUCT, ubuf, &ul, obuf, &ol, sbuf2, &sl2) == USERINFOSTATE_PRESENT);
+        CHECK(!strcmp(ubuf, "Alice") && !strcmp(obuf, "TitaniaCorp"));
+        CHECK(MsiGetUserInfoA(NULL, ubuf, &ul, NULL, NULL, NULL, NULL) == USERINFOSTATE_INVALIDARG);
+        /* Round 2 (M2): short-circuit avoidance — all len pointers updated on MOREDATA */
+        {
+            char tiny1[2] = {}, tiny2[2] = {};
+            DWORD l1 = sizeof tiny1, l2 = sizeof tiny2;
+            CHECK(MsiGetUserInfoA(PRODUCT, tiny1, &l1, tiny2, &l2, NULL, NULL) == USERINFOSTATE_MOREDATA);
+            CHECK(l1 == strlen("Alice") && l2 == strlen("TitaniaCorp"));
+        }
         CHECKR(MsiCollectUserInfoA(PRODUCT), 0);
 
         /* Provisioning / qualifiers / patch file list negative/positive checks */

@@ -92,14 +92,53 @@ bool ieq(const ustr &a, const ustr &b)
     for (size_t i = 0; i < a.size(); i++) if (up(a[i]) != up(b[i])) return false;
     return true;
 }
+bool probe_wstr(const WCHAR *s, ustr &out, size_t max_chars)
+{
+    out.clear();
+    if (!s) return false;
+    for (size_t i = 0; i < max_chars; i++) {
+        if (!tt_mem_readable(s + i, sizeof(WCHAR))) return false;
+        WCHAR c = s[i];
+        if (!c) return true;
+        out.push_back((char16_t)c);
+    }
+    return false;
+}
+bool probe_astr(const char *s, std::string &out, size_t max_chars)
+{
+    out.clear();
+    if (!s) return false;
+    for (size_t i = 0; i < max_chars; i++) {
+        if (!tt_mem_readable(s + i, 1)) return false;
+        char c = s[i];
+        if (!c) return true;
+        out.push_back(c);
+    }
+    return false;
+}
 UINT copy_out_w(const ustr &s, WCHAR *buf, DWORD *len)
 {
     if (!len) { if (buf) return ERROR_INVALID_PARAMETER; return ERROR_SUCCESS; }
+    if (!tt_mem_writable(len, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     DWORD n = (DWORD)s.size();
     UINT r = ERROR_SUCCESS;
     if (buf) {
-        if (*len > n) { memcpy(buf, s.c_str(), (n + 1) * 2); }
-        else { if (*len) { memcpy(buf, s.c_str(), (*len - 1) * 2); buf[*len - 1] = 0; } r = ERROR_MORE_DATA; }
+        DWORD cap = *len;
+        if (cap > n) {
+            size_t bytes = 0;
+            if (__builtin_mul_overflow((size_t)n + 1, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes))
+                return ERROR_INVALID_PARAMETER;
+            memcpy(buf, s.c_str(), bytes);
+        } else {
+            if (cap) {
+                size_t bytes = 0;
+                if (__builtin_mul_overflow((size_t)cap, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes))
+                    return ERROR_INVALID_PARAMETER;
+                memcpy(buf, s.c_str(), (size_t)(cap - 1) * sizeof(WCHAR));
+                buf[cap - 1] = 0;
+            }
+            r = ERROR_MORE_DATA;
+        }
     }
     *len = n;
     return r;
@@ -108,11 +147,22 @@ UINT copy_out_a(const ustr &s, char *buf, DWORD *len)
 {
     std::string a = u16_to_ansi(s);
     if (!len) { if (buf) return ERROR_INVALID_PARAMETER; return ERROR_SUCCESS; }
+    if (!tt_mem_writable(len, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     DWORD n = (DWORD)a.size();
     UINT r = ERROR_SUCCESS;
     if (buf) {
-        if (*len > n) memcpy(buf, a.c_str(), n + 1);
-        else { if (*len) { memcpy(buf, a.c_str(), *len - 1); buf[*len - 1] = 0; } r = ERROR_MORE_DATA; }
+        DWORD cap = *len;
+        if (cap > n) {
+            if (!tt_mem_writable(buf, (size_t)n + 1)) return ERROR_INVALID_PARAMETER;
+            memcpy(buf, a.c_str(), (size_t)n + 1);
+        } else {
+            if (cap) {
+                if (!tt_mem_writable(buf, (size_t)cap)) return ERROR_INVALID_PARAMETER;
+                memcpy(buf, a.c_str(), (size_t)(cap - 1));
+                buf[cap - 1] = 0;
+            }
+            r = ERROR_MORE_DATA;
+        }
     }
     *len = n;
     return r;

@@ -42,32 +42,6 @@ template <class T> Ptr<T> get_obj(DWORD h, ObjType t)
     return Ptr<T>(static_cast<T *>(handle_get(h, t)));
 }
 
-bool probe_wstr(const WCHAR *s, ustr &out, size_t max_chars = 32768)
-{
-    out.clear();
-    if (!s) return false;
-    for (size_t i = 0; i < max_chars; i++) {
-        if (!tt_mem_readable(s + i, sizeof(WCHAR))) return false;
-        WCHAR c = s[i];
-        if (!c) return true;
-        out.push_back((char16_t)c);
-    }
-    return false;
-}
-
-bool probe_astr(const char *s, std::string &out, size_t max_chars = 32768)
-{
-    out.clear();
-    if (!s) return false;
-    for (size_t i = 0; i < max_chars; i++) {
-        if (!tt_mem_readable(s + i, 1)) return false;
-        char c = s[i];
-        if (!c) return true;
-        out.push_back(c);
-    }
-    return false;
-}
-
 bool read_unix_file_safe(const std::string &path, std::vector<uint8_t> &out, size_t max_bytes)
 {
     out.clear();
@@ -103,12 +77,31 @@ ustr join_win_path(const ustr &folder, const ustr &file)
     return out;
 }
 
-void ensure_dir_unix(const std::string &dir)
+bool is_safe_filename_component(const ustr &s)
 {
-    if (dir.empty()) return;
+    if (s.empty() || s.size() > 255 || s == u"." || s == u"..") return false;
+    for (char16_t c : s) {
+        if (c == 0 || c == u'/' || c == u'\\' || c == u':') return false;
+    }
+    return true;
+}
+
+bool is_safe_table_name(const ustr &s)
+{
+    if (!is_safe_filename_component(s)) return false;
+    if (s == u"_Tables" || s == u"_Columns" || s == u"_Streams" ||
+        s == u"_StringPool" || s == u"_StringData" || s == u"_SummaryInformation")
+        return false;
+    return true;
+}
+
+bool ensure_dir_unix(const std::string &dir)
+{
+    if (dir.empty()) return false;
     struct stat st;
-    if (lstat(dir.c_str(), &st) == 0) return;
-    mkdir(dir.c_str(), 0755);
+    if (lstat(dir.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
+    if (mkdir(dir.c_str(), 0755) == 0) return true;
+    return errno == EEXIST && lstat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 /* Lock two Database objects in canonical pointer order to prevent ABBA deadlocks. */
@@ -177,31 +170,6 @@ std::vector<std::string> split_tabs(const std::string &line)
     return out;
 }
 
-bool parse_idt_type(const std::string &spec, int &out_type)
-{
-    if (spec.size() < 2) return false;
-    char ch = spec[0];
-    char *end = nullptr;
-    unsigned long w = strtoul(spec.c_str() + 1, &end, 10);
-    if (!end || *end != '\0' || w > 255) return false;
-    int t = T_VALID;
-    switch (ch) {
-    case 'S': t |= T_NULLABLE; /* fallthrough */
-    case 's': t |= T_STRING | (int)(w & 0xFF); break;
-    case 'G': t |= T_NULLABLE; /* fallthrough */
-    case 'g': t |= T_STRING | (int)(w & 0xFF); break;
-    case 'L': t |= T_NULLABLE; /* fallthrough */
-    case 'l': t |= T_STRING | T_LOCALIZABLE | (int)(w & 0xFF); break;
-    case 'I': case 'J': t |= T_NULLABLE; /* fallthrough */
-    case 'i': case 'j': t |= (w <= 2 ? 2 : 4); break;
-    case 'V': case 'O': t |= T_NULLABLE; /* fallthrough */
-    case 'v': case 'o': t |= T_STRING; break;   /* binary: T_VALID | T_STRING (width 0) */
-    default: return false;
-    }
-    out_type = t;
-    return true;
-}
-
 bool is_all_digits(const std::string &s)
 {
     if (s.empty()) return false;
@@ -209,9 +177,46 @@ bool is_all_digits(const std::string &s)
     return true;
 }
 
+bool parse_idt_type(const std::string &spec, int &out_type)
+{
+    if (spec.size() < 2) return false;
+    char ch = spec[0];
+    std::string num = spec.substr(1);
+    if (!is_all_digits(num)) return false;
+    uint32_t w = 0;
+    for (unsigned char c : num) {
+        uint32_t d = (uint32_t)(c - '0');
+        if (w > (255u - d) / 10u) return false;
+        w = w * 10u + d;
+    }
+    int t = T_VALID;
+    switch (ch) {
+    case 'S': t |= T_NULLABLE; /* fallthrough */
+    case 's': t |= T_SHORT | T_STRING | (int)(w & 0xFF); break;
+    case 'G': t |= T_NULLABLE; /* fallthrough */
+    case 'g': t |= T_SHORT | T_STRING | (int)(w & 0xFF); break;
+    case 'L': t |= T_NULLABLE; /* fallthrough */
+    case 'l': t |= T_SHORT | T_STRING | T_LOCALIZABLE | (int)(w & 0xFF); break;
+    case 'I': case 'J': t |= T_NULLABLE; /* fallthrough */
+    case 'i': case 'j':
+        if (w != 2 && w != 4) return false;
+        t |= (w == 2 ? (T_SHORT | 2) : 4);
+        break;
+    case 'V': case 'O': t |= T_NULLABLE; /* fallthrough */
+    case 'v': case 'o':
+        if (w != 0) return false;
+        t |= T_STRING;   /* binary: (t & ~T_NULLABLE) == (T_VALID | T_STRING), no T_SHORT */
+        break;
+    default: return false;
+    }
+    out_type = t;
+    return true;
+}
+
 UINT db_export_impl(DWORD hdb, const ustr &table_name, const ustr &folder, const ustr &filename)
 {
     if (table_name.empty() || folder.empty() || filename.empty()) return ERROR_INVALID_PARAMETER;
+    if (!is_safe_table_name(table_name) || !is_safe_filename_component(filename)) return E_FUNCTION_FAILED;
     Ptr<Database> db = get_obj<Database>(hdb, O_DB);
     if (!db) return ERROR_INVALID_HANDLE;
 
@@ -282,8 +287,10 @@ UINT db_export_impl(DWORD hdb, const ustr &table_name, const ustr &folder, const
                         }
                     }
                     ustr ibd_name = key_part + u".ibd";
+                    if (!is_safe_filename_component(key_part) || !is_safe_filename_component(ibd_name))
+                        return E_FUNCTION_FAILED;
                     std::string sub_unix = unix_path(join_win_path(folder, table_name));
-                    ensure_dir_unix(sub_unix);
+                    if (!ensure_dir_unix(sub_unix)) return E_FUNCTION_FAILED;
                     std::string ibd_unix = unix_path(join_win_path(join_win_path(folder, table_name), ibd_name));
                     if (ibd_unix.empty() || !tt_write_file_atomic(ibd_unix.c_str(), blob->data.data(), blob->data.size(), 0644, false))
                         return E_FUNCTION_FAILED;
@@ -308,6 +315,7 @@ UINT db_export_impl(DWORD hdb, const ustr &table_name, const ustr &folder, const
 UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
 {
     if (folder.empty() || filename.empty()) return ERROR_INVALID_PARAMETER;
+    if (!is_safe_filename_component(filename)) return E_FUNCTION_FAILED;
     Ptr<Database> db = get_obj<Database>(hdb, O_DB);
     if (!db) return ERROR_INVALID_HANDLE;
 
@@ -351,7 +359,7 @@ UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
         tname_idx = 1;
     }
     ustr table_name = cp_decode(header_parts[tname_idx], cp);
-    if (table_name.empty()) return E_FUNCTION_FAILED;
+    if (!is_safe_table_name(table_name)) return E_FUNCTION_FAILED;
 
     std::set<ustr> key_names;
     for (size_t i = tname_idx + 1; i < header_parts.size(); i++) {
@@ -366,16 +374,19 @@ UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
 
     auto nt = std::make_unique<Table>();
     nt->name = table_name;
+    std::set<ustr> seen_cols;
     for (size_t i = 0; i < col_names.size(); i++) {
         Column c;
         c.name = cp_decode(col_names[i], cp);
-        if (c.name.empty() || !parse_idt_type(col_types[i], c.type)) return E_FUNCTION_FAILED;
+        if (c.name.empty() || !seen_cols.insert(c.name).second || !parse_idt_type(col_types[i], c.type))
+            return E_FUNCTION_FAILED;
         if (key_names.count(c.name)) c.type |= T_KEY;
         nt->cols.push_back(std::move(c));
     }
     if (nt->nkeys() == 0) return E_FUNCTION_FAILED;
 
     std::vector<std::pair<ustr, std::shared_ptr<Blob>>> pending_streams;
+    size_t total_stream_bytes = 0;
     for (size_t li = 3; li < lines.size(); li++) {
         if (lines[li].empty()) continue;
         auto fields = split_tabs(lines[li]);
@@ -391,12 +402,15 @@ UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
             }
             if (is_binary(type)) {
                 ustr fname = cp_decode(idt_unescape(fields[c]), cp);
+                if (!is_safe_filename_component(fname)) return E_FUNCTION_FAILED;
+                size_t budget = MAX_IDT_BYTES - total_stream_bytes;
                 std::vector<uint8_t> sbytes;
                 std::string p1 = unix_path(join_win_path(join_win_path(folder, table_name), fname));
                 std::string p2 = unix_path(join_win_path(folder, fname));
-                if (!read_unix_file_safe(p1, sbytes, MAX_IDT_BYTES) &&
-                    !read_unix_file_safe(p2, sbytes, MAX_IDT_BYTES))
+                if (!read_unix_file_safe(p1, sbytes, budget) &&
+                    !read_unix_file_safe(p2, sbytes, budget))
                     return E_FUNCTION_FAILED;
+                total_stream_bytes += sbytes.size();
                 auto b = std::make_shared<Blob>();
                 b->data = std::move(sbytes);
                 /* Store placeholder; stream name uses primary keys (resolved right after loop) */
@@ -411,6 +425,12 @@ UINT db_import_impl(DWORD hdb, const ustr &folder, const ustr &filename)
                 row->v[c] = Field::of(iv);
             }
         }
+        /* Reject duplicate primary keys in imported IDT */
+        std::vector<Field> row_keys;
+        for (size_t c = 0; c < nt->cols.size(); c++) {
+            if (nt->cols[c].type & T_KEY) row_keys.push_back(row->v[c]);
+        }
+        if (nt->find(row_keys) != nullptr) return E_FUNCTION_FAILED;
         /* Resolve binary stream names now that all primary key fields are populated */
         size_t sidx = pending_streams.size();
         for (size_t c = nt->cols.size(); c-- > 0;) {
@@ -919,6 +939,7 @@ struct Preview : Obj {
     ustr billboard;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     Preview() : Obj(O_PREVIEW) {}
+    ~Preview() override { pthread_mutex_destroy(&lock); }
 };
 
 UINT preview_dialog_impl(DWORD hprev, const ustr *dlg_name)
@@ -980,12 +1001,32 @@ UINT preview_billboard_impl(DWORD hprev, const ustr &ctrl, const ustr *bb)
 
 /* ------------------------------------------------------------------ Multi-package Transactions */
 
+HANDLE dup_event_handle(HANDLE ev)
+{
+    if (!ev) return nullptr;
+    typedef BOOL (WINAPI *dup_t)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD);
+    auto pDup = api<dup_t>("kernel32", "DuplicateHandle");
+    if (!pDup) return nullptr;
+    HANDLE me = (HANDLE)(intptr_t)-1;
+    HANDLE dup = nullptr;
+    if (!pDup(me, ev, me, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) return nullptr;
+    return dup;
+}
+
+void close_win_handle(HANDLE h)
+{
+    if (!h) return;
+    auto pClose = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    if (pClose) pClose(h);
+}
+
 struct Transaction : Obj {
     ustr name;
     DWORD attrs = 0;
-    HANDLE owner_event = nullptr;
+    HANDLE owner_event = nullptr; /* our own duplicated handle, independent of caller's handle */
     bool active = true;
     Transaction() : Obj(O_TRANSACTION) {}
+    ~Transaction() override { close_win_handle(owner_event); owner_event = nullptr; }
 };
 
 static pthread_mutex_t tx_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1006,11 +1047,16 @@ UINT begin_tx_impl(const ustr &name, DWORD attrs, DWORD *ph_tx, HANDLE *ph_event
     auto create_ev = api<cev_t>("kernel32", "CreateEventW");
     HANDLE ev = create_ev ? create_ev(nullptr, TRUE, FALSE, nullptr) : nullptr;
     if (!ev) return E_CREATE_FAILED;
+    HANDLE internal_ev = dup_event_handle(ev);
+    if (!internal_ev) {
+        close_win_handle(ev);
+        return E_CREATE_FAILED;
+    }
 
     Transaction *tx = new Transaction();
     tx->name = name;
     tx->attrs = attrs;
-    tx->owner_event = ev;
+    tx->owner_event = internal_ev;
     tx->active = true;
     tx->add_ref();
     active_tx = tx;
@@ -1150,6 +1196,22 @@ HRESULT get_file_sig_info_impl(const ustr &path, DWORD flags, const void **pp_ce
         return vr ? (HRESULT)vr : (HRESULT)0x800B0100u; /* TRUST_E_NOSIGNATURE */
     }
 
+    /* Handle TRUST_E_BAD_DIGEST (0x80096010) per MSI_INVALID_HASH_IS_FATAL (flag bit 1):
+     * - If flag is set: fatal error, free cert and keep *pp_cert == nullptr.
+     * - If flag is clear: non-fatal when retrieving cert/hash -> S_OK.
+     * For any other WinVerifyTrust failure HRESULT, do not hand out an owning cert alongside FAILED(hr). */
+    HRESULT out_hr = (HRESULT)vr;
+    if (vr == (LONG)0x80096010u /* TRUST_E_BAD_DIGEST */) {
+        if (flags & 1u) {
+            pFree(signer_cert);
+            return out_hr;
+        }
+        out_hr = 0; /* S_OK */
+    } else if (out_hr < 0) {
+        pFree(signer_cert);
+        return out_hr;
+    }
+
     if (hash_len && pProp) {
         DWORD need = 0;
         if (!pProp(signer_cert, 3 /* CERT_SHA1_HASH_PROP_ID */, nullptr, &need)) {
@@ -1175,7 +1237,7 @@ HRESULT get_file_sig_info_impl(const ustr &path, DWORD flags, const void **pp_ce
     }
 
     *pp_cert = signer_cert;
-    return (HRESULT)vr;
+    return out_hr;
 }
 
 } // namespace
@@ -1319,10 +1381,18 @@ static WINAPI UINT tt_MsiJoinTransaction(DWORD h_tx, DWORD attrs, HANDLE *ph_eve
     typedef HANDLE (WINAPI *cev_t)(void *, BOOL, BOOL, const WCHAR *);
     auto set_ev = api<sev_t>("kernel32", "SetEvent");
     auto create_ev = api<cev_t>("kernel32", "CreateEventW");
-    if (tx->owner_event && set_ev) set_ev(tx->owner_event);
     HANDLE nev = create_ev ? create_ev(nullptr, TRUE, FALSE, nullptr) : nullptr;
     if (!nev) return E_CREATE_FAILED;
-    tx->owner_event = nev;
+    HANDLE ndup = dup_event_handle(nev);
+    if (!ndup) {
+        close_win_handle(nev);
+        return E_CREATE_FAILED;
+    }
+    if (tx->owner_event) {
+        if (set_ev) set_ev(tx->owner_event);
+        close_win_handle(tx->owner_event);
+    }
+    tx->owner_event = ndup;
     *ph_event = nev;
     return ERROR_SUCCESS;
 }
@@ -1332,6 +1402,8 @@ static WINAPI UINT tt_MsiEndTransaction(DWORD state)
     tt::ScopedLock l(tx_lock);
     if (!active_tx) return E_INVALID_HANDLE_STATE;
     active_tx->active = false;
+    close_win_handle(active_tx->owner_event);
+    active_tx->owner_event = nullptr;
     Transaction *old = active_tx;
     active_tx = nullptr;
     old->release();

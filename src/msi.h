@@ -297,6 +297,9 @@ std::string cp_encode(const ustr &s, UINT cp);
 /* copy out with MSI buffer semantics (count in characters, without the terminator) */
 UINT copy_out_w(const ustr &s, WCHAR *buf, DWORD *len);
 UINT copy_out_a(const ustr &s, char *buf, DWORD *len);
+/* bounded NUL-terminated guest string probes */
+bool probe_wstr(const WCHAR *s, ustr &out, size_t max_chars = 32768);
+bool probe_astr(const char *s, std::string &out, size_t max_chars = 32768);
 
 template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
 

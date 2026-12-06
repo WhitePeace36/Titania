@@ -3544,22 +3544,28 @@ static WINAPI int tt_MsiProcessMessage(DWORD h, int type, DWORD hrec)
 }
 static WINAPI UINT tt_MsiGetFeatureCostW(DWORD h, const WCHAR *f, int tree, int state, int *cost)
 {
-    if (DWORD rh = remote_of(h, O_PACKAGE)) { if (!f || !cost) return ERROR_INVALID_PARAMETER; return r_feature_cost(rh, wz(f), tree, state, cost); }
+    ustr fw;
+    if (!probe_wstr(f, fw) || !cost || !tt_mem_writable(cost, sizeof(int))) return ERROR_INVALID_PARAMETER;
+    if (DWORD rh = remote_of(h, O_PACKAGE)) return r_feature_cost(rh, fw, tree, state, cost);
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
-    if (!f || !cost) return ERROR_INVALID_PARAMETER;
-    if (!p->features.count(wz(f))) return E_UNKNOWN_FEATURE;
+    tt::ScopedLock l(p->lock);
+    if (!p->features.count(fw)) return E_UNKNOWN_FEATURE;
     *cost = 0;
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiGetFeatureCostA(DWORD h, const char *f, int tree, int state, int *cost)
 {
-    if (!f || !tt_mem_readable(f, 1)) return ERROR_INVALID_PARAMETER;
-    ustr w = ansi_to_u16(f);
+    std::string fa;
+    if (!probe_astr(f, fa) || !cost || !tt_mem_writable(cost, sizeof(int))) return ERROR_INVALID_PARAMETER;
+    ustr w = ansi_to_u16(fa.c_str());
     return tt_MsiGetFeatureCostW(h, wc(w), tree, state, cost);
 }
 static WINAPI UINT tt_MsiEnumComponentCostsW(DWORD h, const WCHAR *c, DWORD idx, int state, WCHAR *drive, DWORD *len, int *cost, int *temp)
 {
+    if (c) { ustr cw; if (!probe_wstr(c, cw)) return ERROR_INVALID_PARAMETER; }
+    if ((cost && !tt_mem_writable(cost, sizeof(int))) || (temp && !tt_mem_writable(temp, sizeof(int))))
+        return ERROR_INVALID_PARAMETER;
     Ptr<Package> p = pkg(h);
     if (!p && !remote_of(h, O_PACKAGE)) return ERROR_INVALID_HANDLE;
     if (idx) return ERROR_NO_MORE_ITEMS;
@@ -3569,6 +3575,9 @@ static WINAPI UINT tt_MsiEnumComponentCostsW(DWORD h, const WCHAR *c, DWORD idx,
 }
 static WINAPI UINT tt_MsiEnumComponentCostsA(DWORD h, const char *c, DWORD idx, int state, char *drive, DWORD *len, int *cost, int *temp)
 {
+    if (c) { std::string ca; if (!probe_astr(c, ca)) return ERROR_INVALID_PARAMETER; }
+    if ((cost && !tt_mem_writable(cost, sizeof(int))) || (temp && !tt_mem_writable(temp, sizeof(int))))
+        return ERROR_INVALID_PARAMETER;
     Ptr<Package> p = pkg(h);
     if (!p && !remote_of(h, O_PACKAGE)) return ERROR_INVALID_HANDLE;
     if (idx) return ERROR_NO_MORE_ITEMS;
@@ -3580,13 +3589,14 @@ static WINAPI UINT tt_MsiGetFeatureInfoW(DWORD h, const WCHAR *f, DWORD *attrs, 
 {
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
-    if (!f || !tt_mem_readable(f, sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
+    ustr fw;
+    if (!probe_wstr(f, fw)) return ERROR_INVALID_PARAMETER;
     if (attrs && !tt_mem_writable(attrs, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     if ((title && !tlen) || (help && !hlen)) return ERROR_INVALID_PARAMETER;
     if (tlen && !tt_mem_writable(tlen, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     if (hlen && !tt_mem_writable(hlen, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock l(p->lock);
-    auto it = p->features.find(wz(f));
+    auto it = p->features.find(fw);
     if (it == p->features.end()) return E_UNKNOWN_FEATURE;
     if (attrs) *attrs = (DWORD)it->second.attrs;
     UINT rt = tlen ? copy_out_w(it->second.title, title, tlen) : ERROR_SUCCESS;
@@ -3597,13 +3607,14 @@ static WINAPI UINT tt_MsiGetFeatureInfoA(DWORD h, const char *f, DWORD *attrs, c
 {
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
-    if (!f || !tt_mem_readable(f, 1)) return ERROR_INVALID_PARAMETER;
+    std::string fa;
+    if (!probe_astr(f, fa)) return ERROR_INVALID_PARAMETER;
     if (attrs && !tt_mem_writable(attrs, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     if ((title && !tlen) || (help && !hlen)) return ERROR_INVALID_PARAMETER;
     if (tlen && !tt_mem_writable(tlen, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     if (hlen && !tt_mem_writable(hlen, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock l(p->lock);
-    auto it = p->features.find(ansi_to_u16(f));
+    auto it = p->features.find(ansi_to_u16(fa.c_str()));
     if (it == p->features.end()) return E_UNKNOWN_FEATURE;
     if (attrs) *attrs = (DWORD)it->second.attrs;
     UINT rt = tlen ? copy_out_a(it->second.title, title, tlen) : ERROR_SUCCESS;
@@ -3614,10 +3625,11 @@ static WINAPI UINT tt_MsiGetFeatureValidStatesW(DWORD h, const WCHAR *f, DWORD *
 {
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
-    if (!f || !tt_mem_readable(f, sizeof(WCHAR)) || !states || !tt_mem_writable(states, sizeof(DWORD)))
+    ustr fw;
+    if (!probe_wstr(f, fw) || !states || !tt_mem_writable(states, sizeof(DWORD)))
         return ERROR_INVALID_PARAMETER;
     tt::ScopedLock l(p->lock);
-    auto it = p->features.find(wz(f));
+    auto it = p->features.find(fw);
     if (it == p->features.end()) return E_UNKNOWN_FEATURE;
     int a = it->second.attrs;
     DWORD mask = (1u << IS_LOCAL) | (1u << IS_SOURCE);
@@ -3628,47 +3640,45 @@ static WINAPI UINT tt_MsiGetFeatureValidStatesW(DWORD h, const WCHAR *f, DWORD *
 }
 static WINAPI UINT tt_MsiGetFeatureValidStatesA(DWORD h, const char *f, DWORD *states)
 {
-    if (!f || !tt_mem_readable(f, 1)) return ERROR_INVALID_PARAMETER;
-    ustr w = ansi_to_u16(f);
+    std::string fa;
+    if (!probe_astr(f, fa)) return ERROR_INVALID_PARAMETER;
+    ustr w = ansi_to_u16(fa.c_str());
     return tt_MsiGetFeatureValidStatesW(h, wc(w), states);
+}
+static ustr read_product_property_val(Package *p, const ustr &name)
+{
+    ustr val = p->prop(name);
+    if (val.empty() && p->db) {
+        tt::ScopedLock dl(p->db->lock);
+        if (p->db->has_table(u"Property")) {
+            Ptr<Record> prm(new Record(1));
+            prm->f[1] = Field::of(name);
+            std::vector<Ptr<Record>> rows;
+            if (!p->db->run(u"SELECT `Value` FROM `Property` WHERE `Property` = ?", prm.get(), &rows) && !rows.empty())
+                val = rows[0]->str(1);
+        }
+    }
+    return val;
 }
 static WINAPI UINT tt_MsiGetProductPropertyW(DWORD h, const WCHAR *prop, WCHAR *buf, DWORD *len)
 {
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
-    if (!prop || !tt_mem_readable(prop, sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
-    if (buf && (!len || !tt_mem_writable(len, sizeof(DWORD)))) return ERROR_INVALID_PARAMETER;
+    ustr name;
+    if (!probe_wstr(prop, name) || name.empty()) return ERROR_INVALID_PARAMETER;
+    if (buf && !len) return ERROR_INVALID_PARAMETER;
     if (len && !tt_mem_writable(len, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
-    ustr name = wz(prop);
-    if (name.empty()) return ERROR_INVALID_PARAMETER;
-    ustr val = p->prop(name);
-    if (val.empty() && p->db && p->db->has_table(u"Property")) {
-        Ptr<Record> prm(new Record(1));
-        prm->f[1] = Field::of(name);
-        std::vector<Ptr<Record>> rows;
-        if (!p->db->run(u"SELECT `Value` FROM `Property` WHERE `Property` = ?", prm.get(), &rows) && !rows.empty())
-            val = rows[0]->str(1);
-    }
-    return copy_out_w(val, buf, len);
+    return copy_out_w(read_product_property_val(p.get(), name), buf, len);
 }
 static WINAPI UINT tt_MsiGetProductPropertyA(DWORD h, const char *prop, char *buf, DWORD *len)
 {
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
-    if (!prop || !tt_mem_readable(prop, 1)) return ERROR_INVALID_PARAMETER;
-    if (buf && (!len || !tt_mem_writable(len, sizeof(DWORD)))) return ERROR_INVALID_PARAMETER;
+    std::string pa;
+    if (!probe_astr(prop, pa) || pa.empty()) return ERROR_INVALID_PARAMETER;
+    if (buf && !len) return ERROR_INVALID_PARAMETER;
     if (len && !tt_mem_writable(len, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
-    ustr name = ansi_to_u16(prop);
-    if (name.empty()) return ERROR_INVALID_PARAMETER;
-    ustr val = p->prop(name);
-    if (val.empty() && p->db && p->db->has_table(u"Property")) {
-        Ptr<Record> prm(new Record(1));
-        prm->f[1] = Field::of(name);
-        std::vector<Ptr<Record>> rows;
-        if (!p->db->run(u"SELECT `Value` FROM `Property` WHERE `Property` = ?", prm.get(), &rows) && !rows.empty())
-            val = rows[0]->str(1);
-    }
-    return copy_out_a(val, buf, len);
+    return copy_out_a(read_product_property_val(p.get(), ansi_to_u16(pa.c_str())), buf, len);
 }
 
 TT_EXPORTS("msi", msi_package,

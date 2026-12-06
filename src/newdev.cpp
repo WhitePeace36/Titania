@@ -42,7 +42,7 @@ constexpr DWORD ND_ERR_NO_SUCH_DEVINST = 0xE000020Bu;
 constexpr DWORD ND_INSTALLFLAG_BITS = 0x00000007u;   /* FORCE | READONLY | NONINTERACTIVE */
 constexpr DWORD ND_DIIRFLAG_VALID = 0x0000003Fu;     /* INF_ALREADY_COPIED | FORCE_INF | HW_USING_THE_INF | HOTPATCH | NOBACKUP | PRE_INSTALL */
 constexpr DWORD ND_DIURFLAG_VALID = 0x00000003u;     /* NO_REMOVE_INF | RESERVED */
-constexpr DWORD ND_DIIDFLAG_BITS = 0x00000007u;      /* SHOWSEARCHUI | NOFINISHINSTALLUI | INSTALLNULLDRIVER */
+constexpr DWORD ND_DIIDFLAG_BITS = 0x0000000Fu;      /* SHOWSEARCHUI | NOFINISHINSTALLUI | INSTALLNULLDRIVER | INSTALLCOPYINFDRIVERS */
 constexpr DWORD ND_ROLLBACK_BITS = 0x00000001u;      /* ROLLBACK_FLAG_NO_UI */
 
 struct SP_DEVINFO_DATA_ {
@@ -206,16 +206,18 @@ WINAPI BOOL tt_DiInstallDriverW(HWND parent, const WCHAR *inf_path, DWORD flags,
 {
     (void)parent;
     if (!validate_reboot_bool(reboot)) return FALSE;
-    ustr inf;
-    if (!probe_wstr(inf_path, inf) || inf.empty()) {
-        tt_set_last_error(ND_ERR_INVALID_PARAMETER);
-        return FALSE;
-    }
     if (flags & ~ND_DIIRFLAG_VALID) {
         tt_set_last_error(ND_ERR_INVALID_FLAGS);
         return FALSE;
     }
-    if (!verify_inf_file(inf)) return FALSE;
+    if (inf_path) {
+        ustr inf;
+        if (!probe_wstr(inf_path, inf) || inf.empty()) {
+            tt_set_last_error(ND_ERR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        if (!verify_inf_file(inf)) return FALSE;
+    }
     if (!is_admin_token()) {
         tt_set_last_error(ND_ERR_ACCESS_DENIED);
         return FALSE;
@@ -228,6 +230,7 @@ WINAPI BOOL tt_DiInstallDriverW(HWND parent, const WCHAR *inf_path, DWORD flags,
 WINAPI BOOL tt_DiInstallDriverA(HWND parent, const char *inf_path, DWORD flags, BOOL *reboot)
 {
     if (!validate_reboot_bool(reboot)) return FALSE;
+    if (!inf_path) return tt_DiInstallDriverW(parent, nullptr, flags, reboot);
     std::string a;
     if (!probe_astr(inf_path, a) || a.empty()) {
         tt_set_last_error(ND_ERR_INVALID_PARAMETER);

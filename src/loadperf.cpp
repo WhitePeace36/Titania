@@ -215,24 +215,30 @@ bool read_file_safe(const std::string &unix_path, std::vector<uint8_t> &out, siz
     return true;
 }
 
-/* Decode UTF-16LE/BE (with BOM) or UTF-8/ANSI file bytes into lines (UTF-8). */
+/* Decode UTF-16LE/BE (with BOM) or UTF-8/ANSI file bytes into lines (UTF-8), stripping embedded NULs. */
 std::vector<std::string> decode_text_lines(const std::vector<uint8_t> &raw)
 {
     std::string text;
     if (raw.size() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) {
         ustr w;
-        for (size_t i = 2; i + 1 < raw.size(); i += 2)
-            w.push_back((char16_t)(raw[i] | ((uint16_t)raw[i + 1] << 8)));
+        for (size_t i = 2; i + 1 < raw.size(); i += 2) {
+            char16_t ch = (char16_t)(raw[i] | ((uint16_t)raw[i + 1] << 8));
+            if (ch != 0) w.push_back(ch);
+        }
         text = u16_to_utf8(w);
     } else if (raw.size() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF) {
         ustr w;
-        for (size_t i = 2; i + 1 < raw.size(); i += 2)
-            w.push_back((char16_t)(((uint16_t)raw[i] << 8) | raw[i + 1]));
+        for (size_t i = 2; i + 1 < raw.size(); i += 2) {
+            char16_t ch = (char16_t)(((uint16_t)raw[i] << 8) | raw[i + 1]);
+            if (ch != 0) w.push_back(ch);
+        }
         text = u16_to_utf8(w);
     } else if (raw.size() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF) {
-        text.assign((const char *)raw.data() + 3, raw.size() - 3);
+        text.reserve(raw.size() - 3);
+        for (size_t i = 3; i < raw.size(); i++) if (raw[i] != 0) text.push_back((char)raw[i]);
     } else if (!raw.empty()) {
-        text.assign((const char *)raw.data(), raw.size());
+        text.reserve(raw.size());
+        for (size_t i = 0; i < raw.size(); i++) if (raw[i] != 0) text.push_back((char)raw[i]);
     }
     std::vector<std::string> lines;
     size_t pos = 0;
@@ -248,6 +254,81 @@ std::vector<std::string> decode_text_lines(const std::vector<uint8_t> &raw)
         pos = nl + 1;
     }
     return lines;
+}
+
+/* Strict unsigned 32-bit decimal parser (no whitespace, signs, or overflow). */
+bool parse_u32_decimal(const std::string &s, DWORD &out)
+{
+    if (s.empty()) return false;
+    uint32_t v = 0;
+    for (unsigned char c : s) {
+        if (c < '0' || c > '9') return false;
+        uint32_t d = (uint32_t)(c - '0');
+        if (v > (UINT32_MAX - d) / 10u) return false;
+        v = v * 10u + d;
+    }
+    out = v;
+    return true;
+}
+
+/* Strict unsigned 32-bit decimal or 0x-prefixed hex parser for C #define offsets. */
+bool parse_u32_c_int(const std::string &s, DWORD &out)
+{
+    if (s.empty()) return false;
+    if (s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        uint32_t v = 0;
+        for (size_t i = 2; i < s.size(); i++) {
+            unsigned char c = (unsigned char)s[i];
+            uint32_t d = 0;
+            if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
+            else if (c >= 'a' && c <= 'f') d = (uint32_t)(10 + c - 'a');
+            else if (c >= 'A' && c <= 'F') d = (uint32_t)(10 + c - 'A');
+            else return false;
+            if (v > (UINT32_MAX - d) / 16u) return false;
+            v = v * 16u + d;
+        }
+        out = v;
+        return true;
+    }
+    return parse_u32_decimal(s, out);
+}
+
+/* Validate single registry subkey component (service / driver name): no separators, NULs, or '.'/'..'. */
+bool is_valid_reg_subkey_name(const ustr &s)
+{
+    if (s.empty() || s.size() > 255 || s == u"." || s == u"..") return false;
+    for (char16_t c : s) {
+        if (c == 0 || c == u'\\' || c == u'/') return false;
+    }
+    return true;
+}
+
+/* Validate Perflib language ID (e.g. "009", "0409"): 1..8 ASCII hex digits only. */
+bool is_valid_lang_id(const ustr &s)
+{
+    if (s.empty() || s.size() > 8) return false;
+    for (char16_t c : s) {
+        if (!((c >= u'0' && c <= u'9') || (c >= u'a' && c <= u'f') || (c >= u'A' && c <= u'F')))
+            return false;
+    }
+    return true;
+}
+
+/* Validate relative symbolfile path: no '..', no drive/colon, no leading separator, no NUL. */
+bool is_safe_rel_path(const std::string &rel)
+{
+    if (rel.empty() || rel[0] == '/' || rel[0] == '\\') return false;
+    size_t pos = 0;
+    while (pos <= rel.size()) {
+        size_t sep = rel.find_first_of("/\\", pos);
+        if (sep == std::string::npos) sep = rel.size();
+        std::string seg = rel.substr(pos, sep - pos);
+        if (seg.empty() || seg == "." || seg == "..") return false;
+        for (unsigned char c : seg) if (c == 0 || c == ':') return false;
+        if (sep == rel.size()) break;
+        pos = sep + 1;
+    }
+    return true;
 }
 
 /* Registry helpers via advapi32 */
@@ -350,11 +431,9 @@ std::vector<std::pair<DWORD, ustr>> reg_get_perf_pairs(const ustr &path, const u
         i++;
     }
     for (size_t k = 0; k + 1 < strs.size(); k += 2) {
-        std::string ns = u16_to_utf8(strs[k]);
-        char *end = nullptr;
-        unsigned long idx = strtoul(ns.c_str(), &end, 10);
-        if (end && *end == '\0' && idx <= UINT32_MAX)
-            out.push_back({ (DWORD)idx, strs[k + 1] });
+        DWORD idx = 0;
+        if (parse_u32_decimal(u16_to_utf8(strs[k]), idx))
+            out.push_back({ idx, strs[k + 1] });
     }
     return out;
 }
@@ -367,7 +446,7 @@ bool reg_set_perf_pairs(const ustr &path, const ustr &val_name, const std::vecto
         snprintf(num, sizeof num, "%u", (unsigned)kv.first);
         for (const char *p = num; *p; p++) multi.push_back((char16_t)(unsigned char)*p);
         multi.push_back(0);
-        multi.insert(multi.end(), kv.second.begin(), kv.second.end());
+        for (char16_t ch : kv.second) if (ch != 0) multi.push_back(ch);
         multi.push_back(0);
     }
     if (multi.empty()) multi.push_back(0);
@@ -439,12 +518,11 @@ void parse_symbol_file(const std::string &unix_sym_path, std::map<std::string, D
         cmt = val_s.find("/*");
         if (cmt != std::string::npos) val_s = trim(val_s.substr(0, cmt));
         if (val_s.empty()) continue;
-        char *end = nullptr;
-        unsigned long v = strtoul(val_s.c_str(), &end, 0);
-        if (end != val_s.c_str() && v <= 0x100000u) {
+        DWORD v = 0;
+        if (parse_u32_c_int(val_s, v) && v <= 0x100000u) {
             std::string up = name;
             for (char &ch : up) if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 32);
-            symbols[up] = (DWORD)v;
+            symbols[up] = v;
         }
     }
 }
@@ -504,16 +582,26 @@ DWORD load_perf_ini_locked(const ustr &ini_win_path, bool dry_parse_only)
         }
     }
 
-    if (driver_name.empty()) return LP_ERR_BAD_FORMAT;
-    if (dry_parse_only) return LP_ERR_SUCCESS;
+    ustr driver_u16 = utf8_to_u16(driver_name);
+    if (!is_valid_reg_subkey_name(driver_u16)) return LP_ERR_BAD_FORMAT;
     if (languages.empty()) languages.push_back("009");
+    for (const std::string &lang : languages) {
+        if (!is_valid_lang_id(utf8_to_u16(lang))) return LP_ERR_BAD_FORMAT;
+    }
 
     std::map<std::string, DWORD> sym_offsets;
     if (!symbol_file.empty()) {
         std::string sym_unix;
         if ((symbol_file.size() >= 2 && symbol_file[1] == ':') || symbol_file[0] == '\\' || symbol_file[0] == '/') {
+            /* Reject '..' segments in absolute symbolfile paths too */
+            std::string norm = symbol_file;
+            for (char &ch : norm) if (ch == '\\') ch = '/';
+            if (norm.find("/../") != std::string::npos ||
+                (norm.size() >= 3 && norm.compare(norm.size() - 3, 3, "/..") == 0))
+                return LP_ERR_BAD_FORMAT;
             sym_unix = win_to_unix_str(utf8_to_u16(symbol_file));
         } else {
+            if (!is_safe_rel_path(symbol_file)) return LP_ERR_BAD_FORMAT;
             std::string rel = symbol_file;
             for (char &ch : rel) if (ch == '\\') ch = '/';
             size_t slash = ini_unix.rfind('/');
@@ -521,6 +609,7 @@ DWORD load_perf_ini_locked(const ustr &ini_win_path, bool dry_parse_only)
         }
         parse_symbol_file(sym_unix, sym_offsets);
     }
+    if (dry_parse_only) return LP_ERR_SUCCESS;
 
     /* Assign sequential even offsets for any symbol not defined in symbolfile */
     DWORD next_auto = 0;
@@ -534,7 +623,7 @@ DWORD load_perf_ini_locked(const ustr &ini_win_path, bool dry_parse_only)
         }
     }
 
-    ustr svc_perf = SERVICES_ROOT + utf8_to_u16(driver_name) + u"\\Performance";
+    ustr svc_perf = SERVICES_ROOT + driver_u16 + u"\\Performance";
     DWORD existing_first = 0;
     if (reg_get_dword(svc_perf, u"First Counter", existing_first))
         return LP_ERR_ALREADY_EXISTS;
@@ -592,7 +681,7 @@ DWORD load_perf_ini_locked(const ustr &ini_win_path, bool dry_parse_only)
 
 DWORD unload_perf_service_locked(const ustr &service_name)
 {
-    if (service_name.empty()) return LP_ERR_INVALID_PARAMETER;
+    if (!is_valid_reg_subkey_name(service_name)) return LP_ERR_INVALID_PARAMETER;
     ustr svc_perf = SERVICES_ROOT + service_name + u"\\Performance";
     DWORD first_ctr = 0, last_ctr = 0, first_hlp = 0, last_hlp = 0;
     if (!reg_get_dword(svc_perf, u"First Counter", first_ctr) ||
@@ -637,13 +726,15 @@ void put_u32(std::vector<uint8_t> &b, uint32_t v)
     b.push_back((uint8_t)((v >> 24) & 0xFF));
 }
 
-void put_u16str(std::vector<uint8_t> &b, const ustr &s)
+bool put_u16str(std::vector<uint8_t> &b, const ustr &s)
 {
+    if (s.size() > (size_t)UINT32_MAX / 2u) return false;
     put_u32(b, (uint32_t)s.size());
     for (char16_t c : s) {
         b.push_back((uint8_t)(c & 0xFF));
         b.push_back((uint8_t)((c >> 8) & 0xFF));
     }
+    return true;
 }
 
 bool get_u32(const std::vector<uint8_t> &b, size_t &off, uint32_t &v)
@@ -662,8 +753,11 @@ bool get_u16str(const std::vector<uint8_t> &b, size_t &off, ustr &s)
     if (__builtin_mul_overflow((size_t)n, (size_t)2, &bytes)) return false;
     if (off > b.size() || b.size() - off < bytes) return false;
     s.resize(n);
-    for (uint32_t i = 0; i < n; i++)
-        s[i] = (char16_t)(b[off + i * 2] | ((uint16_t)b[off + i * 2 + 1] << 8));
+    for (uint32_t i = 0; i < n; i++) {
+        char16_t ch = (char16_t)(b[off + i * 2] | ((uint16_t)b[off + i * 2 + 1] << 8));
+        if (ch == 0) return false; /* reject embedded NULs */
+        s[i] = ch;
+    }
     off += bytes;
     return true;
 }
@@ -676,10 +770,14 @@ DWORD backup_perf_locked(const ustr &file_name, const ustr &comment)
     DWORD last_ctr = 0, last_hlp = 0;
     ensure_perflib_counters(last_ctr, last_hlp);
 
-    std::vector<ustr> langs = reg_enum_subkeys(PERFLIB_ROOT);
+    std::vector<ustr> all_langs = reg_enum_subkeys(PERFLIB_ROOT);
+    std::vector<ustr> langs;
+    for (const ustr &l : all_langs) if (is_valid_lang_id(l)) langs.push_back(l);
+    if (langs.size() > 256u) return LP_ERR_INVALID_DATA;
+
     std::vector<uint8_t> out;
     out.insert(out.end(), BACKUP_MAGIC, BACKUP_MAGIC + 8);
-    put_u16str(out, comment);
+    if (!put_u16str(out, comment)) return LP_ERR_INVALID_DATA;
     put_u32(out, last_ctr);
     put_u32(out, last_hlp);
     put_u32(out, (uint32_t)langs.size());
@@ -687,11 +785,12 @@ DWORD backup_perf_locked(const ustr &file_name, const ustr &comment)
         ustr lang_key = PERFLIB_ROOT + u"\\" + lang;
         auto ctrs = reg_get_perf_pairs(lang_key, u"Counter");
         auto hlps = reg_get_perf_pairs(lang_key, u"Help");
-        put_u16str(out, lang);
+        if (ctrs.size() > 1000000u || hlps.size() > 1000000u) return LP_ERR_INVALID_DATA;
+        if (!put_u16str(out, lang)) return LP_ERR_INVALID_DATA;
         put_u32(out, (uint32_t)ctrs.size());
-        for (const auto &p : ctrs) { put_u32(out, p.first); put_u16str(out, p.second); }
+        for (const auto &p : ctrs) { put_u32(out, p.first); if (!put_u16str(out, p.second)) return LP_ERR_INVALID_DATA; }
         put_u32(out, (uint32_t)hlps.size());
-        for (const auto &p : hlps) { put_u32(out, p.first); put_u16str(out, p.second); }
+        for (const auto &p : hlps) { put_u32(out, p.first); if (!put_u16str(out, p.second)) return LP_ERR_INVALID_DATA; }
     }
 
     if (!tt_write_file_atomic(upath.c_str(), out.data(), out.size(), 0644, true))
@@ -701,6 +800,7 @@ DWORD backup_perf_locked(const ustr &file_name, const ustr &comment)
 
 DWORD restore_perf_locked(const ustr &file_name, const ustr &lang_filter)
 {
+    if (!lang_filter.empty() && !is_valid_lang_id(lang_filter)) return LP_ERR_INVALID_PARAMETER;
     std::string upath = win_to_unix_str(file_name);
     std::vector<uint8_t> raw;
     DWORD err = 0;
@@ -720,7 +820,9 @@ DWORD restore_perf_locked(const ustr &file_name, const ustr &lang_filter)
     for (uint32_t i = 0; i < nlangs; i++) {
         LangDump ld;
         uint32_t nc = 0, nh = 0;
-        if (!get_u16str(raw, off, ld.lang) || !get_u32(raw, off, nc) || nc > 1000000u) return LP_ERR_BAD_FORMAT;
+        if (!get_u16str(raw, off, ld.lang) || !is_valid_lang_id(ld.lang) ||
+            !get_u32(raw, off, nc) || nc > 1000000u)
+            return LP_ERR_BAD_FORMAT;
         ld.ctrs.reserve(std::min<size_t>(nc, (raw.size() - off) / 8));
         for (uint32_t k = 0; k < nc; k++) {
             uint32_t idx = 0; ustr txt;
@@ -743,7 +845,7 @@ DWORD restore_perf_locked(const ustr &file_name, const ustr &lang_filter)
     reg_set_dword(PERFLIB_ROOT, u"Last Help", last_hlp);
     for (const LangDump &ld : dumps) {
         if (!filter_up.empty() && to_upper_u16(ld.lang) != filter_up) continue;
-        ustr lang_key = PERFLIB_ROOT + u"\\" + ld.lang;
+        ustr lang_key = PERFLIB_ROOT + u"\\" + to_upper_u16(ld.lang);
         reg_set_perf_pairs(lang_key, u"Counter", ld.ctrs);
         reg_set_perf_pairs(lang_key, u"Help", ld.hlps);
     }
@@ -766,20 +868,16 @@ std::vector<std::pair<DWORD, ustr>> parse_name_dat(const std::vector<uint8_t> &r
             i++;
         }
         for (size_t k = 0; k + 1 < strs.size(); k += 2) {
-            std::string ns = u16_to_utf8(strs[k]);
-            char *end = nullptr;
-            unsigned long idx = strtoul(ns.c_str(), &end, 10);
-            if (end && *end == '\0' && idx <= UINT32_MAX) out.push_back({ (DWORD)idx, strs[k + 1] });
+            DWORD idx = 0;
+            if (parse_u32_decimal(u16_to_utf8(strs[k]), idx)) out.push_back({ idx, strs[k + 1] });
         }
         if (!out.empty()) return out;
     }
     auto lines = decode_text_lines(raw);
     for (size_t k = 0; k + 1 < lines.size(); k += 2) {
-        std::string ns = trim(lines[k]);
-        char *end = nullptr;
-        unsigned long idx = strtoul(ns.c_str(), &end, 10);
-        if (end && *end == '\0' && idx <= UINT32_MAX)
-            out.push_back({ (DWORD)idx, utf8_to_u16(lines[k + 1]) });
+        DWORD idx = 0;
+        if (parse_u32_decimal(trim(lines[k]), idx))
+            out.push_back({ idx, utf8_to_u16(lines[k + 1]) });
     }
     return out;
 }
@@ -802,13 +900,13 @@ WINAPI DWORD tt_LoadPerfCounterTextStringsW(const WCHAR *cmd, BOOL quiet)
         if (t.size() >= 2 && (t[0] == u'/' || t[0] == u'-')) {
             char16_t sw = t[1];
             if (sw >= u'a' && sw <= u'z') sw = (char16_t)(sw - 32);
-            ustr arg;
-            if (t.size() >= 3 && t[2] == u':') arg = t.substr(3);
-            else if (i + 1 < toks.size()) arg = toks[++i];
-            if (sw == u'S') return arg.empty() ? LP_ERR_INVALID_PARAMETER : backup_perf_locked(arg, ustr());
-            if (sw == u'R') return arg.empty() ? LP_ERR_INVALID_PARAMETER : restore_perf_locked(arg, ustr());
-            if (sw == u'T') {
-                if (arg.empty()) return LP_ERR_INVALID_PARAMETER;
+            if (sw == u'S' || sw == u'R' || sw == u'T') {
+                ustr arg;
+                if (t.size() >= 3 && t[2] == u':') arg = t.substr(3);
+                else if (i + 1 < toks.size()) arg = toks[++i];
+                if (sw == u'S') return arg.empty() ? LP_ERR_INVALID_PARAMETER : backup_perf_locked(arg, ustr());
+                if (sw == u'R') return arg.empty() ? LP_ERR_INVALID_PARAMETER : restore_perf_locked(arg, ustr());
+                if (!is_valid_reg_subkey_name(arg)) return LP_ERR_INVALID_PARAMETER;
                 if (!reg_key_exists(SERVICES_ROOT + arg)) return LP_ERR_FILE_NOT_FOUND;
                 ustr sp = SERVICES_ROOT + arg + u"\\Performance";
                 reg_set_dword(sp, u"Disable Performance Counters", 0);
@@ -929,7 +1027,7 @@ WINAPI DWORD tt_SetServiceAsTrustedW(const WCHAR *reserved, const WCHAR *service
         if (!probe_wstr(reserved, res)) return LP_ERR_INVALID_PARAMETER;
         if (!check_local_computer(res)) return LP_ERR_BAD_NETPATH;
     }
-    if (!probe_wstr(service_name, svc) || svc.empty()) return LP_ERR_INVALID_PARAMETER;
+    if (!probe_wstr(service_name, svc) || !is_valid_reg_subkey_name(svc)) return LP_ERR_INVALID_PARAMETER;
     tt::ScopedLock lock(perflib_lock);
     if (!reg_key_exists(SERVICES_ROOT + svc)) return LP_ERR_FILE_NOT_FOUND;
     ustr svc_perf = SERVICES_ROOT + svc + u"\\Performance";
@@ -957,19 +1055,21 @@ WINAPI DWORD tt_UpdatePerfNameFilesW(const WCHAR *ctr_path, const WCHAR *hlp_pat
     (void)flags;
     ustr cp, hp, lang;
     if (!probe_wstr(ctr_path, cp) || cp.empty()) return LP_ERR_INVALID_PARAMETER;
-    if (!probe_wstr(hlp_path, hp) || hp.empty()) return LP_ERR_INVALID_PARAMETER;
+    if (hlp_path && (!probe_wstr(hlp_path, hp) || hp.empty())) return LP_ERR_INVALID_PARAMETER;
     if (lang_id) {
         if (!probe_wstr(lang_id, lang)) return LP_ERR_INVALID_PARAMETER;
     }
     if (lang.empty()) lang = u"009";
+    if (!is_valid_lang_id(lang)) return LP_ERR_INVALID_PARAMETER;
 
     std::vector<uint8_t> craw, hraw;
     DWORD err = 0;
     if (!read_file_safe(win_to_unix_str(cp), craw, MAX_BACKUP_BYTES, err)) return err;
-    if (!read_file_safe(win_to_unix_str(hp), hraw, MAX_BACKUP_BYTES, err)) return err;
+    if (hlp_path && !read_file_safe(win_to_unix_str(hp), hraw, MAX_BACKUP_BYTES, err)) return err;
 
     auto ctrs = parse_name_dat(craw);
-    auto hlps = parse_name_dat(hraw);
+    std::vector<std::pair<DWORD, ustr>> hlps;
+    if (hlp_path) hlps = parse_name_dat(hraw);
 
     tt::ScopedLock lock(perflib_lock);
     ustr lang_key = PERFLIB_ROOT + u"\\" + to_upper_u16(lang);
@@ -978,11 +1078,10 @@ WINAPI DWORD tt_UpdatePerfNameFilesW(const WCHAR *ctr_path, const WCHAR *hlp_pat
     for (const auto &p : ctrs) if (p.first > max_ctr) max_ctr = p.first;
     for (const auto &p : hlps) if (p.first > max_hlp) max_hlp = p.first;
 
-    if (!reg_set_perf_pairs(lang_key, u"Counter", ctrs) ||
-        !reg_set_perf_pairs(lang_key, u"Help", hlps))
-        return LP_ERR_ACCESS_DENIED;
+    if (!reg_set_perf_pairs(lang_key, u"Counter", ctrs)) return LP_ERR_ACCESS_DENIED;
+    if (hlp_path && !reg_set_perf_pairs(lang_key, u"Help", hlps)) return LP_ERR_ACCESS_DENIED;
     reg_set_dword(PERFLIB_ROOT, u"Last Counter", max_ctr);
-    reg_set_dword(PERFLIB_ROOT, u"Last Help", max_hlp);
+    if (hlp_path) reg_set_dword(PERFLIB_ROOT, u"Last Help", max_hlp);
     return LP_ERR_SUCCESS;
 }
 
@@ -990,21 +1089,24 @@ WINAPI DWORD tt_UpdatePerfNameFilesA(const char *ctr_path, const char *hlp_path,
 {
     std::string ca, ha, la;
     if (!probe_astr(ctr_path, ca) || ca.empty()) return LP_ERR_INVALID_PARAMETER;
-    if (!probe_astr(hlp_path, ha) || ha.empty()) return LP_ERR_INVALID_PARAMETER;
-    ustr lw;
+    ustr hw, lw;
+    if (hlp_path) {
+        if (!probe_astr(hlp_path, ha) || ha.empty()) return LP_ERR_INVALID_PARAMETER;
+        hw = ansi_to_u16(ha);
+    }
     if (lang_id) {
         if (!probe_astr(lang_id, la)) return LP_ERR_INVALID_PARAMETER;
         lw = ansi_to_u16(la);
     }
-    ustr cw = ansi_to_u16(ca), hw = ansi_to_u16(ha);
-    return tt_UpdatePerfNameFilesW(wc(cw), wc(hw), lang_id ? (WCHAR *)lw.c_str() : nullptr, flags);
+    ustr cw = ansi_to_u16(ca);
+    return tt_UpdatePerfNameFilesW(wc(cw), hlp_path ? wc(hw) : nullptr, lang_id ? (WCHAR *)lw.c_str() : nullptr, flags);
 }
 
 WINAPI DWORD tt_LoadMofFromInstalledServiceW(const WCHAR *service_name, const WCHAR *mof_file, ULONG_PTR flags)
 {
     (void)flags;
     ustr svc, mof;
-    if (!probe_wstr(service_name, svc) || svc.empty()) return LP_ERR_INVALID_PARAMETER;
+    if (!probe_wstr(service_name, svc) || !is_valid_reg_subkey_name(svc)) return LP_ERR_INVALID_PARAMETER;
     if (!probe_wstr(mof_file, mof) || mof.empty()) return LP_ERR_INVALID_PARAMETER;
 
     std::string mof_unix = win_to_unix_str(mof);
