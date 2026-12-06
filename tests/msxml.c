@@ -1529,6 +1529,85 @@ static HRESULT WINAPI rsink_inv(IDispatch *d, DISPID id, REFIID r, LCID l, WORD 
 }
 static IDispatchVtbl rsink_vtbl = { rsink_qi, rsink_addref, rsink_release, rsink_gtic, rsink_gti, rsink_ids, rsink_inv };
 
+/* Regression for Topic 401 H1: same-thread reentrant put_output(VT_EMPTY) inside input->AddRef()
+ * during IXSLProcessor::transform must not UAF the old output stream */
+typedef struct {
+    IStream iface;
+    LONG refs;
+    LONG *freed_flag;
+    LONG *uaf_flag;
+} heap_out_stream;
+static HRESULT WINAPI hos_qi(IStream *s, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IStream) || IsEqualIID(iid, &IID_ISequentialStream)) {
+        IStream_AddRef(s); *out = s; return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI hos_addref(IStream *s)
+{
+    heap_out_stream *h = (heap_out_stream *)s;
+    LONG r = InterlockedIncrement(&h->refs);
+    if (r <= 1 && h->uaf_flag) InterlockedIncrement(h->uaf_flag);
+    return (ULONG)r;
+}
+static ULONG WINAPI hos_release(IStream *s)
+{
+    heap_out_stream *h = (heap_out_stream *)s;
+    LONG r = InterlockedDecrement(&h->refs);
+    if (r == 0) {
+        if (h->freed_flag) InterlockedIncrement(h->freed_flag);
+        memset(h, 0xDD, sizeof *h);
+        HeapFree(GetProcessHeap(), 0, h);
+    }
+    return (ULONG)r;
+}
+static HRESULT WINAPI hos_write(IStream *s, const void *p, ULONG n, ULONG *put)
+{
+    (void)s; (void)p;
+    if (put) *put = n;
+    return S_OK;
+}
+static IStreamVtbl hos_vtbl = { hos_qi, hos_addref, hos_release, (void *)rms_notimpl, hos_write, (void *)rms_notimpl,
+    (void *)rms_notimpl, (void *)rms_notimpl, (void *)rms_notimpl, (void *)rms_notimpl,
+    (void *)rms_notimpl, (void *)rms_notimpl, (void *)rms_notimpl, (void *)rms_notimpl };
+
+typedef struct {
+    IUnknown iface;
+    LONG refs;
+    IXMLDOMDocument2 *inner;
+    IXSLProcessor *proc;
+    LONG return_self_on_qi;
+    LONG clear_output_on_addref;
+    LONG put_output_hr;
+} reent_xsl_input;
+static HRESULT WINAPI rxi_qi(IUnknown *u, REFIID iid, void **out)
+{
+    reent_xsl_input *x = (reent_xsl_input *)u;
+    if (IsEqualIID(iid, &IID_IXMLDOMNode)) {
+        if (InterlockedExchange(&x->return_self_on_qi, 0)) {
+            InterlockedIncrement(&x->refs);
+            *out = u;
+            return S_OK;
+        }
+        return IXMLDOMDocument2_QueryInterface(x->inner, iid, out);
+    }
+    if (IsEqualIID(iid, &IID_IUnknown)) { InterlockedIncrement(&x->refs); *out = u; return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI rxi_addref(IUnknown *u)
+{
+    reent_xsl_input *x = (reent_xsl_input *)u;
+    LONG r = InterlockedIncrement(&x->refs);
+    if (InterlockedExchange(&x->clear_output_on_addref, 0)) {
+        VARIANT empty; VariantInit(&empty);
+        x->put_output_hr = IXSLProcessor_put_output(x->proc, empty);
+    }
+    return (ULONG)r;
+}
+static ULONG WINAPI rxi_release(IUnknown *u) { return (ULONG)InterlockedDecrement(&((reent_xsl_input *)u)->refs); }
+static IUnknownVtbl rxi_vtbl = { rxi_qi, rxi_addref, rxi_release };
+
 static void test_reentrant_locks(void)
 {
     /* 1. DOMDocument::load(IStream) + DOMDocument::save(IStream) must not hold msx_lock across IStream calls */
@@ -1574,6 +1653,56 @@ static void test_reentrant_locks(void)
                 }
                 CHECK(st.refs == 1);
                 IXMLDOMDocument2_Release(xsl);
+            }
+
+            /* 2b. Topic 401 H1: same-thread reentrant put_output(VT_EMPTY) inside input->AddRef() during XslProcessor::transform */
+            {
+                IXMLDOMDocument2 *ft = new_doc(&CLSID_FreeThreadedDOMDocument60);
+                IXSLTemplate *tpl = NULL;
+                if (ft && CoCreateInstance(&CLSID_XSLTemplate60, NULL, CLSCTX_INPROC_SERVER, &IID_IXSLTemplate, (void **)&tpl) == S_OK && tpl) {
+                    BSTR sx = SysAllocString(L"<xsl:stylesheet version='1.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'><xsl:output omit-xml-declaration='yes'/><xsl:template match='/'><out><xsl:value-of select='/root/item'/></out></xsl:template></xsl:stylesheet>");
+                    VARIANT_BOOL xok = VARIANT_FALSE;
+                    CHECK(IXMLDOMDocument2_loadXML(ft, sx, &xok) == S_OK && xok == VARIANT_TRUE);
+                    SysFreeString(sx);
+                    HRESULT shr = IXSLTemplate_putref_stylesheet(tpl, (IXMLDOMNode *)ft);
+                    if (shr != E_NOTIMPL) {
+                        CHECK(shr == S_OK);
+                        IXSLProcessor *proc = NULL;
+                        CHECK(IXSLTemplate_createProcessor(tpl, &proc) == S_OK && proc);
+                        if (proc) {
+                            LONG out_freed = 0, out_uaf = 0;
+                            heap_out_stream *hs = (heap_out_stream *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof *hs);
+                            hs->iface.lpVtbl = &hos_vtbl;
+                            hs->refs = 1;
+                            hs->freed_flag = &out_freed;
+                            hs->uaf_flag = &out_uaf;
+                            VARIANT ov; VariantInit(&ov); ov.vt = VT_UNKNOWN; ov.punkVal = (IUnknown *)&hs->iface;
+                            CHECK(IXSLProcessor_put_output(proc, ov) == S_OK);
+                            /* drop our ref so XslProcessor owns the ONLY reference to hs */
+                            IStream_Release(&hs->iface);
+                            CHECK(out_freed == 0);
+
+                            reent_xsl_input rxi = { { &rxi_vtbl }, 1, d, proc, 1, 0, E_FAIL };
+                            VARIANT iv; VariantInit(&iv); iv.vt = VT_UNKNOWN; iv.punkVal = &rxi.iface;
+                            CHECK(IXSLProcessor_put_input(proc, iv) == S_OK);
+                            rxi.clear_output_on_addref = 1;
+
+                            VARIANT_BOOL tok = VARIANT_FALSE;
+                            CHECK(IXSLProcessor_transform(proc, &tok) == S_OK && tok == VARIANT_TRUE);
+                            CHECK(rxi.put_output_hr == S_OK);
+                            CHECK(out_freed == 1);
+                            CHECK(out_uaf == 0);
+
+                            VARIANT res; VariantInit(&res);
+                            CHECK(IXSLProcessor_get_output(proc, &res) == S_OK && res.vt == VT_BSTR && beq(res.bstrVal, L"<out>42</out>"));
+                            VariantClear(&res);
+                            IXSLProcessor_Release(proc);
+                            CHECK(rxi.refs == 1);
+                        }
+                    }
+                    IXSLTemplate_Release(tpl);
+                }
+                if (ft) IXMLDOMDocument2_Release(ft);
             }
             IXMLDOMDocument2_Release(d);
         }
