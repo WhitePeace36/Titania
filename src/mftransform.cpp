@@ -191,7 +191,69 @@ class Transform final : public tt::Com<Transform, IMFTransform_> {
         f->data[0] = p; f->extended_data = f->data; f->linesize[0] = (int)len;
         return true;
     }
-    /* the next converted sample: S_OK, or MF_E_TRANSFORM_NEED_MORE_INPUT / STREAM_CHANGE */
+    /* convert an audio AVFrame directly into fifo_ without allocating a temporary IMFSample */
+    HRESULT convert_audio_to_fifo(AVFrame *f)
+    {
+        if (!conv_.swr) {
+            AVChannelLayout out_layout;
+            av.av_channel_layout_default(&out_layout, conv_.channels);
+            int r = av.swr_alloc_set_opts2(&conv_.swr, &out_layout, conv_.sfmt, conv_.rate,
+                                           &f->ch_layout, (AVSampleFormat)f->format, f->sample_rate, 0, nullptr);
+            av.av_channel_layout_uninit(&out_layout);
+            if (r < 0 || av.swr_init(conv_.swr) < 0) { if (conv_.swr) av.swr_free(&conv_.swr); return E_FAIL; }
+        }
+        int bps = av.av_get_bytes_per_sample(conv_.sfmt) * conv_.channels;
+        int out_n = av.swr_get_out_samples(conv_.swr, f->nb_samples);
+        if (bps <= 0 || conv_.rate <= 0 || out_n < 0) return E_FAIL;
+        int max = out_n + 32;
+        fifo_head_ = 0;
+        fifo_.resize((size_t)max * (size_t)bps);
+        uint8_t *outp = fifo_.data();
+        int got = av.swr_convert(conv_.swr, &outp, max, (const uint8_t **)f->extended_data, f->nb_samples);
+        if (got < 0) { fifo_.clear(); return E_FAIL; }
+        fifo_.resize((size_t)got * (size_t)bps);
+        int64_t pts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
+        LONGLONG ts = pts != AV_NOPTS_VALUE ? tt_av_to_100ns(pts, TB_100NS) : conv_.next_ts >= 0 ? conv_.next_ts : 0;
+        LONGLONG dur = (LONGLONG)((double)got * 1e7 / conv_.rate);
+        conv_.next_ts = ts + dur;
+        fifo_ts_ = ts;
+        return S_OK;
+    }
+    HRESULT next_audio_to_fifo()
+    {
+        if (!info_->decoder) {
+            if (!raw_) return MF_E_TRANSFORM_NEED_MORE_INPUT;
+            AVFrame *f = ensure_frame();
+            if (!f) return E_OUTOFMEMORY;
+            av.av_frame_unref(f);
+            IMFMediaBuffer_ *b = nullptr;
+            HRESULT hr = wrap_input(raw_, &b, f) ? convert_audio_to_fifo(f) : E_INVALIDARG;
+            if (b) { b->Unlock(); b->Release(); }
+            if (f->ch_layout.nb_channels) av.av_channel_layout_uninit(&f->ch_layout);
+            f->extended_data = nullptr;
+            memset(f->data, 0, sizeof f->data);
+            av.av_frame_unref(f);
+            raw_->Release(); raw_ = nullptr;
+            return hr;
+        }
+        AVFrame *f = ensure_frame();
+        if (!f) return E_OUTOFMEMORY;
+        if (!has_pending_) {
+            av.av_frame_unref(f);
+            int r = av.avcodec_receive_frame(dec_, f);
+            if (r < 0) {
+                if (r == AVERROR_EOF) { av.avcodec_flush_buffers(dec_); draining_ = false; }
+                return MF_E_TRANSFORM_NEED_MORE_INPUT;
+            }
+            has_pending_ = true;
+        }
+        if (!out_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+        HRESULT hr = convert_audio_to_fifo(f);
+        av.av_frame_unref(f);
+        has_pending_ = false;
+        return hr;
+    }
+    /* the next converted sample (video): S_OK, or MF_E_TRANSFORM_NEED_MORE_INPUT / STREAM_CHANGE */
     HRESULT next(IMFSample_ **out)
     {
         *out = nullptr;
@@ -287,6 +349,7 @@ public:
             if (out_ && out_->GetUINT32(MF_MT_SAMPLE_SIZE, &v) >= 0) info->cbSize = v;
         } else if (out_ && out_->GetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &v) >= 0) {
             UINT32 align = 1; out_->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &align);
+            if (!align) align = 1;
             info->cbSize = (v / 10 + align - 1) / align * align;   /* 100 ms; larger output is split */
             info->cbAlignment = 0;
         }
@@ -393,6 +456,8 @@ public:
         if (!full) { tt_mf_create_media_type(&full); type->CopyAllItems(full); }   /* completed when the size is known */
         if (out_) out_->Release();
         out_ = full;
+        fifo_.clear();
+        fifo_head_ = 0;
         if (sized) conv_.set_format(o);   /* a size-less type gets its format with the stream change */
         else conv_.reset();
         return S_OK;
@@ -473,13 +538,13 @@ public:
         if (!compressed()) { raw_ = sample; sample->AddRef(); return S_OK; }
         IMFMediaBuffer_ *b;
         if (sample->ConvertToContiguousBuffer(&b) < 0) return E_INVALIDARG;
-        BYTE *p; DWORD len = 0;
-        b->Lock(&p, nullptr, &len);
+        BYTE *p = nullptr; DWORD len = 0;
+        if (b->Lock(&p, nullptr, &len) < 0) { b->Release(); return E_FAIL; }
         AVPacket *pkt = ensure_pkt();
         HRESULT hr = S_OK;
         if (!pkt || av.av_new_packet(pkt, (int)len) < 0) hr = E_OUTOFMEMORY;
         else {
-            memcpy(pkt->data, p, len);
+            if (len) memcpy(pkt->data, p, len);
             LONGLONG ts, dur;
             pkt->pts = sample->GetSampleTime(&ts) >= 0 ? ts : AV_NOPTS_VALUE;
             if (sample->GetSampleDuration(&dur) >= 0) pkt->duration = dur;
@@ -504,58 +569,53 @@ public:
         tt::ScopedLock l(lock_);
         if (!in_) return MF_E_TRANSFORM_TYPE_NOT_SET;
         IMFSample_ *dst = bufs[0].pSample;
-        if (info_->video || !fifo_size()) {
+        if (info_->video) {
             IMFSample_ *s;
             HRESULT hr = next(&s);
             if (hr == MF_E_TRANSFORM_STREAM_CHANGE) { bufs[0].dwStatus = MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE; return hr; }
             if (hr < 0) return hr;
-            if (info_->video) {
-                if (discontinuity_) { s->SetUINT32(MFSampleExtension_Discontinuity, 1); discontinuity_ = false; }
-                if (!dst) { bufs[0].pSample = s; return S_OK; }   /* the transform provides the sample */
-                IMFMediaBuffer_ *src, *db;
-                s->ConvertToContiguousBuffer(&src);
-                if (dst->ConvertToContiguousBuffer(&db) < 0) { src->Release(); s->Release(); return E_INVALIDARG; }
-                BYTE *sp, *dp; DWORD slen = 0, dmax = 0;
-                src->Lock(&sp, nullptr, &slen);
-                db->Lock(&dp, &dmax, nullptr);
-                hr = dmax < slen ? MF_E_BUFFERTOOSMALL : S_OK;
-                if (hr >= 0) memcpy(dp, sp, slen);
-                db->Unlock(); src->Unlock();
-                if (hr >= 0) db->SetCurrentLength(slen);
-                db->Release(); src->Release();
-                if (hr >= 0) {
-                    LONGLONG t = 0, d = 0;
-                    s->GetSampleTime(&t); dst->SetSampleTime(t);
-                    if (s->GetSampleDuration(&d) >= 0) dst->SetSampleDuration(d);
-                    dst->SetUINT32(MFSampleExtension_CleanPoint, 1);
-                    UINT32 disc = 0;
-                    if (s->GetUINT32(MFSampleExtension_Discontinuity, &disc) >= 0 && disc) dst->SetUINT32(MFSampleExtension_Discontinuity, 1);
-                }
-                s->Release();
-                return hr;
+            if (discontinuity_) { s->SetUINT32(MFSampleExtension_Discontinuity, 1); discontinuity_ = false; }
+            if (!dst) { bufs[0].pSample = s; return S_OK; }   /* the transform provides the sample */
+            IMFMediaBuffer_ *src, *db;
+            if (s->ConvertToContiguousBuffer(&src) < 0) { s->Release(); return E_FAIL; }
+            if (dst->ConvertToContiguousBuffer(&db) < 0) { src->Release(); s->Release(); return E_INVALIDARG; }
+            BYTE *sp = nullptr, *dp = nullptr; DWORD slen = 0, dmax = 0;
+            if (src->Lock(&sp, nullptr, &slen) < 0) { db->Release(); src->Release(); s->Release(); return E_FAIL; }
+            if (db->Lock(&dp, &dmax, nullptr) < 0) { src->Unlock(); db->Release(); src->Release(); s->Release(); return E_FAIL; }
+            hr = dmax < slen ? MF_E_BUFFERTOOSMALL : S_OK;
+            if (hr >= 0 && slen) memcpy(dp, sp, slen);
+            db->Unlock(); src->Unlock();
+            if (hr >= 0) db->SetCurrentLength(slen);
+            db->Release(); src->Release();
+            if (hr >= 0) {
+                LONGLONG t = 0, d = 0;
+                s->GetSampleTime(&t); dst->SetSampleTime(t);
+                if (s->GetSampleDuration(&d) >= 0) dst->SetSampleDuration(d);
+                dst->SetUINT32(MFSampleExtension_CleanPoint, 1);
+                UINT32 disc = 0;
+                if (s->GetUINT32(MFSampleExtension_Discontinuity, &disc) >= 0 && disc) dst->SetUINT32(MFSampleExtension_Discontinuity, 1);
             }
-            IMFMediaBuffer_ *src;   /* audio: through the FIFO, so any output buffer size works */
-            s->ConvertToContiguousBuffer(&src);
-            BYTE *sp; DWORD slen = 0;
-            src->Lock(&sp, nullptr, &slen);
-            fifo_head_ = 0;
-            fifo_.assign(sp, sp + slen);
-            src->Unlock(); src->Release();
-            s->GetSampleTime(&fifo_ts_);
             s->Release();
-            if (!fifo_size()) return MF_E_TRANSFORM_NEED_MORE_INPUT;
+            return hr;
+        }
+        if (!out_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+        while (!fifo_size()) {
+            HRESULT hr = next_audio_to_fifo();
+            if (hr < 0) return hr;
         }
         UINT32 align = 1, rate = 1;
         out_->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &align); out_->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
+        if (!align) align = 1;
+        if (!rate) rate = 1;
         IMFMediaBuffer_ *db;
         bool own = !dst;
         size_t avail = fifo_size();
         if (own) { tt_mf_create_sample(&dst); tt_mf_create_memory_buffer((DWORD)avail, &db); dst->AddBuffer(db); }
         else if (dst->ConvertToContiguousBuffer(&db) < 0) return E_INVALIDARG;
-        BYTE *dp; DWORD dmax = 0;
-        db->Lock(&dp, &dmax, nullptr);
+        BYTE *dp = nullptr; DWORD dmax = 0;
+        if (db->Lock(&dp, &dmax, nullptr) < 0) { db->Release(); if (own) dst->Release(); return E_FAIL; }
         DWORD take = (DWORD)std::min<size_t>(avail, dmax / align * align);
-        memcpy(dp, fifo_.data() + fifo_head_, take);
+        if (take) memcpy(dp, fifo_.data() + fifo_head_, take);
         db->Unlock();
         db->SetCurrentLength(take);
         db->Release();
@@ -571,7 +631,7 @@ public:
             fifo_head_ = 0;
         } else if (fifo_head_ >= fifo_.size() / 2) {
             size_t rem = fifo_.size() - fifo_head_;
-            memmove(fifo_.data(), fifo_.data() + fifo_head_, rem);
+            if (rem) memmove(fifo_.data(), fifo_.data() + fifo_head_, rem);
             fifo_.resize(rem);
             fifo_head_ = 0;
         }

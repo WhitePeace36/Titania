@@ -393,6 +393,7 @@ public:
     AVStream *st_;
     bool video_;
     AVCodecContext *dec_ = nullptr;
+    AVFrame *frame_ = nullptr;                       /* persistent reusable decode frame */
     std::deque<AVPacket *> q_;
     bool eof_ = false;
     HANDLE thread_ = nullptr;
@@ -408,6 +409,7 @@ public:
     void reset()
     {
         if (dec_) av.avcodec_free_context(&dec_);
+        if (frame_) av.av_frame_free(&frame_);
         if (sws_) { av.sws_freeContext(sws_); sws_ = nullptr; }
         if (swr_) av.swr_free(&swr_);
         for (auto *p : q_) av.av_packet_free(&p);
@@ -817,22 +819,30 @@ int SplitOut::deliver_audio(AVFrame *f, LONGLONG t)
         av.av_channel_layout_uninit(&out);
         if (r < 0 || av.swr_init(swr_) < 0) { if (swr_) av.swr_free(&swr_); s_->notify(EC_ERRORABORT, E_FAIL, 0); return 2; }   /* as for the scaler */
     }
-    int max = av.swr_get_out_samples(swr_, f->nb_samples) + 32;
-    audio_tmp_.resize((size_t)max * oblock_);
+    int out_n = av.swr_get_out_samples(swr_, f->nb_samples);
+    if (out_n < 0 || oblock_ <= 0 || orate_ <= 0) return 0;
+    int max = out_n + 32;
+    audio_tmp_.resize((size_t)max * (size_t)oblock_);
     uint8_t *o = audio_tmp_.data();
     int got = av.swr_convert(swr_, &o, max, (const uint8_t **)f->extended_data, f->nb_samples);
     if (got <= 0) return 0;
     if (next_audio_ < 0 || t >= 0) next_audio_ = t >= 0 ? t : next_audio_;
-    size_t bytes = (size_t)got * oblock_, off = 0;
+    size_t bytes = (size_t)got * (size_t)oblock_, off = 0;
     while (off < bytes) {
         IMediaSample_ *smp = nullptr;
         if (get_buffer(&smp) < 0 || !smp) return 1;
         BYTE *p;
         smp->GetPointer(&p);
-        size_t n = (size_t)smp->GetSize();
-        n -= n % oblock_;
+        LONG sz = smp->GetSize();
+        size_t n = sz > 0 ? (size_t)sz : 0;
+        n -= n % (size_t)oblock_;
+        if (!n) {
+            smp->Release();
+            s_->notify(EC_ERRORABORT, VFW_E_BUFFER_OVERFLOW, 0);
+            return 2;
+        }
         if (n > bytes - off) n = bytes - off;
-        memcpy(p, audio_tmp_.data() + off, n);
+        if (n) memcpy(p, audio_tmp_.data() + off, n);
         smp->SetActualDataLength((LONG)n);
         LONGLONG ts = next_audio_, dur = (LONGLONG)((double)(n / oblock_) * 1e7 / orate_);
         REFERENCE_TIME st = (REFERENCE_TIME)((ts - s_->start_) / s_->rate_), en = (REFERENCE_TIME)((ts + dur - s_->start_) / s_->rate_);
@@ -872,7 +882,10 @@ void SplitOut::thread(void *p)
     SplitOut *o = (SplitOut *)p;
     Splitter *s = o->s_;
     if (!o->dec_) { o->deliver_eos(); return; }   /* no decoder: nothing to stream */
-    AVFrame *f = av.av_frame_alloc();
+    if (!o->frame_) o->frame_ = av.av_frame_alloc();
+    AVFrame *f = o->frame_;
+    if (!f) { s->notify(EC_ERRORABORT, E_OUTOFMEMORY, 0); o->deliver_eos(); return; }
+    av.av_frame_unref(f);
     bool eos = false;
     for (;;) {
         pthread_mutex_lock(&s->q_lock_);
@@ -893,8 +906,8 @@ void SplitOut::thread(void *p)
         if (res == 1) break;           /* downstream stopped taking samples */
         if (res == 2 || drain) { eos = true; break; }
     }
+    av.av_frame_unref(f);
     if (eos) o->deliver_eos();
-    av.av_frame_free(&f);
 }
 
 HRESULT SplitIn::on_connect(IPin_ *peer)

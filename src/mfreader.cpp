@@ -62,6 +62,7 @@ class SourceReader final : public tt::Com<SourceReader, IMFSourceReader_> {
     TtTexturePool *pool_ = nullptr;
     UINT bind_extra_ = 0;                            /* MF_SA_D3D11_BINDFLAGS */
     AVFrame *frame_ = nullptr;                       /* persistent reusable decode frame */
+    std::vector<uint8_t> nal_tmp_;                   /* persistent scratch for Annex B conversion */
 
     Stream *stream(DWORD i)
     {
@@ -137,11 +138,10 @@ class SourceReader final : public tt::Com<SourceReader, IMFSourceReader_> {
             bool key = p->flags & AV_PKT_FLAG_KEY;
             HRESULT hr;
             if (s.annexb.nal_len) {
-                std::vector<uint8_t> nal;
-                s.annexb.convert(p->data, p->size, &nal, key);
-                hr = tt_av_sample(nal.data(), nal.size(), ts, tt_av_to_100ns(p->duration, s.st->time_base), out);
+                s.annexb.convert(p->data, p->size, &nal_tmp_, key);
+                hr = tt_av_sample(nal_tmp_.data(), nal_tmp_.size(), ts, tt_av_to_100ns(p->duration, s.st->time_base), out);
             } else hr = tt_av_sample(p->data, (size_t)p->size, ts, tt_av_to_100ns(p->duration, s.st->time_base), out);
-            if (key) (*out)->SetUINT32(MFSampleExtension_CleanPoint, 1);
+            if (hr >= 0 && key) (*out)->SetUINT32(MFSampleExtension_CleanPoint, 1);
             av.av_packet_free(&p);
             return hr;
         }

@@ -479,8 +479,8 @@ HRESULT tt_av_sample(const uint8_t *data, size_t n, LONGLONG ts, LONGLONG dur, I
 {
     IMFMediaBuffer_ *b;
     tt_mf_create_memory_buffer((DWORD)n, &b);
-    BYTE *p;
-    b->Lock(&p, nullptr, nullptr);
+    BYTE *p = nullptr;
+    if (b->Lock(&p, nullptr, nullptr) < 0) { b->Release(); return E_FAIL; }
     if (n) memcpy(p, data, n);
     b->Unlock();
     b->SetCurrentLength((DWORD)n);
@@ -508,8 +508,8 @@ HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMF
         int size = av.av_image_get_buffer_size(o.pix, o.w, o.h, 1);
         IMFMediaBuffer_ *b;
         tt_mf_create_memory_buffer((DWORD)size, &b);
-        BYTE *p;
-        b->Lock(&p, nullptr, nullptr);
+        BYTE *p = nullptr;
+        if (b->Lock(&p, nullptr, nullptr) < 0) { b->Release(); return E_FAIL; }
         uint8_t *planes[4]; int lines[4];
         av.av_image_fill_arrays(planes, lines, p, o.pix, o.w, o.h, 1);
         if (o.swap_uv) { uint8_t *x = planes[1]; planes[1] = planes[2]; planes[2] = x; }
@@ -535,15 +535,17 @@ HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMF
         if (r < 0 || av.swr_init(o.swr) < 0) { if (o.swr) av.swr_free(&o.swr); return E_FAIL; }
     }
     int bps = av.av_get_bytes_per_sample(o.sfmt) * o.channels;
-    int max = av.swr_get_out_samples(o.swr, f->nb_samples) + 32;
-    o.audio_tmp.resize((size_t)max * bps);
+    int out_n = av.swr_get_out_samples(o.swr, f->nb_samples);
+    if (bps <= 0 || o.rate <= 0 || out_n < 0) return E_FAIL;
+    int max = out_n + 32;
+    o.audio_tmp.resize((size_t)max * (size_t)bps);
     uint8_t *outp = o.audio_tmp.data();
     int got = av.swr_convert(o.swr, &outp, max, (const uint8_t **)f->extended_data, f->nb_samples);
     if (got < 0) return E_FAIL;
     LONGLONG ts = pts != AV_NOPTS_VALUE ? tt_av_to_100ns(pts, tb) : o.next_ts >= 0 ? o.next_ts : 0;
     LONGLONG dur = (LONGLONG)((double)got * 1e7 / o.rate);
     o.next_ts = ts + dur;
-    HRESULT hr = tt_av_sample(o.audio_tmp.data(), (size_t)got * bps, ts, dur, out);
+    HRESULT hr = tt_av_sample(o.audio_tmp.data(), (size_t)got * (size_t)bps, ts, dur, out);
     if (hr >= 0) (*out)->SetUINT32(MFSampleExtension_CleanPoint, 1);
     return hr;
 }
