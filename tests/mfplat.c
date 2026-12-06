@@ -3893,13 +3893,17 @@ static void test_audio_mft_fifo_edges(void)
         CHECK(pull_audio_chunk_387(res, 0, collected + 100, &got, &oflags, NULL, NULL) == S_OK && got == 412 && oflags == 0);
         CHECK(memcmp(collected, in_pcm, 512) == 0);
 
-        /* Clearing output type while FIFO has data must fail safely with MF_E_TRANSFORM_TYPE_NOT_SET */
+        /* Clearing output type while FIFO has data must clear FIFO & fail safely with MF_E_TRANSFORM_TYPE_NOT_SET */
         in_s = make_audio_sample_387((const BYTE *)in_pcm, 512, 4000000, 26666);
         CHECK(IMFTransform_ProcessInput(res, 0, in_s, 0) == S_OK);
         IMFSample_Release(in_s);
         CHECK(pull_audio_chunk_387(res, 100, scratch, &got, &oflags, NULL, NULL) == S_OK && got == 100);
         CHECK(IMFTransform_SetOutputType(res, 0, NULL, 0) == S_OK);
+        DWORD in_st = 0;
+        CHECK(IMFTransform_GetInputStatus(res, 0, &in_st) == S_OK && in_st == MFT_INPUT_STATUS_ACCEPT_DATA);
         CHECK(pull_audio_chunk_387(res, 100, scratch, &got, &oflags, NULL, NULL) == MF_E_TRANSFORM_TYPE_NOT_SET);
+        CHECK(IMFTransform_SetOutputType(res, 0, pcm, 0) == S_OK);
+        CHECK(pull_audio_chunk_387(res, 100, scratch, &got, &oflags, NULL, NULL) == MF_E_TRANSFORM_NEED_MORE_INPUT);
 
         IMFMediaType_Release(pcm);
         IMFTransform_Release(res);
@@ -3921,11 +3925,15 @@ static void test_audio_mft_fifo_edges(void)
             }
             DWORD total_bytes = 0, incomplete_hits = 0, got = 0, oflags = 0;
             BYTE chunk[512];
-            LONGLONG last_ts = -1;
-            int monotonic_ok = 1;
+            LONGLONG last_ts = 0;
+            int have_ts = 0, monotonic_ok = 1;
             for (int k = 0; k < 200; k++) {
                 HRESULT hr;
-                while ((hr = pull_audio_chunk_387(aac, sizeof chunk, chunk, &got, &oflags, &last_ts, NULL)) == S_OK) {
+                LONGLONG ts_chunk = 0;
+                while ((hr = pull_audio_chunk_387(aac, sizeof chunk, chunk, &got, &oflags, &ts_chunk, NULL)) == S_OK) {
+                    if (have_ts && ts_chunk < last_ts) monotonic_ok = 0;
+                    last_ts = ts_chunk;
+                    have_ts = 1;
                     total_bytes += got;
                     if (oflags & MFT_OUTPUT_DATA_BUFFER_INCOMPLETE) incomplete_hits++;
                 }
@@ -3933,9 +3941,10 @@ static void test_audio_mft_fifo_edges(void)
                 DWORD act = 0, flags = 0; LONGLONG ts = 0; IMFSample *in = NULL;
                 if (IMFSourceReader_ReadSample(r, MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &act, &flags, &ts, &in) != S_OK || !in) {
                     CHECK(IMFTransform_ProcessMessage(aac, MFT_MESSAGE_COMMAND_DRAIN, 0) == S_OK);
-                    while (pull_audio_chunk_387(aac, sizeof chunk, chunk, &got, &oflags, &ts, NULL) == S_OK) {
-                        if (ts < last_ts) monotonic_ok = 0;
-                        last_ts = ts;
+                    while (pull_audio_chunk_387(aac, sizeof chunk, chunk, &got, &oflags, &ts_chunk, NULL) == S_OK) {
+                        if (have_ts && ts_chunk < last_ts) monotonic_ok = 0;
+                        last_ts = ts_chunk;
+                        have_ts = 1;
                         total_bytes += got;
                         if (oflags & MFT_OUTPUT_DATA_BUFFER_INCOMPLETE) incomplete_hits++;
                     }
