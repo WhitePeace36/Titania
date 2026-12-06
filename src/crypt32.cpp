@@ -1079,9 +1079,11 @@ static WINAPI BOOL tt_CertControlStore(void *h, DWORD flags, DWORD ctrl, const v
 }
 static WINAPI BOOL tt_CertAddStoreToCollection(void *coll, void *sib, DWORD flags, DWORD prio)
 {
-    store *c = as_store(coll), *s = as_store(sib);
-    if (!c || !s) return fail(E_INVALIDARG_);
-    if (c->kind != SK_COLLECTION) return fail(E_INVALIDARG_);
+    store *c = as_store(coll);
+    if (!c || c->kind != SK_COLLECTION) return fail(E_INVALIDARG_);
+    if (!sib) return TRUE;
+    store *s = as_store(sib);
+    if (!s) return fail(E_INVALIDARG_);
     if (c == s) return TRUE;
     coll_add(c, s, flags, prio);
     return TRUE;
@@ -1230,9 +1232,17 @@ static WINAPI BOOL tt_CertAddCTLLinkToStore(void *s, const CTL_CONTEXT *c, DWORD
 
 static const void *enum_ctx(ctype t, void *h, const void *prev_pub)
 {
-    store *s = as_store(h);
     context *prev = prev_pub ? as_ctx(prev_pub) : nullptr;
-    if (!s || (prev_pub && (!prev || prev->d->type != t))) return (void *)(intptr_t)fail(E_INVALIDARG_);
+    if (prev_pub && (!prev || prev->d->type != t)) return (void *)(intptr_t)fail(E_INVALIDARG_);
+    if (!h) {
+        if (prev) ctx_release(prev);
+        return (void *)(intptr_t)fail(E_NOT_FOUND);
+    }
+    store *s = as_store(h);
+    if (!s) {
+        if (prev) ctx_release(prev);
+        return (void *)(intptr_t)fail(E_INVALIDARG_);
+    }
     if (prev && prev->st != s) { ctx_release(prev); return (void *)(intptr_t)fail(E_INVALIDARG_); }
     context *n = enum_next(s, t, prev);
     if (prev) ctx_release(prev);

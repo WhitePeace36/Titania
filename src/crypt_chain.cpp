@@ -1187,13 +1187,15 @@ static WINAPI const CHAIN *tt_CertFindChainInStore(void *s, DWORD enc, DWORD fla
     (void)enc;
     const CERT_CONTEXT *start = nullptr;
     if (prev) { start = dupc(prev->rgpChain[0]->rgpElement[0]->pCertContext); tt_CertFreeCertificateChain(prev); }
-    if (type != 1 /* CERT_CHAIN_FIND_BY_ISSUER */ || !para || !store_is(s)) { if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_); }
+    if (type != 1 /* CERT_CHAIN_FIND_BY_ISSUER */ || !para) { if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_); }
     DWORD fbi_cb = 0;
     memcpy(&fbi_cb, para, sizeof fbi_cb);
     if (fbi_cb < offsetof(FIND_BY_ISSUER, pdwIssuerChainIndex)) { if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_); }
     FIND_BY_ISSUER fbi = {};
     memcpy(&fbi, para, fbi_cb < sizeof fbi ? fbi_cb : sizeof fbi);
     if (fbi.cIssuer && !fbi.rgIssuer) { if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_); }
+    if (!s) { if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_NOT_FOUND); }
+    if (!store_is(s)) { if (start) cert_free(start); return (const CHAIN *)(intptr_t)fail(E_INVALIDARG_); }
     typedef const CERT_CONTEXT *(WINAPI *enum_t)(void *, const CERT_CONTEXT *);
     enum_t en = api<enum_t>("crypt32", "CertEnumCertificatesInStore");
     /* the prev chain's end certificate is not necessarily a context of s: find its position */

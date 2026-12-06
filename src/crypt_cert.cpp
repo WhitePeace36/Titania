@@ -784,6 +784,7 @@ static WINAPI BOOL tt_CertVerifySubjectCertificateContext(const CERT_CONTEXT *su
 static WINAPI const CERT_CONTEXT *tt_CertGetIssuerCertificateFromStore(void *s, const CERT_CONTEXT *subject, const CERT_CONTEXT *prev, DWORD *flags)
 {
     if (!subject || !flags || (*flags & ~0x30007u)) { if (prev) cert_free(prev); return (const CERT_CONTEXT *)(intptr_t)fail(E_INVALIDARG_); }
+    if (!s) { if (prev) cert_free(prev); return (const CERT_CONTEXT *)(intptr_t)fail(E_NOT_FOUND); }
     if (blob_eq(subject->pCertInfo->Subject, subject->pCertInfo->Issuer) && !prev) {
         /* self-signed: no issuer to find */
         DWORD err;
@@ -826,7 +827,7 @@ static WINAPI const CRL_CONTEXT *tt_CertFindCRLInStore(void *s, DWORD enc, DWORD
         }
         if (m) return c;
     }
-    tt_set_last_error(E_NOT_FOUND);
+    if (tt_get_last_error() != E_INVALIDARG_) tt_set_last_error(E_NOT_FOUND);
     return nullptr;
 }
 static WINAPI const CRL_CONTEXT *tt_CertGetCRLFromStore(void *s, const CERT_CONTEXT *issuer, const CRL_CONTEXT *prev, DWORD *flags)
@@ -940,7 +941,7 @@ static WINAPI const CTL_CONTEXT *tt_CertFindCTLInStore(void *s, DWORD enc, DWORD
         }
         if (m) return c;
     }
-    tt_set_last_error(E_NOT_FOUND);
+    if (tt_get_last_error() != E_INVALIDARG_) tt_set_last_error(E_NOT_FOUND);
     return nullptr;
 }
 
