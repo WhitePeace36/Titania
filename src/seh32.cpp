@@ -138,6 +138,7 @@ static WINAPI ULONG tt_RemoveVectoredExceptionHandler(void *h) { return remove_v
 static WINAPI void *tt_AddVectoredContinueHandler(ULONG first, veh_fn fn) { return add_veh(&vch_list, first, fn); }
 static WINAPI ULONG tt_RemoveVectoredContinueHandler(void *h) { return remove_veh(&vch_list, h); }
 static WINAPI veh_fn tt_SetUnhandledExceptionFilter(veh_fn f) { return __atomic_exchange_n(&top_filter, f, __ATOMIC_ACQ_REL); }
+static WINAPI void tt_RtlSetUnhandledExceptionFilter(veh_fn f) { __atomic_store_n(&top_filter, f, __ATOMIC_RELEASE); }
 /* UnhandledExceptionFilter: the program's top-level filter (SetUnhandledExceptionFilter) decides first;
  * EXCEPTION_CONTINUE_SEARCH from it (or no filter) is EXCEPTION_EXECUTE_HANDLER, the process' end (no
  * debugger is ever attached). The CRT's __report_gsfailure/abort and crash reporters' __except blocks
@@ -1205,6 +1206,7 @@ TT_EXPORTS("ntdll", seh_nt32,
     { "KiUserExceptionDispatcher", (void *)tt_KiUserExceptionDispatcher },
     { "RtlRestoreContext", (void *)tt_RtlRestoreContext },
     { "_chkstk", (void *)tt__chkstk }, { "_alloca_probe", (void *)tt__alloca_probe },
+    TT_X(RtlSetUnhandledExceptionFilter),
     { "RtlAddVectoredContinueHandler", (void *)tt_AddVectoredContinueHandler },
     { "RtlRemoveVectoredContinueHandler", (void *)tt_RemoveVectoredContinueHandler })
 TT_EXPORTS("kernel32", seh_test, TT_X(TitaniaSehGuardTest))

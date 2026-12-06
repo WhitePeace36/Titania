@@ -60,6 +60,7 @@ typedef struct dyn_table {
     dyn_retire retire;   /* first field: retired nodes are freed directly */
     RUNTIME_FUNCTION *table; DWORD count; DWORD64 base, start, end;
     RUNTIME_FUNCTION *(WINAPI *callback)(DWORD64 pc, void *ctx); void *ctx;
+    bool unsorted;
     struct dyn_table *next;
 } dyn_table;
 struct dyn_snap {
@@ -120,6 +121,15 @@ static RUNTIME_FUNCTION *search_table(RUNTIME_FUNCTION *t, DWORD n, DWORD rva)
     return NULL;
 }
 
+static RUNTIME_FUNCTION *search_dyn_table(const dyn_table *d, DWORD n, DWORD rva)
+{
+    if (!d->table || !n) return NULL;
+    if (!d->unsorted) return search_table(d->table, n, rva);
+    for (DWORD i = 0; i < n; i++)
+        if (rva >= d->table[i].BeginAddress && rva < d->table[i].EndAddress) return &d->table[i];
+    return NULL;
+}
+
 static __thread volatile sig_atomic_t in_fatal_crash;
 
 static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_code, bool allow_cb = true)
@@ -131,25 +141,79 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
         *known_code = true;
         *base = (DWORD64)m->base;
         if (m->pdata) fe = search_table(m->pdata, m->npdata, (DWORD)(pc - *base));
-    } else if (!in_fatal_crash && __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE)) {   /* lock-free RCU snapshot: safe inside signal handlers */
+    }
+    if (!fe && !in_fatal_crash && __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE)) {   /* lock-free RCU snapshot: safe inside signal handlers */
         __atomic_fetch_add(&dyn_readers, 1, __ATOMIC_SEQ_CST);
         dyn_snap *s = __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE);
-        RUNTIME_FUNCTION *(WINAPI *cb)(DWORD64, void *) = NULL;
-        void *cb_ctx = NULL;
+        struct dyn_cb_hit { RUNTIME_FUNCTION *(WINAPI *cb)(DWORD64, void *); void *ctx; DWORD64 base; } cbs[16];
+        size_t ncbs = 0;
         for (size_t i = 0; s && i < s->count; i++) {
             dyn_table *d = s->items[i];
             if (pc < d->start || pc >= d->end) continue;
             *known_code = true;
-            *base = d->base;
-            if (d->callback) { cb = d->callback; cb_ctx = d->ctx; }
-            else fe = search_table(d->table, __atomic_load_n(&d->count, __ATOMIC_ACQUIRE), (DWORD)(pc - d->base));
-            break;
+            if (d->callback) {
+                if (ncbs < 16) cbs[ncbs++] = { d->callback, d->ctx, d->base };
+            } else if (pc - d->base <= 0xFFFFFFFFULL) {
+                fe = search_dyn_table(d, __atomic_load_n(&d->count, __ATOMIC_ACQUIRE), (DWORD)(pc - d->base));
+                if (fe) { *base = d->base; break; }
+            }
         }
         __atomic_fetch_sub(&dyn_readers, 1, __ATOMIC_RELEASE);
-        if (cb && allow_cb) { tt::AppCall app; fe = cb(pc, cb_ctx); }   /* guest JIT callback: never in signal context or under dyn_lock */
+        if (!fe && allow_cb) {
+            for (size_t i = 0; i < ncbs; i++) {
+                { tt::AppCall app; fe = cbs[i].cb(pc, cbs[i].ctx); }   /* guest JIT callback: never in signal context or under dyn_lock */
+                if (fe) { *base = cbs[i].base; break; }
+            }
+        }
     }
     while (fe && (fe->UnwindData & 1)) fe = (RUNTIME_FUNCTION *)(*base + (fe->UnwindData & ~1u));
     return fe;
+}
+
+static WINAPI RUNTIME_FUNCTION *tt_RtlLookupFunctionTable(DWORD64 pc, DWORD64 *base, ULONG *len)
+{
+    if (base) *base = 0;
+    if (len) *len = 0;
+    tt_module *m = tt_find_module_by_addr((void *)pc);
+    if (m && !m->builtin) {
+        if (base) *base = (DWORD64)m->base;
+        if (m->pdata && m->npdata) {
+            if (len) *len = m->npdata * (ULONG)sizeof(RUNTIME_FUNCTION);
+            return m->pdata;
+        }
+    }
+    if (!in_fatal_crash && __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE)) {
+        __atomic_fetch_add(&dyn_readers, 1, __ATOMIC_SEQ_CST);
+        dyn_snap *s = __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE);
+        RUNTIME_FUNCTION *tab = NULL;
+        DWORD64 tab_base = 0;
+        ULONG tab_len = 0;
+        for (size_t i = 0; s && i < s->count; i++) {
+            dyn_table *d = s->items[i];
+            if (pc < d->start || pc >= d->end) continue;
+            if (d->callback || !d->table) continue;
+            DWORD cnt = __atomic_load_n(&d->count, __ATOMIC_ACQUIRE);
+            if (!cnt) continue;
+            if (pc - d->base <= 0xFFFFFFFFULL && search_dyn_table(d, cnt, (DWORD)(pc - d->base))) {
+                tab = d->table;
+                tab_base = d->base;
+                tab_len = cnt * (ULONG)sizeof(RUNTIME_FUNCTION);
+                break;
+            }
+            if (!tab) {
+                tab = d->table;
+                tab_base = d->base;
+                tab_len = cnt * (ULONG)sizeof(RUNTIME_FUNCTION);
+            }
+        }
+        __atomic_fetch_sub(&dyn_readers, 1, __ATOMIC_RELEASE);
+        if (tab) {
+            if (base) *base = tab_base;
+            if (len) *len = tab_len;
+            return tab;
+        }
+    }
+    return NULL;
 }
 
 static WINAPI RUNTIME_FUNCTION *tt_RtlLookupFunctionEntry(DWORD64 pc, DWORD64 *base, void *hist)
@@ -161,10 +225,31 @@ static WINAPI RUNTIME_FUNCTION *tt_RtlLookupFunctionEntry(DWORD64 pc, DWORD64 *b
 
 static WINAPI BOOLEAN tt_RtlAddFunctionTable(RUNTIME_FUNCTION *t, DWORD n, DWORD64 base)
 {
+    if (!t && n) return FALSE;
     dyn_table *d = ((dyn_table*)calloc(1, sizeof *d));
     if (!d) return FALSE;
     d->table = t; d->count = n; d->base = base;
-    d->start = base + (n ? t[0].BeginAddress : 0); d->end = base + (n ? t[n - 1].EndAddress : 0);
+    DWORD min_begin = 0, max_end = 0;
+    bool has_range = false, unsorted = false;
+    for (DWORD i = 0; i < n; i++) {
+        if (i > 0 && (t[i].BeginAddress < t[i - 1].BeginAddress || t[i].BeginAddress < t[i - 1].EndAddress))
+            unsorted = true;
+        if (t[i].EndAddress <= t[i].BeginAddress) {
+            unsorted = true;
+            continue;
+        }
+        if (!has_range) {
+            min_begin = t[i].BeginAddress;
+            max_end = t[i].EndAddress;
+            has_range = true;
+        } else {
+            if (t[i].BeginAddress < min_begin) min_begin = t[i].BeginAddress;
+            if (t[i].EndAddress > max_end) max_end = t[i].EndAddress;
+        }
+    }
+    d->start = has_range ? base + min_begin : base;
+    d->end = has_range ? base + max_end : base;
+    d->unsorted = unsorted;
     pthread_mutex_lock(&dyn_lock);
     bool ok = dyn_publish_locked(d, NULL);
     pthread_mutex_unlock(&dyn_lock);
@@ -547,6 +632,7 @@ static WINAPI ULONG tt_RemoveVectoredExceptionHandler(void *h) { return remove_v
 static WINAPI void *tt_AddVectoredContinueHandler(ULONG first, veh_fn fn) { return add_veh(&vch_list, first, fn); }
 static WINAPI ULONG tt_RemoveVectoredContinueHandler(void *h) { return remove_veh(&vch_list, h); }
 static WINAPI veh_fn tt_SetUnhandledExceptionFilter(veh_fn f) { return __atomic_exchange_n(&top_filter, f, __ATOMIC_ACQ_REL); }
+static WINAPI void tt_RtlSetUnhandledExceptionFilter(veh_fn f) { __atomic_store_n(&top_filter, f, __ATOMIC_RELEASE); }
 /* UnhandledExceptionFilter: the program's top-level filter (SetUnhandledExceptionFilter) decides first;
  * EXCEPTION_CONTINUE_SEARCH from it (or no filter) is EXCEPTION_EXECUTE_HANDLER, the process' end (no
  * debugger is ever attached). The CRT's __report_gsfailure/abort and crash reporters' __except blocks
@@ -721,15 +807,33 @@ static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int block
                     else slen += snprintf(sl + slen, sizeof sl - slen, " %#lx", (unsigned long)spw[i]);
                 }
                 tt_log("%s\n", sl);
-                uintptr_t code_at = (uintptr_t)rec->ExceptionAddress ? (uintptr_t)rec->ExceptionAddress : (spw[0] >= 16 ? spw[0] - 16 : 0);
-                size_t cw0 = 0, cw1 = 0;
-                if (code_at && tt_seh_safe_read(code_at, &cw0, sizeof cw0)) {
-                    if (code_at + 8 > code_at) tt_seh_safe_read(code_at + 8, &cw1, sizeof cw1);
-                    uint8_t cb[16]; memcpy(cb, &cw0, 8); memcpy(cb + 8, &cw1, 8);
-                    tt_log("  code@%#lx: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
-                           (unsigned long)code_at, cb[0], cb[1], cb[2], cb[3], cb[4], cb[5], cb[6], cb[7],
-                           cb[8], cb[9], cb[10], cb[11], cb[12], cb[13], cb[14], cb[15]);
+            }
+            uintptr_t code_at = (uintptr_t)rec->ExceptionAddress ? (uintptr_t)rec->ExceptionAddress : (nsp > 0 && spw[0] >= 16 ? spw[0] - 16 : 0);
+            if (code_at >= 16) {
+                uint8_t pre[16] = {};
+                uintptr_t pre_at = code_at - 16;
+                size_t pre_n = 16;
+                if (!tt_seh_safe_read(pre_at, pre, pre_n)) {
+                    size_t off = (size_t)(code_at & 4095u);
+                    if (off > 0 && off < 16 && tt_seh_safe_read(code_at - off, pre, off)) {
+                        pre_at = code_at - off;
+                        pre_n = off;
+                    } else pre_n = 0;
                 }
+                if (pre_n > 0) {
+                    char pl[128]; int plen = snprintf(pl, sizeof pl, "  code@%#lx (RIP-%zu):", (unsigned long)pre_at, pre_n);
+                    for (size_t i = 0; i < pre_n && plen < (int)sizeof pl - 4; i++)
+                        plen += snprintf(pl + plen, sizeof pl - plen, " %02x", pre[i]);
+                    tt_log("%s\n", pl);
+                }
+            }
+            size_t cw0 = 0, cw1 = 0;
+            if (code_at && tt_seh_safe_read(code_at, &cw0, sizeof cw0)) {
+                if (code_at + 8 > code_at) tt_seh_safe_read(code_at + 8, &cw1, sizeof cw1);
+                uint8_t cb[16]; memcpy(cb, &cw0, 8); memcpy(cb + 8, &cw1, 8);
+                tt_log("  code@%#lx: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                       (unsigned long)code_at, cb[0], cb[1], cb[2], cb[3], cb[4], cb[5], cb[6], cb[7],
+                       cb[8], cb[9], cb[10], cb[11], cb[12], cb[13], cb[14], cb[15]);
             }
         }
     } else if (cname) {
@@ -1983,6 +2087,7 @@ TT_EXPORTS("ntdll", seh_nt, TT_X(NtContinue), { "ZwContinue", (void *)tt_NtConti
            TT_X(NtRaiseException), { "ZwRaiseException", (void *)tt_NtRaiseException },
            { "KiUserExceptionDispatcher", (void *)tt_KiUserExceptionDispatcher },
            { "__chkstk", (void *)tt___chkstk },
+           TT_X(RtlLookupFunctionTable), TT_X(RtlSetUnhandledExceptionFilter),
            { "RtlAddVectoredContinueHandler", (void *)tt_AddVectoredContinueHandler },
            { "RtlRemoveVectoredContinueHandler", (void *)tt_RemoveVectoredContinueHandler })
 TT_EXPORTS("kernel32", seh_test, TT_X(TitaniaSehGuardTest))
