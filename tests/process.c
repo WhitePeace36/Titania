@@ -3973,6 +3973,27 @@ static __attribute__((noinline)) int exit_trace(int damage)
     }
     if (gso && gso != probe) VirtualQuery(gso, &mbi, sizeof mbi);
     VirtualQuery(probe, &mbi, sizeof mbi);
+    /* Topic 383 H1: VirtualQuery on a reprotected builtin PE thunk under TITANIA_DEBUG=1 must not
+     * fault on PAGE_NOACCESS or consume PAGE_GUARD. */
+    if (gso && !damage) {
+        DWORD oldp = 0, tmp = 0;
+        if (!VirtualProtect(gso, 1, PAGE_NOACCESS, &oldp)) { printf("EXITTRACE FAIL: VP NOACCESS %lu\n", GetLastError()); return 1; }
+        memset(&mbi, 0, sizeof mbi);
+        if (!VirtualQuery(gso, &mbi, sizeof mbi) || mbi.Protect != PAGE_NOACCESS) {
+            VirtualProtect(gso, 1, oldp, &tmp);
+            printf("EXITTRACE FAIL: VQ NOACCESS prot=%#lx\n", (unsigned long)mbi.Protect); return 1;
+        }
+        if (!VirtualProtect(gso, 1, PAGE_EXECUTE_READ | PAGE_GUARD, &tmp)) {
+            VirtualProtect(gso, 1, oldp, &tmp);
+            printf("EXITTRACE FAIL: VP GUARD %lu\n", GetLastError()); return 1;
+        }
+        memset(&mbi, 0, sizeof mbi);
+        if (!VirtualQuery(gso, &mbi, sizeof mbi) || mbi.Protect != (PAGE_EXECUTE_READ | PAGE_GUARD)) {
+            VirtualProtect(gso, 1, oldp, &tmp);
+            printf("EXITTRACE FAIL: VQ GUARD prot=%#lx\n", (unsigned long)mbi.Protect); return 1;
+        }
+        VirtualProtect(gso, 1, oldp, &tmp);
+    }
     if (damage) {
         BYTE *hdr = (BYTE *)GetModuleHandleA(NULL);
         DWORD old;

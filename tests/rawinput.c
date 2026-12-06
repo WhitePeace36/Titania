@@ -302,6 +302,13 @@ static void test_buffer(void)
     sz = sizeof(RAWINPUTHEADER);
     CHECK(GetRawInputData((HRAWINPUT)m.lParam, RID_HEADER, &ri, &sz, sizeof(RAWINPUTHEADER)) == sizeof(RAWINPUTHEADER) &&
           ri.header.dwSize == sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE) && ri.header.dwType == RIM_TYPEMOUSE);
+    /* Topic 383 M3: ERROR_INSUFFICIENT_BUFFER must write required size back to *pcbSize */
+    sz = 4; SetLastError(0xdeadbeef);
+    CHECK(GetRawInputData((HRAWINPUT)m.lParam, RID_INPUT, &ri, &sz, sizeof(RAWINPUTHEADER)) == (UINT)-1 &&
+          GetLastError() == ERROR_INSUFFICIENT_BUFFER && sz == sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE));
+    sz = 4; SetLastError(0xdeadbeef);
+    CHECK(GetRawInputData((HRAWINPUT)m.lParam, RID_HEADER, &ri, &sz, sizeof(RAWINPUTHEADER)) == (UINT)-1 &&
+          GetLastError() == ERROR_INSUFFICIENT_BUFFER && sz == sizeof(RAWINPUTHEADER));
     size = sizeof buf;
     CHECK(GetRawInputBuffer((RAWINPUT *)buf, &size, sizeof(RAWINPUTHEADER)) == 1);
     sz = sizeof ri; SetLastError(0xdeadbeef);
