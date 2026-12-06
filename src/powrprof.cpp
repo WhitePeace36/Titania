@@ -1,0 +1,952 @@
+/*
+ * powrprof.dll: Power Management Profile & Settings API.
+ *
+ * Implements:
+ *  - Legacy power schemes & policies (CanUserWritePwrScheme, GetActivePwrScheme,
+ *    SetActivePwrScheme, EnumPwrSchemes, Read/Write/DeletePwrScheme,
+ *    Read/WriteGlobalPwrPolicy, GetCurrentPowerPolicies, Read/WriteProcessorPwrScheme,
+ *    GetPwrCapabilities, GetPwrDiskSpindownRange, IsAdminOverrideActive,
+ *    IsPwrSuspendAllowed, IsPwrHibernateAllowed, IsPwrShutdownAllowed, SetSuspendState).
+ *  - Modern GUID-based power schemes & settings (PowerGetActiveScheme, PowerSetActiveScheme,
+ *    PowerEnumerate, PowerReadFriendlyName, PowerReadAC/DCValue, PowerReadAC/DCValueIndex,
+ *    PowerWriteAC/DCValueIndex, PowerDeterminePlatformRole/Ex).
+ *  - Power notifications (PowerRegisterSuspendResumeNotification,
+ *    PowerUnregisterSuspendResumeNotification, PowerSettingRegisterNotification,
+ *    PowerSettingUnregisterNotification, PowerRegisterForEffectivePowerModeNotifications,
+ *    PowerUnregisterFromEffectivePowerModeNotifications).
+ *  - CallNtPowerInformation (and ntdll!NtPowerInformation / ZwPowerInformation).
+ */
+#include "titania.h"
+#include "com.h"
+#include <dirent.h>
+#include <unistd.h>
+#include <algorithm>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace {
+
+/* ABI structures matching Windows powrprof.h / winnt.h on both x86 and x64 */
+struct POWER_ACTION_POLICY_ {
+    DWORD Action;
+    ULONG Flags;
+    ULONG EventCode;
+};
+
+struct SYSTEM_POWER_LEVEL_ {
+    BOOLEAN Enable;
+    BYTE    Spare[3];
+    ULONG   BatteryLevel;
+    POWER_ACTION_POLICY_ PowerPolicy;
+    DWORD   MinSystemState;
+};
+
+struct GLOBAL_USER_POWER_POLICY_ {
+    ULONG Revision;
+    POWER_ACTION_POLICY_ PowerButtonAc;
+    POWER_ACTION_POLICY_ PowerButtonDc;
+    POWER_ACTION_POLICY_ SleepButtonAc;
+    POWER_ACTION_POLICY_ SleepButtonDc;
+    POWER_ACTION_POLICY_ LidCloseAc;
+    POWER_ACTION_POLICY_ LidCloseDc;
+    SYSTEM_POWER_LEVEL_ DischargePolicy[4];
+    ULONG GlobalFlags;
+};
+
+struct GLOBAL_MACHINE_POWER_POLICY_ {
+    ULONG Revision;
+    DWORD LidOpenWakeAc;
+    DWORD LidOpenWakeDc;
+    ULONG BroadcastCapacityResolution;
+};
+
+struct GLOBAL_POWER_POLICY_ {
+    GLOBAL_USER_POWER_POLICY_ user;
+    GLOBAL_MACHINE_POWER_POLICY_ mach;
+};
+static_assert(sizeof(GLOBAL_POWER_POLICY_) == 192);
+
+struct USER_POWER_POLICY_ {
+    ULONG Revision;
+    POWER_ACTION_POLICY_ IdleAc;
+    POWER_ACTION_POLICY_ IdleDc;
+    ULONG IdleTimeoutAc;
+    ULONG IdleTimeoutDc;
+    BYTE  IdleSensitivityAc;
+    BYTE  IdleSensitivityDc;
+    BYTE  ThrottlePolicyAc;
+    BYTE  ThrottlePolicyDc;
+    DWORD MaxSleepAc;
+    DWORD MaxSleepDc;
+    ULONG Reserved[2];
+    ULONG VideoTimeoutAc;
+    ULONG VideoTimeoutDc;
+    ULONG SpindownTimeoutAc;
+    ULONG SpindownTimeoutDc;
+    BOOLEAN OptimizeForPowerAc;
+    BOOLEAN OptimizeForPowerDc;
+    BYTE  FanThrottleToleranceAc;
+    BYTE  FanThrottleToleranceDc;
+    BYTE  ForcedThrottleAc;
+    BYTE  ForcedThrottleDc;
+};
+
+struct MACHINE_POWER_POLICY_ {
+    ULONG Revision;
+    DWORD MinSleepAc;
+    DWORD MinSleepDc;
+    DWORD ReducedLatencySleepAc;
+    DWORD ReducedLatencySleepDc;
+    ULONG DozeTimeoutAc;
+    ULONG DozeTimeoutDc;
+    ULONG DozeS4TimeoutAc;
+    ULONG DozeS4TimeoutDc;
+    BYTE  MinThrottleAc;
+    BYTE  MinThrottleDc;
+    BYTE  pad1[2];
+    POWER_ACTION_POLICY_ OverThrottledAc;
+    POWER_ACTION_POLICY_ OverThrottledDc;
+};
+
+struct POWER_POLICY_ {
+    USER_POWER_POLICY_ user;
+    MACHINE_POWER_POLICY_ mach;
+};
+static_assert(sizeof(POWER_POLICY_) == 144);
+
+struct PROCESSOR_POWER_POLICY_INFO_ {
+    DWORD TimeCheck;
+    DWORD DemoteLimit;
+    DWORD PromoteLimit;
+    BYTE  DemotePercent;
+    BYTE  PromotePercent;
+    BYTE  Spare[2];
+    DWORD Flags;
+};
+
+struct PROCESSOR_POWER_POLICY_ {
+    DWORD Revision;
+    BYTE  DynamicThrottle;
+    BYTE  Spare[3];
+    DWORD Flags;
+    DWORD PolicyCount;
+    PROCESSOR_POWER_POLICY_INFO_ Policy[3];
+};
+
+struct MACHINE_PROCESSOR_POWER_POLICY_ {
+    ULONG Revision;
+    PROCESSOR_POWER_POLICY_ ProcessorPolicyAc;
+    PROCESSOR_POWER_POLICY_ ProcessorPolicyDc;
+};
+static_assert(sizeof(MACHINE_PROCESSOR_POWER_POLICY_) == 156);
+
+struct BATTERY_REPORTING_SCALE_ {
+    DWORD Granularity;
+    DWORD Capacity;
+};
+
+struct SYSTEM_POWER_CAPABILITIES_ {
+    BOOLEAN PowerButtonPresent;
+    BOOLEAN SleepButtonPresent;
+    BOOLEAN LidPresent;
+    BOOLEAN SystemS1;
+    BOOLEAN SystemS2;
+    BOOLEAN SystemS3;
+    BOOLEAN SystemS4;
+    BOOLEAN SystemS5;
+    BOOLEAN HiberFilePresent;
+    BOOLEAN FullWake;
+    BOOLEAN VideoDimPresent;
+    BOOLEAN ApmPresent;
+    BOOLEAN UpsPresent;
+    BOOLEAN ThermalControl;
+    BOOLEAN ProcessorThrottle;
+    BYTE    ProcessorMinThrottle;
+    BYTE    ProcessorMaxThrottle;
+    BOOLEAN FastSystemS4;
+    BOOLEAN Hiberboot;
+    BOOLEAN WakeAlarmPresent;
+    BOOLEAN AoAc;
+    BOOLEAN DiskSpinDown;
+    BYTE    HiberFileType;
+    BOOLEAN AoAcConnectivitySupported;
+    BYTE    spare3[6];
+    BOOLEAN SystemBatteriesPresent;
+    BOOLEAN BatteriesAreShortTerm;
+    BATTERY_REPORTING_SCALE_ BatteryScale[3];
+    DWORD   AcOnLineWake;
+    DWORD   SoftLidWake;
+    DWORD   RtcWake;
+    DWORD   MinDeviceWakeState;
+    DWORD   DefaultLowLatencyWake;
+};
+static_assert(sizeof(SYSTEM_POWER_CAPABILITIES_) == 76);
+
+struct ADMINISTRATOR_POWER_POLICY_ {
+    DWORD MinSleep;
+    DWORD MaxSleep;
+    DWORD MinVideoTimeout;
+    DWORD MaxVideoTimeout;
+    DWORD MinSpindownTimeout;
+    DWORD MaxSpindownTimeout;
+};
+static_assert(sizeof(ADMINISTRATOR_POWER_POLICY_) == 24);
+
+struct PROC_POWER_INFO_ {
+    ULONG Number, MaxMhz, CurrentMhz, MhzLimit, MaxIdleState, CurrentIdleState;
+};
+
+struct DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS_ {
+    ULONG (WINAPI *Callback)(void *Context, ULONG Type, void *Setting);
+    void *Context;
+};
+
+typedef BOOLEAN (WINAPI *PWRSCHEMESENUMPROC_)(UINT, DWORD, LPWSTR, DWORD, LPWSTR, POWER_POLICY_ *, LPARAM);
+typedef void (WINAPI *EFFECTIVE_POWER_MODE_CALLBACK_)(int Mode, void *Context);
+
+constexpr GUID pwr_guid(uint32_t d1, uint16_t d2, uint16_t d3,
+                        uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3,
+                        uint8_t b4, uint8_t b5, uint8_t b6, uint8_t b7)
+{
+    return GUID{ d1, d2, d3, { b0, b1, b2, b3, b4, b5, b6, b7 } };
+}
+bool guid_eq(const GUID &a, const GUID &b) { return memcmp(&a, &b, sizeof(GUID)) == 0; }
+
+const GUID GUID_BALANCED    = pwr_guid(0x381b4222, 0xf694, 0x41f0, 0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e);
+const GUID GUID_HIGH_PERF   = pwr_guid(0x8c5e7fda, 0xe8bf, 0x4a96, 0x9a, 0x85, 0xa6, 0xe2, 0x3a, 0x8c, 0x63, 0x5c);
+const GUID GUID_POWER_SAVER = pwr_guid(0xa1841308, 0x3541, 0x4fab, 0xbc, 0x81, 0xf7, 0x15, 0x56, 0xf2, 0x0b, 0x4a);
+
+const GUID SUB_VIDEO   = pwr_guid(0x7516b95f, 0xf776, 0x4464, 0x8c, 0x53, 0x06, 0x16, 0x7f, 0x40, 0xcc, 0x99);
+const GUID SUB_SLEEP   = pwr_guid(0x238c9fa8, 0x0aad, 0x41ed, 0x83, 0xf4, 0x97, 0xbe, 0x24, 0x2c, 0x8f, 0x20);
+const GUID SUB_BUTTONS = pwr_guid(0x4f971e89, 0xeebd, 0x4455, 0xa8, 0xde, 0x9e, 0x59, 0x04, 0x0e, 0x73, 0x47);
+const GUID SUB_PROC    = pwr_guid(0x54533251, 0x82be, 0x4824, 0x96, 0xc1, 0x47, 0xb6, 0x0b, 0x74, 0x0d, 0x00);
+const GUID SUB_DISK    = pwr_guid(0x0012ee47, 0x9041, 0x4b5d, 0x9b, 0x77, 0x53, 0x5f, 0xba, 0x8b, 0x14, 0x42);
+const GUID SUB_BATTERY = pwr_guid(0xe73a048d, 0xbf27, 0x4f12, 0x97, 0x31, 0x8b, 0x20, 0x76, 0xe8, 0x89, 0x1f);
+const GUID NO_SUBGROUP = pwr_guid(0xfea3413e, 0x7e05, 0x4911, 0x9a, 0x71, 0x70, 0x03, 0x31, 0xf1, 0xc2, 0x94);
+
+struct PwrSettingEntry {
+    GUID subgroup;
+    GUID setting;
+    const char *name;
+    DWORD ac[3]; /* 0: Balanced, 1: High Perf, 2: Power Saver */
+    DWORD dc[3];
+};
+
+PwrSettingEntry g_pwr_settings[] = {
+    { SUB_VIDEO,   pwr_guid(0x3c0bc021, 0xc8a8, 0x4e07, 0xa9, 0x73, 0x6b, 0x14, 0xcb, 0xcb, 0x2b, 0x7e), "Turn off display after",        { 600, 900, 300 },   { 300, 600, 180 } },
+    { SUB_VIDEO,   pwr_guid(0x17aaa29b, 0x8b43, 0x4b94, 0xaa, 0xfe, 0x35, 0xf6, 0x4d, 0xaa, 0xf1, 0xee), "Dim display after",             { 300, 0, 120 },     { 120, 300, 60 } },
+    { SUB_VIDEO,   pwr_guid(0xaded5e82, 0xb909, 0x4619, 0x99, 0x49, 0xf5, 0xd7, 0x1d, 0xac, 0x0b, 0xcb), "Display brightness",            { 100, 100, 80 },    { 70, 100, 50 } },
+    { SUB_VIDEO,   pwr_guid(0xfbd9aa66, 0x9553, 0x4097, 0xba, 0x44, 0xed, 0x6e, 0x9d, 0x65, 0xea, 0xb8), "Enable adaptive brightness",    { 0, 0, 0 },         { 0, 0, 0 } },
+    { SUB_SLEEP,   pwr_guid(0x29f6c1db, 0x86da, 0x48c5, 0x9f, 0xdb, 0xf2, 0xb6, 0x7b, 0x1f, 0x44, 0xda), "Sleep after",                   { 1800, 0, 900 },    { 900, 1800, 600 } },
+    { SUB_SLEEP,   pwr_guid(0x9d7815a6, 0x7ee4, 0x497e, 0x88, 0x88, 0x51, 0x5a, 0x05, 0xf0, 0x23, 0x64), "Hibernate after",               { 0, 0, 0 },         { 10800, 0, 3600 } },
+    { SUB_SLEEP,   pwr_guid(0x7bc4a2f9, 0xd8fc, 0x4469, 0xb0, 0x7b, 0x33, 0xeb, 0x78, 0x5a, 0xac, 0xa0), "System unattended sleep timeout",{ 120, 120, 120 },  { 120, 120, 120 } },
+    { SUB_SLEEP,   pwr_guid(0xabfc2519, 0x3608, 0x4c2a, 0x94, 0xea, 0x17, 0x1b, 0x0e, 0xd5, 0x46, 0xab), "Allow standby states",          { 1, 1, 1 },         { 1, 1, 1 } },
+    { SUB_SLEEP,   pwr_guid(0xbd3b718a, 0x0680, 0x4d9d, 0x8a, 0xb2, 0xe1, 0xd2, 0xb4, 0xac, 0x80, 0x6d), "Allow wake timers",             { 1, 1, 1 },         { 0, 0, 0 } },
+    { SUB_BUTTONS, pwr_guid(0x5ca83367, 0x6e45, 0x459f, 0xa2, 0x7b, 0x47, 0x6b, 0x1d, 0x01, 0xc9, 0x36), "Lid close action",              { 1, 1, 1 },         { 1, 1, 1 } },
+    { SUB_BUTTONS, pwr_guid(0x7648efa3, 0xdd9c, 0x4e3e, 0xb5, 0x66, 0x50, 0xf9, 0x29, 0x38, 0x62, 0x80), "Power button action",           { 1, 1, 1 },         { 1, 1, 1 } },
+    { SUB_BUTTONS, pwr_guid(0x96996bc0, 0xad50, 0x47ec, 0x92, 0x3b, 0x6f, 0x41, 0x87, 0x4d, 0xd9, 0xeb), "Sleep button action",           { 1, 1, 1 },         { 1, 1, 1 } },
+    { SUB_PROC,    pwr_guid(0x893dee8e, 0x2bef, 0x41e0, 0x89, 0xc6, 0xb5, 0x5d, 0x09, 0x29, 0x96, 0x4c), "Minimum processor state",       { 5, 100, 5 },       { 5, 100, 5 } },
+    { SUB_PROC,    pwr_guid(0xbc5038f7, 0x23e0, 0x4960, 0x96, 0xda, 0x33, 0xab, 0xaf, 0x59, 0x35, 0xec), "Maximum processor state",       { 100, 100, 100 },   { 100, 100, 70 } },
+    { SUB_PROC,    pwr_guid(0xbe337238, 0x0d82, 0x4146, 0xa9, 0x60, 0x4f, 0x37, 0x49, 0xd4, 0x70, 0xc7), "Processor performance boost mode",{ 2, 2, 0 },       { 2, 2, 0 } },
+    { SUB_PROC,    pwr_guid(0x94d3a615, 0xa899, 0x4ac5, 0xae, 0x2b, 0xe4, 0xd8, 0xf6, 0x34, 0x36, 0x7f), "System cooling policy",         { 1, 1, 0 },         { 0, 1, 0 } },
+    { SUB_DISK,    pwr_guid(0x6738e2c4, 0xe8a5, 0x4a42, 0xb1, 0x6a, 0xe0, 0x40, 0xe7, 0x69, 0x75, 0x6e), "Turn off hard disk after",      { 1200, 0, 600 },    { 600, 1200, 300 } },
+    { SUB_BATTERY, pwr_guid(0x9a66d8d7, 0x4ff7, 0x4ef9, 0xb5, 0xa2, 0x5a, 0x32, 0x6c, 0xa2, 0xa4, 0x69), "Critical battery level",        { 5, 5, 5 },         { 5, 5, 5 } },
+    { SUB_BATTERY, pwr_guid(0x8183ba9a, 0xe910, 0x48da, 0x87, 0x69, 0x14, 0xae, 0x6d, 0xc1, 0x17, 0x0a), "Low battery level",             { 10, 10, 10 },      { 10, 10, 10 } },
+};
+
+struct LegacyScheme {
+    UINT id;
+    std::u16string name;
+    std::u16string desc;
+    POWER_POLICY_ policy;
+    MACHINE_PROCESSOR_POWER_POLICY_ proc;
+};
+
+struct PwrNotifyEntry {
+    DWORD magic;
+    int kind; /* 1=suspend, 2=setting, 3=effective_mode */
+    GUID setting_guid;
+};
+constexpr DWORD PWR_NOTIFY_MAGIC = 0x5057524Eu;
+
+pthread_mutex_t g_pwr_lock = PTHREAD_MUTEX_INITIALIZER;
+bool g_pwr_inited = false;
+GUID g_active_scheme_guid = GUID_BALANCED;
+UINT g_active_legacy_id = 0;
+GLOBAL_POWER_POLICY_ g_global_policy = {};
+std::map<UINT, LegacyScheme> g_legacy_schemes;
+
+void init_power_state_locked()
+{
+    if (g_pwr_inited) return;
+    g_pwr_inited = true;
+    memset(&g_global_policy, 0, sizeof(g_global_policy));
+    g_global_policy.user.Revision = 1;
+    g_global_policy.mach.Revision = 1;
+    g_global_policy.mach.BroadcastCapacityResolution = 100;
+
+    auto make_scheme = [](UINT id, const char16_t *name, const char16_t *desc, ULONG vid_ac, ULONG vid_dc, ULONG idle_ac) {
+        LegacyScheme s = {};
+        s.id = id;
+        s.name = name;
+        s.desc = desc;
+        s.policy.user.Revision = 1;
+        s.policy.mach.Revision = 1;
+        s.policy.user.VideoTimeoutAc = vid_ac;
+        s.policy.user.VideoTimeoutDc = vid_dc;
+        s.policy.user.IdleTimeoutAc = idle_ac;
+        s.policy.user.SpindownTimeoutAc = 1200;
+        s.policy.user.SpindownTimeoutDc = 600;
+        s.policy.user.MaxSleepAc = 4; /* PowerSystemSleeping3 */
+        s.policy.user.MaxSleepDc = 4;
+        s.policy.mach.MinSleepAc = 2; /* PowerSystemSleeping1 */
+        s.policy.mach.MinSleepDc = 2;
+        s.proc.Revision = 1;
+        s.proc.ProcessorPolicyAc.Revision = 1;
+        s.proc.ProcessorPolicyDc.Revision = 1;
+        return s;
+    };
+    g_legacy_schemes[0] = make_scheme(0, u"Balanced", u"Automatically balances performance with energy consumption.", 600, 300, 1800);
+    g_legacy_schemes[1] = make_scheme(1, u"High performance", u"Favors performance, but may use more energy.", 900, 600, 0);
+    g_legacy_schemes[2] = make_scheme(2, u"Power saver", u"Saves energy by reducing performance where possible.", 300, 180, 900);
+}
+
+long read_sysfs_long(const std::string &p)
+{
+    FILE *f = fopen(p.c_str(), "r");
+    if (!f) return -1;
+    long v = -1;
+    if (fscanf(f, "%ld", &v) != 1) v = -1;
+    fclose(f);
+    return v;
+}
+
+bool on_battery_machine()
+{
+    DIR *d = opendir("/sys/class/power_supply");
+    if (!d) return false;
+    bool bat = false;
+    while (dirent *e = readdir(d)) {
+        std::string t = std::string("/sys/class/power_supply/") + e->d_name + "/type";
+        FILE *f = fopen(t.c_str(), "r");
+        if (!f) continue;
+        char b[32] = "";
+        if (fgets(b, sizeof b, f) && !strncmp(b, "Battery", 7)) bat = true;
+        fclose(f);
+    }
+    closedir(d);
+    return bat;
+}
+
+int scheme_index_locked(const GUID *scheme)
+{
+    const GUID &g = scheme ? *scheme : g_active_scheme_guid;
+    if (guid_eq(g, GUID_BALANCED))    return 0;
+    if (guid_eq(g, GUID_HIGH_PERF))   return 1;
+    if (guid_eq(g, GUID_POWER_SAVER)) return 2;
+    return -1;
+}
+
+DWORD lookup_setting_locked(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, bool ac, DWORD *out)
+{
+    if (root || !setting) return ERROR_INVALID_PARAMETER;
+    int si = scheme_index_locked(scheme);
+    if (si < 0) return ERROR_FILE_NOT_FOUND;
+    for (const auto &e : g_pwr_settings) {
+        if (!guid_eq(e.setting, *setting)) continue;
+        if (sub && !guid_eq(*sub, NO_SUBGROUP) && !guid_eq(e.subgroup, *sub)) continue;
+        *out = ac ? e.ac[si] : e.dc[si];
+        return ERROR_SUCCESS;
+    }
+    return ERROR_FILE_NOT_FOUND;
+}
+
+DWORD read_value_impl(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, DWORD *type, BYTE *buf, DWORD *size, bool ac)
+{
+    if (!size || !tt_mem_writable(size, sizeof(*size))) return ERROR_INVALID_PARAMETER;
+    DWORD val = 0;
+    {
+        tt::ScopedLock lk(g_pwr_lock);
+        DWORD err = lookup_setting_locked(root, scheme, sub, setting, ac, &val);
+        if (err) return err;
+    }
+    if (type) *type = 4 /* REG_DWORD */;
+    if (!buf) { *size = sizeof(DWORD); return ERROR_SUCCESS; }
+    if (*size < sizeof(DWORD)) { *size = sizeof(DWORD); return ERROR_MORE_DATA; }
+    memcpy(buf, &val, sizeof(DWORD));
+    *size = sizeof(DWORD);
+    return ERROR_SUCCESS;
+}
+
+DWORD write_index_impl(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, DWORD val, bool ac)
+{
+    if (root || !scheme || !setting) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    int si = scheme_index_locked(scheme);
+    if (si < 0) return ERROR_FILE_NOT_FOUND;
+    for (auto &e : g_pwr_settings) {
+        if (!guid_eq(e.setting, *setting)) continue;
+        if (sub && !guid_eq(*sub, NO_SUBGROUP) && !guid_eq(e.subgroup, *sub)) continue;
+        if (ac) e.ac[si] = val; else e.dc[si] = val;
+        return ERROR_SUCCESS;
+    }
+    return ERROR_FILE_NOT_FOUND;
+}
+
+enum {
+    PlatformRoleUnspecified_       = 0,
+    PlatformRoleDesktop_           = 1,
+    PlatformRoleMobile_            = 2,
+    PlatformRoleWorkstation_       = 3,
+    PlatformRoleEnterpriseServer_  = 4,
+    PlatformRoleSOHOServer_        = 5,
+    PlatformRoleAppliancePC_       = 6,
+    PlatformRolePerformanceServer_ = 7,
+    PlatformRoleSlate_             = 8,
+};
+pthread_once_t g_role_once = PTHREAD_ONCE_INIT;
+int g_platform_role_v2 = PlatformRoleDesktop_;
+
+void detect_platform_role(void)
+{
+    long ct = read_sysfs_long("/sys/class/dmi/id/chassis_type");
+    switch (ct) {
+    case 3: case 4: case 5: case 6: case 7: case 13: case 15: case 16: case 24: case 35: case 36:
+        g_platform_role_v2 = PlatformRoleDesktop_; return;
+    case 8: case 9: case 10: case 11: case 12: case 14: case 31: case 32:
+        g_platform_role_v2 = PlatformRoleMobile_; return;
+    case 30:
+        g_platform_role_v2 = PlatformRoleSlate_; return;
+    case 17: case 23: case 25: case 28: case 29:
+        g_platform_role_v2 = PlatformRoleEnterpriseServer_; return;
+    case 33: case 34:
+        g_platform_role_v2 = PlatformRoleAppliancePC_; return;
+    default:
+        g_platform_role_v2 = on_battery_machine() ? PlatformRoleMobile_ : PlatformRoleDesktop_; return;
+    }
+}
+
+void fill_capabilities(SYSTEM_POWER_CAPABILITIES_ *cap)
+{
+    memset(cap, 0, sizeof(*cap));
+    cap->PowerButtonPresent = TRUE;
+    cap->SleepButtonPresent = TRUE;
+    cap->SystemS1 = TRUE;
+    cap->SystemS3 = TRUE;
+    cap->SystemS4 = FALSE;
+    cap->SystemS5 = TRUE;
+    cap->VideoDimPresent = TRUE;
+    cap->ProcessorThrottle = TRUE;
+    cap->ProcessorMinThrottle = 5;
+    cap->ProcessorMaxThrottle = 100;
+    cap->DiskSpinDown = TRUE;
+    cap->SystemBatteriesPresent = on_battery_machine() ? TRUE : FALSE;
+    cap->LidPresent = cap->SystemBatteriesPresent;
+    cap->AcOnLineWake = 4; /* PowerSystemSleeping3 */
+    cap->SoftLidWake = 4;
+    cap->RtcWake = 4;
+    cap->MinDeviceWakeState = 2; /* PowerSystemSleeping1 */
+    cap->DefaultLowLatencyWake = 2;
+}
+
+} /* anonymous namespace */
+
+/* ------------------------------------------------------------------ NT Power Information */
+
+static WINAPI LONG tt_CallNtPowerInformation(int level, void *in, ULONG inl, void *out, ULONG outl)
+{
+    (void)in; (void)inl;
+    switch (level) {
+    case 11: { /* ProcessorInformation */
+        long n = sysconf(_SC_NPROCESSORS_CONF);
+        if (n < 1) n = 1;
+        if (!out || outl < (ULONG)n * sizeof(PROC_POWER_INFO_)) return (LONG)0xC0000023u; /* STATUS_BUFFER_TOO_SMALL */
+        PROC_POWER_INFO_ *p = (PROC_POWER_INFO_ *)out;
+        for (long i = 0; i < n; i++) {
+            std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(i) + "/cpufreq/";
+            long mx = read_sysfs_long(base + "cpuinfo_max_freq");
+            long cur = read_sysfs_long(base + "scaling_cur_freq");
+            long lim = read_sysfs_long(base + "scaling_max_freq");
+            p[i] = {};
+            p[i].Number = (ULONG)i;
+            p[i].MaxMhz = mx > 0 ? (ULONG)(mx / 1000) : 2000;
+            p[i].CurrentMhz = cur > 0 ? (ULONG)(cur / 1000) : p[i].MaxMhz;
+            p[i].MhzLimit = lim > 0 ? (ULONG)(lim / 1000) : p[i].MaxMhz;
+            p[i].MaxIdleState = 1;
+        }
+        return 0;
+    }
+    case 14: case 15: /* LastWakeTime, LastSleepTime */
+        if (!out || outl < 8) return (LONG)0xC0000023u;
+        *(ULONGLONG *)out = 0;
+        return 0;
+    case 16: /* SystemExecutionState */
+        if (!out || outl < 4) return (LONG)0xC0000023u;
+        *(ULONG *)out = 0x80000000u;
+        return 0;
+    case 4: /* SystemPowerCapabilities */
+        if (!out || outl < sizeof(SYSTEM_POWER_CAPABILITIES_)) return (LONG)0xC0000023u;
+        fill_capabilities((SYSTEM_POWER_CAPABILITIES_ *)out);
+        return 0;
+    case 5: /* SystemBatteryState */
+        if (!out) return (LONG)0xC000000Du;
+        memset(out, 0, outl);
+        if (outl >= 4) { ((BYTE *)out)[0] = 1; ((BYTE *)out)[1] = on_battery_machine(); }
+        return 0;
+    }
+    return (LONG)0xC000000Du; /* STATUS_INVALID_PARAMETER */
+}
+
+/* ------------------------------------------------------------------ Legacy Power Scheme APIs */
+
+static WINAPI BOOLEAN tt_CanUserWritePwrScheme(void) { return TRUE; }
+
+static WINAPI BOOLEAN tt_GetPwrCapabilities(SYSTEM_POWER_CAPABILITIES_ *cap)
+{
+    if (!cap || !tt_mem_writable(cap, sizeof(*cap))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    fill_capabilities(cap);
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_GetPwrDiskSpindownRange(UINT *max_val, UINT *min_val)
+{
+    if (!max_val || !min_val || !tt_mem_writable(max_val, sizeof(*max_val)) || !tt_mem_writable(min_val, sizeof(*min_val))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *max_val = 3600;
+    *min_val = 3;
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_IsPwrSuspendAllowed(void)   { return TRUE; }
+static WINAPI BOOLEAN tt_IsPwrHibernateAllowed(void) { return FALSE; }
+static WINAPI BOOLEAN tt_IsPwrShutdownAllowed(void)  { return TRUE; }
+
+static WINAPI BOOLEAN tt_IsAdminOverrideActive(ADMINISTRATOR_POWER_POLICY_ *papp)
+{
+    (void)papp;
+    return FALSE;
+}
+
+static WINAPI BOOLEAN tt_SetSuspendState(BOOLEAN hibernate, BOOLEAN force_critical, BOOLEAN disable_wake)
+{
+    (void)hibernate; (void)force_critical; (void)disable_wake;
+    /* Never suspend the host OS; report privilege/policy refusal cleanly */
+    tt_set_last_error(ERROR_ACCESS_DENIED);
+    return FALSE;
+}
+
+static WINAPI BOOLEAN tt_GetActivePwrScheme(UINT *puiID)
+{
+    if (!puiID || !tt_mem_writable(puiID, sizeof(*puiID))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::ScopedLock lk(g_pwr_lock);
+    init_power_state_locked();
+    *puiID = g_active_legacy_id;
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_ReadGlobalPwrPolicy(GLOBAL_POWER_POLICY_ *pGlobal)
+{
+    if (!pGlobal || !tt_mem_writable(pGlobal, sizeof(*pGlobal))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::ScopedLock lk(g_pwr_lock);
+    init_power_state_locked();
+    *pGlobal = g_global_policy;
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_WriteGlobalPwrPolicy(GLOBAL_POWER_POLICY_ *pGlobal)
+{
+    if (!pGlobal || !tt_mem_readable(pGlobal, sizeof(*pGlobal))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::ScopedLock lk(g_pwr_lock);
+    init_power_state_locked();
+    g_global_policy = *pGlobal;
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_ReadPwrScheme(UINT uiID, POWER_POLICY_ *pPowerPolicy)
+{
+    if (!pPowerPolicy || !tt_mem_writable(pPowerPolicy, sizeof(*pPowerPolicy))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::ScopedLock lk(g_pwr_lock);
+    init_power_state_locked();
+    auto it = g_legacy_schemes.find(uiID);
+    if (it == g_legacy_schemes.end()) {
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    *pPowerPolicy = it->second.policy;
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_WritePwrScheme(UINT *puiID, LPWSTR lpszName, LPWSTR lpszDescription, POWER_POLICY_ *pPowerPolicy)
+{
+    if (!puiID || !pPowerPolicy || !tt_mem_writable(puiID, sizeof(*puiID)) || !tt_mem_readable(pPowerPolicy, sizeof(*pPowerPolicy))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::ScopedLock lk(g_pwr_lock);
+    init_power_state_locked();
+    UINT id = *puiID;
+    if (id == (UINT)-1 /* NEWSCHEME */) {
+        id = 0;
+        while (g_legacy_schemes.count(id)) id++;
+        *puiID = id;
+    }
+    LegacyScheme &s = g_legacy_schemes[id];
+    s.id = id;
+    if (lpszName) s.name = (const char16_t *)lpszName;
+    if (lpszDescription) s.desc = (const char16_t *)lpszDescription;
+    s.policy = *pPowerPolicy;
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_DeletePwrScheme(UINT uiIndex)
+{
+    tt::ScopedLock lk(g_pwr_lock);
+    init_power_state_locked();
+    if (uiIndex == g_active_legacy_id) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    if (!g_legacy_schemes.erase(uiIndex)) {
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_SetActivePwrScheme(UINT uiID, GLOBAL_POWER_POLICY_ *lpGlobal, POWER_POLICY_ *lpPower)
+{
+    tt::ScopedLock lk(g_pwr_lock);
+    init_power_state_locked();
+    auto it = g_legacy_schemes.find(uiID);
+    if (it == g_legacy_schemes.end()) {
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    if (lpGlobal) {
+        if (!tt_mem_readable(lpGlobal, sizeof(*lpGlobal))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        g_global_policy = *lpGlobal;
+    }
+    if (lpPower) {
+        if (!tt_mem_readable(lpPower, sizeof(*lpPower))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        it->second.policy = *lpPower;
+    }
+    g_active_legacy_id = uiID;
+    if (uiID == 0) g_active_scheme_guid = GUID_BALANCED;
+    else if (uiID == 1) g_active_scheme_guid = GUID_HIGH_PERF;
+    else if (uiID == 2) g_active_scheme_guid = GUID_POWER_SAVER;
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_GetCurrentPowerPolicies(GLOBAL_POWER_POLICY_ *pGlobal, POWER_POLICY_ *pPower)
+{
+    if (!pGlobal || !pPower || !tt_mem_writable(pGlobal, sizeof(*pGlobal)) || !tt_mem_writable(pPower, sizeof(*pPower))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::ScopedLock lk(g_pwr_lock);
+    init_power_state_locked();
+    *pGlobal = g_global_policy;
+    auto it = g_legacy_schemes.find(g_active_legacy_id);
+    if (it != g_legacy_schemes.end()) *pPower = it->second.policy;
+    else memset(pPower, 0, sizeof(*pPower));
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_ReadProcessorPwrScheme(UINT uiID, MACHINE_PROCESSOR_POWER_POLICY_ *pPolicy)
+{
+    if (!pPolicy || !tt_mem_writable(pPolicy, sizeof(*pPolicy))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::ScopedLock lk(g_pwr_lock);
+    init_power_state_locked();
+    auto it = g_legacy_schemes.find(uiID);
+    if (it == g_legacy_schemes.end()) {
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    *pPolicy = it->second.proc;
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_WriteProcessorPwrScheme(UINT uiID, MACHINE_PROCESSOR_POWER_POLICY_ *pPolicy)
+{
+    if (!pPolicy || !tt_mem_readable(pPolicy, sizeof(*pPolicy))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::ScopedLock lk(g_pwr_lock);
+    init_power_state_locked();
+    auto it = g_legacy_schemes.find(uiID);
+    if (it == g_legacy_schemes.end()) {
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    it->second.proc = *pPolicy;
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_EnumPwrSchemes(PWRSCHEMESENUMPROC_ lpfn, LPARAM lParam)
+{
+    if (!lpfn) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::vector<LegacyScheme> snapshot;
+    {
+        tt::ScopedLock lk(g_pwr_lock);
+        init_power_state_locked();
+        for (const auto &kv : g_legacy_schemes) snapshot.push_back(kv.second);
+    }
+    for (auto &s : snapshot) {
+        std::vector<WCHAR> name(s.name.begin(), s.name.end()); name.push_back(0);
+        std::vector<WCHAR> desc(s.desc.begin(), s.desc.end()); desc.push_back(0);
+        POWER_POLICY_ pol = s.policy;
+        if (!lpfn(s.id, (DWORD)(name.size() * sizeof(WCHAR)), name.data(),
+                  (DWORD)(desc.size() * sizeof(WCHAR)), desc.data(), &pol, lParam))
+            break;
+    }
+    return TRUE;
+}
+
+/* ------------------------------------------------------------------ Modern GUID Power Scheme APIs */
+
+static WINAPI int tt_PowerDeterminePlatformRoleEx(ULONG version)
+{
+    if (version != 1 && version != 2) return PlatformRoleUnspecified_;
+    pthread_once(&g_role_once, detect_platform_role);
+    int role = g_platform_role_v2;
+    if (version == 1 && role == PlatformRoleSlate_) return PlatformRoleMobile_;
+    return role;
+}
+
+static WINAPI int tt_PowerDeterminePlatformRole(void)
+{
+    return tt_PowerDeterminePlatformRoleEx(1);
+}
+
+static WINAPI DWORD tt_PowerGetActiveScheme(HANDLE root, GUID **out)
+{
+    if (root || !out || !tt_mem_writable(out, sizeof(*out))) return ERROR_INVALID_PARAMETER;
+    GUID cur;
+    {
+        tt::ScopedLock lk(g_pwr_lock);
+        cur = g_active_scheme_guid;
+    }
+    *out = (GUID *)tt_local_alloc(sizeof(GUID), false);
+    if (!*out) return ERROR_NOT_ENOUGH_MEMORY;
+    **out = cur;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_PowerSetActiveScheme(HANDLE root, const GUID *scheme)
+{
+    if (root) return ERROR_INVALID_PARAMETER;
+    if (!scheme || !tt_mem_readable(scheme, sizeof(*scheme))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    int idx = scheme_index_locked(scheme);
+    if (idx < 0) return ERROR_FILE_NOT_FOUND;
+    g_active_scheme_guid = *scheme;
+    g_active_legacy_id = (UINT)idx;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_PowerReadACValue(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, DWORD *type, BYTE *buf, DWORD *size)
+{ return read_value_impl(root, scheme, sub, setting, type, buf, size, true); }
+
+static WINAPI DWORD tt_PowerReadDCValue(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, DWORD *type, BYTE *buf, DWORD *size)
+{ return read_value_impl(root, scheme, sub, setting, type, buf, size, false); }
+
+static WINAPI DWORD tt_PowerReadACValueIndex(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, DWORD *v)
+{
+    if (!v || !tt_mem_writable(v, sizeof(*v))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    return lookup_setting_locked(root, scheme, sub, setting, true, v);
+}
+
+static WINAPI DWORD tt_PowerReadDCValueIndex(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, DWORD *v)
+{
+    if (!v || !tt_mem_writable(v, sizeof(*v))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    return lookup_setting_locked(root, scheme, sub, setting, false, v);
+}
+
+static WINAPI DWORD tt_PowerWriteACValueIndex(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, DWORD val)
+{ return write_index_impl(root, scheme, sub, setting, val, true); }
+
+static WINAPI DWORD tt_PowerWriteDCValueIndex(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, DWORD val)
+{ return write_index_impl(root, scheme, sub, setting, val, false); }
+
+static WINAPI DWORD tt_PowerEnumerate(HANDLE root, const GUID *scheme, const GUID *sub, DWORD spec, ULONG index, BYTE *buf, DWORD *size)
+{
+    if (root || !size || !tt_mem_writable(size, sizeof(*size))) return ERROR_INVALID_PARAMETER;
+    std::vector<GUID> items;
+    if (spec == 16 /* ACCESS_SCHEME */) {
+        items = { GUID_BALANCED, GUID_HIGH_PERF, GUID_POWER_SAVER };
+    } else if (spec == 17 /* ACCESS_SUBGROUP */) {
+        items = { SUB_VIDEO, SUB_SLEEP, SUB_BUTTONS, SUB_PROC, SUB_DISK, SUB_BATTERY };
+    } else if (spec == 18 /* ACCESS_INDIVIDUAL_SETTING */) {
+        for (const auto &e : g_pwr_settings) {
+            if (!sub || guid_eq(*sub, NO_SUBGROUP) || guid_eq(e.subgroup, *sub))
+                items.push_back(e.setting);
+        }
+    } else {
+        return ERROR_INVALID_PARAMETER;
+    }
+    (void)scheme;
+    if (index >= items.size()) return ERROR_NO_MORE_ITEMS;
+    if (!buf) { *size = sizeof(GUID); return ERROR_SUCCESS; }
+    if (*size < sizeof(GUID)) { *size = sizeof(GUID); return ERROR_MORE_DATA; }
+    if (!tt_mem_writable(buf, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    memcpy(buf, &items[index], sizeof(GUID));
+    *size = sizeof(GUID);
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_PowerReadFriendlyName(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, BYTE *buf, DWORD *size)
+{
+    if (root || !size || !tt_mem_writable(size, sizeof(*size))) return ERROR_INVALID_PARAMETER;
+    const char *name = nullptr;
+    if (setting) {
+        for (const auto &e : g_pwr_settings) {
+            if (guid_eq(e.setting, *setting)) { name = e.name; break; }
+        }
+    } else if (sub) {
+        if (guid_eq(*sub, SUB_VIDEO))        name = "Display";
+        else if (guid_eq(*sub, SUB_SLEEP))   name = "Sleep";
+        else if (guid_eq(*sub, SUB_BUTTONS)) name = "Power buttons and lid";
+        else if (guid_eq(*sub, SUB_PROC))    name = "Processor power management";
+        else if (guid_eq(*sub, SUB_DISK))    name = "Hard disk";
+        else if (guid_eq(*sub, SUB_BATTERY)) name = "Battery";
+    } else if (scheme) {
+        if (guid_eq(*scheme, GUID_BALANCED))         name = "Balanced";
+        else if (guid_eq(*scheme, GUID_HIGH_PERF))   name = "High performance";
+        else if (guid_eq(*scheme, GUID_POWER_SAVER)) name = "Power saver";
+    }
+    if (!name) return ERROR_FILE_NOT_FOUND;
+    WCHAR *w = tt_a2w(name, -1, 65001);
+    if (!w) return ERROR_NOT_ENOUGH_MEMORY;
+    DWORD need = (DWORD)(tt_wcslen(w) + 1) * sizeof(WCHAR);
+    if (!buf) { free(w); *size = need; return ERROR_SUCCESS; }
+    if (*size < need) { free(w); *size = need; return ERROR_MORE_DATA; }
+    if (!tt_mem_writable(buf, need)) { free(w); return ERROR_INVALID_PARAMETER; }
+    memcpy(buf, w, need);
+    free(w);
+    *size = need;
+    return ERROR_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ Power Notification APIs */
+
+static WINAPI DWORD tt_PowerRegisterSuspendResumeNotification(DWORD flags, HANDLE recipient, HANDLE *reg_handle)
+{
+    if ((flags != 0 && flags != 2) || !recipient || !reg_handle || !tt_mem_writable(reg_handle, sizeof(*reg_handle)))
+        return ERROR_INVALID_PARAMETER;
+    if (flags == 2 /* DEVICE_NOTIFY_CALLBACK */) {
+        auto *p = (const DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS_ *)recipient;
+        if (!tt_mem_readable(p, sizeof(*p)) || !p->Callback) return ERROR_INVALID_PARAMETER;
+    }
+    auto *e = new PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 1, {} };
+    *reg_handle = (HANDLE)e;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_PowerUnregisterSuspendResumeNotification(HANDLE h)
+{
+    if (!h || !tt_mem_readable(h, sizeof(PwrNotifyEntry))) return ERROR_INVALID_HANDLE;
+    auto *e = (PwrNotifyEntry *)h;
+    if (e->magic != PWR_NOTIFY_MAGIC || e->kind != 1) return ERROR_INVALID_HANDLE;
+    tt::kill_magic(e->magic);
+    delete e;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_PowerSettingRegisterNotification(const GUID *setting, DWORD flags, HANDLE recipient, HANDLE *reg_handle)
+{
+    if (!setting || !tt_mem_readable(setting, sizeof(*setting)) || !recipient || !reg_handle ||
+        !tt_mem_writable(reg_handle, sizeof(*reg_handle)) || flags > 2)
+        return ERROR_INVALID_PARAMETER;
+    if (flags == 2 /* DEVICE_NOTIFY_CALLBACK */) {
+        auto *p = (const DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS_ *)recipient;
+        if (!tt_mem_readable(p, sizeof(*p)) || !p->Callback) return ERROR_INVALID_PARAMETER;
+    }
+    auto *e = new PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 2, *setting };
+    *reg_handle = (HANDLE)e;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_PowerSettingUnregisterNotification(HANDLE h)
+{
+    if (!h || !tt_mem_readable(h, sizeof(PwrNotifyEntry))) return ERROR_INVALID_HANDLE;
+    auto *e = (PwrNotifyEntry *)h;
+    if (e->magic != PWR_NOTIFY_MAGIC || e->kind != 2) return ERROR_INVALID_HANDLE;
+    tt::kill_magic(e->magic);
+    delete e;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI HRESULT tt_PowerRegisterForEffectivePowerModeNotifications(ULONG version, EFFECTIVE_POWER_MODE_CALLBACK_ cb, void *ctx, void **reg_handle)
+{
+    if (version < 1 || version > 2 || !cb || !reg_handle || !tt_mem_writable(reg_handle, sizeof(*reg_handle)))
+        return E_INVALIDARG;
+    auto *e = new PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 3, {} };
+    *reg_handle = (void *)e;
+    /* Windows synchronously invokes the callback once on registration with the current mode */
+    int mode = 2; /* EffectivePowerModeBalanced */
+    {
+        tt::ScopedLock lk(g_pwr_lock);
+        if (guid_eq(g_active_scheme_guid, GUID_HIGH_PERF)) mode = 3; /* HighPerformance */
+        else if (guid_eq(g_active_scheme_guid, GUID_POWER_SAVER)) mode = 0; /* BatterySaver */
+    }
+    cb(mode, ctx);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_PowerUnregisterFromEffectivePowerModeNotifications(void *h)
+{
+    if (!h || !tt_mem_readable(h, sizeof(PwrNotifyEntry))) return E_INVALIDARG;
+    auto *e = (PwrNotifyEntry *)h;
+    if (e->magic != PWR_NOTIFY_MAGIC || e->kind != 3) return E_INVALIDARG;
+    tt::kill_magic(e->magic);
+    delete e;
+    return S_OK;
+}
+
+TT_EXPORTS("powrprof", powrprof,
+    TT_X(CallNtPowerInformation),
+    TT_X(CanUserWritePwrScheme), TT_X(DeletePwrScheme), TT_X(EnumPwrSchemes),
+    TT_X(GetActivePwrScheme), TT_X(GetCurrentPowerPolicies), TT_X(GetPwrCapabilities),
+    TT_X(GetPwrDiskSpindownRange), TT_X(IsAdminOverrideActive),
+    TT_X(IsPwrHibernateAllowed), TT_X(IsPwrShutdownAllowed), TT_X(IsPwrSuspendAllowed),
+    TT_X(ReadGlobalPwrPolicy), TT_X(ReadProcessorPwrScheme), TT_X(ReadPwrScheme),
+    TT_X(SetActivePwrScheme), TT_X(SetSuspendState),
+    TT_X(WriteGlobalPwrPolicy), TT_X(WriteProcessorPwrScheme), TT_X(WritePwrScheme),
+    TT_X(PowerDeterminePlatformRole), TT_X(PowerDeterminePlatformRoleEx),
+    TT_X(PowerEnumerate), TT_X(PowerGetActiveScheme), TT_X(PowerSetActiveScheme),
+    TT_X(PowerReadFriendlyName),
+    TT_X(PowerReadACValue), TT_X(PowerReadDCValue),
+    TT_X(PowerReadACValueIndex), TT_X(PowerReadDCValueIndex),
+    TT_X(PowerWriteACValueIndex), TT_X(PowerWriteDCValueIndex),
+    TT_X(PowerRegisterSuspendResumeNotification), TT_X(PowerUnregisterSuspendResumeNotification),
+    TT_X(PowerSettingRegisterNotification), TT_X(PowerSettingUnregisterNotification),
+    TT_X(PowerRegisterForEffectivePowerModeNotifications),
+    TT_X(PowerUnregisterFromEffectivePowerModeNotifications))
+
+TT_EXPORTS("ntdll", ntdll_power,
+    { "NtPowerInformation", (void *)tt_CallNtPowerInformation },
+    { "ZwPowerInformation", (void *)tt_CallNtPowerInformation })

@@ -553,10 +553,290 @@ static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, 
     return TRUE;
 }
 
+/* ------------------------------------------------------------------ VerLanguageName / VerFindFile / VerInstallFile */
+
+static const char *ver_lang_lookup(DWORD lang)
+{
+    WORD id = (WORD)(lang & 0xFFFFu);
+    static const struct { WORD id; const char *name; } exact[] = {
+        { 0x0000, "Language Neutral" },
+        { 0x0401, "Arabic (Saudi Arabia)" },     { 0x0402, "Bulgarian (Bulgaria)" },
+        { 0x0403, "Catalan (Catalan)" },         { 0x0404, "Chinese (Traditional, Taiwan)" },
+        { 0x0405, "Czech (Czech Republic)" },    { 0x0406, "Danish (Denmark)" },
+        { 0x0407, "German (Germany)" },          { 0x0408, "Greek (Greece)" },
+        { 0x0409, "English (United States)" },   { 0x040A, "Spanish (Spain)" },
+        { 0x040B, "Finnish (Finland)" },         { 0x040C, "French (France)" },
+        { 0x040D, "Hebrew (Israel)" },           { 0x040E, "Hungarian (Hungary)" },
+        { 0x040F, "Icelandic (Iceland)" },       { 0x0410, "Italian (Italy)" },
+        { 0x0411, "Japanese (Japan)" },          { 0x0412, "Korean (Korea)" },
+        { 0x0413, "Dutch (Netherlands)" },       { 0x0414, "Norwegian, Bokmal (Norway)" },
+        { 0x0415, "Polish (Poland)" },           { 0x0416, "Portuguese (Brazil)" },
+        { 0x0418, "Romanian (Romania)" },        { 0x0419, "Russian (Russia)" },
+        { 0x041A, "Croatian (Croatia)" },        { 0x041B, "Slovak (Slovakia)" },
+        { 0x041D, "Swedish (Sweden)" },          { 0x041E, "Thai (Thailand)" },
+        { 0x041F, "Turkish (Turkey)" },          { 0x0422, "Ukrainian (Ukraine)" },
+        { 0x042A, "Vietnamese (Vietnam)" },      { 0x0804, "Chinese (Simplified, PRC)" },
+        { 0x0807, "German (Switzerland)" },      { 0x0809, "English (United Kingdom)" },
+        { 0x080A, "Spanish (Mexico)" },          { 0x080C, "French (Belgium)" },
+        { 0x0810, "Italian (Switzerland)" },     { 0x0813, "Dutch (Belgium)" },
+        { 0x0816, "Portuguese (Portugal)" },     { 0x0C07, "German (Austria)" },
+        { 0x0C09, "English (Australia)" },       { 0x0C0A, "Spanish (International Sort)" },
+        { 0x0C0C, "French (Canada)" },           { 0x1009, "English (Canada)" },
+        { 0x100C, "French (Switzerland)" },      { 0x1409, "English (New Zealand)" },
+    };
+    for (const auto &e : exact) if (e.id == id) return e.name;
+    static const struct { WORD pri; const char *name; } primary[] = {
+        { 0x01, "Arabic" },     { 0x02, "Bulgarian" }, { 0x03, "Catalan" },   { 0x04, "Chinese" },
+        { 0x05, "Czech" },      { 0x06, "Danish" },    { 0x07, "German" },    { 0x08, "Greek" },
+        { 0x09, "English" },    { 0x0A, "Spanish" },   { 0x0B, "Finnish" },   { 0x0C, "French" },
+        { 0x0D, "Hebrew" },     { 0x0E, "Hungarian" }, { 0x0F, "Icelandic" }, { 0x10, "Italian" },
+        { 0x11, "Japanese" },   { 0x12, "Korean" },    { 0x13, "Dutch" },     { 0x14, "Norwegian" },
+        { 0x15, "Polish" },     { 0x16, "Portuguese" },{ 0x18, "Romanian" },  { 0x19, "Russian" },
+        { 0x1A, "Croatian" },   { 0x1B, "Slovak" },    { 0x1D, "Swedish" },   { 0x1E, "Thai" },
+        { 0x1F, "Turkish" },    { 0x22, "Ukrainian" }, { 0x2A, "Vietnamese" },
+    };
+    WORD pri = id & 0x03FFu;
+    for (const auto &p : primary) if (p.pri == pri) return p.name;
+    return "Language Neutral";
+}
+
+static WINAPI DWORD tt_VerLanguageNameW(DWORD wLang, LPWSTR szLang, DWORD cchLang)
+{
+    if (!szLang || !cchLang || !tt_mem_writable(szLang, cchLang * sizeof(WCHAR))) return 0;
+    const char *name = ver_lang_lookup(wLang);
+    size_t len = strlen(name);
+    size_t copy = std::min<size_t>(len, cchLang - 1);
+    for (size_t i = 0; i < copy; i++) szLang[i] = (WCHAR)(unsigned char)name[i];
+    szLang[copy] = 0;
+    return (DWORD)copy;
+}
+
+static WINAPI DWORD tt_VerLanguageNameA(DWORD wLang, LPSTR szLang, DWORD cchLang)
+{
+    if (!szLang || !cchLang || !tt_mem_writable(szLang, cchLang)) return 0;
+    const char *name = ver_lang_lookup(wLang);
+    size_t len = strlen(name);
+    size_t copy = std::min<size_t>(len, cchLang - 1);
+    memcpy(szLang, name, copy);
+    szLang[copy] = 0;
+    return (DWORD)copy;
+}
+
+static bool ver_file_exists_win(const std::string &dir, const std::string &file)
+{
+    std::string full = dir;
+    if (!full.empty() && full.back() != '\\' && full.back() != '/') full.push_back('\\');
+    full += file;
+    char *up = tt_win_to_unix(full.c_str());
+    if (!up) return false;
+    struct stat st;
+    bool ok = (stat(up, &st) == 0 && S_ISREG(st.st_mode));
+    free(up);
+    return ok;
+}
+
+static std::string ver_lower(std::string s)
+{
+    for (char &c : s) {
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        if (c == '/') c = '\\';
+    }
+    while (s.size() > 3 && s.back() == '\\') s.pop_back();
+    return s;
+}
+
+static WINAPI DWORD tt_VerFindFileW(DWORD uFlags, LPCWSTR szFileName, LPCWSTR szWinDir, LPCWSTR szAppDir,
+                                    LPWSTR szCurDir, UINT *puCurDirLen, LPWSTR szDestDir, UINT *puDestDirLen)
+{
+    if (!szFileName || !puCurDirLen || !puDestDirLen) return 0;
+    std::string fn = tt::U8(szFileName).c_str();
+    std::string win_dir = (szWinDir && szWinDir[0]) ? tt::U8(szWinDir).c_str() : "C:\\windows";
+    std::string sys_dir = "C:\\windows\\system32";
+    std::string app_dir = (szAppDir && szAppDir[0]) ? tt::U8(szAppDir).c_str() : "";
+    bool shared = (uFlags & 1u /* VFFF_ISSHAREDFILE */) != 0;
+    std::string dest = shared ? sys_dir : (!app_dir.empty() ? app_dir : win_dir);
+
+    /* Search order for existing file: app_dir, win_dir, sys_dir */
+    std::string cur;
+    std::vector<std::string> search;
+    if (!app_dir.empty()) search.push_back(app_dir);
+    search.push_back(win_dir);
+    search.push_back(sys_dir);
+    for (const auto &d : search) {
+        if (ver_file_exists_win(d, fn)) { cur = d; break; }
+    }
+
+    DWORD ret = 0;
+    if (!cur.empty() && ver_lower(cur) != ver_lower(dest))
+        ret |= 1u /* VFF_CURNEDEST */;
+
+    auto copy_out = [&](const std::string &src, LPWSTR dst, UINT *plen) {
+        WCHAR *w = tt_a2w(src.c_str(), -1, 65001);
+        UINT need = (UINT)(w ? tt_wcslen(w) + 1 : 1);
+        if (!dst || *plen < need) {
+            ret |= 4u /* VFF_BUFFTOOSMALL */;
+            if (dst && *plen > 0 && w) {
+                memcpy(dst, w, (*plen - 1) * sizeof(WCHAR));
+                dst[*plen - 1] = 0;
+            }
+            *plen = need;
+        } else {
+            if (w) memcpy(dst, w, need * sizeof(WCHAR));
+            else dst[0] = 0;
+            *plen = need;
+        }
+        free(w);
+    };
+    copy_out(cur, szCurDir, puCurDirLen);
+    copy_out(dest, szDestDir, puDestDirLen);
+    return ret;
+}
+
+static WINAPI DWORD tt_VerFindFileA(DWORD uFlags, LPCSTR szFileName, LPCSTR szWinDir, LPCSTR szAppDir,
+                                    LPSTR szCurDir, UINT *puCurDirLen, LPSTR szDestDir, UINT *puDestDirLen)
+{
+    if (!szFileName || !puCurDirLen || !puDestDirLen) return 0;
+    tt::A16 wfn(szFileName), wwin(szWinDir ? szWinDir : ""), wapp(szAppDir ? szAppDir : "");
+    WCHAR wcur[MAX_PATH] = {}, wdest[MAX_PATH] = {};
+    UINT wclen = MAX_PATH, wdlen = MAX_PATH;
+    DWORD ret = tt_VerFindFileW(uFlags, wfn.c_str(), szWinDir ? wwin.c_str() : nullptr,
+                                szAppDir ? wapp.c_str() : nullptr, wcur, &wclen, wdest, &wdlen);
+    ret &= ~4u;
+    auto copy_a = [&](const WCHAR *wsrc, LPSTR dst, UINT *plen) {
+        int need = tt_utf16_to_acp(wsrc, -1, nullptr, 0);
+        if (need <= 0) need = 1;
+        if (!dst || *plen < (UINT)need) {
+            ret |= 4u /* VFF_BUFFTOOSMALL */;
+            *plen = (UINT)need;
+        } else {
+            tt_utf16_to_acp(wsrc, -1, dst, (int)*plen);
+            *plen = (UINT)need;
+        }
+    };
+    copy_a(wcur, szCurDir, puCurDirLen);
+    copy_a(wdest, szDestDir, puDestDirLen);
+    return ret;
+}
+
+bool tt_pe_file_version(const char *unix_path, uint32_t *ms, uint32_t *ls);
+
+static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCWSTR szDestFileName,
+                                       LPCWSTR szSrcDir, LPCWSTR szDestDir, LPCWSTR szCurDir,
+                                       LPWSTR szTmpFile, UINT *puTmpFileLen)
+{
+    (void)szCurDir;
+    constexpr DWORD VIF_TEMPFILE_      = 0x00000001u;
+    constexpr DWORD VIF_SRCOLD_        = 0x00000004u;
+    constexpr DWORD VIF_CANNOTREADSRC_ = 0x00010000u;
+    constexpr DWORD VIF_CANNOTCREATE_  = 0x00080000u;
+    constexpr DWORD VIF_CANNOTRENAME_  = 0x00040000u;
+    constexpr DWORD VIF_BUFFTOOSMALL_  = 0x00040000u;
+    constexpr DWORD VIFF_FORCEINSTALL_ = 0x00000001u;
+    (void)VIF_BUFFTOOSMALL_;
+
+    if (!szSrcFileName || !szDestFileName || !szSrcDir || !szDestDir)
+        return VIF_CANNOTREADSRC_;
+    auto join = [](const WCHAR *d, const WCHAR *f) {
+        std::string s = tt::U8(d).c_str();
+        if (!s.empty() && s.back() != '\\' && s.back() != '/') s.push_back('\\');
+        s += tt::U8(f).c_str();
+        return s;
+    };
+    std::string src_win = join(szSrcDir, szSrcFileName);
+    std::string dst_win = join(szDestDir, szDestFileName);
+    char *src_u = tt_win_to_unix(src_win.c_str());
+    char *dst_u = tt_win_to_unix(dst_win.c_str());
+    if (!src_u || !dst_u) { free(src_u); free(dst_u); return VIF_CANNOTREADSRC_; }
+
+    FILE *fs = fopen(src_u, "rb");
+    if (!fs) { free(src_u); free(dst_u); return VIF_CANNOTREADSRC_; }
+    std::string tmp_name = std::string(tt::U8(szDestFileName).c_str()) + ".tmp";
+    std::string tmp_win = join(szDestDir, tt::A16(tmp_name.c_str()).c_str());
+    char *tmp_u = tt_win_to_unix(tmp_win.c_str());
+    if (!tmp_u) { fclose(fs); free(src_u); free(dst_u); return VIF_CANNOTCREATE_; }
+
+    FILE *ft = fopen(tmp_u, "wb");
+    if (!ft) { fclose(fs); free(src_u); free(dst_u); free(tmp_u); return VIF_CANNOTCREATE_; }
+    BYTE buf[8192];
+    bool write_ok = true;
+    for (size_t n; (n = fread(buf, 1, sizeof(buf), fs)) > 0; ) {
+        if (fwrite(buf, 1, n, ft) != n) { write_ok = false; break; }
+    }
+    fclose(fs);
+    fclose(ft);
+    if (!write_ok) {
+        unlink(tmp_u);
+        free(src_u); free(dst_u); free(tmp_u);
+        return VIF_CANNOTCREATE_;
+    }
+
+    DWORD ret = 0;
+    struct stat st;
+    if (!(uFlags & VIFF_FORCEINSTALL_) && stat(dst_u, &st) == 0) {
+        uint32_t sms = 0, sls = 0, dms = 0, dls = 0;
+        if (tt_pe_file_version(tmp_u, &sms, &sls) && tt_pe_file_version(dst_u, &dms, &dls)) {
+            uint64_t sv = ((uint64_t)sms << 32) | sls;
+            uint64_t dv = ((uint64_t)dms << 32) | dls;
+            if (sv < dv) ret |= VIF_SRCOLD_;
+        }
+    }
+
+    if (ret != 0) {
+        ret |= VIF_TEMPFILE_;
+        if (szTmpFile && puTmpFileLen) {
+            WCHAR *wt = tt_a2w(tmp_name.c_str(), -1, 65001);
+            UINT need = (UINT)(wt ? tt_wcslen(wt) + 1 : 1);
+            if (*puTmpFileLen >= need && wt) memcpy(szTmpFile, wt, need * sizeof(WCHAR));
+            *puTmpFileLen = need;
+            free(wt);
+        }
+        free(src_u); free(dst_u); free(tmp_u);
+        return ret;
+    }
+
+    if (rename(tmp_u, dst_u) != 0) {
+        unlink(tmp_u);
+        free(src_u); free(dst_u); free(tmp_u);
+        return VIF_CANNOTRENAME_;
+    }
+    if (szTmpFile && puTmpFileLen && *puTmpFileLen > 0) {
+        szTmpFile[0] = 0;
+        *puTmpFileLen = 1;
+    }
+    free(src_u); free(dst_u); free(tmp_u);
+    return 0;
+}
+
+static WINAPI DWORD tt_VerInstallFileA(DWORD uFlags, LPCSTR szSrcFileName, LPCSTR szDestFileName,
+                                       LPCSTR szSrcDir, LPCSTR szDestDir, LPCSTR szCurDir,
+                                       LPSTR szTmpFile, UINT *puTmpFileLen)
+{
+    if (!szSrcFileName || !szDestFileName || !szSrcDir || !szDestDir) return 0x00010000u;
+    tt::A16 ws(szSrcFileName), wd(szDestFileName), wsd(szSrcDir), wdd(szDestDir), wcd(szCurDir ? szCurDir : "");
+    WCHAR wtmp[MAX_PATH] = {};
+    UINT wlen = MAX_PATH;
+    DWORD r = tt_VerInstallFileW(uFlags, ws.c_str(), wd.c_str(), wsd.c_str(), wdd.c_str(),
+                                 szCurDir ? wcd.c_str() : nullptr, wtmp, &wlen);
+    if (szTmpFile && puTmpFileLen) {
+        int need = tt_utf16_to_acp(wtmp, -1, nullptr, 0);
+        if (need <= 0) need = 1;
+        if (*puTmpFileLen >= (UINT)need) tt_utf16_to_acp(wtmp, -1, szTmpFile, (int)*puTmpFileLen);
+        *puTmpFileLen = (UINT)need;
+    }
+    return r;
+}
+
 TT_EXPORTS("version", version,
     TT_X(GetFileVersionInfoSizeW), TT_X(GetFileVersionInfoSizeA), TT_X(GetFileVersionInfoW), TT_X(GetFileVersionInfoA),
     TT_X(GetFileVersionInfoSizeExW), TT_X(GetFileVersionInfoExW), TT_X(GetFileVersionInfoSizeExA), TT_X(GetFileVersionInfoExA), TT_X(GetFileVersionInfoByHandle),
-    TT_X(VerQueryValueW), TT_X(VerQueryValueA))
+    TT_X(VerQueryValueW), TT_X(VerQueryValueA),
+    TT_X(VerLanguageNameW), TT_X(VerLanguageNameA),
+    TT_X(VerFindFileW), TT_X(VerFindFileA),
+    TT_X(VerInstallFileW), TT_X(VerInstallFileA))
+
+/* version!VerLanguageNameA/W forward to kernel32 in Windows/Wine */
+TT_EXPORTS("kernel32", version_lang,
+    TT_X(VerLanguageNameW), TT_X(VerLanguageNameA))
 
 /* the version block Titania gives a builtin DLL (the stub files of src/builtin_programs.cpp carry it) */
 std::vector<uint8_t> tt_version_synth(const char *file) { return synth(file); }

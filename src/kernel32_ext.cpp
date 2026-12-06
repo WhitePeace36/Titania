@@ -17,6 +17,8 @@
 #include <string>
 #include <vector>
 #include <deque>
+#include <algorithm>
+#include <sys/stat.h>
 #include <locale.h>
 #include <wctype.h>
 #include <dirent.h>
@@ -3183,6 +3185,225 @@ static WINAPI LONG tt_DeriveAppContainerSidFromAppContainerName(const WCHAR *nam
     return aais(app_package_authority, 8, sub[0], sub[1], sub[2], sub[3], sub[4], sub[5], sub[6], sub[7], sid) ? 0 : (LONG)0x8007000E;
 }
 
+static bool userenv_copy_wdir(const WCHAR *src, WCHAR *dst, DWORD *size)
+{
+    if (!size || !tt_mem_writable(size, sizeof(*size))) return set_error_ret(ERROR_INVALID_PARAMETER, false);
+    DWORD need = (DWORD)tt_wcslen(src) + 1;
+    if (!dst || *size < need) { *size = need; return set_error_ret(ERROR_INSUFFICIENT_BUFFER, false); }
+    if (!tt_mem_writable(dst, need * sizeof(WCHAR))) return set_error_ret(ERROR_INVALID_PARAMETER, false);
+    memcpy(dst, src, need * sizeof(WCHAR));
+    *size = need;
+    return true;
+}
+
+static bool userenv_copy_adir(const WCHAR *src, char *dst, DWORD *size)
+{
+    if (!size || !tt_mem_writable(size, sizeof(*size))) return set_error_ret(ERROR_INVALID_PARAMETER, false);
+    int need = tt_utf16_to_acp(src, -1, nullptr, 0);
+    if (need <= 0) return set_error_ret(ERROR_INVALID_DATA, false);
+    if (!dst || *size < (DWORD)need) { *size = (DWORD)need; return set_error_ret(ERROR_INSUFFICIENT_BUFFER, false); }
+    if (!tt_mem_writable(dst, (DWORD)need)) return set_error_ret(ERROR_INVALID_PARAMETER, false);
+    tt_utf16_to_acp(src, -1, dst, (int)*size);
+    *size = (DWORD)need;
+    return true;
+}
+
+static std::u16string userenv_env_or(const WCHAR *var, const char16_t *fallback)
+{
+    typedef DWORD (WINAPI *gev_t)(const WCHAR *, WCHAR *, DWORD);
+    static void *gev_slot_; gev_t const gev = (gev_t)tt_cached_builtin(&gev_slot_, "kernel32", "GetEnvironmentVariableW");
+    WCHAR tmp[MAX_PATH] = {};
+    DWORD n = gev ? gev(var, tmp, MAX_PATH) : 0;
+    if (n > 0 && n < MAX_PATH) return std::u16string((const char16_t *)tmp, n);
+    return std::u16string(fallback);
+}
+
+static WINAPI BOOL tt_GetUserProfileDirectoryA(HANDLE token, char *buf, DWORD *size)
+{
+    if (!size || !tt_mem_writable(size, sizeof(*size))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    WCHAR tmp[MAX_PATH] = {};
+    DWORD wlen = MAX_PATH;
+    if (!tt_GetUserProfileDirectoryW(token, tmp, &wlen)) return FALSE;
+    return userenv_copy_adir(tmp, buf, size) ? TRUE : FALSE;
+}
+
+static WINAPI BOOL tt_GetAllUsersProfileDirectoryW(WCHAR *buf, DWORD *size)
+{
+    static const WCHAR var[] = { 'A','L','L','U','S','E','R','S','P','R','O','F','I','L','E',0 };
+    std::u16string d = userenv_env_or(var, u"C:\\ProgramData");
+    return userenv_copy_wdir((const WCHAR *)d.c_str(), buf, size) ? TRUE : FALSE;
+}
+
+static WINAPI BOOL tt_GetAllUsersProfileDirectoryA(char *buf, DWORD *size)
+{
+    static const WCHAR var[] = { 'A','L','L','U','S','E','R','S','P','R','O','F','I','L','E',0 };
+    std::u16string d = userenv_env_or(var, u"C:\\ProgramData");
+    return userenv_copy_adir((const WCHAR *)d.c_str(), buf, size) ? TRUE : FALSE;
+}
+
+static WINAPI BOOL tt_GetDefaultUserProfileDirectoryW(WCHAR *buf, DWORD *size)
+{
+    static const char16_t def[] = u"C:\\Users\\Default";
+    return userenv_copy_wdir((const WCHAR *)def, buf, size) ? TRUE : FALSE;
+}
+
+static WINAPI BOOL tt_GetDefaultUserProfileDirectoryA(char *buf, DWORD *size)
+{
+    static const char16_t def[] = u"C:\\Users\\Default";
+    return userenv_copy_adir((const WCHAR *)def, buf, size) ? TRUE : FALSE;
+}
+
+static std::u16string userenv_profiles_root()
+{
+    static const WCHAR up[] = { 'U','S','E','R','P','R','O','F','I','L','E',0 };
+    std::u16string d = userenv_env_or(up, u"C:\\Users\\user");
+    while (d.size() > 3 && (d.back() == u'\\' || d.back() == u'/')) d.pop_back();
+    size_t pos = d.find_last_of(u"\\/");
+    if (pos != std::u16string::npos && pos >= 2) return d.substr(0, pos);
+    return u"C:\\Users";
+}
+
+static WINAPI BOOL tt_GetProfilesDirectoryW(WCHAR *buf, DWORD *size)
+{
+    std::u16string d = userenv_profiles_root();
+    return userenv_copy_wdir((const WCHAR *)d.c_str(), buf, size) ? TRUE : FALSE;
+}
+
+static WINAPI BOOL tt_GetProfilesDirectoryA(char *buf, DWORD *size)
+{
+    std::u16string d = userenv_profiles_root();
+    return userenv_copy_adir((const WCHAR *)d.c_str(), buf, size) ? TRUE : FALSE;
+}
+
+struct USERENV_PROFILEINFOW_ {
+    DWORD  dwSize;
+    DWORD  dwFlags;
+    WCHAR *lpUserName;
+    WCHAR *lpProfilePath;
+    WCHAR *lpDefaultPath;
+    WCHAR *lpServerName;
+    WCHAR *lpPolicyPath;
+    HANDLE hProfile;
+};
+struct USERENV_PROFILEINFOA_ {
+    DWORD  dwSize;
+    DWORD  dwFlags;
+    char  *lpUserName;
+    char  *lpProfilePath;
+    char  *lpDefaultPath;
+    char  *lpServerName;
+    char  *lpPolicyPath;
+    HANDLE hProfile;
+};
+
+static WINAPI BOOL tt_LoadUserProfileW(HANDLE token, USERENV_PROFILEINFOW_ *info)
+{
+    if (!token || !info || !tt_mem_writable(info, sizeof(*info)) || info->dwSize != sizeof(*info) ||
+        !info->lpUserName || !info->lpUserName[0])
+        return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    typedef LONG (WINAPI *ro_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    static void *ro_slot_;
+    ro_t const ro = (ro_t)tt_cached_builtin(&ro_slot_, "advapi32", "RegOpenKeyExW");
+    HANDLE hkey = nullptr;
+    static const WCHAR empty[] = { 0 };
+    if (!ro || ro((HANDLE)(uintptr_t)0x80000001u /* HKEY_CURRENT_USER */, empty, 0, 0xF003Fu /* KEY_ALL_ACCESS */, &hkey) != 0)
+        return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+    info->hProfile = hkey;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_LoadUserProfileA(HANDLE token, USERENV_PROFILEINFOA_ *info)
+{
+    if (!token || !info || !tt_mem_writable(info, sizeof(*info)) || info->dwSize != sizeof(*info) ||
+        !info->lpUserName || !info->lpUserName[0])
+        return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    WCHAR *wu = tt_acp2w(info->lpUserName, -1);
+    if (!wu) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+    USERENV_PROFILEINFOW_ wi = {};
+    wi.dwSize = sizeof(wi);
+    wi.dwFlags = info->dwFlags;
+    wi.lpUserName = wu;
+    BOOL ok = tt_LoadUserProfileW(token, &wi);
+    free(wu);
+    if (ok) info->hProfile = wi.hProfile;
+    return ok;
+}
+
+static WINAPI BOOL tt_UnloadUserProfile(HANDLE token, HANDLE profile)
+{
+    if (!token || !profile) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    typedef LONG (WINAPI *rc_t)(HANDLE);
+    static void *rc_slot_;
+    rc_t const rc = (rc_t)tt_cached_builtin(&rc_slot_, "advapi32", "RegCloseKey");
+    if (!rc) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+    LONG err = rc(profile);
+    return err == 0 ? TRUE : set_error_ret((DWORD)err, FALSE);
+}
+
+static WINAPI DWORD tt_GetAppliedGPOListW(DWORD flags, const WCHAR *machine, void *sid_user, const void *guid_ext, void **gpo_list)
+{
+    (void)flags; (void)machine; (void)sid_user;
+    if (!guid_ext || !gpo_list || !tt_mem_writable(gpo_list, sizeof(*gpo_list)))
+        return ERROR_INVALID_PARAMETER;
+    *gpo_list = nullptr;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI BOOL tt_FreeGPOListW(void *gpo_list)
+{
+    (void)gpo_list;
+    return TRUE;
+}
+
+static pthread_mutex_t g_appcontainer_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<std::string> g_appcontainers;
+
+static WINAPI LONG tt_CreateAppContainerProfile(const WCHAR *name, const WCHAR *display_name, const WCHAR *desc,
+                                                void *caps, DWORD cap_count, void **pp_sid)
+{
+    (void)desc;
+    if (!name || !name[0] || !display_name || !display_name[0] || !pp_sid || !tt_mem_writable(pp_sid, sizeof(*pp_sid)))
+        return (LONG)0x80070057u; /* E_INVALIDARG */
+    if (cap_count && !caps) return (LONG)0x80070057u;
+    *pp_sid = nullptr;
+    tt::U8 u(name);
+    std::string key = u.c_str();
+    for (char &c : key) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+    {
+        tt::ScopedLock lk(g_appcontainer_lock);
+        for (const auto &ex : g_appcontainers)
+            if (ex == key) return (LONG)0x800700B7u; /* HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS) */
+    }
+    LONG hr = tt_DeriveAppContainerSidFromAppContainerName(name, pp_sid);
+    if (hr < 0) return hr;
+    /* Ensure package profile folder exists under %LOCALAPPDATA%\Packages\<name> */
+    static const WCHAR la[] = { 'L','O','C','A','L','A','P','P','D','A','T','A',0 };
+    std::u16string base = userenv_env_or(la, u"C:\\Users\\user\\AppData\\Local");
+    std::u16string dir = base + u"\\Packages\\" + (const char16_t *)name;
+    tt::U8 ud((const WCHAR *)dir.c_str());
+    char *up = tt_win_to_unix(ud.c_str());
+    if (up) {
+        for (char *c = up + 1; *c; c++) if (*c == '/') { *c = 0; mkdir(up, 0755); *c = '/'; }
+        mkdir(up, 0755);
+        free(up);
+    }
+    tt::ScopedLock lk(g_appcontainer_lock);
+    g_appcontainers.push_back(key);
+    return 0; /* S_OK */
+}
+
+static WINAPI LONG tt_DeleteAppContainerProfile(const WCHAR *name)
+{
+    if (!name || !name[0]) return (LONG)0x80070057u;
+    tt::U8 u(name);
+    std::string key = u.c_str();
+    for (char &c : key) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+    tt::ScopedLock lk(g_appcontainer_lock);
+    auto it = std::find(g_appcontainers.begin(), g_appcontainers.end(), key);
+    if (it != g_appcontainers.end()) g_appcontainers.erase(it);
+    return 0;
+}
+
 /* ------------------------------------------------------------------ memory reuse hints, power status */
 
 /* Offer/Reclaim/DiscardVirtualMemory: offered memory may be discarded on Windows; keeping it is always valid, so
@@ -3314,7 +3535,15 @@ TT_EXPORTS("kernel32", kernel32_appmodel,
     TT_X(DsRoleGetPrimaryDomainInformation), TT_X(DsRoleFreeMemory))
 TT_EXPORTS("userenv", userenv_profile, TT_X(GetProfileType), TT_X(CreateEnvironmentBlock), TT_X(DestroyEnvironmentBlock),
     TT_X(ExpandEnvironmentStringsForUserW), TT_X(ExpandEnvironmentStringsForUserA),
-    TT_X(EnterCriticalPolicySection), TT_X(LeaveCriticalPolicySection), TT_X(GetUserProfileDirectoryW), TT_X(DeriveAppContainerSidFromAppContainerName))
+    TT_X(EnterCriticalPolicySection), TT_X(LeaveCriticalPolicySection),
+    TT_X(GetUserProfileDirectoryW), TT_X(GetUserProfileDirectoryA),
+    TT_X(GetAllUsersProfileDirectoryW), TT_X(GetAllUsersProfileDirectoryA),
+    TT_X(GetDefaultUserProfileDirectoryW), TT_X(GetDefaultUserProfileDirectoryA),
+    TT_X(GetProfilesDirectoryW), TT_X(GetProfilesDirectoryA),
+    TT_X(LoadUserProfileW), TT_X(LoadUserProfileA), TT_X(UnloadUserProfile),
+    TT_X(GetAppliedGPOListW), TT_X(FreeGPOListW),
+    TT_X(DeriveAppContainerSidFromAppContainerName),
+    TT_X(CreateAppContainerProfile), TT_X(DeleteAppContainerProfile))
 TT_EXPORTS("kernel32", kernel32_memhints, TT_X(DiscardVirtualMemory), TT_X(OfferVirtualMemory), TT_X(ReclaimVirtualMemory), TT_X(GetSystemPowerStatus))
 TT_EXPORTS("user32", user32_power, TT_X(RegisterSuspendResumeNotification), TT_X(UnregisterSuspendResumeNotification),
     TT_X(RegisterPowerSettingNotification), TT_X(UnregisterPowerSettingNotification))

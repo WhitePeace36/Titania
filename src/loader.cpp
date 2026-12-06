@@ -358,11 +358,6 @@ static bool sspi_name(const char *n)
     for (const char *e : exact) if (!strcmp(n, e)) return true;
     return false;
 }
-static bool powrprof_name(const char *n)
-{
-    return !strncmp(n, "Power", 5) || !strcmp(n, "CallNtPowerInformation") ||
-           !strcmp(n, "NtPowerInformation") || !strcmp(n, "ZwPowerInformation");
-}
 static bool wts_name(const char *n) { return !strncmp(n, "WTS", 3); }
 static bool dsrole_name(const char *n) { return !strncmp(n, "DsRole", 6); }
 static bool netapi_name(const char *n) { return !strncmp(n, "Net", 3) && n[3] >= 'A' && n[3] <= 'Z'; }
@@ -388,7 +383,6 @@ static bool dxva2_name(const char *n)
            !strcmp(n, "GetVCPFeatureAndVCPFeatureReply") || !strcmp(n, "SetVCPFeature") ||
            !strncmp(n, "RestoreMonitorFactory", 21) || !strncmp(n, "SaveCurrent", 11);
 }
-static bool esent_name(const char *n) { return !strncmp(n, "Jet", 3) && n[3] >= 'A' && n[3] <= 'Z'; }
 static bool wevtapi_name(const char *n) { return !strncmp(n, "Evt", 3) && n[3] >= 'A' && n[3] <= 'Z'; }
 static bool synchronization_name(const char *n)
 {
@@ -473,7 +467,6 @@ static void visit_nonbase_sources(const char *lname, F &&fn)
     else if (!strcmp(lname, "cryptbase")) fn("kernel32", cryptbase_name);
     else if (!strcmp(lname, "secur32") || !strcmp(lname, "sspicli") || !strcmp(lname, "security") || !strcmp(lname, "schannel"))
         fn("kernel32", sspi_name);
-    else if (!strcmp(lname, "powrprof")) fn("kernel32", powrprof_name);
     else if (!strcmp(lname, "wtsapi32")) fn("kernel32", wts_name);
     else if (!strcmp(lname, "dsrole")) fn("kernel32", dsrole_name);
     else if (!strcmp(lname, "netapi32")) fn("kernel32", netapi_name);
@@ -484,7 +477,6 @@ static void visit_nonbase_sources(const char *lname, F &&fn)
     else if (!strcmp(lname, "bcryptprimitives")) fn("kernel32", bcryptprimitives_name);
     else if (!strcmp(lname, "lz32")) fn("kernel32", lz32_name);
     else if (!strcmp(lname, "dxva2")) fn("kernel32", dxva2_name);
-    else if (!strcmp(lname, "esent")) fn("kernel32", esent_name);
     else if (!strcmp(lname, "wevtapi")) fn("kernel32", wevtapi_name);
     else if (!strcmp(lname, "synchronization")) fn("kernel32", synchronization_name);
     else if (!strcmp(lname, "shcore")) { fn("user32", shcore_dpi_name); fn("shlwapi", shcore_shlwapi_name); fn("shell32", shcore_shell32_name); }

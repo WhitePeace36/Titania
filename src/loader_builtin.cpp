@@ -37,13 +37,15 @@ const char *tt_builtin_symbol(const void *addr, const char **dll)
 static const struct { const char *name; const char *group; } builtins[] = {
     /* core */
     { "kernel32", "kernel32" }, { "kernelbase", "kernel32" }, { "ntdll", "kernel32" }, { "advapi32", "kernel32" }, { "sechost", "kernel32" },
-    { "synchronization", "kernel32" }, { "powrprof", "kernel32" }, { "version", "kernel32" }, { "psapi", "kernel32" },
+    { "synchronization", "kernel32" }, { "powrprof", "powrprof" }, { "version", "kernel32" }, { "psapi", "kernel32" },
     { "userenv", "kernel32" }, { "pdh", "kernel32" }, { "loadperf", "loadperf" }, { "wmi", "kernel32" }, { "tdh", "tdh" }, { "fltlib", "fltlib" }, { "cfgmgr32", "kernel32" }, { "netapi32", "kernel32" },
+    { "winsta", "winsta" }, { "vssapi", "vssapi" }, { "tbs", "tbs" }, { "virtdisk", "virtdisk" }, { "cldapi", "cldapi" }, { "vdmdbg", "vdmdbg" }, { "srclient", "srclient" }, { "wofutil", "wofutil" },
+    { "atl", "atl" }, { "atlthunk", "atlthunk" },
     { "dsrole", "kernel32" }, { "netutils", "kernel32" }, { "wkscli", "kernel32" }, { "srvcli", "srvcli" },
     { "mpr", "mpr" }, { "dnsapi", "kernel32" }, { "wldap32", "kernel32" }, { "wtsapi32", "kernel32" },
     /* security and crypto */
     { "bcrypt", "kernel32" }, { "bcryptprimitives", "kernel32" }, { "ncrypt", "kernel32" }, { "crypt32", "kernel32" },
-    { "secur32", "kernel32" }, { "credui", "credui" }, { "cryptui", "cryptui" }, { "cryptnet", "kernel32" }, { "softpub", "kernel32" }, { "cryptdlg", "kernel32" }, { "cryptxml", "cryptxml" }, { "msasn1", "msasn1" }, { "mssign32", "mssign32" }, { "dhcpcsvc", "dhcpcsvc" }, { "dhcpcsvc6", "dhcpcsvc6" }, { "dxva2", "kernel32" }, { "esent", "kernel32" }, { "wevtapi", "kernel32" }, { "sspicli", "kernel32" }, { "security", "kernel32" }, { "schannel", "kernel32" }, { "ktmw32", "kernel32" }, { "mscms", "kernel32" }, { "wintrust", "kernel32" }, { "winscard", "winscard" },
+    { "secur32", "kernel32" }, { "credui", "credui" }, { "cryptui", "cryptui" }, { "cryptnet", "kernel32" }, { "softpub", "kernel32" }, { "cryptdlg", "kernel32" }, { "cryptxml", "cryptxml" }, { "msasn1", "msasn1" }, { "mssign32", "mssign32" }, { "dhcpcsvc", "dhcpcsvc" }, { "dhcpcsvc6", "dhcpcsvc6" }, { "dxva2", "kernel32" }, { "esent", "esent" }, { "wevtapi", "kernel32" }, { "sspicli", "kernel32" }, { "security", "kernel32" }, { "schannel", "kernel32" }, { "ktmw32", "kernel32" }, { "mscms", "mscms" }, { "wintrust", "kernel32" }, { "winscard", "winscard" },
     { "authz", "authz" }, { "ntdsapi", "ntdsapi" }, { "davclnt", "davclnt" }, { "scardsvr", "scardsvr" },
     { "kerberos", "kerberos" }, { "msv1_0", "msv1_0" },
     { "slc", "kernel32" }, { "sppc", "kernel32" }, { "amsi", "kernel32" }, { "wldp", "kernel32" }, { "apphelp", "kernel32" },
@@ -740,6 +742,7 @@ const char *tt_loader::builtin_group(const char *lname /* lowercase, no .dll */,
         return "msvcrt";
     if (!strncmp(lname, "api-ms-win-", 11) || !strncmp(lname, "ext-ms-win-", 11)) {
         if (apiset_newer_than_reported(lname)) return NULL;
+        if (!strncmp(lname, "api-ms-win-power-", 17)) return "powrprof";
         /* API sets whose host lives in the user32 group: user, GDI, shell, COM and the
          * "downlevel" sets named after user32/shell32/shlwapi/ole32/oleaut32 */
         static const char *const user_sets[] = { "-ntuser-", "-gdi-", "-shell-", "-shcore-", "-shlwapi-", "-com-",

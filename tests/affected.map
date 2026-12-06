@@ -136,7 +136,7 @@ src/cxx_eh64.cpp        ^(cxx|msvceh|msvcp|crt)
 src/msvcrt_eh32.cpp     ^(cxx|msvceh|seh32|crt)
 tests/cxxeh64*          ^cxxeh64
 tests/fh4conv.py        ^cxxeh64
-src/optional_dlls.cpp   ^(builtin export tables|ANSI entry points|TITANIA_DLLOVERRIDES|native DLLs|a system32 path)
+src/esent.cpp           ^(p3_kernel_sat_445|export_parity|builtin)\b
 src/hresult_stubs.cpp   ^(comrt|compat|builtin export tables)
 src/orpc*.cpp           ^(rpcndr|comlocal|marshal|comrt|xwindow|clipboard across)
 src/ndr*                ^(rpcndr|comlocal|marshal)
@@ -277,3 +277,8 @@ tests/p3_sec_442.c      ^p3_sec_442\b
 src/oledlg.cpp          ^(apiset_parity_447|export_parity|builtin)\b
 src/wmi.cpp             ^(wmi|apiset_parity_447|compat)\b
 tests/apiset_parity_447.c ^apiset_parity_447\b
+src/atl.cpp             ^(p3_kernel_sat_445|export_parity|builtin)\b
+src/atlthunk.cpp        ^(p3_kernel_sat_445|export_parity|builtin)\b
+src/powrprof.cpp        ^(p3_kernel_sat_445|wtsapi|kernelext|export_parity|builtin)\b
+src/p3_kernel_sat.cpp   ^(p3_kernel_sat_445|wtsapi|export_parity|builtin)\b
+tests/p3_kernel_sat_445.c ^p3_kernel_sat_445\b

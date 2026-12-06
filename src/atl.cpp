@@ -1,0 +1,1717 @@
+/*
+ * atl.dll: Active Template Library (ATL 3.0) runtime.
+ *
+ * Implements:
+ *  - ATL Registrar COM class (CLSID {44EC053A-400F-11D0-9DCD-00A0C90391D3}, IRegistrar)
+ *    with a real RGS registry script parser (HKCR/HKLM/HKCU/HKU, ForceRemove, NoRemove,
+ *    val s/d/b, %TOKEN% replacement expansion, String/File/Resource Register & Unregister).
+ *  - COM helpers: AtlAdvise, AtlUnadvise, AtlComPtrAssign, AtlComQIPtrAssign,
+ *    AtlInternalQueryInterface, AtlMarshalPtrInProc, AtlUnmarshalPtr, AtlFreeMarshalStream,
+ *    AtlGetObjectSourceInterface, AtlRegisterClassCategoriesHelper, AtlWaitWithMessageLoop,
+ *    AtlGetVersion, AtlHiMetricToPixel, AtlPixelToHiMetric, AtlCreateTargetDC.
+ *  - Persistence helpers: AtlIPersistStreamInit_Load/Save, AtlIPersistPropertyBag_Load/Save.
+ *  - Module helpers: AtlModuleInit, AtlModuleTerm, AtlModuleAddTermFunc,
+ *    AtlModuleAddCreateWndData, AtlModuleExtractCreateWndData, AtlModuleGetClassObject,
+ *    AtlModuleRegisterClassObjects, AtlModuleRevokeClassObjects, AtlModuleRegisterServer,
+ *    AtlModuleUnregisterServer, AtlModuleUnregisterServerEx, AtlModuleRegisterTypeLib,
+ *    AtlModuleLoadTypeLib, AtlModuleRegisterWndClassInfoA/W,
+ *    AtlModuleUpdateRegistryFromResourceD.
+ *  - ActiveX control hosting: AtlAxWinInit, AtlAxAttachControl, AtlAxCreateControl,
+ *    AtlAxCreateControlEx, AtlAxGetControl, AtlAxGetHost, AtlAxCreateDialogA/W,
+ *    AtlAxDialogBoxA/W.
+ */
+#include "titania.h"
+#include "com.h"
+#include <algorithm>
+#include <ctype.h>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace {
+
+constexpr HRESULT CLASS_E_CLASSNOTAVAILABLE_ = (HRESULT)0x80040111u;
+constexpr HRESULT CONNECT_E_NOCONNECTION_    = (HRESULT)0x80040200u;
+constexpr HRESULT DISP_E_EXCEPTION_          = (HRESULT)0x80020009u;
+constexpr HRESULT TYPE_E_CANTLOADLIBRARY_    = (HRESULT)0x80029C4Au;
+
+TT_GUID(CLSID_Registrar_,             0x44EC053A, 0x400F, 0x11D0, 0x9D, 0xCD, 0x00, 0xA0, 0xC9, 0x03, 0x91, 0xD3);
+TT_GUID(IID_IRegistrarBase_,          0xE21F8A85, 0xB05D, 0x4243, 0x81, 0x83, 0xC7, 0xCB, 0x40, 0x55, 0x88, 0xF7);
+TT_GUID(IID_IRegistrar_,              0x44EC053B, 0x400F, 0x11D0, 0x9D, 0xCD, 0x00, 0xA0, 0xC9, 0x03, 0x91, 0xD3);
+TT_GUID(IID_IConnectionPointContainer_, 0xB196B284, 0xBAB4, 0x101A, 0xB6, 0x9C, 0x00, 0xAA, 0x00, 0x34, 0x1D, 0x07);
+TT_GUID(IID_IProvideClassInfo2_,      0xA6BC3AC0, 0xDBAA, 0x11CE, 0x9D, 0xE3, 0x00, 0xAA, 0x00, 0x4B, 0xB8, 0x51);
+TT_GUID(IID_IProvideClassInfo_,       0xB196B283, 0xBAB4, 0x101A, 0xB6, 0x9C, 0x00, 0xAA, 0x00, 0x34, 0x1D, 0x07);
+TT_GUID(IID_IDispatch_,               0x00020400, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IPersistStreamInit_,      0x7FD52380, 0x4E07, 0x101B, 0xAE, 0x2D, 0x08, 0x00, 0x2B, 0x2E, 0xC7, 0x13);
+TT_GUID(IID_IOleObject_,              0x00000112, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IOleClientSite_,          0x00000118, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IAxWinHostWindow_,        0xB6EA2050, 0x048A, 0x11D1, 0x82, 0xB9, 0x00, 0xC0, 0x4F, 0xB9, 0x94, 0x2E);
+TT_GUID(CLSID_StdComponentCategoriesMgr_, 0x0002E005, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_ICatRegister_,            0x0002E012, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+
+struct ATL_CS {
+    void *DebugInfo;
+    LONG LockCount;
+    LONG RecursionCount;
+    HANDLE OwningThread;
+    HANDLE LockSemaphore;
+    ULONG_PTR SpinCount;
+};
+static_assert(sizeof(ATL_CS) == (TT_64 ? 40 : 24));
+
+struct SIZEL_ { LONG cx, cy; };
+struct RECT_  { LONG left, top, right, bottom; };
+struct POINT_ { LONG x, y; };
+struct MSG_   { HWND hwnd; UINT message; WPARAM wParam; LPARAM lParam; DWORD time; POINT_ pt; };
+
+struct DVTARGETDEVICE_ {
+    DWORD tdSize;
+    WORD  tdDriverNameOffset;
+    WORD  tdDeviceNameOffset;
+    WORD  tdPortNameOffset;
+    WORD  tdExtDevmodeOffset;
+    BYTE  tdData[1];
+};
+
+typedef LRESULT (WINAPI *WNDPROC_)(HWND, UINT, WPARAM, LPARAM);
+typedef INT_PTR (WINAPI *DLGPROC_)(HWND, UINT, WPARAM, LPARAM);
+typedef HRESULT (WINAPI *ATL_CREATORFUNC_)(void *pv, const GUID *riid, void **ppv);
+typedef HRESULT (WINAPI *ATL_CREATORARGFUNC_)(void *pv, const GUID *riid, void **ppv, DWORD_PTR dw);
+typedef const WCHAR *(WINAPI *ATL_DESCFUNCW_)(void);
+typedef const struct ATL_CATMAP_ENTRY_ *(WINAPI *ATL_CATMAPFUNC_)(void);
+typedef void (WINAPI *ATL_TERMFUNC_)(DWORD_PTR dw);
+
+struct ATL_OBJMAP_ENTRYW_ {
+    const GUID *pclsid;
+    HRESULT (WINAPI *pfnUpdateRegistry)(BOOL bRegister);
+    ATL_CREATORFUNC_ pfnGetClassObject;
+    ATL_CREATORFUNC_ pfnCreateInstance;
+    tt::IUnknown *pCF;
+    DWORD dwRegister;
+    ATL_DESCFUNCW_ pfnGetObjectDescription;
+    ATL_CATMAPFUNC_ pfnGetCategoryMap;
+    void (WINAPI *pfnObjectMain)(BOOL bStarting);
+};
+
+struct ATL_TERMFUNC_ELEM_ {
+    ATL_TERMFUNC_ pFunc;
+    DWORD_PTR dw;
+    ATL_TERMFUNC_ELEM_ *pNext;
+};
+
+struct ATL_CREATE_WND_DATA_ {
+    void *m_pThis;
+    DWORD m_dwThreadID;
+    ATL_CREATE_WND_DATA_ *m_pNext;
+};
+
+struct ATL_MODULEW_ {
+    UINT cbSize;
+    HINSTANCE m_hInst;
+    HINSTANCE m_hInstResource;
+    HINSTANCE m_hInstTypeLib;
+    ATL_OBJMAP_ENTRYW_ *m_pObjMap;
+    LONG m_nLockCnt;
+    HANDLE m_hHeap;
+    ATL_CS m_csStaticDataInit;
+    ATL_CS m_csWindowCreate;
+    ATL_CS m_csObjMap;
+    DWORD dwAtlBuildVer;
+    ATL_CREATE_WND_DATA_ *m_pCreateWndList;
+    BOOL m_bDestroyHeap;
+    GUID *pguidVer;
+    DWORD m_dwHeaps;
+    HANDLE *m_phHeaps;
+    int m_nHeap;
+    ATL_TERMFUNC_ELEM_ *m_pTermFuncs;
+};
+
+struct ATL_INTMAP_ENTRY_ {
+    const GUID *piid;
+    DWORD_PTR dw;
+    ATL_CREATORARGFUNC_ pFunc;
+};
+
+struct ATL_REGMAP_ENTRY_ {
+    const WCHAR *szKey;
+    const WCHAR *szData;
+};
+
+struct ATL_CATMAP_ENTRY_ {
+    int iType;
+    const GUID *pcatid;
+};
+
+struct ATL_PROPMAP_ENTRY_ {
+    const WCHAR *szDesc;
+    LONG dispid;
+    const GUID *pclsidPropPage;
+    const GUID *piidDispatch;
+    DWORD dwOffsetData;
+    DWORD dwSizeData;
+    USHORT vt;
+};
+
+struct WNDCLASSEXA_ {
+    UINT cbSize, style;
+    WNDPROC_ lpfnWndProc;
+    int cbClsExtra, cbWndExtra;
+    HINSTANCE hInstance;
+    HICON hIcon;
+    HCURSOR hCursor;
+    HBRUSH hbrBackground;
+    const char *lpszMenuName;
+    const char *lpszClassName;
+    HICON hIconSm;
+};
+
+struct WNDCLASSEXW_ {
+    UINT cbSize, style;
+    WNDPROC_ lpfnWndProc;
+    int cbClsExtra, cbWndExtra;
+    HINSTANCE hInstance;
+    HICON hIcon;
+    HCURSOR hCursor;
+    HBRUSH hbrBackground;
+    const WCHAR *lpszMenuName;
+    const WCHAR *lpszClassName;
+    HICON hIconSm;
+};
+
+struct ATL_WNDCLASSINFOA_ {
+    WNDCLASSEXA_ m_wc;
+    const char *m_lpszOrigName;
+    WNDPROC_ pWndProc;
+    const char *m_lpszCursorID;
+    BOOL m_bSystemCursor;
+    WORD m_atom;
+    char m_szAutoName[sizeof("ATL:") + sizeof(void *) * 2];
+};
+
+struct ATL_WNDCLASSINFOW_ {
+    WNDCLASSEXW_ m_wc;
+    const WCHAR *m_lpszOrigName;
+    WNDPROC_ pWndProc;
+    const WCHAR *m_lpszCursorID;
+    BOOL m_bSystemCursor;
+    WORD m_atom;
+    WCHAR m_szAutoName[sizeof("ATL:") + sizeof(void *) * 2];
+};
+
+/* Minimal COM interfaces used by ATL helpers */
+struct IConnectionPoint_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetConnectionInterface(GUID *pIID) = 0;
+    virtual HRESULT WINAPI GetConnectionPointContainer(void **ppCPC) = 0;
+    virtual HRESULT WINAPI Advise(tt::IUnknown *pUnkSink, DWORD *pdwCookie) = 0;
+    virtual HRESULT WINAPI Unadvise(DWORD dwCookie) = 0;
+    virtual HRESULT WINAPI EnumConnections(void **ppEnum) = 0;
+};
+
+struct IConnectionPointContainer_ : tt::IUnknown {
+    virtual HRESULT WINAPI EnumConnectionPoints(void **ppEnum) = 0;
+    virtual HRESULT WINAPI FindConnectionPoint(const GUID &riid, IConnectionPoint_ **ppCP) = 0;
+};
+
+struct IStream_ : tt::IUnknown {
+    virtual HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) = 0;
+    virtual HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) = 0;
+    virtual HRESULT WINAPI Seek(LONGLONG dlibMove, DWORD dwOrigin, ULONGLONG *plibNewPosition) = 0;
+};
+
+struct IPropertyBag_ : tt::IUnknown {
+    virtual HRESULT WINAPI Read(const WCHAR *pszPropName, void *pVar, void *pErrorLog) = 0;
+    virtual HRESULT WINAPI Write(const WCHAR *pszPropName, void *pVar) = 0;
+};
+
+struct IProvideClassInfo2_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassInfo(void **ppTI) = 0;
+    virtual HRESULT WINAPI GetGUID(DWORD dwGuidKind, GUID *pGUID) = 0;
+};
+
+struct ITypeInfo_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetTypeAttr(void **ppTypeAttr) = 0;
+    virtual HRESULT WINAPI GetTypeComp(void **ppTComp) = 0;
+    virtual HRESULT WINAPI GetFuncDesc(UINT index, void **ppFuncDesc) = 0;
+    virtual HRESULT WINAPI GetVarDesc(UINT index, void **ppVarDesc) = 0;
+    virtual HRESULT WINAPI GetNames(LONG memid, WCHAR **rgBstrNames, UINT cMaxNames, UINT *pcNames) = 0;
+    virtual HRESULT WINAPI GetRefTypeOfImplType(UINT index, DWORD *pRefType) = 0;
+    virtual HRESULT WINAPI GetImplTypeFlags(UINT index, INT *pImplTypeFlags) = 0;
+    virtual HRESULT WINAPI GetIDsOfNames(WCHAR **rgszNames, UINT cNames, LONG *pMemId) = 0;
+    virtual HRESULT WINAPI Invoke(void *pvInstance, LONG memid, WORD wFlags, void *pDispParams, void *pVarResult, void *pExcepInfo, UINT *puArgErr) = 0;
+    virtual HRESULT WINAPI GetDocumentation(LONG memid, WCHAR **pBstrName, WCHAR **pBstrDocString, DWORD *pdwHelpContext, WCHAR **pBstrHelpFile) = 0;
+    virtual HRESULT WINAPI GetDllEntry(LONG memid, int invKind, WCHAR **pBstrDllName, WCHAR **pBstrName, WORD *pwOrdinal) = 0;
+    virtual HRESULT WINAPI GetRefTypeInfo(DWORD hRefType, ITypeInfo_ **ppTInfo) = 0;
+    virtual HRESULT WINAPI AddressOfMember(LONG memid, int invKind, void **ppv) = 0;
+    virtual HRESULT WINAPI CreateInstance(tt::IUnknown *pUnkOuter, const GUID &riid, void **ppvObj) = 0;
+    virtual HRESULT WINAPI GetMops(LONG memid, WCHAR **pBstrMops) = 0;
+    virtual HRESULT WINAPI GetContainingTypeLib(void **ppTLib, UINT *pIndex) = 0;
+    virtual void WINAPI ReleaseTypeAttr(void *pTypeAttr) = 0;
+};
+
+struct ITypeLib_ : tt::IUnknown {
+    virtual UINT WINAPI GetTypeInfoCount() = 0;
+    virtual HRESULT WINAPI GetTypeInfo(UINT index, ITypeInfo_ **ppTInfo) = 0;
+    virtual HRESULT WINAPI GetTypeInfoType(UINT index, int *pTKind) = 0;
+    virtual HRESULT WINAPI GetTypeInfoOfGuid(const GUID &guid, ITypeInfo_ **ppTinfo) = 0;
+    virtual HRESULT WINAPI GetLibAttr(void **ppTLibAttr) = 0;
+    virtual HRESULT WINAPI GetTypeComp(void **ppTComp) = 0;
+    virtual HRESULT WINAPI GetDocumentation(INT index, WCHAR **pBstrName, WCHAR **pBstrDocString, DWORD *pdwHelpContext, WCHAR **pBstrHelpFile) = 0;
+    virtual HRESULT WINAPI IsName(WCHAR *szNameBuf, ULONG lHashVal, BOOL *pfName) = 0;
+    virtual HRESULT WINAPI FindName(WCHAR *szNameBuf, ULONG lHashVal, ITypeInfo_ **ppTInfo, LONG *rgMemId, USHORT *pcFound) = 0;
+    virtual void WINAPI ReleaseTLibAttr(void *pTLibAttr) = 0;
+};
+
+struct ICatRegister_ : tt::IUnknown {
+    virtual HRESULT WINAPI RegisterCategories(ULONG cCategories, void *rgCategoryInfo) = 0;
+    virtual HRESULT WINAPI UnRegisterCategories(ULONG cCategories, const GUID *rgcatid) = 0;
+    virtual HRESULT WINAPI RegisterClassImplCategories(const GUID &rclsid, ULONG cCategories, const GUID *rgcatid) = 0;
+    virtual HRESULT WINAPI UnRegisterClassImplCategories(const GUID &rclsid, ULONG cCategories, const GUID *rgcatid) = 0;
+    virtual HRESULT WINAPI RegisterClassReqCategories(const GUID &rclsid, ULONG cCategories, const GUID *rgcatid) = 0;
+    virtual HRESULT WINAPI UnRegisterClassReqCategories(const GUID &rclsid, ULONG cCategories, const GUID *rgcatid) = 0;
+};
+
+struct IRegistrar_ : tt::IUnknown {
+    virtual HRESULT WINAPI AddReplacement(const WCHAR *key, const WCHAR *item) = 0;
+    virtual HRESULT WINAPI ClearReplacements() = 0;
+    virtual HRESULT WINAPI ResourceRegisterSz(const WCHAR *resFileName, const WCHAR *szID, const WCHAR *szType) = 0;
+    virtual HRESULT WINAPI ResourceUnregisterSz(const WCHAR *resFileName, const WCHAR *szID, const WCHAR *szType) = 0;
+    virtual HRESULT WINAPI FileRegister(const WCHAR *fileName) = 0;
+    virtual HRESULT WINAPI FileUnregister(const WCHAR *fileName) = 0;
+    virtual HRESULT WINAPI StringRegister(const WCHAR *data) = 0;
+    virtual HRESULT WINAPI StringUnregister(const WCHAR *data) = 0;
+    virtual HRESULT WINAPI ResourceRegister(const WCHAR *resFileName, UINT nID, const WCHAR *szType) = 0;
+    virtual HRESULT WINAPI ResourceUnregister(const WCHAR *resFileName, UINT nID, const WCHAR *szType) = 0;
+};
+
+struct IClassFactory_ : tt::IUnknown {
+    virtual HRESULT WINAPI CreateInstance(tt::IUnknown *pUnkOuter, const GUID &riid, void **ppvObject) = 0;
+    virtual HRESULT WINAPI LockServer(BOOL fLock) = 0;
+};
+
+struct IAxWinHostWindow_ : tt::IUnknown {
+    virtual HRESULT WINAPI CreateControl(const WCHAR *lpTricsData, HWND hWnd, IStream_ *pStream) = 0;
+    virtual HRESULT WINAPI CreateControlEx(const WCHAR *lpTricsData, HWND hWnd, IStream_ *pStream, tt::IUnknown **ppUnk, const GUID &iidAdvise, tt::IUnknown *punkSink) = 0;
+    virtual HRESULT WINAPI AttachControl(tt::IUnknown *pUnkControl, HWND hWnd) = 0;
+    virtual HRESULT WINAPI QueryControl(const GUID &riid, void **ppvObject) = 0;
+    virtual HRESULT WINAPI SetExternalDispatch(void *pDisp) = 0;
+    virtual HRESULT WINAPI SetExternalUIHandler(void *pDisp) = 0;
+};
+
+struct IOleObject_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetClientSite(tt::IUnknown *pClientSite) = 0;
+    virtual HRESULT WINAPI GetClientSite(tt::IUnknown **ppClientSite) = 0;
+    virtual HRESULT WINAPI SetHostNames(const WCHAR *szContainerApp, const WCHAR *szContainerObj) = 0;
+    virtual HRESULT WINAPI Close(DWORD dwSaveOption) = 0;
+};
+
+/* ------------------------------------------------------------------ RGS Registrar Implementation */
+
+std::string w_to_utf8(const WCHAR *w)
+{
+    if (!w) return {};
+    tt::U8 u(w);
+    return std::string(u.c_str());
+}
+
+std::string upper_ascii(std::string s)
+{
+    for (char &c : s) if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+    return s;
+}
+
+HANDLE reg_root_from_name(const std::string &name)
+{
+    std::string u = upper_ascii(name);
+    if (u == "HKCR" || u == "HKEY_CLASSES_ROOT")   return (HANDLE)(uintptr_t)0x80000000u;
+    if (u == "HKCU" || u == "HKEY_CURRENT_USER")   return (HANDLE)(uintptr_t)0x80000001u;
+    if (u == "HKLM" || u == "HKEY_LOCAL_MACHINE")  return (HANDLE)(uintptr_t)0x80000002u;
+    if (u == "HKU"  || u == "HKEY_USERS")          return (HANDLE)(uintptr_t)0x80000003u;
+    if (u == "HKCC" || u == "HKEY_CURRENT_CONFIG") return (HANDLE)(uintptr_t)0x80000005u;
+    return nullptr;
+}
+
+/* Registry helpers through advapi32 builtins */
+LONG atl_reg_create(HANDLE root, const WCHAR *sub, HANDLE *out)
+{
+    typedef LONG (WINAPI *fn_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
+    static void *slot_;
+    auto fn = (fn_t)tt_cached_builtin(&slot_, "advapi32", "RegCreateKeyExW");
+    return fn ? fn(root, sub, 0, nullptr, 0, 0xF003Fu /* KEY_ALL_ACCESS */, nullptr, out, nullptr) : ERROR_CALL_NOT_IMPLEMENTED;
+}
+LONG atl_reg_open(HANDLE root, const WCHAR *sub, HANDLE *out)
+{
+    typedef LONG (WINAPI *fn_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    static void *slot_;
+    auto fn = (fn_t)tt_cached_builtin(&slot_, "advapi32", "RegOpenKeyExW");
+    return fn ? fn(root, sub, 0, 0xF003Fu, out) : ERROR_CALL_NOT_IMPLEMENTED;
+}
+LONG atl_reg_close(HANDLE h)
+{
+    typedef LONG (WINAPI *fn_t)(HANDLE);
+    static void *slot_;
+    auto fn = (fn_t)tt_cached_builtin(&slot_, "advapi32", "RegCloseKey");
+    return fn ? fn(h) : ERROR_CALL_NOT_IMPLEMENTED;
+}
+LONG atl_reg_set(HANDLE h, const WCHAR *name, DWORD type, const void *data, DWORD cb)
+{
+    typedef LONG (WINAPI *fn_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
+    static void *slot_;
+    auto fn = (fn_t)tt_cached_builtin(&slot_, "advapi32", "RegSetValueExW");
+    return fn ? fn(h, name, 0, type, (const BYTE *)data, cb) : ERROR_CALL_NOT_IMPLEMENTED;
+}
+LONG atl_reg_del_val(HANDLE h, const WCHAR *name)
+{
+    typedef LONG (WINAPI *fn_t)(HANDLE, const WCHAR *);
+    static void *slot_;
+    auto fn = (fn_t)tt_cached_builtin(&slot_, "advapi32", "RegDeleteValueW");
+    return fn ? fn(h, name) : ERROR_CALL_NOT_IMPLEMENTED;
+}
+LONG atl_reg_del_tree(HANDLE root, const WCHAR *sub)
+{
+    typedef LONG (WINAPI *fn_t)(HANDLE, const WCHAR *);
+    static void *slot_;
+    auto fn = (fn_t)tt_cached_builtin(&slot_, "advapi32", "RegDeleteTreeW");
+    if (fn) return fn(root, sub);
+    typedef LONG (WINAPI *dk_t)(HANDLE, const WCHAR *);
+    static void *dk_slot_;
+    auto dk = (dk_t)tt_cached_builtin(&dk_slot_, "advapi32", "RegDeleteKeyW");
+    return dk ? dk(root, sub) : ERROR_CALL_NOT_IMPLEMENTED;
+}
+
+class Registrar final : public tt::Com<Registrar, IRegistrar_> {
+    std::map<std::string, std::string> replacements_;
+
+    std::string expand_tokens(const std::string &in) const
+    {
+        std::string out;
+        out.reserve(in.size());
+        for (size_t i = 0; i < in.size(); ) {
+            if (in[i] == '%') {
+                size_t j = in.find('%', i + 1);
+                if (j != std::string::npos && j > i + 1) {
+                    std::string key = upper_ascii(in.substr(i + 1, j - i - 1));
+                    auto it = replacements_.find(key);
+                    if (it != replacements_.end()) {
+                        out += it->second;
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+            out.push_back(in[i++]);
+        }
+        return out;
+    }
+
+    struct Parser {
+        const std::string &src;
+        size_t pos = 0;
+        const Registrar *reg;
+        bool do_register = true;
+
+        void skip_ws()
+        {
+            while (pos < src.size() && (unsigned char)src[pos] <= ' ') pos++;
+        }
+        bool eof() { skip_ws(); return pos >= src.size(); }
+        bool peek_char(char c) { skip_ws(); return pos < src.size() && src[pos] == c; }
+
+        bool read_token(std::string &tok)
+        {
+            skip_ws();
+            tok.clear();
+            if (pos >= src.size()) return false;
+            if (src[pos] == '{' || src[pos] == '}' || src[pos] == '=') {
+                tok.push_back(src[pos++]);
+                return true;
+            }
+            if (src[pos] == '\'') {
+                pos++;
+                while (pos < src.size()) {
+                    if (src[pos] == '\'') {
+                        if (pos + 1 < src.size() && src[pos + 1] == '\'') {
+                            tok.push_back('\''); pos += 2;
+                        } else {
+                            pos++; break;
+                        }
+                    } else {
+                        tok.push_back(src[pos++]);
+                    }
+                }
+                tok = reg->expand_tokens(tok);
+                return true;
+            }
+            while (pos < src.size() && (unsigned char)src[pos] > ' ' &&
+                   src[pos] != '{' && src[pos] != '}' && src[pos] != '=') {
+                tok.push_back(src[pos++]);
+            }
+            tok = reg->expand_tokens(tok);
+            return !tok.empty();
+        }
+
+        HRESULT set_value(HANDLE hkey, const std::string &vname, const std::string &vtype, const std::string &vdata)
+        {
+            WCHAR *wn = vname.empty() ? nullptr : tt_a2w(vname.c_str(), -1, 65001);
+            if (!do_register) {
+                if (hkey) atl_reg_del_val(hkey, wn);
+                free(wn);
+                return S_OK;
+            }
+            if (!hkey) { free(wn); return S_OK; }
+            std::string ut = upper_ascii(vtype);
+            if (ut == "S") {
+                WCHAR *wd = tt_a2w(vdata.c_str(), -1, 65001);
+                if (wd) {
+                    atl_reg_set(hkey, wn, 1 /* REG_SZ */, wd, (DWORD)(tt_wcslen(wd) + 1) * sizeof(WCHAR));
+                    free(wd);
+                }
+            } else if (ut == "D") {
+                DWORD dv = (DWORD)strtoul(vdata.c_str(), nullptr, 0);
+                atl_reg_set(hkey, wn, 4 /* REG_DWORD */, &dv, sizeof(dv));
+            } else if (ut == "B") {
+                std::vector<BYTE> bin;
+                for (size_t i = 0; i + 1 < vdata.size(); i += 2) {
+                    auto hex = [](char c) -> int {
+                        if (c >= '0' && c <= '9') return c - '0';
+                        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                        return -1;
+                    };
+                    int hi = hex(vdata[i]), lo = hex(vdata[i + 1]);
+                    if (hi >= 0 && lo >= 0) bin.push_back((BYTE)((hi << 4) | lo));
+                }
+                atl_reg_set(hkey, wn, 3 /* REG_BINARY */, bin.data(), (DWORD)bin.size());
+            }
+            free(wn);
+            return S_OK;
+        }
+
+        HRESULT parse_block(HANDLE parent_key)
+        {
+            while (!eof()) {
+                if (peek_char('}')) { pos++; return S_OK; }
+                std::string tok;
+                if (!read_token(tok)) break;
+                bool force_remove = false, no_remove = false, is_val = false;
+                std::string ut = upper_ascii(tok);
+                if (ut == "FORCEREMOVE") { force_remove = true; if (!read_token(tok)) return DISP_E_EXCEPTION_; }
+                else if (ut == "NOREMOVE") { no_remove = true; if (!read_token(tok)) return DISP_E_EXCEPTION_; }
+                else if (ut == "VAL") { is_val = true; if (!read_token(tok)) return DISP_E_EXCEPTION_; }
+                else if (ut == "DELETE") {
+                    std::string del_key;
+                    if (!read_token(del_key)) return DISP_E_EXCEPTION_;
+                    if (parent_key) {
+                        WCHAR *wk = tt_a2w(del_key.c_str(), -1, 65001);
+                        if (wk) { atl_reg_del_tree(parent_key, wk); free(wk); }
+                    }
+                    continue;
+                }
+
+                if (is_val) {
+                    std::string eq, vt, vd;
+                    if (!read_token(eq) || eq != "=" || !read_token(vt) || !read_token(vd))
+                        return DISP_E_EXCEPTION_;
+                    set_value(parent_key, tok, vt, vd);
+                    continue;
+                }
+
+                /* Key name */
+                HANDLE sub = nullptr;
+                bool close_sub = false;
+                WCHAR *wkey = tt_a2w(tok.c_str(), -1, 65001);
+                if (!parent_key) {
+                    sub = reg_root_from_name(tok);
+                    if (!sub) { free(wkey); return DISP_E_EXCEPTION_; }
+                } else {
+                    if (do_register) {
+                        if (force_remove && wkey) atl_reg_del_tree(parent_key, wkey);
+                        if (wkey && atl_reg_create(parent_key, wkey, &sub) == ERROR_SUCCESS)
+                            close_sub = true;
+                    } else {
+                        if (wkey && atl_reg_open(parent_key, wkey, &sub) == ERROR_SUCCESS)
+                            close_sub = true;
+                    }
+                }
+
+                /* Optional default value: = s 'value' */
+                if (peek_char('=')) {
+                    std::string eq, vt, vd;
+                    read_token(eq);
+                    if (!read_token(vt) || !read_token(vd)) {
+                        if (close_sub) atl_reg_close(sub);
+                        free(wkey);
+                        return DISP_E_EXCEPTION_;
+                    }
+                    set_value(sub, "", vt, vd);
+                }
+
+                /* Optional nested block { ... } */
+                if (peek_char('{')) {
+                    std::string brace;
+                    read_token(brace);
+                    HRESULT hr = parse_block(sub);
+                    if (hr < 0) {
+                        if (close_sub) atl_reg_close(sub);
+                        free(wkey);
+                        return hr;
+                    }
+                }
+
+                if (close_sub) atl_reg_close(sub);
+                if (!do_register && parent_key && !no_remove && wkey) {
+                    atl_reg_del_tree(parent_key, wkey);
+                }
+                free(wkey);
+            }
+            return S_OK;
+        }
+    };
+
+    HRESULT run_script(const std::string &script, bool do_register)
+    {
+        Parser p{ script, 0, this, do_register };
+        return p.parse_block(nullptr);
+    }
+
+    HRESULT run_resource(const WCHAR *resFileName, const WCHAR *resId, const WCHAR *resType, bool do_register)
+    {
+        if (!resFileName) return E_INVALIDARG;
+        typedef HMODULE (WINAPI *ll_t)(const WCHAR *, HANDLE, DWORD);
+        typedef BOOL (WINAPI *fl_t)(HMODULE);
+        typedef HANDLE (WINAPI *fr_t)(HMODULE, const WCHAR *, const WCHAR *);
+        typedef HANDLE (WINAPI *lr_t)(HMODULE, HANDLE);
+        typedef void *(WINAPI *lkr_t)(HANDLE);
+        typedef DWORD (WINAPI *sr_t)(HMODULE, HANDLE);
+        static void *ll_s, *fl_s, *fr_s, *lr_s, *lkr_s, *sr_s;
+        auto ll  = (ll_t)tt_cached_builtin(&ll_s, "kernel32", "LoadLibraryExW");
+        auto fl  = (fl_t)tt_cached_builtin(&fl_s, "kernel32", "FreeLibrary");
+        auto fr  = (fr_t)tt_cached_builtin(&fr_s, "kernel32", "FindResourceW");
+        auto lr  = (lr_t)tt_cached_builtin(&lr_s, "kernel32", "LoadResource");
+        auto lkr = (lkr_t)tt_cached_builtin(&lkr_s, "kernel32", "LockResource");
+        auto sr  = (sr_t)tt_cached_builtin(&sr_s, "kernel32", "SizeofResource");
+        if (!ll || !fr || !lr || !lkr || !sr) return E_FAIL;
+        HMODULE mod = ll(resFileName, nullptr, 0x00000002u /* LOAD_LIBRARY_AS_DATAFILE */);
+        if (!mod) return (HRESULT)0x80070002u;
+        HANDLE hrsrc = fr(mod, resId, resType);
+        if (!hrsrc) { if (fl) fl(mod); return (HRESULT)0x80070715u; }
+        DWORD sz = sr(mod, hrsrc);
+        HANDLE hgl = lr(mod, hrsrc);
+        const char *ptr = hgl ? (const char *)lkr(hgl) : nullptr;
+        std::string script;
+        if (ptr && sz) script.assign(ptr, sz);
+        if (fl) fl(mod);
+        return run_script(script, do_register);
+    }
+
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IRegistrar_, &IID_IRegistrarBase_ });
+    }
+    HRESULT WINAPI AddReplacement(const WCHAR *key, const WCHAR *item) override
+    {
+        if (!key || !item) return E_INVALIDARG;
+        replacements_[upper_ascii(w_to_utf8(key))] = w_to_utf8(item);
+        return S_OK;
+    }
+    HRESULT WINAPI ClearReplacements() override
+    {
+        replacements_.clear();
+        return S_OK;
+    }
+    HRESULT WINAPI ResourceRegisterSz(const WCHAR *resFileName, const WCHAR *szID, const WCHAR *szType) override
+    { return run_resource(resFileName, szID, szType, true); }
+    HRESULT WINAPI ResourceUnregisterSz(const WCHAR *resFileName, const WCHAR *szID, const WCHAR *szType) override
+    { return run_resource(resFileName, szID, szType, false); }
+    HRESULT WINAPI FileRegister(const WCHAR *fileName) override
+    {
+        if (!fileName) return E_INVALIDARG;
+        tt::U8 u(fileName);
+        char *up = tt_win_to_unix(u.c_str());
+        if (!up) return (HRESULT)0x80070002u;
+        FILE *f = fopen(up, "rb");
+        free(up);
+        if (!f) return (HRESULT)0x80070002u;
+        fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+        std::string s;
+        if (n > 0) { s.resize((size_t)n); size_t r = fread(s.data(), 1, (size_t)n, f); s.resize(r); }
+        fclose(f);
+        return run_script(s, true);
+    }
+    HRESULT WINAPI FileUnregister(const WCHAR *fileName) override
+    {
+        if (!fileName) return E_INVALIDARG;
+        tt::U8 u(fileName);
+        char *up = tt_win_to_unix(u.c_str());
+        if (!up) return (HRESULT)0x80070002u;
+        FILE *f = fopen(up, "rb");
+        free(up);
+        if (!f) return (HRESULT)0x80070002u;
+        fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+        std::string s;
+        if (n > 0) { s.resize((size_t)n); size_t r = fread(s.data(), 1, (size_t)n, f); s.resize(r); }
+        fclose(f);
+        return run_script(s, false);
+    }
+    HRESULT WINAPI StringRegister(const WCHAR *data) override
+    {
+        if (!data) return E_INVALIDARG;
+        return run_script(w_to_utf8(data), true);
+    }
+    HRESULT WINAPI StringUnregister(const WCHAR *data) override
+    {
+        if (!data) return E_INVALIDARG;
+        return run_script(w_to_utf8(data), false);
+    }
+    HRESULT WINAPI ResourceRegister(const WCHAR *resFileName, UINT nID, const WCHAR *szType) override
+    { return run_resource(resFileName, (const WCHAR *)(uintptr_t)(WORD)nID, szType, true); }
+    HRESULT WINAPI ResourceUnregister(const WCHAR *resFileName, UINT nID, const WCHAR *szType) override
+    { return run_resource(resFileName, (const WCHAR *)(uintptr_t)(WORD)nID, szType, false); }
+};
+
+class RegistrarFactory final : public tt::Com<RegistrarFactory, IClassFactory_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IClassFactory });
+    }
+    HRESULT WINAPI CreateInstance(tt::IUnknown *pUnkOuter, const GUID &riid, void **ppv) override
+    {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        if (pUnkOuter) return CLASS_E_NOAGGREGATION;
+        auto *reg = new Registrar();
+        HRESULT hr = reg->QueryInterface(riid, ppv);
+        reg->Release();
+        return hr;
+    }
+    HRESULT WINAPI LockServer(BOOL) override { return S_OK; }
+};
+
+HRESULT create_registrar(const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    auto *reg = new Registrar();
+    HRESULT hr = reg->QueryInterface(iid, out);
+    reg->Release();
+    return hr;
+}
+TT_COM_CLASS(atl_registrar, CLSID_Registrar_, create_registrar);
+
+/* ------------------------------------------------------------------ ActiveX Host Container */
+
+pthread_mutex_t g_ax_lock = PTHREAD_MUTEX_INITIALIZER;
+struct AxHostRecord {
+    tt::IUnknown *host = nullptr;
+    tt::IUnknown *control = nullptr;
+};
+std::map<HWND, AxHostRecord> g_ax_hosts;
+bool g_ax_win_inited = false;
+
+class AxHostWindow final : public tt::Com<AxHostWindow, IAxWinHostWindow_> {
+    HWND hwnd_ = nullptr;
+    tt::IUnknown *control_ = nullptr;
+    tt::IUnknown *ext_disp_ = nullptr;
+    tt::IUnknown *ext_ui_ = nullptr;
+public:
+    explicit AxHostWindow(HWND hwnd) : hwnd_(hwnd) {}
+    ~AxHostWindow()
+    {
+        if (control_) control_->Release();
+        if (ext_disp_) ext_disp_->Release();
+        if (ext_ui_) ext_ui_->Release();
+    }
+    tt::IUnknown *control() const { return control_; }
+    void set_control(tt::IUnknown *ctrl)
+    {
+        if (ctrl) ctrl->AddRef();
+        if (control_) control_->Release();
+        control_ = ctrl;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IAxWinHostWindow_, &IID_IOleClientSite_ });
+    }
+    HRESULT WINAPI CreateControl(const WCHAR *lpTricsData, HWND hWnd, IStream_ *pStream) override
+    {
+        return CreateControlEx(lpTricsData, hWnd, pStream, nullptr, IID_IUnknown, nullptr);
+    }
+    HRESULT WINAPI CreateControlEx(const WCHAR *lpTricsData, HWND hWnd, IStream_ *pStream,
+                                   tt::IUnknown **ppUnk, const GUID &iidAdvise, tt::IUnknown *punkSink) override
+    {
+        (void)pStream; (void)iidAdvise; (void)punkSink;
+        if (!lpTricsData || !hWnd) return E_INVALIDARG;
+        typedef HRESULT (WINAPI *cs_t)(const WCHAR *, GUID *);
+        typedef HRESULT (WINAPI *cci_t)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
+        static void *cs_s, *cp_s, *cci_s;
+        auto cs  = (cs_t)tt_cached_builtin(&cs_s, "ole32", "CLSIDFromString");
+        auto cp  = (cs_t)tt_cached_builtin(&cp_s, "ole32", "CLSIDFromProgID");
+        auto cci = (cci_t)tt_cached_builtin(&cci_s, "ole32", "CoCreateInstance");
+        GUID clsid = {};
+        HRESULT hr = E_FAIL;
+        if (cs && cs(lpTricsData, &clsid) == S_OK) hr = S_OK;
+        else if (cp && cp(lpTricsData, &clsid) == S_OK) hr = S_OK;
+        if (hr < 0) return hr;
+        tt::IUnknown *ctrl = nullptr;
+        hr = cci ? cci(&clsid, nullptr, 0x17 /* CLSCTX_ALL */, &IID_IUnknown, (void **)&ctrl) : E_FAIL;
+        if (hr < 0 || !ctrl) return hr < 0 ? hr : E_FAIL;
+        AttachControl(ctrl, hWnd);
+        if (ppUnk) { ctrl->AddRef(); *ppUnk = ctrl; }
+        ctrl->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI AttachControl(tt::IUnknown *pUnkControl, HWND hWnd) override
+    {
+        if (!pUnkControl) return E_INVALIDARG;
+        hwnd_ = hWnd;
+        set_control(pUnkControl);
+        IOleObject_ *ole = nullptr;
+        if (pUnkControl->QueryInterface(IID_IOleObject_, (void **)&ole) == S_OK && ole) {
+            ole->SetClientSite(static_cast<tt::IUnknown *>(this));
+            ole->Release();
+        }
+        tt::ScopedLock lk(g_ax_lock);
+        auto &rec = g_ax_hosts[hWnd];
+        if (rec.host != static_cast<tt::IUnknown *>(this)) {
+            if (rec.host) rec.host->Release();
+            AddRef();
+            rec.host = static_cast<tt::IUnknown *>(this);
+        }
+        if (rec.control != pUnkControl) {
+            pUnkControl->AddRef();
+            if (rec.control) rec.control->Release();
+            rec.control = pUnkControl;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI QueryControl(const GUID &riid, void **ppvObject) override
+    {
+        if (!ppvObject) return E_POINTER;
+        *ppvObject = nullptr;
+        if (!control_) return E_NOINTERFACE;
+        return control_->QueryInterface(riid, ppvObject);
+    }
+    HRESULT WINAPI SetExternalDispatch(void *pDisp) override
+    {
+        auto *u = (tt::IUnknown *)pDisp;
+        if (u) u->AddRef();
+        if (ext_disp_) ext_disp_->Release();
+        ext_disp_ = u;
+        return S_OK;
+    }
+    HRESULT WINAPI SetExternalUIHandler(void *pDisp) override
+    {
+        auto *u = (tt::IUnknown *)pDisp;
+        if (u) u->AddRef();
+        if (ext_ui_) ext_ui_->Release();
+        ext_ui_ = u;
+        return S_OK;
+    }
+};
+
+static WINAPI LRESULT atl_ax_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == 0x0082 /* WM_NCDESTROY */) {
+        tt::ScopedLock lk(g_ax_lock);
+        auto it = g_ax_hosts.find(hwnd);
+        if (it != g_ax_hosts.end()) {
+            if (it->second.control) it->second.control->Release();
+            if (it->second.host) it->second.host->Release();
+            g_ax_hosts.erase(it);
+        }
+    }
+    typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
+    static void *slot_;
+    auto dwp = (dwp_t)tt_cached_builtin(&slot_, "user32", "DefWindowProcW");
+    return dwp ? dwp(hwnd, msg, wp, lp) : 0;
+}
+
+} /* anonymous namespace */
+
+/* ------------------------------------------------------------------ ATL Core COM Helpers */
+
+static WINAPI HRESULT tt_AtlAdvise(tt::IUnknown *pUnkCP, tt::IUnknown *pUnk, const GUID *iid, DWORD *pdw)
+{
+    if (!pUnkCP || !pUnk || !iid || !pdw) return E_INVALIDARG;
+    if (!tt_mem_writable(pdw, sizeof(*pdw))) return E_POINTER;
+    IConnectionPointContainer_ *cpc = nullptr;
+    HRESULT hr = pUnkCP->QueryInterface(IID_IConnectionPointContainer_, (void **)&cpc);
+    if (hr < 0 || !cpc) return hr < 0 ? hr : E_NOINTERFACE;
+    IConnectionPoint_ *cp = nullptr;
+    hr = cpc->FindConnectionPoint(*iid, &cp);
+    cpc->Release();
+    if (hr < 0 || !cp) return hr < 0 ? hr : CONNECT_E_NOCONNECTION_;
+    hr = cp->Advise(pUnk, pdw);
+    cp->Release();
+    return hr;
+}
+
+static WINAPI HRESULT tt_AtlUnadvise(tt::IUnknown *pUnkCP, const GUID *iid, DWORD dw)
+{
+    if (!pUnkCP || !iid) return E_INVALIDARG;
+    IConnectionPointContainer_ *cpc = nullptr;
+    HRESULT hr = pUnkCP->QueryInterface(IID_IConnectionPointContainer_, (void **)&cpc);
+    if (hr < 0 || !cpc) return hr < 0 ? hr : E_NOINTERFACE;
+    IConnectionPoint_ *cp = nullptr;
+    hr = cpc->FindConnectionPoint(*iid, &cp);
+    cpc->Release();
+    if (hr < 0 || !cp) return hr < 0 ? hr : CONNECT_E_NOCONNECTION_;
+    hr = cp->Unadvise(dw);
+    cp->Release();
+    return hr;
+}
+
+static WINAPI tt::IUnknown *tt_AtlComPtrAssign(tt::IUnknown **pp, tt::IUnknown *lp)
+{
+    if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return nullptr;
+    if (lp) lp->AddRef();
+    if (*pp) (*pp)->Release();
+    *pp = lp;
+    return lp;
+}
+
+static WINAPI tt::IUnknown *tt_AtlComQIPtrAssign(tt::IUnknown **pp, tt::IUnknown *lp, const GUID *riid)
+{
+    if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return nullptr;
+    tt::IUnknown *old = *pp;
+    *pp = nullptr;
+    if (lp && riid) lp->QueryInterface(*riid, (void **)pp);
+    if (old) old->Release();
+    return *pp;
+}
+
+static WINAPI HRESULT tt_AtlInternalQueryInterface(void *pThis, const ATL_INTMAP_ENTRY_ *pEntries, const GUID *iid, void **ppvObject)
+{
+    if (!pThis || !pEntries) return E_INVALIDARG;
+    if (!ppvObject || !tt_mem_writable(ppvObject, sizeof(*ppvObject))) return E_POINTER;
+    *ppvObject = nullptr;
+    if (!iid || !tt_mem_readable(iid, sizeof(*iid))) return E_INVALIDARG;
+
+    if (*iid == IID_IUnknown) {
+        auto *unk = (tt::IUnknown *)((BYTE *)pThis + pEntries[0].dw);
+        unk->AddRef();
+        *ppvObject = unk;
+        return S_OK;
+    }
+    for (const ATL_INTMAP_ENTRY_ *e = pEntries; e->pFunc; e++) {
+        bool blind = (e->piid == nullptr);
+        if (blind || *e->piid == *iid) {
+            if ((uintptr_t)e->pFunc == 1u /* _ATL_SIMPLEMAPENTRY */) {
+                auto *unk = (tt::IUnknown *)((BYTE *)pThis + e->dw);
+                unk->AddRef();
+                *ppvObject = unk;
+                return S_OK;
+            }
+            HRESULT hr = e->pFunc(pThis, iid, ppvObject, e->dw);
+            if (hr == S_OK || (!blind && hr < 0)) return hr;
+        }
+    }
+    return E_NOINTERFACE;
+}
+
+static WINAPI HRESULT tt_AtlFreeMarshalStream(IStream_ *pStream)
+{
+    if (!pStream) return S_OK;
+    typedef HRESULT (WINAPI *crm_t)(IStream_ *);
+    static void *slot_;
+    auto crm = (crm_t)tt_cached_builtin(&slot_, "ole32", "CoReleaseMarshalData");
+    if (crm) crm(pStream);
+    pStream->Release();
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_AtlMarshalPtrInProc(tt::IUnknown *pUnk, const GUID *iid, IStream_ **ppStream)
+{
+    if (!iid || !ppStream) return E_INVALIDARG;
+    typedef HRESULT (WINAPI *cm_t)(const GUID *, tt::IUnknown *, IStream_ **);
+    static void *slot_;
+    auto cm = (cm_t)tt_cached_builtin(&slot_, "ole32", "CoMarshalInterThreadInterfaceInStream");
+    return cm ? cm(iid, pUnk, ppStream) : E_NOTIMPL;
+}
+
+static WINAPI HRESULT tt_AtlUnmarshalPtr(IStream_ *pStream, const GUID *iid, tt::IUnknown **ppUnk)
+{
+    if (!pStream || !iid || !ppUnk) return E_INVALIDARG;
+    typedef HRESULT (WINAPI *cg_t)(IStream_ *, const GUID *, void **);
+    static void *slot_;
+    auto cg = (cg_t)tt_cached_builtin(&slot_, "ole32", "CoGetInterfaceAndReleaseStream");
+    return cg ? cg(pStream, iid, (void **)ppUnk) : E_NOTIMPL;
+}
+
+static WINAPI DWORD tt_AtlGetVersion(void *pReserved)
+{
+    (void)pReserved;
+    return 0x0300u; /* ATL 3.0 */
+}
+
+static WINAPI void tt_AtlHiMetricToPixel(const SIZEL_ *in_hm, SIZEL_ *out_px)
+{
+    if (!in_hm || !out_px || !tt_mem_readable(in_hm, sizeof(*in_hm)) || !tt_mem_writable(out_px, sizeof(*out_px))) return;
+    typedef HDC (WINAPI *gdc_t)(HWND);
+    typedef int (WINAPI *rdc_t)(HWND, HDC);
+    typedef int (WINAPI *gdcaps_t)(HDC, int);
+    static void *gdc_s, *rdc_s, *caps_s;
+    auto gdc  = (gdc_t)tt_cached_builtin(&gdc_s, "user32", "GetDC");
+    auto rdc  = (rdc_t)tt_cached_builtin(&rdc_s, "user32", "ReleaseDC");
+    auto caps = (gdcaps_t)tt_cached_builtin(&caps_s, "gdi32", "GetDeviceCaps");
+    int dpi_x = 96, dpi_y = 96;
+    if (gdc && caps) {
+        HDC hdc = gdc(nullptr);
+        if (hdc) {
+            int x = caps(hdc, 88 /* LOGPIXELSX */), y = caps(hdc, 90 /* LOGPIXELSY */);
+            if (x > 0) dpi_x = x;
+            if (y > 0) dpi_y = y;
+            if (rdc) rdc(nullptr, hdc);
+        }
+    }
+    out_px->cx = (LONG)(((int64_t)in_hm->cx * dpi_x + (in_hm->cx >= 0 ? 1270 : -1270)) / 2540);
+    out_px->cy = (LONG)(((int64_t)in_hm->cy * dpi_y + (in_hm->cy >= 0 ? 1270 : -1270)) / 2540);
+}
+
+static WINAPI void tt_AtlPixelToHiMetric(const SIZEL_ *in_px, SIZEL_ *out_hm)
+{
+    if (!in_px || !out_hm || !tt_mem_readable(in_px, sizeof(*in_px)) || !tt_mem_writable(out_hm, sizeof(*out_hm))) return;
+    typedef HDC (WINAPI *gdc_t)(HWND);
+    typedef int (WINAPI *rdc_t)(HWND, HDC);
+    typedef int (WINAPI *gdcaps_t)(HDC, int);
+    static void *gdc_s, *rdc_s, *caps_s;
+    auto gdc  = (gdc_t)tt_cached_builtin(&gdc_s, "user32", "GetDC");
+    auto rdc  = (rdc_t)tt_cached_builtin(&rdc_s, "user32", "ReleaseDC");
+    auto caps = (gdcaps_t)tt_cached_builtin(&caps_s, "gdi32", "GetDeviceCaps");
+    int dpi_x = 96, dpi_y = 96;
+    if (gdc && caps) {
+        HDC hdc = gdc(nullptr);
+        if (hdc) {
+            int x = caps(hdc, 88), y = caps(hdc, 90);
+            if (x > 0) dpi_x = x;
+            if (y > 0) dpi_y = y;
+            if (rdc) rdc(nullptr, hdc);
+        }
+    }
+    out_hm->cx = (LONG)(((int64_t)in_px->cx * 2540 + (in_px->cx >= 0 ? dpi_x / 2 : -dpi_x / 2)) / dpi_x);
+    out_hm->cy = (LONG)(((int64_t)in_px->cy * 2540 + (in_px->cy >= 0 ? dpi_y / 2 : -dpi_y / 2)) / dpi_y);
+}
+
+static WINAPI HDC tt_AtlCreateTargetDC(HDC hdc, DVTARGETDEVICE_ *ptd)
+{
+    typedef HDC (WINAPI *cdc_t)(const WCHAR *, const WCHAR *, const WCHAR *, const void *);
+    static void *slot_;
+    auto cdc = (cdc_t)tt_cached_builtin(&slot_, "gdi32", "CreateDCW");
+    if (!cdc) return nullptr;
+    if (!ptd) {
+        if (hdc) return hdc;
+        static const WCHAR disp[] = { 'D','I','S','P','L','A','Y',0 };
+        return cdc(disp, nullptr, nullptr, nullptr);
+    }
+    const BYTE *base = (const BYTE *)ptd;
+    const WCHAR *drv = ptd->tdDriverNameOffset ? (const WCHAR *)(base + ptd->tdDriverNameOffset) : nullptr;
+    const WCHAR *dev = ptd->tdDeviceNameOffset ? (const WCHAR *)(base + ptd->tdDeviceNameOffset) : nullptr;
+    const WCHAR *prt = ptd->tdPortNameOffset   ? (const WCHAR *)(base + ptd->tdPortNameOffset)   : nullptr;
+    const void  *dm  = ptd->tdExtDevmodeOffset ? (const void *)(base + ptd->tdExtDevmodeOffset)  : nullptr;
+    return cdc(drv, dev, prt, dm);
+}
+
+static WINAPI BOOL tt_AtlWaitWithMessageLoop(HANDLE hEvent)
+{
+    typedef DWORD (WINAPI *mwmo_t)(DWORD, const HANDLE *, BOOL, DWORD, DWORD);
+    typedef BOOL (WINAPI *pm_t)(MSG_ *, HWND, UINT, UINT, UINT);
+    typedef BOOL (WINAPI *tm_t)(const MSG_ *);
+    typedef LRESULT (WINAPI *dm_t)(const MSG_ *);
+    static void *mw_s, *pm_s, *tm_s, *dm_s;
+    auto mwmo = (mwmo_t)tt_cached_builtin(&mw_s, "user32", "MsgWaitForMultipleObjects");
+    auto pm   = (pm_t)tt_cached_builtin(&pm_s, "user32", "PeekMessageW");
+    auto tm   = (tm_t)tt_cached_builtin(&tm_s, "user32", "TranslateMessage");
+    auto dm   = (dm_t)tt_cached_builtin(&dm_s, "user32", "DispatchMessageW");
+    if (!mwmo) return FALSE;
+    for (;;) {
+        DWORD r = mwmo(1, &hEvent, FALSE, INFINITE, 0x04FF /* QS_ALLINPUT */);
+        if (r == WAIT_OBJECT_0) return TRUE;
+        if (r == WAIT_OBJECT_0 + 1) {
+            MSG_ msg;
+            while (pm && pm(&msg, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
+                if (msg.message == 0x0012 /* WM_QUIT */) return FALSE;
+                if (tm) tm(&msg);
+                if (dm) dm(&msg);
+            }
+        } else {
+            return FALSE;
+        }
+    }
+}
+
+static WINAPI HRESULT tt_AtlRegisterClassCategoriesHelper(const GUID *clsid, const ATL_CATMAP_ENTRY_ *pCatMap, BOOL bRegister)
+{
+    if (!clsid) return E_INVALIDARG;
+    if (!pCatMap) return S_OK;
+    typedef HRESULT (WINAPI *cci_t)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
+    static void *slot_;
+    auto cci = (cci_t)tt_cached_builtin(&slot_, "ole32", "CoCreateInstance");
+    ICatRegister_ *cr = nullptr;
+    HRESULT hr = cci ? cci(&CLSID_StdComponentCategoriesMgr_, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_ICatRegister_, (void **)&cr) : E_FAIL;
+    if (hr < 0 || !cr) return S_OK; /* StdComponentCategoriesMgr may not be registered; non-fatal */
+    for (const ATL_CATMAP_ENTRY_ *e = pCatMap; e->iType != 0; e++) {
+        if (!e->pcatid) continue;
+        if (e->iType == 1 /* _ATL_CATMAP_ENTRY_IMPLEMENTED */) {
+            if (bRegister) cr->RegisterClassImplCategories(*clsid, 1, e->pcatid);
+            else cr->UnRegisterClassImplCategories(*clsid, 1, e->pcatid);
+        } else if (e->iType == 2 /* _ATL_CATMAP_ENTRY_REQUIRED */) {
+            if (bRegister) cr->RegisterClassReqCategories(*clsid, 1, e->pcatid);
+            else cr->UnRegisterClassReqCategories(*clsid, 1, e->pcatid);
+        }
+    }
+    cr->Release();
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_AtlGetObjectSourceInterface(tt::IUnknown *punkObj, GUID *plibid, GUID *piid, USHORT *pdwMajor, USHORT *pdwMinor)
+{
+    if (!punkObj || !plibid || !piid || !pdwMajor || !pdwMinor) return E_INVALIDARG;
+    *plibid = {};
+    *piid = {};
+    *pdwMajor = 0;
+    *pdwMinor = 0;
+    IProvideClassInfo2_ *pci2 = nullptr;
+    HRESULT hr = punkObj->QueryInterface(IID_IProvideClassInfo2_, (void **)&pci2);
+    if (hr == S_OK && pci2) {
+        hr = pci2->GetGUID(1 /* GUIDKIND_DEFAULT_SOURCE_DISP_IID */, piid);
+        ITypeInfo_ *ti = nullptr;
+        if (hr == S_OK && pci2->GetClassInfo((void **)&ti) == S_OK && ti) {
+            ITypeLib_ *tl = nullptr;
+            UINT idx = 0;
+            if (ti->GetContainingTypeLib((void **)&tl, &idx) == S_OK && tl) {
+                struct TLIBATTR_ { GUID guid; DWORD lcid; int syskind; WORD wMajorVerNum; WORD wMinorVerNum; WORD wLibFlags; };
+                TLIBATTR_ *attr = nullptr;
+                if (tl->GetLibAttr((void **)&attr) == S_OK && attr) {
+                    *plibid = attr->guid;
+                    *pdwMajor = attr->wMajorVerNum;
+                    *pdwMinor = attr->wMinorVerNum;
+                    tl->ReleaseTLibAttr(attr);
+                }
+                tl->Release();
+            }
+            ti->Release();
+        }
+        pci2->Release();
+        return hr;
+    }
+    return E_NOINTERFACE;
+}
+
+/* ------------------------------------------------------------------ ATL Persistence Helpers */
+
+static WINAPI HRESULT tt_AtlIPersistStreamInit_Load(IStream_ *pStm, ATL_PROPMAP_ENTRY_ *pMap, void *pThis, tt::IUnknown *pUnk)
+{
+    (void)pUnk;
+    if (!pStm || !pMap || !pThis) return E_INVALIDARG;
+    DWORD ver = 0;
+    ULONG rd = 0;
+    HRESULT hr = pStm->Read(&ver, sizeof(ver), &rd);
+    if (hr < 0) return hr;
+    for (ATL_PROPMAP_ENTRY_ *e = pMap; e->pclsidPropPage != nullptr; e++) {
+        if (!e->szDesc) continue;
+        if (e->dwSizeData && e->vt != VT_BSTR && e->vt != VT_UNKNOWN && e->vt != VT_DISPATCH) {
+            hr = pStm->Read((BYTE *)pThis + e->dwOffsetData, e->dwSizeData, &rd);
+            if (hr < 0) return hr;
+        }
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_AtlIPersistStreamInit_Save(IStream_ *pStm, BOOL fClearDirty, ATL_PROPMAP_ENTRY_ *pMap, void *pThis, tt::IUnknown *pUnk)
+{
+    (void)fClearDirty; (void)pUnk;
+    if (!pStm || !pMap || !pThis) return E_INVALIDARG;
+    DWORD ver = 0x0300u;
+    ULONG wr = 0;
+    HRESULT hr = pStm->Write(&ver, sizeof(ver), &wr);
+    if (hr < 0) return hr;
+    for (ATL_PROPMAP_ENTRY_ *e = pMap; e->pclsidPropPage != nullptr; e++) {
+        if (!e->szDesc) continue;
+        if (e->dwSizeData && e->vt != VT_BSTR && e->vt != VT_UNKNOWN && e->vt != VT_DISPATCH) {
+            hr = pStm->Write((BYTE *)pThis + e->dwOffsetData, e->dwSizeData, &wr);
+            if (hr < 0) return hr;
+        }
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_AtlIPersistPropertyBag_Load(IPropertyBag_ *pPropBag, void *pErrorLog, ATL_PROPMAP_ENTRY_ *pMap, void *pThis, tt::IUnknown *pUnk)
+{
+    (void)pUnk;
+    if (!pPropBag || !pMap || !pThis) return E_INVALIDARG;
+    for (ATL_PROPMAP_ENTRY_ *e = pMap; e->pclsidPropPage != nullptr; e++) {
+        if (!e->szDesc) continue;
+        PROPVARIANT var = {};
+        var.vt = e->vt;
+        HRESULT hr = pPropBag->Read(e->szDesc, &var, pErrorLog);
+        if (hr == S_OK && e->dwSizeData && e->dwSizeData <= 8) {
+            memcpy((BYTE *)pThis + e->dwOffsetData, &var.uhVal, e->dwSizeData);
+        }
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_AtlIPersistPropertyBag_Save(IPropertyBag_ *pPropBag, BOOL fClearDirty, BOOL fSaveAllProperties, ATL_PROPMAP_ENTRY_ *pMap, void *pThis, tt::IUnknown *pUnk)
+{
+    (void)fClearDirty; (void)fSaveAllProperties; (void)pUnk;
+    if (!pPropBag || !pMap || !pThis) return E_INVALIDARG;
+    for (ATL_PROPMAP_ENTRY_ *e = pMap; e->pclsidPropPage != nullptr; e++) {
+        if (!e->szDesc) continue;
+        if (e->dwSizeData && e->dwSizeData <= 8) {
+            PROPVARIANT var = {};
+            var.vt = e->vt;
+            memcpy(&var.uhVal, (BYTE *)pThis + e->dwOffsetData, e->dwSizeData);
+            HRESULT hr = pPropBag->Write(e->szDesc, &var);
+            if (hr < 0) return hr;
+        }
+    }
+    return S_OK;
+}
+
+/* ------------------------------------------------------------------ ATL 3.0 Module Helpers */
+
+namespace {
+void atl_cs_init(ATL_CS *cs)
+{
+    typedef void (WINAPI *fn_t)(ATL_CS *);
+    static void *s;
+    auto fn = (fn_t)tt_cached_builtin(&s, "kernel32", "InitializeCriticalSection");
+    if (fn) fn(cs);
+}
+void atl_cs_enter(ATL_CS *cs)
+{
+    typedef void (WINAPI *fn_t)(ATL_CS *);
+    static void *s;
+    auto fn = (fn_t)tt_cached_builtin(&s, "kernel32", "EnterCriticalSection");
+    if (fn) fn(cs);
+}
+void atl_cs_leave(ATL_CS *cs)
+{
+    typedef void (WINAPI *fn_t)(ATL_CS *);
+    static void *s;
+    auto fn = (fn_t)tt_cached_builtin(&s, "kernel32", "LeaveCriticalSection");
+    if (fn) fn(cs);
+}
+void atl_cs_del(ATL_CS *cs)
+{
+    typedef void (WINAPI *fn_t)(ATL_CS *);
+    static void *s;
+    auto fn = (fn_t)tt_cached_builtin(&s, "kernel32", "DeleteCriticalSection");
+    if (fn) fn(cs);
+}
+}
+
+static WINAPI HRESULT tt_AtlModuleInit(ATL_MODULEW_ *pM, ATL_OBJMAP_ENTRYW_ *p, HINSTANCE h)
+{
+    if (!pM || !tt_mem_writable(pM, sizeof(UINT))) return E_INVALIDARG;
+    if (pM->cbSize < offsetof(ATL_MODULEW_, dwAtlBuildVer)) return E_INVALIDARG;
+    pM->m_hInst = h;
+    pM->m_hInstResource = h;
+    pM->m_hInstTypeLib = h;
+    pM->m_pObjMap = p;
+    pM->m_nLockCnt = 0;
+    pM->m_hHeap = nullptr;
+    atl_cs_init(&pM->m_csStaticDataInit);
+    atl_cs_init(&pM->m_csWindowCreate);
+    atl_cs_init(&pM->m_csObjMap);
+    if (pM->cbSize >= sizeof(ATL_MODULEW_)) {
+        pM->dwAtlBuildVer = 0x0300u;
+        pM->m_pCreateWndList = nullptr;
+        pM->m_bDestroyHeap = FALSE;
+        pM->m_pTermFuncs = nullptr;
+    }
+    if (p) {
+        for (ATL_OBJMAP_ENTRYW_ *e = p; e->pclsid; e++) {
+            if (e->pfnObjectMain) e->pfnObjectMain(TRUE);
+        }
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_AtlModuleTerm(ATL_MODULEW_ *pM)
+{
+    if (!pM || !tt_mem_readable(pM, offsetof(ATL_MODULEW_, dwAtlBuildVer))) return E_INVALIDARG;
+    if (pM->m_pObjMap) {
+        for (ATL_OBJMAP_ENTRYW_ *e = pM->m_pObjMap; e->pclsid; e++) {
+            if (e->pCF) { e->pCF->Release(); e->pCF = nullptr; }
+            if (e->pfnObjectMain) e->pfnObjectMain(FALSE);
+        }
+    }
+    if (pM->cbSize >= sizeof(ATL_MODULEW_)) {
+        ATL_TERMFUNC_ELEM_ *cur = pM->m_pTermFuncs;
+        pM->m_pTermFuncs = nullptr;
+        while (cur) {
+            ATL_TERMFUNC_ELEM_ *next = cur->pNext;
+            if (cur->pFunc) cur->pFunc(cur->dw);
+            tt_heap_free(cur);
+            cur = next;
+        }
+    }
+    atl_cs_del(&pM->m_csStaticDataInit);
+    atl_cs_del(&pM->m_csWindowCreate);
+    atl_cs_del(&pM->m_csObjMap);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_AtlModuleAddTermFunc(ATL_MODULEW_ *pM, ATL_TERMFUNC_ pFunc, DWORD_PTR dw)
+{
+    if (!pM || !pFunc || pM->cbSize < sizeof(ATL_MODULEW_)) return E_INVALIDARG;
+    auto *elem = (ATL_TERMFUNC_ELEM_ *)tt_heap_alloc(sizeof(ATL_TERMFUNC_ELEM_), false);
+    if (!elem) return E_OUTOFMEMORY;
+    elem->pFunc = pFunc;
+    elem->dw = dw;
+    atl_cs_enter(&pM->m_csStaticDataInit);
+    elem->pNext = pM->m_pTermFuncs;
+    pM->m_pTermFuncs = elem;
+    atl_cs_leave(&pM->m_csStaticDataInit);
+    return S_OK;
+}
+
+static WINAPI void tt_AtlModuleAddCreateWndData(ATL_MODULEW_ *pM, ATL_CREATE_WND_DATA_ *pData, void *pvObject)
+{
+    if (!pM || !pData || pM->cbSize < offsetof(ATL_MODULEW_, m_bDestroyHeap)) return;
+    typedef DWORD (WINAPI *gtid_t)(void);
+    static void *s;
+    auto gtid = (gtid_t)tt_cached_builtin(&s, "kernel32", "GetCurrentThreadId");
+    pData->m_pThis = pvObject;
+    pData->m_dwThreadID = gtid ? gtid() : 0;
+    atl_cs_enter(&pM->m_csWindowCreate);
+    pData->m_pNext = pM->m_pCreateWndList;
+    pM->m_pCreateWndList = pData;
+    atl_cs_leave(&pM->m_csWindowCreate);
+}
+
+static WINAPI void *tt_AtlModuleExtractCreateWndData(ATL_MODULEW_ *pM)
+{
+    if (!pM || pM->cbSize < offsetof(ATL_MODULEW_, m_bDestroyHeap)) return nullptr;
+    typedef DWORD (WINAPI *gtid_t)(void);
+    static void *s;
+    auto gtid = (gtid_t)tt_cached_builtin(&s, "kernel32", "GetCurrentThreadId");
+    DWORD tid = gtid ? gtid() : 0;
+    void *res = nullptr;
+    atl_cs_enter(&pM->m_csWindowCreate);
+    ATL_CREATE_WND_DATA_ **pp = &pM->m_pCreateWndList;
+    while (*pp) {
+        if ((*pp)->m_dwThreadID == tid) {
+            res = (*pp)->m_pThis;
+            *pp = (*pp)->m_pNext;
+            break;
+        }
+        pp = &(*pp)->m_pNext;
+    }
+    atl_cs_leave(&pM->m_csWindowCreate);
+    return res;
+}
+
+static WINAPI HRESULT tt_AtlModuleGetClassObject(ATL_MODULEW_ *pM, const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!pM || !rclsid || !riid) return E_INVALIDARG;
+    if (!pM->m_pObjMap) return CLASS_E_CLASSNOTAVAILABLE_;
+    for (ATL_OBJMAP_ENTRYW_ *e = pM->m_pObjMap; e->pclsid; e++) {
+        if (*e->pclsid == *rclsid && e->pfnGetClassObject) {
+            if (!e->pCF) {
+                atl_cs_enter(&pM->m_csObjMap);
+                HRESULT hr = S_OK;
+                if (!e->pCF) hr = e->pfnGetClassObject((void *)e->pfnCreateInstance, &IID_IUnknown, (void **)&e->pCF);
+                atl_cs_leave(&pM->m_csObjMap);
+                if (hr < 0) return hr;
+            }
+            return e->pCF ? e->pCF->QueryInterface(*riid, ppv) : CLASS_E_CLASSNOTAVAILABLE_;
+        }
+    }
+    return CLASS_E_CLASSNOTAVAILABLE_;
+}
+
+static WINAPI HRESULT tt_AtlModuleRegisterClassObjects(ATL_MODULEW_ *pM, DWORD dwClsContext, DWORD dwFlags)
+{
+    if (!pM) return E_INVALIDARG;
+    if (!pM->m_pObjMap) return S_OK;
+    typedef HRESULT (WINAPI *crco_t)(const GUID *, tt::IUnknown *, DWORD, DWORD, DWORD *);
+    static void *s;
+    auto crco = (crco_t)tt_cached_builtin(&s, "ole32", "CoRegisterClassObject");
+    for (ATL_OBJMAP_ENTRYW_ *e = pM->m_pObjMap; e->pclsid; e++) {
+        if (!e->pfnGetClassObject) continue;
+        tt::IUnknown *unk = nullptr;
+        HRESULT hr = e->pfnGetClassObject((void *)e->pfnCreateInstance, &IID_IUnknown, (void **)&unk);
+        if (hr < 0) return hr;
+        if (crco) hr = crco(e->pclsid, unk, dwClsContext, dwFlags, &e->dwRegister);
+        if (unk) unk->Release();
+        if (hr < 0) return hr;
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_AtlModuleRevokeClassObjects(ATL_MODULEW_ *pM)
+{
+    if (!pM) return E_INVALIDARG;
+    if (!pM->m_pObjMap) return S_OK;
+    typedef HRESULT (WINAPI *cr_t)(DWORD);
+    static void *s;
+    auto cr = (cr_t)tt_cached_builtin(&s, "ole32", "CoRevokeClassObject");
+    for (ATL_OBJMAP_ENTRYW_ *e = pM->m_pObjMap; e->pclsid; e++) {
+        if (e->dwRegister && cr) {
+            cr(e->dwRegister);
+            e->dwRegister = 0;
+        }
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_AtlModuleLoadTypeLib(ATL_MODULEW_ *pM, const WCHAR *lpszIndex, WCHAR **pbstrPath, ITypeLib_ **ppTypeLib)
+{
+    if (!pM || !pbstrPath || !ppTypeLib) return E_INVALIDARG;
+    *pbstrPath = nullptr;
+    *ppTypeLib = nullptr;
+    typedef DWORD (WINAPI *gmf_t)(HMODULE, WCHAR *, DWORD);
+    typedef HRESULT (WINAPI *ltl_t)(const WCHAR *, ITypeLib_ **);
+    typedef WCHAR *(WINAPI *sas_t)(const WCHAR *);
+    static void *gmf_s, *ltl_s, *sas_s;
+    auto gmf = (gmf_t)tt_cached_builtin(&gmf_s, "kernel32", "GetModuleFileNameW");
+    auto ltl = (ltl_t)tt_cached_builtin(&ltl_s, "oleaut32", "LoadTypeLib");
+    auto sas = (sas_t)tt_cached_builtin(&sas_s, "oleaut32", "SysAllocString");
+    WCHAR path[MAX_PATH + 32] = {};
+    if (!gmf || !gmf(pM->m_hInstTypeLib, path, MAX_PATH)) return TYPE_E_CANTLOADLIBRARY_;
+    std::u16string full((const char16_t *)path);
+    if (lpszIndex && lpszIndex[0]) full += (const char16_t *)lpszIndex;
+    HRESULT hr = ltl ? ltl((const WCHAR *)full.c_str(), ppTypeLib) : TYPE_E_CANTLOADLIBRARY_;
+    if (hr == S_OK && sas) *pbstrPath = sas((const WCHAR *)full.c_str());
+    return hr;
+}
+
+static WINAPI HRESULT tt_AtlModuleRegisterTypeLib(ATL_MODULEW_ *pM, const WCHAR *lpszIndex)
+{
+    if (!pM) return E_INVALIDARG;
+    WCHAR *bstr = nullptr;
+    ITypeLib_ *tl = nullptr;
+    HRESULT hr = tt_AtlModuleLoadTypeLib(pM, lpszIndex, &bstr, &tl);
+    if (hr < 0) return hr;
+    typedef HRESULT (WINAPI *rtl_t)(ITypeLib_ *, const WCHAR *, const WCHAR *);
+    typedef void (WINAPI *sfs_t)(WCHAR *);
+    static void *rtl_s, *sfs_s;
+    auto rtl = (rtl_t)tt_cached_builtin(&rtl_s, "oleaut32", "RegisterTypeLib");
+    auto sfs = (sfs_t)tt_cached_builtin(&sfs_s, "oleaut32", "SysFreeString");
+    if (rtl) hr = rtl(tl, bstr, nullptr);
+    if (tl) tl->Release();
+    if (bstr && sfs) sfs(bstr);
+    return hr;
+}
+
+static WINAPI HRESULT tt_AtlModuleRegisterServer(ATL_MODULEW_ *pM, BOOL bRegTypeLib, const GUID *pCLSID)
+{
+    if (!pM) return E_INVALIDARG;
+    if (pM->m_pObjMap) {
+        for (ATL_OBJMAP_ENTRYW_ *e = pM->m_pObjMap; e->pclsid; e++) {
+            if (pCLSID && !(*e->pclsid == *pCLSID)) continue;
+            if (e->pfnUpdateRegistry) {
+                HRESULT hr = e->pfnUpdateRegistry(TRUE);
+                if (hr < 0) return hr;
+            }
+            if (e->pfnGetCategoryMap)
+                tt_AtlRegisterClassCategoriesHelper(e->pclsid, e->pfnGetCategoryMap(), TRUE);
+        }
+    }
+    if (bRegTypeLib) return tt_AtlModuleRegisterTypeLib(pM, nullptr);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_AtlModuleUnregisterServerEx(ATL_MODULEW_ *pM, BOOL bUnRegTypeLib, const GUID *pCLSID)
+{
+    (void)bUnRegTypeLib;
+    if (!pM) return E_INVALIDARG;
+    if (pM->m_pObjMap) {
+        for (ATL_OBJMAP_ENTRYW_ *e = pM->m_pObjMap; e->pclsid; e++) {
+            if (pCLSID && !(*e->pclsid == *pCLSID)) continue;
+            if (e->pfnGetCategoryMap)
+                tt_AtlRegisterClassCategoriesHelper(e->pclsid, e->pfnGetCategoryMap(), FALSE);
+            if (e->pfnUpdateRegistry) {
+                HRESULT hr = e->pfnUpdateRegistry(FALSE);
+                if (hr < 0) return hr;
+            }
+        }
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_AtlModuleUnregisterServer(ATL_MODULEW_ *pM, const GUID *pCLSID)
+{
+    return tt_AtlModuleUnregisterServerEx(pM, FALSE, pCLSID);
+}
+
+static WINAPI HRESULT tt_AtlModuleUpdateRegistryFromResourceD(ATL_MODULEW_ *pM, const WCHAR *lpszRes, BOOL bRegister,
+                                                              ATL_REGMAP_ENTRY_ *pMapEntries, IRegistrar_ *pReg)
+{
+    if (!pM || !lpszRes) return E_INVALIDARG;
+    IRegistrar_ *reg = pReg;
+    bool owned = false;
+    if (!reg) {
+        reg = new Registrar();
+        owned = true;
+    }
+    typedef DWORD (WINAPI *gmf_t)(HMODULE, WCHAR *, DWORD);
+    static void *s;
+    auto gmf = (gmf_t)tt_cached_builtin(&s, "kernel32", "GetModuleFileNameW");
+    WCHAR modpath[MAX_PATH] = {};
+    if (gmf) gmf(pM->m_hInst, modpath, MAX_PATH);
+    static const WCHAR kmod[] = { 'M','O','D','U','L','E',0 };
+    static const WCHAR ktype[] = { 'R','E','G','I','S','T','R','Y',0 };
+    reg->AddReplacement(kmod, modpath);
+    if (pMapEntries) {
+        for (ATL_REGMAP_ENTRY_ *e = pMapEntries; e->szKey; e++)
+            if (e->szData) reg->AddReplacement(e->szKey, e->szData);
+    }
+    HRESULT hr;
+    if ((uintptr_t)lpszRes <= 0xFFFFu) {
+        hr = bRegister ? reg->ResourceRegister(modpath, (UINT)(uintptr_t)lpszRes, ktype)
+                       : reg->ResourceUnregister(modpath, (UINT)(uintptr_t)lpszRes, ktype);
+    } else {
+        hr = bRegister ? reg->ResourceRegisterSz(modpath, lpszRes, ktype)
+                       : reg->ResourceUnregisterSz(modpath, lpszRes, ktype);
+    }
+    if (owned) reg->Release();
+    return hr;
+}
+
+static WINAPI WORD tt_AtlModuleRegisterWndClassInfoW(ATL_MODULEW_ *pm, ATL_WNDCLASSINFOW_ *wci, WNDPROC_ *pProc)
+{
+    if (!pm || !wci) return 0;
+    if (!wci->m_atom) {
+        atl_cs_enter(&pm->m_csWindowCreate);
+        if (!wci->m_atom) {
+            typedef BOOL (WINAPI *gci_t)(HINSTANCE, const WCHAR *, WNDCLASSEXW_ *);
+            typedef WORD (WINAPI *rcx_t)(const WNDCLASSEXW_ *);
+            typedef HCURSOR (WINAPI *lc_t)(HINSTANCE, const WCHAR *);
+            static void *gci_s, *rcx_s, *lc_s;
+            auto gci = (gci_t)tt_cached_builtin(&gci_s, "user32", "GetClassInfoExW");
+            auto rcx = (rcx_t)tt_cached_builtin(&rcx_s, "user32", "RegisterClassExW");
+            auto lc  = (lc_t)tt_cached_builtin(&lc_s, "user32", "LoadCursorW");
+            if (wci->m_lpszOrigName && gci) {
+                WNDPROC_ orig_proc = wci->m_wc.lpfnWndProc;
+                const WCHAR *orig_name = wci->m_wc.lpszClassName;
+                if (gci(nullptr, wci->m_lpszOrigName, &wci->m_wc)) {
+                    wci->pWndProc = wci->m_wc.lpfnWndProc;
+                    wci->m_wc.lpfnWndProc = orig_proc;
+                    wci->m_wc.lpszClassName = orig_name;
+                    wci->m_wc.style &= ~0x4000u /* CS_GLOBALCLASS */;
+                }
+            }
+            wci->m_wc.hInstance = pm->m_hInst;
+            if (!wci->m_wc.lpszClassName) {
+                char tmp[32];
+                snprintf(tmp, sizeof(tmp), "ATL:%p", (void *)&wci->m_wc);
+                for (size_t i = 0; i < sizeof(wci->m_szAutoName) / sizeof(WCHAR) - 1 && tmp[i]; i++)
+                    wci->m_szAutoName[i] = (WCHAR)(unsigned char)tmp[i];
+                wci->m_szAutoName[sizeof(wci->m_szAutoName) / sizeof(WCHAR) - 1] = 0;
+                wci->m_wc.lpszClassName = wci->m_szAutoName;
+            }
+            if (!wci->m_wc.hCursor && wci->m_lpszCursorID && lc)
+                wci->m_wc.hCursor = lc(wci->m_bSystemCursor ? nullptr : pm->m_hInstResource, wci->m_lpszCursorID);
+            if (!wci->m_wc.cbSize) wci->m_wc.cbSize = sizeof(WNDCLASSEXW_);
+            if (rcx) wci->m_atom = rcx(&wci->m_wc);
+        }
+        atl_cs_leave(&pm->m_csWindowCreate);
+    }
+    if (pProc && wci->pWndProc) *pProc = wci->pWndProc;
+    return wci->m_atom;
+}
+
+static WINAPI WORD tt_AtlModuleRegisterWndClassInfoA(ATL_MODULEW_ *pm, ATL_WNDCLASSINFOA_ *wci, WNDPROC_ *pProc)
+{
+    if (!pm || !wci) return 0;
+    if (!wci->m_atom) {
+        atl_cs_enter(&pm->m_csWindowCreate);
+        if (!wci->m_atom) {
+            typedef BOOL (WINAPI *gci_t)(HINSTANCE, const char *, WNDCLASSEXA_ *);
+            typedef WORD (WINAPI *rcx_t)(const WNDCLASSEXA_ *);
+            typedef HCURSOR (WINAPI *lc_t)(HINSTANCE, const char *);
+            static void *gci_s, *rcx_s, *lc_s;
+            auto gci = (gci_t)tt_cached_builtin(&gci_s, "user32", "GetClassInfoExA");
+            auto rcx = (rcx_t)tt_cached_builtin(&rcx_s, "user32", "RegisterClassExA");
+            auto lc  = (lc_t)tt_cached_builtin(&lc_s, "user32", "LoadCursorA");
+            if (wci->m_lpszOrigName && gci) {
+                WNDPROC_ orig_proc = wci->m_wc.lpfnWndProc;
+                const char *orig_name = wci->m_wc.lpszClassName;
+                if (gci(nullptr, wci->m_lpszOrigName, &wci->m_wc)) {
+                    wci->pWndProc = wci->m_wc.lpfnWndProc;
+                    wci->m_wc.lpfnWndProc = orig_proc;
+                    wci->m_wc.lpszClassName = orig_name;
+                    wci->m_wc.style &= ~0x4000u;
+                }
+            }
+            wci->m_wc.hInstance = pm->m_hInst;
+            if (!wci->m_wc.lpszClassName) {
+                snprintf(wci->m_szAutoName, sizeof(wci->m_szAutoName), "ATL:%p", (void *)&wci->m_wc);
+                wci->m_wc.lpszClassName = wci->m_szAutoName;
+            }
+            if (!wci->m_wc.hCursor && wci->m_lpszCursorID && lc)
+                wci->m_wc.hCursor = lc(wci->m_bSystemCursor ? nullptr : pm->m_hInstResource, wci->m_lpszCursorID);
+            if (!wci->m_wc.cbSize) wci->m_wc.cbSize = sizeof(WNDCLASSEXA_);
+            if (rcx) wci->m_atom = rcx(&wci->m_wc);
+        }
+        atl_cs_leave(&pm->m_csWindowCreate);
+    }
+    if (pProc && wci->pWndProc) *pProc = wci->pWndProc;
+    return wci->m_atom;
+}
+
+/* ------------------------------------------------------------------ ATL AxWin / ActiveX Hosting */
+
+static WINAPI BOOL tt_AtlAxWinInit(void)
+{
+    tt::ScopedLock lk(g_ax_lock);
+    if (g_ax_win_inited) return TRUE;
+    typedef WORD (WINAPI *rcx_t)(const WNDCLASSEXW_ *);
+    static void *s;
+    auto rcx = (rcx_t)tt_cached_builtin(&s, "user32", "RegisterClassExW");
+    if (!rcx) return FALSE;
+    static const WCHAR cls1[] = { 'A','t','l','A','x','W','i','n',0 };
+    static const WCHAR cls2[] = { 'A','t','l','A','x','W','i','n','L','i','c',0 };
+    WNDCLASSEXW_ wc = {};
+    wc.cbSize = sizeof(wc);
+    wc.style = 0x4008u /* CS_GLOBALCLASS | CS_DBLCLKS */;
+    wc.lpfnWndProc = atl_ax_wndproc;
+    wc.lpszClassName = cls1;
+    rcx(&wc);
+    wc.lpszClassName = cls2;
+    rcx(&wc);
+    g_ax_win_inited = true;
+    return TRUE;
+}
+
+static WINAPI HRESULT tt_AtlAxAttachControl(tt::IUnknown *pControl, HWND hWnd, tt::IUnknown **ppUnkContainer)
+{
+    if (!pControl || !hWnd) return E_INVALIDARG;
+    auto *host = new AxHostWindow(hWnd);
+    HRESULT hr = host->AttachControl(pControl, hWnd);
+    if (hr == S_OK && ppUnkContainer) {
+        host->AddRef();
+        *ppUnkContainer = static_cast<tt::IUnknown *>(host);
+    }
+    host->Release();
+    return hr;
+}
+
+static WINAPI HRESULT tt_AtlAxCreateControlEx(const WCHAR *lpszName, HWND hWnd, IStream_ *pStream,
+                                              tt::IUnknown **ppUnkContainer, tt::IUnknown **ppUnkControl,
+                                              const GUID *iidSink, tt::IUnknown *punkSink)
+{
+    if (!hWnd) return E_INVALIDARG;
+    auto *host = new AxHostWindow(hWnd);
+    HRESULT hr = host->CreateControlEx(lpszName, hWnd, pStream, ppUnkControl, iidSink ? *iidSink : IID_IUnknown, punkSink);
+    if (hr == S_OK && ppUnkContainer) {
+        host->AddRef();
+        *ppUnkContainer = static_cast<tt::IUnknown *>(host);
+    }
+    host->Release();
+    return hr;
+}
+
+static WINAPI HRESULT tt_AtlAxCreateControl(const WCHAR *lpszName, HWND hWnd, IStream_ *pStream, tt::IUnknown **ppUnkContainer)
+{
+    return tt_AtlAxCreateControlEx(lpszName, hWnd, pStream, ppUnkContainer, nullptr, nullptr, nullptr);
+}
+
+static WINAPI HRESULT tt_AtlAxGetControl(HWND hWnd, tt::IUnknown **pp)
+{
+    if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
+    *pp = nullptr;
+    tt::ScopedLock lk(g_ax_lock);
+    auto it = g_ax_hosts.find(hWnd);
+    if (it == g_ax_hosts.end() || !it->second.control) return E_FAIL;
+    it->second.control->AddRef();
+    *pp = it->second.control;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_AtlAxGetHost(HWND hWnd, tt::IUnknown **pp)
+{
+    if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
+    *pp = nullptr;
+    tt::ScopedLock lk(g_ax_lock);
+    auto it = g_ax_hosts.find(hWnd);
+    if (it == g_ax_hosts.end() || !it->second.host) return E_FAIL;
+    it->second.host->AddRef();
+    *pp = it->second.host;
+    return S_OK;
+}
+
+static WINAPI HWND tt_AtlAxCreateDialogW(HINSTANCE hInstance, const WCHAR *lpTemplateName, HWND hWndParent, DLGPROC_ lpDialogProc, LPARAM dwInitParam)
+{
+    tt_AtlAxWinInit();
+    typedef HWND (WINAPI *cdp_t)(HINSTANCE, const WCHAR *, HWND, DLGPROC_, LPARAM);
+    static void *s;
+    auto cdp = (cdp_t)tt_cached_builtin(&s, "user32", "CreateDialogParamW");
+    return cdp ? cdp(hInstance, lpTemplateName, hWndParent, lpDialogProc, dwInitParam) : nullptr;
+}
+
+static WINAPI HWND tt_AtlAxCreateDialogA(HINSTANCE hInstance, const char *lpTemplateName, HWND hWndParent, DLGPROC_ lpDialogProc, LPARAM dwInitParam)
+{
+    tt_AtlAxWinInit();
+    typedef HWND (WINAPI *cdp_t)(HINSTANCE, const char *, HWND, DLGPROC_, LPARAM);
+    static void *s;
+    auto cdp = (cdp_t)tt_cached_builtin(&s, "user32", "CreateDialogParamA");
+    return cdp ? cdp(hInstance, lpTemplateName, hWndParent, lpDialogProc, dwInitParam) : nullptr;
+}
+
+static WINAPI INT_PTR tt_AtlAxDialogBoxW(HINSTANCE hInstance, const WCHAR *lpTemplateName, HWND hWndParent, DLGPROC_ lpDialogProc, LPARAM dwInitParam)
+{
+    tt_AtlAxWinInit();
+    typedef INT_PTR (WINAPI *dbp_t)(HINSTANCE, const WCHAR *, HWND, DLGPROC_, LPARAM);
+    static void *s;
+    auto dbp = (dbp_t)tt_cached_builtin(&s, "user32", "DialogBoxParamW");
+    return dbp ? dbp(hInstance, lpTemplateName, hWndParent, lpDialogProc, dwInitParam) : -1;
+}
+
+static WINAPI INT_PTR tt_AtlAxDialogBoxA(HINSTANCE hInstance, const char *lpTemplateName, HWND hWndParent, DLGPROC_ lpDialogProc, LPARAM dwInitParam)
+{
+    tt_AtlAxWinInit();
+    typedef INT_PTR (WINAPI *dbp_t)(HINSTANCE, const char *, HWND, DLGPROC_, LPARAM);
+    static void *s;
+    auto dbp = (dbp_t)tt_cached_builtin(&s, "user32", "DialogBoxParamA");
+    return dbp ? dbp(hInstance, lpTemplateName, hWndParent, lpDialogProc, dwInitParam) : -1;
+}
+
+/* ------------------------------------------------------------------ ATL DLL COM Entrypoints */
+
+static WINAPI HRESULT tt_atl_DllCanUnloadNow(void) { return S_FALSE; }
+static WINAPI HRESULT tt_atl_DllRegisterServer(void) { return S_OK; }
+static WINAPI HRESULT tt_atl_DllUnregisterServer(void) { return S_OK; }
+
+static WINAPI HRESULT tt_atl_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!rclsid || !riid) return E_INVALIDARG;
+    if (*rclsid == CLSID_Registrar_) {
+        auto *cf = new RegistrarFactory();
+        HRESULT hr = cf->QueryInterface(*riid, ppv);
+        cf->Release();
+        return hr;
+    }
+    return CLASS_E_CLASSNOTAVAILABLE_;
+}
+
+TT_EXPORTS("atl", atl,
+    { "DllCanUnloadNow",    (void *)tt_atl_DllCanUnloadNow },
+    { "DllGetClassObject",  (void *)tt_atl_DllGetClassObject },
+    { "DllRegisterServer",  (void *)tt_atl_DllRegisterServer },
+    { "DllUnregisterServer",(void *)tt_atl_DllUnregisterServer },
+    TT_X(AtlAdvise), TT_X(AtlUnadvise),
+    TT_X(AtlFreeMarshalStream), TT_X(AtlMarshalPtrInProc), TT_X(AtlUnmarshalPtr),
+    TT_X(AtlModuleGetClassObject), TT_X(AtlModuleInit), TT_X(AtlModuleRegisterClassObjects),
+    TT_X(AtlModuleRegisterServer), TT_X(AtlModuleRegisterTypeLib), TT_X(AtlModuleRevokeClassObjects),
+    TT_X(AtlModuleTerm), TT_X(AtlModuleUnregisterServer), TT_X(AtlModuleUnregisterServerEx),
+    TT_X(AtlModuleUpdateRegistryFromResourceD), TT_X(AtlModuleAddTermFunc), TT_X(AtlModuleLoadTypeLib),
+    TT_X(AtlModuleAddCreateWndData), TT_X(AtlModuleExtractCreateWndData),
+    TT_X(AtlModuleRegisterWndClassInfoW), TT_X(AtlModuleRegisterWndClassInfoA),
+    TT_X(AtlWaitWithMessageLoop), TT_X(AtlCreateTargetDC),
+    TT_X(AtlHiMetricToPixel), TT_X(AtlPixelToHiMetric),
+    TT_X(AtlComPtrAssign), TT_X(AtlComQIPtrAssign), TT_X(AtlInternalQueryInterface),
+    TT_X(AtlGetVersion), TT_X(AtlRegisterClassCategoriesHelper), TT_X(AtlGetObjectSourceInterface),
+    TT_X(AtlIPersistStreamInit_Load), TT_X(AtlIPersistStreamInit_Save),
+    TT_X(AtlIPersistPropertyBag_Load), TT_X(AtlIPersistPropertyBag_Save),
+    TT_X(AtlAxWinInit), TT_X(AtlAxAttachControl), TT_X(AtlAxCreateControl), TT_X(AtlAxCreateControlEx),
+    TT_X(AtlAxGetControl), TT_X(AtlAxGetHost),
+    TT_X(AtlAxCreateDialogW), TT_X(AtlAxCreateDialogA),
+    TT_X(AtlAxDialogBoxW), TT_X(AtlAxDialogBoxA))
