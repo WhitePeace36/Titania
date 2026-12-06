@@ -2612,7 +2612,42 @@ static void test_condvar_fifo_and_barrier_stress(void)
 }
 
 /* Topic 365: sub-ms 100 ns precision in NtDelayExecution(TRUE) / NtWaitForSingleObject,
- * leaf invariant-TSC QPC monotonicity across kuser 1 ms resyncs, and CS default spin parity. */
+ * leaf invariant-TSC QPC monotonicity across kuser 1 ms resyncs, CS default spin parity,
+ * >64-waiter WakeByAddressAll FIFO batch fairness, and bounded deadline under wake churn. */
+struct woa_batch_ctx {
+    volatile LONG word;
+    volatile LONG ready;
+    volatile LONG first_wake;
+};
+struct woa_batch_arg {
+    struct woa_batch_ctx *c;
+    int rewait;
+};
+static DWORD WINAPI woa_batch_waiter(void *p)
+{
+    struct woa_batch_arg *a = (struct woa_batch_arg *)p;
+    struct woa_batch_ctx *c = a->c;
+    LONG zero = 0;
+    InterlockedIncrement(&c->ready);
+    if (!WaitOnAddress(&c->word, &zero, sizeof zero, 5000)) return 1;
+    InterlockedIncrement(&c->first_wake);
+    if (a->rewait && InterlockedCompareExchange(&c->word, 0, 0) == 0)
+        WaitOnAddress(&c->word, &zero, sizeof zero, 5000);
+    return 0;
+}
+struct apc_spam_ctx {
+    HANDLE target;
+    volatile LONG stop;
+};
+static DWORD WINAPI apc_spam_worker(void *p)
+{
+    struct apc_spam_ctx *c = (struct apc_spam_ctx *)p;
+    while (!InterlockedCompareExchange(&c->stop, 0, 0)) {
+        QueueUserAPC(woa_noop_apc, c->target, 0);
+        SwitchToThread();
+    }
+    return 0;
+}
 static void test_topic365_pacing_qpc_locks(void)
 {
     /* 1. Sub-ms precision: 30 x 150 us waits (4.5 ms nominal) must NOT round up to >= 30 ms */
@@ -2683,6 +2718,62 @@ static void test_topic365_pacing_qpc_locks(void)
         EnterCriticalSection(&cs);
         LeaveCriticalSection(&cs);
         DeleteCriticalSection(&cs);
+    }
+
+    /* 4. >64 waiters WakeByAddressAll must wake all pre-existing waiters even if woken threads re-enqueue */
+    {
+        enum { N = 70 };
+        struct woa_batch_ctx bctx;
+        memset(&bctx, 0, sizeof bctx);
+        struct woa_batch_arg args[N];
+        HANDLE th[N];
+        for (int i = 0; i < N; i++) {
+            args[i].c = &bctx;
+            args[i].rewait = (i < 10);
+            th[i] = thread(woa_batch_waiter, &args[i]);
+        }
+        for (int i = 0; i < 1000 && InterlockedCompareExchange(&bctx.ready, 0, 0) < N; i++) Sleep(1);
+        Sleep(50);   /* let all 70 enter the bucket queue */
+        WakeByAddressAll((void *)&bctx.word);
+        for (int i = 0; i < 1000 && InterlockedCompareExchange(&bctx.first_wake, 0, 0) < N; i++) Sleep(1);
+        CHECK(InterlockedCompareExchange(&bctx.first_wake, 0, 0) == N);
+        InterlockedExchange(&bctx.word, 1);
+        WakeByAddressAll((void *)&bctx.word);
+        for (int i = 0; i < N; i++) join(th[i]);
+    }
+
+    /* 5. Timed waits must not stall past deadline under continuous wake_seq/APC churn */
+    {
+        HANDLE self_dup = NULL;
+        CHECK(DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self_dup, 0, FALSE, DUPLICATE_SAME_ACCESS));
+        if (self_dup) {
+            struct apc_spam_ctx sctx = { self_dup, 0 };
+            HANDLE spammer = thread(apc_spam_worker, &sctx);
+            HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+            volatile LONG w = 0;
+            LONG zero = 0;
+            CONDITION_VARIABLE cv = CONDITION_VARIABLE_INIT;
+            SRWLOCK srw = SRWLOCK_INIT;
+            DWORD t0 = GetTickCount();
+            CHECK(WaitForSingleObject(ev, 40) == WAIT_TIMEOUT);
+            DWORD dt1 = GetTickCount() - t0;
+            t0 = GetTickCount();
+            CHECK(!WaitOnAddress(&w, &zero, sizeof zero, 40) && GetLastError() == ERROR_TIMEOUT);
+            DWORD dt2 = GetTickCount() - t0;
+            AcquireSRWLockExclusive(&srw);
+            t0 = GetTickCount();
+            CHECK(!SleepConditionVariableSRW(&cv, &srw, 40, 0) && GetLastError() == ERROR_TIMEOUT);
+            DWORD dt3 = GetTickCount() - t0;
+            ReleaseSRWLockExclusive(&srw);
+            InterlockedExchange(&sctx.stop, 1);
+            join(spammer);
+            while (SleepEx(0, TRUE) == WAIT_IO_COMPLETION) {}
+            CloseHandle(ev);
+            CloseHandle(self_dup);
+            CHECK(dt1 >= 30 && dt1 < 300);
+            CHECK(dt2 >= 30 && dt2 < 300);
+            CHECK(dt3 >= 30 && dt3 < 300);
+        }
     }
 }
 
