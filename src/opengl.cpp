@@ -23,7 +23,7 @@
  * trampolined (the app's callback is ms_abi; the driver may call it on a thread of its own).
  *
  * Limits: drawing to bitmaps (PFD_DRAW_TO_BITMAP), WGL_ARB_pbuffer, layer planes, overlays.
- * Child windows render into their top-level's content surface (no offset yet).
+ * Child windows get their own positioned Wayland subsurface under their top-level.
  */
 #define EGL_NO_X11
 #define GL_GLEXT_PROTOTYPES
@@ -50,6 +50,13 @@ extern char *program_invocation_name, *program_invocation_short_name;
 HWND tt_gdi_dc_window(HDC h);
 DWORD tt_gdi_glyph_outline(HDC h, UINT ch, UINT fmt, void *gm, DWORD n, void *buf, const void *mat);
 tt_thread *tt_ensure_thread(void);
+struct tt_wl_child;
+struct tt_wl_child *tt_wl_child_create(struct tt_wl_window *ww, HWND hwnd, void **display);
+void *tt_wl_child_surface(struct tt_wl_child *c);
+bool  tt_wl_child_sync(struct tt_wl_child *c, struct tt_wl_window *new_ww);
+bool  tt_wl_child_frame(struct tt_wl_child *c, uint32_t *seq);
+void *tt_wl_child_detach(struct tt_wl_child *c);
+void  tt_wl_child_destroy(struct tt_wl_child *c);
 
 /* the hand-written GL functions (gen_opengl.py SPECIAL) */
 static WINAPI void tt_glDebugMessageCallback(GLDEBUGPROC cb, const void *user);
@@ -207,6 +214,7 @@ struct glsurf {   /* never freed: a pending frame callback may still increment f
     pthread_mutex_t swap_bind_lock = PTHREAD_MUTEX_INITIALIZER;
     struct wl_egl_window *ew = nullptr;
     struct tt_wl_window *ww = nullptr;
+    struct tt_wl_child *wl_child = nullptr;
     void *detached_wls = nullptr;
     bool wayland = false;
     bool dead = false;
@@ -243,6 +251,11 @@ static void glsurf_unref_locked(glsurf *s)
     if (s->swap_ctx != EGL_NO_CONTEXT) { h_eglDestroyContext(dpy, s->swap_ctx); s->swap_ctx = EGL_NO_CONTEXT; }
     if (s->surf != EGL_NO_SURFACE) { h_eglDestroySurface(dpy, s->surf); s->surf = EGL_NO_SURFACE; }
     if (s->ew) { h_wl_egl_window_destroy(s->ew); s->ew = nullptr; }
+    if (s->wl_child) {
+        struct tt_wl_child *ch = s->wl_child;
+        s->wl_child = nullptr;
+        tt_wl_child_destroy(ch);
+    }
     if (s->detached_wls) {
         void *wls = s->detached_wls;
         s->detached_wls = nullptr;
@@ -288,19 +301,25 @@ static glsurf *surface_for(HWND hwnd, DWORD *err)
     glsurf *s = it != surfaces.end() ? it->second : new glsurf();
     s->hwnd = hwnd; s->fmt = wf->second; s->interval_applied = false;
     client_size(hwnd, &s->w, &s->h);
-    tt_window *top = top_level(tt_window_get(hwnd));
+    tt_window *w = tt_window_get(hwnd);
+    tt_window *top = top_level(w);
     if (gl_wayland && top && top->wl) {
         void *display = NULL;
-        void *wls = tt_wl_content_surface(top->wl, &display);
+        bool is_child = w && w != top;
+        struct tt_wl_child *ch = is_child ? tt_wl_child_create(top->wl, hwnd, &display) : nullptr;
+        void *wls = is_child ? tt_wl_child_surface(ch) : tt_wl_content_surface(top->wl, &display);
         if (wls) {
             s->ww = top->wl;
+            s->wl_child = ch;
             s->ew = h_wl_egl_window_create(wls, s->w, s->h);
             EGLAttrib a[] = { EGL_GL_COLORSPACE_KHR, EGL_GL_COLORSPACE_SRGB_KHR, EGL_NONE };
             s->surf = h_eglCreatePlatformWindowSurface(dpy, f.cfg, s->ew, has_colorspace ? a : a + 2);
             if (s->surf == EGL_NO_SURFACE && has_colorspace) s->surf = h_eglCreatePlatformWindowSurface(dpy, f.cfg, s->ew, a + 2);
-            if (s->surf == EGL_NO_SURFACE) { h_wl_egl_window_destroy(s->ew); s->ew = nullptr; }
-            else s->wayland = true;
-        }
+            if (s->surf == EGL_NO_SURFACE) {
+                h_wl_egl_window_destroy(s->ew); s->ew = nullptr;
+                if (s->wl_child) { tt_wl_child_destroy(s->wl_child); s->wl_child = nullptr; }
+            } else s->wayland = true;
+        } else if (ch) tt_wl_child_destroy(ch);
     } else if (!gl_wayland) s->surf = make_pbuffer(f, s->w, s->h);
     if (s->surf == EGL_NO_SURFACE) {
         static unsigned nlog;
@@ -313,11 +332,23 @@ static glsurf *surface_for(HWND hwnd, DWORD *err)
     if (it == surfaces.end()) surfaces[hwnd] = s;
     return s;
 }
+/* gl_lock held: sync a child GL subsurface's parent (reparenting), position, and visibility.
+ * Returns true if the child (and every ancestor up to its toplevel) is currently visible. */
+static bool sync_child_locked(glsurf *s)
+{
+    if (!s || !s->wl_child || !s->hwnd) return false;
+    tt_window *w = tt_window_get(s->hwnd);
+    tt_window *top = top_level(w);
+    struct tt_wl_window *nww = (w && top && top->wl) ? top->wl : nullptr;
+    s->ww = nww;
+    return tt_wl_child_sync(s->wl_child, nww);
+}
 /* follow the window size (gl_lock held). Pbuffers are recreated; returns true when the EGL
  * surface changed and has to be made current again. */
 static bool track_size(glsurf *s)
 {
     if (!s || s->dead || !s->hwnd || s->surf == EGL_NO_SURFACE) return false;
+    if (s->wayland && s->wl_child) sync_child_locked(s);
     int w, h; client_size(s->hwnd, &w, &h);
     if (w == s->w && h == s->h) return false;
     s->w = w; s->h = h;
@@ -386,13 +417,13 @@ static bool make_current(HDC draw_dc, HDC read_dc, void *h)
     return ok;
 }
 
-static bool wait_frame_seq(glsurf *s, uint32_t prev_seq)
+static bool wait_frame_seq(glsurf *s, struct tt_wl_window *ww, uint32_t prev_seq)
 {
     /* at most ~100 ms: an invisible or minimised window gets no frame callbacks */
     bool have_end = false;
     struct timespec end = {};
     while (__atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE) == prev_seq) {
-        if (__atomic_load_n(&s->dead, __ATOMIC_ACQUIRE) || !tt_wl_is_shown(s->ww)) return false;
+        if (__atomic_load_n(&s->dead, __ATOMIC_ACQUIRE) || !tt_wl_is_shown(ww)) return false;
         long ns;
         if (!have_end) {
             clock_gettime(CLOCK_MONOTONIC, &end);
@@ -522,7 +553,14 @@ static BOOL swap_buffers(HDC dc)
      * withholds wl_buffer.release on unmapped subsurfaces, e.g. BDO hidden CEF window).
      * When shown but not yet configured (state == 1), allow at most one unpaced initial swap so
      * single-frame apps don't lose their first frame while continuous loops still never stall. */
-    int shown_st = tt_wl_shown_state(ww);   /* lock order: gl_lock -> tt_wl_lock */
+    int shown_st;
+    if (s->wl_child) {
+        bool child_vis = sync_child_locked(s);
+        ww = s->ww;
+        shown_st = child_vis ? tt_wl_shown_state(ww) : 0;
+    } else {
+        shown_st = tt_wl_shown_state(ww);   /* lock order: gl_lock -> tt_wl_lock */
+    }
     if (shown_st == 0) {
         s->frame_pending = false;
         s->preconfig_swapped = false;
@@ -566,7 +604,7 @@ static BOOL swap_buffers(HDC dc)
          * arm next frame callback and mark in_swap in this same lock hold -> 2 gl_lock holds total. */
         if (interval > 0) {
             uint32_t fseq = __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE);
-            bool armed = tt_wl_content_frame(ww, &s->frame_seq);
+            bool armed = s->wl_child ? tt_wl_child_frame(s->wl_child, &s->frame_seq) : tt_wl_content_frame(ww, &s->frame_seq);
             s->frame_wait_seq = fseq;
             s->frame_pending = armed;
         }
@@ -574,14 +612,14 @@ static BOOL swap_buffers(HDC dc)
         pthread_mutex_unlock(&gl_lock);
     } else {
         pthread_mutex_unlock(&gl_lock);
-        bool fired = wait_frame_seq(s, wait_seq);
+        bool fired = wait_frame_seq(s, ww, wait_seq);
         /* For wglSwapIntervalEXT(n >= 2), wait the remaining (interval - 1) vblanks on the toplevel surface */
         if (fired && interval >= 2) {
             int extra = interval > 60 ? 59 : interval - 1;
             for (int k = 0; k < extra && !__atomic_load_n(&s->dead, __ATOMIC_ACQUIRE) && tt_wl_is_shown(ww); k++) {
                 uint32_t prev = __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE);
                 if (!tt_wl_toplevel_frame(ww, &s->frame_seq)) break;
-                if (!wait_frame_seq(s, prev)) break;
+                if (!wait_frame_seq(s, ww, prev)) break;
             }
         }
         pthread_mutex_lock(&gl_lock);
@@ -591,9 +629,20 @@ static BOOL swap_buffers(HDC dc)
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return FALSE;
         }
+        if (s->wl_child) {
+            bool vis = sync_child_locked(s);
+            ww = s->ww;
+            if (!vis || tt_wl_shown_state(ww) == 0) {
+                track_size(s);
+                glsurf_unref_locked(s);
+                pthread_mutex_unlock(&gl_lock);
+                if (p_glFlush && cur_ctx) p_glFlush();
+                return TRUE;
+            }
+        }
         if (interval > 0) {
             uint32_t fseq = __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE);
-            bool armed = tt_wl_content_frame(ww, &s->frame_seq);
+            bool armed = s->wl_child ? tt_wl_child_frame(s->wl_child, &s->frame_seq) : tt_wl_content_frame(ww, &s->frame_seq);
             s->frame_wait_seq = fseq;
             s->frame_pending = armed;
         }
@@ -646,10 +695,17 @@ void tt_gl_window_destroyed(HWND hwnd, bool keep_format)
             glsurf_unref_locked(or_);
         }
         /* If another thread still holds a reference (in-flight SwapBuffers or cur_draw/cur_read),
-         * detach vk_surface from ww before tt_wl_destroy() runs so Mesa's EGLSurface/wl_egl_window
+         * detach the wl_surface before tt_wl_destroy() runs so Mesa's EGLSurface/wl_egl_window
          * never dereferences a freed wl_surface. */
-        if (s->refs > 1 && s->wayland && s->ww && !s->detached_wls)
-            s->detached_wls = tt_wl_detach_content_surface(s->ww);
+        if (s->refs > 1 && s->wayland && !s->detached_wls) {
+            if (s->wl_child) {
+                struct tt_wl_child *ch = s->wl_child;
+                s->wl_child = nullptr;
+                s->detached_wls = tt_wl_child_detach(ch);
+            } else if (s->ww) {
+                s->detached_wls = tt_wl_detach_content_surface(s->ww);
+            }
+        }
         glsurf_unref_locked(s);   /* drop surfaces-map ref; EGLSurface/wl_egl_window/wl_surface go once refs hit 0 */
     }
     pthread_mutex_unlock(&gl_lock);

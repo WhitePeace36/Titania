@@ -230,6 +230,7 @@ static void gdi_commit(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g, const 
         if (x2 > x1 && y2 > y1) wl_surface_damage_buffer(ww->surface, x1, y1, x2 - x1, y2 - y1);
     } else wl_surface_damage_buffer(ww->surface, 0, 0, INT32_MAX, INT32_MAX);
     if (!pace_commit(ww)) pres_request(ww, false);
+    sync_gl_children(ww, false);
     wl_surface_commit(ww->surface);
     if (ww->probe_x >= 0) {
         int i = ww->nframes++;
@@ -623,8 +624,8 @@ static void compute_placement(struct tt_wl_window *ww)
 
 static void place_content(struct tt_wl_window *ww, struct wl_subsurface *sub, struct wp_viewport *vp)
 {
-    if (!vp) return;
     if (sub) wl_subsurface_set_position(sub, ww->vk_x, ww->vk_y);
+    if (!vp) return;
     /* leave the source rectangle unset (-1,-1,-1,-1) so the whole attached buffer scales to vk_w x vk_h:
      * setting source = app_w x app_h raises fatal wp_viewport::out_of_buffer whenever a resize or
      * DPI-scaled fullscreen transition precedes the swapchain's recreation */
@@ -633,12 +634,13 @@ static void place_content(struct tt_wl_window *ww, struct wl_subsurface *sub, st
     else
         wp_viewport_set_destination(vp, -1, -1);
 }
-/* the content subsurfaces (vk_surface and its siblings) */
+/* the content subsurfaces (vk_surface, its siblings, and child OpenGL subsurfaces) */
 void tt_wl::update_vk_viewport(struct tt_wl_window *ww)
 {
     compute_placement(ww);
     place_content(ww, ww->vk_sub, ww->vk_viewport);
     for (auto *x = ww->vk_extras; x; x = x->next) place_content(ww, x->sub, x->vp);
+    sync_gl_children(ww, false);
 }
 
 /* ------------------------------------------------------------------ keyboard-shortcuts-inhibit-unstable-v1

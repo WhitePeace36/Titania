@@ -53,6 +53,18 @@ struct tt_wl_buf {
     uint32_t busy;
     bool retired;
 };
+struct tt_wl_child {
+    HWND hwnd;
+    struct tt_wl_window *owner;
+    struct wl_surface *s;
+    struct wl_subsurface *sub;
+    struct wp_viewport *vp;
+    struct wp_tearing_control_v1 *tearing;
+    struct wp_content_type_v1 *ctype;
+    int px, py, pw, ph;   /* last sent position and viewport destination in surface coordinates */
+    bool visible;
+    struct tt_wl_child *next;
+};
 struct attention;
 struct tt_wl_window {
     tt_window *win;
@@ -81,6 +93,7 @@ struct tt_wl_window {
      * subsurfaces with vk_surface's placement and no input. z: stacking order (the highest on top; vk_z is
      * vk_surface's); the latest presenter is raised (tt_wl_vulkan_presented) */
     struct vk_extra { struct wl_surface *s; struct wl_subsurface *sub; struct wp_viewport *vp; uint32_t z; struct vk_extra *next; } *vk_extras;
+    struct tt_wl_child *gl_children;   /* positioned subsurfaces for WS_CHILD OpenGL windows */
     uint32_t vk_z, vk_z_next;
     struct tt_wl_buf *bg;
     struct wl_buffer *attached_buf; /* wl_buffer currently attached to ww->surface (NULL if none) */
@@ -369,6 +382,8 @@ void update_vk_viewport(struct tt_wl_window *ww);
 bool size_limits(struct tt_wl_window *ww);   /* the toplevel's min/max size: fixed (no WS_THICKFRAME, floating) or none */
 struct wl_surface *top_content(struct tt_wl_window *ww);
 void attach_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra *x);
+void sync_gl_children(struct tt_wl_window *ww, bool commit_parent);
+void detach_gl_children(struct tt_wl_window *ww);
 void warp_dispatch(void);
 void warp_forget(struct tt_wl_window *ww);
 extern const struct xdg_wm_base_listener wm_base_listener;
