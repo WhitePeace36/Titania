@@ -84,7 +84,7 @@ const char *const image_dlls[] = {
     "dhcpcsvc", "dhcpcsvc6", "dxva2", "esent", "wevtapi", "wmi", "tdh", "fltlib", "sspicli", "security", "schannel", "ktmw32", "mscms", "wintrust", "winscard",
     "authz", "ntdsapi", "davclnt", "scardsvr", "kerberos", "msv1_0",
     "slc", "sppc", "amsi", "wldp", "apphelp", "rsaenh", "rsabase", "dssenh",
-    "msvcrt", "crtdll", "ucrtbase", "user32", "gdi32", "gdiplus", "win32u", "imm32", "msctf", "dwmapi", "uxtheme", "shcore", "shell32", "shfolder", "combase", "shlwapi", "ole32",
+    "msvcrt", "crtdll", "msvcirt", "msvcrt40", "msvcrt20", "ucrtbase", "user32", "gdi32", "gdiplus", "win32u", "imm32", "msctf", "dwmapi", "uxtheme", "shcore", "shell32", "shfolder", "combase", "shlwapi", "ole32",
     "oleaut32", "olecli32", "coml2", "olesvr32", "wintypes", "olepro32", "iprop", "xolehlp", "actxprxy", "mtxdm", "rometadata",
     "comctl32", "comdlg32", "oledlg", "msimg32", "usp10", "propsys", "mfplat", "mfreadwrite", "wmvcore", "mf", "evr",
     "mfmediaengine", "mfplay", "mfsrcsnk", "rtworkq", "winspool.drv", "spoolss", "localspl", "winprint", "localui", "printui", "prntvpt", "t2embed", "fontsub", "fntcache", "wing32", "dciman32", "compstui", "magnification", "icmui", "dwrite", "d2d1", "dcomp", "windowscodecs", "windowscodecsext", "shdocvw", "uiautomationcore", "ninput", "oleacc", "coremessaging", "twinapi.appcore", "setupapi", "updspapi",

@@ -1777,6 +1777,7 @@ run "p4_db_459 (winsqlite3 294 + odbc32 118 + odbccp32 52 + odbccu32 36: SQLite 
 run "p3_legacy_crt_461 (crtdll *_dll/__GetMainArgs/_str*, msvcrtd debug heap/checkpoints/hooks/reporting, msvcr70/71 security/RTC/aligned/C++/swprintf/i386 fdiv/chkesp)" "P3_LEGACY_CRT_461 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p3_legacy_crt_461.exe
 run "p4_other_460 (mapi32/mapistub, wpcap, wintab32, nddeapi, ctl3d32, wminet_utils, inetcomm, cards, cryptdll, pstorec, twain, mscat32 + 19 satellites)" "P4_OTHER_460 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p4_other_460.exe
 run "realgame_parity_463 (AION 2 live PEB->Ldr truth & init/detach order, ARC Raiders red-zone-free syscall stack & SEC_IMAGE no double-reloc, FragPunk tbs.dll 21/21 EAT & TLS ExitProcess guard)" "REALGAME_PARITY_463 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania realgame_parity_463.exe
+run "p3_msvcirt_462 (msvcirt classic iostreams hierarchy, cin/cout/cerr/clog, strstream/fstream/filebuf/stdiobuf, msvcrt40 x87 FDIV/amblksiz, msvcrt20 _tcs*/__getmainargs/_matherr)" "P3_MSVCIRT_462 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p3_msvcirt_462.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

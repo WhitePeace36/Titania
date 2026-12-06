@@ -64,7 +64,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "cryptsp", "kernel32" }, { "cryptbase", "kernel32" },   /* Windows 7+: the CryptoAPI (CryptAcquireContext &c.) and SystemFunction036 live here; advapi32 forwards */
     { "rsaenh", "rsaenh" }, { "rsabase", "rsabase" }, { "dssenh", "dssenh" },
     /* C runtime */
-    { "msvcrt", "msvcrt" }, { "crtdll", "msvcrt" },
+    { "msvcrt", "msvcrt" }, { "crtdll", "msvcrt" }, { "msvcirt", "msvcirt" },
     /* windowing, shell, COM */
     { "user32", "user32" }, { "gdi32", "gdi32" }, { "win32u", "win32u" }, { "imm32", "imm32" }, { "msctf", "msctf" }, { "dwmapi", "dwmapi" }, { "uxtheme", "uxtheme" },
     { "shcore", "user32" }, { "shell32", "user32" }, { "shfolder", "user32" }, { "combase", "user32" }, { "shlwapi", "user32" }, { "ole32", "user32" }, { "oleaut32", "user32" },
@@ -698,6 +698,9 @@ static void *builtin_lookup_uncached(const char *dll, const char *lname, const c
         fn = builtin_lookup_name("propsys", func);
     /* ntdll also exports a C-runtime subset (_vsnprintf, memcpy, _wcsicmp, ...): the msvcrt implementations */
     if (!fn && !strcmp(lname, "ntdll") && (func[0] == '_' || (func[0] >= 'a' && func[0] <= 'z'))) fn = builtin_lookup_name("msvcrt", func);
+    /* msvcrt40 and msvcrt20 forward classic C++ iostreams to msvcirt */
+    if (!fn && (!strcmp(lname, "msvcrt40") || !strcmp(lname, "msvcrt20")) && func[0] != '#' && !is_per_dll_export(func))
+        fn = builtin_lookup_name("msvcirt", func);
     /* combase (Windows 8+) holds COM (ole32, user32 group) and the WinRT runtime (Ro*, Windows*String: kernel32 group) */
     if (!fn && !strcmp(lname, "combase") && func[0] != '#') fn = builtin_lookup_name("kernel32", func);
     /* the UCRT's "_o_" exports (api-ms-win-crt-private, ucrtbase) are the plain functions under another
