@@ -1582,13 +1582,6 @@ WINAPI TT_NOSP NTSTATUS tt_wait_single_nt(HANDLE h, bool alertable, const LONGLO
 WINAPI TT_NOSP NTSTATUS tt_wait_multi_nt(DWORD count, const HANDLE *hs, bool all, bool alertable, const LONGLONG *timeout)
 {
     if (count == 0 || count > 64) return (NTSTATUS)0xC00000EF;   /* STATUS_INVALID_PARAMETER_1 */
-    struct timespec ts;
-    const struct timespec *prel = NULL;
-    if (timeout) {
-        int64_t v = 0; NTSTATUS pst = 0;
-        if (!tt_probe_read_i64(timeout, &v, &pst)) return pst;
-        prel = nt_timeout_val_to_rel(v, &ts);
-    }
     tt_object *objs[64];
     for (DWORD i = 0; i < count; i++) {
         HANDLE h = hs[i];
@@ -1602,6 +1595,13 @@ WINAPI TT_NOSP NTSTATUS tt_wait_multi_nt(DWORD count, const HANDLE *hs, bool all
         for (DWORD i = 1; i < count; i++)
             for (DWORD k = 0; k < i; k++)
                 if (objs[i] == objs[k]) { drop_all(objs, count); return (NTSTATUS)0xC0000030; }   /* STATUS_INVALID_PARAMETER_MIX */
+    struct timespec ts;
+    const struct timespec *prel = NULL;
+    if (timeout) {
+        int64_t v = 0; NTSTATUS pst = 0;
+        if (!tt_probe_read_i64(timeout, &v, &pst)) { drop_all(objs, count); return pst; }
+        prel = nt_timeout_val_to_rel(v, &ts);
+    }
     DWORD err = 0;
     DWORD r = wait_core(objs, count, all, prel, alertable, NULL, NULL, &err);
     drop_all(objs, count);

@@ -1,6 +1,8 @@
 /* kernel32_vm.cpp: virtual memory: the region table, VirtualAlloc/Free/Protect/Query, NtAllocateVirtualMemory & co, the address space layout (split from kernel32.cpp) */
 #include "kernel32_internal.h"
 #include "module_lookup.h"
+#include <algorithm>
+#include <link.h>
 #include <sys/prctl.h>
 #include <sys/uio.h>
 
@@ -37,13 +39,14 @@ static uint64_t *vm_gen_page;   /* atomic */
 static int vm_gen_memfd = -1;
 static inline void vm_changed(void) { if (uint64_t *g = __atomic_load_n(&vm_gen_page, __ATOMIC_ACQUIRE)) __atomic_add_fetch(g, 1, __ATOMIC_RELEASE); }
 struct vm_change { vm_change() = default; vm_change(const vm_change &) = delete; ~vm_change() { vm_changed(); } };
-static struct { uintptr_t lo, hi; } hidden_ranges[512];
+static constexpr int HIDDEN_MAX = 8192;
+static struct { uintptr_t lo, hi; } hidden_ranges[HIDDEN_MAX];
 static int hidden_count;   /* atomic: lock-free + async-signal-safe (called from region_pool_grow_locked) */
 void tt_vm_hide_range(const void *base, size_t size)
 {
     if (!base || !size) return;
     int idx = __atomic_fetch_add(&hidden_count, 1, __ATOMIC_RELAXED);
-    if (idx < 0 || idx >= 512) return;
+    if (idx < 0 || idx >= HIDDEN_MAX) return;
     uintptr_t lo = (uintptr_t)base & ~(uintptr_t)0xFFF;
     uintptr_t hi = ((uintptr_t)base + size + 0xFFF) & ~(uintptr_t)0xFFF;
     hidden_ranges[idx].lo = lo;
@@ -52,7 +55,7 @@ void tt_vm_hide_range(const void *base, size_t size)
 static bool hidden_range_at(uintptr_t a, uintptr_t *hi_out)
 {
     int n = __atomic_load_n(&hidden_count, __ATOMIC_RELAXED);
-    if (n > 512) n = 512;
+    if (n > HIDDEN_MAX) n = HIDDEN_MAX;
     uintptr_t best = 0;
     for (int i = 0; i < n; i++) {
         uintptr_t hi = __atomic_load_n(&hidden_ranges[i].hi, __ATOMIC_ACQUIRE);
@@ -62,10 +65,20 @@ static bool hidden_range_at(uintptr_t a, uintptr_t *hi_out)
     *hi_out = best;
     return true;
 }
+static bool hidden_range_overlaps(uintptr_t lo, uintptr_t hi)
+{
+    int n = __atomic_load_n(&hidden_count, __ATOMIC_RELAXED);
+    if (n > HIDDEN_MAX) n = HIDDEN_MAX;
+    for (int i = 0; i < n; i++) {
+        uintptr_t hhi = __atomic_load_n(&hidden_ranges[i].hi, __ATOMIC_ACQUIRE);
+        if (hhi && hidden_ranges[i].lo < hi && hhi > lo) return true;
+    }
+    return false;
+}
 static void hidden_clip_vma(uintptr_t page, uintptr_t *lo, uintptr_t *hi)
 {
     int n = __atomic_load_n(&hidden_count, __ATOMIC_RELAXED);
-    if (n > 512) n = 512;
+    if (n > HIDDEN_MAX) n = HIDDEN_MAX;
     for (int i = 0; i < n; i++) {
         uintptr_t hhi = __atomic_load_n(&hidden_ranges[i].hi, __ATOMIC_ACQUIRE);
         if (!hhi) continue;
@@ -77,6 +90,115 @@ static void hidden_clip_vma(uintptr_t page, uintptr_t *lo, uintptr_t *hi)
             if (hlo < *hi) *hi = hlo;
         }
     }
+}
+/* Host ELF PT_LOAD spans (including inter-segment PROT_NONE gaps and anonymous .bss VMAs):
+ * populated via dl_iterate_phdr (never while holding mem_lock) so VirtualQuery / NtProtectVirtualMemory
+ * hide titania, libc, ld.so, and host drivers cleanly without leaking .bss or gap-separated segments. */
+struct elf_span { uintptr_t lo, hi; };
+static constexpr int ELF_SPAN_MAX = 2048;
+static elf_span elf_spans[ELF_SPAN_MAX];
+static int elf_nspans;
+static int elf_inited;   /* atomic */
+static pthread_mutex_t elf_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { uint64_t dev, ino; } non_elf_files[256];
+static int non_elf_nfiles;
+
+struct elf_collect_ctx { elf_span *out; int cap, n; };
+static int elf_collect_cb(struct dl_phdr_info *info, size_t size, void *data)
+{
+    (void)size;
+    elf_collect_ctx *c = (elf_collect_ctx *)data;
+    uintptr_t lo = ~(uintptr_t)0, hi = 0;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) &ph = info->dlpi_phdr[i];
+        if (ph.p_type != PT_LOAD || !ph.p_memsz) continue;
+        uintptr_t slo = (uintptr_t)(info->dlpi_addr + ph.p_vaddr) & ~(uintptr_t)0xFFF;
+        uintptr_t raw_hi = (uintptr_t)(info->dlpi_addr + ph.p_vaddr + ph.p_memsz);
+        uintptr_t shi = raw_hi > ~(uintptr_t)0 - 0xFFF ? (~(uintptr_t)0 & ~(uintptr_t)0xFFF) : ((raw_hi + 0xFFF) & ~(uintptr_t)0xFFF);
+        if (shi <= slo) continue;
+        if (slo < lo) lo = slo;
+        if (shi > hi) hi = shi;
+    }
+    if (lo < hi && c->n < c->cap) c->out[c->n++] = { lo, hi };
+    return 0;
+}
+static void elf_refresh(void)
+{
+    static pthread_mutex_t refresh_lock = PTHREAD_MUTEX_INITIALIZER;
+    static elf_span tmp[ELF_SPAN_MAX];
+    pthread_mutex_lock(&refresh_lock);
+    elf_collect_ctx ctx = { tmp, ELF_SPAN_MAX, 0 };
+    dl_iterate_phdr(elf_collect_cb, &ctx);
+    std::sort(tmp, tmp + ctx.n, [](const elf_span &a, const elf_span &b) { return a.lo < b.lo || (a.lo == b.lo && a.hi < b.hi); });
+    int m = 0;
+    for (int i = 0; i < ctx.n; i++) {
+        if (m && tmp[i].lo <= tmp[m - 1].hi) {
+            if (tmp[i].hi > tmp[m - 1].hi) tmp[m - 1].hi = tmp[i].hi;
+        } else {
+            tmp[m++] = tmp[i];
+        }
+    }
+    pthread_mutex_lock(&elf_lock);
+    memcpy(elf_spans, tmp, sizeof(elf_span) * (size_t)m);
+    elf_nspans = m;
+    __atomic_store_n(&elf_inited, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&elf_lock);
+    pthread_mutex_unlock(&refresh_lock);
+}
+static bool elf_span_at(uintptr_t a, uintptr_t *hi_out)
+{
+    if (!__atomic_load_n(&elf_inited, __ATOMIC_ACQUIRE)) elf_refresh();
+    pthread_mutex_lock(&elf_lock);
+    int lo = 0, hi = elf_nspans;
+    while (lo < hi) {
+        int m = (lo + hi) / 2;
+        if (elf_spans[m].hi <= a) lo = m + 1;
+        else hi = m;
+    }
+    bool hit = lo < elf_nspans && a >= elf_spans[lo].lo && a < elf_spans[lo].hi;
+    if (hit) *hi_out = elf_spans[lo].hi;
+    pthread_mutex_unlock(&elf_lock);
+    return hit;
+}
+static void elf_clip_vma(uintptr_t page, uintptr_t *lo, uintptr_t *hi)
+{
+    if (!__atomic_load_n(&elf_inited, __ATOMIC_ACQUIRE)) elf_refresh();
+    pthread_mutex_lock(&elf_lock);
+    int l = 0, r = elf_nspans;
+    while (l < r) {
+        int m = (l + r) / 2;
+        if (elf_spans[m].hi <= *lo) l = m + 1;
+        else r = m;
+    }
+    for (int i = l; i < elf_nspans && elf_spans[i].lo < *hi; i++) {
+        uintptr_t elo = elf_spans[i].lo, ehi = elf_spans[i].hi;
+        if (ehi <= page) {
+            if (ehi > *lo) *lo = ehi;
+        } else if (elo > page) {
+            if (elo < *hi) *hi = elo;
+        }
+    }
+    pthread_mutex_unlock(&elf_lock);
+}
+static bool non_elf_cached(uint64_t dev, uint64_t ino)
+{
+    pthread_mutex_lock(&elf_lock);
+    bool found = false;
+    for (int i = 0; i < non_elf_nfiles; i++) {
+        if (non_elf_files[i].dev == dev && non_elf_files[i].ino == ino) { found = true; break; }
+    }
+    pthread_mutex_unlock(&elf_lock);
+    return found;
+}
+static void non_elf_remember(uint64_t dev, uint64_t ino)
+{
+    pthread_mutex_lock(&elf_lock);
+    for (int i = 0; i < non_elf_nfiles; i++) {
+        if (non_elf_files[i].dev == dev && non_elf_files[i].ino == ino) { pthread_mutex_unlock(&elf_lock); return; }
+    }
+    if (non_elf_nfiles < (int)(sizeof non_elf_files / sizeof non_elf_files[0]))
+        non_elf_files[non_elf_nfiles++] = { dev, ino };
+    pthread_mutex_unlock(&elf_lock);
 }
 int tt_vm_gen_fd(void)
 {
@@ -476,7 +598,12 @@ void tt_stack_guard_arm(tt_thread *t, void *lo, size_t size)
     if (!__atomic_load_n(&so_magic, __ATOMIC_RELAXED)) {
         void *m = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         uintptr_t none = 0;
-        if (m != MAP_FAILED && !__atomic_compare_exchange_n(&so_magic, &none, (uintptr_t)m, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) munmap(m, 4096);
+        if (m != MAP_FAILED) {
+            if (__atomic_compare_exchange_n(&so_magic, &none, (uintptr_t)m, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                tt_vm_hide_range(m, 4096);
+            else
+                munmap(m, 4096);
+        }
     }
     if (mprotect(z, STACK_ZONE_SIZE, PROT_NONE) == 0) { t->stack_guard = t->stack_zone = z; t->stack_guard_end = z + STACK_ZONE_SIZE; t->so_slot = NULL; }
 }
@@ -1269,7 +1396,7 @@ static WINAPI void *tt_VirtualAllocEx(HANDLE p, void *a, SIZE_T s, DWORD t, DWOR
  * and size 0; MEM_DECOMMIT a range. Bug: MEM_RELEASE of any address inside a region (an image, a
  * file view, the middle of an allocation) unmapped the whole thing; Windows refuses (images and
  * views: STATUS_INVALID_PARAMETER, not the base: STATUS_FREE_VM_NOT_AT_BASE). */
-NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type)
+NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, SIZE_T *out_size)
 {
     vm_change changed_;   /* (when it returns) */
     if (!addr || (type != MEM_RELEASE && type != MEM_DECOMMIT)) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
@@ -1279,6 +1406,7 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type)
     if (n->r.type == 0x1000000 /* MEM_IMAGE */ || n->r.type == 0x40000 /* MEM_MAPPED */) { mem_lock_leave(); return (NTSTATUS)0xC000000D; }
     void *awe_released_base = nullptr;
     size_t awe_released_size = 0;
+    void *wb_base = NULL; SIZE_T wb_size = 0;
     if (type & MEM_RELEASE) {
         uint8_t *ab = n->r.alloc_base;
         if (size) { mem_lock_leave(); return (NTSTATUS)0xC000000D; }
@@ -1291,6 +1419,7 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type)
         extern void tt_write_watch_remove(void *base);
         tt_write_watch_remove(ab);
         for (region_node *k = n; k && k->r.alloc_base == ab; ) { region_node *nxt = region_next(k); region_erase(k); k = nxt; }
+        wb_base = ab; wb_size = total;
     } else {
         if (n->r.flags & 2) { mem_lock_leave(); return (NTSTATUS)0xC000000D; }
         uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
@@ -1311,12 +1440,15 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type)
         extern void tt_write_watch_rearm(void *addr, size_t size);
         tt_write_watch_rearm(a, size);   /* a watched range keeps its watch on the new pages */
         region_set(a, size, 0, MEM_RESERVE);   /* reserved pages have no protection */
+        wb_base = a; wb_size = size;
     }
     mem_lock_leave();
     if (awe_released_base) {
         extern void tt_awe_on_virtual_free(void *base, size_t size);
         tt_awe_on_virtual_free(awe_released_base, awe_released_size);
     }
+    if (out_base) *out_base = wb_base;
+    if (out_size) *out_size = wb_size;
     return 0;
 }
 
@@ -1484,25 +1616,17 @@ int tt_host_vma_range(uintptr_t a, uintptr_t *lo, uintptr_t *hi)
     return r;
 }
 static DWORD prot_to_win(int p) { return (p & PROT_EXEC) ? ((p & PROT_WRITE) ? 0x40 : (p & PROT_READ) ? 0x20 : 0x10) : (p & PROT_WRITE) ? 0x04 : (p & PROT_READ) ? 0x02 : 0x01; }
-/* protection of host memory (Titania itself, libraries), as PAGE_* */
-static DWORD host_prot(const void *a)
-{
-    tt_host_vma_info v;
-    int r = tt_host_vma((uintptr_t)a, false, &v);
-    if (r >= 0) return r ? prot_to_win(v.prot) : 0x04;
-    FILE *f = fopen("/proc/self/maps", "r");
-    if (!f) return 0x04;
-    char line[512], perms[8]; DWORD res = 0x04;
-    while (fgets(line, sizeof line, f)) {
-        unsigned long long lo, hi;
-        if (sscanf(line, "%llx-%llx %7s", &lo, &hi, perms) != 3) continue;
-        if ((uint64_t)(uintptr_t)a < lo || (uint64_t)(uintptr_t)a >= hi) continue;
-        res = prot_to_win((perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) | (perms[2] == 'x' ? PROT_EXEC : 0));
-        break;
-    }
-    fclose(f);
-    return res;
-}
+typedef struct {
+    void *BaseAddress, *AllocationBase; DWORD AllocationProtect;
+#ifdef __x86_64__
+    WORD PartitionId;   /* 64-bit only */
+#endif
+    SIZE_T RegionSize; DWORD State, Protect, Type;
+} MEMORY_BASIC_INFORMATION;
+static_assert(sizeof(MEMORY_BASIC_INFORMATION) == (TT_64 ? 48 : 28), "MEMORY_BASIC_INFORMATION");
+static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintptr_t stop_at);
+static void query_from_page(const void *addr, MEMORY_BASIC_INFORMATION *mbi);
+static void host_guard_scan(MEMORY_BASIC_INFORMATION *mbi);
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);
 /* VirtualProtect / NtProtectVirtualMemory core: returns exact Windows NTSTATUS (no TEB needed). */
 NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
@@ -1520,22 +1644,51 @@ NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
     mem_lock_enter();
     region_node *n = region_find(a);
     if (!n) {
-        /* host code: programs patch exported functions in place (crash reporters hook
-         * SetUnhandledExceptionFilter, overlays hook Present) and may ask for PAGE_READWRITE. The
-         * rest of the page is still Titania's code, so it stays executable. */
-        bool free_pool = vm_touches_pool((uintptr_t)a, (uintptr_t)a + (len ? len : 1));   /* no region there: free address space (reserved by the runtime) */
+        /* Host memory (guest stack/heap, not in regions[]): reject free pools, hidden runtime ranges,
+         * host ELFs/vDSO, uncommitted host PROT_NONE/MADV_GUARD_INSTALL guards, and ranges crossing
+         * into regions[]. */
+        uintptr_t lo_a = (uintptr_t)a, hi_a = lo_a + len;
+        bool free_pool = vm_touches_pool(lo_a, hi_a);
+        region_node *ub = region_upper_bound(lo_a);
+        bool crosses_reg = ub && (uintptr_t)ub->r.base < hi_a;
         mem_lock_leave();
-        if (free_pool) return (NTSTATUS)0xC0000018;   /* STATUS_CONFLICTING_ADDRESSES */
+        if (free_pool || crosses_reg || hidden_range_overlaps(lo_a, hi_a))
+            return (NTSTATUS)0xC0000018;   /* STATUS_CONFLICTING_ADDRESSES */
         if (!old) return (NTSTATUS)0xC0000005;        /* STATUS_ACCESS_VIOLATION */
-        DWORD cur = host_prot(a);
+        DWORD cur = 0x04;
+        uintptr_t walk = lo_a;
+        while (walk < hi_a) {
+            MEMORY_BASIC_INFORMATION mbi = {};
+            if (!query_maps((const void *)walk, &mbi, hi_a))
+                return (NTSTATUS)0xC0000018;   /* STATUS_CONFLICTING_ADDRESSES */
+            query_from_page((const void *)walk, &mbi);
+            if (mbi.State == MEM_FREE || !mbi.RegionSize)
+                return (NTSTATUS)0xC0000018;   /* STATUS_CONFLICTING_ADDRESSES: unmapped/hidden/ELF/vDSO */
+            if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE)
+                host_guard_scan(&mbi);
+            if (mbi.State == MEM_RESERVE) {
+                mem_lock_enter();
+                int k = hguard_find(walk);
+                uintptr_t next_w = k >= 0 ? hguard[k].hi : 0;
+                DWORD hg_prot = k >= 0 ? (hguard[k].prot | 0x100) : 0;
+                mem_lock_leave();
+                if (k < 0) return (NTSTATUS)0xC000002D;   /* STATUS_NOT_COMMITTED: host PROT_NONE / MADV_GUARD_INSTALL */
+                if (walk == lo_a) cur = hg_prot;
+                walk = next_w < hi_a ? next_w : hi_a;
+                continue;
+            }
+            if (walk == lo_a) cur = mbi.Protect;
+            uintptr_t step_end = walk + mbi.RegionSize;
+            walk = step_end < hi_a ? step_end : hi_a;
+        }
         /* PAGE_GUARD here (a heap block, a stack): the table of host guard pages, see host_guard. The table and the
          * pages change together under the lock (a guard fault on another thread reads both). */
         mem_lock_enter();
-        if (int k = hguard_find((uintptr_t)a); k >= 0) cur = hguard[k].prot | 0x100;
+        if (int k = hguard_find(lo_a); k >= 0) cur = hguard[k].prot | 0x100;
         DWORD np = prot & ~0x100u;
         if ((cur & 0xF0) && np != 0x01 /* PAGE_NOACCESS */ && !(np & 0xF0))
             np = (np & 0x0C) ? 0x40 : 0x20;   /* RW/WC -> RWX, R -> RX */
-        hguard_remove_locked((uintptr_t)a, (uintptr_t)a + len);   /* first: it may free the entry the new guard needs */
+        hguard_remove_locked(lo_a, hi_a);   /* first: it may free the entry the new guard needs */
         bool guard = (prot & 0x100) && len && nhguard < (int)(sizeof hguard / sizeof hguard[0]);   /* table full: without the guard, never a page lost for good */
         /* nothing mapped there (ENOMEM): Windows' answer for an address that is not allocated */
         if (mprotect(a, len, guard ? PROT_NONE : win_to_prot(np)) != 0) {
@@ -1546,8 +1699,8 @@ NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
             return (NTSTATUS)0xC000000D;
         }
         if (guard) {
-            hguard[nhguard++] = (host_guard){ (uintptr_t)a, (uintptr_t)a + len, np };
-            for (uintptr_t &p : hguard_lifted) if (p >= (uintptr_t)a && p < (uintptr_t)a + len) p = 0;
+            hguard[nhguard++] = (host_guard){ lo_a, hi_a, np };
+            for (uintptr_t &p : hguard_lifted) if (p >= lo_a && p < hi_a) p = 0;
             __atomic_store_n(&vm_guards, 1, __ATOMIC_RELAXED);
         }
         mem_lock_leave();
@@ -1589,7 +1742,7 @@ NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
     mem_lock_leave();
     return 0;
 }
-static DWORD protect_nt_to_win(NTSTATUS st)
+DWORD tt_protect_nt_to_win(NTSTATUS st)
 {
     switch ((uint32_t)st) {
     case 0: return 0;
@@ -1604,7 +1757,7 @@ static DWORD protect_nt_to_win(NTSTATUS st)
 /* VirtualProtect's work: 0 or the Win32 error (no TEB needed, as tt_virtual_alloc) */
 DWORD tt_virtual_protect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 {
-    return protect_nt_to_win(tt_virtual_protect_nt(addr, size, prot, old));
+    return tt_protect_nt_to_win(tt_virtual_protect_nt(addr, size, prot, old));
 }
 static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 {
@@ -1623,15 +1776,6 @@ static WINAPI BOOL tt_VirtualProtectEx(HANDLE p, void *a, SIZE_T s, DWORD pr, DW
     *o = (DWORD)old;
     return TRUE;
 }
-
-typedef struct {
-    void *BaseAddress, *AllocationBase; DWORD AllocationProtect;
-#ifdef __x86_64__
-    WORD PartitionId;   /* 64-bit only */
-#endif
-    SIZE_T RegionSize; DWORD State, Protect, Type;
-} MEMORY_BASIC_INFORMATION;
-static_assert(sizeof(MEMORY_BASIC_INFORMATION) == (TT_64 ? 48 : 28), "MEMORY_BASIC_INFORMATION");
 
 /* host memory [lo, hi) that is no file's image holds a: private, committed, with protection wp. A thread's stack is an
  * allocation of its own. The host's map merges it with whatever private memory lies next to it, and a program that
@@ -1677,6 +1821,7 @@ static inline bool is_kuser_ro(uintptr_t lo, uintptr_t hi)
  * with adjacent MEM_FREE holes coalesced up to stop_at (the next regions[] entry or user-space top). */
 static bool query_maps_parse(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintptr_t stop_at)
 {
+    elf_refresh();
     FILE *f = fopen("/proc/self/maps", "r");
     if (!f) return false;
     char line[512];
@@ -1687,7 +1832,7 @@ static bool query_maps_parse(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintp
     char perms[8];
     bool found = false;
     unsigned long long ser_ino = 0, ser_dev = 0;
-    uintptr_t ser_lo = 0, ser_hi = 0;
+    uintptr_t ser_lo = 0, ser_hi = 0, last_elf_hi = 0;
     bool ser_exec = false, ser_read = false, ser_elf = false, in_series = false;
     auto hole = [&](uintptr_t end) {
         if (!in_space) return;
@@ -1698,7 +1843,7 @@ static bool query_maps_parse(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintp
         found = true;
     };
     uintptr_t scan = page, hhi = 0;
-    while (hidden_range_at(scan, &hhi)) {
+    while (hidden_range_at(scan, &hhi) || elf_span_at(scan, &hhi)) {
         if (hhi >= limit || hhi <= scan) { fclose(f); hole(limit); return found; }
         scan = hhi;
     }
@@ -1718,14 +1863,17 @@ static bool query_maps_parse(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintp
             ser_elf = ser_read && peek_elf_magic(ser_lo);
         }
         ser_hi = hi; if (file && perms[2] == 'x') ser_exec = true;
+        if (file && ser_elf) last_elf_hi = hi;
         if (found) continue;
         if (lo >= limit) { hole(limit); break; }
+        bool is_elf_bss = !ino && perms[0] == 'r' && perms[1] == 'w' && perms[2] == '-' && perms[3] == 'p' &&
+                          (!path_at || line[path_at] == '\n' || line[path_at] == '\0') && lo == last_elf_hi;
         bool whole_hidden = is_vdso ||
                             (is_memfd && !is_kuser_ro(lo, hi)) ||
-                            (file && ser_elf);
+                            (file && ser_elf) || is_elf_bss;
         if (whole_hidden || hi <= scan) continue;
         uintptr_t vis_lo = lo > scan ? lo : scan;
-        while (vis_lo < hi && hidden_range_at(vis_lo, &hhi)) {
+        while (vis_lo < hi && (hidden_range_at(vis_lo, &hhi) || elf_span_at(vis_lo, &hhi))) {
             if (hhi >= limit || hhi <= vis_lo) { vis_lo = hi; break; }
             vis_lo = hhi;
         }
@@ -1734,10 +1882,11 @@ static bool query_maps_parse(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintp
             continue;
         }
         if (vis_lo > page) { hole(vis_lo); break; }
-        /* vis_lo == page: page lies in the visible portion of [lo, hi); clip any merged hidden ranges */
+        /* vis_lo == page: page lies in the visible portion of [lo, hi); clip any merged hidden/ELF ranges */
         int p = (perms[0] == 'r' ? PROT_READ : 0) | (perms[1] == 'w' ? PROT_WRITE : 0) | (perms[2] == 'x' ? PROT_EXEC : 0);
         if (hi > limit) hi = limit;
         hidden_clip_vma(page, &lo, &hi);
+        elf_clip_vma(page, &lo, &hi);
         host_private(a, lo, hi, prot_to_win(p), mbi);
         found = true; in_series = file;
         if (!file) break;
@@ -1757,8 +1906,9 @@ static bool query_maps_parse(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintp
 
 /* fall back to /proc/self/maps for memory we did not allocate (host libraries, stacks). Regions end with user
  * space (bug: a free range ran on to the next host mapping beyond it, and an address above the last mapping
- * was an error instead of free). Non-PE host Linux ELFs, vDSO/vvar, and Titania internal runtime pools are
- * hidden as MEM_FREE with adjacent holes coalesced up to stop_at (never swallowing regions[] entries). */
+ * was an error instead of free). Non-PE host Linux ELFs (including gap-separated PT_LOADs and anonymous .bss),
+ * vDSO/vvar, and Titania internal runtime pools are hidden as MEM_FREE with adjacent holes coalesced up to
+ * stop_at (never swallowing regions[] entries). */
 static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintptr_t stop_at)
 {
     uintptr_t page = (uintptr_t)a & ~(uintptr_t)0xFFF;
@@ -1777,7 +1927,7 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintptr_t s
     uint64_t elf_ino = 0, elf_dev = 0;
     for (;;) {
         uintptr_t hhi = 0;
-        if (hidden_range_at(scan, &hhi)) {
+        if (hidden_range_at(scan, &hhi) || elf_span_at(scan, &hhi)) {
             if (hhi >= limit || hhi <= scan) return free_range(limit);
             scan = hhi;
             continue;
@@ -1794,10 +1944,23 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintptr_t s
         bool exec = (v.prot & PROT_EXEC) != 0;
         bool slo_read = (v.prot & PROT_READ) != 0;
         bool is_pe = false;
+        if (!hidden && elf_span_at(v.lo, &hhi)) {
+            if (hhi >= limit || hhi <= v.lo) return free_range(limit);
+            scan = hhi;
+            continue;
+        }
         if (!hidden && v.file) {
             if (elf_ino && v.ino == elf_ino && v.dev == elf_dev) {
                 hidden = true;
             } else {
+                if (!non_elf_cached(v.dev, v.ino)) {
+                    elf_refresh();
+                    if (elf_span_at(v.lo, &hhi)) {
+                        if (hhi >= limit || hhi <= v.lo) return free_range(limit);
+                        scan = hhi;
+                        continue;
+                    }
+                }
                 tt_host_vma_info w;
                 while (slo && tt_host_vma(slo - 1, false, &w) > 0 && w.file && w.ino == v.ino && w.dev == v.dev && w.hi == slo) {
                     slo = w.lo; exec |= (w.prot & PROT_EXEC) != 0; slo_read = (w.prot & PROT_READ) != 0;
@@ -1806,6 +1969,7 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintptr_t s
                     hidden = true;
                     elf_ino = v.ino; elf_dev = v.dev;
                 } else {
+                    non_elf_remember(v.dev, v.ino);
                     uint16_t mz = 0;
                     is_pe = slo_read && tt_peek_u16((const void *)slo, &mz) && mz == 0x5A4D;
                     if (is_pe && !exec) {
@@ -1816,6 +1980,17 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintptr_t s
                     }
                 }
             }
+        } else if (!hidden && !v.ino && (v.prot == (PROT_READ | PROT_WRITE) || v.prot == PROT_NONE) && v.lo > 0) {
+            /* Possible anonymous .bss or inter-segment PROT_NONE gap of a newly dlopen()'d host ELF */
+            tt_host_vma_info prev;
+            if (tt_host_vma(v.lo - 1, false, &prev) > 0 && prev.hi == v.lo && prev.file && !non_elf_cached(prev.dev, prev.ino)) {
+                elf_refresh();
+                if (elf_span_at(v.lo, &hhi)) {
+                    if (hhi >= limit || hhi <= v.lo) return free_range(limit);
+                    scan = hhi;
+                    continue;
+                }
+            }
         }
         if (hidden) {
             if (v.hi >= limit || v.hi <= scan) return free_range(limit);
@@ -1823,7 +1998,7 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintptr_t s
             continue;
         }
         if (scan < v.lo) {
-            if (hidden_range_at(v.lo, &hhi)) {
+            if (hidden_range_at(v.lo, &hhi) || elf_span_at(v.lo, &hhi)) {
                 if (hhi >= limit || hhi <= v.lo) return free_range(limit);
                 scan = hhi;
                 continue;
@@ -1833,6 +2008,7 @@ static bool query_maps(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintptr_t s
         if (page < scan) return free_range(scan);
         uintptr_t lo = v.lo, hi = v.hi > limit ? limit : v.hi;
         hidden_clip_vma(page, &lo, &hi);
+        elf_clip_vma(page, &lo, &hi);
         host_private(a, lo, hi, prot_to_win(v.prot), mbi);
         if (v.file) {
             if (is_pe && exec) { mbi->Type = MEM_IMAGE; mbi->AllocationBase = (void *)slo; mbi->AllocationProtect = 0x80; }
@@ -2321,13 +2497,17 @@ void tt_address_space_init(const char *exe, char **argv)
     const uintptr_t kuser = 0x7FFE0000, top = tt_max_app_address() + 1;
     /* a pool is whole 64 KiB units; what is cut off at its ends is reserved too (bug while writing this: the
      * kernel put the PEB into such a sliver, above 8 TB) */
-    static uintptr_t resv[4096][2]; static int nresv;   /* every reservation made, to take them back (below) */
+    static struct { uintptr_t a, e; bool pool, in_pool; } resv[4096]; static int nresv;   /* every reservation made, to take them back (below) */
     auto reserve = [](uintptr_t a, uintptr_t e, bool pool) {
         if (e <= a || nresv == (int)(sizeof resv / sizeof resv[0])) return false;
         if (mmap((void *)a, e - a, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) != (void *)a) return false;
-        resv[nresv][0] = a; resv[nresv++][1] = e;
         uintptr_t pa = up64k(a), pe = e & ~(uintptr_t)0xFFFF;
-        if (pool && pa < pe && vm_npool < (int)(sizeof vm_pool / sizeof vm_pool[0])) vm_pool[vm_npool++] = (vm_range){ pa, pe };
+        bool in_pool = false;
+        if (pool && pa < pe && vm_npool < (int)(sizeof vm_pool / sizeof vm_pool[0])) {
+            vm_pool[vm_npool++] = (vm_range){ pa, pe };
+            in_pool = true;
+        }
+        resv[nresv++] = { a, e, pool, in_pool };
         return true;
     };
     /* a free range, cut at the layout's borders: pool | KUSER_SHARED_DATA | pool | host | pool | beyond user space */
@@ -2366,7 +2546,7 @@ void tt_address_space_init(const char *exe, char **argv)
         bool ok = probe != MAP_FAILED && (uintptr_t)probe >= VM_HOST_LO && (uintptr_t)probe + probe_size <= VM_HOST_HI;
         if (probe != MAP_FAILED) munmap(probe, probe_size);
         if (!ok) {
-            for (int i = 0; i < nresv; i++) munmap((void *)resv[i][0], resv[i][1] - resv[i][0]);
+            for (int i = 0; i < nresv; i++) munmap((void *)resv[i].a, resv[i].e - resv[i].a);
             nresv = 0; vm_npool = 0; tt_kuser_reserved = false;
             tt_log("vm: the kernel does not place mappings in [6 TB, 8 TB) here (%s): legacy address-space layout\n",
                    probe == MAP_FAILED ? "no room for a mapping without an address" : "a mapping without an address landed elsewhere");
@@ -2374,6 +2554,19 @@ void tt_address_space_init(const char *exe, char **argv)
         }
     }
     if (!vm_npool) return;
+    /* Hide unaligned <64 KiB PROT_NONE pool-rounding slivers so they report as MEM_FREE and coalesce
+     * with adjacent vm_pool[] / hidden host ELF spans rather than leaking as MEM_RESERVE. */
+    for (int i = 0; i < nresv; i++) {
+        if (!resv[i].pool) continue;
+        uintptr_t a = resv[i].a, e = resv[i].e;
+        if (resv[i].in_pool) {
+            uintptr_t pa = up64k(a), pe = e & ~(uintptr_t)0xFFFF;
+            if (a < pa) tt_vm_hide_range((void *)a, pa - a);
+            if (pe < e) tt_vm_hide_range((void *)pe, e - pe);
+        } else {
+            tt_vm_hide_range((void *)a, e - a);
+        }
+    }
     vm_capfree = vm_npool + 256;
     vm_free = (vm_range *)malloc(sizeof(vm_range) * vm_capfree);
     if (!vm_free) { vm_npool = 0; return; }
@@ -2424,7 +2617,6 @@ void tt_address_space_init(const char *exe, char **argv)
 }
 #else
 static uintptr_t user_limit = 0x7FFEFFFFu;
-static uintptr_t beyond[128][2]; static int nbeyond;   /* what tt_address_space_init reserved: no memory, to the program */
 uintptr_t tt_max_app_address(void) { return user_limit; }
 /* The legacy mmap layout (ulimit -s unlimited, personality ADDR_COMPAT_LAYOUT, vm.legacy_va_layout): the
  * kernel places mappings bottom-up from a third of the address space and never looks below it, so a third of
@@ -2526,9 +2718,7 @@ void tt_address_space_init(const char *exe, char **argv)
     buf[n] = 0;
     uintptr_t cur = user_limit + 1;
     auto reserve = [](uintptr_t a, uintptr_t e) {
-        if (e <= a || mmap((void *)a, e - a, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) != (void *)a) return false;
-        if (nbeyond < (int)(sizeof beyond / sizeof beyond[0])) { beyond[nbeyond][0] = a; beyond[nbeyond][1] = e; nbeyond++; }
-        return true;
+        return e > a && mmap((void *)a, e - a, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) == (void *)a;
     };
     for (char *l = buf, *nl; (nl = strchr(l, '\n')); l = nl + 1) {
         *nl = 0;
@@ -2545,13 +2735,10 @@ void tt_address_space_init(const char *exe, char **argv)
     for (uintptr_t top : { 0xFFFFF000u, 0xFFFFE000u, 0xFFFFD000u, 0xFFFF0000u, 0xC0000000u })
         if (cur < top && reserve(cur, top)) break;
 }
-/* an address above the user limit that holds nothing the program can have: free, or reserved above. (Host
- * libraries ld.so mapped up there before main stay visible: programs query the functions they import.) */
+/* Any address above user_limit (2 GiB for non-LAA, 4 GiB for LAA) is beyond Windows user space. */
 static bool beyond_user_space(const void *a)
 {
-    if ((uintptr_t)a <= user_limit) return false;
-    for (int i = 0; i < nbeyond; i++) if ((uintptr_t)a >= beyond[i][0] && (uintptr_t)a < beyond[i][1]) return true;
-    return false;
+    return (uintptr_t)a > user_limit;
 }
 #endif
 

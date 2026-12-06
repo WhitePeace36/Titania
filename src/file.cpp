@@ -852,7 +852,7 @@ static inline bool file_pseudo_handle(HANDLE h)
     LONG_PTR v = (LONG_PTR)h;
     return v == -1 || v == -2 || v == -4 || v == -5 || v == -6;
 }
-static NTSTATUS nt_file_validate(HANDLE h, HANDLE ev, bool write, tt::Ref &fobj, tt::Ref &eobj)
+static NTSTATUS nt_file_validate_handle(HANDLE h, bool write, tt::Ref &fobj)
 {
     if (file_pseudo_handle(h)) return (NTSTATUS)0xC0000024;   /* STATUS_OBJECT_TYPE_MISMATCH */
     fobj = tt::handle(h, 0);
@@ -860,12 +860,15 @@ static NTSTATUS nt_file_validate(HANDLE h, HANDLE ev, bool write, tt::Ref &fobj,
     bool ok_type = fobj->type == TT_OBJ_FILE || fobj->type == TT_OBJ_SOCKET ||
                    (write && fobj->type == TT_OBJ_CUSTOM && fobj->u.custom.kind == 0x43534231 /* CSB_KIND */);
     if (!ok_type) return (NTSTATUS)0xC0000024;               /* STATUS_OBJECT_TYPE_MISMATCH */
-    if (ev) {
-        if (file_pseudo_handle(ev)) return (NTSTATUS)0xC0000024;
-        eobj = tt::handle(ev, 0);
-        if (!eobj) return (NTSTATUS)0xC0000008;
-        if (eobj->type != TT_OBJ_EVENT) return (NTSTATUS)0xC0000024;
-    }
+    return STATUS_SUCCESS;
+}
+static NTSTATUS nt_file_validate_event(HANDLE ev, tt::Ref &eobj)
+{
+    if (!ev) return STATUS_SUCCESS;
+    if (file_pseudo_handle(ev)) return (NTSTATUS)0xC0000024;
+    eobj = tt::handle(ev, 0);
+    if (!eobj) return (NTSTATUS)0xC0000008;
+    if (eobj->type != TT_OBJ_EVENT) return (NTSTATUS)0xC0000024;
     return STATUS_SUCCESS;
 }
 /* the transfer's OVERLAPPED lives in NtReadFile/NtWriteFile's frame: its hEvent's low bit keeps it off the handle's
@@ -906,6 +909,8 @@ static WINAPI NTSTATUS tt_NtWriteFile(HANDLE h, HANDLE ev, void *apc, void *apc_
                                       ULONG len, LONGLONG *off, ULONG *key)
 {
     (void)apc; (void)apc_ctx;
+    tt::Ref fobj, eobj;
+    if (NTSTATUS vst = nt_file_validate_handle(h, true, fobj)) return vst;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(io, sizeof *io, &pst)) return pst;
     int64_t off_val = 0;
@@ -917,8 +922,7 @@ static WINAPI NTSTATUS tt_NtWriteFile(HANDLE h, HANDLE ev, void *apc, void *apc_
         memcpy(&key_val, key, sizeof key_val);
     }
     if (len && !file_probe_read_range(buf, len, &pst)) return pst;
-    tt::Ref fobj, eobj;
-    if (NTSTATUS vst = nt_file_validate(h, ev, true, fobj, eobj)) return vst;
+    if (NTSTATUS est = nt_file_validate_event(ev, eobj)) return est;
     OVERLAPPED ov; DWORD done = 0;
     NTSTATUS zs;
     if (!len && nt_comm_zero(fobj.get(), io, eobj.get(), has_off, off_val, true, &zs)) return zs;
@@ -937,6 +941,8 @@ static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_c
                                      ULONG len, LONGLONG *off, ULONG *key)
 {
     (void)apc; (void)apc_ctx;
+    tt::Ref fobj, eobj;
+    if (NTSTATUS vst = nt_file_validate_handle(h, false, fobj)) return vst;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(io, sizeof *io, &pst)) return pst;
     int64_t off_val = 0;
@@ -948,8 +954,7 @@ static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_c
         memcpy(&key_val, key, sizeof key_val);
     }
     if (len && !tt_probe_write_range(buf, len, &pst)) return pst;
-    tt::Ref fobj, eobj;
-    if (NTSTATUS vst = nt_file_validate(h, ev, false, fobj, eobj)) return vst;
+    if (NTSTATUS est = nt_file_validate_event(ev, eobj)) return est;
     OVERLAPPED ov; DWORD done = 0;
     NTSTATUS zs;
     if (!len && nt_comm_zero(fobj.get(), io, eobj.get(), has_off, off_val, false, &zs)) return zs;

@@ -991,6 +991,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         if (write(2, msg, (size_t)(p - msg)) < 0) { /* nothing to do */ }
         extern void tt_relay_dump(int n);
         tt_relay_dump(120);
+        if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, 0xC0000409u);
         _exit((int)0xC0000409);
     }
     if (vm == 0 && sig == SIGSEGV && si->si_code == SEGV_ACCERR && fiber_guard_open32(tt_current(), fault_addr)) {

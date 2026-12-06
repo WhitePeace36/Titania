@@ -1792,11 +1792,16 @@ NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
         ULONG_PTR key = 0; HANDLE ph = NULL;
         memcpy(&key, info, sizeof key);
         memcpy(&ph, (const BYTE *)info + sizeof(void *), sizeof ph);
-        tt_object *p = tt_handle_get(ph, TT_OBJ_IOCP);
-        if (!p) return J_INVALID_PARAMETER;
+        if (!ph) return J_INVALID_HANDLE;
+        if (is_pseudo_handle(ph)) return J_OBJECT_TYPE_MISMATCH;
+        tt::Ref pr = tt::handle(ph, 0);
+        if (!pr) return J_INVALID_HANDLE;
+        if (pr->type != TT_OBJ_IOCP) return J_OBJECT_TYPE_MISMATCH;
+        DWORD rights = tt_handle_access(ph);
+        if (rights && !(rights & 0x2 /* IO_COMPLETION_MODIFY_STATE */)) return J_ACCESS_DENIED;
         tt::ScopedLock l(job_lock);
         if (j->port) tt_object_release(j->port);
-        j->port = p; j->key = key;
+        j->port = pr.release(); j->key = key;
         return J_SUCCESS;
     }
     case 2: case 9: {   /* basic / extended limits: the flags are kept (KILL_ON_JOB_CLOSE acts) */

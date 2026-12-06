@@ -37,15 +37,25 @@ static datafile *datafiles;
 static pthread_mutex_t datafile_lock = PTHREAD_MUTEX_INITIALIZER;
 static HMODULE load_datafile(LPCSTR name, DWORD flags)
 {
-    {
+    bool bare = !strchr(name, '\\') && !strchr(name, '/');
+    if (bare) {
         tt::ScopedLock l(tt_loader_lock);   /* refcount changes are made under the loader lock */
-        /* a full path: that file, by its real path, never another file of the same name (review 138 L) */
-        if (!strchr(name, '\\') && !strchr(name, '/')) {
-            tt_module *loaded = tt::find_module_by_name_locked(name);
-            if (loaded && !loaded->builtin) { loaded->refcount++; return loaded->base; }   /* already mapped as an image */
-        }
+        tt_module *loaded = tt::find_module_by_name_locked(name);
+        if (loaded && !loaded->builtin) { loaded->refcount++; return loaded->base; }   /* already mapped as an image */
     }
     char *path = tt_win_to_unix(name);
+    if (bare && (!path || access(path, R_OK) != 0)) {
+        char found[4096];
+        DWORD prev_flags = load_flags;
+        load_flags = flags & 0x1f00u;
+        bool ok = search_dll(name, found, sizeof found, (flags & 0x800u /* LOAD_LIBRARY_SEARCH_SYSTEM32 */) != 0);
+        if (!ok && !strchr(name, '.')) {
+            std::string with_ext = std::string(name) + ".dll";
+            ok = search_dll(with_ext.c_str(), found, sizeof found, (flags & 0x800u) != 0);
+        }
+        load_flags = prev_flags;
+        if (ok) { free(path); path = strdup(found); }
+    }
     if (!path) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
     if (char *rp = realpath(path, NULL)) {
         tt::ScopedLock l(tt_loader_lock);
@@ -62,7 +72,7 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
     if (file == MAP_FAILED) { tt_set_last_error(ERROR_BAD_EXE_FORMAT); return NULL; }
     HMODULE r = NULL;
     DWORD pe = *(DWORD *)(file + 0x3C);
-    if (file[0] == 'M' && file[1] == 'Z' && (size_t)pe + 0x200 <= (size_t)st.st_size && !memcmp(file + pe, "PE\0\0", 4)) {
+    if (file[0] == 'M' && file[1] == 'Z' && (size_t)pe <= (size_t)st.st_size && (size_t)st.st_size - (size_t)pe >= 0x200 && !memcmp(file + pe, "PE\0\0", 4)) {
         IMAGE_FILE_HEADER *fh = (IMAGE_FILE_HEADER *)(file + pe + 4);
         uint8_t *opt = (uint8_t *)(fh + 1);
         bool pe64 = *(WORD *)opt == 0x20B;
@@ -299,15 +309,20 @@ static void *module_base_by_path(const char *name)
     free(rp);
     return b;
 }
+static bool is_known_core_dll(const char *lname)
+{
+    return !strcmp(lname, "ntdll") || !strcmp(lname, "kernel32") || !strcmp(lname, "kernelbase") ||
+           !strcmp(lname, "msvcrt") || !strcmp(lname, "advapi32");
+}
 static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name)
 {
     if (!name) return tt_main_module->base;
-    /* Windows 10/11 API-Set redirection: resolve api-ms-win-* / ext-ms-win-* to the real host DLL
-     * so callers and manual PE EAT walkers receive the host module's HMODULE (with a populated EAT). */
+    /* Windows 10/11 API-Set redirection: resolve api-ms-win-* / ext-ms-win-* / api-ms-onecore-* / ext-ms-onecore-*
+     * to the real host DLL so callers and manual PE EAT walkers receive the host module's HMODULE. */
     char apiset_lname[128];
     base_name_lower(name, apiset_lname, sizeof apiset_lname, true);
     bool by_path = strchr(name, '\\') || strchr(name, '/');
-    if (!strncmp(apiset_lname, "api-ms-", 7) || !strncmp(apiset_lname, "ext-ms-", 7)) {
+    if (is_apiset_name(apiset_lname)) {
         const char *host_dll = apiset_resolve_host_dll(apiset_lname);
         if (!host_dll) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return NULL; }
         name = host_dll;
@@ -317,13 +332,11 @@ static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name)
     char bname[64];
     base_name_lower(name, bname, sizeof bname, false);   /* the caller's string is read outside the section */
     h = (HMODULE)(by_path ? module_base_by_path(name) : module_base_by_name(bname));
-    if (!h) {
-        /* Pure builtin core DLLs (kernel32 group) count as always present (like Windows' known DLLs);
-         * never auto-load fallback builtins (e.g. ucrtbase.dll) from disk inside GetModuleHandle,
-         * which would map a native DLL without running tt_process_attach_module(). */
+    if (!h && !by_path) {
+        /* Only core KnownDLLs auto-load on bare GetModuleHandle; never auto-load unrelated satellites
+         * (amsi, apphelp, softpub, wintrust, etc.) or fallback builtins (ucrtbase) from disk. */
         char lname[64]; base_name_lower(name, lname, sizeof lname, true);
-        const char *g = builtin_group(lname);
-        tt_module *m = g && !strcmp(g, "kernel32") && is_builtin_only(lname)
+        tt_module *m = is_known_core_dll(lname) && is_builtin_only(lname)
                            ? tt_load_library(name, NULL) : NULL;
         if (m) h = (HMODULE)m->base;   /* builtin modules are never freed */
     }

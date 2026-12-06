@@ -1654,6 +1654,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
             crash_write_line(fd >= 0 ? fd : 2, loc_buf, lp);
             tt_relay_dump(120);
         }
+        if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, 0xC0000409u);
         _exit((int)0xC0000409);
     }
     if (vm == 0 && sig == SIGSEGV && si->si_code == SEGV_ACCERR && fiber_guard_open(tt_current(), fault_addr)) {

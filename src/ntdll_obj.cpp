@@ -1076,14 +1076,14 @@ static WINAPI NTSTATUS tt_NtQueryDirectoryObject(HANDLE dir_handle, void *buffer
                                                  BOOLEAN single_entry, BOOLEAN restart_scan,
                                                  ULONG *context, ULONG *ret_length)
 {
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(context, sizeof(ULONG), &pst)) return pst;
-    if (ret_length && !tt_probe_write_range(ret_length, sizeof(ULONG), &pst)) return pst;
-    if (length && !tt_probe_write_range(buffer, length, &pst)) return pst;
     tt::Ref r;
     if (NTSTATUS hst = typed(dir_handle, TT_OBJ_CUSTOM, r)) return hst;
     if (r->u.custom.kind != DIR_KIND) return ST_OBJECT_TYPE_MISMATCH;
     if (!(tt_handle_access(dir_handle) & DIRECTORY_QUERY)) return ST_ACCESS_DENIED;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(context, sizeof(ULONG), &pst)) return pst;
+    if (ret_length && !tt_probe_write_range(ret_length, sizeof(ULONG), &pst)) return pst;
+    if (length && !tt_probe_write_range(buffer, length, &pst)) return pst;
 
     ULONG ctx_in = 0;
     memcpy(&ctx_in, context, sizeof ctx_in);
@@ -1206,13 +1206,13 @@ static WINAPI NTSTATUS tt_NtOpenSymbolicLinkObject(HANDLE *out, ACCESS_MASK acce
 
 static WINAPI NTSTATUS tt_NtQuerySymbolicLinkObject(HANDLE link_handle, UNICODE_STRING *link_target, ULONG *ret_length)
 {
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(link_target, sizeof(UNICODE_STRING), &pst)) return pst;
-    if (ret_length && !tt_probe_write_range(ret_length, sizeof(ULONG), &pst)) return pst;
     tt::Ref r;
     if (NTSTATUS hst = typed(link_handle, TT_OBJ_CUSTOM, r)) return hst;
     if (r->u.custom.kind != SYMLINK_KIND) return ST_OBJECT_TYPE_MISMATCH;
     if (!(tt_handle_access(link_handle) & SYMBOLIC_LINK_QUERY)) return ST_ACCESS_DENIED;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(link_target, sizeof(UNICODE_STRING), &pst)) return pst;
+    if (ret_length && !tt_probe_write_range(ret_length, sizeof(ULONG), &pst)) return pst;
 
     const std::u16string &target = ((const symlink_obj *)r->u.custom.data)->target;
     ULONG target_bytes = (ULONG)(target.size() * 2);
@@ -1298,12 +1298,12 @@ static WINAPI NTSTATUS tt_NtOpenEvent(HANDLE *out, ACCESS_MASK access, const OA 
 }
 static NTSTATUS event_op(HANDLE h, int op, LONG *prev)
 {
-    NTSTATUS pst = 0;
-    if (prev && !tt_probe_write_range(prev, sizeof(LONG), &pst)) return pst;
     tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_EVENT, r);
     if (st) return st;
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x2 /* EVENT_MODIFY_STATE */)) return ST_ACCESS_DENIED;
+    NTSTATUS pst = 0;
+    if (prev && !tt_probe_write_range(prev, sizeof(LONG), &pst)) return pst;
     LONG was = tt_event_op_prev(r.get(), op) ? 1 : 0;
     if (prev) memcpy(prev, &was, sizeof was);
     return ST_SUCCESS;
@@ -1318,13 +1318,13 @@ static WINAPI NTSTATUS tt_NtQueryEvent(HANDLE h, int cls, void *buf, ULONG len, 
 {
     if (cls != 0) return ST_INVALID_INFO_CLASS;
     if (len != 8) return ST_INFO_LENGTH_MISMATCH;
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(buf, 8, &pst)) return pst;
-    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
     tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_EVENT, r);
     if (st) return st;
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x1 /* EVENT_QUERY_STATE */)) return ST_ACCESS_DENIED;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(buf, 8, &pst)) return pst;
+    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
     tt_obj_lock(r.get()); tt_shobj_lock(r.get());
     LONG out[2] = { tt_evs(r)->manual ? 0 : 1, (LONG)tt_evs(r)->signaled };
     tt_shobj_unlock(r.get()); tt_obj_unlock(r.get());
@@ -1383,11 +1383,11 @@ static void mutant_state(tt_object *o, LONG *count, bool *mine, bool *abandoned)
 }
 static WINAPI NTSTATUS tt_NtReleaseMutant(HANDLE h, LONG *prev)
 {
-    NTSTATUS pst = 0;
-    if (prev && !tt_probe_write_range(prev, sizeof(LONG), &pst)) return pst;
     KeepLastError keep;
     tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_MUTEX, r);
     if (st) return st;
+    NTSTATUS pst = 0;
+    if (prev && !tt_probe_write_range(prev, sizeof(LONG), &pst)) return pst;
     LONG count = 0;
     if (prev) {
         bool mine, ab;
@@ -1403,13 +1403,13 @@ static WINAPI NTSTATUS tt_NtQueryMutant(HANDLE h, int cls, void *buf, ULONG len,
 {
     if (cls != 0) return ST_INVALID_INFO_CLASS;
     if (len != 8) return ST_INFO_LENGTH_MISMATCH;
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(buf, 8, &pst)) return pst;
-    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
     tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_MUTEX, r);
     if (st) return st;
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x1 /* MUTANT_QUERY_STATE */)) return ST_ACCESS_DENIED;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(buf, 8, &pst)) return pst;
+    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
     LONG count; bool mine, ab;
     mutant_state(r.get(), &count, &mine, &ab);
     struct { LONG CurrentCount; BOOLEAN OwnedByCaller, AbandonedState; BYTE pad[2]; } mi = { count, (BOOLEAN)mine, (BOOLEAN)ab, { 0, 0 } };
@@ -1459,14 +1459,14 @@ static WINAPI NTSTATUS tt_NtOpenSemaphore(HANDLE *out, ACCESS_MASK access, const
 }
 static WINAPI NTSTATUS tt_NtReleaseSemaphore(HANDLE h, LONG n, LONG *prev)
 {
-    NTSTATUS pst = 0;
-    if (prev && !tt_probe_write_range(prev, sizeof(LONG), &pst)) return pst;
     KeepLastError keep;
     tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_SEMAPHORE, r);
     if (st) return st;
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x2 /* SEMAPHORE_MODIFY_STATE */)) return ST_ACCESS_DENIED;
     if (n <= 0) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (prev && !tt_probe_write_range(prev, sizeof(LONG), &pst)) return pst;
     API(rs, "kernel32", ReleaseSemaphore, BOOL (WINAPI *ReleaseSemaphore_t)(HANDLE, LONG, LONG *));
     LONG p = 0;
     if (!rs(h, n, prev ? &p : NULL))
@@ -1478,13 +1478,13 @@ static WINAPI NTSTATUS tt_NtQuerySemaphore(HANDLE h, int cls, void *buf, ULONG l
 {
     if (cls != 0) return ST_INVALID_INFO_CLASS;
     if (len != 8) return ST_INFO_LENGTH_MISMATCH;
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(buf, 8, &pst)) return pst;
-    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
     tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_SEMAPHORE, r);
     if (st) return st;
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x1 /* SEMAPHORE_QUERY_STATE */)) return ST_ACCESS_DENIED;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(buf, 8, &pst)) return pst;
+    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
     tt_obj_lock(r.get()); tt_shobj_lock(r.get());
     LONG out[2] = { tt_sms(r)->count, tt_sms(r)->max };
     tt_shobj_unlock(r.get()); tt_obj_unlock(r.get());

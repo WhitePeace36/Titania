@@ -1252,7 +1252,8 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
 void *tt_virtual_alloc_placed(SIZE_T size, DWORD type, DWORD prot, uintptr_t lo, uintptr_t hi, size_t align);
 DWORD tt_virtual_protect(void *addr, SIZE_T size, DWORD prot, DWORD *old);
 NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old);
-NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type);
+DWORD tt_protect_nt_to_win(NTSTATUS st);
+NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base = nullptr, SIZE_T *out_size = nullptr);
 SIZE_T tt_virtual_query(const void *addr, void *mbi, SIZE_T len, DWORD *err);
 void tt_vm_hide_range(const void *base, size_t size);
 HANDLE tt_thread_create_internal(SIZE_T stack, DWORD (WINAPI *start)(void *), void *arg, DWORD flags, DWORD *tid, DWORD *err);
@@ -1275,7 +1276,7 @@ const uint64_t *tt_hbroker_vm_gen(pid_t pid);
 extern __thread bool tt_hb_vm_noanswer;   /* the last tt_hbroker_vm got no answer from the process (gone, not Titania, stopped) */
 /* op in process pid: 0 or the Win32 error. hi: ALLOC's highest address (0: any; a 32-bit caller gets memory below
  * 4 GiB); out: ALLOC's address, PROTECT's old protection, HCOUNT's count */
-DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type, DWORD prot, uint64_t hi, uint64_t *out, struct tt_vm_mbi *mbi);
+DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type, DWORD prot, uint64_t hi, uint64_t *out, struct tt_vm_mbi *mbi, NTSTATUS *ntst_out = nullptr, uint64_t *out_size = nullptr);
 /* the process a memory call names (kernel32.cpp): 0 and *pid (0: this process), or the Win32 error (not a process
  * handle, `need` not granted) */
 DWORD tt_vm_target(HANDLE process, DWORD need, pid_t *pid);

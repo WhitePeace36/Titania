@@ -514,29 +514,43 @@ static WINAPI NTSTATUS tt_LdrGetDllHandle(const WCHAR *path, ULONG *flags, const
 {
     (void)path; (void)flags;
     if (!name || !out) return ST_INVALID_PARAMETER;
+    DWORD saved = tt_get_last_error();
     std::u16string n = from_us(name);
     HMODULE m = k32<HMODULE (WINAPI *)(const WCHAR *)>("GetModuleHandleW")((const WCHAR *)n.c_str());
+    tt_set_last_error(saved);
     *out = m;
     return m ? ST_SUCCESS : ST_DLL_NOT_FOUND;
 }
 static WINAPI NTSTATUS tt_LdrGetDllHandleEx(ULONG flags, const WCHAR *path, ULONG *chars, const UNICODE_STRING *name, HMODULE *out)
 {
-    (void)chars;
-    if (flags & ~0x3u) return ST_INVALID_PARAMETER;                /* LDR_GET_DLL_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT | _PIN */
-    NTSTATUS st = tt_LdrGetDllHandle(path, nullptr, name, out);
-    if (st == ST_SUCCESS && (flags & 2))                          /* PIN: keep it loaded for good */
-        k32<BOOL (WINAPI *)(DWORD, const WCHAR *, HMODULE *)>("GetModuleHandleExW")(1 /* PIN */, (const WCHAR *)from_us(name).c_str(), out);
-    return st;
+    (void)path; (void)chars;
+    /* LDR_GET_DLL_HANDLE_EX_UNCHANGED_REFCOUNT (0x1) and _PIN (0x2) are mutually exclusive;
+     * flags == 0 MUST atomically increment refcount (paired with LdrUnloadDll). */
+    if ((flags & ~0x3u) || flags == 0x3u || !name || !out) return ST_INVALID_PARAMETER;
+    DWORD saved = tt_get_last_error();
+    std::u16string n = from_us(name);
+    /* GetModuleHandleExW swaps the bit positions: PIN=0x1, UNCHANGED_REFCOUNT=0x2. */
+    DWORD gmh_flags = ((flags & 2u) ? 1u : 0u) | ((flags & 1u) ? 2u : 0u);
+    HMODULE h = nullptr;
+    BOOL ok = k32<BOOL (WINAPI *)(DWORD, const WCHAR *, HMODULE *)>("GetModuleHandleExW")(gmh_flags, (const WCHAR *)n.c_str(), &h);
+    tt_set_last_error(saved);
+    *out = ok ? h : nullptr;
+    return ok ? ST_SUCCESS : ST_DLL_NOT_FOUND;
 }
 static WINAPI NTSTATUS tt_LdrLoadDll(const WCHAR *path, ULONG *flags, const UNICODE_STRING *name, HMODULE *out)
 {
-    (void)path; (void)flags;
+    (void)path;
     if (!name || !out) return ST_INVALID_PARAMETER;
+    DWORD saved = tt_get_last_error();
     std::u16string n = from_us(name);
-    HMODULE m = k32<HMODULE (WINAPI *)(const WCHAR *)>("LoadLibraryW")((const WCHAR *)n.c_str());
+    ULONG f = flags ? (*flags & 0x63u) : 0u;   /* DONT_RESOLVE_DLL_REFERENCES | AS_DATAFILE(_EXCLUSIVE) | AS_IMAGE_RESOURCE */
+    HMODULE m = f ? k32<HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD)>("LoadLibraryExW")((const WCHAR *)n.c_str(), nullptr, f)
+                  : k32<HMODULE (WINAPI *)(const WCHAR *)>("LoadLibraryW")((const WCHAR *)n.c_str());
+    DWORD e = m ? 0 : tt_get_last_error();
+    tt_set_last_error(saved);
     *out = m;
     if (m) return ST_SUCCESS;
-    DWORD e = tt_get_last_error();
+    if (e == 1114 /* ERROR_DLL_INIT_FAILED */) return (NTSTATUS)0xC0000142;   /* STATUS_DLL_INIT_FAILED */
     return e == 193 /* ERROR_BAD_EXE_FORMAT */ ? ST_INVALID_IMAGE_FORMAT : ST_DLL_NOT_FOUND;
 }
 static WINAPI NTSTATUS tt_LdrGetProcedureAddress(HMODULE m, const ANSI_STRING_ *name, ULONG ord, void **out)
@@ -544,6 +558,7 @@ static WINAPI NTSTATUS tt_LdrGetProcedureAddress(HMODULE m, const ANSI_STRING_ *
     if (!out) return ST_INVALID_PARAMETER;
     *out = nullptr;
     if (!m) return ST_DLL_NOT_FOUND;
+    DWORD saved = tt_get_last_error();
     auto gpa = k32<void *(WINAPI *)(HMODULE, const char *)>("GetProcAddress");
     if (name && name->Buffer) {
         std::string n(name->Buffer, name->Length);
@@ -552,20 +567,33 @@ static WINAPI NTSTATUS tt_LdrGetProcedureAddress(HMODULE m, const ANSI_STRING_ *
         extern bool tt_is_wine_name(const char *n);
         extern bool tt_wine_name_allowed(const void *caller);
         if (tt_is_wine_name(n.c_str()) && !tt_wine_name_allowed(__builtin_return_address(0))) {
-            if (tt::with_module_by_addr(m, [](tt_module *tm) { return tm && tm->builtin; }))
+            if (tt::with_module_by_addr(m, [](tt_module *tm) { return tm && tm->builtin; })) {
+                tt_set_last_error(saved);
                 return ST_PROCEDURE_NOT_FOUND;
+            }
         }
         *out = gpa(m, n.c_str());
+        tt_set_last_error(saved);
         return *out ? ST_SUCCESS : ST_PROCEDURE_NOT_FOUND;
     }
     *out = gpa(m, (const char *)(ULONG_PTR)(ord & 0xFFFF));
+    tt_set_last_error(saved);
     return *out ? ST_SUCCESS : ST_ORDINAL_NOT_FOUND;
 }
-/* a module's export by name, without forwarders or load side effects (NULL if absent) */
+/* a module's export by name, without load side effects or LastError clobber (NULL if absent) */
 static WINAPI void *tt_RtlFindExportedRoutineByName(HMODULE m, const char *name)
 {
     if (!m || !name) return nullptr;
-    return k32<void *(WINAPI *)(HMODULE, const char *)>("GetProcAddress")(m, name);
+    extern bool tt_is_wine_name(const char *n);
+    extern bool tt_wine_name_allowed(const void *caller);
+    if (tt_is_wine_name(name) && !tt_wine_name_allowed(__builtin_return_address(0))) {
+        if (tt::with_module_by_addr(m, [](tt_module *tm) { return tm && tm->builtin; }))
+            return nullptr;
+    }
+    DWORD saved = tt_get_last_error();
+    void *fn = k32<void *(WINAPI *)(HMODULE, const char *)>("GetProcAddress")(m, name);
+    tt_set_last_error(saved);
+    return fn;
 }
 
 /* ================================================================== strings */

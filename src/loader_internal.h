@@ -118,6 +118,7 @@ char dll_override(const char *lname);
 bool export_dir_ok(const uint8_t *base, size_t size, const IMAGE_DATA_DIRECTORY *dd);
 extern tt_export_table *export_tables;
 bool hidden_export(const char *n);
+bool is_per_dll_export(const char *n);
 const char *import_dll_name(tt_module *m, const char *dll);
 bool in_system_dir(const char *unix_path);
 bool is_builtin_only(const char *lname);

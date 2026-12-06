@@ -256,7 +256,8 @@ static void test_peb_apiset_map(void)
         { "api-ms-win-service-management-l1-1-0",   "sechost.dll",    1 },
         { "api-ms-win-shcore-scaling-l1-1-0",       "shcore.dll",     1 },
         { "ext-ms-win-ntuser-window-l1-1-0",        "user32.dll",     1 },
-        { "ext-ms-win-wer-reporting-l1-1-0",        "",               0 },
+        { "ext-ms-win-wer-reporting-l1-1-0",        "wer.dll",        1 },
+        { "ext-ms-win-wer-xbox-l1-1-0",             "",               0 },
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         char got[64] = "";

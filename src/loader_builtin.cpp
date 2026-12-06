@@ -11,6 +11,18 @@ void tt_register_exports(tt_export_table *t) { t->next = export_tables; export_t
 static bool test_hooks;
 __attribute__((constructor(101))) static void read_test_hooks(void) { const char *e = getenv("TITANIA_TEST_HOOKS"); test_hooks = e && e[0] == '1'; }
 bool tt_loader::hidden_export(const char *n) { return !test_hooks && !strncmp(n, "Titania", 7); }
+/* Module-private lifecycle / COM / driver entry points: must NEVER resolve via cross-DLL group fallback
+ * or bleed into another DLL's synthetic PE EAT (e.g. version.dll!DllRegisterServer -> softpub.dll). */
+bool tt_loader::is_per_dll_export(const char *n)
+{
+    static const char *const names[] = {
+        "DllGetClassObject", "DllCanUnloadNow", "DllRegisterServer", "DllUnregisterServer",
+        "DllGetVersion", "DllInstall", "DllInitialize", "DriverProc", "ServiceMain", "CPlApplet",
+    };
+    if (!n) return false;
+    for (const char *x : names) if (!strcmp(n, x)) return true;
+    return false;
+}
 /* the builtin export at exactly this address (dbghelp symbols for builtin functions); prefer canonical core
  * DLLs over secondary alias tables (e.g. kernel32!CreateFileW over crypt32!CreateFileU regardless of init order) */
 const char *tt_builtin_symbol(const void *addr, const char **dll)
@@ -37,40 +49,40 @@ const char *tt_builtin_symbol(const void *addr, const char **dll)
 static const struct { const char *name; const char *group; } builtins[] = {
     /* core */
     { "kernel32", "kernel32" }, { "kernelbase", "kernel32" }, { "ntdll", "kernel32" }, { "advapi32", "kernel32" }, { "sechost", "kernel32" },
-    { "synchronization", "kernel32" }, { "powrprof", "powrprof" }, { "version", "kernel32" }, { "psapi", "kernel32" },
-    { "userenv", "kernel32" }, { "pdh", "kernel32" }, { "loadperf", "loadperf" }, { "wmi", "kernel32" }, { "tdh", "tdh" }, { "fltlib", "fltlib" }, { "cfgmgr32", "kernel32" }, { "netapi32", "kernel32" },
+    { "synchronization", "kernel32" }, { "powrprof", "powrprof" }, { "version", "version" }, { "psapi", "psapi" },
+    { "userenv", "userenv" }, { "pdh", "pdh" }, { "loadperf", "loadperf" }, { "wmi", "wmi" }, { "tdh", "tdh" }, { "fltlib", "fltlib" }, { "cfgmgr32", "cfgmgr32" }, { "netapi32", "kernel32" },
     { "winsta", "winsta" }, { "vssapi", "vssapi" }, { "tbs", "tbs" }, { "virtdisk", "virtdisk" }, { "cldapi", "cldapi" }, { "vdmdbg", "vdmdbg" }, { "srclient", "srclient" }, { "wofutil", "wofutil" },
     { "atl", "atl" }, { "atlthunk", "atlthunk" },
     { "dsrole", "kernel32" }, { "netutils", "kernel32" }, { "wkscli", "kernel32" }, { "srvcli", "srvcli" },
-    { "mpr", "mpr" }, { "dnsapi", "kernel32" }, { "wldap32", "kernel32" }, { "wtsapi32", "kernel32" },
+    { "mpr", "mpr" }, { "dnsapi", "dnsapi" }, { "wldap32", "wldap32" }, { "wtsapi32", "kernel32" },
     /* security and crypto */
-    { "bcrypt", "kernel32" }, { "bcryptprimitives", "kernel32" }, { "ncrypt", "kernel32" }, { "crypt32", "kernel32" },
-    { "secur32", "kernel32" }, { "credui", "credui" }, { "cryptui", "cryptui" }, { "cryptnet", "kernel32" }, { "softpub", "kernel32" }, { "cryptdlg", "kernel32" }, { "cryptxml", "cryptxml" }, { "msasn1", "msasn1" }, { "mssign32", "mssign32" }, { "dhcpcsvc", "dhcpcsvc" }, { "dhcpcsvc6", "dhcpcsvc6" }, { "dxva2", "kernel32" }, { "esent", "esent" }, { "wevtapi", "kernel32" }, { "sspicli", "kernel32" }, { "security", "kernel32" }, { "schannel", "kernel32" }, { "ktmw32", "kernel32" }, { "mscms", "mscms" }, { "wintrust", "kernel32" }, { "winscard", "winscard" },
+    { "bcrypt", "bcrypt" }, { "bcryptprimitives", "kernel32" }, { "ncrypt", "ncrypt" }, { "crypt32", "crypt32" },
+    { "secur32", "kernel32" }, { "credui", "credui" }, { "cryptui", "cryptui" }, { "cryptnet", "cryptnet" }, { "softpub", "softpub" }, { "cryptdlg", "cryptdlg" }, { "cryptxml", "cryptxml" }, { "msasn1", "msasn1" }, { "mssign32", "mssign32" }, { "dhcpcsvc", "dhcpcsvc" }, { "dhcpcsvc6", "dhcpcsvc6" }, { "dxva2", "kernel32" }, { "esent", "esent" }, { "wevtapi", "wevtapi" }, { "sspicli", "kernel32" }, { "security", "kernel32" }, { "schannel", "kernel32" }, { "ktmw32", "ktmw32" }, { "mscms", "mscms" }, { "wintrust", "wintrust" }, { "winscard", "winscard" },
     { "authz", "authz" }, { "ntdsapi", "ntdsapi" }, { "davclnt", "davclnt" }, { "scardsvr", "scardsvr" },
     { "kerberos", "kerberos" }, { "msv1_0", "msv1_0" },
-    { "slc", "kernel32" }, { "sppc", "kernel32" }, { "amsi", "kernel32" }, { "wldp", "kernel32" }, { "apphelp", "kernel32" },
+    { "slc", "slc" }, { "sppc", "sppc" }, { "amsi", "amsi" }, { "wldp", "wldp" }, { "apphelp", "apphelp" },
     { "cryptsp", "kernel32" }, { "cryptbase", "kernel32" },   /* Windows 7+: the CryptoAPI (CryptAcquireContext &c.) and SystemFunction036 live here; advapi32 forwards */
     { "rsaenh", "rsaenh" }, { "rsabase", "rsabase" }, { "dssenh", "dssenh" },
     /* C runtime */
     { "msvcrt", "msvcrt" },
     /* windowing, shell, COM */
-    { "user32", "user32" }, { "gdi32", "user32" }, { "win32u", "win32u" }, { "imm32", "user32" }, { "msctf", "msctf" }, { "dwmapi", "user32" }, { "uxtheme", "user32" },
+    { "user32", "user32" }, { "gdi32", "gdi32" }, { "win32u", "win32u" }, { "imm32", "imm32" }, { "msctf", "msctf" }, { "dwmapi", "dwmapi" }, { "uxtheme", "uxtheme" },
     { "shcore", "user32" }, { "shell32", "user32" }, { "shfolder", "user32" }, { "combase", "user32" }, { "shlwapi", "user32" }, { "ole32", "user32" }, { "oleaut32", "user32" },
     { "olecli32", "olecli32" }, { "coml2", "coml2" }, { "olesvr32", "olesvr32" }, { "wintypes", "wintypes" }, { "olepro32", "olepro32" },
     { "iprop", "iprop" }, { "xolehlp", "xolehlp" }, { "actxprxy", "actxprxy" }, { "mtxdm", "mtxdm" }, { "rometadata", "rometadata" },
-    { "comctl32", "user32" }, { "comdlg32", "user32" }, { "oledlg", "user32" }, { "msimg32", "user32" }, { "usp10", "user32" }, { "propsys", "user32" }, { "mfplat", "user32" }, { "mfreadwrite", "user32" }, { "wmvcore", "user32" }, { "mf", "user32" }, { "evr", "user32" }, { "mfmediaengine", "user32" }, { "mfplay", "mfplay" }, { "mfsrcsnk", "mfsrcsnk" }, { "rtworkq", "user32" },
-    { "winspool.drv", "user32" }, { "winspool", "user32" },
+    { "comctl32", "user32" }, { "comdlg32", "comdlg32" }, { "oledlg", "oledlg" }, { "msimg32", "msimg32" }, { "usp10", "usp10" }, { "propsys", "propsys" }, { "mfplat", "mfplat" }, { "mfreadwrite", "mfreadwrite" }, { "wmvcore", "wmvcore" }, { "mf", "mfplat" }, { "evr", "evr" }, { "mfmediaengine", "mfmediaengine" }, { "mfplay", "mfplay" }, { "mfsrcsnk", "mfsrcsnk" }, { "rtworkq", "rtworkq" },
+    { "winspool.drv", "winspool.drv" }, { "winspool", "winspool.drv" },
     { "spoolss", "spoolss" }, { "localspl", "localspl" }, { "winprint", "winprint" }, { "localui", "localui" }, { "printui", "printui" },
     { "prntvpt", "prntvpt" }, { "t2embed", "t2embed" }, { "fontsub", "fontsub" }, { "fntcache", "fntcache" },
     { "wing32", "wing32" }, { "dciman32", "dciman32" }, { "compstui", "compstui" }, { "magnification", "magnification" }, { "icmui", "icmui" },
-    { "dwrite", "user32" }, { "d2d1", "user32" }, { "dcomp", "user32" }, { "windowscodecs", "user32" }, { "windowscodecsext", "windowscodecsext" },
+    { "dwrite", "dwrite" }, { "d2d1", "d2d1" }, { "dcomp", "dcomp" }, { "windowscodecs", "windowscodecs" }, { "windowscodecsext", "windowscodecsext" },
     { "shdocvw", "shdocvw" },
-    { "uiautomationcore", "uiautomationcore" }, { "ninput", "ninput" }, { "oleacc", "user32" }, { "coremessaging", "coremessaging" }, { "twinapi.appcore", "twinapi.appcore" }, { "setupapi", "user32" }, { "updspapi", "user32" }, { "advpack", "user32" }, { "sfc", "user32" }, { "sfc_os", "user32" }, { "difxapi", "difxapi" }, { "newdev", "newdev" }, { "dbghelp", "user32" }, { "dbgeng", "dbgeng" }, { "imagehlp", "user32" }, { "wer", "wer" }, { "faultrep", "faultrep" }, { "msi", "user32" }, { "msisip", "msisip" }, { "mspatcha", "mspatcha" }, { "mstask", "mstask" }, { "sxs", "sxs" }, { "wimgapi", "wimgapi" }, { "cabinet", "kernel32" }, { "rstrtmgr", "rstrtmgr" },
+    { "uiautomationcore", "uiautomationcore" }, { "ninput", "ninput" }, { "oleacc", "oleacc" }, { "coremessaging", "coremessaging" }, { "twinapi.appcore", "twinapi.appcore" }, { "setupapi", "setupapi" }, { "updspapi", "updspapi" }, { "advpack", "advpack" }, { "sfc", "sfc" }, { "sfc_os", "sfc" }, { "difxapi", "difxapi" }, { "newdev", "newdev" }, { "dbghelp", "dbghelp" }, { "dbgeng", "dbgeng" }, { "imagehlp", "dbghelp" }, { "wer", "wer" }, { "faultrep", "faultrep" }, { "msi", "msi" }, { "msisip", "msisip" }, { "mspatcha", "mspatcha" }, { "mstask", "mstask" }, { "sxs", "sxs" }, { "wimgapi", "wimgapi" }, { "cabinet", "cabinet" }, { "rstrtmgr", "rstrtmgr" },
     /* RichEdit (src/richedit.cpp): loading one registers its window classes */
-    { "riched20", "user32" }, { "riched32", "user32" }, { "msftedit", "user32" },
-    { "opengl32", "user32" }, { "glu32", "user32" }, { "d3d10", "user32" }, { "d3d10_1", "user32" }, { "d3drm", "d3drm" },
+    { "riched20", "riched20" }, { "riched32", "riched32" }, { "msftedit", "riched20" },
+    { "opengl32", "opengl32" }, { "glu32", "glu32" }, { "d3d10", "d3d10" }, { "d3d10_1", "d3d10" }, { "d3drm", "d3drm" },
     /* media and input */
-    { "winmm", "user32" }, { "mmdevapi", "user32" }, { "audioses", "user32" }, { "avrt", "user32" }, { "ksuser", "user32" }, { "httpapi", "user32" }, { "msacm32", "user32" }, { "dsound", "user32" }, { "quartz", "user32" }, { "qedit", "user32" }, { "msdmo", "msdmo" }, { "msvfw32", "msvfw32" }, { "avifil32", "avifil32" }, { "avicap32", "avicap32" }, { "hid", "user32" }, { "winusb", "user32" }, { "xinput1_1", "user32" },
+    { "winmm", "winmm" }, { "mmdevapi", "mmdevapi" }, { "audioses", "audioses" }, { "avrt", "avrt" }, { "ksuser", "ksuser" }, { "httpapi", "httpapi" }, { "msacm32", "msacm32" }, { "dsound", "dsound" }, { "quartz", "quartz" }, { "qedit", "qedit" }, { "msdmo", "msdmo" }, { "msvfw32", "msvfw32" }, { "avifil32", "avifil32" }, { "avicap32", "avicap32" }, { "hid", "hid" }, { "winusb", "winusb" }, { "xinput1_1", "xinput" },
     /* audio/video multimedia drivers (src/mm_drivers.cpp, src/vfw_codecs.cpp) */
     { "dmusic32", "dmusic32" }, { "midimap", "midimap" }, { "msacm32.drv", "msacm32.drv" },
     { "imaadp32.acm", "imaadp32.acm" }, { "msadp32.acm", "msadp32.acm" }, { "msg711.acm", "msg711.acm" },
@@ -78,27 +90,28 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "mcicda", "mcicda" }, { "mciseq", "mciseq" }, { "mciwave", "mciwave" },
     { "iccvid", "iccvid" }, { "ir50_32", "ir50_32" }, { "iyuv_32", "iyuv_32" },
     { "msrle32", "msrle32" }, { "msvidc32", "msvidc32" }, { "mciavi32", "mciavi32" }, { "mciqtz32", "mciqtz32" },
-    { "xinput1_2", "user32" }, { "xinput1_3", "user32" }, { "xinput1_4", "user32" }, { "xinput9_1_0", "user32" },
+    { "xinput1_2", "xinput" }, { "xinput1_3", "xinput" }, { "xinput1_4", "xinput" }, { "xinput9_1_0", "xinput" },
     { "gamingtcui", "gamingtcui" },
     /* network and web */
-    { "ws2_32", "user32" }, { "wsock32", "user32" }, { "mswsock", "user32" }, { "iphlpapi", "user32" }, { "nsi", "user32" }, { "icmp", "user32" }, { "sensapi", "user32" }, { "qwave", "user32" }, { "rasapi32", "user32" }, { "winhttp", "user32" },
-    { "wininet", "user32" }, { "urlmon", "user32" }, { "url", "url" }, { "rpcrt4", "user32" },
+    { "ws2_32", "ws2_32" }, { "wsock32", "ws2_32" }, { "mswsock", "mswsock" }, { "iphlpapi", "iphlpapi" }, { "nsi", "nsi" }, { "icmp", "iphlpapi" }, { "sensapi", "sensapi" }, { "qwave", "qwave" }, { "rasapi32", "rasapi32" }, { "winhttp", "winhttp" },
+    { "wininet", "wininet" }, { "urlmon", "urlmon" }, { "url", "url" }, { "rpcrt4", "rpcrt4" },
     { "hlink", "hlink" }, { "iertutil", "iertutil" }, { "ieframe", "ieframe" },
     { "mshtml", "mshtml" }, { "npmshtml", "npmshtml" }, { "scrrun", "scrrun" }, { "bcp47langs", "bcp47langs" },
     { "jsproxy", "jsproxy" }, { "hhctrl.ocx", "hhctrl.ocx" },
     { "wlanapi", "wlanapi" }, { "windows.networking", "windows.networking" },
     { "windows.networking.connectivity", "windows.networking.connectivity" }, { "windows.networking.hostname", "windows.networking.hostname" },
+    { "netprofm", "netprofm" },
     { "hnetcfg", "hnetcfg" }, { "fwpuclnt", "fwpuclnt" }, { "websocket", "websocket" }, { "webservices", "webservices" },
     /* DirectPlay (src/dplay.cpp) */
     { "dplay", "dplay" }, { "dplayx", "dplayx" }, { "dpnet", "dpnet" }, { "dpnaddr", "dpnaddr" },
     { "dpnlobby", "dpnlobby" }, { "dpnhpast", "dpnhpast" }, { "dpnhupnp", "dpnhupnp" },
     { "dpvoice", "dpvoice" }, { "dpwsockx", "dpwsockx" },
     /* XML & WMI */
-    { "xmllite", "user32" }, { "msxml3", "user32" }, { "msxml6", "user32" }, { "taskschd", "user32" },
-    { "wbemprox", "user32" }, { "wmiutils", "user32" }, { "wbemdisp", "user32" },
+    { "xmllite", "xmllite" }, { "msxml3", "msxml3" }, { "msxml6", "msxml6" }, { "taskschd", "taskschd" },
+    { "wbemprox", "wbemprox" }, { "wmiutils", "wmiutils" }, { "wbemdisp", "wbemdisp" },
     /* directory services (src/activeds.cpp) */
-    { "activeds", "user32" },
-    { "lz32", "kernel32" }, { "icu", "kernel32" }, { "icuuc", "kernel32" }, { "icuin", "kernel32" }, { "normaliz", "kernel32" },
+    { "activeds", "activeds" },
+    { "lz32", "kernel32" }, { "icu", "icu" }, { "icuuc", "icuuc" }, { "icuin", "icuin" }, { "normaliz", "kernel32" },
     /* graphics bridge */
     { "dxcore", "dxcore" }, { "vulkan-1", "vulkan-1" }, { "winevulkan", "vulkan-1" }, { "opencl", "opencl" },
 };
@@ -120,7 +133,8 @@ bool tt_loader::apiset_newer_than_reported(const char *lname)
 
 bool tt_loader::is_apiset_name(const char *lname)
 {
-    return lname && (!strncmp(lname, "api-ms-win-", 11) || !strncmp(lname, "ext-ms-win-", 11));
+    return lname && (!strncmp(lname, "api-ms-win-", 11) || !strncmp(lname, "ext-ms-win-", 11) ||
+                     !strncmp(lname, "api-ms-onecore-", 15) || !strncmp(lname, "ext-ms-onecore-", 15));
 }
 
 /* a contract name's version suffix "-l<digit>" (not the "-l" of "-libraryloader", "-localization", "-legacy"); bug: the
@@ -142,351 +156,35 @@ struct apiset_entry {
 #define AS_ENT(n, h) { n, h, h ".dll" }
 #define AS_NONE(n)   { n, nullptr, nullptr }
 static const apiset_entry apiset_schema[] = {
-    /* Core kernelbase / kernel32 / ntdll / combase / shlwapi / version contracts */
-    AS_ENT("api-ms-win-appmodel-runtime-l1-1-0",              "kernelbase"),
-    AS_ENT("api-ms-win-appmodel-runtime-l1-1-1",              "kernelbase"),
-    AS_ENT("api-ms-win-appmodel-runtime-l1-1-2",              "kernelbase"),
-    AS_ENT("api-ms-win-appmodel-runtime-l1-1-3",              "kernelbase"),
-    AS_ENT("api-ms-win-core-apiquery-l1-1-0",                 "ntdll"),
-    AS_ENT("api-ms-win-core-apiquery-l1-1-1",                 "ntdll"),
-    AS_ENT("api-ms-win-core-atoms-l1-1-0",                    "kernel32"),
-    AS_ENT("api-ms-win-core-bem-l1-1-0",                      "kernelbase"),
-    AS_ENT("api-ms-win-core-calendar-l1-1-0",                 "kernelbase"),
-    AS_ENT("api-ms-win-core-com-l1-1-0",                      "combase"),
-    AS_ENT("api-ms-win-core-com-l1-1-1",                      "combase"),
-    AS_ENT("api-ms-win-core-com-l1-1-2",                      "combase"),
-    AS_ENT("api-ms-win-core-com-l1-1-3",                      "combase"),
-    AS_ENT("api-ms-win-core-com-midlproxystub-l1-1-0",        "combase"),
-    AS_ENT("api-ms-win-core-com-private-l1-1-0",              "combase"),
-    AS_ENT("api-ms-win-core-comm-l1-1-0",                     "kernelbase"),
-    AS_ENT("api-ms-win-core-comm-l1-1-1",                     "kernelbase"),
-    AS_ENT("api-ms-win-core-console-l1-1-0",                  "kernelbase"),
-    AS_ENT("api-ms-win-core-console-l1-2-0",                  "kernelbase"),
-    AS_ENT("api-ms-win-core-console-l2-1-0",                  "kernelbase"),
-    AS_ENT("api-ms-win-core-console-l2-2-0",                  "kernelbase"),
-    AS_ENT("api-ms-win-core-console-l3-2-0",                  "kernelbase"),
-    AS_ENT("api-ms-win-core-crt-l1-1-0",                      "ntdll"),
-    AS_ENT("api-ms-win-core-crt-l2-1-0",                      "msvcrt"),
-    AS_ENT("api-ms-win-core-datetime-l1-1-0",                 "kernelbase"),
-    AS_ENT("api-ms-win-core-datetime-l1-1-1",                 "kernelbase"),
-    AS_ENT("api-ms-win-core-datetime-l1-1-2",                 "kernelbase"),
-    AS_ENT("api-ms-win-core-debug-l1-1-0",                    "kernelbase"),
-    AS_ENT("api-ms-win-core-debug-l1-1-1",                    "kernelbase"),
-    AS_ENT("api-ms-win-core-debug-l1-1-2",                    "kernelbase"),
-    AS_ENT("api-ms-win-core-delayload-l1-1-0",                "kernelbase"),
-    AS_ENT("api-ms-win-core-delayload-l1-1-1",                "kernelbase"),
-    AS_ENT("api-ms-win-core-enclave-l1-1-0",                  "kernelbase"),
-    AS_ENT("api-ms-win-core-enclave-l1-1-1",                  "kernelbase"),
-    AS_ENT("api-ms-win-core-errorhandling-l1-1-0",            "kernelbase"),
-    AS_ENT("api-ms-win-core-errorhandling-l1-1-1",            "kernelbase"),
-    AS_ENT("api-ms-win-core-errorhandling-l1-1-2",            "kernelbase"),
-    AS_ENT("api-ms-win-core-errorhandling-l1-1-3",            "kernelbase"),
-    AS_ENT("api-ms-win-core-fibers-l1-1-0",                   "kernelbase"),
-    AS_ENT("api-ms-win-core-fibers-l1-1-1",                   "kernelbase"),
-    AS_ENT("api-ms-win-core-fibers-l2-1-0",                   "kernelbase"),
-    AS_ENT("api-ms-win-core-fibers-l2-1-1",                   "kernelbase"),
-    AS_ENT("api-ms-win-core-file-ansi-l1-1-0",                "kernelbase"),
-    AS_ENT("api-ms-win-core-file-ansi-l2-1-0",                "kernelbase"),
-    AS_ENT("api-ms-win-core-file-fromapp-l1-1-0",             "kernelbase"),
-    AS_ENT("api-ms-win-core-file-l1-1-0",                     "kernelbase"),
-    AS_ENT("api-ms-win-core-file-l1-2-0",                     "kernelbase"),
-    AS_ENT("api-ms-win-core-file-l1-2-1",                     "kernelbase"),
-    AS_ENT("api-ms-win-core-file-l1-2-2",                     "kernelbase"),
-    AS_ENT("api-ms-win-core-file-l1-2-3",                     "kernelbase"),
-    AS_ENT("api-ms-win-core-file-l2-1-0",                     "kernelbase"),
-    AS_ENT("api-ms-win-core-file-l2-1-1",                     "kernelbase"),
-    AS_ENT("api-ms-win-core-file-l2-1-2",                     "kernelbase"),
-    AS_ENT("api-ms-win-core-file-l2-1-3",                     "kernelbase"),
-    AS_ENT("api-ms-win-core-firmware-l1-1-0",                 "kernelbase"),
-    AS_ENT("api-ms-win-core-handle-l1-1-0",                   "kernelbase"),
-    AS_ENT("api-ms-win-core-heap-l1-1-0",                     "kernelbase"),
-    AS_ENT("api-ms-win-core-heap-l1-2-0",                     "kernelbase"),
-    AS_ENT("api-ms-win-core-heap-l2-1-0",                     "kernelbase"),
-    AS_ENT("api-ms-win-core-heap-obsolete-l1-1-0",            "kernel32"),
-    AS_ENT("api-ms-win-core-interlocked-l1-1-0",              "kernelbase"),
-    AS_ENT("api-ms-win-core-interlocked-l1-2-0",              "kernelbase"),
-    AS_ENT("api-ms-win-core-io-l1-1-0",                       "kernelbase"),
-    AS_ENT("api-ms-win-core-io-l1-1-1",                       "kernelbase"),
-    AS_ENT("api-ms-win-core-job-l1-1-0",                      "kernelbase"),
-    AS_ENT("api-ms-win-core-job-l2-1-0",                      "kernel32"),
-    AS_ENT("api-ms-win-core-kernel32-legacy-ansi-l1-1-0",     "kernel32"),
-    AS_ENT("api-ms-win-core-kernel32-legacy-l1-1-0",          "kernel32"),
-    AS_ENT("api-ms-win-core-kernel32-legacy-l1-1-1",          "kernel32"),
-    AS_ENT("api-ms-win-core-kernel32-legacy-l1-1-2",          "kernel32"),
-    AS_ENT("api-ms-win-core-kernel32-legacy-l1-1-3",          "kernel32"),
-    AS_ENT("api-ms-win-core-kernel32-legacy-l1-1-4",          "kernel32"),
-    AS_ENT("api-ms-win-core-kernel32-legacy-l1-1-5",          "kernel32"),
-    AS_ENT("api-ms-win-core-kernel32-private-l1-1-0",         "kernel32"),
-    AS_ENT("api-ms-win-core-kernel32-private-l1-1-1",         "kernel32"),
-    AS_ENT("api-ms-win-core-largeinteger-l1-1-0",             "kernelbase"),
-    AS_ENT("api-ms-win-core-libraryloader-l1-1-0",            "kernelbase"),
-    AS_ENT("api-ms-win-core-libraryloader-l1-1-1",            "kernelbase"),
-    AS_ENT("api-ms-win-core-libraryloader-l1-2-0",            "kernelbase"),
-    AS_ENT("api-ms-win-core-libraryloader-l1-2-1",            "kernelbase"),
-    AS_ENT("api-ms-win-core-libraryloader-l1-2-2",            "kernelbase"),
-    AS_ENT("api-ms-win-core-libraryloader-l2-1-0",            "kernelbase"),
-    AS_ENT("api-ms-win-core-localization-ansi-l1-1-0",        "kernelbase"),
-    AS_ENT("api-ms-win-core-localization-l1-1-0",             "kernelbase"),
-    AS_ENT("api-ms-win-core-localization-l1-2-0",             "kernelbase"),
-    AS_ENT("api-ms-win-core-localization-l1-2-1",             "kernelbase"),
-    AS_ENT("api-ms-win-core-localization-l1-2-2",             "kernelbase"),
-    AS_ENT("api-ms-win-core-localization-l2-1-0",             "kernelbase"),
-    AS_ENT("api-ms-win-core-localization-obsolete-l1-2-0",    "kernelbase"),
-    AS_ENT("api-ms-win-core-memory-l1-1-0",                   "kernelbase"),
-    AS_ENT("api-ms-win-core-memory-l1-1-1",                   "kernelbase"),
-    AS_ENT("api-ms-win-core-memory-l1-1-2",                   "kernelbase"),
-    AS_ENT("api-ms-win-core-memory-l1-1-3",                   "kernelbase"),
-    AS_ENT("api-ms-win-core-memory-l1-1-4",                   "kernelbase"),
-    AS_ENT("api-ms-win-core-memory-l1-1-5",                   "kernelbase"),
-    AS_ENT("api-ms-win-core-memory-l1-1-6",                   "kernelbase"),
-    AS_ENT("api-ms-win-core-memory-l1-1-7",                   "kernelbase"),
-    AS_ENT("api-ms-win-core-namedpipe-ansi-l1-1-0",           "kernelbase"),
-    AS_ENT("api-ms-win-core-namedpipe-l1-1-0",                "kernelbase"),
-    AS_ENT("api-ms-win-core-namedpipe-l1-2-0",                "kernelbase"),
-    AS_ENT("api-ms-win-core-namedpipe-l1-2-1",                "kernelbase"),
-    AS_ENT("api-ms-win-core-namedpipe-l1-2-2",                "kernelbase"),
-    AS_ENT("api-ms-win-core-namespace-ansi-l1-1-0",           "kernelbase"),
-    AS_ENT("api-ms-win-core-namespace-l1-1-0",                "kernelbase"),
-    AS_ENT("api-ms-win-core-normalization-l1-1-0",            "kernelbase"),
-    AS_ENT("api-ms-win-core-path-l1-1-0",                     "kernelbase"),
-    AS_ENT("api-ms-win-core-privateprofile-l1-1-0",           "kernel32"),
-    AS_ENT("api-ms-win-core-privateprofile-l1-1-1",           "kernel32"),
-    AS_ENT("api-ms-win-core-processenvironment-l1-1-0",       "kernelbase"),
-    AS_ENT("api-ms-win-core-processenvironment-l1-2-0",       "kernelbase"),
-    AS_ENT("api-ms-win-core-processthreads-l1-1-0",           "kernelbase"),
-    AS_ENT("api-ms-win-core-processthreads-l1-1-1",           "kernelbase"),
-    AS_ENT("api-ms-win-core-processthreads-l1-1-2",           "kernelbase"),
-    AS_ENT("api-ms-win-core-processthreads-l1-1-3",           "kernelbase"),
-    AS_ENT("api-ms-win-core-processtopology-l1-1-0",          "kernelbase"),
-    AS_ENT("api-ms-win-core-processtopology-obsolete-l1-1-0", "kernel32"),
-    AS_ENT("api-ms-win-core-profile-l1-1-0",                  "kernelbase"),
-    AS_ENT("api-ms-win-core-psapi-ansi-l1-1-0",               "kernelbase"),
-    AS_ENT("api-ms-win-core-psapi-l1-1-0",                    "kernelbase"),
-    AS_ENT("api-ms-win-core-psapi-obsolete-l1-1-0",           "kernelbase"),
-    AS_ENT("api-ms-win-core-quirks-l1-1-0",                   "kernelbase"),
-    AS_ENT("api-ms-win-core-realtime-l1-1-0",                 "kernelbase"),
-    AS_ENT("api-ms-win-core-realtime-l1-1-1",                 "kernelbase"),
-    AS_ENT("api-ms-win-core-registry-l1-1-0",                 "kernelbase"),
-    AS_ENT("api-ms-win-core-registry-l1-1-1",                 "kernelbase"),
-    AS_ENT("api-ms-win-core-registry-l2-1-0",                 "advapi32"),
-    AS_ENT("api-ms-win-core-rtlsupport-l1-1-0",               "ntdll"),
-    AS_ENT("api-ms-win-core-rtlsupport-l1-2-0",               "ntdll"),
-    AS_ENT("api-ms-win-core-shlwapi-legacy-l1-1-0",           "shlwapi"),
-    AS_ENT("api-ms-win-core-shlwapi-obsolete-l1-1-0",         "shlwapi"),
-    AS_ENT("api-ms-win-core-shlwapi-obsolete-l1-2-0",         "shlwapi"),
-    AS_ENT("api-ms-win-core-sidebyside-l1-1-0",               "kernelbase"),
-    AS_ENT("api-ms-win-core-string-l1-1-0",                   "kernelbase"),
-    AS_ENT("api-ms-win-core-string-l2-1-0",                   "kernelbase"),
-    AS_ENT("api-ms-win-core-string-obsolete-l1-1-0",          "kernel32"),
-    AS_ENT("api-ms-win-core-stringansi-l1-1-0",               "user32"),
-    AS_ENT("api-ms-win-core-synch-ansi-l1-1-0",               "kernelbase"),
-    AS_ENT("api-ms-win-core-synch-l1-1-0",                    "kernelbase"),
-    AS_ENT("api-ms-win-core-synch-l1-2-0",                    "kernelbase"),
-    AS_ENT("api-ms-win-core-synch-l1-2-1",                    "kernelbase"),
-    AS_ENT("api-ms-win-core-sysinfo-l1-1-0",                  "kernelbase"),
-    AS_ENT("api-ms-win-core-sysinfo-l1-2-0",                  "kernelbase"),
-    AS_ENT("api-ms-win-core-sysinfo-l1-2-1",                  "kernelbase"),
-    AS_ENT("api-ms-win-core-sysinfo-l1-2-2",                  "kernelbase"),
-    AS_ENT("api-ms-win-core-sysinfo-l1-2-3",                  "kernelbase"),
-    AS_ENT("api-ms-win-core-sysinfo-l1-2-4",                  "kernelbase"),
-    AS_ENT("api-ms-win-core-sysinfo-l1-2-5",                  "kernelbase"),
-    AS_ENT("api-ms-win-core-systemtopology-l1-1-0",           "kernelbase"),
-    AS_ENT("api-ms-win-core-systemtopology-l1-1-1",           "kernelbase"),
-    AS_ENT("api-ms-win-core-threadpool-l1-2-0",               "kernelbase"),
-    AS_ENT("api-ms-win-core-threadpool-legacy-l1-1-0",        "kernelbase"),
-    AS_ENT("api-ms-win-core-timezone-l1-1-0",                 "kernelbase"),
-    AS_ENT("api-ms-win-core-timezone-l1-1-1",                 "kernelbase"),
-    AS_ENT("api-ms-win-core-toolhelp-l1-1-0",                 "kernel32"),
-    AS_ENT("api-ms-win-core-url-l1-1-0",                      "shlwapi"),
-    AS_ENT("api-ms-win-core-util-l1-1-0",                     "kernelbase"),
-    AS_ENT("api-ms-win-core-util-l1-1-1",                     "kernelbase"),
-    AS_ENT("api-ms-win-core-version-l1-1-0",                  "version"),
-    AS_ENT("api-ms-win-core-version-l1-1-1",                  "version"),
-    AS_ENT("api-ms-win-core-versionansi-l1-1-0",              "version"),
-    AS_ENT("api-ms-win-core-versionansi-l1-1-1",              "version"),
-    AS_ENT("api-ms-win-core-winrt-error-l1-1-0",              "combase"),
-    AS_ENT("api-ms-win-core-winrt-error-l1-1-1",              "combase"),
-    AS_ENT("api-ms-win-core-winrt-l1-1-0",                    "combase"),
-    AS_ENT("api-ms-win-core-winrt-registration-l1-1-0",       "combase"),
-    AS_ENT("api-ms-win-core-winrt-robuffer-l1-1-0",           "combase"),
-    AS_ENT("api-ms-win-core-winrt-roparameterizediid-l1-1-0", "combase"),
-    AS_ENT("api-ms-win-core-winrt-string-l1-1-0",             "combase"),
-    AS_ENT("api-ms-win-core-wow64-l1-1-0",                    "kernelbase"),
-    AS_ENT("api-ms-win-core-wow64-l1-1-1",                    "kernelbase"),
-    AS_ENT("api-ms-win-core-xstate-l1-1-0",                   "ntdll"),
-    AS_ENT("api-ms-win-core-xstate-l2-1-0",                   "kernelbase"),
-    /* Universal CRT contracts -> ucrtbase.dll */
-    AS_ENT("api-ms-win-crt-conio-l1-1-0",                     "ucrtbase"),
-    AS_ENT("api-ms-win-crt-convert-l1-1-0",                   "ucrtbase"),
-    AS_ENT("api-ms-win-crt-environment-l1-1-0",               "ucrtbase"),
-    AS_ENT("api-ms-win-crt-filesystem-l1-1-0",                "ucrtbase"),
-    AS_ENT("api-ms-win-crt-heap-l1-1-0",                      "ucrtbase"),
-    AS_ENT("api-ms-win-crt-locale-l1-1-0",                    "ucrtbase"),
-    AS_ENT("api-ms-win-crt-math-l1-1-0",                      "ucrtbase"),
-    AS_ENT("api-ms-win-crt-multibyte-l1-1-0",                 "ucrtbase"),
-    AS_ENT("api-ms-win-crt-private-l1-1-0",                   "ucrtbase"),
-    AS_ENT("api-ms-win-crt-process-l1-1-0",                   "ucrtbase"),
-    AS_ENT("api-ms-win-crt-runtime-l1-1-0",                   "ucrtbase"),
-    AS_ENT("api-ms-win-crt-stdio-l1-1-0",                     "ucrtbase"),
-    AS_ENT("api-ms-win-crt-string-l1-1-0",                    "ucrtbase"),
-    AS_ENT("api-ms-win-crt-time-l1-1-0",                      "ucrtbase"),
-    AS_ENT("api-ms-win-crt-utility-l1-1-0",                   "ucrtbase"),
-    /* Devices, downlevel, eventing, multimedia, networking, power, security, service, shell, user/GDI */
-    AS_ENT("api-ms-win-devices-config-l1-1-0",                "cfgmgr32"),
-    AS_ENT("api-ms-win-devices-config-l1-1-1",                "cfgmgr32"),
-    AS_ENT("api-ms-win-devices-config-l1-1-2",                "cfgmgr32"),
-    AS_ENT("api-ms-win-devices-query-l1-1-0",                 "cfgmgr32"),
-    AS_ENT("api-ms-win-downlevel-advapi32-l1-1-0",            "kernelbase"),
-    AS_ENT("api-ms-win-downlevel-advapi32-l2-1-0",            "sechost"),
-    AS_ENT("api-ms-win-downlevel-kernel32-l1-1-0",            "kernelbase"),
-    AS_ENT("api-ms-win-downlevel-normaliz-l1-1-0",            "kernelbase"),
-    AS_ENT("api-ms-win-downlevel-ole32-l1-1-0",               "combase"),
-    AS_ENT("api-ms-win-downlevel-shell32-l1-1-0",             "shell32"),
-    AS_ENT("api-ms-win-downlevel-shlwapi-l1-1-0",             "shlwapi"),
-    AS_ENT("api-ms-win-downlevel-shlwapi-l2-1-0",             "shlwapi"),
-    AS_ENT("api-ms-win-downlevel-user32-l1-1-0",              "user32"),
-    AS_ENT("api-ms-win-downlevel-version-l1-1-0",             "version"),
-    AS_ENT("api-ms-win-eventing-classicprovider-l1-1-0",      "sechost"),
-    AS_ENT("api-ms-win-eventing-consumer-l1-1-0",             "sechost"),
-    AS_ENT("api-ms-win-eventing-controller-l1-1-0",           "sechost"),
-    AS_ENT("api-ms-win-eventing-legacy-l1-1-0",               "advapi32"),
-    AS_ENT("api-ms-win-eventing-obsolete-l1-1-0",             "sechost"),
-    AS_ENT("api-ms-win-eventing-provider-l1-1-0",             "kernelbase"),
-    AS_ENT("api-ms-win-eventlog-legacy-l1-1-0",               "advapi32"),
-    AS_ENT("api-ms-win-gdi-dpiinfo-l1-1-0",                   "gdi32"),
-    AS_ENT("api-ms-win-http-time-l1-1-0",                     "winhttp"),
-    AS_ENT("api-ms-win-mm-misc-l1-1-0",                       "winmm"),
-    AS_ENT("api-ms-win-mm-mme-l1-1-0",                        "winmm"),
-    AS_ENT("api-ms-win-mm-time-l1-1-0",                       "winmm"),
-    AS_ENT("api-ms-win-net-isolation-l1-1-0",                 "iphlpapi"),
-    AS_ENT("api-ms-win-ntuser-dc-access-l1-1-0",              "user32"),
-    AS_ENT("api-ms-win-ntuser-rectangle-l1-1-0",              "user32"),
-    AS_ENT("api-ms-win-ntuser-sysparams-l1-1-0",              "user32"),
-    AS_ENT("api-ms-win-perf-legacy-l1-1-0",                   "advapi32"),
-    AS_ENT("api-ms-win-power-base-l1-1-0",                    "powrprof"),
-    AS_ENT("api-ms-win-power-setting-l1-1-0",                 "powrprof"),
-    AS_ENT("api-ms-win-ro-typeresolution-l1-1-0",             "combase"),
-    AS_ENT("api-ms-win-rtcore-ntuser-draw-l1-1-0",            "user32"),
-    AS_ENT("api-ms-win-rtcore-ntuser-private-l1-1-0",         "user32"),
-    AS_ENT("api-ms-win-rtcore-ntuser-synch-l1-1-0",           "user32"),
-    AS_ENT("api-ms-win-rtcore-ntuser-window-l1-1-0",          "user32"),
-    AS_ENT("api-ms-win-security-activedirectoryclient-l1-1-0","advapi32"),
-    AS_ENT("api-ms-win-security-audit-l1-1-0",                "sechost"),
-    AS_ENT("api-ms-win-security-audit-l1-1-1",                "sechost"),
-    AS_ENT("api-ms-win-security-base-ansi-l1-1-0",            "advapi32"),
-    AS_ENT("api-ms-win-security-base-l1-1-0",                 "kernelbase"),
-    AS_ENT("api-ms-win-security-base-l1-2-0",                 "kernelbase"),
-    AS_ENT("api-ms-win-security-base-l1-2-1",                 "kernelbase"),
-    AS_ENT("api-ms-win-security-base-l1-2-2",                 "kernelbase"),
-    AS_ENT("api-ms-win-security-cpwl-l1-1-0",                 "advapi32"),
-    AS_ENT("api-ms-win-security-credentials-l1-1-0",          "sechost"),
-    AS_ENT("api-ms-win-security-credentials-l2-1-0",          "sechost"),
-    AS_ENT("api-ms-win-security-cryptoapi-l1-1-0",            "cryptsp"),
-    AS_ENT("api-ms-win-security-lsalookup-ansi-l2-1-0",       "advapi32"),
-    AS_ENT("api-ms-win-security-lsalookup-l1-1-0",            "sechost"),
-    AS_ENT("api-ms-win-security-lsalookup-l1-1-1",            "sechost"),
-    AS_ENT("api-ms-win-security-lsalookup-l1-1-2",            "sechost"),
-    AS_ENT("api-ms-win-security-lsalookup-l2-1-0",            "advapi32"),
-    AS_ENT("api-ms-win-security-lsalookup-l2-1-1",            "advapi32"),
-    AS_ENT("api-ms-win-security-lsapolicy-l1-1-0",            "sechost"),
-    AS_ENT("api-ms-win-security-provider-ansi-l1-1-0",        "advapi32"),
-    AS_ENT("api-ms-win-security-provider-l1-1-0",             "advapi32"),
-    AS_ENT("api-ms-win-security-sddl-ansi-l1-1-0",            "advapi32"),
-    AS_ENT("api-ms-win-security-sddl-l1-1-0",                 "sechost"),
-    AS_ENT("api-ms-win-security-systemfunctions-l1-1-0",      "advapi32"),
-    AS_ENT("api-ms-win-security-trustee-l1-1-0",              "advapi32"),
-    AS_ENT("api-ms-win-service-core-l1-1-0",                  "sechost"),
-    AS_ENT("api-ms-win-service-core-l1-1-1",                  "sechost"),
-    AS_ENT("api-ms-win-service-core-l1-1-2",                  "sechost"),
-    AS_ENT("api-ms-win-service-management-l1-1-0",            "sechost"),
-    AS_ENT("api-ms-win-service-management-l2-1-0",            "sechost"),
-    AS_ENT("api-ms-win-service-private-l1-1-0",               "sechost"),
-    AS_ENT("api-ms-win-service-winsvc-l1-1-0",                "sechost"),
-    AS_ENT("api-ms-win-service-winsvc-l1-2-0",                "sechost"),
-    AS_ENT("api-ms-win-shcore-obsolete-l1-1-0",               "shcore"),
-    AS_ENT("api-ms-win-shcore-path-l1-1-0",                   "shcore"),
-    AS_ENT("api-ms-win-shcore-registry-l1-1-0",               "shcore"),
-    AS_ENT("api-ms-win-shcore-scaling-l1-1-0",                "shcore"),
-    AS_ENT("api-ms-win-shcore-scaling-l1-1-1",                "shcore"),
-    AS_ENT("api-ms-win-shcore-scaling-l1-1-2",                "shcore"),
-    AS_ENT("api-ms-win-shcore-stream-l1-1-0",                 "shcore"),
-    AS_ENT("api-ms-win-shcore-stream-winrt-l1-1-0",           "shcore"),
-    AS_ENT("api-ms-win-shcore-sysinfo-l1-1-0",                "shcore"),
-    AS_ENT("api-ms-win-shcore-thread-l1-1-0",                 "shcore"),
-    AS_ENT("api-ms-win-shell-namespace-l1-1-0",               "shell32"),
-    AS_ENT("api-ms-win-shell-shellfolders-l1-1-0",            "shell32"),
-    AS_ENT("api-ms-win-shlwapi-ie-l1-1-0",                    "shlwapi"),
-    AS_ENT("api-ms-win-shlwapi-winrt-storage-l1-1-1",         "shlwapi"),
-    /* Hosted extension contracts (ext-ms-win-*) */
-    AS_ENT("ext-ms-win-com-ole32-l1-1-0",                     "ole32"),
-    AS_ENT("ext-ms-win-com-ole32-l1-1-1",                     "ole32"),
-    AS_ENT("ext-ms-win-dwmapi-ext-l1-1-0",                    "dwmapi"),
-    AS_ENT("ext-ms-win-dx-d3dkmt-dxcore-l1-1-0",              "dxcore"),
-    AS_ENT("ext-ms-win-gdi-dc-create-l1-1-0",                 "gdi32"),
-    AS_ENT("ext-ms-win-gdi-dc-l1-2-0",                        "gdi32"),
-    AS_ENT("ext-ms-win-gdi-devcaps-l1-1-0",                   "gdi32"),
-    AS_ENT("ext-ms-win-gdi-draw-l1-1-0",                      "gdi32"),
-    AS_ENT("ext-ms-win-gdi-font-l1-1-0",                      "gdi32"),
-    AS_ENT("ext-ms-win-gdi-metafile-l1-1-0",                  "gdi32"),
-    AS_ENT("ext-ms-win-gdi-path-l1-1-0",                      "gdi32"),
-    AS_ENT("ext-ms-win-gdi-render-l1-1-0",                    "gdi32"),
-    AS_ENT("ext-ms-win-gdi-rgn-l1-1-0",                       "gdi32"),
-    AS_ENT("ext-ms-win-imm-l1-1-0",                           "imm32"),
-    AS_ENT("ext-ms-win-ntuser-dialogbox-l1-1-0",              "user32"),
-    AS_ENT("ext-ms-win-ntuser-draw-l1-1-0",                   "user32"),
-    AS_ENT("ext-ms-win-ntuser-gui-l1-1-0",                    "user32"),
-    AS_ENT("ext-ms-win-ntuser-keyboard-l1-1-0",               "user32"),
-    AS_ENT("ext-ms-win-ntuser-menu-l1-1-0",                   "user32"),
-    AS_ENT("ext-ms-win-ntuser-message-l1-1-0",                "user32"),
-    AS_ENT("ext-ms-win-ntuser-misc-l1-1-0",                   "user32"),
-    AS_ENT("ext-ms-win-ntuser-mouse-l1-1-0",                  "user32"),
-    AS_ENT("ext-ms-win-ntuser-rectangle-ext-l1-1-0",          "user32"),
-    AS_ENT("ext-ms-win-ntuser-server-l1-1-0",                 "user32"),
-    AS_ENT("ext-ms-win-ntuser-synch-l1-1-0",                  "user32"),
-    AS_ENT("ext-ms-win-ntuser-sysparams-ext-l1-1-0",          "user32"),
-    AS_ENT("ext-ms-win-ntuser-uicontext-ext-l1-1-0",          "user32"),
-    AS_ENT("ext-ms-win-ntuser-window-l1-1-0",                 "user32"),
-    AS_ENT("ext-ms-win-ntuser-window-l1-1-1",                 "user32"),
-    AS_ENT("ext-ms-win-ntuser-windowclass-l1-1-0",            "user32"),
-    AS_ENT("ext-ms-win-ntuser-windowstation-l1-1-0",          "user32"),
-    AS_ENT("ext-ms-win-ole32-bindctx-l1-1-0",                 "ole32"),
-    AS_ENT("ext-ms-win-oleaut32-l1-1-0",                      "oleaut32"),
-    AS_ENT("ext-ms-win-rtcore-ntuser-dc-access-l1-1-0",       "user32"),
-    AS_ENT("ext-ms-win-rtcore-ntuser-dpi-l1-1-0",             "user32"),
-    AS_ENT("ext-ms-win-rtcore-ntuser-window-ext-l1-1-0",      "user32"),
-    AS_ENT("ext-ms-win-shell-shell32-l1-2-0",                 "shell32"),
-    AS_ENT("ext-ms-win-uxtheme-themes-l1-1-0",                "uxtheme"),
-    /* Known in-schema but unhosted extension contracts (ValueCount = 0) */
-    AS_NONE("ext-ms-win-wer-reporting-l1-1-0"),
+#include "apiset_schema.inc"
 };
 #undef AS_ENT
 #undef AS_NONE
 
-/* Match `lname` (lowercase, no ".dll") against apiset_schema by exact name or prefix before last '-'.
- * Returns pointer to matching entry, or nullptr if not explicitly listed. */
+/* Binary search apiset_schema[] (strictly sorted by major-minor prefix before last '-') in O(log N). */
 static const apiset_entry *apiset_schema_find(const char *lname)
 {
-    size_t len = strlen(lname);
+    if (!lname) return nullptr;
     const char *dash = strrchr(lname, '-');
-    size_t plen = dash ? (size_t)(dash - lname) : len;
-    const apiset_entry *prefix_hit = nullptr;
-    for (const auto &e : apiset_schema) {
-        if (!strcmp(e.name, lname)) return &e;
-        if (!prefix_hit && dash) {
-            const char *ed = strrchr(e.name, '-');
-            size_t eplen = ed ? (size_t)(ed - e.name) : strlen(e.name);
-            if (eplen == plen && !memcmp(e.name, lname, plen)) prefix_hit = &e;
-        }
+    size_t plen = dash ? (size_t)(dash - lname) : strlen(lname);
+    size_t lo = 0, hi = sizeof apiset_schema / sizeof *apiset_schema;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        const char *en = apiset_schema[mid].name;
+        const char *ed = strrchr(en, '-');
+        size_t eplen = ed ? (size_t)(ed - en) : strlen(en);
+        size_t minlen = plen < eplen ? plen : eplen;
+        int c = memcmp(en, lname, minlen);
+        if (!c) c = (eplen < plen) ? -1 : (eplen > plen) ? 1 : 0;
+        if (!c) return &apiset_schema[mid];
+        if (c < 0) lo = mid + 1; else hi = mid;
     }
-    return prefix_hit;
+    return nullptr;
 }
 
 static bool apiset_lookup(const char *lname, const char **host, const char **host_dll)
 {
-    if (!lname) return false;
-    bool is_api = !strncmp(lname, "api-ms-win-", 11);
-    bool is_ext = !is_api && !strncmp(lname, "ext-ms-win-", 11);
-    if (!is_api && !is_ext) return false;
+    if (!lname || !is_apiset_name(lname)) return false;
     if (!contract_suffix(lname) || apiset_newer_than_reported(lname)) return false;
     if (const apiset_entry *e = apiset_schema_find(lname)) {
         if (!e->host) return false;
@@ -494,17 +192,24 @@ static bool apiset_lookup(const char *lname, const char **host, const char **hos
         if (host_dll) *host_dll = e->host_dll;
         return true;
     }
-    /* Prefix-based fallback for valid Windows 10 contracts not enumerated individually above. */
+    /* Prefix-based fallback ONLY for known Windows 10 contract families (never matching bogus or Win11-only sets). */
     auto set = [&](const char *h, const char *hd) -> bool {
         if (host) *host = h;
         if (host_dll) *host_dll = hd;
         return true;
     };
-    if (is_api) {
+    if (!strncmp(lname, "api-ms-win-", 11)) {
         if (!strncmp(lname, "api-ms-win-crt-", 15))             return set("ucrtbase", "ucrtbase.dll");
+        if (!strncmp(lname, "api-ms-win-core-com-l2-", 23))     return set("ole32", "ole32.dll");
         if (!strncmp(lname, "api-ms-win-core-com-", 20) ||
+            !strncmp(lname, "api-ms-win-core-marshal-", 24) ||
             !strncmp(lname, "api-ms-win-core-winrt-", 22) ||
             !strncmp(lname, "api-ms-win-ro-", 14))              return set("combase", "combase.dll");
+        if (!strncmp(lname, "api-ms-win-core-biplmapi-", 25) ||
+            !strncmp(lname, "api-ms-win-core-biptcltapi-", 27) ||
+            !strncmp(lname, "api-ms-win-core-psm-", 20))        return set("twinapi.appcore", "twinapi.appcore.dll");
+        if (!strncmp(lname, "api-ms-win-core-multipleproviderrouter-", 39)) return set("mpr", "mpr.dll");
+        if (!strncmp(lname, "api-ms-win-core-slapi-", 22))      return set("slc", "slc.dll");
         if (!strncmp(lname, "api-ms-win-core-kernel32-", 25))   return set("kernel32", "kernel32.dll");
         if (!strncmp(lname, "api-ms-win-core-shlwapi-", 24) ||
             !strncmp(lname, "api-ms-win-core-url-", 20) ||
@@ -512,13 +217,17 @@ static bool apiset_lookup(const char *lname, const char **host, const char **hos
         if (!strncmp(lname, "api-ms-win-core-version", 23))     return set("version", "version.dll");
         if (!strncmp(lname, "api-ms-win-shcore-", 18))          return set("shcore", "shcore.dll");
         if (!strncmp(lname, "api-ms-win-shell-", 17))           return set("shell32", "shell32.dll");
+        if (!strncmp(lname, "api-ms-win-rtcore-ole32-", 24))    return set("ole32", "ole32.dll");
         if (!strncmp(lname, "api-ms-win-ntuser-", 18) ||
             !strncmp(lname, "api-ms-win-rtcore-ntuser-", 25))   return set("user32", "user32.dll");
+        if (!strncmp(lname, "api-ms-win-dwmapi-", 18))          return set("dwmapi", "dwmapi.dll");
+        if (!strncmp(lname, "api-ms-win-dx-d3dkmt-", 21))       return set("gdi32", "gdi32.dll");
         if (!strncmp(lname, "api-ms-win-gdi-", 15))             return set("gdi32", "gdi32.dll");
         if (!strncmp(lname, "api-ms-win-ole32-", 17))           return set("ole32", "ole32.dll");
         if (!strncmp(lname, "api-ms-win-oleaut32-", 20))        return set("oleaut32", "oleaut32.dll");
         if (!strncmp(lname, "api-ms-win-rpc-", 15))             return set("rpcrt4", "rpcrt4.dll");
         if (!strncmp(lname, "api-ms-win-service-", 19))         return set("sechost", "sechost.dll");
+        if (!strncmp(lname, "api-ms-win-security-activedirectoryclient-", 42)) return set("ntdsapi", "ntdsapi.dll");
         if (!strncmp(lname, "api-ms-win-security-base-", 25))   return set("kernelbase", "kernelbase.dll");
         if (!strncmp(lname, "api-ms-win-security-sddl-", 25) ||
             !strncmp(lname, "api-ms-win-security-credentials-", 32) ||
@@ -526,11 +235,13 @@ static bool apiset_lookup(const char *lname, const char **host, const char **hos
             !strncmp(lname, "api-ms-win-security-audit-", 26))  return set("sechost", "sechost.dll");
         if (!strncmp(lname, "api-ms-win-security-cryptoapi-", 30)) return set("cryptsp", "cryptsp.dll");
         if (!strncmp(lname, "api-ms-win-security-", 20))        return set("advapi32", "advapi32.dll");
+        if (!strncmp(lname, "api-ms-win-eventing-tdh-", 24))    return set("tdh", "tdh.dll");
         if (!strncmp(lname, "api-ms-win-eventing-provider-", 29)) return set("kernelbase", "kernelbase.dll");
         if (!strncmp(lname, "api-ms-win-eventing-", 20))        return set("sechost", "sechost.dll");
         if (!strncmp(lname, "api-ms-win-eventlog-", 20))        return set("advapi32", "advapi32.dll");
         if (!strncmp(lname, "api-ms-win-power-", 17))           return set("powrprof", "powrprof.dll");
         if (!strncmp(lname, "api-ms-win-devices-", 19))         return set("cfgmgr32", "cfgmgr32.dll");
+        if (!strncmp(lname, "api-ms-win-gaming-tcui-", 23))     return set("gamingtcui", "gamingtcui.dll");
         if (!strncmp(lname, "api-ms-win-mm-", 14))              return set("winmm", "winmm.dll");
         if (!strncmp(lname, "api-ms-win-http-", 16))            return set("winhttp", "winhttp.dll");
         if (!strncmp(lname, "api-ms-win-networking-", 22))      return set("ws2_32", "ws2_32.dll");
@@ -541,10 +252,36 @@ static bool apiset_lookup(const char *lname, const char **host, const char **hos
         if (!strncmp(lname, "api-ms-win-downlevel-ole32-", 27))   return set("combase", "combase.dll");
         if (!strncmp(lname, "api-ms-win-downlevel-version-", 29)) return set("version", "version.dll");
         if (!strncmp(lname, "api-ms-win-downlevel-advapi32-", 30)) return set("advapi32", "advapi32.dll");
-        if (!strncmp(lname, "api-ms-win-dx-", 14))              return set("dxcore", "dxcore.dll");
-        return set("kernelbase", "kernelbase.dll");
+        if (!strncmp(lname, "api-ms-win-downlevel-kernel32-", 30)) return set("kernelbase", "kernelbase.dll");
+        if (!strncmp(lname, "api-ms-win-downlevel-normaliz-", 30)) return set("kernelbase", "kernelbase.dll");
+        /* Known Win10 api-ms-win-core-* minor revision fallbacks */
+        static const char *const kbase_cores[] = {
+            "api-ms-win-core-console-", "api-ms-win-core-datetime-", "api-ms-win-core-debug-",
+            "api-ms-win-core-delayload-", "api-ms-win-core-errorhandling-", "api-ms-win-core-fibers-",
+            "api-ms-win-core-file-", "api-ms-win-core-handle-", "api-ms-win-core-heap-",
+            "api-ms-win-core-interlocked-", "api-ms-win-core-io-", "api-ms-win-core-libraryloader-",
+            "api-ms-win-core-localization-", "api-ms-win-core-memory-", "api-ms-win-core-namedpipe-",
+            "api-ms-win-core-processenvironment-", "api-ms-win-core-processthreads-",
+            "api-ms-win-core-profile-", "api-ms-win-core-realtime-", "api-ms-win-core-registry-",
+            "api-ms-win-core-string-", "api-ms-win-core-synch-", "api-ms-win-core-sysinfo-",
+            "api-ms-win-core-systemtopology-", "api-ms-win-core-threadpool-", "api-ms-win-core-timezone-",
+            "api-ms-win-core-util-", "api-ms-win-core-wow64-",
+        };
+        for (const char *pfx : kbase_cores)
+            if (!strncmp(lname, pfx, strlen(pfx))) return set("kernelbase", "kernelbase.dll");
+        return false;
     }
-    /* Extension contracts (ext-ms-win-*): only hosted families resolve; unhosted sets return false. */
+    /* Extension contracts (ext-ms-win-* / ext-ms-onecore-*): specific substrings BEFORE generic ones. */
+    if (strstr(lname, "-gdiplus-"))  return set("gdiplus", "gdiplus.dll");
+    if (strstr(lname, "-d3dkmt-dxcore-")) return set("dxcore", "dxcore.dll");
+    if (strstr(lname, "-d3dkmt-"))   return set("gdi32", "gdi32.dll");
+    if (strstr(lname, "-ddraw-"))    return set("ddraw", "ddraw.dll");
+    if (strstr(lname, "-dinput8-"))  return set("dinput8", "dinput8.dll");
+    if (strstr(lname, "-shdocvw-"))  return set("shdocvw", "shdocvw.dll");
+    if (strstr(lname, "-comctl32-")) return set("comctl32", "comctl32.dll");
+    if (strstr(lname, "-comdlg32-")) return set("comdlg32", "comdlg32.dll");
+    if (strstr(lname, "-propsys-"))  return set("propsys", "propsys.dll");
+    if (strstr(lname, "-shlwapi-"))  return set("shlwapi", "shlwapi.dll");
     if (strstr(lname, "-ntuser-") || strstr(lname, "-user32-") || strstr(lname, "-kernel-user32")) return set("user32", "user32.dll");
     if (strstr(lname, "-gdi-"))      return set("gdi32", "gdi32.dll");
     if (strstr(lname, "-uxtheme-"))  return set("uxtheme", "uxtheme.dll");
@@ -552,11 +289,9 @@ static bool apiset_lookup(const char *lname, const char **host, const char **hos
     if (strstr(lname, "-imm-"))      return set("imm32", "imm32.dll");
     if (strstr(lname, "-shcore-"))   return set("shcore", "shcore.dll");
     if (strstr(lname, "-shell-") || strstr(lname, "-shell32-")) return set("shell32", "shell32.dll");
-    if (strstr(lname, "-shlwapi-"))  return set("shlwapi", "shlwapi.dll");
     if (strstr(lname, "-oleaut32-")) return set("oleaut32", "oleaut32.dll");
     if (strstr(lname, "-ole32-") || strstr(lname, "-ole-")) return set("ole32", "ole32.dll");
     if (strstr(lname, "-com-"))      return set("combase", "combase.dll");
-    if (strstr(lname, "-dx-"))       return set("dxcore", "dxcore.dll");
     return false;
 }
 
@@ -703,7 +438,8 @@ void tt_apiset_map_init(void)
             if (ch >= 'A' && ch <= 'Z') ch = (unsigned char)(ch + 32);
             hash = hash * HASH_FACTOR + ch;
         }
-        entries[i].Flags = e->host_dll ? 1u /* API_SET_SCHEMA_ENTRY_FLAGS_SEALED */ : 0u;
+        entries[i].Flags = (e->host_dll ? 1u /* API_SET_SCHEMA_ENTRY_FLAGS_SEALED */ : 0u) |
+                           (!strncmp(e->name, "ext-ms-", 7) ? 2u /* API_SET_SCHEMA_ENTRY_FLAGS_EXTENSION */ : 0u);
         entries[i].NameOffset = noff;
         entries[i].NameLength = nlen;
         entries[i].HashedLength = (ULONG)(hchars * 2u);
@@ -718,7 +454,7 @@ void tt_apiset_map_init(void)
             values[vi].ValueLength = it->second.second;
             vi++;
         } else {
-            entries[i].ValueOffset = val_off + vi * (ULONG)sizeof(API_SET_VALUE_ENTRY_V6);
+            entries[i].ValueOffset = 0;
             entries[i].ValueCount = 0;
         }
         hashes[i].Hash = hash;
@@ -746,17 +482,11 @@ const char *tt_loader::builtin_group(const char *lname /* lowercase, no .dll */,
     if (!strncmp(lname, "api-ms-win-crt-", 15) || !strcmp(lname, "ucrtbase") || !strncmp(lname, "msvcrt", 6) ||
         !strcmp(lname, "msvcr70") || !strcmp(lname, "msvcr71"))
         return "msvcrt";
-    if (!strncmp(lname, "api-ms-win-", 11) || !strncmp(lname, "ext-ms-win-", 11)) {
-        if (apiset_newer_than_reported(lname)) return NULL;
-        if (!strncmp(lname, "api-ms-win-power-", 17)) return "powrprof";
-        /* API sets whose host lives in the user32 group: user, GDI, shell, COM and the
-         * "downlevel" sets named after user32/shell32/shlwapi/ole32/oleaut32 */
-        static const char *const user_sets[] = { "-ntuser-", "-gdi-", "-shell-", "-shcore-", "-shlwapi-", "-com-",
-            "-ole32-", "-oleaut32-", "-uxtheme-", "-dwmapi-", "-user32-", "-shell32-", "-ole-", "-imm-", "-dx-", "-kernel-user32" };
-        for (const char *u : user_sets) if (strstr(lname, u)) return "user32";
-        return "kernel32";
+    if (is_apiset_name(lname)) {
+        const char *host = apiset_resolve_host(lname);
+        return host ? builtin_group(host, present) : NULL;
     }
-    if (!strncmp(lname, "xinput", 6)) return "user32";
+    if (!strncmp(lname, "xinput", 6)) return "xinput";
     /* the CLR shim (src/mscoree.cpp): a builtin only while the .NET Framework is installed; before that
      * it is a missing DLL, which installs the framework (src/redist.cpp) */
     if (!strcmp(lname, "mscoree")) { return !present || tt_mscoree_present() ? "mscoree" : NULL; }
@@ -781,9 +511,11 @@ const char *tt_loader::builtin_group(const char *lname /* lowercase, no .dll */,
     if (!strcmp(lname, "ddraw") || !strcmp(lname, "ddraw_")) return "ddraw";
     /* GDI+ (src/gdiplus*.cpp): the builtin; TITANIA_GDIPLUS=proton prefers Wine's/Proton's PE gdiplus.dll
      * (loader.cpp wine_dll_allowed) */
-    if (!strcmp(lname, "gdiplus")) return "user32";
-    if (!strcmp(lname, "xaudio2_8") || !strcmp(lname, "xaudio2_9") || !strcmp(lname, "xaudio2_9redist") ||
-        !strcmp(lname, "hrtfapo")) return "user32";   /* src/xaudio2.cpp, src/xaudio2_hrtf.cpp */
+    if (!strcmp(lname, "gdiplus")) return "gdiplus";
+    if (!strcmp(lname, "xaudio2_8")) return "xaudio2_8";
+    if (!strcmp(lname, "xaudio2_9")) return "xaudio2_9";
+    if (!strcmp(lname, "xaudio2_9redist")) return "xaudio2_9redist";
+    if (!strcmp(lname, "hrtfapo")) return "hrtfapo";   /* src/xaudio2.cpp, src/xaudio2_hrtf.cpp */
     for (const auto &b : builtins) if (!strcmp(lname, b.name)) return b.group;
     return NULL;
 }
@@ -909,9 +641,19 @@ static void *builtin_lookup_uncached(const char *dll, const char *lname, const c
         extern void *tt_anticheat_wine_export(const char *name);
         if (tt_anticheat_eos_process()) fn = tt_anticheat_wine_export(func);
     }
-    /* kernelbase (Windows 8+) also exports the shlwapi path/string and user32 character functions,
-     * which Titania keeps in the user32 group */
-    if (!fn && !strcmp(lname, "kernelbase") && func[0] != '#') fn = builtin_lookup_name("shlwapi", func);
+    /* kernelbase (Windows 8+) also exports shlwapi path/string, psapi, version, wmi ETW, and user32 Char* functions */
+    if (!fn && !strcmp(lname, "kernelbase") && func[0] != '#' && !is_per_dll_export(func)) {
+        fn = builtin_lookup_name("shlwapi", func);
+        if (!fn) fn = builtin_lookup_name("psapi", func);
+        if (!fn) fn = builtin_lookup_name("version", func);
+        if (!fn) fn = builtin_lookup_name("wmi", func);
+        if (!fn && (!strncmp(func, "Char", 4) || !strncmp(func, "IsChar", 6) || !strcmp(func, "LoadStringA") || !strcmp(func, "LoadStringW")))
+            fn = builtin_lookup_name("user32", func);
+    }
+    /* Windows 8+ Uniscribe in gdi32, BCrypt* in ncrypt, mswsock exports in wsock32 */
+    if (!fn && !strcmp(lname, "gdi32") && (!strncmp(func, "Script", 6) || !strcmp(func, "LpkPresent"))) fn = builtin_lookup_name("usp10", func);
+    if (!fn && !strcmp(lname, "ncrypt") && !strncmp(func, "BCrypt", 6)) fn = builtin_lookup_name("bcrypt", func);
+    if (!fn && !strcmp(lname, "wsock32") && func[0] != '#' && !is_per_dll_export(func)) fn = builtin_lookup_name("mswsock", func);
     /* ntdll also exports a C-runtime subset (_vsnprintf, memcpy, _wcsicmp, ...): the msvcrt implementations */
     if (!fn && !strcmp(lname, "ntdll") && (func[0] == '_' || (func[0] >= 'a' && func[0] <= 'z'))) fn = builtin_lookup_name("msvcrt", func);
     /* combase (Windows 8+) holds COM (ole32, user32 group) and the WinRT runtime (Ro*, Windows*String: kernel32 group) */
@@ -941,31 +683,54 @@ static WINAPI BOOL tt_IsApiSetImplemented(const char *name)
  * whether the name is in the schema (the sets of Windows 10 19045: every api-/ext- contract name but the newer
  * ones); a name that is no contract name is ST_INVALID_PARAMETER there, not present for the plain call. */
 constexpr NTSTATUS ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D;
-static bool apiset_name(const UNICODE_STRING *ns, char *out, size_t outsz)
+constexpr NTSTATUS ST_ACCESS_VIOLATION  = (NTSTATUS)0xC0000005;
+static int apiset_name(const UNICODE_STRING *ns, char *out, size_t outsz)
 {
-    if (!ns || !ns->Buffer) return false;
-    size_t n = ns->Length / sizeof(WCHAR);
-    if (n == 0 || n >= outsz) return false;
-    for (size_t i = 0; i < n; i++) { if (ns->Buffer[i] >= 0x80) return false; out[i] = (char)ns->Buffer[i]; }
+    if (!ns) return -1;   /* invalid parameter */
+    if (!tt_mem_readable(ns, sizeof *ns)) return -2;   /* access violation */
+    UNICODE_STRING u = {};
+    memcpy(&u, ns, sizeof u);
+    if ((u.Length & 1u) || !u.Length || !u.Buffer) return -1;
+    size_t n = u.Length / sizeof(WCHAR);
+    if (n >= outsz) return -1;
+    if (!tt_mem_readable(u.Buffer, u.Length)) return -2;
+    for (size_t i = 0; i < n; i++) {
+        WCHAR ch = 0;
+        memcpy(&ch, u.Buffer + i, sizeof ch);
+        if (ch >= 0x80) return -1;
+        out[i] = (char)ch;
+    }
     out[n] = 0;
-    return true;
+    return 0;
 }
 static WINAPI NTSTATUS tt_ApiSetQueryApiSetPresence(const UNICODE_STRING *ns, BOOLEAN *present)
 {
     char name[128];
     if (!present) return ST_INVALID_PARAMETER;
-    *present = apiset_name(ns, name, sizeof name) && tt_IsApiSetImplemented(name);
+    if (!tt_mem_writable(present, sizeof *present)) return ST_ACCESS_VIOLATION;
+    int rc = apiset_name(ns, name, sizeof name);
+    if (rc == -2) return ST_ACCESS_VIOLATION;
+    BOOLEAN p = (rc == 0) && tt_IsApiSetImplemented(name);
+    memcpy(present, &p, sizeof p);
     return STATUS_SUCCESS;
 }
 static WINAPI NTSTATUS tt_ApiSetQueryApiSetPresenceEx(const UNICODE_STRING *ns, BOOLEAN *in_schema, BOOLEAN *present)
 {
     char name[128], lname[128];
     if (!in_schema || !present) return ST_INVALID_PARAMETER;
-    if (!apiset_name(ns, name, sizeof name)) return ST_INVALID_PARAMETER;
+    if (!tt_mem_writable(in_schema, sizeof *in_schema) || !tt_mem_writable(present, sizeof *present))
+        return ST_ACCESS_VIOLATION;
+    int rc = apiset_name(ns, name, sizeof name);
+    if (rc == -2) return ST_ACCESS_VIOLATION;
+    if (rc != 0) return ST_INVALID_PARAMETER;
     base_name_lower(name, lname, sizeof lname, true);
     if ((strncmp(lname, "api-", 4) && strncmp(lname, "ext-", 4)) || !contract_suffix(lname)) return ST_INVALID_PARAMETER;
-    *in_schema = !apiset_newer_than_reported(lname);
-    *present = tt_IsApiSetImplemented(name);
+    const apiset_entry *e = apiset_schema_find(lname);
+    BOOLEAN ins = e != nullptr;
+    BOOLEAN pres = e ? (e->host != nullptr) : tt_IsApiSetImplemented(name);
+    if (pres) ins = TRUE;
+    memcpy(in_schema, &ins, sizeof ins);
+    memcpy(present, &pres, sizeof pres);
     return STATUS_SUCCESS;
 }
 TT_EXPORTS("kernel32", loader_apiset, TT_X(IsApiSetImplemented))
@@ -1049,7 +814,16 @@ static void *builtin_lookup_scan(const char *dll, const char *func)
         for (size_t i = 0; i < t->count; i++)
             if (!strcmp(t->exports[i].name, func)) return t->exports[i].fn;
     }
-    if (group && !ord && strcmp(group, lname))
+    bool per_dll = is_per_dll_export(func);
+    bool ntdll_block_k32 = !strcmp(lname, "ntdll") &&
+        !((!strncmp(func, "Nt", 2) && func[2] >= 'A' && func[2] <= 'Z') ||
+          (!strncmp(func, "Rtl", 3) && func[3] >= 'A' && func[3] <= 'Z') ||
+          (!strncmp(func, "Zw", 2) && func[2] >= 'A' && func[2] <= 'Z') ||
+          !strcmp(func, "VerSetConditionMask") ||
+          !strcmp(func, "__C_specific_handler") ||
+          !strcmp(func, "_local_unwind") ||
+          !strncmp(func, "MD4", 3) || !strncmp(func, "MD5", 3) || !strncmp(func, "A_SHA", 5));
+    if (group && !ord && !per_dll && !ntdll_block_k32 && strcmp(group, lname))
         for (tt_export_table *t = export_tables; t; t = t->next) {
             if (strcmp(t->dll, group)) continue;
             for (size_t i = 0; i < t->count; i++)
@@ -1059,7 +833,7 @@ static void *builtin_lookup_scan(const char *dll, const char *func)
      * whether a conditional builtin is installed: it is its own group, and `group` was asked with the check (bug: a
      * file system walk for GameInputRedist.dll, about 20 system calls, for every table scan while GameInput was not
      * installed; under EOS Easy Anti-Cheat's tracing the game's start took so long that the anti-cheat gave up) */
-    if (group && !ord)
+    if (group && !ord && !per_dll && !ntdll_block_k32)
         for (tt_export_table *t = export_tables; t; t = t->next) {
             const char *tg = builtin_group(t->dll, false);
             if (!tg || strcmp(tg, group)) continue;

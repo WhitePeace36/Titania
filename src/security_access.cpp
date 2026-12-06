@@ -215,17 +215,17 @@ static bool sd_has_owner_group(const SD_ *sd)
 static NTSTATUS_S access_check_args(const SD_ *sd, HANDLE token_h, DWORD desired, const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen, token **tk, GENERIC_MAPPING_ *map_out, DWORD *plen_out)
 {
     *tk = nullptr;
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(privlen, sizeof(DWORD), &pst)) return (NTSTATUS_S)pst;
-    DWORD plen = 0;
-    memcpy(&plen, privlen, sizeof plen);
-    if (plen && !tt_probe_write_range(privs, plen, &pst)) return (NTSTATUS_S)pst;
     DWORD err;
     token *t = token_of(token_h, 0x8 /* TOKEN_QUERY */, &err);
     if (!t) return token_err_to_nt(token_h, err);
     if (!token_type_imp(t)) { token_unref(t); return (NTSTATUS_S)0xC000005C; }   /* STATUS_NO_IMPERSONATION_TOKEN */
     if ((t->kind & 0xFF) < 1) { token_unref(t); return (NTSTATUS_S)0xC00000A5; }   /* STATUS_BAD_IMPERSONATION_LEVEL */
     *tk = t;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(privlen, sizeof(DWORD), &pst)) return (NTSTATUS_S)pst;
+    DWORD plen = 0;
+    memcpy(&plen, privlen, sizeof plen);
+    if (plen && !tt_probe_write_range(privs, plen, &pst)) return (NTSTATUS_S)pst;
     if (!tt_probe_read_range(map, sizeof *map, &pst)) return (NTSTATUS_S)pst;
     memcpy(map_out, map, sizeof *map_out);
     if (sd && !probe_sd_read(sd, &pst)) return (NTSTATUS_S)pst;
@@ -1205,6 +1205,12 @@ typedef LONG NTSTATUS_S;
 struct obj_attrs_ { ULONG Length; void *root, *name; ULONG attrs; void *sd, *qos; };
 static WINAPI NTSTATUS_S tt_NtDuplicateToken(HANDLE src, DWORD access, obj_attrs_ *oa, BOOLEAN effective, int type, HANDLE *out)
 {
+    {
+        DWORD err = 0;
+        token *chk = token_of(src, 0x2 /* TOKEN_DUPLICATE */, &err);
+        if (!chk) return token_err_to_nt(src, err);
+        token_unref(chk);
+    }
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return (NTSTATUS_S)pst;
     obj_attrs_ local_oa = {};
@@ -1427,6 +1433,10 @@ static WINAPI NTSTATUS_S tt_NtImpersonateAnonymousToken(HANDLE thread_h)
 
 static WINAPI NTSTATUS_S tt_NtSetInformationToken(HANDLE token_h, int cls, void *info, ULONG len)
 {
+    DWORD err;
+    token *k = token_of(token_h, 0x80 /* TOKEN_ADJUST_DEFAULT */, &err);
+    if (!k) return token_err_to_nt(token_h, err);
+    token_unref(k);
     NTSTATUS pst = 0;
     if (len && !tt_probe_read_range(info, len, &pst)) return (NTSTATUS_S)pst;
     /* Probe inner guest SID/ACL pointers before delegating to advapi32!SetTokenInformation */
@@ -1446,10 +1456,6 @@ static WINAPI NTSTATUS_S tt_NtSetInformationToken(HANDLE token_h, int cls, void 
         memcpy(&sid_p, info, sizeof sid_p);
         if (sid_p && !probe_sid_read(sid_p, &pst)) return (NTSTATUS_S)pst;
     }
-    DWORD err;
-    token *k = token_of(token_h, 0x80 /* TOKEN_ADJUST_DEFAULT */, &err);
-    if (!k) return token_err_to_nt(token_h, err);
-    token_unref(k);
     typedef BOOL (WINAPI *sti_t)(HANDLE, int, void *, DWORD);
     auto fn = (sti_t)tt_builtin_lookup("advapi32", "SetTokenInformation");
     if (!fn) return (NTSTATUS_S)0xC0000002;
@@ -1514,6 +1520,11 @@ static WINAPI NTSTATUS_S tt_NtCreateLowBoxToken(HANDLE *out, HANDLE base_token, 
                                                 const void *pkg_sid, ULONG cap_count, const void *caps,
                                                 ULONG handle_count, const HANDLE *handles)
 {
+    DWORD err;
+    token *src = token_of(base_token, 0x2 /* TOKEN_DUPLICATE */, &err);
+    if (!src) return token_err_to_nt(base_token, err);
+    struct Unref { token *k; ~Unref() { token_unref(k); } } u = { src };
+
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return (NTSTATUS_S)pst;
     obj_attrs_ oa_copy = {};
@@ -1537,11 +1548,6 @@ static WINAPI NTSTATUS_S tt_NtCreateLowBoxToken(HANDLE *out, HANDLE base_token, 
             !handles || !tt_probe_read_range(handles, h_bytes, &pst))
             return (NTSTATUS_S)0xC0000005;
     }
-
-    DWORD err;
-    token *src = token_of(base_token, 0x2 /* TOKEN_DUPLICATE */, &err);
-    if (!src) return token_err_to_nt(base_token, err);
-    struct Unref { token *k; ~Unref() { token_unref(k); } } u = { src };
 
     token *n = token_copy(src, src->kind);
     if (!n) return (NTSTATUS_S)0xC000009A;

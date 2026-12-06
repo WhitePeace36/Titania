@@ -282,6 +282,7 @@ tests/p3_sec_442.c      ^p3_sec_442\b
 src/oledlg.cpp          ^(apiset_parity_447|export_parity|builtin)\b
 src/wmi.cpp             ^(wmi|apiset_parity_447|compat)\b
 tests/apiset_parity_447.c ^apiset_parity_447\b
+tests/sibling_sweep_455.c ^sibling_sweep_455\b
 src/atl.cpp             ^(p3_kernel_sat_445|export_parity|builtin)\b
 src/atlthunk.cpp        ^(p3_kernel_sat_445|export_parity|builtin)\b
 src/powrprof.cpp        ^(p3_kernel_sat_445|wtsapi|kernelext|export_parity|builtin)\b

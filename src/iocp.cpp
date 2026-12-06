@@ -1110,12 +1110,12 @@ static DWORD map_iocp_access(DWORD a)
 
 static WINAPI NTSTATUS tt_NtCancelIoFile(HANDLE h, IOSB_ *iosb)
 {
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(iosb, sizeof *iosb, &pst)) return pst;
     if (iocp_pseudo_handle(h, true)) return (NTSTATUS)0xC0000024;                     /* STATUS_OBJECT_TYPE_MISMATCH */
     tt::Ref o = tt::handle(h, 0);
     if (!o) return (NTSTATUS)0xC0000008;                                              /* STATUS_INVALID_HANDLE */
     if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET && !tt_http_queue_is(o.get())) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(iosb, sizeof *iosb, &pst)) return pst;
     cancel_all_kinds(o.get(), NULL, tt_current());
     IOSB_ out = {};
     memcpy(iosb, &out, sizeof out);
@@ -1124,12 +1124,12 @@ static WINAPI NTSTATUS tt_NtCancelIoFile(HANDLE h, IOSB_ *iosb)
 
 static WINAPI NTSTATUS tt_NtCancelIoFileEx(HANDLE h, IOSB_ *req, IOSB_ *iosb)
 {
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(iosb, sizeof *iosb, &pst)) return pst;
     if (iocp_pseudo_handle(h, true)) return (NTSTATUS)0xC0000024;                     /* STATUS_OBJECT_TYPE_MISMATCH */
     tt::Ref o = tt::handle(h, 0);
     if (!o) return (NTSTATUS)0xC0000008;                                              /* STATUS_INVALID_HANDLE */
     if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET && !tt_http_queue_is(o.get())) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(iosb, sizeof *iosb, &pst)) return pst;
     bool any = cancel_all_kinds(o.get(), (OVERLAPPED_ *)req, NULL);
     NTSTATUS st = any ? 0 : (NTSTATUS)0xC0000225;                                     /* STATUS_NOT_FOUND */
     IOSB_ out = {};
@@ -1283,13 +1283,13 @@ static WINAPI LONG tt_NtOpenIoCompletion(HANDLE *out, DWORD access, const void *
 
 static WINAPI LONG tt_NtQueryIoCompletion(HANDLE h, ULONG info_class, void *buf, ULONG len, ULONG *ret_len)
 {
+    if (info_class != 0 /* IoCompletionBasicInformation */) return (LONG)0xC0000003; /* STATUS_INVALID_INFO_CLASS */
+    ULONG need = sizeof(ULONG);
+    tt::Ref o;
+    if (LONG err = iocp_ref(h, 0x1 /* IO_COMPLETION_QUERY_STATE */, o)) return err;
     NTSTATUS pst = 0;
     if (ret_len && !tt_probe_write_range(ret_len, sizeof *ret_len, &pst)) return (LONG)pst;
     if (len && !tt_probe_write_range(buf, len, &pst)) return (LONG)pst;
-    tt::Ref o;
-    if (LONG err = iocp_ref(h, 0x1 /* IO_COMPLETION_QUERY_STATE */, o)) return err;
-    if (info_class != 0 /* IoCompletionBasicInformation */) return (LONG)0xC0000003; /* STATUS_INVALID_INFO_CLASS */
-    ULONG need = sizeof(ULONG);
     if (ret_len) memcpy(ret_len, &need, sizeof need);
     if (len != need) return (LONG)0xC0000004; /* STATUS_INFO_LENGTH_MISMATCH */
     ULONG depth = (ULONG)__atomic_load_n(&o->u.iocp.queued, __ATOMIC_ACQUIRE);
@@ -1354,6 +1354,8 @@ static WINAPI LONG tt_NtSetIoCompletion(HANDLE h, ULONG_PTR key, void *ctx, LONG
 }
 static WINAPI LONG tt_NtRemoveIoCompletion(HANDLE h, ULONG_PTR *key, void **ctx, IOSB_ *io, LONGLONG *timeout)
 {
+    tt::Ref o;
+    if (LONG err = iocp_ref(h, 0x2 /* IO_COMPLETION_MODIFY_STATE */, o)) return err;
     NTSTATUS st = 0;
     if ((key && !tt_probe_write_range(key, sizeof *key, &st)) ||
         (ctx && !tt_probe_write_range(ctx, sizeof *ctx, &st)) ||
@@ -1365,8 +1367,6 @@ static WINAPI LONG tt_NtRemoveIoCompletion(HANDLE h, ULONG_PTR *key, void **ctx,
         if (!tt_probe_read_i64(timeout, &tv, &st)) return (LONG)st;
         ms = tt_nt_timeout_val_ms(tv);
     }
-    tt::Ref o;
-    if (LONG err = iocp_ref(h, 0x2 /* IO_COMPLETION_MODIFY_STATE */, o)) return err;
     packet pk; size_t n;
     int r = port_remove(port_of(o.get()), &pk, 1, &n, ms, false);
     if (r != PR_OK) return r == PR_ABANDONED ? 0x80 /* STATUS_ABANDONED_WAIT_0 */ : 0x102;   /* STATUS_TIMEOUT */
@@ -1380,6 +1380,8 @@ struct FIOCI_ { ULONG_PTR CompletionKey; ULONG_PTR CompletionValue; IOSB_ IoStat
 static WINAPI LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULONG count, ULONG *written, LONGLONG *timeout, BOOLEAN alertable)
 {
     if (!count) return (LONG)0xC000000D;
+    tt::Ref o;
+    if (LONG err = iocp_ref(h, 0x2 /* IO_COMPLETION_MODIFY_STATE */, o)) return err;
     NTSTATUS st = 0;
     if (!info || !written || (size_t)count > (~(size_t)0) / sizeof(FIOCI_)) return (LONG)0xC0000005;
     if (!tt_probe_write_range(info, (size_t)count * sizeof(FIOCI_), &st) ||
@@ -1391,8 +1393,6 @@ static WINAPI LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULONG count
         if (!tt_probe_read_i64(timeout, &tv, &st)) return (LONG)st;
         ms = tt_nt_timeout_val_ms(tv);
     }
-    tt::Ref o;
-    if (LONG err = iocp_ref(h, 0x2 /* IO_COMPLETION_MODIFY_STATE */, o)) return err;
     packet pk[64]; size_t n;
     int r = port_remove(port_of(o.get()), pk, count > 64 ? 64 : count, &n, ms, alertable);
     ULONG w = (ULONG)n;

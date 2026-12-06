@@ -797,6 +797,7 @@ static void stubs_init(void)
     for (unsigned i = 0; i < NSYS; i++)
         t[i] = tt_nt_syscall_fn[i] ? tt_relay_wrap_export(tt_nt_syscall_fn[i], "ntdll.dll", sc_list[i].name) : (void *)tt_syscall_unimpl_stub;
     mprotect(p, TABLE_SPAN, PROT_READ);
+    tt_vm_hide_range(p, TABLE_SPAN);
     tt_kuser_put32(0x308, 1);   /* SystemCall: the stubs take the jne */
     unnamed_register();
     stubs_on = true;

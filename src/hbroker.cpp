@@ -65,7 +65,7 @@ enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5, 
  * INFO's tt_rthread_info, LIST's entries with their count in r.handle) */
 struct hb_tt { uint32_t il, arg; };
 /* HB_VM: m.handle the call (TT_VM_*), m.access the runtime's machine, m.flags 4 (PINFO): connect fast, 8: a query (call); the request and the answer in m.path */
-struct hb_vm { uint64_t addr, size, hi; uint32_t type, prot, old, err, il, pad; tt_vm_mbi mbi; };
+struct hb_vm { uint64_t addr, size, hi; uint32_t type, prot, old, err, il, ntst; tt_vm_mbi mbi; };
 struct hb_msg {
     uint32_t op, handle, flags, access;   /* flags: 1 inheritable, 2 close the source (GET) */
     int32_t status;                       /* reply: 0 or a Win32 error */
@@ -550,11 +550,22 @@ bool serve(int c, bool need_pidfd)
             break;
         }
         case TT_VM_FREE: {
-            NTSTATUS st = tt_virtual_free(addr, (SIZE_T)q.size, q.type);   /* (MEM_RELEASE with a size: STATUS_INVALID_PARAMETER) */
+            void *fb = NULL; SIZE_T fs = 0;
+            NTSTATUS st = tt_virtual_free(addr, (SIZE_T)q.size, q.type, &fb, &fs);   /* (MEM_RELEASE with a size: STATUS_INVALID_PARAMETER) */
+            a.ntst = (uint32_t)st;
+            a.addr = (uint64_t)(uintptr_t)fb;
+            a.size = (uint64_t)fs;
             err = !st ? 0 : st == (NTSTATUS)0xC000000D ? ERROR_INVALID_PARAMETER : 487 /* ERROR_INVALID_ADDRESS */;
             break;
         }
-        case TT_VM_PROTECT: { DWORD old = 0; err = tt_virtual_protect(addr, (SIZE_T)q.size, q.prot, &old); a.old = old; break; }
+        case TT_VM_PROTECT: {
+            DWORD old = 0;
+            NTSTATUS st = tt_virtual_protect_nt(addr, (SIZE_T)q.size, q.prot, &old);
+            a.ntst = (uint32_t)st;
+            err = tt_protect_nt_to_win(st);
+            a.old = old;
+            break;
+        }
         case TT_VM_QUERY: {
             struct { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) } mb;
             if (!tt_virtual_query(addr, &mb, sizeof mb, &err)) { if (!err) err = ERROR_INVALID_PARAMETER; break; }
@@ -1078,7 +1089,7 @@ DWORD tt_hbroker_debug(pid_t pid, int op, uint32_t arg, int fd, uint32_t *out)
     return 0;
 }
 /* a memory call in process pid (TT_VM_*, include/titania.h) */
-DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type, DWORD prot, uint64_t hi, uint64_t *out, tt_vm_mbi *mbi)
+DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type, DWORD prot, uint64_t hi, uint64_t *out, tt_vm_mbi *mbi, NTSTATUS *ntst_out, uint64_t *out_size)
 {
     static_assert(sizeof(hb_vm) <= sizeof(((hb_msg *)0)->path), "HB_VM in the message");
     hb_msg m = {}; m.op = HB_VM; m.handle = (uint32_t)op; m.access = TT_64 ? 0x8664u : 0x14Cu;
@@ -1095,8 +1106,10 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
     tt_hb_vm_noanswer = err == ERROR_INVALID_HANDLE || err == 109 /* ERROR_BROKEN_PIPE */ || err == 1460 || err == ERROR_NOT_SUPPORTED;
     if (err) return err == ERROR_INVALID_HANDLE || err == 109 /* ERROR_BROKEN_PIPE */ || err == 1460 ? ERROR_ACCESS_DENIED : err;
     hb_vm a; memcpy(&a, r.path, sizeof a);
+    if (ntst_out) *ntst_out = (NTSTATUS)a.ntst;
     if (a.err) return a.err;
     if (out) *out = op == TT_VM_PROTECT ? a.old : a.addr;
+    if (out_size) *out_size = a.size;
     if (mbi && op == TT_VM_QUERY) *mbi = a.mbi;
     return 0;
 }

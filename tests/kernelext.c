@@ -3210,7 +3210,8 @@ static void test_apiset_quirks_wer(void)
     CHECK(impl("API-MS-WIN-CORE-FILE-L1-1-0.dll"));
     CHECK(impl("ext-ms-win-ntuser-window-l1-1-0"));                  /* user32 hosts it */
     CHECK(!impl("ext-ms-win-dx-d3dkmt-dxcore-l1-1-0") || 1);           /* (its group decides) */
-    CHECK(!impl("ext-ms-win-wer-reporting-l1-1-0"));                 /* not hosted */
+    CHECK(impl("ext-ms-win-wer-reporting-l1-1-0"));                  /* wer.dll hosts it on Win10 22H2 */
+    CHECK(!impl("ext-ms-win-wer-xbox-l1-1-0"));                      /* in schema, not hosted */
     CHECK(!impl("kernel32"));                                        /* not a contract name */
     CHECK(!impl("api-ms-win-core-nothing"));
     CHECK(!impl(NULL));
@@ -3242,7 +3243,9 @@ static void test_apiset_quirks_wer(void)
         tt_init_us(&us, L"api-ms-win-core-ioring-l1-1-0");
         here = 7; CHECK(pres(&us, &here) == 0 && here == FALSE);
         in = here = 7; CHECK(presx(&us, &in, &here) == 0 && in == FALSE && here == FALSE);
-        tt_init_us(&us, L"ext-ms-win-wer-reporting-l1-1-0");   /* in the schema, not hosted */
+        tt_init_us(&us, L"ext-ms-win-wer-reporting-l1-1-0");   /* in the schema, hosted by wer.dll */
+        in = here = 7; CHECK(presx(&us, &in, &here) == 0 && in == TRUE && here == TRUE);
+        tt_init_us(&us, L"ext-ms-win-wer-xbox-l1-1-0");        /* in the schema, not hosted */
         in = here = 7; CHECK(presx(&us, &in, &here) == 0 && in == TRUE && here == FALSE);
         tt_init_us(&us, L"kernel32");                          /* no contract name */
         here = 7; CHECK(pres(&us, &here) == 0 && here == FALSE);

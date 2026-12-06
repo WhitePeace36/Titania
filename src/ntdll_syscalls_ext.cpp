@@ -1156,10 +1156,10 @@ static WINAPI NTSTATUS tt_NtSetInformationObject(HANDLE h, ULONG info_class, voi
     NTSTATUS st = 0;
     if (info_class != 4 /* ObjectHandleFlagInformation */) return ST_INVALID_INFO_CLASS;
     if (len != 2) return ST_INFO_LENGTH_MISMATCH;
-    if (!probe_rd(info, 2, &st)) return st;
     if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref r = tt::handle(h, 0);
     if (!r) return ST_INVALID_HANDLE;
+    if (!probe_rd(info, 2, &st)) return st;
     BYTE flags[2] = {};
     memcpy(flags, info, 2);
     uint8_t val = (flags[0] ? 1u : 0u) | (flags[1] ? 2u : 0u);
@@ -1329,15 +1329,15 @@ static WINAPI NTSTATUS tt_NtNotifyChangeDirectoryFile(HANDLE h, HANDLE event, vo
 
 static WINAPI NTSTATUS tt_NtSetEaFile(HANDLE h, IOSB_ *iosb, const void *buf, ULONG len)
 {
-    NTSTATUS st = 0;
-    if (!probe_wr(iosb, sizeof *iosb, &st)) return st;
-    if (!len || !probe_rd(buf, len, &st)) return len ? st : ST_INVALID_PARAMETER;
     if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref f = tt::handle(h, 0);
     if (!f) return ST_INVALID_HANDLE;
     if (f->type != TT_OBJ_FILE || f->u.file.fd < 0) return ST_OBJECT_TYPE_MISMATCH;
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x10 /* FILE_WRITE_EA */)) return ST_ACCESS_DENIED;
+    NTSTATUS st = 0;
+    if (!probe_wr(iosb, sizeof *iosb, &st)) return st;
+    if (!len || !probe_rd(buf, len, &st)) return len ? st : ST_INVALID_PARAMETER;
 
     /* Parse FILE_FULL_EA_INFORMATION entries: NextEntryOffset(4), Flags(1), EaNameLength(1), EaValueLength(2), Name+NUL+Val */
     const BYTE *p = (const BYTE *)buf;
@@ -1377,6 +1377,12 @@ static WINAPI NTSTATUS tt_NtQueryEaFile(HANDLE h, IOSB_ *iosb, void *buf, ULONG 
                                         const void *ea_list, ULONG ea_list_len, const ULONG *ea_index, BOOLEAN restart)
 {
     (void)restart;
+    if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
+    tt::Ref f = tt::handle(h, 0);
+    if (!f) return ST_INVALID_HANDLE;
+    if (f->type != TT_OBJ_FILE || f->u.file.fd < 0) return ST_OBJECT_TYPE_MISMATCH;
+    DWORD rights = tt_handle_access(h);
+    if (rights && !(rights & 0x08 /* FILE_READ_EA */)) return ST_ACCESS_DENIED;
     NTSTATUS st = 0;
     if (!probe_wr(iosb, sizeof *iosb, &st)) return st;
     if (len && !probe_wr(buf, len, &st)) return st;
@@ -1387,12 +1393,6 @@ static WINAPI NTSTATUS tt_NtQueryEaFile(HANDLE h, IOSB_ *iosb, void *buf, ULONG 
         memcpy(&start_idx, ea_index, sizeof start_idx);
         if (start_idx > 0) start_idx--; /* 1-based in NT */
     }
-    if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref f = tt::handle(h, 0);
-    if (!f) return ST_INVALID_HANDLE;
-    if (f->type != TT_OBJ_FILE || f->u.file.fd < 0) return ST_OBJECT_TYPE_MISMATCH;
-    DWORD rights = tt_handle_access(h);
-    if (rights && !(rights & 0x08 /* FILE_READ_EA */)) return ST_ACCESS_DENIED;
 
     std::vector<EaEntry> all;
     if (!ea_load(f->u.file.fd, all) || all.empty()) {
@@ -1488,8 +1488,6 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
                            const FILE_SEG_ELEM_ *segs, ULONG len, const int64_t *offset, const ULONG *key, bool is_write)
 {
     (void)apc; (void)apc_ctx; (void)key;
-    NTSTATUS st = 0;
-    if (!probe_wr(iosb, sizeof *iosb, &st)) return st;
     if (is_pseudo_handle(file_h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref f = tt::handle(file_h, 0);
     if (!f) return ST_INVALID_HANDLE;
@@ -1497,6 +1495,8 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
     DWORD rights = tt_handle_access(file_h);
     DWORD need_r = is_write ? 2u /* FILE_WRITE_DATA */ : 1u /* FILE_READ_DATA */;
     if (rights && !(rights & need_r)) return ST_ACCESS_DENIED;
+    NTSTATUS st = 0;
+    if (!probe_wr(iosb, sizeof *iosb, &st)) return st;
     if (!f->u.file.unbuffered || !f->u.file.overlapped) return ST_INVALID_PARAMETER;
     if (is_write && (len & 4095u)) return ST_INVALID_PARAMETER;
 
@@ -1589,13 +1589,13 @@ static WINAPI NTSTATUS tt_NtWriteFileGather(HANDLE h, HANDLE ev, void *apc, void
 
 static WINAPI NTSTATUS tt_NtSetVolumeInformationFile(HANDLE h, IOSB_ *iosb, const void *info, ULONG len, ULONG cls)
 {
-    NTSTATUS st = 0;
-    if (!probe_wr(iosb, sizeof *iosb, &st)) return st;
-    if (len && !probe_rd(info, len, &st)) return st;
     if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref f = tt::handle(h, 0);
     if (!f) return ST_INVALID_HANDLE;
     if (f->type != TT_OBJ_FILE) return ST_OBJECT_TYPE_MISMATCH;
+    NTSTATUS st = 0;
+    if (!probe_wr(iosb, sizeof *iosb, &st)) return st;
+    if (len && !probe_rd(info, len, &st)) return st;
     if (cls == 2 /* FileFsLabelInformation */) {
         if (len < sizeof(ULONG)) return ST_INFO_LENGTH_MISMATCH;
         IOSB_ io = { { ST_OK }, 0 };

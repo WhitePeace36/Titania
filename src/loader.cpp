@@ -125,7 +125,9 @@ bool tt_loader::in_system_dir(const char *unix_path)
     if (strncmp(unix_path, tt_prefix, l) || strncasecmp(unix_path + l, "/drive_c/windows/", 17)) return false;   /* in any case (Wine-made prefixes) */
     const char *r = unix_path + l + 17;
     if (strncasecmp(r, "system32/", 9) && strncasecmp(r, "syswow64/", 9)) return false;
-    return r[9] && !strchr(r + 9, '/');
+    const char *sub = r + 9;
+    if (!strncasecmp(sub, "wbem/", 5)) sub += 5;
+    return sub[0] && !strchr(sub, '/');
 }
 static bool relay_lookup(const void *addr, const char **dll, void **target);
 static bool addr_in_titania(const void *p);
@@ -287,33 +289,86 @@ static bool wine_internal_name(const char *n) { return !strncmp(n, "wine_", 5) |
 /* The directory is built in the SIGSEGV handler of the thread that first reads it (on the 64 KiB alternate stack):
  * no malloc, no STL, no locks (review 88 L1). Scratch memory comes from mmap. */
 struct dir_scratch { const tt_export **ex; size_t n, cap; };
-/* the exports builtin_lookup_scan(dll) finds, in its order (first wins) */
-static void scan_order(const char *lname, dir_scratch &sc, bool (*keep)(const char *))
-{
-    /* with the presence check: safe here only because a directory is built for a loaded module, whose conditional
-     * builtin's check already ran (cached true); a new caller for a module not loaded walks the file system (review 207 N3) */
-    const char *group = builtin_group(lname);
-    for (int pass = 0; pass < 3; pass++)
-        for (tt_export_table *t = export_tables; t; t = t->next) {
-            bool take = pass == 0 ? !strcmp(t->dll, lname)
-                      : pass == 1 ? group && strcmp(group, lname) && !strcmp(t->dll, group)
-                      : group && strcmp(t->dll, lname) && strcmp(t->dll, group) && builtin_group(t->dll, false) && !strcmp(builtin_group(t->dll, false), group);   /* as there: no file system look (here: no malloc either) */
-            if (!take) continue;
-            for (size_t i = 0; i < t->count && sc.n < sc.cap; i++) {
-                const tt_export *e = &t->exports[i];
-                /* never the test hooks, also with TITANIA_TEST_HOOKS=1: the directory is the same in every process and in the
-                 * system32 file (tt_builtin_image_file) */
-                if (e->name[0] == '#' || !e->fn || wine_internal_name(e->name) || !strncmp(e->name, "Titania", 7) || (keep && !keep(e->name))) continue;
-                /* a thunk cannot stand for data (exception: i386 ntdll/win32u Wow64Transition lives directly in .data) */
-                if (!is_code(e->fn) && (TT_64 || strcmp(e->name, "Wow64Transition") || (strcmp(lname, "ntdll") && strcmp(lname, "win32u")))) continue;
-                sc.ex[sc.n++] = e;
-            }
-        }
-}
 static bool is_ntdll_only(const char *name);
 static bool not_kernelbase_only(const char *n) { return !is_kernelbase_only(n) && !is_ntdll_only(n); }
+static bool not_ntdll_only(const char *n) { return !is_ntdll_only(n); }
 static bool not_advapi32_lacks(const char *n) { return !advapi32_lacks(n); }
 static bool ntdll_crt_name(const char *n) { return n[0] == '_' || (n[0] >= 'a' && n[0] <= 'z'); }
+static bool ntdll_k32_name(const char *n)
+{
+    return (!strncmp(n, "Nt", 2) && n[2] >= 'A' && n[2] <= 'Z') ||
+           (!strncmp(n, "Rtl", 3) && n[3] >= 'A' && n[3] <= 'Z') ||
+           (!strncmp(n, "Zw", 2) && n[2] >= 'A' && n[2] <= 'Z') ||
+           !strcmp(n, "VerSetConditionMask") ||
+           !strcmp(n, "__C_specific_handler") ||
+           !strcmp(n, "_local_unwind");
+}
+static bool k32_advapi32_name(const char *n)
+{
+    static const char *const exact[] = {
+        "CreateProcessAsUserA", "CreateProcessAsUserW", "OpenProcessToken", "OpenThreadToken", "SetThreadToken",
+        "RegCloseKey", "RegCreateKeyExA", "RegCreateKeyExW", "RegDeleteKeyExA", "RegDeleteKeyExW",
+        "RegDeleteTreeA", "RegDeleteTreeW", "RegDeleteValueA", "RegDeleteValueW",
+        "RegEnumKeyExA", "RegEnumKeyExW", "RegEnumValueA", "RegEnumValueW", "RegFlushKey",
+        "RegGetKeySecurity", "RegGetValueA", "RegGetValueW", "RegLoadKeyA", "RegLoadKeyW",
+        "RegLoadMUIStringA", "RegLoadMUIStringW", "RegNotifyChangeKeyValue",
+        "RegOpenCurrentUser", "RegOpenKeyExA", "RegOpenKeyExW", "RegOpenUserClassesRoot",
+        "RegQueryInfoKeyA", "RegQueryInfoKeyW", "RegQueryValueExA", "RegQueryValueExW",
+        "RegRestoreKeyA", "RegRestoreKeyW", "RegSaveKeyExA", "RegSaveKeyExW",
+        "RegSetKeySecurity", "RegSetValueExA", "RegSetValueExW", "RegUnLoadKeyA", "RegUnLoadKeyW",
+    };
+    if (!not_kernelbase_only(n)) return false;
+    for (const char *e : exact) if (!strcmp(n, e)) return true;
+    return false;
+}
+static bool k32_ntdll_name(const char *n) { return !strncmp(n, "Rtl", 3) && !is_ntdll_only(n); }
+static bool kernelbase_user32_name(const char *n)
+{
+    static const char *const exact[] = {
+        "CharLowerA", "CharLowerBuffA", "CharLowerBuffW", "CharLowerW",
+        "CharNextA", "CharNextExA", "CharNextW", "CharPrevA", "CharPrevExA", "CharPrevW",
+        "CharUpperA", "CharUpperBuffA", "CharUpperBuffW", "CharUpperW",
+        "IsCharAlphaA", "IsCharAlphaNumericA", "IsCharAlphaNumericW", "IsCharAlphaW",
+        "IsCharLowerA", "IsCharLowerW", "IsCharUpperA", "IsCharUpperW",
+        "LoadStringA", "LoadStringW",
+    };
+    for (const char *e : exact) if (!strcmp(n, e)) return true;
+    return false;
+}
+static bool kernelbase_ntdll_name(const char *n)
+{
+    return (!strncmp(n, "Etw", 3) && n[3] >= 'A' && n[3] <= 'Z') ||
+           !strcmp(n, "__chkstk") || !strcmp(n, "__C_specific_handler") || !strcmp(n, "_local_unwind");
+}
+/* Base DLLs scan ONLY their own tables plus their explicit Windows cross-table sources (never
+ * dumping unrelated group satellites like gdiplus/setupapi/wldap32/softpub into base EATs). */
+template <class F>
+static void visit_base_sources(const char *lname, F &&fn)
+{
+    if (!strcmp(lname, "user32")) {
+        fn("user32", (bool (*)(const char *))nullptr);
+    } else if (!strcmp(lname, "win32u")) {
+        fn("win32u", (bool (*)(const char *))nullptr);
+    } else if (!strcmp(lname, "ntdll")) {
+        fn("ntdll", (bool (*)(const char *))nullptr);
+        fn("kernel32", ntdll_k32_name);
+    } else if (!strcmp(lname, "kernel32")) {
+        fn("kernel32", not_kernelbase_only);
+        fn("kernelbase", not_kernelbase_only);
+        fn("advapi32", k32_advapi32_name);
+        fn("ntdll", k32_ntdll_name);
+    } else if (!strcmp(lname, "kernelbase")) {
+        fn("kernelbase", (bool (*)(const char *))nullptr);
+        fn("kernel32", not_ntdll_only);
+        fn("advapi32", (bool (*)(const char *))nullptr);
+        fn("psapi", (bool (*)(const char *))nullptr);
+        fn("version", (bool (*)(const char *))nullptr);
+        fn("wmi", (bool (*)(const char *))nullptr);
+        fn("shlwapi", (bool (*)(const char *))nullptr);
+        fn("user32", kernelbase_user32_name);
+        fn("ntdll", kernelbase_ntdll_name);
+    }
+}
 static bool shfolder_name(const char *n) { return !strncmp(n, "SHGetFolderPath", 15); }
 static bool combase_winrt_name(const char *n)
 {
@@ -330,6 +385,9 @@ static bool cryptbase_name(const char *n) { return !strncmp(n, "SystemFunction",
 static bool advapi32_k32_name(const char *n)
 {
     return cryptbase_name(n) ||
+           !strcmp(n, "GetUserNameA") || !strcmp(n, "GetUserNameW") ||
+           !strcmp(n, "AllocateLocallyUniqueId") ||
+           !strcmp(n, "GetDynamicTimeZoneInformationEffectiveYears") ||
            !strcmp(n, "LsaRegisterPolicyChangeNotification") ||
            !strcmp(n, "LsaUnregisterPolicyChangeNotification");
 }
@@ -408,11 +466,71 @@ static bool shcore_shlwapi_name(const char *n)
         "IStream_Read", "IStream_Write", "IStream_Reset", "IStream_Size", "IStream_ReadPidl", "IStream_WritePidl",
         "IUnknown_AtomicRelease", "IUnknown_GetSite", "IUnknown_QueryService", "IUnknown_Set", "IUnknown_SetSite",
         "SHCreateThread", "SHCreateThreadRef", "SHGetThreadRef", "SHSetThreadRef", "SHReleaseThreadRef",
+        "IsOS", "SHDeleteEmptyKeyA", "SHDeleteEmptyKeyW", "SHRegGetIntW",
+        "SHRegGetPathA", "SHRegGetPathW", "SHRegGetValueA", "SHRegGetValueW", "SHRegSetPathA", "SHRegSetPathW",
     };
     for (const char *e : exact) if (!strcmp(n, e)) return true;
     return false;
 }
-static bool shcore_shell32_name(const char *n) { return !strcmp(n, "CommandLineToArgvW"); }
+static bool shcore_shell32_name(const char *n)
+{
+    return !strcmp(n, "CommandLineToArgvW") ||
+           !strcmp(n, "GetCurrentProcessExplicitAppUserModelID") ||
+           !strcmp(n, "SetCurrentProcessExplicitAppUserModelID");
+}
+static bool gdi32_usp10_name(const char *n)
+{
+    return (!strncmp(n, "Script", 6) &&
+            strcmp(n, "ScriptPositionSingleGlyph") != 0 &&
+            strcmp(n, "ScriptSubstituteSingleGlyph") != 0) ||
+           !strcmp(n, "LpkPresent");
+}
+static bool ncrypt_bcrypt_name(const char *n) { return !strncmp(n, "BCrypt", 6); }
+static bool comctl32_shlwapi_name(const char *n)
+{
+    static const char *const exact[] = {
+        "IntlStrEqWorkerA", "IntlStrEqWorkerW",
+        "StrCSpnA", "StrCSpnIA", "StrCSpnIW", "StrCSpnW",
+        "StrChrA", "StrChrIA", "StrChrIW", "StrChrW",
+        "StrCmpNA", "StrCmpNIA", "StrCmpNIW", "StrCmpNW",
+        "StrCpyNW",
+        "StrRChrA", "StrRChrIA", "StrRChrIW", "StrRChrW",
+        "StrRStrIA", "StrRStrIW",
+        "StrStrA", "StrStrIA", "StrStrIW", "StrStrW",
+        "StrToIntA", "StrToIntW",
+    };
+    for (const char *e : exact) if (!strcmp(n, e)) return true;
+    return false;
+}
+static bool wsock32_mswsock_name(const char *n)
+{
+    static const char *const exact[] = {
+        "AcceptEx", "EnumProtocolsA", "EnumProtocolsW", "GetAcceptExSockaddrs",
+        "GetAddressByNameA", "GetAddressByNameW", "GetServiceA", "GetServiceW",
+        "GetTypeByNameA", "GetTypeByNameW", "SetServiceA", "SetServiceW",
+        "TransmitFile", "WSARecvEx", "getnetbyname", "inet_network", "s_perror",
+    };
+    for (const char *e : exact) if (!strcmp(n, e)) return true;
+    return false;
+}
+static bool shell32_shlwapi_name(const char *n)
+{
+    static const char *const exact[] = {
+        "GUIDFromStringW", "SHAllocShared", "SHFreeShared", "SHLockShared", "SHUnlockShared",
+        "ShellMessageBoxA", "ShellMessageBoxW", "StrCpyNA", "StrNCpyW",
+    };
+    for (const char *e : exact) if (!strcmp(n, e)) return true;
+    return false;
+}
+static bool d3d10_1_d3d10_name(const char *n)
+{
+    return !strcmp(n, "D3D10GetInputSignatureBlob") || !strcmp(n, "D3D10GetOutputSignatureBlob") ||
+           !strcmp(n, "D3D10GetInputAndOutputSignatureBlob") || !strcmp(n, "D3D10GetShaderDebugInfo");
+}
+static bool oleaut32_ole32_name(const char *n) { return !strcmp(n, "GetErrorInfo") || !strcmp(n, "SetErrorInfo"); }
+static bool ole32_oleaut32_name(const char *n) { return !strcmp(n, "CreateErrorInfo"); }
+static bool mf_mfplat_name(const char *n) { return !strcmp(n, "MFCreateSourceResolver"); }
+static bool msftedit_riched20_name(const char *n) { return !strcmp(n, "RichEdit10ANSIWndProc"); }
 static bool sechost_advapi_name(const char *n)
 {
     static const char *const exact[] = {
@@ -446,9 +564,12 @@ static bool sechost_advapi_name(const char *n)
         /* LSA Policy */
         "LsaOpenPolicy", "LsaClose", "LsaFreeMemory", "LsaAddAccountRights", "LsaRemoveAccountRights",
         "LsaEnumerateAccountRights", "LsaNtStatusToWinError",
-        "LsaEnumerateAccountsWithUserRight", "LsaLookupNames2", "LsaLookupSids",
-        "LsaQueryInformationPolicy", "LsaRetrievePrivateData", "LsaSetInformationPolicy",
-        "LsaStorePrivateData", "LsaSetSecret",
+        "AuditQuerySystemPolicy", "CredIsMarshaledCredentialW", "CredMarshalCredentialA", "CredMarshalCredentialW",
+        "CredReadDomainCredentialsA", "CredReadDomainCredentialsW", "CredUnmarshalCredentialA", "CredUnmarshalCredentialW",
+        "EnumDependentServicesW",
+        "LsaEnumerateAccountsWithUserRight", "LsaLookupNames2", "LsaLookupSids", "LsaQueryInformationPolicy",
+        "LsaRetrievePrivateData", "LsaSetInformationPolicy", "LsaSetSecret", "LsaStorePrivateData",
+        "NotifyServiceStatusChangeW",
     };
     for (const char *e : exact) if (!strcmp(n, e)) return true;
     return false;
@@ -467,10 +588,19 @@ static void visit_nonbase_sources(const char *lname, F &&fn)
     else if (!strcmp(lname, "atiadlxy")) fn("atiadlxx", nullptr);
     else if (!strcmp(lname, "winevulkan")) fn("vulkan-1", nullptr);
     else if (!strcmp(lname, "winspool")) fn("winspool.drv", nullptr);
-    else if (!strcmp(lname, "wsock32")) fn("ws2_32", nullptr);
+    else if (!strcmp(lname, "gdi32")) fn("usp10", gdi32_usp10_name);
+    else if (!strcmp(lname, "ncrypt")) fn("bcrypt", ncrypt_bcrypt_name);
+    else if (!strcmp(lname, "comctl32")) fn("shlwapi", comctl32_shlwapi_name);
+    else if (!strcmp(lname, "wsock32")) { fn("ws2_32", nullptr); fn("mswsock", wsock32_mswsock_name); }
+    else if (!strcmp(lname, "shell32")) fn("shlwapi", shell32_shlwapi_name);
     else if (!strcmp(lname, "shfolder")) fn("shell32", shfolder_name);
     else if (!strcmp(lname, "sfc_os")) fn("sfc", nullptr);
-    else if (!strcmp(lname, "combase")) { fn("ole32", nullptr); fn("kernel32", combase_winrt_name); }
+    else if (!strcmp(lname, "ole32")) fn("oleaut32", ole32_oleaut32_name);
+    else if (!strcmp(lname, "oleaut32")) fn("ole32", oleaut32_ole32_name);
+    else if (!strcmp(lname, "combase")) { fn("ole32", nullptr); fn("oleaut32", ole32_oleaut32_name); fn("kernel32", combase_winrt_name); }
+    else if (!strcmp(lname, "d3d10_1")) fn("d3d10", d3d10_1_d3d10_name);
+    else if (!strcmp(lname, "mf")) fn("mfplat", mf_mfplat_name);
+    else if (!strcmp(lname, "msftedit")) fn("riched20", msftedit_riched20_name);
     else if (!strcmp(lname, "advapi32")) { fn("kernel32", advapi32_k32_name); fn("cryptbase", nullptr); }
     else if (!strcmp(lname, "cryptsp")) { fn("advapi32", cryptsp_name); fn("kernel32", cryptbase_name); }
     else if (!strcmp(lname, "cryptbase")) fn("kernel32", cryptbase_name);
@@ -478,7 +608,7 @@ static void visit_nonbase_sources(const char *lname, F &&fn)
         fn("kernel32", sspi_name);
     else if (!strcmp(lname, "wtsapi32")) fn("kernel32", wts_name);
     else if (!strcmp(lname, "dsrole")) fn("kernel32", dsrole_name);
-    else if (!strcmp(lname, "netapi32")) fn("kernel32", netapi_name);
+    else if (!strcmp(lname, "netapi32")) { fn("kernel32", netapi_name); fn("kernel32", dsrole_name); }
     else if (!strcmp(lname, "netutils") || !strcmp(lname, "wkscli")) { fn("netapi32", netapi_name); fn("kernel32", netapi_name); }
     else if (!strcmp(lname, "icmp")) fn("iphlpapi", icmp_name);
     else if (!strcmp(lname, "imagehlp")) fn("dbghelp", nullptr);
@@ -491,16 +621,20 @@ static void visit_nonbase_sources(const char *lname, F &&fn)
     else if (!strcmp(lname, "shcore")) { fn("user32", shcore_dpi_name); fn("shlwapi", shcore_shlwapi_name); fn("shell32", shcore_shell32_name); }
     else if (!strcmp(lname, "sechost")) fn("advapi32", sechost_advapi_name);
 }
-static void scan_table_only(const char *table_dll, dir_scratch &sc, bool (*keep)(const char *))
+static void scan_table_only(const char *lname, const char *table_dll, dir_scratch &sc, bool (*keep)(const char *))
 {
+    bool foreign = strcmp(table_dll, lname) != 0;
+    bool wow64_ok = !TT_64 && (!strcmp(lname, "ntdll") || !strcmp(lname, "win32u"));
     for (tt_export_table *t = export_tables; t; t = t->next) {
         if (strcmp(t->dll, table_dll)) continue;
         for (size_t i = 0; i < t->count && sc.n < sc.cap; i++) {
             const tt_export *e = &t->exports[i];
             /* Keep e->fn == nullptr tombstones (e.g. ucrtbase crt_nls_ucrt) through sorting and
              * deduplication so they suppress fallback-table entries of the same name. */
-            if (e->name[0] == '#' || wine_internal_name(e->name) || !strncmp(e->name, "Titania", 7) || (keep && !keep(e->name))) continue;
-            if (e->fn && !is_code(e->fn)) continue;
+            if (e->name[0] == '#' || wine_internal_name(e->name) || !strncmp(e->name, "Titania", 7)) continue;
+            if (foreign && is_per_dll_export(e->name)) continue;
+            if (keep && !keep(e->name)) continue;
+            if (e->fn && !is_code(e->fn) && !(wow64_ok && !strcmp(e->name, "Wow64Transition"))) continue;
             sc.ex[sc.n++] = e;
         }
     }
@@ -522,7 +656,7 @@ static void dir_sort(const tt_export **ex, size_t *pos, size_t n)
  * base + thunk_end; built once. The 5 base DLLs keep their full fixed spans (LAZY_DIR_END / LAZY_END /
  * LAZY_TABLE / LAZY_RELOC); non-base builtins use tight page-rounded per-DLL spans proportional to export count. */
 enum : uint32_t { LAZY_DIR_AT = 0x1000, LAZY_DIR_END = 0x100000, LAZY_THUNK = 32, LAZY_END = 0x200000,
-                  LAZY_TABLE = TT_64 ? 0x80000 : 0x40000, LAZY_RELOC = TT_64 ? 0 : 0x20000, LAZY_DIR_MAX = 256 };
+                  LAZY_TABLE = TT_64 ? 0x80000 : 0x40000, LAZY_RELOC = TT_64 ? 0 : 0x20000, LAZY_DIR_MAX = 512 };
 /* table: function pointers the thunks jump through (base + the image's last section) */
 struct lazy_dir {
     uint8_t *base;
@@ -730,38 +864,32 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
     bool base = is_base_dll(lname);
     if (!base && is_apiset_name(lname)) return false;
     bool is_ntdll = !strcmp(lname, "ntdll");
-    const char *nt_group = is_ntdll ? builtin_group(lname) : nullptr;
     const char *ord_table = !strncmp(lname, "xinput", 6) ? "xinput" : lname;
     size_t cap = 0, zw_cap = 0, zw_bytes = 0, ord_cap = 0;
-    if (base) {
+    auto count_source = [&](const char *table_dll, bool (*keep)(const char *)) {
         for (tt_export_table *t = export_tables; t; t = t->next) {
-            cap += t->count;
-            if (!strcmp(t->dll, ord_table))
-                for (size_t i = 0; i < t->count; i++)
-                    if (t->exports[i].name && t->exports[i].name[0] == '#') ord_cap++;
-            if (is_ntdll && (!strcmp(t->dll, lname) ||
-                             (nt_group && (!strcmp(t->dll, nt_group) ||
-                                           (builtin_group(t->dll, false) && !strcmp(builtin_group(t->dll, false), nt_group))))))
-                for (size_t i = 0; i < t->count; i++)
-                    if (t->exports[i].name && ntdll_has_zw_alias(t->exports[i].name)) {
-                        zw_cap++;
-                        zw_bytes += strlen(t->exports[i].name) + 1;
-                    }
-        }
-    } else {
-        visit_nonbase_sources(lname, [&](const char *table_dll, bool (*keep)(const char *)) {
-            for (tt_export_table *t = export_tables; t; t = t->next) {
-                if (strcmp(t->dll, table_dll)) continue;
-                if (!keep) { cap += t->count; continue; }
-                for (size_t i = 0; i < t->count; i++)
-                    if (t->exports[i].name && keep(t->exports[i].name)) cap++;
+            if (strcmp(t->dll, table_dll)) continue;
+            for (size_t i = 0; i < t->count; i++) {
+                const char *nm = t->exports[i].name;
+                if (!nm || (keep && !keep(nm))) continue;
+                cap++;
+                if (is_ntdll && ntdll_has_zw_alias(nm)) {
+                    zw_cap++;
+                    zw_bytes += strlen(nm) + 1;
+                }
             }
-        });
-        for (tt_export_table *t = export_tables; t; t = t->next) {
-            if (strcmp(t->dll, ord_table)) continue;
-            for (size_t i = 0; i < t->count; i++)
-                if (t->exports[i].name && t->exports[i].name[0] == '#') ord_cap++;
         }
+    };
+    if (base) {
+        visit_base_sources(lname, count_source);
+        if (is_ntdll) count_source("msvcrt", ntdll_crt_name);
+    } else {
+        visit_nonbase_sources(lname, count_source);
+    }
+    for (tt_export_table *t = export_tables; t; t = t->next) {
+        if (strcmp(t->dll, ord_table)) continue;
+        for (size_t i = 0; i < t->count; i++)
+            if (t->exports[i].name && t->exports[i].name[0] == '#') ord_cap++;
     }
     size_t total_cap = cap + zw_cap;
     if (!total_cap && !ord_cap) return false;
@@ -781,7 +909,9 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
     tt_export *zw_ex = (tt_export *)(mem + off_zw_ex);
     char *zw_str = (char *)(mem + off_zw_str);
     if (base) {
-        scan_order(lname, sc, !strcmp(lname, "kernel32") ? not_kernelbase_only : nullptr);
+        visit_base_sources(lname, [&](const char *table_dll, bool (*keep)(const char *)) {
+            scan_table_only(lname, table_dll, sc, keep);
+        });
         if (is_ntdll) {
             /* synthesize Zw* for every Nt* export (except NtCurrentTeb / NtGetTickCount), matching
              * builtin_lookup_uncached; explicit Zw* entries have lower pos and win deduplication */
@@ -798,12 +928,11 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
                 zw_ex[zi] = (tt_export){ nm, e->fn };
                 sc.ex[sc.n++] = &zw_ex[zi++];
             }
-            scan_order("msvcrt", sc, ntdll_crt_name);
+            scan_table_only(lname, "msvcrt", sc, ntdll_crt_name);
         }
-        if (!strcmp(lname, "kernelbase")) scan_order("shlwapi", sc, nullptr);
     } else {
         visit_nonbase_sources(lname, [&](const char *table_dll, bool (*keep)(const char *)) {
-            scan_table_only(table_dll, sc, keep);
+            scan_table_only(lname, table_dll, sc, keep);
         });
     }
     for (size_t i = 0; i < sc.n; i++) pos[i] = i;
@@ -2458,7 +2587,7 @@ static void scan_closure(tt_module *exe, std::vector<std::pair<std::string, int>
         }
         scan_hits->push_back({ imp, low, there ? found : "", cached });
         if (there) {
-            if (tt_builtin_stub_file(found)) continue;
+            if (in_system_dir(found) && tt_builtin_stub_file(found)) continue;
             char *rp = realpath(found, nullptr);
             std::string key = rp ? rp : found;
             free(rp);
@@ -2561,7 +2690,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
      * manual PE EAT walkers receive a real populated PE module (and app-local native ucrtbase.dll wins). */
     char apiset_lname[128];
     base_name_lower(name, apiset_lname, sizeof apiset_lname, true);
-    if (!strncmp(apiset_lname, "api-ms-", 7) || !strncmp(apiset_lname, "ext-ms-", 7)) {
+    if (is_apiset_name(apiset_lname)) {
         const char *host_dll = apiset_resolve_host_dll(apiset_lname);
         if (!host_dll) {
             *err = ERROR_MOD_NOT_FOUND;
@@ -2618,7 +2747,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
             have_file = c < 0 ? (sys_path ? search_dll(bn, path, sizeof path, true) : find_dll(name, path, sizeof path)) : c == 1;
         }
         /* the stub file of a builtin (system32\mscoree.dll, src/builtin_programs.cpp) is not a native DLL */
-        if (have_file && tt_builtin_stub_file(path)) have_file = false;
+        if (have_file && in_system_dir(path) && tt_builtin_stub_file(path)) have_file = false;
         bool has_builtin = builtin_group(lname) && ovr != 'n';
         /* a load from outside a scan (a LoadLibrary; the program's start has its own, redist_start_scan): the import
          * closure of the file found, or the name itself (a bare name: a full path that does not exist is a missing
@@ -2646,13 +2775,13 @@ tt_module *tt_load_library(const char *name, DWORD *err)
                 if (!by_path) m = tt::find_module_by_name_locked(name);
                 else if (char *rp = have_file ? realpath(path, NULL) : NULL) { m = module_by_file(rp); free(rp); }
                 if (m) { m->refcount++; pthread_mutex_unlock(&tt_loader_lock); return m; }
-                if (installed && !have_file) have_file = find_dll(name, path, sizeof path) && !tt_builtin_stub_file(path);
+                if (installed && !have_file) have_file = find_dll(name, path, sizeof path) && !(in_system_dir(path) && tt_builtin_stub_file(path));
             }
         }
         /* not found: the runtime that has it installs in the background (a nested load must not wait under the loader
          * lock), or an install this process did not wait for put it on the Path (1: search again) */
         if (!have_file && !by_path && !has_builtin && !tt_list_imports && tt_redist_dll_missing(lname, loading_exe_imports))
-            have_file = find_dll(name, path, sizeof path) && !tt_builtin_stub_file(path);
+            have_file = find_dll(name, path, sizeof path) && !(in_system_dir(path) && tt_builtin_stub_file(path));
     }
     /* AMD GPU Services: games ship AMD's amd_ags DLL, which needs AMD's Windows driver; the builtin replaces it
      * (TITANIA_DLLOVERRIDES=amd_ags_x64=n keeps it), as Proton does. The game's file stays the module's name and
@@ -2721,8 +2850,15 @@ tt_module *tt_load_library(const char *name, DWORD *err)
                 extern void tt_share_image_remove(const void *key);
                 tt_share_image_remove(m->base);   /* the file is free again */
                 module_unlink(m);
+                modlist_synchronize();
                 for (int i = 0; i < m->nfwd_deps; i++) release_module(m->fwd_deps[i]);
                 free(m->fwd_deps); m->fwd_deps = NULL; m->nfwd_deps = 0;
+                tt_memory_unregister(m->base);
+                tt_vm_unmap(m->base, m->size);
+                free(m->ldr);
+                free(m->unix_path);
+                free(m->win_path);
+                free(m);
                 pthread_mutex_unlock(&tt_loader_lock); *err = ierr; return NULL;
             }
             protect_sections(m);
@@ -2803,7 +2939,7 @@ static void *resolve_forwarder_target(tt_module *m, const char *dll, const char 
     if (depth > 8) return NULL;
     char apiset_lname[128];
     base_name_lower(dll, apiset_lname, sizeof apiset_lname, true);
-    if (!strncmp(apiset_lname, "api-ms-", 7) || !strncmp(apiset_lname, "ext-ms-", 7)) {
+    if (is_apiset_name(apiset_lname)) {
         const char *host_dll = apiset_resolve_host_dll(apiset_lname);
         if (!host_dll) return NULL;
         dll = host_dll;
@@ -3446,7 +3582,7 @@ static bool own_export_blocked(const char *dll, const char *sym)
  * win32u, and synthetic table names). Returns nullptr for data exports or hidden/internal names. */
 static const char *find_export_owner(const char *group, const char *skip_dll, const char *sym)
 {
-    if (!group || !sym || sym[0] == '#' || hidden_export(sym) || wine_internal_name(sym) || !strncmp(sym, "Titania", 7))
+    if (!group || !sym || sym[0] == '#' || hidden_export(sym) || wine_internal_name(sym) || !strncmp(sym, "Titania", 7) || is_per_dll_export(sym))
         return nullptr;
     const char *fallback = nullptr;
     for (tt_export_table *t = export_tables; t; t = t->next) {
@@ -3575,26 +3711,6 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
             if (own_export_blocked(mlname, lookup + 3)) return NULL;
             if (void *r = find_export(m, lookup + 3, 0, depth + 1)) return r;
         }
-        /* API sets (api-ms-win-*, ext-ms-win-*) are virtual forwarders to their host DLL on Windows: resolve
-         * kernel32-group sets through kernelbase, user32-group sets through user32, and CRT sets through ucrtbase
-         * so GetProcAddress returns the exact same in-image MEM_IMAGE .text thunk as the host DLL on both x64 and i386. */
-        if (name && m->builtin_group && is_apiset_name(mlname)) {
-            const char *host = !strcmp(m->builtin_group, "kernel32") ? "kernelbase"
-                             : !strcmp(m->builtin_group, "user32")   ? "user32"
-                             : !strcmp(m->builtin_group, "msvcrt")   ? "ucrtbase"
-                             : !strcmp(m->builtin_group, "powrprof") ? "powrprof"
-                             : nullptr;
-            if (host) {
-                void *r = resolve_forwarder_target(m, host, name, 0, depth);
-                if (r || strcmp(host, "ucrtbase") != 0) return r;
-                /* ucrtbase is a fallback builtin: if TITANIA_DLLOVERRIDES=ucrtbase=n prevented loading it
-                 * (no native ucrtbase.dll on disk), fall through to tt_builtin_lookup; if ucrtbase did load
-                 * and genuinely lacks `name` (e.g. crt_nls_ucrt tombstones), keep returning NULL. */
-                bool loaded = false;
-                { tt::ScopedLock l(tt_loader_lock); loaded = tt::find_module_by_name_locked("ucrtbase") != nullptr; }
-                if (loaded) return NULL;
-            }
-        }
         /* Non-base builtins whose group fallback resolves an export owned by another builtin (e.g. shcore -> shlwapi,
          * sechost -> advapi32): route through the owning DLL's in-image thunk for pointer-identity parity. */
         if (lookup && m->builtin_group && !is_base_dll(mlname) && !is_apiset_name(mlname)) {
@@ -3695,7 +3811,7 @@ const char *tt_loader::import_dll_name(tt_module *m, const char *dll)
     if (steam64 && (!strcasecmp(dll, "tier0_s64.dll") || !strcasecmp(dll, "vstdlib_s64.dll"))) return "ntdll.dll";
     char lname[128];
     base_name_lower(dll, lname, sizeof lname, true);
-    if (!strncmp(lname, "api-ms-", 7) || !strncmp(lname, "ext-ms-", 7)) {
+    if (is_apiset_name(lname)) {
         if (const char *host_dll = apiset_resolve_host_dll(lname)) return host_dll;
     }
     return dll;
@@ -3755,6 +3871,11 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
     }
     m->imports_bound = true;   /* walked again at initialisation and unload */
     unsigned repeated = 0;     /* unresolved imports already logged for another module or an earlier load */
+    std::vector<tt_module *> loaded_deps;
+    auto rollback_deps = [&]() {
+        m->imports_bound = false;
+        for (tt_module *dep : loaded_deps) release_module(dep);
+    };
     for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name && d->FirstThunk; d++) {
         /* Proton: the Windows Steam client's tier0/vstdlib imports are served by ntdll (lsteamclient replaces them);
          * API-set imports resolve to their Windows host DLL while keeping orig_dll for stub/log diagnostics. */
@@ -3765,6 +3886,7 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
         sxs_importer = m;   /* its manifest's assemblies come first for its imports */
         tt_module *dep = tt_load_library(dll, &err);
         sxs_importer = prev_importer;
+        if (dep && dep != m) loaded_deps.push_back(dep);
         PE_ULONG_PTR *iat = ((PE_ULONG_PTR*)rva(m, d->FirstThunk));
         PE_ULONG_PTR *ilt = d->OriginalFirstThunk ? (PE_ULONG_PTR *)rva(m, d->OriginalFirstThunk) : iat;
         const int ord_bit = (int)sizeof(PE_ULONG_PTR) * 8 - 1;   /* IMAGE_ORDINAL_FLAG32/64 */
@@ -3779,7 +3901,7 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
          * a DLL it imports that Titania lacks (imagehlp.dll) gets stubs instead of failing the load, as tier0 does
          * (bug: steamclient64.dll did not load, so steam_api64's SteamAPI_Init failed) */
         bool stub_all = !dep && m->steam_redirected;   /* only a client that was redirected (re-check N3) */
-        if (!dep && !stub_all) { tt_log("%s: cannot load dependency %s (error %u)\n", m->name, dll, err); return false; }
+        if (!dep && !stub_all) { tt_log("%s: cannot load dependency %s (error %u)\n", m->name, dll, err); rollback_deps(); return false; }
         for (; *ilt; ilt++, iat++) {
             void *fn; char fname[96];
             if (*ilt >> ord_bit) {
@@ -3799,7 +3921,7 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
                 else { repeated++; TT_TRACE("%s: import %s!%s unresolved, stubbing\n", m->name, orig_dll, fname); }
                 if (tt_list_imports) printf("%s!%s\t%s\tunresolved\n", orig_dll, fname, m->name);
                 fn = make_stub(orig_dll, fname);
-                if (!fn) { if (err_out) *err_out = 8 /* ERROR_NOT_ENOUGH_MEMORY */; return false; }   /* (no memory for the stub: the load fails, never a 0 in the IAT; review 141 L5) */
+                if (!fn) { if (err_out) *err_out = 8 /* ERROR_NOT_ENOUGH_MEMORY */; rollback_deps(); return false; }   /* (no memory for the stub: the load fails, never a 0 in the IAT; review 141 L5) */
             }
             *iat = (PE_ULONG_PTR)(uintptr_t)fn;
         }

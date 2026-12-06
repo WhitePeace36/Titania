@@ -78,24 +78,27 @@ const char *const stub_dlls[] = { "mscoree", "taskschd" };
  * the stub DLLs: their images. Not the DirectX redistributable's xinput1_1-1_3 (an installer looks for them), not
  * winevulkan or the "winspool" alias. */
 const char *const image_dlls[] = {
-    "ntdll", "kernel32", "kernelbase", "advapi32", "powrprof", "version", "psapi", "userenv", "pdh", "loadperf", "cfgmgr32", "netapi32", "srvcli",
+    "ntdll", "kernel32", "kernelbase", "advapi32", "sechost", "powrprof", "version", "psapi", "userenv", "pdh", "loadperf", "cfgmgr32", "netapi32", "dsrole", "netutils", "wkscli", "srvcli",
     "winsta", "vssapi", "tbs", "virtdisk", "cldapi", "vdmdbg", "srclient", "wofutil", "atl", "atlthunk",
-    "mpr", "dnsapi", "wldap32", "wtsapi32", "bcrypt", "bcryptprimitives", "ncrypt", "crypt32", "secur32", "credui", "cryptui", "cryptnet", "softpub", "cryptdlg", "cryptxml", "msasn1", "mssign32",
+    "mpr", "dnsapi", "wldap32", "wtsapi32", "bcrypt", "bcryptprimitives", "ncrypt", "crypt32", "cryptsp", "cryptbase", "secur32", "credui", "cryptui", "cryptnet", "softpub", "cryptdlg", "cryptxml", "msasn1", "mssign32",
     "dhcpcsvc", "dhcpcsvc6", "dxva2", "esent", "wevtapi", "wmi", "tdh", "fltlib", "sspicli", "security", "schannel", "ktmw32", "mscms", "wintrust", "winscard",
     "authz", "ntdsapi", "davclnt", "scardsvr", "kerberos", "msv1_0",
     "slc", "sppc", "amsi", "wldp", "apphelp", "rsaenh", "rsabase", "dssenh",
-    "msvcrt", "user32", "gdi32", "win32u", "imm32", "msctf", "dwmapi", "uxtheme", "shcore", "shell32", "shfolder", "combase", "shlwapi", "ole32",
+    "msvcrt", "ucrtbase", "user32", "gdi32", "gdiplus", "win32u", "imm32", "msctf", "dwmapi", "uxtheme", "shcore", "shell32", "shfolder", "combase", "shlwapi", "ole32",
     "oleaut32", "olecli32", "coml2", "olesvr32", "wintypes", "olepro32", "iprop", "xolehlp", "actxprxy", "mtxdm", "rometadata",
     "comctl32", "comdlg32", "oledlg", "msimg32", "usp10", "propsys", "mfplat", "mfreadwrite", "wmvcore", "mf", "evr",
     "mfmediaengine", "mfplay", "mfsrcsnk", "rtworkq", "winspool.drv", "spoolss", "localspl", "winprint", "localui", "printui", "prntvpt", "t2embed", "fontsub", "fntcache", "wing32", "dciman32", "compstui", "magnification", "icmui", "dwrite", "d2d1", "dcomp", "windowscodecs", "windowscodecsext", "shdocvw", "uiautomationcore", "ninput", "oleacc", "coremessaging", "twinapi.appcore", "setupapi", "updspapi",
-    "advpack", "sfc", "sfc_os", "difxapi", "newdev", "dbghelp", "imagehlp", "wer", "faultrep", "msi", "mspatcha", "mstask", "sxs", "wimgapi", "cabinet", "rstrtmgr", "riched20", "riched32", "msftedit", "opengl32", "glu32", "d3d10",
-    "d3d10_1", "d3drm", "winmm", "mmdevapi", "audioses", "avrt", "ksuser", "httpapi", "msacm32", "dsound", "quartz", "qedit", "msdmo", "msvfw32", "avifil32", "avicap32", "hid", "winusb",
+    "advpack", "sfc", "sfc_os", "difxapi", "newdev", "dbghelp", "dbgeng", "imagehlp", "wer", "faultrep", "msi", "msisip", "mspatcha", "mstask", "sxs", "wimgapi", "cabinet", "rstrtmgr", "riched20", "riched32", "msftedit", "opengl32", "glu32", "d3d10",
+    "d3d10_1", "d3drm", "d3dcompiler_47", "ddraw", "dinput8", "dxcore", "winmm", "mmdevapi", "audioses", "avrt", "ksuser", "httpapi", "msacm32", "dsound", "xaudio2_8", "xaudio2_9", "hrtfapo", "quartz", "qedit", "msdmo", "msvfw32", "avifil32", "avicap32", "hid", "winusb",
     "dmusic32", "midimap", "msacm32.drv", "imaadp32.acm", "msadp32.acm", "msg711.acm", "msgsm32.acm", "l3codeca.acm",
     "mcicda", "mciseq", "mciwave", "iccvid", "ir50_32", "iyuv_32", "msrle32", "msvidc32", "mciavi32", "mciqtz32",
     "dplay", "dplayx", "dpnet", "dpnaddr", "dpnlobby", "dpnhpast", "dpnhupnp", "dpvoice", "dpwsockx",
-    "xinput1_4", "xinput9_1_0", "gamingtcui", "ws2_32", "wsock32", "mswsock", "iphlpapi", "nsi", "icmp", "sensapi", "qwave", "winhttp", "wininet", "urlmon", "url", "hlink", "iertutil", "ieframe", "mshtml", "npmshtml", "scrrun", "bcp47langs", "websocket", "jsproxy", "hhctrl.ocx",
+    "xinput1_4", "xinput9_1_0", "gamingtcui", "ws2_32", "wsock32", "mswsock", "iphlpapi", "nsi", "icmp", "sensapi", "qwave", "rasapi32", "wlanapi", "fwpuclnt", "hnetcfg", "webservices", "windows.networking", "windows.networking.connectivity", "windows.networking.hostname", "netprofm",
+    "winhttp", "wininet", "urlmon", "url", "hlink", "iertutil", "ieframe", "mshtml", "npmshtml", "scrrun", "bcp47langs", "websocket", "jsproxy", "hhctrl.ocx",
     "rpcrt4", "xmllite", "msxml3", "msxml6", "activeds", "lz32", "icu", "icuuc", "icuin", "normaliz", "vulkan-1", "opencl",
 };
+/* WMI COM DLLs installed under system32\wbem\ and SysWOW64\wbem\ on Windows 10 */
+const char *const wbem_image_dlls[] = { "wbemprox", "wbemdisp", "wmiutils" };
 struct Program { const char *name; int (*entry)(void); };
 const Program programs[] = { { "msiexec", tt_msiexec_main }, { "netsh", tt_netsh_main }, { "hostopen", tt_hostopen_main }, { "regsvr32", tt_regsvr32_main },
                              { "belauncher", tt_belauncher_main }, { "explorer", tt_explorer_main }, { "titaniasetup", tt_redist_ui_main },
@@ -473,6 +476,13 @@ void tt_builtin_images_install(const char *prefix)
         snprintf(p, sizeof p, "%s/%s", sys, image_file(d).c_str());
         all &= tt_builtin_image_file(d, img) && write_image(p, img);
     }
+    char wbem[4200];
+    snprintf(wbem, sizeof wbem, "%s/wbem", sys);
+    mkdir(wbem, 0755);
+    for (const char *d : wbem_image_dlls) {
+        snprintf(p, sizeof p, "%s/%s", wbem, image_file(d).c_str());
+        all &= tt_builtin_image_file(d, img) && write_image(p, img);
+    }
     if (!key[0] || !all) return;
     snprintf(p, sizeof p, "%s.tt-%d", stamp, (int)getpid());
     int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -542,6 +552,10 @@ bool tt_builtin_image_at(const char *unix_path)
     for (const char *d : image_dlls) {   /* review 216 L3: image_file(d) without a string per name */
         size_t n = strlen(d);
         if (!strncasecmp(base, d, n) && (strchr(d, '.') ? !base[n] : !strcasecmp(base + n, ".dll"))) return file_is_image(unix_path);
+    }
+    for (const char *d : wbem_image_dlls) {
+        size_t n = strlen(d);
+        if (!strncasecmp(base, d, n) && !strcasecmp(base + n, ".dll")) return file_is_image(unix_path);
     }
     return false;
 }

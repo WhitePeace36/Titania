@@ -681,19 +681,22 @@ static NTSTATUS_S win_to_nt(DWORD e)
 }
 WINAPI NTSTATUS_S tt_sec::tt_NtSetSecurityObject(HANDLE h, DWORD what, SD_ *sd)
 {
+    if (!h) return (NTSTATUS_S)0xC0000008;
+    if (!tt::handle(h) && !known_handle(h)) return (NTSTATUS_S)0xC0000008;
     NTSTATUS pst = 0;
     if (!probe_sd_read(sd, &pst)) return (NTSTATUS_S)pst;
     return win_to_nt(set_handle_sd(h, 6, what, sd, false));
 }
 WINAPI NTSTATUS_S tt_sec::tt_NtQuerySecurityObject(HANDLE h, DWORD what, BYTE *sd, ULONG len, ULONG *need)
 {
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(need, sizeof(ULONG), &pst)) return (NTSTATUS_S)pst;
-    if (len && !tt_probe_write_range(sd, len, &pst)) return (NTSTATUS_S)pst;
+    if (!h) return (NTSTATUS_S)0xC0000008;
     if ((what & 8) && !priv_enabled(8)) return (NTSTATUS_S)0xC0000061;
     DWORD err = 0;
     std::vector<BYTE> k = sd_for_handle(h, 6, what & 0x1F, &err);
     if (err) return win_to_nt(err);
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(need, sizeof(ULONG), &pst)) return (NTSTATUS_S)pst;
+    if (len && !tt_probe_write_range(sd, len, &pst)) return (NTSTATUS_S)pst;
     ULONG sz = (ULONG)k.size();
     memcpy(need, &sz, sizeof sz);
     if (!sd || len < sz) return (NTSTATUS_S)0xC0000023;
