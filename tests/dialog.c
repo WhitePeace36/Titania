@@ -382,8 +382,10 @@ static void test_msgbox(void)
 
 static HWND destroy_in_idle_dlg;
 static int destroy_in_idle_seen;
+static int owner_enable_true_count;
 static LRESULT CALLBACK idle_destroy_owner_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
+    if (m == WM_ENABLE && w) owner_enable_true_count++;
     if (m == WM_ENTERIDLE && w == MSGF_DIALOGBOX && (HWND)l != NULL && !destroy_in_idle_seen) {
         destroy_in_idle_seen = 1;
         destroy_in_idle_dlg = (HWND)l;
@@ -467,12 +469,13 @@ static void test_reentrant_destroy_uaf(void)
     DialogBoxIndirectParamW(inst, build_template(0), owner, stay_open_dlg, 0);
     CHECK(destroy_in_idle_seen == 1 && destroy_in_idle_dlg != NULL && !IsWindow(destroy_in_idle_dlg));
     CHECK(IsWindowEnabled(owner));
-    /* Topic 402: EndDialog + DestroyWindow inside modal WM_COMMAND and WM_INITDIALOG */
-    end_destroy_cmd_seen = 0;
+    /* Topic 402: EndDialog + DestroyWindow inside modal WM_COMMAND and WM_INITDIALOG (and M1: single WM_ENABLE(TRUE)) */
+    end_destroy_cmd_seen = 0; owner_enable_true_count = 0;
     CHECK(DialogBoxIndirectParamW(inst, build_template(0), owner, end_and_destroy_cmd_dlg, 0) == 42);
-    CHECK(end_destroy_cmd_seen == 1 && IsWindowEnabled(owner));
+    CHECK(end_destroy_cmd_seen == 1 && IsWindowEnabled(owner) && owner_enable_true_count == 1);
+    owner_enable_true_count = 0;
     CHECK(DialogBoxIndirectParamW(inst, build_template(0), owner, end_and_destroy_init_dlg, 0) == 77);
-    CHECK(IsWindowEnabled(owner));
+    CHECK(IsWindowEnabled(owner) && owner_enable_true_count == 0);
     DestroyWindow(owner);
 
     /* Audit 1.14: BUTTON (BS_NOTIFY) and EDIT destroyed by parent inside BN_SETFOCUS/EN_SETFOCUS during WM_LBUTTONDOWN */

@@ -2000,11 +2000,14 @@ typedef BOOL (WINAPI *pEvaluateProximityToRect_t)(const RECT *, const T402_TOUCH
 typedef LRESULT (WINAPI *pPackTouchHitTestingProximityEvaluation_t)(const T402_TOUCH_HIT_TESTING_INPUT *, const T402_TOUCH_HIT_TESTING_PROXIMITY_EVALUATION *);
 
 static pGetCurrentInputMessageSource_t t402_gcims;
-static T402_INPUT_MESSAGE_SOURCE t402_seen_move, t402_seen_btn, t402_seen_key, t402_seen_posted;
-static int t402_move_cnt, t402_btn_cnt, t402_key_cnt, t402_posted_cnt;
+static T402_INPUT_MESSAGE_SOURCE t402_seen_move, t402_seen_btn, t402_seen_key, t402_seen_posted, t402_seen_posted_key;
+static T402_INPUT_MESSAGE_SOURCE t402_seen_unicode_key, t402_seen_browser_key;
+static int t402_move_cnt, t402_btn_cnt, t402_key_cnt, t402_posted_cnt, t402_posted_key_cnt;
+static int t402_unicode_key_cnt, t402_browser_key_cnt, t402_ht_nowhere;
 
 static LRESULT CALLBACK t402_input_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
+    if (m == WM_NCHITTEST && t402_ht_nowhere) return HTNOWHERE;
     if (t402_gcims) {
         if (m == WM_MOUSEMOVE) {
             if (w == 0x5555) {
@@ -2020,6 +2023,15 @@ static LRESULT CALLBACK t402_input_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
         } else if (m == WM_KEYDOWN && w == 'A') {
             t402_gcims(&t402_seen_key);
             t402_key_cnt++;
+        } else if (m == WM_KEYDOWN && w == 'B') {
+            t402_gcims(&t402_seen_posted_key);
+            t402_posted_key_cnt++;
+        } else if (m == WM_KEYDOWN && w == VK_PACKET) {
+            t402_gcims(&t402_seen_unicode_key);
+            t402_unicode_key_cnt++;
+        } else if (m == WM_KEYDOWN && w == VK_BROWSER_BACK) {
+            t402_gcims(&t402_seen_browser_key);
+            t402_browser_key_cnt++;
         }
     }
     return DefWindowProcW(h, m, w, l);
@@ -2063,8 +2075,30 @@ static void test_topic_402_input(void)
         CHECK(n == 64 && GetLastError() == 0x12345678);
         CHECK(out[0].x == 76 && out[0].y == 152 && out[1].x == 75 && out[1].y == 150 && out[63].x == 13 && out[63].y == 26);
 
-        /* nBufPoints == 0 with NULL output buffer succeeds when point exists */
-        CHECK(pGMMP(sizeof(MOUSEMOVEPOINT), &in, NULL, 0, GMMP_USE_DISPLAY_POINTS) == 0);
+        /* L4: nBufPoints == 0 fails with ERROR_INVALID_PARAMETER */
+        SetLastError(0xdeadbeef);
+        CHECK(pGMMP(sizeof(MOUSEMOVEPOINT), &in, out, 0, GMMP_USE_DISPLAY_POINTS) == -1 && GetLastError() == ERROR_INVALID_PARAMETER);
+
+        /* H4: multi-monitor negative coordinates wrap to 16-bit unsigned [0..65535] in GMMP_USE_DISPLAY_POINTS */
+        SetCursorPos(10, 10);
+        {
+            INPUT neg = { 0 };
+            neg.type = INPUT_MOUSE;
+            neg.mi.dwFlags = MOUSEEVENTF_MOVE;
+            neg.mi.dx = -60; neg.mi.dy = -30;   /* lands at (-50, -20) */
+            neg.mi.dwExtraInfo = (ULONG_PTR)0x11223344;
+            CHECK(SendInput(1, &neg, sizeof neg) == 1);
+            MOUSEMOVEPOINT nin = { 0 };
+            nin.x = (-50) & 0xFFFF;
+            nin.y = (-20) & 0xFFFF;
+            int nn = pGMMP(sizeof(MOUSEMOVEPOINT), &nin, out, 4, GMMP_USE_DISPLAY_POINTS);
+            CHECK(nn == 4 && out[0].x == ((-50) & 0xFFFF) && out[0].y == ((-20) & 0xFFFF) && out[0].dwExtraInfo == (ULONG_PTR)0x11223344);
+            /* Raw negative coordinates without 16-bit masking fail with ERROR_POINT_NOT_FOUND */
+            nin.x = -50; nin.y = -20;
+            SetLastError(0xdeadbeef);
+            CHECK(pGMMP(sizeof(MOUSEMOVEPOINT), &nin, out, 4, GMMP_USE_DISPLAY_POINTS) == -1 && GetLastError() == ERROR_POINT_NOT_FOUND);
+            SetCursorPos(50, 50);
+        }
 
         /* Unmatched point -> -1 with ERROR_POINT_NOT_FOUND (1171) */
         in.x = 9999; in.y = 9999;
@@ -2128,24 +2162,63 @@ static void test_topic_402_input(void)
         CHECK(t402_btn_cnt == 1 && t402_seen_btn.deviceType == 0x02 && t402_seen_btn.originId == 0x02);
         CHECK(t402_key_cnt == 1 && t402_seen_key.deviceType == 0x01 /* IMDT_KEYBOARD */ && t402_seen_key.originId == 0x02 /* IMO_INJECTED */);
 
-        /* App-posted WM_MOUSEMOVE has unavailable source */
+        /* H3: PostMessage interleaved BEFORE draining SendInput must NEVER steal SendInput's source */
+        t402_move_cnt = t402_key_cnt = t402_posted_cnt = t402_posted_key_cnt = 0;
+        t402_unicode_key_cnt = t402_browser_key_cnt = 0;
+        t402_seen_posted.deviceType = 99; t402_seen_posted.originId = 99;
+        t402_seen_posted_key.deviceType = 99; t402_seen_posted_key.originId = 99;
+        memset(&t402_seen_move, 0, sizeof t402_seen_move);
+        memset(&t402_seen_key, 0, sizeof t402_seen_key);
+        memset(&t402_seen_unicode_key, 0, sizeof t402_seen_unicode_key);
+        memset(&t402_seen_browser_key, 0, sizeof t402_seen_browser_key);
+
+        INPUT in2[4];
+        memset(in2, 0, sizeof in2);
+        in2[0].type = INPUT_MOUSE; in2[0].mi.dwFlags = MOUSEEVENTF_MOVE; in2[0].mi.dx = 2; in2[0].mi.dy = 2;
+        in2[1].type = INPUT_KEYBOARD; in2[1].ki.wVk = 'A';
+        in2[2].type = INPUT_KEYBOARD; in2[2].ki.dwFlags = KEYEVENTF_UNICODE; in2[2].ki.wScan = L'Z';
+        in2[3].type = INPUT_KEYBOARD; in2[3].ki.wVk = VK_BROWSER_BACK;
+        CHECK(SendInput(4, in2, sizeof(INPUT)) == 4);
         PostMessageW(w, WM_MOUSEMOVE, 0x5555, 0);
+        PostMessageW(w, WM_KEYDOWN, 'B', 1);
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
         CHECK(t402_posted_cnt == 1 && t402_seen_posted.deviceType == 0 && t402_seen_posted.originId == 0);
+        CHECK(t402_posted_key_cnt == 1 && t402_seen_posted_key.deviceType == 0 && t402_seen_posted_key.originId == 0);
+        CHECK(t402_move_cnt >= 1 && t402_seen_move.deviceType == 0x02 && t402_seen_move.originId == 0x02);
+        CHECK(t402_key_cnt == 1 && t402_seen_key.deviceType == 0x01 && t402_seen_key.originId == 0x02);
+        CHECK(t402_unicode_key_cnt == 1 && t402_seen_unicode_key.deviceType == 0x01 && t402_seen_unicode_key.originId == 0x02);
+        CHECK(t402_browser_key_cnt == 1 && t402_seen_browser_key.deviceType == 0x01 && t402_seen_browser_key.originId == 0x02);
+
+        /* H3: PM_NOREMOVE hit-test drop must not leak or shift subsequent mouse sources */
+        ReleaseCapture();
+        t402_ht_nowhere = 1;
+        SetCursorPos(50, 50);
+        INPUT dm = { 0 }; dm.type = INPUT_MOUSE; dm.mi.dwFlags = MOUSEEVENTF_MOVE; dm.mi.dx = 1; dm.mi.dy = 1;
+        CHECK(SendInput(1, &dm, sizeof dm) == 1);
+        PeekMessageW(&msg, w, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_NOREMOVE);
+        t402_ht_nowhere = 0;
+        SetCapture(w);
+        t402_move_cnt = 0; memset(&t402_seen_move, 0, sizeof t402_seen_move);
+        CHECK(SendInput(1, &dm, sizeof dm) == 1);
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+        CHECK(t402_move_cnt >= 1 && t402_seen_move.deviceType == 0x02 && t402_seen_move.originId == 0x02);
 
         /* Outside DispatchMessage, source is back to unavailable */
         src.deviceType = 99; src.originId = 99;
         CHECK(pGCIMS(&src) && src.deviceType == 0 && src.originId == 0);
 
-        /* Release key 'A' so global key state stays clean */
-        INPUT ku = { 0 }; ku.type = INPUT_KEYBOARD; ku.ki.wVk = 'A'; ku.ki.dwFlags = KEYEVENTF_KEYUP;
-        SendInput(1, &ku, sizeof ku);
+        /* Release keys so global key state stays clean */
+        INPUT ku[2];
+        memset(ku, 0, sizeof ku);
+        ku[0].type = INPUT_KEYBOARD; ku[0].ki.wVk = 'A'; ku[0].ki.dwFlags = KEYEVENTF_KEYUP;
+        ku[1].type = INPUT_KEYBOARD; ku[1].ki.wVk = VK_BROWSER_BACK; ku[1].ki.dwFlags = KEYEVENTF_KEYUP;
+        SendInput(2, ku, sizeof(INPUT));
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
 
         ReleaseCapture();
         t402_gcims = NULL;
 
-        /* 3. RegisterTouchHitTestingWindow */
+        /* 3. RegisterTouchHitTestingWindow (including L1 win32u NtUserRegisterTouchHitTestingWindow forward) */
         SetLastError(0xdeadbeef);
         CHECK(!pRTHTW(NULL, 1) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
         SetLastError(0xdeadbeef);
@@ -2153,6 +2226,13 @@ static void test_topic_402_input(void)
         CHECK(pRTHTW(w, 0 /* TOUCH_HIT_TESTING_DEFAULT */));
         CHECK(pRTHTW(w, 1 /* TOUCH_HIT_TESTING_CLIENT */));
         CHECK(pRTHTW(w, 2 /* TOUCH_HIT_TESTING_NONE */));
+        HMODULE w32u = LoadLibraryW(L"win32u.dll");
+        if (w32u) {
+            pRegisterTouchHitTestingWindow_t pNtRTHTW =
+                (pRegisterTouchHitTestingWindow_t)(void *)GetProcAddress(w32u, "NtUserRegisterTouchHitTestingWindow");
+            CHECK(pNtRTHTW && pNtRTHTW(w, 1));
+            FreeLibrary(w32u);
+        }
         DestroyWindow(w);
     }
 
@@ -2195,6 +2275,18 @@ static void test_topic_402_input(void)
         ti.point.x = 20; ti.point.y = 20;
         ti.boundingBox = (RECT){ 10, 10, 30, 30 };
         CHECK(pEPTR(&box, &ti, &ev) && ev.score == 4095);
+
+        /* H5: Large valid RECT coordinates whose span > INT32_MAX must not trigger signed overflow */
+        {
+            RECT big_ctl = { 1000000000, -1000000000, 2000000000, 1000000000 };
+            T402_TOUCH_HIT_TESTING_INPUT big_ti = { 0 };
+            T402_TOUCH_HIT_TESTING_PROXIMITY_EVALUATION big_ev = { 0 };
+            big_ti.pointerId = 2;
+            big_ti.point.x = 500000000; big_ti.point.y = 0;
+            big_ti.boundingBox = (RECT){ -2000000000, -2000000000, 2000000000, 2000000000 };
+            CHECK(pEPTR(&big_ctl, &big_ti, &big_ev));
+            CHECK(big_ev.score > 0 && big_ev.score < 4095 && big_ev.adjustedPoint.x == 1000000000 && big_ev.adjustedPoint.y == 0);
+        }
 
         /* PackTouchHitTestingProximityEvaluation: exact 12-bit score + signed 10-bit dx/dy + clamping */
         SetLastError(0xdeadbeef);

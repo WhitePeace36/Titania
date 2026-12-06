@@ -2234,11 +2234,46 @@ static void test_syslink(void)
 
 static UINT t402_destroy_code;
 static int t402_destroy_cmd, t402_destroy_seen, t402_after_destroy_seen;
+static int t402_mode;   /* 0=destroy on code, 1=tv insert under deleting parent, 2=lv delete item 0, 3=lv delete col 1, 4=tb delete all */
+static HTREEITEM t402_reent_ins_ret;
+static int CALLBACK t402_tv_destroy_cmp(LPARAM a, LPARAM b, LPARAM lParam)
+{
+    HWND tv = (HWND)(ULONG_PTR)lParam;
+    if (tv && IsWindow(tv)) { t402_destroy_seen++; DestroyWindow(tv); }
+    return (int)(a - b);
+}
 static LRESULT CALLBACK t402_reent_parent_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (m == WM_NOTIFY && l) {
         NMHDR *nm = (NMHDR *)l;
         if (t402_destroy_code && nm->code == t402_destroy_code && IsWindow(nm->hwndFrom)) {
+            if (t402_mode == 1 && nm->code == TVN_DELETEITEM) {
+                NMTREEVIEWW *ntv = (NMTREEVIEWW *)l;
+                TVINSERTSTRUCTW ins = { 0 };
+                ins.hParent = ntv->itemOld.hItem;
+                ins.hInsertAfter = TVI_LAST;
+                ins.item.mask = TVIF_TEXT;
+                ins.item.pszText = (LPWSTR)L"orphan";
+                t402_reent_ins_ret = (HTREEITEM)SendMessageW(nm->hwndFrom, TVM_INSERTITEMW, 0, (LPARAM)&ins);
+                t402_destroy_seen++;
+                return 0;
+            }
+            if (t402_mode == 2 && nm->code == LVN_GETDISPINFOW) {
+                t402_destroy_seen++;
+                SendMessageW(nm->hwndFrom, LVM_DELETEITEM, 0, 0);
+                return 0;
+            }
+            if (t402_mode == 3 && nm->code == LVN_GETDISPINFOW) {
+                t402_destroy_seen++;
+                SendMessageW(nm->hwndFrom, LVM_DELETECOLUMN, 1, 0);
+                return 0;
+            }
+            if (t402_mode == 4 && nm->code == TBN_HOTITEMCHANGE) {
+                t402_destroy_seen++;
+                while (SendMessageW(nm->hwndFrom, TB_BUTTONCOUNT, 0, 0) > 0)
+                    SendMessageW(nm->hwndFrom, TB_DELETEBUTTON, 0, 0);
+                return 0;
+            }
             t402_destroy_seen++;
             DestroyWindow(nm->hwndFrom);
             return 0;
@@ -2317,10 +2352,102 @@ static void test_topic_402_reentrant_destroy(void)
     CHECK(SendMessageW(tb, TB_ADDBUTTONSW, 1, (LPARAM)&tbb));
     RECT br = { 0 };
     CHECK(SendMessageW(tb, TB_GETITEMRECT, 0, (LPARAM)&br));
+    t402_mode = 0;
     t402_destroy_code = NM_RELEASEDCAPTURE; t402_destroy_cmd = 0; t402_destroy_seen = t402_after_destroy_seen = 0;
     SendMessageW(tb, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(br.left + 2, br.top + 2));
     SendMessageW(tb, WM_LBUTTONUP, 0, MAKELPARAM(br.left + 2, br.top + 2));
     CHECK(t402_destroy_seen == 1 && !IsWindow(tb) && t402_after_destroy_seen == 0);
+
+    /* 5. Review H1: SysTreeView32 sort_kids cmp destroys TreeView; TVN_GETDISPINFOW destroys TreeView;
+     *    TVN_DELETEITEM inserting child under deleting parent is rejected cleanly */
+    tv = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD, 0, 0, 200, 100, rp, (HMENU)407, NULL, NULL);
+    CHECK(tv != NULL);
+    for (int k = 0; k < 3; k++) {
+        TVINSERTSTRUCTW s = { 0 };
+        s.hParent = TVI_ROOT; s.hInsertAfter = TVI_LAST;
+        s.item.mask = TVIF_TEXT | TVIF_PARAM;
+        s.item.pszText = (LPWSTR)(k == 0 ? L"c" : k == 1 ? L"a" : L"b");
+        s.item.lParam = 3 - k;
+        CHECK(SendMessageW(tv, TVM_INSERTITEMW, 0, (LPARAM)&s) != 0);
+    }
+    t402_destroy_code = 0; t402_mode = 0; t402_destroy_seen = 0;
+    TVSORTCB scb = { TVI_ROOT, t402_tv_destroy_cmp, (LPARAM)(ULONG_PTR)tv };
+    SendMessageW(tv, TVM_SORTCHILDRENCB, 0, (LPARAM)&scb);
+    CHECK(t402_destroy_seen == 1 && !IsWindow(tv));
+
+    tv = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD, 0, 0, 200, 100, rp, (HMENU)408, NULL, NULL);
+    CHECK(tv != NULL);
+    {
+        TVINSERTSTRUCTW s = { 0 };
+        s.hParent = TVI_ROOT; s.hInsertAfter = TVI_LAST;
+        s.item.mask = TVIF_TEXT | TVIF_PARAM; s.item.pszText = LPSTR_TEXTCALLBACKW; s.item.lParam = 123;
+        HTREEITEM cb_it = (HTREEITEM)SendMessageW(tv, TVM_INSERTITEMW, 0, (LPARAM)&s);
+        CHECK(cb_it != NULL);
+        t402_mode = 0; t402_destroy_code = TVN_GETDISPINFOW; t402_destroy_seen = 0;
+        WCHAR buf[32] = { 0 };
+        TVITEMW gi = { TVIF_TEXT | TVIF_PARAM | TVIF_IMAGE, cb_it, 0, 0, buf, 32 };
+        CHECK(!SendMessageW(tv, TVM_GETITEMW, 0, (LPARAM)&gi));
+        CHECK(t402_destroy_seen == 1 && !IsWindow(tv));
+    }
+
+    tv = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD, 0, 0, 200, 100, rp, (HMENU)409, NULL, NULL);
+    CHECK(tv != NULL);
+    ritem = (HTREEITEM)SendMessageW(tv, TVM_INSERTITEMW, 0, (LPARAM)&tis);
+    CHECK(ritem != NULL);
+    t402_mode = 1; t402_destroy_code = TVN_DELETEITEM; t402_destroy_seen = 0; t402_reent_ins_ret = (HTREEITEM)(ULONG_PTR)1;
+    SendMessageW(tv, TVM_DELETEITEM, 0, (LPARAM)ritem);
+    CHECK(t402_destroy_seen == 1 && t402_reent_ins_ret == NULL && SendMessageW(tv, TVM_GETCOUNT, 0, 0) == 0);
+    DestroyWindow(tv);
+
+    /* 6. Review H2: SysListView32 LVN_GETDISPINFOW deleting item / deleting column / destroying ListView */
+    lv = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | LVS_REPORT, 0, 0, 200, 100, rp, (HMENU)410, NULL, NULL);
+    CHECK(lv != NULL);
+    {
+        LVCOLUMNW col = { LVCF_TEXT | LVCF_WIDTH, 0, 80, (LPWSTR)L"C0" };
+        CHECK(SendMessageW(lv, LVM_INSERTCOLUMNW, 0, (LPARAM)&col) == 0);
+        col.pszText = (LPWSTR)L"C1";
+        CHECK(SendMessageW(lv, LVM_INSERTCOLUMNW, 1, (LPARAM)&col) == 1);
+        LVITEMW it = { LVIF_TEXT | LVIF_PARAM, 0, 0, 0, 0, LPSTR_TEXTCALLBACKW, 0, 0, 777 };
+        CHECK(SendMessageW(lv, LVM_INSERTITEMW, 0, (LPARAM)&it) == 0);
+        WCHAR buf[32] = { 0 };
+        LVITEMW gi = { LVIF_TEXT | LVIF_PARAM | LVIF_STATE | LVIF_INDENT, 0, 0, 0, 0xFFFF, buf, 32 };
+        t402_mode = 2; t402_destroy_code = LVN_GETDISPINFOW; t402_destroy_seen = 0;
+        CHECK(!SendMessageW(lv, LVM_GETITEMW, 0, (LPARAM)&gi));
+        CHECK(t402_destroy_seen == 1 && SendMessageW(lv, LVM_GETITEMCOUNT, 0, 0) == 0);
+
+        /* Re-insert with callback subitem, then delete column 1 during WM_PRINTCLIENT paint */
+        CHECK(SendMessageW(lv, LVM_INSERTITEMW, 0, (LPARAM)&it) == 0);
+        LVITEMW sub = { LVIF_TEXT, 0, 1, 0, 0, LPSTR_TEXTCALLBACKW };
+        CHECK(SendMessageW(lv, LVM_SETITEMW, 0, (LPARAM)&sub));
+        HDC mdc = CreateCompatibleDC(NULL);
+        HBITMAP mbm = CreateCompatibleBitmap(mdc, 200, 100);
+        HGDIOBJ old = SelectObject(mdc, mbm);
+        t402_mode = 3; t402_destroy_code = LVN_GETDISPINFOW; t402_destroy_seen = 0;
+        SendMessageW(lv, WM_PAINT, (WPARAM)mdc, 0);
+        CHECK(t402_destroy_seen >= 1 && IsWindow(lv));
+        SelectObject(mdc, old); DeleteObject(mbm); DeleteDC(mdc);
+        DestroyWindow(lv);
+    }
+
+    /* 7. Review M2: ToolbarWindow32 TBN_HOTITEMCHANGE deleting all buttons */
+    tb = CreateWindowExW(0, TOOLBARCLASSNAMEW, L"", WS_CHILD | WS_VISIBLE | TBSTYLE_FLAT, 0, 0, 200, 30, rp, (HMENU)411, NULL, NULL);
+    CHECK(tb != NULL);
+    {
+        TBBUTTON tbs[2] = {
+            { 0, 601, TBSTATE_ENABLED, BTNS_BUTTON, { 0 }, 0, (INT_PTR)L"A" },
+            { 0, 602, TBSTATE_ENABLED, BTNS_BUTTON, { 0 }, 0, (INT_PTR)L"B" },
+        };
+        SendMessageW(tb, TB_BUTTONSTRUCTSIZE, sizeof(TBBUTTON), 0);
+        CHECK(SendMessageW(tb, TB_ADDBUTTONSW, 2, (LPARAM)tbs));
+        RECT r1 = { 0 };
+        CHECK(SendMessageW(tb, TB_GETITEMRECT, 1, (LPARAM)&r1));
+        t402_mode = 4; t402_destroy_code = TBN_HOTITEMCHANGE; t402_destroy_seen = 0;
+        SendMessageW(tb, WM_MOUSEMOVE, 0, MAKELPARAM(r1.left + 2, r1.top + 2));
+        SendMessageW(tb, WM_MOUSEMOVE, 0, MAKELPARAM(r1.left + 3, r1.top + 2));
+        CHECK(t402_destroy_seen == 1 && SendMessageW(tb, TB_BUTTONCOUNT, 0, 0) == 0);
+        DestroyWindow(tb);
+    }
+    t402_mode = 0; t402_destroy_code = 0;
 
     DestroyWindow(rp);
 }
