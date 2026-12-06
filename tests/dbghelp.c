@@ -1,11 +1,15 @@
 /* dbghelp (src/dbghelp.cpp): the symbol handler with export symbols, module information, StackWalk64
  * through real call chains, PE image helpers, EnumerateLoadedModules and MiniDumpWriteDump read back
  * with MiniDumpReadDumpStream. At least one successful and one failing case per function. */
+#define _WIN32_WINNT 0x0A00
+#define NTDDI_VERSION 0x0A000000
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
 #include <dbghelp.h>
+#include <compressapi.h>
+#include <werapi.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
@@ -977,6 +981,478 @@ static void test_dbghelp_388(void)
     }
 }
 
+/* ------------------------------------------------------------------ Topic 407: cabinet.dll Compression API & wer.dll */
+
+static int eat_find_export(HMODULE mod, const char *name, WORD *out_ord)
+{
+    const BYTE *base = (const BYTE *)mod;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    if (!dos || dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+    const IMAGE_DATA_DIRECTORY *dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!dir->VirtualAddress || !dir->Size) return 0;
+    const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(base + dir->VirtualAddress);
+    const DWORD *names = (const DWORD *)(base + ed->AddressOfNames);
+    const WORD *ords = (const WORD *)(base + ed->AddressOfNameOrdinals);
+    for (DWORD i = 0; i < ed->NumberOfNames; i++) {
+        const char *en = (const char *)(base + names[i]);
+        if (!strcmp(en, name)) {
+            if (out_ord) *out_ord = (WORD)(ed->Base + ords[i]);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+typedef struct {
+    DWORD magic;
+    int allocs;
+    int frees;
+    int fail_next;
+} comp_alloc_ctx_t;
+
+static PVOID __cdecl test_comp_alloc(PVOID ctx, SIZE_T sz)
+{
+    comp_alloc_ctx_t *c = (comp_alloc_ctx_t *)ctx;
+    if (!c || c->magic != 0xC0407AA1u) return NULL;
+    if (c->fail_next) return NULL;
+    c->allocs++;
+    return malloc(sz ? sz : 1);
+}
+
+static VOID __cdecl test_comp_free(PVOID ctx, PVOID mem)
+{
+    comp_alloc_ctx_t *c = (comp_alloc_ctx_t *)ctx;
+    if (!c || c->magic != 0xC0407AA1u) return;
+    if (mem) {
+        c->frees++;
+        free(mem);
+    }
+}
+
+typedef BOOL (WINAPI *pfn_CreateCompressor)(DWORD, PCOMPRESS_ALLOCATION_ROUTINES, PCOMPRESSOR_HANDLE);
+typedef BOOL (WINAPI *pfn_SetCompressorInformation)(COMPRESSOR_HANDLE, COMPRESS_INFORMATION_CLASS, PVOID, SIZE_T);
+typedef BOOL (WINAPI *pfn_QueryCompressorInformation)(COMPRESSOR_HANDLE, COMPRESS_INFORMATION_CLASS, PVOID, SIZE_T);
+typedef BOOL (WINAPI *pfn_Compress)(COMPRESSOR_HANDLE, PVOID, SIZE_T, PVOID, SIZE_T, PSIZE_T);
+typedef BOOL (WINAPI *pfn_ResetCompressor)(COMPRESSOR_HANDLE);
+typedef BOOL (WINAPI *pfn_CloseCompressor)(COMPRESSOR_HANDLE);
+typedef BOOL (WINAPI *pfn_CreateDecompressor)(DWORD, PCOMPRESS_ALLOCATION_ROUTINES, PDECOMPRESSOR_HANDLE);
+typedef BOOL (WINAPI *pfn_SetDecompressorInformation)(DECOMPRESSOR_HANDLE, COMPRESS_INFORMATION_CLASS, PVOID, SIZE_T);
+typedef BOOL (WINAPI *pfn_QueryDecompressorInformation)(DECOMPRESSOR_HANDLE, COMPRESS_INFORMATION_CLASS, PVOID, SIZE_T);
+typedef BOOL (WINAPI *pfn_Decompress)(DECOMPRESSOR_HANDLE, PVOID, SIZE_T, PVOID, SIZE_T, PSIZE_T);
+typedef BOOL (WINAPI *pfn_ResetDecompressor)(DECOMPRESSOR_HANDLE);
+typedef BOOL (WINAPI *pfn_CloseDecompressor)(DECOMPRESSOR_HANDLE);
+
+static void test_cabinet_roundtrip(
+    pfn_CreateCompressor pCreateC, pfn_Compress pCompress, pfn_ResetCompressor pResetC, pfn_CloseCompressor pCloseC,
+    pfn_CreateDecompressor pCreateD, pfn_Decompress pDecompress, pfn_ResetDecompressor pResetD, pfn_CloseDecompressor pCloseD,
+    DWORD algo, const BYTE *src, SIZE_T src_len, PCOMPRESS_ALLOCATION_ROUTINES alloc_r, int expect_ck, int expect_shrink)
+{
+    COMPRESSOR_HANDLE hc = NULL;
+    DECOMPRESSOR_HANDLE hd = NULL;
+    CHECK(pCreateC(algo, alloc_r, &hc) && hc != NULL);
+    CHECK(pCreateD(algo, alloc_r, &hd) && hd != NULL);
+    if (!hc || !hd) {
+        if (hc) pCloseC(hc);
+        if (hd) pCloseD(hd);
+        return;
+    }
+
+    for (int pass = 0; pass < 2; pass++) {
+        SIZE_T csize = 0;
+        SetLastError(0);
+        CHECK(!pCompress(hc, (PVOID)src, src_len, NULL, 0, &csize) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && csize > 0);
+        if (csize > 1) {
+            BYTE tiny[1];
+            SIZE_T csize2 = 0;
+            SetLastError(0);
+            CHECK(!pCompress(hc, (PVOID)src, src_len, tiny, 1, &csize2) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && csize2 == csize);
+        }
+        BYTE *cbuf = (BYTE *)malloc(csize + 16);
+        CHECK(cbuf != NULL);
+        if (cbuf) {
+            SIZE_T cwritten = 0;
+            CHECK(pCompress(hc, (PVOID)src, src_len, cbuf, csize, &cwritten) && cwritten == csize);
+            if (expect_ck) CHECK(cwritten >= 4 && cbuf[0] == 'C' && cbuf[1] == 'K');
+            if (expect_shrink) CHECK(cwritten < src_len);
+
+            SIZE_T usize = 0;
+            SetLastError(0);
+            CHECK(!pDecompress(hd, cbuf, cwritten, NULL, 0, &usize) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && usize == src_len);
+            if (src_len > 1) {
+                BYTE utiny[1];
+                SIZE_T usize2 = 0;
+                SetLastError(0);
+                CHECK(!pDecompress(hd, cbuf, cwritten, utiny, 1, &usize2) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && usize2 == src_len);
+            }
+            BYTE *ubuf = (BYTE *)malloc(src_len ? src_len : 1);
+            CHECK(ubuf != NULL);
+            if (ubuf) {
+                SIZE_T uwritten = 999999;
+                CHECK(pDecompress(hd, cbuf, cwritten, ubuf, src_len, &uwritten) && uwritten == src_len);
+                if (src_len > 0) CHECK(memcmp(ubuf, src, src_len) == 0);
+                free(ubuf);
+            }
+            /* Truncated compressed buffer must be rejected (raw XPRESS Plain LZ77 has no framing/EOF marker on all-0 flag tails) */
+            if (cwritten > 2 && algo != (COMPRESS_ALGORITHM_XPRESS | COMPRESS_RAW)) {
+                BYTE *ubuf2 = (BYTE *)malloc(src_len + 64);
+                SIZE_T uout = 0;
+                SetLastError(0);
+                BOOL ok_trunc = pDecompress(hd, cbuf, cwritten / 2, ubuf2, src_len + 64, &uout);
+                CHECK(!ok_trunc && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER);
+                free(ubuf2);
+            }
+            free(cbuf);
+        }
+        CHECK(pResetC(hc));
+        CHECK(pResetD(hd));
+    }
+
+    CHECK(pCloseC(hc));
+    SetLastError(0);
+    CHECK(!pCloseC(hc) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(pCloseD(hd));
+    SetLastError(0);
+    CHECK(!pCloseD(hd) && GetLastError() == ERROR_INVALID_HANDLE);
+}
+
+static void test_cabinet_compress(void)
+{
+    HMODULE cab = LoadLibraryA("cabinet.dll");
+    CHECK(cab != NULL);
+    if (!cab) return;
+
+    static const struct { const char *name; WORD ord; } expected[] = {
+        { "CreateCompressor", 30 },
+        { "SetCompressorInformation", 31 },
+        { "QueryCompressorInformation", 32 },
+        { "Compress", 33 },
+        { "ResetCompressor", 34 },
+        { "CloseCompressor", 35 },
+        { "CreateDecompressor", 40 },
+        { "SetDecompressorInformation", 41 },
+        { "QueryDecompressorInformation", 42 },
+        { "Decompress", 43 },
+        { "ResetDecompressor", 44 },
+        { "CloseDecompressor", 45 },
+    };
+    for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
+        WORD got_ord = 0;
+        CHECK(eat_find_export(cab, expected[i].name, &got_ord) && got_ord == expected[i].ord);
+        FARPROC by_name = GetProcAddress(cab, expected[i].name);
+        FARPROC by_ord = GetProcAddress(cab, MAKEINTRESOURCEA(expected[i].ord));
+        CHECK(by_name != NULL && by_ord == by_name);
+    }
+
+    pfn_CreateCompressor pCreateC = (pfn_CreateCompressor)GetProcAddress(cab, "CreateCompressor");
+    pfn_SetCompressorInformation pSetC = (pfn_SetCompressorInformation)GetProcAddress(cab, "SetCompressorInformation");
+    pfn_QueryCompressorInformation pQueryC = (pfn_QueryCompressorInformation)GetProcAddress(cab, "QueryCompressorInformation");
+    pfn_Compress pCompress = (pfn_Compress)GetProcAddress(cab, "Compress");
+    pfn_ResetCompressor pResetC = (pfn_ResetCompressor)GetProcAddress(cab, "ResetCompressor");
+    pfn_CloseCompressor pCloseC = (pfn_CloseCompressor)GetProcAddress(cab, "CloseCompressor");
+    pfn_CreateDecompressor pCreateD = (pfn_CreateDecompressor)GetProcAddress(cab, "CreateDecompressor");
+    pfn_SetDecompressorInformation pSetD = (pfn_SetDecompressorInformation)GetProcAddress(cab, "SetDecompressorInformation");
+    pfn_QueryDecompressorInformation pQueryD = (pfn_QueryDecompressorInformation)GetProcAddress(cab, "QueryDecompressorInformation");
+    pfn_Decompress pDecompress = (pfn_Decompress)GetProcAddress(cab, "Decompress");
+    pfn_ResetDecompressor pResetD = (pfn_ResetDecompressor)GetProcAddress(cab, "ResetDecompressor");
+    pfn_CloseDecompressor pCloseD = (pfn_CloseDecompressor)GetProcAddress(cab, "CloseDecompressor");
+    if (!pCreateC || !pSetC || !pQueryC || !pCompress || !pResetC || !pCloseC ||
+        !pCreateD || !pSetD || !pQueryD || !pDecompress || !pResetD || !pCloseD) {
+        FreeLibrary(cab);
+        return;
+    }
+
+    /* Prepare test payloads: empty, small, RLE long-match, and multi-block >64 KiB (96 KiB) */
+    const BYTE small_msg[] = "Titania cabinet.dll Windows Compression API regression payload! Titania cabinet.dll!";
+    BYTE *rle_buf = (BYTE *)malloc(5000);
+    BYTE *big_buf = (BYTE *)malloc(98304);
+    CHECK(rle_buf && big_buf);
+    if (rle_buf && big_buf) {
+        memset(rle_buf, 'A', 5000);
+        rle_buf[0] = 'X'; rle_buf[2500] = 'Y'; rle_buf[4999] = 'Z';
+        DWORD rng = 0x12345678u;
+        for (SIZE_T i = 0; i < 98304; i++) {
+            if ((i & 255) < 192) big_buf[i] = (BYTE)('A' + ((i / 7) % 26));
+            else { rng = rng * 1664525u + 1013904223u; big_buf[i] = (BYTE)(rng >> 24); }
+        }
+
+        const DWORD algos[] = {
+            COMPRESS_ALGORITHM_MSZIP,
+            COMPRESS_ALGORITHM_MSZIP | COMPRESS_RAW,
+            COMPRESS_ALGORITHM_XPRESS,
+            COMPRESS_ALGORITHM_XPRESS | COMPRESS_RAW,
+            COMPRESS_ALGORITHM_XPRESS_HUFF,
+            COMPRESS_ALGORITHM_XPRESS_HUFF | COMPRESS_RAW,
+        };
+        for (size_t i = 0; i < sizeof(algos) / sizeof(algos[0]); i++) {
+            int is_mszip_raw = (algos[i] == (COMPRESS_ALGORITHM_MSZIP | COMPRESS_RAW));
+            test_cabinet_roundtrip(pCreateC, pCompress, pResetC, pCloseC, pCreateD, pDecompress, pResetD, pCloseD,
+                                   algos[i], small_msg, 0, NULL, is_mszip_raw, 0);
+            test_cabinet_roundtrip(pCreateC, pCompress, pResetC, pCloseC, pCreateD, pDecompress, pResetD, pCloseD,
+                                   algos[i], small_msg, sizeof(small_msg) - 1, NULL, is_mszip_raw, 0);
+            test_cabinet_roundtrip(pCreateC, pCompress, pResetC, pCloseC, pCreateD, pDecompress, pResetD, pCloseD,
+                                   algos[i], rle_buf, 5000, NULL, is_mszip_raw, 1);
+            test_cabinet_roundtrip(pCreateC, pCompress, pResetC, pCloseC, pCreateD, pDecompress, pResetD, pCloseD,
+                                   algos[i], big_buf, 98304, NULL, is_mszip_raw, 1);
+        }
+
+        /* Custom COMPRESS_ALLOCATION_ROUTINES test */
+        comp_alloc_ctx_t actx = { 0xC0407AA1u, 0, 0, 0 };
+        COMPRESS_ALLOCATION_ROUTINES routines = { test_comp_alloc, test_comp_free, &actx };
+        test_cabinet_roundtrip(pCreateC, pCompress, pResetC, pCloseC, pCreateD, pDecompress, pResetD, pCloseD,
+                               COMPRESS_ALGORITHM_MSZIP, big_buf, 98304, &routines, 0, 1);
+        CHECK(actx.allocs > 0 && actx.allocs == actx.frees);
+
+        /* Failing custom allocator returns ERROR_NOT_ENOUGH_MEMORY */
+        actx.fail_next = 1;
+        COMPRESSOR_HANDLE hf = NULL;
+        SetLastError(0);
+        CHECK(!pCreateC(COMPRESS_ALGORITHM_MSZIP, &routines, &hf) && hf == NULL && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+        actx.fail_next = 0;
+
+        /* Partially-NULL allocation routines rejected */
+        COMPRESS_ALLOCATION_ROUTINES bad_routines = { test_comp_alloc, NULL, &actx };
+        SetLastError(0);
+        CHECK(!pCreateC(COMPRESS_ALGORITHM_MSZIP, &bad_routines, &hf) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+        /* Set/Query information + cross-type handle rejection + algorithm mismatch */
+        COMPRESSOR_HANDLE hc = NULL;
+        DECOMPRESSOR_HANDLE hd = NULL;
+        CHECK(pCreateC(COMPRESS_ALGORITHM_XPRESS, NULL, &hc));
+        CHECK(pCreateD(COMPRESS_ALGORITHM_MSZIP, NULL, &hd));
+        if (hc && hd) {
+            DWORD val = 0;
+            CHECK(pQueryC(hc, COMPRESS_INFORMATION_CLASS_LEVEL, &val, sizeof(val)) && val == 0);
+            val = 1;
+            CHECK(pSetC(hc, COMPRESS_INFORMATION_CLASS_LEVEL, &val, sizeof(val)));
+            val = 0;
+            CHECK(pQueryC(hc, COMPRESS_INFORMATION_CLASS_LEVEL, &val, sizeof(val)) && val == 1);
+            val = 2;
+            SetLastError(0);
+            CHECK(!pSetC(hc, COMPRESS_INFORMATION_CLASS_LEVEL, &val, sizeof(val)) && GetLastError() == ERROR_INVALID_PARAMETER);
+            val = 16384;
+            CHECK(pSetC(hc, COMPRESS_INFORMATION_CLASS_BLOCK_SIZE, &val, sizeof(val)));
+            val = 0;
+            CHECK(pQueryC(hc, COMPRESS_INFORMATION_CLASS_BLOCK_SIZE, &val, sizeof(val)) && val == 16384);
+            SetLastError(0);
+            CHECK(!pQueryD(hd, COMPRESS_INFORMATION_CLASS_LEVEL, &val, sizeof(val)) && GetLastError() == ERROR_NOT_SUPPORTED);
+
+            /* Cross-type handle misuse */
+            SIZE_T out_sz = 0;
+            SetLastError(0);
+            CHECK(!pResetD((DECOMPRESSOR_HANDLE)hc) && GetLastError() == ERROR_INVALID_HANDLE);
+            SetLastError(0);
+            CHECK(!pResetC((COMPRESSOR_HANDLE)hd) && GetLastError() == ERROR_INVALID_HANDLE);
+
+            /* Algorithm mismatch in buffer mode (XPRESS data fed to MSZIP decompressor) */
+            BYTE cbuf[256], ubuf[256];
+            SIZE_T csz = 0, usz = 0;
+            CHECK(pCompress(hc, (PVOID)small_msg, sizeof(small_msg) - 1, cbuf, sizeof(cbuf), &csz));
+            SetLastError(0);
+            CHECK(!pDecompress(hd, cbuf, csz, ubuf, sizeof(ubuf), &usz) && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER);
+
+            /* Corrupt / empty / bogus buffers */
+            BYTE garbage[300];
+            memset(garbage, 0xFF, sizeof(garbage));
+            SetLastError(0);
+            CHECK(!pDecompress(hd, garbage, 0, ubuf, sizeof(ubuf), &usz) && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER);
+            SetLastError(0);
+            CHECK(!pDecompress(hd, garbage, sizeof(garbage), ubuf, sizeof(ubuf), &usz) && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER);
+
+            CHECK(pCloseC(hc));
+            CHECK(pCloseD(hd));
+        }
+
+        /* Corrupt raw streams: bad MSZIP signature, truncated/bad-distance XPRESS, and bad XPRESS_HUFF Kraft table */
+        DECOMPRESSOR_HANDLE hmr = NULL, hxr = NULL, hhr = NULL;
+        CHECK(pCreateD(COMPRESS_ALGORITHM_MSZIP | COMPRESS_RAW, NULL, &hmr));
+        CHECK(pCreateD(COMPRESS_ALGORITHM_XPRESS | COMPRESS_RAW, NULL, &hxr));
+        CHECK(pCreateD(COMPRESS_ALGORITHM_XPRESS_HUFF | COMPRESS_RAW, NULL, &hhr));
+        if (hmr && hxr && hhr) {
+            BYTE bad_ck[16] = { 'X', 'Y', 0x03, 0x00 };
+            BYTE bad_xp_trunc[3] = { 0x00, 0x00, 0x00 };                  /* truncated 32-bit flag word */
+            BYTE bad_xp_match[5] = { 0x00, 0x00, 0x00, 0x80, 0x11 };      /* match bit set, truncated 16-bit match */
+            BYTE bad_xp_dist[6]  = { 0x00, 0x00, 0x00, 0x80, 0x00, 0x00 };/* match dist=1 on empty output */
+            BYTE bad_huff[264];
+            memset(bad_huff, 0x11, sizeof(bad_huff)); /* huge Kraft overflow */
+            BYTE outb[64];
+            SIZE_T osz = 0;
+            SetLastError(0);
+            CHECK(!pDecompress(hmr, bad_ck, sizeof(bad_ck), outb, sizeof(outb), &osz) && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER);
+            SetLastError(0);
+            CHECK(!pDecompress(hxr, bad_xp_trunc, sizeof(bad_xp_trunc), outb, sizeof(outb), &osz) && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER);
+            SetLastError(0);
+            CHECK(!pDecompress(hxr, bad_xp_match, sizeof(bad_xp_match), outb, sizeof(outb), &osz) && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER);
+            SetLastError(0);
+            CHECK(!pDecompress(hxr, bad_xp_dist, sizeof(bad_xp_dist), outb, sizeof(outb), &osz) && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER);
+            SetLastError(0);
+            CHECK(!pDecompress(hhr, bad_huff, sizeof(bad_huff), outb, sizeof(outb), &osz) && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER);
+            CHECK(pCloseD(hmr));
+            CHECK(pCloseD(hxr));
+            CHECK(pCloseD(hhr));
+        }
+
+        /* Invalid & unsupported algorithms */
+        COMPRESSOR_HANDLE hbad = NULL;
+        SetLastError(0);
+        CHECK(!pCreateC(COMPRESS_ALGORITHM_INVALID, NULL, &hbad) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0);
+        CHECK(!pCreateC(COMPRESS_ALGORITHM_NULL, NULL, &hbad) && GetLastError() == ERROR_NOT_SUPPORTED);
+        SetLastError(0);
+        CHECK(!pCreateC(COMPRESS_ALGORITHM_LZMS, NULL, &hbad) && GetLastError() == ERROR_NOT_SUPPORTED);
+        SetLastError(0);
+        CHECK(!pCreateC(COMPRESS_ALGORITHM_MSZIP | 0x40000000u, NULL, &hbad) && GetLastError() == ERROR_INVALID_PARAMETER);
+    }
+    free(rle_buf);
+    free(big_buf);
+    FreeLibrary(cab);
+}
+
+static void test_wer(void)
+{
+    HMODULE wer = LoadLibraryA("wer.dll");
+    CHECK(wer != NULL);
+    if (!wer) return;
+
+    static const char *const wer_exports[] = {
+        "WerReportCreate",
+        "WerReportSetParameter",
+        "WerReportSetUIOption",
+        "WerReportAddFile",
+        "WerReportAddDump",
+        "WerReportSubmit",
+        "WerReportCloseHandle",
+        "WerAddExcludedApplication",
+        "WerRemoveExcludedApplication",
+    };
+    for (size_t i = 0; i < sizeof(wer_exports) / sizeof(wer_exports[0]); i++) {
+        CHECK(eat_find_export(wer, wer_exports[i], NULL));
+        CHECK(GetProcAddress(wer, wer_exports[i]) != NULL);
+    }
+
+    typedef HRESULT (WINAPI *pfn_WerReportCreate)(PCWSTR, WER_REPORT_TYPE, PWER_REPORT_INFORMATION, HREPORT *);
+    typedef HRESULT (WINAPI *pfn_WerReportSetParameter)(HREPORT, DWORD, PCWSTR, PCWSTR);
+    typedef HRESULT (WINAPI *pfn_WerReportSetUIOption)(HREPORT, WER_REPORT_UI, PCWSTR);
+    typedef HRESULT (WINAPI *pfn_WerReportAddFile)(HREPORT, PCWSTR, WER_FILE_TYPE, DWORD);
+    typedef HRESULT (WINAPI *pfn_WerReportAddDump)(HREPORT, HANDLE, HANDLE, WER_DUMP_TYPE, PWER_EXCEPTION_INFORMATION, PWER_DUMP_CUSTOM_OPTIONS, DWORD);
+    typedef HRESULT (WINAPI *pfn_WerReportSubmit)(HREPORT, WER_CONSENT, DWORD, PWER_SUBMIT_RESULT);
+    typedef HRESULT (WINAPI *pfn_WerReportCloseHandle)(HREPORT);
+    typedef HRESULT (WINAPI *pfn_WerAddExcludedApplication)(PCWSTR, BOOL);
+    typedef HRESULT (WINAPI *pfn_WerRemoveExcludedApplication)(PCWSTR, BOOL);
+
+    pfn_WerReportCreate pCreate = (pfn_WerReportCreate)GetProcAddress(wer, "WerReportCreate");
+    pfn_WerReportSetParameter pSetParam = (pfn_WerReportSetParameter)GetProcAddress(wer, "WerReportSetParameter");
+    pfn_WerReportSetUIOption pSetUI = (pfn_WerReportSetUIOption)GetProcAddress(wer, "WerReportSetUIOption");
+    pfn_WerReportAddFile pAddFile = (pfn_WerReportAddFile)GetProcAddress(wer, "WerReportAddFile");
+    pfn_WerReportAddDump pAddDump = (pfn_WerReportAddDump)GetProcAddress(wer, "WerReportAddDump");
+    pfn_WerReportSubmit pSubmit = (pfn_WerReportSubmit)GetProcAddress(wer, "WerReportSubmit");
+    pfn_WerReportCloseHandle pClose = (pfn_WerReportCloseHandle)GetProcAddress(wer, "WerReportCloseHandle");
+    pfn_WerAddExcludedApplication pAddExcl = (pfn_WerAddExcludedApplication)GetProcAddress(wer, "WerAddExcludedApplication");
+    pfn_WerRemoveExcludedApplication pRemExcl = (pfn_WerRemoveExcludedApplication)GetProcAddress(wer, "WerRemoveExcludedApplication");
+    if (!pCreate || !pSetParam || !pSetUI || !pAddFile || !pAddDump || !pSubmit || !pClose || !pAddExcl || !pRemExcl) {
+        FreeLibrary(wer);
+        return;
+    }
+
+    /* Invalid create arguments */
+    HREPORT hrep = (HREPORT)(ULONG_PTR)0xdeadbeef;
+    CHECK(pCreate(NULL, WerReportApplicationCrash, NULL, &hrep) == E_INVALIDARG && hrep == NULL);
+    CHECK(pCreate(L"", WerReportApplicationCrash, NULL, &hrep) == E_INVALIDARG);
+    CHECK(pCreate(L"APPCRASH", WerReportInvalid, NULL, &hrep) == E_INVALIDARG);
+    CHECK(pCreate(L"APPCRASH", WerReportApplicationCrash, NULL, NULL) == E_INVALIDARG);
+
+    WER_REPORT_INFORMATION info;
+    memset(&info, 0, sizeof(info));
+    info.dwSize = 12;
+    CHECK(pCreate(L"APPCRASH", WerReportApplicationCrash, &info, &hrep) == E_INVALIDARG);
+
+    /* Full valid report lifecycle */
+    info.dwSize = sizeof(info);
+    info.hProcess = GetCurrentProcess();
+    wcscpy(info.wzFriendlyEventName, L"Titania Crash Test");
+    wcscpy(info.wzApplicationName, L"dbghelp.exe");
+    wcscpy(info.wzDescription, L"Regression test report");
+    CHECK(pCreate(L"APPCRASH", WerReportApplicationCrash, &info, &hrep) == S_OK && hrep != NULL);
+
+    CHECK(pSetParam(hrep, WER_P0, L"AppName", L"dbghelp.exe") == S_OK);
+    CHECK(pSetParam(hrep, WER_P1, NULL, L"1.0.0") == S_OK);
+    CHECK(pSetParam(hrep, WER_MAX_PARAM_COUNT, L"Bad", L"x") == E_INVALIDARG);
+    CHECK(pSetParam(hrep, WER_P2, L"NullVal", NULL) == E_INVALIDARG);
+
+    CHECK(pSetUI(hrep, WerUIConsentDlgHeader, L"Crash Report") == S_OK);
+    CHECK(pSetUI(hrep, WerUIConsentDlgHeader, NULL) == S_OK);
+    CHECK(pSetUI(hrep, (WER_REPORT_UI)0, L"bad") == E_INVALIDARG);
+    CHECK(pSetUI(hrep, WerUIMax, L"bad") == E_INVALIDARG);
+
+    CHECK(pAddFile(hrep, L"C:\\temp\\crash_407.log", WerFileTypeOther, WER_FILE_ANONYMOUS_DATA) == S_OK);
+    CHECK(pAddFile(hrep, NULL, WerFileTypeOther, 0) == E_INVALIDARG);
+    CHECK(pAddFile(hrep, L"", WerFileTypeOther, 0) == E_INVALIDARG);
+    CHECK(pAddFile(hrep, L"C:\\temp\\x.log", (WER_FILE_TYPE)0, 0) == E_INVALIDARG);
+    CHECK(pAddFile(hrep, L"C:\\temp\\x.log", WerFileTypeOther, 0x100) == E_INVALIDARG);
+
+    WER_EXCEPTION_INFORMATION exc_info;
+    memset(&exc_info, 0, sizeof(exc_info));
+    WER_DUMP_CUSTOM_OPTIONS dump_opts;
+    memset(&dump_opts, 0, sizeof(dump_opts));
+    dump_opts.dwSize = 4;
+    CHECK(pAddDump(hrep, GetCurrentProcess(), GetCurrentThread(), WerDumpTypeMiniDump, &exc_info, &dump_opts, 0) == E_INVALIDARG);
+    dump_opts.dwSize = sizeof(dump_opts);
+    CHECK(pAddDump(hrep, GetCurrentProcess(), GetCurrentThread(), WerDumpTypeMiniDump, &exc_info, &dump_opts, 0) == S_OK);
+    CHECK(pAddDump(hrep, NULL, GetCurrentThread(), WerDumpTypeMiniDump, NULL, NULL, 0) == E_INVALIDARG);
+    CHECK(pAddDump(hrep, GetCurrentProcess(), GetCurrentThread(), WerDumpTypeNone, NULL, NULL, 0) == E_INVALIDARG);
+    CHECK(pAddDump(hrep, GetCurrentProcess(), GetCurrentThread(), WerDumpTypeMiniDump, NULL, NULL, 0x100) == E_INVALIDARG);
+
+    WER_SUBMIT_RESULT sres = (WER_SUBMIT_RESULT)0;
+    CHECK(pSubmit(hrep, WerConsentApproved, 0, NULL) == E_INVALIDARG);
+    CHECK(pSubmit(hrep, (WER_CONSENT)0, 0, &sres) == E_INVALIDARG);
+    CHECK(pSubmit(hrep, WerConsentApproved, 0, &sres) == S_OK && sres == WerDisabled);
+    CHECK(pSubmit(hrep, WerConsentDenied, 0, &sres) == S_OK && sres == WerReportCancelled);
+
+    CHECK(pClose(hrep) == S_OK);
+    CHECK(pClose(hrep) == E_INVALIDARG);
+    CHECK(pClose(NULL) == E_INVALIDARG);
+    CHECK(pSetParam(hrep, WER_P0, L"AfterClose", L"x") == E_INVALIDARG);
+    CHECK(pSubmit(hrep, WerConsentApproved, 0, &sres) == E_INVALIDARG);
+
+    /* Excluded applications registry persistence (HKCU & HKLM) */
+    CHECK(pAddExcl(NULL, FALSE) == E_INVALIDARG);
+    CHECK(pAddExcl(L"", FALSE) == E_INVALIDARG);
+    CHECK(pAddExcl(L"C:\\trailing\\", FALSE) == E_INVALIDARG);
+    CHECK(pRemExcl(NULL, FALSE) == E_INVALIDARG);
+
+    const WCHAR *excl_key = L"Software\\Microsoft\\Windows\\Windows Error Reporting\\ExcludedApplications";
+    for (int all_users = 0; all_users <= 1; all_users++) {
+        HKEY root = all_users ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER;
+        const WCHAR *full_path = all_users ? L"C:\\Games\\tt_wer_hklm_407.exe" : L"C:\\Games\\tt_wer_hkcu_407.exe";
+        const WCHAR *base_name = all_users ? L"tt_wer_hklm_407.exe" : L"tt_wer_hkcu_407.exe";
+
+        /* Clean up any pre-existing state, then add */
+        pRemExcl(base_name, all_users);
+        CHECK(pAddExcl(full_path, all_users) == S_OK);
+
+        HKEY hk = NULL;
+        DWORD val = 0, type = 0, cb = sizeof(val);
+        CHECK(RegOpenKeyExW(root, excl_key, 0, KEY_QUERY_VALUE, &hk) == ERROR_SUCCESS);
+        if (hk) {
+            CHECK(RegQueryValueExW(hk, base_name, NULL, &type, (LPBYTE)&val, &cb) == ERROR_SUCCESS && type == REG_DWORD && val == 1);
+            RegCloseKey(hk);
+        }
+
+        CHECK(pRemExcl(full_path, all_users) == S_OK);
+        CHECK(pRemExcl(base_name, all_users) == HRESULT_FROM_WIN32(ERROR_ENVVAR_NOT_FOUND));
+
+        hk = NULL;
+        if (RegOpenKeyExW(root, excl_key, 0, KEY_QUERY_VALUE, &hk) == ERROR_SUCCESS && hk) {
+            cb = sizeof(val);
+            CHECK(RegQueryValueExW(hk, base_name, NULL, &type, (LPBYTE)&val, &cb) == ERROR_FILE_NOT_FOUND);
+            RegCloseKey(hk);
+        }
+    }
+
+    FreeLibrary(wer);
+}
+
 int main(void)
 {
     proc = GetCurrentProcess();
@@ -988,6 +1464,8 @@ int main(void)
     test_images();
     test_imagehlp();
     test_minidump();
+    test_cabinet_compress();
+    test_wer();
     CHECK(SymCleanup(proc));
     SetLastError(0xdeadbeef);
     CHECK(!SymCleanup(proc) && GetLastError() == ERROR_INVALID_HANDLE);
