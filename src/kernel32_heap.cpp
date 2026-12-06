@@ -1,5 +1,6 @@
 /* kernel32_heap.cpp: the process heap, HeapAlloc & co, Local/Global memory (split from kernel32.cpp) */
 #include "kernel32_internal.h"
+#include <unordered_map>
 
 /* ------------------------------------------------------------------ heap */
 /* One allocator for the whole process, as on Windows, where the CRT heap, the process heap,
@@ -709,7 +710,9 @@ static WINAPI void *tt_HeapAlloc(HANDLE h, DWORD flags, SIZE_T n)
     if (__builtin_expect(!p, 0)) heap_no_memory(h, flags);
     return p;
 }
-static WINAPI BOOL tt_HeapFree(HANDLE h, DWORD f, void *p) { (void)h; (void)f; DWORD e = heap_free_status(p); if (__builtin_expect(!e, 1)) return TRUE; tt_set_last_error(e); return FALSE; }
+static uint32_t g_heap_user_info_count = 0;
+static void __attribute__((noinline, cold)) heap_user_info_erase(const void *p);
+static WINAPI BOOL tt_HeapFree(HANDLE h, DWORD f, void *p) { (void)h; (void)f; if (__builtin_expect(__atomic_load_n(&g_heap_user_info_count, __ATOMIC_RELAXED) != 0 && p, 0)) heap_user_info_erase(p); DWORD e = heap_free_status(p); if (__builtin_expect(!e, 1)) return TRUE; tt_set_last_error(e); return FALSE; }
 /* Outlined cold MS-ABI fallback for rare glibc/bad pointers so tt_HeapSize stays a 0-XMM-spill,
  * 0-stack-canary fast path with a single heap_classify/peek_inline. */
 static WINAPI __attribute__((noinline, cold)) SIZE_T ms_heap_size_slow(const void *p, size_t w)
@@ -957,6 +960,172 @@ static WINAPI void *tt_RtlAllocateHeap(HANDLE h, ULONG f, SIZE_T n) { return tt_
 static WINAPI BOOLEAN tt_RtlFreeHeap(HANDLE h, ULONG f, void *p) { return (BOOLEAN)tt_HeapFree(h, f, p); }
 static WINAPI void *tt_RtlReAllocateHeap(HANDLE h, ULONG f, void *p, SIZE_T n) { return tt_HeapReAlloc(h, f, p, n); }
 static WINAPI SIZE_T tt_RtlSizeHeap(HANDLE h, ULONG f, const void *p) { return tt_HeapSize(h, f, p); }
+
+/* ---- ntdll Rtl* heap exports ---- */
+struct rtl_heap_entry_ {
+    void *lpData;
+    SIZE_T cbData;
+    BYTE cbOverhead, iRegionIndex;
+    WORD wFlags;
+    union {
+        struct { HANDLE hMem; DWORD dwReserved[3]; } Block;
+        struct { DWORD dwCommittedSize, dwUnCommittedSize; void *lpFirstBlock, *lpLastBlock; } Region;
+    };
+};
+struct heap_user_info_ { void *val; ULONG flags; };
+static pthread_mutex_t g_heap_meta_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<HANDLE, ULONG> g_heap_compat;
+static std::unordered_map<const void *, heap_user_info_> g_heap_user_info;
+
+static void __attribute__((noinline, cold)) heap_user_info_erase(const void *p)
+{
+    pthread_mutex_lock(&g_heap_meta_lock);
+    if (g_heap_user_info.erase(p)) __atomic_store_n(&g_heap_user_info_count, (uint32_t)g_heap_user_info.size(), __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_heap_meta_lock);
+}
+
+static WINAPI HANDLE tt_RtlCreateHeap(ULONG flags, void *base, SIZE_T reserve, SIZE_T commit, void *lock, void *params)
+{
+    (void)base; (void)lock; (void)params;
+    return tt_HeapCreate(flags, commit, reserve);
+}
+static WINAPI HANDLE tt_RtlDestroyHeap(HANDLE h)
+{
+    if (!h) return nullptr;
+    if (h == PROCESS_HEAP) return h;
+    if (!tt_HeapDestroy(h)) return h;
+    pthread_mutex_lock(&g_heap_meta_lock);
+    g_heap_compat.erase(h);
+    pthread_mutex_unlock(&g_heap_meta_lock);
+    return nullptr;
+}
+static WINAPI BOOLEAN tt_RtlLockHeap(HANDLE h) { return (BOOLEAN)tt_HeapLock(h); }
+static WINAPI BOOLEAN tt_RtlUnlockHeap(HANDLE h) { return (BOOLEAN)tt_HeapUnlock(h); }
+static WINAPI ULONG tt_RtlCompactHeap(HANDLE h, ULONG f) { return (ULONG)tt_HeapCompact(h, f); }
+static WINAPI BOOLEAN tt_RtlValidateHeap(HANDLE h, ULONG f, const void *p) { return (BOOLEAN)tt_HeapValidate(h, f, p); }
+
+static WINAPI NTSTATUS tt_RtlWalkHeap(HANDLE heap, void *entry_ptr)
+{
+    NTSTATUS pst = 0;
+    if (!entry_ptr) return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
+    rtl_heap_entry_ *e = (rtl_heap_entry_ *)entry_ptr;
+    if (!tt_probe_write_range(e, sizeof(*e), &pst)) return pst;
+    PROCESS_HEAP_ENTRY_ pe = {};
+    pe.lpData = e->lpData;
+    pe.cbData = (DWORD)e->cbData;
+    pe.cbOverhead = e->cbOverhead;
+    pe.iRegionIndex = e->iRegionIndex;
+    if (e->wFlags & 0x0002u) pe.wFlags = PROCESS_HEAP_REGION_;
+    else if (e->wFlags & 0x0001u) pe.wFlags = PROCESS_HEAP_ENTRY_BUSY_;
+    DWORD saved = tt_get_last_error();
+    BOOL ok = tt_HeapWalk(heap, &pe);
+    DWORD err = tt_get_last_error();
+    tt_set_last_error(saved);
+    if (!ok) {
+        if (err == ERROR_NO_MORE_ITEMS) return (NTSTATUS)0x8000001A; /* STATUS_NO_MORE_ENTRIES */
+        if (err == ERROR_INVALID_HANDLE) return (NTSTATUS)0xC0000008; /* STATUS_INVALID_HANDLE */
+        return (NTSTATUS)0xC000000D;
+    }
+    e->lpData = pe.lpData;
+    e->cbData = pe.cbData;
+    e->cbOverhead = pe.cbOverhead;
+    e->iRegionIndex = pe.iRegionIndex;
+    if (pe.wFlags & PROCESS_HEAP_REGION_) {
+        e->wFlags = 0x0002u; /* RTL_HEAP_ENTRY_REGION */
+        e->Region.dwCommittedSize = pe.Region.dwCommittedSize;
+        e->Region.dwUnCommittedSize = pe.Region.dwUnCommittedSize;
+        e->Region.lpFirstBlock = pe.Region.lpFirstBlock;
+        e->Region.lpLastBlock = pe.Region.lpLastBlock;
+    } else {
+        e->wFlags = (pe.wFlags & PROCESS_HEAP_ENTRY_BUSY_) ? 0x0001u : 0u;
+        e->Block.hMem = pe.Block.hMem;
+        memcpy(e->Block.dwReserved, pe.Block.dwReserved, sizeof(e->Block.dwReserved));
+    }
+    return 0;
+}
+
+static WINAPI NTSTATUS tt_RtlQueryHeapInformation(HANDLE h, ULONG cls, void *info, SIZE_T sz_in, SIZE_T *sz_out)
+{
+    NTSTATUS pst = 0;
+    if (cls == 0 /* HeapCompatibilityInformation */) {
+        if (h != PROCESS_HEAP && !xheap_of(h)) return (NTSTATUS)0xC0000008;
+        if (sz_out && !tt_probe_write_val(sz_out, (SIZE_T)sizeof(ULONG), &pst)) return pst;
+        if (sz_in < sizeof(ULONG)) return (NTSTATUS)0xC0000023; /* STATUS_BUFFER_TOO_SMALL */
+        if (!info) return (NTSTATUS)0xC0000005;
+        ULONG val = 0;
+        pthread_mutex_lock(&g_heap_meta_lock);
+        auto it = g_heap_compat.find(h);
+        if (it != g_heap_compat.end()) val = it->second;
+        pthread_mutex_unlock(&g_heap_meta_lock);
+        if (!tt_probe_write_val((ULONG *)info, val, &pst)) return pst;
+        return 0;
+    }
+    return (NTSTATUS)0xC0000003; /* STATUS_INVALID_INFO_CLASS */
+}
+
+static WINAPI NTSTATUS tt_RtlSetHeapInformation(HANDLE h, ULONG cls, void *info, SIZE_T sz)
+{
+    NTSTATUS pst = 0;
+    if (cls == 0 /* HeapCompatibilityInformation */) {
+        if (sz < sizeof(ULONG)) return (NTSTATUS)0xC0000023;
+        if (!info) return (NTSTATUS)0xC0000005;
+        if (h != PROCESS_HEAP && !xheap_of(h)) return (NTSTATUS)0xC0000008;
+        ULONG val = 0;
+        if (!tt_probe_read_val((const ULONG *)info, &val, &pst)) return pst;
+        if (val != 0 && val != 2) return (NTSTATUS)0xC0000001; /* STATUS_UNSUCCESSFUL */
+        pthread_mutex_lock(&g_heap_meta_lock);
+        ULONG &cur = g_heap_compat[h];
+        if (cur != 0 && cur != val) { pthread_mutex_unlock(&g_heap_meta_lock); return (NTSTATUS)0xC0000001; }
+        cur = val;
+        pthread_mutex_unlock(&g_heap_meta_lock);
+        return 0;
+    }
+    if (cls == 1 /* HeapEnableTerminationOnCorruption */) return 0;
+    return 0;
+}
+
+static WINAPI BOOLEAN tt_RtlGetUserInfoHeap(HANDLE h, ULONG f, void *ptr, void **user_val, ULONG *user_flags)
+{
+    NTSTATUS pst = 0;
+    if (user_flags) tt_probe_write_val(user_flags, (ULONG)0, &pst);
+    if (!ptr || !tt_HeapValidate(h, f, ptr)) {
+        if (user_val) tt_probe_write_val(user_val, (void *)nullptr, &pst);
+        return FALSE;
+    }
+    heap_user_info_ info = {};
+    pthread_mutex_lock(&g_heap_meta_lock);
+    auto it = g_heap_user_info.find(ptr);
+    if (it != g_heap_user_info.end()) info = it->second;
+    pthread_mutex_unlock(&g_heap_meta_lock);
+    if (user_val && !tt_probe_write_val(user_val, info.val, &pst)) return FALSE;
+    if (user_flags && !tt_probe_write_val(user_flags, info.flags, &pst)) return FALSE;
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_RtlSetUserValueHeap(HANDLE h, ULONG f, void *ptr, void *user_val)
+{
+    if (!ptr || !tt_HeapValidate(h, f, ptr)) return FALSE;
+    pthread_mutex_lock(&g_heap_meta_lock);
+    g_heap_user_info[ptr].val = user_val;
+    __atomic_store_n(&g_heap_user_info_count, (uint32_t)g_heap_user_info.size(), __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_heap_meta_lock);
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_RtlSetUserFlagsHeap(HANDLE h, ULONG f, void *ptr, ULONG clear_flags, ULONG set_flags)
+{
+    if ((clear_flags | set_flags) & ~0xE00u) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!ptr || !tt_HeapValidate(h, f, ptr)) return FALSE;
+    pthread_mutex_lock(&g_heap_meta_lock);
+    ULONG &fl = g_heap_user_info[ptr].flags;
+    fl = (fl & ~clear_flags) | set_flags;
+    __atomic_store_n(&g_heap_user_info_count, (uint32_t)g_heap_user_info.size(), __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_heap_meta_lock);
+    return TRUE;
+}
 
 /* ---- LocalAlloc / GlobalAlloc: fixed blocks and moveable handles (one implementation, as on Windows,
  * where Global* forwards to Local*). A fixed block's handle is its pointer. A moveable block
@@ -1437,4 +1606,9 @@ TT_EXPORTS("kernel32", k32misc_heap, TT_X(GetProcessHeap), TT_X(HeapCreate), TT_
     TT_X(GlobalReAlloc), TT_X(GlobalSize), TT_X(GlobalLock), TT_X(GlobalUnlock), TT_X(GlobalFlags), TT_X(GlobalHandle), TT_X(GlobalWire),
     TT_X(GlobalUnWire), TT_X(GlobalFix), TT_X(GlobalUnfix), TT_X(GlobalCompact), TT_X(LocalCompact), TT_X(LocalShrink), TT_X(GlobalMemoryStatusEx),
     TT_X(GlobalMemoryStatus))
-TT_EXPORTS("ntdll", k32misc_heap_nt, { "RtlGetProcessHeaps", (void *)tt_GetProcessHeaps })
+TT_EXPORTS("ntdll", k32misc_heap_nt,
+    { "RtlGetProcessHeaps", (void *)tt_GetProcessHeaps },
+    TT_X(RtlCreateHeap), TT_X(RtlDestroyHeap), TT_X(RtlLockHeap), TT_X(RtlUnlockHeap),
+    TT_X(RtlCompactHeap), TT_X(RtlValidateHeap), TT_X(RtlWalkHeap),
+    TT_X(RtlQueryHeapInformation), TT_X(RtlSetHeapInformation),
+    TT_X(RtlGetUserInfoHeap), TT_X(RtlSetUserValueHeap), TT_X(RtlSetUserFlagsHeap))

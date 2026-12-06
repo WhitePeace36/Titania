@@ -314,6 +314,41 @@ static WINAPI int tt_FoldStringA(DWORD flags, const char *src, int srclen, char 
     return w2m(0, 0, out.data(), n, dst, dstlen, nullptr, nullptr);
 }
 
+static NTSTATUS rtl_idn_wrap(int (WINAPI *fn)(DWORD, const WCHAR *, int, WCHAR *, int),
+                             DWORD f, const WCHAR *s, INT n, WCHAR *d, INT *dn)
+{
+    NTSTATUS pst = 0;
+    if (!dn) return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
+    INT cap = 0;
+    if (!tt_probe_read_val(dn, &cap, &pst)) return pst;
+    if (!s || n == 0 || n < -1 || cap < 0 || (cap > 0 && !d)) return (NTSTATUS)0xC000000D;
+    DWORD saved_err = tt_get_last_error();
+    tt_set_last_error(0);
+    int res = fn(f, s, n, cap ? d : nullptr, cap);
+    DWORD err = tt_get_last_error();
+    tt_set_last_error(saved_err);
+    if (res > 0) {
+        if (!tt_probe_write_val(dn, (INT)res, &pst)) return pst;
+        return 0;
+    }
+    if (err == ERROR_INSUFFICIENT_BUFFER_) {
+        int need = fn(f, s, n, nullptr, 0);
+        tt_set_last_error(saved_err);
+        if (need > 0 && !tt_probe_write_val(dn, (INT)need, &pst)) return pst;
+        return (NTSTATUS)0xC0000023; /* STATUS_BUFFER_TOO_SMALL */
+    }
+    if (err == ERROR_INVALID_PARAMETER_) return (NTSTATUS)0xC000000D;
+    return (NTSTATUS)0xC0000161; /* STATUS_ILLEGAL_CHARACTER */
+}
+static WINAPI NTSTATUS tt_RtlIdnToAscii(DWORD f, const WCHAR *s, INT n, WCHAR *d, INT *dn)
+{ return rtl_idn_wrap(tt_IdnToAscii, f, s, n, d, dn); }
+static WINAPI NTSTATUS tt_RtlIdnToUnicode(DWORD f, const WCHAR *s, INT n, WCHAR *d, INT *dn)
+{ return rtl_idn_wrap(tt_IdnToUnicode, f, s, n, d, dn); }
+static WINAPI NTSTATUS tt_RtlIdnToNameprepUnicode(DWORD f, const WCHAR *s, INT n, WCHAR *d, INT *dn)
+{ return rtl_idn_wrap(tt_IdnToNameprepUnicode, f, s, n, d, dn); }
+
 TT_EXPORTS("kernel32", normaliz,
     TT_X(NormalizeString), TT_X(IsNormalizedString), TT_X(RtlNormalizeString), TT_X(RtlIsNormalizedString), TT_X(IdnToAscii), TT_X(IdnToUnicode), TT_X(IdnToNameprepUnicode),
     TT_X(FoldStringW), TT_X(FoldStringA))
+TT_EXPORTS("ntdll", normaliz_nt,
+    TT_X(RtlIdnToAscii), TT_X(RtlIdnToUnicode), TT_X(RtlIdnToNameprepUnicode))

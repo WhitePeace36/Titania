@@ -518,8 +518,59 @@ static WINAPI NTSTATUS tt_RtlFindMessage(HMODULE hmod, ULONG type, ULONG lang, U
     return 0;
 }
 
+static WINAPI NTSTATUS tt_RtlFormatMessageEx(LPCWSTR src, ULONG max_width, BOOLEAN ignore_inserts,
+    BOOLEAN ansi, BOOLEAN is_array, void *args, LPWSTR buf, ULONG size, ULONG *retsize, ULONG flags)
+{
+    (void)flags;
+    NTSTATUS pst = 0;
+    if (!src) return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
+    size_t slen = 0;
+    if (!tt_safe_wcsnlen(src, 65536, &slen)) return (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
+    std::u16string msg((const char16_t *)src, slen);
+    DWORD fm_flags = (max_width & 0xFFu) | (ignore_inserts ? 0x200u : 0u) | (is_array ? 0x2000u : 0u);
+    args_t a;
+    const args_t *ap = nullptr;
+    if (args) {
+        if (is_array) {
+            a.slots = (const ULONG_PTR *)args;
+        } else {
+            const ULONG_PTR *slots = nullptr;
+            if (!tt_probe_read_val((const ULONG_PTR *const *)args, &slots, &pst)) return pst;
+            a.slots = slots;
+        }
+        if (a.slots) ap = &a;
+    }
+    std::u16string res;
+    DWORD err = 0;
+    if (!format(msg, fm_flags, ap, ansi != 0, &res, &err)) {
+        return (NTSTATUS)0xC000000D;
+    }
+    ULONG need_bytes = (ULONG)((res.size() + 1) * sizeof(WCHAR));
+    if (retsize && !tt_probe_write_val(retsize, need_bytes, &pst)) return pst;
+    if (size < need_bytes) {
+        if (buf && size >= sizeof(WCHAR)) {
+            ULONG copy_w = (size / sizeof(WCHAR)) - 1;
+            if (!tt_probe_write_range(buf, (size_t)(copy_w + 1) * sizeof(WCHAR), &pst)) return pst;
+            if (copy_w) memcpy(buf, res.data(), copy_w * sizeof(WCHAR));
+            buf[copy_w] = 0;
+        }
+        return (NTSTATUS)0x80000005; /* STATUS_BUFFER_OVERFLOW */
+    }
+    if (!buf) return (NTSTATUS)0xC0000005;
+    if (!tt_probe_write_range(buf, need_bytes, &pst)) return pst;
+    if (!res.empty()) memcpy(buf, res.data(), res.size() * sizeof(WCHAR));
+    buf[res.size()] = 0;
+    return 0;
+}
+
+static WINAPI NTSTATUS tt_RtlFormatMessage(LPCWSTR src, ULONG max_width, BOOLEAN ignore_inserts,
+    BOOLEAN ansi, BOOLEAN is_array, void *args, LPWSTR buf, ULONG size, ULONG *retsize)
+{
+    return tt_RtlFormatMessageEx(src, max_width, ignore_inserts, ansi, is_array, args, buf, size, retsize, 0);
+}
+
 TT_EXPORTS("kernel32", formatmsg, TT_X(FormatMessageA), TT_X(FormatMessageW))
-TT_EXPORTS("ntdll", formatmsg_nt, TT_X(RtlFindMessage))
+TT_EXPORTS("ntdll", formatmsg_nt, TT_X(RtlFindMessage), TT_X(RtlFormatMessage), TT_X(RtlFormatMessageEx))
 
 /* Build a real Windows RT_MESSAGETABLE (MESSAGE_RESOURCE_DATA, MESSAGE_RESOURCE_UNICODE) blob
  * for base builtin PE .rsrc sections (ntdll -> NTSTATUS table; kernelbase/kernel32 -> system table). */

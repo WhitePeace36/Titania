@@ -1304,6 +1304,49 @@ __asm__(
 extern "C" WINAPI ULONG tt_RtlWalkFrameChain(void **callers, ULONG count, ULONG flags);
 extern "C" WINAPI void tt_RtlGetCallersAddress(void **caller, void **callers_caller);
 
+static WINAPI void tt_RtlRaiseStatus(NTSTATUS status)
+{
+    EXCEPTION_RECORD rec = {};
+    rec.ExceptionCode = (DWORD)status;
+    rec.ExceptionFlags = EXCEPTION_NONCONTINUABLE;
+    rec.ExceptionAddress = __builtin_return_address(0);
+    tt_RtlRaiseException(&rec);
+    tt_RaiseFailFastException(&rec, nullptr, 0);
+}
+
+static WINAPI NTSTATUS tt_KiRaiseUserExceptionDispatcher(void)
+{
+    tt_thread *t = tt_current();
+    DWORD code = (t && t->teb) ? *(DWORD *)((BYTE *)t->teb + 0x1A4) : 0;
+    EXCEPTION_RECORD rec = {};
+    rec.ExceptionCode = code;
+    rec.ExceptionAddress = __builtin_return_address(0);
+    tt_RtlRaiseException(&rec);
+    return (NTSTATUS)code;
+}
+
+static WINAPI NTSTATUS tt_KiUserCallbackDispatcher(ULONG id, void *args, ULONG len)
+{
+    typedef NTSTATUS (WINAPI *kcb_t)(void *, ULONG);
+    kcb_t *table = tt_peb ? *(kcb_t **)(tt_peb + 0x2C) : nullptr;
+    if (!table) return (NTSTATUS)0xC000000D;
+    kcb_t fn = nullptr;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_val(&table[id], &fn, &pst) || !fn) return pst ? pst : (NTSTATUS)0xC000000D;
+    return fn(args, len);
+}
+
+static WINAPI NTSTATUS tt_RtlVirtualUnwind2(ULONG type, ULONG_PTR base, ULONG_PTR pc,
+    void *fe, CONTEXT *ctx, BOOLEAN *mach_frame, void **data,
+    ULONG_PTR *frame_ret, void *ctx_ptr, ULONG_PTR *limit_low, ULONG_PTR *limit_high,
+    void **handler_ret, ULONG flags)
+{
+    (void)type; (void)base; (void)pc; (void)fe; (void)ctx; (void)mach_frame;
+    (void)data; (void)frame_ret; (void)ctx_ptr; (void)limit_low; (void)limit_high;
+    (void)handler_ret; (void)flags;
+    return (NTSTATUS)0xC0000002; /* STATUS_NOT_IMPLEMENTED (x64/ARM64 unwind API) */
+}
+
 TT_EXPORTS("kernel32", seh,
     { "RtlCaptureContext", (void *)tt_RtlCaptureContext },
     { "RaiseException", (void *)tt_RaiseException }, { "RtlRaiseException", (void *)tt_RtlRaiseException },
@@ -1318,6 +1361,8 @@ TT_EXPORTS("ntdll", seh_nt32,
     TT_X(NtContinueEx), { "ZwContinueEx", (void *)tt_NtContinueEx },
     TT_X(NtRaiseException), { "ZwRaiseException", (void *)tt_NtRaiseException },
     { "KiUserExceptionDispatcher", (void *)tt_KiUserExceptionDispatcher },
+    TT_X(KiRaiseUserExceptionDispatcher), TT_X(KiUserCallbackDispatcher),
+    TT_X(RtlRaiseStatus), TT_X(RtlVirtualUnwind2),
     { "RtlRestoreContext", (void *)tt_RtlRestoreContext },
     { "_chkstk", (void *)tt__chkstk }, { "_alloca_probe", (void *)tt__alloca_probe },
     TT_X(RtlSetUnhandledExceptionFilter),

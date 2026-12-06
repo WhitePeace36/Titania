@@ -299,3 +299,7 @@ src/oleaut32_var.cpp    ^(p3_com_oleaut_451|oleaut32|export_parity|builtin)\b
 src/oleaut32_ext.cpp    ^(p3_com_oleaut_451|oleaut32|typelib|export_parity|builtin)\b
 src/p3_com_sat.cpp      ^(p3_com_oleaut_451|oleaut32|export_parity|builtin)\b
 tests/p3_com_oleaut_451.c ^p3_com_oleaut_451\b
+src/ntdll_sec_ext.cpp   ^(p3_ntdll_452|ntdll|security|export_parity|builtin)\b
+src/ntdll_nls_ext.cpp   ^(p3_ntdll_452|ntdll|codepage|rtl|export_parity|builtin)\b
+src/ntdll_rtl_ext.cpp   ^(p3_ntdll_452|ntdll|rtl|ntdll_ext_433|registry|export_parity|builtin)\b
+tests/p3_ntdll_452.c    ^p3_ntdll_452\b

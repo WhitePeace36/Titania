@@ -2795,6 +2795,34 @@ static WINAPI void tt_LeaveCriticalSection(CRITICAL_SECTION *cs)
     if (__atomic_exchange_n(CS_FUTEX(cs), 0, __ATOMIC_RELEASE) == 2) TT_COLD_CALL(cold_futex_wake_one, CS_FUTEX(cs), 0);
 }
 
+static WINAPI NTSTATUS tt_RtlpWaitForCriticalSection(CRITICAL_SECTION *cs)
+{
+    NTSTATUS st = 0;
+    if (!cs) return (NTSTATUS)0xC000000D;
+    if (!tt_probe_write_range(cs, sizeof(*cs), &st)) return st;
+    uint32_t *f = CS_FUTEX(cs);
+    for (;;) {
+        uint32_t cur = __atomic_load_n(f, __ATOMIC_ACQUIRE);
+        if (cur > 0) {
+            if (__atomic_compare_exchange_n(f, &cur, cur - 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                return 0;
+            continue;
+        }
+        ms_futex_wait(f, 0, NULL);
+    }
+}
+
+static WINAPI NTSTATUS tt_RtlpUnWaitCriticalSection(CRITICAL_SECTION *cs)
+{
+    NTSTATUS st = 0;
+    if (!cs) return (NTSTATUS)0xC000000D;
+    if (!tt_probe_write_range(cs, sizeof(*cs), &st)) return st;
+    uint32_t *f = CS_FUTEX(cs);
+    __atomic_fetch_add(f, 1, __ATOMIC_RELEASE);
+    TT_COLD_CALL(cold_futex_wake_one, f, 0);
+    return 0;
+}
+
 /* ------------------------------------------------------------------ SRWLOCK */
 /* 32-bit state in the first half of the pointer-sized lock (fits 32-bit i386 SRWLOCK too):
  *  bit  0      = SRW_EXCL: exclusive owner active
@@ -3897,4 +3925,5 @@ TT_EXPORTS("ntdll", sync_nt,
     { "RtlTryAcquireSRWLockExclusive", (void *)tt_TryAcquireSRWLockExclusive }, { "RtlTryAcquireSRWLockShared", (void *)tt_TryAcquireSRWLockShared },
     { "RtlInitializeConditionVariable", (void *)tt_InitializeConditionVariable },
     { "RtlSetCriticalSectionSpinCount", (void *)tt_SetCriticalSectionSpinCount }, { "RtlRunOnceInitialize", (void *)tt_InitOnceInitialize },
+    TT_X(RtlpWaitForCriticalSection), TT_X(RtlpUnWaitCriticalSection),
     TT_X(RtlProcessFlsData))

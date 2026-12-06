@@ -312,6 +312,104 @@ static WINAPI NTSTATUS tt_LdrGetDllPath(const WCHAR *module, ULONG flags, WCHAR 
     return ST_SUCCESS;
 }
 
+static LONG g_path_safe_mode = 0; /* 0 = off, 1 = on, 2 = permanently on */
+
+static WINAPI NTSTATUS tt_RtlSetSearchPathMode(ULONG flags)
+{
+    LONG val = 0;
+    switch (flags) {
+    case 0x00000001u: /* BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE */
+        val = 1;
+        break;
+    case 0x00010000u: /* BASE_SEARCH_PATH_DISABLE_SAFE_SEARCHMODE */
+        val = 0;
+        break;
+    case 0x00008001u: /* ENABLE | BASE_SEARCH_PATH_PERMANENT */
+        __atomic_store_n(&g_path_safe_mode, 2, __ATOMIC_SEQ_CST);
+        return ST_SUCCESS;
+    default:
+        return ST_INVALID_PARAMETER;
+    }
+    for (;;) {
+        LONG prev = __atomic_load_n(&g_path_safe_mode, __ATOMIC_ACQUIRE);
+        if (prev == 2) return (NTSTATUS)0xC0000022; /* STATUS_ACCESS_DENIED */
+        if (__atomic_compare_exchange_n(&g_path_safe_mode, &prev, val, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+            return ST_SUCCESS;
+    }
+}
+
+static NTSTATUS build_search_path(bool exe_mode, const WCHAR *exe_name, WCHAR **out_path)
+{
+    NTSTATUS pst = 0;
+    if (!out_path) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_val(out_path, (WCHAR *)nullptr, &pst)) return pst;
+    KeepLastError keep;
+    API(gsys, "kernel32", GetSystemDirectoryW, UINT (WINAPI *GetSystemDirectoryW_t)(WCHAR *, UINT));
+    API(gwin, "kernel32", GetWindowsDirectoryW, UINT (WINAPI *GetWindowsDirectoryW_t)(WCHAR *, UINT));
+    API(genv, "kernel32", GetEnvironmentVariableW, DWORD (WINAPI *GetEnvironmentVariableW_t)(const WCHAR *, WCHAR *, DWORD));
+    API(gph,  "kernel32", GetProcessHeap, HANDLE (WINAPI *GetProcessHeap_t)(void));
+    API(halloc, "ntdll", RtlAllocateHeap, void *(WINAPI *RtlAllocateHeap_t)(HANDLE, ULONG, SIZE_T));
+
+    WCHAR sys[512] = {}, win[512] = {};
+    UINT sys_n = gsys ? gsys(sys, 512) : 0;
+    UINT win_n = gwin ? gwin(win, 512) : 0;
+    std::u16string app_dir;
+    {
+        tt::ScopedLock l(tt_loader_lock);
+        if (tt_main_module && tt_main_module->win_path) app_dir = dir_of_wpath(tt_main_module->win_path);
+    }
+    bool include_cwd = true;
+    bool safe_mode = !exe_mode && (__atomic_load_n(&g_path_safe_mode, __ATOMIC_ACQUIRE) != 0);
+    if (exe_mode && exe_name) {
+        size_t n = 0;
+        if (!tt_safe_wcsnlen(exe_name, 32768, &n)) return (NTSTATUS)0xC0000005;
+        bool has_slash = false;
+        for (size_t i = 0; i < n; i++) if (exe_name[i] == '\\') { has_slash = true; break; }
+        if (!has_slash && genv) {
+            static const char16_t kNoCwd[] = u"NoDefaultCurrentDirectoryInExePath";
+            if (genv((const WCHAR *)kNoCwd, nullptr, 0) > 0 || tt_get_last_error() != ERROR_ENVVAR_NOT_FOUND)
+                include_cwd = false;
+        }
+    }
+
+    std::u16string result;
+    append_search_dir(result, app_dir);
+    if (include_cwd && !safe_mode) append_search_dir(result, u".");
+    if (sys_n) append_search_dir(result, std::u16string((const char16_t *)sys, sys_n));
+    if (win_n) {
+        std::u16string wdir((const char16_t *)win, win_n);
+        append_search_dir(result, wdir + u"\\system");
+        append_search_dir(result, wdir);
+    }
+    if (include_cwd && safe_mode) append_search_dir(result, u".");
+    if (genv) {
+        static const WCHAR kPathVar[] = { 'P', 'A', 'T', 'H', 0 };
+        DWORD pn = genv(kPathVar, nullptr, 0);
+        if (pn > 1) {
+            std::vector<WCHAR> env_path(pn);
+            DWORD got = genv(kPathVar, env_path.data(), pn);
+            if (got > 0 && got < pn) append_search_dir(result, std::u16string((const char16_t *)env_path.data(), got));
+        }
+    }
+    SIZE_T bytes = (result.size() + 1) * sizeof(WCHAR);
+    WCHAR *buf = (halloc && gph) ? (WCHAR *)halloc(gph(), 0, bytes) : nullptr;
+    if (!buf) return ST_NO_MEMORY;
+    if (!result.empty()) memcpy(buf, result.data(), result.size() * sizeof(WCHAR));
+    buf[result.size()] = 0;
+    *out_path = buf;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_RtlGetExePath(const WCHAR *name, WCHAR **path)
+{
+    return build_search_path(true, name, path);
+}
+
+static WINAPI NTSTATUS tt_RtlGetSearchPath(WCHAR **path)
+{
+    return build_search_path(false, nullptr, path);
+}
+
 static WINAPI void tt_RtlReleasePath(WCHAR *path)
 {
     if (!path) return;
@@ -407,5 +505,5 @@ static WINAPI NTSTATUS tt_LdrQueryImageFileExecutionOptions(const UNICODE_STRING
 TT_EXPORTS("ntdll", ntdll_ldr,
     TT_X(LdrAddRefDll), TT_X(LdrFindEntryForAddress), TT_X(LdrEnumerateLoadedModules), TT_X(LdrQueryProcessModuleInformation),
     TT_X(LdrAddDllDirectory), TT_X(LdrRemoveDllDirectory), TT_X(LdrSetDefaultDllDirectories), TT_X(LdrSetDllDirectory), TT_X(LdrGetDllDirectory),
-    TT_X(LdrGetDllPath), TT_X(RtlReleasePath),
+    TT_X(LdrGetDllPath), TT_X(RtlReleasePath), TT_X(RtlSetSearchPathMode), TT_X(RtlGetExePath), TT_X(RtlGetSearchPath),
     TT_X(LdrProcessRelocationBlock), TT_X(LdrQueryImageFileExecutionOptions))

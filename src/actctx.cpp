@@ -887,8 +887,217 @@ static WINAPI void tt_RtlFreeThreadActivationContextStack(void)
     }
 }
 
+#ifdef __x86_64__
+#define TT_ACTCTX_FASTCALL WINAPI
+#else
+#define TT_ACTCTX_FASTCALL __attribute__((fastcall))
+#endif
+
+struct RTL_ACTCTX_FRAME_ {
+    RTL_ACTCTX_FRAME_ *Previous;
+    void *ActivationContext;
+    ULONG Flags;
+};
+struct RTL_CALLER_ACTCTX_FRAME_ {
+    SIZE_T Size;
+    ULONG Format;
+    TT_PAD64(p0)
+    RTL_ACTCTX_FRAME_ Frame;
+    void *Extra1, *Extra2, *Extra3, *Extra4;
+};
+struct ACTCTX_STACK_ {
+    RTL_ACTCTX_FRAME_ *ActiveFrame;
+    LIST_ENTRY FrameListCache;
+    ULONG Flags;
+    ULONG NextCookieSequenceNumber;
+    ULONG StackId;
+};
+
+static NTSTATUS actctx_err_to_nt(DWORD err)
+{
+    switch (err) {
+    case 0: return 0;
+    case ERROR_INSUFFICIENT_BUFFER: return (NTSTATUS)0xC0000023; /* STATUS_BUFFER_TOO_SMALL */
+    case ERROR_FILE_NOT_FOUND:      return (NTSTATUS)0xC0000034; /* STATUS_OBJECT_NAME_NOT_FOUND */
+    case ERROR_NOT_ENOUGH_MEMORY:   return (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */
+    case 998 /* ERROR_NOACCESS */:  return (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
+    case ERROR_SXS_SECTION_NOT_FOUND: return (NTSTATUS)0xC0150001; /* STATUS_SXS_SECTION_NOT_FOUND */
+    case ERROR_SXS_KEY_NOT_FOUND:     return (NTSTATUS)0xC0150008; /* STATUS_SXS_KEY_NOT_FOUND */
+    default: return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
+    }
+}
+
+static WINAPI NTSTATUS tt_RtlCreateActivationContext(void **handle, const void *data)
+{
+    NTSTATUS pst = 0;
+    if (!handle) return (NTSTATUS)0xC000000D;
+    if (!tt_probe_write_val(handle, (void *)nullptr, &pst)) return pst;
+    if (!data) return (NTSTATUS)0xC000000D;
+    DWORD saved = tt_get_last_error();
+    HANDLE h = tt_CreateActCtxW((const ACTCTXW_ *)data);
+    DWORD err = tt_get_last_error();
+    tt_set_last_error(saved);
+    if (h == INVALID_HANDLE_VALUE) return actctx_err_to_nt(err);
+    *handle = h;
+    return 0;
+}
+
+static WINAPI void tt_RtlAddRefActivationContext(void *h) { tt_AddRefActCtx((HANDLE)h); }
+static WINAPI void tt_RtlReleaseActivationContext(void *h) { tt_ReleaseActCtx((HANDLE)h); }
+
+static WINAPI NTSTATUS tt_RtlZombifyActivationContext(void *h)
+{
+    DWORD saved = tt_get_last_error();
+    BOOL ok = tt_ZombifyActCtx((HANDLE)h);
+    DWORD err = tt_get_last_error();
+    tt_set_last_error(saved);
+    return ok ? 0 : actctx_err_to_nt(err);
+}
+
+static WINAPI NTSTATUS tt_RtlActivateActivationContextEx(ULONG flags, void *teb, void *h, ULONG_PTR *cookie)
+{
+    (void)flags; (void)teb;
+    NTSTATUS pst = 0;
+    if (!cookie) return (NTSTATUS)0xC000000D;
+    if (!tt_probe_write_range(cookie, sizeof(ULONG_PTR), &pst)) return pst;
+    DWORD saved = tt_get_last_error();
+    BOOL ok = tt_ActivateActCtx((HANDLE)h, cookie);
+    DWORD err = tt_get_last_error();
+    tt_set_last_error(saved);
+    return ok ? 0 : actctx_err_to_nt(err);
+}
+
+static WINAPI NTSTATUS tt_RtlActivateActivationContext(DWORD flags, void *h, ULONG_PTR *cookie)
+{
+    return tt_RtlActivateActivationContextEx(flags, nullptr, h, cookie);
+}
+
+static TT_ACTCTX_FASTCALL RTL_ACTCTX_FRAME_ *tt_RtlActivateActivationContextUnsafeFast(RTL_CALLER_ACTCTX_FRAME_ *ext, void *h)
+{
+    NTSTATUS pst = 0;
+    if (!ext || !tt_probe_write_range(&ext->Frame, sizeof(ext->Frame), &pst)) return nullptr;
+    ULONG_PTR cookie = 0;
+    DWORD saved = tt_get_last_error();
+    tt_ActivateActCtx((HANDLE)h, &cookie);
+    tt_set_last_error(saved);
+    ext->Frame.Previous = (RTL_ACTCTX_FRAME_ *)cookie;
+    ext->Frame.ActivationContext = h;
+    ext->Frame.Flags = 0;
+    return &ext->Frame;
+}
+
+static TT_ACTCTX_FASTCALL void tt_RtlDeactivateActivationContextUnsafeFast(RTL_CALLER_ACTCTX_FRAME_ *ext)
+{
+    NTSTATUS pst = 0;
+    if (!ext || !tt_probe_read_range(&ext->Frame, sizeof(ext->Frame), &pst)) return;
+    ULONG_PTR cookie = (ULONG_PTR)ext->Frame.Previous;
+    DWORD saved = tt_get_last_error();
+    tt_DeactivateActCtx(0, cookie);
+    tt_set_last_error(saved);
+}
+
+static WINAPI void tt_RtlDeactivateActivationContext(DWORD flags, ULONG_PTR cookie)
+{
+    DWORD saved = tt_get_last_error();
+    tt_DeactivateActCtx(flags, cookie);
+    tt_set_last_error(saved);
+}
+
+static WINAPI void tt_RtlFreeActivationContextStack(ACTCTX_STACK_ *stack)
+{
+    NTSTATUS pst = 0;
+    if (stack && tt_probe_write_range(stack, sizeof(ACTCTX_STACK_), &pst)) {
+        stack->ActiveFrame = nullptr;
+    }
+    tt_RtlFreeThreadActivationContextStack();
+}
+
+static WINAPI NTSTATUS tt_RtlGetActiveActivationContext(void **out)
+{
+    NTSTATUS pst = 0;
+    if (!out) return (NTSTATUS)0xC000000D;
+    if (!tt_probe_write_range(out, sizeof(void *), &pst)) return pst;
+    DWORD saved = tt_get_last_error();
+    BOOL ok = tt_GetCurrentActCtx((HANDLE *)out);
+    DWORD err = tt_get_last_error();
+    tt_set_last_error(saved);
+    return ok ? 0 : actctx_err_to_nt(err);
+}
+
+static WINAPI BOOLEAN tt_RtlIsActivationContextActive(void *h)
+{
+    for (int i = act_depth - 1; i >= 0; i--) {
+        if ((void *)act_stack[i].ctx == h) return TRUE;
+    }
+    return FALSE;
+}
+
+static WINAPI NTSTATUS tt_RtlQueryInformationActivationContext(ULONG flags, void *h, void *sub, ULONG cls,
+    void *buf, SIZE_T size, SIZE_T *retlen)
+{
+    NTSTATUS pst = 0;
+    if (retlen && !tt_probe_write_range(retlen, sizeof(SIZE_T), &pst)) return pst;
+    if (buf && size && !tt_probe_write_range(buf, size, &pst)) return pst;
+    DWORD saved = tt_get_last_error();
+    BOOL ok = tt_QueryActCtxW(flags, (HANDLE)h, sub, cls, buf, size, retlen);
+    DWORD err = tt_get_last_error();
+    tt_set_last_error(saved);
+    return ok ? 0 : actctx_err_to_nt(err);
+}
+
+static WINAPI NTSTATUS tt_RtlQueryInformationActiveActivationContext(ULONG cls, void *buf, SIZE_T size, SIZE_T *retlen)
+{
+    return tt_RtlQueryInformationActivationContext(QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX, nullptr, nullptr, cls, buf, size, retlen);
+}
+
+static WINAPI NTSTATUS tt_RtlFindActivationContextSectionString(ULONG flags, const void *ext, ULONG id,
+    const UNICODE_STRING *str, void *data)
+{
+    NTSTATUS pst = 0;
+    if (!str) return (NTSTATUS)0xC000000D;
+    std::u16string s;
+    if (!tt_probe_unicode_string(str, s, &pst)) return pst;
+    DWORD saved = tt_get_last_error();
+    BOOL ok = tt_FindActCtxSectionStringW(flags, ext, id, (LPCWSTR)s.c_str(), data);
+    DWORD err = tt_get_last_error();
+    tt_set_last_error(saved);
+    return ok ? 0 : actctx_err_to_nt(err);
+}
+
+static WINAPI NTSTATUS tt_RtlFindActivationContextSectionGuid(ULONG flags, const void *ext, ULONG id,
+    const void *guid, void *data)
+{
+    DWORD saved = tt_get_last_error();
+    BOOL ok = tt_FindActCtxSectionGuid(flags, ext, id, guid, data);
+    DWORD err = tt_get_last_error();
+    tt_set_last_error(saved);
+    return ok ? 0 : actctx_err_to_nt(err);
+}
+
+static WINAPI NTSTATUS tt_RtlQueryActivationContextApplicationSettings(DWORD flags, void *h,
+    const WCHAR *ns, const WCHAR *name, WCHAR *buf, SIZE_T size, SIZE_T *retlen)
+{
+    NTSTATUS pst = 0;
+    if (retlen && !tt_probe_write_range(retlen, sizeof(SIZE_T), &pst)) return pst;
+    if (size > SIZE_MAX / sizeof(WCHAR)) return (NTSTATUS)0xC000000D;
+    if (buf && size && !tt_probe_write_range(buf, size * sizeof(WCHAR), &pst)) return pst;
+    DWORD saved = tt_get_last_error();
+    BOOL ok = tt_QueryActCtxSettingsW(flags, (HANDLE)h, ns, name, buf, size, retlen);
+    DWORD err = tt_get_last_error();
+    tt_set_last_error(saved);
+    return ok ? 0 : actctx_err_to_nt(err);
+}
+
 TT_EXPORTS("kernel32", actctx,
     TT_X(CreateActCtxW), TT_X(CreateActCtxA), TT_X(AddRefActCtx), TT_X(ReleaseActCtx), TT_X(ZombifyActCtx), TT_X(ActivateActCtx),
     TT_X(DeactivateActCtx), TT_X(GetCurrentActCtx), TT_X(QueryActCtxW), TT_X(QueryActCtxSettingsW), TT_X(FindActCtxSectionStringW),
     TT_X(FindActCtxSectionStringA), TT_X(FindActCtxSectionGuid))
-TT_EXPORTS("ntdll", actctx_nt, TT_X(RtlFreeThreadActivationContextStack))
+TT_EXPORTS("ntdll", actctx_nt,
+    TT_X(RtlFreeThreadActivationContextStack), TT_X(RtlFreeActivationContextStack),
+    TT_X(RtlCreateActivationContext), TT_X(RtlAddRefActivationContext), TT_X(RtlReleaseActivationContext),
+    TT_X(RtlZombifyActivationContext), TT_X(RtlActivateActivationContext), TT_X(RtlActivateActivationContextEx),
+    TT_X(RtlActivateActivationContextUnsafeFast), TT_X(RtlDeactivateActivationContext),
+    TT_X(RtlDeactivateActivationContextUnsafeFast), TT_X(RtlGetActiveActivationContext),
+    TT_X(RtlIsActivationContextActive), TT_X(RtlQueryInformationActivationContext),
+    TT_X(RtlQueryInformationActiveActivationContext), TT_X(RtlFindActivationContextSectionString),
+    TT_X(RtlFindActivationContextSectionGuid), TT_X(RtlQueryActivationContextApplicationSettings))

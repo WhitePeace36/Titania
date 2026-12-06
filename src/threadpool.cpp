@@ -1657,6 +1657,83 @@ static WINAPI BOOL tt_UnregisterWaitEx(HANDLE wait, HANDLE completion)
 }
 static WINAPI BOOL tt_UnregisterWait(HANDLE wait) { return tt_UnregisterWaitEx(wait, nullptr); }
 
+static NTSTATUS tp_win32_to_nt(BOOL ok, DWORD saved_err)
+{
+    DWORD e = tt_get_last_error();
+    tt_set_last_error(saved_err);
+    if (ok) return STATUS_SUCCESS;
+    if (e == 997 /* ERROR_IO_PENDING */) return (NTSTATUS)0x00000103; /* STATUS_PENDING */
+    if (e == ERROR_INVALID_HANDLE) return STATUS_INVALID_HANDLE;
+    if (e == ERROR_NOT_ENOUGH_MEMORY) return (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */
+    return STATUS_INVALID_PARAMETER;
+}
+static WINAPI NTSTATUS tt_RtlCreateTimerQueue(HANDLE *out)
+{
+    NTSTATUS pst = 0;
+    if (!out) return STATUS_INVALID_PARAMETER;
+    HANDLE q = tt_CreateTimerQueue();
+    if (!q) return (NTSTATUS)0xC0000017;
+    if (!tt_probe_write_val(out, q, &pst)) { tt_DeleteTimerQueueEx(q, nullptr); return pst; }
+    return STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS tt_RtlDeleteTimerQueueEx(HANDLE queue, HANDLE completion)
+{
+    DWORD saved = tt_get_last_error();
+    return tp_win32_to_nt(tt_DeleteTimerQueueEx(queue, completion), saved);
+}
+static WINAPI NTSTATUS tt_RtlCreateTimer(HANDLE queue, HANDLE *out, WAITORTIMER cb, void *ctx, DWORD due, DWORD period, ULONG flags)
+{
+    NTSTATUS pst = 0;
+    if (!out || !cb) return STATUS_INVALID_PARAMETER;
+    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    DWORD saved = tt_get_last_error();
+    return tp_win32_to_nt(tt_CreateTimerQueueTimer(out, queue, cb, ctx, due, period, flags), saved);
+}
+static WINAPI NTSTATUS tt_RtlUpdateTimer(HANDLE queue, HANDLE timer, DWORD due, DWORD period)
+{
+    DWORD saved = tt_get_last_error();
+    return tp_win32_to_nt(tt_ChangeTimerQueueTimer(queue, timer, due, period), saved);
+}
+static WINAPI NTSTATUS tt_RtlDeleteTimer(HANDLE queue, HANDLE timer, HANDLE completion)
+{
+    DWORD saved = tt_get_last_error();
+    return tp_win32_to_nt(tt_DeleteTimerQueueTimer(queue, timer, completion), saved);
+}
+static WINAPI NTSTATUS tt_RtlRegisterWait(HANDLE *out, HANDLE h, WAITORTIMER cb, void *ctx, ULONG ms, ULONG flags)
+{
+    NTSTATUS pst = 0;
+    if (!out || !cb) return STATUS_INVALID_PARAMETER;
+    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    DWORD saved = tt_get_last_error();
+    return tp_win32_to_nt(tt_RegisterWaitForSingleObject(out, h, cb, ctx, ms, flags), saved);
+}
+static WINAPI NTSTATUS tt_RtlDeregisterWaitEx(HANDLE wait, HANDLE completion)
+{
+    DWORD saved = tt_get_last_error();
+    return tp_win32_to_nt(tt_UnregisterWaitEx(wait, completion), saved);
+}
+static WINAPI NTSTATUS tt_RtlDeregisterWait(HANDLE wait)
+{
+    return tt_RtlDeregisterWaitEx(wait, nullptr);
+}
+static WINAPI NTSTATUS tt_RtlQueueWorkItem(LPTHREAD_START fn, void *ctx, ULONG flags)
+{
+    if (!fn) return STATUS_INVALID_PARAMETER;
+    DWORD saved = tt_get_last_error();
+    return tp_win32_to_nt(tt_QueueUserWorkItem(fn, ctx, flags), saved);
+}
+static WINAPI NTSTATUS tt_RtlSetIoCompletionCallback(HANDLE h, OVERLAPPED_COMPLETION fn, ULONG flags)
+{
+    if (!fn) return STATUS_INVALID_PARAMETER;
+    DWORD saved = tt_get_last_error();
+    return tp_win32_to_nt(tt_BindIoCompletionCallback(h, fn, flags), saved);
+}
+
+TT_EXPORTS("ntdll", threadpool_ntdll_legacy,
+    TT_X(RtlCreateTimerQueue), TT_X(RtlDeleteTimerQueueEx), TT_X(RtlCreateTimer), TT_X(RtlUpdateTimer),
+    TT_X(RtlDeleteTimer), TT_X(RtlRegisterWait), TT_X(RtlDeregisterWait), TT_X(RtlDeregisterWaitEx),
+    TT_X(RtlQueueWorkItem), TT_X(RtlSetIoCompletionCallback))
+
 TT_EXPORTS("kernel32", threadpool,
     TT_X(CreateThreadpoolWork), TT_X(SubmitThreadpoolWork), TT_X(WaitForThreadpoolWorkCallbacks), TT_X(CloseThreadpoolWork),
     TT_X(TrySubmitThreadpoolCallback), TT_X(QueueUserWorkItem), TT_X(SetEventWhenCallbackReturns),
