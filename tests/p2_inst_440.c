@@ -44,6 +44,7 @@ static WCHAR g_baseW[MAX_PATH];
 
 struct scan_ctx {
     int count;
+    int signer_count;
     int abort_at;
     char last_target[MAX_PATH];
 };
@@ -60,6 +61,14 @@ static UINT WINAPI scan_cb_a(PVOID ctx, UINT notif, UINT_PTR p1, UINT_PTR p2)
     } else if (notif == SPFILENOTIFY_QUEUESCAN_EX && p1) {
         FILEPATHS_A *fp = (FILEPATHS_A *)p1;
         sc->count++;
+        if (fp->Target) {
+            strncpy(sc->last_target, fp->Target, MAX_PATH - 1);
+            sc->last_target[MAX_PATH - 1] = 0;
+        }
+    } else if (notif == SPFILENOTIFY_QUEUESCAN_SIGNERINFO && p1) {
+        FILEPATHS_SIGNERINFO_A *fp = (FILEPATHS_SIGNERINFO_A *)p1;
+        sc->count++;
+        sc->signer_count++;
         if (fp->Target) {
             strncpy(sc->last_target, fp->Target, MAX_PATH - 1);
             sc->last_target[MAX_PATH - 1] = 0;
@@ -233,12 +242,18 @@ static void test_setupapi(void)
     fcp.cbSize = 12;
     CHECK(!pQCopyIndA(&fcp));
 
-    struct scan_ctx sc = { 0, 0, "" };
+    struct scan_ctx sc = { 0, 0, 0, "" };
     DWORD scan_res = 99;
     CHECK(pQScanA(fq, SPQ_SCAN_USE_CALLBACK, NULL, scan_cb_a, &sc, &scan_res));
     CHECK(sc.count == 1 && strstr(sc.last_target, "qout.txt") != NULL);
 
-    sc.count = 0; sc.abort_at = 1;
+    /* SPQ_SCAN_USE_CALLBACK_SIGNERINFO dispatches FILEPATHS_SIGNERINFO_A */
+    CHECK(sizeof(FILEPATHS_SIGNERINFO_A) == (sizeof(void *) == 8 ? 48 : 28));
+    memset(&sc, 0, sizeof(sc));
+    CHECK(pQScanA(fq, SPQ_SCAN_USE_CALLBACK_SIGNERINFO, NULL, scan_cb_a, &sc, &scan_res));
+    CHECK(sc.count == 1 && sc.signer_count == 1 && strstr(sc.last_target, "qout.txt") != NULL);
+
+    sc.count = 0; sc.signer_count = 0; sc.abort_at = 1;
     CHECK(!pQScanA(fq, SPQ_SCAN_USE_CALLBACK, NULL, scan_cb_a, &sc, &scan_res));
     CHECK(scan_res == ERROR_CANCELLED);
 
@@ -318,6 +333,10 @@ static void test_setupapi(void)
     write_text_file(cat_src, "dummy-cat-data");
     CHECK(pInstCatA(cat_src, "titania_test440.cat", cat_full) == ERROR_SUCCESS && strstr(cat_full, "titania_test440.cat") != NULL);
     DeleteFileA(cat_full);
+    /* Reject dot/dotdot/colon catalog names */
+    CHECK(pInstCatA(cat_src, "..", cat_full) == ERROR_INVALID_PARAMETER);
+    CHECK(pInstCatA(cat_src, ".", cat_full) == ERROR_INVALID_PARAMETER);
+    CHECK(pInstCatA(cat_src, "a:b.cat", cat_full) == ERROR_INVALID_PARAMETER);
 
     /* DriverStore + SetupUninstallOEMInf + pSetupGetField */
     char inf_path[MAX_PATH];
@@ -534,10 +553,23 @@ static void test_advpack(void)
     CHECK(pAdvInstA(NULL, g_base, "a1.txt", adir, "a2.txt", AIF_QUIET, 0) == S_OK);
     char rbuf[64] = "";
     CHECK(read_text_file(adst, rbuf, sizeof(rbuf)) > 0 && strcmp(rbuf, "adv-v1") == 0);
+    /* Missing source with AIF_QUIET must abort cleanly (no infinite retry) and
+     * with AIF_FORCE_FILE_IN_USE must NOT stage a pending rename or mark reboot needed */
+    {
+        DWORD tok_aif = pNRInit();
+        CHECK(FAILED(pAdvInstA(NULL, g_base, "no_such_src_440.txt", adir, "out.txt", AIF_QUIET, 0)));
+        CHECK(FAILED(pAdvInstA(NULL, g_base, "no_such_src_440.txt", adir, "out.txt", AIF_QUIET | AIF_FORCE_FILE_IN_USE, 0)));
+        CHECK(!pNR(tok_aif));
+    }
     /* ADN_DEL_IF_EMPTY fails on non-empty dir */
     CHECK(pDelNodeA(adir, ADN_DEL_IF_EMPTY) == E_FAIL);
-    /* Refuse deleting drive root */
+    /* Refuse deleting drive roots, system paths, forward-slash/dotdot/NT-prefix bypasses */
     CHECK(pDelNodeA("C:\\", 0) == E_FAIL);
+    CHECK(pDelNodeA("Z:\\", 0) == E_FAIL);
+    CHECK(pDelNodeA("C:/windows/system32", 0) == E_FAIL);
+    CHECK(pDelNodeA("C:\\windows\\temp\\..", 0) == E_FAIL);
+    CHECK(pDelNodeA("C:\\foo\\..", 0) == E_FAIL);
+    CHECK(pDelNodeA("\\\\?\\C:\\Windows", ADN_DEL_UNC_PATHS) == E_FAIL);
     /* DelNodeRunDLL32 deletes recursive dir */
     char rdcmd[MAX_PATH + 16];
     snprintf(rdcmd, sizeof(rdcmd), "%s,0", adir);
@@ -546,6 +578,17 @@ static void test_advpack(void)
 
     /* FileSaveRestore + AddDelBackupEntry */
     HRESULT (WINAPI *pFSR)(HWND, LPSTR, LPSTR, LPSTR, DWORD) = (void *)GetProcAddress(ap, "FileSaveRestoreA");
+    HRESULT (WINAPI *pAddDelBak)(LPCSTR, LPCSTR, LPCSTR, DWORD) = (void *)GetProcAddress(ap, "AddDelBackupEntryA");
+    CHECK(pFSR && pAddDelBak);
+    /* Reject path traversal / separator / colon / dot in base name */
+    {
+        static const char *bad_names[] = { "..\\evil440", "a\\b", "a/b", "C:evil", ".", ".." };
+        int bi;
+        for (bi = 0; bi < (int)(sizeof(bad_names) / sizeof(bad_names[0])); bi++) {
+            CHECK(pFSR(NULL, NULL, g_base, (LPSTR)bad_names[bi], AFSR_RESTORE) == E_INVALIDARG);
+            CHECK(pAddDelBak("x.txt", g_base, bad_names[bi], 0) == E_INVALIDARG);
+        }
+    }
     char fbak_dir[MAX_PATH], ftarget[MAX_PATH];
     snprintf(fbak_dir, sizeof(fbak_dir), "%s\\fbak", g_base);
     snprintf(ftarget, sizeof(ftarget), "%s\\saved.txt", g_base);
@@ -558,6 +601,23 @@ static void test_advpack(void)
     write_text_file(ftarget, "MODIFIED-440");
     CHECK(pFSR(NULL, NULL, fbak_dir, "bk440", AFSR_RESTORE) == S_OK);
     CHECK(read_text_file(ftarget, rbuf, sizeof(rbuf)) > 0 && strcmp(rbuf, "ORIGINAL-440") == 0);
+    /* Non-destructive failed restore: preserve backup when target copy fails, then succeed on retry */
+    {
+        char sub_dir[MAX_PATH], sub_file[MAX_PATH], slist[MAX_PATH + 4];
+        snprintf(sub_dir, sizeof(sub_dir), "%s\\sub440", g_base);
+        snprintf(sub_file, sizeof(sub_file), "%s\\f.txt", sub_dir);
+        CreateDirectoryA(sub_dir, NULL);
+        write_text_file(sub_file, "KEEP-440");
+        memset(slist, 0, sizeof(slist));
+        strcpy(slist, sub_file);
+        CHECK(pFSR(NULL, slist, fbak_dir, "bksub440", 0) == S_OK);
+        CHECK(DeleteFileA(sub_file));
+        CHECK(RemoveDirectoryA(sub_dir));
+        CHECK(pFSR(NULL, NULL, fbak_dir, "bksub440", AFSR_RESTORE) == E_FAIL);
+        CHECK(CreateDirectoryA(sub_dir, NULL));
+        CHECK(pFSR(NULL, NULL, fbak_dir, "bksub440", AFSR_RESTORE) == S_OK);
+        CHECK(read_text_file(sub_file, rbuf, sizeof(rbuf)) > 0 && strcmp(rbuf, "KEEP-440") == 0);
+    }
 
     /* RegSaveRestore + RegRestoreAll */
     HRESULT (WINAPI *pRSR)(HWND, PCSTR, HKEY, PCSTR, PCSTR, PCSTR, DWORD) = (void *)GetProcAddress(ap, "RegSaveRestoreA");
@@ -689,6 +749,26 @@ static void test_sfc(void)
     /* Invalid event type */
     rpa.dwEventType = 999;
     CHECK(pSR(&rpa, &st) == FALSE && st.nStatus == ERROR_INVALID_DATA);
+
+    /* Restore point types 15..18 (BACKUP..CRITICAL_UPDATE) valid; 19 invalid */
+    {
+        DWORD rpt;
+        for (rpt = 15; rpt <= 18; rpt++) {
+            memset(&rpa, 0, sizeof(rpa));
+            rpa.dwEventType = BEGIN_SYSTEM_CHANGE;
+            rpa.dwRestorePtType = rpt;
+            strcpy(rpa.szDescription, "Titania440 RP");
+            CHECK(pSR(&rpa, &st) == TRUE && st.nStatus == ERROR_SUCCESS);
+            rpa.dwEventType = END_SYSTEM_CHANGE;
+            rpa.llSequenceNumber = st.llSequenceNumber;
+            CHECK(pSR(&rpa, &st) == TRUE && st.nStatus == ERROR_SUCCESS);
+        }
+        memset(&rpa, 0, sizeof(rpa));
+        rpa.dwEventType = BEGIN_SYSTEM_CHANGE;
+        rpa.dwRestorePtType = 19;
+        strcpy(rpa.szDescription, "Titania440 BadRP");
+        CHECK(pSR(&rpa, &st) == FALSE && st.nStatus == ERROR_INVALID_DATA);
+    }
 
     RESTOREPOINTINFOW rpw;
     memset(&rpw, 0, sizeof(rpw));

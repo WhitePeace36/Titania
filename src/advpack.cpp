@@ -767,13 +767,49 @@ WINAPI LONG tt_TranslateInfStringA(const char *inf_file, const char *inst_sec, c
 
 /* ------------------------------------------------------------------ DelNode / DelNodeRunDLL32 */
 
-bool is_protected_del_path(const ustr &raw)
+bool canonicalize_del_path(const ustr &raw, ustr &full_out)
 {
-    ustr p = fold(raw);
-    while (p.size() > 3 && (p.back() == u'\\' || p.back() == u'/')) p.pop_back();
-    if (p.size() <= 3) return true; /* drive root like C:\ */
+    auto get_full = k32<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("GetFullPathNameW");
+    DWORD need = get_full(wc(raw), 0, nullptr, nullptr);
+    if (!need || need > MAX_ADV_STR) return false;
+    std::vector<WCHAR> buf(need + 1, 0);
+    DWORD got = get_full(wc(raw), need + 1, buf.data(), nullptr);
+    if (!got || got > need) return false;
+    full_out.assign((const char16_t *)buf.data(), got);
+    return true;
+}
+
+bool is_protected_del_path(const ustr &canonical)
+{
+    /* Normalize slashes, collapse duplicates, and strip extended/NT prefixes for guard checks. */
+    ustr p;
+    p.reserve(canonical.size());
+    bool is_unc = (canonical.size() >= 2 && (canonical[0] == u'\\' || canonical[0] == u'/') &&
+                   (canonical[1] == u'\\' || canonical[1] == u'/'));
+    for (size_t i = 0; i < canonical.size(); i++) {
+        char16_t c = (canonical[i] == u'/') ? u'\\' : canonical[i];
+        if (c < 128 && c >= 'A' && c <= 'Z') c = (char16_t)(c + ('a' - 'A'));
+        if (c == u'\\' && !p.empty() && p.back() == u'\\' && !(is_unc && p.size() == 1)) continue;
+        p += c;
+    }
+    if (p.rfind(u"\\\\?\\unc\\", 0) == 0) { p = u"\\\\" + p.substr(8); is_unc = true; }
+    else if (p.rfind(u"\\\\?\\", 0) == 0 || p.rfind(u"\\\\.\\", 0) == 0 || p.rfind(u"\\??\\", 0) == 0) {
+        p = p.substr(4);
+        is_unc = false;
+    }
+    while (p.size() > 3 && p.back() == u'\\') p.pop_back();
+    if (is_unc) {
+        /* Reject \\server or \\server\share roots */
+        size_t s1 = p.find(u'\\', 2);
+        if (s1 == ustr::npos) return true;
+        size_t s2 = p.find(u'\\', s1 + 1);
+        if (s2 == ustr::npos) return true;
+        return false;
+    }
+    if (p.size() <= 3) return true; /* drive root like C:\ or Z:\ */
     ustr wd = fold(win_dir());
-    while (wd.size() > 3 && (wd.back() == u'\\' || wd.back() == u'/')) wd.pop_back();
+    for (char16_t &c : wd) if (c == u'/') c = u'\\';
+    while (wd.size() > 3 && wd.back() == u'\\') wd.pop_back();
     if (p == wd || p == wd + u"\\system32" || p == wd + u"\\syswow64") return true;
     return false;
 }
@@ -787,6 +823,11 @@ LONG delnode_recurse(const ustr &path, DWORD flags, bool is_root)
     auto rem_dir  = k32<BOOL (WINAPI *)(const WCHAR *)>("RemoveDirectoryW");
 
     if (attr & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */) {
+        /* Never traverse through directory symlinks / junctions (FILE_ATTRIBUTE_REPARSE_POINT). */
+        if (attr & 0x400 /* FILE_ATTRIBUTE_REPARSE_POINT */) {
+            if (is_root && (flags & ADN_DONT_DEL_DIR)) return HR_S_OK;
+            return rem_dir(wc(path)) ? HR_S_OK : HR_E_FAIL;
+        }
         if (!(flags & ADN_DEL_IF_EMPTY)) {
             ustr pattern = join_path(path, u"*");
             WIN32_FIND_DATAW_ fd = {};
@@ -818,9 +859,12 @@ WINAPI LONG tt_DelNodeW(const WCHAR *path, DWORD flags)
 {
     ustr p;
     if (!path || !probe_wstr(path, p) || p.empty()) return HR_E_FAIL;
-    if (p.size() >= 2 && p[0] == u'\\' && p[1] == u'\\' && !(flags & ADN_DEL_UNC_PATHS)) return HR_E_FAIL;
-    if (is_protected_del_path(p)) return HR_E_FAIL;
-    return delnode_recurse(p, flags, true);
+    bool raw_unc = (p.size() >= 2 && (p[0] == u'\\' || p[0] == u'/') && (p[1] == u'\\' || p[1] == u'/'));
+    if (raw_unc && !(flags & ADN_DEL_UNC_PATHS)) return HR_E_FAIL;
+    ustr canon;
+    if (!canonicalize_del_path(p, canon)) return HR_E_FAIL;
+    if (is_protected_del_path(canon)) return HR_E_FAIL;
+    return delnode_recurse(canon, flags, true);
 }
 
 WINAPI LONG tt_DelNodeA(const char *path, DWORD flags)
@@ -855,12 +899,19 @@ WINAPI LONG tt_DelNodeRunDLL32A(HANDLE hwnd, HANDLE hinst, char *cmdline, INT sh
 
 /* ------------------------------------------------------------------ AdvInstallFile */
 
-WINAPI UINT adv_quiet_cb(void *, UINT, UINT_PTR, UINT_PTR) { return 1; }
+WINAPI UINT adv_quiet_cb(void *, UINT notif, UINT_PTR p1, UINT_PTR)
+{
+    if (notif == SPFILENOTIFY_COPYERROR || notif == SPFILENOTIFY_RENAMEERROR || notif == SPFILENOTIFY_DELETEERROR) {
+        if (p1) tt_set_last_error(((const FILEPATHS_W_ *)p1)->Win32Error);
+        return FILEOP_ABORT;
+    }
+    return FILEOP_DOIT;
+}
 WINAPI UINT adv_queue_cb(void *ctx, UINT notif, UINT_PTR p1, UINT_PTR p2)
 {
     if (!notif || notif == SPFILENOTIFY_RENAMEERROR || notif == SPFILENOTIFY_DELETEERROR || notif == SPFILENOTIFY_COPYERROR)
         return sp<sp_file_cb_t>("SetupDefaultQueueCallbackW")(ctx, notif, p1, p2);
-    return 1;
+    return FILEOP_DOIT;
 }
 
 WINAPI LONG tt_AdvInstallFileW(HANDLE hwnd, const WCHAR *src_dir, const WCHAR *src_file,
@@ -894,12 +945,24 @@ WINAPI LONG tt_AdvInstallFileW(HANDLE hwnd, const WCHAR *src_dir, const WCHAR *s
             sp_file_cb_t cb = (flags & AIF_QUIET) ? adv_quiet_cb : adv_queue_cb;
             if (!sp<BOOL (WINAPI *)(HANDLE, void *, sp_file_cb_t, void *)>("SetupCommitFileQueueW")(hwnd, q, cb, ctx)) {
                 err = last_err();
-                if ((flags & AIF_FORCE_FILE_IN_USE) && err != 0) {
+                bool is_in_use_err = (err == 32 /* ERROR_SHARING_VIOLATION */ ||
+                                      err == 33 /* ERROR_LOCK_VIOLATION */ ||
+                                      err == 5  /* ERROR_ACCESS_DENIED */);
+                if ((flags & AIF_FORCE_FILE_IN_USE) && is_in_use_err) {
                     ustr src_full = join_path(sdir, sfile);
                     ustr dst_full = join_path(ddir, dfile);
-                    if (k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("MoveFileExW")(wc(src_full), wc(dst_full), 5)) {
-                        g_reboot_gen.fetch_add(1, std::memory_order_acq_rel);
-                        err = 0;
+                    if (path_exists(src_full) && make_dirs_w(ddir)) {
+                        WCHAR tmp_stage[MAX_PATH_] = {};
+                        if (k32<UINT (WINAPI *)(const WCHAR *, const WCHAR *, UINT, WCHAR *)>("GetTempFileNameW")(
+                                wc(ddir), (const WCHAR *)u"adv", 0, tmp_stage)) {
+                            if (k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(src_full), tmp_stage, FALSE) &&
+                                k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("MoveFileExW")(tmp_stage, wc(dst_full), 5)) {
+                                g_reboot_gen.fetch_add(1, std::memory_order_acq_rel);
+                                err = 0;
+                            } else {
+                                k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(tmp_stage);
+                            }
+                        }
                     }
                 }
             }
@@ -1014,6 +1077,15 @@ WINAPI LONG tt_ExtractFilesA(const char *cab_name, const char *expand_dir, DWORD
 
 /* ------------------------------------------------------------------ Backup / FileSaveRestore */
 
+bool is_safe_base_name(const ustr &b)
+{
+    if (b.empty() || b == u"." || b == u"..") return false;
+    for (char16_t c : b) {
+        if (c == u'\\' || c == u'/' || c == u':') return false;
+    }
+    return true;
+}
+
 ustr backup_ini_path(const ustr *dir, const ustr &base)
 {
     ustr d = (dir && !dir->empty()) ? *dir : win_dir();
@@ -1028,7 +1100,7 @@ WINAPI LONG tt_AddDelBackupEntryW(const WCHAR *file_list, const WCHAR *backup_di
     if (!probe_wmultisz(file_list, files)) return HR_E_INVALIDARG;
     if (files.empty()) return HR_S_OK;
     if (backup_dir && !probe_wstr(backup_dir, bdir)) return HR_E_INVALIDARG;
-    if (!base_name || !probe_wstr(base_name, bname) || bname.empty()) return HR_E_INVALIDARG;
+    if (!base_name || !probe_wstr(base_name, bname) || !is_safe_base_name(bname)) return HR_E_INVALIDARG;
 
     ustr ini = backup_ini_path(backup_dir ? &bdir : nullptr, bname);
     auto set_attr = k32<BOOL (WINAPI *)(const WCHAR *, DWORD)>("SetFileAttributesW");
@@ -1052,7 +1124,7 @@ WINAPI LONG tt_AddDelBackupEntryA(const char *file_list, const char *backup_dir,
     if (!probe_amultisz(file_list, files)) return HR_E_INVALIDARG;
     if (files.empty()) return HR_S_OK;
     if (backup_dir && !probe_astr(backup_dir, bdir)) return HR_E_INVALIDARG;
-    if (!base_name || !probe_astr(base_name, bname) || bname.empty()) return HR_E_INVALIDARG;
+    if (!base_name || !probe_astr(base_name, bname) || !is_safe_base_name(bname)) return HR_E_INVALIDARG;
 
     std::vector<WCHAR> wlist;
     for (const ustr &f : files) {
@@ -1074,6 +1146,7 @@ WINAPI LONG tt_FileSaveMarkNotExistA(char *file_list, char *dir, char *base_name
 
 LONG file_save_restore_impl(const std::vector<ustr> *files, const ustr *dir, const ustr &base, DWORD flags)
 {
+    if (!is_safe_base_name(base)) return HR_E_INVALIDARG;
     ustr bdir = (dir && !dir->empty()) ? *dir : win_dir();
     make_dirs_w(bdir);
     ustr ini = join_path(bdir, base + u".ini");
@@ -1095,7 +1168,7 @@ LONG file_save_restore_impl(const std::vector<ustr> *files, const ustr *dir, con
             if (path_exists(f)) {
                 uint32_t id = bak_seq.fetch_add(1, std::memory_order_relaxed);
                 ustr bak = join_path(bdir, base + u"_" + msi::itos((int)id) + u".bak");
-                if (!copy_file(wc(f), wc(bak), FALSE)) return HR_E_FAIL;
+                if (!copy_file(wc(f), wc(bak), FALSE)) { set_attr(wc(ini), 0x03); return HR_E_FAIL; }
                 write_ini((const WCHAR *)sec, wc(f), wc(bak), wc(ini));
             } else if (flags & IE4_BACKNEW) {
                 write_ini((const WCHAR *)sec, wc(f), (const WCHAR *)marker_new, wc(ini));
@@ -1105,7 +1178,7 @@ LONG file_save_restore_impl(const std::vector<ustr> *files, const ustr *dir, con
         return HR_S_OK;
     }
 
-    /* Restore mode */
+    /* Restore mode: preserve backup file and INI entry if copy/delete fails. */
     std::vector<ustr> targets;
     if (files && !files->empty()) {
         targets = *files;
@@ -1119,25 +1192,31 @@ LONG file_save_restore_impl(const std::vector<ustr> *files, const ustr *dir, con
             i += k.size() + 1;
         }
     }
+    LONG hr = HR_S_OK;
     for (const ustr &f : targets) {
         WCHAR val[MAX_PATH_ * 2] = {};
         DWORD n = get_ini((const WCHAR *)sec, wc(f), (const WCHAR *)u"", val, MAX_PATH_ * 2, wc(ini));
         if (!n) continue;
         ustr v = wz(val);
+        bool entry_done = true;
         if (v == u"-1,0,0,0,0,0,-1") {
             if (!(flags & IE4_NODELETENEW) && path_exists(f)) {
                 set_attr(wc(f), 0x80);
-                del_file(wc(f));
+                if (!del_file(wc(f))) { hr = HR_E_FAIL; entry_done = false; }
             }
         } else if (path_exists(v)) {
             set_attr(wc(f), 0x80);
-            copy_file(wc(v), wc(f), FALSE);
-            del_file(wc(v));
+            if (copy_file(wc(v), wc(f), FALSE)) {
+                del_file(wc(v));
+            } else {
+                hr = HR_E_FAIL;
+                entry_done = false;
+            }
         }
-        write_ini((const WCHAR *)sec, wc(f), nullptr, wc(ini));
+        if (entry_done) write_ini((const WCHAR *)sec, wc(f), nullptr, wc(ini));
     }
     set_attr(wc(ini), 0x03);
-    return HR_S_OK;
+    return hr;
 }
 
 WINAPI LONG tt_FileSaveRestoreW(HANDLE hdlg, WCHAR *file_list, WCHAR *dir, WCHAR *base_name, DWORD flags)
@@ -1147,7 +1226,7 @@ WINAPI LONG tt_FileSaveRestoreW(HANDLE hdlg, WCHAR *file_list, WCHAR *dir, WCHAR
     ustr bdir, bname;
     if (file_list && !probe_wmultisz(file_list, files)) return HR_E_INVALIDARG;
     if (dir && !probe_wstr(dir, bdir)) return HR_E_INVALIDARG;
-    if (!base_name || !probe_wstr(base_name, bname) || bname.empty()) return HR_E_INVALIDARG;
+    if (!base_name || !probe_wstr(base_name, bname) || !is_safe_base_name(bname)) return HR_E_INVALIDARG;
     return file_save_restore_impl(file_list ? &files : nullptr, dir ? &bdir : nullptr, bname, flags);
 }
 
@@ -1158,7 +1237,7 @@ WINAPI LONG tt_FileSaveRestoreA(HANDLE hdlg, char *file_list, char *dir, char *b
     ustr bdir, bname;
     if (file_list && !probe_amultisz(file_list, files)) return HR_E_INVALIDARG;
     if (dir && !probe_astr(dir, bdir)) return HR_E_INVALIDARG;
-    if (!base_name || !probe_astr(base_name, bname) || bname.empty()) return HR_E_INVALIDARG;
+    if (!base_name || !probe_astr(base_name, bname) || !is_safe_base_name(bname)) return HR_E_INVALIDARG;
     return file_save_restore_impl(file_list ? &files : nullptr, dir ? &bdir : nullptr, bname, flags);
 }
 
@@ -1168,7 +1247,7 @@ WINAPI LONG tt_FileSaveRestoreOnINFW(HANDLE hwnd, const WCHAR *title, const WCHA
     (void)hwnd; (void)title;
     ustr inf, sec, bdir, bname;
     if (!inf_file || !base_file) return HR_E_INVALIDARG;
-    if (!probe_wstr(inf_file, inf) || !probe_wstr(base_file, bname) || inf.empty() || bname.empty()) return HR_E_INVALIDARG;
+    if (!probe_wstr(inf_file, inf) || !probe_wstr(base_file, bname) || inf.empty() || !is_safe_base_name(bname)) return HR_E_INVALIDARG;
     if (section && !probe_wstr(section, sec)) return HR_E_INVALIDARG;
     if (backup_dir && !probe_wstr(backup_dir, bdir)) return HR_E_INVALIDARG;
     if (sec.empty()) sec = u"DefaultInstall";
@@ -1428,8 +1507,18 @@ WINAPI LONG tt_UserUnInstStubWrapperW(HANDLE hwnd, HANDLE hinst, WCHAR *parms, I
     LONG hr = HR_S_OK;
     if (reg_query(gkey, (const WCHAR *)u"RealStubPath", nullptr, &type, nullptr, &sz) == 0 && sz >= sizeof(WCHAR) && sz <= 65536) {
         std::vector<WCHAR> buf(sz / sizeof(WCHAR) + 1, 0);
-        if (reg_query(gkey, (const WCHAR *)u"RealStubPath", nullptr, &type, (BYTE *)buf.data(), &sz) == 0 && buf[0])
-            hr = launch_exe_w(wz(buf.data()), nullptr, nullptr);
+        if (reg_query(gkey, (const WCHAR *)u"RealStubPath", nullptr, &type, (BYTE *)buf.data(), &sz) == 0 && buf[0]) {
+            ustr cmd = wz(buf.data());
+            if (type == 2 /* REG_EXPAND_SZ */) {
+                auto exp = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("ExpandEnvironmentStringsW");
+                DWORD need = exp(wc(cmd), nullptr, 0);
+                if (need > 0 && need <= 32768) {
+                    std::vector<WCHAR> eb(need, 0);
+                    if (exp(wc(cmd), eb.data(), need)) cmd = wz(eb.data());
+                }
+            }
+            hr = launch_exe_w(cmd, nullptr, nullptr);
+        }
     }
     reg_close(gkey);
     reg_close(setup);
@@ -1910,7 +1999,11 @@ WINAPI LONG tt_RegInstallW(HANDLE hmod, const WCHAR *section, const STRTABLEW_ *
         for (DWORD i = 0; i < table->cEntries; i++) {
             ustr k, v;
             if (!table->pse[i].pszName || !table->pse[i].pszValue) continue;
-            if (!probe_wstr(table->pse[i].pszName, k) || !probe_wstr(table->pse[i].pszValue, v) || k.empty()) continue;
+            if (!probe_wstr(table->pse[i].pszName, k) || !probe_wstr(table->pse[i].pszValue, v)) {
+                k32<BOOL (WINAPI *)(const WCHAR *)>("DeleteFileW")(tmp_ini);
+                return HR_E_INVALIDARG;
+            }
+            if (k.empty()) continue;
             ustr qv = u"\"" + v + u"\"";
             write_ini((const WCHAR *)u"Strings", wc(k), wc(qv), tmp_ini);
         }
@@ -2373,7 +2466,7 @@ BOOL sr_set_restore_point_impl(DWORD ev_type, DWORD rp_type, int64_t seq_in, STA
         tt_set_last_error(ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (ev_type < 100 || ev_type > 103 || rp_type > 14) {
+    if (ev_type < 100 || ev_type > 103 || rp_type > 18) {
         status->nStatus = ERR_INVALID_DATA;
         status->llSequenceNumber = 0;
         tt_set_last_error(ERR_INVALID_DATA);

@@ -95,6 +95,31 @@ typedef UINT (WINAPI *file_cb)(void *ctx, UINT notif, UINT_PTR p1, UINT_PTR p2);
 struct INFCONTEXT { void *Inf, *CurrentInf; UINT Section, Line; };
 struct FILEPATHS_W { const WCHAR *Target, *Source; UINT Win32Error; DWORD Flags; };
 struct FILEPATHS_A { const char *Target, *Source; UINT Win32Error; DWORD Flags; };
+#ifdef __x86_64__
+#pragma pack(push, 8)
+#else
+#pragma pack(push, 1)
+#endif
+struct FILEPATHS_SIGNERINFO_W_ {
+    const WCHAR *Target, *Source;
+    UINT Win32Error;
+    DWORD Flags;
+    const WCHAR *DigitalSigner, *Version, *CatalogFile;
+};
+struct FILEPATHS_SIGNERINFO_A_ {
+    const char *Target, *Source;
+    UINT Win32Error;
+    DWORD Flags;
+    const char *DigitalSigner, *Version, *CatalogFile;
+};
+#pragma pack(pop)
+#ifdef __x86_64__
+static_assert(sizeof(FILEPATHS_SIGNERINFO_W_) == 48, "FILEPATHS_SIGNERINFO_W x64 size");
+static_assert(sizeof(FILEPATHS_SIGNERINFO_A_) == 48, "FILEPATHS_SIGNERINFO_A x64 size");
+#else
+static_assert(sizeof(FILEPATHS_SIGNERINFO_W_) == 28, "FILEPATHS_SIGNERINFO_W i386 size");
+static_assert(sizeof(FILEPATHS_SIGNERINFO_A_) == 28, "FILEPATHS_SIGNERINFO_A i386 size");
+#endif
 struct SOURCE_MEDIA_W { const WCHAR *Reserved, *Tagfile, *Description, *SourcePath, *SourceFile; DWORD Flags; };
 struct SOURCE_MEDIA_A { const char *Reserved, *Tagfile, *Description, *SourcePath, *SourceFile; DWORD Flags; };
 struct CABINET_INFO_W { const WCHAR *CabinetPath, *CabinetFile, *DiskName; USHORT SetId, CabinetNumber; };
@@ -1695,6 +1720,20 @@ WINAPI UINT wtoa_cb(void *arg, UINT n, UINT_PTR p1, UINT_PTR p2)
     case SPFILENOTIFY_QUEUESCAN: {
         std::string t = p1 ? u16_to_ansi(wz((const WCHAR *)p1)) : "";
         return w->cb(w->ctx, n, p1 ? (UINT_PTR)t.c_str() : 0, p2);
+    }
+    case SPFILENOTIFY_QUEUESCAN_SIGNERINFO: {
+        const FILEPATHS_SIGNERINFO_W_ *sw = (const FILEPATHS_SIGNERINFO_W_ *)p1;
+        std::string s = sw->Source ? u16_to_ansi(wz(sw->Source)) : "", t = sw->Target ? u16_to_ansi(wz(sw->Target)) : "";
+        std::string ds = sw->DigitalSigner ? u16_to_ansi(wz(sw->DigitalSigner)) : "";
+        std::string vr = sw->Version ? u16_to_ansi(wz(sw->Version)) : "";
+        std::string cf = sw->CatalogFile ? u16_to_ansi(wz(sw->CatalogFile)) : "";
+        FILEPATHS_SIGNERINFO_A_ sa = {
+            sw->Target ? t.c_str() : nullptr, sw->Source ? s.c_str() : nullptr,
+            sw->Win32Error, sw->Flags,
+            sw->DigitalSigner ? ds.c_str() : nullptr, sw->Version ? vr.c_str() : nullptr,
+            sw->CatalogFile ? cf.c_str() : nullptr
+        };
+        return w->cb(w->ctx, n, (UINT_PTR)&sa, p2);
     }
     case SPFILENOTIFY_NEEDMEDIA: {
         const SOURCE_MEDIA_W *mw = (const SOURCE_MEDIA_W *)p1;
@@ -4922,6 +4961,10 @@ WINAPI BOOL tt_SetupScanFileQueueW(void *handle, DWORD flags, HANDLE hwnd, file_
             FILEPATHS_W fp = { wc(snap[i].dst), wc(snap[i].src), 0, 0 };
             UINT r = cb(ctx, SPFILENOTIFY_QUEUESCAN_EX, (UINT_PTR)&fp, 0);
             if (r != 0) { *result = r; set_error(r); return FALSE; }
+        } else if (flags & SPQ_SCAN_USE_CALLBACK_SIGNERINFO) {
+            FILEPATHS_SIGNERINFO_W_ fp = { wc(snap[i].dst), wc(snap[i].src), 0, 0, nullptr, nullptr, nullptr };
+            UINT r = cb(ctx, SPFILENOTIFY_QUEUESCAN_SIGNERINFO, (UINT_PTR)&fp, 0);
+            if (r != 0) { *result = r; set_error(r); return FALSE; }
         }
         if ((flags & SPQ_SCAN_PRUNE_COPY_QUEUE) && there) prune[i] = true;
     }
@@ -5635,7 +5678,7 @@ DWORD install_catalog_impl(const ustr &cat_in, const ustr *base_in, ustr &full_o
     ustr src = full_path(cat_in);
     if (!exists(src)) return ERR_FILE_NOT_FOUND;
     ustr name = (base_in && !base_in->empty()) ? base_of(*base_in) : base_of(src);
-    if (name.empty()) return ERR_INVALID_PARAMETER;
+    if (name.empty() || name == u"." || name == u".." || name.find(u':') != ustr::npos) return ERR_INVALID_PARAMETER;
     ustr cr = system_dir() + u"\\catroot\\{F750E6C3-38EE-11D1-85E5-00C04FC295EE}";
     if (!make_dirs(cr)) return last_error() ? last_error() : ERR_PATH_NOT_FOUND;
     ustr dst = cr + u"\\" + name;
@@ -5693,6 +5736,16 @@ ustr hex8_u16(uint32_t v)
     return r;
 }
 
+ustr utf8_to_u16(const char *s)
+{
+    if (!s || !*s) return ustr();
+    WCHAR *w = tt_u2w(s, -1);
+    if (!w) return ustr();
+    ustr r = wz(w);
+    free(w);
+    return r;
+}
+
 void remove_tree_under_repo(const ustr &dir)
 {
     ustr repo = fold(system_dir() + u"\\DriverStore\\FileRepository\\");
@@ -5703,7 +5756,7 @@ void remove_tree_under_repo(const ustr &dir)
         struct dirent *de;
         while ((de = readdir(d))) {
             if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-            ustr child = dir + u"\\" + ansi_to_u16(de->d_name);
+            ustr child = dir + u"\\" + utf8_to_u16(de->d_name);
             char *uc = tt_win_to_unix(u8(child).c_str());
             struct stat st;
             if (uc && !lstat(uc, &st)) {
@@ -5762,7 +5815,7 @@ bool driver_store_find_pkg(const ustr &inf_path_in, WORD arch, ustr &staged_inf_
             struct dirent *de;
             while ((de = readdir(d))) {
                 if (de->d_name[0] == '.') continue;
-                ustr sub = repo + u"\\" + ansi_to_u16(de->d_name);
+                ustr sub = repo + u"\\" + utf8_to_u16(de->d_name);
                 ustr try_inf = sub + u"\\" + base;
                 std::string other;
                 DWORD dummy = 0;
@@ -5808,7 +5861,7 @@ WINAPI BOOL tt_SetupUninstallOEMInfW(const WCHAR *inf_file, DWORD flags, void *r
                 struct dirent *de;
                 while ((de = readdir(d))) {
                     if (de->d_name[0] == '.') continue;
-                    ustr sub = repo + u"\\" + ansi_to_u16(de->d_name);
+                    ustr sub = repo + u"\\" + utf8_to_u16(de->d_name);
                     char *usub = tt_win_to_unix(u8(sub).c_str());
                     if (usub) {
                         if (DIR *sd = opendir(usub)) {
@@ -5818,7 +5871,7 @@ WINAPI BOOL tt_SetupUninstallOEMInfW(const WCHAR *inf_file, DWORD flags, void *r
                                 if (fn.size() > 4 && !strcasecmp(fn.c_str() + fn.size() - 4, ".inf")) {
                                     std::string other;
                                     DWORD dummy = 0;
-                                    if (read_file(sub + u"\\" + ansi_to_u16(sde->d_name), other, dummy) && other == data) {
+                                    if (read_file(sub + u"\\" + utf8_to_u16(sde->d_name), other, dummy) && other == data) {
                                         to_rm.push_back(sub);
                                         break;
                                     }
@@ -5960,9 +6013,12 @@ WINAPI LONG tt_DriverStoreAddDriverPackageW(const WCHAR *inf_path, void *unk1, v
         ustr key = u"CatalogFile";
         WCHAR b[MAX_PATH_] = {};
         if (find_first(h, u"Version", &key, &c) && tt_SetupGetStringFieldW(&c, 1, b, MAX_PATH_, nullptr) && *b) {
-            ustr cat_src = join(dir_of(src), wz(b));
-            if (exists(cat_src))
-                k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(cat_src), wc(pdir + u"\\" + base_of(wz(b))), FALSE);
+            ustr cat_base = base_of(wz(b));
+            if (!cat_base.empty() && cat_base != u"." && cat_base != u".." && cat_base.find(u':') == ustr::npos) {
+                ustr cat_src = join(dir_of(src), wz(b));
+                if (exists(cat_src))
+                    k32<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("CopyFileW")(wc(cat_src), wc(pdir + u"\\" + cat_base), FALSE);
+            }
         }
     }
     tt_SetupCloseInfFile(h);

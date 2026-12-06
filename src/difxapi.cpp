@@ -167,7 +167,9 @@ static const char16_t kDifxRegBase[] = u"SOFTWARE\\Microsoft\\Windows\\CurrentVe
 void record_app_assoc(const ustr &staged_path, const ustr &app_id, const ustr &disp_name, const ustr &prod_name, const ustr &mfg_name)
 {
     if (app_id.empty() || app_id.find(u'\\') != ustr::npos || app_id.find(u'/') != ustr::npos) return;
-    ustr sub = ustr(kDifxRegBase) + u"\\" + pkg_key_name(staged_path) + u"\\" + app_id;
+    ustr pk = pkg_key_name(staged_path);
+    if (pk.empty() || pk == u"." || pk == u"..") return;
+    ustr sub = ustr(kDifxRegBase) + u"\\" + pk + u"\\" + app_id;
     auto reg_create = adv<LONG (WINAPI *)(HKEY, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HKEY *, DWORD *)>("RegCreateKeyExW");
     auto reg_set = adv<LONG (WINAPI *)(HKEY, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD)>("RegSetValueExW");
     auto reg_close = adv<LONG (WINAPI *)(HKEY)>("RegCloseKey");
@@ -186,8 +188,10 @@ void record_app_assoc(const ustr &staged_path, const ustr &app_id, const ustr &d
 void remove_app_assoc(const ustr &staged_path, const ustr &app_id)
 {
     if (app_id.find(u'\\') != ustr::npos || app_id.find(u'/') != ustr::npos) return;
+    ustr pk = pkg_key_name(staged_path);
+    if (pk.empty() || pk == u"." || pk == u"..") return;
     auto reg_del = adv<LONG (WINAPI *)(HKEY, const WCHAR *)>("RegDeleteTreeW");
-    ustr base = ustr(kDifxRegBase) + u"\\" + pkg_key_name(staged_path);
+    ustr base = ustr(kDifxRegBase) + u"\\" + pk;
     if (!app_id.empty()) reg_del(HKLM_, wc(base + u"\\" + app_id));
     else reg_del(HKLM_, wc(base));
 }
