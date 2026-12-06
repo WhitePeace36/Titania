@@ -312,3 +312,5 @@ src/rpcrt4_ext.cpp      ^(p3_com_450|rpcrt4|rpcndr|export_parity|builtin)\b
 src/ole32_ext.cpp       ^(p3_com_450|comrt|comlocal|marshal|storage|oledrag|export_parity|builtin)\b
 src/combase_ext.cpp     ^(p3_com_450|comrt|comlocal|marshal|export_parity|builtin)\b
 tests/p3_com_450.c      ^p3_com_450\b
+src/msvcrt_ext.cpp      ^(p3_crt_456|crt|crtext|export_parity|builtin)\b
+tests/p3_crt_456.c      ^p3_crt_456\b

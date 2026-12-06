@@ -1770,6 +1770,7 @@ run "p3_ui_print_449 (winspool/spoolss/localspl/winprint/localui/printui, prntvp
 run "p3_ntdll_452 (ntdll 100% REAL-Wine closure: SID/ACL/SD/ObjectACE, LZNT1/XPRESS compression, ALPC, handle tables, NLS/OEM/CustomCP/IDN, registry, timezones, extended context, heap, threadpool, actctx, path, wow64, WinSqm, alerts, SEH)" "P3_NTDLL_452 OK" env TITANIA_STRICT=1 ../titania p3_ntdll_452.exe
 run "p3_com_450 (rpcrt4 14 stubs + NDR/Mes/Tower/Async/Auth, ole32 DataCache/Monikers/Props/UserMarshal, combase WinRT strings/HSTRING/IROT)" "P3_COM_450 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p3_com_450.exe
 run "sibling_sweep_455 (Nt* precedence/exit-code/VM hiding + loader group isolation/PE EATs/Ldr*/API-set v6/system32 stubs)" "SIBLING_SWEEP_455 OK" env TITANIA_STRICT=1 ../titania sibling_sweep_455.exe
+run "p3_crt_456 (CRT stub burn: matherr, _set_error_mode, isleadbyte, tls exe atexit, _seh_filter_exe/dll + ucrtbase/msvcrt complex/fpieee/ecvt/fcvt/gcvt/I10_OUTPUT/locale/mbcs/scanf/spawn/cxx)" "P3_CRT_456 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p3_crt_456.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

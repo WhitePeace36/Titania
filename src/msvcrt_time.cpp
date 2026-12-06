@@ -371,7 +371,8 @@ TT_EXPORTS("ucrtbase", ucrt_ato, { "_wtoi", (void *)ucrt__wtoi }, { "_wtol", (vo
     { "wcstoul", (void *)ucrt_wcstoul }, { "wcstoull", (void *)ucrt_wcstoull }, { "_wcstoui64", (void *)ucrt_wcstoull },
     { "_strtoul_l", (void *)ucrt_strtoul_l }, { "_strtoull_l", (void *)ucrt_strtoull_l }, { "_strtoui64_l", (void *)ucrt_strtoull_l },
     { "_wcstoul_l", (void *)ucrt_wcstoul_l }, { "_wcstoull_l", (void *)ucrt_wcstoull_l }, { "_wcstoui64_l", (void *)ucrt_wcstoull_l },
-    { "strtoumax", (void *)ucrt_strtoull }, { "wcstoumax", (void *)ucrt_wcstoull })
+    { "strtoumax", (void *)ucrt_strtoull }, { "wcstoumax", (void *)ucrt_wcstoull },
+    { "_strtoumax_l", (void *)ucrt_strtoull_l }, { "_wcstoumax_l", (void *)ucrt_wcstoull_l })
 TT_EXPORTS("ucrtbase", ucrt_strftime, { "strftime", (void *)ucrt_strftime }, { "wcsftime", (void *)ucrt_wcsftime },
     { "_strftime_l", (void *)ucrt__strftime_l }, { "_wcsftime_l", (void *)ucrt__wcsftime_l }, { "strncmp", (void *)ucrt_strncmp })
 

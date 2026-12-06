@@ -2616,11 +2616,12 @@ static void test_crt_wrappers(void)
         int (__cdecl *mapa)(LCID, DWORD, const char *, int, char *, int, unsigned, int) = (int (__cdecl *)(LCID, DWORD, const char *, int, char *, int, unsigned, int))GetProcAddress(c, "__crtLCMapStringA");
         int (__cdecl *mapw)(LCID, DWORD, const wchar_t *, int, wchar_t *, int, unsigned, int) = (int (__cdecl *)(LCID, DWORD, const wchar_t *, int, wchar_t *, int, unsigned, int))GetProcAddress(c, "__crtLCMapStringW");
         int (__cdecl *gliw)(LCID, DWORD, wchar_t *, int) = (int (__cdecl *)(LCID, DWORD, wchar_t *, int))GetProcAddress(c, "__crtGetLocaleInfoW");
-        void *gst = (void *)GetProcAddress(c, "__crtGetStringTypeW"); int ty_unused = 0;
-        CHECK(cmpa && cmpw && mapa && mapw && gliw && !gst);
-        CHECK(!GetProcAddress(LoadLibraryA("ucrtbase.dll"), "__crtLCMapStringW"));   /* the UCRT has none of them */         /* signature uncertain: left unresolved */
-        if (cmpa && cmpw && mapa && mapw && gliw) {
-            char ob[8]; wchar_t ow[8];
+        BOOL (__cdecl *gst)(DWORD, DWORD, const wchar_t *, int, WORD *) = (BOOL (__cdecl *)(DWORD, DWORD, const wchar_t *, int, WORD *))GetProcAddress(c, "__crtGetStringTypeW");
+        CHECK(cmpa && cmpw && mapa && mapw && gliw && gst);
+        CHECK(!GetProcAddress(LoadLibraryA("ucrtbase.dll"), "__crtLCMapStringW"));   /* the UCRT has none of them */
+        if (cmpa && cmpw && mapa && mapw && gliw && gst) {
+            char ob[8]; wchar_t ow[8]; WORD ct_w[2] = { 0, 0 };
+            CHECK(gst(0, CT_CTYPE1, L"A5", 2, ct_w) && (ct_w[0] & C1_UPPER) && (ct_w[1] & C1_DIGIT));
             CHECK(cmpa(0x409, NORM_IGNORECASE, "abc", -1, "ABC", -1) == CSTR_EQUAL && cmpw(0x409, 0, L"a", -1, L"b", -1) == CSTR_LESS_THAN);
             CHECK(mapa(0x409, LCMAP_UPPERCASE, "abc", -1, ob, 8, CP_ACP, 0) == 4 && !strcmp(ob, "ABC"));
             CHECK(mapw(0x409, LCMAP_LOWERCASE, L"ABC", -1, ow, 8, 0, 0) == 4 && !wcscmp(ow, L"abc"));
@@ -2686,7 +2687,7 @@ static void test_crt_wrappers(void)
                 }
             }
         }
-        (void)gst; (void)ty_unused;
+        (void)gst;
     }
     /* outside a catch: no current exception */
     int bad = -1; CHECK(gpei(&bad) == NULL && bad == 0);

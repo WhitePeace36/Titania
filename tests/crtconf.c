@@ -38,7 +38,7 @@ static void test_exports(void)
     /* a DLL's own table before its group host's (bug: msvcp140_codecvt_ids got msvcp140's codecvt id, depending on the
      * order the export tables registered in): ucrtbase and msvcrt.dll both export _snprintf, each its own */
     {
-        HMODULE u = LoadLibraryA("ucrtbase.dll"), c = GetModuleHandleA("msvcrt.dll");
+        HMODULE u = LoadLibraryA("ucrtbase.dll"), c = msvcrt();
         void *a = u ? (void *)GetProcAddress(u, "_snprintf") : NULL, *b = c ? (void *)GetProcAddress(c, "_snprintf") : NULL;
         CHECK(a && b && a != b);
     }
@@ -52,7 +52,7 @@ static void test_exports(void)
     {
         struct { const void *vt; char *name; char mangled[16]; } ti = { NULL, NULL, ".?AVFoo@@" };
         struct { void *next; } list = { NULL };
-        HMODULE vc = GetModuleHandleA("msvcrt.dll");   /* vcruntime's code, in the msvcrt group */
+        HMODULE vc = msvcrt();   /* vcruntime's code, in the msvcrt group */
         const char *(__cdecl *name_fn)(void *, void *) = (const char *(__cdecl *)(void *, void *))GetProcAddress(vc, "__std_type_info_name");
         void (__cdecl *destroy)(void *) = (void (__cdecl *)(void *))GetProcAddress(vc, "__std_type_info_destroy_list");
         void (*dtor)(void *) = (void (*)(void *))crt("??1type_info@@UEAA@XZ");

@@ -83,6 +83,70 @@ static int u8_access(const char *p, int m)
 }
 static CDECL int tt__waccess(const WCHAR *p, int m) { if (!p) return crt_null(); char *a = tt_w2u(p, -1); int r = u8_access(a, m); free(a); return r; }
 static CDECL int tt__access(const char *p, int m) { return u8_access(tt::AU(p), m); }   /* ANSI, converted once */
+static CDECL int tt__access_s(const char *p, int m)
+{
+    if (!p || (m & ~6) != 0) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    return tt__access(p, m) == 0 ? 0 : errno;
+}
+static CDECL int tt__waccess_s(const WCHAR *p, int m)
+{
+    if (!p || (m & ~6) != 0) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    return tt__waccess(p, m) == 0 ? 0 : errno;
+}
+static CDECL int tt__chdrive(int drive)
+{
+    if (drive < 1 || drive > 26) { tt_crt_invalid_parameter(); errno = EACCES; return -1; }
+    WCHAR buf[4] = { (WCHAR)('A' + drive - 1), ':', '\\', 0 };
+    typedef BOOL (WINAPI *scd_t)(const WCHAR *);
+    static scd_t scd = (scd_t)tt_builtin_lookup("kernel32", "SetCurrentDirectoryW");
+    if (!scd || !scd(buf)) { errno = EACCES; return -1; }
+    return 0;
+}
+static CDECL char *tt__getdcwd(int drive, char *buf, int size)
+{
+    if (drive < 0 || drive > 26) { tt_crt_invalid_parameter(); errno = EACCES; return NULL; }
+    typedef WCHAR *(CDECL *wgetdcwd_t)(int, WCHAR *, int);
+    static wgetdcwd_t wg = (wgetdcwd_t)tt_builtin_lookup("msvcrt", "_wgetdcwd");
+    WCHAR *w = wg ? wg(drive, NULL, 0) : NULL;
+    if (!w) return NULL;
+    int need = tt_utf16_to_acp(w, -1, NULL, 0);
+    if (need <= 0) { free(w); errno = ENOENT; return NULL; }
+    if (!buf) {
+        int cap = size > need ? size : need;
+        buf = (char *)tt_heap_alloc((size_t)cap, false);
+        if (!buf) { free(w); errno = ENOMEM; return NULL; }
+        size = cap;
+    } else if (size < need) {
+        free(w);
+        errno = ERANGE;
+        return NULL;
+    }
+    tt_utf16_to_acp(w, -1, buf, size);
+    free(w);
+    return buf;
+}
+struct ms_diskfree_t { unsigned total_clusters, avail_clusters, sectors_per_cluster, bytes_per_sector; };
+static CDECL unsigned tt__getdiskfree(unsigned disk, ms_diskfree_t *d)
+{
+    if (!d) { tt_crt_invalid_parameter(); errno = EINVAL; return 87 /* ERROR_INVALID_PARAMETER */; }
+    if (disk > 26) return 87 /* ERROR_INVALID_PARAMETER */;
+    WCHAR root[4] = { (WCHAR)('@' + disk), ':', '\\', 0 };
+    DWORD spc = 0, bps = 0, free_c = 0, total_c = 0;
+    typedef BOOL (WINAPI *gdfs_t)(const WCHAR *, DWORD *, DWORD *, DWORD *, DWORD *);
+    typedef DWORD (WINAPI *gle_t)(void);
+    static gdfs_t gdfs = (gdfs_t)tt_builtin_lookup("kernel32", "GetDiskFreeSpaceW");
+    static gle_t gle = (gle_t)tt_builtin_lookup("kernel32", "GetLastError");
+    if (gdfs && gdfs(disk ? root : NULL, &spc, &bps, &free_c, &total_c)) {
+        d->sectors_per_cluster = spc;
+        d->bytes_per_sector = bps;
+        d->avail_clusters = free_c;
+        d->total_clusters = total_c;
+        return 0;
+    }
+    DWORD err = gle ? gle() : 15 /* ERROR_INVALID_DRIVE */;
+    crt_dosmaperr(err);
+    return err;
+}
 /* the narrow forms: paths in the ANSI code page */
 template <class F> static int crt_acp1(const char *p, F f) { if (!p) return crt_null(); WCHAR *w = tt_acp2w(p, -1); int r = f(w); free(w); return r; }
 static CDECL int tt__rmdir(const char *p) { return crt_acp1(p, [](const WCHAR *w) { return tt__wrmdir(w); }); }
@@ -270,22 +334,23 @@ static CDECL intptr_t tt__spawnve(int m, const char *p, const char *const *a, co
 static CDECL intptr_t tt__spawnvp(int m, const char *p, const char *const *a) { return spawn_a(m, p, a, NULL, true); }
 static CDECL intptr_t tt__spawnvpe(int m, const char *p, const char *const *a, const char *const *e) { return spawn_a(m, p, a, e, true); }
 /* the l variants: argument lists ending with NULL (and the environment after it for le/lpe) */
-static CDECL intptr_t tt__spawnl(int m, const char *p, const char *a0, ...)
-{
-    const char *args[256]; int n = 0; args[n++] = a0;
-    tt_va_list ap; tt_va_start(ap, a0);
-    while (n < 255 && (args[n] = __builtin_va_arg(ap, const char *))) n++;
-    tt_va_end(ap); args[n] = NULL;
-    return spawn_a(m, p, args, NULL, false);
-}
-static CDECL intptr_t tt__spawnlp(int m, const char *p, const char *a0, ...)
-{
-    const char *args[256]; int n = 0; args[n++] = a0;
-    tt_va_list ap; tt_va_start(ap, a0);
-    while (n < 255 && (args[n] = __builtin_va_arg(ap, const char *))) n++;
-    tt_va_end(ap); args[n] = NULL;
-    return spawn_a(m, p, args, NULL, true);
-}
+#define SPAWN_L(name, C, fn, search, env)                                                              \
+    static CDECL intptr_t name(int m, const C *p, const C *a0, ...)                                    \
+    {                                                                                                  \
+        const C *args[256]; int n = 0; args[n++] = a0;                                                 \
+        tt_va_list ap; tt_va_start(ap, a0);                                                            \
+        bool many = false;                                                                             \
+        if (a0) for (const C *x; (x = __builtin_va_arg(ap, const C *)); ) { if (n < 255) args[n++] = x; else many = true; } \
+        args[n] = NULL;                                                                                \
+        const C *const *e = env ? __builtin_va_arg(ap, const C *const *) : NULL;                       \
+        tt_va_end(ap);                                                                                 \
+        if (many) { errno = E2BIG; return -1; }                                                        \
+        return fn(m, p, args, e, search);                                                              \
+    }
+SPAWN_L(tt__spawnl, char, spawn_a, false, false) SPAWN_L(tt__spawnle, char, spawn_a, false, true)
+SPAWN_L(tt__spawnlp, char, spawn_a, true, false) SPAWN_L(tt__spawnlpe, char, spawn_a, true, true)
+SPAWN_L(tt__wspawnl, WCHAR, spawn_w, false, false) SPAWN_L(tt__wspawnle, WCHAR, spawn_w, false, true)
+SPAWN_L(tt__wspawnlp, WCHAR, spawn_w, true, false) SPAWN_L(tt__wspawnlpe, WCHAR, spawn_w, true, true)
 static CDECL intptr_t tt__cwait(int *status, intptr_t h, int action)
 {
     (void)action;
@@ -529,9 +594,9 @@ static CDECL int tt__fstat32i64(int fd, ms_stati64 *m)
 }
 
 TT_EXPORTS("msvcrt", crt_file, TT_X(_fstat32i64), { "_fstati64", TT_64 ? (void *)tt__fstat64 : (void *)tt__fstat32i64 }, TT_X(remove), TT_X(_wremove),
-    { "_unlink", (void *)tt_remove }, { "_wunlink", (void *)tt__wremove }, TT_X(rename), TT_X(_wrename), TT_X(_access), TT_X(_waccess), TT_X(_mkdir), TT_X(_wmkdir), TT_X(_rmdir), TT_X(_wrmdir), TT_X(_chdir),
-    TT_X(_getcwd), TT_X(_stat64), TT_X(_wstat64), TT_X(_fstat64), TT_X(_set_abort_behavior), TT_X(_wspawnv), TT_X(_wspawnve), TT_X(_wspawnvp),
-    TT_X(_wspawnvpe), TT_X(_spawnv), TT_X(_spawnve), TT_X(_spawnvp), TT_X(_spawnvpe), TT_X(_spawnl), TT_X(_spawnlp), TT_X(_cwait), TT_X(_wsystem),
+    { "_unlink", (void *)tt_remove }, { "_wunlink", (void *)tt__wremove }, TT_X(rename), TT_X(_wrename), TT_X(_access), TT_X(_waccess), TT_X(_access_s), TT_X(_waccess_s), TT_X(_mkdir), TT_X(_wmkdir), TT_X(_rmdir), TT_X(_wrmdir), TT_X(_chdir), TT_X(_chdrive),
+    TT_X(_getcwd), TT_X(_getdcwd), TT_X(_getdiskfree), TT_X(_stat64), TT_X(_wstat64), TT_X(_fstat64), TT_X(_set_abort_behavior), TT_X(_wspawnv), TT_X(_wspawnve), TT_X(_wspawnvp),
+    TT_X(_wspawnvpe), TT_X(_spawnv), TT_X(_spawnve), TT_X(_spawnvp), TT_X(_spawnvpe), TT_X(_spawnl), TT_X(_spawnle), TT_X(_spawnlp), TT_X(_spawnlpe), TT_X(_wspawnl), TT_X(_wspawnle), TT_X(_wspawnlp), TT_X(_wspawnlpe), TT_X(_cwait), TT_X(_wsystem),
     TT_X(_popen), TT_X(_wpopen), TT_X(_pclose), TT_X(_execv), TT_X(_execve), TT_X(_execvp), TT_X(_execvpe), TT_X(_wexecv), TT_X(_wexecve),
     TT_X(_wexecvp), TT_X(_wexecvpe), TT_X(_execl), TT_X(_execle), TT_X(_execlp), TT_X(_execlpe), TT_X(_wexecl), TT_X(_wexecle), TT_X(_wexeclp),
     TT_X(_wexeclpe), TT_X(_chmod), TT_X(_wchmod), TT_X(system))

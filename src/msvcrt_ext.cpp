@@ -1,0 +1,462 @@
+/*
+ * Additional msvcrt / UCRT exports:
+ *   - Floating-point string conversion: _ecvt, _ecvt_s, _fcvt, _fcvt_s, _gcvt, _gcvt_s, $I10_OUTPUT
+ *   - Dynamic loading helpers: _loaddll, _unloaddll, _getdllprocaddr
+ *   - Heap diagnostics: _heapwalk, _heapadd, _heapset, _get_sbh_threshold, _set_sbh_threshold
+ */
+#include "msvcrt_internal.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <limits.h>
+
+namespace {
+
+template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+
+/* ------------------------------------------------------------------ _ecvt / _fcvt / _gcvt */
+
+constexpr size_t EFCVT_TLS_CAP = 1024;
+
+int ecvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, int *sign)
+{
+    if (!buf || !decpt || !sign) {
+        tt_crt_invalid_parameter();
+        errno = EINVAL;
+        return EINVAL;
+    }
+    if (bufsz < 2) {
+        if (bufsz) buf[0] = 0;
+        tt_crt_invalid_parameter();
+        errno = ERANGE;
+        return ERANGE;
+    }
+    /* Windows _ecvt_s requires ndigits < (int)bufsz (and leaves room for NUL); cap precision safely */
+    int want = ndigits < 0 ? 0 : ndigits;
+    if ((size_t)want >= bufsz) {
+        buf[0] = 0;
+        tt_crt_invalid_parameter();
+        errno = ERANGE;
+        return ERANGE;
+    }
+    *sign = signbit(number) ? 1 : 0;
+    if (isnan(number)) {
+        const char *s = "1#QNAN";
+        size_t l = strlen(s);
+        if (l >= bufsz) { buf[0] = 0; errno = ERANGE; return ERANGE; }
+        memcpy(buf, s, l + 1);
+        *decpt = 1;
+        return 0;
+    }
+    if (isinf(number)) {
+        const char *s = "1#INF";
+        size_t l = strlen(s);
+        if (l >= bufsz) { buf[0] = 0; errno = ERANGE; return ERANGE; }
+        memcpy(buf, s, l + 1);
+        *decpt = 1;
+        return 0;
+    }
+    double mag = fabs(number);
+    int prec = want < 1 ? 1 : want;
+    /* limit internal snprintf precision to avoid absurd allocations while preserving exact requested digits */
+    int fmt_prec = prec > 350 ? 350 : prec;
+    std::string tmp((size_t)fmt_prec + 32, '\0');
+    int len = snprintf(tmp.data(), tmp.size(), "%.*e", fmt_prec - 1, mag);
+    if (len < 0) { buf[0] = 0; errno = EINVAL; return EINVAL; }
+    tmp.resize((size_t)len);
+
+    size_t epos = tmp.find('e');
+    if (epos == std::string::npos) epos = tmp.find('E');
+    int exp_val = (epos != std::string::npos) ? atoi(tmp.c_str() + epos + 1) : 0;
+
+    std::string digits;
+    digits.reserve((size_t)want + 1);
+    for (size_t i = 0; i < (epos == std::string::npos ? tmp.size() : epos); i++) {
+        if (tmp[i] >= '0' && tmp[i] <= '9') digits.push_back(tmp[i]);
+    }
+    while ((int)digits.size() < want) digits.push_back('0');
+
+    if (mag == 0.0) {
+        *decpt = 0;
+        if (want == 0) {
+            buf[0] = 0;
+            return 0;
+        }
+        memset(buf, '0', (size_t)want);
+        buf[want] = 0;
+        return 0;
+    }
+    *decpt = exp_val + 1;
+    if (want == 0) {
+        if (!digits.empty() && digits[0] >= '5') (*decpt)++;
+        buf[0] = 0;
+        return 0;
+    }
+    memcpy(buf, digits.data(), (size_t)want);
+    buf[want] = 0;
+    return 0;
+}
+
+int fcvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, int *sign, bool secure)
+{
+    if (!buf || !decpt || !sign || bufsz == 0) {
+        if (buf && bufsz) buf[0] = 0;
+        tt_crt_invalid_parameter();
+        errno = EINVAL;
+        return EINVAL;
+    }
+    *sign = signbit(number) ? 1 : 0;
+    if (isnan(number) || isinf(number)) {
+        const char *s = isnan(number) ? "1#QNAN" : "1#INF";
+        size_t l = strlen(s);
+        if (l >= bufsz) { buf[0] = 0; errno = ERANGE; return ERANGE; }
+        memcpy(buf, s, l + 1);
+        *decpt = 1;
+        return 0;
+    }
+    double mag = fabs(number);
+    int frac = ndigits < 0 ? 0 : ndigits;
+    if (frac > 350) frac = 350;
+    int need = snprintf(nullptr, 0, "%.*f", frac, mag);
+    if (need < 0) { buf[0] = 0; errno = EINVAL; return EINVAL; }
+    std::string tmp((size_t)need + 1, '\0');
+    snprintf(tmp.data(), tmp.size(), "%.*f", frac, mag);
+    tmp.resize((size_t)need);
+
+    size_t dot = tmp.find('.');
+    std::string int_part = (dot == std::string::npos) ? tmp : tmp.substr(0, dot);
+    std::string frac_part = (dot == std::string::npos) ? std::string() : tmp.substr(dot + 1);
+
+    if (ndigits < 0) {
+        /* round at -ndigits digits left of the decimal point */
+        int cut = -ndigits;
+        if (cut >= (int)int_part.size()) {
+            /* check rounding of top digit when cut == size */
+            bool round_up = (cut == (int)int_part.size() && !int_part.empty() && int_part[0] >= '5');
+            if (round_up) {
+                *decpt = cut + 1;
+                buf[0] = 0;
+            } else {
+                *decpt = 0;
+                buf[0] = 0;
+            }
+            return 0;
+        }
+        size_t keep = int_part.size() - (size_t)cut;
+        bool round_up = int_part[keep] >= '5';
+        std::string kept = int_part.substr(0, keep);
+        int dp = (int)int_part.size();
+        if (round_up) {
+            int carry = 1;
+            for (size_t i = kept.size(); i-- > 0 && carry;) {
+                int d = (kept[i] - '0') + carry;
+                kept[i] = (char)('0' + (d % 10));
+                carry = d / 10;
+            }
+            if (carry) { kept.insert(kept.begin(), '1'); dp++; }
+        }
+        if (kept.size() >= bufsz) {
+            buf[0] = 0;
+            tt_crt_invalid_parameter();
+            errno = ERANGE;
+            return ERANGE;
+        }
+        memcpy(buf, kept.data(), kept.size() + 1);
+        *decpt = dp;
+        return 0;
+    }
+
+    /* Strip leading zeros in integer part */
+    size_t nz = 0;
+    while (nz < int_part.size() && int_part[nz] == '0') nz++;
+    std::string out;
+    int dp = 0;
+    if (nz < int_part.size()) {
+        std::string sig_int = int_part.substr(nz);
+        dp = (int)sig_int.size();
+        out = sig_int + frac_part;
+    } else {
+        /* magnitude < 1.0 */
+        size_t fnz = 0;
+        while (fnz < frac_part.size() && frac_part[fnz] == '0') fnz++;
+        if (fnz < frac_part.size()) {
+            dp = -(int)fnz;
+            out = frac_part.substr(fnz);
+        } else {
+            dp = 0;
+            out = frac_part; /* all zeros (e.g. 0.000) */
+        }
+    }
+    if (out.size() >= bufsz) {
+        if (secure) {
+            buf[0] = 0;
+            tt_crt_invalid_parameter();
+            errno = ERANGE;
+            return ERANGE;
+        }
+        memcpy(buf, out.data(), bufsz - 1);
+        buf[bufsz - 1] = 0;
+        *decpt = dp;
+        return 0;
+    }
+    memcpy(buf, out.data(), out.size() + 1);
+    *decpt = dp;
+    return 0;
+}
+
+} // namespace
+
+static CDECL int tt__ecvt_s(char *buf, size_t size, double number, int ndigits, int *decpt, int *sign)
+{
+    return ecvt_impl(buf, size, number, ndigits, decpt, sign);
+}
+static CDECL char *tt__ecvt(double number, int ndigits, int *decpt, int *sign)
+{
+    static __thread char tls_buf[EFCVT_TLS_CAP];
+    if (!decpt || !sign) { tt_crt_invalid_parameter(); errno = EINVAL; return nullptr; }
+    int clamped = ndigits;
+    if (clamped > (int)EFCVT_TLS_CAP - 2) clamped = (int)EFCVT_TLS_CAP - 2;
+    if (ecvt_impl(tls_buf, sizeof tls_buf, number, clamped, decpt, sign) != 0) return nullptr;
+    return tls_buf;
+}
+static CDECL int tt__fcvt_s(char *buf, size_t size, double number, int ndigits, int *decpt, int *sign)
+{
+    return fcvt_impl(buf, size, number, ndigits, decpt, sign, true);
+}
+static CDECL char *tt__fcvt(double number, int ndigits, int *decpt, int *sign)
+{
+    static __thread char tls_buf[EFCVT_TLS_CAP];
+    if (!decpt || !sign) { tt_crt_invalid_parameter(); errno = EINVAL; return nullptr; }
+    if (fcvt_impl(tls_buf, sizeof tls_buf, number, ndigits, decpt, sign, false) != 0) return nullptr;
+    return tls_buf;
+}
+static CDECL int tt__gcvt_s(char *buf, size_t size, double number, int digits)
+{
+    if (!buf || size == 0) {
+        tt_crt_invalid_parameter();
+        errno = EINVAL;
+        return EINVAL;
+    }
+    if (digits < 0 || (size_t)digits >= size) {
+        buf[0] = 0;
+        tt_crt_invalid_parameter();
+        errno = ERANGE;
+        return ERANGE;
+    }
+    int fmt_digits = digits > 350 ? 350 : digits;
+    int len = snprintf(nullptr, 0, "%.*g", fmt_digits, number);
+    if (len < 0 || (size_t)len >= size) {
+        buf[0] = 0;
+        tt_crt_invalid_parameter();
+        errno = ERANGE;
+        return ERANGE;
+    }
+    snprintf(buf, size, "%.*g", fmt_digits, number);
+    /* apply locale decimal point if non-'.' */
+    const char *dp = crt_decimal_point(nullptr);
+    if (dp && dp[0] && dp[0] != '.') {
+        for (char *p = buf; *p; p++) if (*p == '.') { *p = dp[0]; break; }
+    }
+    return 0;
+}
+static CDECL char *tt__gcvt(double number, int digits, char *buf)
+{
+    if (!buf) { tt_crt_invalid_parameter(); errno = EINVAL; return nullptr; }
+    if (digits < 0) digits = 0;
+    if (digits > 350) digits = 350;
+    sprintf(buf, "%.*g", digits, number);
+    const char *dp = crt_decimal_point(nullptr);
+    if (dp && dp[0] && dp[0] != '.') {
+        for (char *p = buf; *p; p++) if (*p == '.') { *p = dp[0]; break; }
+    }
+    return buf;
+}
+
+/* ------------------------------------------------------------------ $I10_OUTPUT */
+struct ms_ldouble { unsigned char ld[10]; };
+static_assert(sizeof(ms_ldouble) == 10);
+struct ms_i10_output_data {
+    short pos;
+    char sign;
+    BYTE len;
+    char str[22]; /* up to 21 digits + NUL */
+};
+static_assert(sizeof(ms_i10_output_data) == 26);
+
+static CDECL int tt_I10_OUTPUT(ms_ldouble ld80, int prec, int flag, ms_i10_output_data *data)
+{
+    if (!data) { tt_crt_invalid_parameter(); errno = EINVAL; return 0; }
+    uint64_t mant = 0;
+    uint16_t exp = 0;
+    memcpy(&mant, ld80.ld, 8);
+    memcpy(&exp, ld80.ld + 8, 2);
+
+    if ((exp & 0x7fffu) == 0x7fffu) {
+        if (mant == 0x8000000000000000ull) strcpy(data->str, "1#INF");
+        else strcpy(data->str, (mant & 0x4000000000000000ull) ? "1#QNAN" : "1#SNAN");
+        data->pos = 1;
+        data->sign = (exp & 0x8000u) ? '-' : ' ';
+        data->len = (BYTE)strlen(data->str);
+        return 0;
+    }
+
+    long double ld = 0.0L;
+    memcpy(&ld, ld80.ld, 10);
+    if (exp & 0x8000u) {
+        data->sign = '-';
+        ld = -ld;
+    } else {
+        data->sign = ' ';
+    }
+
+    int64_t p64 = prec;
+    if (flag & 1) {
+        int e = (ld > 0.0L) ? (1 + (int)floorl(log10l(ld))) : 0;
+        p64 += e;
+        if (e < 0) p64--;
+    }
+    p64--;
+    if (p64 + 1 > 21) prec = 20;
+    else if (p64 < 0) {
+        ld = 0.0L;
+        prec = 0;
+    } else {
+        prec = (int)p64;
+    }
+
+    char buf[64];
+    int n = snprintf(buf, sizeof buf, "%.*Le", prec, ld);
+    if (n <= 0) {
+        data->pos = 0;
+        data->len = 1;
+        strcpy(data->str, "0");
+        return 1;
+    }
+    char *ep = strchr(buf, 'e');
+    if (!ep) ep = strchr(buf, 'E');
+    int e_val = ep ? atoi(ep + 1) : 0;
+
+    char digits[24];
+    int dlen = 0;
+    for (char *p = buf; p < (ep ? ep : buf + n) && dlen < 21; p++) {
+        if (*p >= '0' && *p <= '9') digits[dlen++] = *p;
+    }
+    while (dlen > 1 && digits[dlen - 1] == '0') dlen--;
+    digits[dlen] = 0;
+
+    data->pos = (short)(digits[0] != '0' ? (e_val + 1) : 0);
+    data->len = (BYTE)dlen;
+    memcpy(data->str, digits, (size_t)dlen + 1);
+    return 1;
+}
+
+/* ------------------------------------------------------------------ _loaddll / _unloaddll / _getdllprocaddr */
+static CDECL intptr_t tt__loaddll(const char *name)
+{
+    if (!name) return 0;
+    WCHAR *w = tt_acp2w(name, -1);
+    if (!w) return 0;
+    HMODULE h = k32<HMODULE (WINAPI *)(const WCHAR *)>("LoadLibraryW")(w);
+    free(w);
+    return (intptr_t)h;
+}
+static CDECL int tt__unloaddll(intptr_t dll)
+{
+    if (k32<BOOL (WINAPI *)(HMODULE)>("FreeLibrary")((HMODULE)dll)) return 0;
+    DWORD err = k32<DWORD (WINAPI *)(void)>("GetLastError")();
+    crt_dosmaperr(err);
+    return (int)err;
+}
+static CDECL void *tt__getdllprocaddr(intptr_t dll, const char *name, int ordinal)
+{
+    auto gpa = k32<void *(WINAPI *)(HMODULE, const char *)>("GetProcAddress");
+    if (name) {
+        if (ordinal != -1) return nullptr;
+        return gpa((HMODULE)dll, name);
+    }
+    if ((ordinal & ~0xFFFF) != 0) return nullptr;
+    return gpa((HMODULE)dll, (const char *)(uintptr_t)(unsigned short)ordinal);
+}
+
+/* ------------------------------------------------------------------ heap diagnostics */
+struct ms_heapinfo { int *_pentry; size_t _size; int _useflag; };
+struct win_phe {
+    void *lpData;
+    DWORD cbData;
+    BYTE cbOverhead;
+    BYTE iRegionIndex;
+    WORD wFlags;
+    union {
+        struct { HANDLE hMem; DWORD dwReserved[3]; } Block;
+        struct { DWORD dwCommittedSize, dwUnCommittedSize; void *lpFirstBlock, *lpLastBlock; } Region;
+    };
+};
+
+static CDECL int tt__heapwalk(ms_heapinfo *next)
+{
+    if (!next) { tt_crt_invalid_parameter(); errno = EINVAL; return -1 /* _HEAPBADBEGIN */; }
+    HANDLE heap = k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")();
+    auto hv = k32<BOOL (WINAPI *)(HANDLE, DWORD, const void *)>("HeapValidate");
+    auto hw = k32<BOOL (WINAPI *)(HANDLE, win_phe *)>("HeapWalk");
+    auto gle = k32<DWORD (WINAPI *)(void)>("GetLastError");
+
+    win_phe phe = {};
+    phe.lpData = next->_pentry;
+    phe.cbData = (DWORD)next->_size;
+    phe.wFlags = (next->_useflag == 1 /* _USEDENTRY */) ? 0x0004 /* PROCESS_HEAP_ENTRY_BUSY */ : 0;
+
+    if (phe.lpData && (phe.wFlags & 0x0004) && hv && !hv(heap, 0, phe.lpData)) {
+        crt_dosmaperr(gle ? gle() : 87);
+        return -4 /* _HEAPBADNODE */;
+    }
+    for (;;) {
+        if (!hw || !hw(heap, &phe)) {
+            DWORD err = gle ? gle() : 259;
+            if (err == 259 /* ERROR_NO_MORE_ITEMS */) return -5 /* _HEAPEND */;
+            crt_dosmaperr(err);
+            return -4 /* _HEAPBADNODE */;
+        }
+        if (phe.wFlags & (0x0001 /* REGION */ | 0x0002 /* UNCOMMITTED */)) continue;
+        next->_pentry = (int *)phe.lpData;
+        next->_size = phe.cbData;
+        next->_useflag = (phe.wFlags & 0x0004) ? 1 /* _USEDENTRY */ : 0 /* _FREEENTRY */;
+        return -2 /* _HEAPOK */;
+    }
+}
+static CDECL int tt__heapset(unsigned value)
+{
+    ms_heapinfo hi = {};
+    int r;
+    while ((r = tt__heapwalk(&hi)) == -2 /* _HEAPOK */) {
+        if (hi._useflag == 0 /* _FREEENTRY */ && hi._pentry && hi._size)
+            memset(hi._pentry, (int)value, hi._size);
+    }
+    return r == -5 /* _HEAPEND */ ? -2 /* _HEAPOK */ : r;
+}
+static CDECL int tt__heapadd(void *mem, size_t size)
+{
+    (void)mem; (void)size;
+    errno = 40 /* ENOSYS */;
+    return -1;
+}
+static size_t crt_sbh_threshold;
+static CDECL size_t tt__get_sbh_threshold(void) { return __atomic_load_n(&crt_sbh_threshold, __ATOMIC_ACQUIRE); }
+static CDECL int tt__set_sbh_threshold(size_t threshold)
+{
+#ifdef __x86_64__
+    (void)threshold;
+    return 0;
+#else
+    if (threshold > 1016) return 0;
+    size_t aligned = (threshold + 0xfu) & ~(size_t)0xfu;
+    __atomic_store_n(&crt_sbh_threshold, aligned, __ATOMIC_RELEASE);
+    return 1;
+#endif
+}
+
+TT_EXPORTS("msvcrt", msvcrt_ext,
+    TT_X(_ecvt), TT_X(_ecvt_s), TT_X(_fcvt), TT_X(_fcvt_s), TT_X(_gcvt), TT_X(_gcvt_s),
+    { "$I10_OUTPUT", (void *)tt_I10_OUTPUT },
+    TT_X(_loaddll), TT_X(_unloaddll), TT_X(_getdllprocaddr),
+    TT_X(_heapwalk), TT_X(_heapset), TT_X(_heapadd), TT_X(_get_sbh_threshold), TT_X(_set_sbh_threshold))

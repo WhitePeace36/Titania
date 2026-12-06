@@ -375,10 +375,44 @@ static CDECL double tt__except1(DWORD fpe, int op, double arg, double res, DWORD
     }
     return res;
 }
+struct fpieee_exc_rec { DWORD ExceptionCode, ExceptionFlags; void *ExceptionRecord, *ExceptionAddress; DWORD NumberParameters; ULONG_PTR ExceptionInformation[15]; };
+struct fpieee_exc_ptrs { fpieee_exc_rec *ExceptionRecord; void *ContextRecord; };
+typedef int (CDECL *fpieee_handler_t)(fpieee_record *);
+static CDECL int tt__fpieee_flt(ULONG code, fpieee_exc_ptrs *ep, fpieee_handler_t handler)
+{
+    unsigned bit = 0;
+    switch (code) {
+    case 0xC000008Eu: bit = 0x08; break; /* STATUS_FLOAT_DIVIDE_BY_ZERO */
+    case 0xC000008Fu: bit = 0x01; break; /* STATUS_FLOAT_INEXACT_RESULT */
+    case 0xC0000090u: bit = 0x10; break; /* STATUS_FLOAT_INVALID_OPERATION */
+    case 0xC0000091u: bit = 0x04; break; /* STATUS_FLOAT_OVERFLOW */
+    case 0xC0000093u: bit = 0x02; break; /* STATUS_FLOAT_UNDERFLOW */
+    default: return 0; /* EXCEPTION_CONTINUE_SEARCH */
+    }
+    if (!ep || !ep->ExceptionRecord || !handler) return 0;
+    if (ep->ExceptionRecord->NumberParameters >= 1 && ep->ExceptionRecord->ExceptionInformation[0]) {
+        return handler((fpieee_record *)ep->ExceptionRecord->ExceptionInformation[0]);
+    }
+    fpieee_record rec = {};
+    unsigned cw = tt__control87(0, 0);
+    unsigned sw = tt__statusfp();
+    unsigned rc = (cw & MCW_RC) >> 8;
+    unsigned rc_ieee = rc == 1 ? 1u : rc == 2 ? 2u : rc == 3 ? 3u : 0u;
+    unsigned enable = (~(cw & 0x1fu)) & 0x1fu;
+    unsigned status = ((sw & SW_INEXACT) ? 0x01u : 0) | ((sw & SW_UNDERFLOW) ? 0x02u : 0) |
+                      ((sw & SW_OVERFLOW) ? 0x04u : 0) | ((sw & SW_ZERODIVIDE) ? 0x08u : 0) |
+                      ((sw & SW_INVALID) ? 0x10u : 0);
+    rec.header = rc_ieee;
+    rec.enable = enable;
+    rec.status = status | bit;
+    rec.cause = bit;
+    return handler(&rec);
+}
 TT_EXPORTS("ucrtbase", ucrt_fenv, TT_X(_except1))
 
 TT_EXPORTS("msvcrt", crt_fenv,
     TT_X(_control87), TT_X(_controlfp), TT_X(_set_controlfp), TT_X(_controlfp_s), TT_X(_statusfp), TT_X(_clearfp), TT_X(_fpreset),
+    TT_X(_fpieee_flt),
     TT_X(fegetround), TT_X(fesetround), TT_X(fegetenv), TT_X(fesetenv), TT_X(fetestexcept), TT_X(feclearexcept), TT_X(fegetexceptflag),
     TT_X(fesetexceptflag), TT_X(feraiseexcept), TT_X(feholdexcept), TT_X(feupdateenv)
 #ifndef __x86_64__

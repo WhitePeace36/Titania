@@ -8,6 +8,7 @@
  * locales do not carry one).
  */
 #include "titania.h"
+#include "crt_locale.h"
 #include <errno.h>
 #include <string.h>
 #include <stdlib.h>
@@ -119,9 +120,14 @@ static CDECL int tt__ismbblead_l(unsigned c, void *) { return tt__ismbblead(c); 
 static CDECL int tt__ismbbtrail_l(unsigned c, void *) { return tt__ismbbtrail(c); }
 static CDECL int tt__ismbbkana(unsigned c) { return mb_cp == 932 && (ctype(c) & (M_MS | M_MP)) ? 1 : 0; }
 static CDECL int tt__ismbbkana_l(unsigned c, void *) { return tt__ismbbkana(c); }
-/* isleadbyte follows the locale (LC_CTYPE), whose page Titania keeps single-byte */
-static CDECL int tt_isleadbyte(int c) { (void)c; return 0; }
-static CDECL int tt__isleadbyte_l(int c, void *) { (void)c; return 0; }
+/* isleadbyte follows the locale's LC_CTYPE code page (DBCS lead byte -> _LEADBYTE = 0x8000) */
+static CDECL int tt__isleadbyte_l(int c, void *loc)
+{
+    if (c < 0 || c > 255) return 0;
+    unsigned cp = crt_ctype_cp(loc);
+    return tt_crt_cp_lead(cp, (unsigned char)c) ? 0x8000 : 0;
+}
+static CDECL int tt_isleadbyte(int c) { return tt__isleadbyte_l(c, nullptr); }
 /* _ismbslead/_ismbstrail: is *cur a lead (trail) byte, scanning from str */
 static CDECL int tt__ismbslead(const unsigned char *str, const unsigned char *cur)
 {
@@ -526,6 +532,47 @@ static CDECL unsigned char *tt__mbsnbcpy(unsigned char *d, const unsigned char *
 }
 static CDECL unsigned char *tt__mbsncpy_l(unsigned char *d, const unsigned char *s, size_t n, void *) { return tt__mbsncpy(d, s, n); }
 static CDECL unsigned char *tt__mbsnbcpy_l(unsigned char *d, const unsigned char *s, size_t n, void *) { return tt__mbsnbcpy(d, s, n); }
+/* _mbsncpy_s / _mbsncpy_s_l: copies at most n multibyte characters into d[maxsize], with _TRUNCATE support */
+static int mbsncpy_s_impl(unsigned char *d, size_t maxsize, const unsigned char *s, size_t n, void *loc)
+{
+    if (!d && !maxsize && !n) return 0;
+    if (!d || !maxsize) { fail_null(EINVAL_); return EINVAL_; }
+    if (!s) { *d = 0; fail_null(EINVAL_); return EINVAL_; }
+    if (!n) { *d = 0; return 0; }
+    bool trunc = (n == (size_t)-1);
+    unsigned cp = loc ? crt_ctype_cp(loc) : (unsigned)mb_cp;
+    auto is_lead_b = [&](unsigned char ch) { return loc ? tt_crt_cp_lead(cp, ch) : lead(ch); };
+    size_t pos = 0, chars = 0;
+    while (s[pos] && (trunc || chars < n)) {
+        bool lb = is_lead_b(s[pos]);
+        size_t need = lb ? 2 : 1;
+        if (lb && !s[pos + 1]) {
+            /* dangling lead byte at end of string: invalid MBCS -> zero and EILSEQ */
+            *d = 0; errno = EILSEQ_; return EILSEQ_;
+        }
+        if (pos + need >= maxsize) {
+            if (trunc) {
+                d[pos] = 0;
+                return 80 /* STRUNCATE */;
+            }
+            *d = 0; fail_null(ERANGE_); return ERANGE_;
+        }
+        d[pos] = s[pos];
+        if (lb) d[pos + 1] = s[pos + 1];
+        pos += need;
+        chars++;
+    }
+    d[pos] = 0;
+    return 0;
+}
+static CDECL int tt__mbsncpy_s(unsigned char *d, size_t maxsize, const unsigned char *s, size_t n)
+{
+    return mbsncpy_s_impl(d, maxsize, s, n, nullptr);
+}
+static CDECL int tt__mbsncpy_s_l(unsigned char *d, size_t maxsize, const unsigned char *s, size_t n, void *loc)
+{
+    return mbsncpy_s_impl(d, maxsize, s, n, loc);
+}
 /* _mbsnbcpy_s: up to n bytes; no room for the terminator empties d after copying what fits (the
  * bytes after d[0] stay, as in msvcrt.dll); a lead byte the count or the string end cuts is dropped.
  * _TRUNCATE copies what fits and says STRUNCATE when it cut. (bug: ERANGE stopped one byte early and
@@ -785,7 +832,7 @@ TT_EXPORTS("msvcrt", crt_mbcs,
     TT_X(_mbsstr_l), TT_X(_mbscspn), TT_X(_mbsspn), TT_X(_mbsspnp), TT_X(_mbspbrk), TT_X(_mbscspn_l), TT_X(_mbsspn_l), TT_X(_mbsspnp_l),
     TT_X(_mbspbrk_l), TT_X(_mbstok), TT_X(_mbstok_s), TT_X(_mbstok_l), TT_X(_mbstok_s_l), TT_X(_mbscpy), TT_X(_mbscat), TT_X(_mbscpy_s),
     TT_X(_mbscat_s), TT_X(_mbscpy_s_l), TT_X(_mbscat_s_l), TT_X(_mbsdup), TT_X(_mbsncpy), TT_X(_mbsnbcpy), TT_X(_mbsncpy_l),
-    TT_X(_mbsnbcpy_l), TT_X(_mbsnbcpy_s), TT_X(_mbsnbcpy_s_l), TT_X(_mbsncat), TT_X(_mbsnbcat), TT_X(_mbsncat_l), TT_X(_mbsnbcat_l),
+    TT_X(_mbsnbcpy_l), TT_X(_mbsncpy_s), TT_X(_mbsncpy_s_l), TT_X(_mbsnbcpy_s), TT_X(_mbsnbcpy_s_l), TT_X(_mbsncat), TT_X(_mbsnbcat), TT_X(_mbsncat_l), TT_X(_mbsnbcat_l),
     TT_X(_mbsnbcat_s), TT_X(_mbsnbcat_s_l), TT_X(_mbslwr), TT_X(_mbsupr), TT_X(_mbslwr_l), TT_X(_mbsupr_l), TT_X(_mbslwr_s), TT_X(_mbsupr_s),
     TT_X(_mbslwr_s_l), TT_X(_mbsupr_s_l), TT_X(_mbsrev), TT_X(_mbsrev_l), TT_X(_mbsset), TT_X(_mbsnset), TT_X(_mbsnbset), TT_X(_mbsset_l),
     TT_X(_mbsnset_l), TT_X(_mbsnbset_l), TT_X(_ismbcalpha), TT_X(_ismbcalpha_l), TT_X(_ismbcdigit), TT_X(_ismbcdigit_l), TT_X(_ismbcupper),
@@ -796,3 +843,6 @@ TT_EXPORTS("msvcrt", crt_mbcs,
     TT_X(_ismbclegal), TT_X(_ismbclegal_l), TT_X(_mbcjistojms), TT_X(_mbcjmstojis), TT_X(_mbcjistojms_l), TT_X(_mbcjmstojis_l),
     TT_X(_mbctohira), TT_X(_mbctokata), TT_X(_mbctohira_l), TT_X(_mbctokata_l), TT_X(_mbbtombc), TT_X(_mbctombb), TT_X(_mbbtombc_l),
     TT_X(_mbctombb_l))
+
+TT_EXPORTS("ucrtbase", ucrt_mbcs_o,
+    { "_o_mbsnbcmp_l", (void *)tt__mbsnbcmp_l })

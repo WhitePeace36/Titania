@@ -1,5 +1,6 @@
 /* msvcrt_str.cpp: narrow and wide (UTF-16) strings (split from msvcrt.cpp) */
 #include "msvcrt_internal.h"
+#include <limits.h>
 #include <sys/syscall.h>
 
 /* ------------------------------------------------------------------ narrow strings */
@@ -68,6 +69,16 @@ static CDECL int tt_strerror_s(char *b, size_t n, int e) { return strerror_s_(b,
 /* ucrtbase's: also the POSIX supplement's texts (100-140) */
 static CDECL char *ucrt_strerror(int e) { return (char *)crt_strerror(e, true); }
 static CDECL int ucrt_strerror_s(char *b, size_t n, int e) { return strerror_s_(b, n, e, true); }
+static char *crt__strerror_impl(const char *prefix, bool ucrt)
+{
+    static __thread char buf[256];
+    const char *m = crt_strerror(errno, ucrt);
+    if (prefix && *prefix) snprintf(buf, sizeof buf, "%s: %s\n", prefix, m);
+    else snprintf(buf, sizeof buf, "%s\n", m);
+    return buf;
+}
+static CDECL char *tt__strerror(const char *s) { return crt__strerror_impl(s, false); }
+static CDECL char *ucrt__strerror(const char *s) { return crt__strerror_impl(s, true); }
 
 static CDECL int tt_tolower(int c) { return tolower(c); }
 static CDECL int tt_toupper(int c) { return toupper(c); }
@@ -81,10 +92,35 @@ CDECL int tt_crt::tt_isupper(int c) { return isupper(c); }
 CDECL int tt_crt::tt_islower(int c) { return islower(c); }
 CDECL int tt_crt::tt_isxdigit(int c) { return isxdigit(c); }
 static CDECL int tt_ispunct(int c) { return ispunct(c); }
+static CDECL int tt__ispunct_l(int c, void *loc) { (void)loc; return ispunct(c); }
 CDECL int tt_crt::tt_isprint(int c) { return isprint(c); }
 CDECL int tt_crt::tt_isgraph(int c) { return isgraph(c); }
 CDECL int tt_crt::tt_iscntrl(int c) { return iscntrl(c); }
 static CDECL int tt_isblank(int c) { return isblank(c); }
+static CDECL int tt__isblank_l(int c, void *loc) { (void)loc; return isblank(c); }
+static CDECL int tt__iswblank_l(WCHAR c, void *loc) { (void)loc; return c == ' ' || c == '\t'; }
+static CDECL int tt___iswcsym(WCHAR c) { return tt_iswalnum(c) || c == '_'; }
+static CDECL int tt___iswcsymf(WCHAR c) { return iswalpha(c) || c == '_'; }
+static CDECL unsigned short tt_wctrans(const char *prop)
+{
+    if (!prop) return 0;
+    if (!strcmp(prop, "toupper")) return 1;
+    if (!strcmp(prop, "tolower")) return 2;
+    return 0;
+}
+static CDECL WCHAR tt_towctrans(WCHAR c, unsigned short cat)
+{
+    typedef WCHAR (CDECL *wmap_t)(WCHAR);
+    if (cat == 1) {
+        static wmap_t f = (wmap_t)tt_builtin_lookup("msvcrt", "towupper");
+        return f ? f(c) : (WCHAR)towupper(c);
+    }
+    if (cat == 2) {
+        static wmap_t f = (wmap_t)tt_builtin_lookup("msvcrt", "towlower");
+        return f ? f(c) : (WCHAR)towlower(c);
+    }
+    return c;
+}
 static CDECL int tt__isctype(int c, int m) { int r = 0; if (isupper(c)) r |= 1; if (islower(c)) r |= 2; if (isdigit(c)) r |= 4; if (isspace(c)) r |= 8; if (ispunct(c)) r |= 0x10; if (iscntrl(c)) r |= 0x20; if (c == ' ') r |= 0x40; if (isxdigit(c)) r |= 0x80; if (isalpha(c)) r |= 0x100; return r & m; }
 static WORD ctype_tab[257];
 __attribute__((constructor)) static void ctype_init(void) { for (int c = 0; c < 256; c++) ctype_tab[c + 1] = (WORD)tt__isctype(c, 0x1FF); }
@@ -107,6 +143,7 @@ __attribute__((constructor)) static void wctype_init(void)
 WORD *tt_crt::pwctype_ptr = wctype_tab + 1;
 static CDECL WORD **tt___p__pctype(void) { return &ctype_ptr; }
 static CDECL WORD **tt___p__pwctype(void) { return &pwctype_ptr; }
+static CDECL const WORD *tt___pwctype_func(void) { return pwctype_ptr; }
 const WORD *tt_crt_pctype(void) { return ctype_tab + 1; }
 
 /* numbers: LLP64 semantics (long = 32-bit); the parsers are below (wparse_int) */
@@ -793,14 +830,106 @@ static CDECL WCHAR tt_btowc(int c)
 }
 static CDECL int tt_wctob(WCHAR c) { char b[4]; return crt_wc_char(crt_ctype_cp(nullptr), c, b) == 1 ? (unsigned char)b[0] : -1; }
 
-TT_EXPORTS("msvcrt", crt_str, TT_X(wcsncat_s), TT_X(__p__pctype), TT_X(__p__pwctype), TT_X(memcpy_s), TT_X(memmove_s), TT_X(strlen), TT_X(strnlen),
+static CDECL int tt__wctomb_s_l(int *ret, char *dst, size_t size, WCHAR wc, void *loc)
+{
+    if (!dst && size > 0) { if (ret) *ret = 0; return 0; }
+    if (ret) *ret = -1;
+    if (size > INT_MAX) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    if (!dst) { if (ret) *ret = 0; return 0; }
+    unsigned cp = crt_ctype_cp(loc);
+    char b[4];
+    int k = crt_wc_char(cp, wc, b);
+    if (k < 0) { errno = 42 /* EILSEQ */; return 42; }
+    if ((size_t)k > size) { tt_crt_invalid_parameter(); errno = ERANGE; return ERANGE; }
+    memcpy(dst, b, (size_t)k);
+    if (ret) *ret = k;
+    return 0;
+}
+static CDECL int tt_wctomb_s(int *ret, char *dst, size_t size, WCHAR wc) { return tt__wctomb_s_l(ret, dst, size, wc, nullptr); }
+static CDECL int tt_mbsrtowcs_s(size_t *ret, WCHAR *dst, size_t size, const char **src, size_t count, void *st)
+{
+    if (ret) *ret = (size_t)-1;
+    if ((!dst && size) || (dst && !size) || !src || !*src) {
+        if (dst && size) wr16(dst, 0);
+        tt_crt_invalid_parameter();
+        errno = EINVAL;
+        return EINVAL;
+    }
+    if (!dst) {
+        size_t need = tt_mbsrtowcs(nullptr, src, 0, st);
+        if (need == (size_t)-1) return errno;
+        if (ret) *ret = need + 1;
+        return 0;
+    }
+    bool trunc = (count == (size_t)-1);
+    size_t max_chars = trunc ? (size - 1) : (count < size ? count : size);
+    const char *orig = *src;
+    size_t n = tt_mbsrtowcs(dst, src, max_chars, st);
+    if (n == (size_t)-1) { wr16(dst, 0); return errno; }
+    if (*src == nullptr) {
+        /* NUL already written at dst[n] */
+        if (ret) *ret = n + 1;
+        return 0;
+    }
+    if (n < size) {
+        wr16(dst + n, 0);
+        if (ret) *ret = n + 1;
+        return trunc ? 80 /* STRUNCATE */ : 0;
+    }
+    /* filled all `size` slots with no room for NUL */
+    *src = orig;
+    wr16(dst, 0);
+    if (ret) *ret = 0;
+    tt_crt_invalid_parameter();
+    errno = ERANGE;
+    return ERANGE;
+}
+static CDECL int tt_wcsrtombs_s(size_t *ret, char *dst, size_t size, const WCHAR **src, size_t count, void *st)
+{
+    if (ret) *ret = (size_t)-1;
+    if ((!dst && size) || (dst && !size) || !src || !*src) {
+        if (dst && size) dst[0] = 0;
+        tt_crt_invalid_parameter();
+        errno = EINVAL;
+        return EINVAL;
+    }
+    if (!dst) {
+        size_t need = tt_wcsrtombs(nullptr, src, 0, st);
+        if (need == (size_t)-1) return errno;
+        if (ret) *ret = need + 1;
+        return 0;
+    }
+    bool trunc = (count == (size_t)-1);
+    size_t max_bytes = trunc ? (size - 1) : (count < size ? count : size);
+    const WCHAR *orig = *src;
+    size_t n = tt_wcsrtombs(dst, src, max_bytes, st);
+    if (n == (size_t)-1) { dst[0] = 0; return errno; }
+    if (*src == nullptr) {
+        if (ret) *ret = n + 1;
+        return 0;
+    }
+    if (n < size) {
+        dst[n] = 0;
+        if (ret) *ret = n + 1;
+        return trunc ? 80 /* STRUNCATE */ : 0;
+    }
+    *src = orig;
+    dst[0] = 0;
+    if (ret) *ret = 0;
+    tt_crt_invalid_parameter();
+    errno = ERANGE;
+    return ERANGE;
+}
+
+TT_EXPORTS("msvcrt", crt_str, TT_X(wcsncat_s), TT_X(__p__pctype), TT_X(__p__pwctype), TT_X(__pwctype_func),
+    { "_ctype", (void *)ctype_tab }, { "_wctype", (void *)wctype_tab }, TT_X(memcpy_s), TT_X(memmove_s), TT_X(strlen), TT_X(strnlen),
     TT_X(strcmp), TT_X(strncmp), TT_X(_stricmp), TT_X(_strnicmp), TT_X(_stricmp_l), TT_X(_strnicmp_l), { "_strcmpi", (void *)tt__stricmp },
     { "stricmp", (void *)tt__stricmp }, { "strcasecmp", (void *)tt__stricmp }, { "strncasecmp", (void *)tt__strnicmp }, TT_X(strcpy), TT_X(strncpy),
     TT_X(strcat), TT_X(strncat), TT_X(strcpy_s), TT_X(strcat_s), TT_X(strncpy_s), TT_X(strncat_s), TT_X(strchr), TT_X(strrchr), TT_X(strstr),
     TT_X(strpbrk), TT_X(strspn), TT_X(strcspn), TT_X(strtok), TT_X(strtok_s), TT_X(_strdup), { "strdup", (void *)tt__strdup }, TT_X(_strlwr),
     TT_X(_strupr), TT_X(_strlwr_s), TT_X(_strupr_s), TT_X(_strlwr_s_l), TT_X(_strupr_s_l), TT_X(_strlwr_l), TT_X(_strupr_l), TT_X(_strrev),
-    TT_X(strerror), TT_X(strerror_s), TT_X(tolower), TT_X(toupper), TT_X(_tolower), TT_X(_toupper), TT_X(isalpha), TT_X(isdigit), TT_X(isalnum),
-    TT_X(isspace), TT_X(isupper), TT_X(islower), TT_X(isxdigit), TT_X(ispunct), TT_X(isprint), TT_X(isgraph), TT_X(iscntrl), TT_X(isblank),
+    TT_X(strerror), TT_X(strerror_s), TT_X(_strerror), TT_X(tolower), TT_X(toupper), TT_X(_tolower), TT_X(_toupper), TT_X(isalpha), TT_X(isdigit), TT_X(isalnum),
+    TT_X(isspace), TT_X(isupper), TT_X(islower), TT_X(isxdigit), TT_X(ispunct), TT_X(_ispunct_l), TT_X(isprint), TT_X(isgraph), TT_X(iscntrl), TT_X(isblank), TT_X(_isblank_l),
     TT_X(_isctype), TT_X(strtol), TT_X(strtoul), TT_X(_strtoi64), TT_X(_strtoui64), TT_X(strtoll), TT_X(strtoull), TT_X(atoi), TT_X(atol),
     TT_X(atoll), TT_X(_atoi64), TT_X(abs), TT_X(labs), TT_X(llabs), TT_X(_abs64), TT_X(div), TT_X(ldiv), TT_X(srand), TT_X(rand), TT_X(rand_s),
     TT_X(getenv), TT_X(getenv_s), TT_X(_dupenv_s), TT_X(_wgetenv), TT_X(_putenv), TT_X(_putenv_s), TT_X(qsort), TT_X(qsort_s), TT_X(bsearch),
@@ -808,12 +937,12 @@ TT_EXPORTS("msvcrt", crt_str, TT_X(wcsncat_s), TT_X(__p__pctype), TT_X(__p__pwct
     TT_X(wcscat), TT_X(wcsncat), TT_X(wcscpy_s), TT_X(wcscat_s), TT_X(wcsncpy_s), TT_X(wcschr), TT_X(wcsrchr), TT_X(wcsstr), TT_X(wcspbrk),
     TT_X(wcsspn), TT_X(wcscspn), TT_X(_wcsdup), TT_X(wcstok), TT_X(wcstok_s), TT_X(wmemcpy), TT_X(wmemmove), TT_X(wmemset), TT_X(wmemcmp),
     TT_X(wmemchr), TT_X(iswspace), TT_X(iswdigit), TT_X(iswalpha), TT_X(iswalnum), TT_X(iswupper), TT_X(iswlower), TT_X(iswxdigit), TT_X(iswpunct),
-    TT_X(iswprint), TT_X(iswgraph), TT_X(iswcntrl), TT_X(iswblank), TT_X(iswascii), TT_X(__isascii), { "isascii", (void *)tt___isascii },
+    TT_X(iswprint), TT_X(iswgraph), TT_X(iswcntrl), TT_X(iswblank), TT_X(_iswblank_l), TT_X(__iswcsym), TT_X(__iswcsymf), TT_X(wctrans), TT_X(towctrans), TT_X(iswascii), TT_X(__isascii), { "isascii", (void *)tt___isascii },
     TT_X(iswctype), TT_X(is_wctype), TT_X(wctype), TT_X(wcstol), TT_X(wcstoul), TT_X(_wcstoi64), TT_X(_wtoi), TT_X(_wtol), TT_X(wcstombs),
-    TT_X(mbstowcs), TT_X(mbtowc), TT_X(_mbtowc_l), TT_X(_mblen_l), TT_X(_mbstowcs_l), TT_X(_wcstombs_l), TT_X(_wctomb_l), TT_X(wctomb), TT_X(mbrtowc),
-    TT_X(wcrtomb), TT_X(mbrlen), TT_X(mblen), TT_X(mbsrtowcs), TT_X(wcsrtombs), TT_X(btowc), TT_X(wctob))
+    TT_X(mbstowcs), TT_X(mbtowc), TT_X(_mbtowc_l), TT_X(_mblen_l), TT_X(_mbstowcs_l), TT_X(_wcstombs_l), TT_X(_wctomb_l), TT_X(wctomb), TT_X(wctomb_s), TT_X(_wctomb_s_l), TT_X(mbrtowc),
+    TT_X(wcrtomb), TT_X(mbrlen), TT_X(mblen), TT_X(mbsrtowcs), TT_X(mbsrtowcs_s), TT_X(wcsrtombs), TT_X(wcsrtombs_s), TT_X(btowc), TT_X(wctob))
 
 TT_EXPORTS("msvcrt", crt_conv_more_str, TT_X(_wcstoui64), { "wcstoull", (void *)tt__wcstoui64 }, { "wcstoll", (void *)tt__wcstoi64 }, TT_X(_wtoi64),
     TT_X(_wtoi64_l), TT_X(_wtoi_l), TT_X(_wtol_l), TT_X(_wtoll), TT_X(_wtoll_l), TT_X(_atoi_l), { "_atol_l", (void *)tt__atoi_l })
 TT_EXPORTS("ucrtbase", ucrt_str, { "strerror", (void *)ucrt_strerror }, { "strerror_s", (void *)ucrt_strerror_s },
-    { "wcstok", (void *)ucrt_wcstok })
+    { "_strerror", (void *)ucrt__strerror }, { "wcstok", (void *)ucrt_wcstok })

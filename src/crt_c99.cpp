@@ -298,6 +298,80 @@ static CDECL int tt__cputws(const WCHAR *s)
     for (; *s; s++) put_utf8(*s);
     return 0;
 }
+static CDECL char *tt__cgets(char *str)
+{
+    if (!str || (unsigned char)str[0] == 0) { fail(EINVAL_); return nullptr; }
+    unsigned max_len = (unsigned char)str[0];
+    char *buf = str + 2;
+    unsigned len = 0;
+    while (len + 1 < max_len) {
+        int c = tt__getch_conio();
+        if (c < 0) { if (!len) { str[1] = 0; buf[0] = 0; return nullptr; } break; }
+        if (c == '\r' || c == '\n') { tt__putch('\r'); tt__putch('\n'); break; }
+        if (c == '\b' || c == 0x7F) {
+            if (len > 0) { len--; tt__putch('\b'); tt__putch(' '); tt__putch('\b'); }
+            continue;
+        }
+        buf[len++] = (char)c;
+        tt__putch(c);
+    }
+    buf[len] = 0;
+    str[1] = (char)len;
+    return buf;
+}
+
+/* ------------------------------------------------------------------ C99 complex (UCRT) */
+namespace {
+struct alignas(8) ms_dcomplex { double r, i; };
+struct ms_fcomplex { float r, i; };
+static_assert(sizeof(ms_dcomplex) == 16 && alignof(ms_dcomplex) == 8);
+static_assert(sizeof(ms_fcomplex) == 8);
+}
+static CDECL CALLER_POPS_RESULT_PTR ms_dcomplex tt__Cbuild(double r, double i) { ms_dcomplex z = { r, i }; return z; }
+#ifdef __x86_64__
+static CDECL ms_fcomplex tt__FCbuild(float r, float i) { ms_fcomplex z = { r, i }; return z; }
+#else
+static CDECL uint64_t tt__FCbuild(float r, float i)
+{
+    ms_fcomplex z = { r, i };
+    uint64_t u;
+    memcpy(&u, &z, sizeof u);
+    return u;
+}
+#endif
+static CDECL double tt_creal(ms_dcomplex z) { return z.r; }
+static CDECL double tt_cimag(ms_dcomplex z) { return z.i; }
+static CDECL double tt_carg(ms_dcomplex z) { return atan2(z.i, z.r); }
+static CDECL float tt_crealf(ms_fcomplex z) { return z.r; }
+static CDECL float tt_cimagf(ms_fcomplex z) { return z.i; }
+static CDECL float tt_cargf(ms_fcomplex z) { return atan2f(z.i, z.r); }
+static CDECL CALLER_POPS_RESULT_PTR ms_dcomplex tt_cexp(ms_dcomplex z)
+{
+    double x = z.r, y = z.i;
+    ms_dcomplex out;
+    if (isinf(x)) {
+        if (x < 0.0) {
+            if (isfinite(y)) { out.r = copysign(0.0, cos(y)); out.i = copysign(0.0, sin(y)); }
+            else { out.r = 0.0; out.i = 0.0; }
+        } else {
+            if (y == 0.0) { out.r = HUGE_VAL; out.i = y; }
+            else if (isfinite(y)) { out.r = HUGE_VAL * cos(y); out.i = HUGE_VAL * sin(y); }
+            else { out.r = HUGE_VAL; out.i = NAN; }
+        }
+        return out;
+    }
+    if (isnan(x)) {
+        out.r = NAN;
+        out.i = (y == 0.0) ? y : NAN;
+        return out;
+    }
+    if (!isfinite(y)) { out.r = NAN; out.i = NAN; return out; }
+    double e = exp(x);
+    if (y == 0.0) { out.r = e; out.i = y; return out; }
+    out.r = e * cos(y);
+    out.i = e * sin(y);
+    return out;
+}
 
 TT_EXPORTS("msvcrt", crt_c99,
     TT_X(acoshf), TT_X(acoshl), TT_X(asinhf), TT_X(asinhl), TT_X(atanhf), TT_X(atanhl), TT_X(expm1f), TT_X(expm1l),
@@ -320,5 +394,7 @@ TT_EXPORTS("msvcrt", crt_c99,
     TT_X(_aligned_offset_malloc), TT_X(_aligned_offset_realloc), TT_X(_aligned_offset_recalloc), TT_X(_heapmin),
     TT_X(_aligned_malloc), TT_X(_aligned_free), TT_X(_aligned_realloc), TT_X(_aligned_recalloc), TT_X(_aligned_msize),
     TT_X(_kbhit), { "_getch", (void *)tt__getch_conio }, TT_X(_ungetch), TT_X(_ungetwch), TT_X(_getwch), TT_X(_putch), TT_X(_putwch), TT_X(_getche), TT_X(_getwche),
-    TT_X(_cputs), TT_X(_cputws), { "_getwch_nolock", (void *)tt__getwch }, { "_putwch_nolock", (void *)tt__putwch },
-    { "_getch_nolock", (void *)tt__getch_conio }, { "_putch_nolock", (void *)tt__putch }, { "_ungetch_nolock", (void *)tt__ungetch })
+    TT_X(_cputs), TT_X(_cputws), TT_X(_cgets), { "_getwch_nolock", (void *)tt__getwch }, { "_putwch_nolock", (void *)tt__putwch },
+    { "_getch_nolock", (void *)tt__getch_conio }, { "_putch_nolock", (void *)tt__putch }, { "_ungetch_nolock", (void *)tt__ungetch },
+    { "_getche_nolock", (void *)tt__getche }, { "_getwche_nolock", (void *)tt__getwche }, { "_ungetwch_nolock", (void *)tt__ungetwch },
+    TT_X(_Cbuild), TT_X(_FCbuild), TT_X(creal), TT_X(cimag), TT_X(carg), TT_X(crealf), TT_X(cimagf), TT_X(cargf), TT_X(cexp))

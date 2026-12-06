@@ -191,49 +191,70 @@ void __attribute__((noreturn)) tt_rt_throw(int what, const char *msg)
 }
 #endif
 
-#define M(x64, x86) (TT_64 ? x64 : x86)
-/* the class family: NS "" (the global namespace), BR the back reference of the class in its own copy constructor */
-#ifdef __x86_64__
-#define DTORS32(NS, KE, KC, KT, KN)
-#else
-#define DTORS32(NS, KE, KC, KT, KN)                                                                              \
-    { "??_Eexception" NS "@@UAEPAXI@Z", (void *)exc_vdtor }, { "??_Gexception" NS "@@UAEPAXI@Z", (void *)exc_sdtor },     \
-    { "??_Ebad_cast" NS "@@UAEPAXI@Z", (void *)exc_vdtor }, { "??_Gbad_cast" NS "@@UAEPAXI@Z", (void *)exc_sdtor },       \
-    { "??_Ebad_typeid" NS "@@UAEPAXI@Z", (void *)exc_vdtor }, { "??_Gbad_typeid" NS "@@UAEPAXI@Z", (void *)exc_sdtor },   \
-    { "??_E__non_rtti_object" NS "@@UAEPAXI@Z", (void *)exc_vdtor }, { "??_G__non_rtti_object" NS "@@UAEPAXI@Z", (void *)exc_sdtor },
-#endif
-#define CLASS_EXPORTS(NS, BR, KE, KC, KT, KN)                                                                                         \
-    { M("??0exception" NS "@@QEAA@AEBQEBD@Z", "??0exception" NS "@@QAE@ABQBD@Z"), (void *)ctor_pp<KE> },                              \
-    { M("??0exception" NS "@@QEAA@AEBQEBDH@Z", "??0exception" NS "@@QAE@ABQBDH@Z"), (void *)ctor_noalloc<KE> },                       \
-    { M("??0exception" NS "@@QEAA@AEBV" BR "@@Z", "??0exception" NS "@@QAE@ABV" BR "@@Z"), (void *)copy_export<KE> },                 \
-    { M("??0exception" NS "@@QEAA@XZ", "??0exception" NS "@@QAE@XZ"), (void *)ctor_default<KE> },                                     \
-    { M("??1exception" NS "@@UEAA@XZ", "??1exception" NS "@@UAE@XZ"), (void *)exc_dtor },                                             \
-    { M("??4exception" NS "@@QEAAAEAV" BR "@AEBV" BR "@@Z", "??4exception" NS "@@QAEAAV" BR "@ABV" BR "@@Z"), (void *)exc_assign },   \
-    { M("?what@exception" NS "@@UEBAPEBDXZ", "?what@exception" NS "@@UBEPBDXZ"), (void *)exc_what },                                  \
-    { "??_7exception" NS "@@6B@", (void *)&vtables[KE][1] },                                                                          \
-    { M("??0bad_cast" NS "@@AEAA@PEBQEBD@Z", "??0bad_cast" NS "@@AAE@PBQBD@Z"), (void *)ctor_pp<KC> },                                \
-    { M("??0bad_cast" NS "@@QEAA@AEBQEBD@Z", "??0bad_cast" NS "@@QAE@ABQBD@Z"), (void *)ctor_pp<KC> },                                \
-    { M("??0bad_cast" NS "@@QEAA@AEBV" BR "@@Z", "??0bad_cast" NS "@@QAE@ABV" BR "@@Z"), (void *)copy_export<KC> },                   \
-    { M("??0bad_cast" NS "@@QEAA@PEBD@Z", "??0bad_cast" NS "@@QAE@PBD@Z"), (void *)ctor_p<KC> },                                      \
-    { M("??1bad_cast" NS "@@UEAA@XZ", "??1bad_cast" NS "@@UAE@XZ"), (void *)exc_dtor },                                               \
-    { M("??4bad_cast" NS "@@QEAAAEAV" BR "@AEBV" BR "@@Z", "??4bad_cast" NS "@@QAEAAV" BR "@ABV" BR "@@Z"), (void *)exc_assign },     \
-    { M("??_Fbad_cast" NS "@@QEAAXXZ", "??_Fbad_cast" NS "@@QAEXXZ"), (void *)ctor_closure<KC> },                                     \
-    { "??_7bad_cast" NS "@@6B@", (void *)&vtables[KC][1] },                                                                           \
-    { M("??0bad_typeid" NS "@@QEAA@AEBV" BR "@@Z", "??0bad_typeid" NS "@@QAE@ABV" BR "@@Z"), (void *)copy_export<KT> },               \
-    { M("??0bad_typeid" NS "@@QEAA@PEBD@Z", "??0bad_typeid" NS "@@QAE@PBD@Z"), (void *)ctor_p<KT> },                                  \
-    { M("??1bad_typeid" NS "@@UEAA@XZ", "??1bad_typeid" NS "@@UAE@XZ"), (void *)exc_dtor },                                           \
-    { M("??4bad_typeid" NS "@@QEAAAEAV" BR "@AEBV" BR "@@Z", "??4bad_typeid" NS "@@QAEAAV" BR "@ABV" BR "@@Z"), (void *)exc_assign }, \
-    { M("??_Fbad_typeid" NS "@@QEAAXXZ", "??_Fbad_typeid" NS "@@QAEXXZ"), (void *)ctor_closure<KT> },                                 \
-    { "??_7bad_typeid" NS "@@6B@", (void *)&vtables[KT][1] },                                                                         \
-    { M("??0__non_rtti_object" NS "@@QEAA@AEBV" BR "@@Z", "??0__non_rtti_object" NS "@@QAE@ABV" BR "@@Z"), (void *)copy_export<KN> }, \
-    { M("??0__non_rtti_object" NS "@@QEAA@PEBD@Z", "??0__non_rtti_object" NS "@@QAE@PBD@Z"), (void *)ctor_p<KN> },                    \
-    { M("??1__non_rtti_object" NS "@@UEAA@XZ", "??1__non_rtti_object" NS "@@UAE@XZ"), (void *)exc_dtor },                             \
-    { M("??4__non_rtti_object" NS "@@QEAAAEAV" BR "@AEBV" BR "@@Z", "??4__non_rtti_object" NS "@@QAEAAV" BR "@ABV" BR "@@Z"), (void *)exc_assign }, \
-    { "??_7__non_rtti_object" NS "@@6B@", (void *)&vtables[KN][1] },                                                                  \
-    DTORS32(NS, KE, KC, KT, KN)
-
 TT_EXPORTS("msvcrt", msvcrt_cxx,
-    CLASS_EXPORTS("", "0", K_EXC, K_CAST, K_TYPEID, K_NONRTTI)
-    { M("??2@YAPEAX_KHPEBDH@Z", "??2@YAPAXIHPBDH@Z"), (void *)operator_new_dbg },
-    { M("??_U@YAPEAX_KHPEBDH@Z", "??_U@YAPAXIHPBDH@Z"), (void *)operator_new_dbg },
+#ifdef __x86_64__
+    { "??0exception@@QEAA@AEBQEBD@Z", (void *)ctor_pp<K_EXC> },
+    { "??0exception@@QEAA@AEBQEBDH@Z", (void *)ctor_noalloc<K_EXC> },
+    { "??0exception@@QEAA@AEBV0@@Z", (void *)copy_export<K_EXC> },
+    { "??0exception@@QEAA@XZ", (void *)ctor_default<K_EXC> },
+    { "??1exception@@UEAA@XZ", (void *)exc_dtor },
+    { "??4exception@@QEAAAEAV0@AEBV0@@Z", (void *)exc_assign },
+    { "?what@exception@@UEBAPEBDXZ", (void *)exc_what },
+    { "??_7exception@@6B@", (void *)&vtables[K_EXC][1] },
+    { "??0bad_cast@@AEAA@PEBQEBD@Z", (void *)ctor_pp<K_CAST> },
+    { "??0bad_cast@@QEAA@AEBQEBD@Z", (void *)ctor_pp<K_CAST> },
+    { "??0bad_cast@@QEAA@AEBV0@@Z", (void *)copy_export<K_CAST> },
+    { "??0bad_cast@@QEAA@PEBD@Z", (void *)ctor_p<K_CAST> },
+    { "??1bad_cast@@UEAA@XZ", (void *)exc_dtor },
+    { "??4bad_cast@@QEAAAEAV0@AEBV0@@Z", (void *)exc_assign },
+    { "??_Fbad_cast@@QEAAXXZ", (void *)ctor_closure<K_CAST> },
+    { "??_7bad_cast@@6B@", (void *)&vtables[K_CAST][1] },
+    { "??0bad_typeid@@QEAA@AEBV0@@Z", (void *)copy_export<K_TYPEID> },
+    { "??0bad_typeid@@QEAA@PEBD@Z", (void *)ctor_p<K_TYPEID> },
+    { "??1bad_typeid@@UEAA@XZ", (void *)exc_dtor },
+    { "??4bad_typeid@@QEAAAEAV0@AEBV0@@Z", (void *)exc_assign },
+    { "??_Fbad_typeid@@QEAAXXZ", (void *)ctor_closure<K_TYPEID> },
+    { "??_7bad_typeid@@6B@", (void *)&vtables[K_TYPEID][1] },
+    { "??0__non_rtti_object@@QEAA@AEBV0@@Z", (void *)copy_export<K_NONRTTI> },
+    { "??0__non_rtti_object@@QEAA@PEBD@Z", (void *)ctor_p<K_NONRTTI> },
+    { "??1__non_rtti_object@@UEAA@XZ", (void *)exc_dtor },
+    { "??4__non_rtti_object@@QEAAAEAV0@AEBV0@@Z", (void *)exc_assign },
+    { "??_7__non_rtti_object@@6B@", (void *)&vtables[K_NONRTTI][1] },
+    { "??2@YAPEAX_KHPEBDH@Z", (void *)operator_new_dbg },
+    { "??_U@YAPEAX_KHPEBDH@Z", (void *)operator_new_dbg },
+#else
+    { "??0exception@@QAE@ABQBD@Z", (void *)ctor_pp<K_EXC> },
+    { "??0exception@@QAE@ABQBDH@Z", (void *)ctor_noalloc<K_EXC> },
+    { "??0exception@@QAE@ABV0@@Z", (void *)copy_export<K_EXC> },
+    { "??0exception@@QAE@XZ", (void *)ctor_default<K_EXC> },
+    { "??1exception@@UAE@XZ", (void *)exc_dtor },
+    { "??4exception@@QAEAAV0@ABV0@@Z", (void *)exc_assign },
+    { "?what@exception@@UBEPBDXZ", (void *)exc_what },
+    { "??_7exception@@6B@", (void *)&vtables[K_EXC][1] },
+    { "??0bad_cast@@AAE@PBQBD@Z", (void *)ctor_pp<K_CAST> },
+    { "??0bad_cast@@QAE@ABQBD@Z", (void *)ctor_pp<K_CAST> },
+    { "??0bad_cast@@QAE@ABV0@@Z", (void *)copy_export<K_CAST> },
+    { "??0bad_cast@@QAE@PBD@Z", (void *)ctor_p<K_CAST> },
+    { "??1bad_cast@@UAE@XZ", (void *)exc_dtor },
+    { "??4bad_cast@@QAEAAV0@ABV0@@Z", (void *)exc_assign },
+    { "??_Fbad_cast@@QAEXXZ", (void *)ctor_closure<K_CAST> },
+    { "??_7bad_cast@@6B@", (void *)&vtables[K_CAST][1] },
+    { "??0bad_typeid@@QAE@ABV0@@Z", (void *)copy_export<K_TYPEID> },
+    { "??0bad_typeid@@QAE@PBD@Z", (void *)ctor_p<K_TYPEID> },
+    { "??1bad_typeid@@UAE@XZ", (void *)exc_dtor },
+    { "??4bad_typeid@@QAEAAV0@ABV0@@Z", (void *)exc_assign },
+    { "??_Fbad_typeid@@QAEXXZ", (void *)ctor_closure<K_TYPEID> },
+    { "??_7bad_typeid@@6B@", (void *)&vtables[K_TYPEID][1] },
+    { "??0__non_rtti_object@@QAE@ABV0@@Z", (void *)copy_export<K_NONRTTI> },
+    { "??0__non_rtti_object@@QAE@PBD@Z", (void *)ctor_p<K_NONRTTI> },
+    { "??1__non_rtti_object@@UAE@XZ", (void *)exc_dtor },
+    { "??4__non_rtti_object@@QAEAAV0@ABV0@@Z", (void *)exc_assign },
+    { "??_7__non_rtti_object@@6B@", (void *)&vtables[K_NONRTTI][1] },
+    { "??_Eexception@@UAEPAXI@Z", (void *)exc_vdtor }, { "??_Gexception@@UAEPAXI@Z", (void *)exc_sdtor },
+    { "??_Ebad_cast@@UAEPAXI@Z", (void *)exc_vdtor }, { "??_Gbad_cast@@UAEPAXI@Z", (void *)exc_sdtor },
+    { "??_Ebad_typeid@@UAEPAXI@Z", (void *)exc_vdtor }, { "??_Gbad_typeid@@UAEPAXI@Z", (void *)exc_sdtor },
+    { "??_E__non_rtti_object@@UAEPAXI@Z", (void *)exc_vdtor }, { "??_G__non_rtti_object@@UAEPAXI@Z", (void *)exc_sdtor },
+    { "??2@YAPAXIHPBDH@Z", (void *)operator_new_dbg },
+    { "??_U@YAPAXIHPBDH@Z", (void *)operator_new_dbg },
+#endif
     { "?set_new_handler@@YAP6AXXZP6AXXZ@Z", (void *)std_set_new_handler })

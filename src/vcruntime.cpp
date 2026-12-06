@@ -482,10 +482,22 @@ TT_EXPORTS("msvcrt", vcruntime,
     { "?set_unexpected@@YAP6AXXZP6AXXZ@Z", (void *)tt_set_unexpected }, { "?unexpected@@YAXXZ", (void *)tt_unexpected },
     TT_X(_SetWinRTOutOfMemoryExceptionCallback), TT_X(__telemetry_main_invoke_trigger), TT_X(__telemetry_main_return_trigger),
     TT_X(__vcrt_GetModuleFileNameW), TT_X(__vcrt_GetModuleHandleW), TT_X(__vcrt_LoadLibraryExW), TT_X(__vcrt_InitializeCriticalSectionEx),
-    { "??_7type_info@@6B@", (void *)&tt_type_info_vtable[1] }, { TT_64 ? "??1type_info@@UEAA@XZ" : "??1type_info@@UAE@XZ", (void *)type_info_dtor },
-    { TT_64 ? "?raw_name@type_info@@QEBAPEBDXZ" : "?raw_name@type_info@@QBEPBDXZ", (void *)ti_raw_name },
-    { TT_64 ? "?name@type_info@@QEBAPEBDXZ" : "?name@type_info@@QBEPBDXZ", (void *)ti_name },
-    { TT_64 ? "??8type_info@@QEBAHAEBV0@@Z" : "??8type_info@@QBEHABV0@@Z", (void *)ti_eq },
-    { TT_64 ? "??9type_info@@QEBAHAEBV0@@Z" : "??9type_info@@QBEHABV0@@Z", (void *)ti_ne },
-    { TT_64 ? "?before@type_info@@QEBAHAEBV1@@Z" : "?before@type_info@@QBEHABV1@@Z", (void *)ti_before },
-    { TT_64 ? "?_name_internal_method@type_info@@QEBAPEBDPEAU__type_info_node@@@Z" : "?_name_internal_method@type_info@@QBEPBDPAU__type_info_node@@@Z", (void *)ti_name_internal })
+    { "??_7type_info@@6B@", (void *)&tt_type_info_vtable[1] },
+#ifdef __x86_64__
+    { "??1type_info@@UEAA@XZ", (void *)type_info_dtor },
+    { "?raw_name@type_info@@QEBAPEBDXZ", (void *)ti_raw_name },
+    { "?name@type_info@@QEBAPEBDXZ", (void *)ti_name },
+    { "??8type_info@@QEBAHAEBV0@@Z", (void *)ti_eq },
+    { "??9type_info@@QEBAHAEBV0@@Z", (void *)ti_ne },
+    { "?before@type_info@@QEBAHAEBV1@@Z", (void *)ti_before },
+    { "?_name_internal_method@type_info@@QEBAPEBDPEAU__type_info_node@@@Z", (void *)ti_name_internal }
+#else
+    { "??1type_info@@UAE@XZ", (void *)type_info_dtor },
+    { "?raw_name@type_info@@QBEPBDXZ", (void *)ti_raw_name },
+    { "?name@type_info@@QBEPBDXZ", (void *)ti_name },
+    { "??8type_info@@QBEHABV0@@Z", (void *)ti_eq },
+    { "??9type_info@@QBEHABV0@@Z", (void *)ti_ne },
+    { "?before@type_info@@QBEHABV1@@Z", (void *)ti_before },
+    { "?_name_internal_method@type_info@@QBEPBDPAU__type_info_node@@@Z", (void *)ti_name_internal }
+#endif
+)
