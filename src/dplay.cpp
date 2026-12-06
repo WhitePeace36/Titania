@@ -2164,11 +2164,13 @@ static HRESULT WINAPI dpws_CreatePlayer(void *)   { return DP_OK_; }
 static HRESULT WINAPI dpws_DeletePlayer(void *)   { return DP_OK_; }
 static HRESULT WINAPI dpws_GetCaps(void *p)
 {
-    /* DPSP_GETCAPSDATA: { DWORD idPlayer, dwFlags; DPCAPS *lpCaps; IDirectPlaySP *lpISP; } */
-    struct GetCapsData { DWORD idPlayer, dwFlags; DPCAPS_ *lpCaps; void *lpISP; };
-    auto *d = (GetCapsData *)p;
-    if (!d || !tt_mem_readable(d, sizeof(*d)) || !d->lpCaps) return E_INVALIDARG;
-    return dp4_GetCaps(nullptr, d->lpCaps, d->dwFlags);
+    /* DPSP_GETCAPSDATA per dplaysp.h: { DPID idPlayer; LPDPCAPS lpCaps; DWORD dwFlags; IDirectPlaySP *lpISP; } */
+    struct GetCapsData { DWORD idPlayer; DPCAPS_ *lpCaps; DWORD dwFlags; void *lpISP; };
+    if (!p || !tt_mem_readable(p, sizeof(GetCapsData))) return E_INVALIDARG;
+    GetCapsData d = {};
+    memcpy(&d, p, sizeof(d));
+    if (!d.lpCaps) return E_INVALIDARG;
+    return dp4_GetCaps(nullptr, d.lpCaps, d.dwFlags);
 }
 static HRESULT WINAPI dpws_GetAddress(void *)     { return DP_OK_; }
 static HRESULT WINAPI dpws_SendEx(void *)         { return DP_OK_; }
@@ -2291,7 +2293,14 @@ static HRESULT WINAPI tt_DirectPlay8Create(const GUID *pcIID, void **ppvInterfac
     *ppvInterface = nullptr;
     if (pUnknown) return CLASS_E_NOAGGREGATION;
     if (!pcIID || !tt_mem_readable(pcIID, sizeof(GUID))) return E_INVALIDARG;
-    return dp_create_by_guid(*pcIID, *pcIID, ppvInterface);
+    GUID iid = {};
+    memcpy(&iid, pcIID, sizeof(GUID));
+    if (!guid_eq(iid, IID_IDirectPlay8Peer_) && !guid_eq(iid, IID_IDirectPlay8Client_) &&
+        !guid_eq(iid, IID_IDirectPlay8Server_) && !guid_eq(iid, IID_IDirectPlay8Address_) &&
+        !guid_eq(iid, IID_IDirectPlay8AddressIP_) && !guid_eq(iid, IID_IDirectPlay8LobbiedApplication_) &&
+        !guid_eq(iid, IID_IDirectPlay8LobbyClient_))
+        return E_NOINTERFACE;
+    return dp_create_by_guid(iid, iid, ppvInterface);
 }
 
 static HRESULT WINAPI tt_DirectPlayNATHelpCreate(const GUID *pIID, void **ppvInterface)
@@ -2299,9 +2308,11 @@ static HRESULT WINAPI tt_DirectPlayNATHelpCreate(const GUID *pIID, void **ppvInt
     if (!ppvInterface || !tt_mem_writable(ppvInterface, sizeof(void *))) return E_POINTER;
     *ppvInterface = nullptr;
     if (!pIID || !tt_mem_readable(pIID, sizeof(GUID))) return E_INVALIDARG;
-    if (!guid_eq(*pIID, IID_IDirectPlayNATHelp_) && !guid_eq(*pIID, IID_IUnknown_))
+    GUID iid = {};
+    memcpy(&iid, pIID, sizeof(GUID));
+    if (!guid_eq(iid, IID_IDirectPlayNATHelp_) && !guid_eq(iid, IID_IUnknown_))
         return E_NOINTERFACE;
-    return dp_create_by_guid(IID_IDirectPlayNATHelp_, *pIID, ppvInterface);
+    return dp_create_by_guid(IID_IDirectPlayNATHelp_, iid, ppvInterface);
 }
 
 static HRESULT WINAPI tt_DirectPlayVoiceCreate(const GUID *pIID, void **ppvInterface)
@@ -2309,7 +2320,12 @@ static HRESULT WINAPI tt_DirectPlayVoiceCreate(const GUID *pIID, void **ppvInter
     if (!ppvInterface || !tt_mem_writable(ppvInterface, sizeof(void *))) return E_POINTER;
     *ppvInterface = nullptr;
     if (!pIID || !tt_mem_readable(pIID, sizeof(GUID))) return E_INVALIDARG;
-    return dp_create_by_guid(*pIID, *pIID, ppvInterface);
+    GUID iid = {};
+    memcpy(&iid, pIID, sizeof(GUID));
+    if (!guid_eq(iid, IID_IDirectPlayVoiceClient_) && !guid_eq(iid, IID_IDirectPlayVoiceServer_) &&
+        !guid_eq(iid, IID_IDirectPlayVoiceTest_))
+        return E_NOINTERFACE;
+    return dp_create_by_guid(iid, iid, ppvInterface);
 }
 
 static HRESULT WINAPI tt_dplayx_DllGetClassObject(const GUID *r, const GUID *i, void **p)   { return dp_get_class_object(DPDllKind::DPlayX, r, i, p); }

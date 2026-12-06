@@ -311,8 +311,13 @@ static void test_mappers_mci_dmusic(void)
             void *port = NULL;
             CHECK(cp(&dummy1, &dummy2, &port) == S_OK && port != NULL, "CreateCDirectMusicEmulatePort ok");
             if (port) {
-                typedef ULONG (WINAPI *PFN_Rel)(void *);
+                typedef HRESULT (WINAPI *PFN_GetCaps)(void *, void *);
+                typedef ULONG   (WINAPI *PFN_Rel)(void *);
                 void **vtbl = *(void ***)port;
+                struct { DWORD sz, fl; GUID g; DWORD cls, ty, mem, cg, voc, ch, eff; WCHAR d[128]; } pc;
+                memset(&pc, 0, sizeof(pc));
+                pc.sz = sizeof(pc);
+                CHECK(((PFN_GetCaps)vtbl[11])(port, &pc) == S_OK && pc.d[0] != 0, "EmulatedDMusicPort::GetCaps");
                 ((PFN_Rel)vtbl[2])(port);
             }
         }
@@ -606,6 +611,8 @@ static void test_directplay(void)
         PFN_DP8C c = (PFN_DP8C)GetProcAddress(h_dpnet, "DirectPlay8Create");
         void *peer = NULL;
         CHECK(c && c(&k_IID_IDirectPlay8Peer, &peer, NULL) == S_OK && peer != NULL, "DirectPlay8Create Peer");
+        void *cross = NULL;
+        CHECK(c && c(&k_IID_IDirectPlayVoiceCl, &cross, NULL) == E_NOINTERFACE && cross == NULL, "DirectPlay8Create rejects cross-DLL Voice IID");
         if (peer) {
             void **vp = *(void ***)peer;
             typedef HRESULT (WINAPI *PFN_Init)(void *, void *, void *, DWORD);
@@ -675,9 +682,10 @@ static void test_directplay(void)
     if (h_dpv) {
         typedef HRESULT (WINAPI *PFN_VC)(const GUID *, void **);
         PFN_VC vc = (PFN_VC)GetProcAddress(h_dpv, "DirectPlayVoiceCreate");
-        void *cli = NULL, *tst = NULL;
+        void *cli = NULL, *tst = NULL, *cross = NULL;
         CHECK(vc && vc(&k_IID_IDirectPlayVoiceCl, &cli) == S_OK && cli != NULL, "DirectPlayVoiceCreate Client");
         CHECK(vc && vc(&k_IID_IDirectPlayVoiceTs, &tst) == S_OK && tst != NULL, "DirectPlayVoiceCreate Test");
+        CHECK(vc && vc(&k_IID_IDirectPlay8Addr, &cross) == E_NOINTERFACE && cross == NULL, "DirectPlayVoiceCreate rejects cross-DLL DP8Address IID");
         if (cli) {
             void **v = *(void ***)cli;
             typedef HRESULT (WINAPI *PFN_Comp)(void *, void *, DWORD *, DWORD *, DWORD);
@@ -719,7 +727,14 @@ static void test_directplay(void)
             } init = { &cbs, NULL, NULL, &g, 0, 0, 0, NULL, 0, 0 };
             CHECK(spi(&init) == S_OK, "dpwsockx!SPInit ok");
             CHECK(init.dwSPHeaderSize == 20, "dpwsockx dwSPHeaderSize=%lu", (unsigned long)init.dwSPHeaderSize);
-            CHECK(cbs.fns[0] != NULL && cbs.fns[1] != NULL && cbs.fns[2] != NULL, "dpwsockx callbacks populated");
+            CHECK(cbs.fns[0] != NULL && cbs.fns[1] != NULL && cbs.fns[2] != NULL && cbs.fns[10] != NULL, "dpwsockx callbacks populated");
+            if (cbs.fns[10]) {
+                /* Invoke DPSP_SPCALLBACKS::GetCaps (fns[10]) with exact DPSP_GETCAPSDATA layout */
+                typedef HRESULT (WINAPI *PFN_SPGetCaps)(void *);
+                DWORD caps[10] = { sizeof(caps), 0 };
+                struct { DWORD idPlayer; void *lpCaps; DWORD dwFlags; void *lpISP; } gcd = { 0, caps, 0, NULL };
+                CHECK(((PFN_SPGetCaps)cbs.fns[10])(&gcd) == S_OK && caps[2] == 65536, "dpwsockx GetCaps callback ok");
+            }
 
             GUID bad = { 1, 2, 3, { 4 } };
             init.lpGuid = &bad;

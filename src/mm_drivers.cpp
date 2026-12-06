@@ -2106,16 +2106,19 @@ static HRESULT WINAPI dmport_Compact(EmulatedDMusicPort *) { return S_OK; }
 static HRESULT WINAPI dmport_GetCaps(EmulatedDMusicPort *self, DMUS_PORTCAPS_ *pCaps)
 {
     if (!pCaps || !tt_mem_writable(pCaps, sizeof(DMUS_PORTCAPS_))) return E_POINTER;
-    if (pCaps->dwSize < sizeof(DMUS_PORTCAPS_)) return E_INVALIDARG;
-    memset(pCaps, 0, sizeof(DMUS_PORTCAPS_));
-    pCaps->dwSize = sizeof(DMUS_PORTCAPS_);
-    pCaps->dwFlags = 0x00000010u; /* DMUS_PC_SHAREABLE */
-    pCaps->dwClass = 0;           /* DMUS_PC_OUTPUTCLASS */
-    pCaps->dwType = 0;            /* DMUS_PORT_WINMM_DRIVER */
-    pCaps->dwMaxChannelGroups = 1;
-    pCaps->dwMaxVoices = 0xFFFFFFFFu;
-    pCaps->dwMaxAudioChannels = 0xFFFFFFFFu;
-    memcpy(pCaps->wszDescription, self->desc, sizeof(self->desc));
+    DWORD sz = 0;
+    memcpy(&sz, pCaps, sizeof(DWORD));
+    if (sz < sizeof(DMUS_PORTCAPS_)) return E_INVALIDARG;
+    DMUS_PORTCAPS_ out = {};
+    out.dwSize = sizeof(DMUS_PORTCAPS_);
+    out.dwFlags = 0x00000010u; /* DMUS_PC_SHAREABLE */
+    out.dwClass = 0;           /* DMUS_PC_OUTPUTCLASS */
+    out.dwType = 0;            /* DMUS_PORT_WINMM_DRIVER */
+    out.dwMaxChannelGroups = 1;
+    out.dwMaxVoices = 0xFFFFFFFFu;
+    out.dwMaxAudioChannels = 0xFFFFFFFFu;
+    memcpy(out.wszDescription, self->desc, sizeof(self->desc));
+    memcpy(pCaps, &out, sizeof(out));
     return S_OK;
 }
 static HRESULT WINAPI dmport_DeviceIoControl(EmulatedDMusicPort *, DWORD, void *, DWORD, void *, DWORD, DWORD *, void *) { return E_NOTIMPL; }
