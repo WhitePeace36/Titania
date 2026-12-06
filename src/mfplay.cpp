@@ -17,6 +17,7 @@
  *     Shutdown() detects worker_tid_ == GetCurrentThreadId() and lets the worker unwind cleanly.
  */
 #include "mf_attr.h"
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -244,9 +245,24 @@ static HRESULT bs_read_exact(IMFByteStream_ *bs, uint8_t *buf, ULONG len)
         HRESULT hr = bs->Read(buf + off, len - off, &got);
         if (hr < 0) return hr;
         if (!got) return MF_E_END_OF_STREAM_mfp;
+        if (got > len - off) return E_FAIL;
         off += got;
     }
     return S_OK;
+}
+
+static LONGLONG frames_to_100ns(uint64_t frames, DWORD rate)
+{
+    if (!rate) return 0;
+    uint64_t sec = frames / (uint64_t)rate;
+    uint64_t rem = frames % (uint64_t)rate;
+    if (sec > (uint64_t)INT64_MAX / 10000000ULL) return INT64_MAX;
+    uint64_t base = sec * 10000000ULL;
+    uint64_t frac = (rem <= UINT64_MAX / 10000000ULL)
+                  ? (rem * 10000000ULL) / (uint64_t)rate
+                  : (uint64_t)(((double)rem * 10000000.0) / (double)rate);
+    if (base > (uint64_t)INT64_MAX - frac) return INT64_MAX;
+    return (LONGLONG)(base + frac);
 }
 
 /* ================================================================== Pure RIFF/WAVE fallback IMFMediaSource */
@@ -254,7 +270,7 @@ static HRESULT bs_read_exact(IMFByteStream_ *bs, uint8_t *buf, ULONG len)
 class WaveMediaSource;
 class WaveMediaStream final : public EventGen<WaveMediaStream, IMFMediaStream_> {
 public:
-    WaveMediaSource *src_;
+    WaveMediaSource *src_;   /* owned by src_; AddRef/Release delegate to src_ (H3) */
     IMFStreamDescriptor_ *sd_ = nullptr;
     WaveMediaStream(WaveMediaSource *s, IMFStreamDescriptor_ *sd) : src_(s), sd_(sd)
     {
@@ -265,6 +281,8 @@ public:
     {
         return qi(iid, out, { &IID_IMFMediaEventGenerator, &IID_IMFMediaStream });
     }
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
     HRESULT WINAPI GetMediaSource(IMFMediaSource_ **out) override;
     HRESULT WINAPI GetStreamDescriptor(IMFStreamDescriptor_ **out) override;
     HRESULT WINAPI RequestSample(tt::IUnknown *token) override;
@@ -273,6 +291,7 @@ public:
 
 class WaveMediaSource final : public EventGen<WaveMediaSource, IMFMediaSource_> {
 public:
+    pthread_mutex_t io_lock_ = PTHREAD_MUTEX_INITIALIZER;   /* lock order: io_lock_ outside lock_ */
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     IMFByteStream_ *bs_ = nullptr;
     IMFPresentationDescriptor_ *pd_ = nullptr;
@@ -301,10 +320,11 @@ public:
     }
     ~WaveMediaSource()
     {
-        if (stream_) { stream_->Release(); stream_ = nullptr; }
+        delete stream_; stream_ = nullptr;
         if (pd_) { pd_->Release(); pd_ = nullptr; }
         if (bs_) { bs_->Release(); bs_ = nullptr; }
         pthread_mutex_destroy(&lock_);
+        pthread_mutex_destroy(&io_lock_);
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -351,13 +371,23 @@ public:
             if (pos->vt == VT_I8) {
                 LONGLONG t = pos->hVal;
                 if (t < 0) t = 0;
-                uint64_t frames = (uint64_t)((double)t * (double)rate_ / 10000000.0);
-                uint64_t off = frames * (uint64_t)block_align_;
-                if (off > data_size_) off = data_size_;
+                uint64_t tu = (uint64_t)t;
+                uint64_t sec = tu / 10000000ULL;
+                uint64_t rem = tu % 10000000ULL;
+                uint64_t off = data_size_;
+                uint64_t prod1 = 0, frames = 0, bytes = 0;
+                if (!__builtin_mul_overflow(sec, (uint64_t)rate_, &prod1)) {
+                    uint64_t frac = (rem * (uint64_t)rate_) / 10000000ULL;
+                    if (!__builtin_add_overflow(prod1, frac, &frames) &&
+                        !__builtin_mul_overflow(frames, (uint64_t)block_align_, &bytes) &&
+                        bytes < data_size_) {
+                        off = bytes;
+                    }
+                }
                 cursor_ = off;
                 start_time = t;
             } else {
-                start_time = block_align_ && rate_ ? (LONGLONG)((double)(cursor_ / block_align_) * 10000000.0 / (double)rate_) : 0;
+                start_time = block_align_ ? frames_to_100ns(cursor_ / (uint64_t)block_align_, rate_) : 0;
             }
             ever_started_ = true;
             started_ = true;
@@ -430,10 +460,11 @@ public:
     }
     HRESULT read_next_sample(tt::IUnknown *token)
     {
+        constexpr QWORD MAX_WAVE_SAMPLE_BYTES = 1024u * 1024u;
+        tt::ScopedLock io_l(io_lock_);
         IMFByteStream_ *bs = nullptr;
         WaveMediaStream *st = nullptr;
-        QWORD off = 0, to_read = 0;
-        LONGLONG pts = 0, dur = 0;
+        QWORD cur_pos = 0, off = 0, to_read = 0;
         bool at_eos = false;
         {
             tt::ScopedLock l(lock_);
@@ -447,6 +478,9 @@ public:
             } else {
                 QWORD chunk_frames = rate_ / 20u;   /* ~50 ms per sample */
                 if (!chunk_frames) chunk_frames = 512;
+                QWORD max_frames = MAX_WAVE_SAMPLE_BYTES / (QWORD)block_align_;
+                if (!max_frames) max_frames = 1;
+                if (chunk_frames > max_frames) chunk_frames = max_frames;
                 QWORD chunk_bytes = chunk_frames * (QWORD)block_align_;
                 QWORD rem = data_size_ - cursor_;
                 to_read = rem < chunk_bytes ? rem : chunk_bytes;
@@ -456,12 +490,8 @@ public:
                     eos_sent_ = true;
                     cursor_ = data_size_;
                 } else {
-                    off = data_off_ + cursor_;
-                    QWORD frame_pos = cursor_ / (QWORD)block_align_;
-                    QWORD frames = to_read / (QWORD)block_align_;
-                    pts = (LONGLONG)((double)frame_pos * 10000000.0 / (double)rate_);
-                    dur = (LONGLONG)((double)frames * 10000000.0 / (double)rate_);
-                    cursor_ += to_read;
+                    cur_pos = cursor_;
+                    off = data_off_ + cur_pos;
                     bs = bs_;
                     if (bs) bs->AddRef();
                 }
@@ -479,6 +509,7 @@ public:
         }
         IMFMediaBuffer_ *buf = nullptr;
         IMFSample_ *smp = nullptr;
+        ULONG got = 0;
         HRESULT hr = tt_mf_create_memory_buffer((DWORD)to_read, &buf);
         if (hr >= 0) hr = tt_mf_create_sample(&smp);
         if (hr >= 0) {
@@ -488,20 +519,41 @@ public:
                 if (bs->SetCurrentPosition(off) < 0) {
                     hr = E_FAIL;
                 } else {
-                    ULONG got = 0;
                     hr = bs->Read(dst, (ULONG)to_read, &got);
-                    if (hr >= 0) buf->SetCurrentLength(got);
+                    if (hr >= 0 && got > (ULONG)to_read) hr = E_FAIL;
                 }
                 buf->Unlock();
             }
         }
         bs->Release();
         if (hr >= 0) {
-            smp->AddBuffer(buf);
-            smp->SetSampleTime(pts);
-            smp->SetSampleDuration(dur);
-            if (token) smp->SetUnknown(MFSampleExtension_Token_mfp, token);
-            if (st) st->event_unk(MEMediaSample, smp);
+            ULONG usable = (block_align_ > 1) ? (got - (got % block_align_)) : got;
+            if (!usable) {
+                bool send_eos = false;
+                {
+                    tt::ScopedLock l(lock_);
+                    cursor_ = data_size_;
+                    send_eos = !eos_sent_;
+                    eos_sent_ = true;
+                }
+                if (send_eos) {
+                    if (st) st->event(MEEndOfStream);
+                    event(MEEndOfPresentation);
+                }
+            } else {
+                {
+                    tt::ScopedLock l(lock_);
+                    if (cursor_ == cur_pos) cursor_ = cur_pos + usable;
+                }
+                buf->SetCurrentLength(usable);
+                smp->AddBuffer(buf);
+                LONGLONG pts = frames_to_100ns(cur_pos / (uint64_t)block_align_, rate_);
+                LONGLONG dur = frames_to_100ns((uint64_t)usable / (uint64_t)block_align_, rate_);
+                smp->SetSampleTime(pts);
+                smp->SetSampleDuration(dur);
+                if (token) smp->SetUnknown(MFSampleExtension_Token_mfp, token);
+                if (st) st->event_unk(MEMediaSample, smp);
+            }
         }
         if (buf) buf->Release();
         if (smp) smp->Release();
@@ -510,6 +562,8 @@ public:
     }
 };
 
+ULONG WINAPI WaveMediaStream::AddRef() { return src_->AddRef(); }
+ULONG WINAPI WaveMediaStream::Release() { return src_->Release(); }
 HRESULT WINAPI WaveMediaStream::GetMediaSource(IMFMediaSource_ **out)
 {
     if (!out) return E_POINTER;
@@ -549,14 +603,13 @@ HRESULT try_open_wave_source(IMFByteStream_ *bs, IMFMediaSource_ **out)
     DWORD rate = 0, avg_bps = 0;
     QWORD data_off = 0, data_size = 0;
     QWORD pos = 12;
-    while (pos + 8 <= len) {
+    while (len >= 8 && pos <= len - 8) {
         if (bs->SetCurrentPosition(pos) < 0) break;
         uint8_t chdr[8];
         if (bs_read_exact(bs, chdr, 8) < 0) break;
         DWORD csz = read_le32(chdr + 4);
         QWORD payload = pos + 8;
-        if (payload > len) break;
-        if (!memcmp(chdr, "fmt ", 4) && csz >= 16 && payload + 16 <= len) {
+        if (!memcmp(chdr, "fmt ", 4) && csz >= 16 && len - payload >= 16) {
             uint8_t fmt[16];
             if (bs_read_exact(bs, fmt, 16) < 0) break;
             tag = read_le16(fmt + 0);
@@ -568,20 +621,32 @@ HRESULT try_open_wave_source(IMFByteStream_ *bs, IMFMediaSource_ **out)
             have_fmt = true;
         } else if (!memcmp(chdr, "data", 4)) {
             data_off = payload;
-            data_size = (payload + csz <= len) ? (QWORD)csz : (len - payload);
+            data_size = ((QWORD)csz <= len - payload) ? (QWORD)csz : (len - payload);
             have_data = true;
         }
         if (have_fmt && have_data) break;
         QWORD adv = (QWORD)csz + (csz & 1u);
-        if (payload + adv <= pos) break;
+        if (adv > len - payload) break;
         pos = payload + adv;
     }
-    if (!have_fmt || !have_data || (tag != 1 && tag != 3) || !ch || !rate || !bits)
+    if (!have_fmt || !have_data || (tag != 1 && tag != 3))
         return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
-    if (!ba) ba = (WORD)(ch * (bits / 8));
-    if (!ba) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
-    if (!avg_bps) avg_bps = rate * ba;
-    if (!avg_bps) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+    if (!ch || ch > 64 || !rate || rate > (DWORD)INT_MAX)
+        return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+    if (tag == 1) {
+        if (bits != 8 && bits != 16 && bits != 24 && bits != 32) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+    } else {
+        if (bits != 32 && bits != 64) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+    }
+    uint32_t min_ba = (uint32_t)ch * (uint32_t)(bits / 8);
+    if (!ba) {
+        if (min_ba > 0xFFFFu) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+        ba = (WORD)min_ba;
+    }
+    if ((uint32_t)ba < min_ba) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+    uint64_t calc_avg = (uint64_t)rate * (uint64_t)ba;
+    if (calc_avg > UINT32_MAX) return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+    if (!avg_bps) avg_bps = (DWORD)calc_avg;
 
     IMFMediaType_ *mt = nullptr;
     HRESULT hr = tt_mf_create_media_type(&mt);
@@ -608,7 +673,7 @@ HRESULT try_open_wave_source(IMFByteStream_ *bs, IMFMediaSource_ **out)
     hr = tt_mf_create_presentation_descriptor(1, &sd, &pd);
     if (hr < 0) { sd->Release(); return hr; }
     pd->SelectStream(0);
-    LONGLONG dur = (LONGLONG)((double)(data_size / ba) * 10000000.0 / (double)rate);
+    LONGLONG dur = frames_to_100ns(data_size / (uint64_t)ba, rate);
     pd->SetUINT64(MF_PD_DURATION, (ULONGLONG)(dur > 0 ? dur : 0));
 
     *out = new WaveMediaSource(bs, pd, sd, data_off, data_size, rate, avg_bps, ba, dur);
@@ -640,7 +705,6 @@ public:
     LONGLONG start_pos_ = 0, stop_pos_ = 0;
     DWORD characteristics_ = 0;
     LONGLONG duration_ = 0;
-    bool has_duration_ = false;
     UINT vw_ = 0, vh_ = 0, par_n_ = 1, par_d_ = 1;
     std::vector<tt::IUnknown *> stream_sinks_;
     IPropertyStore_mfp *metadata_ = nullptr;
@@ -727,7 +791,6 @@ struct Cmd {
     DWORD_PTR user_data = 0;
     LONGLONG pos = 0;
     float rate = 1.0f;
-    bool auto_set = false;
     bool auto_play = false;
 };
 
@@ -781,7 +844,6 @@ public:
     IMFRateSupport_ *ratesup_ = nullptr;
     IMFVideoDisplayControl_ *vdc_ = nullptr;
     bool topo_ready_ = false;
-    bool pending_play_ = false;
     bool session_started_ = false;
     bool session_paused_ = false;
 
@@ -818,6 +880,17 @@ public:
     void ref() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     void unref() { if (!__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL)) delete this; }
 
+    /* CAS weak-to-strong pin for external COM refs: never resurrects app_refs_ from 0 -> 1 (C1). */
+    bool try_add_app_ref()
+    {
+        LONG cur = __atomic_load_n(&app_refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&app_refs_, &cur, cur + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+
     bool is_shutdown()
     {
         tt::ScopedLock l(lock_);
@@ -850,20 +923,30 @@ public:
         return true;
     }
 
-    void queue_cmd(Cmd &&c)
+    /* Atomically check shutdown_ and enqueue (M2); releases c unlocked if already shut down. */
+    bool queue_cmd(Cmd &&c)
     {
-        tt::ScopedLock l(lock_);
-        cmds_.push_back(std::move(c));
-        pthread_cond_broadcast(&cond_);
+        bool ok = false;
+        {
+            tt::ScopedLock l(lock_);
+            if (!shutdown_) {
+                cmds_.push_back(std::move(c));
+                pthread_cond_broadcast(&cond_);
+                ok = true;
+            }
+        }
+        if (!ok) release_cmd(c);
+        return ok;
     }
 
-    /* Fire callback unlocked; keep callback and optional MediaItem alive across the call. */
+    /* Fire callback unlocked; pin app_refs_ (C1), callback, and optional MediaItem across the call. */
     void fire_event(MFP_EVENT_HEADER_ *hdr, IMFPMediaItem_ *pin_item = nullptr)
     {
         IMFPMediaPlayerCallback_ *cb = nullptr;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_ || !callback_) return;
+            if (!try_add_app_ref()) return;
             cb = callback_;
             cb->AddRef();
             hdr->pMediaPlayer = this;
@@ -874,6 +957,7 @@ public:
         cb->OnMediaPlayerEvent(hdr);
         if (pin_item) pin_item->Release();
         cb->Release();
+        Release();   /* matches try_add_app_ref() */
     }
 
     static void worker_main(void *p) { ((MediaPlayer *)p)->worker(); }
@@ -901,6 +985,17 @@ public:
         }
         pthread_mutex_unlock(&lock_);
         teardown_session(true);
+        /* Drain remaining commands and release callback_ on Shutdown to break COM cycles (M1). */
+        std::deque<Cmd> drop_cmds;
+        IMFPMediaPlayerCallback_ *drop_cb = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            drop_cmds.swap(cmds_);
+            drop_cb = callback_;
+            callback_ = nullptr;
+        }
+        for (auto &c : drop_cmds) release_cmd(c);
+        if (drop_cb) drop_cb->Release();
         pthread_mutex_lock(&lock_);
         worker_done_ = true;
         pthread_cond_broadcast(&cond_);
@@ -1005,7 +1100,6 @@ public:
             rs = ratesup_; ratesup_ = nullptr;
             vdc = vdc_; vdc_ = nullptr;
             topo_ready_ = false;
-            pending_play_ = false;
             session_started_ = false;
             session_paused_ = false;
             if (clear_item_and_effects) {
@@ -1251,6 +1345,20 @@ public:
         if (old_item) old_item->Release();
 
         HRESULT hr = build_session_for_item(item);
+        if (hr < 0) {
+            /* Roll back current_item_ & state_ on session build failure (L2). */
+            MediaItem *drop = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                if (current_item_ == item) {
+                    drop = current_item_;
+                    current_item_ = nullptr;
+                    pos_ = 0;
+                    if (!shutdown_) state_ = MFP_MEDIAPLAYER_STATE_EMPTY_;
+                }
+            }
+            if (drop) drop->Release();
+        }
         MFP_MEDIAITEM_SET_EVENT_ ev = {};
         ev.header.eEventType = MFP_EVENT_TYPE_MEDIAITEM_SET_;
         ev.header.hrEvent = hr;
@@ -1293,7 +1401,6 @@ public:
         IMFMediaSession_ *s = nullptr;
         MediaItem *item = nullptr;
         PROPVARIANT pv = {};
-        bool use_pos = false;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_ || !current_item_) return;
@@ -1304,7 +1411,6 @@ public:
             if (!session_paused_) {
                 pv.vt = VT_I8;
                 pv.hVal = pos_;
-                use_pos = true;
             }
             state_ = MFP_MEDIAPLAYER_STATE_PLAYING_;
             session_started_ = true;
@@ -1312,7 +1418,7 @@ public:
         }
         HRESULT hr = S_OK;
         if (s) {
-            hr = s->Start(&GUID_NULL_, use_pos ? &pv : &pv);
+            hr = s->Start(&GUID_NULL_, &pv);
             s->Release();
         }
         MFP_PLAY_EVENT_ ev = {};
@@ -1580,9 +1686,6 @@ public:
             ev.pMediaItem = item;
             ev.dwUserData = c.user_data;
             fire_event(&ev.header, item);
-            if (hr >= 0 && item && c.auto_set) {
-                do_set_item(item, c.auto_play);
-            }
             if (item) item->Release();
             break;
         }
@@ -1677,57 +1780,51 @@ public:
     /* ---- IMFPMediaPlayer ---- */
     HRESULT WINAPI Play() override
     {
-        {
-            tt::ScopedLock l(lock_);
-            if (shutdown_) return MF_E_SHUTDOWN;
-            if (!current_item_ && pending_set_count_ <= 0) return MF_E_INVALIDREQUEST;
-        }
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (!current_item_ && pending_set_count_ <= 0) return MF_E_INVALIDREQUEST;
         Cmd c; c.kind = C_PLAY;
-        queue_cmd(std::move(c));
+        cmds_.push_back(std::move(c));
+        pthread_cond_broadcast(&cond_);
         return S_OK;
     }
     HRESULT WINAPI Pause() override
     {
-        {
-            tt::ScopedLock l(lock_);
-            if (shutdown_) return MF_E_SHUTDOWN;
-            if (!current_item_ && pending_set_count_ <= 0) return MF_E_INVALIDREQUEST;
-        }
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (!current_item_ && pending_set_count_ <= 0) return MF_E_INVALIDREQUEST;
         Cmd c; c.kind = C_PAUSE;
-        queue_cmd(std::move(c));
+        cmds_.push_back(std::move(c));
+        pthread_cond_broadcast(&cond_);
         return S_OK;
     }
     HRESULT WINAPI Stop() override
     {
-        {
-            tt::ScopedLock l(lock_);
-            if (shutdown_) return MF_E_SHUTDOWN;
-            if (!current_item_ && pending_set_count_ <= 0) return MF_E_INVALIDREQUEST;
-        }
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (!current_item_ && pending_set_count_ <= 0) return MF_E_INVALIDREQUEST;
         Cmd c; c.kind = C_STOP;
-        queue_cmd(std::move(c));
+        cmds_.push_back(std::move(c));
+        pthread_cond_broadcast(&cond_);
         return S_OK;
     }
     HRESULT WINAPI FrameStep() override
     {
-        {
-            tt::ScopedLock l(lock_);
-            if (shutdown_) return MF_E_SHUTDOWN;
-            if (!current_item_ && pending_set_count_ <= 0) return MF_E_INVALIDREQUEST;
-        }
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (!current_item_ && pending_set_count_ <= 0) return MF_E_INVALIDREQUEST;
         Cmd c; c.kind = C_FRAME_STEP;
-        queue_cmd(std::move(c));
+        cmds_.push_back(std::move(c));
+        pthread_cond_broadcast(&cond_);
         return S_OK;
     }
     HRESULT WINAPI SetPosition(const GUID *guidPositionType, const PROPVARIANT *pvPositionValue) override
     {
         if (!guidPositionType || !pvPositionValue) return E_POINTER;
-        {
+        if (!guid_eq(*guidPositionType, GUID_NULL_)) {
             tt::ScopedLock l(lock_);
-            if (shutdown_) return MF_E_SHUTDOWN;
-            if (!current_item_ && pending_set_count_ <= 0) return MF_E_INVALIDREQUEST;
+            return shutdown_ ? MF_E_SHUTDOWN : E_INVALIDARG;
         }
-        if (!guid_eq(*guidPositionType, GUID_NULL_)) return E_INVALIDARG;
         LONGLONG target = 0;
         if (pvPositionValue->vt == VT_I8) {
             if (pvPositionValue->hVal < 0) return E_INVALIDARG;
@@ -1738,8 +1835,12 @@ public:
         } else {
             return E_INVALIDARG;
         }
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (!current_item_ && pending_set_count_ <= 0) return MF_E_INVALIDREQUEST;
         Cmd c; c.kind = C_SEEK; c.pos = target;
-        queue_cmd(std::move(c));
+        cmds_.push_back(std::move(c));
+        pthread_cond_broadcast(&cond_);
         return S_OK;
     }
     HRESULT WINAPI GetPosition(const GUID *guidPositionType, PROPVARIANT *pvPositionValue) override
@@ -1787,16 +1888,14 @@ public:
     {
         if (std::isnan(flRate) || std::isinf(flRate) || flRate <= 0.0f || flRate > 8.0f) {
             tt::ScopedLock l(lock_);
-            if (shutdown_) return MF_E_SHUTDOWN;
-            return MF_E_UNSUPPORTED_RATE;
+            return shutdown_ ? MF_E_SHUTDOWN : MF_E_UNSUPPORTED_RATE;
         }
-        {
-            tt::ScopedLock l(lock_);
-            if (shutdown_) return MF_E_SHUTDOWN;
-            rate_ = flRate;
-        }
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        rate_ = flRate;
         Cmd c; c.kind = C_RATE; c.rate = flRate;
-        queue_cmd(std::move(c));
+        cmds_.push_back(std::move(c));
+        pthread_cond_broadcast(&cond_);
         return S_OK;
     }
     HRESULT WINAPI GetRate(float *pflRate) override
@@ -1857,8 +1956,7 @@ public:
         c.kind = C_CREATE_URL;
         c.url.assign((const char16_t *)pwszURL);
         c.user_data = dwUserData;
-        queue_cmd(std::move(c));
-        return S_OK;
+        return queue_cmd(std::move(c)) ? S_OK : MF_E_SHUTDOWN;
     }
     HRESULT WINAPI CreateMediaItemFromObject(tt::IUnknown *pIUnknownObj, BOOL fSync, DWORD_PTR dwUserData, IMFPMediaItem_ **ppMediaItem) override
     {
@@ -1881,36 +1979,34 @@ public:
         c.obj = pIUnknownObj;
         c.obj->AddRef();
         c.user_data = dwUserData;
-        queue_cmd(std::move(c));
-        return S_OK;
+        return queue_cmd(std::move(c)) ? S_OK : MF_E_SHUTDOWN;
     }
     HRESULT WINAPI SetMediaItem(IMFPMediaItem_ *pIMFPMediaItem) override
     {
         if (!pIMFPMediaItem) return E_POINTER;
         MediaItem *item = MediaItem::unwrap(pIMFPMediaItem);
         if (!item || item->player_ != this) return E_INVALIDARG;
+        item->AddRef();
+        bool ok = false;
         {
             tt::ScopedLock l(lock_);
-            if (shutdown_) return MF_E_SHUTDOWN;
-            pending_set_count_++;
-            Cmd c;
-            c.kind = C_SET_ITEM;
-            c.item = item;
-            c.item->AddRef();
-            cmds_.push_back(std::move(c));
-            pthread_cond_broadcast(&cond_);
+            if (!shutdown_) {
+                pending_set_count_++;
+                Cmd c;
+                c.kind = C_SET_ITEM;
+                c.item = item;
+                cmds_.push_back(std::move(c));
+                pthread_cond_broadcast(&cond_);
+                ok = true;
+            }
         }
+        if (!ok) { item->Release(); return MF_E_SHUTDOWN; }
         return S_OK;
     }
     HRESULT WINAPI ClearMediaItem() override
     {
-        {
-            tt::ScopedLock l(lock_);
-            if (shutdown_) return MF_E_SHUTDOWN;
-        }
         Cmd c; c.kind = C_CLEAR_ITEM;
-        queue_cmd(std::move(c));
-        return S_OK;
+        return queue_cmd(std::move(c)) ? S_OK : MF_E_SHUTDOWN;
     }
     HRESULT WINAPI GetMediaItem(IMFPMediaItem_ **ppIMFPMediaItem) override
     {
@@ -1933,14 +2029,13 @@ public:
     }
     HRESULT WINAPI SetVolume(float flVolume) override
     {
-        {
-            tt::ScopedLock l(lock_);
-            if (shutdown_) return MF_E_SHUTDOWN;
-            if (std::isnan(flVolume) || flVolume < 0.0f || flVolume > 1.0f) return E_INVALIDARG;
-            volume_ = flVolume;
-        }
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (std::isnan(flVolume) || flVolume < 0.0f || flVolume > 1.0f) return E_INVALIDARG;
+        volume_ = flVolume;
         Cmd c; c.kind = C_VOLUME;
-        queue_cmd(std::move(c));
+        cmds_.push_back(std::move(c));
+        pthread_cond_broadcast(&cond_);
         return S_OK;
     }
     HRESULT WINAPI GetBalance(float *pflBalance) override
@@ -1953,14 +2048,13 @@ public:
     }
     HRESULT WINAPI SetBalance(float flBalance) override
     {
-        {
-            tt::ScopedLock l(lock_);
-            if (shutdown_) return MF_E_SHUTDOWN;
-            if (std::isnan(flBalance) || flBalance < -1.0f || flBalance > 1.0f) return E_INVALIDARG;
-            balance_ = flBalance;
-        }
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        if (std::isnan(flBalance) || flBalance < -1.0f || flBalance > 1.0f) return E_INVALIDARG;
+        balance_ = flBalance;
         Cmd c; c.kind = C_VOLUME;
-        queue_cmd(std::move(c));
+        cmds_.push_back(std::move(c));
+        pthread_cond_broadcast(&cond_);
         return S_OK;
     }
     HRESULT WINAPI GetMute(BOOL *pfMute) override
@@ -1973,13 +2067,12 @@ public:
     }
     HRESULT WINAPI SetMute(BOOL fMute) override
     {
-        {
-            tt::ScopedLock l(lock_);
-            if (shutdown_) return MF_E_SHUTDOWN;
-            mute_ = fMute ? TRUE : FALSE;
-        }
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        mute_ = fMute ? TRUE : FALSE;
         Cmd c; c.kind = C_VOLUME;
-        queue_cmd(std::move(c));
+        cmds_.push_back(std::move(c));
+        pthread_cond_broadcast(&cond_);
         return S_OK;
     }
     HRESULT WINAPI GetNativeVideoSize(SIZE *pszVideo, SIZE *pszARVideo) override
@@ -1996,8 +2089,10 @@ public:
         if (vdc) {
             HRESULT hr = vdc->GetNativeVideoSize(pszVideo, pszARVideo);
             vdc->Release();
-            if (item) item->Release();
-            if (hr >= 0) return hr;
+            if (hr >= 0) {
+                if (item) item->Release();
+                return hr;
+            }
         }
         if (!item) return MF_E_NOT_FOUND;
         UINT w = 0, h = 0, pn = 1, pd = 1;
@@ -2033,8 +2128,10 @@ public:
         }
         UINT w = 0, h = 0;
         if (item) {
-            tt::ScopedLock l(item->lock_);
-            w = item->vw_; h = item->vh_;
+            {
+                tt::ScopedLock l(item->lock_);
+                w = item->vw_; h = item->vh_;
+            }
             item->Release();
         }
         if (!w || !h) return MF_E_NOT_FOUND;
@@ -2051,13 +2148,12 @@ public:
             pnrcSource->right > 1.0f || pnrcSource->bottom > 1.0f ||
             pnrcSource->left > pnrcSource->right || pnrcSource->top > pnrcSource->bottom)
             return E_INVALIDARG;
-        {
-            tt::ScopedLock l(lock_);
-            if (shutdown_) return MF_E_SHUTDOWN;
-            src_rect_ = *pnrcSource;
-        }
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        src_rect_ = *pnrcSource;
         Cmd c; c.kind = C_VIDEO_CFG;
-        queue_cmd(std::move(c));
+        cmds_.push_back(std::move(c));
+        pthread_cond_broadcast(&cond_);
         return S_OK;
     }
     HRESULT WINAPI GetVideoSourceRect(MFVideoNormalizedRect_ *pnrcSource) override
@@ -2071,13 +2167,12 @@ public:
     HRESULT WINAPI SetAspectRatioMode(DWORD dwAspectRatioMode) override
     {
         if (dwAspectRatioMode & ~0xFu) return E_INVALIDARG;
-        {
-            tt::ScopedLock l(lock_);
-            if (shutdown_) return MF_E_SHUTDOWN;
-            ar_mode_ = dwAspectRatioMode;
-        }
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        ar_mode_ = dwAspectRatioMode;
         Cmd c; c.kind = C_VIDEO_CFG;
-        queue_cmd(std::move(c));
+        cmds_.push_back(std::move(c));
+        pthread_cond_broadcast(&cond_);
         return S_OK;
     }
     HRESULT WINAPI GetAspectRatioMode(DWORD *pdwAspectRatioMode) override
@@ -2113,13 +2208,12 @@ public:
     }
     HRESULT WINAPI SetBorderColor(DWORD Clr) override
     {
-        {
-            tt::ScopedLock l(lock_);
-            if (shutdown_) return MF_E_SHUTDOWN;
-            border_color_ = Clr;
-        }
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        border_color_ = Clr;
         Cmd c; c.kind = C_VIDEO_CFG;
-        queue_cmd(std::move(c));
+        cmds_.push_back(std::move(c));
+        pthread_cond_broadcast(&cond_);
         return S_OK;
     }
     HRESULT WINAPI GetBorderColor(DWORD *pClr) override
@@ -2133,10 +2227,16 @@ public:
     HRESULT WINAPI InsertEffect(tt::IUnknown *pEffect, BOOL fOptional) override
     {
         if (!pEffect) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        pEffect->AddRef();
-        effects_.push_back({ pEffect, fOptional ? TRUE : FALSE });
+        pEffect->AddRef();   /* outside lock_ (L1) */
+        bool ok = false;
+        {
+            tt::ScopedLock l(lock_);
+            if (!shutdown_) {
+                effects_.push_back({ pEffect, fOptional ? TRUE : FALSE });
+                ok = true;
+            }
+        }
+        if (!ok) { pEffect->Release(); return MF_E_SHUTDOWN; }
         return S_OK;
     }
     HRESULT WINAPI RemoveEffect(tt::IUnknown *pEffect) override
@@ -2172,25 +2272,35 @@ public:
     HRESULT WINAPI Shutdown() override
     {
         DWORD cur_tid = ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentThreadId"))();
-        bool wait_worker = false;
+        std::deque<Cmd> drop_cmds;
+        IMFPMediaPlayerCallback_ *drop_cb = nullptr;
+        bool need_direct_teardown = false;
         {
             tt::ScopedLock l(lock_);
             if (!shutdown_) {
                 shutdown_ = true;
                 state_ = MFP_MEDIAPLAYER_STATE_SHUTDOWN_;
-                Cmd c; c.kind = C_SHUTDOWN;
-                cmds_.push_back(std::move(c));
-                pthread_cond_broadcast(&cond_);
+                if (worker_started_) {
+                    Cmd c; c.kind = C_SHUTDOWN;
+                    cmds_.push_back(std::move(c));
+                    pthread_cond_broadcast(&cond_);
+                } else {
+                    drop_cmds.swap(cmds_);
+                    drop_cb = callback_;
+                    callback_ = nullptr;
+                    need_direct_teardown = true;
+                }
             }
-            if (worker_started_ && !worker_done_ && worker_tid_ != cur_tid)
-                wait_worker = true;
-            if (wait_worker) {
+            if (worker_started_ && !worker_done_ && worker_tid_ != cur_tid) {
                 while (!worker_done_) {
                     if (worker_tid_ == cur_tid) break;
                     pthread_cond_wait(&cond_, &lock_);
                 }
             }
         }
+        if (need_direct_teardown) teardown_session(true);
+        for (auto &c : drop_cmds) release_cmd(c);
+        if (drop_cb) drop_cb->Release();
         return S_OK;
     }
 };
@@ -2295,7 +2405,6 @@ MediaItem::MediaItem(MediaPlayer *p, const WCHAR *url, tt::IUnknown *orig_obj, I
     ULONGLONG dur = 0;
     if (pd_ && pd_->GetUINT64(MF_PD_DURATION, &dur) >= 0) {
         duration_ = (LONGLONG)dur;
-        has_duration_ = true;
     }
 
     DWORD n = 0;
@@ -2360,9 +2469,9 @@ HRESULT WINAPI MediaItem::GetMediaPlayer(IMFPMediaPlayer_ **ppMediaPlayer)
 {
     if (!ppMediaPlayer) return E_POINTER;
     *ppMediaPlayer = nullptr;
-    if (player_->is_shutdown()) return MF_E_SHUTDOWN;
+    if (player_->is_shutdown() || !player_->try_add_app_ref()) return MF_E_SHUTDOWN;
+    if (player_->is_shutdown()) { player_->Release(); return MF_E_SHUTDOWN; }
     *ppMediaPlayer = player_;
-    player_->AddRef();
     return S_OK;
 }
 HRESULT WINAPI MediaItem::GetURL(WCHAR **ppwszURL)
@@ -2592,13 +2701,21 @@ HRESULT WINAPI MediaItem::GetCharacteristics(DWORD *pCharacteristics)
 HRESULT WINAPI MediaItem::SetStreamSink(DWORD dwStreamIndex, tt::IUnknown *pMediaSink)
 {
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
+    if (pMediaSink) pMediaSink->AddRef();   /* outside lock_ (L1) */
     tt::IUnknown *old = nullptr;
+    HRESULT hr = S_OK;
     {
         tt::ScopedLock l(lock_);
-        if (dwStreamIndex >= stream_sinks_.size()) return E_INVALIDARG;
-        old = stream_sinks_[dwStreamIndex];
-        stream_sinks_[dwStreamIndex] = pMediaSink;
-        if (pMediaSink) pMediaSink->AddRef();
+        if (dwStreamIndex >= stream_sinks_.size()) {
+            hr = E_INVALIDARG;
+        } else {
+            old = stream_sinks_[dwStreamIndex];
+            stream_sinks_[dwStreamIndex] = pMediaSink;
+        }
+    }
+    if (hr < 0) {
+        if (pMediaSink) pMediaSink->Release();
+        return hr;
     }
     if (old) old->Release();
     return S_OK;

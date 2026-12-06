@@ -1302,7 +1302,7 @@ HRESULT archive_bs_write_all(IMFByteStream_ *bs, const BYTE *buf, ULONG len)
         ULONG done = 0;
         HRESULT hr = bs->Write(buf + off, len - off, &done);
         if (hr < 0) return hr;
-        if (!done) return E_FAIL;
+        if (!done || done > len - off) return E_FAIL;
         off += done;
     }
     return S_OK;
@@ -1701,25 +1701,32 @@ public:
         uint32_t data_sz = (uint32_t)wav_data_bytes_;
         uint32_t riff_sz = (wav_header_size_ - 8u) + data_sz + pad;
         DWORD caps = 0;
-        bool seekable = (bs->GetCapabilities(&caps) < 0) || !caps || (caps & 4u /* MFBYTESTREAM_IS_SEEKABLE */);
+        HRESULT cap_hr = bs->GetCapabilities(&caps);
+        bool explicit_seek = (cap_hr >= 0) && ((caps & 4u /* MFBYTESTREAM_IS_SEEKABLE */) != 0);
+        bool seekable = (cap_hr < 0) || !caps || explicit_seek;
         if (seekable) {
             uint8_t le[4];
             archive_put_le32(le, riff_sz);
-            if (bs->SetCurrentPosition(wav_base_pos_ + 4) >= 0)
-                hr = archive_bs_write_all(bs, le, 4);
+            HRESULT shr = bs->SetCurrentPosition(wav_base_pos_ + 4);
+            if (shr >= 0) hr = archive_bs_write_all(bs, le, 4);
+            else if (explicit_seek) hr = shr;
             if (hr >= 0 && wav_fact_off_) {
                 uint32_t samples = wav_block_align_ ? (uint32_t)(wav_data_bytes_ / wav_block_align_) : 0u;
                 archive_put_le32(le, samples);
-                if (bs->SetCurrentPosition(wav_base_pos_ + wav_fact_off_) >= 0)
-                    hr = archive_bs_write_all(bs, le, 4);
+                shr = bs->SetCurrentPosition(wav_base_pos_ + wav_fact_off_);
+                if (shr >= 0) hr = archive_bs_write_all(bs, le, 4);
+                else if (explicit_seek) hr = shr;
             }
             if (hr >= 0) {
                 archive_put_le32(le, data_sz);
-                if (bs->SetCurrentPosition(wav_base_pos_ + wav_data_size_off_) >= 0)
-                    hr = archive_bs_write_all(bs, le, 4);
+                shr = bs->SetCurrentPosition(wav_base_pos_ + wav_data_size_off_);
+                if (shr >= 0) hr = archive_bs_write_all(bs, le, 4);
+                else if (explicit_seek) hr = shr;
             }
-            if (hr >= 0)
-                bs->SetCurrentPosition(wav_base_pos_ + wav_header_size_ + wav_data_bytes_ + pad);
+            if (hr >= 0) {
+                shr = bs->SetCurrentPosition(wav_base_pos_ + wav_header_size_ + wav_data_bytes_ + pad);
+                if (shr < 0 && explicit_seek) hr = shr;
+            }
         }
         wav_finalized_ = true;
         return hr;
