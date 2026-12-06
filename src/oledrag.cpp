@@ -615,11 +615,7 @@ static WINAPI LONG tt_TitaniaInjectDrag(int kind, HWND top, int x, int y, const 
 
 /* ---- CLSID_DragDropHelper: IDragSourceHelper2 (the drag image; the compositor draws it over every
  * window, so IDropTargetHelper, the target's side, has nothing to do) ---- */
-namespace {
-TT_GUID(CLSID_DragDropHelper_, 0x4657278A, 0x411B, 0x11D2, 0x83, 0x9A, 0x00, 0xC0, 0x4F, 0xD9, 0x18, 0xD0);
-TT_GUID(IID_IDropTargetHelper_, 0x4657278B, 0x411B, 0x11D2, 0x83, 0x9A, 0x00, 0xC0, 0x4F, 0xD9, 0x18, 0xD0);
-TT_GUID(IID_IDragSourceHelper_, 0xDE5BF786, 0x477A, 0x11D2, 0x83, 0x9D, 0x00, 0xC0, 0x4F, 0xD9, 0x18, 0xD0);
-TT_GUID(IID_IDragSourceHelper2_, 0x83E07D0D, 0x0C5F, 0x4163, 0xBF, 0x1A, 0x60, 0xB2, 0x74, 0x05, 0x1E, 0x40);
+namespace tt_oledrag_com {
 struct SHDRAGIMAGE_ { SIZE size; POINT offset; HANDLE bmp; DWORD key; };
 struct IDragSourceHelper2_ : tt::IUnknown {
     virtual HRESULT WINAPI InitializeFromBitmap(SHDRAGIMAGE_ *img, IDataObject_ *data) = 0;
@@ -633,6 +629,13 @@ struct IDropTargetHelper_ : tt::IUnknown {
     virtual HRESULT WINAPI Drop(IDataObject_ *data, POINT *pt, DWORD effect) = 0;
     virtual HRESULT WINAPI Show(BOOL show) = 0;
 };
+} // namespace tt_oledrag_com
+namespace {
+using namespace tt_oledrag_com;
+TT_GUID(CLSID_DragDropHelper_, 0x4657278A, 0x411B, 0x11D2, 0x83, 0x9A, 0x00, 0xC0, 0x4F, 0xD9, 0x18, 0xD0);
+TT_GUID(IID_IDropTargetHelper_, 0x4657278B, 0x411B, 0x11D2, 0x83, 0x9A, 0x00, 0xC0, 0x4F, 0xD9, 0x18, 0xD0);
+TT_GUID(IID_IDragSourceHelper_, 0xDE5BF786, 0x477A, 0x11D2, 0x83, 0x9D, 0x00, 0xC0, 0x4F, 0xD9, 0x18, 0xD0);
+TT_GUID(IID_IDragSourceHelper2_, 0x83E07D0D, 0x0C5F, 0x4163, 0xBF, 0x1A, 0x60, 0xB2, 0x74, 0x05, 0x1E, 0x40);
 struct DragHelper;
 struct DropTargetHelper final : IDropTargetHelper_ {   /* a tear-off sharing the helper's count */
     DragHelper *o;

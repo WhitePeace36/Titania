@@ -164,6 +164,10 @@ constexpr int      MAX_LIST_DEPTH         = 8;
 constexpr int32_t  MAX_FRAME_DIM          = 16384;
 constexpr uint64_t MAX_FRAME_PIXELS       = 64ULL * 1024ULL * 1024ULL;
 
+} // namespace
+
+namespace tt_avifil_com {
+
 /* ================================================================== Windows ABI structs */
 
 struct RECT_ {
@@ -368,6 +372,11 @@ struct IGetFrame_ : tt::IUnknown {
     virtual HRESULT WINAPI End() = 0;
     virtual HRESULT WINAPI SetFormat(BITMAPINFOHEADER_ *lpbi, void *lpBits, int x, int y, int dx, int dy) = 0;
 };
+
+} // namespace tt_avifil_com
+
+namespace {
+using namespace tt_avifil_com;
 
 /* ================================================================== low-level helpers */
 

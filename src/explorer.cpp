@@ -328,10 +328,17 @@ public:
     HRESULT WINAPI ProcessAttachDetach(short) override { return S_OK; }
 };
 
+} // namespace
+
+namespace tt_explorer_com {
 struct IClassFactory_ : tt::IUnknown {
     virtual HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) = 0;
     virtual HRESULT WINAPI LockServer(BOOL lock) = 0;
 };
+} // namespace tt_explorer_com
+
+namespace {
+using tt_explorer_com::IClassFactory_;
 class Factory final : public IClassFactory_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override

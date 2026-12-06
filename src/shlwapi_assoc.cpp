@@ -111,6 +111,9 @@ HRESULT return_data(const std::vector<BYTE> &d, void *out, DWORD *len)
     return S_OK;
 }
 
+} // namespace
+
+namespace tt_shlwapi_assoc_com {
 struct IQueryAssociations_ : tt::IUnknown {
     virtual HRESULT WINAPI Init(DWORD flags, const WCHAR *assoc, HANDLE progid, HWND hwnd) = 0;
     virtual HRESULT WINAPI GetString(DWORD flags, int str, const WCHAR *extra, WCHAR *out, DWORD *len) = 0;
@@ -118,6 +121,10 @@ struct IQueryAssociations_ : tt::IUnknown {
     virtual HRESULT WINAPI GetData(DWORD flags, int data, const WCHAR *extra, void *out, DWORD *len) = 0;
     virtual HRESULT WINAPI GetEnum(DWORD flags, int what, const WCHAR *extra, const GUID &iid, void **out) = 0;
 };
+} // namespace tt_shlwapi_assoc_com
+
+namespace {
+using tt_shlwapi_assoc_com::IQueryAssociations_;
 
 struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_> {
     HANDLE source = nullptr;   /* the key the association was named by (.ext, ProgID, CLSID, application) */

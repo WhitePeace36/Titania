@@ -244,7 +244,7 @@ HRESULT open_device(Voice *v, LPCWSTR device, UINT32 ch, UINT32 rate)
     v->in_ch = ch ? ch : mix ? mix->nChannels : 2;
     v->in_rate = rate ? rate : mix ? mix->nSamplesPerSec : 48000;
     v->in_mask = !ch && mask && (UINT32)__builtin_popcount(mask) == v->in_ch ? mask : default_mask(v->in_ch);
-    free(mix);
+    tt_heap_free(mix);
     WAVEFORMATEXTENSIBLE f = {};
     f.Format.wFormatTag = 0xFFFE; f.Format.nChannels = (WORD)v->in_ch; f.Format.nSamplesPerSec = v->in_rate;
     f.Format.wBitsPerSample = 32; f.Format.nBlockAlign = (WORD)(4 * v->in_ch); f.Format.nAvgBytesPerSec = v->in_rate * 4 * v->in_ch;

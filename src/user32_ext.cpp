@@ -72,10 +72,39 @@ static WINAPI int tt_LoadStringA(HINSTANCE inst, UINT id, LPSTR buf, int n)
 namespace {
 typedef struct { BYTE fVirt; WORD key; WORD cmd; } ACCEL_;
 struct accel_table { uint32_t magic = 0x41434345; std::vector<ACCEL_> e; };
+constexpr uint32_t ACCEL_HANDLE_TAG = 0x00B00000u;
+constexpr size_t MAX_ACCEL_HANDLES = 65536;
+struct accel_slot { accel_table *a = nullptr; uint8_t gen = 0; HANDLE handle = nullptr; };
 pthread_mutex_t accel_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<accel_table *> accels;
-accel_table *get_accel(HANDLE h) { tt::ScopedLock l(accel_lock); for (accel_table *a : accels) if ((HANDLE)a == h) return a; return nullptr; }
-HANDLE new_accel(std::vector<ACCEL_> e) { accel_table *a = new accel_table(); a->e = std::move(e); tt::ScopedLock l(accel_lock); accels.push_back(a); return (HANDLE)a; }
+std::vector<accel_slot> accel_slots;
+accel_table *get_accel(HANDLE h)
+{
+    uintptr_t raw = (uintptr_t)h;
+    if (!raw || raw > 0x7FFFFFFFu) return nullptr;
+    uint32_t v = (uint32_t)raw;
+    if ((v & 0x00F00003u) != ACCEL_HANDLE_TAG) return nullptr;
+    size_t idx = (v >> 2) & 0xFFFFu;
+    tt::ScopedLock l(accel_lock);
+    if (idx >= accel_slots.size()) return nullptr;
+    return (accel_slots[idx].a && accel_slots[idx].handle == h) ? accel_slots[idx].a : nullptr;
+}
+HANDLE new_accel(std::vector<ACCEL_> e)
+{
+    tt::ScopedLock l(accel_lock);
+    size_t idx = 0;
+    while (idx < accel_slots.size() && accel_slots[idx].a) idx++;
+    if (idx >= MAX_ACCEL_HANDLES) return nullptr;
+    if (idx == accel_slots.size()) accel_slots.push_back({});
+    uint8_t gen = (uint8_t)((accel_slots[idx].gen + 1u) & 0x7Fu);
+    if (!gen) gen = 1;
+    accel_table *a = new accel_table();
+    a->e = std::move(e);
+    HANDLE h = (HANDLE)(uintptr_t)(ACCEL_HANDLE_TAG | ((uint32_t)gen << 24) | ((uint32_t)idx << 2));
+    accel_slots[idx].a = a;
+    accel_slots[idx].gen = gen;
+    accel_slots[idx].handle = h;
+    return h;
+}
 }
 static WINAPI HANDLE tt_LoadAcceleratorsW(HINSTANCE inst, LPCWSTR name)
 {
@@ -102,9 +131,17 @@ static WINAPI HANDLE tt_CreateAcceleratorTableW(const ACCEL_ *a, int n)
 }
 static WINAPI BOOL tt_DestroyAcceleratorTable(HANDLE h)
 {
+    uintptr_t raw = (uintptr_t)h;
+    if (!raw || raw > 0x7FFFFFFFu) return FALSE;
+    uint32_t v = (uint32_t)raw;
+    if ((v & 0x00F00003u) != ACCEL_HANDLE_TAG) return FALSE;
+    size_t idx = (v >> 2) & 0xFFFFu;
     tt::ScopedLock l(accel_lock);
-    for (size_t k = 0; k < accels.size(); k++) if ((HANDLE)accels[k] == h) { delete accels[k]; accels.erase(accels.begin() + (long)k); return TRUE; }
-    return FALSE;
+    if (idx >= accel_slots.size() || !accel_slots[idx].a || accel_slots[idx].handle != h) return FALSE;
+    delete accel_slots[idx].a;
+    accel_slots[idx].a = nullptr;
+    accel_slots[idx].handle = nullptr;
+    return TRUE;
 }
 static WINAPI int tt_CopyAcceleratorTableW(HANDLE h, ACCEL_ *out, int n)
 {

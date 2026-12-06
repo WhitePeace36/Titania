@@ -314,3 +314,6 @@ src/combase_ext.cpp     ^(p3_com_450|comrt|comlocal|marshal|export_parity|builti
 tests/p3_com_450.c      ^p3_com_450\b
 src/msvcrt_ext.cpp      ^(p3_crt_456|crt|crtext|export_parity|builtin)\b
 tests/p3_crt_456.c      ^p3_crt_456\b
+src/avifil32.cpp        ^(sibling_com_ipa_457|export_parity)\b
+src/usrmarshal.cpp      ^(sibling_com_ipa_457|marshal|rpcndr|comlocal)\b
+tests/sibling_com_ipa_457.c ^sibling_com_ipa_457\b

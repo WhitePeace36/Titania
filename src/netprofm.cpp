@@ -138,18 +138,33 @@ namespace {
     DISPATCH_INFO_STUBS                                                                                                      \
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
 
+} // namespace
+
+namespace tt_netprofm_com {
+struct CONNECTDATA_ { tt::IUnknown *unk; DWORD cookie; };
+template <class Item> struct IEnumBase : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG n, Item *out, ULONG *got) = 0;
+    virtual HRESULT WINAPI Skip(ULONG n) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumBase **out) = 0;
+};
+} // namespace tt_netprofm_com
+
+namespace {
+using tt_netprofm_com::CONNECTDATA_;
+using tt_netprofm_com::IEnumBase;
+
 /* a COM enumerator over a snapshot (IEnumVARIANT, IEnumConnections, IEnumConnectionPoints): holds a
  * reference to each item, hands out another */
-struct CONNECTDATA_ { tt::IUnknown *unk; DWORD cookie; };
 inline tt::IUnknown *unk_of(const CONNECTDATA_ &c) { return c.unk; }
 inline tt::IUnknown *unk_of(tt::IUnknown *u) { return u; }
 inline tt::IUnknown *unk_of(const VARIANT &v) { return v.pdispVal; }
-template <class Item> struct SnapEnum final : tt::Com<SnapEnum<Item>, tt::IUnknown> {
+template <class Item> struct SnapEnum final : tt::Com<SnapEnum<Item>, IEnumBase<Item>> {
     std::vector<Item> items; ULONG at = 0; const GUID *iid;
     SnapEnum(const std::vector<Item> &v, const GUID *i) : items(v), iid(i) { for (const Item &x : items) unk_of(x)->AddRef(); }
     ~SnapEnum() { for (const Item &x : items) unk_of(x)->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &i, void **out) override { return this->qi(i, out, { iid }); }
-    virtual HRESULT WINAPI Next(ULONG n, Item *out, ULONG *got)
+    HRESULT WINAPI Next(ULONG n, Item *out, ULONG *got) override
     {
         if (!out) return E_POINTER;
         if (n != 1 && !got) return E_INVALIDARG;
@@ -158,9 +173,9 @@ template <class Item> struct SnapEnum final : tt::Com<SnapEnum<Item>, tt::IUnkno
         if (got) *got = k;
         return k == n ? S_OK : S_FALSE;
     }
-    virtual HRESULT WINAPI Skip(ULONG n) { ULONG left = (ULONG)items.size() - at; at += n < left ? n : left; return n <= left ? S_OK : S_FALSE; }
-    virtual HRESULT WINAPI Reset() { at = 0; return S_OK; }
-    virtual HRESULT WINAPI Clone(SnapEnum **out) { if (!out) return E_POINTER; *out = new SnapEnum(items, iid); (*out)->at = at; return S_OK; }
+    HRESULT WINAPI Skip(ULONG n) override { ULONG left = (ULONG)items.size() - at; at += n < left ? n : left; return n <= left ? S_OK : S_FALSE; }
+    HRESULT WINAPI Reset() override { at = 0; return S_OK; }
+    HRESULT WINAPI Clone(IEnumBase<Item> **out) override { if (!out) return E_POINTER; auto *c = new SnapEnum(items, iid); c->at = at; *out = c; return S_OK; }
 };
 
 GUID derived(const uint8_t *adapter, uint8_t salt)   /* a network or connection ID: the adapter GUID, marked */

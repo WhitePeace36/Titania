@@ -2060,6 +2060,10 @@ HRESULT com_didevice7(const GUID &iid, void **out) { return new_devshell(iid, ou
  * "VID_xxxx&PID_xxxx" key with the product name as display name. Changing the configuration
  * needs the machine-wide joystick key: Acquire answers DIERR_INSUFFICIENTPRIVS as for a
  * standard (non-elevated) user, so the setters fail with DIERR_NOTACQUIRED. */
+} // namespace
+
+namespace tt_dinput_com {
+
 struct JOYPOS_ { DWORD x, y, z, r, u, v; };
 struct JOYREGHWCONFIG_ {
     DWORD hws_flags, hws_buttons, usage;
@@ -2074,14 +2078,6 @@ struct DIJOYTYPEINFO_ {
 };
 struct DIJOYUSERVALUES_ { DWORD dwSize; DWORD timeout; struct { JOYPOS_ jmin, jmax, jcenter; } range; JOYPOS_ dead; WCHAR wszGlobalDriver[256], wszGameportEmulator[256]; };
 static_assert(sizeof(DIJOYCONFIG_) == 1176 && sizeof(DIJOYTYPEINFO_) == 2092 && sizeof(DIJOYUSERVALUES_) == 1128, "dinputd.h layouts");
-constexpr DWORD JOYCONFIG_DX5 = 1160, JOYTYPEINFO_DX5 = 1060, JOYTYPEINFO_DX6 = 1576;
-constexpr DWORD DIJC_GUIDINSTANCE = 1, DIJC_REGHWCONFIGTYPE = 2, DIJC_GAIN = 4, DIJC_CALLOUT = 8, DIJC_WDMGAMEPORT = 0x10;
-constexpr DWORD DITC_REGHWSETTINGS = 1, DITC_CLSIDCONFIG = 2, DITC_DISPLAYNAME = 4, DITC_CALLOUT = 8, DITC_HARDWAREID = 0x10,
-                DITC_FLAGS1 = 0x20, DITC_FLAGS2 = 0x40, DITC_MAPFILE = 0x80;
-constexpr DWORD DIJU_USERVALUES = 1, DIJU_GLOBALDRIVER = 2, DIJU_GAMEPORTEMULATOR = 4;
-constexpr HRESULT DIERR_INSUFFICIENTPRIVS = (HRESULT)0x80040200, DIERR_NOMOREITEMS = (HRESULT)0x80070103, DIERR_CANCELLED = (HRESULT)0x80040401;
-constexpr DWORD JOY_HWS_HASZ = 1, JOY_HWS_HASPOV = 2, JOY_HWS_ISGAMEPAD = 0x20, JOY_HWS_ISCARCTRL = 0x40, JOY_HWS_HASR = 0x80000,
-                JOY_HWS_HASU = 0x800000, JOY_HWS_HASV = 0x1000000, JOY_US_PRESENT = 2, JOY_HW_CUSTOM = 1;
 
 typedef void *HKEY;
 struct IDirectInputJoyConfig8_ : tt::IUnknown {
@@ -2102,6 +2098,19 @@ struct IDirectInputJoyConfig8_ : tt::IUnknown {
     virtual HRESULT WINAPI OpenTypeKey(const WCHAR *, DWORD, HKEY *) = 0;
     virtual HRESULT WINAPI OpenAppStatusKey(HKEY *) = 0;
 };
+
+} // namespace tt_dinput_com
+
+namespace {
+using namespace tt_dinput_com;
+constexpr DWORD JOYCONFIG_DX5 = 1160, JOYTYPEINFO_DX5 = 1060, JOYTYPEINFO_DX6 = 1576;
+constexpr DWORD DIJC_GUIDINSTANCE = 1, DIJC_REGHWCONFIGTYPE = 2, DIJC_GAIN = 4, DIJC_CALLOUT = 8, DIJC_WDMGAMEPORT = 0x10;
+constexpr DWORD DITC_REGHWSETTINGS = 1, DITC_CLSIDCONFIG = 2, DITC_DISPLAYNAME = 4, DITC_CALLOUT = 8, DITC_HARDWAREID = 0x10,
+                DITC_FLAGS1 = 0x20, DITC_FLAGS2 = 0x40, DITC_MAPFILE = 0x80;
+constexpr DWORD DIJU_USERVALUES = 1, DIJU_GLOBALDRIVER = 2, DIJU_GAMEPORTEMULATOR = 4;
+constexpr HRESULT DIERR_INSUFFICIENTPRIVS = (HRESULT)0x80040200, DIERR_NOMOREITEMS = (HRESULT)0x80070103, DIERR_CANCELLED = (HRESULT)0x80040401;
+constexpr DWORD JOY_HWS_HASZ = 1, JOY_HWS_HASPOV = 2, JOY_HWS_ISGAMEPAD = 0x20, JOY_HWS_ISCARCTRL = 0x40, JOY_HWS_HASR = 0x80000,
+                JOY_HWS_HASU = 0x800000, JOY_HWS_HASV = 0x1000000, JOY_US_PRESENT = 2, JOY_HW_CUSTOM = 1;
 bool wcs_ieq(const WCHAR *a, const WCHAR *b)
 {
     auto up = [](WCHAR c) { return c >= 'a' && c <= 'z' ? (WCHAR)(c - 32) : c; };

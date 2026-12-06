@@ -73,6 +73,10 @@ uint64_t next_surface_handle_id = 1;
 /* ours: which object a pointer the program hands back really is (never answered to anyone else) */
 TT_GUID(IID_tt_dcomp_object, 0x7a1e0d0c, 0x5b9e, 0x4c61, 0x9f, 0x2d, 0x10, 0x7d, 0xc0, 0x4d, 0x50, 0x01);
 
+} // namespace
+
+namespace tt_dcomp_com {
+
 struct M3x2 { float m11, m12, m21, m22, dx, dy; };
 struct RectF { float l, t, r, b; };
 struct FrameStats { int64_t last; uint32_t num, den; int64_t now, freq, next; };
@@ -82,16 +86,13 @@ struct TexDesc { UINT w, h, mips, array, format, count_s, quality_s, usage, bind
 static_assert(sizeof(TexDesc) == 44);
 struct Box { UINT left, top, front, right, bottom, back; };
 
-/* calls into DXVK's objects by their vtable slots (d3d11.h / dxgi1_6.h; checked against the SDK headers) */
-template <class F> F vf(void *o, int slot) { return (F)(*(void ***)o)[slot]; }
-ULONG rel(void *o) { return o ? vf<ULONG (WINAPI *)(void *)>(o, 2)(o) : 0; }
-void ref(void *o) { if (o) vf<ULONG (WINAPI *)(void *)>(o, 1)(o); }
-HRESULT qi(void *o, const GUID &iid, void **out) { *out = NULL; return o ? vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(o, 0)(o, &iid, out) : E_POINTER; }
-enum { DEV_CreateTexture2D = 5, DEV_CreateRenderTargetView = 9, DEV_GetImmediateContext = 40,
-       CTX_CopySubresourceRegion = 46, CTX_CopyResource = 47, CTX_ClearRenderTargetView = 50,
-       TEX_GetDesc = 10, DXGIDEV_GetAdapter = 7, DXGIOBJ_GetParent = 6, FAC_CreateSwapChainForHwnd = 15,
-       SC_GetDevice = 7, SC_Present = 8, SC_GetBuffer = 9, SC_ResizeBuffers = 13, SC_GetDesc1 = 18, SC_Present1 = 22 };
-enum { DXGI_FORMAT_B8G8R8A8_UNORM = 87 };
+struct Rational { UINT num, den; };
+struct ModeDesc { UINT w, h; Rational rate; UINT format, scanline, scaling; };
+struct SwapDesc { ModeDesc mode; UINT count_s, quality_s, usage, buffers; HWND window; BOOL windowed; UINT effect, flags; };
+struct SwapStats { UINT present_count, refresh_count, sync_refresh_count; alignas(8) int64_t sync_qpc, sync_gpu; };
+static_assert(offsetof(SwapStats, sync_qpc) == 16 && offsetof(SwapStats, sync_gpu) == 24 && sizeof(SwapStats) == 32 && alignof(SwapStats) == 8);
+struct PresentParams { UINT ndirty; RECT *dirty; RECT *scroll; POINT *offset; };
+struct RGBA { float r, g, b, a; };
 
 /* ------------------------------------------------------------------ interfaces (dcomp.h; overloads in the
  * order MSVC lays them out: the IDCompositionAnimation one first) */
@@ -216,48 +217,6 @@ struct IDCompDevice1 : tt::IUnknown {
     virtual HRESULT WINAPI CheckDeviceState(BOOL *valid) = 0;
 };
 
-/* ------------------------------------------------------------------ state: one lock for all of it (recursive:
- * a compose may release the last reference to an object, whose destructor takes it again) */
-pthread_mutex_t lock;
-pthread_once_t lock_once = PTHREAD_ONCE_INIT;
-void lock_init(void) { pthread_mutexattr_t a; pthread_mutexattr_init(&a); pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE); pthread_mutex_init(&lock, &a); }
-struct Lock { Lock() { pthread_once(&lock_once, lock_init); pthread_mutex_lock(&lock); } ~Lock() { pthread_mutex_unlock(&lock); } };
-
-struct Core;
-struct Visual;
-struct Target;
-struct Pipe;
-void pipe_free(Pipe *p);
-struct Surface;
-struct RectClip;
-std::vector<Target *> targets;   /* live ones, every device's */
-
-/* ------------------------------------------------------------------ composition swapchains
- * IDXGIFactory2::CreateSwapChainForComposition with a D3D11 device makes one of these (dxgi.dll is DXVK's,
- * which has no such swapchain: `install_factory_hook` puts ours into that one vtable entry of its factory
- * class, every other entry and every other kind of device stay DXVK's). The program draws into buffer 0
- * (a texture of ours on its device); Present copies what it drew (the dirty rectangles of Present1) into the
- * front texture and composes the targets showing the swapchain, on the presenting thread. Buffer 0 keeps its
- * content across presents (as a flip-sequential swapchain's buffers hold the previous frames). */
-TT_GUID(IID_IDXGIObject, 0xaec22fb8, 0x76f3, 0x4639, 0x9b, 0xe0, 0x28, 0xeb, 0x43, 0xa6, 0x7a, 0x2e);
-TT_GUID(IID_IDXGIDeviceSubObject, 0x3d3e0379, 0xf9de, 0x4d58, 0xbb, 0x6c, 0x18, 0xd6, 0x29, 0x92, 0xf1, 0xa6);
-TT_GUID(IID_IDXGISwapChain, 0x310d36a0, 0xd2e7, 0x4c0a, 0xaa, 0x04, 0x6a, 0x9d, 0x23, 0xb8, 0x88, 0x6a);
-TT_GUID(IID_IDXGISwapChain2, 0xa8be2ac4, 0x199f, 0x4946, 0xb3, 0x31, 0x79, 0x59, 0x9f, 0xb9, 0x8d, 0xe7);
-TT_GUID(IID_IDXGISwapChain3, 0x94d99bdb, 0xf1f8, 0x4ab0, 0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1);
-TT_GUID(IID_IDXGISwapChain4, 0x3d585d5a, 0xbd4a, 0x489e, 0xb1, 0xf4, 0x3d, 0xbc, 0xb6, 0x45, 0x2f, 0xfb);
-TT_GUID(IID_IDXGIFactory1, 0x770aae78, 0xf26f, 0x4dba, 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87);
-TT_GUID(IID_tt_dcomp_swapchain, 0x7a1e0d0c, 0x5b9e, 0x4c61, 0x9f, 0x2d, 0x10, 0x7d, 0xc0, 0x4d, 0x50, 0x02);
-constexpr HRESULT DXGI_ERROR_INVALID_CALL_ = (HRESULT)0x887A0001;
-constexpr HRESULT DXGI_ERROR_NOT_FOUND_ = (HRESULT)0x887A0002;
-constexpr HRESULT DXGI_ERROR_FRAME_STATISTICS_DISJOINT_ = (HRESULT)0x887A000B;
-constexpr HRESULT DXGI_ERROR_WAS_STILL_DRAWING_ = (HRESULT)0x887A000A;
-struct Rational { UINT num, den; };
-struct ModeDesc { UINT w, h; Rational rate; UINT format, scanline, scaling; };
-struct SwapDesc { ModeDesc mode; UINT count_s, quality_s, usage, buffers; HWND window; BOOL windowed; UINT effect, flags; };
-struct SwapStats { UINT present_count, refresh_count, sync_refresh_count; alignas(8) int64_t sync_qpc, sync_gpu; };
-static_assert(offsetof(SwapStats, sync_qpc) == 16 && offsetof(SwapStats, sync_gpu) == 24 && sizeof(SwapStats) == 32 && alignof(SwapStats) == 8);
-struct PresentParams { UINT ndirty; RECT *dirty; RECT *scroll; POINT *offset; };
-struct RGBA { float r, g, b, a; };
 /* IDXGISwapChain4 (dxgi1_5.h), in vtable order */
 struct IDXGISwapChain4_ : tt::IUnknown {
     virtual HRESULT WINAPI SetPrivateData(const GUID &g, UINT n, const void *d) = 0;
@@ -299,6 +258,58 @@ struct IDXGISwapChain4_ : tt::IUnknown {
     virtual HRESULT WINAPI ResizeBuffers1(UINT count, UINT w, UINT h, UINT fmt, UINT flags, const UINT *masks, tt::IUnknown *const *queues) = 0;
     virtual HRESULT WINAPI SetHDRMetaData(UINT type, UINT size, void *data) = 0;
 };
+
+} // namespace tt_dcomp_com
+
+namespace {
+using namespace tt_dcomp_com;
+
+/* calls into DXVK's objects by their vtable slots (d3d11.h / dxgi1_6.h; checked against the SDK headers) */
+template <class F> F vf(void *o, int slot) { return (F)(*(void ***)o)[slot]; }
+ULONG rel(void *o) { return o ? vf<ULONG (WINAPI *)(void *)>(o, 2)(o) : 0; }
+void ref(void *o) { if (o) vf<ULONG (WINAPI *)(void *)>(o, 1)(o); }
+HRESULT qi(void *o, const GUID &iid, void **out) { *out = NULL; return o ? vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(o, 0)(o, &iid, out) : E_POINTER; }
+enum { DEV_CreateTexture2D = 5, DEV_CreateRenderTargetView = 9, DEV_GetImmediateContext = 40,
+       CTX_CopySubresourceRegion = 46, CTX_CopyResource = 47, CTX_ClearRenderTargetView = 50,
+       TEX_GetDesc = 10, DXGIDEV_GetAdapter = 7, DXGIOBJ_GetParent = 6, FAC_CreateSwapChainForHwnd = 15,
+       SC_GetDevice = 7, SC_Present = 8, SC_GetBuffer = 9, SC_ResizeBuffers = 13, SC_GetDesc1 = 18, SC_Present1 = 22 };
+enum { DXGI_FORMAT_B8G8R8A8_UNORM = 87 };
+
+/* ------------------------------------------------------------------ state: one lock for all of it (recursive:
+ * a compose may release the last reference to an object, whose destructor takes it again) */
+pthread_mutex_t lock;
+pthread_once_t lock_once = PTHREAD_ONCE_INIT;
+void lock_init(void) { pthread_mutexattr_t a; pthread_mutexattr_init(&a); pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE); pthread_mutex_init(&lock, &a); }
+struct Lock { Lock() { pthread_once(&lock_once, lock_init); pthread_mutex_lock(&lock); } ~Lock() { pthread_mutex_unlock(&lock); } };
+
+struct Core;
+struct Visual;
+struct Target;
+struct Pipe;
+void pipe_free(Pipe *p);
+struct Surface;
+struct RectClip;
+std::vector<Target *> targets;   /* live ones, every device's */
+
+/* ------------------------------------------------------------------ composition swapchains
+ * IDXGIFactory2::CreateSwapChainForComposition with a D3D11 device makes one of these (dxgi.dll is DXVK's,
+ * which has no such swapchain: `install_factory_hook` puts ours into that one vtable entry of its factory
+ * class, every other entry and every other kind of device stay DXVK's). The program draws into buffer 0
+ * (a texture of ours on its device); Present copies what it drew (the dirty rectangles of Present1) into the
+ * front texture and composes the targets showing the swapchain, on the presenting thread. Buffer 0 keeps its
+ * content across presents (as a flip-sequential swapchain's buffers hold the previous frames). */
+TT_GUID(IID_IDXGIObject, 0xaec22fb8, 0x76f3, 0x4639, 0x9b, 0xe0, 0x28, 0xeb, 0x43, 0xa6, 0x7a, 0x2e);
+TT_GUID(IID_IDXGIDeviceSubObject, 0x3d3e0379, 0xf9de, 0x4d58, 0xbb, 0x6c, 0x18, 0xd6, 0x29, 0x92, 0xf1, 0xa6);
+TT_GUID(IID_IDXGISwapChain, 0x310d36a0, 0xd2e7, 0x4c0a, 0xaa, 0x04, 0x6a, 0x9d, 0x23, 0xb8, 0x88, 0x6a);
+TT_GUID(IID_IDXGISwapChain2, 0xa8be2ac4, 0x199f, 0x4946, 0xb3, 0x31, 0x79, 0x59, 0x9f, 0xb9, 0x8d, 0xe7);
+TT_GUID(IID_IDXGISwapChain3, 0x94d99bdb, 0xf1f8, 0x4ab0, 0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1);
+TT_GUID(IID_IDXGISwapChain4, 0x3d585d5a, 0xbd4a, 0x489e, 0xb1, 0xf4, 0x3d, 0xbc, 0xb6, 0x45, 0x2f, 0xfb);
+TT_GUID(IID_IDXGIFactory1, 0x770aae78, 0xf26f, 0x4dba, 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87);
+TT_GUID(IID_tt_dcomp_swapchain, 0x7a1e0d0c, 0x5b9e, 0x4c61, 0x9f, 0x2d, 0x10, 0x7d, 0xc0, 0x4d, 0x50, 0x02);
+constexpr HRESULT DXGI_ERROR_INVALID_CALL_ = (HRESULT)0x887A0001;
+constexpr HRESULT DXGI_ERROR_NOT_FOUND_ = (HRESULT)0x887A0002;
+constexpr HRESULT DXGI_ERROR_FRAME_STATISTICS_DISJOINT_ = (HRESULT)0x887A000B;
+constexpr HRESULT DXGI_ERROR_WAS_STILL_DRAWING_ = (HRESULT)0x887A000A;
 struct SwapChain;
 bool compose_showing(SwapChain *sc, UINT sync, bool nowait);
 /* a composition swapchain of a D3D12 command queue (VKD3D-Proton): its buffers are resources of ours on the

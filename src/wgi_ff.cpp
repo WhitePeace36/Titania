@@ -32,10 +32,6 @@ using tt::IInspectable;
 struct IAsyncOpHandler : tt::IUnknown {
     virtual HRESULT WINAPI Invoke(IInspectable *op, int status) = 0;
 };
-}
-using namespace tt_wgi_ff;
-
-namespace {
 
 struct Vector3 { float X, Y, Z; };
 struct TimeSpan { int64_t Duration; };   /* 100 ns units */
@@ -99,6 +95,10 @@ struct IForceFeedbackMotor : IInspectable {
     virtual HRESULT WINAPI TryResetAsync(IAsyncOp **op) = 0;
     virtual HRESULT WINAPI TryUnloadEffectAsync(IInspectable *effect, IAsyncOp **op) = 0;
 };
+}
+using namespace tt_wgi_ff;
+
+namespace {
 
 TT_GUID(IID_IAsyncInfo, 0x00000036, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IAsyncOp_Bool, 0xCDB5EFB3, 0x5788, 0x509D, 0x9B, 0xE1, 0x71, 0xCC, 0xB8, 0xA3, 0x36, 0x2A);

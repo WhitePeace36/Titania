@@ -310,6 +310,10 @@ namespace {
 
 TT_GUID(IID_IVssBackupComponents_, 0x665C1D5F, 0xC218, 0x414D, 0xA0, 0x5D, 0x7F, 0xEF, 0x5F, 0x9D, 0x5C, 0x86);
 
+} // namespace
+
+namespace tt_p3_kernel_sat_com {
+
 /* Full Windows IVssBackupComponents vtable (slots 0..44 matching vsbackup.h) */
 struct IVssBackupComponents_ : tt::IUnknown {
     virtual HRESULT WINAPI GetWriterComponentsCount(UINT *pcComponents) = 0;
@@ -361,6 +365,11 @@ struct IVssBackupComponents_ : tt::IUnknown {
     virtual HRESULT WINAPI RevertToSnapshot(GUID SnapshotId, BOOL bForceDismount) = 0;
     virtual HRESULT WINAPI QueryRevertStatus(WCHAR *pwszVolume, void **ppAsync) = 0;
 };
+
+} // namespace tt_p3_kernel_sat_com
+
+namespace {
+using tt_p3_kernel_sat_com::IVssBackupComponents_;
 
 class VssBackupComponentsImpl final : public tt::Com<VssBackupComponentsImpl, IVssBackupComponents_> {
 public:

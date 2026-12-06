@@ -37,6 +37,10 @@ enum : USHORT { VT_FILETIME_ = 64, VT_CF_ = 71, VT_STREAM_ = 66, VT_STORAGE_ = 6
 constexpr UINT CP_UNICODE = 1200;
 constexpr size_t MAX_SET = 64u << 20;   /* a property set stream larger than this is refused (no huge allocations) */
 
+} // namespace
+
+namespace tt_propset_com {
+
 struct CLIPDATA_ { ULONG cbSize; LONG ulClipFmt; BYTE *pClipData; };
 struct PV {
     USHORT vt, r1, r2, r3;
@@ -51,6 +55,44 @@ static_assert(sizeof(PV) == (TT_64 ? 24 : 16));
 struct PROPSPEC_ { ULONG ulKind; union { ULONG propid; WCHAR *lpwstr; }; };
 struct STATPROPSTG_ { WCHAR *lpwstrName; ULONG propid; USHORT vt; };
 struct STATPROPSETSTG_ { GUID fmtid, clsid; DWORD grfFlags; FILETIME_ mtime, ctime, atime; DWORD dwOSVersion; };
+
+struct IEnumSTATPROPSTG_ : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG n, STATPROPSTG_ *out, ULONG *fetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG n) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumSTATPROPSTG_ **out) = 0;
+};
+struct IPropertyStorage_ : tt::IUnknown {
+    virtual HRESULT WINAPI ReadMultiple(ULONG n, const PROPSPEC_ *spec, PV *out) = 0;
+    virtual HRESULT WINAPI WriteMultiple(ULONG n, const PROPSPEC_ *spec, const PV *in, ULONG first) = 0;
+    virtual HRESULT WINAPI DeleteMultiple(ULONG n, const PROPSPEC_ *spec) = 0;
+    virtual HRESULT WINAPI ReadPropertyNames(ULONG n, const ULONG *ids, WCHAR **names) = 0;
+    virtual HRESULT WINAPI WritePropertyNames(ULONG n, const ULONG *ids, WCHAR *const *names) = 0;
+    virtual HRESULT WINAPI DeletePropertyNames(ULONG n, const ULONG *ids) = 0;
+    virtual HRESULT WINAPI Commit(DWORD flags) = 0;
+    virtual HRESULT WINAPI Revert() = 0;
+    virtual HRESULT WINAPI Enum(IEnumSTATPROPSTG_ **out) = 0;
+    virtual HRESULT WINAPI SetTimes(const FILETIME_ *c, const FILETIME_ *a, const FILETIME_ *m) = 0;
+    virtual HRESULT WINAPI SetClass(const GUID &clsid) = 0;
+    virtual HRESULT WINAPI Stat(STATPROPSETSTG_ *st) = 0;
+};
+struct IEnumSTATPROPSETSTG_ : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG n, STATPROPSETSTG_ *out, ULONG *fetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG n) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumSTATPROPSETSTG_ **out) = 0;
+};
+struct IPropertySetStorage_ : tt::IUnknown {
+    virtual HRESULT WINAPI Create(const GUID &fmtid, const GUID *clsid, DWORD flags, DWORD mode, IPropertyStorage_ **out) = 0;
+    virtual HRESULT WINAPI Open(const GUID &fmtid, DWORD mode, IPropertyStorage_ **out) = 0;
+    virtual HRESULT WINAPI Delete(const GUID &fmtid) = 0;
+    virtual HRESULT WINAPI Enum(IEnumSTATPROPSETSTG_ **out) = 0;
+};
+
+} // namespace tt_propset_com
+
+namespace {
+using namespace tt_propset_com;
 
 void *co_alloc(size_t n) { return tt_heap_alloc(n ? n : 1, false); }
 void co_free(void *p) { if (p) tt_heap_free(p); }
@@ -558,39 +600,6 @@ HRESULT parse_stream(const std::vector<uint8_t> &d, std::vector<Section> &secs, 
 }
 
 /* ------------------------------------------------------------------ IPropertyStorage */
-
-struct IEnumSTATPROPSTG_ : tt::IUnknown {
-    virtual HRESULT WINAPI Next(ULONG n, STATPROPSTG_ *out, ULONG *fetched) = 0;
-    virtual HRESULT WINAPI Skip(ULONG n) = 0;
-    virtual HRESULT WINAPI Reset() = 0;
-    virtual HRESULT WINAPI Clone(IEnumSTATPROPSTG_ **out) = 0;
-};
-struct IPropertyStorage_ : tt::IUnknown {
-    virtual HRESULT WINAPI ReadMultiple(ULONG n, const PROPSPEC_ *spec, PV *out) = 0;
-    virtual HRESULT WINAPI WriteMultiple(ULONG n, const PROPSPEC_ *spec, const PV *in, ULONG first) = 0;
-    virtual HRESULT WINAPI DeleteMultiple(ULONG n, const PROPSPEC_ *spec) = 0;
-    virtual HRESULT WINAPI ReadPropertyNames(ULONG n, const ULONG *ids, WCHAR **names) = 0;
-    virtual HRESULT WINAPI WritePropertyNames(ULONG n, const ULONG *ids, WCHAR *const *names) = 0;
-    virtual HRESULT WINAPI DeletePropertyNames(ULONG n, const ULONG *ids) = 0;
-    virtual HRESULT WINAPI Commit(DWORD flags) = 0;
-    virtual HRESULT WINAPI Revert() = 0;
-    virtual HRESULT WINAPI Enum(IEnumSTATPROPSTG_ **out) = 0;
-    virtual HRESULT WINAPI SetTimes(const FILETIME_ *c, const FILETIME_ *a, const FILETIME_ *m) = 0;
-    virtual HRESULT WINAPI SetClass(const GUID &clsid) = 0;
-    virtual HRESULT WINAPI Stat(STATPROPSETSTG_ *st) = 0;
-};
-struct IEnumSTATPROPSETSTG_ : tt::IUnknown {
-    virtual HRESULT WINAPI Next(ULONG n, STATPROPSETSTG_ *out, ULONG *fetched) = 0;
-    virtual HRESULT WINAPI Skip(ULONG n) = 0;
-    virtual HRESULT WINAPI Reset() = 0;
-    virtual HRESULT WINAPI Clone(IEnumSTATPROPSETSTG_ **out) = 0;
-};
-struct IPropertySetStorage_ : tt::IUnknown {
-    virtual HRESULT WINAPI Create(const GUID &fmtid, const GUID *clsid, DWORD flags, DWORD mode, IPropertyStorage_ **out) = 0;
-    virtual HRESULT WINAPI Open(const GUID &fmtid, DWORD mode, IPropertyStorage_ **out) = 0;
-    virtual HRESULT WINAPI Delete(const GUID &fmtid) = 0;
-    virtual HRESULT WINAPI Enum(IEnumSTATPROPSETSTG_ **out) = 0;
-};
 
 class PropEnum final : public tt::Com<PropEnum, IEnumSTATPROPSTG_> {
 public:

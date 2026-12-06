@@ -459,12 +459,13 @@ static void test_handles(void)
     w[0] = 0x12345678;
     EXPECT_RAISE(RPC_S_INVALID_TAG, CLIPFORMAT_UserUnmarshal(&flags_remote, wire, &cfb));
 
-    /* HGLOBAL: the handle in-process, the bytes otherwise */
+    /* HGLOBAL: the handle in-process (8-byte aligned on x64 for WDT_INPROC64_CALL), the bytes otherwise */
     HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, 5), hgb = NULL;
     memcpy(GlobalLock(hg), "abcde", 5); GlobalUnlock(hg);
-    CHECK(HGLOBAL_UserSize(&flags_inproc, 0, &hg) == 4 + sizeof(HGLOBAL));
+    ULONG hg_inproc_sz = sizeof(void *) == 8 ? 16 : 8;
+    CHECK(HGLOBAL_UserSize(&flags_inproc, 0, &hg) == hg_inproc_sz);
     end = HGLOBAL_UserMarshal(&flags_inproc, wire, &hg);
-    CHECK(end == wire + 4 + sizeof(HGLOBAL) && w[0] == (sizeof(void *) == 8 ? WDT_INPROC64_CALL : WDT_INPROC_CALL));
+    CHECK(end == wire + hg_inproc_sz && w[0] == (sizeof(void *) == 8 ? WDT_INPROC64_CALL : WDT_INPROC_CALL));
     CHECK(HGLOBAL_UserUnmarshal(&flags_inproc, wire, &hgb) == end && hgb == hg);
     HGLOBAL_UserFree(&flags_inproc, &hgb);
     CHECK(GlobalSize(hg) == 5);   /* in-process data is the caller's handle: not freed */
@@ -492,9 +493,9 @@ static void test_handles(void)
     CHECK(end == wire + 8 && w[0] == WDT_INPROC_CALL && w[1] == (DWORD)(ULONG_PTR)bmp);
     CHECK(HBITMAP_UserUnmarshal(&flags_inproc, wire, &bmpb) == end && bmpb == bmp);
     LONG nbits = GetBitmapBits(bmp, 0, NULL);
-    CHECK(HBITMAP_UserSize(&flags_local, 0, &bmp) == 12 + 20 + (ULONG)nbits);
+    CHECK(HBITMAP_UserSize(&flags_local, 0, &bmp) == 16 + 20 + (ULONG)nbits);
     end = HBITMAP_UserMarshal(&flags_local, wire, &bmp);
-    CHECK(w[0] == WDT_REMOTE_CALL && w[2] == (DWORD)nbits);
+    CHECK(w[0] == WDT_REMOTE_CALL && w[2] == (DWORD)nbits && w[8] == (DWORD)nbits);
     bmpb = NULL;
     CHECK(HBITMAP_UserUnmarshal(&flags_local, wire, &bmpb) == end && bmpb && bmpb != bmp);
     BYTE got[8] = { 0 };

@@ -39,7 +39,259 @@
 
 bool tt_pe_version_string(const char *unix_path, const char16_t *key, std::string &out);   /* version.cpp */
 
+namespace tt_ddraw_com {
+
+struct DDCOLORKEY { DWORD lo, hi; };
+struct DDPIXELFORMAT { DWORD dwSize, dwFlags, dwFourCC, dwRGBBitCount, dwRBitMask, dwGBitMask, dwBBitMask, dwRGBAlphaBitMask; };
+struct DDSCAPS2 { DWORD dwCaps, dwCaps2, dwCaps3, dwCaps4; };
+/* DDSURFACEDESC2; DDSURFACEDESC is the same up to ddsCaps.dwCaps (its DDSCAPS has one DWORD) */
+struct DDSD2 {
+    DWORD dwSize, dwFlags, dwHeight, dwWidth;
+    LONG lPitch;                      /* or dwLinearSize */
+    DWORD dwBackBufferCount;          /* or dwDepth */
+    DWORD dwMipMapCount;              /* or dwZBufferBitDepth, dwRefreshRate */
+    DWORD dwAlphaBitDepth, dwReserved;
+    void *lpSurface;
+    DDCOLORKEY ckDestOverlay, ckDestBlt, ckSrcOverlay, ckSrcBlt;
+    DDPIXELFORMAT pf;
+    DDSCAPS2 caps;
+    DWORD dwTextureStage;
+};
+constexpr DWORD SD1_SIZE = TT_64 ? 120 : 108, SD2_SIZE = TT_64 ? 136 : 124;
+static_assert(sizeof(DDSD2) == SD2_SIZE && offsetof(DDSD2, caps) == (TT_64 ? 112 : 104));
+struct DDBLTFX {
+    DWORD dwSize, dwDDFX, dwROP, dwDDROP, dwRotationAngle, dwZBufferOpCode, dwZBufferLow, dwZBufferHigh, dwZBufferBaseDest, dwZDestConstBitDepth;
+    union { DWORD dwZDestConst; void *p1; };
+    DWORD dwZSrcConstBitDepth;
+    union { DWORD dwZSrcConst; void *p2; };
+    DWORD dwAlphaEdgeBlendBitDepth, dwAlphaEdgeBlend, dwReserved, dwAlphaDestConstBitDepth;
+    union { DWORD dwAlphaDestConst; void *p3; };
+    DWORD dwAlphaSrcConstBitDepth;
+    union { DWORD dwAlphaSrcConst; void *p4; };
+    union { DWORD dwFillColor; DWORD dwFillDepth; void *p5; };
+    DDCOLORKEY ckDest, ckSrc;
+};
+static_assert(sizeof(DDBLTFX) == (TT_64 ? 128 : 100) && offsetof(DDBLTFX, dwFillColor) == (TT_64 ? 104 : 80));
+struct DDCAPS {   /* DDCAPS_DX7; DX3 is 316 bytes, DX5 364 */
+    DWORD dwSize, dwCaps, dwCaps2, dwCKeyCaps, dwFXCaps, dwFXAlphaCaps, dwPalCaps, dwSVCaps, dwAlpha[6], dwZBufferBitDepths,
+        dwVidMemTotal, dwVidMemFree, dwMaxVisibleOverlays, dwCurrVisibleOverlays, dwNumFourCCCodes, dwAlign[5], dwRops[8],
+        ddsOldCaps, dwStretch[6], dwReserved[3], dwSVBCaps, dwSVBCKeyCaps, dwSVBFXCaps, dwSVBRops[8], dwVSBCaps, dwVSBCKeyCaps,
+        dwVSBFXCaps, dwVSBRops[8], dwSSBCaps, dwSSBCKeyCaps, dwSSBFXCaps, dwSSBRops[8], dwMaxVideoPorts, dwCurrVideoPorts,
+        dwSVBCaps2, dwNLVBCaps, dwNLVBCaps2, dwNLVBCKeyCaps, dwNLVBFXCaps, dwNLVBRops[8];
+    DDSCAPS2 ddsCaps;
+};
+static_assert(sizeof(DDCAPS) == 380 && offsetof(DDCAPS, ddsOldCaps) == 132);
+struct alignas(8) DDDEVICEIDENTIFIER2 {
+    char szDriver[512], szDescription[512];
+    DWORD liDriverVersion[2];
+    DWORD dwVendorId, dwDeviceId, dwSubSysId, dwRevision;
+    GUID guidDeviceIdentifier;
+    DWORD dwWHQLLevel;
+};
+static_assert(sizeof(DDDEVICEIDENTIFIER2) == 1072);
+struct PALETTEENTRY { BYTE r, g, b, flags; };
+struct RGNDATAHEADER { DWORD dwSize, iType, nCount, nRgnSize; RECT rcBound; };
+
+typedef HRESULT (WINAPI *ENUMMODES1)(void *desc, void *ctx);
+typedef HRESULT (WINAPI *ENUMSURF)(void *surf, void *desc, void *ctx);
+using A = uintptr_t;
+
+struct ISurf : tt::IUnknown {
+    virtual HRESULT WINAPI AddAttachedSurface(void *s) = 0;
+    virtual HRESULT WINAPI AddOverlayDirtyRect(RECT *r) = 0;
+    virtual HRESULT WINAPI Blt(RECT *dr, void *src, RECT *sr, DWORD flags, DDBLTFX *fx) = 0;
+    virtual HRESULT WINAPI BltBatch(void *b, DWORD n, DWORD flags) = 0;
+    virtual HRESULT WINAPI BltFast(DWORD x, DWORD y, void *src, RECT *sr, DWORD flags) = 0;
+    virtual HRESULT WINAPI DeleteAttachedSurface(DWORD flags, void *s) = 0;
+    virtual HRESULT WINAPI EnumAttachedSurfaces(void *ctx, ENUMSURF cb) = 0;
+    virtual HRESULT WINAPI EnumOverlayZOrders(DWORD flags, void *ctx, ENUMSURF cb) = 0;
+    virtual HRESULT WINAPI Flip(void *target, DWORD flags) = 0;
+    virtual HRESULT WINAPI GetAttachedSurface(DDSCAPS2 *caps, void **out) = 0;
+    virtual HRESULT WINAPI GetBltStatus(DWORD flags) = 0;
+    virtual HRESULT WINAPI GetCaps(DDSCAPS2 *caps) = 0;
+    virtual HRESULT WINAPI GetClipper(void **out) = 0;
+    virtual HRESULT WINAPI GetColorKey(DWORD flags, DDCOLORKEY *key) = 0;
+    virtual HRESULT WINAPI GetDC(HDC *out) = 0;
+    virtual HRESULT WINAPI GetFlipStatus(DWORD flags) = 0;
+    virtual HRESULT WINAPI GetOverlayPosition(LONG *x, LONG *y) = 0;
+    virtual HRESULT WINAPI GetPalette(void **out) = 0;
+    virtual HRESULT WINAPI GetPixelFormat(DDPIXELFORMAT *pf) = 0;
+    virtual HRESULT WINAPI GetSurfaceDesc(DDSD2 *d) = 0;
+    virtual HRESULT WINAPI Initialize(void *dd, DDSD2 *d) = 0;
+    virtual HRESULT WINAPI IsLost() = 0;
+    virtual HRESULT WINAPI Lock(RECT *r, DDSD2 *d, DWORD flags, HANDLE ev) = 0;
+    virtual HRESULT WINAPI ReleaseDC(HDC dc) = 0;
+    virtual HRESULT WINAPI Restore() = 0;
+    virtual HRESULT WINAPI SetClipper(void *c) = 0;
+    virtual HRESULT WINAPI SetColorKey(DWORD flags, DDCOLORKEY *key) = 0;
+    virtual HRESULT WINAPI SetOverlayPosition(LONG x, LONG y) = 0;
+    virtual HRESULT WINAPI SetPalette(void *p) = 0;
+    virtual HRESULT WINAPI Unlock(void *r) = 0;
+    virtual HRESULT WINAPI UpdateOverlay(RECT *sr, void *dst, RECT *dr, DWORD flags, void *fx) = 0;
+    virtual HRESULT WINAPI UpdateOverlayDisplay(DWORD flags) = 0;
+    virtual HRESULT WINAPI UpdateOverlayZOrder(DWORD flags, void *ref) = 0;
+    /* IDirectDrawSurface2 */
+    virtual HRESULT WINAPI GetDDInterface(void **out) = 0;
+    virtual HRESULT WINAPI PageLock(DWORD flags) = 0;
+    virtual HRESULT WINAPI PageUnlock(DWORD flags) = 0;
+    /* IDirectDrawSurface3 */
+    virtual HRESULT WINAPI SetSurfaceDesc(DDSD2 *d, DWORD flags) = 0;
+    /* IDirectDrawSurface4 */
+    virtual HRESULT WINAPI SetPrivateData(const GUID &tag, void *data, DWORD size, DWORD flags) = 0;
+    virtual HRESULT WINAPI GetPrivateData(const GUID &tag, void *buf, DWORD *size) = 0;
+    virtual HRESULT WINAPI FreePrivateData(const GUID &tag) = 0;
+    virtual HRESULT WINAPI GetUniquenessValue(DWORD *v) = 0;
+    virtual HRESULT WINAPI ChangeUniquenessValue() = 0;
+    /* IDirectDrawSurface7 */
+    virtual HRESULT WINAPI SetPriority(DWORD p) = 0;
+    virtual HRESULT WINAPI GetPriority(DWORD *p) = 0;
+    virtual HRESULT WINAPI SetLOD(DWORD l) = 0;
+    virtual HRESULT WINAPI GetLOD(DWORD *l) = 0;
+};
+
+struct ITex1 : tt::IUnknown {   /* IDirect3DTexture */
+    virtual HRESULT WINAPI Initialize(A, A) = 0;
+    virtual HRESULT WINAPI GetHandle(A, A) = 0;
+    virtual HRESULT WINAPI PaletteChanged(DWORD start, DWORD count) = 0;
+    virtual HRESULT WINAPI Load(void *src) = 0;
+    virtual HRESULT WINAPI Unload() = 0;
+};
+struct ITex2 : tt::IUnknown {   /* IDirect3DTexture2 */
+    virtual HRESULT WINAPI GetHandle(A, A) = 0;
+    virtual HRESULT WINAPI PaletteChanged(DWORD start, DWORD count) = 0;
+    virtual HRESULT WINAPI Load(void *src) = 0;
+};
+
+struct IPal : tt::IUnknown {
+    virtual HRESULT WINAPI GetCaps(DWORD *caps) = 0;
+    virtual HRESULT WINAPI GetEntries(DWORD flags, DWORD base, DWORD n, PALETTEENTRY *e) = 0;
+    virtual HRESULT WINAPI Initialize(void *dd, DWORD flags, PALETTEENTRY *e) = 0;
+    virtual HRESULT WINAPI SetEntries(DWORD flags, DWORD base, DWORD n, PALETTEENTRY *e) = 0;
+};
+
+struct IClip : tt::IUnknown {
+    virtual HRESULT WINAPI GetClipList(RECT *r, void *rgn, DWORD *size) = 0;
+    virtual HRESULT WINAPI GetHWnd(HWND *out) = 0;
+    virtual HRESULT WINAPI Initialize(void *dd, DWORD flags) = 0;
+    virtual HRESULT WINAPI IsClipListChanged(BOOL *changed) = 0;
+    virtual HRESULT WINAPI SetClipList(void *rgn, DWORD flags) = 0;
+    virtual HRESULT WINAPI SetHWnd(DWORD flags, HWND h) = 0;
+};
+
+/* IDirectDraw up to SetCooperativeLevel; then IDirectDraw's SetDisplayMode (3 arguments) or IDirectDraw2's (5) */
+struct IDDBase : tt::IUnknown {
+    virtual HRESULT WINAPI Compact() = 0;
+    virtual HRESULT WINAPI CreateClipper(DWORD flags, void **out, void *outer) = 0;
+    virtual HRESULT WINAPI CreatePalette(DWORD flags, PALETTEENTRY *e, void **out, void *outer) = 0;
+    virtual HRESULT WINAPI CreateSurface(DDSD2 *d, void **out, void *outer) = 0;
+    virtual HRESULT WINAPI DuplicateSurface(void *s, void **out) = 0;
+    virtual HRESULT WINAPI EnumDisplayModes(DWORD flags, DDSD2 *d, void *ctx, ENUMMODES1 cb) = 0;
+    virtual HRESULT WINAPI EnumSurfaces(DWORD flags, DDSD2 *d, void *ctx, ENUMSURF cb) = 0;
+    virtual HRESULT WINAPI FlipToGDISurface() = 0;
+    virtual HRESULT WINAPI GetCaps(DDCAPS *hal, DDCAPS *hel) = 0;
+    virtual HRESULT WINAPI GetDisplayMode(DDSD2 *d) = 0;
+    virtual HRESULT WINAPI GetFourCCCodes(DWORD *n, DWORD *codes) = 0;
+    virtual HRESULT WINAPI GetGDISurface(void **out) = 0;
+    virtual HRESULT WINAPI GetMonitorFrequency(DWORD *f) = 0;
+    virtual HRESULT WINAPI GetScanLine(DWORD *l) = 0;
+    virtual HRESULT WINAPI GetVerticalBlankStatus(BOOL *b) = 0;
+    virtual HRESULT WINAPI Initialize(GUID *g) = 0;
+    virtual HRESULT WINAPI RestoreDisplayMode() = 0;
+    virtual HRESULT WINAPI SetCooperativeLevel(HWND h, DWORD flags) = 0;
+};
+struct IDD1 : IDDBase {
+    virtual HRESULT WINAPI SetDisplayMode(DWORD w, DWORD h, DWORD bpp) = 0;
+    virtual HRESULT WINAPI WaitForVerticalBlank(DWORD flags, HANDLE ev) = 0;
+};
+struct IDD7 : IDDBase {
+    virtual HRESULT WINAPI SetDisplayMode(DWORD w, DWORD h, DWORD bpp, DWORD rate, DWORD flags) = 0;
+    virtual HRESULT WINAPI WaitForVerticalBlank(DWORD flags, HANDLE ev) = 0;
+    virtual HRESULT WINAPI GetAvailableVidMem(DDSCAPS2 *caps, DWORD *total, DWORD *free) = 0;
+    virtual HRESULT WINAPI GetSurfaceFromDC(HDC dc, void **out) = 0;
+    virtual HRESULT WINAPI RestoreAllSurfaces() = 0;
+    virtual HRESULT WINAPI TestCooperativeLevel() = 0;
+    virtual HRESULT WINAPI GetDeviceIdentifier(DDDEVICEIDENTIFIER2 *id, DWORD flags) = 0;
+    virtual HRESULT WINAPI StartModeTest(SIZE *modes, DWORD n, DWORD flags) = 0;
+    virtual HRESULT WINAPI EvaluateMode(DWORD flags, DWORD *timeout) = 0;
+};
+
+struct ID3D3 : tt::IUnknown {   /* IDirect3D3 */
+    virtual HRESULT WINAPI EnumDevices(A, A) = 0;
+    virtual HRESULT WINAPI CreateLight(A, A) = 0;
+    virtual HRESULT WINAPI CreateMaterial(A, A) = 0;
+    virtual HRESULT WINAPI CreateViewport(A, A) = 0;
+    virtual HRESULT WINAPI FindDevice(A, A) = 0;
+    virtual HRESULT WINAPI CreateDevice(A, A, A, A) = 0;
+    virtual HRESULT WINAPI CreateVertexBuffer(A, A, A, A) = 0;
+    virtual HRESULT WINAPI EnumZBufferFormats(A, A, A) = 0;
+    virtual HRESULT WINAPI EvictManagedTextures() = 0;
+};
+struct ID3D7 : tt::IUnknown {   /* IDirect3D7 */
+    virtual HRESULT WINAPI EnumDevices(A, A) = 0;
+    virtual HRESULT WINAPI CreateDevice(const GUID &clsid, void *surface, void **out) = 0;
+    virtual HRESULT WINAPI CreateVertexBuffer(A, A, A) = 0;
+    virtual HRESULT WINAPI EnumZBufferFormats(A, A, A) = 0;
+    virtual HRESULT WINAPI EvictManagedTextures() = 0;
+};
+
+struct IDev7 : tt::IUnknown {
+    virtual HRESULT WINAPI GetCaps(A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI EnumTextureFormats(A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI BeginScene() { return E_NOTIMPL; }
+    virtual HRESULT WINAPI EndScene() { return E_NOTIMPL; }
+    virtual HRESULT WINAPI GetDirect3D(void **out) = 0;
+    virtual HRESULT WINAPI SetRenderTarget(A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI GetRenderTarget(void **out) = 0;
+    virtual HRESULT WINAPI Clear(A, A, A, A, A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI SetTransform(A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI GetTransform(A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI SetViewport(A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI MultiplyTransform(A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI GetViewport(A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI SetMaterial(A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI GetMaterial(A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI SetLight(A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI GetLight(A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI SetRenderState(A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI GetRenderState(A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI BeginStateBlock() { return E_NOTIMPL; }
+    virtual HRESULT WINAPI EndStateBlock(A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI PreLoad(A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI DrawPrimitive(A, A, A, A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI DrawIndexedPrimitive(A, A, A, A, A, A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI SetClipStatus(A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI GetClipStatus(A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI DrawPrimitiveStrided(A, A, A, A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI DrawIndexedPrimitiveStrided(A, A, A, A, A, A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI DrawPrimitiveVB(A, A, A, A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI DrawIndexedPrimitiveVB(A, A, A, A, A, A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI ComputeSphereVisibility(A, A, A, A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI GetTexture(A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI SetTexture(A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI GetTextureStageState(A, A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI SetTextureStageState(A, A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI ValidateDevice(A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI ApplyStateBlock(A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI CaptureStateBlock(A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI DeleteStateBlock(A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI CreateStateBlock(A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI Load(void *dst, POINT *dst_point, void *src, RECT *src_rect, DWORD flags) = 0;
+    virtual HRESULT WINAPI LightEnable(A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI GetLightEnable(A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI SetClipPlane(A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI GetClipPlane(A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI GetInfo(A, A, A) { return E_NOTIMPL; }
+};
+
+struct IClassFactory_ : tt::IUnknown {
+    virtual HRESULT WINAPI CreateInstance(void *outer, const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI LockServer(BOOL lock) = 0;
+};
+
+} // namespace tt_ddraw_com
+
 namespace {
+using namespace tt_ddraw_com;
 
 /* ------------------------------------------------------------------ SDK definitions (ddraw.h) */
 
@@ -104,57 +356,6 @@ enum : DWORD {
 #define DDCREATE_HARDWAREONLY ((GUID *)(uintptr_t)1)
 #define DDCREATE_EMULATIONONLY ((GUID *)(uintptr_t)2)
 
-struct DDCOLORKEY { DWORD lo, hi; };
-struct DDPIXELFORMAT { DWORD dwSize, dwFlags, dwFourCC, dwRGBBitCount, dwRBitMask, dwGBitMask, dwBBitMask, dwRGBAlphaBitMask; };
-struct DDSCAPS2 { DWORD dwCaps, dwCaps2, dwCaps3, dwCaps4; };
-/* DDSURFACEDESC2; DDSURFACEDESC is the same up to ddsCaps.dwCaps (its DDSCAPS has one DWORD) */
-struct DDSD2 {
-    DWORD dwSize, dwFlags, dwHeight, dwWidth;
-    LONG lPitch;                      /* or dwLinearSize */
-    DWORD dwBackBufferCount;          /* or dwDepth */
-    DWORD dwMipMapCount;              /* or dwZBufferBitDepth, dwRefreshRate */
-    DWORD dwAlphaBitDepth, dwReserved;
-    void *lpSurface;
-    DDCOLORKEY ckDestOverlay, ckDestBlt, ckSrcOverlay, ckSrcBlt;
-    DDPIXELFORMAT pf;
-    DDSCAPS2 caps;
-    DWORD dwTextureStage;
-};
-constexpr DWORD SD1_SIZE = TT_64 ? 120 : 108, SD2_SIZE = TT_64 ? 136 : 124;
-static_assert(sizeof(DDSD2) == SD2_SIZE && offsetof(DDSD2, caps) == (TT_64 ? 112 : 104));
-struct DDBLTFX {
-    DWORD dwSize, dwDDFX, dwROP, dwDDROP, dwRotationAngle, dwZBufferOpCode, dwZBufferLow, dwZBufferHigh, dwZBufferBaseDest, dwZDestConstBitDepth;
-    union { DWORD dwZDestConst; void *p1; };
-    DWORD dwZSrcConstBitDepth;
-    union { DWORD dwZSrcConst; void *p2; };
-    DWORD dwAlphaEdgeBlendBitDepth, dwAlphaEdgeBlend, dwReserved, dwAlphaDestConstBitDepth;
-    union { DWORD dwAlphaDestConst; void *p3; };
-    DWORD dwAlphaSrcConstBitDepth;
-    union { DWORD dwAlphaSrcConst; void *p4; };
-    union { DWORD dwFillColor; DWORD dwFillDepth; void *p5; };
-    DDCOLORKEY ckDest, ckSrc;
-};
-static_assert(sizeof(DDBLTFX) == (TT_64 ? 128 : 100) && offsetof(DDBLTFX, dwFillColor) == (TT_64 ? 104 : 80));
-struct DDCAPS {   /* DDCAPS_DX7; DX3 is 316 bytes, DX5 364 */
-    DWORD dwSize, dwCaps, dwCaps2, dwCKeyCaps, dwFXCaps, dwFXAlphaCaps, dwPalCaps, dwSVCaps, dwAlpha[6], dwZBufferBitDepths,
-        dwVidMemTotal, dwVidMemFree, dwMaxVisibleOverlays, dwCurrVisibleOverlays, dwNumFourCCCodes, dwAlign[5], dwRops[8],
-        ddsOldCaps, dwStretch[6], dwReserved[3], dwSVBCaps, dwSVBCKeyCaps, dwSVBFXCaps, dwSVBRops[8], dwVSBCaps, dwVSBCKeyCaps,
-        dwVSBFXCaps, dwVSBRops[8], dwSSBCaps, dwSSBCKeyCaps, dwSSBFXCaps, dwSSBRops[8], dwMaxVideoPorts, dwCurrVideoPorts,
-        dwSVBCaps2, dwNLVBCaps, dwNLVBCaps2, dwNLVBCKeyCaps, dwNLVBFXCaps, dwNLVBRops[8];
-    DDSCAPS2 ddsCaps;
-};
-static_assert(sizeof(DDCAPS) == 380 && offsetof(DDCAPS, ddsOldCaps) == 132);
-struct alignas(8) DDDEVICEIDENTIFIER2 {
-    char szDriver[512], szDescription[512];
-    DWORD liDriverVersion[2];
-    DWORD dwVendorId, dwDeviceId, dwSubSysId, dwRevision;
-    GUID guidDeviceIdentifier;
-    DWORD dwWHQLLevel;
-};
-static_assert(sizeof(DDDEVICEIDENTIFIER2) == 1072);
-struct PALETTEENTRY { BYTE r, g, b, flags; };
-struct RGNDATAHEADER { DWORD dwSize, iType, nCount, nRgnSize; RECT rcBound; };
-
 TT_GUID(IID_IDirectDraw, 0x6C14DB80, 0xA733, 0x11CE, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60);
 TT_GUID(IID_IDirectDraw2, 0xB3A6F3E0, 0x2B43, 0x11CF, 0xA2, 0xDE, 0x00, 0xAA, 0x00, 0xB9, 0x33, 0x56);
 TT_GUID(IID_IDirectDraw4, 0x9c59509a, 0x39bd, 0x11d1, 0x8c, 0x4a, 0x00, 0xc0, 0x4f, 0xd9, 0x30, 0xc5);
@@ -180,8 +381,6 @@ TT_GUID(IID_IDirect3DRGBDevice, 0xa4665c60, 0x2673, 0x11cf, 0xa3, 0x1a, 0x00, 0x
 TT_GUID(IID_IDirect3DRefDevice, 0x50936643, 0x13e9, 0x11d1, 0x89, 0xaa, 0x00, 0xa0, 0xc9, 0x05, 0x41, 0x29);
 TT_GUID(IID_IDirect3DMMXDevice, 0x881949a1, 0xd6f3, 0x11d0, 0x89, 0xab, 0x00, 0xa0, 0xc9, 0x05, 0x41, 0x29);
 
-typedef HRESULT (WINAPI *ENUMMODES1)(void *desc, void *ctx);
-typedef HRESULT (WINAPI *ENUMSURF)(void *surf, void *desc, void *ctx);
 typedef BOOL (WINAPI *ENUMDDA)(GUID *, char *, char *, void *);
 typedef BOOL (WINAPI *ENUMDDW)(GUID *, WCHAR *, WCHAR *, void *);
 typedef BOOL (WINAPI *ENUMDDEXA)(GUID *, char *, char *, void *, HMONITOR);
@@ -436,59 +635,6 @@ HDC storage_dc(Storage *s)
 
 /* ---- interfaces (vtable order of ddraw.h) */
 
-struct ISurf : tt::IUnknown {
-    virtual HRESULT WINAPI AddAttachedSurface(void *s) = 0;
-    virtual HRESULT WINAPI AddOverlayDirtyRect(RECT *r) = 0;
-    virtual HRESULT WINAPI Blt(RECT *dr, void *src, RECT *sr, DWORD flags, DDBLTFX *fx) = 0;
-    virtual HRESULT WINAPI BltBatch(void *b, DWORD n, DWORD flags) = 0;
-    virtual HRESULT WINAPI BltFast(DWORD x, DWORD y, void *src, RECT *sr, DWORD flags) = 0;
-    virtual HRESULT WINAPI DeleteAttachedSurface(DWORD flags, void *s) = 0;
-    virtual HRESULT WINAPI EnumAttachedSurfaces(void *ctx, ENUMSURF cb) = 0;
-    virtual HRESULT WINAPI EnumOverlayZOrders(DWORD flags, void *ctx, ENUMSURF cb) = 0;
-    virtual HRESULT WINAPI Flip(void *target, DWORD flags) = 0;
-    virtual HRESULT WINAPI GetAttachedSurface(DDSCAPS2 *caps, void **out) = 0;
-    virtual HRESULT WINAPI GetBltStatus(DWORD flags) = 0;
-    virtual HRESULT WINAPI GetCaps(DDSCAPS2 *caps) = 0;
-    virtual HRESULT WINAPI GetClipper(void **out) = 0;
-    virtual HRESULT WINAPI GetColorKey(DWORD flags, DDCOLORKEY *key) = 0;
-    virtual HRESULT WINAPI GetDC(HDC *out) = 0;
-    virtual HRESULT WINAPI GetFlipStatus(DWORD flags) = 0;
-    virtual HRESULT WINAPI GetOverlayPosition(LONG *x, LONG *y) = 0;
-    virtual HRESULT WINAPI GetPalette(void **out) = 0;
-    virtual HRESULT WINAPI GetPixelFormat(DDPIXELFORMAT *pf) = 0;
-    virtual HRESULT WINAPI GetSurfaceDesc(DDSD2 *d) = 0;
-    virtual HRESULT WINAPI Initialize(void *dd, DDSD2 *d) = 0;
-    virtual HRESULT WINAPI IsLost() = 0;
-    virtual HRESULT WINAPI Lock(RECT *r, DDSD2 *d, DWORD flags, HANDLE ev) = 0;
-    virtual HRESULT WINAPI ReleaseDC(HDC dc) = 0;
-    virtual HRESULT WINAPI Restore() = 0;
-    virtual HRESULT WINAPI SetClipper(void *c) = 0;
-    virtual HRESULT WINAPI SetColorKey(DWORD flags, DDCOLORKEY *key) = 0;
-    virtual HRESULT WINAPI SetOverlayPosition(LONG x, LONG y) = 0;
-    virtual HRESULT WINAPI SetPalette(void *p) = 0;
-    virtual HRESULT WINAPI Unlock(void *r) = 0;
-    virtual HRESULT WINAPI UpdateOverlay(RECT *sr, void *dst, RECT *dr, DWORD flags, void *fx) = 0;
-    virtual HRESULT WINAPI UpdateOverlayDisplay(DWORD flags) = 0;
-    virtual HRESULT WINAPI UpdateOverlayZOrder(DWORD flags, void *ref) = 0;
-    /* IDirectDrawSurface2 */
-    virtual HRESULT WINAPI GetDDInterface(void **out) = 0;
-    virtual HRESULT WINAPI PageLock(DWORD flags) = 0;
-    virtual HRESULT WINAPI PageUnlock(DWORD flags) = 0;
-    /* IDirectDrawSurface3 */
-    virtual HRESULT WINAPI SetSurfaceDesc(DDSD2 *d, DWORD flags) = 0;
-    /* IDirectDrawSurface4 */
-    virtual HRESULT WINAPI SetPrivateData(const GUID &tag, void *data, DWORD size, DWORD flags) = 0;
-    virtual HRESULT WINAPI GetPrivateData(const GUID &tag, void *buf, DWORD *size) = 0;
-    virtual HRESULT WINAPI FreePrivateData(const GUID &tag) = 0;
-    virtual HRESULT WINAPI GetUniquenessValue(DWORD *v) = 0;
-    virtual HRESULT WINAPI ChangeUniquenessValue() = 0;
-    /* IDirectDrawSurface7 */
-    virtual HRESULT WINAPI SetPriority(DWORD p) = 0;
-    virtual HRESULT WINAPI GetPriority(DWORD *p) = 0;
-    virtual HRESULT WINAPI SetLOD(DWORD l) = 0;
-    virtual HRESULT WINAPI GetLOD(DWORD *l) = 0;
-};
-
 class SurfIface final : public ISurf {
 public:
     Surface *s = nullptr;
@@ -548,22 +694,8 @@ int ver_index(int v) { return v == 7 ? 4 : v - 1; }
 
 struct PrivData { GUID tag; std::vector<uint8_t> data; tt::IUnknown *unk; };
 
-/* Direct3D shells for d7vk ("Direct3D shells" below). A: an argument a shell does not use (every argument of these
- * interfaces is pointer-sized or 4 bytes, so the i386 stdcall cleanup is right) */
-using A = uintptr_t;
+/* Direct3D shells for d7vk ("Direct3D shells" below). */
 bool from_wrapper(void *ret);
-struct ITex1 : tt::IUnknown {   /* IDirect3DTexture */
-    virtual HRESULT WINAPI Initialize(A, A) = 0;
-    virtual HRESULT WINAPI GetHandle(A, A) = 0;
-    virtual HRESULT WINAPI PaletteChanged(DWORD start, DWORD count) = 0;
-    virtual HRESULT WINAPI Load(void *src) = 0;
-    virtual HRESULT WINAPI Unload() = 0;
-};
-struct ITex2 : tt::IUnknown {   /* IDirect3DTexture2 */
-    virtual HRESULT WINAPI GetHandle(A, A) = 0;
-    virtual HRESULT WINAPI PaletteChanged(DWORD start, DWORD count) = 0;
-    virtual HRESULT WINAPI Load(void *src) = 0;
-};
 class Tex1Iface final : public ITex1 {
 public:
     Surface *s = nullptr;
@@ -628,12 +760,6 @@ unsigned next_pal_version()
     while (!(v = __atomic_add_fetch(&g_pal_version, 1, __ATOMIC_RELAXED))) {}
     return v;
 }
-struct IPal : tt::IUnknown {
-    virtual HRESULT WINAPI GetCaps(DWORD *caps) = 0;
-    virtual HRESULT WINAPI GetEntries(DWORD flags, DWORD base, DWORD n, PALETTEENTRY *e) = 0;
-    virtual HRESULT WINAPI Initialize(void *dd, DWORD flags, PALETTEENTRY *e) = 0;
-    virtual HRESULT WINAPI SetEntries(DWORD flags, DWORD base, DWORD n, PALETTEENTRY *e) = 0;
-};
 struct Palette final : public IPal {
     LONG refs = 1;
     DirectDraw *dd = nullptr;
@@ -652,14 +778,6 @@ struct Palette final : public IPal {
 void *g_pal_vptr;
 Palette *to_palette(void *p) { return p && g_pal_vptr && *(void **)p == g_pal_vptr ? (Palette *)p : nullptr; }
 
-struct IClip : tt::IUnknown {
-    virtual HRESULT WINAPI GetClipList(RECT *r, void *rgn, DWORD *size) = 0;
-    virtual HRESULT WINAPI GetHWnd(HWND *out) = 0;
-    virtual HRESULT WINAPI Initialize(void *dd, DWORD flags) = 0;
-    virtual HRESULT WINAPI IsClipListChanged(BOOL *changed) = 0;
-    virtual HRESULT WINAPI SetClipList(void *rgn, DWORD flags) = 0;
-    virtual HRESULT WINAPI SetHWnd(DWORD flags, HWND h) = 0;
-};
 struct Clipper final : public IClip {
     LONG refs = 1;
     HWND hwnd = nullptr;
@@ -686,42 +804,6 @@ struct Clipper final : public IClip {
 void *g_clip_vptr;
 Clipper *to_clipper(void *p) { return p && g_clip_vptr && *(void **)p == g_clip_vptr ? (Clipper *)p : nullptr; }
 
-/* IDirectDraw up to SetCooperativeLevel; then IDirectDraw's SetDisplayMode (3 arguments) or IDirectDraw2's (5) */
-struct IDDBase : tt::IUnknown {
-    virtual HRESULT WINAPI Compact() = 0;
-    virtual HRESULT WINAPI CreateClipper(DWORD flags, void **out, void *outer) = 0;
-    virtual HRESULT WINAPI CreatePalette(DWORD flags, PALETTEENTRY *e, void **out, void *outer) = 0;
-    virtual HRESULT WINAPI CreateSurface(DDSD2 *d, void **out, void *outer) = 0;
-    virtual HRESULT WINAPI DuplicateSurface(void *s, void **out) = 0;
-    virtual HRESULT WINAPI EnumDisplayModes(DWORD flags, DDSD2 *d, void *ctx, ENUMMODES1 cb) = 0;
-    virtual HRESULT WINAPI EnumSurfaces(DWORD flags, DDSD2 *d, void *ctx, ENUMSURF cb) = 0;
-    virtual HRESULT WINAPI FlipToGDISurface() = 0;
-    virtual HRESULT WINAPI GetCaps(DDCAPS *hal, DDCAPS *hel) = 0;
-    virtual HRESULT WINAPI GetDisplayMode(DDSD2 *d) = 0;
-    virtual HRESULT WINAPI GetFourCCCodes(DWORD *n, DWORD *codes) = 0;
-    virtual HRESULT WINAPI GetGDISurface(void **out) = 0;
-    virtual HRESULT WINAPI GetMonitorFrequency(DWORD *f) = 0;
-    virtual HRESULT WINAPI GetScanLine(DWORD *l) = 0;
-    virtual HRESULT WINAPI GetVerticalBlankStatus(BOOL *b) = 0;
-    virtual HRESULT WINAPI Initialize(GUID *g) = 0;
-    virtual HRESULT WINAPI RestoreDisplayMode() = 0;
-    virtual HRESULT WINAPI SetCooperativeLevel(HWND h, DWORD flags) = 0;
-};
-struct IDD1 : IDDBase {
-    virtual HRESULT WINAPI SetDisplayMode(DWORD w, DWORD h, DWORD bpp) = 0;
-    virtual HRESULT WINAPI WaitForVerticalBlank(DWORD flags, HANDLE ev) = 0;
-};
-struct IDD7 : IDDBase {
-    virtual HRESULT WINAPI SetDisplayMode(DWORD w, DWORD h, DWORD bpp, DWORD rate, DWORD flags) = 0;
-    virtual HRESULT WINAPI WaitForVerticalBlank(DWORD flags, HANDLE ev) = 0;
-    virtual HRESULT WINAPI GetAvailableVidMem(DDSCAPS2 *caps, DWORD *total, DWORD *free) = 0;
-    virtual HRESULT WINAPI GetSurfaceFromDC(HDC dc, void **out) = 0;
-    virtual HRESULT WINAPI RestoreAllSurfaces() = 0;
-    virtual HRESULT WINAPI TestCooperativeLevel() = 0;
-    virtual HRESULT WINAPI GetDeviceIdentifier(DDDEVICEIDENTIFIER2 *id, DWORD flags) = 0;
-    virtual HRESULT WINAPI StartModeTest(SIZE *modes, DWORD n, DWORD flags) = 0;
-    virtual HRESULT WINAPI EvaluateMode(DWORD flags, DWORD *timeout) = 0;
-};
 template <class B> class DDImpl : public B {
 public:
     DirectDraw *d = nullptr;
@@ -766,24 +848,6 @@ public:
     HRESULT WINAPI EvaluateMode(DWORD, DWORD *) override { return DDERR_UNSUPPORTED; }
 };
 
-struct ID3D3 : tt::IUnknown {   /* IDirect3D3 */
-    virtual HRESULT WINAPI EnumDevices(A, A) = 0;
-    virtual HRESULT WINAPI CreateLight(A, A) = 0;
-    virtual HRESULT WINAPI CreateMaterial(A, A) = 0;
-    virtual HRESULT WINAPI CreateViewport(A, A) = 0;
-    virtual HRESULT WINAPI FindDevice(A, A) = 0;
-    virtual HRESULT WINAPI CreateDevice(A, A, A, A) = 0;
-    virtual HRESULT WINAPI CreateVertexBuffer(A, A, A, A) = 0;
-    virtual HRESULT WINAPI EnumZBufferFormats(A, A, A) = 0;
-    virtual HRESULT WINAPI EvictManagedTextures() = 0;
-};
-struct ID3D7 : tt::IUnknown {   /* IDirect3D7 */
-    virtual HRESULT WINAPI EnumDevices(A, A) = 0;
-    virtual HRESULT WINAPI CreateDevice(const GUID &clsid, void *surface, void **out) = 0;
-    virtual HRESULT WINAPI CreateVertexBuffer(A, A, A) = 0;
-    virtual HRESULT WINAPI EnumZBufferFormats(A, A, A) = 0;
-    virtual HRESULT WINAPI EvictManagedTextures() = 0;
-};
 /* both share the DirectDraw object's reference count (as Windows' IDirect3D7 shares IDirectDraw7's) */
 class D3D3Iface final : public ID3D3 {
 public:
@@ -2088,54 +2152,6 @@ ULONG Tex2Iface::Release() { return surf_release(s); }
 HRESULT Tex2Iface::Load(void *src) { Guard g; return texture_load(s, tex_surface(src)); }
 
 /* the device IDirect3D7::CreateDevice gives: its own reference count, holding the DirectDraw object and the target */
-struct IDev7 : tt::IUnknown {
-    virtual HRESULT WINAPI GetCaps(A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI EnumTextureFormats(A, A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI BeginScene() { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI EndScene() { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI GetDirect3D(void **out) = 0;
-    virtual HRESULT WINAPI SetRenderTarget(A, A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI GetRenderTarget(void **out) = 0;
-    virtual HRESULT WINAPI Clear(A, A, A, A, A, A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI SetTransform(A, A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI GetTransform(A, A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI SetViewport(A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI MultiplyTransform(A, A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI GetViewport(A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI SetMaterial(A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI GetMaterial(A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI SetLight(A, A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI GetLight(A, A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI SetRenderState(A, A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI GetRenderState(A, A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI BeginStateBlock() { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI EndStateBlock(A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI PreLoad(A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI DrawPrimitive(A, A, A, A, A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI DrawIndexedPrimitive(A, A, A, A, A, A, A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI SetClipStatus(A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI GetClipStatus(A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI DrawPrimitiveStrided(A, A, A, A, A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI DrawIndexedPrimitiveStrided(A, A, A, A, A, A, A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI DrawPrimitiveVB(A, A, A, A, A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI DrawIndexedPrimitiveVB(A, A, A, A, A, A, A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI ComputeSphereVisibility(A, A, A, A, A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI GetTexture(A, A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI SetTexture(A, A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI GetTextureStageState(A, A, A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI SetTextureStageState(A, A, A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI ValidateDevice(A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI ApplyStateBlock(A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI CaptureStateBlock(A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI DeleteStateBlock(A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI CreateStateBlock(A, A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI Load(void *dst, POINT *dst_point, void *src, RECT *src_rect, DWORD flags) = 0;
-    virtual HRESULT WINAPI LightEnable(A, A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI GetLightEnable(A, A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI SetClipPlane(A, A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI GetClipPlane(A, A) { return DDERR_UNSUPPORTED; }
-    virtual HRESULT WINAPI GetInfo(A, A, A) { return DDERR_UNSUPPORTED; }
-};
 class Device7 final : public IDev7 {
 public:
     LONG refs = 1;
@@ -2902,10 +2918,7 @@ HRESULT WINAPI tt_DirectDrawEnumerateExW(ENUMDDEXW cb, void *ctx, DWORD flags)
 }
 /* the class objects for CLSID_DirectDraw(7) (an uninitialised object: Initialize first) and the clipper */
 namespace {
-struct IClassFactory_ : tt::IUnknown {
-    virtual HRESULT WINAPI CreateInstance(void *outer, const GUID &iid, void **out) = 0;
-    virtual HRESULT WINAPI LockServer(BOOL lock) = 0;
-};
+using tt_ddraw_com::IClassFactory_;
 class DDFactory final : public IClassFactory_ {
 public:
     int kind = 0;   /* 0 DirectDraw, 1 DirectDraw7, 2 clipper */

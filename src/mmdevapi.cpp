@@ -469,7 +469,7 @@ HRESULT default_id(int flow, int role, HSTRING *out)
     if (en->GetDefaultAudioEndpoint(flow, role ? 2 /* eCommunications */ : 0 /* eConsole */, &d) == S_OK) { d->GetId(&id); d->Release(); }
     en->Release();
     std::u16string s = interface_path(flow, id);
-    free(id);
+    tt_heap_free(id);
     return s.empty() ? S_OK : tt_hstring_create(s.c_str(), out);
 }
 

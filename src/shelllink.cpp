@@ -15,7 +15,73 @@
 extern void tt_shortcuts_changed(const WCHAR *path);   /* shortcuts.cpp */
 extern void *tt_pidl_from_path(const WCHAR *path);      /* comdlg.cpp: an item ID list for any path */
 
+namespace tt_shelllink_com {
+
+struct FILETIME_ { DWORD lo, hi; };
+struct FIND_DATAW { DWORD attrs; FILETIME_ ct, at, wt; DWORD size_hi, size_lo, r0, r1; WCHAR name[260], alt[14]; };
+struct FIND_DATAA { DWORD attrs; FILETIME_ ct, at, wt; DWORD size_hi, size_lo, r0, r1; char name[260], alt[14]; };
+static_assert(sizeof(FIND_DATAW) == 592 && sizeof(FIND_DATAA) == 320, "WIN32_FIND_DATA");
+
+struct IShellLinkW_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetPath(WCHAR *file, int cch, FIND_DATAW *fd, DWORD flags) = 0;
+    virtual HRESULT WINAPI GetIDList(void **pidl) = 0;
+    virtual HRESULT WINAPI SetIDList(const void *pidl) = 0;
+    virtual HRESULT WINAPI GetDescription(WCHAR *s, int cch) = 0;
+    virtual HRESULT WINAPI SetDescription(const WCHAR *s) = 0;
+    virtual HRESULT WINAPI GetWorkingDirectory(WCHAR *s, int cch) = 0;
+    virtual HRESULT WINAPI SetWorkingDirectory(const WCHAR *s) = 0;
+    virtual HRESULT WINAPI GetArguments(WCHAR *s, int cch) = 0;
+    virtual HRESULT WINAPI SetArguments(const WCHAR *s) = 0;
+    virtual HRESULT WINAPI GetHotkey(WORD *k) = 0;
+    virtual HRESULT WINAPI SetHotkey(WORD k) = 0;
+    virtual HRESULT WINAPI GetShowCmd(int *c) = 0;
+    virtual HRESULT WINAPI SetShowCmd(int c) = 0;
+    virtual HRESULT WINAPI GetIconLocation(WCHAR *s, int cch, int *idx) = 0;
+    virtual HRESULT WINAPI SetIconLocation(const WCHAR *s, int idx) = 0;
+    virtual HRESULT WINAPI SetRelativePath(const WCHAR *s, DWORD reserved) = 0;
+    virtual HRESULT WINAPI Resolve(HWND h, DWORD flags) = 0;
+    virtual HRESULT WINAPI SetPath(const WCHAR *s) = 0;
+};
+struct IShellLinkA_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetPath(char *file, int cch, FIND_DATAA *fd, DWORD flags) = 0;
+    virtual HRESULT WINAPI GetIDList(void **pidl) = 0;
+    virtual HRESULT WINAPI SetIDList(const void *pidl) = 0;
+    virtual HRESULT WINAPI GetDescription(char *s, int cch) = 0;
+    virtual HRESULT WINAPI SetDescription(const char *s) = 0;
+    virtual HRESULT WINAPI GetWorkingDirectory(char *s, int cch) = 0;
+    virtual HRESULT WINAPI SetWorkingDirectory(const char *s) = 0;
+    virtual HRESULT WINAPI GetArguments(char *s, int cch) = 0;
+    virtual HRESULT WINAPI SetArguments(const char *s) = 0;
+    virtual HRESULT WINAPI GetHotkey(WORD *k) = 0;
+    virtual HRESULT WINAPI SetHotkey(WORD k) = 0;
+    virtual HRESULT WINAPI GetShowCmd(int *c) = 0;
+    virtual HRESULT WINAPI SetShowCmd(int c) = 0;
+    virtual HRESULT WINAPI GetIconLocation(char *s, int cch, int *idx) = 0;
+    virtual HRESULT WINAPI SetIconLocation(const char *s, int idx) = 0;
+    virtual HRESULT WINAPI SetRelativePath(const char *s, DWORD reserved) = 0;
+    virtual HRESULT WINAPI Resolve(HWND h, DWORD flags) = 0;
+    virtual HRESULT WINAPI SetPath(const char *s) = 0;
+};
+struct IPersistFile_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *clsid) = 0;
+    virtual HRESULT WINAPI IsDirty() = 0;
+    virtual HRESULT WINAPI Load(const WCHAR *name, DWORD mode) = 0;
+    virtual HRESULT WINAPI Save(const WCHAR *name, BOOL remember) = 0;
+    virtual HRESULT WINAPI SaveCompleted(const WCHAR *name) = 0;
+    virtual HRESULT WINAPI GetCurFile(WCHAR **name) = 0;
+};
+struct IPersistStream_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *clsid) = 0;
+    virtual HRESULT WINAPI IsDirty() = 0;
+    virtual HRESULT WINAPI Load(IStream_ *s) = 0;
+    virtual HRESULT WINAPI Save(IStream_ *s, BOOL clear_dirty) = 0;
+    virtual HRESULT WINAPI GetSizeMax(uint64_t *size) = 0;
+};
+
+} // namespace tt_shelllink_com
+
 namespace {
+using namespace tt_shelllink_com;
 
 TT_GUID(CLSID_ShellLink_, 0x00021401, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IShellLinkA_, 0x000214EE, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
@@ -28,10 +94,6 @@ TT_GUID(IID_IPersistStream_, 0x00000109, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00,
 #define SLGP_RAWPATH 0x4
 #define INFOTIPSIZE 1024
 
-struct FILETIME_ { DWORD lo, hi; };
-struct FIND_DATAW { DWORD attrs; FILETIME_ ct, at, wt; DWORD size_hi, size_lo, r0, r1; WCHAR name[260], alt[14]; };
-struct FIND_DATAA { DWORD attrs; FILETIME_ ct, at, wt; DWORD size_hi, size_lo, r0, r1; char name[260], alt[14]; };
-static_assert(sizeof(FIND_DATAW) == 592 && sizeof(FIND_DATAA) == 320, "WIN32_FIND_DATA");
 struct FILE_ATTR_DATA { DWORD attrs; FILETIME_ ct, at, wt; DWORD size_hi, size_lo; };
 
 template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
@@ -106,62 +168,6 @@ void to_a(char *dst, int cch, const tt_wstr &s)
     }
     dst[cch - 1] = 0;
 }
-
-struct IShellLinkW_ : tt::IUnknown {
-    virtual HRESULT WINAPI GetPath(WCHAR *file, int cch, FIND_DATAW *fd, DWORD flags) = 0;
-    virtual HRESULT WINAPI GetIDList(void **pidl) = 0;
-    virtual HRESULT WINAPI SetIDList(const void *pidl) = 0;
-    virtual HRESULT WINAPI GetDescription(WCHAR *s, int cch) = 0;
-    virtual HRESULT WINAPI SetDescription(const WCHAR *s) = 0;
-    virtual HRESULT WINAPI GetWorkingDirectory(WCHAR *s, int cch) = 0;
-    virtual HRESULT WINAPI SetWorkingDirectory(const WCHAR *s) = 0;
-    virtual HRESULT WINAPI GetArguments(WCHAR *s, int cch) = 0;
-    virtual HRESULT WINAPI SetArguments(const WCHAR *s) = 0;
-    virtual HRESULT WINAPI GetHotkey(WORD *k) = 0;
-    virtual HRESULT WINAPI SetHotkey(WORD k) = 0;
-    virtual HRESULT WINAPI GetShowCmd(int *c) = 0;
-    virtual HRESULT WINAPI SetShowCmd(int c) = 0;
-    virtual HRESULT WINAPI GetIconLocation(WCHAR *s, int cch, int *idx) = 0;
-    virtual HRESULT WINAPI SetIconLocation(const WCHAR *s, int idx) = 0;
-    virtual HRESULT WINAPI SetRelativePath(const WCHAR *s, DWORD reserved) = 0;
-    virtual HRESULT WINAPI Resolve(HWND h, DWORD flags) = 0;
-    virtual HRESULT WINAPI SetPath(const WCHAR *s) = 0;
-};
-struct IShellLinkA_ : tt::IUnknown {
-    virtual HRESULT WINAPI GetPath(char *file, int cch, FIND_DATAA *fd, DWORD flags) = 0;
-    virtual HRESULT WINAPI GetIDList(void **pidl) = 0;
-    virtual HRESULT WINAPI SetIDList(const void *pidl) = 0;
-    virtual HRESULT WINAPI GetDescription(char *s, int cch) = 0;
-    virtual HRESULT WINAPI SetDescription(const char *s) = 0;
-    virtual HRESULT WINAPI GetWorkingDirectory(char *s, int cch) = 0;
-    virtual HRESULT WINAPI SetWorkingDirectory(const char *s) = 0;
-    virtual HRESULT WINAPI GetArguments(char *s, int cch) = 0;
-    virtual HRESULT WINAPI SetArguments(const char *s) = 0;
-    virtual HRESULT WINAPI GetHotkey(WORD *k) = 0;
-    virtual HRESULT WINAPI SetHotkey(WORD k) = 0;
-    virtual HRESULT WINAPI GetShowCmd(int *c) = 0;
-    virtual HRESULT WINAPI SetShowCmd(int c) = 0;
-    virtual HRESULT WINAPI GetIconLocation(char *s, int cch, int *idx) = 0;
-    virtual HRESULT WINAPI SetIconLocation(const char *s, int idx) = 0;
-    virtual HRESULT WINAPI SetRelativePath(const char *s, DWORD reserved) = 0;
-    virtual HRESULT WINAPI Resolve(HWND h, DWORD flags) = 0;
-    virtual HRESULT WINAPI SetPath(const char *s) = 0;
-};
-struct IPersistFile_ : tt::IUnknown {
-    virtual HRESULT WINAPI GetClassID(GUID *clsid) = 0;
-    virtual HRESULT WINAPI IsDirty() = 0;
-    virtual HRESULT WINAPI Load(const WCHAR *name, DWORD mode) = 0;
-    virtual HRESULT WINAPI Save(const WCHAR *name, BOOL remember) = 0;
-    virtual HRESULT WINAPI SaveCompleted(const WCHAR *name) = 0;
-    virtual HRESULT WINAPI GetCurFile(WCHAR **name) = 0;
-};
-struct IPersistStream_ : tt::IUnknown {
-    virtual HRESULT WINAPI GetClassID(GUID *clsid) = 0;
-    virtual HRESULT WINAPI IsDirty() = 0;
-    virtual HRESULT WINAPI Load(IStream_ *s) = 0;
-    virtual HRESULT WINAPI Save(IStream_ *s, BOOL clear_dirty) = 0;
-    virtual HRESULT WINAPI GetSizeMax(uint64_t *size) = 0;
-};
 
 class ShellLink;
 /* tear-off base: identity and reference count are the link's */

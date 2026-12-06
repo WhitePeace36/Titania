@@ -75,12 +75,19 @@ static_assert(sizeof(DMO_PARTIAL_MEDIATYPE_) == 32, "DMO_PARTIAL_MEDIATYPE size 
 
 constexpr size_t MAX_DMO_TYPES = MAX_BLOB_BYTES / sizeof(DMO_PARTIAL_MEDIATYPE_);
 
+} // namespace
+
+namespace tt_msdmo_com {
 struct IEnumDMO_ : tt::IUnknown {
     virtual HRESULT WINAPI Next(DWORD cItemsToFetch, GUID *pCLSID, WCHAR **Names, DWORD *pcItemsFetched) = 0;
     virtual HRESULT WINAPI Skip(DWORD cItemsToSkip) = 0;
     virtual HRESULT WINAPI Reset() = 0;
     virtual HRESULT WINAPI Clone(IEnumDMO_ **ppEnum) = 0;
 };
+} // namespace tt_msdmo_com
+
+namespace {
+using tt_msdmo_com::IEnumDMO_;
 
 /* ================================================================== advapi32 registry imports */
 

@@ -155,7 +155,17 @@ struct IRestrictedErrorInfo_ : tt::IUnknown {
     virtual HRESULT WINAPI GetErrorDetails(BSTR_ *desc, HRESULT *err, BSTR_ *restricted, BSTR_ *sid) = 0;
     virtual HRESULT WINAPI GetReference(BSTR_ *ref) = 0;
 };
+namespace tt_winrt_com {
+struct IErrorInfo_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetGUID(GUID *g) = 0;
+    virtual HRESULT WINAPI GetSource(BSTR_ *s) = 0;
+    virtual HRESULT WINAPI GetDescription(BSTR_ *d) = 0;
+    virtual HRESULT WINAPI GetHelpFile(BSTR_ *f) = 0;
+    virtual HRESULT WINAPI GetHelpContext(DWORD *c) = 0;
+};
+} // namespace tt_winrt_com
 namespace {
+using tt_winrt_com::IErrorInfo_;
 BSTR_ bstr(const std::u16string &s)
 {
     return api<BSTR_ (WINAPI *)(const WCHAR *, UINT)>("oleaut32", "SysAllocStringLen")((const WCHAR *)s.c_str(), (UINT)s.size());
@@ -170,13 +180,6 @@ std::u16string system_text(HRESULT hr)
     return std::u16string((const char16_t *)buf, n);
 }
 TT_GUID(IID_IErrorInfo_, 0x1CF2B120, 0x547D, 0x101B, 0x8E, 0x65, 0x08, 0x00, 0x2B, 0x2B, 0xD1, 0x19);
-struct IErrorInfo_ : tt::IUnknown {
-    virtual HRESULT WINAPI GetGUID(GUID *g) = 0;
-    virtual HRESULT WINAPI GetSource(BSTR_ *s) = 0;
-    virtual HRESULT WINAPI GetDescription(BSTR_ *d) = 0;
-    virtual HRESULT WINAPI GetHelpFile(BSTR_ *f) = 0;
-    virtual HRESULT WINAPI GetHelpContext(DWORD *c) = 0;
-};
 /* The thread's error slot (SetErrorInfo) is read as IErrorInfo by every classic consumer (_com_error, ATL,
  * interop): the originated error is an IErrorInfo first, IRestrictedErrorInfo is a tear-off, QueryInterface
  * goes both ways (bug: it was only an IRestrictedErrorInfo, so GetErrorInfo()->GetDescription() called

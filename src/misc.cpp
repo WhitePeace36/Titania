@@ -476,15 +476,18 @@ static WINAPI LONG tt_CoGetApartmentType(int *type, int *qualifier)
 
 /* The context object behind CoGetContextToken/CoGetObjectContext: .NET and others query it for
  * IComThreadingInfo to learn the apartment. One object for the MTA, one per STA thread. */
-namespace {
-TT_GUID(IID_IComThreadingInfo_, 0x000001ce, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
-TT_GUID(IID_IUnknown_ctx, 0x00000000, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+namespace tt_misc_com {
 struct IComThreadingInfo_ : tt::IUnknown {
     virtual HRESULT WINAPI GetCurrentApartmentType(int *type) = 0;
     virtual HRESULT WINAPI GetCurrentThreadType(int *type) = 0;
     virtual HRESULT WINAPI GetCurrentLogicalThreadId(GUID *id) = 0;
     virtual HRESULT WINAPI SetCurrentLogicalThreadId(const GUID &id) = 0;
 };
+} // namespace tt_misc_com
+namespace {
+using tt_misc_com::IComThreadingInfo_;
+TT_GUID(IID_IComThreadingInfo_, 0x000001ce, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IUnknown_ctx, 0x00000000, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 struct ComContext final : IComThreadingInfo_ {
     bool immortal;
     LONG refs;
@@ -620,11 +623,14 @@ HRESULT tt_com_create(const GUID &clsid, const GUID &iid, void **out)
     return c->create(iid, out);
 }
 
-namespace {
+namespace tt_misc_com {
 struct IClassFactory : tt::IUnknown {
     virtual HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) = 0;
     virtual HRESULT WINAPI LockServer(BOOL lock) = 0;
 };
+} // namespace tt_misc_com
+namespace {
+using tt_misc_com::IClassFactory;
 class ClassFactory final : public tt::Com<ClassFactory, IClassFactory> {
     tt_com_class *cls_;
 public:

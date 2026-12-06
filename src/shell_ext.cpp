@@ -1154,7 +1154,7 @@ SHELL_NOTIMPL(SHCreateAssociationRegistration, const GUID *iid, void **out)
 SHELL_NOTIMPL(SHGetStockIconInfo, int id, UINT flags, void *info)
 
 /* SHGetMalloc / CoGetMalloc: an IMalloc on the CoTaskMem heap */
-namespace {
+namespace tt_shell_ext_com {
 struct IMalloc_ : tt::IUnknown {
     virtual void *WINAPI Alloc(SIZE_T) = 0;
     virtual void *WINAPI Realloc(void *, SIZE_T) = 0;
@@ -1163,6 +1163,9 @@ struct IMalloc_ : tt::IUnknown {
     virtual int WINAPI DidAlloc(void *) = 0;
     virtual void WINAPI HeapMinimize() = 0;
 };
+} // namespace tt_shell_ext_com
+namespace {
+using tt_shell_ext_com::IMalloc_;
 TT_GUID(IID_IMalloc_, 0x00000002, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
 TT_GUID(IID_IUnknown_s, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
 struct TaskMalloc final : IMalloc_ {
@@ -1318,9 +1321,12 @@ static WINAPI HRESULT tt_CoAllowSetForegroundWindow(tt::IUnknown *unk, void *r)
     return hr < 0 ? hr : E_INVALIDARG_;
 }
 /* RoGetAgileReference: Titania's objects are agile, the reference just holds the object */
-namespace {
-TT_GUID(IID_IAgileReference_, 0xC03F6A43, 0x65A4, 0x9818, 0x98, 0x7E, 0xE0, 0xB8, 0x10, 0xD2, 0xA6, 0xF2);
+namespace tt_shell_ext_com {
 struct IAgileReference_ : tt::IUnknown { virtual HRESULT WINAPI Resolve(const GUID &, void **) = 0; };
+} // namespace tt_shell_ext_com
+namespace {
+using tt_shell_ext_com::IAgileReference_;
+TT_GUID(IID_IAgileReference_, 0xC03F6A43, 0x65A4, 0x9818, 0x98, 0x7E, 0xE0, 0xB8, 0x10, 0xD2, 0xA6, 0xF2);
 struct AgileRef final : IAgileReference_ {
     LONG refs = 1; tt::IUnknown *obj;
     explicit AgileRef(tt::IUnknown *o) : obj(o) { obj->AddRef(); }
@@ -3827,15 +3833,18 @@ static WINAPI HANDLE tt_GetProcessHandleFromHwnd(HWND hwnd)
 
 /* ------------------------------------------------------------------ virtual desktops: there is one */
 
-namespace {
-TT_GUID(CLSID_VirtualDesktopManager_, 0xaa509086, 0x5ca9, 0x4c25, 0x8f, 0x95, 0x58, 0x9d, 0x3c, 0x07, 0xb4, 0x8a);
-TT_GUID(IID_IVirtualDesktopManager_, 0xa5cd92ff, 0x29be, 0x454c, 0x8d, 0x04, 0xd8, 0x28, 0x79, 0xfb, 0x3f, 0x1b);
-TT_GUID(desktop_id, 0x7469746e, 0x6961, 0x4400, 0x80, 0x00, 0x64, 0x65, 0x73, 0x6b, 0x00, 0x01);   /* the one desktop */
+namespace tt_shell_ext_com {
 struct IVirtualDesktopManager_ : tt::IUnknown {
     virtual HRESULT WINAPI IsWindowOnCurrentVirtualDesktop(HWND, BOOL *) = 0;
     virtual HRESULT WINAPI GetWindowDesktopId(HWND, GUID *) = 0;
     virtual HRESULT WINAPI MoveWindowToDesktop(HWND, const GUID &) = 0;
 };
+} // namespace tt_shell_ext_com
+namespace {
+using tt_shell_ext_com::IVirtualDesktopManager_;
+TT_GUID(CLSID_VirtualDesktopManager_, 0xaa509086, 0x5ca9, 0x4c25, 0x8f, 0x95, 0x58, 0x9d, 0x3c, 0x07, 0xb4, 0x8a);
+TT_GUID(IID_IVirtualDesktopManager_, 0xa5cd92ff, 0x29be, 0x454c, 0x8d, 0x04, 0xd8, 0x28, 0x79, 0xfb, 0x3f, 0x1b);
+TT_GUID(desktop_id, 0x7469746e, 0x6961, 0x4400, 0x80, 0x00, 0x64, 0x65, 0x73, 0x6b, 0x00, 0x01);   /* the one desktop */
 struct VirtualDesktops final : tt::Com<VirtualDesktops, IVirtualDesktopManager_> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IVirtualDesktopManager_ }); }
     HRESULT WINAPI IsWindowOnCurrentVirtualDesktop(HWND h, BOOL *on) override

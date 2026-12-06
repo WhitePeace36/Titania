@@ -139,12 +139,19 @@ public:
     HRESULT WINAPI GetMaxLength(DWORD *len) override { if (!len) return E_INVALIDARG; *len = max_; return S_OK; }
 };
 
-TT_GUID(IID_IMFDesiredSample_, 0x56c294d0, 0x753e, 0x4260, 0x8d, 0x61, 0xa3, 0xd8, 0x82, 0x0b, 0x1d, 0x54);
+} // namespace
+
+namespace tt_mfplat_com {
 struct IMFDesiredSample_ : tt::IUnknown {
     virtual HRESULT WINAPI GetDesiredSampleTimeAndDuration(LONGLONG *time, LONGLONG *duration) = 0;
     virtual void WINAPI SetDesiredSampleTimeAndDuration(LONGLONG time, LONGLONG duration) = 0;
     virtual void WINAPI Clear() = 0;
 };
+} // namespace tt_mfplat_com
+
+namespace {
+using tt_mfplat_com::IMFDesiredSample_;
+TT_GUID(IID_IMFDesiredSample_, 0x56c294d0, 0x753e, 0x4260, 0x8d, 0x61, 0xa3, 0xd8, 0x82, 0x0b, 0x1d, 0x54);
 
 class Sample;
 /* IMFTrackedSample (MFCreateTrackedSample): a tear-off of the sample */
@@ -1506,11 +1513,7 @@ static WINAPI HRESULT tt_MFGetPluginControl(IMFPluginControl_ **out)
 
 /* ================================================================== D3D12 synchronization object */
 
-namespace {
-TT_GUID(IID_IMFD3D12SynchronizationObject_, 0x802302b0, 0x82de, 0x45e1, 0xb4, 0x21, 0xf1, 0x9e, 0xe5, 0xbd, 0xaf, 0x23);
-TT_GUID(IID_IMFD3D12SynchronizationObjectCommands_, 0x09d0f835, 0x92ff, 0x4e53, 0x8e, 0xfa, 0x40, 0xfa, 0xa5, 0x51, 0xf2, 0x33);
-TT_GUID(IID_ID3D12Fence_, 0x0a753dcf, 0xc4d8, 0x4b91, 0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76);
-
+namespace tt_mfplat_com {
 struct IMFD3D12SynchronizationObject_ : tt::IUnknown {
     virtual HRESULT WINAPI SignalEventOnFinalResourceRelease(HANDLE hEvent) = 0;
     virtual HRESULT WINAPI Reset() = 0;
@@ -1521,6 +1524,14 @@ struct IMFD3D12SynchronizationObjectCommands_ : tt::IUnknown {
     virtual HRESULT WINAPI SignalEventOnResourceReady(HANDLE hEvent) = 0;
     virtual HRESULT WINAPI EnqueueResourceRelease(void *consumer_queue) = 0;
 };
+} // namespace tt_mfplat_com
+
+namespace {
+using tt_mfplat_com::IMFD3D12SynchronizationObject_;
+using tt_mfplat_com::IMFD3D12SynchronizationObjectCommands_;
+TT_GUID(IID_IMFD3D12SynchronizationObject_, 0x802302b0, 0x82de, 0x45e1, 0xb4, 0x21, 0xf1, 0x9e, 0xe5, 0xbd, 0xaf, 0x23);
+TT_GUID(IID_IMFD3D12SynchronizationObjectCommands_, 0x09d0f835, 0x92ff, 0x4e53, 0x8e, 0xfa, 0x40, 0xfa, 0xa5, 0x51, 0xf2, 0x33);
+TT_GUID(IID_ID3D12Fence_, 0x0a753dcf, 0xc4d8, 0x4b91, 0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76);
 
 /* ID3D12Device::CreateFence = slot 36, ID3D12CommandQueue::Signal = 14, Wait = 15,
  * ID3D12Fence::GetCompletedValue = 8, SetEventOnCompletion = 9 */

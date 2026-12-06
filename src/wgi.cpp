@@ -507,6 +507,9 @@ template <class O> struct ControllerPart final : Part<IGameController, O> {
 };
 /* ------------------------------------------------------------------ battery reports */
 
+} // namespace
+
+namespace tt_wgi {
 struct IReferenceInt32 : IInspectable { virtual HRESULT WINAPI get_Value(INT32 *v) = 0; };
 struct IBatteryReport : IInspectable {
     virtual HRESULT WINAPI get_ChargeRateInMilliwatts(IReferenceInt32 **v) = 0;
@@ -515,6 +518,9 @@ struct IBatteryReport : IInspectable {
     virtual HRESULT WINAPI get_RemainingCapacityInMilliwattHours(IReferenceInt32 **v) = 0;
     virtual HRESULT WINAPI get_Status(INT32 *v) = 0;
 };
+} // namespace tt_wgi
+
+namespace {
 TT_GUID(IID_IReferenceInt32, 0x548cefbd, 0xbc8a, 0x5fa0, 0x8d, 0xf2, 0x95, 0x74, 0x40, 0xfc, 0x8b, 0xf4);
 TT_GUID(IID_IBatteryReport, 0xc9858c3a, 0x4e13, 0x420a, 0xa8, 0xd0, 0x24, 0xf1, 0x8f, 0x39, 0x54, 0x01);
 
@@ -1557,6 +1563,9 @@ HRESULT get_factory_mgr(const GUID &iid, void **out)
 
 /* ------------------------------------------------------------------ Windows.Gaming.UI.GameBar */
 
+} // namespace
+
+namespace tt_wgi {
 /* Titania has no Game Bar overlay: never visible, never redirecting input, so the change events never fire
  * (handlers are kept until removed) */
 struct IGameBarStatics : IInspectable {
@@ -1567,6 +1576,9 @@ struct IGameBarStatics : IInspectable {
     virtual HRESULT WINAPI get_Visible(BYTE *v) = 0;
     virtual HRESULT WINAPI get_IsInputRedirected(BYTE *v) = 0;
 };
+} // namespace tt_wgi
+
+namespace {
 TT_GUID(IID_IGameBarStatics, 0x1DB9A292, 0xCC78, 0x4173, 0xBE, 0x45, 0xB6, 0x1E, 0x67, 0x28, 0x3E, 0xA7);
 
 class GameBarFactory final : public tt::IActivationFactory {

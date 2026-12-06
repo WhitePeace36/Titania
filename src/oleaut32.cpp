@@ -799,11 +799,7 @@ static WINAPI HRESULT tt_SafeArrayGetRecordInfo(SAFEARRAY *psa, IUnknown **ri)
 
 /* ------------------------------------------------------------------ error info, type libraries */
 
-namespace {
-TT_GUID(IID_IErrorInfo_, 0x1CF2B120, 0x547D, 0x101B, 0x8E, 0x65, 0x08, 0x00, 0x2B, 0x2B, 0xD1, 0x19);
-TT_GUID(IID_ICreateErrorInfo_, 0x22F03340, 0x547D, 0x101B, 0x8E, 0x65, 0x08, 0x00, 0x2B, 0x2B, 0xD1, 0x19);
-TT_GUID(IID_ISupportErrorInfo_, 0xDF0B3D60, 0x548F, 0x101B, 0x8E, 0x65, 0x08, 0x00, 0x2B, 0x2B, 0xD1, 0x19);
-
+namespace tt_oleaut32_com {
 struct ICreateErrorInfo_ : tt::IUnknown {
     virtual HRESULT WINAPI SetGUID(const GUID *rguid) = 0;
     virtual HRESULT WINAPI SetSource(const WCHAR *szSource) = 0;
@@ -814,6 +810,13 @@ struct ICreateErrorInfo_ : tt::IUnknown {
 struct ISupportErrorInfo_ : tt::IUnknown {
     virtual HRESULT WINAPI InterfaceSupportsErrorInfo(const GUID *riid) = 0;
 };
+} // namespace tt_oleaut32_com
+
+namespace {
+using namespace tt_oleaut32_com;
+TT_GUID(IID_IErrorInfo_, 0x1CF2B120, 0x547D, 0x101B, 0x8E, 0x65, 0x08, 0x00, 0x2B, 0x2B, 0xD1, 0x19);
+TT_GUID(IID_ICreateErrorInfo_, 0x22F03340, 0x547D, 0x101B, 0x8E, 0x65, 0x08, 0x00, 0x2B, 0x2B, 0xD1, 0x19);
+TT_GUID(IID_ISupportErrorInfo_, 0xDF0B3D60, 0x548F, 0x101B, 0x8E, 0x65, 0x08, 0x00, 0x2B, 0x2B, 0xD1, 0x19);
 
 struct ErrorInfoImpl;
 struct CreateErrorInfoTearOff final : ICreateErrorInfo_ {

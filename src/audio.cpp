@@ -157,7 +157,8 @@ HRESULT validate_format(const WAVEFORMATEX *wf)
 /* float32 WAVEFORMATEXTENSIBLE, CoTaskMemAlloc'd */
 WAVEFORMATEXTENSIBLE *make_float_format(unsigned rate, unsigned ch, DWORD mask)
 {
-    auto *x = (WAVEFORMATEXTENSIBLE *)calloc(1, sizeof(WAVEFORMATEXTENSIBLE));
+    auto *x = (WAVEFORMATEXTENSIBLE *)tt_heap_alloc(sizeof(WAVEFORMATEXTENSIBLE), true);
+    if (!x) return nullptr;
     x->Format.wFormatTag = 0xFFFE; x->Format.nChannels = (WORD)ch; x->Format.nSamplesPerSec = rate;
     x->Format.wBitsPerSample = 32; x->Format.nBlockAlign = (WORD)(ch * 4); x->Format.nAvgBytesPerSec = rate * ch * 4;
     x->Format.cbSize = 22; x->wValidBitsPerSample = 32; x->dwChannelMask = mask; x->SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
@@ -922,7 +923,9 @@ public:
          * as Windows does with AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM. */
         MixFmt m = mix_format();
         if (mode == AUDCLNT_SHAREMODE_SHARED && (f.rate != m.rate || f.channels != m.channels)) {
-            *closest = &make_float_format(m.rate, m.channels, m.mask)->Format;
+            WAVEFORMATEXTENSIBLE *wf = make_float_format(m.rate, m.channels, m.mask);
+            if (!wf) return E_OUTOFMEMORY;
+            *closest = &wf->Format;
             return S_FALSE;
         }
         return S_OK;
@@ -936,7 +939,9 @@ public:
     {
         if (!out) return E_POINTER;
         MixFmt m = mix_format();
-        *out = &make_float_format(m.rate, m.channels, m.mask)->Format;
+        WAVEFORMATEXTENSIBLE *wf = make_float_format(m.rate, m.channels, m.mask);
+        if (!wf) return E_OUTOFMEMORY;
+        *out = &wf->Format;
         return S_OK;
     }
     HRESULT WINAPI GetDevicePeriod(REFERENCE_TIME *def, REFERENCE_TIME *min) override
@@ -2065,6 +2070,14 @@ public:
 };
 
 WCHAR *co_u16dup(const std::u16string &s) { return tt_co_wcsdup(s.empty() ? empty_w : (const WCHAR *)s.c_str()); }
+WCHAR *co_u8dup(const char *s)
+{
+    WCHAR *tmp = tt_u2w(s ? s : "", -1);
+    if (!tmp) return nullptr;
+    WCHAR *out = tt_co_wcsdup(tmp);
+    free(tmp);
+    return out;
+}
 
 /* IAudioMeterInformation: the peak sample values of the most recent period of this process's streams on
  * the endpoint (render: after session and stream volume, as they go out; capture: as recorded), for
@@ -2236,8 +2249,8 @@ private:
         if (instance) snprintf(b, sizeof b, "%s|%s%%b%s|1%%b%u", s_->dev->id.c_str(), exe ? exe : app_name(), g, (unsigned)getpid());
         else snprintf(b, sizeof b, "%s|%s%%b%s", s_->dev->id.c_str(), exe ? exe : app_name(), g);
         free(exe);
-        *out = tt_u2w(b, -1);
-        return S_OK;
+        *out = co_u8dup(b);
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
 };
 
@@ -2649,16 +2662,22 @@ public:
         Device d;
         { tt::ScopedLock l(be.lock); d.desc = d_->desc; d.guid = d_->guid; d.rate = d_->rate; d.channels = d_->channels; d.mask = d_->mask; d.flow = d_->flow; }
         if (k == PKEY_Device_FriendlyName || k == PKEY_Device_DeviceDesc || k == PKEY_DeviceInterface_FriendlyName) {
-            v->vt = VT_LPWSTR; v->pwszVal = tt_u2w(d.desc.c_str(), -1);
+            WCHAR *ws = co_u8dup(d.desc.c_str());
+            if (!ws) return E_OUTOFMEMORY;
+            v->vt = VT_LPWSTR; v->pwszVal = ws;
         } else if (k == PKEY_AudioEndpoint_GUID) {
-            v->vt = VT_LPWSTR; v->pwszVal = tt_u2w(d.guid.c_str(), -1);
+            WCHAR *ws = co_u8dup(d.guid.c_str());
+            if (!ws) return E_OUTOFMEMORY;
+            v->vt = VT_LPWSTR; v->pwszVal = ws;
         } else if (k == PKEY_AudioEndpoint_FormFactor) {
             v->vt = VT_UI4; v->ulVal = d.flow == eRender ? 1 /* Speakers */ : 4 /* Microphone */;
         } else if (k == PKEY_AudioEndpoint_PhysicalSpeakers) {
             if (d.flow == eRender) { v->vt = VT_UI4; v->ulVal = d.mask; }
         } else if (k == PKEY_AudioEngine_DeviceFormat) {
+            WAVEFORMATEXTENSIBLE *wf = make_float_format(d.rate, d.channels, d.mask);
+            if (!wf) return E_OUTOFMEMORY;
             v->vt = VT_BLOB; v->blob.cbSize = sizeof(WAVEFORMATEXTENSIBLE);
-            v->blob.pBlobData = (BYTE *)make_float_format(d.rate, d.channels, d.mask);
+            v->blob.pBlobData = (BYTE *)wf;
         }
         return S_OK;   /* unknown keys: VT_EMPTY, like Windows */
     }
@@ -2743,8 +2762,8 @@ public:
     HRESULT WINAPI GetId(LPWSTR *id) override
     {
         if (!id) return E_POINTER;
-        *id = tt_u2w(d_->id.c_str(), -1);
-        return S_OK;
+        *id = co_u8dup(d_->id.c_str());
+        return *id ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetState(DWORD *s) override { if (!s) return E_POINTER; tt::ScopedLock l(be.lock); *s = d_->state; return S_OK; }
 };
