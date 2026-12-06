@@ -2429,9 +2429,13 @@ struct ICMP_REPLY_ { DWORD Address; ULONG Status, RoundTripTime; USHORT DataSize
 #define IP_DEST_NET_UNREACHABLE_ 11002
 #define IP_DEST_HOST_UNREACHABLE_ 11003
 #define IP_TTL_EXPIRED_TRANSIT_ 11013
+#define IP_PACKET_TOO_BIG_ 11009
 #define IP_REQ_TIMED_OUT_ 11010
 #define IP_GENERAL_FAILURE_ 11050
-uint64_t now_ms() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
+#ifndef IPV6_DONTFRAG
+#define IPV6_DONTFRAG 62
+#endif
+int64_t now_ns() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000LL + (int64_t)t.tv_nsec; }
 /* one echo: the status (IP_*) and what came back */
 struct echo_result { ULONG status; ULONG rtt; int ttl, tos; sockaddr_storage from; std::vector<uint8_t> data; };
 echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage &dst, const void *req, size_t reqlen, const IP_OPTION_INFO_ *opt, DWORD timeout)
@@ -2446,7 +2450,9 @@ echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage
     else { setsockopt(s, IPPROTO_IPV6, IPV6_RECVHOPLIMIT, &on, sizeof on); setsockopt(s, IPPROTO_IPV6, IPV6_RECVERR, &on, sizeof on); }
     if (opt && opt->Ttl) { int t = opt->Ttl; setsockopt(s, fam == AF_INET ? IPPROTO_IP : IPPROTO_IPV6, fam == AF_INET ? IP_TTL : IPV6_UNICAST_HOPS, &t, sizeof t); }
     if (opt && opt->Tos && fam == AF_INET) { int t = opt->Tos; setsockopt(s, IPPROTO_IP, IP_TOS, &t, sizeof t); }
-    if (opt && (opt->Flags & 2 /* IP_FLAG_DF */) && fam == AF_INET) { int p = IP_PMTUDISC_DO; setsockopt(s, IPPROTO_IP, IP_MTU_DISCOVER, &p, sizeof p); }
+    bool df = opt && (opt->Flags & 2 /* IP_FLAG_DF */);
+    if (fam == AF_INET) { int p = df ? IP_PMTUDISC_DO : IP_PMTUDISC_DONT; setsockopt(s, IPPROTO_IP, IP_MTU_DISCOVER, &p, sizeof p); }
+    else { int p = df ? 1 : 0; setsockopt(s, IPPROTO_IPV6, IPV6_DONTFRAG, &p, sizeof p); }
     if (src && src->ss_family) bind(s, (const sockaddr *)src, fam == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6));
     static uint16_t seq_counter;
     uint16_t seq = (uint16_t)__atomic_add_fetch(&seq_counter, 1, __ATOMIC_RELAXED), id = (uint16_t)getpid();
@@ -2461,18 +2467,25 @@ echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage
         while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
         uint16_t c = htons((uint16_t)~sum); memcpy(&pkt[2], &c, 2);
     }
-    uint64_t t0 = now_ms();
+    int64_t t0_ns = now_ns();
+    int64_t timeout_ns = (int64_t)timeout * 1000000LL;
+    int64_t deadline_ns = (timeout_ns > INT64_MAX - t0_ns) ? INT64_MAX : t0_ns + timeout_ns;
     if (sendto(s, pkt.data(), pkt.size(), 0, (const sockaddr *)&dst, fam == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6)) < 0) {
-        r.status = errno == ENETUNREACH ? IP_DEST_NET_UNREACHABLE_ : errno == EHOSTUNREACH ? IP_DEST_HOST_UNREACHABLE_ : IP_GENERAL_FAILURE_;
+        r.status = errno == ENETUNREACH ? IP_DEST_NET_UNREACHABLE_ : errno == EHOSTUNREACH ? IP_DEST_HOST_UNREACHABLE_ : errno == EMSGSIZE ? IP_PACKET_TOO_BIG_ : IP_GENERAL_FAILURE_;
         close(s); return r;
     }
     r.status = IP_REQ_TIMED_OUT_;
     std::vector<uint8_t> buf(70000);   /* heap-allocated: avoid 70 KiB on guest thread stack */
+    const size_t addr_sz = fam == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6);
     for (;;) {
-        uint64_t el = now_ms() - t0;
-        if (el >= timeout) break;
+        int64_t cur_ns = now_ns();
+        if (cur_ns >= deadline_ns) break;
+        int64_t rem_ns = deadline_ns - cur_ns;
+        int64_t sec = rem_ns / 1000000000LL;
+        if (sec > INT32_MAX) sec = INT32_MAX;
+        timespec ts = { (time_t)sec, (long)(rem_ns % 1000000000LL) };
         pollfd p = { s, POLLIN | POLLERR, 0 };
-        if (poll(&p, 1, (int)(timeout - el)) <= 0) continue;
+        if (ppoll(&p, 1, &ts, nullptr) <= 0) continue;
         alignas(16) char ctl[512]; sockaddr_storage from;
         iovec v = { buf.data(), buf.size() };
         msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1; m.msg_name = &from; m.msg_namelen = sizeof from; m.msg_control = ctl; m.msg_controllen = sizeof ctl;
@@ -2480,12 +2493,20 @@ echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage
             if (recvmsg(s, &m, MSG_ERRQUEUE | MSG_DONTWAIT) >= 0)
                 for (cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
                     if (!((c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_RECVERR) || (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_RECVERR))) continue;
+                    if (c->cmsg_len < CMSG_LEN(sizeof(sock_extended_err))) continue;
                     sock_extended_err ee; memcpy(&ee, CMSG_DATA(c), sizeof ee);
-                    const sockaddr *off = (const sockaddr *)((const char *)CMSG_DATA(c) + sizeof ee);
-                    memcpy(&r.from, off, fam == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6));
-                    bool exceeded = fam == AF_INET ? ee.ee_type == 11 : ee.ee_type == 3;
-                    r.status = exceeded ? IP_TTL_EXPIRED_TRANSIT_ : IP_DEST_HOST_UNREACHABLE_;
-                    r.rtt = (ULONG)(now_ms() - t0);
+                    if (ee.ee_origin != SO_EE_ORIGIN_LOCAL) {
+                        const char *off = (const char *)SO_EE_OFFENDER((sock_extended_err *)CMSG_DATA(c));
+                        const char *cmsg_end = (const char *)c + c->cmsg_len;
+                        if (off >= (const char *)CMSG_DATA(c) && (size_t)(cmsg_end - off) >= addr_sz)
+                            memcpy(&r.from, off, addr_sz);
+                    }
+                    if (ee.ee_errno == EMSGSIZE) r.status = IP_PACKET_TOO_BIG_;
+                    else {
+                        bool exceeded = fam == AF_INET ? ee.ee_type == 11 : ee.ee_type == 3;
+                        r.status = exceeded ? IP_TTL_EXPIRED_TRANSIT_ : IP_DEST_HOST_UNREACHABLE_;
+                    }
+                    r.rtt = (ULONG)((now_ns() - t0_ns) / 1000000LL);
                     close(s); return r;
                 }
             continue;
@@ -2499,10 +2520,11 @@ echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage
         uint16_t rid; memcpy(&rid, icmp + 4, 2);
         if (ntohs(rseq) != seq || (raw && rid != id)) continue;
         for (cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
-            if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TTL) memcpy(&r.ttl, CMSG_DATA(c), 4);
-            if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_HOPLIMIT) memcpy(&r.ttl, CMSG_DATA(c), 4);
+            if (c->cmsg_len < CMSG_LEN(sizeof(int))) continue;
+            if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == IP_TTL) memcpy(&r.ttl, CMSG_DATA(c), sizeof(int));
+            if (c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == IPV6_HOPLIMIT) memcpy(&r.ttl, CMSG_DATA(c), sizeof(int));
         }
-        r.status = IP_SUCCESS_; r.rtt = (ULONG)(now_ms() - t0); r.from = from;
+        r.status = IP_SUCCESS_; r.rtt = (ULONG)((now_ns() - t0_ns) / 1000000LL); r.from = from;
         r.data.assign(icmp + 8, icmp + ilen);
         break;
     }

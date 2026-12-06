@@ -232,8 +232,8 @@ void finish(op *x, DWORD status, DWORD bytes)
 {
     if (x->apc && x->thread) {   /* ReadFileEx/WriteFileEx: the OVERLAPPED and an APC; hEvent belongs to the program */
         x->ov->InternalHigh = bytes;
-        __atomic_store_n(&x->ov->Internal, (ULONG_PTR)status, __ATOMIC_RELEASE);
-        syscall(SYS_futex, (uint32_t *)&x->ov->Internal, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
+        __atomic_store_n(&x->ov->Internal, (ULONG_PTR)status, __ATOMIC_SEQ_CST);
+        tt_ov_wake_if_needed(x->ov);
         apc_data *a = (apc_data *)malloc(sizeof *a);
         a->fn = x->apc; a->err = status == ST_END_OF_FILE ? 38 /* ERROR_HANDLE_EOF */ : status ? status_to_error(status) : 0; a->bytes = bytes; a->ov = x->ov;
         tt_queue_apc(x->thread, apc_thunk, (ULONG_PTR)a);
@@ -416,6 +416,8 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
         finish(x, ST_CANCELLED, x->got);
         tt_object_release(o); delete x;
     } else if (sr == SUBMIT_ERR) {
+        __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
+        tt_ov_wake_if_needed(ov);
         tt_object_release(o); delete x;
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
@@ -457,6 +459,8 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
         return true;
     }
     if (sr == SUBMIT_ERR) {
+        __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
+        tt_ov_wake_if_needed(ov);
         tt_object_release(o); delete x;
         return false;
     }

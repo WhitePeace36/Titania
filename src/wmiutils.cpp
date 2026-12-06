@@ -1009,10 +1009,12 @@ HRESULT WINAPI PathKeyList::GetText(LONG flags, ULONG *len, LPWSTR text)
         for (size_t i = 0; i < ks->size(); i++) {
             if (i) s += u",";
             if (!(*ks)[i].name.empty()) s += (*ks)[i].name + u"=";
-            if ((*ks)[i].cim == CIM_STRING || (*ks)[i].quoted)
+            if ((*ks)[i].cim == CIM_STRING || (*ks)[i].cim == CIM_DATETIME || (*ks)[i].cim == CIM_REFERENCE || (*ks)[i].quoted)
                 s += u"\"" + escape_key_str((*ks)[i].str_val) + u"\"";
             else if ((*ks)[i].cim == CIM_BOOLEAN)
                 s += (*ks)[i].num_val ? u"TRUE" : u"FALSE";
+            else if (is_signed_cim((*ks)[i].cim))
+                s += u16(std::to_string((LONGLONG)(*ks)[i].num_val));
             else
                 s += u16(std::to_string((*ks)[i].num_val));
         }

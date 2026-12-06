@@ -696,6 +696,10 @@ BOOL calc_hash(const EVP_MD *md, HANDLE file, DWORD *len, BYTE *out, DWORD flags
 {
     if (!file || file == (HANDLE)(intptr_t)-1 || !len || flags) return fail(ERROR_INVALID_PARAMETER);
     if (!tt_mem_writable(len, sizeof *len)) return fail(ERROR_INVALID_PARAMETER);
+    tt::Ref fo = tt::handle(file, TT_OBJ_FILE);
+    struct stat fst;
+    if (!fo || fo->u.file.fd < 0 || fstat(fo->u.file.fd, &fst) != 0)
+        return fail(ERROR_INVALID_HANDLE);
     DWORD need = (DWORD)EVP_MD_get_size(md);
     if (!out) { *len = need; return TRUE; }   /* Windows size-query mode: pbHash == NULL writes *pcbHash and returns TRUE */
     if (*len < need) { *len = need; return fail(ERROR_INSUFFICIENT_BUFFER_); }
@@ -2335,7 +2339,7 @@ static WINAPI BOOL tt_CryptCATAdminRemoveCatalog(void *h, const WCHAR *catalogFi
 
 static WINAPI BOOL tt_CryptCATAdminResolveCatalogPath(void *h, WCHAR *catalogFile, CATALOG_INFO_ *info, DWORD flags)
 {
-    if (!catalogFile || !info || flags || !tt_mem_readable(info, sizeof *info) ||
+    if (!catalogFile || !info || flags || !tt_mem_writable(info, sizeof *info) ||
         info->cbStruct != sizeof *info || !is_safe_cat_filename(catalogFile))
         return fail(ERROR_INVALID_PARAMETER);
     GUID_ sub{};
@@ -2356,7 +2360,7 @@ static WINAPI BOOL tt_CryptCATAdminResolveCatalogPath(void *h, WCHAR *catalogFil
 static WINAPI void *tt_CryptCATAdminEnumCatalogFromHash(void *h, BYTE *hash, DWORD len, DWORD flags, void **prev)
 {
     if (!hash || !len || flags || !tt_mem_readable(hash, len)) return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
-    if (prev && !tt_mem_readable(prev, sizeof *prev)) return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
+    if (prev && !tt_mem_writable(prev, sizeof *prev)) return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
 
     GUID_ sub{};
     uint64_t admin_id = 0;
@@ -2468,7 +2472,7 @@ static WINAPI BOOL tt_CryptCATAdminReleaseCatalogContext(void *h, void *ctx, DWO
 
 static WINAPI BOOL tt_CryptCATCatalogInfoFromContext(void *ctx, CATALOG_INFO_ *info, DWORD flags)
 {
-    if (!ctx || !info || flags || !tt_mem_readable(info, sizeof *info) || info->cbStruct != sizeof *info)
+    if (!ctx || !info || flags || !tt_mem_writable(info, sizeof *info) || info->cbStruct != sizeof *info)
         return fail(ERROR_INVALID_PARAMETER);
     std::vector<WCHAR> path;
     {

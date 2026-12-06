@@ -1912,6 +1912,56 @@ static void topic448_udp_burst_and_iov(void)
     }
 }
 
+static void topic454_wsaconnectbyname_and_ov(void)
+{
+    /* H2: immediate overlapped send error on unconnected TCP socket must NOT leave ov.Internal stuck at STATUS_PENDING */
+    {
+        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        CHECK(s != INVALID_SOCKET);
+        WSAOVERLAPPED ov; memset(&ov, 0, sizeof ov);
+        ov.hEvent = WSACreateEvent();
+        char data[4] = "abc";
+        WSABUF wb = { 4, data };
+        DWORD sent = 0;
+        int rc = WSASend(s, &wb, 1, &sent, 0, &ov, NULL);
+        int we = WSAGetLastError();
+        CHECK(rc == SOCKET_ERROR && (we == WSAENOTCONN || we == WSAECONNRESET));
+        CHECK(ov.Internal != 0x103 /* STATUS_PENDING */);
+        WSACloseEvent(ov.hEvent);
+        closesocket(s);
+    }
+
+    /* M4: WSAConnectByNameA validates negative timeout and connects over loopback with sub-ms timeval */
+    {
+        SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        CHECK(ls != INVALID_SOCKET);
+        struct sockaddr_in sa; memset(&sa, 0, sizeof sa);
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(bind(ls, (struct sockaddr *)&sa, sizeof sa) == 0);
+        CHECK(listen(ls, 4) == 0);
+        int slen = sizeof sa;
+        CHECK(getsockname(ls, (struct sockaddr *)&sa, &slen) == 0);
+        char port_s[16];
+        snprintf(port_s, sizeof port_s, "%u", (unsigned)ntohs(sa.sin_port));
+
+        SOCKET cs = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        CHECK(cs != INVALID_SOCKET);
+        struct timeval bad_tv = { -1, 0 };
+        CHECK(!WSAConnectByNameA(cs, "127.0.0.1", port_s, NULL, NULL, NULL, NULL, &bad_tv, NULL) &&
+              WSAGetLastError() == WSAEINVAL);
+
+        struct timeval tv = { 0, 50000 }; /* 50ms */
+        struct sockaddr_storage lss, rss;
+        DWORD llen = sizeof lss, rlen = sizeof rss;
+        CHECK(WSAConnectByNameA(cs, "127.0.0.1", port_s, &llen, (struct sockaddr *)&lss, &rlen, (struct sockaddr *)&rss, &tv, NULL));
+        SOCKET acc = accept(ls, NULL, NULL);
+        if (acc != INVALID_SOCKET) closesocket(acc);
+        closesocket(cs);
+        closesocket(ls);
+    }
+}
+
 /* SOCKROBUST_ONLY=name runs that test alone (after the setup) */
 #define RUN(f) do { if (!only || !strcmp(only, #f)) f(); } while (0)
 int main(void)
@@ -1950,6 +2000,7 @@ int main(void)
     RUN(select_large_and_timeval);
     RUN(getserv_concurrent);
     RUN(topic448_udp_burst_and_iov);
+    RUN(topic454_wsaconnectbyname_and_ov);
     WSACleanup();
     if (!fails) printf("SOCKROBUST OK\n");
     return fails;

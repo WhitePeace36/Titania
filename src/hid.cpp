@@ -1444,6 +1444,7 @@ BOOL tt_hid_read(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp)
     if (h->fd < 0 || !h->th_started) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     uint32_t L = h->len[0];
     if (n < L) { tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
+    if (ov) tt_overlapped_start(ov);
     pthread_mutex_lock(&h->m);
     if (!h->count && !h->dead && ov && o->u.file.overlapped) {
         ov->InternalHigh = 0;
@@ -1494,6 +1495,7 @@ BOOL tt_hid_write(tt_object *o, const void *buf, DWORD n, DWORD *written, void *
     const uint8_t *b = (const uint8_t *)buf;
     uint32_t L = h->len[1];
     if (!has_id(h->ids[1], b[0]) || n < L || !L) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (ov) tt_overlapped_start(ov);
     ssize_t r;
     do r = write(h->fd, b, L); while (r < 0 && errno == EINTR);
     if (r < 0) { DWORD e = xfer_errno(errno); TT_TRACE("hid: write: %s\n", strerror(errno)); tt_set_last_error(e); return FALSE; }

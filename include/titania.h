@@ -1444,6 +1444,8 @@ HANDLE tt_disk_open(const char *path, DWORD access);
 BOOL tt_disk_ioctl(tt_object *o, DWORD code, const void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, void *ov);
 /* an OVERLAPPED operation starts: reset its event (ReadFile, WriteFile, ConnectNamedPipe do) */
 void tt_overlapped_start(void *ov);
+/* wake GetOverlappedResult waiters sleeping on ov->Internal when the bucket has waiters */
+void tt_ov_wake_if_needed(void *ov);
 
 /* ---- unicode / paths ---- */
 char  *tt_w2u(const WCHAR *w, int len);         /* UTF-16 -> malloc'd UTF-8; len -1 = NUL-terminated */

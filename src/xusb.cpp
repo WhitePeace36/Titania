@@ -124,10 +124,9 @@ void complete(tt_object *o, const tt_xusbh::pend &p, DWORD status, ULONG_PTR n, 
     tt_object *port = !(p.nt.apc && p.thread) && p.nt.apc_ctx && !(sync_success && (o->port_flags & 1)) ? o->port : nullptr;
     ULONG_PTR key = port ? o->port_key : 0;
     io[1] = n;
-    __atomic_store_n(&io[0], (ULONG_PTR)status, __ATOMIC_RELEASE);
-    /* GetOverlappedResult(TRUE) on io as an OVERLAPPED (kernel32's DeviceIoControl on Windows) sleeps on it (bug: no
-     * wake, it hung until a signal came) */
-    tt_futex_wake((uint32_t *)&io[0], 0x7FFFFFFF);
+    __atomic_store_n(&io[0], (ULONG_PTR)status, __ATOMIC_SEQ_CST);
+    /* GetOverlappedResult(TRUE) on io as an OVERLAPPED (kernel32's DeviceIoControl on Windows) sleeps on it */
+    tt_ov_wake_if_needed(p.ov);
     if (p.nt.ev) { tt_event_set(p.nt.ev); tt_object_release(p.nt.ev); }
     if (p.nt.apc && p.thread) {
         nt_apc *a = (nt_apc *)malloc(sizeof *a);
@@ -397,6 +396,17 @@ pend:   /* xs.lock held */
             pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
             xs.worker = pthread_create(&t, &a, worker, nullptr) == 0;
             pthread_attr_destroy(&a);
+            if (!xs.worker) {
+                h->pending.pop_back();
+                pthread_mutex_unlock(&xs.lock);
+                if (p.is_nt) {
+                    if (p.nt.ev) tt_object_release(p.nt.ev);
+                    if (p.thread) tt_object_release(p.thread);
+                }
+                __atomic_store_n(&o->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
+                tt_ov_wake_if_needed(ov);
+                return fail(ERROR_NOT_ENOUGH_MEMORY);
+            }
         }
         pthread_mutex_unlock(&xs.lock);
         /* a report that came between the check and the queueing: let the worker look again */

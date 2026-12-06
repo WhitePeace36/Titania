@@ -1652,8 +1652,12 @@ void *decode_alloc(const char *type, const BYTE *d, size_t n, DWORD *err, DWORD 
 static WINAPI BOOL tt_CryptEncodeObjectEx(DWORD enc, const char *type, const void *info, DWORD flags, ENCODE_PARA *para, void *out, DWORD *len)
 {
     if (!out && !len) return fail(ERROR_INVALID_PARAMETER);
+    if (len && !tt_mem_writable(len, sizeof *len)) return fail(ERROR_INVALID_PARAMETER);
     tt_set_last_error(0);
-    if (flags & 0x8000 /* CRYPT_ENCODE_ALLOC_FLAG */) { if (!out) return fail(ERROR_INVALID_PARAMETER); *(BYTE **)out = nullptr; }
+    if (flags & 0x8000 /* CRYPT_ENCODE_ALLOC_FLAG */) {
+        if (!out || !tt_mem_writable(out, sizeof(BYTE *))) return fail(ERROR_INVALID_PARAMETER);
+        *(BYTE **)out = nullptr;
+    }
     const coder *cd = valid_encoding(enc) ? find_coder(type) : nullptr;
     if (!cd || !cd->enc) {
         typedef BOOL (WINAPI *encex_t)(DWORD, const char *, const void *, DWORD, ENCODE_PARA *, void *, DWORD *);
@@ -1666,10 +1670,12 @@ static WINAPI BOOL tt_CryptEncodeObjectEx(DWORD enc, const char *type, const voi
     enc_errsize = 0;
     if (!cd->enc(info, o, &err)) { if (len) *len = enc_errsize; return fail(err); }
     if (flags & 0x8000) {
-        BYTE *b = para && para->cbSize >= sizeof(DWORD) + sizeof(void *) && para->pfnAlloc ? (BYTE *)para->pfnAlloc(o.size()) : (BYTE *)tt_local_alloc(o.size(), false);
+        size_t alloc_sz = o.size() ? o.size() : 1;
+        BYTE *b = para && para->cbSize >= sizeof(DWORD) + sizeof(void *) && para->pfnAlloc ? (BYTE *)para->pfnAlloc(alloc_sz) : (BYTE *)tt_local_alloc(alloc_sz, false);
         if (!b) return fail(14 /* ERROR_OUTOFMEMORY */);
-        memcpy(b, o.data(), o.size());
-        *(BYTE **)out = b; *len = (DWORD)o.size();
+        if (!o.empty()) memcpy(b, o.data(), o.size());
+        *(BYTE **)out = b;
+        if (len) *len = (DWORD)o.size();
         return TRUE;
     }
     return put_bytes(o.data(), o.size(), out, len);

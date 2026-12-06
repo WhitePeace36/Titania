@@ -121,14 +121,26 @@ int main(void)
     CHECK(!GetQueuedCompletionStatus(port, &n, &key, &got, 2000) && got == &ov2 && GetLastError() == ERROR_OPERATION_ABORTED);
     CloseHandle(port);
 
-    /* completion routine: an APC to the issuing thread */
+    /* completion routine: an APC to the issuing thread + H1 GetOverlappedResult(wait=TRUE) wake */
     d = open_dir(TRUE);
     OVERLAPPED ov3 = {0};
     CHECK(ReadDirectoryChangesW(d, buf, sizeof buf, FALSE, all, NULL, &ov3, routine));
     touch(L"c.txt", NULL);
+    DWORD n3 = 0;
+    CHECK(GetOverlappedResult(d, &ov3, &n3, TRUE) && has(buf, n3, FILE_ACTION_ADDED, L"c.txt"));
     for (int i = 0; i < 40 && !routine_calls; i++) SleepEx(50, TRUE);
     CHECK(routine_calls == 1 && routine_err == 0 && has(buf, routine_bytes, FILE_ACTION_ADDED, L"c.txt"));
+    /* H1: ReadDirectoryChangesW must reset a previously signaled manual-reset ov.hEvent */
+    OVERLAPPED ov4 = {0};
+    ov4.hEvent = CreateEventW(NULL, TRUE, TRUE, NULL); /* starts signaled! */
+    CHECK(ReadDirectoryChangesW(d, buf, sizeof buf, FALSE, all, NULL, &ov4, NULL));
+    CHECK(WaitForSingleObject(ov4.hEvent, 50) == WAIT_TIMEOUT);
+    touch(L"c2.txt", NULL);
+    CHECK(WaitForSingleObject(ov4.hEvent, 2000) == WAIT_OBJECT_0);
+    CHECK(GetOverlappedResult(d, &ov4, &n3, FALSE) && has(buf, n3, FILE_ACTION_ADDED, L"c2.txt"));
+    CloseHandle(ov4.hEvent);
     CloseHandle(d);
+    path(p, L"c2.txt"); DeleteFileW(p);
     SleepEx(100, TRUE);
 
     /* FindFirstChangeNotification */

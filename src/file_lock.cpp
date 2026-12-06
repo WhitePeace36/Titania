@@ -58,20 +58,27 @@ uint64_t hint_cleaned_ms;          /* the last sweep for counters of dead proces
  * sleep on a generation word with the mutex released and the region left. */
 static pthread_mutex_t flocks_m = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t flocks_gen;                                     /* bumped when a lock went away or a wait was cancelled */
+static uint32_t flocks_waiters;                                 /* threads currently waiting in fl_wait() (flocks_m held) */
 static void fl_lock(void) { tt_nosuspend_enter(); pthread_mutex_lock(&flocks_m); }
 static void fl_unlock(void) { pthread_mutex_unlock(&flocks_m); tt_nosuspend_leave(); }
 namespace { struct FLock { FLock() { fl_lock(); } ~FLock() { fl_unlock(); } }; }
-static void fl_wake(void)   /* flocks_m held */
+static bool fl_mark_wake(void)   /* flocks_m held; caller invokes fl_wake_now() after fl_unlock() if true */
 {
     __atomic_add_fetch(&flocks_gen, 1, __ATOMIC_SEQ_CST);
+    return flocks_waiters > 0;
+}
+static void fl_wake_now(void)    /* outside flocks_m */
+{
     syscall(SYS_futex, &flocks_gen, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
 }
 static void fl_wait(void)   /* flocks_m held, and held again on return */
 {
     uint32_t g = __atomic_load_n(&flocks_gen, __ATOMIC_SEQ_CST);
+    flocks_waiters++;
     fl_unlock();
     syscall(SYS_futex, &flocks_gen, FUTEX_WAIT_PRIVATE, g, NULL, NULL, 0);
     fl_lock();
+    flocks_waiters--;
 }
 static void fl_pause(void) { fl_unlock(); usleep(5000); fl_lock(); }   /* another process holds it: poll */
 static void fl_wait_hint(uint32_t sg)   /* flocks_m held, and held again on return */
@@ -357,22 +364,26 @@ static int try_lock(tt_flocks *l, tt_object *o, uint64_t off, uint64_t len, bool
 /* the handle is done with locking (its object goes away): its records go, waiters retry */
 void tt_flocks_release(tt_object *o)
 {
-    FLock g;
-    tt_flocks *l = o->u.file.locks;
-    if (!l) return;
-    o->u.file.locks = nullptr;
-    std::vector<tt_flock_rec> gone;
-    for (size_t i = 0; i < l->r.size();) if (l->r[i].owner == o) { gone.push_back(l->r[i]); l->r.erase(l->r.begin() + (long)i); } else i++;
-    if (!--l->handles) {
-        for (size_t i = 0; i < flocks_files.size(); i++) if (flocks_files[i] == l) { flocks_files.erase(flocks_files.begin() + (long)i); break; }
-        if (l->kfd >= 0) close(l->kfd);                     /* drops its kernel locks */
-        hint_set_off(l);
-        delete l;
-    } else {
-        for (auto &r : gone) kapply(l, r.off, r.len);
-        if (l->r.empty()) hint_set_off(l);
+    bool wake = false;
+    {
+        FLock g;
+        tt_flocks *l = o->u.file.locks;
+        if (!l) return;
+        o->u.file.locks = nullptr;
+        std::vector<tt_flock_rec> gone;
+        for (size_t i = 0; i < l->r.size();) if (l->r[i].owner == o) { gone.push_back(l->r[i]); l->r.erase(l->r.begin() + (long)i); } else i++;
+        if (!--l->handles) {
+            for (size_t i = 0; i < flocks_files.size(); i++) if (flocks_files[i] == l) { flocks_files.erase(flocks_files.begin() + (long)i); break; }
+            if (l->kfd >= 0) close(l->kfd);                     /* drops its kernel locks */
+            hint_set_off(l);
+            delete l;
+        } else {
+            for (auto &r : gone) kapply(l, r.off, r.len);
+            if (l->r.empty()) hint_set_off(l);
+        }
+        wake = fl_mark_wake();
     }
-    fl_wake();
+    if (wake) fl_wake_now();
 }
 /* CancelIo(Ex), the last CloseHandle (iocp.cpp): end matching waiting lock requests (STATUS_CANCELLED); ov is the
  * OVERLAPPED or NtLockFile's IO_STATUS_BLOCK */
@@ -380,11 +391,14 @@ bool tt_flocks_cancel(tt_object *o, void *ov, tt_thread *only)
 {
     if (!__atomic_load_n(&flocks_nwaits, __ATOMIC_ACQUIRE)) return false;   /* every CloseHandle comes here */
     uint64_t only_serial = only ? only->serial : 0;
-    FLock g;
-    bool any = false;
-    for (lk_wait *w : flocks_waits)
-        if (w->o == o && !w->cancelled && (!ov || (w->ov ? (void *)w->ov : (void *)w->nt.io) == ov) && (!only || w->issuer == only_serial)) { w->cancelled = true; any = true; }
-    if (any) fl_wake();
+    bool any = false, wake = false;
+    {
+        FLock g;
+        for (lk_wait *w : flocks_waits)
+            if (w->o == o && !w->cancelled && (!ov || (w->ov ? (void *)w->ov : (void *)w->nt.io) == ov) && (!only || w->issuer == only_serial)) { w->cancelled = true; any = true; }
+        if (any) wake = fl_mark_wake();
+    }
+    if (wake) fl_wake_now();
     return any;
 }
 /* NtLockFile's completion: the IO_STATUS_BLOCK, the event, then the APC (to the issuing thread) or, without one, a
@@ -514,7 +528,10 @@ static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool excl, bool wai
                 __atomic_store_n(&flocks_nwaits, (int)flocks_waits.size(), __ATOMIC_RELEASE);
                 fl_unlock();
                 if (me_obj) tt_object_release(me_obj);
-                if (ov) __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_RELEASE);
+                if (ov) {
+                    __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
+                    tt_ov_wake_if_needed(ov);
+                }
                 tt_object_release(o.get()); delete w;
                 tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
                 return FALSE;
@@ -534,20 +551,25 @@ static BOOL unlock_range(HANDLE h, uint64_t off, uint64_t len, ULONG key = 0)
 {
     tt::Ref o = lock_target(h);
     if (!o) return FALSE;
-    FLock g;
-    tt_flocks *l = o->u.file.locks;
-    long hit = -1;   /* an exclusive lock goes before a shared one on the same range (Windows) */
-    for (size_t i = 0; l && i < l->r.size(); i++) {
-        tt_flock_rec &r = l->r[i];
-        if (r.owner == o.get() && r.off == off && r.len == len && r.key == key && (hit < 0 || r.excl)) { hit = (long)i; if (r.excl) break; }
+    bool ok = false, wake = false;
+    {
+        FLock g;
+        tt_flocks *l = o->u.file.locks;
+        long hit = -1;   /* an exclusive lock goes before a shared one on the same range (Windows) */
+        for (size_t i = 0; l && i < l->r.size(); i++) {
+            tt_flock_rec &r = l->r[i];
+            if (r.owner == o.get() && r.off == off && r.len == len && r.key == key && (hit < 0 || r.excl)) { hit = (long)i; if (r.excl) break; }
+        }
+        if (hit >= 0) {
+            l->r.erase(l->r.begin() + hit);
+            kapply(l, off, len);
+            if (l->r.empty()) hint_set_off(l);
+            wake = fl_mark_wake();
+            ok = true;
+        }
     }
-    if (hit >= 0) {
-        l->r.erase(l->r.begin() + hit);
-        kapply(l, off, len);
-        if (l->r.empty()) hint_set_off(l);
-        fl_wake();
-        return TRUE;
-    }
+    if (wake) fl_wake_now();
+    if (ok) return TRUE;
     tt_set_last_error(158 /* ERROR_NOT_LOCKED */);
     return FALSE;
 }
@@ -557,7 +579,9 @@ static WINAPI BOOL tt_LockFile(HANDLE h, DWORD lo, DWORD hi, DWORD nlo, DWORD nh
 static WINAPI BOOL tt_UnlockFile(HANDLE h, DWORD lo, DWORD hi, DWORD nlo, DWORD nhi) { return unlock_range(h, u64(lo, hi), u64(nlo, nhi)); }
 static void overlapped_done(OVERLAPPED *o)
 {
-    o->Internal = 0; o->InternalHigh = 0;
+    o->InternalHigh = 0;
+    __atomic_store_n(&o->Internal, 0, __ATOMIC_SEQ_CST);
+    tt_ov_wake_if_needed(o);
     if (o->hEvent) ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "SetEvent"))(o->hEvent);
 }
 static WINAPI BOOL tt_LockFileEx(HANDLE h, DWORD flags, DWORD reserved, DWORD nlo, DWORD nhi, OVERLAPPED *o)

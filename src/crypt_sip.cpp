@@ -528,7 +528,9 @@ static WINAPI BOOL tt_CryptSIPLoad(const GUID_ *pgSubject, DWORD dwFlags, SIP_DI
 
 static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, DWORD *pdwEncodingType, DWORD dwIndex, DWORD *pcbSignedDataMsg, BYTE *pbSignedDataMsg)
 {
-    if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) || !pdwEncodingType || !pcbSignedDataMsg)
+    if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) ||
+        !pdwEncodingType || !tt_mem_writable(pdwEncodingType, sizeof *pdwEncodingType) ||
+        !pcbSignedDataMsg || !tt_mem_writable(pcbSignedDataMsg, sizeof *pcbSignedDataMsg))
         return fail(ERROR_INVALID_PARAMETER);
     if (dwIndex != 0) return fail(E_NO_MATCH);
 
@@ -567,6 +569,7 @@ static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
         *pcbSignedDataMsg = need;
         return fail(ERROR_INSUFFICIENT_BUFFER_);
     }
+    if (!tt_mem_writable(pbSignedDataMsg, need)) return fail(ERROR_INVALID_PARAMETER);
     memcpy(pbSignedDataMsg, sig.data(), need);
     *pcbSignedDataMsg = need;
     return TRUE;
@@ -663,7 +666,8 @@ static WINAPI BOOL tt_CryptSIPRemoveSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo
 
 static WINAPI BOOL tt_CryptSIPCreateIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo, DWORD *pcbIndirectData, SIP_INDIRECT_DATA_ *pIndirectData)
 {
-    if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) || !pcbIndirectData)
+    if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) ||
+        !pcbIndirectData || !tt_mem_writable(pcbIndirectData, sizeof *pcbIndirectData))
         return fail(ERROR_INVALID_PARAMETER);
 
     if (pSubjectInfo->pgSubjectType && tt_mem_readable(pSubjectInfo->pgSubjectType, sizeof *pSubjectInfo->pgSubjectType) &&
@@ -720,6 +724,7 @@ static WINAPI BOOL tt_CryptSIPCreateIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
         *pcbIndirectData = need;
         return fail(ERROR_INSUFFICIENT_BUFFER_);
     }
+    if (!tt_mem_writable(pIndirectData, need)) return fail(ERROR_INVALID_PARAMETER);
     memset(pIndirectData, 0, need);
     packer pk{ (BYTE *)pIndirectData, *pcbIndirectData };
     build(pk);

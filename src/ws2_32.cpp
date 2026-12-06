@@ -1057,7 +1057,8 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             if (r < 0) {
                 DWORD st = errno_status(errno == EPIPE && __atomic_load_n(&s->wr_shut, __ATOMIC_RELAXED) ? ESHUTDOWN : errno);
                 pthread_mutex_unlock(&s->m);
-                ov->Internal = st;
+                __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
+                tt_ov_wake_if_needed(ov);
                 set_wsa(status_wsa(st));
                 return SOCKET_ERROR;
             }
@@ -1197,7 +1198,8 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             if (errno != EAGAIN && errno != EWOULDBLOCK) {
                 DWORD st = errno_status(errno);
                 pthread_mutex_unlock(&s->m);
-                ov->Internal = st;
+                __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
+                tt_ov_wake_if_needed(ov);
                 set_wsa(status_wsa(st));
                 return SOCKET_ERROR;
             }
@@ -1205,7 +1207,8 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             if (udp_icmp_recv_pending(s)) {
                 DWORD st = errno_status(errno);
                 pthread_mutex_unlock(&s->m);
-                ov->Internal = st;
+                __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
+                tt_ov_wake_if_needed(ov);
                 set_wsa(status_wsa(st));
                 return SOCKET_ERROR;
             }
@@ -1241,7 +1244,8 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             if (errno != EAGAIN) {
                 DWORD st = errno_status(errno);
                 pthread_mutex_unlock(&s->m);
-                ov->Internal = st;
+                __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
+                tt_ov_wake_if_needed(ov);
                 set_wsa(status_wsa(st));
                 return SOCKET_ERROR;
             }
@@ -1280,7 +1284,8 @@ int tt_ws2::submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes)
             pthread_mutex_unlock(&s->m);
             int e = status_wsa(st);
             if (st && st != S_BUFFER_OVERFLOW) {   /* failed at once: no completion */
-                ov->Internal = st;
+                __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
+                tt_ov_wake_if_needed(ov);
                 discard(op);
                 set_wsa(e);
                 return SOCKET_ERROR;
@@ -1635,13 +1640,14 @@ static bool udp_err_nothing(tt_sock *s, const pollfd &p, short ev)
     return (p.revents & POLLERR) && !(p.revents & ev) && is_udp(s) && !udp_poll_err(s, p.fd);
 }
 /* alertable: a Winsock call (Windows runs APCs in them); ReadFile/WriteFile on a socket are not */
-bool tt_ws2::wait_fd(tt_sock *s, int cfd, short ev, DWORD ms, bool alertable)
+bool tt_ws2::wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool alertable)
 {
     int r;
     const sigset_t *open = sockwake_open_mask();
     sock_waiter w = { nullptr, sockwake_tid, false, s, nullptr, sock_thread() };
     if (blocking_hook && !winsock2_caller() && !in_blocking) {
-        uint64_t end = ms ? mono_ms() + ms : 0;
+        int64_t now0 = timeout_ns >= 0 ? mono_ns() : 0;
+        int64_t end = timeout_ns >= 0 ? (timeout_ns > INT64_MAX - now0 ? INT64_MAX : now0 + timeout_ns) : 0;
         in_blocking = true; cancel_blocking = false;
         bool ok = false;
         for (;;) {
@@ -1650,12 +1656,12 @@ bool tt_ws2::wait_fd(tt_sock *s, int cfd, short ev, DWORD ms, bool alertable)
             int fd = waiter_add(s, &w, cfd);
             if (fd < 0) break;
             pollfd p = { fd, ev, 0 };
-            timespec one = { 0, 1000000 };
+            timespec one = { 0, timeout_ns == 0 ? 0 : 1000000 };
             r = ppoll(&p, 1, &one, open);
             waiter_remove(s, &w);
             if (__atomic_load_n(&w.aborted, __ATOMIC_ACQUIRE)) { errno = EINTR; break; }
             if (r > 0 && !udp_err_nothing(s, p, ev)) { ok = true; break; }
-            if (end && mono_ms() >= end) { errno = ETIMEDOUT; break; }
+            if (timeout_ns >= 0 && mono_ns() >= end) { errno = ETIMEDOUT; break; }
         }
         in_blocking = cancel_blocking = false;
         return ok;
@@ -1664,7 +1670,8 @@ bool tt_ws2::wait_fd(tt_sock *s, int cfd, short ev, DWORD ms, bool alertable)
        the socket or end the thread) and the wait goes on for the rest of its time (bug: APCs waited
        until the call returned, so an accept that an APC was to satisfy hung) */
     tt_thread *me = alertable ? w.t : nullptr;
-    uint64_t end = ms ? mono_ms() + ms : 0;
+    int64_t now0 = timeout_ns > 0 ? mono_ns() : 0;
+    int64_t end = timeout_ns > 0 ? (timeout_ns > INT64_MAX - now0 ? INT64_MAX : now0 + timeout_ns) : 0;
     /* a synchronous socket's wait is synchronous I/O: CancelSynchronousIo ends it (errno ECANCELED). Windows' socket()
        sockets are overlapped: their blocking calls wait in user mode, which it does not reach (ERROR_NOT_FOUND). */
     tt::SyncIo sio(s->sync_io);
@@ -1675,7 +1682,16 @@ bool tt_ws2::wait_fd(tt_sock *s, int cfd, short ev, DWORD ms, bool alertable)
         if (fd < 0) return false;
         pollfd p = { fd, ev, 0 };
         timespec ts, *tp = nullptr;
-        if (end) { uint64_t now = mono_ms(), left = now < end ? end - now : 0; ts = { (time_t)(left / 1000), (long)(left % 1000) * 1000000 }; tp = &ts; }
+        if (timeout_ns == 0) {
+            ts = { 0, 0 };
+            tp = &ts;
+        } else if (timeout_ns > 0) {
+            int64_t now = mono_ns(), left = now < end ? end - now : 0;
+            int64_t sec = left / 1000000000LL;
+            if (sec > INT_MAX) sec = INT_MAX;
+            ts = { (time_t)sec, (long)(left % 1000000000LL) };
+            tp = &ts;
+        }
         if (me) __atomic_store_n(&me->sock_wait, 1, __ATOMIC_SEQ_CST);
         if (me && __atomic_load_n(&me->apcs, __ATOMIC_SEQ_CST)) { timespec z = {}; r = ppoll(&p, 1, &z, open); if (!r) { r = -1; errno = EINTR; } }   /* ready wins over APCs */
         else r = ppoll(&p, 1, tp, open);
@@ -1685,10 +1701,15 @@ bool tt_ws2::wait_fd(tt_sock *s, int cfd, short ev, DWORD ms, bool alertable)
         if (__atomic_load_n(&w.aborted, __ATOMIC_ACQUIRE)) { errno = EINTR; return false; }
         if (r > 0) { if (!udp_err_nothing(s, p, ev)) return true; }
         else if (r < 0 && e == EINTR && sio.cancelled()) { errno = ECANCELED; return false; }
-        else if (r == 0 || e != EINTR) { errno = ETIMEDOUT; return false; }
+        else if (r == 0) { errno = ETIMEDOUT; return false; }
+        else if (e != EINTR) { errno = e; return false; }
         else if (me && __atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE)) run_user_apcs();
-        if (end && mono_ms() >= end) { errno = ETIMEDOUT; return false; }
+        if (timeout_ns == 0 || (timeout_ns > 0 && mono_ns() >= end)) { errno = ETIMEDOUT; return false; }
     }
+}
+bool tt_ws2::wait_fd(tt_sock *s, int cfd, short ev, DWORD ms, bool alertable)
+{
+    return wait_fd_ns(s, cfd, ev, ms ? (int64_t)ms * 1000000LL : -1, alertable);
 }
 /* the kick for a thread in a Winsock wait that got a user APC (sync.cpp tt_queue_apc) */
 void tt_sock_apc_kick(tt_thread *t)

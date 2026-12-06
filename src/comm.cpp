@@ -245,6 +245,7 @@ uint64_t service(tt_comm *c)
         c->reads.erase(c->reads.begin());
         finish(c, op, st);
     }
+    bool had_writes = !c->writes.empty();
     while (!c->writes.empty()) {
         comm_op *op = c->writes.front();
         if (abort) { c->writes.erase(c->writes.begin()); finish(c, op, 0xC0000120); continue; }
@@ -261,6 +262,7 @@ uint64_t service(tt_comm *c)
         c->writes.erase(c->writes.begin());
         finish(c, op, st);
     }
+    if (had_writes && c->writes.empty()) pthread_cond_broadcast(&c->c);
     if (c->writes.empty()) poll_status(c);   /* EV_TXEMPTY right after the last write left */
     return next;
 }
@@ -389,7 +391,7 @@ BOOL submit(tt_comm *c, comm_op *op, DWORD *out, OVL *ov, bool overlapped)
         }
         if (!c->done_ovl.empty()) complete_overlapped(c);
         pthread_mutex_unlock(&c->m);
-        wake_engine(c);
+        if (!fin) wake_engine(c);
         if (!fin) { if (out) *out = 0; tt_set_last_error(ERROR_IO_PENDING); return FALSE; }
         DWORD st = op->status, n = op->done;
         delete op;
@@ -470,7 +472,7 @@ void tt_comm_release(tt_object *o)
     tt_comm *c = o->u.file.comm;
     if (!c) return;
     if (c->th_started) {
-        pthread_mutex_lock(&c->m); c->stop = true; pthread_mutex_unlock(&c->m);
+        pthread_mutex_lock(&c->m); c->stop = true; pthread_cond_broadcast(&c->c); pthread_mutex_unlock(&c->m);
         wake_engine(c);
         pthread_join(c->th, NULL);
     }
@@ -485,12 +487,14 @@ void tt_comm_release(tt_object *o)
 static bool cancel_ops(tt_comm *c, void *ov, tt_thread *only, int kinds /* bit per op_kind */)
 {
     bool any = false;
+    bool had_writes = !c->writes.empty();
     auto hit = [&](comm_op *op) { return (kinds & (1 << op->kind)) && (!ov || op->ov == ov) && (!only || op->issuer == only->serial); };
     for (auto *v : { &c->reads, &c->writes })
         for (size_t i = 0; i < v->size();)
             if (hit((*v)[i])) { comm_op *op = (*v)[i]; v->erase(v->begin() + i); finish(c, op, ST_CANCELLED); any = true; }
             else i++;
     if (c->wait && hit(c->wait)) { comm_op *w = c->wait; c->wait = nullptr; finish(c, w, ST_CANCELLED); any = true; }
+    if (had_writes && c->writes.empty()) pthread_cond_broadcast(&c->c);
     return any;
 }
 bool tt_comm_cancel(tt_object *o, void *ov, tt_thread *only)
@@ -548,11 +552,8 @@ BOOL tt_comm_flush(tt_object *o)
 {
     tt_comm *c = o->u.file.comm;
     pthread_mutex_lock(&c->m);
-    while (!c->writes.empty()) {
-        pthread_mutex_unlock(&c->m);
-        usleep(1000);
-        pthread_mutex_lock(&c->m);
-    }
+    while (!c->writes.empty() && !c->stop)
+        pthread_cond_wait(&c->c, &c->m);
     pthread_mutex_unlock(&c->m);
     tcdrain(c->fd);
     return TRUE;

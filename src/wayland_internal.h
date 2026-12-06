@@ -385,6 +385,7 @@ void ptr_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t t, uint
 extern const struct zwp_relative_pointer_v1_listener relptr_listener;
 void stop_repeat(void);
 extern const struct wl_surface_listener surface_listener;
+bool update_inhibit_locked(struct tt_wl_window *ww);
 void update_inhibit(struct tt_wl_window *ww);
 void update_constraint(struct tt_wl_window *no_commit = NULL);   /* the pointer lock or confinement wanted now (focus, surfaces) */
 void update_vk_viewport(struct tt_wl_window *ww);

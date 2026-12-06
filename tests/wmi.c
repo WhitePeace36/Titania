@@ -1342,6 +1342,257 @@ static void test_namespace_class_scoping(IWbemLocator *loc)
     SysFreeString(wql);
 }
 
+static void test_sibling_454(IWbemLocator *loc, IWbemServices *svc)
+{
+    BSTR wql = SysAllocString(L"WQL");
+
+    /* H1: CIM_BOOLEAN = 1 / 0 / TRUE / FALSE */
+    {
+        BSTR q1 = SysAllocString(L"SELECT Name, Started FROM Win32_SystemDriver WHERE Started = 1");
+        IEnumWbemClassObject *en = NULL;
+        CHECK(IWbemServices_ExecQuery(svc, wql, q1, 0, NULL, &en) == S_OK && en);
+        int cnt1 = 0;
+        if (en) {
+            IWbemClassObject *o = NULL; ULONG ret = 0;
+            while (IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &o, &ret) == S_OK && ret == 1) {
+                cnt1++;
+                IWbemClassObject_Release(o);
+            }
+            IEnumWbemClassObject_Release(en);
+        }
+        CHECK(cnt1 >= 5);
+        SysFreeString(q1);
+
+        BSTR q0 = SysAllocString(L"SELECT Name FROM Win32_SystemDriver WHERE Started = 0");
+        en = NULL;
+        CHECK(IWbemServices_ExecQuery(svc, wql, q0, 0, NULL, &en) == S_OK && en);
+        int cnt0 = 0;
+        if (en) {
+            IWbemClassObject *o = NULL; ULONG ret = 0;
+            while (IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &o, &ret) == S_OK && ret == 1) {
+                cnt0++;
+                IWbemClassObject_Release(o);
+            }
+            IEnumWbemClassObject_Release(en);
+        }
+        CHECK(cnt0 == 0);
+        SysFreeString(q0);
+
+        /* NULL vs "" and LIKE '%' */
+        BSTR qn1 = SysAllocString(L"SELECT Name FROM Win32_LogicalDisk WHERE NonExistent454 = ''");
+        en = NULL;
+        CHECK(IWbemServices_ExecQuery(svc, wql, qn1, 0, NULL, &en) == S_OK && en);
+        IWbemClassObject *o = NULL; ULONG ret = 0;
+        CHECK(en && IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &o, &ret) == WBEM_S_FALSE && ret == 0);
+        if (en) IEnumWbemClassObject_Release(en);
+        SysFreeString(qn1);
+
+        BSTR qn2 = SysAllocString(L"SELECT Name FROM Win32_LogicalDisk WHERE NonExistent454 LIKE '%'");
+        en = NULL;
+        CHECK(IWbemServices_ExecQuery(svc, wql, qn2, 0, NULL, &en) == S_OK && en);
+        ret = 0;
+        CHECK(en && IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &o, &ret) == WBEM_S_FALSE && ret == 0);
+        if (en) IEnumWbemClassObject_Release(en);
+        SysFreeString(qn2);
+
+        BSTR qn3 = SysAllocString(L"SELECT Name FROM Win32_LogicalDisk WHERE NonExistent454 <> ''");
+        en = NULL;
+        CHECK(IWbemServices_ExecQuery(svc, wql, qn3, 0, NULL, &en) == S_OK && en);
+        ret = 0;
+        CHECK(en && IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &o, &ret) == S_OK && ret == 1);
+        if (o) IWbemClassObject_Release(o);
+        if (en) IEnumWbemClassObject_Release(en);
+        SysFreeString(qn3);
+    }
+
+    /* H2: OR, NOT, (...), <, >, <=, >=, negative literals, string unescaping, unterminated quote rejection */
+    {
+        BSTR q = SysAllocString(L"SELECT DeviceID FROM Win32_LogicalDisk WHERE (DriveType = 2 OR DriveType = 3) AND FreeSpace >= 0 AND DriveType > -1 AND NOT DriveType = 99;");
+        IEnumWbemClassObject *en = NULL;
+        CHECK(IWbemServices_ExecQuery(svc, wql, q, 0, NULL, &en) == S_OK && en);
+        IWbemClassObject *o = NULL; ULONG ret = 0;
+        CHECK(en && IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &o, &ret) == S_OK && ret == 1);
+        if (o) IWbemClassObject_Release(o);
+        if (en) IEnumWbemClassObject_Release(en);
+        SysFreeString(q);
+
+        /* WQL backslash unescaping */
+        BSTR qesc = SysAllocString(L"SELECT Name, PathName FROM Win32_SystemDriver WHERE PathName LIKE 'C:\\\\Windows\\\\System32\\\\drivers\\\\%' AND Name = 'ACPI'");
+        en = NULL;
+        CHECK(IWbemServices_ExecQuery(svc, wql, qesc, 0, NULL, &en) == S_OK && en);
+        o = NULL; ret = 0;
+        CHECK(en && IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &o, &ret) == S_OK && ret == 1);
+        if (o) IWbemClassObject_Release(o);
+        if (en) IEnumWbemClassObject_Release(en);
+        SysFreeString(qesc);
+
+        /* Unterminated quote rejected */
+        BSTR qbad = SysAllocString(L"SELECT Name FROM Win32_SystemDriver WHERE Name = 'ACPI");
+        en = NULL;
+        CHECK(IWbemServices_ExecQuery(svc, wql, qbad, 0, NULL, &en) == WBEM_E_INVALID_QUERY && !en);
+        SysFreeString(qbad);
+    }
+
+    /* H6: Win32_NetworkAdapter.NetConnectionID uses Windows names (Ethernet / Wi-Fi), never Linux names */
+    {
+        BSTR q = SysAllocString(L"SELECT NetConnectionID FROM Win32_NetworkAdapter");
+        IEnumWbemClassObject *en = NULL;
+        CHECK(IWbemServices_ExecQuery(svc, wql, q, 0, NULL, &en) == S_OK && en);
+        if (en) {
+            IWbemClassObject *o = NULL; ULONG ret = 0;
+            while (IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &o, &ret) == S_OK && ret == 1) {
+                VARIANT v; VariantInit(&v);
+                CHECK(IWbemClassObject_Get(o, L"NetConnectionID", 0, &v, NULL, NULL) == S_OK && V_VT(&v) == VT_BSTR);
+                if (V_VT(&v) == VT_BSTR && V_BSTR(&v)) {
+                    CHECK(wcsncmp(V_BSTR(&v), L"Ethernet", 8) == 0 || wcsncmp(V_BSTR(&v), L"Wi-Fi", 5) == 0);
+                }
+                VariantClear(&v);
+                IWbemClassObject_Release(o);
+            }
+            IEnumWbemClassObject_Release(en);
+        }
+        SysFreeString(q);
+    }
+
+    /* M1 & L4: primary_key_prop / is_key_prop, Win32_PhysicalMemory.Tag, Win32_Process.Handle BSTR, SELECT __RELPATH */
+    {
+        IWbemClassObject *drv = NULL;
+        BSTR dp = SysAllocString(L"Win32_SystemDriver='ACPI'");
+        CHECK(IWbemServices_GetObject(svc, dp, 0, NULL, &drv, NULL) == S_OK && drv);
+        if (drv) {
+            VARIANT v; VariantInit(&v);
+            CHECK(IWbemClassObject_Get(drv, L"__RELPATH", 0, &v, NULL, NULL) == S_OK && V_VT(&v) == VT_BSTR &&
+                  !wcscmp(V_BSTR(&v), L"Win32_SystemDriver.Name=\"ACPI\""));
+            VariantClear(&v);
+            IWbemClassObject_Release(drv);
+        }
+        SysFreeString(dp);
+
+        IWbemClassObject *mem = NULL;
+        BSTR mp = SysAllocString(L"Win32_PhysicalMemory='Physical Memory 0'");
+        CHECK(IWbemServices_GetObject(svc, mp, 0, NULL, &mem, NULL) == S_OK && mem);
+        if (mem) IWbemClassObject_Release(mem);
+        SysFreeString(mp);
+
+        BSTR qp = SysAllocString(L"SELECT Handle, ProcessId FROM Win32_Process");
+        IEnumWbemClassObject *en = NULL;
+        CHECK(IWbemServices_ExecQuery(svc, wql, qp, 0, NULL, &en) == S_OK && en);
+        if (en) {
+            IWbemClassObject *o = NULL; ULONG ret = 0;
+            if (IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &o, &ret) == S_OK && ret == 1) {
+                VARIANT v; VariantInit(&v);
+                CHECK(IWbemClassObject_Get(o, L"Handle", 0, &v, NULL, NULL) == S_OK && V_VT(&v) == VT_BSTR);
+                VariantClear(&v);
+                IWbemClassObject_Release(o);
+            }
+            IEnumWbemClassObject_Release(en);
+        }
+        SysFreeString(qp);
+
+        /* L4: SELECT __RELPATH, Name preserves system __RELPATH */
+        BSTR qr = SysAllocString(L"SELECT __RELPATH, Name FROM Win32_LogicalDisk");
+        en = NULL;
+        CHECK(IWbemServices_ExecQuery(svc, wql, qr, 0, NULL, &en) == S_OK && en);
+        if (en) {
+            IWbemClassObject *o = NULL; ULONG ret = 0;
+            CHECK(IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &o, &ret) == S_OK && ret == 1);
+            if (o) {
+                VARIANT v; VariantInit(&v);
+                CHECK(IWbemClassObject_Get(o, L"__RELPATH", 0, &v, NULL, NULL) == S_OK && V_VT(&v) == VT_BSTR &&
+                      wcsstr(V_BSTR(&v), L"Win32_LogicalDisk.DeviceID=\"C:\"") != NULL);
+                VariantClear(&v);
+                IWbemClassObject_Release(o);
+            }
+            IEnumWbemClassObject_Release(en);
+        }
+        SysFreeString(qr);
+    }
+
+    /* M7: New CIMV2 + ROOT\WMI classes and new namespaces */
+    {
+        const WCHAR *cim_classes[] = { L"Win32_Keyboard", L"Win32_SystemEnclosure", L"Win32_DesktopMonitor", L"Win32_Volume" };
+        for (unsigned i = 0; i < sizeof cim_classes / sizeof cim_classes[0]; i++) {
+            WCHAR qb[128]; swprintf(qb, 128, L"SELECT * FROM %ls", cim_classes[i]);
+            BSTR bq = SysAllocString(qb);
+            IEnumWbemClassObject *en = NULL;
+            CHECK(IWbemServices_ExecQuery(svc, wql, bq, 0, NULL, &en) == S_OK && en);
+            if (en) {
+                IWbemClassObject *o = NULL; ULONG ret = 0;
+                CHECK(IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &o, &ret) == S_OK && ret == 1);
+                if (o) IWbemClassObject_Release(o);
+                IEnumWbemClassObject_Release(en);
+            }
+            SysFreeString(bq);
+        }
+
+        /* ROOT\WMI: MSSmBios_RawSMBiosTables + WmiMonitorID */
+        IWbemServices *wmisvc = NULL;
+        BSTR bns = SysAllocString(L"ROOT\\WMI");
+        CHECK(IWbemLocator_ConnectServer(loc, bns, NULL, NULL, NULL, 0, NULL, NULL, &wmisvc) == S_OK && wmisvc);
+        SysFreeString(bns);
+        if (wmisvc) {
+            BSTR bq1 = SysAllocString(L"SELECT * FROM MSSmBios_RawSMBiosTables");
+            IEnumWbemClassObject *en = NULL;
+            CHECK(IWbemServices_ExecQuery(wmisvc, wql, bq1, 0, NULL, &en) == S_OK && en);
+            if (en) {
+                IWbemClassObject *o = NULL; ULONG ret = 0;
+                CHECK(IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &o, &ret) == S_OK && ret == 1);
+                if (o) {
+                    VARIANT v; VariantInit(&v);
+                    CHECK(IWbemClassObject_Get(o, L"SMBiosData", 0, &v, NULL, NULL) == S_OK &&
+                          V_VT(&v) == (VT_ARRAY | VT_UI1) && V_ARRAY(&v) != NULL);
+                    VariantClear(&v);
+                    IWbemClassObject_Release(o);
+                }
+                IEnumWbemClassObject_Release(en);
+            }
+            SysFreeString(bq1);
+
+            BSTR bq2 = SysAllocString(L"SELECT * FROM WmiMonitorID");
+            en = NULL;
+            CHECK(IWbemServices_ExecQuery(wmisvc, wql, bq2, 0, NULL, &en) == S_OK && en);
+            if (en) {
+                IWbemClassObject *o = NULL; ULONG ret = 0;
+                CHECK(IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &o, &ret) == S_OK && ret == 1);
+                if (o) {
+                    VARIANT v; VariantInit(&v);
+                    CHECK(IWbemClassObject_Get(o, L"UserFriendlyName", 0, &v, NULL, NULL) == S_OK &&
+                          V_VT(&v) == (VT_ARRAY | VT_I4) && V_ARRAY(&v) != NULL);
+                    VariantClear(&v);
+                    IWbemClassObject_Release(o);
+                }
+                IEnumWbemClassObject_Release(en);
+            }
+            SysFreeString(bq2);
+            IWbemServices_Release(wmisvc);
+        }
+
+        /* New namespaces */
+        struct { const WCHAR *ns; const WCHAR *cls; } ns_cases[] = {
+            { L"ROOT\\CIMV2\\Security\\MicrosoftTpm", L"Win32_Tpm" },
+            { L"ROOT\\StandardCimv2", L"MSFT_NetAdapter" },
+            { L"ROOT\\Microsoft\\Windows\\Defender", L"MSFT_MpComputerStatus" },
+        };
+        for (unsigned i = 0; i < sizeof ns_cases / sizeof ns_cases[0]; i++) {
+            IWbemServices *s = NULL;
+            BSTR bn = SysAllocString(ns_cases[i].ns);
+            CHECK(IWbemLocator_ConnectServer(loc, bn, NULL, NULL, NULL, 0, NULL, NULL, &s) == S_OK && s);
+            SysFreeString(bn);
+            if (s) {
+                WCHAR qb[128]; swprintf(qb, 128, L"SELECT * FROM %ls", ns_cases[i].cls);
+                BSTR bq = SysAllocString(qb);
+                IEnumWbemClassObject *en = NULL;
+                CHECK(IWbemServices_ExecQuery(s, wql, bq, 0, NULL, &en) == S_OK && en);
+                if (en) IEnumWbemClassObject_Release(en);
+                SysFreeString(bq);
+                IWbemServices_Release(s);
+            }
+        }
+    }
+
+    SysFreeString(wql);
+}
+
 int main(void)
 {
     CHECK(SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED)));
@@ -1358,6 +1609,7 @@ int main(void)
             test_qualifiers_and_object_access(svc);
             test_async_and_call_result(svc);
             test_refresher(svc);
+            test_sibling_454(loc, svc);
             IWbemServices_Release(svc);
         }
         test_namespace_class_scoping(loc);

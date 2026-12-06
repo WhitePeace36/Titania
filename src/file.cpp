@@ -681,7 +681,9 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
         DWORD r = 0;   /* a synchronous handle: the transfer now, the routine as an APC */
         BOOL ok = write ? tt_WriteFile(h, b, n, &r, NULL) : tt_ReadFile(h, b, n, &r, NULL);
         if (!ok) return FALSE;
-        ov->Internal = 0; ov->InternalHigh = r;
+        ov->InternalHigh = r;
+        __atomic_store_n(&ov->Internal, 0, __ATOMIC_SEQ_CST);
+        tt_ov_wake_if_needed(ov);
         queue_ex_apc(cb, 0, r, ov);
         return TRUE;
     }
@@ -703,8 +705,16 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
     ssize_t r;
     do r = write ? pwrite(fd, b, n, off) : pread(fd, b, n, off); while (r < 0 && errno == EINTR);
     if (r < 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
-    if (!r && n && !write) { ov->Internal = 0xC0000011; ov->InternalHigh = 0; queue_ex_apc(cb, 38 /* ERROR_HANDLE_EOF */, 0, ov); return TRUE; }   /* past the end: the routine reports it */
-    ov->Internal = 0; ov->InternalHigh = (ULONG_PTR)r;
+    if (!r && n && !write) {
+        ov->InternalHigh = 0;
+        __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC0000011, __ATOMIC_SEQ_CST);
+        tt_ov_wake_if_needed(ov);
+        queue_ex_apc(cb, 38 /* ERROR_HANDLE_EOF */, 0, ov);
+        return TRUE;
+    }   /* past the end: the routine reports it */
+    ov->InternalHigh = (ULONG_PTR)r;
+    __atomic_store_n(&ov->Internal, 0, __ATOMIC_SEQ_CST);
+    tt_ov_wake_if_needed(ov);
     queue_ex_apc(cb, 0, (DWORD)r, ov);
     return TRUE;
 }

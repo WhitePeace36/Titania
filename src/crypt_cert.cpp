@@ -432,7 +432,7 @@ static WINAPI DWORD tt_CertGetNameStringA(const CERT_CONTEXT *c, DWORD type, DWO
     if (multi) a += '\0';
     DWORD n = (DWORD)a.size();
     if (!out || !cch) return n;
-    if (n > cch) { n = cch; a[n - 1] = 0; }
+    if (n > cch) { n = cch; a[n - 1] = 0; if (multi && n >= 2) a[n - 2] = 0; }
     memcpy(out, a.data(), n);
     return n;
 }
@@ -533,7 +533,7 @@ static WINAPI BOOL tt_CryptVerifyCertificateSignature(ULONG_PTR prov, DWORD enc,
 }
 static BOOL hash_out(const EVP_MD *md, const BYTE *d, size_t n, BYTE *out, DWORD *len)
 {
-    if (!len) return fail(E_INVALIDARG_);
+    if (!len || (n && !d)) return fail(E_INVALIDARG_);
     BYTE h[EVP_MAX_MD_SIZE]; unsigned l = 0;
     if (!md || EVP_Digest(d, n, h, &l, md, NULL) != 1) return fail(NTE_BAD_ALGID_);
     return put_bytes(h, l, out, len);

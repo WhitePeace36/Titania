@@ -153,22 +153,41 @@ static BOOL connect_by_name(SOCKET h, const char *node, const char *service, DWO
 {
     sref r; if (!r.get(h)) return FALSE;
     if (!node || !service || reserved) { set_wsa(WSAEINVAL); return FALSE; }
+    if (tv && (tv->tv_sec < 0 || tv->tv_usec < 0)) { set_wsa(WSAEINVAL); return FALSE; }
     if (r.s->state == ST_CONNECTED) { set_wsa(WSAEISCONN); return FALSE; }
     addrinfo hints = {}, *res = nullptr;
     hints.ai_family = r.s->family; hints.ai_socktype = r.s->type;
     int g = host_getaddrinfo(node, service, &hints, &res);
     if (g) { set_wsa(eai_to_wsa(g)); return FALSE; }
-    int ms = tv ? (int)(tv->tv_sec * 1000 + tv->tv_usec / 1000) : -1;
+    bool has_to = tv != nullptr;
+    int64_t deadline = 0;
+    if (has_to) {
+        int64_t sec_ns = tv->tv_sec > (INT64_MAX / 1000000000LL - 2) ? (INT64_MAX / 2) : (int64_t)tv->tv_sec * 1000000000LL;
+        int64_t usec_ns = tv->tv_usec > (INT64_MAX / 1000LL - 2) ? (INT64_MAX / 2) : (int64_t)tv->tv_usec * 1000LL;
+        int64_t dur = (sec_ns > INT64_MAX - usec_ns) ? INT64_MAX : sec_ns + usec_ns;
+        int64_t now = mono_ns();
+        deadline = (dur > INT64_MAX - now) ? INT64_MAX : now + dur;
+    }
     int err = WSAEHOSTUNREACH;
     bool ok = false;
     for (addrinfo *a = res; a && !ok; a = a->ai_next) {
         int rc;
         do rc = connect(r.fd, a->ai_addr, a->ai_addrlen); while (rc < 0 && errno == EINTR);
         if (rc && errno == EINPROGRESS) {
-            pollfd p = { r.fd, POLLOUT, 0 };
-            do rc = poll(&p, 1, ms); while (rc < 0 && errno == EINTR);
-            if (rc == 0) { err = WSAETIMEDOUT; break; }
-            int e = 0; socklen_t l = sizeof e; getsockopt(r.fd, SOL_SOCKET, SO_ERROR, &e, &l);
+            int64_t rem = -1;
+            if (has_to) {
+                int64_t now = mono_ns();
+                if (now >= deadline) { err = WSAETIMEDOUT; break; }
+                rem = deadline - now;
+            }
+            if (!wait_fd_ns(r.s, r.fd, POLLOUT, rem)) {
+                int we = errno;
+                err = errno_to_wsa(we);
+                if (we == ETIMEDOUT || we == EINTR || we == ECANCELED) break;
+                continue;
+            }
+            int e = 0; socklen_t l = sizeof e;
+            if (getsockopt(r.fd, SOL_SOCKET, SO_ERROR, &e, &l) < 0) { err = errno_to_wsa(errno); continue; }
             if (e) { err = errno_to_wsa(e); continue; }
             rc = 0;
         }

@@ -99,16 +99,32 @@ static void add_watches(tt_dirwatch *w, const std::string &rel, int depth)
     }
     closedir(d);
 }
-/* upgrade an already-live watch from subtree=false to subtree=true:
- * scan subdirectories outside dw_lock; pair each inotify_add_watch + w->wds.emplace briefly under dw_lock
- * so watcher never sees an unregistered wd or gets a renamed path overwritten by a stale snapshot. */
-static void upgrade_subtree_unlocked(tt_dirwatch *w, const std::string &root, DWORD filter)
+/* scan subdirectories outside dw_lock; pair each inotify_add_watch + w->wds.emplace briefly under dw_lock
+ * (re-verifying watch liveness via id) so watcher never stalls global dw_lock on recursive directory scans. */
+static void add_subdirs_unlocked(uint64_t id, const std::string &root, DWORD filter,
+                                 std::vector<std::pair<std::string, int>> stack, bool watch_seeds)
 {
     uint32_t mask = IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_MODIFY | IN_ATTRIB |
                     IN_DELETE_SELF | IN_ONLYDIR | IN_EXCL_UNLINK | IN_DONT_FOLLOW;
     if (filter & NF_LAST_ACCESS) mask |= IN_ACCESS;
-    std::vector<std::pair<std::string, int>> stack;
-    stack.emplace_back("", 0);
+    if (watch_seeds) {
+        std::vector<std::pair<std::string, int>> next;
+        for (auto &sd : stack) {
+            std::string cpath = sd.first.empty() ? root : root + "/" + sd.first;
+            pthread_mutex_lock(&dw_lock);
+            auto it = live.find(id);
+            if (it == live.end() || !it->second->subtree || it->second->wds.size() >= MAX_SUBDIRS) {
+                pthread_mutex_unlock(&dw_lock);
+                return;
+            }
+            tt_dirwatch *w = it->second;
+            int wd = inotify_add_watch(w->ino, cpath.c_str(), mask);
+            if (wd >= 0) w->wds[wd] = sd.first;
+            pthread_mutex_unlock(&dw_lock);
+            if (wd >= 0 && sd.second <= 64) next.push_back(std::move(sd));
+        }
+        stack = std::move(next);
+    }
     while (!stack.empty()) {
         auto [rel, depth] = std::move(stack.back());
         stack.pop_back();
@@ -130,14 +146,22 @@ static void upgrade_subtree_unlocked(tt_dirwatch *w, const std::string &root, DW
         for (const std::string &crel : subdirs) {
             std::string cpath = root + "/" + crel;
             pthread_mutex_lock(&dw_lock);
-            bool cap = w->wds.size() >= MAX_SUBDIRS;
-            int wd = cap ? -1 : inotify_add_watch(w->ino, cpath.c_str(), mask);
+            auto it = live.find(id);
+            if (it == live.end() || !it->second->subtree || it->second->wds.size() >= MAX_SUBDIRS) {
+                pthread_mutex_unlock(&dw_lock);
+                return;
+            }
+            tt_dirwatch *w = it->second;
+            int wd = inotify_add_watch(w->ino, cpath.c_str(), mask);
             bool inserted = wd >= 0 && w->wds.emplace(wd, crel).second;
             pthread_mutex_unlock(&dw_lock);
-            if (cap) return;
             if (inserted && depth + 1 <= 64) stack.emplace_back(crel, depth + 1);
         }
     }
+}
+static void upgrade_subtree_unlocked(uint64_t id, const std::string &root, DWORD filter)
+{
+    add_subdirs_unlocked(id, root, filter, { { "", 0 } }, false);
 }
 
 struct dw_completion {
@@ -278,7 +302,8 @@ static void complete_unlocked(const dw_completion &c)
         }
     } else if (c.cb && c.thread) {
         c.ov->InternalHigh = c.bytes;
-        __atomic_store_n(&c.ov->Internal, (ULONG_PTR)c.status, __ATOMIC_RELEASE);
+        __atomic_store_n(&c.ov->Internal, (ULONG_PTR)c.status, __ATOMIC_SEQ_CST);
+        tt_ov_wake_if_needed(c.ov);
         apc_args *a = (apc_args *)malloc(sizeof *a);
         if (a) {
             *a = { c.cb, c.status == ST_CANCELLED ? 995u /* ERROR_OPERATION_ABORTED */ : 0u, c.bytes, c.ov };
@@ -315,7 +340,8 @@ static void push_locked(tt_dirwatch *w, DWORD act, DWORD need, const std::string
     w->queued_bytes += sz;
 }
 
-static void handle_events(tt_dirwatch *w, char *buf, ssize_t n, dw_completion *comp)
+static void handle_events(tt_dirwatch *w, char *buf, ssize_t n, dw_completion *comp,
+                          std::vector<std::pair<std::string, int>> *new_dirs)
 {
     for (ssize_t off = 0; off < n;) {
         auto *e = (inotify_event *)(buf + off);
@@ -329,7 +355,7 @@ static void handle_events(tt_dirwatch *w, char *buf, ssize_t n, dw_completion *c
         DWORD name_bit = dir ? NF_DIR_NAME : NF_FILE_NAME;
         if (e->mask & IN_CREATE) {
             push_locked(w, ACT_ADDED, name_bit, rel, e->name);
-            if (dir && w->subtree) add_watches(w, rel.empty() ? std::string(e->name) : rel + "/" + e->name, 1);
+            if (dir && w->subtree) new_dirs->emplace_back(rel.empty() ? std::string(e->name) : rel + "/" + e->name, 1);
         } else if (e->mask & IN_DELETE) push_locked(w, ACT_REMOVED, name_bit, rel, e->name);
         else if (e->mask & IN_MOVED_FROM) {
             /* paired with the IN_MOVED_TO right after it when the target is in the tree */
@@ -347,7 +373,7 @@ static void handle_events(tt_dirwatch *w, char *buf, ssize_t n, dw_completion *c
             } else push_locked(w, ACT_REMOVED, name_bit, rel, e->name);
         } else if (e->mask & IN_MOVED_TO) {
             push_locked(w, ACT_ADDED, name_bit, rel, e->name);
-            if (dir && w->subtree) add_watches(w, rel.empty() ? std::string(e->name) : rel + "/" + e->name, 1);
+            if (dir && w->subtree) new_dirs->emplace_back(rel.empty() ? std::string(e->name) : rel + "/" + e->name, 1);
         } else if (e->mask & IN_MODIFY) push_locked(w, ACT_MODIFIED, NF_SIZE | NF_LAST_WRITE, rel, e->name);
         else if (e->mask & IN_ATTRIB) push_locked(w, ACT_MODIFIED, NF_ATTRIBUTES | NF_SECURITY | NF_LAST_WRITE, rel, e->name);
         else if (e->mask & IN_ACCESS) push_locked(w, ACT_MODIFIED, NF_LAST_ACCESS, rel, e->name);
@@ -363,14 +389,20 @@ static void *watcher(void *)
         int n = epoll_wait(ep, evs, 16, -1);
         for (int i = 0; i < n; i++) {
             dw_completion comp;
+            std::vector<std::pair<std::string, int>> new_dirs;
+            uint64_t wid = 0;
+            std::string wroot;
+            DWORD wfilter = 0;
             pthread_mutex_lock(&dw_lock);
             auto it = live.find(evs[i].data.u64);
             if (it != live.end()) {
                 tt_dirwatch *w = it->second;
                 ssize_t r;
-                while ((r = read(w->ino, buf, sizeof buf)) > 0) handle_events(w, buf, r, &comp);
+                while ((r = read(w->ino, buf, sizeof buf)) > 0) handle_events(w, buf, r, &comp, &new_dirs);
+                if (!new_dirs.empty()) { wid = w->id; wroot = w->root; wfilter = w->filter; }
             }
             pthread_mutex_unlock(&dw_lock);
+            if (!new_dirs.empty()) add_subdirs_unlocked(wid, wroot, wfilter, std::move(new_dirs), true);
             complete_unlocked(comp);
         }
     }
@@ -488,9 +520,10 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
                                 IN_DELETE_SELF | IN_ONLYDIR | IN_EXCL_UNLINK | IN_DONT_FOLLOW | IN_ACCESS;
                 inotify_add_watch(w->ino, w->root.c_str(), mask);
             }
+            uint64_t wid = w->id;
             std::string root = w->root;
             pthread_mutex_unlock(&dw_lock);
-            upgrade_subtree_unlocked(w, root, filter);
+            upgrade_subtree_unlocked(wid, root, filter);
             pthread_mutex_lock(&dw_lock);
         }
     }
@@ -503,7 +536,9 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     w->req = true; w->buf = buf; w->len = len; w->ov = ov; w->cb = nullptr; w->thread = nullptr; w->issuer = tt_issuer();
     if (!ov) { w->sync_done = &done; w->sync_bytes = &sbytes; w->sync_status = &sstatus; }
     else {
-        ov->Internal = ST_PENDING_; ov->InternalHigh = 0;
+        if (!cb) tt_overlapped_start(ov);
+        ov->InternalHigh = 0;
+        __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING_, __ATOMIC_RELEASE);
         tt_object *th = tt_current()->handle_obj;
         if (cb && th) { w->cb = cb; w->thread = th; __atomic_add_fetch(&th->refs, 1, __ATOMIC_ACQ_REL); }
     }
@@ -575,9 +610,10 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
                                 IN_DELETE_SELF | IN_ONLYDIR | IN_EXCL_UNLINK | IN_DONT_FOLLOW | IN_ACCESS;
                 inotify_add_watch(w->ino, w->root.c_str(), mask);
             }
+            uint64_t wid = w->id;
             std::string root = w->root;
             pthread_mutex_unlock(&dw_lock);
-            upgrade_subtree_unlocked(w, root, filter);
+            upgrade_subtree_unlocked(wid, root, filter);
             pthread_mutex_lock(&dw_lock);
         }
     }
@@ -592,9 +628,10 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
     if (!async) {
         w->sync_done = &done; w->sync_bytes = &sbytes; w->sync_status = &sstatus;
     } else {
+        if (ev_ref) tt_event_reset(ev_ref.get());
         NT_IOSB_ *io = (NT_IOSB_ *)iosb;
-        io->Status = ST_PENDING_;
         io->Information = 0;
+        __atomic_store_n(&io->Status, ST_PENDING_, __ATOMIC_RELEASE);
         w->nt_iosb = iosb;
         if (ev_ref) {
             __atomic_add_fetch(&ev_ref->refs, 1, __ATOMIC_ACQ_REL);

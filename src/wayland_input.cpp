@@ -462,8 +462,8 @@ int tt_wl_test_warps(int *hints, int *pending) { if (hints) *hints = pw.hints; i
 void tt_wl::drop_lock(bool unlock)
 {
     /* a hint on the content surface waits for its next commit: without pointer-warp nothing else puts the pointer
-     * there, so commit it for EGL/local content; never commit a Vulkan WSI-owned surface (races syncobj/fifo) */
-    if (unlock && pw.hint_vk_pending && !pw.mgr && pw.lock_ww && pw.lock_ww->vk_surface && !pw.lock_ww->wsi_surfaces)
+     * there, so commit it only when no local Vulkan WSI or EGL presenter owns vk_surface (races syncobj/fifo) */
+    if (unlock && pw.hint_vk_pending && !pw.mgr && pw.lock_ww && pw.lock_ww->vk_surface && !pw.lock_ww->local_presenters)
         wl_surface_commit(pw.lock_ww->vk_surface);
     pw.hint_vk_pending = false;
     zwp_locked_pointer_v1_destroy(wl.locked);

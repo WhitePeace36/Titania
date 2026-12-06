@@ -279,6 +279,7 @@ bool user_writable(void *p, size_t n, size_t cap = 1024);
 int waiter_add(tt_sock *s, sock_waiter *w, int fd);
 void waiter_remove(tt_sock *s, sock_waiter *w);
 bool wait_fd(tt_sock *s, int cfd, short ev, DWORD ms, bool alertable = true);
+bool wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool alertable = true);
 bool winsock2_caller();
 extern __thread int wsa_error;
 extern int wsa_started;

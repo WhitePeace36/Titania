@@ -957,21 +957,22 @@ static void ksi_inactive(void *d, struct zwp_keyboard_shortcuts_inhibitor_v1 *i)
     struct tt_wl_window *ww = (struct tt_wl_window *)d;
     if (!ww) return;
     tt_wl_lock();
+    bool changed = false;
     if (ww->ksi == i) {
         /* taken back while active and focused: the user's deactivation (not the initial state); a
          * leave in the same read makes it the focus change instead (ksi_focus_lost) */
         if (ww->ksi_active && wl.keyboard_focus == ww && ww->fullscreen) { ww->ksi_revoked = true; ww->ksi_revoke_batch = wl.batch; }
         ww->ksi_active = false;
-        update_inhibit(ww);
+        changed = update_inhibit_locked(ww);
     }
     tt_wl_unlock();
+    if (changed) flush();
 }
 static const struct zwp_keyboard_shortcuts_inhibitor_v1_listener ksi_listener = { ksi_active, ksi_inactive };
-/* the inhibitor ww should have now (its keyboard focus, fullscreen state or visibility changed) */
-void tt_wl::update_inhibit(struct tt_wl_window *ww)
+/* under tt_wl_lock: the inhibitor ww should have now; returns true if the protocol state changed (caller flushes) */
+bool tt_wl::update_inhibit_locked(struct tt_wl_window *ww)
 {
-    if (!ww || !ks.mgr) return;
-    tt_wl_lock();
+    if (!ww || !ks.mgr) return false;
     if (!ks.parsed) {
         const char *e = getenv("TITANIA_INHIBIT_SHORTCUTS");
         ks.on = e && !strcmp(e, "1");
@@ -984,12 +985,21 @@ void tt_wl::update_inhibit(struct tt_wl_window *ww)
         ww->ksi = zwp_keyboard_shortcuts_inhibit_manager_v1_inhibit_shortcuts(ks.mgr, ww->surface, wl.seat);
         ww->ksi_active = false;
         zwp_keyboard_shortcuts_inhibitor_v1_add_listener(ww->ksi, &ksi_listener, ww);
+        return true;
     } else if (!want && ww->ksi) {
         zwp_keyboard_shortcuts_inhibitor_v1_destroy(ww->ksi);
         ww->ksi = NULL; ww->ksi_active = false;
+        return true;
     }
+    return false;
+}
+void tt_wl::update_inhibit(struct tt_wl_window *ww)
+{
+    if (!ww || !ks.mgr) return;
+    tt_wl_lock();
+    bool changed = update_inhibit_locked(ww);
     tt_wl_unlock();
-    flush();
+    if (changed) flush();
 }
 /* test hooks: 0 no inhibitor, 1 inhibitor the compositor has not activated (yet), 2 active, 3 none: the
  * user deactivated it in this fullscreen session */
@@ -1006,9 +1016,15 @@ int tt_wl_test_inhibit_deactivate(struct tt_wl_window *ww, bool leave)
 {
     if (!ww) return 0;
     tt_wl_lock();
-    if (ww->ksi) ksi_inactive(ww, ww->ksi);
-    if (leave) { ksi_focus_lost(ww); update_inhibit(ww); }
+    bool changed = false;
+    if (ww->ksi) {
+        if (ww->ksi_active && wl.keyboard_focus == ww && ww->fullscreen) { ww->ksi_revoked = true; ww->ksi_revoke_batch = wl.batch; }
+        ww->ksi_active = false;
+        changed |= update_inhibit_locked(ww);
+    }
+    if (leave) { ksi_focus_lost(ww); changed |= update_inhibit_locked(ww); }
     tt_wl_unlock();
+    if (changed) flush();
     return tt_wl_test_inhibit(ww);
 }
 
@@ -1573,8 +1589,9 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
                    w ? w->hwnd : NULL, ww->pending_w, ww->pending_h, (int)ww->pending_fs, (int)ww->pending_max,
                    ww->surf_w, ww->surf_h, ww->app_w, ww->app_h, (int)ww->fullscreen, settled);
     }
-    update_inhibit(ww);
+    bool inhibit_changed = update_inhibit_locked(ww);
     tt_wl_unlock();
+    if (inhibit_changed) flush();
     if (w) tt_user_on_configure(w, report_w, report_h, fs, mx, act, sized, settled);
 }
 const struct xdg_surface_listener tt_wl::xdg_surface_listener = { xdg_configure };

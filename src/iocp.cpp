@@ -693,6 +693,15 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     pending *p = new pending(probe);
     p->fd = fcntl(o->u.file.fd, F_DUPFD_CLOEXEC, 0);
     p->cancel = eventfd(0, EFD_CLOEXEC);
+    if (p->fd < 0 || p->cancel < 0) {
+        if (p->cancel >= 0) close(p->cancel);
+        if (p->fd >= 0) close(p->fd);
+        delete p;
+        __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
+        ov_wake_if_needed(ov);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     ov->InternalHigh = 0;
     __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
@@ -702,7 +711,9 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     if (pthread_create(&th, &a, worker, p)) {
         pthread_attr_destroy(&a);
         { tt::ScopedLock l(pend_lock); for (auto it = pend.begin(); it != pend.end(); ++it) if (*it == p) { pend.erase(it); break; } }
-        close(p->cancel); if (p->fd >= 0) close(p->fd); tt_object_release(o); delete p;
+        close(p->cancel); close(p->fd); tt_object_release(o); delete p;
+        __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
+        ov_wake_if_needed(ov);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }
@@ -722,7 +733,14 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
         if (tt_uring_poll(h, o, ov, listen_fd, POLLIN, nullptr, uring_ready, uring_done, u)) return true;
         delete u;
     }
-    pending *p = new pending{ o, ov, NULL, 0, false, eventfd(0, EFD_CLOEXEC), h, listen_fd };
+    int cfd = eventfd(0, EFD_CLOEXEC);
+    if (cfd < 0) {
+        __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
+        ov_wake_if_needed(ov);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return false;
+    }
+    pending *p = new pending{ o, ov, NULL, 0, false, cfd, h, listen_fd };
     p->issuer = tt_issuer();
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     ov->InternalHigh = 0;
@@ -732,7 +750,13 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 64 << 10);
     bool ok = pthread_create(&th, &a, worker, p) == 0;
     pthread_attr_destroy(&a);
-    if (!ok) { { tt::ScopedLock l(pend_lock); for (auto it = pend.begin(); it != pend.end(); ++it) if (*it == p) { pend.erase(it); break; } } close(p->cancel); tt_object_release(o); delete p; }
+    if (!ok) {
+        { tt::ScopedLock l(pend_lock); for (auto it = pend.begin(); it != pend.end(); ++it) if (*it == p) { pend.erase(it); break; } }
+        close(p->cancel); tt_object_release(o); delete p;
+        __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
+        ov_wake_if_needed(ov);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    }
     return ok;
 }
 /* DisconnectNamedPipe: end the operations still waiting on a handle */

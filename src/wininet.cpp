@@ -210,7 +210,7 @@ LastRespState get_last_resp()
 
 struct inet;
 void unref(inet *h);
-int ftp_close_data_locked(inet *file_h);
+int ftp_close_data_unlocked(inet *file_h, bool forced_abort);
 inline void scrub_string(std::string &s)
 {
     if (!s.empty()) explicit_bzero(s.data(), s.size());
@@ -247,6 +247,12 @@ struct inet {
     tt_http_worker *worker = nullptr;
     std::atomic<int> busy{0};
     /* FTP / Gopher state */
+    pthread_cond_t io_cv = PTHREAD_COND_INITIALIZER;
+    int io_inflight = 0;
+    bool io_closing = false;
+    bool data_closing = false;
+    bool ftp_busy = false;
+    int ftp_list_fd = -1;
     int ftp_ctrl = -1;
     std::string ftp_buf;
     std::string ftp_cwd = "/";
@@ -268,6 +274,7 @@ struct inet {
         if (req) delete req;
         if (worker) delete worker;
         if (parent) unref(parent);
+        pthread_cond_destroy(&io_cv);
         pthread_mutex_destroy(&mu);
     }
 };
@@ -677,20 +684,87 @@ int ftp_open_pasv(inet *ch)
     return -1;
 }
 
-int ftp_close_data_locked(inet *file_h)
+struct FtpCtrlLease {
+    inet *ch = nullptr;
+    bool acquired = false;
+    bool acquire(inet *c, bool allow_during_transfer = false) {
+        pthread_mutex_lock(&c->mu);
+        if (allow_during_transfer) {
+            while (c->ftp_busy && !c->io_closing)
+                pthread_cond_wait(&c->io_cv, &c->mu);
+        }
+        if (c->io_closing || c->ftp_ctrl < 0) {
+            pthread_mutex_unlock(&c->mu);
+            tt_set_last_error(ERROR_FTP_DROPPED);
+            return false;
+        }
+        if (!allow_during_transfer && (c->ftp_transfer_active || c->ftp_busy)) {
+            pthread_mutex_unlock(&c->mu);
+            tt_set_last_error(ERROR_FTP_TRANSFER_IN_PROGRESS);
+            return false;
+        }
+        c->ftp_busy = true;
+        c->io_inflight++;
+        ch = c;
+        acquired = true;
+        pthread_mutex_unlock(&c->mu);
+        return true;
+    }
+    void release(bool set_transfer = false, bool clear_transfer = false) {
+        if (!acquired) return;
+        pthread_mutex_lock(&ch->mu);
+        if (set_transfer) ch->ftp_transfer_active = true;
+        if (clear_transfer) ch->ftp_transfer_active = false;
+        ch->ftp_busy = false;
+        ch->io_inflight--;
+        pthread_cond_broadcast(&ch->io_cv);
+        pthread_mutex_unlock(&ch->mu);
+        acquired = false;
+    }
+    ~FtpCtrlLease() { release(); }
+};
+
+int ftp_close_data_unlocked(inet *file_h, bool forced_abort)
 {
-    if (!file_h || file_h->data_fd < 0) return file_h ? file_h->ftp_close_code : 0;
-    close(file_h->data_fd);
+    if (!file_h) return 0;
+    pthread_mutex_lock(&file_h->mu);
+    file_h->data_closing = true;
+    if (forced_abort && file_h->data_fd >= 0)
+        (void)shutdown(file_h->data_fd, SHUT_RDWR);
+    while (file_h->io_inflight > 0)
+        pthread_cond_wait(&file_h->io_cv, &file_h->mu);
+    int dfd = file_h->data_fd;
     file_h->data_fd = -1;
+    bool was_write = file_h->data_write;
+    int prev_code = file_h->ftp_close_code;
+    pthread_mutex_unlock(&file_h->mu);
+    if (dfd < 0) return prev_code;
+    close(dfd);
     int code = 0;
     if (file_h->kind == K_FTP_FILE && file_h->parent && file_h->parent->kind == K_CONNECT) {
-        std::string rep;
-        pthread_mutex_lock(&file_h->parent->mu);
-        if (file_h->parent->ftp_ctrl >= 0) code = ftp_read_reply(file_h->parent, rep);
-        else code = -1;
-        file_h->parent->ftp_transfer_active = false;
-        pthread_mutex_unlock(&file_h->parent->mu);
+        inet *par = file_h->parent;
+        FtpCtrlLease lease;
+        if (lease.acquire(par, true)) {
+            std::string rep;
+            if (!forced_abort || was_write) {
+                code = ftp_read_reply(par, rep);
+            } else {
+                /* Forced close mid-download: bound the control reply wait so close never hangs 300s. */
+                struct pollfd pfd = { par->ftp_ctrl, POLLIN, 0 };
+                int pr;
+                do { pr = poll(&pfd, 1, 50); } while (pr < 0 && errno == EINTR);
+                code = (pr > 0) ? ftp_read_reply(par, rep) : -1;
+            }
+            lease.release(false, true);
+        } else {
+            pthread_mutex_lock(&par->mu);
+            par->ftp_transfer_active = false;
+            pthread_mutex_unlock(&par->mu);
+            code = -1;
+        }
+        pthread_mutex_lock(&file_h->mu);
         file_h->ftp_close_code = code;
+        pthread_mutex_unlock(&file_h->mu);
     }
     return code;
 }
@@ -913,12 +987,18 @@ static WINAPI BOOL tt_InternetWriteFile(HANDLE r, const void *buf, DWORD n, DWOR
     if (!h) return FALSE;
     if (h->kind == K_FTP_FILE) {
         pthread_mutex_lock(&h->mu);
-        if (h->data_fd < 0 || !h->data_write) {
+        if (h->io_closing || h->data_closing || h->data_fd < 0 || !h->data_write) {
             pthread_mutex_unlock(&h->mu);
             tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE);
             return FALSE;
         }
-        bool ok = !n || tcp_send_all(h->data_fd, buf, n);
+        int dfd = h->data_fd;
+        h->io_inflight++;
+        pthread_mutex_unlock(&h->mu);
+        bool ok = !n || tcp_send_all(dfd, buf, n);
+        pthread_mutex_lock(&h->mu);
+        if (--h->io_inflight == 0 && (h->io_closing || h->data_closing))
+            pthread_cond_broadcast(&h->io_cv);
         pthread_mutex_unlock(&h->mu);
         if (!ok) { tt_set_last_error(ERROR_FTP_DROPPED); return FALSE; }
         *written = n;
@@ -957,24 +1037,31 @@ static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
             tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE);
             return FALSE;
         }
-        if (h->data_eof || h->data_fd < 0 || n == 0) {
+        if (h->data_eof || h->data_fd < 0 || h->io_closing || h->data_closing || n == 0) {
             pthread_mutex_unlock(&h->mu);
             return TRUE;
         }
+        int dfd = h->data_fd;
+        h->io_inflight++;
+        pthread_mutex_unlock(&h->mu);
         ssize_t k;
-        do { k = recv(h->data_fd, buf, n, 0); } while (k < 0 && errno == EINTR);
-        if (k < 0) {
-            pthread_mutex_unlock(&h->mu);
+        do { k = recv(dfd, buf, n, 0); } while (k < 0 && errno == EINTR);
+        bool closing = false;
+        pthread_mutex_lock(&h->mu);
+        closing = h->io_closing || h->data_closing;
+        if (k == 0 && !closing) h->data_eof = true;
+        if (--h->io_inflight == 0 && closing)
+            pthread_cond_broadcast(&h->io_cv);
+        pthread_mutex_unlock(&h->mu);
+        if (k < 0 || (k == 0 && closing)) {
             tt_set_last_error(h->kind == K_FTP_FILE ? ERROR_FTP_DROPPED : ERROR_GOPHER_DATA_ERROR);
             return FALSE;
         }
         if (k == 0) {
-            h->data_eof = true;
-            ftp_close_data_locked(h.get());
+            ftp_close_data_unlocked(h.get(), false);
         } else {
             *got = (DWORD)k;
         }
-        pthread_mutex_unlock(&h->mu);
         return TRUE;
     }
     if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
@@ -1031,26 +1118,34 @@ static WINAPI BOOL tt_InternetQueryDataAvailable(HANDLE r, DWORD *avail, DWORD f
             tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE);
             return FALSE;
         }
-        if (h->data_eof || h->data_fd < 0) {
+        if (h->data_eof || h->data_fd < 0 || h->io_closing || h->data_closing) {
             if (avail) *avail = 0;
             pthread_mutex_unlock(&h->mu);
             return TRUE;
         }
+        int dfd = h->data_fd;
+        h->io_inflight++;
+        pthread_mutex_unlock(&h->mu);
         char peek[1024];
         ssize_t k;
-        do { k = recv(h->data_fd, peek, sizeof peek, MSG_PEEK); } while (k < 0 && errno == EINTR);
+        do { k = recv(dfd, peek, sizeof peek, MSG_PEEK); } while (k < 0 && errno == EINTR);
+        bool closing = false;
+        pthread_mutex_lock(&h->mu);
+        closing = h->io_closing || h->data_closing;
+        if (k == 0 && !closing) h->data_eof = true;
+        if (--h->io_inflight == 0 && closing)
+            pthread_cond_broadcast(&h->io_cv);
+        pthread_mutex_unlock(&h->mu);
         if (k <= 0) {
-            if (k == 0) { h->data_eof = true; ftp_close_data_locked(h.get()); }
+            if (k == 0 && !closing) ftp_close_data_unlocked(h.get(), false);
             if (avail) *avail = 0;
-            pthread_mutex_unlock(&h->mu);
-            if (k < 0) {
+            if (k < 0 || closing) {
                 tt_set_last_error(h->kind == K_FTP_FILE ? ERROR_FTP_DROPPED : ERROR_GOPHER_DATA_ERROR);
                 return FALSE;
             }
             return TRUE;
         }
         if (avail) *avail = (DWORD)k;
-        pthread_mutex_unlock(&h->mu);
         return TRUE;
     }
     if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
@@ -1247,17 +1342,39 @@ static WINAPI BOOL tt_InternetCloseHandle(HANDLE hh)
     if (!h) return FALSE;
     if (h->req) tt_http_cancel(h->req);
     pthread_mutex_lock(&h->mu);
-    if (h->data_fd >= 0) ftp_close_data_locked(h);
+    h->io_closing = true;
+    bool has_data = h->data_fd >= 0;
+    if (h->data_fd >= 0) (void)shutdown(h->data_fd, SHUT_RDWR);
+    if (h->ftp_list_fd >= 0) (void)shutdown(h->ftp_list_fd, SHUT_RDWR);
     if (h->ftp_ctrl >= 0) {
         const char q[] = "QUIT\r\n";
         (void)send(h->ftp_ctrl, q, sizeof q - 1, MSG_NOSIGNAL | MSG_DONTWAIT);
-        close(h->ftp_ctrl);
-        h->ftp_ctrl = -1;
+        (void)shutdown(h->ftp_ctrl, SHUT_RDWR);
+    }
+    pthread_cond_broadcast(&h->io_cv);
+    if (!has_data) {
+        while (h->io_inflight > 0)
+            pthread_cond_wait(&h->io_cv, &h->mu);
+        if (h->ftp_ctrl >= 0) {
+            close(h->ftp_ctrl);
+            h->ftp_ctrl = -1;
+        }
     }
     h->closing_worker = true;
     tt_http_worker *w = h->worker;
     h->worker = nullptr;
     pthread_mutex_unlock(&h->mu);
+    if (has_data) {
+        ftp_close_data_unlocked(h, true);
+        pthread_mutex_lock(&h->mu);
+        while (h->io_inflight > 0)
+            pthread_cond_wait(&h->io_cv, &h->mu);
+        if (h->ftp_ctrl >= 0) {
+            close(h->ftp_ctrl);
+            h->ftp_ctrl = -1;
+        }
+        pthread_mutex_unlock(&h->mu);
+    }
     auto release = [h, w] {
         void *self = h->self;
         notify(h, 70 /* HANDLE_CLOSING */, &self, sizeof self);
@@ -2289,15 +2406,11 @@ BOOL ftp_simple_cmd(HANDLE c, const std::string &cmd)
     if (cmd.empty() || has_crlf(cmd)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     href ch = get_ftp_connect(c);
     if (!ch) return FALSE;
-    pthread_mutex_lock(&ch->mu);
-    if (ch->ftp_transfer_active) {
-        pthread_mutex_unlock(&ch->mu);
-        tt_set_last_error(ERROR_FTP_TRANSFER_IN_PROGRESS);
-        return FALSE;
-    }
+    FtpCtrlLease lease;
+    if (!lease.acquire(ch.get())) return FALSE;
     std::string rep;
     int code = ftp_send_cmd(ch.get(), cmd, rep);
-    pthread_mutex_unlock(&ch->mu);
+    lease.release();
     if (code >= 200 && code < 300) return TRUE;
     if (code >= 0) { set_last_resp(ERROR_INTERNET_EXTENDED_ERROR, rep); tt_set_last_error(ERROR_INTERNET_EXTENDED_ERROR); }
     return FALSE;
@@ -2312,26 +2425,20 @@ BOOL ftp_command_impl(HANDLE c, BOOL expect_resp, DWORD flags, const std::string
     }
     href ch = get_ftp_connect(c);
     if (!ch) return FALSE;
-    pthread_mutex_lock(&ch->mu);
-    if (ch->ftp_transfer_active) {
-        pthread_mutex_unlock(&ch->mu);
-        tt_set_last_error(ERROR_FTP_TRANSFER_IN_PROGRESS);
-        return FALSE;
-    }
+    FtpCtrlLease lease;
+    if (!lease.acquire(ch.get())) return FALSE;
     int data_fd = -1;
     if (expect_resp) {
         ftp_set_type(ch.get(), flags);
         data_fd = ftp_open_pasv(ch.get());
-        if (data_fd < 0) { pthread_mutex_unlock(&ch->mu); return FALSE; }
+        if (data_fd < 0) return FALSE;
     }
     std::string rep;
     int code = ftp_send_cmd(ch.get(), cmd, rep);
-    if (expect_resp && code >= 100 && code < 300) {
-        ch->ftp_transfer_active = true;
-    }
-    pthread_mutex_unlock(&ch->mu);
+    bool active = expect_resp && code >= 100 && code < 300;
+    lease.release(active, false);
     if (expect_resp) {
-        if (code >= 100 && code < 300) {
+        if (active) {
             href fh = create(K_FTP_FILE, ch.get(), ctx);
             fh->data_fd = data_fd;
             fh->data_write = false;
@@ -2355,15 +2462,13 @@ template <class C> BOOL ftp_get_cwd_impl(HANDLE c, C *buf, DWORD *len)
     if (!len || !tt_mem_writable(len, sizeof *len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     href ch = get_ftp_connect(c);
     if (!ch) return FALSE;
-    pthread_mutex_lock(&ch->mu);
-    if (ch->ftp_transfer_active) {
-        pthread_mutex_unlock(&ch->mu);
-        tt_set_last_error(ERROR_FTP_TRANSFER_IN_PROGRESS);
-        return FALSE;
-    }
+    FtpCtrlLease lease;
+    if (!lease.acquire(ch.get())) return FALSE;
     std::string rep;
     int code = ftp_send_cmd(ch.get(), "PWD", rep);
-    std::string cwd = ch->ftp_cwd;
+    std::string cwd;
+    pthread_mutex_lock(&ch->mu);
+    cwd = ch->ftp_cwd;
     if (code == 257) {
         size_t q1 = rep.find('"');
         size_t q2 = (q1 != std::string::npos) ? rep.find('"', q1 + 1) : std::string::npos;
@@ -2373,6 +2478,7 @@ template <class C> BOOL ftp_get_cwd_impl(HANDLE c, C *buf, DWORD *len)
         }
     }
     pthread_mutex_unlock(&ch->mu);
+    lease.release();
     if (code != 257) {
         if (code >= 0) { set_last_resp(ERROR_INTERNET_EXTENDED_ERROR, rep); tt_set_last_error(ERROR_INTERNET_EXTENDED_ERROR); }
         return FALSE;
@@ -2407,12 +2513,8 @@ HANDLE ftp_open_file_impl(HANDLE c, const std::string &remote, DWORD access, DWO
     if (is_read == is_write) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     href ch = get_ftp_connect(c);
     if (!ch) return nullptr;
-    pthread_mutex_lock(&ch->mu);
-    if (ch->ftp_transfer_active) {
-        pthread_mutex_unlock(&ch->mu);
-        tt_set_last_error(ERROR_FTP_TRANSFER_IN_PROGRESS);
-        return nullptr;
-    }
+    FtpCtrlLease lease;
+    if (!lease.acquire(ch.get())) return nullptr;
     ftp_set_type(ch.get(), flags);
     uint64_t fsz = 0;
     bool has_sz = false;
@@ -2424,13 +2526,11 @@ HANDLE ftp_open_file_impl(HANDLE c, const std::string &remote, DWORD access, DWO
         }
     }
     int dfd = ftp_open_pasv(ch.get());
-    if (dfd < 0) { pthread_mutex_unlock(&ch->mu); return nullptr; }
+    if (dfd < 0) return nullptr;
     int code = ftp_send_cmd(ch.get(), (is_read ? "RETR " : "STOR ") + remote, rep);
-    if (code >= 100 && code < 300) {
-        ch->ftp_transfer_active = true;
-    }
-    pthread_mutex_unlock(&ch->mu);
-    if (code < 100 || code >= 300) {
+    bool ok = code >= 100 && code < 300;
+    lease.release(ok, false);
+    if (!ok) {
         close(dfd);
         if (code >= 0) { set_last_resp(ERROR_INTERNET_EXTENDED_ERROR, rep); tt_set_last_error(ERROR_INTERNET_EXTENDED_ERROR); }
         return nullptr;
@@ -2453,36 +2553,41 @@ template <class C> HANDLE ftp_find_first_impl(HANDLE c, const std::string &searc
     if (!find_data || !tt_mem_writable(find_data, fdsz)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     href ch = get_ftp_connect(c);
     if (!ch) return nullptr;
-    pthread_mutex_lock(&ch->mu);
-    if (ch->ftp_transfer_active) {
-        pthread_mutex_unlock(&ch->mu);
-        tt_set_last_error(ERROR_FTP_TRANSFER_IN_PROGRESS);
-        return nullptr;
-    }
+    FtpCtrlLease lease;
+    if (!lease.acquire(ch.get())) return nullptr;
     ftp_set_type(ch.get(), 1 /* ASCII */);
     int dfd = ftp_open_pasv(ch.get());
-    if (dfd < 0) { pthread_mutex_unlock(&ch->mu); return nullptr; }
+    if (dfd < 0) return nullptr;
     std::string cmd = search.empty() ? "LIST" : ("LIST " + search);
     std::string rep;
     int code = ftp_send_cmd(ch.get(), cmd, rep);
     if (code < 100 || code >= 300) {
         close(dfd);
-        pthread_mutex_unlock(&ch->mu);
+        lease.release();
         if (code >= 0) { set_last_resp(ERROR_INTERNET_EXTENDED_ERROR, rep); tt_set_last_error(ERROR_INTERNET_EXTENDED_ERROR); }
         return nullptr;
     }
+    pthread_mutex_lock(&ch->mu);
+    ch->ftp_list_fd = dfd;
+    bool closing = ch->io_closing;
+    pthread_mutex_unlock(&ch->mu);
     std::string listing;
-    char tmp[4096];
-    for (;;) {
-        ssize_t r;
-        do { r = recv(dfd, tmp, sizeof tmp, 0); } while (r < 0 && errno == EINTR);
-        if (r <= 0) break;
-        if (listing.size() + (size_t)r > 8 * 1024 * 1024) break;
-        listing.append(tmp, (size_t)r);
+    if (!closing) {
+        char tmp[4096];
+        for (;;) {
+            ssize_t r;
+            do { r = recv(dfd, tmp, sizeof tmp, 0); } while (r < 0 && errno == EINTR);
+            if (r <= 0) break;
+            if (listing.size() + (size_t)r > 8 * 1024 * 1024) break;
+            listing.append(tmp, (size_t)r);
+        }
     }
+    pthread_mutex_lock(&ch->mu);
+    ch->ftp_list_fd = -1;
+    pthread_mutex_unlock(&ch->mu);
     close(dfd);
     ftp_read_reply(ch.get(), rep);
-    pthread_mutex_unlock(&ch->mu);
+    lease.release();
 
     std::vector<FtpFindItem> items;
     size_t pos = 0;
@@ -2711,17 +2816,13 @@ static BOOL ftp_rename_impl(HANDLE c, const std::string &oldn, const std::string
     if (oldn.empty() || newn.empty() || has_crlf(oldn) || has_crlf(newn)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     href ch = get_ftp_connect(c);
     if (!ch) return FALSE;
-    pthread_mutex_lock(&ch->mu);
-    if (ch->ftp_transfer_active) {
-        pthread_mutex_unlock(&ch->mu);
-        tt_set_last_error(ERROR_FTP_TRANSFER_IN_PROGRESS);
-        return FALSE;
-    }
+    FtpCtrlLease lease;
+    if (!lease.acquire(ch.get())) return FALSE;
     std::string rep;
     int code = ftp_send_cmd(ch.get(), "RNFR " + oldn, rep);
     if (code >= 300 && code < 400) code = ftp_send_cmd(ch.get(), "RNTO " + newn, rep);
     else if (code >= 0) code = -2;
-    pthread_mutex_unlock(&ch->mu);
+    lease.release();
     if (code >= 200 && code < 300) return TRUE;
     if (code != -1) { set_last_resp(ERROR_INTERNET_EXTENDED_ERROR, rep); tt_set_last_error(ERROR_INTERNET_EXTENDED_ERROR); }
     return FALSE;

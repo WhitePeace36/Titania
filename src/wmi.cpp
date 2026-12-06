@@ -27,6 +27,7 @@
 #include <sys/sysinfo.h>
 #include <time.h>
 #include <wctype.h>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -57,6 +58,8 @@ struct prop {
     std::vector<qual_item> quals;
     LONG handle = 0;
     bool quals_init = false;
+    std::vector<uint8_t> bytes;    /* CIM_UINT8 | CIM_FLAG_ARRAY */
+    std::vector<int32_t> i32s;     /* CIM_UINT16 | CIM_FLAG_ARRAY, CIM_UINT32 | CIM_FLAG_ARRAY */
 };
 struct object {
     std::string cls;
@@ -66,43 +69,73 @@ struct object {
     std::vector<prop> props;
     std::vector<qual_item> quals;
     bool quals_init = false;
+    std::string relpath_override;  /* preserves __RELPATH across projected SELECT queries */
 };
+std::vector<unsigned char> smbios_table();
 }
 struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
-static void add_s(object &o, const char *n, const std::string &v) { o.props.push_back({ n, CIM_STRING, v, 0, false, 0.0, {} }); }
-static void add_u64(object &o, const char *n, unsigned long long v) { o.props.push_back({ n, CIM_UINT64, std::to_string(v), (long long)v, false, 0.0, {} }); }
-static void add_i(object &o, const char *n, long long v, int cim = CIM_UINT32) { o.props.push_back({ n, cim, "", v, false, 0.0, {} }); }
-static void add_b(object &o, const char *n, bool v) { o.props.push_back({ n, CIM_BOOLEAN, "", v ? 1 : 0, false, 0.0, {} }); }
-static void add_null(object &o, const char *n, int cim = CIM_STRING) { o.props.push_back({ n, cim, "", 0, true, 0.0, {} }); }
+static void add_s(object &o, const char *n, const std::string &v) { o.props.push_back({ n, CIM_STRING, v, 0, false, 0.0, {}, 0, false, {}, {} }); }
+static void add_u64(object &o, const char *n, unsigned long long v) { o.props.push_back({ n, CIM_UINT64, std::to_string(v), (long long)v, false, 0.0, {}, 0, false, {}, {} }); }
+static void add_i(object &o, const char *n, long long v, int cim = CIM_UINT32) { o.props.push_back({ n, cim, "", v, false, 0.0, {}, 0, false, {}, {} }); }
+static void add_b(object &o, const char *n, bool v) { o.props.push_back({ n, CIM_BOOLEAN, "", v ? 1 : 0, false, 0.0, {}, 0, false, {}, {} }); }
+static void add_null(object &o, const char *n, int cim = CIM_STRING) { o.props.push_back({ n, cim, "", 0, true, 0.0, {}, 0, false, {}, {} }); }
+static void add_u8_arr(object &o, const char *n, std::vector<uint8_t> v) { o.props.push_back({ n, CIM_UINT8 | CIM_FLAG_ARRAY, "", 0, false, 0.0, {}, 0, false, std::move(v), {} }); }
+static void add_u16_arr(object &o, const char *n, std::vector<int32_t> v) { o.props.push_back({ n, CIM_UINT16 | CIM_FLAG_ARRAY, "", 0, false, 0.0, {}, 0, false, {}, std::move(v) }); }
+static void add_u16_str(object &o, const char *n, const char *ascii)
+{
+    std::vector<int32_t> v;
+    for (const char *p = ascii; p && *p; p++) v.push_back((unsigned char)*p);
+    v.push_back(0);
+    add_u16_arr(o, n, std::move(v));
+}
 static const prop *find_prop(const object &o, const std::string &n) { for (auto &p : o.props) if (ieq(p.name, n)) return &p; return nullptr; }
 static prop *find_prop_mut(object &o, const std::string &n) { for (auto &p : o.props) if (ieq(p.name, n)) return &p; return nullptr; }
 
 static const char *primary_key_prop(const std::string &cls)
 {
     if (ieq(cls, "Win32_Processor") || ieq(cls, "Win32_DiskDrive") || ieq(cls, "Win32_LogicalDisk") ||
-        ieq(cls, "Win32_NetworkAdapter") || ieq(cls, "Win32_VideoController") || ieq(cls, "Win32_SoundDevice"))
+        ieq(cls, "Win32_NetworkAdapter") || ieq(cls, "Win32_VideoController") || ieq(cls, "Win32_SoundDevice") ||
+        ieq(cls, "Win32_PointingDevice") || ieq(cls, "Win32_Keyboard") || ieq(cls, "Win32_DesktopMonitor") ||
+        ieq(cls, "Win32_DiskPartition") || ieq(cls, "Win32_Volume") || ieq(cls, "Win32_MotherboardDevice") ||
+        ieq(cls, "Win32_USBController") || ieq(cls, "Win32_USBHub"))
         return "DeviceID";
-    if (ieq(cls, "Win32_BaseBoard") || ieq(cls, "Win32_PhysicalMedia")) return "Tag";
-    if (ieq(cls, "Win32_BIOS") || ieq(cls, "Win32_ComputerSystem") || ieq(cls, "Win32_OperatingSystem"))
+    if (ieq(cls, "Win32_BaseBoard") || ieq(cls, "Win32_PhysicalMedia") || ieq(cls, "Win32_PhysicalMemory") ||
+        ieq(cls, "Win32_SystemEnclosure"))
+        return "Tag";
+    if (ieq(cls, "Win32_BIOS") || ieq(cls, "Win32_ComputerSystem") || ieq(cls, "Win32_OperatingSystem") ||
+        ieq(cls, "Win32_SystemDriver") || ieq(cls, "Win32_PageFileUsage") ||
+        ieq(cls, "Win32_PerfFormattedData_PerfOS_Processor") || ieq(cls, "Win32_PerfFormattedData_PerfOS_Memory"))
         return "Name";
     if (ieq(cls, "Win32_NetworkAdapterConfiguration")) return "Index";
     if (ieq(cls, "Win32_Process")) return "Handle";
+    if (ieq(cls, "MSSmBios_RawSMBiosTables") || ieq(cls, "WmiMonitorID") ||
+        ieq(cls, "WmiMonitorBasicDisplayParams") || ieq(cls, "MSAcpi_ThermalZoneTemperature"))
+        return "InstanceName";
     return nullptr;
 }
 
 static bool is_key_prop(const std::string &cls, const std::string &name)
 {
     if (ieq(cls, "Win32_Processor") || ieq(cls, "Win32_DiskDrive") || ieq(cls, "Win32_LogicalDisk") ||
-        ieq(cls, "Win32_NetworkAdapter") || ieq(cls, "Win32_VideoController") || ieq(cls, "Win32_SoundDevice"))
+        ieq(cls, "Win32_NetworkAdapter") || ieq(cls, "Win32_VideoController") || ieq(cls, "Win32_SoundDevice") ||
+        ieq(cls, "Win32_PointingDevice") || ieq(cls, "Win32_Keyboard") || ieq(cls, "Win32_DesktopMonitor") ||
+        ieq(cls, "Win32_DiskPartition") || ieq(cls, "Win32_Volume") || ieq(cls, "Win32_MotherboardDevice") ||
+        ieq(cls, "Win32_USBController") || ieq(cls, "Win32_USBHub"))
         return ieq(name, "DeviceID");
-    if (ieq(cls, "Win32_BaseBoard") || ieq(cls, "Win32_PhysicalMedia")) return ieq(name, "Tag");
-    if (ieq(cls, "Win32_PhysicalMemory")) return ieq(name, "Tag") || ieq(name, "DeviceLocator");
-    if (ieq(cls, "Win32_BIOS") || ieq(cls, "Win32_ComputerSystem") || ieq(cls, "Win32_OperatingSystem"))
+    if (ieq(cls, "Win32_BaseBoard") || ieq(cls, "Win32_PhysicalMedia") || ieq(cls, "Win32_SystemEnclosure"))
+        return ieq(name, "Tag");
+    if (ieq(cls, "Win32_PhysicalMemory")) return ieq(name, "Tag");
+    if (ieq(cls, "Win32_BIOS") || ieq(cls, "Win32_ComputerSystem") || ieq(cls, "Win32_OperatingSystem") ||
+        ieq(cls, "Win32_SystemDriver") || ieq(cls, "Win32_PageFileUsage") ||
+        ieq(cls, "Win32_PerfFormattedData_PerfOS_Processor") || ieq(cls, "Win32_PerfFormattedData_PerfOS_Memory"))
         return ieq(name, "Name");
     if (ieq(cls, "Win32_ComputerSystemProduct"))
         return ieq(name, "IdentifyingNumber") || ieq(name, "Name") || ieq(name, "Version");
     if (ieq(cls, "Win32_NetworkAdapterConfiguration")) return ieq(name, "Index");
     if (ieq(cls, "Win32_Process")) return ieq(name, "Handle");
+    if (ieq(cls, "MSSmBios_RawSMBiosTables") || ieq(cls, "WmiMonitorID") ||
+        ieq(cls, "WmiMonitorBasicDisplayParams") || ieq(cls, "MSAcpi_ThermalZoneTemperature"))
+        return ieq(name, "InstanceName");
     return false;
 }
 static std::string escape_wmi_str(const std::string &s)
@@ -115,6 +148,7 @@ static std::string make_relpath(const object &o)
 {
     if (o.cls.empty()) return "";
     if (o.genus == WBEM_GENUS_CLASS) return o.cls;
+    if (!o.relpath_override.empty()) return o.relpath_override;
     std::string keys;
     for (const prop &p : o.props) {
         if (!is_key_prop(o.cls, p.name) || p.null) continue;
@@ -357,7 +391,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
             if (o.cls == "Win32_PhysicalMedia") {
                 add_s(o, "Tag", dev);
                 add_s(o, "SerialNumber", serial);
-                add_s(o, "Name", "Physical Memory");
+                add_s(o, "Name", "Physical Media");
             } else {
                 add_s(o, "DeviceID", dev);
                 add_s(o, "Model", model);
@@ -402,6 +436,12 @@ static void collect(const std::string &cls, std::vector<object> &out)
         /* Physical adapters first, by their bus path, then virtual ones by name; Index/InterfaceIndex are the
          * interface index GetAdaptersAddresses reports (bug: a count over the sorted names, so a new docker0 or
          * USB NIC renumbered the adapters before it, and InterfaceIndex disagreed with IfIndex) */
+        auto is_linux_container_if = [](const std::string &n) {
+            return !n.compare(0, 6, "docker") || !n.compare(0, 4, "veth") ||
+                   !n.compare(0, 3, "br-") || !n.compare(0, 5, "virbr") ||
+                   !n.compare(0, 3, "cni") || !n.compare(0, 7, "flannel") ||
+                   !n.compare(0, 4, "cali") || !n.compare(0, 6, "podman");
+        };
         struct nic { std::string name, key; bool physical; };
         std::vector<nic> nics;
         if (DIR *d = opendir(tt_fp::host_path("/sys/class/net").c_str())) {
@@ -409,13 +449,15 @@ static void collect(const std::string &cls, std::vector<object> &out)
                 std::string n = e->d_name;
                 if (n[0] == '.' || n == "lo") continue;
                 char *rp = realpath(tt_fp::host_path(("/sys/class/net/" + n + "/device").c_str()).c_str(), nullptr);
-                nics.push_back({ n, rp ? rp : n, rp != nullptr });
+                bool phys = rp != nullptr;
+                if (!phys && is_linux_container_if(n)) { free(rp); continue; }
+                nics.push_back({ n, rp ? rp : n, phys });
                 free(rp);
             }
             closedir(d);
         }
         std::sort(nics.begin(), nics.end(), [](const nic &a, const nic &b) { return a.physical != b.physical ? a.physical : a.key != b.key ? a.key < b.key : a.name < b.name; });
-        int pos = 0;
+        int pos = 0, eth_idx = 0, wifi_idx = 0;
         for (auto &ni : nics) {
             const std::string &n = ni.name;
             std::string base = "/sys/class/net/" + n;
@@ -432,7 +474,11 @@ static void collect(const std::string &cls, std::vector<object> &out)
             }
             bool up = tt_fp::read_line(base + "/operstate") == "up";
             for (auto &c : mac) c = (char)toupper((unsigned char)c);
-            std::string desc = !n.compare(0, 2, "wl") ? "Wireless Network Adapter" : "Ethernet Adapter";
+            bool wifi = !n.compare(0, 2, "wl");
+            std::string desc = wifi ? "Wireless Network Adapter" : "Ethernet Adapter";
+            std::string conn_id = wifi
+                ? (++wifi_idx == 1 ? std::string("Wi-Fi") : "Wi-Fi " + std::to_string(wifi_idx))
+                : (++eth_idx == 1 ? std::string("Ethernet") : "Ethernet " + std::to_string(eth_idx));
             object o; o.cls = ieq(cls, "Win32_NetworkAdapter") ? "Win32_NetworkAdapter" : "Win32_NetworkAdapterConfiguration";
             add_s(o, "MACAddress", mac);
             add_s(o, "Description", desc);
@@ -445,7 +491,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
             if (o.cls == "Win32_NetworkAdapter") {
                 add_s(o, "Name", desc);
                 add_s(o, "ProductName", desc);
-                add_s(o, "NetConnectionID", n);
+                add_s(o, "NetConnectionID", conn_id);
                 add_s(o, "DeviceID", std::to_string(idx));
                 add_s(o, "GUID", tt_fp::guid_string(g));
                 add_s(o, "PNPDeviceID", physical ? "PCI\\VEN_8086&DEV_0000\\" + hexs(machine_hash(n.c_str()), 8) : "ROOT\\NET\\0000");
@@ -465,12 +511,12 @@ static void collect(const std::string &cls, std::vector<object> &out)
     } else if (ieq(cls, "Win32_VideoController")) {
         for (int i = 0; i < 8; i++) {
             char p[128]; snprintf(p, sizeof p, "/sys/class/drm/card%d/device/vendor", i);
-            std::string ven = read_line(p);
+            std::string ven = tt_fp::read_line(p);
             if (ven.empty()) continue;
             snprintf(p, sizeof p, "/sys/class/drm/card%d/device/device", i);
-            std::string dev = read_line(p);
+            std::string dev = tt_fp::read_line(p);
             snprintf(p, sizeof p, "/sys/class/drm/card%d/device/mem_info_vram_total", i);
-            unsigned long long vram = (unsigned long long)atoll(read_line(p).c_str());
+            unsigned long long vram = (unsigned long long)atoll(tt_fp::read_line(p).c_str());
             unsigned v = (unsigned)strtoul(ven.c_str(), nullptr, 16), dv = (unsigned)strtoul(dev.c_str(), nullptr, 16);
             std::string name = v == 0x1002 ? "AMD Radeon Graphics" : v == 0x10de ? "NVIDIA GeForce Graphics" : v == 0x8086 ? "Intel(R) Graphics" : "Video Adapter";
             object o; o.cls = "Win32_VideoController";
@@ -499,6 +545,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
         }
     } else if (ieq(cls, "Win32_PhysicalMemory")) {
         object o; o.cls = "Win32_PhysicalMemory";
+        add_s(o, "Tag", "Physical Memory 0");
         add_u64(o, "Capacity", total);
         add_s(o, "Manufacturer", "");
         add_s(o, "PartNumber", "");
@@ -532,7 +579,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
         for (const tt_procinfo &p : ps) {
             object o; o.cls = "Win32_Process";
             std::string name = p.image.substr(p.image.find_last_of("\\/") == std::string::npos ? 0 : p.image.find_last_of("\\/") + 1);
-            add_i(o, "ProcessId", p.pid); add_i(o, "ParentProcessId", p.ppid); add_i(o, "Handle", p.pid);
+            add_i(o, "ProcessId", p.pid); add_i(o, "ParentProcessId", p.ppid); add_s(o, "Handle", std::to_string(p.pid));
             add_s(o, "Name", name); add_s(o, "Caption", name); add_s(o, "ExecutablePath", p.image); add_s(o, "CommandLine", p.cmd);
             add_i(o, "SessionId", 1); add_i(o, "ThreadCount", 1);
             out.push_back(o);
@@ -597,24 +644,239 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "CreationClassName", "Win32_PointingDevice");
         add_s(o, "SystemCreationClassName", "Win32_ComputerSystem");
         out.push_back(o);
+    } else if (ieq(cls, "Win32_Keyboard")) {
+        std::string comp = hostname_upper();
+        object o; o.cls = "Win32_Keyboard";
+        add_s(o, "Name", "Enhanced (101- or 102-key)");
+        add_s(o, "Caption", "Enhanced (101- or 102-key)");
+        add_s(o, "Description", "HID Keyboard Device");
+        add_s(o, "DeviceID", "HID\\VID_045E&PID_0750\\6&1A2B3C4D&0&0000");
+        add_s(o, "PNPDeviceID", "HID\\VID_045E&PID_0750\\6&1A2B3C4D&0&0000");
+        add_s(o, "Layout", "00000409");
+        add_i(o, "NumberOfFunctionKeys", 12, CIM_UINT16);
+        add_s(o, "Status", "OK");
+        add_i(o, "Availability", 3, CIM_UINT16);
+        add_i(o, "ConfigManagerErrorCode", 0);
+        add_b(o, "ConfigManagerUserConfig", false);
+        add_b(o, "IsLocked", false);
+        add_b(o, "PowerManagementSupported", false);
+        add_s(o, "SystemName", comp);
+        add_s(o, "CreationClassName", "Win32_Keyboard");
+        add_s(o, "SystemCreationClassName", "Win32_ComputerSystem");
+        out.push_back(o);
+    } else if (ieq(cls, "Win32_SystemEnclosure")) {
+        object o; o.cls = "Win32_SystemEnclosure";
+        int ct = atoi(dmi("chassis_type").c_str());
+        if (ct <= 0 || ct >= 0x80) ct = 3;
+        add_s(o, "Tag", "System Enclosure 0");
+        add_s(o, "Name", "System Enclosure");
+        add_s(o, "Caption", "System Enclosure");
+        add_s(o, "Description", "System Enclosure");
+        add_s(o, "Manufacturer", dmi("chassis_vendor"));
+        add_s(o, "SerialNumber", serial_or("chassis_serial", "chassis"));
+        add_s(o, "SMBIOSAssetTag", dmi("chassis_asset_tag"));
+        add_s(o, "Version", dmi("chassis_version"));
+        add_u16_arr(o, "ChassisTypes", { ct });
+        add_b(o, "LockPresent", false);
+        add_i(o, "SecurityStatus", 3, CIM_UINT16);
+        add_s(o, "Status", "OK");
+        add_s(o, "CreationClassName", "Win32_SystemEnclosure");
+        out.push_back(o);
+    } else if (ieq(cls, "Win32_DesktopMonitor")) {
+        std::string comp = hostname_upper();
+        int nm = tt_wl_monitor_count();
+        if (nm < 1) nm = 1;
+        for (int i = 0; i < nm; i++) {
+            tt_monitor *m = tt_wl_monitor(i);
+            object o; o.cls = "Win32_DesktopMonitor";
+            std::string did = "DesktopMonitor" + std::to_string(i + 1);
+            std::string pnp = "DISPLAY\\DEFAULT_MONITOR\\4&1A2B3C4D&0&UID" + std::to_string(i);
+            add_s(o, "DeviceID", did);
+            add_s(o, "Name", "Generic PnP Monitor");
+            add_s(o, "Caption", "Generic PnP Monitor");
+            add_s(o, "Description", "Generic PnP Monitor");
+            add_s(o, "MonitorManufacturer", "(Standard monitor types)");
+            add_s(o, "MonitorType", "Generic PnP Monitor");
+            add_s(o, "PNPDeviceID", pnp);
+            add_i(o, "ScreenWidth", m ? m->logical_w : 1920);
+            add_i(o, "ScreenHeight", m ? m->logical_h : 1080);
+            add_i(o, "PixelsPerXLogicalInch", 96);
+            add_i(o, "PixelsPerYLogicalInch", 96);
+            add_i(o, "Availability", 3, CIM_UINT16);
+            add_s(o, "Status", "OK");
+            add_s(o, "SystemName", comp);
+            add_s(o, "CreationClassName", "Win32_DesktopMonitor");
+            add_s(o, "SystemCreationClassName", "Win32_ComputerSystem");
+            out.push_back(o);
+        }
+    } else if (ieq(cls, "Win32_DiskPartition")) {
+        std::string comp = hostname_upper();
+        for (const tt_fp::disk &dk : tt_fp::physical_disks()) {
+            object o; o.cls = "Win32_DiskPartition";
+            std::string did = "Disk #" + std::to_string(dk.number) + ", Partition #0";
+            unsigned long long start_off = 1048576ull;
+            unsigned long long sz = dk.size > start_off ? dk.size - start_off : dk.size;
+            unsigned long long bsz = dk.sector ? dk.sector : 512u;
+            add_s(o, "DeviceID", did);
+            add_s(o, "Name", did);
+            add_s(o, "Caption", did);
+            add_s(o, "Description", "GPT: Basic Data");
+            add_s(o, "Type", "GPT: Basic Data");
+            add_i(o, "DiskIndex", dk.number);
+            add_i(o, "Index", 0);
+            add_b(o, "Bootable", dk.number == 0);
+            add_b(o, "BootPartition", dk.number == 0);
+            add_b(o, "PrimaryPartition", true);
+            add_u64(o, "StartingOffset", start_off);
+            add_u64(o, "Size", sz);
+            add_u64(o, "BlockSize", bsz);
+            add_u64(o, "NumberOfBlocks", bsz ? sz / bsz : 0);
+            add_s(o, "Status", "OK");
+            add_s(o, "SystemName", comp);
+            add_s(o, "CreationClassName", "Win32_DiskPartition");
+            add_s(o, "SystemCreationClassName", "Win32_ComputerSystem");
+            out.push_back(o);
+        }
+    } else if (ieq(cls, "Win32_Volume")) {
+        typedef BOOL (WINAPI *gvi_t)(LPCWSTR, LPWSTR, DWORD, DWORD *, DWORD *, DWORD *, LPWSTR, DWORD);
+        typedef BOOL (WINAPI *gvn_t)(LPCWSTR, LPWSTR, DWORD);
+        gvi_t gvi = (gvi_t)tt_builtin_lookup("kernel32", "GetVolumeInformationW");
+        gvn_t gvn = (gvn_t)tt_builtin_lookup("kernel32", "GetVolumeNameForVolumeMountPointW");
+        DWORD serial = 0;
+        if (gvi) gvi((LPCWSTR)u"C:\\", nullptr, 0, &serial, nullptr, nullptr, nullptr, 0);
+        std::string vol_id = "\\\\?\\Volume{" + machine_uuid() + "}\\";
+        WCHAR vbuf[128] = {};
+        if (gvn && gvn((LPCWSTR)u"C:\\", vbuf, 128) && vbuf[0]) {
+            char *vu = tt_w2u(vbuf, -1);
+            if (vu) { vol_id = vu; free(vu); }
+        }
+        struct statvfs st = {};
+        char *root = tt_win_to_unix("C:\\");
+        if (root) { statvfs(root, &st); free(root); }
+        object o; o.cls = "Win32_Volume";
+        add_s(o, "DeviceID", vol_id);
+        add_s(o, "Name", "C:\\");
+        add_s(o, "Caption", "C:\\");
+        add_s(o, "DriveLetter", "C:");
+        add_i(o, "DriveType", 3);
+        add_s(o, "FileSystem", "NTFS");
+        add_s(o, "Label", "");
+        add_i(o, "SerialNumber", serial);
+        add_u64(o, "Capacity", (unsigned long long)st.f_blocks * st.f_frsize);
+        add_u64(o, "FreeSpace", (unsigned long long)st.f_bavail * st.f_frsize);
+        add_u64(o, "BlockSize", st.f_frsize ? (unsigned long long)st.f_frsize : 4096ull);
+        add_b(o, "BootVolume", true);
+        add_b(o, "SystemVolume", true);
+        add_b(o, "IndexingEnabled", true);
+        add_s(o, "Status", "OK");
+        out.push_back(o);
     } else if (ieq(cls, "Win32_Service") || ieq(cls, "Win32_PnPEntity") || ieq(cls, "Win32_StartupCommand") ||
-               ieq(cls, "Win32_QuickFixEngineering") || ieq(cls, "Win32_Battery") || ieq(cls, "Win32_PnPSignedDriver")) {
+               ieq(cls, "Win32_QuickFixEngineering") || ieq(cls, "Win32_Battery") || ieq(cls, "Win32_PnPSignedDriver") ||
+               ieq(cls, "Win32_MotherboardDevice") || ieq(cls, "Win32_USBController") || ieq(cls, "Win32_USBHub") ||
+               ieq(cls, "Win32_TimeZone") || ieq(cls, "Win32_PageFileUsage") || ieq(cls, "Win32_UserAccount") ||
+               ieq(cls, "Win32_PerfFormattedData_PerfOS_Processor") || ieq(cls, "Win32_PerfFormattedData_PerfOS_Memory")) {
         /* known CIMV2 classes without instances here */
     } else { object unk; out.push_back(std::move(unk)); }   /* marker: unknown class */
+}
+
+static bool collect_wmi_ns(const std::string &cls, std::vector<object> &out)
+{
+    if (ieq(cls, "MSSmBios_RawSMBiosTables")) {
+        std::vector<unsigned char> tbl = smbios_table();
+        object o; o.cls = "MSSmBios_RawSMBiosTables";
+        add_s(o, "InstanceName", "SMBiosData");
+        add_b(o, "Active", true);
+        add_b(o, "Used20CallingMethod", false);
+        add_i(o, "SmbiosMajorVersion", 3, CIM_UINT8);
+        add_i(o, "SmbiosMinorVersion", 0, CIM_UINT8);
+        add_i(o, "DmiRevision", 0, CIM_UINT8);
+        add_i(o, "Size", (long long)tbl.size());
+        add_u8_arr(o, "SMBiosData", std::move(tbl));
+        out.push_back(std::move(o));
+        return true;
+    }
+    if (ieq(cls, "WmiMonitorID")) {
+        int nm = tt_wl_monitor_count();
+        if (nm < 1) nm = 1;
+        for (int i = 0; i < nm; i++) {
+            object o; o.cls = "WmiMonitorID";
+            add_s(o, "InstanceName", "DISPLAY\\DEFAULT_MONITOR\\4&1A2B3C4D&0&UID" + std::to_string(i) + "_0");
+            add_b(o, "Active", true);
+            add_i(o, "YearOfManufacture", 2024, CIM_UINT16);
+            add_i(o, "WeekOfManufacture", 1, CIM_UINT8);
+            add_u16_str(o, "ManufacturerName", "PNP");
+            add_u16_str(o, "ProductCodeID", "0001");
+            add_u16_str(o, "SerialNumberID", "0");
+            add_u16_str(o, "UserFriendlyName", "Generic PnP Monitor");
+            add_i(o, "UserFriendlyNameLength", 19, CIM_UINT16);
+            out.push_back(std::move(o));
+        }
+        return true;
+    }
+    if (ieq(cls, "WmiMonitorBasicDisplayParams")) {
+        int nm = tt_wl_monitor_count();
+        if (nm < 1) nm = 1;
+        for (int i = 0; i < nm; i++) {
+            object o; o.cls = "WmiMonitorBasicDisplayParams";
+            add_s(o, "InstanceName", "DISPLAY\\DEFAULT_MONITOR\\4&1A2B3C4D&0&UID" + std::to_string(i) + "_0");
+            add_b(o, "Active", true);
+            add_i(o, "MaxHorizontalImageSize", 53, CIM_UINT8);
+            add_i(o, "MaxVerticalImageSize", 30, CIM_UINT8);
+            add_i(o, "DisplayTransferCharacteristic", 120, CIM_UINT8);
+            add_i(o, "VideoInputType", 1, CIM_UINT8);
+            out.push_back(std::move(o));
+        }
+        return true;
+    }
+    if (ieq(cls, "MSAcpi_ThermalZoneTemperature")) return true;
+    return false;
 }
 
 /* ------------------------------------------------------------------ WQL */
 
 namespace {
-struct cond { std::string prop, op, value; bool is_str; };
-struct query { std::string cls; std::vector<std::string> props; std::vector<cond> where; bool ok = false; };
+struct expr {
+    enum Kind { E_CMP, E_AND, E_OR, E_NOT };
+    Kind kind = E_CMP;
+    std::string prop, op, value;
+    bool is_str = false;
+    std::unique_ptr<expr> lhs, rhs;
+};
+struct query { std::string cls; std::vector<std::string> props; std::unique_ptr<expr> where; bool ok = false; };
+}
+static void add_where_eq(std::unique_ptr<expr> &w, const std::string &prop, const std::string &val, bool is_str)
+{
+    auto c = std::make_unique<expr>();
+    c->kind = expr::E_CMP; c->prop = prop; c->op = "="; c->value = val; c->is_str = is_str;
+    if (!w) { w = std::move(c); return; }
+    auto a = std::make_unique<expr>();
+    a->kind = expr::E_AND; a->lhs = std::move(w); a->rhs = std::move(c);
+    w = std::move(a);
 }
 static query parse_wql(const std::string &q)
 {
     query r;
     size_t i = 0;
     auto ws = [&]() { while (i < q.size() && isspace((unsigned char)q[i])) i++; };
-    auto word = [&]() { ws(); size_t s = i; while (i < q.size() && (isalnum((unsigned char)q[i]) || q[i] == '_' || q[i] == '*')) i++; return q.substr(s, i - s); };
+    auto word = [&]() {
+        ws(); size_t s = i;
+        while (i < q.size() && (isalnum((unsigned char)q[i]) || q[i] == '_' || q[i] == '*')) i++;
+        return q.substr(s, i - s);
+    };
+    auto peek_kw = [&](const char *kw) -> bool {
+        ws();
+        size_t len = strlen(kw);
+        if (i + len > q.size()) return false;
+        for (size_t k = 0; k < len; k++)
+            if (tolower((unsigned char)q[i + k]) != tolower((unsigned char)kw[k])) return false;
+        if (i + len < q.size() && (isalnum((unsigned char)q[i + len]) || q[i + len] == '_')) return false;
+        return true;
+    };
+    auto take_kw = [&](const char *kw) -> bool {
+        if (!peek_kw(kw)) return false;
+        i += strlen(kw);
+        return true;
+    };
     if (!ieq(word(), "SELECT")) return r;
     for (;;) {
         std::string w = word();
@@ -628,39 +890,117 @@ static query parse_wql(const std::string &q)
     r.cls = word();
     if (r.cls.empty()) return r;
     ws();
+    if (i < q.size() && q[i] == ';') { i++; ws(); if (i == q.size()) { r.ok = true; } return r; }
     if (i < q.size()) {
-        if (!ieq(word(), "WHERE")) return r;
-        for (;;) {
-            cond c; c.prop = word(); ws();
-            if (c.prop.empty()) return r;
+        if (!take_kw("WHERE")) return r;
+        bool bad = false;
+        auto parse_primary = [&](auto &self_or, int depth) -> std::unique_ptr<expr> {
+            if (depth > 64) { bad = true; return nullptr; }
+            ws();
+            if (i < q.size() && q[i] == '(') {
+                i++;
+                auto sub = self_or(self_or, depth + 1);
+                if (!sub || bad) { bad = true; return nullptr; }
+                ws();
+                if (i >= q.size() || q[i] != ')') { bad = true; return nullptr; }
+                i++;
+                return sub;
+            }
+            auto c = std::make_unique<expr>();
+            c->kind = expr::E_CMP;
+            c->prop = word();
+            if (c->prop.empty()) { bad = true; return nullptr; }
+            ws();
             bool need_val = true;
-            if (!q.compare(i, 2, "<>") || !q.compare(i, 2, "!=")) { c.op = "<>"; i += 2; }
-            else if (i < q.size() && q[i] == '=') { c.op = "="; i++; }
+            if (!q.compare(i, 2, "<>") || !q.compare(i, 2, "!=")) { c->op = "<>"; i += 2; }
+            else if (!q.compare(i, 2, "<=")) { c->op = "<="; i += 2; }
+            else if (!q.compare(i, 2, ">=")) { c->op = ">="; i += 2; }
+            else if (i < q.size() && q[i] == '=') { c->op = "="; i++; }
+            else if (i < q.size() && q[i] == '<') { c->op = "<"; i++; }
+            else if (i < q.size() && q[i] == '>') { c->op = ">"; i++; }
             else {
                 std::string w = word();
-                if (ieq(w, "LIKE")) { c.op = "LIKE"; }
+                if (ieq(w, "LIKE")) { c->op = "LIKE"; }
                 else if (ieq(w, "IS")) {
                     std::string w2 = word();
-                    if (ieq(w2, "NULL")) { c.op = "IS NULL"; c.is_str = false; need_val = false; }
+                    if (ieq(w2, "NULL")) { c->op = "IS NULL"; c->is_str = false; need_val = false; }
                     else if (ieq(w2, "NOT")) {
-                        if (!ieq(word(), "NULL")) return r;
-                        c.op = "IS NOT NULL"; c.is_str = false; need_val = false;
-                    } else return r;
-                } else return r;
+                        if (!ieq(word(), "NULL")) { bad = true; return nullptr; }
+                        c->op = "IS NOT NULL"; c->is_str = false; need_val = false;
+                    } else { bad = true; return nullptr; }
+                } else { bad = true; return nullptr; }
             }
             if (need_val) {
                 ws();
                 if (i < q.size() && (q[i] == '\'' || q[i] == '"')) {
-                    char qc = q[i++]; size_t s = i;
-                    while (i < q.size() && q[i] != qc) i++;
-                    c.value = q.substr(s, i - s); c.is_str = true; if (i < q.size()) i++;
-                } else { c.value = word(); c.is_str = false; }
+                    char qc = q[i++];
+                    std::string val;
+                    bool closed = false;
+                    while (i < q.size()) {
+                        char ch = q[i++];
+                        if (ch == '\\' && i < q.size()) {
+                            val += q[i++];
+                        } else if (ch == qc) {
+                            closed = true;
+                            break;
+                        } else {
+                            val += ch;
+                        }
+                    }
+                    if (!closed) { bad = true; return nullptr; }
+                    c->value = std::move(val);
+                    c->is_str = true;
+                } else {
+                    size_t s = i;
+                    if (i < q.size() && (q[i] == '-' || q[i] == '+')) i++;
+                    while (i < q.size() && (isalnum((unsigned char)q[i]) || q[i] == '_' || q[i] == '.')) i++;
+                    if (i == s || (i == s + 1 && (q[s] == '-' || q[s] == '+'))) { bad = true; return nullptr; }
+                    c->value = q.substr(s, i - s);
+                    c->is_str = false;
+                }
             }
-            r.where.push_back(c);
-            ws();
-            if (i >= q.size()) break;
-            if (!ieq(word(), "AND")) return r;
-        }
+            return c;
+        };
+        auto parse_not = [&](auto &self_not, auto &self_or, int depth) -> std::unique_ptr<expr> {
+            if (depth > 64) { bad = true; return nullptr; }
+            if (take_kw("NOT")) {
+                auto sub = self_not(self_not, self_or, depth + 1);
+                if (!sub || bad) { bad = true; return nullptr; }
+                auto n = std::make_unique<expr>();
+                n->kind = expr::E_NOT; n->lhs = std::move(sub);
+                return n;
+            }
+            return parse_primary(self_or, depth + 1);
+        };
+        auto parse_and = [&](auto &self_or, int depth) -> std::unique_ptr<expr> {
+            auto left = parse_not(parse_not, self_or, depth + 1);
+            if (!left || bad) return nullptr;
+            while (take_kw("AND")) {
+                auto right = parse_not(parse_not, self_or, depth + 1);
+                if (!right || bad) return nullptr;
+                auto a = std::make_unique<expr>();
+                a->kind = expr::E_AND; a->lhs = std::move(left); a->rhs = std::move(right);
+                left = std::move(a);
+            }
+            return left;
+        };
+        auto parse_or_impl = [&](auto &self_or, int depth) -> std::unique_ptr<expr> {
+            auto left = parse_and(self_or, depth + 1);
+            if (!left || bad) return nullptr;
+            while (take_kw("OR")) {
+                auto right = parse_and(self_or, depth + 1);
+                if (!right || bad) return nullptr;
+                auto o = std::make_unique<expr>();
+                o->kind = expr::E_OR; o->lhs = std::move(left); o->rhs = std::move(right);
+                left = std::move(o);
+            }
+            return left;
+        };
+        r.where = parse_or_impl(parse_or_impl, 0);
+        if (!r.where || bad) return r;
+        ws();
+        if (i < q.size() && q[i] == ';') { i++; ws(); }
+        if (i < q.size()) return r;
     }
     r.ok = true;
     return r;
@@ -677,21 +1017,118 @@ static bool like(const std::string &v, const std::string &pat)   /* % and _ wild
     while (pi < pat.size() && pat[pi] == '%') pi++;
     return pi == pat.size();
 }
-static bool matches(const object &o, const std::vector<cond> &where)
+static int icmp_str(const std::string &a, const std::string &b)
 {
-    for (const cond &c : where) {
-        const prop *p = find_prop(o, c.prop);
-        bool is_null = !p || p->null;
-        if (c.op == "IS NULL") { if (!is_null) return false; continue; }
-        if (c.op == "IS NOT NULL") { if (is_null) return false; continue; }
-        std::string v = is_null ? "" : (p->cim == CIM_STRING || p->cim == CIM_UINT64) ? p->s : std::to_string(p->n);
-        if (p && !p->null && p->cim == CIM_BOOLEAN) v = p->n ? "true" : "false";
-        bool eq = c.op == "LIKE" ? like(v, c.value) : ieq(v, c.value) || (ieq(c.value, "true") && v == "1");
-        if (is_null && !c.is_str && ieq(c.value, "null")) eq = true;
-        if (c.op == "<>" ? eq : !eq) return false;
+    size_t n = a.size() < b.size() ? a.size() : b.size();
+    for (size_t i = 0; i < n; i++) {
+        int ca = tolower((unsigned char)a[i]), cb = tolower((unsigned char)b[i]);
+        if (ca != cb) return ca < cb ? -1 : 1;
     }
-    return true;
+    return a.size() < b.size() ? -1 : a.size() > b.size() ? 1 : 0;
 }
+static bool cmp_op_int(const std::string &op, int cmp)
+{
+    if (op == "=") return cmp == 0;
+    if (op == "<>") return cmp != 0;
+    if (op == "<") return cmp < 0;
+    if (op == "<=") return cmp <= 0;
+    if (op == ">") return cmp > 0;
+    if (op == ">=") return cmp >= 0;
+    return false;
+}
+static bool parse_bool_lit(const std::string &s, bool &out)
+{
+    if (ieq(s, "true") || s == "1" || s == "-1") { out = true; return true; }
+    if (ieq(s, "false") || s == "0") { out = false; return true; }
+    return false;
+}
+static bool eval_expr(const object &o, const expr *e)
+{
+    if (!e) return true;
+    if (e->kind == expr::E_AND) return eval_expr(o, e->lhs.get()) && eval_expr(o, e->rhs.get());
+    if (e->kind == expr::E_OR) return eval_expr(o, e->lhs.get()) || eval_expr(o, e->rhs.get());
+    if (e->kind == expr::E_NOT) return !eval_expr(o, e->lhs.get());
+
+    prop sys_p;
+    const prop *p = find_prop(o, e->prop);
+    if (!p && e->prop.size() >= 2 && e->prop[0] == '_' && e->prop[1] == '_') {
+        if (ieq(e->prop, "__CLASS")) { sys_p = { "__CLASS", CIM_STRING, o.cls, 0, false, 0.0, {}, 0, false, {}, {} }; p = &sys_p; }
+        else if (ieq(e->prop, "__RELPATH")) { sys_p = { "__RELPATH", CIM_STRING, make_relpath(o), 0, false, 0.0, {}, 0, false, {}, {} }; p = &sys_p; }
+        else if (ieq(e->prop, "__NAMESPACE")) { sys_p = { "__NAMESPACE", CIM_STRING, o.ns, 0, false, 0.0, {}, 0, false, {}, {} }; p = &sys_p; }
+        else if (ieq(e->prop, "__GENUS")) { sys_p = { "__GENUS", CIM_SINT32, "", o.genus, false, 0.0, {}, 0, false, {}, {} }; p = &sys_p; }
+    }
+    bool is_null = !p || p->null;
+    if (e->op == "IS NULL") return is_null;
+    if (e->op == "IS NOT NULL") return !is_null;
+    if (!e->is_str && ieq(e->value, "null")) {
+        if (e->op == "=") return is_null;
+        if (e->op == "<>") return !is_null;
+        return false;
+    }
+    if (is_null) return e->op == "<>";
+
+    if (p->cim == CIM_BOOLEAN) {
+        bool lhs = p->n != 0;
+        if (e->op == "LIKE") return like(lhs ? "true" : "false", e->value);
+        bool rhs = false;
+        if (!parse_bool_lit(e->value, rhs)) return e->op == "<>";
+        int cmp = (int)lhs - (int)rhs;
+        return cmp_op_int(e->op, cmp);
+    }
+    if (p->cim == CIM_REAL32 || p->cim == CIM_REAL64) {
+        if (e->op == "LIKE") {
+            char nb[64]; snprintf(nb, sizeof nb, "%.15g", p->d);
+            return like(nb, e->value);
+        }
+        char *ep = nullptr;
+        double rv = strtod(e->value.c_str(), &ep);
+        if (!ep || *ep != '\0') return e->op == "<>";
+        int cmp = p->d < rv ? -1 : p->d > rv ? 1 : 0;
+        return cmp_op_int(e->op, cmp);
+    }
+    if (p->cim == CIM_UINT64) {
+        unsigned long long lv = p->s.empty() ? (unsigned long long)p->n : strtoull(p->s.c_str(), nullptr, 10);
+        if (e->op == "LIKE") return like(p->s.empty() ? std::to_string(lv) : p->s, e->value);
+        if (!e->value.empty() && e->value[0] == '-') {
+            char *ep = nullptr;
+            long long sv = strtoll(e->value.c_str(), &ep, 0);
+            if (!ep || *ep != '\0') return e->op == "<>";
+            return cmp_op_int(e->op, sv < 0 ? 1 : (lv > 0 ? 1 : 0));
+        }
+        char *ep = nullptr;
+        unsigned long long rv = strtoull(e->value.c_str(), &ep, 0);
+        if (!ep || *ep != '\0') return e->op == "<>";
+        int cmp = lv < rv ? -1 : lv > rv ? 1 : 0;
+        return cmp_op_int(e->op, cmp);
+    }
+    if (p->cim == CIM_SINT64) {
+        long long lv = p->s.empty() ? p->n : strtoll(p->s.c_str(), nullptr, 10);
+        if (e->op == "LIKE") return like(p->s.empty() ? std::to_string(lv) : p->s, e->value);
+        char *ep = nullptr;
+        long long rv = strtoll(e->value.c_str(), &ep, 0);
+        if (!ep || *ep != '\0') return e->op == "<>";
+        int cmp = lv < rv ? -1 : lv > rv ? 1 : 0;
+        return cmp_op_int(e->op, cmp);
+    }
+    if (p->cim == CIM_STRING || p->cim == CIM_DATETIME || p->cim == CIM_REFERENCE) {
+        if (e->op == "LIKE") return like(p->s, e->value);
+        return cmp_op_int(e->op, icmp_str(p->s, e->value));
+    }
+    /* remaining integer types (CIM_SINT8/16/32, CIM_UINT8/16/32, CIM_CHAR16) */
+    if (e->op == "LIKE") return like(std::to_string(p->n), e->value);
+    char *ep = nullptr;
+    long long rv = strtoll(e->value.c_str(), &ep, 0);
+    if (!ep || *ep != '\0') {
+        double rvd = strtod(e->value.c_str(), &ep);
+        if (!ep || *ep != '\0') return e->op == "<>";
+        double lvd = (double)p->n;
+        int cmp = lvd < rvd ? -1 : lvd > rvd ? 1 : 0;
+        return cmp_op_int(e->op, cmp);
+    }
+    int cmp = p->n < rv ? -1 : p->n > rv ? 1 : 0;
+    return cmp_op_int(e->op, cmp);
+}
+static bool matches(const object &o, const std::unique_ptr<expr> &where) { return eval_expr(o, where.get()); }
 
 /* ------------------------------------------------------------------ COM objects */
 
@@ -701,6 +1138,48 @@ static void fill_variant(const prop &p, VARIANT *v)
 {
     tt_VariantInit(v);
     if (p.null) { v->vt = VT_NULL; return; }
+    if (p.cim == (CIM_UINT8 | CIM_FLAG_ARRAY)) {
+        typedef SAFEARRAY *(WINAPI *sacv_t)(USHORT, LONG, ULONG);
+        typedef HRESULT (WINAPI *sape_t)(SAFEARRAY *, LONG *, void *);
+        static void *c_slot = nullptr, *p_slot = nullptr;
+        auto create = (sacv_t)tt_cached_builtin(&c_slot, "oleaut32", "SafeArrayCreateVector");
+        auto put = (sape_t)tt_cached_builtin(&p_slot, "oleaut32", "SafeArrayPutElement");
+        if (create && put) {
+            SAFEARRAY *sa = create(VT_UI1, 0, (ULONG)p.bytes.size());
+            if (sa) {
+                for (LONG idx = 0; idx < (LONG)p.bytes.size(); idx++) {
+                    BYTE b = p.bytes[(size_t)idx];
+                    put(sa, &idx, &b);
+                }
+                v->vt = VT_ARRAY | VT_UI1;
+                v->parray = sa;
+                return;
+            }
+        }
+        v->vt = VT_NULL;
+        return;
+    }
+    if (p.cim == (CIM_UINT16 | CIM_FLAG_ARRAY) || p.cim == (CIM_UINT32 | CIM_FLAG_ARRAY)) {
+        typedef SAFEARRAY *(WINAPI *sacv_t)(USHORT, LONG, ULONG);
+        typedef HRESULT (WINAPI *sape_t)(SAFEARRAY *, LONG *, void *);
+        static void *c_slot = nullptr, *p_slot = nullptr;
+        auto create = (sacv_t)tt_cached_builtin(&c_slot, "oleaut32", "SafeArrayCreateVector");
+        auto put = (sape_t)tt_cached_builtin(&p_slot, "oleaut32", "SafeArrayPutElement");
+        if (create && put) {
+            SAFEARRAY *sa = create(VT_I4, 0, (ULONG)p.i32s.size());
+            if (sa) {
+                for (LONG idx = 0; idx < (LONG)p.i32s.size(); idx++) {
+                    LONG iv = (LONG)p.i32s[(size_t)idx];
+                    put(sa, &idx, &iv);
+                }
+                v->vt = VT_ARRAY | VT_I4;
+                v->parray = sa;
+                return;
+            }
+        }
+        v->vt = VT_NULL;
+        return;
+    }
     switch (p.cim) {
     case CIM_STRING: case CIM_DATETIME: case CIM_REFERENCE: case CIM_UINT64: case CIM_SINT64:
         v->vt = VT_BSTR; v->bstrVal = bstr_u8(p.s); break;
@@ -1931,7 +2410,17 @@ class Services final : public tt::Com<Services, IWbemServices> {
             if (!ieq(q.cls, "AntiVirusProduct") && !ieq(q.cls, "FirewallProduct") && !ieq(q.cls, "AntiSpywareProduct"))
                 return WBEM_E_INVALID_CLASS;
         } else if (ieq(ns_, "root\\wmi")) {
-            if (!ieq(q.cls, "MSAcpi_ThermalZoneTemperature"))
+            if (!collect_wmi_ns(q.cls, all))
+                return WBEM_E_INVALID_CLASS;
+        } else if (ieq(ns_, "root\\cimv2\\security\\microsofttpm")) {
+            if (!ieq(q.cls, "Win32_Tpm"))
+                return WBEM_E_INVALID_CLASS;
+        } else if (ieq(ns_, "root\\standardcimv2")) {
+            if (!ieq(q.cls, "MSFT_NetAdapter") && !ieq(q.cls, "MSFT_NetIPAddress") &&
+                !ieq(q.cls, "MSFT_NetIPInterface") && !ieq(q.cls, "MSFT_NetRoute"))
+                return WBEM_E_INVALID_CLASS;
+        } else if (ieq(ns_, "root\\microsoft\\windows\\defender")) {
+            if (!ieq(q.cls, "MSFT_MpComputerStatus") && !ieq(q.cls, "MSFT_MpPreference"))
                 return WBEM_E_INVALID_CLASS;
         } else {
             return WBEM_E_INVALID_CLASS;
@@ -1942,7 +2431,13 @@ class Services final : public tt::Com<Services, IWbemServices> {
             if (!matches(o, q.where)) continue;
             if (!q.props.empty()) {   /* only the selected properties */
                 object s; s.cls = o.cls; s.ns = o.ns; s.genus = o.genus;
-                for (auto &n : q.props) { const prop *p = find_prop(o, n); if (p) s.props.push_back(*p); else add_null(s, n.c_str()); }
+                s.relpath_override = make_relpath(o);
+                for (auto &n : q.props) {
+                    if (n.size() >= 2 && n[0] == '_' && n[1] == '_') continue;   /* system properties are synthesized on Get() */
+                    const prop *p = find_prop(o, n);
+                    if (p) s.props.push_back(*p);
+                    else add_null(s, n.c_str());
+                }
                 out.push_back(std::move(s));
             } else out.push_back(std::move(o));
         }
@@ -2017,7 +2512,7 @@ class Services final : public tt::Com<Services, IWbemServices> {
                     std::string val;
                     if (!parse_val(p, vp, false, val) || vp != p.size()) return WBEM_E_INVALID_OBJECT_PATH;
                     const char *kp = primary_key_prop(q.cls);
-                    if (kp) q.where.push_back({ kp, "=", val, true });
+                    if (kp) add_where_eq(q.where, kp, val, true);
                     else implied_unknown_key = true;
                 }
             } else {
@@ -2034,7 +2529,7 @@ class Services final : public tt::Com<Services, IWbemServices> {
                     size_t vp = eq + 1;
                     std::string unesc;
                     if (!parse_val(rest, vp, true, unesc)) return WBEM_E_INVALID_OBJECT_PATH;
-                    q.where.push_back({ k, "=", unesc, true });
+                    add_where_eq(q.where, k, unesc, true);
                     if (vp < rest.size()) {
                         if (rest[vp] != ',') return WBEM_E_INVALID_OBJECT_PATH;
                         vp++;
@@ -2112,7 +2607,11 @@ public:
         bool has_root = ieq(n, "root") || (n.size() > 5 && ieq(n.substr(0, 5), "root\\"));
         if (!has_root && !ns_.empty()) full = ns_ + "\\" + n;
         bool c2 = ieq(full, "root\\cimv2");
-        bool ok = c2 || ieq(full, "root") || ieq(full, "root\\wmi") || ieq(full, "root\\SecurityCenter") || ieq(full, "root\\SecurityCenter2");
+        bool ok = c2 || ieq(full, "root") || ieq(full, "root\\wmi") ||
+                  ieq(full, "root\\SecurityCenter") || ieq(full, "root\\SecurityCenter2") ||
+                  ieq(full, "root\\cimv2\\security\\microsofttpm") ||
+                  ieq(full, "root\\standardcimv2") ||
+                  ieq(full, "root\\microsoft\\windows\\defender");
         if (!ok) {
             if (semisync) { *res = new CallResult(WBEM_E_INVALID_NAMESPACE, nullptr, nullptr); return S_OK; }
             return WBEM_E_INVALID_NAMESPACE;
@@ -2676,7 +3175,11 @@ public:
         while (!ns.empty() && ns.back() == '\\') ns.pop_back();
         TT_TRACE("wmi: connect %s\n", ns.c_str());
         bool cimv2 = ieq(ns, "root\\cimv2");
-        if (!cimv2 && !ieq(ns, "root\\wmi") && !ieq(ns, "root\\SecurityCenter2") && !ieq(ns, "root\\SecurityCenter") && !ieq(ns, "root"))
+        if (!cimv2 && !ieq(ns, "root\\wmi") && !ieq(ns, "root\\SecurityCenter2") &&
+            !ieq(ns, "root\\SecurityCenter") && !ieq(ns, "root") &&
+            !ieq(ns, "root\\cimv2\\security\\microsofttpm") &&
+            !ieq(ns, "root\\standardcimv2") &&
+            !ieq(ns, "root\\microsoft\\windows\\defender"))
             return WBEM_E_INVALID_NAMESPACE;
         *out = new Services(cimv2, cimv2 ? "ROOT\\CIMV2" : ns);
         return S_OK;

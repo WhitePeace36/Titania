@@ -99,14 +99,21 @@ uint64_t tt_wl_dmabuf_window_formats(tt_window *w, std::vector<tt_dmabuf_fmt> *o
     struct tt_wl_window *ww = (w && !w->destroyed && w->wl && w->wl->surface) ? w->wl : NULL;
     dmabuf_fb *sf = NULL;
     if (ww && wl.dmabuf_version >= 4) {
+        bool need_flush = false;
         if (!ww->content_fb && wait) {
             ensure_vk_surface(ww);
             ww->content_fb = new dmabuf_fb{};
             ww->content_fb->obj = zwp_linux_dmabuf_v1_get_surface_feedback(wl.dmabuf, ww->vk_surface);
             zwp_linux_dmabuf_feedback_v1_add_listener(ww->content_fb->obj, &dfb_listener, ww->content_fb);
-            flush();
+            need_flush = true;
         }
-        sf = ww->content_fb;
+        if (need_flush) {
+            tt_wl_unlock();
+            flush();
+            tt_wl_lock();
+            ww = (w && !w->destroyed && w->wl && w->wl->surface) ? w->wl : NULL;
+        }
+        sf = ww ? ww->content_fb : NULL;
         /* the first feedback comes with the compositor's next events: wait on condvar signaled by dfb_done */
         if (wait && sf && sf->obj && !sf->done) {
             struct timespec ts;
@@ -210,7 +217,7 @@ bool tt_wl_syncobj_usable(tt_window *w)
 bool tt_wl_syncobj_available(void) { return tt_wl_available() && wl.syncobj_mgr && wl.dmabuf; }
 bool tt_wl_remote_blocked(tt_window *w)
 {
-    if (!tt_wl_available() || !wl.syncobj_mgr || !w) return false;
+    if (!tt_wl_available() || !w) return false;
     tt_wl_lock();
     struct tt_wl_window *ww = (!w->destroyed && w->wl) ? w->wl : NULL;
     bool blocked = ww && ww->local_presenters > 0;
@@ -277,7 +284,7 @@ bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, voi
      * surface's one syncobj object (Mesa's WSI makes it with its swapchain): a commit of ours without
      * points would then be the protocol error no_acquire_point, with points we would need the object */
     if (on && sync && (!wl.syncobj_mgr || !f->acquire || !f->release)) on = false;
-    if (on && wl.syncobj_mgr && ww->local_presenters > 0) on = false;
+    if (on && ww->local_presenters > 0) on = false;
     if (on) {
         ensure_vk_surface(ww);
         own_tearing(ww, true);

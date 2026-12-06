@@ -6045,6 +6045,48 @@ int main(void)
     test_fwpuclnt_428();
     test_wintrust_428(tmp_dir);
 
+    /* Topic 454 M4 / M6 / L1 / L4 regressions */
+    {
+        /* M6: CryptCATAdminCalcHashFromFileHandle(pbHash == NULL) validates handle */
+        HMODULE wt = LoadLibraryA("wintrust.dll");
+        if (wt) {
+            BOOL (WINAPI *pCalc1)(HANDLE, DWORD *, BYTE *, DWORD) = (void *)GetProcAddress(wt, "CryptCATAdminCalcHashFromFileHandle");
+            if (pCalc1) {
+                DWORD hsz = 0;
+                SetLastError(0);
+                CHECK(!pCalc1((HANDLE)(ULONG_PTR)0x1234, &hsz, NULL, 0) && GetLastError() == ERROR_INVALID_HANDLE,
+                      "454-M6: CalcHash NULL size-query rejects bogus handle err=%lu", (unsigned long)GetLastError());
+                WCHAR tf[MAX_PATH]; swprintf(tf, MAX_PATH, L"%ls\\closed454.bin", tmp_dir);
+                HANDLE hf = CreateFileW(tf, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                CHECK(hf != INVALID_HANDLE_VALUE, "454-M6: create temp file");
+                if (hf != INVALID_HANDLE_VALUE) {
+                    hsz = 0;
+                    CHECK(pCalc1(hf, &hsz, NULL, 0) && hsz == 20, "454-M6: CalcHash NULL size-query valid handle len=%lu", (unsigned long)hsz);
+                    CloseHandle(hf);
+                    SetLastError(0);
+                    CHECK(!pCalc1(hf, &hsz, NULL, 0) && GetLastError() == ERROR_INVALID_HANDLE,
+                          "454-M6: CalcHash NULL size-query rejects closed handle err=%lu", (unsigned long)GetLastError());
+                    DeleteFileW(tf);
+                }
+            }
+            FreeLibrary(wt);
+        }
+        /* M4: CryptEncodeObjectEx(CRYPT_ENCODE_ALLOC_FLAG) with pcbEncoded == NULL does not crash */
+        {
+            CRYPT_INTEGER_BLOB ib = { 1, (BYTE *)"\x05" };
+            BYTE *enc_out = NULL;
+            CHECK(CryptEncodeObjectEx(X509_ASN_ENCODING, X509_INTEGER, &ib, CRYPT_ENCODE_ALLOC_FLAG, NULL, &enc_out, NULL) && enc_out != NULL,
+                  "454-M4: CryptEncodeObjectEx ALLOC_FLAG with NULL pcbEncoded");
+            if (enc_out) LocalFree(enc_out);
+        }
+        /* L1: CryptHashCertificate with NULL input & non-zero len fails safely */
+        {
+            BYTE hb[32]; DWORD hl = sizeof hb;
+            CHECK(!CryptHashCertificate(0, CALG_SHA1, 0, NULL, 16, hb, &hl),
+                  "454-L1: CryptHashCertificate(NULL, 16) fails without crash");
+        }
+    }
+
     RemoveDirectoryW(tmp_dir);
     printf(fails ? "WINTRUST_CRYPTNET FAILED (%d/%d)\n" : "WINTRUST_CRYPTNET OK (%d checks)\n", fails ? fails : checks, checks);
     return fails != 0;

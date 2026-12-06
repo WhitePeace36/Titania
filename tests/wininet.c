@@ -1897,6 +1897,114 @@ static void test_topic_432_stubs(void)
     }
 }
 
+/* Topic 454 H5: InternetCloseHandle must abort a hung FTP InternetReadFile immediately (not wait for SO_RCVTIMEO) */
+struct HangFtpSrv {
+    SOCKET ls;
+    WORD port;
+    HANDLE stop_ev;
+};
+static DWORD WINAPI hang_ftp_srv_thread(LPVOID param)
+{
+    struct HangFtpSrv *st = (struct HangFtpSrv *)param;
+    SOCKET cs = accept(st->ls, NULL, NULL);
+    if (cs == INVALID_SOCKET) return 0;
+    SOCKET dls = INVALID_SOCKET, ds = INVALID_SOCKET;
+    const char *greet = "220 HangFTP ready\r\n";
+    send(cs, greet, (int)strlen(greet), 0);
+    char line[512];
+    int pos = 0;
+    for (;;) {
+        char ch;
+        int r = recv(cs, &ch, 1, 0);
+        if (r <= 0) break;
+        if (pos < (int)sizeof line - 1) line[pos++] = ch;
+        if (ch != '\n') continue;
+        line[pos] = 0;
+        pos = 0;
+        if (!strncmp(line, "USER ", 5)) send(cs, "331 OK\r\n", 8, 0);
+        else if (!strncmp(line, "PASS ", 5)) send(cs, "230 Logged in\r\n", 15, 0);
+        else if (!strncmp(line, "PWD", 3)) send(cs, "257 \"/\" is cwd\r\n", 16, 0);
+        else if (!strncmp(line, "TYPE ", 5)) send(cs, "200 Type set\r\n", 14, 0);
+        else if (!strncmp(line, "SIZE ", 5)) send(cs, "213 1024\r\n", 10, 0);
+        else if (!strncmp(line, "PASV", 4)) {
+            dls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            struct sockaddr_in da; memset(&da, 0, sizeof da);
+            da.sin_family = AF_INET; da.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            bind(dls, (struct sockaddr *)&da, sizeof da);
+            listen(dls, 1);
+            int dl = sizeof da; getsockname(dls, (struct sockaddr *)&da, &dl);
+            WORD dp = ntohs(da.sin_port);
+            char resp[128];
+            snprintf(resp, sizeof resp, "227 Entering Passive Mode (127,0,0,1,%u,%u)\r\n", dp >> 8, dp & 255);
+            send(cs, resp, (int)strlen(resp), 0);
+        } else if (!strncmp(line, "RETR ", 5)) {
+            send(cs, "150 Opening data\r\n", 18, 0);
+            if (dls != INVALID_SOCKET) ds = accept(dls, NULL, NULL);
+            /* Deliberately hold data socket open without sending bytes until stop_ev */
+            WaitForSingleObject(st->stop_ev, 10000);
+            break;
+        } else if (!strncmp(line, "QUIT", 4)) {
+            send(cs, "221 Bye\r\n", 9, 0);
+            break;
+        } else {
+            send(cs, "200 OK\r\n", 8, 0);
+        }
+    }
+    if (ds != INVALID_SOCKET) closesocket(ds);
+    if (dls != INVALID_SOCKET) closesocket(dls);
+    closesocket(cs);
+    return 0;
+}
+struct HangReadArg { HINTERNET fr; DWORD got; BOOL ok; };
+static DWORD WINAPI hang_read_thread(LPVOID p)
+{
+    struct HangReadArg *a = (struct HangReadArg *)p;
+    char buf[64];
+    a->ok = InternetReadFile(a->fr, buf, sizeof buf, &a->got);
+    return 0;
+}
+static void test_ftp_close_unblocks_read_454(HINTERNET s)
+{
+    struct HangFtpSrv st;
+    memset(&st, 0, sizeof st);
+    st.ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    CHECK(st.ls != INVALID_SOCKET, "454-H5: hang ftp listen socket");
+    if (st.ls == INVALID_SOCKET) return;
+    struct sockaddr_in sa; memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET; sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(st.ls, (struct sockaddr *)&sa, sizeof sa) == 0 && listen(st.ls, 2) == 0, "454-H5: hang ftp bind/listen");
+    int sl = sizeof sa; getsockname(st.ls, (struct sockaddr *)&sa, &sl);
+    st.port = ntohs(sa.sin_port);
+    st.stop_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE sth = CreateThread(NULL, 0, hang_ftp_srv_thread, &st, 0, NULL);
+
+    DWORD rcv_to = 15000;
+    InternetSetOptionA(s, INTERNET_OPTION_RECEIVE_TIMEOUT, &rcv_to, sizeof rcv_to);
+    HINTERNET fc = InternetConnectA(s, "127.0.0.1", st.port, "u", "p", INTERNET_SERVICE_FTP, INTERNET_FLAG_PASSIVE, 0);
+    CHECK(fc != NULL, "454-H5: InternetConnectA hang ftp");
+    if (fc) {
+        HINTERNET fr = FtpOpenFileA(fc, "hang.bin", GENERIC_READ, FTP_TRANSFER_TYPE_BINARY, 0);
+        CHECK(fr != NULL, "454-H5: FtpOpenFileA hang.bin");
+        if (fr) {
+            struct HangReadArg arg = { fr, 99, TRUE };
+            HANDLE rth = CreateThread(NULL, 0, hang_read_thread, &arg, 0, NULL);
+            Sleep(120);
+            DWORD t0 = GetTickCount();
+            CHECK(InternetCloseHandle(fr), "454-H5: InternetCloseHandle(fr) during hung read");
+            DWORD wait_rc = WaitForSingleObject(rth, 3000);
+            DWORD el = GetTickCount() - t0;
+            CHECK(wait_rc == WAIT_OBJECT_0 && el < 2000,
+                  "454-H5: hung FTP read unblocked promptly on close (rc=%lu, el=%lu ms)", (unsigned long)wait_rc, (unsigned long)el);
+            CloseHandle(rth);
+        }
+        InternetCloseHandle(fc);
+    }
+    SetEvent(st.stop_ev);
+    if (sth) { WaitForSingleObject(sth, 3000); CloseHandle(sth); }
+    CloseHandle(st.stop_ev);
+    closesocket(st.ls);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) { printf("usage: wininet PORT\n"); return 2; }
@@ -1912,6 +2020,7 @@ int main(int argc, char **argv)
     url_cache_ext_tests();
     auth_cookie_dial_tests(s);
     ftp_tests(s);
+    test_ftp_close_unblocks_read_454(s);
     gopher_tests(s);
     jsproxy_tests();
     hhctrl_tests();

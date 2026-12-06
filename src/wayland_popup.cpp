@@ -277,7 +277,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
         pres_defer_remove(ww);
         /* a paced frame may still wait in the compositor: the unmapping commit would queue behind it
          * and the new xdg_surface would meet its buffer (replace_surface) */
-        update_inhibit(ww);
+        update_inhibit_locked(ww);
         bool queued = ww->surface && (ww->pace_waiting > 0 || ww->pace_wait_sent || ww->test_replace);
         ww->test_replace = false;
         ww->pace_hide_waiting = ww->pace_waiting;
@@ -478,7 +478,7 @@ uint32_t tt_wl_set_fullscreen(struct tt_wl_window *ww, bool fs, int monitor)
     ww->fs_req = fs_seq; ww->fs_req_ns = mono_ns();
     if (wl.ok) wl_callback_add_listener(wl_display_sync(wl.display), &fs_sync_listener, (void *)(uintptr_t)fs_seq);
     uint32_t r = fs_seq & 0x0FFFFFFF;
-    update_inhibit(ww);
+    update_inhibit_locked(ww);
     tt_wl_unlock();
     flush();
     return r;
@@ -748,7 +748,7 @@ static void *content_surface(struct tt_wl_window *ww, void **display, bool wsi)
 {
     if (!ww || !wl.ok) return NULL;
     tt_wl_lock();
-    if (wsi && ww->wsi_surfaces && ww->vk_surface) {   /* vk_surface has a Vulkan surface already */
+    if (wsi && ww->local_presenters && ww->vk_surface) {   /* vk_surface already has a local presenter (Vulkan or EGL) */
         *display = wl.display;
         struct wl_surface *s = create_extra(ww);
         tt_wl_unlock();
@@ -1004,9 +1004,19 @@ static bool sync_gl_child_locked(struct tt_wl_window *ww, struct tt_wl_child *c,
         c->px = px; c->py = py;
         parent_dirty = true;
     }
-    if (c->vp && (pw != c->pw || ph != c->ph)) {
-        wp_viewport_set_destination(c->vp, pw, ph);
-        c->pw = pw; c->ph = ph;
+    if (pw > 0 && ph > 0) {
+        if (!c->vp && wl.viewporter) {
+            c->vp = wp_viewporter_get_viewport(wl.viewporter, c->s);
+            c->pw = c->ph = -1;
+        }
+        if (c->vp && (pw != c->pw || ph != c->ph)) {
+            wp_viewport_set_destination(c->vp, pw, ph);
+            c->pw = pw; c->ph = ph;
+        }
+    } else if (c->vp) {
+        wp_viewport_destroy(c->vp);
+        c->vp = NULL;
+        c->pw = c->ph = -1;
     }
     c->visible = true;
     if (parent_dirty && commit_parent && ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);
@@ -1025,6 +1035,7 @@ static void gl_child_teardown_role_locked(struct tt_wl_child *c)
     if (c->tearing) { wp_tearing_control_v1_destroy(c->tearing); c->tearing = NULL; }
     if (c->ctype) { wp_content_type_v1_destroy(c->ctype); c->ctype = NULL; }
     if (c->vp) { wp_viewport_destroy(c->vp); c->vp = NULL; }
+    c->pw = c->ph = -1;
     if (c->sub) { wl_subsurface_destroy(c->sub); c->sub = NULL; }
     c->px = c->py = INT_MIN;
     c->visible = false;
@@ -1067,7 +1078,6 @@ static bool gl_child_reparent_locked(struct tt_wl_child *c, struct tt_wl_window 
     if (new_ww) {
         if (!new_ww->is_popup) create_surfaces(new_ww);
         wl_surface_set_user_data(c->s, new_ww);
-        if (!c->vp && wl.viewporter) { c->vp = wp_viewporter_get_viewport(wl.viewporter, c->s); c->pw = c->ph = -1; }
         if (!c->tearing && wl.allow_tearing && wl.tearing_mgr) {
             c->tearing = wp_tearing_control_manager_v1_get_tearing_control(wl.tearing_mgr, c->s);
             wp_tearing_control_v1_set_presentation_hint(c->tearing, WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
@@ -1128,7 +1138,6 @@ struct tt_wl_child *tt_wl_child_create(struct tt_wl_window *ww, HWND hwnd, void 
     struct wl_region *none = wl_compositor_create_region(wl.compositor);
     wl_surface_set_input_region(c->s, none);
     wl_region_destroy(none);
-    if (wl.viewporter) c->vp = wp_viewporter_get_viewport(wl.viewporter, c->s);
     if (wl.allow_tearing && wl.tearing_mgr) {
         c->tearing = wp_tearing_control_manager_v1_get_tearing_control(wl.tearing_mgr, c->s);
         wp_tearing_control_v1_set_presentation_hint(c->tearing, WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);

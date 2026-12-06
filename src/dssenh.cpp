@@ -993,13 +993,15 @@ static WINAPI BOOL tt_CPGetProvParam(ULONG_PTR hProv, DWORD dwParam, BYTE *pbDat
             if (kv.first.compare(0, 2, pfx) == 0) names.push_back(kv.first.substr(2));
         }
         DWORD idx = p->enum_cont_idx;
-        if (idx >= names.size()) {
-            pthread_mutex_unlock(&g_dss_lock);
-            return fail(ERR_NO_MORE_ITEMS_);
-        }
         pthread_mutex_unlock(&g_dss_lock);
-        BOOL ok = copy_out_param(pbData, pdwDataLen, names[idx].c_str(), (DWORD)names[idx].size() + 1);
-        if (ok && pbData) {
+        if (idx >= names.size()) return fail(ERR_NO_MORE_ITEMS_);
+        DWORD maxl = 1;
+        for (const auto &nm : names) maxl = std::max<DWORD>(maxl, (DWORD)nm.size() + 1);
+        if (!pbData) { *pdwDataLen = maxl; return TRUE; }
+        DWORD need = (DWORD)names[idx].size() + 1;
+        if (*pdwDataLen < need) { *pdwDataLen = maxl; return fail(ERR_MORE_DATA_); }
+        BOOL ok = copy_out_param(pbData, pdwDataLen, names[idx].c_str(), need);
+        if (ok) {
             pthread_mutex_lock(&g_dss_lock);
             if (p->enum_cont_idx == idx) p->enum_cont_idx++;
             pthread_mutex_unlock(&g_dss_lock);
@@ -1913,9 +1915,15 @@ static WINAPI BOOL tt_CPGetHashParam(ULONG_PTR hProv, ULONG_PTR hHash, DWORD dwP
         DWORD sz = md ? (DWORD)EVP_MD_size(md) : 20u;
         return copy_out_param(pbData, pdwDataLen, &sz, sizeof(DWORD));
     }
-    case HP_HASHVAL_:
+    case HP_HASHVAL_: {
+        const EVP_MD *md = get_evp_md(h->is_hmac ? h->hmac_algid : h->algid);
+        DWORD sz = h->finished ? (DWORD)h->digest.size() : (md ? (DWORD)EVP_MD_size(md) : 20u);
+        if (!pbData) { *pdwDataLen = sz; return TRUE; }
+        if (*pdwDataLen < sz) { *pdwDataLen = sz; return fail(ERR_MORE_DATA_); }
+        if (!tt_mem_writable(pbData, sz)) return fail(ERROR_INVALID_PARAMETER);
         if (!finalize_hash(*h)) return fail_ossl(NTE_BAD_HASH_);
         return copy_out_param(pbData, pdwDataLen, h->digest.data(), (DWORD)h->digest.size());
+    }
     default:
         return fail(NTE_BAD_TYPE_);
     }

@@ -575,13 +575,15 @@ static bool apply_primary(void)
         if (!strcmp(wl.monitors[i]->name, wl.order_first)) { pi = i; break; }
     if (pi < 0) return false;   /* preserve current primary if order_first is not present */
     bool changed = !wl.monitors[pi]->primary || pi != 0;
-    if (pi > 0) {
+    {
         tt::ScopedLock lk(mon_lock);
-        std::swap(wl.monitors[0], wl.monitors[pi]);
-        std::swap(wl.xdg_outputs[0], wl.xdg_outputs[pi]);
-        std::swap(wl.output_names[0], wl.output_names[pi]);
+        if (pi > 0) {
+            std::swap(wl.monitors[0], wl.monitors[pi]);
+            std::swap(wl.xdg_outputs[0], wl.xdg_outputs[pi]);
+            std::swap(wl.output_names[0], wl.output_names[pi]);
+        }
+        for (int i = 0; i < wl.nmonitors; i++) wl.monitors[i]->primary = (i == 0);
     }
-    for (int i = 0; i < wl.nmonitors; i++) wl.monitors[i]->primary = (i == 0);
     return changed;
 }
 static void order_output(void *d, struct kde_output_order_v1 *o, const char *name)
@@ -709,11 +711,9 @@ static void reg_remove(void *d, struct wl_registry *r, uint32_t name)
             wl.monitors[wl.nmonitors] = NULL;
             wl.xdg_outputs[wl.nmonitors] = NULL;
             wl.output_names[wl.nmonitors] = 0;
+            if (was_primary && wl.nmonitors > 0) wl.monitors[0]->primary = true;
         }
-        if (was_primary && wl.nmonitors > 0) {
-            wl.monitors[0]->primary = true;
-            apply_primary();
-        }
+        if (was_primary && wl.nmonitors > 0) apply_primary();
         removed = true;
         break;
     }

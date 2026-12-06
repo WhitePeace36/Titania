@@ -1101,6 +1101,7 @@ pthread_t g_io_thread = {};
 bool g_io_running = false;
 bool g_io_stopping = false;
 bool g_io_stop = false;
+bool g_wake_pending = false;
 std::vector<int> g_fds_to_close;
 
 enum class FlushRes { Pending, Drained, DestroyedOk, DestroyedErr };
@@ -1114,12 +1115,13 @@ void destroy_conn_locked(HttpConn *conn, std::vector<AsyncDone> &done);
 
 void wake_io_locked()
 {
-    if (g_wake_fd >= 0) {
-        uint64_t one = 1;
-        ssize_t r;
-        do r = write(g_wake_fd, &one, sizeof one); while (r < 0 && errno == EINTR);
-        (void)r;
-    }
+    if (!g_io_running || g_wake_fd < 0 || pthread_equal(pthread_self(), g_io_thread) || g_wake_pending)
+        return;
+    g_wake_pending = true;
+    uint64_t one = 1;
+    ssize_t r;
+    do r = write(g_wake_fd, &one, sizeof one); while (r < 0 && errno == EINTR);
+    (void)r;
 }
 
 bool ensure_io_thread_locked()
@@ -1130,8 +1132,12 @@ bool ensure_io_thread_locked()
     if (g_wake_fd < 0) {
         g_wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         if (g_wake_fd < 0) return false;
+    } else {
+        uint64_t tmp;
+        while (read(g_wake_fd, &tmp, sizeof tmp) > 0) {}
     }
     g_io_stop = false;
+    g_wake_pending = false;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     int rc = pthread_create(&g_io_thread, &attr, io_thread_main, nullptr);
@@ -2359,6 +2365,7 @@ void *io_thread_main(void *)
             if (pfd_kind[i] == 0) {
                 uint64_t tmp;
                 while (read(g_wake_fd, &tmp, sizeof tmp) > 0) {}
+                g_wake_pending = false;
             } else if (pfd_kind[i] == 1) {
                 if (rev & POLLNVAL) continue;
                 HttpListener *l = find_listener_by_id_fd_locked(pfd_id[i], pfds[i].fd);
@@ -3481,7 +3488,8 @@ static WINAPI ULONG tt_HttpReceiveHttpRequest(HANDLE queue, uint64_t req_id, ULO
             } else if (err == ERR_MORE_DATA) {
                 auto *ovp = (OVERLAPPED_ *)ov;
                 ovp->InternalHigh = bytes;
-                __atomic_store_n(&ovp->Internal, (ULONG_PTR)ST_BUFFER_OVERFLOW, __ATOMIC_RELEASE);
+                __atomic_store_n(&ovp->Internal, (ULONG_PTR)ST_BUFFER_OVERFLOW, __ATOMIC_SEQ_CST);
+                tt_ov_wake_if_needed(ovp);
             }
         }
         return err;
@@ -3502,7 +3510,8 @@ static WINAPI ULONG tt_HttpReceiveHttpRequest(HANDLE queue, uint64_t req_id, ULO
             } else if (err == ERR_MORE_DATA) {
                 auto *ovp = (OVERLAPPED_ *)ov;
                 ovp->InternalHigh = bytes;
-                __atomic_store_n(&ovp->Internal, (ULONG_PTR)ST_BUFFER_OVERFLOW, __ATOMIC_RELEASE);
+                __atomic_store_n(&ovp->Internal, (ULONG_PTR)ST_BUFFER_OVERFLOW, __ATOMIC_SEQ_CST);
+                tt_ov_wake_if_needed(ovp);
             }
         }
         return err;

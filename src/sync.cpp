@@ -2329,6 +2329,7 @@ static void timer_unlink_locked(tt_object *o)
         if (*pp == o) { *pp = o->u.timer.next; break; }
     o->u.timer.next = NULL; o->u.timer.listed = false;
 }
+static __thread bool on_timer_thread;
 static void timer_insert_locked(tt_object *o)
 {
     if (!timer_started) {
@@ -2340,9 +2341,12 @@ static void timer_insert_locked(tt_object *o)
     }
     tt_object **pp = &timer_list;
     while (*pp && (*pp)->u.timer.ldue <= o->u.timer.ldue) pp = &(*pp)->u.timer.next;
+    bool is_head = (pp == &timer_list);
     o->u.timer.next = *pp; *pp = o; o->u.timer.listed = true;
-    __atomic_add_fetch(&timer_seq, 1, __ATOMIC_RELEASE);
-    syscall(SYS_futex, &timer_seq, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+    if (is_head && !on_timer_thread) {
+        __atomic_add_fetch(&timer_seq, 1, __ATOMIC_RELEASE);
+        syscall(SYS_futex, &timer_seq, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+    }
 }
 /* object (and page) locked: put o on this process's list for its state's due time, or take it off */
 static void timer_sched_locked(tt_object *o)
@@ -2487,6 +2491,7 @@ void tt_timer_rundown(tt_thread *t)
 
 static void *timer_main(void *)
 {
+    on_timer_thread = true;
     pthread_setname_np(pthread_self(), "tt-timers");
     /* waitable timers are high resolution (frame limiters pace on them): without this the kernel's
      * default 50 us timer slack makes every expiry late by about that much (a 280 Hz limiter
@@ -2554,7 +2559,7 @@ static void *timer_main(void *)
             if (apc) tt_queue_apc(apc_thread, timer_apc_thunk, (ULONG_PTR)apc);
             tt_object_release(o);
         }
-        if (n == 32) continue;   /* more may be due */
+        if (n > 0) continue;   /* recompute next/seq after firing or re-queuing timers */
         /* INT64_MAX: due never (a "forever" due time). A far one is slept for a day at a time: its deadline's seconds
          * must fit i386's time_t (bug, audit2 9.10: they wrapped) */
         if (next < 0 || next == INT64_MAX) { syscall(SYS_futex, &timer_seq, FUTEX_WAIT_PRIVATE, seq, NULL, NULL, 0); continue; }

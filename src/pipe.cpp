@@ -733,7 +733,7 @@ BOOL tt_pipe_io(HANDLE h, tt_object *o, void *buf, DWORD n, DWORD *done, void *o
     tt_pipe *p = o->u.file.pipe;
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
     if (done) *done = 0;
-    if (ov) { tt_overlapped_start(ov); ov->Internal = ST_PENDING; }
+    if (ov) { tt_overlapped_start(ov); ov->InternalHigh = 0; __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE); }
     if (o->u.file.access && !(o->u.file.access & (write ? 6u : 1u))) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     int fd;
     NTSTATUS st = end_fd(o, p, &fd);
@@ -1005,7 +1005,7 @@ static WINAPI BOOL tt_TransactNamedPipe(HANDLE h, void *in, DWORD in_len, void *
      * ours even when the server has already disconnected again (bug: the read checked the end anew and failed with
      * ERROR_PIPE_NOT_CONNECTED, so crashpad's registration failed) */
     OVERLAPPED_ *o = (OVERLAPPED_ *)ov;
-    if (o) { tt_overlapped_start(o); o->Internal = ST_PENDING; }
+    if (o) { tt_overlapped_start(o); o->InternalHigh = 0; __atomic_store_n(&o->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE); }
     return pipe_io_on(h, ref.get(), fd, out, out_len, read, o, false);
 }
 static WINAPI BOOL tt_CallNamedPipeW(const WCHAR *name, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *read, DWORD timeout)

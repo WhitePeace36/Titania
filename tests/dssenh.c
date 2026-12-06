@@ -368,6 +368,62 @@ int main(void)
               "Open deleted container fails NTE_BAD_KEYSET");
     }
 
+    /* 6. Topic 454 H5: CPGetHashParam(HP_HASHVAL, NULL / short buf) must NOT finalize hash */
+    {
+        HCRYPTHASH hh = 0;
+        CHECK(pCreateHash(hprov, CALG_SHA1, 0, 0, &hh) && hh != 0, "454-H5: CPCreateHash SHA1");
+        DWORD hlen = 0;
+        CHECK(pGetHash(hprov, hh, HP_HASHVAL, NULL, &hlen, 0) && hlen == 20,
+              "454-H5: NULL size query len=%lu", (unsigned long)hlen);
+        CHECK(pHashData(hprov, hh, (const BYTE *)"hello", 5, 0),
+              "454-H5: CPHashData after NULL size query must succeed");
+        BYTE tiny[4]; DWORD tlen = sizeof tiny;
+        CHECK(!pGetHash(hprov, hh, HP_HASHVAL, tiny, &tlen, 0) &&
+              GetLastError() == ERROR_MORE_DATA && tlen == 20,
+              "454-H5: short buf ERROR_MORE_DATA err=%lu len=%lu", (unsigned long)GetLastError(), (unsigned long)tlen);
+        CHECK(pHashData(hprov, hh, (const BYTE *)" world", 6, 0),
+              "454-H5: CPHashData after ERROR_MORE_DATA must succeed");
+        BYTE got[32]; DWORD glen = sizeof got;
+        CHECK(pGetHash(hprov, hh, HP_HASHVAL, got, &glen, 0) && glen == 20,
+              "454-H5: final CPGetHashParam");
+        /* Expected SHA-1("hello world") = 2aae6c35c94fcfb415dbe95f408b9ce91ee846ed */
+        static const BYTE want[20] = {
+            0x2a,0xae,0x6c,0x35,0xc9,0x4f,0xcf,0xb4,0x15,0xdb,
+            0xe9,0x5f,0x40,0x8b,0x9c,0xe9,0x1e,0xe8,0x46,0xed
+        };
+        CHECK(memcmp(got, want, 20) == 0, "454-H5: SHA-1('hello world') matches");
+        pDestroyHash(hprov, hh);
+    }
+
+    /* 7. Topic 454 M5: CPGetProvParam(PP_ENUMCONTAINERS, NULL, &len) returns max length across containers */
+    {
+        HCRYPTPROV hs = 0, hl = 0;
+        const char *short_nm = "a454";
+        const char *long_nm  = "z454_much_longer_container_name_for_enum_max_len";
+        CHECK(pAcquire(&hs, short_nm, CRYPT_NEWKEYSET, &vt) && hs != 0, "454-M5: create short container");
+        CHECK(pAcquire(&hl, long_nm, CRYPT_NEWKEYSET, &vt) && hl != 0, "454-M5: create long container");
+        DWORD maxl = 0;
+        CHECK(pGetProv(hprov, PP_ENUMCONTAINERS, NULL, &maxl, CRYPT_FIRST) &&
+              maxl >= (DWORD)(strlen(long_nm) + 1),
+              "454-M5: PP_ENUMCONTAINERS NULL returns max len=%lu (want >= %zu)",
+              (unsigned long)maxl, strlen(long_nm) + 1);
+        char *buf = (char *)malloc(maxl);
+        int seen_s = 0, seen_l = 0;
+        DWORD flags = CRYPT_FIRST;
+        for (;;) {
+            DWORD l = maxl;
+            if (!pGetProv(hprov, PP_ENUMCONTAINERS, (BYTE *)buf, &l, flags)) break;
+            flags = CRYPT_NEXT;
+            if (!strcmp(buf, short_nm)) seen_s = 1;
+            if (!strcmp(buf, long_nm)) seen_l = 1;
+        }
+        CHECK(seen_s && seen_l, "454-M5: enumerated both containers without ERROR_MORE_DATA");
+        free(buf);
+        pRelease(hs, 0); pRelease(hl, 0);
+        pAcquire(&hs, short_nm, CRYPT_DELETEKEYSET, &vt);
+        pAcquire(&hl, long_nm, CRYPT_DELETEKEYSET, &vt);
+    }
+
     CHECK(pRelease(hprov, 0), "CPReleaseContext");
     CHECK(!pRelease(hprov, 0), "Double CPReleaseContext fails");
 
